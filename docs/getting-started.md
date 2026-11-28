@@ -50,7 +50,7 @@ If you need a checkout, run `git clone https://github.com/Natsu-B/rp1-hal` and e
 
 ```bash
 HAL=$(pwd -P)
-HAL_REV=2e4fedc0a68c7aeed2cdeeb67b60ae5e0f125e25
+HAL_REV=025cb88b34add8c91f385bc3d0e52cdfd74e3bcb
 WORK=$(mktemp -d "$(dirname "$HAL")/rp1-start.XXXXXX")
 HAL_PINNED="$WORK/hal"
 git -C "$HAL" worktree add --detach "$HAL_PINNED" "$HAL_REV"
@@ -202,7 +202,7 @@ legacy profile and `Firmware::open_legacy()` on Linux.
 ```bash
 TEMPLATE="$WORK/example"
 git clone https://github.com/Natsu-B/rp1-hal-example "$TEMPLATE"
-git -C "$TEMPLATE" checkout --detach 365e1f98a187a06d08b71b914e0284fddd71b3b2
+git -C "$TEMPLATE" checkout --detach 11a99065ac4da5bc8bd8af20c056d14e6887efb0
 cd "$TEMPLATE"
 cargo install --locked --git https://github.com/Natsu-B/rp1-hal \
   --rev "$HAL_REV" --root "$WORK/tools" cargo-rp1
@@ -236,7 +236,7 @@ if [[ -n $BOARD_REVISION_OVERLAY ]]; then
 fi
 fdtoverlay -i "$BOARD_DTB" -o "$WORK/nfs-board.dtb" \
   "$STOCK_BOOT/overlays/uart1-pi5.dtbo"
-cargo rp1 check "$RP1_ELF" --dtb "$WORK/nfs-board.dtb"
+cargo rp1 check "$RP1_ELF" --dtb "$WORK/nfs-board.dtb" --require-link-wake
 ```
 
 Both paths generate the loader, bundle and matching boot configuration described in
@@ -384,7 +384,7 @@ cmp "$STOCK_BOOT/$BOARD" "$SD_BOOT/$BOARD"
 if [[ -n $BOARD_REVISION_OVERLAY ]]; then
   cmp "$STOCK_BOOT/$BOARD_REVISION_OVERLAY" "$SD_BOOT/$BOARD_REVISION_OVERLAY"
 fi
-cargo rp1 check "$RP1_ELF" --dtb "$BOARD_DTB"
+cargo rp1 check "$RP1_ELF" --dtb "$BOARD_DTB" --require-link-wake
 test ! -e "$WORK/sd-bootset"
 cargo rp1 bundle "$RP1_ELF" --kernel "$ROOTFS/boot/vmlinuz-$KERNEL_RELEASE" \
   --loader "$RP1BOOT_IMG" --cmdline "$SD_CMDLINE" \
