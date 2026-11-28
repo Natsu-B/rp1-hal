@@ -7,15 +7,6 @@ use rp1_hal::{
 #[cfg(not(feature = "link-wake"))]
 use rp1_link::Progress;
 use rp1_rt::{Proc0, Proc1, entry, isram, shared, sync::Spsc};
-#[cfg(not(feature = "link-wake"))]
-use {
-    core::sync::atomic::{AtomicU32, Ordering::Relaxed},
-    rp1_hal::{
-        fugit::TimerInstantU32,
-        timer::{Alarm, Timer},
-    },
-    rp1_rt::{interrupt, interrupt::Slot},
-};
 rp1_rt::bind!();
 
 #[shared]
@@ -36,13 +27,6 @@ fn bss_check(marker: u32) -> u32 {
     seen
 }
 
-// Ordinary statics have one DSRAM copy per core, shared only by that core's main and
-// handlers, so a core-local Slot or a plain atomic is enough.
-// Proc0 main installs the alarm before enabling the heartbeat IRQ.
-#[cfg(not(feature = "link-wake"))]
-static ALARM0: Slot<Option<Alarm<0>>, 0> = Slot::empty();
-#[cfg(not(feature = "link-wake"))]
-static TICKS: AtomicU32 = AtomicU32::new(0);
 type Ping = u32;
 type Pong = u32;
 type Nonce = u32;
@@ -51,26 +35,12 @@ type Nonce = u32;
 #[path = "../../../lab/ping/firmware.rs"]
 mod ping_test;
 
-/// proc0's heartbeat: count the tick, tell Linux (the declared `heartbeat`), arm the next one.
-#[cfg(not(feature = "link-wake"))]
-#[interrupt(proc0)]
-fn TIMER_0() {
-    ALARM0.with(|alarm| {
-        alarm.clear_interrupt();
-        alarm.try_arm(next_tick()).unwrap();
-    });
-    // The handler is the only writer: a load and a store, no read-modify-write.
-    TICKS.store(TICKS.load(Relaxed) + 1, Relaxed);
-    rp1_rt::status::beat();
-    #[cfg(not(feature = "ping-poll"))]
-    // Wake the legacy channel service after old clients free reply slots.
-    rp1_rt::send_event();
-}
-
-#[cfg(not(feature = "link-wake"))]
-fn next_tick() -> TimerInstantU32<1_000_000> {
-    Timer::new().now_32() + 1.secs()
-}
+#[cfg(not(any(
+    feature = "ping-control",
+    feature = "ping-control-local",
+    feature = "ping-wait-api"
+)))]
+mod heartbeat;
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
@@ -112,13 +82,17 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         .transaction(&mut [Operation::Write(&[0x9f]), Operation::Read(&mut id)])
         .unwrap();
     log!("proc0 spi0 {frequency} Hz id={id:x?}\n").unwrap();
-    #[cfg(not(feature = "link-wake"))]
-    start_heartbeat(p.TIMER_ALARM0, &mut p.irq.TIMER_0);
+    #[cfg(not(any(
+        feature = "ping-control",
+        feature = "ping-control-local",
+        feature = "ping-wait-api"
+    )))]
+    let mut heartbeat = heartbeat::Heartbeat::start(p.TIMER_ALARM0, p.irq.TIMER_0);
     p.proc1.launch(&mut core).unwrap();
     #[cfg(feature = "link-wake")]
     {
         ping_test::enable_startup(&mut sys.pcie, p.irq.IO_BANK0, p.wait_timer, startup_end);
-        #[cfg(not(any(feature = "ping-control-local", feature = "ping-wait-api")))]
+        #[cfg(feature = "ping-control")]
         ping_test::control::start(p.TIMER_ALARM0, &mut { p.irq.TIMER_0 });
     }
     #[cfg(not(feature = "link-wake"))]
@@ -126,8 +100,6 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         .expect("SHM enable failed");
 
     let mut rx = VALUES.consumer(&mut core);
-    #[cfg(not(feature = "link-wake"))]
-    let mut logged = 0;
     #[cfg(feature = "ping-poll")]
     let mut channel = Some(p.link.open().expect("channel open failed").channel);
     loop {
@@ -140,31 +112,18 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
             let _ = log!("channel stopped: {error}\n");
             channel = None;
         }
-        #[cfg(not(feature = "link-wake"))]
-        {
-            let ticks = TICKS.load(Relaxed);
-            if ticks != logged {
-                logged = ticks;
-                log!("proc0 tick {}\n", ticks).unwrap();
-            }
-        }
+        #[cfg(not(any(
+            feature = "ping-control",
+            feature = "ping-control-local",
+            feature = "ping-wait-api"
+        )))]
+        heartbeat.report();
         if let Some(value) = rx.pop() {
             log!("proc0 received {}\n", value).unwrap();
         }
         #[cfg(not(feature = "ping-poll"))]
         rp1_rt::wait_for_event();
     }
-}
-
-#[cfg(not(feature = "link-wake"))]
-fn start_heartbeat(
-    mut alarm: Alarm<0>,
-    irq: &mut interrupt::Binding<interrupt::AlarmIrq<0>, 26, 0>,
-) {
-    alarm.enable_interrupt();
-    alarm.try_arm(next_tick()).unwrap();
-    ALARM0.put(alarm).ok().unwrap();
-    irq.enable();
 }
 
 #[entry(proc1)]

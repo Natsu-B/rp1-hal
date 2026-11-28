@@ -61,6 +61,7 @@ jobs:
         include:
           - { package: dual-core }
           - { package: dual-core, name: link-wake, features: --features link-wake }
+          - { package: dual-core, name: ping-control, features: --features ping-control }
           - { package: dual-core, name: ping-control-local, features: --features ping-control-local }
           - { package: dual-core, name: ping-wait-api, features: --features ping-wait-api }
           - { package: dual-core, name: ping-test, features: --features ping-test }

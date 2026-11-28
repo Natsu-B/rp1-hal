@@ -1,7 +1,7 @@
 #[path = "commands.rs"]
 mod commands;
 
-#[cfg(all(feature = "link-wake", not(feature = "ping-wait-api")))]
+#[cfg(any(feature = "ping-control", feature = "ping-control-local"))]
 #[path = "control.rs"]
 pub mod control;
 
@@ -52,7 +52,7 @@ pub fn service_proc0() {
     if PROC0_PANIC.0.load(Ordering::Acquire) {
         panic!("ping test proc0");
     }
-    #[cfg(not(any(feature = "ping-control-local", feature = "ping-wait-api")))]
+    #[cfg(feature = "ping-control")]
     control::service();
 }
 
@@ -175,7 +175,7 @@ impl Probe {
                 }
                 value
             }
-            #[cfg(all(feature = "link-wake", not(feature = "ping-wait-api")))]
+            #[cfg(any(feature = "ping-control", feature = "ping-control-local"))]
             commands::CONTROL_NO_IPC | commands::CONTROL_IPC => {
                 control::request(value);
                 value

@@ -14,6 +14,13 @@ fn main() {
             )),
             "control load and wait probes use separate images"
         );
+        assert!(
+            !cfg!(all(
+                feature = "ping-control",
+                any(feature = "ping-control-local", feature = "ping-wait-api")
+            )),
+            "select one control or wait profile"
+        );
         if cfg!(any(
             feature = "ping-control-local",
             feature = "ping-wait-api"
