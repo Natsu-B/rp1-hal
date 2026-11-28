@@ -309,6 +309,7 @@ fn flush<const CORE: u8>(
         return Ok(());
     }
     let mut context = timer.thread_context()?;
+    // The test model advances its clock through this closure.
     flush_tail(io, end, bits, hz, empty, |_, target| {
         context.delay_accepted(target)
     })
@@ -324,7 +325,7 @@ fn flush_tail<I: Io>(
     mut sleep: impl FnMut(&mut I, Deadline) -> Result<(), crate::timer::Error>,
 ) -> Result<(), Error> {
     let frame = first_tail_ticks(bits, hz);
-    let step = Duration::from_ticks(1_000_000u32.div_ceil(hz).min(3));
+    let step = Duration::from_ticks(crate::timer::TICK_HZ.div_ceil(hz).min(3));
     let mut first = true;
     loop {
         let now = io.now();
@@ -364,7 +365,7 @@ fn first_tail_ticks(bits: u8, hz: u32) -> u32 {
 }
 
 fn frame_delay(bits: u8, hz: u32) -> Duration {
-    Duration::from_ticks((u32::from(bits) * 1_000_000).div_ceil(hz) + 1)
+    Duration::from_ticks((u32::from(bits) * crate::timer::TICK_HZ).div_ceil(hz) + 1)
 }
 
 #[rp1_rt::isram]
@@ -545,6 +546,26 @@ mod tests {
             assert_eq!(armed, targets.len());
             assert!(usize::from(io.probes) <= 2 * armed);
         }
+    }
+
+    #[test]
+    fn slow_tail_probes_before_each_capped_rearm() {
+        let mut io = Tail {
+            tick: 102,
+            idle_at: 206,
+            fault: 0,
+            probes: 0,
+        };
+        let end = Deadline::at(Instant::from_ticks(220));
+        let mut arms = [(197, 1), (200, 3), (203, 5), (206, 7)].into_iter();
+        let result = flush_tail(&mut io, end, 8, 100_000, 100, |io, target| {
+            io.tick = target.instant().ticks();
+            assert_eq!(Some((io.tick, io.probes)), arms.next());
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(arms.next(), None);
+        assert_eq!(io.probes, 8);
     }
 
     #[test]

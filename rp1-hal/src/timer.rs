@@ -10,9 +10,11 @@ pub use wait::{Delay, WaitConfig, WaitContext, WaitTimer};
 #[cfg(test)]
 pub(crate) use wait::{WaitAlarm, wait as test_wait};
 
-pub type Instant = fugit::TimerInstantU64<1_000_000>;
+pub(crate) const TICK_HZ: u32 = 1_000_000;
+
+pub type Instant = fugit::TimerInstantU64<TICK_HZ>;
 pub type Duration = fugit::MicrosDurationU32;
-pub type Instant32 = TimerInstantU32<1_000_000>;
+pub type Instant32 = TimerInstantU32<TICK_HZ>;
 
 const MAX_ARM: u32 = i32::MAX as u32;
 const ALARM0: usize = 0x400a_c010;
