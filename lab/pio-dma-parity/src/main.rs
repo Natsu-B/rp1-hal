@@ -63,14 +63,16 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let pool = p.dma_pool;
     let wait = &mut { p.wait_timer };
     let mut lease = pool.lease(0, SLOT).unwrap();
-    // Pull NOBLOCK substitutes X=0 on an empty TX FIFO. Zero only means idle.
+    // Check TX occupancy before PULL so the idle loop stays clear of TXSTALL.
     let echo = pio_asm!(
         ".wrap_target",
         "again:",
+        "mov y, status",
+        "jmp !y receive",
+        "jmp again",
+        "receive:",
         "pull noblock",
-        "mov y, osr",
-        "jmp !y again",
-        "mov isr, y",
+        "mov isr, osr",
         "push noblock",
         "nop [7]",
         ".wrap",
@@ -509,6 +511,10 @@ fn run_sm<const SM: u8>(
         .clock_divisor_fixed_point(200, 0)
         .build(token)
         .map_err(|_| "SM build")?;
+    // EXECCTRL's MOV STATUS comparator returns all ones when TX has fewer than one word.
+    let execctrl = 0xf000_00d0 + usize::from(SM) * 0x20;
+    write(execctrl, (read(execctrl) & 0x7fff_ffe0) | 1);
+    check(read(execctrl) & 0x1f == 1, "echo TX comparator")?;
     let (mut rx, mut tx) = (rx.into_dma(), tx.into_dma());
     for inbound in [false, true] {
         for n in WORDS {
