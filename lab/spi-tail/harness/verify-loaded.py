@@ -12,6 +12,12 @@ INSTANCES = (2, 5)
 TRIALS = 9000
 
 
+def launch_window():
+    bounds = (Path(__file__).parent / "HW-BOUNDS.md").read_text()
+    (lo, hi), = re.findall(r"^Launch-to-return window: \[(\d+), (\d+)\) µs$", bounds, re.M)
+    return int(lo), int(hi)
+
+
 def fields(line):
     return dict(token.split("=", 1) for token in line.split()[1:])
 
@@ -130,6 +136,9 @@ def score(boot, data, mode):
         assert row["depth"] == "64" and int(row["ctrlr0"], 16) & (1 << 11), row
     results = rows(data, "LOAD_RESULT")
     assert sorted(number(row, "instance") for row in results) == list(INSTANCES), results
+    launches = rows(data, "LOAD_LAUNCH")
+    assert sorted(number(row, "instance") for row in launches) == list(INSTANCES), launches
+    lo, hi = launch_window()
     good = True
     for row in results:
         instance = number(row, "instance")
@@ -141,6 +150,10 @@ def score(boot, data, mode):
                    if count >= cutoff)
         valid = (n == TRIALS and hist[min(worst, 17)] > 0 and not any(hist[min(worst, 17) + 1:])
                  and hist[0] == 0 and row["failed"] == "0")
+        launch, = [stamp for stamp in launches if number(stamp, "instance") == instance]
+        valid &= (number(launch, "lo") == lo and number(launch, "hi") == hi
+                  and lo <= number(launch, "min") <= number(launch, "max") < hi
+                  and launch["outside"] == "0")
         if mode == "default":
             valid &= p99 <= 8 and worst <= 16 and number(row, "irq57") > 0
         else:

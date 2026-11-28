@@ -872,7 +872,8 @@ From the repository root, stage a committed revision with
 `$stage`. In `$stage/source`, build
 `cargo rp1 build --locked -p spi-tail --target thumbv7m-none-eabi --release`
 for the unloaded qualification. Add `--features loaded` for the
-clock-summary workloads. Verify the staged harness with
+clock-summary workloads. The loaded firmware and verifier take the
+launch-to-return interval from `lab/spi-tail/harness/HW-BOUNDS.md`. Verify the staged harness with
 `sha256sum --strict -c SHA256SUMS` in `$stage/harness`.
 Run `python3 verify.py CAPTURE_DIR [BOOT ...]` for the unloaded payloads or
 `python3 verify-loaded.py BOOT_DIR [BOOT_DIR ...]` for the loaded payloads and

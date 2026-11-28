@@ -5,6 +5,7 @@ use rp1_hal::platform::{self, Pcie};
 const HZ: u32 = 1_000_000;
 const TRIALS: usize = 9_000;
 const GAP_US: u32 = 3_000;
+include!(concat!(env!("OUT_DIR"), "/launch_window.rs"));
 
 #[derive(Default)]
 pub(super) struct Samples {
@@ -12,11 +13,20 @@ pub(super) struct Samples {
     pending: u32,
     entries: u32,
     scope_max: u32,
+    launch_min: Option<u32>,
+    launch_max: u32,
+    launch_outside: u32,
 }
 
 impl Samples {
     pub(super) fn residual(&mut self, residual: u32) {
         self.hist[residual.min(17) as usize] += 1;
+    }
+
+    pub(super) fn launch(&mut self, elapsed: u32) {
+        self.launch_min = Some(self.launch_min.map_or(elapsed, |min| min.min(elapsed)));
+        self.launch_max = self.launch_max.max(elapsed);
+        self.launch_outside += u32::from(!LAUNCH_WINDOW.contains(&elapsed));
     }
 
     pub(super) fn deferred_scope(
@@ -48,6 +58,15 @@ pub(super) fn scmi_pending() -> bool {
 fn report<const N: u8, P: CompletePins<N>>(case: &mut Case<N, P>) {
     let stats = core::mem::take(&mut case.stats);
     let samples = core::mem::take(&mut case.load);
+    log!(
+        "LOAD_LAUNCH instance={N} lo={} hi={} min={} max={} outside={}\n",
+        LAUNCH_WINDOW.start,
+        LAUNCH_WINDOW.end,
+        samples.launch_min.unwrap(),
+        samples.launch_max,
+        samples.launch_outside,
+    )
+    .unwrap();
     log!(
         "LOAD_RESULT instance={N} failed={} max_residual={} max_plain={} max_credited_raw={} irq57={} pending={} deferred_entries={} scope_max={} tails={} ge17={} hist=",
         stats.failed, stats.max_residual, stats.max_plain, stats.max_preempted, stats.irq57,

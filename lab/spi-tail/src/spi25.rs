@@ -211,9 +211,14 @@ impl<const N: u8, P: CompletePins<N>> Case<N, P> {
         assert_eq!(TX.load(Relaxed) - tx, 1);
         assert_eq!(STRAY.load(Relaxed) - stray, 0);
         assert_eq!(FAULT.load(Relaxed) - fault, 0);
-        let earliest = burst_us - 1_000_000 / hz - 1;
         let elapsed = returned.wrapping_sub(launch);
-        assert!((earliest..earliest + 100).contains(&elapsed));
+        #[cfg(not(feature = "loaded"))]
+        {
+            let earliest = burst_us - 1_000_000 / hz - 1;
+            assert!((earliest..earliest + 100).contains(&elapsed));
+        }
+        #[cfg(feature = "loaded")]
+        self.load.launch(elapsed);
         assert!(hz != 100_000 || tail_alarms > 0);
         self.tails += usize::from(tail_alarms != 0);
         let flush = platform_trace::Flush {
