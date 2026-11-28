@@ -66,6 +66,16 @@ with its TX FIFO. Reclaim the transfer before using either reserved FIFO.
 TX `try_into_inner` returns the FIFO and stopped SM together after retirement.
 Completion is polled. Check waveform completion separately from TX DMA completion.
 
+**STATIC.** `try_into_inner` halts a running TX SM immediately, even if it is
+still producing a waveform. Wait for the waveform to finish before calling it
+if the full waveform is needed. Halting through cancellation or `try_into_inner`
+disconnects the outputs. The pad or external pull sets the pin level
+independently of the SM's idle level. `PadConfig::OUTPUT_DEFAULT` uses a weak
+pull-down. With no pull, the pin floats. A halt during a high STEP pulse on a
+pin pulled low cuts the pulse short, and a driver may still count it as a step.
+Configure a pad pull or external resistor to the inactive level for STEP and
+similar outputs.
+
 **HW-informed limitation.** Size TX deadlines so the transfer can finish.
 A TX `wait_polling` timeout attempts cancellation. Cancellation disconnects the
 output pads and halts the SM before masking DREQ. With words in flight, expect

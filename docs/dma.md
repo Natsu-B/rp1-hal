@@ -151,16 +151,26 @@ for waveform completion. [RP1 DMA bindings](https://github.com/raspberrypi/linux
 **STATIC.** The borrowed FIFO excludes CPU access and FIFO IRQ waits. Once the transfer has
 retired, `try_cpu` borrows the FIFO for CPU use and `try_into_inner` returns it
 for SM reconfiguration or release. For TX, `try_into_inner` returns the CPU
-FIFO and the stopped SM together. While TX is reserved, the SM cannot be started
-or restarted. The opposite FIFO stays available throughout a transfer.
+FIFO and the stopped SM together. It halts a running SM immediately, even if
+the waveform is still in progress. Wait for waveform completion before calling
+it if the full waveform is needed. While TX is reserved, the SM cannot be
+started or restarted. The opposite FIFO stays available throughout a transfer.
 
 **STATIC.** TX cancellation disconnects the SM's output pads and halts the SM
-before masking DREQ and requesting graceful disable. `try_cancel` does one stop
-check and `cancel_until` rechecks with a timer for up to 1 ms. After the payload
-stops, the driver retires the latched request with a one-word SRAM self-copy.
-Reuse requires terminal proof for both operations. Clear any queued TX data
-before restarting after cancellation. A cancelled RX transfer may have written
-a prefix.
+before masking DREQ and requesting graceful disable. Whenever the TX SM halts,
+including in `try_into_inner`, its pins follow the pad or external pull
+independently of the SM's idle level. `PadConfig::OUTPUT_DEFAULT` uses a weak
+pull-down. With no pull, the pins float. A halt during a high STEP pulse on a
+pin pulled low cuts the pulse short, and a driver may still count it as a step.
+Set a pad pull or external resistor to the inactive level for STEP and similar
+outputs.
+
+`try_cancel` does one stop check and `cancel_until` rechecks with a timer for
+up to 1 ms. After the payload stops, the driver retires the latched request
+with a one-word SRAM self-copy. Reuse requires terminal proof for both
+operations. If cancellation proves the stop and request retirement, clear any
+queued TX data before restarting. A cancelled RX transfer may have written a
+prefix.
 
 `try_complete` returns `None` while proof is pending, including after a stop
 request. `try_reclaim` returns the transfer for a bounded recheck. If the handle

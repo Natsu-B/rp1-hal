@@ -237,6 +237,15 @@ impl<'program, 'pio, const N: u8, I> PioTx<'program, 'pio, N, I> {
     }
 
     /// Return the stopped SM and CPU FIFO after reclaiming the DMA transfer.
+    ///
+    /// **STATIC.** This halts a running SM immediately, even while it is still
+    /// producing a waveform. Wait for the waveform to finish if it must run
+    /// to completion. The outputs disconnect and follow the pad or external
+    /// pull independently of the SM's idle level. `PadConfig::OUTPUT_DEFAULT`
+    /// uses a weak pull-down. With no pull, the pins float. Halting a high STEP
+    /// pulse on a pin pulled low cuts it short, and a driver may still count
+    /// a step. Configure a pad pull or external resistor to the inactive level
+    /// for STEP and similar outputs.
     pub fn try_into_inner(
         self,
     ) -> Result<(StateMachine<'program, 'pio, N, Stopped>, Tx<N, I>), Self> {
@@ -247,6 +256,7 @@ impl<'program, 'pio, const N: u8, I> PioTx<'program, 'pio, N, I> {
     }
 }
 
+// Erase the SM's program and PIO lifetimes from PioTransfer.
 trait HaltTx {
     fn halt(&mut self);
 }
@@ -480,6 +490,13 @@ impl PioTransfer<'_> {
     /// Halt the TX SM, mask DREQ and make one bounded check for a graceful stop.
     /// `Recovering` means proof is missing. With TX data in flight, expect the
     /// claim to remain quarantined until firmware reload if the handle is dropped.
+    ///
+    /// **STATIC.** Halting disconnects the outputs. They follow the pad or
+    /// external pull independently of the SM's idle level.
+    /// `PadConfig::OUTPUT_DEFAULT` uses a weak pull-down. With no pull, the pins
+    /// float. Halting a high STEP pulse on a pin pulled low cuts it short, and a
+    /// driver may still count a step. Configure a pad pull or external resistor
+    /// to the inactive level for STEP and similar outputs.
     pub fn try_cancel(&mut self) -> Result<(), Error> {
         self.cancel(&mut Mmio, Error::Cancelled)
     }

@@ -103,7 +103,7 @@ STATIC size measurement (reference revision `9a41f28`, rustc 1.99.1, release,
 | dma | 39920 | 9232 | 3592 | 96 |
 | ring-dma | 38784 | 10368 | 8028 | 96 |
 
-**STATIC (2026-11-29).** At the PIO DMA review baseline, the standalone
+**STATIC (2026-11-29).** At `2ab2887`, the standalone
 `dma-parity` profile uses 49,056 of 49,152 B of shared SRAM image space,
 leaving 96 B for changes such as the IRQ40 follow-up.
 

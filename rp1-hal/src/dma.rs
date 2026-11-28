@@ -735,7 +735,7 @@ impl Drop for RawTransfer<'_> {
     }
 }
 
-// Keep register operands in the caller to fit the SRAM-only image.
+// Keep the early returns in both macros to preserve the SRAM-only image size.
 macro_rules! prepare_block {
     ($io:ident, $n:ident, $state:ident, $c:ident, $src:expr, $dst:expr, $last:expr) => {
         if *$state != State::Idle {
