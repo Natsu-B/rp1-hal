@@ -34,7 +34,7 @@ STATIC。数値が小さいほど先に実行される。各コアの NVIC は�
 | 0 | proc0 PCIE_OUT (53) | PERSTn 検出時に共有窓を Lost として公開 |
 | 1 | 両コアの構成可能 fault | 終端の記録と封じ込め |
 | 2–4 | 宣言したコアの制御 IRQ | 例: 周期アラーム、PWM |
-| 4 | 所有コアの wait alarm、生成 UART/SPI/I²C/ADC ハンドラ、proc1 の管理 PIO_0/PIO_1 ハンドラ、raw IRQ の既定値 | deadline 通知とデバイス待機の解除 |
+| 4 | 所有コアの wait alarm、生成 UART/SPI/I²C/ADC ハンドラ（SPI2 / SPI5 は proc0）、proc1 の管理 PIO_0/PIO_1 ハンドラ、raw IRQ の既定値 | deadline 通知とデバイス待機の解除 |
 | 5 | 所有コアの生成 IO_BANK0 (0) | Linux からのドアベルを ack し、スレッドを起こす |
 | 6 | proc0 PROC_MISC (57) | SCMI クロック要求を処理して Linux に応答 |
 | 2–7 | 所有コアのアプリ独自 IRQ | `Priority::new` で選択。5 はドアベル、proc0 の 6 は SCMI と同じ優先度で、相互に割り込めない |
@@ -80,14 +80,17 @@ STATIC（`rp1-build`、`cargo-rp1`）: 線は宣言で所有したコアにだ�
 | `pwm0` / `pwm1` | `PWM0: Line<5>` / `PWM1: Line<41>` |
 | `i2c0`〜`i2c3` | `I2C0: Line<7>`、`I2C1: Line<8>`、`I2C2: Line<9>`、`I2C3: Line<10>` |
 | raw `spi0` / `spi1` / `spi3` | `SPIn: Line<{19+n}>` |
+| proc0 の raw SPI2 / SPI5 | `SPI2: Line<21>`、`SPI5: Line<24>` |
 | `timer = ["ALARMn"]` | `TIMER_n: Line<{26+n}>` |
 | `wait_timer = "ALARMn"` | `ProcNResources.wait_timer: WaitTimer` と自動 TIMER_n ハンドラ |
 | UART0〜4 / SPI0・1・3 / I2C0〜3 と同じコアの `wait_timer` | インスタンスの Parts が線を所有し、ISRAM のハンドラを生成 |
+| proc0 の SPI2 / SPI5 と `wait_timer` | Parts が優先度 4 の線を所有し、ISRAM のハンドラを生成 |
 | raw `uart0`〜`uart4` | `UART0: Line<25>`、`UART1`〜`UART4`: 42〜45 |
 | `adc` と同じコアの `wait_timer` | `rp1::AdcParts` が線を所有し、ISRAM の ADC_FIFO ハンドラを生成 |
 | raw `adc` | `ADC_FIFO: Line<52>` |
 
-- 生成と ELF 検査は `rp1_build::board::irq_routes()` を共用する。SPI2 / SPI5 は実機の受入条件を満たさなかったためポーリングを継続する（§4）。
+- 生成と ELF 検査は `rp1_build::board::irq_routes_for()` を共用する。SPI2 / SPI5 の IRQ 公開は proc0 に限る（§4）。
+  proc1 はポーリングを使う。
 - `cargo rp1 check` / `build` は、既定ハンドラ以外のベクタを note の OWNERSHIP と照合する。所有しない線や
   表に無い線にハンドラを置くとビルドエラー。
 - 渡さない線: `log` の UART0、`host_irq = true` のときの `TIMER_3`、システム用の PCIE_OUT（53）・
@@ -164,7 +167,7 @@ NVIC だけを見ている。proc1 で受けたのは TIMER_1・IO_BANK0・SPI0 
 | SPI0 / SPI1 / SPI3（19 / 20 / 22） | DW SSI 内部ループバックで proc0 の RX / TX IRQ、データ一致、タイムアウト後の転送を確認。SPI3 の 1 MHz 復帰時間は 2 起動中 1 回で上限 3 µs 超過（17 µs） | HW（2026-11） |
 | critical section | 割り込みと競合させて torn 0、最長マスク 4 µs 以下 | HW（同上） |
 | I2C0 / I2C2 / I2C3（7 / 9 / 10）、SPI1 / SPI3（20 / 22） | TX FIFO 空を源に、`+0x108` 閉で 0/3、開で 3/3 | HW（2026-11、2 種のイメージで各 2 起動、同じ結果） |
-| SPI2 / SPI5（21 / 24） | ピンを mux せず proc0 で掃引。TX FIFO 空を源に `+0x108` 閉で 0/3、開で 3/3。開で対応する pending bit だけが新たに立つ。内部ループバックで RX / TX IRQ と deadline 後の再アームを確認 | HW（2026-11-28、cold boot 2 回） |
+| SPI2 / SPI5（21 / 24） | proc0 で公開。各線で `+0x108` 閉 0/6、開 6/6。開で対象の pending bit だけが新たに立った。全 54 パッドの一致、内部ループバック、deadline と再アームを確認。各 18,000 flush の残差は最大 3 µs、計測区間内の IRQ57 は 0 回 | HW（2026-11-28、優先度変更後、cold boot 2 回） |
 | I2C2 / I2C3（9 / 10） | オープンドレインのジャンパ配線で TX_ABRT を proc0 に配送し、AddressNack を確認 | HW（2026-11） |
 | ADC_FIFO（52） | force と内部温度の実変換の両方で 3/3 | HW（同上） |
 | PWM1（41） | force で 3/3 | HW（同上） |
@@ -177,9 +180,11 @@ NVIC だけを見ている。proc1 で受けたのは TIMER_1・IO_BANK0・SPI0 
 | PIO_0 / PIO_1（50 / 51） | 個別 force で両コアの pending を観測し、proc1 の ISR に配送。各線・各 SM の RX not-empty / TX not-full とタイムアウト後の再転送を確認 | HW（2026-11-28、cold boot 2 回、idle と Linux・SCMI・ネットワーク負荷、`lab/pio-irq-parity`）。公開は proc1 |
 | DMA（40）、CLOCKS（59）、VBUS（60） | 安全な刺激が無く未確認 | 公開しない |
 
-SPI2 / SPI5 の掃引前後は全 54 パッドの GPIO CTRL と PADS 値が一致した。Linux 起動中の比較では
-バンク 1 / 2 の値が変わり、全パッド一致の受入条件は不成立だった。SPI2 の早期 1 MHz flush は上限が
-26 µs で、計測した SCMI の重複 21 µs を差し引くと 5 µs となり、3 µs の条件を超えた（HW）。
+初回の SPI2 / SPI5 の掃引でも同じ proc0 の pending bit を観測した。Linux 起動中にバンク 1 / 2 の値が
+変わり、全パッド一致の受入条件は不成立だった。SPI2 の早期 1 MHz flush は上限が 26 µs で、
+計測した SCMI の重複 21 µs を差し引くと 5 µs となり、3 µs の条件を超えた（HW）。
+優先度変更後は Linux 起動時の変化を記録し、最初と最後の SPI レジスタアクセスを挟む区間で全パッドを比較した。
+SPI に割り当て可能な 10 パッドは全フェーズで GPIO CTRL と PADS の一致を確認した（HW）。
 
 PWM0 と TIMER_3 は試作ファームでの観測を根拠に `IRQ_VERIFIED` に入れて公開している。線の配線は RP1 の
 ものなのでファームが変わっても同じはず（HYP）だが、rp1-hal で再確認するまで regdb ではこの 2 本を `static` にしてある。

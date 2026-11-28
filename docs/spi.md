@@ -5,7 +5,8 @@ embedded-hal 1.0 `SpiBus<u8 | u16 | u32>` and `SpiDevice`. The IRQ binding
 and wait alarm belong to the declaring core. When the same core declares
 `spi0` and `wait_timer`, the generator emits the ISRAM dispatcher and
 returns `rp1::Spi0Parts` with the IRQ capability. All supported controllers offer
-the same synchronous traits through explicit `spi.polling()`. SPI2 and SPI5 expose polling only.
+the same synchronous traits through explicit `spi.polling()`. SPI2 and SPI5 also offer
+managed IRQ waits on proc0. Their proc1 declarations use polling.
 
 ```toml
 [package.metadata.rp1]
@@ -171,9 +172,9 @@ the RP1 `+0x108` output gate and unmasks the selected sources.
 |---|---|
 | SPI0 | HW, IRQ waits, internal loopback, wire idle and deadline re-arm |
 | SPI1 | HW, DW SSI loopback, RX/TX IRQs, shifter idle and deadline re-arm |
-| SPI2 | HW, IRQ21 sweep and detached internal loopback. The full-pad equality and early 1 MHz flush gates failed. Polling remains the public route. |
+| SPI2 | HW, proc0 IRQ21, detached SRL, deadline and re-arm, unchanged GPIO CTRL and PADS, and 18,000 flushes with a 3 µs maximum residual. |
 | SPI3 | HW, DW SSI loopback, RX/TX IRQs and deadline re-arm. The 1 MHz idle-lag gate failed on one of two original boots (17 µs against 3 µs). |
-| SPI5 | HW, IRQ24 sweep and detached internal loopback. All 18,000 flushes met the 3 µs bound after measured IRQ overlap credit. The full-pad equality gate failed during Linux boot. Polling remains the public route. |
+| SPI5 | HW, proc0 IRQ24, detached SRL, deadline and re-arm, unchanged GPIO CTRL and PADS, and 18,000 flushes with a 3 µs maximum residual. |
 
 STATIC (2026-11-27). `lab/spi-parity` checks internal loopback, RX/TX delivery,
 timeouts, shifter idle and sensed CS levels with the RP1 timer.

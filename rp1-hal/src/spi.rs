@@ -293,7 +293,7 @@ pub struct Controller {
 /// Marker for a controller whose IRQ is available to the application.
 pub struct NoIrq;
 
-/// A configured controller. Use [`Spi::blocking`] on SPI0, or select [`Spi::polling`].
+/// A configured controller. Use [`Spi::blocking`] with a managed IRQ, or [`Spi::polling`].
 /// Each `SpiBus` call checks once that clk_sys still matches, before any
 /// FIFO access. This includes a whole `transfer_in_place` buffer. A [`Device`]
 /// checks once for an entire transaction.

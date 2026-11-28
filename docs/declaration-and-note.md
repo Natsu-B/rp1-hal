@@ -97,7 +97,7 @@ on_conflict = "disable"                   # "disable"（既定）| "refuse"。�
 ```
 
 - 所有は**ブロックのインスタンス単位**で 1 つ（`proc0` / `proc1` / Linux）。宣言に書かれていないインスタンスとピンは Linux のもの。
-- インスタンスのキー: `uart0`..`uart4`、`i2c0`..`i2c3`、`spi0`/`spi1`/`spi3`/`spi5`、`adc`、`pwm0`/`pwm1`、`dma`。信号名: UART `tx rx`、
+- インスタンスのキー: `uart0`..`uart4`、`i2c0`..`i2c3`、`spi0`/`spi1`/`spi2`/`spi3`/`spi5`、`adc`、`pwm0`/`pwm1`、`dma`。信号名: UART `tx rx`、
   I2C `sda scl`、SPI `sck mosi miso`（すべて必須）。UART の `cts`/`rts` は RP1 側のフロー制御が未実装なので、`proc0`/`proc1` では
   E4（`UART flow control is not supported yet`）。そのピンを GPIO として使うなら `gpio` に書く。`linux.keep` では Linux のフロー制御
   ピンとして書ける（機能表で検査し、保護する）。
@@ -153,7 +153,7 @@ notify = "irq"
 
 | 種類 | 名前の例 | 単位 | 付いてくるもの |
 |---|---|---|---|
-| インスタンス | `uart0`..`uart4`、`i2c0`..`i2c3`、`spi0`/`spi1`/`spi3`/`spi5`、`adc` | インスタンス全体。信号ごとのピン | IRQ 線、リセットビット、クロック、ラッパー `+0x108`、割り当てたピン |
+| インスタンス | `uart0`..`uart4`、`i2c0`..`i2c3`、`spi0`/`spi1`/`spi2`/`spi3`/`spi5`、`adc` | インスタンス全体。信号ごとのピン | IRQ 線、リセットビット、クロック、ラッパー `+0x108`、割り当てたピン |
 | ブロックの一部 | `timer = ["ALARM0".."ALARM3"]` | アラーム単位。タイマーの計数値は全員が読める | 該当 IRQ（26..29） |
 | ピン | `gpio = [..]`、`gpio_irq = [..]` | ピン単位（funcsel、pad、SYS_RIO、イベント選択） | — |
 | RP1 → Linux 割り込み | `host_irq = true`（1 コアだけ） | MSI-X vector 29 の `MSIX_CFG.TEST`（`TIMER.ALARM3` も所有） | リソース `host_irq: rp1_link::notify::HostIrq`、そのコアの `notify = "irq"` rp1-to-linux 端点、overlay の `rp1:irq` UIO |
@@ -180,6 +180,7 @@ STATIC（2026-11-27）: `ProcNResources.irq` は、宣言でそのコアに割�
 | raw `uart0`..`uart4` | IRQ25（UART0）、IRQ42〜45（UART1〜4） |
 | raw `i2c0`..`i2c3` | `I2Cn: Binding<BlockIrq<ID>, {7+n}, CORE>` |
 | raw `spi0` / `spi1` / `spi3` | `SPIn: Binding<BlockIrq<ID>, {19+n}, CORE>` |
+| proc0 の raw `spi2` / `spi5` | `SPI2: Binding<BlockIrq<18>, 21, 0>`、`SPI5: Binding<BlockIrq<21>, 24, 0>` |
 | `pwm0` / `pwm1` | `PWM0: Binding<BlockIrq<48>, 5, CORE>` / `PWM1: Binding<BlockIrq<49>, 41, CORE>` |
 | `adc` と同じコアの `wait_timer` | `rp1::AdcParts` が線を所有し、ADC_FIFO ハンドラを生成 |
 | raw `adc` | `ADC_FIFO: Binding<BlockIrq<ID>, 52, CORE>` |
@@ -188,7 +189,7 @@ STATIC（2026-11-27）: `ProcNResources.irq` は、宣言でそのコアに割�
 
 STATIC: 生成と ELF 検査は `rp1-build::board::irq_routes_for()` を共用する。
 proc1 の `custom_pio_handler = true` は両方の PIO 線をアプリに渡し、両方のハンドラを要求する。
-SPI2 と SPI5 はポーリング専用。公開する線の実機根拠と I2C / SPI の出力イネーブルは
+SPI2 / SPI5 は proc0 に IRQ を公開する。proc1 はポーリング。公開する線の実機根拠と I2C / SPI の出力イネーブルは
 [割り込み](interrupts.md)を参照。
 
 `gpio_irq` のピンは通常の `pins.gpioN` と別に割り込み権限を持つ。両コアがそれぞれ `gpio_irq` を宣言すると、
@@ -209,7 +210,7 @@ IRQ53/57 はプラットフォーム専用。ハンドラを定義せず線を�
 GPIO との共有や独自処理が必要な場合は `custom_doorbell_handler = true` を宣言し、
 そのコアの `IO_BANK0` で `doorbell.ack_and_signal()` と各 GPIO source を処理する。
 
-STATIC: UART0–4、SPI0/1/3、I2C0–3 は同じコアの `wait_timer` で
+STATIC: UART0–4、SPI0/1/3、I2C0–3 と proc0 の SPI2/5 は同じコアの `wait_timer` で
 インスタンスの IRQ ハンドラを生成し、初期化後に `blocking(&mut p.wait_timer)` を使う。
 `custom_uart1_handler = true` などで raw IRQ を選べる。そのコアに対応する
 `#[interrupt(procN)] fn UART1()` などが必要になる。

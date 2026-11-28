@@ -28,7 +28,8 @@ macro_rules! drivers {
 pub(crate) const DRIVERS: &[DriverIrq] = drivers! {
     "uart": "uart0" => "UART0", "uart1" => "UART1", "uart2" => "UART2",
         "uart3" => "UART3", "uart4" => "UART4";
-    "spi": "spi0" => "SPI0", "spi1" => "SPI1", "spi3" => "SPI3";
+    "spi": "spi0" => "SPI0", "spi1" => "SPI1", "spi2" => "SPI2",
+        "spi3" => "SPI3", "spi5" => "SPI5";
     "i2c": "i2c0" => "I2C0", "i2c1" => "I2C1", "i2c2" => "I2C2", "i2c3" => "I2C3";
     "adc": "adc" => "ADC_FIFO";
     "pio": "pio" => "PIO_0", "pio" => "PIO_1";
@@ -80,8 +81,11 @@ mod tests {
     #[test]
     fn driver_bindings_match_the_board_and_pac() {
         for driver in DRIVERS {
-            let line = driver.line(1).unwrap().unwrap();
-            assert_eq!(driver.line(0).unwrap().is_some(), driver.module != "pio");
+            let proc0 = driver.line(0).unwrap();
+            let proc1 = driver.line(1).unwrap();
+            assert_eq!(proc0.is_some(), driver.module != "pio");
+            assert_eq!(proc1.is_some(), !matches!(driver.vector, "SPI2" | "SPI5"));
+            let line = proc0.or(proc1).unwrap();
             assert_eq!(rp1_pac::INTERRUPT_NAMES[usize::from(line.irq)], line.name);
             assert!(driver.number(line).is_ok());
         }

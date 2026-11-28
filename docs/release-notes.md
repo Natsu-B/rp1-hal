@@ -336,7 +336,7 @@ const arguments when naming an adapter type.
 | SPI or I²C | `Blocking<'a, Pins, CORE, N>` | `Blocking<'a, N, Pins, CORE>` |
 | UART, including the half adapters | `Blocking<'a, CORE, N>` | `Blocking<'a, N, CORE>` |
 
-SPI2 and SPI5 use polling. Their managed IRQ and raw `p.irq.SPI2` /
+Before the IRQ-priority rerun, SPI2 and SPI5 used polling. Their managed IRQ and raw `p.irq.SPI2` /
 `p.irq.SPI5` routes and `custom_spi2_handler` / `custom_spi5_handler`
 declaration keys were removed.
 
@@ -345,6 +345,19 @@ observed IRQ21 for SPI2 and IRQ24 for SPI5. Internal loopback confirmed IRQ
 delivery and timeout recovery. The full-pad equality gate failed during Linux
 boot. SPI2 also exceeded the 3 µs idle-to-return bound after measured
 SCMI overlap was deducted.
+
+## SPI2 and SPI5 IRQ qualification
+
+HW (2026-11-28, two cold boots). SPI2 (IRQ21) and SPI5 (IRQ24) passed the
+proc0 NVIC sweep, detached loopback, deadline and re-arm tests, and all-pad
+equality. Each controller completed 18,000 flushes with a 3 µs maximum residual
+and zero IRQ57 entries in the measured scopes.
+
+STATIC. On proc0, declare `spi2` or `spi5` with `wait_timer` for managed IRQ
+waits. Set `custom_spi2_handler = true` or `custom_spi5_handler = true` for
+the matching raw binding and supply the proc0 handler. A managed declaration
+generates Parts with an IRQ capability. Update explicit Parts and driver type
+annotations accordingly. Proc1 declarations use polling.
 
 ## Interrupt priorities
 

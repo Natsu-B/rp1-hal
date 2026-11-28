@@ -13,7 +13,9 @@ driver_irq::device_irq!(SpiSource, Io, wait_device,
     (timer: &mut WaitTimer, io: &mut Mmio, mask: u32, end: Deadline) -> Result<u32, Error>;
     0 => Spi0, SPI0;
     1 => Spi1, SPI1;
+    2 => Spi2, SPI2;
     3 => Spi3, SPI3;
+    5 => Spi5, SPI5;
 );
 
 /// # Safety
@@ -449,7 +451,16 @@ mod tests {
     fn instance_routes_match_register_base_and_clock() {
         use crate::pac;
 
-        assert_eq!(IRQ_ROUTES, &[(0, 16, 19), (1, 17, 20), (3, 19, 22)]);
+        assert_eq!(
+            IRQ_ROUTES,
+            &[
+                (0, 16, 19),
+                (1, 17, 20),
+                (2, 18, 21),
+                (3, 19, 22),
+                (5, 21, 24)
+            ]
+        );
         for (n, address, clock) in [
             (0, pac::SPI0::PTR, pac::SPI0::CLOCK_DEPENDENCY),
             (1, pac::SPI1::PTR, pac::SPI1::CLOCK_DEPENDENCY),

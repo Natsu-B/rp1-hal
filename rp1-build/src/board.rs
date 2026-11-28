@@ -166,10 +166,22 @@ pub const IRQ_VERIFIED: &[VerifiedIrq] = &[
         cores: 0b11,
     },
     VerifiedIrq {
+        name: "SPI2",
+        irq: 21,
+        owner: IrqOwner::Instance(BlockId::Spi2),
+        cores: 0b01,
+    },
+    VerifiedIrq {
         name: "SPI3",
         irq: 22,
         owner: IrqOwner::Instance(BlockId::Spi3),
         cores: 0b11,
+    },
+    VerifiedIrq {
+        name: "SPI5",
+        irq: 24,
+        owner: IrqOwner::Instance(BlockId::Spi5),
+        cores: 0b01,
     },
     VerifiedIrq {
         name: "UART0",
