@@ -182,6 +182,13 @@ the channel within the test bounds, with stop proof by 28 µs. The two
 stalled TX probes retained quarantine. The boot-1 load overlap was verified
 by re-parsing its intact raw capture. [Gate D checks](../lab/pio-dma-parity/verify.py)
 
+**HW · 2026-11-29 · rebased `839bf7e`.** Two further cold boots passed the
+same split-FIFO matrix idle and loaded. All 16,000 transfers were exact in
+11–3,353 µs. All 400 RX aborts retired and reused the channel, with stop
+proof by 27 µs. Both stalled TX probes retained quarantine. The frozen
+verifiers accepted both raw captures and load overlaps during the run.
+[Gate D checks](../lab/pio-dma-parity/verify.py)
+
 **HW · 2026-11-29 · rebased `c055d99`.** An unassisted one-word TX cancel
 started with a full FIFO and a running SM. The SM consumed the prefill.
 The channel returned `Recovering` with no terminal interrupt status.
