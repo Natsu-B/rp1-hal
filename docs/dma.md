@@ -185,8 +185,10 @@ by re-parsing its intact raw capture. [Gate D checks](../lab/pio-dma-parity/veri
 **HW · 2026-11-29 · rebased `c055d99`.** An unassisted one-word TX cancel
 started with a full FIFO and a running SM. The SM consumed the prefill.
 The channel returned `Recovering` with no terminal interrupt status.
-Unassisted TX cancel and reuse remains unverified. Graceful disable needs
-the destination to accept prefetched words. [DesignWare databook §2.15.4](https://picture.iczhiku.com/resource/eetop/wyKEEOUFJDggQnvB.pdf#page=91)
+Graceful disable needs the destination to accept prefetched words. A
+second probe tried to suspend a one-word block before enabling the channel.
+It observed DONE without CH_SUSPENDED and ended without a valid abort.
+TX cancel and reuse remains unverified. [DesignWare databook §2.15.4](https://picture.iczhiku.com/resource/eetop/wyKEEOUFJDggQnvB.pdf#page=91)
 
 ## Cancellation and the abort register
 
