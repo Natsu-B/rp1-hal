@@ -20,12 +20,12 @@ impl<Tx: Message, Rx: Message, N: Notify, W: Wake> Channel<Tx, Rx, N, W> {
         self.tx.send_slice(values)
     }
 
-    /// Take the oldest message, if any.
+    /// Take the oldest message, if any. See [`RingRx::recv`] for IRQ context requirements.
     pub fn recv(&mut self) -> Result<Option<Rx>, Error> {
         self.rx.recv()
     }
 
-    /// Take up to `out.len()` messages.
+    /// Take up to `out.len()` messages. See [`RingRx::recv`] for IRQ context requirements.
     pub fn recv_into(&mut self, out: &mut [Rx]) -> Result<usize, Error> {
         self.rx.recv_into(out)
     }
@@ -56,5 +56,19 @@ impl<Tx: Message, Rx: Message, N: Notify, W: Wake> Channel<Tx, Rx, N, W> {
     /// Take independent ownership of the two rings.
     pub fn split(self) -> (RingTx<Tx, N>, RingRx<Rx, W>) {
         (self.tx, self.rx)
+    }
+}
+
+impl<Tx, Rx, N, const PIN: u8, const CORE: u8>
+    Channel<Tx, Rx, N, crate::notify::TicketDoorbell<PIN, CORE>>
+{
+    /// Number of failed attempts to pulse the owned vector for credit.
+    pub fn credit_pulse_failures(&self) -> u32 {
+        self.rx.credit_pulse_failures()
+    }
+
+    /// Retry a failed local credit pulse from this channel's vector owner.
+    pub fn retry_credit(&mut self) -> Result<bool, Error> {
+        self.rx.retry_credit()
     }
 }

@@ -6,6 +6,9 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 mod channel;
 mod mmio;
 pub mod notify;

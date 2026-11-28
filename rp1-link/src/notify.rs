@@ -389,8 +389,7 @@ pub unsafe fn __startup_owner_irq<const PIN: u8>() {
 
 fn on_startup_kick<const PIN: u8>(deliver: impl FnOnce()) {
     let kick = unsafe { Doorbell::<PIN, 1>::new() };
-    if kick.is_pending() {
-        kick.__ack_and_signal_wake();
+    if kick.ack_pending() {
         deliver();
     }
 }
@@ -454,8 +453,7 @@ pub struct TicketIrq {
     pub(crate) credit: Option<Waiter<Session, LiveSession>>,
     data: *mut u8,
     ctrl: *mut u8,
-    pulse_pending: bool,
-    pulse_failures: u32,
+    pulse: Pulse,
 }
 
 impl TicketIrq {
@@ -473,8 +471,7 @@ impl TicketIrq {
             credit,
             data,
             ctrl,
-            pulse_pending: false,
-            pulse_failures: 0,
+            pulse: Pulse::default(),
         })
     }
 
@@ -491,28 +488,40 @@ impl TicketIrq {
     }
 
     fn requested_head<T: Message>(ctrl: *const u8, ring: &shm::RingTx<T>) -> bool {
-        let head = unsafe {
-            ctrl.add(shm::wake::RPC_WAIT_HEAD)
-                .cast::<u32>()
-                .read_volatile()
-        };
-        u32::from_le(head) == ring.head() && !ring.all_consumed()
+        Self::load_ctrl(ctrl, shm::wake::RPC_WAIT_HEAD) == ring.head() && !ring.all_consumed()
+    }
+
+    fn load_ctrl(ctrl: *const u8, offset: usize) -> u32 {
+        u32::from_le(unsafe { ctrl.add(offset).cast::<u32>().read_volatile() })
     }
 
     pub(crate) fn retry(&mut self) -> bool {
-        if !self.pulse_pending {
-            return false;
-        }
-        if VectorOwner::pulse_owned().is_err() {
-            self.pulse_failures = self.pulse_failures.saturating_add(1);
-            return false;
-        }
-        self.pulse_pending = false;
-        true
+        self.pulse.retry()
     }
 
     pub(crate) fn pulse_failures(&self) -> u32 {
-        self.pulse_failures
+        self.pulse.failures
+    }
+}
+
+#[derive(Default)]
+struct Pulse {
+    pending: bool,
+    failures: u32,
+}
+
+impl Pulse {
+    #[rp1_rt::isram]
+    fn retry(&mut self) -> bool {
+        if !self.pending {
+            return false;
+        }
+        if VectorOwner::pulse_owned().is_err() {
+            self.failures = self.failures.saturating_add(1);
+            return false;
+        }
+        self.pending = false;
+        true
     }
 }
 
@@ -527,7 +536,7 @@ impl sealed::Notify for TicketIrq {
         match self.publisher.publish(|| {
             let _ = unsafe { self.data.cast::<u32>().read_volatile() };
         }) {
-            Ok(fresh) => self.pulse_pending |= fresh,
+            Ok(fresh) => self.pulse.pending |= fresh,
             Err(_) => return false,
         }
         self.retry()
@@ -553,13 +562,7 @@ impl sealed::Notify for TicketIrq {
 
     #[inline(always)]
     fn wake_requested<T: Message>(&mut self, _: sealed::Token, ring: &shm::RingTx<T>) -> bool {
-        let arm = unsafe {
-            self.ctrl
-                .add(shm::wake::RX_WAIT)
-                .cast::<u32>()
-                .read_volatile()
-        };
-        if u32::from_le(arm) & 1 == 0 {
+        if Self::load_ctrl(self.ctrl, shm::wake::RX_WAIT) & 1 == 0 {
             return false;
         }
         let fresh = self.publisher.publish_if(
@@ -569,13 +572,13 @@ impl sealed::Notify for TicketIrq {
             || Self::requested_head(self.ctrl, ring),
         );
         if let Ok(fresh) = fresh {
-            self.pulse_pending |= fresh;
+            self.pulse.pending |= fresh;
         }
         self.retry()
     }
 }
 
-#[rp1_rt::cold]
+#[rp1_rt::isram]
 fn reserve_credit(
     ticket: &mut Waiter<Session, LiveSession>,
     mut free: u32,
@@ -598,22 +601,12 @@ fn reserve_credit(
     Ok(free)
 }
 
-#[rp1_rt::cold]
-fn publish_credit<T: Message>(
-    ticket: &mut Publisher<Session, LiveSession>,
-    ring: &shm::RingRx<T>,
-) -> Result<(), Error> {
-    if ring.publish_credit(ticket).map_err(|_| Error::Reset)? {
-        let _ = VectorOwner::pulse_owned();
-    }
-    Ok(())
-}
-
 /// The v3 downlink reader pairs the existing force-level ISR with v3 RX tickets.
 #[doc(hidden)]
 pub struct TicketDoorbell<const PIN: u8, const CORE: u8> {
     pub(crate) ticket: Option<Waiter<Session, LiveSession>>,
     credit: Option<Publisher<Session, LiveSession>>,
+    credit_pulse: Pulse,
     scope: Session,
 }
 
@@ -638,8 +631,18 @@ impl<const PIN: u8, const CORE: u8> TicketDoorbell<PIN, CORE> {
         Ok(Self {
             ticket,
             credit,
+            credit_pulse: Pulse::default(),
             scope,
         })
+    }
+
+    pub(crate) fn credit_pulse_failures(&self) -> u32 {
+        self.credit_pulse.failures
+    }
+
+    pub(crate) fn retry_credit(&mut self) -> Result<bool, Error> {
+        sealed::Wake::check(self, sealed::Token(()))?;
+        Ok(self.credit_pulse.retry())
     }
 }
 
@@ -667,7 +670,8 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for TicketDoorbell<PIN, CORE> {
         ring: &shm::RingRx<T>,
     ) -> Result<(), Error> {
         if let Some(credit) = &mut self.credit {
-            publish_credit(credit, ring)?;
+            self.credit_pulse.pending |= ring.publish_credit(credit).map_err(|_| Error::Reset)?;
+            self.credit_pulse.retry();
         }
         Ok(())
     }
@@ -743,10 +747,27 @@ fn drain_requests<T: Message>(
 }
 
 // Each core has its own DSRAM copy. Only its doorbell ISR updates it.
+#[cfg(not(test))]
 static DOORBELL_EVENTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+#[cfg(test)]
+std::thread_local! {
+    static DOORBELL_EVENTS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
 pub(crate) fn doorbell_events() -> u32 {
-    DOORBELL_EVENTS.load(core::sync::atomic::Ordering::Relaxed)
+    #[cfg(not(test))]
+    return DOORBELL_EVENTS.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    DOORBELL_EVENTS.get()
+}
+
+fn record_doorbell_event() {
+    let next = doorbell_events().wrapping_add(1);
+    #[cfg(not(test))]
+    DOORBELL_EVENTS.store(next, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    DOORBELL_EVENTS.set(next);
 }
 
 /// Linux's doorbell for core CORE: the `PROCn_INTF` force bit of bank-0 pin PIN, declared as
@@ -790,23 +811,28 @@ impl<const PIN: u8, const CORE: u8> Doorbell<PIN, CORE> {
     /// Acknowledge the doorbell and wake threads waiting for the link on either core.
     ///
     /// Call first in a custom `IO_BANK0` handler on this core, then service the GPIO pins.
+    /// A GPIO-only interrupt leaves the link event count unchanged.
     #[inline]
     pub fn ack_and_signal(self) {
-        self.ack();
-        rp1_rt::send_event();
+        self.ack_pending();
     }
 
-    /// Experimental v3 ISR entry: complete the CLR in this bank before signaling.
+    /// Experimental v3 ISR entry used by generated handlers.
     #[doc(hidden)]
     pub fn __ack_and_signal_wake(self) {
+        self.ack_and_signal();
+    }
+
+    fn ack_pending(self) -> bool {
+        if !self.is_pending() {
+            return false;
+        }
         self.ack();
         let _ = read(Self::INTF);
-        DOORBELL_EVENTS.store(
-            doorbell_events().wrapping_add(1),
-            core::sync::atomic::Ordering::Relaxed,
-        );
+        record_doorbell_event();
         // send_event completes the bank read before signaling.
         rp1_rt::send_event();
+        true
     }
 
     /// Force this core's own doorbell bit: the handler runs again (after [`Progress::More`]).
@@ -1135,9 +1161,29 @@ mod tests {
         bell.__ack_and_signal_wake();
         assert_eq!(
             fake::take(),
-            [Write(Bell::INTF_CLR, Bell::BIT), Read(Bell::INTF)]
+            [
+                Read(Bell::INTF),
+                Write(Bell::INTF_CLR, Bell::BIT),
+                Read(Bell::INTF)
+            ]
         );
         assert!(!bell.is_pending());
+    }
+
+    #[test]
+    fn custom_doorbell_dispatch_counts_only_a_pending_force() {
+        type Bell = Doorbell<27, 1>;
+        use crate::mmio::fake;
+        fake::alias(Bell::INTF_CLR, Bell::INTF, false);
+        let bell = unsafe { Bell::new() };
+        let before = doorbell_events();
+        fake::set(Bell::INTF, 1 << 22);
+        bell.ack_and_signal();
+        assert_eq!(doorbell_events(), before);
+        fake::set(Bell::INTF, Bell::BIT | (1 << 22));
+        bell.ack_and_signal();
+        assert_eq!(doorbell_events(), before + 1);
+        assert_eq!(fake::read(Bell::INTF), 1 << 22);
     }
 
     #[test]
@@ -1272,6 +1318,22 @@ mod credit_tests {
     }
 
     #[test]
+    fn writer_reservation_rechecks_after_publishing_its_arm() {
+        let live: LiveSession = || Session::new(4, 2);
+        let mut mem = RingMemory::wrapping();
+        let (_, _, words) = mem.ends();
+        let mut ticket = unsafe { words.waiter(live().unwrap(), live) }.unwrap();
+        assert_eq!(
+            reserve_credit(&mut ticket, 0, || {
+                assert_eq!(mem.data[shm::wake::CREDIT_WAIT / 4] & 1, 1);
+                1
+            }),
+            Ok(1)
+        );
+        assert_eq!(mem.data[shm::wake::CREDIT_WAIT / 4] & 1, 0);
+    }
+
+    #[test]
     fn full_channel_reserves_replies_and_releases_wrapping_request_batches() {
         use shm::wake::{CREDIT_ACK, CREDIT_SEQ, CREDIT_WAIT, RX_WAIT};
         let link_base = LINK_START as usize;
@@ -1321,6 +1383,8 @@ mod credit_tests {
         assert_eq!(replies.pop().unwrap(), Some(0));
         assert!(replies.publish_credit(&mut peer_publish).unwrap());
         assert_eq!(up.ctrl[CREDIT_SEQ / 4], up.data[CREDIT_WAIT / 4]);
+        fake::set(TIMER_INTS, ALARM_BIT);
+        fake::take();
         assert_eq!(
             channel.respond(16, |n| {
                 assert_eq!(n, 1);
@@ -1331,6 +1395,12 @@ mod credit_tests {
         assert_eq!(down.ctrl[shm::TAIL / 4], u32::MAX);
         assert_eq!(up.data[CREDIT_ACK / 4], up.ctrl[CREDIT_SEQ / 4]);
         assert!(peer_wait.acknowledge().unwrap());
+        assert_eq!(channel.credit_pulse_failures(), 1);
+        assert!(!fake::take().contains(&fake::Access::Write(MSIX_CFG_SET, MSIX_CFG_TEST)));
+        fake::set(TIMER_INTS, 0);
+        assert_eq!(channel.retry_credit(), Ok(true));
+        assert_eq!(channel.retry_credit(), Ok(false));
+        assert_eq!(channel.credit_pulse_failures(), 1);
         assert!(fake::take().contains(&fake::Access::Write(MSIX_CFG_SET, MSIX_CFG_TEST)));
 
         let mut batch = [0; 16];

@@ -150,6 +150,9 @@ impl<T: Message, W: Wake> RingRx<T, W> {
         Self { ring, wake }
     }
     /// Take the oldest message, if any.
+    ///
+    /// On strict IRQ rings, use thread mode. Publishing returned credit can
+    /// perform a PCIe readback and must stay out of a control ISR.
     #[inline(always)]
     pub fn recv(&mut self) -> Result<Option<T>, Error> {
         self.wake.check(Token(()))?;
@@ -159,6 +162,7 @@ impl<T: Message, W: Wake> RingRx<T, W> {
         result
     }
     /// Take up to `out.len()` messages with one `tail` store. Returns how many.
+    /// The same strict IRQ context requirement as [`Self::recv`] applies.
     #[inline(always)]
     pub fn recv_into(&mut self, out: &mut [T]) -> Result<usize, Error> {
         self.wake.check(Token(()))?;
@@ -188,7 +192,8 @@ impl<T: Message, W: Wake> RingRx<T, W> {
     /// marked awake first and the ring armed and re-checked at the end: [`Progress::Idle`]
     /// means empty and armed. [`Progress::More`] means the budget ran out and the ring is not
     /// armed, so no doorbell comes for what remains: drain again, or raise the doorbell. On an
-    /// error the ring is not armed.
+    /// error the ring is not armed. The same strict IRQ context requirement as [`Self::recv`]
+    /// applies.
     #[inline(always)]
     pub fn drain(&mut self, max: u32, mut f: impl FnMut(T)) -> Result<Progress, Error> {
         self.try_drain(max, |value| {
@@ -514,5 +519,18 @@ mod tests {
         assert_eq!(rx.recv(), Ok(None));
         assert_eq!(memory.waiting(), 0);
         assert_eq!(fake::take(), []);
+    }
+}
+
+impl<T, const PIN: u8, const CORE: u8> RingRx<T, crate::notify::TicketDoorbell<PIN, CORE>> {
+    /// Number of failed attempts to pulse the owned vector for credit.
+    pub fn credit_pulse_failures(&self) -> u32 {
+        self.wake.credit_pulse_failures()
+    }
+
+    /// Retry a failed local credit pulse while the SHM window is live.
+    /// Call from the vector owner before blocking or after another event.
+    pub fn retry_credit(&mut self) -> Result<bool, Error> {
+        self.wake.retry_credit()
     }
 }

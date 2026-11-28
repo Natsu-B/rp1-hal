@@ -208,7 +208,8 @@ STATIC: `cargo rp1 check` と `cargo rp1 build` は、両コアの外部ベク�
 IRQ53/57 はプラットフォーム専用。ハンドラを定義せず線を所有することは許される。
 `#[interrupt(procN)]` は同じコア・線に 1 個。IRQ で受信する link のドアベルは、既定で生成ハンドラが ack して起床を通知する。
 GPIO との共有や独自処理が必要な場合は `custom_doorbell_handler = true` を宣言し、
-そのコアの `IO_BANK0` で `doorbell.ack_and_signal()` と各 GPIO source を処理する。
+そのコアの `IO_BANK0` で最初に `doorbell.ack_and_signal()` を呼び、各 GPIO source を処理する。
+同メソッドは doorbell force が pending の場合にだけ link の wake を記録する。
 
 STATIC: UART0–4、SPI0/1/3、I2C0–3 と proc0 の SPI2/5 は同じコアの `wait_timer` で
 インスタンスの IRQ ハンドラを生成し、初期化後に `blocking(&mut p.wait_timer)` を使う。

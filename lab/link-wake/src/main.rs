@@ -32,13 +32,13 @@ fn write(offset: usize, value: u32) {
 #[interrupt(proc0)]
 fn IO_BANK0() {
     COMMAND_PENDING.store(true, Relaxed);
-    unsafe { rp1::Doorbell0::new() }.__ack_and_signal_wake();
+    unsafe { rp1::Doorbell0::new() }.ack_and_signal();
 }
 
 #[interrupt(proc1)]
 fn IO_BANK0() {
     COMMAND_PENDING.store(true, Relaxed);
-    unsafe { rp1::Doorbell1::new() }.__ack_and_signal_wake();
+    unsafe { rp1::Doorbell1::new() }.ack_and_signal();
 }
 
 fn command(core: usize) -> u32 {
