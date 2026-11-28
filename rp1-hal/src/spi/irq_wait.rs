@@ -217,8 +217,7 @@ impl<P: CompletePins<N>, const CORE: u8, const N: u8> Blocking<'_, N, P, CORE> {
         result
     }
 
-    // Keep the success epilogue on the core-local instruction bus.
-    #[rp1_rt::isram]
+    #[inline(always)]
     fn flush_admitted(&mut self, end: Deadline) -> Result<(), Error> {
         let mut io = self.spi.io();
         let bits = self.spi.bits;
@@ -229,9 +228,14 @@ impl<P: CompletePins<N>, const CORE: u8, const N: u8> Blocking<'_, N, P, CORE> {
             flush(irq_state1::<N>(), self.timer, &mut io, end, bits, hz)
         };
         if result.is_err() {
-            let _ = self.spi.cancel_with(&mut io);
+            self.cancel_failed_flush(&mut io);
         }
         result
+    }
+
+    #[rp1_rt::cold]
+    fn cancel_failed_flush(&mut self, io: &mut Mmio) {
+        let _ = self.spi.cancel_with(io);
     }
 
     fn exchange_admitted(
@@ -281,8 +285,7 @@ impl<P: CompletePins<N>, const CORE: u8, const N: u8> Blocking<'_, N, P, CORE> {
     }
 }
 
-// Keep the post-alarm probe and return on the core-local path. A shared
-// implementation avoids adding an ISRAM copy for each controller.
+// Keep one core-local completion path per core, shared by all pin sets.
 #[rp1_rt::isram]
 fn flush<const CORE: u8>(
     irq: &IrqState<CORE>,
@@ -305,23 +308,23 @@ fn flush<const CORE: u8>(
     if wire_idle(io)? {
         return Ok(());
     }
-    flush_tail(timer, io, end, bits, hz, empty)
+    let mut context = timer.thread_context()?;
+    flush_tail(io, end, bits, hz, empty, |_, target| {
+        context.delay_accepted(target)
+    })
 }
 
 #[inline(always)]
-fn flush_tail(
-    timer: &mut WaitTimer,
-    io: &mut Mmio,
+fn flush_tail<I: Io>(
+    io: &mut I,
     end: Deadline,
     bits: u8,
     hz: u32,
     empty: u32,
+    mut sleep: impl FnMut(&mut I, Deadline) -> Result<(), crate::timer::Error>,
 ) -> Result<(), Error> {
-    let mut context = timer.thread_context()?;
-    // BUSY has no IRQ. Check near the end of the last frame, then use
-    // short rechecks to bound late detection if it is still busy.
     let frame = first_tail_ticks(bits, hz);
-    let step = frame_delay(1, hz).min(Duration::from_ticks(3));
+    let step = Duration::from_ticks(1_000_000u32.div_ceil(hz).min(3));
     let mut first = true;
     loop {
         let now = io.now();
@@ -332,7 +335,11 @@ fn flush_tail(
             step
         };
         if delay.ticks() != 0 {
-            context.delay_accepted(Deadline::at((now + delay).min(end.instant())))?;
+            // Catch idle during setup or re-arm without waiting for a tick.
+            if wire_idle(io)? {
+                return Ok(());
+            }
+            sleep(io, Deadline::at((now + delay).min(end.instant())))?;
         }
         if wire_idle(io)? {
             return Ok(());
@@ -351,9 +358,9 @@ fn tail_delay(frame: u32, empty: u32, now: u32) -> Duration {
 }
 
 fn first_tail_ticks(bits: u8, hz: u32) -> u32 {
-    // Budget two SCLK periods around the last payload after TX empty.
-    // Lead the alarm by 3 µs for TX IRQ handling and the wake-to-probe cost.
-    frame_delay(bits + 2, hz).ticks().saturating_sub(3)
+    // TXEI is sampled in thread mode. Allow a tick for that late anchor
+    // and three for alarm delivery and retirement before the idle probe.
+    frame_delay(bits + 2, hz).ticks().saturating_sub(4)
 }
 
 fn frame_delay(bits: u8, hz: u32) -> Duration {
@@ -449,6 +456,117 @@ mod tests {
     use super::*;
     use crate::spi::tests::Model;
 
+    struct Tail {
+        tick: u64,
+        idle_at: u64,
+        fault: u32,
+        probes: u8,
+    }
+
+    impl Io for Tail {
+        fn read(&mut self, offset: usize) -> u32 {
+            match offset {
+                RISR => self.fault,
+                SR => {
+                    self.probes += 1;
+                    sr::TFE
+                        | if self.tick < self.idle_at {
+                            sr::BUSY
+                        } else {
+                            0
+                        }
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        fn write(&mut self, _: usize, _: u32) {
+            unreachable!()
+        }
+
+        fn now(&mut self) -> Instant {
+            Instant::from_ticks(self.tick)
+        }
+
+        fn sys_current(&mut self, _: &Clocks) -> bool {
+            unreachable!()
+        }
+
+        fn sys_current_strict(&mut self, _: &Clocks) -> bool {
+            unreachable!()
+        }
+
+        fn release_reset(&mut self, _: u32) -> Result<(), Error> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn tail_skips_alarm_when_idle_before_arm() {
+        let mut io = Tail {
+            tick: 102,
+            idle_at: 102,
+            fault: 0,
+            probes: 0,
+        };
+        let end = Deadline::at(Instant::from_ticks(120));
+        assert_eq!(
+            flush_tail(&mut io, end, 8, 1_000_000, 100, |_, _| {
+                panic!("armed after wire idle");
+            }),
+            Ok(())
+        );
+        assert_eq!(io.probes, 1);
+    }
+
+    #[test]
+    fn tail_uses_an_early_alarm_then_one_tick_rechecks_up_to_deadline() {
+        let end = Deadline::at(Instant::from_ticks(109));
+        for (idle_at, fault, targets, outcome) in [
+            (109, 0, &[107, 108, 109][..], Ok(())),
+            (110, 0, &[107, 108, 109][..], Err(Error::Timeout)),
+            (109, int::RXOI, &[107][..], Err(Error::Overrun)),
+        ] {
+            let mut io = Tail {
+                tick: 102,
+                idle_at,
+                fault: 0,
+                probes: 0,
+            };
+            let mut armed = 0;
+            let result = flush_tail(&mut io, end, 8, 1_000_000, 100, |io, target| {
+                io.tick = target.instant().ticks();
+                io.fault = fault;
+                assert_eq!(io.tick, targets[armed]);
+                armed += 1;
+                Ok(())
+            });
+            assert_eq!(result, outcome);
+            assert_eq!(armed, targets.len());
+            assert!(usize::from(io.probes) <= 2 * armed);
+        }
+    }
+
+    #[test]
+    fn slow_tail_alarm_is_clamped_to_the_absolute_deadline() {
+        let mut io = Tail {
+            tick: 102,
+            idle_at: 111,
+            fault: 0,
+            probes: 0,
+        };
+        let end = Deadline::at(Instant::from_ticks(110));
+        assert_eq!(
+            flush_tail(&mut io, end, 8, 100_000, 100, |io, target| {
+                assert_eq!(target.instant(), end.instant());
+                io.tick = target.instant().ticks();
+                Ok(())
+            }),
+            Err(Error::Timeout)
+        );
+        assert_eq!(io.probes, 2);
+    }
+
     #[test]
     fn instance_routes_match_register_base_and_clock() {
         use crate::pac;
@@ -530,11 +648,11 @@ mod tests {
 
     #[test]
     fn first_tail_delay_accounts_for_wake_lead_and_elapsed_ticks() {
-        assert_eq!(first_tail_ticks(8, 100_000), 98);
-        assert_eq!(first_tail_ticks(8, 1_000_000), 8);
+        assert_eq!(first_tail_ticks(8, 100_000), 97);
+        assert_eq!(first_tail_ticks(8, 1_000_000), 7);
         let before_wrap = u32::MAX - 1;
         let first = first_tail_ticks(8, 1_000_000);
-        assert_eq!(tail_delay(first, before_wrap, 2).ticks(), 4);
+        assert_eq!(tail_delay(first, before_wrap, 2).ticks(), 3);
         assert_eq!(tail_delay(first, before_wrap, 7).ticks(), 0);
     }
 }
