@@ -34,7 +34,7 @@ def fixture():
             )
         lines.append(f"PIO_D_END run={run} pass=1 start=0 end=20000000 stack_free=64 error=None")
     lines += [
-        "PIO_D_QUARANTINE sm=3 active=1 disabled=1 masked=1 terminal=0 start=1 stop=1000"
+        "PIO_D_QUARANTINE sm=3 active=1 disabled=0 masked=1 terminal=0 start=1 stop=1000 observed=1002 level=8 fdebug=0"
         " decision=Err(Recovering) retry=Err(Recovering) held=1 claimed=1 fifo=1",
         "PIO_D_QUARANTINE_END pass=1 error=None",
     ]
@@ -61,6 +61,7 @@ class GateD(unittest.TestCase):
             ("fdebug=0", "fdebug=1"),
             ("reuse=25", "reuse=24"),
             ("held=1", "held=0"),
+            ("observed=1002", "observed=1001"),
             ("PIO_D_QUARANTINE_END", "missing"),
         ):
             with self.subTest(new=new), self.assertRaises((AssertionError, KeyError)):

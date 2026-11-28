@@ -707,54 +707,58 @@ fn quarantine<const SM: u8>(
     mut lease: Lease<'_>,
     wait: &mut WaitTimer,
 ) -> Checked<()> {
-    let (_sm, rx, _tx) = PIOBuilder::from_installed_program(program)
+    let (_sm, _rx, mut tx) = PIOBuilder::from_installed_program(program)
         .clock_divisor_fixed_point(200, 0)
         .build(token)
         .map_err(|_| "quarantine SM build")?;
-    let mut rx = rx.into_dma();
-    dma_error(lease.set_len(36), "quarantine lease")?;
+    // A full, stopped TX FIFO cannot accept the DMA channel's prefetched words.
+    for _ in 0..8 {
+        check(tx.write(PREFILL), "quarantine prefill")?;
+    }
+    check(level(SM, false) == 8, "quarantine FIFO full")?;
+    let mut tx = tx.into_dma();
+    prepare(&mut lease, 257, seed::<SM>(0, 0, 257, false), false)?;
     let mut transfer = dma_error(
-        dma.try_start_from_pio(&mut rx, &mut lease),
+        dma.try_start_to_pio(&mut lease, &mut tx),
         "quarantine start",
     )?;
-    let arm = dma_reg::<7>(ch::INTSTATUS_ENA);
-    let old = read(arm);
-    // Suppress both terminal status sources before disable, leaving hardware EN readable.
-    write(arm, old & !(int::CH_DISABLED | int::DMA_TFR_DONE));
-    check(
-        read(arm) & (int::CH_DISABLED | int::DMA_TFR_DONE) == 0,
-        "quarantine inject",
-    )?;
+    Timer::new()
+        .delay_polling(Duration::micros(WINDOW + 1))
+        .map_err(|_| "quarantine prefetch timer")?;
     let active = read(BASE + common::CHEN) & (1 << 7) != 0;
     let end = deadline(900);
     let start = tick();
     let decision = transfer.cancel_until(wait, end);
     let stop = tick();
     until(|| elapsed(start, tick()) > WINDOW, WINDOW + 2)?;
+    let observed = tick();
     let transfer = match transfer.try_reclaim() {
         Err(transfer) => transfer,
         Ok(_) => return Err("reclaimed without proof"),
     };
     drop(transfer);
-    write(arm, old);
     let disabled = read(BASE + common::CHEN) & (1 << 7) == 0;
-    let masked = read(ctrl(SM, true)) & DREQ_EN == 0;
+    let masked = read(ctrl(SM, false)) & DREQ_EN == 0;
     let terminal = read(dma_reg::<7>(ch::INTSTATUS)) & (int::CH_DISABLED | int::DMA_TFR_DONE);
-    let quarantined = rx.is_quarantined()
-        && rx.try_cpu().is_none()
+    let fifo = level(SM, false);
+    let fdebug = read(FDEBUG) & (0x0101_0101 << SM);
+    let quarantined = tx.is_quarantined()
+        && tx.try_cpu().is_none()
         && lease.is_quarantined()
         && lease.as_mut_slice().is_empty();
     let retry = dma.try_recover();
     drop(lease);
     let claimed = matches!(pool.lease(0, 36), Err(Error::Busy));
-    let fifo_held = rx.try_into_inner().is_err();
-    log!("PIO_D_QUARANTINE sm={SM} active={} disabled={} masked={} terminal={terminal} start={start} stop={stop} decision={decision:?} retry={retry:?} held={} claimed={} fifo={}\n",
+    let fifo_held = tx.try_into_inner().is_err();
+    log!("PIO_D_QUARANTINE sm={SM} active={} disabled={} masked={} terminal={terminal} start={start} stop={stop} observed={observed} level={fifo} fdebug={fdebug} decision={decision:?} retry={retry:?} held={} claimed={} fifo={}\n",
         u8::from(active), u8::from(disabled), u8::from(masked), u8::from(quarantined), u8::from(claimed), u8::from(fifo_held)).unwrap();
     check(
         active
-            && disabled
+            && !disabled
             && masked
             && terminal == 0
+            && fifo == 8
+            && fdebug == 0
             && elapsed(start, stop) + 1 <= WINDOW
             && decision == Err(Error::Recovering)
             && retry == Err(Error::Recovering)
