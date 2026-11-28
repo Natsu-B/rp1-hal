@@ -117,7 +117,7 @@ dma.ch2.copy_polling(&mut src, &mut dst, Duration::millis(10))?;
 assert_eq!(src.as_slice(), dst.as_slice());
 ```
 
-### PIO FIFOs (STATIC)
+### PIO FIFOs
 
 Declare `dma` with a pool and `pio` on the same core. The generated `init_pio`
 method provides channels for SRAM copies and PIO transfers. Use `into_dma()` on a
@@ -126,14 +126,17 @@ of 32-bit words and start at a 4-byte boundary.
 
 ```rust
 let mut dma = p.dma.init_pio(&clocks)?;
-let mut tx = tx.into_dma();
-let mut transfer = dma.ch0.try_start_to_pio(&mut src, &mut tx)?;
-transfer.wait_polling(end)?;
-// Dropping a completed transfer returns both endpoints.
-drop(transfer);
+let mut rx = rx.into_dma();
+let mut transfer = dma.ch0.try_start_from_pio(&mut rx, &mut dst)?;
+let _ = transfer.wait_polling(end);
+match transfer.try_reclaim() {
+    Ok(Ok(())) => consume(dst.as_slice()),
+    Ok(Err(error)) => report(error),
+    Err(pending) => keep_for_retry(pending),
+}
 ```
 
-Use `try_start_from_pio(&mut rx, &mut dst)` with a reserved RX FIFO. Like rp-hal's
+The send path uses `try_start_to_pio(&mut src, &mut tx)` with a reserved TX FIFO. Like rp-hal's
 single-buffer DMA, the FIFO type determines direction and pacing. RP1 uses one
 fixed APB FIFO address, an incrementing SRAM address and one 32-bit beat per
 handshake. Request IDs are 56–63 with consecutive TX/RX pairs for SM0–SM3.
@@ -159,7 +162,25 @@ the firmware epoch. Inspect the outcome before using received data. A cancelled
 RX transfer may have written a prefix.
 
 IRQ40 delivery has its own hardware gate. Completion uses `try_complete` or
-explicit `wait_polling` while that gate is pending.
+explicit `wait_polling` while that gate is pending. Polling can return up to
+1 ms after `end` for stop and request retirement. If DONE arrives after the
+payload deadline during cleanup, reclamation keeps the `Timeout` outcome.
+The RX buffer can still contain the full payload.
+
+**HYP for HW.** The register model covers the joined FIFO capacity of 16 and
+its TX threshold of 15. It also checks threshold 31 for the forced TX
+request acknowledgement. Gate D exercises normal transfers at split FIFO
+capacity and observes request retirement through clean reuse.
+
+#### Gate D (HW, 2026-11-29)
+
+Two cold boots on `ff7d9c8` exercised all four split FIFOs in both directions,
+idle and under Linux/SCMI/network load. The 16,000 exact transfers completed
+in 11–3,353 µs, with zero progress in 32,000 blocked or masked windows and
+zero content, guard or FDEBUG errors. All 400 RX aborts retired and reused
+the channel within the test bounds, with stop proof by 28 µs. The two
+stalled TX probes retained quarantine. The boot-1 load overlap was verified
+by re-parsing its intact raw capture. [Gate D checks](../lab/pio-dma-parity/verify.py)
 
 ## Cancellation and the abort register
 
@@ -209,7 +230,7 @@ Peripherals §2.2 table 1, §2.3.1). `BusAddr::from_proc` translates:
 | Processor address | Bus address (DMAC) | Evidence |
 |---|---|---|
 | shared SRAM `0x2000_0000..0x2001_0000` | `0xC0_2000_0000 + x` | DOC; HW (SRAM→SRAM, SRAM source to DDR) |
-| APB/AHB peripherals `0x4000_0000..0x4019_0000` | `0xC0_4000_0000 + x` | DOC (only the DMAC may access peripheral registers); not exercised |
+| APB/AHB peripherals `0x4000_0000..0x4019_0000` | `0xC0_4000_0000 + x` | DOC (DMAC peripheral address map); HW (PIO FIFO aperture) |
 | outbound window `0x8000_0000..0xc000_0000` | `0x80_0000_0000 + x` (ATU space) | DOC; HW: through ATU region 0 that `shm` programs |
 | host physical `p` (`BusAddr::host_phys`) | `0x10_0000_0000 + p` (direct-mapped PCIe) | DOC (RP1 `dma-ranges`); HW: works without any ATU region |
 | ISRAM / DSRAM `0x1000_0000..`, ROM | not visible | DOC (processor-local); `NotDmaVisible` |
