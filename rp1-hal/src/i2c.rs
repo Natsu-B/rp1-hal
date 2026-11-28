@@ -1,7 +1,9 @@
 //! DesignWare I²C controller and target (DOC: RP1 §3.5 and Linux i2c-designware).
 //!
 //! STATIC: declare I2C0–3 with a same-core wait timer for IRQ/WFE waits
-//! through [`I2c::blocking`]. [`I2c::polling`] selects polling.
+//! through [`I2c::blocking`] (controller) or [`I2c::next_event_until`] (target).
+//! [`I2c::polling`] selects controller polling. [`I2c::next_event_polling_until`]
+//! polls a target's event stream.
 //!
 //! SCL counts are computed from `ic_clk` = clk_sys as reported by [`crate::clocks::Clocks`]
 //! (HW: 50 MHz on XOSC, 200 MHz on PLL_SYS); no shared clock or SCMI vote is changed.
@@ -208,7 +210,7 @@ impl State {
     }
 }
 
-/// Marker for a controller whose IRQ is available to the application.
+/// Marker for a block whose IRQ is available to the application.
 pub struct NoIrq;
 
 /// Initialized I²C block in the controller or target role.
@@ -364,7 +366,7 @@ impl<const N: u8, P: CompletePins<N>, I> InitError<N, P, I> {
     fn try_recover_with(self, io: &mut impl Registers) -> Result<Parts<N, P, I>, Self> {
         self.recover(|| {
             // Init has not muxed the pins. Holding reset also works when the controller
-            // registers are inaccessible or a target is holding SCL.
+            // registers are inaccessible or an I²C device is holding SCL.
             io.write(RESETS_SET0, reset_bit(N));
             io.read(RESETS_DONE0) & reset_bit(N) == 0
         })

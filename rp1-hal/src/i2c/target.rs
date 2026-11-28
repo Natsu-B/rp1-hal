@@ -202,6 +202,13 @@ impl Target {
         }
     }
 
+    fn stop(&mut self, io: &mut impl Io) -> Event {
+        io.read(CLR_STOP_DET);
+        self.phase = Phase::Idle;
+        self.received = false;
+        Event::Stop
+    }
+
     fn step(&mut self, io: &mut impl Io) -> Result<Option<Event>, TargetError> {
         let raw = io.read(RAW);
         target_fault(io, raw)?;
@@ -224,13 +231,14 @@ impl Target {
         let restart = raw & RESTART_DET != 0;
         let read_requested = raw & RD_REQ != 0;
         let general_call = raw & GEN_CALL != 0;
+        let stopped = raw & STOP_DET != 0;
 
         // START_DET is bus-wide. A FIFO byte, read request or general call qualifies it.
         if self.phase == Phase::Idle {
-            if raw & STOP_DET != 0 && rx.is_none() && !general_call {
+            if stopped && rx.is_none() && !general_call {
                 io.read(CLR_STOP_DET);
             }
-            if restart {
+            if restart && rx.is_none() {
                 io.read(CLR_RESTART_DET);
             }
             if general_call {
@@ -252,6 +260,9 @@ impl Target {
             let new_write =
                 self.phase == Phase::Receive && self.received && word & FIRST_DATA_BYTE != 0;
             if self.phase == Phase::Transmit || new_write {
+                if stopped && !restart {
+                    return Ok(Some(self.stop(io)));
+                }
                 if restart {
                     io.read(CLR_RESTART_DET);
                 }
@@ -262,6 +273,10 @@ impl Target {
             self.phase = Phase::Receive;
             return Ok(Some(Event::TransferWrite));
         }
+        // SCL is still held for RD_REQ, so any latched STOP predates that read.
+        if stopped && (read_requested || !restart) {
+            return Ok(Some(self.stop(io)));
+        }
         if restart || (self.phase == Phase::Receive && read_requested) {
             if restart {
                 io.read(CLR_RESTART_DET);
@@ -269,12 +284,6 @@ impl Target {
             self.phase = Phase::Started;
             self.received = false;
             return Ok(Some(Event::Restart));
-        }
-        if raw & STOP_DET != 0 && !read_requested {
-            io.read(CLR_STOP_DET);
-            self.phase = Phase::Idle;
-            self.received = false;
-            return Ok(Some(Event::Stop));
         }
         if read_requested {
             self.phase = Phase::Transmit;

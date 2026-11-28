@@ -221,6 +221,25 @@ fn target_first_data_byte_preserves_two_writes_at_a_restart() {
 }
 
 #[test]
+fn target_latched_stop_precedes_a_read_from_the_next_transaction() {
+    let (mut target, mut io) = model(CONFIG);
+    assert!(io.start(0x2d, false, false, false));
+    assert!(io.receive(0x41));
+    expect(&mut target, &mut io, Event::Start);
+    expect(&mut target, &mut io, Event::TransferWrite);
+    assert_eq!(target.read(&mut io, &mut [0]), 1);
+    io.stop(false);
+    assert!(io.start(0x2d, false, true, false));
+    expect(&mut target, &mut io, Event::Stop);
+    expect(&mut target, &mut io, Event::Start);
+    expect(&mut target, &mut io, Event::TransferRead);
+    assert_eq!(target.write(&mut io, &[0x55]), Ok(1));
+    assert_eq!(io.controller_reads(), Some(0x55));
+    io.stop(true);
+    expect(&mut target, &mut io, Event::Stop);
+}
+
+#[test]
 fn target_qualifies_unaddressed_general_call_and_ten_bit_traffic() {
     let (mut target, mut io) = model(CONFIG);
     for (addr, ten) in [(0, false), (0x2e, false), (0x2d, true)] {
