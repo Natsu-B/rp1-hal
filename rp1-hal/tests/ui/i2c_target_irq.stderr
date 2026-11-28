@@ -7,5 +7,5 @@ error[E0599]: no method named `next_event_until` found for mutable reference `&m
 help: there is a method `next_event_polling_until` with a similar name, but with different arguments
  --> src/i2c/target.rs
   |
-  |     pub fn next_event_polling_until(&mut self, end: Deadline) -> Result<Event, Error> {
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |     pub fn next_event_polling_until(&mut self, end: Deadline) -> Result<Event, TargetError> {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
