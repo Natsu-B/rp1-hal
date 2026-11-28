@@ -352,13 +352,13 @@ SCMI activity in the flush scopes, each controller completed 9,000 flushes
 with a 3 µs maximum residual, at the qualification limit. An IRQ57 burst can
 add ISR time to a thread-mode flush.
 
-HW (2026-11-29, two cold boots). Linux clock-summary reads drove SCMI
+HW (2026-11-29, two phase-swept cold boots). Linux clock-summary reads drove SCMI
 traffic during 9,000 flushes per path, controller and boot at 1 MHz.
-Default-path residual p99 / max was 2 / 5 µs on SPI2 and 3 / 5 µs on SPI5.
-With `with_scmi_deferred`, the measured p99 / max was 3 / 3 µs on SPI2
-and 2 / 3 µs on SPI5, with pending IRQ57 observed and zero IRQ57 entries
-in scope. All 4,800 traced SCMI replies succeeded. Full deferred phase
-coverage remains open. See [SPI hardware proof](spi.md#hardware-proof).
+Both controllers measured 3 / 5 µs p99 / max on the default path and
+3 / 3 µs with `with_scmi_deferred`. Both boots covered the earlier late
+alarm phase on both controllers. IRQ57 was observed pending and entered
+zero times in the deferred scopes. All 4,800 traced SCMI replies succeeded.
+See [SPI hardware proof](spi.md#hardware-proof).
 
 STATIC. On proc0, declare `spi2` or `spi5` with `wait_timer` for managed IRQ
 waits. Set `custom_spi2_handler = true` or `custom_spi5_handler = true` for

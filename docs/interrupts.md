@@ -168,7 +168,7 @@ NVIC だけを見ている。proc1 で受けたのは TIMER_1・IO_BANK0・SPI0 
 | critical section | 割り込みと競合させて torn 0、最長マスク 4 µs 以下 | HW（同上） |
 | I2C0 / I2C2 / I2C3（7 / 9 / 10）、SPI1 / SPI3（20 / 22） | TX FIFO 空を源に、`+0x108` 閉で 0/3、開で 3/3 | HW（2026-11、2 種のイメージで各 2 起動、同じ結果） |
 | SPI2 / SPI5（21 / 24） | proc0 で公開。各線で `+0x108` 閉 0/6、開 6/6。開で対象の pending bit だけが新たに立った。全 54 パッドの一致、内部ループバック、deadline と再アームを確認。Linux の root コンソール起動後、計測区間内の SCMI 活動が 0 回の各 18,000 flush で残差は最大 3 µs（上限と同値） | HW（2026-11-28、cold boot 2 回、`lab/spi-tail`） |
-| SPI2 / SPI5（21 / 24）、SCMI 負荷下の flush | 各 boot・各コントローラ・各経路 9,000 flush。既定経路の残差 p99 / 最大は SPI2 が 2 / 5 µs、SPI5 が 3 / 5 µs。保留時は SPI2 が 3 / 3 µs、SPI5 が 2 / 3 µs。保留区間内の IRQ57 入場は 0 回。トレースした SCMI 応答 4,800 件が成功。位相全域の確認は未完了 | HW（2026-11-29、cold boot 2 回、`lab/spi-tail`）。[SPI の測定条件](spi.md#hardware-proof) |
+| SPI2 / SPI5（21 / 24）、SCMI 負荷下の flush | 各 boot・各コントローラ・各経路 9,000 flush。残差 p99 / 最大は両方とも既定経路が 3 / 5 µs、保留時が 3 / 3 µs。両 boot・両コントローラで旧アラームの遅い位相を含む掃引を実施。保留区間内の IRQ57 入場は 0 回。トレースした SCMI 応答 4,800 件が成功 | HW（2026-11-29、cold boot 2 回、`lab/spi-tail`）。[SPI の測定条件](spi.md#hardware-proof) |
 | I2C2 / I2C3（9 / 10） | オープンドレインのジャンパ配線で TX_ABRT を proc0 に配送し、AddressNack を確認 | HW（2026-11） |
 | ADC_FIFO（52） | force と内部温度の実変換の両方で 3/3 | HW（同上） |
 | PWM1（41） | force で 3/3 | HW（同上） |

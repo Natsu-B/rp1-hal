@@ -202,21 +202,26 @@ STATIC. The loaded fixture and verifier use the launch-to-return window
 of [503, 603) µs from the same bounds file. The historical fixture used
 [510, 610) µs.
 
-HW (2026-11-29, two cold boots of the earlier-alarm implementation).
+HW (2026-11-29, two phase-swept cold boots).
 Linux clock-summary reads drove SCMI traffic during 9,000 flushes per
-mode, controller and boot in detached 1 MHz loopback.
+mode, controller and boot in detached 1 MHz loopback. The deferred
+fixture independently shifted SSI enable, SER launch and proc1 sampling
+in 20-cycle steps. The measurements covered the earlier late-comparator
+phase on both controllers in both boots.
 
 | Loaded path | SPI2 p99 / max (µs) | SPI5 p99 / max (µs) | Launch to return (µs) |
 | --- | ---: | ---: | ---: |
-| Default | 2 / 5 | 3 / 5 | 516–528 |
-| `with_scmi_deferred` | 3 / 3 | 2 / 3 | 516–517 |
+| Default | 3 / 5 | 3 / 5 | 516–529 |
+| `with_scmi_deferred` | 3 / 3 | 3 / 3 | 516–518 |
 
 Each boot had pending IRQ57 overlap on both controllers and zero IRQ57
-entries within deferred scopes. All 4,800 traced SCMI replies succeeded
-across the four load windows. The highest deferred bucket is still at
-the 3 µs gate. The observed phases clustered, and the deferred output
-interleaved two records, so coverage of the full phase sweep remains
-open.
+entries within deferred scopes. The longest scope was 552 µs. All 4,800
+traced SCMI replies succeeded. Deferred last-BUSY-to-return midpoint
+estimates ranged from 164 to 327 core cycles at 200 MHz. Of the 36,000
+deferred samples, 18,566 were at 2 µs and 17,434 were at 3 µs. The worst
+bucket is at the gate, so the measured worst case has zero margin at
+1 µs timer resolution. Other frame formats and external wiring remain
+outside this loaded timing qualification.
 
 An IRQ57 burst can add ISR time to a thread-mode flush.
 
