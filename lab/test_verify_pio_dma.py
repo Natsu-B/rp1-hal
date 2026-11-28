@@ -81,10 +81,26 @@ class GateD(unittest.TestCase):
                     for trial in range(10):
                         lines.append(
                             f"PIO_TX_ABORT run={run} sm={sm} words={words} trial={trial}"
-                            f" marker={0 if words == 257 else trial % 3}"
+                            f" marker={0 if words == 257 else trial % 3} entry={0 if words == 257 else trial % 3}"
+                            f" queued={1 if words == 257 else 1 + trial % 3}"
                             " start=1 stop=7 terminal=1073741824 prefix=1 en=128 status=0"
+                            " channel=7 capacity=16 reopens=1 pulls=0 quiet=100 empty=0 reuse_words=1"
                             " sar=104 source=100 guard=0 fdebug=0 late=0 reuse=1"
                         )
+                for capacity in (8, 16):
+                    for trial in range(50):
+                        lines.append(
+                            f"PIO_TX_FULL run={run} sm={sm} capacity={capacity} trial={trial}"
+                            f" entry={capacity} marker={capacity} queued={capacity}"
+                            " channel=0 words=257 en=1 status=0 start=1 stop=213 terminal=1073741824"
+                            " sar=104 source=100 reopens=1 pulls=24 quiet=100 reclaim_quiet=100"
+                            " empty=0 reuse_words=7 guard=0 fdebug=0 late=0 reuse=1"
+                        )
+            lines.append(
+                f"PIO_TX_RESTART run={run} sm=0 start=1 stop=214 terminal=1073741824 pulls=24 reopens=0"
+                " stale=29 entry=21 pc=21 empty=0 observed=1000 echo=42 expected=42 refused=1"
+                " edges=0 guard=0 fdebug=0 reuse=1"
+            )
             for kind, count in (("ref", 8), ("cal", 16), ("tx", 8)):
                 for up in (0, 1):
                     if kind == "ref" and up:
@@ -93,7 +109,8 @@ class GateD(unittest.TestCase):
                         lines.append(
                             f"PIO_S1 run={run} kind={kind} up={up} trial={trial} safe=1 level={up}"
                             f" pad={136 if up else 132} oe=32768 ctrl=0 edges={0 if up else 1048576}"
-                            f" rise_lo=0 rise_hi=1 od_lo=20 od_hi={580 if kind == 'ref' else 21}"
+                            f" rise_lo=0 rise_hi=1 od_lo={579 if kind == 'ref' else 20}"
+                            f" od_hi={580 if kind == 'ref' else 21} pulls={24 if kind == 'tx' else 0}"
                             " reached=24 observed=1024 active=1 order=1 terminal=1073741824"
                             " cancel_lo=20 cancel_hi=45"
                         )
@@ -105,6 +122,10 @@ class GateD(unittest.TestCase):
                 ("terminal=1073741824", "terminal=2147483648"),
                 ("stop=7", "stop=1001"),
                 ("prefix=1", "prefix=2"),
+                ("pulls=24", "pulls=0"),
+                ("reclaim_quiet=100", "reclaim_quiet=99"),
+                ("refused=1", "refused=0"),
+                ("echo=42", "echo=0"),
                 ("reuse=1", "reuse=0"),
                 ("kind=tx up=0 trial=0 safe=1 level=0 pad=132 oe=32768 ctrl=0 edges=1048576",
                  "kind=tx up=0 trial=0 safe=1 level=0 pad=132 oe=32768 ctrl=0 edges=3145728"),

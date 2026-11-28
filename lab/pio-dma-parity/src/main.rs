@@ -198,15 +198,21 @@ fn main_tx(core: Proc1, p: rp1::Proc1Resources) -> ! {
         let result = (|| {
             let (a, b, c, d) = tokens;
             let a = fixture.run(a, &pio, &mut dma.ch0, &mut lease, &mut wait, run)?;
-            tx_matrix::run(
+            let (a, b, c, d) = tx_matrix::run(
                 (a, b, c, d),
                 &mut fixture,
                 &pio,
-                &mut dma.ch7,
+                tx_matrix::Channels {
+                    deep: &mut dma.ch0,
+                    shallow: &mut dma.ch7,
+                },
                 &mut lease,
                 &mut wait,
                 run,
-            )
+            )?;
+            let a =
+                fixture.restart_after_cancel(a, &pio, &mut dma.ch0, &mut lease, &mut wait, run)?;
+            Ok::<_, &'static str>((a, b, c, d))
         })();
         let end = tick();
         log!(

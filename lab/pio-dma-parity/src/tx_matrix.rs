@@ -6,17 +6,37 @@ use rp1_hal::{
 use tx_disconnect::Fixture;
 
 type Tokens = (Sm<0>, Sm<1>, Sm<2>, Sm<3>);
-const CHANNEL: u8 = 7;
-const EN: u32 = 1 << CHANNEL;
 const TRIALS_PER_SIZE: u32 = 10;
+const TRIALS_PER_LAYOUT: u32 = 50;
 const PADOUT: usize = 0xf000_0040;
-const CAPACITY: u32 = 16;
+const QUIET_US: u32 = 100;
+
+pub(super) struct Channels<'a> {
+    pub deep: &'a mut Dma<0>,
+    pub shallow: &'a mut Dma<7>,
+}
+
+impl Channels<'_> {
+    #[inline(never)]
+    fn start<'t, const SM: u8>(
+        &'t mut self,
+        full: bool,
+        lease: &'t mut Lease<'_>,
+        endpoint: &'t mut rp1_hal::dma::PioTx<'_, '_, SM, FifoIrq>,
+    ) -> Result<PioTransfer<'t>, Error> {
+        if full {
+            self.deep.try_start_to_pio(lease, endpoint)
+        } else {
+            self.shallow.try_start_to_pio(lease, endpoint)
+        }
+    }
+}
 
 pub(super) fn run(
     (a, b, c, d): Tokens,
     fixture: &mut Fixture,
     pio: &PIO,
-    dma: &mut Dma<CHANNEL>,
+    mut dma: Channels<'_>,
     lease: &mut Lease<'_>,
     wait: &mut WaitTimer,
     run: u32,
@@ -24,101 +44,252 @@ pub(super) fn run(
     let idle = pio_asm!(".wrap_target", "nop", ".wrap");
     let program = pio.install(&idle.program).map_err(|_| "TX probe program")?;
     Ok((
-        run_sm(a, &mut fixture.output, &program, dma, lease, wait, run)?,
-        run_sm(b, &mut fixture.output, &program, dma, lease, wait, run)?,
-        run_sm(c, &mut fixture.output, &program, dma, lease, wait, run)?,
-        run_sm(d, &mut fixture.output, &program, dma, lease, wait, run)?,
+        run_sm(a, &mut fixture.output, &program, &mut dma, lease, wait, run)?,
+        run_sm(b, &mut fixture.output, &program, &mut dma, lease, wait, run)?,
+        run_sm(c, &mut fixture.output, &program, &mut dma, lease, wait, run)?,
+        run_sm(d, &mut fixture.output, &program, &mut dma, lease, wait, run)?,
     ))
 }
 
 #[inline(never)]
 fn run_sm<const SM: u8>(
-    token: Sm<SM>,
+    mut token: Sm<SM>,
     output: &mut Option<PioPin<12>>,
     program: &InstalledProgram<'_>,
-    dma: &mut Dma<CHANNEL>,
+    dma: &mut Channels<'_>,
     lease: &mut Lease<'_>,
     wait: &mut WaitTimer,
     run: u32,
+) -> Checked<Sm<SM>> {
+    for (layout, full) in [
+        (Buffers::OnlyTx, false),
+        (Buffers::RxTx, true),
+        (Buffers::OnlyTx, true),
+    ] {
+        token = run_layout(token, output, program, dma, lease, wait, run, layout, full)?;
+    }
+    Ok(token)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_layout<const SM: u8>(
+    token: Sm<SM>,
+    output: &mut Option<PioPin<12>>,
+    program: &InstalledProgram<'_>,
+    dma: &mut Channels<'_>,
+    lease: &mut Lease<'_>,
+    wait: &mut WaitTimer,
+    run: u32,
+    layout: Buffers,
+    full: bool,
 ) -> Checked<Sm<SM>> {
     let pins = Pins::new().output(
         output.take().ok_or("TX probe pin held")?,
         PadConfig::OUTPUT_DEFAULT,
         InitialOutput::HiZLow,
     );
-    let (mut sm, mut rx, mut tx) = PIOBuilder::from_installed_program(program)
+    let (mut sm, rx, mut tx) = PIOBuilder::from_installed_program(program)
         .out_pins(12, 1)
         .pins(pins)
-        .buffers(Buffers::OnlyTx)
+        .buffers(layout)
         .build(token)
         .map_err(|_| "TX probe build")?;
     check(tx_disconnect::output_isolated(), "TX probe pad isolation")?;
-    // The joined FIFO can hold all 16 packed words from channel 7.
-    let instr = ctrl(SM, false) - 8;
-    for n in WORDS {
-        for i in 0..TRIALS_PER_SIZE {
-            let seed = seed::<SM>(run, i, n, false);
-            sm.clear_fifos(&mut rx, &mut tx);
-            sm.restart();
-            prepare(lease, n, seed, false)?;
-            let source = lease.as_slice().as_ptr() as u32;
-            for _ in 0..CAPACITY {
-                check(tx.write(PREFILL), "TX abort prefill")?;
-            }
-            let mut endpoint = tx.into_dma(sm);
-            let mut transfer =
-                dma_error(dma.try_start_to_pio(lease, &mut endpoint), "TX abort start")?;
-            let address = ctrl(SM, false);
-            let initial = read(address);
-            write(address, 0);
-            check(
-                initial & (1 << 30) == 0 && tx_level(SM) == CAPACITY,
-                "TX abort prefill changed",
-            )?;
-            let markers = if n == 257 { 0 } else { i % 3 };
-            for _ in markers..CAPACITY {
-                write(instr, 0x8080); // PULL NOBLOCK
-            }
-            check(tx_level(SM) == markers, "TX abort isolated pulls")?;
-            Timer::new()
-                .delay_polling(Duration::micros(20))
-                .map_err(|_| "TX prefetch timer")?;
-            let enabled = read(BASE + common::CHEN);
-            let status = read(dma_reg::<CHANNEL>(ch::INTSTATUS));
-            let data = read(dma_reg::<CHANNEL>(ch::STATUS + 4));
-            let sar = read(dma_reg::<CHANNEL>(ch::SAR));
-            check(
-                enabled & EN != 0 && status == 0 && sar > source,
-                "TX abort in flight",
-            )?;
-            let end = deadline(950);
-            let start = tick();
-            let result = transfer.cancel_until(wait, end);
-            let stop = tick();
-            let terminal = transfer.terminal_status();
-            if let Err(error) = result {
-                log!("PIO_TX_CANCEL_FAIL run={run} sm={SM} words={n} trial={i} start={start} stop={stop} error={error:?} enabled={enabled} status={status} data={data} sar={sar} source={source} level={} terminal={terminal}\n", tx_level(SM)).unwrap();
-                return Err("TX abort unproven");
-            }
-            check(
-                terminal & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0,
-                "TX abort terminal",
-            )?;
-            check(elapsed(start, stop) + 1 <= WINDOW, "TX abort stop bound")?;
-            reclaim(transfer, Err(Error::Cancelled))?;
-            (sm, tx) = endpoint.try_into_inner().map_err(|_| "TX abort claim")?;
-            check(
-                read(address) & DREQ_EN == 0 && read(BASE + common::CHEN) & EN == 0,
-                "TX abort retirement",
-            )?;
-            let queued = tx_level(SM);
+    let capacity = u32::from(tx.capacity());
+    let words: &[usize] = if full { &[257] } else { &WORDS };
+    let trials = if full {
+        TRIALS_PER_LAYOUT
+    } else {
+        TRIALS_PER_SIZE
+    };
+    for &n in words {
+        for trial in 0..trials {
+            (sm, tx) = abort(sm, tx, dma, lease, wait, run, n, trial, capacity, full)?;
+        }
+    }
+    let (token, mut pins) = sm.uninit(rx, tx);
+    *output = pins.take();
+    Ok(token)
+}
+
+type Recovered<'p, 'io, const SM: u8> = (StateMachine<'p, 'io, SM, Stopped>, Tx<SM, FifoIrq>);
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn abort<'p, 'io, const SM: u8>(
+    mut sm: StateMachine<'p, 'io, SM, Stopped>,
+    mut tx: Tx<SM, FifoIrq>,
+    dma: &mut Channels<'_>,
+    lease: &mut Lease<'_>,
+    wait: &mut WaitTimer,
+    run: u32,
+    n: usize,
+    trial: u32,
+    capacity: u32,
+    full: bool,
+) -> Checked<Recovered<'p, 'io, SM>> {
+    let sample = Sample {
+        run,
+        sm: SM,
+        channel: if full { 0 } else { 7 },
+        capacity,
+        n,
+        trial,
+        full,
+        seed: seed::<SM>(run, trial, n, false),
+    };
+    sm.restart();
+    prepare(lease, n, sample.seed, false)?;
+    let source = lease.as_slice().as_ptr() as u32;
+    for _ in 0..capacity {
+        check(tx.write(PREFILL), "TX abort prefill")?;
+    }
+    let mut endpoint = tx.into_dma(sm);
+    let mut transfer = dma_error(dma.start(full, lease, &mut endpoint), "TX abort start")?;
+    let stop = sample.stop(&mut transfer, wait, source)?;
+    reclaim(transfer, Err(Error::Cancelled))?;
+    (sm, tx) = endpoint.try_into_inner().map_err(|_| "TX abort claim")?;
+    let reuse = sample.prepare_reuse(lease)?;
+    sm.restart();
+
+    let mut endpoint = tx.into_dma(sm);
+    let mut transfer = dma_error(dma.start(full, lease, &mut endpoint), "TX reuse start")?;
+    dma_error(
+        transfer.wait_polling(deadline(COMPLETION)),
+        "TX reuse completion",
+    )?;
+    reclaim(transfer, Ok(()))?;
+    (sm, tx) = endpoint.try_into_inner().map_err(|_| "TX reuse claim")?;
+    sample.verify_reuse(lease, reuse, stop)?;
+    Ok((sm, tx))
+}
+
+struct Sample {
+    run: u32,
+    sm: u8,
+    channel: u8,
+    capacity: u32,
+    n: usize,
+    trial: u32,
+    full: bool,
+    seed: u32,
+}
+
+struct Stop {
+    start: u32,
+    stop: u32,
+    source: u32,
+    sar: u32,
+    enabled: u32,
+    status: u32,
+    data: u32,
+    terminal: u32,
+    reopens: u16,
+    pulls: u16,
+    markers: u32,
+    entry: u32,
+    queued: u32,
+    quiet: u32,
+    prefix: usize,
+}
+
+struct Reuse {
+    quiet: u32,
+    words: usize,
+    seed: u32,
+}
+
+impl Sample {
+    fn instr(&self) -> usize {
+        ctrl(self.sm, false) - 8
+    }
+
+    #[inline(never)]
+    fn stop(
+        &self,
+        transfer: &mut PioTransfer<'_>,
+        wait: &mut WaitTimer,
+        source: u32,
+    ) -> Checked<Stop> {
+        let Self {
+            run,
+            sm,
+            channel,
+            capacity,
+            n,
+            trial,
+            full,
+            seed,
+        } = *self;
+        let address = ctrl(sm, false);
+        let instr = self.instr();
+        let initial = read(address);
+        write(address, 0);
+        check(
+            initial & (1 << 30) == 0 && tx_level(sm) == capacity,
+            "TX abort prefill changed",
+        )?;
+        // Channel 7's 16 prefetched words fit in the joined FIFO.
+        let markers = if full {
+            capacity
+        } else if n == 257 {
+            0
+        } else {
+            trial % 3
+        };
+        for _ in markers..capacity {
+            write(instr, 0x8080); // PULL NOBLOCK
+        }
+        Timer::new()
+            .delay_polling(Duration::micros(20))
+            .map_err(|_| "TX prefetch timer")?;
+        let enabled = read(BASE + common::CHEN);
+        let dma = BASE + CHANNEL_BASE + usize::from(channel) * CHANNEL_STRIDE;
+        let status = read(dma + ch::INTSTATUS);
+        let data = read(dma + ch::STATUS_H);
+        let sar = read(dma + ch::SAR);
+        let entry = tx_level(sm);
+        check(
+            enabled & (1 << channel) != 0 && status == 0 && sar > source && entry == markers,
+            "TX abort in flight",
+        )?;
+        let end = deadline(950);
+        let start = tick();
+        let result = transfer.cancel_until(wait, end);
+        let stop = tick();
+        let terminal = transfer.terminal_status();
+        let drain = transfer.tx_drain();
+        let reopens = drain.reopens;
+        let pulls = drain.pulls;
+        if let Err(error) = result {
+            log!("PIO_TX_CANCEL_FAIL run={run} sm={sm} channel={channel} capacity={capacity} words={n} trial={trial} start={start} stop={stop} error={error:?} reopens={reopens} pulls={pulls} enabled={enabled} status={status} data={data} sar={sar} source={source} entry={entry} level={} terminal={terminal}\n", tx_level(sm)).unwrap();
+            return Err("TX abort unproven");
+        }
+        check(
+            terminal & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0,
+            "TX abort terminal",
+        )?;
+        check(elapsed(start, stop) + 1 <= WINDOW, "TX abort stop bound")?;
+        check(
+            if full {
+                pulls > 0
+            } else {
+                pulls == 0 && reopens > 0
+            },
+            "TX drain path",
+        )?;
+        check(
+            read(address) & DREQ_EN == 0 && read(BASE + common::CHEN) & (1 << channel) == 0,
+            "TX abort retirement",
+        )?;
+        let queued = tx_level(sm);
+        let quiet = quiet_level(sm, queued)?;
+        let mut prefix = 0;
+        if !full {
             check(queued >= markers, "TX abort prefix marker")?;
-            let prefix = (queued - markers) as usize;
+            prefix = (queued - markers) as usize;
             check(prefix <= n, "TX abort prefix length")?;
-            Timer::new()
-                .delay_polling(Duration::micros(100))
-                .map_err(|_| "TX late-write timer")?;
-            check(tx_level(SM) == queued, "TX abort late write")?;
             for j in 0..queued {
                 let expected = if j < markers {
                     PREFILL
@@ -127,37 +298,108 @@ fn run_sm<const SM: u8>(
                 };
                 check(read_word(instr) == expected, "TX abort prefix content")?;
             }
-            check(tx_level(SM) == 0, "TX abort extra prefix")?;
-            check(read(FDEBUG) & (0x0101_0101 << SM) == 0, "TX abort FDEBUG")?;
-            verify_memory(lease, n, seed, false)?;
-            sm.restart();
-            let next_seed = seed ^ 0x3a66_12fd;
-            prepare(lease, 1, next_seed, false)?;
-            let mut endpoint = tx.into_dma(sm);
-            let mut transfer =
-                dma_error(dma.try_start_to_pio(lease, &mut endpoint), "TX reuse start")?;
-            dma_error(
-                transfer.wait_polling(deadline(COMPLETION)),
-                "TX reuse completion",
-            )?;
-            reclaim(transfer, Ok(()))?;
-            (sm, tx) = endpoint.try_into_inner().map_err(|_| "TX reuse claim")?;
-            check(tx_level(SM) == 1, "TX reuse word count")?;
-            check(read_word(instr) == word(next_seed, 0), "TX reuse content")?;
-            check(tx_level(SM) == 0, "TX reuse extra data")?;
-            check(read(FDEBUG) & (0x0101_0101 << SM) == 0, "TX reuse FDEBUG")?;
-            verify_memory(lease, 1, next_seed, false)?;
-            log!("PIO_TX_ABORT run={run} sm={SM} words={n} trial={i} start={start} stop={stop} terminal={terminal} prefix={prefix} marker={markers} en={enabled} status={status} dmac_data={data} sar={sar} source={source} guard=0 fdebug=0 late=0 reuse=1\n").unwrap();
+            check(tx_level(sm) == 0, "TX abort extra prefix")?;
+        }
+        Ok(Stop {
+            start,
+            stop,
+            source,
+            sar,
+            enabled,
+            status,
+            data,
+            terminal,
+            reopens,
+            pulls,
+            markers,
+            entry,
+            queued,
+            quiet,
+            prefix,
+        })
+    }
+
+    #[inline(never)]
+    fn prepare_reuse(&self, lease: &mut Lease<'_>) -> Checked<Reuse> {
+        check(tx_level(self.sm) == 0, "TX abort retained data")?;
+        let quiet = if self.full {
+            quiet_level(self.sm, 0)?
+        } else {
+            0
+        };
+        check(
+            read(FDEBUG) & (0x0101_0101 << self.sm) == 0,
+            "TX abort FDEBUG",
+        )?;
+        verify_memory(lease, self.n, self.seed, false)?;
+        let seed = self.seed ^ 0x3a66_12fd;
+        let words = if self.full { 7 } else { 1 };
+        prepare(lease, words, seed, false)?;
+        Ok(Reuse { quiet, words, seed })
+    }
+
+    #[inline(never)]
+    fn verify_reuse(&self, lease: &mut Lease<'_>, reuse: Reuse, proof: Stop) -> Checked<()> {
+        let Self {
+            run,
+            sm,
+            channel,
+            capacity,
+            n,
+            trial,
+            full,
+            ..
+        } = *self;
+        let Reuse {
+            quiet: reclaim_quiet,
+            words: reuse_words,
+            seed,
+        } = reuse;
+        check(tx_level(sm) as usize == reuse_words, "TX reuse word count")?;
+        for i in 0..reuse_words {
+            check(read_word(self.instr()) == word(seed, i), "TX reuse content")?;
+        }
+        check(tx_level(sm) == 0, "TX reuse extra data")?;
+        check(read(FDEBUG) & (0x0101_0101 << sm) == 0, "TX reuse FDEBUG")?;
+        verify_memory(lease, reuse_words, seed, false)?;
+
+        let Stop {
+            start,
+            stop,
+            source,
+            sar,
+            enabled,
+            status,
+            data,
+            terminal,
+            reopens,
+            pulls,
+            markers,
+            entry,
+            queued,
+            quiet,
+            prefix,
+        } = proof;
+        let tag = if full { "PIO_TX_FULL" } else { "PIO_TX_ABORT" };
+        log!("{tag} run={run} sm={sm} channel={channel} capacity={capacity} words={n} trial={trial} start={start} stop={stop} terminal={terminal} prefix={prefix} marker={markers} en={enabled} status={status} dmac_data={data} sar={sar} source={source} entry={entry} reopens={reopens} pulls={pulls} queued={queued} quiet={quiet} empty=0 reclaim_quiet={reclaim_quiet} reuse_words={reuse_words} guard=0 fdebug=0 late=0 reuse=1\n").unwrap();
+        Ok(())
+    }
+}
+
+fn quiet_level(sm: u8, expected: u32) -> Checked<u32> {
+    let start = tick();
+    loop {
+        check(tx_level(sm) == expected, "TX abort late write")?;
+        let span = elapsed(start, tick());
+        if span > QUIET_US {
+            return Ok(span - 1);
         }
     }
-    let (token, mut pins) = sm.uninit(rx, tx);
-    *output = pins.take();
-    Ok(token)
 }
 
 fn tx_level(sm: u8) -> u32 {
     if (read(FLEVEL + 4) >> (sm * 8)) & 1 != 0 {
-        CAPACITY
+        16
     } else {
         level(sm, false)
     }
@@ -166,7 +408,7 @@ fn tx_level(sm: u8) -> u32 {
 fn read_word(instr: usize) -> u32 {
     let mut word = 0;
     write(instr, 0x8080); // PULL NOBLOCK
-    // Read the PIO output latch while the pad and its output enable are disconnected.
+    // The pad and its output enable are disconnected while reading the PIO latch.
     for bit in 0..32 {
         write(instr, 0x6001); // OUT PINS, 1
         word |= ((read(PADOUT) >> 12) & 1) << bit;

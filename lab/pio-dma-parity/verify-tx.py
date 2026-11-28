@@ -14,11 +14,11 @@ WORDS = (1, 7, 8, 9, 257)
 
 
 def verify(output):
-    ends, aborts, pulses = {}, {}, {}
+    ends, aborts, full, restarts, pulses = {}, {}, {}, {}, {}
     for line in without_printk(output).splitlines():
         if line.startswith(("PIO_TX_CANCEL_FAIL ", "PIO_S1_STOP_FAIL ")):
             raise ValueError(line)
-        if not line.startswith(("PIO_TX_END ", "PIO_TX_ABORT ", "PIO_S1 ")):
+        if not line.startswith(("PIO_TX_END ", "PIO_TX_ABORT ", "PIO_TX_FULL ", "PIO_TX_RESTART ", "PIO_S1 ")):
             continue
         tag, *fields = line.split()
         row = dict(field.split("=", 1) for field in fields)
@@ -31,12 +31,18 @@ def verify(output):
             entries, key = ends, run
         elif tag == "PIO_TX_ABORT":
             entries, key = aborts, (run, row["sm"], row["words"], row["trial"])
+        elif tag == "PIO_TX_FULL":
+            entries, key = full, (run, row["sm"], row["capacity"], row["trial"])
+        elif tag == "PIO_TX_RESTART":
+            entries, key = restarts, run
         else:
             entries, key = pulses, (run, kind, row["up"], row["trial"])
         assert key not in entries, key
         entries[key] = row
 
     stop_max = 0
+    full_max = {8: 0, 16: 0}
+    full_pulls = {8: [], 16: []}
     for run in (1, 2):
         end = ends.pop(run)
         assert end["pass"] == 1 and elapsed(end["start"], end["end"]) < 30_000_000, end
@@ -45,19 +51,39 @@ def verify(output):
             for words in WORDS:
                 for trial in range(10):
                     row = aborts.pop((run, sm, words, trial))
-                    stop = elapsed(row["start"], row["stop"]) + 1
+                    stop = check_stop(row)
                     stop_max = max(stop_max, stop)
-                    assert stop <= 1000 and 0 <= row["prefix"] <= words, row
+                    assert 0 <= row["prefix"] <= words, row
                     assert row["en"] & (1 << 7) and row["status"] == 0, row
                     assert 0 < row["sar"] - row["source"] <= words * 4, row
-                    assert row["terminal"] & (DISABLED | DONE) and not row["terminal"] & ABORTED, row
                     assert row["marker"] == (0 if words == 257 else trial % 3), row
-                    assert row["guard"] == row["fdebug"] == row["late"] == 0 and row["reuse"] == 1, row
+                    assert row["entry"] == row["marker"] and row["queued"] == row["marker"] + row["prefix"], row
+                    assert row["reopens"] > 0 and row["pulls"] == 0, row
+                    assert row["channel"] == 7 and row["capacity"] == 16 and row["reuse_words"] == 1, row
+                    check_reuse(row)
                     if words == 257:
                         prefixes.append(row["prefix"])
             assert any(0 < prefix < 257 for prefix in prefixes), (run, sm, prefixes)
+            for capacity in (8, 16):
+                for trial in range(50):
+                    row = full.pop((run, sm, capacity, trial))
+                    full_max[capacity] = max(full_max[capacity], check_stop(row))
+                    assert row["channel"] == 0 and row["words"] == 257 and row["en"] & 1 and row["status"] == 0, row
+                    assert 0 < row["sar"] - row["source"] <= 257 * 4, row
+                    assert row["entry"] == row["marker"] == capacity and row["pulls"] > 0, row
+                    assert 0 <= row["queued"] <= capacity and row["reclaim_quiet"] >= 100, row
+                    assert row["reuse_words"] == 7, row
+                    check_reuse(row)
+                    full_pulls[capacity].append(row["pulls"])
+        row = restarts.pop(run)
+        restart_stop = check_stop(row)
+        assert row["sm"] == 0 and row["pulls"] > 0 and 0 <= row["entry"] == row["pc"] < row["stale"] <= 31, row
+        assert row["refused"] == row["reuse"] == 1 and row["observed"] >= 1000, row
+        assert row["empty"] == row["edges"] == row["guard"] == row["fdebug"] == 0, row
+        assert row["echo"] == row["expected"], row
+        print(f"PIO_TX_RESTART_VERIFY run={run} stop_us={restart_stop} pulls={row['pulls']} observed_us={row['observed']} edges=0 reuse=1")
         reference = [
-            elapsed(row["rise_hi"], row["od_hi"]) - 1
+            elapsed(row["rise_hi"], row["od_lo"]) - 1
             for row in (pulses.pop((run, "ref", 0, i)) for i in range(8))
         ]
         assert min(reference) > 0, reference
@@ -65,12 +91,14 @@ def verify(output):
             measured = [check_pulse(pulses.pop((run, "cal", up, i)), up) for i in range(16)]
             limit = max(measured) + 2
             assert limit <= 20, (run, up, measured)
-            widths, decay = [], []
+            widths, decay, pulls = [], [], []
             for i in range(8):
                 row = pulses.pop((run, "tx", up, i))
                 upper = check_pulse(row, up)
                 assert upper <= limit, (limit, row)
                 assert row["active"] == row["order"] == 1, row
+                assert row["pulls"] > 0, row
+                pulls.append(row["pulls"])
                 assert row["terminal"] & (DISABLED | DONE) and not row["terminal"] & ABORTED, row
                 assert elapsed(row["cancel_lo"], row["cancel_hi"]) + 1 <= 1000, row
                 decay.append(upper)
@@ -80,9 +108,25 @@ def verify(output):
                     widths.append(width)
             print(f"PIO_S1_VERIFY run={run} up={up} calibration_us={min(measured)}..{max(measured)} "
                   f"limit_us={limit} decay_upper_us={max(decay)} reference_lower_us={min(reference)} "
-                  f"truncated_upper_us={max(widths, default=0)}")
-    assert not (ends or aborts or pulses), (ends, aborts, pulses)
-    print(f"PIO_TX_VERIFY aborts=400 reuse=400 stop_max_us={stop_max}")
+                  f"truncated_upper_us={max(widths, default=0)} pulls={min(pulls)}..{max(pulls)}")
+    assert not (ends or aborts or full or restarts or pulses), (ends, aborts, full, restarts, pulses)
+    print(f"PIO_TX_VERIFY aborts=400 reopen_only=400 reuse=400 stop_max_us={stop_max}")
+    for capacity, maximum in full_max.items():
+        pulls = full_pulls[capacity]
+        print(f"PIO_TX_FULL_VERIFY capacity={capacity} aborts={len(pulls)} injected_pull={len(pulls)} "
+              f"reuse={len(pulls)} stop_max_us={maximum} pulls={min(pulls)}..{max(pulls)}")
+
+
+def check_stop(row):
+    stop = elapsed(row["start"], row["stop"]) + 1
+    assert stop <= 1000, row
+    assert row["terminal"] & (DISABLED | DONE) and not row["terminal"] & ABORTED, row
+    return stop
+
+
+def check_reuse(row):
+    assert row["quiet"] >= 100, row
+    assert row["empty"] == row["guard"] == row["fdebug"] == row["late"] == 0 and row["reuse"] == 1, row
 
 
 def check_pulse(row, up):
