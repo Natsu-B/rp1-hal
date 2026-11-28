@@ -191,6 +191,40 @@ The deferred row failed the 3 µs maximum on SPI2. Both controllers had
 pending IRQ57 overlap and zero IRQ57 entries inside deferred flush scopes.
 All traced SCMI replies succeeded.
 
+HW (2026-11-29, two diagnostic cold boots). At 200 MHz, the first diagnostic
+SPI2 boot averaged 510 cycles from last BUSY to return in the 3 µs bucket
+and 511 cycles in the 4 µs bucket. The return crossed one more timer tick
+when the last BUSY sample fell near the end of its tick. On the second
+boot, the dominant SPI2 group woke about 170 cycles earlier relative to
+last BUSY and averaged 395 cycles from last BUSY to return. The IRQ57
+enable-state read, disable write and barrier had identical cycle timings
+in the two SPI2 buckets on boot 1. IRQ57 restoration starts after the
+return stamp.
+
+HW (2026-11-29, one placement comparison cold boot). Moving the flush
+completion wrapper to ISRAM reduced the measured interval from the HAL
+idle check to its caller's return stamp. It fell from 145–174 to 119–138
+cycles for SPI2 and from 140–167 to 129–130 cycles for SPI5. Each
+controller completed 9,000 deferred flushes with a 3 µs maximum
+residual and zero IRQ57 entries in scope.
+
+STATIC. The loaded fixture and verifier use the launch-to-return window
+of [503, 603) µs from the same bounds file. The historical fixture used
+[510, 610) µs.
+
+HW (2026-11-29, two qualification cold boots with the ISRAM wrapper).
+Each mode completed 9,000 flushes per controller per boot.
+
+| Loaded path | SPI2 p99 / max (µs) | SPI5 p99 / max (µs) | Launch to return (µs) |
+| --- | ---: | ---: | ---: |
+| Default | 3 / 8 | 2 / 6 | 516–529 |
+| `with_scmi_deferred` | 3 / 3 | 3 / 3 | 517–518 |
+
+Each boot had pending IRQ57 overlap on both controllers and zero IRQ57
+entries within deferred scopes. The longest scope was 535 µs. All 4,800
+traced SCMI replies succeeded across the four load windows. The earlier
+SPI2 deferred failure remains recorded above.
+
 An IRQ57 burst can add ISR time to a thread-mode flush.
 
 STATIC (2026-11-27). `lab/spi-parity` checks internal loopback, RX/TX delivery,
