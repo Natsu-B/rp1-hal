@@ -454,24 +454,29 @@ impl<const N: u8, G: Gate> Channel<N, G> {
     }
 
     /// Acknowledge an externally aborted channel after an independent drain.
+    /// A retained PIO request keeps the channel quarantined for the firmware epoch.
     ///
     /// # Safety
     /// The caller must establish that all outstanding operations are drained. CH_ABORTED,
     /// a cleared enable bit and a CPU barrier alone do not establish that condition.
     pub unsafe fn acknowledge_external_abort(&mut self) -> Result<(), Error> {
-        let mut io = Mmio;
-        self.gate.mask(&mut io)?;
+        self.acknowledge_abort(&mut Mmio)
+    }
+
+    fn acknowledge_abort(&mut self, io: &mut impl Registers) -> Result<(), Error> {
+        self.gate.mask(io)?;
         let c = channel_base(N);
-        if enabled(&mut io, N) || io.read(c + ch::INTSTATUS) & int::CH_ABORTED == 0 {
+        if enabled(io, N) || io.read(c + ch::INTSTATUS) & int::CH_ABORTED == 0 {
             return Err(Error::Recovering);
         }
         self.state = State::Aborted;
+        self.gate.check()?;
         io.write(c + ch::INTCLEAR, int::ALL);
         if io.read(c + ch::INTSTATUS) != 0 {
             return Err(Error::Recovering);
         }
         self.state = State::Idle;
-        self.gate.check()
+        Ok(())
     }
 
     /// Recheck a stop, including one left behind by a forgotten transfer.
@@ -747,65 +752,24 @@ fn start_block(
     if src.0.abs_diff(dst.0) < u64::from(len) {
         return Err(Error::Invalid);
     }
-    if *state != State::Idle {
-        return Err(Error::Recovering);
-    }
-    if enabled(io, n) {
-        return Err(Error::Busy);
-    }
-    let c = channel_base(n);
-    for (offset, v) in [
-        (ch::SAR, src.0),
-        (ch::DAR, dst.0),
-        (ch::BLOCK_TS, u64::from((len >> w) - 1)),
-    ] {
-        io.write_relaxed(c + offset, v as u32);
-        io.write_relaxed(c + offset + 4, (v >> 32) as u32);
-    }
-    io.write_relaxed(
-        c + ch::CTL_L,
-        ctl_l::NONPOSTED_LAST_WRITE_EN
-            | (ctl_l::AW_CACHE_NONBUFFERABLE << ctl_l::AW_CACHE_SHIFT)
-            | (ctl_l::MSIZE_4 << ctl_l::DST_MSIZE_SHIFT)
+    let burst = BURST[n as usize];
+    let block = Block {
+        src,
+        dst,
+        count: len >> w,
+        ctl_l: (ctl_l::MSIZE_4 << ctl_l::DST_MSIZE_SHIFT)
             | (ctl_l::MSIZE_4 << ctl_l::SRC_MSIZE_SHIFT)
             | (w << ctl_l::DST_TR_WIDTH_SHIFT)
             | (w << ctl_l::SRC_TR_WIDTH_SHIFT),
-    );
-    let burst = BURST[n as usize];
-    io.write_relaxed(
-        c + ch::CTL_H,
-        ctl_h::ARLEN_EN
+        ctl_h: ctl_h::ARLEN_EN
             | ((burst - 1) << ctl_h::ARLEN_SHIFT)
             | ctl_h::AWLEN_EN
             | ((burst - 1) << ctl_h::AWLEN_SHIFT),
-    );
-    // Contiguous source and destination (single block), memory to memory with DMAC flow
-    // control, priority = channel number (Linux `snps,priority`).
-    io.write_relaxed(c + ch::CFG_L, 0);
-    io.write_relaxed(
-        c + ch::CFG_H,
-        (u32::from(n) << cfg2::PRIORITY_SHIFT) | cfg2::HS_SEL_SRC | cfg2::HS_SEL_DST,
-    );
-    io.write_relaxed(c + ch::INTCLEAR, int::ALL);
-    io.write_relaxed(c + ch::INTSIGNAL_ENA, 0);
-    io.write_relaxed(
-        c + ch::INTSTATUS_ENA,
-        int::DMA_TFR_DONE | int::ALL_ERR | int::CH_SUSPENDED | int::CH_DISABLED | int::CH_ABORTED,
-    );
-    // The channel registers above are posted in order on the same AHB port. The barrier
-    // completes earlier CPU stores to the source buffer (and keeps the compiler from sinking
-    // them) before the enable; `write` is followed by `dsb` as well.
-    rp1_proto::barrier();
-    // If W1C has not retired the previous status, do not arm a new operation.
-    if io.read(c + ch::INTSTATUS) != 0 {
-        return Err(Error::Recovering);
-    }
-    *state = State::Active;
-    io.write(
-        BASE + common::CHEN,
-        (1 << n) | (1 << (n as u32 + common::CHEN_WE_SHIFT)),
-    );
-    Ok(())
+        // Single contiguous block, software handshakes and DMAC flow control.
+        cfg_l: 0,
+        cfg_h: cfg2::HS_SEL_SRC | cfg2::HS_SEL_DST,
+    };
+    program_block(io, n, state, block, |_| Ok(()))
 }
 
 struct Block {

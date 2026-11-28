@@ -33,6 +33,71 @@ fn endpoint(rx: bool, sm: u8) -> Endpoint {
 }
 
 #[test]
+fn retained_pio_request_blocks_memory_dma() {
+    let mut channel = channel();
+    // Payload stopped, but the request latch still owns the channel.
+    channel.gate.endpoint = Some(endpoint(false, 0));
+    let pool = pool::fake_pool::<2>();
+    let mut src = pool.lease(0, 16).unwrap();
+    let mut dst = pool.lease(1, 4).unwrap();
+    assert!(matches!(
+        channel.try_start(&mut src, &mut dst),
+        Err(Error::Recovering)
+    ));
+    assert_eq!(
+        channel.copy_polling(&mut src, &mut dst, crate::timer::Duration::millis(1)),
+        Err(Error::Recovering)
+    );
+    // A zero-length block makes the ungated path return before any MMIO.
+    assert!(matches!(
+        unsafe { channel.start_raw(BusAddr(0), BusAddr(0), 0) },
+        Err(Error::Recovering)
+    ));
+    assert!(!src.is_quarantined() && !dst.is_quarantined());
+    assert_eq!(channel.state, State::Idle);
+}
+
+#[cfg(feature = "unstable-ring-dma")]
+#[test]
+fn retained_pio_request_blocks_ring_dma() {
+    use rp1_proto::shm::SlotCopy;
+    let mut channel = channel();
+    channel.gate.endpoint = Some(endpoint(false, 0));
+    let pool = pool::fake_pool::<1>();
+    let mut copy = unsafe { channel.experimental_ring_dma(&pool) };
+    let result = unsafe { copy.copy_to_remote(&[0; 4], 0x8000_0000 as *mut u8) };
+    assert_eq!(result, Err(Error::Recovering));
+    assert!(pool.lease(0, 16).is_ok());
+}
+
+#[test]
+fn external_abort_ack_requires_pio_request_retirement() {
+    let mut channel = channel();
+    let mut io = fake();
+    let endpoint = endpoint(false, 0);
+    let status = channel_base(0) + ch::INTSTATUS;
+    channel.state = State::Stopping;
+    channel.gate.endpoint = Some(endpoint);
+    io.regs.insert(endpoint.control(), DREQ_ENABLE | 7);
+    io.stop(0, int::CH_ABORTED);
+
+    assert_eq!(channel.acknowledge_abort(&mut io), Err(Error::Recovering));
+    assert_eq!(channel.state, State::Aborted);
+    assert_eq!(io.read(status), int::CH_ABORTED);
+    assert_eq!(io.read(endpoint.control()) & DREQ_ENABLE, 0);
+    assert_eq!(channel.recover(&mut io), Err(Error::Aborted));
+
+    let mut memory = Channel::<0, ()> {
+        state: State::Aborted,
+        gate: (),
+        _local: PhantomData,
+    };
+    assert_eq!(memory.acknowledge_abort(&mut io), Ok(()));
+    assert_eq!(memory.state, State::Idle);
+    assert_eq!(io.read(status), 0);
+}
+
+#[test]
 fn pio_registers_request_ids_width_and_single_beat_tails() {
     check_registers::<0>();
     check_registers::<1>();

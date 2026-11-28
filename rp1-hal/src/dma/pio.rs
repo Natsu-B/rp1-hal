@@ -126,6 +126,7 @@ impl PioRequests {
     }
 }
 
+// `()` serves SRAM-only channels. PioRequests retains the last DREQ until retirement.
 pub trait Gate {
     fn check(&self) -> Result<(), Error> {
         Ok(())
@@ -232,7 +233,7 @@ impl<const SM: u8, I> Fifo for Rx<SM, I> {
 
 impl<const N: u8> Channel<N, PioRequests> {
     /// Transfer the lease as 32-bit words to a TX FIFO. DMA completion means all words
-    /// reached the FIFO, with SM execution and waveform completion tracked separately.
+    /// reached the FIFO. The caller checks SM execution and waveform completion.
     pub fn try_start_to_pio<'t, const SM: u8, I>(
         &'t mut self,
         src: &'t mut Lease<'_>,
@@ -422,6 +423,8 @@ impl PioTransfer<'_> {
     }
 
     /// Explicitly poll for completion against one absolute deadline in thread mode.
+    /// Stop and request retirement can take up to 1 ms after `end`.
+    /// A timeout remains the outcome if DONE arrives during cleanup.
     pub fn wait_polling(&mut self, end: Deadline) -> Result<(), Error> {
         rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
         self.wait_accepted(&mut Mmio, end)
