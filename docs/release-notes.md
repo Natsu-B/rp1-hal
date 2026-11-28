@@ -349,7 +349,8 @@ HW (2026-11-29, one cold boot). SPI2 (IRQ21) and SPI5 (IRQ24) passed the
 proc0 NVIC sweep, detached loopback, deadline and re-arm tests, and all-pad
 equality. Timing was measured after the Linux root console appeared. With no
 SCMI activity in the flush scopes, each controller completed 9,000 flushes
-with a 3 µs maximum residual, at the qualification limit. An IRQ57 burst can
+with a 3 µs maximum residual, at the qualification limit. The earlier
+18,000 flushes per controller used the previous tail timing. An IRQ57 burst can
 add ISR time to a thread-mode flush.
 
 HW (2026-11-29, two phase-swept cold boots). Linux clock-summary reads drove SCMI
