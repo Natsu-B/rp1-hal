@@ -47,7 +47,7 @@ impl Heartbeat {
         let ticks = TICKS.load(Relaxed);
         if ticks != self.0 {
             self.0 = ticks;
-            log!("proc0 tick {}", ticks).unwrap();
+            log!("proc0 tick {}\n", ticks).unwrap();
         }
     }
 }
