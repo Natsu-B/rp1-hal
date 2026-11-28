@@ -402,6 +402,7 @@ enum Retirement {
 impl PioTransfer<'_> {
     /// Observe payload completion and retirement of the PIO request once.
     /// `None` means proof is still missing, including after a cancellation request.
+    /// An error can be reported before reclamation. Use [Self::try_reclaim] to return claims.
     /// Use a bounded wait or cancel. Dropping the handle with proof still missing can
     /// leave the channel quarantined for the firmware epoch.
     pub fn try_complete(&mut self) -> Option<Result<(), Error>> {

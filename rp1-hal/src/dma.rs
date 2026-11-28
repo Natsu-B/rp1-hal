@@ -480,9 +480,10 @@ impl<const N: u8, G: Gate> Channel<N, G> {
     }
 
     /// Recheck a stop, including one left behind by a forgotten transfer.
-    /// If a forgotten transfer is still active, this requests graceful disable first.
+    /// A forgotten SRAM or RX transfer can still be sent a graceful disable request.
     /// Returns success only after the channel's terminal status has been acknowledged.
-    /// A PIO transfer must also retire its request before this channel can be reused.
+    /// A retained TX claim refuses channel recovery. Use the TX endpoint to halt its SM.
+    /// Only the original PIO transfer can retire its request and return the claims.
     pub fn try_recover(&mut self) -> Result<(), Error> {
         self.recover(&mut Mmio)
     }
