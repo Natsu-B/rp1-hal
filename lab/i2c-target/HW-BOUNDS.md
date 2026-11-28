@@ -43,6 +43,10 @@ Each direction, speed, wait mode and load row requires:
   64+64-byte combined transfer at 100 kHz. Require each controller transaction
   to finish within that deadline.
 
+After each direction, check ten-bit address-mode readback in both blocks.
+Where both blocks admit the mode, require a wire NACK for a different low
+address byte and a correct write, event order and STOP at 0x32d.
+
 I²C1 and the V7 peripherals and dual-core regressions retain their original
 payload and proof checks. Verify the ESP32 protocol counters around the
 peripherals regression and require no new peer errors.

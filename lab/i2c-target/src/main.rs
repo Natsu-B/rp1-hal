@@ -21,6 +21,7 @@ use rp1_hal::{
 use rp1_rt::{Proc0, Proc1, entry};
 
 rp1_rt::bind!();
+mod ten_bit;
 
 const ADDRESS: Address7 = Address7::new_const::<0x2d>();
 const GENERAL_CALL: Address7 = Address7::new_const::<0>();
@@ -493,7 +494,7 @@ where
         };
         sync.meet();
     }
-    parts
+    ten_bit::run(parts, clocks, sync, phase, controller)
 }
 
 fn trigger(value: u32) {

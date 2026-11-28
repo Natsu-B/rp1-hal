@@ -58,6 +58,22 @@ def verify(log):
             maxima[metric] = max(maxima[metric], row[metric + "_max"])
     require(observed == expected, f"missing rows {sorted(expected - observed)}")
 
+    ten_bit_rows = re.findall(
+        r"^TARGET_TEN_BIT phase=(\d+) ctrl=(\d+) controller=([01]) target=([01]) wire=([01])$",
+        log, re.M,
+    )
+    require(len(ten_bit_rows) == 4, f"ten-bit rows {ten_bit_rows}")
+    ten_bit_seen = set()
+    for phase, controller, controller_support, target_support, wire in (
+        tuple(map(int, row)) for row in ten_bit_rows
+    ):
+        require((phase, controller) in {(0, 2), (0, 3), (1, 2), (1, 3)} - ten_bit_seen,
+                f"unexpected ten-bit row {phase} {controller}")
+        require(wire == controller_support * target_support, "missing ten-bit wire result")
+        ten_bit_seen.add((phase, controller))
+        print(f"ten_bit phase={phase} controller={controller} "
+              f"controller_support={controller_support} target_support={target_support} wire={wire}")
+
     for phase in range(2):
         matches = []
         for marker in ("BEGIN", "DONE"):

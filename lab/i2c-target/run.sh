@@ -281,10 +281,10 @@ deploy i2c-target
 run_target 1
 if [[ "$MODE" == acceptance ]]; then
     run_target 2
-    deploy i2c-parity
-    run_parity
     deploy peripherals
     run_peripherals
     deploy dual-core
     run_dual_core
+    deploy i2c-parity
+    run_parity
 fi
