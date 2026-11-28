@@ -8,13 +8,27 @@ use crate::{
         PIO,
         dw_axi_dmac::{MAX_BLOCK_TS, cfg2, ch, ctl_h, ctl_l},
     },
-    pio::{CTRL, FSTAT, Machine, Rx, StateMachine, Stopped, Tx, sm_reg},
+    pio::{
+        AUTOPULL, CTRL, FSTAT, INSTR, Machine, PINCTRL, Rx, SHIFTCTRL, SIDESET_COUNT, StateMachine,
+        Stopped, Tx, control_with, sm_reg, tx_empty, tx_full,
+    },
     scmi::Registers,
     timer::{self, Deadline, Timer, WaitTimer, read_instant},
 };
 use core::{marker::PhantomData, mem::ManuallyDrop};
 
 const DREQ_ENABLE: u32 = 1 << 31;
+const PULL_NOBLOCK: u32 = 0x8080;
+const MOV_OSR_NULL: u32 = 0xa0e3;
+
+/// Progress made by the TX stop path, excluding cleanup after retirement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxDrain {
+    /// Times the stop path reopened a masked DMA request.
+    pub reopens: u16,
+    /// Forced PULL instructions issued to make room in a full TX FIFO.
+    pub pulls: u16,
+}
 
 // Only this module can construct an endpoint or attach it to a DMA channel.
 #[derive(Clone, Copy, Debug)]
@@ -113,27 +127,64 @@ impl Endpoint {
         Ok(())
     }
 
-    fn make_tx_room(self, io: &mut impl Registers, capacity: u8) {
+    fn make_tx_room(self, io: &mut impl Registers, capacity: u8, drain: &mut TxDrain) {
+        // Forced instructions must not run alongside the program.
         if io.read(CTRL) & (1 << self.sm) != 0 {
             return;
         }
         if io.read(self.control()) & DREQ_ENABLE == 0 {
             self.open(io, capacity);
+            drain.reopens = drain.reopens.saturating_add(1);
         }
-        if io.read(FSTAT) & (1 << (16 + self.sm)) != 0 {
-            let shiftctrl = sm_reg(self.sm, 8);
-            let shift = io.read(shiftctrl);
-            const AUTOPULL: u32 = 1 << 17;
-            if shift & AUTOPULL != 0 {
-                // With autopull, an occupied OSR can make PULL a no-op.
-                io.write(shiftctrl, shift & !AUTOPULL);
-            }
-            // Drain one FIFO slot without resuming the application program.
-            io.write(sm_reg(self.sm, 16), 0x8080); // PULL NOBLOCK
-            if shift & AUTOPULL != 0 {
-                io.write(shiftctrl, shift);
-            }
+        if io.read(FSTAT) & tx_full(self.sm) != 0 {
+            self.force_tx(io, |io, instr| io.write(instr, PULL_NOBLOCK));
+            drain.pulls = drain.pulls.saturating_add(1);
         }
+    }
+
+    fn force_tx<R: Registers>(self, io: &mut R, issue: impl FnOnce(&mut R, usize)) {
+        let shiftctrl = sm_reg(self.sm, SHIFTCTRL);
+        let pinctrl = sm_reg(self.sm, PINCTRL);
+        let shift = io.read(shiftctrl);
+        let pins = io.read(pinctrl);
+        if shift & AUTOPULL != 0 {
+            // An occupied OSR can make an autopull-enabled PULL a no-op.
+            io.write(shiftctrl, shift & !AUTOPULL);
+        }
+        if pins & SIDESET_COUNT != 0 {
+            // Forced instructions must preserve the pin latch and directions.
+            io.write(pinctrl, pins & !SIDESET_COUNT);
+        }
+        issue(io, sm_reg(self.sm, INSTR));
+        if pins & SIDESET_COUNT != 0 {
+            io.write(pinctrl, pins);
+        }
+        if shift & AUTOPULL != 0 {
+            io.write(shiftctrl, shift);
+        }
+    }
+
+    fn discard_tx(self, io: &mut impl Registers, capacity: u8) -> Result<(), Error> {
+        if io.read(CTRL) & (1 << self.sm) != 0 {
+            return Err(Error::Recovering);
+        }
+        let empty = tx_empty(self.sm);
+        self.force_tx(io, |io, instr| {
+            // JOIN changes would also discard the caller's RX FIFO.
+            for _ in 0..capacity {
+                if io.read(FSTAT) & empty != 0 {
+                    break;
+                }
+                io.write(instr, PULL_NOBLOCK);
+            }
+            io.write(instr, MOV_OSR_NULL);
+        });
+        // SM_RESTART clears the ISR and shift counters and leaves the PC alone.
+        control_with(io, 0, 0, 1 << self.sm, 0);
+        if io.read(FSTAT) & empty == 0 {
+            return Err(Error::Recovering);
+        }
+        Ok(())
     }
 }
 
@@ -264,6 +315,7 @@ impl<'program, 'pio, const N: u8, I> PioTx<'program, 'pio, N, I> {
     }
 
     /// Return the stopped SM and CPU FIFO after reclaiming the DMA transfer.
+    /// A cancelled transfer returns an empty TX FIFO and requires SM restart.
     ///
     /// **STATIC.** This halts a running SM immediately, even while it is still
     /// producing a waveform. Wait for the waveform to finish if it must run
@@ -285,12 +337,12 @@ impl<'program, 'pio, const N: u8, I> PioTx<'program, 'pio, N, I> {
 
 // Erase the SM's program and PIO lifetimes from PioTransfer.
 trait HaltTx {
-    fn halt(&mut self);
+    fn cancel_tx(&mut self);
 }
 
 impl HaltTx for Machine<'_, '_> {
-    fn halt(&mut self) {
-        Machine::halt(self);
+    fn cancel_tx(&mut self) {
+        Machine::cancel_tx(self);
     }
 }
 
@@ -330,7 +382,8 @@ impl<const N: u8> Channel<N, PioRequests> {
 
     /// Transfer the lease as 32-bit words to a TX FIFO. DMA completion means all words
     /// reached the FIFO. The caller checks SM execution and waveform completion.
-    /// Cancellation may discard queued words. Restart the recovered SM before reuse.
+    /// Cancellation discards queued TX words on reclaim. Restart the recovered SM
+    /// before running it again.
     pub fn try_start_to_pio<'t, const SM: u8, I>(
         &'t mut self,
         src: &'t mut Lease<'_>,
@@ -409,6 +462,8 @@ impl<const N: u8> Channel<N, PioRequests> {
             endpoint,
             capacity,
             tx,
+            tx_cancelled: false,
+            tx_drain: TxDrain::default(),
             memory,
             retirement: Retirement::Payload,
         })
@@ -426,6 +481,8 @@ pub struct PioTransfer<'t> {
     endpoint: Endpoint,
     capacity: u8,
     tx: Option<&'t mut dyn HaltTx>,
+    tx_cancelled: bool,
+    tx_drain: TxDrain,
     memory: BusAddr,
     retirement: Retirement,
 }
@@ -486,7 +543,8 @@ impl PioTransfer<'_> {
                     return Err(Error::Recovering);
                 }
                 self.endpoint.mask(io)?;
-                if self.endpoint.is_tx() && io.read(channel_base(raw.n) + ch::STATUS + 4) != 0 {
+                // Defensive only: CH_STATUS read zero on RP1 even with prefetched data.
+                if self.endpoint.is_tx() && io.read(channel_base(raw.n) + ch::STATUS_H) != 0 {
                     return Err(Error::Recovering);
                 }
                 // RP1 can retain an issued request after masking DREQ. Acknowledge
@@ -521,6 +579,8 @@ impl PioTransfer<'_> {
 
     /// Halt the TX SM and make one bounded step toward a graceful stop.
     /// `Recovering` leaves the claims held. Retry or use [Self::cancel_until].
+    /// Drop also takes one step. With a full TX FIFO, this usually leaves the
+    /// claims quarantined until firmware reload.
     ///
     /// **STATIC.** Halting disconnects the outputs. They follow the pad or
     /// external pull independently of the SM's idle level.
@@ -547,7 +607,8 @@ impl PioTransfer<'_> {
             let result = self.raw.stop(io, reason);
             if result == Err(Error::Recovering) && self.endpoint.is_tx() && enabled(io, self.raw.n)
             {
-                self.endpoint.make_tx_room(io, self.capacity);
+                self.endpoint
+                    .make_tx_room(io, self.capacity, &mut self.tx_drain);
             }
             result?;
         }
@@ -556,7 +617,8 @@ impl PioTransfer<'_> {
 
     fn halt_tx(&mut self) {
         if let Some(tx) = self.tx.take() {
-            tx.halt();
+            tx.cancel_tx();
+            self.tx_cancelled = true;
         }
     }
 
@@ -569,10 +631,7 @@ impl PioTransfer<'_> {
             let mut result = self.stop(io, Error::Cancelled);
             if result == Err(Error::Recovering) {
                 let end = Deadline::at(end.instant().min(limit.instant()));
-                result = (|| {
-                    let _context = wait.thread_context()?;
-                    self.wait_stop(io, end, Err(Error::Cancelled))
-                })();
+                result = self.wait_tx_cancel(wait, io, end);
                 return self.finish_cancel(io, end, result);
             }
             return self.finish_cancel(io, limit, result);
@@ -581,6 +640,16 @@ impl PioTransfer<'_> {
         limit
             .check(Timer::new().now())
             .map_err(|_| Error::Recovering)
+    }
+
+    fn wait_tx_cancel(
+        &mut self,
+        wait: &mut WaitTimer,
+        io: &mut impl Registers,
+        end: Deadline,
+    ) -> Result<(), Error> {
+        let _context = wait.thread_context()?;
+        self.wait_stop(io, end, Err(Error::Cancelled))
     }
 
     fn finish_cancel(
@@ -653,29 +722,38 @@ impl PioTransfer<'_> {
         self.raw.terminal_status
     }
 
+    /// Return the cumulative TX drain counters for this transfer.
+    pub fn tx_drain(&self) -> TxDrain {
+        self.tx_drain
+    }
+
     /// Return the endpoints and the transfer outcome after a proven stop.
     /// An unconfirmed stop returns the handle for a bounded recheck.
     pub fn try_reclaim(mut self) -> Result<Result<(), Error>, Self> {
         match self.poll(&mut Mmio) {
-            Some(result) if self.retirement == Retirement::Retired => {
-                self.return_endpoints();
-                Ok(result)
-            }
+            Some(result) if self.return_endpoints(&mut Mmio).is_ok() => Ok(result),
             _ => Err(self),
         }
     }
 
-    fn return_endpoints(&mut self) {
+    fn return_endpoints(&mut self, io: &mut impl Registers) -> Result<(), Error> {
+        if self.retirement != Retirement::Retired {
+            return Err(Error::Recovering);
+        }
+        if self.tx_cancelled {
+            self.endpoint.discard_tx(io, self.capacity)?;
+        }
         self.gate.endpoint = None;
         self.lease.return_to_cpu();
         *self.fifo_held = false;
+        Ok(())
     }
 
     fn release_on_drop(&mut self, io: &mut impl Registers) {
         if *self.fifo_held
             && (self.retirement == Retirement::Retired || self.cancel(io, Error::Cancelled).is_ok())
         {
-            self.return_endpoints();
+            let _ = self.return_endpoints(io);
         }
     }
 }

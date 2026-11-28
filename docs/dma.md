@@ -168,19 +168,23 @@ outputs.
 `try_cancel` takes one step and `cancel_until` rechecks for up to 1 ms.
 RX masks DREQ before disable. TX leaves the handshake available while
 disabling, and injects a pull into the halted SM if the TX FIFO is full.
-That discards a queued word and lets the DMA write into the space. The
-application program stays halted. After observing channel disable or
-completion, the driver masks DREQ and retires the latched request with a
+That discards a queued word and lets the DMA write into the space. Forced
+instructions temporarily disable autopull and side-set. After observing
+channel disable or completion, the driver masks DREQ and retires the latched request with a
 one-word SRAM self-copy. Reuse requires terminal proof for both operations.
-After reclaiming a cancelled TX, clear the FIFOs and restart the SM before
-reuse. A cancelled RX transfer may have written a prefix.
+Reclaiming a cancelled TX clears the TX FIFO and shift state and preserves
+the RX FIFO. `start` and `sync_start` return `Precondition` for this SM
+until `restart` restores its entry PC and initial outputs. A cancelled RX
+transfer may have written a prefix.
 
 `try_complete` returns `None` while proof is pending, including after a stop
 request. `try_reclaim` returns the transfer for a bounded recheck. If the handle
 is dropped or forgotten with a claim outstanding, `Channel::is_quarantined()`
 reports a claim that will remain held until firmware reload. The lease, FIFO and
-TX SM stay reserved too. Dropping a TX transfer attempts cancellation. If the
-transfer was forgotten, call `PioTx::stop()` to halt the still-owned SM.
+TX SM stay reserved too. Dropping a TX transfer takes one cancellation step.
+A full TX FIFO usually needs repeated drain steps and stays quarantined on
+drop. Use `cancel_until` and reclaim explicitly when reuse is required.
+If the transfer was forgotten, call `PioTx::stop()` to halt the still-owned SM.
 
 On timeout, `wait_polling` takes the same cancellation path
 and may spend up to 1 ms past `end` on stop and request retirement. It returns
@@ -236,12 +240,14 @@ controls the gate. A high bit 30 does not prove that a request is retained
 in the handshake FSM or that the DMAC can forward an outstanding write.
 
 **HW · 2026-11-29 · TX cancellation.** Two cold boots ran idle and loaded
-on all four SMs with 1, 7, 8, 9 and 257 words. All 800 joined-FIFO cancels
-proved retirement within 26 µs and reused both the channel and SM
-exactly. The retained prefixes were 1, 7, 8, 9 and 16 words respectively.
-All tail guards held and no late FIFO writes were seen. A separate test
-cancelled 64 in-flight, full split-FIFO transfers while GPIO12 was high.
-Those stops proved retirement within 214 µs.
+on all four SMs with 1, 7, 8, 9 and 257 words. The original 800 joined-FIFO
+cancels used DREQ reopen alone. They proved retirement within 26 µs and
+reused both the channel and SM exactly. The retained prefixes were
+1, 7, 8, 9 and 16 words respectively. All tail guards held and no late FIFO
+writes were seen. The original injected-PULL evidence covered 64 full
+split-FIFO stops while GPIO12 was high. Those stops proved retirement
+within 214 µs. The disconnect fixture measured stop and edges, with no
+exact reuse check.
 [TX acceptance checks](../lab/pio-dma-parity/verify-tx.py)
 
 ## Cancellation and the abort register

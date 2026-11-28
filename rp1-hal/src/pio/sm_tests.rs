@@ -86,10 +86,42 @@ fn forgetting_a_machine_keeps_its_program_reserved() {
         n: 0,
         program: &program,
         pins: Pins::new(),
-        running: true,
+        run: Run::Running,
     };
     core::mem::forget(machine);
     let error = program.uninstall().unwrap_err();
     assert_eq!(*error.error(), crate::pio::InstallError::InUse);
     assert_eq!(pio.used.get(), 1 << 31);
+}
+
+#[test]
+fn cancelled_machine_requires_restart_before_individual_or_group_start() {
+    use crate::test_mmio::{Trace, record};
+    let mut trace = Trace::default();
+    trace.registers.extend([(0x4001_8018, 1), (0x4001_8020, 1)]);
+    record(trace, || {
+        let mut pio = block();
+        pio.clocks = crate::clocks::Clocks::for_test(50_000_000, 50_000_000);
+        let p = ::pio::pio_asm!("nop").program;
+        let program = install(&pio, &p);
+        let machine = |n| Machine {
+            n,
+            program: &program,
+            pins: Pins::new(),
+            run: Run::Stopped,
+        };
+        let mut cancelled = machine(0);
+        cancelled.cancel_tx();
+        let sm = StateMachine::<0, Stopped>::from_machine(cancelled);
+        let (sm, error) = sm.start().err().unwrap().into_parts();
+        assert_eq!(error, Error::Precondition);
+        let other = StateMachine::<1, Stopped>::from_machine(machine(1));
+        let ((mut sm, other), error) = (sm, other).sync_start().err().unwrap().into_parts();
+        assert_eq!(error, Error::Precondition);
+        assert_eq!(read(super::super::CTRL) & 0xf, 0);
+        sm.restart();
+        let running = sm.start().unwrap();
+        let sm = running.stop();
+        assert!((sm, other).sync_start().is_ok());
+    });
 }

@@ -36,6 +36,17 @@ error[E0599]: no method named `sync_start` found for tuple `(PioTx<'_, '_, 0>, S
 76 |     let _ = (tx, sm).sync_start();
    |                      ^^^^^^^^^^ method not found in `(PioTx<'_, '_, 0>, StateMachine<'_, '_, 1, Stopped>)`
 
+error[E0308]: mismatched types
+  --> tests/ui/pio_dma_ownership.rs:96:5
+   |
+95 | fn recovered_tx_is_stopped<'p, 'io>(tx: PioTx<'p, 'io, 0>) -> StateMachine<'p, 'io, 0, Running> {
+   |                                                               --------------------------------- expected `StateMachine<'p, 'io, 0, rp1_hal::pio::Running>` because of return type
+96 |     tx.try_into_inner().ok().unwrap().0
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `StateMachine<'_, '_, 0, Running>`, found `StateMachine<'_, '_, 0, Stopped>`
+   |
+   = note: expected struct `StateMachine<'p, 'io, 0, rp1_hal::pio::Running>`
+              found struct `StateMachine<'_, '_, 0, Stopped>`
+
 error[E0499]: cannot borrow `*ch` as mutable more than once at a time
   --> tests/ui/pio_dma_ownership.rs:18:13
    |

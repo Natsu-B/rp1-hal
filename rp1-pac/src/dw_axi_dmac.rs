@@ -85,6 +85,8 @@ pub mod ch {
     pub const LLP: usize = 0x028;
     /// R: `CH_STATUS`: low half = CMPLTD_BLK_TFR_SIZE (elements done). [DOC]
     pub const STATUS: usize = 0x030;
+    /// R: Upper half of `CH_STATUS`.
+    pub const STATUS_H: usize = 0x034;
     /// RW: `CH_INTSTATUS_ENA`. [DOC]
     pub const INTSTATUS_ENA: usize = 0x080;
     /// R: `CH_INTSTATUS` (the Linux header marks it R/W; the driver only reads it). [DOC]

@@ -13,7 +13,7 @@ pub(crate) use irq_wait::FifoSource;
 pub use irq_wait::{__bind_irq, __on_interrupt, Blocking, Irq};
 pub use pio_core::Program;
 pub use program::{InstallError, InstalledProgram};
-pub(crate) use sm::Machine;
+pub(crate) use sm::{AUTOPULL, INSTR, Machine, PINCTRL, SHIFTCTRL, SIDESET_COUNT};
 pub use sm::{
     BuildError, InitialOutput, PIOBuilder, Pins, Running, ShiftDirection, StateMachine, Stopped,
     SyncStart,
@@ -31,6 +31,13 @@ const RESET_TIMEOUT_US: u32 = 1_000;
 const BASE: usize = 0xf000_0000;
 pub(crate) const CTRL: usize = BASE;
 pub(crate) const FSTAT: usize = BASE + 4;
+pub(crate) const fn tx_full(n: u8) -> u32 {
+    1 << (16 + n)
+}
+
+pub(crate) const fn tx_empty(n: u8) -> u32 {
+    1 << (24 + n)
+}
 const FDEBUG: usize = BASE + 8;
 const FLEVEL: usize = BASE + 0x0c;
 const FLEVEL2: usize = BASE + 0x10;
@@ -206,9 +213,25 @@ impl Reset {
 
 #[inline(never)]
 fn control(enable: u8, disable: u8, restart: u8, clk_restart: u8) {
+    control_with(
+        &mut crate::linux_blocks::Mmio,
+        enable,
+        disable,
+        restart,
+        clk_restart,
+    );
+}
+
+pub(crate) fn control_with(
+    io: &mut impl crate::scmi::Registers,
+    enable: u8,
+    disable: u8,
+    restart: u8,
+    clk_restart: u8,
+) {
     rp1_rt::interrupt::__primask_free(|| {
-        let enabled = (read(CTRL) as u8 & 0xf & !disable) | enable;
-        write(
+        let enabled = (io.read(CTRL) as u8 & 0xf & !disable) | enable;
+        io.write(
             CTRL,
             u32::from(enabled) | u32::from(restart) << 4 | u32::from(clk_restart) << 8,
         );

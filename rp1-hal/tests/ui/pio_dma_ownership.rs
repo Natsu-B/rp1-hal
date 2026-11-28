@@ -92,4 +92,8 @@ fn extract_during_tx(
     drop(transfer);
 }
 
+fn recovered_tx_is_stopped<'p, 'io>(tx: PioTx<'p, 'io, 0>) -> StateMachine<'p, 'io, 0, Running> {
+    tx.try_into_inner().ok().unwrap().0
+}
+
 fn main() {}

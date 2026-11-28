@@ -78,8 +78,10 @@ similar outputs.
 
 **STATIC.** A TX `wait_polling` timeout takes the cancellation path. After
 disconnecting the pads and halting the SM, cancellation can discard queued
-TX words to make room for a pending DMA write. Once the stop and DREQ
-retirement are confirmed, clear the FIFOs and restart the SM before reuse.
+TX words to make room for a pending DMA write. After stop and DREQ
+retirement, reclaim clears the TX FIFO and shift state and preserves the
+RX FIFO. Call `restart` before starting the SM. Both `start` and
+`sync_start` return `Precondition` until the restart.
 `Recovering` leaves the channel, lease and SM quarantined while proof is
 pending. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
 

@@ -383,6 +383,7 @@ fn tx_cancel_drains_with_dreq_and_retires_the_request_before_reuse() {
         io.tx_drain_words = 3;
         io.regs.insert(FSTAT, 1 << 16);
         io.regs.insert(sm_reg(0, 8), 1 << 17);
+        io.regs.insert(sm_reg(0, 20), (1 << 29) | 12 << 10);
         assert_eq!(
             transfer.cancel(&mut io, Error::Cancelled),
             Err(Error::Recovering)
@@ -396,6 +397,14 @@ fn tx_cancel_drains_with_dreq_and_retires_the_request_before_reuse() {
         );
         assert_eq!(io.tx_drain_words, 0);
         assert_eq!(io.read(sm_reg(0, 8)), 1 << 17);
+        assert_eq!(io.read(sm_reg(0, 20)), (1 << 29) | 12 << 10);
+        assert_eq!(
+            transfer.tx_drain(),
+            TxDrain {
+                reopens: 1,
+                pulls: 3
+            }
+        );
         assert_eq!(transfer.terminal_status(), int::CH_DISABLED);
         assert_eq!(transfer.poll(&mut io), Some(Err(Error::Cancelled)));
         let c = channel_base(0);
@@ -416,7 +425,7 @@ fn tx_terminal_with_data_left_cannot_retire_the_endpoint() {
         let pool = pool::fake_pool::<1>();
         let mut lease = pool.lease(0, 36).unwrap();
         let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
-        io.regs.insert(channel_base(0) + ch::STATUS + 4, 1);
+        io.regs.insert(channel_base(0) + ch::STATUS_H, 1);
         assert_eq!(
             transfer.cancel(&mut io, Error::Cancelled),
             Err(Error::Recovering)
@@ -427,6 +436,49 @@ fn tx_terminal_with_data_left_cannot_retire_the_endpoint() {
         assert!(ch.is_quarantined() && lease.is_quarantined());
         assert_tx_halted();
     });
+}
+
+#[test]
+fn reclaim_cancelled_tx_discards_fifo_and_shift_state_before_returning_claims() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        io.tx_fifo = Some((1..=8).collect());
+        io.tx_osr = 9;
+        io.tx_isr = 10;
+        io.regs.insert(sm_reg(0, SHIFTCTRL), AUTOPULL);
+        io.regs.insert(sm_reg(0, PINCTRL), 1 << 29);
+        io.regs.insert(CTRL, 1 << 1);
+        assert_eq!(transfer.cancel(&mut io, Error::Cancelled), Ok(()));
+        assert_eq!(io.tx_fifo.as_ref().unwrap().len(), 8);
+        assert_eq!(transfer.return_endpoints(&mut io), Ok(()));
+        assert!(io.tx_fifo.as_ref().unwrap().is_empty());
+        assert_eq!((io.tx_osr, io.tx_isr), (0, 0));
+        assert_eq!(io.read(CTRL), 1 << 1);
+        assert_eq!(io.read(sm_reg(0, SHIFTCTRL)), AUTOPULL);
+        assert_eq!(io.read(sm_reg(0, PINCTRL)), 1 << 29);
+        assert!(!tx.is_quarantined() && !ch.is_quarantined() && !lease.is_quarantined());
+        let (stopped, _) = tx.try_into_inner().ok().unwrap();
+        let (mut stopped, error) = stopped.start().err().unwrap().into_parts();
+        assert_eq!(error, crate::Error::Precondition);
+        stopped.restart();
+        assert!(stopped.start().is_ok());
+    });
+}
+
+#[test]
+fn refuses_to_inject_while_the_sm_is_enabled() {
+    let mut io = fake();
+    let endpoint = endpoint(false, 0);
+    io.regs.insert(CTRL, 1);
+    io.regs.insert(FSTAT, 1 << 16);
+    let mut drain = TxDrain::default();
+    endpoint.make_tx_room(&mut io, 8, &mut drain);
+    assert!(io.writes.is_empty());
+    assert_eq!(drain, TxDrain::default());
 }
 
 #[test]

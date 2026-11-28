@@ -1,6 +1,9 @@
 extern crate std;
 use super::*;
-use std::{collections::BTreeMap, vec::Vec};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 
 #[derive(Clone, Copy, Default)]
 pub(super) enum DisableStatus {
@@ -27,6 +30,9 @@ pub(super) struct Fake {
     pub(super) tx_stop_watch: Option<(u8, u8)>,
     pub(super) tx_drain_words: u32,
     tx_disable_requested: bool,
+    pub(super) tx_fifo: Option<VecDeque<u32>>,
+    pub(super) tx_osr: u32,
+    pub(super) tx_isr: u32,
 }
 impl Fake {
     pub(super) fn deliver_disable(&mut self, n: u8) {
@@ -53,6 +59,14 @@ impl Registers for Fake {
             0x400a_c028 => {
                 self.now += 1;
                 self.now as u32
+            }
+            0xf000_0004 => {
+                let flags = *self.regs.get(&a).unwrap_or(&0);
+                if self.tx_fifo.as_ref().is_none_or(VecDeque::is_empty) {
+                    flags | 0x0f00_0000
+                } else {
+                    flags | 0x0e00_0000
+                }
             }
             _ => *self.regs.get(&a).unwrap_or(&0),
         }
@@ -123,10 +137,26 @@ impl Registers for Fake {
                 assert_ne!(self.read(0xf000_00e4) & (1 << 31), 0);
                 assert_ne!(self.read(0xf000_0004) & (1 << 16), 0);
                 assert_eq!(self.read(0xf000_00d4) & (1 << 17), 0);
+                assert_eq!(self.read(0xf000_00e0) >> 29, 0);
                 self.tx_drain_words -= 1;
                 if self.tx_drain_words == 0 {
                     self.stop(0, int::CH_DISABLED);
                 }
+            }
+            0xf000_00dc if self.tx_fifo.is_some() => {
+                assert_eq!(self.read(BASE + common::CHEN) & 1, 0);
+                assert_eq!(self.read(0xf000_00e4), 0);
+                assert_eq!(self.read(0xf000_00d4) & (1 << 17), 0);
+                assert_eq!(self.read(0xf000_00e0) >> 29, 0);
+                match v {
+                    0x8080 => self.tx_osr = self.tx_fifo.as_mut().unwrap().pop_front().unwrap(),
+                    0xa0e3 => self.tx_osr = 0,
+                    _ => panic!("unexpected forced instruction"),
+                }
+            }
+            0xf000_0000 if v & (1 << 4) != 0 => {
+                self.tx_isr = 0;
+                self.regs.insert(a, v & 0xf);
             }
             _ => {
                 // Masking DREQ stops new requests but leaves an issued request latched.

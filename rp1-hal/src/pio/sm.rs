@@ -10,10 +10,12 @@ use core::marker::PhantomData;
 
 const CLKDIV: usize = 0;
 const EXECCTRL: usize = 4;
-const SHIFTCTRL: usize = 8;
+pub(crate) const SHIFTCTRL: usize = 8;
 const ADDR: usize = 12;
-const INSTR: usize = 16;
-const PINCTRL: usize = 20;
+pub(crate) const INSTR: usize = 16;
+pub(crate) const PINCTRL: usize = 20;
+pub(crate) const AUTOPULL: u32 = 1 << 17;
+pub(crate) const SIDESET_COUNT: u32 = 7 << 29;
 
 const RXSTALL: u32 = 1 << 0;
 const RXUNDER: u32 = 1 << 8;
@@ -326,7 +328,7 @@ impl<'program, 'pio> PIOBuilder<'program, 'pio> {
             | u32::from(self.push_threshold % 32) << 20
             | u32::from(self.out_shift_direction == ShiftDirection::Right) << 19
             | u32::from(self.in_shift_direction == ShiftDirection::Right) << 18
-            | u32::from(self.autopull) << 17
+            | (u32::from(self.autopull) * AUTOPULL)
             | u32::from(self.autopush) << 16)
     }
 
@@ -389,7 +391,7 @@ impl<'program, 'pio> PIOBuilder<'program, 'pio> {
             n,
             program,
             pins: self.pins,
-            running: false,
+            run: Run::Stopped,
         };
         machine.reset(pinctrl, execctrl);
         Ok(machine)
@@ -425,7 +427,14 @@ pub(crate) struct Machine<'program, 'pio> {
     n: u8,
     program: &'program InstalledProgram<'pio>,
     pins: Pins,
-    running: bool,
+    run: Run,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Stopped,
+    Running,
+    NeedsRestart,
 }
 
 impl Machine<'_, '_> {
@@ -440,13 +449,22 @@ impl Machine<'_, '_> {
     fn stop(&mut self) {
         self.output(false);
         control(0, 1 << self.n, 0, 0);
-        self.running = false;
+        self.run = Run::Stopped;
     }
 
     pub(crate) fn halt(&mut self) {
-        if self.running {
+        if self.run == Run::Running {
             self.stop();
         }
+    }
+
+    pub(crate) fn cancel_tx(&mut self) {
+        self.halt();
+        self.run = Run::NeedsRestart;
+    }
+
+    fn can_start(&self) -> bool {
+        self.run != Run::NeedsRestart
     }
 
     fn clear_flags(&self) {
@@ -479,6 +497,7 @@ impl Machine<'_, '_> {
         write(sm_reg(self.n, INSTR), u32::from(self.program.offset));
         write(sm_reg(self.n, PINCTRL), pinctrl);
         write(sm_reg(self.n, EXECCTRL), execctrl);
+        self.run = Run::Stopped;
     }
     #[inline(never)]
     fn release(&mut self) -> Pins {
@@ -536,15 +555,16 @@ impl<'program, 'pio, const N: u8> StateMachine<'program, 'pio, N, Stopped> {
     }
 
     /// Start or resume the SM, preserving its PC and FIFO contents.
+    /// A cancelled DMA TX requires [Self::restart] first.
     pub fn start(
         mut self,
     ) -> Result<StateMachine<'program, 'pio, N, Running>, FreeError<Self, Error>> {
-        if !self.machine.program.pio.clocks.sys_current_strict() {
+        if !self.machine.can_start() || !self.machine.program.pio.clocks.sys_current_strict() {
             return Err(FreeError::new(self, Error::Precondition));
         }
         self.machine.output(true);
         control(1 << N, 0, 0, 1 << N);
-        self.machine.running = true;
+        self.machine.run = Run::Running;
         Ok(self.into_state())
     }
 
@@ -582,6 +602,7 @@ mod sealed {
 }
 
 /// Enable two, three or four stopped SMs and restart their dividers in one CTRL write.
+/// A member with a cancelled DMA TX requires a state machine restart first.
 pub trait SyncStart: sealed::Group + Sized {
     type Running;
     fn sync_start(self) -> Result<Self::Running, FreeError<Self, Error>>;
@@ -597,14 +618,14 @@ macro_rules! group {
                 let pio = self.0.machine.program.pio;
                 let ($($sm,)+) = &mut self;
                 if !pio.clocks.sys_current_strict() $(
-                    || !core::ptr::eq(pio, $sm.machine.program.pio)
+                    || !core::ptr::eq(pio, $sm.machine.program.pio) || !$sm.machine.can_start()
                 )+ {
                     return Err(FreeError::new(self, Error::Precondition));
                 }
                 $($sm.machine.output(true);)+
                 let mask = 0 $(| (1 << $n))+;
                 control(mask, 0, 0, mask);
-                $($sm.machine.running = true;)+
+                $($sm.machine.run = Run::Running;)+
                 let ($($sm,)+) = self;
                 Ok(($($sm.into_state(),)+))
             }
