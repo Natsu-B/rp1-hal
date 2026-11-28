@@ -99,8 +99,9 @@ its deadline with each transfer, flush and chip-select delay. The adapters
 default to 100 ms, configurable via `WaitConfig`, and support explicit
 `transfer_until`, `flush_until` and `Device::transaction_until` deadlines.
 
-`flush` waits for TX FIFO empty and wire idle. SPI0 uses a frame-time one-shot
-alarm to check the shifter after TX FIFO empty. An error or elapsed deadline
+`flush` waits for TX FIFO empty and wire idle. The managed IRQ path checks
+the shifter before arming a one-shot alarm and rechecks after the alarm.
+An error or elapsed deadline
 after admission retires the wait and requests stop. The transaction releases
 CS, and `try_recover` verifies stop before restoring the configuration and
 clearing stale FIFO and fault state. A failed or cancelled call may transmit
@@ -172,58 +173,50 @@ the RP1 `+0x108` output gate and unmasks the selected sources.
 |---|---|
 | SPI0 | HW, IRQ waits, internal loopback, wire idle and deadline re-arm |
 | SPI1 | HW, DW SSI loopback, RX/TX IRQs, shifter idle and deadline re-arm |
-| SPI2 | HW, proc0 IRQ21, detached SRL, deadline and re-arm, unchanged GPIO CTRL and PADS, and 18,000 flushes after the Linux root console appeared with no SCMI activity in scope. Maximum residual was 3 µs, at the qualification limit. |
+| SPI2 | HW, proc0 IRQ21, detached SRL, deadline and re-arm, and unchanged GPIO CTRL and PADS. |
 | SPI3 | HW, DW SSI loopback, RX/TX IRQs and deadline re-arm. The 1 MHz idle-lag gate failed on one of two original boots (17 µs against 3 µs). |
-| SPI5 | HW, proc0 IRQ24, detached SRL, deadline and re-arm, unchanged GPIO CTRL and PADS, and 18,000 flushes after the Linux root console appeared with no SCMI activity in scope. Maximum residual was 3 µs, at the qualification limit. |
+| SPI5 | HW, proc0 IRQ24, detached SRL, deadline and re-arm, and unchanged GPIO CTRL and PADS. |
 
-HW (2026-11-28, two cold boots). With Linux clock-summary reads driving SCMI
-traffic, each path ran 9,000 detached 1 MHz loopback flushes per controller
-and boot. The table gives the highest p99 and maximum residual across the
-two boots, in µs.
+HW (2026-11-29, one cold boot). The unloaded regression covered 9,000
+flushes per controller at 100 kHz and 1 MHz. The maximum residual was
+3 µs on both controllers, with zero IRQ57 entries in scope.
 
-| Path | SPI2 p99 / max | SPI5 p99 / max |
-| --- | ---: | ---: |
-| Default | 3 / 5 | 3 / 5 |
-| `with_scmi_deferred` | 4 / 4 | 3 / 3 |
+HW (2026-11-29, placement comparison). A trial with the per-controller
+flush wrapper in ISRAM saved about 10 cycles on average for SPI2 and
+20–35 cycles on SPI5 from the HAL idle sample to the return stamp.
+The observed tail-alarm phase shifted the SPI2 wake by about 170 cycles
+between diagnostic boots. That phase shift dominated the placement saving.
+All 36,000 deferred samples in the wrapper qualification were exactly
+3 µs, the bound at the timer's 1 µs resolution. The historical timing
+decision is recorded in [Design](design.md#9-決定の記録).
 
-Both controllers met the loaded default bounds of 8 µs p99 and 16 µs max.
-The deferred row failed the 3 µs maximum on SPI2. Both controllers had
-pending IRQ57 overlap and zero IRQ57 entries inside deferred flush scopes.
-All traced SCMI replies succeeded.
-
-HW (2026-11-29, two diagnostic cold boots). At 200 MHz, the first diagnostic
-SPI2 boot averaged 510 cycles from last BUSY to return in the 3 µs bucket
-and 511 cycles in the 4 µs bucket. The return crossed one more timer tick
-when the last BUSY sample fell near the end of its tick. On the second
-boot, the dominant SPI2 group woke about 170 cycles earlier relative to
-last BUSY and averaged 395 cycles from last BUSY to return. The IRQ57
-enable-state read, disable write and barrier had identical cycle timings
-in the two SPI2 buckets on boot 1. IRQ57 restoration starts after the
-return stamp.
-
-HW (2026-11-29, one placement comparison cold boot). Moving the flush
-completion wrapper to ISRAM reduced the measured interval from the HAL
-idle check to its caller's return stamp. It fell from 145–174 to 119–138
-cycles for SPI2 and from 140–167 to 129–130 cycles for SPI5. Each
-controller completed 9,000 deferred flushes with a 3 µs maximum
-residual and zero IRQ57 entries in scope.
+STATIC. The controller raises TXEI when its FIFO empties. Thread-mode
+delivery and the timer's 1 µs tick affect when the HAL samples TXEI.
+BUSY has no interrupt. At 1 MHz with eight-bit frames, the first alarm
+now targets the observed TXEI tick plus seven. If BUSY is still set after
+wake, the next check uses a shorter one-shot alarm. An idle read before
+arming can avoid the wait altogether. The completion routine is shared
+by controller and pin sets on each core. Cancellation runs in shared SRAM.
 
 STATIC. The loaded fixture and verifier use the launch-to-return window
 of [503, 603) µs from the same bounds file. The historical fixture used
 [510, 610) µs.
 
-HW (2026-11-29, two qualification cold boots with the ISRAM wrapper).
-Each mode completed 9,000 flushes per controller per boot.
+HW (2026-11-29, two cold boots of the earlier-alarm implementation).
+Linux clock-summary reads drove SCMI traffic during 9,000 flushes per
+mode, controller and boot in detached 1 MHz loopback.
 
 | Loaded path | SPI2 p99 / max (µs) | SPI5 p99 / max (µs) | Launch to return (µs) |
 | --- | ---: | ---: | ---: |
-| Default | 3 / 8 | 2 / 6 | 516–529 |
-| `with_scmi_deferred` | 3 / 3 | 3 / 3 | 517–518 |
+| Default | 2 / 5 | 3 / 5 | 516–528 |
+| `with_scmi_deferred` | 3 / 3 | 2 / 3 | 516–517 |
 
 Each boot had pending IRQ57 overlap on both controllers and zero IRQ57
-entries within deferred scopes. The longest scope was 535 µs. All 4,800
-traced SCMI replies succeeded across the four load windows. The earlier
-SPI2 deferred failure remains recorded above.
+entries within deferred scopes. All 4,800 traced SCMI replies succeeded
+across the four load windows. The highest deferred bucket is still at
+the 3 µs gate. The observed phases clustered, and the deferred output
+interleaved two records, so coverage of the full phase sweep remains
+open.
 
 An IRQ57 burst can add ISR time to a thread-mode flush.
 

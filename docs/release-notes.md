@@ -345,20 +345,20 @@ const arguments when naming an adapter type.
 
 ## SPI2 and SPI5 IRQ qualification
 
-HW (2026-11-28, two cold boots). SPI2 (IRQ21) and SPI5 (IRQ24) passed the
+HW (2026-11-29, one cold boot). SPI2 (IRQ21) and SPI5 (IRQ24) passed the
 proc0 NVIC sweep, detached loopback, deadline and re-arm tests, and all-pad
 equality. Timing was measured after the Linux root console appeared. With no
-SCMI activity in the flush scopes, each controller completed 18,000 flushes
+SCMI activity in the flush scopes, each controller completed 9,000 flushes
 with a 3 µs maximum residual, at the qualification limit. An IRQ57 burst can
 add ISR time to a thread-mode flush.
 
-HW (two cold boots, SCMI traffic driven by Linux clock-summary reads). At
-1 MHz, both controllers measured 3 µs p99 and a 5 µs maximum residual on the
-default path across 9,000 flushes per controller per boot.
-With `with_scmi_deferred`, IRQ57 was pending during flushes on both
-controllers and entered zero times inside the scopes. SPI2 exceeded the
-3 µs bound at 4 µs p99 and max. SPI5 measured 3 µs p99 and max. All traced SCMI
-replies succeeded.
+HW (2026-11-29, two cold boots). Linux clock-summary reads drove SCMI
+traffic during 9,000 flushes per path, controller and boot at 1 MHz.
+Default-path residual p99 / max was 2 / 5 µs on SPI2 and 3 / 5 µs on SPI5.
+With `with_scmi_deferred`, the measured p99 / max was 3 / 3 µs on SPI2
+and 2 / 3 µs on SPI5, with pending IRQ57 observed and zero IRQ57 entries
+in scope. All 4,800 traced SCMI replies succeeded. Full deferred phase
+coverage remains open. See [SPI hardware proof](spi.md#hardware-proof).
 
 STATIC. On proc0, declare `spi2` or `spi5` with `wait_timer` for managed IRQ
 waits. Set `custom_spi2_handler = true` or `custom_spi5_handler = true` for
