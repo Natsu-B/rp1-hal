@@ -68,8 +68,9 @@ pub(super) fn reopen(fw: &Firmware, nonce: u32, started: Instant) -> Result<()> 
     let elapsed = started.elapsed();
     assert!(elapsed <= CALL_TIMEOUT);
     println!(
-        "RESTART_REOPEN nonce={nonce} ordered=16 duplicates=0 elapsed_ns={}",
-        elapsed.as_nanos()
+        "RESTART_REOPEN nonce={nonce} ordered=16 duplicates=0 elapsed_ns={} boot_ns={}",
+        elapsed.as_nanos(),
+        boot_ns()?
     );
     Ok(())
 }
