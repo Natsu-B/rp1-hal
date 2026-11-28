@@ -7,7 +7,21 @@ fn main() {
             !cfg!(feature = "ping-poll"),
             "link-wake and ping-poll are separate profiles"
         );
-        "../../lab/ping/dual-core-wake.toml"
+        assert!(
+            !cfg!(all(
+                feature = "ping-control-local",
+                feature = "ping-wait-api"
+            )),
+            "control load and wait probes use separate images"
+        );
+        if cfg!(any(
+            feature = "ping-control-local",
+            feature = "ping-wait-api"
+        )) {
+            "../../lab/ping/dual-core-wake-local.toml"
+        } else {
+            "../../lab/ping/dual-core-wake.toml"
+        }
     } else if cfg!(feature = "ping-poll") {
         "../../lab/ping/dual-core-poll.toml"
     } else {

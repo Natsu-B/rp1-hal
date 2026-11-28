@@ -15,13 +15,15 @@ mod commands;
 mod load;
 #[path = "rtt_trace.rs"]
 mod rtt_trace;
+#[path = "wait_client.rs"]
+mod wait_client;
 
 const ROUNDS: u32 = 5_000;
 
 pub fn run(args: &[String]) -> Result<()> {
     let [mode, step] = args else {
         return Err(
-            "usage: linux-ping --test irq|poll|wake ready|rtt|late|panic|stop|fault|proc0-panic|idle|idle60|burst-idle|drop|backpressure|credit|credit-edges|credit-drop|load|reopen|status"
+            "usage: linux-ping --test irq|poll|wake ready|rtt|late|panic|stop|fault|proc0-panic|idle|idle60|burst-idle|drop|backpressure|credit|credit-edges|credit-drop|full-idle|wait-api|load|reopen|status"
                 .into(),
         );
     };
@@ -82,6 +84,12 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     if strict && step == "credit-drop" {
         return credit_drop(&fw);
+    }
+    if strict && step == "full-idle" {
+        return full_idle(&fw);
+    }
+    if strict && step == "wait-api" {
+        return wait_client::run(fw);
     }
     let mut client = fw.client("ping")?;
     match step.as_str() {
@@ -459,6 +467,43 @@ fn fence(tx: &mut rp1_linux::RingTx<u32>, rx: &mut rp1_linux::RingRx<u32>) -> Re
     tx.send(&commands::SERVICE_FENCE)?;
     rx.wait(Instant::now() + CALL_TIMEOUT)?;
     assert_eq!(rx.try_recv()?, Some(commands::SERVICE_FENCE));
+    Ok(())
+}
+
+fn full_idle(fw: &Firmware) -> Result<()> {
+    let (mut tx, mut rx) = fw.channel::<u32, u32>("channel")?.split();
+    let (mut control, mut done) = fw.channel::<u32, u32>("dropped")?.split();
+    assert_eq!(tx.send_slice(&[0, 1, 2, 3, 4, 5, 6, 7])?, 8);
+    fence(&mut control, &mut done)?;
+    assert_eq!(rx.available(), 8);
+    assert_eq!(tx.send_slice(&[8, 9, 10, 11, 12, 13, 14, 15])?, 8);
+    fence(&mut control, &mut done)?;
+    assert_eq!(tx.free(), 0);
+    let mut ping = fw.client("ping")?;
+    echo(&mut ping, commands::IDLE_BEGIN)?;
+    let irq = irq_count()?;
+    assert!(matches!(
+        tx.wait_writable(Instant::now() + Duration::from_millis(10)),
+        Err(Error::Timeout)
+    ));
+    assert_eq!(tx.free(), 0);
+    assert_eq!(irq_count()?, irq);
+    let stats = tx.wait_stats();
+    assert_eq!(
+        (
+            stats.sleeps,
+            stats.woken,
+            stats.rechecks,
+            stats.deadline_checks
+        ),
+        (1, 0, 0, 1)
+    );
+    echo(&mut ping, commands::IDLE_END)?;
+    for value in 0..16 {
+        rx.wait(Instant::now() + CALL_TIMEOUT)?;
+        assert_eq!(rx.try_recv()?, Some(value));
+    }
+    println!("FULL_LINUX sleeps=1 woken=0 rechecks=0 deadline_checks=1 timer_retries=0");
     Ok(())
 }
 

@@ -17,6 +17,10 @@ ping-test = []
 ping-poll = ["ping-test"]
 # Opt-in NOTE v3. The ordinary declaration and firmware remain schema 2.
 link-wake = ["ping-test", "rp1-rt/experimental-link-wake"]
+# Lab-only variant with the load timer on the link service core.
+ping-control-local = ["link-wake"]
+# Lab-only deadline and lost-notification probes.
+ping-wait-api = ["link-wake"]
 
 [dependencies]
 embedded-hal = "1"

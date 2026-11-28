@@ -22,3 +22,21 @@ pub const CREDIT_RESUMED: u32 = u32::MAX - 8;
 pub const CONTROL_NO_IPC: u32 = u32::MAX - 9;
 #[allow(dead_code)]
 pub const CONTROL_IPC: u32 = u32::MAX - 10;
+
+#[allow(dead_code)]
+pub const WAIT_RX: u32 = u32::MAX - 11;
+#[allow(dead_code)]
+pub const WAIT_TX: u32 = u32::MAX - 12;
+#[allow(dead_code)]
+pub const WAIT_TX_DROP: u32 = u32::MAX - 13;
+#[allow(dead_code)]
+pub const WAIT_RPC: u32 = u32::MAX - 14;
+
+#[allow(dead_code)]
+pub const WAIT_OK: u32 = u32::MAX - 15;
+#[allow(dead_code)]
+pub const WAIT_TIMEOUT: u32 = u32::MAX - 16;
+#[allow(dead_code)]
+pub const WAIT_LOST: u32 = u32::MAX - 17;
+#[allow(dead_code)]
+pub const WAIT_NONCE: u32 = 0x5fc1_b103;

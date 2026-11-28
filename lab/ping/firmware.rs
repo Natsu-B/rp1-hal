@@ -1,6 +1,14 @@
 #[path = "commands.rs"]
 mod commands;
 
+#[cfg(all(feature = "link-wake", not(feature = "ping-wait-api")))]
+#[path = "control.rs"]
+pub mod control;
+
+#[cfg(feature = "ping-wait-api")]
+#[path = "wait_probe.rs"]
+mod wait_probe;
+
 pub struct Probe {
     delayed: u32,
     #[cfg(feature = "link-wake")]
@@ -15,6 +23,9 @@ struct Idle {
     slept: u32,
     returns: u32,
     longest: u32,
+    scans: u32,
+    alarm_compare: u32,
+    timer_retries: u32,
 }
 
 #[cfg(feature = "link-wake")]
@@ -37,12 +48,15 @@ unsafe impl rp1_proto::SharedSafe for PanicFlag {}
 static PROC0_PANIC: PanicFlag = PanicFlag(AtomicBool::new(false));
 
 #[cfg(feature = "link-wake")]
-pub fn check_proc0_panic() {
+pub fn service_proc0() {
     if PROC0_PANIC.0.load(Ordering::Acquire) {
         panic!("ping test proc0");
     }
+    #[cfg(not(any(feature = "ping-control-local", feature = "ping-wait-api")))]
+    control::service();
 }
 
+// Keep terminal scans and UART formatting out of the ISRAM service loop.
 #[cfg(feature = "link-wake")]
 #[rp1_rt::cold]
 fn stop(probe: &mut Probe) -> ! {
@@ -61,6 +75,20 @@ fn report_idle(idle: Idle) {
         idle.returns,
         idle.longest
     );
+    let _ = rp1_hal::log!(
+        "RP1_FULL_SERVICE scans={} wfe_returns={} timer_retries={}\n",
+        idle.scans,
+        idle.returns,
+        idle.timer_retries
+    );
+}
+
+#[cfg(feature = "link-wake")]
+fn proc0_terminal() -> bool {
+    use rp1_proto::{LINK_START, status};
+    let address = LINK_START as usize + status::BLOCKS[0] + status::STATE;
+    let state = unsafe { (address as *const u32).read_volatile() };
+    status::CoreState::from_word(state).is_terminal()
 }
 
 #[cfg(feature = "link-wake")]
@@ -134,6 +162,9 @@ impl Probe {
                     slept: 0,
                     returns: 0,
                     longest: 0,
+                    scans: 0,
+                    alarm_compare: wait_alarm_compare(),
+                    timer_retries: 0,
                 });
                 value
             }
@@ -144,9 +175,9 @@ impl Probe {
                 }
                 value
             }
-            #[cfg(feature = "link-wake")]
+            #[cfg(all(feature = "link-wake", not(feature = "ping-wait-api")))]
             commands::CONTROL_NO_IPC | commands::CONTROL_IPC => {
-                crate::control_test::request(value);
+                control::request(value);
                 value
             }
             commands::COUNT => self.delayed,
@@ -170,6 +201,16 @@ fn pause() {
     while timer.now_32().ticks().wrapping_sub(start) < 2_000 {
         core::hint::spin_loop();
     }
+}
+
+#[cfg(feature = "link-wake")]
+fn wait_alarm_compare() -> u32 {
+    // ALARM2 belongs to proc1's one-shot wait context in both lab profiles.
+    use rp1_hal::pac::{TIMER, generated::timer::RegisterBlock};
+    unsafe { &*TIMER::PTR.cast::<RegisterBlock>() }
+        .alarm(2)
+        .read()
+        .bits()
 }
 
 #[cfg(feature = "link-wake")]
@@ -200,7 +241,7 @@ pub fn open_and_run(
 ) -> ! {
     let mut context = timer.thread_context().unwrap();
     match link.open_until(&mut irq, &mut context, end) {
-        Ok(link) => run_wake(link, owner),
+        Ok(link) => run_wake(link, owner, &mut context),
         Err(_) => park_after_startup_error(),
     }
 }
@@ -215,7 +256,11 @@ fn park_after_startup_error() -> ! {
 
 #[cfg(feature = "link-wake")]
 #[rp1_rt::isram]
-fn run_wake(link: rp1::link::Proc1Link, owner: VectorOwner) -> ! {
+fn run_wake(
+    link: rp1::link::Proc1Link,
+    owner: VectorOwner,
+    _context: &mut rp1_hal::timer::WaitContext<'_>,
+) -> ! {
     use rp1_link::Progress;
 
     let mut ping = link.ping;
@@ -223,11 +268,22 @@ fn run_wake(link: rp1::link::Proc1Link, owner: VectorOwner) -> ! {
     let (mut dropped_tx, mut dropped_rx) = link.dropped.split();
     let mut probe = Probe::new(owner);
     let mut pulse_failures = 0;
+    let mut credit_failures = 0;
     loop {
+        if let Some(idle) = &mut probe.idle {
+            idle.scans += 1;
+            let compare = wait_alarm_compare();
+            idle.timer_retries += u32::from(compare != idle.alarm_compare);
+            idle.alarm_compare = compare;
+        }
         let progress = ping
             .serve(8, |value| probe.reply(value))
             .expect("ping serve failed");
-        service_terminals(&mut probe);
+        if proc0_terminal() {
+            service_terminals(&mut probe);
+        }
+        #[cfg(feature = "ping-control-local")]
+        control::service();
         let mut service_fence = None;
         let drop_progress = dropped_rx
             .drain(8, |value| match value {
@@ -235,12 +291,28 @@ fn run_wake(link: rp1::link::Proc1Link, owner: VectorOwner) -> ! {
                     probe.reply(value);
                 }
                 commands::SERVICE_FENCE => service_fence = Some(value),
+                #[cfg(feature = "ping-wait-api")]
+                commands::WAIT_RPC
+                | commands::WAIT_RX
+                | commands::WAIT_TX
+                | commands::WAIT_TX_DROP => service_fence = Some(value),
                 _ => {
                     dropped_tx.push(&value).expect("drop probe reply");
                     rp1_link::flush_window();
                 }
             })
             .expect("drop probe drain");
+        #[cfg(feature = "ping-wait-api")]
+        if let Some(command) = service_fence.filter(|command| {
+            matches!(
+                *command,
+                commands::WAIT_RPC | commands::WAIT_RX | commands::WAIT_TX | commands::WAIT_TX_DROP
+            )
+        }) {
+            dropped_tx.send(&command).expect("wait probe command");
+            wait_probe::run(command, &mut ping, &mut channel, &mut dropped_tx, _context);
+            continue;
+        }
         let mut more = progress == Progress::More || drop_progress == Progress::More;
         if let Some(endpoint) = channel.as_mut() {
             match endpoint.respond(8, |nonce| {
@@ -265,6 +337,14 @@ fn run_wake(link: rp1::link::Proc1Link, owner: VectorOwner) -> ! {
             pulse_failures = failures;
             report_pulse_failure(failures);
             let _ = ping.retry_notification();
+        }
+        if let Some(endpoint) = &mut channel {
+            let count = endpoint.credit_pulse_failures();
+            if count != credit_failures {
+                credit_failures = count;
+                report_pulse_failure(count);
+                let _ = endpoint.retry_credit();
+            }
         }
         // Endpoints share the doorbell. Check each one before sleeping.
         if !more {

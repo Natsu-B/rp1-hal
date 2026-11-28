@@ -1,11 +1,16 @@
 use crate::rp1;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use rp1_hal::timer::{Alarm, Instant32, Timer};
-use rp1_rt::interrupt::Slot;
+use rp1_rt::{
+    interrupt,
+    interrupt::{AlarmIrq, Binding, Slot},
+};
 
 const PERIOD_US: u32 = 1_000;
 const PERIODS: u32 = 60_000;
 const MAX_BOUND_US: usize = 100;
+const CORE: u8 = cfg!(feature = "ping-control-local") as u8;
+const PRIORITY: u8 = 2;
 
 struct Request(AtomicU32);
 unsafe impl rp1_proto::SharedSafe for Request {}
@@ -22,15 +27,52 @@ struct Samples {
     done: bool,
 }
 
-static SAMPLES: Slot<Option<Samples>, 0> = Slot::empty();
+static SAMPLES: Slot<Option<Samples>, CORE, PRIORITY> = Slot::empty();
+static ALARM: Slot<Option<Alarm<0>>, CORE, PRIORITY> = Slot::empty();
+static LAST: AtomicU32 = AtomicU32::new(0);
+static DONE: AtomicBool = AtomicBool::new(false);
+
+pub fn start(mut alarm: Alarm<0>, irq: &mut Binding<AlarmIrq<0>, 26, CORE>) {
+    irq.set_slot_priority::<PRIORITY, _, _>(&ALARM);
+    alarm.enable_interrupt();
+    #[cfg(not(feature = "ping-control-local"))]
+    alarm.try_arm(next_heartbeat()).unwrap();
+    ALARM.put(alarm).ok().unwrap();
+    irq.enable();
+}
+
+#[cfg(not(feature = "ping-control-local"))]
+fn next_heartbeat() -> Instant32 {
+    Timer::new().now_32() + rp1_hal::timer::Duration::from_ticks(1_000_000)
+}
+
+#[cfg(not(feature = "ping-control-local"))]
+#[interrupt(proc0)]
+fn TIMER_0() {
+    ALARM.with(|alarm| {
+        alarm.clear_interrupt();
+        if !tick(alarm) {
+            rp1_rt::status::beat();
+            alarm.try_arm(next_heartbeat()).unwrap();
+        }
+    });
+}
+
+#[cfg(feature = "ping-control-local")]
+#[interrupt(proc1)]
+fn TIMER_0() {
+    ALARM.with(|alarm| {
+        alarm.clear_interrupt();
+        tick(alarm);
+    });
+}
 
 pub fn request(mode: u32) {
     REQUEST.0.store(mode, Ordering::Release);
     rp1_rt::send_event();
 }
 
-#[rp1_rt::cold]
-pub fn tick(alarm: &mut Alarm<0>) -> bool {
+fn tick(alarm: &mut Alarm<0>) -> bool {
     SAMPLES
         .with(|samples| {
             if samples.done {
@@ -54,7 +96,7 @@ pub fn tick(alarm: &mut Alarm<0>) -> bool {
                 }
             }
             if samples.done {
-                // The thread reports after the sample window.
+                DONE.store(true, Ordering::Relaxed);
                 rp1_rt::send_event();
                 false
             } else {
@@ -64,8 +106,15 @@ pub fn tick(alarm: &mut Alarm<0>) -> bool {
         .unwrap_or(false)
 }
 
+pub fn service() {
+    let mode = REQUEST.0.load(Ordering::Acquire);
+    if DONE.load(Ordering::Relaxed) || mode != LAST.load(Ordering::Relaxed) {
+        update(mode);
+    }
+}
+
 #[rp1_rt::cold]
-pub fn service(last: &mut u32) {
+fn update(mode: u32) {
     let report = SAMPLES
         .try_with(|slot| {
             let samples = slot.as_ref().filter(|samples| samples.done)?;
@@ -81,20 +130,20 @@ pub fn service(last: &mut u32) {
                 .unwrap();
             let report = (samples.mode, samples.count, samples.miss, p99, samples.max);
             *slot = None;
+            DONE.store(false, Ordering::Relaxed);
             Some(report)
         })
         .flatten();
     if let Some((mode, count, miss, p99, max)) = report {
         let _ = rp1_hal::log!(
-            "LWC_CONTROL mode={mode} n={count} miss={miss} p99_us={p99} max_us={max}\n"
+            "LWC_CONTROL mode={mode} n={count} miss={miss} p99_us={p99} max_us={max} core={CORE} priority={PRIORITY}\n"
         );
     }
-    let mode = REQUEST.0.load(Ordering::Acquire);
-    if mode == *last {
+    if mode == LAST.load(Ordering::Relaxed) {
         return;
     }
-    *last = mode;
-    crate::ALARM0.with(|alarm| {
+    LAST.store(mode, Ordering::Relaxed);
+    ALARM.with(|alarm| {
         alarm.cancel();
         alarm.clear_interrupt();
         let next = Timer::new().now_32().ticks().wrapping_add(PERIOD_US);

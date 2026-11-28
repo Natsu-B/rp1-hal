@@ -10,6 +10,8 @@ const HEIGHT: usize = 480;
 const CHANNELS: usize = 3;
 const FPS: u64 = 30;
 const FRAMES: usize = 60 * FPS as usize;
+const LOAD_CPUS: [usize; 3] = [0, 1, 3];
+const WINDOW: Duration = Duration::from_secs(60);
 
 pub fn run(client: &mut Client<u32, u32>) -> Result<()> {
     let mut p99 = [0; 2];
@@ -18,12 +20,18 @@ pub fn run(client: &mut Client<u32, u32>) -> Result<()> {
         .enumerate()
     {
         let start = Instant::now() + Duration::from_millis(200);
+        let before = cpu_times()?;
+        let end = start + WINDOW;
         let (mut samples, calls) = std::thread::scope(|threads| -> Result<_> {
-            let image = threads.spawn(move || image_worker(start));
+            let spawn = || std::thread::Builder::new().stack_size(128 * 1024);
+            let image = spawn().spawn_scoped(threads, move || image_worker(start))?;
+            let mut workers = Vec::new();
+            for cpu in LOAD_CPUS {
+                workers.push(spawn().spawn_scoped(threads, move || load_worker(cpu, start, end))?);
+            }
             sleep_until(start);
             assert_eq!(client.call(&mode, CALL_TIMEOUT)?, mode);
             let mut calls = 0;
-            let end = start + Duration::from_secs(60);
             if mode == commands::CONTROL_IPC {
                 let mut next = start;
                 while Instant::now() < end {
@@ -35,12 +43,27 @@ pub fn run(client: &mut Client<u32, u32>) -> Result<()> {
             } else {
                 sleep_until(end);
             }
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|_| "background image worker panicked")?
+                    .map_err(std::io::Error::from_raw_os_error)?;
+            }
             let samples = image
                 .join()
                 .map_err(|_| "image worker panicked")?
                 .map_err(std::io::Error::from_raw_os_error)?;
             Ok((samples, calls))
         })?;
+        let after = cpu_times()?;
+        for (index, cpu) in LOAD_CPUS.into_iter().enumerate() {
+            let (before_total, before_busy) = before[index];
+            let (after_total, after_busy) = after[index];
+            let total = after_total - before_total;
+            let busy = after_busy - before_busy;
+            println!("LWC_LOAD_CPU mode={mode} cpu={cpu} busy={busy} total={total}");
+            assert!(total != 0 && busy * 100 >= total * 70);
+        }
         for (frame, ns) in samples.iter().enumerate() {
             println!("LWC_FRAME mode={mode} frame={frame} ns={ns}");
         }
@@ -64,28 +87,89 @@ fn sleep_until(end: Instant) {
 }
 
 fn image_worker(start: Instant) -> std::result::Result<Vec<u128>, i32> {
-    let param: libc::sched_param = unsafe { std::mem::zeroed() };
-    let errno =
-        unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &param) };
-    if errno != 0 {
-        return Err(errno);
-    }
-    let mut input = vec![0u8; WIDTH * HEIGHT * CHANNELS];
-    let mut output = vec![0i16; WIDTH * HEIGHT * CHANNELS];
+    sched_other()?;
+    let mut frame = Frame::new();
     let mut samples = Vec::with_capacity(FRAMES);
-    let mut seed = 1u32;
-    for frame in 0..FRAMES {
-        let release = start + Duration::from_nanos(frame as u64 * 1_000_000_000 / FPS);
+    for index in 0..FRAMES {
+        let release = start + Duration::from_nanos(index as u64 * 1_000_000_000 / FPS);
         sleep_until(release);
-        for byte in &mut input {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            *byte = (seed >> 24) as u8;
-        }
-        filter(&input, &mut output);
-        black_box(&output);
+        frame.process();
         samples.push(release.elapsed().as_nanos());
     }
     Ok(samples)
+}
+
+fn sched_other() -> std::result::Result<(), i32> {
+    let param: libc::sched_param = unsafe { std::mem::zeroed() };
+    let errno =
+        unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_OTHER, &param) };
+    if errno == 0 { Ok(()) } else { Err(errno) }
+}
+
+fn load_worker(cpu: usize, start: Instant, end: Instant) -> std::result::Result<(), i32> {
+    sched_other()?;
+    let mut mask = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    unsafe { libc::CPU_SET(cpu, &mut mask) };
+    let errno =
+        unsafe { libc::pthread_setaffinity_np(libc::pthread_self(), size_of_val(&mask), &mask) };
+    if errno != 0 {
+        return Err(errno);
+    }
+    let mut frame = Frame::new();
+    sleep_until(start);
+    while Instant::now() < end {
+        frame.process();
+    }
+    Ok(())
+}
+
+struct Frame {
+    input: Vec<u8>,
+    output: Vec<i16>,
+    seed: u32,
+}
+
+impl Frame {
+    fn new() -> Self {
+        Self {
+            input: vec![0; WIDTH * HEIGHT * CHANNELS],
+            output: vec![0; WIDTH * HEIGHT * CHANNELS],
+            seed: 1,
+        }
+    }
+
+    fn process(&mut self) {
+        for byte in &mut self.input {
+            self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (self.seed >> 24) as u8;
+        }
+        filter(&self.input, &mut self.output);
+        black_box(&self.output);
+    }
+}
+
+fn cpu_times() -> Result<[(u64, u64); LOAD_CPUS.len()]> {
+    let stat = std::fs::read_to_string("/proc/stat")?;
+    let mut times = [(0, 0); LOAD_CPUS.len()];
+    for (index, cpu) in LOAD_CPUS.into_iter().enumerate() {
+        let label = format!("cpu{cpu}");
+        let line = stat
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(label.as_str()))
+            .ok_or("missing per-CPU counters")?;
+        let counters = line
+            .split_whitespace()
+            .skip(1)
+            .take(8)
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let [_, _, _, idle, iowait, _, _, _] = counters.as_slice() else {
+            return Err("short per-CPU counters".into());
+        };
+        let total: u64 = counters.iter().sum();
+        times[index] = (total, total - idle - iowait);
+    }
+    Ok(times)
 }
 
 #[inline(never)]
