@@ -157,7 +157,7 @@ it if the full waveform is needed. While TX is reserved, the SM cannot be
 started or restarted. The opposite FIFO stays available throughout a transfer.
 
 **STATIC.** TX cancellation disconnects the SM's output pads and halts the SM
-before masking DREQ and requesting graceful disable. Whenever the TX SM halts,
+before requesting graceful disable. Whenever the TX SM halts,
 including in `try_into_inner`, its pins follow the pad or external pull
 independently of the SM's idle level. `PadConfig::OUTPUT_DEFAULT` uses a weak
 pull-down. With no pull, the pins float. A halt during a high STEP pulse on a
@@ -165,12 +165,15 @@ pin pulled low cuts the pulse short, and a driver may still count it as a step.
 Set a pad pull or external resistor to the inactive level for STEP and similar
 outputs.
 
-`try_cancel` does one stop check and `cancel_until` rechecks with a timer for
-up to 1 ms. After the payload stops, the driver retires the latched request
-with a one-word SRAM self-copy. Reuse requires terminal proof for both
-operations. If cancellation proves the stop and request retirement, clear any
-queued TX data before restarting. A cancelled RX transfer may have written a
-prefix.
+`try_cancel` takes one step and `cancel_until` rechecks for up to 1 ms.
+RX masks DREQ before disable. TX leaves the handshake available while
+disabling, and injects a pull into the halted SM if the TX FIFO is full.
+That discards a queued word and lets the DMA write into the space. The
+application program stays halted. After observing channel disable or
+completion, the driver masks DREQ and retires the latched request with a
+one-word SRAM self-copy. Reuse requires terminal proof for both operations.
+After reclaiming a cancelled TX, clear the FIFOs and restart the SM before
+reuse. A cancelled RX transfer may have written a prefix.
 
 `try_complete` returns `None` while proof is pending, including after a stop
 request. `try_reclaim` returns the transfer for a bounded recheck. If the handle
@@ -179,9 +182,7 @@ reports a claim that will remain held until firmware reload. The lease, FIFO and
 TX SM stay reserved too. Dropping a TX transfer attempts cancellation. If the
 transfer was forgotten, call `PioTx::stop()` to halt the still-owned SM.
 
-**HW-informed limitation.** Expect TX cancellation with data in flight to
-return `Recovering` and retain the claim until firmware reload. Size deadlines
-so TX can finish. On timeout, `wait_polling` takes the same cancellation path
+On timeout, `wait_polling` takes the same cancellation path
 and may spend up to 1 ms past `end` on stop and request retirement. It returns
 `Timeout` if cleanup proves retirement within budget, even if DONE arrived
 during cleanup. An unproven stop returns `Recovering`.
@@ -218,10 +219,10 @@ was masked. In the presuspend probe on `cb9ebd2`, the one-word block reported
 DONE without CH_SUSPENDED, so the intended suspend stimulus was unproven.
 
 **DOC / HYP for RP1.** The DesignWare databook describes graceful disable as
-waiting for the destination to accept prefetched words. Whether this explains
-the RP1 stop failure remains open. The full RX FIFO raises a stall hypothesis,
-but the echo used `push noblock` and FDEBUG was clear. Echo progress, the role
-of DMATX bit 30 and TX abort/reuse are PR 4c work.
+waiting for the destination to accept prefetched words. Disabling DREQ can
+therefore block stop even when TX has space. The earlier full RX FIFO alone
+provided no witness of a stalled echo. The echo used `push noblock` and FDEBUG
+was clear.
 [DesignWare databook §2.15.4](https://picture.iczhiku.com/resource/eetop/wyKEEOUFJDggQnvB.pdf#page=91)
 
 ## Cancellation and the abort register

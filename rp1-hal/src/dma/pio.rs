@@ -1,14 +1,14 @@
 use super::{
     __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Lease, RawTransfer,
-    State, observe, program_block, wait_block,
+    State, channel_base, enabled, observe, program_block, wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
     pac::{
         PIO,
-        dw_axi_dmac::{MAX_BLOCK_TS, cfg2, ctl_h, ctl_l},
+        dw_axi_dmac::{MAX_BLOCK_TS, cfg2, ch, ctl_h, ctl_l},
     },
-    pio::{Machine, Rx, StateMachine, Stopped, Tx, sm_reg},
+    pio::{CTRL, FSTAT, Machine, Rx, StateMachine, Stopped, Tx, sm_reg},
     scmi::Registers,
     timer::{self, Deadline, Timer, WaitTimer, read_instant},
 };
@@ -30,6 +30,10 @@ struct Endpoint {
 }
 
 impl Endpoint {
+    fn is_tx(self) -> bool {
+        matches!(self.direction, Direction::ToPio)
+    }
+
     fn control(self) -> usize {
         sm_reg(
             self.sm,
@@ -107,6 +111,29 @@ impl Endpoint {
             return Err(Error::Recovering);
         }
         Ok(())
+    }
+
+    fn make_tx_room(self, io: &mut impl Registers, capacity: u8) {
+        if io.read(CTRL) & (1 << self.sm) != 0 {
+            return;
+        }
+        if io.read(self.control()) & DREQ_ENABLE == 0 {
+            self.open(io, capacity);
+        }
+        if io.read(FSTAT) & (1 << (16 + self.sm)) != 0 {
+            let shiftctrl = sm_reg(self.sm, 8);
+            let shift = io.read(shiftctrl);
+            const AUTOPULL: u32 = 1 << 17;
+            if shift & AUTOPULL != 0 {
+                // With autopull, an occupied OSR can make PULL a no-op.
+                io.write(shiftctrl, shift & !AUTOPULL);
+            }
+            // Drain one FIFO slot without resuming the application program.
+            io.write(sm_reg(self.sm, 16), 0x8080); // PULL NOBLOCK
+            if shift & AUTOPULL != 0 {
+                io.write(shiftctrl, shift);
+            }
+        }
     }
 }
 
@@ -303,7 +330,7 @@ impl<const N: u8> Channel<N, PioRequests> {
 
     /// Transfer the lease as 32-bit words to a TX FIFO. DMA completion means all words
     /// reached the FIFO. The caller checks SM execution and waveform completion.
-    /// Cancelling with data in flight is expected to quarantine TX until firmware reload.
+    /// Cancellation may discard queued words. Restart the recovered SM before reuse.
     pub fn try_start_to_pio<'t, const SM: u8, I>(
         &'t mut self,
         src: &'t mut Lease<'_>,
@@ -380,6 +407,7 @@ impl<const N: u8> Channel<N, PioRequests> {
             lease,
             fifo_held: quarantined,
             endpoint,
+            capacity,
             tx,
             memory,
             retirement: Retirement::Payload,
@@ -396,6 +424,7 @@ pub struct PioTransfer<'t> {
     lease: EngineClaim<'t>,
     fifo_held: &'t mut bool,
     endpoint: Endpoint,
+    capacity: u8,
     tx: Option<&'t mut dyn HaltTx>,
     memory: BusAddr,
     retirement: Retirement,
@@ -457,6 +486,9 @@ impl PioTransfer<'_> {
                     return Err(Error::Recovering);
                 }
                 self.endpoint.mask(io)?;
+                if self.endpoint.is_tx() && io.read(channel_base(raw.n) + ch::STATUS + 4) != 0 {
+                    return Err(Error::Recovering);
+                }
                 // RP1 can retain an issued request after masking DREQ. Acknowledge
                 // it with a one-word SRAM self-copy while the lease is still held.
                 // Force one request before masking to cover an empty request latch.
@@ -487,9 +519,8 @@ impl PioTransfer<'_> {
         }
     }
 
-    /// Halt the TX SM, mask DREQ and make one bounded check for a graceful stop.
-    /// `Recovering` means proof is missing. With TX data in flight, expect the
-    /// claim to remain quarantined until firmware reload if the handle is dropped.
+    /// Halt the TX SM and make one bounded step toward a graceful stop.
+    /// `Recovering` leaves the claims held. Retry or use [Self::cancel_until].
     ///
     /// **STATIC.** Halting disconnects the outputs. They follow the pad or
     /// external pull independently of the SM's idle level.
@@ -503,16 +534,22 @@ impl PioTransfer<'_> {
 
     fn cancel(&mut self, io: &mut impl Registers, reason: Error) -> Result<(), Error> {
         let end = Deadline::after_ticks(read_instant(io), CLEANUP_US)?;
-        self.stop(io, reason)?;
-        // Include the proof itself in the stop budget.
-        end.check(read_instant(io)).map_err(|_| Error::Recovering)
+        let result = self.stop(io, reason);
+        self.finish_cancel(io, end, result)
     }
 
     fn stop(&mut self, io: &mut impl Registers, reason: Error) -> Result<(), Error> {
         self.halt_tx();
         if self.retirement == Retirement::Payload {
-            self.endpoint.mask(io)?;
-            self.raw.stop(io, reason)?;
+            if !self.endpoint.is_tx() {
+                self.endpoint.mask(io)?;
+            }
+            let result = self.raw.stop(io, reason);
+            if result == Err(Error::Recovering) && self.endpoint.is_tx() && enabled(io, self.raw.n)
+            {
+                self.endpoint.make_tx_room(io, self.capacity);
+            }
+            result?;
         }
         self.retire(io)
     }
@@ -523,21 +560,47 @@ impl PioTransfer<'_> {
         }
     }
 
-    /// Request cancellation and recheck using the dedicated timer, within 1 ms.
+    /// Request cancellation and recheck within 1 ms. TX polls while making FIFO space.
     /// `Recovering` at the deadline leaves all claims held. See [Self::try_cancel].
     pub fn cancel_until(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error> {
         let limit = Deadline::after_ticks(Timer::new().now(), CLEANUP_US)?;
+        if self.endpoint.is_tx() {
+            let io = &mut Mmio;
+            let mut result = self.stop(io, Error::Cancelled);
+            if result == Err(Error::Recovering) {
+                let end = Deadline::at(end.instant().min(limit.instant()));
+                result = (|| {
+                    let _context = wait.thread_context()?;
+                    self.wait_stop(io, end, Err(Error::Cancelled))
+                })();
+                return self.finish_cancel(io, end, result);
+            }
+            return self.finish_cancel(io, limit, result);
+        }
         __stop_until(wait, end, || self.try_cancel())?;
         limit
             .check(Timer::new().now())
             .map_err(|_| Error::Recovering)
     }
 
+    fn finish_cancel(
+        &mut self,
+        io: &mut impl Registers,
+        end: Deadline,
+        result: Result<(), Error>,
+    ) -> Result<(), Error> {
+        if result.is_err() && self.endpoint.is_tx() {
+            self.endpoint.mask(io)?;
+        }
+        result?;
+        end.check(read_instant(io)).map_err(|_| Error::Recovering)
+    }
+
     /// Explicitly poll for completion against one absolute deadline in thread mode.
     /// Stop and request retirement can take up to 1 ms after `end`.
     /// A timeout remains the outcome if DONE arrives during cleanup.
-    /// A TX timeout halts the SM and attempts cancellation. Expect `Recovering`
-    /// if TX has words in flight and the stop cannot be proven.
+    /// A TX timeout halts the SM and attempts cancellation. `Recovering` leaves
+    /// the claims held when a stop cannot be proven.
     pub fn wait_polling(&mut self, end: Deadline) -> Result<(), Error> {
         rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
         self.wait_accepted(&mut Mmio, end)
@@ -552,7 +615,21 @@ impl PioTransfer<'_> {
         });
         raw.result.get_or_insert(result);
         let cleanup = Deadline::after_ticks(read_instant(io), CLEANUP_US)?;
-        let stopped = wait_block(io, cleanup, |io| {
+        let stopped = self.wait_stop(io, cleanup, result);
+        if stopped.is_err() {
+            self.halt_tx();
+        }
+        self.finish_cancel(io, cleanup, stopped)?;
+        result
+    }
+
+    fn wait_stop(
+        &mut self,
+        io: &mut impl Registers,
+        end: Deadline,
+        result: Result<(), Error>,
+    ) -> Result<(), Error> {
+        wait_block(io, end, |io| {
             let status = match result {
                 Ok(()) => self.retire(io),
                 Err(error) => self.stop(io, error),
@@ -561,16 +638,14 @@ impl PioTransfer<'_> {
                 Err(Error::Recovering) => None,
                 status => Some(status),
             }
-        });
-        if stopped == Err(Error::Timeout) || cleanup.check(read_instant(io)).is_err() {
-            self.halt_tx();
-            return Err(Error::Recovering);
-        }
-        if stopped.is_err() {
-            self.halt_tx();
-        }
-        stopped?;
-        result
+        })
+        .map_err(|error| {
+            if error == Error::Timeout {
+                Error::Recovering
+            } else {
+                error
+            }
+        })
     }
 
     /// Channel interrupt status captured before the terminal ACK.

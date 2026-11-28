@@ -18,6 +18,10 @@ rp1-rt = { path = "../../rp1-rt" }
 [build-dependencies]
 rp1-build = { path = "../../rp1-build" }
 
+[features]
+tx-probe = []
+tx-campaign = []
+
 [package.metadata.rp1]
 schema = 2
 board = "rpi-cm5"
@@ -29,7 +33,7 @@ stack = { proc1 = "4KiB" }
 timer = ["ALARM0"]
 
 [package.metadata.rp1.proc1]
-pio = { sms = [0, 1, 2, 3] }
+pio = { sms = [0, 1, 2, 3], pins = [12, 22] }
 dma = { channels = [0, 7], pool = { slots = 1, bytes = 1040 } }
 wait_timer = "ALARM1"
 

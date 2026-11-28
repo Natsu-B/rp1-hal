@@ -76,6 +76,8 @@ jobs:
           - { package: pio-sm-parity }
           - { package: pio-irq-parity }
           - { package: pio-dma-parity }
+          - { package: pio-dma-parity, name: tx-probe, features: --features tx-probe }
+          - { package: pio-dma-parity, name: tx-campaign, features: --features tx-campaign }
           - { package: dma-parity }
           - { package: uart-parity }
           - { package: spi-parity }

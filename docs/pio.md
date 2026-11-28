@@ -76,11 +76,12 @@ pin pulled low cuts the pulse short, and a driver may still count it as a step.
 Configure a pad pull or external resistor to the inactive level for STEP and
 similar outputs.
 
-**HW-informed limitation.** Size TX deadlines so the transfer can finish.
-A TX `wait_polling` timeout attempts cancellation. Cancellation disconnects the
-output pads and halts the SM before masking DREQ. With words in flight, expect
-`Recovering` and quarantine until firmware reload. The quarantined TX endpoint
-retains the SM, so it cannot be restarted. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
+**STATIC.** A TX `wait_polling` timeout takes the cancellation path. After
+disconnecting the pads and halting the SM, cancellation can discard queued
+TX words to make room for a pending DMA write. Once the stop and DREQ
+retirement are confirmed, clear the FIFOs and restart the SM before reuse.
+`Recovering` leaves the channel, lease and SM quarantined while proof is
+pending. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
 
 ## rp-hal API differences
 

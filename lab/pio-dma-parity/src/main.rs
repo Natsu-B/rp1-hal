@@ -1,6 +1,7 @@
 //! Gate D: one-beat PIO DMA and graceful disable, with no pin stimuli.
 #![no_std]
 #![no_main]
+#![cfg_attr(any(feature = "tx-probe", feature = "tx-campaign"), allow(dead_code))]
 
 #[path = "../../shm-firmware/src/stack_watermark.rs"]
 mod stack_watermark;
@@ -9,13 +10,20 @@ macro_rules! log {
     ($($arg:tt)*) => { write_log(format_args!($($arg)*)) };
 }
 
+#[cfg(feature = "tx-campaign")]
+mod tx_disconnect;
+#[cfg(feature = "tx-campaign")]
+mod tx_matrix;
+#[cfg(feature = "tx-probe")]
+mod tx_probe;
+
 use rp1_hal::{
     clocks::Clocks,
     dma::{Channel, Error, Lease, PioFifo, PioRequests, PioTransfer},
     pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, ch, common, int},
     pio::{
         InstalledProgram, Irq, PIOBuilder, PIOExt, Rx, StateMachine, Stopped, Tx,
-        UninitStateMachine, pio_asm,
+        UninitStateMachine,
     },
     timer::{Deadline, Duration, Instant, Timer, WaitTimer},
 };
@@ -50,9 +58,13 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     log!("PIO_D_PLAT ok=1 stack_free={}\n", stack.free_bytes()).unwrap();
     p.proc1.launch(&mut core).unwrap();
     rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM0, &mut p.irq.TIMER_0).unwrap();
+    #[cfg(feature = "tx-campaign")]
+    tx_disconnect::monitor();
+    #[cfg(not(feature = "tx-campaign"))]
     park()
 }
 
+#[cfg(not(any(feature = "tx-probe", feature = "tx-campaign")))]
 #[entry(proc1)]
 fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let stack = unsafe { stack_watermark::paint() };
@@ -63,7 +75,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let wait = &mut { p.wait_timer };
     let mut lease = pool.lease(0, SLOT).unwrap();
     // Check TX occupancy before PULL so the idle loop stays clear of TXSTALL.
-    let echo = pio_asm!(
+    let echo = rp1_hal::pio::pio_asm!(
         ".wrap_target",
         "again:",
         "mov y, status",
@@ -129,6 +141,74 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
         result.err().unwrap_or("None")
     )
     .unwrap();
+    park()
+}
+
+#[cfg(all(feature = "tx-probe", not(feature = "tx-campaign")))]
+#[entry(proc1)]
+fn main_probe(core: Proc1, p: rp1::Proc1Resources) -> ! {
+    let clocks = Clocks::wait_from_proc0(&core, Duration::millis(10)).unwrap();
+    let _pio = p.pio.split_wait(&clocks).unwrap();
+    let _dma = p.dma.init_pio(&clocks).unwrap();
+    let mut lease = p.dma_pool.lease(0, SLOT).unwrap();
+    let mut ping = p.link.open().unwrap().ping;
+    log!("PIO_TX_PROBE_READY\n").unwrap();
+    loop {
+        let mut triggered = false;
+        let _ = ping
+            .serve(1, |value| {
+                triggered = true;
+                value
+            })
+            .unwrap();
+        if triggered {
+            break;
+        }
+    }
+    tx_probe::run(&mut lease);
+    park()
+}
+
+#[cfg(feature = "tx-campaign")]
+#[entry(proc1)]
+fn main_tx(core: Proc1, p: rp1::Proc1Resources) -> ! {
+    let clocks = Clocks::wait_from_proc0(&core, Duration::millis(10)).unwrap();
+    let (pio, sms) = p.pio.split_wait(&clocks).unwrap();
+    let mut dma = p.dma.init_pio(&clocks).unwrap();
+    let mut lease = p.dma_pool.lease(0, SLOT).unwrap();
+    let mut wait = p.wait_timer;
+    let mut ping = p.link.open().unwrap().ping;
+    let mut fixture = tx_disconnect::Fixture::new(p.pins.gpio12, p.pins.gpio22);
+    let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
+    log!("PIO_TX_READY\n").unwrap();
+    for run in 1..=2 {
+        loop {
+            let mut triggered = false;
+            let _ = ping
+                .serve(1, |value| {
+                    triggered = true;
+                    value
+                })
+                .unwrap();
+            if triggered {
+                break;
+            }
+        }
+        let start = tick();
+        let result = (|| {
+            let (a, b, c, d) = tokens;
+            let a = fixture.run(a, &pio, &mut dma.ch0, &mut lease, &mut wait, run)?;
+            tx_matrix::run((a, b, c, d), &pio, &mut dma.ch7, &mut lease, &mut wait, run)
+        })();
+        let end = tick();
+        log!(
+            "PIO_TX_END run={run} pass={} start={start} end={end} error={}\n",
+            u8::from(result.is_ok() && elapsed(start, end) < PHASE_LIMIT),
+            result.as_ref().err().copied().unwrap_or("None"),
+        )
+        .unwrap();
+        tokens = result.unwrap_or_else(|_| park());
+    }
     park()
 }
 
@@ -721,7 +801,7 @@ fn quarantine<const SM: u8>(
         .clock_divisor_fixed_point(200, 0)
         .build(token)
         .map_err(|_| "quarantine SM build")?;
-    // A full, stopped TX FIFO cannot accept the DMA channel's prefetched words.
+    // Keep an owned destination and lease through an abort with outstanding payload.
     for _ in 0..8 {
         check(tx.write(PREFILL), "quarantine prefill")?;
     }
@@ -736,6 +816,12 @@ fn quarantine<const SM: u8>(
         .delay_polling(Duration::micros(WINDOW + 1))
         .map_err(|_| "quarantine prefetch timer")?;
     let active = read(BASE + common::CHEN) & (1 << 7) != 0;
+    write(ctrl(SM, false), 0);
+    write(BASE + common::CHEN_H, (1 << 7) | (1 << 15));
+    until(
+        || read(dma_reg::<7>(ch::INTSTATUS)) & int::CH_ABORTED != 0,
+        WINDOW,
+    )?;
     let end = deadline(900);
     let start = tick();
     let decision = transfer.cancel_until(wait, end);
@@ -749,7 +835,7 @@ fn quarantine<const SM: u8>(
     drop(transfer);
     let disabled = read(BASE + common::CHEN) & (1 << 7) == 0;
     let masked = read(ctrl(SM, false)) & DREQ_EN == 0;
-    let terminal = read(dma_reg::<7>(ch::INTSTATUS)) & (int::CH_DISABLED | int::DMA_TFR_DONE);
+    let terminal = read(dma_reg::<7>(ch::INTSTATUS));
     let fifo = level(SM, false);
     let fdebug = read(FDEBUG) & (0x0101_0101 << SM);
     let quarantined = tx.is_quarantined()
@@ -765,13 +851,13 @@ fn quarantine<const SM: u8>(
         u8::from(active), u8::from(disabled), u8::from(masked), u8::from(quarantined), u8::from(claimed), u8::from(fifo_held)).unwrap();
     check(
         active
-            && !disabled
+            && disabled
             && masked
-            && terminal == 0
+            && terminal == int::CH_ABORTED
             && fifo == 8
             && fdebug == 0
             && elapsed(start, stop) + 1 <= WINDOW
-            && decision == Err(Error::Recovering)
+            && decision == Err(Error::Aborted)
             && retry == Err(Error::Recovering)
             && quarantined
             && channel_held

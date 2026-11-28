@@ -2,6 +2,7 @@ import contextlib
 import importlib.util
 import io
 from pathlib import Path
+import sys
 import unittest
 
 
@@ -10,6 +11,11 @@ spec = importlib.util.spec_from_file_location(
 )
 verifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verifier)
+
+sys.path.insert(0, str(Path(__file__).parent / "pio-dma-parity"))
+spec = importlib.util.spec_from_file_location("verify_tx", Path(sys.path[0]) / "verify-tx.py")
+tx_verifier = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tx_verifier)
 
 
 def fixture():
@@ -34,8 +40,8 @@ def fixture():
             )
         lines.append(f"PIO_D_END run={run} pass=1 start=0 end=20000000 stack_free=64 error=None")
     lines += [
-        "PIO_D_QUARANTINE sm=3 active=1 disabled=0 masked=1 terminal=0 start=1 stop=1000 observed=1002 level=8 fdebug=0"
-        " decision=Err(Recovering) retry=Err(Recovering) held=1 claimed=1 fifo=1",
+        "PIO_D_QUARANTINE sm=3 active=1 disabled=1 masked=1 terminal=2147483648 start=1 stop=1000 observed=1002 level=8 fdebug=0"
+        " decision=Err(Aborted) retry=Err(Recovering) held=1 claimed=1 fifo=1",
         "PIO_D_QUARANTINE_END pass=1 error=None",
     ]
     return "\n".join(lines) + "\n"
@@ -66,6 +72,45 @@ class GateD(unittest.TestCase):
         ):
             with self.subTest(new=new), self.assertRaises((AssertionError, KeyError)):
                 verifier.verify(valid.replace(old, new, 1))
+
+    def test_tx_matrix_rejects_unproven_stop_and_extra_edge(self):
+        lines = []
+        for run in (1, 2):
+            for sm in range(4):
+                for words in tx_verifier.WORDS:
+                    for trial in range(10):
+                        lines.append(
+                            f"PIO_TX_ABORT run={run} sm={sm} words={words} trial={trial} marker={trial % 3}"
+                            " start=1 stop=7 terminal=1073741824 prefix=1 en=128 status=0"
+                            " guard=0 fdebug=0 late=0 reuse=1"
+                        )
+            for kind, count in (("ref", 8), ("cal", 16), ("tx", 8)):
+                for up in (0, 1):
+                    if kind == "ref" and up:
+                        continue
+                    for trial in range(count):
+                        lines.append(
+                            f"PIO_S1 run={run} kind={kind} up={up} trial={trial} safe=1 level={up}"
+                            f" pad={136 if up else 132} oe=32768 ctrl=0 edges={0 if up else 1048576}"
+                            f" rise_lo=0 rise_hi=1 od_lo=20 od_hi={580 if kind == 'ref' else 21}"
+                            " reached=24 observed=1024 active=1 order=1 terminal=1073741824"
+                            " cancel_lo=20 cancel_hi=45"
+                        )
+            lines.append(f"PIO_TX_END run={run} pass=1 start=0 end=29 error=None")
+        good = "\n".join(lines)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tx_verifier.verify(good)
+            for old, new in (
+                ("terminal=1073741824", "terminal=2147483648"),
+                ("stop=7", "stop=1001"),
+                ("prefix=1", "prefix=2"),
+                ("reuse=1", "reuse=0"),
+                ("kind=tx up=0 trial=0 safe=1 level=0 pad=132 oe=32768 ctrl=0 edges=1048576",
+                 "kind=tx up=0 trial=0 safe=1 level=0 pad=132 oe=32768 ctrl=0 edges=3145728"),
+                ("active=1 order=1", "active=1 order=0"),
+            ):
+                with self.subTest(new=new), self.assertRaises(AssertionError):
+                    tx_verifier.verify(good.replace(old, new))
 
 
 if __name__ == "__main__":

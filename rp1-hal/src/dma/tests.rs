@@ -25,6 +25,8 @@ pub(super) struct Fake {
     pub(super) accept_pio_request: bool,
     pending_pio_request: bool,
     pub(super) tx_stop_watch: Option<(u8, u8)>,
+    pub(super) tx_drain_words: u32,
+    tx_disable_requested: bool,
 }
 impl Fake {
     pub(super) fn deliver_disable(&mut self, n: u8) {
@@ -59,10 +61,12 @@ impl Registers for Fake {
     fn write(&mut self, a: usize, v: u32) {
         if let Some((sm, pin)) = self.tx_stop_watch
             && ((a == BASE + common::CHEN && v == 0x100)
-                || (a == crate::pio::sm_reg(sm, 0x18) && v == 0))
+                || (a == crate::pio::sm_reg(sm, 0x18) && v == 0)
+                || a == crate::pio::sm_reg(sm, 16))
         {
             assert_eq!(crate::read(0xf000_0000) & (1 << sm), 0);
             assert_ne!(crate::read(crate::gpio::pad(pin)) & (1 << 7), 0);
+            assert_eq!(crate::read(crate::gpio::ctrl(pin)) & (3 << 14), 2 << 14);
         }
         self.writes.push((a, v));
         match a {
@@ -74,7 +78,9 @@ impl Registers for Fake {
                     }
                     if v & en == 0 {
                         // A disable write to an already idle channel cannot synthesize proof.
-                        if !self.refuse_stop
+                        if self.tx_drain_words != 0 && n == 0 {
+                            self.tx_disable_requested = true;
+                        } else if !self.refuse_stop
                             && self.regs.get(&a).is_some_and(|value| value & en != 0)
                         {
                             self.now += self.disable_delay;
@@ -110,6 +116,17 @@ impl Registers for Fake {
                     .regs
                     .entry(BASE + common::COMMON_INTSTATUS)
                     .or_default() &= !v;
+            }
+            0xf000_00dc if self.tx_drain_words != 0 => {
+                assert_eq!(v, 0x8080);
+                assert!(self.tx_disable_requested);
+                assert_ne!(self.read(0xf000_00e4) & (1 << 31), 0);
+                assert_ne!(self.read(0xf000_0004) & (1 << 16), 0);
+                assert_eq!(self.read(0xf000_00d4) & (1 << 17), 0);
+                self.tx_drain_words -= 1;
+                if self.tx_drain_words == 0 {
+                    self.stop(0, int::CH_DISABLED);
+                }
             }
             _ => {
                 // Masking DREQ stops new requests but leaves an issued request latched.

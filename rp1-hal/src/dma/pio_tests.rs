@@ -264,7 +264,7 @@ fn a_missing_request_ack_leaves_the_lease_and_fifo_quarantined() {
 }
 
 #[test]
-fn pio_timeout_masks_request_before_stop_and_retains_late_outcome() {
+fn rx_timeout_masks_request_before_stop_and_retains_late_outcome() {
     let mut io = fake();
     io.disable_status = DisableStatus::Late;
     let mut ch = channel();
@@ -272,7 +272,7 @@ fn pio_timeout_masks_request_before_stop_and_retains_late_outcome() {
     let mut lease = pool.lease(0, 36).unwrap();
     let mut held = false;
     let transfer = ch
-        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(false, 1), None)
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 1), None)
         .unwrap();
     let mut transfer = ManuallyDrop::new(transfer);
     let deadline = Deadline::at(Instant::from_ticks(io.now + 8));
@@ -281,7 +281,7 @@ fn pio_timeout_masks_request_before_stop_and_retains_late_outcome() {
         transfer.wait_accepted(&mut io, deadline),
         Err(Error::Recovering)
     );
-    assert_eq!(io.writes[before], (0xf000_0104, 0));
+    assert_eq!(io.writes[before], (0xf000_0108, 0));
     assert!(io.writes[before + 1..].contains(&(BASE + common::CHEN, 0x100)));
     assert_eq!(transfer.poll(&mut io), None);
     io.deliver_disable(0);
@@ -369,6 +369,64 @@ fn unproven_tx_stop_halts_outputs_and_retains_the_machine() {
             assert!(tx.try_into_inner().is_err());
         });
     }
+}
+
+#[test]
+fn tx_cancel_drains_with_dreq_and_retires_the_request_before_reuse() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        io.tx_stop_watch = Some((0, 12));
+        io.tx_drain_words = 3;
+        io.regs.insert(FSTAT, 1 << 16);
+        io.regs.insert(sm_reg(0, 8), 1 << 17);
+        assert_eq!(
+            transfer.cancel(&mut io, Error::Cancelled),
+            Err(Error::Recovering)
+        );
+        assert_eq!(io.tx_drain_words, 2);
+        assert_eq!(io.read(sm_reg(0, 0x18)), 0);
+        let deadline = Deadline::at(Instant::from_ticks(io.now + 100));
+        assert_eq!(
+            transfer.wait_accepted(&mut io, deadline),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(io.tx_drain_words, 0);
+        assert_eq!(io.read(sm_reg(0, 8)), 1 << 17);
+        assert_eq!(transfer.terminal_status(), int::CH_DISABLED);
+        assert_eq!(transfer.poll(&mut io), Some(Err(Error::Cancelled)));
+        let c = channel_base(0);
+        assert_eq!(reg(&io, c + ch::SAR), reg(&io, c + ch::DAR));
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+        assert!(tx.try_cpu().is_some());
+        assert!(!ch.is_quarantined() && !lease.is_quarantined());
+        assert_tx_halted();
+    });
+}
+
+#[test]
+fn tx_terminal_with_data_left_cannot_retire_the_endpoint() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        io.regs.insert(channel_base(0) + ch::STATUS + 4, 1);
+        assert_eq!(
+            transfer.cancel(&mut io, Error::Cancelled),
+            Err(Error::Recovering)
+        );
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+        assert!(tx.try_cpu().is_none());
+        assert!(ch.is_quarantined() && lease.is_quarantined());
+        assert_tx_halted();
+    });
 }
 
 #[test]
