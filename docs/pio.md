@@ -83,6 +83,14 @@ retirement are confirmed, clear the FIFOs and restart the SM before reuse.
 `Recovering` leaves the channel, lease and SM quarantined while proof is
 pending. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
 
+**HW · 2026-11-29.** With GPIO12 driving a high pulse and GPIO22 observing,
+the default pull-down brought the input low within 13 µs of pad isolation.
+The cut pulse was at most 46 µs wide, compared with at least 575 µs for
+the uninterrupted pulse. With an explicit pull-up the input stayed high.
+Neither case showed an extra edge in the 1 ms observation after settling.
+The test ran idle and loaded on two cold boots, with 32 cancellations per
+pull. [Disconnect acceptance checks](../lab/pio-dma-parity/verify-tx.py)
+
 ## rp-hal API differences
 
 - `split`, `build` and `start` return `Result` and return ownership on error.

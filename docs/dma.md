@@ -190,10 +190,8 @@ during cleanup. An unproven stop returns `Recovering`.
 Completion uses `try_complete` or explicit `wait_polling`. IRQ40 delivery
 has its own hardware gate.
 
-**HYP for HW.** The register model covers the joined FIFO capacity of 16 and
-its TX threshold of 15. It also checks threshold 31 for the forced TX
-request acknowledgement. Gate D exercises normal transfers at split FIFO
-capacity and observes request retirement through clean reuse.
+The register model checks thresholds 15 for the joined TX FIFO and 31 for
+forced TX request retirement. Gate D exercises split FIFO transfers.
 
 #### Gate D (HW, 2026-11-29)
 
@@ -236,6 +234,15 @@ DMATX bit 30 followed the TX threshold with DREQ disabled. It read high on
 an empty FIFO and dropped on refill before any DMA acknowledgement. Bit 31
 controls the gate. A high bit 30 does not prove that a request is retained
 in the handshake FSM or that the DMAC can forward an outstanding write.
+
+**HW · 2026-11-29 · TX cancellation.** Two cold boots ran idle and loaded
+on all four SMs with 1, 7, 8, 9 and 257 words. All 800 joined-FIFO cancels
+proved retirement within 26 µs and reused both the channel and SM
+exactly. The retained prefixes were 1, 7, 8, 9 and 16 words respectively.
+All tail guards held and no late FIFO writes were seen. A separate test
+cancelled 64 in-flight, full split-FIFO transfers while GPIO12 was high.
+Those stops proved retirement within 214 µs.
+[TX acceptance checks](../lab/pio-dma-parity/verify-tx.py)
 
 ## Cancellation and the abort register
 
