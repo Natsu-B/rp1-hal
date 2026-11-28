@@ -168,7 +168,7 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
         rp1-doorbell@1f000d0000 {{ compatible = "generic-uio"; linux,uio-name = "rp1:{doorbell}";
             reg = <0x1f 0x000d0000 0x4000>; status = "okay"; }};
         rp1-header@{phys:x} {{ compatible = "generic-uio"; linux,uio-name = "rp1:{header}";
-            reg = <0 0x{phys:x} 0x10000>; status = "okay"; }};
+            reg = <0 0x{phys:x} 0x{header_size:x}>; status = "okay"; }};
     "#,
             on_conflict = match d.linux.on_conflict {
                 crate::board::OnConflict::Disable => "disable",
@@ -181,6 +181,7 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
             link = rp1_proto::uio::LINK,
             doorbell = rp1_proto::uio::DOORBELL,
             header = rp1_proto::uio::HEADER,
+            header_size = rp1_proto::shm::HEADER_REGION_SIZE,
         ),
     );
     // RP1 -> Linux interrupt (`rp1_proto::irq`, only for `host_irq = true`): a child

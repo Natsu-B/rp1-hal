@@ -188,7 +188,7 @@ impl Session {
         let map = Mapping::open(
             &format!("rp1:{}", uio::HEADER),
             area.phys,
-            65536,
+            shm::HEADER_REGION_SIZE,
             Access::Shared,
         )?;
         let digest: [u8; 32] = Sha256::digest(note).into();

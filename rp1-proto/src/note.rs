@@ -474,7 +474,7 @@ impl<'a> ShmRegion<'a> {
         let end = start.checked_add(sram).ok_or(Error::Invalid)?;
         if ddr > r.ddr_len as usize
             || sram != usize::from(r.sram_len)
-            || r.ddr_offset < 65536
+            || (r.ddr_offset as usize) < crate::shm::HEADER_REGION_SIZE
             || r.ddr_offset
                 .checked_add(r.ddr_len)
                 .is_none_or(|e| e > crate::SHM_MAX)

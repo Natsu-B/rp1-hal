@@ -13,7 +13,7 @@ use rp1_hal::{
 pub use rp1_proto::note::{ShmArea, ShmKind, ShmRegion, Writer};
 use rp1_proto::{
     LINK_START, SHM_WINDOW, barrier, link,
-    shm::{self, HEADER_SIZE, HeaderInit},
+    shm::{self, HEADER_REGION_SIZE, HEADER_SIZE, HeaderInit},
 };
 pub use rp1_rt::interrupt::Line;
 
@@ -488,15 +488,7 @@ unsafe fn initialize_v3(
     // one chunk without reading PCIe registers between bursts of posted writes.
     let check_chunk =
         || check_initialization(rp1_hal::platform::pcie_state() == PcieState::Up, expired);
-    zero_chunks(
-        base + HEADER_SIZE,
-        area.size as usize - HEADER_SIZE,
-        check_chunk,
-    )?;
-    for region in regions {
-        let start = LINK_START as usize + usize::from(region.sram_offset);
-        zero_chunks(start, usize::from(region.sram_len), check_chunk)?;
-    }
+    clear_startup_storage(base, LINK_START as usize, regions, check_chunk)?;
     gate()?;
     // Complete the fill before publishing the DDR header's even generation.
     unsafe { flush_mapped_window() };
@@ -512,6 +504,34 @@ unsafe fn initialize_v3(
     }
     .map_err(|_| StartupError::Initialization)?;
     Ok((session.generation(), caps))
+}
+
+fn clear_startup_storage(
+    ddr: usize,
+    sram: usize,
+    regions: &[ShmRegion<'_>],
+    mut check_chunk: impl FnMut() -> Result<(), StartupError>,
+) -> Result<(), StartupError> {
+    // Clear all UIO-visible bytes, including padding. Only the header and declared
+    // regions are mapped, so the rest of the reservation need not cross PCIe.
+    zero_chunks(
+        ddr + HEADER_SIZE,
+        HEADER_REGION_SIZE - HEADER_SIZE,
+        &mut check_chunk,
+    )?;
+    for region in regions {
+        zero_chunks(
+            ddr + region.ddr_offset as usize,
+            region.ddr_len as usize,
+            &mut check_chunk,
+        )?;
+        zero_chunks(
+            sram + usize::from(region.sram_offset),
+            usize::from(region.sram_len),
+            &mut check_chunk,
+        )?;
+    }
+    Ok(())
 }
 
 fn zero_chunks(
@@ -814,6 +834,58 @@ mod startup_tests {
         assert_eq!(words[0], 1);
         assert_eq!(&words[1..258], &[0; 257]);
         assert_eq!(words[258], 1);
+    }
+
+    #[test]
+    fn startup_clears_only_the_exported_storage() {
+        const PAGE_WORDS: usize = HEADER_REGION_SIZE / size_of::<u32>();
+        let sram_len = shm::ring_body_size(4, 1).unwrap();
+        let sram_end = 64 + sram_len / size_of::<u32>();
+        let mut ddr = std::vec![1u32; 5 * PAGE_WORDS];
+        let mut sram = std::vec![1u32; sram_end + 1];
+        let first = ShmRegion {
+            kind: ShmKind::RingToRp1,
+            core: 2,
+            notify_irq: true,
+            overwrite: false,
+            ddr_offset: HEADER_REGION_SIZE as u32,
+            ddr_len: HEADER_REGION_SIZE as u32,
+            sram_offset: 0x100,
+            sram_len: sram_len.try_into().unwrap(),
+            elem_size: 4,
+            depth: 1,
+            type_id: 0,
+            name: "requests",
+            type_name: "u32",
+        };
+        let last = ShmRegion {
+            kind: ShmKind::Block {
+                writer: Writer::Rp1,
+            },
+            ddr_offset: 3 * HEADER_REGION_SIZE as u32,
+            sram_offset: 0,
+            sram_len: 0,
+            name: "block",
+            depth: 0,
+            ..first
+        };
+        clear_startup_storage(
+            ddr.as_mut_ptr() as usize,
+            sram.as_mut_ptr() as usize,
+            &[first, last],
+            || Ok(()),
+        )
+        .unwrap();
+        let (pages, _) = ddr.as_chunks::<PAGE_WORDS>();
+        let (header, padding) = pages[0].split_at(HEADER_SIZE / size_of::<u32>());
+        assert!(header.iter().all(|&word| word == 1));
+        assert!(padding.iter().all(|&word| word == 0));
+        for (page, word) in pages[1..].iter().zip([0, 1, 0, 1]) {
+            assert!(page.iter().all(|&value| value == word));
+        }
+        assert!(sram[..64].iter().all(|&word| word == 1));
+        assert!(sram[64..sram_end].iter().all(|&word| word == 0));
+        assert_eq!(sram[sram_end], 1);
     }
 
     #[test]

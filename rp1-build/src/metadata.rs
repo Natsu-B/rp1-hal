@@ -734,7 +734,7 @@ impl Declaration {
     }
 
     pub(crate) fn shm_layout(&self) -> Result<ShmLayout<'_>> {
-        let mut ddr = 65536usize; // Region header is in the first independently mapped page.
+        let mut ddr = rp1_proto::shm::HEADER_REGION_SIZE;
         let sram_start = if self.link_wake.is_some() {
             rp1_proto::wake::mailbox::END
         } else {

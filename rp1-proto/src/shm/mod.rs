@@ -36,6 +36,8 @@ pub use wait::{Progress, Wait, Waiter, wait_any_with};
 
 /// DDR region header (one per reservation, at offset 0).
 pub const HEADER_SIZE: usize = 64;
+/// Size of the header's dedicated DDR mapping, including its padding.
+pub const HEADER_REGION_SIZE: usize = 64 * 1024;
 /// `data` and `ctrl` start with this many bytes of control words (two 64-byte lines).
 pub const CONTROL_SIZE: usize = 128;
 /// `data`: next slot index the writer will fill.
