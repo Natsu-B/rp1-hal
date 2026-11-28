@@ -1,4 +1,4 @@
-//! Seven-bit DesignWare controller (DOC: RP1 §9 and Linux i2c-designware).
+//! DesignWare I²C controller and target (DOC: RP1 §3.5 and Linux i2c-designware).
 //!
 //! STATIC: declare I2C0–3 with a same-core wait timer for IRQ/WFE waits
 //! through [`I2c::blocking`]. [`I2c::polling`] selects polling.
@@ -27,9 +27,12 @@ use crate::pac::dw_i2c::{
 mod irq_wait;
 pub use crate::Try;
 pub use irq_wait::{__on_interrupt, Blocking, Irq};
+pub use target::{Address10, Event, TARGET_FILLER, Target, TargetConfig, TargetError};
 macro_rules! offsets {
     ($($name:ident = $field:ident),* $(,)?) => {$(const $name: usize = core::mem::offset_of!(RegisterBlock, $field);)*};
 }
+mod target;
+
 offsets! {
     CON = con, TAR = tar, DATA = data_cmd, SS_HCNT = ss_scl_hcnt, SS_LCNT = ss_scl_lcnt,
     FS_HCNT = fs_scl_hcnt, FS_LCNT = fs_scl_lcnt, INTR_STAT = intr_stat, MASK = intr_mask,
@@ -208,13 +211,13 @@ impl State {
 /// Marker for a controller whose IRQ is available to the application.
 pub struct NoIrq;
 
-/// Initialized controller. Use [`I2c::blocking`] with a managed IRQ or [`I2c::polling`].
+/// Initialized I²C block in the controller or target role.
 pub struct I2c<const N: u8, P: CompletePins<N>, Role = Controller, I = NoIrq> {
     pins: P::Active,
     rx_depth: usize,
     state: State,
     clocks: Clocks,
-    _role: PhantomData<Role>,
+    role: Role,
     irq: I,
 }
 
@@ -346,7 +349,7 @@ where
             rx_depth: ((io.read(PARAM) >> 8) & 255) as usize + 1,
             state: State::Ready,
             clocks: *clocks,
-            _role: PhantomData,
+            role: Controller { _private: () },
             irq: self.irq,
         })
     }
@@ -718,11 +721,13 @@ fn transfer<I: Io>(
     }
 }
 
-impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Controller, I> {
+impl<const N: u8, P: CompletePins<N>, R, I> I2c<N, P, R, I> {
     fn io(&self) -> Mmio {
         Mmio::new(N)
     }
+}
 
+impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Controller, I> {
     /// Selects the synchronous polling engine.
     pub fn polling(&mut self) -> Polling<'_, N, P, I> {
         Polling {
@@ -932,7 +937,13 @@ where
             }
         }
     }
+}
 
+impl<const N: u8, const SDA: u8, const SCL: u8, R, I> I2c<N, PinTuple<SDA, SCL>, R, I>
+where
+    Pin<SDA>: Sda<N>,
+    Pin<SCL>: Scl<N>,
+{
     fn into_parts(self) -> Parts<N, PinTuple<SDA, SCL>, I> {
         let (sda, scl) = self.pins;
         Parts {

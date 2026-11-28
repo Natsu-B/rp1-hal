@@ -155,3 +155,68 @@ The parity fixture reports 1 MHz payload trials as open pending an Fm+-capable p
 
 Hardware results and limits are recorded separately after each run, in run notes kept
 outside this repository (HW, 2026-10-29).
+
+## Target mode
+
+DOC. RP1's DesignWare block supports exclusive controller and target roles.
+STATIC. Initialize the target from its declared `Parts` with
+`init_target(&clocks, TargetConfig::new(address))` while the bus is idle.
+`TargetConfig::new_10bit` selects a ten-bit address and initialization checks the
+mode bit and address readback. General-call acknowledgement is off by default.
+Set `with_general_call(true)` to accept general-call writes.
+
+Only the target role exposes the event and FIFO methods. Use
+`try_next_event` for one probe, `next_event_polling_until` for bounded polling,
+or `next_event_until` with the managed IRQ and same-core wait timer. To
+switch roles, quiesce the bus, call `free_target_until` (or free the
+controller), and initialize the returned parts with the new configuration.
+Keep the acquired `clk_sys` rate while the target is enabled.
+
+```no_run
+use rp1_hal::{
+    gpio::Pin,
+    i2c::{Event, I2c, Irq, Target, TargetError},
+    timer::{Deadline, WaitTimer},
+};
+
+fn serve(
+    bus: &mut I2c<3, (Pin<22>, Pin<23>), Target, Irq<3, 1>>,
+    timer: &mut WaitTimer,
+    deadline: Deadline,
+    receive: impl Fn(&[u8]),
+) -> Result<(), TargetError> {
+    let mut bytes = [0; 32];
+    loop {
+        match bus.next_event_until(timer, deadline)? {
+            Event::TransferWrite => {
+                let count = bus.read(&mut bytes)?;
+                receive(&bytes[..count]);
+            }
+            Event::TransferRead => {
+                bus.write(&[0x42; 32])?;
+            }
+            Event::Start | Event::Restart => {}
+            Event::Stop => return Ok(()),
+        }
+    }
+}
+```
+
+STATIC. The ISR wakes the waiter without accessing either FIFO. The target
+stretches SCL when the RX FIFO is full or while `RD_REQ` awaits data. Each
+`TransferWrite` lets the caller drain available bytes. A `TransferRead` lets
+the caller queue bytes up to the TX FIFO's capacity, and a longer transfer
+requests a refill. The hardware discards surplus TX bytes when the next read
+requires a flush. To release a read request without data, call `write(&[])` or
+advance the event stream. The driver supplies one `TARGET_FILLER` byte
+(`0xff`) and reports `TargetError::TxUnderflow`. Any stretch limit is imposed by the
+controller, so service requests promptly.
+
+STATIC. START is qualified by received data, a read request, or a general
+call. A write containing only an address may produce no events. STOP and
+RESTART are latched bits, so service the target frequently enough to observe
+each boundary. If several bus conditions accumulate, the hardware can
+coalesce them. `FIRST_DATA_BYTE` preserves the boundary between queued
+write phases when the latch and FIFO provide enough information.
+
+DOC references. [RP1 Peripherals §3.5](https://pip-assets.raspberrypi.com/categories/892-raspberry-pi-5/documents/RP-008370-DS-1-rp1-peripherals.pdf) and [rp-hal peripheral API](https://docs.rs/rp2040-hal/latest/rp2040_hal/i2c/peripheral/index.html).

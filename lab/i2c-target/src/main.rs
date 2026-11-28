@@ -1,0 +1,559 @@
+//! Two-core I²C2/I²C3 target acceptance on the open-drain bench bus.
+#![no_std]
+#![no_main]
+
+use core::sync::atomic::{AtomicU32, Ordering::*};
+use embedded_hal::i2c::Operation;
+use rp1_hal::{
+    Try,
+    clocks::Clocks,
+    fugit::ExtU32,
+    gpio::Pin,
+    i2c::{
+        Address7, Controller, Error, Event, I2c, Irq, Parts, Scl, Sda, Speed, TARGET_FILLER,
+        Target, TargetConfig, TargetError,
+    },
+    log,
+    pac::dw_i2c::intr::{RD_REQ, RX_FULL},
+    platform,
+    timer::{Deadline, Timer, WaitTimer},
+};
+use rp1_rt::{Proc0, Proc1, entry};
+
+rp1_rt::bind!();
+
+const ADDRESS: Address7 = Address7::new_const::<0x2d>();
+const GENERAL_CALL: Address7 = Address7::new_const::<0>();
+const ABSENT: Address7 = Address7::new_const::<0x2e>();
+const TRIGGER: *mut u32 = 0x2000_c028 as *mut u32;
+const LOAD: u32 = 0x4932_0002;
+const IDLE: u32 = 0x4932_0001;
+const LENGTHS: [usize; 7] = [1, 2, 7, 8, 9, 16, 64];
+const TRANSFER_US: u32 = 15_000;
+const QUIET_US: u32 = 2_000;
+const ARM_US: u32 = 25;
+
+type Pins<const SDA: u8, const SCL: u8> = (Pin<SDA>, Pin<SCL>);
+type Wired<const N: u8, const SDA: u8, const SCL: u8, const CORE: u8> =
+    Parts<N, Pins<SDA, SCL>, Irq<N, CORE>>;
+
+#[unsafe(link_section = ".shared")]
+static BARRIER: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+#[unsafe(link_section = ".shared")]
+static REQUEST: AtomicU32 = AtomicU32::new(0);
+#[unsafe(link_section = ".shared")]
+static RX_LOW: AtomicU32 = AtomicU32::new(0);
+#[unsafe(link_section = ".shared")]
+static RD_LOW: AtomicU32 = AtomicU32::new(0);
+#[unsafe(link_section = ".shared")]
+static RX_ISR: Metric = Metric::new();
+#[unsafe(link_section = ".shared")]
+static RD_ISR: Metric = Metric::new();
+#[unsafe(link_section = ".shared")]
+static RD_SERVICE: Metric = Metric::new();
+#[unsafe(link_section = ".shared")]
+static TIMEOUT: Metric = Metric::new();
+#[unsafe(link_section = ".shared")]
+static TARGET_STOPS: AtomicU32 = AtomicU32::new(0);
+#[unsafe(link_section = ".shared")]
+static ADDRESS_NACKS: AtomicU32 = AtomicU32::new(0);
+
+struct Metric {
+    count: AtomicU32,
+    max: AtomicU32,
+}
+
+impl Metric {
+    const fn new() -> Self {
+        Self {
+            count: AtomicU32::new(0),
+            max: AtomicU32::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.count.store(0, Relaxed);
+        self.max.store(0, Relaxed);
+    }
+
+    fn record(&self, value: u32) {
+        self.max.store(self.max.load(Relaxed).max(value), Relaxed);
+        self.count.store(self.count.load(Relaxed) + 1, Relaxed);
+    }
+}
+
+#[inline(always)]
+fn now() -> u32 {
+    Timer::new().now_32().ticks()
+}
+
+#[inline(always)]
+fn record_delay(metric: &Metric, entered: u32, last_clear: u32) {
+    // The tick preceding a zero sample is a lower bound on assertion.
+    metric.record(entered.wrapping_sub(last_clear).saturating_add(1));
+}
+
+#[inline(always)]
+fn stamp(dispatch: impl FnOnce() -> u32) {
+    let entered = now();
+    let bits = dispatch();
+    if bits & RX_FULL != 0 {
+        record_delay(&RX_ISR, entered, RX_LOW.load(Relaxed));
+    }
+    if bits & RD_REQ != 0 {
+        record_delay(&RD_ISR, entered, RD_LOW.load(Relaxed));
+    }
+}
+
+fn sample(peer: u8) {
+    let before = now();
+    // The peer status is read-only and does not clear the target's requests.
+    let raw = unsafe { ((0x4007_0034 + usize::from(peer) * 0x4000) as *const u32).read_volatile() };
+    if raw & RX_FULL == 0 {
+        RX_LOW.store(before, Relaxed);
+    }
+    if raw & RD_REQ == 0 {
+        RD_LOW.store(before, Relaxed);
+    }
+}
+
+struct Sync {
+    core: usize,
+    barrier: u32,
+    sequence: u32,
+}
+
+impl Sync {
+    fn new(core: usize) -> Self {
+        Self {
+            core,
+            barrier: 0,
+            sequence: 0,
+        }
+    }
+
+    fn meet(&mut self) {
+        self.barrier += 1;
+        BARRIER[self.core].store(self.barrier, Release);
+        while BARRIER[1 - self.core].load(Acquire) < self.barrier {
+            core::hint::spin_loop();
+        }
+    }
+
+    fn ready(&mut self) {
+        self.sequence += 1;
+        REQUEST.store(self.sequence, Release);
+    }
+
+    fn wait_ready(&mut self, peer: u8) {
+        self.sequence += 1;
+        while REQUEST.load(Acquire) != self.sequence {
+            sample(peer);
+        }
+        // Let the target arm the device wait before issuing START.
+        let start = now();
+        while now().wrapping_sub(start) < ARM_US {
+            sample(peer);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Kind {
+    Write,
+    Read,
+    Restart,
+    Nack,
+    Deadline,
+    Filler,
+    GeneralCall,
+}
+
+impl Kind {
+    fn count(self) -> u32 {
+        match self {
+            Self::Write | Self::Read => 10_000,
+            Self::Restart => 1_000,
+            Self::Nack | Self::Deadline | Self::Filler | Self::GeneralCall => 100,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    controller: u8,
+    khz: u32,
+    irq: bool,
+    kind: Kind,
+}
+
+fn rows(controller: u8, general_call: bool, mut run: impl FnMut(Row)) {
+    for (khz, kinds) in [
+        (
+            100,
+            &[
+                Kind::Write,
+                Kind::Read,
+                Kind::Restart,
+                Kind::Nack,
+                Kind::Deadline,
+                Kind::Filler,
+            ][..],
+        ),
+        (
+            400,
+            &[
+                Kind::Write,
+                Kind::Read,
+                Kind::Restart,
+                Kind::Nack,
+                Kind::Deadline,
+                Kind::Filler,
+            ][..],
+        ),
+    ] {
+        for irq in [false, true] {
+            for &kind in if general_call {
+                &[Kind::GeneralCall][..]
+            } else {
+                kinds
+            } {
+                run(Row {
+                    controller,
+                    khz,
+                    irq,
+                    kind,
+                });
+            }
+        }
+    }
+}
+
+fn random(seed: &mut u32) -> u32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    *seed
+}
+
+fn stimulus(seed: &mut u32, tx: &mut [u8; 64], rx: &mut [u8; 64]) -> usize {
+    let len = LENGTHS[(random(seed) % 7) as usize];
+    for (out, expected) in tx[..len].iter_mut().zip(&mut rx[..len]) {
+        let word = random(seed);
+        *out = word as u8;
+        *expected = (word >> 8) as u8;
+    }
+    len
+}
+
+fn row_seed(row: Row, phase: u32) -> u32 {
+    0x71c2_2915
+        ^ (u32::from(row.controller) << 24)
+        ^ (row.khz << 8)
+        ^ (u32::from(row.irq) << 7)
+        ^ (phase << 4)
+        ^ row.kind as u32
+}
+
+fn begin(sync: &mut Sync) {
+    if sync.core == 0 {
+        for metric in [&RX_ISR, &RD_ISR, &RD_SERVICE, &TIMEOUT] {
+            metric.reset();
+        }
+        TARGET_STOPS.store(0, Relaxed);
+        ADDRESS_NACKS.store(0, Relaxed);
+    }
+    sync.meet();
+}
+
+fn finish(sync: &mut Sync, phase: u32, row: Row) {
+    sync.meet();
+    if sync.core == 0 {
+        log!(
+            "TARGET_ROW phase={} ctrl={} khz={} irq={} kind={} n={} stops={} nacks={} rx_n={} rx_max={} rd_n={} rd_max={} service_n={} service_max={} timeout_n={} timeout_max={}\n",
+            phase, row.controller, row.khz, u32::from(row.irq), row.kind as u8, row.kind.count(),
+            TARGET_STOPS.load(Relaxed), ADDRESS_NACKS.load(Relaxed),
+            RX_ISR.count.load(Relaxed), RX_ISR.max.load(Relaxed),
+            RD_ISR.count.load(Relaxed), RD_ISR.max.load(Relaxed),
+            RD_SERVICE.count.load(Relaxed), RD_SERVICE.max.load(Relaxed),
+            TIMEOUT.count.load(Relaxed), TIMEOUT.max.load(Relaxed),
+        ).unwrap();
+    }
+}
+
+fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
+    bus: &mut I2c<N, P, Controller, I>,
+    sync: &mut Sync,
+    phase: u32,
+    general_call: bool,
+) {
+    let peer = 5 - N;
+    rows(N, general_call, |row| {
+        begin(sync);
+        bus.polling()
+            .set_speed(if row.khz == 100 {
+                Speed::Standard
+            } else {
+                Speed::Fast
+            })
+            .unwrap();
+        let mut seed = row_seed(row, phase);
+        let mut tx = [0; 64];
+        let mut expected = [0; 64];
+        let mut rx = [0; 64];
+        let mut nacks = 0;
+        for trial in 0..row.kind.count() {
+            let len = stimulus(&mut seed, &mut tx, &mut expected);
+            sync.wait_ready(peer);
+            if row.kind == Kind::Deadline {
+                continue;
+            }
+            let address = match row.kind {
+                Kind::Nack if trial % 2 == 0 => ABSENT,
+                Kind::Nack | Kind::GeneralCall => GENERAL_CALL,
+                _ => ADDRESS,
+            };
+            let result = match row.kind {
+                Kind::Write | Kind::Nack | Kind::GeneralCall => {
+                    transaction(bus, address, &mut [Operation::Write(&tx[..len])], peer)
+                }
+                Kind::Read => {
+                    transaction(bus, address, &mut [Operation::Read(&mut rx[..len])], peer)
+                }
+                Kind::Restart => transaction(
+                    bus,
+                    address,
+                    &mut [
+                        Operation::Write(&tx[..len]),
+                        Operation::Read(&mut rx[..len]),
+                    ],
+                    peer,
+                ),
+                Kind::Filler => {
+                    transaction(bus, address, &mut [Operation::Read(&mut rx[..1])], peer)
+                }
+                Kind::Deadline => unreachable!(),
+            };
+            if row.kind == Kind::Nack {
+                assert_eq!(result, Err(Error::AddressNack));
+                nacks += 1;
+            } else {
+                result.unwrap();
+                if matches!(row.kind, Kind::Read | Kind::Restart) {
+                    assert_eq!(&rx[..len], &expected[..len]);
+                }
+                if row.kind == Kind::Filler {
+                    assert_eq!(rx[0], TARGET_FILLER);
+                }
+            }
+        }
+        ADDRESS_NACKS.store(nacks, Relaxed);
+        finish(sync, phase, row);
+    });
+}
+
+fn transaction<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
+    bus: &mut I2c<N, P, Controller, I>,
+    address: Address7,
+    ops: &mut [Operation<'_>],
+    peer: u8,
+) -> Result<(), Error> {
+    let mut transfer =
+        bus.try_start_transaction(address, ops, Deadline::after(TRANSFER_US.micros())?)?;
+    loop {
+        sample(peer);
+        match transfer.try_complete()? {
+            Try::Ready(()) => return Ok(()),
+            Try::WouldBlock => {}
+        }
+    }
+}
+
+fn next<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
+    bus: &mut I2c<N, P, Target, Irq<N, CORE>>,
+    timer: &mut WaitTimer,
+    irq: bool,
+    end: Deadline,
+) -> Result<Event, TargetError> {
+    if irq {
+        bus.next_event_until(timer, end)
+    } else {
+        bus.next_event_polling_until(end)
+    }
+}
+
+fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
+    bus: &mut I2c<N, P, Target, Irq<N, CORE>>,
+    timer: &mut WaitTimer,
+    sync: &mut Sync,
+    phase: u32,
+    general_call: bool,
+) {
+    rows(5 - N, general_call, |row| {
+        begin(sync);
+        let mut seed = row_seed(row, phase);
+        let mut tx = [0; 64];
+        let mut reply = [0; 64];
+        let mut rx = [0; 64];
+        let mut stops = 0;
+        for i in 0..row.kind.count() {
+            let len = stimulus(&mut seed, &mut tx, &mut reply);
+            sync.ready();
+            if matches!(row.kind, Kind::Deadline | Kind::Nack) {
+                let end = Deadline::after(QUIET_US.micros()).unwrap();
+                assert_eq!(next(bus, timer, row.irq, end), Err(TargetError::Timeout));
+                let returned = Timer::new().now();
+                assert!(returned >= end.instant());
+                TIMEOUT.record((returned - end.instant()).ticks().try_into().unwrap());
+                continue;
+            }
+            let end = Deadline::after(TRANSFER_US.micros()).unwrap();
+            assert_eq!(next(bus, timer, row.irq, end), Ok(Event::Start));
+            let mut event = next(bus, timer, row.irq, end).unwrap();
+            if matches!(row.kind, Kind::Write | Kind::Restart | Kind::GeneralCall) {
+                let mut received = 0;
+                while event == Event::TransferWrite {
+                    let count = bus.read(&mut rx[received..]).unwrap();
+                    assert!(count > 0);
+                    received += count;
+                    event = next(bus, timer, row.irq, end).unwrap();
+                }
+                assert_eq!(&rx[..received], &tx[..len]);
+                if row.kind == Kind::Restart {
+                    assert_eq!(event, Event::Restart);
+                    event = next(bus, timer, row.irq, end).unwrap();
+                }
+            }
+            if matches!(row.kind, Kind::Read | Kind::Restart | Kind::Filler) {
+                let mut queued = 0;
+                let mut offered = false;
+                while event == Event::TransferRead {
+                    offered = true;
+                    let last_clear = RD_LOW.load(Relaxed);
+                    if row.kind == Kind::Filler {
+                        let result = if i % 2 == 0 {
+                            bus.write(&[]).map(|_| Event::Stop)
+                        } else {
+                            next(bus, timer, row.irq, end)
+                        };
+                        assert_eq!(result, Err(TargetError::TxUnderflow));
+                    } else {
+                        assert!(queued < len);
+                        let count = bus.write(&reply[queued..len]).unwrap();
+                        assert!(count > 0);
+                        queued += count;
+                    }
+                    record_delay(&RD_SERVICE, now(), last_clear);
+                    event = next(bus, timer, row.irq, end).unwrap();
+                }
+                assert!(offered);
+                if row.kind != Kind::Filler {
+                    assert_eq!(queued, len);
+                }
+            }
+            assert_eq!(event, Event::Stop);
+            stops += 1;
+        }
+        TARGET_STOPS.store(stops, Relaxed);
+        finish(sync, phase, row);
+    });
+}
+
+fn direction<const N: u8, const SDA: u8, const SCL: u8, const CORE: u8>(
+    mut parts: Wired<N, SDA, SCL, CORE>,
+    clocks: &Clocks,
+    timer: &mut WaitTimer,
+    sync: &mut Sync,
+    phase: u32,
+    controller: bool,
+) -> Wired<N, SDA, SCL, CORE>
+where
+    Pin<SDA>: Sda<N>,
+    Pin<SCL>: Scl<N>,
+{
+    for general_call in [false, true] {
+        parts = if controller {
+            let mut bus = parts
+                .init(clocks, Speed::Standard)
+                .map_err(|e| *e.error())
+                .unwrap();
+            controller_rows(&mut bus, sync, phase, general_call);
+            bus.try_free().map_err(|e| *e.error()).unwrap()
+        } else {
+            let config = TargetConfig::new(ADDRESS).with_general_call(general_call);
+            let mut bus = parts
+                .init_target(clocks, config)
+                .map_err(|e| *e.error())
+                .unwrap();
+            target_rows(&mut bus, timer, sync, phase, general_call);
+            bus.free_target_until(Deadline::after(10_000.micros()).unwrap())
+                .map_err(|e| *e.error())
+                .unwrap()
+        };
+        sync.meet();
+    }
+    parts
+}
+
+fn trigger(value: u32) {
+    while unsafe { TRIGGER.read_volatile() } != value {
+        core::hint::spin_loop();
+    }
+}
+
+#[entry(proc0)]
+fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
+    let sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    unsafe { TRIGGER.write_volatile(0) };
+    p.proc1.launch(&mut core).unwrap();
+    let mut sync = Sync::new(0);
+    let mut parts = p.i2c2;
+    for (phase, value) in [(0, IDLE), (1, LOAD)] {
+        log!("TARGET_AWAIT phase={}\n", phase).unwrap();
+        trigger(value);
+        let before = platform::scmi_stats(&sys.pcie).requests;
+        log!("TARGET_BEGIN phase={} requests={}\n", phase, before).unwrap();
+        for controller in [true, false] {
+            parts = direction(
+                parts,
+                &sys.clocks,
+                &mut p.wait_timer,
+                &mut sync,
+                phase,
+                controller,
+            );
+        }
+        log!(
+            "TARGET_DONE phase={} requests={}\n",
+            phase,
+            platform::scmi_stats(&sys.pcie).requests
+        )
+        .unwrap();
+    }
+    loop {
+        rp1_rt::wait_for_event();
+    }
+}
+
+#[entry(proc1)]
+fn main1(core: Proc1, mut p: rp1::Proc1Resources) -> ! {
+    let clocks = Clocks::wait_from_proc0(&core, 10_000.micros()).unwrap();
+    let mut sync = Sync::new(1);
+    let mut parts = p.i2c3;
+    for phase in [0, 1] {
+        for controller in [false, true] {
+            parts = direction(
+                parts,
+                &clocks,
+                &mut p.wait_timer,
+                &mut sync,
+                phase,
+                controller,
+            );
+        }
+    }
+    loop {
+        rp1_rt::wait_for_event();
+    }
+}

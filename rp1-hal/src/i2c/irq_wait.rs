@@ -114,6 +114,30 @@ fn wait_device<const CORE: u8>(
     })
 }
 
+pub(super) fn wait_target<const N: u8, const CORE: u8>(
+    timer: &mut WaitTimer,
+    io: &mut Mmio,
+    mask: u32,
+    end: Deadline,
+) -> Result<(), Error> {
+    fn wait<const CORE: u8>(
+        state: &IrqState<CORE>,
+        timer: &mut WaitTimer,
+        io: &mut Mmio,
+        mask: u32,
+        end: Deadline,
+    ) -> Result<(), Error> {
+        driver_irq::wait_for(state, io, timer, Limit::Absolute(end), mask, |io| {
+            (io.read(RAW) & mask != 0).then_some(Ok(()))
+        })
+    }
+    if CORE == 0 {
+        wait(irq_state0::<N>(), timer, io, mask, end)
+    } else {
+        wait(irq_state1::<N>(), timer, io, mask, end)
+    }
+}
+
 /// Seven-bit embedded-hal transactions using the I2C IRQ, wait alarm and WFE.
 pub struct Blocking<'a, const N: u8, P: CompletePins<N>, const CORE: u8> {
     bus: &'a mut I2c<N, P, Controller, Irq<N, CORE>>,

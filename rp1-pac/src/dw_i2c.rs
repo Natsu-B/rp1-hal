@@ -1,5 +1,5 @@
-//! DesignWare APB I2C master registers shared by I2C0..6.
-//! DOC: RP1 peripherals §9; Linux i2c-designware-core.h (rpi-6.12.y).
+//! DesignWare APB I2C registers shared by I2C0..6.
+//! DOC: RP1 peripherals §3.5; Linux i2c-designware-core.h (rpi-6.12.y).
 use crate::{FifoPop, FifoPush, Readable, Reg, RegisterSpec, UnsafeWritable};
 
 pub struct ReadOnly;
@@ -81,10 +81,14 @@ pub struct RegisterBlock {
     pub rxflr: Reg<ReadOnly>,
     pub sda_hold: Reg<ReadWrite>,
     pub tx_abrt_source: Reg<ReadOnly>,
-    _reserved2: [u32; 6],
+    _reserved2: [u32; 4],
+    pub sda_setup: Reg<ReadWrite>,
+    pub ack_general_call: Reg<ReadWrite>,
     pub enable_status: Reg<ReadOnly>,
     pub fs_spklen: Reg<ReadWrite>,
-    _reserved3: [u32; 20],
+    _reserved3: u32,
+    pub clr_restart_det: Reg<ReadClear>,
+    _reserved5: [u32; 18],
     pub comp_param_1: Reg<ReadOnly>,
     pub comp_version: Reg<ReadOnly>,
     pub comp_type: Reg<ReadOnly>,
@@ -121,7 +125,9 @@ mod tests {
         assert_eq!(core::mem::offset_of!(RegisterBlock, raw_intr_stat), 0x34);
         assert_eq!(core::mem::offset_of!(RegisterBlock, enable), 0x6c);
         assert_eq!(core::mem::offset_of!(RegisterBlock, tx_abrt_source), 0x80);
+        assert_eq!(core::mem::offset_of!(RegisterBlock, ack_general_call), 0x98);
         assert_eq!(core::mem::offset_of!(RegisterBlock, enable_status), 0x9c);
+        assert_eq!(core::mem::offset_of!(RegisterBlock, clr_restart_det), 0xa8);
         assert_eq!(core::mem::offset_of!(RegisterBlock, comp_type), 0xfc);
         assert_eq!(core::mem::offset_of!(RegisterBlock, irq_wrap), 0x108);
         assert_eq!(crate::I2C0::PTR as usize, 0x4007_0000);

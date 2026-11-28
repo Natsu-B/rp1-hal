@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Freeze one set of images and procedures. The checkout and bench inputs are explicit.
+set -Eeuo pipefail
+root=${CM5_HACK_ROOT:?set CM5_HACK_ROOT}
+target=${CARGO_TARGET_DIR:?set CARGO_TARGET_DIR to the completed builds}
+reference=$(realpath "${REALOS_INPUTS:?set REALOS_INPUTS to a verified REALOS candidate}")
+templates=$(realpath "${BOOT_TEMPLATES:?set BOOT_TEMPLATES to the prior boot templates}")
+broker=$(realpath "${CAPTURE_TOOLS:?set CAPTURE_TOOLS to the known-good UART broker}")
+wiring=$(realpath "${BENCH_WIRING:?set BENCH_WIRING to the fixture wiring record}")
+repo=$(git rev-parse --show-toplevel)
+procedure=$repo/lab/i2c-target
+campaign=$root/logs/$(date +%Y%m%d-%H%M%S)-i2c-target-hw
+board=bcm2712-rpi-cm5l-cm5io.dtb
+check=$target/debug/cargo-rp1
+images=$target/thumbv7m-none-eabi/release
+
+disk() { df -PB1 "$root" | awk 'NR == 2 {print; exit ($4 < 1610612736)}'; }
+disk
+mkdir "$campaign"
+trap 'printf "%s\n" "$campaign"' EXIT
+cp "$procedure"/{run.sh,verify.py,verify-v7.py,HW-BOUNDS.md} "$campaign/"
+cp "$reference/scripts/console_log.py" "$repo/lab/verify-i2c-parity.py" \
+    "$repo/examples/peripherals/uart1-peer.py" "$campaign/"
+cp "$reference/restore-realos"/reference-{full,tuple}.sha256 "$campaign/"
+cp "$wiring" "$campaign/bench-wiring.md"
+mkdir "$campaign/capture" "$campaign/nfs" "$campaign/packages"
+cp "$broker"/{phase.sh,capture.py,rpc.py,sh.py,stamp.py} "$campaign/capture/"
+install "$procedure/clock-load.sh" "$campaign/nfs/"
+install "$target/aarch64-unknown-linux-musl/release"/{linux-ping,linux-status} "$campaign/nfs/"
+(cd "$campaign/nfs" && sha256sum clock-load.sh linux-ping linux-status) > "$campaign/NFS.sha256"
+(cd "$campaign/nfs" && sha256sum linux-ping linux-status) > "$campaign/CLIENTS.sha256"
+git -C "$repo" rev-parse HEAD > "$campaign/source.txt"
+git -C "$repo" diff --binary HEAD > "$campaign/source.diff"
+rustc -Vv > "$campaign/rustc.txt"
+
+for pkg in i2c-target i2c-parity peripherals dual-core; do
+    disk
+    case "$pkg" in
+        i2c-target|i2c-parity|peripherals) template=$templates/peripherals/boot;;
+        dual-core) template=$templates/dual-core/boot;;
+    esac
+    dest=$campaign/packages/$pkg
+    mkdir "$dest"
+    cmdline=$(sed -E 's/ rp1\.bundle=[[:xdigit:]]+//' "$template/cmdline.txt")
+    config=(--config-extra 'device_tree_address=0x20000000')
+    if [[ "$pkg" != i2c-target ]]; then
+        while IFS= read -r directive; do
+            config+=(--config-extra "$directive")
+        done < <(sed -n '/^\(dtoverlay\|dtparam\)=/p' "$template/config.txt")
+    fi
+    "$check" rp1 check "$images/$pkg" --dtb "$template/$board" > "$dest/check.txt"
+    "$check" rp1 bundle "$images/$pkg" --kernel "$reference/inputs/realos-vmlinuz" \
+        --initramfs "$reference/inputs/realos-initrd.img" --loader "$reference/inputs/rp1boot.img" \
+        --cmdline "$cmdline" "${config[@]}" --out "$dest/boot" > "$dest/bundle.txt"
+    # The stock firmware files remain in the backed-up TFTP tree.
+    (cd "$dest/boot" && tail -n +2 manifest.txt | sha256sum --strict -c) > "$dest/verified.txt"
+    (cd "$dest/boot" && sha256sum *) > "$dest/SHA256SUMS"
+    awk 'NR == 1 { print substr($2, 1, 16) }' "$dest/boot/manifest.txt" > "$dest/BUNDLE-ID"
+done
+
+cd "$campaign"
+sha256sum HW-BOUNDS.md > HW-BOUNDS.sha256
+find . -type f ! -name HW-BOUNDS.sha256 ! -name INPUTS.sha256 -print0 |
+    LC_ALL=C sort -z | xargs -0 sha256sum > INPUTS.sha256
+cp HW-BOUNDS.md notes.txt
+printf '\nFrozen at %s. All package images and tools are in INPUTS.sha256.\n' "$(date -Iseconds)" >> notes.txt
