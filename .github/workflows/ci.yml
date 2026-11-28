@@ -49,6 +49,7 @@ jobs:
       # Includes the trybuild UI tests and rp1-build's no_local_paths check.
       - run: cargo test --locked --workspace
       - run: cargo test --locked -p rp1-hal --features eh02,eh-nb,embedded-io-07
+      - run: "cargo test --locked -p rp1-hal --lib --features unstable-ring-dma dma::"
 
   # The firmware configurations of lab/README.md's size tables. `cargo rp1 build` fails when
   # an image exceeds the 49,152 B shared SRAM image or the 8,192 B ISRAM budget.
