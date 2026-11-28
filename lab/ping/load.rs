@@ -12,6 +12,8 @@ const FPS: u64 = 30;
 const FRAMES: usize = 60 * FPS as usize;
 const LOAD_CPUS: [usize; 3] = [0, 1, 3];
 const WINDOW: Duration = Duration::from_secs(60);
+const LOAD_PERIOD: Duration = Duration::from_millis(100);
+const LOAD_ACTIVE: Duration = Duration::from_millis(76);
 
 pub fn run(client: &mut Client<u32, u32>) -> Result<()> {
     let mut p99 = [0; 2];
@@ -26,8 +28,11 @@ pub fn run(client: &mut Client<u32, u32>) -> Result<()> {
             let spawn = || std::thread::Builder::new().stack_size(128 * 1024);
             let image = spawn().spawn_scoped(threads, move || image_worker(start))?;
             let mut workers = Vec::new();
-            for cpu in LOAD_CPUS {
-                workers.push(spawn().spawn_scoped(threads, move || load_worker(cpu, start, end))?);
+            for (index, cpu) in LOAD_CPUS.into_iter().enumerate() {
+                let phase = LOAD_PERIOD * index as u32 / LOAD_CPUS.len() as u32;
+                workers.push(
+                    spawn().spawn_scoped(threads, move || load_worker(cpu, start + phase, end))?,
+                );
             }
             sleep_until(start);
             assert_eq!(client.call(&mode, CALL_TIMEOUT)?, mode);
@@ -116,9 +121,16 @@ fn load_worker(cpu: usize, start: Instant, end: Instant) -> std::result::Result<
         return Err(errno);
     }
     let mut frame = Frame::new();
-    sleep_until(start);
-    while Instant::now() < end {
-        frame.process();
+    let mut release = start;
+    // Stagger the idle portions to keep sustained memory load without running
+    // all three housekeeping cores continuously between measurement phases.
+    while release < end {
+        sleep_until(release);
+        let active_end = (release + LOAD_ACTIVE).min(end);
+        while Instant::now() < active_end {
+            frame.process();
+        }
+        release += LOAD_PERIOD;
     }
     Ok(())
 }
