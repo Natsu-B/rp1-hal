@@ -103,7 +103,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
 }
 
 fn check(pio: &PIO, bench: &mut wave::Bench, timer: &Timer) -> LabResult<()> {
-    if pad_state() != 0xf || dma_enables() != 0 {
+    if !safe_pads_and_dma() {
         return Err("unsafe entry");
     }
     fifo::debug_w1c(pio, &mut bench.sm0, &mut bench.sm1, timer)?;
@@ -113,7 +113,7 @@ fn check(pio: &PIO, bench: &mut wave::Bench, timer: &Timer) -> LabResult<()> {
     fifo::lifecycle(pio, &mut bench.sm2, timer)?;
     fifo::lifecycle(pio, &mut bench.sm3, timer)?;
     bench.check(pio, timer)?;
-    if pad_state() != 0xf || dma_enables() != 0 {
+    if !safe_pads_and_dma() {
         return Err("unsafe exit");
     }
     Ok(())
@@ -129,6 +129,11 @@ fn input_only<const N: u8>(pin: PioPin<N>) -> PioPin<N> {
         (ctrl as *mut u32).write_volatile((2 << 14) | 5);
     }
     pin
+}
+
+#[inline(never)]
+fn safe_pads_and_dma() -> bool {
+    pad_state() == 0xf && dma_enables() == 0
 }
 
 fn pad_state() -> u8 {
