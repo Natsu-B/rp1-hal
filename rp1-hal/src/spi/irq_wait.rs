@@ -217,6 +217,8 @@ impl<P: CompletePins<N>, const CORE: u8, const N: u8> Blocking<'_, N, P, CORE> {
         result
     }
 
+    // Keep the success epilogue on the core-local instruction bus.
+    #[rp1_rt::isram]
     fn flush_admitted(&mut self, end: Deadline) -> Result<(), Error> {
         let mut io = self.spi.io();
         let bits = self.spi.bits;
