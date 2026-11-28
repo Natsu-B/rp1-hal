@@ -190,36 +190,20 @@ struct Row {
 }
 
 fn rows(controller: u8, general_call: bool, mut run: impl FnMut(Row)) {
-    for (khz, kinds) in [
-        (
-            100,
-            &[
-                Kind::Write,
-                Kind::Read,
-                Kind::Restart,
-                Kind::Nack,
-                Kind::Deadline,
-                Kind::Filler,
-            ][..],
-        ),
-        (
-            400,
-            &[
-                Kind::Write,
-                Kind::Read,
-                Kind::Restart,
-                Kind::Nack,
-                Kind::Deadline,
-                Kind::Filler,
-            ][..],
-        ),
-    ] {
+    let kinds = match general_call {
+        true => &[Kind::GeneralCall][..],
+        false => &[
+            Kind::Write,
+            Kind::Read,
+            Kind::Restart,
+            Kind::Nack,
+            Kind::Deadline,
+            Kind::Filler,
+        ][..],
+    };
+    for khz in [400, 100] {
         for irq in [false, true] {
-            for &kind in if general_call {
-                &[Kind::GeneralCall][..]
-            } else {
-                kinds
-            } {
+            for &kind in kinds {
                 run(Row {
                     controller,
                     khz,
@@ -299,6 +283,9 @@ fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
                 Speed::Fast
             })
             .unwrap();
+        if row.khz == 400 {
+            bench_fast_timing::<N>();
+        }
         let mut seed = row_seed(row, phase);
         let mut tx = [0; 64];
         let mut expected = [0; 64];
@@ -352,6 +339,23 @@ fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
         ADDRESS_NACKS.store(nacks, Relaxed);
         finish(sync, phase, row);
     });
+}
+
+fn bench_fast_timing<const N: u8>() {
+    use core::mem::offset_of;
+    use rp1_hal::pac::dw_i2c::RegisterBlock;
+
+    let base = 0x4007_0000 + usize::from(N) * 0x4000;
+    // The weak pull-ups need more SDA setup margin. Preserve the 2.5 µs
+    // period with 625 ns high, 1,875 ns low and 300 ns SDA hold at 200 MHz.
+    // The controller stays disabled between transactions and speed changes.
+    for (register, count) in [
+        (offset_of!(RegisterBlock, fs_scl_hcnt), 108),
+        (offset_of!(RegisterBlock, fs_scl_lcnt), 354),
+        (offset_of!(RegisterBlock, sda_hold), 60),
+    ] {
+        unsafe { ((base + register) as *mut u32).write_volatile(count) };
+    }
 }
 
 fn transaction<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
@@ -513,6 +517,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     for (phase, value) in [(0, IDLE), (1, LOAD)] {
         log!("TARGET_AWAIT phase={}\n", phase).unwrap();
         trigger(value);
+        assert_eq!(sys.clocks.sys().raw(), 200_000_000);
         let before = platform::scmi_stats(&sys.pcie).requests;
         log!("TARGET_BEGIN phase={} requests={}\n", phase, before).unwrap();
         for controller in [true, false] {

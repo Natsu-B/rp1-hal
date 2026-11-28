@@ -12,7 +12,7 @@ bench = false
 [dependencies]
 embedded-hal = "1"
 rp1-hal = { path = "../../rp1-hal" }
-rp1-rt = { path = "../../rp1-rt" }
+rp1-rt = { path = "../../rp1-rt", features = ["panic-location"] }
 
 [build-dependencies]
 rp1-build = { path = "../../rp1-build" }

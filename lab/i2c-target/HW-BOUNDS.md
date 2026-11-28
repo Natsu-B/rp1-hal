@@ -17,7 +17,9 @@ on every phase of every boot. Fast-mode Plus is conditional on qualifying
 the physical pull-ups and rise time at both ends. The fixture continuity
 record establishes the series links and weak-pull behavior. It has no
 qualified external pull-up or analog rise-time measurement for the loopback,
-so exclude 1 MHz on this wiring. The ESP32 peer lives on a different bus.
+so exclude 1 MHz on this wiring. The ESP32 peer lives on a different bus. The 400 kHz fixture programs a
+625 ns high and 1,875 ns low period at 200 MHz clk_sys, with 300 ns
+controller SDA hold for additional rise-time margin.
 
 Each direction, speed, wait mode and load row requires:
 
