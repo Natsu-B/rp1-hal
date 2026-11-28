@@ -1199,10 +1199,23 @@ mod tests {
             decl.validate().unwrap();
             let source = resources(&decl, &[], &decl.shm_layout().unwrap()).unwrap();
             assert_eq!(irq_fields(&source, core), "");
-            for vector in ["DMA", "SPI4", "SPI6", "SPI7", "SPI8"] {
-                assert!(!source.contains(&format!("impl sealed::Admitted for {vector}")));
-                assert!(!source.contains(&format!("export_name = \"__rp1_p{core}_{vector}\"")));
-                assert!(board::irq_routes().all(|line| line.name != vector));
+            assert!(!source.contains("impl sealed::Admitted for DMA"));
+            assert!(!source.contains(&format!("export_name = \"__rp1_p{core}_DMA\"")));
+            assert!(board::irq_routes().all(|line| line.name != "DMA"));
+
+            for (n, reason) in [
+                (4, "is slave-only"),
+                (6, "has no bank-0 pins"),
+                (7, "is slave-only"),
+                (8, "has no bank-0 pins"),
+            ] {
+                let candidate = format!("{input}\nspi{n}={{sck=3,mosi=2,miso=1}}");
+                let error = toml::from_str::<metadata::Declaration>(&candidate).unwrap_err();
+                assert!(
+                    error.message().contains(&format!("SPI{n} {reason}")),
+                    "{error}"
+                );
+                assert!(board::irq_routes().all(|line| line.name != format!("SPI{n}")));
             }
         }
     }
