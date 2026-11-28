@@ -34,7 +34,7 @@ static COMPLETED: Spsc<u32, 2> = Spsc::new();
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let watermark = unsafe { stack_watermark::paint_core::<0>() };
     let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
-    log!("PIO_B_BOOT {}\n", sys.report).unwrap();
+    log!("PIO_B_BOOT ok=1 clk_hz={}\n", sys.clocks.sys().raw()).unwrap();
     p.proc1.launch(&mut core).unwrap();
     rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1).unwrap();
     let mut completed = COMPLETED.consumer(&mut core);
