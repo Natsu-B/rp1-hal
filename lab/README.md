@@ -309,9 +309,9 @@ handling) are STATIC until the next run.
 | 41 | PWM1 | `INTF` forced; no channel is enabled | GPIO45 (fan) selects no function (FUNCSEL = NULL) |
 | 1, 2 | IO_BANK1, IO_BANK2 | one bit of `PROC0_INTF` forced | `PROC0_INTE`, `PROC0_INTF`, `PROC0_INTS` all read 0 |
 
-The build and checker restrict this image's sweep table. DMA (40), SPI5 (24),
-PIO (50/51), CLOCKS (59) and VBUS (60) are outside that table. The separate
-pad-detached SPI2/SPI5 observations are recorded in [Interrupts](../docs/interrupts.md#4-根拠).
+This image's table excludes DMA (40), SPI5 (24), PIO (50/51), CLOCKS (59)
+and VBUS (60). The pad-detached SPI fixture sweeps SPI5
+([Interrupts §4](../docs/interrupts.md#4-根拠)).
 
 For each line: prerequisites, then three trials of each stimulus. A trial checks the block's
 baseline (explicit masks and values), clears the target pending bit, raises the source, reads
@@ -859,6 +859,38 @@ Proc1 brackets the SPI status transition with read-only MMIO samples.
 stamps. After Linux reaches multi-user, write `0x54495053` to the 32-bit
 word at `0x1f0040c028` from Linux for the second cohort. After
 `TAIL_AWAIT_REPEAT`, write `0x52495053` for the 5,000-trial SPI3 repeat.
+
+The [SPI2/SPI5 qualification fixture](../docs/interrupts.md#4-根拠) uses an
+isolated build with the same SPI controller and wait code. The lab patch
+bypasses pin routing so the SRL loopback can run with the pads detached.
+From the repository root, stage a committed revision with
+`lab/spi-tail/stage-detached.sh "$stage"`, using a new directory for
+`$stage`. In `$stage/source`, build
+`cargo rp1 build --locked -p spi-tail --target thumbv7m-none-eabi --release`
+for the unloaded qualification. Add `--features loaded` for the
+clock-summary workloads. Verify the staged harness with
+`sha256sum --strict -c SHA256SUMS` in `$stage/harness`.
+Run `python3 verify.py CAPTURE_DIR [BOOT ...]` for the unloaded payloads or
+`python3 verify-loaded.py BOOT_DIR [BOOT_DIR ...]` for the loaded payloads and
+SCMI transfers. The UART10 transport uses `dump.py` with `read32.so` built
+from `read32.c` for the Linux target.
+
+Drain each marker with `python3 dump.py MARKER` and decode the UART packet
+with `python3 wire.py CAPTURE MARKER` before sending the next trigger. Write the trigger
+word to `0x1f0040c028` from Linux. For the two loaded triggers, run
+`clock-load.sh TRIGGER OUTPUT_DIR` to start SCMI tracing before triggering.
+
+| Build | Wait marker | Trigger |
+| --- | --- | --- |
+| Both | `SPI25_AWAIT_START` | `0x53495053` |
+| Unloaded | `ATTR_AWAIT_LINUX` | `0x54495053` |
+| Unloaded | `TAIL_AWAIT_REPEAT` | `0x52495053` |
+| Unloaded | `SPI25_AWAIT_PARITY` | `0x50495053` |
+| Loaded | `SPI25_AWAIT_DEFAULT` | `0x44495053` |
+| Loaded | `SPI25_AWAIT_DEFERRED` | `0x46495053` |
+
+Both variants end at `SPI25_FINISHED`. The loaded build uses the two
+clock-summary windows after Linux reaches multi-user.
 
 Build `i2c-parity` with `--features i2c2` or `i2c3` for the fixed
 GPIO12↔22 and GPIO13↔23 open-drain jumper fixture. Only the declared controller

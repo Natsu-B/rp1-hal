@@ -167,7 +167,9 @@ NVIC だけを見ている。proc1 で受けたのは TIMER_1・IO_BANK0・SPI0 
 | SPI0 / SPI1 / SPI3（19 / 20 / 22） | DW SSI 内部ループバックで proc0 の RX / TX IRQ、データ一致、タイムアウト後の転送を確認。SPI3 の 1 MHz 復帰時間は 2 起動中 1 回で上限 3 µs 超過（17 µs） | HW（2026-11） |
 | critical section | 割り込みと競合させて torn 0、最長マスク 4 µs 以下 | HW（同上） |
 | I2C0 / I2C2 / I2C3（7 / 9 / 10）、SPI1 / SPI3（20 / 22） | TX FIFO 空を源に、`+0x108` 閉で 0/3、開で 3/3 | HW（2026-11、2 種のイメージで各 2 起動、同じ結果） |
-| SPI2 / SPI5（21 / 24） | proc0 で公開。各線で `+0x108` 閉 0/6、開 6/6。開で対象の pending bit だけが新たに立った。全 54 パッドの一致、内部ループバック、deadline と再アームを確認。各 18,000 flush の残差は最大 3 µs、計測区間内の IRQ57 は 0 回 | HW（2026-11-28、優先度変更後、cold boot 2 回） |
+| SPI2 / SPI5（21 / 24） | proc0 で公開。各線で `+0x108` 閉 0/6、開 6/6。開で対象の pending bit だけが新たに立った。全 54 パッドの一致、内部ループバック、deadline と再アームを確認。Linux の root コンソール起動後、計測区間内の SCMI 活動が 0 回の各 18,000 flush で残差は最大 3 µs（上限と同値） | HW（2026-11-28、cold boot 2 回、`lab/spi-tail`） |
+| SPI2 / SPI5（21 / 24）、SCMI 負荷・既定経路 | 両方とも残差 p99 は 3 µs、最大 5 µs（基準 p99 ≤8 µs、最大 ≤16 µs）。両方の flush 中に IRQ57 の入場を確認 | HW（2026-11-28、cold boot 2 回、各コントローラ 9,000 flush/boot、1 MHz、`lab/spi-tail`） |
+| SPI2 / SPI5（21 / 24）、SCMI 負荷・`with_scmi_deferred` | SPI2 は残差 p99 と最大が 4 µs で 3 µs の基準を超過。SPI5 は p99 と最大が 3 µs。両方の flush 中に IRQ57 の pending を確認し、区間内の入場は 0 回。両経路の SCMI 応答はすべて成功 | HW（同条件） |
 | I2C2 / I2C3（9 / 10） | オープンドレインのジャンパ配線で TX_ABRT を proc0 に配送し、AddressNack を確認 | HW（2026-11） |
 | ADC_FIFO（52） | force と内部温度の実変換の両方で 3/3 | HW（同上） |
 | PWM1（41） | force で 3/3 | HW（同上） |
@@ -180,11 +182,9 @@ NVIC だけを見ている。proc1 で受けたのは TIMER_1・IO_BANK0・SPI0 
 | PIO_0 / PIO_1（50 / 51） | 個別 force で両コアの pending を観測し、proc1 の ISR に配送。各線・各 SM の RX not-empty / TX not-full とタイムアウト後の再転送を確認 | HW（2026-11-28、cold boot 2 回、idle と Linux・SCMI・ネットワーク負荷、`lab/pio-irq-parity`）。公開は proc1 |
 | DMA（40）、CLOCKS（59）、VBUS（60） | 安全な刺激が無く未確認 | 公開しない |
 
-初回の SPI2 / SPI5 の掃引でも同じ proc0 の pending bit を観測した。Linux 起動中にバンク 1 / 2 の値が
-変わり、全パッド一致の受入条件は不成立だった。SPI2 の早期 1 MHz flush は上限が 26 µs で、
-計測した SCMI の重複 21 µs を差し引くと 5 µs となり、3 µs の条件を超えた（HW）。
-優先度変更後は Linux 起動時の変化を記録し、最初と最後の SPI レジスタアクセスを挟む区間で全パッドを比較した。
-SPI に割り当て可能な 10 パッドは全フェーズで GPIO CTRL と PADS の一致を確認した（HW）。
+SPI2 / SPI5 は最初と最後の SPI レジスタアクセスを挟む区間で全 54 パッドを比較した。
+SPI に割り当て可能な 10 パッドは Linux 起動前から GPIO CTRL と PADS が一致した（HW）。
+IRQ57 のバーストが thread mode の flush に重なると、ISR の実行時間が復帰時間に加わりうる。
 
 PWM0 と TIMER_3 は試作ファームでの観測を根拠に `IRQ_VERIFIED` に入れて公開している。線の配線は RP1 の
 ものなのでファームが変わっても同じはず（HYP）だが、rp1-hal で再確認するまで regdb ではこの 2 本を `static` にしてある。

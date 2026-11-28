@@ -172,9 +172,26 @@ the RP1 `+0x108` output gate and unmasks the selected sources.
 |---|---|
 | SPI0 | HW, IRQ waits, internal loopback, wire idle and deadline re-arm |
 | SPI1 | HW, DW SSI loopback, RX/TX IRQs, shifter idle and deadline re-arm |
-| SPI2 | HW, proc0 IRQ21, detached SRL, deadline and re-arm, unchanged GPIO CTRL and PADS, and 18,000 flushes with a 3 µs maximum residual. |
+| SPI2 | HW, proc0 IRQ21, detached SRL, deadline and re-arm, unchanged GPIO CTRL and PADS, and 18,000 flushes after the Linux root console appeared with no SCMI activity in scope. Maximum residual was 3 µs, at the qualification limit. |
 | SPI3 | HW, DW SSI loopback, RX/TX IRQs and deadline re-arm. The 1 MHz idle-lag gate failed on one of two original boots (17 µs against 3 µs). |
-| SPI5 | HW, proc0 IRQ24, detached SRL, deadline and re-arm, unchanged GPIO CTRL and PADS, and 18,000 flushes with a 3 µs maximum residual. |
+| SPI5 | HW, proc0 IRQ24, detached SRL, deadline and re-arm, unchanged GPIO CTRL and PADS, and 18,000 flushes after the Linux root console appeared with no SCMI activity in scope. Maximum residual was 3 µs, at the qualification limit. |
+
+HW (2026-11-28, two cold boots). With Linux clock-summary reads driving SCMI
+traffic, each path ran 9,000 detached 1 MHz loopback flushes per controller
+and boot. The table gives the highest p99 and maximum residual across the
+two boots, in µs.
+
+| Path | SPI2 p99 / max | SPI5 p99 / max |
+| --- | ---: | ---: |
+| Default | 3 / 5 | 3 / 5 |
+| `with_scmi_deferred` | 4 / 4 | 3 / 3 |
+
+Both controllers met the loaded default bounds of 8 µs p99 and 16 µs max.
+The deferred row failed the 3 µs maximum on SPI2. Both controllers had
+pending IRQ57 overlap and zero IRQ57 entries inside deferred flush scopes.
+All traced SCMI replies succeeded.
+
+An IRQ57 burst can add ISR time to a thread-mode flush.
 
 STATIC (2026-11-27). `lab/spi-parity` checks internal loopback, RX/TX delivery,
 timeouts, shifter idle and sensed CS levels with the RP1 timer.
