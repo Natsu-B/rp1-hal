@@ -99,6 +99,30 @@ fn attach_rx(link: &Window, data: &Window, r: ShmRegion<'_>) -> Result<shm::Ring
     .map_err(Error::from)?)
 }
 
+fn enqueue_rpc_without_force(
+    link: &Window,
+    request_region: ShmRegion<'_>,
+    values: impl IntoIterator<Item = u32>,
+) -> Result<()> {
+    let request = Window::open("rp1:ping-dn", request_region.ddr_len as usize, true)?;
+    let mut tx = unsafe {
+        shm::RingTx::attach(
+            link.pointer.add(request_region.sram_offset as usize),
+            request_region.sram_len as usize,
+            request.pointer,
+            request.length,
+            request_region.depth,
+            Overflow::Reject,
+        )
+    }
+    .map_err(Error::from)?;
+    for value in values {
+        tx.push_request(&value, false).map_err(Error::from)?;
+    }
+    let _ = link.read(request_region.sram_offset as usize + shm::HEAD);
+    Ok(())
+}
+
 fn next(rx: &mut rp1_linux::RingRx<u32>) -> Result<u32> {
     rx.wait(Instant::now() + CALL_TIMEOUT)?;
     rx.try_recv()?
@@ -209,14 +233,9 @@ pub fn run(fw: Firmware) -> Result<()> {
     let up = region(&note, "ping-up")?;
     let down = region(&note, "ping-dn")?;
     for dropped in [false, true] {
-        let mut ping = fw.client::<u32, u32>("ping")?;
-        for value in 20..28 {
-            assert!(matches!(
-                ping.call(&value, Duration::ZERO),
-                Err(Error::Timeout)
-            ));
-        }
-        drop(ping);
+        // Publish a full cohort before the force. A normal client would
+        // retire earlier replies while reserving each next request.
+        enqueue_rpc_without_force(&link, down, 20..28)?;
         fence(&mut control, &mut done)?;
         command(&mut control, &mut done, commands::WAIT_RPC)?;
         std::thread::sleep(Duration::from_millis(1));
@@ -227,21 +246,7 @@ pub fn run(fw: Firmware) -> Result<()> {
             assert_eq!(ring.pop().map_err(Error::from)?, Some(20));
             let _ = link.read(up.sram_offset as usize + shm::TAIL);
             if dropped {
-                let request = Window::open("rp1:ping-dn", down.ddr_len as usize, true)?;
-                let mut tx = unsafe {
-                    shm::RingTx::attach(
-                        link.pointer.add(down.sram_offset as usize),
-                        down.sram_len as usize,
-                        request.pointer,
-                        request.length,
-                        down.depth,
-                        Overflow::Reject,
-                    )
-                }
-                .map_err(Error::from)?;
-                tx.push_request(&commands::WAIT_NONCE, false)
-                    .map_err(Error::from)?;
-                let _ = link.read(down.sram_offset as usize + shm::HEAD);
+                enqueue_rpc_without_force(&link, down, [commands::WAIT_NONCE])?;
             }
         }
         finish(
