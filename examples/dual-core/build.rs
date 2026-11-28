@@ -2,11 +2,12 @@ use rp1_build::metadata::TypeInfo;
 use std::path::Path;
 
 fn main() {
-    let manifest = if cfg!(feature = "link-wake") {
-        assert!(
-            !cfg!(feature = "ping-poll"),
-            "link-wake and ping-poll are separate profiles"
-        );
+    let legacy = cfg!(any(feature = "legacy", feature = "ping-poll"));
+    assert!(
+        !legacy || !cfg!(feature = "link-wake"),
+        "select one link profile"
+    );
+    let manifest = if cfg!(feature = "ping-test") && !legacy {
         assert!(
             !cfg!(all(
                 feature = "ping-control-local",
@@ -31,6 +32,8 @@ fn main() {
         }
     } else if cfg!(feature = "ping-poll") {
         "../../lab/ping/dual-core-poll.toml"
+    } else if cfg!(feature = "legacy") {
+        "../../lab/ping/dual-core-legacy.toml"
     } else {
         "Cargo.toml"
     };

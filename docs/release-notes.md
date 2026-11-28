@@ -76,49 +76,26 @@ retains the owner, or explicitly handle recovery.
 `Pin::erase()` moves ownership to an `ErasedPin` of the same mode. A failed
 number match in `try_into_pin` returns that owner.
 
-## Experimental link-wake wire profile
+## IRQ link wake by default
 
-**STATIC · 2026-11-27.** Existing schema 2 manifests keep the NOTE v2 and SHM
-header v1 path. The lab can opt into NOTE v3 and exercise the v2 SHM header
-codec, boot-scoped mailbox tickets, generation-scoped ring tickets and the
-single ALARM3/MSI-X vector owner.
+**STATIC.** Omitting `schema` selects schema 3, with IRQ notification on every
+ring that omits `notify`. Set `notify = "poll"` on a ring for polling.
+Declare an unused startup doorbell, a proc0 wait timer, and one MSI-X owner.
+Enable the `link-wake` feature on `rp1-rt`. The dual-core example shows
+the generated startup and endpoint calls.
 
-Two validation rules also apply to NOTE v2. `SHM_AREA.sram_end` must cover
-the status block through `0xbf`, including in a descriptor with no rings.
-A DT `rp1,abi` cell, when present, must be exactly `<2>`. Older generated
-v2 notes and overlays already satisfy both rules.
+NOTE v3 uses ELF type `0x52503103`, DT `rp1,abi = <3>`, and the critical
+`LINK_WAKE` TLV. The mailbox reserves link SRAM `0xc0..0xff`, with
+regions starting at `0x100`. The DDR header is v2. Upgrade firmware,
+loader, DT and the Linux client together.
 
-Before, using the schema 2 link:
-
-```toml
-[package.metadata.rp1]
-schema = 2
-[package.metadata.rp1.proc1]
-host_irq = true
-```
-
-The v3 startup profile selects the experimental wire and enables the runtime feature.
-Reserve an unused pin for the force-only startup doorbell and an alarm on proc0.
-
-```toml
-[package.metadata.rp1]
-schema = 2
-link_wake = "experimental"
-startup_doorbell = 26
-[package.metadata.rp1.proc0]
-wait_timer = "ALARM1"
-[package.metadata.rp1.proc1]
-host_irq = true
-[dependencies]
-rp1-rt = { version = "0.1", features = ["experimental-link-wake"] }
-```
-
-NOTE v3 uses ELF type `0x52503103`, DT `rp1,abi = <3>` and the critical
-`LINK_WAKE` TLV. It reserves link SRAM `0xc0..0xff` for the mailbox.
-Region allocation starts at `0x100`. Ring controls and slots keep their
-sizes and use reserved words for notification. The opt-in generates typed endpoints and a single
-`VectorOwner`. Update the loader, firmware and Linux client as a set.
-Default manifests continue to generate the schema-2 wire profile.
+To retain NOTE v2 and SHM header v1, set `schema = 2` or
+`link_wake = "legacy"` and open the Linux session with
+`Firmware::open_legacy()`. An older executable needs a matching v2 boot set.
+The lab launcher selects that profile explicitly and waits for Ready before
+executing the old client. The loader still requires v2 `SHM_AREA.sram_end`
+to cover the status block through `0xbf`and a v2 DT ABI cell, when present,
+must be `<2>`.
 
 **STATIC.** V3 startup requires `STARTUP_WAKE` and uses IRQ/WFE with a one-shot
 deadline. `RPC_REPLY_WAKE` allows IRQ RPC requests to encode a reply-wake flag as
@@ -127,16 +104,17 @@ The caller arms a reply ticket only if its local reply scan is empty.
 The earlier v3 profile uses the ticket fallback in protocol §10.4.
 
 The v3 RTT profile runs back-to-back RPCs with the dual-core lab service
-loop in ISRAM. The schema-2 template uses its regular service loop in shared
-SRAM. Place a comparable service loop in ISRAM with `#[rp1_rt::isram]`.
-A call that blocks also pays for notification and kernel dispatch.
+loop in ISRAM. A call that blocks also pays for notification and kernel
+dispatch.
 
 **STATIC · 2026-11-27.** The Linux receiver and RPC client share one
 exclusive nonblocking UIO listener for v3. The listener is acquired at
 `wait_ready`. A competing session returns `Busy`. Relative waits accept
 `None` to block indefinitely without a timer on IRQ rings. Explicit wait
 methods accept a monotonic absolute deadline.
-The legacy schema-2 IRQ path keeps its 10 ms recheck. V3 rings default to IRQ; use `notify = "poll"` to select polling.
+The legacy schema-2 IRQ path keeps its 10 ms recheck. A WaitSet can take a
+confirmed disconnect from an independent supervisor and invalidate the
+session with `PeerDown(Supervisor)`.
 
 ### Before
 

@@ -302,10 +302,10 @@ RP1 の読み手に時間での再確認は無い。ドアベルを取りこぼ�
 | `down1` 10^6 件、予算 1・バースト 128 での `More`、proc0 / GPIO26 の `down0` 10^4 件、書き手 50 回の強制終了後の送受信 | HW（2026-11-26、cold boot 1 回、欠落・破損・停止 0） |
 | 1 本のドアベルで 2 ring を drain、送信せずに開く場合の通知 | STATIC（ホスト試験と模型）。`DOWNIRQ_REOPEN` は実機未確認 |
 
-## 4. 世代番号（RP1 の起動・再起動）
+## 4. Legacy の世代番号（NOTE v2）
 
 1. 生成された `rp1::link::try_enable` で RP1 は世代番号を奇数にし、DDR 領域と link ページの割当範囲をゼロ化し、ヘッダーを書き、偶数（前の値 + 2）にする（STATIC）。
-2. Linux の `Firmware::open` はローダーの引き継ぎを note と照合する。`wait_ready` が SHM を要求し、
+2. Linux の `Firmware::open_legacy` はローダーの引き継ぎを note と照合する。`wait_ready` が SHM を要求し、
    IRQ リングがあればそのドアベルでも要求を通知する。proc0 の `link::enable` はそのイベントで起きる。
    旧クライアント向けに起動中だけ 10 ms のアラームを併用する。Linux はヘッダーの偶数の世代番号と
    note の SHA-256 を検査してから端点を開けるようにする。
@@ -400,11 +400,13 @@ rp1-linux は `rp1_linux::Error` を返す: 上の誤りは `Proto(..)`（`Lost(
   - `Monitor::open()` は `rp1:link` を読み取り専用・ロックなしで開く（HW、2026-11-18: 標準カーネルの実 OS と BusyBox 環境で UIO の読み取り専用 mmap を確認）。
 
 
-## 10. 実験的 link wake（NOTE v3）
+## 10. Link wake（NOTE v3）
 
-**STATIC · 2026-11-27.** schema 2 で `link_wake = "experimental"` を選ぶと ELF type
-`0x52503103`、NOTE descriptor version 3、DT `rp1,abi = <3>` になる。critical TLV
-`LINK_WAKE`（`0x24`、16 B）の byte layout は [宣言と NOTE §2.4](declaration-and-note.md#24-実験的-link-wake-note-v3)。
+**STATIC.** schema 3 は既定で、ELF type `0x52503103`、NOTE descriptor version 3、
+DT `rp1,abi = <3>` を生成する。critical TLV `LINK_WAKE`（`0x24`、16 B）の
+byte layout は [宣言と NOTE §2.4](declaration-and-note.md#24-link-wakenote-v3)。
+Linux は `Firmware::open` で v3 を、`Firmware::open_legacy` で v2 を開く。
+ファーム、ローダー、DT、クライアントを同じ ABI に揃える。
 MSI-X vector 29 の owner は 1 コア。v3 の `rp1-to-linux` ring で `notify = "irq"`
 を宣言できるのは owner のコアだけ。別コアからこの vector を使うには owner への通知が必要になる。
 
@@ -513,6 +515,9 @@ IRQ RPC は RX ticket を arm して再走査し、返信がなければ mailbox
 既知の再起動は host の旧 session と writer を明示的に破棄する。
 boot epoch が数値として再出現する場合、この識別には運用側での失効と排出が必要になる。
 owner の panic/fault から期限より早く起床するには独立した supervisor が必要。
+`WaitSet` の fd と独立した監督 fd を一緒に poll する。監督側で切断を確認したら
+`dispatch_supervisor` を呼ぶ。これは BAR2 を読まずに、その session を
+`PeerDown(Supervisor)` で失効させる。再接続は旧 writer の停止・排出を確認してから行う。
 
 ### 10.5 RPC request 内の返信通知
 

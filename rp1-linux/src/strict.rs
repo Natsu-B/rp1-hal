@@ -270,6 +270,7 @@ impl StrictSession {
         Ok(StrictSession {
             listener,
             busy: Cell::new(false),
+            supervisor_down: Cell::new(false),
             mailbox: RefCell::new(mailbox),
             epoch,
             rpc_reply_wake: caps & wake::RPC_REPLY_WAKE != 0,
@@ -281,6 +282,7 @@ impl StrictSession {
 pub(crate) struct StrictSession {
     pub(crate) listener: Rc<Listener>,
     pub(crate) busy: Cell<bool>,
+    pub(crate) supervisor_down: Cell<bool>,
     pub(crate) mailbox: RefCell<Ticket<BootEpoch>>,
     epoch: BootEpoch,
     pub(crate) rpc_reply_wake: bool,
@@ -299,13 +301,22 @@ impl StrictSession {
         check_status_epoch(link, self.epoch)
     }
 
+    pub(crate) fn check_supervisor(&self) -> Result<()> {
+        if self.supervisor_down.get() {
+            return Err(Error::PeerDown(PeerDown::Supervisor));
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_link(&self, link: &Mapping) -> Result<()> {
+        self.check_supervisor()?;
         check_epoch(link, self.epoch)?;
         check_status_epoch(link, self.epoch)?;
         Self::check_ready(link)
     }
 
     pub(crate) fn check_rpc_link(&self, link: &Mapping) -> Result<()> {
+        self.check_supervisor()?;
         // Ready was negotiated against this status epoch. The status epoch
         // changes before the records are reset and is the source of BOOT_EPOCH.
         Self::check_ready(link)?;

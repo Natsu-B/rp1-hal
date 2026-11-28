@@ -162,6 +162,11 @@ fn check_arguments() {
             .unwrap()
             .require_link_irq
     );
+    assert!(
+        cargo_rp1::parse_check_args(&args(&["fw.elf", "--require-link-wake"]))
+            .unwrap()
+            .require_link_wake
+    );
     for bad in [
         &[][..],
         &["fw.elf", "--dtb"],

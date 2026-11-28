@@ -2,7 +2,7 @@ use rp1_linux::Firmware;
 use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let firmware = Firmware::open()?;
+    let firmware = Firmware::open_legacy()?;
     let timeout = Duration::from_secs(10);
     firmware.wait_ready(timeout)?;
     let mut ring = firmware.ring_rx::<[u32; 17]>("report")?;

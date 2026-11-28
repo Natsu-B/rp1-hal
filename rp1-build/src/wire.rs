@@ -31,6 +31,7 @@ pub fn descriptor(
     hash: [u8; 32],
     source: [u8; 20],
 ) -> Result<Vec<u8>> {
+    d.validate()?;
     descriptor_with_layout(name, version, d, hash, source, &d.shm_layout()?)
 }
 

@@ -53,7 +53,7 @@ writer = "linux"
 
 #[test]
 fn generated_resources_only_reference_their_link_features() {
-    let plain = Declaration::default();
+    let plain = toml::from_str::<Declaration>("schema=2").unwrap();
     let source = resources(&plain, &[], &plain.shm_layout().unwrap()).unwrap();
     assert!(!source.contains("rp1_link"));
     assert!(!source.contains("pub mod link"));
@@ -123,7 +123,8 @@ fn generated_resources_only_reference_their_link_features() {
 #[test]
 fn generated_v3_doorbell_handler_links() {
     let mut d = fixture();
-    d.link_wake = Some(crate::metadata::LinkWakeProfile::Experimental);
+    d.schema = 3;
+    d.link_wake = Some(crate::metadata::LinkWakeProfile::Irq);
     d.startup_doorbell = Some(26);
     // The downlink reader is the MSI-X publisher for credit.
     d.shm[1].overflow = Some("overwrite".into());

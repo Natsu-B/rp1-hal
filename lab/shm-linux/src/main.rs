@@ -155,7 +155,7 @@ fn main() -> Result<()> {
     let command = std::env::args().nth(1);
     if command.as_deref() == Some("probe-only") {
         probe_window()?;
-        let generation = Firmware::open()?.wait_ready(READY)?;
+        let generation = Firmware::open_legacy()?.wait_ready(READY)?;
         println!("SHM_READY generation={generation}");
         return Ok(());
     }
@@ -216,7 +216,7 @@ fn main() -> Result<()> {
 
 fn ping() -> Result<()> {
     const ROUNDS: usize = 1000;
-    let fw = Firmware::open()?;
+    let fw = Firmware::open_legacy()?;
     fw.wait_ready(READY)?;
     let mut client = fw.client::<[u32; 4], [u32; 4]>("ping")?;
     let mut samples = [0; ROUNDS];
@@ -250,7 +250,7 @@ fn count_arg(index: usize) -> Result<u32> {
 }
 
 fn workload(count: u32) -> Result<()> {
-    let fw = Firmware::open()?;
+    let fw = Firmware::open_legacy()?;
     let generation = fw.wait_ready(READY)?;
     let mut up = fw.ring_rx::<[u32; 4]>("up")?;
     let mut down = fw.ring_tx::<[u32; 4]>("down")?;

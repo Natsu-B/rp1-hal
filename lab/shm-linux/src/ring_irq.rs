@@ -46,7 +46,7 @@ struct Run {
 const SUPPRESSED_COUNT: u32 = 3200;
 
 pub fn main(count: u32) -> Result<()> {
-    let fw = Firmware::open()?;
+    let fw = Firmware::open_legacy()?;
     fw.wait_ready(READY)?;
     let mut events = fw.ring_rx::<[u32; 4]>("events")?;
     let mut ctrl = fw.block::<Control>("control")?;

@@ -26,7 +26,7 @@ fn expected(w: usize, seed: u32) -> u32 {
 }
 
 pub fn main() -> Result<()> {
-    let fw = Firmware::open()?;
+    let fw = Firmware::open_legacy()?;
     fw.wait_ready(READY)?;
     let mut ctrl = fw.block::<Control>("control")?;
     let mut bulk = fw.block::<Bulk>("bulk")?;

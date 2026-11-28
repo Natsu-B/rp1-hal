@@ -17,13 +17,23 @@ fn error(body: &str, expected: &[&str]) {
 }
 
 #[test]
-fn requires_schema_2() {
-    for body in ["schema = 1\n[proc0]\npins = [22]", "schema = 3", ""] {
+fn schema_selection_is_explicit_for_legacy() {
+    for (body, version) in [
+        ("", 3),
+        ("schema = 3", 3),
+        ("schema = 2", 2),
+        ("link_wake = 'legacy'", 2),
+        ("schema = 2\nlink_wake = 'legacy'", 2),
+    ] {
+        assert_eq!(toml::from_str::<Declaration>(body).unwrap().schema, version);
+    }
+    for body in [
+        "schema = 1",
+        "schema = 3\nlink_wake = 'legacy'",
+        "schema = 2\nlink_wake = 'irq'",
+    ] {
         let message = toml::from_str::<Declaration>(body).unwrap_err().to_string();
-        assert!(
-            message.contains("E0: manifest requires schema = 2"),
-            "{body:?}: {message}"
-        );
+        assert!(message.contains("E0"), "{body:?}: {message}");
     }
 }
 

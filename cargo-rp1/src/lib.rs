@@ -15,6 +15,7 @@ pub struct Report {
     pub dsram_bytes: u64,
     pub exclusive_instructions: usize,
     pub link_irq: bool,
+    pub note_version: u16,
 }
 fn word(b: &[u8], p: usize) -> Result<u32> {
     note::u32_at(b, p).map_err(|_| "truncated ELF".into())
@@ -38,11 +39,13 @@ pub struct CheckArgs {
     pub dtb: Option<std::path::PathBuf>,
     pub allow_boot_disable: bool,
     pub require_link_irq: bool,
+    pub require_link_wake: bool,
 }
 
 pub fn parse_check_args(args: &[std::ffi::OsString]) -> Result<CheckArgs> {
     let (mut elf, mut dtb, mut allow_boot_disable) = (None, None, false);
     let mut require_link_irq = false;
+    let mut require_link_wake = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.to_str() {
@@ -50,6 +53,7 @@ pub fn parse_check_args(args: &[std::ffi::OsString]) -> Result<CheckArgs> {
                 dtb = Some(it.next().ok_or("--dtb needs a value")?.into());
             }
             Some("--allow-boot-disable") if !allow_boot_disable => allow_boot_disable = true,
+            Some("--require-link-wake") if !require_link_wake => require_link_wake = true,
             Some("--require-link-irq") if !require_link_irq => require_link_irq = true,
             Some(s) if s.starts_with("--") => {
                 return Err(format!("unexpected check argument {s}").into());
@@ -66,6 +70,7 @@ pub fn parse_check_args(args: &[std::ffi::OsString]) -> Result<CheckArgs> {
         dtb,
         allow_boot_disable,
         require_link_irq,
+        require_link_wake,
     })
 }
 
@@ -271,6 +276,7 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         dsram_bytes: dsram,
         exclusive_instructions,
         link_irq,
+        note_version: note.version(),
     })
 }
 
@@ -1039,9 +1045,14 @@ mod tests {
     /// I5-53 (and I5-57): proc0 vectors 53 and 57 hold the platform's handlers together.
     #[test]
     fn platform_vectors_are_installed_together() {
-        let desc =
-            rp1_build::wire::descriptor("test", "0.1.0", &Default::default(), [0; 32], [0; 20])
-                .unwrap();
+        let desc = rp1_build::wire::descriptor(
+            "test",
+            "0.1.0",
+            &toml::from_str("schema=2").unwrap(),
+            [0; 32],
+            [0; 20],
+        )
+        .unwrap();
         let note = Note::parse(&desc).unwrap();
         let (default, pcie, scmi) = (0x2000_0401, 0x2000_0501, 0x2000_0601);
         // The linker script PROVIDEs a missing handler's symbol as the default handler.
@@ -1072,9 +1083,14 @@ mod tests {
 
     #[test]
     fn irq_tables_require_thumb_handlers_in_image_or_isram() {
-        let desc =
-            rp1_build::wire::descriptor("test", "0.1.0", &Default::default(), [0; 32], [0; 20])
-                .unwrap();
+        let desc = rp1_build::wire::descriptor(
+            "test",
+            "0.1.0",
+            &toml::from_str("schema=2").unwrap(),
+            [0; 32],
+            [0; 20],
+        )
+        .unwrap();
         let note = Note::parse(&desc).unwrap();
         for address in [0x1000_0000, 0x2000_0400] {
             let bytes = irq_elf(address | 1, VECTOR_SECTION_BYTES);

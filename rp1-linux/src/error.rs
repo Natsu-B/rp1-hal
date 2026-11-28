@@ -54,6 +54,8 @@ pub enum PeerDown {
     Restarted,
     /// The current session lost its PCIe window.
     LinkDown,
+    /// An independent supervisor invalidated the current session.
+    Supervisor,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -109,6 +111,9 @@ impl fmt::Display for Error {
             }) => write!(f, "RP1 proc{core} is {state:?} (reason {reason:#x})"),
             Self::PeerDown(PeerDown::Restarted) => write!(f, "RP1 session restarted"),
             Self::PeerDown(PeerDown::LinkDown) => write!(f, "RP1 session lost its PCIe link"),
+            Self::PeerDown(PeerDown::Supervisor) => {
+                write!(f, "supervisor reported RP1 unavailable")
+            }
             Self::LinkDown => write!(f, "BAR2 reads 0xffffffff: PCIe link down"),
             Self::Abi { firmware } => write!(
                 f,

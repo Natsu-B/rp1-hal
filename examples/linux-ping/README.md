@@ -1,5 +1,8 @@
 # Linux RPC and channel example
 
+**STATIC.** The default client opens NOTE v3 with IRQ notification. Use
+`linux-ping --legacy` with the explicit schema-2 firmware profile.
+
 Use these clients with the matching [dual-core firmware](../dual-core). The
 firmware serves the `ping` RPC and the `channel` echo on proc1. Both endpoints
 share the GPIO27 doorbell and the `rp1:irq` UIO interrupt. The firmware starts

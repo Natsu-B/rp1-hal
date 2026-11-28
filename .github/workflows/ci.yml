@@ -64,7 +64,7 @@ jobs:
           - { package: dual-core, name: ping-control, features: --features ping-control }
           - { package: dual-core, name: ping-control-local, features: --features ping-control-local }
           - { package: dual-core, name: ping-wait-api, features: --features ping-wait-api }
-          - { package: dual-core, name: ping-test, features: --features ping-test }
+          - { package: dual-core, name: legacy, features: --features legacy,ping-test }
           - { package: dual-core, name: ping-poll, features: --features ping-poll }
           - { package: peripherals }
           - { package: edge-observer }
@@ -110,8 +110,11 @@ jobs:
         run: cargo rp1 build --locked -p ${{ matrix.package }} --target thumbv7m-none-eabi --release ${{ matrix.features }}
       - name: cargo rp1 check
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.package }} ${{ matrix.package == 'dual-core' && matrix.name != 'ping-poll' && '--require-link-irq' || '' }}
+      - name: Require IRQ-default firmware NOTE
+        if: matrix.package == 'dual-core' && !matrix.name
+        run: cargo rp1 check target/thumbv7m-none-eabi/release/dual-core --require-link-wake
       - name: Check v3 startup fill placement
-        if: matrix.package == 'dual-core' && matrix.name == 'link-wake'
+        if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'link-wake')
         run: |
           arm-none-eabi-objdump -t -C target/thumbv7m-none-eabi/release/dual-core |
             awk '$3 == "F" && $4 == ".isram" && $6 == "rp1_link::generated::zero_words" { print; found = 1 }
@@ -128,8 +131,8 @@ jobs:
         if: matrix.package == 'pwm-loopback' && matrix.name == 'motor-api'
         run: python3 lab/check-pwm-native.py target/thumbv7m-none-eabi/release/pwm-loopback
       - name: Parse the v3 firmware with the loader
-        if: matrix.package == 'link-wake-fixture'
-        run: RP1BOOT_TEST_ELF="$PWD/target/thumbv7m-none-eabi/release/link-wake-fixture" cargo test --locked -p rp1boot real_firmware_image
+        if: matrix.package == 'link-wake-fixture' || (matrix.package == 'dual-core' && !matrix.name)
+        run: RP1BOOT_TEST_ELF="$PWD/target/thumbv7m-none-eabi/release/${{ matrix.package }}" cargo test --locked -p rp1boot real_firmware_image
 
   linux-clients:
     runs-on: ubuntu-latest

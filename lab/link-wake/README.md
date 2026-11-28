@@ -1,6 +1,6 @@
 # Link-wake delivery fixture
 
-**STATIC · 2026-11-27.** This image uses experimental NOTE v3 and the single
+**STATIC · 2026-11-27.** This image uses NOTE v3 with the delivery fixture and the single
 vector owner on proc1. Its build script selects the internal profile for
 testing terminal delivery and raw vector pulses. The build and ELF checks run in CI.
 
@@ -33,7 +33,7 @@ Start from a cold boot with old writers and posted accesses drained.
 
 A legacy executable needs the matching schema-2 boot set. With the
 `linux-ping` lab build, run
-`lab/ping/legacy-launch.sh ./linux-ping irq ./old-client`. The launcher
+`lab/ping/legacy-launch.sh ./linux-ping --legacy irq ./old-client`. The launcher
 waits for Ready, releases its mappings and then executes the client.
 
 ## Startup storage

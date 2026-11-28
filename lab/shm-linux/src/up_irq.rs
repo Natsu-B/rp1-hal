@@ -40,7 +40,7 @@ fn take(rx: &mut RingRx<Message>, checker: &mut Checker) -> Result<usize> {
 /// `host0-irq`.
 pub fn host0(args: impl Iterator<Item = String>) -> Result<()> {
     let (_, count) = parse_args(args, &[], 100_000)?;
-    let fw = Firmware::open()?;
+    let fw = Firmware::open_legacy()?;
     fw.wait_ready(READY)?;
     let mut events = fw.ring_rx::<Message>("events0")?;
     let mut ctrl = fw.block::<Control>("control0")?;
@@ -118,7 +118,7 @@ fn start_both(
 /// `mix-irq`.
 pub fn mix(args: impl Iterator<Item = String>) -> Result<()> {
     let (_, count) = parse_args(args, &[], 100_000)?;
-    let fw = Firmware::open()?;
+    let fw = Firmware::open_legacy()?;
     fw.wait_ready(READY)?;
     let mut events = fw.ring_rx::<Message>("events0")?;
     let mut ticks = fw.ring_rx::<Message>("tick0")?;
@@ -173,7 +173,7 @@ pub fn mix(args: impl Iterator<Item = String>) -> Result<()> {
 /// `irq-pair`: starts one `pair-member` process per ring, then the runs.
 pub fn pair(args: impl Iterator<Item = String>) -> Result<()> {
     let (_, count) = parse_args(args, &[], 100_000)?;
-    let fw = Firmware::open()?;
+    let fw = Firmware::open_legacy()?;
     fw.wait_ready(READY)?;
     let mut ctrl = fw.block::<Control>("control0")?;
     let mut ids = Ids::new();
@@ -244,7 +244,7 @@ pub fn pair_member(mut args: impl Iterator<Item = String>) -> Result<()> {
     let ring = args.next().ok_or("ring name")?;
     let generation: u32 = args.next().ok_or("generation")?.parse()?;
     let count: u32 = args.next().ok_or("count")?.parse()?;
-    let fw = Firmware::open()?;
+    let fw = Firmware::open_legacy()?;
     fw.wait_ready(READY)?;
     let mut rx = fw.ring_rx::<Message>(&ring)?;
     drop(fw);

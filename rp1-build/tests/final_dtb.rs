@@ -225,7 +225,7 @@ fn empty_ownership_replaces_base_reservations_but_check_still_rejects_shrinking_
         "#gpio-cells = <2>;",
         "#gpio-cells = <2>; gpio-reserved-ranges = <5 2>;",
     );
-    let d = Declaration::default();
+    let d = toml::from_str::<Declaration>("schema=2").unwrap();
     let (after, note) = apply_declaration(&d, &base);
     assert!(rp1_dt::check::reserved_gpios(&after).unwrap().is_empty());
     assert_eq!(
@@ -687,7 +687,7 @@ fn dma_subset_claims_the_linux_provider_and_requires_consumer_opt_in() {
 #[test]
 fn v3_overlay_requires_matching_abi_and_irq_route() {
     let d: Declaration =
-        toml::from_str("schema=2\nlink_wake='experimental'\nstartup_doorbell=26\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nhost_irq=true\ndoorbell=27")
+        toml::from_str("schema=3\nstartup_doorbell=26\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nhost_irq=true\ndoorbell=27")
             .unwrap();
     let (fdt, note) = apply_declaration(&d, BASE);
     assert_eq!(rp1_dt_check(&fdt, &note), Vec::<String>::new());

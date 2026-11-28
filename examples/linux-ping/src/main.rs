@@ -18,18 +18,27 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|arg| arg == "--test") {
         return ping_test::run(&args[1..]);
     }
+    let (legacy, args) = match args.as_slice() {
+        [flag, rest @ ..] if flag == "--legacy" => (true, rest),
+        args => (false, args),
+    };
+    let open = if legacy {
+        Firmware::open_legacy
+    } else {
+        Firmware::open
+    };
     if args == ["--channel"] {
-        return channel_echo();
+        return channel_echo(open()?);
     }
-    let rounds = match args.as_slice() {
+    let rounds = match args {
         [] => 1000,
         [rounds] => rounds.parse()?,
-        _ => return Err("usage: linux-ping [rounds | --channel]".into()),
+        _ => return Err("usage: linux-ping [--legacy] [rounds | --channel]".into()),
     };
     if rounds == 0 {
         return Err("rounds must be positive".into());
     }
-    let fw = Firmware::open()?;
+    let fw = open()?;
     fw.wait_ready(Duration::from_secs(10))?;
     let mut client = fw.client("ping")?;
     rtt(&mut client, rounds, "")?;
@@ -37,8 +46,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn channel_echo() -> Result<()> {
-    let fw = Firmware::open()?;
+fn channel_echo(fw: Firmware) -> Result<()> {
     fw.wait_ready(Duration::from_secs(10))?;
     let mut channel = fw.channel::<u32, u32>("channel")?;
 

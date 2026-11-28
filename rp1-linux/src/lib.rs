@@ -288,9 +288,19 @@ impl Firmware {
     /// enable shared memory and does not wait: [`Firmware::status`] works right away,
     /// endpoints after [`Firmware::wait_ready`].
     pub fn open() -> Result<Self> {
+        Self::open_version(proto::note::LINK_WAKE_VERSION)
+    }
+
+    /// Open a legacy NOTE v2 / SHM v1 installation with bounded periodic rechecks.
+    /// Use only with a matching legacy firmware, loader and DT.
+    pub fn open_legacy() -> Result<Self> {
+        Self::open_version(proto::note::VERSION_V2)
+    }
+
+    fn open_version(version: u16) -> Result<Self> {
         let note = fs::read(NOTE)?;
-        let parsed = Note::parse(&note)?;
-        let strict = (parsed.version() == proto::note::LINK_WAKE_VERSION)
+        let parsed = Self::parse_version(&note, version)?;
+        let strict = (version == proto::note::LINK_WAKE_VERSION)
             .then(|| {
                 parsed
                     .get(proto::note::LINK_WAKE)
@@ -321,6 +331,14 @@ impl Firmware {
             strict,
         })
     }
+    fn parse_version(note: &[u8], version: u16) -> Result<Note<'_>> {
+        let parsed = Note::parse(note)?;
+        if parsed.version() != version {
+            return Err(Error::Unsupported);
+        }
+        Ok(parsed)
+    }
+
     /// Ask RP1 to enable shared memory, wait up to `timeout` until it is ready, and return
     /// its generation (`Err(Timeout)` if it is not ready by then). Cheap once ready: later
     /// calls check the existing session. A v3 restart requires a new `Firmware`
@@ -813,13 +831,17 @@ impl<T: Message> RingRx<T> {
             }
         }
     }
-    /// [`RingRx::try_recv_into`] that keeps the messages read before an error.
+    /// [`RingRx::try_recv_into`] that keeps the messages read before a ring error.
+    /// If the v3 session expires during the read, the batch is invalid.
     pub fn try_recv_into_report(&mut self, out: &mut [T]) -> (usize, Option<Error>) {
         if let Err(e) = self.session.check() {
             return (0, Some(e));
         }
         let (n, error) = self.inner.pop_into_report(out);
-        let live = self.session.check();
+        let live = match self.session.check() {
+            Err(error) if self.session.strict.is_some() => return (0, Some(error)),
+            live => live,
+        };
         let wake = if n != 0 && live.is_ok() {
             self.notify_space()
         } else {
@@ -1042,6 +1064,9 @@ impl<T: Message> RingTx<T> {
             } else if self.inner.reader_asleep() {
                 doorbell.ring();
             }
+        } else if self.session.strict.is_some() {
+            // A polling writer has no notification readback to drain its BAR2 stores.
+            self.session.check_link_generation()?;
         }
         Ok(())
     }
@@ -1398,6 +1423,54 @@ mod tests {
         Note::parse(&bytes).expect("fixture note");
         bytes
     }
+    #[test]
+    fn legacy_note_requires_explicit_open_and_rejects_mixed_versions() {
+        use proto::note::{self, Link, LinkCore, LinkWake};
+        let legacy = self::note([None; 2], &[]);
+        let mut current = legacy.clone();
+        let link = Note::parse(&legacy).unwrap().get(note::LINK).unwrap().value;
+        let offset = link.as_ptr() as usize - legacy.as_ptr() as usize;
+        let route = Link {
+            cores: [
+                LinkCore {
+                    host_irq_vector: Some(proto::irq::VECTOR as u8),
+                    ..LinkCore::default()
+                },
+                LinkCore::default(),
+            ],
+        };
+        current[offset..offset + link.len()].copy_from_slice(&route.encode());
+        current.extend_from_slice(&[note::LINK_WAKE as u8, 0, 1, 0, 16, 0, 0, 0]);
+        current.extend_from_slice(
+            &LinkWake {
+                owner: 0,
+                startup_doorbell: None,
+                required_caps: proto::wake::LATCHED_WAKE,
+                offered_caps: proto::wake::LATCHED_WAKE,
+            }
+            .encode(),
+        );
+        let len = current.len() as u32;
+        let crc = note::crc32(&current[32..]);
+        current[8..10].copy_from_slice(&note::LINK_WAKE_VERSION.to_le_bytes());
+        current[12..16].copy_from_slice(&len.to_le_bytes());
+        current[20..24].copy_from_slice(&crc.to_le_bytes());
+
+        for (bytes, version) in [
+            (&legacy, note::VERSION_V2),
+            (&current, note::LINK_WAKE_VERSION),
+        ] {
+            for selection in [note::VERSION_V2, note::LINK_WAKE_VERSION] {
+                let result = Firmware::parse_version(bytes, selection);
+                if selection == version {
+                    assert_eq!(result.unwrap().version(), version);
+                } else {
+                    assert!(matches!(result, Err(Error::Unsupported)));
+                }
+            }
+        }
+    }
+
     /// A [`Firmware`] over `note` and an anonymous link page, with this session.
     pub(crate) fn firmware(note: Vec<u8>, session: Option<Rc<Session>>) -> Firmware {
         let link = anon(LINK_PAGE);

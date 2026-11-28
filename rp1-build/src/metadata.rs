@@ -47,14 +47,16 @@ impl Default for InputDeclaration {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LinkWakeProfile {
-    Experimental,
+    #[serde(alias = "experimental")]
+    Irq,
+    Legacy,
     #[cfg(feature = "internal-delivery-fixture")]
     #[doc(hidden)]
     #[serde(skip_deserializing)]
     DeliveryFixture,
 }
 
-/// Normalized schema 2 declaration.
+/// Normalized firmware declaration.
 #[derive(Clone, Debug, Serialize)]
 pub struct Declaration {
     pub schema: u32,
@@ -78,8 +80,8 @@ pub struct Declaration {
 impl Default for Declaration {
     fn default() -> Self {
         Self {
-            schema: 2,
-            link_wake: None,
+            schema: 3,
+            link_wake: Some(LinkWakeProfile::Irq),
             startup_doorbell: None,
             board: "rpi-cm5".into(),
             clock: Clock::default(),
@@ -112,12 +114,15 @@ impl Declaration {
     }
 
     fn from_input(input: InputDeclaration) -> Result<Self> {
-        if input.schema != Some(2) {
-            return Err("E0: manifest requires schema = 2".into());
-        }
+        use LinkWakeProfile::{Irq, Legacy};
+        let (schema, link_wake) = match (input.schema, input.link_wake) {
+            (None | Some(2), Some(Legacy)) | (Some(2), None) => (2, None),
+            (None | Some(3), None | Some(Irq)) => (3, Some(Irq)),
+            _ => return Err("E0: expected schema 3 with IRQ or schema 2 with legacy".into()),
+        };
         Ok(Self {
-            schema: 2,
-            link_wake: input.link_wake,
+            schema,
+            link_wake,
             startup_doorbell: input.startup_doorbell,
             board: input.board,
             clock: input.clock,
@@ -154,7 +159,7 @@ impl Declaration {
     }
 
     pub(crate) fn credit_wake(&self) -> bool {
-        matches!(self.link_wake, Some(LinkWakeProfile::Experimental))
+        matches!(self.link_wake, Some(LinkWakeProfile::Irq))
     }
 
     /// Warnings emitted by build.rs; also available to manifest inspection tools.
@@ -515,7 +520,10 @@ impl Declaration {
         if core == 0 { PLATFORM_STACK_MARGIN } else { 0 }
     }
     pub fn validate(&self) -> Result<()> {
-        if self.schema != 2 || self.board != "rpi-cm5" {
+        if self.board != "rpi-cm5"
+            || !matches!((self.schema, self.link_wake), (2, None) | (3, Some(_)))
+            || matches!(self.link_wake, Some(LinkWakeProfile::Legacy))
+        {
             return Err("unsupported schema or board".into());
         }
         if self.link_page != "16KiB" {
@@ -549,10 +557,10 @@ impl Declaration {
         self.stack_size(1)?;
         self.validate_ownership()?;
         if self.link_wake.is_some() && !(self.proc0.host_irq || self.proc1.host_irq) {
-            return Err("experimental link_wake requires one host_irq owner".into());
+            return Err("schema 3 requires one host_irq owner".into());
         }
         if self.startup_doorbell.is_some() {
-            if !matches!(self.link_wake, Some(LinkWakeProfile::Experimental))
+            if !matches!(self.link_wake, Some(LinkWakeProfile::Irq))
                 || self.proc0.wait_timer.is_none()
             {
                 return Err("startup_doorbell requires link_wake and proc0.wait_timer".into());
@@ -565,8 +573,8 @@ impl Declaration {
                     return Err("startup_doorbell needs the generated IO_BANK0 dispatcher".into());
                 }
             }
-        } else if matches!(self.link_wake, Some(LinkWakeProfile::Experimental)) {
-            return Err("experimental link_wake requires startup_doorbell".into());
+        } else if matches!(self.link_wake, Some(LinkWakeProfile::Irq)) {
+            return Err("schema 3 requires startup_doorbell".into());
         }
         let mut names = BTreeSet::new();
         let mut region_count = 0;

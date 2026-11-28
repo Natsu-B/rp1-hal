@@ -49,7 +49,14 @@ adc = {}
     assert!(a.dts.contains("rp1,on-conflict = \"disable\";"));
     assert!(a.dts.contains("rp1,gpiomem = \"disable\";"));
     assert!(!a.dts.contains("gpiomem@"));
-    let empty = generate("test", "0.1.0", &Declaration::default(), [0; 32], [0; 20]).unwrap();
+    let empty = generate(
+        "test",
+        "0.1.0",
+        &toml::from_str::<Declaration>("schema=2").unwrap(),
+        [0; 32],
+        [0; 20],
+    )
+    .unwrap();
     assert!(empty.dts.contains("gpio-reserved-ranges = <>;"));
 }
 
@@ -572,6 +579,11 @@ fn in_tree_declarations_have_stable_notes() {
         (
             "examples/dual-core/Cargo.toml",
             &[][..],
+            "d797ed89f644ec7b54f894d0102d4518408938325e9bb75c9ccbd45d2a96a644",
+        ),
+        (
+            "lab/ping/dual-core-legacy.toml",
+            &[],
             "e7c15826bc0cd04cd1926b154d13109f3965c2c3997371055cfd2ad4a9dd6ed9",
         ),
         (
@@ -1069,7 +1081,7 @@ fn dma_resource_is_a_controller_token_with_block_id_65() {
 
 #[test]
 fn pio_claim_round_trip_and_absent_codegen() {
-    let absent = Declaration::default();
+    let absent = toml::from_str::<Declaration>("schema=2").unwrap();
     let old = generate("test", "0.1.0", &absent, [0; 32], [0; 20]).unwrap();
     let declared: Declaration =
         toml::from_str("schema=2\n[proc1]\npio={sms=[3,0],pins=[12,13,22,23]}").unwrap();

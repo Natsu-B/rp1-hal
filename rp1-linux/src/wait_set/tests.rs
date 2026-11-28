@@ -491,8 +491,15 @@ fn writable_credit_wait_distinguishes_delivery_from_deadline_and_reopens() {
     assert_eq!(canceled & 1, 0);
     assert_eq!(data.read(offset + CREDIT_ACK), 0);
     assert_eq!(tx.wait_stats().sleeps, 1);
+
+    // An exiting process can leave an odd arm on a still-full ring.
+    tx.credit.as_mut().unwrap().arm().unwrap();
+    let inherited = data.read(offset + CREDIT_WAIT);
+    assert_eq!(inherited & 1, 1);
     drop(tx);
     let mut tx = make_tx();
+    assert_eq!(tx.free(), 0);
+    assert_eq!(data.read(offset + CREDIT_WAIT), inherited);
 
     let credit_release =
         |mut reader: shm::RingRx<u32>, mut publisher, value, mut signal: UnixStream, deliver| {
@@ -500,7 +507,7 @@ fn writable_credit_wait_distinguishes_delivery_from_deadline_and_reopens() {
             let ctrl = ctrl.clone();
             Box::new(move || {
                 let arm = data.read(offset + CREDIT_WAIT);
-                assert_ne!(arm, canceled - 1);
+                assert!(arm > inherited);
                 assert_eq!(arm & 1, 1);
                 assert_eq!(reader.pop().unwrap(), Some(value));
                 assert!(reader.publish_credit(&mut publisher).unwrap());
@@ -548,4 +555,186 @@ fn writable_credit_wait_distinguishes_delivery_from_deadline_and_reopens() {
     let mut remaining = [0; 4];
     assert_eq!(reader.pop_into(&mut remaining).unwrap(), 3);
     assert_eq!(&remaining[..3], &[6, 7, 8]);
+}
+
+#[test]
+fn supervisor_invalidates_an_armed_session_without_acknowledging_work() {
+    let Rig {
+        session,
+        mut rx,
+        tx: [mut tx, _],
+        peer: _peer,
+    } = Rig::new();
+    let mut endpoints: [&mut dyn Waitable; 1] = [&mut rx[0]];
+    let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+    assert_eq!(
+        wait.prepare(Instant::now() + Duration::from_secs(1))
+            .unwrap(),
+        WaitState::Armed
+    );
+    let arm = session.link.read(mailbox::WAIT);
+    assert_eq!(arm & 1, 1);
+    tx.push(&42).unwrap();
+    assert!(matches!(
+        wait.dispatch_supervisor(),
+        Err(Error::PeerDown(PeerDown::Supervisor))
+    ));
+    assert_eq!(session.link.read(mailbox::WAIT), arm);
+    assert_eq!(session.link.read(mailbox::ACK), 0);
+    drop(wait);
+    assert!(matches!(
+        rx[0].try_recv(),
+        Err(Error::PeerDown(PeerDown::Supervisor))
+    ));
+}
+
+#[test]
+fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
+    use crate::{SessionHeader, strict};
+    use rp1_proto::note::{ShmKind, ShmRegion};
+    use shm::wake::{CREDIT_ACK, CREDIT_SEQ, CREDIT_WAIT, Words};
+    use wake::BootEpoch;
+
+    let Rig {
+        session: old, peer, ..
+    } = Rig::new();
+    let region = ShmRegion {
+        kind: ShmKind::RingToRp1,
+        core: 2,
+        notify_irq: true,
+        overwrite: false,
+        ddr_offset: 128,
+        ddr_len: 128,
+        sram_offset: 0x300,
+        sram_len: 192,
+        elem_size: 4,
+        depth: 4,
+        type_id: <u32 as Message>::TYPE_ID,
+        name: "credit",
+        type_name: "u32",
+    };
+    let link = &old.link;
+    let header = &old._map;
+    let offset = usize::from(region.sram_offset);
+    let words = unsafe {
+        Words::credit(
+            link.ptr().add(offset),
+            header.ptr().add(region.ddr_offset as usize),
+        )
+    };
+    let make_tx = |session: Rc<Session>| crate::RingTx {
+        inner: unsafe {
+            shm::RingTx::attach(
+                link.ptr().add(offset),
+                192,
+                header.ptr().add(region.ddr_offset as usize),
+                128,
+                4,
+                shm::Overflow::Reject,
+            )
+        }
+        .unwrap(),
+        doorbell: None,
+        publisher: None,
+        credit: Some(strict::ring_waiter(&session, words).unwrap()),
+        poll: false,
+        core: 1,
+        stats: Default::default(),
+        _map: header.clone(),
+        session,
+    };
+
+    let mut previous_tx = make_tx(old.clone());
+    assert_eq!(previous_tx.send_slice(&[1, 2, 3, 4]).unwrap(), 4);
+    let previous = previous_tx.credit.as_mut().unwrap();
+    previous.arm().unwrap();
+    let mut publisher = strict::ring_publisher(&old, words).unwrap();
+    assert!(publisher.publish(|| {}).unwrap());
+    assert!(previous.acknowledge().unwrap());
+    assert_eq!(previous_tx.free(), 0);
+
+    let next = BootEpoch::new(4).unwrap();
+    link.write(mailbox::BOOT_EPOCH, next.word());
+    link.write(rp1_proto::status::EPOCH, next.word());
+    let init = unsafe { shm::HeaderInit::begin_v2(header.ptr(), next) }.unwrap();
+    // Startup clears indices and slots before the header commits the next scope.
+    link.write(offset, 0);
+    let scope =
+        unsafe { init.publish_v2(link.ptr(), &[region], &[0; 32], 0, LATCHED_WAKE) }.unwrap();
+    assert_eq!(scope.generation(), 2);
+    let seq = region.ddr_offset as usize + CREDIT_SEQ;
+    assert_eq!(
+        (
+            link.read(offset + CREDIT_WAIT),
+            header.read(seq),
+            link.read(offset + CREDIT_ACK)
+        ),
+        (0, 0, 0)
+    );
+    let new = Rc::new(Session {
+        header: SessionHeader::V3(
+            unsafe { shm::Header::open_v2(header.ptr(), &[0; 32], scope, LATCHED_WAKE) }.unwrap(),
+        ),
+        strict: Some(
+            strict::StrictSession::new(
+                old.strict.as_ref().unwrap().listener.clone(),
+                link,
+                scope,
+                LATCHED_WAKE,
+            )
+            .unwrap(),
+        ),
+        _map: header.clone(),
+        link: link.clone(),
+    });
+    let mut tx = make_tx(new.clone());
+    assert_eq!(tx.send_slice(&[5, 6, 7, 8]).unwrap(), 4);
+    let ticket = tx.credit.as_mut().unwrap();
+    ticket.arm().unwrap();
+    let arm = link.read(offset + CREDIT_WAIT);
+    assert_eq!(arm, 1);
+    let mut reader = unsafe {
+        shm::RingRx::<u32>::attach_ticketed(
+            link.ptr().add(offset),
+            192,
+            header.ptr().add(region.ddr_offset as usize),
+            128,
+            4,
+            shm::Overflow::Reject,
+        )
+    }
+    .unwrap();
+    assert_eq!(reader.pop().unwrap(), Some(5));
+    let mut current = strict::ring_publisher(&new, words).unwrap();
+    assert!(reader.publish_credit(&mut current).unwrap());
+    let previous = previous_tx.credit.as_mut().unwrap();
+    assert!(matches!(
+        previous.acknowledge(),
+        Err(wake::SessionError::Restarted)
+    ));
+    assert!(matches!(
+        previous.cancel(),
+        Err(wake::SessionError::Restarted)
+    ));
+    assert!(matches!(
+        publisher.publish(|| panic!("stale commit")),
+        Err(wake::SessionError::Restarted)
+    ));
+    assert!(matches!(
+        previous_tx.send(&99),
+        Err(Error::PeerDown(PeerDown::Restarted))
+    ));
+    assert_eq!(
+        (
+            link.read(offset + CREDIT_WAIT),
+            header.read(seq),
+            link.read(offset + CREDIT_ACK)
+        ),
+        (arm, arm, 0)
+    );
+    assert!(ticket.acknowledge().unwrap());
+    let mut left = [0; 4];
+    assert_eq!(reader.pop_into(&mut left).unwrap(), 3);
+    assert_eq!(&left[..3], &[6, 7, 8]);
+    drop(peer);
 }

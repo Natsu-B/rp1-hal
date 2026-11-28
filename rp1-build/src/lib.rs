@@ -140,6 +140,7 @@ pub fn configure_with_manifest(path: &Path, types: &[(&str, metadata::TypeInfo)]
 #[doc(hidden)]
 pub fn __configure_delivery_fixture(types: &[(&str, metadata::TypeInfo)]) -> Result<()> {
     configure_manifest(Path::new("Cargo.toml"), types, |declaration| {
+        declaration.schema = 3;
         declaration.link_wake = Some(metadata::LinkWakeProfile::DeliveryFixture);
     })
 }
@@ -344,7 +345,7 @@ fn resources(
     let wake = d.wake_config(shm);
     let experimental_wake = wake.is_some();
     if experimental_wake {
-        s.push_str("const _: () = ::rp1_rt::status::__REQUIRES_EXPERIMENTAL_LINK_WAKE;\n");
+        s.push_str("const _: () = ::rp1_rt::status::__REQUIRES_LINK_WAKE;\n");
     }
     if experimental_wake || !shm.regions.is_empty() {
         s.push_str("pub mod link {\n");

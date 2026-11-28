@@ -9,7 +9,7 @@ use rp1_proto::{
     wake::{CREDIT_WAKE, IRQ_STARTUP_CAPS, LATCHED_WAKE, STARTUP_WAKE, mailbox},
 };
 
-const STARTUP: &str = "link_wake='experimental'\nstartup_doorbell=26\n[proc0]\nwait_timer='ALARM1'";
+const STARTUP: &str = "startup_doorbell=26\n[proc0]\nwait_timer='ALARM1'";
 
 const DECLARATION: &str = r#"
 [proc1]
@@ -23,12 +23,14 @@ core = "proc1"
 direction = "rp1-to-linux"
 message = "u32"
 depth = 4
-notify = "irq"
 "#;
 
 fn artifacts(profile: &str) -> rp1_build::Artifacts {
-    let mut d: Declaration =
-        toml::from_str(&format!("schema=2\n{profile}\n{DECLARATION}")).unwrap();
+    artifacts_with(profile, DECLARATION)
+}
+
+fn artifacts_with(profile: &str, declaration: &str) -> rp1_build::Artifacts {
+    let mut d: Declaration = toml::from_str(&format!("{profile}\n{declaration}")).unwrap();
     d.types.insert("u32".into(), TypeInfo::of::<u32>());
     generate("wake", "0.1.0", &d, d.declaration_hash().unwrap(), [0; 20]).unwrap()
 }
@@ -36,7 +38,7 @@ fn artifacts(profile: &str) -> rp1_build::Artifacts {
 #[test]
 fn schemas_keep_v2_and_v3_note_layouts_distinct() {
     for (profile, version, ty, start) in [
-        ("", 2u16, note::ELF_TYPE, 0xc0),
+        ("link_wake='legacy'", 2u16, note::ELF_TYPE, 0xc0),
         (STARTUP, 3, note::ELF_TYPE_V3, 0x100),
     ] {
         let a = artifacts(profile);
@@ -47,6 +49,7 @@ fn schemas_keep_v2_and_v3_note_layouts_distinct() {
         assert!(a.dts.contains(&format!("rp1,abi = <{version}>;")));
         let region = ShmRegion::parse(parsed.get(note::SHM_REGION).unwrap().value).unwrap();
         assert_eq!(region.sram_offset, start);
+        assert_eq!(region.notify_irq, version == 3);
         assert_eq!(region.sram_len, 128);
         assert_eq!(region.ddr_offset, 65536);
         let wake = parsed.get(note::LINK_WAKE);
@@ -70,6 +73,17 @@ fn schemas_keep_v2_and_v3_note_layouts_distinct() {
         mixed[8] = if version == 3 { 2 } else { 3 };
         assert_eq!(note::descriptor(&mixed).err(), Some(Error::Invalid));
     }
+}
+
+#[test]
+fn explicit_poll_keeps_v3_startup_without_credit() {
+    let a = artifacts_with(STARTUP, &format!("{DECLARATION}notify = 'poll'\n"));
+    let parsed = Note::parse(&a.note).unwrap();
+    assert_eq!(parsed.version(), note::LINK_WAKE_VERSION);
+    let region = ShmRegion::parse(parsed.get(note::SHM_REGION).unwrap().value).unwrap();
+    assert!(!region.notify_irq);
+    let config = note::LinkWake::parse(parsed.get(note::LINK_WAKE).unwrap().value).unwrap();
+    assert_eq!(config.required_caps, LATCHED_WAKE | STARTUP_WAKE);
 }
 
 fn reseal(bytes: &mut [u8]) {
@@ -146,7 +160,14 @@ fn malformed_v3_record_and_stale_layout_are_rejected() {
 
 #[test]
 fn legacy_empty_shm_area_must_still_cover_status() {
-    let a = generate("legacy", "0.1.0", &Declaration::default(), [0; 32], [0; 20]).unwrap();
+    let a = generate(
+        "legacy",
+        "0.1.0",
+        &toml::from_str::<Declaration>("schema=2").unwrap(),
+        [0; 32],
+        [0; 20],
+    )
+    .unwrap();
     let note = Note::parse(&a.note).unwrap();
     assert_eq!(note.version(), note::VERSION_V2);
     assert!(note.get(note::SHM_REGION).is_none());
@@ -162,7 +183,7 @@ fn legacy_empty_shm_area_must_still_cover_status() {
 }
 
 #[test]
-fn experimental_route_respects_the_existing_ownership_checks() {
+fn default_route_respects_the_existing_ownership_checks() {
     for (cores, valid) in [
         ("[proc0]\nwait_timer='ALARM1'\n[proc1]\ndoorbell=27", false),
         (
@@ -190,10 +211,8 @@ fn experimental_route_respects_the_existing_ownership_checks() {
             false,
         ),
     ] {
-        let d: Declaration = toml::from_str(&format!(
-            "schema=2\nlink_wake='experimental'\nstartup_doorbell=26\n{cores}"
-        ))
-        .unwrap();
+        let d: Declaration =
+            toml::from_str(&format!("schema=3\nstartup_doorbell=26\n{cores}")).unwrap();
         assert_eq!(d.validate().is_ok(), valid, "{cores}");
     }
 }
@@ -201,7 +220,7 @@ fn experimental_route_respects_the_existing_ownership_checks() {
 #[test]
 fn startup_and_data_doorbells_reserve_their_pins() {
     let mut declaration: Declaration =
-        toml::from_str(&format!("schema=2\n{STARTUP}\n{DECLARATION}")).unwrap();
+        toml::from_str(&format!("{STARTUP}\n{DECLARATION}")).unwrap();
     declaration.validate().unwrap();
     for (pin, owner) in [(26, "proc0.startup_doorbell"), (27, "proc1.doorbell")] {
         declaration.proc0.gpio = vec![pin];
@@ -216,17 +235,15 @@ fn startup_and_data_doorbells_reserve_their_pins() {
 fn only_the_validated_startup_profile_is_available_in_manifests() {
     let fixture = format!("schema=2\nlink_wake='delivery-fixture'\n{DECLARATION}");
     assert!(toml::from_str::<Declaration>(&fixture).is_err());
-    let without_startup = format!("schema=2\nlink_wake='experimental'\n{DECLARATION}");
+    let without_startup = format!("schema=3\n{DECLARATION}");
     let declaration: Declaration = toml::from_str(&without_startup).unwrap();
     assert!(declaration.validate().is_err());
 }
 
 #[test]
 fn overwrite_irq_ring_needs_no_credit_route() {
-    let mut d: Declaration = toml::from_str(&format!(
-        "schema=2\n{STARTUP}\n{DECLARATION}overflow='overwrite'\n"
-    ))
-    .unwrap();
+    let mut d: Declaration =
+        toml::from_str(&format!("{STARTUP}\n{DECLARATION}overflow='overwrite'\n")).unwrap();
     // Only a reader, never a writer waiting for space, needs to be woken.
     d.proc1.doorbell = None;
     d.types.insert("u32".into(), TypeInfo::of::<u32>());
@@ -241,7 +258,7 @@ fn reserved_rpc_pairs_need_no_credit_capability() {
     let rpc = DECLARATION
         .replace("kind = \"ring\"", "kind = \"rpc\"")
         .replace("direction = \"rp1-to-linux\"", "reply = \"u32\"");
-    let mut d: Declaration = toml::from_str(&format!("schema=2\n{STARTUP}\n{rpc}")).unwrap();
+    let mut d: Declaration = toml::from_str(&format!("{STARTUP}\n{rpc}")).unwrap();
     d.types.insert("u32".into(), TypeInfo::of::<u32>());
     let a = generate("wake", "0.1.0", &d, d.declaration_hash().unwrap(), [0; 20]).unwrap();
     let note = Note::parse(&a.note).unwrap();

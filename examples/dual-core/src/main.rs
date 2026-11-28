@@ -4,7 +4,10 @@ use rp1_hal::{
     fugit::{ExtU32, RateExtU32},
     log,
 };
-#[cfg(not(feature = "link-wake"))]
+#[cfg(all(
+    not(feature = "ping-poll"),
+    any(feature = "legacy", not(feature = "ping-test"))
+))]
 use rp1_link::Progress;
 use rp1_rt::{Proc0, Proc1, entry, isram, shared, sync::Spsc};
 rp1_rt::bind!();
@@ -44,7 +47,7 @@ mod heartbeat;
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
-    #[cfg(not(feature = "link-wake"))]
+    #[cfg(any(feature = "legacy", feature = "ping-poll"))]
     let mut p = p;
     // Clocks (200 MHz clk_sys), Linux's blocks, the log, the PCIe endpoint (waits for Linux's
     // probe, about 3 s after RP1 starts) and the SCMI clock server.
@@ -55,7 +58,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
             panic!("platform init failed");
         }
     };
-    #[cfg(feature = "link-wake")]
+    #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
     let startup_end = rp1_hal::timer::Deadline::after(10.secs()).unwrap();
     log!("PLAT_INIT ok=1 {}\n", sys.report).unwrap();
     let private = PRIVATE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -71,9 +74,9 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         )
         .unwrap();
     let frequency = bus.frequency().raw();
-    #[cfg(not(feature = "link-wake"))]
+    #[cfg(any(feature = "legacy", feature = "ping-poll"))]
     let spi = bus.blocking(&mut p.wait_timer);
-    #[cfg(feature = "link-wake")]
+    #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
     let spi = bus.polling();
     let mut device = rp1_hal::spi::Device::new(spi, p.pins.gpio8);
     let mut id = [0u8; 2];
@@ -89,13 +92,24 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     )))]
     let mut heartbeat = heartbeat::Heartbeat::start(p.TIMER_ALARM0, p.irq.TIMER_0);
     p.proc1.launch(&mut core).unwrap();
-    #[cfg(feature = "link-wake")]
+    #[cfg(all(
+        feature = "ping-test",
+        not(any(feature = "legacy", feature = "ping-poll"))
+    ))]
     {
         ping_test::enable_startup(&mut sys.pcie, p.irq.IO_BANK0, p.wait_timer, startup_end);
         #[cfg(feature = "ping-control")]
         ping_test::control::start(p.TIMER_ALARM0, &mut { p.irq.TIMER_0 });
     }
-    #[cfg(not(feature = "link-wake"))]
+    #[cfg(not(any(feature = "ping-test", feature = "legacy", feature = "ping-poll")))]
+    {
+        let mut irq = p.irq.IO_BANK0;
+        let mut timer = p.wait_timer;
+        let mut wait = timer.thread_context().unwrap();
+        rp1::link::enable(&mut sys.pcie, &mut irq, &mut wait, startup_end)
+            .expect("SHM enable failed");
+    }
+    #[cfg(any(feature = "legacy", feature = "ping-poll"))]
     rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1)
         .expect("SHM enable failed");
 
@@ -103,7 +117,10 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     #[cfg(feature = "ping-poll")]
     let mut channel = Some(p.link.open().expect("channel open failed").channel);
     loop {
-        #[cfg(feature = "link-wake")]
+        #[cfg(all(
+            feature = "ping-test",
+            not(any(feature = "legacy", feature = "ping-poll"))
+        ))]
         ping_test::service_proc0();
         #[cfg(feature = "ping-poll")]
         if let Some(endpoint) = channel.as_mut()
@@ -128,7 +145,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
 
 #[entry(proc1)]
 fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
-    #[cfg(feature = "link-wake")]
+    #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
     let startup_end = rp1_hal::timer::Deadline::after(10.secs()).unwrap();
     let private = PRIVATE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let bss = bss_check(0xb55_1000 | private);
@@ -146,7 +163,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
     let _i2c = p.i2c1.init(&clocks, rp1_hal::i2c::Speed::Standard).unwrap();
     let mut tx = VALUES.producer(&mut core);
     tx.push(increment(core::hint::black_box(41))).unwrap();
-    #[cfg(not(any(feature = "ping-poll", feature = "link-wake")))]
+    #[cfg(all(feature = "legacy", not(feature = "ping-poll")))]
     let link = {
         let mut irq = p.irq.IO_BANK0;
         p.link.open(&mut irq).expect("link open failed")
@@ -155,7 +172,10 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
     let link = p.link.open().expect("link open failed");
     #[cfg(feature = "ping-control-local")]
     ping_test::control::start(p.TIMER_ALARM0, &mut { p.irq.TIMER_0 });
-    #[cfg(feature = "link-wake")]
+    #[cfg(all(
+        feature = "ping-test",
+        not(any(feature = "legacy", feature = "ping-poll"))
+    ))]
     ping_test::open_and_run(
         p.link,
         p.irq.IO_BANK0,
@@ -163,11 +183,40 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
         startup_end,
         p.host_irq,
     );
-    #[cfg(not(feature = "link-wake"))]
+    #[cfg(not(any(feature = "ping-test", feature = "legacy", feature = "ping-poll")))]
+    {
+        let mut irq = p.irq.IO_BANK0;
+        let mut timer = p.wait_timer;
+        let mut wait = timer.thread_context().unwrap();
+        let link = p
+            .link
+            .open_until(&mut irq, &mut wait, startup_end)
+            .expect("link open failed");
+        run_irq_link(link, p.host_irq)
+    }
+    #[cfg(any(feature = "legacy", feature = "ping-poll"))]
     run_link(link)
 }
 
-#[cfg(not(feature = "link-wake"))]
+#[cfg(not(any(feature = "ping-test", feature = "legacy", feature = "ping-poll")))]
+#[isram]
+fn run_irq_link(link: rp1::link::Proc1Link, mut owner: rp1_link::notify::VectorOwner) -> ! {
+    let mut ping = link.ping;
+    let mut channel = link.channel;
+    loop {
+        let rpc = ping.serve(8, |value| value).expect("ping serve failed");
+        let echo = channel
+            .respond(8, |value| value)
+            .expect("channel serve failed");
+        let _ = owner.pulse_terminals();
+        // Both endpoints share the doorbell. Arm both before sleeping.
+        if rpc == Progress::Idle && echo == Progress::Idle {
+            rp1_rt::wait_for_event();
+        }
+    }
+}
+
+#[cfg(any(feature = "legacy", feature = "ping-poll"))]
 fn run_link(link: rp1::link::Proc1Link) -> ! {
     let mut ping = link.ping;
     #[cfg(not(feature = "ping-poll"))]

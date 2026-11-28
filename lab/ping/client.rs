@@ -13,6 +13,8 @@ use std::{
 mod commands;
 #[path = "load.rs"]
 mod load;
+#[path = "restart.rs"]
+mod restart;
 #[path = "rtt_trace.rs"]
 mod rtt_trace;
 #[path = "wait_client.rs"]
@@ -21,11 +23,22 @@ mod wait_client;
 const ROUNDS: u32 = 5_000;
 
 pub fn run(args: &[String]) -> Result<()> {
-    let [mode, step] = args else {
+    let [mode, step, extra @ ..] = args else {
         return Err(
             "usage: linux-ping --test irq|poll|wake ready|rtt|late|panic|stop|fault|proc0-panic|idle|idle60|burst-idle|drop|backpressure|credit|credit-edges|credit-drop|full-idle|wait-api|load|reopen|status"
                 .into(),
         );
+    };
+    let nonce = match (step.as_str(), extra) {
+        ("restart-full" | "restart-reopen" | "restart-seed", [nonce]) => {
+            Some(nonce.parse::<u32>()?)
+        }
+        (_, []) => None,
+        _ => {
+            return Err(
+                "expected one nonce for restart-full, restart-seed or restart-reopen".into(),
+            );
+        }
     };
     let strict = mode == "wake";
     let irq = match mode.as_str() {
@@ -38,7 +51,11 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     check_note(irq, strict)?;
     let opened = Instant::now();
-    let fw = Firmware::open()?;
+    let fw = if strict {
+        Firmware::open()
+    } else {
+        Firmware::open_legacy()
+    }?;
     if step == "status" {
         let status = fw.status()?;
         println!("PING_STATUS pcie={:?} shm={:?}", status.pcie, status.shm);
@@ -63,6 +80,16 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         println!("PING_READY mode={mode} generation={generation}");
         return Ok(());
+    }
+    if strict {
+        match (step.as_str(), nonce) {
+            ("restart-full", Some(nonce)) => return restart::full(&fw, nonce, false),
+            ("restart-seed", Some(nonce)) => return restart::full(&fw, nonce, true),
+            ("restart-reopen", Some(nonce)) => return restart::reopen(&fw, nonce, opened),
+            ("restart-fresh", None) => return restart::fresh(&fw, opened),
+            ("restart-supervisor", None) => return restart::supervisor(&fw),
+            _ => {}
+        }
     }
     if strict && matches!(step.as_str(), "idle" | "idle60") {
         return idle(&fw, if step == "idle" { 11 } else { 62 });
@@ -153,7 +180,11 @@ pub fn run(args: &[String]) -> Result<()> {
             else {
                 return Err(format!("expected proc1 terminal after {us} us: {result:?}").into());
             };
-            println!("PING_PEER_DOWN core=1 state={state:?} reason={reason} elapsed_us={us}");
+            let stats = client.wait_stats();
+            println!(
+                "PING_PEER_DOWN core=1 state={state:?} reason={reason} elapsed_us={us} sleeps={} deadline_checks={}",
+                stats.sleeps, stats.deadline_checks
+            );
             if state != expected || us > 15_000 {
                 return Err(format!(
                     "expected {expected:?} within 15000 us, got {state:?} at {us} us"

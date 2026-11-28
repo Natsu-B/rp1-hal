@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-firmware = ["rp1-rt/experimental-link-wake"]
+firmware = ["rp1-rt/link-wake"]
 
 [[bin]]
 name = "link-wake-fixture"

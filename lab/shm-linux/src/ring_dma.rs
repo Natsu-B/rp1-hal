@@ -453,7 +453,7 @@ fn path_matches(mode: u32, batch: u32, phase_count: u32, size: usize, dma: u32, 
 
 fn execute(count: u32, plan: Vec<(u32, Run)>) -> Result<()> {
     use Kind::*;
-    let fw = Firmware::open()?;
+    let fw = Firmware::open_legacy()?;
     fw.wait_ready(READY)?;
     let mut events = fw.ring_rx::<[u32; 4]>("events")?;
     let mut w64 = fw.ring_rx::<[u32; 16]>("wide64")?;

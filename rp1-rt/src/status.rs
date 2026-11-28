@@ -19,14 +19,14 @@ use rp1_proto::{
 mod panic_handler;
 
 /// Compile-time check used by generated v3 resources.
-#[cfg(feature = "experimental-link-wake")]
+#[cfg(feature = "link-wake")]
 #[doc(hidden)]
-pub const __REQUIRES_EXPERIMENTAL_LINK_WAKE: () = ();
+pub const __REQUIRES_LINK_WAKE: () = ();
 
 // Only an opted-in firmware owns the mailbox. The v2 layout can place rings here.
-#[cfg(any(test, feature = "experimental-link-wake"))]
+#[cfg(any(test, feature = "link-wake"))]
 const INIT_END: usize = rp1_proto::wake::mailbox::END;
-#[cfg(not(any(test, feature = "experimental-link-wake")))]
+#[cfg(not(any(test, feature = "link-wake")))]
 const INIT_END: usize = s::END;
 
 /// This core's number (0 = proc0). `.bss` has one copy per core.
@@ -119,7 +119,7 @@ pub fn stop(code: u32) -> ! {
     }
 }
 /// Publish a deliberate stop before the vector owner delivers the terminal wake and parks.
-#[cfg(feature = "experimental-link-wake")]
+#[cfg(feature = "link-wake")]
 #[doc(hidden)]
 pub fn __record_stop_before_park(code: u32) {
     finish(
@@ -245,12 +245,12 @@ fn finish(
         barrier();
         field(core, s::STATE).store(state.word(), Relaxed);
         barrier();
-        #[cfg(any(test, feature = "experimental-link-wake"))]
+        #[cfg(any(test, feature = "link-wake"))]
         terminal_event(core);
     });
 }
 
-#[cfg(any(test, feature = "experimental-link-wake"))]
+#[cfg(any(test, feature = "link-wake"))]
 #[inline(always)]
 fn terminal_event(core: u32) {
     // Complete publication in SRAM before waking the surviving owner. Fault handlers

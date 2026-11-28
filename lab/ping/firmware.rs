@@ -11,13 +11,13 @@ mod wait_probe;
 
 pub struct Probe {
     delayed: u32,
-    #[cfg(feature = "link-wake")]
+    #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
     pub host_irq: rp1_link::notify::VectorOwner,
-    #[cfg(feature = "link-wake")]
+    #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
     idle: Option<Idle>,
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 struct Idle {
     started: u32,
     slept: u32,
@@ -28,7 +28,7 @@ struct Idle {
     timer_retries: u32,
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 use {
     crate::rp1,
     core::sync::atomic::{AtomicBool, Ordering},
@@ -38,16 +38,16 @@ use {
     },
     rp1_link::notify::VectorOwner,
 };
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 struct PanicFlag(AtomicBool);
 // Proc1 stores and proc0 loads; neither uses an exclusive access to shared SRAM.
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 unsafe impl rp1_proto::SharedSafe for PanicFlag {}
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 #[rp1_rt::shared]
 static PROC0_PANIC: PanicFlag = PanicFlag(AtomicBool::new(false));
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 pub fn service_proc0() {
     if PROC0_PANIC.0.load(Ordering::Acquire) {
         panic!("ping test proc0");
@@ -57,7 +57,7 @@ pub fn service_proc0() {
 }
 
 // Keep terminal scans and UART formatting out of the ISRAM service loop.
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 #[rp1_rt::cold]
 fn stop(probe: &mut Probe) -> ! {
     rp1_rt::status::__record_stop_before_park(1);
@@ -65,7 +65,7 @@ fn stop(probe: &mut Probe) -> ! {
     rp1_rt::status::stop(1);
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 #[rp1_rt::cold]
 fn report_idle(idle: Idle) {
     let _ = rp1_hal::log!(
@@ -83,7 +83,7 @@ fn report_idle(idle: Idle) {
     );
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 fn proc0_terminal() -> bool {
     use rp1_proto::{LINK_START, status};
     let address = LINK_START as usize + status::BLOCKS[0] + status::STATE;
@@ -91,31 +91,31 @@ fn proc0_terminal() -> bool {
     status::CoreState::from_word(state).is_terminal()
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 #[rp1_rt::cold]
 fn service_terminals(probe: &mut Probe) {
     let _ = probe.host_irq.pulse_terminals();
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 #[rp1_rt::cold]
 fn report_channel_error(error: rp1_link::Error) {
     let _ = rp1_hal::log!("channel stopped: {error}\n");
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 #[rp1_rt::cold]
 fn report_pulse_failure(failures: u32) {
     let _ = rp1_hal::log!("PING_PULSE_FAILURES count={}\n", failures);
 }
 
 impl Probe {
-    #[cfg(not(feature = "link-wake"))]
+    #[cfg(any(feature = "legacy", feature = "ping-poll"))]
     pub fn new() -> Self {
         Self { delayed: 0 }
     }
 
-    #[cfg(feature = "link-wake")]
+    #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
     pub fn new(host_irq: rp1_link::notify::VectorOwner) -> Self {
         Self {
             delayed: 0,
@@ -124,7 +124,7 @@ impl Probe {
         }
     }
 
-    #[cfg(feature = "link-wake")]
+    #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
     pub fn sleep(&mut self) {
         if let Some(idle) = &mut self.idle {
             let before = now();
@@ -140,22 +140,22 @@ impl Probe {
 
     pub fn reply(&mut self, value: u32) -> u32 {
         match value {
-            #[cfg(feature = "link-wake")]
+            #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
             commands::STOP => stop(self),
-            #[cfg(feature = "link-wake")]
+            #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
             commands::FAULT => {
                 pause();
                 // A local configurable UsageFault in proc1 thread mode.
                 unsafe { core::arch::asm!("udf #0", options(nomem, nostack, noreturn)) }
             }
-            #[cfg(feature = "link-wake")]
+            #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
             commands::PROC0_PANIC => {
                 PROC0_PANIC.0.store(true, Ordering::Release);
                 rp1_rt::send_event();
                 // Leave the request without a reply so Linux observes terminal delivery.
                 value
             }
-            #[cfg(feature = "link-wake")]
+            #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
             commands::IDLE_BEGIN => {
                 self.idle = Some(Idle {
                     started: now(),
@@ -168,7 +168,7 @@ impl Probe {
                 });
                 value
             }
-            #[cfg(feature = "link-wake")]
+            #[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
             commands::IDLE_END => {
                 if let Some(idle) = self.idle.take() {
                     report_idle(idle);
@@ -203,7 +203,7 @@ fn pause() {
     }
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 fn wait_alarm_compare() -> u32 {
     // ALARM2 belongs to proc1's one-shot wait context in both lab profiles.
     use rp1_hal::pac::{TIMER, generated::timer::RegisterBlock};
@@ -213,12 +213,12 @@ fn wait_alarm_compare() -> u32 {
         .bits()
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 fn now() -> u32 {
     rp1_hal::timer::Timer::new().now_32().ticks()
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 pub fn enable_startup(
     pcie: &mut Pcie,
     mut irq: rp1::proc0_irq::IO_BANK0,
@@ -231,7 +231,7 @@ pub fn enable_startup(
     }
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 pub fn open_and_run(
     link: rp1::link::Proc1LinkInit,
     mut irq: rp1::proc1_irq::IO_BANK0,
@@ -246,7 +246,7 @@ pub fn open_and_run(
     }
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 fn park_after_startup_error() -> ! {
     // Leave the committed startup diagnosis visible to Linux.
     loop {
@@ -254,7 +254,7 @@ fn park_after_startup_error() -> ! {
     }
 }
 
-#[cfg(feature = "link-wake")]
+#[cfg(not(any(feature = "legacy", feature = "ping-poll")))]
 #[rp1_rt::isram]
 fn run_wake(
     link: rp1::link::Proc1Link,
@@ -318,6 +318,9 @@ fn run_wake(
             match endpoint.respond(8, |nonce| {
                 if nonce == commands::CREDIT_RESUMED {
                     service_fence = Some(nonce);
+                }
+                if nonce == commands::RESTART_COMMAND {
+                    probe.delayed += 1;
                 }
                 nonce
             }) {

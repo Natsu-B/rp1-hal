@@ -40,3 +40,6 @@ pub const WAIT_TIMEOUT: u32 = u32::MAX - 16;
 pub const WAIT_LOST: u32 = u32::MAX - 17;
 #[allow(dead_code)]
 pub const WAIT_NONCE: u32 = 0x5fc1_b103;
+
+#[allow(dead_code)]
+pub const RESTART_COMMAND: u32 = u32::MAX - 18;

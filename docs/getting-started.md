@@ -14,7 +14,7 @@ were revised after that replay.
   path. Check the bootloader's UART output to see which mode it selected.
 - Use the stock 2712 arm64 kernel, its CM5 Lite IO board DTB (`bcm2712-rpi-cm5l-cm5io.dtb`) and the
   overlays shipped with that kernel. The template uses `clock.authority = "rp1"` and owns RP1
-  UART0 on GPIO14/15. Keep GPIO27 free for the software doorbell and check any extra overlays
+  UART0 on GPIO14/15. Keep GPIO26 and GPIO27 free for the startup and data doorbells and check any extra overlays
   against the firmware's pin declarations.
 - **Hands-on.** Connect a 3.3 V serial adapter RX to GPIO14 (RP1 UART0 TX) and connect ground.
   Leave GPIO15 free for this guide. Connect a second 3.3 V adapter to the IO board debug UART
@@ -195,7 +195,9 @@ loaded by modprobe when it is a module.
 
 Keep `cargo-rp1`, the template firmware, the Linux client and `rp1boot` on the template's HAL pin.
 The first run needs no external peer. Linux wakes RP1 through the software doorbell.
-Proc1 sleeps between requests and Linux waits for replies on the UIO interrupt.
+**STATIC.** The template generates schema 3 with IRQ notification. Proc1 sleeps between requests
+and Linux waits for replies on the UIO interrupt. The older NOTE v2 and SHM v1 pair uses the explicit
+legacy profile and `Firmware::open_legacy()` on Linux.
 
 ```bash
 TEMPLATE="$WORK/example"

@@ -207,6 +207,15 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         self.finish(result)
     }
 
+    /// Report a confirmed disconnect from an independent supervisor polled alongside
+    /// the link fd. If both are ready, handle the supervisor first. This invalidates
+    /// the session without touching BAR2, which may already be inaccessible.
+    pub fn dispatch_supervisor(&mut self) -> Result<WaitState> {
+        self.strict().supervisor_down.set(true);
+        self.cleanup_checked = false;
+        self.finish(Err(Error::PeerDown(PeerDown::Supervisor)))
+    }
+
     fn dispatch_inner(&mut self, revents: libc::c_short, armed: Armed) -> Result<WaitState> {
         let woke = self.intake(revents)?;
         let expired = armed.end.is_some_and(|end| Instant::now() >= end);
@@ -264,6 +273,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     }
 
     fn intake(&self, revents: libc::c_short) -> Result<bool> {
+        self.strict().check_supervisor()?;
         let listener = &self.strict().listener;
         let result = listener.intake();
         if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 || result.is_err() {
