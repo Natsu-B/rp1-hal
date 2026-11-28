@@ -34,6 +34,7 @@ const WORDS: [usize; 5] = [1, 7, 8, 9, 257];
 const TRIALS: u32 = 100;
 const ABORTS_PER_SM: u32 = 25;
 const TX_ABORTS_PER_SIZE: u32 = 10;
+const SUSPEND_CH0: u32 = (1 << 16) | (1 << 24);
 const SLOT: usize = 1040;
 const DREQ_EN: u32 = 1 << 31;
 const FDEBUG: usize = 0xf000_0008;
@@ -366,21 +367,21 @@ fn trial<'a, 'b, const SM: u8>(
     let clkdiv = 0xf000_00cc + usize::from(SM) * 0x20;
     let aborting = abort.is_some();
     if aborting {
-        // Slow the first PULL so even a one-word block remains active at cancel.
+        // Stretch the echo so prefetched words can be observed as they drain.
         write(clkdiv, 4_000 << 16);
         sm.restart();
     }
     prepare(lease, n, seed, inbound)?;
     let address = ctrl(SM, inbound);
-    let prefill = if !inbound && (abort.is_none() || n <= 8) {
-        8
-    } else {
-        0
-    };
+    let prefill = if !inbound && !aborting { 8 } else { 0 };
     if !inbound {
         prefill_tx(tx.try_cpu().ok_or("TX held")?, prefill)?;
     }
     check(level(SM, inbound) == prefill as u32, "blocked FIFO")?;
+    if aborting && n < 257 {
+        // Short blocks can prefetch every word before software can suspend.
+        write(BASE + common::CHEN, SUSPEND_CH0);
+    }
     let (transfer, cpu): (PioTransfer, &mut dyn CpuFifo) = if inbound {
         (
             dma_error(dma.try_start_from_pio(rx, lease), "start rx")?,
@@ -398,8 +399,11 @@ fn trial<'a, 'b, const SM: u8>(
         config & (DREQ_EN | 31) == DREQ_EN | threshold,
         "DREQ enable/threshold",
     )?;
-    let blocked = if abort.is_some() {
-        full_tx(SM)?;
+    let blocked = if aborting {
+        if n == 257 {
+            full_tx(SM)?;
+            write(BASE + common::CHEN, SUSPEND_CH0);
+        }
         Sample { start: 0, stop: 0 }
     } else {
         let blocked = no_progress(SM)?;
@@ -410,7 +414,7 @@ fn trial<'a, 'b, const SM: u8>(
     };
     let running = sm.start().map_err(|_| "SM start")?;
     let (done, masked, prefix) = if let Some(wait) = abort {
-        let (prefix, stop) = cancel_tx(transfer, cpu, wait, SM, n, seed, prefill)?;
+        let (prefix, stop) = cancel_tx(transfer, cpu, wait, SM, n, seed)?;
         (stop, blocked, prefix)
     } else {
         let (done, masked) = exchange(transfer, cpu, SM, inbound, n, seed, address, config)?;
@@ -752,7 +756,7 @@ fn cancel_probe(
 
 #[inline(never)]
 fn log_tx_abort(run: u32, sm: u8, n: usize, min: usize, max: usize, stops: Range) {
-    log!("PIO_D_TX_ABORT run={run} sm={sm} words={n} count={TX_ABORTS_PER_SIZE} min={min} max={max} min_us={} max_us={} min_start={} min_stop={} start={} stop={} active={TX_ABORTS_PER_SIZE} masked={TX_ABORTS_PER_SIZE} reuse={TX_ABORTS_PER_SIZE} guard=0 fdebug=0\n",
+    log!("PIO_D_TX_ABORT run={run} sm={sm} words={n} count={TX_ABORTS_PER_SIZE} min={min} max={max} min_us={} max_us={} min_start={} min_stop={} start={} stop={} active={TX_ABORTS_PER_SIZE} suspended={TX_ABORTS_PER_SIZE} masked={TX_ABORTS_PER_SIZE} reuse={TX_ABORTS_PER_SIZE} guard=0 fdebug=0\n",
         stops.min.lower(), stops.max.upper(), stops.min.start, stops.min.stop,
         stops.max.start, stops.max.stop).unwrap();
 }
@@ -778,14 +782,23 @@ fn cancel_tx(
     sm: u8,
     n: usize,
     seed: u32,
-    prefill: usize,
 ) -> Checked<(usize, Sample)> {
+    let status = dma_reg::<0>(ch::INTSTATUS);
+    let mut prefix = 0;
+    let suspend = tick();
+    // DREQ stays open until the suspended channel has drained its prefetched words.
+    while read(status) & int::CH_SUSPENDED == 0 {
+        check(elapsed(suspend, tick()) < 6_000, "TX suspend proof")?;
+        if let Some(value) = cpu.read() {
+            echo_prefix(value, n, seed, &mut prefix)?;
+        }
+    }
     let end = deadline(900);
     check(
         read(0xf000_0000) & (1 << sm) != 0
             && read(ctrl(sm, false)) & DREQ_EN != 0
             && read(BASE + common::CHEN) & 1 != 0
-            && read(dma_reg::<0>(ch::INTSTATUS)) & int::DMA_TFR_DONE == 0,
+            && read(status) & int::DMA_TFR_DONE == 0,
         "TX abort not in flight",
     )?;
     let start = tick();
@@ -803,41 +816,34 @@ fn cancel_tx(
     )?;
     reclaim(transfer, Err(Error::Cancelled))?;
 
-    let prefix = drain_abort_tx(cpu, n, seed, prefill)?;
+    drain_abort_tx(cpu, n, seed, &mut prefix)?;
     check(level(sm, false) == 0, "TX abort FIFO not empty")?;
     check(read(FDEBUG) & (0x0101_0101 << sm) == 0, "TX abort FDEBUG")?;
     Ok((prefix, stop))
 }
 
 #[inline(never)]
-fn drain_abort_tx(
-    cpu: &mut dyn CpuFifo,
-    n: usize,
-    seed: u32,
-    mut prefill: usize,
-) -> Checked<usize> {
+fn drain_abort_tx(cpu: &mut dyn CpuFifo, n: usize, seed: u32, prefix: &mut usize) -> Checked<()> {
     let start = tick();
     let mut quiet = start;
-    let mut prefix = 0;
     // At the abort divider, an echo takes under 300 us. Allow two cycles for late data.
     while elapsed(quiet, tick()) <= 700 {
         if let Some(value) = cpu.read() {
             quiet = tick();
-            if prefill != 0 {
-                check(value == PREFILL, "TX abort prefill echo")?;
-                prefill -= 1;
-            } else {
-                check(
-                    prefix < n && value == word(seed, prefix),
-                    "TX abort prefix/guard",
-                )?;
-                prefix += 1;
-            }
+            echo_prefix(value, n, seed, prefix)?;
         }
         check(elapsed(start, tick()) < 4_000, "TX abort drain deadline")?;
     }
-    check(prefill == 0, "TX abort missing prefill")?;
-    Ok(prefix)
+    Ok(())
+}
+
+fn echo_prefix(value: u32, n: usize, seed: u32, prefix: &mut usize) -> Checked<()> {
+    check(
+        *prefix < n && value == word(seed, *prefix),
+        "TX abort prefix/guard",
+    )?;
+    *prefix += 1;
+    Ok(())
 }
 
 fn quarantine<const SM: u8>(

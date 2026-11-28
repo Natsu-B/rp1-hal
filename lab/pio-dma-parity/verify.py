@@ -75,9 +75,11 @@ def verify(output):
             assert 0 <= earliest <= stop <= 1_000, abort
             stop_max = max(stop_max, stop)
             for words in (1, 7, 8, 9, 257):
-                tx = take(("TX_ABORT", run, sm, words), count=10, active=10, masked=10,
+                tx = take(("TX_ABORT", run, sm, words), count=10, active=10, suspended=10, masked=10,
                           reuse=10, guard=0, fdebug=0)
                 assert 0 <= int(tx["min"]) <= int(tx["max"]) <= words, tx
+                if words < 257:
+                    assert int(tx["max"]) == 0, tx
                 if words == 257:
                     assert 0 < int(tx["min"]) <= int(tx["max"]) < words, tx
                 earliest, stop = measured_range(tx, "min_us", "max_us", "min_", "")
