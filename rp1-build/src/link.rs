@@ -238,13 +238,13 @@ fn rx_notifier(core: u8, v3: bool) -> String {
     }
 }
 
-fn attach_fn(r: &ShmRegion<'_>, v3: bool) -> &'static str {
+fn attach_call(r: &ShmRegion<'_>, index: usize, v3: bool, rpc: bool, direct: bool) -> String {
     match (r.kind, v3 && r.notify_irq) {
-        (ShmKind::RingToLinux, true) => "ring_tx_v3",
-        (ShmKind::RingToRp1, true) => "ring_rx_v3",
-        (ShmKind::RingToLinux, false) => "ring_tx",
-        (ShmKind::RingToRp1, false) => "ring_rx",
-        (ShmKind::Block { .. }, _) => "block",
+        (ShmKind::RingToLinux, true) => format!("ring_tx_v3(REGIONS[{index}], {rpc})"),
+        (ShmKind::RingToRp1, true) => format!("ring_rx_v3(REGIONS[{index}], {rpc}, {direct})"),
+        (ShmKind::RingToLinux, false) => format!("ring_tx(REGIONS[{index}])"),
+        (ShmKind::RingToRp1, false) => format!("ring_rx(REGIONS[{index}])"),
+        (ShmKind::Block { .. }, _) => format!("block(REGIONS[{index}])"),
     }
 }
 
@@ -390,27 +390,23 @@ fn write_core(
                     Pair::Rpc => "server",
                 };
                 let up = index + 1;
-                let tx = attach_fn(&regions[up], v3);
-                let rx = if v3
-                    && matches!(pair, Pair::Rpc)
-                    && regions[index].notify_irq
-                    && regions[up].notify_irq
-                {
-                    "ring_rx_v3_rpc"
-                } else {
-                    attach_fn(&regions[index], v3)
-                };
+                let rpc = pair == Pair::Rpc;
+                let tx = attach_call(&regions[up], up, v3, rpc, false);
+                let rx = attach_call(
+                    &regions[index],
+                    index,
+                    v3,
+                    rpc,
+                    rpc && regions[up].notify_irq,
+                );
                 writeln!(
                     output,
-                    "{field}: generated::{constructor}(unsafe {{ generated::{tx}(REGIONS[{up}]) }}?, unsafe {{ generated::{rx}(REGIONS[{index}]) }}?),"
+                    "{field}: generated::{constructor}(unsafe {{ generated::{tx} }}?, unsafe {{ generated::{rx} }}?),"
                 )?;
             }
             None => {
-                let attach = attach_fn(&regions[index], v3);
-                writeln!(
-                    output,
-                    "{field}: unsafe {{ generated::{attach}(REGIONS[{index}]) }}?,"
-                )?;
+                let attach = attach_call(&regions[index], index, v3, false, false);
+                writeln!(output, "{field}: unsafe {{ generated::{attach} }}?,")?;
             }
         }
     }

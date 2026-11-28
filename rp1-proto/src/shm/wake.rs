@@ -17,6 +17,12 @@ pub const CREDIT_ACK: usize = 76; // data
 /// Reply head requested by the current RPC receive ticket, in the control part.
 pub const RPC_WAIT_HEAD: usize = 76;
 
+/// Whether this ring needs a credit route when the capability is negotiated.
+pub const fn uses_credit(irq: bool, overwrite: bool, reserved_rpc: bool) -> bool {
+    // Each outstanding RPC reserves an equal-depth reply slot, or returns Busy.
+    irq && !overwrite && !reserved_rpc
+}
+
 #[derive(Clone, Copy)]
 pub struct Words<S> {
     arm: *mut u8,

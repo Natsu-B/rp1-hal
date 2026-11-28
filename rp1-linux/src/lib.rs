@@ -424,7 +424,7 @@ impl Firmware {
     pub fn ring_rx<T: Message>(&self, name: &str) -> Result<RingRx<T>> {
         let session = self.session()?;
         let r = self.ring::<T>(name, ShmKind::RingToLinux)?;
-        self.attach_rx(r, Self::map(&r)?, session)
+        self.attach_rx(r, Self::map(&r)?, session, false)
     }
 
     fn attach_rx<T: Message>(
@@ -432,6 +432,7 @@ impl Firmware {
         r: ShmRegion<'_>,
         map: Rc<Mapping>,
         session: Rc<Session>,
+        rpc: bool,
     ) -> Result<RingRx<T>> {
         let attach = if r.notify_irq && session.strict.is_some() {
             shm::RingRx::attach_ticketed
@@ -461,7 +462,9 @@ impl Firmware {
                 })
                 .transpose()?,
             space_doorbell: None,
-            credit: if r.notify_irq && !r.overwrite && credit::enabled(&session) {
+            credit: if shm::wake::uses_credit(r.notify_irq, r.overwrite, rpc)
+                && credit::enabled(&session)
+            {
                 let words = unsafe { shm::wake::Words::credit(map.ptr(), ctrl) };
                 Some(credit::Publisher::new(
                     &session,
@@ -493,7 +496,7 @@ impl Firmware {
     pub fn ring_tx<T: Message>(&self, name: &str) -> Result<RingTx<T>> {
         let session = self.session()?;
         let r = self.ring::<T>(name, ShmKind::RingToRp1)?;
-        self.attach_tx(r, Self::map(&r)?, session, false)
+        self.attach_tx(r, Self::map(&r)?, session, false, false)
     }
 
     fn attach_tx<T: Message>(
@@ -501,6 +504,7 @@ impl Firmware {
         r: ShmRegion<'_>,
         map: Rc<Mapping>,
         session: Rc<Session>,
+        rpc: bool,
         direct_rpc: bool,
     ) -> Result<RingTx<T>> {
         let inner = unsafe {
@@ -520,13 +524,14 @@ impl Firmware {
         let offset = r.sram_offset as usize;
         let data = unsafe { session.link.ptr().add(offset) };
         let mut tx = RingTx {
-            credit: (r.notify_irq && !r.overwrite && credit::enabled(&session))
-                .then(|| {
-                    strict::ring_waiter(&session, unsafe {
-                        shm::wake::Words::credit(data, map.ptr())
-                    })
+            credit: (shm::wake::uses_credit(r.notify_irq, r.overwrite, rpc)
+                && credit::enabled(&session))
+            .then(|| {
+                strict::ring_waiter(&session, unsafe {
+                    shm::wake::Words::credit(data, map.ptr())
                 })
-                .transpose()?,
+            })
+            .transpose()?,
             poll: !r.notify_irq,
             core: r.core - 1,
             stats: WaitStats::default(),

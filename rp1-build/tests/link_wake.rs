@@ -220,3 +220,31 @@ fn only_the_validated_startup_profile_is_available_in_manifests() {
     let declaration: Declaration = toml::from_str(&without_startup).unwrap();
     assert!(declaration.validate().is_err());
 }
+
+#[test]
+fn overwrite_irq_ring_needs_no_credit_route() {
+    let mut d: Declaration = toml::from_str(&format!(
+        "schema=2\n{STARTUP}\n{DECLARATION}overflow='overwrite'\n"
+    ))
+    .unwrap();
+    // Only a reader, never a writer waiting for space, needs to be woken.
+    d.proc1.doorbell = None;
+    d.types.insert("u32".into(), TypeInfo::of::<u32>());
+    let a = generate("wake", "0.1.0", &d, d.declaration_hash().unwrap(), [0; 20]).unwrap();
+    let note = Note::parse(&a.note).unwrap();
+    let wake = note::LinkWake::parse(note.get(note::LINK_WAKE).unwrap().value).unwrap();
+    assert_eq!(wake.offered_caps & CREDIT_WAKE, 0);
+}
+
+#[test]
+fn reserved_rpc_pairs_need_no_credit_capability() {
+    let rpc = DECLARATION
+        .replace("kind = \"ring\"", "kind = \"rpc\"")
+        .replace("direction = \"rp1-to-linux\"", "reply = \"u32\"");
+    let mut d: Declaration = toml::from_str(&format!("schema=2\n{STARTUP}\n{rpc}")).unwrap();
+    d.types.insert("u32".into(), TypeInfo::of::<u32>());
+    let a = generate("wake", "0.1.0", &d, d.declaration_hash().unwrap(), [0; 20]).unwrap();
+    let note = Note::parse(&a.note).unwrap();
+    let wake = note::LinkWake::parse(note.get(note::LINK_WAKE).unwrap().value).unwrap();
+    assert_eq!(wake.offered_caps, IRQ_STARTUP_CAPS);
+}

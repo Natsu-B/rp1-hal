@@ -190,7 +190,16 @@ impl<'a> Note<'a> {
                 {
                     // ShmRegion::parse admits only core numbers 1 and 2.
                     let route = link.cores[usize::from(r.core) - 1];
-                    let credit = credit && !r.overwrite;
+                    let rpc = r
+                        .name
+                        .strip_suffix("-up")
+                        .or_else(|| r.name.strip_suffix("-dn"))
+                        .is_some_and(|name| {
+                            note.records()
+                                .filter_map(Result::ok)
+                                .any(|r| r.kind == RPC && rpc_name(r.value) == Ok(name))
+                        });
+                    let credit = credit && crate::shm::wake::uses_credit(true, r.overwrite, rpc);
                     if ((credit || r.kind == ShmKind::RingToLinux)
                         && route.host_irq_vector.is_none())
                         || ((credit || r.kind == ShmKind::RingToRp1) && route.doorbell.is_none())

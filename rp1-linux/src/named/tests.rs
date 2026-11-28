@@ -381,7 +381,7 @@ mod direct {
             let mut rx = direct
                 .rig
                 .fw
-                .attach_rx::<u32>(region, channel, session.clone())
+                .attach_rx::<u32>(region, channel, session.clone(), false)
                 .unwrap();
             let mut ends: [&mut dyn Waitable; 1] = [&mut rx];
             let mut wait = direct.rig.fw.wait_set(&mut ends).unwrap();
@@ -417,6 +417,11 @@ mod direct {
                     "take the old count before asking for a reply IRQ"
                 );
                 let value = deferred.take().unwrap();
+                assert_eq!(
+                    requests.pop_request(),
+                    Ok(None),
+                    "reply force resubmitted the RPC"
+                );
                 replies.push(&value).unwrap();
                 assert_eq!(link.read(UP + RPC_WAIT_HEAD), replies.head());
                 up.write(RX_SEQ, ticket);
@@ -525,6 +530,8 @@ mod direct {
         use shm::wake::{CREDIT_SEQ, CREDIT_WAIT};
         let direct = Direct::with_caps(IRQ_RPC_CAPS | rp1_proto::wake::CREDIT_WAKE);
         let mut client = direct.open().unwrap();
+        assert!(client.tx.credit.is_none());
+        assert!(client.rx.credit.is_none());
         for value in [1, 2, 3] {
             assert!(matches!(
                 client.call(&value, Duration::ZERO),

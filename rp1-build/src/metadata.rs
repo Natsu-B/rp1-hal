@@ -136,11 +136,11 @@ impl Declaration {
             .startup_doorbell
             .map_or(0, |_| rp1_proto::wake::STARTUP_WAKE);
         let credit = if self.credit_wake()
-            && shm.regions.iter().any(|region| {
-                region.spec.kind == "ring"
-                    && region.spec.notify() == Some("irq")
-                    && region.spec.overflow.as_deref() != Some("overwrite")
-            }) {
+            && shm
+                .regions
+                .iter()
+                .any(|region| region.spec.uses_credit(region.rpc))
+        {
             rp1_proto::wake::CREDIT_WAKE
         } else {
             0
@@ -346,6 +346,14 @@ impl Shm {
         ])
     }
 
+    fn uses_credit(&self, rpc: bool) -> bool {
+        rp1_proto::shm::wake::uses_credit(
+            self.notify() == Some("irq"),
+            self.overflow.as_deref() == Some("overwrite"),
+            rpc,
+        )
+    }
+
     fn depth(&self) -> Option<u32> {
         self.depth.as_ref().and_then(Directional::shared).copied()
     }
@@ -373,6 +381,7 @@ impl TypeInfo {
 }
 pub struct Region<'a> {
     pub spec: Cow<'a, Shm>,
+    rpc: bool,
     pub ty: TypeInfo,
     pub ddr_offset: u32,
     pub ddr_len: u32,
@@ -597,7 +606,7 @@ impl Declaration {
                 return Err("v0.1 supports at most 64 shm regions".into());
             }
             for region in regions {
-                self.validate_region(&region)?;
+                self.validate_region(&region, r.pair() == Some(Pair::Rpc))?;
             }
         }
         if self.linux.uio_group.is_empty()
@@ -623,7 +632,7 @@ impl Declaration {
         Ok(regions)
     }
 
-    fn validate_region(&self, r: &Shm) -> Result<()> {
+    fn validate_region(&self, r: &Shm, rpc: bool) -> Result<()> {
         match r.kind.as_str() {
             "ring" => {
                 if r.message.is_none()
@@ -661,8 +670,7 @@ impl Declaration {
                         } else {
                             &self.proc1
                         };
-                        let credit =
-                            self.credit_wake() && r.overflow.as_deref() != Some("overwrite");
+                        let credit = self.credit_wake() && r.uses_credit(rpc);
                         if credit && (!owner.host_irq || owner.doorbell.is_none()) {
                             return Err(format!(
                                 "notify=irq on reject ring {} requires {}.host_irq and {}.doorbell for credit",
@@ -782,6 +790,7 @@ impl Declaration {
                 let ddr_len = align(ddr_len, 65536);
                 regions.push(Region {
                     spec: r,
+                    rpc: logical.pair() == Some(Pair::Rpc),
                     ty,
                     ddr_offset: u32::try_from(ddr)?,
                     ddr_len: u32::try_from(ddr_len)?,
@@ -816,7 +825,7 @@ impl Region<'_> {
         self.core() == core + 1
             && self.spec.notify() == Some("irq")
             && (self.spec.direction.as_deref() == Some("linux-to-rp1")
-                || (credit && self.spec.overflow.as_deref() != Some("overwrite")))
+                || (credit && self.spec.uses_credit(self.rpc)))
     }
 
     pub(crate) fn wire(&self) -> Result<ShmRegion<'_>> {

@@ -59,8 +59,8 @@ impl Firmware {
         if direct_rpc {
             crate::strict::retire_rpc_wait(&session, up.sram_offset as usize)?;
         }
-        let mut rx = self.attach_rx(up, up_map, session.clone())?;
-        let tx = self.attach_tx(down, down_map, session, direct_rpc)?;
+        let mut rx = self.attach_rx(up, up_map, session.clone(), rpc)?;
+        let tx = self.attach_tx(down, down_map, session, rpc, direct_rpc)?;
         if legacy_space_notify {
             rx.space_doorbell.clone_from(&tx.doorbell);
             rx.notify_space()?;
@@ -125,6 +125,7 @@ impl<Tx: Message, Rx: Message> Channel<Tx, Rx> {
     }
 
     /// Publish one message, waiting for space until an absolute deadline.
+    /// A slot first usable at the deadline returns a timeout and leaves the message unsent.
     pub fn send_until(&mut self, value: &Tx, end: Instant) -> Result<()> {
         self.tx.send_until(value, end)
     }
@@ -364,8 +365,6 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
             let tail = self.rx.tail();
             let reply = self.rx.inner.pop()?;
             self.rx.session.check_header()?;
-            // This closed RPC pair reserves a reply slot before submission.
-            // A later request forces the server after the BAR2 tail has drained.
             if tail == index || reply.is_none() {
                 return Ok(reply);
             }

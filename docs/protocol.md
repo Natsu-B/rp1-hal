@@ -549,8 +549,9 @@ RX と credit は同じ listener と `WaitSet` を使う。RP1 の単独 wait �
 RP1 の `respond` と `serve` は reply 枠を予約してから最大 8 件を処理する。
 reply が Full なら credit、request が空なら RX を待つ。doorbell ISR は force の
 CLR/readback と SEV を行い、thread が全 endpoint を再確認する。RPC client は
-未回収 request ごとに一つの reply 枠を残す。期限後に届いた返信は次の呼出しで順に
-回収し、期限切れの request を再送しない。実験用 ring DMA は §10.3 の排出を
+未回収 request ごとに一つの reply 枠を残し、等しい深さに達すると Busy を返す。
+この予約により閉じた RPC の両リングでは credit を使わない。RP1 は要求を読み終えても
+credit を公開せず、返信が Full でも credit を arm しない。要求 force は次の要求の
+BAR2 readback で返信 tail の公開を完了してから行う。期限後に届いた返信は次の呼出しで
+順に回収し、期限切れの request を再送しない。実験用 ring DMA は §10.3 の排出を
 証明できるまで strict endpoint では使えない。
-要求 force を使う閉じた RPC では、期限内に読む返信は予約済みであり、次の要求の
-BAR2 readback が tail の公開を完了してから force する。
