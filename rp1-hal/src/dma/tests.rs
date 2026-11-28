@@ -24,6 +24,7 @@ pub(super) struct Fake {
     pub(super) disable_delay: u64,
     pub(super) accept_pio_request: bool,
     pending_pio_request: bool,
+    pub(super) tx_stop_watch: Option<(u8, u8)>,
 }
 impl Fake {
     pub(super) fn deliver_disable(&mut self, n: u8) {
@@ -56,6 +57,13 @@ impl Registers for Fake {
     }
 
     fn write(&mut self, a: usize, v: u32) {
+        if let Some((sm, pin)) = self.tx_stop_watch
+            && ((a == BASE + common::CHEN && v == 0x100)
+                || (a == crate::pio::sm_reg(sm, 0x18) && v == 0))
+        {
+            assert_eq!(crate::read(0xf000_0000) & (1 << sm), 0);
+            assert_ne!(crate::read(crate::gpio::pad(pin)) & (1 << 7), 0);
+        }
         self.writes.push((a, v));
         match a {
             _ if a == BASE + common::CHEN => {

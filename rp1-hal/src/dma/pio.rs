@@ -8,7 +8,7 @@ use crate::{
         PIO,
         dw_axi_dmac::{MAX_BLOCK_TS, cfg2, ctl_h, ctl_l},
     },
-    pio::{Rx, Tx, sm_reg},
+    pio::{Machine, Rx, StateMachine, Stopped, Tx, sm_reg},
     scmi::Registers,
     timer::{self, Deadline, Timer, WaitTimer, read_instant},
 };
@@ -131,14 +131,13 @@ pub trait Gate {
     fn check(&self) -> Result<(), Error> {
         Ok(())
     }
-    fn mask(&mut self, io: &mut impl Registers) -> Result<(), Error>;
-}
 
-impl Gate for () {
-    fn mask(&mut self, _: &mut impl Registers) -> Result<(), Error> {
+    fn prepare_recovery(&self, _: &mut impl Registers) -> Result<(), Error> {
         Ok(())
     }
 }
+
+impl Gate for () {}
 
 impl Gate for PioRequests {
     fn check(&self) -> Result<(), Error> {
@@ -148,11 +147,16 @@ impl Gate for PioRequests {
         Ok(())
     }
 
-    fn mask(&mut self, io: &mut impl Registers) -> Result<(), Error> {
-        if let Some(endpoint) = self.endpoint {
-            endpoint.mask(io)?;
+    fn prepare_recovery(&self, io: &mut impl Registers) -> Result<(), Error> {
+        match self.endpoint {
+            // Only the transfer can halt the TX SM before requesting a stop.
+            Some(Endpoint {
+                direction: Direction::ToPio,
+                ..
+            }) => Err(Error::Recovering),
+            Some(endpoint) => endpoint.mask(io),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -184,8 +188,8 @@ impl<F> PioFifo<F> {
     }
 }
 
-impl<const N: u8, I> Tx<N, I> {
-    /// Reserve this TX FIFO for DMA.
+impl<const N: u8, I> Rx<N, I> {
+    /// Reserve this RX FIFO for DMA.
     pub fn into_dma(self) -> PioFifo<Self> {
         PioFifo {
             fifo: self,
@@ -194,13 +198,62 @@ impl<const N: u8, I> Tx<N, I> {
     }
 }
 
-impl<const N: u8, I> Rx<N, I> {
-    /// Reserve this RX FIFO for DMA.
-    pub fn into_dma(self) -> PioFifo<Self> {
-        PioFifo {
-            fifo: self,
-            quarantined: false,
+/// The TX FIFO and its state machine, reserved together for DMA.
+pub struct PioTx<'program, 'pio, const N: u8, I = ()> {
+    fifo: PioFifo<Tx<N, I>>,
+    machine: Machine<'program, 'pio>,
+}
+
+impl<const N: u8, I> Tx<N, I> {
+    /// Reserve this TX FIFO and its matching SM for DMA, preserving the SM's run state.
+    pub fn into_dma<'program, 'pio, S>(
+        self,
+        sm: StateMachine<'program, 'pio, N, S>,
+    ) -> PioTx<'program, 'pio, N, I> {
+        PioTx {
+            fifo: PioFifo {
+                fifo: self,
+                quarantined: false,
+            },
+            machine: sm.into_machine(),
         }
+    }
+}
+
+impl<'program, 'pio, const N: u8, I> PioTx<'program, 'pio, N, I> {
+    /// True if the DMA claim has not been returned.
+    pub fn is_quarantined(&self) -> bool {
+        self.fifo.is_quarantined()
+    }
+
+    /// Borrow the CPU FIFO after reclaiming the DMA transfer.
+    pub fn try_cpu(&mut self) -> Option<&mut Tx<N, I>> {
+        self.fifo.try_cpu()
+    }
+
+    /// Disconnect the outputs and halt the SM, including after a forgotten transfer.
+    pub fn stop(&mut self) {
+        self.machine.halt();
+    }
+
+    /// Return the stopped SM and CPU FIFO after reclaiming the DMA transfer.
+    pub fn try_into_inner(
+        self,
+    ) -> Result<(StateMachine<'program, 'pio, N, Stopped>, Tx<N, I>), Self> {
+        if self.is_quarantined() {
+            return Err(self);
+        }
+        Ok((StateMachine::from_machine(self.machine), self.fifo.fifo))
+    }
+}
+
+trait HaltTx {
+    fn halt(&mut self);
+}
+
+impl HaltTx for Machine<'_, '_> {
+    fn halt(&mut self) {
+        Machine::halt(self);
     }
 }
 
@@ -232,14 +285,30 @@ impl<const SM: u8, I> Fifo for Rx<SM, I> {
 }
 
 impl<const N: u8> Channel<N, PioRequests> {
+    /// True when a dropped or forgotten PIO transfer left a claim held.
+    /// Only the original transfer can retire it. A retained claim lasts until firmware reload.
+    pub fn is_quarantined(&self) -> bool {
+        self.gate.endpoint.is_some()
+    }
+
     /// Transfer the lease as 32-bit words to a TX FIFO. DMA completion means all words
     /// reached the FIFO. The caller checks SM execution and waveform completion.
+    /// Cancelling with data in flight is expected to quarantine TX until firmware reload.
     pub fn try_start_to_pio<'t, const SM: u8, I>(
         &'t mut self,
         src: &'t mut Lease<'_>,
-        tx: &'t mut PioFifo<Tx<SM, I>>,
+        tx: &'t mut PioTx<'_, '_, SM, I>,
     ) -> Result<PioTransfer<'t>, Error> {
-        self.start_fifo(&mut Mmio, src, tx)
+        self.start_tx(&mut Mmio, src, tx)
+    }
+
+    fn start_tx<'t, const SM: u8, I>(
+        &'t mut self,
+        io: &mut impl Registers,
+        src: &'t mut Lease<'_>,
+        tx: &'t mut PioTx<'_, '_, SM, I>,
+    ) -> Result<PioTransfer<'t>, Error> {
+        self.start_fifo(io, src, &mut tx.fifo, Some(&mut tx.machine))
     }
 
     /// Fill the lease with 32-bit words from an RX FIFO. Both endpoints remain borrowed
@@ -249,7 +318,7 @@ impl<const N: u8> Channel<N, PioRequests> {
         rx: &'t mut PioFifo<Rx<SM, I>>,
         dst: &'t mut Lease<'_>,
     ) -> Result<PioTransfer<'t>, Error> {
-        self.start_fifo(&mut Mmio, dst, rx)
+        self.start_fifo(&mut Mmio, dst, rx, None)
     }
 
     fn start_fifo<'t, F: Fifo>(
@@ -257,9 +326,10 @@ impl<const N: u8> Channel<N, PioRequests> {
         io: &mut impl Registers,
         lease: &'t mut Lease<'_>,
         fifo: &'t mut PioFifo<F>,
+        tx: Option<&'t mut dyn HaltTx>,
     ) -> Result<PioTransfer<'t>, Error> {
         let capacity = fifo.fifo.dma_capacity();
-        self.start_pio(io, lease, &mut fifo.quarantined, capacity, F::ENDPOINT)
+        self.start_pio(io, lease, &mut fifo.quarantined, capacity, F::ENDPOINT, tx)
     }
 
     fn start_pio<'t>(
@@ -269,6 +339,7 @@ impl<const N: u8> Channel<N, PioRequests> {
         quarantined: &'t mut bool,
         capacity: u8,
         endpoint: Endpoint,
+        tx: Option<&'t mut dyn HaltTx>,
     ) -> Result<PioTransfer<'t>, Error> {
         if *quarantined {
             return Err(Error::Busy);
@@ -299,6 +370,7 @@ impl<const N: u8> Channel<N, PioRequests> {
             lease,
             fifo_held: quarantined,
             endpoint,
+            tx,
             memory,
             retirement: Retirement::Payload,
         })
@@ -314,6 +386,7 @@ pub struct PioTransfer<'t> {
     lease: EngineClaim<'t>,
     fifo_held: &'t mut bool,
     endpoint: Endpoint,
+    tx: Option<&'t mut dyn HaltTx>,
     memory: BusAddr,
     retirement: Retirement,
 }
@@ -327,7 +400,10 @@ enum Retirement {
 }
 
 impl PioTransfer<'_> {
-    /// Observe completion once. A bus error initiates cancellation.
+    /// Observe payload completion and retirement of the PIO request once.
+    /// `None` means proof is still missing, including after a cancellation request.
+    /// Use a bounded wait or cancel. Dropping the handle with proof still missing can
+    /// leave the channel quarantined for the firmware epoch.
     pub fn try_complete(&mut self) -> Option<Result<(), Error>> {
         self.poll(&mut Mmio)
     }
@@ -338,15 +414,21 @@ impl PioTransfer<'_> {
             let result = observe(io, raw.n, raw.state, &mut raw.terminal_status);
             if let Some(result) = result {
                 raw.result.get_or_insert(result);
-                if let Err(error @ Error::Bus(_)) = result {
-                    let _ = self.cancel(io, error);
+                if let Err(error) = result {
+                    self.halt_tx();
+                    if matches!(error, Error::Bus(_)) {
+                        let _ = self.cancel(io, error);
+                    }
                 }
             }
         }
         match self.retire(io) {
             Ok(()) => self.raw.result,
             Err(Error::Recovering) => None,
-            Err(error) => Some(Err(error)),
+            Err(error) => {
+                self.halt_tx();
+                Some(Err(error))
+            }
         }
     }
 
@@ -357,13 +439,13 @@ impl PioTransfer<'_> {
             Retirement::Failed(error) => return Err(error),
             Retirement::Payload => {
                 if *raw.state == State::Aborted {
-                    self.gate.mask(io)?;
+                    self.endpoint.mask(io)?;
                     return Err(Error::Aborted);
                 }
                 if *raw.state != State::Idle {
                     return Err(Error::Recovering);
                 }
-                self.gate.mask(io)?;
+                self.endpoint.mask(io)?;
                 // RP1 can retain an issued request after masking DREQ. Acknowledge
                 // it with a one-word SRAM self-copy while the lease is still held.
                 // Force one request before masking to cover an empty request latch.
@@ -386,14 +468,17 @@ impl PioTransfer<'_> {
             }
             Some(Err(error)) => {
                 self.retirement = Retirement::Failed(error);
-                let _ = raw.stop(io, error);
+                self.halt_tx();
+                let _ = self.raw.stop(io, error);
                 Err(error)
             }
             None => Err(Error::Recovering),
         }
     }
 
-    /// Mask DREQ and make one bounded check for a graceful stop.
+    /// Halt the TX SM, mask DREQ and make one bounded check for a graceful stop.
+    /// `Recovering` means proof is missing. With TX data in flight, expect the
+    /// claim to remain quarantined until firmware reload if the handle is dropped.
     pub fn try_cancel(&mut self) -> Result<(), Error> {
         self.cancel(&mut Mmio, Error::Cancelled)
     }
@@ -406,14 +491,22 @@ impl PioTransfer<'_> {
     }
 
     fn stop(&mut self, io: &mut impl Registers, reason: Error) -> Result<(), Error> {
+        self.halt_tx();
         if self.retirement == Retirement::Payload {
-            self.gate.mask(io)?;
+            self.endpoint.mask(io)?;
             self.raw.stop(io, reason)?;
         }
         self.retire(io)
     }
 
+    fn halt_tx(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            tx.halt();
+        }
+    }
+
     /// Request cancellation and recheck using the dedicated timer, within 1 ms.
+    /// `Recovering` at the deadline leaves all claims held. See [Self::try_cancel].
     pub fn cancel_until(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error> {
         let limit = Deadline::after_ticks(Timer::new().now(), CLEANUP_US)?;
         __stop_until(wait, end, || self.try_cancel())?;
@@ -425,6 +518,8 @@ impl PioTransfer<'_> {
     /// Explicitly poll for completion against one absolute deadline in thread mode.
     /// Stop and request retirement can take up to 1 ms after `end`.
     /// A timeout remains the outcome if DONE arrives during cleanup.
+    /// A TX timeout halts the SM and attempts cancellation. Expect `Recovering`
+    /// if TX has words in flight and the stop cannot be proven.
     pub fn wait_polling(&mut self, end: Deadline) -> Result<(), Error> {
         rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
         self.wait_accepted(&mut Mmio, end)
@@ -440,13 +535,21 @@ impl PioTransfer<'_> {
         raw.result.get_or_insert(result);
         let cleanup = Deadline::after_ticks(read_instant(io), CLEANUP_US)?;
         let stopped = wait_block(io, cleanup, |io| {
-            match self.stop(io, result.err().unwrap_or(Error::Cancelled)) {
+            let status = match result {
+                Ok(()) => self.retire(io),
+                Err(error) => self.stop(io, error),
+            };
+            match status {
                 Err(Error::Recovering) => None,
                 status => Some(status),
             }
         });
         if stopped == Err(Error::Timeout) || cleanup.check(read_instant(io)).is_err() {
+            self.halt_tx();
             return Err(Error::Recovering);
+        }
+        if stopped.is_err() {
+            self.halt_tx();
         }
         stopped?;
         result
@@ -458,7 +561,7 @@ impl PioTransfer<'_> {
     }
 
     /// Return the endpoints and the transfer outcome after a proven stop.
-    /// An unconfirmed stop returns the handle for a later recheck.
+    /// An unconfirmed stop returns the handle for a bounded recheck.
     pub fn try_reclaim(mut self) -> Result<Result<(), Error>, Self> {
         match self.poll(&mut Mmio) {
             Some(result) if self.retirement == Retirement::Retired => {
@@ -476,7 +579,9 @@ impl PioTransfer<'_> {
     }
 
     fn release_on_drop(&mut self, io: &mut impl Registers) {
-        if *self.fifo_held && self.cancel(io, Error::Cancelled).is_ok() {
+        if *self.fifo_held
+            && (self.retirement == Retirement::Retired || self.cancel(io, Error::Cancelled).is_ok())
+        {
             self.return_endpoints();
         }
     }

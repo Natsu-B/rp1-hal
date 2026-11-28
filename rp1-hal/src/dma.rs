@@ -54,7 +54,7 @@ mod pool;
 #[cfg(feature = "unstable-ring-dma")]
 mod ring;
 use pio::Gate;
-pub use pio::{PioFifo, PioRequests, PioTransfer};
+pub use pio::{PioFifo, PioRequests, PioTransfer, PioTx};
 use pool::EngineClaim;
 pub use pool::{Lease, Pool};
 #[cfg(feature = "unstable-ring-dma")]
@@ -464,7 +464,7 @@ impl<const N: u8, G: Gate> Channel<N, G> {
     }
 
     fn acknowledge_abort(&mut self, io: &mut impl Registers) -> Result<(), Error> {
-        self.gate.mask(io)?;
+        self.gate.prepare_recovery(io)?;
         let c = channel_base(N);
         if enabled(io, N) || io.read(c + ch::INTSTATUS) & int::CH_ABORTED == 0 {
             return Err(Error::Recovering);
@@ -488,7 +488,7 @@ impl<const N: u8, G: Gate> Channel<N, G> {
     }
 
     fn recover(&mut self, io: &mut impl Registers) -> Result<(), Error> {
-        self.gate.mask(io)?;
+        self.gate.prepare_recovery(io)?;
         if self.state == State::Idle {
             return if enabled(io, N) {
                 Err(Error::Busy)

@@ -26,7 +26,6 @@ type PingWord = u32;
 type Checked<T> = Result<T, &'static str>;
 type Dma<const N: u8> = Channel<N, PioRequests>;
 type FifoIrq = Irq<1, 3>;
-type TxDma<const N: u8> = PioFifo<Tx<N, FifoIrq>>;
 type RxDma<const N: u8> = PioFifo<Rx<N, FifoIrq>>;
 type Sm<const N: u8> = UninitStateMachine<N, FifoIrq>;
 
@@ -352,58 +351,72 @@ struct Trial {
 #[inline(never)]
 fn trial<'a, 'b, const SM: u8>(
     sm: Machine<'a, 'b, SM>,
-    tx: &mut TxDma<SM>,
+    mut tx: Tx<SM, FifoIrq>,
     rx: &mut RxDma<SM>,
     dma: &mut Dma<0>,
     lease: &mut Lease<'_>,
     n: usize,
     seed: u32,
     inbound: bool,
-) -> Checked<(Machine<'a, 'b, SM>, Trial)> {
+) -> Checked<(Machine<'a, 'b, SM>, Tx<SM, FifoIrq>, Trial)> {
     prepare(lease, n, seed, inbound)?;
     let address = ctrl(SM, inbound);
-    if !inbound {
-        let tx = tx.try_cpu().ok_or("TX held")?;
+    let (sm, tx, blocked, (done, masked)) = if inbound {
+        check(level(SM, true) == 0, "blocked RX FIFO")?;
+        let transfer = dma_error(dma.try_start_from_pio(rx, lease), "start rx")?;
+        let (config, blocked) = mask_after_blocked(SM, address, 1)?;
+        let running = sm.start().map_err(|_| "RX SM start")?;
+        let samples = exchange(transfer, &mut tx, SM, inbound, n, seed, address, config)?;
+        (running.stop(), tx, blocked, samples)
+    } else {
+        let running = sm.start().map_err(|_| "TX SM start")?;
+        // Pause the pinless echo until the full-FIFO and masked-DREQ phases are armed.
+        let pio_ctrl = 0xf000_0000;
+        let enabled = read(pio_ctrl) & 0xf;
+        write(pio_ctrl, enabled & !(1 << SM));
         for _ in 0..8 {
             check(tx.write(PREFILL), "TX prefill")?;
         }
-    }
-    let expected_level = if inbound { 0 } else { 8 };
-    check(level(SM, inbound) == expected_level, "blocked FIFO")?;
-    let (transfer, cpu): (PioTransfer, &mut dyn CpuFifo) = if inbound {
-        (
-            dma_error(dma.try_start_from_pio(rx, lease), "start rx")?,
-            tx.try_cpu().ok_or("TX held")?,
-        )
-    } else {
-        (
-            dma_error(dma.try_start_to_pio(lease, tx), "start tx")?,
+        check(level(SM, false) == 8, "blocked TX FIFO")?;
+        let mut tx = tx.into_dma(running);
+        let transfer = dma_error(dma.try_start_to_pio(lease, &mut tx), "start tx")?;
+        let (config, blocked) = mask_after_blocked(SM, address, 7)?;
+        write(pio_ctrl, enabled | (1 << (SM + 8)));
+        let samples = exchange(
+            transfer,
             rx.try_cpu().ok_or("RX held")?,
-        )
+            SM,
+            inbound,
+            n,
+            seed,
+            address,
+            config,
+        )?;
+        let (sm, tx) = tx.try_into_inner().map_err(|_| "TX held")?;
+        (sm, tx, blocked, samples)
     };
-    let config = read(address);
-    let threshold = if inbound { 1 } else { 7 };
-    check(
-        config & (DREQ_EN | 31) == DREQ_EN | threshold,
-        "DREQ enable/threshold",
-    )?;
-    let blocked = no_progress(SM)?;
-
-    // The laboratory masks the live request while there is no FIFO condition, then
-    // establishes the condition using the same echo and CPU peer as the on phase.
-    write(address, config & 31);
-    check(read(address) & DREQ_EN == 0, "DREQ mask injection")?;
-    let running = sm.start().map_err(|_| "SM start")?;
-    let (done, masked) = exchange(transfer, cpu, SM, inbound, n, seed, address, config)?;
     verify_memory(lease, n, seed, false)?;
     Ok((
-        running.stop(),
+        sm,
+        tx,
         Trial {
             done,
             blocked,
             masked,
         },
     ))
+}
+
+fn mask_after_blocked(sm: u8, address: usize, threshold: u32) -> Checked<(u32, Sample)> {
+    let config = read(address);
+    check(
+        config & (DREQ_EN | 31) == DREQ_EN | threshold,
+        "DREQ enable/threshold",
+    )?;
+    let blocked = no_progress(sm)?;
+    write(address, config & 31);
+    check(read(address) & DREQ_EN == 0, "DREQ mask injection")?;
+    Ok((config, blocked))
 }
 
 #[inline(never)]
@@ -507,7 +520,7 @@ fn run_sm<const SM: u8>(
     lease: &mut Lease<'_>,
     wait: &mut WaitTimer,
 ) -> Checked<Sm<SM>> {
-    let (mut sm, rx, tx) = PIOBuilder::from_installed_program(program)
+    let (mut sm, rx, mut tx) = PIOBuilder::from_installed_program(program)
         .clock_divisor_fixed_point(200, 0)
         .build(token)
         .map_err(|_| "SM build")?;
@@ -515,14 +528,14 @@ fn run_sm<const SM: u8>(
     let execctrl = 0xf000_00d0 + usize::from(SM) * 0x20;
     write(execctrl, (read(execctrl) & 0x7fff_ffe0) | 1);
     check(read(execctrl) & 0x1f == 1, "echo TX comparator")?;
-    let (mut rx, mut tx) = (rx.into_dma(), tx.into_dma());
+    let mut rx = rx.into_dma();
     for inbound in [false, true] {
         for n in WORDS {
             let mut timings = [Range::new(); 3];
             for i in 0..TRIALS {
                 let result = trial(
                     sm,
-                    &mut tx,
+                    tx,
                     &mut rx,
                     dma,
                     lease,
@@ -530,9 +543,10 @@ fn run_sm<const SM: u8>(
                     seed::<SM>(run, i, n, inbound),
                     inbound,
                 );
-                let (next, sample) =
+                let (next, next_tx, sample) =
                     result.map_err(|stage| trial_fail(run, SM, inbound, n, i, stage))?;
                 sm = next;
+                tx = next_tx;
                 for (range, observation) in
                     timings
                         .iter_mut()
@@ -565,10 +579,7 @@ fn run_sm<const SM: u8>(
         partials += u32::from((1..257).contains(&prefix));
     }
     log_abort(run, SM, min, max, stops, partials);
-    let (token, _) = sm.uninit(
-        rx.try_into_inner().ok().unwrap(),
-        tx.try_into_inner().ok().unwrap(),
-    );
+    let (token, _) = sm.uninit(rx.try_into_inner().ok().unwrap(), tx);
     Ok(token)
 }
 
@@ -618,7 +629,7 @@ fn log_abort(run: u32, sm: u8, min: usize, max: usize, stops: Range, partials: u
 fn abort<'a, 'b, const SM: u8>(
     sm: Machine<'a, 'b, SM>,
     rx: &mut RxDma<SM>,
-    tx: &mut TxDma<SM>,
+    tx: &mut Tx<SM, FifoIrq>,
     dma: &mut Dma<0>,
     lease: &mut Lease<'_>,
     wait: &mut WaitTimer,
@@ -628,7 +639,6 @@ fn abort<'a, 'b, const SM: u8>(
     prepare(lease, 257, seed, true)?;
     let running = sm.start().map_err(|_| "abort SM start")?;
     let transfer = dma_error(dma.try_start_from_pio(rx, lease), "abort start")?;
-    let tx = tx.try_cpu().ok_or("TX held")?;
     let stop = cancel_probe(transfer, tx, SM, wait, seed, trial)?;
     check(read(ctrl(SM, true)) & DREQ_EN == 0, "abort DREQ retired")?;
     let prefix = verify_memory(lease, 257, seed, true)?;
@@ -707,7 +717,7 @@ fn quarantine<const SM: u8>(
     mut lease: Lease<'_>,
     wait: &mut WaitTimer,
 ) -> Checked<()> {
-    let (_sm, _rx, mut tx) = PIOBuilder::from_installed_program(program)
+    let (sm, _rx, mut tx) = PIOBuilder::from_installed_program(program)
         .clock_divisor_fixed_point(200, 0)
         .build(token)
         .map_err(|_| "quarantine SM build")?;
@@ -716,7 +726,7 @@ fn quarantine<const SM: u8>(
         check(tx.write(PREFILL), "quarantine prefill")?;
     }
     check(level(SM, false) == 8, "quarantine FIFO full")?;
-    let mut tx = tx.into_dma();
+    let mut tx = tx.into_dma(sm);
     prepare(&mut lease, 257, seed::<SM>(0, 0, 257, false), false)?;
     let mut transfer = dma_error(
         dma.try_start_to_pio(&mut lease, &mut tx),
@@ -746,6 +756,7 @@ fn quarantine<const SM: u8>(
         && tx.try_cpu().is_none()
         && lease.is_quarantined()
         && lease.as_mut_slice().is_empty();
+    let channel_held = dma.is_quarantined();
     let retry = dma.try_recover();
     drop(lease);
     let claimed = matches!(pool.lease(0, 36), Err(Error::Busy));
@@ -763,6 +774,7 @@ fn quarantine<const SM: u8>(
             && decision == Err(Error::Recovering)
             && retry == Err(Error::Recovering)
             && quarantined
+            && channel_held
             && claimed
             && fifo_held,
         "quarantine proof",

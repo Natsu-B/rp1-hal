@@ -13,6 +13,7 @@ pub(crate) use irq_wait::FifoSource;
 pub use irq_wait::{__bind_irq, __on_interrupt, Blocking, Irq};
 pub use pio_core::Program;
 pub use program::{InstallError, InstalledProgram};
+pub(crate) use sm::Machine;
 pub use sm::{
     BuildError, InitialOutput, PIOBuilder, Pins, Running, ShiftDirection, StateMachine, Stopped,
     SyncStart,

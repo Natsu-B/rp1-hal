@@ -1,6 +1,6 @@
 use rp1_hal::{
-    dma::{Channel, Lease, PioFifo, PioRequests},
-    pio::{Rx, StateMachine, Stopped, Tx},
+    dma::{Channel, Lease, PioFifo, PioRequests, PioTx},
+    pio::{Running, Rx, StateMachine, Stopped, SyncStart, Tx},
 };
 
 fn wrong_direction(ch: &mut Channel<0, PioRequests>, data: &mut Lease<'_>, rx: &mut PioFifo<Rx<0>>) {
@@ -11,7 +11,7 @@ fn channel_borrow(
     ch: &mut Channel<0, PioRequests>,
     a: &mut Lease<'_>,
     b: &mut Lease<'_>,
-    tx: &mut PioFifo<Tx<0>>,
+    tx: &mut PioTx<'_, '_, 0>,
     rx: &mut PioFifo<Rx<0>>,
 ) {
     let transfer = ch.try_start_to_pio(a, tx).unwrap();
@@ -24,7 +24,7 @@ fn fifo_borrow(
     b: &mut Channel<1, PioRequests>,
     src: &mut Lease<'_>,
     other: &mut Lease<'_>,
-    tx: &mut PioFifo<Tx<0>>,
+    tx: &mut PioTx<'_, '_, 0>,
 ) {
     let transfer = a.try_start_to_pio(src, tx).unwrap();
     let _ = b.try_start_to_pio(other, tx);
@@ -38,7 +38,7 @@ fn lease_during_transfer(ch: &mut Channel<0, PioRequests>, mut dst: Lease<'_>, m
     drop(transfer);
 }
 
-fn fifo_during_transfer(ch: &mut Channel<0, PioRequests>, mut src: Lease<'_>, mut tx: PioFifo<Tx<0>>) {
+fn fifo_during_transfer(ch: &mut Channel<0, PioRequests>, mut src: Lease<'_>, mut tx: PioTx<'_, '_, 0>) {
     let transfer = ch.try_start_to_pio(&mut src, &mut tx).unwrap();
     let _ = tx.try_cpu();
     drop(transfer);
@@ -53,6 +53,42 @@ fn sm_during_transfer(
 ) {
     let transfer = ch.try_start_from_pio(&mut rx, &mut dst).unwrap();
     let _ = sm.uninit(rx.try_into_inner().ok().unwrap(), tx);
+    drop(transfer);
+}
+
+fn mismatched_tx_machine(tx: Tx<0>, sm: StateMachine<'_, '_, 1, Running>) {
+    let _ = tx.into_dma(sm);
+}
+
+fn restart_after_tx_reservation(mut sm: StateMachine<'_, '_, 0, Stopped>, tx: Tx<0>) {
+    let endpoint = tx.into_dma(sm);
+    sm.restart();
+    drop(endpoint);
+}
+
+fn start_after_tx_reservation(sm: StateMachine<'_, '_, 0, Stopped>, tx: Tx<0>) {
+    let endpoint = tx.into_dma(sm);
+    let _ = sm.start();
+    drop(endpoint);
+}
+
+fn sync_start_after_tx_reservation(tx: PioTx<'_, '_, 0>, sm: StateMachine<'_, '_, 1, Stopped>) {
+    let _ = (tx, sm).sync_start();
+}
+
+fn stop_after_tx_reservation(sm: StateMachine<'_, '_, 0, Running>, tx: Tx<0>) {
+    let endpoint = tx.into_dma(sm);
+    let _ = sm.stop();
+    drop(endpoint);
+}
+
+fn extract_during_tx(
+    ch: &mut Channel<0, PioRequests>,
+    src: &mut Lease<'_>,
+    mut tx: PioTx<'_, '_, 0>,
+) {
+    let transfer = ch.try_start_to_pio(src, &mut tx).unwrap();
+    let _ = tx.try_into_inner();
     drop(transfer);
 }
 

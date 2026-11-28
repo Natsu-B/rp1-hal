@@ -2,17 +2,39 @@ error[E0308]: mismatched types
  --> tests/ui/pio_dma_ownership.rs:7:39
   |
 7 |     let _ = ch.try_start_to_pio(data, rx);
-  |                ----------------       ^^ expected `&mut PioFifo<Tx<_, _>>`, found `&mut PioFifo<Rx<0>>`
+  |                ----------------       ^^ expected `&mut PioTx<'_, '_, _, _>`, found `&mut PioFifo<Rx<0>>`
   |                |
   |                arguments to this method are incorrect
   |
-  = note: expected mutable reference `&mut PioFifo<rp1_hal::pio::Tx<_, _>>`
+  = note: expected mutable reference `&mut PioTx<'_, '_, _, _>`
              found mutable reference `&mut PioFifo<rp1_hal::pio::Rx<0>>`
 note: method defined here
  --> src/dma/pio.rs
   |
   |     pub fn try_start_to_pio<'t, const SM: u8, I>(
   |            ^^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+  --> tests/ui/pio_dma_ownership.rs:60:25
+   |
+60 |     let _ = tx.into_dma(sm);
+   |                -------- ^^ expected `0`, found `1`
+   |                |
+   |                arguments to this method are incorrect
+   |
+   = note: expected struct `StateMachine<'_, '_, 0, _>`
+              found struct `StateMachine<'_, '_, 1, rp1_hal::pio::Running>`
+note: method defined here
+  --> src/dma/pio.rs
+   |
+   |     pub fn into_dma<'program, 'pio, S>(
+   |            ^^^^^^^^
+
+error[E0599]: no method named `sync_start` found for tuple `(PioTx<'_, '_, 0>, StateMachine<'_, '_, 1, Stopped>)` in the current scope
+  --> tests/ui/pio_dma_ownership.rs:76:22
+   |
+76 |     let _ = (tx, sm).sync_start();
+   |                      ^^^^^^^^^^ method not found in `(PioTx<'_, '_, 0>, StateMachine<'_, '_, 1, Stopped>)`
 
 error[E0499]: cannot borrow `*ch` as mutable more than once at a time
   --> tests/ui/pio_dma_ownership.rs:18:13
@@ -79,4 +101,47 @@ error[E0505]: cannot move out of `rx` because it is borrowed
 55 |     let _ = sm.uninit(rx.try_into_inner().ok().unwrap(), tx);
    |                       ^^ move out of `rx` occurs here
 56 |     drop(transfer);
+   |          -------- borrow later used here
+
+error[E0382]: borrow of moved value: `sm`
+  --> tests/ui/pio_dma_ownership.rs:65:5
+   |
+63 | fn restart_after_tx_reservation(mut sm: StateMachine<'_, '_, 0, Stopped>, tx: Tx<0>) {
+   |                                 ------ move occurs because `sm` has type `StateMachine<'_, '_, 0, Stopped>`, which does not implement the `Copy` trait
+64 |     let endpoint = tx.into_dma(sm);
+   |                                -- value moved here
+65 |     sm.restart();
+   |     ^^ value borrowed here after move
+
+error[E0382]: use of moved value: `sm`
+  --> tests/ui/pio_dma_ownership.rs:71:13
+   |
+69 | fn start_after_tx_reservation(sm: StateMachine<'_, '_, 0, Stopped>, tx: Tx<0>) {
+   |                               -- move occurs because `sm` has type `StateMachine<'_, '_, 0, Stopped>`, which does not implement the `Copy` trait
+70 |     let endpoint = tx.into_dma(sm);
+   |                                -- value moved here
+71 |     let _ = sm.start();
+   |             ^^ value used here after move
+
+error[E0382]: use of moved value: `sm`
+  --> tests/ui/pio_dma_ownership.rs:81:13
+   |
+79 | fn stop_after_tx_reservation(sm: StateMachine<'_, '_, 0, Running>, tx: Tx<0>) {
+   |                              -- move occurs because `sm` has type `StateMachine<'_, '_, 0, rp1_hal::pio::Running>`, which does not implement the `Copy` trait
+80 |     let endpoint = tx.into_dma(sm);
+   |                                -- value moved here
+81 |     let _ = sm.stop();
+   |             ^^ value used here after move
+
+error[E0505]: cannot move out of `tx` because it is borrowed
+  --> tests/ui/pio_dma_ownership.rs:91:13
+   |
+88 |     mut tx: PioTx<'_, '_, 0>,
+   |     ------ binding `tx` declared here
+89 | ) {
+90 |     let transfer = ch.try_start_to_pio(src, &mut tx).unwrap();
+   |                                             ------- borrow of `tx` occurs here
+91 |     let _ = tx.try_into_inner();
+   |             ^^ move out of `tx` occurs here
+92 |     drop(transfer);
    |          -------- borrow later used here

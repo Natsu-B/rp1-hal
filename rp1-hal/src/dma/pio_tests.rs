@@ -74,7 +74,7 @@ fn retained_pio_request_blocks_ring_dma() {
 fn external_abort_ack_requires_pio_request_retirement() {
     let mut channel = channel();
     let mut io = fake();
-    let endpoint = endpoint(false, 0);
+    let endpoint = endpoint(true, 0);
     let status = channel_base(0) + ch::INTSTATUS;
     channel.state = State::Stopping;
     channel.gate.endpoint = Some(endpoint);
@@ -115,13 +115,16 @@ fn check_registers<const SM: u8>() {
             let pool = pool::fake_pool::<1>();
             let mut lease = pool.lease(0, words * 4).unwrap();
             let (mut tx, mut rxf) = (
-                Tx::<SM>::new(Buffers::RxTx).into_dma(),
+                PioFifo {
+                    fifo: Tx::<SM>::new(Buffers::RxTx),
+                    quarantined: false,
+                },
                 Rx::<SM>::new(Buffers::RxTx).into_dma(),
             );
             let transfer = if rx {
-                ch.start_fifo(&mut io, &mut lease, &mut rxf)
+                ch.start_fifo(&mut io, &mut lease, &mut rxf, None)
             } else {
-                ch.start_fifo(&mut io, &mut lease, &mut tx)
+                ch.start_fifo(&mut io, &mut lease, &mut tx, None)
             }
             .unwrap();
             // A rejected register mutation must unwind without touching real MMIO.
@@ -181,14 +184,21 @@ fn pio_admission_validates_join_alignment_and_quarantine_before_mmio() {
     for (offset, len, capacity) in [(1, 16, 8), (0, 15, 8), (0, 16, 0)] {
         lease.set_range(offset, len).unwrap();
         assert!(matches!(
-            ch.start_pio(&mut io, &mut lease, &mut held, capacity, endpoint(false, 0)),
+            ch.start_pio(
+                &mut io,
+                &mut lease,
+                &mut held,
+                capacity,
+                endpoint(false, 0),
+                None
+            ),
             Err(Error::Invalid)
         ));
         assert!(!held && !lease.is_quarantined());
     }
     held = true;
     assert!(matches!(
-        ch.start_pio(&mut io, &mut lease, &mut held, 8, endpoint(false, 0)),
+        ch.start_pio(&mut io, &mut lease, &mut held, 8, endpoint(false, 0), None),
         Err(Error::Busy)
     ));
     assert!(io.writes.is_empty());
@@ -202,7 +212,7 @@ fn pio_polling_accepts_completion_at_deadline_and_retires_request() {
     let mut lease = pool.lease(0, 36).unwrap();
     let mut held = false;
     let transfer = ch
-        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 3))
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 3), None)
         .unwrap();
     let mut transfer = ManuallyDrop::new(transfer);
     let deadline = Deadline::at(Instant::from_ticks(io.now + 1));
@@ -238,7 +248,7 @@ fn a_missing_request_ack_leaves_the_lease_and_fifo_quarantined() {
     let mut lease = pool.lease(0, 36).unwrap();
     let mut held = false;
     let transfer = ch
-        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(false, 3))
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(false, 3), None)
         .unwrap();
     let mut transfer = ManuallyDrop::new(transfer);
     io.stop(0, int::DMA_TFR_DONE);
@@ -262,7 +272,7 @@ fn pio_timeout_masks_request_before_stop_and_retains_late_outcome() {
     let mut lease = pool.lease(0, 36).unwrap();
     let mut held = false;
     let transfer = ch
-        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(false, 1))
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(false, 1), None)
         .unwrap();
     let mut transfer = ManuallyDrop::new(transfer);
     let deadline = Deadline::at(Instant::from_ticks(io.now + 8));
@@ -292,7 +302,7 @@ fn late_stop_proof_and_forget_do_not_release_claims() {
         let mut lease = pool.lease(0, 36).unwrap();
         let mut held = false;
         let mut transfer = ch
-            .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 0))
+            .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 0), None)
             .unwrap();
         if drop_late {
             transfer.release_on_drop(&mut io);
@@ -306,4 +316,161 @@ fn late_stop_proof_and_forget_do_not_release_claims() {
         drop(lease);
         assert!(matches!(pool.lease(0, 36), Err(Error::Busy)));
     }
+}
+
+#[test]
+fn unproven_tx_stop_halts_outputs_and_retains_the_machine() {
+    for path in ["cancel", "timeout", "drop", "bus", "abort"] {
+        with_running_tx(|mut tx| {
+            let mut io = fake();
+            io.refuse_stop = true;
+            let mut ch = channel();
+            let pool = pool::fake_pool::<1>();
+            let mut lease = pool.lease(0, 36).unwrap();
+            let mut transfer =
+                ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+            assert_eq!(transfer.poll(&mut io), None);
+            assert_ne!(crate::read(0xf000_0000) & 1, 0);
+            io.tx_stop_watch = Some((0, 12));
+            match path {
+                "cancel" => assert_eq!(
+                    transfer.cancel(&mut io, Error::Cancelled),
+                    Err(Error::Recovering)
+                ),
+                "timeout" => {
+                    let end = Deadline::at(Instant::from_ticks(io.now + 10));
+                    assert_eq!(transfer.wait_accepted(&mut io, end), Err(Error::Recovering));
+                }
+                "bus" => {
+                    io.regs
+                        .insert(channel_base(0) + ch::INTSTATUS, int::ALL_ERR);
+                    assert_eq!(transfer.poll(&mut io), None);
+                }
+                "abort" => {
+                    io.stop(0, int::CH_ABORTED);
+                    assert_eq!(transfer.poll(&mut io), Some(Err(Error::Aborted)));
+                }
+                "drop" => {}
+                _ => unreachable!(),
+            }
+            if path != "drop" {
+                assert_tx_halted();
+            }
+            transfer.release_on_drop(&mut io);
+            let _ = transfer;
+
+            assert_tx_halted();
+            if path != "abort" {
+                assert!(super::super::enabled(&mut io, 0));
+            }
+            assert!(ch.is_quarantined());
+            assert!(lease.is_quarantined());
+            assert!(tx.try_cpu().is_none());
+            assert!(tx.try_into_inner().is_err());
+        });
+    }
+}
+
+#[test]
+fn forgotten_tx_cannot_be_cancelled_through_the_channel_or_restarted() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        forget(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+
+        let before = io.writes.len();
+        assert!(ch.is_quarantined());
+        assert_eq!(ch.recover(&mut io), Err(Error::Recovering));
+        assert_eq!(ch.acknowledge_abort(&mut io), Err(Error::Recovering));
+        assert_eq!(io.writes.len(), before);
+        assert_ne!(crate::read(0xf000_0000) & 1, 0);
+        tx.stop();
+        assert_tx_halted();
+        assert!(tx.try_into_inner().is_err());
+    });
+}
+
+#[test]
+fn proven_tx_completion_allows_machine_reclamation() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        io.stop(0, int::DMA_TFR_DONE);
+        let end = Deadline::at(Instant::from_ticks(io.now + 10));
+        assert_eq!(transfer.wait_accepted(&mut io, end), Ok(()));
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+
+        assert_ne!(crate::read(0xf000_0000) & 1, 0);
+        assert!(!ch.is_quarantined() && !lease.is_quarantined());
+        let (mut stopped, _) = tx.try_into_inner().ok().unwrap();
+        assert_tx_halted();
+        stopped.restart();
+        let running = stopped.start().unwrap();
+        assert_ne!(crate::read(0xf000_0000) & 1, 0);
+        drop(running);
+    });
+}
+
+#[test]
+fn tx_ack_timeout_halts_the_machine_even_after_payload_done() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        io.stop(0, int::DMA_TFR_DONE);
+        io.accept_pio_request = false;
+        io.refuse_stop = true;
+        let end = Deadline::at(Instant::from_ticks(io.now + 10));
+        assert_eq!(transfer.wait_accepted(&mut io, end), Err(Error::Recovering));
+        assert_tx_halted();
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+
+        assert!(ch.is_quarantined());
+        assert!(lease.is_quarantined());
+        assert!(tx.try_into_inner().is_err());
+    });
+}
+
+fn assert_tx_halted() {
+    assert_eq!(crate::read(0xf000_0000) & 1, 0);
+    assert_ne!(crate::read(crate::gpio::pad(12)) & (1 << 7), 0);
+}
+
+fn with_running_tx(run: impl FnOnce(PioTx<'_, '_, 0>)) {
+    use crate::{
+        clocks::Clocks,
+        gpio::PadConfig,
+        pio::{InitialOutput, PIOBuilder, PIOExt, Pins, PioParts, PioPin, UninitStateMachine},
+        test_mmio::{Trace, record},
+    };
+    let mut trace = Trace::default();
+    trace.registers.extend([
+        (0x4001_8018, 1),       // CLK_SYS_DIV_INT
+        (0x4001_8020, 1),       // CLK_SYS_SEL: XOSC
+        (0x4001_4018, 1 << 27), // RESET_DONE
+    ]);
+    record(trace, || {
+        let clocks = Clocks::for_test(50_000_000, 50_000_000);
+        let parts = unsafe { PioParts::<1, _>::__new(UninitStateMachine::<0>::__new()) };
+        let (pio, token) = parts.split_wait(&clocks).unwrap();
+        let program = pio
+            .install(&::pio::pio_asm!("set pins, 1").program)
+            .unwrap();
+        let pin = unsafe { PioPin::<12>::__new() };
+        let (sm, _, tx) = PIOBuilder::from_installed_program(&program)
+            .set_pins(12, 1)
+            .pins(Pins::new().output(pin, PadConfig::OUTPUT_DEFAULT, InitialOutput::Low))
+            .build(token)
+            .unwrap();
+        run(tx.into_dma(sm.start().unwrap()));
+    });
 }

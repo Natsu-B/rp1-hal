@@ -421,7 +421,7 @@ pub struct StateMachine<'program, 'pio, const N: u8, State> {
     state: PhantomData<State>,
 }
 
-struct Machine<'program, 'pio> {
+pub(crate) struct Machine<'program, 'pio> {
     n: u8,
     program: &'program InstalledProgram<'pio>,
     pins: Pins,
@@ -441,6 +441,12 @@ impl Machine<'_, '_> {
         self.output(false);
         control(0, 1 << self.n, 0, 0);
         self.running = false;
+    }
+
+    pub(crate) fn halt(&mut self) {
+        if self.running {
+            self.stop();
+        }
     }
 
     fn clear_flags(&self) {
@@ -491,14 +497,16 @@ impl Machine<'_, '_> {
 
 impl Drop for Machine<'_, '_> {
     fn drop(&mut self) {
-        if self.running {
-            self.stop();
-        }
+        self.halt();
         // Without both FIFO handles, leave the program allocation quarantined.
     }
 }
 
 impl<'program, 'pio, const N: u8, State> StateMachine<'program, 'pio, N, State> {
+    pub(crate) fn into_machine(self) -> Machine<'program, 'pio> {
+        self.machine
+    }
+
     /// Current instruction address in the block's instruction memory.
     pub fn instruction_address(&self) -> u8 {
         read(sm_reg(N, ADDR)) as u8
@@ -519,6 +527,14 @@ impl<'program, 'pio, const N: u8, State> StateMachine<'program, 'pio, N, State> 
 }
 
 impl<'program, 'pio, const N: u8> StateMachine<'program, 'pio, N, Stopped> {
+    pub(crate) fn from_machine(mut machine: Machine<'program, 'pio>) -> Self {
+        machine.halt();
+        Self {
+            machine,
+            state: PhantomData,
+        }
+    }
+
     /// Start or resume the SM, preserving its PC and FIFO contents.
     pub fn start(
         mut self,
