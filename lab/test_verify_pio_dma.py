@@ -23,12 +23,14 @@ def fixture():
                 for n in (1, 7, 8, 9, 257):
                     lines.append(
                         f"PIO_D_FIFO run={run} sm={sm} rx={rx} words={n} count=100 total_words={100*n}"
-                        " blocked_min=1000 blocked_max=1002 b_start=1 b_stop=1002 masked_min=1000 masked_max=1004 m_start=2 m_stop=1003 min=0 max=10000 start=1 stop=10000"
+                        " blocked_min=1000 blocked_max=1002 b_start=1 b_stop=1002 b_max_start=1 b_max_stop=1002"
+                        " masked_min=1000 masked_max=1004 m_start=2 m_stop=1003 m_max_start=2 m_max_stop=1005"
+                        " min=0 max=10000 min_start=1 min_stop=2 start=1 stop=10000"
                         " progress=0 content=0 guard=0 fdebug=0"
                     )
             lines.append(
                 f"PIO_D_ABORT run={run} sm={sm} count=25 words=257 min=0 max=257 partials=24"
-                " max_us=1000 reuse=25 guard=0 fdebug=0"
+                " min_us=10 max_us=1000 min_start=1 min_stop=12 start=1 stop=1000 reuse=25 guard=0 fdebug=0"
             )
         lines.append(f"PIO_D_END run={run} pass=1 start=0 end=20000000 stack_free=64 error=None")
     lines += [
@@ -51,6 +53,8 @@ class GateD(unittest.TestCase):
             ("blocked_min=1000", "blocked_min=999"),
             ("masked_min=1000", "masked_min=999"),
             ("max=10000", "max=10001"),
+            ("b_max_start=1", "b_max_start=2"),
+            ("min_us=10", "min_us=11"),
             ("progress=0", "progress=1"),
             ("content=0", "content=1"),
             ("guard=0", "guard=1"),

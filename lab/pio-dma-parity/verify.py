@@ -24,6 +24,14 @@ def elapsed(start, stop):
     return (stop - start) & 0xFFFF_FFFF
 
 
+def measured_range(row, low, high, low_prefix, high_prefix):
+    lower, upper = int(row[low]), int(row[high])
+    early = elapsed(int(row[low_prefix + "start"]), int(row[low_prefix + "stop"]))
+    late = elapsed(int(row[high_prefix + "start"]), int(row[high_prefix + "stop"]))
+    assert lower == max(early - 1, 0) and upper == late + 1, row
+    return lower, upper
+
+
 def verify(output):
     records = {}
     for marker, body in re.findall(r"\bPIO_D_(\w+) ([^\n]*)", without_printk(output)):
@@ -61,20 +69,19 @@ def verify(output):
             assert 0 <= int(abort["min"]) <= int(abort["max"]) <= 257, abort
             assert 0 <= int(abort["partials"]) <= 25, abort
             partials += int(abort["partials"])
-            stop = int(abort["max_us"])
-            assert 0 <= stop <= 1_000, abort
+            earliest, stop = measured_range(abort, "min_us", "max_us", "min_", "")
+            assert 0 <= earliest <= stop <= 1_000, abort
             stop_max = max(stop_max, stop)
             for rx in (0, 1):
                 for words in (1, 7, 8, 9, 257):
                     fifo = take(("FIFO", run, sm, rx, words), count=100, total_words=100 * words,
                                 progress=0, content=0, guard=0, fdebug=0)
                     for key, prefix in (("blocked", "b"), ("masked", "m")):
-                        low, high = int(fifo[f"{key}_min"]), int(fifo[f"{key}_max"])
-                        start, stop = int(fifo[f"{prefix}_start"]), int(fifo[f"{prefix}_stop"])
-                        assert 1_000 <= low <= high and elapsed(start, stop) - 1 == low, fifo
-                    lower, upper = int(fifo["min"]), int(fifo["max"])
+                        low, high = measured_range(fifo, f"{key}_min", f"{key}_max",
+                                                   f"{prefix}_", f"{prefix}_max_")
+                        assert 1_000 <= low <= high, fifo
+                    lower, upper = measured_range(fifo, "min", "max", "min_", "")
                     assert 0 <= lower <= upper <= 10_000, fifo
-                    assert elapsed(int(fifo["start"]), int(fifo["stop"])) + 1 == upper, fifo
                     min_us = min(min_us, lower)
                     max_us = max(max_us, upper)
         assert partials > 0, ("no transfers stopped after a proper prefix", run)

@@ -545,9 +545,10 @@ fn run_sm<const SM: u8>(
         }
     }
     let mut min = usize::MAX;
-    let (mut max, mut worst, mut partials) = (0, 0, 0);
+    let (mut max, mut partials) = (0, 0);
+    let mut stops = Range::new();
     for i in 0..ABORTS_PER_SM {
-        let (next, prefix, stop_us) = abort(
+        let (next, prefix, stop) = abort(
             sm,
             &mut rx,
             &mut tx,
@@ -560,10 +561,10 @@ fn run_sm<const SM: u8>(
         sm = next;
         min = min.min(prefix);
         max = max.max(prefix);
-        worst = worst.max(stop_us);
+        stops.add(stop);
         partials += u32::from((1..257).contains(&prefix));
     }
-    log_abort(run, SM, min, max, worst, partials);
+    log_abort(run, SM, min, max, stops, partials);
     let (token, _) = sm.uninit(
         rx.try_into_inner().ok().unwrap(),
         tx.try_into_inner().ok().unwrap(),
@@ -596,16 +597,21 @@ fn trial_fail(
 
 #[inline(never)]
 fn log_fifo(run: u32, sm: u8, inbound: bool, n: usize, [done, blocked, masked]: [Range; 3]) {
-    log!("PIO_D_FIFO run={run} sm={sm} rx={} words={n} count={TRIALS} total_words={} blocked_min={} blocked_max={} b_start={} b_stop={} masked_min={} masked_max={} m_start={} m_stop={} min={} max={} start={} stop={} progress=0 content=0 guard=0 fdebug=0\n",
+    log!("PIO_D_FIFO run={run} sm={sm} rx={} words={n} count={TRIALS} total_words={} blocked_min={} blocked_max={} b_start={} b_stop={} b_max_start={} b_max_stop={} masked_min={} masked_max={} m_start={} m_stop={} m_max_start={} m_max_stop={} min={} max={} min_start={} min_stop={} start={} stop={} progress=0 content=0 guard=0 fdebug=0\n",
         u8::from(inbound), n * TRIALS as usize,
         blocked.min.lower(), blocked.max.upper(), blocked.min.start, blocked.min.stop,
+        blocked.max.start, blocked.max.stop,
         masked.min.lower(), masked.max.upper(), masked.min.start, masked.min.stop,
-        done.min.lower(), done.max.upper(), done.max.start, done.max.stop).unwrap();
+        masked.max.start, masked.max.stop,
+        done.min.lower(), done.max.upper(), done.min.start, done.min.stop,
+        done.max.start, done.max.stop).unwrap();
 }
 
 #[inline(never)]
-fn log_abort(run: u32, sm: u8, min: usize, max: usize, worst: u32, partials: u32) {
-    log!("PIO_D_ABORT run={run} sm={sm} count={ABORTS_PER_SM} words=257 min={min} max={max} partials={partials} max_us={worst} reuse={ABORTS_PER_SM} guard=0 fdebug=0\n").unwrap();
+fn log_abort(run: u32, sm: u8, min: usize, max: usize, stops: Range, partials: u32) {
+    log!("PIO_D_ABORT run={run} sm={sm} count={ABORTS_PER_SM} words=257 min={min} max={max} partials={partials} min_us={} max_us={} min_start={} min_stop={} start={} stop={} reuse={ABORTS_PER_SM} guard=0 fdebug=0\n",
+        stops.min.lower(), stops.max.upper(), stops.min.start, stops.min.stop,
+        stops.max.start, stops.max.stop).unwrap();
 }
 
 #[inline(never)]
@@ -618,12 +624,12 @@ fn abort<'a, 'b, const SM: u8>(
     wait: &mut WaitTimer,
     seed: u32,
     trial: u32,
-) -> Checked<(Machine<'a, 'b, SM>, usize, u32)> {
+) -> Checked<(Machine<'a, 'b, SM>, usize, Sample)> {
     prepare(lease, 257, seed, true)?;
     let running = sm.start().map_err(|_| "abort SM start")?;
     let transfer = dma_error(dma.try_start_from_pio(rx, lease), "abort start")?;
     let tx = tx.try_cpu().ok_or("TX held")?;
-    let stop_us = cancel_probe(transfer, tx, SM, wait, seed, trial)?;
+    let stop = cancel_probe(transfer, tx, SM, wait, seed, trial)?;
     check(read(ctrl(SM, true)) & DREQ_EN == 0, "abort DREQ retired")?;
     let prefix = verify_memory(lease, 257, seed, true)?;
     // Give pending FIFO work an opportunity to surface before checking the stopped buffer again.
@@ -644,7 +650,7 @@ fn abort<'a, 'b, const SM: u8>(
     let transfer = dma_error(dma.try_start_from_pio(rx, lease), "reused channel start")?;
     complete_reuse(transfer, tx, seed)?;
     verify_memory(lease, 1, seed, false)?;
-    Ok((running.stop(), prefix, stop_us))
+    Ok((running.stop(), prefix, stop))
 }
 
 #[inline(never)]
@@ -665,7 +671,7 @@ fn cancel_probe(
     wait: &mut WaitTimer,
     seed: u32,
     trial: u32,
-) -> Checked<u32> {
+) -> Checked<Sample> {
     let mut sent = 0;
     let stimulus = (trial * 7 % 23) as usize;
     until(
@@ -681,13 +687,16 @@ fn cancel_probe(
     let end = deadline(900);
     let start = tick();
     dma_error(transfer.cancel_until(wait, end), "abort stop")?;
-    let stop_us = elapsed(start, tick()) + 1;
+    let sample = Sample {
+        start,
+        stop: tick(),
+    };
     check(
-        stop_us <= WINDOW && (transfer.terminal_status() & int::CH_DISABLED != 0),
+        sample.upper() <= WINDOW && (transfer.terminal_status() & int::CH_DISABLED != 0),
         "abort proof",
     )?;
     reclaim(transfer, Err(Error::Cancelled))?;
-    Ok(stop_us)
+    Ok(sample)
 }
 
 fn quarantine<const SM: u8>(
