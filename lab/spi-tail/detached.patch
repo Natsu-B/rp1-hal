@@ -1,0 +1,80 @@
+--- a/lab/spi-tail/Cargo.toml
++++ b/lab/spi-tail/Cargo.toml
+@@ -6,9 +6,13 @@
+
+ [[bin]]
+ name = "spi-tail"
++path = "src/spi25.rs"
+ test = false
+ bench = false
+
++[features]
++loaded = []
++
+ [dependencies]
+ embedded-hal = "1"
+ rp1-hal = { path = "../../rp1-hal" }
+@@ -22,11 +26,10 @@
+ schema = 2
+ board = "rpi-cm5"
+ clock = { authority = "rp1", clk_sys_hz = 200000000 }
+-log = { sink = "uart0", baudrate = 115200 }
++linux.keep = {}
+ stack = { proc0 = "6KiB" }
+
+ [package.metadata.rp1.proc0]
+-spi0 = { sck = 11, mosi = 10, miso = 9 }
+-spi1 = { sck = 21, mosi = 20, miso = 19 }
+-spi3 = { sck = 7, mosi = 6, miso = 5 }
++spi2 = { sck = 3, mosi = 2, miso = 1 }
++spi5 = { sck = 15, mosi = 14, miso = 13 }
+ wait_timer = "ALARM1"
+--- a/lab/spi-tail/build.rs
++++ b/lab/spi-tail/build.rs
+@@ -4,7 +4,7 @@
+     rp1_build::configure_with_manifest(Path::new("Cargo.toml"), &[]).unwrap();
+     let generated = Path::new(&env::var_os("OUT_DIR").unwrap()).join("rp1.rs");
+     let mut source = fs::read_to_string(&generated).unwrap();
+-    for n in [0, 1, 3] {
++    for n in [2, 5] {
+         let call = format!("unsafe {{ ::rp1_hal::spi::__on_interrupt::<{n}, 0>() }}");
+         assert_eq!(source.matches(&format!("{call};")).count(), 1);
+         source = source.replace(&format!("{call};"), &format!("crate::device(|| {call});"));
+--- a/rp1-hal/src/gpio.rs
++++ b/rp1-hal/src/gpio.rs
+@@ -257,8 +257,7 @@
+     pub(crate) fn release(self) -> Pin<N> {
+         Pin { _mode: PhantomData }
+     }
+-    /// Host tests: the state type without touching the registers.
+-    #[cfg(test)]
++    /// Retype without accessing MMIO.
+     pub(crate) fn assume<M2>(self) -> Pin<N, M2> {
+         Pin { _mode: PhantomData }
+     }
+--- a/rp1-hal/src/spi.rs
++++ b/rp1-hal/src/spi.rs
+@@ -139,11 +139,6 @@
+ pub trait Miso<const N: u8>: sealed::Pin {
+     const FUNC: u8;
+ }
+-/// Outputs: input enable, 8 mA, Schmitt, fast slew. MISO: input enable, pull-down, Schmitt; also
+-/// the pad state while the mux switches (output disabled).
+-const OUT_PAD: u32 = 0x63;
+-const IN_PAD: u32 = 0x46;
+-
+ /// A frame word: the low `frame_bits` bits are shifted, MSB first.
+ pub trait Word: sealed::Word + Copy + 'static {
+     const BITS: u8;
+@@ -424,10 +419,6 @@
+         InitError<N, PinTuple<SCK, MOSI, MISO>, I>,
+     > {
+         self.init_on(&mut Mmio::new(N), clocks, config, |(sck, mosi, miso)| {
+-            (
+-                sck.into_alternate(<Pin<SCK> as Sck<N>>::FUNC, IN_PAD, OUT_PAD),
+-                mosi.into_alternate(<Pin<MOSI> as Mosi<N>>::FUNC, IN_PAD, OUT_PAD),
+-                miso.into_alternate(<Pin<MISO> as Miso<N>>::FUNC, IN_PAD, IN_PAD),
+-            )
++            (sck.assume(), mosi.assume(), miso.assume())
+         })
+     }

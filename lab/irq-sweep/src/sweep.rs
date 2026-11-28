@@ -158,8 +158,7 @@ const SPI1_PINS: [Pin; 7] = {
 };
 
 /// The lines whose number is an estimate and whose block can be raised without a pin, a
-/// transfer or another owner's state. The others (DMA 40, SPI5 24, PIO 50/51, CLOCKS 59,
-/// VBUS 60) have no safe stimulus yet and must stay out.
+/// transfer or another owner's state with the standalone sweep image.
 pub const TABLE: &[Line] = &[
     Line {
         irq: 7,
@@ -235,6 +234,28 @@ const _: () = {
         i += 1;
     }
 };
+
+#[allow(dead_code)]
+pub const SPI25: &[Line] = &[
+    Line {
+        irq: 21,
+        name: "spi2",
+        source: &Spi {
+            base: 0x4005_8000,
+            reset: Reset { bank: 1, bit: 12 },
+            pins: &not([0, 1, 2, 3, 24], 8),
+        },
+    },
+    Line {
+        irq: 24,
+        name: "spi5",
+        source: &Spi {
+            base: 0x4006_4000,
+            reset: Reset { bank: 1, bit: 15 },
+            pins: &not([12, 13, 14, 15, 26], 8),
+        },
+    },
+];
 
 const NVIC_ISER: usize = 0xe000_e100;
 const NVIC_ISPR: usize = 0xe000_e200;
@@ -599,19 +620,19 @@ fn report(
 /// Runs the whole table and prints one `IRQ_SWEEP` line per entry between `IRQ_SWEEP_BEGIN`
 /// and `IRQ_SWEEP_END`. Nothing runs unless every NVIC line of this core is disabled: that is
 /// what makes an unexpected route harmless.
-pub fn run() {
+pub fn run(table: &[Line]) {
     let start = now();
     let enabled = words(NVIC_ISER);
     mark!(
         "IRQ_SWEEP_BEGIN lines={} iser={:08x},{:08x} ispr={:08x},{:08x}",
-        TABLE.len(),
+        table.len(),
         enabled[0],
         enabled[1],
         rd(NVIC_ISPR),
         rd(NVIC_ISPR + 4)
     );
     let mut blocked = (enabled != [0; 2]).then_some(Why::new("irq_enabled"));
-    for line in TABLE {
+    for line in table {
         match blocked {
             None => {
                 if let Verdict::Abort(_) = sweep_line(line) {
@@ -640,7 +661,7 @@ pub fn run() {
     let enabled = words(NVIC_ISER);
     mark!(
         "IRQ_SWEEP_END lines={} iser={:08x},{:08x} us={}",
-        TABLE.len(),
+        table.len(),
         enabled[0],
         enabled[1],
         now().wrapping_sub(start)

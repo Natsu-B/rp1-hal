@@ -193,6 +193,8 @@ struct Span {
 
 #[derive(Default)]
 pub(super) struct Summary {
+    pub(super) irq57: usize,
+    pub(super) max_residual: u32,
     pub(super) preempted: usize,
     pub(super) failed: usize,
     pub(super) max_plain: u32,
@@ -208,6 +210,17 @@ pub(super) struct Flush {
 }
 
 pub(super) fn assess(totals: &mut Summary, hz: u32, trial: usize, flush: Flush) -> u8 {
+    assess_limit(totals, hz, trial, flush, 3, false).0
+}
+
+pub(super) fn assess_limit(
+    totals: &mut Summary,
+    hz: u32,
+    trial: usize,
+    flush: Flush,
+    limit: u32,
+    compact: bool,
+) -> (u8, u32) {
     let Flush {
         start,
         returned,
@@ -260,6 +273,11 @@ pub(super) fn assess(totals: &mut Summary, hz: u32, trial: usize, flush: Flush) 
         credited += end.saturating_sub(begin);
         through = through.max(end);
     }
+    let entries57 = spans.iter().filter(|span| span.irq == 57).count();
+    let first_overlap = totals.irq57 == 0 && entries57 != 0;
+    totals.irq57 += entries57;
+    let residual = upper.saturating_sub(credited);
+    totals.max_residual = totals.max_residual.max(residual);
     let preempted = credited != 0;
     if preempted {
         totals.preempted += 1;
@@ -267,9 +285,14 @@ pub(super) fn assess(totals: &mut Summary, hz: u32, trial: usize, flush: Flush) 
     } else {
         totals.max_plain = totals.max_plain.max(upper);
     }
-    let pass = bracket && !overflow && upper <= 3 + credited;
+    let pass = bracket && !overflow && residual <= limit;
+    let first_failure = !pass && totals.failed == 0;
     totals.failed += usize::from(!pass);
-    if !spans.is_empty() || !pass {
+    if if compact {
+        first_overlap || first_failure
+    } else {
+        !spans.is_empty() || !pass
+    } {
         log!(
             "ATTR_SAMPLE hz={hz} trial={trial} start={start} busy={last_busy} idle={first_idle} returned={returned} upper={upper} credit={credited} tail_alarms={tail_alarms} irq53_count={} irq57_count={} overflow={} pass={}\n",
             counts[0], counts[1], u8::from(overflow), u8::from(pass),
@@ -285,7 +308,7 @@ pub(super) fn assess(totals: &mut Summary, hz: u32, trial: usize, flush: Flush) 
             .unwrap();
         }
     }
-    upper.min(255) as u8
+    (upper.min(255) as u8, residual)
 }
 
 pub(super) fn platform_totals() {

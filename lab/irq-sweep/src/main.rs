@@ -65,7 +65,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         // value that usually does (it includes the PERSTn and link waits), though a 32-bit
         // hash is not guaranteed unique either.
         NONCE.store(hash(&[started, reg::now()]), Relaxed);
-        sweep::run();
+        sweep::run(sweep::TABLE);
     });
     let sys = match sys {
         Ok(sys) => sys,

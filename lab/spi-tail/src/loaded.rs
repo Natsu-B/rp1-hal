@@ -1,0 +1,120 @@
+//! Clock-summary workload cohorts, with both SPI controllers on proc0.
+use super::{Case, CompletePins, WaitTimer, capture, log, now, pad_end, pad_start, platform_trace};
+use rp1_hal::platform::{self, Pcie};
+
+const HZ: u32 = 1_000_000;
+const TRIALS: usize = 9_000;
+const GAP_US: u32 = 3_000;
+
+#[derive(Default)]
+pub(super) struct Samples {
+    hist: [u32; 18],
+    pending: u32,
+    entries: u32,
+    scope_max: u32,
+}
+
+impl Samples {
+    pub(super) fn residual(&mut self, residual: u32) {
+        self.hist[residual.min(17) as usize] += 1;
+    }
+
+    pub(super) fn deferred_scope(
+        &mut self,
+        instance: u8,
+        trial: usize,
+        start: u32,
+        end: u32,
+        pending: bool,
+        entries: u32,
+    ) {
+        self.entries += entries;
+        self.scope_max = self.scope_max.max(end.wrapping_sub(start));
+        if pending {
+            if self.pending == 0 {
+                log!("LOAD_PENDING instance={instance} trial={trial} start={start} end={end}\n")
+                    .unwrap();
+            }
+            self.pending += 1;
+        }
+    }
+}
+
+pub(super) fn scmi_pending() -> bool {
+    // Disabled NVIC lines still latch a request.
+    unsafe { (0xe000_e204 as *const u32).read_volatile() & (1 << (57 - 32)) != 0 }
+}
+
+fn report<const N: u8, P: CompletePins<N>>(case: &mut Case<N, P>) {
+    let stats = core::mem::take(&mut case.stats);
+    let samples = core::mem::take(&mut case.load);
+    log!(
+        "LOAD_RESULT instance={N} failed={} max_residual={} max_plain={} max_credited_raw={} irq57={} pending={} deferred_entries={} scope_max={} tails={} ge17={} hist=",
+        stats.failed, stats.max_residual, stats.max_plain, stats.max_preempted, stats.irq57,
+        samples.pending, samples.entries, samples.scope_max, case.tails, case.over_16,
+    ).unwrap();
+    case.tails = 0;
+    case.over_16 = 0;
+    for (value, count) in samples.hist.into_iter().enumerate() {
+        if value != 0 {
+            log!(",").unwrap();
+        }
+        log!("{count}").unwrap();
+    }
+    log!("\n").unwrap();
+}
+
+pub(super) fn run<P2: CompletePins<2>, P5: CompletePins<5>>(
+    spi2: &mut Case<2, P2>,
+    spi5: &mut Case<5, P5>,
+    timer: &mut WaitTimer,
+    pcie: &Pcie,
+    sys_hz: u32,
+) {
+    for (mode, terminal, trigger) in [
+        ("default", "SPI25_AWAIT_DEFAULT", *b"SPID"),
+        ("deferred", "SPI25_AWAIT_DEFERRED", *b"SPIF"),
+    ] {
+        platform_trace::wait_for_host(terminal, u32::from_le_bytes(trigger));
+        capture::init();
+        let before = pad_start(mode);
+        spi2.rate(timer, HZ, sys_hz).unwrap();
+        spi5.rate(timer, HZ, sys_hz).unwrap();
+        platform_trace::inventory(&[21, 24], &[27]);
+        let defer = (mode == "deferred").then_some(pcie);
+        let stats = platform::scmi_stats(pcie);
+        log!(
+            "LOAD_BEGIN mode={mode} tick={} entries={} requests={} duplicates={} spurious={}\n",
+            now(),
+            platform_trace::scmi_entries(),
+            stats.requests,
+            stats.duplicates,
+            stats.spurious57
+        )
+        .unwrap();
+        for trial in 0..TRIALS {
+            spi2.flush(timer, HZ, trial, defer).unwrap();
+            // Four scopes of at most 600 us fit the SCMI budget in any 10 ms.
+            pause();
+            spi5.flush(timer, HZ, trial, defer).unwrap();
+            pause();
+        }
+        let stats = platform::scmi_stats(pcie);
+        log!(
+            "LOAD_END mode={mode} tick={} entries={} requests={} duplicates={} spurious={} gap_us={GAP_US}\n",
+            now(), platform_trace::scmi_entries(), stats.requests, stats.duplicates, stats.spurious57,
+        ).unwrap();
+        report(spi2);
+        report(spi5);
+        platform_trace::platform_totals();
+        platform_trace::inventory(&[21, 24], &[27]);
+        pad_end(mode, &before);
+    }
+}
+
+fn pause() {
+    let start = now();
+    while now().wrapping_sub(start) < GAP_US {
+        core::hint::spin_loop();
+    }
+}
