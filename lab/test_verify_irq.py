@@ -568,7 +568,11 @@ class VerifySweep(unittest.TestCase):
     def test_table_matches_the_firmware_source(self):
         import re
         source = pathlib.Path(__file__).with_name("irq-sweep").joinpath("src/sweep.rs").read_text()
-        table = {int(irq): name for irq, name in re.findall(r'irq: (\d+),\s+name: "(\w+)"', source)}
+        standalone = re.search(r"^pub const TABLE: &\[Line\] = &\[(.*?)^\];", source, re.M | re.S)
+        self.assertIsNotNone(standalone)
+        table = {int(irq): name for irq, name in re.findall(
+            r'irq: (\d+),\s+name: "(\w+)"', standalone.group(1)
+        )}
         self.assertEqual(table, v.SWEEP_TABLE)
 
     def test_records_match_the_firmware_source(self):
