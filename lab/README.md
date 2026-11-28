@@ -872,13 +872,15 @@ From the repository root, stage a committed revision with
 `$stage`. In `$stage/source`, build
 `cargo rp1 build --locked -p spi-tail --target thumbv7m-none-eabi --release`
 for the unloaded qualification. Add `--features loaded` for the
-clock-summary workloads. The loaded firmware and verifier take the
-launch-to-return interval from `lab/spi-tail/harness/HW-BOUNDS.md`. Verify the staged harness with
+clock-summary workloads, or `--features phase-sweep` for the qualifying
+divider, launch and proc1 sampling sweep. The loaded firmware and verifier
+take the launch-to-return interval from `lab/spi-tail/harness/HW-BOUNDS.md`. Verify the staged harness with
 `sha256sum --strict -c SHA256SUMS` in `$stage/harness`.
 Run `python3 verify.py CAPTURE_DIR [BOOT ...]` for the unloaded payloads or
 `python3 verify-loaded.py BOOT_DIR [BOOT_DIR ...]` for the loaded payloads and
-SCMI transfers. The UART10 transport uses `dump.py` with `read32.so` built
-from `read32.c` for the Linux target.
+SCMI transfers. Run `python3 verify-phase.py BOOT_DIR [BOOT_DIR ...]` on
+phase-sweep payloads to check phase coverage. The UART10 transport uses
+`dump.py` with `read32.so` built from `read32.c` for the Linux target.
 
 Drain each marker with `python3 dump.py MARKER` and decode the UART packet
 with `python3 wire.py CAPTURE MARKER` before sending the next trigger. Write the trigger

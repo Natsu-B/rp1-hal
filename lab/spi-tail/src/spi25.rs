@@ -24,6 +24,8 @@ rp1_rt::bind!();
 #[path = "../../irq-sweep/src/blocks.rs"]
 mod blocks;
 mod capture;
+#[cfg(feature = "phase-sweep")]
+mod cycles;
 #[cfg(feature = "loaded")]
 mod loaded;
 mod pads;
@@ -86,6 +88,8 @@ fn device(dispatch: impl FnOnce() -> u32) {
 
 #[inline(always)]
 fn alarm() {
+    #[cfg(feature = "phase-sweep")]
+    cycles::record_alarm();
     // SAFETY: this wraps the generated ISR for this build's ALARM1.
     unsafe { WaitTimer::__on_interrupt::<1>() };
     ALARMS.store(ALARMS.load(Relaxed) + 1, Relaxed);
@@ -164,6 +168,12 @@ impl<const N: u8, P: CompletePins<N>> Case<N, P> {
         let select = self.reg(offset_of!(pac::dw_ssi::RegisterBlock, ser));
         let status = self.reg(offset_of!(pac::dw_ssi::RegisterBlock, sr));
         unsafe { select.write_volatile(0) };
+        #[cfg(feature = "phase-sweep")]
+        if defer.is_some() {
+            let enable = self.reg(offset_of!(pac::dw_ssi::RegisterBlock, ssienr));
+            unsafe { enable.write_volatile(0) };
+            cycles::enable_shifter(enable, trial);
+        }
         for word in 0..depth as u8 {
             assert_eq!(self.spi.try_write_word(word)?, Try::Ready(()));
         }
@@ -174,19 +184,46 @@ impl<const N: u8, P: CompletePins<N>> Case<N, P> {
         let fault = FAULT.load(Relaxed);
         let alarms = ALARMS.load(Relaxed);
         let end = Deadline::after(100.millis())?;
-        let window = idle_probe::arm(status, burst_us);
+        let window = idle_probe::arm(
+            status,
+            burst_us,
+            #[cfg(feature = "phase-sweep")]
+            trial,
+        );
         let mut timed_flush = || {
-            let launch = now();
-            unsafe { select.write_volatile(1) };
+            #[cfg(feature = "phase-sweep")]
+            let (launch, cycle_launch) = if defer.is_some() {
+                let (stamp, reference) = cycles::launch(select, trial);
+                (stamp.tick, Some((reference, stamp)))
+            } else {
+                let launch = now();
+                unsafe { select.write_volatile(1) };
+                (launch, None)
+            };
+            #[cfg(not(feature = "phase-sweep"))]
+            let launch = {
+                let launch = now();
+                unsafe { select.write_volatile(1) };
+                launch
+            };
             let start = platform_trace::begin();
             let result = self.spi.blocking(timer).flush_until(end);
+            #[cfg(not(feature = "phase-sweep"))]
             let returned = platform_trace::end();
-            (launch, start, result, returned)
+            #[cfg(feature = "phase-sweep")]
+            let stamp = cycles::stamp();
+            #[cfg(feature = "phase-sweep")]
+            let returned = platform_trace::end_at(stamp.tick);
+            #[cfg(not(feature = "phase-sweep"))]
+            let timing = (launch, start, result, returned);
+            #[cfg(feature = "phase-sweep")]
+            let timing = (launch, start, result, returned, cycle_launch, stamp);
+            timing
         };
         #[cfg(not(feature = "loaded"))]
         let (launch, start, result, returned) = timed_flush();
         #[cfg(feature = "loaded")]
-        let (launch, start, result, returned) = if let Some(pcie) = defer {
+        let timing = if let Some(pcie) = defer {
             let scope_start = now();
             let (timing, pending, entries) = rp1_hal::platform::with_scmi_deferred(pcie, || {
                 let entries = platform_trace::scmi_entries();
@@ -201,6 +238,10 @@ impl<const N: u8, P: CompletePins<N>> Case<N, P> {
         } else {
             timed_flush()
         };
+        #[cfg(all(feature = "loaded", not(feature = "phase-sweep")))]
+        let (launch, start, result, returned) = timing;
+        #[cfg(feature = "phase-sweep")]
+        let (launch, start, result, returned, cycle_launch, stamp) = timing;
         result?;
         let (last_busy, first_idle) = idle_probe::bracket(window, returned);
         let tail_alarms = ALARMS.load(Relaxed) - alarms;
@@ -238,6 +279,10 @@ impl<const N: u8, P: CompletePins<N>> Case<N, P> {
             let (upper, residual) =
                 platform_trace::assess_limit(&mut self.stats, hz, key, flush, limit, true);
             self.load.residual(residual);
+            #[cfg(feature = "phase-sweep")]
+            if let Some((reference, launch_stamp)) = cycle_launch {
+                cycles::observe(N, trial, reference, launch_stamp, stamp);
+            }
             upper
         };
         self.over_16 += usize::from(upper >= 17);
@@ -364,6 +409,8 @@ fn pad_end(window: &str, before: &pads::Pads) {
 
 #[entry(proc0)]
 fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
+    #[cfg(feature = "phase-sweep")]
+    cycles::init();
     capture::init();
     let sys = rp1::platform::__init_before_link(&mut core, p.platform, |_| {
         pad_start("bringup");

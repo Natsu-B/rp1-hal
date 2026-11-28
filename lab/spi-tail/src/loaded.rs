@@ -81,6 +81,10 @@ fn report<const N: u8, P: CompletePins<N>>(case: &mut Case<N, P>) {
         log!("{count}").unwrap();
     }
     log!("\n").unwrap();
+    #[cfg(feature = "phase-sweep")]
+    if samples.scope_max != 0 {
+        super::cycles::report(N);
+    }
 }
 
 pub(super) fn run<P2: CompletePins<2>, P5: CompletePins<5>>(

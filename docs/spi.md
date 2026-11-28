@@ -204,9 +204,10 @@ of [503, 603) µs from the same bounds file. The historical fixture used
 
 HW (2026-11-29, two phase-swept cold boots).
 Linux clock-summary reads drove SCMI traffic during 9,000 flushes per
-mode, controller and boot in detached 1 MHz loopback. The deferred
-fixture independently shifted SSI enable, SER launch and proc1 sampling
-in 20-cycle steps. The measurements covered the earlier late-comparator
+mode, controller and boot in detached 1 MHz loopback. The qualifying sweep
+is available in the detached `lab/spi-tail` build with `--features phase-sweep`.
+It independently shifted SSI enable, SER launch and proc1 sampling in
+20-cycle steps for the deferred measurements. This covered the earlier late-comparator
 phase on both controllers in both boots.
 
 | Loaded path | SPI2 p99 / max (µs) | SPI5 p99 / max (µs) | Launch to return (µs) |
