@@ -49,8 +49,9 @@ def verify(output):
                     stop_max = max(stop_max, stop)
                     assert stop <= 1000 and 0 <= row["prefix"] <= words, row
                     assert row["en"] & (1 << 7) and row["status"] == 0, row
+                    assert 0 < row["sar"] - row["source"] <= words * 4, row
                     assert row["terminal"] & (DISABLED | DONE) and not row["terminal"] & ABORTED, row
-                    assert row["marker"] == trial % 3, row
+                    assert row["marker"] == (0 if words == 257 else trial % 3), row
                     assert row["guard"] == row["fdebug"] == row["late"] == 0 and row["reuse"] == 1, row
                     if words == 257:
                         prefixes.append(row["prefix"])

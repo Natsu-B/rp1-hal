@@ -80,9 +80,10 @@ class GateD(unittest.TestCase):
                 for words in tx_verifier.WORDS:
                     for trial in range(10):
                         lines.append(
-                            f"PIO_TX_ABORT run={run} sm={sm} words={words} trial={trial} marker={trial % 3}"
+                            f"PIO_TX_ABORT run={run} sm={sm} words={words} trial={trial}"
+                            f" marker={0 if words == 257 else trial % 3}"
                             " start=1 stop=7 terminal=1073741824 prefix=1 en=128 status=0"
-                            " guard=0 fdebug=0 late=0 reuse=1"
+                            " sar=104 source=100 guard=0 fdebug=0 late=0 reuse=1"
                         )
             for kind, count in (("ref", 8), ("cal", 16), ("tx", 8)):
                 for up in (0, 1):

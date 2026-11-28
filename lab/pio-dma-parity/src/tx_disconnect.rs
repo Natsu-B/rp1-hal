@@ -43,6 +43,10 @@ fn pad_safe() -> bool {
     read(PAD22) & 0xcc == 0xc0 && read(CTRL22) & (3 << 14) == OE_DISABLED
 }
 
+pub(super) fn output_isolated() -> bool {
+    read(PAD12) & OD != 0 && read(CTRL12) & (3 << 14) == OE_DISABLED
+}
+
 pub(super) fn monitor() -> ! {
     loop {
         let up = loop {
@@ -127,7 +131,8 @@ fn collect() -> Checked<[u32; 8]> {
 }
 
 pub(super) struct Fixture {
-    pins: Option<(PioPin<12>, PioPin<22>)>,
+    pub(super) output: Option<PioPin<12>>,
+    input: Option<PioPin<22>>,
 }
 
 impl Fixture {
@@ -136,7 +141,8 @@ impl Fixture {
         write(0x400e_3004, 1 << 22);
         write(CTRL22, OE_DISABLED | 5);
         Self {
-            pins: Some((output, input)),
+            output: Some(output),
+            input: Some(input),
         }
     }
 
@@ -188,7 +194,8 @@ impl Fixture {
         up: bool,
         trial: u32,
     ) -> Checked<Sm<0>> {
-        let (output, input) = self.pins.take().ok_or("pulse fixture held")?;
+        let output = self.output.take().ok_or("pulse fixture held")?;
+        let input = self.input.take().ok_or("pulse input held")?;
         let pad = if up {
             PadConfig::OUTPUT_DEFAULT.with_pull(Pull::Up)
         } else {
@@ -260,7 +267,8 @@ impl Fixture {
         let oe = read(CTRL12);
         let ctrl = read(PIO_CTRL);
         let (token, mut pins) = sm.uninit(rx, tx);
-        self.pins = Some((pins.take().unwrap(), pins.take().unwrap()));
+        self.output = pins.take();
+        self.input = pins.take();
         let [od_lo, od_hi, reached, observed, edges, level, order, safe] = trace;
         log!("PIO_S1 run={run} kind={kind} up={} trial={trial} rise_lo={} rise_hi={} od_lo={od_lo} od_hi={od_hi} reached={reached} observed={observed} edges={edges} level={level} order={order} safe={safe} pad={pad} oe={oe} ctrl={ctrl} active={preactive} terminal={terminal} cancel_lo={} cancel_hi={}\n",
             u8::from(up), rise.0, rise.1, cancel.0, cancel.1).unwrap();
