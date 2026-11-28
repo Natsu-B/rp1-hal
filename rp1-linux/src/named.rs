@@ -293,8 +293,17 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
     ) -> Result<Rep> {
         // Unmask before asking for a pulse. The second force covers an arm
         // that landed after RP1 had already published the reply.
-        strict.listener.intake()?;
-        self.check_requested_peer(strict)?;
+        let notified = strict.listener.intake()?;
+        self.check_requested_window(strict)?;
+        // With no new IRQ count, use the peer states from the first scan
+        // for a retained reply in the same window. Check again before arming.
+        if !notified
+            && Instant::now() < end
+            && let Some(reply) = self.take_requested_reply(index)?
+        {
+            return Ok(reply);
+        }
+        self.check_requested_cores()?;
         if Instant::now() < end {
             if let Some(reply) = self.take_requested_reply(index)? {
                 return Ok(reply);
@@ -345,10 +354,18 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
     }
 
     fn check_requested_peer(&self, strict: &StrictSession) -> Result<()> {
-        let rx = &self.rx;
-        let session = &rx.session;
+        self.check_requested_window(strict)?;
+        self.check_requested_cores()
+    }
+
+    fn check_requested_window(&self, strict: &StrictSession) -> Result<()> {
+        let session = &self.rx.session;
         strict.check_rpc_link(&session.link)?;
-        session.check_header()?;
+        session.check_header()
+    }
+
+    fn check_requested_cores(&self) -> Result<()> {
+        let rx = &self.rx;
         rx.session.check_peer(0)?;
         if rx.peer.core != 0 {
             rx.session.check_peer(rx.peer.core)?;

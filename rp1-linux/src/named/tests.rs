@@ -448,6 +448,69 @@ mod direct {
         assert_eq!(direct.link().read(UP + RX_WAIT) & 1, 0);
     }
 
+    #[test]
+    fn late_ready_reply_keeps_the_first_peer_scan_unless_a_count_arrived() {
+        for notified in [false, true] {
+            let direct = Direct::new();
+            let mut client = direct.open().unwrap();
+            let session = client.rx.session.clone();
+            let strict = session.strict.as_ref().unwrap();
+            client.check_requested_peer(strict).unwrap();
+            assert_eq!(client.take_requested_reply(0).unwrap(), None);
+
+            let (_, mut replies) = direct.rig.server();
+            replies.push(&7).unwrap();
+            let link = direct.link();
+            let block = status::BLOCKS[1];
+            link.write(block + status::REASON, 5);
+            link.write(block + status::STATE, CoreState::Panicked.word());
+            if notified {
+                direct.vector.borrow_mut().pulse();
+            }
+            let mut ticket = client.rx.ticket.take().unwrap();
+            let end = Instant::now() + BUDGET;
+            let result = client.wait_armed_reply(strict, &mut ticket, 0, end);
+            if notified {
+                assert!(matches!(
+                    result,
+                    Err(Error::PeerDown(PeerDown::Terminal {
+                        core: 1,
+                        state: CoreState::Panicked,
+                        reason: 5,
+                    }))
+                ));
+                assert_eq!(client.rx.tail(), 0);
+            } else {
+                assert_eq!(result.unwrap(), 7);
+                assert_eq!(client.rx.tail(), 1);
+            }
+            assert_eq!(direct.link().read(UP + RX_WAIT) & 1, 0);
+            assert_eq!(direct.page.read(DOORBELL), 0);
+        }
+    }
+
+    #[test]
+    fn late_ready_reply_still_checks_the_live_boot_epoch() {
+        let direct = Direct::new();
+        let mut client = direct.open().unwrap();
+        let session = client.rx.session.clone();
+        let strict = session.strict.as_ref().unwrap();
+        client.check_requested_peer(strict).unwrap();
+        assert_eq!(client.take_requested_reply(0).unwrap(), None);
+
+        let (_, mut replies) = direct.rig.server();
+        replies.push(&7).unwrap();
+        let link = direct.link();
+        link.write(status::EPOCH, 4);
+        let mut ticket = client.rx.ticket.take().unwrap();
+        assert!(matches!(
+            client.wait_armed_reply(strict, &mut ticket, 0, Instant::now() + BUDGET),
+            Err(Error::PeerDown(PeerDown::Restarted))
+        ));
+        assert_eq!(client.rx.tail(), 0);
+        assert_eq!(link.read(UP + RX_WAIT) & 1, 0);
+    }
+
     #[derive(Clone, Copy)]
     enum Deadline {
         Reply,
