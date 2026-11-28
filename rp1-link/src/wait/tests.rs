@@ -104,7 +104,8 @@ fn ring_receive_wait_ready_first_and_arm_race() {
         rx.wait_with(
             &mut driver(|step| {
                 if step == 1 {
-                    assert_eq!(down.ctrl[shm::wake::RX_WAIT / 4] & 1, 1);
+                    let arm = unsafe { ctrl.add(shm::wake::RX_WAIT).cast::<u32>().read_volatile() };
+                    assert_eq!(arm & 1, 1);
                     peer.push(&12).unwrap();
                 }
             }),
@@ -323,10 +324,8 @@ fn ring_probe_rechecks_ready_after_committing_the_arm() {
     let calls = Cell::new(0);
     let ready = || {
         calls.set(calls.get() + 1);
-        assert_eq!(
-            down.ctrl[shm::wake::RX_WAIT / 4],
-            u32::from(calls.get() == 2)
-        );
+        let arm = unsafe { ctrl.add(shm::wake::RX_WAIT).cast::<u32>().read_volatile() };
+        assert_eq!(arm, u32::from(calls.get() == 2));
         calls.get() == 2
     };
     assert_eq!(

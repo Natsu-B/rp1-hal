@@ -239,6 +239,19 @@ impl<T: Message, const PIN: u8, const CORE: u8> RingRx<T, Doorbell<PIN, CORE>> {
     }
 }
 
+impl<T, const PIN: u8, const CORE: u8> RingRx<T, crate::notify::TicketDoorbell<PIN, CORE>> {
+    /// Number of failed attempts to pulse the owned vector for credit.
+    pub fn credit_pulse_failures(&self) -> u32 {
+        self.wake.credit_pulse_failures()
+    }
+
+    /// Retry a failed local credit pulse while the SHM window is live.
+    /// Call from the vector owner before blocking or after another event.
+    pub fn retry_credit(&mut self) -> Result<bool, Error> {
+        self.wake.retry_credit()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -519,18 +532,5 @@ mod tests {
         assert_eq!(rx.recv(), Ok(None));
         assert_eq!(memory.waiting(), 0);
         assert_eq!(fake::take(), []);
-    }
-}
-
-impl<T, const PIN: u8, const CORE: u8> RingRx<T, crate::notify::TicketDoorbell<PIN, CORE>> {
-    /// Number of failed attempts to pulse the owned vector for credit.
-    pub fn credit_pulse_failures(&self) -> u32 {
-        self.wake.credit_pulse_failures()
-    }
-
-    /// Retry a failed local credit pulse while the SHM window is live.
-    /// Call from the vector owner before blocking or after another event.
-    pub fn retry_credit(&mut self) -> Result<bool, Error> {
-        self.wake.retry_credit()
     }
 }
