@@ -512,8 +512,8 @@ fn clear_startup_storage(
     regions: &[ShmRegion<'_>],
     mut check_chunk: impl FnMut() -> Result<(), StartupError>,
 ) -> Result<(), StartupError> {
-    // Clear all UIO-visible bytes, including padding. Only the header and declared
-    // regions are mapped, so the rest of the reservation need not cross PCIe.
+    // Clear the header and declared regions, including padding. Linux UIO exports
+    // only these ranges, so the rest of the reservation need not cross PCIe.
     zero_chunks(
         ddr + HEADER_SIZE,
         HEADER_REGION_SIZE - HEADER_SIZE,
