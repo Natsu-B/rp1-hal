@@ -24,6 +24,30 @@ pub enum WaitError {
     Unsupported,
 }
 
+trait WaitDriver {
+    fn run<T>(
+        &mut self,
+        end: Deadline,
+        probe: impl FnMut(bool) -> Option<T>,
+    ) -> Result<T, timer::Error>;
+
+    fn reached(&self, end: Deadline) -> bool;
+}
+
+impl WaitDriver for WaitContext<'_> {
+    fn run<T>(
+        &mut self,
+        end: Deadline,
+        probe: impl FnMut(bool) -> Option<T>,
+    ) -> Result<T, timer::Error> {
+        self.wait_until_with_final(end, probe)
+    }
+
+    fn reached(&self, end: Deadline) -> bool {
+        Timer::new().now() >= end.instant()
+    }
+}
+
 impl<T: Message> RingTx<T, TicketIrq> {
     /// Wait in thread mode for one writable slot, using the core's one-shot timer.
     pub fn wait_writable(
@@ -31,8 +55,19 @@ impl<T: Message> RingTx<T, TicketIrq> {
         context: &mut WaitContext<'_>,
         end: Deadline,
     ) -> Result<(), WaitError> {
+        self.wait_writable_with(context, end)
+    }
+
+    fn wait_writable_with(
+        &mut self,
+        context: &mut impl WaitDriver,
+        end: Deadline,
+    ) -> Result<(), WaitError> {
         self.notify.check(Token(())).map_err(WaitError::Link)?;
         if self.ring.writable() != 0 {
+            if let Some(ticket) = &mut self.notify.credit {
+                ticket.acknowledge_and_cancel().map_err(reset)?;
+            }
             return Ok(());
         }
         let ticket = self.notify.credit.as_mut().ok_or(WaitError::Unsupported)?;
@@ -40,14 +75,24 @@ impl<T: Message> RingTx<T, TicketIrq> {
     }
 
     /// Send one message, waiting only until the given deadline for space.
+    /// A slot first usable at the deadline returns a timeout and leaves the message unsent.
     pub fn send_until(
         &mut self,
         value: &T,
         context: &mut WaitContext<'_>,
         end: Deadline,
     ) -> Result<(), WaitError> {
-        self.wait_writable(context, end)?;
-        if Timer::new().now() >= end.instant() {
+        self.send_until_with(value, context, end)
+    }
+
+    fn send_until_with(
+        &mut self,
+        value: &T,
+        context: &mut impl WaitDriver,
+        end: Deadline,
+    ) -> Result<(), WaitError> {
+        self.wait_writable_with(context, end)?;
+        if context.reached(end) {
             return Err(WaitError::Timer(timer::Error::Timeout));
         }
         self.send(value).map_err(WaitError::Link)
@@ -57,20 +102,24 @@ impl<T: Message> RingTx<T, TicketIrq> {
 impl<T: Message, const PIN: u8, const CORE: u8> RingRx<T, TicketDoorbell<PIN, CORE>> {
     /// Wait in thread mode for a message using the core's one-shot timer.
     pub fn wait(&mut self, context: &mut WaitContext<'_>, end: Deadline) -> Result<(), WaitError> {
+        self.wait_with(context, end)
+    }
+
+    fn wait_with(&mut self, context: &mut impl WaitDriver, end: Deadline) -> Result<(), WaitError> {
         let ticket = self.wake.ticket.as_mut().ok_or(WaitError::Unsupported)?;
         wait(context, end, ticket, || self.ring.available() != 0)
     }
 }
 
 fn wait(
-    context: &mut WaitContext<'_>,
+    context: &mut impl WaitDriver,
     end: Deadline,
     ticket: &mut Waiter<Session, LiveSession>,
     ready: impl Fn() -> bool,
 ) -> Result<(), WaitError> {
     let mut checked_events = doorbell_events();
     let mut prepared = false;
-    let result = context.wait_until_with_final(end, |final_probe| {
+    let result = context.run(end, |final_probe| {
         let scanned = doorbell_events();
         match probe(ticket, &ready, &mut prepared, final_probe, checked_events) {
             Ok(false) => {
@@ -99,6 +148,7 @@ fn probe(
     ticket.check_live().map_err(reset)?;
     if !*prepared {
         if ready() {
+            ticket.acknowledge_and_cancel().map_err(reset)?;
             return Ok(true);
         }
         ticket.arm().map_err(reset)?;
@@ -172,9 +222,19 @@ fn service_ready<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8>(
 
 /// Wait for one of the strict services on this core. Run a bounded slice of
 /// each service first and call only once they all return idle. Their tickets
-/// stay armed for the next slice, which observes and retires them.
+/// stay armed for the next slice, which observes and retires them. At the
+/// deadline any observed doorbell on this core counts as a wake. A custom
+/// IO_BANK0 handler must call [`crate::notify::Doorbell::ack_and_signal`].
 pub fn wait_any(
     context: &mut WaitContext<'_>,
+    end: Deadline,
+    endpoints: &mut [&mut dyn Waitable],
+) -> Result<usize, WaitError> {
+    wait_any_with(context, end, endpoints)
+}
+
+fn wait_any_with(
+    context: &mut impl WaitDriver,
     end: Deadline,
     endpoints: &mut [&mut dyn Waitable],
 ) -> Result<usize, WaitError> {
@@ -184,7 +244,7 @@ pub fn wait_any(
     let mut scanned_events = doorbell_events();
     let mut entered = false;
     context
-        .wait_until_with_final(end, |final_probe| {
+        .run(end, |final_probe| {
             let current_events = doorbell_events();
             let mut ready = None;
             for (i, endpoint) in endpoints.iter().enumerate() {
@@ -209,3 +269,6 @@ pub fn wait_any(
         })
         .map_err(WaitError::Timer)?
 }
+
+#[cfg(test)]
+mod tests;

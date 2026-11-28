@@ -170,13 +170,33 @@ fn initialization_clears_retained_ring_tickets_and_scopes_generation_exhaustion(
             assert!(!waiter.pending().unwrap());
         }
 
-        // A same-boot restart clears the departing owner's state too.
+        // Leave a committed credit unacknowledged as the old owner departs.
+        let mut old_waiter = unsafe { credit.waiter(session, || header.session()) }.unwrap();
+        let mut old_publisher = unsafe { credit.publisher(session, || header.session()) }.unwrap();
+        old_waiter.arm().unwrap();
+        assert!(old_publisher.publish(|| {}).unwrap());
+        assert!(old_waiter.pending().unwrap());
+
         let init = unsafe { HeaderInit::begin_v2(base, epoch) }.unwrap();
         let replacement =
             unsafe { init.publish_v2(link, &regions, &hash, 0, LATCHED_WAKE) }.unwrap();
         assert_eq!(replacement.generation(), 4);
         assert_eq!(header.session(), Err(SessionError::Restarted));
         assert_eq!(unsafe { ld(up.1, RX_WAIT) }, 0);
+        assert_eq!(unsafe { ld(up.0, CREDIT_WAIT) }, 0);
+        assert_eq!(unsafe { ld(up.1, CREDIT_SEQ) }, 0);
+        assert_eq!(unsafe { ld(up.0, CREDIT_ACK) }, 0);
+        assert_eq!(old_waiter.acknowledge(), Err(SessionError::Restarted));
+        assert_eq!(
+            old_publisher.publish(|| unreachable!("old window readback")),
+            Err(SessionError::Restarted)
+        );
+        let new_header =
+            unsafe { Header::open_v2(base, &hash, replacement, LATCHED_WAKE) }.unwrap();
+        let mut reopened = unsafe { credit.waiter(replacement, || new_header.session()) }.unwrap();
+        reopened.arm().unwrap();
+        assert!(!reopened.pending().unwrap());
+        assert_eq!(unsafe { ld(up.0, CREDIT_WAIT) }, 1);
     }
 }
 

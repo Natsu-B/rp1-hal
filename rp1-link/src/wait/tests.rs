@@ -1,0 +1,338 @@
+use super::*;
+use crate::{Server, mmio::fake, notify::Doorbell};
+use core::cell::Cell;
+use rp1_proto::{LINK_START, link, shm, wake::mailbox};
+
+const END: Deadline = Deadline::at(timer::Instant::from_ticks(10_000));
+const TIMEOUT: WaitError = WaitError::Timer(timer::Error::Timeout);
+type Bell = Doorbell<27, 1>;
+
+struct Driver<F> {
+    between: F,
+    reached: bool,
+}
+
+impl<F: FnMut(usize)> WaitDriver for Driver<F> {
+    fn run<T>(
+        &mut self,
+        _: Deadline,
+        mut probe: impl FnMut(bool) -> Option<T>,
+    ) -> Result<T, timer::Error> {
+        for (step, final_probe) in [false, false, true].into_iter().enumerate() {
+            (self.between)(step);
+            if let Some(result) = probe(final_probe) {
+                self.reached = final_probe;
+                return Ok(result);
+            }
+        }
+        Err(timer::Error::Timeout)
+    }
+
+    fn reached(&self, _: Deadline) -> bool {
+        self.reached
+    }
+}
+
+fn driver<F: FnMut(usize)>(between: F) -> Driver<F> {
+    Driver {
+        between,
+        reached: false,
+    }
+}
+
+fn set_session(generation: u32) {
+    let base = LINK_START as usize;
+    fake::set(base + link::SHM_STATUS, link::SHM_READY);
+    fake::set(base + link::SHM_GENERATION, generation);
+    fake::set(base + mailbox::BOOT_EPOCH, 4);
+}
+
+fn ring_bell() {
+    fake::set(0x400d_0114, 1 << 27);
+    unsafe { Bell::new() }.ack_and_signal();
+}
+
+#[repr(align(8))]
+struct Memory {
+    data: [u32; 128],
+    ctrl: [u32; 32],
+}
+
+impl Memory {
+    fn new() -> Self {
+        Self {
+            data: [0; 128],
+            ctrl: [0; 32],
+        }
+    }
+
+    fn parts(&mut self) -> (*mut u8, *mut u8) {
+        (self.data.as_mut_ptr().cast(), self.ctrl.as_mut_ptr().cast())
+    }
+
+    fn rings(&mut self, depth: u32) -> (shm::RingTx<u32>, shm::RingRx<u32>) {
+        let (data, ctrl) = self.parts();
+        unsafe {
+            (
+                shm::RingTx::attach(data, 512, ctrl, 128, depth, shm::Overflow::Reject).unwrap(),
+                shm::RingRx::attach_ticketed(data, 512, ctrl, 128, depth, shm::Overflow::Reject)
+                    .unwrap(),
+            )
+        }
+    }
+}
+
+#[test]
+fn ring_receive_wait_ready_first_and_arm_race() {
+    set_session(2);
+    let mut down = Memory::new();
+    let (mut peer, ring) = down.rings(4);
+    let (data, ctrl) = down.parts();
+    let mut rx = RingRx::open(
+        ring,
+        unsafe { TicketDoorbell::<27, 1>::attach(data, ctrl, false, true) }.unwrap(),
+    );
+    peer.push(&11).unwrap();
+    assert_eq!(
+        rx.wait_with(&mut driver(|step| assert_eq!(step, 0)), END),
+        Ok(())
+    );
+    assert_eq!(rx.recv(), Ok(Some(11)));
+    assert_eq!(down.ctrl[shm::wake::RX_WAIT / 4] & 1, 0);
+
+    assert_eq!(
+        rx.wait_with(
+            &mut driver(|step| {
+                if step == 1 {
+                    assert_eq!(down.ctrl[shm::wake::RX_WAIT / 4] & 1, 1);
+                    peer.push(&12).unwrap();
+                }
+            }),
+            END,
+        ),
+        Ok(())
+    );
+    assert_eq!(rx.recv(), Ok(Some(12)));
+}
+
+#[test]
+fn writer_wait_and_send_classify_deadline_and_loss() {
+    for (publish, wake, expected) in [
+        (false, false, Err(TIMEOUT)),
+        (true, false, Err(WaitError::NotifyLost)),
+        (true, true, Ok(())),
+    ] {
+        set_session(2);
+        let mut up = Memory::new();
+        let (mut ring, mut peer) = up.rings(1);
+        ring.push(&3).unwrap();
+        let (data, ctrl) = up.parts();
+        let mut tx = RingTx::new(
+            ring,
+            unsafe { TicketIrq::attach(data, ctrl, true) }.unwrap(),
+        );
+        let mut final_probe = driver(|step| {
+            if step == 2 && publish {
+                assert_eq!(peer.pop(), Ok(Some(3)));
+                if wake {
+                    ring_bell();
+                }
+            }
+        });
+        assert_eq!(tx.wait_writable_with(&mut final_probe, END), expected);
+        assert_eq!(up.data[shm::wake::CREDIT_WAIT / 4] & 1, 0);
+        if publish && wake {
+            assert_eq!(tx.send_until_with(&4, &mut final_probe, END), Err(TIMEOUT));
+            assert_eq!(peer.pop(), Ok(None));
+            assert_eq!(tx.send_until_with(&5, &mut driver(|_| {}), END), Ok(()));
+            assert_eq!(peer.pop(), Ok(Some(5)));
+        }
+    }
+}
+
+#[test]
+fn direct_server_timeout_after_full_is_distinct_from_lost_request_force() {
+    for (request, wake, expected) in [
+        (false, false, Err(TIMEOUT)),
+        (true, false, Err(WaitError::NotifyLost)),
+        (true, true, Ok(0)),
+    ] {
+        set_session(2);
+        let mut up = Memory::new();
+        let mut down = Memory::new();
+        let (tx, mut replies) = up.rings(1);
+        let (mut requests, rx) = down.rings(1);
+        let (up_data, up_ctrl) = up.parts();
+        let (down_data, down_ctrl) = down.parts();
+        let mut server = Server::new(
+            RingTx::new(
+                tx,
+                unsafe { TicketIrq::attach(up_data, up_ctrl, false) }.unwrap(),
+            ),
+            RingRx::open(
+                rx,
+                unsafe { TicketDoorbell::<27, 1>::attach(down_data, down_ctrl, true, false) }
+                    .unwrap(),
+            ),
+        );
+        requests.push_request(&11, false).unwrap();
+        assert_eq!(server.serve(8, |n| n), Ok(crate::Progress::More));
+        assert_eq!(
+            server.serve(8, |_| unreachable!()),
+            Ok(crate::Progress::Idle)
+        );
+        let mut context = driver(|step| {
+            if step == 2 {
+                assert_eq!(replies.pop(), Ok(Some(11)));
+                if request {
+                    requests.push_request(&12, false).unwrap();
+                }
+                if wake {
+                    ring_bell();
+                }
+            }
+        });
+        let mut endpoints = [&mut server as &mut dyn Waitable];
+        assert_eq!(wait_any_with(&mut context, END, &mut endpoints), expected);
+        assert_eq!(up.data[shm::wake::CREDIT_WAIT / 4], 0);
+        assert_eq!(down.ctrl[shm::wake::CREDIT_SEQ / 4], 0);
+    }
+}
+
+#[test]
+fn wait_any_prefers_ready_on_entry_and_checks_stale_endpoints() {
+    struct Endpoint(Cell<Result<bool, Error>>);
+    impl sealed::Ready for Endpoint {
+        fn ready(&self) -> Result<bool, Error> {
+            self.0.get()
+        }
+    }
+    impl Waitable for Endpoint {}
+
+    let mut a = Endpoint(Cell::new(Ok(false)));
+    let mut b = Endpoint(Cell::new(Ok(true)));
+    let mut context = driver(|step| assert_eq!(step, 0));
+    assert_eq!(
+        wait_any_with(&mut context, END, &mut [&mut a, &mut b]),
+        Ok(1)
+    );
+    a.0.set(Err(Error::Reset));
+    assert_eq!(
+        wait_any_with(&mut context, END, &mut [&mut b, &mut a]),
+        Err(WaitError::Link(Error::Reset))
+    );
+    assert_eq!(
+        wait_any_with(&mut context, END, &mut []),
+        Err(WaitError::Unsupported)
+    );
+}
+
+#[test]
+fn rx_wait_rejects_generation_change_before_rechecking() {
+    set_session(2);
+    let mut down = Memory::new();
+    let (mut peer, ring) = down.rings(1);
+    let (data, ctrl) = down.parts();
+    let mut rx = RingRx::open(
+        ring,
+        unsafe { TicketDoorbell::<27, 1>::attach(data, ctrl, false, false) }.unwrap(),
+    );
+    assert_eq!(
+        rx.wait_with(
+            &mut driver(|step| {
+                if step == 1 {
+                    peer.push(&77).unwrap();
+                    set_session(4);
+                }
+            }),
+            END,
+        ),
+        Err(WaitError::Link(Error::Reset)),
+    );
+    assert_eq!(down.ctrl[shm::wake::RX_WAIT / 4] & 1, 1);
+}
+
+#[test]
+fn server_reserves_space_before_pop_and_caps_each_slice_at_eight() {
+    set_session(2);
+    let mut up = Memory::new();
+    let mut down = Memory::new();
+    let (mut tx, mut replies) = up.rings(16);
+    let (mut requests, rx) = down.rings(16);
+    let (up_data, up_ctrl) = up.parts();
+    let (down_data, down_ctrl) = down.parts();
+    assert_eq!(tx.push_slice(&[23; 16]), 16);
+    let mut server = Server::new(
+        RingTx::new(
+            tx,
+            unsafe { TicketIrq::attach(up_data, up_ctrl, false) }.unwrap(),
+        ),
+        RingRx::open(
+            rx,
+            unsafe { TicketDoorbell::<27, 1>::attach(down_data, down_ctrl, true, false) }.unwrap(),
+        ),
+    );
+    for value in 0..16 {
+        requests.push_request(&value, false).unwrap();
+    }
+    assert_eq!(
+        server.serve(16, |_| unreachable!()),
+        Ok(crate::Progress::Idle)
+    );
+    assert_eq!(down.ctrl[shm::TAIL / 4], 0);
+    assert_eq!(replies.pop_into(&mut [0; 16]), Ok(16));
+    assert_eq!(server.serve(16, |value| value), Ok(crate::Progress::More));
+    assert_eq!(down.ctrl[shm::TAIL / 4], 8);
+    for value in 0..8 {
+        assert_eq!(replies.pop(), Ok(Some(value)));
+    }
+    assert_eq!(replies.pop(), Ok(None));
+}
+
+#[test]
+fn final_probe_can_use_another_endpoints_doorbell() {
+    struct Other<'a>(&'a Cell<bool>);
+    impl sealed::Ready for Other<'_> {
+        fn ready(&self) -> Result<bool, Error> {
+            Ok(self.0.get())
+        }
+    }
+    impl Waitable for Other<'_> {}
+
+    let idle = Cell::new(false);
+    let ready = Cell::new(false);
+    let mut endpoints = [&mut Other(&idle) as &mut dyn Waitable, &mut Other(&ready)];
+    let mut context = driver(|step| {
+        if step == 2 {
+            ready.set(true);
+            ring_bell();
+        }
+    });
+    assert_eq!(wait_any_with(&mut context, END, &mut endpoints), Ok(1));
+}
+
+#[test]
+fn ring_probe_rechecks_ready_after_committing_the_arm() {
+    set_session(2);
+    let scope = crate::generated::wake_session().unwrap();
+    let mut down = Memory::new();
+    let (data, ctrl) = down.parts();
+    let words = unsafe { shm::wake::Words::rx(data, ctrl) };
+    let mut ticket =
+        unsafe { words.waiter(scope, crate::generated::wake_session as LiveSession) }.unwrap();
+    let calls = Cell::new(0);
+    let ready = || {
+        calls.set(calls.get() + 1);
+        assert_eq!(
+            down.ctrl[shm::wake::RX_WAIT / 4],
+            u32::from(calls.get() == 2)
+        );
+        calls.get() == 2
+    };
+    assert_eq!(
+        probe(&mut ticket, &ready, &mut false, false, doorbell_events()),
+        Ok(true)
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(down.ctrl[shm::wake::RX_WAIT / 4], 2);
+}
