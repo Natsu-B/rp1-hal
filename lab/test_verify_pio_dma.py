@@ -32,6 +32,13 @@ def fixture():
                 f"PIO_D_ABORT run={run} sm={sm} count=25 words=257 min=0 max=257 partials=24"
                 " min_us=10 max_us=1000 min_start=1 min_stop=12 start=1 stop=1000 reuse=25 guard=0 fdebug=0"
             )
+            for n in (1, 7, 8, 9, 257):
+                minimum, maximum = (8, 9) if n == 257 else (0, n)
+                lines.append(
+                    f"PIO_D_TX_ABORT run={run} sm={sm} words={n} count=10 min={minimum} max={maximum}"
+                    " min_us=10 max_us=1000 min_start=1 min_stop=12 start=1 stop=1000"
+                    " active=10 masked=10 reuse=10 guard=0 fdebug=0"
+                )
         lines.append(f"PIO_D_END run={run} pass=1 start=0 end=20000000 stack_free=64 error=None")
     lines += [
         "PIO_D_QUARANTINE sm=3 active=1 disabled=0 masked=1 terminal=0 start=1 stop=1000 observed=1002 level=8 fdebug=0"
@@ -60,6 +67,11 @@ class GateD(unittest.TestCase):
             ("guard=0", "guard=1"),
             ("fdebug=0", "fdebug=1"),
             ("reuse=25", "reuse=24"),
+            ("reuse=10", "reuse=9"),
+            ("active=10", "active=9"),
+            ("masked=10", "masked=9"),
+            ("min=0 max=1 min_us", "min=0 max=2 min_us"),
+            ("PIO_D_TX_ABORT", "missing"),
             ("held=1", "held=0"),
             ("observed=1002", "observed=1001"),
             ("PIO_D_QUARANTINE_END", "missing"),

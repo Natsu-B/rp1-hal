@@ -23,3 +23,6 @@ opt-level = "z"
 
 [profile.release.package.pio-irq-parity]
 opt-level = "z"
+
+[profile.release.package.pio-dma-parity]
+opt-level = "z"
