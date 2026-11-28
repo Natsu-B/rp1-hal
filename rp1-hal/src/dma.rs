@@ -735,6 +735,50 @@ impl Drop for RawTransfer<'_> {
     }
 }
 
+// Keep register operands in the caller to fit the SRAM-only image.
+macro_rules! prepare_block {
+    ($io:ident, $n:ident, $state:ident, $c:ident, $src:expr, $dst:expr, $last:expr) => {
+        if *$state != State::Idle {
+            return Err(Error::Recovering);
+        }
+        if enabled($io, $n) {
+            return Err(Error::Busy);
+        }
+        let $c = channel_base($n);
+        for (offset, v) in [
+            (ch::SAR, $src),
+            (ch::DAR, $dst),
+            (ch::BLOCK_TS, u64::from($last)),
+        ] {
+            $io.write_relaxed($c + offset, v as u32);
+            $io.write_relaxed($c + offset + 4, (v >> 32) as u32);
+        }
+    };
+}
+
+macro_rules! enable_block {
+    ($io:ident, $n:ident, $state:ident, $c:ident $(, $before_enable:expr)?) => {{
+        $io.write_relaxed($c + ch::INTCLEAR, int::ALL);
+        $io.write_relaxed($c + ch::INTSIGNAL_ENA, 0);
+        $io.write_relaxed(
+            $c + ch::INTSTATUS_ENA,
+            int::DMA_TFR_DONE | int::ALL_ERR | int::CH_SUSPENDED | int::CH_DISABLED | int::CH_ABORTED,
+        );
+        // Complete CPU stores to the source before arming the channel.
+        rp1_proto::barrier();
+        if $io.read($c + ch::INTSTATUS) != 0 {
+            return Err(Error::Recovering);
+        }
+        $($before_enable?;)?
+        *$state = State::Active;
+        $io.write(
+            BASE + common::CHEN,
+            (1 << $n) | (1 << ($n as u32 + common::CHEN_WE_SHIFT)),
+        );
+        Ok(())
+    }};
+}
+
 #[rp1_rt::isram]
 fn start_block(
     io: &mut impl Registers,
@@ -753,24 +797,31 @@ fn start_block(
     if src.0.abs_diff(dst.0) < u64::from(len) {
         return Err(Error::Invalid);
     }
-    let burst = BURST[n as usize];
-    let block = Block {
-        src,
-        dst,
-        count: len >> w,
-        ctl_l: (ctl_l::MSIZE_4 << ctl_l::DST_MSIZE_SHIFT)
+    prepare_block!(io, n, state, c, src.0, dst.0, (len >> w) - 1);
+    io.write_relaxed(
+        c + ch::CTL_L,
+        ctl_l::NONPOSTED_LAST_WRITE_EN
+            | (ctl_l::AW_CACHE_NONBUFFERABLE << ctl_l::AW_CACHE_SHIFT)
+            | (ctl_l::MSIZE_4 << ctl_l::DST_MSIZE_SHIFT)
             | (ctl_l::MSIZE_4 << ctl_l::SRC_MSIZE_SHIFT)
             | (w << ctl_l::DST_TR_WIDTH_SHIFT)
             | (w << ctl_l::SRC_TR_WIDTH_SHIFT),
-        ctl_h: ctl_h::ARLEN_EN
+    );
+    let burst = BURST[n as usize];
+    io.write_relaxed(
+        c + ch::CTL_H,
+        ctl_h::ARLEN_EN
             | ((burst - 1) << ctl_h::ARLEN_SHIFT)
             | ctl_h::AWLEN_EN
             | ((burst - 1) << ctl_h::AWLEN_SHIFT),
-        // Single contiguous block, software handshakes and DMAC flow control.
-        cfg_l: 0,
-        cfg_h: cfg2::HS_SEL_SRC | cfg2::HS_SEL_DST,
-    };
-    program_block(io, n, state, block, |_| Ok(()))
+    );
+    // Single contiguous block, software handshakes and DMAC flow control.
+    io.write_relaxed(c + ch::CFG_L, 0);
+    io.write_relaxed(
+        c + ch::CFG_H,
+        (u32::from(n) << cfg2::PRIORITY_SHIFT) | cfg2::HS_SEL_SRC | cfg2::HS_SEL_DST,
+    );
+    enable_block!(io, n, state, c)
 }
 
 struct Block {
@@ -791,21 +842,7 @@ fn program_block<R: Registers>(
     block: Block,
     before_enable: impl FnOnce(&mut R) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    if *state != State::Idle {
-        return Err(Error::Recovering);
-    }
-    if enabled(io, n) {
-        return Err(Error::Busy);
-    }
-    let c = channel_base(n);
-    for (offset, v) in [
-        (ch::SAR, block.src.0),
-        (ch::DAR, block.dst.0),
-        (ch::BLOCK_TS, u64::from(block.count - 1)),
-    ] {
-        io.write_relaxed(c + offset, v as u32);
-        io.write_relaxed(c + offset + 4, (v >> 32) as u32);
-    }
+    prepare_block!(io, n, state, c, block.src.0, block.dst.0, block.count - 1);
     io.write_relaxed(
         c + ch::CTL_L,
         ctl_l::NONPOSTED_LAST_WRITE_EN
@@ -819,27 +856,7 @@ fn program_block<R: Registers>(
         c + ch::CFG_H,
         (u32::from(n) << cfg2::PRIORITY_SHIFT) | block.cfg_h,
     );
-    io.write_relaxed(c + ch::INTCLEAR, int::ALL);
-    io.write_relaxed(c + ch::INTSIGNAL_ENA, 0);
-    io.write_relaxed(
-        c + ch::INTSTATUS_ENA,
-        int::DMA_TFR_DONE | int::ALL_ERR | int::CH_SUSPENDED | int::CH_DISABLED | int::CH_ABORTED,
-    );
-    // The channel registers above are posted in order on the same AHB port. The barrier
-    // completes earlier CPU stores to the source buffer (and keeps the compiler from sinking
-    // them) before the enable; `write` is followed by `dsb` as well.
-    rp1_proto::barrier();
-    // If W1C has not retired the previous status, do not arm a new operation.
-    if io.read(c + ch::INTSTATUS) != 0 {
-        return Err(Error::Recovering);
-    }
-    before_enable(io)?;
-    *state = State::Active;
-    io.write(
-        BASE + common::CHEN,
-        (1 << n) | (1 << (n as u32 + common::CHEN_WE_SHIFT)),
-    );
-    Ok(())
+    enable_block!(io, n, state, c, before_enable(io))
 }
 
 #[rp1_rt::isram]
