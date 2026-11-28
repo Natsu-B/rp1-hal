@@ -219,11 +219,23 @@ was masked. In the presuspend probe on `cb9ebd2`, the one-word block reported
 DONE without CH_SUSPENDED, so the intended suspend stimulus was unproven.
 
 **DOC / HYP for RP1.** The DesignWare databook describes graceful disable as
-waiting for the destination to accept prefetched words. Disabling DREQ can
-therefore block stop even when TX has space. The earlier full RX FIFO alone
-provided no witness of a stalled echo. The echo used `push noblock` and FDEBUG
-was clear.
+waiting for the destination to accept prefetched words. The earlier echo
+used `push noblock` and FDEBUG was clear.
 [DesignWare databook §2.15.4](https://picture.iczhiku.com/resource/eetop/wyKEEOUFJDggQnvB.pdf#page=91)
+
+**HW · 2026-11-29 · TX register probe.** With the SM halted, the TX FIFO full
+and RX empty, the source address advanced before any destination credit.
+Masking DREQ left CHEN set after 1 ms, even after injected pulls emptied TX.
+Reopening DREQ let graceful disable complete within a 24 µs observation.
+Suspension also stayed pending with TX full and reached CH_SUSPENDED after
+injected pulls, with the SM's enable bit and PC unchanged. A forced abort
+cleared CHEN with CH_ABORTED. CH_STATUS read zero even during the blocked
+prefetch, so the probe lacked an independent AXI drain witness for abort.
+
+DMATX bit 30 followed the TX threshold with DREQ disabled. It read high on
+an empty FIFO and dropped on refill before any DMA acknowledgement. Bit 31
+controls the gate. A high bit 30 does not prove that a request is retained
+in the handshake FSM or that the DMAC can forward an outstanding write.
 
 ## Cancellation and the abort register
 
