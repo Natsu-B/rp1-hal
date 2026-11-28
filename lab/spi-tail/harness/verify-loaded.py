@@ -36,12 +36,15 @@ def delta(start, end, key):
 
 def clock_trace(boot, mode):
     data = (boot / f"{mode}-trace.txt").read_text()
-    match, = re.findall(r"^CLOCK_TRACE_BEGIN\s*\n([A-Za-z0-9+/=\n]+)^CLOCK_TRACE_END$", data, re.M)
-    raw = gzip.decompress(base64.b64decode(match.replace("\n", ""), validate=True))
+    match, = re.findall(r"^CLOCK_TRACE_BEGIN\n(.*?)^CLOCK_TRACE_END$", data, re.M | re.S)
+    # The interactive shell may report the clock job's completion on UART.
+    notification = re.compile(r"\[\d+\][+-]?\s+Done\s+taskset -c \d+ .*?/clock-load\.sh.*")
+    encoded = "".join(line for line in match.splitlines() if not notification.fullmatch(line))
+    raw = gzip.decompress(base64.b64decode(encoded, validate=True))
     (boot / f"{mode}-clock-events.txt").write_bytes(raw)
     assert re.findall(r"^CLOCK_SWEEPS=(\d+)$", data, re.M) == ["100"]
-    overrun = re.findall(r"^\s*(?:commit )?overrun:\s*(\d+)$", data, re.M)
-    assert overrun and not any(map(int, overrun)), overrun
+    lost = re.findall(r"^\s*(?:overrun|commit overrun|dropped events):\s*(\d+)$", data, re.M)
+    assert lost and not any(map(int, lost)), lost
     active = {}
     latency = []
     for line in raw.decode().splitlines():
