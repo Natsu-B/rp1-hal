@@ -119,7 +119,7 @@ assert_eq!(src.as_slice(), dst.as_slice());
 
 ### PIO FIFOs
 
-Declare `dma` with a pool and `pio` on the same core. The generated `init_pio`
+**STATIC.** Declare `dma` with a pool and `pio` on the same core. The generated `init_pio`
 method provides channels for SRAM copies and PIO transfers. Use `into_dma()` on a
 TX or RX FIFO to reserve it for transfers. The selected SRAM lease range must contain a whole number
 of 32-bit words and start at a 4-byte boundary.
@@ -146,12 +146,12 @@ for waveform completion. [RP1 DMA bindings](https://github.com/raspberrypi/linux
 [RP1 PIO DMA thresholds](https://github.com/raspberrypi/linux/commit/f31ed0ba33) ·
 [rp-hal single-buffer DMA](https://github.com/rp-rs/rp-hal/blob/main/rp2040-hal/src/dma/single_buffer.rs)
 
-The borrowed FIFO excludes CPU access and FIFO IRQ waits. Once the transfer has
+**STATIC.** The borrowed FIFO excludes CPU access and FIFO IRQ waits. Once the transfer has
 retired, `try_cpu` borrows the FIFO for CPU use and `try_into_inner` returns it
 for SM reconfiguration or release. The opposite direction stays available
 throughout a transfer.
 
-Cancellation masks DREQ before requesting graceful disable. Use `try_cancel`
+**STATIC.** Cancellation masks DREQ before requesting graceful disable. Use `try_cancel`
 for one check or `cancel_until` for a timer-backed check bounded to 1 ms.
 RP1 can retain a latched request while DREQ is masked. After the payload stops,
 the driver acknowledges one latched request with a one-word self-copy in the
@@ -181,6 +181,12 @@ zero content, guard or FDEBUG errors. All 400 RX aborts retired and reused
 the channel within the test bounds, with stop proof by 28 µs. The two
 stalled TX probes retained quarantine. The boot-1 load overlap was verified
 by re-parsing its intact raw capture. [Gate D checks](../lab/pio-dma-parity/verify.py)
+
+**HW · 2026-11-29 · rebased `c055d99`.** An unassisted one-word TX cancel
+started with a full FIFO and a running SM. The SM consumed the prefill.
+The channel returned `Recovering` with no terminal interrupt status.
+Unassisted TX cancel and reuse remains unverified. Graceful disable needs
+the destination to accept prefetched words. [DesignWare databook §2.15.4](https://picture.iczhiku.com/resource/eetop/wyKEEOUFJDggQnvB.pdf#page=91)
 
 ## Cancellation and the abort register
 
