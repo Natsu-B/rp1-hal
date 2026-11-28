@@ -223,6 +223,7 @@ impl Fixture {
             .pins(pins)
             .build(token)
             .map_err(|_| "restart build")?;
+        set_echo_tx_comparator(0)?;
         let entry = sm.instruction_address();
         let stale = entry + 8; // SET PINS, 1
         let instr = ctrl(0, false) - 8;
@@ -308,6 +309,7 @@ impl Fixture {
                 break span - 1;
             }
         };
+        check(rx.is_empty(), "restart unsolicited echo")?;
 
         let next = seed ^ 0x1b79_a6cc;
         prepare(lease, 1, next, false)?;

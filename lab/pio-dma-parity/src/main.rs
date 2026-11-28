@@ -250,6 +250,13 @@ fn ctrl(sm: u8, rx: bool) -> usize {
     0xf000_00e4 + usize::from(sm) * 0x20 + usize::from(rx) * 4
 }
 
+fn set_echo_tx_comparator(sm: u8) -> Checked<()> {
+    // MOV STATUS returns all ones when TX has fewer than one word.
+    let execctrl = ctrl(sm, false) - 0x14;
+    write(execctrl, (read(execctrl) & 0x7fff_ffe0) | 1);
+    check(read(execctrl) & 0x1f == 1, "echo TX comparator")
+}
+
 fn level(sm: u8, rx: bool) -> u32 {
     (read(FLEVEL) >> (sm * 8 + u8::from(rx) * 4)) & 15
 }
@@ -618,10 +625,7 @@ fn run_sm<const SM: u8>(
         .clock_divisor_fixed_point(200, 0)
         .build(token)
         .map_err(|_| "SM build")?;
-    // EXECCTRL's MOV STATUS comparator returns all ones when TX has fewer than one word.
-    let execctrl = 0xf000_00d0 + usize::from(SM) * 0x20;
-    write(execctrl, (read(execctrl) & 0x7fff_ffe0) | 1);
-    check(read(execctrl) & 0x1f == 1, "echo TX comparator")?;
+    set_echo_tx_comparator(SM)?;
     let mut rx = rx.into_dma();
     for inbound in [false, true] {
         for n in WORDS {
