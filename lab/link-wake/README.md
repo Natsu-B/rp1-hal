@@ -36,11 +36,30 @@ A legacy executable needs the matching schema-2 boot set. With the
 `lab/ping/legacy-launch.sh ./linux-ping irq ./old-client`. The launcher
 waits for Ready, releases its mappings and then executes the client.
 
-## Follow-up on DDR store width and coverage
+## Startup storage
 
-**STATIC.** The schema-2 initialization store loop still runs from shared SRAM.
-**HW · 2026-11-28.** A two-byte shift of the shared-SRAM v3 loop changed fill
-time by about 8 ms in a controlled build. Account for this placement sensitivity
-when comparing schema-2 builds. The v3 ISRAM loop took 40.572 ms to fill the
-1 MiB reservation, including its per-chunk checks. Use that measurement as the
-v3 reference when evaluating store width or which bytes need initialization.
+**STATIC.** V3 clears the exported header and region storage, including
+alignment padding, before publishing Ready. The ATU still maps the full
+reservation. Schema-2 initialization and the legacy launcher retain the
+full clear. DDR store width remains a separate follow-up.
+
+**HW · 2026-11-29.** The default layout's DDR fill took 17.661 ms, about
+22.6 ms less than the matched full-reservation fill. Fill time scales with
+the exported size. Exporting the whole 1 MiB would put it back near 40 ms,
+based on the full-fill measurement. Console output with local IRQs disabled
+on the MSI-X CPU remains a Linux-side source of startup delay on both profiles.
+
+## RPC round-trip latency
+
+**HW · 2026-11-29.** Back-to-back, 1,000 RPCs per boot on the dual-core
+link-wake lab profile, three cold boots per build. Candidate p50 increased
+by about 0.2 µs. The paired credit exemption removed the slow mode.
+
+| Build | p50 range (µs) | Worst p99 (µs) | Worst max (µs) | Over 16 µs per boot |
+|---|---:|---:|---:|---:|
+| Main `ad7c180` | 12.778–12.796 | 13.333 | 22.204 | 1, 2, 2 |
+| PR C `9c30cec` | 12.982–13.000 | 13.370 | 24.167 | 2, 2, 1 |
+
+For the 1 kHz control and image-load fixture, build the dual-core example
+with `ping-control` (proc0) or `ping-control-local` (proc1). The plain
+`link-wake` build uses the example's one-second heartbeat on proc0.
