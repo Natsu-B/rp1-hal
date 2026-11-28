@@ -143,7 +143,7 @@ pub(crate) fn generate(
             let irq = shm
                 .regions
                 .iter()
-                .any(|region| region.receives_doorbell(core));
+                .any(|region| region.receives_doorbell(core, declaration.credit_wake()));
             let doorbell = irq.then_some(config.custom_doorbell_handler);
             write_core(
                 &mut output,
