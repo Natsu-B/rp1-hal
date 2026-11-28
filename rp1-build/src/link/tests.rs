@@ -502,7 +502,7 @@ fn channels(dma: rp1::Proc1DmaChannels) {{
 }}
 fn pio_dma<'a>(
     dma: &'a mut rp1::Proc1DmaPioChannels,
-    tx: &'a mut rp1_hal::dma::PioFifo<rp1_hal::pio::Tx<0>>,
+    tx: &'a mut rp1_hal::dma::PioTx<'_, '_, 0>,
     source: &'a mut rp1_hal::dma::Lease<'_>,
 ) -> Result<rp1_hal::dma::PioTransfer<'a>, rp1_hal::dma::Error> {{
     dma.ch0.try_start_to_pio(source, tx)
