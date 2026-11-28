@@ -57,6 +57,21 @@ direction. For example, `HiZHigh` preloads a high latch with the driver off
 for side-set PINDIRS. The builder checks the program's pin accesses against
 the moved tokens. Recover them with `sm.uninit(rx, tx)` and `Pins::take`.
 
+## DMA FIFOs
+
+**STATIC.** Declare PIO and DMA with a pool on the same core and initialize DMA
+with `init_pio`. Reserve RX with `rx.into_dma()` for `try_start_from_pio`.
+For `try_start_to_pio`, use `tx.into_dma(sm.start()?)` to move the running SM
+with its TX FIFO. Reclaim the transfer before using either reserved FIFO.
+TX `try_into_inner` returns the FIFO and stopped SM together after retirement.
+Completion is polled. Check waveform completion separately from TX DMA completion.
+
+**HW-informed limitation.** Size TX deadlines so the transfer can finish.
+A TX `wait_polling` timeout attempts cancellation. Cancellation disconnects the
+output pads and halts the SM before masking DREQ. With words in flight, expect
+`Recovering` and quarantine until firmware reload. The quarantined TX endpoint
+retains the SM, so it cannot be restarted. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
+
 ## rp-hal API differences
 
 - `split`, `build` and `start` return `Result` and return ownership on error.

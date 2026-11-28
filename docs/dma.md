@@ -120,9 +120,11 @@ assert_eq!(src.as_slice(), dst.as_slice());
 ### PIO FIFOs
 
 **STATIC.** Declare `dma` with a pool and `pio` on the same core. The generated `init_pio`
-method provides channels for SRAM copies and PIO transfers. Use `into_dma()` on a
-TX or RX FIFO to reserve it for transfers. The selected SRAM lease range must contain a whole number
-of 32-bit words and start at a 4-byte boundary.
+method provides channels for SRAM copies and PIO transfers. Reserve RX with
+`rx.into_dma()` and TX with `tx.into_dma(sm)`, which takes the matching state
+machine (SM). Start the SM before handing it to the TX endpoint if the program
+needs to consume the stream during DMA. The lease range must be 4-byte aligned
+and contain a whole number of 32-bit words.
 
 ```rust
 let mut dma = p.dma.init_pio(&clocks)?;
@@ -148,24 +150,34 @@ for waveform completion. [RP1 DMA bindings](https://github.com/raspberrypi/linux
 
 **STATIC.** The borrowed FIFO excludes CPU access and FIFO IRQ waits. Once the transfer has
 retired, `try_cpu` borrows the FIFO for CPU use and `try_into_inner` returns it
-for SM reconfiguration or release. The opposite direction stays available
-throughout a transfer.
+for SM reconfiguration or release. For TX, `try_into_inner` returns the CPU
+FIFO and the stopped SM together. While TX is reserved, the SM cannot be started
+or restarted. The opposite FIFO stays available throughout a transfer.
 
-**STATIC.** Cancellation masks DREQ before requesting graceful disable. Use `try_cancel`
-for one check or `cancel_until` for a timer-backed check bounded to 1 ms.
-RP1 can retain a latched request while DREQ is masked. After the payload stops,
-the driver acknowledges one latched request with a one-word self-copy in the
-borrowed SRAM lease. Reuse requires terminal proof for both operations.
-`try_reclaim` returns the transfer if proof is pending. A dropped or forgotten
-transfer with an outstanding claim quarantines the channel, lease and FIFO for
-the firmware epoch. Inspect the outcome before using received data. A cancelled
-RX transfer may have written a prefix.
+**STATIC.** TX cancellation disconnects the SM's output pads and halts the SM
+before masking DREQ and requesting graceful disable. `try_cancel` does one stop
+check and `cancel_until` rechecks with a timer for up to 1 ms. After the payload
+stops, the driver retires the latched request with a one-word SRAM self-copy.
+Reuse requires terminal proof for both operations. Clear any queued TX data
+before restarting after cancellation. A cancelled RX transfer may have written
+a prefix.
 
-IRQ40 delivery has its own hardware gate. Completion uses `try_complete` or
-explicit `wait_polling` while that gate is pending. Polling can return up to
-1 ms after `end` for stop and request retirement. If DONE arrives after the
-payload deadline during cleanup, reclamation keeps the `Timeout` outcome.
-The RX buffer can still contain the full payload.
+`try_complete` returns `None` while proof is pending, including after a stop
+request. `try_reclaim` returns the transfer for a bounded recheck. If the handle
+is dropped or forgotten with a claim outstanding, `Channel::is_quarantined()`
+reports a claim that will remain held until firmware reload. The lease, FIFO and
+TX SM stay reserved too. Dropping a TX transfer attempts cancellation. If the
+transfer was forgotten, call `PioTx::stop()` to halt the still-owned SM.
+
+**HW-informed limitation.** Expect TX cancellation with data in flight to
+return `Recovering` and retain the claim until firmware reload. Size deadlines
+so TX can finish. On timeout, `wait_polling` takes the same cancellation path
+and may spend up to 1 ms past `end` on stop and request retirement. It returns
+`Timeout` if cleanup proves retirement within budget, even if DONE arrived
+during cleanup. An unproven stop returns `Recovering`.
+
+Completion uses `try_complete` or explicit `wait_polling`. IRQ40 delivery
+has its own hardware gate.
 
 **HYP for HW.** The register model covers the joined FIFO capacity of 16 and
 its TX threshold of 15. It also checks threshold 31 for the forced TX
@@ -189,13 +201,18 @@ proof by 27 µs. Both stalled TX probes retained quarantine. The frozen
 verifiers accepted both raw captures and load overlaps during the run.
 [Gate D checks](../lab/pio-dma-parity/verify.py)
 
-**HW · 2026-11-29 · rebased `c055d99`.** An unassisted one-word TX cancel
-started with a full FIFO and a running SM. The SM consumed the prefill.
-The channel returned `Recovering` with no terminal interrupt status.
-Graceful disable needs the destination to accept prefetched words. A
-second probe tried to suspend a one-word block before enabling the channel.
-It observed DONE without CH_SUSPENDED and ended without a valid abort.
-TX cancel and reuse remains unverified. [DesignWare databook §2.15.4](https://picture.iczhiku.com/resource/eetop/wyKEEOUFJDggQnvB.pdf#page=91)
+**HW · 2026-11-29.** The unassisted one-word TX cancel on `c055d99` returned
+`Recovering`. CHEN stayed set with no terminal status. The echo TX FIFO was
+empty, its RX FIFO was full (`rxf=8`), and DMATX read `0x40000000` after DREQ
+was masked. In the presuspend probe on `cb9ebd2`, the one-word block reported
+DONE without CH_SUSPENDED, so the intended suspend stimulus was unproven.
+
+**DOC / HYP for RP1.** The DesignWare databook describes graceful disable as
+waiting for the destination to accept prefetched words. Whether this explains
+the RP1 stop failure remains open. The full RX FIFO raises a stall hypothesis,
+but the echo used `push noblock` and FDEBUG was clear. Echo progress, the role
+of DMATX bit 30 and TX abort/reuse are PR 4c work.
+[DesignWare databook §2.15.4](https://picture.iczhiku.com/resource/eetop/wyKEEOUFJDggQnvB.pdf#page=91)
 
 ## Cancellation and the abort register
 
