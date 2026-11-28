@@ -471,12 +471,13 @@ impl<const N: u8, G: Gate> Channel<N, G> {
             return Err(Error::Recovering);
         }
         self.state = State::Idle;
-        Ok(())
+        self.gate.check()
     }
 
     /// Recheck a stop, including one left behind by a forgotten transfer.
     /// If a forgotten transfer is still active, this requests graceful disable first.
     /// Returns success only after the channel's terminal status has been acknowledged.
+    /// A PIO transfer must also retire its request before this channel can be reused.
     pub fn try_recover(&mut self) -> Result<(), Error> {
         self.recover(&mut Mmio)
     }
@@ -487,12 +488,12 @@ impl<const N: u8, G: Gate> Channel<N, G> {
             return if enabled(io, N) {
                 Err(Error::Busy)
             } else {
-                Ok(())
+                self.gate.check()
             };
         }
         let _ = request_stop(io, N, &mut self.state, Error::Cancelled, &mut 0);
         match self.state {
-            State::Idle => Ok(()),
+            State::Idle => self.gate.check(),
             State::Aborted => Err(Error::Aborted),
             _ => Err(Error::Recovering),
         }
@@ -818,11 +819,12 @@ struct Block {
 }
 
 #[inline(always)]
-fn program_block(
-    io: &mut impl Registers,
+fn program_block<R: Registers>(
+    io: &mut R,
     n: u8,
     state: &mut State,
     block: Block,
+    before_enable: impl FnOnce(&mut R) -> Result<(), Error>,
 ) -> Result<(), Error> {
     if *state != State::Idle {
         return Err(Error::Recovering);
@@ -866,6 +868,7 @@ fn program_block(
     if io.read(c + ch::INTSTATUS) != 0 {
         return Err(Error::Recovering);
     }
+    before_enable(io)?;
     *state = State::Active;
     io.write(
         BASE + common::CHEN,

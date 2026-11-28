@@ -150,11 +150,13 @@ throughout a transfer.
 
 Cancellation masks DREQ before requesting graceful disable. Use `try_cancel`
 for one check or `cancel_until` for a timer-backed check bounded to 1 ms.
-`try_reclaim` returns the transfer if the stop proof is pending. A dropped or
-forgotten transfer with an outstanding claim quarantines that lease and FIFO for
-the firmware epoch. `try_recover` can retire the channel independently, after
-the request is masked and the channel stop is proven. Inspect the outcome before
-using received data. A cancelled RX transfer may have written a prefix.
+RP1 can retain a latched request while DREQ is masked. After the payload stops,
+the driver acknowledges one latched request with a one-word self-copy in the
+borrowed SRAM lease. Reuse requires terminal proof for both operations.
+`try_reclaim` returns the transfer if proof is pending. A dropped or forgotten
+transfer with an outstanding claim quarantines the channel, lease and FIFO for
+the firmware epoch. Inspect the outcome before using received data. A cancelled
+RX transfer may have written a prefix.
 
 IRQ40 delivery has its own hardware gate. Completion uses `try_complete` or
 explicit `wait_polling` while that gate is pending.

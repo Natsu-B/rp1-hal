@@ -22,6 +22,8 @@ pub(super) struct Fake {
     late_disabled: u8,
     pub(super) refuse_ack: bool,
     pub(super) disable_delay: u64,
+    pub(super) accept_pio_request: bool,
+    pending_pio_request: bool,
 }
 impl Fake {
     pub(super) fn deliver_disable(&mut self, n: u8) {
@@ -80,7 +82,8 @@ impl Registers for Fake {
                         }
                     } else {
                         *self.regs.entry(a).or_default() |= en;
-                        if !self.stuck {
+                        if !self.stuck || (self.accept_pio_request && self.pending_pio_request) {
+                            self.pending_pio_request = false;
                             self.stop(n, int::DMA_TFR_DONE | int::BLOCK_TFR_DONE);
                         }
                     }
@@ -101,6 +104,13 @@ impl Registers for Fake {
                     .or_default() &= !v;
             }
             _ => {
+                // Masking DREQ stops new requests but leaves an issued request latched.
+                if (0xf000_00e4..=0xf000_0148).contains(&a)
+                    && matches!(a & 0x1f, 4 | 8)
+                    && matches!(v, 0x8000_001f | 0x8000_0000)
+                {
+                    self.pending_pio_request = true;
+                }
                 self.regs.insert(a, v);
             }
         }

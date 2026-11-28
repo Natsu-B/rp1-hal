@@ -90,6 +90,16 @@ impl Endpoint {
         io.write(self.control(), DREQ_ENABLE | u32::from(threshold));
     }
 
+    fn request_ack(self, io: &mut impl Registers) {
+        // With the channel idle, latch a burst request at any FIFO level.
+        let threshold = match self.direction {
+            Direction::ToPio => 31,
+            Direction::FromPio => 0,
+        };
+        io.write(self.control(), DREQ_ENABLE | threshold);
+        let _ = io.read(self.control());
+    }
+
     fn mask(self, io: &mut impl Registers) -> Result<(), Error> {
         let control = self.control();
         io.write(control, 0);
@@ -140,7 +150,6 @@ impl Gate for PioRequests {
     fn mask(&mut self, io: &mut impl Registers) -> Result<(), Error> {
         if let Some(endpoint) = self.endpoint {
             endpoint.mask(io)?;
-            self.endpoint = None;
         }
         Ok(())
     }
@@ -270,12 +279,13 @@ impl<const N: u8> Channel<N, PioRequests> {
             return Err(Error::Recovering);
         }
         self.gate.check()?;
-        let block = endpoint.block(lease.address()?, lease.len())?;
+        let memory = lease.address()?;
+        let block = endpoint.block(memory, lease.len())?;
         endpoint.mask(io)?;
         *quarantined = true;
         let mut lease = lease.hand_to_engine();
         self.gate.endpoint = Some(endpoint);
-        if let Err(error) = program_block(io, N, &mut self.state, block) {
+        if let Err(error) = program_block(io, N, &mut self.state, block, |_| Ok(())) {
             self.gate.endpoint = None;
             lease.return_to_cpu();
             *quarantined = false;
@@ -287,6 +297,9 @@ impl<const N: u8> Channel<N, PioRequests> {
             gate: &mut self.gate,
             lease,
             fifo_held: quarantined,
+            endpoint,
+            memory,
+            retirement: Retirement::Payload,
         })
     }
 }
@@ -299,6 +312,17 @@ pub struct PioTransfer<'t> {
     gate: &'t mut PioRequests,
     lease: EngineClaim<'t>,
     fifo_held: &'t mut bool,
+    endpoint: Endpoint,
+    memory: BusAddr,
+    retirement: Retirement,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+    Payload,
+    Ack,
+    Retired,
+    Failed(Error),
 }
 
 impl PioTransfer<'_> {
@@ -309,7 +333,7 @@ impl PioTransfer<'_> {
 
     fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
         let raw = &mut *self.raw;
-        if *raw.state != State::Idle {
+        if self.retirement == Retirement::Payload && *raw.state != State::Idle {
             let result = observe(io, raw.n, raw.state, &mut raw.terminal_status);
             if let Some(result) = result {
                 raw.result.get_or_insert(result);
@@ -318,10 +342,53 @@ impl PioTransfer<'_> {
                 }
             }
         }
-        if matches!(*self.raw.state, State::Idle | State::Aborted) && self.gate.mask(io).is_ok() {
-            self.raw.result
-        } else {
-            None
+        match self.retire(io) {
+            Ok(()) => self.raw.result,
+            Err(Error::Recovering) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    fn retire(&mut self, io: &mut impl Registers) -> Result<(), Error> {
+        let raw = &mut *self.raw;
+        match self.retirement {
+            Retirement::Retired => return Ok(()),
+            Retirement::Failed(error) => return Err(error),
+            Retirement::Payload => {
+                if *raw.state == State::Aborted {
+                    self.gate.mask(io)?;
+                    return Err(Error::Aborted);
+                }
+                if *raw.state != State::Idle {
+                    return Err(Error::Recovering);
+                }
+                self.gate.mask(io)?;
+                // RP1 can retain an issued request after masking DREQ. Acknowledge
+                // it with a one-word SRAM self-copy while the lease is still held.
+                // Force one request before masking to cover an empty request latch.
+                let endpoint = self.endpoint;
+                let mut block = endpoint.block(self.memory, 4)?;
+                block.src = self.memory;
+                block.dst = self.memory;
+                program_block(io, raw.n, raw.state, block, |io| {
+                    endpoint.request_ack(io);
+                    endpoint.mask(io)
+                })?;
+                self.retirement = Retirement::Ack;
+            }
+            Retirement::Ack => {}
+        }
+        match observe(io, raw.n, raw.state, &mut 0) {
+            Some(Ok(())) => {
+                self.retirement = Retirement::Retired;
+                Ok(())
+            }
+            Some(Err(error)) => {
+                self.retirement = Retirement::Failed(error);
+                let _ = raw.stop(io, error);
+                Err(error)
+            }
+            None => Err(Error::Recovering),
         }
     }
 
@@ -332,10 +399,17 @@ impl PioTransfer<'_> {
 
     fn cancel(&mut self, io: &mut impl Registers, reason: Error) -> Result<(), Error> {
         let end = Deadline::after_ticks(read_instant(io), CLEANUP_US)?;
-        self.gate.mask(io)?;
-        self.raw.stop(io, reason)?;
+        self.stop(io, reason)?;
         // Include the proof itself in the stop budget.
         end.check(read_instant(io)).map_err(|_| Error::Recovering)
+    }
+
+    fn stop(&mut self, io: &mut impl Registers, reason: Error) -> Result<(), Error> {
+        if self.retirement == Retirement::Payload {
+            self.gate.mask(io)?;
+            self.raw.stop(io, reason)?;
+        }
+        self.retire(io)
     }
 
     /// Request cancellation and recheck using the dedicated timer, within 1 ms.
@@ -361,13 +435,18 @@ impl PioTransfer<'_> {
             })
         });
         raw.result.get_or_insert(result);
-        match result {
-            Ok(()) => self.gate.mask(io),
-            Err(error) => {
-                self.cancel(io, error)?;
-                Err(error)
+        let cleanup = Deadline::after_ticks(read_instant(io), CLEANUP_US)?;
+        let stopped = wait_block(io, cleanup, |io| {
+            match self.stop(io, result.err().unwrap_or(Error::Cancelled)) {
+                Err(Error::Recovering) => None,
+                status => Some(status),
             }
+        });
+        if stopped == Err(Error::Timeout) || cleanup.check(read_instant(io)).is_err() {
+            return Err(Error::Recovering);
         }
+        stopped?;
+        result
     }
 
     /// Channel interrupt status captured before the terminal ACK.
@@ -379,7 +458,7 @@ impl PioTransfer<'_> {
     /// An unconfirmed stop returns the handle for a later recheck.
     pub fn try_reclaim(mut self) -> Result<Result<(), Error>, Self> {
         match self.poll(&mut Mmio) {
-            Some(result) if *self.raw.state == State::Idle => {
+            Some(result) if self.retirement == Retirement::Retired => {
                 self.return_endpoints();
                 Ok(result)
             }
@@ -388,6 +467,7 @@ impl PioTransfer<'_> {
     }
 
     fn return_endpoints(&mut self) {
+        self.gate.endpoint = None;
         self.lease.return_to_cpu();
         *self.fifo_held = false;
     }

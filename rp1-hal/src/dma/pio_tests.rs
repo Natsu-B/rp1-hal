@@ -17,6 +17,7 @@ fn channel() -> Channel<0, PioRequests> {
 fn fake() -> Fake {
     let mut io = running();
     io.stuck = true;
+    io.accept_pio_request = true;
     io
 }
 
@@ -141,11 +142,50 @@ fn pio_polling_accepts_completion_at_deadline_and_retires_request() {
     let mut transfer = ManuallyDrop::new(transfer);
     let deadline = Deadline::at(Instant::from_ticks(io.now + 1));
     io.stop(0, int::DMA_TFR_DONE);
+    let before = io.writes.len();
     assert_eq!(transfer.wait_accepted(&mut io, deadline), Ok(()));
     assert_eq!(reg(&io, 0xf000_0148), 0);
+    let c = channel_base(0);
+    assert_eq!(reg(&io, c + ch::SAR), 0x2000_2000);
+    assert_eq!(reg(&io, c + ch::DAR), 0x2000_2000);
+    assert_eq!(reg(&io, c + ch::BLOCK_TS), 0);
+    let cleanup = &io.writes[before..];
+    assert_eq!(
+        &cleanup[cleanup.len() - 4..cleanup.len() - 1],
+        &[
+            (0xf000_0148, 0x8000_0000),
+            (0xf000_0148, 0),
+            (BASE + common::CHEN, 0x101),
+        ],
+    );
+    assert_eq!(transfer.terminal_status(), int::DMA_TFR_DONE);
     transfer.release_on_drop(&mut io);
     let _ = transfer;
     assert!(!held && !lease.is_quarantined());
+}
+
+#[test]
+fn a_missing_request_ack_leaves_the_lease_and_fifo_quarantined() {
+    let mut io = fake();
+    io.accept_pio_request = false;
+    let mut ch = channel();
+    let pool = pool::fake_pool::<1>();
+    let mut lease = pool.lease(0, 36).unwrap();
+    let mut held = false;
+    let transfer = ch
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(false, 3))
+        .unwrap();
+    let mut transfer = ManuallyDrop::new(transfer);
+    io.stop(0, int::DMA_TFR_DONE);
+    assert_eq!(transfer.poll(&mut io), None);
+    assert_eq!(transfer.terminal_status(), int::DMA_TFR_DONE);
+    io.refuse_stop = true;
+    let end = Deadline::at(Instant::from_ticks(io.now + 5));
+    assert_eq!(transfer.wait_accepted(&mut io, end), Err(Error::Recovering));
+    transfer.release_on_drop(&mut io);
+    let _ = transfer;
+    assert!(held && lease.is_quarantined());
+    assert_eq!(ch.recover(&mut io), Err(Error::Recovering));
 }
 
 #[test]
@@ -195,7 +235,7 @@ fn late_stop_proof_and_forget_do_not_release_claims() {
         }
         forget(transfer);
         assert!(held && lease.is_quarantined() && lease.as_slice().is_empty());
-        assert_eq!(ch.recover(&mut io), Ok(()));
+        assert_eq!(ch.recover(&mut io), Err(Error::Recovering));
         assert_eq!(reg(&io, 0xf000_00e8), 0);
         assert!(held && lease.is_quarantined());
         drop(lease);
