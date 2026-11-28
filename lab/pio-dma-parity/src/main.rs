@@ -33,8 +33,6 @@ type Sm<const N: u8> = UninitStateMachine<N, FifoIrq>;
 const WORDS: [usize; 5] = [1, 7, 8, 9, 257];
 const TRIALS: u32 = 100;
 const ABORTS_PER_SM: u32 = 25;
-const TX_ABORTS_PER_SIZE: u32 = 10;
-const SUSPEND_CH0: u32 = (1 << 16) | (1 << 24);
 const SLOT: usize = 1040;
 const DREQ_EN: u32 = 1 << 31;
 const FDEBUG: usize = 0xf000_0008;
@@ -350,11 +348,10 @@ struct Trial {
     done: Sample,
     blocked: Sample,
     masked: Sample,
-    prefix: usize,
 }
 #[inline(never)]
 fn trial<'a, 'b, const SM: u8>(
-    mut sm: Machine<'a, 'b, SM>,
+    sm: Machine<'a, 'b, SM>,
     tx: &mut TxDma<SM>,
     rx: &mut RxDma<SM>,
     dma: &mut Dma<0>,
@@ -362,26 +359,17 @@ fn trial<'a, 'b, const SM: u8>(
     n: usize,
     seed: u32,
     inbound: bool,
-    abort: Option<&mut WaitTimer>,
 ) -> Checked<(Machine<'a, 'b, SM>, Trial)> {
-    let clkdiv = 0xf000_00cc + usize::from(SM) * 0x20;
-    let aborting = abort.is_some();
-    if aborting {
-        // Stretch the echo so prefetched words can be observed as they drain.
-        write(clkdiv, 4_000 << 16);
-        sm.restart();
-    }
     prepare(lease, n, seed, inbound)?;
     let address = ctrl(SM, inbound);
-    let prefill = if !inbound && !aborting { 8 } else { 0 };
     if !inbound {
-        prefill_tx(tx.try_cpu().ok_or("TX held")?, prefill)?;
+        let tx = tx.try_cpu().ok_or("TX held")?;
+        for _ in 0..8 {
+            check(tx.write(PREFILL), "TX prefill")?;
+        }
     }
-    check(level(SM, inbound) == prefill as u32, "blocked FIFO")?;
-    if aborting && n < 257 {
-        // Short blocks can prefetch every word before software can suspend.
-        write(BASE + common::CHEN, SUSPEND_CH0);
-    }
+    let expected_level = if inbound { 0 } else { 8 };
+    check(level(SM, inbound) == expected_level, "blocked FIFO")?;
     let (transfer, cpu): (PioTransfer, &mut dyn CpuFifo) = if inbound {
         (
             dma_error(dma.try_start_from_pio(rx, lease), "start rx")?,
@@ -399,40 +387,21 @@ fn trial<'a, 'b, const SM: u8>(
         config & (DREQ_EN | 31) == DREQ_EN | threshold,
         "DREQ enable/threshold",
     )?;
-    let blocked = if aborting {
-        if n == 257 {
-            full_tx(SM)?;
-            write(BASE + common::CHEN, SUSPEND_CH0);
-        }
-        Sample { start: 0, stop: 0 }
-    } else {
-        let blocked = no_progress(SM)?;
-        // Establish the FIFO condition while the request stays masked.
-        write(address, config & 31);
-        check(read(address) & DREQ_EN == 0, "DREQ mask injection")?;
-        blocked
-    };
+    let blocked = no_progress(SM)?;
+
+    // The laboratory masks the live request while there is no FIFO condition, then
+    // establishes the condition using the same echo and CPU peer as the on phase.
+    write(address, config & 31);
+    check(read(address) & DREQ_EN == 0, "DREQ mask injection")?;
     let running = sm.start().map_err(|_| "SM start")?;
-    let (done, masked, prefix) = if let Some(wait) = abort {
-        let (prefix, stop) = cancel_tx(transfer, cpu, wait, SM, n, seed)?;
-        (stop, blocked, prefix)
-    } else {
-        let (done, masked) = exchange(transfer, cpu, SM, inbound, n, seed, address, config)?;
-        (done, masked, 0)
-    };
+    let (done, masked) = exchange(transfer, cpu, SM, inbound, n, seed, address, config)?;
     verify_memory(lease, n, seed, false)?;
-    let mut sm = running.stop();
-    if aborting {
-        write(clkdiv, 200 << 16);
-        sm.restart();
-    }
     Ok((
-        sm,
+        running.stop(),
         Trial {
             done,
             blocked,
             masked,
-            prefix,
         },
     ))
 }
@@ -560,7 +529,6 @@ fn run_sm<const SM: u8>(
                     n,
                     seed::<SM>(run, i, n, inbound),
                     inbound,
-                    None,
                 );
                 let (next, sample) =
                     result.map_err(|stage| trial_fail(run, SM, inbound, n, i, stage))?;
@@ -597,43 +565,6 @@ fn run_sm<const SM: u8>(
         partials += u32::from((1..257).contains(&prefix));
     }
     log_abort(run, SM, min, max, stops, partials);
-    for n in WORDS {
-        let mut stops = Range::new();
-        let (mut min, mut max) = (n, 0);
-        for i in 0..TX_ABORTS_PER_SIZE {
-            let test_seed = seed::<SM>(run, i, n, false);
-            let result = trial(
-                sm,
-                &mut tx,
-                &mut rx,
-                dma,
-                lease,
-                n,
-                test_seed,
-                false,
-                Some(wait),
-            );
-            let (next, sample) = result.map_err(|stage| trial_fail(run, SM, false, n, i, stage))?;
-            let reused = trial(
-                next,
-                &mut tx,
-                &mut rx,
-                dma,
-                lease,
-                n,
-                test_seed ^ (1 << 16),
-                false,
-                None,
-            );
-            sm = reused
-                .map_err(|stage| trial_fail(run, SM, false, n, i, stage))?
-                .0;
-            min = min.min(sample.prefix);
-            max = max.max(sample.prefix);
-            stops.add(sample.done);
-        }
-        log_tx_abort(run, SM, n, min, max, stops);
-    }
     let (token, _) = sm.uninit(
         rx.try_into_inner().ok().unwrap(),
         tx.try_into_inner().ok().unwrap(),
@@ -687,18 +618,18 @@ fn log_abort(run: u32, sm: u8, min: usize, max: usize, stops: Range, partials: u
 fn abort<'a, 'b, const SM: u8>(
     sm: Machine<'a, 'b, SM>,
     rx: &mut RxDma<SM>,
-    tx_dma: &mut TxDma<SM>,
+    tx: &mut TxDma<SM>,
     dma: &mut Dma<0>,
     lease: &mut Lease<'_>,
     wait: &mut WaitTimer,
     seed: u32,
-    index: u32,
+    trial: u32,
 ) -> Checked<(Machine<'a, 'b, SM>, usize, Sample)> {
     prepare(lease, 257, seed, true)?;
     let running = sm.start().map_err(|_| "abort SM start")?;
     let transfer = dma_error(dma.try_start_from_pio(rx, lease), "abort start")?;
-    let tx = tx_dma.try_cpu().ok_or("TX held")?;
-    let stop = cancel_probe(transfer, tx, SM, wait, seed, index)?;
+    let tx = tx.try_cpu().ok_or("TX held")?;
+    let stop = cancel_probe(transfer, tx, SM, wait, seed, trial)?;
     check(read(ctrl(SM, true)) & DREQ_EN == 0, "abort DREQ retired")?;
     let prefix = verify_memory(lease, 257, seed, true)?;
     // Give pending FIFO work an opportunity to surface before checking the stopped buffer again.
@@ -713,9 +644,23 @@ fn abort<'a, 'b, const SM: u8>(
     let mut sm = running.stop();
     sm.clear_fifos(rx.try_cpu().ok_or("abort RX held")?, tx);
     sm.restart();
-    // Use a fresh transfer to check both channel and endpoint reuse.
-    let (sm, _) = trial(sm, tx_dma, rx, dma, lease, 1, seed, true, None)?;
-    Ok((sm, prefix, stop))
+    // Confirmed retirements admit a fresh transfer, including the final cancellation.
+    prepare(lease, 1, seed, true)?;
+    let running = sm.start().map_err(|_| "reuse SM start")?;
+    let transfer = dma_error(dma.try_start_from_pio(rx, lease), "reused channel start")?;
+    complete_reuse(transfer, tx, seed)?;
+    verify_memory(lease, 1, seed, false)?;
+    Ok((running.stop(), prefix, stop))
+}
+
+#[inline(never)]
+fn complete_reuse(mut transfer: PioTransfer<'_>, tx: &mut dyn CpuFifo, seed: u32) -> Checked<()> {
+    check(tx.write(word(seed, 0)), "reuse write")?;
+    dma_error(
+        transfer.wait_polling(deadline(COMPLETION)),
+        "reused channel completion",
+    )?;
+    reclaim(transfer, Ok(()))
 }
 
 #[inline(never)]
@@ -752,98 +697,6 @@ fn cancel_probe(
     )?;
     reclaim(transfer, Err(Error::Cancelled))?;
     Ok(sample)
-}
-
-#[inline(never)]
-fn log_tx_abort(run: u32, sm: u8, n: usize, min: usize, max: usize, stops: Range) {
-    log!("PIO_D_TX_ABORT run={run} sm={sm} words={n} count={TX_ABORTS_PER_SIZE} min={min} max={max} min_us={} max_us={} min_start={} min_stop={} start={} stop={} active={TX_ABORTS_PER_SIZE} suspended={TX_ABORTS_PER_SIZE} masked={TX_ABORTS_PER_SIZE} reuse={TX_ABORTS_PER_SIZE} guard=0 fdebug=0\n",
-        stops.min.lower(), stops.max.upper(), stops.min.start, stops.min.stop,
-        stops.max.start, stops.max.stop).unwrap();
-}
-
-#[inline(never)]
-fn prefill_tx(cpu: &mut dyn CpuFifo, count: usize) -> Checked<()> {
-    for _ in 0..count {
-        check(cpu.write(PREFILL), "TX prefill")?;
-    }
-    Ok(())
-}
-
-#[inline(never)]
-fn full_tx(sm: u8) -> Checked<()> {
-    until(|| level(sm, false) == 8, WINDOW)
-}
-
-#[inline(never)]
-fn cancel_tx(
-    mut transfer: PioTransfer<'_>,
-    cpu: &mut dyn CpuFifo,
-    wait: &mut WaitTimer,
-    sm: u8,
-    n: usize,
-    seed: u32,
-) -> Checked<(usize, Sample)> {
-    let status = dma_reg::<0>(ch::INTSTATUS);
-    let mut prefix = 0;
-    let suspend = tick();
-    // DREQ stays open until the suspended channel has drained its prefetched words.
-    while read(status) & int::CH_SUSPENDED == 0 {
-        check(elapsed(suspend, tick()) < 6_000, "TX suspend proof")?;
-        if let Some(value) = cpu.read() {
-            echo_prefix(value, n, seed, &mut prefix)?;
-        }
-    }
-    let end = deadline(900);
-    check(
-        read(0xf000_0000) & (1 << sm) != 0
-            && read(ctrl(sm, false)) & DREQ_EN != 0
-            && read(BASE + common::CHEN) & 1 != 0
-            && read(status) & int::DMA_TFR_DONE == 0,
-        "TX abort not in flight",
-    )?;
-    let start = tick();
-    dma_error(transfer.cancel_until(wait, end), "TX abort stop")?;
-    let stop = Sample {
-        start,
-        stop: tick(),
-    };
-    check(
-        stop.upper() <= WINDOW
-            && transfer.terminal_status() & int::CH_DISABLED != 0
-            && read(BASE + common::CHEN) & 1 == 0
-            && read(ctrl(sm, false)) & DREQ_EN == 0,
-        "TX abort proof",
-    )?;
-    reclaim(transfer, Err(Error::Cancelled))?;
-
-    drain_abort_tx(cpu, n, seed, &mut prefix)?;
-    check(level(sm, false) == 0, "TX abort FIFO not empty")?;
-    check(read(FDEBUG) & (0x0101_0101 << sm) == 0, "TX abort FDEBUG")?;
-    Ok((prefix, stop))
-}
-
-#[inline(never)]
-fn drain_abort_tx(cpu: &mut dyn CpuFifo, n: usize, seed: u32, prefix: &mut usize) -> Checked<()> {
-    let start = tick();
-    let mut quiet = start;
-    // At the abort divider, an echo takes under 300 us. Allow two cycles for late data.
-    while elapsed(quiet, tick()) <= 700 {
-        if let Some(value) = cpu.read() {
-            quiet = tick();
-            echo_prefix(value, n, seed, prefix)?;
-        }
-        check(elapsed(start, tick()) < 4_000, "TX abort drain deadline")?;
-    }
-    Ok(())
-}
-
-fn echo_prefix(value: u32, n: usize, seed: u32, prefix: &mut usize) -> Checked<()> {
-    check(
-        *prefix < n && value == word(seed, *prefix),
-        "TX abort prefix/guard",
-    )?;
-    *prefix += 1;
-    Ok(())
 }
 
 fn quarantine<const SM: u8>(

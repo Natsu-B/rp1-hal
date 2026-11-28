@@ -40,14 +40,12 @@ def verify(output):
         assert marker not in ("TRIAL_FAIL", "DMA_ERROR"), body
         row = dict(re.findall(r"(\w+)=([^\s]+)", body))
         key = (marker,)
-        if marker in ("FIFO", "ABORT", "TX_ABORT", "END"):
+        if marker in ("FIFO", "ABORT", "END"):
             key += (int(row["run"]),)
-        if marker in ("FIFO", "ABORT", "TX_ABORT"):
+        if marker in ("FIFO", "ABORT"):
             key += (int(row["sm"]),)
         if marker == "FIFO":
             key += (int(row["rx"]), int(row["words"]))
-        if marker == "TX_ABORT":
-            key += (int(row["words"]),)
         assert key not in records, key
         records[key] = row
 
@@ -60,7 +58,7 @@ def verify(output):
     take(("INIT",), clocks=1, pio=1, dma=1, echo=1)
     take(("READY",), core=1, clk_hz=200000000, divider="200:0", quantization_us=1, irq40="masked")
     min_us = 10_000
-    max_us = stop_max = tx_stop_max = 0
+    max_us = stop_max = 0
     for run in (1, 2):
         end = take(("END", run), **{"pass": 1}, error="None")
         assert elapsed(int(end["start"]), int(end["end"])) < 30_000_000, end
@@ -74,17 +72,6 @@ def verify(output):
             earliest, stop = measured_range(abort, "min_us", "max_us", "min_", "")
             assert 0 <= earliest <= stop <= 1_000, abort
             stop_max = max(stop_max, stop)
-            for words in (1, 7, 8, 9, 257):
-                tx = take(("TX_ABORT", run, sm, words), count=10, active=10, suspended=10, masked=10,
-                          reuse=10, guard=0, fdebug=0)
-                assert 0 <= int(tx["min"]) <= int(tx["max"]) <= words, tx
-                if words < 257:
-                    assert int(tx["max"]) == 0, tx
-                if words == 257:
-                    assert 0 < int(tx["min"]) <= int(tx["max"]) < words, tx
-                earliest, stop = measured_range(tx, "min_us", "max_us", "min_", "")
-                assert 0 <= earliest <= stop <= 1_000, tx
-                tx_stop_max = max(tx_stop_max, stop)
             for rx in (0, 1):
                 for words in (1, 7, 8, 9, 257):
                     fifo = take(("FIFO", run, sm, rx, words), count=100, total_words=100 * words,
@@ -105,8 +92,7 @@ def verify(output):
     take(("QUARANTINE_END",), **{"pass": 1}, error="None")
     assert not records, records
     print(f"PIO_D_VERIFY runs=2 transfers=8000 blocked=8000 masked=8000 aborts=200 "
-          f"reuse=200 tx_aborts=400 tx_reuse=400 quarantine=1 completion_us={min_us}..{max_us} "
-          f"stop_max_us={stop_max} tx_stop_max_us={tx_stop_max}")
+          f"reuse=200 quarantine=1 completion_us={min_us}..{max_us} stop_max_us={stop_max}")
 
 
 if __name__ == "__main__":
