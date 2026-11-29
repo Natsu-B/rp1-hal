@@ -22,11 +22,12 @@ word 2. Use this image with the generated ownership device tree.
 GPIO22/23 remain inputs. Run setup and cleanup modes outside observer capture
 windows. Use mode 7 before changing PWM configuration or returning to markers.
 Prepare SPI skew with mode 10, capture mode 6, then restore with mode 11.
-Use mode 12 to release GPIO12/13 when finished. For modes 1, 4 and 6 each
-marker payload is a triple
-of raw timer counts before and after a GPIO write and pad readback, followed
-by the GPIO input mask. Mode 4 appends 256 triples for GPIO13. Modes 2 and 3
-return period ticks, duty ticks, PWM clock in Hz and run duration in µs.
+Use mode 12 to release GPIO12/13 when finished.
+
+For modes 1, 4 and 6 each marker payload is a triple of raw timer counts
+before and after a GPIO write and pad readback, followed by the GPIO input
+mask. Mode 4 appends 256 triples for GPIO13. Modes 2 and 3 return period
+ticks, duty ticks, PWM clock in Hz and run duration in µs.
 Mode 5 returns the configured SPI rate in Hz.
 
 ## ESP32 control and analysis
@@ -63,12 +64,16 @@ the ring. PCNT totals are reported after stop.
 MCPWM latches the edge against an 80 MHz APB counter
 (12.5 ns nominal tick). Interrupt latency affects whether an edge is
 retained. PCNT independently counts both polarities and can reveal
-overwritten latches. For one SPI frame, MCPWM timestamps CS and latches the
-last falling SCLK edge. RMT uses the same APB clock and captures the relative
-widths needed to recover the first rising SCLK. A frame that exceeds the
+overwritten latches.
+
+For one SPI frame, MCPWM timestamps CS and latches the last falling SCLK
+edge. RMT uses the same APB clock and captures the relative widths needed
+to recover the first rising SCLK. A frame that exceeds the
 single 64-item RMT block or spans separate RMT records cannot be reduced as
 one burst. Reject captures with drops, mismatched counts, saturation, or
-expired windows. [Espressif MCPWM capture](https://docs.espressif.com/projects/esp-idf/en/v4.4/esp32/api-reference/peripherals/mcpwm.html)
+expired windows. See [Espressif MCPWM capture][mcpwm-capture].
+
+[mcpwm-capture]: https://docs.espressif.com/projects/esp-idf/en/v4.4/esp32/api-reference/peripherals/mcpwm.html
 
 JSONL analysis input includes a `label`, the object returned by `dump`,
 `rp1` containing the stimulus payload, and `deadline` for the alarm. Use
