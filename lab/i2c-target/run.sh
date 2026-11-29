@@ -34,7 +34,10 @@ start() {
     u10=$log/continuous/uart10.raw
     mkdir "$log"
     idle_serial "$log/fuser-before.txt"
-    power > "$log/power-before.txt"
+    # A failed firmware boot may leave Linux offline during restoration.
+    if ! power > "$log/power-before.txt"; then
+        [[ ${1:-} == restore ]]
+    fi
     "$campaign/capture/phase.sh" start "$log" 9>&- | tee "$log/capture-start.txt"
 }
 stop() {
@@ -167,7 +170,7 @@ restore() {
     tree "$TFTP_DIR" > "$campaign/tftp-restored.sha256"
     cmp "$campaign/tftp-before.sha256" "$campaign/tftp-restored.sha256"
     log=$campaign/restore-realos
-    start
+    start restore
     boot
     identity 9db702c598ec0518 2
     multi_user
