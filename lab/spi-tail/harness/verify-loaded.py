@@ -122,6 +122,7 @@ def score(boot, data, mode, core=0):
         assert entries >= 100 and requests >= 100, (begin, end)
     else:
         assert entries == requests == 0, (begin, end)
+        assert 0 < number(one(data, "LOAD_OBSERVER"), "mask_us") <= 160
     assert delta(begin, end, "duplicates") == delta(begin, end, "spurious") == 0, (begin, end)
     print(f"SCMI_WINDOW boot={boot.name} mode={mode} irq57={entries} requests={requests}")
     inventory = collections.defaultdict(list)

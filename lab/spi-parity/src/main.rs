@@ -532,7 +532,7 @@ fn main(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
 
 #[entry(proc1)]
 fn park(_core: Proc1, _p: rp1::Proc1Resources) -> ! {
-    idle_probe::observe()
+    idle_probe::observe::<false>()
 }
 
 fn idle() -> ! {

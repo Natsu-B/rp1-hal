@@ -131,6 +131,9 @@ pub(super) fn run<P2: CompletePins<2>, P5: CompletePins<5>>(
             "LOAD_END mode={mode} tick={} entries={} requests={} duplicates={} spurious={} gap_us={GAP_US}\n",
             now(), platform_trace::scmi_entries(), stats.as_ref().map_or(0, |counts| counts.requests), stats.as_ref().map_or(0, |counts| counts.duplicates), stats.as_ref().map_or(0, |counts| counts.spurious57),
         ).unwrap();
+        if super::CORE == 1 {
+            log!("LOAD_OBSERVER mask_us={}\n", super::idle_probe::mask_max_us()).unwrap();
+        }
         report(spi2);
         report(spi5);
         platform_trace::platform_totals();

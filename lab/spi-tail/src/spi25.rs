@@ -436,7 +436,7 @@ fn main(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     let _sys = init(&mut core, p.platform);
     platform_trace::publish_host_marker(0);
     p.proc1.launch(&mut core).unwrap();
-    idle_probe::observe()
+    idle_probe::observe::<{ cfg!(feature = "loaded") }>()
 }
 
 #[cfg(feature = "proc1")]
@@ -610,5 +610,5 @@ fn inventory() {
 #[cfg(not(feature = "proc1"))]
 #[entry(proc1)]
 fn observe(_core: Proc1, _p: rp1::Proc1Resources) -> ! {
-    idle_probe::observe()
+    idle_probe::observe::<false>()
 }

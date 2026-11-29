@@ -90,20 +90,13 @@
      }
 --- a/lab/spi-parity/src/idle_probe.rs
 +++ b/lab/spi-parity/src/idle_probe.rs
-@@ -9,6 +9,9 @@
-
- #[unsafe(link_section = ".shared")]
+@@ -11,2 +11,5 @@
  static STATUS: AtomicU32 = AtomicU32::new(0);
 +#[cfg(feature = "phase-sweep")]
 +#[unsafe(link_section = ".shared")]
 +static PHASE: AtomicU32 = AtomicU32::new(0);
  #[unsafe(link_section = ".shared")]
- static WINDOW: AtomicU32 = AtomicU32::new(0);
- #[unsafe(link_section = ".shared")]
-@@ -18,8 +21,14 @@
- #[unsafe(link_section = ".shared")]
- static FIRST_IDLE: AtomicU32 = AtomicU32::new(0);
-
+@@ -28,3 +31,9 @@
 -pub(super) fn arm(status: *const u32, burst_us: u32) -> u32 {
 +pub(super) fn arm(
 +    status: *const u32,
@@ -114,45 +107,35 @@
 +    #[cfg(feature = "phase-sweep")]
 +    PHASE.store((trial as u32 / 10) % 10, Relaxed);
      let window = now().wrapping_add(burst_us - 24);
-     WINDOW.store(window, Release);
-     send_event();
-@@ -28,6 +37,8 @@
-
- #[rp1_rt::isram]
- pub(super) fn observe() -> ! {
+@@ -37,2 +46,4 @@
+ pub(super) fn observe<const PROTECT: bool>() -> ! {
 +    #[cfg(feature = "phase-sweep")]
 +    super::cycles::init();
      let mut previous = 0;
-     loop {
-         let window = WINDOW.load(Acquire);
-@@ -41,11 +52,27 @@
-             // Limit APB contention before the sampling window.
-             unsafe { core::arch::asm!(".rept 48", "nop", ".endr", options(nostack, nomem)) };
-         }
-+        #[cfg(feature = "phase-sweep")]
-+        let edge = super::cycles::edge();
-+        #[cfg(feature = "phase-sweep")]
-+        super::cycles::delay_phase(edge, PHASE.load(Relaxed) as usize);
-+        #[cfg(feature = "phase-sweep")]
-+        let mut last_busy = super::cycles::stamp();
-+        #[cfg(not(feature = "phase-sweep"))]
-         let mut last_busy = 0;
-         loop {
+@@ -48,4 +59,14 @@
+             wait_until(window);
 +            #[cfg(feature = "phase-sweep")]
-+            let stamp = super::cycles::stamp();
++            let edge = super::cycles::edge();
++            #[cfg(feature = "phase-sweep")]
++            super::cycles::delay_phase(edge, PHASE.load(Relaxed) as usize);
++            #[cfg(feature = "phase-sweep")]
++            let mut last_busy = super::cycles::stamp();
 +            #[cfg(not(feature = "phase-sweep"))]
-             let stamp = now();
-             // The controller and this register remain live until bracket() returns.
-             if unsafe { status.read_volatile() } & (sr::BUSY | sr::TFE) == sr::TFE {
+             let mut last_busy = 0;
+             loop {
 +                #[cfg(feature = "phase-sweep")]
-+                {
-+                    super::cycles::publish(edge, last_busy);
-+                    LAST_BUSY.store(last_busy.tick, Relaxed);
-+                }
++                let stamp = super::cycles::stamp();
 +                #[cfg(not(feature = "phase-sweep"))]
-                 LAST_BUSY.store(last_busy, Relaxed);
-                 FIRST_IDLE.store(now(), Relaxed);
-                 OBSERVED.store(window, Release);
+                 let stamp = now();
+@@ -53,2 +74,8 @@
+                 if unsafe { status.read_volatile() } & (sr::BUSY | sr::TFE) == sr::TFE {
++                    #[cfg(feature = "phase-sweep")]
++                    {
++                        super::cycles::publish(edge, last_busy);
++                        LAST_BUSY.store(last_busy.tick, Relaxed);
++                    }
++                    #[cfg(not(feature = "phase-sweep"))]
+                     LAST_BUSY.store(last_busy, Relaxed);
 --- a/lab/spi-parity/src/platform_trace.rs
 +++ b/lab/spi-parity/src/platform_trace.rs
 @@ -179,8 +179,18 @@
