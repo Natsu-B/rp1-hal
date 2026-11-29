@@ -114,6 +114,12 @@ fn wait_device<const CORE: u8>(
     })
 }
 
+fn probe_target(io: &mut impl Io, mask: u32) -> Option<Result<(), Error>> {
+    // Leave the benign SLVFLUSH abort for the target step to classify.
+    (io.read(RAW) & mask != 0).then_some(Ok(()))
+}
+
+#[inline(never)]
 pub(super) fn wait_target<const N: u8, const CORE: u8>(
     timer: &mut WaitTimer,
     io: &mut Mmio,
@@ -128,7 +134,7 @@ pub(super) fn wait_target<const N: u8, const CORE: u8>(
         end: Deadline,
     ) -> Result<(), Error> {
         driver_irq::wait_for(state, io, timer, Limit::Absolute(end), mask, |io| {
-            (io.read(RAW) & mask != 0).then_some(Ok(()))
+            probe_target(io, mask)
         })
     }
     if CORE == 0 {
@@ -402,6 +408,32 @@ mod tests {
                 assert_eq!((io.mask, io.wrap), (0, 0));
             }
         }
+    }
+
+    #[test]
+    fn target_wait_arms_and_retires_without_consuming_slave_abort() {
+        let mask = super::super::target::EVENTS;
+        let mut io = Model {
+            during_arm: TX_ABRT,
+            abort: 1 << 13,
+            wrap: 8,
+            ..Model::default()
+        };
+        let mut source = I2cSource::new(3);
+        let ready = driver_irq::probe_and_arm(
+            &mut io,
+            |io| probe_target(io, mask),
+            |io| source.arm(io, mask),
+        );
+        assert_eq!(ready, Some(Ok(())));
+        assert_eq!(io.mask, mask);
+        assert_eq!(source.service(&mut io), TX_ABRT);
+        assert_eq!(source.service(&mut io), 0);
+        source.retire(&mut io);
+        assert_eq!(
+            (io.mask, io.wrap, io.raw, io.abort),
+            (0, 8, TX_ABRT, 1 << 13)
+        );
     }
 
     #[test]

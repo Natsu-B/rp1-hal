@@ -9,7 +9,7 @@ broker=$(realpath "${CAPTURE_TOOLS:?set CAPTURE_TOOLS to the known-good UART bro
 wiring=$(realpath "${BENCH_WIRING:?set BENCH_WIRING to the fixture wiring record}")
 repo=$(git rev-parse --show-toplevel)
 procedure=$repo/lab/i2c-target
-campaign=$root/logs/$(date +%Y%m%d-%H%M%S)-i2c-target-hw
+campaign=$root/logs/$(date +%Y%m%d-%H%M%S)-i2c-target-fix-hw
 board=bcm2712-rpi-cm5l-cm5io.dtb
 check=$target/debug/cargo-rp1
 images=$target/thumbv7m-none-eabi/release
@@ -18,7 +18,7 @@ disk() { df -PB1 "$root" | awk 'NR == 2 {print; exit ($4 < 1610612736)}'; }
 disk
 mkdir "$campaign"
 trap 'printf "%s\n" "$campaign"' EXIT
-cp "$procedure"/{run.sh,verify.py,verify-v7.py,HW-BOUNDS.md} "$campaign/"
+cp "$procedure"/{run.sh,verify.py,verify-hold.py,verify-v7.py,HW-BOUNDS.md} "$campaign/"
 cp "$reference/scripts/console_log.py" "$repo/lab/verify-i2c-parity.py" \
     "$repo/examples/peripherals/uart1-peer.py" "$campaign/"
 cp "$reference/restore-realos"/reference-{full,tuple}.sha256 "$campaign/"
@@ -48,10 +48,13 @@ for pkg in i2c-target i2c-parity peripherals dual-core; do
             config+=(--config-extra "$directive")
         done < <(sed -n '/^\(dtoverlay\|dtparam\)=/p' "$template/config.txt")
     fi
-    "$check" rp1 check "$images/$pkg" --dtb "$template/$board" > "$dest/check.txt"
+    "$check" rp1 check "$images/$pkg" --dtb "${BOARD_DTB:-$template/$board}" > "$dest/check.txt"
     "$check" rp1 bundle "$images/$pkg" --kernel "$reference/inputs/realos-vmlinuz" \
         --initramfs "$reference/inputs/realos-initrd.img" --loader "$reference/inputs/rp1boot.img" \
         --cmdline "$cmdline" "${config[@]}" --out "$dest/boot" > "$dest/bundle.txt"
+    cmp "$dest/boot/rp1boot.img" "$reference/inputs/rp1boot.img"
+    rm -- "$dest/boot/rp1boot.img"
+    ln -L "$reference/inputs/rp1boot.img" "$dest/boot/rp1boot.img"
     # The stock firmware files remain in the backed-up TFTP tree.
     (cd "$dest/boot" && tail -n +2 manifest.txt | sha256sum --strict -c) > "$dest/verified.txt"
     (cd "$dest/boot" && sha256sum *) > "$dest/SHA256SUMS"

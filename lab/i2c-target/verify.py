@@ -9,7 +9,7 @@ from pathlib import Path
 COUNTS = (10_000, 10_000, 1_000, 100, 100, 100, 100)
 KEYS = (
     "phase ctrl khz irq kind n stops nacks rx_n rx_max rd_n rd_max "
-    "service_n service_max timeout_n timeout_max"
+    "service_n service_max timeout_n timeout_max rx_thread_max rd_thread_max service_thread_max"
 ).split()
 ROW = re.compile(r"TARGET_ROW " + " ".join(key + r"=(\d+)" for key in KEYS))
 
@@ -27,7 +27,8 @@ def verify(log):
         )
     }
     observed = set()
-    maxima = dict(rx=0, rd=0, service=0, timeout=0)
+    maxima = dict(rx=0, rd=0, service=0, timeout=0, rx_thread=0, rd_thread=0, service_thread=0)
+    wide_thread = []
     for line in log.splitlines():
         if not line.startswith("TARGET_ROW"):
             continue
@@ -54,6 +55,13 @@ def verify(log):
                 require(row[source + "_n"] > 0 and 1 <= row[source + "_max"] <= 50, line)
             else:
                 require(row[source + "_n"] == row[source + "_max"] == 0, line)
+        for metric in ("rx", "rd", "service"):
+            combined = row[metric + "_max"]
+            thread = row[metric + "_thread_max"]
+            require(combined <= thread and (combined == 0) == (thread == 0), line)
+            require(row["ctrl"] == 2 or combined == thread, line)
+            if metric in ("rx", "rd") and thread > 50:
+                wide_thread.append((key, metric, thread, combined))
         for metric in maxima:
             maxima[metric] = max(maxima[metric], row[metric + "_max"])
     require(observed == expected, f"missing rows {sorted(expected - observed)}")
@@ -69,10 +77,23 @@ def verify(log):
     ):
         require((phase, controller) in {(0, 2), (0, 3), (1, 2), (1, 3)} - ten_bit_seen,
                 f"unexpected ten-bit row {phase} {controller}")
-        require(wire == controller_support * target_support, "missing ten-bit wire result")
+        require(controller_support == target_support == wire == 1, "missing ten-bit wire result")
         ten_bit_seen.add((phase, controller))
         print(f"ten_bit phase={phase} controller={controller} "
               f"controller_support={controller_support} target_support={target_support} wire={wire}")
+
+    registers = re.findall(
+        r"^TARGET_REGS phase=([01]) target=([23]) gc=([01]) con=(\d+) "
+        r"hold=(\d+) setup=(\d+)$", log, re.M
+    )
+    register_keys = set(itertools.product("01", "23", "01"))
+    for phase, target, gc, con, hold, setup in registers:
+        register_keys.remove((phase, target, gc))
+        con, hold, setup = map(int, (con, hold, setup))
+        require(con in ((0x224, 0x2a4) if gc == "0" else (0x224,)), f"CON readback {con:#x}")
+        require(hold == 0x3c003c and setup == 51, f"SDA readback {hold:#x}/{setup}")
+        print(f"registers phase={phase} target={target} gc={gc} con={con:#x} hold={hold:#x} setup={setup}")
+    require(not register_keys, f"missing register rows {register_keys}")
 
     for phase in range(2):
         matches = []
@@ -83,6 +104,8 @@ def verify(log):
         require(after >= before and (phase == 0 or after > before), f"SCMI counters {before} {after}")
         print(f"phase={phase} scmi_requests={after - before}")
     print(f"rows={len(observed)} upper_us={maxima}")
+    for key, metric, thread, combined in wide_thread:
+        print(f"thread-only over 50 us {key} {metric}: thread={thread} combined={combined}")
 
 
 def main():

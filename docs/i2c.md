@@ -61,8 +61,6 @@ after a timeout. At 100 kHz, the first call took 474–479 µs. Proc1 measured
 332 µs from enable confirmation to the first SCL edge, versus 9–10 µs on a
 steady call. The fixture gates the first call separately.
 
-I²C target mode is the next PR for full transfers over the I2C2–I2C3 jumper bus.
-
 Use explicit polling without a same-core wait timer. For an application IRQ on I2C1, declare
 `custom_i2c1_handler = true` and define `#[rp1_rt::interrupt(procN)] fn I2C1()`
 to own the raw IRQ in the application. This exposes `p.irq.I2C1` and the
@@ -79,7 +77,9 @@ HW: the controller clock (`ic_clk`) is clk_sys. With clk_sys on XOSC it measured
 from `Clocks::sys()` at init and `set_speed`: SCL high/low targets 4.6/5.4 us,
 0.9/1.6 us and 0.4/0.6 us (I2C minimums kept, nominal 100 kHz, 400 kHz, 1 MHz), a 50 ns
 spike filter (3 cycles at 50 MHz, 10 at 200 MHz) and 100 ns of pull-up rise taken off
-the low period. HW at 200 MHz (2026-10-29, ESP32
+the low period. STATIC. The controller programs at least 300 ns of TX and
+RX SDA hold and uses the programmed SCL low period for data setup.
+HW at 200 MHz (2026-10-29, ESP32
 RMT, 100 ns ticks): 100.1 kHz, 400.0 kHz, 1011 kHz (NACK probe only). Actual timing
 depends on pull-ups, capacitance, stretching and FIFO service. No shared clock is
 programmed and SCMI ownership is unchanged. A clock tree that no longer matches the
@@ -91,7 +91,7 @@ PLL_SYS; see `docs/spi.md`) (STATIC, host model tests whose fast and strict chec
 counted apart and can disagree: init and `set_speed` use only the strict one, transactions
 only the fast one). The counts are computed in whole MHz
 in 32-bit arithmetic: an `ic_clk` that is not a whole number of MHz is `Invalid`; for every
-whole-MHz `ic_clk` the result (counts or `Invalid`) equals the earlier 64-bit formula's
+whole-MHz `ic_clk` the result (counts or `Invalid`) equals the 64-bit reference formula's
 (STATIC, host test over all whole-MHz u32 values). `Clocks` only gives 50 or 200 MHz.
 `init` checks clk_sys and the speed before releasing reset. Use `error.try_into_parts()`
 when the token and untouched pins can be reused. If recovery is pending,
@@ -156,21 +156,37 @@ The parity fixture reports 1 MHz payload trials as open pending an Fm+-capable p
 Hardware results and limits are recorded separately after each run, in run notes kept
 outside this repository (HW, 2026-10-29).
 
+## Open controller timing question
+
+HW (2026-11-29). The original controller defaults lost arbitration at
+400 kHz on the weak-pull-up I²C2–I²C3 loopback. The target fixture uses
+625 ns nominal high and 1,875 ns nominal low for additional SDA setup
+margin. Default Fast-mode SCL timing on this loopback needs separate
+qualification with the corrected HAL hold fields.
+
 ## Target mode
 
 DOC. RP1's DesignWare block supports exclusive controller and target roles.
 STATIC. Initialize the target from its declared `Parts` with
-`init_target(&clocks, TargetConfig::new(address))` while the bus is idle.
+`init_target(&clocks, TargetConfig::new(address)?)` while the bus is idle.
+`TargetConfig::new` rejects reserved seven-bit addresses.
 `TargetConfig::new_10bit` selects a ten-bit address and initialization checks the
 mode bit and address readback. General-call acknowledgement is off by default.
-Set `with_general_call(true)` to accept general-call writes.
+Set `with_general_call(true)` to accept general-call writes, which begin with
+`Event::GeneralCall`.
 
 Only the target role exposes the event and FIFO methods. Use
 `try_next_event` for one probe, `next_event_polling_until` for bounded polling,
 or `next_event_until` with the managed IRQ and same-core wait timer. To
-switch roles, quiesce the bus, call `free_target_until` (or free the
+switch roles, quiesce the bus, call `free_polling_until` (or free the
 controller), and initialize the returned parts with the new configuration.
 Keep the acquired `clk_sys` rate while the target is enabled.
+The target derives TX and RX SDA hold of at least 300 ns and SDA setup of
+at least 250 ns from that clock, covering Standard-mode timing on a
+mixed-speed bus.
+
+HW scope. Target qualification covers 100 and 400 kHz. The 1 MHz loopback
+cohort is NOT RUN because the pull-ups and rise time have yet to qualify.
 
 ```no_run
 use rp1_hal::{
@@ -195,7 +211,7 @@ fn serve(
             Event::TransferRead => {
                 bus.write(&[0x42; 32])?;
             }
-            Event::Start | Event::Restart => {}
+            Event::Start | Event::Restart | Event::GeneralCall => {}
             Event::Stop => return Ok(()),
         }
     }
@@ -209,11 +225,15 @@ the caller queue bytes up to the TX FIFO's capacity, and a longer transfer
 requests a refill. The hardware discards surplus TX bytes when the next read
 requires a flush. To release a read request without data, call `write(&[])` or
 advance the event stream. The driver supplies one `TARGET_FILLER` byte
-(`0xff`) and reports `TargetError::TxUnderflow`. Any stretch limit is imposed by the
+(`0xff`) and reports `TargetError::ReadUnanswered`. Any stretch limit is imposed by the
 controller, so service requests promptly.
 
 STATIC. START is qualified by received data, a read request, or a general
-call. A write containing only an address may produce no events. STOP and
+call. The driver requests addressed-only STOP detection when general call
+is disabled. With general call enabled it needs the bus-wide STOP latch
+to observe the end of those writes. While idle it discards a latched STOP
+that predates the first byte of an active write. A write containing only
+an address may produce no events. STOP and
 RESTART are latched bits, so service the target frequently enough to observe
 each boundary. If several bus conditions accumulate, the hardware can
 coalesce them. `FIRST_DATA_BYTE` preserves the boundary between queued

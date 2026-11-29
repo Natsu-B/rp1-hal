@@ -121,7 +121,7 @@ where
                     assert_eq!(received, [PAYLOAD]);
                     assert_eq!(bus.next_event_polling_until(end), Ok(Event::Stop));
                 }
-                bus.free_target_until(Deadline::after(10_000.micros()).unwrap())
+                bus.free_polling_until(Deadline::after(10_000.micros()).unwrap())
                     .map_err(|error| *error.error())
                     .unwrap()
             }

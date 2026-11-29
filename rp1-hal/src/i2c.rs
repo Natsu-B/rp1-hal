@@ -384,7 +384,23 @@ struct Counts {
     spklen: u32,
     hcnt: u32,
     lcnt: u32,
+    hold: u32,
 }
+
+fn ns_to_cycles(ns: u32, mhz: u32) -> u32 {
+    (ns * mhz).div_ceil(1_000)
+}
+
+fn sda_hold(mhz: u32) -> Result<u32, Error> {
+    // UM10204 requires 300 ns of internal hold across the SCL falling edge.
+    let cycles = ns_to_cycles(300, mhz);
+    if cycles == 0 || cycles > 0xff {
+        return Err(Error::Invalid);
+    }
+    Ok((cycles << 16) | cycles)
+}
+
+const FAST_MODE: u32 = 2;
 
 /// Counts for the SCL high/low targets of `speed` at `ic_clk_hz` (= clk_sys). `Invalid` if it
 /// is not a whole number of MHz (`Clocks` only gives 50 or 200 MHz) or too slow for `speed`.
@@ -393,15 +409,15 @@ struct Counts {
 fn timing(ic_clk_hz: u32, speed: Speed) -> Result<Counts, Error> {
     let (mode, high_ns, low_ns) = match speed {
         Speed::Standard => (1, 4_600, 5_400),
-        Speed::Fast => (2, 900, 1_600),
-        Speed::FastPlus => (2, 400, 600),
+        Speed::Fast => (FAST_MODE, 900, 1_600),
+        Speed::FastPlus => (FAST_MODE, 400, 600),
     };
     // Whole MHz only (in practice 50 or 200 MHz): exact in 32 bits, no 64-bit division.
     if !ic_clk_hz.is_multiple_of(1_000_000) {
         return Err(Error::Invalid);
     }
     let mhz = ic_clk_hz / 1_000_000;
-    let cycles = |ns: u32| (ns * mhz).div_ceil(1_000);
+    let cycles = |ns| ns_to_cycles(ns, mhz);
     let spklen = cycles(SPIKE_NS).max(1);
     let hcnt = cycles(high_ns).checked_sub(spklen + 7);
     let lcnt = cycles(low_ns).checked_sub(1 + cycles(RISE_NS));
@@ -413,6 +429,7 @@ fn timing(ic_clk_hz: u32, speed: Speed) -> Result<Counts, Error> {
                 spklen,
                 hcnt: h,
                 lcnt: l,
+                hold: sda_hold(mhz)?,
             })
         }
         _ => Err(Error::Invalid),
@@ -440,7 +457,8 @@ fn configure(io: &mut impl Io, c: Counts) {
     io.write(SPKLEN, c.spklen);
     io.write(h, c.hcnt);
     io.write(l, c.lcnt);
-    io.write(HOLD, c.lcnt / 2);
+    // SDA_SETUP only applies to target transmit. SCL low sets controller setup.
+    io.write(HOLD, c.hold);
     io.write(CON, 1 | (c.mode << 1) | (1 << 5) | (1 << 6));
 }
 
@@ -1241,6 +1259,7 @@ mod tests {
         stuck_enabled: bool,
         master_active: bool,
         enable_writes: Vec<u32>,
+        hold: u32,
     }
     impl Model {
         fn model_instant(&self) -> Instant {
@@ -1276,6 +1295,7 @@ mod tests {
                 stuck_enabled: false,
                 master_active: false,
                 enable_writes: Vec::new(),
+                hold: 0,
             }
         }
     }
@@ -1321,6 +1341,7 @@ mod tests {
                     self.interrupt_writes.push((offset, value));
                 }
                 ENABLE => self.enable_writes.push(value),
+                HOLD => self.hold = value,
                 _ => {}
             }
             if offset != DATA {
@@ -1889,15 +1910,19 @@ mod tests {
         };
         let cycles = |ns: u32| (u64::from(ns) * u64::from(ic_clk_hz)).div_ceil(1_000_000_000);
         let spklen = cycles(SPIKE_NS).max(1);
+        let hold = cycles(300);
         let hcnt = cycles(high_ns).checked_sub(spklen + 7);
         let lcnt = cycles(low_ns).checked_sub(1 + cycles(RISE_NS));
         match (hcnt, lcnt) {
-            (Some(h), Some(l)) if h >= spklen + 5 && l >= spklen + 7 && h.max(l) <= 0xffff => {
+            (Some(h), Some(l))
+                if h >= spklen + 5 && l >= spklen + 7 && h.max(l) <= 0xffff && hold <= 0xff =>
+            {
                 Ok(Counts {
                     mode,
                     spklen: spklen as u32,
                     hcnt: h as u32,
                     lcnt: l as u32,
+                    hold: hold as u32 * 0x1_0001,
                 })
             }
             _ => Err(Error::Invalid),
@@ -1926,15 +1951,20 @@ mod tests {
         assert_eq!(c(200_000_000, Speed::FastPlus), (2, 10, 63, 99));
         // Period = (HCNT + SPKLEN + 7) + (LCNT + 1 + rise) cycles; DesignWare minimums hold.
         for hz in [50_000_000, 200_000_000] {
-            for (speed, scl) in [
-                (Speed::Standard, 100_000),
-                (Speed::Fast, 400_000),
-                (Speed::FastPlus, 1_000_000),
+            for (speed, scl, setup_ns) in [
+                (Speed::Standard, 100_000, 250),
+                (Speed::Fast, 400_000, 100),
+                (Speed::FastPlus, 1_000_000, 50),
             ] {
                 let t = timing(hz, speed).unwrap();
                 let rise = hz / 10_000_000;
                 let cycles = t.hcnt + t.spklen + 7 + t.lcnt + 1 + rise;
                 assert_eq!(hz / cycles, scl);
+                let mut io = Model::new(32);
+                configure(&mut io, t);
+                assert_eq!(io.hold, (hz / 1_000_000 * 3 / 10) * 0x1_0001);
+                let setup = ns_to_cycles(setup_ns, hz / 1_000_000);
+                assert!(t.lcnt + 1 >= (io.hold & 0xffff) + rise + setup);
             }
         }
         // Too slow a clock for the I2C or DesignWare minimums.
@@ -1951,8 +1981,8 @@ mod tests {
                 ok += usize::from(timing(hz, speed).is_ok());
             }
         }
-        // Not vacuous: all but the slowest clocks give counts at each speed.
-        assert!(ok > 3 * 4000, "{ok}");
+        // The 8-bit RX hold field limits the supported ic_clk to 850 MHz.
+        assert!(ok > 3 * 800, "{ok}");
         // Not whole MHz: `Invalid`, where the 64-bit formula gave counts.
         for hz in [50_000_500, 199_999_999, 125_000_001] {
             for speed in speeds {

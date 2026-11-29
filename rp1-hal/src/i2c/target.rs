@@ -13,12 +13,15 @@ offsets! {
 
 const TEN_BIT_TARGET: u32 = 1 << 3;
 const RESTART_ENABLED: u32 = 1 << 5;
-const RX_HOLD_FULL: u32 = 1 << 9;
+const STOP_DET_IFADDRESSED: u32 = 1 << 7;
+const RX_FIFO_FULL_HLD_CTRL: u32 = 1 << 9;
 const TARGET_ACTIVITY: u32 = 1 << 6;
 const FIRST_DATA_BYTE: u32 = 1 << 11;
 const ABRT_SLVFLUSH_TXFIFO: u32 = 1 << 13;
+const ABRT_SLV_ARBLOST: u32 = 1 << 14;
 const ABRT_REASON_MASK: u32 = 0x7f_ffff;
-const EVENTS: u32 = RX_FULL | RD_REQ | RESTART_DET | STOP_DET | GEN_CALL | RX_DONE | ERRORS;
+pub(super) const EVENTS: u32 =
+    RX_FULL | RD_REQ | RESTART_DET | STOP_DET | GEN_CALL | RX_DONE | ERRORS;
 
 /// Byte returned for each read request serviced without application data.
 pub const TARGET_FILLER: u8 = 0xff;
@@ -29,7 +32,7 @@ pub const TARGET_FILLER: u8 = 0xff;
 pub enum TargetError {
     Timeout,
     /// A read request went unanswered. The target supplied a filler byte.
-    TxUnderflow,
+    ReadUnanswered,
     Bus(Error),
 }
 
@@ -78,13 +81,16 @@ pub struct TargetConfig {
 }
 
 impl TargetConfig {
-    /// Listen at a seven-bit address. General call is disabled by default.
-    pub const fn new(address: Address7) -> Self {
-        Self {
+    /// Listen at a non-reserved seven-bit address, with general call disabled.
+    pub const fn new(address: Address7) -> Result<Self, Error> {
+        if address.0 < 0x08 || address.0 >= 0x78 {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
             address: address.0 as u16,
             ten_bit: false,
             general_call: false,
-        }
+        })
     }
 
     /// Listen at a ten-bit address. General call is disabled by default.
@@ -111,6 +117,8 @@ impl TargetConfig {
 pub enum Event {
     Start,
     Restart,
+    /// A general-call write began, with or without a preceding STOP.
+    GeneralCall,
     /// The controller is reading. Call `write` promptly to release SCL.
     TransferRead,
     /// The controller is writing. Call `read` to drain the receive FIFO.
@@ -118,7 +126,7 @@ pub enum Event {
     Stop,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Idle,
     Started,
@@ -196,7 +204,7 @@ impl Target {
         io.read(CLR_RD_REQ);
         self.offered_read = false;
         if bytes.is_empty() {
-            Err(TargetError::TxUnderflow)
+            Err(TargetError::ReadUnanswered)
         } else {
             Ok(count)
         }
@@ -228,32 +236,41 @@ impl Target {
         } else {
             None
         };
+        Ok(if self.phase == Phase::Idle {
+            self.step_idle(io, raw, rx)
+        } else {
+            self.step_active(io, raw, rx)
+        })
+    }
+
+    fn start(&mut self, io: &mut impl Io, raw: u32, ordinary: Event) -> Event {
+        self.phase = Phase::Started;
+        self.received = false;
+        if raw & GEN_CALL != 0 {
+            io.read(CLR_GEN_CALL);
+            Event::GeneralCall
+        } else {
+            ordinary
+        }
+    }
+
+    fn step_idle(&mut self, io: &mut impl Io, raw: u32, rx: Option<u32>) -> Option<Event> {
+        // START_DET is bus-wide. A FIFO byte, read request or general call qualifies it.
+        let addressed = rx.is_some() || raw & (GEN_CALL | RD_REQ) != 0;
+        if raw & STOP_DET != 0 && (!addressed || io.read(STATUS) & TARGET_ACTIVITY != 0) {
+            // A STOP while a newly addressed transfer is active predates it.
+            io.read(CLR_STOP_DET);
+        }
+        if raw & RESTART_DET != 0 && rx.is_none() {
+            io.read(CLR_RESTART_DET);
+        }
+        addressed.then(|| self.start(io, raw, Event::Start))
+    }
+
+    fn step_active(&mut self, io: &mut impl Io, raw: u32, rx: Option<u32>) -> Option<Event> {
         let restart = raw & RESTART_DET != 0;
         let read_requested = raw & RD_REQ != 0;
-        let general_call = raw & GEN_CALL != 0;
         let stopped = raw & STOP_DET != 0;
-
-        // START_DET is bus-wide. A FIFO byte, read request or general call qualifies it.
-        if self.phase == Phase::Idle {
-            if stopped && rx.is_none() && !general_call {
-                io.read(CLR_STOP_DET);
-            }
-            if restart && rx.is_none() {
-                io.read(CLR_RESTART_DET);
-            }
-            if general_call {
-                io.read(CLR_GEN_CALL);
-            }
-            if rx.is_some() || read_requested || general_call {
-                self.phase = Phase::Started;
-                return Ok(Some(Event::Start));
-            }
-            return Ok(None);
-        }
-
-        if general_call {
-            io.read(CLR_GEN_CALL);
-        }
         // Drain the preceding write before a restart or stop. FIRST_DATA_BYTE
         // also exposes the next write when its first byte is already in the FIFO.
         if let Some(word) = rx {
@@ -261,36 +278,32 @@ impl Target {
                 self.phase == Phase::Receive && self.received && word & FIRST_DATA_BYTE != 0;
             if self.phase == Phase::Transmit || new_write {
                 if stopped && !restart {
-                    return Ok(Some(self.stop(io)));
+                    return Some(self.stop(io));
                 }
                 if restart {
                     io.read(CLR_RESTART_DET);
                 }
-                self.phase = Phase::Started;
-                self.received = false;
-                return Ok(Some(Event::Restart));
+                return Some(self.start(io, raw, Event::Restart));
             }
             self.phase = Phase::Receive;
-            return Ok(Some(Event::TransferWrite));
+            return Some(Event::TransferWrite);
         }
         // SCL is still held for RD_REQ, so any latched STOP predates that read.
         if stopped && (read_requested || !restart) {
-            return Ok(Some(self.stop(io)));
+            return Some(self.stop(io));
         }
-        if restart || (self.phase == Phase::Receive && read_requested) {
+        if restart || raw & GEN_CALL != 0 || (self.phase == Phase::Receive && read_requested) {
             if restart {
                 io.read(CLR_RESTART_DET);
             }
-            self.phase = Phase::Started;
-            self.received = false;
-            return Ok(Some(Event::Restart));
+            return Some(self.start(io, raw, Event::Restart));
         }
         if read_requested {
             self.phase = Phase::Transmit;
             self.offered_read = true;
-            return Ok(Some(Event::TransferRead));
+            return Some(Event::TransferRead);
         }
-        Ok(None)
+        None
     }
 }
 
@@ -300,7 +313,12 @@ fn target_fault(io: &mut impl Io, raw: u32) -> Result<(), Error> {
         io.read(CLR_TX_ABRT);
         // The block flushes surplus bytes when the next read request arrives.
         if reason != ABRT_SLVFLUSH_TXFIFO {
-            return Err(abort_error(reason));
+            return Err(if reason & ABRT_SLV_ARBLOST != 0 {
+                Error::ArbitrationLost
+            } else {
+                // SLVRD_INTX indicates a read command in the target TX FIFO.
+                Error::Abort(reason)
+            });
         }
     }
     if raw & FIFO_ERRORS != 0 {
@@ -319,20 +337,30 @@ fn target_fault(io: &mut impl Io, raw: u32) -> Result<(), Error> {
 }
 
 fn configure_target(io: &mut impl Io, config: TargetConfig, clk_sys: u32) -> Result<(), Error> {
-    let con =
-        (2 << 1) | RESTART_ENABLED | RX_HOLD_FULL | if config.ten_bit { TEN_BIT_TARGET } else { 0 };
+    let mhz = clk_sys / 1_000_000;
+    let hold = sda_hold(mhz)?;
+    // Target speed selects the FS spike filter. DesignWare suppresses
+    // general-call STOPs when STOP_DET_IFADDRESSED is set.
+    let mut con = (FAST_MODE << 1) | RESTART_ENABLED | RX_FIFO_FULL_HLD_CTRL;
+    if config.ten_bit {
+        con |= TEN_BIT_TARGET;
+    }
+    if !config.general_call {
+        con |= STOP_DET_IFADDRESSED;
+    }
     io.write(CON, con);
     io.write(SAR, u32::from(config.address));
     io.write(ACK_GENERAL_CALL, u32::from(config.general_call));
     io.write(RX_TL, 0);
     io.write(TX_TL, 0);
-    let mhz = clk_sys / 1_000_000;
-    io.write(SPKLEN, (SPIKE_NS * mhz).div_ceil(1_000).max(1));
-    // One extra cycle accounts for the DesignWare SDA_SETUP encoding.
-    io.write(SDA_SETUP, (100 * mhz).div_ceil(1_000) + 1);
-    io.write(HOLD, 1);
+    io.write(SPKLEN, ns_to_cycles(SPIKE_NS, mhz).max(1));
+    // The bus can run at Standard-mode speed. SDA_SETUP encodes cycles + 1.
+    io.write(SDA_SETUP, ns_to_cycles(250, mhz) + 1);
+    io.write(HOLD, hold);
     io.read(CLEAR);
-    if io.read(CON) != con
+    let con_readback = io.read(CON);
+    // Activity still qualifies bus-wide STOPs if bit 7 is unimplemented.
+    if (con_readback != con && con_readback != con & !STOP_DET_IFADDRESSED)
         || io.read(SAR) != u32::from(config.address)
         || io.read(ACK_GENERAL_CALL) & 1 != u32::from(config.general_call)
     {
@@ -392,7 +420,7 @@ impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Target, I> {
     ///
     /// RX-full stretches SCL until the receive FIFO has space. A read request
     /// holds SCL until `write` supplies data. Advancing the event stream
-    /// without answering a read writes one filler byte and reports `TxUnderflow`.
+    /// without answering a read writes one filler byte and reports `ReadUnanswered`.
     pub fn try_next_event(&mut self) -> Result<Option<Event>, TargetError> {
         poll_context()?;
         self.state.ready()?;
@@ -424,7 +452,7 @@ impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Target, I> {
     ///
     /// Refill on each subsequent `TransferRead`. A short count means the FIFO
     /// is full. An empty slice queues one `TARGET_FILLER` and reports
-    /// `TxUnderflow` when a request is pending.
+    /// `ReadUnanswered` when a request is pending.
     pub fn write(&mut self, bytes: &[u8]) -> Result<usize, TargetError> {
         poll_context()?;
         self.state.ready()?;
@@ -472,7 +500,7 @@ where
     /// Stop bus traffic and finish servicing any current read before releasing
     /// the block. If disable exceeds the deadline, the error retains the driver
     /// so this method can be retried with a fresh deadline.
-    pub fn free_target_until(
+    pub fn free_polling_until(
         mut self,
         end: Deadline,
     ) -> Result<Parts<N, PinTuple<SDA, SCL>, I>, crate::FreeError<Self, Error>> {

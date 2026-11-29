@@ -85,6 +85,18 @@ kernel_clean() {
     console 25 'dmesg' dmesg
     ! rg -in 'Kernel panic|Oops:|SError|scmi.*(failed|timed out)' "$log/dmesg.txt"
 }
+run_hold() {
+    local controller=$1 command=$2 nonce=$((1200 + $1)) count
+    local prefix=$log/hold-$controller
+    normalize "$u0" "^TARGET_HOLD_AWAIT ctrl=$controller$" 250 || return
+    rpc cm5 "obs_arm $nonce 34,4 64" > "$prefix-arm.json" || return
+    console 4 "busybox devmem 0x1f0040c028 32 $command" "trigger-hold-$controller" || return
+    normalize "$u0" "^TARGET_HOLD_DONE ctrl=$controller$" 3 || return
+    rpc cm5 "obs_stop $nonce" > "$prefix-stop.json" || return
+    count=$(jq -r '.output' "$prefix-stop.json" | sed -n 's/^obs .* count=\([0-9]*\) .*/\1/p')
+    [[ $count =~ ^[1-9][0-9]*$ ]] && ((count <= 64)) || return 1
+    rpc cm5 "obs_read $nonce 0 $count" > "$prefix-edges.json"
+}
 run_target() {
     log=$campaign/cold-$1
     start
@@ -99,6 +111,9 @@ run_target() {
     normalize "$u0" '^TARGET_DONE phase=0 requests=[0-9]+$' 250
     normalize "$u0" '^TARGET_AWAIT phase=1$' 10
     console 10 "{ nohup '$guest/clock-load.sh' </dev/null >/run/i2c-target-clock-load.log 2>&1 & }" trigger-load
+    rpc cm5 obs_caps > "$log/hold-caps.json"
+    run_hold 2 0x49320003
+    run_hold 3 0x49320004
     normalize "$u0" '^TARGET_DONE phase=1 requests=[0-9]+$' 250
     console 15 'touch /run/i2c-target-load-stop; timeout 10s sh -c '"'"'until grep -q "^CLOCK_LOAD_DONE" /run/i2c-target-clock-load.log; do sleep 0.2; done'"'"' && cat /run/i2c-target-clock-load.log' clock-load
     once 'CLOCK_LOAD_BEGIN' "$log/clock-load.txt"
@@ -285,6 +300,7 @@ target_rc=0
 for ordinal in "${ordinals[@]}"; do
     run_target "$ordinal"
     python3 "$campaign/verify.py" "$log/uart0.clean" | tee "$log/verify.txt" || target_rc=1
+    python3 "$campaign/verify-hold.py" "$log" | tee "$log/verify-hold.txt" || target_rc=1
 done
 if [[ "$MODE" == acceptance ]]; then
     deploy peripherals

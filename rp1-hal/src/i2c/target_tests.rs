@@ -14,7 +14,9 @@ struct Model {
     tx: VecDeque<u8>,
     wire: Vec<u8>,
     matched: bool,
+    general_call: bool,
     first: bool,
+    missing_stop_filter: bool,
 }
 
 fn index(reg: usize) -> usize {
@@ -42,6 +44,7 @@ impl Model {
             || (address == self.regs[index(SAR)] as u16
                 && ten_bit == (self.regs[index(CON)] & TEN_BIT_TARGET != 0));
         self.first = true;
+        self.general_call = general_call;
         if general_call {
             self.raw |= GEN_CALL;
         }
@@ -54,7 +57,7 @@ impl Model {
     fn receive(&mut self, byte: u8) -> bool {
         assert!(self.matched);
         if self.rx.len() == DEPTH {
-            if self.regs[index(CON)] & RX_HOLD_FULL == 0 {
+            if self.regs[index(CON)] & RX_FIFO_FULL_HLD_CTRL == 0 {
                 self.raw |= RX_OVER;
             }
             return false;
@@ -91,7 +94,13 @@ impl Model {
     }
 
     fn stop(&mut self, read: bool) {
-        self.raw |= STOP_DET | if read { RX_DONE } else { 0 };
+        if self.regs[index(CON)] & STOP_DET_IFADDRESSED == 0 || (self.matched && !self.general_call)
+        {
+            self.raw |= STOP_DET;
+        }
+        if read {
+            self.raw |= RX_DONE;
+        }
         self.matched = false;
     }
 
@@ -108,6 +117,7 @@ impl Io for Model {
             RAW => self.raw | if self.rx.is_empty() { 0 } else { RX_FULL },
             STATUS => {
                 (if self.rx.is_empty() { 0 } else { RX_NOT_EMPTY })
+                    | if self.matched { TARGET_ACTIVITY } else { 0 }
                     | if self.tx.len() < DEPTH {
                         TX_NOT_FULL
                     } else {
@@ -143,7 +153,11 @@ impl Io for Model {
             assert!(self.tx.len() < DEPTH);
             self.tx.push_back(u8::try_from(value).unwrap());
         } else {
-            self.regs[index(offset)] = value;
+            self.regs[index(offset)] = if offset == CON && self.missing_stop_filter {
+                value & !STOP_DET_IFADDRESSED
+            } else {
+                value
+            };
         }
     }
 
@@ -171,10 +185,116 @@ fn model(config: TargetConfig) -> (Target, Model) {
 }
 
 const ADDRESS: Address7 = Address7::new_const::<0x2d>();
-const CONFIG: TargetConfig = TargetConfig::new(ADDRESS);
+const CONFIG: TargetConfig = match TargetConfig::new(ADDRESS) {
+    Ok(config) => config,
+    Err(_) => panic!("invalid test address"),
+};
 
 fn expect(target: &mut Target, io: &mut Model, event: Event) {
     assert_eq!(target.step(io), Ok(Some(event)));
+}
+
+#[test]
+fn target_configures_hold_and_setup_at_each_ic_clk() {
+    for (hz, hold, setup) in [(50_000_000, 15, 14), (200_000_000, 60, 51)] {
+        let mut io = Model::default();
+        configure_target(&mut io, CONFIG, hz).unwrap();
+        assert_eq!(io.read(HOLD), hold * 0x1_0001);
+        assert_eq!(io.read(SDA_SETUP), setup);
+        assert_ne!(io.read(CON) & STOP_DET_IFADDRESSED, 0);
+        configure_target(&mut io, CONFIG.with_general_call(true), hz).unwrap();
+        assert_eq!(io.read(CON) & STOP_DET_IFADDRESSED, 0);
+    }
+    for address in 0..=0x7f {
+        assert_eq!(
+            TargetConfig::new(Address7::new(address).unwrap()).is_ok(),
+            (0x08..0x78).contains(&address)
+        );
+    }
+}
+
+#[test]
+fn target_keeps_the_write_whole_after_foreign_or_address_only_stop() {
+    for (address, general_call, missing_stop_filter, stale_stop) in [
+        (0x2e, false, false, false),
+        (0x2e, false, true, true),
+        (0x2e, true, false, true),
+        (0x2d, false, false, true),
+    ] {
+        let mut io = Model {
+            missing_stop_filter,
+            ..Model::default()
+        };
+        configure_target(&mut io, CONFIG.with_general_call(general_call), 200_000_000).unwrap();
+        let mut target = Target::new();
+        assert_eq!(io.start(address, false, false, false), address == 0x2d);
+        io.stop(false);
+        assert_eq!(io.raw & STOP_DET != 0, stale_stop);
+        assert!(io.start(0x2d, false, false, false));
+        assert!(io.receive(1));
+        expect(&mut target, &mut io, Event::Start);
+        expect(&mut target, &mut io, Event::TransferWrite);
+        let mut data = [0; 2];
+        assert_eq!(target.read(&mut io, &mut data), 1);
+        assert_eq!(target.step(&mut io), Ok(None));
+        assert!(io.receive(2));
+        io.stop(false);
+        expect(&mut target, &mut io, Event::TransferWrite);
+        assert_eq!(target.read(&mut io, &mut data[1..]), 1);
+        assert_eq!(data, [1, 2]);
+        expect(&mut target, &mut io, Event::Stop);
+        assert_eq!(target.step(&mut io), Ok(None));
+    }
+}
+
+#[test]
+fn target_reports_restart_before_coalesced_stop_without_a_read_request() {
+    let (mut target, mut io) = model(CONFIG);
+    assert!(io.start(0x2d, false, false, false));
+    assert!(io.receive(1));
+    expect(&mut target, &mut io, Event::Start);
+    expect(&mut target, &mut io, Event::TransferWrite);
+    assert_eq!(target.read(&mut io, &mut [0]), 1);
+    assert!(io.start(0x2d, false, false, true));
+    io.stop(false);
+    expect(&mut target, &mut io, Event::Restart);
+    expect(&mut target, &mut io, Event::Stop);
+    assert_eq!(target.step(&mut io), Ok(None));
+}
+
+#[test]
+fn target_reports_slave_arbitration_loss() {
+    let (mut target, mut io) = model(CONFIG);
+    io.raw = TX_ABRT;
+    io.abort = ABRT_SLV_ARBLOST | (2 << 23);
+    assert_eq!(
+        target.step(&mut io),
+        Err(TargetError::Bus(Error::ArbitrationLost))
+    );
+    assert_eq!(io.raw & TX_ABRT, 0);
+}
+
+#[test]
+fn target_step_cannot_leave_the_irq_asserted_without_an_event_or_error() {
+    for phase in [Phase::Idle, Phase::Started, Phase::Receive, Phase::Transmit] {
+        let mut raw = EVENTS;
+        loop {
+            let (mut target, mut io) = model(CONFIG);
+            target.phase = phase;
+            io.raw = raw & !RX_FULL;
+            io.abort = ABRT_SLVFLUSH_TXFIFO;
+            if raw & RX_FULL != 0 {
+                io.rx.push_back(FIRST_DATA_BYTE);
+            }
+            if target.step(&mut io) == Ok(None) {
+                assert_eq!(io.read(RAW) & EVENTS, 0, "raw={raw:#x}");
+            }
+            if raw == 0 {
+                break;
+            }
+            raw = (raw - 1) & EVENTS;
+        }
+    }
 }
 
 #[test]
@@ -250,7 +370,7 @@ fn target_qualifies_unaddressed_general_call_and_ten_bit_traffic() {
     let (mut target, mut io) = model(CONFIG.with_general_call(true));
     assert!(!io.start(0, false, true, false));
     assert!(io.start(0, false, false, false));
-    expect(&mut target, &mut io, Event::Start);
+    expect(&mut target, &mut io, Event::GeneralCall);
     assert!(io.receive(6));
     io.stop(false);
     expect(&mut target, &mut io, Event::TransferWrite);
@@ -306,12 +426,12 @@ fn target_unanswered_read_supplies_one_filler_and_reports_error() {
     expect(&mut target, &mut io, Event::Start);
     expect(&mut target, &mut io, Event::TransferRead);
     assert_eq!(io.controller_reads(), None);
-    assert_eq!(target.step(&mut io), Err(TargetError::TxUnderflow));
+    assert_eq!(target.step(&mut io), Err(TargetError::ReadUnanswered));
     assert_eq!(io.controller_reads(), Some(0xff));
     assert_eq!(target.step(&mut io), Ok(None));
     assert_eq!(io.controller_reads(), None);
     expect(&mut target, &mut io, Event::TransferRead);
-    assert_eq!(target.write(&mut io, &[]), Err(TargetError::TxUnderflow));
+    assert_eq!(target.write(&mut io, &[]), Err(TargetError::ReadUnanswered));
     assert_eq!(io.controller_reads(), Some(0xff));
     assert_eq!(io.wire, [0xff, 0xff]);
     io.stop(true);
