@@ -39,6 +39,10 @@ mod gpio_link;
 #[path = "../../../lab/ping/custom_link.rs"]
 mod custom_link;
 
+#[cfg(feature = "baseline-irq")]
+#[path = "../../../lab/ping/baseline_firmware.rs"]
+mod baseline_firmware;
+
 #[cfg(feature = "ping-test")]
 #[path = "../../../lab/ping/firmware.rs"]
 mod ping_test;
@@ -190,7 +194,12 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
         let link = p.link.open(&mut irq).expect("link open failed");
         #[cfg(feature = "baseline-poll")]
         let link = p.link.open().expect("link open failed");
-        run_irq_link(link, p.host_irq)
+        run_irq_link(
+            link,
+            p.host_irq,
+            #[cfg(feature = "baseline-irq")]
+            baseline_firmware::Probe::new(p.wait_timer),
+        )
     }
     #[cfg(not(irq_link))]
     run_link(link)
@@ -198,19 +207,33 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
 
 #[cfg(irq_default)]
 #[isram]
-fn run_irq_link(link: rp1::link::Proc1Link, mut owner: rp1_link::notify::VectorOwner) -> ! {
+fn run_irq_link(
+    link: rp1::link::Proc1Link,
+    mut owner: rp1_link::notify::VectorOwner,
+    #[cfg(feature = "baseline-irq")] mut probe: baseline_firmware::Probe,
+) -> ! {
     let mut ping = link.ping;
     let mut channel = link.channel;
     let mut pulse_error_logged = false;
     loop {
-        #[cfg(feature = "gpio-link-test")]
-        let reply = gpio_link::reply;
-        #[cfg(not(feature = "gpio-link-test"))]
-        let reply = |value| value;
-        let rpc = ping.serve(8, reply).expect("ping serve failed");
+        let rpc = ping
+            .serve(8, |value| {
+                #[cfg(feature = "gpio-link-test")]
+                let value = gpio_link::reply(value);
+                #[cfg(feature = "baseline-irq")]
+                probe.reply("rpc", value);
+                value
+            })
+            .expect("ping serve failed");
         let echo = channel
-            .respond(8, |value| value)
+            .respond(8, |value| {
+                #[cfg(feature = "baseline-irq")]
+                probe.reply("channel", value);
+                value
+            })
             .expect("channel serve failed");
+        #[cfg(feature = "baseline-irq")]
+        probe.report();
         // Relay the other core's terminal status. The next event retries a failed pulse.
         if let Err(error) = owner.pulse_terminals()
             && !pulse_error_logged
@@ -220,6 +243,9 @@ fn run_irq_link(link: rp1::link::Proc1Link, mut owner: rp1_link::notify::VectorO
         }
         // Both endpoints share the doorbell. Arm both before sleeping.
         if rpc == Progress::Idle && echo == Progress::Idle && !cfg!(feature = "baseline-poll") {
+            #[cfg(feature = "baseline-irq")]
+            probe.sleep();
+            #[cfg(not(feature = "baseline-irq"))]
             rp1_rt::wait_for_event();
         }
     }

@@ -34,7 +34,13 @@ the trace block and are read from Linux after the terminal marker.
 M5 captures elapsed times with Linux monotonic nanoseconds, two idle
 intervals ≥1 s, a unique run nonce in each mode, 5,000 raw RTT samples
 and exact reply values, plus kernel affinity and UIO observations. Each
-run must take under 60 s. V7 uses the idle baseline. The four real-OS
+run must take under 60 s. The lab-only post-idle nonce replies use a 2 ms
+alarm delay, separate from the 5,000 unmodified RTT samples. This keeps
+the reply from winning Linux's ready-first path before it can arm UIO.
+For each endpoint, require ≥900 ms of measured RP1 WFE during the idle
+interval and an observed Linux IRQ wake. The poll control must record
+zero RP1 WFE in the idle interval and zero endpoint IRQ wakes. V7 uses
+the idle baseline. The four real-OS
 idle/load runs, peer terminal and delayed-duplicate test are V8 gates.
 
 M6 independently observes GPIO12 at ESP32 GPIO4 during each plateau.

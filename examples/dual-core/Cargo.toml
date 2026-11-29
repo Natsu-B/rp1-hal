@@ -15,8 +15,9 @@ bench = false
 ping-test = []
 # Polling test build: uses the IRQ-free declaration in lab/ping.
 ping-poll = ["ping-test"]
-# V7 comparison: keep v3 startup and select polling on both endpoint pairs.
-baseline-poll = []
+# V7 lab idle/wake probe, with an explicit polling comparison.
+baseline-irq = []
+baseline-poll = ["baseline-irq"]
 # Legacy wire used by the lab launcher.
 legacy = []
 # Lab-only link-wake probes.

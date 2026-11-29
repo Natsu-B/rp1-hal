@@ -121,7 +121,7 @@ def pwm_wire(captures):
     return result
 
 
-def link(console, samples, mode):
+def link(console, samples, mode, uart):
     run, = one(samples, "MOTOR_LINK_START", rf"run=([0-9a-f]{{8}}) mode={mode}")
     generation, = one(samples, "MOTOR_LINK_READY", r"generation=([1-9]\d*)")
     metrics = list(map(int, one(
@@ -129,38 +129,50 @@ def link(console, samples, mode):
         rf"run={run} mode={mode} rpc=5000 channel=2 idle=2 failed=0 "
         r"min_ns=(\d+) p50_ns=(\d+) p99_ns=(\d+) max_ns=(\d+) elapsed_ms=(\d+) result=PASS")))
     lines = iter(samples.splitlines()[2:])
-    results = {}
-    for endpoint, count, nonce in (("rpc", 5000, int(run, 16)), ("channel", 2, int(run, 16) ^ (1 << 31))):
+
+    def sample(endpoint, seq, nonce):
+        match = re.fullmatch(
+            rf"MOTOR_LINK_SAMPLE endpoint={endpoint} seq={seq} tx={nonce:08x} rx={nonce:08x} ns=([1-9]\d*) woken=(\d+)",
+            next(lines, ""))
+        require(match is not None, f"{endpoint} {seq}: invalid sample or nonce mismatch")
+        return tuple(map(int, match.groups()))
+
+    value = int(run, 16) & 0xffffff
+    rtt = [sample("rpc", seq, value + seq) for seq in range(5000)]
+    channel = [sample("channel", seq, (value ^ (1 << 31)) + seq) for seq in range(2)]
+    probes = {}
+    rp1_idle = iter(line for line in uart.splitlines() if line.startswith("MOTOR_LINK_RP1_IDLE "))
+    for endpoint, control in (("rpc", value), ("channel", value ^ (1 << 23))):
+        prepare_ns, prepare_wakes = sample(endpoint, 0, 0xe1000000 | control)
         match = re.fullmatch(rf"MOTOR_LINK_IDLE endpoint={endpoint} us=(\d+)", next(lines, ""))
         require(match is not None and int(match[1]) >= 1_000_000, f"{endpoint}: missing idle gap")
-        rows = []
-        for seq in range(count):
-            tx = (nonce + seq) % U32
-            match = re.fullmatch(
-                rf"MOTOR_LINK_SAMPLE endpoint={endpoint} seq={seq} tx={tx:08x} rx={tx:08x} ns=([1-9]\d*) woken=(\d+)",
-                next(lines, ""))
-            require(match is not None, f"{endpoint} {seq}: invalid sample or nonce mismatch")
-            rows.append(tuple(map(int, match.groups())))
-        results[endpoint] = rows
-    totals = [results["rpc"][0][1], sum(w for _, w in results["rpc"]),
-              results["channel"][0][1], sum(w for _, w in results["channel"])]
-    require(next(lines, "") == (
-        f"MOTOR_LINK_WAKE rpc_first={totals[0]} rpc_total={totals[1]} "
-        f"channel_first={totals[2]} channel_total={totals[3]} extra=0"), "wake totals")
-    require(next(lines, "") == f"MOTOR_LINK_TIME elapsed_ms={metrics[-1]}" and next(lines, None) is None,
-            "malformed raw end")
+        nonce = 0xe2000000 | control
+        wake_ns, waits = sample(endpoint, 1, nonce)
+        idle = re.fullmatch(
+            rf"MOTOR_LINK_RP1_IDLE endpoint={endpoint} nonce={nonce:08x} wfe_us=(\d+)",
+            next(rp1_idle, ""))
+        require(idle is not None, f"{endpoint}: missing RP1 idle evidence")
+        wfe_us = int(idle[1])
+        if mode == "irq":
+            require(waits > 0 and wfe_us >= 900_000, f"{endpoint}: IRQ idle-to-wake missing")
+        else:
+            require(prepare_wakes == waits == wfe_us == 0, f"{endpoint}: polling reported IRQ or WFE")
+        require(wake_ns >= 2_000_000, f"{endpoint}: timed delay control missing")
+        probes[endpoint] = dict(wfe_us=wfe_us, irq_wakes=waits, wake_ns=wake_ns)
+
+    require(next(rp1_idle, None) is None, "unexpected RP1 idle report")
+    require(next(lines, "") == f"MOTOR_LINK_TIME elapsed_ms={metrics[-1]} extra=0"
+            and next(lines, None) is None, "malformed raw end")
     require(2000 <= metrics[-1] < 60_000, "run length")
-    rtt = [ns for ns, _ in results["rpc"]]
-    require(metrics[:4] == [min(rtt), rank(rtt, 50), rank(rtt, 99), max(rtt)],
+    times = [ns for ns, _ in rtt]
+    require(metrics[:4] == [min(times), rank(times, 50), rank(times, 99), max(times)],
             "RTT summary disagrees with raw samples")
     if mode == "irq":
         require(metrics[2] <= 100_000 and metrics[3] <= 1_000_000, "IRQ RTT bounds")
-        require(totals[0] > 0 and totals[2] > 0, "idle-to-wake not observed")
     else:
-        require(totals == [0, 0, 0, 0], "unexpected polling IRQ wake")
+        require(all(wakes == 0 for _, wakes in rtt + channel), "polling samples reported IRQ wake")
     return dict(result="PASS", run=run, mode=mode, generation=int(generation),
-                p50_ns=metrics[1], p99_ns=metrics[2], max_ns=metrics[3],
-                rpc_irq_wakes=totals[1], channel_irq_wakes=totals[3])
+                p50_ns=metrics[1], p99_ns=metrics[2], max_ns=metrics[3], idle=probes)
 
 
 def main():
@@ -176,6 +188,7 @@ def main():
     m5.add_argument("console", type=Path)
     m5.add_argument("samples", type=Path)
     m5.add_argument("wait", choices=("irq", "poll"))
+    m5.add_argument("uart", type=Path)
     m6 = modes.add_parser("pwm-wire")
     m6.add_argument("observer", type=Path)
     args = cli.parse_args()
@@ -184,7 +197,7 @@ def main():
             result = alarm(args.uart.read_text(), args.raw.read_bytes(), args.core,
                            args.alarm, json.loads(args.observer.read_text()))
         elif args.mode == "link":
-            result = link(args.console.read_text(), args.samples.read_text(), args.wait)
+            result = link(args.console.read_text(), args.samples.read_text(), args.wait, args.uart.read_text())
         else:
             result = pwm_wire(json.loads(args.observer.read_text()))
     except (ValueError, OSError, KeyError, TypeError, struct.error, statistics.StatisticsError) as error:

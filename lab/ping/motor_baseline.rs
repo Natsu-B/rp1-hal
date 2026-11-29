@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "baseline_nonce.rs"]
+mod nonce;
+
 const ROUNDS: usize = 5_000;
 const IDLE: Duration = Duration::from_secs(1);
 const LIMIT: Duration = Duration::from_secs(60);
@@ -53,47 +56,46 @@ fn measure(irq: bool, run: u32, output: &mut impl Write) -> Result<[u128; 5]> {
     let mut rpc = fw.client("ping")?;
     let (mut tx, mut rx) = fw.channel::<u32, u32>("channel")?.split();
 
-    let (idle_rpc, rpc_wakes) = after_idle(|| rpc.wait_stats().woken);
+    let rpc_nonce = run & !nonce::TAG;
     let mut samples = Vec::with_capacity(ROUNDS);
     for seq in 0..ROUNDS {
         if start.elapsed() >= LIMIT {
             return Err("baseline run deadline".into());
         }
-        let value = run.wrapping_add(seq as u32);
+        let value = rpc_nonce + seq as u32;
         samples.push(rpc_echo(&mut rpc, value));
         if !samples[seq].exact() {
             break;
         }
     }
-    let rpc_first_wake = samples.first().map_or(0, |s| s.woken);
-    let rpc_total_wakes = rpc.wait_stats().woken - rpc_wakes;
 
-    let first_channel = run ^ (1 << 31);
-    let (idle_channel, channel_wakes) = after_idle(|| rx.wait_stats().woken);
+    let channel_nonce = rpc_nonce ^ (1 << 31);
     let channel_samples = [
-        channel_echo(&mut tx, &mut rx, first_channel),
-        channel_echo(&mut tx, &mut rx, first_channel.wrapping_add(1)),
+        channel_echo(&mut tx, &mut rx, channel_nonce),
+        channel_echo(&mut tx, &mut rx, channel_nonce + 1),
     ];
+    let rpc_probe = IdleProbe::measure(rpc_nonce, |value| rpc_echo(&mut rpc, value));
+    let channel_probe = IdleProbe::measure(rpc_nonce ^ (1 << 23), |value| {
+        channel_echo(&mut tx, &mut rx, value)
+    });
     let elapsed = start.elapsed();
+    let extra_reply = rx.try_recv()?.is_some();
 
     writeln!(output, "MOTOR_LINK_READY generation={generation}")?;
-    writeln!(output, "MOTOR_LINK_IDLE endpoint=rpc us={idle_rpc}")?;
     for (seq, sample) in samples.iter().enumerate() {
         sample.write(output, "rpc", seq)?;
     }
-    writeln!(output, "MOTOR_LINK_IDLE endpoint=channel us={idle_channel}")?;
     for (seq, sample) in channel_samples.iter().enumerate() {
         sample.write(output, "channel", seq)?;
     }
-    let channel_first_wake = channel_samples[0].woken;
-    let channel_total_wakes = rx.wait_stats().woken - channel_wakes;
-    let extra_reply = rx.try_recv()?.is_some();
+    rpc_probe.write(output, "rpc")?;
+    channel_probe.write(output, "channel")?;
     writeln!(
         output,
-        "MOTOR_LINK_WAKE rpc_first={rpc_first_wake} rpc_total={rpc_total_wakes} channel_first={channel_first_wake} channel_total={channel_total_wakes} extra={}",
+        "MOTOR_LINK_TIME elapsed_ms={} extra={}",
+        elapsed.as_millis(),
         u8::from(extra_reply)
     )?;
-    writeln!(output, "MOTOR_LINK_TIME elapsed_ms={}", elapsed.as_millis())?;
 
     if samples.len() != ROUNDS
         || !samples.iter().chain(&channel_samples).all(Sample::exact)
@@ -102,11 +104,15 @@ fn measure(irq: bool, run: u32, output: &mut impl Write) -> Result<[u128; 5]> {
     {
         return Err("missing, late, duplicate or incorrect echo".into());
     }
-    if irq {
-        if rpc_first_wake == 0 || channel_first_wake == 0 {
-            return Err("the first reply after idle did not wake the Linux IRQ wait".into());
-        }
-    } else if rpc_total_wakes != 0 || channel_total_wakes != 0 {
+    if !rpc_probe.passed(irq) || !channel_probe.passed(irq) {
+        return Err("post-idle probe did not echo or observed the wrong wait mode".into());
+    }
+    if !irq
+        && samples
+            .iter()
+            .chain(&channel_samples)
+            .any(|sample| sample.woken != 0)
+    {
         return Err("polling endpoints reported an IRQ wake".into());
     }
 
@@ -149,10 +155,39 @@ fn check_note(irq: bool) -> Result<()> {
     Ok(())
 }
 
-fn after_idle(wakes: impl FnOnce() -> u64) -> (u128, u64) {
-    let start = Instant::now();
-    std::thread::sleep(IDLE);
-    (start.elapsed().as_micros(), wakes())
+struct IdleProbe {
+    prepare: Sample,
+    idle_us: u128,
+    wake: Sample,
+}
+
+impl IdleProbe {
+    fn measure(value: u32, mut echo: impl FnMut(u32) -> Sample) -> Self {
+        let prepare = echo(nonce::prepare(value));
+        let start = Instant::now();
+        std::thread::sleep(IDLE);
+        let idle_us = start.elapsed().as_micros();
+        let wake = echo(nonce::WAKE | value);
+        Self {
+            prepare,
+            idle_us,
+            wake,
+        }
+    }
+
+    fn passed(&self, irq: bool) -> bool {
+        self.prepare.exact() && self.wake.exact() && (self.wake.woken > 0) == irq
+    }
+
+    fn write(&self, output: &mut impl Write, endpoint: &str) -> std::io::Result<()> {
+        self.prepare.write(output, endpoint, 0)?;
+        writeln!(
+            output,
+            "MOTOR_LINK_IDLE endpoint={endpoint} us={}",
+            self.idle_us
+        )?;
+        self.wake.write(output, endpoint, 1)
+    }
 }
 
 struct Sample {
