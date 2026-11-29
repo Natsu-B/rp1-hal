@@ -51,6 +51,11 @@ with interrupts unmasked.
 **HW (2026-11-28).** Gate C verified both lines for each SM's RX and TX on
 proc1 over two cold boots, idle and under Linux, SCMI and network load.
 
+**HW · 2026-11-30, diagnostic.** Forced sources on PIO_0 and PIO_1 set
+the matching pending bit on both cores. The declaring core then serviced
+RX and TX on both lines for all four state machines. Both owner assignments
+completed deadline retirement and re-arm in idle and loaded cohorts.
+
 `Pins` accepts only `PioPin<N>` tokens generated for `pio.pins`. Input pads
 stay isolated. Output pads use an `InitialOutput` setting for their latch and
 direction. For example, `HiZHigh` preloads a high latch with the driver off

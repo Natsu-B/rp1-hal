@@ -181,6 +181,10 @@ stage had 0/3 hits and the open stage had 3/3 hits for each controller.
 Detached SRL qualified byte exchange, deadline re-arm and wire-idle
 return on proc1. The proof keeps the alternate functions detached because
 the bench shares GPIO2/3 with I²C and GPIO14/15 with UART0.
+In the loaded diagnostic, each controller completed 9,000 1 MHz flushes
+with a 3 µs maximum residual. Linux recorded 1,200 successful SCMI clock
+replies. The proc0 observation window used a bounded SCMI priority mask
+around shifter sampling. Proc1 received no overlap credit.
 
 HW (2026-11-29, one cold boot). The unloaded regression covered 9,000
 flushes per controller at 100 kHz and 1 MHz. The maximum residual was

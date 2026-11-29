@@ -32,7 +32,7 @@ and [managed binding rules](../rp1-build/src/driver_irq.rs).
 | I²C3 controller and target | IRQ10 on either core. | STATIC. HW · controller open-drain and target loopback. |
 | ADC0 | IRQ52, one-shot on either core. | STATIC. HW · internal temperature conversions. |
 | DMA channels 0–7 | Shared IRQ40 on the declaring core, with deadline and WFE. Set `irq = false` for polling-only ownership. | STATIC. HW · both cores, SRAM copy and PIO TX/RX paths. |
-| PIO0 FIFO | IRQ50/51 (PIO_0/PIO_1) on the owning core. PIO TX/RX DMA completion uses IRQ40. | STATIC. HW · pending on both cores, FIFO delivery and re-arm on proc1. |
+| PIO0 FIFO | IRQ50/51 (PIO_0/PIO_1) on the owning core. PIO TX/RX DMA completion uses IRQ40. | STATIC. HW · pending, FIFO delivery and deadline re-arm on both cores. |
 | ALARM0 / ALARM1 / ALARM2 / ALARM3 | IRQ26 / 27 / 28 / 29 on the owning core. IRQ/WFE with `WaitTimer`. ALARM3 is reserved with `host_irq`. | STATIC. HW · alarm and delay fixtures. |
 | GPIO bank 0 | Raw per-pin source with NVIC IRQ0 on either core. Immediate GPIO reads and writes. | STATIC. HW · external edges and separate doorbell force. |
 | PWM0 / PWM1 | IRQ5 / IRQ41 on the owning core for channel reload. Configuration and duty updates are immediate. | STATIC. HW · internal reloads and PWM0 wire loopback. |
