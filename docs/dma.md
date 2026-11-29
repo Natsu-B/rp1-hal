@@ -251,6 +251,23 @@ writes were seen.
 **HW · 2026-11-29 · deep channel, injected PULL, output disconnect.**
 All 64 full split-FIFO stops during a high GPIO12 pulse proved retirement
 within 214 µs. The fixture measured stop and edges.
+
+**HW · 2026-11-29 · deep channel, full-FIFO stop and reuse.** Two cold
+boots ran 800 split-FIFO and 800 TX-joined cancels on all four SMs, idle
+and loaded. Each in-flight 257-word transfer started cancellation with a full
+FIFO, reopened DREQ and issued 32 forced PULLs. Stop and request retirement
+took at most 143 µs. FIFO levels stayed unchanged for 100 µs after stop
+and stayed empty for 100 µs after reclaim. The same channel and SM reused
+exactly seven words with intact guards and clear FDEBUG.
+
+**HW · 2026-11-29 · restart after TX cancel.** In all four phases, SM0
+refused to start at a stale PC with either manual pull or 32-bit autopull.
+Reclaim emptied the TX FIFO and preserved RX. The autopull case read back
+a zero OSR with autopull restored. After restart at the entry PC, GPIO22
+recorded zero edges for 1 ms and the first new DMA word echoed exactly.
+Each cancellation used 32 forced PULLs and proved stop and retirement
+within 138 µs.
+
 [TX acceptance checks](../lab/pio-dma-parity/verify-tx.py)
 
 ## Cancellation and the abort register
