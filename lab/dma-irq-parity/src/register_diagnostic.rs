@@ -233,7 +233,7 @@ pub(super) fn run(pool: &mut Pool<2>) {
     for word in src.as_mut_slice().chunks_exact_mut(4) {
         word.copy_from_slice(&1u32.to_le_bytes());
     }
-    src.as_mut_slice()[..4].copy_from_slice(&256u32.to_le_bytes());
+    src.as_mut_slice()[..4].copy_from_slice(&257u32.to_le_bytes());
     let source = BusAddr::from_proc(src.as_slice().as_ptr() as usize).unwrap();
     let destination = BusAddr::from_proc(dst.as_slice().as_ptr() as usize).unwrap();
     let fifo = BusAddr::from_proc(PIO::PTR.addr()).unwrap();

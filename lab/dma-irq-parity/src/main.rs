@@ -117,8 +117,11 @@ macro_rules! campaign {
         let mut ping = $p.link.open().ok().unwrap().ping;
         let tx = rp1_hal::pio::pio_asm!(
             ".wrap_target",
+            "header:",
             "pull block",
             "mov x, osr",
+            "jmp !x header",
+            "jmp x-- count",
             "count:",
             "jmp x-- word",
             "set x, 9",
@@ -887,27 +890,26 @@ impl Rig<'_> {
                 for word in lease.as_mut_slice().chunks_exact_mut(4) {
                     word.copy_from_slice(&1u32.to_le_bytes());
                 }
-                lease.as_mut_slice()[..4].copy_from_slice(&((len - 1) as u32).to_le_bytes());
+                lease.as_mut_slice()[..4].copy_from_slice(&(len as u32).to_le_bytes());
             }
             scope(self.pcie, &mut || {
                 reset_sm(sm);
-                if !tx {
-                    reconfigure_fifo(sm, entry);
+                reconfigure_fifo(sm, entry);
+                if tx && len == 1 {
+                    // Hold DREQ until the SM pulls a padding word.
+                    let fifo = CTRL + 0x14 + 4 * usize::from(sm);
+                    for _ in 0..8 {
+                        write(fifo, 0);
+                    }
                 }
                 let watch = observe::begin(1 << channel, 1 << sm, 10)?;
-                let stimulus = if tx && len == 1 {
-                    watch.hold_irq();
-                    Stimulus::Irq
-                } else {
-                    Stimulus::Pio
-                };
                 let transfer = dma(bench.start(&mut lease))?;
                 Trial {
                     irq: &self.irq,
                     wait: &mut self.wait,
                     end: deadline(),
                     mode,
-                    stimulus,
+                    stimulus: Stimulus::Pio,
                 }
                 .pio(transfer, channel)?;
                 if tx {
@@ -1114,7 +1116,6 @@ impl Rig<'_> {
                     capture.notices[0] == 1
                         && capture.notices[1..] == [0; 7]
                         && observe::wakes(0) == 0
-                        && capture.pending == 0
                         && capture.other == 0
                         && retired(0)
                         && same(&dst, CANARY),
@@ -1130,7 +1131,9 @@ impl Rig<'_> {
                     stimulus: Stimulus::Pio,
                 }
                 .pio(t, 0)?;
-                cancels.record(watch.collect()?, 1, true, true);
+                let mut recovery = watch.collect()?;
+                recovery.pending |= capture.pending;
+                cancels.record(recovery, 1, true, true);
                 check(
                     retired(0) && dst.as_slice() == [1, 0, 0, 0],
                     "cancel recovery result",
