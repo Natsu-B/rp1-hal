@@ -140,15 +140,19 @@ pub struct Target {
     head: Option<u32>,
     received: bool,
     offered_read: bool,
+    addressed_stop: bool,
+    ambiguous_stop: bool,
 }
 
 impl Target {
-    const fn new() -> Self {
+    const fn new(addressed_stop: bool) -> Self {
         Self {
             phase: Phase::Idle,
             head: None,
             received: false,
             offered_read: false,
+            addressed_stop,
+            ambiguous_stop: false,
         }
     }
 
@@ -210,10 +214,10 @@ impl Target {
         }
     }
 
-    fn stop(&mut self, io: &mut impl Io) -> Event {
-        io.read(CLR_STOP_DET);
+    fn stop(&mut self) -> Event {
         self.phase = Phase::Idle;
         self.received = false;
+        self.ambiguous_stop = false;
         Event::Stop
     }
 
@@ -246,6 +250,7 @@ impl Target {
     fn start(&mut self, io: &mut impl Io, raw: u32, ordinary: Event) -> Event {
         self.phase = Phase::Started;
         self.received = false;
+        self.ambiguous_stop = false;
         if raw & GEN_CALL != 0 {
             io.read(CLR_GEN_CALL);
             Event::GeneralCall
@@ -257,14 +262,23 @@ impl Target {
     fn step_idle(&mut self, io: &mut impl Io, raw: u32, rx: Option<u32>) -> Option<Event> {
         // START_DET is bus-wide. A FIFO byte, read request or general call qualifies it.
         let addressed = rx.is_some() || raw & (GEN_CALL | RD_REQ) != 0;
-        if raw & STOP_DET != 0 && (!addressed || io.read(STATUS) & TARGET_ACTIVITY != 0) {
-            // A STOP while a newly addressed transfer is active predates it.
+        // A filtered STOP with queued data can belong to a completed write
+        // while activity already describes the next address.
+        let discard = raw & STOP_DET != 0
+            && (!addressed
+                || ((!self.addressed_stop || rx.is_none())
+                    && io.read(STATUS) & TARGET_ACTIVITY != 0));
+        if discard {
             io.read(CLR_STOP_DET);
         }
         if raw & RESTART_DET != 0 && rx.is_none() {
             io.read(CLR_RESTART_DET);
         }
-        addressed.then(|| self.start(io, raw, Event::Start))
+        addressed.then(|| {
+            let event = self.start(io, raw, Event::Start);
+            self.ambiguous_stop = discard && rx.is_some();
+            event
+        })
     }
 
     fn step_active(&mut self, io: &mut impl Io, raw: u32, rx: Option<u32>) -> Option<Event> {
@@ -277,8 +291,14 @@ impl Target {
             let new_write =
                 self.phase == Phase::Receive && self.received && word & FIRST_DATA_BYTE != 0;
             if self.phase == Phase::Transmit || new_write {
-                if stopped && !restart {
-                    return Some(self.stop(io));
+                // A fresh FIFO write without Sr also recovers a boundary
+                // whose bus-wide STOP could not be attributed in Idle.
+                if !restart && (stopped || self.ambiguous_stop) {
+                    // An inactive target may already have latched the next write's STOP.
+                    if stopped && io.read(STATUS) & TARGET_ACTIVITY != 0 {
+                        io.read(CLR_STOP_DET);
+                    }
+                    return Some(self.stop());
                 }
                 if restart {
                     io.read(CLR_RESTART_DET);
@@ -289,10 +309,16 @@ impl Target {
             return Some(Event::TransferWrite);
         }
         // SCL is still held for RD_REQ, so any latched STOP predates that read.
-        if stopped && (read_requested || !restart) {
-            return Some(self.stop(io));
+        let write_to_read = self.phase == Phase::Receive && read_requested;
+        if stopped && (read_requested || !restart)
+            || (write_to_read && !restart && self.ambiguous_stop)
+        {
+            if stopped {
+                io.read(CLR_STOP_DET);
+            }
+            return Some(self.stop());
         }
-        if restart || (self.phase == Phase::Receive && read_requested) {
+        if restart || write_to_read {
             if restart {
                 io.read(CLR_RESTART_DET);
             }
@@ -340,8 +366,8 @@ fn target_fault(io: &mut impl Io, raw: u32) -> Result<(), Error> {
     Ok(())
 }
 
-fn configure_target(io: &mut impl Io, config: TargetConfig, clk_sys: u32) -> Result<(), Error> {
-    let mhz = clk_sys / 1_000_000;
+fn configure_target(io: &mut impl Io, config: TargetConfig, clk_sys: u32) -> Result<Target, Error> {
+    let mhz = clock_mhz(clk_sys)?;
     let hold = sda_hold(mhz)?;
     // Target speed selects the FS spike filter. DesignWare suppresses
     // general-call STOPs when STOP_DET_IFADDRESSED is set.
@@ -363,14 +389,13 @@ fn configure_target(io: &mut impl Io, config: TargetConfig, clk_sys: u32) -> Res
     io.write(HOLD, hold);
     io.read(CLEAR);
     let con_readback = io.read(CON);
-    // Activity still qualifies bus-wide STOPs if bit 7 is unimplemented.
     if (con_readback != con && con_readback != con & !STOP_DET_IFADDRESSED)
         || io.read(SAR) != u32::from(config.address)
         || io.read(ACK_GENERAL_CALL) & 1 != u32::from(config.general_call)
     {
         return Err(Error::Precondition);
     }
-    Ok(())
+    Ok(Target::new(con_readback & STOP_DET_IFADDRESSED != 0))
 }
 
 impl<const N: u8, const SDA: u8, const SCL: u8, I> Parts<N, PinTuple<SDA, SCL>, I>
@@ -399,9 +424,10 @@ where
             disable(&mut io)?;
             configure_target(&mut io, config, clocks.sys().raw())
         });
-        if let Err(error) = result {
-            return Err(InitError::recovering(error, self));
-        }
+        let role = match result {
+            Ok(role) => role,
+            Err(error) => return Err(InitError::recovering(error, self)),
+        };
         let (sda, scl) = self.pins.0;
         let pins = (
             sda.into_alternate(<Pin<SDA> as Sda<N>>::FUNC, PAD, PAD),
@@ -413,7 +439,7 @@ where
             rx_depth: 0,
             state: State::Ready,
             clocks: *clocks,
-            role: Target::new(),
+            role,
             irq: self.irq,
         })
     }

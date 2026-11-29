@@ -402,6 +402,14 @@ fn sda_hold(mhz: u32) -> Result<u32, Error> {
 
 const FAST_MODE: u32 = 2;
 
+fn clock_mhz(hz: u32) -> Result<u32, Error> {
+    // Whole MHz keeps the timing arithmetic exact in 32 bits.
+    if !hz.is_multiple_of(1_000_000) {
+        return Err(Error::Invalid);
+    }
+    Ok(hz / 1_000_000)
+}
+
 /// Counts for the SCL high/low targets of `speed` at `ic_clk_hz` (= clk_sys). `Invalid` if it
 /// is not a whole number of MHz (`Clocks` only gives 50 or 200 MHz) or too slow for `speed`.
 /// Targets keep the I2C minimums (Sm 4.0/4.7 us, Fm 0.6/1.3 us, Fm+ 0.26/0.5 us).
@@ -412,11 +420,7 @@ fn timing(ic_clk_hz: u32, speed: Speed) -> Result<Counts, Error> {
         Speed::Fast => (FAST_MODE, 900, 1_600),
         Speed::FastPlus => (FAST_MODE, 400, 600),
     };
-    // Whole MHz only (in practice 50 or 200 MHz): exact in 32 bits, no 64-bit division.
-    if !ic_clk_hz.is_multiple_of(1_000_000) {
-        return Err(Error::Invalid);
-    }
-    let mhz = ic_clk_hz / 1_000_000;
+    let mhz = clock_mhz(ic_clk_hz)?;
     let cycles = |ns| ns_to_cycles(ns, mhz);
     let spklen = cycles(SPIKE_NS).max(1);
     let hcnt = cycles(high_ns).checked_sub(spklen + 7);

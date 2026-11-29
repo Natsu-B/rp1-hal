@@ -35,6 +35,7 @@ fn index(reg: usize) -> usize {
 
 impl Model {
     fn start(&mut self, address: u16, ten_bit: bool, read: bool, restart: bool) -> bool {
+        self.raw |= crate::pac::dw_i2c::intr::START_DET;
         if self.matched && restart {
             self.raw |= RESTART_DET;
         }
@@ -180,8 +181,8 @@ impl Io for Model {
 
 fn model(config: TargetConfig) -> (Target, Model) {
     let mut io = Model::default();
-    configure_target(&mut io, config, 200_000_000).unwrap();
-    (Target::new(), io)
+    let target = configure_target(&mut io, config, 200_000_000).unwrap();
+    (target, io)
 }
 
 const ADDRESS: Address7 = Address7::new_const::<0x2d>();
@@ -205,6 +206,10 @@ fn target_configures_hold_and_setup_at_each_ic_clk() {
         configure_target(&mut io, CONFIG.with_general_call(true), hz).unwrap();
         assert_eq!(io.read(CON) & STOP_DET_IFADDRESSED, 0);
     }
+    assert!(matches!(
+        configure_target(&mut Model::default(), CONFIG, 50_000_001),
+        Err(Error::Invalid)
+    ));
     for address in 0..=0x7f {
         assert_eq!(
             TargetConfig::new(Address7::new(address).unwrap()).is_ok(),
@@ -214,36 +219,184 @@ fn target_configures_hold_and_setup_at_each_ic_clk() {
 }
 
 #[test]
-fn target_keeps_the_write_whole_after_foreign_or_address_only_stop() {
-    for (address, general_call, missing_stop_filter, stale_stop) in [
-        (0x2e, false, false, false),
-        (0x2e, false, true, true),
-        (0x2e, true, false, true),
-        (0x2d, false, false, true),
+fn target_keeps_the_write_whole_after_foreign_stop() {
+    for (general_call, missing_stop_filter, stale_stop) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, true),
     ] {
-        let mut io = Model {
-            missing_stop_filter,
-            ..Model::default()
-        };
-        configure_target(&mut io, CONFIG.with_general_call(general_call), 200_000_000).unwrap();
-        let mut target = Target::new();
-        assert_eq!(io.start(address, false, false, false), address == 0x2d);
-        io.stop(false);
-        assert_eq!(io.raw & STOP_DET != 0, stale_stop);
+        for poll_before_byte in [false, true] {
+            let mut io = Model {
+                missing_stop_filter,
+                ..Model::default()
+            };
+            let mut target =
+                configure_target(&mut io, CONFIG.with_general_call(general_call), 200_000_000)
+                    .unwrap();
+            assert!(!io.start(0x2e, false, false, false));
+            io.stop(false);
+            assert_eq!(io.raw & STOP_DET != 0, stale_stop);
+            assert!(io.start(0x2d, false, false, false));
+            if poll_before_byte {
+                assert_eq!(target.step(&mut io), Ok(None));
+            }
+            assert!(io.receive(1));
+            expect(&mut target, &mut io, Event::Start);
+            expect(&mut target, &mut io, Event::TransferWrite);
+            let mut data = [0; 2];
+            assert_eq!(target.read(&mut io, &mut data), 1);
+            assert_eq!(target.step(&mut io), Ok(None));
+            assert!(io.receive(2));
+            io.stop(false);
+            expect(&mut target, &mut io, Event::TransferWrite);
+            assert_eq!(target.read(&mut io, &mut data[1..]), 1);
+            assert_eq!(data, [1, 2]);
+            expect(&mut target, &mut io, Event::Stop);
+            assert_eq!(target.step(&mut io), Ok(None));
+        }
+    }
+}
+
+#[test]
+fn target_reports_both_stops_when_two_writes_have_already_ended() {
+    let (mut target, mut io) = model(CONFIG);
+    for byte in [1, 2] {
         assert!(io.start(0x2d, false, false, false));
-        assert!(io.receive(1));
+        assert!(io.receive(byte));
+        io.stop(false);
+    }
+    for byte in [1, 2] {
         expect(&mut target, &mut io, Event::Start);
         expect(&mut target, &mut io, Event::TransferWrite);
-        let mut data = [0; 2];
-        assert_eq!(target.read(&mut io, &mut data), 1);
-        assert_eq!(target.step(&mut io), Ok(None));
-        assert!(io.receive(2));
-        io.stop(false);
-        expect(&mut target, &mut io, Event::TransferWrite);
-        assert_eq!(target.read(&mut io, &mut data[1..]), 1);
-        assert_eq!(data, [1, 2]);
+        let mut out = [0; 2];
+        assert_eq!(target.read(&mut io, &mut out), 1);
+        assert_eq!(out[0], byte);
         expect(&mut target, &mut io, Event::Stop);
-        assert_eq!(target.step(&mut io), Ok(None));
+    }
+    assert_eq!(target.step(&mut io), Ok(None));
+}
+
+#[test]
+fn target_drops_an_unqualified_address_only_stop() {
+    let (mut target, mut io) = model(CONFIG);
+    assert!(io.start(0x2d, false, false, false));
+    io.stop(false);
+    assert_eq!(target.step(&mut io), Ok(None));
+    assert_eq!(io.raw & STOP_DET, 0);
+}
+
+#[test]
+fn target_orders_back_to_back_writes_and_reads_after_late_service() {
+    // The review reproducer leaves the driver in Idle until transfer two is addressed.
+    for general_call in [false, true] {
+        for next_read in [false, true] {
+            for restart in [false, true] {
+                let (mut target, mut io) = model(CONFIG.with_general_call(general_call));
+                assert!(io.start(if general_call { 0 } else { 0x2d }, false, false, false));
+                assert!(io.receive(1));
+                if !restart {
+                    io.stop(false);
+                }
+                assert!(io.start(0x2d, false, next_read, restart));
+                if !next_read {
+                    assert!(io.receive(2));
+                }
+                expect(
+                    &mut target,
+                    &mut io,
+                    if general_call {
+                        Event::GeneralCall
+                    } else {
+                        Event::Start
+                    },
+                );
+                expect(&mut target, &mut io, Event::TransferWrite);
+                let mut rx = [0; 2];
+                assert_eq!(target.read(&mut io, &mut rx), 1);
+                assert_eq!(rx[0], 1);
+                expect(
+                    &mut target,
+                    &mut io,
+                    if restart { Event::Restart } else { Event::Stop },
+                );
+                if !restart {
+                    expect(&mut target, &mut io, Event::Start);
+                }
+                if next_read {
+                    expect(&mut target, &mut io, Event::TransferRead);
+                    assert_eq!(target.write(&mut io, &[2]), Ok(1));
+                    assert_eq!(io.controller_reads(), Some(2));
+                } else {
+                    expect(&mut target, &mut io, Event::TransferWrite);
+                    assert_eq!(target.read(&mut io, &mut rx[1..]), 1);
+                    assert_eq!(rx, [1, 2]);
+                }
+                io.stop(next_read);
+                expect(&mut target, &mut io, Event::Stop);
+                assert_eq!(target.step(&mut io), Ok(None));
+            }
+        }
+    }
+}
+
+#[test]
+fn target_orders_back_to_back_boundaries_before_the_second_payload() {
+    for (first_read, next_read) in [(false, false), (false, true), (true, false)] {
+        for next_addressed in [false, true] {
+            for restart in [false, true] {
+                let (mut target, mut io) = model(CONFIG);
+                assert!(io.start(0x2d, false, first_read, false));
+                if !first_read {
+                    assert!(io.receive(1));
+                }
+                expect(&mut target, &mut io, Event::Start);
+                if first_read {
+                    expect(&mut target, &mut io, Event::TransferRead);
+                    assert_eq!(target.write(&mut io, &[1]), Ok(1));
+                    assert_eq!(io.controller_reads(), Some(1));
+                } else {
+                    expect(&mut target, &mut io, Event::TransferWrite);
+                    assert_eq!(target.read(&mut io, &mut [0]), 1);
+                }
+                if !restart {
+                    io.stop(first_read);
+                    if next_addressed {
+                        assert!(io.start(0x2d, false, next_read, false));
+                    }
+                    expect(&mut target, &mut io, Event::Stop);
+                } else if !next_addressed {
+                    assert_eq!(target.step(&mut io), Ok(None));
+                }
+                if restart || !next_addressed {
+                    assert!(io.start(0x2d, false, next_read, restart));
+                }
+                if next_addressed && !next_read {
+                    assert!(io.receive(2));
+                }
+                if restart {
+                    expect(&mut target, &mut io, Event::Restart);
+                }
+                if !next_addressed && !next_read {
+                    assert!(io.receive(2));
+                }
+                if !restart {
+                    expect(&mut target, &mut io, Event::Start);
+                }
+                if next_read {
+                    expect(&mut target, &mut io, Event::TransferRead);
+                    assert_eq!(target.write(&mut io, &[2]), Ok(1));
+                    assert_eq!(io.controller_reads(), Some(2));
+                } else {
+                    expect(&mut target, &mut io, Event::TransferWrite);
+                    let mut rx = [0];
+                    assert_eq!(target.read(&mut io, &mut rx), 1);
+                    assert_eq!(rx, [2]);
+                }
+                io.stop(next_read);
+                expect(&mut target, &mut io, Event::Stop);
+                assert_eq!(target.step(&mut io), Ok(None));
+            }
+        }
     }
 }
 

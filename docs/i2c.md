@@ -228,15 +228,16 @@ advance the event stream. The driver supplies one `TARGET_FILLER` byte
 (`0xff`) and reports `TargetError::ReadUnanswered`. Any stretch limit is imposed by the
 controller, so service requests promptly.
 
-STATIC. START is qualified by received data, a read request, or a general
-call. The driver requests addressed-only STOP detection when general call
-is disabled. With general call enabled it needs the bus-wide STOP latch
-to observe the end of those writes. While idle it discards a latched STOP
-that predates the first byte of an active write. A write containing only
-an address may produce no events. STOP and
-RESTART are latched bits, so service the target frequently enough to observe
-each boundary. If several bus conditions accumulate, the hardware can
-coalesce them. `FIRST_DATA_BYTE` preserves the boundary between queued
-write phases when the latch and FIFO provide enough information.
+STATIC. Received data, a read request, or a general call qualifies START.
+With addressed-only STOP detection, a queued write keeps its latched STOP
+even if the next address is already active. General call uses bus-wide
+STOP detection. In that mode, the driver drops an ambiguous STOP on entering
+an active transaction and uses a fresh FIFO write or read request without
+RESTART_DET to recover the boundary. Service before multiple conditions
+coalesce. Address-only writes can produce no event, or their STOP can be
+reported after data from the next write if both arrive before service.
+
+HYP. Fast-mode Plus data-valid timing (tVD;DAT) at 50 MHz remains
+unqualified. The timing model checks setup margin at that clock.
 
 DOC references. [RP1 Peripherals §3.5](https://pip-assets.raspberrypi.com/categories/892-raspberry-pi-5/documents/RP-008370-DS-1-rp1-peripherals.pdf) and [rp-hal peripheral API](https://docs.rs/rp2040-hal/latest/rp2040_hal/i2c/peripheral/index.html).
