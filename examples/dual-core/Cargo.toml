@@ -15,10 +15,13 @@ bench = false
 ping-test = []
 # Polling test build: uses the IRQ-free declaration in lab/ping.
 ping-poll = ["ping-test"]
-# Schema-2 compatibility image.
+# Legacy wire used by the lab launcher.
 legacy = []
 # Lab-only link-wake probes.
 link-wake = ["ping-test"]
+# Link coexistence fixtures.
+gpio-link-test = []
+custom-link-test = []
 # Lab-only 1 kHz sampler, on proc0 or on the link service core.
 ping-control = ["link-wake"]
 ping-control-local = ["link-wake"]

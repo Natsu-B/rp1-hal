@@ -96,17 +96,22 @@ STATIC（`rp1-build`、`cargo-rp1`）: 線は宣言で所有したコアにだ�
 - 渡さない線: `log` の UART0、`host_irq = true` のときの `TIMER_3`、システム用の PCIE_OUT（53）・
   PROC_MISC（57）・CLOCKS_DEFAULT（59）。53 / 57 のハンドラは proc0 のシステムサービスだけが置ける。
 
-STATIC: `notify = "irq"` の Linux → RP1 リングがあるコアでは、生成された `link.open(&mut irq.IO_BANK0)`
+STATIC: `notify = "irq"` の Linux → RP1 リングがあるコアでは、生成された `link.open_until(&mut irq.IO_BANK0, &mut wait, deadline)`
 が線を有効にし、共有窓が Ready になるまで WFE で待つ。標準の `IO_BANK0` はドアベルを ack し、
 `rp1_rt::send_event()` で両コアを起こす。処理はスレッド側で行い、同じドアベルを使う端点をすべて確認してから
 `wait_for_event()` を呼ぶ。`Progress::More` があればすぐにもう一度処理する（protocol.md §3.2）。
 
-同じバンクの GPIO 割り込みも使う場合は、通常の `#[rp1_rt::interrupt(procN)] fn IO_BANK0()` を置く。
-このハンドラが生成された既定ハンドラより優先される。最初に `doorbell.ack_and_signal()` を 1 回呼んでから、
-各ピンの `PinIrq` を処理する。ドアベルだけを見分けたい場合は `doorbell.is_pending()` で確認できる。
-端点をハンドラ内で処理する構成では `try_open`、`ack`、`raise` で明示的に構成できる。
+同じバンクの GPIO 割り込みを使う場合は `gpio_irq` を宣言し、
+`#[rp1_rt::interrupt(procN)] fn IO_BANK0()` で各 `PinIrq` を処理する。
+生成ディスパッチャはリンクの force を先に処理し、アプリ側に pending がある場合に
+ハンドラを呼ぶ。データ用 force を自分で処理する場合は `custom_doorbell_handler = true`
+を宣言し、ハンドラで `doorbell.ack_and_signal()` を呼ぶ。起動用 force は自動で処理される。
+生成ディスパッチャとの共用時は線の優先度が 5 固定。端点をハンドラ内で処理する場合は
+`try_open` と `raise` で明示的に構成する。
 
-STATIC: `link::enable(&mut pcie, &mut alarm, &mut irq.TIMER_N)` は proc0 で SHM 要求を待つ。
+STATIC: IRQ リンクは proc0 の `link::enable` に起動用 `IO_BANK0` と `WaitContext`、
+期限を渡す。旧 wire の `link::enable(&mut pcie, &mut alarm, &mut irq.TIMER_N)` は
+proc0 で旧方式の SHM 要求を待つ。
 現行 Linux の `wait_ready` は IRQ リングのドアベルを鳴らし、既存のドアベル割り込みが proc0 にもイベントを送る。
 ドアベルなしの構成や旧クライアント向けには、10 ms ごとに未使用アラームで WFE から復帰する。
 NVIC 線は無効のまま、起動中だけ SEVONPEND を使い、アラームと pending を解除して返す。

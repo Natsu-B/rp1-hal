@@ -10,7 +10,6 @@ managed IRQ waits on proc0. Their proc1 declarations use polling.
 
 ```toml
 [package.metadata.rp1]
-schema = 2
 
 [package.metadata.rp1.proc0]
 gpio = [8]                                 # chip select, driven as a GPIO

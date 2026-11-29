@@ -129,10 +129,15 @@ pub fn interrupt(args: TokenStream, input: TokenStream) -> TokenStream {
     ) {
         return error("this interrupt is reserved for rp1-platform");
     }
-    let symbol = format!("__rp1_p{core}_{unraw}");
+    let bank0 = unraw == "IO_BANK0";
+    let symbol = if bank0 {
+        format!("__rp1_p{core}_IO_BANK0_user")
+    } else {
+        format!("__rp1_p{core}_{unraw}")
+    };
     let wrapper = format_ident!("{symbol}_trampoline");
     let ownership = format_ident!("__irq_proc{core}");
-    let declared = if unraw == "IO_BANK0" {
+    let declared = if bank0 {
         format_ident!("Bank0Declared")
     } else {
         format_ident!("Declared")

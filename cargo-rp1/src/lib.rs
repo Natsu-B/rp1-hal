@@ -1007,7 +1007,7 @@ mod tests {
 
     #[test]
     fn irq_handlers_require_core_ownership_or_proc0_platform_irqs() {
-        let mut d: rp1_build::metadata::Declaration = toml::from_str("schema=2\n[linux]\nkeep={}\n[proc0]\ngpio=[22]\ngpio_irq=[22]\ntimer=['ALARM0']\nspi0={sck=11,mosi=10,miso=9}\nspi2={sck=3,mosi=2,miso=1}\ndma={}\n[proc1]\ngpio=[27]\ngpio_irq=[27]\ntimer=['ALARM1']\nuart2={tx=4,rx=5}\nspi5={sck=15,mosi=14,miso=13}\nadc={}\npwm1={}\nhost_irq=true").unwrap();
+        let mut d: rp1_build::metadata::Declaration = toml::from_str("[linux]\nkeep={}\n[proc0]\ngpio=[22]\ngpio_irq=[22]\ntimer=['ALARM0']\nspi0={sck=11,mosi=10,miso=9}\nspi2={sck=3,mosi=2,miso=1}\ndma={}\n[proc1]\ngpio=[27]\ngpio_irq=[27]\ntimer=['ALARM1']\nuart2={tx=4,rx=5}\nspi5={sck=15,mosi=14,miso=13}\nadc={}\npwm1={}\nhost_irq=true").unwrap();
         d.validate().unwrap();
         for gpio_irq in [true, false] {
             if !gpio_irq {
@@ -1048,7 +1048,7 @@ mod tests {
         let desc = rp1_build::wire::descriptor(
             "test",
             "0.1.0",
-            &toml::from_str("schema=2").unwrap(),
+            &toml::from_str("").unwrap(),
             [0; 32],
             [0; 20],
         )
@@ -1086,7 +1086,7 @@ mod tests {
         let desc = rp1_build::wire::descriptor(
             "test",
             "0.1.0",
-            &toml::from_str("schema=2").unwrap(),
+            &toml::from_str("").unwrap(),
             [0; 32],
             [0; 20],
         )

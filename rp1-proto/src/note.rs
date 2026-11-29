@@ -5,9 +5,9 @@ pub const MAGIC: &[u8; 8] = b"RP1NOTE\0";
 pub const ELF_TYPE: u32 = 0x5250_3102;
 /// ELF note type for descriptor v3.
 pub const ELF_TYPE_V3: u32 = 0x5250_3103;
-/// Descriptor version for the standard schema 2 wire.
+/// Descriptor version for the legacy wire.
 pub const VERSION_V2: u16 = 2;
-/// Descriptor version for experimental link wake.
+/// Descriptor version for current firmware.
 pub const LINK_WAKE_VERSION: u16 = 3;
 pub const HEADER_LEN: usize = 32;
 pub const FIRMWARE: u16 = 1;
@@ -144,8 +144,10 @@ impl<'a> Note<'a> {
             return Err(Error::Invalid);
         }
         note.validate_pio()?;
-        let wake_link = if version == LINK_WAKE_VERSION {
-            let wake = LinkWake::parse(note.get(LINK_WAKE).ok_or(Error::Invalid)?.value)?;
+        let wake_link = if let Some(record) = note.get(LINK_WAKE)
+            && version == LINK_WAKE_VERSION
+        {
+            let wake = LinkWake::parse(record.value)?;
             let link = Link::parse(note.get(LINK).ok_or(Error::Invalid)?.value)?;
             wake.check_routes(link)?;
             if let Some(pin) = wake.startup_doorbell {
@@ -162,11 +164,14 @@ impl<'a> Note<'a> {
             }
             Some((link, wake.offered_caps & crate::wake::CREDIT_WAKE != 0))
         } else {
+            if version == LINK_WAKE_VERSION && note.get(SHM_REGION).is_some() {
+                return Err(Error::Invalid);
+            }
             None
         };
         if let Some(area) = note.get(SHM_AREA) {
             let area = ShmArea::parse(area.value)?;
-            let min = if version == LINK_WAKE_VERSION {
+            let min = if wake_link.is_some() {
                 crate::wake::mailbox::END
             } else {
                 crate::status::END

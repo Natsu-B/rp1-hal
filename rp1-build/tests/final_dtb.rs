@@ -12,7 +12,6 @@ const BASE: &str = include_str!("fixtures/board.dts");
 fn declaration() -> Declaration {
     toml::from_str(
         r#"
-schema=2
 board="rpi-cm5"
 log={sink="uart0",baudrate=115200}
 [proc0]
@@ -63,7 +62,6 @@ fn apply_declaration(d: &Declaration, source: &str) -> (rp1_build::fdt::Fdt, Vec
 fn host_irq_adds_an_rp1_child_uio_on_the_timer_alarm3_vector() {
     let d: Declaration = toml::from_str(
         r#"
-schema = 2
 log = { sink = "uart0", baudrate = 115200 }
 [proc1]
 gpio = [27]
@@ -97,9 +95,9 @@ fn host_irq_owns_timer_alarm3() {
     ] {
         let alarm_core = format!("[{owner}]\ntimer = [\"{alarm}\"]\n");
         let text = if owner == "proc1" {
-            format!("schema = 2\n{alarm_core}host_irq = true\n")
+            format!("{alarm_core}host_irq = true\n")
         } else {
-            format!("schema = 2\n{alarm_core}[proc1]\nhost_irq = true\n")
+            format!("{alarm_core}[proc1]\nhost_irq = true\n")
         };
         let d: Declaration =
             toml::from_str(&text).unwrap_or_else(|e| panic!("{owner} {alarm}: {e}"));
@@ -116,7 +114,6 @@ fn host_irq_owns_timer_alarm3() {
 fn host_irq_has_one_owner() {
     let d: Declaration = toml::from_str(
         r#"
-schema = 2
 [proc0]
 host_irq = true
 [proc1]
@@ -131,10 +128,9 @@ host_irq = true
 }
 
 #[test]
-fn schema2_overlay_reserves_exact_ranges_and_disables_only_owned_instances() {
+fn overlay_reserves_exact_ranges_and_disables_only_owned_instances() {
     let d: Declaration = toml::from_str(
         r#"
-schema = 2
 log = { sink = "uart0", baudrate = 115200 }
 [proc0]
 gpio = [22]
@@ -201,8 +197,7 @@ fn linux_uart1_keep_preserves_configured_status_and_scmi_clocks() {
 
 #[test]
 fn releasing_uart1_reserves_its_pins_and_disables_its_linux_node() {
-    let d: Declaration =
-        toml::from_str("schema=2\n[linux]\nkeep={}\n[proc1]\nuart1={tx=0,rx=1}").unwrap();
+    let d: Declaration = toml::from_str("[linux]\nkeep={}\n[proc1]\nuart1={tx=0,rx=1}").unwrap();
     let base = BASE.replace(
         "rp1_uart1: serial@34000 { status = \"disabled\"; };",
         "rp1_uart1: serial@34000 { status = \"okay\"; };",
@@ -225,7 +220,7 @@ fn empty_ownership_replaces_base_reservations_but_check_still_rejects_shrinking_
         "#gpio-cells = <2>;",
         "#gpio-cells = <2>; gpio-reserved-ranges = <5 2>;",
     );
-    let d = toml::from_str::<Declaration>("schema=2").unwrap();
+    let d = toml::from_str::<Declaration>("").unwrap();
     let (after, note) = apply_declaration(&d, &base);
     assert!(rp1_dt::check::reserved_gpios(&after).unwrap().is_empty());
     assert_eq!(
@@ -252,7 +247,10 @@ fn empty_ownership_replaces_base_reservations_but_check_still_rejects_shrinking_
 fn policy_properties_survive_overlay_application_without_targeting_gpiomem() {
     for on_conflict in ["disable", "refuse"] {
         for gpiomem in ["disable", "keep"] {
-            let d: Declaration = toml::from_str(&format!("schema=2\n[linux]\non_conflict='{on_conflict}'\ngpiomem='{gpiomem}'\n[proc0]\ngpio=[22]")).unwrap();
+            let d: Declaration = toml::from_str(&format!(
+                "[linux]\non_conflict='{on_conflict}'\ngpiomem='{gpiomem}'\n[proc0]\ngpio=[22]"
+            ))
+            .unwrap();
             // A DTB without gpiomem must accept the overlay too.
             for extra in [
                 "",
@@ -263,7 +261,7 @@ fn policy_properties_survive_overlay_application_without_targeting_gpiomem() {
                 assert_eq!(fdt.strings(firmware, "rp1,on-conflict"), [on_conflict]);
                 assert_eq!(fdt.strings(firmware, "rp1,gpiomem"), [gpiomem]);
                 assert_eq!(fdt.prop(firmware, "rp1,note").unwrap(), note);
-                assert_eq!(fdt.cells(firmware, "rp1,abi").unwrap(), [2]);
+                assert_eq!(fdt.cells(firmware, "rp1,abi").unwrap(), [3]);
                 if let Some(node) = fdt.find("/rp1/gpiomem@d0000") {
                     assert!(fdt.enabled(node)); // T4/T6 apply the policy.
                 }
@@ -590,7 +588,7 @@ fn prediction_refusals_fail_even_when_disables_are_allowed() {
 
     // on_conflict = "refuse" in the declaration.
     let d: Declaration =
-        toml::from_str("schema=2\n[linux]\non_conflict='refuse'\n[proc0]\ngpio=[22]").unwrap();
+        toml::from_str("[linux]\non_conflict='refuse'\n[proc0]\ngpio=[22]").unwrap();
     let p = predict(&d, r#"led { pinctrl-0 = <&gpio22>; };"#, "");
     assert_eq!(p.policy.on_conflict, rp1_dt::check::OnConflict::Refuse);
     let e = p.verdict(true).unwrap_err();
@@ -653,7 +651,7 @@ fn prediction_rejects_a_dtb_taken_after_rp1boot() {
 #[test]
 fn dma_subset_claims_the_linux_provider_and_requires_consumer_opt_in() {
     use rp1_dt::check::{Plan, Policy, apply_plan, resolve};
-    let d: Declaration = toml::from_str("schema=2\n[proc1]\ndma={channels=[0,2]}").unwrap();
+    let d: Declaration = toml::from_str("[proc1]\ndma={channels=[0,2]}").unwrap();
     let base = BASE
         .replace("rp1_dma: dma { };", "rp1_dma: dma { #dma-cells = <1>; };")
         .replace("@EXTRA_RP1@", "optional-dma { dmas = <&rp1_dma 7>; };");
@@ -718,8 +716,7 @@ fn v3_overlay_requires_matching_abi_and_irq_route() {
 fn pio_final_tree_enforces_direct_control() {
     use rp1_dt::check::{Plan, Policy, resolve};
 
-    let d: Declaration =
-        toml::from_str("schema=2\n[proc1]\npio={sms=[0],pins=[12,13,22,23]}").unwrap();
+    let d: Declaration = toml::from_str("[proc1]\npio={sms=[0],pins=[12,13,22,23]}").unwrap();
     let source = BASE
         .replace("rp1_dma: dma { };", "rp1_dma: dma { #dma-cells = <1>; };")
         .replace(
@@ -793,10 +790,9 @@ fn pio_final_tree_enforces_direct_control() {
 fn pio_disables_rp1_gpiomem_without_pin_claims() {
     use rp1_dt::check::{Plan, Policy, apply_plan, resolve};
 
-    let d: Declaration = toml::from_str(
-        "schema=2\n[linux]\non_conflict='refuse'\ngpiomem='disable'\n[proc1]\npio={sms=[0]}",
-    )
-    .unwrap();
+    let d: Declaration =
+        toml::from_str("[linux]\non_conflict='refuse'\ngpiomem='disable'\n[proc1]\npio={sms=[0]}")
+            .unwrap();
     let source = format!(
         "{BASE}\n{GPIOMEM}\n/ {{ gpiomem@1000 {{ compatible = \"raspberrypi,gpiomem\"; reg = <0 0x1000 0x1000>; }}; }};"
     );
@@ -818,7 +814,7 @@ fn pio_disables_rp1_gpiomem_without_pin_claims() {
 fn pio_stays_protected_without_a_pio_claim() {
     use rp1_dt::check::{Plan, Policy, resolve};
 
-    let d: Declaration = toml::from_str("schema=2\n[proc0]\ngpio=[12]").unwrap();
+    let d: Declaration = toml::from_str("[proc0]\ngpio=[12]").unwrap();
     let source = BASE.replace(
         "rp1_pio: pio { };",
         "rp1_pio: pio { gpios = <&rp1_gpio 12 0>; };",

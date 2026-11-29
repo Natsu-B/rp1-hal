@@ -3,11 +3,30 @@ use std::path::Path;
 
 fn main() {
     let legacy = cfg!(any(feature = "legacy", feature = "ping-poll"));
+    for (name, enabled) in [
+        ("irq_link", !legacy),
+        ("irq_default", !legacy && !cfg!(feature = "ping-test")),
+        ("legacy_irq", legacy && !cfg!(feature = "ping-poll")),
+    ] {
+        println!("cargo::rustc-check-cfg=cfg({name})");
+        if enabled {
+            println!("cargo::rustc-cfg={name}");
+        }
+    }
+    let gpio = cfg!(feature = "gpio-link-test");
+    let custom = cfg!(feature = "custom-link-test");
+    let probe = cfg!(feature = "ping-test");
     assert!(
-        !legacy || !cfg!(feature = "link-wake"),
+        !(gpio && custom)
+            && (!(gpio || custom) || !(legacy || probe))
+            && (!legacy || !cfg!(feature = "link-wake")),
         "select one link profile"
     );
-    let manifest = if cfg!(feature = "ping-test") && !legacy {
+    let manifest = if gpio {
+        "../../lab/ping/dual-core-wake-gpio.toml"
+    } else if custom {
+        "../../lab/ping/dual-core-wake-custom.toml"
+    } else if probe && !legacy {
         assert!(
             !cfg!(all(
                 feature = "ping-control-local",

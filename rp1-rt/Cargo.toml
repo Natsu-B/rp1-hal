@@ -14,7 +14,6 @@ critical-section-primask = ["critical-section-single-core"]
 panic-location = []
 # Initialize the v3 mailbox and publish a local event after terminal commit.
 link-wake = []
-experimental-link-wake = ["link-wake"]
 # Lab IRQ proof only: time the outermost Slot mask with a firmware-provided hook.
 slot-mask-timing = []
 

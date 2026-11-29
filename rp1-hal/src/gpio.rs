@@ -28,6 +28,14 @@ const fn ints(core: u8) -> usize {
     inte(core) + 8
 }
 
+/// # Safety
+/// Generated IO_BANK0 dispatcher on CORE. The mask covers only its user GPIO IRQ pins.
+#[doc(hidden)]
+#[inline(always)]
+pub unsafe fn __irq_pending<const CORE: u8>(mask: u32) -> bool {
+    read(ints(CORE)) & mask != 0
+}
+
 /// Ownership of bank-0 pin N's interrupt events on core CORE. The NVIC line is `irq.IO_BANK0`
 /// in the generated resources, shared by all of this core's pins.
 ///

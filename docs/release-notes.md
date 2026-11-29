@@ -78,24 +78,41 @@ number match in `try_into_pin` returns that owner.
 
 ## IRQ link wake by default
 
-**STATIC.** Omitting `schema` selects schema 3, with IRQ notification on every
-ring that omits `notify`. Set `notify = "poll"` on a ring for polling.
-Declare an unused startup doorbell, a proc0 wait timer, and one MSI-X owner.
-Enable the `link-wake` feature on `rp1-rt`. The dual-core example shows
-the generated startup and endpoint calls.
+**STATIC.** Schema 3 is the default and only manifest schema. Firmware with
+no SHM builds without link resources and emits NOTE v3 without `LINK_WAKE`.
+For SHM, `link_wake = "irq"` is the default and an omitted ring `notify` selects
+IRQ. Set `notify = "poll"` on individual rings for polling.
 
-NOTE v3 uses ELF type `0x52503103`, DT `rp1,abi = <3>`, and the critical
-`LINK_WAKE` TLV. The mailbox reserves link SRAM `0xc0..0xff`, with
-regions starting at `0x100`. The DDR header is v2. Upgrade firmware,
-loader, DT and the Linux client together.
+To migrate, remove `schema = 2`. Remove `link_wake = "experimental"` or change it
+to `"irq"`. In the `rp1-rt` dependency, replace `experimental-link-wake` with
+`link-wake`. An IRQ link manifest changes as follows.
 
-To retain NOTE v2 and SHM header v1, set `schema = 2` or
-`link_wake = "legacy"` and open the Linux session with
-`Firmware::open_legacy()`. An older executable needs a matching v2 boot set.
-The lab launcher selects that profile explicitly and waits for Ready before
-executing the old client. The loader still requires v2 `SHM_AREA.sram_end`
-to cover the status block through `0xbf`and a v2 DT ABI cell, when present,
-must be `<2>`.
+```diff
+ [package.metadata.rp1]
+-schema = 2
++startup_doorbell = 26
+
++[package.metadata.rp1.proc0]
++wait_timer = "ALARM1"
++
+ [package.metadata.rp1.proc1]
+ doorbell = 27
+ host_irq = true
+```
+
+Keep existing SHM declarations. Upgrade the firmware, loader, DT and Linux client
+together. See the dual-core example for the deadline-based startup and endpoint
+calls. A generated `IO_BANK0` dispatcher services the link and then calls the
+application handler for pending `gpio_irq` sources. A custom doorbell handler owns
+the data force and calls `ack_and_signal()`. The dispatcher owns the startup force
+and fixes the priority of a shared line at 5.
+
+NOTE v3 uses ELF type `0x52503103` and DT `rp1,abi = <3>`. For IRQ links, the
+`LINK_WAKE` mailbox reserves link SRAM `0xc0..0xff` and the DDR header is v2.
+The explicit `link_wake = "legacy"` profile still emits NOTE v2 and SHM header v1
+for the existing lab clients and polling measurements. Use
+`Firmware::open_legacy()` on this wire. Its status block extends through `0xbf`
+and its DT ABI cell, when present, must be `<2>`.
 
 **STATIC.** V3 startup requires `STARTUP_WAKE` and uses IRQ/WFE with a one-shot
 deadline. `RPC_REPLY_WAKE` allows IRQ RPC requests to encode a reply-wake flag as
@@ -112,7 +129,7 @@ exclusive nonblocking UIO listener for v3. The listener is acquired at
 `wait_ready`. A competing session returns `Busy`. Relative waits accept
 `None` to block indefinitely without a timer on IRQ rings. Explicit wait
 methods accept a monotonic absolute deadline.
-The legacy schema-2 IRQ path keeps its 10 ms recheck. A WaitSet can take a
+The legacy IRQ path keeps its 10 ms recheck. A WaitSet can take a
 confirmed disconnect from an independent supervisor and invalidate the
 session with `PeerDown(Supervisor)`.
 

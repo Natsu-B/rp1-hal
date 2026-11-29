@@ -14,7 +14,7 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 struct InputDeclaration {
     schema: Option<u32>,
-    link_wake: Option<LinkWakeProfile>,
+    link_wake: Option<String>,
     startup_doorbell: Option<u8>,
     board: String,
     clock: Clock,
@@ -44,15 +44,13 @@ impl Default for InputDeclaration {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LinkWakeProfile {
-    #[serde(alias = "experimental")]
     Irq,
     Legacy,
     #[cfg(feature = "internal-delivery-fixture")]
     #[doc(hidden)]
-    #[serde(skip_deserializing)]
     DeliveryFixture,
 }
 
@@ -60,8 +58,7 @@ pub enum LinkWakeProfile {
 #[derive(Clone, Debug, Serialize)]
 pub struct Declaration {
     pub schema: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub link_wake: Option<LinkWakeProfile>,
+    pub link_wake: LinkWakeProfile,
     /// Force-only IO_BANK0 pin for proc0 startup and the peer owner kick.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_doorbell: Option<u8>,
@@ -81,7 +78,7 @@ impl Default for Declaration {
     fn default() -> Self {
         Self {
             schema: 3,
-            link_wake: Some(LinkWakeProfile::Irq),
+            link_wake: LinkWakeProfile::Irq,
             startup_doorbell: None,
             board: "rpi-cm5".into(),
             clock: Clock::default(),
@@ -114,14 +111,23 @@ impl Declaration {
     }
 
     fn from_input(input: InputDeclaration) -> Result<Self> {
-        use LinkWakeProfile::{Irq, Legacy};
-        let (schema, link_wake) = match (input.schema, input.link_wake) {
-            (None | Some(2), Some(Legacy)) | (Some(2), None) => (2, None),
-            (None | Some(3), None | Some(Irq)) => (3, Some(Irq)),
-            _ => return Err("E0: expected schema 3 with IRQ or schema 2 with legacy".into()),
+        match input.schema {
+            None | Some(3) => {}
+            Some(2) => return Err(
+                "E0: schema 2 was removed; omit schema or set schema = 3. For IRQ links add startup_doorbell and proc0.wait_timer; select link_wake = \"legacy\" only for an explicit legacy wire"
+                    .into(),
+            ),
+            Some(_) => return Err("E0: omit schema or set schema = 3".into()),
+        }
+        let link_wake = match input.link_wake.as_deref() {
+            None | Some("irq") => LinkWakeProfile::Irq,
+            Some("legacy") => LinkWakeProfile::Legacy,
+            Some(_) => {
+                return Err("E0: link_wake must be \"irq\" (the default) or \"legacy\"".into());
+            }
         };
         Ok(Self {
-            schema,
+            schema: 3,
             link_wake,
             startup_doorbell: input.startup_doorbell,
             board: input.board,
@@ -136,6 +142,16 @@ impl Declaration {
             types: BTreeMap::new(),
         })
     }
+
+    pub(crate) fn has_link_wake(&self) -> bool {
+        match self.link_wake {
+            LinkWakeProfile::Irq => !self.shm.is_empty() || self.startup_doorbell.is_some(),
+            #[cfg(feature = "internal-delivery-fixture")]
+            LinkWakeProfile::DeliveryFixture => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn wake_config(&self, shm: &ShmLayout<'_>) -> Option<rp1_proto::note::LinkWake> {
         let startup = self
             .startup_doorbell
@@ -150,7 +166,7 @@ impl Declaration {
         } else {
             0
         };
-        self.link_wake.map(|_| rp1_proto::note::LinkWake {
+        self.has_link_wake().then(|| rp1_proto::note::LinkWake {
             required_caps: rp1_proto::wake::LATCHED_WAKE | startup | credit,
             offered_caps: rp1_proto::wake::IRQ_RPC_CAPS | startup | credit,
             owner: u8::from(self.proc1.host_irq),
@@ -159,7 +175,7 @@ impl Declaration {
     }
 
     pub(crate) fn credit_wake(&self) -> bool {
-        matches!(self.link_wake, Some(LinkWakeProfile::Irq))
+        matches!(self.link_wake, LinkWakeProfile::Irq)
     }
 
     /// Warnings emitted by build.rs; also available to manifest inspection tools.
@@ -520,10 +536,7 @@ impl Declaration {
         if core == 0 { PLATFORM_STACK_MARGIN } else { 0 }
     }
     pub fn validate(&self) -> Result<()> {
-        if self.board != "rpi-cm5"
-            || !matches!((self.schema, self.link_wake), (2, None) | (3, Some(_)))
-            || matches!(self.link_wake, Some(LinkWakeProfile::Legacy))
-        {
+        if self.board != "rpi-cm5" || self.schema != 3 {
             return Err("unsupported schema or board".into());
         }
         if self.link_page != "16KiB" {
@@ -556,25 +569,15 @@ impl Declaration {
         self.stack_size(0)?;
         self.stack_size(1)?;
         self.validate_ownership()?;
-        if self.link_wake.is_some() && !(self.proc0.host_irq || self.proc1.host_irq) {
-            return Err("schema 3 requires one host_irq owner".into());
+        if self.has_link_wake() && !(self.proc0.host_irq || self.proc1.host_irq) {
+            return Err("IRQ link requires host_irq = true on its vector owner".into());
         }
         if self.startup_doorbell.is_some() {
-            if !matches!(self.link_wake, Some(LinkWakeProfile::Irq))
-                || self.proc0.wait_timer.is_none()
-            {
-                return Err("startup_doorbell requires link_wake and proc0.wait_timer".into());
+            if !matches!(self.link_wake, LinkWakeProfile::Irq) || self.proc0.wait_timer.is_none() {
+                return Err("startup_doorbell requires the IRQ link and proc0.wait_timer".into());
             }
-            for core in [&self.proc0, &self.proc1]
-                .into_iter()
-                .take(if self.proc1.host_irq { 2 } else { 1 })
-            {
-                if core.custom_doorbell_handler || !core.gpio_irq.is_empty() {
-                    return Err("startup_doorbell needs the generated IO_BANK0 dispatcher".into());
-                }
-            }
-        } else if matches!(self.link_wake, Some(LinkWakeProfile::Irq)) {
-            return Err("schema 3 requires startup_doorbell".into());
+        } else if self.has_link_wake() && self.credit_wake() {
+            return Err("IRQ link requires startup_doorbell and proc0.wait_timer".into());
         }
         let mut names = BTreeSet::new();
         let mut region_count = 0;
@@ -630,7 +633,7 @@ impl Declaration {
     }
     fn expand_regions<'a>(&self, endpoint: &'a Shm) -> Result<Vec<Cow<'a, Shm>>> {
         let mut regions = endpoint.expand()?;
-        if self.link_wake.is_some() {
+        if self.has_link_wake() {
             for r in &mut regions {
                 if r.kind == "ring" && r.notify.is_none() {
                     r.to_mut().notify = Some(Directional::Shared("irq".into()));
@@ -693,21 +696,15 @@ impl Declaration {
                             )
                             .into());
                         }
-                        if credit || r.direction.as_deref() == Some("linux-to-rp1") {
-                            if owner.doorbell.is_none() {
-                                return Err(format!(
-                                    "notify=irq on ring {} requires {}.doorbell \
-                                         (Linux raises the reading core's doorbell)",
-                                    r.name, r.core
-                                )
-                                .into());
-                            }
-                            if !owner.gpio_irq.is_empty() && !owner.custom_doorbell_handler {
-                                return Err(format!(
-                                    "E5: {} shares IO_BANK0 between GPIO and doorbell; set custom_doorbell_handler = true and dispatch both sources",
-                                    r.core
-                                ).into());
-                            }
+                        if r.direction.as_deref() == Some("linux-to-rp1")
+                            && owner.doorbell.is_none()
+                        {
+                            return Err(format!(
+                                "notify=irq on ring {} requires {}.doorbell \
+                                     (Linux raises the reading core's doorbell)",
+                                r.name, r.core
+                            )
+                            .into());
                         }
                     }
                     Some(_) => return Err("invalid notify (poll or irq)".into()),
@@ -743,7 +740,7 @@ impl Declaration {
 
     pub(crate) fn shm_layout(&self) -> Result<ShmLayout<'_>> {
         let mut ddr = rp1_proto::shm::HEADER_REGION_SIZE;
-        let sram_start = if self.link_wake.is_some() {
+        let sram_start = if self.has_link_wake() {
             rp1_proto::wake::mailbox::END
         } else {
             SRAM_ALLOC_START

@@ -80,7 +80,7 @@ fn board(dir: &Path, extra_rp1: &str, extra_root: &str) -> Vec<u8> {
 }
 
 fn declaration() -> Declaration {
-    toml::from_str("schema=2\nlog={sink='uart0',baudrate=115200}\n[proc0]\ngpio=[22]").unwrap()
+    toml::from_str("log={sink='uart0',baudrate=115200}\n[proc0]\ngpio=[22]").unwrap()
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn refusal_fails_even_with_allow_boot_disable() {
     assert!(!e.contains("--allow-boot-disable"), "{e}");
     // The declaration's strict policy refuses as well.
     let strict: Declaration =
-        toml::from_str("schema=2\n[linux]\non_conflict='refuse'\n[proc0]\ngpio=[22]").unwrap();
+        toml::from_str("[linux]\non_conflict='refuse'\n[proc0]\ngpio=[22]").unwrap();
     let fw = firmware(tmp.path(), &strict);
     let dtb = board(tmp.path(), r#"led { pinctrl-0 = <&gpio22>; };"#, "");
     let e = cargo_rp1::check_dtb(&fw, &dtb, true)

@@ -8,7 +8,7 @@ use std::{fs, path::Path};
 fn fixture() -> Declaration {
     let mut d: Declaration = toml::from_str(
         r#"
-schema = 2
+link_wake = 'legacy'
 [proc0]
 host_irq = true
 [proc1]
@@ -53,7 +53,7 @@ writer = "linux"
 
 #[test]
 fn generated_resources_only_reference_their_link_features() {
-    let plain = toml::from_str::<Declaration>("schema=2").unwrap();
+    let plain = toml::from_str::<Declaration>("").unwrap();
     let source = resources(&plain, &[], &plain.shm_layout().unwrap()).unwrap();
     assert!(!source.contains("rp1_link"));
     assert!(!source.contains("pub mod link"));
@@ -77,12 +77,10 @@ fn generated_resources_only_reference_their_link_features() {
     );
     d.proc1.gpio = vec![22];
     d.proc1.gpio_irq = vec![22];
-    assert!(
-        d.validate()
-            .unwrap_err()
-            .to_string()
-            .contains("shares IO_BANK0")
-    );
+    d.validate().unwrap();
+    let shared = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+    assert!(shared.contains("gpio::__irq_pending::<1>(0x400000)"));
+    assert!(shared.contains("__rp1_p1_IO_BANK0_user()"));
     d.proc1.custom_doorbell_handler = true;
     let custom = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
     assert!(!custom.contains("fn doorbell_proc1()"));
@@ -123,8 +121,7 @@ fn generated_resources_only_reference_their_link_features() {
 #[test]
 fn generated_v3_doorbell_handler_links() {
     let mut d = fixture();
-    d.schema = 3;
-    d.link_wake = Some(crate::metadata::LinkWakeProfile::Irq);
+    d.link_wake = crate::metadata::LinkWakeProfile::Irq;
     d.startup_doorbell = Some(26);
     // The downlink reader is the MSI-X publisher for credit.
     d.shm[1].overflow = Some("overwrite".into());
@@ -138,7 +135,7 @@ fn generated_v3_doorbell_handler_links() {
     );
     // The normal fixture uses custom handlers. This declaration must take the generated path.
     // rp1-link's v3_doorbell_reads_its_bank_after_clear checks the callee with fake MMIO.
-    assert!(generated.contains("Doorbell1::new() }.__ack_and_signal_wake()"));
+    assert!(generated.contains("Doorbell1::new() }.ack_and_signal()"));
     let dir = tempfile::tempdir().unwrap();
     let source = format!(
         "{generated}
@@ -304,8 +301,10 @@ notify = { dn = "irq", up = "poll" }
 "#;
 
 fn named(body: &str) -> Declaration {
-    let mut d: Declaration =
-        toml::from_str(&format!("schema = 2\n[proc1]\ndoorbell = 27\n{body}")).unwrap();
+    let mut d: Declaration = toml::from_str(&format!(
+        "link_wake = 'legacy'\n[proc1]\ndoorbell = 27\n{body}"
+    ))
+    .unwrap();
     d.types.extend([
         ("Word".into(), TypeInfo::of::<[u32; 4]>()),
         ("Pong".into(), TypeInfo::of::<u32>()),
@@ -650,7 +649,7 @@ fn managed_serial_vectors_reject_application_handlers() {
     let dir = tempfile::tempdir().unwrap();
     let d: Declaration = toml::from_str(
         r#"
-schema = 2
+link_wake = 'legacy'
 [linux]
 keep = {}
 [proc0]

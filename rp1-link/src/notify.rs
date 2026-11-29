@@ -322,9 +322,9 @@ impl VectorOwner {
         })
     }
 
-    /// Delivery fixture entry, usable before attach. Scan on startup and after each event;
-    /// a local pulse failure leaves the record eligible on the next explicit call.
-    /// The caller must have a live PCIe link. Only SRAM and the owned vector are accessed.
+    /// Relay newly published core terminal states to Linux over the owned vector.
+    /// Call from the owner after startup and on each event before sleeping. A failed
+    /// pulse leaves the terminal eligible for the next call. Requires live PCIe.
     pub fn pulse_terminals(&mut self) -> Result<bool, VectorError> {
         let epochs = self.terminal_epochs;
         self.pulse_observed_terminals(|core| {
@@ -818,12 +818,6 @@ impl<const PIN: u8, const CORE: u8> Doorbell<PIN, CORE> {
         self.ack_pending();
     }
 
-    /// Experimental v3 ISR entry used by generated handlers.
-    #[doc(hidden)]
-    pub fn __ack_and_signal_wake(self) {
-        self.ack_and_signal();
-    }
-
     fn ack_pending(self) -> bool {
         if !self.is_pending() {
             return false;
@@ -1159,7 +1153,7 @@ mod tests {
         fake::alias(Bell::INTF_CLR, Bell::INTF, false);
         fake::set(Bell::INTF, Bell::BIT);
         let bell = unsafe { Bell::new() };
-        bell.__ack_and_signal_wake();
+        bell.ack_and_signal();
         assert_eq!(
             fake::take(),
             [

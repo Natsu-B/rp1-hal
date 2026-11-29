@@ -197,7 +197,13 @@ Keep `cargo-rp1`, the template firmware, the Linux client and `rp1boot` on the t
 The first run needs no external peer. Linux wakes RP1 through the software doorbell.
 **STATIC.** The template generates schema 3 with IRQ notification. Proc1 sleeps between requests
 and Linux waits for replies on the UIO interrupt. The older NOTE v2 and SHM v1 pair uses the explicit
-legacy profile and `Firmware::open_legacy()` on Linux.
+`link_wake = "legacy"` declaration and `Firmware::open_legacy()` on Linux.
+If your manifest still has `schema = 2`, remove that line and follow the
+[IRQ link migration](release-notes.md#irq-link-wake-by-default) for SHM firmware.
+Firmware without SHM can omit the startup doorbell and host IRQ.
+The vector owner calls `pulse_terminals()` in its event loop to relay the
+other core's terminal status to Linux. A failed pulse can be retried on the
+next event.
 
 ```bash
 TEMPLATE="$WORK/example"

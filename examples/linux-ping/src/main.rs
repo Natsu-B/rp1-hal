@@ -12,7 +12,17 @@ mod ping_test;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CALL_TIMEOUT: Duration = Duration::from_secs(1);
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     #[cfg(feature = "ping-test")]
     if args.first().is_some_and(|arg| arg == "--test") {

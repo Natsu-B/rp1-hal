@@ -14,8 +14,8 @@ pub(crate) fn generate(
     note: &[u8],
     wake: Option<rp1_proto::note::LinkWake>,
 ) -> Result<String> {
-    let experimental_wake = wake.is_some();
-    let mut output = if !experimental_wake {
+    let irq_link = wake.is_some();
+    let mut output = if !irq_link {
         String::from(
             "use ::rp1_hal::platform::Pcie;\n\
              use ::rp1_link::{self as transport, EnableError, Message, OpenError};\n\
@@ -35,7 +35,7 @@ pub(crate) fn generate(
         }
         imports
     };
-    let visibility = if experimental_wake { "pub " } else { "" };
+    let visibility = if irq_link { "pub " } else { "" };
     let area = shm.area;
     let regions = shm
         .regions
@@ -55,7 +55,7 @@ pub(crate) fn generate(
         write_region(&mut output, region)?;
     }
     output.push_str("];\n");
-    if !experimental_wake {
+    if !irq_link {
         // Only these pairs and the digest need to occupy firmware memory.
         writeln!(
             output,
@@ -122,9 +122,9 @@ pub(crate) fn generate(
                 pair,
                 &regions[endpoint.first],
                 &regions[endpoint.first + 1],
-                experimental_wake,
+                irq_link,
             ),
-            None => endpoint_type(&regions[endpoint.first], experimental_wake),
+            None => endpoint_type(&regions[endpoint.first], irq_link),
         };
         writeln!(output, "pub type {alias} = {ty};")?;
     }
@@ -144,15 +144,9 @@ pub(crate) fn generate(
                 .regions
                 .iter()
                 .any(|region| region.receives_doorbell(core, declaration.credit_wake()));
-            let doorbell = irq.then_some(config.custom_doorbell_handler);
-            write_core(
-                &mut output,
-                core,
-                &regions,
-                &owned,
-                doorbell,
-                experimental_wake,
-            )?;
+            let startup = declaration.startup_doorbell.is_some() && (core == 0 || config.host_irq);
+            let doorbell = irq.then_some(config.custom_doorbell_handler && !startup);
+            write_core(&mut output, core, &regions, &owned, doorbell, irq_link)?;
         }
     }
     Ok(output)

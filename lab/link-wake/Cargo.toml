@@ -24,7 +24,6 @@ rp1-rt = { path = "../../rp1-rt" }
 rp1-build = { path = "../../rp1-build", features = ["internal-delivery-fixture"] }
 
 [package.metadata.rp1]
-schema = 2
 
 [package.metadata.rp1.proc0]
 doorbell = 26

@@ -135,6 +135,16 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         "load" if strict => load::run(&mut client)?,
         "rtt" if strict => strict_rtt(&mut client, 1_000)?,
+        "gpio-rtt" if strict => {
+            let before = client.call(&commands::GPIO_IRQ_COUNT, CALL_TIMEOUT)?;
+            strict_rtt(&mut client, 1_000)?;
+            let after = client.call(&commands::GPIO_IRQ_COUNT, CALL_TIMEOUT)?;
+            let checks = client.wait_stats().deadline_checks;
+            println!("GPIO_LINK before={before} after={after} deadline_checks={checks}");
+            if before != 0 || after != 10 || checks != 0 {
+                return Err("expected ten physical GPIO edges and no missed link wake".into());
+            }
+        }
         "rtt-10k" if strict => strict_rtt(&mut client, 10_000)?,
         "reference" if !strict => strict_rtt(&mut client, 1_000)?,
         "rtt" => rtt(&mut client, ROUNDS, &format!(" mode={mode}"))?,

@@ -39,7 +39,7 @@ note: required by a bound in `_::check`
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `check`
     = note: this error originates in the attribute macro `rp1_rt::interrupt` (in Nightly builds, run with -Z macro-backtrace for more info)
 
-error[E0277]: IO_BANK0 is handled by the generated doorbell dispatcher. Set custom_doorbell_handler = true
+error[E0277]: IO_BANK0 has no application sources. Declare gpio_irq or set custom_doorbell_handler = true
    --> $CASE:7:1
     |
   7 | #[rp1_rt::interrupt(proc1)]

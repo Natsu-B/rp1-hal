@@ -37,7 +37,7 @@ rp1_rt::bind!();          // include!(concat!(env!("OUT_DIR"), "/rp1.rs")) → m
 
 ```toml
 [package.metadata.rp1]
-schema = 3                                # 省略時も 3。2 を明示すると旧 wire
+schema = 3                               # 省略時も 3
 startup_doorbell = 26                     # proc0 の起動 force 専用 GPIO
 board = "rpi-cm5"                         # ボード表（Linux に残すピン・ブロック、DT ラベル）。rp1-build に同梱
 clock = { authority = "rp1", clk_sys_hz = 200_000_000 }  # authority: "rp1" | "linux"
@@ -46,19 +46,20 @@ stack = { proc1 = "6KiB" }                # ユーザー分のスタック（DSR
 link_page = "16KiB"                       # 共有 SRAM の Linux 用ページ。"none" なら全リングが placement = "linux"（v0.1 未実装）
 
 [package.metadata.rp1.proc0]
-gpio = [22]                               # GPIO として使うピン
+gpio = [13]                              # GPIO として使うピン
 timer = ["ALARM0"]                        # タイマーのアラーム
 wait_timer = "ALARM1"                     # proc0 の起動期限用
 i2c1 = { sda = 2, scl = 3 }               # インスタンス = { 信号 = ピン }。ピンは機能表で検査（§1.4 E2）
 uart2 = { tx = 4, rx = 5 }                # cts/rts は未対応（E4）
 
 [package.metadata.rp1.proc1]
-gpio = [8]                            # 8 = SPI0 のチップセレクト（GPIO で駆動）
+gpio = [8, 22]                            # 8 = SPI0 のチップセレクト（GPIO で駆動）
+gpio_irq = [22]                          # IO_BANK0 のアプリ handler が処理
 timer = ["ALARM2"]
 adc = {}                                  # ピンの無いブロック
 dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } } # pool は任意（docs/dma.md）
 spi0 = { sck = 11, mosi = 10, miso = 9 }  # ハードの csN は未対応（エラー）
-host_irq = true                           # RP1 → Linux 割り込み（1 コアだけ。rp1_link::notify::HostIrq、design.md §6.2）
+host_irq = true                          # RP1 → Linux 割り込み（1 コアだけ、design.md §6.2）
 doorbell = 27                             # Linux → このコアのドアベル（gpio / gpio_irq と重複不可）
 heartbeat = { period_ms = 100 }           # 任意: このコアが rp1_rt::status::beat() を N ms ごとに呼ぶ。Linux の health 判定に使う（protocol.md §9）
 
@@ -247,7 +248,6 @@ Linux 側の衝突は `cargo rp1 check --dtb`（E6 と同じ予測、[build.md](
 
 ```toml
 [package.metadata.rp1]
-schema = 2
 [package.metadata.rp1.proc1]
 gpio = [27]
 gpio_irq = [27]
@@ -344,15 +344,25 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 
 ### 2.4 Link wake（NOTE v3）
 
-**STATIC.** `[package.metadata.rp1]` は既定で schema 3 を生成する。リングの
-`notify` を省略すると IRQ になる。ポーリングは `notify = "poll"` で指定する。
-`schema = 2` または `link_wake = "legacy"` を明示すると NOTE v2 / SHM header v1
-を生成する。旧宣言の通知設定は schema 2 で維持する。
-schema 3 のファームは `rp1-rt` の Cargo feature `link-wake` を有効にする。
-これで起動時に mailbox をゼロ化する。
-v3 は `LINK` と `SHM_AREA` に加えて critical `LINK_WAKE`（type `0x0024`、flags 1）を要求する。
-DT の `/rp1-firmware` に `rp1,abi = <3>` を置く。ローダーは有効な `rp1:irq` が
-RP1 MSI-X vector 29 の edge であることも照合する。
+**STATIC.** `[package.metadata.rp1]` の schema は 3（省略可）。SHM が無い
+ファームは `LINK_WAKE` を持たない NOTE v3 を生成し、`host_irq`、
+`startup_doorbell`、`rp1-rt` の `link-wake` feature は不要。
+SHM リンクは既定で `link_wake = "irq"`、リングの `notify` も既定で `"irq"`。
+各リングをポーリングする場合は `notify = "poll"` を指定する。
+旧方式を使う試験は `link_wake = "legacy"` を明示して NOTE v2 / SHM header v1
+を生成する。schema 2 の移行例は [リリースノート](release-notes.md#irq-link-wake-by-default)。
+
+IRQ リンクは `LINK`、`SHM_AREA`、critical `LINK_WAKE`（type `0x0024`、flags 1）を
+持つ。vector owner の `host_irq = true`、`startup_doorbell`、proc0 の `wait_timer` と
+`rp1-rt` の `link-wake` feature を指定する。この feature で起動時に mailbox をゼロ化する。
+ローダーは有効な `rp1:irq` が RP1 MSI-X vector 29 の edge であることを照合する。
+
+`gpio_irq` とリンクのドアベルは proc0 と vector owner のどちらでも `IO_BANK0` を
+共有できる。宣言した GPIO は `#[rp1_rt::interrupt(procN)] fn IO_BANK0()` で処理する。
+生成ディスパッチャは起動とデータの force を処理してから、アプリ側の割り込み要因が
+pending のときだけそのハンドラを呼ぶ。`custom_doorbell_handler = true` はデータ用
+`doorbell` の処理をアプリに渡す。ハンドラは `doorbell.ack_and_signal()` を呼ぶ。
+起動 force は生成ディスパッチャが処理し、共用 NVIC 線の優先度は 5 固定。
 
 | Byte offset | Type | `LINK_WAKE` value (16 B) |
 |---|---|---|

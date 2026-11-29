@@ -140,8 +140,7 @@ pub fn configure_with_manifest(path: &Path, types: &[(&str, metadata::TypeInfo)]
 #[doc(hidden)]
 pub fn __configure_delivery_fixture(types: &[(&str, metadata::TypeInfo)]) -> Result<()> {
     configure_manifest(Path::new("Cargo.toml"), types, |declaration| {
-        declaration.schema = 3;
-        declaration.link_wake = Some(metadata::LinkWakeProfile::DeliveryFixture);
+        declaration.link_wake = metadata::LinkWakeProfile::DeliveryFixture;
     })
 }
 
@@ -313,9 +312,13 @@ fn generate_with_layout(
 fn custom_irq_assertions(d: &metadata::Declaration) -> Result<String> {
     let mut checks = String::new();
     for (core, c) in [&d.proc0, &d.proc1].into_iter().enumerate() {
+        checks.push_str(&format!(
+            "PROVIDE(__rp1_p{core}_IO_BANK0_user = __rp1_default_irq);\n\
+             PROVIDE(__rp1_p{core}_IO_BANK0 = __rp1_p{core}_IO_BANK0_user);\n"
+        ));
         if c.custom_doorbell_handler {
             checks.push_str(&format!(
-                "ASSERT(__rp1_p{core}_IO_BANK0 != __rp1_default_irq, \"proc{core} needs a custom IO_BANK0 handler\");\n"
+                "ASSERT(__rp1_p{core}_IO_BANK0_user != __rp1_default_irq, \"proc{core} needs a custom IO_BANK0 handler\");\n"
             ));
         }
         for irq in driver_irq::DRIVERS.iter().filter(|irq| irq.is_custom(c)) {
@@ -343,11 +346,11 @@ fn resources(
         elf_note
     );
     let wake = d.wake_config(shm);
-    let experimental_wake = wake.is_some();
-    if experimental_wake {
+    let irq_link = wake.is_some();
+    if irq_link {
         s.push_str("const _: () = ::rp1_rt::status::__REQUIRES_LINK_WAKE;\n");
     }
-    if experimental_wake || !shm.regions.is_empty() {
+    if irq_link || !shm.regions.is_empty() {
         s.push_str("pub mod link {\n");
         s.push_str(&link::generate(d, shm, note, wake)?);
         s.push_str("}\n");
@@ -358,7 +361,7 @@ fn resources(
                 "/// proc{index}'s doorbell, which Linux rings (`doorbell = {pin}`).\n\
                  pub type Doorbell{index} = ::rp1_link::notify::Doorbell<{pin}, {index}>;\n"
             ));
-            if experimental_wake
+            if irq_link
                 && shm
                     .regions
                     .iter()
@@ -385,12 +388,8 @@ fn resources(
         let startup_pin = d.startup_doorbell.filter(|_| index == 0 || c.host_irq);
         let owner_kick = index == 1 && startup_pin.is_some();
         let doorbell = data_bell || startup_pin.is_some();
+        let user_bank0 = c.custom_doorbell_handler || !c.gpio_irq.is_empty();
         if doorbell {
-            let ack = if experimental_wake {
-                "__ack_and_signal_wake"
-            } else {
-                "ack_and_signal"
-            };
             writeln!(
                 s,
                 "#[unsafe(export_name = \"__rp1_p{index}_IO_BANK0\")]\n\
@@ -406,12 +405,30 @@ fn resources(
                 } else {
                     writeln!(
                         s,
-                        "unsafe {{ ::rp1_link::notify::Doorbell::<{pin}, 0>::new() }}.__ack_and_signal_wake();"
+                        "unsafe {{ ::rp1_link::notify::Doorbell::<{pin}, 0>::new() }}.ack_and_signal();"
                     )?;
                 }
             }
             if data_bell {
-                writeln!(s, "unsafe {{ Doorbell{index}::new() }}.{ack}();")?;
+                writeln!(s, "unsafe {{ Doorbell{index}::new() }}.ack_and_signal();")?;
+            }
+            if user_bank0 {
+                let mut pending = Vec::new();
+                if !c.gpio_irq.is_empty() {
+                    let mask = c.gpio_irq.iter().fold(0u32, |mask, pin| mask | (1 << pin));
+                    pending.push(format!(
+                        "unsafe {{ ::rp1_hal::gpio::__irq_pending::<{index}>({mask:#x}) }}"
+                    ));
+                }
+                if c.custom_doorbell_handler {
+                    pending.push(format!("unsafe {{ Doorbell{index}::new() }}.is_pending()"));
+                }
+                writeln!(
+                    s,
+                    "unsafe extern \"C\" {{ fn __rp1_p{index}_IO_BANK0_user(); }}\n\
+                     if {} {{ unsafe {{ __rp1_p{index}_IO_BANK0_user() }}; }}",
+                    pending.join(" || ")
+                )?;
             }
             s.push_str("}\n");
         }
@@ -544,7 +561,7 @@ fn resources(
             "{{Self}} is not declared for proc{index}. Add a supported source to [package.metadata.rp1.proc{index}]"
         );
         let bank0_error = if doorbell {
-            "IO_BANK0 is handled by the generated doorbell dispatcher. Set custom_doorbell_handler = true"
+            "IO_BANK0 has no application sources. Declare gpio_irq or set custom_doorbell_handler = true"
         } else {
             &undeclared
         };
@@ -564,7 +581,7 @@ fn resources(
             writeln!(s, "pub enum {name} {{}}")?;
         }
         for line in &lines {
-            if !(doorbell && line.irq == 0) {
+            if !doorbell || line.irq != 0 || user_bank0 {
                 writeln!(s, "impl sealed::Admitted for {} {{}}", line.name)?;
             }
         }
@@ -622,7 +639,7 @@ fn resources(
             s.push_str(&format!("pub {name}: {field_ty},\n"));
         }
         if c.host_irq {
-            if experimental_wake {
+            if irq_link {
                 s.push_str("pub host_irq: ::rp1_link::notify::VectorOwner,\n");
             } else {
                 s.push_str("pub host_irq: ::rp1_link::notify::HostIrq,\n");
@@ -695,7 +712,7 @@ fn resources(
             s.push_str(&format!("{name}: {init},\n"));
         }
         if c.host_irq {
-            if experimental_wake {
+            if irq_link {
                 s.push_str("host_irq: unsafe { ::rp1_link::notify::VectorOwner::__new() },\n");
             } else {
                 s.push_str("host_irq: unsafe { ::rp1_link::notify::HostIrq::new() },\n");
@@ -1055,10 +1072,9 @@ mod tests {
         ];
         for (declaration, expected) in cases {
             for core in 0..2 {
-                let d: metadata::Declaration = toml::from_str(&format!(
-                    "schema=2\n[linux]\nkeep={{}}\n[proc{core}]\n{declaration}"
-                ))
-                .unwrap();
+                let d: metadata::Declaration =
+                    toml::from_str(&format!("[linux]\nkeep={{}}\n[proc{core}]\n{declaration}"))
+                        .unwrap();
                 d.validate().unwrap();
                 let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
                 if let Some((name, irq)) = expected {
@@ -1083,8 +1099,7 @@ mod tests {
         for core in 0..2 {
             for alarm in 0..4 {
                 let d: metadata::Declaration =
-                    toml::from_str(&format!("schema=2\n[proc{core}]\ntimer=['ALARM{alarm}']"))
-                        .unwrap();
+                    toml::from_str(&format!("[proc{core}]\ntimer=['ALARM{alarm}']")).unwrap();
                 d.validate().unwrap();
                 let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
                 assert_eq!(
@@ -1102,10 +1117,8 @@ mod tests {
 
     #[test]
     fn wait_timer_keeps_alarm_ownership_but_reserves_its_handler() {
-        let d: metadata::Declaration =
-            toml::from_str("schema=2\n[proc1]\nwait_timer='ALARM2'").unwrap();
-        let raw: metadata::Declaration =
-            toml::from_str("schema=2\n[proc1]\ntimer=['ALARM2']").unwrap();
+        let d: metadata::Declaration = toml::from_str("[proc1]\nwait_timer='ALARM2'").unwrap();
+        let raw: metadata::Declaration = toml::from_str("[proc1]\ntimer=['ALARM2']").unwrap();
         let generated = generate("wait", "0.1", &d, [0; 32], [0; 20]).unwrap();
         let raw = generate("wait", "0.1", &raw, [0; 32], [0; 20]).unwrap();
         assert_eq!(generated.note, raw.note);
@@ -1127,8 +1140,7 @@ mod tests {
             "[proc0]\nwait_timer='ALARM3'\n[proc1]\nhost_irq=true",
             "[proc0]\nwait_timer='ALARM02'",
         ] {
-            let d: metadata::Declaration =
-                toml::from_str(&format!("schema=2\n{declaration}")).unwrap();
+            let d: metadata::Declaration = toml::from_str(declaration).unwrap();
             assert!(d.validate().is_err(), "{declaration}");
         }
     }
@@ -1155,8 +1167,7 @@ mod tests {
             let alias = format!("{alias}{n}");
             let vector = instance.to_ascii_uppercase();
             for core in 0..2 {
-                let config =
-                    format!("schema=2\n[linux]\nkeep={{}}\n[proc{core}]\n{instance}={{{pins}}}");
+                let config = format!("[linux]\nkeep={{}}\n[proc{core}]\n{instance}={{{pins}}}");
                 let timer = format!("{config}\nwait_timer='ALARM1'");
                 let other_timer = format!("{config}\n[proc{}]\nwait_timer='ALARM1'", 1 - core);
                 let custom = format!("{timer}\ncustom_{instance}_handler=true");
@@ -1237,7 +1248,7 @@ mod tests {
     #[test]
     fn unverified_irqs_stay_unexposed_with_a_wait_timer() {
         for core in 0..2 {
-            let input = format!("schema=2\n[proc{core}]\nwait_timer='ALARM1'\ndma={{}}");
+            let input = format!("[proc{core}]\nwait_timer='ALARM1'\ndma={{}}");
             let decl: metadata::Declaration = toml::from_str(&input).unwrap();
             decl.validate().unwrap();
             let source = resources(&decl, &[], &decl.shm_layout().unwrap()).unwrap();
@@ -1266,7 +1277,7 @@ mod tests {
     #[test]
     fn adc_fifo_wait_handler_uses_the_verified_line_and_same_core_timer() {
         for core in 0..2 {
-            let adc = format!("schema=2\n[proc{core}]\nadc={{}}");
+            let adc = format!("[proc{core}]\nadc={{}}");
             let managed = format!("{adc}\nwait_timer='ALARM1'");
             let other_core = format!("{adc}\n[proc{}]\nwait_timer='ALARM1'", 1 - core);
             let custom = format!("{managed}\ncustom_adc_handler=true");
@@ -1314,7 +1325,7 @@ mod tests {
     #[test]
     fn pio_wait_generation_obeys_the_route_and_alarm() {
         let declaration = |core: usize, timer: &str| {
-            let input = format!("schema=2\n[proc{core}]\npio={{sms=[0,3]}}\n{timer}");
+            let input = format!("[proc{core}]\npio={{sms=[0,3]}}\n{timer}");
             toml::from_str::<metadata::Declaration>(&input).unwrap()
         };
         let render = |d: &metadata::Declaration| {
@@ -1390,7 +1401,7 @@ mod tests {
     #[test]
     fn gpio_irq_resources_are_separate_from_pin_state_and_core_local() {
         let d: metadata::Declaration = toml::from_str(
-            "schema=2\n[proc0]\ngpio=[22]\ngpio_irq=[22]\n[proc1]\ngpio=[26,27]\ngpio_irq=[26,27]",
+            "[proc0]\ngpio=[22]\ngpio_irq=[22]\n[proc1]\ngpio=[26,27]\ngpio_irq=[26,27]",
         )
         .unwrap();
         d.validate().unwrap();
@@ -1413,7 +1424,7 @@ mod tests {
     #[test]
     fn doorbell_adds_one_bank_line_and_no_pin_resource() {
         let d: metadata::Declaration =
-            toml::from_str("schema=2\n[proc1]\ngpio=[22]\ngpio_irq=[22]\ndoorbell=27").unwrap();
+            toml::from_str("[proc1]\ngpio=[22]\ngpio_irq=[22]\ndoorbell=27").unwrap();
         d.validate().unwrap();
         let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
         assert_eq!(
@@ -1422,7 +1433,7 @@ mod tests {
              pub gpio22: ::rp1_hal::gpio::PinIrq<22, 1>,\n"
         );
         assert!(!source.contains("gpio27"), "{source}");
-        let d: metadata::Declaration = toml::from_str("schema=2\n[proc0]\ndoorbell=26").unwrap();
+        let d: metadata::Declaration = toml::from_str("[proc0]\ndoorbell=26").unwrap();
         d.validate().unwrap();
         let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
         assert_eq!(
@@ -1436,7 +1447,6 @@ mod tests {
     fn instances_are_handed_out_as_typed_parts_and_pins_keep_only_the_rest() {
         let d: metadata::Declaration = toml::from_str(
             r#"
-schema = 2
 [proc0]
 gpio = [6, 22]
 timer = ["ALARM0"]
@@ -1499,8 +1509,7 @@ mod pwm_tests {
     #[test]
     fn resources_issue_block_tokens_and_retain_optional_pins() {
         let d =
-            toml::from_str("schema=2\n[proc0]\npwm0={channel0=12,channel2=18}\n[proc1]\npwm1={}")
-                .unwrap();
+            toml::from_str("[proc0]\npwm0={channel0=12,channel2=18}\n[proc1]\npwm1={}").unwrap();
         let s = super::resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
         for field in [
             "pub pwm0: ::rp1_hal::pwm::Token<0>",

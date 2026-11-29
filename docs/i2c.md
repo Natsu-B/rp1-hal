@@ -10,7 +10,6 @@ exceed the RX FIFO depth: outstanding read commands are bounded by its reported 
 
 ```toml
 [package.metadata.rp1]
-schema = 2
 
 [package.metadata.rp1.proc0]
 i2c1 = { sda = 2, scl = 3 }

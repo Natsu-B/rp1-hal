@@ -88,7 +88,7 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
         bad.push("/rp1-firmware rp1,abi differs from the ELF note".into());
     }
 
-    if parsed.version() == note::LINK_WAKE_VERSION {
+    if parsed.version() == note::LINK_WAKE_VERSION && parsed.get(note::LINK_WAKE).is_some() {
         let mut nodes = (0..fdt.nodes.len())
             .filter(|&n| fdt.enabled(n) && fdt.strings(n, "linux,uio-name") == ["rp1:irq"]);
         let valid = nodes.next().is_some_and(|n| {

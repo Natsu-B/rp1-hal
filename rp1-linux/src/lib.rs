@@ -300,13 +300,10 @@ impl Firmware {
     fn open_version(version: u16) -> Result<Self> {
         let note = fs::read(NOTE)?;
         let parsed = Self::parse_version(&note, version)?;
-        let strict = (version == proto::note::LINK_WAKE_VERSION)
-            .then(|| {
-                parsed
-                    .get(proto::note::LINK_WAKE)
-                    .ok_or(proto::Error::Invalid)
-            })
-            .transpose()?
+        let wake = (version == proto::note::LINK_WAKE_VERSION)
+            .then(|| parsed.get(proto::note::LINK_WAKE))
+            .flatten();
+        let strict = wake
             .map(|record| strict::Profile::open(proto::note::LinkWake::parse(record.value)?))
             .transpose()?;
         let area = ShmArea::parse(parsed.get(SHM_AREA).ok_or(proto::Error::Invalid)?.value)?;
@@ -334,7 +331,10 @@ impl Firmware {
     fn parse_version(note: &[u8], version: u16) -> Result<Note<'_>> {
         let parsed = Note::parse(note)?;
         if parsed.version() != version {
-            return Err(Error::Unsupported);
+            return Err(Error::NoteVersion {
+                found: parsed.version(),
+                expected: version,
+            });
         }
         Ok(parsed)
     }
@@ -342,7 +342,7 @@ impl Firmware {
     /// Ask RP1 to enable shared memory, wait up to `timeout` until it is ready, and return
     /// its generation (`Err(Timeout)` if it is not ready by then). Cheap once ready: later
     /// calls check the existing session. A v3 restart requires a new `Firmware`
-    /// after its old writers have quiesced. Schema 2 can reattach on this handle.
+    /// after its old writers have quiesced. The legacy wire can reattach on this handle.
     pub fn wait_ready(&self, timeout: Duration) -> Result<u32> {
         if let Some(profile) = &self.strict {
             if let Some(session) = self.session.borrow().as_ref() {
@@ -358,6 +358,10 @@ impl Firmware {
             && session.check().is_ok()
         {
             return session.generation();
+        }
+        if proto::note::u16_at(&self.note, 8)? == proto::note::LINK_WAKE_VERSION {
+            // A current NOTE without LINK_WAKE describes firmware with no SHM endpoints.
+            return Err(Error::Unsupported);
         }
         self.link.write(proto::link::SHM_REQUEST, 1);
         if self.link.read(proto::link::SHM_STATUS) == 0 {
@@ -1465,7 +1469,15 @@ mod tests {
                 if selection == version {
                     assert_eq!(result.unwrap().version(), version);
                 } else {
-                    assert!(matches!(result, Err(Error::Unsupported)));
+                    let error = result.err().unwrap();
+                    assert!(matches!(error, Error::NoteVersion { found, expected }
+                        if found == version && expected == selection));
+                    let message = error.to_string();
+                    assert!(message.contains(if version == note::VERSION_V2 {
+                        "Firmware::open_legacy() or rebuild for the schema 3 IRQ wire"
+                    } else {
+                        "Firmware::open()"
+                    }));
                 }
             }
         }

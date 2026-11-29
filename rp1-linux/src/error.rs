@@ -23,6 +23,8 @@ pub enum Error {
     InvalidDeadline,
     /// The firmware or endpoint does not support this wait or capability.
     Unsupported,
+    /// The boot NOTE uses a different wire than the selected open method.
+    NoteVersion { found: u16, expected: u16 },
     /// RP1 rejected shared-memory startup for the current boot.
     Startup(StartupError),
     /// Another owner holds the endpoint, or all RPC slots have outstanding requests.
@@ -102,6 +104,14 @@ impl fmt::Display for Error {
             Self::InvalidDeadline => write!(f, "invalid monotonic deadline"),
             Self::Startup(reason) => write!(f, "RP1 startup failed ({reason:?})"),
             Self::Unsupported => write!(f, "unsupported link capability or wait mode"),
+            Self::NoteVersion { found, expected } => {
+                let action = if *found == rp1_proto::note::VERSION_V2 {
+                    "use Firmware::open_legacy() or rebuild for the schema 3 IRQ wire"
+                } else {
+                    "use Firmware::open()"
+                };
+                write!(f, "boot NOTE is v{found}, expected v{expected}; {action}")
+            }
             Self::Busy => write!(f, "the endpoint is held or all RPC slots are outstanding"),
             Self::Unknown => write!(f, "the firmware's note has no such endpoint"),
             Self::PeerDown(PeerDown::Terminal {

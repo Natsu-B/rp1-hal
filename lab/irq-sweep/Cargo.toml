@@ -21,7 +21,6 @@ rp1-build = { path = "../../rp1-build" }
 # SPI pins are named only because a declaration needs them: the image never routes a pin, and
 # never initialises those drivers. No `dma`, and Linux keeps UART1 (GPIO 0/1, the board default).
 [package.metadata.rp1]
-schema = 2
 board = "rpi-cm5"
 clock = { authority = "rp1", clk_sys_hz = 200000000 }
 log = { sink = "uart0", baudrate = 115200 }

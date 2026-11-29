@@ -180,10 +180,10 @@ pub(crate) fn descriptor_with_layout(
         tlv(&mut out, RPC, false, &v);
     }
     out[..8].copy_from_slice(MAGIC);
-    let version = if d.link_wake.is_some() {
-        LINK_WAKE_VERSION
-    } else {
+    let version = if matches!(d.link_wake, crate::metadata::LinkWakeProfile::Legacy) {
         VERSION_V2
+    } else {
+        LINK_WAKE_VERSION
     };
     out[8..10].copy_from_slice(&version.to_le_bytes());
     out[10..12].copy_from_slice(&32u16.to_le_bytes());

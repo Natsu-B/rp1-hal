@@ -159,24 +159,25 @@ fn malformed_v3_record_and_stale_layout_are_rejected() {
 }
 
 #[test]
-fn legacy_empty_shm_area_must_still_cover_status() {
+fn no_link_builds_and_reserves_status_without_wake() {
     let a = generate(
-        "legacy",
+        "no-link",
         "0.1.0",
-        &toml::from_str::<Declaration>("schema=2").unwrap(),
+        &toml::from_str::<Declaration>("[proc0]\ngpio=[22]").unwrap(),
         [0; 32],
         [0; 20],
     )
     .unwrap();
     let note = Note::parse(&a.note).unwrap();
-    assert_eq!(note.version(), note::VERSION_V2);
+    assert_eq!(note.version(), note::LINK_WAKE_VERSION);
+    assert!(note.get(note::LINK_WAKE).is_none());
     assert!(note.get(note::SHM_REGION).is_none());
     let area = note.get(note::SHM_AREA).unwrap().value;
     let end = area.as_ptr() as usize - a.note.as_ptr() as usize + 12;
 
     let mut truncated = a.note;
     truncated[end..end + 2].copy_from_slice(&((rp1_proto::status::END - 4) as u16).to_le_bytes());
-    // SHM_AREA alone is valid. The v2 descriptor requires space for status overall.
+    // SHM_AREA alone is valid. The no-link descriptor requires space for status overall.
     ShmArea::parse(&truncated[end - 12..end - 12 + note::SHM_AREA_LEN]).unwrap();
     reseal(&mut truncated);
     assert_eq!(Note::parse(&truncated).err(), Some(Error::Invalid));
@@ -208,7 +209,7 @@ fn default_route_respects_the_existing_ownership_checks() {
         ),
         (
             "[proc0]\nwait_timer='ALARM1'\n[proc1]\nhost_irq=true\ndoorbell=27\ncustom_doorbell_handler=true",
-            false,
+            true,
         ),
     ] {
         let d: Declaration =
@@ -233,7 +234,7 @@ fn startup_and_data_doorbells_reserve_their_pins() {
 
 #[test]
 fn only_the_validated_startup_profile_is_available_in_manifests() {
-    let fixture = format!("schema=2\nlink_wake='delivery-fixture'\n{DECLARATION}");
+    let fixture = format!("link_wake='delivery-fixture'\n{DECLARATION}");
     assert!(toml::from_str::<Declaration>(&fixture).is_err());
     let without_startup = format!("schema=3\n{DECLARATION}");
     let declaration: Declaration = toml::from_str(&without_startup).unwrap();

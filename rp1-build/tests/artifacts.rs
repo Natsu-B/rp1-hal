@@ -10,7 +10,6 @@ use std::{fs, path::Path, process::Command};
 fn declaration() -> Declaration {
     toml::from_str(
         r#"
-schema=2
 board="rpi-cm5"
 log={sink="uart0",baudrate=115200}
 [proc0]
@@ -29,7 +28,6 @@ timer=["ALARM1"]
 fn reserves_exactly_gpio_signal_and_log_pins_as_contiguous_ranges() {
     let d: Declaration = toml::from_str(
         r#"
-schema = 2
 log = { sink = "uart0", baudrate = 115200 }
 [proc0]
 gpio = [22]
@@ -52,7 +50,7 @@ adc = {}
     let empty = generate(
         "test",
         "0.1.0",
-        &toml::from_str::<Declaration>("schema=2").unwrap(),
+        &toml::from_str::<Declaration>("").unwrap(),
         [0; 32],
         [0; 20],
     )
@@ -86,7 +84,7 @@ fn every_owned_instance_disables_its_linux_node_and_keeps_its_reset_and_clock() 
     for (name, pins, bank, bit) in cases {
         for core in [0, 1] {
             let d: Declaration = toml::from_str(&format!(
-                "schema=2\n[linux]\nkeep={{}}\n[proc{core}]\n{name}={{{pins}}}"
+                "[linux]\nkeep={{}}\n[proc{core}]\n{name}={{{pins}}}"
             ))
             .unwrap();
             let a = generate("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap();
@@ -163,7 +161,7 @@ fn rejects_mistakes_before_building() {
     }
     d.clock.authority = "linux".into();
     assert!(d.validate().is_err());
-    assert!(toml::from_str::<Declaration>("schema = 2\ntypo=1").is_err());
+    assert!(toml::from_str::<Declaration>("typo=1").is_err());
 }
 #[test]
 fn i2c_ownership_and_board_management_pins() {
@@ -309,7 +307,7 @@ fn unusable_bus_numbers_are_rejected_by_name() {
     ] {
         assert!(peripheral_id(p).is_err(), "{p}");
         let key = p.to_ascii_lowercase();
-        let e = toml::from_str::<Declaration>(&format!("schema=2\n[proc1]\n{key}={{}}"))
+        let e = toml::from_str::<Declaration>(&format!("[proc1]\n{key}={{}}"))
             .unwrap_err()
             .to_string();
         assert!(e.to_ascii_uppercase().contains(p), "{p}: {e}");
@@ -355,7 +353,6 @@ fn unusable_bus_numbers_are_rejected_by_name() {
 fn rejects_unsupported_clock_authority_and_notify() {
     let mut d: Declaration = toml::from_str(
         r#"
-schema = 2
 [clock]
 authority="linux"
 [proc0]
@@ -373,7 +370,7 @@ gpio=[22]
     for (notify, ok) in [("poll", true), ("irq", false), ("doorbell", false)] {
         let d: Declaration = toml::from_str(&format!(
             r#"
-schema = 2
+link_wake = 'legacy'
 [[shm]]
 name="up"
 kind="ring"
@@ -395,7 +392,7 @@ fn notify_irq_requires_host_irq_or_doorbell_on_the_ring_core() {
     let decl = |owner: &str, key: &str, core: &str, direction: &str| -> Declaration {
         toml::from_str(&format!(
             r#"
-schema = 2
+link_wake = 'legacy'
 [{owner}]
 {key}
 [[shm]]
@@ -441,7 +438,7 @@ fn shm_names_of_builtin_uio_nodes_are_rejected() {
     let region = |name: &str| -> Declaration {
         let mut d: Declaration = toml::from_str(&format!(
             r#"
-schema = 2
+link_wake = 'legacy'
 [[shm]]
 name="{name}"
 kind="ring"
@@ -472,7 +469,7 @@ depth=16
 fn typed_regions_and_sram_budget() {
     let mut d: Declaration = toml::from_str(
         r#"
-schema = 2
+link_wake = 'legacy'
 [[shm]]
 name="commands"
 kind="ring"
@@ -510,8 +507,7 @@ depth=16
 #[test]
 fn link_record_carries_host_irq_and_heartbeat() {
     let d: Declaration =
-        toml::from_str("schema=2\n[proc0]\nheartbeat={period_ms=250}\n[proc1]\nhost_irq=true")
-            .unwrap();
+        toml::from_str("[proc0]\nheartbeat={period_ms=250}\n[proc1]\nhost_irq=true").unwrap();
     d.validate().unwrap();
     let a = generate("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap();
     let note = Note::parse(&a.note).unwrap();
@@ -528,8 +524,7 @@ fn link_record_carries_host_irq_and_heartbeat() {
 #[test]
 fn doorbell_is_in_link_and_claims_its_pin_and_the_irq_bank() {
     let d: Declaration =
-        toml::from_str("schema=2\n[proc0]\ndoorbell=26\n[proc1]\ngpio=[22]\ngpio_irq=[22]")
-            .unwrap();
+        toml::from_str("[proc0]\ndoorbell=26\n[proc1]\ngpio=[22]\ngpio_irq=[22]").unwrap();
     let a = generate("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap();
     let note = Note::parse(&a.note).unwrap();
     let link = Link::parse(note.get(LINK).unwrap().value).unwrap();
@@ -584,27 +579,27 @@ fn in_tree_declarations_have_stable_notes() {
         (
             "lab/ping/dual-core-legacy.toml",
             &[],
-            "e7c15826bc0cd04cd1926b154d13109f3965c2c3997371055cfd2ad4a9dd6ed9",
+            "f795afa51c0cba09b28342b56bfc87e737e6344a0f66b4d446b3026139b68543",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &[],
-            "7226a53a23c887bdba569f58928474aac26c95db2fb5853ba3b1d12465fd44e2",
+            "644f8a44d59164e979956f0001e07e529c0bbfa1832120307c22d8885e8c07f0",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &["i2c"],
-            "126a5121311f6f20e0ca4af785c8633b01bc1ee607309048e001c1a7df52fc94",
+            "dff835d41a351bf0e67879c182c2a0108198f5b748d3ccfce60b9170dec7f248",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &["spi", "proc1-wait"],
-            "777151e615cb17a6ac4ef69e64a3bf526ce22730ca966406d8c503bef9dc1140",
+            "558072bd85101ef4b47cf9e3564bf734dc9053f05ecf286edd20c97cd4dfa4a6",
         ),
         (
             "lab/spi-parity/Cargo.toml",
             &[],
-            "b28c30a8cec93dbbd90830d8515a1878d7bdf49f29a4ffd74b55a5b06ead1796",
+            "1a9c899733deba1583f9a160ff115f94b39ce091238f2b50f73963b8c18fd818",
         ),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -653,7 +648,7 @@ fn in_tree_declarations_have_stable_notes() {
 fn large_block_and_malformed_region() {
     let mut d: Declaration = toml::from_str(
         r#"
-schema = 2
+link_wake = 'legacy'
 [[shm]]
 name="bulk"
 kind="block"
@@ -1031,8 +1026,7 @@ fn branch_commits_change_watched_git_paths() {
 #[test]
 fn pwm_resources_keep_pins_and_note_block_ids_without_channel_subownership() {
     let d: Declaration =
-        toml::from_str("schema=2\n[proc0]\npwm0={channel0=12,channel2=18}\n[proc1]\npwm1={}")
-            .unwrap();
+        toml::from_str("[proc0]\npwm0={channel0=12,channel2=18}\n[proc1]\npwm1={}").unwrap();
     let a = generate("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap();
     assert!(a.dts.contains("gpio-reserved-ranges = <12 1 18 1>;"));
     assert_eq!(
@@ -1048,7 +1042,7 @@ fn pwm_resources_keep_pins_and_note_block_ids_without_channel_subownership() {
 #[test]
 fn dma_resource_is_a_controller_token_with_block_id_65() {
     let artifacts = |dma| {
-        let d: Declaration = toml::from_str(&format!("schema=2\n[proc1]\ndma={dma}")).unwrap();
+        let d: Declaration = toml::from_str(&format!("[proc1]\ndma={dma}")).unwrap();
         generate("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap()
     };
     let legacy = artifacts("{}");
@@ -1081,10 +1075,10 @@ fn dma_resource_is_a_controller_token_with_block_id_65() {
 
 #[test]
 fn pio_claim_round_trip_and_absent_codegen() {
-    let absent = toml::from_str::<Declaration>("schema=2").unwrap();
+    let absent = toml::from_str::<Declaration>("").unwrap();
     let old = generate("test", "0.1.0", &absent, [0; 32], [0; 20]).unwrap();
     let declared: Declaration =
-        toml::from_str("schema=2\n[proc1]\npio={sms=[3,0],pins=[12,13,22,23]}").unwrap();
+        toml::from_str("[proc1]\npio={sms=[3,0],pins=[12,13,22,23]}").unwrap();
     let a = generate("test", "0.1.0", &declared, [0; 32], [0; 20]).unwrap();
     assert_eq!(declared.linux_resets(), absent.linux_resets());
     let envelope = wire::elf_note(&a.note);

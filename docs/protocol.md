@@ -402,11 +402,12 @@ rp1-linux は `rp1_linux::Error` を返す: 上の誤りは `Proto(..)`（`Lost(
 
 ## 10. Link wake（NOTE v3）
 
-**STATIC.** schema 3 は既定で、ELF type `0x52503103`、NOTE descriptor version 3、
+**STATIC.** IRQ リンクは既定で、ELF type `0x52503103`、NOTE descriptor version 3、
 DT `rp1,abi = <3>` を生成する。critical TLV `LINK_WAKE`（`0x24`、16 B）の
 byte layout は [宣言と NOTE §2.4](declaration-and-note.md#24-link-wakenote-v3)。
 Linux は `Firmware::open` で v3 を、`Firmware::open_legacy` で v2 を開く。
 ファーム、ローダー、DT、クライアントを同じ ABI に揃える。
+SHM の無い NOTE v3 は `LINK_WAKE` を省略する。
 MSI-X vector 29 の owner は 1 コア。v3 の `rp1-to-linux` ring で `notify = "irq"`
 を宣言できるのは owner のコアだけ。別コアからこの vector を使うには owner への通知が必要になる。
 
@@ -419,7 +420,7 @@ proc0 は PCIe の初期化前に mailbox を公開する。Linux は UIO を en
 caps を照合してから ticket を arm/readback する。request と opcode を BAR2 で commit/readback
 し、proc0 の startup force を設定して同じバンクで readback する。proc0 は force を
 CLR/readback して SEV し、request・PCIe・期限を再確認する。両側の通常の起動待ちは
-IRQ と絶対期限を使う。schema 2 の旧 client は従来の再確認を使う。
+IRQ と絶対期限を使う。旧 wire の client は従来の再確認を使う。
 
 | Offset | Field | Writer | Commit |
 |---|---|---|---|
@@ -564,3 +565,10 @@ credit を公開せず、返信が Full でも credit を arm しない。要求
 BAR2 readback で返信 tail の公開を完了してから行う。期限後に届いた返信は次の呼出しで
 順に回収し、期限切れの request を再送しない。実験用 ring DMA は §10.3 の排出を
 証明できるまで strict endpoint では使えない。
+
+
+### Link-wake hardware acceptance
+
+| Test | Result | Evidence or next fixture |
+|---|---|---|
+| Live PERSTn disconnect → `PeerDown(LinkDown)` ≤15 ms and zero stale stores or ACKs into the next generation | **NOT RUN** | Full-board restart terminates the Linux observer. Root-port unbind produced a kernel teardown warning and left live BAR2 access unverified. The remaining test needs a RAM-root bench with a safe RP1-only reset, or the M5 fixture. |

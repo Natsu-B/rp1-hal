@@ -1,5 +1,8 @@
+#[allow(dead_code)]
 pub const DELAY: u32 = 1 << 31;
+#[allow(dead_code)]
 pub const COUNT: u32 = u32::MAX - 1;
+#[allow(dead_code)]
 pub const PANIC: u32 = u32::MAX;
 #[allow(dead_code)]
 pub const STOP: u32 = u32::MAX - 2;
@@ -43,3 +46,6 @@ pub const WAIT_NONCE: u32 = 0x5fc1_b103;
 
 #[allow(dead_code)]
 pub const RESTART_COMMAND: u32 = u32::MAX - 18;
+
+#[allow(dead_code)]
+pub const GPIO_IRQ_COUNT: u32 = u32::MAX - 19;

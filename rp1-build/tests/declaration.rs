@@ -4,10 +4,10 @@ use rp1_build::{
 };
 
 fn parse(body: &str) -> Declaration {
-    toml::from_str(&format!("schema = 2\n{body}")).unwrap()
+    toml::from_str(body).unwrap()
 }
 fn error(body: &str, expected: &[&str]) {
-    let result = toml::from_str::<Declaration>(&format!("schema = 2\n{body}"))
+    let result = toml::from_str::<Declaration>(body)
         .map_err(|e| e.to_string())
         .and_then(|d| d.validate().map_err(|e| e.to_string()));
     let message = result.unwrap_err();
@@ -17,24 +17,17 @@ fn error(body: &str, expected: &[&str]) {
 }
 
 #[test]
-fn schema_selection_is_explicit_for_legacy() {
-    for (body, version) in [
-        ("", 3),
-        ("schema = 3", 3),
-        ("schema = 2", 2),
-        ("link_wake = 'legacy'", 2),
-        ("schema = 2\nlink_wake = 'legacy'", 2),
-    ] {
-        assert_eq!(toml::from_str::<Declaration>(body).unwrap().schema, version);
+fn only_current_schema_is_accepted() {
+    for body in ["", "schema = 3", "schema = 3\nlink_wake = 'legacy'"] {
+        assert_eq!(toml::from_str::<Declaration>(body).unwrap().schema, 3);
     }
-    for body in [
-        "schema = 1",
-        "schema = 3\nlink_wake = 'legacy'",
-        "schema = 2\nlink_wake = 'irq'",
-    ] {
-        let message = toml::from_str::<Declaration>(body).unwrap_err().to_string();
-        assert!(message.contains("E0"), "{body:?}: {message}");
-    }
+    error("schema = 2", &["E0", "schema 2 was removed", "omit schema"]);
+    error("schema = 1", &["E0", "schema = 3"]);
+    error(
+        "schema = 2\nlink_wake = 'experimental'",
+        &["schema 2 was removed"],
+    );
+    error("link_wake = 'experimental'", &["link_wake must be", "irq"]);
 }
 
 #[test]
@@ -124,13 +117,12 @@ fn explicit_linux_keep_is_not_attributed_to_the_board() {
         "[linux]\nkeep={i2c1={sda=2,scl=3}}\n[proc0]\ni2c1={sda=2,scl=3}",
         &["E3", "I2C1", "Linux by linux.keep", "proc0"],
     );
-    let message = toml::from_str::<Declaration>(
-        "schema = 2\n[linux]\nkeep={uart1={tx=0,rx=1}}\n[proc0]\ngpio=[0]",
-    )
-    .unwrap()
-    .validate()
-    .unwrap_err()
-    .to_string();
+    let message =
+        toml::from_str::<Declaration>("[linux]\nkeep={uart1={tx=0,rx=1}}\n[proc0]\ngpio=[0]")
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
     assert!(
         message.contains("E1: GPIO 0 is claimed by both linux.keep.uart1.tx"),
         "{message}"
@@ -367,7 +359,7 @@ fn public_model_edits_cannot_bypass_instance_validation() {
     assert!(d.validate().is_err());
 }
 #[test]
-fn schema2_typed_instances_and_roundtrip() {
+fn typed_instances_roundtrip() {
     let d = parse(
         "log={sink='uart0',baudrate=115200}\n[proc0]\ngpio=[22]\ntimer=['ALARM0']\ni2c1={sda=2,scl=3}\n[proc1]\ngpio=[8,27]\ngpio_irq=[27]\ntimer=['ALARM1']\nadc={}\nspi0={sck=11,mosi=10,miso=9}\nuart2={tx=4,rx=5}",
     );
