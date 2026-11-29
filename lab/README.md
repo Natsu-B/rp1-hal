@@ -681,6 +681,15 @@ boot. `systemctl reboot` resets the whole board (new bootloader banner, rp1boot 
 firmware). `systemctl poweroff` powers down (no UART output, Ethernet link down); the power
 button sequence brings it back.
 
+### V7 dual-core gate
+
+STATIC: Build `dual-core` with no Cargo features and boot the standard NFS root.
+Stage `ping/v7-dual-core.sh`, `linux-ping` and `linux-status` from the same checkout
+in one guest directory. Run the gate with no arguments for the default v3 wire.
+It checks 1,000 RPCs, a channel nonce echo and both cores' status over 2.2 s.
+For the separate legacy row, build `dual-core` with `--features legacy` and
+run the gate with `--legacy`.
+
 ### Linux status client
 
 Build the client from the same checkout and commit as the firmware.

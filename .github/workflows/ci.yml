@@ -68,7 +68,8 @@ jobs:
           - { package: dual-core, name: gpio-link-p3, features: --features gpio-link-test, gpio_priority: '3' }
           - { package: dual-core, name: gpio-link-p4, features: --features gpio-link-test, gpio_priority: '4' }
           - { package: dual-core, name: custom-doorbell-link, features: --features custom-link-test }
-          - { package: dual-core, name: legacy, features: --features legacy,ping-test }
+          - { package: dual-core, name: legacy, features: --features legacy }
+          - { package: dual-core, name: legacy-ping-test, features: --features legacy,ping-test }
           - { package: dual-core, name: ping-poll, features: --features ping-poll }
           - { package: peripherals }
           - { package: edge-observer }
