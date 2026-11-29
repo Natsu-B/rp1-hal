@@ -60,7 +60,7 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   the proof is pending, it returns the handle for retry. Inspect the outcome before
   using the destination. A cancelled transfer can write a prefix or the whole block.
 - `copy_polling(&mut src, &mut dst, duration)` and `Transfer::wait_polling(end)` explicitly
-  poll in thread mode while IRQ40 delivery awaits verification. `wait_polling` uses
+  poll in thread mode. `wait_polling` uses
   an absolute `Deadline`. Completion already visible at that deadline wins.
 - If a transfer is forgotten or dropped without a stop proof, both leases yield empty
   slices and reject new ranges and DMA admission. Dropping those leases preserves the
@@ -90,38 +90,42 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
 - Ring producer: `rp1_link::ring_dma::RingDma`, feature `rp1-link/unstable-ring-dma`
   (below, "DMA ring producer").
 
-### IRQ40 completion (STATIC, HW unverified)
+### IRQ40 completion
 
-The counted D-IRQ fixture uses a separate image for each DMA-owning core.
-The normal declaration currently issues no IRQ40 capability. Polling remains
-explicit in applications.
+**HW · 2026-11-29, one cold boot per core.** The previous D-IRQ campaign
+missed long PIO TX completions because the HAL armed the channel after setting
+CHEN. Direct writes on both cores confirmed that CH_INTSIGNAL_ENA and
+CH_INTSTATUS_ENA hold their previous values with CHEN set. The writes set
+neither SLVIF_WRONCHEN_ERR (bit 19) nor another channel or common error in
+the probe. CH_INTSIGNAL_ENA reads reserved bits as `0x07c08004`. Pre-enable
+arming delivered IRQ40 for 257-word PIO TX and SRAM copies on both cores.
+Channel W1C deasserted the completion line. A PIO TX deliberately left
+uncleared on the first ISR entry re-pended once and stopped after W1C.
 
-**HW · 2026-11-29.** D-IRQ failed on both cores. The long PIO TX trials
-completed with no IRQ40 delivery after an arm while the channel was
-active. On proc0, the terminal signal bits read back when written with
-CHEN clear and stayed clear when written with CHEN set. The lab's
-post-start arm requires a disabled channel to program these bits.
+**STATIC.** The IRQ40 fixture configures terminal and error signals before
+CHEN and leaves those enables in place for the block. The ISR saves the
+channel's terminal bits and clears them with W1C so the level drops. It
+leaves other channels and common INT_EN alone. Status retained by the ISR
+feeds the same stop proof as status read from the device. Retirement requires
+CHEN clear, a terminal condition, and W1C with readback. Unconfirmed stops
+and forced aborts retain their quarantine. The PIO request ACK has its own
+notification and proof.
 
-The fixture binds a core-local `dma::Irq<CORE>`. `Transfer::wait` and
-`PioTransfer::wait` take this capability, the core's `WaitTimer` and an
-absolute deadline. They sleep with WFE. A final deadline observation can
-accept a terminal status that raced the alarm. On timeout the waiter masks
-its subscription and the transfer retains its claims. The caller can wait
-again, cancel, or explicitly poll. The polling waits retain their existing
-timeout cleanup behavior.
+`Transfer::wait` and `PioTransfer::wait` use the declaring core's IRQ capability,
+its `WaitTimer`, and an absolute deadline. The wait uses WFE if the notification
+is pending and has a final probe for a completion that raced the alarm. A
+timeout removes the software subscription and retains the claims so the
+caller can wait again or cancel. A completion latched before subscription
+is immediately ready.
 
-`terminal_notification(&irq).await` registers one waker for the channel.
-Poll the future in unmasked thread mode with a waker that can run in an ISR
-at device priority. An executor can race this future against its own
-deadline. Dropping the future disarms the signal. The caller uses
-`try_complete`, `try_reclaim` or the bounded `wait` to check the outcome
-and retire the transfer. A PIO transfer can still need the internal
-request ACK after the payload notification.
+`terminal_notification(&irq).await` registers a waker for this block. Poll
+in unmasked thread mode using an IRQ-safe waker. Dropping the future removes
+its subscription. Use `try_complete`, `try_reclaim`, or `wait` to determine
+the outcome and finish retirement.
 
-IRQ40 masks each asserted, subscribed channel and retains its notification
-before sending an event and invoking its waker. The transfer still checks
-CHEN and terminal status, acknowledges W1C after masking, and checks the
-readback. Unconfirmed stops retain their existing quarantine.
+**HW gate pending.** Normal declarations use the explicit `wait_polling`
+option. A core needs a counted D-IRQ pass before its declaration can issue
+an IRQ40 capability.
 
 ### v0.2 migration (STATIC · 2026-11-27)
 
@@ -345,12 +349,11 @@ later destination changes. The stop logic required EN clear plus `CH_DISABLED` o
 whole payload. Terminal-bit identity and full decision/Drop timing are instrumented
 in the refreshed candidate.
 
-**STATIC · 2026-11-27.** `try_cancel` masks the channel signal, writes only the channel's
-enable write-enable bit to request disable and checks for a terminal state. `cancel_until`
+**STATIC.** `try_cancel` writes only the channel's enable write-enable bit to request
+disable and checks for a terminal state. `cancel_until`
 issues that request before checking thread context or deadline. In thread mode the
-recheck deadline is the earlier of the caller's deadline and 999 µs from entry. With
-IRQ40 masked, a stop missed by the initial checks can be reported by the timer alarm
-nearly 1 ms after entry. Drop performs a fixed number of MMIO accesses.
+recheck deadline is the earlier of the caller's deadline and 999 µs from entry.
+The timer alarm bounds the recheck when the initial checks miss the stop. Drop performs a fixed number of MMIO accesses.
 
 The `Transfer` handle itself carries the quarantined claims while it can retry. If
 the handle is dropped without proof or forgotten, the claims remain reserved for

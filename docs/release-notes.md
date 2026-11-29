@@ -2,11 +2,11 @@
 
 STATIC
 
-- **STATIC.** Added lab-only DMA IRQ40 delivery, deadline-bounded WFE waits and
-  per-channel terminal wakers for SRAM and PIO transfers. Both cores remain HW
-  unverified for D-IRQ. **HW · 2026-11-29.** Long PIO TX missed IRQ40
-  after arming an active channel. Applications use explicit polling or
-  completion probes.
+- **STATIC.** The DMA IRQ40 fixture arms channel signaling before CHEN and
+  retains completion for deadline-bounded WFE waits and async wakers.
+  **HW · 2026-11-29.** On both cores, pre-arming delivered long SRAM and
+  PIO TX completions and channel W1C deasserted the IRQ line. Counted D-IRQ
+  acceptance is required for application declarations.
 
 - Owned bank-0 GPIO pins expose `pad_config` and `set_pad_config` for pull, drive strength,
   slew rate and Schmitt trigger settings. Use `into_input_with_pad` or `into_output_with_pad`
