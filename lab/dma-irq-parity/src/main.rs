@@ -53,8 +53,12 @@ type PingWord = u32;
 type Checked<T> = Result<T, &'static str>;
 type Dma<const N: u8> = Channel<N, PioRequests>;
 const OWNER: u8 = if cfg!(feature = "proc0") { 0 } else { 1 };
-const NORMAL: u32 = 1_000;
-const RECOVERY: u32 = 100;
+const NORMAL: u32 = if cfg!(feature = "diagnostic") {
+    16
+} else {
+    1_000
+};
+const RECOVERY: u32 = if cfg!(feature = "diagnostic") { 5 } else { 100 };
 const WINDOW: u32 = 1_000;
 const CAPACITY: usize = 1040;
 const CANARY: u8 = 0xa5;
@@ -141,6 +145,7 @@ macro_rules! campaign {
             pcie: $pcie,
             run: 0,
             sequence: 0,
+            failed_wait: None,
         };
         let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
         log!(
@@ -185,6 +190,14 @@ macro_rules! campaign {
                 let (sm0, sm1) = rig.pair(sm0, sm1, &rx, &mut dma.ch0, &mut dma.ch7)?;
                 Ok::<_, &'static str>((sm0, sm1, sm2, sm3))
             })();
+            if let Some([channel, payload, status, chen, fifo, debug, pc, control]) =
+                rig.failed_wait.take()
+            {
+                log!(
+                    "D_IRQ_WAIT ch={channel} payload={payload:08x} status={status:08x} chen={chen:08x} fifo={fifo:08x} debug={debug:08x} pc={pc:08x} ctrl={control:08x}\n"
+                )
+                .unwrap();
+            }
             log!(
                 "D_IRQ_END core={} run={run} rows={} start={start} end={} pass={} error={}\n",
                 OWNER,
@@ -278,6 +291,7 @@ struct Rig<'a> {
     pcie: Option<&'a Pcie>,
     run: u32,
     sequence: u32,
+    failed_wait: Option<[u32; 8]>,
 }
 
 struct Trial<'a> {
@@ -346,7 +360,13 @@ impl Trial<'_> {
     }
 
     #[inline(never)]
-    fn pio(&mut self, mut t: PioTransfer<'_>, channel: u8) -> Checked<()> {
+    fn pio(
+        &mut self,
+        mut t: PioTransfer<'_>,
+        channel: u8,
+        sm: u8,
+        failed_wait: &mut Option<[u32; 8]>,
+    ) -> Checked<()> {
         if self.mode == Mode::Async {
             check(
                 async_wait(
@@ -361,7 +381,19 @@ impl Trial<'_> {
             // The payload registration is masked. Progress the separate PIO request ACK.
             let _ = t.try_complete();
         }
-        check(t.wait(self.irq, self.wait, self.end).is_ok(), "PIO WFE")?;
+        if let Err(error) = t.wait(self.irq, self.wait, self.end) {
+            *failed_wait = Some([
+                u32::from(channel),
+                t.terminal_status(),
+                status(channel),
+                read(BASE + common::CHEN),
+                read(FLEVEL),
+                read(FDEBUG),
+                read(CTRL + 0xd8 + 0x20 * usize::from(sm)),
+                read(CTRL),
+            ]);
+            return Err(dma_error(error));
+        }
         check(
             t.try_reclaim().is_ok_and(|result| result.is_ok()),
             "PIO retire",
@@ -741,7 +773,7 @@ impl Rig<'_> {
                     end: deadline(),
                     mode,
                 }
-                .pio(transfer, channel)?;
+                .pio(transfer, channel, sm, &mut self.failed_wait)?;
                 if tx {
                     let mut marker = None;
                     check(
@@ -899,7 +931,7 @@ impl Rig<'_> {
                         end: deadline(),
                         mode,
                     }
-                    .pio(t, 0)?;
+                    .pio(t, 0, 0, &mut self.failed_wait)?;
                     counts.record(watch.collect()?, 1, mode == Mode::Async, true);
                     check(retired(0) && dst.as_slice() == [1, 0, 0, 0], "re-arm proof")
                 })?;
@@ -952,7 +984,7 @@ impl Rig<'_> {
                     end: deadline(),
                     mode: Mode::Async,
                 }
-                .pio(t, 0)?;
+                .pio(t, 0, 0, &mut self.failed_wait)?;
                 cancels.record(watch.collect()?, 1, true, true);
                 check(
                     retired(0) && dst.as_slice() == [1, 0, 0, 0],

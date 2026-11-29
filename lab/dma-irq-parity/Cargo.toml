@@ -20,6 +20,7 @@ rp1-build = { path = "../../rp1-build", features = ["internal-dma-irq-fixture"] 
 
 [features]
 proc0 = []
+diagnostic = []
 
 [package.metadata.rp1]
 schema = 2
