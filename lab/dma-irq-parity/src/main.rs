@@ -17,7 +17,10 @@ use rp1_hal::{
     dma::{
         BusAddr, Channel, Error, Irq, Lease, PioFifo, PioRequests, PioTransfer, PioTx, Transfer,
     },
-    pac::dw_axi_dmac::{BASE, ch, common, int},
+    pac::dw_axi_dmac::{
+        BASE, ch, common,
+        int::{self, TERMINAL},
+    },
     pio::{InstalledProgram, PIOBuilder, PIOExt, Rx, UninitStateMachine},
     platform::Pcie,
     timer::{Deadline, Duration, Timer, WaitTimer},
@@ -58,7 +61,7 @@ rp1_rt::bind!();
 
 type PingWord = u32;
 type Checked<T> = Result<T, &'static str>;
-type Dma<const N: u8> = Channel<N, PioRequests>;
+type Dma<const N: u8> = Channel<N, PioRequests, OWNER>;
 const OWNER: u8 = if cfg!(feature = "proc0") { 0 } else { 1 };
 const NORMAL: u32 = if cfg!(feature = "diagnostic") {
     16
@@ -73,7 +76,6 @@ const CTRL: usize = 0xf000_0000;
 const FDEBUG: usize = CTRL + 8;
 const FLEVEL: usize = CTRL + 12;
 const DENIED_BUS_ADDRESS: BusAddr = BusAddr(0xc0_6000_0000);
-const TERMINAL: u32 = int::DMA_TFR_DONE | int::ALL_ERR | int::CH_DISABLED | int::CH_ABORTED;
 
 #[unsafe(link_section = ".shared")]
 static mut FAULT_DESTINATION: [u32; 4] = [0; 4];
@@ -152,7 +154,6 @@ macro_rules! campaign {
             pcie: $pcie,
             run: 0,
             sequence: 0,
-            failed_wait: None,
         };
         let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
         log!(
@@ -182,6 +183,14 @@ macro_rules! campaign {
                     .ok()
                     .unwrap();
                 register_diagnostic::run(&mut rig.pool);
+                let result = rig.late_and_fault(&mut dma.ch0, &mut dma.ch7);
+                log!(
+                    "D_IRQ_HAL_DIAGNOSTIC core={OWNER} pass={} error={}\n",
+                    u8::from(result.is_ok()),
+                    result.err().unwrap_or("none")
+                )
+                .unwrap();
+                park();
             }
             rig.run = run;
             rig.sequence = 0;
@@ -197,9 +206,7 @@ macro_rules! campaign {
                     &mut dma.ch6,
                     &mut dma.ch7,
                 ];
-                {
-                    rig.copies(channels)?;
-                }
+                rig.copies(channels)?;
                 let (sm0, sm1, sm2, sm3) = tokens;
                 let sm0 = rig.sm(sm0, &tx, &rx, &mut dma.ch0, &mut dma.ch7)?;
                 let sm1 = rig.sm(sm1, &tx, &rx, &mut dma.ch0, &mut dma.ch7)?;
@@ -255,7 +262,7 @@ trait CopyTrial {
         &'t mut self,
         src: &'t mut Lease<'_>,
         dst: &'t mut Lease<'_>,
-    ) -> Result<Transfer<'t>, Error>;
+    ) -> Result<Transfer<'t, OWNER>, Error>;
 }
 
 impl<const N: u8> CopyTrial for Dma<N> {
@@ -263,13 +270,13 @@ impl<const N: u8> CopyTrial for Dma<N> {
         &'t mut self,
         src: &'t mut Lease<'_>,
         dst: &'t mut Lease<'_>,
-    ) -> Result<Transfer<'t>, Error> {
+    ) -> Result<Transfer<'t, OWNER>, Error> {
         self.try_start(src, dst)
     }
 }
 
 trait PioTrial {
-    fn start<'t>(&'t mut self, lease: &'t mut Lease<'_>) -> Result<PioTransfer<'t>, Error>;
+    fn start<'t>(&'t mut self, lease: &'t mut Lease<'_>) -> Result<PioTransfer<'t, OWNER>, Error>;
 }
 
 struct TxTrial<'c, 'program, 'pio, const N: u8, const SM: u8, I> {
@@ -278,7 +285,7 @@ struct TxTrial<'c, 'program, 'pio, const N: u8, const SM: u8, I> {
 }
 
 impl<const N: u8, const SM: u8, I> PioTrial for TxTrial<'_, '_, '_, N, SM, I> {
-    fn start<'t>(&'t mut self, lease: &'t mut Lease<'_>) -> Result<PioTransfer<'t>, Error> {
+    fn start<'t>(&'t mut self, lease: &'t mut Lease<'_>) -> Result<PioTransfer<'t, OWNER>, Error> {
         self.channel.try_start_to_pio(lease, self.tx)
     }
 }
@@ -289,7 +296,7 @@ struct RxTrial<'c, const N: u8, const SM: u8, I> {
 }
 
 impl<const N: u8, const SM: u8, I> PioTrial for RxTrial<'_, N, SM, I> {
-    fn start<'t>(&'t mut self, lease: &'t mut Lease<'_>) -> Result<PioTransfer<'t>, Error> {
+    fn start<'t>(&'t mut self, lease: &'t mut Lease<'_>) -> Result<PioTransfer<'t, OWNER>, Error> {
         self.channel.try_start_from_pio(self.rx, lease)
     }
 }
@@ -301,7 +308,6 @@ struct Rig<'a> {
     pcie: Option<&'a Pcie>,
     run: u32,
     sequence: u32,
-    failed_wait: Option<[u32; 8]>,
 }
 
 struct Trial<'a> {
@@ -349,7 +355,7 @@ fn poll_terminal(
 
 impl Trial<'_> {
     #[inline(never)]
-    fn sram(&mut self, mut t: Transfer<'_>, channel: u8) -> Checked<()> {
+    fn sram(&mut self, mut t: Transfer<'_, OWNER>, channel: u8) -> Checked<()> {
         match self.mode {
             Mode::Blocking => check(t.wait(self.irq, self.wait, self.end).is_ok(), "copy WFE")?,
             Mode::Async => check(
@@ -370,13 +376,7 @@ impl Trial<'_> {
     }
 
     #[inline(never)]
-    fn pio(
-        &mut self,
-        mut t: PioTransfer<'_>,
-        channel: u8,
-        sm: u8,
-        failed_wait: &mut Option<[u32; 8]>,
-    ) -> Checked<()> {
+    fn pio(&mut self, mut t: PioTransfer<'_, OWNER>, channel: u8) -> Checked<()> {
         if self.mode == Mode::Async {
             check(
                 async_wait(
@@ -388,22 +388,10 @@ impl Trial<'_> {
                 .is_ok(),
                 "PIO waker",
             )?;
-            // The payload registration is masked. Progress the separate PIO request ACK.
+            // Advance the request ACK after observing payload readiness.
             let _ = t.try_complete();
         }
-        if let Err(error) = t.wait(self.irq, self.wait, self.end) {
-            *failed_wait = Some([
-                u32::from(channel),
-                t.terminal_status(),
-                status(channel),
-                read(BASE + common::CHEN),
-                read(FLEVEL),
-                read(FDEBUG),
-                read(CTRL + 0xd8 + 0x20 * usize::from(sm)),
-                read(CTRL),
-            ]);
-            return Err(dma_error(error));
-        }
+        dma(t.wait(self.irq, self.wait, self.end))?;
         check(
             t.try_reclaim().is_ok_and(|result| result.is_ok()),
             "PIO retire",
@@ -476,12 +464,6 @@ fn retired(n: u8) -> bool {
     if observed == 0 && signal & TERMINAL == 0 && enabled & (1 << n) == 0 {
         return true;
     }
-    let cfg = read(BASE + common::CFG);
-    let pending = read(BASE + common::INTSTATUS);
-    let _ = log!(
-        "D_IRQ_RETIRE ch={n} status={observed:08x} signal={signal:08x} chen={enabled:08x} cfg={cfg:08x} pending={pending:08x} at={}\n",
-        tick()
-    );
     false
 }
 
@@ -633,11 +615,77 @@ impl Rig<'_> {
             .fold(2_166_136_261u32, |hash, value| {
                 (hash ^ value).wrapping_mul(16_777_619)
             });
+        log!("D_IRQ_ROW {label} {mode}").unwrap();
+        for field in fields {
+            log!(" {field}").unwrap();
+        }
+        log!(" {hash}\n").unwrap();
+        Ok(())
+    }
+
+    #[cfg(feature = "register-diagnostic")]
+    fn late_and_fault(&mut self, normal: &mut Dma<0>, fault: &mut Dma<7>) -> Checked<()> {
+        let [mut src, mut dst] = dma(self.pool.leases(1028))?;
+        src.as_mut_slice().fill(0x4c);
+        let observation = observe::begin(1, 0, 0)?;
+        let mut late = dma(normal.try_start(&mut src, &mut dst))?;
+        check(
+            until(200, || observe::notices(0) == 1),
+            "late copy delivery",
+        )?;
+        let _ = until(1_000, || false);
+        let entries = observe::entries();
+        let capture = observation.collect()?;
+        check(entries == 1 && capture.notices[0] == 1, "late copy repend")?;
+        let start = tick();
+        dma(late.wait(&self.irq, &mut self.wait, deadline()))?;
+        let waited = tick().wrapping_sub(start);
+        check(
+            late.try_reclaim().is_ok_and(|r| r.is_ok()),
+            "late copy retire",
+        )?;
+        check(same(&dst, 0x4c), "late copy data")?;
+        log!("D_IRQ_LATCHED core={OWNER} entries={entries} wait_us={waited}\n").unwrap();
+
+        let observation = observe::begin(0x81, 0, 0)?;
+        let fault_dst = dma(BusAddr::from_proc((&raw mut FAULT_DESTINATION) as usize))?;
+        let mut raw = dma(unsafe { fault.start_raw(DENIED_BUS_ADDRESS, fault_dst, 16) })?;
+        check(
+            until(200, || observe::notices(7) == 1),
+            "concurrent fault delivery",
+        )?;
+        let fault_live = read(BASE + common::CHEN) & 0x80;
+        let fault_entry = observe::fault_chen() & 0x80;
+        let mut good = dma(normal.try_start(&mut src, &mut dst))?;
+        dma(good.wait(&self.irq, &mut self.wait, deadline()))?;
+        check(
+            good.try_reclaim().is_ok_and(|r| r.is_ok()),
+            "concurrent copy retire",
+        )?;
+        let mut result = None;
+        check(
+            until(500, || {
+                result = raw.try_complete();
+                result.is_some()
+            }),
+            "concurrent fault retire",
+        )?;
+        check(
+            matches!(result, Some(Err(Error::Bus(bits))) if bits & int::SRC_DEC_ERR != 0),
+            "concurrent fault status",
+        )?;
+        drop(raw);
+        let capture = observation.collect()?;
+        check(
+            capture.notices[0] == 1 && capture.notices[7] == 1,
+            "concurrent delivery counts",
+        )?;
         log!(
-            "D_IRQ_ROW core={OWNER} run={} seq={} kind={label} ch={channel} sm={sm} words={words} mode={mode} n={} pending={} opposite={} notify={} wake={} ack={} paired={} bad={} max={} lo={lo} hi={hi} isr={isr} tmin={} tmax={} elapsed={elapsed} hash={hash}\n",
-            self.run, self.sequence, c.executed, c.pending, c.opposite, c.notifications, c.wakes,
-            c.internal_ack, c.paired, c.bad, c.max_us, c.min_timeout, c.max_timeout
-        ).unwrap();
+            "D_IRQ_FAULT_PAIR core={OWNER} active_at_entry={} active_before_retire={} fault=1 other=1\n",
+            u8::from(fault_entry != 0),
+            u8::from(fault_live != 0)
+        )
+        .unwrap();
         Ok(())
     }
 
@@ -658,8 +706,11 @@ impl Rig<'_> {
                         set_len(&mut dst, len)?;
                         src.as_mut_slice().fill(byte);
                         scope(self.pcie, &mut || {
-                            let capture = observe::begin(1 << n, 0, 0)?;
-                            let t = dma(channel.start(&mut src, &mut dst))?;
+                            let capture = observe::begin(1 << n, 0, 10)?;
+                            capture.hold_irq();
+                            let transfer = channel.start(&mut src, &mut dst);
+                            capture.release_irq();
+                            let t = dma(transfer)?;
                             Trial {
                                 irq: &self.irq,
                                 wait: &mut self.wait,
@@ -787,15 +838,23 @@ impl Rig<'_> {
                     reconfigure_fifo(sm);
                 }
                 let watch = observe::begin(1 << channel, 1 << sm, 10)?;
-                let transfer = dma(bench.start(&mut lease))?;
-                watch.stimulate();
+                if tx && len == 1 {
+                    watch.hold_irq();
+                }
+                let transfer = bench.start(&mut lease);
+                if tx && len == 1 {
+                    watch.release_irq();
+                } else {
+                    watch.stimulate();
+                }
+                let transfer = dma(transfer)?;
                 Trial {
                     irq: &self.irq,
                     wait: &mut self.wait,
                     end: deadline(),
                     mode,
                 }
-                .pio(transfer, channel, sm, &mut self.failed_wait)?;
+                .pio(transfer, channel)?;
                 if tx {
                     let mut marker = None;
                     check(
@@ -944,7 +1003,7 @@ impl Rig<'_> {
                             && idle.pending == 0
                             && idle.other == 0
                             && observe::wakes(0) == 0
-                            && terminal_signal(0) == 0,
+                            && terminal_signal(0) == TERMINAL,
                         "timeout or stale notification",
                     )?;
                     let watch = observe::begin(1, 1, 10)?;
@@ -955,7 +1014,7 @@ impl Rig<'_> {
                         end: deadline(),
                         mode,
                     }
-                    .pio(t, 0, 0, &mut self.failed_wait)?;
+                    .pio(t, 0)?;
                     counts.record(watch.collect()?, 1, mode == Mode::Async, true);
                     check(retired(0) && dst.as_slice() == [1, 0, 0, 0], "re-arm proof")
                 })?;
@@ -975,17 +1034,6 @@ impl Rig<'_> {
                 let watch = observe::begin(1, 0, 0)?;
                 dst.as_mut_slice().fill(CANARY);
                 let mut t = dma(rx_channel.try_start_from_pio(rx, &mut dst))?;
-                {
-                    let mut future = pin!(t.terminal_notification(&self.irq));
-                    let waker = observe::waker(0);
-                    check(
-                        future
-                            .as_mut()
-                            .poll(&mut Context::from_waker(&waker))
-                            .is_pending(),
-                        "cancel arm",
-                    )?;
-                }
                 check(until(WINDOW - 1, || t.try_cancel().is_ok()), "cancel stop")?;
                 check(
                     t.try_reclaim().is_ok_and(|r| r == Err(Error::Cancelled)),
@@ -993,7 +1041,9 @@ impl Rig<'_> {
                 )?;
                 let capture = watch.collect()?;
                 check(
-                    capture.notices == [0; 8]
+                    capture.notices[0] == 1
+                        && capture.notices[1..] == [0; 7]
+                        && observe::wakes(0) == 0
                         && capture.pending == 0
                         && capture.other == 0
                         && retired(0)
@@ -1009,7 +1059,7 @@ impl Rig<'_> {
                     end: deadline(),
                     mode: Mode::Async,
                 }
-                .pio(t, 0, 0, &mut self.failed_wait)?;
+                .pio(t, 0)?;
                 cancels.record(watch.collect()?, 1, true, true);
                 check(
                     retired(0) && dst.as_slice() == [1, 0, 0, 0],
@@ -1017,10 +1067,12 @@ impl Rig<'_> {
                 )
             })?;
             scope(self.pcie, &mut || {
-                let watch = observe::begin(1 << 7, 0, 0)?;
+                let watch = observe::begin(1 << 7, 0, 10)?;
+                watch.hold_irq();
                 // This is the same unmapped read stimulus as dma-parity.
-                let mut t =
-                    dma(unsafe { fault_channel.start_raw(DENIED_BUS_ADDRESS, fault_dst, 16) })?;
+                let fault = unsafe { fault_channel.start_raw(DENIED_BUS_ADDRESS, fault_dst, 16) };
+                watch.release_irq();
+                let mut t = dma(fault)?;
                 dma(async_wait(
                     &mut self.wait,
                     deadline(),
@@ -1046,9 +1098,12 @@ impl Rig<'_> {
             })?;
             let mut src = dma(self.pool.lease(1, 4))?;
             scope(self.pcie, &mut || {
-                let watch = observe::begin(1 << 7, 0, 0)?;
+                let watch = observe::begin(1 << 7, 0, 10)?;
                 src.as_mut_slice().fill(0x53);
-                let t = dma(fault_channel.try_start(&mut src, &mut dst))?;
+                watch.hold_irq();
+                let transfer = fault_channel.try_start(&mut src, &mut dst);
+                watch.release_irq();
+                let t = dma(transfer)?;
                 Trial {
                     irq: &self.irq,
                     wait: &mut self.wait,

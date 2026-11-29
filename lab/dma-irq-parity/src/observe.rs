@@ -49,6 +49,10 @@ static NOTICES: [AtomicU32; 8] = values();
 static ACKS: [AtomicU32; 8] = values();
 static WAKES: [AtomicU32; 8] = values();
 static PAIRED: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "register-diagnostic")]
+static ENTRIES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "register-diagnostic")]
+static FAULT_CHEN: AtomicU32 = AtomicU32::new(0);
 pub(super) fn tick() -> u32 {
     rp1_hal::timer::Timer::new().now_32().ticks()
 }
@@ -68,18 +72,17 @@ pub(super) fn write(addr: usize, value: u32) {
 
 pub(super) fn observe_irq(dispatch: impl FnOnce() -> u16) {
     #[cfg(feature = "register-diagnostic")]
-    {
-        let _ = dispatch;
+    if super::register_diagnostic::is_raw() {
         return super::register_diagnostic::interrupt();
     }
-    #[cfg(not(feature = "register-diagnostic"))]
-    observe_delivery(dispatch);
-}
-
-#[cfg(not(feature = "register-diagnostic"))]
-fn observe_delivery(dispatch: impl FnOnce() -> u16) {
     let arrival = tick();
+    #[cfg(feature = "register-diagnostic")]
+    ENTRIES.store(ENTRIES.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     let expected = read(BASE + common::INTSTATUS) & EXCHANGE.command.load(Ordering::Acquire) & 0xff;
+    #[cfg(feature = "register-diagnostic")]
+    if expected & 0x80 != 0 && status(7) & rp1_hal::pac::dw_axi_dmac::int::SRC_DEC_ERR != 0 {
+        FAULT_CHEN.store(read(BASE + common::CHEN), Ordering::Relaxed);
+    }
     // Give the peer time to read terminal status before the dispatcher changes it.
     let _ = until(5, || {
         (0..8).all(|n| expected & (1 << n) == 0 || EXCHANGE.after[n].load(Ordering::Relaxed) != 0)
@@ -103,6 +106,21 @@ fn observe_delivery(dispatch: impl FnOnce() -> u16) {
         }
         NOTICES[n].store(count + 1, Ordering::Release);
     }
+}
+
+#[cfg(feature = "register-diagnostic")]
+pub(super) fn notices(n: u8) -> u32 {
+    NOTICES[usize::from(n)].load(Ordering::Acquire)
+}
+
+#[cfg(feature = "register-diagnostic")]
+pub(super) fn entries() -> u32 {
+    ENTRIES.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "register-diagnostic")]
+pub(super) fn fault_chen() -> u32 {
+    FAULT_CHEN.load(Ordering::Relaxed)
 }
 
 pub(super) fn wakes(n: u8) -> u32 {
@@ -190,7 +208,8 @@ fn capture(command: u32) {
             }
         }
         pending |= read(ISPR1) & IRQ40;
-        if !released && release != 0 && EXCHANGE.stimulus.load(Ordering::Acquire) != 0 {
+        let stimulus = EXCHANGE.stimulus.load(Ordering::Acquire);
+        if !released && stimulus != 0 && (release != 0 || stimulus == 2) {
             let handoff = *stimulus_at.get_or_insert_with(tick);
             if tick().wrapping_sub(handoff) >= delay {
                 if channels.count_ones() == 2 {
@@ -198,7 +217,12 @@ fn capture(command: u32) {
                     write(BASE + common::CFG, common::CFG_DMAC_EN);
                     grouped = true;
                 }
-                write(CTRL, release | (release << 8));
+                if release != 0 {
+                    write(CTRL, release | (release << 8));
+                }
+                if stimulus == 2 {
+                    write(BASE + common::CFG, common::CFG_DMAC_EN | common::CFG_INT_EN);
+                }
                 released = true;
             }
         }
@@ -207,7 +231,7 @@ fn capture(command: u32) {
             grouped = false;
         }
     }
-    if grouped {
+    if grouped || (!released && EXCHANGE.stimulus.load(Ordering::Relaxed) == 2) {
         write(BASE + common::CFG, common::CFG_DMAC_EN | common::CFG_INT_EN);
     }
     if release != 0 {
@@ -228,6 +252,8 @@ pub(super) fn begin(channels: u8, release: u8, delay: u32) -> Checked<Observatio
         WAKES[n as usize].store(0, Ordering::Relaxed);
     }
     PAIRED.store(0, Ordering::Relaxed);
+    #[cfg(feature = "register-diagnostic")]
+    ENTRIES.store(0, Ordering::Relaxed);
     EXCHANGE.stimulus.store(0, Ordering::Relaxed);
     EXCHANGE.command.store(
         u32::from(channels) | (u32::from(release) << 8) | (delay << 12),
@@ -244,6 +270,15 @@ pub(super) fn begin(channels: u8, release: u8, delay: u32) -> Checked<Observatio
 pub(super) struct Observation;
 
 impl Observation {
+    pub(super) fn hold_irq(&self) {
+        // Short blocks can finish before the thread even obtains the transfer handle.
+        write(BASE + common::CFG, common::CFG_DMAC_EN);
+    }
+
+    pub(super) fn release_irq(&self) {
+        EXCHANGE.stimulus.store(2, Ordering::Release);
+    }
+
     pub(super) fn stimulate(&self) {
         // The owning core publishes DMA setup before the peer starts the SMs.
         EXCHANGE.stimulus.store(1, Ordering::Release);

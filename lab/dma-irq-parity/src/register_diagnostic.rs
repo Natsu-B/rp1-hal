@@ -1,6 +1,6 @@
 //! Direct register probes for the pre-enable and active-channel IRQ behaviour.
 
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use rp1_hal::{
     dma::{BusAddr, Pool},
     pac::{
@@ -10,23 +10,28 @@ use rp1_hal::{
 };
 
 use super::{
-    CAPACITY, CTRL, FLEVEL, OWNER, TERMINAL, observe::channel, park, read, read_marker, reset_sm,
-    status, tick, until, write, write_log,
+    CAPACITY, CTRL, FLEVEL, OWNER, TERMINAL, observe::channel, read, read_marker, reset_sm, status,
+    tick, until, write, write_log,
 };
 
 const NVIC_PENDING: usize = 0xe000_e204;
 const NVIC_CLEAR_PENDING: usize = 0xe000_e284;
 const NVIC_ENABLE: usize = 0xe000_e104;
 const IRQ40: u32 = 1 << 8;
-const RESERVED: u32 = 0x07c0_8004;
+const NVIC_DISABLE: usize = 0xe000_e184;
 const TX_DREQ: usize = CTRL + 0xe4;
 const DMAC_ON: u32 = common::CFG_DMAC_EN | common::CFG_INT_EN;
 
+static RAW: AtomicBool = AtomicBool::new(true);
 static ENTRIES: AtomicU32 = AtomicU32::new(0);
 static CLEAR_ON: AtomicU32 = AtomicU32::new(1);
 static ISR_STATUS: AtomicU32 = AtomicU32::new(0);
 static ISR_CHEN: AtomicU32 = AtomicU32::new(0);
 static ISR_AFTER: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn is_raw() -> bool {
+    RAW.load(Relaxed)
+}
 
 pub(super) fn interrupt() {
     let entry = ENTRIES.load(Relaxed) + 1;
@@ -137,32 +142,44 @@ fn active_writes(src: BusAddr, dst: BusAddr, seq: u8) -> bool {
         log!("D_IRQ_P1 core={OWNER} seq={seq} op={op} write={write:08x} before={before:08x} after={after:08x} status={status:08x} common={common:08x} chen={chen:08x} pending={pending:08x}\n").unwrap();
         pass &= chen & 1 == 1;
         if op < 2 {
-            pass &= before == after && after == (RESERVED | int::DMA_TFR_DONE);
+            pass &= before == after && after == (ch::INTSIGNAL_RESERVED | int::DMA_TFR_DONE);
         }
     }
-    // Keep the previous DMA_TFR status latched, start another held TX, and
-    // check whether W1C works with CHEN set.
-    write(BASE + common::CFG, common::CFG_DMAC_EN);
     release_tx();
     pass &= until(1000, || {
-        mmio(common::CHEN) & 1 == 0 && read_marker(0).is_some()
-    });
-    write(CTRL, 0);
-    reset_sm(0);
-    configure(src, dst, true, int::DMA_TFR_DONE);
-    enable(true);
-    let before = status(0);
-    write(c + ch::INTCLEAR, int::DMA_TFR_DONE);
-    let after = status(0);
-    let chen = mmio(common::CHEN);
-    log!("D_IRQ_P1_CLEAR core={OWNER} seq={seq} chen={chen:08x} before={before:08x} after={after:08x} common={:08x}\n", mmio(common::COMMON_INTSTATUS)).unwrap();
-    pass &= chen & 1 != 0 && before & int::DMA_TFR_DONE != 0 && after & int::DMA_TFR_DONE == 0;
-    release_tx();
-    pass &= until(1000, || {
-        mmio(common::CHEN) & 1 == 0 && read_marker(0).is_some()
+        mmio(common::CHEN) & 1 == 0 && read_marker(0) == Some(9)
     });
     clean();
     pass
+}
+
+fn active_clear(src: BusAddr, dst: BusAddr, seq: u8) -> bool {
+    let c = channel(0);
+    clean();
+    configure(src, dst, false, 0);
+    write(c + ch::CTL_L, read(c + ch::CTL_L) | ctl_l::SINC_NOINC);
+    write(c + ch::CFG_L, 57 << cfg2::SRC_PER_SHIFT);
+    write(c + ch::CFG_H, cfg2::TT_FC_PER_TO_MEM | cfg2::HS_SEL_DST);
+    enable(false);
+    let suspend_we = 1 << common::CHEN_SUSP_WE_SHIFT;
+    write(
+        BASE + common::CHEN,
+        suspend_we | (1 << common::CHEN_SUSP_SHIFT),
+    );
+    let suspended = until(1000, || status(0) & int::CH_SUSPENDED != 0);
+    let before = status(0);
+    let chen = mmio(common::CHEN);
+    write(c + ch::INTCLEAR, int::CH_SUSPENDED);
+    let after = status(0);
+    let common = mmio(common::COMMON_INTSTATUS);
+    write(
+        BASE + common::CHEN,
+        suspend_we | (1 << common::CHEN_WE_SHIFT),
+    );
+    let stopped = until(1000, || mmio(common::CHEN) & 1 == 0);
+    log!("D_IRQ_P1_CLEAR core={OWNER} seq={seq} chen={chen:08x} before={before:08x} after={after:08x} common={common:08x} stopped={}\n", u8::from(stopped)).unwrap();
+    clean();
+    suspended && stopped && chen & 1 != 0 && after & int::CH_SUSPENDED == 0
 }
 
 fn delivery(src: BusAddr, dst: BusAddr, tx: bool, clear_on: u32) -> bool {
@@ -209,7 +226,8 @@ fn delivery(src: BusAddr, dst: BusAddr, tx: bool, clear_on: u32) -> bool {
         && common & 1 == 0
 }
 
-pub(super) fn run(pool: &mut Pool<2>) -> ! {
+pub(super) fn run(pool: &mut Pool<2>) {
+    write(NVIC_DISABLE, IRQ40);
     let mut src = pool.lease(0, CAPACITY).unwrap();
     let dst = pool.lease(1, CAPACITY).unwrap();
     for word in src.as_mut_slice().chunks_exact_mut(4) {
@@ -219,9 +237,11 @@ pub(super) fn run(pool: &mut Pool<2>) -> ! {
     let source = BusAddr::from_proc(src.as_slice().as_ptr() as usize).unwrap();
     let destination = BusAddr::from_proc(dst.as_slice().as_ptr() as usize).unwrap();
     let fifo = BusAddr::from_proc(PIO::PTR.addr()).unwrap();
+    let rx = BusAddr::from_proc(PIO::PTR.addr() + 0x10).unwrap();
     let mut pass = true;
     for seq in 1..=10 {
         pass &= active_writes(source, fifo, seq);
+        pass &= active_clear(rx, destination, seq);
     }
     write(BASE + common::COMMON_INTSIGNAL_ENA, 0);
     pass &= delivery(source, fifo, true, 1);
@@ -233,5 +253,5 @@ pub(super) fn run(pool: &mut Pool<2>) -> ! {
         u8::from(pass)
     )
     .unwrap();
-    park()
+    RAW.store(false, Relaxed);
 }

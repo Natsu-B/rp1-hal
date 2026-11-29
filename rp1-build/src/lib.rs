@@ -146,7 +146,7 @@ pub fn __configure_delivery_fixture(types: &[(&str, metadata::TypeInfo)]) -> Res
     })
 }
 
-/// Generate the lab-only IRQ40 route for one declared DMA owner.
+/// Generate the lab-only IRQ40 route through the fixture crate’s observe_irq hook.
 #[cfg(feature = "internal-dma-irq-fixture")]
 #[doc(hidden)]
 pub fn __configure_dma_irq_fixture(
@@ -525,6 +525,7 @@ fn resources(
                     index,
                     channels.selected(),
                     c.instances.contains_key("pio"),
+                    dma_irq,
                 ),
                 metadata::Instance::Pio(pio) => pio_resource(
                     &mut s,
@@ -975,11 +976,13 @@ fn dma_resource(
     core: usize,
     channels: &[u8],
     pio: bool,
+    irq: bool,
 ) -> Result<(String, String, Vec<u8>)> {
     let ty = format!("Proc{core}Dma");
-    dma_channels(source, core, channels, &ty, false)?;
+    let irq_core = irq.then_some(core);
+    dma_channels(source, core, channels, &ty, false, irq_core)?;
     if pio {
-        dma_channels(source, core, channels, &ty, true)?;
+        dma_channels(source, core, channels, &ty, true, irq_core)?;
     }
     Ok((
         ty.clone(),
@@ -994,6 +997,7 @@ fn dma_channels(
     channels: &[u8],
     ty: &str,
     pio: bool,
+    irq_core: Option<usize>,
 ) -> Result<()> {
     let (suffix, init) = if pio {
         ("PioChannels", "init_pio")
@@ -1006,19 +1010,27 @@ fn dma_channels(
         "/// Initialized channels issued by the proc{core} DMA declaration.\n\
          #[non_exhaustive]\npub struct {initialized} {{"
     )?;
-    let requests = if pio {
-        ", ::rp1_hal::dma::PioRequests"
-    } else {
-        ""
+    let requests = match (pio, irq_core.is_some()) {
+        (true, _) => ", ::rp1_hal::dma::PioRequests",
+        (false, true) => ", ()",
+        (false, false) => "",
     };
+    let controller_type = irq_core.map(|core| format!("<{core}>")).unwrap_or_default();
+    let channel_core = irq_core.map(|core| format!(", {core}")).unwrap_or_default();
     for n in channels {
-        writeln!(source, "pub ch{n}: ::rp1_hal::dma::Channel<{n}{requests}>,")?;
+        writeln!(
+            source,
+            "pub ch{n}: ::rp1_hal::dma::Channel<{n}{requests}{channel_core}>,"
+        )?;
     }
-    writeln!(source, "_controller: ::rp1_hal::dma::Dma,\n}}")?;
+    writeln!(
+        source,
+        "_controller: ::rp1_hal::dma::Dma{controller_type},\n}}"
+    )?;
     if !pio {
         writeln!(
             source,
-            "/// Controller owned by `proc{core}.dma`.\npub struct {ty}(::rp1_hal::dma::Token);"
+            "/// Controller owned by `proc{core}.dma`.\npub struct {ty}(::rp1_hal::dma::Token{controller_type});"
         )?;
     }
     writeln!(
@@ -1293,13 +1305,15 @@ mod tests {
     #[test]
     fn dma_irq_fixture_is_exclusive_and_requires_a_wait_alarm() {
         for core in 0..2 {
-            let input = format!("schema=2\n[proc{core}]\nwait_timer='ALARM1'\ndma={{}}");
+            let input = format!("schema=3\n[proc{core}]\nwait_timer='ALARM1'\ndma={{}}");
             let mut decl: metadata::Declaration = toml::from_str(&input).unwrap();
             let baseline = decl.declaration_hash().unwrap();
             decl.dma_irq_fixture = Some(core);
             assert_ne!(decl.declaration_hash().unwrap(), baseline);
             let source = resources(&decl, &[], &decl.shm_layout().unwrap()).unwrap();
             assert!(source.contains(&format!("pub dma_irq: ::rp1_hal::dma::Irq<{core}>")));
+            assert!(source.contains(&format!("crate::observe_irq(|| unsafe {{ ::rp1_hal::dma::Irq::<{core}>::__on_interrupt() }});")));
+            assert!(source.contains(&format!("pub ch0: ::rp1_hal::dma::Channel<0, (), {core}>,")));
             assert!(source.contains(&format!("__rp1_p{core}_DMA")));
             assert!(!source.contains(&format!("__rp1_p{}_DMA", 1 - core)));
             assert!(!source.contains("impl sealed::Admitted for DMA"));

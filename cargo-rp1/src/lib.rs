@@ -1090,7 +1090,7 @@ mod tests {
     #[test]
     fn dma_irq_fixture_admits_only_the_marked_owner() {
         let decl: rp1_build::metadata::Declaration =
-            toml::from_str("schema=2\n[proc0]\ndma={}").unwrap();
+            toml::from_str("schema=3\n[proc0]\ndma={}").unwrap();
         let desc = rp1_build::wire::descriptor("test", "0.1.0", &decl, [0; 32], [0; 20]).unwrap();
         let note = Note::parse(&desc).unwrap();
         for fixture in [None, Some(&[0][..]), Some(&[1][..]), Some(&[2][..])] {

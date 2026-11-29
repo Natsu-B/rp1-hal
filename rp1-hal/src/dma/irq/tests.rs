@@ -1,77 +1,9 @@
 extern crate std;
 
 use super::*;
+use crate::dma::tests::Fake;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::{sync::Arc, task::Wake};
-
-#[derive(Default)]
-struct RegistersModel {
-    enabled: u32,
-    status: [u32; 8],
-    signal: [u32; 8],
-    status_on_unmask: u32,
-}
-
-impl RegistersModel {
-    fn terminal(&mut self, channel: u8, status: u32) {
-        self.enabled &= !(1 << channel);
-        self.status[channel as usize] |= status;
-    }
-
-    fn channel(address: usize) -> (usize, usize) {
-        let offset = address - channel_base(0);
-        (offset / CHANNEL_STRIDE, offset % CHANNEL_STRIDE)
-    }
-}
-
-impl Registers for RegistersModel {
-    fn read(&mut self, address: usize) -> u32 {
-        match address - BASE {
-            common::INTSTATUS => self
-                .status
-                .iter()
-                .zip(&self.signal)
-                .enumerate()
-                .fold(0, |bits, (n, (status, signal))| {
-                    bits | (u32::from(status & signal != 0) << n)
-                }),
-            common::CHEN => self.enabled,
-            _ => {
-                let (n, offset) = Self::channel(address);
-                assert_eq!(offset, ch::INTSTATUS);
-                self.status[n]
-            }
-        }
-    }
-
-    fn write(&mut self, address: usize, value: u32) {
-        match address - BASE {
-            common::CFG => assert_eq!(value, common::CFG_DMAC_EN | common::CFG_INT_EN),
-            common::COMMON_INTSIGNAL_ENA => assert_eq!(value, 0),
-            common::CHEN => {
-                let n = (value >> common::CHEN_WE_SHIFT).trailing_zeros() as u8;
-                self.terminal(n, int::CH_DISABLED);
-            }
-            _ => {
-                let (n, offset) = Self::channel(address);
-                match offset {
-                    ch::INTSIGNAL_ENA => {
-                        self.signal[n] = value;
-                        if value != 0 && self.status_on_unmask != 0 {
-                            let status = core::mem::take(&mut self.status_on_unmask);
-                            self.terminal(n as u8, status);
-                        }
-                    }
-                    ch::INTCLEAR => {
-                        assert_eq!(self.signal[n], 0, "mask before W1C");
-                        self.status[n] &= !value;
-                    }
-                    _ => panic!("unexpected write"),
-                }
-            }
-        }
-    }
-}
 
 #[derive(Default)]
 struct Count(AtomicUsize);
@@ -82,191 +14,283 @@ impl Wake for Count {
     }
 }
 
+fn held() -> Fake {
+    let mut io = Fake::default();
+    io.stuck = true;
+    io
+}
+
 struct Fixture {
-    io: RegistersModel,
+    io: Fake,
     dispatch: Dispatch,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn new(channels: &[u8]) -> Self {
+        let mut io = held();
+        for &n in channels {
+            io.write(channel_base(n) + ch::INTSIGNAL_ENA, int::TERMINAL);
+            let bit = 1 << n;
+            io.write(BASE + common::CHEN, bit | (bit << 8));
+        }
         Self {
-            io: RegistersModel::default(),
+            io,
             dispatch: Dispatch::new(),
         }
     }
 
+    fn channel(&mut self, n: u8) -> &mut Completion {
+        &mut self.dispatch.channels[usize::from(n)]
+    }
+
     fn arm(&mut self, n: u8) -> Arc<Count> {
         let count = Arc::new(Count::default());
-        self.dispatch
-            .arm(
-                &mut self.io,
-                n,
-                Phase::Payload,
-                &mut Some(Waker::from(count.clone())),
-            )
+        self.channel(n)
+            .arm(Phase::Payload, &mut Some(Waker::from(count.clone())))
             .unwrap();
         count
     }
 
-    fn service(&mut self) -> u16 {
+    fn irq(&mut self) -> u16 {
         dispatch_pending(self.io.read(BASE + common::INTSTATUS) as u8, |n| {
-            let (phase, waker) = self.dispatch.fire(&mut self.io, n)?;
-            waker.unwrap().wake();
-            Some(phase)
+            let delivery =
+                self.dispatch.channels[n as usize].fire(&mut self.io, channel_base(n))?;
+            if let Some(waker) = delivery.waker {
+                waker.wake();
+            }
+            delivery.phase
         })
     }
 }
 
 #[test]
-fn terminal_before_or_during_arm() {
-    for phase in 0..2 {
-        let mut f = Fixture::new();
-        if phase == 0 {
-            f.io.terminal(2, int::DMA_TFR_DONE);
-        } else if phase == 1 {
-            f.io.status_on_unmask = int::DMA_TFR_DONE;
-        }
-        let waker = f.arm(2);
-        assert_eq!(f.service(), 1 << 2);
-        // Even a stale NVIC entry leaves the evidence intact.
-        assert!(f.dispatch.fire(&mut f.io, 2).is_none());
-        assert_eq!(waker.0.load(Ordering::Relaxed), 1);
-        assert_eq!(f.io.status[2], int::DMA_TFR_DONE);
-        assert_eq!(f.io.signal[2], 0);
-    }
+fn arming_after_enable_cannot_raise_the_line() {
+    let mut io = held();
+    let n = 0;
+    let c = channel_base(n);
+    io.write(BASE + common::CHEN, 0x101);
+    io.write(c + ch::INTSIGNAL_ENA, int::TERMINAL);
+    io.write(c + ch::INTSTATUS_ENA, int::TERMINAL);
+    assert_eq!(io.read(c + ch::INTSIGNAL_ENA), ch::INTSIGNAL_RESERVED);
+    assert_eq!(io.read(c + ch::INTSTATUS_ENA), 0);
+    assert_eq!(io.read(c + ch::INTSTATUS), 0);
+    assert_eq!(io.dropped_writes, 2);
+    io.stop(n, int::DMA_TFR_DONE);
+    assert_eq!(io.read(BASE + common::INTSTATUS), 0);
+}
+
+#[test]
+fn start_arms_before_chen_and_retains_fault_until_stop_proof() {
+    let mut io = held();
+    io.refuse_stop = true;
+    let n = 1;
+    let c = channel_base(n);
+    let mut state = State::Idle;
+    let mut saved = 0;
+    let source = BusAddr(BusAddr::SRAM);
+    let destination = BusAddr(BusAddr::SRAM + 0x100);
+    start_block::<0>(&mut io, n, &mut state, source, destination, 32).unwrap();
+    assert_eq!(
+        io.read(c + ch::INTSIGNAL_ENA) & int::TERMINAL,
+        int::TERMINAL
+    );
+    assert_eq!(io.dropped_writes, 0);
+
+    io.regs.insert(c + ch::INTSTATUS, int::SRC_DEC_ERR);
+    let fault = Irq::<0>::channel(n, |channel| channel.fire(&mut io, c))
+        .unwrap()
+        .unwrap();
+    assert!(fault.changed);
+    assert_eq!(io.read(BASE + common::INTSTATUS), 0);
+    assert_eq!(
+        observe::<0>(&mut io, n, &mut state, &mut saved),
+        Some(Err(Error::Bus(int::SRC_DEC_ERR)))
+    );
+    assert_eq!(state, State::Active);
+    assert_eq!(saved, 0);
+
+    assert_eq!(
+        request_stop::<0>(&mut io, n, &mut state, Error::Cancelled, &mut saved),
+        Err(Error::Bus(int::SRC_DEC_ERR))
+    );
+    assert_eq!(state, State::Stopping);
+    assert_eq!(io.dropped_writes, 0);
+    assert_eq!(
+        io.read(c + ch::INTSIGNAL_ENA) & int::TERMINAL,
+        int::TERMINAL
+    );
+
+    io.stop(n, int::CH_DISABLED);
+    let stopped = Irq::<0>::channel(n, |channel| channel.fire(&mut io, c))
+        .unwrap()
+        .unwrap();
+    assert!(stopped.changed);
+    assert!(stopped.phase.is_none());
+
+    io.refuse_ack = true;
+    io.regs.insert(c + ch::INTSTATUS, int::CH_DISABLED);
+    let fault_and_disable = int::SRC_DEC_ERR | int::CH_DISABLED;
+    assert_eq!(
+        observe::<0>(&mut io, n, &mut state, &mut saved),
+        Some(Err(Error::Bus(fault_and_disable)))
+    );
+    assert_eq!(state, State::Stopping);
+    io.refuse_ack = false;
+    assert_eq!(
+        observe::<0>(&mut io, n, &mut state, &mut saved),
+        Some(Err(Error::Bus(fault_and_disable)))
+    );
+    assert_eq!(state, State::Idle);
+    assert_eq!(saved, fault_and_disable);
+    assert_eq!(Irq::<0>::status(n), 0);
+
+    start_block::<0>(&mut io, n, &mut state, source, destination, 32).unwrap();
+    io.stop(n, int::CH_ABORTED);
+    Irq::<0>::channel(n, |channel| channel.fire(&mut io, c))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        observe::<0>(&mut io, n, &mut state, &mut saved),
+        Some(Err(Error::Aborted))
+    );
+    assert_eq!(state, State::Aborted);
+    assert_eq!(Irq::<0>::status(n), int::CH_ABORTED);
+}
+
+#[test]
+fn idle_delivery_deasserts_and_late_arm_is_ready() {
+    let n = 2;
+    let mut f = Fixture::new(&[n]);
+    f.io.stop(n, int::DMA_TFR_DONE);
+    assert_eq!(f.irq(), 1 << n);
+    assert_eq!(f.io.read(BASE + common::INTSTATUS), 0);
+    assert_eq!(f.irq(), 0);
+    assert!(matches!(f.channel(n).notice, Notice::Latched));
+    let waker = f.arm(n);
+    assert!(matches!(f.channel(n).notice, Notice::Fired));
+    assert_eq!(waker.0.load(Ordering::Relaxed), 0);
+    assert_eq!(f.channel(n).status, int::DMA_TFR_DONE);
+    assert!(f.channel(n).disarm(Phase::Payload).is_none());
+    assert!(matches!(f.channel(n).notice, Notice::Latched));
 }
 
 #[test]
 fn terminal_after_arm_wakes_the_subscriber() {
-    let mut f = Fixture::new();
+    let mut f = Fixture::new(&[2]);
     let waker = f.arm(2);
-    assert_eq!(f.service(), 0);
-    f.io.terminal(2, int::DMA_TFR_DONE);
-    assert_eq!(f.service(), 1 << 2);
-    assert_eq!(f.service(), 0);
+    assert_eq!(f.irq(), 0);
+    f.io.stop(2, int::DMA_TFR_DONE);
+    assert_eq!(f.irq(), 1 << 2);
+    assert_eq!(f.io.read(BASE + common::INTSTATUS), 0);
+    assert_eq!(f.irq(), 0);
     assert_eq!(waker.0.load(Ordering::Relaxed), 1);
-    assert_eq!(f.io.status[2], int::DMA_TFR_DONE);
+    assert_eq!(f.channel(2).status, int::DMA_TFR_DONE);
 }
 
 #[test]
 fn only_the_deadline_and_a_retained_notification_probe_the_device() {
-    let mut active = Some(false);
     for _ in 0..10 {
         assert_eq!(
-            notice_probe(
-                false,
-                &mut active,
-                |fired| *fired,
-                || panic!("spurious SEV")
-            ),
+            notice_probe(false, || false, || panic!("spurious SEV")),
             None::<()>
         );
     }
-    assert_eq!(active, Some(false));
-    for (final_probe, fired) in [(true, false), (false, true), (true, true)] {
-        let mut active = Some(fired);
+    for (final_probe, progress) in [(true, false), (false, true), (true, true)] {
         assert_eq!(
-            notice_probe(final_probe, &mut active, |fired| *fired, || Some(42)),
+            notice_probe(final_probe, || progress, || Some(42)),
             Some(42)
         );
-        assert!(active.is_none());
     }
 }
 
 #[test]
 fn deadline_observation_can_retire_a_racing_completion() {
-    let mut f = Fixture::new();
+    let mut f = Fixture::new(&[0]);
     let waker = f.arm(0);
-    f.io.terminal(0, int::DMA_TFR_DONE);
-    // Model the cancellation of the software registration before the device probe.
-    assert!(matches!(f.dispatch.disarm(&mut f.io, 0), Notice::Armed(..)));
+    f.io.stop(0, int::DMA_TFR_DONE);
     let mut state = State::Active;
     let mut status = 0;
-    let mut active = Some(false);
     assert_eq!(
         notice_probe(
             true,
-            &mut active,
-            |fired| *fired,
-            || { observe(&mut f.io, 0, &mut state, &mut status) }
+            || false,
+            || observe::<POLLING>(&mut f.io, 0, &mut state, &mut status)
         ),
         Some(Ok(()))
     );
     assert_eq!(state, State::Idle);
     assert_eq!(status, int::DMA_TFR_DONE);
-    assert_eq!(f.service(), 0);
+    assert_eq!(f.irq(), 0);
     assert_eq!(waker.0.load(Ordering::Relaxed), 0);
 }
 
 #[test]
-fn simultaneous_channels_never_consume_other_status_or_wakers() {
-    let mut f = Fixture::new();
+fn simultaneous_delivery_and_fault_handling_are_per_channel() {
+    let mut f = Fixture::new(&[0, 3, 7]);
     let a = f.arm(0);
     let b = f.arm(7);
     let other = f.arm(3);
-    f.io.terminal(0, int::DMA_TFR_DONE);
-    f.io.terminal(7, int::DMA_TFR_DONE);
-    f.io.terminal(4, int::DMA_TFR_DONE);
-    assert_eq!(f.service(), 0b1000_0001);
-    assert_eq!(f.service(), 0);
+    f.io.regs
+        .insert(channel_base(0) + ch::INTSTATUS, int::SRC_DEC_ERR);
+    f.io.stop(7, int::DMA_TFR_DONE);
+    assert_eq!(f.irq(), 0b1000_0001);
+    assert_eq!(f.io.read(BASE + common::INTSTATUS), 0);
+    assert_eq!(f.io.read(BASE + common::CHEN) & 1, 1);
+    assert_eq!(f.irq(), 0);
     assert_eq!(a.0.load(Ordering::Relaxed), 1);
     assert_eq!(b.0.load(Ordering::Relaxed), 1);
     assert_eq!(other.0.load(Ordering::Relaxed), 0);
-    assert_eq!(f.io.signal[3], TERMINAL);
-    assert_eq!(f.io.status[4], int::DMA_TFR_DONE);
+    assert_eq!(
+        f.io.read(channel_base(3) + ch::INTSIGNAL_ENA) & int::TERMINAL,
+        int::TERMINAL
+    );
 
-    // Servicing one of two subscriptions cannot mask the other channel.
-    let mut f = Fixture::new();
-    let first = f.arm(0);
-    let second = f.arm(7);
-    f.io.terminal(0, int::DMA_TFR_DONE);
-    assert_eq!(f.service(), 1);
-    assert_eq!(f.io.signal[0], 0);
-    assert_eq!(f.io.signal[7], TERMINAL);
-    assert_eq!(first.0.load(Ordering::Relaxed), 1);
-    assert_eq!(second.0.load(Ordering::Relaxed), 0);
+    f.io.stop(3, int::DMA_TFR_DONE);
+    assert_eq!(f.irq(), 1 << 3);
+    assert_eq!(other.0.load(Ordering::Relaxed), 1);
+    assert_eq!(f.channel(0).status, int::SRC_DEC_ERR);
 }
 
 #[test]
-fn timeout_rearm_delivers_late_completion_only_to_the_new_waiter() {
-    let mut f = Fixture::new();
-    let first = f.arm(3);
-    assert!(matches!(f.dispatch.disarm(&mut f.io, 3), Notice::Armed(..)));
-    assert_eq!(f.io.signal[3], 0);
-    f.io.terminal(3, int::DMA_TFR_DONE);
-    assert_eq!(f.service(), 0);
-    let second = f.arm(3);
-    assert_eq!(f.service(), 1 << 3);
-    assert_eq!(first.0.load(Ordering::Relaxed), 0);
-    assert_eq!(second.0.load(Ordering::Relaxed), 1);
-}
-
-#[test]
-fn fault_and_cancel_after_irq_still_require_the_stop_proof() {
-    for (status, outcome, idle) in [
-        (int::SRC_DEC_ERR, Err(Error::Bus(int::SRC_DEC_ERR)), true),
-        (int::CH_ABORTED, Err(Error::Aborted), false),
-        (int::DMA_TFR_DONE, Ok(()), true),
-    ] {
-        let mut f = Fixture::new();
-        let waker = f.arm(6);
-        f.io.enabled = 1 << 6;
-        f.io.status[6] = status;
-        assert_eq!(f.service(), 1 << 6);
-        assert!(matches!(f.dispatch.disarm(&mut f.io, 6), Notice::Fired));
-        let mut state = State::Active;
-        let mut saved = 0;
-        if status == int::DMA_TFR_DONE {
-            assert_eq!(observe(&mut f.io, 6, &mut state, &mut saved), None);
-            assert_eq!(saved, 0);
-            f.io.terminal(6, int::DMA_TFR_DONE);
-        }
-        assert_eq!(
-            request_stop(&mut f.io, 6, &mut state, Error::Cancelled, &mut saved),
-            outcome
-        );
-        assert_eq!(state == State::Idle, idle);
-        assert_eq!(f.service(), 0);
-        assert_eq!(waker.0.load(Ordering::Relaxed), 1);
+fn timeout_and_rearm_only_change_software_state() {
+    let n = 3;
+    let mut f = Fixture::new(&[n]);
+    let writes = f.io.writes.len();
+    let first = f.arm(n);
+    for _ in 0..100 {
+        assert!(matches!(
+            f.channel(n).disarm(Phase::Payload),
+            Some(Notice::Armed(_))
+        ));
+        f.arm(n);
     }
+    assert_eq!(f.io.writes.len(), writes);
+    assert_eq!(f.io.dropped_writes, 0);
+    f.channel(n).disarm(Phase::Payload);
+    let last = f.arm(n);
+    f.io.stop(n, int::DMA_TFR_DONE);
+    assert_eq!(f.irq(), 1 << n);
+    assert_eq!(first.0.load(Ordering::Relaxed), 0);
+    assert_eq!(last.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn disable_delivery_is_latched_and_request_ack_is_a_distinct_phase() {
+    let n = 6;
+    let mut f = Fixture::new(&[n]);
+    f.io.write(BASE + common::CHEN, 1 << (n + 8));
+    assert_eq!(f.irq(), 1 << n);
+    assert_eq!(f.io.read(BASE + common::INTSTATUS), 0);
+    assert_eq!(f.channel(n).status, int::CH_DISABLED);
+    assert!(
+        f.dispatch.channels[n as usize]
+            .acknowledge(&mut f.io, channel_base(n), int::CH_DISABLED)
+            .is_some()
+    );
+    f.channel(n).phase = Phase::RequestAck;
+    f.io.write(channel_base(n) + ch::INTSIGNAL_ENA, int::TERMINAL);
+    f.io.stop(n, int::DMA_TFR_DONE);
+    assert_eq!(f.irq(), 1 << (n + 8));
+    assert!(f.channel(n).disarm(Phase::Payload).is_none());
+    assert!(matches!(f.channel(n).notice, Notice::Latched));
 }

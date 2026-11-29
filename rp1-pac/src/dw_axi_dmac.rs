@@ -87,12 +87,16 @@ pub mod ch {
     pub const STATUS: usize = 0x030;
     /// R: Upper half of `CH_STATUS`.
     pub const STATUS_H: usize = 0x034;
-    /// RW: `CH_INTSTATUS_ENA`. [DOC]
+    /// RW: `CH_INTSTATUS_ENA`. Write with CHEN clear. [DOC, HW 2026-11-29]
     pub const INTSTATUS_ENA: usize = 0x080;
     /// R: `CH_INTSTATUS` (the Linux header marks it R/W; the driver only reads it). [DOC]
     pub const INTSTATUS: usize = 0x088;
-    /// RW: `CH_INTSIGNAL_ENA` (routes status bits to the DMA interrupt line). [DOC]
+    /// RW: `CH_INTSIGNAL_ENA` (routes status bits to the DMA interrupt line). Write with
+    /// CHEN clear. RP1 drops active-channel writes without setting the error flag.
+    /// [DOC, HW 2026-11-29]
     pub const INTSIGNAL_ENA: usize = 0x090;
+    /// Reserved read-as-one bits in RP1 CH_INTSIGNAL_ENA. [HW 2026-11-29]
+    pub const INTSIGNAL_RESERVED: u32 = 0x07c0_8004;
     /// W: `CH_INTCLEAR`. [DOC]
     pub const INTCLEAR: usize = 0x098;
 }
@@ -161,10 +165,14 @@ pub mod int {
     pub const DST_DEC_ERR: u32 = 1 << 6;
     pub const SRC_SLV_ERR: u32 = 1 << 7;
     pub const DST_SLV_ERR: u32 = 1 << 8;
+    /// Register write while CHEN is set (bit 19).
+    pub const SLVIF_WRONCHEN_ERR: u32 = 1 << 19;
     pub const CH_SUSPENDED: u32 = 1 << 29;
     pub const CH_DISABLED: u32 = 1 << 30;
     pub const CH_ABORTED: u32 = 1 << 31;
     /// `DWAXIDMAC_IRQ_ALL_ERR`: bits 5..=14 and 16..=21.
     pub const ALL_ERR: u32 = (0x3f << 16) | (0x3ff << 5);
+    /// Terminal events delivered by the RP1 DMA completion interrupt.
+    pub const TERMINAL: u32 = DMA_TFR_DONE | ALL_ERR | CH_DISABLED | CH_ABORTED;
     pub const ALL: u32 = u32::MAX;
 }

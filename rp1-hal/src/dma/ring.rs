@@ -1,6 +1,6 @@
 //! Explicit opt-in to the lab's outbound ordering experiment.
 
-use super::{BusAddr, Channel, Error, Gate, Lease, Pool, RawTransfer, State, start_block};
+use super::{BusAddr, Channel, Error, Gate, Lease, POLLING, Pool, RawTransfer, State, start_block};
 use crate::{
     linux_blocks::Mmio,
     scmi::Registers,
@@ -98,9 +98,9 @@ pub(super) fn copy_scratch(
     let len = scratch.len();
     // Hold the claim even on unwind after enable.
     let mut scratch = ManuallyDrop::new(scratch);
-    let started = start_block(io, n, state, source, destination, len);
+    let started = start_block::<POLLING>(io, n, state, source, destination, len);
     let result = match started {
-        Ok(()) => RawTransfer::new(n, state).wait_accepted(io, end),
+        Ok(()) => RawTransfer::<POLLING>::new(n, state).wait_accepted(io, end),
         Err(error) => Err(error),
     };
     if started.is_err() || *state == State::Idle {

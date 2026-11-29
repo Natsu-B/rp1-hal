@@ -1,6 +1,6 @@
 use super::{
-    __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, Lease, RawTransfer,
-    State, channel_base, enabled, irq::Phase, observe, program_block, wait_block,
+    __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, Lease, POLLING,
+    RawTransfer, State, channel_base, enabled, irq::Phase, observe, program_block, wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
@@ -374,7 +374,7 @@ impl<const SM: u8, I> Fifo for Rx<SM, I> {
     }
 }
 
-impl<const N: u8> Channel<N, PioRequests> {
+impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
     /// True when a dropped or forgotten PIO transfer left a claim held.
     /// Only the original transfer can retire it. A retained claim lasts until firmware reload.
     pub fn is_quarantined(&self) -> bool {
@@ -389,7 +389,7 @@ impl<const N: u8> Channel<N, PioRequests> {
         &'t mut self,
         src: &'t mut Lease<'_>,
         tx: &'t mut PioTx<'_, '_, SM, I>,
-    ) -> Result<PioTransfer<'t>, Error> {
+    ) -> Result<PioTransfer<'t, CORE>, Error> {
         self.start_tx(&mut Mmio, src, tx)
     }
 
@@ -398,7 +398,7 @@ impl<const N: u8> Channel<N, PioRequests> {
         io: &mut impl Registers,
         src: &'t mut Lease<'_>,
         tx: &'t mut PioTx<'_, '_, SM, I>,
-    ) -> Result<PioTransfer<'t>, Error> {
+    ) -> Result<PioTransfer<'t, CORE>, Error> {
         self.start_fifo(io, src, &mut tx.fifo, Some(&mut tx.machine))
     }
 
@@ -408,7 +408,7 @@ impl<const N: u8> Channel<N, PioRequests> {
         &'t mut self,
         rx: &'t mut PioFifo<Rx<SM, I>>,
         dst: &'t mut Lease<'_>,
-    ) -> Result<PioTransfer<'t>, Error> {
+    ) -> Result<PioTransfer<'t, CORE>, Error> {
         self.start_fifo(&mut Mmio, dst, rx, None)
     }
 
@@ -418,7 +418,7 @@ impl<const N: u8> Channel<N, PioRequests> {
         lease: &'t mut Lease<'_>,
         fifo: &'t mut PioFifo<F>,
         tx: Option<&'t mut dyn HaltTx>,
-    ) -> Result<PioTransfer<'t>, Error> {
+    ) -> Result<PioTransfer<'t, CORE>, Error> {
         let capacity = fifo.fifo.dma_capacity();
         self.start_pio(io, lease, &mut fifo.quarantined, capacity, F::ENDPOINT, tx)
     }
@@ -431,7 +431,7 @@ impl<const N: u8> Channel<N, PioRequests> {
         capacity: u8,
         endpoint: Endpoint,
         tx: Option<&'t mut dyn HaltTx>,
-    ) -> Result<PioTransfer<'t>, Error> {
+    ) -> Result<PioTransfer<'t, CORE>, Error> {
         if *quarantined {
             return Err(Error::Busy);
         }
@@ -448,7 +448,9 @@ impl<const N: u8> Channel<N, PioRequests> {
         *quarantined = true;
         let mut lease = lease.hand_to_engine();
         self.gate.endpoint = Some(endpoint);
-        if let Err(error) = program_block(io, N, &mut self.state, block, |_| Ok(())) {
+        if let Err(error) =
+            program_block::<CORE, _>(io, N, &mut self.state, block, Phase::Payload, |_| Ok(()))
+        {
             self.gate.endpoint = None;
             lease.return_to_cpu();
             *quarantined = false;
@@ -473,9 +475,9 @@ impl<const N: u8> Channel<N, PioRequests> {
 
 /// A single block between a shared-SRAM lease and a PIO FIFO.
 #[must_use]
-pub struct PioTransfer<'t> {
+pub struct PioTransfer<'t, const CORE: u8 = POLLING> {
     // Drop must close the PIO gate before it can attempt the channel stop.
-    raw: ManuallyDrop<RawTransfer<'t>>,
+    raw: ManuallyDrop<RawTransfer<'t, CORE>>,
     gate: &'t mut PioRequests,
     lease: EngineClaim<'t>,
     fifo_held: &'t mut bool,
@@ -496,7 +498,7 @@ enum Retirement {
     Failed(Error),
 }
 
-impl PioTransfer<'_> {
+impl<const CORE: u8> PioTransfer<'_, CORE> {
     /// Observe payload completion and retirement of the PIO request once.
     /// `None` means proof is still missing, including after a cancellation request.
     /// An error can be reported before reclamation. Use [Self::try_reclaim] to return claims.
@@ -509,7 +511,7 @@ impl PioTransfer<'_> {
     fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
         let raw = &mut *self.raw;
         if self.retirement == Retirement::Payload && *raw.state != State::Idle {
-            let result = observe(io, raw.n, raw.state, &mut raw.terminal_status);
+            let result = observe::<CORE>(io, raw.n, raw.state, &mut raw.terminal_status);
             if let Some(result) = result {
                 raw.result.get_or_insert(result);
                 if let Err(error) = result {
@@ -555,7 +557,7 @@ impl PioTransfer<'_> {
                 let mut block = endpoint.block(self.memory, 4)?;
                 block.src = self.memory;
                 block.dst = self.memory;
-                program_block(io, raw.n, raw.state, block, |io| {
+                program_block::<CORE, _>(io, raw.n, raw.state, block, Phase::RequestAck, |io| {
                     endpoint.request_ack(io);
                     endpoint.mask(io)
                 })?;
@@ -563,7 +565,7 @@ impl PioTransfer<'_> {
             }
             Retirement::Ack => {}
         }
-        match observe(io, raw.n, raw.state, &mut 0) {
+        match observe::<CORE>(io, raw.n, raw.state, &mut 0) {
             Some(Ok(())) => {
                 self.retirement = Retirement::Retired;
                 Ok(())
@@ -671,7 +673,7 @@ impl PioTransfer<'_> {
     /// A timeout leaves the claims held. Wait again to re-arm or cancel to
     /// request a stop. TX completion covers the DMA request, while the SM can
     /// continue consuming words after this call.
-    pub fn wait<const CORE: u8>(
+    pub fn wait(
         &mut self,
         irq: &Irq<CORE>,
         wait: &mut WaitTimer,
@@ -680,6 +682,7 @@ impl PioTransfer<'_> {
         let mut context = wait.thread_context()?;
         if self.retirement == Retirement::Payload && *self.raw.state != State::Idle {
             irq.wait_phase(self.raw.n, Phase::Payload, &mut context, end, &mut || {
+                // Switch subscriptions after starting the separate request ACK.
                 self.poll(&mut Mmio)
                     .or_else(|| (self.retirement == Retirement::Ack).then_some(Ok(())))
             })?;
@@ -702,11 +705,8 @@ impl PioTransfer<'_> {
     /// `try_reclaim` to advance request retirement and obtain the outcome.
     ///
     /// Poll in unmasked thread mode with an IRQ-safe waker. Dropping the future
-    /// masks its notification without cancelling the DMA transfer.
-    pub async fn terminal_notification<const CORE: u8>(
-        &mut self,
-        irq: &Irq<CORE>,
-    ) -> Result<(), Error> {
+    /// removes the subscription. The DMA transfer continues.
+    pub async fn terminal_notification(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
         self.raw.terminal_notification(irq).await
     }
 
@@ -724,7 +724,7 @@ impl PioTransfer<'_> {
         let raw = &mut *self.raw;
         let result = raw.result.unwrap_or_else(|| {
             wait_block(io, end, |io| {
-                observe(io, raw.n, raw.state, &mut raw.terminal_status)
+                observe::<CORE>(io, raw.n, raw.state, &mut raw.terminal_status)
             })
         });
         raw.result.get_or_insert(result);
@@ -805,7 +805,7 @@ impl PioTransfer<'_> {
     }
 }
 
-impl Drop for PioTransfer<'_> {
+impl<const CORE: u8> Drop for PioTransfer<'_, CORE> {
     fn drop(&mut self) {
         self.release_on_drop(&mut Mmio);
     }

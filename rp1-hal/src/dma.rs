@@ -38,8 +38,8 @@
 //! the same stop and quarantines the slots if it cannot prove quiescence. A forgotten transfer
 //! leaves its pool claims and the channel's in-flight state intact.
 //!
-//! IRQ40 delivery is pending a separate hardware probe. Waiting for completion is available
-//! through `copy_polling` and `wait_polling`. Thread-mode cancellation can use the timer IRQ.
+//! The IRQ40 fixture uses a core-local capability. Ordinary declarations can use
+//! explicit polling for completion. Thread-mode cancellation can use the timer IRQ.
 use crate::{
     clocks::Clocks,
     linux_blocks::Mmio,
@@ -55,6 +55,7 @@ mod pio;
 mod pool;
 #[cfg(feature = "unstable-ring-dma")]
 mod ring;
+use irq::Phase;
 use pio::Gate;
 pub use pio::{PioFifo, PioRequests, PioTransfer, PioTx, TxDrain};
 use pool::EngineClaim;
@@ -63,6 +64,7 @@ pub use pool::{Lease, Pool};
 pub use ring::ExperimentalRingDma;
 
 const CLEANUP_US: u32 = 999;
+const POLLING: u8 = 2;
 
 /// clk_dma (DOC: RP1 Peripherals ch. 9, and the stock firmware's setting).
 pub const CLOCK_HZ: u32 = 100_000_000;
@@ -188,7 +190,7 @@ fn wait_init(io: &mut impl Registers, address: usize, mask: u32, value: u32) -> 
 
 /// Sole ownership of the DMA controller, issued by generated resources.
 #[derive(Debug)]
-pub struct Token {
+pub struct Token<const CORE: u8 = POLLING> {
     _private: core::marker::PhantomData<core::cell::Cell<()>>,
 }
 /// `?` on a failed [`Token::init`].
@@ -197,7 +199,7 @@ impl<R> From<crate::InitError<R, Error>> for Error {
         e.error
     }
 }
-impl Token {
+impl<const CORE: u8> Token<CORE> {
     /// # Safety
     /// Generated resources only: one core owns the DMAC, its reset and clock. Linux's
     /// `rp1_dma` node and its `dmas` consumers must be disabled; SCMI must hold clk_dma.
@@ -207,14 +209,19 @@ impl Token {
         }
     }
     /// Starts clk_dma at 100 MHz, releases the DMA reset, soft-resets the DMAC, disables every
-    /// channel and its interrupts and enables the controller (interrupt output off). On error
-    /// the token comes back in [`InitError`](crate::InitError) for a retry.
+    /// channel and enables the controller. An IRQ-bound token also starts IRQ40 delivery.
+    /// On error the token comes back in [`InitError`](crate::InitError) for a retry.
     #[doc(hidden)]
-    pub fn init(self, clocks: &Clocks) -> Result<Dma, crate::InitError<Token, Error>> {
+    pub fn init(self, clocks: &Clocks) -> Result<Dma<CORE>, crate::InitError<Self, Error>> {
         if !clocks.still_current() {
             return Err(crate::InitError::new(Error::Precondition, self));
         }
-        match start(&mut Mmio) {
+        match start(&mut Mmio).and_then(|()| {
+            if CORE < POLLING {
+                Irq::<CORE>::start(&mut Mmio)?;
+            }
+            Ok(())
+        }) {
             Ok(()) => Ok(Dma { _token: self }),
             Err(error) => Err(crate::InitError::new(error, self)),
         }
@@ -252,11 +259,11 @@ const fn channel_base(n: u8) -> usize {
 }
 
 /// An initialized DMA controller. The generated channel set holds this owner.
-pub struct Dma {
-    _token: Token,
+pub struct Dma<const CORE: u8 = POLLING> {
+    _token: Token<CORE>,
 }
 
-impl Dma {
+impl<const CORE: u8> Dma<CORE> {
     /// Check all hardware channel slots, including reserved channels.
     #[doc(hidden)]
     pub fn __check_idle(&self) -> Result<(), Error> {
@@ -269,7 +276,7 @@ impl Dma {
     /// The caller must own all issued channels and have obtained an idle proof for each
     /// one with no intervening access. Raw users must separately retire any remote memory.
     #[doc(hidden)]
-    pub unsafe fn __try_free(self) -> Result<Token, crate::FreeError<Self, Error>> {
+    pub unsafe fn __try_free(self) -> Result<Token<CORE>, crate::FreeError<Self, Error>> {
         match release_controller(&mut Mmio) {
             Ok(()) => Ok(self._token),
             Err(error) => Err(crate::FreeError {
@@ -284,7 +291,7 @@ impl Dma {
     /// # Safety
     /// Generated resources only: issue each selected channel exactly once.
     #[doc(hidden)]
-    pub const unsafe fn channel<const N: u8>(&mut self) -> Channel<N> {
+    pub const unsafe fn channel<const N: u8>(&mut self) -> Channel<N, (), CORE> {
         const { assert!(N < 8) };
         Channel {
             state: State::Idle,
@@ -296,7 +303,7 @@ impl Dma {
     /// # Safety
     /// Generated resources only. Issue N once, on the core that also owns PIO.
     #[doc(hidden)]
-    pub const unsafe fn __pio_channel<const N: u8>(&mut self) -> Channel<N, PioRequests> {
+    pub const unsafe fn __pio_channel<const N: u8>(&mut self) -> Channel<N, PioRequests, CORE> {
         const { assert!(N < 8) };
         Channel {
             state: State::Idle,
@@ -376,7 +383,7 @@ pub fn __stop_until(
 
 /// One initialized channel. Linux numbering: channels 0 and 1 have 8-beat FIFOs.
 #[derive(Debug)]
-pub struct Channel<const N: u8, G = ()> {
+pub struct Channel<const N: u8, G = (), const CORE: u8 = POLLING> {
     state: State,
     gate: G,
     _local: core::marker::PhantomData<core::cell::Cell<()>>,
@@ -410,15 +417,15 @@ pub const fn max_block_bytes(width_log2: u32) -> u32 {
     }
 }
 
-impl<const N: u8, G: Gate> Channel<N, G> {
+impl<const N: u8, G: Gate, const CORE: u8> Channel<N, G, CORE> {
     /// Starts one local SRAM-to-SRAM block. Admission errors leave both leases as they were.
     pub fn try_start<'t>(
         &'t mut self,
         src: &'t mut Lease<'_>,
         dst: &'t mut Lease<'_>,
-    ) -> Result<Transfer<'t>, Error> {
+    ) -> Result<Transfer<'t, CORE>, Error> {
         self.gate.check()?;
-        start_leased(&mut Mmio, N, &mut self.state, src, dst)
+        start_leased::<CORE>(&mut Mmio, N, &mut self.state, src, dst)
     }
 
     /// Copies equal-length pool leases using bounded polling in thread mode.
@@ -430,7 +437,7 @@ impl<const N: u8, G: Gate> Channel<N, G> {
         timeout: Duration,
     ) -> Result<(), Error> {
         self.gate.check()?;
-        copy_leases(N, &mut self.state, src, dst, timeout)
+        copy_leases::<CORE>(N, &mut self.state, src, dst, timeout)
     }
 
     /// Start a single block with caller-managed bus addresses.
@@ -449,9 +456,9 @@ impl<const N: u8, G: Gate> Channel<N, G> {
         src: BusAddr,
         dst: BusAddr,
         len: u32,
-    ) -> Result<RawTransfer<'_>, Error> {
+    ) -> Result<RawTransfer<'_, CORE>, Error> {
         self.gate.check()?;
-        start_block(&mut Mmio, N, &mut self.state, src, dst, len)?;
+        start_block::<CORE>(&mut Mmio, N, &mut self.state, src, dst, len)?;
         Ok(RawTransfer::new(N, &mut self.state))
     }
 
@@ -467,14 +474,13 @@ impl<const N: u8, G: Gate> Channel<N, G> {
 
     fn acknowledge_abort(&mut self, io: &mut impl Registers) -> Result<(), Error> {
         self.gate.prepare_recovery(io)?;
-        let c = channel_base(N);
-        if enabled(io, N) || io.read(c + ch::INTSTATUS) & int::CH_ABORTED == 0 {
+        let status = terminal_status::<CORE>(io, N);
+        if enabled(io, N) || status & int::CH_ABORTED == 0 {
             return Err(Error::Recovering);
         }
         self.state = State::Aborted;
         self.gate.check()?;
-        io.write(c + ch::INTCLEAR, int::ALL);
-        if io.read(c + ch::INTSTATUS) != 0 {
+        if !acknowledge_status::<CORE>(io, N, status) {
             return Err(Error::Recovering);
         }
         self.state = State::Idle;
@@ -499,7 +505,7 @@ impl<const N: u8, G: Gate> Channel<N, G> {
                 self.gate.check()
             };
         }
-        let _ = request_stop(io, N, &mut self.state, Error::Cancelled, &mut 0);
+        let _ = request_stop::<CORE>(io, N, &mut self.state, Error::Cancelled, &mut 0);
         match self.state {
             State::Idle => self.gate.check(),
             State::Aborted => Err(Error::Aborted),
@@ -509,13 +515,13 @@ impl<const N: u8, G: Gate> Channel<N, G> {
 }
 
 #[inline(never)]
-fn start_leased<'t>(
+fn start_leased<'t, const CORE: u8>(
     io: &mut impl Registers,
     n: u8,
     state: &'t mut State,
     src: &'t mut Lease<'_>,
     dst: &'t mut Lease<'_>,
-) -> Result<Transfer<'t>, Error> {
+) -> Result<Transfer<'t, CORE>, Error> {
     let len = src.len();
     if len != dst.len() {
         return Err(Error::Invalid);
@@ -525,7 +531,7 @@ fn start_leased<'t>(
     // the enable may have made it to the engine. Every returned admission error precedes it.
     let mut src = src.hand_to_engine();
     let mut dst = dst.hand_to_engine();
-    if let Err(error) = start_block(io, n, state, source, destination, len) {
+    if let Err(error) = start_block::<CORE>(io, n, state, source, destination, len) {
         src.return_to_cpu();
         dst.return_to_cpu();
         return Err(error);
@@ -538,7 +544,7 @@ fn start_leased<'t>(
 }
 
 #[inline(never)]
-fn copy_leases(
+fn copy_leases<const CORE: u8>(
     n: u8,
     state: &mut State,
     src: &mut Lease<'_>,
@@ -549,20 +555,20 @@ fn copy_leases(
     let end = Deadline::after(timeout)?;
     clock_current(&mut Mmio)?;
     end.check(Timer::new().now())?;
-    let mut transfer = start_leased(&mut Mmio, n, state, src, dst)?;
+    let mut transfer = start_leased::<CORE>(&mut Mmio, n, state, src, dst)?;
     transfer.raw.wait_accepted(&mut Mmio, end)
 }
 
 /// A running or quarantined local transfer. A cancelled destination may contain a
 /// prefix or the whole block. Inspect the transfer outcome before using the destination.
 #[must_use]
-pub struct Transfer<'t> {
-    raw: RawTransfer<'t>,
+pub struct Transfer<'t, const CORE: u8 = POLLING> {
+    raw: RawTransfer<'t, CORE>,
     src: EngineClaim<'t>,
     dst: EngineClaim<'t>,
 }
 
-impl Transfer<'_> {
+impl<const CORE: u8> Transfer<'_, CORE> {
     /// Observe completion once, issuing a graceful stop on a bus error.
     pub fn try_complete(&mut self) -> Option<Result<(), Error>> {
         self.raw.try_complete()
@@ -592,7 +598,7 @@ impl Transfer<'_> {
     /// A timeout retains the claims, and the same handle can wait again.
     /// Use cancellation to request a stop. A final deadline probe can still
     /// establish completion if the timer and DMA IRQ race.
-    pub fn wait<const CORE: u8>(
+    pub fn wait(
         &mut self,
         irq: &Irq<CORE>,
         wait: &mut WaitTimer,
@@ -605,11 +611,8 @@ impl Transfer<'_> {
     /// `try_reclaim` to obtain the outcome and prove retirement.
     ///
     /// Poll in unmasked thread mode with an IRQ-safe waker. Dropping the future
-    /// masks its notification without cancelling the DMA transfer.
-    pub async fn terminal_notification<const CORE: u8>(
-        &mut self,
-        irq: &Irq<CORE>,
-    ) -> Result<(), Error> {
+    /// removes the subscription. The DMA transfer continues.
+    pub async fn terminal_notification(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
         self.raw.terminal_notification(irq).await
     }
 
@@ -641,7 +644,7 @@ impl Transfer<'_> {
     }
 }
 
-impl Drop for Transfer<'_> {
+impl<const CORE: u8> Drop for Transfer<'_, CORE> {
     fn drop(&mut self) {
         self.release_on_drop(&mut Mmio);
     }
@@ -649,7 +652,7 @@ impl Drop for Transfer<'_> {
 
 /// A block with caller-managed DMA memory. A stop here proves local engine quiescence only.
 #[must_use]
-pub struct RawTransfer<'a> {
+pub struct RawTransfer<'a, const CORE: u8 = POLLING> {
     n: u8,
     state: &'a mut State,
     result: Option<Result<(), Error>>,
@@ -657,7 +660,7 @@ pub struct RawTransfer<'a> {
     _local: core::marker::PhantomData<core::cell::Cell<()>>,
 }
 
-impl<'a> RawTransfer<'a> {
+impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
     fn new(n: u8, state: &'a mut State) -> Self {
         Self {
             n,
@@ -675,7 +678,7 @@ impl<'a> RawTransfer<'a> {
 
     /// Wait for this channel's IRQ40 and check the existing stop proof.
     /// Timeout leaves the raw transfer available for another wait or cancellation.
-    pub fn wait<const CORE: u8>(
+    pub fn wait(
         &mut self,
         irq: &Irq<CORE>,
         wait: &mut WaitTimer,
@@ -692,10 +695,7 @@ impl<'a> RawTransfer<'a> {
 
     /// Await a channel terminal notification. Check retirement with `try_complete`.
     /// Poll in unmasked thread mode with an IRQ-safe waker.
-    pub async fn terminal_notification<const CORE: u8>(
-        &mut self,
-        irq: &Irq<CORE>,
-    ) -> Result<(), Error> {
+    pub async fn terminal_notification(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
         if matches!(*self.state, State::Idle | State::Aborted) {
             return Ok(());
         }
@@ -705,7 +705,7 @@ impl<'a> RawTransfer<'a> {
     fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
         let state = &mut *self.state;
         if *state != State::Idle {
-            let result = observe(io, self.n, state, &mut self.terminal_status);
+            let result = observe::<CORE>(io, self.n, state, &mut self.terminal_status);
             if let Some(Err(Error::Bus(status))) = result {
                 self.stop_on_bus_error(io, status);
             }
@@ -729,7 +729,7 @@ impl<'a> RawTransfer<'a> {
     fn stop(&mut self, io: &mut impl Registers, reason: Error) -> Result<(), Error> {
         let state = &mut *self.state;
         if *state != State::Idle {
-            let result = request_stop(io, self.n, state, reason, &mut self.terminal_status);
+            let result = request_stop::<CORE>(io, self.n, state, reason, &mut self.terminal_status);
             self.result.get_or_insert(result);
         }
         match state {
@@ -763,7 +763,7 @@ impl<'a> RawTransfer<'a> {
         // never enters the completion loop. Bus errors go straight to bounded cleanup.
         let result = self.result.unwrap_or_else(|| {
             wait_block(io, end, |io| {
-                observe(io, self.n, self.state, &mut self.terminal_status)
+                observe::<CORE>(io, self.n, self.state, &mut self.terminal_status)
             })
         });
         match result {
@@ -784,7 +784,7 @@ impl<'a> RawTransfer<'a> {
     }
 }
 
-impl Drop for RawTransfer<'_> {
+impl<const CORE: u8> Drop for RawTransfer<'_, CORE> {
     fn drop(&mut self) {
         if *self.state == State::Active {
             let _ = self.try_cancel();
@@ -814,12 +814,18 @@ macro_rules! prepare_block {
 }
 
 macro_rules! enable_block {
-    ($io:ident, $n:ident, $state:ident, $c:ident $(, $before_enable:expr)?) => {{
+    ($io:ident, $n:ident, $state:ident, $c:ident, $phase:expr $(, $before_enable:expr)?) => {{
         $io.write_relaxed($c + ch::INTCLEAR, int::ALL);
-        $io.write_relaxed($c + ch::INTSIGNAL_ENA, 0);
+        let signal = if CORE < POLLING {
+            Irq::<CORE>::prepare($n, $phase)?;
+            int::TERMINAL
+        } else {
+            0
+        };
+        $io.write_relaxed($c + ch::INTSIGNAL_ENA, signal);
         $io.write_relaxed(
             $c + ch::INTSTATUS_ENA,
-            int::DMA_TFR_DONE | int::ALL_ERR | int::CH_SUSPENDED | int::CH_DISABLED | int::CH_ABORTED,
+            int::TERMINAL | int::CH_SUSPENDED,
         );
         // Complete CPU stores to the source before arming the channel.
         rp1_proto::barrier();
@@ -837,7 +843,7 @@ macro_rules! enable_block {
 }
 
 #[rp1_rt::isram]
-fn start_block(
+fn start_block<const CORE: u8>(
     io: &mut impl Registers,
     n: u8,
     state: &mut State,
@@ -878,7 +884,7 @@ fn start_block(
         c + ch::CFG_H,
         (u32::from(n) << cfg2::PRIORITY_SHIFT) | cfg2::HS_SEL_SRC | cfg2::HS_SEL_DST,
     );
-    enable_block!(io, n, state, c)
+    enable_block!(io, n, state, c, Phase::Payload)
 }
 
 struct Block {
@@ -892,11 +898,12 @@ struct Block {
 }
 
 #[inline(always)]
-fn program_block<R: Registers>(
+fn program_block<const CORE: u8, R: Registers>(
     io: &mut R,
     n: u8,
     state: &mut State,
     block: Block,
+    phase: Phase,
     before_enable: impl FnOnce(&mut R) -> Result<(), Error>,
 ) -> Result<(), Error> {
     prepare_block!(io, n, state, c, block.src.0, block.dst.0, block.count - 1);
@@ -913,24 +920,23 @@ fn program_block<R: Registers>(
         c + ch::CFG_H,
         (u32::from(n) << cfg2::PRIORITY_SHIFT) | block.cfg_h,
     );
-    enable_block!(io, n, state, c, before_enable(io))
+    enable_block!(io, n, state, c, phase, before_enable(io))
 }
 
 #[rp1_rt::isram]
-fn observe(
+fn observe<const CORE: u8>(
     io: &mut impl Registers,
     n: u8,
     state: &mut State,
-    terminal_status: &mut u32,
+    saved_status: &mut u32,
 ) -> Option<Result<(), Error>> {
-    let c = channel_base(n);
     // Read EN before status. A completion is accepted only with both pieces of evidence
     // and never from an IRQ notification.
     let idle = !enabled(io, n);
-    let status = io.read(c + ch::INTSTATUS);
+    let status = terminal_status::<CORE>(io, n);
     if status & int::CH_ABORTED != 0 {
         // The databook's CH_ABORT field warns that AXI transactions may remain outstanding.
-        *terminal_status = status;
+        *saved_status = status;
         *state = State::Aborted;
     }
     if *state == State::Aborted {
@@ -938,45 +944,62 @@ fn observe(
     }
 
     let fault = (status & int::ALL_ERR != 0).then_some(Err(Error::Bus(status)));
-    if idle && status & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0 {
-        io.write_relaxed(c + ch::INTCLEAR, int::ALL);
-        // All earlier writes by this channel to local SRAM precede later CPU accesses.
-        rp1_proto::barrier();
-        if io.read(c + ch::INTSTATUS) == 0 {
-            *terminal_status = status;
-            let completed = *state == State::Active && status & int::DMA_TFR_DONE != 0;
-            *state = State::Idle;
-            return Some(fault.unwrap_or(if completed {
-                Ok(())
-            } else {
-                Err(Error::Cancelled)
-            }));
-        }
-        // A failed ACK is ambiguous. Do not rearm on a later bare EN=0 observation.
+    if idle
+        && status & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0
+        && acknowledge_status::<CORE>(io, n, status)
+    {
+        *saved_status = status;
+        let completed = *state == State::Active && status & int::DMA_TFR_DONE != 0;
+        *state = State::Idle;
+        return Some(fault.unwrap_or(if completed {
+            Ok(())
+        } else {
+            Err(Error::Cancelled)
+        }));
     }
+    // A failed ACK is ambiguous. A later bare EN=0 is insufficient to rearm.
     fault
 }
 
+fn terminal_status<const CORE: u8>(io: &mut impl Registers, n: u8) -> u32 {
+    let status = io.read(channel_base(n) + ch::INTSTATUS);
+    if CORE < POLLING {
+        // Read the hardware first so an intervening ISR can preserve what it clears.
+        status | Irq::<CORE>::status(n)
+    } else {
+        status
+    }
+}
+
+fn acknowledge_status<const CORE: u8>(io: &mut impl Registers, n: u8, status: u32) -> bool {
+    if CORE < POLLING {
+        return Irq::<CORE>::acknowledge(io, n, status);
+    }
+    let c = channel_base(n);
+    io.write_relaxed(c + ch::INTCLEAR, int::ALL);
+    // Order the channel's earlier SRAM writes before later CPU accesses.
+    rp1_proto::barrier();
+    io.read(c + ch::INTSTATUS) == 0
+}
+
 #[rp1_rt::cold]
-fn request_stop(
+fn request_stop<const CORE: u8>(
     io: &mut impl Registers,
     n: u8,
     state: &mut State,
     reason: Error,
     terminal_status: &mut u32,
 ) -> Result<(), Error> {
-    let result = observe(io, n, state, terminal_status);
+    let result = observe::<CORE>(io, n, state, terminal_status);
     if *state != State::Active {
         return result.unwrap_or(Err(reason));
     }
     // CH_EN write enable affects this channel only. HW (2026-11-27): disable-only
     // produces a terminal status and stops local SRAM accesses (see docs/dma.md).
     // Never substitute CH_ABORT: the latter can leave work in the AXI fabric.
-    let c = channel_base(n);
-    io.write_relaxed(c + ch::INTSIGNAL_ENA, 0);
     io.write(BASE + common::CHEN, 1 << (n as u32 + common::CHEN_WE_SHIFT));
     *state = State::Stopping;
-    let stopped = observe(io, n, state, terminal_status);
+    let stopped = observe::<CORE>(io, n, state, terminal_status);
     result
         .or(stopped.filter(|result| *result != Err(Error::Cancelled)))
         .unwrap_or(Err(reason))
