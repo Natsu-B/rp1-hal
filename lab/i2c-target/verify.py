@@ -95,6 +95,17 @@ def verify(log):
         print(f"registers phase={phase} target={target} gc={gc} con={con:#x} hold={hold:#x} setup={setup}")
     require(not register_keys, f"missing register rows {register_keys}")
 
+    stretch = re.findall(
+        r"^TARGET_STRETCH phase=1 ctrl=([23]) scl_low_us=(\d+) stops=(\d+) service_us=(\d+)$",
+        log, re.M
+    )
+    require(sorted(controller for controller, *_ in stretch) == ["2", "3"],
+            f"missing or duplicate loaded stretch rows {stretch}")
+    for controller, low_us, stops, service_us in (map(int, row) for row in stretch):
+        require(100 <= low_us <= service_us < 1_000 and stops == 1,
+                f"stretch row {controller} {low_us} {stops} {service_us}")
+        print(f"controller={controller} scl_sampled_low_us={low_us} stops={stops} service_us={service_us}")
+
     for phase in range(2):
         matches = []
         for marker in ("BEGIN", "DONE"):

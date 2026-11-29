@@ -30,7 +30,6 @@ const ABSENT: Address7 = Address7::new_const::<0x2e>();
 const TRIGGER: *mut u32 = 0x2000_c028 as *mut u32;
 const LOAD: u32 = 0x4932_0002;
 const IDLE: u32 = 0x4932_0001;
-const HOLD_RELEASE: u32 = 0x4932_0010;
 const LENGTHS: [usize; 7] = [1, 2, 7, 8, 9, 16, 64];
 const TRANSFER_US: u32 = 15_000;
 const QUIET_US: u32 = 2_000;
@@ -195,7 +194,7 @@ enum Kind {
     Deadline,
     Filler,
     GeneralCall,
-    Hold,
+    Stretch,
 }
 
 impl Kind {
@@ -204,7 +203,7 @@ impl Kind {
             Self::Write | Self::Read => 10_000,
             Self::Restart => 1_000,
             Self::Nack | Self::Deadline | Self::Filler | Self::GeneralCall => 100,
-            Self::Hold => 1,
+            Self::Stretch => 1,
         }
     }
 }
@@ -227,13 +226,13 @@ fn rows(controller: u8, general_call: bool, phase: u32, mut run: impl FnMut(Row)
             Kind::Nack,
             Kind::Deadline,
             Kind::Filler,
-            Kind::Hold,
+            Kind::Stretch,
         ][..],
     };
     for khz in [400, 100] {
         for irq in [false, true] {
             for &kind in kinds {
-                if kind == Kind::Hold && (phase != 1 || khz != 100 || irq) {
+                if kind == Kind::Stretch && (phase != 1 || khz != 100 || irq) {
                     continue;
                 }
                 run(Row {
@@ -273,12 +272,8 @@ fn row_seed(row: Row, phase: u32) -> u32 {
         ^ row.kind as u32
 }
 
-fn begin(sync: &mut Sync, row: Row) {
+fn begin(sync: &mut Sync) {
     if sync.core == 0 {
-        if row.kind == Kind::Hold {
-            log!("TARGET_HOLD_AWAIT ctrl={}\n", row.controller).unwrap();
-            trigger(IDLE + u32::from(row.controller));
-        }
         for metric in [&RX_ISR, &RD_ISR, &RD_SERVICE, &TIMEOUT] {
             metric.reset();
         }
@@ -293,16 +288,7 @@ fn begin(sync: &mut Sync, row: Row) {
 
 fn finish(sync: &mut Sync, phase: u32, row: Row) {
     sync.meet();
-    if row.kind == Kind::Hold {
-        if sync.core == 0 {
-            log!("TARGET_HOLD_DONE ctrl={}\n", row.controller).unwrap();
-            // Keep the bus quiet until the host stops the edge capture.
-            trigger(HOLD_RELEASE + u32::from(row.controller));
-        }
-        sync.meet();
-        return;
-    }
-    if sync.core == 0 {
+    if sync.core == 0 && row.kind != Kind::Stretch {
         log!(
             "TARGET_ROW phase={} ctrl={} khz={} irq={} kind={} n={} stops={} nacks={} rx_n={} rx_max={} rd_n={} rd_max={} service_n={} service_max={} timeout_n={} timeout_max={} rx_thread_max={} rd_thread_max={} service_thread_max={}\n",
             phase, row.controller, row.khz, u32::from(row.irq), row.kind as u8, row.kind.count(),
@@ -325,7 +311,7 @@ fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
 ) {
     let peer = 5 - N;
     rows(N, general_call, phase, |row| {
-        begin(sync, row);
+        begin(sync);
         bus.polling()
             .set_speed(if row.khz == 100 {
                 Speed::Standard
@@ -342,7 +328,7 @@ fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
         let mut rx = [0; 64];
         let mut nacks = 0;
         for trial in 0..row.kind.count() {
-            let len = if row.kind == Kind::Hold {
+            let len = if row.kind == Kind::Stretch {
                 expected[0] = 0xaa;
                 1
             } else {
@@ -361,7 +347,7 @@ fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
                 Kind::Write | Kind::Nack | Kind::GeneralCall => {
                     transaction(bus, address, &mut [Operation::Write(&tx[..len])], peer)
                 }
-                Kind::Read | Kind::Hold => {
+                Kind::Read | Kind::Stretch => {
                     transaction(bus, address, &mut [Operation::Read(&mut rx[..len])], peer)
                 }
                 Kind::Restart => transaction(
@@ -383,7 +369,7 @@ fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
                 nacks += 1;
             } else {
                 result.unwrap();
-                if matches!(row.kind, Kind::Read | Kind::Restart | Kind::Hold) {
+                if matches!(row.kind, Kind::Read | Kind::Restart | Kind::Stretch) {
                     assert_eq!(&rx[..len], &expected[..len]);
                 }
                 if row.kind == Kind::Filler {
@@ -442,6 +428,27 @@ fn next<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
     }
 }
 
+fn stretch_low_us() -> u32 {
+    use rp1_hal::pac::{IO_BANK0, generated::io_bank0::RegisterBlock};
+
+    let bank = unsafe { &*IO_BANK0::PTR.cast::<RegisterBlock>() };
+    let sample = || {
+        for pin in [13, 23] {
+            assert!(!bank.gpio_status(pin).read().infrompad().bits());
+        }
+    };
+    // Bound the interval between the first and last low samples.
+    sample();
+    let start = now();
+    loop {
+        let elapsed = now().wrapping_sub(start);
+        sample();
+        if elapsed > 100 {
+            return elapsed - 1;
+        }
+    }
+}
+
 fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
     bus: &mut I2c<N, P, Target, Irq<N, CORE>>,
     timer: &mut WaitTimer,
@@ -450,14 +457,15 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
     general_call: bool,
 ) {
     rows(5 - N, general_call, phase, |row| {
-        begin(sync, row);
+        begin(sync);
         let mut seed = row_seed(row, phase);
         let mut tx = [0; 64];
         let mut reply = [0; 64];
         let mut rx = [0; 64];
         let mut stops = 0;
+        let mut stretch_us = 0;
         for i in 0..row.kind.count() {
-            let len = if row.kind == Kind::Hold {
+            let len = if row.kind == Kind::Stretch {
                 reply[0] = 0xaa;
                 1
             } else {
@@ -502,7 +510,7 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
             }
             if matches!(
                 row.kind,
-                Kind::Read | Kind::Restart | Kind::Filler | Kind::Hold
+                Kind::Read | Kind::Restart | Kind::Filler | Kind::Stretch
             ) {
                 let mut queued = 0;
                 let mut offered = false;
@@ -518,11 +526,8 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
                         };
                         assert_eq!(result, Err(TargetError::ReadUnanswered));
                     } else {
-                        if row.kind == Kind::Hold {
-                            let start = now();
-                            while now().wrapping_sub(start) <= 100 {
-                                core::hint::spin_loop();
-                            }
+                        if row.kind == Kind::Stretch {
+                            stretch_us = stretch_low_us();
                         }
                         assert!(queued < len);
                         let count = bus.write(&reply[queued..len]).unwrap();
@@ -541,6 +546,17 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
             }
             assert_eq!(event, Event::Stop);
             stops += 1;
+        }
+        if row.kind == Kind::Stretch {
+            log!(
+                "TARGET_STRETCH phase={} ctrl={} scl_low_us={} stops={} service_us={}\n",
+                phase,
+                row.controller,
+                stretch_us,
+                stops,
+                RD_SERVICE.max.load(Relaxed)
+            )
+            .unwrap();
         }
         TARGET_STOPS.store(stops, Relaxed);
         finish(sync, phase, row);

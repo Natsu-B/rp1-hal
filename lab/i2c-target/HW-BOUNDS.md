@@ -55,15 +55,15 @@ Require a wire NACK for a different low address byte and a correct write,
 event order and STOP at 0x32d. Capture each target's CON, SDA_HOLD and
 SDA_SETUP readbacks with general call disabled and enabled.
 
-During the loaded phase on each boot, use the ESP32 observer on GPIO34 (SCL)
-and GPIO4 (SDA), with both inputs floating. Capture a single 100 kHz read at
-0x2d yielding 0xaa in each direction. Keep the bus idle after the probe
-until the host stops the capture. Delay the reply by 100 µs to exercise
-RD_REQ clock stretching. Require a full decode, agreement with independent
-PCNT edge counts, at least 100 µs measured SCL low during RD_REQ, and at
-least 300 ns between the digital SCL falling edge and each of the four
-target SDA falling data edges after subtracting one 80 MHz capture tick.
-The digital probe gives bench edge timing at the ESP32 input thresholds.
+During the loaded phase on each boot, run a single 100 kHz read at 0x2d
+yielding 0xaa and one STOP in each direction. While RD_REQ holds the read
+pending, require RP1 GPIO13 and GPIO23 pad samples to remain low for at
+least 100 µs, with one RP1 timer tick deducted from the elapsed interval.
+
+Qualified SDA hold measurement is NOT RUN. On this wiring the ESP32
+timestamp and pulse counters disagree even for isolated reads, and the
+bench has no other qualified sub-microsecond capture for both signals.
+The register readback and host timing model remain required.
 
 I²C1 and the V7 peripherals and dual-core regressions retain their original
 payload and proof checks. Verify the ESP32 protocol counters around the
