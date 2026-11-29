@@ -56,7 +56,8 @@ pub(super) fn monitor() -> ! {
                 _ => break true,
             }
         };
-        let trace = capture(up);
+        // An interrupt across the OD write would widen the measured decay.
+        let trace = rp1_rt::interrupt::__primask_free(|| capture(up));
         for (target, value) in MONITOR.trace.iter().zip(trace) {
             target.store(value, Ordering::Relaxed);
         }
@@ -191,7 +192,7 @@ impl Fixture {
         wait: &mut WaitTimer,
         run: u32,
     ) -> Checked<Sm<0>> {
-        let pulse = pio_asm!(
+        let manual = pio_asm!(
             ".wrap_target",
             "again:",
             "mov y, status",
@@ -207,7 +208,51 @@ impl Fixture {
             "set pins, 0",
             ".wrap",
         );
-        let program = pio.install(&pulse.program).map_err(|_| "restart program")?;
+        let auto = pio_asm!(
+            "out pins, 1",
+            "out null, 31",
+            ".wrap_target",
+            "again:",
+            "jmp !osre receive",
+            "jmp again",
+            "receive:",
+            "out isr, 32",
+            "push noblock",
+            ".wrap",
+            "set pins, 1 [31]",
+        );
+        let mut token = token;
+        for (autopull, code, stale_offset) in
+            [(false, &manual.program, 8), (true, &auto.program, 6)]
+        {
+            let program = pio.install(code).map_err(|_| "restart program")?;
+            token = self.restart_sample(
+                token,
+                &program,
+                dma,
+                lease,
+                wait,
+                run,
+                autopull,
+                stale_offset,
+            )?;
+            program.uninstall().map_err(|_| "restart uninstall")?;
+        }
+        Ok(token)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restart_sample(
+        &mut self,
+        token: Sm<0>,
+        program: &InstalledProgram<'_>,
+        dma: &mut Dma<0>,
+        lease: &mut Lease<'_>,
+        wait: &mut WaitTimer,
+        run: u32,
+        autopull: bool,
+        stale_offset: u8,
+    ) -> Checked<Sm<0>> {
         let pins = Pins::new()
             .output(
                 self.output.take().ok_or("restart output held")?,
@@ -218,23 +263,26 @@ impl Fixture {
                 self.input.take().ok_or("restart input held")?,
                 PadConfig::INPUT_DEFAULT.with_pull(Pull::None),
             );
-        let (sm, mut rx, mut tx) = PIOBuilder::from_installed_program(&program)
+        let (sm, mut rx, mut tx) = PIOBuilder::from_installed_program(program)
             .clock_divisor_fixed_point(200, 0)
             .set_pins(12, 1)
+            .out_pins(12, 1)
+            .autopull(autopull)
             .pins(pins)
             .build(token)
             .map_err(|_| "restart build")?;
-        set_echo_tx_comparator(0)?;
+        if !autopull {
+            set_echo_tx_comparator(0)?;
+        }
         let entry = sm.instruction_address();
-        let stale = entry + 8; // SET PINS, 1
+        let stale = entry + stale_offset;
         let instr = ctrl(0, false) - 8;
         write(instr, u32::from(stale));
         check(
             sm.instruction_address() == stale,
             "restart stale PC fixture",
         )?;
-        check(tx.write(PREFILL), "restart stale shift word")?;
-        write(instr, 0x8080); // PULL NOBLOCK
+        write(instr, 0xa0eb); // MOV OSR, ~NULL
         write(instr, 0xa0c7); // MOV ISR, OSR
         write(instr, 0x8000); // PUSH NOBLOCK
         write(instr, 0xa0c7); // MOV ISR, OSR
@@ -244,49 +292,28 @@ impl Fixture {
         let seed = seed::<0>(run, 0, 257, false);
         prepare(lease, 257, seed, false)?;
         let mut endpoint = tx.into_dma(sm);
-        let mut transfer = dma_error(
-            dma.try_start_to_pio(lease, &mut endpoint),
-            "restart DMA start",
-        )?;
-        check(
-            read(BASE + common::CHEN) & 1 != 0
-                && read(dma_reg::<0>(ch::INTSTATUS)) == 0
-                && level(0, false) == 8,
-            "restart DMA in flight",
-        )?;
-        let start = tick();
-        dma_error(
-            transfer.cancel_until(wait, deadline(950)),
-            "restart DMA cancel",
-        )?;
-        let stop = tick();
-        let terminal = transfer.terminal_status();
-        let drain = transfer.tx_drain();
-        check(
-            terminal & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0,
-            "restart terminal",
-        )?;
-        check(
-            elapsed(start, stop) + 1 <= WINDOW && drain.pulls > 0,
-            "restart stop proof",
-        )?;
-        check(pad_safe() && !input_high(), "restart GPIO22 input")?;
-        write(CTRL22 + 0x2000, 1 << 28);
-        reclaim(transfer, Err(Error::Cancelled))?;
-        let (sm, tx) = endpoint
+        let proof = cancel_restart(dma, lease, &mut endpoint, wait)?;
+        let (mut sm, tx) = endpoint
             .try_into_inner()
             .map_err(|_| "restart TX reclaim")?;
-        let empty = tx.level();
         check(
-            empty == 0 && sm.instruction_address() == stale,
+            tx.level() == 0 && sm.instruction_address() == stale,
             "restart reclaimed state",
         )?;
-        check(
-            rx.read() == Some(PREFILL) && rx.read().is_none(),
-            "restart preserved RX",
-        )?;
+        check(rx.read() == Some(PREFILL), "restart preserved RX")?;
+        check(rx.is_empty(), "restart extra RX")?;
+        if autopull {
+            check(
+                read(ctrl(0, false) - 16) & (1 << 17) != 0,
+                "restart autopull restore",
+            )?;
+            // Read the reclaimed OSR before restarting the program.
+            write(instr, 0xa0c7); // MOV ISR, OSR
+            write(instr, 0x8000); // PUSH NOBLOCK
+            check(rx.read() == Some(0), "restart retained OSR")?;
+        }
         verify_memory(lease, 257, seed, false)?;
-        let (mut sm, error) = sm
+        let (rejected, error) = sm
             .start()
             .err()
             .ok_or("restart stale start accepted")?
@@ -295,52 +322,34 @@ impl Fixture {
             error == rp1_hal::Error::Precondition,
             "restart start refusal",
         )?;
+        sm = rejected;
         sm.restart();
         let pc = sm.instruction_address();
         check(pc == entry, "restart entry PC")?;
         let running = sm.start().map_err(|_| "restart start")?;
-        let observed_from = tick();
-        let observed = loop {
-            check(
-                !input_high() && read(STATUS22) & (FALL | RISE) == 0,
-                "restart stray edge",
-            )?;
-            let span = elapsed(observed_from, tick());
-            if span > WATCH {
-                break span - 1;
-            }
-        };
+        let observed = no_restart_edge()?;
         check(rx.is_empty(), "restart unsolicited echo")?;
 
         let next = seed ^ 0x1b79_a6cc;
-        prepare(lease, 1, next, false)?;
-        let mut endpoint = tx.into_dma(running);
-        let mut transfer = dma_error(
-            dma.try_start_to_pio(lease, &mut endpoint),
-            "restart reuse start",
-        )?;
-        dma_error(
-            transfer.wait_polling(deadline(COMPLETION)),
-            "restart reuse completion",
-        )?;
-        reclaim(transfer, Ok(()))?;
-        until(|| rx.level() != 0, COMPLETION)?;
-        let echo = rx.read().ok_or("restart missing echo")?;
-        let expected = word(next, 0);
-        check(
-            echo == expected && rx.read().is_none(),
-            "restart reuse data",
-        )?;
-        check(read(FDEBUG) & 0x0101_0101 == 0, "restart FDEBUG")?;
-        verify_memory(lease, 1, next, false)?;
-        let (sm, tx) = endpoint
-            .try_into_inner()
-            .map_err(|_| "restart reuse reclaim")?;
+        let echo = restart_echo(dma, lease, running, &mut rx, tx, next)?;
+        let RestartEcho {
+            sm,
+            tx,
+            value,
+            expected,
+        } = echo;
         let (token, mut pins) = sm.uninit(rx, tx);
         self.output = pins.take();
         self.input = pins.take();
-        program.uninstall().map_err(|_| "restart uninstall")?;
-        log!("PIO_TX_RESTART run={run} sm=0 start={start} stop={stop} terminal={terminal} pulls={} reopens={} stale={stale} entry={entry} pc={pc} empty={empty} observed={observed} echo={echo} expected={expected} refused=1 edges=0 guard=0 fdebug=0 reuse=1\n", drain.pulls, drain.reopens).unwrap();
+        let RestartStop {
+            start,
+            stop,
+            terminal,
+            pulls,
+            reopens,
+        } = proof;
+        let autopull = u8::from(autopull);
+        log!("PIO_TX_RESTART run={run} sm=0 autopull={autopull} osr_checked={autopull} start={start} stop={stop} terminal={terminal} pulls={pulls} reopens={reopens} stale={stale} entry={entry} pc={pc} empty=0 observed={observed} echo={value} expected={expected} refused=1 edges=0 guard=0 fdebug=0 reuse=1\n").unwrap();
         Ok(token)
     }
 
@@ -423,7 +432,11 @@ impl Fixture {
                 reopens = drain.reopens;
                 pulls = drain.pulls;
                 if let Err(error) = decision {
-                    log!("PIO_S1_STOP_FAIL run={run} up={} trial={trial} error={error:?} trace={trace:?}\n", u8::from(up)).unwrap();
+                    log!(
+                        "PIO_S1_STOP_FAIL run={run} up={} trial={trial} error={error:?}\n",
+                        u8::from(up)
+                    )
+                    .unwrap();
                     return Err("pulse DMA stop");
                 }
                 reclaim(transfer, Err(Error::Cancelled))?;
@@ -455,4 +468,113 @@ fn edge(high: bool, limit: u32) -> Checked<(u32, u32)> {
         lower = before;
     }
     Err("pulse edge")
+}
+
+struct RestartStop {
+    start: u32,
+    stop: u32,
+    terminal: u32,
+    pulls: u16,
+    reopens: u16,
+}
+
+fn cancel_restart(
+    dma: &mut Dma<0>,
+    lease: &mut Lease<'_>,
+    endpoint: &mut rp1_hal::dma::PioTx<'_, '_, 0, FifoIrq>,
+    wait: &mut WaitTimer,
+) -> Checked<RestartStop> {
+    let mut transfer = dma_error(dma.try_start_to_pio(lease, endpoint), "restart DMA start")?;
+    check(
+        read(BASE + common::CHEN) & 1 != 0
+            && read(dma_reg::<0>(ch::INTSTATUS)) == 0
+            && level(0, false) == 8,
+        "restart DMA in flight",
+    )?;
+    let start = tick();
+    dma_error(
+        transfer.cancel_until(wait, deadline(950)),
+        "restart DMA cancel",
+    )?;
+    let stop = tick();
+    let terminal = transfer.terminal_status();
+    let drain = transfer.tx_drain();
+    check(
+        terminal & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0,
+        "restart terminal",
+    )?;
+    check(
+        elapsed(start, stop) + 1 <= WINDOW && drain.pulls > 0,
+        "restart stop proof",
+    )?;
+    check(pad_safe() && !input_high(), "restart GPIO22 input")?;
+    write(CTRL22 + 0x2000, 1 << 28);
+    reclaim(transfer, Err(Error::Cancelled))?;
+    Ok(RestartStop {
+        start,
+        stop,
+        terminal,
+        pulls: drain.pulls,
+        reopens: drain.reopens,
+    })
+}
+
+fn no_restart_edge() -> Checked<u32> {
+    let observed_from = tick();
+    loop {
+        check(
+            !input_high() && read(STATUS22) & (FALL | RISE) == 0,
+            "restart stray edge",
+        )?;
+        let span = elapsed(observed_from, tick());
+        if span > WATCH {
+            return Ok(span - 1);
+        }
+    }
+}
+
+struct RestartEcho<'program, 'pio> {
+    sm: StateMachine<'program, 'pio, 0, Stopped>,
+    tx: Tx<0, FifoIrq>,
+    value: u32,
+    expected: u32,
+}
+
+fn restart_echo<'program, 'pio>(
+    dma: &mut Dma<0>,
+    lease: &mut Lease<'_>,
+    running: StateMachine<'program, 'pio, 0, rp1_hal::pio::Running>,
+    rx: &mut Rx<0, FifoIrq>,
+    tx: Tx<0, FifoIrq>,
+    seed: u32,
+) -> Checked<RestartEcho<'program, 'pio>> {
+    prepare(lease, 1, seed, false)?;
+    let mut endpoint = tx.into_dma(running);
+    let mut transfer = dma_error(
+        dma.try_start_to_pio(lease, &mut endpoint),
+        "restart reuse start",
+    )?;
+    dma_error(
+        transfer.wait_polling(deadline(COMPLETION)),
+        "restart reuse completion",
+    )?;
+    reclaim(transfer, Ok(()))?;
+    until(|| rx.level() != 0, COMPLETION)?;
+    let value = rx.read().ok_or("restart missing echo")?;
+    let expected = word(seed, 0);
+    check(
+        value == expected && rx.read().is_none(),
+        "restart reuse data",
+    )?;
+    check(read(FDEBUG) & 0x0101_0101 == 0, "restart FDEBUG")?;
+    verify_memory(lease, 1, seed, false)?;
+    let (sm, tx) = endpoint
+        .try_into_inner()
+        .map_err(|_| "restart reuse reclaim")?;
+    Ok(RestartEcho {
+        sm,
+        tx,
+        value,
+        expected,
+    })
 }

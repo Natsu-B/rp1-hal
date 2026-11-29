@@ -96,11 +96,13 @@ class GateD(unittest.TestCase):
                             " sar=104 source=100 reopens=1 pulls=24 quiet=100 reclaim_quiet=100"
                             " empty=0 reuse_words=7 guard=0 fdebug=0 late=0 reuse=1"
                         )
-            lines.append(
-                f"PIO_TX_RESTART run={run} sm=0 start=1 stop=214 terminal=1073741824 pulls=24 reopens=0"
-                " stale=29 entry=21 pc=21 empty=0 observed=1000 echo=42 expected=42 refused=1"
-                " edges=0 guard=0 fdebug=0 reuse=1"
-            )
+            for autopull in (0, 1):
+                lines.append(
+                    f"PIO_TX_RESTART run={run} sm=0 autopull={autopull} osr_checked={autopull}"
+                    " start=1 stop=214 terminal=1073741824"
+                    " pulls=24 reopens=0 stale=29 entry=21 pc=21 empty=0 observed=1000"
+                    " echo=42 expected=42 refused=1 edges=0 guard=0 fdebug=0 reuse=1"
+                )
             for kind, count in (("ref", 8), ("cal", 16), ("tx", 8)):
                 for up in (0, 1):
                     if kind == "ref" and up:
@@ -111,13 +113,31 @@ class GateD(unittest.TestCase):
                             f" pad={136 if up else 132} oe=32768 ctrl=0 edges={0 if up else 1048576}"
                             f" rise_lo=0 rise_hi=1 od_lo={579 if kind == 'ref' else 20}"
                             f" od_hi={580 if kind == 'ref' else 21} pulls={24 if kind == 'tx' else 0}"
-                            " reached=24 observed=1024 active=1 order=1 terminal=1073741824"
+                            f" reached=24 observed=1024 active={int(kind == 'tx')} order={int(kind == 'tx')}"
+                            " terminal=1073741824"
                             " cancel_lo=20 cancel_hi=45"
                         )
             lines.append(f"PIO_TX_END run={run} pass=1 start=0 end=29 error=None")
-        good = "\n".join(lines)
+        def seal(output):
+            sequenced, sequence = [], 0
+            for line in output.splitlines():
+                if line.startswith(("PIO_TX_ABORT ", "PIO_TX_FULL ")):
+                    line += f" seq={sequence}"
+                    line += f" sum={tx_verifier.matrix_checksum(line)}"
+                    sequence += 1
+                if line.startswith("PIO_TX_END "):
+                    sequence = 0
+                sequenced.append(line)
+            return "\n".join(sequenced)
+
+        payload = "\n".join(lines)
+        good = seal(payload)
         with contextlib.redirect_stdout(io.StringIO()):
             tx_verifier.verify(good)
+            with self.assertRaises(AssertionError):
+                tx_verifier.verify(good.replace("prefix=1", "prefix=2", 1))
+            with self.assertRaises(AssertionError):
+                tx_verifier.verify("\n".join(good.splitlines()[1:]))
             for old, new in (
                 ("terminal=1073741824", "terminal=2147483648"),
                 ("stop=7", "stop=1001"),
@@ -132,7 +152,7 @@ class GateD(unittest.TestCase):
                 ("active=1 order=1", "active=1 order=0"),
             ):
                 with self.subTest(new=new), self.assertRaises(AssertionError):
-                    tx_verifier.verify(good.replace(old, new))
+                    tx_verifier.verify(seal(payload.replace(old, new, 1)))
 
 
 if __name__ == "__main__":

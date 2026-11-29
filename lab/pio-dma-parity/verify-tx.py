@@ -11,15 +11,29 @@ DONE = 1 << 1
 ABORTED = 1 << 31
 FALL = 1 << 20
 WORDS = (1, 7, 8, 9, 257)
+MATRIX_RECORDS = 600
+DECAY_LIMITS = (15, 6)
+
+
+def matrix_checksum(payload):
+    checksum = 0x811C9DC5
+    for byte in payload.encode("ascii"):
+        checksum = ((checksum ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return str(checksum)
 
 
 def verify(output):
     ends, aborts, full, restarts, pulses = {}, {}, {}, {}, {}
+    sequence = {1: 0, 2: 0}
     for line in without_printk(output).splitlines():
         if line.startswith(("PIO_TX_CANCEL_FAIL ", "PIO_S1_STOP_FAIL ")):
             raise ValueError(line)
         if not line.startswith(("PIO_TX_END ", "PIO_TX_ABORT ", "PIO_TX_FULL ", "PIO_TX_RESTART ", "PIO_S1 ")):
             continue
+        matrix = line.startswith(("PIO_TX_ABORT ", "PIO_TX_FULL "))
+        if matrix:
+            line, _, checksum = line.rpartition(" sum=")
+            assert matrix_checksum(line) == checksum, (line, checksum)
         tag, *fields = line.split()
         row = dict(field.split("=", 1) for field in fields)
         if tag == "PIO_TX_END":
@@ -27,6 +41,9 @@ def verify(output):
         kind = row.pop("kind", "")
         row = {name: int(value) for name, value in row.items()}
         run = row["run"]
+        if matrix:
+            assert run == len(ends) + 1 and row.pop("seq") == sequence[run], (sequence, row)
+            sequence[run] += 1
         if tag == "PIO_TX_END":
             entries, key = ends, run
         elif tag == "PIO_TX_ABORT":
@@ -34,12 +51,14 @@ def verify(output):
         elif tag == "PIO_TX_FULL":
             entries, key = full, (run, row["sm"], row["capacity"], row["trial"])
         elif tag == "PIO_TX_RESTART":
-            entries, key = restarts, run
+            entries, key = restarts, (run, row["autopull"])
         else:
             entries, key = pulses, (run, kind, row["up"], row["trial"])
         assert key not in entries, key
         entries[key] = row
 
+    assert sequence == {1: MATRIX_RECORDS, 2: MATRIX_RECORDS}, sequence
+    print(f"PIO_TX_MATRIX_VERIFY run1={sequence[1]} run2={sequence[2]} checksum=fnv1a32")
     stop_max = 0
     full_max = {8: 0, 16: 0}
     full_pulls = {8: [], 16: []}
@@ -75,25 +94,33 @@ def verify(output):
                     assert row["reuse_words"] == 7, row
                     check_reuse(row)
                     full_pulls[capacity].append(row["pulls"])
-        row = restarts.pop(run)
-        restart_stop = check_stop(row)
-        assert row["sm"] == 0 and row["pulls"] > 0 and 0 <= row["entry"] == row["pc"] < row["stale"] <= 31, row
-        assert row["refused"] == row["reuse"] == 1 and row["observed"] >= 1000, row
-        assert row["empty"] == row["edges"] == row["guard"] == row["fdebug"] == 0, row
-        assert row["echo"] == row["expected"], row
-        print(f"PIO_TX_RESTART_VERIFY run={run} stop_us={restart_stop} pulls={row['pulls']} observed_us={row['observed']} edges=0 reuse=1")
+        for autopull in (0, 1):
+            row = restarts.pop((run, autopull))
+            restart_stop = check_stop(row)
+            assert row["sm"] == 0 and row["pulls"] > 0 and 0 <= row["entry"] == row["pc"] < row["stale"] <= 31, row
+            assert row["osr_checked"] == autopull, row
+            assert row["refused"] == row["reuse"] == 1 and row["observed"] >= 1000, row
+            assert row["empty"] == row["edges"] == row["guard"] == row["fdebug"] == 0, row
+            assert row["echo"] == row["expected"], row
+            print(f"PIO_TX_RESTART_VERIFY run={run} autopull={autopull} stop_us={restart_stop} "
+                  f"pulls={row['pulls']} observed_us={row['observed']} edges=0 "
+                  f"osr_checked={row['osr_checked']} reuse=1")
         reference = [
             elapsed(row["rise_hi"], row["od_lo"]) - 1
             for row in (pulses.pop((run, "ref", 0, i)) for i in range(8))
         ]
         assert min(reference) > 0, reference
         for up in (0, 1):
-            measured = [check_pulse(pulses.pop((run, "cal", up, i)), up) for i in range(16)]
-            limit = max(measured) + 2
-            assert limit <= 20, (run, up, measured)
+            calibration = [pulses.pop((run, "cal", up, i)) for i in range(16)]
+            measured = [check_pulse(row, up) for row in calibration]
+            calibration_limit = max(measured) + 2
+            assert calibration_limit <= 20, (run, up, measured)
+            limit = min(calibration_limit, DECAY_LIMITS[up])
+            brackets = [elapsed(row["od_lo"], row["od_hi"]) for row in calibration]
             widths, decay, pulls = [], [], []
             for i in range(8):
                 row = pulses.pop((run, "tx", up, i))
+                brackets.append(elapsed(row["od_lo"], row["od_hi"]))
                 upper = check_pulse(row, up)
                 assert upper <= limit, (limit, row)
                 assert row["active"] == row["order"] == 1, row
@@ -107,7 +134,8 @@ def verify(output):
                     assert width < min(reference), (min(reference), row)
                     widths.append(width)
             print(f"PIO_S1_VERIFY run={run} up={up} calibration_us={min(measured)}..{max(measured)} "
-                  f"limit_us={limit} decay_upper_us={max(decay)} reference_lower_us={min(reference)} "
+                  f"calibration_limit_us={calibration_limit} limit_us={limit} "
+                  f"od_bracket_max_us={max(brackets)} decay_upper_us={max(decay)} reference_lower_us={min(reference)} "
                   f"truncated_upper_us={max(widths, default=0)} pulls={min(pulls)}..{max(pulls)}")
     assert not (ends or aborts or full or restarts or pulses), (ends, aborts, full, restarts, pulses)
     print(f"PIO_TX_VERIFY aborts=400 reopen_only=400 reuse=400 stop_max_us={stop_max}")

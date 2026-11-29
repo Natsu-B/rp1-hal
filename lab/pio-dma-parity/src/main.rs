@@ -205,6 +205,7 @@ fn main_tx(core: Proc1, p: rp1::Proc1Resources) -> ! {
                 tx_matrix::Channels {
                     deep: &mut dma.ch0,
                     shallow: &mut dma.ch7,
+                    sequence: 0,
                 },
                 &mut lease,
                 &mut wait,
@@ -886,18 +887,24 @@ fn quarantine<const SM: u8>(
 }
 
 // Proc0 logs before launch, then proc1 is the sole UART0 writer.
-fn write_log(args: core::fmt::Arguments<'_>) -> core::fmt::Result {
-    struct Uart;
-    impl core::fmt::Write for Uart {
-        fn write_str(&mut self, text: &str) -> core::fmt::Result {
-            const UART: usize = 0x4003_0000;
-            for byte in text.bytes() {
-                until(|| read(UART + 0x18) & (1 << 5) == 0, 10_000)
-                    .map_err(|_| core::fmt::Error)?;
-                write(UART, u32::from(byte));
+const UART: usize = 0x4003_0000;
+
+struct Uart(Option<u32>);
+
+impl core::fmt::Write for Uart {
+    #[inline(never)]
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        for byte in text.bytes() {
+            until(|| read(UART + 0x18) & (1 << 5) == 0, 10_000).map_err(|_| core::fmt::Error)?;
+            write(UART, u32::from(byte));
+            if let Some(sum) = &mut self.0 {
+                *sum = (*sum ^ u32::from(byte)).wrapping_mul(0x0100_0193);
             }
-            Ok(())
         }
+        Ok(())
     }
-    core::fmt::write(&mut Uart, args)
+}
+
+fn write_log(args: core::fmt::Arguments<'_>) -> core::fmt::Result {
+    core::fmt::write(&mut Uart(None), args)
 }

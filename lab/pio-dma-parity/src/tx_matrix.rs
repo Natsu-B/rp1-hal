@@ -1,4 +1,5 @@
 use super::*;
+use core::fmt;
 use rp1_hal::{
     gpio::PadConfig,
     pio::{Buffers, InitialOutput, PIO, Pins, PioPin, pio_asm},
@@ -14,6 +15,7 @@ const QUIET_US: u32 = 100;
 pub(super) struct Channels<'a> {
     pub deep: &'a mut Dma<0>,
     pub shallow: &'a mut Dma<7>,
+    pub sequence: u32,
 }
 
 impl Channels<'_> {
@@ -163,7 +165,8 @@ fn abort<'p, 'io, const SM: u8>(
     )?;
     reclaim(transfer, Ok(()))?;
     (sm, tx) = endpoint.try_into_inner().map_err(|_| "TX reuse claim")?;
-    sample.verify_reuse(lease, reuse, stop)?;
+    sample.verify_reuse(lease, reuse, stop, dma.sequence)?;
+    dma.sequence += 1;
     Ok((sm, tx))
 }
 
@@ -265,7 +268,7 @@ impl Sample {
         let reopens = drain.reopens;
         let pulls = drain.pulls;
         if let Err(error) = result {
-            log!("PIO_TX_CANCEL_FAIL run={run} sm={sm} channel={channel} capacity={capacity} words={n} trial={trial} start={start} stop={stop} error={error:?} reopens={reopens} pulls={pulls} enabled={enabled} status={status} data={data} sar={sar} source={source} entry={entry} level={} terminal={terminal}\n", tx_level(sm)).unwrap();
+            log!("PIO_TX_CANCEL_FAIL run={run} sm={sm} words={n} trial={trial} error={error:?} pulls={pulls} terminal={terminal}\n").unwrap();
             return Err("TX abort unproven");
         }
         check(
@@ -341,7 +344,13 @@ impl Sample {
     }
 
     #[inline(never)]
-    fn verify_reuse(&self, lease: &mut Lease<'_>, reuse: Reuse, proof: Stop) -> Checked<()> {
+    fn verify_reuse(
+        &self,
+        lease: &mut Lease<'_>,
+        reuse: Reuse,
+        proof: Stop,
+        seq: u32,
+    ) -> Checked<()> {
         let Self {
             run,
             sm,
@@ -383,9 +392,22 @@ impl Sample {
             prefix,
         } = proof;
         let tag = if full { "PIO_TX_FULL" } else { "PIO_TX_ABORT" };
-        log!("{tag} run={run} sm={sm} channel={channel} capacity={capacity} words={n} trial={trial} start={start} stop={stop} terminal={terminal} prefix={prefix} marker={markers} en={enabled} status={status} dmac_data={data} sar={sar} source={source} entry={entry} reopens={reopens} pulls={pulls} queued={queued} quiet={quiet} empty=0 reclaim_quiet={reclaim_quiet} reuse_words={reuse_words} guard=0 fdebug=0 late=0 reuse=1\n").unwrap();
-        Ok(())
+        record(format_args!(
+            "{tag} run={run} seq={seq} sm={sm} channel={channel} capacity={capacity} words={n} trial={trial} start={start} stop={stop} terminal={terminal} prefix={prefix} marker={markers} en={enabled} status={status} dmac_data={data} sar={sar} source={source} entry={entry} reopens={reopens} pulls={pulls} queued={queued} quiet={quiet} empty=0 reclaim_quiet={reclaim_quiet} reuse_words={reuse_words} guard=0 fdebug=0 late=0 reuse=1"
+        ))
     }
+}
+
+#[inline(never)]
+fn record(args: fmt::Arguments<'_>) -> Checked<()> {
+    let mut uart = Uart(Some(0x811c_9dc5));
+    fmt::write(&mut uart, args).map_err(|_| "TX row UART")?;
+    log!(" sum={}\n", uart.0.unwrap()).map_err(|_| "TX checksum UART")?;
+    // Leave a gap after the last stop bit for the USB serial receiver.
+    until(|| read(UART + 0x18) & (1 << 3) == 0, 10_000)?;
+    Timer::new()
+        .delay_polling(Duration::micros(2_000))
+        .map_err(|_| "TX UART pacing timer")
 }
 
 fn quiet_level(sm: u8, expected: u32) -> Checked<u32> {
