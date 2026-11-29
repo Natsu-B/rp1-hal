@@ -158,9 +158,10 @@ The ISR masks the selected source and signals WFE. Thread mode observes
 the retained latch, and multiple reloads during a wait can coalesce.
 Timeout retires the interrupt enable and leaves the channel running.
 
-**HW · diagnostic.** PWM0 on proc1 and PWM1 on proc0 each delivered
-reloads from all four channels at 1 kHz, with deadline retirement and re-arm
-during Linux idle and load. The counters ran with their pads detached.
+**HW · 2026-11-30, diagnostic.** Both owner assignments delivered
+reloads from all four channels of PWM0 and PWM1 at 1 kHz. Deadline
+retirement and re-arm passed during Linux idle and load with the pads
+detached.
 
 Call `wait_reload_polling_until(end)` for explicit polling of the same
 latch. Set `custom_pwm0_handler = true` or `custom_pwm1_handler = true` to
