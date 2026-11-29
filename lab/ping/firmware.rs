@@ -195,6 +195,7 @@ impl Probe {
     }
 }
 
+#[rp1_rt::cold]
 fn pause() {
     let timer = rp1_hal::timer::Timer::new();
     let start = timer.now_32().ticks();

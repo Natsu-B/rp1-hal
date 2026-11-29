@@ -579,7 +579,7 @@ fn in_tree_declarations_have_stable_notes() {
         (
             "lab/ping/dual-core-legacy.toml",
             &[],
-            "f795afa51c0cba09b28342b56bfc87e737e6344a0f66b4d446b3026139b68543",
+            "b1a10b4478d419c795c23c55d3a01d3fdb9e6a348640e915ba3a1e033762f28e",
         ),
         (
             "lab/shm-firmware/Cargo.toml",

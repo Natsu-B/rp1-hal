@@ -382,6 +382,7 @@ fn wait_device<const CORE: u8>(
     })
 }
 
+#[inline(never)]
 fn ready(io: &mut impl Io, mask: u32) -> Option<Result<u32, Error>> {
     let status = io.read(RISR);
     (status & mask != 0).then(|| {

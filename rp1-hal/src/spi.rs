@@ -632,6 +632,7 @@ const FIFO_ERRORS: u32 = int::RXOI | int::RXUI | int::TXOI;
 const ERRORS: u32 = FIFO_ERRORS | int::MSTI;
 const IDLE: u32 = sr::BUSY | sr::TFE;
 
+#[inline(never)]
 fn error(status: u32) -> Result<(), Error> {
     if status & FIFO_ERRORS != 0 {
         Err(Error::Overrun)

@@ -3,8 +3,15 @@ use std::path::Path;
 
 fn main() {
     let legacy = cfg!(any(feature = "legacy", feature = "ping-poll"));
+    let lab_startup_poll = cfg!(any(
+        feature = "ping-test",
+        feature = "baseline-irq",
+        feature = "gpio-link-test",
+        feature = "custom-link-test"
+    )) && !cfg!(feature = "legacy");
     for (name, enabled) in [
         ("irq_link", !legacy),
+        ("managed_startup", !lab_startup_poll),
         ("irq_default", !legacy && !cfg!(feature = "ping-test")),
         ("legacy_irq", legacy && !cfg!(feature = "ping-poll")),
     ] {

@@ -56,7 +56,7 @@ mod heartbeat;
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
-    #[cfg(not(irq_link))]
+    #[cfg(any(managed_startup, not(irq_link)))]
     let mut p = p;
     // Clocks (200 MHz clk_sys), Linux's blocks, the log, the PCIe endpoint (waits for Linux's
     // probe, about 3 s after RP1 starts) and the SCMI clock server.
@@ -74,7 +74,6 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     let bss = bss_check(0xb55_0000 | private);
     log!("proc0 ready private={} bss=0x{:x}\n", private, bss).unwrap();
     LOCAL.get(&core).set(1);
-    // This bounded startup probe shares the ISRAM budget with the v3 reply loop.
     let mut bus = p
         .spi0
         .init(
@@ -83,9 +82,9 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         )
         .unwrap();
     let frequency = bus.frequency().raw();
-    #[cfg(not(irq_link))]
+    #[cfg(managed_startup)]
     let spi = bus.blocking(&mut p.wait_timer);
-    #[cfg(irq_link)]
+    #[cfg(not(managed_startup))]
     let spi = bus.polling();
     let mut device = rp1_hal::spi::Device::new(spi, p.pins.gpio8);
     let mut id = [0u8; 2];
@@ -114,8 +113,21 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
             .expect("SHM enable failed");
     }
     #[cfg(not(irq_link))]
-    rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1)
-        .expect("SHM enable failed");
+    loop {
+        match rp1::link::try_enable(&mut sys.pcie) {
+            Ok(_) => break,
+            Err(rp1_link::EnableError::NotRequested) => {
+                assert_eq!(
+                    rp1_hal::platform::pcie_state(),
+                    rp1_hal::platform::PcieState::Up
+                );
+                p.wait_timer
+                    .delay(10.millis())
+                    .expect("startup timer failed");
+            }
+            Err(error) => panic!("SHM enable failed: {error:?}"),
+        }
+    }
 
     let mut rx = VALUES.consumer(&mut core);
     #[cfg(feature = "ping-poll")]
@@ -146,6 +158,8 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
 
 #[entry(proc1)]
 fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
+    #[cfg(managed_startup)]
+    let mut p = p;
     #[cfg(all(irq_link, feature = "ping-test"))]
     let startup_end = rp1_hal::timer::Deadline::after(10.secs()).unwrap();
     let private = PRIVATE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -155,7 +169,9 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
     // platform init published (proc0 launches proc1 only after that, so no wait).
     let clocks = rp1_hal::clocks::Clocks::wait_from_proc0(&core, 10.millis()).unwrap();
     let mut adc = p.adc.init(&clocks).unwrap();
-    // One bounded startup check before serving the link.
+    #[cfg(managed_startup)]
+    let temperature = adc.blocking(&mut p.wait_timer).read_temperature().unwrap();
+    #[cfg(not(managed_startup))]
     let temperature = adc.read_temperature_polling().unwrap();
     log!("proc1 temp_mc={temperature}\n").unwrap();
     let _i2c = p.i2c1.init(&clocks, rp1_hal::i2c::Speed::Standard).unwrap();
@@ -235,12 +251,7 @@ fn run_irq_link(
         #[cfg(feature = "baseline-irq")]
         probe.report();
         // Relay the other core's terminal status. The next event retries a failed pulse.
-        if let Err(error) = owner.pulse_terminals()
-            && !pulse_error_logged
-        {
-            pulse_error_logged = true;
-            let _ = log!("terminal IRQ failed: {error:?}\n");
-        }
+        relay_terminals(&mut owner, &mut pulse_error_logged);
         // Both endpoints share the doorbell. Arm both before sleeping.
         if rpc == Progress::Idle && echo == Progress::Idle && !cfg!(feature = "baseline-poll") {
             #[cfg(feature = "baseline-irq")]
@@ -248,6 +259,17 @@ fn run_irq_link(
             #[cfg(not(feature = "baseline-irq"))]
             rp1_rt::wait_for_event();
         }
+    }
+}
+
+#[cfg(irq_default)]
+#[rp1_rt::cold]
+fn relay_terminals(owner: &mut rp1_link::notify::VectorOwner, logged: &mut bool) {
+    if let Err(error) = owner.pulse_terminals()
+        && !*logged
+    {
+        *logged = true;
+        let _ = log!("terminal IRQ failed: {error:?}\n");
     }
 }
 
