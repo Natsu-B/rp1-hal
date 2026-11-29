@@ -180,15 +180,62 @@ macro_rules! campaign {
             }
             #[cfg(feature = "register-diagnostic")]
             {
-                let (machine, _rx, fifo) = PIOBuilder::from_installed_program(&tx)
+                let (machine, rx_fifo, fifo) = PIOBuilder::from_installed_program(&tx)
                     .clock_divisor_fixed_point(4, 0)
                     .build(tokens.0)
                     .ok()
                     .unwrap();
                 register_diagnostic::run(&mut rig.pool);
-                let result = rig
-                    .late_and_fault(&mut dma.ch0, &mut dma.ch7)
-                    .and_then(|()| rig.cancel_held_tx(&mut dma.ch0, &mut fifo.into_dma(machine)));
+                let result = (|| {
+                    let mut tx_fifo = fifo.into_dma(machine);
+                    rig.late_and_fault(&mut dma.ch0, &mut dma.ch7)?;
+                    rig.late_copy(&mut dma.ch0, 0)?;
+                    rig.late_copy(&mut dma.ch7, 7)?;
+                    rig.late_pio(
+                        0,
+                        tx.offset(),
+                        true,
+                        &mut TxTrial {
+                            channel: &mut dma.ch0,
+                            tx: &mut tx_fifo,
+                        },
+                    )?;
+                    rig.late_pio(
+                        7,
+                        tx.offset(),
+                        true,
+                        &mut TxTrial {
+                            channel: &mut dma.ch7,
+                            tx: &mut tx_fifo,
+                        },
+                    )?;
+                    rig.cancel_held_tx(&mut dma.ch0, &mut tx_fifo)?;
+                    let (machine, fifo) = tx_fifo.try_into_inner().map_err(|_| "late TX held")?;
+                    let (token, _) = machine.uninit(rx_fifo, fifo);
+                    let (_machine, rx_fifo, _tx) = PIOBuilder::from_installed_program(&rx)
+                        .clock_divisor_fixed_point(4, 0)
+                        .build(token)
+                        .map_err(|_| "late RX build")?;
+                    let mut rx_fifo = rx_fifo.into_dma();
+                    rig.late_pio(
+                        0,
+                        rx.offset(),
+                        false,
+                        &mut RxTrial {
+                            channel: &mut dma.ch0,
+                            rx: &mut rx_fifo,
+                        },
+                    )?;
+                    rig.late_pio(
+                        7,
+                        rx.offset(),
+                        false,
+                        &mut RxTrial {
+                            channel: &mut dma.ch7,
+                            rx: &mut rx_fifo,
+                        },
+                    )
+                })();
                 log!(
                     "D_IRQ_HAL_DIAGNOSTIC core={OWNER} pass={} error={}\n",
                     u8::from(result.is_ok()),
@@ -414,6 +461,48 @@ impl Trial<'_> {
             "PIO retire",
         )
     }
+}
+
+#[cfg(feature = "register-diagnostic")]
+fn check_latched(channel: u8) -> Checked<()> {
+    check(
+        until(500, || observe::notices(channel) == 1),
+        "late terminal",
+    )?;
+    check(
+        observe::entries() == 1 && read(0xe000_e204) & (1 << 8) == 0,
+        "late terminal repend",
+    )
+}
+
+#[cfg(feature = "register-diagnostic")]
+fn check_late_result(capture: &observe::Capture, channel: u8, pio: bool) -> Checked<()> {
+    let i = usize::from(channel);
+    let [lo, hi, arrival] = [capture.before[i], capture.after[i], capture.arrival[i]];
+    check(
+        hi != 0 && hi.wrapping_sub(lo) < 50 && arrival.wrapping_sub(lo) < 50,
+        "late terminal bracket",
+    )?;
+    check(
+        capture.notices[i] == 1
+            && capture.notices.iter().sum::<u32>() == 1
+            && capture.acks[i] == u32::from(pio)
+            && capture.other == 0
+            && observe::wakes(channel) == 0,
+        "late delivery proof",
+    )
+}
+
+#[cfg(feature = "register-diagnostic")]
+fn log_late(target: &str, mode: Mode, ch: u8, words: usize, capture: &observe::Capture) {
+    let mode = if mode == Mode::Blocking {
+        "wfe"
+    } else {
+        "async"
+    };
+    let i = usize::from(ch);
+    let [lo, hi, arrival] = [capture.before[i], capture.after[i], capture.arrival[i]];
+    log!("D_IRQ_LATE core={OWNER} target={target} mode={mode} ch={ch} words={words} lo={lo} hi={hi} isr={arrival}\n").unwrap();
 }
 
 fn check(ok: bool, stage: &'static str) -> Checked<()> {
@@ -705,6 +794,90 @@ impl Rig<'_> {
             u8::from(fault_live != 0)
         )
         .unwrap();
+        Ok(())
+    }
+
+    #[cfg(feature = "register-diagnostic")]
+    fn late_copy(&mut self, bench: &mut dyn CopyTrial, channel: u8) -> Checked<()> {
+        let [mut src, mut dst] = dma(self.pool.leases(CAPACITY))?;
+        for len in [1, 257] {
+            set_len(&mut src, len)?;
+            set_len(&mut dst, len)?;
+            src.as_mut_slice().fill(0x56);
+            for mode in [Mode::Blocking, Mode::Async] {
+                dst.as_mut_slice().fill(CANARY);
+                let watch = observe::begin(1 << channel, 0, 0)?;
+                let transfer = dma(bench.start(&mut src, &mut dst))?;
+                check_latched(channel)?;
+                Trial {
+                    irq: &self.irq,
+                    wait: &mut self.wait,
+                    end: deadline(),
+                    mode,
+                    stimulus: Stimulus::None,
+                }
+                .sram(transfer, channel)?;
+                let capture = watch.collect()?;
+                check_late_result(&capture, channel, false)?;
+                check(same(&dst, 0x56) && retired(channel), "late SRAM proof")?;
+                log_late("sram", mode, channel, len, &capture);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "register-diagnostic")]
+    fn late_pio(
+        &mut self,
+        channel: u8,
+        entry: u8,
+        tx: bool,
+        bench: &mut dyn PioTrial,
+    ) -> Checked<()> {
+        let mut lease = dma(self.pool.lease(0, CAPACITY))?;
+        for len in [1, 257] {
+            for mode in [Mode::Blocking, Mode::Async] {
+                dma(lease.set_len(CAPACITY))?;
+                lease.as_mut_slice().fill(CANARY);
+                set_len(&mut lease, len)?;
+                reset_sm(0);
+                reconfigure_fifo(0, entry);
+                if tx {
+                    for word in lease.as_mut_slice().chunks_exact_mut(4) {
+                        word.copy_from_slice(&1u32.to_le_bytes());
+                    }
+                    lease.as_mut_slice()[..4].copy_from_slice(&(len as u32).to_le_bytes());
+                }
+                let watch = observe::begin(1 << channel, 1, 10)?;
+                let transfer = dma(bench.start(&mut lease))?;
+                Stimulus::Pio.handoff();
+                check_latched(channel)?;
+                Trial {
+                    irq: &self.irq,
+                    wait: &mut self.wait,
+                    end: deadline(),
+                    mode,
+                    stimulus: Stimulus::None,
+                }
+                .pio(transfer, channel)?;
+                if tx {
+                    check(until(500, || read_marker(0) == Some(9)), "late TX data")?;
+                } else {
+                    check(
+                        lease.as_slice().chunks_exact(4).all(|w| w == [1, 0, 0, 0]),
+                        "late RX data",
+                    )?;
+                }
+                let capture = watch.collect()?;
+                check_late_result(&capture, channel, true)?;
+                check(
+                    retired(channel) && read(FDEBUG) & 0x0001_0100 == 0,
+                    "late PIO proof",
+                )?;
+                tail_guard(&mut lease, len)?;
+                log_late(if tx { "tx" } else { "rx" }, mode, channel, len, &capture);
+            }
+        }
         Ok(())
     }
 
