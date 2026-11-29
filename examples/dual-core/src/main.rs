@@ -207,6 +207,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
 fn run_irq_link(link: rp1::link::Proc1Link, mut owner: rp1_link::notify::VectorOwner) -> ! {
     let mut ping = link.ping;
     let mut channel = link.channel;
+    let mut pulse_error_logged = false;
     loop {
         #[cfg(feature = "gpio-link-test")]
         let reply = gpio_link::reply;
@@ -217,7 +218,10 @@ fn run_irq_link(link: rp1::link::Proc1Link, mut owner: rp1_link::notify::VectorO
             .respond(8, |value| value)
             .expect("channel serve failed");
         // Relay the other core's terminal status. The next event retries a failed pulse.
-        if let Err(error) = owner.pulse_terminals() {
+        if let Err(error) = owner.pulse_terminals()
+            && !pulse_error_logged
+        {
+            pulse_error_logged = true;
             let _ = log!("terminal IRQ failed: {error:?}\n");
         }
         // Both endpoints share the doorbell. Arm both before sleeping.
