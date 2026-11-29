@@ -101,7 +101,7 @@ to `"irq"`. In the `rp1-rt` dependency, replace `experimental-link-wake` with
 ```
 
 Keep existing SHM declarations. Upgrade the firmware, loader, DT and Linux client
-together. See the dual-core example for the deadline-based startup and endpoint
+together. See the dual-core example for request-driven startup and endpoint
 calls. A generated `IO_BANK0` dispatcher services the link and then calls the
 application handler for pending `gpio_irq` sources. A custom doorbell handler owns
 the data force and calls `ack_and_signal()`. The dispatcher owns the startup force.
@@ -115,8 +115,10 @@ for the existing lab clients and polling measurements. Use
 `Firmware::open_legacy()` on this wire. Its status block extends through `0xbf`
 and its DT ABI cell, when present, must be `<2>`.
 
-**STATIC.** V3 startup requires `STARTUP_WAKE` and uses IRQ/WFE with a one-shot
-deadline. `RPC_REPLY_WAKE` allows IRQ RPC requests to encode a reply-wake flag as
+**STATIC.** V3 startup requires `STARTUP_WAKE` and uses IRQ/WFE.
+`enable_on_request` starts the window initialization timeout when it receives
+Linux's request. `enable` also supports an absolute deadline for the whole
+startup. `RPC_REPLY_WAKE` allows IRQ RPC requests to encode a reply-wake flag as
 `seq = index ^ 0x80000000`. The full 32-bit ring index still wraps.
 The caller arms a reply ticket only if its local reply scan is empty.
 The earlier v3 profile uses the ticket fallback in protocol §10.4.

@@ -169,6 +169,10 @@ fn generated_bank0_dispatcher_handles_coincident_and_late_gpio() {
         )));
     }
     assert!(generated.contains("startup_doorbell: &mut super::proc0_irq::IO_BANK0"));
+    assert!(generated.contains("fn enable_on_request(pcie: &mut Pcie"));
+    assert!(generated.contains("generated::enable_v3_on_request(pcie, startup_doorbell, timeout"));
+    assert!(generated.contains("pub fn open(self, irq: &mut super::proc1_irq::IO_BANK0)"));
+    assert!(generated.contains("generated::open_v3(self, Self::try_open)"));
     assert!(generated.contains("open_until(self, irq: &mut super::proc1_irq::IO_BANK0"));
 
     let (_, function) = generated.split_once("fn doorbell_proc1() {").unwrap();

@@ -107,8 +107,9 @@ STATIC（`rp1-build`、`cargo-rp1`）: 線は宣言で所有したコアにだ�
 - 渡さない線: `log` の UART0、`host_irq = true` のときの `TIMER_3`、システム用の PCIE_OUT（53）・
   PROC_MISC（57）・CLOCKS_DEFAULT（59）。53 / 57 のハンドラは proc0 のシステムサービスだけが置ける。
 
-STATIC: `notify = "irq"` の Linux → RP1 リングがあるコアでは、生成された `link.open_until(&mut irq.IO_BANK0, &mut wait, deadline)`
-が線を有効にし、共有窓が Ready になるまで WFE で待つ。標準の `IO_BANK0` はドアベルを ack し、
+STATIC: `notify = "irq"` の Linux → RP1 リングがあるコアでは、生成された `link.open(&mut irq.IO_BANK0)`
+が線を有効にし、共有窓の結果を WFE で待つ。絶対期限が必要な場合は
+`link.open_until(&mut irq.IO_BANK0, &mut wait, deadline)` を使う。標準の `IO_BANK0` はドアベルを ack し、
 `rp1_rt::send_event()` で両コアを起こす。処理はスレッド側で行い、同じドアベルを使う端点をすべて確認してから
 `wait_for_event()` を呼ぶ。`Progress::More` があればすぐにもう一度処理する（protocol.md §3.2）。
 
@@ -118,7 +119,7 @@ STATIC: `notify = "irq"` の Linux → RP1 リングがあるコアでは、生�
 ハンドラを呼ぶ。データ用 force を自分で処理する場合は `custom_doorbell_handler = true`
 を宣言し、ハンドラで `doorbell.ack_and_signal()` を呼ぶ。起動用 force は自動で処理される。
 共用線の初期値は 4。起動前に `set_priority`（2–5）または
-`set_slot_priority`（2–4）を呼べる。`link::enable` と `open_until` は設定済みの
+`set_slot_priority`（2–4）を呼べる。リンク起動 API は設定済みの
 優先度を保持する。端点をハンドラ内で処理する場合は `try_open` と `raise` で明示的に構成する。
 
 STATIC。通常の共用ディスパッチでは force を最大 2 個検査する（起動用とデータ用）。
@@ -130,8 +131,11 @@ pending なら、追加で起動用の CLR・readback・イベント通知が各
 この上限は操作数で、MMIO の待ち時間と上位 IRQ の割り込みは実時間に影響する。
 GPIO の検査後に新しい要因が立つと、レベル線が次の割り込みを要求する。
 
-STATIC: IRQ リンクは proc0 の `link::enable` に起動用 `IO_BANK0` と `WaitContext`、
-期限を渡す。旧 wire の `link::enable(&mut pcie, &mut alarm, &mut irq.TIMER_N)` は
+STATIC: proc0 の `link::enable_on_request` は Linux の起動用ドアベルを WFE で待ち、
+要求を受け取ってから共有窓の初期化期限を計る。Linux のユーザー空間から遅れて接続する
+構成では、proc1 の `open` と組み合わせる。起動全体に絶対期限が必要なら、起動用
+`IO_BANK0` と `WaitContext`、期限を `link::enable` に渡す。旧 wire の
+`link::enable(&mut pcie, &mut alarm, &mut irq.TIMER_N)` は
 proc0 で旧方式の SHM 要求を待つ。
 旧 wire では Linux の `wait_ready` が IRQ リングのドアベルを鳴らし、ドアベル割り込みが proc0 にもイベントを送る。
 同じ旧 wire でドアベルのない構成や旧クライアント向けに、10 ms ごとに未使用アラームで WFE から復帰する。

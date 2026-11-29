@@ -42,12 +42,17 @@ pub enum OpenError<Init> {
     Attach(Error),
 }
 
-/// Failure of a deadline-bounded startup attachment.
+/// Failure while waiting for startup and attaching the endpoints.
 #[derive(Debug)]
 pub enum OpenUntilError {
     Open(OpenError<core::convert::Infallible>),
     /// The startup owner committed a rejection, including its request deadline.
     Rejected(rp1_proto::wake::StartupError),
+    /// Proc0 entered a terminal state before publishing a startup result.
+    Proc0Down {
+        state: rp1_proto::status::CoreState,
+        reason: u32,
+    },
     Wait(rp1_hal::timer::Error),
 }
 

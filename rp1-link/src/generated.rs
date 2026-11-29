@@ -8,7 +8,7 @@ use crate::{
 use rp1_hal::{
     fugit::ExtU32,
     platform::{Pcie, PcieState},
-    timer::{Alarm, Deadline, Timer, WaitContext},
+    timer::{Alarm, Deadline, Duration, Timer, WaitContext},
 };
 pub use rp1_proto::note::{ShmArea, ShmKind, ShmRegion, Writer};
 use rp1_proto::{
@@ -225,20 +225,49 @@ pub fn open_until<I, T>(
     init: I,
     context: &mut WaitContext<'_>,
     end: Deadline,
-    mut try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
+    try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
 ) -> Result<T, OpenUntilError> {
-    let mut init = Some(init);
     context
-        .wait_until(end, || match try_open(init.take().unwrap()) {
-            Err(OpenError::NotReady(token)) => {
-                init = Some(token);
-                None
-            }
-            Err(OpenError::Reset) => Some(Err(OpenUntilError::Open(OpenError::Reset))),
-            Err(OpenError::Attach(error)) => Some(Err(startup_open_error(error, read_status))),
-            Ok(endpoints) => Some(Ok(endpoints)),
-        })
+        .wait_until(end, startup_open_probe(init, try_open))
         .map_err(OpenUntilError::Wait)?
+}
+
+/// Wait for proc0 to publish the startup result, even if Linux starts late.
+pub fn open_v3<I, T>(
+    init: I,
+    try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
+) -> Result<T, OpenUntilError> {
+    ThreadGuard::new().map_err(|error| OpenUntilError::Wait(error.into()))?;
+    let mut probe = startup_open_probe(init, try_open);
+    wait_for_startup(
+        || {
+            probe().or_else(|| {
+                rp1_rt::status::terminal(0).map(|terminal| {
+                    Err(OpenUntilError::Proc0Down {
+                        state: terminal.state,
+                        reason: terminal.reason,
+                    })
+                })
+            })
+        },
+        rp1_rt::wait_for_event,
+    )
+}
+
+fn startup_open_probe<I, T>(
+    init: I,
+    mut try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
+) -> impl FnMut() -> Option<Result<T, OpenUntilError>> {
+    let mut init = Some(init);
+    move || match try_open(init.take().unwrap()) {
+        Err(OpenError::NotReady(token)) => {
+            init = Some(token);
+            None
+        }
+        Err(OpenError::Reset) => Some(Err(OpenUntilError::Open(OpenError::Reset))),
+        Err(OpenError::Attach(error)) => Some(Err(startup_open_error(error, read_status))),
+        Ok(endpoints) => Some(Ok(endpoints)),
+    }
 }
 
 fn startup_open_error(error: Error, status: impl FnOnce() -> u32) -> OpenUntilError {
@@ -346,7 +375,7 @@ const fn overflow(region: ShmRegion<'_>) -> Overflow {
 }
 
 use rp1_proto::wake::{BootEpoch, Request, Session, SessionError, StartupError, mailbox};
-use rp1_rt::interrupt::{Bank0Irq, Binding, LinePriority};
+use rp1_rt::interrupt::{Bank0Irq, Binding, LinePriority, ThreadGuard};
 
 fn write_link(offset: usize, value: u32) {
     write(LINK_START as usize + offset, value);
@@ -380,24 +409,99 @@ pub unsafe fn enable_v3<P: LinePriority>(
     layout: StartupLayout<'_>,
     notify: impl FnOnce(),
 ) -> Result<u32, StartupEnableError> {
-    let boot = BootEpoch::new(read_link(mailbox::BOOT_EPOCH)).map_err(|_| EnableError::NotReady)?;
-    let offered = read_link(mailbox::OFFERED_CAPS);
+    let (boot, offered) = startup_identity()?;
     // Do not discard a force that arrived while proc0 was in platform initialization.
     irq.enable();
     context.check_irq(irq).map_err(StartupEnableError::Wait)?;
-    let (seq, result) = match context.wait_until(end, || startup_request(read_link, boot, offered))
-    {
-        Ok(Ok((request, caps))) => {
-            let result = unsafe { initialize_v3(pcie, layout, boot, caps, end) };
-            (request.seq, result)
+    let request = match context.wait_until(end, || startup_request(read_link, boot, offered)) {
+        Ok(request) => request,
+        Err(rp1_hal::timer::Error::Timeout) => {
+            return commit_v3(pcie, 0, Err(StartupError::Timeout), end, notify);
         }
-        Ok(Err(StartupEnableError::Rejected(error))) => {
-            (read_link(mailbox::REQUEST_SEQ), Err(error))
-        }
-        Ok(Err(error)) => return Err(error),
-        Err(rp1_hal::timer::Error::Timeout) => (0, Err(StartupError::Timeout)),
         Err(error) => return Err(StartupEnableError::Wait(error)),
     };
+    finish_v3(pcie, layout, boot, request, end, notify)
+}
+
+/// Wait by IRQ for Linux to request startup, then bound the window transaction.
+///
+/// # Safety
+/// Same declaration and ownership requirements as [`enable_v3`].
+pub unsafe fn enable_v3_on_request<P: LinePriority>(
+    pcie: &mut Pcie,
+    irq: &mut Binding<Bank0Irq, 0, 0, P>,
+    timeout: Duration,
+    layout: StartupLayout<'_>,
+    notify: impl FnOnce(),
+) -> Result<u32, StartupEnableError> {
+    let guard = ThreadGuard::new().map_err(|error| StartupEnableError::Wait(error.into()))?;
+    let (boot, offered) = startup_identity()?;
+    irq.enable();
+    guard
+        .check_irq(irq)
+        .map_err(|error| StartupEnableError::Wait(error.into()))?;
+    let (request, end) = startup_on_request(
+        || startup_request(read_link, boot, offered),
+        rp1_rt::wait_for_event,
+        || Deadline::after(timeout),
+    )?;
+    finish_v3(pcie, layout, boot, request, end, notify)
+}
+
+fn startup_identity() -> Result<(BootEpoch, u32), EnableError> {
+    let boot = BootEpoch::new(read_link(mailbox::BOOT_EPOCH)).map_err(|_| EnableError::NotReady)?;
+    Ok((boot, read_link(mailbox::OFFERED_CAPS)))
+}
+
+fn wait_for_startup<T>(mut probe: impl FnMut() -> Option<T>, mut sleep: impl FnMut()) -> T {
+    loop {
+        if let Some(value) = probe() {
+            return value;
+        }
+        // WFE also consumes a retained event published after the probe.
+        sleep();
+    }
+}
+
+type StartupRequest = Result<(Request, u32), StartupEnableError>;
+
+fn startup_on_request(
+    probe: impl FnMut() -> Option<StartupRequest>,
+    sleep: impl FnMut(),
+    deadline: impl FnOnce() -> Result<Deadline, rp1_hal::timer::Error>,
+) -> Result<(StartupRequest, Deadline), StartupEnableError> {
+    let request = wait_for_startup(probe, sleep);
+    match request {
+        Err(error @ StartupEnableError::Window(_)) => Err(error),
+        _ => Ok((request, deadline().map_err(StartupEnableError::Wait)?)),
+    }
+}
+
+fn finish_v3(
+    pcie: &mut Pcie,
+    layout: StartupLayout<'_>,
+    boot: BootEpoch,
+    request: StartupRequest,
+    end: Deadline,
+    notify: impl FnOnce(),
+) -> Result<u32, StartupEnableError> {
+    let (seq, result) = match request {
+        Ok((request, caps)) => (request.seq, unsafe {
+            initialize_v3(pcie, layout, boot, caps, end)
+        }),
+        Err(StartupEnableError::Rejected(error)) => (read_link(mailbox::REQUEST_SEQ), Err(error)),
+        Err(error) => return Err(error),
+    };
+    commit_v3(pcie, seq, result, end, notify)
+}
+
+fn commit_v3(
+    pcie: &mut Pcie,
+    seq: u32,
+    result: Result<(u32, u32), StartupError>,
+    end: Deadline,
+    notify: impl FnOnce(),
+) -> Result<u32, StartupEnableError> {
     let result = unsafe { pcie.__commit_startup(seq, result, end) };
     if matches!(result, Ok(_) | Err(StartupEnableError::Rejected(_))) {
         notify();
@@ -716,6 +820,69 @@ mod tests {
 mod startup_tests {
     use super::*;
     use rp1_proto::{status, wake::IRQ_STARTUP_CAPS};
+
+    #[test]
+    fn late_request_gets_the_full_transaction_timeout() {
+        use core::cell::Cell;
+        use rp1_hal::timer::Instant;
+
+        let boot = BootEpoch::new(2).unwrap();
+        let offered = IRQ_STARTUP_CAPS;
+        let now = Cell::new(0);
+        let timeout = 10_000_000;
+        let request_at = 3 * timeout;
+        let (request, end) = startup_on_request(
+            || {
+                startup_request(
+                    |offset| match offset {
+                        status::PLAT_PCIE => status::PLAT_PCIE_UP,
+                        link::SHM_STATUS => 0,
+                        link::SHM_REQUEST => {
+                            if now.get() >= request_at {
+                                3
+                            } else {
+                                0
+                            }
+                        }
+                        mailbox::REQUEST_EPOCH => boot.word(),
+                        mailbox::REQUEST_SEQ => 1,
+                        mailbox::REQUIRED_CAPS => offered,
+                        _ => unreachable!(),
+                    },
+                    boot,
+                    offered,
+                )
+            },
+            || {
+                assert!(now.get() < request_at);
+                now.set(now.get() + timeout);
+            },
+            || Ok(Deadline::at(Instant::from_ticks(now.get() + timeout))),
+        )
+        .unwrap();
+        assert_eq!(request.unwrap().0.seq, 1);
+        assert_eq!(end.instant().ticks(), request_at + timeout);
+    }
+
+    #[test]
+    fn proc1_retains_its_token_until_proc0_publishes() {
+        use core::cell::Cell;
+
+        let wakes = Cell::new(0);
+        let token = &mut 42;
+        let attached = wait_for_startup(
+            startup_open_probe(token, |token| {
+                if wakes.get() == 3 {
+                    Ok(token)
+                } else {
+                    Err(OpenError::NotReady(token))
+                }
+            }),
+            || wakes.set(wakes.get() + 1),
+        )
+        .unwrap();
+        assert_eq!((*attached, wakes.get()), (42, 3));
+    }
 
     #[test]
     fn startup_admits_a_preexisting_request_once_and_rejects_bad_requests() {

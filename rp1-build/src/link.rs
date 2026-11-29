@@ -73,12 +73,17 @@ pub(crate) fn generate(
         if let Some(pin) = wake.startup_doorbell {
             writeln!(
                 output,
-                "/// Wait for the startup doorbell and commit the link result by `end`.\n\
+                "/// Wait for Linux to request startup, with a fresh timeout for the window transaction.\n\
+                 pub fn enable_on_request(pcie: &mut Pcie, startup_doorbell: &mut super::proc0_irq::IO_BANK0, timeout: ::rp1_hal::timer::Duration) -> Result<u32, ::rp1_link::StartupEnableError> {{\n\
+                     let layout = generated::StartupLayout {{ area: AREA, regions: &REGIONS, digest: &DIGEST }};\n\
+                     unsafe {{ generated::enable_v3_on_request(pcie, startup_doorbell, timeout, layout, || ::rp1_link::notify::__kick_startup_owner::<{pin}, {}>()) }}\n\
+                 }}\n\
+                 /// Wait for the startup doorbell and commit the link result by `end`.\n\
                  pub fn enable(pcie: &mut Pcie, startup_doorbell: &mut super::proc0_irq::IO_BANK0, context: &mut ::rp1_hal::timer::WaitContext<'_>, end: ::rp1_hal::timer::Deadline) -> Result<u32, ::rp1_link::StartupEnableError> {{\n\
                      let layout = generated::StartupLayout {{ area: AREA, regions: &REGIONS, digest: &DIGEST }};\n\
                      unsafe {{ generated::enable_v3(pcie, startup_doorbell, context, end, layout, || ::rp1_link::notify::__kick_startup_owner::<{pin}, {}>()) }}\n\
                  }}",
-                wake.owner
+                wake.owner, wake.owner
             )?;
         }
     } else {
@@ -321,17 +326,23 @@ fn write_core(
     )?;
     let irq_arg = doorbell.then(|| format!("irq: &mut super::proc{core}_irq::IO_BANK0"));
     if v3 {
-        let (irq_arg, enable) = match &irq_arg {
-            Some(arg) => (format!("{arg}, "), "irq.enable();"),
-            None => (String::new(), ""),
+        let (irq_arg, irq_prefix, enable) = match &irq_arg {
+            Some(arg) => (arg.as_str(), format!("{arg}, "), "irq.enable();"),
+            None => ("", String::new(), ""),
         };
         writeln!(
             output,
-            "/// Wait for the window using this core's one-shot deadline.\n\
-             pub fn open_until(self, {irq_arg}context: &mut ::rp1_hal::timer::WaitContext<'_>, end: ::rp1_hal::timer::Deadline) -> Result<Proc{core}Link, ::rp1_link::OpenUntilError> {{\n\
+            "/// Sleep in thread mode until proc0 publishes the startup result.\n\
+             pub fn open(self{comma}{irq_arg}) -> Result<Proc{core}Link, ::rp1_link::OpenUntilError> {{\n\
+                 {enable}\n\
+                 generated::open_v3(self, Self::try_open)\n\
+             }}\n\
+             /// Wait for the window using this core's one-shot deadline.\n\
+             pub fn open_until(self, {irq_prefix}context: &mut ::rp1_hal::timer::WaitContext<'_>, end: ::rp1_hal::timer::Deadline) -> Result<Proc{core}Link, ::rp1_link::OpenUntilError> {{\n\
                  {enable}\n\
                  generated::open_until(self, context, end, Self::try_open)\n\
-             }}"
+             }}",
+            comma = if doorbell { ", " } else { "" },
         )?;
     } else if let Some(irq_arg) = irq_arg {
         writeln!(

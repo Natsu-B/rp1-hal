@@ -63,7 +63,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
             panic!("platform init failed");
         }
     };
-    #[cfg(irq_link)]
+    #[cfg(all(irq_link, feature = "ping-test"))]
     let startup_end = rp1_hal::timer::Deadline::after(10.secs()).unwrap();
     log!("PLAT_INIT ok=1 {}\n", sys.report).unwrap();
     let private = PRIVATE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -106,9 +106,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     #[cfg(irq_default)]
     {
         let mut irq = p.irq.IO_BANK0;
-        let mut timer = p.wait_timer;
-        let mut wait = timer.thread_context().unwrap();
-        rp1::link::enable(&mut sys.pcie, &mut irq, &mut wait, startup_end)
+        rp1::link::enable_on_request(&mut sys.pcie, &mut irq, 10.secs())
             .expect("SHM enable failed");
     }
     #[cfg(not(irq_link))]
@@ -144,7 +142,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
 
 #[entry(proc1)]
 fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
-    #[cfg(irq_link)]
+    #[cfg(all(irq_link, feature = "ping-test"))]
     let startup_end = rp1_hal::timer::Deadline::after(10.secs()).unwrap();
     let private = PRIVATE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let bss = bss_check(0xb55_1000 | private);
@@ -190,12 +188,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
             &mut irq,
             p.irq.I2C1,
         );
-        let mut timer = p.wait_timer;
-        let mut wait = timer.thread_context().unwrap();
-        let link = p
-            .link
-            .open_until(&mut irq, &mut wait, startup_end)
-            .expect("link open failed");
+        let link = p.link.open(&mut irq).expect("link open failed");
         run_irq_link(link, p.host_irq)
     }
     #[cfg(not(irq_link))]

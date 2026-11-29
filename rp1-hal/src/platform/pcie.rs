@@ -69,7 +69,7 @@ pub enum EnableError {
 pub enum StartupEnableError {
     /// The window transaction could not proceed.
     Window(EnableError),
-    /// The core-local one-shot could not be used.
+    /// The startup wait or its deadline could not be used.
     Wait(crate::timer::Error),
     /// Proc0 committed this failure for the current boot.
     Rejected(StartupError),
