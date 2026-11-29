@@ -498,7 +498,7 @@ fn resources(
                 "#[unsafe(export_name = \"__rp1_p{index}_DMA\")]\n\
                  #[unsafe(link_section = \".isram.text.__rp1_p{index}_DMA\")]\n\
                  unsafe extern \"C\" fn dma_wait_proc{index}() {{\n\
-                     unsafe {{ ::rp1_hal::dma::Irq::<{index}>::__on_interrupt() }};\n\
+                     crate::observe_irq(|| unsafe {{ ::rp1_hal::dma::Irq::<{index}>::__on_interrupt() }});\n\
                  }}\n"
             ));
         }

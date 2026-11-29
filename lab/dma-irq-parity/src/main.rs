@@ -1,6 +1,10 @@
 //! Counted completion delivery on one core with a read-only terminal observer on its peer.
 #![no_std]
 #![no_main]
+#![cfg_attr(
+    feature = "register-diagnostic",
+    allow(dead_code, unreachable_code, unused_mut, unused_variables)
+)]
 
 mod observe;
 
@@ -25,6 +29,9 @@ use observe::{observe_irq, read, tick, write};
 macro_rules! log {
     ($($arg:tt)*) => { write_log(format_args!($($arg)*)) };
 }
+
+#[cfg(feature = "register-diagnostic")]
+mod register_diagnostic;
 
 fn write_log(args: core::fmt::Arguments<'_>) -> core::fmt::Result {
     use core::fmt::Write;
@@ -167,6 +174,15 @@ macro_rules! campaign {
                     break;
                 }
             }
+            #[cfg(feature = "register-diagnostic")]
+            {
+                let _sm = PIOBuilder::from_installed_program(&tx)
+                    .clock_divisor_fixed_point(4, 0)
+                    .build(tokens.0)
+                    .ok()
+                    .unwrap();
+                register_diagnostic::run(&mut rig.pool);
+            }
             rig.run = run;
             rig.sequence = 0;
             let start = tick();
@@ -181,7 +197,7 @@ macro_rules! campaign {
                     &mut dma.ch6,
                     &mut dma.ch7,
                 ];
-                if !cfg!(feature = "signal-probe") {
+                {
                     rig.copies(channels)?;
                 }
                 let (sm0, sm1, sm2, sm3) = tokens;
@@ -192,20 +208,6 @@ macro_rules! campaign {
                 let (sm0, sm1) = rig.pair(sm0, sm1, &rx, &mut dma.ch0, &mut dma.ch7)?;
                 Ok::<_, &'static str>((sm0, sm1, sm2, sm3))
             })();
-            #[cfg(feature = "signal-probe")]
-            {
-                let [disabled, active, chen] = observe::signal_readback();
-                log!("D_IRQ_SIGNAL disabled={disabled:08x} active={active:08x} chen={chen:08x}\n")
-                    .unwrap();
-            }
-            if let Some([channel, payload, status, chen, fifo, debug, pc, control]) =
-                rig.failed_wait.take()
-            {
-                log!(
-                    "D_IRQ_WAIT ch={channel} payload={payload:08x} status={status:08x} chen={chen:08x} fifo={fifo:08x} debug={debug:08x} pc={pc:08x} ctrl={control:08x}\n"
-                )
-                .unwrap();
-            }
             log!(
                 "D_IRQ_END core={} run={run} rows={} start={start} end={} pass={} error={}\n",
                 OWNER,
@@ -331,8 +333,6 @@ fn poll_terminal(
     if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
         return result;
     }
-    #[cfg(feature = "signal-probe")]
-    observe::probe_active_signal(channel);
     let mut observed = 0;
     wait.wait_until(end, || {
         let wakes = observe::wakes(channel);
@@ -771,10 +771,6 @@ impl Rig<'_> {
     ) -> Checked<()> {
         let mut counts = Counts::new();
         let mut lease = dma(self.pool.lease(0, CAPACITY))?;
-        #[cfg(feature = "signal-probe")]
-        if mode == Mode::Async && len == 257 {
-            observe::probe_disabled_signal(channel);
-        }
         for _ in 0..NORMAL {
             dma(lease.set_len(CAPACITY))?;
             lease.as_mut_slice().fill(CANARY);
