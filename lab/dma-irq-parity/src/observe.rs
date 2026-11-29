@@ -4,10 +4,10 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
     task::{RawWaker, RawWakerVTable, Waker},
 };
-use rp1_hal::pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, ch, common};
+use rp1_hal::pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, common};
 use rp1_rt::shared;
 
-use super::{CTRL, Checked, status, terminal_code, until};
+use super::{CTRL, Checked, status, terminal_code, terminal_signal, until};
 
 const ISPR1: usize = 0xe000_e204;
 const ICPR1: usize = 0xe000_e284;
@@ -168,7 +168,7 @@ fn capture(command: u32) {
             if channels & bit == 0 {
                 continue;
             }
-            if read(channel(n) + ch::INTSIGNAL_ENA) != 0 {
+            if terminal_signal(n) != 0 {
                 signals |= bit;
             }
             if remaining & bit != 0 {

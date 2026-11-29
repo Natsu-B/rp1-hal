@@ -99,7 +99,7 @@ def verify(data, core):
             ack = row["kind"] in ("tx", "rx", "pair", "timeout", "cancel")
             require(0 <= n("ack") <= (total if ack else 0), row)
             require(0 < n("max") <= LIMIT, row)
-            require((n("hi") - n("lo")) & MASK <= LIMIT, row)
+            require(((n("hi") - n("lo")) & MASK) + 1 <= LIMIT, row)
             require(((n("isr") - n("lo")) & MASK) + 1 == n("max"), row)
             if row["kind"] == "timeout":
                 require(1_000 <= n("tmin") <= n("tmax") <= 1_050, row)

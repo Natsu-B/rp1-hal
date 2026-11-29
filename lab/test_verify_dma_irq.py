@@ -60,6 +60,15 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check(lines)
 
+    def test_terminal_bracket_includes_timer_quantization(self):
+        lines = fixture()
+        row = GATE.fields(lines[1])
+        row["hi"] = int(row["lo"]) + GATE.LIMIT
+        row["hash"] = GATE.checksum(row)
+        lines[1] = "D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items())
+        with self.assertRaises(ValueError):
+            self.check(lines)
+
 
 if __name__ == "__main__":
     unittest.main()

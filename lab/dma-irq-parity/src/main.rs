@@ -62,6 +62,7 @@ const CTRL: usize = 0xf000_0000;
 const FDEBUG: usize = CTRL + 8;
 const FLEVEL: usize = CTRL + 12;
 const DENIED_BUS_ADDRESS: BusAddr = BusAddr(0xc0_6000_0000);
+const TERMINAL: u32 = int::DMA_TFR_DONE | int::ALL_ERR | int::CH_DISABLED | int::CH_ABORTED;
 
 #[unsafe(link_section = ".shared")]
 static mut FAULT_DESTINATION: [u32; 4] = [0; 4];
@@ -430,7 +431,7 @@ fn retired(n: u8) -> bool {
     let observed = status(n);
     let signal = read(observe::channel(n) + ch::INTSIGNAL_ENA);
     let enabled = read(BASE + common::CHEN);
-    if observed == 0 && signal == 0 && enabled & (1 << n) == 0 {
+    if observed == 0 && signal & TERMINAL == 0 && enabled & (1 << n) == 0 {
         return true;
     }
     let cfg = read(BASE + common::CFG);
@@ -460,7 +461,12 @@ fn read_marker(sm: u8) -> Option<u32> {
 }
 
 fn terminal_code(n: u8) -> u32 {
-    status(n) & (int::DMA_TFR_DONE | int::ALL_ERR | int::CH_DISABLED | int::CH_ABORTED)
+    status(n) & TERMINAL
+}
+
+fn terminal_signal(n: u8) -> u32 {
+    // RP1 reads back additional bits even after the terminal signals are masked.
+    read(observe::channel(n) + ch::INTSIGNAL_ENA) & TERMINAL
 }
 
 #[inline(never)]
@@ -473,9 +479,9 @@ fn scope(pcie: Option<&Pcie>, f: &mut dyn FnMut() -> Checked<()>) -> Checked<()>
     };
     // Keep at least four ticks of SCMI service per tick of a long capture.
     let elapsed = tick().wrapping_sub(start);
-    check(elapsed <= 2_100, "SCMI scope elapsed")?;
     let _ = until(100.max(elapsed * 4), || false);
-    result
+    result?;
+    check(elapsed <= 2_100, "SCMI scope elapsed")
 }
 
 #[derive(Default)]
@@ -515,7 +521,7 @@ impl Counts {
             self.internal_ack += capture.acks[i];
             let [lo, hi, arrival] = [capture.before[i], capture.after[i], capture.arrival[i]];
             let max = arrival.wrapping_sub(lo).saturating_add(1);
-            let valid_bracket = hi != 0 && hi.wrapping_sub(lo) <= 50 && max <= 50;
+            let valid_bracket = hi != 0 && hi.wrapping_sub(lo) < 50 && max <= 50;
             self.bad += u32::from(
                 !valid_bracket
                     || notices != 1
@@ -874,7 +880,7 @@ impl Rig<'_> {
                         t.wait(&self.irq, &mut self.wait, end)
                     };
                     let elapsed = Timer::new().now().ticks().wrapping_sub(start.ticks()) as u32;
-                    counts.min_timeout = counts.min_timeout.min(elapsed);
+                    counts.min_timeout = counts.min_timeout.min(elapsed.saturating_sub(1));
                     counts.max_timeout = counts.max_timeout.max(elapsed + 1);
                     let idle = watch.collect()?;
                     check(
@@ -883,7 +889,7 @@ impl Rig<'_> {
                             && idle.pending == 0
                             && idle.other == 0
                             && observe::wakes(0) == 0
-                            && read(observe::channel(0) + ch::INTSIGNAL_ENA) == 0,
+                            && terminal_signal(0) == 0,
                         "timeout or stale notification",
                     )?;
                     let watch = observe::begin(1, 1, 10)?;
