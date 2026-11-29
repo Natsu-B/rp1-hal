@@ -233,7 +233,9 @@ RAM 上で動く Linux から RP1 の PCIe コントローラを unbind した�
 `rp1::link::try_enable(&mut pcie)` は検出器が `Up` のときだけ公開し、検査と書き込みを PRIMASK の区間で行うので、
 公開と検出が入れ違わない（区間 B の検査の後に始まったリセットは、区間を抜けた直後に IRQ53 が書き換える。STATIC）。
 
-**STATIC。** DMA と同じコアに wait_timer を宣言すると、DMA 所有コアだけが IRQ40 を有効にする。
+**STATIC。** DMA と同じコアに wait_timer を宣言すると、既定でそのコアが IRQ40 を有効にする。
+IRQ40 は全 DMA チャネルの共通線で、DMA はコア 1 つが専有する。
+両コアで IRQ40 が有効になる宣言は拒否する。
 デバイス IRQ と同じ優先度 4、Slot ceiling 4 を使う。チャネル信号は CHEN 前に
 有効化する。ISR は terminal status を保持して W1C で線を解除し、WFE イベントと
 登録済みの waker に配送する。転送側は CHEN の停止確認、terminal status、W1C の

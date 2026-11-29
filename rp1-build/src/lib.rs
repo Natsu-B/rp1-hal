@@ -1341,14 +1341,34 @@ mod tests {
     }
 
     #[test]
-    fn dma_wait_defaults_to_the_verified_owner_and_can_be_disabled() {
+    fn dma_irq_requires_one_owner_and_can_be_disabled() {
+        let declare = |input: &str| -> Result<String> {
+            let decl: metadata::Declaration = toml::from_str(input)?;
+            decl.validate()?;
+            resources(&decl, &[], &decl.shm_layout()?)
+        };
+        let split = "[proc0]\nwait_timer='ALARM0'\ndma={channels=[0]}\n\
+                     [proc1]\nwait_timer='ALARM1'\ndma={channels=[7]}";
+        assert!(
+            declare(split)
+                .unwrap_err()
+                .to_string()
+                .contains("proc0 and proc1 both enable shared DMA IRQ40")
+        );
+        assert!(
+            declare(&split.replace("channels=[7]", "channels=[7],irq=true"))
+                .unwrap_err()
+                .to_string()
+                .contains("proc0 and proc1 both enable shared DMA IRQ40")
+        );
+        assert!(
+            declare(&split.replace("wait_timer='ALARM1'\ndma={", "dma={irq=true,"))
+                .unwrap_err()
+                .to_string()
+                .contains("proc1 DMA IRQ requires")
+        );
         for core in 0..2 {
             let input = format!("[proc{core}]\nwait_timer='ALARM1'\ndma={{}}");
-            let declare = |input: &str| -> Result<String> {
-                let decl: metadata::Declaration = toml::from_str(input)?;
-                decl.validate()?;
-                resources(&decl, &[], &decl.shm_layout()?)
-            };
             let source = declare(&input).unwrap();
             assert!(source.contains(&format!("pub dma_irq: ::rp1_hal::dma::Irq<{core}>")));
             assert!(source.contains(&format!("__rp1_p{core}_DMA")));
@@ -1357,6 +1377,17 @@ mod tests {
             assert!(!source.contains("crate::observe_irq"));
             assert!(!source.contains("impl sealed::Admitted for DMA"));
             assert_eq!(irq_fields(&source, core), "");
+            let peer_channel = [7, 0][core];
+            let error = declare(&split.replace(
+                &format!("channels=[{peer_channel}]"),
+                &format!("channels=[{peer_channel}],irq=false"),
+            ))
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("DMA is declared by both proc0 and proc1")
+            );
 
             for polling in [
                 format!("[proc{core}]\ndma={{}}"),

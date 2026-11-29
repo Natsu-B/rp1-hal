@@ -90,7 +90,7 @@ capability and a dedicated wait timer. Payload completion and PIO request
 retirement each have their own notification. A timeout retains the
 transfer for another wait or cancellation. The waker signals payload
 readiness. Reclamation still requires stop proof and request retirement.
-DMA with a same-core wait timer uses IRQ40 by default on proc0 and proc1.
+DMA with a same-core wait timer uses IRQ40 by default on its declaring core.
 Use `wait_polling` for explicit polling. [IRQ40 completion](dma.md#irq40-completion)
 
 **HW · 2026-11-29.** With GPIO12 driving a high pulse and GPIO22 observing,

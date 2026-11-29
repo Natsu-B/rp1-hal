@@ -89,6 +89,7 @@ pub(crate) fn dma_fixture(declaration: &metadata::Declaration) -> Result<Option<
 }
 
 pub(crate) fn dma_irq_owner(declaration: &metadata::Declaration) -> Result<Option<usize>> {
+    let mut owner = None;
     for (index, core) in [&declaration.proc0, &declaration.proc1]
         .into_iter()
         .enumerate()
@@ -106,10 +107,16 @@ pub(crate) fn dma_irq_owner(declaration: &metadata::Declaration) -> Result<Optio
                 )
                 .into());
             }
-            return Ok(Some(index));
+            // IRQ40 combines terminal signals from all DMA channels.
+            if owner.replace(index).is_some() {
+                return Err(
+                    "E3: proc0 and proc1 both enable shared DMA IRQ40; declare DMA on one core"
+                        .into(),
+                );
+            }
         }
     }
-    Ok(None)
+    Ok(owner)
 }
 
 #[cfg(test)]

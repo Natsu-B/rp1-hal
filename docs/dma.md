@@ -134,7 +134,9 @@ or `transfer.terminal_notification(&p.dma_irq).await` for async readiness.
 `wait_polling(end)` remains an explicit operation. Set `irq = false` in
 the DMA declaration for a polling-only controller, including when the
 core needs a wait timer for another driver. A core that declares
-`irq = true` must also declare its wait timer.
+`irq = true` must also declare its wait timer. IRQ40 combines signals
+from all DMA channels. Declare DMA on one core, which owns the controller
+and its IRQ. A declaration that enables DMA IRQ on both cores is rejected.
 
 ### v0.2 migration (STATIC · 2026-11-27)
 
