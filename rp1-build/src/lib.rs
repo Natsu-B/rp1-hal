@@ -53,7 +53,10 @@ pub fn declaration_for_features(
     path: &Path,
     features: &[&str],
 ) -> Result<(String, String, metadata::Declaration)> {
-    load_declaration(path, |feature| features.contains(&feature))
+    let (name, version, declaration) =
+        load_declaration(path, |feature| features.contains(&feature))?;
+    declaration.validate()?;
+    Ok((name, version, declaration))
 }
 
 fn load_declaration(
@@ -92,7 +95,6 @@ fn load_declaration(
         }
     }
     let d: metadata::Declaration = m.package.metadata.rp1.try_into()?;
-    d.validate()?;
     let version = if let Some(v) = m.package.version.as_str() {
         v.to_string()
     } else if m
