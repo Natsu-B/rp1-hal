@@ -173,7 +173,7 @@ pub const IRQ_VERIFIED: &[VerifiedIrq] = &[
         name: "SPI2",
         irq: 21,
         owner: IrqOwner::Instance(BlockId::Spi2),
-        cores: 0b01,
+        cores: 0b11,
     },
     VerifiedIrq {
         name: "SPI3",
@@ -185,7 +185,7 @@ pub const IRQ_VERIFIED: &[VerifiedIrq] = &[
         name: "SPI5",
         irq: 24,
         owner: IrqOwner::Instance(BlockId::Spi5),
-        cores: 0b01,
+        cores: 0b11,
     },
     VerifiedIrq {
         name: "UART0",
@@ -253,18 +253,17 @@ pub const IRQ_VERIFIED: &[VerifiedIrq] = &[
         owner: IrqOwner::Instance(BlockId::Uart4),
         cores: 0b11,
     },
-    // Gate C drives real FIFO sources on both lines, with proc1 as the owner.
     VerifiedIrq {
         name: "PIO_0",
         irq: rp1_proto::board::PIO_IRQ0 as u8,
         owner: IrqOwner::Instance(BlockId::Pio),
-        cores: 0b10,
+        cores: 0b11,
     },
     VerifiedIrq {
         name: "PIO_1",
         irq: rp1_proto::board::PIO_IRQ1 as u8,
         owner: IrqOwner::Instance(BlockId::Pio),
-        cores: 0b10,
+        cores: 0b11,
     },
     VerifiedIrq {
         name: "ADC_FIFO",

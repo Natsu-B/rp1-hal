@@ -1,7 +1,6 @@
 //! RP1 PWM0/1: four independent, trailing-edge PWM channels per owned block.
 //!
-//! Register evidence, scoped PWM0 HW results and extended acceptance plan: `docs/pwm.md`. No FIFO, DMA,
-//! interrupts or channel binding. The functional clock is XOSC / 1 = 50 MHz, held by SCMI
+//! The functional clock is XOSC / 1 = 50 MHz, held by SCMI
 //! for a declared PWM block. All four channels, the reset and the clock belong to one core;
 //! [`Channels`] must not be distributed between cores. GPIO routes are checked by [`PinRoute`].
 use crate::{
@@ -11,7 +10,11 @@ use crate::{
     linux_blocks::{Hardware, Mmio},
     scmi::{Generator, Kind, PhysicalState, RP1_CLOCKS, Round, id},
 };
+use core::marker::PhantomData;
 use embedded_hal::pwm::{ErrorKind, ErrorType, SetDutyCycle};
+
+mod irq_wait;
+pub use irq_wait::{__on_interrupt, Irq, WaitError};
 
 const GLOBAL_CTRL: usize = 0;
 const FIFO_CTRL: usize = 4;
@@ -76,8 +79,8 @@ pub trait PinRoute<const N: u8, const C: u8>: sealed::Pin {
 
 /// Sole ownership of a PWM block (not one channel), issued by generated resources.
 #[derive(Debug)]
-pub struct Token<const N: u8> {
-    _private: core::marker::PhantomData<core::cell::Cell<()>>,
+pub struct Token<const N: u8, I = ()> {
+    _private: PhantomData<(core::cell::Cell<()>, I)>,
 }
 /// `?` on a failed [`Token::init`].
 impl<R> From<crate::InitError<R, Error>> for Error {
@@ -95,12 +98,18 @@ impl<const N: u8> Token<N> {
             _private: core::marker::PhantomData,
         }
     }
+}
+
+impl<const N: u8, I> Token<N, I> {
     /// Starts XOSC / 1, releases only this block's reset, disables DMA/interrupts and all
     /// channels. Periods start at 65535 ticks, duty at zero. GPIO bank0 and the raw timer must
     /// already run (cold bring-up). On failure the token comes back in
     /// [`InitError`](crate::InitError), no pin has been routed, and the block may be partly
     /// initialized.
-    pub fn init(self, clocks: &Clocks) -> Result<Channels<N>, crate::InitError<Token<N>, Error>> {
+    pub fn init(
+        self,
+        clocks: &Clocks,
+    ) -> Result<Channels<N, I>, crate::InitError<Token<N, I>, Error>> {
         if !clocks.still_current() {
             return Err(crate::InitError::new(Error::Precondition, self));
         }
@@ -127,13 +136,13 @@ impl<const N: u8> Token<N> {
 /// }
 /// ```
 #[derive(Debug)]
-pub struct Channels<const N: u8> {
-    pub channel0: Channel<N, 0>,
-    pub channel1: Channel<N, 1>,
-    pub channel2: Channel<N, 2>,
-    pub channel3: Channel<N, 3>,
+pub struct Channels<const N: u8, I = ()> {
+    pub channel0: Channel<N, 0, Disabled, I>,
+    pub channel1: Channel<N, 1, Disabled, I>,
+    pub channel2: Channel<N, 2, Disabled, I>,
+    pub channel3: Channel<N, 3, Disabled, I>,
 }
-impl<const N: u8> Channels<N> {
+impl<const N: u8, I> Channels<N, I> {
     pub const fn clock(&self) -> fugit::HertzU32 {
         fugit::HertzU32::from_raw(XOSC_HZ)
     }
@@ -150,7 +159,7 @@ impl<const N: u8> Channels<N> {
     ///     channels.free().unwrap_or_else(|e| e.into_driver().abort())
     /// }
     /// ```
-    pub fn free(self) -> Result<Token<N>, crate::FreeError<Self, Error>> {
+    pub fn free(self) -> Result<Token<N, I>, crate::FreeError<Self, Error>> {
         match release_block(&mut Mmio, N) {
             Ok(()) => Ok(Token {
                 _private: core::marker::PhantomData,
@@ -165,7 +174,7 @@ impl<const N: u8> Channels<N> {
     /// stopped or at another rate it may not latch, and the outputs may keep their last
     /// level or waveform (HW: not verified). [`Token::init`] starts the clock and disables all four
     /// channels again.
-    pub fn abort(self) -> Token<N> {
+    pub fn abort(self) -> Token<N, I> {
         stop_block(&mut Mmio, N);
         Token {
             _private: core::marker::PhantomData,
@@ -281,13 +290,13 @@ impl Actual {
 /// One channel with a 32-bit period and compare. Dropping either state leaves hardware
 /// as configured; explicitly disable a running channel or output before dropping it.
 #[derive(Debug)]
-pub struct Channel<const N: u8, const C: u8, State = Disabled> {
+pub struct Channel<const N: u8, const C: u8, State = Disabled, I = ()> {
     actual: Actual,
     _state: core::marker::PhantomData<State>,
-    _core: core::marker::PhantomData<core::cell::Cell<()>>,
+    _core: PhantomData<(core::cell::Cell<()>, I)>,
 }
 
-impl<const N: u8, const C: u8> Channel<N, C, Disabled> {
+impl<const N: u8, const C: u8, I> Channel<N, C, Disabled, I> {
     fn new() -> Self {
         Self {
             actual: Actual {
@@ -314,7 +323,7 @@ impl<const N: u8, const C: u8> Channel<N, C, Disabled> {
     }
 
     /// Transitions to running after checking clk_pwm.
-    pub fn enable(self) -> Result<Channel<N, C, Running>, TransitionError<Self>> {
+    pub fn enable(self) -> Result<Channel<N, C, Running, I>, TransitionError<Self>> {
         self.transition(&mut Mmio, true)
     }
 
@@ -326,7 +335,7 @@ impl<const N: u8, const C: u8> Channel<N, C, Disabled> {
     ///     let _ = channel.output(pin);
     /// }
     /// ```
-    pub fn output<const P: u8>(self, pin: Pin<P>) -> Output<N, C, P>
+    pub fn output<const P: u8>(self, pin: Pin<P>) -> Output<N, C, P, Disabled, I>
     where
         Pin<P>: PinRoute<N, C>,
     {
@@ -337,20 +346,20 @@ impl<const N: u8, const C: u8> Channel<N, C, Disabled> {
     }
 }
 
-impl<const N: u8, const C: u8> Channel<N, C, Running> {
+impl<const N: u8, const C: u8, I> Channel<N, C, Running, I> {
     /// Requests disable after checking clk_pwm. The pin transition is asynchronous.
-    pub fn disable(self) -> Result<Channel<N, C>, TransitionError<Self>> {
+    pub fn disable(self) -> Result<Channel<N, C, Disabled, I>, TransitionError<Self>> {
         self.transition(&mut Mmio, false)
     }
 
     /// Issues the stop without checking clk_pwm. With clk_pwm stopped, the
     /// disable may fail to latch and the output may retain its level (HW unverified).
-    pub fn abort(self) -> Channel<N, C> {
+    pub fn abort(self) -> Channel<N, C, Disabled, I> {
         self.abort_with(&mut Mmio)
     }
 }
 
-impl<const N: u8, const C: u8, State> Channel<N, C, State> {
+impl<const N: u8, const C: u8, State, I> Channel<N, C, State, I> {
     pub const fn actual(&self) -> Actual {
         self.actual
     }
@@ -381,7 +390,7 @@ impl<const N: u8, const C: u8, State> Channel<N, C, State> {
         self,
         io: &mut impl Hardware,
         enabled: bool,
-    ) -> Result<Channel<N, C, Next>, TransitionError<Self>> {
+    ) -> Result<Channel<N, C, Next, I>, TransitionError<Self>> {
         match set_enabled(io, N, C, enabled) {
             Ok(()) => Ok(Channel {
                 actual: self.actual,
@@ -392,7 +401,7 @@ impl<const N: u8, const C: u8, State> Channel<N, C, State> {
         }
     }
 
-    fn into_disabled(self) -> Channel<N, C> {
+    fn into_disabled(self) -> Channel<N, C, Disabled, I> {
         Channel {
             actual: self.actual,
             _state: core::marker::PhantomData,
@@ -400,7 +409,7 @@ impl<const N: u8, const C: u8, State> Channel<N, C, State> {
         }
     }
 
-    fn abort_with(self, io: &mut impl Hardware) -> Channel<N, C> {
+    fn abort_with(self, io: &mut impl Hardware) -> Channel<N, C, Disabled, I> {
         stop_channel(io, N, C);
         self.into_disabled()
     }
@@ -422,17 +431,17 @@ impl<const N: u8, const C: u8, State> Channel<N, C, State> {
 ///     let _ = output.pin_mut();
 /// }
 /// ```
-pub struct Output<const N: u8, const C: u8, const P: u8, State = Disabled> {
-    channel: Channel<N, C, State>,
+pub struct Output<const N: u8, const C: u8, const P: u8, State = Disabled, I = ()> {
+    channel: Channel<N, C, State, I>,
     pin: Pin<P, Alternate>,
 }
-impl<const N: u8, const C: u8, const P: u8> Output<N, C, P, Disabled> {
+impl<const N: u8, const C: u8, const P: u8, I> Output<N, C, P, Disabled, I> {
     /// Borrows the routed pin to configure its pad before enabling PWM.
     pub fn pin_mut(&mut self) -> &mut Pin<P, Alternate> {
         &mut self.pin
     }
 
-    pub fn enable(self) -> Result<Output<N, C, P, Running>, TransitionError<Self>> {
+    pub fn enable(self) -> Result<Output<N, C, P, Running, I>, TransitionError<Self>> {
         self.map_channel(Channel::enable)
     }
 
@@ -441,21 +450,23 @@ impl<const N: u8, const C: u8, const P: u8> Output<N, C, P, Disabled> {
     /// then outputs a constant low (DOC/STATIC; HW: not verified). [`Self::enable`] restores the
     /// trailing-edge mode. If the clock check fails, no registers are written and
     /// the error retains the output.
-    pub fn try_free(self) -> Result<(Channel<N, C>, Pin<P>), crate::FreeError<Self, Error>> {
+    pub fn try_free(
+        self,
+    ) -> Result<(Channel<N, C, Disabled, I>, Pin<P>), crate::FreeError<Self, Error>> {
         match release_channel(&mut Mmio, N, C) {
             Ok(()) => Ok((self.channel, self.pin.release())),
             Err(error) => Err(crate::FreeError::new(self, error)),
         }
     }
 }
-impl<const N: u8, const C: u8, const P: u8> Output<N, C, P, Running> {
+impl<const N: u8, const C: u8, const P: u8, I> Output<N, C, P, Running, I> {
     /// Requests disable after checking clk_pwm. A failed check writes nothing
     /// and returns the running output in the error.
-    pub fn disable(self) -> Result<Output<N, C, P>, TransitionError<Self>> {
+    pub fn disable(self) -> Result<Output<N, C, P, Disabled, I>, TransitionError<Self>> {
         self.map_channel(Channel::disable)
     }
 }
-impl<const N: u8, const C: u8, const P: u8, State> Output<N, C, P, State> {
+impl<const N: u8, const C: u8, const P: u8, State, I> Output<N, C, P, State, I> {
     /// Issues the stop without checking clk_pwm, in either state.
     /// The returned pad stays muxed to PWM, which may retain its last level if
     /// clk_pwm has stopped (HW unverified). [`Pin::into_input`] takes it off PWM.
@@ -471,21 +482,23 @@ impl<const N: u8, const C: u8, const P: u8, State> Output<N, C, P, State> {
     ///     channel
     /// }
     /// ```
-    pub fn abort(self) -> (Channel<N, C>, Pin<P>) {
+    pub fn abort(self) -> (Channel<N, C, Disabled, I>, Pin<P>) {
         self.abort_with(&mut Mmio)
     }
 
-    fn abort_with(self, io: &mut impl Hardware) -> (Channel<N, C>, Pin<P>) {
+    fn abort_with(self, io: &mut impl Hardware) -> (Channel<N, C, Disabled, I>, Pin<P>) {
         (self.channel.abort_with(io), self.pin.release())
     }
 
     fn map_channel<Next>(
         self,
         transition: impl FnOnce(
-            Channel<N, C, State>,
-        )
-            -> Result<Channel<N, C, Next>, TransitionError<Channel<N, C, State>>>,
-    ) -> Result<Output<N, C, P, Next>, TransitionError<Self>> {
+            Channel<N, C, State, I>,
+        ) -> Result<
+            Channel<N, C, Next, I>,
+            TransitionError<Channel<N, C, State, I>>,
+        >,
+    ) -> Result<Output<N, C, P, Next, I>, TransitionError<Self>> {
         let Self { channel, pin } = self;
         match transition(channel) {
             Ok(channel) => Ok(Output { channel, pin }),
@@ -496,24 +509,28 @@ impl<const N: u8, const C: u8, const P: u8, State> Output<N, C, P, State> {
         }
     }
 }
-impl<const N: u8, const C: u8, const P: u8, State> core::ops::Deref for Output<N, C, P, State> {
-    type Target = Channel<N, C, State>;
+impl<const N: u8, const C: u8, const P: u8, State, I> core::ops::Deref
+    for Output<N, C, P, State, I>
+{
+    type Target = Channel<N, C, State, I>;
 
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
         &self.channel
     }
 }
-impl<const N: u8, const C: u8, const P: u8, State> core::ops::DerefMut for Output<N, C, P, State> {
+impl<const N: u8, const C: u8, const P: u8, State, I> core::ops::DerefMut
+    for Output<N, C, P, State, I>
+{
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.channel
     }
 }
-impl<const N: u8, const C: u8, const P: u8, State> ErrorType for Output<N, C, P, State> {
+impl<const N: u8, const C: u8, const P: u8, State, I> ErrorType for Output<N, C, P, State, I> {
     type Error = Error;
 }
-impl<const N: u8, const C: u8, const P: u8, State> SetDutyCycle for Output<N, C, P, State> {
+impl<const N: u8, const C: u8, const P: u8, State, I> SetDutyCycle for Output<N, C, P, State, I> {
     /// Normalized duty: 65535 means 100%, independent of the 32-bit period. Rounded down to
     /// native ticks, so small periods quantize the requested fraction. Does not enable output.
     fn max_duty_cycle(&self) -> u16 {

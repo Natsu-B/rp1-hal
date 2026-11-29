@@ -2,17 +2,17 @@
 //! Connect GPIO12 to GPIO22 through 1 kΩ and share ground. Sample the 1 kHz,
 //! 50% duty waveform and check that pulses cease when the channel is disabled.
 
-use embedded_hal::{delay::DelayNs, digital::InputPin};
+use embedded_hal::digital::InputPin;
 use rp1_hal::{
     clocks::Clocks,
     fugit::{ExtU32, RateExtU32},
     gpio::{Input, Pin},
-    pwm::{Config, DutyTicks, Token},
-    timer::{Timer, WaitTimer},
+    pwm::{Config, DutyTicks, Irq, Token},
+    timer::{Deadline, Timer, WaitTimer},
 };
 
 pub fn run(
-    pwm: Token<0>,
+    pwm: Token<0, Irq<0>>,
     output: Pin<12>,
     input: Pin<22>,
     clocks: &Clocks,
@@ -29,8 +29,13 @@ pub fn run(
     output
         .try_set_duty_ticks(DutyTicks::new((actual.cycle_ticks() / 2) as u32))
         .map_err(|_| "PWM duty setup failed")?;
-    let output = output.enable().map_err(|_| "PWM enable failed")?;
-    timer.delay_ms(3); // Let the range and duty latch at overflow.
+    let mut output = output.enable().map_err(|_| "PWM enable failed")?;
+    let end = Deadline::after(3.millis()).map_err(|_| "PWM reload deadline failed")?;
+    if output.wait_reload_until(timer, end).is_err() {
+        let (_, pin) = output.abort();
+        let _input = pin.into_input();
+        return Err("PWM reload failed");
+    }
     let (rising, high, total) = sample(&mut input);
     let _output = output.disable().map_err(|e| {
         let (_, pin) = e.into_driver().abort();

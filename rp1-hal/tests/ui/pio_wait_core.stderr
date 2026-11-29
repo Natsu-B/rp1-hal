@@ -1,45 +1,58 @@
-error[E0080]: evaluation panicked: PIO IRQ delivery requires proc1
+error[E0080]: evaluation panicked: Binding core must be 0 or 1
  --> $RUST/core/src/panic.rs
   |
   |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
-  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `rp1_hal::pio::__bind_irq::<0, 50, 0>::{constant#0}` failed here
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `rp1_rt::interrupt::Binding::<rp1_rt::interrupt::BlockIrq<66>, 50, 2>::new::{constant#0}` failed here
   |
- ::: src/pio/irq_wait.rs
+ ::: $WORKSPACE/rp1-rt/src/interrupt.rs
   |
-  |     const { assert!(CORE == 1, "PIO IRQ delivery requires proc1") };
-  |             ----------------------------------------------------- in this macro invocation
+  |         const { assert!(CORE < 2, "Binding core must be 0 or 1") };
+  |                 ------------------------------------------------ in this macro invocation
+
+note: erroneous constant encountered
+ --> $WORKSPACE/rp1-rt/src/interrupt.rs
+  |
+  |         const { assert!(CORE < 2, "Binding core must be 0 or 1") };
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+note: the above error was encountered while instantiating `fn Binding::<BlockIrq<66>, 50, 2>::new`
+ --> tests/ui/pio_wait_core.rs:5:25
+  |
+5 |     let line = unsafe { Binding::<BlockIrq<{ BlockId::Pio as u16 }>, 50, 2>::new() };
+  |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0080]: evaluation panicked: assertion failed: CORE < 2
+ --> src/pio/irq_wait.rs
+  |
+  |     const { assert!(CORE < 2) };
+  |             ^^^^^^^^^^^^^^^^^ evaluation of `rp1_hal::pio::__bind_irq::<0, 50, 2>::{constant#0}` failed here
 
 note: erroneous constant encountered
  --> src/pio/irq_wait.rs
   |
-  |     const { assert!(CORE == 1, "PIO IRQ delivery requires proc1") };
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |     const { assert!(CORE < 2) };
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-note: the above error was encountered while instantiating `fn rp1_hal::pio::__bind_irq::<0, 50, 0>`
+note: the above error was encountered while instantiating `fn rp1_hal::pio::__bind_irq::<0, 50, 2>`
  --> tests/ui/pio_wait_core.rs:7:9
   |
-7 |         rp1_hal::pio::__bind_irq::<0, 50, 0>(line);
+7 |         rp1_hal::pio::__bind_irq::<0, 50, 2>(line);
   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error[E0080]: evaluation panicked: PIO IRQ delivery requires proc1
- --> $RUST/core/src/panic.rs
+error[E0080]: evaluation panicked: assertion failed: CORE < 2
+ --> src/pio/irq_wait.rs
   |
-  |         $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
-  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `rp1_hal::pio::__on_interrupt::<0, 0>::{constant#0}` failed here
-  |
- ::: src/pio/irq_wait.rs
-  |
-  |     const { assert!(CORE == 1, "PIO IRQ delivery requires proc1") };
-  |             ----------------------------------------------------- in this macro invocation
+  |     const { assert!(CORE < 2) };
+  |             ^^^^^^^^^^^^^^^^^ evaluation of `rp1_hal::pio::__on_interrupt::<0, 2>::{constant#0}` failed here
 
 note: erroneous constant encountered
  --> src/pio/irq_wait.rs
   |
-  |     const { assert!(CORE == 1, "PIO IRQ delivery requires proc1") };
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |     const { assert!(CORE < 2) };
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-note: the above error was encountered while instantiating `fn rp1_hal::pio::__on_interrupt::<0, 0>`
+note: the above error was encountered while instantiating `fn rp1_hal::pio::__on_interrupt::<0, 2>`
  --> tests/ui/pio_wait_core.rs:8:9
   |
-8 |         rp1_hal::pio::__on_interrupt::<0, 0>();
+8 |         rp1_hal::pio::__on_interrupt::<0, 2>();
   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -893,12 +893,21 @@ fn instance_resource(
         ),
         // PWM outputs are optional: keep the declared pins in ProcNPins, with a block token.
         Instance::Pwm(_) => {
-            let ty = format!("::rp1_hal::pwm::Token<{n}>");
-            return Ok((
-                ty.clone(),
-                format!("unsafe {{ <{ty}>::new() }}"),
-                Vec::new(),
-            ));
+            let Some((line, core)) = managed else {
+                let ty = format!("::rp1_hal::pwm::Token<{n}>");
+                return Ok((
+                    ty.clone(),
+                    format!("unsafe {{ <{ty}>::new() }}"),
+                    Vec::new(),
+                ));
+            };
+            let ty = format!("::rp1_hal::pwm::Token<{n}, ::rp1_hal::pwm::Irq<{core}>>");
+            let irq = line.irq;
+            let owner = line.owner.source_type();
+            let init = format!(
+                "unsafe {{ <{ty}>::__new(::rp1_rt::interrupt::Binding::<::rp1_rt::interrupt::{owner}, {irq}, {core}>::new()) }}"
+            );
+            return Ok((ty, init, Vec::new()));
         }
         Instance::Dma(_) => unreachable!("DMA has a declaration-specific channel set"),
         Instance::Pio(_) => unreachable!("PIO has a declaration-specific SM set"),
@@ -1237,22 +1246,6 @@ mod tests {
                 let other_timer = format!("{config}\n[proc{}]\nwait_timer='ALARM1'", 1 - core);
                 let custom = format!("{timer}\ncustom_{instance}_handler=true");
                 let symbol = format!("__rp1_p{core}_{vector}");
-                if core == 1 && matches!(instance.as_str(), "spi2" | "spi5") {
-                    let decl: metadata::Declaration = toml::from_str(&timer).unwrap();
-                    decl.validate().unwrap();
-                    let source = resources(&decl, &[], &decl.shm_layout().unwrap()).unwrap();
-                    assert_eq!(irq_fields(&source, core), "");
-                    assert!(!source.contains(&format!("impl sealed::Admitted for {vector}")));
-                    assert!(!source.contains(&format!("export_name = \"{symbol}\"")));
-                    assert!(source.contains(&format!(
-                        "pub {instance}: ::rp1_hal::spi::Parts<{n}, {alias}Pins>"
-                    )));
-                    let decl: metadata::Declaration = toml::from_str(&custom).unwrap();
-                    assert!(decl.validate().unwrap_err().to_string().contains(&format!(
-                        "proc1.custom_{instance}_handler has no verified route"
-                    )));
-                    continue;
-                }
                 let mut artifacts = None;
                 for (input, managed, custom) in [
                     (&timer, true, false),
@@ -1500,50 +1493,36 @@ mod tests {
         let mask = published.iter().fold(0, |mask, line| {
             mask | (1 << (line.irq - rp1_proto::board::PIO_IRQ0 as u8))
         });
-        let managed = render(&declaration(1, "wait_timer='ALARM0'"));
-        let no_alarm = render(&declaration(1, ""));
-        let alarm_elsewhere = render(&declaration(1, "[proc0]\nwait_timer='ALARM0'"));
-        let proc0_with_timer = declaration(0, "wait_timer='ALARM0'");
-        let wrong_core = render(&proc0_with_timer);
-        assert!(
-            proc0_with_timer
-                .warnings()
-                .iter()
-                .any(|warning| warning.contains("blocking() is unavailable on proc0"))
-        );
-        let wrong_custom = declaration(0, "wait_timer='ALARM0'\ncustom_pio_handler=true");
-        assert!(
-            wrong_custom
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("proc0.custom_pio_handler has no verified route")
-        );
-        let custom = declaration(1, "wait_timer='ALARM0'\ncustom_pio_handler=true");
-        assert!(no_alarm.contains("pub sm3: ::rp1_hal::pio::UninitStateMachine<3>,"));
-        for source in [&no_alarm, &alarm_elsewhere, &wrong_core] {
-            assert!(!source.contains("::rp1_hal::pio::Irq<"));
-            assert!(!source.contains("::rp1_hal::pio::__bind_irq"));
-        }
-        assert!(!irq_fields(&wrong_core, 0).contains("pub PIO_"));
-        assert!(!wrong_core.contains("impl sealed::Admitted for PIO_"));
-
-        let custom_source = render(&custom);
-        let custom_checks = custom_irq_assertions(&custom).unwrap();
-        assert!(!custom_source.contains("::rp1_hal::pio::__bind_irq"));
-        for line in published {
-            let vector = line.name;
-            let number = line.irq - rp1_proto::board::PIO_IRQ0 as u8;
-            assert!(managed.contains(&format!("__rp1_p1_{vector}")));
-            assert!(managed.contains(&format!("pio::__on_interrupt::<{number}, 1>")));
-            assert!(managed.contains(&format!("pio::Irq<1, {mask}>")));
-            assert!(!managed.contains(&format!("impl sealed::Admitted for {vector}")));
-            assert!(!irq_fields(&managed, 1).contains(&format!("pub {vector}")));
+        for core in 0..2 {
+            let managed = render(&declaration(core, "wait_timer='ALARM0'"));
+            let no_alarm = render(&declaration(core, ""));
+            let alarm_elsewhere = render(&declaration(
+                core,
+                &format!("[proc{}]\nwait_timer='ALARM0'", 1 - core),
+            ));
+            let custom = declaration(core, "wait_timer='ALARM0'\ncustom_pio_handler=true");
+            let custom_source = render(&custom);
+            let custom_checks = custom_irq_assertions(&custom).unwrap();
+            assert!(no_alarm.contains("pub sm3: ::rp1_hal::pio::UninitStateMachine<3>,"));
             for source in [&no_alarm, &alarm_elsewhere, &custom_source] {
-                assert!(irq_fields(source, 1).contains(&format!("pub {vector}")));
-                assert!(!source.contains(&format!("__rp1_p1_{vector}")));
+                assert!(!source.contains("::rp1_hal::pio::Irq<"));
+                assert!(!source.contains("::rp1_hal::pio::__bind_irq"));
             }
-            assert!(custom_checks.contains(&format!("__rp1_p1_{vector} != __rp1_default_irq")));
+            for line in &published {
+                let vector = line.name;
+                let number = line.irq - rp1_proto::board::PIO_IRQ0 as u8;
+                let symbol = format!("__rp1_p{core}_{vector}");
+                assert!(managed.contains(&symbol));
+                assert!(managed.contains(&format!("pio::__on_interrupt::<{number}, {core}>")));
+                assert!(managed.contains(&format!("pio::Irq<{core}, {mask}>")));
+                assert!(!managed.contains(&format!("impl sealed::Admitted for {vector}")));
+                assert!(!irq_fields(&managed, core).contains(&format!("pub {vector}")));
+                for source in [&no_alarm, &alarm_elsewhere, &custom_source] {
+                    assert!(irq_fields(source, core).contains(&format!("pub {vector}")));
+                    assert!(!source.contains(&symbol));
+                }
+                assert!(custom_checks.contains(&format!("{symbol} != __rp1_default_irq")));
+            }
         }
     }
 
@@ -1655,6 +1634,51 @@ spi0 = { sck = 11, mosi = 10, miso = 9 }
 
 #[cfg(test)]
 mod pwm_tests {
+    use super::*;
+
+    #[test]
+    fn same_core_timer_reserves_pwm_reload_irq() {
+        for (name, block, irq) in [("pwm0", 0, 5), ("pwm1", 1, 41)] {
+            let vector = name.to_ascii_uppercase();
+            for core in 0..2 {
+                let owner = format!("[proc{core}]\n{name}={{}}");
+                let timer = format!("wait_timer='ALARM{core}'");
+                for (manifest, managed) in [
+                    (format!("{owner}\n{timer}"), true),
+                    (format!("{owner}\n[proc{}]\n{timer}", 1 - core), false),
+                    (
+                        format!("{owner}\n{timer}\ncustom_{name}_handler=true"),
+                        false,
+                    ),
+                ] {
+                    let d: metadata::Declaration = toml::from_str(&manifest).unwrap();
+                    d.validate().unwrap();
+                    let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+                    assert_eq!(
+                        source
+                            .contains(&format!("pwm::Token<{block}, ::rp1_hal::pwm::Irq<{core}>>")),
+                        managed
+                    );
+                    assert_eq!(
+                        source.contains(&format!("pwm::__on_interrupt::<{block}, {core}>")),
+                        managed
+                    );
+                    assert_eq!(
+                        source.contains(&format!("pub {vector}: proc{core}_irq::{vector},")),
+                        !managed
+                    );
+                    assert_eq!(
+                        board::irq_routes_for(core)
+                            .find(|line| line.name == vector)
+                            .unwrap()
+                            .irq,
+                        irq
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn resources_issue_block_tokens_and_retain_optional_pins() {
         let d =

@@ -32,6 +32,7 @@ pub(crate) const DRIVERS: &[DriverIrq] = drivers! {
         "spi3" => "SPI3", "spi5" => "SPI5";
     "i2c": "i2c0" => "I2C0", "i2c1" => "I2C1", "i2c2" => "I2C2", "i2c3" => "I2C3";
     "adc": "adc" => "ADC_FIFO";
+    "pwm": "pwm0" => "PWM0", "pwm1" => "PWM1";
     "pio": "pio" => "PIO_0", "pio" => "PIO_1";
 };
 
@@ -128,8 +129,8 @@ mod tests {
         for driver in DRIVERS {
             let proc0 = driver.line(0).unwrap();
             let proc1 = driver.line(1).unwrap();
-            assert_eq!(proc0.is_some(), driver.module != "pio");
-            assert_eq!(proc1.is_some(), !matches!(driver.vector, "SPI2" | "SPI5"));
+            assert!(proc0.is_some());
+            assert!(proc1.is_some());
             let line = proc0.or(proc1).unwrap();
             assert_eq!(rp1_pac::INTERRUPT_NAMES[usize::from(line.irq)], line.name);
             assert!(driver.number(line).is_ok());
