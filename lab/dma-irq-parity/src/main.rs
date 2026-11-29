@@ -425,10 +425,21 @@ fn status(n: u8) -> u32 {
     read(observe::channel(n) + ch::INTSTATUS)
 }
 
+#[inline(never)]
 fn retired(n: u8) -> bool {
-    status(n) == 0
-        && read(observe::channel(n) + ch::INTSIGNAL_ENA) == 0
-        && read(BASE + common::CHEN) & (1 << n) == 0
+    let observed = status(n);
+    let signal = read(observe::channel(n) + ch::INTSIGNAL_ENA);
+    let enabled = read(BASE + common::CHEN);
+    if observed == 0 && signal == 0 && enabled & (1 << n) == 0 {
+        return true;
+    }
+    let cfg = read(BASE + common::CFG);
+    let pending = read(BASE + common::INTSTATUS);
+    let _ = log!(
+        "D_IRQ_RETIRE ch={n} status={observed:08x} signal={signal:08x} chen={enabled:08x} cfg={cfg:08x} pending={pending:08x} at={}\n",
+        tick()
+    );
+    false
 }
 
 fn set_len(lease: &mut Lease<'_>, words: usize) -> Checked<()> {
