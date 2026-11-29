@@ -7,7 +7,7 @@ use core::{
 use rp1_hal::pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, common};
 use rp1_rt::shared;
 
-use super::{CTRL, Checked, status, terminal_code, terminal_signal, until};
+use super::{CTRL, Checked, status, terminal_code, until};
 
 const ISPR1: usize = 0xe000_e204;
 const ICPR1: usize = 0xe000_e284;
@@ -22,6 +22,7 @@ const fn values<const N: usize>() -> [AtomicU32; N] {
 struct Exchange {
     command: AtomicU32,
     state: AtomicU32,
+    stimulus: AtomicU32,
     before: [AtomicU32; 8],
     after: [AtomicU32; 8],
     pending: AtomicU32,
@@ -35,6 +36,7 @@ unsafe impl rp1_proto::SharedSafe for Exchange {}
 static EXCHANGE: Exchange = Exchange {
     command: AtomicU32::new(0),
     state: AtomicU32::new(0),
+    stimulus: AtomicU32::new(0),
     before: values(),
     after: values(),
     pending: AtomicU32::new(0),
@@ -145,12 +147,10 @@ fn capture(command: u32) {
     let release = (command >> 8) & 15;
     let delay = command >> 12;
     let start = tick();
-    let mut ready = 0u32;
-    let mut signals = 0u32;
     let mut pending = 0;
     let mut released = false;
     let mut grouped = false;
-    let mut armed_at = None;
+    let mut stimulus_at = None;
     write(ICPR1, IRQ40);
     for n in 0..8 {
         EXCHANGE.before[n].store(start, Ordering::Relaxed);
@@ -168,37 +168,28 @@ fn capture(command: u32) {
             if channels & bit == 0 {
                 continue;
             }
-            if terminal_signal(n) != 0 {
-                signals |= bit;
-            }
             if remaining & bit != 0 {
                 let before = tick();
                 if terminal_code(n) != 0 {
                     EXCHANGE.after[n as usize].store(tick(), Ordering::Relaxed);
                     remaining &= !bit;
-                    ready |= bit;
                 } else {
                     EXCHANGE.before[n as usize].store(before, Ordering::Relaxed);
                 }
             }
         }
         pending |= read(ISPR1) & IRQ40;
-        // An RX transfer needs a stimulus after its signal is armed. A one-word
-        // TX may complete before the SM starts, so accept its terminal too.
-        if (ready | signals) == channels && armed_at.is_none() {
-            armed_at = Some(tick());
-        }
-        if !released
-            && release != 0
-            && armed_at.is_some_and(|when| tick().wrapping_sub(when) >= delay)
-        {
-            if channels.count_ones() == 2 {
-                // Present both latched terminal conditions at the same IRQ assertion.
-                write(BASE + common::CFG, common::CFG_DMAC_EN);
-                grouped = true;
+        if !released && release != 0 && EXCHANGE.stimulus.load(Ordering::Acquire) != 0 {
+            let handoff = *stimulus_at.get_or_insert_with(tick);
+            if tick().wrapping_sub(handoff) >= delay {
+                if channels.count_ones() == 2 {
+                    // Present both latched terminal conditions at the same IRQ assertion.
+                    write(BASE + common::CFG, common::CFG_DMAC_EN);
+                    grouped = true;
+                }
+                write(CTRL, release | (release << 8));
+                released = true;
             }
-            write(CTRL, release | (release << 8));
-            released = true;
         }
         if grouped && remaining == 0 {
             write(BASE + common::CFG, common::CFG_DMAC_EN | common::CFG_INT_EN);
@@ -226,6 +217,7 @@ pub(super) fn begin(channels: u8, release: u8, delay: u32) -> Checked<Observatio
         WAKES[n as usize].store(0, Ordering::Relaxed);
     }
     PAIRED.store(0, Ordering::Relaxed);
+    EXCHANGE.stimulus.store(0, Ordering::Relaxed);
     EXCHANGE.command.store(
         u32::from(channels) | (u32::from(release) << 8) | (delay << 12),
         Ordering::Release,
@@ -241,6 +233,11 @@ pub(super) fn begin(channels: u8, release: u8, delay: u32) -> Checked<Observatio
 pub(super) struct Observation;
 
 impl Observation {
+    pub(super) fn stimulate(&self) {
+        // The owning core publishes DMA setup before the peer starts the SMs.
+        EXCHANGE.stimulus.store(1, Ordering::Release);
+    }
+
     #[inline(never)]
     pub(super) fn collect(self) -> Checked<Capture> {
         EXCHANGE.command.store(u32::MAX, Ordering::Release);

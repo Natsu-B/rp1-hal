@@ -767,6 +767,7 @@ impl Rig<'_> {
                 }
                 let watch = observe::begin(1 << channel, 1 << sm, 10)?;
                 let transfer = dma(bench.start(&mut lease))?;
+                watch.stimulate();
                 Trial {
                     irq: &self.irq,
                     wait: &mut self.wait,
@@ -845,6 +846,7 @@ impl Rig<'_> {
                     let mut c1 = Context::from_waker(&w1);
                     check(f0.as_mut().poll(&mut c0).is_pending(), "pair arm 0")?;
                     check(f1.as_mut().poll(&mut c1).is_pending(), "pair arm 7")?;
+                    capture.stimulate();
                     dma(self
                         .wait
                         .wait_until(end, || {
@@ -925,6 +927,7 @@ impl Rig<'_> {
                         "timeout or stale notification",
                     )?;
                     let watch = observe::begin(1, 1, 10)?;
+                    watch.stimulate();
                     Trial {
                         irq: &self.irq,
                         wait: &mut self.wait,
@@ -978,6 +981,7 @@ impl Rig<'_> {
                 )?;
                 let watch = observe::begin(1, 1, 10)?;
                 let t = dma(rx_channel.try_start_from_pio(rx, &mut dst))?;
+                watch.stimulate();
                 Trial {
                     irq: &self.irq,
                     wait: &mut self.wait,
