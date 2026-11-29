@@ -291,10 +291,9 @@ pub(super) fn assess_limit(
         totals.max_plain = totals.max_plain.max(upper);
     }
     let pass = bracket && !overflow && residual <= limit;
-    let first_failure = !pass && totals.failed == 0;
     totals.failed += usize::from(!pass);
     if if compact {
-        first_overlap || first_failure
+        first_overlap || !pass
     } else {
         !spans.is_empty() || !pass
     } {
