@@ -198,6 +198,7 @@ impl<const CORE: u8> Blocking<'_, CORE> {
         self.read_with(C::SELECT, Limit::Absolute(end))
     }
 
+    // Keep one-shot orchestration out of the interrupt path.
     #[inline(never)]
     fn read_with(&mut self, channel: u8, limit: Limit) -> Result<u16, Error> {
         let mut io = WaitIo {

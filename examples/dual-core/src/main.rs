@@ -113,21 +113,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
             .expect("SHM enable failed");
     }
     #[cfg(not(irq_link))]
-    loop {
-        match rp1::link::try_enable(&mut sys.pcie) {
-            Ok(_) => break,
-            Err(rp1_link::EnableError::NotRequested) => {
-                assert_eq!(
-                    rp1_hal::platform::pcie_state(),
-                    rp1_hal::platform::PcieState::Up
-                );
-                p.wait_timer
-                    .delay(10.millis())
-                    .expect("startup timer failed");
-            }
-            Err(error) => panic!("SHM enable failed: {error:?}"),
-        }
-    }
+    enable_legacy_link(&mut sys.pcie, &mut p.wait_timer);
 
     let mut rx = VALUES.consumer(&mut core);
     #[cfg(feature = "ping-poll")]
@@ -153,6 +139,31 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         }
         #[cfg(not(feature = "ping-poll"))]
         rp1_rt::wait_for_event();
+    }
+}
+
+#[cfg(not(irq_link))]
+fn enable_legacy_link(pcie: &mut rp1_hal::platform::Pcie, timer: &mut rp1_hal::timer::WaitTimer) {
+    use rp1_hal::{
+        platform::{PcieState, pcie_state},
+        timer::{Deadline, Error},
+    };
+    loop {
+        let end = Deadline::after(10.millis()).unwrap();
+        match timer.wait_until(end, || match rp1::link::try_enable(pcie) {
+            Err(rp1_link::EnableError::NotRequested) => {
+                let state = pcie_state();
+                (state != PcieState::Up).then_some(Err(rp1_link::EnableError::Detector(state)))
+            }
+            outcome => Some(outcome),
+        }) {
+            Ok(outcome) => {
+                outcome.expect("SHM enable failed");
+                return;
+            }
+            Err(Error::Timeout) => {}
+            Err(error) => panic!("startup timer failed: {error:?}"),
+        }
     }
 }
 
