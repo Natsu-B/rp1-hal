@@ -361,7 +361,7 @@ impl Firmware {
         }
         if proto::note::u16_at(&self.note, 8)? == proto::note::LINK_WAKE_VERSION {
             // A current NOTE without LINK_WAKE describes firmware with no SHM endpoints.
-            return Err(Error::Unsupported);
+            return Err(Error::NoSharedMemory);
         }
         self.link.write(proto::link::SHM_REQUEST, 1);
         if self.link.read(proto::link::SHM_STATUS) == 0 {
@@ -1532,6 +1532,17 @@ mod tests {
         let again = open_exclusive(&a).unwrap();
         drop((other, again));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wait_ready_reports_no_shared_memory_for_current_note() {
+        let mut current = note([None; 2], &[]);
+        current[8..10].copy_from_slice(&proto::note::LINK_WAKE_VERSION.to_le_bytes());
+        let fw = firmware(current, None);
+        let error = fw.wait_ready(Duration::ZERO).unwrap_err();
+        assert!(matches!(error, Error::NoSharedMemory));
+        assert_eq!(error.to_string(), "firmware declares no shared memory");
+        assert_eq!(fw.link.read(proto::link::SHM_REQUEST), 0);
     }
 
     #[test]
