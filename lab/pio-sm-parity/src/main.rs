@@ -120,13 +120,19 @@ fn check(pio: &PIO, bench: &mut wave::Bench, timer: &Timer) -> LabResult<()> {
 }
 
 fn input_only<const N: u8>(pin: PioPin<N>) -> PioPin<N> {
-    let ctrl = 0x400d_0004 + usize::from(N) * 8;
-    let pad = 0x400f_0004 + usize::from(N) * 4;
-    // This declaration owns N. Set OD and IE before switching its mux.
+    const GPIO0_CTRL: usize = 0x400d_0004;
+    const GPIO0_PAD: usize = 0x400f_0004;
+    const RIO_OE_CLR: usize = 0x400e_3004;
+    const PAD_INPUT_PULL_DOWN: u32 = 0xc6; // OD, IE, pull-down and Schmitt.
+    const OEOVER_DISABLE: u32 = 2 << 14;
+    const FUNCSEL_RIO: u32 = 5;
+    let ctrl = GPIO0_CTRL + usize::from(N) * 8;
+    let pad = GPIO0_PAD + usize::from(N) * 4;
+    // Isolate the pad before routing it to RIO so stale OE cannot drive the loopback.
     unsafe {
-        (pad as *mut u32).write_volatile(0xc6);
-        (0x400e_3004 as *mut u32).write_volatile(1 << N);
-        (ctrl as *mut u32).write_volatile((2 << 14) | 5);
+        (pad as *mut u32).write_volatile(PAD_INPUT_PULL_DOWN);
+        (RIO_OE_CLR as *mut u32).write_volatile(1 << N);
+        (ctrl as *mut u32).write_volatile(OEOVER_DISABLE | FUNCSEL_RIO);
     }
     pin
 }
