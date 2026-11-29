@@ -43,12 +43,14 @@ pub(super) fn run(
 ) -> Checked<Tokens> {
     let idle = pio_asm!(".wrap_target", "nop", ".wrap");
     let program = pio.install(&idle.program).map_err(|_| "TX probe program")?;
-    Ok((
+    let tokens = (
         run_sm(a, &mut fixture.output, &program, &mut dma, lease, wait, run)?,
         run_sm(b, &mut fixture.output, &program, &mut dma, lease, wait, run)?,
         run_sm(c, &mut fixture.output, &program, &mut dma, lease, wait, run)?,
         run_sm(d, &mut fixture.output, &program, &mut dma, lease, wait, run)?,
-    ))
+    );
+    program.uninstall().map_err(|_| "TX probe uninstall")?;
+    Ok(tokens)
 }
 
 #[inline(never)]

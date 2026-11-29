@@ -178,6 +178,7 @@ impl Fixture {
                 }
             }
         }
+        program.uninstall().map_err(|_| "pulse uninstall")?;
         Ok(token)
     }
 
@@ -338,6 +339,7 @@ impl Fixture {
         let (token, mut pins) = sm.uninit(rx, tx);
         self.output = pins.take();
         self.input = pins.take();
+        program.uninstall().map_err(|_| "restart uninstall")?;
         log!("PIO_TX_RESTART run={run} sm=0 start={start} stop={stop} terminal={terminal} pulls={} reopens={} stale={stale} entry={entry} pc={pc} empty={empty} observed={observed} echo={echo} expected={expected} refused=1 edges=0 guard=0 fdebug=0 reuse=1\n", drain.pulls, drain.reopens).unwrap();
         Ok(token)
     }
