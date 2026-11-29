@@ -104,6 +104,10 @@ impl IrqOwner {
     }
 }
 
+/// Non-loadable ELF marker for the unverified DMA route in the counted fixture.
+pub const DMA_IRQ_FIXTURE_SECTION: &str = ".rp1.dma-irq-fixture";
+pub const DMA_IRQ: u8 = rp1_pac::Interrupt::DMA as u8;
+
 /// An IRQ route and the resource required to own it.
 pub struct VerifiedIrq {
     pub name: &'static str,

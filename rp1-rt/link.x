@@ -40,6 +40,7 @@ SECTIONS {
   .link ORIGIN(LINK) (NOLOAD) : { __link_start = .; . += LENGTH(LINK); __link_end = .; } > LINK :NONE
   .note.rp1 0 (INFO) : { KEEP(*(.note.rp1)); } :NONE
   .rp1.dtbo 0 (INFO) : { KEEP(*(.rp1.dtbo)); } :NONE
+  .rp1.dma-irq-fixture 0 (INFO) : { KEEP(*(.rp1.dma-irq-fixture)); } :NONE
   /DISCARD/ : { *(.ARM.extab*); *(.eh_frame*); }
 }
 ASSERT(__vectors0_end - __vectors0 == 320, "vector table 0 is not 320 bytes")

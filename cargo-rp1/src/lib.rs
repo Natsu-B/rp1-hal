@@ -1,4 +1,5 @@
 use object::{Object, ObjectSection, ObjectSymbol};
+use rp1_build::board::{self, IrqOwner};
 use rp1_proto::note::{self, Note};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -296,6 +297,15 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<()> {
         .address()
         & !1;
     check_platform_vectors(file, data, default)?;
+    let fixture = file
+        .section_by_name(board::DMA_IRQ_FIXTURE_SECTION)
+        .map(|section| -> Result<_> {
+            match section.data()? {
+                [core @ 0..=1] => Ok(usize::from(*core)),
+                _ => Err("invalid DMA IRQ fixture core".into()),
+            }
+        })
+        .transpose()?;
     let ownership = note.get(note::OWNERSHIP).unwrap().value;
     let claims = ownership[4..].as_chunks::<4>().0;
     for core in 0..2 {
@@ -308,14 +318,22 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<()> {
             {
                 return Err(format!("proc{core} IRQ{irq} vector 0x{handler:08x} is not a Thumb handler in image SRAM or ISRAM").into());
             }
+            let fixture_irq = irq == usize::from(board::DMA_IRQ) && fixture == Some(core);
+            if fixture_irq && address == default {
+                return Err(
+                    format!("DMA IRQ fixture is missing the proc{core} IRQ40 handler").into(),
+                );
+            }
             if address == default || (matches!(irq, 53 | 57) && core == 0) {
                 continue;
             }
-            let route =
-                rp1_build::board::irq_routes_for(core).find(|line| usize::from(line.irq) == irq);
-            if let Some(line) = route
+            let route = board::irq_routes_for(core).find(|line| usize::from(line.irq) == irq);
+            let owner = route
+                .map(|line| line.owner)
+                .or_else(|| fixture_irq.then_some(IrqOwner::Instance(rp1_proto::BlockId::Dma)));
+            if let Some(owner) = owner
                 && claims.iter().any(|c| {
-                    let (kind, id) = line.owner.ownership();
+                    let (kind, id) = owner.ownership();
                     c[0] == kind
                         && usize::from(c[1]) == core + 1
                         && u16::from_le_bytes([c[2], c[3]]) == id
@@ -938,7 +956,19 @@ mod tests {
     }
     /// `irq_elf` with more function symbols in the image.
     fn irq_elf_with(handler: u32, length: usize, extra: &[(&str, u32)]) -> Vec<u8> {
-        let names = b"\0.vectors\0.shstrtab\0.symtab\0.strtab\0";
+        irq_elf_with_fixture(handler, length, extra, None)
+    }
+
+    fn irq_elf_with_fixture(
+        handler: u32,
+        length: usize,
+        extra: &[(&str, u32)],
+        fixture: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut names = b"\0.vectors\0.shstrtab\0.symtab\0.strtab\0".to_vec();
+        let fixture_name = names.len() as u32;
+        names.extend_from_slice(board::DMA_IRQ_FIXTURE_SECTION.as_bytes());
+        names.push(0);
         let mut strings = vec![0];
         let mut symbols = vec![0; 16];
         for (name, address) in [("__rp1_default_irq", handler)].iter().chain(extra) {
@@ -979,6 +1009,21 @@ mod tests {
                 out.push(0);
             }
         }
+        if let Some(fixture) = fixture {
+            sections.push((
+                fixture_name,
+                1,
+                0,
+                0,
+                out.len() as u32,
+                fixture.len() as u32,
+            ));
+            out.extend_from_slice(fixture);
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+        }
+        let section_count = sections.len() as u16 + 1;
         let shoff = out.len() as u32;
         out.extend_from_slice(&[0; 40]);
         for (name, kind, flags, address, offset, size) in sections {
@@ -995,7 +1040,7 @@ mod tests {
             (E_MACHINE, object::elf::EM_ARM),
             (E_EHSIZE, ELF_HEADER_BYTES as u16),
             (E_SHENTSIZE, 40),
-            (E_SHNUM, 5),
+            (E_SHNUM, section_count),
             (E_SHSTRNDX, 2),
         ] {
             out[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
@@ -1038,6 +1083,27 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn dma_irq_fixture_admits_only_the_marked_owner() {
+        let decl: rp1_build::metadata::Declaration =
+            toml::from_str("schema=2\n[proc0]\ndma={}").unwrap();
+        let desc = rp1_build::wire::descriptor("test", "0.1.0", &decl, [0; 32], [0; 20]).unwrap();
+        let note = Note::parse(&desc).unwrap();
+        for fixture in [None, Some(&[0][..]), Some(&[1][..]), Some(&[2][..])] {
+            for core in 0..2 {
+                let mut bytes =
+                    irq_elf_with_fixture(0x2000_0401, VECTOR_SECTION_BYTES, &[], fixture);
+                let offset = ELF_HEADER_BYTES + core * 512 + (16 + usize::from(board::DMA_IRQ)) * 4;
+                bytes[offset..offset + 4].copy_from_slice(&0x1000_0001u32.to_le_bytes());
+                let file = object::File::parse(bytes.as_slice()).unwrap();
+                assert_eq!(
+                    check_irq_tables(&file, &note).is_ok(),
+                    fixture == Some(&[0]) && core == 0
+                );
             }
         }
     }

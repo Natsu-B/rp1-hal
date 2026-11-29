@@ -1,0 +1,279 @@
+//! The peer brackets terminal status while configurable interrupts are masked.
+
+use core::{
+    sync::atomic::{AtomicU32, Ordering},
+    task::{RawWaker, RawWakerVTable, Waker},
+};
+use rp1_hal::pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, ch, common};
+use rp1_rt::shared;
+
+use super::{CTRL, Checked, status, terminal_code, until};
+
+const ISPR1: usize = 0xe000_e204;
+const ICPR1: usize = 0xe000_e284;
+const ISER1: usize = 0xe000_e104;
+const IRQ40: u32 = 1 << 8;
+const CAPTURE_US: u32 = 1_150;
+
+const fn values<const N: usize>() -> [AtomicU32; N] {
+    [const { AtomicU32::new(0) }; N]
+}
+
+struct Exchange {
+    command: AtomicU32,
+    state: AtomicU32,
+    before: [AtomicU32; 8],
+    after: [AtomicU32; 8],
+    pending: AtomicU32,
+    other_isr: AtomicU32,
+}
+
+// Each shared word has one writer. All synchronization uses loads and stores.
+unsafe impl rp1_proto::SharedSafe for Exchange {}
+
+#[shared]
+static EXCHANGE: Exchange = Exchange {
+    command: AtomicU32::new(0),
+    state: AtomicU32::new(0),
+    before: values(),
+    after: values(),
+    pending: AtomicU32::new(0),
+    other_isr: AtomicU32::new(0),
+};
+
+// Core-local, cleared in thread mode only when every channel signal is masked.
+static ARRIVAL: [AtomicU32; 8] = values();
+static NOTICES: [AtomicU32; 8] = values();
+static ACKS: [AtomicU32; 8] = values();
+static WAKES: [AtomicU32; 8] = values();
+static PAIRED: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn tick() -> u32 {
+    rp1_hal::timer::Timer::new().now_32().ticks()
+}
+
+pub(super) const fn channel(n: u8) -> usize {
+    BASE + CHANNEL_BASE + CHANNEL_STRIDE * n as usize
+}
+
+pub(super) fn read(addr: usize) -> u32 {
+    unsafe { (addr as *const u32).read_volatile() }
+}
+
+pub(super) fn write(addr: usize, value: u32) {
+    unsafe { (addr as *mut u32).write_volatile(value) };
+    rp1_proto::barrier();
+}
+
+pub(super) fn observe_irq(dispatch: impl FnOnce() -> u16) {
+    let arrival = tick();
+    let expected = read(BASE + common::INTSTATUS) & EXCHANGE.command.load(Ordering::Acquire) & 0xff;
+    let _ = until(5, || {
+        (0..8).all(|n| expected & (1 << n) == 0 || EXCHANGE.after[n].load(Ordering::Relaxed) != 0)
+    });
+    let fired = dispatch();
+    let mask = fired as u8;
+    let concurrent = u32::from(mask) & expected;
+    if concurrent.count_ones() > 1 {
+        PAIRED.store(concurrent, Ordering::Relaxed);
+    }
+    for n in 0..8 {
+        if fired & (1 << (n + 8)) != 0 {
+            ACKS[n].store(ACKS[n].load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
+        if mask & (1 << n) == 0 {
+            continue;
+        }
+        let count = NOTICES[n].load(Ordering::Relaxed);
+        if count == 0 {
+            ARRIVAL[n].store(arrival, Ordering::Relaxed);
+        }
+        NOTICES[n].store(count + 1, Ordering::Release);
+    }
+}
+
+pub(super) fn wakes(n: u8) -> u32 {
+    WAKES[n as usize].load(Ordering::Acquire)
+}
+
+pub(super) fn waker(n: u8) -> Waker {
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, |_| {});
+    unsafe fn clone(data: *const ()) -> RawWaker {
+        RawWaker::new(data, &VTABLE)
+    }
+    unsafe fn wake(data: *const ()) {
+        let word = unsafe { &*data.cast::<AtomicU32>() };
+        word.store(word.load(Ordering::Relaxed) + 1, Ordering::Release);
+    }
+    unsafe {
+        Waker::from_raw(RawWaker::new(
+            (&raw const WAKES[n as usize]).cast(),
+            &VTABLE,
+        ))
+    }
+}
+
+pub(super) fn peer() -> ! {
+    // IRQ40 stays disabled by the peer's ownership policy. Pending is sampled
+    // independently of the ISR entry counter.
+    assert_eq!(read(ISER1) & IRQ40, 0);
+    loop {
+        let command = loop {
+            let command = EXCHANGE.command.load(Ordering::Acquire);
+            if command != 0 {
+                break command;
+            }
+            rp1_rt::wait_for_event();
+        };
+        rp1_rt::interrupt::__primask_free(|| capture(command));
+        // A delivery on the disabled peer line would run the default vector.
+        if let Some((_, count)) = rp1_rt::interrupt::unhandled() {
+            EXCHANGE.other_isr.store(count, Ordering::Relaxed);
+        }
+        EXCHANGE.state.store(2, Ordering::Release);
+        rp1_rt::send_event();
+        while EXCHANGE.command.load(Ordering::Acquire) != 0 {
+            rp1_rt::wait_for_event();
+        }
+        EXCHANGE.state.store(0, Ordering::Release);
+        rp1_rt::send_event();
+    }
+}
+
+fn capture(command: u32) {
+    let channels = command & 0xff;
+    let release = (command >> 8) & 15;
+    let delay = command >> 12;
+    let start = tick();
+    let mut ready = 0u32;
+    let mut signals = 0u32;
+    let mut pending = 0;
+    let mut released = false;
+    let mut grouped = false;
+    let mut armed_at = None;
+    write(ICPR1, IRQ40);
+    for n in 0..8 {
+        EXCHANGE.before[n].store(start, Ordering::Relaxed);
+        EXCHANGE.after[n].store(0, Ordering::Relaxed);
+    }
+    EXCHANGE.state.store(1, Ordering::Release);
+    rp1_rt::send_event();
+
+    let mut remaining = channels;
+    while tick().wrapping_sub(start) < CAPTURE_US
+        && EXCHANGE.command.load(Ordering::Acquire) != u32::MAX
+    {
+        for n in 0..8 {
+            let bit = 1 << n;
+            if channels & bit == 0 {
+                continue;
+            }
+            if read(channel(n) + ch::INTSIGNAL_ENA) != 0 {
+                signals |= bit;
+            }
+            if remaining & bit != 0 {
+                let before = tick();
+                if terminal_code(n) != 0 {
+                    EXCHANGE.after[n as usize].store(tick(), Ordering::Relaxed);
+                    remaining &= !bit;
+                    ready |= bit;
+                } else {
+                    EXCHANGE.before[n as usize].store(before, Ordering::Relaxed);
+                }
+            }
+        }
+        pending |= read(ISPR1) & IRQ40;
+        // An RX transfer needs a stimulus after its signal is armed. A one-word
+        // TX may complete before the SM starts, so accept its terminal too.
+        if (ready | signals) == channels && armed_at.is_none() {
+            armed_at = Some(tick());
+        }
+        if !released
+            && release != 0
+            && armed_at.is_some_and(|when| tick().wrapping_sub(when) >= delay)
+        {
+            if channels.count_ones() == 2 {
+                // Present both latched terminal conditions at the same IRQ assertion.
+                write(BASE + common::CFG, common::CFG_DMAC_EN);
+                grouped = true;
+            }
+            write(CTRL, release | (release << 8));
+            released = true;
+        }
+        if grouped && remaining == 0 {
+            write(BASE + common::CFG, common::CFG_DMAC_EN | common::CFG_INT_EN);
+            grouped = false;
+        }
+    }
+    if grouped {
+        write(BASE + common::CFG, common::CFG_DMAC_EN | common::CFG_INT_EN);
+    }
+    if release != 0 {
+        write(CTRL, 0);
+    }
+    EXCHANGE.pending.store(pending, Ordering::Relaxed);
+}
+
+#[inline(never)]
+pub(super) fn begin(channels: u8, release: u8, delay: u32) -> Checked<Observation> {
+    for n in 0..8 {
+        if channels & (1 << n) != 0 {
+            super::check(status(n) == 0, "stale DMA status")?;
+        }
+        ARRIVAL[n as usize].store(0, Ordering::Relaxed);
+        NOTICES[n as usize].store(0, Ordering::Relaxed);
+        ACKS[n as usize].store(0, Ordering::Relaxed);
+        WAKES[n as usize].store(0, Ordering::Relaxed);
+    }
+    PAIRED.store(0, Ordering::Relaxed);
+    EXCHANGE.command.store(
+        u32::from(channels) | (u32::from(release) << 8) | (delay << 12),
+        Ordering::Release,
+    );
+    rp1_rt::send_event();
+    super::check(
+        until(500, || EXCHANGE.state.load(Ordering::Acquire) == 1),
+        "peer arm",
+    )?;
+    Ok(Observation)
+}
+
+pub(super) struct Observation;
+
+impl Observation {
+    #[inline(never)]
+    pub(super) fn collect(self) -> Checked<Capture> {
+        EXCHANGE.command.store(u32::MAX, Ordering::Release);
+        rp1_rt::send_event();
+        let captured = until(300, || EXCHANGE.state.load(Ordering::Acquire) == 2);
+        let result = Capture {
+            before: core::array::from_fn(|i| EXCHANGE.before[i].load(Ordering::Relaxed)),
+            after: core::array::from_fn(|i| EXCHANGE.after[i].load(Ordering::Relaxed)),
+            pending: EXCHANGE.pending.load(Ordering::Relaxed),
+            other: EXCHANGE.other_isr.load(Ordering::Acquire),
+            paired: PAIRED.load(Ordering::Relaxed),
+            arrival: core::array::from_fn(|i| ARRIVAL[i].load(Ordering::Relaxed)),
+            acks: core::array::from_fn(|i| ACKS[i].load(Ordering::Relaxed)),
+            notices: core::array::from_fn(|i| NOTICES[i].load(Ordering::Acquire)),
+        };
+        EXCHANGE.command.store(0, Ordering::Release);
+        rp1_rt::send_event();
+        super::check(captured, "peer capture")?;
+        super::check(
+            until(300, || EXCHANGE.state.load(Ordering::Acquire) == 0),
+            "peer idle",
+        )?;
+        Ok(result)
+    }
+}
+
+pub(super) struct Capture {
+    pub before: [u32; 8],
+    pub after: [u32; 8],
+    pub pending: u32,
+    pub other: u32,
+    pub paired: u32,
+    pub arrival: [u32; 8],
+    pub acks: [u32; 8],
+    pub notices: [u32; 8],
+}

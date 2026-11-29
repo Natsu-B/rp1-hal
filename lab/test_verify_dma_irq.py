@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Gate D-IRQ rejects lost, duplicated and damaged UART summaries."""
+import contextlib
+import importlib.util
+import io
+from pathlib import Path
+import unittest
+
+SPEC = importlib.util.spec_from_file_location(
+    "dma_irq_verify", Path(__file__).parent / "dma-irq-parity" / "verify.py"
+)
+GATE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(GATE)
+
+
+def fixture():
+    lines = ["D_IRQ_READY core=1 hz=200000000 quantization_us=1"]
+    for run in (1, 2):
+        for seq, (key, (n, width)) in enumerate(GATE.expected().items(), start=1):
+            kind, channel, sm, words, mode = key
+            row = dict(
+                core=1, run=run, seq=seq, kind=kind, ch=channel, sm=sm, words=words,
+                mode=mode, n=n, pending=n, opposite=0, notify=n * width,
+                wake=n * width if mode == "async" else 0, ack=0,
+                paired=n if kind == "pair" else 0, bad=0, max=50, lo=100, hi=101,
+                isr=149, tmin=1000 if kind == "timeout" else 0,
+                tmax=1050 if kind == "timeout" else 0,
+            )
+            row["hash"] = GATE.checksum(row)
+            lines.append("D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items()))
+        lines.append(f"D_IRQ_END core=1 run={run} rows={seq} start=0 end=30000 pass=1 error=none")
+    return lines
+
+
+class GateTests(unittest.TestCase):
+    def check(self, lines):
+        with contextlib.redirect_stdout(io.StringIO()):
+            GATE.verify("\n".join(lines), 1)
+
+    def test_complete_pair_of_runs(self):
+        self.check(fixture())
+
+    def test_missing_repeated_or_damaged_row(self):
+        lines = fixture()
+        variants = (
+            lines[:1] + lines[2:],
+            lines[:2] + lines[1:],
+            [lines[0], lines[1].replace("pending=1000", "pending=900"), *lines[2:]],
+        )
+        for variant in variants:
+            with self.subTest(variant=variant[1][:60]), self.assertRaises((ValueError, KeyError)):
+                self.check(variant)
+
+    def test_wrong_channel_counts_even_with_intact_checksum(self):
+        lines = fixture()
+        row = GATE.fields(lines[1])
+        row["bad"] = 1
+        row["hash"] = GATE.checksum(row)
+        lines[1] = "D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items())
+        with self.assertRaises(ValueError):
+            self.check(lines)
+
+
+if __name__ == "__main__":
+    unittest.main()

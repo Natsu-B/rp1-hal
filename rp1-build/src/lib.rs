@@ -361,6 +361,13 @@ fn resources(
         elf_note.len(),
         elf_note
     );
+    if let Some(core) = dma_fixture {
+        let section = board::DMA_IRQ_FIXTURE_SECTION;
+        writeln!(
+            s,
+            "#[used] #[unsafe(link_section = {section:?})] static DMA_IRQ_FIXTURE: [u8; 1] = [{core}];"
+        )?;
+    }
     let wake = d.wake_config(shm);
     let irq_link = wake.is_some();
     if irq_link {
@@ -729,7 +736,7 @@ fn resources(
             )?;
         }
         if dma_irq {
-            let irq = rp1_pac::Interrupt::DMA as u8;
+            let irq = board::DMA_IRQ;
             let owner = board::IrqOwner::Instance(rp1_proto::BlockId::Dma).source_type();
             writeln!(
                 s,

@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Score counted IRQ40 rows from one cold boot."""
+import re
+import sys
+from pathlib import Path
+
+MASK = (1 << 32) - 1
+TRIALS = 1000
+RECOVERY = 100
+LIMIT = 50
+
+
+def fields(line):
+    entries = re.findall(r"(\w+)=([^\s]+)", line)
+    row = dict(entries)
+    if len(row) != len(entries):
+        raise ValueError(f"duplicate field: {line}")
+    return row
+
+
+def expected():
+    matrix = {}
+    for mode in ("wfe", "async"):
+        for channel in range(8):
+            for length in (1, 257):
+                matrix["sram", channel, 0, length, mode] = (TRIALS, 1)
+        for kind in ("tx", "rx"):
+            for channel in (0, 7):
+                for sm in range(4):
+                    for length in (1, 257):
+                        matrix[kind, channel, sm, length, mode] = (TRIALS, 1)
+        matrix["timeout", 0, 0, 1, mode] = (RECOVERY, 1)
+    matrix["pair", 0, 0, 1, "async"] = (TRIALS, 2)
+    matrix["cancel", 0, 0, 1, "async"] = (RECOVERY, 1)
+    matrix["fault", 7, 0, 4, "async"] = (2 * RECOVERY, 1)
+    return matrix
+
+
+def require(predicate, context):
+    if not predicate:
+        raise ValueError(context)
+
+
+HASH_FIELDS = (
+    "core", "run", "seq", "ch", "sm", "words", "n", "pending", "opposite",
+    "notify", "wake", "ack", "paired", "bad", "max", "lo", "hi", "isr", "tmin", "tmax",
+)
+
+
+def checksum(row):
+    value = 2_166_136_261
+    for field in (*row["kind"].encode(), *row["mode"].encode(), *(int(row[k]) for k in HASH_FIELDS)):
+        value = ((value ^ field) * 16_777_619) & MASK
+    return value
+
+
+def verify(data, core):
+    rows = {1: [], 2: []}
+    ends = {}
+    ready = 0
+    for line in data.splitlines():
+        if not line.startswith(("D_IRQ_ROW ", "D_IRQ_END ", "D_IRQ_READY ")):
+            continue
+        row = fields(line)
+        require(int(row["core"]) == core, line)
+        if line.startswith("D_IRQ_READY "):
+            require(int(row["hz"]) == 200_000_000 and int(row["quantization_us"]) == 1, line)
+            ready += 1
+        elif line.startswith("D_IRQ_END "):
+            run = int(row["run"])
+            require(run in rows and run not in ends, line)
+            ends[run] = row
+        else:
+            run = int(row["run"])
+            require(run not in ends, line)
+            rows[run].append(row)
+    require(ready == 1 and set(ends) == {1, 2}, (ready, ends))
+    for run, end in sorted(ends.items()):
+        require(end["pass"] == "1" and end["error"] == "none", end)
+        require((int(end["end"]) - int(end["start"])) & MASK < 30_000_000, end)
+        matrix = expected()
+        trials = 0
+        notifications = 0
+        pending = 0
+        maximum = 0
+        for sequence, row in enumerate(rows[run], start=1):
+            def n(key):
+                return int(row[key])
+
+            require(n("hash") == checksum(row), row)
+            key = row["kind"], n("ch"), n("sm"), n("words"), row["mode"]
+            number, width = matrix.pop(key)
+            total = number * width
+            require(n("seq") == sequence and n("n") == number, row)
+            require(n("opposite") == n("bad") == 0 and 0 <= n("pending") <= number, row)
+            require(n("notify") == total, row)
+            require(n("wake") == (total if row["mode"] == "async" else 0), row)
+            require(n("paired") == (number if row["kind"] == "pair" else 0), row)
+            ack = row["kind"] in ("tx", "rx", "pair", "timeout", "cancel")
+            require(0 <= n("ack") <= (total if ack else 0), row)
+            require(0 < n("max") <= LIMIT, row)
+            require((n("hi") - n("lo")) & MASK <= LIMIT, row)
+            require(((n("isr") - n("lo")) & MASK) + 1 == n("max"), row)
+            if row["kind"] == "timeout":
+                require(1_000 <= n("tmin") <= n("tmax") <= 1_050, row)
+            else:
+                require(n("tmin") == n("tmax") == 0, row)
+            trials += number
+            notifications += total
+            pending += n("pending")
+            maximum = max(maximum, n("max"))
+        require(not matrix and len(rows[run]) == int(end["rows"]), matrix)
+        print(
+            f"D_IRQ_VERIFY core={core} run={run} trials={trials} "
+            f"notify={notifications} peer_pending={pending} peer_isr=0 max={maximum}"
+        )
+
+
+if __name__ == "__main__":
+    verify(Path(sys.argv[1]).read_text(), int(sys.argv[2]))
