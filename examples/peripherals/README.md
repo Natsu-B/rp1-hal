@@ -1,14 +1,15 @@
 # RP1 peripheral examples
 
-One CM5 firmware runs seven finite examples on proc0. Each module lists the
+One CM5 firmware runs eight finite examples on proc0. Each module lists the
 declaration it uses from [Cargo.toml](Cargo.toml) and takes the corresponding
-typed resources. SPI0 and UART1 use IRQ waits. I²C selects explicit polling.
+typed resources. SPI0, UART1, I²C1 and ADC0 use IRQ waits.
 After each check, UART0 prints
 `EXAMPLE_END name=<name> result=PASS` on success or `EXAMPLE_FAIL` with the cause.
 The next example runs either way.
 
 | Run order and source | Wiring and expected result |
 |---|---|
+| [log](src/main.rs) | GPIO14 TX to the UART0 adapter. The line `hello from RP1 proc0` precedes its terminal marker. |
 | [blinky](src/blinky.rs) | GPIO13 → 1 kΩ → GPIO23. Three low/high cycles read back on GPIO23. |
 | [interrupt](src/interrupt.rs) | No wiring. Three ALARM0 interrupts approximately 20 ms apart. |
 | [spi](src/spi.rs) | GPIO8 CS, GPIO9 MISO, GPIO10 MOSI, GPIO11 SCLK. Keep conflicting devices disconnected. The internal loopback returns all four bytes. |

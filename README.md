@@ -25,7 +25,7 @@ HW の主張は、その時の固定の起動一式（boot set）と、そこで
 An rp-hal style Rust HAL for the two Cortex-M3 cores (proc0 / proc1) in the RP1 chip of the Raspberry Pi CM5.
 It also covers AMP with Linux on the BCM2712, and a BCM2712 third-stage loader (`rp1boot`) that loads the RP1 firmware.
 
-- [Getting started](docs/getting-started.md) · [What Linux loses](docs/linux-compatibility.md)
+- [Run the CM5 examples](docs/v7.md) · [Full setup](docs/getting-started.md) · [What Linux loses](docs/linux-compatibility.md)
 - Status of each release and what was verified on hardware: [Releases](https://github.com/Natsu-B/rp1-hal/releases)
 - Design: [docs/design.md](docs/design.md) (§9 records the decisions)
 - Loader: [docs/loader.md](docs/loader.md)
@@ -38,7 +38,6 @@ Evidence: **HW** = observed on hardware, **STATIC** = host tests, builds and ELF
 Raw hardware logs are kept outside the repository; documents give only the date and conditions (e.g. HW, 2026-10-29, cold boot ×2).
 A HW claim covers only the fixed boot set and the paths exercised at that time.
 
-The documents under `docs/` are written in Japanese.
 
 ## License
 

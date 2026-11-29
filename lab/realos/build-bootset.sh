@@ -6,6 +6,7 @@
 # Required: ROOTFS, RP1_ELF, RP1BOOT_IMG, INITRAMFS, NFS_ROOT (server:/path as exported), OUT.
 # OUT must name a new directory whose parent exists.
 # Optional: KERNEL_RELEASE (default: the only release prepared in ROOTFS), CMDLINE_EXTRA,
+#           LINUX_UART1 (default 1, use 0 when the firmware owns UART1),
 #           CONSOLE (default ttyAMA10), CONFIG_EXTRA (extra config.txt lines, one per line, e.g.
 #           dtoverlay=i2c2-pi5), OVERLAYS (space-separated .dts files, e.g.
 #           overlays/linux-spi1-pwm0.dts: each is compiled with dtc into boot/overlays/<name>.dtbo
@@ -78,7 +79,12 @@ if [[ -n $dtb ]]; then
     cargo run --offline -q -p cargo-rp1 -- rp1 check "$elf" --dtb "$dtb" \
         > "$out/check.log" 2>&1
 fi
-extra=(--config-extra dtoverlay=uart1-pi5 --config-extra device_tree_address=0x20000000)
+extra=(--config-extra device_tree_address=0x20000000)
+case ${LINUX_UART1:-1} in
+    1) extra+=(--config-extra dtoverlay=uart1-pi5) ;;
+    0) ;;
+    *) echo "LINUX_UART1 must be 0 or 1" >&2; exit 2 ;;
+esac
 while IFS= read -r l; do
     [[ -n $l ]] && extra+=(--config-extra "$l")
 done <<< "${CONFIG_EXTRA:-}"

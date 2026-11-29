@@ -29,6 +29,8 @@ def peer(path):
 
 def verify_peripherals(log):
     ordered(log / "uart0.clean", [
+        "hello from RP1 proc0",
+        "EXAMPLE_END name=log result=PASS",
         *(f"EXAMPLE_END name={name} result=PASS" for name in ("blinky", "interrupt", "spi")),
         r"adc raw=\[\d+, \d+, \d+\] temperature_mc=-?\d+",
         *(f"EXAMPLE_END name={name} result=PASS" for name in ("adc", "pwm", "i2c")),
