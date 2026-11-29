@@ -64,7 +64,9 @@ jobs:
           - { package: dual-core, name: ping-control, features: --features ping-control }
           - { package: dual-core, name: ping-control-local, features: --features ping-control-local }
           - { package: dual-core, name: ping-wait-api, features: --features ping-wait-api }
-          - { package: dual-core, name: gpio-link, features: --features gpio-link-test }
+          - { package: dual-core, name: gpio-link, features: --features gpio-link-test, gpio_priority: '2' }
+          - { package: dual-core, name: gpio-link-p3, features: --features gpio-link-test, gpio_priority: '3' }
+          - { package: dual-core, name: gpio-link-p4, features: --features gpio-link-test, gpio_priority: '4' }
           - { package: dual-core, name: custom-doorbell-link, features: --features custom-link-test }
           - { package: dual-core, name: legacy, features: --features legacy,ping-test }
           - { package: dual-core, name: ping-poll, features: --features ping-poll }
@@ -109,11 +111,13 @@ jobs:
           shared-key: firmware
           save-if: ${{ matrix.package == 'shm-firmware' && matrix.name == 'default' }}
       - name: cargo rp1 build
+        env:
+          RP1_GPIO_LINK_PRIORITY: ${{ matrix.gpio_priority || '2' }}
         run: cargo rp1 build --locked -p ${{ matrix.package }} --target thumbv7m-none-eabi --release ${{ matrix.features }}
       - name: cargo rp1 check
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.package }} ${{ matrix.package == 'dual-core' && matrix.name != 'ping-poll' && '--require-link-irq' || '' }}
       - name: Require IRQ-default firmware NOTE
-        if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'gpio-link' || matrix.name == 'custom-doorbell-link')
+        if: matrix.package == 'dual-core' && (!matrix.name || matrix.gpio_priority || matrix.name == 'custom-doorbell-link')
         run: cargo rp1 check target/thumbv7m-none-eabi/release/dual-core --require-link-wake
       - name: Check v3 startup fill placement
         if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'link-wake')

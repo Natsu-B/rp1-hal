@@ -145,6 +145,25 @@ pub fn run(args: &[String]) -> Result<()> {
                 return Err("expected ten physical GPIO edges and no missed link wake".into());
             }
         }
+        "gpio-latency" | "gpio-coincident" if strict => {
+            let command = if step == "gpio-latency" {
+                commands::GPIO_LATENCY
+            } else {
+                commands::GPIO_COINCIDENT
+            };
+            for seq in 0..10 {
+                let sample = client.call(&command, CALL_TIMEOUT)?;
+                let elapsed = sample & 0xffff;
+                let flags = sample >> 16;
+                println!(
+                    "GPIO_PROBE mode={step} seq={seq} elapsed_us={elapsed} flags={flags:#04x}"
+                );
+            }
+            println!(
+                "GPIO_PROBE_WAIT deadline_checks={}",
+                client.wait_stats().deadline_checks
+            );
+        }
         "rtt-10k" if strict => strict_rtt(&mut client, 10_000)?,
         "reference" if !strict => strict_rtt(&mut client, 1_000)?,
         "rtt" => rtt(&mut client, ROUNDS, &format!(" mode={mode}"))?,

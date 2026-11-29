@@ -49,3 +49,9 @@ pub const RESTART_COMMAND: u32 = u32::MAX - 18;
 
 #[allow(dead_code)]
 pub const GPIO_IRQ_COUNT: u32 = u32::MAX - 19;
+
+#[allow(dead_code)]
+pub const GPIO_LATENCY: u32 = u32::MAX - 20;
+
+#[allow(dead_code)]
+pub const GPIO_COINCIDENT: u32 = u32::MAX - 21;

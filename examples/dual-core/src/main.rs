@@ -162,8 +162,6 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
     let _i2c = p.i2c1.init(&clocks, rp1_hal::i2c::Speed::Standard).unwrap();
     let mut tx = VALUES.producer(&mut core);
     tx.push(increment(core::hint::black_box(41))).unwrap();
-    #[cfg(feature = "gpio-link-test")]
-    gpio_link::init(p.pins.gpio13, p.pins.gpio23, p.irq.gpio23);
     #[cfg(legacy_irq)]
     let link = {
         let mut irq = p.irq.IO_BANK0;
@@ -184,6 +182,14 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
     #[cfg(irq_default)]
     {
         let mut irq = p.irq.IO_BANK0;
+        #[cfg(feature = "gpio-link-test")]
+        gpio_link::init(
+            p.pins.gpio13,
+            p.pins.gpio23,
+            p.irq.gpio23,
+            &mut irq,
+            p.irq.I2C1,
+        );
         let mut timer = p.wait_timer;
         let mut wait = timer.thread_context().unwrap();
         let link = p

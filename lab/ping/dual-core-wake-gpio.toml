@@ -18,6 +18,7 @@ spi0 = { sck = 11, mosi = 10, miso = 9 }
 [package.metadata.rp1.proc1]
 gpio = [13, 23]
 gpio_irq = [23]
+custom_i2c1_handler = true
 wait_timer = "ALARM2"
 doorbell = 27
 host_irq = true
