@@ -479,10 +479,11 @@ fn check_latched(channel: u8) -> Checked<()> {
 fn check_late_result(capture: &observe::Capture, channel: u8, pio: bool) -> Checked<()> {
     let i = usize::from(channel);
     let [lo, hi, arrival] = [capture.before[i], capture.after[i], capture.arrival[i]];
-    check(
-        hi != 0 && hi.wrapping_sub(lo) < 50 && arrival.wrapping_sub(lo) < 50,
-        "late terminal bracket",
-    )?;
+    if hi == 0 || hi.wrapping_sub(lo) >= 50 || arrival.wrapping_sub(lo) >= 50 {
+        log!("D_IRQ_LATE_BAD_BRACKET core={OWNER} ch={channel} lo={lo} hi={hi} isr={arrival}\n")
+            .unwrap();
+        return Err("late terminal bracket");
+    }
     check(
         capture.notices[i] == 1
             && capture.notices.iter().sum::<u32>() == 1
@@ -807,7 +808,9 @@ impl Rig<'_> {
             for mode in [Mode::Blocking, Mode::Async] {
                 dst.as_mut_slice().fill(CANARY);
                 let watch = observe::begin(1 << channel, 0, 0)?;
+                watch.hold_irq();
                 let transfer = dma(bench.start(&mut src, &mut dst))?;
+                Stimulus::IrqAfterTerminal.handoff();
                 check_latched(channel)?;
                 Trial {
                     irq: &self.irq,
@@ -849,8 +852,9 @@ impl Rig<'_> {
                     lease.as_mut_slice()[..4].copy_from_slice(&(len as u32).to_le_bytes());
                 }
                 let watch = observe::begin(1 << channel, 1, 10)?;
+                watch.hold_irq();
                 let transfer = dma(bench.start(&mut lease))?;
-                Stimulus::Pio.handoff();
+                Stimulus::IrqAfterTerminal.handoff();
                 check_latched(channel)?;
                 Trial {
                     irq: &self.irq,

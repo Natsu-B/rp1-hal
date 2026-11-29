@@ -209,10 +209,17 @@ fn capture(command: u32) {
         }
         pending |= read(ISPR1) & IRQ40;
         let stimulus = EXCHANGE.stimulus.load(Ordering::Acquire);
-        if !released && stimulus != 0 && (release != 0 || stimulus == 2) {
+        #[cfg(feature = "register-diagnostic")]
+        let wait_for_terminal = stimulus == Stimulus::IrqAfterTerminal as u32;
+        #[cfg(not(feature = "register-diagnostic"))]
+        let wait_for_terminal = false;
+        if !released && stimulus != 0 && (release != 0 || stimulus == 2 || wait_for_terminal) {
             let handoff = *stimulus_at.get_or_insert_with(tick);
             if tick().wrapping_sub(handoff) >= delay {
-                if channels.count_ones() == 2 {
+                if wait_for_terminal {
+                    // The owner held IRQ40 before start so the peer can witness terminal.
+                    grouped = true;
+                } else if channels.count_ones() == 2 {
                     // Present both latched terminal conditions at the same IRQ assertion.
                     write(BASE + common::CFG, common::CFG_DMAC_EN);
                     grouped = true;
@@ -231,7 +238,11 @@ fn capture(command: u32) {
             grouped = false;
         }
     }
-    if grouped || (!released && EXCHANGE.stimulus.load(Ordering::Relaxed) == 2) {
+    let stimulus = EXCHANGE.stimulus.load(Ordering::Relaxed);
+    let held = stimulus == Stimulus::Irq as u32;
+    #[cfg(feature = "register-diagnostic")]
+    let held = held || stimulus == Stimulus::IrqAfterTerminal as u32;
+    if grouped || (!released && held) {
         write(BASE + common::CFG, common::CFG_DMAC_EN | common::CFG_INT_EN);
     }
     if release != 0 {
@@ -272,6 +283,8 @@ pub(super) enum Stimulus {
     None,
     Pio,
     Irq,
+    #[cfg(feature = "register-diagnostic")]
+    IrqAfterTerminal,
 }
 
 impl Stimulus {
