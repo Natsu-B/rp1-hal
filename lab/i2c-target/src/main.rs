@@ -30,6 +30,7 @@ const ABSENT: Address7 = Address7::new_const::<0x2e>();
 const TRIGGER: *mut u32 = 0x2000_c028 as *mut u32;
 const LOAD: u32 = 0x4932_0002;
 const IDLE: u32 = 0x4932_0001;
+const HOLD_RELEASE: u32 = 0x4932_0010;
 const LENGTHS: [usize; 7] = [1, 2, 7, 8, 9, 16, 64];
 const TRANSFER_US: u32 = 15_000;
 const QUIET_US: u32 = 2_000;
@@ -292,11 +293,16 @@ fn begin(sync: &mut Sync, row: Row) {
 
 fn finish(sync: &mut Sync, phase: u32, row: Row) {
     sync.meet();
-    if sync.core == 0 {
-        if row.kind == Kind::Hold {
+    if row.kind == Kind::Hold {
+        if sync.core == 0 {
             log!("TARGET_HOLD_DONE ctrl={}\n", row.controller).unwrap();
-            return;
+            // Keep the bus quiet until the host stops the edge capture.
+            trigger(HOLD_RELEASE + u32::from(row.controller));
         }
+        sync.meet();
+        return;
+    }
+    if sync.core == 0 {
         log!(
             "TARGET_ROW phase={} ctrl={} khz={} irq={} kind={} n={} stops={} nacks={} rx_n={} rx_max={} rd_n={} rd_max={} service_n={} service_max={} timeout_n={} timeout_max={} rx_thread_max={} rd_thread_max={} service_thread_max={}\n",
             phase, row.controller, row.khz, u32::from(row.irq), row.kind as u8, row.kind.count(),

@@ -57,7 +57,8 @@ SDA_SETUP readbacks with general call disabled and enabled.
 
 During the loaded phase on each boot, use the ESP32 observer on GPIO34 (SCL)
 and GPIO4 (SDA), with both inputs floating. Capture a single 100 kHz read at
-0x2d yielding 0xaa in each direction. Delay the reply by 100 µs to exercise
+0x2d yielding 0xaa in each direction. Keep the bus idle after the probe
+until the host stops the capture. Delay the reply by 100 µs to exercise
 RD_REQ clock stretching. Require a full decode, agreement with independent
 PCNT edge counts, at least 100 µs measured SCL low during RD_REQ, and at
 least 300 ns between the digital SCL falling edge and each of the four
