@@ -26,7 +26,7 @@ def verify(output):
     ends, aborts, full, restarts, pulses = {}, {}, {}, {}, {}
     sequence = {1: 0, 2: 0}
     for line in without_printk(output).splitlines():
-        if line.startswith(("PIO_TX_CANCEL_FAIL ", "PIO_S1_STOP_FAIL ")):
+        if line.startswith(("PIO_TX_CANCEL_FAIL ", "PIO_TX_PATH_FAIL ", "PIO_S1_STOP_FAIL ")):
             raise ValueError(line)
         if not line.startswith(("PIO_TX_END ", "PIO_TX_ABORT ", "PIO_TX_FULL ", "PIO_TX_RESTART ", "PIO_S1 ")):
             continue

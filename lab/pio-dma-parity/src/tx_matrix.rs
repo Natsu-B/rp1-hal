@@ -276,14 +276,10 @@ impl Sample {
             "TX abort terminal",
         )?;
         check(elapsed(start, stop) + 1 <= WINDOW, "TX abort stop bound")?;
-        check(
-            if full {
-                pulls > 0
-            } else {
-                pulls == 0 && reopens > 0
-            },
-            "TX drain path",
-        )?;
+        if (full && pulls == 0) || (!full && (pulls != 0 || reopens == 0)) {
+            log!("PIO_TX_PATH_FAIL run={run} sm={sm} words={n} trial={trial} capacity={capacity} entry={entry} sar={sar} source={source} terminal={terminal} pulls={pulls} reopens={reopens}\n").unwrap();
+            return Err("TX drain path");
+        }
         check(
             read(address) & DREQ_EN == 0 && read(BASE + common::CHEN) & (1 << channel) == 0,
             "TX abort retirement",
