@@ -86,9 +86,36 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   that. `HS_SEL_SRC/DST = 1` (software) where Linux leaves 0; for memory-to-memory with DMAC
   flow control no handshake is used either way (HW: both copy correctly). Single-block contiguous mode
   (no LLI) is not what Linux uses; it works on RP1 (HW below).
-- Deferred capabilities include linked lists and IRQ40 delivery.
+- Linked lists remain deferred.
 - Ring producer: `rp1_link::ring_dma::RingDma`, feature `rp1-link/unstable-ring-dma`
   (below, "DMA ring producer").
+
+### IRQ40 completion (STATIC, HW unverified)
+
+The counted D-IRQ fixture uses a separate image for each DMA-owning core.
+The normal declaration currently issues no IRQ40 capability. Polling remains
+explicit in applications.
+
+The fixture binds a core-local `dma::Irq<CORE>`. `Transfer::wait` and
+`PioTransfer::wait` take this capability, the core's `WaitTimer` and an
+absolute deadline. They sleep with WFE. A final deadline observation can
+accept a terminal status that raced the alarm. On timeout the waiter masks
+its subscription and the transfer retains its claims. The caller can wait
+again, cancel, or explicitly poll. The polling waits retain their existing
+timeout cleanup behavior.
+
+`terminal_notification(&irq).await` registers one waker for the channel.
+Poll the future in unmasked thread mode with a waker that can run in an ISR
+at device priority. An executor can race this future against its own
+deadline. Dropping the future disarms the signal. The caller uses
+`try_complete`, `try_reclaim` or the bounded `wait` to check the outcome
+and retire the transfer. A PIO transfer can still need the internal
+request ACK after the payload notification.
+
+IRQ40 masks each asserted, subscribed channel and retains its notification
+before sending an event and invoking its waker. The transfer still checks
+CHEN and terminal status, acknowledges W1C after masking, and checks the
+readback. Unconfirmed stops retain their existing quarantine.
 
 ### v0.2 migration (STATIC · 2026-11-27)
 
@@ -193,8 +220,8 @@ and may spend up to 1 ms past `end` on stop and request retirement. It returns
 `Timeout` if cleanup proves retirement within budget, even if DONE arrived
 during cleanup. An unproven stop returns `Recovering`.
 
-Completion uses `try_complete` or explicit `wait_polling`. IRQ40 delivery
-has its own hardware gate.
+Application completion uses `try_complete` or explicit `wait_polling`.
+The IRQ40 lab path uses the same stop and request-retirement proof.
 
 The register model checks thresholds 15 for the joined TX FIFO and 31 for
 forced TX request retirement. Gate D exercises split FIFO transfers.

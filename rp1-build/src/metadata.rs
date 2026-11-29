@@ -73,6 +73,8 @@ pub struct Declaration {
     pub linux: Linux,
     #[serde(skip)]
     pub types: BTreeMap<String, TypeInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dma_irq_fixture: Option<u8>,
 }
 impl Default for Declaration {
     fn default() -> Self {
@@ -90,6 +92,7 @@ impl Default for Declaration {
             shm: Vec::new(),
             linux: Linux::default(),
             types: BTreeMap::new(),
+            dma_irq_fixture: None,
         }
     }
 }
@@ -140,6 +143,7 @@ impl Declaration {
             shm: input.shm,
             linux: input.linux,
             types: BTreeMap::new(),
+            dma_irq_fixture: None,
         })
     }
 

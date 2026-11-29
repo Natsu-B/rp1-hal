@@ -209,7 +209,8 @@ NVIC だけを見ている。proc1 で受けたのは TIMER_1・IO_BANK0・SPI0 
 | TIMER_3（29） | rp1-hal では `TIMER.INTF` bit 3 で Linux の MSI-X vector 29 が起きるのを確認（`host_irq`、design.md §6.2）。NVIC 29 に届いたのは試作ファームでだけ | MSI-X は HW（2026-11）、NVIC は HW（試作ファーム）。rp1-hal では NVIC を再確認していない |
 | Linux に残したブロック（上の表を立てた rp1-hal ファーム） | Linux 側で割り込みが届くのを見たのは I2C2 / I2C6 / SPI1 / ETH / USB。I2C0/3/4/5、SPI2..8、I2S は値が標準ファームと同じことまで | HW（2026-11、cold boot と再起動で各 1 回） |
 | PIO_0 / PIO_1（50 / 51） | 個別 force で両コアの pending を観測し、proc1 の ISR に配送。各線・各 SM の RX not-empty / TX not-full とタイムアウト後の再転送を確認 | HW（2026-11-28、cold boot 2 回、idle と Linux・SCMI・ネットワーク負荷、`lab/pio-irq-parity`）。公開は proc1 |
-| DMA（40）、CLOCKS（59）、VBUS（60） | 安全な刺激が無く未確認 | 公開しない |
+| DMA（40） | D-IRQ 用の proc0 / proc1 個別イメージで検証する。通常の宣言は IRQ40 を発行しない | STATIC。両コアとも HW 未確認 |
+| CLOCKS（59）、VBUS（60） | 未確認 | 公開しない |
 
 SPI2 / SPI5 は最初と最後の SPI レジスタアクセスを挟む区間で全 54 パッドを比較した。
 SPI に割り当て可能な 10 パッドは Linux 起動前から GPIO CTRL と PADS が一致した（HW）。
@@ -232,9 +233,15 @@ RAM 上で動く Linux から RP1 の PCIe コントローラを unbind した�
 `rp1::link::try_enable(&mut pcie)` は検出器が `Up` のときだけ公開し、検査と書き込みを PRIMASK の区間で行うので、
 公開と検出が入れ違わない（区間 B の検査の後に始まったリセットは、区間を抜けた直後に IRQ53 が書き換える。STATIC）。
 
+**STATIC。** DMA IRQ40 の lab では DMA 所有コアだけが NVIC を有効にする。
+デバイス IRQ と同じ優先度 4、Slot ceiling 4 を使う。ISR は通知を登録した
+チャネルの terminal status を確認し、チャネル信号をマスクして WFE イベントと
+登録済みの waker に配送する。CHEN の停止確認と W1C は転送側が行う。
+[DMA IRQ40](dma.md#irq40-completion-static-hw-unverified)
+
 ## 5. まだ無いもの
 
 - I2C / SPI / UART の async API と、ISR 内で進行する転送。
 - I2C ターゲットモード。
-- PWM / DMA の割り込み API と、DMA の周辺転送。
+- PWM の割り込み API。DMA IRQ40 の通常宣言は D-IRQ 合格後に公開する。
 - 入れ子（システム割り込み + 利用者のハンドラ）のスタック量の実測。

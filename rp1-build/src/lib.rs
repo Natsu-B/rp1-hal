@@ -146,6 +146,19 @@ pub fn __configure_delivery_fixture(types: &[(&str, metadata::TypeInfo)]) -> Res
     })
 }
 
+/// Generate the lab-only IRQ40 route for one declared DMA owner.
+#[cfg(feature = "internal-dma-irq-fixture")]
+#[doc(hidden)]
+pub fn __configure_dma_irq_fixture(
+    path: &Path,
+    core: u8,
+    types: &[(&str, metadata::TypeInfo)],
+) -> Result<()> {
+    configure_manifest(path, types, |declaration| {
+        declaration.dma_irq_fixture = Some(core);
+    })
+}
+
 fn configure_manifest(
     path: &Path,
     types: &[(&str, metadata::TypeInfo)],
@@ -341,6 +354,7 @@ fn resources(
     note: &[u8],
     shm: &metadata::ShmLayout<'_>,
 ) -> Result<String> {
+    let dma_fixture = driver_irq::dma_fixture(d)?;
     let elf_note = wire::elf_note(note);
     let mut s = format!(
         "pub mod rp1 {{\n#[used] #[unsafe(link_section = \".note.rp1\")] static NOTE: [u8;{}] = {:?};\n#[used] #[unsafe(link_section = \".rp1.dtbo\")] static OVERLAY: [u8;include_bytes!(concat!(env!(\"OUT_DIR\"),\"/rp1-app.dtbo\")).len()] = *include_bytes!(concat!(env!(\"OUT_DIR\"),\"/rp1-app.dtbo\"));\n",
@@ -470,6 +484,16 @@ fn resources(
                     unsafe {{ ::rp1_hal::{module}::__on_interrupt::<{n}, {index}>() }};\n\
                 }}"
             )?;
+        }
+        let dma_irq = dma_fixture == Some(index);
+        if dma_irq {
+            s.push_str(&format!(
+                "#[unsafe(export_name = \"__rp1_p{index}_DMA\")]\n\
+                 #[unsafe(link_section = \".isram.text.__rp1_p{index}_DMA\")]\n\
+                 unsafe extern \"C\" fn dma_wait_proc{index}() {{\n\
+                     unsafe {{ ::rp1_hal::dma::Irq::<{index}>::__on_interrupt() }};\n\
+                 }}\n"
+            ));
         }
         let dma_pool = c.instances.get("dma").and_then(|instance| match instance {
             metadata::Instance::Dma(dma) => dma.pool,
@@ -634,6 +658,9 @@ fn resources(
         if wait_alarm.is_some() {
             s.push_str("pub wait_timer: ::rp1_hal::timer::WaitTimer,\n");
         }
+        if dma_irq {
+            writeln!(s, "pub dma_irq: ::rp1_hal::dma::Irq<{index}>,")?;
+        }
         if let Some(pool) = dma_pool {
             writeln!(s, "pub dma_pool: ::rp1_hal::dma::Pool<{}>,", pool.slots)?;
         }
@@ -699,6 +726,15 @@ fn resources(
                 "wait_timer: unsafe {{ ::rp1_hal::timer::WaitTimer::__bind::<{alarm}, {}, {index}>(\n\
                     ::rp1_hal::timer::Alarm::new(), ::rp1_rt::interrupt::Binding::new()) }},",
                 26 + alarm
+            )?;
+        }
+        if dma_irq {
+            let irq = rp1_pac::Interrupt::DMA as u8;
+            let owner = board::IrqOwner::Instance(rp1_proto::BlockId::Dma).source_type();
+            writeln!(
+                s,
+                "dma_irq: unsafe {{ ::rp1_hal::dma::Irq::__bind(\n\
+                    ::rp1_rt::interrupt::Binding::<::rp1_rt::interrupt::{owner}, {irq}, {index}>::new()) }},"
             )?;
         }
         if dma_pool.is_some() {
@@ -1244,6 +1280,34 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dma_irq_fixture_is_exclusive_and_requires_a_wait_alarm() {
+        for core in 0..2 {
+            let input = format!("schema=2\n[proc{core}]\nwait_timer='ALARM1'\ndma={{}}");
+            let mut decl: metadata::Declaration = toml::from_str(&input).unwrap();
+            let baseline = decl.declaration_hash().unwrap();
+            decl.dma_irq_fixture = Some(core);
+            assert_ne!(decl.declaration_hash().unwrap(), baseline);
+            let source = resources(&decl, &[], &decl.shm_layout().unwrap()).unwrap();
+            assert!(source.contains(&format!("pub dma_irq: ::rp1_hal::dma::Irq<{core}>")));
+            assert!(source.contains(&format!("__rp1_p{core}_DMA")));
+            assert!(!source.contains(&format!("__rp1_p{}_DMA", 1 - core)));
+            assert!(!source.contains("impl sealed::Admitted for DMA"));
+
+            decl.dma_irq_fixture = Some(1 - core);
+            assert!(resources(&decl, &[], &decl.shm_layout().unwrap()).is_err());
+
+            decl.dma_irq_fixture = Some(core);
+            let owner = if core == 0 {
+                &mut decl.proc0
+            } else {
+                &mut decl.proc1
+            };
+            owner.wait_timer = None;
+            assert!(resources(&decl, &[], &decl.shm_layout().unwrap()).is_err());
         }
     }
 

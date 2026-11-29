@@ -1,6 +1,6 @@
 use super::{
-    __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Lease, RawTransfer,
-    State, channel_base, enabled, observe, program_block, wait_block,
+    __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, Lease, RawTransfer,
+    State, channel_base, enabled, irq::Phase, observe, program_block, wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
@@ -664,6 +664,50 @@ impl PioTransfer<'_> {
         }
         result?;
         end.check(read_instant(io)).map_err(|_| Error::Recovering)
+    }
+
+    /// Wait for payload completion and request retirement by IRQ40 in thread mode.
+    ///
+    /// A timeout leaves the claims held. Wait again to re-arm or cancel to
+    /// request a stop. TX completion covers the DMA request, while the SM can
+    /// continue consuming words after this call.
+    pub fn wait<const CORE: u8>(
+        &mut self,
+        irq: &Irq<CORE>,
+        wait: &mut WaitTimer,
+        end: Deadline,
+    ) -> Result<(), Error> {
+        let mut context = wait.thread_context()?;
+        if self.retirement == Retirement::Payload && *self.raw.state != State::Idle {
+            irq.wait_phase(self.raw.n, Phase::Payload, &mut context, end, &mut || {
+                self.poll(&mut Mmio)
+                    .or_else(|| (self.retirement == Retirement::Ack).then_some(Ok(())))
+            })?;
+            if self.retirement != Retirement::Ack {
+                return Ok(());
+            }
+        } else if let Some(result) = self.poll(&mut Mmio) {
+            return result;
+        }
+        irq.wait_phase(
+            self.raw.n,
+            Phase::RequestAck,
+            &mut context,
+            end,
+            &mut || self.poll(&mut Mmio),
+        )
+    }
+
+    /// Await a channel terminal notification. Then use `try_complete` or
+    /// `try_reclaim` to advance request retirement and obtain the outcome.
+    ///
+    /// Poll in unmasked thread mode with an IRQ-safe waker. Dropping the future
+    /// masks its notification without cancelling the DMA transfer.
+    pub async fn terminal_notification<const CORE: u8>(
+        &mut self,
+        irq: &Irq<CORE>,
+    ) -> Result<(), Error> {
+        self.raw.terminal_notification(irq).await
     }
 
     /// Explicitly poll for completion against one absolute deadline in thread mode.

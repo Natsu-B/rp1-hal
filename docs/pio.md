@@ -85,6 +85,14 @@ the RX FIFO. Call `restart` before starting the SM. Both `start` and
 `Recovering` leaves the channel, lease and SM quarantined while proof is
 pending. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
 
+**STATIC · IRQ40 lab.** `PioTransfer::wait` takes the declaring core's DMA
+IRQ capability and a dedicated wait timer. It checks both the payload and
+PIO request retirement. A wait timeout retains the transfer for a second
+wait or cancellation. `terminal_notification` wakes for a hardware terminal
+condition. The caller still checks completion and reclaims the SM and FIFO
+after retirement. IRQ40 is HW unverified on both cores. See
+[IRQ40 completion](dma.md#irq40-completion-static-hw-unverified).
+
 **HW · 2026-11-29.** With GPIO12 driving a high pulse and GPIO22 observing,
 the default pull-down brought the input low within 13 µs of pad isolation.
 The cut pulse was at most 46 µs wide, compared with at least 575 µs for

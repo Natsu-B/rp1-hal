@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 internal-delivery-fixture = []
+internal-dma-irq-fixture = []
 
 [dependencies]
 rp1-pac = { path = "../rp1-pac" }

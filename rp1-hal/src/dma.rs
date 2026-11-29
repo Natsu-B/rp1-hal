@@ -49,6 +49,8 @@ use crate::{
     scmi::{Generator, Kind, PhysicalState, RP1_CLOCKS, Registers, Round, id},
     timer::{self, Deadline, Duration, Timer, WaitTimer, read_instant},
 };
+mod irq;
+pub use irq::Irq;
 mod pio;
 mod pool;
 #[cfg(feature = "unstable-ring-dma")]
@@ -585,6 +587,32 @@ impl Transfer<'_> {
         self.raw.wait_polling(end)
     }
 
+    /// Wait for IRQ40 in thread mode until `end`.
+    ///
+    /// A timeout retains the claims, and the same handle can wait again.
+    /// Use cancellation to request a stop. A final deadline probe can still
+    /// establish completion if the timer and DMA IRQ race.
+    pub fn wait<const CORE: u8>(
+        &mut self,
+        irq: &Irq<CORE>,
+        wait: &mut WaitTimer,
+        end: Deadline,
+    ) -> Result<(), Error> {
+        self.raw.wait(irq, wait, end)
+    }
+
+    /// Await a channel terminal notification. Then use `try_complete` or
+    /// `try_reclaim` to obtain the outcome and prove retirement.
+    ///
+    /// Poll in unmasked thread mode with an IRQ-safe waker. Dropping the future
+    /// masks its notification without cancelling the DMA transfer.
+    pub async fn terminal_notification<const CORE: u8>(
+        &mut self,
+        irq: &Irq<CORE>,
+    ) -> Result<(), Error> {
+        self.raw.terminal_notification(irq).await
+    }
+
     /// CH_INTSTATUS captured before the terminal ACK, or the unacknowledged abort status.
     /// Returns zero until either is available.
     pub fn terminal_status(&self) -> u32 {
@@ -643,6 +671,35 @@ impl<'a> RawTransfer<'a> {
     /// Observe completion once, issuing a graceful stop on a bus error.
     pub fn try_complete(&mut self) -> Option<Result<(), Error>> {
         self.poll(&mut Mmio)
+    }
+
+    /// Wait for this channel's IRQ40 and check the existing stop proof.
+    /// Timeout leaves the raw transfer available for another wait or cancellation.
+    pub fn wait<const CORE: u8>(
+        &mut self,
+        irq: &Irq<CORE>,
+        wait: &mut WaitTimer,
+        end: Deadline,
+    ) -> Result<(), Error> {
+        let mut context = wait.thread_context()?;
+        if matches!(*self.state, State::Idle | State::Aborted) {
+            return self.result.unwrap_or(Err(Error::Recovering));
+        }
+        irq.wait_phase(self.n, irq::Phase::Payload, &mut context, end, &mut || {
+            self.try_complete()
+        })
+    }
+
+    /// Await a channel terminal notification. Check retirement with `try_complete`.
+    /// Poll in unmasked thread mode with an IRQ-safe waker.
+    pub async fn terminal_notification<const CORE: u8>(
+        &mut self,
+        irq: &Irq<CORE>,
+    ) -> Result<(), Error> {
+        if matches!(*self.state, State::Idle | State::Aborted) {
+            return Ok(());
+        }
+        irq.notified(self.n).await
     }
 
     fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
@@ -868,7 +925,7 @@ fn observe(
 ) -> Option<Result<(), Error>> {
     let c = channel_base(n);
     // Read EN before status. A completion is accepted only with both pieces of evidence
-    // and never from an IRQ notification. IRQ40 stays masked.
+    // and never from an IRQ notification.
     let idle = !enabled(io, n);
     let status = io.read(c + ch::INTSTATUS);
     if status & int::CH_ABORTED != 0 {
