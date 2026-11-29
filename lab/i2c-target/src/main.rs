@@ -482,7 +482,13 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
                     received += count;
                     event = next(bus, timer, row.irq, end).unwrap();
                 }
-                assert_eq!(&rx[..received], &tx[..len]);
+                if rx[..received] != tx[..len] {
+                    log!(
+                        "TARGET_WRITE_MISMATCH ctrl={} kind={} trial={} received={} expected={} event={:?}\n",
+                        row.controller, row.kind as u8, i, received, len, event
+                    ).unwrap();
+                    panic!("target write mismatch");
+                }
                 if row.kind == Kind::Restart {
                     assert_eq!(event, Event::Restart);
                     event = next(bus, timer, row.irq, end).unwrap();

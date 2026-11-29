@@ -55,6 +55,12 @@ for pkg in i2c-target i2c-parity peripherals dual-core; do
     cmp "$dest/boot/rp1boot.img" "$reference/inputs/rp1boot.img"
     rm -- "$dest/boot/rp1boot.img"
     ln -L "$reference/inputs/rp1boot.img" "$dest/boot/rp1boot.img"
+    for image in rp1-bundle.img rp1.elf; do
+        previous=$templates/$pkg/boot/$image
+        if cmp -s "$previous" "$dest/boot/$image"; then
+            ln -fL "$previous" "$dest/boot/$image"
+        fi
+    done
     # The stock firmware files remain in the backed-up TFTP tree.
     (cd "$dest/boot" && tail -n +2 manifest.txt | sha256sum --strict -c) > "$dest/verified.txt"
     (cd "$dest/boot" && sha256sum *) > "$dest/SHA256SUMS"
