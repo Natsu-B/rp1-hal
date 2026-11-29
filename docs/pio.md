@@ -90,7 +90,9 @@ IRQ capability and a dedicated wait timer. It checks both the payload and
 PIO request retirement. A wait timeout retains the transfer for a second
 wait or cancellation. `terminal_notification` wakes for a hardware terminal
 condition. The caller still checks completion and reclaims the SM and FIFO
-after retirement. IRQ40 is HW unverified on both cores. See
+after retirement. **HW · 2026-11-29.** D-IRQ failed on both cores when the
+lab armed while a long TX was active. Use explicit polling for PIO DMA.
+See
 [IRQ40 completion](dma.md#irq40-completion-static-hw-unverified).
 
 **HW · 2026-11-29.** With GPIO12 driving a high pulse and GPIO22 observing,

@@ -96,6 +96,12 @@ The counted D-IRQ fixture uses a separate image for each DMA-owning core.
 The normal declaration currently issues no IRQ40 capability. Polling remains
 explicit in applications.
 
+**HW · 2026-11-29.** D-IRQ failed on both cores. The long PIO TX trials
+completed with no IRQ40 delivery after an arm while the channel was
+active. On proc0, the terminal signal bits read back when written with
+CHEN clear and stayed clear when written with CHEN set. The lab's
+post-start arm requires a disabled channel to program these bits.
+
 The fixture binds a core-local `dma::Irq<CORE>`. `Transfer::wait` and
 `PioTransfer::wait` take this capability, the core's `WaitTimer` and an
 absolute deadline. They sleep with WFE. A final deadline observation can
