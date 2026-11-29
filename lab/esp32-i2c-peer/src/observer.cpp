@@ -51,6 +51,7 @@ void IRAM_ATTR collect_latches(uint32_t status) {
   for (unsigned channel = 0; channel < 3; ++channel) {
     if (status & (1u << (IRQ_SHIFT + channel))) ticks[channel] = MCPWM0.cap_chn[channel].val;
   }
+  // PCNT can reveal an edge lost between reading and clearing the latch.
   MCPWM0.int_clr.val = status;
   for (unsigned channel = 0; channel < 3; ++channel) {
     if (!(status & (1u << (IRQ_SHIFT + channel)))) continue;
@@ -141,13 +142,13 @@ bool start_rmt() {
   const bool floating = observer_float_pin(SPI_CLOCK);
   if (configured != ESP_OK || !floating) {
     pinMode(SPI_CLOCK, INPUT);
-    return false;
+  } else if (rmt_driver_install(RMT_CH, 512, ESP_INTR_FLAG_IRAM) == ESP_OK) {
+    if (rmt_get_ringbuf_handle(RMT_CH, &spi_ring) == ESP_OK &&
+        rmt_rx_start(RMT_CH, true) == ESP_OK) return true;
+    rmt_driver_uninstall(RMT_CH);
+    spi_ring = nullptr;
   }
-  if (rmt_driver_install(RMT_CH, 512, ESP_INTR_FLAG_IRAM) != ESP_OK) return false;
-  if (rmt_get_ringbuf_handle(RMT_CH, &spi_ring) == ESP_OK &&
-      rmt_rx_start(RMT_CH, true) == ESP_OK) return true;
-  rmt_driver_uninstall(RMT_CH);
-  spi_ring = nullptr;
+  observer_float_pin(SPI_CLOCK);
   return false;
 }
 
@@ -226,6 +227,7 @@ bool arm(uint32_t id, const uint8_t *selected, unsigned size, uint32_t depth, bo
         pcnt_counter_pause(unit) != ESP_OK || pcnt_filter_disable(unit) != ESP_OK ||
         pcnt_event_enable(unit, PCNT_EVT_H_LIM) != ESP_OK || pcnt_counter_clear(unit) != ESP_OK) {
       pinMode(pin, INPUT);
+      observer_float_pin(pin);
       return false;
     }
   }
