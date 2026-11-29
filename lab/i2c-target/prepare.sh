@@ -11,7 +11,11 @@ broker=$(realpath "${CAPTURE_TOOLS:?set CAPTURE_TOOLS to the known-good UART bro
 wiring=$(realpath "${BENCH_WIRING:?set BENCH_WIRING to the fixture wiring record}")
 repo=$(git rev-parse --show-toplevel)
 procedure=$repo/lab/i2c-target
-campaign=$root/logs/$(date +%Y%m%d-%H%M%S)-i2c-target-fix3-hw
+suffix=i2c-target-final-hw
+if [[ "$mode" == diagnostic ]]; then
+    suffix=i2c-target-final-diagnostic-hw
+fi
+campaign=$root/logs/$(date +%Y%m%d-%H%M%S)-$suffix
 board=bcm2712-rpi-cm5l-cm5io.dtb
 check=$target/debug/cargo-rp1
 images=$target/thumbv7m-none-eabi/release
@@ -42,7 +46,7 @@ prepare_package() {
     disk
     case "$pkg" in
         i2c-target|i2c-parity|peripherals) template=$templates/peripherals/boot;;
-        dual-core) template=$templates/dual-core/boot;;
+        dual-core|dual-core-legacy) template=$templates/dual-core/boot;;
     esac
     dest=$campaign/packages/$pkg
     mkdir "$dest"
@@ -61,7 +65,7 @@ prepare_package() {
     rm -- "$dest/boot/rp1boot.img"
     ln "$campaign/rp1boot.img" "$dest/boot/rp1boot.img"
     for image in rp1-bundle.img rp1.elf; do
-        previous=$templates/$pkg/boot/$image
+        previous=$templates/${pkg%-legacy}/boot/$image
         if cmp -s "$previous" "$dest/boot/$image"; then
             ln -fL "$previous" "$dest/boot/$image"
         fi
@@ -79,7 +83,7 @@ if [[ -n ${REUSE_PACKAGES:-} ]]; then
     cp -al "$REUSE_PACKAGES/packages/." "$campaign/packages/"
 else
     cp "$target/aarch64-unknown-none-softfloat/release/rp1boot.img" "$campaign/"
-    for pkg in i2c-target i2c-parity peripherals dual-core; do
+    for pkg in i2c-target i2c-parity peripherals dual-core dual-core-legacy; do
         prepare_package "$pkg"
     done
 fi

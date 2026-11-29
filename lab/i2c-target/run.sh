@@ -149,16 +149,17 @@ run_peripherals() {
     python3 "$campaign/verify-v7.py" peripherals "$log" | tee "$log/verify.txt"
 }
 run_dual_core() {
-    log=$campaign/v7-dual-core
+    local package=$2 note=$3 client_option=${4:+ $4}
+    log=$campaign/$1
     start
     boot
-    identity "$(id_of dual-core)"
+    identity "$(id_of "$package")" "$note"
     console 20 'if ! grep -qx rp1:link /sys/class/uio/uio*/name 2>/dev/null; then modprobe uio_pdrv_genirq of_id=generic-uio; fi && cat /sys/class/uio/uio*/name' uio
     console 20 "cd '$guest' && sha256sum linux-ping linux-status" client-hashes
     rg '^[0-9a-f]{64}  ' "$log/client-hashes.txt" > "$log/client-hashes.sha256"
     cmp "$campaign/CLIENTS.sha256" "$log/client-hashes.sha256"
-    console 35 "timeout 30s '$guest/linux-ping' 1000" rpc
-    console 20 "timeout 15s '$guest/linux-ping' --channel" channel
+    console 35 "timeout 30s '$guest/linux-ping'$client_option 1000" rpc
+    console 20 "timeout 15s '$guest/linux-ping'$client_option --channel" channel
     console 15 "timeout 10s '$guest/linux-status' --health 2200" status
     kernel_clean
     stop
@@ -217,9 +218,12 @@ finish() {
         rc=1
     fi
     sort "$campaign/boot-ids.txt" | uniq -c > "$campaign/boot-id-counts.txt"
+    local expected_boots=4
     if [[ "$MODE" == acceptance ]]; then
-        awk 'NR != 0 && $1 != 1 { bad=1 } END { exit (bad || NR != 6) }'             "$campaign/boot-id-counts.txt" || rc=1
+        expected_boots=8
     fi
+    awk -v expected="$expected_boots" '$1 != 1 { bad=1 } END { exit (bad || NR != expected) }' \
+        "$campaign/boot-id-counts.txt" || rc=1
     date -Iseconds > "$campaign/lock-released.txt"
     echo "$rc" > "$campaign/campaign.rc"
     exit "$rc"
@@ -300,8 +304,15 @@ done
 if [[ "$MODE" == acceptance ]]; then
     deploy peripherals
     run_peripherals
-    deploy dual-core
-    run_dual_core
+fi
+deploy dual-core
+run_dual_core v7-dual-core-default-1 dual-core 3
+if [[ "$MODE" == acceptance ]]; then
+    run_dual_core v7-dual-core-default-2 dual-core 3
+fi
+deploy dual-core-legacy
+run_dual_core v7-dual-core-legacy dual-core-legacy 2 --legacy
+if [[ "$MODE" == acceptance ]]; then
     deploy i2c-parity
     run_parity
 fi
