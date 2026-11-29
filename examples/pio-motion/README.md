@@ -21,5 +21,5 @@ falls behind. A stalled pull keeps STEP low. To stop immediately, cancel
 the TX transfer and use an inactive pull on STEP. This may truncate the
 pulse already in progress.
 
-**HW · NOT RUN.** See the [PIO guide](../../docs/pio.md#motion-control-examples)
-for the hardware evidence status.
+**HW.** Idle and loaded loopback measurements are documented in the
+[PIO guide](../../docs/pio.md#motion-control-examples).

@@ -546,3 +546,7 @@ handler. GPIOs assigned to PIO are reserved through the existing OWNERSHIP
 NOTE records. Give native PWM and its PIO capture input separate GPIO
 claims. [Motion fixture declarations](../lab/pio-parity/motion.toml) ·
 [PWM capture declaration](../lab/pio-parity/motion-pwm.toml)
+
+**HW · 2026-11-30 JST.** The motion fixture's live DT reserved the
+loopback GPIOs declared by each profile. Linux PIO, firmware RPC and DMA
+were disabled. The PWM fixture also kept the Linux PWM0 driver disabled.

@@ -51,7 +51,8 @@ STATIC
   waveform separately before reclaiming the SM. A cancelled or failed
   transfer keeps its channel, FIFO and SM until stop and request retirement
   are proven. Quadrature, finite step/dir and PWM capture examples are
-  included. **HW · NOT RUN.** Gate E measurements are pending.
+  included. **HW · 2026-11-30 JST.** Idle and loaded loopback captures
+  met the Gray, STEP/DIR, synchronized-start and PWM capture bounds.
   [PIO DMA guide](pio.md#dma-fifos)
 - SRAM-to-DDR copies require `unsafe Channel::start_raw` and an independent outbound
   drain and mapping proof.

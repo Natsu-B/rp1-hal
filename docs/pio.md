@@ -135,8 +135,14 @@ shows their IRQ/WFE setup with the GPIO12↔22 and GPIO13↔23 loopbacks.
   RXSTALL indicate counter range and receiver bandwidth failures,
   respectively. Use RX DMA and IRQ40 to service a continuous stream.
 
-**HW · NOT RUN.** Gate E and the synchronized first STEP edge comparison
-are pending on this revision.
+**HW · 2026-11-30 JST.** The loopback captures under idle and Linux/SCMI/network
+load met the bounds for all four 10,000-transition Gray sequences, the 100
+injected two-bit changes, 1,000 STEP pulses per direction and the first
+rising edge of both DMA-prefilled SMs. Native PWM0 at 1 and 10 kHz supplied
+10,000 high/period pairs for each of 25, 50 and 75 percent duty. Both stuck
+levels timed out within 1,000–1,050 µs. The timing checks include the
+sampling and timer bounds. These captures passed offline replay after a
+host runner stopped at load verification.
 
 ## rp-hal API differences
 
