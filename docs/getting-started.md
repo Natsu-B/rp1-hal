@@ -50,7 +50,7 @@ If you need a checkout, run `git clone https://github.com/Natsu-B/rp1-hal` and e
 
 ```bash
 HAL=$(pwd -P)
-HAL_REV=7608ea7fb96cc67deda3f516a36b6c42cbfb5415
+HAL_REV=42ac95ff512004db358f55dcc5829d1edeea95f8
 WORK=$(mktemp -d "$(dirname "$HAL")/rp1-start.XXXXXX")
 HAL_PINNED="$WORK/hal"
 git -C "$HAL" worktree add --detach "$HAL_PINNED" "$HAL_REV"
@@ -208,7 +208,7 @@ next event.
 ```bash
 TEMPLATE="$WORK/example"
 git clone https://github.com/Natsu-B/rp1-hal-example "$TEMPLATE"
-git -C "$TEMPLATE" checkout --detach d57bf99df752788b800b9a739ad334055ce3ad98
+git -C "$TEMPLATE" checkout --detach a82387e839f031def6167f507012ca88e97c006b
 cd "$TEMPLATE"
 cargo install --locked --git https://github.com/Natsu-B/rp1-hal \
   --rev "$HAL_REV" --root "$WORK/tools" cargo-rp1
