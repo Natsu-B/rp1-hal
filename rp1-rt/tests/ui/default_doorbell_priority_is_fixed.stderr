@@ -1,5 +1,13 @@
-error[E0599]: no method named `set_priority` found for mutable reference `&mut Binding<Bank0Irq, 0, 0, FixedDoorbell>` in the current scope
+error[E0599]: the method `set_priority` exists for mutable reference `&mut Binding<Bank0Irq, 0, 0, FixedDoorbell>`, but its trait bounds were not satisfied
  --> tests/ui/default_doorbell_priority_is_fixed.rs:4:10
   |
 4 |     line.set_priority(Priority::control::<2>());
-  |          ^^^^^^^^^^^^ method not found in `&mut Binding<Bank0Irq, 0, 0, FixedDoorbell>`
+  |          ^^^^^^^^^^^^ method cannot be called on `&mut Binding<Bank0Irq, 0, 0, FixedDoorbell>` due to unsatisfied trait bounds
+  |
+ ::: src/interrupt.rs
+  |
+  | pub enum FixedDoorbell {}
+  | ---------------------- doesn't satisfy `_: ConfigurablePriority`
+  |
+  = note: the following trait bounds were not satisfied:
+          `FixedDoorbell: rp1_rt::interrupt::ConfigurablePriority`
