@@ -263,6 +263,28 @@ fn target_reports_restart_before_coalesced_stop_without_a_read_request() {
 }
 
 #[test]
+fn target_does_not_split_a_write_on_another_general_call_latch() {
+    let (mut target, mut io) = model(CONFIG.with_general_call(true));
+    assert!(io.start(0, false, false, false));
+    expect(&mut target, &mut io, Event::GeneralCall);
+    io.raw |= GEN_CALL;
+    assert_eq!(target.step(&mut io), Ok(None));
+    assert_eq!(io.raw & GEN_CALL, 0);
+    assert!(io.receive(1));
+    expect(&mut target, &mut io, Event::TransferWrite);
+    let mut rx = [0; 2];
+    assert_eq!(target.read(&mut io, &mut rx), 1);
+    io.raw |= GEN_CALL;
+    assert_eq!(target.step(&mut io), Ok(None));
+    assert!(io.receive(2));
+    io.stop(false);
+    expect(&mut target, &mut io, Event::TransferWrite);
+    assert_eq!(target.read(&mut io, &mut rx[1..]), 1);
+    assert_eq!(rx, [1, 2]);
+    expect(&mut target, &mut io, Event::Stop);
+}
+
+#[test]
 fn target_reports_slave_arbitration_loss() {
     let (mut target, mut io) = model(CONFIG);
     io.raw = TX_ABRT;

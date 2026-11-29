@@ -292,11 +292,15 @@ impl Target {
         if stopped && (read_requested || !restart) {
             return Some(self.stop(io));
         }
-        if restart || raw & GEN_CALL != 0 || (self.phase == Phase::Receive && read_requested) {
+        if restart || (self.phase == Phase::Receive && read_requested) {
             if restart {
                 io.read(CLR_RESTART_DET);
             }
             return Some(self.start(io, raw, Event::Restart));
+        }
+        // A General Call latch classifies a start or restart. It cannot end an active write.
+        if raw & GEN_CALL != 0 {
+            io.read(CLR_GEN_CALL);
         }
         if read_requested {
             self.phase = Phase::Transmit;
