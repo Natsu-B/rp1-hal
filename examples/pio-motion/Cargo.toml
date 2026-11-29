@@ -1,0 +1,8 @@
+[package]
+name = "pio-motion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rp1-hal = { path = "../../rp1-hal", features = ["pio-asm"] }

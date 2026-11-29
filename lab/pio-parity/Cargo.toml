@@ -9,7 +9,12 @@ name = "pio-parity"
 test = false
 bench = false
 
+[features]
+motion = ["dep:pio-motion"]
+motion-pwm = ["motion"]
+
 [dependencies]
+pio-motion = { path = "../../examples/pio-motion", optional = true }
 rp1-hal = { path = "../../rp1-hal" }
 rp1-link = { path = "../../rp1-link" }
 rp1-proto = { path = "../../rp1-proto" }

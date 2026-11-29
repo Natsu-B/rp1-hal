@@ -61,10 +61,21 @@ the moved tokens. Recover them with `sm.uninit(rx, tx)` and `Pins::take`.
 
 **STATIC.** Declare PIO and DMA with a pool on the same core and initialize DMA
 with `init_pio`. Reserve RX with `rx.into_dma()` for `try_start_from_pio`.
-For `try_start_to_pio`, use `tx.into_dma(sm.start()?)` to move the running SM
-with its TX FIFO. Reclaim the transfer before using either reserved FIFO.
-TX `try_into_inner` returns the FIFO and stopped SM together after retirement.
-Completion is polled. Check waveform completion separately from TX DMA completion.
+For TX, use `tx.into_dma(sm)` to move the matching SM and arm with
+`try_start_to_pio`. This preserves whether the SM is stopped or running.
+Reclaim the transfer before using either reserved FIFO. TX `try_into_inner`
+returns the FIFO and stopped SM together after retirement.
+
+**STATIC.** For a short command list that fits the stopped SM's FIFO, arm
+the DMA transfer, use its IRQ-backed `wait` to prefill, then call
+`transfer.start()` before reclamation. For longer transfers, use
+`tx_fifo_level()` after a bounded prefill interval, then start while DMA
+continues feeding the FIFO. `PioTransfer::sync_start(&mut [&mut a, &mut b])`
+validates two to four DMA-owned TX SMs and enables them with one divider
+restart and enable write. An empty FIFO, stale clock, already running SM,
+stop or quarantine returns a specific `TxStartError`. Each transfer retains
+its lease, channel and SM. Check waveform completion separately from DMA
+completion.
 
 **STATIC.** `try_into_inner` halts a running TX SM immediately, even if it is
 still producing a waveform. Wait for the waveform to finish before calling it
@@ -80,8 +91,8 @@ similar outputs.
 `wait_polling` timeout, disconnects the pads and halts the SM. The stop path
 can discard queued TX words to make room for a pending DMA write. After stop
 and DREQ retirement, reclaim clears the TX FIFO and shift state and preserves
-the RX FIFO. Call `restart` before starting the SM. Both `start` and
-`sync_start` return `Precondition` until the restart.
+the RX FIFO. Call `restart` before starting the SM. A recovered stopped SM requires `restart` before either start API can
+enable it.
 `Recovering` leaves the channel, lease and SM quarantined while proof is
 pending. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
 
@@ -100,6 +111,32 @@ the uninterrupted pulse. With an explicit pull-up the input stayed high.
 Neither case showed an extra edge in the 1 ms observation after settling.
 The test ran idle and loaded on two cold boots, with 32 cancellations per
 pull. [Disconnect acceptance checks](../lab/pio-dma-parity/verify-tx.py)
+
+## Motion-control examples
+
+**STATIC.** The [PIO motion examples](../examples/pio-motion) provide the
+assembled programs and host cycle models. The [Gate E fixture](../lab/pio-parity)
+shows their IRQ/WFE setup with the GPIO12↔22 and GPIO13↔23 loopbacks.
+
+- Quadrature samples both adjacent inputs in one instruction.
+  `00 → 01 → 11 → 10 → 00` counts +1 per transition, and the reverse
+  counts −1. A two-bit change or RX stall invalidates position. For an
+  overrun, stop the SM, clear the FIFO, acknowledge RXSTALL with
+  `clear_rx_stall`, and restart with a fresh reference position and AB
+  baseline.
+- Step/dir queues finite commands. A 1 MHz SM gives DIR 20 µs setup and
+  20 µs hold, and STEP 10 µs high. The instruction that waits for another
+  command holds STEP low. An explicit stop disconnects the pad, so use a
+  pull-down that holds the motor driver's STEP input low. A stop may cut a
+  high pulse short.
+- PWM capture uses a single FIFO word per high/period pair. A 20 MHz SM
+  samples every three cycles. A new input timeout with no RXSTALL or wrap
+  flag means the expected waveform did not arrive. The wrap flag and
+  RXSTALL indicate counter range and receiver bandwidth failures,
+  respectively. Use RX DMA and IRQ40 to service a continuous stream.
+
+**HW · NOT RUN.** Gate E and the synchronized first STEP edge comparison
+are pending on this revision.
 
 ## rp-hal API differences
 

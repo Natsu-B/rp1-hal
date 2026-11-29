@@ -45,13 +45,14 @@ STATIC
 - `try_cancel` and timer-backed `cancel_until` replace `cancel` and `dma::Stopped`.
   `try_reclaim` ends a transfer borrow after a proven stop. Drop is bounded and can
   quarantine both slots for the rest of the epoch. `dma::Error` is `#[non_exhaustive]`.
-- PIO DMA uses `init_pio` on a core declaring PIO and DMA. Reserve RX with
-  `rx.into_dma()` for `try_start_from_pio`, or move the matching SM with
-  `tx.into_dma(sm)` for `try_start_to_pio`. Completion is polled. TX
-  cancellation and timeout halt the SM and disconnect its outputs. With TX
-  data in flight, expect quarantine until firmware reload. Size TX deadlines
-  for completion and check `Channel::is_quarantined()` after dropping a
-  transfer whose stop was unproven. [PIO DMA guide](dma.md#pio-fifos)
+- **STATIC.** A DMA-owned TX SM can start after its FIFO is prefilled.
+  `PioTransfer::sync_start` starts up to four prefilled TX SMs together.
+  Use IRQ40 with a same-core wait timer for DMA completion. Wait for the
+  waveform separately before reclaiming the SM. A cancelled or failed
+  transfer keeps its channel, FIFO and SM until stop and request retirement
+  are proven. Quadrature, finite step/dir and PWM capture examples are
+  included. **HW · NOT RUN.** Gate E measurements are pending.
+  [PIO DMA guide](pio.md#dma-fifos)
 - SRAM-to-DDR copies require `unsafe Channel::start_raw` and an independent outbound
   drain and mapping proof.
 - The experimental ring DMA adapter uses its own scratch pool and internal timeout.

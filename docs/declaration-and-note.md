@@ -538,3 +538,11 @@ SM の選択を示す。PIO に予約したピンは同じコアの `pins` に `
 PIO 全体を表し、SM の選択は生成コードに保持する。PIO APB の reset は宣言したコアが扱う。
 最終 DTB では、stock PIO と firmware RPC の無効化、GPIO の予約、PIO IRQ と DREQ の
 競合を確認する。PIO を必要とする Linux クライアントは board overlay で無効にする。
+
+**STATIC.** For PIO RX FIFO IRQ waits and DMA prefill, declare `pio`, `dma`
+with a pool and a `wait_timer` on proc1. The generated PIO IRQ and DMA IRQ40
+capabilities support FIFO WFE and transfer completion without a custom
+handler. GPIOs assigned to PIO are reserved through the existing OWNERSHIP
+NOTE records. Give native PWM and its PIO capture input separate GPIO
+claims. [Motion fixture declarations](../lab/pio-parity/motion.toml) ·
+[PWM capture declaration](../lab/pio-parity/motion-pwm.toml)

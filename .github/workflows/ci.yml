@@ -78,6 +78,8 @@ jobs:
           - { package: pwm-loopback, name: motor-api, features: --features motor-api }
           - { package: timer-parity }
           - { package: pio-parity }
+          - { package: pio-parity, name: motion, features: --features motion }
+          - { package: pio-parity, name: motion-pwm, features: --features motion-pwm }
           - { package: pio-sm-parity }
           - { package: pio-irq-parity }
           - { package: pio-dma-parity }

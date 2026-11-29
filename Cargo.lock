@@ -769,9 +769,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pio-motion"
+version = "0.1.0"
+dependencies = [
+ "rp1-hal",
+]
+
+[[package]]
 name = "pio-parity"
 version = "0.1.0"
 dependencies = [
+ "pio-motion",
  "rp1-build",
  "rp1-hal",
  "rp1-link",
