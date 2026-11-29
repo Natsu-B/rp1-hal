@@ -37,8 +37,11 @@ Each direction, speed, wait mode and load row requires:
 - For IRQ rows, require observed RX_FULL entries for write traffic and
   RD_REQ entries for reads. Require each measured assertion-to-ISR upper
   bound in [0, 50] µs. The core driving the controller samples the target's
-  raw source before each controller service call. The ISR stamps entry and
-  subtracts the last low source timestamp, with one timer tick of margin.
+  raw source before each controller service call. When proc0 is the
+  controller, a priority-2 TIMER_2 observer also samples I²C3's raw
+  levels every 10 µs plus ISR and rearm time, including during SCMI
+  preemption. The target ISR subtracts the latest low source timestamp
+  from either sampler, with one timer tick of margin.
   This is a conservative bound and wide brackets fail.
 - For all reads, require RD_REQ service under 1,000 µs from the last low
   source sample. The controller hard deadline is 15,000 µs, sufficient for a

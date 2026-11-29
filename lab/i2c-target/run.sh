@@ -105,7 +105,6 @@ run_target() {
     once 'CLOCK_LOAD_DONE sweeps=[1-9][0-9]+' "$log/clock-load.txt"
     kernel_clean
     stop
-    python3 "$campaign/verify.py" "$log/uart0.clean" | tee "$log/verify.txt"
 }
 run_parity() {
     log=$campaign/i2c1-parity
@@ -278,9 +277,16 @@ touch nfs-staged
 (cd "$nfs" && sha256sum --strict -c "$campaign/NFS.sha256") > nfs-verified.txt
 
 deploy i2c-target
-run_target 1
+ordinals=(1)
 if [[ "$MODE" == acceptance ]]; then
-    run_target 2
+    ordinals+=(2)
+fi
+target_rc=0
+for ordinal in "${ordinals[@]}"; do
+    run_target "$ordinal"
+    python3 "$campaign/verify.py" "$log/uart0.clean" | tee "$log/verify.txt" || target_rc=1
+done
+if [[ "$MODE" == acceptance ]]; then
     deploy peripherals
     run_peripherals
     deploy dual-core
@@ -288,3 +294,4 @@ if [[ "$MODE" == acceptance ]]; then
     deploy i2c-parity
     run_parity
 fi
+exit "$target_rc"

@@ -21,6 +21,7 @@ use rp1_hal::{
 use rp1_rt::{Proc0, Proc1, entry};
 
 rp1_rt::bind!();
+mod observer;
 mod ten_bit;
 
 const ADDRESS: Address7 = Address7::new_const::<0x2d>();
@@ -46,6 +47,10 @@ static REQUEST: AtomicU32 = AtomicU32::new(0);
 static RX_LOW: AtomicU32 = AtomicU32::new(0);
 #[unsafe(link_section = ".shared")]
 static RD_LOW: AtomicU32 = AtomicU32::new(0);
+#[unsafe(link_section = ".shared")]
+static RX_TIMER_LOW: AtomicU32 = AtomicU32::new(0);
+#[unsafe(link_section = ".shared")]
+static RD_TIMER_LOW: AtomicU32 = AtomicU32::new(0);
 #[unsafe(link_section = ".shared")]
 static RX_ISR: Metric = Metric::new();
 #[unsafe(link_section = ".shared")]
@@ -99,22 +104,31 @@ fn stamp(dispatch: impl FnOnce() -> u32) {
     let entered = now();
     let bits = dispatch();
     if bits & RX_FULL != 0 {
-        record_delay(&RX_ISR, entered, RX_LOW.load(Relaxed));
+        record_delay(&RX_ISR, entered, last_clear(&RX_LOW, &RX_TIMER_LOW));
     }
     if bits & RD_REQ != 0 {
-        record_delay(&RD_ISR, entered, RD_LOW.load(Relaxed));
+        record_delay(&RD_ISR, entered, last_clear(&RD_LOW, &RD_TIMER_LOW));
     }
 }
 
+fn last_clear(thread: &AtomicU32, timer: &AtomicU32) -> u32 {
+    // The campaign is much shorter than one wrap after a cold boot.
+    thread.load(Relaxed).max(timer.load(Relaxed))
+}
+
 fn sample(peer: u8) {
+    sample_sources(peer, &RX_LOW, &RD_LOW);
+}
+
+fn sample_sources(peer: u8, rx: &AtomicU32, rd: &AtomicU32) {
     let before = now();
     // The peer status is read-only and does not clear the target's requests.
     let raw = unsafe { ((0x4007_0034 + usize::from(peer) * 0x4000) as *const u32).read_volatile() };
     if raw & RX_FULL == 0 {
-        RX_LOW.store(before, Relaxed);
+        rx.store(before, Relaxed);
     }
     if raw & RD_REQ == 0 {
-        RD_LOW.store(before, Relaxed);
+        rd.store(before, Relaxed);
     }
 }
 
@@ -435,7 +449,7 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
                 let mut offered = false;
                 while event == Event::TransferRead {
                     offered = true;
-                    let last_clear = RD_LOW.load(Relaxed);
+                    let last_clear = last_clear(&RD_LOW, &RD_TIMER_LOW);
                     if row.kind == Kind::Filler {
                         let result = if i % 2 == 0 {
                             bus.write(&[]).map(|_| Event::Stop)
@@ -514,22 +528,33 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     p.proc1.launch(&mut core).unwrap();
     let mut sync = Sync::new(0);
     let mut parts = p.i2c2;
+    let mut observer = observer::Observer::new(p.TIMER_ALARM2, p.irq.TIMER_2.into_line());
     for (phase, value) in [(0, IDLE), (1, LOAD)] {
         log!("TARGET_AWAIT phase={}\n", phase).unwrap();
         trigger(value);
         assert_eq!(sys.clocks.sys().raw(), 200_000_000);
         let before = platform::scmi_stats(&sys.pcie).requests;
         log!("TARGET_BEGIN phase={} requests={}\n", phase, before).unwrap();
-        for controller in [true, false] {
-            parts = direction(
-                parts,
-                &sys.clocks,
-                &mut p.wait_timer,
-                &mut sync,
-                phase,
-                controller,
-            );
-        }
+        observer.start();
+        parts = direction(
+            parts,
+            &sys.clocks,
+            &mut p.wait_timer,
+            &mut sync,
+            phase,
+            true,
+        );
+        observer.stop();
+        RX_TIMER_LOW.store(0, Relaxed);
+        RD_TIMER_LOW.store(0, Relaxed);
+        parts = direction(
+            parts,
+            &sys.clocks,
+            &mut p.wait_timer,
+            &mut sync,
+            phase,
+            false,
+        );
         log!(
             "TARGET_DONE phase={} requests={}\n",
             phase,

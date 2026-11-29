@@ -25,6 +25,7 @@ log = { sink = "uart0", baudrate = 115200 }
 [package.metadata.rp1.proc0]
 i2c2 = { sda = 12, scl = 13 }
 wait_timer = "ALARM0"
+timer = ["ALARM2"]
 
 [package.metadata.rp1.proc1]
 i2c3 = { sda = 22, scl = 23 }
