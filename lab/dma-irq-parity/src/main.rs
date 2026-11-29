@@ -181,7 +181,9 @@ macro_rules! campaign {
                     &mut dma.ch6,
                     &mut dma.ch7,
                 ];
-                rig.copies(channels)?;
+                if !cfg!(feature = "signal-probe") {
+                    rig.copies(channels)?;
+                }
                 let (sm0, sm1, sm2, sm3) = tokens;
                 let sm0 = rig.sm(sm0, &tx, &rx, &mut dma.ch0, &mut dma.ch7)?;
                 let sm1 = rig.sm(sm1, &tx, &rx, &mut dma.ch0, &mut dma.ch7)?;
@@ -190,6 +192,12 @@ macro_rules! campaign {
                 let (sm0, sm1) = rig.pair(sm0, sm1, &rx, &mut dma.ch0, &mut dma.ch7)?;
                 Ok::<_, &'static str>((sm0, sm1, sm2, sm3))
             })();
+            #[cfg(feature = "signal-probe")]
+            {
+                let [disabled, active, chen] = observe::signal_readback();
+                log!("D_IRQ_SIGNAL disabled={disabled:08x} active={active:08x} chen={chen:08x}\n")
+                    .unwrap();
+            }
             if let Some([channel, payload, status, chen, fifo, debug, pc, control]) =
                 rig.failed_wait.take()
             {
@@ -323,6 +331,8 @@ fn poll_terminal(
     if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
         return result;
     }
+    #[cfg(feature = "signal-probe")]
+    observe::probe_active_signal(channel);
     let mut observed = 0;
     wait.wait_until(end, || {
         let wakes = observe::wakes(channel);
@@ -761,6 +771,10 @@ impl Rig<'_> {
     ) -> Checked<()> {
         let mut counts = Counts::new();
         let mut lease = dma(self.pool.lease(0, CAPACITY))?;
+        #[cfg(feature = "signal-probe")]
+        if mode == Mode::Async && len == 257 {
+            observe::probe_disabled_signal(channel);
+        }
         for _ in 0..NORMAL {
             dma(lease.set_len(CAPACITY))?;
             lease.as_mut_slice().fill(CANARY);

@@ -7,6 +7,8 @@ use core::{
 use rp1_hal::pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, common};
 use rp1_rt::shared;
 
+#[cfg(feature = "signal-probe")]
+use super::TERMINAL;
 use super::{CTRL, Checked, status, terminal_code, until};
 
 const ISPR1: usize = 0xe000_e204;
@@ -49,6 +51,36 @@ static NOTICES: [AtomicU32; 8] = values();
 static ACKS: [AtomicU32; 8] = values();
 static WAKES: [AtomicU32; 8] = values();
 static PAIRED: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "signal-probe")]
+static SIGNAL_READBACK: [AtomicU32; 3] = values();
+
+#[cfg(feature = "signal-probe")]
+pub(super) fn probe_disabled_signal(n: u8) {
+    use rp1_hal::pac::dw_axi_dmac::ch;
+
+    let signal = channel(n) + ch::INTSIGNAL_ENA;
+    write(signal, TERMINAL);
+    SIGNAL_READBACK[0].store(read(signal), Ordering::Relaxed);
+    write(signal, 0);
+}
+
+#[cfg(feature = "signal-probe")]
+pub(super) fn probe_active_signal(n: u8) {
+    use rp1_hal::pac::dw_axi_dmac::ch;
+
+    let enabled = read(BASE + common::CHEN);
+    if enabled & (1 << n) != 0 {
+        SIGNAL_READBACK[1].store(read(channel(n) + ch::INTSIGNAL_ENA), Ordering::Relaxed);
+        SIGNAL_READBACK[2].store(enabled, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "signal-probe")]
+pub(super) fn signal_readback() -> [u32; 3] {
+    SIGNAL_READBACK
+        .each_ref()
+        .map(|v| v.load(Ordering::Relaxed))
+}
 
 pub(super) fn tick() -> u32 {
     rp1_hal::timer::Timer::new().now_32().ticks()
