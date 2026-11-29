@@ -76,11 +76,11 @@ pin pulled low cuts the pulse short, and a driver may still count it as a step.
 Configure a pad pull or external resistor to the inactive level for STEP and
 similar outputs.
 
-**STATIC.** A TX `wait_polling` timeout takes the cancellation path. After
-disconnecting the pads and halting the SM, cancellation can discard queued
-TX words to make room for a pending DMA write. After stop and DREQ
-retirement, reclaim clears the TX FIFO and shift state and preserves the
-RX FIFO. Call `restart` before starting the SM. Both `start` and
+**STATIC.** Cancelling a DMA TX or handling a transfer failure, including a
+`wait_polling` timeout, disconnects the pads and halts the SM. The stop path
+can discard queued TX words to make room for a pending DMA write. After stop
+and DREQ retirement, reclaim clears the TX FIFO and shift state and preserves
+the RX FIFO. Call `restart` before starting the SM. Both `start` and
 `sync_start` return `Precondition` until the restart.
 `Recovering` leaves the channel, lease and SM quarantined while proof is
 pending. [PIO DMA ownership and deadlines](dma.md#pio-fifos)

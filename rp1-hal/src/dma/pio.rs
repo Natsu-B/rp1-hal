@@ -21,7 +21,8 @@ const DREQ_ENABLE: u32 = 1 << 31;
 const PULL_NOBLOCK: u32 = 0x8080;
 const MOV_OSR_NULL: u32 = 0xa0e3;
 
-/// Progress made by the TX stop path, excluding cleanup after retirement.
+/// Diagnostic counters for TX stop progress, excluding cleanup after retirement.
+/// Both counters saturate at `u16::MAX`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TxDrain {
     /// Times the stop path reopened a masked DMA request.
@@ -315,7 +316,7 @@ impl<'program, 'pio, const N: u8, I> PioTx<'program, 'pio, N, I> {
     }
 
     /// Return the stopped SM and CPU FIFO after reclaiming the DMA transfer.
-    /// A cancelled transfer returns an empty TX FIFO and requires SM restart.
+    /// A cancelled or failed TX returns an empty TX FIFO and requires SM restart.
     ///
     /// **STATIC.** This halts a running SM immediately, even while it is still
     /// producing a waveform. Wait for the waveform to finish if it must run
@@ -382,8 +383,8 @@ impl<const N: u8> Channel<N, PioRequests> {
 
     /// Transfer the lease as 32-bit words to a TX FIFO. DMA completion means all words
     /// reached the FIFO. The caller checks SM execution and waveform completion.
-    /// Cancellation discards queued TX words on reclaim. Restart the recovered SM
-    /// before running it again.
+    /// Reclaiming a cancelled or failed TX discards queued words. Restart the
+    /// recovered SM before running it again.
     pub fn try_start_to_pio<'t, const SM: u8, I>(
         &'t mut self,
         src: &'t mut Lease<'_>,
@@ -729,6 +730,8 @@ impl PioTransfer<'_> {
 
     /// Return the endpoints and the transfer outcome after a proven stop.
     /// An unconfirmed stop returns the handle for a bounded recheck.
+    /// After request retirement, TX reclamation still requires a halted SM and
+    /// an empty TX FIFO.
     pub fn try_reclaim(mut self) -> Result<Result<(), Error>, Self> {
         match self.poll(&mut Mmio) {
             Some(result) if self.return_endpoints(&mut Mmio).is_ok() => Ok(result),

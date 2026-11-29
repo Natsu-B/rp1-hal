@@ -555,7 +555,8 @@ impl<'program, 'pio, const N: u8> StateMachine<'program, 'pio, N, Stopped> {
     }
 
     /// Start or resume the SM, preserving its PC and FIFO contents.
-    /// A cancelled DMA TX requires [Self::restart] first.
+    /// Returns `Precondition` if the system clock is no longer current or a
+    /// cancelled or failed DMA TX requires [Self::restart] first.
     pub fn start(
         mut self,
     ) -> Result<StateMachine<'program, 'pio, N, Running>, FreeError<Self, Error>> {
@@ -602,7 +603,7 @@ mod sealed {
 }
 
 /// Enable two, three or four stopped SMs and restart their dividers in one CTRL write.
-/// A member with a cancelled DMA TX requires a state machine restart first.
+/// A member with a cancelled or failed DMA TX requires a state machine restart first.
 pub trait SyncStart: sealed::Group + Sized {
     type Running;
     fn sync_start(self) -> Result<Self::Running, FreeError<Self, Error>>;
