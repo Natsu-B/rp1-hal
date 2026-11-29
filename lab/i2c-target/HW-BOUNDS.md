@@ -1,7 +1,7 @@
 # I²C target hardware acceptance
 
 Count exactly two cold boots of the same target ELF and boot bundle. Require
-distinct Linux boot IDs, `power-on-reset 1`, successful loader and DT checks,
+distinct Linux boot IDs, `power-on-reset 1`, a valid v3 firmware note, successful DT checks,
 and both RP1 I²C blocks disabled in Linux's live DT. Run both idle and loaded
 after Linux reaches multi-user. The loaded phase runs CPU load and consecutive
 Linux SCMI clock queries. Require positive SCMI request deltas during the
@@ -107,5 +107,5 @@ non-counted diagnostic. Validate the parser on the diagnostic UART before
 freezing the counted campaign. Keep runner and parsers fixed during each run.
 Hold the hardware lock across backup, all boots and restoration. Require the
 saved REALOS bytes to match by SHA-256 before and after, boot bundle
-`9db702c598ec0518`, and require `REALOS_CHECK_RESULT=PASS`. Preserve failed
+`9db702c598ec0518` with its v2 note, and require `REALOS_CHECK_RESULT=PASS`. Preserve failed
 evidence and campaign exit status. There is no retry-to-pass rule.

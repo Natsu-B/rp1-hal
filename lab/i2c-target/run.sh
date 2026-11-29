@@ -51,7 +51,7 @@ boot() {
     jq -e '.rc == 0 and .output == "OK\n"' "$log/force-boot.json" >/dev/null
 }
 identity() {
-    local id=$1
+    local id=$1 note=${2:-3}
     normalize "$u10" 'jumping to Linux at EL2' 180
     normalize "$u10" '^root@[^#\n]+#[ \t]*$' 180
     console 20 'cat /proc/cmdline && printf "BOOT_ID=" && cat /proc/sys/kernel/random/boot_id && findmnt -n -o SOURCE,FSTYPE -T / && uname -r' boot-id
@@ -62,7 +62,7 @@ identity() {
     normalize "$u10" > "$log/uart10.clean"
     test "$(rg -c 'power-on-reset 1' "$log/uart10.clean")" = 1
     rg -q "bundle ok: rp1\.bundle=$id " "$log/uart10.clean"
-    rg -q 'note v2 ok' "$log/uart10.clean"
+    rg -q "note v$note ok" "$log/uart10.clean"
     rg -q 'final-DTB checks passed' "$log/uart10.clean"
     rg -q 'kernel .*sha256 8d9872ada92cae23.*jumping to Linux at EL2' "$log/uart10.clean"
     sed -n 's/^BOOT_ID=//p' "$log/boot-id.txt" >> "$campaign/boot-ids.txt"
@@ -169,7 +169,7 @@ restore() {
     log=$campaign/restore-realos
     start
     boot
-    identity 9db702c598ec0518
+    identity 9db702c598ec0518 2
     multi_user
     console 15 'test "$(findmnt -n -o FSTYPE -T /run)" = tmpfs' run-tmpfs
     console 105 'OUTDIR=/run/i2c-target-realos timeout 100s /usr/local/sbin/rp1-realos-check' realos-check

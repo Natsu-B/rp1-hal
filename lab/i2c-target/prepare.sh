@@ -55,11 +55,11 @@ prepare_package() {
     fi
     "$check" rp1 check "$images/$pkg" --dtb "${BOARD_DTB:-$template/$board}" > "$dest/check.txt"
     "$check" rp1 bundle "$images/$pkg" --kernel "$reference/inputs/realos-vmlinuz" \
-        --initramfs "$reference/inputs/realos-initrd.img" --loader "$reference/inputs/rp1boot.img" \
+        --initramfs "$reference/inputs/realos-initrd.img" --loader "$campaign/rp1boot.img" \
         --cmdline "$cmdline" "${config[@]}" --out "$dest/boot" > "$dest/bundle.txt"
-    cmp "$dest/boot/rp1boot.img" "$reference/inputs/rp1boot.img"
+    cmp "$dest/boot/rp1boot.img" "$campaign/rp1boot.img"
     rm -- "$dest/boot/rp1boot.img"
-    ln -L "$reference/inputs/rp1boot.img" "$dest/boot/rp1boot.img"
+    ln "$campaign/rp1boot.img" "$dest/boot/rp1boot.img"
     for image in rp1-bundle.img rp1.elf; do
         previous=$templates/$pkg/boot/$image
         if cmp -s "$previous" "$dest/boot/$image"; then
@@ -78,6 +78,7 @@ if [[ -n ${REUSE_PACKAGES:-} ]]; then
     cmp "$REUSE_PACKAGES/source.diff" "$campaign/source.diff"
     cp -al "$REUSE_PACKAGES/packages/." "$campaign/packages/"
 else
+    cp "$target/aarch64-unknown-none-softfloat/release/rp1boot.img" "$campaign/"
     for pkg in i2c-target i2c-parity peripherals dual-core; do
         prepare_package "$pkg"
     done
