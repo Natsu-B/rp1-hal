@@ -241,16 +241,31 @@ an empty FIFO and dropped on refill before any DMA acknowledgement. Bit 31
 controls the gate. A high bit 30 does not prove that a request is retained
 in the handshake FSM or that the DMAC can forward an outstanding write.
 
-**HW · 2026-11-29 · shallow channel, DREQ reopen only.** Two cold boots ran
-800 joined-FIFO cancels across all four SMs with 1, 7, 8, 9 and 257 words,
-idle and loaded. They proved retirement within 26 µs and
-reused both the channel and SM exactly. The retained prefixes were
-1, 7, 8, 9 and 16 words respectively. All tail guards held and no late FIFO
-writes were seen.
+**HW · 2026-11-29 · shallow channel.** The counted run passed 800 joined-FIFO
+cancels across all four SMs with 1, 7, 8, 9 and 257 words, idle and loaded
+over two cold boots. Each reopened DREQ once, needed no forced PULLs, proved
+retirement within 31 µs and reused both the channel and SM exactly. The
+retained prefixes were 1, 7, 8, 9 and 16 words respectively. All tail guards
+held, FDEBUG stayed clear and no late FIFO writes were seen.
+
+**HW · UNEXPLAINED.** Across the final attempts, 1,248 shallow cancels
+produced passing rows and one failed the drain-path check. The failing
+loaded trial passed stop proof and the stop-time bound. Its drain counters
+and exact stop time were unavailable, and it exited before the FIFO quiet,
+reuse, guard and FDEBUG checks. A later attempt repeated the same path
+check with counter logging and passed it.
+
+**STATIC.** A DREQ reopen alone is the common observed path. If payload
+stop proves first, no drain reopen is needed. While stop is pending, the
+HAL can reopen DREQ and force a PULL from a full FIFO with the SM halted.
+The PULL discards a queued word as part of cancellation. A future failure
+needs the drain counters and stop/FIFO state, followed by the same quiet,
+reuse, guard and FDEBUG checks once retirement is proven.
 
 **HW · 2026-11-29 · deep channel, injected PULL, output disconnect.**
 All 64 full split-FIFO stops during a high GPIO12 pulse proved retirement
-within 214 µs. The fixture measured stop and edges.
+within 217 µs. The measured decay was at most 13 µs with pull-down and
+4 µs with pull-up, against caps of 15 µs and 6 µs respectively.
 
 **HW · 2026-11-29 · deep channel, full-FIFO stop and reuse.** Two cold
 boots ran 800 split-FIFO and 800 TX-joined cancels on all four SMs, idle
