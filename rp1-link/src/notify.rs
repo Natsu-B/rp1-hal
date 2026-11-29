@@ -404,7 +404,7 @@ fn deliver_startup() {
 
 fn deliver_startup_from(link: *mut u8, window_live: impl Fn() -> bool) {
     // Entry and IRQ can both observe the commit. Serialize link-ticket publication
-    // with local pulses, while leaving PERSTn and SCMI service available.
+    // with local pulses while leaving PERSTn delivery available.
     mmio::section(|| {
         let word = |offset| unsafe { link.add(offset).cast::<u32>().read_volatile() };
         let status = || word(rp1_proto::link::SHM_STATUS);

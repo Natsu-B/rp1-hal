@@ -206,11 +206,12 @@ IRQ59（CLOCKS_DEFAULT）など、それ以外のシステム線も渡さない�
 
 STATIC: `cargo rp1 check` と `cargo rp1 build` は、両コアの外部ベクタの Thumb ビット・アドレス範囲を検査し、
 既定ハンドラ以外の線を note の OWNERSHIP と照合する。宣言で所有しない線や対応表に無い線にハンドラを置くとビルドエラーになる。
-IRQ53/57 はプラットフォーム専用。ハンドラを定義せず線を所有することは許される。
-`#[interrupt(procN)]` は同じコア・線に 1 個。IRQ で受信する link のドアベルは、既定で生成ハンドラが ack して起床を通知する。
-GPIO との共有や独自処理が必要な場合は `custom_doorbell_handler = true` を宣言し、
-そのコアの `IO_BANK0` で最初に `doorbell.ack_and_signal()` を呼び、各 GPIO source を処理する。
-同メソッドは doorbell force が pending の場合にだけ link の wake を記録する。
+IRQ53/57 はプラットフォーム専用。`#[interrupt(procN)]` は同じコア・線に 1 個。
+`gpio_irq` にはそのコアの `fn IO_BANK0()` が必要で、定義がなければリンク時に失敗する。
+GPIO と link を共有すると、生成ディスパッチャがドアベルを ack して起床を通知し、
+pending の GPIO があればアプリハンドラを呼ぶ。`custom_doorbell_handler = true` は
+データ用ドアベルをアプリが処理する場合に指定する。その場合は最初に
+`doorbell.ack_and_signal()` を呼ぶ。force が pending の場合だけ link の wake を記録する。
 
 STATIC: UART0–4、SPI0/1/3、I2C0–3 と proc0 の SPI2/5 は同じコアの `wait_timer` で
 インスタンスの IRQ ハンドラを生成し、初期化後に `blocking(&mut p.wait_timer)` を使う。
@@ -362,7 +363,9 @@ IRQ リンクは `LINK`、`SHM_AREA`、critical `LINK_WAKE`（type `0x0024`、fl
 生成ディスパッチャは起動とデータの force を処理してから、アプリ側の割り込み要因が
 pending のときだけそのハンドラを呼ぶ。`custom_doorbell_handler = true` はデータ用
 `doorbell` の処理をアプリに渡す。ハンドラは `doorbell.ack_and_signal()` を呼ぶ。
-起動 force は生成ディスパッチャが処理し、共用 NVIC 線の優先度は 5 固定。
+起動 force は生成ディスパッチャが処理する。ドアベル専用の生成線は優先度 5。
+アプリハンドラと共用する生成線は 2–5 に設定でき、優先度は起動と link open の前後で
+保持される。[優先度とディスパッチの上限](interrupts.md#優先度)を参照。
 
 | Byte offset | Type | `LINK_WAKE` value (16 B) |
 |---|---|---|

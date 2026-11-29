@@ -74,7 +74,7 @@ pub(crate) fn generate(
             writeln!(
                 output,
                 "/// Wait for the startup doorbell and commit the link result by `end`.\n\
-                 pub fn enable(pcie: &mut Pcie, startup_doorbell: &mut generated::Binding<generated::Bank0Irq, 0, 0, ::rp1_rt::interrupt::FixedDoorbell>, context: &mut ::rp1_hal::timer::WaitContext<'_>, end: ::rp1_hal::timer::Deadline) -> Result<u32, ::rp1_link::StartupEnableError> {{\n\
+                 pub fn enable(pcie: &mut Pcie, startup_doorbell: &mut super::proc0_irq::IO_BANK0, context: &mut ::rp1_hal::timer::WaitContext<'_>, end: ::rp1_hal::timer::Deadline) -> Result<u32, ::rp1_link::StartupEnableError> {{\n\
                      let layout = generated::StartupLayout {{ area: AREA, regions: &REGIONS, digest: &DIGEST }};\n\
                      unsafe {{ generated::enable_v3(pcie, startup_doorbell, context, end, layout, || ::rp1_link::notify::__kick_startup_owner::<{pin}, {}>()) }}\n\
                  }}",
@@ -128,11 +128,7 @@ pub(crate) fn generate(
         };
         writeln!(output, "pub type {alias} = {ty};")?;
     }
-    for (core, config) in [&declaration.proc0, &declaration.proc1]
-        .into_iter()
-        .enumerate()
-    {
-        let core = core as u8;
+    for core in 0..2u8 {
         let owned: Vec<_> = shm
             .endpoints
             .iter()
@@ -144,9 +140,7 @@ pub(crate) fn generate(
                 .regions
                 .iter()
                 .any(|region| region.receives_doorbell(core, declaration.credit_wake()));
-            let startup = declaration.startup_doorbell.is_some() && (core == 0 || config.host_irq);
-            let doorbell = irq.then_some(config.custom_doorbell_handler && !startup);
-            write_core(&mut output, core, &regions, &owned, doorbell, irq_link)?;
+            write_core(&mut output, core, &regions, &owned, irq, irq_link)?;
         }
     }
     Ok(output)
@@ -296,7 +290,7 @@ fn write_core(
     core: u8,
     regions: &[ShmRegion<'_>],
     endpoints: &[(&Endpoint<'_>, &String)],
-    doorbell: Option<bool>,
+    doorbell: bool,
     v3: bool,
 ) -> Result<()> {
     writeln!(
@@ -325,16 +319,7 @@ fn write_core(
          impl Proc{core}LinkInit {{\n\
          pub(super) const fn new() -> Self {{ Self {{ _core: ::core::marker::PhantomData }} }}",
     )?;
-    let irq_arg = doorbell.map(|custom| {
-        let priority = if custom {
-            ""
-        } else {
-            ", ::rp1_rt::interrupt::FixedDoorbell"
-        };
-        format!(
-            "irq: &mut ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::Bank0Irq, 0, {core}{priority}>"
-        )
-    });
+    let irq_arg = doorbell.then(|| format!("irq: &mut super::proc{core}_irq::IO_BANK0"));
     if v3 {
         let (irq_arg, enable) = match &irq_arg {
             Some(arg) => (format!("{arg}, "), "irq.enable();"),

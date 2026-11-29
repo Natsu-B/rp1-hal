@@ -346,7 +346,7 @@ const fn overflow(region: ShmRegion<'_>) -> Overflow {
 }
 
 use rp1_proto::wake::{BootEpoch, Request, Session, SessionError, StartupError, mailbox};
-pub use rp1_rt::interrupt::{Bank0Irq, Binding};
+use rp1_rt::interrupt::{Bank0Irq, Binding, LinePriority};
 
 fn write_link(offset: usize, value: u32) {
     write(LINK_START as usize + offset, value);
@@ -372,9 +372,9 @@ pub struct StartupLayout<'a> {
 /// # Safety
 /// Generated proc0 startup only. The reservation and its caps come from the NOTE.
 /// `notify` must signal the generated vector owner on this boot.
-pub unsafe fn enable_v3(
+pub unsafe fn enable_v3<P: LinePriority>(
     pcie: &mut Pcie,
-    irq: &mut Binding<Bank0Irq, 0, 0, rp1_rt::interrupt::FixedDoorbell>,
+    irq: &mut Binding<Bank0Irq, 0, 0, P>,
     context: &mut WaitContext<'_>,
     end: Deadline,
     layout: StartupLayout<'_>,

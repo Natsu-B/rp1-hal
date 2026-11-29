@@ -66,9 +66,7 @@ fn generated_resources_only_reference_their_link_features() {
     assert!(full.contains(
         "pub type IO_BANK0 = ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::Bank0Irq, 0, 1, ::rp1_rt::interrupt::FixedDoorbell>;"
     ));
-    assert!(full.contains(
-        "pub fn open(self, irq: &mut ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::Bank0Irq, 0, 1, ::rp1_rt::interrupt::FixedDoorbell>)"
-    ));
+    assert!(full.contains("pub fn open(self, irq: &mut super::proc1_irq::IO_BANK0)"));
     assert!(!full.contains("fn doorbell_proc0()"));
     assert!(full.contains(r#"export_name = "__rp1_p1_IO_BANK0""#));
     assert_eq!(
@@ -81,6 +79,9 @@ fn generated_resources_only_reference_their_link_features() {
     let shared = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
     assert!(shared.contains("gpio::__irq_pending::<1>(0x400000)"));
     assert!(shared.contains("__rp1_p1_IO_BANK0_user()"));
+    assert!(shared.contains("Bank0Irq, 0, 1, ::rp1_rt::interrupt::SharedDoorbell>"));
+    let layout = crate::custom_irq_assertions(&d).unwrap();
+    assert!(layout.contains("ASSERT(__rp1_p1_IO_BANK0_user != __rp1_default_irq"));
     d.proc1.custom_doorbell_handler = true;
     let custom = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
     assert!(!custom.contains("fn doorbell_proc1()"));
@@ -146,6 +147,75 @@ fn main() {{
     std::hint::black_box(__rp1_p1_IO_BANK0 as unsafe extern \"C\" fn());
 }}"
     );
+    trybuild::TestCases::new().pass(write_case(dir.path(), "pass", source));
+}
+
+#[test]
+fn generated_bank0_dispatcher_handles_coincident_and_late_gpio() {
+    let mut d = fixture();
+    for (core, pin) in [(&mut d.proc0, 21), (&mut d.proc1, 22)] {
+        core.gpio = vec![pin];
+        core.gpio_irq = vec![pin];
+    }
+    d.link_wake = crate::metadata::LinkWakeProfile::Irq;
+    d.startup_doorbell = Some(26);
+    d.shm[1].overflow = Some("overwrite".into());
+    d.proc0.wait_timer = Some("ALARM1".into());
+    d.validate().unwrap();
+    let generated = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+    for core in 0..2 {
+        assert!(generated.contains(&format!(
+            "Bank0Irq, 0, {core}, ::rp1_rt::interrupt::SharedDoorbell>"
+        )));
+    }
+    assert!(generated.contains("startup_doorbell: &mut super::proc0_irq::IO_BANK0"));
+    assert!(generated.contains("open_until(self, irq: &mut super::proc1_irq::IO_BANK0"));
+
+    let (_, function) = generated.split_once("fn doorbell_proc1() {").unwrap();
+    let (body, _) = function.split_once("\n}\n").unwrap();
+    let body = body
+        .replace("Doorbell1::new() }.ack_and_signal()", "ack_data() }")
+        .replace("::rp1_hal::gpio::__irq_pending", "gpio_pending");
+    let source = format!(
+        r#"
+use std::sync::atomic::{{AtomicBool, AtomicU8, Ordering::Relaxed}};
+static DATA: AtomicBool = AtomicBool::new(true);
+static GPIO: AtomicBool = AtomicBool::new(true);
+static CALLS: AtomicU8 = AtomicU8::new(0);
+
+unsafe fn ack_data() {{ DATA.store(false, Relaxed); }}
+unsafe fn gpio_pending<const CORE: u8>(mask: u32) -> bool {{
+    assert_eq!((CORE, mask), (1, 1 << 22));
+    GPIO.load(Relaxed)
+}}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __rp1_p1_IO_BANK0_user() {{
+    assert!(!DATA.load(Relaxed));
+    assert!(GPIO.swap(false, Relaxed));
+    if CALLS.fetch_add(1, Relaxed) == 0 {{
+        GPIO.store(true, Relaxed);
+    }}
+}}
+
+fn dispatch() {{ {body} }}
+
+fn main() {{
+    dispatch();
+    assert_eq!(CALLS.load(Relaxed), 1);
+    // The simulated level line re-pends on return after an edge in the user hook.
+    assert!(GPIO.load(Relaxed));
+    dispatch();
+    assert_eq!(CALLS.load(Relaxed), 2);
+    assert!(!GPIO.load(Relaxed));
+    DATA.store(true, Relaxed);
+    dispatch();
+    assert!(!DATA.load(Relaxed));
+    assert_eq!(CALLS.load(Relaxed), 2);
+}}
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
     trybuild::TestCases::new().pass(write_case(dir.path(), "pass", source));
 }
 
@@ -233,7 +303,10 @@ fn write_case(dir: &Path, name: &str, source: String) -> std::path::PathBuf {
         &path,
         format!(
             "type Word = [u32; 4];\nmod types {{ pub type Word = super::Word; }}\n\
-             type Doorbell1 = ::rp1_link::notify::Doorbell<27, 1>;\n{source}"
+             type Doorbell1 = ::rp1_link::notify::Doorbell<27, 1>; \
+             #[allow(dead_code, non_camel_case_types)] mod proc1_irq {{ pub type IO_BANK0 = \
+             ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::Bank0Irq, 0, 1, \
+             ::rp1_rt::interrupt::FixedDoorbell>; }}\n{source}"
         ),
     )
     .unwrap();

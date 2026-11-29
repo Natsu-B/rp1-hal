@@ -35,7 +35,8 @@ STATIC。数値が小さいほど先に実行される。各コアの NVIC は�
 | 1 | 両コアの構成可能 fault | 終端の記録と封じ込め |
 | 2–4 | 宣言したコアの制御 IRQ | 例: 周期アラーム、PWM |
 | 4 | 所有コアの wait alarm、生成 UART/SPI/I²C/ADC ハンドラ（SPI2 / SPI5 は proc0）、proc1 の管理 PIO_0/PIO_1 ハンドラ、raw IRQ の既定値 | deadline 通知とデバイス待機の解除 |
-| 5 | 所有コアの生成 IO_BANK0 (0) | Linux からのドアベルを ack し、スレッドを起こす |
+| 5 | ドアベル専用の生成 IO_BANK0 (0) | Linux からのドアベルを ack し、スレッドを起こす |
+| 2–5 | アプリハンドラと生成ドアベルが共有する IO_BANK0 (0) | 共用する GPIO に必要な優先度を設定する |
 | 6 | proc0 PROC_MISC (57) | SCMI クロック要求を処理して Linux に応答 |
 | 2–7 | 所有コアのアプリ独自 IRQ | `Priority::new` で選択。5 はドアベル、proc0 の 6 は SCMI と同じ優先度で、相互に割り込めない |
 
@@ -43,7 +44,11 @@ STATIC。数値が小さいほど先に実行される。各コアの NVIC は�
 は加えて `P >= CEILING` と同一コアを検査する。複数の Slot を参照するハンドラは全ての ceiling
 を満たす。生成デバイス IRQ とその Slot の ceiling は共に 4。
 BASEPRI に論理優先度 4 を設定すると、4–7 が保留される。
-既定ドアベルの優先度は固定。独自 IO_BANK0 ハンドラはアプリが優先度と実行時間を管理する。
+ドアベル専用線だけを 5 に固定する。共用線は全ての GPIO 要因に対して 1 本のため、
+アプリは必要な最も高い優先度を開始前に設定する。アプリハンドラが使う全 Slot の ceiling を
+満たすようにする。例えば優先度 2 の GPIO ハンドラが使う Slot の ceiling は 2。
+生成ドアベルの ack はデバイスの Slot を参照せず、デバイスの優先度と ceiling は引き続き 4。
+起動 ticket の publish と MSI-X パルスは BASEPRI 2 の既存の区間内で直列化する。
 Linux 宛て MSI-X は RP1 NVIC の IRQ を増やさない。
 
 IRQ53 は優先度 0 で PCIe エッジ配送を止め、`SHM_WINDOW_LOST` を発行する。
@@ -76,7 +81,7 @@ STATIC（`rp1-build`、`cargo-rp1`）: 線は宣言で所有したコアにだ�
 | 宣言 | `ProcNIrq` のフィールド |
 |---|---|
 | `gpio_irq = [..]` | `IO_BANK0: Line<0>` と各ピンの `gpioN: PinIrq<N, CORE>` |
-| `doorbell = N` | 既定は `IO_BANK0: Line<0, FixedDoorbell>`（`gpio_irq` と共用で 1 本）。ドアベル自体は `ProcNResources.doorbell: rp1::DoorbellK` |
+| `doorbell = N` | `IO_BANK0` はドアベル専用なら `FixedDoorbell`、アプリハンドラと共用する生成線なら `SharedDoorbell`。ドアベル自体は `ProcNResources.doorbell: rp1::DoorbellK` |
 | `pwm0` / `pwm1` | `PWM0: Line<5>` / `PWM1: Line<41>` |
 | `i2c0`〜`i2c3` | `I2C0: Line<7>`、`I2C1: Line<8>`、`I2C2: Line<9>`、`I2C3: Line<10>` |
 | raw `spi0` / `spi1` / `spi3` | `SPIn: Line<{19+n}>` |
@@ -106,14 +111,24 @@ STATIC: `notify = "irq"` の Linux → RP1 リングがあるコアでは、生�
 生成ディスパッチャはリンクの force を先に処理し、アプリ側に pending がある場合に
 ハンドラを呼ぶ。データ用 force を自分で処理する場合は `custom_doorbell_handler = true`
 を宣言し、ハンドラで `doorbell.ack_and_signal()` を呼ぶ。起動用 force は自動で処理される。
-生成ディスパッチャとの共用時は線の優先度が 5 固定。端点をハンドラ内で処理する場合は
-`try_open` と `raise` で明示的に構成する。
+共用線の初期値は 4。起動前に `set_priority`（2–5）または
+`set_slot_priority`（2–4）を呼べる。`link::enable` と `open_until` は設定済みの
+優先度を保持する。端点をハンドラ内で処理する場合は `try_open` と `raise` で明示的に構成する。
+
+STATIC。通常の共用ディスパッチでは force を最大 2 個検査する（起動用とデータ用）。
+データ force が pending の最長経路は、INTF を計 3 回読取り（起動用検査を含む）、
+CLR 書込み 1 回、DSRAM のイベント数の読取りと書込み各 1 回、DSB 2 回、SEV 1 回、
+GPIO INTS の読取り 1 回の後にアプリハンドラへ渡す。起動時に owner への kick も
+pending なら、追加で起動用の CLR・readback・イベント通知が各 1 回と、起動 ticket の
+検査・発行が最大 1 回、MSI-X パルスが最大 1 回。どちらもポーリングや再試行は行わない。
+この上限は操作数で、MMIO の待ち時間と上位 IRQ の割り込みは実時間に影響する。
+GPIO の検査後に新しい要因が立つと、レベル線が次の割り込みを要求する。
 
 STATIC: IRQ リンクは proc0 の `link::enable` に起動用 `IO_BANK0` と `WaitContext`、
 期限を渡す。旧 wire の `link::enable(&mut pcie, &mut alarm, &mut irq.TIMER_N)` は
 proc0 で旧方式の SHM 要求を待つ。
-現行 Linux の `wait_ready` は IRQ リングのドアベルを鳴らし、既存のドアベル割り込みが proc0 にもイベントを送る。
-ドアベルなしの構成や旧クライアント向けには、10 ms ごとに未使用アラームで WFE から復帰する。
+旧 wire では Linux の `wait_ready` が IRQ リングのドアベルを鳴らし、ドアベル割り込みが proc0 にもイベントを送る。
+同じ旧 wire でドアベルのない構成や旧クライアント向けに、10 ms ごとに未使用アラームで WFE から復帰する。
 NVIC 線は無効のまま、起動中だけ SEVONPEND を使い、アラームと pending を解除して返す。
 `try_enable` は独自の起動処理向けの非ブロッキング API。
 

@@ -318,7 +318,7 @@ fn custom_irq_assertions(d: &metadata::Declaration) -> Result<String> {
             "PROVIDE(__rp1_p{core}_IO_BANK0_user = __rp1_default_irq);\n\
              PROVIDE(__rp1_p{core}_IO_BANK0 = __rp1_p{core}_IO_BANK0_user);\n"
         ));
-        if c.custom_doorbell_handler {
+        if c.custom_doorbell_handler || !c.gpio_irq.is_empty() {
             checks.push_str(&format!(
                 "ASSERT(__rp1_p{core}_IO_BANK0_user != __rp1_default_irq, \"proc{core} needs a custom IO_BANK0 handler\");\n"
             ));
@@ -597,10 +597,10 @@ fn resources(
                 name, irq, owner, ..
             } = line;
             let source = owner.source_type();
-            let priority = if doorbell && *irq == 0 {
-                ", ::rp1_rt::interrupt::FixedDoorbell"
-            } else {
-                ""
+            let priority = match (doorbell && *irq == 0, user_bank0) {
+                (true, true) => ", ::rp1_rt::interrupt::SharedDoorbell",
+                (true, false) => ", ::rp1_rt::interrupt::FixedDoorbell",
+                (false, _) => "",
             };
             writeln!(
                 s,

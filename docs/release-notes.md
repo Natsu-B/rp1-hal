@@ -104,8 +104,9 @@ Keep existing SHM declarations. Upgrade the firmware, loader, DT and Linux clien
 together. See the dual-core example for the deadline-based startup and endpoint
 calls. A generated `IO_BANK0` dispatcher services the link and then calls the
 application handler for pending `gpio_irq` sources. A custom doorbell handler owns
-the data force and calls `ack_and_signal()`. The dispatcher owns the startup force
-and fixes the priority of a shared line at 5.
+the data force and calls `ack_and_signal()`. The dispatcher owns the startup force.
+Set the shared line to the GPIO handler's priority in 2–5 before starting the
+link. The linker requires `IO_BANK0` when the manifest declares `gpio_irq`.
 
 NOTE v3 uses ELF type `0x52503103` and DT `rp1,abi = <3>`. For IRQ links, the
 `LINK_WAKE` mailbox reserves link SRAM `0xc0..0xff` and the DDR header is v2.
@@ -371,9 +372,10 @@ STATIC (2026-11-28). See [Interrupt priorities](interrupts.md#優先度).
   these delays and time in `interrupt::free` toward the
   [SCMI workload budget](interrupts.md#優先度).
 - `Line<IRQ, P>` and `Binding<S, IRQ, CORE, P>` have a trailing priority policy type.
-  Ordinary line and binding types can omit it. The generated doorbell uses
-  `FixedDoorbell` at priority 5 and has no `set_priority`. Enable it or pass
-  it to the generated `link.open`; a custom doorbell handler can set its priority.
+  Ordinary line and binding types can omit it. A generated doorbell-only line uses
+  `FixedDoorbell` at priority 5. An application sharing a generated line uses
+  `SharedDoorbell` and can set priority 2–5 before enabling it or passing it to
+  the generated link startup or open method.
 - Let the compiler infer the parameters of `WaitTimer::wait_irq_until`,
   `WaitContext::check_irq` and `ThreadGuard::check_irq`. With explicit parameters,
   insert `P` after `CORE` and before the return type parameter, when present.
