@@ -58,14 +58,32 @@ SDA_SETUP readbacks with general call disabled and enabled.
 At 400 kHz in both directions and load phases, queue two addressed transfers
 in the same controller FIFO before it emits the first STOP. The controller
 schedules the bus-free interval in hardware. Require 100 pairs each of
-write→write, write→read and read→write per direction and phase on each boot,
-with general call disabled and enabled.
+write→write, write→read, read→write and read→read per direction and phase on
+each boot, with general call disabled and enabled.
 Wait for the second transaction's FIFO byte or read request before servicing
 the boundary. Require target activity and a raw STOP at that point, correct
 data in both transfers, and `Stop, Start` between them. Finish with a second
-`Stop` and no extra event. Run one matching repeated-START probe per row,
-requiring raw RESTART_DET and a single `Restart` boundary.
-The trace encodes Start, Write, Read, Restart and Stop as digits 1 through 5.
+`Stop` and no extra event. Retain the write→write, write→read and read→write
+repeated-START probes, one per matching row, requiring raw RESTART_DET and a
+single `Restart` boundary.
+
+Also run 100 trials of each additional row per direction and phase on each
+boot:
+
+- Two completed one-byte writes, with general call disabled and enabled.
+  Wait for the controller to finish both transfers before servicing the
+  target. Require both FIFO bytes, an inactive target and a latched STOP.
+  Each payload must have its own Start, Write and Stop events.
+- Two queued writes with general call disabled and enabled. After sampling
+  the first STOP, clear it in the lab before servicing the target to reproduce
+  the lost-latch state. Require no STOP_DET or RESTART_DET in the next raw
+  sample, and the same payloads and event sequence as write→write.
+- A general call followed by a STOP and an addressed write, with general
+  call enabled. Require GEN_CALL and STOP_DET alongside the queued payloads,
+  a GeneralCall event for the first write, and Stop, Start before the second.
+
+The trace encodes Start, Write, Read, Restart, Stop and GeneralCall as digits
+1 through 6.
 Apply the same 15,000 µs deadline and <1,000 µs read service bound.
 
 Require CON = 0x2a4 with general call disabled and 0x224 with it enabled.

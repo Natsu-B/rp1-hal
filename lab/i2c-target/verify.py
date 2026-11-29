@@ -13,13 +13,17 @@ KEYS = (
 ).split()
 ROW = re.compile(r"TARGET_ROW " + " ".join(key + r"=(\d+)" for key in KEYS))
 BOUNDARY = re.compile(
-    r"TARGET_BOUNDARY phase=([01]) ctrl=([23]) gc=([01]) pair=(WriteWrite|WriteRead|ReadWrite) "
+    r"TARGET_BOUNDARY phase=([01]) ctrl=([23]) gc=([01]) pair=([A-Za-z]+) "
     r"restart=([01]) n=(\d+) raw_n=(\d+) raw=(\d+) stops=(\d+) sequence=(\d+) service_us=(\d+)"
 )
 SEQUENCES = {
     "WriteWrite": (1251225, 124225),
     "WriteRead": (125135, 12435),
     "ReadWrite": (1351225, 134225),
+    "ReadRead": (135135,),
+    "Completed": (125125,),
+    "MissingStop": (1251225,),
+    "GeneralCall": (6251225,),
 }
 
 
@@ -29,7 +33,13 @@ def require(condition, message):
 
 
 def verify_boundaries(log):
-    remaining = set(itertools.product("01", "23", "01", SEQUENCES, "01"))
+    remaining = {
+        (phase, ctrl, gc, pair, str(restart))
+        for phase, ctrl, gc in itertools.product("01", "23", "01")
+        for pair, sequences in SEQUENCES.items()
+        for restart in range(len(sequences))
+        if gc == "1" or pair != "GeneralCall"
+    }
     for line in log.splitlines():
         require(not line.startswith("TARGET_BOUNDARY_FAILURE"), line)
         if not line.startswith("TARGET_BOUNDARY "):
@@ -43,10 +53,14 @@ def verify_boundaries(log):
         n, raw_n, raw, stops, sequence, service = map(int, values)
         repeated = restart == "1"
         require(n == raw_n == (1 if repeated else 100), line)
-        require((raw & 0x1200) == (0x1000 if repeated else 0x200), line)
+        boundary = 0 if pair == "MissingStop" else (0x1000 if repeated else 0x200)
+        require(raw & 0x1200 == boundary, line)
+        if pair == "GeneralCall":
+            require(raw & 0x800, line)
         require(stops == (1 if repeated else 2 * n), line)
         require(sequence == SEQUENCES[pair][repeated], line)
-        require(service == 0 if pair == "WriteWrite" else 0 < service < 1_000, line)
+        reading = pair in {"WriteRead", "ReadWrite", "ReadRead"}
+        require(0 < service < 1_000 if reading else service == 0, line)
         print(line)
     require(not remaining, f"missing boundary rows {sorted(remaining)}")
 

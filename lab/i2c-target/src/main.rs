@@ -652,7 +652,7 @@ where
                 .unwrap();
             bus.polling().set_speed(Speed::Fast).unwrap();
             bench_fast_timing(N);
-            boundaries::controller(N, sync);
+            boundaries::controller(N, sync, general_call);
             controller_rows(&mut bus, N, sync, phase, general_call);
             bus.try_free().map_err(|e| *e.error()).unwrap()
         } else {

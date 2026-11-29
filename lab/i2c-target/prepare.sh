@@ -11,7 +11,7 @@ broker=$(realpath "${CAPTURE_TOOLS:?set CAPTURE_TOOLS to the known-good UART bro
 wiring=$(realpath "${BENCH_WIRING:?set BENCH_WIRING to the fixture wiring record}")
 repo=$(git rev-parse --show-toplevel)
 procedure=$repo/lab/i2c-target
-campaign=$root/logs/$(date +%Y%m%d-%H%M%S)-i2c-target-fix2-hw
+campaign=$root/logs/$(date +%Y%m%d-%H%M%S)-i2c-target-fix3-hw
 board=bcm2712-rpi-cm5l-cm5io.dtb
 check=$target/debug/cargo-rp1
 images=$target/thumbv7m-none-eabi/release
@@ -36,7 +36,9 @@ git -C "$repo" rev-parse HEAD > "$campaign/source.txt"
 git -C "$repo" diff --binary HEAD > "$campaign/source.diff"
 rustc -Vv > "$campaign/rustc.txt"
 
-for pkg in i2c-target i2c-parity peripherals dual-core; do
+prepare_package() {
+    local pkg=$1 template dest cmdline previous image directive
+    local -a config
     disk
     case "$pkg" in
         i2c-target|i2c-parity|peripherals) template=$templates/peripherals/boot;;
@@ -68,11 +70,23 @@ for pkg in i2c-target i2c-parity peripherals dual-core; do
     (cd "$dest/boot" && tail -n +2 manifest.txt | sha256sum --strict -c) > "$dest/verified.txt"
     (cd "$dest/boot" && sha256sum *) > "$dest/SHA256SUMS"
     awk 'NR == 1 { print substr($2, 1, 16) }' "$dest/boot/manifest.txt" > "$dest/BUNDLE-ID"
-done
+}
+
+if [[ -n ${REUSE_PACKAGES:-} ]]; then
+    [[ "$mode" == acceptance && $(cat "$REUSE_PACKAGES/MODE") == diagnostic ]]
+    cmp "$REUSE_PACKAGES/source.txt" "$campaign/source.txt"
+    cmp "$REUSE_PACKAGES/source.diff" "$campaign/source.diff"
+    cp -al "$REUSE_PACKAGES/packages/." "$campaign/packages/"
+else
+    for pkg in i2c-target i2c-parity peripherals dual-core; do
+        prepare_package "$pkg"
+    done
+fi
 
 cd "$campaign"
 sha256sum HW-BOUNDS.md > HW-BOUNDS.sha256
 find . -type f ! -name HW-BOUNDS.sha256 ! -name INPUTS.sha256 -print0 |
     LC_ALL=C sort -z | xargs -0 sha256sum > INPUTS.sha256
 cp HW-BOUNDS.md notes.txt
+printf '\nFirmware source commit %s.\n' "$(cat source.txt)" >> notes.txt
 printf '\nFrozen at %s. All package images and tools are in INPUTS.sha256.\n' "$(date -Iseconds)" >> notes.txt

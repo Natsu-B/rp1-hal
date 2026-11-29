@@ -1,7 +1,7 @@
-//! Queue both transfers before the first STOP, then service the target late.
+//! Service target boundaries after the next transaction becomes visible.
 
 use super::*;
-use rp1_hal::pac::dw_i2c::intr::{RESTART_DET, STOP_DET, TX_ABRT};
+use rp1_hal::pac::dw_i2c::intr::{GEN_CALL, RESTART_DET, STOP_DET, TX_ABRT};
 
 const TAR: usize = 0x04;
 const DATA: usize = 0x10;
@@ -21,22 +21,59 @@ const TARGET_ACTIVE: u32 = 1 << 6;
 const TX_EMPTY: u32 = 1 << 2;
 const TRIALS: u32 = 100;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Pair {
     WriteWrite,
     WriteRead,
     ReadWrite,
+    ReadRead,
+    Completed,
+    MissingStop,
+    GeneralCall,
 }
 
 impl Pair {
-    const ALL: [Self; 3] = [Self::WriteWrite, Self::WriteRead, Self::ReadWrite];
+    fn name(self) -> &'static str {
+        [
+            "WriteWrite",
+            "WriteRead",
+            "ReadWrite",
+            "ReadRead",
+            "Completed",
+            "MissingStop",
+            "GeneralCall",
+        ][self as usize]
+    }
+
+    fn rows(general_call: bool) -> impl Iterator<Item = (Self, bool, u32)> {
+        use Pair::*;
+        const ROWS: [(Pair, bool, u32); 10] = [
+            (WriteWrite, false, TRIALS),
+            (WriteWrite, true, 1),
+            (WriteRead, false, TRIALS),
+            (WriteRead, true, 1),
+            (ReadWrite, false, TRIALS),
+            (ReadWrite, true, 1),
+            (ReadRead, false, TRIALS),
+            (Completed, false, TRIALS),
+            (MissingStop, false, TRIALS),
+            (GeneralCall, false, TRIALS),
+        ];
+        ROWS.iter()
+            .copied()
+            .filter(move |&(pair, ..)| general_call || pair != GeneralCall)
+    }
 
     fn first_read(self) -> bool {
-        matches!(self, Self::ReadWrite)
+        matches!(self, Self::ReadWrite | Self::ReadRead)
     }
 
     fn second_read(self) -> bool {
-        matches!(self, Self::WriteRead)
+        matches!(self, Self::WriteRead | Self::ReadRead)
+    }
+
+    fn hold_second_write(self) -> bool {
+        !self.second_read() && self != Self::Completed
     }
 }
 
@@ -53,7 +90,7 @@ fn controller_wait(dw: Dw, peer: u8, start: u32, wait: ControllerWait) {
         let raw = dw.read(RAW);
         assert!(raw & TX_ABRT == 0, "ABRT={:#x}", dw.read(ABORT_SOURCE));
         let ready = match wait {
-            ControllerWait::Received => dw.read(RXFLR) == 1,
+            ControllerWait::Received => dw.read(RXFLR) != 0,
             ControllerWait::Stopped => {
                 raw & STOP_DET != 0 && dw.read(STATUS) & (TX_EMPTY | MASTER_ACTIVE) == TX_EMPTY
             }
@@ -67,46 +104,58 @@ fn controller_wait(dw: Dw, peer: u8, start: u32, wait: ControllerWait) {
 }
 
 #[inline(never)]
-pub(super) fn controller(instance: u8, sync: &mut Sync) {
+pub(super) fn controller(instance: u8, sync: &mut Sync, general_call: bool) {
     let peer = 5 - instance;
     let dw = Dw::new(instance);
-    dw.write(TAR, 0x2d);
     sync.meet();
-    for pair in Pair::ALL {
-        for restart in [false, true] {
-            let count = if restart { 1 } else { TRIALS };
-            for trial in 0..count {
-                sync.wait_ready(peer);
-                let start = now();
-                dw.read(CLEAR);
-                dw.write(ENABLE, 1);
-                let first = if pair.first_read() { READ } else { trial };
-                let second = if pair.second_read() {
-                    READ | STOP
-                } else {
-                    trial ^ 0x5a
-                };
-                dw.write(DATA, first | if restart { 0 } else { STOP });
-                dw.write(DATA, second | if restart { RESTART } else { 0 });
-                // Prove the second command reached the FIFO before the first STOP.
-                assert!(dw.read(RAW) & STOP_DET == 0);
-
-                if pair.first_read() || pair.second_read() {
-                    controller_wait(dw, peer, start, ControllerWait::Received);
-                    assert!(dw.read(DATA) & 0xff == trial ^ 0xa5);
-                }
-                if !pair.second_read() {
-                    // Hold the second write open until the target sees its first byte.
-                    sync.meet();
-                    dw.read(CLR_STOP);
-                    dw.write(DATA, STOP | (trial ^ 0xff));
-                }
+    for (pair, restart, count) in Pair::rows(general_call) {
+        for trial in 0..count {
+            sync.wait_ready(peer);
+            let start = now();
+            dw.read(CLEAR);
+            dw.write(TAR, if pair == Pair::GeneralCall { 0 } else { 0x2d });
+            dw.write(ENABLE, 1);
+            let first = if pair.first_read() { READ } else { trial };
+            let second = if pair.second_read() {
+                READ | STOP
+            } else {
+                (trial ^ 0x5a) | if pair == Pair::Completed { STOP } else { 0 }
+            };
+            dw.write(DATA, first | if restart { 0 } else { STOP });
+            if pair == Pair::GeneralCall {
+                // Retarget only after the general call has stopped on the wire.
                 controller_wait(dw, peer, start, ControllerWait::Stopped);
                 dw.write(ENABLE, 0);
                 controller_wait(dw, peer, start, ControllerWait::Disabled);
-                assert!(now().wrapping_sub(start) < TRANSFER_US);
+                dw.read(CLEAR);
+                dw.write(TAR, 0x2d);
+                dw.write(ENABLE, 1);
+            }
+            dw.write(DATA, second | if restart { RESTART } else { 0 });
+            assert!(dw.read(RAW) & STOP_DET == 0);
+
+            let mut expected = trial ^ 0xa5;
+            for read in [pair.first_read(), pair.second_read()] {
+                if read {
+                    controller_wait(dw, peer, start, ControllerWait::Received);
+                    assert!(dw.read(DATA) & 0xff == expected);
+                    expected ^= 0xff;
+                }
+            }
+            if pair.hold_second_write() {
+                // Hold the second write open until the target sees its first byte.
+                sync.meet();
+                dw.read(CLR_STOP);
+                dw.write(DATA, STOP | (trial ^ 0xff));
+            }
+            controller_wait(dw, peer, start, ControllerWait::Stopped);
+            dw.write(ENABLE, 0);
+            controller_wait(dw, peer, start, ControllerWait::Disabled);
+            assert!(now().wrapping_sub(start) < TRANSFER_US);
+            if pair == Pair::Completed {
                 sync.meet();
             }
+            sync.meet();
         }
     }
 }
@@ -130,7 +179,7 @@ fn expect(bus: &mut dyn TargetBus, end: Deadline, expected: Event, sequence: &mu
             Event::TransferRead => 3,
             Event::Restart => 4,
             Event::Stop => 5,
-            Event::GeneralCall => unreachable!(),
+            Event::GeneralCall => 6,
         };
 }
 
@@ -140,22 +189,32 @@ fn reply(bus: &mut dyn TargetBus, first: u8) -> u32 {
     now().wrapping_sub(last_clear).saturating_add(1)
 }
 
+#[inline(never)]
+fn receive(bus: &mut dyn TargetBus, expected: u8) {
+    let mut bytes = [0; 2];
+    assert!(bus.read(&mut bytes) == Ok(1) && bytes[0] == expected);
+}
+
 fn observe_boundary(dw: Dw, pair: Pair, restart: bool, end: Deadline) -> u32 {
     loop {
         let fifo = dw.read(RXFLR);
         let raw = dw.read(RAW);
         let pending = if pair.second_read() {
-            fifo == 1 && raw & RD_REQ != 0
+            fifo == u32::from(!pair.first_read()) && raw & RD_REQ != 0
         } else {
             fifo == if pair.first_read() { 1 } else { 2 }
         };
         if pending || Timer::new().now() >= end.instant() {
             let boundary = if restart { RESTART_DET } else { STOP_DET };
             let active = dw.read(STATUS) & TARGET_ACTIVE != 0;
-            if !pending || raw & (STOP_DET | RESTART_DET) != boundary || !active {
+            if !pending
+                || raw & (STOP_DET | RESTART_DET) != boundary
+                || active == (pair == Pair::Completed)
+                || (pair == Pair::GeneralCall && raw & GEN_CALL == 0)
+            {
                 log!(
-                    "TARGET_BOUNDARY_FAILURE pair={:?} restart={} raw={} active={} fifo={}\n",
-                    pair,
+                    "TARGET_BOUNDARY_FAILURE pair={} restart={} raw={} active={} fifo={}\n",
+                    pair.name(),
                     u8::from(restart),
                     raw,
                     u8::from(active),
@@ -163,6 +222,13 @@ fn observe_boundary(dw: Dw, pair: Pair, restart: bool, end: Deadline) -> u32 {
                 )
                 .unwrap();
                 panic!("target raw boundary");
+            }
+            if pair == Pair::MissingStop {
+                // Drop the first STOP to reproduce the latch state after the clear race.
+                dw.read(CLR_STOP);
+                let raw = dw.read(RAW);
+                assert!(raw & (STOP_DET | RESTART_DET) == 0);
+                return raw;
             }
             return raw;
         }
@@ -180,66 +246,76 @@ pub(super) fn target(
     let dw = Dw::new(instance);
     // Proc1 reaches the fixture before Linux triggers the phase on proc0.
     sync.meet();
-    for pair in Pair::ALL {
-        for restart in [false, true] {
-            let count = if restart { 1 } else { TRIALS };
-            let mut samples = 0;
-            let mut sampled_raw = 0;
-            let mut service_max = 0;
-            let mut stops = 0;
-            let mut sequence = 0;
-            for trial in 0..count {
-                sync.ready();
-                let end = Deadline::after(TRANSFER_US.micros()).unwrap();
-                let first = trial as u8;
-                sequence = 0;
-                let mut event =
-                    |bus: &mut dyn TargetBus, expected| expect(bus, end, expected, &mut sequence);
-                if pair.first_read() {
-                    event(bus, Event::Start);
-                    event(bus, Event::TransferRead);
-                    service_max = service_max.max(reply(bus, first));
-                }
+    for (pair, restart, count) in Pair::rows(general_call) {
+        let mut samples = 0;
+        let mut sampled_raw = 0;
+        let mut service_max = 0;
+        let mut stops = 0;
+        let mut sequence = 0;
+        for trial in 0..count {
+            sync.ready();
+            let end = Deadline::after(TRANSFER_US.micros()).unwrap();
+            let first = trial as u8;
+            sequence = 0;
+            let mut event =
+                |bus: &mut dyn TargetBus, expected| expect(bus, end, expected, &mut sequence);
+            if pair.first_read() {
+                event(bus, Event::Start);
+                event(bus, Event::TransferRead);
+                service_max = service_max.max(reply(bus, first));
+            }
 
-                // Leave both writes (or the write and RD_REQ) pending before servicing Idle.
-                sampled_raw |= observe_boundary(dw, pair, restart, end);
-                samples += 1;
-                if !pair.first_read() {
-                    event(bus, Event::Start);
-                    event(bus, Event::TransferWrite);
-                    let mut bytes = [0; 2];
-                    assert!(bus.read(&mut bytes) == Ok(1) && bytes[0] == first);
-                }
-                if restart {
-                    event(bus, Event::Restart);
-                } else {
-                    event(bus, Event::Stop);
-                    stops += 1;
-                    event(bus, Event::Start);
-                }
-                if pair.second_read() {
-                    event(bus, Event::TransferRead);
-                    service_max = service_max.max(reply(bus, first));
-                } else {
-                    for (index, expected) in [first ^ 0x5a, first ^ 0xff].into_iter().enumerate() {
-                        event(bus, Event::TransferWrite);
-                        let mut byte = [0];
-                        assert!(bus.read(&mut byte) == Ok(1) && byte == [expected]);
-                        if index == 0 {
-                            sync.meet();
-                        }
-                    }
-                }
-                event(bus, Event::Stop);
-                stops += 1;
-                assert!(bus.try_event() == Ok(None));
+            // Leave both writes (or the write and RD_REQ) pending before servicing Idle.
+            if pair == Pair::Completed {
                 sync.meet();
             }
-            log!(
-                "TARGET_BOUNDARY phase={} ctrl={} gc={} pair={:?} restart={} n={} raw_n={} raw={} stops={} sequence={} service_us={}\n",
-                phase, 5 - instance, u8::from(general_call), pair, u8::from(restart), count, samples,
+            sampled_raw |= observe_boundary(dw, pair, restart, end);
+            samples += 1;
+            if !pair.first_read() {
+                event(
+                    bus,
+                    if pair == Pair::GeneralCall {
+                        Event::GeneralCall
+                    } else {
+                        Event::Start
+                    },
+                );
+                event(bus, Event::TransferWrite);
+                receive(bus, first);
+            }
+            if restart {
+                event(bus, Event::Restart);
+            } else {
+                event(bus, Event::Stop);
+                stops += 1;
+                event(bus, Event::Start);
+            }
+            if pair.second_read() {
+                event(bus, Event::TransferRead);
+                let payload = if pair.first_read() {
+                    first ^ 0xff
+                } else {
+                    first
+                };
+                service_max = service_max.max(reply(bus, payload));
+            } else {
+                event(bus, Event::TransferWrite);
+                receive(bus, first ^ 0x5a);
+                if pair.hold_second_write() {
+                    sync.meet();
+                    event(bus, Event::TransferWrite);
+                    receive(bus, first ^ 0xff);
+                }
+            }
+            event(bus, Event::Stop);
+            stops += 1;
+            assert!(bus.try_event() == Ok(None));
+            sync.meet();
+        }
+        log!(
+            "TARGET_BOUNDARY phase={} ctrl={} gc={} pair={} restart={} n={} raw_n={} raw={} stops={} sequence={} service_us={}\n",
+            phase, 5 - instance, u8::from(general_call), pair.name(), u8::from(restart), count, samples,
                 sampled_raw, stops, sequence, service_max
             ).unwrap();
-        }
     }
 }
