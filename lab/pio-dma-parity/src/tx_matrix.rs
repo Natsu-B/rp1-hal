@@ -267,18 +267,32 @@ impl Sample {
         let drain = transfer.tx_drain();
         let reopens = drain.reopens;
         let pulls = drain.pulls;
-        if let Err(error) = result {
-            log!("PIO_TX_CANCEL_FAIL run={run} sm={sm} words={n} trial={trial} error={error:?} pulls={pulls} terminal={terminal}\n").unwrap();
-            return Err("TX abort unproven");
-        }
-        check(
-            terminal & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0,
-            "TX abort terminal",
-        )?;
-        check(elapsed(start, stop) + 1 <= WINDOW, "TX abort stop bound")?;
-        if (full && pulls == 0) || (!full && (pulls != 0 || reopens == 0)) {
-            log!("PIO_TX_PATH_FAIL run={run} sm={sm} words={n} trial={trial} capacity={capacity} entry={entry} sar={sar} source={source} terminal={terminal} pulls={pulls} reopens={reopens}\n").unwrap();
-            return Err("TX drain path");
+        let failure = if result.is_err() {
+            Some("TX abort unproven")
+        } else {
+            check(
+                terminal & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0,
+                "TX abort terminal",
+            )?;
+            check(elapsed(start, stop) + 1 <= WINDOW, "TX abort stop bound")?;
+            let unexpected = if full {
+                pulls == 0
+            } else {
+                pulls != 0 || reopens == 0
+            };
+            unexpected.then_some("TX drain path")
+        };
+        if let Some(failure) = failure {
+            let level = tx_level(sm);
+            let _ = match result {
+                Err(error) => log!("PIO_TX_CANCEL_FAIL error={error:?}"),
+                Ok(()) => log!("PIO_TX_PATH_FAIL"),
+            };
+            // Both failures share the formatter to fit the SRAM budget.
+            let _ = log!(
+                " run={run} sm={sm} channel={channel} capacity={capacity} words={n} trial={trial} start={start} stop={stop} reopens={reopens} pulls={pulls} entry={entry} level={level} terminal={terminal} sar={sar} source={source}\n"
+            );
+            return Err(failure);
         }
         check(
             read(address) & DREQ_EN == 0 && read(BASE + common::CHEN) & (1 << channel) == 0,
