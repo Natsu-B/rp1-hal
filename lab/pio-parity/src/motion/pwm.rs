@@ -63,6 +63,9 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks, stack: stack_watermark::Wate
                 result = Err("pwm_input_drive");
                 break;
             }
+            let case = i as u32 + 5;
+            // UART output can fill the FIFO once the sampler is running.
+            log!("PIO_E_CASE run={run} case={case}\n");
             let mut ch = channel.take().unwrap();
             let actual = ch.configure(Config::from_frequency(hz.Hz())).unwrap();
             ch.try_set_duty_ticks(DutyTicks::new(
@@ -83,8 +86,6 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks, stack: stack_watermark::Wate
                 wait.delay(Duration::micros(1_000)).unwrap();
             }
             let sampler = sampler.start().unwrap();
-            let case = i as u32 + 5;
-            log!("PIO_E_CASE run={run} case={case}\n");
             let (rx_fifo, row) = if duty == 0 || duty == 100 {
                 timeout(rx_fifo, wait, &sampler, run, case, duty)
             } else {
