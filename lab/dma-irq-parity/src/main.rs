@@ -518,6 +518,7 @@ fn scope(pcie: Option<&Pcie>, f: &mut dyn FnMut() -> Checked<()>) -> Checked<()>
 
 #[derive(Default)]
 struct Counts {
+    start: u32,
     executed: u32,
     pending: u32,
     opposite: u32,
@@ -533,6 +534,13 @@ struct Counts {
 }
 
 impl Counts {
+    fn new() -> Self {
+        Self {
+            start: tick(),
+            ..Self::default()
+        }
+    }
+
     #[inline(never)]
     fn record(&mut self, capture: observe::Capture, mask: u8, asynchronous: bool, pio: bool) {
         self.executed += 1;
@@ -582,6 +590,8 @@ impl Rig<'_> {
         let mode = if mode == Mode::Async { "async" } else { "wfe" };
         self.sequence += 1;
         let [lo, hi, isr] = c.worst;
+        let elapsed = tick().wrapping_sub(c.start).saturating_add(1);
+        check(elapsed <= 30_000_000, "case elapsed")?;
         let fields = [
             u32::from(OWNER),
             self.run,
@@ -603,6 +613,7 @@ impl Rig<'_> {
             isr,
             c.min_timeout,
             c.max_timeout,
+            elapsed,
         ];
         let hash = label
             .bytes()
@@ -613,7 +624,7 @@ impl Rig<'_> {
                 (hash ^ value).wrapping_mul(16_777_619)
             });
         log!(
-            "D_IRQ_ROW core={OWNER} run={} seq={} kind={label} ch={channel} sm={sm} words={words} mode={mode} n={} pending={} opposite={} notify={} wake={} ack={} paired={} bad={} max={} lo={lo} hi={hi} isr={isr} tmin={} tmax={} hash={hash}\n",
+            "D_IRQ_ROW core={OWNER} run={} seq={} kind={label} ch={channel} sm={sm} words={words} mode={mode} n={} pending={} opposite={} notify={} wake={} ack={} paired={} bad={} max={} lo={lo} hi={hi} isr={isr} tmin={} tmax={} elapsed={elapsed} hash={hash}\n",
             self.run, self.sequence, c.executed, c.pending, c.opposite, c.notifications, c.wakes,
             c.internal_ack, c.paired, c.bad, c.max_us, c.min_timeout, c.max_timeout
         ).unwrap();
@@ -625,7 +636,7 @@ impl Rig<'_> {
         for (n, channel) in channels.into_iter().enumerate() {
             for mode in [Mode::Blocking, Mode::Async] {
                 for len in [1, 257] {
-                    let mut counts = Counts::default();
+                    let mut counts = Counts::new();
                     let [mut src, mut dst] = dma(self.pool.leases(CAPACITY))?;
                     for i in 0..NORMAL {
                         let byte = (i % 251) as u8;
@@ -748,7 +759,7 @@ impl Rig<'_> {
         mode: Mode,
         bench: &mut dyn PioTrial,
     ) -> Checked<()> {
-        let mut counts = Counts::default();
+        let mut counts = Counts::new();
         let mut lease = dma(self.pool.lease(0, CAPACITY))?;
         for _ in 0..NORMAL {
             dma(lease.set_len(CAPACITY))?;
@@ -825,7 +836,7 @@ impl Rig<'_> {
             .build(sm1)
             .map_err(|_| "pair SM1")?;
         let (mut rx0, mut rx1) = (rx0.into_dma(), rx1.into_dma());
-        let mut counts = Counts::default();
+        let mut counts = Counts::new();
         let [mut dst0, mut dst1] = dma(self.pool.leases(4))?;
         for _ in 0..NORMAL {
             scope(self.pcie, &mut || {
@@ -896,7 +907,7 @@ impl Rig<'_> {
         for mode in [Mode::Blocking, Mode::Async] {
             let mut counts = Counts {
                 min_timeout: u32::MAX,
-                ..Counts::default()
+                ..Counts::new()
             };
             let mut dst = dma(self.pool.lease(0, 4))?;
             for _ in 0..RECOVERY {
@@ -943,8 +954,8 @@ impl Rig<'_> {
             self.row("timeout", 0, 0, 1, mode, counts)?;
         }
 
-        let mut cancels = Counts::default();
-        let mut faults = Counts::default();
+        let mut cancels = Counts::new();
+        let mut faults = Counts::new();
         let mut dst = dma(self.pool.lease(0, 4))?;
         let fault_dst = dma(BusAddr::from_proc((&raw mut FAULT_DESTINATION) as usize))?;
         for _ in 0..RECOVERY {

@@ -24,7 +24,7 @@ def fixture():
                 wake=n * width if mode == "async" else 0, ack=0,
                 paired=n if kind == "pair" else 0, bad=0, max=50, lo=100, hi=101,
                 isr=149, tmin=1000 if kind == "timeout" else 0,
-                tmax=1050 if kind == "timeout" else 0,
+                tmax=1050 if kind == "timeout" else 0, elapsed=1000,
             )
             row["hash"] = GATE.checksum(row)
             lines.append("D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items()))
@@ -64,6 +64,17 @@ class GateTests(unittest.TestCase):
         lines = fixture()
         row = GATE.fields(lines[1])
         row["hi"] = int(row["lo"]) + GATE.LIMIT
+        row["hash"] = GATE.checksum(row)
+        lines[1] = "D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items())
+        with self.assertRaises(ValueError):
+            self.check(lines)
+
+    def test_case_limit_applies_inside_a_longer_corpus(self):
+        lines = fixture()
+        lines = [line.replace("end=30000 ", "end=120000000 ") for line in lines]
+        self.check(lines)
+        row = GATE.fields(lines[1])
+        row["elapsed"] = GATE.CASE_LIMIT + 1
         row["hash"] = GATE.checksum(row)
         lines[1] = "D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items())
         with self.assertRaises(ValueError):

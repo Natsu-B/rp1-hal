@@ -8,6 +8,7 @@ MASK = (1 << 32) - 1
 TRIALS = 1000
 RECOVERY = 100
 LIMIT = 50
+CASE_LIMIT = 30_000_000
 
 
 def fields(line):
@@ -43,7 +44,7 @@ def require(predicate, context):
 
 HASH_FIELDS = (
     "core", "run", "seq", "ch", "sm", "words", "n", "pending", "opposite",
-    "notify", "wake", "ack", "paired", "bad", "max", "lo", "hi", "isr", "tmin", "tmax",
+    "notify", "wake", "ack", "paired", "bad", "max", "lo", "hi", "isr", "tmin", "tmax", "elapsed",
 )
 
 
@@ -77,7 +78,8 @@ def verify(data, core):
     require(ready == 1 and set(ends) == {1, 2}, (ready, ends))
     for run, end in sorted(ends.items()):
         require(end["pass"] == "1" and end["error"] == "none", end)
-        require((int(end["end"]) - int(end["start"])) & MASK < 30_000_000, end)
+        elapsed = (int(end["end"]) - int(end["start"])) & MASK
+        require(elapsed > 0, end)
         matrix = expected()
         trials = 0
         notifications = 0
@@ -92,6 +94,7 @@ def verify(data, core):
             number, width = matrix.pop(key)
             total = number * width
             require(n("seq") == sequence and n("n") == number, row)
+            require(0 < n("elapsed") <= min(CASE_LIMIT, elapsed), row)
             require(n("opposite") == n("bad") == 0 and 0 <= n("pending") <= number, row)
             require(n("notify") == total, row)
             require(n("wake") == (total if row["mode"] == "async" else 0), row)
