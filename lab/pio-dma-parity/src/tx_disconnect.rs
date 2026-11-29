@@ -220,6 +220,7 @@ impl Fixture {
             "push noblock",
             ".wrap",
             "set pins, 1 [31]",
+            "jmp again",
         );
         let mut token = token;
         for (autopull, code, stale_offset) in
