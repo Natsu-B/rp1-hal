@@ -12,11 +12,43 @@ KEYS = (
     "service_n service_max timeout_n timeout_max rx_thread_max rd_thread_max service_thread_max"
 ).split()
 ROW = re.compile(r"TARGET_ROW " + " ".join(key + r"=(\d+)" for key in KEYS))
+BOUNDARY = re.compile(
+    r"TARGET_BOUNDARY phase=([01]) ctrl=([23]) gc=([01]) pair=(WriteWrite|WriteRead|ReadWrite) "
+    r"restart=([01]) n=(\d+) raw_n=(\d+) raw=(\d+) stops=(\d+) sequence=(\d+) service_us=(\d+)"
+)
+SEQUENCES = {
+    "WriteWrite": (1251225, 124225),
+    "WriteRead": (125135, 12435),
+    "ReadWrite": (1351225, 134225),
+}
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def verify_boundaries(log):
+    remaining = set(itertools.product("01", "23", "01", SEQUENCES, "01"))
+    for line in log.splitlines():
+        require(not line.startswith("TARGET_BOUNDARY_FAILURE"), line)
+        if not line.startswith("TARGET_BOUNDARY "):
+            continue
+        match = BOUNDARY.fullmatch(line)
+        require(match, f"malformed boundary row {line!r}")
+        phase, ctrl, gc, pair, restart, *values = match.groups()
+        key = (phase, ctrl, gc, pair, restart)
+        require(key in remaining, f"unexpected or duplicate boundary row {key}")
+        remaining.remove(key)
+        n, raw_n, raw, stops, sequence, service = map(int, values)
+        repeated = restart == "1"
+        require(n == raw_n == (1 if repeated else 100), line)
+        require((raw & 0x1200) == (0x1000 if repeated else 0x200), line)
+        require(stops == (1 if repeated else 2 * n), line)
+        require(sequence == SEQUENCES[pair][repeated], line)
+        require(service == 0 if pair == "WriteWrite" else 0 < service < 1_000, line)
+        print(line)
+    require(not remaining, f"missing boundary rows {sorted(remaining)}")
 
 
 def verify(log):
@@ -90,10 +122,11 @@ def verify(log):
     for phase, target, gc, con, hold, setup in registers:
         register_keys.remove((phase, target, gc))
         con, hold, setup = map(int, (con, hold, setup))
-        require(con in ((0x224, 0x2a4) if gc == "0" else (0x224,)), f"CON readback {con:#x}")
+        require(con == (0x2a4 if gc == "0" else 0x224), f"CON readback {con:#x}")
         require(hold == 0x3c003c and setup == 51, f"SDA readback {hold:#x}/{setup}")
         print(f"registers phase={phase} target={target} gc={gc} con={con:#x} hold={hold:#x} setup={setup}")
     require(not register_keys, f"missing register rows {register_keys}")
+    verify_boundaries(log)
 
     stretch = re.findall(
         r"^TARGET_STRETCH phase=1 ctrl=([23]) scl_low_us=(\d+) stops=(\d+) service_us=(\d+)$",

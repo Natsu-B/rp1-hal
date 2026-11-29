@@ -14,39 +14,25 @@ static CONTROLLER_SUPPORT: AtomicU32 = AtomicU32::new(0);
 #[unsafe(link_section = ".shared")]
 static TARGET_SUPPORT: AtomicU32 = AtomicU32::new(0);
 
-struct Dw<const N: u8>;
-impl<const N: u8> Dw<N> {
-    fn register(offset: usize) -> *mut u32 {
-        (0x4007_0000 + N as usize * 0x4000 + offset) as *mut u32
+impl Dw {
+    fn address(self, address: u16, con: u32) -> bool {
+        self.write(0x00, con | MASTER_10);
+        self.write(0x04, TAR_10 | u32::from(address));
+        self.read(0x00) & MASTER_10 != 0 || self.read(0x04) & TAR_10 != 0
     }
 
-    fn read(offset: usize) -> u32 {
-        // The declared instance is allocated to this core.
-        unsafe { Self::register(offset).read_volatile() }
-    }
-
-    fn write(offset: usize, value: u32) {
-        unsafe { Self::register(offset).write_volatile(value) }
-    }
-
-    fn address(address: u16, con: u32) -> bool {
-        Self::write(0x00, con | MASTER_10);
-        Self::write(0x04, TAR_10 | u32::from(address));
-        Self::read(0x00) & MASTER_10 != 0 || Self::read(0x04) & TAR_10 != 0
-    }
-
-    fn probe(address: u16, con: u32) -> bool {
+    fn probe(self, address: u16, con: u32) -> bool {
         const ABORT: u32 = 1 << 6;
         const STOP: u32 = 1 << 9;
-        assert!(Self::address(address, con));
-        Self::read(0x40);
-        Self::write(0x6c, 1);
-        Self::write(0x10, STOP | u32::from(PAYLOAD));
+        assert!(self.address(address, con));
+        self.read(0x40);
+        self.write(0x6c, 1);
+        self.write(0x10, STOP | u32::from(PAYLOAD));
 
         let start = now();
         let raw = loop {
             assert!(now().wrapping_sub(start) < TRANSFER_US);
-            let raw = Self::read(0x34);
+            let raw = self.read(0x34);
             if raw & (STOP | ABORT) != 0 {
                 break raw;
             }
@@ -54,13 +40,13 @@ impl<const N: u8> Dw<N> {
         let ack = raw & ABORT == 0;
         if !ack {
             // The second address byte is the only differing byte.
-            assert_eq!(Self::read(0x80) & 7, 1 << 2);
+            assert_eq!(self.read(0x80) & 7, 1 << 2);
         }
-        Self::write(0x6c, 0);
-        while Self::read(0x9c) & 1 != 0 {
+        self.write(0x6c, 0);
+        while self.read(0x9c) & 1 != 0 {
             assert!(now().wrapping_sub(start) < TRANSFER_US);
         }
-        Self::read(0x40);
+        self.read(0x40);
         ack
     }
 }
@@ -86,18 +72,19 @@ where
             .init(clocks, Speed::Standard)
             .map_err(|e| *e.error())
             .unwrap();
-        let con = Dw::<N>::read(0x00);
-        let supported = Dw::<N>::address(ADDRESS, con);
+        let dw = Dw::new(N);
+        let con = dw.read(0x00);
+        let supported = dw.address(ADDRESS, con);
         CONTROLLER_SUPPORT.store(u32::from(supported), Relaxed);
         sync.meet();
         if both_supported() {
             sync.wait_ready(5 - N);
-            assert!(!Dw::<N>::probe(ADDRESS + 1, con));
+            assert!(!dw.probe(ADDRESS + 1, con));
             sync.wait_ready(5 - N);
-            assert!(Dw::<N>::probe(ADDRESS, con));
+            assert!(dw.probe(ADDRESS, con));
         }
-        Dw::<N>::write(0x00, con);
-        Dw::<N>::write(0x04, 0);
+        dw.write(0x00, con);
+        dw.write(0x04, 0);
         bus.try_free().map_err(|error| *error.error()).unwrap()
     } else {
         let config = TargetConfig::new_10bit(Address10::new_const::<ADDRESS>());
@@ -127,8 +114,9 @@ where
             }
             Err(error) => {
                 assert_eq!(*error.error(), Error::Precondition);
-                assert_eq!(Dw::<N>::read(0x08), u32::from(ADDRESS));
-                assert_eq!(Dw::<N>::read(0x00) & TARGET_10, 0);
+                let dw = Dw::new(N);
+                assert_eq!(dw.read(0x08), u32::from(ADDRESS));
+                assert_eq!(dw.read(0x00) & TARGET_10, 0);
                 TARGET_SUPPORT.store(0, Relaxed);
                 sync.meet();
                 error.try_recover().map_err(|e| *e.error()).unwrap()

@@ -6,6 +6,7 @@ root=${CM5_HACK_ROOT:?set CM5_HACK_ROOT}
 campaign=$(cd "$(dirname "$0")" && pwd)
 cd "$campaign"
 sha256sum --strict -c HW-BOUNDS.sha256 INPUTS.sha256 > freeze-verified.txt
+MODE=$(<MODE)
 export CM5_HACK_ROOT="$root"
 exec > >(tee "$campaign/transcript.log") 2>&1
 exec 8>"$campaign/commands.log"
@@ -221,7 +222,7 @@ finish() {
     exit "$rc"
 }
 
-for required in TFTP_DIR HARDWARE_LOCK RP1_UART LINUX_UART ESP32_PORT UART_PEER MODE; do
+for required in TFTP_DIR HARDWARE_LOCK RP1_UART LINUX_UART ESP32_PORT UART_PEER; do
     if [[ -z ${!required:-} ]]; then
         printf 'Set %s for the bench.\n' "$required" >&2
         exit 2

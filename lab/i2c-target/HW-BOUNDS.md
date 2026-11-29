@@ -55,6 +55,21 @@ Require a wire NACK for a different low address byte and a correct write,
 event order and STOP at 0x32d. Capture each target's CON, SDA_HOLD and
 SDA_SETUP readbacks with general call disabled and enabled.
 
+At 400 kHz in both directions and load phases, queue two addressed transfers
+in the same controller FIFO before it emits the first STOP. The controller
+schedules the bus-free interval in hardware. Require 100 pairs each of
+write→write, write→read and read→write per direction and phase on each boot,
+with general call disabled and enabled.
+Wait for the second transaction's FIFO byte or read request before servicing
+the boundary. Require target activity and a raw STOP at that point, correct
+data in both transfers, and `Stop, Start` between them. Finish with a second
+`Stop` and no extra event. Run one matching repeated-START probe per row,
+requiring raw RESTART_DET and a single `Restart` boundary.
+The trace encodes Start, Write, Read, Restart and Stop as digits 1 through 5.
+Apply the same 15,000 µs deadline and <1,000 µs read service bound.
+
+Require CON = 0x2a4 with general call disabled and 0x224 with it enabled.
+
 During the loaded phase on each boot, run a single 100 kHz read at 0x2d
 yielding 0xaa and one STOP in each direction. While RD_REQ holds the read
 pending, require RP1 GPIO13 and GPIO23 pad samples to remain low for at
@@ -69,7 +84,9 @@ I²C1 and the V7 peripherals and dual-core regressions retain their original
 payload and proof checks. Verify the ESP32 protocol counters around the
 peripherals regression and require no new peer errors.
 
-SHA-256 all campaign inputs before any boot. Keep runner and parsers fixed.
+Freeze the bounds and SHA-256 all inputs before each run, including the
+non-counted diagnostic. Validate the parser on the diagnostic UART before
+freezing the counted campaign. Keep runner and parsers fixed during each run.
 Hold the hardware lock across backup, all boots and restoration. Require the
 saved REALOS bytes to match by SHA-256 before and after, boot bundle
 `9db702c598ec0518`, and require `REALOS_CHECK_RESULT=PASS`. Preserve failed

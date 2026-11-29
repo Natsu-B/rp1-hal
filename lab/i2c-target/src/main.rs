@@ -21,6 +21,7 @@ use rp1_hal::{
 use rp1_rt::{Proc0, Proc1, entry};
 
 rp1_rt::bind!();
+mod boundaries;
 mod observer;
 mod ten_bit;
 
@@ -38,6 +39,24 @@ const ARM_US: u32 = 25;
 type Pins<const SDA: u8, const SCL: u8> = (Pin<SDA>, Pin<SCL>);
 type Wired<const N: u8, const SDA: u8, const SCL: u8, const CORE: u8> =
     Parts<N, Pins<SDA, SCL>, Irq<N, CORE>>;
+
+#[derive(Clone, Copy)]
+struct Dw(usize);
+
+impl Dw {
+    fn new(instance: u8) -> Self {
+        Self(0x4007_0000 + usize::from(instance) * 0x4000)
+    }
+
+    fn read(self, offset: usize) -> u32 {
+        // Each fixture owns its controller or target instance.
+        unsafe { ((self.0 + offset) as *const u32).read_volatile() }
+    }
+
+    fn write(self, offset: usize, value: u32) {
+        unsafe { ((self.0 + offset) as *mut u32).write_volatile(value) }
+    }
+}
 
 #[unsafe(link_section = ".shared")]
 static BARRIER: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
@@ -303,24 +322,58 @@ fn finish(sync: &mut Sync, phase: u32, row: Row) {
     }
 }
 
-fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
-    bus: &mut I2c<N, P, Controller, I>,
+// Share the row loops across both pin configurations to fit the SRAM image.
+trait ControllerBus {
+    fn set_speed(&mut self, speed: Speed);
+    fn transaction(
+        &mut self,
+        address: Address7,
+        ops: &mut [Operation<'_>],
+        peer: u8,
+    ) -> Result<(), Error>;
+}
+
+impl<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I> ControllerBus for I2c<N, P, Controller, I> {
+    fn set_speed(&mut self, speed: Speed) {
+        self.polling().set_speed(speed).unwrap();
+    }
+
+    fn transaction(
+        &mut self,
+        address: Address7,
+        ops: &mut [Operation<'_>],
+        peer: u8,
+    ) -> Result<(), Error> {
+        let mut transfer =
+            self.try_start_transaction(address, ops, Deadline::after(TRANSFER_US.micros())?)?;
+        loop {
+            sample(peer);
+            match transfer.try_complete()? {
+                Try::Ready(()) => return Ok(()),
+                Try::WouldBlock => {}
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn controller_rows(
+    bus: &mut dyn ControllerBus,
+    instance: u8,
     sync: &mut Sync,
     phase: u32,
     general_call: bool,
 ) {
-    let peer = 5 - N;
-    rows(N, general_call, phase, |row| {
+    let peer = 5 - instance;
+    rows(instance, general_call, phase, |row| {
         begin(sync);
-        bus.polling()
-            .set_speed(if row.khz == 100 {
-                Speed::Standard
-            } else {
-                Speed::Fast
-            })
-            .unwrap();
+        bus.set_speed(if row.khz == 100 {
+            Speed::Standard
+        } else {
+            Speed::Fast
+        });
         if row.khz == 400 {
-            bench_fast_timing::<N>();
+            bench_fast_timing(instance);
         }
         let mut seed = row_seed(row, phase);
         let mut tx = [0; 64];
@@ -345,13 +398,12 @@ fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
             };
             let result = match row.kind {
                 Kind::Write | Kind::Nack | Kind::GeneralCall => {
-                    transaction(bus, address, &mut [Operation::Write(&tx[..len])], peer)
+                    bus.transaction(address, &mut [Operation::Write(&tx[..len])], peer)
                 }
                 Kind::Read | Kind::Stretch => {
-                    transaction(bus, address, &mut [Operation::Read(&mut rx[..len])], peer)
+                    bus.transaction(address, &mut [Operation::Read(&mut rx[..len])], peer)
                 }
-                Kind::Restart => transaction(
-                    bus,
+                Kind::Restart => bus.transaction(
                     address,
                     &mut [
                         Operation::Write(&tx[..len]),
@@ -360,20 +412,20 @@ fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
                     peer,
                 ),
                 Kind::Filler => {
-                    transaction(bus, address, &mut [Operation::Read(&mut rx[..1])], peer)
+                    bus.transaction(address, &mut [Operation::Read(&mut rx[..1])], peer)
                 }
                 Kind::Deadline => unreachable!(),
             };
             if row.kind == Kind::Nack {
-                assert_eq!(result, Err(Error::AddressNack));
+                assert!(result == Err(Error::AddressNack));
                 nacks += 1;
             } else {
                 result.unwrap();
                 if matches!(row.kind, Kind::Read | Kind::Restart | Kind::Stretch) {
-                    assert_eq!(&rx[..len], &expected[..len]);
+                    assert!(rx[..len] == expected[..len]);
                 }
                 if row.kind == Kind::Filler {
-                    assert_eq!(rx[0], TARGET_FILLER);
+                    assert!(rx[0] == TARGET_FILLER);
                 }
             }
         }
@@ -382,11 +434,11 @@ fn controller_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
     });
 }
 
-fn bench_fast_timing<const N: u8>() {
+fn bench_fast_timing(instance: u8) {
     use core::mem::offset_of;
     use rp1_hal::pac::dw_i2c::RegisterBlock;
 
-    let base = 0x4007_0000 + usize::from(N) * 0x4000;
+    let dw = Dw::new(instance);
     // The weak pull-ups need more SDA setup margin. Preserve the 2.5 µs
     // period with 625 ns high and 1,875 ns low at 200 MHz.
     // The controller stays disabled between transactions and speed changes.
@@ -394,37 +446,52 @@ fn bench_fast_timing<const N: u8>() {
         (offset_of!(RegisterBlock, fs_scl_hcnt), 108),
         (offset_of!(RegisterBlock, fs_scl_lcnt), 354),
     ] {
-        unsafe { ((base + register) as *mut u32).write_volatile(count) };
+        dw.write(register, count);
     }
 }
 
-fn transaction<const N: u8, P: rp1_hal::i2c::CompletePins<N>, I>(
-    bus: &mut I2c<N, P, Controller, I>,
-    address: Address7,
-    ops: &mut [Operation<'_>],
-    peer: u8,
-) -> Result<(), Error> {
-    let mut transfer =
-        bus.try_start_transaction(address, ops, Deadline::after(TRANSFER_US.micros())?)?;
-    loop {
-        sample(peer);
-        match transfer.try_complete()? {
-            Try::Ready(()) => return Ok(()),
-            Try::WouldBlock => {}
-        }
+trait TargetBus {
+    fn wait(&mut self, timer: &mut WaitTimer, end: Deadline) -> Result<Event, TargetError>;
+    fn poll(&mut self, end: Deadline) -> Result<Event, TargetError>;
+    fn try_event(&mut self) -> Result<Option<Event>, TargetError>;
+    fn read(&mut self, bytes: &mut [u8]) -> Result<usize, TargetError>;
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, TargetError>;
+}
+
+impl<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8> TargetBus
+    for I2c<N, P, Target, Irq<N, CORE>>
+{
+    fn wait(&mut self, timer: &mut WaitTimer, end: Deadline) -> Result<Event, TargetError> {
+        self.next_event_until(timer, end)
+    }
+
+    fn poll(&mut self, end: Deadline) -> Result<Event, TargetError> {
+        self.next_event_polling_until(end)
+    }
+
+    fn try_event(&mut self) -> Result<Option<Event>, TargetError> {
+        self.try_next_event()
+    }
+
+    fn read(&mut self, bytes: &mut [u8]) -> Result<usize, TargetError> {
+        self.read(bytes)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, TargetError> {
+        self.write(bytes)
     }
 }
 
-fn next<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
-    bus: &mut I2c<N, P, Target, Irq<N, CORE>>,
+fn next(
+    bus: &mut dyn TargetBus,
     timer: &mut WaitTimer,
     irq: bool,
     end: Deadline,
 ) -> Result<Event, TargetError> {
     if irq {
-        bus.next_event_until(timer, end)
+        bus.wait(timer, end)
     } else {
-        bus.next_event_polling_until(end)
+        bus.poll(end)
     }
 }
 
@@ -449,14 +516,16 @@ fn stretch_low_us() -> u32 {
     }
 }
 
-fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
-    bus: &mut I2c<N, P, Target, Irq<N, CORE>>,
+#[inline(never)]
+fn target_rows(
+    bus: &mut dyn TargetBus,
+    instance: u8,
     timer: &mut WaitTimer,
     sync: &mut Sync,
     phase: u32,
     general_call: bool,
 ) {
-    rows(5 - N, general_call, phase, |row| {
+    rows(5 - instance, general_call, phase, |row| {
         begin(sync);
         let mut seed = row_seed(row, phase);
         let mut tx = [0; 64];
@@ -474,7 +543,7 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
             sync.ready();
             if matches!(row.kind, Kind::Deadline | Kind::Nack) {
                 let end = Deadline::after(QUIET_US.micros()).unwrap();
-                assert_eq!(next(bus, timer, row.irq, end), Err(TargetError::Timeout));
+                assert!(next(bus, timer, row.irq, end) == Err(TargetError::Timeout));
                 let returned = Timer::new().now();
                 assert!(returned >= end.instant());
                 TIMEOUT.record((returned - end.instant()).ticks().try_into().unwrap());
@@ -486,7 +555,7 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
             } else {
                 Event::Start
             };
-            assert_eq!(next(bus, timer, row.irq, end), Ok(start));
+            assert!(next(bus, timer, row.irq, end) == Ok(start));
             let mut event = next(bus, timer, row.irq, end).unwrap();
             if matches!(row.kind, Kind::Write | Kind::Restart | Kind::GeneralCall) {
                 let mut received = 0;
@@ -504,7 +573,7 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
                     panic!("target write mismatch");
                 }
                 if row.kind == Kind::Restart {
-                    assert_eq!(event, Event::Restart);
+                    assert!(event == Event::Restart);
                     event = next(bus, timer, row.irq, end).unwrap();
                 }
             }
@@ -524,7 +593,7 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
                         } else {
                             next(bus, timer, row.irq, end)
                         };
-                        assert_eq!(result, Err(TargetError::ReadUnanswered));
+                        assert!(result == Err(TargetError::ReadUnanswered));
                     } else {
                         if row.kind == Kind::Stretch {
                             stretch_us = stretch_low_us();
@@ -541,10 +610,10 @@ fn target_rows<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8>(
                 }
                 assert!(offered);
                 if row.kind != Kind::Filler {
-                    assert_eq!(queued, len);
+                    assert!(queued == len);
                 }
             }
-            assert_eq!(event, Event::Stop);
+            assert!(event == Event::Stop);
             stops += 1;
         }
         if row.kind == Kind::Stretch {
@@ -581,7 +650,10 @@ where
                 .init(clocks, Speed::Standard)
                 .map_err(|e| *e.error())
                 .unwrap();
-            controller_rows(&mut bus, sync, phase, general_call);
+            bus.polling().set_speed(Speed::Fast).unwrap();
+            bench_fast_timing(N);
+            boundaries::controller(N, sync);
+            controller_rows(&mut bus, N, sync, phase, general_call);
             bus.try_free().map_err(|e| *e.error()).unwrap()
         } else {
             let config = TargetConfig::new(ADDRESS)
@@ -592,7 +664,8 @@ where
                 .map_err(|e| *e.error())
                 .unwrap();
             target_registers(N, phase, general_call);
-            target_rows(&mut bus, timer, sync, phase, general_call);
+            boundaries::target(&mut bus, N, sync, phase, general_call);
+            target_rows(&mut bus, N, timer, sync, phase, general_call);
             bus.free_polling_until(Deadline::after(10_000.micros()).unwrap())
                 .map_err(|e| *e.error())
                 .unwrap()
@@ -629,7 +702,7 @@ fn target_registers(instance: u8, phase: u32, general_call: bool) {
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let sys = rp1::platform::init(&mut core, p.platform).ok().unwrap();
     unsafe { TRIGGER.write_volatile(0) };
     p.proc1.launch(&mut core).unwrap();
     let mut sync = Sync::new(0);
@@ -638,7 +711,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     for (phase, value) in [(0, IDLE), (1, LOAD)] {
         log!("TARGET_AWAIT phase={}\n", phase).unwrap();
         trigger(value);
-        assert_eq!(sys.clocks.sys().raw(), 200_000_000);
+        assert!(sys.clocks.sys().raw() == 200_000_000);
         let before = platform::scmi_stats(&sys.pcie).requests;
         log!("TARGET_BEGIN phase={} requests={}\n", phase, before).unwrap();
         observer.start();

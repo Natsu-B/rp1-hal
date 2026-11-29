@@ -2,6 +2,8 @@
 # Freeze one set of images and procedures. The checkout and bench inputs are explicit.
 set -Eeuo pipefail
 root=${CM5_HACK_ROOT:?set CM5_HACK_ROOT}
+mode=${MODE:?set MODE to acceptance or diagnostic}
+[[ "$mode" == acceptance || "$mode" == diagnostic ]]
 target=${CARGO_TARGET_DIR:?set CARGO_TARGET_DIR to the completed builds}
 reference=$(realpath "${REALOS_INPUTS:?set REALOS_INPUTS to a verified REALOS candidate}")
 templates=$(realpath "${BOOT_TEMPLATES:?set BOOT_TEMPLATES to the prior boot templates}")
@@ -9,7 +11,7 @@ broker=$(realpath "${CAPTURE_TOOLS:?set CAPTURE_TOOLS to the known-good UART bro
 wiring=$(realpath "${BENCH_WIRING:?set BENCH_WIRING to the fixture wiring record}")
 repo=$(git rev-parse --show-toplevel)
 procedure=$repo/lab/i2c-target
-campaign=$root/logs/$(date +%Y%m%d-%H%M%S)-i2c-target-fix-hw
+campaign=$root/logs/$(date +%Y%m%d-%H%M%S)-i2c-target-fix2-hw
 board=bcm2712-rpi-cm5l-cm5io.dtb
 check=$target/debug/cargo-rp1
 images=$target/thumbv7m-none-eabi/release
@@ -23,6 +25,7 @@ cp "$reference/scripts/console_log.py" "$repo/lab/verify-i2c-parity.py" \
     "$repo/examples/peripherals/uart1-peer.py" "$campaign/"
 cp "$reference/restore-realos"/reference-{full,tuple}.sha256 "$campaign/"
 cp "$wiring" "$campaign/bench-wiring.md"
+printf '%s\n' "$mode" > "$campaign/MODE"
 mkdir "$campaign/capture" "$campaign/nfs" "$campaign/packages"
 cp "$broker"/{phase.sh,capture.py,rpc.py,sh.py,stamp.py} "$campaign/capture/"
 install "$procedure/clock-load.sh" "$campaign/nfs/"
