@@ -601,6 +601,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "motor-irq-baseline"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
 name = "nb"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

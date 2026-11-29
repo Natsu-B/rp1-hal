@@ -16,10 +16,12 @@ fn main() {
     let gpio = cfg!(feature = "gpio-link-test");
     let custom = cfg!(feature = "custom-link-test");
     let probe = cfg!(feature = "ping-test");
+    let baseline_poll = cfg!(feature = "baseline-poll");
     assert!(
         !(gpio && custom)
             && (!(gpio || custom) || !(legacy || probe))
-            && (!legacy || !cfg!(feature = "link-wake")),
+            && (!legacy || !cfg!(feature = "link-wake"))
+            && (!baseline_poll || !(gpio || custom || legacy || probe)),
         "select one link profile"
     );
     let manifest = if gpio {
@@ -53,6 +55,8 @@ fn main() {
         "../../lab/ping/dual-core-poll.toml"
     } else if cfg!(feature = "legacy") {
         "../../lab/ping/dual-core-legacy.toml"
+    } else if baseline_poll {
+        "../../lab/ping/dual-core-baseline-poll.toml"
     } else {
         "Cargo.toml"
     };

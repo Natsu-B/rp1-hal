@@ -6,6 +6,12 @@ use std::{
 };
 
 #[cfg(feature = "ping-test")]
+#[path = "../../../lab/ping/motor_baseline.rs"]
+mod motor_baseline;
+#[cfg(feature = "ping-test")]
+#[path = "../../../lab/ping/motor_irq.rs"]
+mod motor_irq;
+#[cfg(feature = "ping-test")]
 #[path = "../../../lab/ping/client.rs"]
 mod ping_test;
 
@@ -27,6 +33,14 @@ fn run() -> Result<()> {
     #[cfg(feature = "ping-test")]
     if args.first().is_some_and(|arg| arg == "--test") {
         return ping_test::run(&args[1..]);
+    }
+    #[cfg(feature = "ping-test")]
+    if args.first().is_some_and(|arg| arg == "--baseline") {
+        return motor_baseline::run(&args[1..]);
+    }
+    #[cfg(feature = "ping-test")]
+    if args.first().is_some_and(|arg| arg == "--alarm-baseline") {
+        return motor_irq::run(&args[1..]);
     }
     let (legacy, args) = match args.as_slice() {
         [flag, rest @ ..] if flag == "--legacy" => (true, rest),

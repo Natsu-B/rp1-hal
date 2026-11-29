@@ -1,0 +1,19 @@
+[package]
+name = "motor-irq-baseline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "motor-irq-baseline"
+test = false
+bench = false
+
+[dependencies]
+embedded-hal = "1"
+rp1-hal = { path = "../../rp1-hal" }
+rp1-link = { path = "../../rp1-link" }
+rp1-rt = { path = "../../rp1-rt", features = ["link-wake"] }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }

@@ -71,12 +71,18 @@ jobs:
           - { package: dual-core, name: legacy, features: --features legacy }
           - { package: dual-core, name: legacy-ping-test, features: --features legacy,ping-test }
           - { package: dual-core, name: ping-poll, features: --features ping-poll }
+          - { package: dual-core, name: baseline-poll, features: --features baseline-poll }
           - { package: peripherals }
           - { package: edge-observer }
           - { package: gpio-link-scan }
           - { package: pwm-loopback }
           - { package: pwm-loopback, name: motor-api, features: --features motor-api }
           - { package: timer-parity }
+          - { package: motor-irq-baseline, name: proc0-alarm0, alarm: '0:0' }
+          - { package: motor-irq-baseline, name: proc0-alarm1, alarm: '0:1' }
+          - { package: motor-irq-baseline, name: proc1-alarm0, alarm: '1:0' }
+          - { package: motor-irq-baseline, name: proc1-alarm1, alarm: '1:1' }
+          - { package: motor-irq-baseline, name: proc1-alarm2, alarm: '1:2' }
           - { package: pio-parity }
           - { package: pio-parity, name: motion, features: --features motion }
           - { package: pio-parity, name: motion-pwm, features: --features motion-pwm }
@@ -121,11 +127,12 @@ jobs:
       - name: cargo rp1 build
         env:
           RP1_GPIO_LINK_PRIORITY: ${{ matrix.gpio_priority || '2' }}
+          RP1_BASELINE_ALARM: ${{ matrix.alarm || '1:1' }}
         run: >-
           cargo rp1 build --locked -p ${{ matrix.package }} --target thumbv7m-none-eabi
           ${{ matrix.profile && format('--profile {0}', matrix.profile) || '--release' }} ${{ matrix.features }}
       - name: cargo rp1 check
-        run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.package }} ${{ matrix.package == 'dual-core' && matrix.name != 'ping-poll' && '--require-link-irq' || '' }}
+        run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.package }} ${{ matrix.package == 'dual-core' && matrix.name != 'ping-poll' && matrix.name != 'baseline-poll' && '--require-link-irq' || '' }}
       - name: Require IRQ-default firmware NOTE
         if: matrix.package == 'dual-core' && (!matrix.name || matrix.gpio_priority || matrix.name == 'custom-doorbell-link')
         run: cargo rp1 check target/thumbv7m-none-eabi/release/dual-core --require-link-wake

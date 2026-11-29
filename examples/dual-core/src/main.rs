@@ -70,7 +70,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     let bss = bss_check(0xb55_0000 | private);
     log!("proc0 ready private={} bss=0x{:x}\n", private, bss).unwrap();
     LOCAL.get(&core).set(1);
-    // v3 polls only this startup ID probe (one 100 ms deadline) to fit the ISRAM reply loop.
+    // This bounded startup probe shares the ISRAM budget with the v3 reply loop.
     let mut bus = p
         .spi0
         .init(
@@ -151,12 +151,9 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
     // platform init published (proc0 launches proc1 only after that, so no wait).
     let clocks = rp1_hal::clocks::Clocks::wait_from_proc0(&core, 10.millis()).unwrap();
     let mut adc = p.adc.init(&clocks).unwrap();
-    // Use polling for this one startup temperature read.
-    log!(
-        "proc1 temp_mc={}\n",
-        adc.read_temperature_polling().unwrap()
-    )
-    .unwrap();
+    // One bounded startup check before serving the link.
+    let temperature = adc.read_temperature_polling().unwrap();
+    log!("proc1 temp_mc={temperature}\n").unwrap();
     let _i2c = p.i2c1.init(&clocks, rp1_hal::i2c::Speed::Standard).unwrap();
     let mut tx = VALUES.producer(&mut core);
     tx.push(increment(core::hint::black_box(41))).unwrap();
@@ -179,6 +176,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
     );
     #[cfg(irq_default)]
     {
+        #[cfg(not(feature = "baseline-poll"))]
         let mut irq = p.irq.IO_BANK0;
         #[cfg(feature = "gpio-link-test")]
         gpio_link::init(
@@ -188,7 +186,10 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
             &mut irq,
             p.irq.I2C1,
         );
+        #[cfg(not(feature = "baseline-poll"))]
         let link = p.link.open(&mut irq).expect("link open failed");
+        #[cfg(feature = "baseline-poll")]
+        let link = p.link.open().expect("link open failed");
         run_irq_link(link, p.host_irq)
     }
     #[cfg(not(irq_link))]
@@ -218,7 +219,7 @@ fn run_irq_link(link: rp1::link::Proc1Link, mut owner: rp1_link::notify::VectorO
             let _ = log!("terminal IRQ failed: {error:?}\n");
         }
         // Both endpoints share the doorbell. Arm both before sleeping.
-        if rpc == Progress::Idle && echo == Progress::Idle {
+        if rpc == Progress::Idle && echo == Progress::Idle && !cfg!(feature = "baseline-poll") {
             rp1_rt::wait_for_event();
         }
     }
