@@ -1,0 +1,14 @@
+[package]
+name = "spi-tail"
+version.workspace = true
+
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+linux.keep = {}
+stack = { proc1 = "6KiB" }
+
+[package.metadata.rp1.proc1]
+spi2 = { sck = 3, mosi = 2, miso = 1 }
+spi5 = { sck = 15, mosi = 14, miso = 13 }
+wait_timer = "ALARM1"

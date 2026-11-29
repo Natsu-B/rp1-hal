@@ -12,11 +12,14 @@ bench = false
 
 [features]
 motor-api = []
+reload-test = []
+reload-swapped = ["reload-test"]
 
 [dependencies]
 embedded-hal = "1"
 rp1-hal = { path = "../../rp1-hal" }
 rp1-rt = { path = "../../rp1-rt" }
+rp1-proto = { path = "../../rp1-proto" }
 
 [build-dependencies]
 rp1-build = { path = "../../rp1-build" }

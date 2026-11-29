@@ -18,6 +18,8 @@ use rp1_hal::{
 };
 use rp1_rt::{Proc0, Proc1, entry};
 
+const CORE: u8 = cfg!(feature = "proc1") as u8;
+
 rp1_rt::bind!();
 
 #[allow(dead_code)]
@@ -95,7 +97,7 @@ fn alarm() {
     ALARMS.store(ALARMS.load(Relaxed) + 1, Relaxed);
 }
 
-type Driver<const N: u8, P> = Spi<N, P, Controller, Irq<N, 0>>;
+type Driver<const N: u8, P> = Spi<N, P, Controller, Irq<N, CORE>>;
 
 struct Case<const N: u8, P: CompletePins<N>> {
     spi: Driver<N, P>,
@@ -164,7 +166,7 @@ impl<const N: u8, P: CompletePins<N>> Case<N, P> {
         let depth = self.spi.fifo_depth();
         let burst_us = depth as u32 * (8_000_000 / hz);
         // SAFETY: this case owns the controller. SER zero primes the FIFO with
-        // the shifter held, and SR remains valid for the proc1 observer.
+        // the shifter held, and SR remains valid for the peer-core observer.
         let select = self.reg(offset_of!(pac::dw_ssi::RegisterBlock, ser));
         let status = self.reg(offset_of!(pac::dw_ssi::RegisterBlock, sr));
         unsafe { select.write_volatile(0) };
@@ -407,20 +409,54 @@ fn pad_end(window: &str, before: &pads::Pads) {
     after.require_detached();
 }
 
-#[entry(proc0)]
-fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    #[cfg(feature = "phase-sweep")]
-    cycles::init();
+fn init(core: &mut Proc0, platform: rp1_hal::platform::Token) -> rp1_hal::platform::System {
     capture::init();
-    let sys = rp1::platform::__init_before_link(&mut core, p.platform, |_| {
+    let sys = rp1::platform::__init_before_link(core, platform, |_| {
         pad_start("bringup");
     })
     .unwrap();
     log!("SPI25_PLATFORM {}\n", sys.report).unwrap();
+    sys
+}
+
+#[cfg(not(feature = "proc1"))]
+#[entry(proc0)]
+fn main(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
+    #[cfg(feature = "phase-sweep")]
+    cycles::init();
+    let sys = init(&mut core, p.platform);
     platform_trace::install();
     p.proc1.launch(&mut core).unwrap();
+    exercise(p.spi2, p.spi5, p.wait_timer, &sys.clocks, Some(&sys.pcie))
+}
+
+#[cfg(feature = "proc1")]
+#[entry(proc0)]
+fn main(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
+    let _sys = init(&mut core, p.platform);
+    platform_trace::publish_host_marker(0);
+    p.proc1.launch(&mut core).unwrap();
+    idle_probe::observe()
+}
+
+#[cfg(feature = "proc1")]
+#[entry(proc1)]
+fn run(core: Proc1, p: rp1::Proc1Resources) -> ! {
+    let clocks = rp1_hal::clocks::Clocks::wait_from_proc0(&core, 10.millis()).unwrap();
+    exercise(p.spi2, p.spi5, p.wait_timer, &clocks, None)
+}
+
+fn exercise(
+    spi2: rp1::Spi2Parts,
+    spi5: rp1::Spi5Parts,
+    mut timer: WaitTimer,
+    clocks: &rp1_hal::clocks::Clocks,
+    _pcie: Option<&rp1_hal::platform::Pcie>,
+) -> ! {
     platform_trace::wait_for_host("SPI25_AWAIT_START", START_SWEEP);
     capture::init();
+    #[cfg(feature = "route-test")]
+    log!("SPI25_OWNER core={CORE}\n").unwrap();
 
     #[cfg(not(feature = "loaded"))]
     // Preserve the platform IRQ enables while the sweep inventories both NVIC words.
@@ -429,7 +465,12 @@ fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         const ICER: usize = 0xe000_e180;
         let platform = reg::rd(ISER + 4);
         assert_eq!(reg::rd(ISER), 0);
-        assert_eq!(platform, (1 << (53 - 32)) | (1 << (57 - 32)));
+        let expected = if CORE == 0 {
+            (1 << (53 - 32)) | (1 << (57 - 32))
+        } else {
+            0
+        };
+        assert_eq!(platform, expected);
         reg::wr(ICER + 4, platform);
         rp1_proto::barrier();
         let before = pad_start("sweep");
@@ -443,26 +484,24 @@ fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let first = &before;
     let config = Config::new(1.MHz(), MODE_0);
     let mut spi2 = Case::new(
-        p.spi2
-            .init(&sys.clocks, config)
+        spi2.init(clocks, config)
             .map_err(|error| *error.error())
             .unwrap(),
         pac::SPI2::PTR,
     );
     let mut spi5 = Case::new(
-        p.spi5
-            .init(&sys.clocks, config)
+        spi5.init(clocks, config)
             .map_err(|error| *error.error())
             .unwrap(),
         pac::SPI5::PTR,
     );
-    let timer = &mut p.wait_timer;
+    let timer = &mut timer;
     spi2.spi.blocking(timer).set_loopback(true).unwrap();
     spi5.spi.blocking(timer).set_loopback(true).unwrap();
-    let sys_hz = sys.clocks.sys().raw();
+    let sys_hz = clocks.sys().raw();
 
     #[cfg(feature = "loaded")]
-    loaded::run(&mut spi2, &mut spi5, timer, &sys.pcie, sys_hz);
+    loaded::run(&mut spi2, &mut spi5, timer, _pcie, sys_hz);
     #[cfg(not(feature = "loaded"))]
     let parity = qualify(&mut spi2, &mut spi5, timer, sys_hz, &before);
     spi2.spi.try_cancel().unwrap();
@@ -521,7 +560,7 @@ fn qualify<P2: CompletePins<2>, P5: CompletePins<5>>(
         }
         let before = pad_start(phase);
         log!("TAIL_BEGIN phase={phase} tick={}\n", now()).unwrap();
-        platform_trace::inventory(&[21, 24], &[27]);
+        inventory();
         let rates: &[u32] = if phase == "repeat" {
             &[1_000_000]
         } else {
@@ -538,7 +577,7 @@ fn qualify<P2: CompletePins<2>, P5: CompletePins<5>>(
             spi2.report(hz, cohort.len());
             spi5.report(hz, cohort.len());
         }
-        platform_trace::inventory(&[21, 24], &[27]);
+        inventory();
         platform_trace::platform_totals();
         log!("TAIL_END phase={phase} tick={}\n", now()).unwrap();
         pad_end(phase, &before);
@@ -560,6 +599,15 @@ fn qualify<P2: CompletePins<2>, P5: CompletePins<5>>(
     parity
 }
 
+fn inventory() {
+    if CORE == 0 {
+        platform_trace::inventory(&[21, 24], &[27]);
+    } else {
+        platform_trace::inventory_on_core(&[21, 24], &[27], false);
+    }
+}
+
+#[cfg(not(feature = "proc1"))]
 #[entry(proc1)]
 fn observe(_core: Proc1, _p: rp1::Proc1Resources) -> ! {
     idle_probe::observe()

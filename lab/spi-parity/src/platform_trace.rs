@@ -109,11 +109,15 @@ fn install_vectors(scmi: extern "C" fn()) {
 }
 
 pub(super) fn inventory(devices: &[u32], alarms: &[u32]) {
+    inventory_on_core(devices, alarms, true);
+}
+
+pub(super) fn inventory_on_core(devices: &[u32], alarms: &[u32], platform: bool) {
     let enabled =
         unsafe { ISER.read_volatile() as u64 | (ISER.add(1).read_volatile() as u64) << 32 };
     let irq_mask = |irq| 1u64 << irq;
-    let allowed = PLATFORM
-        .into_iter()
+    let platform_irqs = PLATFORM.into_iter().filter(|_| platform);
+    let allowed = platform_irqs
         .chain(devices.iter().copied())
         .chain(alarms.iter().copied())
         .map(irq_mask)
@@ -122,6 +126,7 @@ pub(super) fn inventory(devices: &[u32], alarms: &[u32]) {
     use rp1_rt::interrupt::priority;
     for (irq, priority) in [(53u32, priority::PCIE_RESET), (57, priority::SCMI)]
         .into_iter()
+        .filter(|_| platform)
         .chain(
             devices
                 .iter()

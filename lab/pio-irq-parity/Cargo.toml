@@ -9,6 +9,9 @@ name = "pio-irq-parity"
 test = false
 bench = false
 
+[features]
+proc0 = []
+
 [dependencies]
 embedded-hal = "1"
 rp1-hal = { path = "../../rp1-hal", features = ["pio-asm"] }

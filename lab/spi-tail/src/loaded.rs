@@ -91,28 +91,32 @@ pub(super) fn run<P2: CompletePins<2>, P5: CompletePins<5>>(
     spi2: &mut Case<2, P2>,
     spi5: &mut Case<5, P5>,
     timer: &mut WaitTimer,
-    pcie: &Pcie,
+    pcie: Option<&Pcie>,
     sys_hz: u32,
 ) {
     for (mode, terminal, trigger) in [
         ("default", "SPI25_AWAIT_DEFAULT", *b"SPID"),
         ("deferred", "SPI25_AWAIT_DEFERRED", *b"SPIF"),
     ] {
+        if cfg!(feature = "route-test") && mode == "deferred" {
+            break;
+        }
         platform_trace::wait_for_host(terminal, u32::from_le_bytes(trigger));
         capture::init();
         let before = pad_start(mode);
+        log!("LOAD_CORE core={}\n", super::CORE).unwrap();
         spi2.rate(timer, HZ, sys_hz).unwrap();
         spi5.rate(timer, HZ, sys_hz).unwrap();
-        platform_trace::inventory(&[21, 24], &[27]);
-        let defer = (mode == "deferred").then_some(pcie);
-        let stats = platform::scmi_stats(pcie);
+        super::inventory();
+        let defer = if mode == "deferred" { pcie } else { None };
+        let stats = pcie.map(platform::scmi_stats);
         log!(
             "LOAD_BEGIN mode={mode} tick={} entries={} requests={} duplicates={} spurious={}\n",
             now(),
             platform_trace::scmi_entries(),
-            stats.requests,
-            stats.duplicates,
-            stats.spurious57
+            stats.as_ref().map_or(0, |counts| counts.requests),
+            stats.as_ref().map_or(0, |counts| counts.duplicates),
+            stats.as_ref().map_or(0, |counts| counts.spurious57)
         )
         .unwrap();
         for trial in 0..TRIALS {
@@ -122,15 +126,15 @@ pub(super) fn run<P2: CompletePins<2>, P5: CompletePins<5>>(
             spi5.flush(timer, HZ, trial, defer).unwrap();
             pause();
         }
-        let stats = platform::scmi_stats(pcie);
+        let stats = pcie.map(platform::scmi_stats);
         log!(
             "LOAD_END mode={mode} tick={} entries={} requests={} duplicates={} spurious={} gap_us={GAP_US}\n",
-            now(), platform_trace::scmi_entries(), stats.requests, stats.duplicates, stats.spurious57,
+            now(), platform_trace::scmi_entries(), stats.as_ref().map_or(0, |counts| counts.requests), stats.as_ref().map_or(0, |counts| counts.duplicates), stats.as_ref().map_or(0, |counts| counts.spurious57),
         ).unwrap();
         report(spi2);
         report(spi5);
         platform_trace::platform_totals();
-        platform_trace::inventory(&[21, 24], &[27]);
+        super::inventory();
         pad_end(mode, &before);
     }
 }

@@ -1,6 +1,6 @@
 --- a/lab/spi-tail/Cargo.toml
 +++ b/lab/spi-tail/Cargo.toml
-@@ -6,9 +6,14 @@
+@@ -6,9 +6,16 @@
 
  [[bin]]
  name = "spi-tail"
@@ -10,12 +10,14 @@
 
 +[features]
 +loaded = []
++route-test = []
++proc1 = ["route-test"]
 +phase-sweep = ["loaded"]
 +
  [dependencies]
  embedded-hal = "1"
  rp1-hal = { path = "../../rp1-hal" }
-@@ -22,10 +27,9 @@
+@@ -22,10 +29,9 @@
  board = "rpi-cm5"
  clock = { authority = "rp1", clk_sys_hz = 200000000 }
 -log = { sink = "uart0", baudrate = 115200 }
@@ -31,15 +33,23 @@
  wait_timer = "ALARM1"
 --- a/lab/spi-tail/build.rs
 +++ b/lab/spi-tail/build.rs
-@@ -5,7 +5,7 @@
+@@ -3,10 +3,13 @@
+ fn main() {
+-    rp1_build::configure_with_manifest(Path::new("Cargo.toml"), &[]).unwrap();
++    let proc1 = cfg!(feature = "proc1");
++    let core = usize::from(proc1);
++    let manifest = if proc1 { "proc1.toml" } else { "Cargo.toml" };
++    rp1_build::configure_with_manifest(Path::new(manifest), &[]).unwrap();
      let out = env::var_os("OUT_DIR").unwrap();
      let generated = Path::new(&out).join("rp1.rs");
      let mut source = fs::read_to_string(&generated).unwrap();
 -    for n in [0, 1, 3] {
+-        let call = format!("unsafe {{ ::rp1_hal::spi::__on_interrupt::<{n}, 0>() }}");
 +    for n in [2, 5] {
-         let call = format!("unsafe {{ ::rp1_hal::spi::__on_interrupt::<{n}, 0>() }}");
++        let call = format!("unsafe {{ ::rp1_hal::spi::__on_interrupt::<{n}, {core}>() }}");
          assert_eq!(source.matches(&format!("{call};")).count(), 1);
          source = source.replace(&format!("{call};"), &format!("crate::device(|| {call});"));
+     }
 --- a/rp1-hal/src/gpio.rs
 +++ b/rp1-hal/src/gpio.rs
 @@ -257,8 +257,7 @@

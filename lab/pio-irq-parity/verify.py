@@ -15,6 +15,8 @@ def delta(a, b):
 
 
 def verify(data):
+    (owner,) = re.findall(r"\bPIO_C_READY core=([01])", data)
+    peer = 1 - int(owner)
     records = {}
     for marker, body in re.findall(r"\bPIO_C_(\w+) ([^\n]*)", data):
         fields = dict(re.findall(r"(\w+)=([^\s,]+)", body))
@@ -42,11 +44,11 @@ def verify(data):
         assert integer(end, "pass") == integer(end, "parked") == 1, end
         assert integer(end, "masks") == 0, end
         assert delta(integer(end, "end"), integer(end, "start")) < 30_000_000, end
-        assert integer(end, "stack_free") > 0 and integer(get("STACK", 0), "free") > 0
+        assert integer(end, "stack_free") > 0 and integer(get("STACK", peer), "free") > 0
         for line, bit in enumerate(LINES):
             row = get("FORCE", line)
             assert integer(row, "pre0") == integer(row, "pre1") == 0, row
-            assert integer(row, "p0") in (0, bit) and integer(row, "p1") == bit, row
+            assert integer(row, "p0") == integer(row, "p1") == bit, row
             assert integer(row, "quiet0") == integer(row, "quiet1") == 0, row
             assert integer(row, "entries") == 1 and integer(row, "cross") == 0, row
             assert integer(row, "status") == 0x100, row

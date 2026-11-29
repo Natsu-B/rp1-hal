@@ -108,7 +108,7 @@ def sweep(lines, boot):
         record(f"{boot}/sweep/{name}", not errors, f"{data} {errors}", irq - 19)
 
 
-def timing(lines, phase, boot):
+def timing(lines, phase, boot, core):
     inventory = collections.defaultdict(list)
     platform = {}
     regs = {}
@@ -147,7 +147,9 @@ def timing(lines, phase, boot):
                 samples[key] = f
             else:
                 spans[key].append(tuple(i(f, x) for x in ("irq", "entered", "exited")))
-    priorities = {21: 4, 24: 4, 27: 4, 53: 0, 57: 6}
+    priorities = {21: 4, 24: 4, 27: 4}
+    if core == 0:
+        priorities.update({53: 0, 57: 6})
     valid = set(inventory) == set(priorities) and set(platform) == {53, 57}
     valid = valid and all(len(inventory[n]) == 2 and all(p == prio for p, _ in inventory[n])
                           and inventory[n][-1][1] == 1 for n, prio in priorities.items())
@@ -239,7 +241,13 @@ def parity(lines, boot):
 
 terminals = {"bringup": "SPI25_AWAIT_START", "early": "ATTR_AWAIT_LINUX",
              "linux": "TAIL_AWAIT_REPEAT", "repeat": "SPI25_AWAIT_PARITY", "parity": "SPI25_FINISHED"}
-for boot in sys.argv[2:] or ["boot1", "boot2"]:
+labels = sys.argv[2:]
+expected_core = None
+if labels[:1] == ["--core"]:
+    expected_core = int(labels[1])
+    labels = labels[2:]
+for boot in labels or ["boot1", "boot2"]:
+    core = 0
     phases = {}
     for phase, terminal in terminals.items():
         try:
@@ -248,11 +256,14 @@ for boot in sys.argv[2:] or ["boot1", "boot2"]:
             assert lines.count(terminal) == 1 and lines[-1] == terminal, path
             phases[phase] = lines
             if phase == "early":
+                if expected_core is not None:
+                    core = i(unique(lines, "SPI25_OWNER"), "core")
+                    assert core == expected_core, core
                 sweep(lines, boot)
             if phase == "parity":
                 parity(lines, boot)
             elif phase != "bringup":
-                timing(lines, phase, boot)
+                timing(lines, phase, boot, core)
         except (AssertionError, KeyError, ValueError, OSError) as exc:
             record(f"{boot}/{phase}/evidence", False, f"{type(exc).__name__} {exc}")
     try:

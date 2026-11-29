@@ -15,7 +15,8 @@ use rp1_hal::{
     clocks::Clocks,
     gpio::{Input, PadConfig, Pin, Pull},
     pio::{
-        InitialOutput, Irq, PIO, PIOBuilder, PIOExt, Pins, UninitStateMachine, WaitError, pio_asm,
+        InitialOutput, Irq, PIO, PIOBuilder, PIOExt, Pins, PioPin, UninitStateMachine, WaitError,
+        pio_asm,
     },
     timer::{Deadline, Error, Instant, Timer, WaitTimer},
 };
@@ -25,7 +26,8 @@ use rp1_rt::{Proc0, Proc1, entry, shared};
 rp1_rt::bind!();
 type PingWord = u32;
 type Checked<T> = Result<T, &'static str>;
-type Sm<const N: u8> = UninitStateMachine<N, Irq<1, 3>>;
+const CORE: u8 = if cfg!(feature = "proc0") { 0 } else { 1 };
+type Sm<const N: u8> = UninitStateMachine<N, Irq<CORE, 3>>;
 
 const INTE: [usize; 2] = [0xf000_0150, 0xf000_015c];
 const INTF: usize = 4;
@@ -165,17 +167,28 @@ fn side_edge(drive: &mut Pin<12, rp1_hal::gpio::Output>, sense: &mut Pin<23, Inp
     seen && until(DEADLINE_US, || sense.is_low().unwrap())
 }
 
+#[cfg(not(feature = "proc0"))]
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let watermark = unsafe { stack_watermark::paint_core::<0>() };
     let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
-    let mut sense = p.pins.gpio23.into_input_with_pad(INPUT);
-    write(GPIO23_CTRL_SET, OEOVER_DISABLE);
-    let mut unconfigured = Some(p.pins.gpio12);
-    let mut active = None;
     log!("PIO_C_BOOT {}\n", sys.report).unwrap();
     p.proc1.launch(&mut core).unwrap();
     rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1).unwrap();
+    observe(p.pins.gpio12, p.pins.gpio23)
+}
+
+#[cfg(feature = "proc0")]
+#[entry(proc1)]
+fn main1(_: Proc1, p: rp1::Proc1Resources) -> ! {
+    observe(p.pins.gpio12, p.pins.gpio23)
+}
+
+fn observe(drive: Pin<12>, sense: Pin<23>) -> ! {
+    let watermark = unsafe { stack_watermark::paint_core::<{ 1 - CORE as usize }>() };
+    let mut sense = sense.into_input_with_pad(INPUT);
+    write(GPIO23_CTRL_SET, OEOVER_DISABLE);
+    let mut unconfigured = Some(drive);
+    let mut active = None;
     let mut last = 0;
     let mut completed = 0;
     loop {
@@ -216,7 +229,8 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         let run = FINISHED.get();
         if run != completed {
             log!(
-                "PIO_C_STACK run={run} core=0 free={}\n",
+                "PIO_C_STACK run={run} core={} free={}\n",
+                1 - CORE,
                 watermark.free_bytes()
             )
             .unwrap();
@@ -250,9 +264,11 @@ impl Peer {
 }
 
 unsafe extern "C" {
-    #[link_name = "__rp1_p1_PIO_0"]
+    #[cfg_attr(feature = "proc0", link_name = "__rp1_p0_PIO_0")]
+    #[cfg_attr(not(feature = "proc0"), link_name = "__rp1_p1_PIO_0")]
     fn generated_irq0();
-    #[link_name = "__rp1_p1_PIO_1"]
+    #[cfg_attr(feature = "proc0", link_name = "__rp1_p0_PIO_1")]
+    #[cfg_attr(not(feature = "proc0"), link_name = "__rp1_p1_PIO_1")]
     fn generated_irq1();
 }
 
@@ -273,7 +289,7 @@ fn install_probe_vectors() {
     struct VectorTable([u32; VECTOR_WORDS]);
     static mut PROBE: VectorTable = VectorTable([0; VECTOR_WORDS]);
 
-    // Proc1 alone owns this copy. Both candidate lines are disabled here.
+    // Only the PIO owner uses this copy. Both candidate lines are disabled here.
     unsafe {
         let current = read(VTOR) as *const u32;
         let probe = core::ptr::addr_of_mut!(PROBE).cast::<u32>();
@@ -294,7 +310,7 @@ fn interrupt<const LINE: u8>() {
     let index = usize::from(LINE);
     let status = read(INTE[index] + INTS);
     let source = if load(&FORCE) == u32::from(LINE) + 1 {
-        // Preserve the level until proc0 samples its own disabled NVIC line.
+        // Preserve the level until the peer samples its own disabled NVIC line.
         write(ICER, LINE_BITS[index]);
         status
     } else {
@@ -323,7 +339,7 @@ fn force(peer: &mut Peer, run: u32, line: usize) -> Checked<()> {
     let bit = LINE_BITS[line];
     let entries = load(&ENTRIES[line]);
     let other = load(&ENTRIES[1 - line]);
-    // Proc0 leaves both NVIC lines disabled, so pending bits from earlier
+    // The peer leaves both NVIC lines disabled, so pending bits from earlier
     // transfers can remain latched after their source is masked.
     peer.command(QUIET);
     let pre0 = peer.reply()?.0;
@@ -358,9 +374,14 @@ fn force(peer: &mut Peer, run: u32, line: usize) -> Checked<()> {
     let pending0 = pending0?.0;
     let count = load(&ENTRIES[line]) - entries;
     let cross = load(&ENTRIES[1 - line]) - other;
+    let (pre0, pre1, pending0, pending1, quiet0, quiet1) = if CORE == 0 {
+        (pre1, pre0, pending1, pending0, quiet1, quiet0)
+    } else {
+        (pre0, pre1, pending0, pending1, quiet0, quiet1)
+    };
     log!("PIO_C_FORCE run={run} line={line} start={start} isr={isr} clear={cleared} pre0={pre0:#x} pre1={pre1:#x} p0={pending0:#x} p1={pending1:#x} quiet0={quiet0:#x} quiet1={quiet1:#x} status={status:#x} entries={count} cross={cross}\n").unwrap();
     if !seen
-        || pending0 & !bit != 0
+        || pending0 != bit
         || pending1 != bit
         || quiet0 | quiet1 != 0
         || status != SM0_FLAG
@@ -574,37 +595,79 @@ fn sample<const N: u8>(
     result.map(|()| (sm, pins))
 }
 
+#[cfg(not(feature = "proc0"))]
 #[entry(proc1)]
-fn main1(core: Proc1, mut p: rp1::Proc1Resources) -> ! {
-    let watermark = unsafe { stack_watermark::paint() };
+fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let clocks =
         Clocks::wait_from_proc0(&core, rp1_hal::fugit::MicrosDurationU32::micros(10_000)).unwrap();
-    let (pio, sms) = p.pio.split_wait(&clocks).unwrap();
+    let mut ping = p.link.open().unwrap().ping;
+    exercise(
+        p.pio,
+        p.pins.gpio22,
+        p.pins.gpio13,
+        p.wait_timer,
+        &clocks,
+        |respond| {
+            let _ = ping.serve(1, respond).unwrap();
+        },
+    )
+}
+
+#[cfg(feature = "proc0")]
+#[entry(proc0)]
+fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
+    let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    log!("PIO_C_BOOT {}\n", sys.report).unwrap();
+    p.proc1.launch(&mut core).unwrap();
+    rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1).unwrap();
+    let mut ping = p.link.open().unwrap().ping;
+    exercise(
+        p.pio,
+        p.pins.gpio22,
+        p.pins.gpio13,
+        p.wait_timer,
+        &sys.clocks,
+        |respond| {
+            let _ = ping.serve(1, respond).unwrap();
+        },
+    )
+}
+
+fn exercise(
+    parts: rp1::PioParts,
+    input: PioPin<22>,
+    output: PioPin<13>,
+    mut timer: WaitTimer,
+    clocks: &Clocks,
+    mut serve: impl FnMut(&mut dyn FnMut(u32) -> u32),
+) -> ! {
+    let watermark = if CORE == 1 {
+        unsafe { stack_watermark::paint() }
+    } else {
+        unsafe { stack_watermark::paint_core::<0>() }
+    };
+    let (pio, sms) = parts.split_wait(clocks).unwrap();
     let mut sm0 = sms.sm0;
     let mut sm1 = sms.sm1;
     let mut sm2 = sms.sm2;
     let mut sm3 = sms.sm3;
-    let mut pins =
-        Pins::new()
-            .input(p.pins.gpio22, INPUT)
-            .output(p.pins.gpio13, OUTPUT, InitialOutput::Low);
+    let mut pins = Pins::new()
+        .input(input, INPUT)
+        .output(output, OUTPUT, InitialOutput::Low);
     install_probe_vectors();
-    let mut ping = p.link.open().unwrap().ping;
     let mut peer = Peer(0);
     let mut run = 0;
     log!(
-        "PIO_C_READY core=1 clk_hz={} divider=200:0 quantization_us=1\n",
+        "PIO_C_READY core={CORE} clk_hz={} divider=200:0 quantization_us=1\n",
         clocks.sys().raw()
     )
     .unwrap();
     loop {
         let mut triggered = false;
-        let _ = ping
-            .serve(1, |word| {
-                triggered = true;
-                word
-            })
-            .unwrap();
+        serve(&mut |word| {
+            triggered = true;
+            word
+        });
         if !triggered {
             continue;
         }
@@ -614,10 +677,10 @@ fn main1(core: Proc1, mut p: rp1::Proc1Resources) -> ! {
             force(&mut peer, run, 0)?;
             force(&mut peer, run, 1)?;
             for rx in [true, false] {
-                (sm0, pins) = sample(&pio, sm0, pins, &mut p.wait_timer, &mut peer, run, rx)?;
-                (sm1, pins) = sample(&pio, sm1, pins, &mut p.wait_timer, &mut peer, run, rx)?;
-                (sm2, pins) = sample(&pio, sm2, pins, &mut p.wait_timer, &mut peer, run, rx)?;
-                (sm3, pins) = sample(&pio, sm3, pins, &mut p.wait_timer, &mut peer, run, rx)?;
+                (sm0, pins) = sample(&pio, sm0, pins, &mut timer, &mut peer, run, rx)?;
+                (sm1, pins) = sample(&pio, sm1, pins, &mut timer, &mut peer, run, rx)?;
+                (sm2, pins) = sample(&pio, sm2, pins, &mut timer, &mut peer, run, rx)?;
+                (sm3, pins) = sample(&pio, sm3, pins, &mut timer, &mut peer, run, rx)?;
             }
             Ok::<_, &'static str>((sm0, sm1, sm2, sm3, pins))
         })();
@@ -639,7 +702,7 @@ fn main1(core: Proc1, mut p: rp1::Proc1Resources) -> ! {
     }
 }
 
-// Proc0 writes before launch and after proc1 publishes FINISHED.
+// The observer writes its stack record after the owner publishes FINISHED.
 fn write_log(args: core::fmt::Arguments<'_>) -> core::fmt::Result {
     struct Uart;
     impl core::fmt::Write for Uart {

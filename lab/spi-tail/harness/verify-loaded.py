@@ -112,19 +112,24 @@ def witness(data, mode, instance, platform):
     raise AssertionError("no in-scope IRQ57 stamp")
 
 
-def score(boot, data, mode):
+def score(boot, data, mode, core=0):
     begin, end = (one(data, "LOAD_" + edge) for edge in ("BEGIN", "END"))
     entries, requests = (delta(begin, end, key) for key in ("entries", "requests"))
     platform = {int(row["irq"]): row for row in rows(data, "ATTR_PLATFORM")}
     assert set(platform) == {53, 57} and platform[53]["entries"] == "0", platform
     assert begin["mode"] == end["mode"] == mode and end["gap_us"] == "3000", (begin, end)
-    assert entries >= 100 and requests >= 100, (begin, end)
+    if core == 0:
+        assert entries >= 100 and requests >= 100, (begin, end)
+    else:
+        assert entries == requests == 0, (begin, end)
     assert delta(begin, end, "duplicates") == delta(begin, end, "spurious") == 0, (begin, end)
     print(f"SCMI_WINDOW boot={boot.name} mode={mode} irq57={entries} requests={requests}")
     inventory = collections.defaultdict(list)
     for row in rows(data, "ATTR_IRQ"):
         inventory[number(row, "irq")].append((row["priority"], row["enabled"]))
-    priorities = {21: "4", 24: "4", 27: "4", 53: "0", 57: "6"}
+    priorities = {21: "4", 24: "4", 27: "4"}
+    if core == 0:
+        priorities.update({53: "0", 57: "6"})
     assert set(inventory) == set(priorities), inventory
     for irq, priority in priorities.items():
         a, b = inventory[irq]
@@ -155,12 +160,15 @@ def score(boot, data, mode):
                   and lo <= number(launch, "min") <= number(launch, "max") < hi
                   and launch["outside"] == "0")
         if mode == "default":
-            valid &= p99 <= 8 and worst <= 16 and number(row, "irq57") > 0
+            valid &= p99 <= 8 and worst <= 16 and (number(row, "irq57") > 0) == (core == 0)
         else:
             valid &= (worst <= 3 and row["irq57"] == row["deferred_entries"] == "0"
                       and number(row, "pending") > 0 and 0 < number(row, "scope_max") <= 600)
         try:
-            witness(data, mode, instance, number(platform[57], "worst_us"))
+            if core == 0:
+                witness(data, mode, instance, number(platform[57], "worst_us"))
+            else:
+                assert not rows(data, "ATTR_ISR")
         except (AssertionError, KeyError, ValueError) as exc:
             print(f"WITNESS_FAIL {exc}")
             valid = False
@@ -171,18 +179,23 @@ def score(boot, data, mode):
     return good
 
 
-def check(boot):
+def check(boot, core=None):
     good = True
     payloads = {}
-    for mode, terminal in [("ready", "SPI25_AWAIT_DEFAULT"),
-                           ("default", "SPI25_AWAIT_DEFERRED"),
-                           ("deferred", "SPI25_FINISHED")]:
+    phases = [("ready", "SPI25_AWAIT_DEFAULT")]
+    if core is None:
+        phases.extend([("default", "SPI25_AWAIT_DEFERRED"), ("deferred", "SPI25_FINISHED")])
+    else:
+        phases.append(("default", "SPI25_FINISHED"))
+    for mode, terminal in phases:
         try:
             data = (boot / f"{mode}.payload").read_text()
             assert data.splitlines()[-1] == terminal and data.splitlines().count(terminal) == 1
             payloads[mode] = data
             if mode != "ready":
-                good &= score(boot, data, mode)
+                if core is not None:
+                    assert number(one(data, "LOAD_CORE"), "core") == core
+                good &= score(boot, data, mode, core or 0)
         except (AssertionError, KeyError, ValueError, StopIteration, OSError) as exc:
             print(f"PAYLOAD_FAIL boot={boot.name} mode={mode} {type(exc).__name__} {exc}")
             good = False
@@ -197,7 +210,8 @@ def check(boot):
         snapshots = pads(data)
         initial = snapshots["window=init", "part=before"]
         bringup, = pads((boot / "bringup.payload").read_text()).values()
-        assert len(snapshots) == 6 and all(words == initial for words in snapshots.values())
+        expected = 6 if core is None else 4
+        assert len(snapshots) == expected and all(words == initial for words in snapshots.values())
         for pin in (0, 1, 2, 3, 12, 13, 14, 15, 24, 26):
             assert initial[pin] == bringup[pin] and int(initial[pin].split(":")[0], 16) & 31 != 8
         assert one("\n".join(line for line in data.splitlines() if "window=campaign" in line),
@@ -210,5 +224,10 @@ def check(boot):
 
 
 if __name__ == "__main__":
-    scores = [check(Path(boot)) for boot in sys.argv[1:]]
+    paths = sys.argv[1:]
+    core = None
+    if paths[:1] == ["--core"]:
+        core = int(paths[1])
+        paths = paths[2:]
+    scores = [check(Path(boot), core) for boot in paths]
     sys.exit(not scores or not all(scores))
