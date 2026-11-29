@@ -209,10 +209,14 @@ impl Fixture {
             ".wrap",
         );
         let auto = pio_asm!(
+            // Set the shift count without changing the stale bits under test.
+            "mov osr, osr",
             "out pins, 1",
             "out null, 31",
             ".wrap_target",
             "again:",
+            "mov y, status",
+            "jmp !y receive",
             "jmp !osre receive",
             "jmp again",
             "receive:",
@@ -224,7 +228,7 @@ impl Fixture {
         );
         let mut token = token;
         for (autopull, code, stale_offset) in
-            [(false, &manual.program, 8), (true, &auto.program, 6)]
+            [(false, &manual.program, 8), (true, &auto.program, 9)]
         {
             let program = pio.install(code).map_err(|_| "restart program")?;
             token = self.restart_sample(
@@ -272,9 +276,7 @@ impl Fixture {
             .pins(pins)
             .build(token)
             .map_err(|_| "restart build")?;
-        if !autopull {
-            set_echo_tx_comparator(0)?;
-        }
+        set_echo_tx_comparator(0)?;
         let entry = sm.instruction_address();
         let stale = entry + stale_offset;
         let instr = ctrl(0, false) - 8;
@@ -560,7 +562,15 @@ fn restart_echo<'program, 'pio>(
         "restart reuse completion",
     )?;
     reclaim(transfer, Ok(()))?;
-    until(|| rx.level() != 0, COMPLETION)?;
+    if until(|| rx.level() != 0, COMPLETION).is_err() {
+        log!(
+            "PIO_TX_ECHO_FAIL pc={} fdebug={}\n",
+            read(ctrl(0, false) - 12),
+            read(FDEBUG),
+        )
+        .unwrap();
+        return Err("restart missing echo");
+    }
     let value = rx.read().ok_or("restart missing echo")?;
     let expected = word(seed, 0);
     check(
