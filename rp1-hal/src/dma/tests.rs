@@ -32,6 +32,7 @@ pub(super) struct Fake {
     pub(super) tx_drain_words: u32,
     tx_disable_requested: bool,
     pub(super) tx_fifo: Option<VecDeque<u32>>,
+    pub(super) fstat_override: Option<u32>,
     pub(super) tx_osr: u32,
     pub(super) tx_isr: u32,
     pub(super) dropped_writes: u32,
@@ -76,6 +77,9 @@ impl Registers for Fake {
                 self.now as u32
             }
             FSTAT => {
+                if let Some(value) = self.fstat_override {
+                    return value;
+                }
                 let flags = *self.regs.get(&a).unwrap_or(&0);
                 if self.tx_fifo.as_ref().is_none_or(VecDeque::is_empty) {
                     flags | 0x0f00_0000

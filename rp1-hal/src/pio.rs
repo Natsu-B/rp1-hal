@@ -7,6 +7,7 @@ mod sm;
 
 #[cfg(feature = "pio-asm")]
 pub use ::pio::{pio_asm, pio_file};
+pub(crate) use fifo::level as fifo_level;
 pub use fifo::{Buffers, Polling, Rx, Tx, WaitError};
 #[cfg(test)]
 pub(crate) use irq_wait::FifoSource;

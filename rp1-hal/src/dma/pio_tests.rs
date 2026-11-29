@@ -584,3 +584,87 @@ fn with_running_tx(run: impl FnOnce(PioTx<'_, '_, 0>)) {
         run(tx.into_dma(sm.start().unwrap()));
     });
 }
+
+#[test]
+fn prefills_are_checked_before_any_group_member_is_enabled() {
+    use crate::{
+        clocks::Clocks,
+        pio::{PIOBuilder, PIOExt, PioParts, UninitStateMachine},
+        test_mmio::{Trace, record},
+    };
+    let mut trace = Trace::default();
+    trace
+        .registers
+        .extend([(0x4001_8018, 1), (0x4001_8020, 1), (0x4001_4018, 1 << 27)]);
+    record(trace, || {
+        let clocks = Clocks::for_test(50_000_000, 50_000_000);
+        let parts = unsafe {
+            PioParts::<3, _>::__new((
+                UninitStateMachine::<0>::__new(),
+                UninitStateMachine::<1>::__new(),
+            ))
+        };
+        let (pio, (a, b)) = parts.split_wait(&clocks).unwrap();
+        let program = pio.install(&::pio::pio_asm!("pull block").program).unwrap();
+        let (a, _, atx) = PIOBuilder::from_installed_program(&program)
+            .build(a)
+            .unwrap();
+        let (b, _, btx) = PIOBuilder::from_installed_program(&program)
+            .build(b)
+            .unwrap();
+        let (mut a, mut b) = (atx.into_dma(a), btx.into_dma(b));
+        let (mut ch0, mut ch1) = (
+            channel(),
+            Channel::<1, PioRequests> {
+                state: State::Idle,
+                gate: PioRequests::new(),
+                _local: PhantomData,
+            },
+        );
+        let pool = pool::fake_pool::<2>();
+        let mut lease0 = pool.lease(0, 4).unwrap();
+        let mut lease1 = pool.lease(1, 4).unwrap();
+        let mut io = fake();
+        let mut ta = ManuallyDrop::new(ch0.start_tx(&mut io, &mut lease0, &mut a).unwrap());
+        let mut tb = ManuallyDrop::new(ch1.start_tx(&mut io, &mut lease1, &mut b).unwrap());
+        io.fstat_override = Some(tx_empty(1));
+        let before = io.writes.len();
+        assert_eq!(
+            PioTransfer::sync_start_with(&mut io, &mut [&mut ta, &mut tb]),
+            Err(TxStartError::Empty)
+        );
+        assert_eq!(io.writes.len(), before);
+        io.fstat_override = Some(0);
+        let c1 = channel_base(1) + ch::INTSTATUS;
+        io.regs.insert(c1, int::CH_ABORTED);
+        assert_eq!(
+            PioTransfer::sync_start_with(&mut io, &mut [&mut ta, &mut tb]),
+            Err(TxStartError::Quarantined)
+        );
+        io.regs.insert(c1, int::CH_DISABLED);
+        assert_eq!(
+            PioTransfer::sync_start_with(&mut io, &mut [&mut ta, &mut tb]),
+            Err(TxStartError::Stopping)
+        );
+        assert_eq!(io.writes.len(), before);
+        io.regs.insert(c1, 0);
+        // A short payload can finish before the start. The claim and queued data remain.
+        io.stop(0, int::DMA_TFR_DONE);
+        assert_eq!(ta.poll(&mut io), Some(Ok(())));
+        io.regs.insert(CTRL, 4);
+        let before = io.writes.len();
+        assert_eq!(
+            PioTransfer::sync_start_with(&mut io, &mut [&mut ta, &mut tb]),
+            Ok(())
+        );
+        assert_eq!(&io.writes[before..], &[(CTRL, 0x307)]);
+        assert!(matches!(
+            ta.check_start(&mut io),
+            Err(TxStartError::AlreadyRunning)
+        ));
+        assert!(matches!(
+            tb.check_start(&mut io),
+            Err(TxStartError::AlreadyRunning)
+        ));
+    });
+}

@@ -86,7 +86,7 @@ fn forgetting_a_machine_keeps_its_program_reserved() {
         n: 0,
         program: &program,
         pins: Pins::new(),
-        run: Run::Running,
+        run: Cell::new(Run::Running),
     };
     core::mem::forget(machine);
     let error = program.uninstall().unwrap_err();
@@ -108,9 +108,9 @@ fn cancelled_machine_requires_restart_before_individual_or_group_start() {
             n,
             program: &program,
             pins: Pins::new(),
-            run: Run::Stopped,
+            run: Cell::new(Run::Stopped),
         };
-        let mut cancelled = machine(0);
+        let cancelled = machine(0);
         cancelled.cancel_tx();
         let sm = StateMachine::<0, Stopped>::from_machine(cancelled);
         let (sm, error) = sm.start().err().unwrap().into_parts();

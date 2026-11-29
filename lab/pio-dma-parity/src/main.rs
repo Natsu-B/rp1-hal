@@ -471,19 +471,14 @@ fn trial<'a, 'b, const SM: u8>(
         let samples = exchange(transfer, &mut tx, SM, inbound, n, seed, address, config)?;
         (running.stop(), tx, blocked, samples)
     } else {
-        let running = sm.start().map_err(|_| "TX SM start")?;
-        // Pause the pinless echo until the full-FIFO and masked-DREQ phases are armed.
-        let pio_ctrl = 0xf000_0000;
-        let enabled = read(pio_ctrl) & 0xf;
-        write(pio_ctrl, enabled & !(1 << SM));
         for _ in 0..8 {
             check(tx.write(PREFILL), "TX prefill")?;
         }
         check(level(SM, false) == 8, "blocked TX FIFO")?;
-        let mut tx = tx.into_dma(running);
-        let transfer = dma_error(dma.try_start_to_pio(lease, &mut tx), "start tx")?;
+        let mut tx = tx.into_dma(sm);
+        let mut transfer = dma_error(dma.try_start_to_pio(lease, &mut tx), "start tx")?;
         let (config, blocked) = mask_after_blocked(SM, address, 7)?;
-        write(pio_ctrl, enabled | (1 << (SM + 8)));
+        transfer.start().map_err(|_| "TX SM start")?;
         let samples = exchange(
             transfer,
             rx.try_cpu().ok_or("RX held")?,

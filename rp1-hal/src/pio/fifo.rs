@@ -1,4 +1,4 @@
-use super::{BASE, FLEVEL, FLEVEL2, FSTAT};
+use super::{BASE, FDEBUG, FLEVEL, FLEVEL2, FSTAT};
 use crate::timer::{self, Deadline, Instant, Timer};
 use crate::{read, write_relaxed};
 use core::marker::PhantomData;
@@ -59,7 +59,7 @@ impl From<timer::Error> for WaitError {
 /// An explicitly selected polling FIFO wait.
 pub struct Polling<'a, F>(&'a mut F);
 
-fn level(read: impl Fn(usize) -> u32, sm: u8, rx: bool, capacity: u8) -> u8 {
+pub(crate) fn level(mut read: impl FnMut(usize) -> u32, sm: u8, rx: bool, capacity: u8) -> u8 {
     if capacity == 0 {
         return 0;
     }
@@ -125,6 +125,12 @@ impl<const N: u8, I> Tx<N, I> {
 }
 
 impl<const N: u8, I> Rx<N, I> {
+    /// A blocking PUSH or autopush has stalled on a full RX FIFO.
+    /// Sticky until the stopped SM acknowledges RXSTALL or is rebuilt.
+    pub fn stalled(&self) -> bool {
+        read(FDEBUG) & (1 << N) != 0
+    }
+
     /// Pop a word immediately, returning None if no word is available.
     #[inline]
     pub fn read(&mut self) -> Option<u32> {

@@ -1,16 +1,17 @@
 use super::{
     __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, Lease, POLLING,
-    RawTransfer, State, channel_base, enabled, irq::Phase, observe, program_block, wait_block,
+    RawTransfer, State, channel_base, enabled, irq::Phase, observe, program_block, terminal_status,
+    wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
     pac::{
         PIO,
-        dw_axi_dmac::{MAX_BLOCK_TS, cfg2, ch, ctl_h, ctl_l},
+        dw_axi_dmac::{MAX_BLOCK_TS, cfg2, ch, ctl_h, ctl_l, int},
     },
     pio::{
         AUTOPULL, CTRL, FSTAT, INSTR, Machine, PINCTRL, Rx, SHIFTCTRL, SIDESET_COUNT, StateMachine,
-        Stopped, Tx, control_with, sm_reg, tx_empty, tx_full,
+        Stopped, Tx, control_with, fifo_level, sm_reg, tx_empty, tx_full,
     },
     scmi::Registers,
     timer::{self, Deadline, Timer, WaitTimer, read_instant},
@@ -20,6 +21,28 @@ use core::{marker::PhantomData, mem::ManuallyDrop};
 const DREQ_ENABLE: u32 = 1 << 31;
 const PULL_NOBLOCK: u32 = 0x8080;
 const MOV_OSR_NULL: u32 = 0xa0e3;
+
+/// Why a DMA-owned TX state machine could not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TxStartError {
+    /// The transfer reads an RX FIFO.
+    NotTx,
+    /// The TX SM has already been enabled.
+    AlreadyRunning,
+    /// This transfer is being cancelled or has been stopped.
+    Stopping,
+    /// A channel fault or an unproven stop prevents reuse.
+    Quarantined,
+    /// The SM must be reclaimed and restarted after a previous TX stop.
+    NeedsRestart,
+    /// No TX word has reached the FIFO yet.
+    Empty,
+    /// The system clock no longer matches the programmed divider.
+    Clock,
+    /// The group must contain two to four distinct SMs on the same PIO.
+    InvalidGroup,
+}
 
 /// Diagnostic counters for TX stop progress, excluding cleanup after retirement.
 /// Both counters saturate at `u16::MAX`.
@@ -336,17 +359,6 @@ impl<'program, 'pio, const N: u8, I> PioTx<'program, 'pio, N, I> {
     }
 }
 
-// Erase the SM's program and PIO lifetimes from PioTransfer.
-trait HaltTx {
-    fn cancel_tx(&mut self);
-}
-
-impl HaltTx for Machine<'_, '_> {
-    fn cancel_tx(&mut self) {
-        Machine::cancel_tx(self);
-    }
-}
-
 trait Fifo {
     const ENDPOINT: Endpoint;
     fn dma_capacity(&self) -> u8;
@@ -399,7 +411,7 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
         src: &'t mut Lease<'_>,
         tx: &'t mut PioTx<'_, '_, SM, I>,
     ) -> Result<PioTransfer<'t, CORE>, Error> {
-        self.start_fifo(io, src, &mut tx.fifo, Some(&mut tx.machine))
+        self.start_fifo(io, src, &mut tx.fifo, Some(&tx.machine))
     }
 
     /// Fill the lease with 32-bit words from an RX FIFO. Both endpoints remain borrowed
@@ -417,7 +429,7 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
         io: &mut impl Registers,
         lease: &'t mut Lease<'_>,
         fifo: &'t mut PioFifo<F>,
-        tx: Option<&'t mut dyn HaltTx>,
+        tx: Option<&'t Machine<'t, 't>>,
     ) -> Result<PioTransfer<'t, CORE>, Error> {
         let capacity = fifo.fifo.dma_capacity();
         self.start_pio(io, lease, &mut fifo.quarantined, capacity, F::ENDPOINT, tx)
@@ -430,7 +442,7 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
         quarantined: &'t mut bool,
         capacity: u8,
         endpoint: Endpoint,
-        tx: Option<&'t mut dyn HaltTx>,
+        tx: Option<&'t Machine<'t, 't>>,
     ) -> Result<PioTransfer<'t, CORE>, Error> {
         if *quarantined {
             return Err(Error::Busy);
@@ -483,7 +495,7 @@ pub struct PioTransfer<'t, const CORE: u8 = POLLING> {
     fifo_held: &'t mut bool,
     endpoint: Endpoint,
     capacity: u8,
-    tx: Option<&'t mut dyn HaltTx>,
+    tx: Option<&'t Machine<'t, 't>>,
     tx_cancelled: bool,
     tx_drain: TxDrain,
     memory: BusAddr,
@@ -499,6 +511,101 @@ enum Retirement {
 }
 
 impl<const CORE: u8> PioTransfer<'_, CORE> {
+    /// Snapshot the TX FIFO's fill level while the DMA claim remains held.
+    /// Returns `None` for RX transfers.
+    pub fn tx_fifo_level(&self) -> Option<u8> {
+        self.endpoint
+            .is_tx()
+            .then(|| fifo_level(crate::read, self.endpoint.sm, false, self.capacity))
+    }
+
+    /// Start a stopped TX SM once at least one word is queued.
+    /// The transfer keeps the channel, lease and SM. A short transfer may
+    /// have completed successfully already, provided its words are still queued.
+    pub fn start(&mut self) -> Result<(), TxStartError> {
+        let io = &mut Mmio;
+        let tx = self.check_start(io)?;
+        tx.enable_outputs();
+        let mask = 1 << self.endpoint.sm;
+        control_with(io, mask, 0, 0, mask);
+        Ok(())
+    }
+
+    /// Start two to four prefilled TX SMs on one PIO block. The enable bits
+    /// and divider restart bits are written together. If a transfer fails
+    /// validation, no member starts.
+    pub fn sync_start(transfers: &mut [&mut Self]) -> Result<(), TxStartError> {
+        Self::sync_start_with(&mut Mmio, transfers)
+    }
+
+    fn sync_start_with(
+        io: &mut impl Registers,
+        transfers: &mut [&mut Self],
+    ) -> Result<(), TxStartError> {
+        let [first, rest @ ..] = transfers else {
+            return Err(TxStartError::InvalidGroup);
+        };
+        if !(1..=3).contains(&rest.len()) {
+            return Err(TxStartError::InvalidGroup);
+        }
+        let pio = first.check_start(io)?.pio();
+        let mut mask = 1 << first.endpoint.sm;
+        for transfer in rest {
+            let tx = transfer.check_start(io)?;
+            let bit = 1 << transfer.endpoint.sm;
+            if mask & bit != 0 || !core::ptr::eq(pio, tx.pio()) {
+                return Err(TxStartError::InvalidGroup);
+            }
+            mask |= bit;
+        }
+        for transfer in transfers {
+            transfer.tx.unwrap().enable_outputs();
+        }
+        control_with(io, mask, 0, 0, mask);
+        Ok(())
+    }
+
+    fn check_start(&self, io: &mut impl Registers) -> Result<&Machine<'_, '_>, TxStartError> {
+        if !self.endpoint.is_tx() {
+            return Err(TxStartError::NotTx);
+        }
+        let raw = &self.raw;
+        let failed = matches!(self.retirement, Retirement::Failed(_))
+            || matches!(raw.result, Some(Err(Error::Aborted | Error::Bus(_))))
+            || *raw.state == State::Aborted;
+        let (enabled, status) = if self.retirement == Retirement::Retired {
+            (false, 0)
+        } else {
+            (enabled(io, raw.n), terminal_status::<CORE>(io, raw.n))
+        };
+        if failed || status & (int::ALL_ERR | int::CH_ABORTED) != 0 {
+            return Err(TxStartError::Quarantined);
+        }
+        let tx = self.tx.ok_or(TxStartError::Stopping)?;
+        if *raw.state == State::Stopping
+            || matches!(raw.result, Some(Err(_)))
+            || (status & int::CH_DISABLED != 0 && status & int::DMA_TFR_DONE == 0)
+        {
+            return Err(TxStartError::Stopping);
+        }
+        if !enabled && *raw.state == State::Active && status & int::DMA_TFR_DONE == 0 {
+            return Err(TxStartError::Quarantined);
+        }
+        if tx.needs_restart() {
+            return Err(TxStartError::NeedsRestart);
+        }
+        if !tx.is_stopped() {
+            return Err(TxStartError::AlreadyRunning);
+        }
+        if !tx.clock_is_current() {
+            return Err(TxStartError::Clock);
+        }
+        if io.read(FSTAT) & tx_empty(self.endpoint.sm) != 0 {
+            return Err(TxStartError::Empty);
+        }
+        Ok(tx)
+    }
+
     /// Observe payload completion and retirement of the PIO request once.
     /// `None` means proof is still missing, including after a cancellation request.
     /// An error can be reported before reclamation. Use [Self::try_reclaim] to return claims.

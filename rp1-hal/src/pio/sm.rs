@@ -6,7 +6,7 @@ use crate::{
     gpio::{self, PadConfig},
     read, write,
 };
-use core::marker::PhantomData;
+use core::{cell::Cell, marker::PhantomData};
 
 const CLKDIV: usize = 0;
 const EXECCTRL: usize = 4;
@@ -391,7 +391,7 @@ impl<'program, 'pio> PIOBuilder<'program, 'pio> {
             n,
             program,
             pins: self.pins,
-            run: Run::Stopped,
+            run: Cell::new(Run::Stopped),
         };
         machine.reset(pinctrl, execctrl);
         Ok(machine)
@@ -427,7 +427,7 @@ pub(crate) struct Machine<'program, 'pio> {
     n: u8,
     program: &'program InstalledProgram<'pio>,
     pins: Pins,
-    run: Run,
+    run: Cell<Run>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -446,25 +446,46 @@ impl Machine<'_, '_> {
     }
 
     #[inline(never)]
-    fn stop(&mut self) {
+    fn stop(&self) {
         self.output(false);
         control(0, 1 << self.n, 0, 0);
-        self.run = Run::Stopped;
+        self.run.set(Run::Stopped);
     }
 
-    pub(crate) fn halt(&mut self) {
-        if self.run == Run::Running {
+    pub(crate) fn halt(&self) {
+        if self.run.get() == Run::Running {
             self.stop();
         }
     }
 
-    pub(crate) fn cancel_tx(&mut self) {
+    pub(crate) fn cancel_tx(&self) {
         self.halt();
-        self.run = Run::NeedsRestart;
+        self.run.set(Run::NeedsRestart);
     }
 
     fn can_start(&self) -> bool {
-        self.run != Run::NeedsRestart
+        self.run.get() != Run::NeedsRestart
+    }
+
+    pub(crate) fn pio(&self) -> &super::PIO {
+        self.program.pio
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.run.get() == Run::Stopped
+    }
+
+    pub(crate) fn needs_restart(&self) -> bool {
+        !self.can_start()
+    }
+
+    pub(crate) fn clock_is_current(&self) -> bool {
+        self.pio().clocks.sys_current_strict()
+    }
+
+    pub(crate) fn enable_outputs(&self) {
+        self.output(true);
+        self.run.set(Run::Running);
     }
 
     fn clear_flags(&self) {
@@ -497,7 +518,7 @@ impl Machine<'_, '_> {
         write(sm_reg(self.n, INSTR), u32::from(self.program.offset));
         write(sm_reg(self.n, PINCTRL), pinctrl);
         write(sm_reg(self.n, EXECCTRL), execctrl);
-        self.run = Run::Stopped;
+        self.run.set(Run::Stopped);
     }
     #[inline(never)]
     fn release(&mut self) -> Pins {
@@ -546,7 +567,7 @@ impl<'program, 'pio, const N: u8, State> StateMachine<'program, 'pio, N, State> 
 }
 
 impl<'program, 'pio, const N: u8> StateMachine<'program, 'pio, N, Stopped> {
-    pub(crate) fn from_machine(mut machine: Machine<'program, 'pio>) -> Self {
+    pub(crate) fn from_machine(machine: Machine<'program, 'pio>) -> Self {
         machine.halt();
         Self {
             machine,
@@ -557,15 +578,12 @@ impl<'program, 'pio, const N: u8> StateMachine<'program, 'pio, N, Stopped> {
     /// Start or resume the SM, preserving its PC and FIFO contents.
     /// Returns `Precondition` if the system clock is no longer current or a
     /// cancelled or failed DMA TX requires [Self::restart] first.
-    pub fn start(
-        mut self,
-    ) -> Result<StateMachine<'program, 'pio, N, Running>, FreeError<Self, Error>> {
+    pub fn start(self) -> Result<StateMachine<'program, 'pio, N, Running>, FreeError<Self, Error>> {
         if !self.machine.can_start() || !self.machine.program.pio.clocks.sys_current_strict() {
             return Err(FreeError::new(self, Error::Precondition));
         }
-        self.machine.output(true);
+        self.machine.enable_outputs();
         control(1 << N, 0, 0, 1 << N);
-        self.machine.run = Run::Running;
         Ok(self.into_state())
     }
 
@@ -582,6 +600,11 @@ impl<'program, 'pio, const N: u8> StateMachine<'program, 'pio, N, Stopped> {
         clear_fifos(N, read(sm_reg(N, SHIFTCTRL)), write);
     }
 
+    /// Acknowledge RXSTALL after stopping and draining or clearing the RX FIFO.
+    pub fn clear_rx_stall(&mut self) {
+        write(FDEBUG, RXSTALL << N);
+    }
+
     /// Release a stopped SM and its GPIOs after taking back both FIFO handles.
     pub fn uninit<I>(mut self, _rx: Rx<N, I>, _tx: Tx<N, I>) -> (UninitStateMachine<N, I>, Pins) {
         let pins = self.machine.release();
@@ -592,7 +615,7 @@ impl<'program, 'pio, const N: u8> StateMachine<'program, 'pio, N, Stopped> {
 
 impl<'program, 'pio, const N: u8> StateMachine<'program, 'pio, N, Running> {
     /// Disconnect outputs and halt the SM. Call restart before starting at the entry again.
-    pub fn stop(mut self) -> StateMachine<'program, 'pio, N, Stopped> {
+    pub fn stop(self) -> StateMachine<'program, 'pio, N, Stopped> {
         self.machine.stop();
         self.into_state()
     }
@@ -623,10 +646,9 @@ macro_rules! group {
                 )+ {
                     return Err(FreeError::new(self, Error::Precondition));
                 }
-                $($sm.machine.output(true);)+
+                $($sm.machine.enable_outputs();)+
                 let mask = 0 $(| (1 << $n))+;
                 control(mask, 0, 0, mask);
-                $($sm.machine.run = Run::Running;)+
                 let ($($sm,)+) = self;
                 Ok(($($sm.into_state(),)+))
             }

@@ -57,7 +57,7 @@ mod pool;
 mod ring;
 use irq::Phase;
 use pio::Gate;
-pub use pio::{PioFifo, PioRequests, PioTransfer, PioTx, TxDrain};
+pub use pio::{PioFifo, PioRequests, PioTransfer, PioTx, TxDrain, TxStartError};
 use pool::EngineClaim;
 pub use pool::{Lease, Pool};
 #[cfg(feature = "unstable-ring-dma")]
