@@ -5,7 +5,7 @@ use rp1_hal::{
     fugit::{ExtU32, RateExtU32},
     gpio::{Input, Pin},
     log,
-    pwm::{Config, DutyTicks, Error, Output, Running},
+    pwm::{Config, Disabled, DutyTicks, Error, Irq, Output, Running},
     timer::{Alarm, Instant32, Timer, WaitTimer},
 };
 use rp1_rt::{
@@ -26,7 +26,7 @@ const UPDATES: u32 = UPDATES_PER_DUTY * DUTIES.len() as u32;
 const SAMPLES: usize = 100;
 const PRIORITY: u8 = 2;
 
-type Drive = Output<0, 0, 12, Running>;
+type Drive = Output<0, 0, 12, Running, Irq<1>>;
 #[derive(Clone, Copy)]
 struct Wave {
     first_rise: u32,
@@ -301,9 +301,9 @@ fn channel_registers(ch: usize) -> [u32; 4] {
 }
 
 fn disable<const C: u8, const P: u8, const S: u8>(
-    output: Output<0, C, P, Running>,
+    output: Output<0, C, P, Running, Irq<1>>,
     sense: &mut Pin<S, Input>,
-) -> Option<Output<0, C, P>> {
+) -> Option<Output<0, C, P, Disabled, Irq<1>>> {
     match output.disable() {
         Ok(output) => Some(output),
         Err(error) => {
@@ -414,7 +414,7 @@ fn sweep(pin: &mut Pin<22, Input>) -> Sweep {
 }
 
 fn convention(
-    mut output: Output<0, 0, 12>,
+    mut output: Output<0, 0, 12, Disabled, Irq<1>>,
     sense: &mut Pin<22, Input>,
     wait: &mut WaitTimer,
     nonce: u32,

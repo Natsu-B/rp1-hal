@@ -493,5 +493,5 @@ fn observe(_core: Proc1, mut p: rp1::Proc1Resources) -> ! {
     p.irq.TIMER_1.set_priority(Priority::control::<2>());
     p.irq.TIMER_1.enable();
     inventory(1, &[27]);
-    idle_probe::observe()
+    idle_probe::observe::<false>()
 }
