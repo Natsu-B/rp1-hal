@@ -208,3 +208,53 @@ impl<const N: u8, const C: u8, I> Channel<N, C, Running, I> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Pwm1 {
+        raw: u32,
+        enabled: u32,
+    }
+
+    impl Registers for Pwm1 {
+        fn read(&mut self, address: usize) -> u32 {
+            assert_eq!(address, base(1) + INTR);
+            self.raw
+        }
+
+        fn write(&mut self, address: usize, value: u32) {
+            match address - base(1) - INTE {
+                SET => self.enabled |= value,
+                CLR => self.enabled &= !value,
+                _ => panic!("unexpected PWM write"),
+            }
+        }
+    }
+
+    #[test]
+    fn service_preserves_reload_latch_and_other_channel() {
+        let mine = RELOAD0 << 2;
+        let peer = RELOAD0 << 1;
+        let mut io = Pwm1 {
+            raw: peer,
+            enabled: peer,
+        };
+        let mut source = ReloadSource::new(1);
+        assert_eq!(source.arm(&mut io, mine), Ok(true));
+        assert_eq!(source.service(&mut io), 0);
+        assert_eq!(io.enabled, peer | mine);
+
+        io.raw |= mine;
+        assert_eq!(source.service(&mut io), mine);
+        assert_eq!(io.raw, peer | mine);
+        assert_eq!(io.enabled, peer);
+        assert_eq!(source.service(&mut io), 0);
+
+        assert_eq!(source.arm(&mut io, mine), Ok(true));
+        source.retire(&mut io);
+        assert_eq!(source.service(&mut io), 0);
+        assert_eq!(io.enabled, peer);
+    }
+}

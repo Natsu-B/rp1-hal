@@ -78,6 +78,8 @@ jobs:
           - { package: gpio-link-scan }
           - { package: pwm-loopback }
           - { package: pwm-loopback, name: motor-api, features: --features motor-api }
+          - { package: pwm-loopback, name: reload, features: --features reload-test }
+          - { package: pwm-loopback, name: reload-swapped, features: --features reload-swapped }
           - { package: timer-parity }
           - { package: motor-irq-baseline, name: proc0-alarm0, alarm: '0:0' }
           - { package: motor-irq-baseline, name: proc0-alarm1, alarm: '0:1' }
@@ -89,6 +91,7 @@ jobs:
           - { package: pio-parity, name: motion-pwm, features: --features motion-pwm }
           - { package: pio-sm-parity }
           - { package: pio-irq-parity }
+          - { package: pio-irq-parity, name: proc0, features: --features proc0 }
           - { package: pio-dma-parity }
           - { package: pio-dma-parity, name: tx-probe, features: --features tx-probe }
           - { package: pio-dma-parity, name: tx-campaign, features: --features tx-campaign }
