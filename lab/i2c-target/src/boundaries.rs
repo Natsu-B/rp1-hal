@@ -71,6 +71,7 @@ pub(super) fn controller(instance: u8, sync: &mut Sync) {
     let peer = 5 - instance;
     let dw = Dw::new(instance);
     dw.write(TAR, 0x2d);
+    sync.meet();
     for pair in Pair::ALL {
         for restart in [false, true] {
             let count = if restart { 1 } else { TRIALS };
@@ -148,23 +149,23 @@ fn observe_boundary(dw: Dw, pair: Pair, restart: bool, end: Deadline) -> u32 {
         } else {
             fifo == if pair.first_read() { 1 } else { 2 }
         };
-        if pending {
+        if pending || Timer::new().now() >= end.instant() {
             let boundary = if restart { RESTART_DET } else { STOP_DET };
             let active = dw.read(STATUS) & TARGET_ACTIVE != 0;
-            if raw & (STOP_DET | RESTART_DET) != boundary || !active {
+            if !pending || raw & (STOP_DET | RESTART_DET) != boundary || !active {
                 log!(
-                    "TARGET_BOUNDARY_FAILURE pair={:?} restart={} raw={} active={}\n",
+                    "TARGET_BOUNDARY_FAILURE pair={:?} restart={} raw={} active={} fifo={}\n",
                     pair,
                     u8::from(restart),
                     raw,
-                    u8::from(active)
+                    u8::from(active),
+                    fifo,
                 )
                 .unwrap();
                 panic!("target raw boundary");
             }
             return raw;
         }
-        assert!(Timer::new().now() < end.instant());
     }
 }
 
@@ -177,6 +178,8 @@ pub(super) fn target(
     general_call: bool,
 ) {
     let dw = Dw::new(instance);
+    // Proc1 reaches the fixture before Linux triggers the phase on proc0.
+    sync.meet();
     for pair in Pair::ALL {
         for restart in [false, true] {
             let count = if restart { 1 } else { TRIALS };
