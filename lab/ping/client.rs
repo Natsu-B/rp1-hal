@@ -153,10 +153,11 @@ pub fn run(args: &[String]) -> Result<()> {
             };
             for seq in 0..10 {
                 let sample = client.call(&command, CALL_TIMEOUT)?;
-                let elapsed = sample & 0xffff;
+                let elapsed = sample & 0xff;
+                let bell_ack_by = (sample >> 8) & 0xff;
                 let flags = sample >> 16;
                 println!(
-                    "GPIO_PROBE mode={step} seq={seq} elapsed_us={elapsed} flags={flags:#04x}"
+                    "GPIO_PROBE mode={step} seq={seq} elapsed_us={elapsed} bell_ack_by_us={bell_ack_by} flags={flags:#04x}"
                 );
             }
             println!(
