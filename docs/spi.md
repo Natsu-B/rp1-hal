@@ -1,12 +1,11 @@
 # SPI master
 
-STATIC. SPI0/1/3 use `spi.blocking(&mut p.wait_timer)` for synchronous
+STATIC. SPI0/1/2/3/5 use `spi.blocking(&mut p.wait_timer)` for synchronous
 embedded-hal 1.0 `SpiBus<u8 | u16 | u32>` and `SpiDevice`. The IRQ binding
 and wait alarm belong to the declaring core. When the same core declares
 `spi0` and `wait_timer`, the generator emits the ISRAM dispatcher and
 returns `rp1::Spi0Parts` with the IRQ capability. All supported controllers offer
-the same synchronous traits through explicit `spi.polling()`. SPI2 and SPI5 also offer
-managed IRQ waits on proc0. Their proc1 declarations use polling.
+the same synchronous traits through explicit `spi.polling()`.
 
 ```toml
 [package.metadata.rp1]
@@ -175,6 +174,13 @@ the RP1 `+0x108` output gate and unmasks the selected sources.
 | SPI2 | HW, proc0 IRQ21, detached SRL, deadline and re-arm, and unchanged GPIO CTRL and PADS. |
 | SPI3 | HW, DW SSI loopback, RX/TX IRQs and deadline re-arm. The 1 MHz idle-lag gate failed on one of two original boots (17 µs against 3 µs). |
 | SPI5 | HW, proc0 IRQ24, detached SRL, deadline and re-arm, and unchanged GPIO CTRL and PADS. |
+
+**HW · proc1 diagnostic.** An actual TX-empty source at each controller
+raised IRQ21 or IRQ24 only when its +0x108 output gate was open. The closed
+stage had 0/3 hits and the open stage had 3/3 hits for each controller.
+Detached SRL qualified byte exchange, deadline re-arm and wire-idle
+return on proc1. The proof keeps the alternate functions detached because
+the bench shares GPIO2/3 with I²C and GPIO14/15 with UART0.
 
 HW (2026-11-29, one cold boot). The unloaded regression covered 9,000
 flushes per controller at 100 kHz and 1 MHz. The maximum residual was

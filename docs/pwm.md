@@ -146,8 +146,26 @@ C3=GPIO15/a0 or GPIO19/a3. The UART0 logger owns GPIO14/15, so use GPIO18/19 for
 channels when logging. The current GPIO API owns only bank 0 (GPIO0..27); PWM1 has no
 bank-0 output. `pwm1 = {}` allows internal channel diagnostics, with no fabricated pin
 route. GPIO28..53 remain Linux board lines; routing PWM1 externally needs a separate board
-ownership design (for example the fan on GPIO45). FIFO/DMA, interrupts, inversion, phase
+ownership design (for example the fan on GPIO45). FIFO/DMA, inversion, phase
 control and alternate waveform modes are outside this driver's current API.
+
+## Reload wait
+
+**STATIC.** A same-core `wait_timer` gives PWM0 IRQ5 or PWM1 IRQ41 to the
+HAL. Call `output.wait_reload_until(&mut p.wait_timer, end)` on a running
+channel or output. The first probe clears that channel's old reload latch.
+The ISR masks the selected source and signals WFE. Thread mode observes
+the retained latch, and multiple reloads during a wait can coalesce.
+Timeout retires the interrupt enable and leaves the channel running.
+
+**HW · diagnostic.** PWM0 on proc1 and PWM1 on proc0 each delivered
+reloads from all four channels at 1 kHz, with deadline retirement and re-arm
+during Linux idle and load. The counters ran with their pads detached.
+
+Call `wait_reload_polling_until(end)` for explicit polling of the same
+latch. Set `custom_pwm0_handler = true` or `custom_pwm1_handler = true` to
+own the raw block vector. A custom interrupt and polling must use separate
+reload sources.
 
 ## Register evidence
 
@@ -164,6 +182,7 @@ does not constitute a HW test of this implementation.
 | CHAN0..3_RANGE +0x18 + C*0x10 | unsigned 32-bit counter limit | same, `chanN_range` |
 | CHAN0..3_PHASE +0x1c + C*0x10 | zero phase | same, `chanN_phase` |
 | CHAN0..3_DUTY +0x20 + C*0x10 | unsigned 32-bit compare | same, `chanN_duty` |
+| INTR +0x54 | W1C reload flags at bits 5 through 8. A wait clears only its channel at entry. | same, `intr` |
 | INTE +0x58; INTF +0x5c | zero masks interrupts and clears forced sources | same, `inte`, `intf` |
 | RESETS CTRL1 CLR 0x40017004 | clear bit 4 (PWM0) / bit 5 (PWM1) | `peripherals/resets.toml`, `ctrl1`, alias layout |
 | RESETS DONE1 0x4001401c | corresponding bit high before PWM access | same, `done1`; PWM1 fields have reverse-engineered STATIC provenance |

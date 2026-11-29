@@ -34,7 +34,7 @@ STATIC。数値が小さいほど先に実行される。各コアの NVIC は�
 | 0 | proc0 PCIE_OUT (53) | PERSTn 検出時に共有窓を Lost として公開 |
 | 1 | 両コアの構成可能 fault | 終端の記録と封じ込め |
 | 2–4 | 宣言したコアの制御 IRQ | 例: 周期アラーム、PWM |
-| 4 | 所有コアの wait alarm、生成 UART/SPI/I²C/ADC ハンドラ（SPI2 / SPI5 は proc0）、proc1 の管理 PIO_0/PIO_1 ハンドラ、raw IRQ の既定値 | deadline 通知とデバイス待機の解除 |
+| 4 | 所有コアの wait alarm、生成 UART/SPI/I²C/ADC/PWM ハンドラ、所有コアの管理 PIO_0/PIO_1 ハンドラ、raw IRQ の既定値 | deadline 通知とデバイス待機の解除 |
 | 5 | ドアベル専用の生成 IO_BANK0 (0) | Linux からのドアベルを ack し、スレッドを起こす |
 | 2–5 | アプリハンドラと生成ドアベルが共有する IO_BANK0 (0) | 共用する GPIO に必要な優先度を設定する |
 | 6 | proc0 PROC_MISC (57) | SCMI クロック要求を処理して Linux に応答 |

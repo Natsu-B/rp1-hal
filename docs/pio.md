@@ -40,7 +40,7 @@ program.uninstall().unwrap();
 their own retries. Use `Buffers::OnlyTx` or `Buffers::OnlyRx` to join the FIFOs.
 
 **STATIC.** `read` and `write` are immediate. Select `polling()` for
-an explicit busy wait. With a proc1 PIO declaration and its own `wait_timer`,
+an explicit busy wait. With a PIO declaration and a same-core `wait_timer`,
 `blocking(&mut wait_timer)` uses PIO_0 and WFE. Call `on_irq1()` on the
 blocking adapter to select PIO_1 for that operation.
 A disabled FIFO returns `Disabled` even if the deadline has expired. An
