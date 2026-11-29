@@ -31,13 +31,6 @@ const RESET_TIMEOUT_US: u32 = 1_000;
 const BASE: usize = 0xf000_0000;
 pub(crate) const CTRL: usize = BASE;
 pub(crate) const FSTAT: usize = BASE + 4;
-pub(crate) const fn tx_full(n: u8) -> u32 {
-    1 << (16 + n)
-}
-
-pub(crate) const fn tx_empty(n: u8) -> u32 {
-    1 << (24 + n)
-}
 const FDEBUG: usize = BASE + 8;
 const FLEVEL: usize = BASE + 0x0c;
 const FLEVEL2: usize = BASE + 0x10;
@@ -46,6 +39,14 @@ const IRQ0_INTE: usize = BASE + 0x150;
 const IRQ0_INTF: usize = BASE + 0x154;
 const IRQ1_INTE: usize = BASE + 0x15c;
 const IRQ1_INTF: usize = BASE + 0x160;
+
+pub(crate) const fn tx_full(n: u8) -> u32 {
+    1 << (16 + n)
+}
+
+pub(crate) const fn tx_empty(n: u8) -> u32 {
+    1 << (24 + n)
+}
 
 pub(crate) const fn sm_reg(n: u8, offset: usize) -> usize {
     BASE + 0xcc + 0x20 * n as usize + offset

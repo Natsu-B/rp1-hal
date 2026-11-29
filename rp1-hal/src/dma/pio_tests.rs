@@ -383,7 +383,7 @@ fn tx_cancel_drains_with_dreq_and_retires_the_request_before_reuse() {
         io.tx_drain_words = 3;
         io.regs.insert(FSTAT, 1 << 16);
         io.regs.insert(sm_reg(0, 8), 1 << 17);
-        io.regs.insert(sm_reg(0, 20), (1 << 29) | 12 << 10);
+        io.regs.insert(sm_reg(0, PINCTRL), (1 << 29) | (12 << 10));
         assert_eq!(
             transfer.cancel(&mut io, Error::Cancelled),
             Err(Error::Recovering)
@@ -397,7 +397,7 @@ fn tx_cancel_drains_with_dreq_and_retires_the_request_before_reuse() {
         );
         assert_eq!(io.tx_drain_words, 0);
         assert_eq!(io.read(sm_reg(0, 8)), 1 << 17);
-        assert_eq!(io.read(sm_reg(0, 20)), (1 << 29) | 12 << 10);
+        assert_eq!(io.read(sm_reg(0, PINCTRL)), (1 << 29) | (12 << 10));
         assert_eq!(
             transfer.tx_drain(),
             TxDrain {

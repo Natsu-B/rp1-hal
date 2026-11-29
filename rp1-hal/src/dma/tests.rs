@@ -1,5 +1,6 @@
 extern crate std;
 use super::*;
+use crate::pio::{FSTAT, INSTR, PINCTRL, SHIFTCTRL, sm_reg};
 use std::{
     collections::{BTreeMap, VecDeque},
     vec::Vec,
@@ -60,7 +61,7 @@ impl Registers for Fake {
                 self.now += 1;
                 self.now as u32
             }
-            0xf000_0004 => {
+            FSTAT => {
                 let flags = *self.regs.get(&a).unwrap_or(&0);
                 if self.tx_fifo.as_ref().is_none_or(VecDeque::is_empty) {
                     flags | 0x0f00_0000
@@ -131,23 +132,23 @@ impl Registers for Fake {
                     .entry(BASE + common::COMMON_INTSTATUS)
                     .or_default() &= !v;
             }
-            0xf000_00dc if self.tx_drain_words != 0 => {
+            _ if a == sm_reg(0, INSTR) && self.tx_drain_words != 0 => {
                 assert_eq!(v, 0x8080);
                 assert!(self.tx_disable_requested);
                 assert_ne!(self.read(0xf000_00e4) & (1 << 31), 0);
-                assert_ne!(self.read(0xf000_0004) & (1 << 16), 0);
-                assert_eq!(self.read(0xf000_00d4) & (1 << 17), 0);
-                assert_eq!(self.read(0xf000_00e0) >> 29, 0);
+                assert_ne!(self.read(FSTAT) & (1 << 16), 0);
+                assert_eq!(self.read(sm_reg(0, SHIFTCTRL)) & (1 << 17), 0);
+                assert_eq!(self.read(sm_reg(0, PINCTRL)) >> 29, 0);
                 self.tx_drain_words -= 1;
                 if self.tx_drain_words == 0 {
                     self.stop(0, int::CH_DISABLED);
                 }
             }
-            0xf000_00dc if self.tx_fifo.is_some() => {
+            _ if a == sm_reg(0, INSTR) && self.tx_fifo.is_some() => {
                 assert_eq!(self.read(BASE + common::CHEN) & 1, 0);
                 assert_eq!(self.read(0xf000_00e4), 0);
-                assert_eq!(self.read(0xf000_00d4) & (1 << 17), 0);
-                assert_eq!(self.read(0xf000_00e0) >> 29, 0);
+                assert_eq!(self.read(sm_reg(0, SHIFTCTRL)) & (1 << 17), 0);
+                assert_eq!(self.read(sm_reg(0, PINCTRL)) >> 29, 0);
                 match v {
                     0x8080 => self.tx_osr = self.tx_fifo.as_mut().unwrap().pop_front().unwrap(),
                     0xa0e3 => self.tx_osr = 0,
