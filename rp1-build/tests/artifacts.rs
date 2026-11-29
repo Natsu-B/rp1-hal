@@ -630,9 +630,10 @@ fn in_tree_declarations_have_stable_notes() {
             ("Control".into(), TypeInfo::of::<[u32; 16]>()),
             ("Bulk".into(), TypeInfo::of::<[u32; 262144]>()),
         ]);
-        // Keep the pre-subset fixture byte-for-byte, including its declaration hash.
+        // Keep the historical DMA declaration shape for the wire-format snapshots.
         if let Some(rp1_build::metadata::Instance::Dma(dma)) = d.proc1.instances.get_mut("dma") {
             dma.channels = None;
+            dma.irq = None;
         }
         let hash = d.declaration_hash().unwrap();
         let note = wire::descriptor(&name, &version, &d, hash, [0; 20]).unwrap();

@@ -55,6 +55,9 @@ pub struct PioSelection {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct DmaChannels {
+    /// Defaults to IRQ delivery on a verified owner with a wait timer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub irq: Option<bool>,
     /// Omitted in legacy declarations, which grant all eight channels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<u8>>,

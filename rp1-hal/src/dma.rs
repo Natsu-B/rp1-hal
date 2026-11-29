@@ -38,8 +38,8 @@
 //! the same stop and quarantines the slots if it cannot prove quiescence. A forgotten transfer
 //! leaves its pool claims and the channel's in-flight state intact.
 //!
-//! The IRQ40 fixture uses a core-local capability. Ordinary declarations can use
-//! explicit polling for completion. Thread-mode cancellation can use the timer IRQ.
+//! Declaring DMA and a wait timer on a verified core binds IRQ40 for WFE waits and
+//! terminal wakers. Set `dma.irq = false` for polling-only firmware.
 use crate::{
     clocks::Clocks,
     linux_blocks::Mmio,
@@ -370,7 +370,7 @@ pub fn __stop_until(
     end.check(Timer::new().now())?;
     let limit = Deadline::after_ticks(entered, CLEANUP_US)?;
     let end = Deadline::at(end.instant().min(limit.instant()));
-    // IRQ40 is unverified. The timer wakes at the capped deadline even if no DMA event occurs.
+    // The timer bounds the stop recheck even if there is no DMA event.
     match context.wait_until(end, || match stop() {
         Err(Error::Recovering) => None,
         result => Some(result),

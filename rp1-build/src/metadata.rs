@@ -573,6 +573,7 @@ impl Declaration {
         self.stack_size(0)?;
         self.stack_size(1)?;
         self.validate_ownership()?;
+        crate::driver_irq::dma_irq_owner(self)?;
         if self.has_link_wake() && !(self.proc0.host_irq || self.proc1.host_irq) {
             return Err("IRQ link requires host_irq = true on its vector owner".into());
         }

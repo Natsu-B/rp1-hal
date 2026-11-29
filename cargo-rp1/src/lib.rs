@@ -1070,7 +1070,7 @@ mod tests {
                         check_irq_tables(&object::File::parse(bytes.as_slice()).unwrap(), &note);
                     let owned = (irq == 0 && gpio_irq)
                         || match core {
-                            0 => [19, 21, 26, 53, 57].contains(&irq),
+                            0 => [19, 21, 26, 40, 53, 57].contains(&irq),
                             _ => [27, 41, 43, 52].contains(&irq),
                         };
                     assert_eq!(result.is_ok(), owned, "proc{core} IRQ{irq}: {result:?}");
@@ -1088,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn dma_irq_fixture_admits_only_the_marked_owner() {
+    fn dma_irq_admits_only_the_declaring_owner() {
         let decl: rp1_build::metadata::Declaration =
             toml::from_str("schema=3\n[proc0]\ndma={}").unwrap();
         let desc = rp1_build::wire::descriptor("test", "0.1.0", &decl, [0; 32], [0; 20]).unwrap();
@@ -1102,7 +1102,7 @@ mod tests {
                 let file = object::File::parse(bytes.as_slice()).unwrap();
                 assert_eq!(
                     check_irq_tables(&file, &note).is_ok(),
-                    fixture == Some(&[0]) && core == 0
+                    (fixture.is_none() || fixture == Some(&[0])) && core == 0
                 );
             }
         }

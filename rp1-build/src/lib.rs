@@ -355,6 +355,7 @@ fn resources(
     shm: &metadata::ShmLayout<'_>,
 ) -> Result<String> {
     let dma_fixture = driver_irq::dma_fixture(d)?;
+    let dma_owner = dma_fixture.or(driver_irq::dma_irq_owner(d)?);
     let elf_note = wire::elf_note(note);
     let mut s = format!(
         "pub mod rp1 {{\n#[used] #[unsafe(link_section = \".note.rp1\")] static NOTE: [u8;{}] = {:?};\n#[used] #[unsafe(link_section = \".rp1.dtbo\")] static OVERLAY: [u8;include_bytes!(concat!(env!(\"OUT_DIR\"),\"/rp1-app.dtbo\")).len()] = *include_bytes!(concat!(env!(\"OUT_DIR\"),\"/rp1-app.dtbo\"));\n",
@@ -492,13 +493,19 @@ fn resources(
                 }}"
             )?;
         }
-        let dma_irq = dma_fixture == Some(index);
+        let dma_irq = dma_owner == Some(index);
         if dma_irq {
+            let dispatch = format!("unsafe {{ ::rp1_hal::dma::Irq::<{index}>::__on_interrupt() }}");
+            let handler = if dma_fixture == Some(index) {
+                format!("crate::observe_irq(|| {dispatch});")
+            } else {
+                format!("{dispatch};")
+            };
             s.push_str(&format!(
                 "#[unsafe(export_name = \"__rp1_p{index}_DMA\")]\n\
                  #[unsafe(link_section = \".isram.text.__rp1_p{index}_DMA\")]\n\
                  unsafe extern \"C\" fn dma_wait_proc{index}() {{\n\
-                     crate::observe_irq(|| unsafe {{ ::rp1_hal::dma::Irq::<{index}>::__on_interrupt() }});\n\
+                     {handler}\n\
                  }}\n"
             ));
         }
@@ -574,6 +581,7 @@ fn resources(
             writeln!(s, "pub gpio{pin}: ::rp1_hal::{ty}<{pin}>,")?;
         }
         let lines: Vec<_> = board::irq_routes_for(index)
+            .filter(|line| line.irq != board::DMA_IRQ)
             .filter(|line| {
                 !managed
                     .iter()
@@ -1333,17 +1341,40 @@ mod tests {
     }
 
     #[test]
-    fn unverified_irqs_stay_unexposed_with_a_wait_timer() {
+    fn dma_wait_defaults_to_the_verified_owner_and_can_be_disabled() {
         for core in 0..2 {
             let input = format!("[proc{core}]\nwait_timer='ALARM1'\ndma={{}}");
-            let decl: metadata::Declaration = toml::from_str(&input).unwrap();
-            decl.validate().unwrap();
-            let source = resources(&decl, &[], &decl.shm_layout().unwrap()).unwrap();
-            assert_eq!(irq_fields(&source, core), "");
+            let declare = |input: &str| -> Result<String> {
+                let decl: metadata::Declaration = toml::from_str(input)?;
+                decl.validate()?;
+                resources(&decl, &[], &decl.shm_layout()?)
+            };
+            let source = declare(&input).unwrap();
+            assert!(source.contains(&format!("pub dma_irq: ::rp1_hal::dma::Irq<{core}>")));
+            assert!(source.contains(&format!("__rp1_p{core}_DMA")));
+            assert!(!source.contains(&format!("__rp1_p{}_DMA", 1 - core)));
+            assert!(!source.contains("DMA_IRQ_FIXTURE"));
+            assert!(!source.contains("crate::observe_irq"));
             assert!(!source.contains("impl sealed::Admitted for DMA"));
-            assert!(!source.contains(&format!("export_name = \"__rp1_p{core}_DMA\"")));
-            assert!(board::irq_routes().all(|line| line.name != "DMA"));
+            assert_eq!(irq_fields(&source, core), "");
 
+            for polling in [
+                format!("[proc{core}]\ndma={{}}"),
+                input.replace("dma={}", "dma={irq=false}"),
+            ] {
+                let source = declare(&polling).unwrap();
+                assert!(!source.contains("pub dma_irq:"));
+                assert!(!source.contains(&format!("__rp1_p{core}_DMA")));
+                assert!(source.contains("pub ch0: ::rp1_hal::dma::Channel<0>,"));
+            }
+            assert!(declare(&format!("[proc{core}]\ndma={{irq=true}}")).is_err());
+        }
+    }
+
+    #[test]
+    fn unverified_irqs_stay_unexposed_with_a_wait_timer() {
+        for core in 0..2 {
+            let input = format!("[proc{core}]\nwait_timer='ALARM1'");
             for (n, reason) in [
                 (4, "is slave-only"),
                 (6, "has no bank-0 pins"),

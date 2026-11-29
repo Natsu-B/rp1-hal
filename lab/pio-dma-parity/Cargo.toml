@@ -34,7 +34,7 @@ timer = ["ALARM0"]
 
 [package.metadata.rp1.proc1]
 pio = { sms = [0, 1, 2, 3], pins = [12, 22] }
-dma = { channels = [0, 7], pool = { slots = 1, bytes = 1040 } }
+dma = { irq = false, channels = [0, 7], pool = { slots = 1, bytes = 1040 } }
 wait_timer = "ALARM1"
 
 [[package.metadata.rp1.shm]]

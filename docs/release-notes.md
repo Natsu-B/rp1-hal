@@ -2,11 +2,13 @@
 
 STATIC
 
-- **STATIC.** The DMA IRQ40 fixture arms channel signaling before CHEN and
+- **STATIC.** DMA IRQ40 arms channel signaling before CHEN and
   retains completion for deadline-bounded WFE waits and async wakers.
   **HW · 2026-11-29.** On both cores, pre-arming delivered long SRAM and
   PIO TX completions and channel W1C deasserted the IRQ line. Counted D-IRQ
-  acceptance is required for application declarations.
+  passed on both cores. A DMA declaration with a same-core wait timer
+  generates IRQ waits and terminal wakers by default. Set `irq = false`
+  in the DMA declaration for a polling-only controller.
 
 - Owned bank-0 GPIO pins expose `pad_config` and `set_pad_config` for pull, drive strength,
   slew rate and Schmitt trigger settings. Use `into_input_with_pad` or `into_output_with_pad`

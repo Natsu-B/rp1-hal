@@ -88,6 +88,30 @@ pub(crate) fn dma_fixture(declaration: &metadata::Declaration) -> Result<Option<
     Ok(Some(index))
 }
 
+pub(crate) fn dma_irq_owner(declaration: &metadata::Declaration) -> Result<Option<usize>> {
+    for (index, core) in [&declaration.proc0, &declaration.proc1]
+        .into_iter()
+        .enumerate()
+    {
+        let Some(metadata::Instance::Dma(dma)) = core.instances.get("dma") else {
+            continue;
+        };
+        let available = core.wait_timer.is_some()
+            && board::irq_routes_for(index).any(|line| line.irq == board::DMA_IRQ);
+        let enabled = dma.irq.unwrap_or(available);
+        if enabled {
+            if !available {
+                return Err(format!(
+                    "proc{index} DMA IRQ requires a verified route and a wait_timer"
+                )
+                .into());
+            }
+            return Ok(Some(index));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

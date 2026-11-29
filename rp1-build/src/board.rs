@@ -104,7 +104,7 @@ impl IrqOwner {
     }
 }
 
-/// Non-loadable ELF marker for the unverified DMA route in the counted fixture.
+/// Non-loadable ELF marker for the observed IRQ handler in the DMA fixture.
 pub const DMA_IRQ_FIXTURE_SECTION: &str = ".rp1.dma-irq-fixture";
 pub const DMA_IRQ: u8 = rp1_pac::Interrupt::DMA as u8;
 
@@ -215,6 +215,12 @@ pub const IRQ_VERIFIED: &[VerifiedIrq] = &[
         name: "TIMER_3",
         irq: 29,
         owner: IrqOwner::Alarm(3),
+        cores: 0b11,
+    },
+    VerifiedIrq {
+        name: "DMA",
+        irq: DMA_IRQ,
+        owner: IrqOwner::Instance(BlockId::Dma),
         cores: 0b11,
     },
     VerifiedIrq {

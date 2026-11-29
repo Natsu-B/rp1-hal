@@ -542,7 +542,7 @@ fn generated_ownership_is_checked_by_rust() {
         "dma".into(),
         crate::metadata::Instance::Dma(crate::metadata::DmaChannels {
             channels: Some(vec![0, 2]),
-            pool: None,
+            ..Default::default()
         }),
     );
     d.validate().unwrap();

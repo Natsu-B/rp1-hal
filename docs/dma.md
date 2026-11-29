@@ -102,7 +102,7 @@ arming delivered IRQ40 for 257-word PIO TX and SRAM copies on both cores.
 Channel W1C deasserted the completion line. A PIO TX deliberately left
 uncleared on the first ISR entry re-pended once and stopped after W1C.
 
-**STATIC.** The IRQ40 fixture configures terminal and error signals before
+**STATIC.** The IRQ40 path configures terminal and error signals before
 CHEN and leaves those enables in place for the block. The ISR saves the
 channel's terminal bits and clears them with W1C so the level drops. It
 leaves other channels and common INT_EN alone. Status retained by the ISR
@@ -123,9 +123,18 @@ in unmasked thread mode using an IRQ-safe waker. Dropping the future removes
 its subscription. Use `try_complete`, `try_reclaim`, or `wait` to determine
 the outcome and finish retirement.
 
-**HW gate pending.** Normal declarations use the explicit `wait_polling`
-option. A core needs a counted D-IRQ pass before its declaration can issue
-an IRQ40 capability.
+**HW · 2026-11-29.** Counted D-IRQ passed on proc0 and proc1 in separate
+images, with two cold boots per core and both idle and Linux/SCMI/network
+load on each boot.
+
+**STATIC.** On either verified core, declaring DMA and `wait_timer` emits
+`dma_irq` and the IRQ-backed channel types by default. Use
+`transfer.wait(&p.dma_irq, &mut p.wait_timer, end)` for blocking completion
+or `transfer.terminal_notification(&p.dma_irq).await` for async readiness.
+`wait_polling(end)` remains an explicit operation. Set `irq = false` in
+the DMA declaration for a polling-only controller, including when the
+core needs a wait timer for another driver. A core that declares
+`irq = true` must also declare its wait timer.
 
 ### v0.2 migration (STATIC · 2026-11-27)
 
