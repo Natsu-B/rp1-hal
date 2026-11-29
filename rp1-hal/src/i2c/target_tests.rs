@@ -17,6 +17,8 @@ struct Model {
     general_call: bool,
     first: bool,
     missing_stop_filter: bool,
+    foreign_activity: bool,
+    stop_on_clear: bool,
 }
 
 fn index(reg: usize) -> usize {
@@ -118,7 +120,11 @@ impl Io for Model {
             RAW => self.raw | if self.rx.is_empty() { 0 } else { RX_FULL },
             STATUS => {
                 (if self.rx.is_empty() { 0 } else { RX_NOT_EMPTY })
-                    | if self.matched { TARGET_ACTIVITY } else { 0 }
+                    | if self.matched || self.foreign_activity {
+                        TARGET_ACTIVITY
+                    } else {
+                        0
+                    }
                     | if self.tx.len() < DEPTH {
                         TX_NOT_FULL
                     } else {
@@ -129,7 +135,12 @@ impl Io for Model {
             ABORT_SOURCE => self.abort,
             CLEAR => core::mem::take(&mut self.raw),
             CLR_RX_DONE => self.clear(RX_DONE),
-            CLR_STOP_DET => self.clear(STOP_DET),
+            CLR_STOP_DET => {
+                if core::mem::take(&mut self.stop_on_clear) {
+                    self.stop(false);
+                }
+                self.clear(STOP_DET)
+            }
             CLR_RESTART_DET => self.clear(RESTART_DET),
             CLR_GEN_CALL => self.clear(GEN_CALL),
             CLR_RD_REQ => {
@@ -273,6 +284,86 @@ fn target_reports_both_stops_when_two_writes_have_already_ended() {
         assert_eq!(out[0], byte);
         expect(&mut target, &mut io, Event::Stop);
     }
+    assert_eq!(target.step(&mut io), Ok(None));
+}
+
+#[test]
+fn target_recovers_stop_lost_during_clear_at_the_next_address() {
+    for foreign_activity in [false, true] {
+        for next_read in [false, true] {
+            let (mut target, mut io) = model(CONFIG);
+            assert!(io.start(0x2d, false, false, false));
+            assert!(io.receive(1));
+            io.stop(false);
+            assert!(io.start(0x2d, false, false, false));
+            assert!(io.receive(2));
+
+            if foreign_activity {
+                io.stop(false);
+                assert!(!io.start(0x2e, false, false, false));
+                io.foreign_activity = true;
+            } else {
+                // W2 ends after STATUS reports activity, during CLR_STOP_DET.
+                io.stop_on_clear = true;
+            }
+            for byte in [1, 2] {
+                expect(&mut target, &mut io, Event::Start);
+                expect(&mut target, &mut io, Event::TransferWrite);
+                let mut data = [0; 2];
+                assert_eq!(target.read(&mut io, &mut data), 1);
+                assert_eq!(data[0], byte);
+                if byte == 1 {
+                    expect(&mut target, &mut io, Event::Stop);
+                }
+            }
+            assert!(!io.stop_on_clear);
+            assert_eq!(io.raw & (STOP_DET | RESTART_DET), 0);
+            assert_eq!(target.step(&mut io), Ok(None));
+            io.foreign_activity = false;
+
+            assert!(io.start(0x2d, false, next_read, false));
+            if !next_read {
+                assert!(io.receive(3));
+            }
+            expect(&mut target, &mut io, Event::Stop);
+            expect(&mut target, &mut io, Event::Start);
+            if next_read {
+                expect(&mut target, &mut io, Event::TransferRead);
+                assert_eq!(target.write(&mut io, &[3]), Ok(1));
+                assert_eq!(io.controller_reads(), Some(3));
+            } else {
+                expect(&mut target, &mut io, Event::TransferWrite);
+                let mut data = [0];
+                assert_eq!(target.read(&mut io, &mut data), 1);
+                assert_eq!(data, [3]);
+            }
+            io.stop(next_read);
+            expect(&mut target, &mut io, Event::Stop);
+            assert_eq!(target.step(&mut io), Ok(None));
+        }
+    }
+}
+
+#[test]
+fn target_recovers_missing_stop_after_a_read() {
+    let (mut target, mut io) = model(CONFIG);
+    assert!(io.start(0x2d, false, true, false));
+    expect(&mut target, &mut io, Event::Start);
+    expect(&mut target, &mut io, Event::TransferRead);
+    assert_eq!(target.write(&mut io, &[1]), Ok(1));
+    assert_eq!(io.controller_reads(), Some(1));
+    io.stop(true);
+    io.read(CLR_STOP_DET);
+    assert!(io.start(0x2d, false, false, false));
+    assert!(io.receive(2));
+    expect(&mut target, &mut io, Event::Stop);
+    expect(&mut target, &mut io, Event::Start);
+    expect(&mut target, &mut io, Event::TransferWrite);
+    let mut data = [0];
+    assert_eq!(target.read(&mut io, &mut data), 1);
+    assert_eq!(data, [2]);
+    io.stop(false);
+    expect(&mut target, &mut io, Event::Stop);
     assert_eq!(target.step(&mut io), Ok(None));
 }
 

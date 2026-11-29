@@ -116,6 +116,7 @@ impl TargetConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Start,
+    /// The hardware observed an addressed repeated START.
     Restart,
     /// A general-call write began, with or without a preceding STOP.
     GeneralCall,
@@ -141,7 +142,6 @@ pub struct Target {
     received: bool,
     offered_read: bool,
     addressed_stop: bool,
-    ambiguous_stop: bool,
 }
 
 impl Target {
@@ -152,7 +152,6 @@ impl Target {
             received: false,
             offered_read: false,
             addressed_stop,
-            ambiguous_stop: false,
         }
     }
 
@@ -217,7 +216,6 @@ impl Target {
     fn stop(&mut self) -> Event {
         self.phase = Phase::Idle;
         self.received = false;
-        self.ambiguous_stop = false;
         Event::Stop
     }
 
@@ -250,7 +248,6 @@ impl Target {
     fn start(&mut self, io: &mut impl Io, raw: u32, ordinary: Event) -> Event {
         self.phase = Phase::Started;
         self.received = false;
-        self.ambiguous_stop = false;
         if raw & GEN_CALL != 0 {
             io.read(CLR_GEN_CALL);
             Event::GeneralCall
@@ -262,23 +259,17 @@ impl Target {
     fn step_idle(&mut self, io: &mut impl Io, raw: u32, rx: Option<u32>) -> Option<Event> {
         // START_DET is bus-wide. A FIFO byte, read request or general call qualifies it.
         let addressed = rx.is_some() || raw & (GEN_CALL | RD_REQ) != 0;
-        // A filtered STOP with queued data can belong to a completed write
-        // while activity already describes the next address.
-        let discard = raw & STOP_DET != 0
-            && (!addressed
-                || ((!self.addressed_stop || rx.is_none())
-                    && io.read(STATUS) & TARGET_ACTIVITY != 0));
-        if discard {
-            io.read(CLR_STOP_DET);
+        if raw & STOP_DET != 0 {
+            // A bus-wide STOP or a STOP before the first byte may predate this address.
+            let may_predate_address = !self.addressed_stop || rx.is_none();
+            if !addressed || (may_predate_address && io.read(STATUS) & TARGET_ACTIVITY != 0) {
+                io.read(CLR_STOP_DET);
+            }
         }
         if raw & RESTART_DET != 0 && rx.is_none() {
             io.read(CLR_RESTART_DET);
         }
-        addressed.then(|| {
-            let event = self.start(io, raw, Event::Start);
-            self.ambiguous_stop = discard && rx.is_some();
-            event
-        })
+        addressed.then(|| self.start(io, raw, Event::Start))
     }
 
     fn step_active(&mut self, io: &mut impl Io, raw: u32, rx: Option<u32>) -> Option<Event> {
@@ -291,18 +282,15 @@ impl Target {
             let new_write =
                 self.phase == Phase::Receive && self.received && word & FIRST_DATA_BYTE != 0;
             if self.phase == Phase::Transmit || new_write {
-                // A fresh FIFO write without Sr also recovers a boundary
-                // whose bus-wide STOP could not be attributed in Idle.
-                if !restart && (stopped || self.ambiguous_stop) {
+                if !restart {
                     // An inactive target may already have latched the next write's STOP.
+                    // If that STOP races the clear, the next boundary still reports Stop.
                     if stopped && io.read(STATUS) & TARGET_ACTIVITY != 0 {
                         io.read(CLR_STOP_DET);
                     }
                     return Some(self.stop());
                 }
-                if restart {
-                    io.read(CLR_RESTART_DET);
-                }
+                io.read(CLR_RESTART_DET);
                 return Some(self.start(io, raw, Event::Restart));
             }
             self.phase = Phase::Receive;
@@ -310,18 +298,14 @@ impl Target {
         }
         // SCL is still held for RD_REQ, so any latched STOP predates that read.
         let write_to_read = self.phase == Phase::Receive && read_requested;
-        if stopped && (read_requested || !restart)
-            || (write_to_read && !restart && self.ambiguous_stop)
-        {
+        if stopped && read_requested || !restart && (stopped || write_to_read) {
             if stopped {
                 io.read(CLR_STOP_DET);
             }
             return Some(self.stop());
         }
-        if restart || write_to_read {
-            if restart {
-                io.read(CLR_RESTART_DET);
-            }
+        if restart {
+            io.read(CLR_RESTART_DET);
             return Some(self.start(io, raw, Event::Restart));
         }
         // A General Call latch classifies a start or restart. It cannot end an active write.

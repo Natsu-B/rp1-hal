@@ -230,12 +230,13 @@ controller, so service requests promptly.
 
 STATIC. Received data, a read request, or a general call qualifies START.
 With addressed-only STOP detection, a queued write keeps its latched STOP
-even if the next address is already active. General call uses bus-wide
-STOP detection. In that mode, the driver drops an ambiguous STOP on entering
-an active transaction and uses a fresh FIFO write or read request without
-RESTART_DET to recover the boundary. Service before multiple conditions
-coalesce. Address-only writes can produce no event, or their STOP can be
-reported after data from the next write if both arrive before service.
+even if the next address is already active. A new FIFO write or a read request
+following a write marks a boundary. The driver reports `Restart` only when
+`RESTART_DET` is latched. A qualifying boundary without that latch reports
+`Stop` and then the new address event, even if the STOP latch was cleared.
+If STOPs coalesce during service, a later address may be needed to recover
+the boundary. Address-only writes can produce no event, or their STOP can
+be reported after data from the next write if both arrive before service.
 
 HYP. Fast-mode Plus data-valid timing (tVD;DAT) at 50 MHz remains
 unqualified. The timing model checks setup margin at that clock.
