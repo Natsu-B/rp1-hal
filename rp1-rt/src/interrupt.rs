@@ -168,17 +168,35 @@ pub trait LinePriority: line_priority::Sealed {
     const FIXED: Option<Priority>;
 }
 
-/// A line whose priority is configured by its owner.
-pub enum Configurable<const MAX: u8 = { priority::LOWEST }> {}
+/// A line priority policy that lets its owner change the priority.
+#[doc(hidden)]
+pub trait ConfigurablePriority: LinePriority {
+    const MAX: u8;
+}
 
-impl<const MAX: u8> line_priority::Sealed for Configurable<MAX> {}
-impl<const MAX: u8> LinePriority for Configurable<MAX> {
+/// An application line that accepts any user priority.
+pub enum Configurable {}
+
+impl line_priority::Sealed for Configurable {}
+impl LinePriority for Configurable {
     const FIXED: Option<Priority> = None;
+}
+impl ConfigurablePriority for Configurable {
+    const MAX: u8 = priority::LOWEST;
 }
 
 /// An application IO_BANK0 handler sharing its line with generated doorbell work.
-/// The owner can set priorities 2–5. Enabling the line preserves its priority.
-pub type SharedDoorbell = Configurable<{ priority::DOORBELL }>;
+/// The owner can set priorities 2–5 to keep link wakes ahead of SCMI (6).
+/// Enabling the line preserves its priority.
+pub enum SharedDoorbell {}
+
+impl line_priority::Sealed for SharedDoorbell {}
+impl LinePriority for SharedDoorbell {
+    const FIXED: Option<Priority> = None;
+}
+impl ConfigurablePriority for SharedDoorbell {
+    const MAX: u8 = priority::DOORBELL;
+}
 
 /// The generated doorbell-only line, fixed at [`priority::DOORBELL`].
 pub enum FixedDoorbell {}
@@ -253,7 +271,7 @@ impl<const IRQ: u8, P: LinePriority> Line<IRQ, P> {
     }
 }
 
-impl<const IRQ: u8, const MAX: u8> Line<IRQ, Configurable<MAX>> {
+impl<const IRQ: u8, P: ConfigurablePriority> Line<IRQ, P> {
     /// Set this line's user priority without changing neighboring lines.
     /// For a handler using a [`Slot`], prefer [`Binding::set_slot_priority`] to check
     /// the priority against its ceiling.
@@ -262,7 +280,7 @@ impl<const IRQ: u8, const MAX: u8> Line<IRQ, Configurable<MAX>> {
     /// Panics if the requested priority is less urgent than this line permits.
     pub fn set_priority(&mut self, priority: Priority) {
         assert!(
-            priority.value() <= MAX,
+            priority.value() <= P::MAX,
             "priority is outside this line's range"
         );
         Nvic(Hardware).set_priority(IRQ, priority);
@@ -321,7 +339,7 @@ impl<S, const IRQ: u8, const CORE: u8, P: LinePriority> Binding<S, IRQ, CORE, P>
         }
     }
 }
-impl<S, const IRQ: u8, const CORE: u8, const MAX: u8> Binding<S, IRQ, CORE, Configurable<MAX>> {
+impl<S, const IRQ: u8, const CORE: u8, Policy: ConfigurablePriority> Binding<S, IRQ, CORE, Policy> {
     /// Set a control priority for a handler using this core-local slot.
     pub fn set_slot_priority<const P: u8, const CEILING: u8, T>(
         &mut self,
@@ -332,7 +350,7 @@ impl<S, const IRQ: u8, const CORE: u8, const MAX: u8> Binding<S, IRQ, CORE, Conf
     }
 
     #[doc(hidden)]
-    pub fn into_line(self) -> Line<IRQ, Configurable<MAX>> {
+    pub fn into_line(self) -> Line<IRQ, Policy> {
         self.line
     }
 }
