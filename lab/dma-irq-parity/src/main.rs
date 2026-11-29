@@ -27,7 +27,7 @@ use rp1_hal::{
 };
 use rp1_rt::{Proc0, Proc1, entry};
 
-use observe::{observe_irq, read, tick, write};
+use observe::{Stimulus, observe_irq, read, tick, write};
 
 macro_rules! log {
     ($($arg:tt)*) => { write_log(format_args!($($arg)*)) };
@@ -177,13 +177,15 @@ macro_rules! campaign {
             }
             #[cfg(feature = "register-diagnostic")]
             {
-                let _sm = PIOBuilder::from_installed_program(&tx)
+                let (machine, _rx, fifo) = PIOBuilder::from_installed_program(&tx)
                     .clock_divisor_fixed_point(4, 0)
                     .build(tokens.0)
                     .ok()
                     .unwrap();
                 register_diagnostic::run(&mut rig.pool);
-                let result = rig.late_and_fault(&mut dma.ch0, &mut dma.ch7);
+                let result = rig
+                    .late_and_fault(&mut dma.ch0, &mut dma.ch7)
+                    .and_then(|()| rig.cancel_held_tx(&mut dma.ch0, &mut fifo.into_dma(machine)));
                 log!(
                     "D_IRQ_HAL_DIAGNOSTIC core={OWNER} pass={} error={}\n",
                     u8::from(result.is_ok()),
@@ -315,6 +317,7 @@ struct Trial<'a> {
     wait: &'a mut WaitTimer,
     end: Deadline,
     mode: Mode,
+    stimulus: Stimulus,
 }
 
 fn async_wait<F: Future<Output = Result<(), Error>>>(
@@ -322,9 +325,10 @@ fn async_wait<F: Future<Output = Result<(), Error>>>(
     end: Deadline,
     channel: u8,
     future: F,
+    stimulus: Stimulus,
 ) -> Result<(), Error> {
     let future = pin!(future);
-    poll_terminal(wait, end, channel, future)
+    poll_terminal(wait, end, channel, future, stimulus)
 }
 
 #[inline(never)]
@@ -333,10 +337,13 @@ fn poll_terminal(
     end: Deadline,
     channel: u8,
     mut future: core::pin::Pin<&mut dyn Future<Output = Result<(), Error>>>,
+    stimulus: Stimulus,
 ) -> Result<(), Error> {
     let waker = observe::waker(channel);
     let mut cx = Context::from_waker(&waker);
-    if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+    let first = future.as_mut().poll(&mut cx);
+    stimulus.handoff();
+    if let Poll::Ready(result) = first {
         return result;
     }
     let mut observed = 0;
@@ -357,13 +364,17 @@ impl Trial<'_> {
     #[inline(never)]
     fn sram(&mut self, mut t: Transfer<'_, OWNER>, channel: u8) -> Checked<()> {
         match self.mode {
-            Mode::Blocking => check(t.wait(self.irq, self.wait, self.end).is_ok(), "copy WFE")?,
+            Mode::Blocking => {
+                self.stimulus.handoff();
+                dma(t.wait(self.irq, self.wait, self.end))?;
+            }
             Mode::Async => check(
                 async_wait(
                     self.wait,
                     self.end,
                     channel,
                     t.terminal_notification(self.irq),
+                    self.stimulus,
                 )
                 .is_ok(),
                 "copy waker",
@@ -384,12 +395,15 @@ impl Trial<'_> {
                     self.end,
                     channel,
                     t.terminal_notification(self.irq),
+                    self.stimulus,
                 )
                 .is_ok(),
                 "PIO waker",
             )?;
             // Advance the request ACK after observing payload readiness.
             let _ = t.try_complete();
+        } else {
+            self.stimulus.handoff();
         }
         dma(t.wait(self.irq, self.wait, self.end))?;
         check(
@@ -441,11 +455,13 @@ fn reset_sm(sm: u8) {
     write(FDEBUG, 0x0101_0101 << sm);
 }
 
-fn reconfigure_fifo(sm: u8) {
+fn reconfigure_fifo(sm: u8, entry: u8) {
     let shift = CTRL + 0xd4 + 0x20 * usize::from(sm);
     let original = read(shift);
     write(shift, original ^ (1 << 31));
     write(shift, original);
+    // SM_RESTART clears ISR state while preserving the program counter.
+    write(CTRL + 0xdc + 0x20 * usize::from(sm), u32::from(entry));
 }
 
 fn same(lease: &Lease<'_>, expected: u8) -> bool {
@@ -689,6 +705,42 @@ impl Rig<'_> {
         Ok(())
     }
 
+    #[cfg(feature = "register-diagnostic")]
+    fn cancel_held_tx<I>(
+        &mut self,
+        channel: &mut Dma<0>,
+        tx: &mut PioTx<'_, '_, 0, I>,
+    ) -> Checked<()> {
+        let mut source = dma(self.pool.lease(0, 1028))?;
+        source.as_mut_slice().fill(0x31);
+        reset_sm(0);
+        let observation = observe::begin(1, 0, 0)?;
+        let mut transfer = dma(channel.try_start_to_pio(&mut source, tx))?;
+        check(read(BASE + common::CHEN) & 1 == 1, "held TX active")?;
+        let cancelled = transfer.cancel_until(&mut self.wait, deadline());
+        let terminal = transfer.terminal_status();
+        if cancelled.is_ok() {
+            check(
+                transfer
+                    .try_reclaim()
+                    .is_ok_and(|r| r == Err(Error::Cancelled)),
+                "TX cancel reclaim",
+            )?;
+        } else {
+            drop(transfer);
+        }
+        let capture = observation.collect()?;
+        log!("D_IRQ_TX_CANCEL core={OWNER} retired={} held={} status={terminal:08x} notify={} ack={}\n",
+            u8::from(cancelled.is_ok()), u8::from(tx.is_quarantined()), capture.notices[0], capture.acks[0]).unwrap();
+        check(
+            cancelled.is_ok()
+                && terminal & int::CH_DISABLED != 0
+                && capture.notices[0] == 1
+                && retired(0),
+            "TX cancel IRQ proof",
+        )
+    }
+
     #[inline(never)]
     fn copies(&mut self, channels: [&mut dyn CopyTrial; 8]) -> Checked<()> {
         for (n, channel) in channels.into_iter().enumerate() {
@@ -709,13 +761,13 @@ impl Rig<'_> {
                             let capture = observe::begin(1 << n, 0, 10)?;
                             capture.hold_irq();
                             let transfer = channel.start(&mut src, &mut dst);
-                            capture.release_irq();
                             let t = dma(transfer)?;
                             Trial {
                                 irq: &self.irq,
                                 wait: &mut self.wait,
                                 end: deadline(),
                                 mode,
+                                stimulus: Stimulus::Irq,
                             }
                             .sram(t, n as u8)?;
                             counts.record(capture.collect()?, 1 << n, mode == Mode::Async, false);
@@ -753,6 +805,7 @@ impl Rig<'_> {
                     true,
                     0,
                     SM,
+                    tx_program.offset(),
                     len,
                     mode,
                     &mut TxTrial {
@@ -764,6 +817,7 @@ impl Rig<'_> {
                     true,
                     7,
                     SM,
+                    tx_program.offset(),
                     len,
                     mode,
                     &mut TxTrial {
@@ -786,6 +840,7 @@ impl Rig<'_> {
                     false,
                     0,
                     SM,
+                    rx_program.offset(),
                     len,
                     mode,
                     &mut RxTrial {
@@ -797,6 +852,7 @@ impl Rig<'_> {
                     false,
                     7,
                     SM,
+                    rx_program.offset(),
                     len,
                     mode,
                     &mut RxTrial {
@@ -816,6 +872,7 @@ impl Rig<'_> {
         tx: bool,
         channel: u8,
         sm: u8,
+        entry: u8,
         len: usize,
         mode: Mode,
         bench: &mut dyn PioTrial,
@@ -835,24 +892,22 @@ impl Rig<'_> {
             scope(self.pcie, &mut || {
                 reset_sm(sm);
                 if !tx {
-                    reconfigure_fifo(sm);
+                    reconfigure_fifo(sm, entry);
                 }
                 let watch = observe::begin(1 << channel, 1 << sm, 10)?;
-                if tx && len == 1 {
+                let stimulus = if tx && len == 1 {
                     watch.hold_irq();
-                }
-                let transfer = bench.start(&mut lease);
-                if tx && len == 1 {
-                    watch.release_irq();
+                    Stimulus::Irq
                 } else {
-                    watch.stimulate();
-                }
-                let transfer = dma(transfer)?;
+                    Stimulus::Pio
+                };
+                let transfer = dma(bench.start(&mut lease))?;
                 Trial {
                     irq: &self.irq,
                     wait: &mut self.wait,
                     end: deadline(),
                     mode,
+                    stimulus,
                 }
                 .pio(transfer, channel)?;
                 if tx {
@@ -877,11 +932,19 @@ impl Rig<'_> {
                     "PIO proof",
                 )
             })?;
-            if !tx {
-                check(
-                    lease.as_slice().chunks_exact(4).all(|w| w == [1, 0, 0, 0]),
-                    "RX data",
-                )?;
+            if !tx
+                && let Some((word, bytes)) = lease
+                    .as_slice()
+                    .chunks_exact(4)
+                    .enumerate()
+                    .find(|(_, bytes)| *bytes != [1, 0, 0, 0])
+            {
+                #[cfg(feature = "diagnostic")]
+                log!("D_IRQ_BAD_RX core={OWNER} ch={channel} sm={sm} word={word} got={:08x} pc={:02x}\n",
+                    u32::from_le_bytes(bytes.try_into().unwrap()),
+                    read(CTRL + 0xd8 + 0x20 * usize::from(sm))).unwrap();
+                let _ = (word, bytes);
+                return Err("RX data");
             }
             tail_guard(&mut lease, len)?;
         }
@@ -911,8 +974,8 @@ impl Rig<'_> {
             scope(self.pcie, &mut || {
                 reset_sm(0);
                 reset_sm(1);
-                reconfigure_fifo(0);
-                reconfigure_fifo(1);
+                reconfigure_fifo(0, program.offset());
+                reconfigure_fifo(1, program.offset());
                 let capture = observe::begin(0x81, 3, 10)?;
                 let mut t0 = dma(a.try_start_from_pio(&mut rx0, &mut dst0))?;
                 let mut t1 = dma(b.try_start_from_pio(&mut rx1, &mut dst1))?;
@@ -926,7 +989,7 @@ impl Rig<'_> {
                     let mut c1 = Context::from_waker(&w1);
                     check(f0.as_mut().poll(&mut c0).is_pending(), "pair arm 0")?;
                     check(f1.as_mut().poll(&mut c1).is_pending(), "pair arm 7")?;
-                    capture.stimulate();
+                    Stimulus::Pio.handoff();
                     dma(self
                         .wait
                         .wait_until(end, || {
@@ -960,7 +1023,7 @@ impl Rig<'_> {
         }
         drop((dst0, dst1));
         self.row("pair", 0, 0, 1, Mode::Async, counts)?;
-        self.recovery(&mut rx0, a, b)?;
+        self.recovery(&mut rx0, a, b, program.offset())?;
         let rx0 = rx0.try_into_inner().map_err(|_| "pair held 0")?;
         let rx1 = rx1.try_into_inner().map_err(|_| "pair held 7")?;
         Ok((sm0.uninit(rx0, tx0).0, sm1.uninit(rx1, tx1).0))
@@ -972,6 +1035,7 @@ impl Rig<'_> {
         rx: &mut PioFifo<Rx<0, I>>,
         rx_channel: &mut Dma<0>,
         fault_channel: &mut Dma<7>,
+        entry: u8,
     ) -> Checked<()> {
         for mode in [Mode::Blocking, Mode::Async] {
             let mut counts = Counts {
@@ -982,14 +1046,20 @@ impl Rig<'_> {
             for _ in 0..RECOVERY {
                 scope(self.pcie, &mut || {
                     reset_sm(0);
-                    reconfigure_fifo(0);
+                    reconfigure_fifo(0, entry);
                     let watch = observe::begin(1, 0, 0)?;
                     let mut t = dma(rx_channel.try_start_from_pio(rx, &mut dst))?;
                     let start = Timer::new().now();
                     let end =
                         Deadline::at(rp1_hal::timer::Instant::from_ticks(start.ticks() + 1_000));
                     let result = if mode == Mode::Async {
-                        async_wait(&mut self.wait, end, 0, t.terminal_notification(&self.irq))
+                        async_wait(
+                            &mut self.wait,
+                            end,
+                            0,
+                            t.terminal_notification(&self.irq),
+                            Stimulus::None,
+                        )
                     } else {
                         t.wait(&self.irq, &mut self.wait, end)
                     };
@@ -1007,12 +1077,12 @@ impl Rig<'_> {
                         "timeout or stale notification",
                     )?;
                     let watch = observe::begin(1, 1, 10)?;
-                    watch.stimulate();
                     Trial {
                         irq: &self.irq,
                         wait: &mut self.wait,
                         end: deadline(),
                         mode,
+                        stimulus: Stimulus::Pio,
                     }
                     .pio(t, 0)?;
                     counts.record(watch.collect()?, 1, mode == Mode::Async, true);
@@ -1030,7 +1100,7 @@ impl Rig<'_> {
         for _ in 0..RECOVERY {
             scope(self.pcie, &mut || {
                 reset_sm(0);
-                reconfigure_fifo(0);
+                reconfigure_fifo(0, entry);
                 let watch = observe::begin(1, 0, 0)?;
                 dst.as_mut_slice().fill(CANARY);
                 let mut t = dma(rx_channel.try_start_from_pio(rx, &mut dst))?;
@@ -1052,12 +1122,12 @@ impl Rig<'_> {
                 )?;
                 let watch = observe::begin(1, 1, 10)?;
                 let t = dma(rx_channel.try_start_from_pio(rx, &mut dst))?;
-                watch.stimulate();
                 Trial {
                     irq: &self.irq,
                     wait: &mut self.wait,
                     end: deadline(),
                     mode: Mode::Async,
+                    stimulus: Stimulus::Pio,
                 }
                 .pio(t, 0)?;
                 cancels.record(watch.collect()?, 1, true, true);
@@ -1071,13 +1141,13 @@ impl Rig<'_> {
                 watch.hold_irq();
                 // This is the same unmapped read stimulus as dma-parity.
                 let fault = unsafe { fault_channel.start_raw(DENIED_BUS_ADDRESS, fault_dst, 16) };
-                watch.release_irq();
                 let mut t = dma(fault)?;
                 dma(async_wait(
                     &mut self.wait,
                     deadline(),
                     7,
                     t.terminal_notification(&self.irq),
+                    Stimulus::Irq,
                 ))?;
                 let mut result = None;
                 check(
@@ -1102,13 +1172,13 @@ impl Rig<'_> {
                 src.as_mut_slice().fill(0x53);
                 watch.hold_irq();
                 let transfer = fault_channel.try_start(&mut src, &mut dst);
-                watch.release_irq();
                 let t = dma(transfer)?;
                 Trial {
                     irq: &self.irq,
                     wait: &mut self.wait,
                     end: deadline(),
                     mode: Mode::Async,
+                    stimulus: Stimulus::Irq,
                 }
                 .sram(t, 7)?;
                 faults.record(watch.collect()?, 1 << 7, true, false);

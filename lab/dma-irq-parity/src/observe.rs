@@ -267,21 +267,27 @@ pub(super) fn begin(channels: u8, release: u8, delay: u32) -> Checked<Observatio
     Ok(Observation)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Stimulus {
+    None,
+    Pio,
+    Irq,
+}
+
+impl Stimulus {
+    pub(super) fn handoff(self) {
+        if !matches!(self, Self::None) {
+            EXCHANGE.stimulus.store(self as u32, Ordering::Release);
+        }
+    }
+}
+
 pub(super) struct Observation;
 
 impl Observation {
     pub(super) fn hold_irq(&self) {
         // Short blocks can finish before the thread even obtains the transfer handle.
         write(BASE + common::CFG, common::CFG_DMAC_EN);
-    }
-
-    pub(super) fn release_irq(&self) {
-        EXCHANGE.stimulus.store(2, Ordering::Release);
-    }
-
-    pub(super) fn stimulate(&self) {
-        // The owning core publishes DMA setup before the peer starts the SMs.
-        EXCHANGE.stimulus.store(1, Ordering::Release);
     }
 
     #[inline(never)]
