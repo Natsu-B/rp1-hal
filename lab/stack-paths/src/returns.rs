@@ -28,9 +28,86 @@ impl Value {
     }
 }
 
+/// The IT block a state is in. Its instructions test the same flags, so one path takes them
+/// all on the same outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ItBlock {
+    /// Index after the last instruction of the block.
+    end: usize,
+    condition: &'static str,
+    holds: bool,
+}
+
+impl ItBlock {
+    /// Both outcomes of the IT instruction at `i`; `None` for any other instruction.
+    fn outcomes(i: usize, insn: &Insn) -> Option<Result<[Self; 2], &'static str>> {
+        let pattern = insn.op.strip_prefix("it")?;
+        if pattern.len() > 3 || !pattern.chars().all(|c| c == 't' || c == 'e') {
+            return None;
+        }
+        let name = insn.args.trim().to_ascii_lowercase();
+        let Some(&condition) = CONDITIONS.iter().find(|c| **c == name) else {
+            return Some(Err("fault-return-it"));
+        };
+        let end = i + 2 + pattern.len();
+        Some(Ok([true, false].map(|holds| Self {
+            end,
+            condition,
+            holds,
+        })))
+    }
+
+    /// Whether the instruction runs on this path.
+    fn runs(self, op: &str) -> Result<bool, &'static str> {
+        if op.ends_with(self.condition) {
+            Ok(self.holds)
+        } else if opposite(self.condition).is_some_and(|c| op.ends_with(c)) {
+            Ok(!self.holds)
+        } else {
+            Err("fault-return-it")
+        }
+    }
+}
+
+fn opposite(condition: &str) -> Option<&'static str> {
+    const PAIRS: [(&str, &str); 8] = [
+        ("eq", "ne"),
+        ("cs", "cc"),
+        ("hs", "lo"),
+        ("mi", "pl"),
+        ("vs", "vc"),
+        ("hi", "ls"),
+        ("ge", "lt"),
+        ("gt", "le"),
+    ];
+    let pair = PAIRS
+        .iter()
+        .find(|p| p.0 == condition || p.1 == condition)?;
+    Some(if pair.0 == condition { pair.1 } else { pair.0 })
+}
+
+/// Instructions whose result goes to the first register and the flags only.
+const DATA_OPS: [&str; 30] = [
+    "mov", "movs", "movw", "movt", "add", "adds", "addw", "sub", "subs", "subw", "orr", "ands",
+    "and", "bic", "bics", "lsl", "lsls", "lsr", "lsrs", "asr", "asrs", "mrs", "bfi", "ubfx",
+    "uxtb", "uxth", "cmp", "cmn", "tst", "teq",
+];
+
+/// The data instruction without its condition suffix, and whether it has one.
+fn data_op(op: &str) -> Option<(&'static str, bool)> {
+    let mut ops = DATA_OPS.iter();
+    ops.find_map(|base| Some((*base, condition(op, base)?)))
+}
+
+/// Flags written inside a block would change the outcome of the rest of it.
+fn writes_flags(base: &str) -> bool {
+    ["cmp", "cmn", "tst", "teq"].contains(&base) || (base.ends_with('s') && base != "mrs")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct State {
     regs: [Value; 16],
+    it: Option<ItBlock>,
     stack: BTreeMap<i32, Value>,
     // Caller instruction after BL and its SP. A tail call leaves this frame intact.
     calls: Vec<(usize, i32)>,
@@ -129,10 +206,49 @@ impl Program {
             if seen.len() > 16_384 {
                 return Err(fail("fault-return-state-limit"));
             }
+            let insn = &self.insns[i];
+            let block = state.it;
+            if let Some(outcomes) = ItBlock::outcomes(i, insn) {
+                if block.is_some() {
+                    return Err(fail("fault-return-it"));
+                }
+                for outcome in outcomes.map_err(fail)? {
+                    let mut state = state.clone();
+                    state.it = Some(outcome);
+                    pending.push((i + 1, state));
+                }
+                continue;
+            }
+            if let Some(it) = block {
+                let runs = it.runs(&insn.op).map_err(fail)?;
+                if i + 1 == it.end {
+                    state.it = None;
+                } else if data_op(&insn.op).is_some_and(|(base, _)| writes_flags(base)) {
+                    return Err(fail("fault-return-it"));
+                }
+                if !runs {
+                    pending.push((i + 1, state));
+                    continue;
+                }
+            }
             let f = self.functions.partition_point(|f| f.end <= i);
             let func = &self.functions[f];
             let e = resolved_effect(self, func, &functions[f], i).map_err(fail)?;
-            if e.conditional {
+            let data_conditional = data_op(&insn.op).is_some_and(|(_, c)| c) && !e.conditional;
+            // Every instruction of a block has a condition. Outside of one, after a branch into
+            // it, the outcome is open.
+            let bad_condition = match block {
+                Some(_) => !(e.conditional || data_conditional),
+                None => data_conditional,
+            };
+            if bad_condition {
+                return Err(fail("fault-return-it"));
+            }
+            // Only the last instruction of a block may leave it.
+            if state.it.is_some() && !matches!(e.flow, Flow::Next | Flow::Trap) {
+                return Err(fail("fault-return-it"));
+            }
+            if e.conditional && block.is_none() {
                 pending.push((i + 1, state.clone()));
             }
             let old_sp = state.sp();
@@ -216,43 +332,38 @@ impl Program {
         let Some(dest) = parse_reg(operands[0]) else {
             let safe = ["dsb", "isb", "dmb", "cpsid", "nop", "wfe", "wfi", "sev"];
             if safe.contains(&op)
-                || op.starts_with("it")
                 || (op.starts_with("msr") && !operands[0].eq_ignore_ascii_case("control"))
             {
                 return Ok(Value::Unknown);
             }
             return Err("fault-return-instruction");
         };
-        let is = |base| condition(op, base).is_some();
-        if dest == SP || ["cmp", "cmn", "tst", "teq"].into_iter().any(is) {
+        if dest == SP {
+            return Ok(Value::Unknown);
+        }
+        let (base, _) = data_op(op).ok_or("fault-return-instruction")?;
+        if ["cmp", "cmn", "tst", "teq"].contains(&base) {
             return Ok(Value::Unknown);
         }
         let right = operands.get(1).map_or(Value::Unknown, |x| state.operand(x));
-        state.regs[dest] = if ["mov", "movs", "movw"].into_iter().any(is) {
-            right
-        } else if is("movt") {
-            match (state.regs[dest], right) {
+        state.regs[dest] = match base {
+            "mov" | "movs" | "movw" => right,
+            "movt" => match (state.regs[dest], right) {
                 (Value::Constant(low), Value::Constant(high)) => {
                     Value::Constant((low & 0xffff) | (high << 16))
                 }
                 _ => Value::Unknown,
+            },
+            "add" | "adds" | "addw" | "sub" | "subs" | "subw" | "orr" | "ands" | "and" | "bic"
+            | "bics" => {
+                let (left, right) = match operands.as_slice() {
+                    [_, _, right_operand] => (right, state.operand(right_operand)),
+                    [_, _] => (state.regs[dest], right),
+                    _ => (Value::Unknown, Value::Unknown),
+                };
+                arithmetic(op, left, right)
             }
-        } else if [
-            "add", "adds", "addw", "sub", "subs", "subw", "orr", "ands", "and", "bic", "bics",
-        ]
-        .into_iter()
-        .any(is)
-        {
-            let (left, right) = match operands.as_slice() {
-                [_, _, right_operand] => (right, state.operand(right_operand)),
-                [_, _] => (state.regs[dest], right),
-                _ => (Value::Unknown, Value::Unknown),
-            };
-            arithmetic(op, left, right)
-        } else if ["mrs", "bfi", "ubfx", "uxtb", "uxth"].into_iter().any(is) {
-            Value::Unknown
-        } else {
-            return Err("fault-return-instruction");
+            _ => Value::Unknown,
         };
         Ok(Value::Unknown)
     }

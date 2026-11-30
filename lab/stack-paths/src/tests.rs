@@ -214,6 +214,101 @@ fn p2e_checks_return_addresses_through_nested_and_tail_calls() {
     );
 }
 
+/// The return check of a fault helper with this body.
+fn helper_return(body: &str) -> Result<(), Fail> {
+    let source = EXCEPTIONS.replace("1200: push {r4, lr}\n 1202: pop {r4, pc}", body);
+    Program::parse(&source).check_exceptions(EXCEPTION_VECTORS)
+}
+
+#[test]
+fn p2e_accepts_shifts_and_conditional_stores_to_a_constant() {
+    for shift in ["lsl.w", "lsls", "lsr.w", "lsrs", "asr.w", "asrs"] {
+        helper_return(&format!(
+            "1200: push {{r4, lr}}\n 1202: {shift} r1, r1, #6\n 1206: pop {{r4, pc}}"
+        ))
+        .unwrap();
+    }
+    // As compiled: lower the priority of a line unless it is enabled.
+    helper_return(
+        "1200: push {r4, lr}
+ 1202: movw r0, #57604
+ 1206: movt r0, #57344
+ 120a: ldr r1, [r0, #0]
+ 120c: lsls r1, r1, #6
+ 120e: bpl.n 1224 <rp1_fault_rust+0x24>
+ 1210: ldr.w r0, [r0, #512]
+ 1214: lsls r0, r0, #6
+ 1216: itttt pl
+ 1218: movwpl r0, #58425
+ 121c: movtpl r0, #57344
+ 1220: movpl r1, #32
+ 1222: strbpl r1, [r0, #0]
+ 1224: pop {r4, pc}",
+    )
+    .unwrap();
+}
+
+#[test]
+fn p2e_a_shifted_value_is_no_address_and_no_link() {
+    for (body, expected) in [
+        (
+            "1200: movw r0, #57604\n 1204: lsls r0, r0, #1\n 1206: str r1, [r0, #0]\n 1208: bx lr",
+            "fault-return-store",
+        ),
+        (
+            "1200: lsl.w lr, lr, #1\n 1204: bx lr",
+            "fault-return-address",
+        ),
+        (
+            "1200: ror.w r1, r1, #1\n 1204: bx lr",
+            "fault-return-instruction",
+        ),
+    ] {
+        assert_eq!(helper_return(body).unwrap_err().reason, expected, "{body}");
+    }
+}
+
+#[test]
+fn p2e_follows_both_outcomes_of_an_it_block() {
+    let helper = |block: &str, store: &str| {
+        helper_return(&format!(
+            "1200: push {{r4, lr}}\n 1202: mov r0, sp\n 1204: tst.w r1, #1\n {block}
+ 1220: {store} r1, [r0, #4]\n 1224: pop {{r4, pc}}"
+        ))
+    };
+    let constant = "itt ne\n 120a: movwne r0, #57604\n 120e: movtne r0, #57344";
+    // If the condition fails, r0 still points at the saved LR.
+    assert_eq!(
+        helper(&format!("1208: {constant}"), "str")
+            .unwrap_err()
+            .reason,
+        "fault-return-address"
+    );
+    // An `else` that also sets it leaves no such path.
+    helper(
+        "1208: ittee ne\n 120a: movwne r0, #57604\n 120e: movtne r0, #57344
+ 1212: movweq r0, #57600\n 1216: movteq r0, #57344",
+        "str",
+    )
+    .unwrap();
+    for block in [
+        // The conditions do not match the block.
+        "1208: it ne\n 120a: movmi r2, #1",
+        "1208: it ne\n 120a: movs r2, #1",
+        "1208: it vs\n 120a: movs r2, #1",
+        "1208: it xx\n 120a: movne r2, #1",
+        // A condition without a block: something may branch here.
+        "120a: movne r2, #1",
+        // The outcome changes within the block, the block is left or nested.
+        "1208: itt ne\n 120a: cmpne r2, #1\n 120c: movne r2, #1",
+        "1208: ittt ne\n 120a: bne 120e <rp1_fault_rust+0xe>\n 120c: movne r2, #1\n 120e: movne r3, #1",
+        "1208: itt ne\n 120a: it ne\n 120c: movne r2, #1",
+    ] {
+        let error = helper(block, "ldr").unwrap_err();
+        assert_eq!(error.reason, "fault-return-it", "{block}");
+    }
+}
+
 #[test]
 fn hardfault_stub_passes_msp_and_lr_and_cannot_return() {
     for (from, to, reason) in [
