@@ -47,6 +47,7 @@ static EXCHANGE: Exchange = Exchange {
 
 // Core-local, cleared in thread mode only when every channel signal is masked.
 static ARRIVAL: [AtomicU32; 8] = values();
+static ENTRY: [AtomicU32; 8] = values();
 static NOTICES: [AtomicU32; 8] = values();
 static ACKS: [AtomicU32; 8] = values();
 static WAKES: [AtomicU32; 8] = values();
@@ -57,6 +58,23 @@ static ENTRIES: AtomicU32 = AtomicU32::new(0);
 static FAULT_CHEN: AtomicU32 = AtomicU32::new(0);
 pub(super) fn tick() -> u32 {
     rp1_hal::timer::Timer::new().now_32().ticks()
+}
+
+const SYST_CSR: usize = 0xe000_e010;
+
+/// Free-running core cycles on SysTick, which counts down. This M3 has no DWT counter.
+pub(super) fn start_cycles() {
+    write(SYST_CSR + 4, 0x00ff_ffff);
+    write(SYST_CSR + 8, 0);
+    write(SYST_CSR, 5);
+}
+
+pub(super) fn cycles() -> u32 {
+    read(SYST_CSR + 8)
+}
+
+pub(super) fn cycles_between(start: u32, end: u32) -> u32 {
+    start.wrapping_sub(end) & 0x00ff_ffff
 }
 
 pub(super) const fn channel(n: u8) -> usize {
@@ -77,7 +95,7 @@ pub(super) fn observe_irq(dispatch: impl FnOnce() -> u16) {
     if super::register_diagnostic::is_raw() {
         return super::register_diagnostic::interrupt();
     }
-    let arrival = tick();
+    let (entry, arrival) = (cycles(), tick());
     #[cfg(feature = "register-diagnostic")]
     ENTRIES.store(ENTRIES.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     let expected = read(BASE + common::INTSTATUS) & EXCHANGE.command.load(Ordering::Acquire) & 0xff;
@@ -105,6 +123,7 @@ pub(super) fn observe_irq(dispatch: impl FnOnce() -> u16) {
         let count = NOTICES[n].load(Ordering::Relaxed);
         if count == 0 {
             ARRIVAL[n].store(arrival, Ordering::Relaxed);
+            ENTRY[n].store(entry, Ordering::Relaxed);
         }
         NOTICES[n].store(count + 1, Ordering::Release);
     }
@@ -332,6 +351,7 @@ impl Observation {
             other: EXCHANGE.other_isr.load(Ordering::Acquire),
             paired: PAIRED.load(Ordering::Relaxed),
             arrival: core::array::from_fn(|i| ARRIVAL[i].load(Ordering::Relaxed)),
+            entry: core::array::from_fn(|i| ENTRY[i].load(Ordering::Relaxed)),
             acks: core::array::from_fn(|i| ACKS[i].load(Ordering::Relaxed)),
             notices: core::array::from_fn(|i| NOTICES[i].load(Ordering::Acquire)),
         };
@@ -353,6 +373,7 @@ pub(super) struct Capture {
     pub other: u32,
     pub paired: u32,
     pub arrival: [u32; 8],
+    pub entry: [u32; 8],
     pub acks: [u32; 8],
     pub notices: [u32; 8],
 }

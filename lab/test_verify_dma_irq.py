@@ -25,11 +25,14 @@ def fixture(suite):
                 wake=n * width if mode == "async" else 0, ack=0,
                 paired=n if kind == "pair" else 0, bad=0, max=50, lo=100, hi=101,
                 isr=149, tmin=1000 if kind == "timeout" else 0,
-                tmax=1050 if kind == "timeout" else 0, elapsed=1000,
+                tmax=1050 if kind == "timeout" else 0, rmin=0 if kind == "pair" else 400,
+                rmax=0 if kind == "pair" else 2000, elapsed=1000,
             )
             row["hash"] = GATE.checksum(row)
             lines.append("D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items()))
-        lines.append(f"D_IRQ_STACK core=1 run={run} owner_free=512 peer_free=900")
+        lines.append(f"D_IRQ_STACK core=1 run={run} owner_free=512 peer_free=1024")
+        if suite == "recovery":
+            lines.append(f"D_IRQ_TIME core=1 run={run} kind=ack n=100 min=200 max=800 step=300")
         lines.append(f"D_IRQ_END core=1 run={run} rows={seq} start=0 end=30000 pass=1 error=none")
     return lines
 
@@ -109,7 +112,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual(report.count(f"kind={kind} mode=async n=100 wait=0"), 2)
             self.assertIn("await after cancel unproven", report)
         report = self.check(edit(lines, "cancel-tx", "wfe", wait=40), "recovery")
-        self.assertNotIn("unproven", report)
+        self.assertNotIn("await after cancel unproven", report)
         self.assertIn("kind=cancel-tx mode=wfe n=100 wait=40", report)
         self.check(edit(lines, "cancel-tx", "async", wait=40, wake=100), "recovery")
         for mode, row in (("async", dict(wait=40, wake=101)), ("wfe", dict(wait=101))):
@@ -118,14 +121,43 @@ class GateTests(unittest.TestCase):
 
     def test_stack_headroom_is_required_on_both_cores(self):
         lines = fixture("transfer")
-        self.assertIn("stack_free=512,900", self.check(lines))
-        for change in ("owner_free=0", "peer_free=0"):
+        self.assertEqual(GATE.STACK_MARGIN, {0: (972, 276), 1: (332, 916)})
+        self.assertIn("stack_free=512,1024 stack_margin=332,916", self.check(lines))
+        self.check([line.replace("=512 peer_free=1024", "=332 peer_free=916") for line in lines])
+        for change in ("owner_free=331", "peer_free=915"):
             key = change.split("=")[0]
             bad = [GATE.re.sub(f"{key}=\\d+", change, line) for line in lines]
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.check(bad)
         with self.assertRaises(ValueError):
             self.check([line for line in lines if not line.startswith("D_IRQ_STACK")])
+
+    def test_the_result_line_carries_what_is_unproven(self):
+        lines = fixture("recovery")
+        report = self.check(lines, "recovery").splitlines()[-1]
+        # WFE cancel-tx has no wait in the fixture.
+        self.assertEqual(report, "D_IRQ_RESULT core=1 suite=recovery pass=1 unproven=2")
+        none = edit(lines, "cancel-tx", "wfe", wait=100)
+        report = self.check(none, "recovery").splitlines()[-1]
+        self.assertEqual(report, "D_IRQ_RESULT core=1 suite=recovery pass=1 unproven=0")
+        missing = edit(none, "cancel", "async", wait=0, wake=0)
+        self.assertTrue(self.check(missing, "recovery").endswith("unproven=2\n"))
+        slow = [line.replace("max=800 step", "max=4000 step") for line in none]
+        report = self.check(slow, "recovery")
+        self.assertIn("EXCEEDS the 20 us Drop bound", report)
+        self.assertTrue(report.endswith("unproven=2\n"))
+        self.assertTrue(self.check(fixture("transfer")).endswith("unproven=0\n"))
+
+    def test_times_are_required(self):
+        lines = fixture("recovery")
+        for change in (("n=100 min", "n=99 min"), ("min=200", "min=0"), ("max=800", "max=100")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.check([line.replace(*change) for line in lines], "recovery")
+        with self.assertRaises(ValueError):
+            self.check([line for line in lines if not line.startswith("D_IRQ_TIME")], "recovery")
+        for kind, rmin in (("stop", 0), ("pair", 1)):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.check(edit(lines, kind, "wfe", rmin=rmin), "recovery")
 
     def test_every_other_await_must_have_waited(self):
         for suite, kind in (("transfer", "rx"), ("recovery", "stop"), ("recovery", "fault")):

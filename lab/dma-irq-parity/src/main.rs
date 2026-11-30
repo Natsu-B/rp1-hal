@@ -168,6 +168,7 @@ macro_rules! campaign {
             sequence: 0,
         };
         let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
+        observe::start_cycles();
         log!(
             "D_IRQ_READY core={} suite={} hz={} quantization_us=1\n",
             OWNER,
@@ -336,6 +337,24 @@ enum Mode {
     Async,
 }
 
+/// What one wait reports besides its result.
+#[derive(Clone, Copy)]
+struct Wait {
+    /// The first poll left the await pending.
+    pending: bool,
+    /// Core cycles when the wait returned.
+    returned: u32,
+}
+
+impl Wait {
+    fn now(pending: bool) -> Self {
+        Self {
+            pending,
+            returned: observe::cycles(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Sram,
@@ -463,7 +482,7 @@ fn poll_woken(
     end: Deadline,
     tasks: &mut [Task<'_>],
     stimulus: Stimulus,
-) -> (Result<(), Error>, bool) {
+) -> (Result<(), Error>, Wait) {
     let mut poll = || {
         let mut pending = false;
         for task in &mut *tasks {
@@ -492,7 +511,7 @@ fn poll_woken(
     let result = first
         .map_or_else(|| wait.wait_until(end, poll), Ok)
         .unwrap_or_else(|error| Err(error.into()));
-    (result, waited)
+    (result, Wait::now(waited))
 }
 
 fn async_wait(
@@ -501,8 +520,12 @@ fn async_wait(
     channel: u8,
     future: impl Future<Output = Result<(), Error>>,
     stimulus: Stimulus,
-) -> (Result<(), Error>, bool) {
+) -> (Result<(), Error>, Wait) {
     poll_woken(wait, end, &mut [Task::new(channel, pin!(future))], stimulus)
+}
+
+fn blocking(result: Result<(), Error>) -> (Result<(), Error>, Wait) {
+    (result, Wait::now(false))
 }
 
 impl<'a> Trial<'a> {
@@ -518,11 +541,11 @@ impl<'a> Trial<'a> {
     }
 
     #[inline(never)]
-    fn sram(&mut self, mut t: Transfer<'_, OWNER>, channel: u8) -> Checked<bool> {
+    fn sram(&mut self, mut t: Transfer<'_, OWNER>, channel: u8) -> Checked<Wait> {
         let (result, waited) = match self.mode {
             Mode::Blocking => {
                 self.stimulus.handoff();
-                (t.wait(self.irq, self.wait, self.end), false)
+                blocking(t.wait(self.irq, self.wait, self.end))
             }
             Mode::Async => async_wait(
                 self.wait,
@@ -548,11 +571,11 @@ impl<'a> Trial<'a> {
         channel: u8,
         dreq: usize,
         expected: Result<(), Error>,
-    ) -> Checked<bool> {
+    ) -> Checked<Wait> {
         let (result, waited) = match self.mode {
             Mode::Blocking => {
                 self.stimulus.handoff();
-                (t.wait(self.irq, self.wait, self.end), false)
+                blocking(t.wait(self.irq, self.wait, self.end))
             }
             Mode::Async => async_wait(
                 self.wait,
@@ -762,27 +785,24 @@ struct Counts {
     worst: [u32; 3],
     min_timeout: u32,
     max_timeout: u32,
+    /// Cycles from the entry of the first IRQ40 to the return of the wait.
+    retire_min: u32,
+    retire_max: u32,
 }
 
 impl Counts {
     fn new() -> Self {
         Self {
             start: tick(),
+            retire_min: u32::MAX,
             ..Self::default()
         }
     }
 
     #[inline(never)]
-    fn record(
-        &mut self,
-        capture: observe::Capture,
-        mask: u8,
-        mode: Mode,
-        kind: Kind,
-        waited: bool,
-    ) {
+    fn record(&mut self, capture: observe::Capture, mask: u8, mode: Mode, kind: Kind, wait: Wait) {
         self.executed += 1;
-        self.waits += u32::from(waited);
+        self.waits += u32::from(wait.pending);
         self.pending += u32::from(capture.pending != 0);
         self.opposite += capture.other;
         self.paired += u32::from(capture.paired == u32::from(mask) && mask.count_ones() == 2);
@@ -792,6 +812,11 @@ impl Counts {
             let notices = capture.notices[i];
             let wakes = observe::wakes(n);
             self.wakes += wakes;
+            if mask == 1 << n {
+                let retire = observe::cycles_between(capture.entry[i], wait.returned);
+                self.retire_min = self.retire_min.min(retire);
+                self.retire_max = self.retire_max.max(retire);
+            }
             if mask & (1 << n) == 0 {
                 self.bad += notices + wakes + capture.acks[i];
                 continue;
@@ -853,6 +878,8 @@ impl Rig<'_> {
             isr,
             c.min_timeout,
             c.max_timeout,
+            if c.retire_max == 0 { 0 } else { c.retire_min },
+            c.retire_max,
             elapsed,
         ];
         let hash = label
@@ -1263,7 +1290,7 @@ impl Rig<'_> {
                         Stimulus::Pio.handoff();
                         dma(t0.wait(&self.irq, &mut self.wait, end))?;
                         dma(t1.wait(&self.irq, &mut self.wait, end))?;
-                        false
+                        Wait::now(false)
                     };
                     returned(end, 0, Some(dreq(0, false)))?;
                     returned(end, 7, Some(dreq(1, false)))?;
@@ -1283,6 +1310,7 @@ impl Rig<'_> {
             self.row("pair", 0, 0, 1, mode, counts)?;
         }
         self.recovery(&mut rx0, a, b, program.offset())?;
+        self.ack_time(&mut rx0, a, program.offset())?;
         let mut tx0 = tx0.into_dma(sm0);
         for mode in [Mode::Blocking, Mode::Async] {
             self.cancel_tx(&mut tx0, a, mode)?;
@@ -1355,6 +1383,55 @@ impl Rig<'_> {
         Ok(())
     }
 
+    /// Times one retirement step and its request ACK with IRQ40 held. The ACK starts inside
+    /// the step, so the second number is an upper bound of its start to DONE.
+    #[inline(never)]
+    fn ack_time<I>(
+        &mut self,
+        rx: &mut PioFifo<Rx<0, I>>,
+        channel: &mut Dma<0>,
+        entry: u8,
+    ) -> Checked<()> {
+        let (mut min, mut max, mut step_max, mut executed) = (u32::MAX, 0, 0, 0);
+        let mut dst = dma(self.pool.lease(0, 4))?;
+        for _ in 0..RECOVERY {
+            scope(self.pcie, &mut || {
+                reset_sm(0);
+                reconfigure_fifo(0, entry);
+                write(BASE + common::CFG, common::CFG_DMAC_EN);
+                let mut t = dma(channel.try_start_from_pio(rx, &mut dst))?;
+                write(CTRL, 1 | 1 << 8);
+                let done = until(WINDOW, || {
+                    read(BASE + common::CHEN) & 1 == 0 && status(0) & int::DMA_TFR_DONE != 0
+                });
+                write(CTRL, 0);
+                check(done, "ack payload")?;
+                let start = observe::cycles();
+                let first = t.try_complete();
+                let step = observe::cycles_between(start, observe::cycles());
+                let idle = until(WINDOW, || read(BASE + common::CHEN) & 1 == 0);
+                let ack = observe::cycles_between(start, observe::cycles());
+                write(BASE + common::CFG, common::CFG_DMAC_EN | common::CFG_INT_EN);
+                check(idle && matches!(first, None | Some(Ok(()))), "ack start")?;
+                dma(t.wait(&self.irq, &mut self.wait, deadline()))?;
+                check(
+                    t.try_reclaim().is_ok_and(|result| result.is_ok()),
+                    "ack retire",
+                )?;
+                check(retired(0) && dst.as_slice() == [1, 0, 0, 0], "ack proof")?;
+                (min, max) = (min.min(ack), max.max(ack));
+                step_max = step_max.max(step);
+                executed += 1;
+                Ok(())
+            })?;
+        }
+        log!(
+            "D_IRQ_TIME core={OWNER} run={} kind=ack n={executed} min={min} max={max} step={step_max}\n",
+            self.run
+        )
+        .map_err(|_| "UART")
+    }
+
     #[inline(never)]
     fn cancel<I>(
         &mut self,
@@ -1374,11 +1451,11 @@ impl Rig<'_> {
                 let mut t = dma(channel.try_start_from_pio(rx, &mut dst))?;
                 // The cancel's own recheck alarm is later than this limit.
                 let end = dma(Deadline::after(Duration::micros(WINDOW / 2)).map_err(Error::from))?;
-                let mut waited = false;
                 let mut stopped = match mode {
                     Mode::Blocking => t.cancel_until(&mut self.wait, deadline()),
                     Mode::Async => t.try_cancel(),
                 };
+                let mut waited = Wait::now(false);
                 if mode == Mode::Async && stopped == Err(Error::Recovering) {
                     // One request, then only IRQ40 may report the stop and the ACK.
                     let future = t.completed(&self.irq);
@@ -1439,20 +1516,20 @@ impl Rig<'_> {
                 let limit = deadline();
                 let waited = loop {
                     match t.try_cancel() {
-                        Ok(()) => break false,
+                        Ok(()) => break Wait::now(false),
                         Err(Error::Recovering) => {}
                         Err(error) => return dma(Err(error)),
                     }
                     check(Timer::new().now() < limit.instant(), "cancel TX stop")?;
                     let end = dma(Deadline::after(Duration::micros(5)).map_err(Error::from))?;
-                    let (result, pending) = if mode == Mode::Async {
+                    let (result, waited) = if mode == Mode::Async {
                         let future = t.completed(&self.irq);
                         async_wait(&mut self.wait, end, 0, future, Stimulus::None)
                     } else {
-                        (t.wait(&self.irq, &mut self.wait, end), true)
+                        (t.wait(&self.irq, &mut self.wait, end), Wait::now(true))
                     };
                     match result {
-                        Err(Error::Cancelled) => break pending,
+                        Err(Error::Cancelled) => break waited,
                         Err(Error::Timeout | Error::Recovering) => {}
                         _ => return Err("cancel TX outcome"),
                     }
@@ -1520,7 +1597,7 @@ impl Rig<'_> {
                     async_wait(&mut self.wait, end, 7, future, Stimulus::Irq)
                 } else {
                     Stimulus::Irq.handoff();
-                    (t.wait(&self.irq, &mut self.wait, end), false)
+                    blocking(t.wait(&self.irq, &mut self.wait, end))
                 };
                 check(
                     matches!(result, Err(Error::Bus(bits)) if bits & int::SRC_DEC_ERR != 0),

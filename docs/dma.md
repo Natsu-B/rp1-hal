@@ -168,8 +168,10 @@ load on each boot.
 for stale status. Its cancel, fault and two-channel rows used the waker only.
 The fixture now has those rows for WFE as well, samples each channel before reclaim,
 and adds a row in which the peer disables a waiting channel. It is built as a
-transfer image and a recovery image. Each run reports the unused stack of both cores
-and how often an await after a cancel really waited. Zero is reported as unproven.
+transfer image and a recovery image. Each run reports how often an await after a cancel
+really waited, the time from IRQ40 to the return of each wait, the time of a request
+ACK, and the unused stack of both cores. The verifier requires a static bound of the
+worst interrupt nesting on each stack and counts what it could not prove in its result.
 None of this has a hardware run yet.
 
 **STATIC.** On either verified core, declaring DMA and `wait_timer` emits
@@ -285,6 +287,9 @@ handle is dropped or forgotten with a claim outstanding,
 firmware reload. The lease, FIFO and TX SM stay reserved too. Dropping a
 transfer takes one cancellation step. It gives a running request ACK up to 20 µs and
 then stops it.
+Drop a handle in thread context. In an ISR the same step and the up to 20 µs spin run
+at the ISR's priority and delay everything below it. If the ISR cannot enter the
+channel's slot, for example above IRQ40, no proof can complete and the claim stays held.
 A full TX FIFO usually needs repeated drain steps and stays quarantined on
 drop. Use `cancel_until` and reclaim explicitly when reuse is required.
 If the transfer was forgotten, call `PioTx::stop()` to halt the still-owned SM.

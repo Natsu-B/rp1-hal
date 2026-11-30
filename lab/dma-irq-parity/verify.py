@@ -9,6 +9,27 @@ TRIALS = 1000
 RECOVERY = 100
 LIMIT = 50
 CASE_LIMIT = 30_000_000
+HZ = 200_000_000
+# Drop stops a request ACK that has not finished after this time.
+DROP_ACK_US = 20
+
+# Stack that the worst interrupt nesting needs below any thread depth. Static upper bounds of the
+# linked handlers in bytes: every stack decrease of a function counts once and returns never
+# count, panics excluded. One level per priority, each with a 36-byte exception frame.
+FRAME = 36
+SCMI, DEVICE, DEFAULT, FAULT, PCIE, HARDFAULT = 520, 64, 8, 96, 48, 64
+
+
+def nesting(*levels):
+    return sum(levels) + FRAME * len(levels)
+
+
+# (owner, peer) free bytes required, by owner core. Proc0 also runs SCMI and the PCIe reset
+# detector. A peer has no device handler of its own, only the default one at that priority.
+STACK_MARGIN = {
+    0: (nesting(SCMI, DEVICE, FAULT, PCIE, HARDFAULT), nesting(DEFAULT, FAULT, HARDFAULT)),
+    1: (nesting(DEVICE, FAULT, HARDFAULT), nesting(SCMI, DEFAULT, FAULT, PCIE, HARDFAULT)),
+}
 
 
 def fields(line):
@@ -50,7 +71,7 @@ def require(predicate, context):
 
 HASH_FIELDS = (
     "core", "run", "seq", "ch", "sm", "words", "n", "pending", "opposite",
-    "notify", "wait", "wake", "ack", "paired", "bad", "max", "lo", "hi", "isr", "tmin", "tmax", "elapsed",
+    "notify", "wait", "wake", "ack", "paired", "bad", "max", "lo", "hi", "isr", "tmin", "tmax", "rmin", "rmax", "elapsed",
 )
 
 
@@ -65,9 +86,11 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
     rows = {1: [], 2: []}
     ends = {}
     stacks = {}
+    times = {}
+    unproven = 0
     ready = 0
     for line in data.splitlines():
-        if not line.startswith(("D_IRQ_ROW ", "D_IRQ_END ", "D_IRQ_READY ", "D_IRQ_STACK ")):
+        if not line.startswith(("D_IRQ_ROW ", "D_IRQ_END ", "D_IRQ_READY ", "D_IRQ_STACK ", "D_IRQ_TIME ")):
             continue
         columns = line.split()
         if columns[0] == "D_IRQ_ROW" and "=" not in columns[1]:
@@ -78,13 +101,20 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
         require(int(row["core"]) == core, line)
         if line.startswith("D_IRQ_READY "):
             require(row["suite"] == suite, line)
-            require(int(row["hz"]) == 200_000_000 and int(row["quantization_us"]) == 1, line)
+            require(int(row["hz"]) == HZ and int(row["quantization_us"]) == 1, line)
             ready += 1
         elif line.startswith("D_IRQ_STACK "):
             run = int(row["run"])
             free = int(row["owner_free"]), int(row["peer_free"])
-            require(run in rows and run not in stacks and min(free) > 0, line)
+            enough = all(have >= need for have, need in zip(free, STACK_MARGIN[core]))
+            require(run in rows and run not in stacks and enough, (line, STACK_MARGIN[core]))
             stacks[run] = free
+        elif line.startswith("D_IRQ_TIME "):
+            run = int(row["run"])
+            low, high, step = (int(row[key]) for key in ("min", "max", "step"))
+            require(run in rows and run not in times and row["kind"] == "ack", line)
+            require(int(row["n"]) == recovery and 0 < low <= high and 0 < step, line)
+            times[run] = low, high, step
         elif line.startswith("D_IRQ_END "):
             run = int(row["run"])
             require(run in rows and run not in ends, line)
@@ -94,6 +124,7 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             require(run not in ends, line)
             rows[run].append(row)
     require(ready == 1 and set(ends) == set(stacks) == {1, 2}, (ready, ends, stacks))
+    require(set(times) == ({1, 2} if suite == "recovery" else set()), times)
     for run, end in sorted(ends.items()):
         require(end["pass"] == "1" and end["error"] == "none", end)
         elapsed = (int(end["end"]) - int(end["start"])) & MASK
@@ -103,6 +134,7 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
         notifications = 0
         pending = 0
         maximum = 0
+        retire = 0
         for sequence, row in enumerate(rows[run], start=1):
             def n(key):
                 return int(row[key])
@@ -141,11 +173,18 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             else:
                 require(n("tmin") == n("tmax") == 0, row)
             if cancel and not (row["mode"] == "wfe" and row["kind"] == "cancel"):
-                unproven = " await after cancel unproven" if n("wait") == 0 else ""
+                missing = n("wait") == 0
+                unproven += missing
+                note = " await after cancel unproven" if missing else ""
                 print(
                     f"D_IRQ_CANCEL core={core} run={run} kind={row['kind']} mode={row['mode']} "
-                    f"n={number} wait={n('wait')} wake={n('wake')} ack={n('ack')}{unproven}"
+                    f"n={number} wait={n('wait')} wake={n('wake')} ack={n('ack')}{note}"
                 )
+            if row["kind"] == "pair":
+                require(n("rmin") == n("rmax") == 0, row)
+            else:
+                require(0 < n("rmin") <= n("rmax"), row)
+                retire = max(retire, n("rmax"))
             executed += number
             notifications += total
             pending += n("pending")
@@ -154,8 +193,19 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
         print(
             f"D_IRQ_VERIFY core={core} suite={suite} run={run} trials={executed} "
             f"notify={notifications} peer_pending={pending} peer_isr=0 max={maximum} "
-            f"stack_free={stacks[run][0]},{stacks[run][1]}"
+            f"stack_free={stacks[run][0]},{stacks[run][1]} "
+            f"stack_margin={STACK_MARGIN[core][0]},{STACK_MARGIN[core][1]} "
+            f"retire_max_ns={retire * 1_000_000_000 // HZ}"
         )
+        if run in times:
+            low, high, step = (value * 1_000_000_000 // HZ for value in times[run])
+            drop = "within" if high < DROP_ACK_US * 1_000 else "EXCEEDS"
+            unproven += drop != "within"
+            print(
+                f"D_IRQ_ACK core={core} run={run} min_ns={low} max_ns={high} step_max_ns={step} "
+                f"{drop} the {DROP_ACK_US} us Drop bound"
+            )
+    print(f"D_IRQ_RESULT core={core} suite={suite} pass=1 unproven={unproven}")
 
 
 if __name__ == "__main__":
