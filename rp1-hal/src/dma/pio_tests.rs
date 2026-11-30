@@ -627,6 +627,52 @@ fn an_ack_fault_is_awaited_until_the_engine_stops() {
 }
 
 #[test]
+fn a_tx_ack_fault_halts_the_machine_before_its_engine_stops() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        io.accept_pio_request = false;
+        io.refuse_stop = true;
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        io.stop(0, int::DMA_TFR_DONE);
+        assert_eq!(transfer.poll(&mut io), None);
+        assert_ne!(crate::read(0xf000_0000) & 1, 0);
+        io.regs
+            .insert(channel_base(0) + ch::INTSTATUS, int::SRC_DEC_ERR);
+        assert_eq!(transfer.poll(&mut io), None);
+        assert_tx_halted();
+    });
+}
+
+#[test]
+fn a_wait_after_a_tx_cancel_is_not_a_plain_timeout() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        io.accept_pio_request = false;
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        io.stop(0, int::DMA_TFR_DONE);
+        assert_eq!(transfer.poll(&mut io), None);
+        assert_eq!(
+            transfer.cancel(&mut io, Error::Cancelled),
+            Err(Error::Recovering)
+        );
+        assert_eq!(transfer.stop_ack(&mut io), Err(Error::Recovering));
+        assert_eq!(*transfer.raw.state, State::Idle);
+        // The payload itself succeeded, and the repeated ACK is running again.
+        let end = Deadline::at(Instant::from_ticks(io.now + 10));
+        assert_eq!(transfer.wait_accepted(&mut io, end), Err(Error::Recovering));
+        assert_eq!(transfer.raw.result, Some(Ok(())));
+        assert_eq!(*transfer.raw.state, State::Active);
+        assert_tx_halted();
+    });
+}
+
+#[test]
 fn an_ack_fault_with_an_immediate_stop_is_never_a_success() {
     let mut io = fake();
     let held = with_ack(&mut io, |io, transfer| {

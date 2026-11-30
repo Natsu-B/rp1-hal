@@ -650,6 +650,17 @@ fn the_public_await_uses_its_own_channel_and_stop_proof() {
             Poll::Ready(Err(Error::Wait(_)))
         ));
     });
+    // Not even when the ISR already holds a final status.
+    Irq::<0>::channel(n, |channel| channel.status = int::DMA_TFR_DONE);
+    let refused = record(Trace::default(), || {
+        let mut future = pin!(raw.completed(&irq));
+        assert!(matches!(
+            future.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Wait(_)))
+        ));
+    });
+    assert_eq!(refused.writes, []);
+    Irq::<0>::channel(n, |channel| channel.status = 0);
     let mut trace = Trace::default();
     trace.registers.insert(BASE + common::CHEN, 1 << n);
     record(trace, || {
