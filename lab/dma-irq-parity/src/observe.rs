@@ -144,6 +144,12 @@ pub(super) fn fault_chen() -> u32 {
     FAULT_CHEN.load(Ordering::Relaxed)
 }
 
+/// Payload and request ACK deliveries of IRQ40 for this channel.
+pub(super) fn deliveries(n: u8) -> u32 {
+    let n = usize::from(n);
+    NOTICES[n].load(Ordering::Acquire) + ACKS[n].load(Ordering::Acquire)
+}
+
 pub(super) fn wakes(n: u8) -> u32 {
     WAKES[n as usize].load(Ordering::Acquire)
 }

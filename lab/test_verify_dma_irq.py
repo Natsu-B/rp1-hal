@@ -32,7 +32,9 @@ def fixture(suite):
             lines.append("D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items()))
         lines.append(f"D_IRQ_STACK core=1 run={run} owner_free=512 peer_free=1024")
         if suite == "recovery":
-            lines.append(f"D_IRQ_TIME core=1 run={run} kind=ack n=100 min=200 max=800 step=300")
+            lines.append(f"D_IRQ_TIME core=1 run={run} n=100 acks=100 min=200 max=800 step=300")
+            lines.append(f"D_IRQ_WAIT core=1 run={run} async=0 drain=100 now=0 irq=0 expired=0")
+            lines.append(f"D_IRQ_WAIT core=1 run={run} async=1 drain=0 now=0 irq=100 expired=0")
         lines.append(f"D_IRQ_END core=1 run={run} rows={seq} start=0 end=30000 pass=1 error=none")
     return lines
 
@@ -48,6 +50,14 @@ def edit(lines, kind, mode, **changes):
                 line = "D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items())
         edited.append(line)
     return edited
+
+
+def returns(lines, mode, **counts):
+    """Set how the cancel-tx waits of one mode ended, with the row's wait count to match."""
+    edited = edit(lines, "cancel-tx", mode, wait=counts["irq"])
+    values = " ".join(f"{name}={counts.get(name, 0)}" for name in ("drain", "now", "irq", "expired"))
+    which = int(mode == "async")
+    return [GATE.re.sub(rf"^(D_IRQ_WAIT .*async={which}) .*", rf"\1 {values}", line) for line in edited]
 
 
 class GateTests(unittest.TestCase):
@@ -107,17 +117,38 @@ class GateTests(unittest.TestCase):
 
     def test_a_cancel_without_a_wait_is_reported_as_unproven(self):
         lines = fixture("recovery")
-        for kind in ("cancel", "cancel-tx"):
-            report = self.check(edit(lines, kind, "async", wait=0, wake=0), "recovery")
-            self.assertEqual(report.count(f"kind={kind} mode=async n=100 wait=0"), 2)
-            self.assertIn("await after cancel unproven", report)
-        report = self.check(edit(lines, "cancel-tx", "wfe", wait=40), "recovery")
-        self.assertNotIn("await after cancel unproven", report)
+        report = self.check(edit(lines, "cancel", "async", wait=0, wake=0), "recovery")
+        self.assertEqual(report.count("kind=cancel mode=async n=100 wait=0"), 2)
+        self.assertIn("wait after cancel unproven", report)
+        report = self.check(returns(lines, "wfe", drain=50, now=10, irq=40), "recovery")
+        self.assertNotIn("wait after cancel unproven", report)
         self.assertIn("kind=cancel-tx mode=wfe n=100 wait=40", report)
-        self.check(edit(lines, "cancel-tx", "async", wait=40, wake=100), "recovery")
-        for mode, row in (("async", dict(wait=40, wake=101)), ("wfe", dict(wait=101))):
-            with self.subTest(row=row), self.assertRaises(ValueError):
-                self.check(edit(lines, "cancel-tx", mode, **row), "recovery")
+        some = returns(lines, "async", drain=60, irq=40)
+        self.check(edit(some, "cancel-tx", "async", wake=100), "recovery")
+        with self.assertRaises(ValueError):
+            self.check(edit(some, "cancel-tx", "async", wake=101), "recovery")
+
+    def test_only_an_irq_counts_as_a_wait_after_a_cancel(self):
+        lines = fixture("recovery")
+        for split in (dict(now=100), dict(expired=100), dict(drain=30, now=30, expired=40)):
+            report = self.check(returns(lines, "wfe", irq=0, **split), "recovery")
+            self.assertIn("kind=cancel-tx mode=wfe n=100 wait=0", report)
+            self.assertIn("wait after cancel unproven", report)
+        bad = (
+            returns(lines, "wfe", drain=50, irq=51),
+            returns(lines, "async", irq=99, expired=1),
+            # The row and the split must agree on what IRQ40 ended.
+            edit(returns(lines, "wfe", drain=60, irq=40), "cancel-tx", "wfe", wait=100),
+            [line for line in lines if not line.startswith("D_IRQ_WAIT") or "async=1" in line],
+        )
+        for variant in bad:
+            with self.assertRaises(ValueError):
+                self.check(variant, "recovery")
+
+    def test_an_ack_that_starts_after_the_measured_step_is_rejected(self):
+        lines = fixture("recovery")
+        with self.assertRaises(ValueError):
+            self.check([line.replace("acks=100", "acks=99") for line in lines], "recovery")
 
     def test_stack_headroom_is_required_on_both_cores(self):
         lines = fixture("transfer")
@@ -137,7 +168,7 @@ class GateTests(unittest.TestCase):
         report = self.check(lines, "recovery").splitlines()[-1]
         # WFE cancel-tx has no wait in the fixture.
         self.assertEqual(report, "D_IRQ_RESULT core=1 suite=recovery pass=1 unproven=2")
-        none = edit(lines, "cancel-tx", "wfe", wait=100)
+        none = returns(lines, "wfe", irq=100)
         report = self.check(none, "recovery").splitlines()[-1]
         self.assertEqual(report, "D_IRQ_RESULT core=1 suite=recovery pass=1 unproven=0")
         missing = edit(none, "cancel", "async", wait=0, wake=0)
@@ -150,7 +181,7 @@ class GateTests(unittest.TestCase):
 
     def test_times_are_required(self):
         lines = fixture("recovery")
-        for change in (("n=100 min", "n=99 min"), ("min=200", "min=0"), ("max=800", "max=100")):
+        for change in (("n=100 acks", "n=99 acks"), ("min=200", "min=0"), ("max=800", "max=100")):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.check([line.replace(*change) for line in lines], "recovery")
         with self.assertRaises(ValueError):
