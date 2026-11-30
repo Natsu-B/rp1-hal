@@ -342,6 +342,8 @@ impl Rig {
         Ok((result.unwrap_or_else(|e| Err(e.into())), tick()))
     }
 
+    // Inlined, the raw-address check of `cargo rp1 check` joins the link page base held on one
+    // path with `timeout - 1` on another. It is a may-analysis of real code, not decoded data.
     #[inline(never)]
     fn trial<I>(
         &mut self,
