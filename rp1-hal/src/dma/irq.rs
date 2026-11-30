@@ -22,6 +22,8 @@ struct Completion {
     phase: Phase,
     /// Terminal bits the ISR cleared from the device for the current block.
     status: u32,
+    /// Counts changes of `status`, which repeats its values across blocks.
+    evidence: u32,
     waker: Option<Waker>,
 }
 
@@ -30,6 +32,7 @@ impl Completion {
         Self {
             phase,
             status: 0,
+            evidence: 0,
             waker: None,
         }
     }
@@ -43,6 +46,7 @@ impl Completion {
         let first = self.status == 0;
         let changed = terminal & !self.status != 0;
         self.status |= terminal;
+        self.evidence = self.evidence.wrapping_add(u32::from(changed));
         // W1C works with CHEN set. Keep fault evidence here until thread mode proves the stop.
         io.write(c + ch::INTCLEAR, terminal);
         Some(Delivery {
@@ -260,7 +264,7 @@ fn notice_probe<T>(
 /// One wait on a channel, with the evidence it has already probed.
 struct Waiter<const CORE: u8> {
     n: u8,
-    seen: Option<(Phase, u32)>,
+    seen: Option<u32>,
 }
 
 impl<const CORE: u8> Waiter<CORE> {
@@ -268,10 +272,10 @@ impl<const CORE: u8> Waiter<CORE> {
         Self { n, seen: None }
     }
 
-    /// True once per change, so an unproven stop cannot keep a waiter ready.
+    /// True once per delivery, so an unproven stop cannot keep a waiter ready.
     fn progress(&mut self) -> bool {
         let Some(evidence) = Irq::<CORE>::channel(self.n, |channel| {
-            (channel.status != 0).then_some((channel.phase, channel.status))
+            (channel.status != 0).then_some(channel.evidence)
         })
         .flatten() else {
             return false;

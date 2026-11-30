@@ -780,6 +780,42 @@ fn a_drop_lets_a_running_ack_finish_before_it_gives_up() {
 }
 
 #[test]
+fn the_same_status_from_a_second_ack_is_new_evidence() {
+    let _slot = slot();
+    let mut io = fake();
+    io.accept_pio_request = false;
+    let mut ch = irq_channel::<2>();
+    let pool = pool::fake_pool::<1>();
+    let mut lease = pool.lease(0, 36).unwrap();
+    let mut held = false;
+    let transfer = ch
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 1), None)
+        .unwrap();
+    let mut transfer = ManuallyDrop::new(transfer);
+    let mut waiting = Await::new(2);
+    assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Pending);
+    io.stop(2, int::DMA_TFR_DONE);
+    isr(&mut io, 2).unwrap();
+    assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Pending);
+    for _ in 0..3 {
+        // Something else stops the ACK, and the probe repeats it.
+        let (wakes, probes) = (waiting.wakes(), waiting.probes);
+        io.stop(2, int::CH_DISABLED);
+        isr(&mut io, 2).unwrap();
+        assert_eq!(waiting.wakes(), wakes + 1);
+        assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Pending);
+        assert_eq!(waiting.probes, probes + 1, "woken without a probe");
+        assert!(enabled(&mut io, 2));
+    }
+    io.stop(2, int::DMA_TFR_DONE);
+    isr(&mut io, 2).unwrap();
+    assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Ready(Ok(())));
+    transfer.release_on_drop(&mut io);
+    let _ = transfer;
+    assert!(!held);
+}
+
+#[test]
 fn rx_polling_timeout_keeps_the_request_open_until_cancelled() {
     let mut io = fake();
     io.disable_status = DisableStatus::Late;
