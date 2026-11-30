@@ -26,7 +26,10 @@ def expected(suite, trials=TRIALS, recovery=RECOVERY):
             matrix["pair", 0, 0, 1, mode] = (trials, 2)
             matrix["timeout", 0, 0, 1, mode] = (recovery, 1)
             matrix["cancel", 0, 0, 1, mode] = (recovery, 1)
-            matrix["fault", 7, 0, 4, mode] = (2 * recovery, 1)
+            matrix["cancel-reuse", 0, 0, 1, mode] = (recovery, 1)
+            matrix["stop", 0, 0, 1, mode] = (recovery, 1)
+            matrix["fault", 7, 0, 4, mode] = (recovery, 1)
+            matrix["fault-reuse", 7, 0, 1, mode] = (recovery, 1)
             continue
         for channel in range(8):
             for length in (1, 257):
@@ -46,7 +49,7 @@ def require(predicate, context):
 
 HASH_FIELDS = (
     "core", "run", "seq", "ch", "sm", "words", "n", "pending", "opposite",
-    "notify", "wake", "ack", "paired", "bad", "max", "lo", "hi", "isr", "tmin", "tmax", "elapsed",
+    "notify", "wait", "wake", "ack", "paired", "bad", "max", "lo", "hi", "isr", "tmin", "tmax", "elapsed",
 )
 
 
@@ -106,13 +109,18 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             require(n("opposite") == n("bad") == 0 and 0 <= n("pending") <= number, row)
             require(n("notify") == total, row)
             if row["mode"] == "wfe":
-                require(n("wake") == 0, row)
+                require(n("wait") == n("wake") == 0, row)
+            elif row["kind"] == "cancel":
+                # A stop proven inside try_cancel needs no wait. Every real wait needs its wake.
+                require(0 <= n("wait") <= number, row)
+                require(n("wait") <= n("wake") <= n("wait") + n("ack"), row)
             else:
                 # Each fault may deliver its stop proof separately from the fault itself.
-                late_stops = number // 2 if row["kind"] == "fault" else 0
+                late_stops = number if row["kind"] == "fault" else 0
+                require(n("wait") == number, row)
                 require(0 <= n("wake") - total - n("ack") <= late_stops, row)
             require(n("paired") == (number if row["kind"] == "pair" else 0), row)
-            ack = row["kind"] in ("tx", "rx", "pair", "timeout", "cancel")
+            ack = row["kind"] not in ("sram", "fault", "fault-reuse")
             require(0 <= n("ack") <= (total if ack else 0), row)
             require(0 < n("max") <= LIMIT, row)
             require(((n("hi") - n("lo")) & MASK) + 1 <= LIMIT, row)

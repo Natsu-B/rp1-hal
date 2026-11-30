@@ -213,7 +213,11 @@ fn capture(command: u32) {
         let wait_for_terminal = stimulus == Stimulus::IrqAfterTerminal as u32;
         #[cfg(not(feature = "register-diagnostic"))]
         let wait_for_terminal = false;
-        if !released && stimulus != 0 && (release != 0 || stimulus == 2 || wait_for_terminal) {
+        let stop = stimulus == Stimulus::Stop as u32;
+        if !released
+            && stimulus != 0
+            && (release != 0 || stimulus == 2 || stop || wait_for_terminal)
+        {
             let handoff = *stimulus_at.get_or_insert_with(tick);
             if tick().wrapping_sub(handoff) >= delay {
                 if wait_for_terminal {
@@ -226,6 +230,9 @@ fn capture(command: u32) {
                 }
                 if release != 0 {
                     write(CTRL, release | (release << 8));
+                }
+                if stop {
+                    write(BASE + common::CHEN, channels << common::CHEN_WE_SHIFT);
                 }
                 if stimulus == 2 {
                     write(BASE + common::CFG, common::CFG_DMAC_EN | common::CFG_INT_EN);
@@ -283,6 +290,7 @@ pub(super) enum Stimulus {
     None,
     Pio,
     Irq,
+    Stop,
     #[cfg(feature = "register-diagnostic")]
     IrqAfterTerminal,
 }

@@ -21,6 +21,7 @@ def fixture(suite):
             row = dict(
                 core=1, run=run, seq=seq, kind=kind, ch=channel, sm=sm, words=words,
                 mode=mode, n=n, pending=n, opposite=0, notify=n * width,
+                wait=n if mode == "async" else 0,
                 wake=n * width if mode == "async" else 0, ack=0,
                 paired=n if kind == "pair" else 0, bad=0, max=50, lo=100, hi=101,
                 isr=149, tmin=1000 if kind == "timeout" else 0,
@@ -58,7 +59,8 @@ class GateTests(unittest.TestCase):
 
     def test_recovery_and_pair_rows_are_required_in_both_modes(self):
         lines = fixture("recovery")
-        for kind in ("pair", "cancel", "fault", "timeout"):
+        kinds = ("pair", "timeout", "cancel", "cancel-reuse", "stop", "fault", "fault-reuse")
+        for kind in kinds:
             for mode in ("wfe", "async"):
                 def selected(line):
                     row = GATE.fields(line)
@@ -80,12 +82,31 @@ class GateTests(unittest.TestCase):
 
     def test_only_a_fault_may_add_one_wake_for_its_stop(self):
         lines = fixture("recovery")
-        self.check(edit(lines, "fault", "async", wake=300), "recovery")
-        for wake in (199, 301):
+        self.check(edit(lines, "fault", "async", wake=200), "recovery")
+        for wake in (99, 201):
             with self.subTest(wake=wake), self.assertRaises(ValueError):
                 self.check(edit(lines, "fault", "async", wake=wake), "recovery")
-        with self.assertRaises(ValueError):
-            self.check(edit(lines, "cancel", "async", wake=101), "recovery")
+        for kind in ("stop", "cancel-reuse", "fault-reuse"):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.check(edit(lines, kind, "async", wake=101), "recovery")
+
+    def test_a_cancel_body_may_skip_its_wait_but_not_a_wake(self):
+        lines = fixture("recovery")
+        good = (dict(wait=0, wake=0), dict(wait=60, wake=60), dict(wait=60, ack=30, wake=90))
+        bad = (dict(wait=60, wake=59), dict(wait=60, ack=30, wake=91), dict(wait=101, wake=101))
+        for row in good:
+            self.check(edit(lines, "cancel", "async", **row), "recovery")
+        for row in bad:
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                self.check(edit(lines, "cancel", "async", **row), "recovery")
+
+    def test_every_other_await_must_have_waited(self):
+        for suite, kind in (("transfer", "rx"), ("recovery", "stop"), ("recovery", "fault")):
+            lines = fixture(suite)
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.check(edit(lines, kind, "async", wait=99), suite)
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.check(edit(lines, kind, "wfe", wait=1), suite)
 
     def test_complete_pair_of_runs(self):
         self.check(fixture("transfer"))

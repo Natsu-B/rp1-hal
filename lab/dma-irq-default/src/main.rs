@@ -253,6 +253,7 @@ fn retired() -> Checked<()> {
         read(BASE + common::CHEN) & (1 << CHANNEL) == 0
             && read(DMA + ch::INTSTATUS) == 0
             && read(DMA + ch::INTSIGNAL_ENA) & TERMINAL == 0
+            && read(CTRL + 0xe8) >> 31 == 0
             && read(CTRL + 8) & 0x0101_0101 == 0,
         "retirement",
     )
@@ -341,6 +342,7 @@ impl Rig {
         Ok((result.unwrap_or_else(|e| Err(e.into())), tick()))
     }
 
+    #[inline(never)]
     fn trial<I>(
         &mut self,
         case: Case,
@@ -376,6 +378,7 @@ impl Rig {
             t.cancel_until(&mut self.timer, deadline())
                 .map_err(|_| "cancel-stop")?;
             sample.stop = tick().wrapping_sub(start) + 1;
+            retired()?;
             check(
                 t.try_reclaim().is_ok_and(|r| r == Err(Error::Cancelled)),
                 "cancel-reclaim",
@@ -418,6 +421,8 @@ impl Rig {
             );
             return Err("delivery-bound");
         }
+        // Sample before reclaim can advance an early Ready.
+        retired()?;
         check(
             t.try_reclaim().is_ok_and(|r| r.is_ok()),
             "completion-reclaim",
