@@ -13,10 +13,10 @@ GATE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GATE)
 
 
-def fixture():
-    lines = ["D_IRQ_READY core=1 hz=200000000 quantization_us=1"]
+def fixture(suite):
+    lines = [f"D_IRQ_READY core=1 suite={suite} hz=200000000 quantization_us=1"]
     for run in (1, 2):
-        for seq, (key, (n, width)) in enumerate(GATE.expected().items(), start=1):
+        for seq, (key, (n, width)) in enumerate(GATE.expected(suite).items(), start=1):
             kind, channel, sm, words, mode = key
             row = dict(
                 core=1, run=run, seq=seq, kind=kind, ch=channel, sm=sm, words=words,
@@ -46,12 +46,18 @@ def edit(lines, kind, mode, **changes):
 
 
 class GateTests(unittest.TestCase):
-    def check(self, lines):
+    def check(self, lines, suite="transfer"):
         with contextlib.redirect_stdout(io.StringIO()):
-            GATE.verify("\n".join(lines), 1)
+            GATE.verify("\n".join(lines), 1, suite)
+
+    def test_each_suite_needs_its_own_rows(self):
+        for suite, other in (("transfer", "recovery"), ("recovery", "transfer")):
+            self.check(fixture(suite), suite)
+            with self.assertRaises(ValueError):
+                self.check(fixture(suite), other)
 
     def test_recovery_and_pair_rows_are_required_in_both_modes(self):
-        lines = fixture()
+        lines = fixture("recovery")
         for kind in ("pair", "cancel", "fault", "timeout"):
             for mode in ("wfe", "async"):
                 def selected(line):
@@ -61,10 +67,10 @@ class GateTests(unittest.TestCase):
                 kept = [line for line in lines if not selected(line)]
                 self.assertEqual(len(lines) - len(kept), 2)
                 with self.subTest(kind=kind, mode=mode), self.assertRaises((ValueError, KeyError)):
-                    self.check(kept)
+                    self.check(kept, "recovery")
 
     def test_every_request_ack_delivery_wakes_the_await(self):
-        lines = fixture()
+        lines = fixture("transfer")
         self.check(edit(lines, "rx", "async", ack=700, wake=1700))
         for wake in (1000, 1699, 1701):
             with self.subTest(wake=wake), self.assertRaises(ValueError):
@@ -73,19 +79,19 @@ class GateTests(unittest.TestCase):
             self.check(edit(lines, "rx", "wfe", ack=700, wake=1))
 
     def test_only_a_fault_may_add_one_wake_for_its_stop(self):
-        lines = fixture()
-        self.check(edit(lines, "fault", "async", wake=300))
+        lines = fixture("recovery")
+        self.check(edit(lines, "fault", "async", wake=300), "recovery")
         for wake in (199, 301):
             with self.subTest(wake=wake), self.assertRaises(ValueError):
-                self.check(edit(lines, "fault", "async", wake=wake))
+                self.check(edit(lines, "fault", "async", wake=wake), "recovery")
         with self.assertRaises(ValueError):
-            self.check(edit(lines, "cancel", "async", wake=101))
+            self.check(edit(lines, "cancel", "async", wake=101), "recovery")
 
     def test_complete_pair_of_runs(self):
-        self.check(fixture())
+        self.check(fixture("transfer"))
 
     def test_missing_repeated_or_damaged_row(self):
-        lines = fixture()
+        lines = fixture("transfer")
         variants = (
             lines[:1] + lines[2:],
             lines[:2] + lines[1:],
@@ -96,7 +102,7 @@ class GateTests(unittest.TestCase):
                 self.check(variant)
 
     def test_wrong_channel_counts_even_with_intact_checksum(self):
-        lines = fixture()
+        lines = fixture("transfer")
         row = GATE.fields(lines[1])
         row["bad"] = 1
         row["hash"] = GATE.checksum(row)
@@ -105,7 +111,7 @@ class GateTests(unittest.TestCase):
             self.check(lines)
 
     def test_terminal_bracket_includes_timer_quantization(self):
-        lines = fixture()
+        lines = fixture("transfer")
         row = GATE.fields(lines[1])
         row["hi"] = int(row["lo"]) + GATE.LIMIT
         row["hash"] = GATE.checksum(row)
@@ -114,7 +120,7 @@ class GateTests(unittest.TestCase):
             self.check(lines)
 
     def test_case_limit_applies_inside_a_longer_corpus(self):
-        lines = fixture()
+        lines = fixture("transfer")
         lines = [line.replace("end=30000 ", "end=120000000 ") for line in lines]
         self.check(lines)
         row = GATE.fields(lines[1])

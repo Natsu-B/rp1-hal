@@ -19,9 +19,15 @@ def fields(line):
     return row
 
 
-def expected(trials=TRIALS, recovery=RECOVERY):
+def expected(suite, trials=TRIALS, recovery=RECOVERY):
     matrix = {}
     for mode in ("wfe", "async"):
+        if suite == "recovery":
+            matrix["pair", 0, 0, 1, mode] = (trials, 2)
+            matrix["timeout", 0, 0, 1, mode] = (recovery, 1)
+            matrix["cancel", 0, 0, 1, mode] = (recovery, 1)
+            matrix["fault", 7, 0, 4, mode] = (2 * recovery, 1)
+            continue
         for channel in range(8):
             for length in (1, 257):
                 matrix["sram", channel, 0, length, mode] = (trials, 1)
@@ -30,10 +36,6 @@ def expected(trials=TRIALS, recovery=RECOVERY):
                 for sm in range(4):
                     for length in (1, 257):
                         matrix[kind, channel, sm, length, mode] = (trials, 1)
-        matrix["timeout", 0, 0, 1, mode] = (recovery, 1)
-        matrix["pair", 0, 0, 1, mode] = (trials, 2)
-        matrix["cancel", 0, 0, 1, mode] = (recovery, 1)
-        matrix["fault", 7, 0, 4, mode] = (2 * recovery, 1)
     return matrix
 
 
@@ -55,7 +57,7 @@ def checksum(row):
     return value
 
 
-def verify(data, core, trials=TRIALS, recovery=RECOVERY):
+def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
     rows = {1: [], 2: []}
     ends = {}
     ready = 0
@@ -70,6 +72,7 @@ def verify(data, core, trials=TRIALS, recovery=RECOVERY):
             row = fields(line)
         require(int(row["core"]) == core, line)
         if line.startswith("D_IRQ_READY "):
+            require(row["suite"] == suite, line)
             require(int(row["hz"]) == 200_000_000 and int(row["quantization_us"]) == 1, line)
             ready += 1
         elif line.startswith("D_IRQ_END "):
@@ -85,7 +88,7 @@ def verify(data, core, trials=TRIALS, recovery=RECOVERY):
         require(end["pass"] == "1" and end["error"] == "none", end)
         elapsed = (int(end["end"]) - int(end["start"])) & MASK
         require(elapsed > 0, end)
-        matrix = expected(trials, recovery)
+        matrix = expected(suite, trials, recovery)
         executed = 0
         notifications = 0
         pending = 0
@@ -124,12 +127,13 @@ def verify(data, core, trials=TRIALS, recovery=RECOVERY):
             maximum = max(maximum, n("max"))
         require(not matrix and len(rows[run]) == int(end["rows"]), matrix)
         print(
-            f"D_IRQ_VERIFY core={core} run={run} trials={executed} "
+            f"D_IRQ_VERIFY core={core} suite={suite} run={run} trials={executed} "
             f"notify={notifications} peer_pending={pending} peer_isr=0 max={maximum}"
         )
 
 
 if __name__ == "__main__":
-    diagnostic = sys.argv[3:] == ["--diagnostic"]
-    limits = (16, 5) if diagnostic else (TRIALS, RECOVERY)
-    verify(Path(sys.argv[1]).read_text(), int(sys.argv[2]), *limits)
+    log, core, suite, *options = sys.argv[1:]
+    require(suite in ("transfer", "recovery") and options in ([], ["--diagnostic"]), sys.argv)
+    limits = (16, 5) if options else (TRIALS, RECOVERY)
+    verify(Path(log).read_text(), int(core), suite, *limits)

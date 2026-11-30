@@ -107,6 +107,8 @@ jobs:
           - { package: dma-parity }
           - { package: dma-irq-parity, name: proc0, profile: dma-irq-lab, features: --features proc0 }
           - { package: dma-irq-parity, name: proc1, profile: dma-irq-lab }
+          - { package: dma-irq-parity, name: proc0-recovery, profile: dma-irq-lab, features: '--features proc0,recovery' }
+          - { package: dma-irq-parity, name: proc1-recovery, profile: dma-irq-lab, features: --features recovery }
           - { package: dma-irq-default, name: proc0, features: --features proc0 }
           - { package: dma-irq-default, name: proc1 }
           - { package: uart-parity }

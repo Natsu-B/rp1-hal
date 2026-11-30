@@ -69,6 +69,8 @@ const NORMAL: u32 = if cfg!(feature = "diagnostic") {
     1_000
 };
 const RECOVERY: u32 = if cfg!(feature = "diagnostic") { 5 } else { 100 };
+/// The matrix is split over two images.
+const RECOVERY_SUITE: bool = cfg!(feature = "recovery");
 const WINDOW: u32 = 1_000;
 const CAPACITY: usize = 1040;
 const CANARY: u8 = 0xa5;
@@ -160,8 +162,13 @@ macro_rules! campaign {
         };
         let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
         log!(
-            "D_IRQ_READY core={} hz={} quantization_us=1\n",
+            "D_IRQ_READY core={} suite={} hz={} quantization_us=1\n",
             OWNER,
+            if RECOVERY_SUITE {
+                "recovery"
+            } else {
+                "transfer"
+            },
             $clocks.sys().raw()
         )
         .unwrap();
@@ -252,6 +259,11 @@ macro_rules! campaign {
             rig.sequence = 0;
             let start = tick();
             let result = (|| {
+                let (sm0, sm1, sm2, sm3) = tokens;
+                if RECOVERY_SUITE {
+                    let (sm0, sm1) = rig.pair(sm0, sm1, &rx, &mut dma.ch0, &mut dma.ch7)?;
+                    return Ok::<_, &'static str>((sm0, sm1, sm2, sm3));
+                }
                 let channels: [&mut dyn CopyTrial; 8] = [
                     &mut dma.ch0,
                     &mut dma.ch1,
@@ -263,13 +275,11 @@ macro_rules! campaign {
                     &mut dma.ch7,
                 ];
                 rig.copies(channels)?;
-                let (sm0, sm1, sm2, sm3) = tokens;
                 let sm0 = rig.sm(sm0, &tx, &rx, &mut dma.ch0, &mut dma.ch7)?;
                 let sm1 = rig.sm(sm1, &tx, &rx, &mut dma.ch0, &mut dma.ch7)?;
                 let sm2 = rig.sm(sm2, &tx, &rx, &mut dma.ch0, &mut dma.ch7)?;
                 let sm3 = rig.sm(sm3, &tx, &rx, &mut dma.ch0, &mut dma.ch7)?;
-                let (sm0, sm1) = rig.pair(sm0, sm1, &rx, &mut dma.ch0, &mut dma.ch7)?;
-                Ok::<_, &'static str>((sm0, sm1, sm2, sm3))
+                Ok((sm0, sm1, sm2, sm3))
             })();
             log!(
                 "D_IRQ_END core={} run={run} rows={} start={start} end={} pass={} error={}\n",

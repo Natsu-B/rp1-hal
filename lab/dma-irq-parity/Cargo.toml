@@ -20,6 +20,8 @@ rp1-build = { path = "../../rp1-build", features = ["internal-dma-irq-fixture"] 
 
 [features]
 proc0 = []
+# Pair, timeout, cancel, stop and fault rows. Without it, SRAM and PIO transfer rows.
+recovery = []
 diagnostic = []
 register-diagnostic = []
 
