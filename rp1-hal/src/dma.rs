@@ -607,13 +607,9 @@ impl<const CORE: u8> Transfer<'_, CORE> {
         self.raw.wait(irq, wait, end)
     }
 
-    /// Await a channel terminal notification. Then use `try_complete` or
-    /// `try_reclaim` to obtain the outcome and prove retirement.
-    ///
-    /// Poll in unmasked thread mode with an IRQ-safe waker. Dropping the future
-    /// removes the subscription. The DMA transfer continues.
-    pub async fn terminal_notification(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
-        self.raw.terminal_notification(irq).await
+    /// Await the proven outcome. See [`RawTransfer::completed`].
+    pub async fn completed(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
+        self.raw.completed(irq).await
     }
 
     /// CH_INTSTATUS captured before the terminal ACK, or the unacknowledged abort status.
@@ -685,21 +681,32 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
         end: Deadline,
     ) -> Result<(), Error> {
         let mut context = wait.thread_context()?;
-        if matches!(*self.state, State::Idle | State::Aborted) {
-            return self.result.unwrap_or(Err(Error::Recovering));
+        if !self.in_flight()
+            && let Some(result) = self.try_complete()
+        {
+            return result;
         }
-        irq.wait_phase(self.n, irq::Phase::Payload, &mut context, end, &mut || {
-            self.try_complete()
-        })
+        irq.wait(self.n, &mut context, end, &mut || self.try_complete())
     }
 
-    /// Await a channel terminal notification. Check retirement with `try_complete`.
+    /// Await the proven outcome of this block. IRQ40 evidence alone never completes it.
+    ///
+    /// The device is checked once per new piece of evidence, so an unproven stop stays
+    /// pending until the channel reports again. Bound the await with a timer, then
+    /// cancel. Dropping the future removes its waker and leaves the block running.
     /// Poll in unmasked thread mode with an IRQ-safe waker.
-    pub async fn terminal_notification(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
-        if matches!(*self.state, State::Idle | State::Aborted) {
-            return Ok(());
+    pub async fn completed(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
+        if !self.in_flight()
+            && let Some(result) = self.try_complete()
+        {
+            return result;
         }
-        irq.notified(self.n).await
+        irq.completed(self.n, || self.try_complete()).await
+    }
+
+    /// The engine can still report this block through IRQ40.
+    fn in_flight(&self) -> bool {
+        matches!(*self.state, State::Active | State::Stopping)
     }
 
     fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {

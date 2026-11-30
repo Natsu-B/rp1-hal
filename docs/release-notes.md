@@ -7,8 +7,12 @@ STATIC
   **HW · 2026-11-29.** On both cores, pre-arming delivered long SRAM and
   PIO TX completions and channel W1C deasserted the IRQ line. Counted D-IRQ
   passed on both cores. A DMA declaration with a same-core wait timer
-  generates IRQ waits and terminal wakers by default. Set `irq = false`
+  generates IRQ waits and async completion by default. Set `irq = false`
   in the DMA declaration for a polling-only controller.
+- **STATIC.** `transfer.completed(&irq).await` replaces `terminal_notification`
+  and the `try_complete` or `wait` that had to follow it. It returns the proven
+  outcome, including the PIO request ACK. A fault or cancellation with an
+  unproven stop stays pending until the channel reports again.
 
 - Owned bank-0 GPIO pins expose `pad_config` and `set_pad_config` for pull, drive strength,
   slew rate and Schmitt trigger settings. Use `into_input_with_pad` or `into_output_with_pad`

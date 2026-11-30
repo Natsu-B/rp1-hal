@@ -108,20 +108,26 @@ channel's terminal bits and clears them with W1C so the level drops. It
 leaves other channels and common INT_EN alone. Status retained by the ISR
 feeds the same stop proof as status read from the device. Retirement requires
 CHEN clear, a terminal condition, and W1C with readback. Unconfirmed stops
-and forced aborts retain their quarantine. The PIO request ACK has its own
-notification and proof.
+and forced aborts retain their quarantine. The PIO request ACK is a second
+block with its own delivery and proof.
+A start is refused before its signal is armed if the channel still shows status.
 
 `Transfer::wait` and `PioTransfer::wait` use the declaring core's IRQ capability,
 its `WaitTimer`, and an absolute deadline. The wait uses WFE if the notification
 is pending and has a final probe for a completion that raced the alarm. A
-timeout removes the software subscription and retains the claims so the
-caller can wait again or cancel. A completion latched before subscription
-is immediately ready.
+timeout retains the claims so the caller can wait again or cancel. A completion
+latched before the wait is immediately ready.
 
-`terminal_notification(&irq).await` registers a waker for this block. Poll
-in unmasked thread mode using an IRQ-safe waker. Dropping the future removes
-its subscription. Use `try_complete`, `try_reclaim`, or `wait` to determine
-the outcome and finish retirement.
+`completed(&irq).await` is the async form of the same wait. For PIO it covers the
+payload, the request ACK and retirement. Its result is the proven outcome, then
+`try_reclaim` returns the claims. Poll in unmasked thread mode using an IRQ-safe
+waker. Dropping the future removes its waker and leaves the transfer running.
+
+Both forms check the device once per new piece of evidence from the ISR. A fault
+or cancellation whose stop is still unproven leaves the await pending until the
+channel reports again, so an await loop cannot spin on old evidence. If the
+channel never reports, only the caller's own timer ends the await. Give it a
+deadline, then use `cancel_until`.
 
 **HW · 2026-11-29.** Counted D-IRQ passed on proc0 and proc1 in separate
 images, with two cold boots per core and both idle and Linux/SCMI/network
@@ -130,7 +136,7 @@ load on each boot.
 **STATIC.** On either verified core, declaring DMA and `wait_timer` emits
 `dma_irq` and the IRQ-backed channel types by default. Use
 `transfer.wait(&p.dma_irq, &mut p.wait_timer, end)` for blocking completion
-or `transfer.terminal_notification(&p.dma_irq).await` for async readiness.
+or `transfer.completed(&p.dma_irq).await` for async completion.
 `wait_polling(end)` remains an explicit operation. Set `irq = false` in
 the DMA declaration for a polling-only controller, including when the
 core needs a wait timer for another driver. A core that declares

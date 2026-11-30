@@ -10,7 +10,7 @@ mod observe;
 
 use core::{
     future::Future,
-    pin::pin,
+    pin::{Pin, pin},
     task::{Context, Poll},
 };
 use rp1_hal::{
@@ -309,6 +309,23 @@ enum Mode {
     Async,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Sram,
+    Pio,
+    Fault,
+}
+
+/// Each delivery wakes the one registered task, including the PIO request ACK.
+fn expected_wakes(mode: Mode, kind: Kind, acks: u32) -> core::ops::RangeInclusive<u32> {
+    match (mode, kind) {
+        (Mode::Blocking, _) => 0..=0,
+        // The stop proof after a fault can arrive with the fault or as a second delivery.
+        (Mode::Async, Kind::Fault) => 1..=2,
+        (Mode::Async, _) => 1 + acks..=1 + acks,
+    }
+}
+
 trait CopyTrial {
     fn start<'t>(
         &'t mut self,
@@ -386,7 +403,7 @@ fn poll_terminal(
     wait: &mut WaitTimer,
     end: Deadline,
     channel: u8,
-    mut future: core::pin::Pin<&mut dyn Future<Output = Result<(), Error>>>,
+    mut future: Pin<&mut dyn Future<Output = Result<(), Error>>>,
     stimulus: Stimulus,
 ) -> Result<(), Error> {
     let waker = observe::waker(channel);
@@ -410,26 +427,54 @@ fn poll_terminal(
     })?
 }
 
+#[inline(never)]
+fn wait_pair(
+    wait: &mut WaitTimer,
+    end: Deadline,
+    mut pair: [Pin<&mut dyn Future<Output = Result<(), Error>>>; 2],
+) -> Checked<()> {
+    const CHANNELS: [u8; 2] = [0, 7];
+    let wakers = CHANNELS.map(observe::waker);
+    for (future, waker) in pair.iter_mut().zip(&wakers) {
+        let mut cx = Context::from_waker(waker);
+        check(future.as_mut().poll(&mut cx).is_pending(), "pair arm")?;
+    }
+    Stimulus::Pio.handoff();
+    let mut observed = [0; 2];
+    let mut done = [false; 2];
+    let result = wait.wait_until(end, || {
+        for i in 0..2 {
+            let wakes = observe::wakes(CHANNELS[i]);
+            if done[i] || wakes == core::mem::replace(&mut observed[i], wakes) {
+                continue;
+            }
+            match pair[i].as_mut().poll(&mut Context::from_waker(&wakers[i])) {
+                Poll::Pending => {}
+                Poll::Ready(Ok(())) => done[i] = true,
+                Poll::Ready(error) => return Some(error),
+            }
+        }
+        (done == [true; 2]).then_some(Ok(()))
+    });
+    dma(result.unwrap_or_else(|error| Err(error.into())))
+}
+
 impl Trial<'_> {
     #[inline(never)]
     fn sram(&mut self, mut t: Transfer<'_, OWNER>, channel: u8) -> Checked<()> {
-        match self.mode {
+        dma(match self.mode {
             Mode::Blocking => {
                 self.stimulus.handoff();
-                dma(t.wait(self.irq, self.wait, self.end))?;
+                t.wait(self.irq, self.wait, self.end)
             }
-            Mode::Async => check(
-                async_wait(
-                    self.wait,
-                    self.end,
-                    channel,
-                    t.terminal_notification(self.irq),
-                    self.stimulus,
-                )
-                .is_ok(),
-                "copy waker",
-            )?,
-        }
+            Mode::Async => async_wait(
+                self.wait,
+                self.end,
+                channel,
+                t.completed(self.irq),
+                self.stimulus,
+            ),
+        })?;
         check(
             t.try_reclaim().is_ok_and(|result| result.is_ok()),
             "copy retire",
@@ -438,24 +483,19 @@ impl Trial<'_> {
 
     #[inline(never)]
     fn pio(&mut self, mut t: PioTransfer<'_, OWNER>, channel: u8) -> Checked<()> {
-        if self.mode == Mode::Async {
-            check(
-                async_wait(
-                    self.wait,
-                    self.end,
-                    channel,
-                    t.terminal_notification(self.irq),
-                    self.stimulus,
-                )
-                .is_ok(),
-                "PIO waker",
-            )?;
-            // Advance the request ACK after observing payload readiness.
-            let _ = t.try_complete();
-        } else {
-            self.stimulus.handoff();
-        }
-        dma(t.wait(self.irq, self.wait, self.end))?;
+        dma(match self.mode {
+            Mode::Blocking => {
+                self.stimulus.handoff();
+                t.wait(self.irq, self.wait, self.end)
+            }
+            Mode::Async => async_wait(
+                self.wait,
+                self.end,
+                channel,
+                t.completed(self.irq),
+                self.stimulus,
+            ),
+        })?;
         check(
             t.try_reclaim().is_ok_and(|result| result.is_ok()),
             "PIO retire",
@@ -489,7 +529,7 @@ fn check_late_result(capture: &observe::Capture, channel: u8, pio: bool) -> Chec
             && capture.notices.iter().sum::<u32>() == 1
             && capture.acks[i] == u32::from(pio)
             && capture.other == 0
-            && observe::wakes(channel) == 0,
+            && observe::wakes(channel) <= capture.acks[i],
         "late delivery proof",
     )
 }
@@ -643,7 +683,7 @@ impl Counts {
     }
 
     #[inline(never)]
-    fn record(&mut self, capture: observe::Capture, mask: u8, asynchronous: bool, pio: bool) {
+    fn record(&mut self, capture: observe::Capture, mask: u8, mode: Mode, kind: Kind) {
         self.executed += 1;
         self.pending += u32::from(capture.pending != 0);
         self.opposite += capture.other;
@@ -666,8 +706,8 @@ impl Counts {
             self.bad += u32::from(
                 !valid_bracket
                     || notices != 1
-                    || capture.acks[i] > u32::from(pio)
-                    || wakes != u32::from(asynchronous),
+                    || capture.acks[i] > u32::from(kind == Kind::Pio)
+                    || !expected_wakes(mode, kind, capture.acks[i]).contains(&wakes),
             );
             if max >= self.max_us {
                 self.max_us = max;
@@ -950,7 +990,7 @@ impl Rig<'_> {
                                 stimulus: Stimulus::Irq,
                             }
                             .sram(t, n as u8)?;
-                            counts.record(capture.collect()?, 1 << n, mode == Mode::Async, false);
+                            counts.record(capture.collect()?, 1 << n, mode, Kind::Sram);
                             check(retired(n as u8), "copy proof")
                         })?;
                         check(same(&dst, byte) && same(&src, byte), "copy data")?;
@@ -1105,7 +1145,7 @@ impl Rig<'_> {
                         "TX data",
                     )?;
                 }
-                counts.record(watch.collect()?, 1 << channel, mode == Mode::Async, true);
+                counts.record(watch.collect()?, 1 << channel, mode, Kind::Pio);
                 check(
                     retired(channel) && read(FDEBUG) & (0x0001_0100 << sm) == 0,
                     "PIO proof",
@@ -1160,37 +1200,12 @@ impl Rig<'_> {
                 let mut t1 = dma(b.try_start_from_pio(&mut rx1, &mut dst1))?;
                 let end = deadline();
                 {
-                    let mut f0 = pin!(t0.terminal_notification(&self.irq));
-                    let mut f1 = pin!(t1.terminal_notification(&self.irq));
-                    let w0 = observe::waker(0);
-                    let w1 = observe::waker(7);
-                    let mut c0 = Context::from_waker(&w0);
-                    let mut c1 = Context::from_waker(&w1);
-                    check(f0.as_mut().poll(&mut c0).is_pending(), "pair arm 0")?;
-                    check(f1.as_mut().poll(&mut c1).is_pending(), "pair arm 7")?;
-                    Stimulus::Pio.handoff();
-                    dma(self
-                        .wait
-                        .wait_until(end, || {
-                            (observe::wakes(0) != 0 && observe::wakes(7) != 0).then_some(())
-                        })
-                        .map_err(Error::from))?;
-                    check(
-                        matches!(f0.as_mut().poll(&mut c0), Poll::Ready(Ok(()))),
-                        "pair wake 0",
-                    )?;
-                    check(
-                        matches!(f1.as_mut().poll(&mut c1), Poll::Ready(Ok(()))),
-                        "pair wake 7",
-                    )?;
-                }
-                for t in [&mut t0, &mut t1] {
-                    let _ = t.try_complete();
-                    dma(t.wait(&self.irq, &mut self.wait, end))?;
+                    let (f0, f1) = (pin!(t0.completed(&self.irq)), pin!(t1.completed(&self.irq)));
+                    wait_pair(&mut self.wait, end, [f0, f1])?;
                 }
                 check(t0.try_reclaim().is_ok_and(|r| r.is_ok()), "pair retire 0")?;
                 check(t1.try_reclaim().is_ok_and(|r| r.is_ok()), "pair retire 7")?;
-                counts.record(capture.collect()?, 0x81, true, true);
+                counts.record(capture.collect()?, 0x81, Mode::Async, Kind::Pio);
                 check(
                     retired(0)
                         && retired(7)
@@ -1236,7 +1251,7 @@ impl Rig<'_> {
                             &mut self.wait,
                             end,
                             0,
-                            t.terminal_notification(&self.irq),
+                            t.completed(&self.irq),
                             Stimulus::None,
                         )
                     } else {
@@ -1264,7 +1279,7 @@ impl Rig<'_> {
                         stimulus: Stimulus::Pio,
                     }
                     .pio(t, 0)?;
-                    counts.record(watch.collect()?, 1, mode == Mode::Async, true);
+                    counts.record(watch.collect()?, 1, mode, Kind::Pio);
                     check(retired(0) && dst.as_slice() == [1, 0, 0, 0], "re-arm proof")
                 })?;
             }
@@ -1310,7 +1325,7 @@ impl Rig<'_> {
                 .pio(t, 0)?;
                 let mut recovery = watch.collect()?;
                 recovery.pending |= capture.pending;
-                cancels.record(recovery, 1, true, true);
+                cancels.record(recovery, 1, Mode::Async, Kind::Pio);
                 check(
                     retired(0) && dst.as_slice() == [1, 0, 0, 0],
                     "cancel recovery result",
@@ -1322,28 +1337,20 @@ impl Rig<'_> {
                 // This is the same unmapped read stimulus as dma-parity.
                 let fault = unsafe { fault_channel.start_raw(DENIED_BUS_ADDRESS, fault_dst, 16) };
                 let mut t = dma(fault)?;
-                dma(async_wait(
+                let result = async_wait(
                     &mut self.wait,
                     deadline(),
                     7,
-                    t.terminal_notification(&self.irq),
+                    t.completed(&self.irq),
                     Stimulus::Irq,
-                ))?;
-                let mut result = None;
+                );
                 check(
-                    until(WINDOW - 1, || {
-                        result = t.try_complete();
-                        result.is_some()
-                    }),
-                    "fault stop",
-                )?;
-                check(
-                    matches!(result, Some(Err(Error::Bus(bits))) if bits & int::SRC_DEC_ERR != 0),
+                    matches!(result, Err(Error::Bus(bits)) if bits & int::SRC_DEC_ERR != 0),
                     "fault status",
                 )?;
                 drop(t);
                 check(retired(7), "fault stop proof")?;
-                faults.record(watch.collect()?, 1 << 7, true, false);
+                faults.record(watch.collect()?, 1 << 7, Mode::Async, Kind::Fault);
                 Ok(())
             })?;
             let mut src = dma(self.pool.lease(1, 4))?;
@@ -1361,7 +1368,7 @@ impl Rig<'_> {
                     stimulus: Stimulus::Irq,
                 }
                 .sram(t, 7)?;
-                faults.record(watch.collect()?, 1 << 7, true, false);
+                faults.record(watch.collect()?, 1 << 7, Mode::Async, Kind::Sram);
                 check(retired(7) && same(&dst, 0x53), "fault recovery result")
             })?;
         }

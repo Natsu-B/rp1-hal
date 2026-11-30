@@ -2,14 +2,23 @@ extern crate std;
 
 use super::*;
 use crate::dma::tests::Fake;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    mem::ManuallyDrop,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::Wake,
 };
 
 #[derive(Default)]
-struct Count(AtomicUsize);
+pub(in crate::dma) struct Count(AtomicUsize);
+
+impl Count {
+    fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 impl Wake for Count {
     fn wake(self: Arc<Self>) {
@@ -54,9 +63,7 @@ impl Fixture {
 
     fn arm(&mut self, n: u8) -> Arc<Count> {
         let count = Arc::new(Count::default());
-        self.channel(n)
-            .arm(Phase::Payload, &mut Some(Waker::from(count.clone())))
-            .unwrap();
+        self.channel(n).waker = Some(Waker::from(count.clone()));
         count
     }
 
@@ -196,20 +203,16 @@ fn start_arms_before_chen_and_retains_fault_until_stop_proof() {
 }
 
 #[test]
-fn idle_delivery_deasserts_and_late_arm_is_ready() {
+fn delivery_without_a_waiter_deasserts_and_keeps_the_evidence() {
     let n = 2;
     let mut f = Fixture::new(&[n]);
     f.io.stop(n, int::DMA_TFR_DONE);
     assert_eq!(f.irq(), 1 << n);
     assert_eq!(f.io.read(BASE + common::INTSTATUS), 0);
     assert_eq!(f.irq(), 0);
-    assert!(matches!(f.channel(n).notice, Notice::Latched));
     let waker = f.arm(n);
-    assert!(matches!(f.channel(n).notice, Notice::Fired));
-    assert_eq!(waker.0.load(Ordering::Relaxed), 0);
+    assert_eq!(waker.get(), 0);
     assert_eq!(f.channel(n).status, int::DMA_TFR_DONE);
-    assert!(f.channel(n).disarm(Phase::Payload).is_none());
-    assert!(matches!(f.channel(n).notice, Notice::Latched));
 }
 
 #[test]
@@ -221,7 +224,7 @@ fn terminal_after_arm_wakes_the_subscriber() {
     assert_eq!(f.irq(), 1 << 2);
     assert_eq!(f.io.read(BASE + common::INTSTATUS), 0);
     assert_eq!(f.irq(), 0);
-    assert_eq!(waker.0.load(Ordering::Relaxed), 1);
+    assert_eq!(waker.get(), 1);
     assert_eq!(f.channel(2).status, int::DMA_TFR_DONE);
 }
 
@@ -259,7 +262,7 @@ fn deadline_observation_can_retire_a_racing_completion() {
     assert_eq!(state, State::Idle);
     assert_eq!(status, int::DMA_TFR_DONE);
     assert_eq!(f.irq(), 0);
-    assert_eq!(waker.0.load(Ordering::Relaxed), 0);
+    assert_eq!(waker.get(), 0);
 }
 
 #[test]
@@ -275,9 +278,9 @@ fn simultaneous_delivery_and_fault_handling_are_per_channel() {
     assert_eq!(f.io.read(BASE + common::INTSTATUS), 0);
     assert_eq!(f.io.read(BASE + common::CHEN) & 1, 1);
     assert_eq!(f.irq(), 0);
-    assert_eq!(a.0.load(Ordering::Relaxed), 1);
-    assert_eq!(b.0.load(Ordering::Relaxed), 1);
-    assert_eq!(other.0.load(Ordering::Relaxed), 0);
+    assert_eq!(a.get(), 1);
+    assert_eq!(b.get(), 1);
+    assert_eq!(other.get(), 0);
     assert_eq!(
         f.io.read(channel_base(3) + ch::INTSIGNAL_ENA) & int::TERMINAL,
         int::TERMINAL
@@ -285,7 +288,7 @@ fn simultaneous_delivery_and_fault_handling_are_per_channel() {
 
     f.io.stop(3, int::DMA_TFR_DONE);
     assert_eq!(f.irq(), 1 << 3);
-    assert_eq!(other.0.load(Ordering::Relaxed), 1);
+    assert_eq!(other.get(), 1);
     assert_eq!(f.channel(0).status, int::SRC_DEC_ERR);
 }
 
@@ -296,20 +299,16 @@ fn timeout_and_rearm_only_change_software_state() {
     let writes = f.io.writes.len();
     let first = f.arm(n);
     for _ in 0..100 {
-        assert!(matches!(
-            f.channel(n).disarm(Phase::Payload),
-            Some(Notice::Armed(_))
-        ));
+        assert!(f.channel(n).waker.take().is_some());
         f.arm(n);
     }
     assert_eq!(f.io.writes.len(), writes);
     assert_eq!(f.io.dropped_writes, 0);
-    f.channel(n).disarm(Phase::Payload);
     let last = f.arm(n);
     f.io.stop(n, int::DMA_TFR_DONE);
     assert_eq!(f.irq(), 1 << n);
-    assert_eq!(first.0.load(Ordering::Relaxed), 0);
-    assert_eq!(last.0.load(Ordering::Relaxed), 1);
+    assert_eq!(first.get(), 0);
+    assert_eq!(last.get(), 1);
 }
 
 #[test]
@@ -320,15 +319,150 @@ fn disable_delivery_is_latched_and_request_ack_is_a_distinct_phase() {
     assert_eq!(f.irq(), 1 << n);
     assert_eq!(f.io.read(BASE + common::INTSTATUS), 0);
     assert_eq!(f.channel(n).status, int::CH_DISABLED);
-    assert!(
-        f.dispatch.channels[n as usize]
-            .acknowledge(&mut f.io, channel_base(n), int::CH_DISABLED)
-            .is_some()
-    );
+    assert!(f.dispatch.channels[n as usize].acknowledge(
+        &mut f.io,
+        channel_base(n),
+        int::CH_DISABLED
+    ));
     f.channel(n).phase = Phase::RequestAck;
     f.io.write(channel_base(n) + ch::INTSIGNAL_ENA, int::TERMINAL);
     f.io.stop(n, int::DMA_TFR_DONE);
     assert_eq!(f.irq(), 1 << (n + 8));
-    assert!(f.channel(n).disarm(Phase::Payload).is_none());
-    assert!(matches!(f.channel(n).notice, Notice::Latched));
+}
+
+/// One `completed` await driven without an executor. The target-only context checks
+/// precede this state machine in the real future.
+pub(in crate::dma) struct Await {
+    waiter: Waiter<0>,
+    pub(in crate::dma) count: Arc<Count>,
+    pub(in crate::dma) probes: usize,
+}
+
+impl Await {
+    pub(in crate::dma) fn new(n: u8) -> Self {
+        Self {
+            waiter: Waiter::new(n),
+            count: Arc::default(),
+            probes: 0,
+        }
+    }
+
+    pub(in crate::dma) fn poll(
+        &mut self,
+        mut probe: impl FnMut() -> Option<Result<(), Error>>,
+    ) -> Poll<Result<(), Error>> {
+        let waker = Waker::from(self.count.clone());
+        let probes = &mut self.probes;
+        self.waiter.poll(&Context::from_waker(&waker), &mut || {
+            *probes += 1;
+            probe()
+        })
+    }
+
+    pub(in crate::dma) fn wakes(&self) -> usize {
+        self.count.get()
+    }
+}
+
+/// Run the ISR for one channel and return what it reports to the fixture hook.
+pub(in crate::dma) fn isr(io: &mut Fake, n: u8) -> Option<Phase> {
+    let delivery = Irq::<0>::channel(n, |channel| channel.fire(io, channel_base(n)))??;
+    if let Some(waker) = delivery.waker {
+        waker.wake();
+    }
+    delivery.phase
+}
+
+#[test]
+fn a_copy_await_completes_on_its_delivery_before_or_after_the_first_poll() {
+    let _slot = slot();
+    let n = 2;
+    for early in [true, false] {
+        let mut io = held();
+        let mut state = State::Idle;
+        let (src, dst) = (BusAddr(BusAddr::SRAM), BusAddr(BusAddr::SRAM + 0x100));
+        start_block::<0>(&mut io, n, &mut state, src, dst, 32).unwrap();
+        let mut raw = ManuallyDrop::new(RawTransfer::<0>::new(n, &mut state));
+        let mut waiting = Await::new(n);
+        if early {
+            io.stop(n, int::DMA_TFR_DONE);
+            isr(&mut io, n).unwrap();
+        } else {
+            assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Pending);
+            // A wake from elsewhere must not read the device.
+            assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Pending);
+            assert_eq!(waiting.probes, 0);
+            io.stop(n, int::DMA_TFR_DONE);
+            isr(&mut io, n).unwrap();
+        }
+        assert_eq!(waiting.wakes(), usize::from(!early));
+        assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Ready(Ok(())));
+        assert!(!raw.in_flight());
+    }
+}
+
+#[test]
+fn an_unproven_stop_stays_pending_until_new_evidence() {
+    let _slot = slot();
+    let mut io = held();
+    io.refuse_stop = true;
+    let n = 3;
+    let mut state = State::Idle;
+    let (src, dst) = (BusAddr(BusAddr::SRAM), BusAddr(BusAddr::SRAM + 0x100));
+    start_block::<0>(&mut io, n, &mut state, src, dst, 32).unwrap();
+    // A rejected mutation must unwind without touching real MMIO.
+    let mut raw = ManuallyDrop::new(RawTransfer::<0>::new(n, &mut state));
+    let mut waiting = Await::new(n);
+    assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Pending);
+    io.regs
+        .insert(channel_base(n) + ch::INTSTATUS, int::SRC_DEC_ERR);
+    isr(&mut io, n).unwrap();
+    for _ in 0..1000 {
+        assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Pending);
+    }
+    assert_eq!((waiting.wakes(), waiting.probes), (1, 1));
+    drop(waiting);
+
+    // Each new await may look once at what the ISR already holds, and never spins on it.
+    let mut waiting = Await::new(n);
+    for _ in 0..1000 {
+        assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Pending);
+    }
+    assert_eq!((waiting.wakes(), waiting.probes), (0, 1));
+
+    io.stop(n, int::CH_DISABLED);
+    assert!(isr(&mut io, n).is_none());
+    assert_eq!(waiting.wakes(), 1);
+    assert_eq!(
+        waiting.poll(|| raw.poll(&mut io)),
+        Poll::Ready(Err(Error::Bus(int::SRC_DEC_ERR)))
+    );
+}
+
+#[test]
+fn a_dropped_await_is_not_woken_and_a_forgotten_one_is_replaced() {
+    let _slot = slot();
+    let mut io = held();
+    let n = 4;
+    let mut state = State::Idle;
+    let (src, dst) = (BusAddr(BusAddr::SRAM), BusAddr(BusAddr::SRAM + 0x100));
+    start_block::<0>(&mut io, n, &mut state, src, dst, 32).unwrap();
+    let mut raw = ManuallyDrop::new(RawTransfer::<0>::new(n, &mut state));
+    let mut dropped = Await::new(n);
+    assert_eq!(dropped.poll(|| raw.poll(&mut io)), Poll::Pending);
+    let dropped_count = dropped.count.clone();
+    drop(dropped);
+    assert!(Irq::<0>::channel(n, |channel| channel.waker.is_none()).unwrap());
+    let mut forgotten = Await::new(n);
+    assert_eq!(forgotten.poll(|| raw.poll(&mut io)), Poll::Pending);
+    let forgotten_count = forgotten.count.clone();
+    core::mem::forget(forgotten);
+
+    let mut waiting = Await::new(n);
+    assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Pending);
+    io.stop(n, int::DMA_TFR_DONE);
+    isr(&mut io, n).unwrap();
+    assert_eq!((dropped_count.get(), forgotten_count.get()), (0, 0));
+    assert_eq!(waiting.wakes(), 1);
+    assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Ready(Ok(())));
 }

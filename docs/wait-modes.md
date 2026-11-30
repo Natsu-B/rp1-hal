@@ -65,7 +65,7 @@ either mode.
 | I²C controller transaction | `bus.blocking(&mut p.wait_timer)` | `bus.polling()` |
 | I²C target event | `target.next_event_until(&mut p.wait_timer, end)` | `target.next_event_polling_until(end)` |
 | ADC result | `adc.blocking(&mut p.wait_timer).read(channel)` | `adc.read_polling(channel)` |
-| DMA completion | `transfer.wait(&p.dma_irq, &mut p.wait_timer, end)` | `transfer.wait_polling(end)` |
+| DMA completion | `transfer.wait(&p.dma_irq, &mut p.wait_timer, end)` or `transfer.completed(&p.dma_irq).await` | `transfer.wait_polling(end)` |
 | PWM channel reload | `channel.wait_reload_until(&mut p.wait_timer, end)` | `channel.wait_reload_polling_until(end)` |
 | PIO FIFO | `fifo.blocking(&mut p.wait_timer)` | `fifo.polling()` |
 | Linux ring, RPC, channel | Omit `notify` in a schema 3 declaration. Arm endpoints before WFE. | Set `notify = "poll"` on each intended ring direction and actively service it on RP1. The Linux client reads the mode from the NOTE. |

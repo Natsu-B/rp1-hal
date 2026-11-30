@@ -787,34 +787,34 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         end: Deadline,
     ) -> Result<(), Error> {
         let mut context = wait.thread_context()?;
-        if self.retirement == Retirement::Payload && *self.raw.state != State::Idle {
-            irq.wait_phase(self.raw.n, Phase::Payload, &mut context, end, &mut || {
-                // Switch subscriptions after starting the separate request ACK.
-                self.poll(&mut Mmio)
-                    .or_else(|| (self.retirement == Retirement::Ack).then_some(Ok(())))
-            })?;
-            if self.retirement != Retirement::Ack {
-                return Ok(());
-            }
-        } else if let Some(result) = self.poll(&mut Mmio) {
+        if !self.in_flight()
+            && let Some(result) = self.try_complete()
+        {
             return result;
         }
-        irq.wait_phase(
-            self.raw.n,
-            Phase::RequestAck,
-            &mut context,
-            end,
-            &mut || self.poll(&mut Mmio),
-        )
+        irq.wait(self.raw.n, &mut context, end, &mut || self.try_complete())
     }
 
-    /// Await a channel terminal notification. Then use `try_complete` or
-    /// `try_reclaim` to advance request retirement and obtain the outcome.
+    /// Await payload completion and request retirement, with the same proof as
+    /// [`Self::try_complete`]. Then use [`Self::try_reclaim`] to return the claims.
+    /// The SM can continue consuming TX words after this call.
     ///
-    /// Poll in unmasked thread mode with an IRQ-safe waker. Dropping the future
-    /// removes the subscription. The DMA transfer continues.
-    pub async fn terminal_notification(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
-        self.raw.terminal_notification(irq).await
+    /// The device is checked once per new piece of IRQ40 evidence, so an unproven stop
+    /// stays pending until the channel reports again. Bound the await with a timer, then
+    /// cancel. Dropping the future removes its waker and leaves the transfer running.
+    /// Poll in unmasked thread mode with an IRQ-safe waker.
+    pub async fn completed(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
+        if !self.in_flight()
+            && let Some(result) = self.try_complete()
+        {
+            return result;
+        }
+        irq.completed(self.raw.n, || self.try_complete()).await
+    }
+
+    /// The engine can still report the payload or the request ACK through IRQ40.
+    fn in_flight(&self) -> bool {
+        self.raw.in_flight() && !matches!(self.retirement, Retirement::Failed(_))
     }
 
     /// Explicitly poll for completion against one absolute deadline in thread mode.

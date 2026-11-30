@@ -102,10 +102,10 @@ enable it.
 pending. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
 
 **STATIC · IRQ40.** `PioTransfer::wait` uses the owning core's IRQ
-capability and a dedicated wait timer. Payload completion and PIO request
-retirement each have their own notification. A timeout retains the
-transfer for another wait or cancellation. The waker signals payload
-readiness. Reclamation still requires stop proof and request retirement.
+capability and a dedicated wait timer. `PioTransfer::completed` is its async
+form. Both cover payload completion and PIO request retirement. A timeout
+retains the transfer for another wait or cancellation. Reclamation still
+requires stop proof and request retirement.
 DMA with a same-core wait timer uses IRQ40 by default on its declaring core.
 Use `wait_polling` for explicit polling. [IRQ40 completion](dma.md#irq40-completion)
 

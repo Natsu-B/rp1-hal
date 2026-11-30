@@ -102,7 +102,12 @@ def verify(data, core, trials=TRIALS, recovery=RECOVERY):
             require(0 < n("elapsed") <= min(CASE_LIMIT, elapsed), row)
             require(n("opposite") == n("bad") == 0 and 0 <= n("pending") <= number, row)
             require(n("notify") == total, row)
-            require(n("wake") == (total if row["mode"] == "async" else 0), row)
+            if row["mode"] == "wfe":
+                require(n("wake") == 0, row)
+            else:
+                # Each fault may deliver its stop proof separately from the fault itself.
+                late_stops = number // 2 if row["kind"] == "fault" else 0
+                require(0 <= n("wake") - total - n("ack") <= late_stops, row)
             require(n("paired") == (number if row["kind"] == "pair" else 0), row)
             ack = row["kind"] in ("tx", "rx", "pair", "timeout", "cancel")
             require(0 <= n("ack") <= (total if ack else 0), row)

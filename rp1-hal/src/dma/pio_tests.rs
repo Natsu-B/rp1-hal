@@ -1,14 +1,25 @@
 use super::*;
 use crate::dma::{
     BASE, ch, channel_base, common, int,
-    irq::tests::slot,
+    irq::tests::{Await, isr, slot},
     pool,
     tests::{DisableStatus, Fake, reg, running},
 };
 use crate::timer::{Deadline, Instant};
-use core::mem::{ManuallyDrop, forget};
+use core::{
+    mem::{ManuallyDrop, forget},
+    task::Poll,
+};
 
 fn channel() -> Channel<0, PioRequests> {
+    Channel {
+        state: State::Idle,
+        gate: PioRequests::new(),
+        _local: PhantomData,
+    }
+}
+
+fn irq_channel<const N: u8>() -> Channel<N, PioRequests, 0> {
     Channel {
         state: State::Idle,
         gate: PioRequests::new(),
@@ -279,6 +290,116 @@ fn a_refused_request_latch_disarms_the_channel() {
     );
     assert_eq!(state, State::Idle);
     assert_eq!(reg(&io, channel_base(5) + ch::INTSIGNAL_ENA), 0);
+}
+
+#[test]
+fn an_await_covers_the_payload_the_request_ack_and_retirement() {
+    let _slot = slot();
+    // Re-awaiting in the request ACK phase continues from there.
+    for reawait in [false, true] {
+        let mut io = fake();
+        io.accept_pio_request = false;
+        let mut ch = irq_channel::<6>();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut held = false;
+        let transfer = ch
+            .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 1), None)
+            .unwrap();
+        let mut transfer = ManuallyDrop::new(transfer);
+        let mut waiting = Await::new(6);
+        assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+
+        io.stop(6, int::DMA_TFR_DONE);
+        assert!(matches!(isr(&mut io, 6), Some(Phase::Payload)));
+        assert_eq!(waiting.wakes(), 1);
+        assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+        assert!(transfer.retirement == Retirement::Ack && transfer.in_flight());
+        if reawait {
+            waiting = Await::new(6);
+        }
+        let probes = waiting.probes;
+        assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+        assert_eq!(waiting.probes, probes);
+
+        // Both phases end with the same status bits.
+        let wakes = waiting.wakes();
+        io.stop(6, int::DMA_TFR_DONE);
+        assert!(matches!(isr(&mut io, 6), Some(Phase::RequestAck)));
+        assert_eq!(waiting.wakes(), wakes + 1);
+        assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Ready(Ok(())));
+        assert!(transfer.retirement == Retirement::Retired && !transfer.in_flight());
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+        assert!(!held && !lease.is_quarantined());
+    }
+}
+
+#[test]
+fn a_request_ack_delivered_inside_the_payload_probe_is_not_lost() {
+    let _slot = slot();
+    let mut io = fake();
+    let mut ch = irq_channel::<5>();
+    let pool = pool::fake_pool::<1>();
+    let mut lease = pool.lease(0, 36).unwrap();
+    let mut held = false;
+    let transfer = ch
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 2), None)
+        .unwrap();
+    let mut transfer = ManuallyDrop::new(transfer);
+    let mut waiting = Await::new(5);
+    io.accept_pio_request = false;
+    assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+    io.stop(5, int::DMA_TFR_DONE);
+    isr(&mut io, 5).unwrap();
+    assert_eq!(
+        waiting.poll(|| {
+            let result = transfer.poll(&mut io);
+            io.stop(5, int::DMA_TFR_DONE);
+            isr(&mut io, 5).unwrap();
+            result
+        }),
+        Poll::Pending
+    );
+    assert_eq!(waiting.wakes(), 2);
+    assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Ready(Ok(())));
+    transfer.release_on_drop(&mut io);
+    let _ = transfer;
+    assert!(!held);
+}
+
+#[test]
+fn a_cancelled_transfer_completes_through_its_await() {
+    let _slot = slot();
+    let mut io = fake();
+    io.disable_status = DisableStatus::Late;
+    io.accept_pio_request = false;
+    let mut ch = irq_channel::<7>();
+    let pool = pool::fake_pool::<1>();
+    let mut lease = pool.lease(0, 36).unwrap();
+    let mut held = false;
+    let transfer = ch
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 3), None)
+        .unwrap();
+    let mut transfer = ManuallyDrop::new(transfer);
+    assert_eq!(
+        transfer.cancel(&mut io, Error::Cancelled),
+        Err(Error::Recovering)
+    );
+    let mut waiting = Await::new(7);
+    assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+    io.deliver_disable(7);
+    isr(&mut io, 7).unwrap();
+    assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+    io.stop(7, int::DMA_TFR_DONE);
+    isr(&mut io, 7).unwrap();
+    assert_eq!(
+        waiting.poll(|| transfer.poll(&mut io)),
+        Poll::Ready(Err(Error::Cancelled))
+    );
+    transfer.release_on_drop(&mut io);
+    let _ = transfer;
+    assert!(!held && !lease.is_quarantined());
 }
 
 #[test]

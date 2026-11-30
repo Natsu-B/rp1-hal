@@ -4,20 +4,13 @@ use super::*;
 use core::{
     future::poll_fn,
     marker::PhantomData,
-    task::{Poll, Waker},
+    task::{Context, Poll, Waker},
 };
 use rp1_rt::interrupt::{Binding, BlockIrq, Slot, ThreadGuard};
 
 use crate::driver_irq::{DeviceLine, SlotLine};
 
 const IRQ: u8 = crate::pac::Interrupt::DMA as u8;
-
-enum Notice {
-    Idle,
-    Armed(Option<Waker>),
-    Latched,
-    Fired,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -27,8 +20,9 @@ pub(super) enum Phase {
 
 struct Completion {
     phase: Phase,
+    /// Terminal bits the ISR cleared from the device for the current block.
     status: u32,
-    notice: Notice,
+    waker: Option<Waker>,
 }
 
 impl Completion {
@@ -36,33 +30,7 @@ impl Completion {
         Self {
             phase,
             status: 0,
-            notice: Notice::Idle,
-        }
-    }
-
-    fn arm(&mut self, phase: Phase, waker: &mut Option<Waker>) -> Result<(), Error> {
-        if self.phase != phase {
-            return Err(Error::Recovering);
-        }
-        self.notice = match self.notice {
-            Notice::Idle => Notice::Armed(waker.take()),
-            Notice::Latched => Notice::Fired,
-            _ => return Err(Error::Busy),
-        };
-        Ok(())
-    }
-
-    fn disarm(&mut self, phase: Phase) -> Option<Notice> {
-        if self.phase != phase {
-            return None;
-        }
-        match self.notice {
-            Notice::Armed(_) => Some(core::mem::replace(&mut self.notice, Notice::Idle)),
-            Notice::Fired => {
-                self.notice = Notice::Latched;
-                None
-            }
-            _ => None,
+            waker: None,
         }
     }
 
@@ -72,40 +40,32 @@ impl Completion {
         if terminal == 0 {
             return None;
         }
+        let first = self.status == 0;
         let changed = terminal & !self.status != 0;
         self.status |= terminal;
         // W1C works with CHEN set. Keep fault evidence here until thread mode proves the stop.
         io.write(c + ch::INTCLEAR, terminal);
-        let (phase, waker) = match core::mem::replace(&mut self.notice, Notice::Fired) {
-            Notice::Idle => {
-                self.notice = Notice::Latched;
-                (Some(self.phase), None)
-            }
-            Notice::Armed(waker) => (Some(self.phase), waker),
-            previous => {
-                self.notice = previous;
-                (None, None)
-            }
-        };
         Some(Delivery {
-            phase,
-            waker,
+            phase: first.then_some(self.phase),
+            waker: if changed { self.waker.take() } else { None },
             changed,
         })
     }
 
-    fn acknowledge(&mut self, io: &mut impl Registers, c: usize, status: u32) -> Option<Self> {
+    // The waker stays for the next block: a PIO payload is followed by its request ACK.
+    fn acknowledge(&mut self, io: &mut impl Registers, c: usize, status: u32) -> bool {
         // The slot masks IRQ40 while comparing new evidence and retiring this block.
         if (self.status | io.read(c + ch::INTSTATUS)) & !status != 0 {
-            return None;
+            return false;
         }
         io.write_relaxed(c + ch::INTSIGNAL_ENA, 0);
         io.write_relaxed(c + ch::INTCLEAR, int::ALL);
         rp1_proto::barrier();
         if io.read(c + ch::INTSTATUS) != 0 {
-            return None;
+            return false;
         }
-        Some(core::mem::replace(self, Self::new(self.phase)))
+        self.status = 0;
+        true
     }
 }
 
@@ -178,7 +138,7 @@ impl<const CORE: u8> Irq<CORE> {
 
     pub(super) fn prepare(n: u8, phase: Phase) -> Result<(), Error> {
         Self::channel(n, |channel| {
-            if channel.status != 0 || !matches!(channel.notice, Notice::Idle) {
+            if channel.status != 0 {
                 return Err(Error::Recovering);
             }
             channel.phase = phase;
@@ -195,8 +155,7 @@ impl<const CORE: u8> Irq<CORE> {
         Self::channel(n, |channel| {
             channel.acknowledge(io, channel_base(n), status)
         })
-        .flatten()
-        .is_some()
+        .unwrap_or(false)
     }
 
     /// # Safety
@@ -216,64 +175,41 @@ impl<const CORE: u8> Irq<CORE> {
         })
     }
 
-    fn subscribe(
-        &self,
-        n: u8,
-        phase: Phase,
-        mut waker: Option<Waker>,
-    ) -> Result<Subscription<'_, CORE>, Error> {
-        Self::with(|state| {
-            if !state.line.as_ref().is_some_and(DeviceLine::is_enabled) {
-                return Err(unavailable());
-            }
-            state.channels[n as usize].arm(phase, &mut waker)
-        })
-        .ok_or(Error::Busy)??;
-        Ok(Subscription {
-            _irq: self,
-            n,
-            phase,
-            seen: 0,
-        })
+    fn check_line() -> Result<(), Error> {
+        Self::with(|state| state.line.as_ref().is_some_and(DeviceLine::is_enabled))
+            .ok_or(Error::Busy)?
+            .then_some(())
+            .ok_or_else(unavailable)
     }
 
+    /// Run `probe` after each new piece of ISR evidence, and once at the deadline.
     #[inline(never)]
-    pub(super) fn wait_phase(
+    pub(super) fn wait(
         &self,
         n: u8,
-        phase: Phase,
         wait: &mut timer::WaitContext<'_>,
         end: Deadline,
         probe: &mut dyn FnMut() -> Option<Result<(), Error>>,
     ) -> Result<(), Error> {
         end.check(Timer::new().now())?;
-        let mut subscription = self.subscribe(n, phase, None)?;
+        Self::check_line()?;
+        let mut waiter = Waiter::<CORE>::new(n);
         wait.wait_accepted(end, |final_probe| {
-            notice_probe(final_probe, || subscription.progress(), &mut *probe)
+            notice_probe(final_probe, || waiter.progress(), &mut *probe)
         })?
     }
 
-    pub(super) async fn notified(&self, n: u8) -> Result<(), Error> {
-        let mut subscription: Option<Subscription<'_, CORE>> = None;
+    /// Run `probe` after each new piece of ISR evidence until it reports an outcome.
+    pub(super) async fn completed(
+        &self,
+        n: u8,
+        mut probe: impl FnMut() -> Option<Result<(), Error>>,
+    ) -> Result<(), Error> {
+        let mut waiter = Waiter::<CORE>::new(n);
         poll_fn(|cx| {
-            // Waker clone and drop may invoke executor code. Keep them outside the slot.
-            let waker = cx.waker().clone();
-            let Some(active) = &subscription else {
-                ThreadGuard::new().map_err(timer::Error::from)?;
-                let sub = self.subscribe(n, Phase::Payload, Some(waker))?;
-                let ready = sub.fired();
-                subscription = Some(sub);
-                return if ready {
-                    Poll::Ready(Ok(()))
-                } else {
-                    Poll::Pending
-                };
-            };
-            if active.update(waker)? {
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Pending
-            }
+            ThreadGuard::new().map_err(timer::Error::from)?;
+            Self::check_line()?;
+            waiter.poll(cx, &mut probe)
         })
         .await
     }
@@ -308,43 +244,53 @@ fn notice_probe<T>(
     }
 }
 
-struct Subscription<'a, const CORE: u8> {
-    _irq: &'a Irq<CORE>,
+/// One wait on a channel, with the evidence it has already probed.
+struct Waiter<const CORE: u8> {
     n: u8,
-    phase: Phase,
-    seen: u32,
+    seen: Option<(Phase, u32)>,
 }
 
-impl<const CORE: u8> Subscription<'_, CORE> {
+impl<const CORE: u8> Waiter<CORE> {
+    fn new(n: u8) -> Self {
+        Self { n, seen: None }
+    }
+
+    /// True once per change, so an unproven stop cannot keep a waiter ready.
     fn progress(&mut self) -> bool {
-        let status = Irq::<CORE>::status(self.n);
-        status != core::mem::replace(&mut self.seen, status)
-    }
-
-    fn fired(&self) -> bool {
-        Irq::<CORE>::channel(self.n, |channel| matches!(channel.notice, Notice::Fired))
-            .unwrap_or(false)
-    }
-
-    fn update(&self, waker: Waker) -> Result<bool, Error> {
-        let mut waker = Some(waker);
-        Irq::<CORE>::channel(self.n, |channel| match &mut channel.notice {
-            Notice::Armed(current) => {
-                core::mem::swap(current, &mut waker);
-                Ok(false)
-            }
-            Notice::Fired => Ok(true),
-            _ => Err(Error::Busy),
+        let evidence = Irq::<CORE>::channel(self.n, |channel| {
+            (channel.status != 0).then_some((channel.phase, channel.status))
         })
-        .ok_or(Error::Busy)?
+        .flatten();
+        evidence.is_some() && evidence != core::mem::replace(&mut self.seen, evidence)
+    }
+
+    fn set_waker(&self, mut waker: Option<Waker>) -> Result<(), Error> {
+        // Waker clone and drop may invoke executor code. Keep them outside the slot.
+        Irq::<CORE>::channel(self.n, |channel| {
+            core::mem::swap(&mut channel.waker, &mut waker);
+        })
+        .ok_or(Error::Busy)
+    }
+
+    fn poll(
+        &mut self,
+        cx: &Context<'_>,
+        probe: &mut dyn FnMut() -> Option<Result<(), Error>>,
+    ) -> Poll<Result<(), Error>> {
+        // Evidence that arrives after this registration wakes the task again.
+        self.set_waker(Some(cx.waker().clone()))?;
+        if self.progress()
+            && let Some(result) = probe()
+        {
+            return Poll::Ready(result);
+        }
+        Poll::Pending
     }
 }
 
-impl<const CORE: u8> Drop for Subscription<'_, CORE> {
+impl<const CORE: u8> Drop for Waiter<CORE> {
     fn drop(&mut self) {
-        drop(Irq::<CORE>::channel(self.n, |channel| {
-            channel.disarm(self.phase)
-        }));
+        let _ = self.set_waker(None);
     }
 }
 

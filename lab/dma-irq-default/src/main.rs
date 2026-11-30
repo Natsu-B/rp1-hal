@@ -220,9 +220,13 @@ fn waker() -> Waker {
         unsafe {
             core::arch::asm!("mrs {}, ipsr", out(reg) vector, options(nomem, nostack, preserves_flags));
         }
-        WOKE_AT.store(tick(), Ordering::Relaxed);
-        WAKE_VECTOR.store(vector, Ordering::Relaxed);
-        WAKES.store(WAKES.load(Ordering::Relaxed) + 1, Ordering::Release);
+        let wakes = WAKES.load(Ordering::Relaxed);
+        // The payload delivery is the measured one. The request ACK can wake the task again.
+        if wakes == 0 {
+            WOKE_AT.store(tick(), Ordering::Relaxed);
+            WAKE_VECTOR.store(vector, Ordering::Relaxed);
+        }
+        WAKES.store(wakes + 1, Ordering::Release);
     }
     fn clone(data: *const ()) -> core::task::RawWaker {
         core::task::RawWaker::new(data, &VTABLE)
@@ -313,20 +317,23 @@ impl Rig {
         }
         let waker = waker();
         let mut context = Context::from_waker(&waker);
-        let mut notification = pin!(t.terminal_notification(&self.irq));
+        let mut completed = pin!(t.completed(&self.irq));
         check(
-            notification.as_mut().poll(&mut context).is_pending(),
+            completed.as_mut().poll(&mut context).is_pending(),
             "waker-first-poll",
         )?;
         if release {
             EXCHANGE.command.store(1, Ordering::Release);
             rp1_rt::send_event();
         }
+        let mut observed = 0;
         let result = self.timer.wait_until(end, || {
-            if WAKES.load(Ordering::Acquire) == 0 {
+            let wakes = WAKES.load(Ordering::Acquire);
+            if observed == wakes {
                 return None;
             }
-            match notification.as_mut().poll(&mut context) {
+            observed = wakes;
+            match completed.as_mut().poll(&mut context) {
                 Poll::Pending => None,
                 Poll::Ready(result) => Some(result),
             }
@@ -395,7 +402,7 @@ impl Rig {
         let observed_at = if wake {
             sample.wakes = WAKES.load(Ordering::Acquire);
             check(
-                sample.wakes == 1 && WAKE_VECTOR.load(Ordering::Relaxed) == 16 + 40,
+                (1..=2).contains(&sample.wakes) && WAKE_VECTOR.load(Ordering::Relaxed) == 16 + 40,
                 "terminal-waker",
             )?;
             WOKE_AT.load(Ordering::Relaxed)
@@ -410,10 +417,6 @@ impl Rig {
                 sample.latency
             );
             return Err("delivery-bound");
-        }
-        if wake {
-            t.wait(&self.irq, &mut self.timer, deadline())
-                .map_err(|_| "request-retire")?;
         }
         check(
             t.try_reclaim().is_ok_and(|r| r.is_ok()),

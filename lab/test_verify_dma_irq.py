@@ -32,10 +32,41 @@ def fixture():
     return lines
 
 
+def edit(lines, kind, mode, **changes):
+    edited = []
+    for line in lines:
+        if line.startswith("D_IRQ_ROW "):
+            row = GATE.fields(line)
+            if (row["kind"], row["mode"]) == (kind, mode):
+                row.update(changes)
+                row["hash"] = GATE.checksum(row)
+                line = "D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items())
+        edited.append(line)
+    return edited
+
+
 class GateTests(unittest.TestCase):
     def check(self, lines):
         with contextlib.redirect_stdout(io.StringIO()):
             GATE.verify("\n".join(lines), 1)
+
+    def test_every_request_ack_delivery_wakes_the_await(self):
+        lines = fixture()
+        self.check(edit(lines, "rx", "async", ack=700, wake=1700))
+        for wake in (1000, 1699, 1701):
+            with self.subTest(wake=wake), self.assertRaises(ValueError):
+                self.check(edit(lines, "rx", "async", ack=700, wake=wake))
+        with self.assertRaises(ValueError):
+            self.check(edit(lines, "rx", "wfe", ack=700, wake=1))
+
+    def test_only_a_fault_may_add_one_wake_for_its_stop(self):
+        lines = fixture()
+        self.check(edit(lines, "fault", "async", wake=300))
+        for wake in (199, 301):
+            with self.subTest(wake=wake), self.assertRaises(ValueError):
+                self.check(edit(lines, "fault", "async", wake=wake))
+        with self.assertRaises(ValueError):
+            self.check(edit(lines, "cancel", "async", wake=101))
 
     def test_complete_pair_of_runs(self):
         self.check(fixture())
