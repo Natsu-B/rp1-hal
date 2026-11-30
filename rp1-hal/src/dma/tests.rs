@@ -582,6 +582,7 @@ fn a_start_does_not_erase_a_fault_that_latched_after_retirement() {
             _ => Ok(()),
         };
         assert_eq!(channel.recover(&mut io), expected);
+        assert_eq!(io.read(isr) == 0, expected.is_ok());
     }
     assert_eq!(channel.acknowledge_abort(&mut io), Ok(()));
     // A late terminal bit of a finished block is harmless.

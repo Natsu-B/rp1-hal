@@ -480,6 +480,11 @@ fn an_unproven_stop_stays_pending_until_new_evidence() {
     for _ in 0..1000 {
         assert_eq!(waiting.poll(|| raw.step(&mut io)), Poll::Pending);
     }
+    // The same fault latching again changes nothing.
+    io.regs
+        .insert(channel_base(n) + ch::INTSTATUS, int::SRC_DEC_ERR);
+    assert!(isr(&mut io, n).is_none());
+    assert_eq!(waiting.poll(|| raw.step(&mut io)), Poll::Pending);
     assert_eq!((waiting.wakes(), waiting.probes), (1, 1));
     drop(waiting);
 

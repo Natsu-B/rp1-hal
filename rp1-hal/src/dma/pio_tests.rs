@@ -713,6 +713,31 @@ fn a_fault_that_latches_before_the_ack_quarantines_the_request() {
 }
 
 #[test]
+fn a_refused_ack_start_is_not_an_outcome() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        let c = channel_base(0);
+        io.regs.insert(c + ch::STATUS_H, 1);
+        io.stop(0, int::DMA_TFR_DONE);
+        assert_eq!(transfer.poll(&mut io), None);
+        io.regs.insert(c + ch::STATUS_H, 0);
+        io.regs.insert(c + ch::INTSTATUS, int::CH_DISABLED);
+        io.refuse_ack = true;
+        assert_eq!(transfer.poll(&mut io), None);
+        assert_ne!(crate::read(0xf000_0000) & 1, 0);
+        io.refuse_ack = false;
+        assert_eq!(transfer.poll(&mut io), Some(Ok(())));
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+        assert!(!ch.is_quarantined() && !lease.is_quarantined());
+    });
+}
+
+#[test]
 fn an_aborted_ack_stays_quarantined() {
     let mut io = fake();
     let held = with_ack(&mut io, |io, transfer| {
