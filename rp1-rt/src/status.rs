@@ -165,8 +165,8 @@ pub fn terminal(core: u8) -> Option<Terminal> {
 
 /// Report a panic. For a panic handler; it does not park the core.
 ///
-/// With the `panic-location` feature it also records the file and line. That costs 2.5..4.7 KiB
-/// of image in this workspace's firmware: reading `info` keeps every call site's
+/// With the `panic-location` feature it also records the file and line. That costs several KiB
+/// of image (`docs/protocol.md` §9): reading `info` keeps every call site's
 /// `fmt::Arguments` and the `Debug` code of every unwrapped error, which LTO otherwise removes.
 pub fn record_panic(info: &core::panic::PanicInfo<'_>) {
     #[cfg(feature = "panic-location")]

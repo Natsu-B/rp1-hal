@@ -386,8 +386,9 @@ rp1-linux は `rp1_linux::Error` を返す: 上の誤りは `Proto(..)`（`Lost(
 - `beat()` は TIMER の読み出しと store を 1 つの critical section で行う（ハンドラの心拍を古い値で上書きしない）。
 - `start` より前（起動コードが `STATE` を実行中にする前）の panic は記録しない。
 - panic の位置は既定では記録しない。ハンドラが `PanicInfo` を読むと、全 panic 箇所の `fmt::Arguments` と、
-  unwrap したエラーの `Debug` 実装がイメージに残り、2.5〜4.7 KiB 増える（STATIC、2026-11-17、ワークスペースの全ファーム構成の
-  `cargo rp1 check` の image_bytes の前後差）。lab の大きい構成は 48 KiB に入らなくなる。余裕のあるファームだけ
+  unwrap したエラーの `Debug` 実装がイメージに残り、2.5〜4.7 KiB 増えた（STATIC、2026-11-17、当時のワークスペースの全ファーム構成の
+  `cargo rp1 check` の image_bytes の前後差）。2026-11-30 の `lab/servo-skeleton` では 6,256 B、feature `outputs` で
+  7,648 B（STATIC）。lab の大きい構成は 48 KiB に入らなくなる。余裕のあるファームだけ
   rp1-rt の feature `panic-location` で有効にする（`examples/dual-core`）。
 - Linux（`rp1_linux::Monitor`、`Firmware::status` / `health`）:
   - `status()`: `ABI` が一致し `EPOCH` が偶数で前後同じときだけ返す（それ以外は `NotReady`。一度も起動していない場合も同じ）。
