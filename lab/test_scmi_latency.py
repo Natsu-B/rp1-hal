@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Host tests of scmi-latency/analyse.py and collect.py with invented traces."""
+import contextlib
+import io
+import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 LAB = Path(__file__).parent / "scmi-latency"
 sys.path.insert(0, str(LAB))
@@ -12,7 +17,11 @@ import collect  # noqa: E402
 
 NONCE = "1a2b3c4d"
 STAMP = 8
-RATE_GET, RATE_SET, CONFIG_SET = (0x14 << 10 | m for m in (6, 5, 7))
+BASE = 0x10 << 10 | 3
+CLOCK_ATTRIBUTES, RATE_DESCRIBE, RATE_SET, RATE_GET, CONFIG_SET = (0x14 << 10 | m for m in range(3, 8))
+HEAVY = [BASE] * 5 + [CLOCK_ATTRIBUTES] * 12 + [RATE_DESCRIBE] * 12 + [CONFIG_SET] * 4
+LOAD = [RATE_SET] * 8
+META = {"load_command": "true", "load_repeats": 1, "heavy_peer": 0}
 EDGE_WIDTH = 60
 # Cycle count at the first edge: the 24-bit counter wraps inside most batches.
 ORIGIN = a.WRAP - 40_000
@@ -29,60 +38,86 @@ def tick(time):
 
 
 class Trace:
-    """Builds batches of 100 requests, 60 us apart by default."""
-
     def __init__(self):
         self.batches = []
         self.seq = self.busy = self.alarms = 0
 
-    def batch(self, mode, peer, span=1_000, gap=12_000, count=100, overlap_cost=12, header=RATE_GET):
+    def header(self, mode, peer, sequence, end):
+        words = [*a.LAYOUT, collect.STOPPED, mode, peer, sequence]
+        for edge in (0, end):
+            lo = (ORIGIN + edge - EDGE_WIDTH // 2) % a.WRAP
+            words += [tick(edge), lo, (lo + EDGE_WIDTH) % a.WRAP]
+        # The product also served 5 requests before the fixture's wrapper was in place.
+        requests = min(self.busy + 5, a.REQUESTS_MAX)
+        words += [STAMP, STAMP + 2, self.seq, self.busy, requests, 0, self.alarms, self.alarms, 0]
+        return words + [0] * (a.HEADER_WORDS - len(words))
+
+    def batch(
+        self, mode, peer, span=1_000, gap=12_000, headers=(RATE_GET,) * 100, overlap_cost=12, phases=None, outside=True
+    ):
         requests, alarms = [], []
         time = 5_000
-        for i in range(count):
+        for i, header in enumerate(headers):
             self.seq += 1
             self.busy += 1
-            nested = mode == 1 and i % 2 == 0
+            nested = mode == 1 and (i % 2 == 0 or not outside)
             length = span + STAMP + (300 if nested else 0)
+            clock = i % 12
+            args = (0, clock) if header == RATE_SET else (clock, 0)
             flags = 1 | (int(nested) << 8) | ((10 << 24) if mode else 0)
-            request = [self.seq - 1, header, i % 12, 0, flags]
+            request = [self.seq - 1, header, *args, flags]
             requests += [*request, cyc(time), cyc(time + length), tick(time - 30)]
             if mode == 1:
                 self.alarms += 1
-                at = time + 400 if nested else time + 4_000
+                offset = (self.seq * 53 % span) if phases is None else phases
+                at = time + offset if nested else time + 4_000
                 at -= at % a.CYCLES_PER_US
                 start = at + 70 + (overlap_cost if nested else 0)
                 word = (self.seq - 1) | int(nested) << 31
                 alarms += [word, tick(at), cyc(start), cyc(start + 300)]
-            time += gap
-        header_words = [*a.LAYOUT, collect.STOPPED, mode, peer, len(self.batches)]
-        for edge in (0, time + 1_000 - time % a.CYCLES_PER_US):
-            lo = (ORIGIN + edge - EDGE_WIDTH // 2) % a.WRAP
-            header_words += [tick(edge), lo, (lo + EDGE_WIDTH) % a.WRAP]
-        header_words += [STAMP, STAMP + 2, self.seq, self.busy, self.seq, 0, self.alarms, self.alarms, 0]
-        header_words += [0] * (a.HEADER_WORDS - len(header_words))
+            time += gap + 10 * (i % 20)
+        end = time + 1_000 - time % a.CYCLES_PER_US
+        header_words = self.header(mode, peer, len(self.batches), end)
         self.batches.append(a.parse(a.pack(header_words, requests, 0, alarms, 0)))
         return self.batches[-1]
 
+    def final(self):
+        words = self.header(0, 0, len(self.batches) - 1, 1_000)
+        return a.parse(a.pack(words, [], 0, [], 0))
+
     def uart(self):
-        shared = f"entries57={self.seq} busy57={self.busy} lost57=0"
+        requests = min(self.busy + 5, a.REQUESTS_MAX)
+        shared = (
+            f"entries57={self.seq} busy57={self.busy} requests={requests} entries53=0 "
+            f"alarms={self.alarms} arms={self.alarms} missed=0 lost57=0 lost_alarm=0"
+        )
         return (
-            f"SCMI_LAT_READY nonce={NONCE} stamp_min=8 stamp_max=10\r\n"
+            f"SCMI_LAT_READY nonce={NONCE} boot_peer=0 stamp_min=8 stamp_max=10\r\n"
             f"SCMI_LAT_SHARED core=0 {shared}\r\nSCMI_LAT_SHARED core=1 {shared}\r\n"
             f"SCMI_LAT_END nonce={NONCE} batches={len(self.batches)}\r\n"
         )
 
 
-def full(**changes):
+def full(boot=tuple(HEAVY), load=tuple(LOAD), **changes):
     trace = Trace()
+    trace.batch(0, 0, headers=boot)
     for mode in (0, 1):
         for peer in a.PEERS:
             for _ in range(100):
                 trace.batch(mode, peer, **changes)
+    if load:
+        trace.batch(0, 0, headers=load)
     return trace
 
 
-def failures(trace, bounds="baseline", uart=None):
-    return a.analyse(trace.batches, trace.uart() if uart is None else uart, bounds).failures
+def analyse(trace, bounds="baseline", uart=None, meta=META, final=True):
+    uart = trace.uart() if uart is None else uart
+    return a.analyse(trace.batches, uart, bounds, meta, trace.final() if final else None)
+
+
+def failures(trace, *args, **kwargs):
+    run = analyse(trace, *args, **kwargs)
+    return "\n".join(run.failures + run.unproven)
 
 
 class Analyse(unittest.TestCase):
@@ -90,71 +125,151 @@ class Analyse(unittest.TestCase):
     def setUpClass(cls):
         cls.good = full()
 
-    def test_a_complete_run_passes_and_subtracts_the_stamp(self):
-        run = a.analyse(self.good.batches, self.good.uart(), "irq57")
-        self.assertEqual(run.failures, [])
-        self.assertEqual(set(run.spans[0, 1, "RATE_GET linux"]), {1_000})
-        # The nested table has the alarm's time removed.
-        self.assertEqual({round(v) for v in run.nested[1, 1, "RATE_GET linux"]}, {1_000})
-        self.assertEqual(max(run.differences[2]), 12)
+    def verdict(self, trace, want, *args, **kwargs):
+        run = analyse(trace, *args, **kwargs)
+        self.assertEqual(run.verdict, want, run.failures + run.unproven)
+        return run
 
-    def test_message_names(self):
+    def test_a_complete_run_passes_and_subtracts_the_stamp(self):
+        run = self.verdict(self.good, "PASS", "irq57")
+        self.assertEqual(set(run.spans[0, 1, "RATE_GET linux"]), {1_000})
+        # The nested table has the alarm's time removed, as far as it lies inside the span.
+        nested = run.nested[1, 1, "RATE_GET linux"]
+        self.assertEqual(round(min(nested)), 1_000)
+        self.assertEqual(round(sorted(nested)[len(nested) // 2]), 1_000)
+        self.assertEqual(max(run.differences[2]), 12)
+        self.assertLessEqual({4, 5, 10}, {reads for _, reads in run.rows})
+
+    def test_message_names_and_reads(self):
         request = a.Request(0, RATE_SET, (9, 3), True, 0, 0, 0, 0, 0, 0)
         self.assertEqual(request.name, "RATE_SET fixed")
         request.args = (9, 4)
         self.assertEqual(request.name, "RATE_SET linux")
-        request.header = 0x10 << 10 | 3
-        self.assertEqual(request.name, "BASE")
+        request.header = BASE
+        self.assertEqual((request.name, request.clock), ("BASE", None))
+        request.header, request.args = RATE_GET, (99, 0)
+        self.assertEqual((request.name, request.clock), ("RATE_GET", None))
         request.busy = False
         self.assertEqual(request.name, "no request")
+        reads = {(m, c): a.apb_reads(m, c) for m in ("RATE_GET", "CONFIG_SET") for c in range(12)}
+        self.assertEqual([reads["RATE_GET", c] for c in (0, 1, 2, 3, 4, 8)], [10, 5, 10, 4, 4, 5])
+        self.assertEqual([reads["CONFIG_SET", c] for c in (0, 1, 2, 3, 4, 8)], [10, 5, 10, 4, 5, 6])
 
     def test_lost_record_missing_entry_and_missing_batch(self):
         trace = full()
         trace.batches[3].lost = 1
         trace.batches[4].requests.pop(50)
         del trace.batches[5]
-        text = "\n".join(failures(trace))
+        text = failures(trace)
         self.assertIn("batch 3: 1 records lost", text)
         self.assertIn("batch 4: IRQ57 entry not recorded", text)
         self.assertIn("batches missing", text)
 
-    def test_too_few_requests_or_overlaps(self):
+    def test_too_few_requests_or_overlaps_never_pass(self):
         trace = Trace()
         for mode in (0, 1):
             for peer in a.PEERS:
                 trace.batch(mode, peer)
-        text = "\n".join(failures(trace))
+        run = self.verdict(trace, "UNPROVEN", "irq57")
+        text = "\n".join(run.unproven)
         self.assertIn("mode 1 peer isram: 100 requests", text)
         self.assertIn("peer wfe: 50 overlaps", text)
-        self.assertIn("no batches", "\n".join(a.analyse([], "", "baseline").failures))
+        self.assertIn("peer sram reads 10: 18 of 1000 requests", text)
+        empty = a.analyse([], "", "baseline", META, None)
+        self.assertNotEqual(empty.verdict, "PASS")
+        self.assertIn("no batches", empty.unproven)
 
     def test_an_overlap_that_delays_the_alarm_fails(self):
-        self.assertEqual(failures(full(overlap_cost=a.OVERLAP_LIMIT)), [])
-        text = "\n".join(failures(full(overlap_cost=a.OVERLAP_LIMIT + 1)))
-        self.assertIn("peer sram: overlap adds 201", text)
+        self.verdict(full(overlap_cost=a.OVERLAP_LIMIT), "PASS")
+        run = self.verdict(full(overlap_cost=a.OVERLAP_LIMIT + 1), "FAIL")
+        self.assertIn("peer sram: overlap adds 201", "\n".join(run.failures))
+
+    def test_a_part_of_the_span_without_an_overlap_is_unproven(self):
+        run = self.verdict(full(phases=600), "UNPROVEN")
+        self.assertRegex("\n".join(run.unproven), r"peer isram: no overlap at \[0, 100")
+
+    def test_overlaps_without_a_comparison_fail(self):
+        trace = full()
+        trace.batch(1, 1, outside=False)
+        self.verdict(trace, "FAIL")
+        self.assertIn("100 overlapped alarms and none outside IRQ57", failures(trace))
+
+    def test_missing_heavy_messages_are_unproven(self):
+        for message, boot, load in (
+            ("7 of 8 RATE_SET", HEAVY, LOAD[1:]),
+            ("0 of 8 RATE_SET", HEAVY, []),
+            ("11 of 12 CLOCK_ATTRIBUTES", HEAVY[:5] + HEAVY[6:], LOAD),
+            ("0 of 12 RATE_DESCRIBE", [h for h in HEAVY if h != RATE_DESCRIBE], LOAD),
+            ("3 of 4 CONFIG_SET", HEAVY[:-1], LOAD),
+        ):
+            for bounds in ("baseline", "irq57"):
+                run = self.verdict(full(boot=boot, load=load), "UNPROVEN", bounds)
+                self.assertIn(f"peer wfe: {message}", run.unproven)
+
+    def test_heavy_messages_of_another_condition_do_not_count(self):
+        trace = full(load=())
+        trace.batch(0, 1, headers=LOAD)
+        self.assertIn("peer wfe: 0 of 8 RATE_SET", failures(trace))
+
+    def test_a_run_without_a_load_command_is_unproven(self):
+        for meta in ({}, {"load_command": ""}):
+            self.verdict(self.good, "UNPROVEN", meta=meta)
+        self.verdict(self.good, "FAIL", meta={**META, "heavy_peer": 1})
+
+    def test_the_final_header_is_compared_with_both_cores(self):
+        self.verdict(self.good, "UNPROVEN", final=False)
+        uart = self.good.uart()
+        for name in ("entries57", "busy57", "requests", "arms"):
+            self.verdict(self.good, "FAIL", uart=re.sub(rf"{name}=\d+", f"{name}=1", uart))
+        self.verdict(self.good, "FAIL", uart=uart.replace("boot_peer=0", "boot_peer=1"))
+
+    def test_the_product_count_must_agree_with_the_wrapper(self):
+        trace = Trace()
+        trace.batch(0, 0)
+        trace.batch(0, 0)
+        trace.batches[1].header[a.REQUESTS] += 1
+        self.assertIn("the product served 101 requests, the fixture saw 100", failures(trace))
+        # Entries that began without a request allow the difference.
+        trace.batches[1].header[a.ENTRIES57] += 1
+        self.assertNotIn("the product served", failures(trace))
+        trace.batches[1].header[a.REQUESTS] -= 2
+        self.assertIn("the product served 99 requests", failures(trace))
 
     def test_stamp_cost_and_missed_alarm(self):
         trace = Trace()
         batch = trace.batch(1, 0)
         batch.header[a.STAMP_MAX] = a.STAMP_LIMIT + 1
         batch.header[a.MISSED] = 1
-        batch.header[a.ARMS] += 1
-        text = "\n".join(failures(trace))
+        text = failures(trace, final=False)
         self.assertIn("stamp cost 61", text)
         self.assertIn("1 alarms missed", text)
-        self.assertIn("an armed alarm did not run", text)
+        batch.header[a.ARMS] += 1
+        self.assertIn("an armed alarm did not run", failures(trace, final=False))
 
-    def test_irq57_bounds_apply_to_peer_and_message(self):
-        # 1,601 cycles is above the WFE maximum and below the SRAM one.
-        text = "\n".join(failures(full(span=1_601), "irq57"))
-        self.assertIn("peer wfe: max 1601", text)
-        self.assertNotIn("peer sram: max", text)
-        self.assertEqual(failures(full(span=1_601)), [])
-        # RATE_SET has only the bound of every request.
-        self.assertEqual(
-            failures(full(span=3_000, gap=40_000, header=RATE_SET), "irq57"),
-            [f"peer {name}: no RATE_GET or CONFIG_SET" for name in ("wfe", "sram")],
-        )
+    def test_irq57_bounds_follow_the_reads(self):
+        # 1,301 cycles is above the 4-read p99 of WFE and below that of 5 reads.
+        text = failures(full(span=1_301), "irq57")
+        self.assertIn("peer wfe reads 4: p99 1301 over 1300", text)
+        self.assertNotIn("reads 5", text)
+        text = failures(full(span=1_655), "irq57")
+        self.assertIn("peer wfe reads 4: max 1655 over 1600", text)
+        self.assertIn("peer wfe reads 5: p99 1655 over 1359", text)
+        self.assertIn("peer wfe reads 10: p99 1655 over 1654", text)
+        self.assertNotIn("peer sram reads", text)
+        self.assertEqual(failures(full(span=1_655)), "")
+        # The former targets are reported, not judged.
+        run = self.verdict(full(span=1_300, gap=15_000), "PASS", "irq57")
+        self.assertIn("former target peer=wfe: p99=1300/1300 max=1300/1600 met", run.lines)
+
+    def test_every_request_has_a_bound_and_names_the_judged_condition(self):
+        trace = full()
+        trace.batch(0, 0, headers=[RATE_SET] * 2, span=3_201)
+        trace.batch(0, 1, headers=[RATE_SET] * 2, span=4_801)
+        run = self.verdict(trace, "FAIL", "irq57")
+        self.assertIn("peer wfe: max of all 3201 over 3200", run.failures)
+        self.assertIn("peer sram: max of all 4801 over 4800", run.failures)
+        self.assertIn("all requests peer=wfe: judged", run.lines)
+        self.assertRegex("\n".join(run.lines), "all requests peer=sram: NOT JUDGED")
 
     def test_occupancy_of_one_millisecond(self):
         spans = [(i * 10_000, i * 10_000 + 2_000) for i in range(50)]
@@ -162,8 +277,7 @@ class Analyse(unittest.TestCase):
         self.assertEqual(a.occupancy([(0, 300_000)]), 200_000)
         self.assertEqual(a.occupancy([(0, 100), (199_950, 200_050)]), 150)
         self.assertEqual(a.occupancy([(5, 10), (500_000, 500_001)]), 5)
-        text = "\n".join(failures(full(gap=8_000), "irq57"))
-        self.assertIn("peer wfe: 25200 cycles in 1 ms", text)
+        self.assertRegex(failures(full(gap=8_000), "irq57"), r"peer wfe: 2\d{4} cycles in 1 ms")
 
     def test_clock_disagreement_is_not_scored(self):
         for index, change in ((a.EDGE_END + 1, 200), (a.EDGE_BEGIN + 1, 20_000)):
@@ -171,7 +285,7 @@ class Analyse(unittest.TestCase):
             header = trace.batch(0, 0).header
             for word in (index, index + 1):
                 header[word] = (header[word] + change) % a.WRAP
-            self.assertRegex("\n".join(failures(trace)), "disagree")
+            self.assertRegex(failures(trace), "disagree")
 
     def test_uart_needs_both_cores_and_the_end(self):
         uart = self.good.uart()
@@ -188,26 +302,118 @@ class Analyse(unittest.TestCase):
         with self.assertRaisesRegex(a.Bad, "layout"):
             a.parse(bytes(256))
 
+    def test_the_exit_status_and_the_last_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / "uart0").write_text(self.good.uart())
+            (out / "run.json").write_text(json.dumps(META))
+            for batch in self.good.batches:
+                flat = [w for r in batch.requests for w in raw(r)]
+                alarms = [w for x in batch.alarms for w in (x.seq | x.nested << 31, x.target, x.enter, x.exit)]
+                data = a.pack(batch.header, flat, 0, alarms, 0)
+                (out / f"batch-{batch.sequence:05}.bin").write_bytes(data)
+            for final, want in ((True, (0, "PASS")), (False, (2, "UNPROVEN"))):
+                if final:
+                    (out / "final.bin").write_bytes(a.pack(self.good.final().header, [], 0, [], 0))
+                else:
+                    (out / "final.bin").unlink()
+                text = io.StringIO()
+                argv = ["analyse.py", str(out), str(out / "uart0"), "--bounds", "irq57"]
+                with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(text):
+                    status = a.main()
+                last = text.getvalue().splitlines()[-1]
+                self.assertEqual((status, last.split("result=")[1]), want)
+
+
+def raw(r):
+    flags = r.busy | r.alarms << 8 | r.resets << 16 | r.delay << 24
+    return r.seq, r.header, *r.args, flags, r.enter, r.exit, r.tick
+
+
+class Firmware:
+    """The words Linux sees, and the fixture's side of the commands."""
+
+    def __init__(self):
+        self.words = [0] * (collect.SRAM_SIZE // 4)
+        self.base = 0x4F30 // 4
+        self.words[collect.DESCRIPTOR // 4] = collect.SRAM_BASE + 0x4F30
+        self.words[self.base : self.base + len(a.LAYOUT)] = a.LAYOUT
+        self.words[self.base + a.STATE] = collect.RUNNING
+        self.words[self.base + a.PEER] = 1
+        self.ring = self.base + a.HEADER_WORDS
+        self.alarms = self.ring + 3 + a.RECORDS * 8
+        self.commands = []
+
+    def __getitem__(self, index):
+        return self.words[index]
+
+    def __setitem__(self, index, value):
+        self.words[index] = value
+        if index != collect.COMMAND // 4:
+            return
+        self.commands.append(value)
+        state = self.base + a.STATE
+        if value == collect.STOP:
+            self.words[state] = collect.STOPPED
+        elif value == collect.FINISH:
+            self.words[state] = collect.DONE
+        else:
+            self.words[self.base + a.MODE] = value >> 4 & 1
+            self.words[self.base + a.PEER] = value & 0xF
+            self.words[self.base + a.BATCH] += 1
+            self.words[state] = collect.RUNNING
+            self.words[self.ring] += 200
+
 
 class Collect(unittest.TestCase):
     def test_drains_both_rings_across_the_wrap(self):
-        words = [0] * (collect.SRAM_SIZE // 4)
-        base = 0x4F30 // 4
-        words[collect.DESCRIPTOR // 4] = collect.SRAM_BASE + 0x4F30
-        words[base : base + len(a.LAYOUT)] = a.LAYOUT
-        ring = base + a.HEADER_WORDS
+        firmware = Firmware()
+        words, ring, alarms = firmware.words, firmware.ring, firmware.alarms
         words[ring : ring + 3] = [258, 255, 0]  # head, tail, lost
         for index, seq in ((255, 7), (0, 8), (1, 9)):
             words[ring + 3 + index * 8] = seq
-        alarms = ring + 3 + a.RECORDS * 8
         words[alarms : alarms + 3] = [2, 1, 5]
         words[alarms + 3 + 4] = 0x8000_0009
-        fixture = collect.Fixture(words)
-        batch = a.parse(fixture.batch())
+        batch = a.parse(collect.Fixture(words).batch())
         self.assertEqual([r.seq for r in batch.requests], [7, 8, 9])
         self.assertEqual([(r.seq, r.nested) for r in batch.alarms], [(9, True)])
         self.assertEqual(batch.lost, 5)
         self.assertEqual((words[ring + 1], words[alarms + 1]), (258, 2))
+
+    def test_a_run_writes_every_batch_and_the_final_header(self):
+        firmware = Firmware()
+        fixture = collect.Fixture(firmware)
+
+        def sweep():
+            firmware.words[firmware.base + a.STATE] = collect.STOPPED
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(collect, "sweep", sweep):
+            out = Path(directory)
+            run = collect.Run(fixture, out)
+            with contextlib.redirect_stdout(io.StringIO()):
+                peer = run.boot()
+                run.conditions(400)
+                run.heavy(peer, f"touch {out}/loaded", 2)
+                run.finish()
+            names = sorted(path.name for path in out.glob("*.bin"))
+            self.assertTrue((out / "loaded").exists())
+        self.assertEqual(peer, 1)
+        # The boot batch, two batches in six conditions, two loads.
+        self.assertEqual(names, [f"batch-{i:05}.bin" for i in range(15)] + ["final.bin"])
+        self.assertEqual(firmware.commands[-1], collect.FINISH)
+        self.assertEqual(firmware.commands[-3:-1], [collect.RUN | 1, collect.STOP])
+
+    def test_a_load_command_is_required(self):
+        with mock.patch.object(sys, "argv", ["collect.py", "0", "/nowhere"]), self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                collect.main()
+
+    def test_a_batch_that_never_stops_is_stopped_and_reported(self):
+        firmware = Firmware()
+        fixture = collect.Fixture(firmware)
+        with self.assertRaisesRegex(TimeoutError, "did not finish"):
+            collect.wait(fixture, collect.DONE, collect.pause, timeout=0.01)
+        self.assertEqual(firmware.commands, [collect.STOP])
 
     def test_layout_matches_the_firmware(self):
         source = (LAB / "src/shared.rs").read_text()
@@ -216,6 +422,8 @@ class Collect(unittest.TestCase):
             self.assertEqual(getattr(a, name), consts[name], name)
         for name in ("ENTRIES57", "BUSY57", "REQUESTS", "ENTRIES53", "ENTRIES_ALARM", "ARMS", "MISSED"):
             self.assertEqual(getattr(a, name), consts[name], name)
+        for name in ("RUNNING", "STOPPED", "DONE"):
+            self.assertIn(f"pub const {name}: u32 = {getattr(collect, name)};", source)
         self.assertEqual(a.HEADER_WORDS, consts["COUNT"])
         self.assertIn(f"const RECORDS: usize = {a.RECORDS};", source)
         self.assertIn(f"pub requests: Ring<{a.REQUEST_WORDS}>", source)
@@ -224,6 +432,16 @@ class Collect(unittest.TestCase):
         for name in ("RUN", "STOP", "FINISH"):
             value = int(re.search(rf"const {name}: u32 = (\w+);", main)[1].replace("_", ""), 16)
             self.assertEqual(getattr(collect, name), value)
+
+    def test_bounds_match_the_document(self):
+        text = (LAB / "HW-BOUNDS.md").read_text()
+        number = "{:,}".format
+        for p99, maximum, step, overall in a.IRQ57_BOUNDS.values():
+            row = [number(x) for reads in (4, 5, 10) for x in (p99 + step * (reads - 4), maximum + step * (reads - 4))]
+            for value in [*row, number(overall)]:
+                self.assertIn(f" {value} ", text)
+        for message, least in a.HEAVY.items():
+            self.assertIn(f"{least} {message}", text)
 
     def test_a_missing_fixture_is_refused(self):
         with self.assertRaisesRegex(RuntimeError, "descriptor"):

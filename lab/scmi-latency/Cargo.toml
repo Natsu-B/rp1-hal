@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Proc1 runs from shared SRAM during Linux's clock discovery instead of waiting.
+boot-sram = []
+
 [[bin]]
 name = "scmi-latency"
 test = false

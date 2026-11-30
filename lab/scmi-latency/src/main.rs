@@ -39,11 +39,19 @@ const ALARM_MODE: u32 = 0x10;
 const PEER_MASK: u32 = 0x0f;
 
 /// The compare time is this far after the IRQ57 entry that arms it.
-const DELAY_MIN_US: u32 = 4;
-const DELAY_STEPS: u32 = 46;
+const DELAY_MIN_US: u32 = 2;
+const DELAY_STEPS: u32 = 48;
 const CALIBRATIONS: u32 = 256;
+/// What proc1 does in the first batch, which covers Linux's clock discovery.
+const BOOT_PEER: u32 = if cfg!(feature = "boot-sram") {
+    peer::SRAM
+} else {
+    peer::WFE
+};
 
 const SHMEM: usize = rp1_hal::scmi::SHMEM;
+/// SYSCFG PROC_EVENTS. The SCMI channel is bit 0.
+const PROC_EVENTS: *const u32 = 0x4000_8008 as *const u32;
 const ALARM0: *mut u32 = 0x400a_c010 as *mut u32;
 const ARMED: *mut u32 = 0x400a_c020 as *mut u32;
 const IABR1: *const u32 = 0xe000_e304 as *const u32;
@@ -97,9 +105,10 @@ extern "C" fn pcie() {
 #[rp1_rt::isram]
 extern "C" fn scmi() {
     let seq = bump(&ENTRIES57);
-    // Linux leaves the request alone until the handler sets FREE.
+    // Linux leaves the request alone until the handler sets FREE. It clears FREE before it
+    // writes the request, so the event decides together with it, as in the handler.
     let shmem = |index: usize| unsafe { ((SHMEM + 4 * index) as *const u32).read_volatile() };
-    let busy = shmem(1) & 1 == 0;
+    let busy = unsafe { PROC_EVENTS.read_volatile() } & 1 != 0 && shmem(1) & 1 == 0;
     BUSY57.store(BUSY57.load(Relaxed) + u32::from(busy), Relaxed);
     if !ACTIVE.load(Relaxed) {
         unsafe { __rp1_p0_PROC_MISC() };
@@ -229,22 +238,25 @@ fn batch(sequence: u32, mode: u32, peer: u32) {
     SHARED.set_release(word::STATE, shared::STOPPED);
 }
 
-/// Copies proc0's DSRAM counters to shared SRAM, where proc1 and Linux read them.
+/// Copies proc0's DSRAM counters to shared SRAM, where proc1 and Linux read them. One snapshot:
+/// the product's request count and the wrapper's must agree.
 fn publish_counters() {
-    let requests = match platform::scmi_state() {
-        platform::ScmiState::Serving { requests } => u32::from(requests),
-        _ => u32::MAX,
-    };
-    for (index, value) in [
-        (word::ENTRIES57, ENTRIES57.load(Relaxed)),
-        (word::BUSY57, BUSY57.load(Relaxed)),
-        (word::REQUESTS, requests),
-        (word::ENTRIES53, ENTRIES53.load(Relaxed)),
-        (word::ENTRIES_ALARM, ENTRIES_ALARM.load(Relaxed)),
-        (word::ARMS, ARMS.load(Relaxed)),
-    ] {
-        SHARED.set(index, value);
-    }
+    rp1_rt::interrupt::__primask_free(|| {
+        let requests = match platform::scmi_state() {
+            platform::ScmiState::Serving { requests } => u32::from(requests),
+            _ => u32::MAX,
+        };
+        for (index, value) in [
+            (word::ENTRIES57, ENTRIES57.load(Relaxed)),
+            (word::BUSY57, BUSY57.load(Relaxed)),
+            (word::REQUESTS, requests),
+            (word::ENTRIES53, ENTRIES53.load(Relaxed)),
+            (word::ENTRIES_ALARM, ENTRIES_ALARM.load(Relaxed)),
+            (word::ARMS, ARMS.load(Relaxed)),
+        ] {
+            SHARED.set(index, value);
+        }
+    });
 }
 
 #[entry(proc0)]
@@ -273,14 +285,14 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     log!("PLAT_INIT ok=1 {}\n", sys.report).unwrap();
     inventory();
     log!(
-        "SCMI_LAT_READY nonce={nonce:08x} stamp_min={} stamp_max={}\n",
+        "SCMI_LAT_READY nonce={nonce:08x} boot_peer={BOOT_PEER} stamp_min={} stamp_max={}\n",
         SHARED.get(word::STAMP_MIN),
         SHARED.get(word::STAMP_MAX)
     )
     .unwrap();
     // The first batch covers Linux's clock discovery.
     let mut sequence = 0;
-    batch(sequence, 0, peer::WFE);
+    batch(sequence, 0, BOOT_PEER);
     loop {
         match command() {
             FINISH => break,
@@ -296,6 +308,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     report(0);
     peer::select(peer::REPORT);
     log!("SCMI_LAT_END nonce={nonce:08x} batches={}\n", sequence + 1).unwrap();
+    SHARED.set_release(word::STATE, shared::DONE);
     loop {
         rp1_rt::wait_for_event();
     }

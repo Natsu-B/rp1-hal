@@ -35,6 +35,7 @@ pub mod word {
 
 pub const RUNNING: u32 = 1;
 pub const STOPPED: u32 = 2;
+pub const DONE: u32 = 3;
 const MAGIC: u32 = u32::from_le_bytes(*b"SLAT");
 const VERSION: u32 = 1;
 const RECORDS: usize = 256;

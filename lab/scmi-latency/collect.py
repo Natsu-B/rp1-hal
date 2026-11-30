@@ -2,6 +2,7 @@
 """Run on Linux: drive the scmi-latency batches and save each one's records."""
 
 import argparse
+import json
 import mmap
 import os
 import subprocess
@@ -14,7 +15,7 @@ LINK = 0xC000
 COMMAND, DESCRIPTOR = LINK + 0x28, LINK + 0x2C
 SRAM_BASE, SRAM_SIZE = 0x2000_0000, 0x1_0000
 RUN, STOP, FINISH = 0x534C_0100, 0x534C_0200, 0x534C_0300
-RUNNING, STOPPED = 1, 2
+RUNNING, STOPPED, DONE = 1, 2, 3
 RING_HEADER = 3
 
 
@@ -63,36 +64,72 @@ def sweep():
             raise RuntimeError("empty clock summary")
 
 
-def wait(fixture, load, timeout=10.0):
+def wait(fixture, state, load, timeout=10.0):
     end = time.monotonic() + timeout
-    while fixture.state() != STOPPED:
+    while fixture.state() != state:
         if time.monotonic() >= end:
             fixture.command(STOP)
-            raise TimeoutError("batch did not stop")
+            raise TimeoutError("the fixture did not finish")
         load()
 
 
-def run(fixture, out, per_condition, load):
-    def save():
-        data = fixture.batch()
-        batch = analyse.parse(data)
-        (out / f"batch-{batch.sequence:05}.bin").write_bytes(data)
-        return len(batch.requests)
+def pause():
+    time.sleep(0.001)
 
-    if fixture.state() == RUNNING:  # The boot batch. It stops alone only when a ring fills.
-        fixture.command(STOP)
-    wait(fixture, lambda: time.sleep(0.001))
-    print(f"SCMI_LAT_BOOT requests={save()}", flush=True)
-    for mode in (0, 1):
-        for peer in analyse.PEERS:
-            total = 0
-            while total < per_condition:
-                fixture.words[fixture.base + analyse.STATE] = 0
-                fixture.command(RUN | mode << 4 | peer)
-                wait(fixture, load)
-                total += save()
-            print(f"SCMI_LAT_CONDITION mode={mode} peer={peer} requests={total}", flush=True)
-    fixture.command(FINISH)
+
+class Run:
+    def __init__(self, fixture, out):
+        self.fixture, self.out = fixture, out
+
+    def save(self, name=None):
+        data = self.fixture.batch()
+        batch = analyse.parse(data)
+        (self.out / f"{name or f'batch-{batch.sequence:05}'}.bin").write_bytes(data)
+        return batch
+
+    def start(self, mode, peer):
+        self.fixture.words[self.fixture.base + analyse.STATE] = 0
+        self.fixture.command(RUN | mode << 4 | peer)
+
+    def boot(self):
+        if self.fixture.state() == RUNNING:  # A full ring may have stopped it already.
+            self.fixture.command(STOP)
+        wait(self.fixture, STOPPED, pause)
+        batch = self.save()
+        print(f"SCMI_LAT_BOOT requests={len(batch.requests)}", flush=True)
+        return batch.condition[1]
+
+    def conditions(self, per_condition):
+        for mode in (0, 1):
+            for peer in analyse.PEERS:
+                total = 0
+                while total < per_condition:
+                    self.start(mode, peer)
+                    wait(self.fixture, STOPPED, sweep)
+                    total += len(self.save().requests)
+                print(f"SCMI_LAT_CONDITION mode={mode} peer={peer} requests={total}", flush=True)
+
+    def heavy(self, peer, command, repeats):
+        """The messages that clock reads do not produce, in the condition of the boot batch."""
+        for _ in range(repeats):
+            self.start(0, peer)
+            subprocess.run(command, shell=True, check=True)
+            self.fixture.command(STOP)
+            wait(self.fixture, STOPPED, pause)
+            self.save()
+        print(f"SCMI_LAT_HEAVY peer={peer} repeats={repeats}", flush=True)
+
+    def replies(self, command):
+        """Linux's own view of the replies, without a batch."""
+        if command:
+            subprocess.run(command, shell=True, check=True)
+        print("SCMI_LAT_REPLIES", flush=True)
+
+    def finish(self):
+        self.fixture.words[self.fixture.base + analyse.STATE] = 0
+        self.fixture.command(FINISH)
+        wait(self.fixture, DONE, pause)
+        self.save("final")
 
 
 def main():
@@ -100,22 +137,28 @@ def main():
     parser.add_argument("sram", type=lambda v: int(v, 0), help="physical address of RP1's shared SRAM")
     parser.add_argument("out", type=Path)
     parser.add_argument("--per-condition", type=int, default=11_000)
-    parser.add_argument("--load-command", help="also run this shell command once per sweep")
+    parser.add_argument(
+        "--load-command", required=True, help="shell command that makes Linux send RATE_SET and CONFIG_SET"
+    )
+    parser.add_argument("--load-repeats", type=int, default=4)
+    parser.add_argument("--replies-command", help="shell command that traces Linux's transfers")
     args = parser.parse_args()
     args.out.mkdir(parents=True)
-
-    def load():
-        sweep()
-        if args.load_command:
-            subprocess.run(args.load_command, shell=True, check=True)
 
     memory = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
     try:
         with mmap.mmap(memory, SRAM_SIZE, offset=args.sram) as window:
             with memoryview(window) as view, view.cast("I") as words:
-                run(Fixture(words), args.out, args.per_condition, load)
+                run = Run(Fixture(words), args.out)
+                boot_peer = run.boot()
+                run.conditions(args.per_condition)
+                run.heavy(boot_peer, args.load_command, args.load_repeats)
+                run.replies(args.replies_command)
+                run.finish()
     finally:
         os.close(memory)
+    meta = {"load_command": args.load_command, "load_repeats": args.load_repeats, "heavy_peer": boot_peer}
+    (args.out / "run.json").write_text(json.dumps(meta))
 
 
 if __name__ == "__main__":

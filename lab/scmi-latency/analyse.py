@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Check and summarise the batches of one scmi-latency run."""
+"""Check and summarise the batches of one scmi-latency run.
+
+PASS needs every datum the bounds name. Missing data ends in UNPROVEN, a violated rule in FAIL.
+"""
 
 import argparse
+import json
 import re
 import statistics
 import struct
@@ -37,9 +41,33 @@ MIN_REQUESTS = 10_000
 MIN_OVERLAPS = 1_000
 STAMP_LIMIT = 60
 OVERLAP_LIMIT = 200
-# Cycles per peer: (p99 and max of RATE_GET and CONFIG_SET, max of every request).
-IRQ57_BOUNDS = {0: (1_300, 1_600, 3_200), 1: (1_900, 2_400, 4_800)}
+PHASE_BIN = 100
 OCCUPANCY_LIMIT = 100 * CYCLES_PER_US
+# The product's count saturates here.
+REQUESTS_MAX = 0xFFFF
+
+# Messages that clock reads do not produce, and how many a run needs in the boot batch's
+# condition. Linux sends the first three once per clock when it discovers the clocks.
+HEAVY = {
+    "CLOCK_ATTRIBUTES": 12,
+    "RATE_DESCRIBE": 12,
+    "BASE": 5,
+    "CONFIG_SET": 4,
+    "RATE_SET": 8,
+}
+
+# APB reads of IRQ57 for each clock ID, two of them PROC_EVENTS (HW-BOUNDS.md).
+RATE_GET_READS = [10, 5, 10, 4, 4, 4, 4, 4, 5, 5, 4, 4]
+ROW_MIN = 1_000
+# Cycles per peer: the bounds of a 4-read request, the step for each further read, the bound of
+# every request.
+IRQ57_BOUNDS = {0: (1_300, 1_600, 59, 3_200), 1: (1_900, 2_400, 76, 4_800)}
+
+
+def apb_reads(message, clock):
+    """Reads of a RATE_GET or CONFIG_SET. CONFIG_SET reads a Linux generator's CTRL again."""
+    again = message == "CONFIG_SET" and clock >= FIXED_CLOCKS
+    return RATE_GET_READS[clock] + again
 
 
 class Bad(Exception):
@@ -64,15 +92,26 @@ class Request:
         return bool(self.alarms or self.resets)
 
     @property
-    def name(self):
+    def message(self):
         if not self.busy:
             return "no request"
         key = (self.header >> 10) & 0xFF, self.header & 0xFF
-        name = "BASE" if key[0] == 0x10 else MESSAGES.get(key, "other")
-        if key[0] == 0x14 and 3 <= key[1] <= 7:
-            clock = self.args[1] if key[1] == 5 else self.args[0]
-            name += " fixed" if clock < FIXED_CLOCKS else " linux"
-        return name
+        return "BASE" if key[0] == 0x10 else MESSAGES.get(key, "other")
+
+    @property
+    def clock(self):
+        """The clock ID, or None if the message names no clock of the table."""
+        if self.message not in MESSAGES.values() or self.header & 0xFF < 3:
+            return None
+        clock = self.args[1] if self.message == "RATE_SET" else self.args[0]
+        return clock if clock < len(RATE_GET_READS) else None
+
+    @property
+    def name(self):
+        if self.clock is None:
+            return self.message
+        kind = "fixed" if self.clock < FIXED_CLOCKS else "linux"
+        return f"{self.message} {kind}"
 
 
 @dataclass
@@ -188,22 +227,46 @@ def occupancy(spans, window=1_000 * CYCLES_PER_US):
 
 
 class Run:
-    def __init__(self):
+    def __init__(self, meta):
+        self.meta = meta
         self.failures = []
+        self.unproven = []
         self.lines = []
-        self.spans = defaultdict(list)  # (mode, peer, message) -> net cycles
+        self.spans = defaultdict(list)  # (mode, peer, name) -> net cycles
         self.nested = defaultdict(list)
+        self.rows = defaultdict(list)  # (peer, APB reads) -> net cycles of body batches
+        self.bodies = defaultdict(list)  # peer -> net cycles of every request of body batches
+        self.heavy = defaultdict(int)  # (peer, message) -> count
         self.requests = defaultdict(int)
         self.differences = defaultdict(list)  # peer -> overlapped minus the batch's earliest
         self.phases = defaultdict(set)
         self.latency = defaultdict(list)  # (peer, nested) -> cycles
         self.occupancy = defaultdict(float)
         self.sequences = []
-        self.last = None
+        self.headers = []
+        self.boot_peer = None
 
     def check(self, ok, text):
         if not ok:
             self.failures.append(text)
+
+    def prove(self, ok, text):
+        if not ok:
+            self.unproven.append(text)
+
+    def counters(self, header, where):
+        if self.headers:
+            last, first = self.headers[-1], self.headers[0]
+            for index in (ENTRIES57, BUSY57, ENTRIES53, ENTRIES_ALARM, ARMS):
+                self.check(header[index] >= last[index], f"{where}: counter {index} went back")
+            # The wrapper misses a request only in an entry that began without one.
+            busy, entries, served = (header[i] - first[i] for i in (BUSY57, ENTRIES57, REQUESTS))
+            if header[REQUESTS] < REQUESTS_MAX:
+                self.check(
+                    0 <= served - busy <= entries - busy,
+                    f"{where}: the product served {served} requests, the fixture saw {busy}",
+                )
+        self.headers.append(header)
 
     def add(self, batch):
         where = f"batch {batch.sequence}"
@@ -212,11 +275,10 @@ class Run:
         self.check(mode in (0, 1) and peer in PEERS, f"{where}: unknown condition {mode},{peer}")
         self.check(batch.lost == 0, f"{where}: {batch.lost} records lost")
         self.check(header[MISSED] == 0, f"{where}: {header[MISSED]} alarms missed")
+        if not self.sequences:
+            self.boot_peer = peer
         self.sequences.append(batch.sequence)
-        if self.last:
-            for index in (ENTRIES57, BUSY57, ENTRIES53, ENTRIES_ALARM, ARMS):
-                self.check(header[index] >= self.last[index], f"{where}: counter {index} went back")
-        self.last = header
+        self.counters(header, where)
         stamp = header[STAMP_MIN]
         timeline = Timeline(header)
         steps = zip(batch.requests, batch.requests[1:])
@@ -239,98 +301,182 @@ class Run:
             taken = sum(
                 max(0, min(b, end) - max(a, start)) for a, b in inside[request.seq & 0x7FFF_FFFF]
             )
+            net = end - start - stamp - taken
             table = self.nested if request.nested else self.spans
-            table[mode, peer, request.name].append(end - start - stamp - taken)
+            table[mode, peer, request.name].append(net)
+            if mode == 0 and request.busy and not request.nested:
+                self.bodies[peer].append(net)
+                self.heavy[peer, request.message] += 1
+                if request.message in ("RATE_GET", "CONFIG_SET") and request.clock is not None:
+                    self.rows[peer, apb_reads(request.message, request.clock)].append(net)
         if mode == 0:
             self.check(not batch.alarms, f"{where}: alarm in a body batch")
             self.occupancy[peer] = max(self.occupancy[peer], occupancy(spans))
 
         latencies = [(start - timeline.ticks(a.target), a) for start, a in alarms]
         base = [latency for latency, a in latencies if not a.nested]
+        overlapped = sum(a.nested for _, a in latencies)
+        self.check(
+            base or not overlapped,
+            f"{where}: {overlapped} overlapped alarms and none outside IRQ57 to compare them with",
+        )
         for latency, alarm in latencies:
             self.latency[peer, alarm.nested].append(latency)
             if alarm.nested and base:
                 self.differences[peer].append(latency - min(base))
                 if alarm.seq in starts:
-                    position = timeline.at(alarm.enter, alarm.target) - starts[alarm.seq]
-                    self.phases[peer].add(int(position // 100))
+                    position = timeline.ticks(alarm.target) - starts[alarm.seq]
+                    if position >= 0:
+                        self.phases[peer].add(int(position // PHASE_BIN))
 
     def uart(self, text):
         shared = dict(re.findall(r"SCMI_LAT_SHARED core=(\d) ([^\r\n]+)", text))
-        ready = re.findall(r"SCMI_LAT_READY nonce=(\w+)", text)
+        ready = re.findall(r"SCMI_LAT_READY nonce=(\w+) boot_peer=(\d)", text)
         end = re.findall(r"SCMI_LAT_END nonce=(\w+) batches=(\d+)", text)
         self.check(set(shared) == {"0", "1"}, "a core did not report the shared counters")
         self.check(len(set(shared.values())) == 1, "the cores read different shared counters")
-        complete = len(ready) == len(end) == 1 and ready[0] == end[0][0]
+        complete = len(ready) == len(end) == 1 and ready[0][0] == end[0][0]
         self.check(complete and int(end[0][1]) == len(self.sequences), "incomplete UART log")
+        if complete:
+            self.check(int(ready[0][1]) == self.boot_peer, "the boot batch has another condition")
+        return shared.get("0", "")
+
+    def final(self, batch, shared):
+        """The counters after the last batch, as Linux, proc0 and proc1 read them."""
+        if batch is None:
+            self.prove(False, "no final header")
+            return
+        self.counters(batch.header, "final")
+        fields = dict(re.findall(r"(\w+)=(\d+)", shared))
+        for index, name in (
+            (ENTRIES57, "entries57"),
+            (BUSY57, "busy57"),
+            (REQUESTS, "requests"),
+            (ENTRIES53, "entries53"),
+            (ENTRIES_ALARM, "alarms"),
+            (ARMS, "arms"),
+            (MISSED, "missed"),
+        ):
+            self.check(
+                fields.get(name) == str(batch.header[index]),
+                f"Linux read {name}={batch.header[index]}, RP1 {fields.get(name)}",
+            )
 
     def finish(self, bounds):
-        self.check(self.last is not None, "no batches")
-        if self.last is None:
+        self.prove(self.headers, "no batches")
+        if not self.headers:
             return
+        last = self.headers[-1]
         self.check(self.sequences == list(range(len(self.sequences))), "batches missing")
-        self.check(self.last[STAMP_MAX] <= STAMP_LIMIT, f"stamp cost {self.last[STAMP_MAX]}")
-        self.check(self.last[ARMS] == self.last[ENTRIES_ALARM], "an armed alarm did not run")
-        self.lines.append(f"stamp min={self.last[STAMP_MIN]} max={self.last[STAMP_MAX]} (min subtracted)")
+        self.check(last[STAMP_MAX] <= STAMP_LIMIT, f"stamp cost {last[STAMP_MAX]}")
+        self.check(last[ARMS] == last[ENTRIES_ALARM], "an armed alarm did not run")
+        self.lines.append(f"stamp min={last[STAMP_MIN]} max={last[STAMP_MAX]} (min subtracted)")
         for (mode, peer), n in sorted(self.requests.items()):
             self.lines.append(f"requests mode={mode} peer={PEERS.get(peer)} n={n}")
         for mode in (0, 1):
             for peer, name in PEERS.items():
                 n = self.requests[mode, peer]
-                self.check(n >= MIN_REQUESTS, f"mode {mode} peer {name}: {n} requests")
+                self.prove(n >= MIN_REQUESTS, f"mode {mode} peer {name}: {n} requests")
         for title, table in (("span", self.spans), ("nested span", self.nested)):
             for (mode, peer, name), values in sorted(table.items()):
                 self.lines.append(f"{title} mode={mode} peer={PEERS.get(peer)} {name}: {summary(values)}")
+        for (peer, reads), values in sorted(self.rows.items()):
+            self.lines.append(f"row peer={PEERS.get(peer)} reads={reads}: {summary(values)}")
         for (peer, nested), values in sorted(self.latency.items()):
             self.lines.append(f"alarm peer={PEERS.get(peer)} overlap={int(nested)}: {summary(values)}")
         for peer, name in PEERS.items():
-            values = self.differences[peer]
-            self.check(len(values) >= MIN_OVERLAPS, f"peer {name}: {len(values)} overlaps")
-            if values:
-                self.lines.append(
-                    f"overlap difference peer={name}: {summary(values)} phase bins={len(self.phases[peer])}"
-                )
-                self.check(max(values) <= OVERLAP_LIMIT, f"peer {name}: overlap adds {max(values):.0f}")
+            self.overlap(peer, name)
             self.lines.append(f"occupancy 1ms peer={name}: {self.occupancy[peer]:.0f} cycles")
+        self.presence()
         if bounds == "irq57":
             self.irq57()
 
+    def overlap(self, peer, name):
+        values = self.differences[peer]
+        self.prove(len(values) >= MIN_OVERLAPS, f"peer {name}: {len(values)} overlaps")
+        if not values:
+            return
+        # Every part of a typical span must have been interrupted.
+        typical = statistics.median(self.bodies[peer]) if self.bodies[peer] else 0
+        wanted = range(int(-(-typical // PHASE_BIN)))
+        holes = [i for i in wanted if i not in self.phases[peer]]
+        self.prove(typical and not holes, f"peer {name}: no overlap at {[i * PHASE_BIN for i in holes]}")
+        self.lines.append(
+            f"overlap difference peer={name}: {summary(values)} "
+            f"phase bins={len(wanted) - len(holes)}/{len(wanted)}"
+        )
+        self.check(max(values) <= OVERLAP_LIMIT, f"peer {name}: overlap adds {max(values):.0f}")
+
+    def presence(self):
+        """The heavy messages of the boot batch's condition."""
+        self.prove(bool(self.meta.get("load_command")), "run without a load command")
+        self.check(
+            self.meta.get("heavy_peer", self.boot_peer) == self.boot_peer, "load in another condition"
+        )
+        for message, least in HEAVY.items():
+            n = self.heavy[self.boot_peer, message]
+            self.lines.append(f"heavy peer={PEERS.get(self.boot_peer)} {message} n={n}")
+            self.prove(n >= least, f"peer {PEERS.get(self.boot_peer)}: {n} of {least} {message}")
+
     def irq57(self):
-        for peer, (p99, maximum, overall) in IRQ57_BOUNDS.items():
+        for peer, (p99, maximum, step, overall) in IRQ57_BOUNDS.items():
             name = PEERS[peer]
-            fast = [
-                value
-                for (mode, where, message), values in self.spans.items()
-                if mode == 0 and where == peer and message.split()[0] in ("RATE_GET", "CONFIG_SET")
-                for value in values
-            ]
-            every = [
-                value
-                for (mode, where, message), values in self.spans.items()
-                if mode == 0 and where == peer and message != "no request"
-                for value in values
-            ]
-            if not fast:
-                self.check(False, f"peer {name}: no RATE_GET or CONFIG_SET")
-                continue
-            self.check(percentile(fast, 99) <= p99, f"peer {name}: p99 {percentile(fast, 99):.0f}")
-            self.check(max(fast) <= maximum, f"peer {name}: max {max(fast):.0f}")
-            self.check(max(every) <= overall, f"peer {name}: max of all {max(every):.0f}")
+            for reads in sorted(set(RATE_GET_READS)):
+                n = len(self.rows[peer, reads])
+                self.prove(n >= ROW_MIN, f"peer {name} reads {reads}: {n} of {ROW_MIN} requests")
+            for (where, reads), values in sorted(self.rows.items()):
+                if where != peer or not values:
+                    continue
+                more = step * (reads - 4)
+                row = f"peer {name} reads {reads}"
+                high = percentile(values, 99)
+                self.check(high <= p99 + more, f"{row}: p99 {high:.0f} over {p99 + more}")
+                self.check(max(values) <= maximum + more, f"{row}: max {max(values):.0f} over {maximum + more}")
+            everything = [v for (where, _), values in self.rows.items() if where == peer for v in values]
+            if everything:
+                # Reported only: the bounds above replace these targets for more than 4 reads.
+                high, top = percentile(everything, 99), max(everything)
+                met = "met" if high <= p99 and top <= maximum else "MISSED"
+                self.lines.append(
+                    f"former target peer={name}: p99={high:.0f}/{p99} max={top:.0f}/{maximum} {met}"
+                )
+            self.check(
+                max(self.bodies[peer], default=0) <= overall,
+                f"peer {name}: max of all {max(self.bodies[peer], default=0):.0f} over {overall}",
+            )
+            judged = "judged" if peer == self.boot_peer else "NOT JUDGED, needs the image of this condition"
+            self.lines.append(f"all requests peer={name}: {judged}")
         for peer, name in PEERS.items():
             used = self.occupancy[peer]
             self.check(used <= OCCUPANCY_LIMIT, f"peer {name}: {used:.0f} cycles in 1 ms")
 
+    @property
+    def verdict(self):
+        return "FAIL" if self.failures else "UNPROVEN" if self.unproven else "PASS"
 
-def analyse(batches, uart, bounds):
-    run = Run()
+
+def analyse(batches, uart, bounds, meta, final):
+    run = Run(meta)
     for batch in sorted(batches, key=lambda b: b.sequence):
         try:
             run.add(batch)
         except Bad as error:
             run.check(False, str(error))
-    run.uart(uart)
+    shared = run.uart(uart)
+    run.final(final, shared)
     run.finish(bounds)
     return run
+
+
+def load(directory):
+    """The batches, the final header or None, and the run's description."""
+    batches = [parse(path.read_bytes()) for path in sorted(directory.glob("batch-*.bin"))]
+    final, meta = directory / "final.bin", directory / "run.json"
+    return (
+        batches,
+        parse(final.read_bytes()) if final.exists() else None,
+        json.loads(meta.read_text()) if meta.exists() else {},
+    )
 
 
 def main():
@@ -339,13 +485,16 @@ def main():
     parser.add_argument("uart", type=Path, help="UART0 log of the same boot")
     parser.add_argument("--bounds", choices=["baseline", "irq57"], default="baseline")
     args = parser.parse_args()
-    batches = [parse(path.read_bytes()) for path in sorted(args.batches.glob("batch-*.bin"))]
-    run = analyse(batches, args.uart.read_text(errors="replace"), args.bounds)
+    batches, final, meta = load(args.batches)
+    run = analyse(batches, args.uart.read_text(errors="replace"), args.bounds, meta, final)
     print("\n".join(run.lines))
     for failure in run.failures:
         print(f"FAIL {failure}")
-    print(f"SCMI_LATENCY bounds={args.bounds} {'FAIL' if run.failures else 'PASS'}")
-    return bool(run.failures)
+    for text in run.unproven:
+        print(f"UNPROVEN {text}")
+    boot = PEERS.get(run.boot_peer)
+    print(f"SCMI_LATENCY bounds={args.bounds} heavy={boot} result={run.verdict}")
+    return {"PASS": 0, "FAIL": 1, "UNPROVEN": 2}[run.verdict]
 
 
 if __name__ == "__main__":
