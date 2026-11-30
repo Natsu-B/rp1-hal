@@ -138,6 +138,10 @@ deadline, then use `cancel_until`.
 images, with two cold boots per core and both idle and Linux/SCMI/network
 load on each boot.
 
+**STATIC.** That campaign ran before `completed` and before a start checked
+for stale status. Its cancel, fault and two-channel rows used the waker only.
+The fixture now has those rows for WFE as well. Neither has a hardware run yet.
+
 **STATIC.** On either verified core, declaring DMA and `wait_timer` emits
 `dma_irq` and the IRQ-backed channel types by default. Use
 `transfer.wait(&p.dma_irq, &mut p.wait_timer, end)` for blocking completion

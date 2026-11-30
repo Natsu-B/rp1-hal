@@ -31,9 +31,9 @@ def expected(trials=TRIALS, recovery=RECOVERY):
                     for length in (1, 257):
                         matrix[kind, channel, sm, length, mode] = (trials, 1)
         matrix["timeout", 0, 0, 1, mode] = (recovery, 1)
-    matrix["pair", 0, 0, 1, "async"] = (trials, 2)
-    matrix["cancel", 0, 0, 1, "async"] = (recovery, 1)
-    matrix["fault", 7, 0, 4, "async"] = (2 * recovery, 1)
+        matrix["pair", 0, 0, 1, mode] = (trials, 2)
+        matrix["cancel", 0, 0, 1, mode] = (recovery, 1)
+        matrix["fault", 7, 0, 4, mode] = (2 * recovery, 1)
     return matrix
 
 

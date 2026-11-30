@@ -50,6 +50,19 @@ class GateTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             GATE.verify("\n".join(lines), 1)
 
+    def test_recovery_and_pair_rows_are_required_in_both_modes(self):
+        lines = fixture()
+        for kind in ("pair", "cancel", "fault", "timeout"):
+            for mode in ("wfe", "async"):
+                def selected(line):
+                    row = GATE.fields(line)
+                    return (row.get("kind"), row.get("mode")) == (kind, mode)
+
+                kept = [line for line in lines if not selected(line)]
+                self.assertEqual(len(lines) - len(kept), 2)
+                with self.subTest(kind=kind, mode=mode), self.assertRaises((ValueError, KeyError)):
+                    self.check(kept)
+
     def test_every_request_ack_delivery_wakes_the_await(self):
         lines = fixture()
         self.check(edit(lines, "rx", "async", ack=700, wake=1700))
