@@ -155,7 +155,7 @@ impl Size {
         for section in file.sections() {
             let name = section.name().map_err(|e| e.to_string())?;
             let kind = match name {
-                ".vectors" | ".boot" | ".isram" | ".ARM.exidx" => Kind::Code,
+                ".vectors" | ".boot" | ".isram" | ".rodata" | ".ARM.exidx" => Kind::Code,
                 _ if name.starts_with(".text") => Kind::Code,
                 ".data" | ".shared" => Kind::Data,
                 ".bss" => Kind::Bss,

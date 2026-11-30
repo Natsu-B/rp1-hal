@@ -53,8 +53,8 @@ __rp1_setup_exceptions:
     bl __rp1_initialize
     cpsie i
     bx r0
-    .size __rp1_setup_exceptions, . - __rp1_setup_exceptions
     .ltorg
+    .size __rp1_setup_exceptions, . - __rp1_setup_exceptions
 
     .macro system_exceptions
     .word __rp1_default

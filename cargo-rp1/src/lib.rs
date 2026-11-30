@@ -1,8 +1,9 @@
-use object::{Object, ObjectSection, ObjectSymbol};
+use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 use rp1_build::board::{self, IrqOwner};
 use rp1_proto::note::{self, Note};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Range,
     path::Path,
     process::Command,
 };
@@ -312,6 +313,26 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     if overlay.data()?.get(..4) != Some(&[0xd0, 0x0d, 0xfe, 0xed]) {
         return Err("invalid embedded overlay".into());
     }
+    let exclusive_instructions = check_instructions(path, &file, objdump, image_end as u32)?;
+    Ok(Report {
+        image_bytes: image_end - 0x2000_0000,
+        isram_bytes: isram,
+        dsram_bytes: dsram,
+        exclusive_instructions,
+        link_irq,
+        note_version: note.version(),
+        source,
+        blocks,
+    })
+}
+
+/// Checks every instruction of an image. Returns the number of exclusive ones.
+pub fn check_instructions(
+    path: &Path,
+    file: &object::File<'_>,
+    objdump: &Path,
+    image_end: u32,
+) -> Result<usize> {
     let out = Command::new(objdump)
         .args(["-d", "--no-show-raw-insn"])
         .arg(path)
@@ -319,7 +340,7 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).to_string().into());
     }
-    let text = String::from_utf8(out.stdout)?;
+    let text = function_lines(&String::from_utf8(out.stdout)?, &code_functions(file)?);
     let read_literal = |address: u32| {
         // Only immutable bytes count as constants: a literal in .data/.shared/.bss has an
         // initial value in the ELF but can be changed at run time (review #2).
@@ -339,18 +360,8 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     };
     // The linker reserves nothing between the image end and the fixed scratch floor (the link
     // page): a raw pointer there lands on whatever the next build places there (review 3 #1).
-    check_raw_scratch(&text, read_literal, image_end as u32..rp1_proto::IMAGE_END)?;
-    let exclusive_instructions = check_exclusives(&text, read_literal)?;
-    Ok(Report {
-        image_bytes: image_end - 0x2000_0000,
-        isram_bytes: isram,
-        dsram_bytes: dsram,
-        exclusive_instructions,
-        link_irq,
-        note_version: note.version(),
-        source,
-        blocks,
-    })
+    check_raw_scratch(&text, read_literal, image_end..rp1_proto::IMAGE_END)?;
+    check_exclusives(&text, read_literal)
 }
 
 const VECTOR_SECTION_BYTES: usize = 512 + 80 * 4;
@@ -464,6 +475,80 @@ fn literal_section(section: &object::Section<'_, '_>) -> bool {
         _ => false,
     }
 }
+
+/// The extents of the function symbols, which cover every executable section but its padding.
+/// Anything else there is data, or code that the instruction checks could not attribute.
+fn code_functions(file: &object::File<'_>) -> Result<Vec<Range<u64>>> {
+    use object::{SectionFlags, elf};
+    let mut functions = Vec::new();
+    for section in file.sections() {
+        let SectionFlags::Elf { sh_flags } = section.flags() else {
+            continue;
+        };
+        let code = u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR);
+        if sh_flags & code != code {
+            continue;
+        }
+        let (name, data, start) = (section.name()?, section.data()?, section.address());
+        let mut extents = Vec::new();
+        for symbol in file.symbols() {
+            if symbol.section_index() != Some(section.index()) {
+                continue;
+            }
+            match symbol.kind() {
+                SymbolKind::Text if symbol.size() != 0 => {
+                    let entry = symbol.address() & !1;
+                    extents.push(entry..entry + symbol.size());
+                }
+                SymbolKind::Data => {
+                    let symbol = symbol.name()?;
+                    return Err(format!("data symbol {symbol} is in executable {name}").into());
+                }
+                _ => {}
+            }
+        }
+        extents.sort_by_key(|extent| extent.start);
+        let section_end = start + data.len() as u64;
+        let mut end = start;
+        for next in extents.iter().chain([&(section_end..section_end)]) {
+            let gap = end..next.start.max(end);
+            if !is_padding(&data[(gap.start - start) as usize..(gap.end - start) as usize]) {
+                return Err(format!(
+                    "executable {name} holds {} bytes at 0x{end:08x} outside every function",
+                    gap.end - gap.start
+                )
+                .into());
+            }
+            end = end.max(next.end);
+        }
+        functions.append(&mut extents);
+    }
+    Ok(functions)
+}
+
+/// Alignment fill: lld's trap pattern, or the assembler's zeros and NOPs.
+fn is_padding(gap: &[u8]) -> bool {
+    let fill = |pattern: [u8; 2]| gap.chunks(2).all(|half| half == &pattern[..half.len()]);
+    gap.len() < 16 && (fill([0xd4, 0xd4]) || fill([0, 0]) || fill([0x00, 0xbf]))
+}
+
+/// The disassembly without the lines outside `functions`.
+fn function_lines(text: &str, functions: &[Range<u64>]) -> String {
+    let inside = |line: &str| {
+        let Some((address, _)) = line.trim().split_once(':') else {
+            return true;
+        };
+        match u64::from_str_radix(address, 16) {
+            Ok(address) => functions.iter().any(|extent| extent.contains(&address)),
+            Err(_) => true,
+        }
+    };
+    text.lines()
+        .filter(|line| inside(line))
+        .flat_map(|line| [line, "\n"])
+        .collect()
+}
+
 fn validate_regions(note: &Note<'_>) -> Result<()> {
     let area = note.get(note::SHM_AREA).ok_or("missing SHM_AREA")?.value;
     let ddr = u64::from(word(area, 0)?);
@@ -541,7 +626,7 @@ fn validate_regions(note: &Note<'_>) -> Result<()> {
 pub fn check_raw_scratch(
     text: &str,
     read_word: impl Fn(u32) -> Option<u32>,
-    gap: core::ops::Range<u32>,
+    gap: Range<u32>,
 ) -> Result<()> {
     let mut found = None;
     propagate(text, read_word, true, |address, state| {

@@ -26,7 +26,9 @@ SECTIONS {
   __siisram = LOADADDR(.isram);
   /* #[cold]: kept in shared SRAM; automatic ISRAM placement stops here. */
   .text.cold : ALIGN(4) { __scold = .; *(.text.rp1_cold .text.rp1_cold.*); __ecold = .; } > SRAM :code
-  .text : ALIGN(4) { *(.text .text.*); *(.rodata .rodata.*); . = ALIGN(4); } > SRAM :code
+  .text : ALIGN(4) { *(.text .text.*); . = ALIGN(4); } > SRAM :code
+  /* Not executable: `cargo rp1 check` decodes executable sections and refuses data in them. */
+  .rodata : ALIGN(4) { *(.rodata .rodata.*); . = ALIGN(4); } > SRAM :code
   .ARM.exidx : { *(.ARM.exidx*); } > SRAM :code
   .data : ALIGN(8) {
     __sdata = .; *(.data .data.*); *(.sdata .sdata.*); *(.got .got.*);
