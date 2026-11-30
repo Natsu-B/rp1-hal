@@ -1228,6 +1228,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "servo-skeleton"
+version = "0.1.0"
+dependencies = [
+ "pio-motion",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-proto",
+ "rp1-rt",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

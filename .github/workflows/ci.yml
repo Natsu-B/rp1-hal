@@ -56,14 +56,15 @@ jobs:
       - run: "cargo test --locked -p rp1-hal --lib --features unstable-ring-dma dma::"
 
   # The firmware configurations of lab/README.md's size tables. `cargo rp1 build` fails when
-  # an image exceeds the 49,152 B shared SRAM image or the 8,192 B ISRAM budget.
+  # an image exceeds the 49,152 B shared SRAM image or the 8,192 B ISRAM budget. Rows with a
+  # `budget` also stay within their table in budgets.toml.
   firmware:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { package: dual-core }
+          - { package: dual-core, budget: dual-core }
           # The lab images below build ping-firmware and keep the dual-core row names.
           - { package: dual-core, crate: ping-firmware, name: startup-probes }
           - { package: dual-core, crate: ping-firmware, name: link-wake, features: --features link-wake }
@@ -74,12 +75,14 @@ jobs:
           - { package: dual-core, crate: ping-firmware, name: gpio-link-p3, features: --features gpio-link-test, gpio_priority: '3' }
           - { package: dual-core, crate: ping-firmware, name: gpio-link-p4, features: --features gpio-link-test, gpio_priority: '4' }
           - { package: dual-core, crate: ping-firmware, name: custom-doorbell-link, features: --features custom-link-test }
-          - { package: dual-core, crate: ping-firmware, name: legacy, features: --features legacy }
-          - { package: dual-core, crate: ping-firmware, name: legacy-ping-test, features: '--features legacy,ping-test' }
-          - { package: dual-core, crate: ping-firmware, name: ping-poll, features: --features ping-poll }
+          - { package: dual-core, crate: ping-firmware, name: legacy, features: --features legacy, schema: '2' }
+          - { package: dual-core, crate: ping-firmware, name: legacy-ping-test, features: '--features legacy,ping-test', schema: '2' }
+          - { package: dual-core, crate: ping-firmware, name: ping-poll, features: --features ping-poll, schema: '2' }
           - { package: dual-core, crate: ping-firmware, name: baseline-irq, features: --features baseline-irq }
           - { package: dual-core, crate: ping-firmware, name: baseline-poll, features: --features baseline-poll }
-          - { package: peripherals }
+          - { package: peripherals, budget: peripherals }
+          - { package: servo-skeleton, budget: servo-skeleton }
+          - { package: servo-skeleton, name: outputs, features: --features outputs, budget: servo-skeleton-outputs }
           - { package: edge-observer }
           - { package: gpio-link-scan }
           - { package: pwm-loopback }
@@ -143,8 +146,14 @@ jobs:
           ${{ matrix.profile && format('--profile {0}', matrix.profile) || '--release' }} ${{ matrix.features }}
       - name: cargo rp1 check
         run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.crate || matrix.package }} ${{ matrix.package == 'dual-core' && matrix.name != 'ping-poll' && matrix.name != 'baseline-poll' && '--require-link-irq' || '' }}
+      - name: Check the link NOTE schema
+        if: matrix.package == 'dual-core'
+        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} --require-schema ${{ matrix.schema || '3' }}
+      - name: Check the size budget
+        if: matrix.budget
+        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.package }} --budget budgets.toml ${{ matrix.budget }}
       - name: Require IRQ-default firmware NOTE
-        if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes' || matrix.gpio_priority || matrix.name == 'custom-doorbell-link' || matrix.name == 'baseline-irq')
+        if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes' || matrix.name == 'link-wake' || matrix.gpio_priority || matrix.name == 'custom-doorbell-link' || matrix.name == 'baseline-irq')
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} --require-link-wake
       - name: Check v3 startup fill placement
         if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes' || matrix.name == 'link-wake')

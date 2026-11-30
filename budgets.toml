@@ -1,0 +1,24 @@
+# CI size limits in bytes: the measured size plus 256. `image` is the shared SRAM image.
+# `owns` lists every block in the NOTE, so a build without its features cannot pass.
+# After an accepted growth or a reduction, set the measured size plus 256 again by hand.
+
+[dual-core]
+image = 33152
+isram = 5016
+owns = ["UART0"]
+
+[peripherals]
+image = 36936
+isram = 6112
+owns = ["UART0", "UART1", "SPI0", "I2C1", "PWM0", "ADC"]
+
+# The planned servo product, with the parts that exist. Not an example yet.
+[servo-skeleton]
+image = 19848
+isram = 2432
+owns = ["UART0"]
+
+[servo-skeleton-outputs]
+image = 25680
+isram = 3876
+owns = ["UART0", "PWM0", "PIO"]
