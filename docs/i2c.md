@@ -181,12 +181,15 @@ or `next_event_until` with the managed IRQ and same-core wait timer. To
 switch roles, quiesce the bus, call `free_polling_until` (or free the
 controller), and initialize the returned parts with the new configuration.
 Keep the acquired `clk_sys` rate while the target is enabled.
-The target derives TX and RX SDA hold of at least 300 ns and SDA setup of
-at least 250 ns from that clock, covering Standard-mode timing on a
-mixed-speed bus.
+The target programs TX and RX SDA hold of at least 300 ns and SDA setup of
+at least 250 ns, computed from that clock for Standard-mode timing on a
+mixed-speed bus. These are settings, not times measured at the pins.
 
 HW scope. Target qualification covers 100 and 400 kHz. The 1 MHz loopback
 cohort is NOT RUN because the pull-ups and rise time have yet to qualify.
+The wire-level SDA hold is NOT RUN. The `SDA_HOLD` and `SDA_SETUP` values are
+register readbacks. HW (2026-11-29, two cold boots) ran the IRQ paths with
+I²C2 on proc0 and I²C3 on proc1 only.
 
 ```no_run
 use rp1_hal::{

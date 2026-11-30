@@ -28,28 +28,28 @@ and [managed binding rules](../rp1-build/src/driver_irq.rs).
 | SPI5 controller | IRQ24 on either core. | STATIC. HW · detached loopback, deadline re-arm and wire-idle timing on both cores. |
 | I²C0 controller and target | IRQ7 on either core. | STATIC. HW · controller NACK and re-arm. |
 | I²C1 controller and target | IRQ8 on either core. | STATIC. HW · controller ESP32 exchanges at 100 and 400 kHz. |
-| I²C2 controller and target | IRQ9 on either core. | STATIC. HW · controller open-drain and target loopback. |
-| I²C3 controller and target | IRQ10 on either core. | STATIC. HW · controller open-drain and target loopback. |
+| I²C2 controller and target | IRQ9 on either core. | STATIC. HW · controller open-drain and target loopback (target IRQ on proc0). |
+| I²C3 controller and target | IRQ10 on either core. | STATIC. HW · controller open-drain and target loopback (target IRQ on proc1). |
 | ADC0 | IRQ52, one-shot on either core. | STATIC. HW · internal temperature conversions. |
 | DMA channels 0–7 | Shared IRQ40 on the declaring core, with deadline and WFE. Set `irq = false` for polling-only ownership. | STATIC. HW · both cores, SRAM copy and PIO TX/RX paths. |
 | PIO0 FIFO | IRQ50/51 (PIO_0/PIO_1) on the owning core. PIO TX/RX DMA completion uses IRQ40. | STATIC. HW · pending, FIFO delivery and deadline re-arm on both cores. |
 | ALARM0 / ALARM1 / ALARM2 / ALARM3 | IRQ26 / 27 / 28 / 29 on the owning core. IRQ/WFE with `WaitTimer`. ALARM3 is reserved with `host_irq`. | STATIC. HW · alarm and delay fixtures. |
 | GPIO bank 0 | Raw per-pin source with NVIC IRQ0 on either core. Immediate GPIO reads and writes. | STATIC. HW · external edges and separate doorbell force. |
-| PWM0 / PWM1 | IRQ5 / IRQ41 on the owning core for channel reload. Configuration and duty updates are immediate. | STATIC. HW · internal reloads and PWM0 wire loopback. |
+| PWM0 / PWM1 | IRQ5 / IRQ41 on the owning core for channel reload. Configuration and duty writes return without a wait. When a duty write reaches the waveform is HW 未検証. | STATIC. HW · internal reloads at 1 kHz, one channel at a time, and PWM0 wire loopback. |
 | Linux SHM ring, channel and RPC | NOTE v3 defaults every ring direction to IRQ. RP1 waits with WFE and Linux sleeps on UIO. A shared block is accessed by explicit reads and writes. | STATIC. HW · request-driven startup, IRQ RPC and channel echo. |
 
 See [UART and GPIO routes](interrupts.md), [SPI](spi.md#hardware-proof),
 [I²C](i2c.md), [ADC](adc.md), [DMA](dma.md), [PIO](pio.md) and [PWM](pwm.md)
 for the test conditions and supported roles.
 
-## Dual-core startup
+## Managed startup probes
 
-**STATIC.** The default-v3 and legacy example use managed SPI0 on proc0 and
-ADC0 on proc1. A build with both bindings first planned 10,206 B of ISRAM
+**STATIC.** The default-v3 and legacy `lab/ping-firmware` images use managed SPI0
+on proc0 and ADC0 on proc1. A build with both bindings first planned 10,206 B of ISRAM
 against an 8,192 B budget. SPI FIFO service and wire-idle waiting retain
 ISRAM placement. The shared SPI probes eliminate repeated status decoding,
 and ADC one-shot orchestration and terminal reporting execute from shared
-SRAM. The example's measured default-v3 ELF uses 7,904 B of ISRAM.
+SRAM. The measured default-v3 ELF uses 7,904 B of ISRAM.
 
 ## Explicit polling
 

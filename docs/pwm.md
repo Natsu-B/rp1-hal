@@ -2,8 +2,8 @@
 
 `rp1_hal::pwm` owns PWM0 or PWM1 as a whole, with four trailing-edge channels,
 independent 32-bit counters and compares, and optional owned GPIO outputs. This implementation
-has static gates (2026-11-27) and the PWM0 hardware results below. PWM1 and exact
-update timing remain **HW 未検証**.
+has static gates (2026-11-27) and the hardware results below. PWM1 has reload IRQ results
+and no external waveform. Exact update timing remains **HW 未検証**.
 
 ## PWM0 loopback results (HW, 2026-11-05)
 
@@ -158,10 +158,14 @@ The ISR masks the selected source and signals WFE. Thread mode observes
 the retained latch, and multiple reloads during a wait can coalesce.
 Timeout retires the interrupt enable and leaves the channel running.
 
-**HW · 2026-11-30, diagnostic.** Both owner assignments delivered
-reloads from all four channels of PWM0 and PWM1 at 1 kHz. Deadline
-retirement and re-arm passed during Linux idle and load with the pads
-detached.
+**HW · 2026-11-30, two cold boots per owner assignment.** All four
+channels of PWM0 and PWM1 delivered reloads, idle and under Linux load, with
+the pads detached. Each 1,000 waits took 1,000 handler entries, with no stray
+entry. Each channel ran alone at 1 kHz.
+Consecutive returns were 999–1,000 µs apart when idle and 987–1,013 µs under
+load. Deadline retirement and re-arm passed. Higher rates, several running
+channels and the cycle in which a duty written after a reload takes effect
+are NOT RUN.
 
 Call `wait_reload_polling_until(end)` for explicit polling of the same
 latch. Set `custom_pwm0_handler = true` or `custom_pwm1_handler = true` to
