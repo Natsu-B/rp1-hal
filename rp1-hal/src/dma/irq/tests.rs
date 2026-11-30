@@ -440,6 +440,35 @@ fn an_unproven_stop_stays_pending_until_new_evidence() {
 }
 
 #[test]
+fn status_latched_during_the_acknowledge_still_wakes_the_await() {
+    let _slot = slot();
+    let mut io = held();
+    let n = 5;
+    let mut state = State::Idle;
+    let (src, dst) = (BusAddr(BusAddr::SRAM), BusAddr(BusAddr::SRAM + 0x100));
+    start_block::<0>(&mut io, n, &mut state, src, dst, 32).unwrap();
+    let mut raw = ManuallyDrop::new(RawTransfer::<0>::new(n, &mut state));
+    let mut waiting = Await::new(n);
+    assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Pending);
+    io.stop(n, int::DMA_TFR_DONE);
+    isr(&mut io, n).unwrap();
+    // The readback still shows status, so this acknowledge cannot retire the block.
+    io.refuse_ack = true;
+    io.regs
+        .insert(channel_base(n) + ch::INTSTATUS, int::DMA_TFR_DONE);
+    assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Pending);
+    assert!(raw.in_flight());
+
+    io.refuse_ack = false;
+    io.regs
+        .insert(channel_base(n) + ch::INTSTATUS, int::CH_DISABLED);
+    assert_eq!(io.read(BASE + common::INTSTATUS), 1 << n);
+    assert!(isr(&mut io, n).is_none());
+    assert_eq!(waiting.wakes(), 2);
+    assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Ready(Ok(())));
+}
+
+#[test]
 fn a_dropped_await_is_not_woken_and_a_forgotten_one_is_replaced() {
     let _slot = slot();
     let mut io = held();

@@ -62,6 +62,8 @@ impl Completion {
         io.write_relaxed(c + ch::INTCLEAR, int::ALL);
         rp1_proto::barrier();
         if io.read(c + ch::INTSTATUS) != 0 {
+            // A bit latched during the ACK is new evidence. Let it wake the waiter.
+            io.write(c + ch::INTSIGNAL_ENA, int::TERMINAL);
             return false;
         }
         self.status = 0;
