@@ -755,6 +755,31 @@ fn dropping_a_transfer_stops_its_ack_engine_and_keeps_the_claims() {
 }
 
 #[test]
+fn a_drop_lets_a_running_ack_finish_before_it_gives_up() {
+    for (delay, retired) in [(1, true), (6, true), (100_000, false)] {
+        let mut io = fake();
+        io.ack_delay = delay;
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut held = false;
+        let transfer = ch
+            .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 0), None)
+            .unwrap();
+        let mut transfer = ManuallyDrop::new(transfer);
+        // The payload is done, and nobody has waited for it yet.
+        io.stop(0, int::DMA_TFR_DONE);
+        let (writes, start) = (io.writes.len(), io.now);
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+        assert_eq!(!held && !lease.is_quarantined(), retired, "delay {delay}");
+        let disabled = io.writes[writes..].contains(&(BASE + common::CHEN, 0x100));
+        assert_eq!(disabled, !retired);
+        assert!(io.now - start < 100);
+    }
+}
+
+#[test]
 fn rx_polling_timeout_keeps_the_request_open_until_cancelled() {
     let mut io = fake();
     io.disable_status = DisableStatus::Late;

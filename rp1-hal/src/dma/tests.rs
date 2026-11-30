@@ -40,6 +40,9 @@ pub(super) struct Fake {
     pub(super) dropped_writes: u32,
     /// Status that the device latches just before the next status clear takes effect.
     pub(super) status_before_clear: u32,
+    /// Reads of CHEN before an accepted request ACK completes.
+    pub(super) ack_delay: u32,
+    ack_countdown: Option<(u8, u32)>,
     /// The device loses signal-enable writes.
     pub(super) ignore_signal: bool,
 }
@@ -61,6 +64,15 @@ impl Fake {
 impl Registers for Fake {
     fn read(&mut self, a: usize) -> u32 {
         self.reads += 1;
+        if a == BASE + common::CHEN
+            && let Some((n, reads)) = self.ack_countdown.take()
+        {
+            if reads == 0 {
+                self.stop(n, int::DMA_TFR_DONE);
+            } else if self.regs[&a] & (1 << n) != 0 {
+                self.ack_countdown = Some((n, reads - 1));
+            }
+        }
         match a {
             _ if a == BASE + common::RESET => 0,
             _ if a == BASE + common::INTSTATUS => (0..8).fold(0, |pending, n| {
@@ -156,7 +168,11 @@ impl Registers for Fake {
                         *self.regs.entry(a).or_default() |= en;
                         if !self.stuck || (self.accept_pio_request && self.pending_pio_request) {
                             self.pending_pio_request = false;
-                            self.stop(n, int::DMA_TFR_DONE | int::BLOCK_TFR_DONE);
+                            if self.ack_delay > 0 {
+                                self.ack_countdown = Some((n, self.ack_delay));
+                            } else {
+                                self.stop(n, int::DMA_TFR_DONE | int::BLOCK_TFR_DONE);
+                            }
                         }
                     }
                 }

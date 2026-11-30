@@ -18,6 +18,8 @@ use crate::{
 };
 use core::{marker::PhantomData, mem::ManuallyDrop};
 
+/// Drop's bound on a request ACK, which copies one SRAM word.
+const DROP_ACK_US: u32 = 20;
 const DREQ_ENABLE: u32 = 1 << 31;
 const PULL_NOBLOCK: u32 = 0x8080;
 const MOV_OSR_NULL: u32 = 0xa0e3;
@@ -716,6 +718,22 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         Err(failure)
     }
 
+    /// The last chance to return the claims: let a running ACK finish before stopping it.
+    fn finish_ack(&mut self, io: &mut impl Registers) -> Result<(), Error> {
+        if self.retirement != Retirement::Ack {
+            return Err(Error::Recovering);
+        }
+        let end = Deadline::after_ticks(read_instant(io), DROP_ACK_US)?;
+        let result = wait_block(io, end, |io| match self.settle_ack(io, false) {
+            Err(Error::Recovering) => None,
+            result => Some(result),
+        });
+        match result {
+            Err(Error::Timeout) => self.stop_ack(io),
+            result => result,
+        }
+    }
+
     /// Stop an ACK whose request has not arrived. The claims stay held.
     fn stop_ack(&mut self, io: &mut impl Registers) -> Result<(), Error> {
         if self.retirement == Retirement::Ack {
@@ -954,7 +972,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         if *self.fifo_held
             && (self.retirement == Retirement::Retired
                 || self.cancel(io, Error::Cancelled).is_ok()
-                || self.stop_ack(io).is_ok())
+                || self.finish_ack(io).is_ok())
         {
             let _ = self.return_endpoints(io);
         }
