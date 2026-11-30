@@ -14,9 +14,11 @@ STATIC
   outcome, including the PIO request ACK. A fault or cancellation with an
   unproven stop stays pending until the channel reports again. `Recovering` means
   that no interrupt can report it any more.
-- **STATIC.** `dma::Error::Quarantined` reports a faulted PIO request ACK. Its engine
-  stopped, and its claims stay held for the firmware epoch. `cancel_until` and Drop
-  stop an ACK whose request has not arrived and keep the claims.
+- **STATIC.** `dma::Error::Quarantined(CH_INTSTATUS)` replaces `Aborted` and also
+  reports a faulted PIO request ACK. The claims stay held for the firmware epoch.
+  Every refused start is `Busy`. Drop gives a running ACK 20 µs. `cancel_until` and
+  Drop stop an ACK whose request has not arrived and keep the claims.
+  [What to do for each outcome](dma.md#ownership)
 - **STATIC.** `wait_polling` no longer cancels on timeout. Like `wait`, it keeps the
   transfer and its claims. Call `cancel_until` to stop it. Both return `Recovering`
   at a deadline that finds a fault or cancellation without its stop proof.
