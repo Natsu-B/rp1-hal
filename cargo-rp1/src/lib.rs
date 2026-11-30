@@ -15,7 +15,12 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub struct Report {
     pub image_bytes: u64,
     pub isram_bytes: u64,
+    /// `.data` and `.bss`; each core has its own copy.
     pub dsram_bytes: u64,
+    /// Declared stack of each core, with the platform margin.
+    pub stack_bytes: [u64; 2],
+    /// Link page bytes of the declared regions.
+    pub link_page_bytes: u64,
     pub exclusive_instructions: usize,
     pub link_irq: bool,
     pub note_version: u16,
@@ -23,6 +28,13 @@ pub struct Report {
     pub source: [u8; 20],
     /// IDs of the blocks the note claims.
     pub blocks: BTreeSet<u16>,
+}
+
+impl Report {
+    /// DSRAM one core needs: its statics and the larger declared stack.
+    pub fn dsram_and_stack(&self) -> u64 {
+        self.dsram_bytes + self.stack_bytes.into_iter().max().unwrap_or(0)
+    }
 }
 
 /// The conditions `cargo rp1 check` puts on the note.
@@ -289,7 +301,11 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         return Err("__ebss outside DSRAM".into());
     }
     dsram = dsram.max(ebss - 0x1000_2000);
-    for name in ["__stack_size0", "__stack_size1"] {
+    let mut stack_bytes = [0; 2];
+    for (stack_bytes, name) in stack_bytes
+        .iter_mut()
+        .zip(["__stack_size0", "__stack_size1"])
+    {
         let stack = file
             .symbols()
             .find(|s| s.name() == Ok(name))
@@ -298,6 +314,7 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         if stack == 0 || stack % 8 != 0 || dsram + stack > 8192 {
             return Err("DSRAM + stack budget exceeded".into());
         }
+        *stack_bytes = stack;
     }
     check_irq_tables(&file, &note)?;
     validate_regions(&note)?;
@@ -318,6 +335,8 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         image_bytes: image_end - 0x2000_0000,
         isram_bytes: isram,
         dsram_bytes: dsram,
+        stack_bytes,
+        link_page_bytes: link_page_bytes(&note)?,
         exclusive_instructions,
         link_irq,
         note_version: note.version(),
@@ -583,6 +602,25 @@ fn function_lines(text: &str, functions: &[Range<u64>]) -> String {
         .filter(|line| inside(line))
         .flat_map(|line| [line, "\n"])
         .collect()
+}
+
+/// Link page bytes from the first address a region may take to the end of the last one.
+fn link_page_bytes(note: &Note<'_>) -> Result<u64> {
+    let start = match note.version() {
+        note::LINK_WAKE_VERSION => rp1_proto::wake::mailbox::END,
+        _ => rp1_proto::status::END,
+    } as u64;
+    let mut end = start;
+    for record in note.records().filter_map(std::result::Result::ok) {
+        if record.kind == note::SHM_REGION {
+            let offset = u64::from(short(record.value, 16)?);
+            let len = u64::from(short(record.value, 18)?);
+            if len != 0 {
+                end = end.max(offset + len);
+            }
+        }
+    }
+    Ok(end - start)
 }
 
 fn validate_regions(note: &Note<'_>) -> Result<()> {
@@ -1047,6 +1085,8 @@ mod tests {
             image_bytes: 0,
             isram_bytes: 0,
             dsram_bytes: 0,
+            stack_bytes: [0; 2],
+            link_page_bytes: 0,
             exclusive_instructions: 0,
             link_irq: true,
             note_version: 3,
@@ -1061,6 +1101,33 @@ mod tests {
         assert!(require(3, "ab").check(&report).is_ok());
         assert!(require(2, "ab").check(&report).is_err());
         assert!(require(3, "ac").check(&report).is_err());
+    }
+    #[test]
+    fn link_page_bytes_reach_the_last_region() {
+        let bytes = |shm: &str| {
+            let mut declaration: rp1_build::metadata::Declaration = toml::from_str(&format!(
+                "startup_doorbell = 26\n[proc0]\nwait_timer = 'ALARM0'\n[proc1]\nhost_irq = true\n{shm}"
+            ))
+            .unwrap();
+            let word = rp1_build::metadata::TypeInfo::of::<u32>();
+            declaration.types.insert("u32".into(), word);
+            let artifacts =
+                rp1_build::generate("test", "0.1.0", &declaration, [0; 32], [0; 20]).unwrap();
+            link_page_bytes(&Note::parse(&artifacts.note).unwrap()).unwrap()
+        };
+        let down = |name: &str, depth: u32| {
+            format!(
+                "[[shm]]\nname = '{name}'\nkind = 'ring'\ncore = 'proc1'\nmessage = 'u32'\n\
+                 direction = 'linux-to-rp1'\nnotify = 'poll'\ndepth = {depth}\n"
+            )
+        };
+        // Control words and 16-byte slots.
+        assert_eq!(bytes(""), 0);
+        assert_eq!(bytes(&down("a", 16)), 128 + 16 * 16);
+        assert_eq!(bytes(&(down("a", 16) + &down("b", 4))), 384 + 128 + 4 * 16);
+        // The second one does not fit below the SCMI shmem and goes behind it.
+        let behind_scmi = bytes(&(down("a", 256) + &down("b", 256)));
+        assert_eq!(behind_scmi, 0x18c0 - 0x100 + 128 + 256 * 16);
     }
     #[test]
     fn padding_is_one_short_fill_pattern() {

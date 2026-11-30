@@ -36,8 +36,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "STATIC: image {}/49152 B, ISRAM {}/8192 B, DSRAM {} B + declared stack; {} exclusive instructions checked",
-        report.image_bytes, report.isram_bytes, report.dsram_bytes, report.exclusive_instructions
+        "STATIC: image {}/49152 B, ISRAM {}/8192 B, DSRAM {}/8192 B ({} + declared stacks {:?}), link page {} B; {} exclusive instructions checked",
+        report.image_bytes,
+        report.isram_bytes,
+        report.dsram_and_stack(),
+        report.dsram_bytes,
+        report.stack_bytes,
+        report.link_page_bytes,
+        report.exclusive_instructions
     );
     if let Some((file, name)) = &check.budget {
         println!(
@@ -200,12 +206,12 @@ fn build(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> 
     cargo_rp1::isram::verify(&second, &plan)?;
     let report = cargo_rp1::check(&second, Path::new(&objdump))?;
     println!(
-        "STATIC: {} built with automatic ISRAM placement (plan {}): image {}/49152 B, ISRAM {}/8192 B, DSRAM {} B + declared stack",
+        "STATIC: {} built with automatic ISRAM placement (plan {}): image {}/49152 B, ISRAM {}/8192 B, DSRAM {}/8192 B with the declared stack",
         second.display(),
         fragment.display(),
         report.image_bytes,
         report.isram_bytes,
-        report.dsram_bytes
+        report.dsram_and_stack()
     );
     Ok(())
 }

@@ -4,10 +4,41 @@ use rp1_build::metadata::peripheral_id;
 use rp1_proto::note::ownership_kind;
 use std::{collections::BTreeSet, path::Path};
 
+/// What every budgeted image must keep free: its limits may not be raised beyond this.
+struct Room {
+    key: &'static str,
+    size: u64,
+    floor: u64,
+}
+const ROOM: [Room; 4] = [
+    Room {
+        key: "image",
+        size: 49_152,
+        floor: 8_192,
+    },
+    Room {
+        key: "isram",
+        size: 8_192,
+        floor: 1_024,
+    },
+    // Statics and the larger declared stack of one core.
+    Room {
+        key: "dsram",
+        size: 8_192,
+        floor: 1_024,
+    },
+    // Declared regions. Wire 4 places them at 0x200, below the SCMI shmem at 0x17c0.
+    Room {
+        key: "link_page",
+        size: rp1_build::metadata::SCMI_OFFSET as u64 - 0x200,
+        floor: 0,
+    },
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Budget {
-    pub image: u64,
-    pub isram: u64,
+    /// The limits of [`ROOM`], in its order.
+    pub limits: [u64; ROOM.len()],
     /// The blocks the image owns, by ID. A smaller image without its drivers is not this image.
     pub blocks: BTreeSet<u16>,
 }
@@ -24,14 +55,20 @@ impl Budget {
             .get(name)
             .and_then(toml::Value::as_table)
             .ok_or_else(|| format!("no size budget for {name}"))?;
-        let limit = |key: &str| -> Result<u64> {
+        let limit = |room: &Room| -> Result<u64> {
+            let key = room.key;
             let value = table.get(key).and_then(toml::Value::as_integer);
             let value = value.ok_or_else(|| format!("{name}: {key} must be an integer"))?;
-            Ok(u64::try_from(value)?)
+            let value = u64::try_from(value)?;
+            let max = room.size - room.floor;
+            if value > max {
+                return Err(format!("{name}: {key} {value} B exceeds {max} B, the size less the room every image keeps").into());
+            }
+            Ok(value)
         };
         if let Some(key) = table
             .keys()
-            .find(|k| !matches!(&***k, "image" | "isram" | "owns"))
+            .find(|k| *k != "owns" && !ROOM.iter().any(|room| room.key == *k))
         {
             return Err(format!("{name}: unknown size budget {key}").into());
         }
@@ -44,9 +81,12 @@ impl Budget {
                 _ => Err(format!("{name}: {block} is not a block").into()),
             }
         };
+        let mut limits = [0; ROOM.len()];
+        for (value, room) in limits.iter_mut().zip(&ROOM) {
+            *value = limit(room)?;
+        }
         Ok(Self {
-            image: limit("image")?,
-            isram: limit("isram")?,
+            limits,
             blocks: owns.iter().map(block).collect::<Result<_>>()?,
         })
     }
@@ -61,10 +101,14 @@ impl Budget {
                 report.blocks, self.blocks
             ));
         }
-        for (what, used, limit) in [
-            ("image", report.image_bytes, self.image),
-            ("ISRAM", report.isram_bytes, self.isram),
-        ] {
+        let used = [
+            report.image_bytes,
+            report.isram_bytes,
+            report.dsram_and_stack(),
+            report.link_page_bytes,
+        ];
+        for ((room, used), limit) in ROOM.iter().zip(used).zip(self.limits) {
+            let what = room.key;
             match limit.checked_sub(used) {
                 Some(room) => line += &format!(" {what} {used}/{limit} B ({room} left)"),
                 None => over.push(format!("{what} {used} B exceeds its {limit} B size budget")),
@@ -82,11 +126,14 @@ impl Budget {
 mod tests {
     use super::*;
 
-    fn report(image_bytes: u64, isram_bytes: u64) -> Report {
+    /// Image, ISRAM, DSRAM statics and link page; the stacks take 2,816 and 2,048 bytes.
+    fn report(used: [u64; 4]) -> Report {
         Report {
-            image_bytes,
-            isram_bytes,
-            dsram_bytes: 0,
+            image_bytes: used[0],
+            isram_bytes: used[1],
+            dsram_bytes: used[2],
+            stack_bytes: [2816, 2048],
+            link_page_bytes: used[3],
             exclusive_instructions: 0,
             link_irq: false,
             note_version: 3,
@@ -94,34 +141,87 @@ mod tests {
             blocks: [0, 48, 66].into(),
         }
     }
+    const LIMITS: &str = "image=1256\nisram=356\ndsram=3072\nlink_page=512\n";
+    const OWNS: &str = "owns=['UART0', 'PWM0', 'PIO']";
+
+    fn parse(table: &str) -> Result<Budget> {
+        Budget::parse(&format!("[fw]\n{table}"), "fw")
+    }
 
     #[test]
-    fn limits_are_inclusive_and_both_checked() {
-        let budget = Budget {
-            image: 1256,
-            isram: 356,
-            blocks: [0, 48, 66].into(),
-        };
-        assert!(budget.check(&report(1256, 356)).is_ok());
-        for (image, isram, what) in [(1257, 356, "image"), (1256, 357, "ISRAM")] {
-            let error = budget.check(&report(image, isram)).unwrap_err().to_string();
-            assert!(error.starts_with(what) && !error.contains(';'), "{error}");
+    fn limits_are_inclusive_and_all_checked() {
+        let budget = parse(&format!("{LIMITS}{OWNS}")).unwrap();
+        // The larger stack counts, not the sum.
+        let fits = [1256, 356, 3072 - 2816, 512];
+        let line = budget.check(&report(fits)).unwrap();
+        assert!(line.contains("dsram 3072/3072 B (0 left)"), "{line}");
+        for (n, room) in ROOM.iter().enumerate() {
+            let mut used = fits;
+            used[n] += 1;
+            let error = budget.check(&report(used)).unwrap_err().to_string();
+            assert!(
+                error.starts_with(room.key) && !error.contains(';'),
+                "{error}"
+            );
         }
-        let both = budget.check(&report(1300, 400)).unwrap_err().to_string();
-        assert!(both.contains("image 1300 B") && both.contains("ISRAM 400 B"));
+        let all = budget.check(&report(fits.map(|used| used + 300)));
+        let all = all.unwrap_err().to_string();
+        assert!(
+            ROOM.iter()
+                .all(|room| all.contains(&format!("{} ", room.key))),
+            "{all}"
+        );
+        assert!(all.contains("image 1556 B exceeds its 1256 B size budget"));
+    }
+
+    #[test]
+    fn a_limit_leaves_the_room_every_image_keeps() {
+        // Written out: raising one of these is a decision, not a budget update.
+        let max = [40_960, 7_168, 7_168, 5_568];
+        let table = |limits: [u64; 4]| -> String {
+            let lines = ROOM.iter().zip(limits);
+            lines
+                .map(|(room, n)| format!("{}={n}\n", room.key))
+                .collect()
+        };
+        let budget = parse(&(table(max) + OWNS)).unwrap();
+        assert!(
+            budget
+                .check(&report([40_960, 7_168, 7_168 - 2816, 5_568]))
+                .is_ok()
+        );
+        for (n, room) in ROOM.iter().enumerate() {
+            let mut limits = max;
+            limits[n] += 1;
+            let error = parse(&(table(limits) + OWNS)).unwrap_err().to_string();
+            assert!(error.starts_with(&format!("fw: {} ", room.key)), "{error}");
+        }
+    }
+
+    /// The repository's own budgets keep the room.
+    #[test]
+    fn the_committed_budgets_are_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../budgets.toml");
+        let text = std::fs::read_to_string(path).unwrap();
+        let file: toml::Table = text.parse().unwrap();
+        assert!(!file.is_empty());
+        for name in file.keys() {
+            Budget::parse(&text, name).unwrap();
+        }
     }
 
     #[test]
     fn the_image_must_own_exactly_the_listed_blocks() {
-        let parse = |owns| Budget::parse(&format!("[fw]\nimage=9\nisram=9\nowns={owns}"), "fw");
+        let parse = |owns| parse(&format!("{LIMITS}owns={owns}"));
+        let small = report([1, 1, 1, 1]);
         assert!(
             parse("['UART0', 'PWM0', 'PIO']")
                 .unwrap()
-                .check(&report(1, 1))
+                .check(&small)
                 .is_ok()
         );
         for other in ["['UART0']", "['UART0', 'PWM0', 'PIO', 'ADC']"] {
-            let error = parse(other).unwrap().check(&report(1, 1)).unwrap_err();
+            let error = parse(other).unwrap().check(&small).unwrap_err();
             assert!(error.to_string().starts_with("NOTE owns"), "{error}");
         }
         for bad in ["['TIMER.ALARM0']", "['pwm0']", "[1]", "'PWM0'"] {
@@ -131,25 +231,26 @@ mod tests {
 
     #[test]
     fn a_budget_names_every_limit() {
-        let parse = |text| Budget::parse(text, "fw");
         assert_eq!(
-            parse("[fw]\nimage = 10\nisram = 2\nowns = ['UART0']").unwrap(),
+            parse(&format!("{LIMITS}owns=['UART0']")).unwrap(),
             Budget {
-                image: 10,
-                isram: 2,
+                limits: [1256, 356, 3072, 512],
                 blocks: [0].into(),
             }
         );
+        let whole = format!("{LIMITS}{OWNS}");
+        assert!(Budget::parse("", "fw").is_err());
+        assert!(Budget::parse(&format!("[other]\n{whole}"), "fw").is_err());
+        for line in whole.lines() {
+            let missing = whole.replace(line, "");
+            assert!(parse(&missing).is_err(), "{missing:?}");
+        }
         for bad in [
-            "",
-            "[other]\nimage = 10\nisram = 2\nowns = []",
-            "[fw]\nimage = 10\nowns = []",
-            "[fw]\nimage = 10\nisram = 2",
-            "[fw]\nimage = -1\nisram = 2\nowns = []",
-            "[fw]\nimage = '10'\nisram = 2\nowns = []",
-            "[fw]\nimage = 10\nisram = 2\nowns = []\nisrma = 3",
+            whole.replace("image=1256", "image=-1"),
+            whole.replace("image=1256", "image='10'"),
+            format!("{whole}\nisrma=3"),
         ] {
-            assert!(parse(bad).is_err(), "{bad:?}");
+            assert!(parse(&bad).is_err(), "{bad:?}");
         }
     }
 }
