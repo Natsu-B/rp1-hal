@@ -94,6 +94,7 @@ PCIe を 2〜200 µs 空けても書き・読みの時間は変わらない（AS
 - 止める所（共有 SRAM に残す）: `.text.cold`、名前が panic / fmt / `_fail` / `failed` のもの、リセット経路が ISRAM のコピー前に使う関数（`__rp1_reset*`、`__rp1_initialize` から各コアの main までの到達集合、例: `memcpy`）、別の記号と同じアドレスのもの（LLVM が同一の関数をまとめたもの。例: `loop { wfe }` だけの main と `__rp1_default`。入力セクションの名前はどちらか一方で、ELF からは分からない）。
 - 間接呼び出し（関数ポインタ、`dyn`）は見えない。共有 SRAM に残るだけで正しさには影響しない（両コアの ISRAM は同じ内容）。
 - link.x は `.isram` を `.text` より前に書く（入力セクションは最初に一致した規則へ行く）。`.text` は別の PT_LOAD（`code`）にして、`.isram` のロード位置と重ねない。
+- `.rodata` は実行不可の出力 section に置く（同じ `code` segment）。`cargo rp1` は関数 symbol の範囲だけを命令として読み、実行可能 section に padding 以外の data があれば拒否する。隙間の詰め物（`0xd4d4`）も分岐として数えない。
 - STATIC: rp1-proto の feature `isram` を切ったビルドで、ring の 4 関数（1070 B）が自動で ISRAM に入り、合計は手で付けた場合とほぼ同じ（2344 B / 2336 B）。
 
 **未実装（v0.2 の残り）**: コアごとの ISRAM overlay（片方のコアだけから到達する関数）、64 bit 除算・fmt への到達の警告、`memcpy` 等をリセット経路と別に ISRAM に複製すること、ベクタ表（VTOR）の ISRAM 化。

@@ -275,7 +275,12 @@ pub fn plan(path: &Path, objdump: &Path) -> Result<Plan> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).to_string().into());
     }
-    let graph = call_graph(&String::from_utf8(out.stdout)?);
+    // Padding after a function is not one of its calls.
+    let text = crate::function_lines(
+        &String::from_utf8(out.stdout)?,
+        &crate::code_functions(&file)?,
+    );
+    let graph = call_graph(&text);
     Ok(plan_from(&functions, &graph, &handlers, isram.size()))
 }
 

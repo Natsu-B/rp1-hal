@@ -45,7 +45,7 @@ __RP1_IRQS1: .space 256
     .thumb_func
 __rp1_reset0:
 __rp1_reset1:
-    b leaf
+    b __rp1_reset1
     .size __rp1_reset0, . - __rp1_reset0
 ";
 
@@ -188,4 +188,45 @@ table:
         "    ldr ip, 1f\n    bx ip\n    .balign 4\n1:  .word 0x08c4e841\n",
     );
     assert_eq!(check(&link(dir.path(), &literal, [0; 4])).unwrap(), 0);
+}
+
+#[test]
+fn alignment_fill_is_not_a_call() {
+    // lld fills with 0xd4d4, which reads as `bmi` to 84 bytes before it.
+    let asm = format!(
+        "
+    .section .isram.text.root,\"ax\",%progbits
+    .type root,%function
+    .thumb_func
+root:
+    b leaf
+    .size root, . - root
+    .section .text.far,\"ax\",%progbits
+    .type far,%function
+    .thumb_func
+far:
+    .rept 61
+    nop
+    .endr
+    bx lr
+    .size far, . - far
+{LEAF}
+    .section .text.tail,\"ax\",%progbits
+    .balign 4
+    .type tail,%function
+    .thumb_func
+tail:
+    bx lr
+    .size tail, . - tail
+"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let elf = link(dir.path(), &asm, [0; 4]);
+    let plan = cargo_rp1::isram::plan(&elf, "arm-none-eabi-objdump".as_ref()).unwrap();
+    let planned: Vec<_> = plan
+        .functions
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(planned, ["leaf"]);
 }
