@@ -3,7 +3,7 @@
 # After an accepted growth or a reduction, set the measured size plus 256 again by hand.
 
 [dual-core]
-image = 33152
+image = 33144
 isram = 5016
 owns = ["UART0"]
 
@@ -19,6 +19,6 @@ isram = 2432
 owns = ["UART0"]
 
 [servo-skeleton-outputs]
-image = 25680
-isram = 3876
+image = 25672
+isram = 3012
 owns = ["UART0", "PWM0", "PIO"]
