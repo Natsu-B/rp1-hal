@@ -40,7 +40,8 @@ macro_rules! log {
 #[cfg(feature = "register-diagnostic")]
 mod register_diagnostic;
 
-fn write_log(args: core::fmt::Arguments<'_>) -> core::fmt::Result {
+/// A write that the UART does not take is dropped. The gate rejects the damaged output.
+fn write_log(args: core::fmt::Arguments<'_>) {
     use core::fmt::Write;
 
     struct Uart;
@@ -58,7 +59,7 @@ fn write_log(args: core::fmt::Arguments<'_>) -> core::fmt::Result {
         }
     }
 
-    Uart.write_fmt(args)
+    let _ = Uart.write_fmt(args);
 }
 
 rp1_rt::bind!();
@@ -180,8 +181,7 @@ macro_rules! campaign {
                 "transfer"
             },
             $clocks.sys().raw()
-        )
-        .unwrap();
+        );
         for run in 1..=2 {
             loop {
                 let mut triggered = false;
@@ -261,8 +261,7 @@ macro_rules! campaign {
                     "D_IRQ_HAL_DIAGNOSTIC core={OWNER} pass={} error={}\n",
                     u8::from(result.is_ok()),
                     result.err().unwrap_or("none")
-                )
-                .unwrap();
+                );
                 park();
             }
             rig.run = run;
@@ -295,7 +294,7 @@ macro_rules! campaign {
                 ("owner_free", $stack.free_bytes() as u32),
                 ("peer_free", observe::peer_stack_free()),
             ];
-            log_fields("STACK", run, &free).unwrap();
+            log_fields("STACK", run, &free);
             log!(
                 "D_IRQ_END core={} run={run} rows={} start={start} end={} pass={} error={}\n",
                 OWNER,
@@ -303,8 +302,7 @@ macro_rules! campaign {
                 tick(),
                 u8::from(result.is_ok()),
                 result.as_ref().err().copied().unwrap_or("none")
-            )
-            .unwrap();
+            );
             tokens = result.unwrap_or_else(|_| park());
         }
         park()
@@ -339,12 +337,12 @@ enum Mode {
 }
 
 #[inline(never)]
-fn log_fields(line: &str, run: u32, fields: &[(&str, u32)]) -> Checked<()> {
-    log!("D_IRQ_{line} core={OWNER} run={run}").map_err(|_| "UART")?;
+fn log_fields(line: &str, run: u32, fields: &[(&str, u32)]) {
+    log!("D_IRQ_{line} core={OWNER} run={run}");
     for (name, value) in fields {
-        log!(" {name}={value}").map_err(|_| "UART")?;
+        log!(" {name}={value}");
     }
-    log!("\n").map_err(|_| "UART")
+    log!("\n")
 }
 
 /// What one wait reports besides its result.
@@ -629,8 +627,7 @@ fn check_late_result(
     let i = usize::from(channel);
     let [lo, hi, arrival] = [capture.before[i], capture.after[i], capture.arrival[i]];
     if hi == 0 || hi.wrapping_sub(lo) >= 50 || arrival.wrapping_sub(lo) >= 50 {
-        log!("D_IRQ_LATE_BAD_BRACKET core={OWNER} ch={channel} lo={lo} hi={hi} isr={arrival}\n")
-            .unwrap();
+        log!("D_IRQ_LATE_BAD_BRACKET core={OWNER} ch={channel} lo={lo} hi={hi} isr={arrival}\n");
         return Err("late terminal bracket");
     }
     check(
@@ -652,7 +649,9 @@ fn log_late(target: &str, mode: Mode, ch: u8, words: usize, capture: &observe::C
     };
     let i = usize::from(ch);
     let [lo, hi, arrival] = [capture.before[i], capture.after[i], capture.arrival[i]];
-    log!("D_IRQ_LATE core={OWNER} target={target} mode={mode} ch={ch} words={words} lo={lo} hi={hi} isr={arrival}\n").unwrap();
+    log!(
+        "D_IRQ_LATE core={OWNER} target={target} mode={mode} ch={ch} words={words} lo={lo} hi={hi} isr={arrival}\n"
+    );
 }
 
 fn check(ok: bool, stage: &'static str) -> Checked<()> {
@@ -922,11 +921,11 @@ impl Rig<'_> {
             .fold(2_166_136_261u32, |hash, value| {
                 (hash ^ value).wrapping_mul(16_777_619)
             });
-        log!("D_IRQ_ROW {label} {mode}").unwrap();
+        log!("D_IRQ_ROW {label} {mode}");
         for field in fields {
-            log!(" {field}").unwrap();
+            log!(" {field}");
         }
-        log!(" {hash}\n").unwrap();
+        log!(" {hash}\n");
         Ok(())
     }
 
@@ -952,7 +951,7 @@ impl Rig<'_> {
             "late copy retire",
         )?;
         check(same(&dst, 0x4c), "late copy data")?;
-        log!("D_IRQ_LATCHED core={OWNER} entries={entries} wait_us={waited}\n").unwrap();
+        log!("D_IRQ_LATCHED core={OWNER} entries={entries} wait_us={waited}\n");
 
         let observation = observe::begin(0x81, 0, 0)?;
         let fault_dst = dma(BusAddr::from_proc((&raw mut FAULT_DESTINATION) as usize))?;
@@ -991,8 +990,7 @@ impl Rig<'_> {
             "D_IRQ_FAULT_PAIR core={OWNER} active_at_entry={} active_before_retire={} fault=1 other=1\n",
             u8::from(fault_entry != 0),
             u8::from(fault_live != 0)
-        )
-        .unwrap();
+        );
         Ok(())
     }
 
@@ -1100,8 +1098,13 @@ impl Rig<'_> {
             drop(transfer);
         }
         let capture = observation.collect()?;
-        log!("D_IRQ_TX_CANCEL core={OWNER} retired={} held={} status={terminal:08x} notify={} ack={}\n",
-            u8::from(cancelled.is_ok()), u8::from(tx.is_quarantined()), capture.notices[0], capture.acks[0]).unwrap();
+        log!(
+            "D_IRQ_TX_CANCEL core={OWNER} retired={} held={} status={terminal:08x} notify={} ack={}\n",
+            u8::from(cancelled.is_ok()),
+            u8::from(tx.is_quarantined()),
+            capture.notices[0],
+            capture.acks[0]
+        );
         check(
             cancelled.is_ok()
                 && terminal & int::CH_DISABLED != 0
@@ -1269,9 +1272,11 @@ impl Rig<'_> {
                     .find(|(_, bytes)| *bytes != [1, 0, 0, 0])
             {
                 #[cfg(feature = "diagnostic")]
-                log!("D_IRQ_BAD_RX core={OWNER} ch={channel} sm={sm} word={word} got={:08x} pc={:02x}\n",
+                log!(
+                    "D_IRQ_BAD_RX core={OWNER} ch={channel} sm={sm} word={word} got={:08x} pc={:02x}\n",
                     u32::from_le_bytes(bytes.try_into().unwrap()),
-                    read(CTRL + 0xd8 + 0x20 * usize::from(sm))).unwrap();
+                    read(CTRL + 0xd8 + 0x20 * usize::from(sm))
+                );
                 let _ = (word, bytes);
                 return Err("RX data");
             }
@@ -1393,7 +1398,7 @@ impl Rig<'_> {
                             && idle.other == 0
                             && observe::wakes(0) == 0
                             && terminal_signal(0) == TERMINAL,
-                        "timeout or stale notification",
+                        "timeout",
                     )?;
                     let watch = observe::begin(1, 1, 10)?;
                     let waited = Trial::new(&self.irq, &mut self.wait, mode, Stimulus::Pio).pio(
@@ -1451,7 +1456,8 @@ impl Rig<'_> {
             })?;
         }
         let fields = [("n", executed), ("acks", acks), ("max", max)];
-        log_fields("TIME", self.run, &fields)
+        log_fields("TIME", self.run, &fields);
+        Ok(())
     }
 
     #[inline(never)]
@@ -1492,7 +1498,7 @@ impl Rig<'_> {
                     "cancel proof",
                 )?;
                 body.record(watch.collect()?, 1, mode, Kind::Cancel, waited);
-                check(retired(0) && same(&dst, CANARY), "cancel late write")?;
+                check(retired(0) && same(&dst, CANARY), "late write")?;
 
                 let watch = observe::begin(1, 1, 10)?;
                 let t = dma(channel.try_start_from_pio(rx, &mut dst))?;
@@ -1503,10 +1509,7 @@ impl Rig<'_> {
                     Ok(()),
                 )?;
                 reuse.record(watch.collect()?, 1, mode, Kind::Pio, waited);
-                check(
-                    retired(0) && dst.as_slice() == [1, 0, 0, 0],
-                    "cancel reuse result",
-                )
+                check(retired(0) && dst.as_slice() == [1, 0, 0, 0], "reuse result")
             })?;
         }
         drop(dst);
@@ -1532,10 +1535,7 @@ impl Rig<'_> {
                 reset_sm(0);
                 let watch = observe::begin(1, 0, 0)?;
                 let mut t = dma(channel.try_start_to_pio(&mut src, tx))?;
-                check(
-                    until(200, || t.tx_fifo_level() == Some(8)),
-                    "cancel TX fill",
-                )?;
+                check(until(200, || t.tx_fifo_level() == Some(8)), "TX fill")?;
                 let limit = deadline();
                 let waited = loop {
                     match t.try_cancel() {
@@ -1546,8 +1546,12 @@ impl Rig<'_> {
                         Err(Error::Recovering) => {}
                         Err(error) => return dma(Err(error)),
                     }
-                    check(Timer::new().now() < limit.instant(), "cancel TX stop")?;
-                    let end = dma(Deadline::after(Duration::micros(5)).map_err(Error::from))?;
+                    check(Timer::new().now() < limit.instant(), "TX stop")?;
+                    // A full FIFO and channel take 32 pulls. Only the last ones leave time to wait.
+                    if t.tx_drain().pulls < 28 {
+                        continue;
+                    }
+                    let end = dma(Deadline::after(Duration::micros(40)).map_err(Error::from))?;
                     let pending = t.try_complete().is_none();
                     let before = observe::deliveries(0);
                     let (result, mut waited) = if mode == Mode::Async {
@@ -1569,16 +1573,16 @@ impl Rig<'_> {
                             break waited;
                         }
                         Err(Error::Timeout | Error::Recovering) => {}
-                        _ => return Err("cancel TX outcome"),
+                        _ => return Err("TX outcome"),
                     }
                 };
                 returned(limit, 0, Some(dreq(0, true)))?;
                 check(
                     t.try_reclaim().is_ok_and(|r| r == Err(Error::Cancelled)),
-                    "cancel TX proof",
+                    "cancel proof",
                 )?;
                 counts.record(watch.collect()?, 1, mode, Kind::Cancel, waited);
-                check(retired(0), "cancel TX late status")
+                check(retired(0), "late status")
             })?;
         }
         drop(src);
@@ -1589,7 +1593,7 @@ impl Rig<'_> {
             ("irq", ends.irq),
             ("expired", ends.expired),
         ];
-        log_fields("WAIT", self.run, &fields)?;
+        log_fields("WAIT", self.run, &fields);
         self.row("cancel-tx", 0, 0, 257, mode, counts)
     }
 
@@ -1618,7 +1622,7 @@ impl Rig<'_> {
                     Err(Error::Cancelled),
                 )?;
                 counts.record(watch.collect()?, 1, mode, Kind::Pio, waited);
-                check(retired(0) && same(&dst, CANARY), "stop late write")
+                check(retired(0) && same(&dst, CANARY), "late write")
             })?;
         }
         drop(dst);
@@ -1652,7 +1656,7 @@ impl Rig<'_> {
                 returned(end, 7, None)?;
                 drop(t);
                 body.record(watch.collect()?, 1 << 7, mode, Kind::Fault, waited);
-                check(retired(7), "fault late status")
+                check(retired(7), "late status")
             })?;
             scope(self.pcie, &mut || {
                 let watch = observe::begin(1 << 7, 0, 10)?;
@@ -1662,7 +1666,7 @@ impl Rig<'_> {
                 let waited =
                     Trial::new(&self.irq, &mut self.wait, mode, Stimulus::Irq).sram(t, 7)?;
                 reuse.record(watch.collect()?, 1 << 7, mode, Kind::Sram, waited);
-                check(retired(7) && same(&dst, 0x53), "fault reuse result")
+                check(retired(7) && same(&dst, 0x53), "reuse result")
             })?;
         }
         drop((src, dst));

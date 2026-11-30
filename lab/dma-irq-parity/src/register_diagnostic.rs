@@ -139,7 +139,9 @@ fn active_writes(src: BusAddr, dst: BusAddr, seq: u8) -> bool {
     }
     for (op, [write, before, after, status, common, chen, pending]) in rows.into_iter().enumerate()
     {
-        log!("D_IRQ_P1 core={OWNER} seq={seq} op={op} write={write:08x} before={before:08x} after={after:08x} status={status:08x} common={common:08x} chen={chen:08x} pending={pending:08x}\n").unwrap();
+        log!(
+            "D_IRQ_P1 core={OWNER} seq={seq} op={op} write={write:08x} before={before:08x} after={after:08x} status={status:08x} common={common:08x} chen={chen:08x} pending={pending:08x}\n"
+        );
         pass &= chen & 1 == 1;
         if op < 2 {
             pass &= before == after && after == (ch::INTSIGNAL_RESERVED | int::DMA_TFR_DONE);
@@ -177,7 +179,10 @@ fn active_clear(src: BusAddr, dst: BusAddr, seq: u8) -> bool {
         suspend_we | (1 << common::CHEN_WE_SHIFT),
     );
     let stopped = until(1000, || mmio(common::CHEN) & 1 == 0);
-    log!("D_IRQ_P1_CLEAR core={OWNER} seq={seq} chen={chen:08x} before={before:08x} after={after:08x} common={common:08x} stopped={}\n", u8::from(stopped)).unwrap();
+    log!(
+        "D_IRQ_P1_CLEAR core={OWNER} seq={seq} chen={chen:08x} before={before:08x} after={after:08x} common={common:08x} stopped={}\n",
+        u8::from(stopped)
+    );
     clean();
     suspended && stopped && chen & 1 != 0 && after & int::CH_SUSPENDED == 0
 }
@@ -212,7 +217,11 @@ fn delivery(src: BusAddr, dst: BusAddr, tx: bool, clear_on: u32) -> bool {
     let after = ISR_AFTER.load(Relaxed);
     let pending = read(NVIC_PENDING) & IRQ40;
     let common = mmio(common::INTSTATUS);
-    log!("D_IRQ_P2 core={OWNER} tx={} words=257 clear_on={clear_on} signal={signal:08x} active={active} entries={entries} chen={chen:08x} status={status:08x} after={after:08x} pending={pending:08x} common={common:08x} data={}\n", u8::from(tx), u8::from(marker)).unwrap();
+    log!(
+        "D_IRQ_P2 core={OWNER} tx={} words=257 clear_on={clear_on} signal={signal:08x} active={active} entries={entries} chen={chen:08x} status={status:08x} after={after:08x} pending={pending:08x} common={common:08x} data={}\n",
+        u8::from(tx),
+        u8::from(marker)
+    );
     clean();
     signal & TERMINAL == TERMINAL
         && (!tx || active == 1)
@@ -251,7 +260,6 @@ pub(super) fn run(pool: &mut Pool<2>) {
     log!(
         "D_IRQ_DIAGNOSTIC_END core={OWNER} pass={}\n",
         u8::from(pass)
-    )
-    .unwrap();
+    );
     RAW.store(false, Relaxed);
 }

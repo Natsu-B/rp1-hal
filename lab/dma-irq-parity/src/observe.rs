@@ -105,8 +105,9 @@ pub(super) fn observe_irq(dispatch: impl FnOnce() -> u16) {
     if expected & 0x80 != 0 && status(7) & rp1_hal::pac::dw_axi_dmac::int::SRC_DEC_ERR != 0 {
         FAULT_CHEN.store(read(BASE + common::CHEN), Ordering::Relaxed);
     }
-    // Give the peer time to read terminal status before the dispatcher changes it.
-    let _ = until(5, || {
+    // Give the peer one round of its loop (8-9 us) to read terminal status before the dispatcher
+    // clears it. A missed stop would leave it the request ACK's.
+    let _ = until(20, || {
         (0..8).all(|n| expected & (1 << n) == 0 || EXCHANGE.after[n].load(Ordering::Relaxed) != 0)
     });
     let fired = dispatch();
@@ -182,8 +183,24 @@ pub(super) fn waker(n: u8) -> Waker {
     }
 }
 
+/// A command without channels: scan the peer's stack. The scan of a stack of several KiB takes
+/// longer than `collect` waits, so it is not part of an observation.
+const SCAN_STACK: u32 = 1 << 31;
+
+/// Zero if the peer does not answer.
 pub(super) fn peer_stack_free() -> u32 {
-    EXCHANGE.stack_free.load(Ordering::Acquire)
+    EXCHANGE.command.store(SCAN_STACK, Ordering::Release);
+    rp1_rt::send_event();
+    let scanned = until(10_000, || EXCHANGE.state.load(Ordering::Acquire) == 2);
+    let free = EXCHANGE.stack_free.load(Ordering::Relaxed);
+    let idle = release_peer();
+    if scanned && idle { free } else { 0 }
+}
+
+fn release_peer() -> bool {
+    EXCHANGE.command.store(0, Ordering::Release);
+    rp1_rt::send_event();
+    until(300, || EXCHANGE.state.load(Ordering::Acquire) == 0)
 }
 
 pub(super) fn peer(stack: &super::stack_watermark::Watermark) -> ! {
@@ -198,7 +215,13 @@ pub(super) fn peer(stack: &super::stack_watermark::Watermark) -> ! {
             }
             rp1_rt::wait_for_event();
         };
-        rp1_rt::interrupt::__primask_free(|| capture(command));
+        if command == SCAN_STACK {
+            EXCHANGE
+                .stack_free
+                .store(stack.free_bytes() as u32, Ordering::Relaxed);
+        } else {
+            rp1_rt::interrupt::__primask_free(|| capture(command));
+        }
         // A delivery on the disabled peer line would run the default vector.
         if let Some((_, count)) = rp1_rt::interrupt::unhandled() {
             EXCHANGE.other_isr.store(count, Ordering::Relaxed);
@@ -208,9 +231,6 @@ pub(super) fn peer(stack: &super::stack_watermark::Watermark) -> ! {
         while EXCHANGE.command.load(Ordering::Acquire) != 0 {
             rp1_rt::wait_for_event();
         }
-        EXCHANGE
-            .stack_free
-            .store(stack.free_bytes() as u32, Ordering::Release);
         EXCHANGE.state.store(0, Ordering::Release);
         rp1_rt::send_event();
     }
@@ -261,7 +281,7 @@ fn capture(command: u32) {
         let stop = stimulus == Stimulus::Stop as u32;
         if !released
             && stimulus != 0
-            && (release != 0 || stimulus == 2 || stop || wait_for_terminal)
+            && (release != 0 || stimulus == Stimulus::Irq as u32 || stop || wait_for_terminal)
         {
             let handoff = *stimulus_at.get_or_insert_with(tick);
             if tick().wrapping_sub(handoff) >= delay {
@@ -279,8 +299,13 @@ fn capture(command: u32) {
                 if stop {
                     write(BASE + common::CHEN, channels << common::CHEN_WE_SHIFT);
                 }
-                if stimulus == 2 {
+                if stimulus == Stimulus::Irq as u32 {
+                    let before = tick();
                     write(BASE + common::CFG, common::CFG_DMAC_EN | common::CFG_INT_EN);
+                    // The hold is the fixture's own. A held terminal can be delivered from here.
+                    if remaining == 0 {
+                        hold_ended(channels, before, tick());
+                    }
                 }
                 released = true;
             }
@@ -301,6 +326,15 @@ fn capture(command: u32) {
         write(CTRL, 0);
     }
     EXCHANGE.pending.store(pending, Ordering::Relaxed);
+}
+
+fn hold_ended(channels: u32, before: u32, after: u32) {
+    for n in 0..8 {
+        if channels & (1 << n) != 0 {
+            EXCHANGE.before[n].store(before, Ordering::Relaxed);
+            EXCHANGE.after[n].store(after, Ordering::Relaxed);
+        }
+    }
 }
 
 #[inline(never)]
@@ -372,13 +406,9 @@ impl Observation {
             acks: core::array::from_fn(|i| ACKS[i].load(Ordering::Relaxed)),
             notices: core::array::from_fn(|i| NOTICES[i].load(Ordering::Acquire)),
         };
-        EXCHANGE.command.store(0, Ordering::Release);
-        rp1_rt::send_event();
+        let idle = release_peer();
         super::check(captured, "peer capture")?;
-        super::check(
-            until(300, || EXCHANGE.state.load(Ordering::Acquire) == 0),
-            "peer idle",
-        )?;
+        super::check(idle, "peer idle")?;
         Ok(result)
     }
 }
