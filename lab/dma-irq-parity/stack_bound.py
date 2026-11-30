@@ -2,10 +2,12 @@
 """Stack that the interrupt nesting of a dma-irq-parity image needs, from its ELF.
 
 Each handler is bounded by its deepest call path, where every stack decrease of a function
-counts once and returns never count. Tail calls and linker thunks are calls. Panic paths are
-cut: a panic fails the run. Calls through a register can reach the fixture's waker only.
-Anything else the tool cannot follow is an error. `stack-paths` (lab/README.md) does not accept
-these images: their shared epilogues raise SP above the caller's entry.
+counts once and returns never count. That needs every path to an instruction, loops included, to
+have the same depth, which is checked. Tail calls and linker thunks are calls. Panic paths are
+cut: a panic fails the run. The one call through a register is the DMA handler's wake, whose
+target is read from the fixture's waker table. Anything else the tool cannot follow is an error.
+`stack-paths` (lab/README.md) does not accept these images: their outlined epilogues raise SP
+above the piece's entry.
 
     stack_bound.py --owner 0 IMAGE...    compare with STACK_MARGIN in verify.py
 """
@@ -22,11 +24,13 @@ SCMI, PCIE = 16 + 57, 16 + 53
 HARDFAULT, FAULTS = 3, (4, 5, 6)
 VECTORS, CORE_VECTORS = 80, 512
 PANIC = re.compile(r"panic|unwrap_failed|expect_failed|slice\w*_fail|index_fail")
-WAKER = re.compile(r"observe5waker")
+HANDLER = re.compile(r"__rp1_p[01]_DMA$")
+WAKER_TABLE = re.compile(r"observe5waker6VTABLE$")
+OUTLINED = "OUTLINED_FUNCTION"
 REGISTERS = [f"r{n}" for n in range(10)] + ["sl", "fp", "ip", "sp", "lr", "pc"]
-# Compare-and-branch operands name the register first. The target is the operand with a symbol,
-# and a mangled name holds no comma or space.
+# A branch names its target last, after a register for cbz. Only mangled names hold no separator.
 TARGET = re.compile(r"(?:^|, )([0-9a-f]+) <[^ ,>]*>$")
+CONDITION = "eq|ne|cs|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le"
 DISASSEMBLER = os.environ.get("RP1_OBJDUMP", "arm-none-eabi-objdump")
 
 
@@ -43,20 +47,38 @@ def register_count(args):
 
 
 def immediate(args):
-    return int(re.search(r"#(\d+)", args)[1])
+    if not (found := re.search(r"#(\d+)", args)):
+        raise Unbounded(f"dynamic stack: {args}")
+    return int(found[1])
+
+
+def stack_change(op, args):
+    """Bytes by which one instruction lowers SP. Negative if it raises SP."""
+    if op == "push" or op == "stmdb" and args.startswith("sp!"):
+        return 4 * register_count(args)
+    if op == "pop" or op in ("ldm", "ldmia") and args.startswith("sp!"):
+        return -4 * register_count(args)
+    if re.match(r"(sub|add)w?$", op) and re.match(r"sp(,|$)", args):
+        return immediate(args) * (1 if op.startswith("sub") else -1)
+    if before := re.search(r"\[sp, #(-?\d+)\]!", args):
+        return -int(before[1])
+    if after := re.search(r"\[sp\], #(-?\d+)", args):
+        return -int(after[1])
+    if re.match(r"sp(,|!|$)", args) and op not in ("cmp", "tst", "str", "stmia", "stm"):
+        raise Unbounded(f"SP written: {op} {args}")
+    return 0
 
 
 class Function:
     def __init__(self, name):
-        self.name, self.frame, self.released = name, 0, 0
-        self.calls, self.indirect = [], []
+        self.name, self.frame, self.calls = name, 0, []
 
 
 class Program:
     """Functions of one disassembly. `symbols` maps an address to (name, size)."""
 
-    def __init__(self, listing, symbols):
-        self.symbols = symbols
+    def __init__(self, listing, symbols, waker_table=None):
+        self.symbols, self.waker_table = symbols, waker_table
         self.code, start = {}, None
         for line in listing.splitlines():
             if header := re.match(r"([0-9a-f]+) <(.*)>:$", line):
@@ -65,16 +87,10 @@ class Program:
             elif start is not None and (
                 code := re.match(r"\s*([0-9a-f]+):\t(\S+)\s*(.*)$", line)
             ):
-                self.code[start][1].append((int(code[1], 16), code[2].split(".")[0], code[3].strip()))
+                args = re.sub(r"\s*@ .*", "", code[3]).strip()
+                self.code[start][1].append((int(code[1], 16), code[2].split(".")[0], args))
         self.starts = sorted(self.code)
-        self.known, self.cuts = {}, set()
-        for start, (name, _) in self.code.items():
-            # An outlined piece must not leave its caller deeper than it found it.
-            if name.startswith("OUTLINED_FUNCTION"):
-                piece = self.function(start)
-                if piece.frame > piece.released:
-                    raise Unbounded(f"{name} returns a deeper stack")
-        self.wakers = [start for start, (name, _) in self.code.items() if WAKER.search(name)]
+        self.known, self.net, self.cuts, self.wakes = {}, {}, set(), []
 
     def owner(self, address):
         index = bisect.bisect_right(self.starts, address) - 1
@@ -90,51 +106,143 @@ class Program:
         return (high << 16 | low) & ~1
 
     def function(self, start):
-        if start in self.known:
-            return self.known[start]
+        if start not in self.known:
+            self.analyze(start)
+        return self.known[start]
+
+    def outlined_net(self, address):
+        """By how much a call to this address leaves SP lower. Only an outlined piece may."""
+        start = self.owner(address)
+        if (target := self.thunk(self.code[start][1])) is not None:
+            start = self.owner(target)
+        if not self.code[start][0].startswith(OUTLINED):
+            return 0
+        self.function(start)
+        return self.net[start]
+
+    def analyze(self, start):
         name, code = self.code[start]
-        size = self.symbols.get(start, (name, 0))[1]
-        end = start + size if size else max((pc for pc, _, _ in code), default=start) + 2
-        function = Function(name)
-        self.known[start] = function
+        function = self.known[start] = Function(name)
+        self.net[start] = 0
         if (target := self.thunk(code)) is not None:
             function.calls.append(target)
-            return function
-        for pc, op, args in code:
-            # Data and padding follow the symbol's extent.
-            if pc >= end:
-                break
-            self.step(function, start, end, pc, op, args)
-        return function
+            return
+        size = self.symbols.get(start, (name, 0))[1]
+        # Padding follows the symbol's extent.
+        code = [line for line in code if not size or line[0] < start + size]
+        index = {pc: n for n, (pc, _, _) in enumerate(code)}
+        depths, returns, table = {}, set(), None
 
-    def step(self, function, start, end, pc, op, args):
-        writeback = re.search(r"\[sp, #-(\d+)\]!", args)
-        if op == "push" or op == "stmdb" and args.startswith("sp!"):
-            function.frame += 4 * register_count(args)
-        elif op in ("sub", "subw") and args.startswith("sp,"):
-            if "#" not in args:
-                raise Unbounded(f"{function.name}: dynamic stack at {pc:#x}")
-            function.frame += immediate(args)
-        elif op in ("str", "strd") and writeback:
-            function.frame += int(writeback[1])
-        elif op == "pop" or op in ("ldm", "ldmia") and args.startswith("sp!"):
-            function.released += 4 * register_count(args)
-        elif op in ("add", "addw") and args.startswith("sp,"):
-            function.released += immediate(args)
-        elif op in ("ldr", "ldrd") and (post := re.search(r"\[sp\], #(\d+)", args)):
-            function.released += int(post[1])
-        elif op == "mov" and args.startswith("sp,"):
-            raise Unbounded(f"{function.name}: SP written at {pc:#x}")
-        elif op in ("ldr", "mov", "add") and args.startswith("pc,"):
+        def reach(pc, depth):
+            if pc not in index:
+                raise Unbounded(f"{name}: no instruction at {pc:#x}")
+            if depths.setdefault(pc, depth) != depth:
+                raise Unbounded(f"{name}: depth {depths[pc]} or {depth} at {pc:#x}")
+            elif pc not in done:
+                pending.append(pc)
+
+        pending, done = [], set()
+        reach(start, 0)
+        while True:
+            if not pending:
+                # The targets of a jump table are not decoded. Each has the jump's depth.
+                rest = [pc for pc, op, _ in code if pc not in done and op and op != "udf"]
+                if table is None or not rest:
+                    break
+                reach(rest[0], table)
+            pc = pending.pop()
+            if pc in done:
+                continue
+            done.add(pc)
+            depth = depths[pc]
+            for kind, where, change in self.flow(function, code, index, pc):
+                if kind == "return":
+                    returns.add(depth + change)
+                elif kind == "table":
+                    table = depth
+                else:
+                    reach(where, depth + change)
+        if name.startswith(OUTLINED):
+            # An outlined piece must not leave its caller deeper than it found it.
+            if len(returns) > 1 or max(returns, default=0) > 0:
+                raise Unbounded(f"{name} returns a deeper stack")
+            self.net[start] = max(returns, default=0)
+        elif returns - {0}:
+            raise Unbounded(f"{name} returns with SP moved by {returns}")
+
+    def flow(self, function, code, index, pc):
+        """Where control goes after one instruction, with the change of depth."""
+        n = index[pc]
+        _, op, args = code[n]
+        following = code[n + 1][0] if n + 1 < len(code) else None
+        base = re.match(rf"(push|pop|bx|ldr|ldmia|add|sub)({CONDITION})$", op)
+        conditional = base and not (op in ("subs", "adds"))
+        if conditional:
+            op = base[1]
+        change = stack_change(op, args)
+        function.frame += max(change, 0)
+        leaves = op == "bx" or (op in ("pop", "ldm", "ldmia") and re.search(r"\bpc\}", args))
+        leaves = leaves or op == "ldr" and args.startswith("pc,") and change < 0
+        branch = re.match(rf"(b|bl|b({CONDITION})|cbn?z)$", op)
+        target = int(found[1], 16) if (found := TARGET.search(args)) else None
+        after = []
+        if op == "" or op == "udf":
+            return after
+        if op in ("ldr", "mov", "add") and args.startswith("pc,") and not leaves:
             raise Unbounded(f"{function.name}: computed jump at {pc:#x}")
-        elif op == "blx" or op == "bx" and args != "lr":
-            function.indirect.append(pc)
-        elif op.startswith(("b", "cb")) and (target := TARGET.search(args)):
-            target = int(target[1], 16)
-            if op == "bl" or not start <= target < end:
+        if op == "bx" and args != "lr":
+            raise Unbounded(f"{function.name}: jump through a register at {pc:#x}")
+        if op == "blx":
+            function.calls.append(self.wake(function, code, n))
+        if op in ("tbb", "tbh"):
+            return [("table", None, 0)]
+        if leaves:
+            after.append(("return", None, change))
+            if not conditional:
+                return after
+            change = 0
+        elif conditional and change:
+            raise Unbounded(f"{function.name}: conditional stack at {pc:#x}")
+        if branch:
+            if target is None:
+                raise Unbounded(f"{function.name}: branch without target at {pc:#x}: {args}")
+            if op != "bl" and target in index:
+                after.append(("next", target, 0))
+            else:
                 function.calls.append(target)
-        elif re.match(r"(b|bl|b(eq|ne|cs|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)|cbn?z)$", op):
-            raise Unbounded(f"{function.name}: branch without target at {pc:#x}: {args}")
+                name = self.code[self.owner(target)][0]
+                if op == "bl":
+                    if PANIC.search(name):
+                        return after
+                    change += self.outlined_net(target)
+                else:
+                    after.append(("return", None, self.outlined_net(target)))
+            if op == "b":
+                return after
+        if following is None:
+            # The end of a function that does not return, or of a listing without one.
+            return after
+        return [*after, ("next", following, change)]
+
+    def wake(self, function, code, n):
+        """The target of the DMA handler's one call through a register: a waker table slot."""
+        pc, _, register = code[n]
+        site = f"{function.name}: call through a register at {pc:#x}"
+        if not HANDLER.match(function.name) or not self.waker_table:
+            raise Unbounded(site)
+        load = None
+        for _, op, args in reversed(code[:n]):
+            if op.startswith(("b", "cb")) and not op.startswith(("bic", "bfi", "bfc")):
+                break
+            if args.split(",")[0] == register:
+                load = re.match(rf"{register}, \[r\d+, #(4|8)\]$", args) if op == "ldr" else None
+                break
+        if load is None:
+            raise Unbounded(f"{site} is not a waker table slot")
+        self.wakes.append(pc)
+        if len(self.wakes) > 1:
+            raise Unbounded(f"{site} is a second one")
+        return self.waker_table[int(load[1]) // 4] & ~1
 
     def depth(self, address, below=()):
         """(bytes, path) of the deepest call path."""
@@ -146,12 +254,7 @@ class Program:
             self.cuts.add(name)
             return 0, []
         function = self.function(start)
-        targets = list(function.calls)
-        if function.indirect:
-            if not self.wakers:
-                raise Unbounded(f"{name}: call through a register at {function.indirect[0]:#x}")
-            targets += self.wakers
-        deepest = max((self.depth(t, (*below, start)) for t in targets), default=(0, []))
+        deepest = max((self.depth(t, (*below, start)) for t in function.calls), default=(0, []))
         return function.frame + deepest[0], [f"{name}({function.frame})", *deepest[1]]
 
 
@@ -168,12 +271,15 @@ class Image:
             begin = sections[table][4] + at
             return data[begin:data.index(b"\0", begin)].decode()
 
-        symbols = {}
+        symbols, tables = {}, []
         for _, kind, _, _, at, length, link, _, _, entry in sections:
             for symbol in range(at, at + length, entry) if kind == 2 else ():
                 name, value, extent, info = struct.unpack_from("<IIIB", data, symbol)
+                label = text(link, name)
                 if info & 15 == 2:
-                    symbols[value & ~1] = (text(link, name), extent)
+                    symbols[value & ~1] = (label, extent)
+                elif WAKER_TABLE.search(label):
+                    tables.append(value)
         at, length = next(s[4:6] for s in sections if text(names, s[0]) == ".vectors")
         if length < CORE_VECTORS + 4 * VECTORS:
             raise Unbounded(f"{path}: no vectors of both cores")
@@ -185,7 +291,11 @@ class Image:
             [DISASSEMBLER, "-d", "--no-show-raw-insn", path],
             check=True, capture_output=True, text=True,
         ).stdout
-        self.program = Program(listing, symbols)
+        waker_table = None
+        for table in tables:
+            section = next(s for s in sections if s[1] == 1 and s[3] <= table < s[3] + s[5])
+            waker_table = struct.unpack_from("<4I", data, section[4] + table - section[3])
+        self.program = Program(listing, symbols, waker_table)
 
     def levels(self, core):
         """{level: (bytes, path)} of the handlers that can nest on this core."""

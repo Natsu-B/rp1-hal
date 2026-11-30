@@ -11,87 +11,118 @@ sys.path.insert(0, str(Path(__file__).parent / "dma-irq-parity"))
 import stack_bound
 from stack_bound import Program, Unbounded
 
-LEAF = """
-20002000 <_RINv4leaf4{name}NtB2_4CoreKj1_E>:
-20002000:\tpush\t{{r4, r5, r6, r7, lr}}
-20002002:\tsub\tsp, #12
-20002004:\tadd\tsp, #12
-20002006:\tpop\t{{r4, r5, r6, r7, pc}}
-"""
-CALLER = """
-20001000 <caller>:
-20001000:\tpush\t{{r7, lr}}
-20001002:\t{call}
-20001006:\tpop\t{{r7, pc}}
-"""
-SYMBOLS = {0x20001000: ("caller", 8), 0x20002000: ("leaf", 8)}
+ROOT, TARGET = 0x2000_1000, 0x2000_2000
+# A wake slot that holds the target.
+WAKER = (0, TARGET | 1, 0, 0)
 
 
-def program(*parts, symbols=SYMBOLS):
-    return Program("\n".join(parts), symbols)
+def function(name, start, *instructions):
+    lines = [f"{start:08x} <{name}>:"]
+    lines += [f"{start + 2 * n:08x}:\t{line}" for n, line in enumerate(instructions)]
+    return "\n".join(lines)
 
 
-def leaf(name="plain"):
-    return LEAF.format(name=name)
+def leaf(name="_RINv4leaf4plainNtB2_4CoreKj1_E"):
+    return function(
+        name, TARGET, "push\t{r4, r5, r6, r7, lr}", "sub\tsp, #12", "add\tsp, #12", "pop\t{r4, r5, r6, r7, pc}"
+    )
 
 
-def caller(call):
-    return CALLER.format(call=call)
+def framed(*body, name="root"):
+    return function(name, ROOT, "push\t{r7, lr}", *body, "pop\t{r7, pc}")
+
+
+def depth(*functions, waker=None):
+    return Program("\n".join(functions), {}, waker).depth(ROOT)[0]
 
 
 class StackBoundTests(unittest.TestCase):
+    def unbounded(self, reason, *functions, waker=None):
+        with self.subTest(functions), self.assertRaisesRegex(Unbounded, reason):
+            depth(*functions, waker=waker)
+
     def test_every_kind_of_call_is_followed(self):
-        for call in (
-            "bl\t20002000 <leaf>",
-            "b.w\t20002000 <leaf>",
-            "beq.w\t20002000 <leaf>",
-            "cbz\tr0, 20002000 <leaf>",
-            "bl\t20002002 <leaf+0x2>",
-        ):
-            with self.subTest(call):
-                self.assertEqual(program(leaf(), caller(call)).depth(0x20001000)[0], 8 + 32)
+        for call in ("bl\t20002000 <leaf>", "bl\t20002002 <leaf+0x2>"):
+            self.assertEqual(depth(leaf(), framed(call)), 8 + 32)
+        for jump in ("b.w\t20002000 <leaf>", "beq.w\t20002000 <leaf>", "cbz\tr0, 20002000 <leaf>"):
+            self.assertEqual(depth(leaf(), function("root", ROOT, jump, "bx\tlr")), 32)
+            # A tail call from below an open frame would not return through it.
+            self.unbounded("SP moved", leaf(), framed(jump))
 
     def test_a_call_through_a_linker_thunk_is_followed(self):
-        thunk = """
-10000100 <__Thumbv7ABSLongThunk_leaf>:
-10000100:\tmovw\tip, #8193\t@ 0x2001
-10000104:\tmovt\tip, #8192\t@ 0x2000
-10000108:\tbx\tip
-"""
-        calls = program(leaf(), caller("bl\t10000100 <__Thumbv7ABSLongThunk_leaf>"), thunk)
-        self.assertEqual(calls.depth(0x20001000)[0], 8 + 32)
+        thunk = function(
+            "__Thumbv7ABSLongThunk_leaf", 0x1000_0100,
+            "movw\tip, #8193\t@ 0x2001", "movt\tip, #8192\t@ 0x2000", "bx\tip",
+        )
+        self.assertEqual(depth(leaf(), thunk, framed("bl\t10000100 <__Thumb>")), 8 + 32)
 
     def test_what_cannot_be_followed_is_an_error(self):
-        for call, reason in (
+        for instruction, reason in (
             ("blx\tr3", "through a register"),
+            ("bx\tr3", "through a register"),
             ("bl\t20002000 <leaf::<u8, u16>>", "without target"),
             ("ldr.w\tpc, [r0, #4]", "computed jump"),
             ("sub.w\tsp, sp, r4", "dynamic stack"),
             ("mov\tsp, r7", "SP written"),
-            ("bl\t20001000 <caller>", "recursion"),
+            ("ldmdb\tsp!, {r4}", "SP written"),
+            ("pushne\t{r4}", "conditional stack"),
+            ("bl\t20001000 <root>", "recursion"),
         ):
-            with self.subTest(call):
-                with self.assertRaisesRegex(Unbounded, reason):
-                    program(leaf(), caller(call)).depth(0x20001000)
+            self.unbounded(reason, leaf(), framed(instruction))
+        back = function("leaf", TARGET, "push\t{lr}", "bl\t20001000 <root>", "pop\t{pc}")
+        self.unbounded("recursion", back, framed("bl\t20002000 <leaf>"))
 
-    def test_a_loop_is_no_call(self):
-        self.assertEqual(program(caller("b.n\t20001000 <caller>")).depth(0x20001000)[0], 8)
+    def test_a_loop_must_restore_the_stack(self):
+        self.assertEqual(depth(framed("bne.n\t20001002 <root+0x2>")), 8)
+        body = ("push\t{r4, r5}", "pop\t{r4, r5}", "bne.n\t20001002 <root+0x2>")
+        self.assertEqual(depth(framed(*body)), 16)
+        for loop in (
+            # Back to the push: 8 more bytes on every round.
+            ("bne.n\t20001000 <root>",),
+            ("b.n\t20001000 <root>",),
+            # A push inside the body without its pop.
+            ("push\t{r4, r5}", "bne.n\t20001002 <root+0x2>"),
+        ):
+            self.unbounded("depth [0-9]+ or", framed(*loop))
 
-    def test_mutual_recursion_is_an_error(self):
-        back = leaf().replace("add\tsp, #12", "bl\t20001000 <caller>")
-        with self.assertRaisesRegex(Unbounded, "recursion"):
-            program(back, caller("bl\t20002000 <leaf>")).depth(0x20001000)
+    def test_paths_must_agree_on_the_stack(self):
+        self.unbounded("depth", framed("beq.n\t20001006 <root+0x6>", "push\t{r4}", "nop"))
+        self.unbounded("SP moved", framed("bx\tlr"))
+        self.assertEqual(depth(framed("popne\t{r7, pc}", "nop")), 8)
+
+    def test_every_target_of_a_jump_table_is_followed(self):
+        table = framed("tbb\t[pc, r0]", ".short\t0x0102", "bl\t20002000 <leaf>")
+        self.assertEqual(depth(leaf(), table), 8 + 32)
+
+    def test_only_the_waker_site_may_call_through_a_register(self):
+        def handler(*body, name="__rp1_p0_DMA"):
+            return framed(*body, name=name)
+
+        site = ("ldr\tr2, [r4, #4]", "blx\tr2")
+        self.assertEqual(depth(leaf(), handler(*site), waker=WAKER), 8 + 32)
+        reason = "through a register"
+        self.unbounded(reason, leaf(), handler(*site))
+        self.unbounded(reason, leaf(), handler(*site, name="other"), waker=WAKER)
+        self.unbounded(reason, leaf(), handler(*site, *site), waker=WAKER)
+        for load in ("mov\tr2, r4", "ldr\tr2, [r4, #0]", "ldr\tr3, [r4, #4]", "nop"):
+            self.unbounded(reason, leaf(), handler(load, "blx\tr2"), waker=WAKER)
+        apart = handler(site[0], "bl\t20002000 <leaf>", site[1])
+        self.unbounded(reason, leaf(), apart, waker=WAKER)
 
     def test_an_outlined_piece_may_raise_the_stack_but_not_lower_it(self):
-        piece = "20003000 <OUTLINED_FUNCTION_0>:\n20003000:\t{}\n20003002:\tbx\tlr\n"
-        program(piece.format("add\tsp, #8"))
-        with self.assertRaisesRegex(Unbounded, "deeper"):
-            program(piece.format("sub\tsp, #8"))
+        def piece(instruction):
+            return function("OUTLINED_FUNCTION_0", TARGET, instruction, "bx\tlr")
+
+        call = "bl\t20002000 <OUTLINED_FUNCTION_0>"
+        root = function("root", ROOT, "sub\tsp, #8", call, "bx\tlr")
+        self.assertEqual(depth(piece("add\tsp, #8"), root), 8)
+        self.unbounded("SP moved", piece("nop"), root)
+        self.unbounded("deeper", piece("sub\tsp, #8"), root)
 
     def test_only_panic_paths_are_cut(self):
-        calls = program(leaf("panic_fmt"), caller("bl\t20002000 <leaf>"))
-        self.assertEqual(calls.depth(0x20001000)[0], 8)
-        self.assertEqual(len(calls.cuts), 1)
+        calls = Program("\n".join((leaf("panic_fmt"), framed("bl\t20002000 <panic_fmt>"))), {})
+        self.assertEqual(calls.depth(ROOT)[0], 8)
+        self.assertEqual(calls.cuts, {"panic_fmt"})
 
     @unittest.skipUnless(
         shutil.which("arm-none-eabi-as") and shutil.which(stack_bound.DISASSEMBLER),
