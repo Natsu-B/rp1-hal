@@ -33,7 +33,9 @@ const IMAGE: &str = "
     .space 64
     .section .vectors.proc0.irq,\"a\",%progbits
     .global __RP1_IRQS0
-__RP1_IRQS0: .space 256
+__RP1_IRQS0: .word irq0
+    .weak irq0
+    .space 252
     .section .vectors.proc1,\"a\",%progbits
     .space 64
     .section .vectors.proc1.irq,\"a\",%progbits
@@ -211,6 +213,33 @@ table:
         "    ldr ip, 1f\n    bx ip\n    .balign 4\n1:  .word 0x08c4e841\n",
     );
     assert_eq!(check(&link(dir.path(), &literal, [0; 4])).unwrap(), 0);
+}
+
+#[test]
+fn a_vector_enters_a_function_at_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler = format!("{LEAF}\n.thumb_set irq0, leaf\n");
+    assert_eq!(check(&link(dir.path(), &handler, [0; 4])).unwrap(), 0);
+
+    // Instructions in read-only data have no function symbol, so no other check decodes them.
+    let data = format!(
+        "{LEAF}
+    .section .rodata.hidden,\"a\",%progbits
+    .balign 4
+    .type hidden,%object
+hidden:
+    strex r1, r0, [r2]
+    bx lr
+    .size hidden, . - hidden
+    .set irq0, hidden + 1
+"
+    );
+    assert!(rejected(&data, [0; 4]).contains("proc0 vector 16 (0x2000"));
+    // Inside `leaf`, in read-only data, and the start of `leaf` without the Thumb bit.
+    for target in ["0x20000409", "0x20000421", "0x20000404"] {
+        let elsewhere = format!("{LEAF}\n.set irq0, {target}\n");
+        assert!(rejected(&elsewhere, [0; 4]).contains("is not the entry of a function"));
+    }
 }
 
 #[test]

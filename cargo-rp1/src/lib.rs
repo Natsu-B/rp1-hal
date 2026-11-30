@@ -340,7 +340,9 @@ pub fn check_instructions(
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).to_string().into());
     }
-    let text = function_lines(&String::from_utf8(out.stdout)?, &code_functions(file)?);
+    let functions = code_functions(file)?;
+    check_vector_targets(file, &functions)?;
+    let text = function_lines(&String::from_utf8(out.stdout)?, &functions);
     let read_literal = |address: u32| {
         // Only immutable bytes count as constants: a literal in .data/.shared/.bss has an
         // initial value in the ELF but can be changed at run time (review #2).
@@ -536,6 +538,28 @@ fn code_functions(file: &object::File<'_>) -> Result<Vec<Range<u64>>> {
         functions.append(&mut extents);
     }
     Ok(functions)
+}
+
+/// Every used vector enters a function at its first instruction. A vector anywhere else would
+/// run bytes that no instruction check has decoded.
+fn check_vector_targets(file: &object::File<'_>, functions: &[Range<u64>]) -> Result<()> {
+    let vectors = file.section_by_name(".vectors").ok_or("missing vectors")?;
+    let data = vectors.data()?;
+    for core in 0..2 {
+        // Word 0 is the initial stack pointer, and a reserved exception has no handler.
+        for vector in 1..80 {
+            let handler = word(data, core * 512 + vector * 4)?;
+            let entry = u64::from(handler & !1);
+            let enters = handler & 1 != 0 && functions.iter().any(|f| f.start == entry);
+            if handler != 0 && !enters {
+                return Err(format!(
+                    "proc{core} vector {vector} (0x{handler:08x}) is not the entry of a function"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Alignment fill: lld's trap pattern, or the assembler's zeros and NOPs.
