@@ -1,13 +1,15 @@
 //! The newest value of one writer, read without ever blocking it (protocol.md §5.1).
 //!
 //! Two faces and one commit word. The writer fills the face that is not published and then
-//! stores `seq`; `seq & 1` selects the face. The wire layout is not frozen yet.
+//! stores `seq`; `seq & 1` selects the face. Unstable: the wire layout is not frozen yet.
 use super::access::{aligned, copy_from_mapping, copy_to_mapping, ld, read_value, st};
 use crate::{Error, Message, barrier};
 use core::{marker::PhantomData, mem::size_of, num::NonZeroU64, ptr, time::Duration};
 
-/// `seq`, the commit word. 0 = never written.
+/// `seq`, the commit word. 0 = never written, all ones = no memory answered.
 const SEQ: usize = 0;
+/// What a load returns when the link to the other side is gone. Never a sequence.
+const ALL_ONES: u32 = u32::MAX;
 /// The first face; `seq` and three zero words precede it.
 const FACES: usize = 16;
 /// `stamp` u64, `generation` u32, `arm` u32; the value follows.
@@ -32,9 +34,9 @@ pub const fn latest_stride(elem: usize) -> usize {
 pub const fn latest_size(elem: usize) -> usize {
     FACES + 2 * latest_stride(elem)
 }
-/// The sequence after `seq`: never 0, and the faces keep alternating when it wraps.
+/// The sequence after `seq`: never 0 or all ones, and the faces keep alternating when it wraps.
 const fn next(seq: u32) -> u32 {
-    if seq == u32::MAX { 2 } else { seq + 1 }
+    if seq >= ALL_ONES - 1 { 1 } else { seq + 1 }
 }
 const fn face(seq: u32, elem: usize) -> usize {
     FACES + (seq & 1) as usize * latest_stride(elem)
@@ -62,7 +64,8 @@ impl<T: Message> LatestTx<T> {
     /// every publication of this handle carries it.
     ///
     /// Reading `seq` back through the writer's own window also makes the posted stores of a
-    /// writer that died land before the first store of this one.
+    /// writer that died land before the first store of this one. `Err(Reset)` if it reads all
+    /// ones: the window is gone.
     ///
     /// # Safety
     /// `base` is an 8-byte aligned mapping of `len` bytes that stays valid and is accessed
@@ -70,9 +73,13 @@ impl<T: Message> LatestTx<T> {
     /// other writer of it exists.
     pub unsafe fn attach(base: *mut u8, len: usize, generation: u32) -> Result<Self, Error> {
         check_region::<T>(base, len)?;
+        let seq = unsafe { ld(base, SEQ) };
+        if seq == ALL_ONES {
+            return Err(Error::Reset);
+        }
         Ok(Self {
             base,
-            seq: unsafe { ld(base, SEQ) },
+            seq,
             generation,
             _t: PhantomData,
         })
@@ -105,6 +112,7 @@ impl<T: Message> LatestTx<T> {
 
 /// One published value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct Snapshot<T> {
     pub value: T,
     /// When the value was sampled, if the writer knows.
@@ -118,10 +126,14 @@ pub struct Snapshot<T> {
     pub arm: u32,
 }
 
-/// The writer kept publishing during the read, or the read took too long. There is no value;
-/// the caller decides whether an earlier snapshot may still be used.
+/// Why a read has no value. The caller decides whether an earlier snapshot may still be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Busy;
+pub enum ReadError {
+    /// The writer kept publishing during the read, or the read took too long.
+    Busy,
+    /// `seq` reads all ones: the link to the memory is gone.
+    Down,
+}
 
 /// A reader. Keeps no copy of the value.
 pub struct LatestRx<T> {
@@ -138,7 +150,8 @@ unsafe impl<T> Send for LatestRx<T> {}
 impl<T: Message> LatestRx<T> {
     const TRIES: u32 = 3;
 
-    /// `now` is a monotonic 64-bit clock in µs, the one later reads use.
+    /// `now` is the clock later reads use, see [`Self::read`]. `Err(Reset)` if `seq` reads all
+    /// ones.
     ///
     /// # Safety
     /// `base` is an 8-byte aligned mapping of `len` bytes that stays valid and is accessed
@@ -151,6 +164,9 @@ impl<T: Message> LatestRx<T> {
         check_region::<T>(base, len)?;
         let start = now();
         let seq = unsafe { ld(base, SEQ) };
+        if seq == ALL_ONES {
+            return Err(Error::Reset);
+        }
         // A region that is still empty bounds the age of the first value; a value that is
         // already there may be arbitrarily old.
         let empty_at = (seq == 0).then_some(start);
@@ -162,27 +178,36 @@ impl<T: Message> LatestRx<T> {
             _t: PhantomData,
         })
     }
-    /// The newest value, `None` if there is none yet. `now` is a monotonic 64-bit clock in µs
-    /// (32 bits wrap within a stalled read). Retries a torn read twice.
+    /// The newest value, `None` if there is none yet. Retries a torn read twice.
     ///
-    /// A writer whose period is at least four copy times never makes this fail.
-    pub fn read(&mut self, mut now: impl FnMut() -> u64) -> Result<Option<Snapshot<T>>, Busy> {
+    /// `now` is a monotonic 64-bit clock in µs that keeps running while this reader does not:
+    /// `CLOCK_BOOTTIME` on Linux, the RP1 timer on RP1. A process can be stopped and the system
+    /// suspended in the middle of a copy, and `CLOCK_MONOTONIC` does not count the suspend. A
+    /// 32-bit clock wraps within such a pause.
+    ///
+    /// A writer whose period is at least four copy times never makes this return `Busy`.
+    pub fn read(&mut self, mut now: impl FnMut() -> u64) -> Result<Option<Snapshot<T>>, ReadError> {
         for _ in 0..Self::TRIES {
-            if let Ok(snapshot) = self.try_read(&mut now) {
-                return Ok(snapshot);
+            match self.try_read(&mut now) {
+                Err(ReadError::Busy) => {}
+                result => return result,
             }
         }
-        Err(Busy)
+        Err(ReadError::Busy)
     }
     pub(super) fn try_read(
         &mut self,
         now: &mut impl FnMut() -> u64,
-    ) -> Result<Option<Snapshot<T>>, Busy> {
+    ) -> Result<Option<Snapshot<T>>, ReadError> {
         let start = now();
         let seq = unsafe { ld(self.base, SEQ) };
-        if seq == 0 {
-            self.read_at = Some(start);
-            return Ok(None);
+        match seq {
+            0 => {
+                self.read_at = Some(start);
+                return Ok(None);
+            }
+            ALL_ONES => return Err(ReadError::Down),
+            _ => {}
         }
         barrier();
         let mut header = [0u32; FACE_HEADER / 4];
@@ -200,7 +225,7 @@ impl<T: Message> LatestRx<T> {
             .checked_sub(start)
             .is_some_and(|us| us <= LATEST_READ_MAX.as_micros() as u64);
         if !unchanged || !in_time {
-            return Err(Busy);
+            return Err(ReadError::Busy);
         }
         if seq != self.seq {
             self.seq = seq;
@@ -211,7 +236,9 @@ impl<T: Message> LatestRx<T> {
         Ok(Some(Snapshot {
             value,
             stamp: NonZeroU64::new(u64::from(high) << 32 | u64::from(low)),
-            age_max: self.unseen_at.map(|at| Duration::from_micros(end - at)),
+            age_max: self
+                .unseen_at
+                .map(|at| Duration::from_micros(end.saturating_sub(at))),
             generation,
             arm,
         }))

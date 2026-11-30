@@ -42,6 +42,8 @@ jobs:
       # crates such as irq-proof use thumbv7m inline assembly and are left out.
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked -p rp1-hal --all-targets --features eh02,eh-nb,embedded-io-07 -- -D warnings
+      # The unstable latest-value region; its tests run without the feature.
+      - run: cargo clippy --locked -p rp1-proto --lib --features unstable-latest -- -D warnings
 
   test:
     runs-on: ubuntu-latest
