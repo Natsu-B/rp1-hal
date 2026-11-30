@@ -14,10 +14,10 @@ HZ = 200_000_000
 DROP_ACK_US = 20
 
 # Stack that the worst interrupt nesting needs below any thread depth. Static upper bounds of the
-# linked handlers in bytes: every stack decrease of a function counts once and returns never
-# count, panics excluded. One level per priority, each with a 36-byte exception frame.
+# linked handlers in bytes, from stack_bound.py. One level per priority, each with a 36-byte
+# exception frame.
 FRAME = 36
-SCMI, DEVICE, DEFAULT, FAULT, PCIE, HARDFAULT = 520, 64, 8, 96, 48, 64
+SCMI, DEVICE, DEFAULT, FAULT, PCIE, HARDFAULT = 520, 64, 8, 120, 48, 88
 
 
 def nesting(*levels):

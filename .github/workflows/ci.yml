@@ -193,7 +193,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: .github/apt-install.sh jq python3-serial python3-yaml rsync
+      - run: .github/apt-install.sh binutils-arm-none-eabi jq python3-serial python3-yaml rsync
       - name: python tests
         run: for t in lab/test_*.py; do echo "== $t"; python3 "$t"; done
       - name: shell tests
