@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler binutils-arm-none-eabi
+      - run: .github/apt-install.sh device-tree-compiler binutils-arm-none-eabi
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       # The workspace's default-members are the crates that build for the host; firmware-only
@@ -47,7 +47,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler binutils-arm-none-eabi
+      - run: .github/apt-install.sh device-tree-compiler binutils-arm-none-eabi
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
       # Includes the trybuild UI tests and rp1-build's no_local_paths check.
@@ -131,7 +131,7 @@ jobs:
     name: firmware (${{ matrix.package }}${{ matrix.name && format(' {0}', matrix.name) || '' }})
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y device-tree-compiler binutils-arm-none-eabi
+      - run: .github/apt-install.sh device-tree-compiler binutils-arm-none-eabi
       - run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
         with:
@@ -191,7 +191,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y jq python3-serial python3-yaml rsync
+      - run: .github/apt-install.sh jq python3-serial python3-yaml rsync
       - name: python tests
         run: for t in lab/test_*.py; do echo "== $t"; python3 "$t"; done
       - name: shell tests
