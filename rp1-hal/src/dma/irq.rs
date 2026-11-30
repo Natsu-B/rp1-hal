@@ -349,4 +349,4 @@ impl<const CORE: u8> Drop for Subscription<'_, CORE> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

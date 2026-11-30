@@ -816,13 +816,6 @@ macro_rules! prepare_block {
 macro_rules! enable_block {
     ($io:ident, $n:ident, $state:ident, $c:ident, $phase:expr $(, $before_enable:expr)?) => {{
         $io.write_relaxed($c + ch::INTCLEAR, int::ALL);
-        let signal = if CORE < POLLING {
-            Irq::<CORE>::prepare($n, $phase)?;
-            int::TERMINAL
-        } else {
-            0
-        };
-        $io.write_relaxed($c + ch::INTSIGNAL_ENA, signal);
         $io.write_relaxed(
             $c + ch::INTSTATUS_ENA,
             int::TERMINAL | int::CH_SUSPENDED,
@@ -832,7 +825,18 @@ macro_rules! enable_block {
         if $io.read($c + ch::INTSTATUS) != 0 {
             return Err(Error::Recovering);
         }
-        $($before_enable?;)?
+        // Signal only a clean channel. The ISR must not latch stale status for this block.
+        let signal = if CORE < POLLING {
+            Irq::<CORE>::prepare($n, $phase)?;
+            int::TERMINAL
+        } else {
+            0
+        };
+        $io.write_relaxed($c + ch::INTSIGNAL_ENA, signal);
+        $(if let Err(error) = $before_enable {
+            $io.write_relaxed($c + ch::INTSIGNAL_ENA, 0);
+            return Err(error);
+        })?
         *$state = State::Active;
         $io.write(
             BASE + common::CHEN,

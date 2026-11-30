@@ -1,6 +1,8 @@
 use super::*;
 use crate::dma::{
-    BASE, ch, channel_base, common, int, pool,
+    BASE, ch, channel_base, common, int,
+    irq::tests::slot,
+    pool,
     tests::{DisableStatus, Fake, reg, running},
 };
 use crate::timer::{Deadline, Instant};
@@ -261,6 +263,22 @@ fn a_missing_request_ack_leaves_the_lease_and_fifo_quarantined() {
     let _ = transfer;
     assert!(held && lease.is_quarantined());
     assert_eq!(ch.recover(&mut io), Err(Error::Recovering));
+}
+
+#[test]
+fn a_refused_request_latch_disarms_the_channel() {
+    let _slot = slot();
+    let mut io = fake();
+    let mut state = State::Idle;
+    let block = endpoint(true, 0).block(BusAddr(BusAddr::SRAM), 4).unwrap();
+    assert_eq!(
+        program_block::<0, _>(&mut io, 5, &mut state, block, Phase::RequestAck, |_| {
+            Err(Error::Recovering)
+        }),
+        Err(Error::Recovering)
+    );
+    assert_eq!(state, State::Idle);
+    assert_eq!(reg(&io, channel_base(5) + ch::INTSIGNAL_ENA), 0);
 }
 
 #[test]

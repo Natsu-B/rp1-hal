@@ -3,7 +3,10 @@ extern crate std;
 use super::*;
 use crate::dma::tests::Fake;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use std::{sync::Arc, task::Wake};
+use std::{
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::Wake,
+};
 
 #[derive(Default)]
 struct Count(AtomicUsize);
@@ -12,6 +15,12 @@ impl Wake for Count {
     fn wake(self: Arc<Self>) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Serializes tests that borrow the proc0 slot, which refuses contention.
+pub(in crate::dma) fn slot() -> MutexGuard<'static, ()> {
+    static SLOT: Mutex<()> = Mutex::new(());
+    SLOT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn held() -> Fake {
@@ -80,7 +89,36 @@ fn arming_after_enable_cannot_raise_the_line() {
 }
 
 #[test]
+fn a_refused_start_leaves_nothing_for_the_isr_to_latch() {
+    let _slot = slot();
+    let mut io = held();
+    let n = 4;
+    let c = channel_base(n);
+    let mut state = State::Idle;
+    let source = BusAddr(BusAddr::SRAM);
+    let destination = BusAddr(BusAddr::SRAM + 0x100);
+    io.regs.insert(c + ch::INTSTATUS, int::DMA_TFR_DONE);
+    io.refuse_ack = true;
+    assert_eq!(
+        start_block::<0>(&mut io, n, &mut state, source, destination, 32),
+        Err(Error::Recovering)
+    );
+    assert_eq!(io.read(BASE + common::INTSTATUS), 0);
+    assert_eq!(Irq::<0>::status(n), 0);
+
+    io.refuse_ack = false;
+    start_block::<0>(&mut io, n, &mut state, source, destination, 32).unwrap();
+    assert_eq!(
+        io.read(c + ch::INTSIGNAL_ENA) & int::TERMINAL,
+        int::TERMINAL
+    );
+    io.stop(n, int::DMA_TFR_DONE);
+    assert_eq!(observe::<0>(&mut io, n, &mut state, &mut 0), Some(Ok(())));
+}
+
+#[test]
 fn start_arms_before_chen_and_retains_fault_until_stop_proof() {
+    let _slot = slot();
     let mut io = held();
     io.refuse_stop = true;
     let n = 1;
