@@ -65,7 +65,9 @@ pub use pool::{Lease, Pool};
 pub use ring::ExperimentalRingDma;
 
 const CLEANUP_US: u32 = 999;
-/// Device looks before a wait reports that no interrupt will follow.
+/// Device looks before a wait reports that no interrupt will follow. One settles a bit that
+/// latched during the last clear. The rest only bound the spin: no stall has been measured,
+/// and a permanent one fails for any count.
 const RECHECKS: u8 = 8;
 const POLLING: u8 = 2;
 
@@ -494,7 +496,8 @@ impl<const N: u8, G: Gate, const CORE: u8> Channel<N, G, CORE> {
         Ok(())
     }
 
-    /// Recheck a stop, including one left behind by a forgotten transfer.
+    /// Recheck a stop, including one left behind by a forgotten transfer. On an idle channel
+    /// it clears a fault that latched after the last transfer, which refuses starts as `Busy`.
     /// A forgotten SRAM or RX transfer can still be sent a graceful disable request.
     /// Returns success only after the channel's terminal status has been acknowledged.
     /// A retained TX claim refuses channel recovery. Use the TX endpoint to halt its SM.
@@ -505,19 +508,8 @@ impl<const N: u8, G: Gate, const CORE: u8> Channel<N, G, CORE> {
 
     fn recover(&mut self, io: &mut impl Registers) -> Result<(), Error> {
         self.gate.prepare_recovery(io)?;
-        if self.state == State::Idle {
-            return if enabled(io, N) {
-                Err(Error::Busy)
-            } else {
-                self.gate.check()
-            };
-        }
-        let _ = request_stop::<CORE>(io, N, &mut self.state, Error::Cancelled, &mut 0);
-        match self.state {
-            State::Idle => self.gate.check(),
-            State::Aborted => Err(Error::Quarantined(terminal_status::<CORE>(io, N))),
-            _ => Err(Error::Recovering),
-        }
+        recover_channel::<CORE>(io, N, &mut self.state)?;
+        self.gate.check()
     }
 }
 
@@ -689,6 +681,7 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
         end: Deadline,
     ) -> Result<(), Error> {
         let mut context = wait.thread_context()?;
+        Irq::<CORE>::admit()?;
         if !self.expects_irq()
             && let Some(result) = self.step(&mut Mmio)
         {
@@ -845,6 +838,15 @@ impl<const CORE: u8> Drop for RawTransfer<'_, CORE> {
     }
 }
 
+/// Status that a start may not clear.
+const LATE: u32 = int::ALL_ERR | int::CH_ABORTED;
+
+#[rp1_rt::cold]
+fn disarm(io: &mut impl Registers, c: usize) -> Error {
+    io.write_relaxed(c + ch::INTSIGNAL_ENA, 0);
+    Error::Busy
+}
+
 // Keep the early returns in both macros to preserve the SRAM-only image size.
 macro_rules! prepare_block {
     ($io:ident, $n:ident, $state:ident, $c:ident, $src:expr, $dst:expr, $last:expr) => {
@@ -865,7 +867,9 @@ macro_rules! prepare_block {
 
 macro_rules! enable_block {
     ($io:ident, $n:ident, $state:ident, $c:ident, $phase:expr $(, $before_enable:expr)?) => {{
-        $io.write_relaxed($c + ch::INTCLEAR, int::ALL);
+        // A fault or abort that latched after the last block retired is not stale. It stays
+        // and refuses the start below.
+        $io.write_relaxed($c + ch::INTCLEAR, !LATE);
         $io.write_relaxed(
             $c + ch::INTSTATUS_ENA,
             int::TERMINAL | int::CH_SUSPENDED,
@@ -885,12 +889,10 @@ macro_rules! enable_block {
         $io.write_relaxed($c + ch::INTSIGNAL_ENA, signal);
         // CH_INTSIGNAL_ENA is ignored once CHEN is set, so the device must hold it first.
         if CORE < POLLING && $io.read($c + ch::INTSIGNAL_ENA) & int::TERMINAL != signal {
-            $io.write_relaxed($c + ch::INTSIGNAL_ENA, 0);
-            return Err(Error::Busy);
+            return Err(disarm($io, $c));
         }
-        $(if let Err(error) = $before_enable {
-            $io.write_relaxed($c + ch::INTSIGNAL_ENA, 0);
-            return Err(error);
+        $(if $before_enable.is_err() {
+            return Err(disarm($io, $c));
         })?
         *$state = State::Active;
         $io.write(
@@ -1040,22 +1042,62 @@ fn acknowledge_status<const CORE: u8>(io: &mut impl Registers, n: u8, status: u3
 }
 
 /// Clear only judged bits, then judge any that latched meanwhile. Returns every bit seen.
-fn clear_status(io: &mut impl Registers, c: usize, mut status: u32) -> Result<u32, u32> {
-    for _ in 0..2 {
-        io.write_relaxed(c + ch::INTCLEAR, status);
-        // Order the channel's earlier SRAM writes before later CPU accesses.
-        rp1_proto::barrier();
-        let left = io.read(c + ch::INTSTATUS);
-        if left == 0 {
-            return Ok(status);
-        }
-        status |= left;
-        // An abort keeps its status until it is acknowledged explicitly.
-        if left & int::CH_ABORTED != 0 {
-            break;
-        }
+fn clear_status(io: &mut impl Registers, c: usize, status: u32) -> Result<u32, u32> {
+    match clear_once(io, c, status) {
+        0 => Ok(status),
+        left => clear_late_status(io, c, status | left, left),
     }
-    Err(status)
+}
+
+fn clear_once(io: &mut impl Registers, c: usize, status: u32) -> u32 {
+    io.write_relaxed(c + ch::INTCLEAR, status);
+    // Order the channel's earlier SRAM writes before later CPU accesses.
+    rp1_proto::barrier();
+    io.read(c + ch::INTSTATUS)
+}
+
+#[rp1_rt::cold]
+fn clear_late_status(
+    io: &mut impl Registers,
+    c: usize,
+    status: u32,
+    left: u32,
+) -> Result<u32, u32> {
+    // An abort keeps its status until it is acknowledged explicitly.
+    if left & int::CH_ABORTED != 0 {
+        return Err(status);
+    }
+    match clear_once(io, c, status) {
+        0 => Ok(status),
+        left => Err(status | left),
+    }
+}
+
+#[rp1_rt::cold]
+fn recover_channel<const CORE: u8>(
+    io: &mut impl Registers,
+    n: u8,
+    state: &mut State,
+) -> Result<(), Error> {
+    if *state != State::Idle {
+        let _ = request_stop::<CORE>(io, n, state, Error::Cancelled, &mut 0);
+    } else if enabled(io, n) {
+        return Err(Error::Busy);
+    }
+    let status = terminal_status::<CORE>(io, n);
+    match *state {
+        State::Idle => {}
+        State::Aborted => return Err(Error::Quarantined(status)),
+        State::Active | State::Stopping => return Err(Error::Recovering),
+    }
+    match status {
+        0 => Ok(()),
+        status if status & int::CH_ABORTED != 0 => Err(Error::Quarantined(status)),
+        // It latched after the last block retired.
+        status => acknowledge_status::<CORE>(io, n, status)
+            .map(drop)
+            .ok_or(Error::Recovering),
+    }
 }
 
 #[rp1_rt::cold]

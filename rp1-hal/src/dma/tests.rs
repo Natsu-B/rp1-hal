@@ -559,6 +559,37 @@ fn a_fault_that_latches_before_the_status_clear_decides_the_outcome() {
 }
 
 #[test]
+fn a_start_does_not_erase_a_fault_that_latched_after_retirement() {
+    let mut io = running();
+    io.stuck = true;
+    let mut channel = channel::<2>();
+    let src = BusAddr(BusAddr::SRAM);
+    let dst = BusAddr(src.0 + 128);
+    let isr = channel_base(2) + ch::INTSTATUS;
+    for status in [int::SRC_DEC_ERR, int::CH_ABORTED] {
+        io.regs.insert(isr, status);
+        let writes = io.writes.len();
+        for _ in 0..2 {
+            assert_eq!(
+                start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64),
+                Err(Error::Busy)
+            );
+        }
+        assert_eq!(io.read(isr), status);
+        assert!(!io.writes[writes..].contains(&(channel_base(2) + ch::INTCLEAR, int::ALL)));
+        let expected = match status {
+            int::CH_ABORTED => Err(Error::Quarantined(status)),
+            _ => Ok(()),
+        };
+        assert_eq!(channel.recover(&mut io), expected);
+    }
+    assert_eq!(channel.acknowledge_abort(&mut io), Ok(()));
+    // A late terminal bit of a finished block is harmless.
+    io.regs.insert(isr, int::CH_DISABLED);
+    start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+}
+
+#[test]
 fn abort_is_not_a_drain_even_with_chen_clear() {
     let mut io = running();
     io.stuck = true;

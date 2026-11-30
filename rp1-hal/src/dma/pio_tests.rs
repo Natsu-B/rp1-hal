@@ -291,7 +291,7 @@ fn a_refused_request_latch_disarms_the_channel() {
         program_block::<0, _>(&mut io, 5, &mut state, block, Phase::RequestAck, |_| {
             Err(Error::Recovering)
         }),
-        Err(Error::Recovering)
+        Err(Error::Busy)
     );
     assert_eq!(state, State::Idle);
     assert_eq!(reg(&io, channel_base(5) + ch::INTSIGNAL_ENA), 0);
@@ -689,6 +689,30 @@ fn an_ack_fault_with_an_immediate_stop_is_never_a_success() {
 }
 
 #[test]
+fn a_fault_that_latches_before_the_ack_quarantines_the_request() {
+    let mut io = fake();
+    let mut ch = channel();
+    let pool = pool::fake_pool::<1>();
+    let mut lease = pool.lease(0, 36).unwrap();
+    let mut held = false;
+    let transfer = ch
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(false, 0), None)
+        .unwrap();
+    let mut transfer = ManuallyDrop::new(transfer);
+    let c = channel_base(0);
+    io.regs.insert(c + ch::STATUS_H, 1);
+    io.stop(0, int::DMA_TFR_DONE);
+    assert_eq!(transfer.poll(&mut io), None);
+    io.regs.insert(c + ch::STATUS_H, 0);
+    io.regs.insert(c + ch::INTSTATUS, int::SRC_DEC_ERR);
+    let quarantined = Error::Quarantined(int::SRC_DEC_ERR);
+    assert_eq!(transfer.poll(&mut io), Some(Err(quarantined)));
+    transfer.release_on_drop(&mut io);
+    let _ = transfer;
+    assert!(held && lease.is_quarantined());
+}
+
+#[test]
 fn an_aborted_ack_stays_quarantined() {
     let mut io = fake();
     let held = with_ack(&mut io, |io, transfer| {
@@ -983,7 +1007,7 @@ fn tx_cancel_drains_with_dreq_and_retires_the_request_before_reuse() {
         assert_eq!(io.tx_drain_words, 2);
         assert_eq!(io.read(sm_reg(0, 0x18)), 0);
         let deadline = Deadline::at(Instant::from_ticks(io.now + 100));
-        assert_eq!(transfer.wait_stop(&mut io, deadline), Ok(()));
+        assert_eq!(transfer.settle_until(&mut io, deadline, true), Ok(()));
         assert_eq!(io.tx_drain_words, 0);
         assert_eq!(io.read(sm_reg(0, 8)), 1 << 17);
         assert_eq!(io.read(sm_reg(0, PINCTRL)), (1 << 29) | (12 << 10));

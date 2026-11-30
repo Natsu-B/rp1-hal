@@ -129,7 +129,8 @@ bits that were judged. Bits that latch during it are merged into the outcome.
 Unconfirmed stops and forced aborts retain their quarantine. The PIO request ACK
 is a second block with its own delivery and proof.
 A start is refused before its signal is armed if the channel still shows status,
-and before CHEN unless the signal enable reads back.
+and before CHEN unless the signal enable reads back. It does not clear a fault or
+abort that latched after the last block retired. `try_recover` acknowledges a fault.
 
 `Transfer::wait` and `PioTransfer::wait` use the declaring core's IRQ capability,
 its `WaitTimer`, and an absolute deadline. The wait uses WFE until the ISR holds new
@@ -138,8 +139,9 @@ latched before the wait is probed at once.
 
 `completed(&irq).await` is the async form of the same wait. For PIO it covers the
 payload, the request ACK and retirement. `Ok`, `Bus` and `Cancelled` are proven
-outcomes, and `try_reclaim` then returns the claims. A TX still needs its
-[reclaim conditions](#pio-fifos). Poll in unmasked thread mode using an IRQ-safe
+outcomes. Dropping the handle then returns the claims, and `try_reclaim` returns them
+with the same outcome. A TX still needs its [reclaim conditions](#pio-fifos). A transfer
+whose data was complete before `cancel_until` proved it idle still reports `Cancelled`. Poll in unmasked thread mode using an IRQ-safe
 waker. Any other context is refused before the device is touched. Dropping the
 future removes its waker and leaves the transfer running.
 
@@ -279,7 +281,8 @@ refuse a retired TX until the SM is halted and the TX FIFO is empty. If the
 handle is dropped or forgotten with a claim outstanding,
 `Channel::is_quarantined()` reports a claim that will remain held until
 firmware reload. The lease, FIFO and TX SM stay reserved too. Dropping a
-transfer takes one cancellation step and stops a request ACK that is still running.
+transfer takes one cancellation step. It gives a running request ACK up to 20 µs and
+then stops it.
 A full TX FIFO usually needs repeated drain steps and stays quarantined on
 drop. Use `cancel_until` and reclaim explicitly when reuse is required.
 If the transfer was forgotten, call `PioTx::stop()` to halt the still-owned SM.

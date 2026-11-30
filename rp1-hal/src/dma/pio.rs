@@ -1,7 +1,7 @@
 use super::{
-    __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, Lease, POLLING,
-    RECHECKS, RawTransfer, State, channel_base, enabled, irq::Phase, observe, program_block,
-    request_stop, terminal_status, wait_block,
+    __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, LATE, Lease,
+    POLLING, RECHECKS, RawTransfer, State, channel_base, enabled, irq::Phase, observe,
+    program_block, request_stop, terminal_status, wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
@@ -668,6 +668,10 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
                 if self.endpoint.is_tx() && io.read(channel_base(raw.n) + ch::STATUS_H) != 0 {
                     return Err(Error::Recovering);
                 }
+                let late = terminal_status::<CORE>(io, raw.n) & LATE;
+                if late != 0 {
+                    return Err(self.fail_ack(Error::Quarantined(late)));
+                }
                 // RP1 can retain an issued request after masking DREQ. Acknowledge
                 // it with a one-word SRAM self-copy while the lease is still held.
                 // Force one request before masking to cover an empty request latch.
@@ -697,8 +701,8 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         if *raw.state == State::Active && (stop || faulted) {
             let _ = request_stop::<CORE>(io, raw.n, raw.state, Error::Cancelled, &mut status);
         }
-        let failure = match *raw.state {
-            State::Idle if status & int::ALL_ERR != 0 => Error::Quarantined(status),
+        match *raw.state {
+            State::Idle if status & int::ALL_ERR != 0 => {}
             State::Idle if status & int::DMA_TFR_DONE != 0 => {
                 self.retirement = Retirement::Retired;
                 return Ok(());
@@ -707,17 +711,22 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
                 self.retirement = Retirement::Payload;
                 return Err(Error::Recovering);
             }
-            State::Aborted => Error::Quarantined(status),
+            State::Aborted => {}
             State::Active | State::Stopping => {
                 if faulted {
                     self.halt_tx();
                 }
                 return Err(Error::Recovering);
             }
-        };
-        self.retirement = Retirement::Failed(failure);
+        }
+        Err(self.fail_ack(Error::Quarantined(status)))
+    }
+
+    #[rp1_rt::cold]
+    fn fail_ack(&mut self, error: Error) -> Error {
+        self.retirement = Retirement::Failed(error);
         self.halt_tx();
-        Err(failure)
+        error
     }
 
     /// The last chance to return the claims: let a running ACK finish before stopping it.
@@ -726,13 +735,32 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
             return Err(Error::Recovering);
         }
         let end = Deadline::after_ticks(read_instant(io), DROP_ACK_US)?;
-        let result = wait_block(io, end, |io| match self.settle_ack(io, false) {
-            Err(Error::Recovering) => None,
-            result => Some(result),
-        });
-        match result {
-            Err(Error::Timeout) => self.stop_ack(io),
+        match self.settle_until(io, end, false) {
+            Err(Error::Recovering) => self.stop_ack(io),
             result => result,
+        }
+    }
+
+    /// Steps a cancellation or a running ACK until `end`.
+    #[rp1_rt::cold]
+    fn settle_until(
+        &mut self,
+        io: &mut impl Registers,
+        end: Deadline,
+        cancel: bool,
+    ) -> Result<(), Error> {
+        loop {
+            let remaining = end.check(read_instant(io));
+            let result = if cancel {
+                self.stop(io, Error::Cancelled)
+            } else {
+                self.settle_ack(io, false)
+            };
+            if result != Err(Error::Recovering) || remaining == Err(timer::Error::Timeout) {
+                return result;
+            }
+            remaining?;
+            core::hint::spin_loop();
         }
     }
 
@@ -829,18 +857,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         end: Deadline,
     ) -> Result<(), Error> {
         let _context = wait.thread_context()?;
-        self.wait_stop(io, end)
-    }
-
-    fn wait_stop(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
-        let result = wait_block(io, end, |io| match self.stop(io, Error::Cancelled) {
-            Err(Error::Recovering) => None,
-            result => Some(result),
-        });
-        match result {
-            Err(Error::Timeout) => Err(Error::Recovering),
-            result => result,
-        }
+        self.settle_until(io, end, true)
     }
 
     fn finish_cancel(
@@ -869,6 +886,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         end: Deadline,
     ) -> Result<(), Error> {
         let mut context = wait.thread_context()?;
+        Irq::<CORE>::admit()?;
         if !self.expects_irq()
             && let Some(result) = self.step(&mut Mmio)
         {
