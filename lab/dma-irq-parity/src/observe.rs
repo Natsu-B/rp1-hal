@@ -97,12 +97,7 @@ pub(super) fn observe_irq(dispatch: impl FnOnce() -> u16) {
         return super::register_diagnostic::interrupt();
     }
     let (entry, arrival) = (cycles(), tick());
-    let ack = || score::Registers {
-        source: source(0),
-        enabled: read(BASE + common::CHEN) & 1 != 0,
-        done: status(0) & int::DMA_TFR_DONE != 0,
-    };
-    ACK.irq(ack, cycles);
+    ACK.irq(registers, cycles);
     #[cfg(feature = "register-diagnostic")]
     ENTRIES.store(ENTRIES.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     let expected = read(BASE + common::INTSTATUS) & EXCHANGE.command.load(Ordering::Acquire) & 0xff;
@@ -151,9 +146,13 @@ pub(super) fn fault_chen() -> u32 {
     FAULT_CHEN.load(Ordering::Relaxed)
 }
 
-/// CH_SAR, the low word of the block's source.
-pub(super) fn source(n: u8) -> u32 {
-    read(channel(n) + ch::SAR)
+/// Channel 0, with the low word of its block's source.
+pub(super) fn registers() -> score::Registers {
+    score::Registers {
+        source: read(channel(0) + ch::SAR),
+        enabled: read(BASE + common::CHEN) & 1 != 0,
+        done: status(0) & int::DMA_TFR_DONE != 0,
+    }
 }
 
 /// Payload and request ACK deliveries of IRQ40 for this channel.

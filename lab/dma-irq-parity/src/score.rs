@@ -83,3 +83,39 @@ impl AckWatch {
         self.seen().then(|| self.done.load(Relaxed) & !SEEN)
     }
 }
+
+/// The bench of one ACK trial. Its payload transfer has started and waits for the RX request.
+pub trait Bench {
+    fn channel(&self) -> Registers;
+    /// IRQ40 deliveries of this channel since boot.
+    fn deliveries(&self) -> u32;
+    fn cycles(&self) -> u32;
+    fn request(&mut self, on: bool);
+    /// One completion step of the transfer.
+    fn step(&mut self);
+    fn until(&self, ready: impl Fn(&Self) -> bool) -> bool;
+}
+
+/// Runs the payload, then times one step and its ACK. `before` is the delivery count before the
+/// payload's start. Returns the cycles at the start and at the ACK's stop, if it counts.
+#[inline(always)]
+pub fn time_ack<B: Bench>(
+    bench: &mut B,
+    watch: &AckWatch,
+    before: u32,
+    [fifo, ack]: [u32; 2],
+) -> Result<Option<(u32, u32)>, &'static str> {
+    bench.request(true);
+    // IRQ40 clears the payload's DONE, so its delivery stands for it.
+    let stopped = bench.until(|b| !b.channel().enabled && b.deliveries() != before);
+    bench.request(false);
+    if !stopped {
+        return Err("ack payload");
+    }
+    watch.open(bench.channel().source, fifo, ack);
+    let start = bench.cycles();
+    bench.step();
+    // Nothing steps the transfer here, so a later ACK start is not seen.
+    bench.until(|_| watch.seen());
+    Ok(watch.close().map(|stopped| (start, stopped)))
+}

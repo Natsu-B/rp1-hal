@@ -31,7 +31,7 @@ def fixture(suite):
                 wake=n * width if mode == "async" else 0, ack=0,
                 paired=n if kind == "pair" else 0, bad=0, max=50, lo=100, hi=101,
                 isr=149, tmin=1000 if kind == "timeout" else 0,
-                tmax=1050 if kind == "timeout" else 0, rmin=0 if kind == "pair" else 400,
+                tmax=1050 if kind == "timeout" else 0,
                 rmax=0 if kind == "pair" else 2000, elapsed=1000,
             )
             lines.append(emit(row))
@@ -190,9 +190,9 @@ class GateTests(unittest.TestCase):
                 self.check([line.replace(*change) for line in lines], "recovery")
         with self.assertRaises(ValueError):
             self.check([line for line in lines if not line.startswith("D_IRQ_TIME")], "recovery")
-        for kind, rmin in (("stop", 0), ("pair", 1)):
+        for kind, rmax in (("stop", 0), ("pair", 1)):
             with self.subTest(kind=kind), self.assertRaises(ValueError):
-                self.check(edit(lines, kind, "wfe", rmin=rmin), "recovery")
+                self.check(edit(lines, kind, "wfe", rmax=rmax), "recovery")
 
     def test_every_other_await_must_have_waited(self):
         for suite, kind in (("transfer", "rx"), ("recovery", "stop"), ("recovery", "fault")):

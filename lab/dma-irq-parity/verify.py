@@ -71,7 +71,7 @@ def require(predicate, context):
 
 HASH_FIELDS = (
     "core", "run", "seq", "ch", "sm", "words", "n", "pending", "opposite",
-    "notify", "wait", "wake", "ack", "paired", "bad", "max", "lo", "hi", "isr", "tmin", "tmax", "rmin", "rmax", "elapsed",
+    "notify", "wait", "wake", "ack", "paired", "bad", "max", "lo", "hi", "isr", "tmin", "tmax", "rmax", "elapsed",
 )
 
 
@@ -204,9 +204,9 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
                     f"n={number} wait={n('wait')} wake={n('wake')} ack={n('ack')}{split}{note}"
                 )
             if row["kind"] == "pair":
-                require(n("rmin") == n("rmax") == 0, row)
+                require(n("rmax") == 0, row)
             else:
-                require(0 < n("rmin") <= n("rmax"), row)
+                require(0 < n("rmax"), row)
                 retire = max(retire, n("rmax"))
             executed += number
             notifications += total

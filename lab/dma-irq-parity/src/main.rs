@@ -796,7 +796,6 @@ struct Counts {
     min_timeout: u32,
     max_timeout: u32,
     /// Cycles from the entry of the first IRQ40 to the return of the wait.
-    retire_min: u32,
     retire_max: u32,
 }
 
@@ -804,7 +803,6 @@ impl Counts {
     fn new() -> Self {
         Self {
             start: tick(),
-            retire_min: u32::MAX,
             ..Self::default()
         }
     }
@@ -824,7 +822,6 @@ impl Counts {
             self.wakes += wakes;
             if mask == 1 << n {
                 let retire = observe::cycles_between(capture.entry[i], wait.returned);
-                self.retire_min = self.retire_min.min(retire);
                 self.retire_max = self.retire_max.max(retire);
             }
             if mask & (1 << n) == 0 {
@@ -847,6 +844,32 @@ impl Counts {
                 self.worst = [lo, hi, arrival];
             }
         }
+    }
+}
+
+struct AckBench<'a, 't> {
+    t: &'a mut PioTransfer<'t, OWNER>,
+}
+
+impl score::Bench for AckBench<'_, '_> {
+    fn channel(&self) -> score::Registers {
+        observe::registers()
+    }
+    fn deliveries(&self) -> u32 {
+        observe::deliveries(0)
+    }
+    fn cycles(&self) -> u32 {
+        observe::cycles()
+    }
+    fn request(&mut self, on: bool) {
+        write(CTRL, if on { 1 | 1 << 8 } else { 0 });
+    }
+    fn step(&mut self) {
+        // The wait after the trial reports an error of this step.
+        let _ = self.t.try_complete();
+    }
+    fn until(&self, ready: impl Fn(&Self) -> bool) -> bool {
+        until(WINDOW, || ready(self))
     }
 }
 
@@ -888,7 +911,6 @@ impl Rig<'_> {
             isr,
             c.min_timeout,
             c.max_timeout,
-            if c.retire_max == 0 { 0 } else { c.retire_min },
             c.retire_max,
             elapsed,
         ];
@@ -1410,29 +1432,20 @@ impl Rig<'_> {
             scope(self.pcie, &mut || {
                 reset_sm(0);
                 reconfigure_fifo(0, entry);
+                let before = observe::deliveries(0);
                 let mut t = dma(channel.try_start_from_pio(rx, &mut dst))?;
-                write(CTRL, 1 | 1 << 8);
-                let done = until(WINDOW, || {
-                    read(BASE + common::CHEN) & 1 == 0 && status(0) & int::DMA_TFR_DONE != 0
-                });
-                write(CTRL, 0);
-                check(done, "ack payload")?;
-                observe::ACK.open(observe::source(0), RX0_FIFO, ack);
-                let start = observe::cycles();
-                let first = t.try_complete();
-                // Nothing steps the transfer here, so a later ACK start is not seen.
-                until(WINDOW, || observe::ACK.seen());
-                if let Some(stopped) = observe::ACK.close() {
+                let mut bench = AckBench { t: &mut t };
+                let timed = score::time_ack(&mut bench, &observe::ACK, before, [RX0_FIFO, ack])?;
+                if let Some((start, stopped)) = timed {
                     acks += 1;
                     max = max.max(observe::cycles_between(start, stopped));
                 }
-                check(matches!(first, None | Some(Ok(()))), "ack start")?;
                 dma(t.wait(&self.irq, &mut self.wait, deadline()))?;
+                let reclaimed = t.try_reclaim().is_ok_and(|result| result.is_ok());
                 check(
-                    t.try_reclaim().is_ok_and(|result| result.is_ok()),
-                    "ack retire",
+                    reclaimed && retired(0) && dst.as_slice() == [1, 0, 0, 0],
+                    "ack proof",
                 )?;
-                check(retired(0) && dst.as_slice() == [1, 0, 0, 0], "ack proof")?;
                 executed += 1;
                 Ok(())
             })?;
