@@ -269,7 +269,7 @@ fn a_missing_request_ack_leaves_the_lease_and_fifo_quarantined() {
     assert_eq!(transfer.terminal_status(), int::DMA_TFR_DONE);
     io.refuse_stop = true;
     let end = Deadline::at(Instant::from_ticks(io.now + 5));
-    assert_eq!(transfer.wait_accepted(&mut io, end), Err(Error::Recovering));
+    assert_eq!(transfer.wait_accepted(&mut io, end), Err(Error::Timeout));
     transfer.release_on_drop(&mut io);
     let _ = transfer;
     assert!(held && lease.is_quarantined());
@@ -403,7 +403,7 @@ fn a_cancelled_transfer_completes_through_its_await() {
 }
 
 #[test]
-fn rx_timeout_masks_request_before_stop_and_retains_late_outcome() {
+fn rx_polling_timeout_keeps_the_request_open_until_cancelled() {
     let mut io = fake();
     io.disable_status = DisableStatus::Late;
     let mut ch = channel();
@@ -414,10 +414,17 @@ fn rx_timeout_masks_request_before_stop_and_retains_late_outcome() {
         .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 1), None)
         .unwrap();
     let mut transfer = ManuallyDrop::new(transfer);
-    let deadline = Deadline::at(Instant::from_ticks(io.now + 8));
     let before = io.writes.len();
+    for _ in 0..2 {
+        let deadline = Deadline::at(Instant::from_ticks(io.now + 8));
+        assert_eq!(
+            transfer.wait_accepted(&mut io, deadline),
+            Err(Error::Timeout)
+        );
+    }
+    assert_eq!(io.writes.len(), before);
     assert_eq!(
-        transfer.wait_accepted(&mut io, deadline),
+        transfer.cancel(&mut io, Error::Cancelled),
         Err(Error::Recovering)
     );
     assert_eq!(io.writes[before], (0xf000_0108, 0));
@@ -425,10 +432,35 @@ fn rx_timeout_masks_request_before_stop_and_retains_late_outcome() {
     assert_eq!(transfer.poll(&mut io), None);
     io.deliver_disable(0);
     io.stop(0, int::DMA_TFR_DONE);
-    assert_eq!(transfer.poll(&mut io), Some(Err(Error::Timeout)));
+    assert_eq!(transfer.poll(&mut io), Some(Err(Error::Cancelled)));
     transfer.release_on_drop(&mut io);
     let _ = transfer;
     assert!(!held && !lease.is_quarantined());
+}
+
+#[test]
+fn tx_polling_timeout_leaves_the_waveform_running() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        let before = io.writes.len();
+        let end = Deadline::at(Instant::from_ticks(io.now + 10));
+        assert_eq!(transfer.wait_accepted(&mut io, end), Err(Error::Timeout));
+        assert_eq!(io.writes.len(), before);
+        assert_ne!(crate::read(0xf000_0000) & 1, 0);
+        assert!(transfer.tx.is_some() && *transfer.fifo_held);
+
+        io.stop(0, int::DMA_TFR_DONE);
+        let end = Deadline::at(Instant::from_ticks(io.now + 10));
+        assert_eq!(transfer.wait_accepted(&mut io, end), Ok(()));
+        assert_ne!(crate::read(0xf000_0000) & 1, 0);
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+        assert!(!ch.is_quarantined() && !lease.is_quarantined());
+    });
 }
 
 #[test]
@@ -459,7 +491,7 @@ fn late_stop_proof_and_forget_do_not_release_claims() {
 
 #[test]
 fn unproven_tx_stop_halts_outputs_and_retains_the_machine() {
-    for path in ["cancel", "timeout", "drop", "bus", "abort"] {
+    for path in ["cancel", "drop", "bus", "abort"] {
         with_running_tx(|mut tx| {
             let mut io = fake();
             io.refuse_stop = true;
@@ -476,10 +508,6 @@ fn unproven_tx_stop_halts_outputs_and_retains_the_machine() {
                     transfer.cancel(&mut io, Error::Cancelled),
                     Err(Error::Recovering)
                 ),
-                "timeout" => {
-                    let end = Deadline::at(Instant::from_ticks(io.now + 10));
-                    assert_eq!(transfer.wait_accepted(&mut io, end), Err(Error::Recovering));
-                }
                 "bus" => {
                     io.regs
                         .insert(channel_base(0) + ch::INTSTATUS, int::ALL_ERR);
@@ -530,10 +558,7 @@ fn tx_cancel_drains_with_dreq_and_retires_the_request_before_reuse() {
         assert_eq!(io.tx_drain_words, 2);
         assert_eq!(io.read(sm_reg(0, 0x18)), 0);
         let deadline = Deadline::at(Instant::from_ticks(io.now + 100));
-        assert_eq!(
-            transfer.wait_accepted(&mut io, deadline),
-            Err(Error::Cancelled)
-        );
+        assert_eq!(transfer.wait_stop(&mut io, deadline), Ok(()));
         assert_eq!(io.tx_drain_words, 0);
         assert_eq!(io.read(sm_reg(0, 8)), 1 << 17);
         assert_eq!(io.read(sm_reg(0, PINCTRL)), (1 << 29) | (12 << 10));
@@ -667,7 +692,7 @@ fn proven_tx_completion_allows_machine_reclamation() {
 }
 
 #[test]
-fn tx_ack_timeout_halts_the_machine_even_after_payload_done() {
+fn tx_ack_timeout_leaves_the_machine_running_until_drop() {
     with_running_tx(|mut tx| {
         let mut io = fake();
         let mut ch = channel();
@@ -678,11 +703,12 @@ fn tx_ack_timeout_halts_the_machine_even_after_payload_done() {
         io.accept_pio_request = false;
         io.refuse_stop = true;
         let end = Deadline::at(Instant::from_ticks(io.now + 10));
-        assert_eq!(transfer.wait_accepted(&mut io, end), Err(Error::Recovering));
-        assert_tx_halted();
+        assert_eq!(transfer.wait_accepted(&mut io, end), Err(Error::Timeout));
+        assert_ne!(crate::read(0xf000_0000) & 1, 0);
         transfer.release_on_drop(&mut io);
         let _ = transfer;
 
+        assert_tx_halted();
         assert!(ch.is_quarantined());
         assert!(lease.is_quarantined());
         assert!(tx.try_into_inner().is_err());

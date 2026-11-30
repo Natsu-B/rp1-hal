@@ -622,10 +622,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
             if let Some(result) = result {
                 raw.result.get_or_insert(result);
                 if let Err(error) = result {
-                    self.halt_tx();
-                    if matches!(error, Error::Bus(_)) {
-                        let _ = self.cancel(io, error);
-                    }
+                    self.stop_on_error(io, error);
                 }
             }
         }
@@ -636,6 +633,14 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
                 self.halt_tx();
                 Some(Err(error))
             }
+        }
+    }
+
+    #[rp1_rt::cold]
+    fn stop_on_error(&mut self, io: &mut impl Registers, error: Error) {
+        self.halt_tx();
+        if matches!(error, Error::Bus(_)) {
+            let _ = self.cancel(io, error);
         }
     }
 
@@ -759,7 +764,18 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         end: Deadline,
     ) -> Result<(), Error> {
         let _context = wait.thread_context()?;
-        self.wait_stop(io, end, Err(Error::Cancelled))
+        self.wait_stop(io, end)
+    }
+
+    fn wait_stop(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
+        let result = wait_block(io, end, |io| match self.stop(io, Error::Cancelled) {
+            Err(Error::Recovering) => None,
+            result => Some(result),
+        });
+        match result {
+            Err(Error::Timeout) => Err(Error::Recovering),
+            result => result,
+        }
     }
 
     fn finish_cancel(
@@ -818,55 +834,15 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     }
 
     /// Explicitly poll for completion against one absolute deadline in thread mode.
-    /// Stop and request retirement can take up to 1 ms after `end`.
-    /// A timeout remains the outcome if DONE arrives during cleanup.
-    /// A TX timeout halts the SM and attempts cancellation. `Recovering` leaves
-    /// the claims held when a stop cannot be proven.
+    /// A timeout has the same meaning as in [`Self::wait`]: the transfer keeps running
+    /// and its claims stay held. Only cancellation stops it.
     pub fn wait_polling(&mut self, end: Deadline) -> Result<(), Error> {
         rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
         self.wait_accepted(&mut Mmio, end)
     }
 
     fn wait_accepted(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
-        let raw = &mut *self.raw;
-        let result = raw.result.unwrap_or_else(|| {
-            wait_block(io, end, |io| {
-                observe::<CORE>(io, raw.n, raw.state, &mut raw.terminal_status)
-            })
-        });
-        raw.result.get_or_insert(result);
-        let cleanup = Deadline::after_ticks(read_instant(io), CLEANUP_US)?;
-        let stopped = self.wait_stop(io, cleanup, result);
-        if stopped.is_err() {
-            self.halt_tx();
-        }
-        self.finish_cancel(io, cleanup, stopped)?;
-        result
-    }
-
-    fn wait_stop(
-        &mut self,
-        io: &mut impl Registers,
-        end: Deadline,
-        result: Result<(), Error>,
-    ) -> Result<(), Error> {
-        wait_block(io, end, |io| {
-            let status = match result {
-                Ok(()) => self.retire(io),
-                Err(error) => self.stop(io, error),
-            };
-            match status {
-                Err(Error::Recovering) => None,
-                status => Some(status),
-            }
-        })
-        .map_err(|error| {
-            if error == Error::Timeout {
-                Error::Recovering
-            } else {
-                error
-            }
-        })
+        wait_block(io, end, |io| self.poll(io))
     }
 
     /// Channel interrupt status captured before the terminal ACK.

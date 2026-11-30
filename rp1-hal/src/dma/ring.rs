@@ -100,7 +100,7 @@ pub(super) fn copy_scratch(
     let mut scratch = ManuallyDrop::new(scratch);
     let started = start_block::<POLLING>(io, n, state, source, destination, len);
     let result = match started {
-        Ok(()) => RawTransfer::<POLLING>::new(n, state).wait_accepted(io, end),
+        Ok(()) => RawTransfer::<POLLING>::new(n, state).wait_or_stop(io, end),
         Err(error) => Err(error),
     };
     if started.is_err() || *state == State::Idle {

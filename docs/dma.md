@@ -62,6 +62,10 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
 - `copy_polling(&mut src, &mut dst, duration)` and `Transfer::wait_polling(end)` explicitly
   poll in thread mode. `wait_polling` uses
   an absolute `Deadline`. Completion already visible at that deadline wins.
+- A timeout means the same in `wait` and `wait_polling`, for SRAM, raw and PIO transfers.
+  The block keeps running and its claims stay held, so the caller can wait again. Only
+  `try_cancel`, `cancel_until`, a fault or Drop request a stop. `copy_polling` never hands
+  out its transfer, so it also requests the stop on timeout.
 - If a transfer is forgotten or dropped without a stop proof, both leases yield empty
   slices and reject new ranges and DMA admission. Dropping those leases preserves the
   claims. Use `is_quarantined` to inspect a lease after its borrow ends.
@@ -70,10 +74,11 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   stop proves local engine quiescence. Remote write drain, outbound window stability and
   publish ordering need independent proof. Retire the remote mapping for the epoch if
   that proof is unavailable.
-- `Bus(CH_INTSTATUS)` reports a bus fault. `Timeout` reports an elapsed transfer deadline.
-  If stop remains uncertain, polling reports `Recovering`; an external forced abort
-  reports `Aborted`. An explicit transfer retains its first fault or deadline error
-  for `try_reclaim`. `try_recover` requests graceful disable if forgotten work is
+- `Bus(CH_INTSTATUS)` reports a bus fault. `Timeout` reports an elapsed wait deadline.
+  If the stop remains uncertain, cancellation, `copy_polling` and a faulted SRAM
+  `wait_polling` report `Recovering`.
+  An external forced abort reports `Aborted`. An explicit transfer retains its first
+  fault or cancellation for `try_reclaim`. `try_recover` requests graceful disable if forgotten work is
   active and checks the channel before reuse.
 - Programming (DOC, Linux `dw-axi-dmac` with the RP1 DT properties): 8-channel register map
   (`CHEN` write enables at bit 8), `CFG2` layout (`snps,dma-targets = <64>`), contiguous
@@ -184,7 +189,9 @@ and contain a whole number of 32-bit words.
 let mut dma = p.dma.init_pio(&clocks)?;
 let mut rx = rx.into_dma();
 let mut transfer = dma.ch0.try_start_from_pio(&mut rx, &mut dst)?;
-let _ = transfer.wait_polling(end);
+if transfer.wait_polling(end) == Err(Error::Timeout) {
+    let _ = transfer.cancel_until(&mut p.wait_timer, cancel_end);
+}
 match transfer.try_reclaim() {
     Ok(Ok(())) => consume(dst.as_slice()),
     Ok(Err(error)) => report(error),
@@ -242,13 +249,9 @@ A full TX FIFO usually needs repeated drain steps and stays quarantined on
 drop. Use `cancel_until` and reclaim explicitly when reuse is required.
 If the transfer was forgotten, call `PioTx::stop()` to halt the still-owned SM.
 
-On timeout, `wait_polling` takes the same cancellation path
-and may spend up to 1 ms past `end` on stop and request retirement. It returns
-`Timeout` if cleanup proves retirement within budget, even if DONE arrived
-during cleanup. An unproven stop returns `Recovering`.
-
-Application completion uses `try_complete` or explicit `wait_polling`.
-The IRQ40 lab path uses the same stop and request-retirement proof.
+`wait` and `wait_polling` both cover the payload and the request retirement
+before `end`. A timeout in either phase leaves the TX SM running. Use
+`cancel_until` to halt it.
 
 The register model checks thresholds 15 for the joined TX FIFO and 31 for
 forced TX request retirement. Gate D exercises split FIFO transfers.

@@ -13,6 +13,9 @@ STATIC
   and the `try_complete` or `wait` that had to follow it. It returns the proven
   outcome, including the PIO request ACK. A fault or cancellation with an
   unproven stop stays pending until the channel reports again.
+- **STATIC.** `wait_polling` no longer cancels on timeout. Like `wait`, it keeps the
+  transfer and its claims. Call `cancel_until` to stop it. `copy_polling` still stops
+  its own copy.
 
 - Owned bank-0 GPIO pins expose `pad_config` and `set_pad_config` for pull, drive strength,
   slew rate and Schmitt trigger settings. Use `into_input_with_pad` or `into_output_with_pad`

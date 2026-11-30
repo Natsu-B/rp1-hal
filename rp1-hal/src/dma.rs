@@ -556,7 +556,7 @@ fn copy_leases<const CORE: u8>(
     clock_current(&mut Mmio)?;
     end.check(Timer::new().now())?;
     let mut transfer = start_leased::<CORE>(&mut Mmio, n, state, src, dst)?;
-    transfer.raw.wait_accepted(&mut Mmio, end)
+    transfer.raw.wait_or_stop(&mut Mmio, end)
 }
 
 /// A running or quarantined local transfer. A cancelled destination may contain a
@@ -589,6 +589,7 @@ impl<const CORE: u8> Transfer<'_, CORE> {
     }
 
     /// Explicitly poll against one absolute deadline in thread mode.
+    /// A timeout has the same meaning as in [`Self::wait`].
     pub fn wait_polling(&mut self, end: Deadline) -> Result<(), Error> {
         self.raw.wait_polling(end)
     }
@@ -760,6 +761,8 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
     }
 
     /// Explicitly poll against one absolute deadline in thread mode.
+    /// A timeout leaves the block running, as in [`Self::wait`]. A fault requests
+    /// the stop, and returns `Recovering` while that stop is unproven.
     pub fn wait_polling(&mut self, end: Deadline) -> Result<(), Error> {
         rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
         self.wait_accepted(&mut Mmio, end)
@@ -778,7 +781,16 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
                 self.result = Some(Ok(()));
                 Ok(())
             }
+            Err(Error::Timeout) => Err(Error::Timeout),
             Err(error) => self.finish_error(io, error),
+        }
+    }
+
+    /// For a copy whose caller never gets the handle: a timeout also requests the stop.
+    fn wait_or_stop(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
+        match self.wait_accepted(io, end) {
+            Err(Error::Timeout) => self.finish_error(io, Error::Timeout),
+            result => result,
         }
     }
 

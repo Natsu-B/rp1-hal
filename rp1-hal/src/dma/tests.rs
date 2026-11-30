@@ -547,6 +547,71 @@ fn a_bus_error_requests_stop_then_reports_the_original_fault() {
 }
 
 #[test]
+fn a_polling_timeout_keeps_the_copy_running_and_its_leases_claimed() {
+    let mut io = running();
+    io.stuck = true;
+    let pool = pool::fake_pool::<2>();
+    let [mut src, mut dst] = pool.leases(64).unwrap();
+    let mut channel = channel::<2>();
+    let transfer =
+        start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut src, &mut dst).unwrap();
+    let mut transfer = core::mem::ManuallyDrop::new(transfer);
+    let before = io.writes.len();
+    let end = Deadline::after_ticks(read_instant(&mut io), 10).unwrap();
+    assert_eq!(
+        transfer.raw.wait_accepted(&mut io, end),
+        Err(Error::Timeout)
+    );
+    assert_eq!(io.writes.len(), before);
+    assert_eq!(*transfer.raw.state, State::Active);
+    io.stop(2, int::DMA_TFR_DONE);
+    let end = Deadline::after_ticks(read_instant(&mut io), 10).unwrap();
+    assert_eq!(transfer.raw.wait_accepted(&mut io, end), Ok(()));
+}
+
+#[test]
+fn a_completion_inside_the_timeout_stop_still_reports_the_timeout() {
+    let mut io = running();
+    io.stuck = true;
+    let mut channel = channel::<2>();
+    let src = BusAddr(BusAddr::SRAM);
+    let dst = BusAddr(src.0 + 128);
+    start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+    let mut transfer =
+        core::mem::ManuallyDrop::new(RawTransfer::<POLLING>::new(2, &mut channel.state));
+    io.stop(2, int::DMA_TFR_DONE);
+    assert_eq!(
+        transfer.finish_error(&mut io, Error::Timeout),
+        Err(Error::Timeout)
+    );
+    assert_eq!(*transfer.state, State::Idle);
+    assert_eq!(transfer.poll(&mut io), Some(Err(Error::Timeout)));
+}
+
+#[test]
+fn an_operation_that_owns_its_transfer_stops_it_on_timeout() {
+    for (refuse_stop, expected, state) in [
+        (false, Error::Timeout, State::Idle),
+        (true, Error::Recovering, State::Stopping),
+    ] {
+        let mut io = running();
+        io.stuck = true;
+        io.refuse_stop = refuse_stop;
+        let mut channel = channel::<2>();
+        let src = BusAddr(BusAddr::SRAM);
+        let dst = BusAddr(src.0 + 128);
+        start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+        let end = Deadline::after_ticks(read_instant(&mut io), 10).unwrap();
+        let mut transfer =
+            core::mem::ManuallyDrop::new(RawTransfer::<POLLING>::new(2, &mut channel.state));
+        assert_eq!(transfer.wait_or_stop(&mut io, end), Err(expected));
+        assert_eq!(*transfer.state, state);
+        assert_eq!(transfer.result, Some(Err(Error::Timeout)));
+        assert!(io.writes.contains(&(BASE + common::CHEN, 1 << 10)));
+    }
+}
+
+#[test]
 fn controller_rejects_busy_reserved_channel_then_retires_common_and_all_channel_status() {
     let mut io = running();
     io.regs.insert(BASE + common::CHEN, 1 << 7);
