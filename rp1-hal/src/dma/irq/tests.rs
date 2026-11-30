@@ -124,6 +124,27 @@ fn a_refused_start_leaves_nothing_for_the_isr_to_latch() {
 }
 
 #[test]
+fn a_start_needs_its_signal_readback_before_chen() {
+    let _slot = slot();
+    let mut io = held();
+    io.ignore_signal = true;
+    let n = 1;
+    let mut state = State::Idle;
+    let source = BusAddr(BusAddr::SRAM);
+    let destination = BusAddr(BusAddr::SRAM + 0x100);
+    assert_eq!(
+        start_block::<0>(&mut io, n, &mut state, source, destination, 32),
+        Err(Error::Recovering)
+    );
+    assert_eq!(state, State::Idle);
+    assert_eq!(io.read(BASE + common::CHEN), 0);
+    io.ignore_signal = false;
+    start_block::<0>(&mut io, n, &mut state, source, destination, 32).unwrap();
+    io.stop(n, int::DMA_TFR_DONE);
+    assert_eq!(observe::<0>(&mut io, n, &mut state, &mut 0), Some(Ok(())));
+}
+
+#[test]
 fn start_arms_before_chen_and_retains_fault_until_stop_proof() {
     let _slot = slot();
     let mut io = held();
@@ -319,11 +340,10 @@ fn disable_delivery_is_latched_and_request_ack_is_a_distinct_phase() {
     assert_eq!(f.irq(), 1 << n);
     assert_eq!(f.io.read(BASE + common::INTSTATUS), 0);
     assert_eq!(f.channel(n).status, int::CH_DISABLED);
-    assert!(f.dispatch.channels[n as usize].acknowledge(
-        &mut f.io,
-        channel_base(n),
-        int::CH_DISABLED
-    ));
+    assert_eq!(
+        f.dispatch.channels[n as usize].acknowledge(&mut f.io, channel_base(n), int::CH_DISABLED),
+        Some(int::CH_DISABLED)
+    );
     f.channel(n).phase = Phase::RequestAck;
     f.io.write(channel_base(n) + ch::INTSIGNAL_ENA, int::TERMINAL);
     f.io.stop(n, int::DMA_TFR_DONE);
@@ -437,35 +457,6 @@ fn an_unproven_stop_stays_pending_until_new_evidence() {
         waiting.poll(|| raw.poll(&mut io)),
         Poll::Ready(Err(Error::Bus(int::SRC_DEC_ERR)))
     );
-}
-
-#[test]
-fn status_latched_during_the_acknowledge_still_wakes_the_await() {
-    let _slot = slot();
-    let mut io = held();
-    let n = 5;
-    let mut state = State::Idle;
-    let (src, dst) = (BusAddr(BusAddr::SRAM), BusAddr(BusAddr::SRAM + 0x100));
-    start_block::<0>(&mut io, n, &mut state, src, dst, 32).unwrap();
-    let mut raw = ManuallyDrop::new(RawTransfer::<0>::new(n, &mut state));
-    let mut waiting = Await::new(n);
-    assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Pending);
-    io.stop(n, int::DMA_TFR_DONE);
-    isr(&mut io, n).unwrap();
-    // The readback still shows status, so this acknowledge cannot retire the block.
-    io.refuse_ack = true;
-    io.regs
-        .insert(channel_base(n) + ch::INTSTATUS, int::DMA_TFR_DONE);
-    assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Pending);
-    assert!(raw.in_flight());
-
-    io.refuse_ack = false;
-    io.regs
-        .insert(channel_base(n) + ch::INTSTATUS, int::CH_DISABLED);
-    assert_eq!(io.read(BASE + common::INTSTATUS), 1 << n);
-    assert!(isr(&mut io, n).is_none());
-    assert_eq!(waiting.wakes(), 2);
-    assert_eq!(waiting.poll(|| raw.poll(&mut io)), Poll::Ready(Ok(())));
 }
 
 #[test]

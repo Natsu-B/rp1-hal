@@ -36,6 +36,10 @@ pub(super) struct Fake {
     pub(super) tx_osr: u32,
     pub(super) tx_isr: u32,
     pub(super) dropped_writes: u32,
+    /// Status that the device latches just before the next status clear takes effect.
+    pub(super) status_before_clear: u32,
+    /// The device loses signal-enable writes.
+    pub(super) ignore_signal: bool,
 }
 impl Fake {
     pub(super) fn deliver_disable(&mut self, n: u8) {
@@ -115,6 +119,12 @@ impl Registers for Fake {
                 return;
             }
         }
+        if self.ignore_signal
+            && (channel_base(0)..channel_base(8)).contains(&a)
+            && (a - BASE) % CHANNEL_STRIDE == ch::INTSIGNAL_ENA
+        {
+            return;
+        }
         match a {
             _ if a == BASE + common::CHEN => {
                 for n in 0..8u8 {
@@ -150,11 +160,13 @@ impl Registers for Fake {
                 }
             }
             _ if a >= BASE + CHANNEL_BASE && (a - BASE) % CHANNEL_STRIDE == ch::INTCLEAR => {
+                let status = self
+                    .regs
+                    .entry(a - ch::INTCLEAR + ch::INTSTATUS)
+                    .or_default();
+                *status |= core::mem::take(&mut self.status_before_clear);
                 if !self.refuse_ack {
-                    *self
-                        .regs
-                        .entry(a - ch::INTCLEAR + ch::INTSTATUS)
-                        .or_default() &= !v;
+                    *status &= !v;
                 }
             }
             _ if a == BASE + common::COMMON_INTCLEAR => {
@@ -494,6 +506,35 @@ fn stale_or_late_status_requires_idle_and_ack_before_rearm() {
     assert_eq!(
         observe::<POLLING>(&mut io, 0, &mut channel.state, &mut 0),
         None
+    );
+}
+
+#[test]
+fn a_fault_that_latches_before_the_status_clear_decides_the_outcome() {
+    let mut io = running();
+    io.stuck = true;
+    let mut state = State::Idle;
+    let src = BusAddr(BusAddr::SRAM);
+    let dst = BusAddr(src.0 + 128);
+    start_block::<POLLING>(&mut io, 2, &mut state, src, dst, 64).unwrap();
+    io.stop(2, int::DMA_TFR_DONE);
+    io.status_before_clear = int::SRC_DEC_ERR;
+    let mut status = 0;
+    let both = int::DMA_TFR_DONE | int::SRC_DEC_ERR;
+    assert_eq!(
+        observe::<POLLING>(&mut io, 2, &mut state, &mut status),
+        Some(Err(Error::Bus(both)))
+    );
+    assert_eq!((state, status), (State::Idle, both));
+    assert_eq!(io.read(channel_base(2) + ch::INTSTATUS), 0);
+
+    start_block::<POLLING>(&mut io, 2, &mut state, src, dst, 64).unwrap();
+    io.stop(2, int::DMA_TFR_DONE);
+    io.status_before_clear = int::CH_ABORTED;
+    assert_eq!(observe::<POLLING>(&mut io, 2, &mut state, &mut 0), None);
+    assert_eq!(
+        observe::<POLLING>(&mut io, 2, &mut state, &mut 0),
+        Some(Err(Error::Aborted))
     );
 }
 

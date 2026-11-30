@@ -261,7 +261,7 @@ impl Registers for Mmio {
         crate::write(address, value);
     }
     fn write_relaxed(&mut self, address: usize, value: u32) {
-        unsafe { (address as *mut u32).write_volatile(value) };
+        crate::write_relaxed(address, value);
     }
 }
 impl Hardware for Mmio {

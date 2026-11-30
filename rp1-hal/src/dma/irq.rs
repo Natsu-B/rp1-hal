@@ -53,21 +53,17 @@ impl Completion {
     }
 
     // The waker stays for the next block: a PIO payload is followed by its request ACK.
-    fn acknowledge(&mut self, io: &mut impl Registers, c: usize, status: u32) -> bool {
+    fn acknowledge(&mut self, io: &mut impl Registers, c: usize, status: u32) -> Option<u32> {
         // The slot masks IRQ40 while comparing new evidence and retiring this block.
         if (self.status | io.read(c + ch::INTSTATUS)) & !status != 0 {
-            return false;
+            return None;
         }
+        // The line stays quiet on a failed clear: a stuck level would starve the thread.
         io.write_relaxed(c + ch::INTSIGNAL_ENA, 0);
-        io.write_relaxed(c + ch::INTCLEAR, int::ALL);
-        rp1_proto::barrier();
-        if io.read(c + ch::INTSTATUS) != 0 {
-            // A bit latched during the ACK is new evidence. Let it wake the waiter.
-            io.write(c + ch::INTSIGNAL_ENA, int::TERMINAL);
-            return false;
-        }
-        self.status = 0;
-        true
+        let cleared = clear_status(io, c, status);
+        // Keep bits that only this thread has read and cleared.
+        self.status = cleared.err().unwrap_or(0);
+        cleared.ok()
     }
 }
 
@@ -153,11 +149,11 @@ impl<const CORE: u8> Irq<CORE> {
         Self::channel(n, |channel| channel.status).unwrap_or(0)
     }
 
-    pub(super) fn acknowledge(io: &mut impl Registers, n: u8, status: u32) -> bool {
+    pub(super) fn acknowledge(io: &mut impl Registers, n: u8, status: u32) -> Option<u32> {
         Self::channel(n, |channel| {
             channel.acknowledge(io, channel_base(n), status)
         })
-        .unwrap_or(false)
+        .flatten()
     }
 
     /// # Safety

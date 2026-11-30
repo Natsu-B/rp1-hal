@@ -21,9 +21,10 @@
 //!
 //! # Ordering
 //! The Cortex-M3 has no data cache, so no cache maintenance is needed. Channel setup writes are
-//! posted without `dsb`; immediately before the channel-enable write a compiler fence + `dsb`
+//! posted without `dsb`. Before the channel is armed and enabled, a compiler fence + `dsb`
 //! ([`rp1_proto::barrier`]) completes every earlier CPU store to the source buffer and keeps
-//! the compiler from moving buffer stores past the enable. Completion is reported only after
+//! the compiler from moving buffer stores past the enable. An IRQ-backed start then reads the
+//! signal enable back before CHEN. Completion is reported only after
 //! `DMA_TFR_DONE` *and* the channel-enable bit cleared, followed by the same barrier.
 //! All blocks set `NonPosted_LastWrite_En` and explicitly select non-bufferable `AW_CACHE`.
 //! HYP: the final response covers earlier writes and establishes acceptance at the shared
@@ -480,7 +481,7 @@ impl<const N: u8, G: Gate, const CORE: u8> Channel<N, G, CORE> {
         }
         self.state = State::Aborted;
         self.gate.check()?;
-        if !acknowledge_status::<CORE>(io, N, status) {
+        if acknowledge_status::<CORE>(io, N, status).is_none() {
             return Err(Error::Recovering);
         }
         self.state = State::Idle;
@@ -852,6 +853,11 @@ macro_rules! enable_block {
             0
         };
         $io.write_relaxed($c + ch::INTSIGNAL_ENA, signal);
+        // CH_INTSIGNAL_ENA is ignored once CHEN is set, so the device must hold it first.
+        if CORE < POLLING && $io.read($c + ch::INTSIGNAL_ENA) & int::TERMINAL != signal {
+            $io.write_relaxed($c + ch::INTSIGNAL_ENA, 0);
+            return Err(Error::Recovering);
+        }
         $(if let Err(error) = $before_enable {
             $io.write_relaxed($c + ch::INTSIGNAL_ENA, 0);
             return Err(error);
@@ -966,22 +972,23 @@ fn observe<const CORE: u8>(
         return Some(Err(Error::Aborted));
     }
 
-    let fault = (status & int::ALL_ERR != 0).then_some(Err(Error::Bus(status)));
     if idle
         && status & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0
-        && acknowledge_status::<CORE>(io, n, status)
+        && let Some(status) = acknowledge_status::<CORE>(io, n, status)
     {
         *saved_status = status;
         let completed = *state == State::Active && status & int::DMA_TFR_DONE != 0;
         *state = State::Idle;
-        return Some(fault.unwrap_or(if completed {
+        return Some(if status & int::ALL_ERR != 0 {
+            Err(Error::Bus(status))
+        } else if completed {
             Ok(())
         } else {
             Err(Error::Cancelled)
-        }));
+        });
     }
     // A failed ACK is ambiguous. A later bare EN=0 is insufficient to rearm.
-    fault
+    (status & int::ALL_ERR != 0).then_some(Err(Error::Bus(status)))
 }
 
 fn terminal_status<const CORE: u8>(io: &mut impl Registers, n: u8) -> u32 {
@@ -994,15 +1001,31 @@ fn terminal_status<const CORE: u8>(io: &mut impl Registers, n: u8) -> u32 {
     }
 }
 
-fn acknowledge_status<const CORE: u8>(io: &mut impl Registers, n: u8, status: u32) -> bool {
+fn acknowledge_status<const CORE: u8>(io: &mut impl Registers, n: u8, status: u32) -> Option<u32> {
     if CORE < POLLING {
-        return Irq::<CORE>::acknowledge(io, n, status);
+        Irq::<CORE>::acknowledge(io, n, status)
+    } else {
+        clear_status(io, channel_base(n), status).ok()
     }
-    let c = channel_base(n);
-    io.write_relaxed(c + ch::INTCLEAR, int::ALL);
-    // Order the channel's earlier SRAM writes before later CPU accesses.
-    rp1_proto::barrier();
-    io.read(c + ch::INTSTATUS) == 0
+}
+
+/// Clear only judged bits, then judge any that latched meanwhile. Returns every bit seen.
+fn clear_status(io: &mut impl Registers, c: usize, mut status: u32) -> Result<u32, u32> {
+    for _ in 0..2 {
+        io.write_relaxed(c + ch::INTCLEAR, status);
+        // Order the channel's earlier SRAM writes before later CPU accesses.
+        rp1_proto::barrier();
+        let left = io.read(c + ch::INTSTATUS);
+        if left == 0 {
+            return Ok(status);
+        }
+        status |= left;
+        // An abort keeps its status until it is acknowledged explicitly.
+        if left & int::CH_ABORTED != 0 {
+            break;
+        }
+    }
+    Err(status)
 }
 
 #[rp1_rt::cold]
