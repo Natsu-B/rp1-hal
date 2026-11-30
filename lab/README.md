@@ -385,8 +385,8 @@ rp1-rt's configurable fault stub. `Hhard` is the bound of rp1-rt's HardFault pat
 An NMI handler other than the default one would add
 `Hnmi + F` on top; the platform enables no NMI source (HYP), so the default handler in the NMI
 slot is not counted. The platform bounds only `S_plat`; the user part `T + Σ H_p` has no bound
-here. rp1-build's `PLATFORM_STACK_MARGIN` (768 B) is that roundup for the largest `S_plat` of
-this workspace's firmware (732 B, STATIC 2026-11-25). rp1-build adds it to proc0's user stack,
+here. rp1-build's `PLATFORM_STACK_MARGIN` (768 B) is that roundup for the largest `S_plat` in
+the table below (740 B, STATIC 2026-12-01; 28 B left). rp1-build adds it to proc0's user stack,
 declared or default, and gives it to the linker as `__stack_margin0`: proc0's default stack is
 2816 B, and `stack = { proc0 = "1KiB" }` gives 1792 B.
 
@@ -435,19 +435,33 @@ nonce. For SCMI starvation, run `check-core-status.sh scmi "$NONCE"` after
 `LAB_FINAL_END` with `result=PASS` and both cores `Running` in the captured
 Linux output. These checks are STATIC until the next hardware run.
 
-STATIC (2026-11-25, release builds, rustc 1.99.1, bytes):
+STATIC (2026-12-01, release builds, rustc 1.99.1, bytes):
 
 | Firmware | `stack_static` | H57 | H53 | Hhard | Hfault | Hnmi | `S_plat` |
 |---|---|---:|---:|---:|---:|---:|---:|
-| examples/dual-core | PASS | 592 | 8 | 24 | 56 | none | 732 |
-| irq-proof | PASS | 440 | 8 | 24 | 56 | none | 580 |
-| irq-sweep | PASS | 440 | 8 | 24 | 56 | none | 580 |
-| pwm-loopback | PASS | 440 | 8 | 24 | 56 | none | 580 |
-| scmi-starvation | PASS | 440 | 8 | 24 | 56 | none | 580 |
-| shm-firmware (default) | PASS | 440 | 8 | 24 | 56 | none | 580 |
-| shm-firmware (ring-dma) | PASS | 440 | 8 | 24 | 56 | none | 580 |
+| examples/dual-core | PASS | 584 | 24 | 24 | 56 | none | 740 |
+| examples/peripherals | PASS | 432 | 8 | 24 | 56 | none | 572 |
+| servo-skeleton (default, `outputs`) | PASS | 432 | 24 | 24 | 56 | none | 588 |
+| ping-firmware (`link-wake`) | PASS | 584 | 24 | 24 | 56 | none | 740 |
+| irq-proof | PASS | 432 | 24 | 24 | 56 | none | 588 |
+| irq-sweep | PASS | 432 | 8 | 24 | 56 | none | 572 |
+| pwm-loopback | PASS | 432 | 8 | 24 | 56 | none | 572 |
+| scmi-starvation | PASS | 432 | 8 | 24 | 56 | none | 572 |
+| shm-firmware (default) | PASS | 432 | 24 | 24 | 56 | none | 588 |
+| shm-firmware (`ring-dma`) | PASS | 432 | 24 | 24 | 56 | none | 588 |
+| dma-irq-parity (profile `dma-irq-lab`) | FAIL `sp-above-entry` | - | - | - | - | - | unknown |
 
-Each image has `stack0=2816` and `margin=768`. Removing panic-time formatting resolved the
+dma-irq-parity is built for size: the compiler outlines function epilogues, which the tool does
+not follow. CI requires a bound of at most 768 B of every image with a size budget:
+
+```sh
+python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/release/dual-core
+# stack bound dual-core PASS s_plat=740/768 (28 left)
+```
+
+Host tests: `python3 lab/test_check_stack_bound.py`.
+
+Each bounded image has `stack0=2816` and `margin=768`. Removing panic-time formatting resolved the
 `core::fmt::write` indirect-call failures in irq-sweep, pwm-loopback and scmi-starvation.
 
 ### Verdict (`plat-verify.py`)
