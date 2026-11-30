@@ -624,7 +624,7 @@ fn dma_error(error: Error) -> &'static str {
         Error::Timeout => "DMA timeout",
         Error::Recovering => "DMA recovering",
         Error::Bus(_) => "DMA bus error",
-        Error::Aborted => "DMA aborted",
+        Error::Quarantined(_) => "DMA quarantined",
         _ => "DMA operation",
     }
 }

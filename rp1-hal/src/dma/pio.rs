@@ -236,6 +236,10 @@ pub trait Gate {
         Ok(())
     }
 
+    fn admit(&self) -> Result<(), Error> {
+        self.check().map_err(|_| Error::Busy)
+    }
+
     fn prepare_recovery(&self, _: &mut impl Registers) -> Result<(), Error> {
         Ok(())
     }
@@ -446,19 +450,16 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
         endpoint: Endpoint,
         tx: Option<&'t Machine<'t, 't>>,
     ) -> Result<PioTransfer<'t, CORE>, Error> {
-        if *quarantined {
+        if *quarantined || self.state != State::Idle {
             return Err(Error::Busy);
         }
         if capacity == 0 {
             return Err(Error::Invalid);
         }
-        if self.state != State::Idle {
-            return Err(Error::Recovering);
-        }
-        self.gate.check()?;
+        self.gate.admit()?;
         let memory = lease.address()?;
         let block = endpoint.block(memory, lease.len())?;
-        endpoint.mask(io)?;
+        endpoint.mask(io).map_err(|_| Error::Busy)?;
         *quarantined = true;
         let mut lease = lease.hand_to_engine();
         self.gate.endpoint = Some(endpoint);
@@ -576,7 +577,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         }
         let raw = &self.raw;
         let failed = matches!(self.retirement, Retirement::Failed(_))
-            || matches!(raw.result, Some(Err(Error::Aborted | Error::Bus(_))))
+            || matches!(raw.result, Some(Err(Error::Quarantined(_) | Error::Bus(_))))
             || *raw.state == State::Aborted;
         let (enabled, status) = if self.retirement == Retirement::Retired {
             (false, 0)
@@ -657,7 +658,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
             Retirement::Payload => {
                 if *raw.state == State::Aborted {
                     self.endpoint.mask(io)?;
-                    return Err(Error::Aborted);
+                    return Err(Error::Quarantined(raw.terminal_status));
                 }
                 if *raw.state != State::Idle {
                     return Err(Error::Recovering);
@@ -677,7 +678,8 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
                 program_block::<CORE, _>(io, raw.n, raw.state, block, Phase::RequestAck, |io| {
                     endpoint.request_ack(io);
                     endpoint.mask(io)
-                })?;
+                })
+                .map_err(|_| Error::Recovering)?;
                 self.retirement = Retirement::Ack;
             }
             Retirement::Ack => {}
@@ -705,7 +707,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
                 self.retirement = Retirement::Payload;
                 return Err(Error::Recovering);
             }
-            State::Aborted => Error::Aborted,
+            State::Aborted => Error::Quarantined(status),
             State::Active | State::Stopping => {
                 if faulted {
                     self.halt_tx();
@@ -791,7 +793,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     /// Request cancellation and recheck within 1 ms. TX polls while making FIFO space.
     /// `Recovering` at the deadline leaves all claims held. See [Self::try_cancel].
     /// A request ACK still running at the deadline is stopped, and the next call repeats it.
-    /// `Quarantined` and `Aborted` are permanent for the firmware epoch.
+    /// `Quarantined` is permanent for the firmware epoch.
     pub fn cancel_until(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error> {
         let limit = Deadline::after_ticks(Timer::new().now(), CLEANUP_US)?;
         let io = &mut Mmio;

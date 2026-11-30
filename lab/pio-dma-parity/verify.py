@@ -86,7 +86,7 @@ def verify(output):
                     max_us = max(max_us, upper)
         assert partials > 0, ("no transfers stopped after a proper prefix", run)
     lost = take(("QUARANTINE",), sm=3, active=1, disabled=1, masked=1, terminal=1 << 31,
-                level=8, fdebug=0, decision="Err(Aborted)", retry="Err(Recovering)",
+                level=8, fdebug=0, decision="Err(Quarantined(2147483648))", retry="Err(Recovering)",
                 held=1, claimed=1, fifo=1)
     assert elapsed(int(lost["start"]), int(lost["stop"])) + 1 <= 1_000, lost
     assert elapsed(int(lost["start"]), int(lost["observed"])) - 1 >= 1_000, lost

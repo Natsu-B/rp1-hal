@@ -123,7 +123,7 @@ fn code(r: Result<(), Error>) -> u32 {
         Err(Error::Busy) => 5,
         Err(Error::Bus(s)) => 0x8000_0000 | s,
         Err(Error::Recovering) => 6,
-        Err(Error::Aborted) => 7,
+        Err(Error::Quarantined(_)) => 7,
         Err(Error::Cancelled) => 8,
         Err(Error::Wait(_)) => 9,
         Err(_) => u32::MAX,

@@ -55,16 +55,16 @@ fn retained_pio_request_blocks_memory_dma() {
     let mut dst = pool.lease(1, 4).unwrap();
     assert!(matches!(
         channel.try_start(&mut src, &mut dst),
-        Err(Error::Recovering)
+        Err(Error::Busy)
     ));
     assert_eq!(
         channel.copy_polling(&mut src, &mut dst, crate::timer::Duration::millis(1)),
-        Err(Error::Recovering)
+        Err(Error::Busy)
     );
     // A zero-length block makes the ungated path return before any MMIO.
     assert!(matches!(
         unsafe { channel.start_raw(BusAddr(0), BusAddr(0), 0) },
-        Err(Error::Recovering)
+        Err(Error::Busy)
     ));
     assert!(!src.is_quarantined() && !dst.is_quarantined());
     assert_eq!(channel.state, State::Idle);
@@ -79,7 +79,7 @@ fn retained_pio_request_blocks_ring_dma() {
     let pool = pool::fake_pool::<1>();
     let mut copy = unsafe { channel.experimental_ring_dma(&pool) };
     let result = unsafe { copy.copy_to_remote(&[0; 4], 0x8000_0000 as *mut u8) };
-    assert_eq!(result, Err(Error::Recovering));
+    assert_eq!(result, Err(Error::Busy));
     assert!(pool.lease(0, 16).is_ok());
 }
 
@@ -98,7 +98,10 @@ fn external_abort_ack_requires_pio_request_retirement() {
     assert_eq!(channel.state, State::Aborted);
     assert_eq!(io.read(status), int::CH_ABORTED);
     assert_eq!(io.read(endpoint.control()) & DREQ_ENABLE, 0);
-    assert_eq!(channel.recover(&mut io), Err(Error::Aborted));
+    assert_eq!(
+        channel.recover(&mut io),
+        Err(Error::Quarantined(int::CH_ABORTED))
+    );
 
     let mut memory = Channel::<0, ()> {
         state: State::Aborted,
@@ -686,12 +689,18 @@ fn an_ack_fault_with_an_immediate_stop_is_never_a_success() {
 }
 
 #[test]
-fn an_aborted_ack_stays_aborted() {
+fn an_aborted_ack_stays_quarantined() {
     let mut io = fake();
     let held = with_ack(&mut io, |io, transfer| {
         io.stop(0, int::CH_ABORTED);
-        assert_eq!(transfer.poll(io), Some(Err(Error::Aborted)));
-        assert_eq!(transfer.cancel(io, Error::Cancelled), Err(Error::Aborted));
+        assert_eq!(
+            transfer.poll(io),
+            Some(Err(Error::Quarantined(int::CH_ABORTED)))
+        );
+        assert_eq!(
+            transfer.cancel(io, Error::Cancelled),
+            Err(Error::Quarantined(int::CH_ABORTED))
+        );
     });
     assert_eq!(held, (true, true));
 }
@@ -928,7 +937,10 @@ fn unproven_tx_stop_halts_outputs_and_retains_the_machine() {
                 }
                 "abort" => {
                     io.stop(0, int::CH_ABORTED);
-                    assert_eq!(transfer.poll(&mut io), Some(Err(Error::Aborted)));
+                    assert_eq!(
+                        transfer.poll(&mut io),
+                        Some(Err(Error::Quarantined(int::CH_ABORTED)))
+                    );
                 }
                 "drop" => {}
                 _ => unreachable!(),

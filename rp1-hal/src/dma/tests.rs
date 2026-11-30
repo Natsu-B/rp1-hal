@@ -439,7 +439,7 @@ fn forgotten_transfer_keeps_slots_and_blocks_channel_until_current_generation_dr
     assert_eq!(channel.recover(&mut io), Err(Error::Recovering));
     assert!(matches!(
         start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut next_src, &mut next_dst),
-        Err(Error::Recovering)
+        Err(Error::Busy)
     ));
     assert!(!next_src.is_quarantined());
     assert!(!next_dst.is_quarantined());
@@ -505,7 +505,7 @@ fn stale_or_late_status_requires_idle_and_ack_before_rearm() {
     io.refuse_ack = true;
     assert_eq!(
         start_block::<POLLING>(&mut io, 0, &mut channel.state, src, dst, 64),
-        Err(Error::Recovering)
+        Err(Error::Busy)
     );
     assert!(!enabled(&mut io, 0));
     io.refuse_ack = false;
@@ -554,7 +554,7 @@ fn a_fault_that_latches_before_the_status_clear_decides_the_outcome() {
     assert_eq!(observe::<POLLING>(&mut io, 2, &mut state, &mut 0), None);
     assert_eq!(
         observe::<POLLING>(&mut io, 2, &mut state, &mut 0),
-        Some(Err(Error::Aborted))
+        Some(Err(Error::Quarantined(int::CH_ABORTED)))
     );
 }
 
@@ -567,10 +567,13 @@ fn abort_is_not_a_drain_even_with_chen_clear() {
     let dst = BusAddr(src.0 + 128);
     start_block::<POLLING>(&mut io, 4, &mut channel.state, src, dst, 64).unwrap();
     io.stop(4, int::CH_ABORTED | int::CH_DISABLED);
-    assert_eq!(channel.recover(&mut io), Err(Error::Aborted));
+    assert_eq!(
+        channel.recover(&mut io),
+        Err(Error::Quarantined(int::CH_ABORTED | int::CH_DISABLED))
+    );
     assert_eq!(
         start_block::<POLLING>(&mut io, 4, &mut channel.state, src, dst, 64),
-        Err(Error::Recovering)
+        Err(Error::Busy)
     );
 }
 
@@ -751,7 +754,10 @@ fn controller_refuses_forced_abort_and_pending_abort_without_clearing_them() {
     assert_eq!(release_controller(&mut io), Err(Error::Busy));
     io.regs.insert(BASE + common::CHEN_H, 0);
     io.stop(2, int::CH_ABORTED);
-    assert_eq!(release_controller(&mut io), Err(Error::Aborted));
+    assert_eq!(
+        release_controller(&mut io),
+        Err(Error::Quarantined(int::CH_ABORTED))
+    );
     assert!(io.writes.is_empty());
 }
 

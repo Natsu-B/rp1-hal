@@ -142,7 +142,7 @@ impl<const CORE: u8> Irq<CORE> {
         // A waker left by a forgotten await belongs to the previous transfer.
         let _stale = Self::channel(n, |channel| {
             if channel.status != 0 {
-                return Err(Error::Recovering);
+                return Err(Error::Busy);
             }
             channel.phase = phase;
             Ok(match phase {

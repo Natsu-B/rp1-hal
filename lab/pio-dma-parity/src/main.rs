@@ -871,7 +871,7 @@ fn quarantine<const SM: u8>(
             && fifo == 8
             && fdebug == 0
             && elapsed(start, stop) + 1 <= WINDOW
-            && decision == Err(Error::Aborted)
+            && matches!(decision, Err(Error::Quarantined(bits)) if bits & int::CH_ABORTED != 0)
             && retry == Err(Error::Recovering)
             && quarantined
             && channel_held

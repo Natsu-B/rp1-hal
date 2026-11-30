@@ -70,7 +70,7 @@ unsafe impl<const N: u8, G: Gate> rp1_proto::shm::SlotCopy for ExperimentalRingD
         unsafe(link_section = ".text.rp1_cold")
     )]
     unsafe fn copy_to_remote(&mut self, src: &[u8], dst: *mut u8) -> Result<(), Error> {
-        self.channel.gate.check()?;
+        self.channel.gate.admit()?;
         rp1_rt::interrupt::ThreadGuard::new().map_err(crate::timer::Error::from)?;
         let destination = window(dst as usize, src.len())?;
         let scratch = stage(self.scratch, src)?;

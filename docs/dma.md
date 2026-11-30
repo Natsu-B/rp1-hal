@@ -77,12 +77,21 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   publish ordering need independent proof. Retire the remote mapping for the epoch if
   that proof is unavailable.
 - `Bus(CH_INTSTATUS)` reports a bus fault. `Timeout` reports an elapsed wait deadline.
-  `Recovering` reports a stop or request that is not proven yet. An external forced
-  abort reports `Aborted`, whose engine stop is unproven. `Quarantined(CH_INTSTATUS)`
-  reports a faulted PIO request ACK: the engine stopped, the request's consumption is
-  unproven. Both keep their claims for the firmware epoch. An explicit transfer retains
-  its first fault or cancellation for `try_reclaim`. `try_recover` requests graceful
-  disable if forgotten work is active and checks the channel before reuse.
+  `Recovering` reports a stop or request that is not proven yet.
+  `Quarantined(CH_INTSTATUS)` keeps the claims for the firmware epoch. With CH_ABORTED,
+  an external forced abort left the engine's stop unproven. Otherwise the engine stopped
+  and a faulted PIO request ACK leaves the request's consumption unproven. An explicit
+  transfer retains its first fault or cancellation for `try_reclaim`. `try_recover`
+  requests graceful disable if forgotten work is active and checks the channel before
+  reuse.
+
+  | Outcome | Meaning | What to do |
+  |---|---|---|
+  | `Ok`, `Bus`, `Cancelled` | Stop and PIO request are proven | Drop the handle or call `try_reclaim` |
+  | `Timeout` | Nothing was stopped | Wait again, or `cancel_until` |
+  | `Recovering` | Stop or request not proven yet | `cancel_until` once, then keep or drop the handle |
+  | `Quarantined` | Not provable in this epoch | Drop the handle. The claims return on firmware reload |
+  | `Busy` from a start | An earlier transfer is not retired | Retire it, or use another channel or FIFO |
 - Programming (DOC, Linux `dw-axi-dmac` with the RP1 DT properties): 8-channel register map
   (`CHEN` write enables at bit 8), `CFG2` layout (`snps,dma-targets = <64>`), contiguous
   source/destination, memory-to-memory with DMAC flow control, priority = channel, MSIZE 4,

@@ -41,7 +41,7 @@ def fixture():
         lines.append(f"PIO_D_END run={run} pass=1 start=0 end=20000000 stack_free=64 error=None")
     lines += [
         "PIO_D_QUARANTINE sm=3 active=1 disabled=1 masked=1 terminal=2147483648 start=1 stop=1000 observed=1002 level=8 fdebug=0"
-        " decision=Err(Aborted) retry=Err(Recovering) held=1 claimed=1 fifo=1",
+        " decision=Err(Quarantined(2147483648)) retry=Err(Recovering) held=1 claimed=1 fifo=1",
         "PIO_D_QUARANTINE_END pass=1 error=None",
     ]
     return "\n".join(lines) + "\n"

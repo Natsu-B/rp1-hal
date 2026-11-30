@@ -97,14 +97,14 @@ pub enum Error {
     Timeout,
     /// The channel reported a decode, slave or other bus error.
     Bus(u32),
-    /// The channel or pool slot is already in use.
+    /// The channel, FIFO or pool slot is in use, or its last transfer is not retired.
+    /// Nothing was started.
     Busy,
     /// Graceful stop or retirement is still unconfirmed.
     Recovering,
-    /// An external forced abort leaves bus quiescence unproven.
-    Aborted,
-    /// The engine stopped, but a faulted request ACK (its CH_INTSTATUS) cannot prove that
-    /// the PIO request was consumed. The claims stay held for the firmware epoch.
+    /// The claims stay held for the firmware epoch. The bits are CH_INTSTATUS: an external
+    /// abort sets CH_ABORTED and leaves the engine's stop unproven. Otherwise the engine
+    /// stopped, and its faulted ACK cannot prove that the PIO request was consumed.
     Quarantined(u32),
     /// Explicit cancellation interrupted a transfer.
     Cancelled,
@@ -332,8 +332,9 @@ fn release_controller(io: &mut impl Registers) -> Result<(), Error> {
     for n in 0..8 {
         let c = channel_base(n);
         // An abort cannot be upgraded to a release proof by clearing its status.
-        if io.read(c + ch::INTSTATUS) & int::CH_ABORTED != 0 {
-            return Err(Error::Aborted);
+        let status = io.read(c + ch::INTSTATUS);
+        if status & int::CH_ABORTED != 0 {
+            return Err(Error::Quarantined(status));
         }
     }
     for n in 0..8 {
@@ -430,7 +431,7 @@ impl<const N: u8, G: Gate, const CORE: u8> Channel<N, G, CORE> {
         src: &'t mut Lease<'_>,
         dst: &'t mut Lease<'_>,
     ) -> Result<Transfer<'t, CORE>, Error> {
-        self.gate.check()?;
+        self.gate.admit()?;
         start_leased::<CORE>(&mut Mmio, N, &mut self.state, src, dst)
     }
 
@@ -442,7 +443,7 @@ impl<const N: u8, G: Gate, const CORE: u8> Channel<N, G, CORE> {
         dst: &mut Lease<'_>,
         timeout: Duration,
     ) -> Result<(), Error> {
-        self.gate.check()?;
+        self.gate.admit()?;
         copy_leases::<CORE>(N, &mut self.state, src, dst, timeout)
     }
 
@@ -463,7 +464,7 @@ impl<const N: u8, G: Gate, const CORE: u8> Channel<N, G, CORE> {
         dst: BusAddr,
         len: u32,
     ) -> Result<RawTransfer<'_, CORE>, Error> {
-        self.gate.check()?;
+        self.gate.admit()?;
         start_block::<CORE>(&mut Mmio, N, &mut self.state, src, dst, len)?;
         Ok(RawTransfer::new(N, &mut self.state))
     }
@@ -514,7 +515,7 @@ impl<const N: u8, G: Gate, const CORE: u8> Channel<N, G, CORE> {
         let _ = request_stop::<CORE>(io, N, &mut self.state, Error::Cancelled, &mut 0);
         match self.state {
             State::Idle => self.gate.check(),
-            State::Aborted => Err(Error::Aborted),
+            State::Aborted => Err(Error::Quarantined(terminal_status::<CORE>(io, N))),
             _ => Err(Error::Recovering),
         }
     }
@@ -775,7 +776,7 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
         }
         match state {
             State::Idle => Ok(()),
-            State::Aborted => Err(Error::Aborted),
+            State::Aborted => Err(Error::Quarantined(self.terminal_status)),
             _ => Err(Error::Recovering),
         }
     }
@@ -847,10 +848,7 @@ impl<const CORE: u8> Drop for RawTransfer<'_, CORE> {
 // Keep the early returns in both macros to preserve the SRAM-only image size.
 macro_rules! prepare_block {
     ($io:ident, $n:ident, $state:ident, $c:ident, $src:expr, $dst:expr, $last:expr) => {
-        if *$state != State::Idle {
-            return Err(Error::Recovering);
-        }
-        if enabled($io, $n) {
+        if *$state != State::Idle || enabled($io, $n) {
             return Err(Error::Busy);
         }
         let $c = channel_base($n);
@@ -875,7 +873,7 @@ macro_rules! enable_block {
         // Complete CPU stores to the source before arming the channel.
         rp1_proto::barrier();
         if $io.read($c + ch::INTSTATUS) != 0 {
-            return Err(Error::Recovering);
+            return Err(Error::Busy);
         }
         // Signal only a clean channel. The ISR must not latch stale status for this block.
         let signal = if CORE < POLLING {
@@ -888,7 +886,7 @@ macro_rules! enable_block {
         // CH_INTSIGNAL_ENA is ignored once CHEN is set, so the device must hold it first.
         if CORE < POLLING && $io.read($c + ch::INTSIGNAL_ENA) & int::TERMINAL != signal {
             $io.write_relaxed($c + ch::INTSIGNAL_ENA, 0);
-            return Err(Error::Recovering);
+            return Err(Error::Busy);
         }
         $(if let Err(error) = $before_enable {
             $io.write_relaxed($c + ch::INTSIGNAL_ENA, 0);
@@ -1001,7 +999,7 @@ fn observe<const CORE: u8>(
         *state = State::Aborted;
     }
     if *state == State::Aborted {
-        return Some(Err(Error::Aborted));
+        return Some(Err(Error::Quarantined(status)));
     }
 
     if idle

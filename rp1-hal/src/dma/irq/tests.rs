@@ -129,7 +129,7 @@ fn a_refused_start_leaves_nothing_for_the_isr_to_latch() {
     io.refuse_ack = true;
     assert_eq!(
         start_block::<0>(&mut io, n, &mut state, source, destination, 32),
-        Err(Error::Recovering)
+        Err(Error::Busy)
     );
     assert_eq!(io.read(BASE + common::INTSTATUS), 0);
     assert_eq!(Irq::<0>::status(n), 0);
@@ -155,7 +155,7 @@ fn a_start_needs_its_signal_readback_before_chen() {
     let destination = BusAddr(BusAddr::SRAM + 0x100);
     assert_eq!(
         start_block::<0>(&mut io, n, &mut state, source, destination, 32),
-        Err(Error::Recovering)
+        Err(Error::Busy)
     );
     assert_eq!(state, State::Idle);
     assert_eq!(io.read(BASE + common::CHEN), 0);
@@ -238,7 +238,7 @@ fn start_arms_before_chen_and_retains_fault_until_stop_proof() {
         .unwrap();
     assert_eq!(
         observe::<0>(&mut io, n, &mut state, &mut saved),
-        Some(Err(Error::Aborted))
+        Some(Err(Error::Quarantined(int::CH_ABORTED)))
     );
     assert_eq!(state, State::Aborted);
     assert_eq!(Irq::<0>::status(n), int::CH_ABORTED);
