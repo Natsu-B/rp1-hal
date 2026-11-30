@@ -1,7 +1,7 @@
 use super::{
     __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, Lease, POLLING,
     RECHECKS, RawTransfer, State, channel_base, enabled, irq::Phase, observe, program_block,
-    terminal_status, wait_block,
+    request_stop, terminal_status, wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
@@ -504,9 +504,12 @@ pub struct PioTransfer<'t, const CORE: u8 = POLLING> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Retirement {
+    /// The payload runs, or its PIO request still needs an ACK.
     Payload,
+    /// The request ACK runs or is being stopped.
     Ack,
     Retired,
+    /// The request can no longer be proven consumed.
     Failed(Error),
 }
 
@@ -677,18 +680,48 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
             }
             Retirement::Ack => {}
         }
-        match observe::<CORE>(io, raw.n, raw.state, &mut 0) {
-            Some(Ok(())) => {
+        self.settle_ack(io, false)
+    }
+
+    /// Only DONE proves the request consumed. A stop alone leaves the engine idle and
+    /// the request unproven, so the next step repeats the ACK under the same claims.
+    fn settle_ack(&mut self, io: &mut impl Registers, stop: bool) -> Result<(), Error> {
+        let raw = &mut *self.raw;
+        let mut status = 0;
+        let observed = observe::<CORE>(io, raw.n, raw.state, &mut status);
+        let faulted = matches!(observed, Some(Err(Error::Bus(_))));
+        if *raw.state == State::Active && (stop || faulted) {
+            let _ = request_stop::<CORE>(io, raw.n, raw.state, Error::Cancelled, &mut status);
+        }
+        let failure = match *raw.state {
+            State::Idle if status & int::ALL_ERR != 0 => Error::Quarantined(status),
+            State::Idle if status & int::DMA_TFR_DONE != 0 => {
                 self.retirement = Retirement::Retired;
-                Ok(())
+                return Ok(());
             }
-            Some(Err(error)) => {
-                self.retirement = Retirement::Failed(error);
-                self.halt_tx();
-                let _ = self.raw.stop(io, error);
-                Err(error)
+            State::Idle => {
+                self.retirement = Retirement::Payload;
+                return Err(Error::Recovering);
             }
-            None => Err(Error::Recovering),
+            State::Aborted => Error::Aborted,
+            State::Active | State::Stopping => {
+                if faulted {
+                    self.halt_tx();
+                }
+                return Err(Error::Recovering);
+            }
+        };
+        self.retirement = Retirement::Failed(failure);
+        self.halt_tx();
+        Err(failure)
+    }
+
+    /// Stop an ACK whose request has not arrived. The claims stay held.
+    fn stop_ack(&mut self, io: &mut impl Registers) -> Result<(), Error> {
+        if self.retirement == Retirement::Ack {
+            self.settle_ack(io, true)
+        } else {
+            Err(Error::Recovering)
         }
     }
 
@@ -739,22 +772,34 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
 
     /// Request cancellation and recheck within 1 ms. TX polls while making FIFO space.
     /// `Recovering` at the deadline leaves all claims held. See [Self::try_cancel].
+    /// A request ACK still running at the deadline is stopped, and the next call repeats it.
+    /// `Quarantined` and `Aborted` are permanent for the firmware epoch.
     pub fn cancel_until(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error> {
         let limit = Deadline::after_ticks(Timer::new().now(), CLEANUP_US)?;
+        let io = &mut Mmio;
         if self.endpoint.is_tx() {
-            let io = &mut Mmio;
             let mut result = self.stop(io, Error::Cancelled);
             if result == Err(Error::Recovering) {
                 let end = Deadline::at(end.instant().min(limit.instant()));
                 result = self.wait_tx_cancel(wait, io, end);
-                return self.finish_cancel(io, end, result);
+                return self.finish_timed_cancel(io, end, result);
             }
             return self.finish_cancel(io, limit, result);
         }
-        __stop_until(wait, end, || self.try_cancel())?;
-        limit
-            .check(Timer::new().now())
-            .map_err(|_| Error::Recovering)
+        let result = __stop_until(wait, end, || self.try_cancel());
+        self.finish_timed_cancel(io, limit, result)
+    }
+
+    fn finish_timed_cancel(
+        &mut self,
+        io: &mut impl Registers,
+        end: Deadline,
+        mut result: Result<(), Error>,
+    ) -> Result<(), Error> {
+        if result == Err(Error::Recovering) {
+            result = self.stop_ack(io);
+        }
+        self.finish_cancel(io, end, result)
     }
 
     fn wait_tx_cancel(
@@ -907,7 +952,9 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
 
     fn release_on_drop(&mut self, io: &mut impl Registers) {
         if *self.fifo_held
-            && (self.retirement == Retirement::Retired || self.cancel(io, Error::Cancelled).is_ok())
+            && (self.retirement == Retirement::Retired
+                || self.cancel(io, Error::Cancelled).is_ok()
+                || self.stop_ack(io).is_ok())
         {
             let _ = self.return_endpoints(io);
         }

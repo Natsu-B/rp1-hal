@@ -103,6 +103,9 @@ pub enum Error {
     Recovering,
     /// An external forced abort leaves bus quiescence unproven.
     Aborted,
+    /// The engine stopped, but a faulted request ACK (its CH_INTSTATUS) cannot prove that
+    /// the PIO request was consumed. The claims stay held for the firmware epoch.
+    Quarantined(u32),
     /// Explicit cancellation interrupted a transfer.
     Cancelled,
     /// Invalid deadline or unavailable thread-mode timer context.

@@ -29,10 +29,12 @@ impl Wake for Count {
     }
 }
 
-/// Serializes tests that borrow the proc0 slot, which refuses contention.
+/// Serializes tests that borrow the proc0 slot, which refuses contention, and clears it.
 pub(in crate::dma) fn slot() -> MutexGuard<'static, ()> {
     static SLOT: Mutex<()> = Mutex::new(());
-    SLOT.lock().unwrap_or_else(PoisonError::into_inner)
+    let guard = SLOT.lock().unwrap_or_else(PoisonError::into_inner);
+    let _previous = Irq::<0>::with(|state| core::mem::replace(state, Dispatch::new()));
+    guard
 }
 
 std::thread_local! {
