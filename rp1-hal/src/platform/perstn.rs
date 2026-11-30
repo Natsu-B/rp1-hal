@@ -62,8 +62,6 @@ pub(crate) enum Word {
     State,
     Monitor2,
     AtUs,
-    /// Every IRQ53 entry. IRQ57 reads it to tell whether IRQ53 ran inside a serve.
-    Entries,
     Spurious,
 }
 
@@ -175,7 +173,6 @@ pub(crate) fn initializing(io: &mut impl Io) {
 
 /// The detector's first state, with zeroed counters: only init calls this, before ISER.
 fn start(io: &mut impl Io, state: u32) {
-    io.store(Word::Entries, 0);
     io.store(Word::Spurious, 0);
     set_state(io, state);
     io.barrier();
@@ -187,8 +184,6 @@ fn set_state(io: &mut impl Io, state: u32) {
 }
 
 fn handle(io: &mut impl Io) {
-    let entries = io.load(Word::Entries) + 1;
-    io.store(Word::Entries, entries);
     if io.read(PCIE_INTS) == 0 {
         let spurious = io.load(Word::Spurious) + 1;
         io.store(Word::Spurious, spurious);
@@ -216,13 +211,9 @@ fn stop(io: &mut impl Io) {
     io.barrier();
 }
 
-// proc0-local DSRAM, indexed by `Word`. Init writes it before ISER, IRQ53 after. IRQ57 reads
-// only `Entries`; thread readers copy it with interrupts masked.
+// proc0-local DSRAM, indexed by `Word`. Init writes it before ISER, IRQ53 after. Thread
+// readers copy it with interrupts masked.
 static mut WORDS: [u32; WORD_COUNT] = [0; WORD_COUNT];
-
-pub(crate) fn entries() -> u32 {
-    Mmio.load(Word::Entries)
-}
 
 /// The detector's own state word, decoded. proc0 only; IRQ53 may change it unless masked.
 pub(crate) fn state() -> PcieState {

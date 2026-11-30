@@ -412,6 +412,12 @@ STATIC (2026-11-28). See [Interrupt priorities](interrupts.md#優先度).
   thread work. Keep SCMI-dependent calls outside the scope.
 - `Pcie` no longer implements `Send`. Retain it in proc0 thread mode. Use
   `pcie_state()` or `scmi_state()` for the published state from either core.
-- `ScmiStats::clean_n` and `max_serve_clean_us` become `serve_without_irq53_n` and
-  `max_serve_without_irq53_us`. The latter reports elapsed time excluding entries
-  interrupted by IRQ53. Control and device preemption can extend both maxima.
+- `ScmiStats` keeps the request, duplicate and spurious counts. Its serve-time fields
+  are removed: IRQ57 no longer reads the timer. A lab image can time it by wrapping
+  the vector, as `lab/scmi-starvation` does.
+- SCMI checks each register of a fixed clock once per request. A register that changes
+  after its read is reported by the next request to the same clock. Responses to every
+  other register state are unchanged (STATIC).
+- `Server::new` checks that every generator's parent has a legal divider
+  (`Generator::is_valid`). `Generator::choose` panicked on such a table before and now
+  relies on the check. The table of this crate is checked at build time.

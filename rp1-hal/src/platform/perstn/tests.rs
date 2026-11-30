@@ -6,10 +6,9 @@ use super::{fake::*, *};
 use std::vec::Vec;
 const DELIVERIES: [Delivery; 2] = [Delivery::Level, Delivery::Pulse];
 
-/// Init's first detector state: counters zeroed, then the state word and its publication.
-fn start(state: u32) -> [Op; 5] {
+/// Init's first detector state: the counter zeroed, then the state word and its publication.
+fn start(state: u32) -> [Op; 4] {
     [
-        Op::Store(Word::Entries, 0),
         Op::Store(Word::Spurious, 0),
         Op::Store(Word::State, state),
         Op::Write(STATUS_WORD, state),
@@ -280,7 +279,6 @@ fn detection_entry_order() {
     assert_eq!(
         ops[..],
         [
-            Op::Store(Word::Entries, 1),
             Op::Read(PCIE_INTS, PERSTN_EDGE),
             Op::Write(PCIE_INTE, 0),
             Op::Write(ICER, IRQ_BIT),

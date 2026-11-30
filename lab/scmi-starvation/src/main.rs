@@ -4,6 +4,8 @@
 
 #[path = "../../status-nonce.rs"]
 mod status_nonce;
+#[path = "../../platform-vectors.rs"]
+mod vectors;
 
 use core::{
     mem::MaybeUninit,
@@ -16,6 +18,7 @@ use rp1_hal::{
     timer::{Alarm, Timer},
 };
 use rp1_rt::{Proc0, Proc1, entry, interrupt, interrupt::Priority};
+use vectors::{__rp1_p0_PCIE_OUT, __rp1_p0_PROC_MISC};
 
 rp1_rt::bind!();
 
@@ -34,8 +37,28 @@ static PREEMPTED_HOLDS: AtomicU32 = AtomicU32::new(0);
 const IRQ: usize = rp1_rt::pac::Interrupt::PROC_MISC as usize;
 const IPR: *mut u8 = (0xe000_e400 + IRQ) as *mut u8;
 
-unsafe extern "C" {
-    fn __rp1_p0_PROC_MISC();
+// IRQ57 serve times on proc0, elapsed including preemption. Only the wrappers write them.
+static ENTRIES53: AtomicU32 = AtomicU32::new(0);
+static MAX_SERVE: AtomicU32 = AtomicU32::new(0);
+static SERVES_WITHOUT_IRQ53: AtomicU32 = AtomicU32::new(0);
+static MAX_SERVE_WITHOUT_IRQ53: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn pcie() {
+    ENTRIES53.store(ENTRIES53.load(Relaxed) + 1, Relaxed);
+    unsafe { __rp1_p0_PCIE_OUT() };
+}
+
+extern "C" fn scmi() {
+    let entries53 = ENTRIES53.load(Relaxed);
+    let start = now();
+    unsafe { __rp1_p0_PROC_MISC() };
+    let elapsed = now().wrapping_sub(start);
+    let raise = |max: &AtomicU32| max.store(max.load(Relaxed).max(elapsed), Relaxed);
+    raise(&MAX_SERVE);
+    if ENTRIES53.load(Relaxed) == entries53 {
+        SERVES_WITHOUT_IRQ53.store(SERVES_WITHOUT_IRQ53.load(Relaxed) + 1, Relaxed);
+        raise(&MAX_SERVE_WITHOUT_IRQ53);
+    }
 }
 
 fn priority_bits() -> u8 {
@@ -105,6 +128,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         panic!("platform init failed")
     });
     log_init(&sys.report, prio_bits);
+    vectors::install(pcie, scmi);
     unsafe {
         TRIGGER.write_volatile(0);
         ACK.write_volatile(0);
@@ -159,9 +183,9 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         after.requests,
         after.duplicates,
         after.spurious57,
-        after.max_serve_all_us,
-        after.serve_without_irq53_n,
-        after.max_serve_without_irq53_us,
+        MAX_SERVE.load(Relaxed),
+        SERVES_WITHOUT_IRQ53.load(Relaxed),
+        MAX_SERVE_WITHOUT_IRQ53.load(Relaxed),
         u8::from(serving)
     )
     .unwrap();

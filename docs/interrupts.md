@@ -67,6 +67,11 @@ SCMI は IRQ57 内で全処理する。制御・デバイス ISR は IRQ57 に�
 HW（2026-11-30、Linux の SCMI 負荷、1 µs 分解能）: IRQ57 の入口から出口までの最大は、計数した 2 起動で
 29 µs と 32 µs、診断の 1 起動で 33 µs。2026-11-29 の像で 34 µs、2026-11-28 の SPI3 の計装像で 39 µs も観測した。
 ハンドラを挟むタイマの差で、途中に入った上位 ISR の時間を含む。実行時間そのものではなく、上限の保証でもない。
+これらは要求の処理を短くする前の像の値。短くした後の時間は HW 未検証。
+STATIC: 命令数（`lab/scmi-latency/count.py`、qemu-arm、レジスタは正常値。前は `instructions-former.txt`、
+今は `instructions-current.txt`、同じディレクトリ）は RATE_GET が Linux 用の生成器で 324 から 136〜139、
+固定クロックで 310〜428 から 135〜161、CLOCK_ATTRIBUTES が最大 762 から 234、RATE_SET が除数の境目の周りの
+rate で最大 657 から 346。IRQ57 は時刻と統計用のタイマを読まない。
 IRQ57 が遅らせるのは proc0 のスレッドと優先度 6〜7 で、優先度 0〜5 の ISR は割り込める（STATIC）。
 SCMI の実装が IRQ57 用のマスク（`__with_scmi_masked`、優先度 6〜7）を使うのは、`with_scmi_deferred` の
 入口と統計の読み出しの 2 か所（STATIC）。

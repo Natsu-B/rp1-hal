@@ -7,7 +7,6 @@ use super::{
     CHANNEL, ClockHardware, HOST_EVENTS_SET, PROC_EVENTS, PROC_EVENTS_CLR, RP1_CLOCKS, Registers,
     Rp1Clocks, SHMEM, Served, Server, Transport,
 };
-use crate::TIMER_RAWL;
 use core::{
     mem::MaybeUninit,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
@@ -49,12 +48,6 @@ pub struct ScmiStats {
     pub requests: u32,
     pub duplicates: u32,
     pub spurious57: u32,
-    /// The longest elapsed serve time, including preemption.
-    pub max_serve_all_us: u32,
-    /// Entries that IRQ53 did not preempt.
-    pub serve_without_irq53_n: u32,
-    /// The longest elapsed serve time without IRQ53 preemption, including other preemption.
-    pub max_serve_without_irq53_us: u32,
 }
 
 #[derive(Default)]
@@ -67,8 +60,6 @@ pub(crate) trait Io: Registers {
     fn set_priority(&mut self, value: u8);
     fn publish(&mut self, word: u32);
     fn barrier(&mut self);
-    /// IRQ53's entry count ([`crate::platform::perstn`]).
-    fn entries53(&mut self) -> u32;
 }
 
 struct Mailbox<'a, R>(&'a mut R);
@@ -118,8 +109,6 @@ pub(crate) fn enable(io: &mut impl Io) {
 }
 
 fn handle(server: &mut Server<'_, impl ClockHardware>, c: &mut Counters, io: &mut impl Io) {
-    let entries53 = io.entries53();
-    let start = io.read(TIMER_RAWL);
     let served = super::serve(server, &mut Mailbox(io));
     match served {
         Served::Request => {
@@ -135,12 +124,6 @@ fn handle(server: &mut Server<'_, impl ClockHardware>, c: &mut Counters, io: &mu
             c.streak += 1;
         }
     }
-    let elapsed = io.read(TIMER_RAWL).wrapping_sub(start);
-    if io.entries53() == entries53 {
-        c.stats.serve_without_irq53_n = c.stats.serve_without_irq53_n.saturating_add(1);
-        c.stats.max_serve_without_irq53_us = c.stats.max_serve_without_irq53_us.max(elapsed);
-    }
-    c.stats.max_serve_all_us = c.stats.max_serve_all_us.max(elapsed);
     if c.streak >= MAX_EMPTY_STREAK {
         io.write(ICER, IRQ_BIT);
         io.publish(QUARANTINED);
@@ -182,9 +165,6 @@ impl Io for Mmio {
     }
     fn barrier(&mut self) {
         rp1_proto::barrier();
-    }
-    fn entries53(&mut self) -> u32 {
-        crate::platform::perstn::entries()
     }
 }
 
