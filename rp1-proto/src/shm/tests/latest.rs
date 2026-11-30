@@ -368,7 +368,7 @@ fn every_schedule(first: u32, writer_32_bit: bool, reader_32_bit: bool, any_stor
     let mut sequences = vec![first];
     while sequences.len() < 4 {
         sequences.push(match sequences[sequences.len() - 1] {
-            u32::MAX => 2,
+            0xffff_fffe => 1,
             n => n + 1,
         });
     }
@@ -422,7 +422,10 @@ fn every_schedule(first: u32, writer_32_bit: bool, reader_32_bit: bool, any_stor
                     accepted.push(seq);
                 }
             }
-            Err(Busy) => refused += 1,
+            Err(error) => {
+                assert_eq!(error, ReadError::Busy);
+                refused += 1;
+            }
         }
         if !choices.next() {
             break;
@@ -447,7 +450,7 @@ fn face_is_not_reused_before_the_next_commit() {
 
 #[test]
 fn faces_stay_exclusive_across_the_wrap() {
-    for first in [u32::MAX - 3, u32::MAX - 2, u32::MAX - 1] {
+    for first in [0xffff_fffb, 0xffff_fffc, 0xffff_fffd] {
         every_schedule(first, false, false, true);
     }
 }
@@ -455,9 +458,9 @@ fn faces_stay_exclusive_across_the_wrap() {
 #[test]
 fn wrap_alternates_faces() {
     let (mut memory, len) = region(4);
-    memory[0] = 0xffff_fffc;
+    memory[0] = 0xffff_fffb;
     let (mut tx, mut rx) = attach::<u32>(&mut memory, len);
-    let expected = [0xffff_fffd, 0xffff_fffe, u32::MAX, 2, 3, 4, 5, 6];
+    let expected = [0xffff_fffcu32, 0xffff_fffd, 0xffff_fffe, 1, 2, 3, 4, 5];
     for (n, seq) in (0..).zip(expected) {
         let before = bytes(&memory);
         tx.write(&n, None, 0);
@@ -519,7 +522,11 @@ fn only_equal_sequences_are_accepted() {
             let seq = load_le(memory, SEQ, 4);
             store_le(memory, SEQ, 4, seq + newer);
         });
-        assert_eq!(bus::run(&bus, || rx.read(|| 0)), Err(Busy), "+{newer}");
+        assert_eq!(
+            bus::run(&bus, || rx.read(|| 0)),
+            Err(ReadError::Busy),
+            "+{newer}"
+        );
         assert_eq!(bus.borrow().seq_loads, 6, "three tries");
     }
 }
@@ -536,7 +543,7 @@ fn busy_returns_no_value() {
         store_le(memory, SEQ, 4, seq + 1);
     });
     for _ in 0..3 {
-        assert_eq!(bus::run(&bus, || rx.read(|| 0)), Err(Busy));
+        assert_eq!(bus::run(&bus, || rx.read(|| 0)), Err(ReadError::Busy));
     }
     // A writer that stops within the tries is read.
     let mut interventions = 0;
@@ -548,6 +555,28 @@ fn busy_returns_no_value() {
         }
     });
     assert_eq!(bus::run(&bus, || rx.read(|| 0)).unwrap().unwrap().value, 5);
+}
+
+#[test]
+fn all_ones_are_no_value() {
+    let (mut memory, len) = region(4);
+    let base = memory.as_mut_ptr().cast::<u8>();
+    let (mut tx, mut rx) = attach::<u32>(&mut memory, len);
+    // A value of all ones is one; a link that goes down during the copy never gives one.
+    tx.write(&u32::MAX, None, 0);
+    assert_eq!(rx.read(|| 0).unwrap().unwrap().value, u32::MAX);
+    let bus = intervening(&memory, |memory| memory.fill(0xff));
+    assert_eq!(bus::run(&bus, || rx.read(|| 0)), Err(ReadError::Down));
+    // The next try finds the link down and does not go on.
+    assert_eq!(bus.borrow().seq_loads, 3);
+    memory.fill(u64::MAX);
+    assert_eq!(rx.read(|| 0), Err(ReadError::Down));
+    unsafe {
+        let tx = LatestTx::<u32>::attach(base, len, 2);
+        assert_eq!(tx.err(), Some(Error::Reset));
+        let rx = LatestRx::<u32>::attach(base, len, || 0);
+        assert_eq!(rx.err(), Some(Error::Reset));
+    }
 }
 
 /// Whether a read is accepted that starts at `start` and whose copy ends `stall` µs later.

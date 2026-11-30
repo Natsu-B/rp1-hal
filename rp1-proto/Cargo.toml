@@ -14,3 +14,6 @@ isram = []
 # The DMA ring producer (`shm::SlotCopy`, `RingTx::push_*_staged`). Unstable: its ordering
 # chain is a hypothesis and the last hardware campaign failed (docs/dma.md).
 unstable-ring-dma = []
+# The newest-value region (`shm::LatestTx`, `shm::LatestRx`). Unstable: the wire layout is not
+# frozen and nothing declares such a region yet.
+unstable-latest = []

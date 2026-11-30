@@ -14,10 +14,12 @@
 //!
 //! This module holds the layout constants; the mapping accessors are in `access`, the ring
 //! ends in `ring`, the sleep/notify handshake in `wait`, the DMA producer (feature
-//! `unstable-ring-dma`) in `staged`, the newest-value region in `latest`.
+//! `unstable-ring-dma`) in `staged`, the newest-value region (feature
+//! `unstable-latest`) in `latest`.
 mod access;
 mod block;
 mod header;
+#[cfg(any(test, feature = "unstable-latest"))]
 mod latest;
 mod ring;
 #[cfg(feature = "unstable-ring-dma")]
@@ -30,8 +32,10 @@ pub mod wake;
 pub use access::{copy_from_mapping, copy_to_mapping};
 pub use block::{Block, BlockReader, BlockWriter};
 pub use header::{Header, HeaderInit, HeaderInitV2, HeaderV2};
+#[cfg(any(test, feature = "unstable-latest"))]
 pub use latest::{
-    Busy, LATEST_MAX, LATEST_READ_MAX, LatestRx, LatestTx, Snapshot, latest_size, latest_stride,
+    LATEST_MAX, LATEST_READ_MAX, LatestRx, LatestTx, ReadError, Snapshot, latest_size,
+    latest_stride,
 };
 pub use ring::{Overflow, RingRx, RingTx};
 #[cfg(feature = "unstable-ring-dma")]
