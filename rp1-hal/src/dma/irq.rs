@@ -135,18 +135,28 @@ impl<const CORE: u8> Irq<CORE> {
     }
 
     pub(super) fn prepare(n: u8, phase: Phase) -> Result<(), Error> {
-        Self::channel(n, |channel| {
+        // A waker left by a forgotten await belongs to the previous transfer.
+        let _stale = Self::channel(n, |channel| {
             if channel.status != 0 {
                 return Err(Error::Recovering);
             }
             channel.phase = phase;
-            Ok(())
+            Ok(match phase {
+                Phase::Payload => channel.waker.take(),
+                Phase::RequestAck => None,
+            })
         })
-        .ok_or(Error::Busy)?
+        .ok_or(Error::Busy)??;
+        Ok(())
     }
 
     pub(super) fn status(n: u8) -> u32 {
         Self::channel(n, |channel| channel.status).unwrap_or(0)
+    }
+
+    /// The ISR holds a final status, so this block raises no further interrupt.
+    pub(super) fn is_final(n: u8) -> bool {
+        Self::status(n) & (int::DMA_TFR_DONE | int::CH_DISABLED) != 0
     }
 
     pub(super) fn acknowledge(io: &mut impl Registers, n: u8, status: u32) -> Option<u32> {
@@ -173,7 +183,13 @@ impl<const CORE: u8> Irq<CORE> {
         })
     }
 
-    fn check_line() -> Result<(), Error> {
+    /// Waits need an unmasked thread and an enabled line.
+    pub(super) fn admit() -> Result<(), Error> {
+        #[cfg(test)]
+        if tests::admitted() {
+            return Ok(());
+        }
+        ThreadGuard::new().map_err(timer::Error::from)?;
         Self::with(|state| state.line.as_ref().is_some_and(DeviceLine::is_enabled))
             .ok_or(Error::Busy)?
             .then_some(())
@@ -190,7 +206,7 @@ impl<const CORE: u8> Irq<CORE> {
         probe: &mut dyn FnMut() -> Option<Result<(), Error>>,
     ) -> Result<(), Error> {
         end.check(Timer::new().now())?;
-        Self::check_line()?;
+        Self::admit()?;
         let mut waiter = Waiter::<CORE>::new(n);
         wait.wait_accepted(end, |final_probe| {
             notice_probe(final_probe, || waiter.progress(), &mut *probe)
@@ -205,8 +221,7 @@ impl<const CORE: u8> Irq<CORE> {
     ) -> Result<(), Error> {
         let mut waiter = Waiter::<CORE>::new(n);
         poll_fn(|cx| {
-            ThreadGuard::new().map_err(timer::Error::from)?;
-            Self::check_line()?;
+            Self::admit()?;
             waiter.poll(cx, &mut probe)
         })
         .await
@@ -255,11 +270,13 @@ impl<const CORE: u8> Waiter<CORE> {
 
     /// True once per change, so an unproven stop cannot keep a waiter ready.
     fn progress(&mut self) -> bool {
-        let evidence = Irq::<CORE>::channel(self.n, |channel| {
+        let Some(evidence) = Irq::<CORE>::channel(self.n, |channel| {
             (channel.status != 0).then_some((channel.phase, channel.status))
         })
-        .flatten();
-        evidence.is_some() && evidence != core::mem::replace(&mut self.seen, evidence)
+        .flatten() else {
+            return false;
+        };
+        self.seen.replace(evidence) != Some(evidence)
     }
 
     fn set_waker(&self, mut waker: Option<Waker>) -> Result<(), Error> {

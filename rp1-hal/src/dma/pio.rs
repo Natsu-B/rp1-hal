@@ -1,7 +1,7 @@
 use super::{
     __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, Lease, POLLING,
-    RawTransfer, State, channel_base, enabled, irq::Phase, observe, program_block, terminal_status,
-    wait_block,
+    RECHECKS, RawTransfer, State, channel_base, enabled, irq::Phase, observe, program_block,
+    terminal_status, wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
@@ -793,8 +793,9 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
 
     /// Wait for payload completion and request retirement by IRQ40 in thread mode.
     ///
-    /// A timeout leaves the claims held. Wait again to re-arm or cancel to
-    /// request a stop. TX completion covers the DMA request, while the SM can
+    /// `Timeout` leaves the claims held and requests no stop. Wait again or cancel.
+    /// `Recovering` leaves them held while a fault or cancellation is not yet proven
+    /// stopped, or if no interrupt can report that proof. TX completion covers the DMA request, while the SM can
     /// continue consuming words after this call.
     pub fn wait(
         &mut self,
@@ -803,46 +804,71 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         end: Deadline,
     ) -> Result<(), Error> {
         let mut context = wait.thread_context()?;
-        if !self.in_flight()
-            && let Some(result) = self.try_complete()
+        if !self.expects_irq()
+            && let Some(result) = self.step(&mut Mmio)
         {
             return result;
         }
-        irq.wait(self.raw.n, &mut context, end, &mut || self.try_complete())
+        let result = irq.wait(self.raw.n, &mut context, end, &mut || self.step(&mut Mmio));
+        self.at_deadline(result)
     }
 
     /// Await payload completion and request retirement, with the same proof as
     /// [`Self::try_complete`]. Then use [`Self::try_reclaim`] to return the claims.
     /// The SM can continue consuming TX words after this call.
     ///
-    /// The device is checked once per new piece of IRQ40 evidence, so an unproven stop
-    /// stays pending until the channel reports again. Bound the await with a timer, then
-    /// cancel. Dropping the future removes its waker and leaves the transfer running.
-    /// Poll in unmasked thread mode with an IRQ-safe waker.
+    /// The device is checked once per new piece of IRQ40 evidence. `Recovering` means that
+    /// no further interrupt can report this transfer although its stop or its request is
+    /// unproven: recheck with [`Self::try_complete`] or cancel. An engine that never reports
+    /// leaves the await pending, so bound it with a timer. Dropping the future removes its
+    /// waker and leaves the transfer running. Poll in unmasked thread mode with an IRQ-safe
+    /// waker.
     pub async fn completed(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
-        if !self.in_flight()
-            && let Some(result) = self.try_complete()
+        // Admission precedes every device access, including the request ACK.
+        Irq::<CORE>::admit()?;
+        if !self.expects_irq()
+            && let Some(result) = self.step(&mut Mmio)
         {
             return result;
         }
-        irq.completed(self.raw.n, || self.try_complete()).await
+        irq.completed(self.raw.n, || self.step(&mut Mmio)).await
     }
 
-    /// The engine can still report the payload or the request ACK through IRQ40.
-    fn in_flight(&self) -> bool {
-        self.raw.in_flight() && !matches!(self.retirement, Retirement::Failed(_))
+    /// IRQ40 can still bring new evidence for the payload or the request ACK.
+    fn expects_irq(&self) -> bool {
+        self.raw.expects_irq() && !matches!(self.retirement, Retirement::Failed(_))
+    }
+
+    /// Poll once for an IRQ, or a bounded number of times if no IRQ can follow.
+    fn step(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
+        for _ in 0..RECHECKS {
+            let result = self.poll(io);
+            if result.is_some() || self.expects_irq() {
+                return result;
+            }
+        }
+        Some(Err(Error::Recovering))
+    }
+
+    /// A deadline that passes after the stop has begun is not a plain timeout.
+    fn at_deadline(&self, result: Result<(), Error>) -> Result<(), Error> {
+        match result {
+            Err(Error::Timeout) if self.tx_cancelled => Err(Error::Recovering),
+            result => self.raw.at_deadline(result),
+        }
     }
 
     /// Explicitly poll for completion against one absolute deadline in thread mode.
-    /// A timeout has the same meaning as in [`Self::wait`]: the transfer keeps running
-    /// and its claims stay held. Only cancellation stops it.
+    /// The outcomes are those of [`Self::wait`]: a timeout leaves the transfer running and
+    /// its claims held.
     pub fn wait_polling(&mut self, end: Deadline) -> Result<(), Error> {
         rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
         self.wait_accepted(&mut Mmio, end)
     }
 
     fn wait_accepted(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
-        wait_block(io, end, |io| self.poll(io))
+        let result = wait_block(io, end, |io| self.poll(io));
+        self.at_deadline(result)
     }
 
     /// Channel interrupt status captured before the terminal ACK.

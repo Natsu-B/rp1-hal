@@ -65,6 +65,8 @@ pub use pool::{Lease, Pool};
 pub use ring::ExperimentalRingDma;
 
 const CLEANUP_US: u32 = 999;
+/// Device looks before a wait reports that no interrupt will follow.
+const RECHECKS: u8 = 8;
 const POLLING: u8 = 2;
 
 /// clk_dma (DOC: RP1 Peripherals ch. 9, and the stock firmware's setting).
@@ -683,32 +685,59 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
         end: Deadline,
     ) -> Result<(), Error> {
         let mut context = wait.thread_context()?;
-        if !self.in_flight()
-            && let Some(result) = self.try_complete()
+        if !self.expects_irq()
+            && let Some(result) = self.step(&mut Mmio)
         {
             return result;
         }
-        irq.wait(self.n, &mut context, end, &mut || self.try_complete())
+        let result = irq.wait(self.n, &mut context, end, &mut || self.step(&mut Mmio));
+        self.at_deadline(result)
     }
 
     /// Await the proven outcome of this block. IRQ40 evidence alone never completes it.
     ///
-    /// The device is checked once per new piece of evidence, so an unproven stop stays
-    /// pending until the channel reports again. Bound the await with a timer, then
-    /// cancel. Dropping the future removes its waker and leaves the block running.
-    /// Poll in unmasked thread mode with an IRQ-safe waker.
+    /// The device is checked once per new piece of evidence. `Recovering` means that no
+    /// further interrupt can report this block although its stop is unproven: recheck with
+    /// [`Self::try_complete`] or cancel. An engine that never reports leaves the await
+    /// pending, so bound it with a timer. Dropping the future removes its waker and leaves
+    /// the block running. Poll in unmasked thread mode with an IRQ-safe waker.
     pub async fn completed(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
-        if !self.in_flight()
-            && let Some(result) = self.try_complete()
+        // Admission precedes every device access.
+        Irq::<CORE>::admit()?;
+        if !self.expects_irq()
+            && let Some(result) = self.step(&mut Mmio)
         {
             return result;
         }
-        irq.completed(self.n, || self.try_complete()).await
+        irq.completed(self.n, || self.step(&mut Mmio)).await
     }
 
-    /// The engine can still report this block through IRQ40.
-    fn in_flight(&self) -> bool {
-        matches!(*self.state, State::Active | State::Stopping)
+    /// IRQ40 can still bring new evidence for this block.
+    fn expects_irq(&self) -> bool {
+        matches!(*self.state, State::Active | State::Stopping) && !Irq::<CORE>::is_final(self.n)
+    }
+
+    /// Poll once for an IRQ, or a bounded number of times if no IRQ can follow.
+    fn step(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
+        for _ in 0..RECHECKS {
+            let result = self.poll(io);
+            if result.is_some() || self.expects_irq() {
+                return result;
+            }
+        }
+        Some(Err(Error::Recovering))
+    }
+
+    /// A deadline that passes during an unproven stop is not a plain timeout.
+    fn at_deadline(&self, result: Result<(), Error>) -> Result<(), Error> {
+        match result {
+            Err(Error::Timeout)
+                if *self.state == State::Stopping || matches!(self.result, Some(Err(_))) =>
+            {
+                Err(Error::Recovering)
+            }
+            result => result,
+        }
     }
 
     fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {

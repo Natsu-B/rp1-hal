@@ -25,6 +25,8 @@ pub(super) struct Fake {
     pub(super) disable_status: DisableStatus,
     late_disabled: u8,
     pub(super) refuse_ack: bool,
+    /// Status clears that take no effect before one does.
+    pub(super) refused_acks: u32,
     pub(super) disable_delay: u64,
     pub(super) accept_pio_request: bool,
     pending_pio_request: bool,
@@ -165,7 +167,9 @@ impl Registers for Fake {
                     .entry(a - ch::INTCLEAR + ch::INTSTATUS)
                     .or_default();
                 *status |= core::mem::take(&mut self.status_before_clear);
-                if !self.refuse_ack {
+                if self.refused_acks > 0 {
+                    self.refused_acks -= 1;
+                } else if !self.refuse_ack {
                     *status &= !v;
                 }
             }
@@ -589,25 +593,43 @@ fn a_bus_error_requests_stop_then_reports_the_original_fault() {
 
 #[test]
 fn a_polling_timeout_keeps_the_copy_running_and_its_leases_claimed() {
-    let mut io = running();
-    io.stuck = true;
-    let pool = pool::fake_pool::<2>();
-    let [mut src, mut dst] = pool.leases(64).unwrap();
-    let mut channel = channel::<2>();
-    let transfer =
-        start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut src, &mut dst).unwrap();
-    let mut transfer = core::mem::ManuallyDrop::new(transfer);
-    let before = io.writes.len();
-    let end = Deadline::after_ticks(read_instant(&mut io), 10).unwrap();
-    assert_eq!(
-        transfer.raw.wait_accepted(&mut io, end),
-        Err(Error::Timeout)
-    );
-    assert_eq!(io.writes.len(), before);
-    assert_eq!(*transfer.raw.state, State::Active);
-    io.stop(2, int::DMA_TFR_DONE);
-    let end = Deadline::after_ticks(read_instant(&mut io), 10).unwrap();
-    assert_eq!(transfer.raw.wait_accepted(&mut io, end), Ok(()));
+    for complete in [true, false] {
+        let mut io = running();
+        io.stuck = true;
+        io.refuse_stop = true;
+        let pool = pool::fake_pool::<2>();
+        let [mut src, mut dst] = pool.leases(64).unwrap();
+        let mut channel = channel::<2>();
+        let transfer =
+            start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut src, &mut dst).unwrap();
+        let mut transfer = core::mem::ManuallyDrop::new(transfer);
+        let before = io.writes.len();
+        let end = Deadline::after_ticks(read_instant(&mut io), 10).unwrap();
+        assert_eq!(
+            transfer.raw.wait_accepted(&mut io, end),
+            Err(Error::Timeout)
+        );
+        assert_eq!(io.writes.len(), before);
+        assert_eq!(*transfer.raw.state, State::Active);
+        for slot in 0..2 {
+            assert!(matches!(pool.lease(slot, 64), Err(Error::Busy)));
+        }
+        if complete {
+            io.stop(2, int::DMA_TFR_DONE);
+            let end = Deadline::after_ticks(read_instant(&mut io), 10).unwrap();
+            assert_eq!(transfer.raw.wait_accepted(&mut io, end), Ok(()));
+        }
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+        assert_eq!(src.is_quarantined(), !complete);
+        assert_eq!(dst.is_quarantined(), !complete);
+        assert_eq!(src.as_slice().is_empty(), !complete);
+        assert_eq!(dst.as_mut_slice().is_empty(), !complete);
+        drop((src, dst));
+        for slot in 0..2 {
+            assert_eq!(pool.lease(slot, 64).is_ok(), complete);
+        }
+    }
 }
 
 #[test]

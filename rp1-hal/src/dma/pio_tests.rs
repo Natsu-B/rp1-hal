@@ -1,7 +1,7 @@
 use super::*;
 use crate::dma::{
     BASE, ch, channel_base, common, int,
-    irq::tests::{Await, isr, slot},
+    irq::tests::{Await, admit, isr, slot},
     pool,
     tests::{DisableStatus, Fake, reg, running},
 };
@@ -308,18 +308,18 @@ fn an_await_covers_the_payload_the_request_ack_and_retirement() {
             .unwrap();
         let mut transfer = ManuallyDrop::new(transfer);
         let mut waiting = Await::new(6);
-        assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+        assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Pending);
 
         io.stop(6, int::DMA_TFR_DONE);
         assert!(matches!(isr(&mut io, 6), Some(Phase::Payload)));
         assert_eq!(waiting.wakes(), 1);
-        assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
-        assert!(transfer.retirement == Retirement::Ack && transfer.in_flight());
+        assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Pending);
+        assert!(transfer.retirement == Retirement::Ack && transfer.expects_irq());
         if reawait {
             waiting = Await::new(6);
         }
         let probes = waiting.probes;
-        assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+        assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Pending);
         assert_eq!(waiting.probes, probes);
 
         // Both phases end with the same status bits.
@@ -327,8 +327,8 @@ fn an_await_covers_the_payload_the_request_ack_and_retirement() {
         io.stop(6, int::DMA_TFR_DONE);
         assert!(matches!(isr(&mut io, 6), Some(Phase::RequestAck)));
         assert_eq!(waiting.wakes(), wakes + 1);
-        assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Ready(Ok(())));
-        assert!(transfer.retirement == Retirement::Retired && !transfer.in_flight());
+        assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Ready(Ok(())));
+        assert!(transfer.retirement == Retirement::Retired && !transfer.expects_irq());
         transfer.release_on_drop(&mut io);
         let _ = transfer;
         assert!(!held && !lease.is_quarantined());
@@ -349,12 +349,12 @@ fn a_request_ack_delivered_inside_the_payload_probe_is_not_lost() {
     let mut transfer = ManuallyDrop::new(transfer);
     let mut waiting = Await::new(5);
     io.accept_pio_request = false;
-    assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+    assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Pending);
     io.stop(5, int::DMA_TFR_DONE);
     isr(&mut io, 5).unwrap();
     assert_eq!(
         waiting.poll(|| {
-            let result = transfer.poll(&mut io);
+            let result = transfer.step(&mut io);
             io.stop(5, int::DMA_TFR_DONE);
             isr(&mut io, 5).unwrap();
             result
@@ -362,7 +362,7 @@ fn a_request_ack_delivered_inside_the_payload_probe_is_not_lost() {
         Poll::Pending
     );
     assert_eq!(waiting.wakes(), 2);
-    assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Ready(Ok(())));
+    assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Ready(Ok(())));
     transfer.release_on_drop(&mut io);
     let _ = transfer;
     assert!(!held);
@@ -387,19 +387,135 @@ fn a_cancelled_transfer_completes_through_its_await() {
         Err(Error::Recovering)
     );
     let mut waiting = Await::new(7);
-    assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+    assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Pending);
     io.deliver_disable(7);
     isr(&mut io, 7).unwrap();
-    assert_eq!(waiting.poll(|| transfer.poll(&mut io)), Poll::Pending);
+    assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Pending);
     io.stop(7, int::DMA_TFR_DONE);
     isr(&mut io, 7).unwrap();
     assert_eq!(
-        waiting.poll(|| transfer.poll(&mut io)),
+        waiting.poll(|| transfer.step(&mut io)),
         Poll::Ready(Err(Error::Cancelled))
     );
     transfer.release_on_drop(&mut io);
     let _ = transfer;
     assert!(!held && !lease.is_quarantined());
+}
+
+#[test]
+fn a_retirement_stall_without_an_irq_source_is_reported() {
+    let _slot = slot();
+    let mut io = fake();
+    let mut ch = irq_channel::<3>();
+    let pool = pool::fake_pool::<1>();
+    let mut lease = pool.lease(0, 36).unwrap();
+    let mut held = false;
+    let transfer = ch
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(false, 0), None)
+        .unwrap();
+    let mut transfer = ManuallyDrop::new(transfer);
+    let mut waiting = Await::new(3);
+    assert_eq!(waiting.poll(|| transfer.step(&mut io)), Poll::Pending);
+    io.regs.insert(channel_base(3) + ch::STATUS_H, 1);
+    io.stop(3, int::DMA_TFR_DONE);
+    isr(&mut io, 3).unwrap();
+    assert_eq!(
+        waiting.poll(|| transfer.step(&mut io)),
+        Poll::Ready(Err(Error::Recovering))
+    );
+    assert!(*transfer.fifo_held && transfer.retirement == Retirement::Payload);
+    drop(waiting);
+
+    io.regs.insert(channel_base(3) + ch::STATUS_H, 0);
+    assert!(!transfer.expects_irq());
+    // The request ACK completes in the same step or through its own IRQ.
+    assert_eq!(transfer.step(&mut io), Some(Ok(())));
+    transfer.release_on_drop(&mut io);
+    let _ = transfer;
+    assert!(!held && !lease.is_quarantined());
+}
+
+#[test]
+fn an_unadmitted_await_starts_no_request_ack() {
+    use crate::test_mmio::{Trace, record};
+    use core::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+    let _slot = slot();
+    let mut io = fake();
+    io.accept_pio_request = false;
+    let mut ch = irq_channel::<4>();
+    let pool = pool::fake_pool::<1>();
+    let mut lease = pool.lease(0, 36).unwrap();
+    let mut held = false;
+    let transfer = ch
+        .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 0), None)
+        .unwrap();
+    let mut transfer = ManuallyDrop::new(transfer);
+    io.stop(4, int::DMA_TFR_DONE);
+    assert_eq!(
+        observe::<0>(&mut io, 4, transfer.raw.state, &mut 0),
+        Some(Ok(()))
+    );
+    transfer.raw.result = Some(Ok(()));
+    let irq = Irq::<0>::for_test();
+    let trace = record(Trace::default(), || {
+        let mut future = pin!(transfer.completed(&irq));
+        assert!(matches!(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(Error::Wait(_)))
+        ));
+    });
+    assert_eq!(trace.writes, []);
+    // The same await advances the retirement once it is admitted.
+    let trace = record(Trace::default(), || {
+        admit(|| {
+            let mut future = pin!(transfer.completed(&irq));
+            let _ = future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+        });
+    });
+    assert!(trace.writes.contains(&(BASE + common::CHEN, 0x1010)));
+    assert!(transfer.retirement == Retirement::Ack);
+    io.stop(4, int::DMA_TFR_DONE);
+    assert_eq!(transfer.poll(&mut io), Some(Ok(())));
+}
+
+#[test]
+fn a_tx_fault_that_outlasts_the_deadline_is_recovering_with_its_fault_kept() {
+    for drain in [0, 3] {
+        with_running_tx(|mut tx| {
+            let mut io = fake();
+            io.refuse_stop = true;
+            let mut ch = channel();
+            let pool = pool::fake_pool::<1>();
+            let mut lease = pool.lease(0, 36).unwrap();
+            let mut transfer =
+                ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+            io.tx_drain_words = drain;
+            io.regs.insert(FSTAT, 1 << 16);
+            io.regs
+                .insert(channel_base(0) + ch::INTSTATUS, int::SRC_DEC_ERR);
+            let end = Deadline::at(Instant::from_ticks(io.now + 40));
+            let result = transfer.wait_accepted(&mut io, end);
+            assert_tx_halted();
+            let fault = Error::Bus(int::SRC_DEC_ERR);
+            assert_eq!(transfer.raw.result, Some(Err(fault)));
+            if drain == 0 {
+                assert_eq!(result, Err(Error::Recovering));
+                assert!(*transfer.fifo_held);
+            } else {
+                // A full FIFO needs several drain steps before the engine stops.
+                assert_eq!(result, Err(fault));
+                assert_eq!(transfer.tx_drain().pulls, 3);
+            }
+        });
+    }
 }
 
 #[test]
