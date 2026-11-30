@@ -514,6 +514,15 @@ STATIC (2026-11-26, reference revision `9a41f28`, rustc 1.99.1, release `cargo r
 **STATIC · 2026-11-29.** With link-wake PR C rebased onto PIO DMA, the
 `pio-sm-parity` image has 32 B of shared SRAM headroom.
 
+### Cost of removing the legacy link (`legacy-sizes.py`, STATIC)
+
+`python3 lab/legacy-sizes.py --work DIR` builds every image whose manifest selects
+`link_wake = "legacy"` twice, as committed and with the least edits the v3 link needs, and
+prints image, ISRAM and DSRAM of both with the room left. It edits a clone in `DIR`, never this
+repository. An image that overflows or does not compile keeps that reason in the table. The
+trial images were not run and their edits are not a port: `irq-proof` and the `ring-dma` build
+of `shm-firmware` need one. Host tests: `python3 lab/test_legacy_sizes.py`.
+
 ## Bench GPIO fixtures
 
 - [`gpio-link-scan`](gpio-link-scan/README.md) admits pins using weak pulls and drives bounded pulses on one pin at a time.
