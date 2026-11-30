@@ -347,6 +347,8 @@ impl Program {
         }
         let right = operands.get(1).map_or(Value::Unknown, |x| state.operand(x));
         state.regs[dest] = match base {
+            // objdump prints a 32-bit shift by an immediate as `mov.w r0, r1, lsl #2`.
+            "mov" | "movs" | "movw" if operands.len() > 2 => Value::Unknown,
             "mov" | "movs" | "movw" => right,
             "movt" => match (state.regs[dest], right) {
                 (Value::Constant(low), Value::Constant(high)) => {
