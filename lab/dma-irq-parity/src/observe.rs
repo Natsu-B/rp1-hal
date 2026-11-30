@@ -4,10 +4,10 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
     task::{RawWaker, RawWakerVTable, Waker},
 };
-use rp1_hal::pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, common};
+use rp1_hal::pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, ch, common, int};
 use rp1_rt::shared;
 
-use super::{CTRL, Checked, status, terminal_code, until};
+use super::{CTRL, Checked, score, status, terminal_code, until};
 
 const ISPR1: usize = 0xe000_e204;
 const ICPR1: usize = 0xe000_e284;
@@ -51,6 +51,7 @@ static ENTRY: [AtomicU32; 8] = values();
 static NOTICES: [AtomicU32; 8] = values();
 static ACKS: [AtomicU32; 8] = values();
 static WAKES: [AtomicU32; 8] = values();
+pub(super) static ACK: score::AckWatch = score::AckWatch::new();
 static PAIRED: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "register-diagnostic")]
 static ENTRIES: AtomicU32 = AtomicU32::new(0);
@@ -96,6 +97,12 @@ pub(super) fn observe_irq(dispatch: impl FnOnce() -> u16) {
         return super::register_diagnostic::interrupt();
     }
     let (entry, arrival) = (cycles(), tick());
+    let ack = || score::Registers {
+        source: source(0),
+        enabled: read(BASE + common::CHEN) & 1 != 0,
+        done: status(0) & int::DMA_TFR_DONE != 0,
+    };
+    ACK.irq(ack, cycles);
     #[cfg(feature = "register-diagnostic")]
     ENTRIES.store(ENTRIES.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
     let expected = read(BASE + common::INTSTATUS) & EXCHANGE.command.load(Ordering::Acquire) & 0xff;
@@ -142,6 +149,11 @@ pub(super) fn entries() -> u32 {
 #[cfg(feature = "register-diagnostic")]
 pub(super) fn fault_chen() -> u32 {
     FAULT_CHEN.load(Ordering::Relaxed)
+}
+
+/// CH_SAR, the low word of the block's source.
+pub(super) fn source(n: u8) -> u32 {
+    read(channel(n) + ch::SAR)
 }
 
 /// Payload and request ACK deliveries of IRQ40 for this channel.

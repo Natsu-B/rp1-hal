@@ -7,6 +7,7 @@
 )]
 
 mod observe;
+mod score;
 #[allow(dead_code)]
 #[path = "../../shm-firmware/src/stack_watermark.rs"]
 mod stack_watermark;
@@ -78,6 +79,7 @@ const WINDOW: u32 = 1_000;
 const CAPACITY: usize = 1040;
 const CANARY: u8 = 0xa5;
 const CTRL: usize = 0xf000_0000;
+const RX0_FIFO: u32 = 0x4017_8010;
 const FDEBUG: usize = CTRL + 8;
 const FLEVEL: usize = CTRL + 12;
 const DENIED_BUS_ADDRESS: BusAddr = BusAddr(0xc0_6000_0000);
@@ -1391,9 +1393,9 @@ impl Rig<'_> {
         Ok(())
     }
 
-    /// Times one retirement step and its request ACK with IRQ40 held. A trial counts only if the
-    /// step itself loaded the ACK block and the same block's DONE followed, so the time is an
-    /// upper bound of the ACK's start to its DONE.
+    /// Times one retirement step and its request ACK, from before the step to IRQ40's read of
+    /// the stopped ACK. A trial counts only if the channel held the payload block before the
+    /// step, and the handler found the ACK block stopped with its DONE still latched.
     #[inline(never)]
     fn ack_time<I>(
         &mut self,
@@ -1401,15 +1403,13 @@ impl Rig<'_> {
         channel: &mut Dma<0>,
         entry: u8,
     ) -> Checked<()> {
-        let (mut min, mut max, mut step_max, mut executed) = (u32::MAX, 0, 0, 0);
-        let mut acks = 0;
-        let source = || read(observe::channel(0) + ch::SAR);
+        let (mut max, mut executed, mut acks) = (0, 0, 0);
         let mut dst = dma(self.pool.lease(0, 4))?;
+        let ack = dma(BusAddr::from_proc(dst.as_slice().as_ptr().addr()))?.0 as u32;
         for _ in 0..RECOVERY {
             scope(self.pcie, &mut || {
                 reset_sm(0);
                 reconfigure_fifo(0, entry);
-                write(BASE + common::CFG, common::CFG_DMAC_EN);
                 let mut t = dma(channel.try_start_from_pio(rx, &mut dst))?;
                 write(CTRL, 1 | 1 << 8);
                 let done = until(WINDOW, || {
@@ -1417,19 +1417,15 @@ impl Rig<'_> {
                 });
                 write(CTRL, 0);
                 check(done, "ack payload")?;
-                // The payload reads the FIFO. Only the ACK block has an SRAM source.
-                let fifo = source();
+                observe::ACK.open(observe::source(0), RX0_FIFO, ack);
                 let start = observe::cycles();
                 let first = t.try_complete();
-                let step = observe::cycles_between(start, observe::cycles());
-                let loaded = source() != fifo;
-                // The loading step cleared the payload's DONE, so a DONE here is the ACK's.
-                let done = first == Some(Ok(()))
-                    || until(WINDOW, || {
-                        read(BASE + common::CHEN) & 1 == 0 && status(0) & int::DMA_TFR_DONE != 0
-                    });
-                let ack = observe::cycles_between(start, observe::cycles());
-                write(BASE + common::CFG, common::CFG_DMAC_EN | common::CFG_INT_EN);
+                // Nothing steps the transfer here, so a later ACK start is not seen.
+                until(WINDOW, || observe::ACK.seen());
+                if let Some(stopped) = observe::ACK.close() {
+                    acks += 1;
+                    max = max.max(observe::cycles_between(start, stopped));
+                }
                 check(matches!(first, None | Some(Ok(()))), "ack start")?;
                 dma(t.wait(&self.irq, &mut self.wait, deadline()))?;
                 check(
@@ -1438,21 +1434,10 @@ impl Rig<'_> {
                 )?;
                 check(retired(0) && dst.as_slice() == [1, 0, 0, 0], "ack proof")?;
                 executed += 1;
-                if loaded && done {
-                    acks += 1;
-                    (min, max) = (min.min(ack), max.max(ack));
-                    step_max = step_max.max(step);
-                }
                 Ok(())
             })?;
         }
-        let fields = [
-            ("n", executed),
-            ("acks", acks),
-            ("min", min),
-            ("max", max),
-            ("step", step_max),
-        ];
+        let fields = [("n", executed), ("acks", acks), ("max", max)];
         log_fields("TIME", self.run, &fields)
     }
 
@@ -1518,8 +1503,6 @@ impl Rig<'_> {
 
     /// A full TX FIFO needs many drain steps, so `try_cancel` returns before the stop and the
     /// wait between two steps can see it. Each wait is short: only the next step drains.
-    /// What ended the cancel is counted: a drain step, a wait that had its result at once, an
-    /// IRQ40 taken inside the wait, or the recheck when the short wait expired.
     #[inline(never)]
     fn cancel_tx<I>(
         &mut self,
@@ -1528,7 +1511,7 @@ impl Rig<'_> {
         mode: Mode,
     ) -> Checked<()> {
         let mut counts = Counts::new();
-        let [mut drain, mut at_once, mut irq, mut expired] = [0; 4];
+        let mut ends = score::Ends::default();
         let mut src = dma(self.pool.lease(0, CAPACITY))?;
         set_len(&mut src, 257)?;
         for _ in 0..RECOVERY {
@@ -1544,7 +1527,7 @@ impl Rig<'_> {
                 let waited = loop {
                     match t.try_cancel() {
                         Ok(()) => {
-                            drain += 1;
+                            ends.drain += 1;
                             break Wait::now(false);
                         }
                         Err(Error::Recovering) => {}
@@ -1552,22 +1535,24 @@ impl Rig<'_> {
                     }
                     check(Timer::new().now() < limit.instant(), "cancel TX stop")?;
                     let end = dma(Deadline::after(Duration::micros(5)).map_err(Error::from))?;
+                    let pending = t.try_complete().is_none();
                     let before = observe::deliveries(0);
-                    let (result, waited) = if mode == Mode::Async {
+                    let (result, mut waited) = if mode == Mode::Async {
                         let future = t.completed(&self.irq);
                         async_wait(&mut self.wait, end, 0, future, Stimulus::None)
                     } else {
                         let result = t.wait(&self.irq, &mut self.wait, end);
-                        // A return at the limit proves nothing about an IRQ.
-                        let in_time = Timer::new().now() < end.instant();
-                        let woken = observe::deliveries(0) != before;
-                        expired += u32::from(result == Err(Error::Cancelled) && !in_time);
-                        (result, Wait::now(woken && in_time))
+                        (result, Wait::now(true))
                     };
+                    let returned = Timer::new().now();
                     match result {
                         Err(Error::Cancelled) => {
-                            irq += u32::from(waited.pending);
-                            at_once += u32::from(!waited.pending);
+                            waited.pending = ends.wait(
+                                returned.ticks(),
+                                end.instant().ticks(),
+                                pending && waited.pending,
+                                observe::deliveries(0) != before,
+                            );
                             break waited;
                         }
                         Err(Error::Timeout | Error::Recovering) => {}
@@ -1584,14 +1569,12 @@ impl Rig<'_> {
             })?;
         }
         drop(src);
-        // An expired wait is no immediate result.
-        at_once -= expired;
         let fields = [
             ("async", u32::from(mode == Mode::Async)),
-            ("drain", drain),
-            ("now", at_once),
-            ("irq", irq),
-            ("expired", expired),
+            ("drain", ends.drain),
+            ("now", ends.now),
+            ("irq", ends.irq),
+            ("expired", ends.expired),
         ];
         log_fields("WAIT", self.run, &fields)?;
         self.row("cancel-tx", 0, 0, 257, mode, counts)

@@ -86,9 +86,9 @@ PREFIXES = ("D_IRQ_ROW ", "D_IRQ_END ", "D_IRQ_READY ", "D_IRQ_STACK ", "D_IRQ_T
 
 
 def parse(line):
-    columns = line.split()
-    if columns[0] == "D_IRQ_ROW" and "=" not in columns[1]:
-        _, kind, mode, *values = columns
+    name, *columns = line.split()
+    if name == "D_IRQ_ROW":
+        kind, mode, *values = columns
         return dict(zip((*HASH_FIELDS, "hash"), values, strict=True), kind=kind, mode=mode)
     return fields(line)
 
@@ -118,19 +118,16 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             stacks[run] = free
         elif line.startswith("D_IRQ_TIME "):
             run = int(row["run"])
-            low, high, step = (int(row[key]) for key in ("min", "max", "step"))
             require(run in rows and run not in times, line)
-            # A trial counts only if its ACK started and finished inside the measured interval.
+            # A trial counts only if IRQ40 found its ACK stopped inside the measured interval.
             require(int(row["n"]) == int(row["acks"]) == recovery, line)
-            require(0 < low <= high and 0 < step, line)
-            times[run] = low, high, step
+            require(0 < int(row["max"]), line)
+            times[run] = int(row["max"])
         elif line.startswith("D_IRQ_WAIT "):
             key = int(row["run"]), {"0": "wfe", "1": "async"}[row["async"]]
             returns = {name: int(row[name]) for name in ("drain", "now", "irq", "expired")}
             require(key[0] in rows and key not in cancels, line)
             require(min(returns.values()) >= 0 and sum(returns.values()) == recovery, line)
-            # A task is polled again only after its waker.
-            require(key[1] == "wfe" or returns["expired"] == 0, line)
             cancels[key] = returns
         elif line.startswith("D_IRQ_END "):
             run = int(row["run"])
@@ -170,8 +167,8 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             if row["kind"] == "cancel-tx":
                 returns = cancels[run, row["mode"]]
                 require(returns["irq"] == n("wait"), (row, returns))
-            # WFE can only wait between the drain steps of a full TX FIFO, and its wait counts
-            # only if IRQ40 ended it.
+            # WFE can only wait between the drain steps of a full TX FIFO. In both modes that wait
+            # counts only if IRQ40 ended it before its limit.
             if row["mode"] == "wfe":
                 require(n("wake") == 0 and 0 <= n("wait") <= (number if row["kind"] == "cancel-tx" else 0), row)
             elif cancel:
@@ -224,11 +221,11 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             f"retire_max_ns={retire * 1_000_000_000 // HZ}"
         )
         if run in times:
-            low, high, step = (value * 1_000_000_000 // HZ for value in times[run])
+            high = times[run] * 1_000_000_000 // HZ
             drop = "within" if high < DROP_ACK_US * 1_000 else "EXCEEDS"
             unproven += drop != "within"
             print(
-                f"D_IRQ_ACK core={core} run={run} min_ns={low} max_ns={high} step_max_ns={step} "
+                f"D_IRQ_ACK core={core} run={run} max_ns={high} "
                 f"{drop} the {DROP_ACK_US} us Drop bound"
             )
     print(f"D_IRQ_RESULT core={core} suite={suite} pass=1 unproven={unproven}")

@@ -13,6 +13,12 @@ GATE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GATE)
 
 
+def emit(row):
+    row["hash"] = GATE.checksum(row)
+    values = " ".join(str(row[name]) for name in (*GATE.HASH_FIELDS, "hash"))
+    return f"D_IRQ_ROW {row['kind']} {row['mode']} {values}"
+
+
 def fixture(suite):
     lines = [f"D_IRQ_READY core=1 suite={suite} hz=200000000 quantization_us=1"]
     for run in (1, 2):
@@ -28,11 +34,10 @@ def fixture(suite):
                 tmax=1050 if kind == "timeout" else 0, rmin=0 if kind == "pair" else 400,
                 rmax=0 if kind == "pair" else 2000, elapsed=1000,
             )
-            row["hash"] = GATE.checksum(row)
-            lines.append("D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items()))
+            lines.append(emit(row))
         lines.append(f"D_IRQ_STACK core=1 run={run} owner_free=512 peer_free=1024")
         if suite == "recovery":
-            lines.append(f"D_IRQ_TIME core=1 run={run} n=100 acks=100 min=200 max=800 step=300")
+            lines.append(f"D_IRQ_TIME core=1 run={run} n=100 acks=100 max=800")
             lines.append(f"D_IRQ_WAIT core=1 run={run} async=0 drain=100 now=0 irq=0 expired=0")
             lines.append(f"D_IRQ_WAIT core=1 run={run} async=1 drain=0 now=0 irq=100 expired=0")
         lines.append(f"D_IRQ_END core=1 run={run} rows={seq} start=0 end=30000 pass=1 error=none")
@@ -43,11 +48,9 @@ def edit(lines, kind, mode, **changes):
     edited = []
     for line in lines:
         if line.startswith("D_IRQ_ROW "):
-            row = GATE.fields(line)
+            row = GATE.parse(line)
             if (row["kind"], row["mode"]) == (kind, mode):
-                row.update(changes)
-                row["hash"] = GATE.checksum(row)
-                line = "D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items())
+                line = emit({**row, **changes})
         edited.append(line)
     return edited
 
@@ -78,7 +81,7 @@ class GateTests(unittest.TestCase):
         for kind in kinds:
             for mode in ("wfe", "async"):
                 def selected(line):
-                    row = GATE.fields(line)
+                    row = GATE.parse(line)
                     return (row.get("kind"), row.get("mode")) == (kind, mode)
 
                 kept = [line for line in lines if not selected(line)]
@@ -130,13 +133,14 @@ class GateTests(unittest.TestCase):
 
     def test_only_an_irq_counts_as_a_wait_after_a_cancel(self):
         lines = fixture("recovery")
+        report = self.check(edit(returns(lines, "async", irq=0, expired=100), "cancel-tx", "async", wake=100), "recovery")
+        self.assertIn("kind=cancel-tx mode=async n=100 wait=0", report)
         for split in (dict(now=100), dict(expired=100), dict(drain=30, now=30, expired=40)):
             report = self.check(returns(lines, "wfe", irq=0, **split), "recovery")
             self.assertIn("kind=cancel-tx mode=wfe n=100 wait=0", report)
             self.assertIn("wait after cancel unproven", report)
         bad = (
             returns(lines, "wfe", drain=50, irq=51),
-            returns(lines, "async", irq=99, expired=1),
             # The row and the split must agree on what IRQ40 ended.
             edit(returns(lines, "wfe", drain=60, irq=40), "cancel-tx", "wfe", wait=100),
             [line for line in lines if not line.startswith("D_IRQ_WAIT") or "async=1" in line],
@@ -173,7 +177,7 @@ class GateTests(unittest.TestCase):
         self.assertEqual(report, "D_IRQ_RESULT core=1 suite=recovery pass=1 unproven=0")
         missing = edit(none, "cancel", "async", wait=0, wake=0)
         self.assertTrue(self.check(missing, "recovery").endswith("unproven=2\n"))
-        slow = [line.replace("max=800 step", "max=4000 step") for line in none]
+        slow = [line.replace("acks=100 max=800", "acks=100 max=4000") for line in none]
         report = self.check(slow, "recovery")
         self.assertIn("EXCEEDS the 20 us Drop bound", report)
         self.assertTrue(report.endswith("unproven=2\n"))
@@ -181,7 +185,7 @@ class GateTests(unittest.TestCase):
 
     def test_times_are_required(self):
         lines = fixture("recovery")
-        for change in (("n=100 acks", "n=99 acks"), ("min=200", "min=0"), ("max=800", "max=100")):
+        for change in (("n=100 acks", "n=99 acks"), ("max=800", "max=0")):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.check([line.replace(*change) for line in lines], "recovery")
         with self.assertRaises(ValueError):
@@ -206,7 +210,7 @@ class GateTests(unittest.TestCase):
         variants = (
             lines[:1] + lines[2:],
             lines[:2] + lines[1:],
-            [lines[0], lines[1].replace("pending=1000", "pending=900"), *lines[2:]],
+            [lines[0], lines[1].replace(" 1000 ", " 900 ", 1), *lines[2:]],
         )
         for variant in variants:
             with self.subTest(variant=variant[1][:60]), self.assertRaises((ValueError, KeyError)):
@@ -214,19 +218,17 @@ class GateTests(unittest.TestCase):
 
     def test_wrong_channel_counts_even_with_intact_checksum(self):
         lines = fixture("transfer")
-        row = GATE.fields(lines[1])
+        row = GATE.parse(lines[1])
         row["bad"] = 1
-        row["hash"] = GATE.checksum(row)
-        lines[1] = "D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items())
+        lines[1] = emit(row)
         with self.assertRaises(ValueError):
             self.check(lines)
 
     def test_terminal_bracket_includes_timer_quantization(self):
         lines = fixture("transfer")
-        row = GATE.fields(lines[1])
+        row = GATE.parse(lines[1])
         row["hi"] = int(row["lo"]) + GATE.LIMIT
-        row["hash"] = GATE.checksum(row)
-        lines[1] = "D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items())
+        lines[1] = emit(row)
         with self.assertRaises(ValueError):
             self.check(lines)
 
@@ -234,10 +236,9 @@ class GateTests(unittest.TestCase):
         lines = fixture("transfer")
         lines = [line.replace("end=30000 ", "end=120000000 ") for line in lines]
         self.check(lines)
-        row = GATE.fields(lines[1])
+        row = GATE.parse(lines[1])
         row["elapsed"] = GATE.CASE_LIMIT + 1
-        row["hash"] = GATE.checksum(row)
-        lines[1] = "D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items())
+        lines[1] = emit(row)
         with self.assertRaises(ValueError):
             self.check(lines)
 

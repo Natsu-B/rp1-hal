@@ -280,6 +280,13 @@ stopped. Only DONE proves that the request was consumed, and only that returns t
 claims. A stopped ACK without DONE is repeated. A faulted ACK becomes `Quarantined`
 once its engine has stopped.
 
+**STATIC.** The completion step (`poll`, `retire`, `settle_ack` and the block's own `step`)
+always runs from ISRAM. It lies between IRQ40 and the return of every wait, and a PIO
+transfer takes it twice. The waits reach it through `dyn`, where automatic placement
+cannot follow a call, so attributes fix what would otherwise depend on the planner.
+Fault, stop and cancellation paths stay in shared SRAM. The lab reports the times of
+this placement and makes no claim against another one.
+
 `try_complete` returns `None` while proof is pending, including after a stop
 request. `try_reclaim` returns the transfer for a bounded recheck and can still
 refuse a retired TX until the SM is halted and the TX FIFO is empty. If the
