@@ -66,15 +66,19 @@ pub mod board {
     ];
 }
 
-/// UIO names (`linux,uio-name = "rp1:<name>"`) of the nodes the generated overlay always
-/// creates. A declared shm region becomes `rp1:<region name>`, so regions may not use these.
+/// UIO names (`linux,uio-name = "rp1:<name>"`) of the nodes the generated overlay creates
+/// itself. A declared shm region becomes `rp1:<region name>`, so regions may not use these.
 pub mod uio {
     pub const LINK: &str = "link";
     pub const DOORBELL: &str = "doorbell";
     pub const HEADER: &str = "header";
     /// proc1 -> Linux interrupt (RP1 MSI-X vector `irq::VECTOR`), no mapping use.
     pub const IRQ: &str = "irq";
-    pub const BUILTIN: [&str; 4] = [LINK, DOORBELL, HEADER, IRQ];
+    /// The RP1 timer. No overlay creates the node yet; the name is reserved for it.
+    pub const TIMER: &str = "timer";
+    pub const BUILTIN: [&str; 5] = [LINK, DOORBELL, HEADER, IRQ, TIMER];
+    /// Nodes Linux only reads. The generated udev rules make them 0440.
+    pub const READ_ONLY: [&str; 2] = [HEADER, TIMER];
 }
 
 /// proc1 -> Linux interrupt without hwirq 58 (SYSCFG HOST_EVENTS, kept by rp1-mailbox / SCMI).
