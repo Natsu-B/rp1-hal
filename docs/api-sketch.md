@@ -251,9 +251,22 @@ PCIe の書き込みは posted で速く、読み出しは往復が要って遅�
   既存の `rp1-ddr-scratch@21000000`（64 KiB、`no-map`）と同じやり方を一般化したもの（HW 実績あり）。
 - overlay が `shm` ごとに `generic-uio` ノードを足す（名前 `rp1:<name>`、領域 + 必要なら IRQ）。`/sys/class/uio/uioN/name` で探す。
   標準カーネル（6.12.75-rpt-rpi-2712）は `CONFIG_UIO=m`、`CONFIG_UIO_PDRV_GENIRQ=m`（設定ファイルで確認、実機の動作は未確認）。
-  アクセス権は udev ルールでグループ（例 `rp1`）に与え、root を不要にする。rp1-build が `70-rp1.rules`
-  （`SUBSYSTEM=="uio", ATTR{name}=="rp1:*", GROUP="<uio_group>", MODE="0660"`）を書き出す。HW（2026-11-05、cold boot 1 回）:
-  そのルールと同じ所有（root:1000、0660）にした `rp1:*` UIO を uid/gid 1000（補助グループ無し）が開き、mmap・IRQ の
+  アクセス権は udev ルールでグループ（例 `rp1`）に与え、root を不要にする。rp1-build が `70-rp1.rules`（次の 2 行）を書き出す:
+
+  ```
+  SUBSYSTEM=="uio", ATTR{name}=="rp1:*", GROUP="<uio_group>", MODE="0660"
+  SUBSYSTEM=="uio", ATTR{name}=="rp1:header|rp1:timer", MODE="0440"
+  ```
+
+  Linux が読むだけのノードは 0440（`rp1_proto::uio::READ_ONLY`）。`rp1:timer` のノードはまだ無く、名前だけ予約してある
+  （`[[shm]]` の名前に `timer` は使えない）。`rp1-linux` は `rp1:header` を読み取り専用で開く。
+  - STATIC（ホスト試験、同じモードの通常ファイルで代用）: 書き込みで開くと root 以外は EACCES。読み取り専用の mmap は
+    `mprotect` でも書けるようにならない（root でも EACCES）。書き込みで開く古いクライアントは新しいルールでは `rp1:header` を開けない。
+  - 守らないもの: root は 0440 のノードも書き込みで開ける（`/dev/mem` なども同じ）。グループの利用者は `rp1:link`・`rp1:doorbell`・
+    宣言した領域に今までどおり書ける。ルールは後から足したファイルで上書きでき、既にあるノードには再 trigger するまで効かない。
+  - 実機の udev・UIO では未試験。
+
+  HW（2026-11-05、cold boot 1 回、全ノード 0660 だった版）: そのルールと同じ所有（root:1000、0660）にした `rp1:*` UIO を uid/gid 1000（補助グループ無し）が開き、mmap・IRQ の
   read/write(1) まで使えた（旧エコーの IRQ 往復 2000 回 成功、この時点の起動一式のみ）。gid 1001 は EACCES。udev 自体の照合は STATIC
   （`udevadm verify` 通過）で、initramfs に udev が無いため実機の udev では未試験。
 - **mmap の属性**:

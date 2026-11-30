@@ -91,7 +91,7 @@ core = "proc0"
 linux_map = "uncached"                    # "uncached" | "cached"
 
 [package.metadata.rp1.linux]
-uio_group = "rp1"                         # UIO を開けるグループ（udev ルールを生成）
+uio_group = "rp1"                         # UIO を開けるグループ（udev ルールを生成。読むだけのノードは 0440）
 keep = { uart1 = { tx = 0, rx = 1 } }     # Linux に残すインスタンスとピン。省略時はボード既定（rpi-cm5 は uart1 0/1）。書くと既定を置き換える
 gpiomem = "disable"                       # "disable"（既定）| "keep"。/dev/gpiomem0 を無効にするか（§3.3）
 on_conflict = "disable"                   # "disable"（既定）| "refuse"。起動時の衝突の扱い（§3.2）

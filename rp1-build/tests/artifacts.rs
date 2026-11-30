@@ -1,7 +1,7 @@
 use rp1_build::{
     generate,
     metadata::{Declaration, I2cPins, Instance, SpiPins, TypeInfo, UartPins},
-    wire,
+    overlay, wire,
 };
 use rp1_proto::note::ownership_kind;
 use rp1_proto::note::{ENTRY, LINK, Link, Note, OWNERSHIP};
@@ -465,6 +465,65 @@ depth=16
     region("link2").validate().unwrap();
     region("header_log").validate().unwrap();
 }
+/// What udev does with the generated rules: a later matching line overrides the keys it sets.
+fn udev_node(rules: &str, name: &str) -> (Option<String>, Option<String>) {
+    let (mut group, mut mode) = (None, None);
+    for line in rules.lines() {
+        let mut keys = line.split(", ");
+        assert_eq!(keys.next(), Some("SUBSYSTEM==\"uio\""));
+        for key in keys {
+            let (key, value) = key.split_once('=').unwrap();
+            let value = value.trim_start_matches('=').trim_matches('"').to_string();
+            match key {
+                "ATTR{name}" => {
+                    let matches = |pattern: &str| match pattern.strip_suffix('*') {
+                        Some(prefix) => name.starts_with(prefix),
+                        None => name == pattern,
+                    };
+                    if !value.split('|').any(matches) {
+                        break;
+                    }
+                }
+                "GROUP" => group = Some(value),
+                "MODE" => mode = Some(value),
+                _ => panic!("{line}"),
+            }
+        }
+    }
+    (group, mode)
+}
+
+#[test]
+fn udev_modes() {
+    let rules = overlay::udev_rules("gpio");
+    assert_eq!(
+        rules,
+        "SUBSYSTEM==\"uio\", ATTR{name}==\"rp1:*\", GROUP=\"gpio\", MODE=\"0660\"\n\
+         SUBSYSTEM==\"uio\", ATTR{name}==\"rp1:header|rp1:timer\", MODE=\"0440\"\n"
+    );
+    let node = |group: &str, mode: &str| (Some(group.to_string()), Some(mode.to_string()));
+    for name in ["rp1:header", "rp1:timer"] {
+        assert_eq!(udev_node(&rules, name), node("gpio", "0440"), "{name}");
+    }
+    // Everything else as before, also regions whose names only resemble the read-only ones.
+    for name in [
+        "link",
+        "doorbell",
+        "irq",
+        "commands",
+        "header_log",
+        "timer2",
+    ] {
+        let name = format!("rp1:{name}");
+        assert_eq!(udev_node(&rules, &name), node("gpio", "0660"), "{name}");
+    }
+    assert_eq!(udev_node(&rules, "other"), (None, None));
+    // A declared region must not take a read-only node's name: its clients write.
+    for name in rp1_proto::uio::READ_ONLY {
+        assert!(rp1_proto::uio::BUILTIN.contains(&name), "{name}");
+    }
+}
+
 #[test]
 fn typed_regions_and_sram_budget() {
     let mut d: Declaration = toml::from_str(

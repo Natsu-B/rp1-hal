@@ -10,6 +10,10 @@ STATIC
   generates IRQ waits and terminal wakers by default. Set `irq = false`
   in the DMA declaration for a polling-only controller.
 
+- **STATIC.** The generated udev rules make `rp1:header` 0440, and `rp1-linux` opens it
+  read-only. Clients built before this change open it for writing: under the new rules they
+  need root or a rebuild. The shared memory name `timer` is reserved for a built-in node.
+
 - Owned bank-0 GPIO pins expose `pad_config` and `set_pad_config` for pull, drive strength,
   slew rate and Schmitt trigger settings. Use `into_input_with_pad` or `into_output_with_pad`
   to supply a configuration at mode transition. PWM outputs expose the routed pin via

@@ -40,18 +40,23 @@ struct Mapping {
 enum Access {
     /// Read-write, holding the node's exclusive `flock`: an endpoint has one owner.
     Exclusive,
-    /// Read-write without a lock (`rp1:link`, `rp1:header`).
+    /// Read-write without a lock (`rp1:link`).
     Shared,
-    /// Read-only without a lock.
+    /// Read-only without a lock. The kernel then refuses a writable mapping, also later.
     ReadOnly,
 }
+/// The generated udev rules make `rp1:header` 0440: a client that asks for write access cannot
+/// open it (root can).
+const HEADER_ACCESS: Access = Access::ReadOnly;
 impl Mapping {
     /// Map the UIO node `name` after checking its address and size.
     fn open(name: &str, phys: u64, len: usize, access: Access) -> Result<Rc<Self>> {
-        let dev = dev_path(&find_mapping(name, phys, len)?)?;
+        Self::map(&dev_path(&find_mapping(name, phys, len)?)?, len, access)
+    }
+    fn map(dev: &Path, len: usize, access: Access) -> Result<Rc<Self>> {
         let (file, prot) = match access {
-            Access::Exclusive => (open_exclusive(&dev)?, libc::PROT_READ | libc::PROT_WRITE),
-            Access::Shared => (open_read_write(&dev)?, libc::PROT_READ | libc::PROT_WRITE),
+            Access::Exclusive => (open_exclusive(dev)?, libc::PROT_READ | libc::PROT_WRITE),
+            Access::Shared => (open_read_write(dev)?, libc::PROT_READ | libc::PROT_WRITE),
             Access::ReadOnly => (File::open(dev)?, libc::PROT_READ),
         };
         let pointer = unsafe {
@@ -189,7 +194,7 @@ impl Session {
             &format!("rp1:{}", uio::HEADER),
             area.phys,
             shm::HEADER_REGION_SIZE,
-            Access::Shared,
+            HEADER_ACCESS,
         )?;
         let digest: [u8; 32] = Sha256::digest(note).into();
         let (header, strict, generation, actual_regions) = if let Some((scope, caps, listener)) = v3
@@ -1163,7 +1168,10 @@ impl<T: Message> BlockMap<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    use std::os::{
+        fd::OwnedFd,
+        unix::{fs::PermissionsExt, net::UnixStream},
+    };
 
     /// Anonymous memory standing in for a UIO mapping.
     pub(crate) fn anon(len: usize) -> Rc<Mapping> {
@@ -1187,6 +1195,40 @@ mod tests {
             len,
             _file: file,
         })
+    }
+    #[test]
+    fn header_is_opened_read_only() {
+        // A file with the header node's mode stands in for it.
+        let path = std::env::temp_dir().join(format!("rp1-header-{}", std::process::id()));
+        fs::write(&path, [7; LINK_PAGE]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o440)).unwrap();
+        let open = |access| Mapping::map(&path, LINK_PAGE, access).map(|map| (map.read(0), map));
+        let (header, shared, exclusive) = (
+            open(HEADER_ACCESS),
+            open(Access::Shared),
+            open(Access::Exclusive),
+        );
+        fs::remove_file(&path).unwrap();
+
+        let (word, header) = header.unwrap();
+        assert_eq!(word, 0x0707_0707);
+        // The mapping cannot be made writable either, not even by root.
+        let make_writable = || unsafe {
+            let protection = libc::PROT_READ | libc::PROT_WRITE;
+            libc::mprotect(header.ptr().cast(), LINK_PAGE, protection)
+        };
+        assert_eq!(make_writable(), -1);
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+        // A client that asks for write access gets nothing at all. Root may open any file.
+        if unsafe { libc::geteuid() } != 0 {
+            for refused in [shared, exclusive] {
+                let Err(Error::Io(error)) = refused else {
+                    panic!("opened for writing");
+                };
+                assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+            }
+        }
     }
     /// Where the rig's rings keep their link-page side (after the status words).
     const UP_SRAM: usize = 0x100;
