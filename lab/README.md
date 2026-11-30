@@ -525,6 +525,11 @@ STATIC (2026-11-26, reference revision `9a41f28`, rustc 1.99.1, release `cargo r
 alarm on proc0 in clk_sys cycles, under three proc1 conditions, while Linux reads its clocks.
 It has not been run on hardware.
 
+## Gate of IRQ57 on proc1 (STATIC / HW 未検証)
+
+[`scmi-gate-probe`](scmi-gate-probe/README.md) reads the gate of IRQ57 and the pending bit from
+proc1 while Linux uses SCMI. It has not been run on hardware.
+
 ## PWM loopback diagnostic (STATIC / HW 未検証)
 
 `pwm-loopback` is a separate, focused firmware example. See [the PWM API, register evidence
