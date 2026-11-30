@@ -485,11 +485,23 @@ fn code_functions(file: &object::File<'_>) -> Result<Vec<Range<u64>>> {
         let SectionFlags::Elf { sh_flags } = section.flags() else {
             continue;
         };
-        let code = u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR);
-        if sh_flags & code != code {
+        if sh_flags & u64::from(elf::SHF_ALLOC) == 0 {
             continue;
         }
-        let (name, data, start) = (section.name()?, section.data()?, section.address());
+        let name = section.name()?;
+        if sh_flags & u64::from(elf::SHF_EXECINSTR) == 0 {
+            let own = |s: &object::Symbol| s.section_index() == Some(section.index());
+            if let Some(symbol) = file
+                .symbols()
+                .find(|s| own(s) && s.kind() == SymbolKind::Text)
+            {
+                return Err(
+                    format!("function {} is in {name}, not executable", symbol.name()?).into(),
+                );
+            }
+            continue;
+        }
+        let (data, start) = (section.data()?, section.address());
         let mut extents = Vec::new();
         for symbol in file.symbols() {
             if symbol.section_index() != Some(section.index()) {
@@ -1025,6 +1037,16 @@ mod tests {
         assert!(require(3, "ab").check(&report).is_ok());
         assert!(require(2, "ab").check(&report).is_err());
         assert!(require(3, "ac").check(&report).is_err());
+    }
+    #[test]
+    fn padding_is_one_short_fill_pattern() {
+        for fill in [[0xd4, 0xd4], [0, 0], [0x00, 0xbf]] {
+            assert!(is_padding(&fill.repeat(8)[..15]));
+            assert!(!is_padding(&fill.repeat(8)));
+        }
+        assert!(is_padding(&[]));
+        assert!(!is_padding(&[0xd4, 0xd4, 0x00, 0xbf]));
+        assert!(!is_padding(&[0x70, 0x47]));
     }
     #[test]
     fn exclusive_targets_and_control_flow() {

@@ -57,14 +57,16 @@ fn run(program: impl AsRef<OsStr>, args: &[&OsStr]) -> Vec<u8> {
     out.stdout
 }
 
-/// Compiles `asm` and the read-only `data` with rustc and links with rp1-rt's script.
+/// Compiles `asm` and the read-only `data` with rustc and links with rp1-rt's script. The last
+/// function diverges, as a panic path does, so nothing returns before the data.
 fn link(dir: &Path, asm: &str, data: [u32; 4]) -> PathBuf {
     let [source, obj, elf] = ["fixture.rs", "fixture.o", "fixture.elf"].map(|name| dir.join(name));
     fs::write(
         &source,
         format!(
             "#![no_std]\ncore::arch::global_asm!(r#\"{IMAGE}{asm}\"#);\n\
-             #[unsafe(no_mangle)] pub fn data() -> &'static [u32; 4] {{ &{data:?} }}\n"
+             unsafe extern \"C\" {{ fn leaf(data: &[u32; 4]) -> !; }}\n\
+             #[unsafe(no_mangle)] pub fn data() -> ! {{ unsafe {{ leaf(&{data:?}) }} }}\n"
         ),
     )
     .unwrap();
@@ -131,11 +133,32 @@ fn rejected(asm: &str, data: [u32; 4]) -> String {
 }
 
 #[test]
-fn read_only_data_is_not_decoded_as_code() {
+fn a_digest_is_not_decoded_as_an_exclusive() {
     let dir = tempfile::tempdir().unwrap();
-    for data in [DIGEST, RAW_ADDRESS] {
-        assert_eq!(check(&link(dir.path(), LEAF, data)).unwrap(), 0);
-    }
+    assert_eq!(check(&link(dir.path(), LEAF, DIGEST)).unwrap(), 0);
+}
+
+#[test]
+fn read_only_data_is_not_decoded_as_an_address() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(check(&link(dir.path(), LEAF, RAW_ADDRESS)).unwrap(), 0);
+}
+
+#[test]
+fn a_function_outside_executable_sections_is_rejected() {
+    let hidden = format!(
+        "{LEAF}
+    .section .rodata.hidden,\"a\",%progbits
+    .balign 4
+    .type hidden,%function
+    .thumb_func
+hidden:
+    strex r1, r0, [r2]
+    bx lr
+    .size hidden, . - hidden
+"
+    );
+    assert!(rejected(&hidden, [0; 4]).contains("function hidden is in .rodata"));
 }
 
 #[test]
