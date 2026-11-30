@@ -188,6 +188,8 @@ pub enum BlockId {
 /// Complete posted writes before publishing metadata or ringing a doorbell.
 #[inline]
 pub fn barrier() {
+    #[cfg(test)]
+    shm::tests::bus::barrier();
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     #[cfg(target_arch = "arm")]
     unsafe {

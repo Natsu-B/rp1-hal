@@ -2,7 +2,9 @@
 extern crate std;
 
 mod block;
+pub(crate) mod bus;
 mod event;
+mod latest;
 pub(super) mod model;
 mod notify;
 mod overwrite;
