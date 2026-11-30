@@ -907,8 +907,9 @@ fn propagate(
                         successors.push(j);
                     }
                 }
-                "cmp" | "cmn" | "tst" | "teq" | "str" | "strb" | "strh" | "dmb" | "dsb" | "isb"
-                | "nop" | "cpsid" | "cpsie" | "sev" | "wfe" | "wfi" | "clrex" => {}
+                // The base of a store with writeback is forgotten below.
+                "cmp" | "cmn" | "tst" | "teq" | "str" | "strb" | "strh" | "strd" | "dmb"
+                | "dsb" | "isb" | "nop" | "cpsid" | "cpsie" | "sev" | "wfe" | "wfi" | "clrex" => {}
                 op if op.starts_with("ldrex") || op.starts_with("strex") => {
                     if let Some(r) = dest {
                         state[r] = None;
@@ -1083,6 +1084,37 @@ mod tests {
         assert!(check_exclusives(bypass, |_| Some(0x1000_2000)).is_err());
         let call = "1000: ldr r1, [pc, #12]\n1002: bl 2000\n1006: ldrex r0, [r1]\n100a: bx lr";
         assert!(check_exclusives(call, |_| Some(0x1000_2000)).is_err());
+    }
+    /// A double store writes memory and, with writeback, its base register. Nothing else.
+    #[test]
+    fn a_double_store_keeps_the_other_registers() {
+        let exclusive = |between: &str| {
+            let text = format!(
+                "00001000 <f>:\n1000: movw r1, #8192\n1004: {between}\n1008: movt r1, #4096\n\
+                 100c: ldrex r0, [r1]\n1010: adds r2, r0, #1\n1012: strex r3, r2, [r1]\n1016: bx lr\n"
+            );
+            check_exclusives(&text, |_| None)
+        };
+        // The order LLVM emitted for a ping firmware profile.
+        for store in [
+            "strd r5, r6, [sp, #48]\t@ 0x30",
+            "strd r5, r6, [r4]",
+            // The stored value and the address may be the register, its value stays.
+            "strd r1, r6, [r1, #-8]",
+        ] {
+            assert_eq!(exclusive(store).unwrap(), 2, "{store}");
+        }
+        // Writeback, a load, and a conditional or unknown form still forget it.
+        for other in [
+            "strd r5, r6, [r1, #8]!",
+            "strd r5, r6, [r1], #8",
+            "ldrd r1, r6, [sp, #48]",
+            "ldrd r5, r6, [sp, #48]",
+            "strdcc r5, r6, [sp, #48]",
+            "strdx r5, r6, [sp, #48]",
+        ] {
+            assert!(exclusive(other).is_err(), "{other}");
+        }
     }
     /// Review 3 #1: a fixed SRAM scratch just below the link page, above the image end.
     #[test]
