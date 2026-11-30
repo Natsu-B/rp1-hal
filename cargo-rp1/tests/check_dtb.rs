@@ -160,15 +160,28 @@ fn check_arguments() {
     assert!(
         cargo_rp1::parse_check_args(&args(&["fw.elf", "--require-link-irq"]))
             .unwrap()
-            .require_link_irq
+            .require
+            .link_irq
     );
     assert!(
         cargo_rp1::parse_check_args(&args(&["fw.elf", "--require-link-wake"]))
             .unwrap()
-            .require_link_wake
+            .require
+            .link_wake
+    );
+    assert_eq!(
+        cargo_rp1::parse_check_args(&args(&["fw.elf", "--budget", "b.toml", "fw"]))
+            .unwrap()
+            .budget,
+        Some(("b.toml".into(), "fw".into()))
     );
     for bad in [
         &[][..],
+        &["fw.elf", "--require-schema"],
+        &["fw.elf", "--require-schema", "three"],
+        &["fw.elf", "--require-source", "819a722"],
+        &["fw.elf", "--budget"],
+        &["fw.elf", "--budget", "b.toml"],
         &["fw.elf", "--dtb"],
         &["fw.elf", "--allow-boot-disable"],
         &["fw.elf", "--dtb", "a", "--dtb", "b"],

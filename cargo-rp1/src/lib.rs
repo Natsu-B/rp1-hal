@@ -2,11 +2,12 @@ use object::{Object, ObjectSection, ObjectSymbol};
 use rp1_build::board::{self, IrqOwner};
 use rp1_proto::note::{self, Note};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     process::Command,
 };
 pub mod boot;
+pub mod budget;
 pub mod isram;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Debug)]
@@ -17,6 +18,44 @@ pub struct Report {
     pub exclusive_instructions: usize,
     pub link_irq: bool,
     pub note_version: u16,
+    /// Source commit recorded in the note.
+    pub source: [u8; 20],
+    /// IDs of the blocks the note claims.
+    pub blocks: BTreeSet<u16>,
+}
+
+/// The conditions `cargo rp1 check` puts on the note.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Require {
+    pub link_irq: bool,
+    pub link_wake: bool,
+    pub schema: Option<u16>,
+    /// Lowercase hex source commit.
+    pub source: Option<String>,
+}
+
+impl Require {
+    pub fn check(&self, report: &Report) -> Result<()> {
+        if self.link_wake && report.note_version != note::LINK_WAKE_VERSION {
+            return Err("ELF NOTE must use schema 3 link wake".into());
+        }
+        if (self.link_irq || self.link_wake) && !report.link_irq {
+            return Err("ELF NOTE must declare IRQ notification for every link ring".into());
+        }
+        if let Some(schema) = self.schema
+            && schema != report.note_version
+        {
+            let found = report.note_version;
+            return Err(format!("ELF NOTE uses schema {found}, expected {schema}").into());
+        }
+        let source: String = report.source.iter().map(|b| format!("{b:02x}")).collect();
+        match &self.source {
+            Some(expected) if *expected != source => {
+                Err(format!("ELF NOTE names source {source}, expected {expected}").into())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 fn word(b: &[u8], p: usize) -> Result<u32> {
     note::u32_at(b, p).map_err(|_| "truncated ELF".into())
@@ -39,23 +78,44 @@ pub struct CheckArgs {
     pub elf: std::path::PathBuf,
     pub dtb: Option<std::path::PathBuf>,
     pub allow_boot_disable: bool,
-    pub require_link_irq: bool,
-    pub require_link_wake: bool,
+    pub require: Require,
+    /// The budgets file and the table for this image.
+    pub budget: Option<(std::path::PathBuf, String)>,
 }
 
 pub fn parse_check_args(args: &[std::ffi::OsString]) -> Result<CheckArgs> {
     let (mut elf, mut dtb, mut allow_boot_disable) = (None, None, false);
-    let mut require_link_irq = false;
-    let mut require_link_wake = false;
+    let mut require = Require::default();
+    let mut budget = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.to_str() {
             Some("--dtb") if dtb.is_none() => {
                 dtb = Some(it.next().ok_or("--dtb needs a value")?.into());
             }
+            Some("--budget") if budget.is_none() => {
+                let file = it.next().ok_or("--budget needs a file and a name")?;
+                let name = it.next().and_then(|name| name.to_str());
+                let name = name.ok_or("--budget needs a file and a name")?;
+                budget = Some((file.into(), name.to_string()));
+            }
             Some("--allow-boot-disable") if !allow_boot_disable => allow_boot_disable = true,
-            Some("--require-link-wake") if !require_link_wake => require_link_wake = true,
-            Some("--require-link-irq") if !require_link_irq => require_link_irq = true,
+            Some("--require-link-wake") if !require.link_wake => require.link_wake = true,
+            Some("--require-link-irq") if !require.link_irq => require.link_irq = true,
+            Some("--require-schema") if require.schema.is_none() => {
+                let schema = it.next().and_then(|schema| schema.to_str());
+                require.schema = Some(schema.ok_or("--require-schema needs a number")?.parse()?);
+            }
+            Some("--require-source") if require.source.is_none() => {
+                let source = it.next().and_then(|source| source.to_str());
+                let full = |s: &&str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+                let source = source.filter(full);
+                require.source = Some(
+                    source
+                        .ok_or("--require-source needs a full commit")?
+                        .to_lowercase(),
+                );
+            }
             Some(s) if s.starts_with("--") => {
                 return Err(format!("unexpected check argument {s}").into());
             }
@@ -70,8 +130,8 @@ pub fn parse_check_args(args: &[std::ffi::OsString]) -> Result<CheckArgs> {
         elf: elf.ok_or("missing firmware ELF")?,
         dtb,
         allow_boot_disable,
-        require_link_irq,
-        require_link_wake,
+        require,
+        budget,
     })
 }
 
@@ -125,6 +185,16 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         return Err(".note.rp1 must be SHT_NOTE".into());
     }
     let note = Note::parse(descriptor(sec.data()?)?).map_err(|e| format!("note parse: {e:?}"))?;
+    let firmware = note.get(note::FIRMWARE).ok_or("missing firmware")?.value;
+    // The validated record ends with the 20-byte commit and the 32-byte declaration hash.
+    let source = firmware[firmware.len() - 52..][..20].try_into()?;
+    let blocks = note.get(note::OWNERSHIP).ok_or("missing ownership")?.value[4..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|claim| claim[0] == note::ownership_kind::BLOCK)
+        .map(|claim| u16::from_le_bytes([claim[2], claim[3]]))
+        .collect();
     let entry = note.get(note::ENTRY).ok_or("missing entry")?.value;
     if file.entry() != u64::from(word(entry, 0)?)
         || word(entry, 4)? != 0x1000_4000
@@ -278,6 +348,8 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         exclusive_instructions,
         link_irq,
         note_version: note.version(),
+        source,
+        blocks,
     })
 }
 
@@ -847,6 +919,28 @@ pub fn check_exclusives(text: &str, read_word: impl Fn(u32) -> Option<u32>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_requirements_reject_another_image() {
+        let report = Report {
+            image_bytes: 0,
+            isram_bytes: 0,
+            dsram_bytes: 0,
+            exclusive_instructions: 0,
+            link_irq: true,
+            note_version: 3,
+            source: [0xab; 20],
+            blocks: BTreeSet::new(),
+        };
+        let require = |schema, source: &str| Require {
+            schema: Some(schema),
+            source: Some(source.repeat(20)),
+            ..Require::default()
+        };
+        assert!(require(3, "ab").check(&report).is_ok());
+        assert!(require(2, "ab").check(&report).is_err());
+        assert!(require(3, "ac").check(&report).is_err());
+    }
     #[test]
     fn exclusive_targets_and_control_flow() {
         let text = "00001000 <f>:\n1000: ldr r1, [pc, #12]\n1002: ldrex r0, [r1]\n1006: strex r2, r0, [r1]\n100a: bx lr\n";
