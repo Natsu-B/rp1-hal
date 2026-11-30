@@ -54,7 +54,7 @@ class Trace:
         return words + [0] * (a.HEADER_WORDS - len(words))
 
     def batch(
-        self, mode, peer, span=1_000, gap=12_000, headers=(RATE_GET,) * 100, overlap_cost=12, phases=None, outside=True
+        self, mode, peer, span=1_000, gap=12_000, headers=(RATE_GET,) * 100, overlap_cost=12, phases=None, outside=True, rate_clock=11
     ):
         requests, alarms = [], []
         time = 5_000
@@ -63,8 +63,7 @@ class Trace:
             self.busy += 1
             nested = mode == 1 and (i % 2 == 0 or not outside)
             length = span + STAMP + (300 if nested else 0)
-            clock = i % 12
-            args = (0, clock) if header == RATE_SET else (clock, 0)
+            args = (0, rate_clock) if header == RATE_SET else (i % 12, 0)
             flags = 1 | (int(nested) << 8) | ((10 << 24) if mode else 0)
             request = [self.seq - 1, header, *args, flags]
             requests += [*request, cyc(time), cyc(time + length), tick(time - 30)]
@@ -99,7 +98,7 @@ class Trace:
         )
 
 
-def full(boot=tuple(HEAVY), load=tuple(LOAD), peer=0, **changes):
+def full(boot=tuple(HEAVY), load=tuple(LOAD), peer=0, rate_clock=11, **changes):
     trace = Trace(peer)
     trace.batch(0, peer, headers=boot)
     for mode in (0, 1):
@@ -107,7 +106,7 @@ def full(boot=tuple(HEAVY), load=tuple(LOAD), peer=0, **changes):
             for _ in range(100):
                 trace.batch(mode, condition, **changes)
     if load:
-        trace.batch(0, peer, headers=load)
+        trace.batch(0, peer, headers=load, rate_clock=rate_clock)
     return trace
 
 
@@ -154,7 +153,7 @@ class Analyse(unittest.TestCase):
 
     def test_the_image_of_the_other_condition(self):
         run = self.verdict(full(peer=1), "PASS", "irq57", meta={**META, "heavy_peer": 1})
-        self.assertIn("all requests peer=sram: judged", run.lines)
+        self.assertIn("all requests peer=sram: judged for the requests seen", run.lines)
 
     def test_message_names_and_reads(self):
         request = a.Request(0, RATE_SET, (9, 3), True, 0, 0, 0, 0, 0, 0)
@@ -222,6 +221,15 @@ class Analyse(unittest.TestCase):
                 run = self.verdict(full(boot=boot, load=load), "UNPROVEN", bounds)
                 self.assertIn(f"peer wfe: {message}", run.unproven)
 
+    def test_rate_set_rows_by_the_clock(self):
+        # i2s has one parent, eth two. A fixed clock refuses another rate without choosing one.
+        run = self.verdict(full(), "PASS", "irq57")
+        self.assertIn("row RATE_SET two parents: UNPROVEN n=0", run.lines)
+        run = self.verdict(full(rate_clock=5), "PASS", "irq57")
+        self.assertIn("row RATE_SET two parents: measured n=8", run.lines)
+        run = self.verdict(full(rate_clock=1), "UNPROVEN", "irq57")
+        self.assertIn("peer wfe: 0 of 8 RATE_SET", run.unproven)
+
     def test_heavy_messages_of_another_condition_do_not_count(self):
         trace = full(load=())
         trace.batch(0, 1, headers=LOAD)
@@ -284,7 +292,7 @@ class Analyse(unittest.TestCase):
         run = self.verdict(trace, "FAIL", "irq57")
         self.assertIn("peer wfe: max of all 3201 over 3200", run.failures)
         self.assertIn("peer sram: max of all 4801 over 4800", run.failures)
-        self.assertIn("all requests peer=wfe: judged", run.lines)
+        self.assertIn("all requests peer=wfe: judged for the requests seen", run.lines)
         self.assertRegex("\n".join(run.lines), "all requests peer=sram: NOT JUDGED")
 
     def test_occupancy_of_one_millisecond(self):
@@ -331,7 +339,8 @@ class Analyse(unittest.TestCase):
                 with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(text):
                     status = a.main()
                 last = text.getvalue().splitlines()[-1]
-                self.assertEqual((status, last.split("result=")[1]), want)
+                self.assertEqual((status, last.split(" result=")[1]), want)
+                self.assertIn("unproven_rows=RATE_SET_two_parents", last)
 
 
 def raw(r):

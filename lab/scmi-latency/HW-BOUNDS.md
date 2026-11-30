@@ -35,7 +35,8 @@ collector and the analyser by SHA-256 before the first counted boot.
 2. On Linux, as root, run `collect.py <shared SRAM physical address> <dir> --load-command <cmd>`.
    It reads `clk_summary` during each batch and drains the rings between batches, when nothing
    is recorded. The load command makes Linux send RATE_SET and CONFIG_SET, in the condition of
-   batch 0. `--replies-command` runs a Linux transfer trace without a batch.
+   batch 0. It must not change a clock or a link that the root file system, the console or another
+   measured row depends on. `--replies-command` runs a Linux transfer trace without a batch.
 3. Save UART0 from reset to `SCMI_LAT_END`, then run `analyse.py <dir> <uart log>`.
 
 ## Acceptance
@@ -51,10 +52,15 @@ Every run needs:
 - The same final counters read by proc0, proc1 and Linux. The product's request count and the
   wrapper's differ by no more than the entries that began without a request.
 - In the condition of batch 0: 12 CLOCK_ATTRIBUTES, 12 RATE_DESCRIBE, 5 BASE, 4 CONFIG_SET and
-  8 RATE_SET requests or more, and a load command.
+  8 RATE_SET requests or more to Linux generators, and a load command.
 - Priority 2 alarm, for each peer: the overlap difference is 200 cycles or less, from 1,000
   overlaps or more. Every 100-cycle bin from the start of the span to the median span holds an
   overlap. Every batch with an overlap also holds an alarm outside IRQ57.
+
+RATE_SET to a generator with two parents (dma, eth) is a row of its own. Both clocks are in use, eth
+by the link of the root file system, so a load must not set them. Without such a request the row is
+UNPROVEN. `analyse.py` names it in the result line, and a PASS of the other rows says nothing about
+it. Its maximum counts in the row of all requests only if it was measured.
 
 `--bounds baseline` adds no bound on the spans. `--bounds irq57` adds the following, for body
 batches and requests without a nested entry.
@@ -98,10 +104,11 @@ rounded down. The 4-read row keeps the former numbers, so no clock of that kind 
 bound. The row replaces the pooled p99, which the 10-read clocks (a sixth of the requests of
 `clk_summary`) could hide in.
 
-These numbers are fixed before any measurement. At the instruction bounds (140 and 170) the same
+This split was derived before any data. The bounds never move after it. A FAIL is recorded as it
+is, and the irq57 change then does not merge on these grounds without a new plan. An expected miss
+is an honest outcome: at the instruction bounds (140 and 170) the same
 model with its fixed term (1.6 µs) gives 1,372 cycles for 4 reads and 1,726 for 10 reads, above the
-p99 bounds. Without that term it gives 1,052 and 1,406. The run decides. A row that fails is a
-failed row, not a reason to change it.
+p99 bounds. Without that term it gives 1,052 and 1,406.
 
 The former targets stay on record. The instruction target of 140 is missed by the change for uart,
 uart_apb and sys (`instructions-current.txt`, which the change adds). `analyse.py` prints the former
@@ -114,3 +121,4 @@ are those of `count.py`, which include 4 that pend the next entry.
 - Priorities 4 to 7 and the thread.
 - The time from the mailbox write to the IRQ57 entry, and Linux's wakeup.
 - The slowdown of the peer while IRQ57 runs.
+- RATE_SET with two parents, unless the result line says otherwise.

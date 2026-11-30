@@ -36,6 +36,8 @@ MESSAGES = {
     (0x14, 7): "CONFIG_SET",
 }
 FIXED_CLOCKS = 4
+# Generators with two parents, whose rate takes longest to choose.
+TWO_PARENTS = (4, 5)
 
 MIN_REQUESTS = 10_000
 MIN_OVERLAPS = 1_000
@@ -237,6 +239,7 @@ class Run:
         self.rows = defaultdict(list)  # (peer, APB reads) -> net cycles of body batches
         self.bodies = defaultdict(list)  # peer -> net cycles of every request of body batches
         self.heavy = defaultdict(int)  # (peer, message) -> count
+        self.two_parents = 0
         self.requests = defaultdict(int)
         self.differences = defaultdict(list)  # peer -> overlapped minus the batch's earliest
         self.phases = defaultdict(set)
@@ -306,7 +309,10 @@ class Run:
             table[mode, peer, request.name].append(net)
             if mode == 0 and request.busy and not request.nested:
                 self.bodies[peer].append(net)
-                self.heavy[peer, request.message] += 1
+                if request.message != "RATE_SET" or (request.clock or 0) >= FIXED_CLOCKS:
+                    self.heavy[peer, request.message] += 1
+                if request.message == "RATE_SET" and request.clock in TWO_PARENTS:
+                    self.two_parents += 1
                 if request.message in ("RATE_GET", "CONFIG_SET") and request.clock is not None:
                     self.rows[peer, apb_reads(request.message, request.clock)].append(net)
         if mode == 0:
@@ -418,6 +424,8 @@ class Run:
             n = self.heavy[self.boot_peer, message]
             self.lines.append(f"heavy peer={PEERS.get(self.boot_peer)} {message} n={n}")
             self.prove(n >= least, f"peer {PEERS.get(self.boot_peer)}: {n} of {least} {message}")
+        state = "measured" if self.two_parents else "UNPROVEN"
+        self.lines.append(f"row RATE_SET two parents: {state} n={self.two_parents}")
 
     def irq57(self):
         for peer, (p99, maximum, step, overall) in IRQ57_BOUNDS.items():
@@ -445,7 +453,7 @@ class Run:
                 max(self.bodies[peer], default=0) <= overall,
                 f"peer {name}: max of all {max(self.bodies[peer], default=0):.0f} over {overall}",
             )
-            judged = "judged" if peer == self.boot_peer else "NOT JUDGED, needs the image of this condition"
+            judged = "judged for the requests seen" if peer == self.boot_peer else "NOT JUDGED, needs the image of this condition"
             self.lines.append(f"all requests peer={name}: {judged}")
         for peer, name in PEERS.items():
             used = self.occupancy[peer]
@@ -494,7 +502,8 @@ def main():
     for text in run.unproven:
         print(f"UNPROVEN {text}")
     boot = PEERS.get(run.boot_peer)
-    print(f"SCMI_LATENCY bounds={args.bounds} heavy={boot} result={run.verdict}")
+    rows = "none" if run.two_parents else "RATE_SET_two_parents"
+    print(f"SCMI_LATENCY bounds={args.bounds} heavy={boot} unproven_rows={rows} result={run.verdict}")
     return {"PASS": 0, "FAIL": 1, "UNPROVEN": 2}[run.verdict]
 
 
