@@ -221,10 +221,7 @@ fn configure_manifest(
     fs::write(out.join("rp1-note-desc.bin"), &artifacts.note)?;
     fs::write(
         out.join("70-rp1.rules"),
-        format!(
-            "SUBSYSTEM==\"uio\", ATTR{{name}}==\"rp1:*\", GROUP=\"{}\", MODE=\"0660\"\n",
-            d.linux.uio_group
-        ),
+        overlay::udev_rules(&d.linux.uio_group),
     )?;
     fs::write(out.join("rp1.rs"), resources(&d, &artifacts.note, &shm)?)?;
     println!("cargo:rerun-if-changed={}", path.display());

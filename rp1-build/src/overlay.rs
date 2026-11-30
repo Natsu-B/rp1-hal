@@ -15,6 +15,18 @@ pub fn compile(source: &Path, destination: &Path) -> Result<()> {
     }
     Ok(())
 }
+/// udev rules of the UIO nodes the overlay creates: `group` may use them all, and the nodes
+/// Linux only reads cannot be opened for writing. udev applies every matching line in order,
+/// so the second line replaces only the mode.
+pub fn udev_rules(group: &str) -> String {
+    let read_only = rp1_proto::uio::READ_ONLY.map(|name| format!("rp1:{name}"));
+    format!(
+        "SUBSYSTEM==\"uio\", ATTR{{name}}==\"rp1:*\", GROUP=\"{group}\", MODE=\"0660\"\n\
+         SUBSYSTEM==\"uio\", ATTR{{name}}==\"{}\", MODE=\"0440\"\n",
+        read_only.join("|")
+    )
+}
+
 pub fn apply(base: &Path, overlay: &Path, destination: &Path) -> Result<()> {
     if base == destination {
         return Err("base DTB must remain read-only; choose another output".into());

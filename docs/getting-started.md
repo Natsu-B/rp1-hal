@@ -446,8 +446,9 @@ Expect the release above and an NFSv3 root for step 4 or ext4 for step 5. Look f
 The `scmi-clocks` driver directory should contain a bound device. The six UIO names used
 by the client are `rp1:link`, `rp1:header`,
 `rp1:ping-dn` (requests), `rp1:ping-up` (replies), `rp1:doorbell` (Linux to RP1) and
-`rp1:irq` (RP1 to Linux). The account running the client needs read/write access to all six
-matching `/dev/uioN` nodes. Find them by name after each boot.
+`rp1:irq` (RP1 to Linux). The account running the client needs read access to `rp1:header` and
+read/write access to the other five matching `/dev/uioN` nodes. Find them by name after each
+boot.
 
 Expect ten per-call timings, a `ping rtt n=10` summary and exit 0. The client checks that each
 reply equals the value it sent. The total across CPU columns for `rp1:irq` should rise during the run.
