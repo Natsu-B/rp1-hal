@@ -1,4 +1,5 @@
 use super::{CALL_TIMEOUT, Result, echo, rtt};
+use ping_protocol::commands;
 use rp1_linux::{
     Client, CoreState, Error, Firmware, PcieState, PeerDown, ScmiState, ShmState, WaitState,
     Waitable,
@@ -9,15 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "commands.rs"]
-mod commands;
-#[path = "load.rs"]
 mod load;
-#[path = "restart.rs"]
 mod restart;
-#[path = "rtt_trace.rs"]
 mod rtt_trace;
-#[path = "wait_client.rs"]
 mod wait_client;
 
 const ROUNDS: u32 = 5_000;
@@ -25,7 +20,7 @@ const ROUNDS: u32 = 5_000;
 pub fn run(args: &[String]) -> Result<()> {
     let [mode, step, extra @ ..] = args else {
         return Err(
-            "usage: linux-ping --test irq|poll|wake ready|rtt|late|panic|stop|fault|proc0-panic|idle|idle60|burst-idle|drop|backpressure|credit|credit-edges|credit-drop|full-idle|wait-api|load|reopen|status"
+            "usage: ping-client --test irq|poll|wake ready|rtt|late|panic|stop|fault|proc0-panic|idle|idle60|burst-idle|drop|backpressure|credit|credit-edges|credit-drop|full-idle|wait-api|load|reopen|status"
                 .into(),
         );
     };

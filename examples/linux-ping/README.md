@@ -33,10 +33,10 @@ settings to the Linux kernel command line and reboot.
 isolcpus=domain,managed_irq,2 irqaffinity=0-1,3 cpuidle.off=1
 ```
 
-`lab/ping/rtt-realtime.sh` checks that Linux applied the isolation. It stops
-`irqbalance` if active, moves writable IRQs and unbound workqueues off CPU 2,
-and selects the `performance` governor if CPU frequency control is exposed.
-Verify effective IRQ affinity in `/proc/irq` for the IRQs on your system.
+Check the isolation in `/sys/devices/system/cpu/isolated`. Stop `irqbalance` if
+active, move writable IRQs and unbound workqueues off CPU 2, and select the
+`performance` governor if CPU frequency control is exposed. Verify effective
+IRQ affinity in `/proc/irq` for the IRQs on your system.
 
 Launch the latency-sensitive client with `taskset -c 2 chrt -f 50 ./my-client`.
 This requires permission to set a real-time priority. In the client, lock
@@ -52,9 +52,3 @@ fn lock_memory() -> std::io::Result<()> {
     Ok(())
 }
 ```
-
-The lab `ping-test` build opts into the same memory lock with
-`RP1_PING_MLOCK=1`. `lab/ping/rtt-observe.sh` records the scheduler, affinity,
-memory lock, and events observed around RTTs above 25 µs. Pass `wake rtt` for
-ABI v3 and `irq reference` for ABI v2. Set `RP1_RTT_RT=1` to run either probe
-under the real-time configuration after applying the boot and IRQ settings.

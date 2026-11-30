@@ -683,12 +683,31 @@ button sequence brings it back.
 
 ### V7 dual-core gate
 
-STATIC: Build `dual-core` with no Cargo features and boot the standard NFS root.
+STATIC: Build `dual-core` and boot the standard NFS root.
 Stage `ping/v7-dual-core.sh`, `linux-ping` and `linux-status` from the same checkout
 in one guest directory. Run the gate with no arguments for the default v3 wire.
 It checks 1,000 RPCs, a channel nonce echo and both cores' status over 2.2 s.
-For the separate legacy row, build `dual-core` with `--features legacy` and
+For the separate legacy row, build `ping-firmware` with `--features legacy` and
 run the gate with `--legacy`.
+
+Run the same gate on `ping-firmware` with no Cargo features. This startup-probes
+row adds the per-core `.bss` and `.data` checks, the SPI0 ID read and ADC0
+temperature read through IRQ/WFE waits, I²C1 initialization on proc1 and an ISRAM
+call. On UART0 expect these lines before the first client opens the link. The
+trailing values depend on the board.
+
+```text
+PLAT_INIT ok=1 ...
+proc0 ready private=7 bss=0x0
+proc0 spi0 <hz> Hz id=[..]
+proc1 ready private=7 bss=0x0
+proc1 temp_mc=<n>
+```
+
+`proc0 received 42` follows the link startup. The link fixtures, their features and
+declarations are in [`ping-firmware`](ping-firmware). [`ping-client`](ping-client)
+runs their Linux side and the motor baselines. Both take the command words from
+[`ping`](ping).
 
 ### Linux status client
 

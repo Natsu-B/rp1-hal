@@ -184,7 +184,7 @@ IRQ の名前付き channel では、Linux が応答の `tail` を公開して�
 再 open 時にも 1 回通知し、`tail` の公開直後に前の読み手が終了した場合を扱う。
 `Channel::respond` は返答の空きを処理予算にして、満杯なら要求を消費せず `Idle` を返す。
 両リングが IRQ の場合は、この通知で処理を再開できる。旧クライアントにはこの通知がないため、
-`examples/dual-core` は既存の 1 秒の心拍でもイベントを送る。応答待ち専用のアラームは使わない。
+`lab/ping-firmware` の legacy 像は既存の 1 秒の心拍でもイベントを送る。応答待ち専用のアラームは使わない。
 
 RPC は同じ深さの 2 本を使う。ファームの `Server::serve` は要求順に 1 件ずつ応答する。
 応答の publish に失敗したら drain を止め、以後 `Reset` を返す。Linux の `Client::call` は

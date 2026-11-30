@@ -1,4 +1,5 @@
 [package]
+# The NOTE carries this name. Keeping it keeps the recorded NOTE digest.
 name = "dual-core"
 version.workspace = true
 

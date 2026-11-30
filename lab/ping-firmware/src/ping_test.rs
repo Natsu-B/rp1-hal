@@ -1,12 +1,9 @@
-#[path = "commands.rs"]
-mod commands;
+use ping_protocol::commands;
 
 #[cfg(any(feature = "ping-control", feature = "ping-control-local"))]
-#[path = "control.rs"]
 pub mod control;
 
 #[cfg(feature = "ping-wait-api")]
-#[path = "wait_probe.rs"]
 mod wait_probe;
 
 pub struct Probe {

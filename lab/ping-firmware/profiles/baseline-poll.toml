@@ -2,7 +2,7 @@
 name = "dual-core"
 version.workspace = true
 
-# Match the ordinary v3 example except for the endpoint notification mode.
+# Match baseline-irq (default.toml) except for the endpoint notification mode.
 [package.metadata.rp1]
 startup_doorbell = 26
 board = "rpi-cm5"

@@ -574,10 +574,15 @@ fn in_tree_declarations_have_stable_notes() {
         (
             "examples/dual-core/Cargo.toml",
             &[][..],
+            "a64e92022c64197f8e953dbc4af3eec9616db106857aa65a77848d9bbbf562b7",
+        ),
+        (
+            "lab/ping-firmware/profiles/default.toml",
+            &[][..],
             "d797ed89f644ec7b54f894d0102d4518408938325e9bb75c9ccbd45d2a96a644",
         ),
         (
-            "lab/ping/dual-core-legacy.toml",
+            "lab/ping-firmware/profiles/legacy.toml",
             &[],
             "b1a10b4478d419c795c23c55d3a01d3fdb9e6a348640e915ba3a1e033762f28e",
         ),

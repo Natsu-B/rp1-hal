@@ -32,8 +32,8 @@ automatic transition back to Up or dedicated retry event.
 Start from a cold boot with old writers and posted accesses drained.
 
 A legacy executable needs the matching schema-2 boot set. With the
-`linux-ping` lab build, run
-`lab/ping/legacy-launch.sh ./linux-ping --legacy irq ./old-client`. The launcher
+`ping-client`, run
+`lab/ping/legacy-launch.sh ./ping-client --legacy irq ./old-client`. The launcher
 waits for Ready, releases its mappings and then executes the client.
 
 ## Startup storage
@@ -60,6 +60,14 @@ by about 0.2 µs. The paired credit exemption removed the slow mode.
 | Main `ad7c180` | 12.778–12.796 | 13.333 | 22.204 | 1, 2, 2 |
 | PR C `9c30cec` | 12.982–13.000 | 13.370 | 24.167 | 2, 2, 1 |
 
-For the 1 kHz control and image-load fixture, build the dual-core example
+`lab/ping/rtt-realtime.sh` applies and checks the
+[real-time client settings](../../examples/linux-ping/README.md#real-time-rpc-clients-on-cm5).
+`ping-client` locks its memory with `RP1_PING_MLOCK=1`. `lab/ping/rtt-observe.sh`
+records the scheduler, affinity, memory lock, and events observed around RTTs
+above 25 µs. Pass `wake rtt` for ABI v3 and `irq reference` for ABI v2. Set
+`RP1_RTT_RT=1` to run either probe under the real-time configuration after
+applying the boot and IRQ settings.
+
+For the 1 kHz control and image-load fixture, build `ping-firmware`
 with `ping-control` (proc0) or `ping-control-local` (proc1). The plain
-`link-wake` build uses the example's one-second heartbeat on proc0.
+`link-wake` build uses its one-second heartbeat on proc0.

@@ -1,6 +1,7 @@
 //! V7 link baseline. Keep file writes and formatting outside the timed exchanges.
 
 use super::{CALL_TIMEOUT, Result};
+use ping_protocol::baseline_nonce as nonce;
 use rp1_linux::{Client, Firmware, RingRx, RingTx, WaitStats};
 use rp1_proto::note::{LINK_WAKE, LINK_WAKE_VERSION, LinkWake, Note, SHM_REGION, ShmRegion};
 use std::{
@@ -9,16 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "baseline_nonce.rs"]
-mod nonce;
-
 const ROUNDS: usize = 5_000;
 const IDLE: Duration = Duration::from_secs(1);
 const LIMIT: Duration = Duration::from_secs(60);
 
 pub fn run(args: &[String]) -> Result<()> {
     let [mode, path] = args else {
-        return Err("usage: linux-ping --baseline irq|poll samples.txt".into());
+        return Err("usage: ping-client --baseline irq|poll samples.txt".into());
     };
     let irq = match mode.as_str() {
         "irq" => true,

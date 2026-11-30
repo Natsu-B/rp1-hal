@@ -23,9 +23,6 @@ fn TIMER_0() {
     });
     TICKS.store(TICKS.load(Relaxed) + 1, Relaxed);
     rp1_rt::status::beat();
-    #[cfg(all(feature = "legacy", not(feature = "ping-poll")))]
-    // Wake the legacy channel service after old clients free reply slots.
-    rp1_rt::send_event();
 }
 
 fn next_tick() -> TimerInstantU32<1_000_000> {

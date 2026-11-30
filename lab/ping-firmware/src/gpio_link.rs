@@ -1,6 +1,7 @@
 use crate::rp1;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use embedded_hal::digital::OutputPin;
+use ping_protocol::commands;
 use rp1_hal::{
     gpio::{Event, Output, Pin, PinIrq},
     timer::Timer,
@@ -18,9 +19,6 @@ static BELL_START: AtomicU32 = AtomicU32::new(0);
 static EDGE_START: AtomicU32 = AtomicU32::new(0);
 static PENDING: AtomicBool = AtomicBool::new(false);
 static OBSERVED: AtomicU32 = AtomicU32::new(0);
-
-#[path = "commands.rs"]
-mod commands;
 
 pub fn init(
     source: Pin<13>,

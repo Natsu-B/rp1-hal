@@ -6,7 +6,9 @@ use std::{
     time::Duration,
 };
 
-#[path = "../motor-irq-baseline/trace.rs"]
+// Only the firmware uses PERIOD_US.
+#[allow(dead_code)]
+#[path = "../../motor-irq-baseline/trace.rs"]
 mod trace;
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -37,7 +39,7 @@ pub fn run(args: &[String]) -> Result<()> {
             })??;
             output.flush()?;
         }
-        _ => return Err("usage: linux-ping --alarm-baseline start|read trace.bin".into()),
+        _ => return Err("usage: ping-client --alarm-baseline start|read trace.bin".into()),
     }
     Ok(())
 }

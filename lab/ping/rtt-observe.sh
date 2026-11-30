@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run on the isolated bench's Linux target. The archive destination is supplied by the caller.
 set -eu
-client=${1:?linux-ping path}
+client=${1:?ping-client path}
 mode=${2:?test mode}
 step=${3:?test step}
 archive=${4:?output archive}

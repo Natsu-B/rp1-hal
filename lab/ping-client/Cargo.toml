@@ -1,0 +1,11 @@
+[package]
+name = "ping-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = "0.2"
+ping-protocol = { path = "../ping" }
+rp1-linux = { path = "../../rp1-linux" }
+rp1-proto = { path = "../../rp1-proto" }

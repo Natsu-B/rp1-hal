@@ -46,7 +46,7 @@ prepare_package() {
     disk
     case "$pkg" in
         i2c-target|i2c-parity|peripherals) template=$templates/peripherals/boot;;
-        dual-core|dual-core-legacy) template=$templates/dual-core/boot;;
+        ping-firmware|dual-core-legacy) template=$templates/dual-core/boot;;
     esac
     dest=$campaign/packages/$pkg
     mkdir "$dest"
@@ -65,7 +65,7 @@ prepare_package() {
     rm -- "$dest/boot/rp1boot.img"
     ln "$campaign/rp1boot.img" "$dest/boot/rp1boot.img"
     for image in rp1-bundle.img rp1.elf; do
-        previous=$templates/${pkg%-legacy}/boot/$image
+        previous=$template/$image
         if cmp -s "$previous" "$dest/boot/$image"; then
             ln -fL "$previous" "$dest/boot/$image"
         fi
@@ -83,7 +83,7 @@ if [[ -n ${REUSE_PACKAGES:-} ]]; then
     cp -al "$REUSE_PACKAGES/packages/." "$campaign/packages/"
 else
     cp "$target/aarch64-unknown-none-softfloat/release/rp1boot.img" "$campaign/"
-    for pkg in i2c-target i2c-parity peripherals dual-core dual-core-legacy; do
+    for pkg in i2c-target i2c-parity peripherals ping-firmware dual-core-legacy; do
         prepare_package "$pkg"
     done
 fi

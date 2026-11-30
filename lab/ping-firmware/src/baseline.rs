@@ -1,12 +1,10 @@
 use crate::rp1;
+use ping_protocol::baseline_nonce as nonce;
 use rp1_hal::{
     fugit::ExtU32,
     log,
     timer::{Timer, WaitTimer},
 };
-
-#[path = "baseline_nonce.rs"]
-mod nonce;
 
 pub struct Probe {
     wait: WaitTimer,

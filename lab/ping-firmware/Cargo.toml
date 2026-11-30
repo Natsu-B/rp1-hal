@@ -1,0 +1,45 @@
+[package]
+name = "ping-firmware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ping-firmware"
+path = "src/main.rs"
+test = false
+bench = false
+
+# Without features: the v3 link plus the startup probes (SPI0, ADC, I2C1, .bss, ISRAM).
+# build.rs picks the declaration in profiles/ from the features.
+[features]
+# Delayed replies and the proc1 panic request.
+ping-test = []
+# Polling comparison without a doorbell.
+ping-poll = ["ping-test"]
+# V7 idle/wake probe, with an explicit polling comparison.
+baseline-irq = []
+baseline-poll = ["baseline-irq"]
+# Legacy wire used by the lab launcher.
+legacy = []
+# Link-wake probes.
+link-wake = ["ping-test"]
+# Link coexistence fixtures.
+gpio-link-test = []
+custom-link-test = []
+# 1 kHz sampler, on proc0 or on the link service core.
+ping-control = ["link-wake"]
+ping-control-local = ["link-wake"]
+# Deadline and lost-notification probes.
+ping-wait-api = ["link-wake"]
+
+[dependencies]
+embedded-hal = "1"
+ping-protocol = { path = "../ping" }
+rp1-hal = { path = "../../rp1-hal" }
+rp1-rt = { path = "../../rp1-rt", features = ["panic-location", "link-wake"] }
+rp1-link = { path = "../../rp1-link" }
+rp1-proto = { path = "../../rp1-proto" }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }

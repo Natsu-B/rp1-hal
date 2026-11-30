@@ -1,6 +1,6 @@
 //! Run the public waits after the control ring has acknowledged a probe command.
-use super::commands;
 use crate::rp1;
+use ping_protocol::commands;
 use rp1_hal::timer::{self, Deadline, Timer, WaitContext};
 use rp1_link::{RingRx, RingTx, WaitError, Waitable};
 

@@ -10,29 +10,7 @@ path = "src/main.rs"
 test = false
 bench = false
 
-[features]
-# Test build: enables delayed replies and the proc1 panic request.
-ping-test = []
-# Polling test build: uses the IRQ-free declaration in lab/ping.
-ping-poll = ["ping-test"]
-# V7 lab idle/wake probe, with an explicit polling comparison.
-baseline-irq = []
-baseline-poll = ["baseline-irq"]
-# Legacy wire used by the lab launcher.
-legacy = []
-# Lab-only link-wake probes.
-link-wake = ["ping-test"]
-# Link coexistence fixtures.
-gpio-link-test = []
-custom-link-test = []
-# Lab-only 1 kHz sampler, on proc0 or on the link service core.
-ping-control = ["link-wake"]
-ping-control-local = ["link-wake"]
-# Lab-only deadline and lost-notification probes.
-ping-wait-api = ["link-wake"]
-
 [dependencies]
-embedded-hal = "1"
 rp1-hal = { path = "../../rp1-hal" }
 rp1-rt = { path = "../../rp1-rt", features = ["panic-location", "link-wake"] }
 rp1-link = { path = "../../rp1-link" }
@@ -48,18 +26,13 @@ clock = { authority = "rp1", clk_sys_hz = 200000000 }
 log = { sink = "uart0", baudrate = 115200 }
 
 [package.metadata.rp1.proc0]
-gpio = [8, 22] # 8 = SPI0 chip select driven as GPIO
 timer = ["ALARM0"]
-wait_timer = "ALARM1"
+wait_timer = "ALARM1" # bounds the link startup
 heartbeat = { period_ms = 1000 } # TIMER_0 beats once per tick
-spi0 = { sck = 11, mosi = 10, miso = 9 }
 
 [package.metadata.rp1.proc1]
-wait_timer = "ALARM2"
 doorbell = 27
 host_irq = true
-adc = {}
-i2c1 = { sda = 2, scl = 3 }
 
 [[package.metadata.rp1.shm]]
 name = "ping"

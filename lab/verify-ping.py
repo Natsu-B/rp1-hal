@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify one cold boot of the dual-core ping test from raw UART captures."""
+"""Verify one cold boot of the ping-firmware legacy ping test from raw UART captures."""
 import argparse
 from pathlib import Path
 import re

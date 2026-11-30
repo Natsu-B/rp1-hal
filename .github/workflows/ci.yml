@@ -26,6 +26,10 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain
       - run: cargo fmt --all -- --check
+      # Users copy the examples, so they build without features and without lab code.
+      - name: Examples are independent of lab
+        run: |
+          if git grep -nE 'feature *= *"|^\[features\]|lab/' -- examples ':!*.md'; then exit 1; fi
 
   clippy:
     runs-on: ubuntu-latest
@@ -60,19 +64,21 @@ jobs:
       matrix:
         include:
           - { package: dual-core }
-          - { package: dual-core, name: link-wake, features: --features link-wake }
-          - { package: dual-core, name: ping-control, features: --features ping-control }
-          - { package: dual-core, name: ping-control-local, features: --features ping-control-local }
-          - { package: dual-core, name: ping-wait-api, features: --features ping-wait-api }
-          - { package: dual-core, name: gpio-link, features: --features gpio-link-test, gpio_priority: '2' }
-          - { package: dual-core, name: gpio-link-p3, features: --features gpio-link-test, gpio_priority: '3' }
-          - { package: dual-core, name: gpio-link-p4, features: --features gpio-link-test, gpio_priority: '4' }
-          - { package: dual-core, name: custom-doorbell-link, features: --features custom-link-test }
-          - { package: dual-core, name: legacy, features: --features legacy }
-          - { package: dual-core, name: legacy-ping-test, features: --features legacy,ping-test }
-          - { package: dual-core, name: ping-poll, features: --features ping-poll }
-          - { package: dual-core, name: baseline-irq, features: --features baseline-irq }
-          - { package: dual-core, name: baseline-poll, features: --features baseline-poll }
+          # The lab images below build ping-firmware and keep the dual-core row names.
+          - { package: dual-core, crate: ping-firmware, name: startup-probes }
+          - { package: dual-core, crate: ping-firmware, name: link-wake, features: --features link-wake }
+          - { package: dual-core, crate: ping-firmware, name: ping-control, features: --features ping-control }
+          - { package: dual-core, crate: ping-firmware, name: ping-control-local, features: --features ping-control-local }
+          - { package: dual-core, crate: ping-firmware, name: ping-wait-api, features: --features ping-wait-api }
+          - { package: dual-core, crate: ping-firmware, name: gpio-link, features: --features gpio-link-test, gpio_priority: '2' }
+          - { package: dual-core, crate: ping-firmware, name: gpio-link-p3, features: --features gpio-link-test, gpio_priority: '3' }
+          - { package: dual-core, crate: ping-firmware, name: gpio-link-p4, features: --features gpio-link-test, gpio_priority: '4' }
+          - { package: dual-core, crate: ping-firmware, name: custom-doorbell-link, features: --features custom-link-test }
+          - { package: dual-core, crate: ping-firmware, name: legacy, features: --features legacy }
+          - { package: dual-core, crate: ping-firmware, name: legacy-ping-test, features: --features legacy,ping-test }
+          - { package: dual-core, crate: ping-firmware, name: ping-poll, features: --features ping-poll }
+          - { package: dual-core, crate: ping-firmware, name: baseline-irq, features: --features baseline-irq }
+          - { package: dual-core, crate: ping-firmware, name: baseline-poll, features: --features baseline-poll }
           - { package: peripherals }
           - { package: edge-observer }
           - { package: gpio-link-scan }
@@ -133,17 +139,17 @@ jobs:
           RP1_GPIO_LINK_PRIORITY: ${{ matrix.gpio_priority || '2' }}
           RP1_BASELINE_ALARM: ${{ matrix.alarm || '1:1' }}
         run: >-
-          cargo rp1 build --locked -p ${{ matrix.package }} --target thumbv7m-none-eabi
+          cargo rp1 build --locked -p ${{ matrix.crate || matrix.package }} --target thumbv7m-none-eabi
           ${{ matrix.profile && format('--profile {0}', matrix.profile) || '--release' }} ${{ matrix.features }}
       - name: cargo rp1 check
-        run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.package }} ${{ matrix.package == 'dual-core' && matrix.name != 'ping-poll' && matrix.name != 'baseline-poll' && '--require-link-irq' || '' }}
+        run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.crate || matrix.package }} ${{ matrix.package == 'dual-core' && matrix.name != 'ping-poll' && matrix.name != 'baseline-poll' && '--require-link-irq' || '' }}
       - name: Require IRQ-default firmware NOTE
-        if: matrix.package == 'dual-core' && (!matrix.name || matrix.gpio_priority || matrix.name == 'custom-doorbell-link' || matrix.name == 'baseline-irq')
-        run: cargo rp1 check target/thumbv7m-none-eabi/release/dual-core --require-link-wake
+        if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes' || matrix.gpio_priority || matrix.name == 'custom-doorbell-link' || matrix.name == 'baseline-irq')
+        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} --require-link-wake
       - name: Check v3 startup fill placement
-        if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'link-wake')
+        if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes' || matrix.name == 'link-wake')
         run: |
-          arm-none-eabi-objdump -t -C target/thumbv7m-none-eabi/release/dual-core |
+          arm-none-eabi-objdump -t -C target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} |
             awk '$3 == "F" && $4 == ".isram" && $6 == "rp1_link::generated::zero_words" { print; found = 1 }
                  END { if (!found) { print "Missing startup zero_words function in .isram" > "/dev/stderr"; exit 1 } }'
       - name: Check shared SPI flush placement
@@ -158,8 +164,8 @@ jobs:
         if: matrix.package == 'pwm-loopback' && matrix.name == 'motor-api'
         run: python3 lab/check-pwm-native.py target/thumbv7m-none-eabi/release/pwm-loopback
       - name: Parse the v3 firmware with the loader
-        if: matrix.package == 'link-wake-fixture' || matrix.package == 'peripherals' || (matrix.package == 'dual-core' && !matrix.name)
-        run: RP1BOOT_TEST_ELF="$PWD/target/thumbv7m-none-eabi/release/${{ matrix.package }}" cargo test --locked -p rp1boot real_firmware_image
+        if: matrix.package == 'link-wake-fixture' || matrix.package == 'peripherals' || (matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes'))
+        run: RP1BOOT_TEST_ELF="$PWD/target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }}" cargo test --locked -p rp1boot real_firmware_image
 
   linux-clients:
     runs-on: ubuntu-latest
@@ -169,7 +175,7 @@ jobs:
       - run: rustup target add aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p linux-ping -p linux-status
-      - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p linux-ping --features ping-test
+      - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p ping-client
 
   # Host fixture tests of the lab scripts; none of them touches hardware.
   lab:

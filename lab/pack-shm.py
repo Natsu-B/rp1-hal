@@ -22,6 +22,7 @@ helper = runpy.run_path(str(env("RP1_INITRAMFS_HELPER")))
 tools = {
     "bin/shm-linux": out / "shm-linux",
     "bin/linux-ping": out / "linux-ping",
+    "bin/ping-client": out / "ping-client",
     "bin/linux-status": out / "linux-status",
 }
 replaced = {"TRAILER!!!", "bin/linux-doorbell", *tools}

@@ -305,10 +305,10 @@ if [[ "$MODE" == acceptance ]]; then
     deploy peripherals
     run_peripherals
 fi
-deploy dual-core
-run_dual_core v7-dual-core-default-1 dual-core 3
+deploy ping-firmware
+run_dual_core v7-dual-core-default-1 ping-firmware 3
 if [[ "$MODE" == acceptance ]]; then
-    run_dual_core v7-dual-core-default-2 dual-core 3
+    run_dual_core v7-dual-core-default-2 ping-firmware 3
 fi
 deploy dual-core-legacy
 run_dual_core v7-dual-core-legacy dual-core-legacy 2 --legacy
