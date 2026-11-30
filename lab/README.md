@@ -715,7 +715,9 @@ proc1 temp_mc=<n>
 ```
 
 Every row requires `proc0 received 42` after the link startup and a first heartbeat tick of at
-least 10, so the first client open came that late. In the probe images the value also passed the
+least 10. The start-up lines come before that tick. `verify-v7.py wait-open LOG` holds the first
+client until 11 s after the capture received `PLAT_INIT`. The verifier reads the send time from
+the capture and requires 10 s. In the probe images the value also passed the
 I²C1 initialization and the ISRAM call. The link fixtures, their features and
 declarations are in [`ping-firmware`](ping-firmware). [`ping-client`](ping-client)
 runs their Linux side and the motor baselines. Both take the command words from

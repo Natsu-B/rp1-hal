@@ -102,7 +102,8 @@ I²C1 and the V7 peripherals and dual-core regressions retain their original
 payload and proof checks. Count the dual-core example and the startup-probes
 image as separate rows, each with its own ELF and bundle hash and cold boots.
 Startup-probes and legacy require each UART0 probe line exactly once with its
-expected value. Verify the ESP32 protocol counters around the
+expected value, before the first heartbeat tick. Start the first client at least
+10 s after the capture received PLAT_INIT. Verify the ESP32 protocol counters around the
 peripherals regression and require no new peer errors.
 
 Freeze the bounds and SHA-256 all inputs before each run, including the

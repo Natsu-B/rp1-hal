@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Fixture logs for the V7 image verifier."""
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 VERIFIER = Path(__file__).parent / "i2c-target/verify-v7.py"
@@ -24,20 +26,44 @@ CONSOLE = {
 }
 
 
+CLIENT = "timeout 30s '/guest/linux-ping' 1000"
+HASHES = "cd '/guest' && sha256sum linux-ping linux-status"
+
+
+def write_capture(log, uart0, sends, plat_init=100.0):
+    """One timestamp per UART0 line. The PLAT_INIT line is received at plat_init."""
+    run = log / "continuous"
+    run.mkdir()
+    (run / "uart0.raw").write_text(uart0)
+    stamps, offset = [], 0
+    for line in uart0.splitlines(keepends=True):
+        at = plat_init if line.startswith("PLAT_INIT") else plat_init - 5 if not stamps else plat_init + 20
+        stamps.append({"port": 0, "offset": offset, "bytes": len(line), "monotonic_ns": int(at * 1e9)})
+        offset += len(line)
+    stamps.append({"port": 1, "offset": 0, "bytes": offset, "monotonic_ns": 1})
+    (run / "timestamps.jsonl").write_text("".join(json.dumps(stamp) + "\n" for stamp in stamps))
+    events = [{"utc": "u", "mono": plat_init + delay, "kind": "console_sendraw", "text": text}
+              for delay, text in sends]
+    events.insert(0, {"utc": "u", "mono": 1, "kind": "capture_start"})
+    (run / "events.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+
+
 class V7Fixtures(unittest.TestCase):
-    def run_verifier(self, fixture, uart0, **console):
+    def run_verifier(self, fixture, uart0, sends=((3, HASHES), (15, CLIENT)), **console):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory)
             for name, text in {**CONSOLE, **console}.items():
                 (log / name).write_text(text)
             if uart0 is not None:
                 (log / "uart0.clean").write_text(uart0)
+                write_capture(log, uart0, sends)
             return subprocess.run([sys.executable, VERIFIER, fixture, log],
                                   capture_output=True, text=True)
 
     def passes(self, fixture, uart0):
         result = self.run_verifier(fixture, uart0)
-        self.assertEqual((result.returncode, result.stdout), (0, f"V7 {fixture} PASS\n"), result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.endswith(f"V7 {fixture} PASS\n"), result.stdout)
 
     def rejects(self, fixture, uart0, reason, **console):
         result = self.run_verifier(fixture, uart0, **console)
@@ -80,11 +106,39 @@ class V7Fixtures(unittest.TestCase):
     def test_link_start_and_faults(self):
         for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED)):
             self.rejects(fixture, uart0.replace("proc0 received 42\n", ""), "found 0")
-            self.rejects(fixture, uart0.replace("tick 18", "tick 9"), "late")
-            self.rejects(fixture, uart0.replace("proc0 tick 18\n", ""), "late")
+            self.rejects(fixture, uart0.replace("tick 18", "tick 9"), "did not wait")
+            self.rejects(fixture, uart0.replace("proc0 tick 18\n", ""), "did not wait")
             self.rejects(fixture, uart0 + "proc1 panic\n", "fault marker")
             self.rejects(fixture, "", "found 0")
             self.rejects(fixture, None, "uart0.clean")
+
+    def test_start_up_lines_precede_the_first_tick(self):
+        tick = "proc0 tick 18\n"
+        early = PREVIOUS + PLAT + tick + PROBES + LINK.replace(tick, "")
+        for fixture in ("startup-probes", "legacy"):
+            self.rejects(fixture, early, "a tick came before 'proc0 ready")
+        *probes, last = PROBES.splitlines(keepends=True)
+        self.rejects("startup-probes", PREVIOUS + PLAT + "".join(probes) + tick + last + LINK,
+                     "a tick came before 'proc1 temp_mc")
+
+    def test_the_first_client_starts_late(self):
+        for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED)):
+            self.assertIn("delay_s=15.000", self.run_verifier(fixture, uart0).stdout)
+            for sends, reason in ((((9.9, CLIENT),), "9.900 s after"),
+                                  (((3, "linux-status --health 1"), (15, CLIENT)), "3.000 s after"),
+                                  (((3, HASHES),), "no client start")):
+                self.rejects(fixture, uart0, reason, sends=sends)
+
+    def test_wait_open_blocks_until_the_client_may_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory)
+            write_capture(log, EXAMPLE, (), plat_init=time.monotonic() - 9)
+            begin = time.monotonic()
+            result = subprocess.run([sys.executable, VERIFIER, "wait-open", log],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertRegex(result.stdout, r"^OPEN_ALLOWED utc=\S+ monotonic_ns=\d+ plat_init_ns=\d+\n$")
+            self.assertGreaterEqual(time.monotonic() - begin, 1.9)
 
     def test_client_markers_are_still_required(self):
         for name, text in CONSOLE.items():

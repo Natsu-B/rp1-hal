@@ -158,6 +158,7 @@ run_dual_core() {
     console 20 "cd '$guest' && sha256sum linux-ping linux-status" client-hashes
     rg '^[0-9a-f]{64}  ' "$log/client-hashes.txt" > "$log/client-hashes.sha256"
     cmp "$campaign/CLIENTS.sha256" "$log/client-hashes.sha256"
+    python3 "$campaign/verify-v7.py" wait-open "$log" | tee "$log/open-allowed.txt"
     console 35 "timeout 30s '$guest/linux-ping'$client_option 1000" rpc
     console 20 "timeout 15s '$guest/linux-ping'$client_option --channel" channel
     console 15 "timeout 10s '$guest/linux-status' --health 2200" status

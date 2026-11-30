@@ -80,14 +80,24 @@ prepare_package() {
     awk 'NR == 1 { print substr($2, 1, 16) }' "$dest/boot/manifest.txt" > "$dest/BUNDLE-ID"
 }
 
+packages=(i2c-target i2c-parity peripherals dual-core startup-probes legacy)
 if [[ -n ${REUSE_PACKAGES:-} ]]; then
     [[ "$mode" == acceptance && $(cat "$REUSE_PACKAGES/MODE") == diagnostic ]]
     cmp "$REUSE_PACKAGES/source.txt" "$campaign/source.txt"
     cmp "$REUSE_PACKAGES/source.diff" "$campaign/source.diff"
+    cmp "$REUSE_PACKAGES/HW-BOUNDS.md" "$campaign/HW-BOUNDS.md"
+    (cd "$REUSE_PACKAGES" && sha256sum --strict -c HW-BOUNDS.sha256 INPUTS.sha256) > "$campaign/reuse-verified.txt"
+    # Nothing was added to the frozen packages, and they hold today's images.
+    diff <(sed -n 's|^[0-9a-f]\{64\}  \./packages/||p' "$REUSE_PACKAGES/INPUTS.sha256" | LC_ALL=C sort) \
+        <(cd "$REUSE_PACKAGES/packages" && find . ! -type d -printf '%P\n' | LC_ALL=C sort)
+    for pkg in "${packages[@]}"; do
+        cmp "$REUSE_PACKAGES/packages/$pkg/boot/rp1.elf" "$images/$pkg.elf"
+        cmp "$REUSE_PACKAGES/packages/$pkg/boot/rp1boot.img" "$images/rp1boot.img"
+    done
     cp -al "$REUSE_PACKAGES/packages/." "$campaign/packages/"
 else
     cp "$images/rp1boot.img" "$campaign/"
-    for pkg in i2c-target i2c-parity peripherals dual-core startup-probes legacy; do
+    for pkg in "${packages[@]}"; do
         prepare_package "$pkg"
     done
 fi
