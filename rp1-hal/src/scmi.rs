@@ -124,6 +124,12 @@ impl Generator {
     /// Rate and enable state from the registers; `None` if the selected parent is not one RP1
     /// keeps running or a fractional divider is set (this server only writes integer dividers).
     pub fn state(&self, r: &mut impl Registers) -> Option<PhysicalState> {
+        self.state_inline(r)
+    }
+
+    /// [`Self::state`] without a call, for IRQ57.
+    #[inline(always)]
+    fn state_inline(&self, r: &mut impl Registers) -> Option<PhysicalState> {
         let ctrl = r.read(self.ctrl);
         let parent = self.parent((ctrl & AUXSRC_MASK) >> AUXSRC_SHIFT)?;
         if self.frac && r.read(self.ctrl + 8) != 0 {
@@ -143,33 +149,61 @@ impl Generator {
     /// Legal integer dividers for `parent`: never above `max_hz`, at most `div_max`. Integer
     /// only: the M3 then needs no 64-bit division (code size), and the rates Linux asks for here
     /// (Ethernet 125 / 25 / 2.5 MHz, DMA, ADC, I2S) are integer divisions of the parents.
-    fn dividers(&self, parent: Source) -> (u32, u32) {
-        (parent.hz().div_ceil(self.max_hz).max(1), self.div_max)
+    #[inline(always)]
+    const fn dividers(&self, parent: Source) -> (u32, u32) {
+        (parent.hz().div_ceil(self.max_hz), self.div_max)
+    }
+
+    /// Every parent has a legal divider. [`Server::new`] requires it of its table.
+    pub const fn is_valid(&self) -> bool {
+        let mut i = 0;
+        while i < self.parents.len() {
+            let (lo, hi) = self.dividers(self.parents[i].1);
+            if lo > hi {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// Best (AUXSRC, divider, achieved rate) for `rate` in direction `round`, comparing the
     /// achieved output Hz of the two dividers around `parent / rate` for every parent. `None` for
-    /// 0 Hz or when no legal setting lies in the requested direction.
+    /// 0 Hz or when no legal setting lies in the requested direction. Never above `max_hz` if
+    /// [`Self::is_valid`].
     pub fn choose(&self, rate: u32, round: Round) -> Option<(u8, u32, u32)> {
         if rate == 0 {
             return None;
         }
-        let mut best: Option<(u8, u32, u32)> = None;
+        let mut best = None;
+        // No output is 0 Hz, so every candidate is closer than this.
+        let mut best_error = u32::MAX;
         for &(aux, parent) in self.parents {
             let p = parent.hz();
             let (lo, hi) = self.dividers(parent);
-            // p / (p / rate) >= rate and p / ceil(p / rate) <= rate (integer division).
-            for div in [p / rate, p.div_ceil(rate)] {
-                let div = div.clamp(lo, hi);
+            let mut consider = |div: u32| {
+                let div = div.max(lo).min(hi);
                 let got = p / div;
-                let fits = match round {
-                    Round::Down => got <= rate,
-                    Round::Up => got >= rate,
-                    Round::Nearest => true,
+                let error = if got > rate {
+                    if round == Round::Down {
+                        return;
+                    }
+                    got - rate
+                } else {
+                    if round == Round::Up && got != rate {
+                        return;
+                    }
+                    rate - got
                 };
-                if fits && best.is_none_or(|b| got.abs_diff(rate) < b.2.abs_diff(rate)) {
+                if error < best_error {
+                    best_error = error;
                     best = Some((aux, div, got));
                 }
+            };
+            // p / (p / rate) >= rate and p / ceil(p / rate) <= rate (integer division).
+            consider(p / rate);
+            if p % rate != 0 {
+                consider(p / rate + 1);
             }
         }
         best
@@ -253,6 +287,22 @@ const fn linux(
         }),
     }
 }
+
+/// The table fits the message formats and no generator in it can be driven above its maximum.
+const fn is_valid(clocks: &[ClockSpec]) -> bool {
+    let mut i = 0;
+    while i < clocks.len() {
+        if let Kind::Linux(generator) = &clocks[i].kind
+            && !generator.is_valid()
+        {
+            return false;
+        }
+        i += 1;
+    }
+    clocks.len() <= 32
+}
+
+const _: () = assert!(is_valid(RP1_CLOCKS));
 
 /// SCMI clock IDs (the `<&rp1_scmi_clocks N>` cells the overlay from rp1-build writes).
 pub mod id {
@@ -350,32 +400,49 @@ pub struct Response {
     pub len: usize,
 }
 
-impl Response {
-    fn ok(data: &[u32]) -> Self {
-        let mut r = Self {
-            words: [0; MAX_RESPONSE],
-            len: data.len() + 1,
-        };
-        r.words[1..r.len].copy_from_slice(data);
-        r
-    }
-    fn err(status: Status) -> Self {
-        Self {
-            words: [status as i32 as u32, 0, 0, 0, 0, 0, 0, 0],
-            len: 1,
+/// One message's payload: the request's arguments, then the response in the same place.
+trait Payload {
+    fn argument(&mut self, index: usize) -> u32;
+    fn put(&mut self, index: usize, word: u32);
+
+    /// Status success and `data`. Returns the response length in words.
+    #[inline(always)]
+    fn success<const N: usize>(&mut self, data: [u32; N]) -> usize {
+        const { assert!(N < MAX_RESPONSE) };
+        self.put(0, Status::Success as u32);
+        // Straight-line stores. A size-optimized loop would spill `data` to the stack.
+        macro_rules! put {
+            ($($i:literal)*) => {$(
+                if let Some(&word) = data.get($i) {
+                    self.put(1 + $i, word);
+                }
+            )*};
         }
+        put!(0 1 2 3 4 5 6);
+        1 + N
     }
-    /// `prefix`, 16-byte NUL-terminated name, `suffix`.
-    fn named(prefix: &[u32], name: &str, suffix: &[u32]) -> Self {
-        let mut data = [0u32; MAX_RESPONSE - 1];
-        data[..prefix.len()].copy_from_slice(prefix);
-        for (i, b) in name.bytes().take(15).enumerate() {
-            data[prefix.len() + i / 4] |= u32::from(b) << ((i % 4) * 8);
+
+    fn error(&mut self, status: Status) -> usize {
+        self.put(0, status as i32 as u32);
+        1
+    }
+}
+
+/// The 16-byte NUL-terminated SCMI name field.
+fn name_field(name: &str) -> [u32; 4] {
+    let mut rest = &name.as_bytes()[..name.len().min(15)];
+    let mut word = || {
+        let bytes;
+        (bytes, rest) = rest.split_at(rest.len().min(4));
+        match <[u8; 4]>::try_from(bytes) {
+            Ok(word) => u32::from_le_bytes(word),
+            Err(_) => bytes
+                .iter()
+                .rev()
+                .fold(0, |word, &b| (word << 8) | u32::from(b)),
         }
-        let end = prefix.len() + 4;
-        data[end..end + suffix.len()].copy_from_slice(suffix);
-        Self::ok(&data[..end + suffix.len()])
-    }
+    };
+    [word(), word(), word(), word()]
 }
 
 pub struct Server<'a, H> {
@@ -385,18 +452,15 @@ pub struct Server<'a, H> {
     held: u32,
 }
 
-/// How the server treats one clock in a request.
-#[derive(Clone, Copy)]
-enum Role {
-    Fixed(u32),
-    Linux(Generator),
-    /// A Linux-kind generator RP1 holds: report only, never written.
-    Held,
-}
+/// Argument counts by message number. Both protocols number their messages 0 to 7.
+const BASE_ARGUMENTS: [u8; 8] = [0, 0, 1, 0, 0, 0, 1, 1];
+const CLOCK_ARGUMENTS: [u8; 8] = [0, 0, 1, 1, 2, 4, 1, 2];
 
 impl<'a, H: ClockHardware> Server<'a, H> {
+    /// Panics if a generator's parent has no legal divider ([`Generator::is_valid`]) or the
+    /// table has more than 32 clocks. In a constant that is a build error.
     pub const fn new(clocks: &'a [ClockSpec], hw: H) -> Self {
-        assert!(clocks.len() <= 32);
+        assert!(is_valid(clocks));
         Self {
             clocks,
             hw,
@@ -414,148 +478,194 @@ impl<'a, H: ClockHardware> Server<'a, H> {
 
     /// Handles one message. `header` is the raw SCMI header word; the transport keeps it as is.
     pub fn handle(&mut self, header: u32, args: &[u32]) -> Response {
-        self.dispatch(header, args).unwrap_or_else(Response::err)
+        struct Words<'a>(&'a [u32], Response);
+        impl Payload for Words<'_> {
+            fn argument(&mut self, index: usize) -> u32 {
+                self.0.get(index).copied().unwrap_or(0)
+            }
+            fn put(&mut self, index: usize, word: u32) {
+                self.1.words[index] = word;
+            }
+        }
+        let mut payload = Words(
+            args,
+            Response {
+                words: [0; MAX_RESPONSE],
+                len: 0,
+            },
+        );
+        payload.1.len = self.answer(header, args.len(), &mut payload);
+        payload.1
     }
 
-    fn clock(&mut self, id: u32) -> Result<(ClockSpec, PhysicalState, Role), Status> {
-        let spec = *self.clocks.get(id as usize).ok_or(Status::NotFound)?;
-        let (state, role) = match spec.kind {
-            Kind::Fixed(rate) => {
-                let state = self.hw.fixed_state(id)?;
-                // RP1 needs it running at its fixed rate; anything else is a fault.
-                if state.rate_hz != rate || !state.enabled {
-                    return Err(Status::HardwareError);
-                }
-                (state, Role::Fixed(rate))
-            }
-            Kind::Linux(g) => {
-                let state = g.state(&mut self.hw).ok_or(Status::HardwareError)?;
-                if self.held & (1 << id) != 0 {
-                    (state, Role::Held)
-                } else {
-                    (state, Role::Linux(g))
-                }
-            }
-        };
-        Ok((spec, state, role))
+    /// Writes the response and returns its length in words. Arguments are read once, before
+    /// the first word is written.
+    fn answer(&mut self, header: u32, count: usize, payload: &mut impl Payload) -> usize {
+        self.dispatch(header, count, payload)
+            .unwrap_or_else(|status| payload.error(status))
     }
 
-    fn dispatch(&mut self, header: u32, a: &[u32]) -> Result<Response, Status> {
+    #[inline(always)]
+    fn dispatch(
+        &mut self,
+        header: u32,
+        count: usize,
+        payload: &mut impl Payload,
+    ) -> Result<usize, Status> {
         // Bits 9:8 (type) must be 0 (command); 31:28 reserved.
         if header & 0xf000_0300 != 0 {
             return Err(Status::ProtocolError);
         }
-        let protocol = ((header >> 10) & 0xff) as u8;
-        let message = (header & 0xff) as u8;
-        let expected = match (protocol, message) {
-            (BASE_PROTOCOL, 0 | 1 | 3 | 4 | 5) | (CLOCK_PROTOCOL, 0 | 1) => 0,
-            (BASE_PROTOCOL, 2 | 6 | 7) | (CLOCK_PROTOCOL, 2 | 3 | 6) => 1,
-            (CLOCK_PROTOCOL, 4 | 7) => 2,
-            (CLOCK_PROTOCOL, 5) => 4,
+        // A message number of `BASE_ARGUMENTS` and `CLOCK_ARGUMENTS`.
+        if header & 0xf8 != 0 {
+            return Err(Status::NotSupported);
+        }
+        let message = (header & 7) as usize;
+        let expected = |counts: &[u8; 8]| match usize::from(counts[message]) == count {
+            true => Ok(()),
+            false => Err(Status::InvalidParameters),
+        };
+        match ((header >> 10) & 0xff) as u8 {
+            BASE_PROTOCOL => {
+                expected(&BASE_ARGUMENTS)?;
+                Self::base(message, payload)
+            }
+            CLOCK_PROTOCOL => {
+                expected(&CLOCK_ARGUMENTS)?;
+                self.clock_message(message, payload)
+            }
+            _ => Err(Status::NotSupported),
+        }
+    }
+
+    fn base(message: usize, payload: &mut impl Payload) -> Result<usize, Status> {
+        let (agent, name) = match (message, payload.argument(0)) {
+            (0, _) => return Ok(payload.success([VERSION_2_0])),
+            // One protocol besides Base, two agents (RP1 firmware, Linux).
+            (1, _) => return Ok(payload.success([0x0201])),
+            (2, 0..=7) => return Ok(payload.success([0])),
+            (2, _) => return Err(Status::NotSupported),
+            (3, _) => (None, "Natsu-B"),
+            (4, _) => (None, "rp1-hal"),
+            (5, _) => return Ok(payload.success([1])),
+            (6, 0) => return Ok(payload.success([1, u32::from(CLOCK_PROTOCOL)])),
+            (6, 1) => return Ok(payload.success([0])),
+            (6, _) => return Err(Status::InvalidParameters),
+            (7, 0) => (Some(0), "RP1"),
+            (7, 1 | 0xffff_ffff) => (Some(1), "OSPM"),
+            (7, _) => return Err(Status::NotFound),
             _ => return Err(Status::NotSupported),
         };
-        if a.len() != expected {
-            return Err(Status::InvalidParameters);
-        }
-        Ok(match (protocol, message) {
-            (_, 0) => Response::ok(&[VERSION_2_0]),
-            // One protocol besides Base, two agents (RP1 firmware, Linux).
-            (BASE_PROTOCOL, 1) => Response::ok(&[0x0201]),
-            (BASE_PROTOCOL, 2) => {
-                if a[0] > 7 {
-                    return Err(Status::NotSupported);
-                }
-                Response::ok(&[0])
-            }
-            (BASE_PROTOCOL, 3) => Response::named(&[], "Natsu-B", &[]),
-            (BASE_PROTOCOL, 4) => Response::named(&[], "rp1-hal", &[]),
-            (BASE_PROTOCOL, 5) => Response::ok(&[1]),
-            (BASE_PROTOCOL, 6) => match a[0] {
-                0 => Response::ok(&[1, u32::from(CLOCK_PROTOCOL)]),
-                1 => Response::ok(&[0]),
-                _ => return Err(Status::InvalidParameters),
-            },
-            (BASE_PROTOCOL, 7) => match a[0] {
-                0 => Response::named(&[0], "RP1", &[]),
-                1 | 0xffff_ffff => Response::named(&[1], "OSPM", &[]),
-                _ => return Err(Status::NotFound),
-            },
-            (CLOCK_PROTOCOL, 1) => Response::ok(&[self.clocks.len() as u32]),
+        let [a, b, c, d] = name_field(name);
+        Ok(match agent {
+            Some(agent) => payload.success([agent, a, b, c, d]),
+            None => payload.success([a, b, c, d]),
+        })
+    }
+
+    #[inline(always)]
+    fn clock_message(
+        &mut self,
+        message: usize,
+        payload: &mut impl Payload,
+    ) -> Result<usize, Status> {
+        let (a0, a1) = (payload.argument(0), payload.argument(1));
+        let id = match message {
+            0 => return Ok(payload.success([VERSION_2_0])),
+            1 => return Ok(payload.success([self.clocks.len() as u32])),
             // RATE_GET..CONFIG_SET; notifications (9, 10) and 3.x messages are not supported.
-            (CLOCK_PROTOCOL, 2) => {
-                if a[0] > 7 {
-                    return Err(Status::NotSupported);
-                }
-                Response::ok(&[0])
-            }
+            2 if a0 <= 7 => return Ok(payload.success([0])),
+            2 => return Err(Status::NotSupported),
+            // RATE_SET flags: bit0 async (not offered), bit2 round up, bit3 round auto (else
+            // down). CONFIG_SET: only bit0 (enable).
+            5 if a0 & !0xc != 0 => return Err(Status::InvalidParameters),
+            7 if a1 & !1 != 0 => return Err(Status::InvalidParameters),
+            5 => a1,
+            3 | 4 | 6 | 7 => a0,
+            _ => return Err(Status::NotSupported),
+        };
+        let (spec, state) = self.clock(id)?;
+        Ok(match message {
             // attributes (bit0 enabled), name[16], clock_enable_latency (2.0).
-            (CLOCK_PROTOCOL, 3) => {
-                let (spec, state, _) = self.clock(a[0])?;
-                Response::named(&[u32::from(state.enabled)], spec.name, &[0])
+            3 => {
+                let [a, b, c, d] = name_field(spec.name);
+                payload.success([u32::from(state.enabled), a, b, c, d, 0])
             }
             // Discrete list, none remaining: the fixed (or held) rate, or the lowest and highest
             // rate of a Linux generator (Linux takes them as its rate range and asks for any
             // rate in it).
-            (CLOCK_PROTOCOL, 4) => {
-                let (_, state, role) = self.clock(a[0])?;
-                match (a[1], role) {
-                    (0, Role::Fixed(rate)) => Response::ok(&[1, rate, 0]),
-                    (0, Role::Held) => Response::ok(&[1, state.rate_hz, 0]),
-                    (0, Role::Linux(g)) => {
-                        let (low, high) = g.range();
-                        Response::ok(&[2, low, 0, high, 0])
-                    }
-                    (1, Role::Fixed(_) | Role::Held) | (2, Role::Linux(_)) => Response::ok(&[0]),
-                    _ => return Err(Status::InvalidParameters),
+            4 => match (a1, self.settable(id, spec)) {
+                (0, None) => payload.success([1, state.rate_hz, 0]),
+                (0, Some(g)) => {
+                    let (low, high) = g.range();
+                    payload.success([2, low, 0, high, 0])
                 }
-            }
-            (CLOCK_PROTOCOL, 5) => {
-                // flags: bit0 async (not offered), bit2 round up, bit3 round auto (else down).
-                // No legal rate in the requested direction is an error, never a silent overshoot.
-                if a[0] & !0xc != 0 {
+                (1, None) | (2, Some(_)) => payload.success([0]),
+                _ => return Err(Status::InvalidParameters),
+            },
+            5 => {
+                let (rate, rate_high) = (payload.argument(2), payload.argument(3));
+                if rate_high != 0 {
                     return Err(Status::InvalidParameters);
                 }
-                let (_, state, role) = self.clock(a[1])?;
-                if a[3] != 0 {
-                    return Err(Status::InvalidParameters);
-                }
-                match role {
-                    Role::Fixed(rate) if a[2] == rate => {}
-                    Role::Held if a[2] == state.rate_hz => {}
-                    Role::Fixed(_) | Role::Held => return Err(Status::Denied),
-                    Role::Linux(g) => {
+                match self.settable(id, spec) {
+                    // No legal rate in the requested direction is an error, never a silent
+                    // overshoot.
+                    Some(g) => {
                         let (aux, div, _) = g
-                            .choose(a[2], Round::from_flags(a[0]))
+                            .choose(rate, Round::from_flags(a0))
                             .ok_or(Status::InvalidParameters)?;
                         g.program(&mut self.hw, aux, div);
                     }
+                    None if rate == state.rate_hz => {}
+                    None => return Err(Status::Denied),
                 }
-                Response::ok(&[])
+                payload.success([])
             }
-            (CLOCK_PROTOCOL, 6) => {
-                let (_, state, _) = self.clock(a[0])?;
-                Response::ok(&[state.rate_hz, 0])
-            }
-            (CLOCK_PROTOCOL, 7) => {
-                if a[1] & !1 != 0 {
-                    return Err(Status::InvalidParameters);
-                }
-                let (_, _, role) = self.clock(a[0])?;
-                let on = a[1] & 1 != 0;
+            6 => payload.success([state.rate_hz, 0]),
+            7 => {
+                let on = a1 != 0;
                 // Fixed / held: the vote only, the clock stays on for RP1. Linux: the vote is
                 // the state.
-                if let Role::Linux(g) = role {
+                if let Some(g) = self.settable(id, spec) {
                     g.set_enabled(&mut self.hw, on);
                 }
                 if on {
-                    self.votes |= 1 << a[0];
+                    self.votes |= 1 << id;
                 } else {
-                    self.votes &= !(1 << a[0]);
+                    self.votes &= !(1 << id);
                 }
-                Response::ok(&[])
+                payload.success([])
             }
             _ => return Err(Status::NotSupported),
         })
+    }
+
+    /// The table entry and the state of a clock whose registers pass the drift check.
+    #[inline(always)]
+    fn clock(&mut self, id: u32) -> Result<(&'a ClockSpec, PhysicalState), Status> {
+        let spec = self.clocks.get(id as usize).ok_or(Status::NotFound)?;
+        let state = match &spec.kind {
+            Kind::Fixed(rate) => {
+                let state = self.hw.fixed_state(id)?;
+                // RP1 needs it running at its fixed rate; anything else is a fault.
+                if state.rate_hz != *rate || !state.enabled {
+                    return Err(Status::HardwareError);
+                }
+                state
+            }
+            Kind::Linux(g) => g.state_inline(&mut self.hw).ok_or(Status::HardwareError)?,
+        };
+        Ok((spec, state))
+    }
+
+    /// The generator Linux may change, or `None` if RP1 runs on the clock or holds it.
+    #[inline(always)]
+    fn settable(&self, id: u32, spec: &'a ClockSpec) -> Option<&'a Generator> {
+        match &spec.kind {
+            Kind::Linux(g) if self.held & (1 << id) == 0 => Some(g),
+            _ => None,
+        }
     }
 }
 
@@ -596,6 +706,19 @@ pub(crate) enum Served {
     Request,
 }
 
+struct SharedPayload<'a, T>(&'a mut T);
+
+impl<T: Transport> Payload for SharedPayload<'_, T> {
+    #[inline(always)]
+    fn argument(&mut self, index: usize) -> u32 {
+        self.0.read(PAYLOAD + index)
+    }
+    #[inline(always)]
+    fn put(&mut self, index: usize, word: u32) {
+        self.0.write(PAYLOAD + index, word);
+    }
+}
+
 /// Serves at most one pending request.
 fn serve<H: ClockHardware>(server: &mut Server<'_, H>, t: &mut impl Transport) -> Served {
     if !t.take_event() {
@@ -609,21 +732,13 @@ fn serve<H: ClockHardware>(server: &mut Server<'_, H>, t: &mut impl Transport) -
     let length = t.read(LENGTH) as usize;
     let header = t.read(HEADER);
     let flags = t.read(FLAGS);
-    let mut args = [0u32; MAX_ARGS];
-    let response = if !(4..=4 + 4 * MAX_ARGS).contains(&length) || !length.is_multiple_of(4) {
-        Response::err(Status::ProtocolError)
+    let len = if !(4..=4 + 4 * MAX_ARGS).contains(&length) || !length.is_multiple_of(4) {
+        SharedPayload(t).error(Status::ProtocolError)
     } else {
-        let n = (length - 4) / 4;
-        for (i, v) in args[..n].iter_mut().enumerate() {
-            *v = t.read(PAYLOAD + i);
-        }
-        server.handle(header, &args[..n])
+        server.answer(header, (length - 4) / 4, &mut SharedPayload(t))
     };
-    for (i, v) in response.words[..response.len].iter().enumerate() {
-        t.write(PAYLOAD + i, *v);
-    }
     // Header stays (token preserved); length = header + status + data.
-    t.write(LENGTH, (4 + 4 * response.len) as u32);
+    t.write(LENGTH, (4 + 4 * len) as u32);
     t.barrier();
     t.write(STATUS, FREE);
     t.barrier();
@@ -648,8 +763,8 @@ const HOST_EVENTS_SET: usize = 0x4000_800c + 0x2000;
 const CHANNEL: u32 = 1 << 0;
 
 /// Physical clock state from the registers: the fixed clocks as [`crate::clocks`] checks them
-/// (read twice; any difference from the admitted tuple reads as a hardware error), and plain
-/// MMIO for the Linux-owned generators.
+/// (each register read once; any difference from the admitted tuple reads as a hardware error),
+/// and plain MMIO for the Linux-owned generators.
 pub struct Rp1Clocks {
     _private: (),
 }
@@ -664,31 +779,48 @@ impl Registers for Rp1Clocks {
 }
 
 impl ClockHardware for Rp1Clocks {
+    #[inline(always)]
     fn fixed_state(&mut self, id: u32) -> Result<PhysicalState, Status> {
-        let on = |rate_hz| {
-            Ok(PhysicalState {
-                rate_hz,
-                enabled: true,
-            })
-        };
-        match id {
-            // PLL_SYS PRI_PH = PLL_SYS primary (1 GHz / 5 / 1) / 2, a PLL output independent of
-            // the clk_sys mux (DOC clk-rp1 `pll_sys_pri_ph`); enabled = PRIM bit 4 (PoC).
-            id::UART_APB if crate::clocks::running_tuple_admitted() => Ok(PhysicalState {
-                rate_hz: 100_000_000,
-                enabled: read(0x4002_0010) & 0x10 != 0,
-            }),
-            id::UART => crate::clocks::uart_hz().map_or(Err(Status::HardwareError), on),
-            id::SYS => crate::clocks::sys_hz().map_or(Err(Status::HardwareError), on),
-            // CLK_SLOW_SYS: XOSC (SEL one-hot 1) / DIV_INT 1, always on in hardware (DOC clk-rp1).
-            id::SLOW_SYS if read(CLOCKS + 0x28) == 1 && read(CLOCKS + 0x30) == 1 => {
-                on(crate::clocks::XOSC_HZ)
-            }
-            id::UART_APB | id::SLOW_SYS => Err(Status::HardwareError),
-            _ => Err(Status::NotFound),
-        }
+        fixed_state(id, read)
     }
 }
+
+/// [`Rp1Clocks::fixed_state`] over the register reader `read`.
+#[inline(always)]
+fn fixed_state(id: u32, mut read: impl FnMut(usize) -> u32) -> Result<PhysicalState, Status> {
+    let (admitted, rate_hz, enabled) = match id {
+        // PLL_SYS PRI_PH = PLL_SYS primary (1 GHz / 5 / 1) / 2, a PLL output independent of
+        // the clk_sys mux (DOC clk-rp1 `pll_sys_pri_ph`).
+        id::UART_APB => {
+            let pri_ph = crate::clocks::pri_ph_once(&mut read);
+            (pri_ph.is_some(), 100_000_000, pri_ph == Some(true))
+        }
+        id::UART => (
+            crate::clocks::uart_once(&mut read).is_some(),
+            crate::clocks::XOSC_HZ,
+            true,
+        ),
+        id::SYS => (
+            crate::clocks::sys_on_pll_once(&mut read),
+            crate::clocks::PLL_SYS_HZ,
+            true,
+        ),
+        // CLK_SLOW_SYS: XOSC (SEL one-hot 1) / DIV_INT 1, always on in hardware (DOC clk-rp1).
+        id::SLOW_SYS => (
+            read(CLOCKS + 0x28) == 1 && read(CLOCKS + 0x30) == 1,
+            crate::clocks::XOSC_HZ,
+            true,
+        ),
+        _ => return Err(Status::NotFound),
+    };
+    if !admitted {
+        return Err(Status::HardwareError);
+    }
+    Ok(PhysicalState { rate_hz, enabled })
+}
+
+#[cfg(test)]
+mod wire;
 
 #[cfg(test)]
 mod tests {

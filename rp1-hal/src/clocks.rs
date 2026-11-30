@@ -44,7 +44,7 @@ const PLL_SYS_PRIM: usize = 0x4002_0010;
 
 pub(crate) const XOSC_HZ: u32 = 50_000_000;
 /// PLL_SYS primary output: 50 MHz × 20 / 5 / 1. Also the official clk_sys rate.
-const PLL_SYS_HZ: u32 = 200_000_000;
+pub(crate) const PLL_SYS_HZ: u32 = 200_000_000;
 
 /// CLK_SYS_CTRL.SRC values and the matching one-hot CLK_SYS_SEL (DOC clk-rp1, HW SEL 1 / 4).
 const SRC_XOSC: u32 = 0;
@@ -313,15 +313,16 @@ pub(crate) fn uart_hz() -> Option<u32> {
     uart_hz_with(&mut read)
 }
 pub(crate) fn uart_hz_with(read: &mut impl FnMut(usize) -> u32) -> Option<u32> {
-    let mut once = || {
-        decode_uart(
-            read(CLK_UART_CTRL),
-            read(CLK_UART_DIV_INT),
-            read(CLK_UART_SEL),
-        )
-    };
-    let a = once();
-    (a == once()).then_some(a).flatten()
+    let a = uart_once(read);
+    (a == uart_once(read)).then_some(a).flatten()
+}
+#[inline(always)]
+pub(crate) fn uart_once(read: &mut impl FnMut(usize) -> u32) -> Option<u32> {
+    decode_uart(
+        read(CLK_UART_CTRL),
+        read(CLK_UART_DIV_INT),
+        read(CLK_UART_SEL),
+    )
 }
 
 /// PLL_SYS and CLK_UART are on the tuple the cold bring-up programs (clk_sys mux not included).
@@ -331,6 +332,29 @@ pub(crate) fn running_tuple_admitted() -> bool {
 fn running_tuple_admitted_with(read: &mut impl FnMut(usize) -> u32) -> bool {
     let a = Pll::take_with(read);
     a == Pll::take_with(read) && a.is_200mhz() && uart_hz_with(read) == Some(XOSC_HZ)
+}
+
+// The SCMI server's checks, per request in IRQ57. Like the checks above they admit only the
+// expected value of every register, but from one read each. A register that changes after its
+// read is reported by the next request to the same clock. Two registers that change between
+// their reads, one to and one from its value, can pass together once although they never held
+// their values at the same time. The reads of a request take a few µs (INFERRED), and RP1 does not
+// write these registers after init.
+
+/// clk_sys runs from PLL_SYS at 200 MHz.
+#[inline(always)]
+pub(crate) fn sys_on_pll_once(read: &mut impl FnMut(usize) -> u32) -> bool {
+    read(CLK_SYS_CTRL) & 3 == SRC_PLL_SYS
+        && read(CLK_SYS_DIV_INT) == 1
+        && read(CLK_SYS_SEL) == SEL_PLL_SYS
+        && Pll::take_with(read).is_200mhz()
+}
+
+/// PRI_PH's enable bit, or `None` if PLL_SYS or CLK_UART is off the cold bring-up's tuple.
+#[inline(always)]
+pub(crate) fn pri_ph_once(read: &mut impl FnMut(usize) -> u32) -> Option<bool> {
+    let pll = Pll::take_with(read);
+    (pll.is_200mhz() && uart_once(read).is_some()).then_some(pll.prim & PLL_PRIM_PRI_PH != 0)
 }
 
 trait Registers {
