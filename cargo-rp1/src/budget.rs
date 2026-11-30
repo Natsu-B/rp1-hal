@@ -4,7 +4,9 @@ use rp1_build::metadata::peripheral_id;
 use rp1_proto::note::ownership_kind;
 use std::{collections::BTreeSet, path::Path};
 
-/// What every budgeted image must keep free: its limits may not be raised beyond this.
+/// What every budgeted image must keep free: its limits may not be raised beyond this. The
+/// floors are decisions, not measurements: the design sets those of the image and ISRAM for the
+/// complete servo product, and they are applied to every budgeted image.
 struct Room {
     key: &'static str,
     size: u64,
@@ -21,13 +23,14 @@ const ROOM: [Room; 4] = [
         size: 8_192,
         floor: 1_024,
     },
-    // Statics and the larger declared stack of one core.
+    // Statics and the larger declared stack of one core. Not in the design: the floor is chosen
+    // by analogy with ISRAM.
     Room {
         key: "dsram",
         size: 8_192,
         floor: 1_024,
     },
-    // Declared regions. Wire 4 places them at 0x200, below the SCMI shmem at 0x17c0.
+    // Declared regions. The next wire is planned to place them at 0x200, below the SCMI shmem.
     Room {
         key: "link_page",
         size: rp1_build::metadata::SCMI_OFFSET as u64 - 0x200,

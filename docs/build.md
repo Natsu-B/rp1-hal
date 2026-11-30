@@ -73,7 +73,7 @@ target/rp1/boot/
 | コマンド | すること |
 |---|---|
 | `cargo rp1 check --dtb <file> [--allow-boot-disable]` | 実際の DTB（ファームが渡す DTB に config.txt の overlay を当てたもの）に overlay を当て、ローダーと同じコード（`rp1_dt::check::enforce`）で起動時に無効化されるノードを予測して表示する。衝突による無効化は既定で失敗（`--allow-boot-disable` で警告）、ローダーが停止する場合（保護ノード・`on_conflict = "refuse"`）は常に失敗。gpiomem 方針だけの無効化は表示のみ。環境変数 `RP1_BOARD_DTB` を与えるとビルド（build.rs）も同じ予測で止まる（STATIC） |
-| `cargo rp1 check --budget <budgets.toml> <name>` | 共有 SRAM 像・ISRAM・DSRAM（静的 + 宣言した stack の大きい方）・宣言領域の link ページが `[<name>]` の `image` / `isram` / `dsram` / `link_page` を超えるか、NOTE の所有ブロックが `owns` と違うと失敗する。表が無い名前も失敗。上限そのものも、像 8,192 B・ISRAM 1,024 B・DSRAM 1,024 B の空きと、wire 4 の配置（0x200 から SCMI の 0x17c0 まで、5,568 B）を割る値は書けない。stack の使用量は見ない（STATIC） |
+| `cargo rp1 check --budget <budgets.toml> <name>` | 共有 SRAM 像・ISRAM・DSRAM（静的 + 宣言した stack の大きい方）・宣言領域の link ページが `[<name>]` の `image` / `isram` / `dsram` / `link_page` を超えるか、NOTE の所有ブロックが `owns` と違うと失敗する。表が無い名前も失敗。上限そのものも、像 8,192 B・ISRAM 1,024 B・DSRAM 1,024 B の空きと、次の wire で予定する配置（0x200 から SCMI の 0x17c0 まで、5,568 B）を割る値は書けない。床は決めで測定値ではない（像と ISRAM は設計の線を全像に広げたもの、DSRAM は ISRAM からの類推）。stack の使用量は見ない（STATIC） |
 | `cargo rp1 check --require-schema <n> --require-source <commit>` | NOTE の版と source commit（40 桁）が違う像を拒否する（STATIC） |
 | `cargo rp1 deploy --tftp <dir>` / `--sd <mount>` | 起動一式を置く。上書き前に退避し、SHA-256 を表示する |
 | `cargo rp1 run` | deploy → 再起動のフック（利用者が設定するコマンド。例: `cm5ctl.py force-boot`）→ UART の表示（`log!` の UART0 と Linux コンソール） |

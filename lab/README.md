@@ -521,7 +521,10 @@ STATIC (2026-11-26, reference revision `9a41f28`, rustc 1.99.1, release `cargo r
 prints image, ISRAM and DSRAM of both with the room left. It edits a clone in `DIR`, never this
 repository. An image that overflows or does not compile keeps that reason in the table. The
 trial images were not run and their edits are not a port: `irq-proof` and the `ring-dma` build
-of `shm-firmware` need one. Host tests: `python3 lab/test_legacy_sizes.py`.
+of `shm-firmware` need one. `another image` rows compare existing builds with other features;
+only the `migrated` rows are the cost of the new link. It exits 1 as long as an image cannot be
+measured, so CI runs only its tests, `python3 lab/test_legacy_sizes.py`. These also fail when a
+legacy manifest is added or removed without its row.
 
 ## Bench GPIO fixtures
 
