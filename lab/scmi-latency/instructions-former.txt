@@ -1,0 +1,104 @@
+# count.py of scmi-latency with the former SCMI (base of the irq57 change), rustc 1.99.1, release.
+RATE_GET uart_apb            status=  0 instructions=376 apb_reads=21 apb_writes=2 stack=408
+RATE_GET uart                status=  0 instructions=332 apb_reads=10 apb_writes=2 stack=376
+RATE_GET sys                 status=  0 instructions=428 apb_reads=20 apb_writes=2 stack=400
+RATE_GET slow_sys            status=  0 instructions=310 apb_reads=6 apb_writes=2 stack=360
+RATE_GET dma                 status=  0 instructions=324 apb_reads=7 apb_writes=2 stack=360
+RATE_GET eth                 status=  0 instructions=324 apb_reads=7 apb_writes=2 stack=360
+RATE_GET eth_tsu             status=  0 instructions=324 apb_reads=7 apb_writes=2 stack=360
+RATE_GET adc                 status=  0 instructions=324 apb_reads=7 apb_writes=2 stack=360
+RATE_GET pwm0                status=  0 instructions=324 apb_reads=7 apb_writes=2 stack=360
+RATE_GET pwm1                status=  0 instructions=324 apb_reads=7 apb_writes=2 stack=360
+RATE_GET audio_out           status=  0 instructions=324 apb_reads=7 apb_writes=2 stack=360
+RATE_GET i2s                 status=  0 instructions=324 apb_reads=7 apb_writes=2 stack=360
+RATE_GET pwm0 held           status=  0 instructions=318 apb_reads=7 apb_writes=2 stack=360
+CONFIG_SET uart_apb on       status=  0 instructions=375 apb_reads=21 apb_writes=2 stack=408
+CONFIG_SET uart_apb off      status=  0 instructions=375 apb_reads=21 apb_writes=2 stack=408
+RATE_DESCRIBE uart_apb       status=  0 instructions=372 apb_reads=21 apb_writes=2 stack=408
+CLOCK_ATTRIBUTES uart_apb    status=  0 instructions=762 apb_reads=21 apb_writes=2 stack=432
+CONFIG_SET uart on           status=  0 instructions=331 apb_reads=10 apb_writes=2 stack=376
+CONFIG_SET uart off          status=  0 instructions=331 apb_reads=10 apb_writes=2 stack=376
+RATE_DESCRIBE uart           status=  0 instructions=328 apb_reads=10 apb_writes=2 stack=376
+CLOCK_ATTRIBUTES uart        status=  0 instructions=658 apb_reads=10 apb_writes=2 stack=432
+CONFIG_SET sys on            status=  0 instructions=427 apb_reads=20 apb_writes=2 stack=400
+CONFIG_SET sys off           status=  0 instructions=427 apb_reads=20 apb_writes=2 stack=400
+RATE_DESCRIBE sys            status=  0 instructions=424 apb_reads=20 apb_writes=2 stack=400
+CLOCK_ATTRIBUTES sys         status=  0 instructions=739 apb_reads=20 apb_writes=2 stack=432
+CONFIG_SET slow_sys on       status=  0 instructions=309 apb_reads=6 apb_writes=2 stack=360
+CONFIG_SET slow_sys off      status=  0 instructions=309 apb_reads=6 apb_writes=2 stack=360
+RATE_DESCRIBE slow_sys       status=  0 instructions=306 apb_reads=6 apb_writes=2 stack=360
+CLOCK_ATTRIBUTES slow_sys    status=  0 instructions=696 apb_reads=6 apb_writes=2 stack=432
+CONFIG_SET dma on            status=  0 instructions=331 apb_reads=8 apb_writes=2 stack=360
+CONFIG_SET dma off           status=  0 instructions=333 apb_reads=8 apb_writes=3 stack=360
+RATE_DESCRIBE dma            status=  0 instructions=437 apb_reads=7 apb_writes=2 stack=360
+CLOCK_ATTRIBUTES dma         status=  0 instructions=635 apb_reads=7 apb_writes=2 stack=432
+CONFIG_SET eth on            status=  0 instructions=331 apb_reads=8 apb_writes=2 stack=360
+CONFIG_SET eth off           status=  0 instructions=333 apb_reads=8 apb_writes=3 stack=360
+RATE_DESCRIBE eth            status=  0 instructions=437 apb_reads=7 apb_writes=2 stack=360
+CLOCK_ATTRIBUTES eth         status=  0 instructions=635 apb_reads=7 apb_writes=2 stack=432
+CONFIG_SET eth_tsu on        status=  0 instructions=331 apb_reads=8 apb_writes=2 stack=360
+CONFIG_SET eth_tsu off       status=  0 instructions=333 apb_reads=8 apb_writes=3 stack=360
+RATE_DESCRIBE eth_tsu        status=  0 instructions=398 apb_reads=7 apb_writes=2 stack=360
+CLOCK_ATTRIBUTES eth_tsu     status=  0 instructions=695 apb_reads=7 apb_writes=2 stack=432
+CONFIG_SET adc on            status=  0 instructions=331 apb_reads=8 apb_writes=2 stack=360
+CONFIG_SET adc off           status=  0 instructions=333 apb_reads=8 apb_writes=3 stack=360
+RATE_DESCRIBE adc            status=  0 instructions=398 apb_reads=7 apb_writes=2 stack=360
+CLOCK_ATTRIBUTES adc         status=  0 instructions=635 apb_reads=7 apb_writes=2 stack=432
+CONFIG_SET pwm0 on           status=  0 instructions=331 apb_reads=8 apb_writes=2 stack=360
+CONFIG_SET pwm0 off          status=  0 instructions=333 apb_reads=8 apb_writes=3 stack=360
+RATE_DESCRIBE pwm0           status=  0 instructions=398 apb_reads=7 apb_writes=2 stack=360
+CLOCK_ATTRIBUTES pwm0        status=  0 instructions=650 apb_reads=7 apb_writes=2 stack=432
+CONFIG_SET pwm1 on           status=  0 instructions=331 apb_reads=8 apb_writes=2 stack=360
+CONFIG_SET pwm1 off          status=  0 instructions=333 apb_reads=8 apb_writes=3 stack=360
+RATE_DESCRIBE pwm1           status=  0 instructions=398 apb_reads=7 apb_writes=2 stack=360
+CLOCK_ATTRIBUTES pwm1        status=  0 instructions=650 apb_reads=7 apb_writes=2 stack=432
+CONFIG_SET audio_out on      status=  0 instructions=331 apb_reads=8 apb_writes=2 stack=360
+CONFIG_SET audio_out off     status=  0 instructions=333 apb_reads=8 apb_writes=3 stack=360
+RATE_DESCRIBE audio_out      status=  0 instructions=398 apb_reads=7 apb_writes=2 stack=360
+CLOCK_ATTRIBUTES audio_out   status=  0 instructions=725 apb_reads=7 apb_writes=2 stack=432
+CONFIG_SET i2s on            status=  0 instructions=331 apb_reads=8 apb_writes=2 stack=360
+CONFIG_SET i2s off           status=  0 instructions=333 apb_reads=8 apb_writes=3 stack=360
+RATE_DESCRIBE i2s            status=  0 instructions=398 apb_reads=7 apb_writes=2 stack=360
+CLOCK_ATTRIBUTES i2s         status=  0 instructions=635 apb_reads=7 apb_writes=2 stack=432
+BASE 0 []                    status=  0 instructions=208 apb_reads=4 apb_writes=2 stack=272
+BASE 1 []                    status=  0 instructions=211 apb_reads=4 apb_writes=2 stack=272
+BASE 2 [6]                   status=  0 instructions=215 apb_reads=4 apb_writes=2 stack=272
+BASE 3 []                    status=  0 instructions=521 apb_reads=4 apb_writes=2 stack=432
+BASE 4 []                    status=  0 instructions=522 apb_reads=4 apb_writes=2 stack=432
+BASE 5 []                    status=  0 instructions=211 apb_reads=4 apb_writes=2 stack=272
+BASE 6 [0]                   status=  0 instructions=224 apb_reads=4 apb_writes=2 stack=272
+BASE 7 [0]                   status=  0 instructions=507 apb_reads=4 apb_writes=2 stack=432
+BASE 7 [1]                   status=  0 instructions=524 apb_reads=4 apb_writes=2 stack=432
+CLOCK 0 []                   status=  0 instructions=204 apb_reads=4 apb_writes=2 stack=272
+CLOCK 1 []                   status=  0 instructions=209 apb_reads=4 apb_writes=2 stack=272
+CLOCK 2 [6]                  status=  0 instructions=212 apb_reads=4 apb_writes=2 stack=272
+CLOCK 6 [99]                 status=124 instructions=220 apb_reads=4 apb_writes=2 stack=360
+CLOCK 9 []                   status=127 instructions=174 apb_reads=4 apb_writes=2 stack=272
+RATE_SET uart_apb same       status=  0 instructions=402 apb_reads=21 apb_writes=2 stack=408
+RATE_SET uart same           status=  0 instructions=358 apb_reads=10 apb_writes=2 stack=376
+RATE_SET sys same            status=  0 instructions=454 apb_reads=20 apb_writes=2 stack=400
+RATE_SET slow_sys same       status=  0 instructions=336 apb_reads=6 apb_writes=2 stack=360
+RATE_SET dma flags=0 max of 53 rates: instructions=645 rate=490196 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET dma flags=4 max of 53 rates: instructions=657 rate=1 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET dma flags=8 max of 53 rates: instructions=653 rate=196079 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET eth flags=0 max of 53 rates: instructions=645 rate=25000000 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET eth flags=4 max of 53 rates: instructions=653 rate=1 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET eth flags=8 max of 53 rates: instructions=653 rate=9999999 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET eth_tsu flags=0 max of 53 rates: instructions=539 rate=196078 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET eth_tsu flags=4 max of 53 rates: instructions=543 rate=1 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET eth_tsu flags=8 max of 53 rates: instructions=543 rate=196079 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET adc flags=0 max of 53 rates: instructions=539 rate=196078 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET adc flags=4 max of 53 rates: instructions=543 rate=1 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET adc flags=8 max of 53 rates: instructions=543 rate=196079 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET pwm0 flags=0 max of 53 rates: instructions=542 rate=196078 status=0 apb_reads=8 apb_writes=7 stack=368
+RATE_SET pwm0 flags=4 max of 53 rates: instructions=546 rate=1 status=0 apb_reads=8 apb_writes=7 stack=368
+RATE_SET pwm0 flags=8 max of 53 rates: instructions=546 rate=196079 status=0 apb_reads=8 apb_writes=7 stack=368
+RATE_SET pwm1 flags=0 max of 53 rates: instructions=542 rate=196078 status=0 apb_reads=8 apb_writes=7 stack=368
+RATE_SET pwm1 flags=4 max of 53 rates: instructions=546 rate=1 status=0 apb_reads=8 apb_writes=7 stack=368
+RATE_SET pwm1 flags=8 max of 53 rates: instructions=546 rate=196079 status=0 apb_reads=8 apb_writes=7 stack=368
+RATE_SET audio_out flags=0 max of 53 rates: instructions=539 rate=196078 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET audio_out flags=4 max of 53 rates: instructions=543 rate=1 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET audio_out flags=8 max of 53 rates: instructions=543 rate=196079 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET i2s flags=0 max of 53 rates: instructions=539 rate=196078 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET i2s flags=4 max of 53 rates: instructions=543 rate=1 status=0 apb_reads=8 apb_writes=6 stack=368
+RATE_SET i2s flags=8 max of 53 rates: instructions=543 rate=196079 status=0 apb_reads=8 apb_writes=6 stack=368

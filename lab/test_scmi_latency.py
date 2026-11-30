@@ -38,7 +38,8 @@ def tick(time):
 
 
 class Trace:
-    def __init__(self):
+    def __init__(self, peer=0):
+        self.peer = peer  # condition of the boot batch
         self.batches = []
         self.seq = self.busy = self.alarms = 0
 
@@ -92,22 +93,33 @@ class Trace:
             f"alarms={self.alarms} arms={self.alarms} missed=0 lost57=0 lost_alarm=0"
         )
         return (
-            f"SCMI_LAT_READY nonce={NONCE} boot_peer=0 stamp_min=8 stamp_max=10\r\n"
+            f"SCMI_LAT_READY nonce={NONCE} boot_peer={self.peer} stamp_min=8 stamp_max=10\r\n"
             f"SCMI_LAT_SHARED core=0 {shared}\r\nSCMI_LAT_SHARED core=1 {shared}\r\n"
             f"SCMI_LAT_END nonce={NONCE} batches={len(self.batches)}\r\n"
         )
 
 
-def full(boot=tuple(HEAVY), load=tuple(LOAD), **changes):
-    trace = Trace()
-    trace.batch(0, 0, headers=boot)
+def full(boot=tuple(HEAVY), load=tuple(LOAD), peer=0, **changes):
+    trace = Trace(peer)
+    trace.batch(0, peer, headers=boot)
     for mode in (0, 1):
-        for peer in a.PEERS:
+        for condition in a.PEERS:
             for _ in range(100):
-                trace.batch(mode, peer, **changes)
+                trace.batch(mode, condition, **changes)
     if load:
-        trace.batch(0, 0, headers=load)
+        trace.batch(0, peer, headers=load)
     return trace
+
+
+def save(trace, out, meta=META):
+    """Writes what collect.py leaves."""
+    (out / "run.json").write_text(json.dumps(meta))
+    for batch in trace.batches:
+        flat = [w for r in batch.requests for w in raw(r)]
+        alarms = [w for x in batch.alarms for w in (x.seq | x.nested << 31, x.target, x.enter, x.exit)]
+        data = a.pack(batch.header, flat, batch.lost, alarms, 0)
+        (out / f"batch-{batch.sequence:05}.bin").write_bytes(data)
+    (out / "final.bin").write_bytes(a.pack(trace.final().header, [], 0, [], 0))
 
 
 def analyse(trace, bounds="baseline", uart=None, meta=META, final=True):
@@ -139,6 +151,10 @@ class Analyse(unittest.TestCase):
         self.assertEqual(round(sorted(nested)[len(nested) // 2]), 1_000)
         self.assertEqual(max(run.differences[2]), 12)
         self.assertLessEqual({4, 5, 10}, {reads for _, reads in run.rows})
+
+    def test_the_image_of_the_other_condition(self):
+        run = self.verdict(full(peer=1), "PASS", "irq57", meta={**META, "heavy_peer": 1})
+        self.assertIn("all requests peer=sram: judged", run.lines)
 
     def test_message_names_and_reads(self):
         request = a.Request(0, RATE_SET, (9, 3), True, 0, 0, 0, 0, 0, 0)
@@ -306,16 +322,9 @@ class Analyse(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
             (out / "uart0").write_text(self.good.uart())
-            (out / "run.json").write_text(json.dumps(META))
-            for batch in self.good.batches:
-                flat = [w for r in batch.requests for w in raw(r)]
-                alarms = [w for x in batch.alarms for w in (x.seq | x.nested << 31, x.target, x.enter, x.exit)]
-                data = a.pack(batch.header, flat, 0, alarms, 0)
-                (out / f"batch-{batch.sequence:05}.bin").write_bytes(data)
+            save(self.good, out)
             for final, want in ((True, (0, "PASS")), (False, (2, "UNPROVEN"))):
-                if final:
-                    (out / "final.bin").write_bytes(a.pack(self.good.final().header, [], 0, [], 0))
-                else:
+                if not final:
                     (out / "final.bin").unlink()
                 text = io.StringIO()
                 argv = ["analyse.py", str(out), str(out / "uart0"), "--bounds", "irq57"]

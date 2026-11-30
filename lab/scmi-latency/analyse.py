@@ -368,9 +368,10 @@ class Run:
             return
         last = self.headers[-1]
         self.check(self.sequences == list(range(len(self.sequences))), "batches missing")
-        self.check(last[STAMP_MAX] <= STAMP_LIMIT, f"stamp cost {last[STAMP_MAX]}")
+        stamp = max(header[STAMP_MAX] for header in self.headers)
+        self.check(stamp <= STAMP_LIMIT, f"stamp cost {stamp}")
         self.check(last[ARMS] == last[ENTRIES_ALARM], "an armed alarm did not run")
-        self.lines.append(f"stamp min={last[STAMP_MIN]} max={last[STAMP_MAX]} (min subtracted)")
+        self.lines.append(f"stamp min={last[STAMP_MIN]} max={stamp} (min subtracted)")
         for (mode, peer), n in sorted(self.requests.items()):
             self.lines.append(f"requests mode={mode} peer={PEERS.get(peer)} n={n}")
         for mode in (0, 1):

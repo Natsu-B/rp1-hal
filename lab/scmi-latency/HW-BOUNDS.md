@@ -98,14 +98,16 @@ rounded down. The 4-read row keeps the former numbers, so no clock of that kind 
 bound. The row replaces the pooled p99, which the 10-read clocks (a sixth of the requests of
 `clk_summary`) could hide in.
 
-These numbers are fixed before any measurement. The same model with its fixed term (1.6 µs) puts
-the 4-read row at about 1,360 cycles and the 10-read row at about 1,690, above the bounds. Without
-that term it puts them at about 1,040 and 1,370. The run decides. A row that fails is a failed
-row, not a reason to change it.
+These numbers are fixed before any measurement. At the instruction bounds (140 and 170) the same
+model with its fixed term (1.6 µs) gives 1,372 cycles for 4 reads and 1,726 for 10 reads, above the
+p99 bounds. Without that term it gives 1,052 and 1,406. The run decides. A row that fails is a
+failed row, not a reason to change it.
 
-Former targets that the implementation already misses (instructions, STATIC): RATE_GET ≤ 140 for
-pwm0 and pwm1 (141), uart (143), uart_apb and sys (165). `analyse.py` prints the former cycle
-targets, pooled over all clocks, as met or MISSED without judging them.
+The former targets stay on record. The instruction target of 140 is missed by the change for uart,
+uart_apb and sys (`instructions-current.txt`, which the change adds). `analyse.py` prints the former
+cycle targets, pooled over all clocks, as met or MISSED without judging them. Instructions
+are those of `count.py`, which include 4 that pend the next entry.
+`instructions-former.txt` has the server before the change.
 
 ## Not covered
 
