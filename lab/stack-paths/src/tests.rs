@@ -222,9 +222,13 @@ fn helper_return(body: &str) -> Result<(), Fail> {
 
 #[test]
 fn p2e_accepts_shifts_and_conditional_stores_to_a_constant() {
-    for shift in ["lsl.w", "lsls", "lsr.w", "lsrs", "asr.w", "asrs"] {
+    for shift in ["lsls r1, r1, #6", "lsrs r1, r1, #6", "asrs r1, r1, #6"]
+        .into_iter()
+        .chain(["lsls r1, r2", "lsl.w r1, r1, r2", "lsr.w r1, r1, r2"])
+        .chain(["asr.w r1, r1, r2", "mov.w r1, r1, lsl #6"])
+    {
         helper_return(&format!(
-            "1200: push {{r4, lr}}\n 1202: {shift} r1, r1, #6\n 1206: pop {{r4, pc}}"
+            "1200: push {{r4, lr}}\n 1202: {shift}\n 1206: pop {{r4, pc}}"
         ))
         .unwrap();
     }
@@ -268,6 +272,94 @@ fn p2e_a_shifted_value_is_no_address_and_no_link() {
     }
 }
 
+/// The shifts as the assembler and objdump really print them, each on a known value.
+#[test]
+fn p2e_no_notation_of_a_shift_keeps_the_value() {
+    let run = |program: &str, args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{program}: {error}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let directory = std::env::temp_dir().join(format!("stack-paths-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let (source, object) = (directory.join("shift.s"), directory.join("shift.o"));
+    let helper = |body: &str| {
+        let text = format!(
+            ".syntax unified\n.thumb\n.cpu cortex-m3\n.thumb_func\nrp1_fault_rust:\n{body}\n"
+        );
+        std::fs::write(&source, text).unwrap();
+        let args = [source.as_os_str(), "-o".as_ref(), object.as_os_str()];
+        run("arm-none-eabi-as", &args);
+        let args = ["-d", "--no-show-raw-insn", "--adjust-vma=0x1200"].map(AsRef::as_ref);
+        let args = [&args[..], &[object.as_os_str()]].concat();
+        let text = run("arm-none-eabi-objdump", &args);
+        let function = text.split_once("<rp1_fault_rust>:\n").unwrap().1;
+        helper_return(function)
+    };
+    let shifts = [
+        "lsls r0, r1, #2",
+        "lsl.w r0, r1, #2",
+        "lsls.w r0, r1, #2",
+        "lsrs r0, r1, #2",
+        "lsr.w r0, r1, #32",
+        "asrs r0, r1, #2",
+        "asr.w r0, r1, #2",
+        "ror.w r0, r1, #2",
+        "rors.w r0, r1, #2",
+        "rrx r0, r1",
+        "rrxs r0, r1",
+        "mov r0, r1, lsl #2",
+        "lsl.w r0, r1, r2",
+        "lsr.w r0, r1, r2",
+        "asr.w r0, r1, r2",
+        "ror.w r0, r1, r2",
+        "add.w r0, r1, r2, lsl #2",
+        "sub.w r0, r1, r2, lsr #2",
+        "orr.w r0, r1, r2, asr #2",
+        "and.w r0, r1, r2, ror #2",
+        "bic.w r0, r1, r2, rrx",
+        "uxtb.w r0, r1, ror #8",
+        "it eq\n lsleq r0, r1, #2",
+        "itt eq\n lsleq.w r0, r1, #2\n nopeq",
+    ];
+    // A shifted register would name another address than the one it was loaded with.
+    let constant = "push {r4, lr}\n movw r1, #0xed28\n movt r1, #0xe000\n movs r2, #4\n mov r0, r1";
+    let store = "str r2, [r0]\n pop {r4, pc}";
+    helper(&format!("{constant}\n {store}")).unwrap();
+    for shift in shifts {
+        let error = helper(&format!("{constant}\n {shift}\n {store}"))
+            .expect_err(shift)
+            .reason;
+        // An instruction without a class is refused; that is as good.
+        assert!(
+            [
+                "fault-return-store",
+                "fault-return-instruction",
+                "fault-return-it"
+            ]
+            .contains(&error),
+            "{shift}: {error}"
+        );
+    }
+    // Nor does it keep the link.
+    helper("mov r1, lr\n mov lr, r1\n bx lr").unwrap();
+    for shift in shifts
+        .iter()
+        .filter(|s| s.contains("r0, r1") && !s.contains("eq"))
+    {
+        let shift = shift.replacen("r0", "r3", 1);
+        helper(&format!(
+            "mov r1, lr\n movs r2, #4\n {shift}\n mov lr, r3\n bx lr"
+        ))
+        .expect_err(&shift);
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn p2e_follows_both_outcomes_of_an_it_block() {
     let helper = |block: &str, store: &str| {
@@ -300,6 +392,7 @@ fn p2e_follows_both_outcomes_of_an_it_block() {
         // A condition without a block: something may branch here.
         "120a: movne r2, #1",
         // The outcome changes within the block, the block is left or nested.
+        "1208: itt ne\n 120a: addsne.w r2, r2, #1\n 120e: movne r2, #1",
         "1208: itt ne\n 120a: cmpne r2, #1\n 120c: movne r2, #1",
         "1208: ittt ne\n 120a: bne 120e <rp1_fault_rust+0xe>\n 120c: movne r2, #1\n 120e: movne r3, #1",
         "1208: itt ne\n 120a: it ne\n 120c: movne r2, #1",
@@ -307,6 +400,13 @@ fn p2e_follows_both_outcomes_of_an_it_block() {
         let error = helper(block, "ldr").unwrap_err();
         assert_eq!(error.reason, "fault-return-it", "{block}");
     }
+    // The last instruction may write them.
+    helper("1208: it ne\n 120a: cmpne r2, #1", "ldr").unwrap();
+    // A block has at most four instructions.
+    let five = "1208: ittttt ne\n 120a: movne r2, #1\n 120c: movne r2, #1
+ 120e: movne r2, #1\n 1210: movne r2, #1\n 1212: movne r2, #1";
+    let error = helper(five, "ldr").unwrap_err();
+    assert_eq!(error.reason, "fault-return-instruction");
 }
 
 #[test]
