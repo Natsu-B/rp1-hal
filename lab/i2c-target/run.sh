@@ -163,7 +163,7 @@ run_dual_core() {
     console 15 "timeout 10s '$guest/linux-status' --health 2200" status
     kernel_clean
     stop
-    python3 "$campaign/verify-v7.py" dual-core "$log" | tee "$log/verify.txt"
+    python3 "$campaign/verify-v7.py" "$package" "$log" | tee "$log/verify.txt"
 }
 restore() {
     (cd "$backup" && sha256sum --strict -c "$campaign/backup.sha256") > "$campaign/restore-backup-check.txt"
@@ -218,9 +218,9 @@ finish() {
         rc=1
     fi
     sort "$campaign/boot-ids.txt" | uniq -c > "$campaign/boot-id-counts.txt"
-    local expected_boots=4
+    local expected_boots=5
     if [[ "$MODE" == acceptance ]]; then
-        expected_boots=8
+        expected_boots=10
     fi
     awk -v expected="$expected_boots" '$1 != 1 { bad=1 } END { exit (bad || NR != expected) }' \
         "$campaign/boot-id-counts.txt" || rc=1
@@ -305,13 +305,14 @@ if [[ "$MODE" == acceptance ]]; then
     deploy peripherals
     run_peripherals
 fi
-deploy ping-firmware
-run_dual_core v7-dual-core-default-1 ping-firmware 3
-if [[ "$MODE" == acceptance ]]; then
-    run_dual_core v7-dual-core-default-2 ping-firmware 3
-fi
-deploy dual-core-legacy
-run_dual_core v7-dual-core-legacy dual-core-legacy 2 --legacy
+for package in dual-core startup-probes; do
+    deploy "$package"
+    for ordinal in "${ordinals[@]}"; do
+        run_dual_core "v7-$package-$ordinal" "$package" 3
+    done
+done
+deploy legacy
+run_dual_core v7-legacy legacy 2 --legacy
 if [[ "$MODE" == acceptance ]]; then
     deploy i2c-parity
     run_parity

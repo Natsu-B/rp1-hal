@@ -99,7 +99,10 @@ bench has no other qualified sub-microsecond capture for both signals.
 The register readback and host timing model remain required.
 
 I²C1 and the V7 peripherals and dual-core regressions retain their original
-payload and proof checks. Verify the ESP32 protocol counters around the
+payload and proof checks. Count the dual-core example and the startup-probes
+image as separate rows, each with its own ELF and bundle hash and cold boots.
+Startup-probes and legacy require each UART0 probe line exactly once with its
+expected value. Verify the ESP32 protocol counters around the
 peripherals regression and require no new peer errors.
 
 Freeze the bounds and SHA-256 all inputs before each run, including the

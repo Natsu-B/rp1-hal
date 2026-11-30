@@ -5,6 +5,7 @@ root=${CM5_HACK_ROOT:?set CM5_HACK_ROOT}
 mode=${MODE:?set MODE to acceptance or diagnostic}
 [[ "$mode" == acceptance || "$mode" == diagnostic ]]
 target=${CARGO_TARGET_DIR:?set CARGO_TARGET_DIR to the completed builds}
+images=$(realpath "${IMAGES:?set IMAGES to the output of lab/v7/build.sh OUT i2c-target i2c-parity}")
 reference=$(realpath "${REALOS_INPUTS:?set REALOS_INPUTS to a verified REALOS candidate}")
 templates=$(realpath "${BOOT_TEMPLATES:?set BOOT_TEMPLATES to the prior boot templates}")
 broker=$(realpath "${CAPTURE_TOOLS:?set CAPTURE_TOOLS to the known-good UART broker}")
@@ -18,10 +19,12 @@ fi
 campaign=$root/logs/$(date +%Y%m%d-%H%M%S)-$suffix
 board=bcm2712-rpi-cm5l-cm5io.dtb
 check=$target/debug/cargo-rp1
-images=$target/thumbv7m-none-eabi/release
 
 disk() { df -PB1 "$root" | awk 'NR == 2 {print; exit ($4 < 1610612736)}'; }
 disk
+test "$(cat "$images/SOURCE")" = "$(git rev-parse HEAD)"
+(cd "$images" && sha256sum --strict -c IMAGES.sha256)
+(cd "$images/clients" && sha256sum --strict -c ../CLIENTS.sha256)
 mkdir "$campaign"
 trap 'printf "%s\n" "$campaign"' EXIT
 cp "$procedure"/{run.sh,verify.py,verify-v7.py,HW-BOUNDS.md} "$campaign/"
@@ -33,7 +36,7 @@ printf '%s\n' "$mode" > "$campaign/MODE"
 mkdir "$campaign/capture" "$campaign/nfs" "$campaign/packages"
 cp "$broker"/{phase.sh,capture.py,rpc.py,sh.py,stamp.py} "$campaign/capture/"
 install "$procedure/clock-load.sh" "$campaign/nfs/"
-install "$target/aarch64-unknown-linux-musl/release"/{linux-ping,linux-status} "$campaign/nfs/"
+install "$images/clients"/{linux-ping,linux-status} "$campaign/nfs/"
 (cd "$campaign/nfs" && sha256sum clock-load.sh linux-ping linux-status) > "$campaign/NFS.sha256"
 (cd "$campaign/nfs" && sha256sum linux-ping linux-status) > "$campaign/CLIENTS.sha256"
 git -C "$repo" rev-parse HEAD > "$campaign/source.txt"
@@ -46,7 +49,7 @@ prepare_package() {
     disk
     case "$pkg" in
         i2c-target|i2c-parity|peripherals) template=$templates/peripherals/boot;;
-        ping-firmware|dual-core-legacy) template=$templates/dual-core/boot;;
+        dual-core|startup-probes|legacy) template=$templates/dual-core/boot;;
     esac
     dest=$campaign/packages/$pkg
     mkdir "$dest"
@@ -57,10 +60,11 @@ prepare_package() {
             config+=(--config-extra "$directive")
         done < <(sed -n '/^\(dtoverlay\|dtparam\)=/p' "$template/config.txt")
     fi
-    "$check" rp1 check "$images/$pkg" --dtb "${BOARD_DTB:-$template/$board}" > "$dest/check.txt"
-    "$check" rp1 bundle "$images/$pkg" --kernel "$reference/inputs/realos-vmlinuz" \
+    "$check" rp1 check "$images/$pkg.elf" --dtb "${BOARD_DTB:-$template/$board}" > "$dest/check.txt"
+    "$check" rp1 bundle "$images/$pkg.elf" --kernel "$reference/inputs/realos-vmlinuz" \
         --initramfs "$reference/inputs/realos-initrd.img" --loader "$campaign/rp1boot.img" \
         --cmdline "$cmdline" "${config[@]}" --out "$dest/boot" > "$dest/bundle.txt"
+    cmp "$dest/boot/rp1.elf" "$images/$pkg.elf"
     cmp "$dest/boot/rp1boot.img" "$campaign/rp1boot.img"
     rm -- "$dest/boot/rp1boot.img"
     ln "$campaign/rp1boot.img" "$dest/boot/rp1boot.img"
@@ -82,8 +86,8 @@ if [[ -n ${REUSE_PACKAGES:-} ]]; then
     cmp "$REUSE_PACKAGES/source.diff" "$campaign/source.diff"
     cp -al "$REUSE_PACKAGES/packages/." "$campaign/packages/"
 else
-    cp "$target/aarch64-unknown-none-softfloat/release/rp1boot.img" "$campaign/"
-    for pkg in i2c-target i2c-parity peripherals ping-firmware dual-core-legacy; do
+    cp "$images/rp1boot.img" "$campaign/"
+    for pkg in i2c-target i2c-parity peripherals dual-core startup-probes legacy; do
         prepare_package "$pkg"
     done
 fi

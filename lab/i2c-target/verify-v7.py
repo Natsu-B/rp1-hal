@@ -1,9 +1,22 @@
 #!/usr/bin/env python3
-"""Verify the V7 peripherals and Linux-client handoff markers."""
+"""Verify the V7 UART0 and Linux-client markers of one image."""
 
 import argparse
 import re
 from pathlib import Path
+
+
+# One UART0 line per prefix, in this order, with exactly this value.
+START = ("PLAT_INIT ", r"ok=1 .+")
+PROBES = (
+    ("proc0 ready ", "private=7 bss=0x0"),
+    ("proc0 spi0 ", r"10000000 Hz id=\[[0-9a-f]{1,2}, [0-9a-f]{1,2}\]"),
+    ("proc1 ready ", "private=7 bss=0x0"),
+    ("proc1 temp_mc=", r"-?\d+"),
+)
+QUEUE = ("proc0 received ", "42")
+# The firmware prints its first tick after the link opens. The link must accept a late open.
+LATE_OPEN_S = 10
 
 
 def ordered(path, patterns):
@@ -44,7 +57,39 @@ def verify_peripherals(log):
         raise ValueError(f"unexpected ESP32 delta {delta}")
 
 
-def verify_dual_core(log):
+def verify_uart0(path, probes):
+    def fail(message):
+        raise ValueError(f"{path.name}: {message}")
+
+    lines = path.read_text(errors="replace").splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith(START[0])]
+    if len(starts) != 1:
+        fail(f"expected one boot, found {len(starts)}")
+    # Earlier lines belong to the previous image.
+    boot = lines[starts[0]:]
+    last = -1
+    for prefix, value in (START, *(PROBES if probes else ()), QUEUE):
+        hits = [i for i, line in enumerate(boot) if line.startswith(prefix)]
+        if len(hits) != 1 or hits[0] <= last:
+            fail(f"expected one ordered {prefix!r} line, found {len(hits)}")
+        last = hits[0]
+        if not re.fullmatch(re.escape(prefix) + value, boot[last]):
+            fail(f"wrong value in {boot[last]!r}")
+    if not probes and any(line.startswith(prefix) for line in boot for prefix, _ in PROBES):
+        fail("the example prints no probe lines, so this is another image")
+    if any(re.search(r"EXAMPLE_FAIL|STALL|\b(?:panic|fault)\b", line, re.I) for line in boot):
+        fail("fault marker")
+    ticks = [int(m[1]) for line in boot[:last] if (m := re.fullmatch(r"proc0 tick (\d+)", line))]
+    if not ticks or ticks[0] < LATE_OPEN_S:
+        fail(f"the first open was not {LATE_OPEN_S} s late")
+    if probes:
+        temperature = int(next(line for line in boot if line.startswith("proc1 temp_mc="))[14:])
+        if not -40_000 <= temperature <= 125_000:
+            fail("temperature out of range")
+
+
+def verify_dual_core(log, probes):
+    verify_uart0(log / "uart0.clean", probes)
     ordered(log / "rpc.txt", [
         r"PING_RTT n=1000 failed=0 p50_us=\d+ p99_us=\d+ max_us=\d+",
         "EXAMPLE_END name=rpc result=PASS",
@@ -63,15 +108,15 @@ def verify_dual_core(log):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("fixture", choices=("peripherals", "dual-core"))
+    parser.add_argument("fixture", choices=("peripherals", "dual-core", "startup-probes", "legacy"))
     parser.add_argument("log", type=Path)
     args = parser.parse_args()
     try:
         if args.fixture == "peripherals":
             verify_peripherals(args.log)
         else:
-            verify_dual_core(args.log)
-    except ValueError as error:
+            verify_dual_core(args.log, probes=args.fixture != "dual-core")
+    except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     print(f"V7 {args.fixture} PASS")
 
