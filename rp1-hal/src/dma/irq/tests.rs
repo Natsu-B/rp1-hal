@@ -236,6 +236,7 @@ fn start_arms_before_chen_and_retains_fault_until_stop_proof() {
     Irq::<0>::channel(n, |channel| channel.fire(&mut io, c))
         .unwrap()
         .unwrap();
+    saved = 0;
     assert_eq!(
         observe::<0>(&mut io, n, &mut state, &mut saved),
         Some(Err(Error::Quarantined(int::CH_ABORTED)))
@@ -371,7 +372,7 @@ fn disable_delivery_is_latched_and_request_ack_is_a_distinct_phase() {
     assert_eq!(f.channel(n).status, int::CH_DISABLED);
     assert_eq!(
         f.dispatch.channels[n as usize].acknowledge(&mut f.io, channel_base(n), int::CH_DISABLED),
-        Some(int::CH_DISABLED)
+        Ok(int::CH_DISABLED)
     );
     f.channel(n).phase = Phase::RequestAck;
     f.io.write(channel_base(n) + ch::INTSIGNAL_ENA, int::TERMINAL);
@@ -680,4 +681,34 @@ fn the_public_await_uses_its_own_channel_and_stop_proof() {
         });
     });
     assert_eq!(*raw.state, State::Idle);
+}
+
+#[test]
+fn a_late_abort_is_awaited_as_quarantined() {
+    let _slot = slot();
+    let n = 3;
+    for fault in [0, int::SRC_DEC_ERR] {
+        let mut io = held();
+        io.refuse_stop = true;
+        let mut state = State::Idle;
+        start(&mut io, n, &mut state);
+        let mut raw = ManuallyDrop::new(RawTransfer::<0>::new(n, &mut state));
+        if fault == 0 {
+            assert_eq!(raw.stop(&mut io, Error::Cancelled), Err(Error::Recovering));
+        } else {
+            io.regs.insert(channel_base(n) + ch::INTSTATUS, fault);
+            isr(&mut io, n).unwrap();
+        }
+        let mut waiting = Await::new(n);
+        assert_eq!(waiting.poll(|| raw.step(&mut io)), Poll::Pending);
+        io.stop(n, int::CH_ABORTED);
+        isr(&mut io, n);
+        let quarantined = Error::Quarantined(fault | int::CH_ABORTED);
+        assert_eq!(
+            waiting.poll(|| raw.step(&mut io)),
+            Poll::Ready(Err(quarantined))
+        );
+        assert_eq!(raw.step(&mut io), Some(Err(quarantined)));
+        Irq::<0>::channel(n, |channel| channel.status = 0);
+    }
 }

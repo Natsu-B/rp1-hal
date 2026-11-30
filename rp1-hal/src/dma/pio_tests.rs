@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 use crate::dma::{
     BASE, ch, channel_base, common, int,
@@ -735,6 +737,82 @@ fn a_refused_ack_start_is_not_an_outcome() {
         let _ = transfer;
         assert!(!ch.is_quarantined() && !lease.is_quarantined());
     });
+}
+
+#[test]
+fn a_late_abort_quarantines_a_cancelled_or_faulted_pio_transfer() {
+    for fault in [0, int::SRC_DEC_ERR] {
+        let mut io = fake();
+        io.refuse_stop = true;
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut held = false;
+        let transfer = ch
+            .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 0), None)
+            .unwrap();
+        let mut transfer = ManuallyDrop::new(transfer);
+        if fault == 0 {
+            assert_eq!(
+                transfer.cancel(&mut io, Error::Cancelled),
+                Err(Error::Recovering)
+            );
+        } else {
+            io.regs.insert(channel_base(0) + ch::INTSTATUS, fault);
+            assert_eq!(transfer.poll(&mut io), None);
+        }
+        io.stop(0, int::CH_ABORTED);
+        let quarantined = Error::Quarantined(fault | int::CH_ABORTED);
+        for _ in 0..2 {
+            assert_eq!(transfer.poll(&mut io), Some(Err(quarantined)));
+            assert_eq!(transfer.cancel(&mut io, Error::Cancelled), Err(quarantined));
+        }
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+        assert!(held && lease.is_quarantined());
+    }
+}
+
+#[test]
+fn an_ack_fault_inside_its_acknowledge_is_not_retried() {
+    let mut io = fake();
+    let held = with_ack(&mut io, |io, transfer| {
+        io.stop(0, int::DMA_TFR_DONE);
+        io.status_before_clear = [int::SRC_DEC_ERR, int::CH_DISABLED].into();
+        io.accept_pio_request = true;
+        let results: std::vec::Vec<_> = (0..4).map(|_| transfer.poll(io)).collect();
+        let enables = io
+            .writes
+            .iter()
+            .filter(|write| **write == (BASE + common::CHEN, 0x101))
+            .count();
+        assert_eq!(enables, 0, "the ACK was repeated: {results:?}");
+        let all = int::DMA_TFR_DONE | int::SRC_DEC_ERR | int::CH_DISABLED;
+        assert_eq!(results.last(), Some(&Some(Err(Error::Quarantined(all)))));
+    });
+    assert_eq!(held, (true, true));
+}
+
+#[test]
+fn a_cancel_that_crosses_its_deadline_stops_the_ack() {
+    let mut io = fake();
+    let held = with_ack(&mut io, |io, transfer| {
+        use crate::test_mmio::{Trace, record};
+        // The bench timer stands at 0, so this deadline passes during the first stop.
+        record(Trace::default(), || {
+            let end = Deadline::at(Instant::from_ticks(0));
+            let limit = Deadline::at(Instant::from_ticks(io.now + 999));
+            // A wait whose deadline has passed returns without a probe.
+            let wait = |_: Deadline, _: StopProbe<'_>| Err(timer::Error::Timeout);
+            assert_eq!(
+                transfer.cancel_rx(io, wait, end, limit),
+                Err(Error::Recovering)
+            );
+        });
+        assert_eq!(disable_requests(io), 1);
+        assert!(!enabled(io, 0) && *transfer.fifo_held);
+    });
+    assert_eq!(held, (true, true));
 }
 
 #[test]

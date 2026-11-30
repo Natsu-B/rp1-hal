@@ -104,9 +104,10 @@ pub enum Error {
     Busy,
     /// Graceful stop or retirement is still unconfirmed.
     Recovering,
-    /// The claims stay held for the firmware epoch. The bits are CH_INTSTATUS: an external
-    /// abort sets CH_ABORTED and leaves the engine's stop unproven. Otherwise the engine
-    /// stopped, and its faulted ACK cannot prove that the PIO request was consumed.
+    /// The claims stay held for the firmware epoch, whatever outcome came first. The bits are
+    /// every CH_INTSTATUS bit seen: an external abort sets CH_ABORTED and leaves the engine's
+    /// stop unproven. Otherwise the engine stopped, and either its faulted ACK cannot prove
+    /// that the PIO request was consumed or its status cannot be acknowledged.
     Quarantined(u32),
     /// Explicit cancellation interrupted a transfer.
     Cancelled,
@@ -367,6 +368,21 @@ fn release_controller(io: &mut impl Registers) -> Result<(), Error> {
 pub fn __stop_until(
     wait: &mut WaitTimer,
     end: Deadline,
+    stop: impl FnMut() -> Result<(), Error>,
+) -> Result<(), Error> {
+    stop_until(
+        |end, probe| wait.thread_context()?.wait_until(end, probe),
+        end,
+        stop,
+    )
+}
+
+type StopProbe<'a> = &'a mut dyn FnMut() -> Option<Result<(), Error>>;
+
+#[inline(always)]
+fn stop_until(
+    wait: impl FnOnce(Deadline, StopProbe<'_>) -> Result<Result<(), Error>, timer::Error>,
+    end: Deadline,
     mut stop: impl FnMut() -> Result<(), Error>,
 ) -> Result<(), Error> {
     let entered = Timer::new().now();
@@ -375,15 +391,15 @@ pub fn __stop_until(
         Err(Error::Recovering) => {}
         result => return result,
     }
-    let mut context = wait.thread_context()?;
-    end.check(Timer::new().now())?;
     let limit = Deadline::after_ticks(entered, CLEANUP_US)?;
     let end = Deadline::at(end.instant().min(limit.instant()));
-    // The timer bounds the stop recheck even if there is no DMA event.
-    match context.wait_until(end, || match stop() {
+    // The timer bounds the stop recheck even if there is no DMA event. A deadline that passed
+    // during the first request ends the wait at once and is rechecked like any other.
+    let result = wait(end, &mut || match stop() {
         Err(Error::Recovering) => None,
         result => Some(result),
-    }) {
+    });
+    match result {
         Ok(result) => result,
         Err(timer::Error::Timeout) => stop(),
         Err(error) => Err(error.into()),
@@ -403,6 +419,7 @@ enum State {
     Idle,
     Active,
     Stopping,
+    /// The stop can no longer be proven: an abort, or status lost during its acknowledge.
     Aborted,
 }
 
@@ -489,7 +506,7 @@ impl<const N: u8, G: Gate, const CORE: u8> Channel<N, G, CORE> {
         }
         self.state = State::Aborted;
         self.gate.check()?;
-        if acknowledge_status::<CORE>(io, N, status).is_none() {
+        if acknowledge_status::<CORE>(io, N, status).is_err() {
             return Err(Error::Recovering);
         }
         self.state = State::Idle;
@@ -750,10 +767,11 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
                 self.result = result;
             }
         }
-        if matches!(*self.state, State::Idle | State::Aborted) {
-            self.result
-        } else {
-            None
+        match *self.state {
+            State::Idle => self.result,
+            // An abort voids whatever was recorded before it.
+            State::Aborted => Some(Err(Error::Quarantined(self.terminal_status))),
+            _ => None,
         }
     }
 
@@ -999,30 +1017,67 @@ fn observe<const CORE: u8>(
     let status = terminal_status::<CORE>(io, n);
     if status & int::CH_ABORTED != 0 {
         // The databook's CH_ABORT field warns that AXI transactions may remain outstanding.
-        *saved_status = status;
         *state = State::Aborted;
     }
     if *state == State::Aborted {
-        return Some(Err(Error::Quarantined(status)));
+        // Earlier reads may hold bits that an acknowledge has cleared since.
+        *saved_status |= status;
+        return Some(Err(Error::Quarantined(*saved_status)));
     }
 
-    if idle
-        && status & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0
-        && let Some(status) = acknowledge_status::<CORE>(io, n, status)
-    {
-        *saved_status = status;
-        let completed = *state == State::Active && status & int::DMA_TFR_DONE != 0;
-        *state = State::Idle;
-        return Some(if status & int::ALL_ERR != 0 {
-            Err(Error::Bus(status))
-        } else if completed {
-            Ok(())
-        } else {
-            Err(Error::Cancelled)
-        });
+    if idle && status & (int::CH_DISABLED | int::DMA_TFR_DONE) != 0 {
+        if CORE == POLLING {
+            let left = clear_once(io, channel_base(n), status);
+            if left != 0 {
+                return clear_late(io, n, state, saved_status, status, left);
+            }
+            return Some(judge(state, saved_status, status));
+        }
+        if let Ok(status) = acknowledge_status::<CORE>(io, n, status) {
+            return Some(judge(state, saved_status, status));
+        }
     }
     // A failed ACK is ambiguous. A later bare EN=0 is insufficient to rearm.
     (status & int::ALL_ERR != 0).then_some(Err(Error::Bus(status)))
+}
+
+#[inline(always)]
+fn judge(state: &mut State, saved_status: &mut u32, status: u32) -> Result<(), Error> {
+    *saved_status = status;
+    let completed = *state == State::Active && status & int::DMA_TFR_DONE != 0;
+    *state = State::Idle;
+    if status & int::ALL_ERR != 0 {
+        Err(Error::Bus(status))
+    } else if completed {
+        Ok(())
+    } else {
+        Err(Error::Cancelled)
+    }
+}
+
+/// More status latched inside the clear of a polling channel. If the acknowledge cannot finish
+/// and the device no longer holds bits it has seen, the block cannot be judged again. The
+/// ISR's record keeps them for an IRQ-backed channel.
+#[rp1_rt::cold]
+fn clear_late(
+    io: &mut impl Registers,
+    n: u8,
+    state: &mut State,
+    saved_status: &mut u32,
+    status: u32,
+    left: u32,
+) -> Option<Result<(), Error>> {
+    let c = channel_base(n);
+    let seen = match clear_late_status(io, c, status | left, left) {
+        Ok(status) => return Some(judge(state, saved_status, status)),
+        Err(seen) => seen,
+    };
+    if seen & !io.read(c + ch::INTSTATUS) != 0 {
+        *saved_status = seen;
+        *state = State::Aborted;
+        return Some(Err(Error::Quarantined(seen)));
+    }
+    (seen & int::ALL_ERR != 0).then_some(Err(Error::Bus(seen)))
 }
 
 fn terminal_status<const CORE: u8>(io: &mut impl Registers, n: u8) -> u32 {
@@ -1035,11 +1090,16 @@ fn terminal_status<const CORE: u8>(io: &mut impl Registers, n: u8) -> u32 {
     }
 }
 
-fn acknowledge_status<const CORE: u8>(io: &mut impl Registers, n: u8, status: u32) -> Option<u32> {
+/// `Err` holds every bit seen, some of which may be cleared already.
+fn acknowledge_status<const CORE: u8>(
+    io: &mut impl Registers,
+    n: u8,
+    status: u32,
+) -> Result<u32, u32> {
     if CORE < POLLING {
         Irq::<CORE>::acknowledge(io, n, status)
     } else {
-        clear_status(io, channel_base(n), status).ok()
+        clear_status(io, channel_base(n), status)
     }
 }
 
@@ -1058,21 +1118,27 @@ fn clear_once(io: &mut impl Registers, c: usize, status: u32) -> u32 {
     io.read(c + ch::INTSTATUS)
 }
 
+/// Every bit seen stays judged, however often another one latches during a clear.
 #[rp1_rt::cold]
 fn clear_late_status(
     io: &mut impl Registers,
     c: usize,
-    status: u32,
-    left: u32,
+    mut status: u32,
+    mut left: u32,
 ) -> Result<u32, u32> {
     // An abort keeps its status until it is acknowledged explicitly.
-    if left & int::CH_ABORTED != 0 {
-        return Err(status);
+    while left & int::CH_ABORTED == 0 {
+        left = clear_once(io, c, status);
+        if left == 0 {
+            return Ok(status);
+        }
+        // Each further round needs a new bit. A bit that a clear cannot remove ends it.
+        if left & !status == 0 {
+            break;
+        }
+        status |= left;
     }
-    match clear_once(io, c, status) {
-        0 => Ok(status),
-        left => Err(status | left),
-    }
+    Err(status)
 }
 
 #[rp1_rt::cold]
@@ -1098,7 +1164,7 @@ fn recover_channel<const CORE: u8>(
         // It latched after the last block retired.
         status => acknowledge_status::<CORE>(io, n, status)
             .map(drop)
-            .ok_or(Error::Recovering),
+            .map_err(|_| Error::Recovering),
     }
 }
 

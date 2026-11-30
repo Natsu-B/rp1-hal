@@ -80,7 +80,8 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   `Recovering` reports a stop or request that is not proven yet.
   `Quarantined(CH_INTSTATUS)` keeps the claims for the firmware epoch. With CH_ABORTED,
   an external forced abort left the engine's stop unproven. Otherwise the engine stopped
-  and a faulted PIO request ACK leaves the request's consumption unproven. An explicit
+  and a faulted PIO request ACK leaves the request's consumption unproven, or the status
+  cannot be cleared. An abort replaces an outcome reported earlier. An explicit
   transfer retains its first fault or cancellation for `try_reclaim`. `try_recover`
   requests graceful disable if forgotten work is active and checks the channel before
   reuse.

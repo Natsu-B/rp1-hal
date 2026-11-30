@@ -1,7 +1,7 @@
 use super::{
-    __stop_until, Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, LATE, Lease,
-    POLLING, RECHECKS, RawTransfer, State, channel_base, enabled, irq::Phase, observe,
-    program_block, request_stop, terminal_status, wait_block,
+    Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, LATE, Lease, POLLING, RECHECKS,
+    RawTransfer, State, StopProbe, channel_base, enabled, irq::Phase, observe, program_block,
+    request_stop, stop_until, terminal_status, wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
@@ -839,7 +839,23 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
             }
             return self.finish_cancel(io, limit, result);
         }
-        let result = __stop_until(wait, end, || self.try_cancel());
+        self.cancel_rx(
+            io,
+            |end, probe| wait.thread_context()?.wait_until(end, probe),
+            end,
+            limit,
+        )
+    }
+
+    #[inline(always)]
+    fn cancel_rx(
+        &mut self,
+        io: &mut impl Registers,
+        wait: impl FnOnce(Deadline, StopProbe<'_>) -> Result<Result<(), Error>, timer::Error>,
+        end: Deadline,
+        limit: Deadline,
+    ) -> Result<(), Error> {
+        let result = stop_until(wait, end, || self.cancel(io, Error::Cancelled));
         self.finish_timed_cancel(io, limit, result)
     }
 

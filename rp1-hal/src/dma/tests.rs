@@ -38,8 +38,8 @@ pub(super) struct Fake {
     pub(super) tx_osr: u32,
     pub(super) tx_isr: u32,
     pub(super) dropped_writes: u32,
-    /// Status that the device latches just before the next status clear takes effect.
-    pub(super) status_before_clear: u32,
+    /// Status that the device latches just before each coming status clear takes effect.
+    pub(super) status_before_clear: VecDeque<u32>,
     /// Reads of CHEN before an accepted request ACK completes.
     pub(super) ack_delay: u32,
     ack_countdown: Option<(u8, u32)>,
@@ -182,7 +182,7 @@ impl Registers for Fake {
                     .regs
                     .entry(a - ch::INTCLEAR + ch::INTSTATUS)
                     .or_default();
-                *status |= core::mem::take(&mut self.status_before_clear);
+                *status |= self.status_before_clear.pop_front().unwrap_or(0);
                 if self.refused_acks > 0 {
                     self.refused_acks -= 1;
                 } else if !self.refuse_ack {
@@ -538,7 +538,7 @@ fn a_fault_that_latches_before_the_status_clear_decides_the_outcome() {
     let dst = BusAddr(src.0 + 128);
     start_block::<POLLING>(&mut io, 2, &mut state, src, dst, 64).unwrap();
     io.stop(2, int::DMA_TFR_DONE);
-    io.status_before_clear = int::SRC_DEC_ERR;
+    io.status_before_clear = [int::SRC_DEC_ERR].into();
     let mut status = 0;
     let both = int::DMA_TFR_DONE | int::SRC_DEC_ERR;
     assert_eq!(
@@ -550,12 +550,135 @@ fn a_fault_that_latches_before_the_status_clear_decides_the_outcome() {
 
     start_block::<POLLING>(&mut io, 2, &mut state, src, dst, 64).unwrap();
     io.stop(2, int::DMA_TFR_DONE);
-    io.status_before_clear = int::CH_ABORTED;
-    assert_eq!(observe::<POLLING>(&mut io, 2, &mut state, &mut 0), None);
+    io.status_before_clear = [int::CH_ABORTED].into();
+    let mut status = 0;
+    let quarantined = Error::Quarantined(int::DMA_TFR_DONE | int::CH_ABORTED);
     assert_eq!(
-        observe::<POLLING>(&mut io, 2, &mut state, &mut 0),
+        observe::<POLLING>(&mut io, 2, &mut state, &mut status),
+        Some(Err(quarantined))
+    );
+    assert_eq!(status, int::DMA_TFR_DONE | int::CH_ABORTED);
+    assert_eq!(state, State::Aborted);
+    // The abort itself stays in the device until it is acknowledged.
+    assert_eq!(io.read(channel_base(2) + ch::INTSTATUS), int::CH_ABORTED);
+}
+
+#[test]
+fn bits_cleared_by_a_failed_acknowledge_still_decide_the_outcome() {
+    let mut io = running();
+    io.stuck = true;
+    let mut channel = channel::<2>();
+    let src = BusAddr(BusAddr::SRAM);
+    let dst = BusAddr(src.0 + 128);
+    start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+    let mut transfer =
+        core::mem::ManuallyDrop::new(RawTransfer::<POLLING>::new(2, &mut channel.state));
+    io.stop(2, int::DMA_TFR_DONE);
+    // A fault latches inside the first clear and the disable inside the second.
+    io.status_before_clear = [int::SRC_DEC_ERR, int::CH_DISABLED].into();
+    let results: Vec<_> = (0..4).map(|_| transfer.poll(&mut io)).collect();
+    let all = int::DMA_TFR_DONE | int::SRC_DEC_ERR | int::CH_DISABLED;
+    assert_eq!(
+        results.last(),
+        Some(&Some(Err(Error::Bus(all)))),
+        "{results:?}"
+    );
+    assert_eq!(*transfer.state, State::Idle);
+
+    // The next block starts without them.
+    start_block::<POLLING>(&mut io, 2, transfer.state, src, dst, 64).unwrap();
+    io.stop(2, int::DMA_TFR_DONE);
+    assert_eq!(
+        observe::<POLLING>(&mut io, 2, transfer.state, &mut 0),
+        Some(Ok(()))
+    );
+}
+
+#[test]
+fn an_acknowledge_that_cannot_finish_quarantines_every_bit_seen() {
+    let mut io = running();
+    io.stuck = true;
+    let mut channel = channel::<2>();
+    let src = BusAddr(BusAddr::SRAM);
+    let dst = BusAddr(src.0 + 128);
+    start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+    let mut transfer =
+        core::mem::ManuallyDrop::new(RawTransfer::<POLLING>::new(2, &mut channel.state));
+    io.stop(2, int::DMA_TFR_DONE);
+    // Every clear is raced, and the last one by a bit that stays.
+    let late = [
+        int::SRC_DEC_ERR,
+        int::CH_DISABLED,
+        int::SRC_DEC_ERR << 1,
+        int::CH_ABORTED,
+    ];
+    io.status_before_clear = late.into();
+    let all = int::DMA_TFR_DONE | late.iter().fold(0, |all, bit| all | bit);
+    for _ in 0..3 {
+        assert_eq!(transfer.poll(&mut io), Some(Err(Error::Quarantined(all))));
+    }
+    assert_eq!(*transfer.state, State::Aborted);
+    assert_eq!(
+        start_block::<POLLING>(&mut io, 2, transfer.state, src, dst, 64),
+        Err(Error::Busy)
+    );
+}
+
+#[test]
+fn a_late_abort_replaces_every_stored_outcome() {
+    let src = BusAddr(BusAddr::SRAM);
+    let dst = BusAddr(src.0 + 128);
+    for fault in [0, int::SRC_DEC_ERR] {
+        let mut io = running();
+        io.stuck = true;
+        io.refuse_stop = true;
+        let mut channel = channel::<2>();
+        start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+        let mut transfer =
+            core::mem::ManuallyDrop::new(RawTransfer::<POLLING>::new(2, &mut channel.state));
+        if fault == 0 {
+            assert_eq!(
+                transfer.stop(&mut io, Error::Cancelled),
+                Err(Error::Recovering)
+            );
+        } else {
+            io.regs.insert(channel_base(2) + ch::INTSTATUS, fault);
+            assert_eq!(transfer.poll(&mut io), None);
+        }
+        io.stop(2, int::CH_ABORTED);
+        let quarantined = Error::Quarantined(fault | int::CH_ABORTED);
+        for _ in 0..2 {
+            assert_eq!(transfer.poll(&mut io), Some(Err(quarantined)));
+            assert_eq!(transfer.stop(&mut io, Error::Cancelled), Err(quarantined));
+            let end = Deadline::after_ticks(read_instant(&mut io), 5).unwrap();
+            assert_eq!(transfer.wait_accepted(&mut io, end), Err(quarantined));
+        }
+    }
+}
+
+#[test]
+fn a_late_abort_keeps_the_leases_of_a_cancelled_copy() {
+    let mut io = running();
+    io.stuck = true;
+    io.refuse_stop = true;
+    let pool = pool::fake_pool::<2>();
+    let [mut src, mut dst] = pool.leases(64).unwrap();
+    let mut channel = channel::<6>();
+    let transfer =
+        start_leased::<POLLING>(&mut io, 6, &mut channel.state, &mut src, &mut dst).unwrap();
+    let mut transfer = core::mem::ManuallyDrop::new(transfer);
+    assert_eq!(
+        transfer.raw.stop(&mut io, Error::Cancelled),
+        Err(Error::Recovering)
+    );
+    io.stop(6, int::CH_ABORTED);
+    assert_eq!(
+        transfer.raw.poll(&mut io),
         Some(Err(Error::Quarantined(int::CH_ABORTED)))
     );
+    transfer.release_on_drop(&mut io);
+    let _ = transfer;
+    assert!(src.is_quarantined() && dst.is_quarantined());
 }
 
 #[test]
