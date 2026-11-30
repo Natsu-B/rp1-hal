@@ -825,19 +825,14 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
 
     /// Request cancellation and recheck within 1 ms. TX polls while making FIFO space.
     /// `Recovering` at the deadline leaves all claims held. See [Self::try_cancel].
-    /// A request ACK still running at the deadline is stopped, and the next call repeats it.
+    /// A request ACK still running at the deadline, or when the thread context is refused, is
+    /// stopped, and the next call repeats it. `Wait` reports such a context. The claims stay held.
     /// `Quarantined` is permanent for the firmware epoch.
     pub fn cancel_until(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error> {
         let limit = Deadline::after_ticks(Timer::new().now(), CLEANUP_US)?;
         let io = &mut Mmio;
         if self.endpoint.is_tx() {
-            let mut result = self.stop(io, Error::Cancelled);
-            if result == Err(Error::Recovering) {
-                let end = Deadline::at(end.instant().min(limit.instant()));
-                result = self.wait_tx_cancel(wait, io, end);
-                return self.finish_timed_cancel(io, end, result);
-            }
-            return self.finish_cancel(io, limit, result);
+            return self.cancel_tx(io, || wait.thread_context(), end, limit);
         }
         self.cancel_rx(
             io,
@@ -859,26 +854,40 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         self.finish_timed_cancel(io, limit, result)
     }
 
+    #[inline(always)]
+    fn cancel_tx<C>(
+        &mut self,
+        io: &mut impl Registers,
+        context: impl FnOnce() -> Result<C, timer::Error>,
+        end: Deadline,
+        limit: Deadline,
+    ) -> Result<(), Error> {
+        let result = self.stop(io, Error::Cancelled);
+        if result != Err(Error::Recovering) {
+            return self.finish_cancel(io, limit, result);
+        }
+        let end = Deadline::at(end.instant().min(limit.instant()));
+        let result = match context() {
+            Ok(_held) => self.settle_until(io, end, true),
+            Err(error) => Err(error.into()),
+        };
+        self.finish_timed_cancel(io, end, result)
+    }
+
     fn finish_timed_cancel(
         &mut self,
         io: &mut impl Registers,
         end: Deadline,
         mut result: Result<(), Error>,
     ) -> Result<(), Error> {
-        if result == Err(Error::Recovering) {
-            result = self.stop_ack(io);
+        if result.is_err() {
+            // No exit leaves the ACK running. Only its own outcome replaces `Recovering`.
+            let stopped = self.stop_ack(io);
+            if result == Err(Error::Recovering) {
+                result = stopped;
+            }
         }
         self.finish_cancel(io, end, result)
-    }
-
-    fn wait_tx_cancel(
-        &mut self,
-        wait: &mut WaitTimer,
-        io: &mut impl Registers,
-        end: Deadline,
-    ) -> Result<(), Error> {
-        let _context = wait.thread_context()?;
-        self.settle_until(io, end, true)
     }
 
     fn finish_cancel(

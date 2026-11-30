@@ -533,14 +533,18 @@ fn disable_requests(io: &Fake) -> usize {
 }
 
 /// An RX transfer whose payload is done and whose request ACK has not completed.
-fn with_ack(io: &mut Fake, run: impl FnOnce(&mut Fake, &mut PioTransfer<'_>)) -> (bool, bool) {
+fn with_ack(
+    io: &mut Fake,
+    tx: bool,
+    run: impl FnOnce(&mut Fake, &mut PioTransfer<'_>),
+) -> (bool, bool) {
     io.accept_pio_request = false;
     let mut ch = channel();
     let pool = pool::fake_pool::<1>();
     let mut lease = pool.lease(0, 36).unwrap();
     let mut held = false;
     let transfer = ch
-        .start_pio(io, &mut lease, &mut held, 8, endpoint(true, 0), None)
+        .start_pio(io, &mut lease, &mut held, 8, endpoint(!tx, 0), None)
         .unwrap();
     let mut transfer = ManuallyDrop::new(transfer);
     io.stop(0, int::DMA_TFR_DONE);
@@ -557,7 +561,7 @@ fn with_ack(io: &mut Fake, run: impl FnOnce(&mut Fake, &mut PioTransfer<'_>)) ->
 fn an_ack_fault_waits_for_the_engine_stop_and_then_quarantines() {
     let mut io = fake();
     io.refuse_stop = true;
-    let held = with_ack(&mut io, |io, transfer| {
+    let held = with_ack(&mut io, false, |io, transfer| {
         io.regs
             .insert(channel_base(0) + ch::INTSTATUS, int::SRC_DEC_ERR);
         for _ in 0..3 {
@@ -680,7 +684,7 @@ fn a_wait_after_a_tx_cancel_is_not_a_plain_timeout() {
 #[test]
 fn an_ack_fault_with_an_immediate_stop_is_never_a_success() {
     let mut io = fake();
-    let held = with_ack(&mut io, |io, transfer| {
+    let held = with_ack(&mut io, false, |io, transfer| {
         io.stop(0, int::DMA_TFR_DONE | int::SRC_DEC_ERR);
         assert!(matches!(
             transfer.poll(io),
@@ -776,7 +780,7 @@ fn a_late_abort_quarantines_a_cancelled_or_faulted_pio_transfer() {
 #[test]
 fn an_ack_fault_inside_its_acknowledge_is_not_retried() {
     let mut io = fake();
-    let held = with_ack(&mut io, |io, transfer| {
+    let held = with_ack(&mut io, false, |io, transfer| {
         io.stop(0, int::DMA_TFR_DONE);
         io.status_before_clear = [int::SRC_DEC_ERR, int::CH_DISABLED].into();
         io.accept_pio_request = true;
@@ -796,7 +800,7 @@ fn an_ack_fault_inside_its_acknowledge_is_not_retried() {
 #[test]
 fn a_cancel_that_crosses_its_deadline_stops_the_ack() {
     let mut io = fake();
-    let held = with_ack(&mut io, |io, transfer| {
+    let held = with_ack(&mut io, false, |io, transfer| {
         use crate::test_mmio::{Trace, record};
         // The bench timer stands at 0, so this deadline passes during the first stop.
         record(Trace::default(), || {
@@ -816,9 +820,40 @@ fn a_cancel_that_crosses_its_deadline_stops_the_ack() {
 }
 
 #[test]
+fn a_cancel_whose_context_is_refused_stops_the_ack() {
+    use crate::test_mmio::{Trace, record};
+    use rp1_rt::interrupt::ContextError;
+    for refused in [
+        ContextError::Masked,
+        ContextError::WrongContext,
+        ContextError::IrqUnavailable,
+    ] {
+        let refused = timer::Error::from(refused);
+        for tx in [false, true] {
+            let mut io = fake();
+            let held = with_ack(&mut io, tx, |io, transfer| {
+                let limit = Deadline::at(Instant::from_ticks(io.now + 999));
+                record(Trace::default(), || {
+                    let result = if tx {
+                        transfer.cancel_tx(io, || Err::<(), _>(refused), limit, limit)
+                    } else {
+                        transfer.cancel_rx(io, |_, _| Err(refused), limit, limit)
+                    };
+                    assert_eq!(result, Err(Error::Wait(refused)));
+                });
+                assert_eq!(disable_requests(io), 1);
+                assert!(!enabled(io, 0) && *transfer.fifo_held);
+                assert!(transfer.retirement != Retirement::Retired);
+            });
+            assert_eq!(held, (true, true));
+        }
+    }
+}
+
+#[test]
 fn an_aborted_ack_stays_quarantined() {
     let mut io = fake();
-    let held = with_ack(&mut io, |io, transfer| {
+    let held = with_ack(&mut io, false, |io, transfer| {
         io.stop(0, int::CH_ABORTED);
         assert_eq!(
             transfer.poll(io),
@@ -835,7 +870,7 @@ fn an_aborted_ack_stays_quarantined() {
 #[test]
 fn a_timed_cancel_stops_the_ack_engine_without_releasing_the_request() {
     let mut io = fake();
-    let held = with_ack(&mut io, |io, transfer| {
+    let held = with_ack(&mut io, false, |io, transfer| {
         // One step only looks. A slow ACK is not cut short.
         assert_eq!(
             transfer.cancel(io, Error::Cancelled),
@@ -872,7 +907,7 @@ fn a_timed_cancel_stops_the_ack_engine_without_releasing_the_request() {
 fn an_ack_that_completes_against_its_stop_proves_the_request() {
     let mut io = fake();
     io.refuse_stop = true;
-    let held = with_ack(&mut io, |io, transfer| {
+    let held = with_ack(&mut io, false, |io, transfer| {
         assert_eq!(transfer.stop_ack(io), Err(Error::Recovering));
         assert_eq!(*transfer.raw.state, State::Stopping);
         io.stop(0, int::DMA_TFR_DONE | int::CH_DISABLED);
@@ -884,7 +919,7 @@ fn an_ack_that_completes_against_its_stop_proves_the_request() {
 #[test]
 fn dropping_a_transfer_stops_its_ack_engine_and_keeps_the_claims() {
     let mut io = fake();
-    let held = with_ack(&mut io, |_, _| {});
+    let held = with_ack(&mut io, false, |_, _| {});
     assert_eq!(disable_requests(&io), 1);
     assert!(!enabled(&mut io, 0));
     assert_eq!(held, (true, true));
