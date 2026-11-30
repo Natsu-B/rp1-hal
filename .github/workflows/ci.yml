@@ -75,7 +75,7 @@ jobs:
           - { package: dual-core, crate: ping-firmware, name: gpio-link-p4, features: --features gpio-link-test, gpio_priority: '4' }
           - { package: dual-core, crate: ping-firmware, name: custom-doorbell-link, features: --features custom-link-test }
           - { package: dual-core, crate: ping-firmware, name: legacy, features: --features legacy }
-          - { package: dual-core, crate: ping-firmware, name: legacy-ping-test, features: --features legacy,ping-test }
+          - { package: dual-core, crate: ping-firmware, name: legacy-ping-test, features: '--features legacy,ping-test' }
           - { package: dual-core, crate: ping-firmware, name: ping-poll, features: --features ping-poll }
           - { package: dual-core, crate: ping-firmware, name: baseline-irq, features: --features baseline-irq }
           - { package: dual-core, crate: ping-firmware, name: baseline-poll, features: --features baseline-poll }
@@ -182,7 +182,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y python3-serial rsync
+      - run: sudo apt-get update && sudo apt-get install -y python3-serial python3-yaml rsync
       - name: python tests
         run: for t in lab/test_*.py; do echo "== $t"; python3 "$t"; done
       - name: shell tests
