@@ -715,6 +715,8 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
     }
 
     /// Poll once for an IRQ, or a bounded number of times if no IRQ can follow.
+    // The waits reach it through `dyn`, which automatic ISRAM placement cannot follow.
+    #[rp1_rt::isram]
     fn step(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
         for _ in 0..RECHECKS {
             let result = self.poll(io);

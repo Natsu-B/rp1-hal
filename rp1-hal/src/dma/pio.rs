@@ -621,6 +621,9 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         self.poll(&mut Mmio)
     }
 
+    // `poll`, `retire` and `settle_ack` run twice per transfer, after the payload and after its
+    // ACK. The waits reach them through `dyn`, which automatic ISRAM placement cannot follow.
+    #[rp1_rt::isram]
     fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
         let raw = &mut *self.raw;
         if self.retirement == Retirement::Payload && *raw.state != State::Idle {
@@ -650,6 +653,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         }
     }
 
+    #[rp1_rt::isram]
     fn retire(&mut self, io: &mut impl Registers) -> Result<(), Error> {
         let raw = &mut *self.raw;
         match self.retirement {
@@ -693,6 +697,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
 
     /// Only DONE proves the request consumed. A stop alone leaves the engine idle and
     /// the request unproven, so the next step repeats the ACK under the same claims.
+    #[rp1_rt::isram]
     fn settle_ack(&mut self, io: &mut impl Registers, stop: bool) -> Result<(), Error> {
         let raw = &mut *self.raw;
         let mut status = 0;
