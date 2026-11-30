@@ -123,9 +123,10 @@ class Parsing(unittest.TestCase):
         # Above the margin: a failure, but the bound is known.
         self.assertEqual(tool.parse_stack("stack_static=FAIL reason=margin s_plat=800"), 800)
         self.assertEqual(
-            tool.parse_stack("stack_static=FAIL reason=indirect at=0x1"), "UNKNOWN"
+            tool.parse_stack("stack_static=FAIL reason=indirect at=f+0x1\n"),
+            "UNKNOWN (indirect at=f+0x1)",
         )
-        self.assertEqual(tool.parse_stack("error"), "UNKNOWN")
+        self.assertEqual(tool.parse_stack("error"), "UNKNOWN (stack-paths failed)")
 
     def test_a_row_never_invents_a_size(self):
         image = tool.Image("fw/Cargo.toml", "fw")
@@ -134,10 +135,30 @@ class Parsing(unittest.TestCase):
         cells = [c.strip() for c in tool.row(image, small, large).split("|")[1:-1]]
         self.assertEqual(cells[-3:], ["+1000", "+100", "8152 / 92 / 4192"])
         self.assertIn("UNKNOWN", cells)
+        self.assertEqual(cells[2], "migrated")
         for before, after in ((small, "overflow SRAM +1 B"), ("overflow SRAM +1 B", "x")):
             cells = [c.strip() for c in tool.row(image, before, after).split("|")[1:-1]]
             self.assertEqual(cells[-3:], ["-", "-", "-"])
             self.assertEqual(len(cells), tool.HEADER.splitlines()[0].count("|") - 1)
+
+    def test_another_image_is_no_migration_cost(self):
+        other = next(i for i in tool.IMAGES if i.package == "ping-firmware")
+        small = {"image": 40000, "isram": 8000, "dsram": 4000, "stack": 564}
+        large = dict(small, image=46856, isram=8100)
+        cells = [c.strip() for c in tool.row(other, small, large).split("|")[1:-1]]
+        self.assertEqual(cells[2], "another image")
+        self.assertEqual(cells[-3:-1], ["(+6856)", "(+100)"])
+        image = tool.Image("fw/Cargo.toml", "fw")
+        results = [
+            (other, small, large),
+            (image, small, dict(small, image=40100)),
+            (image, small, dict(small, image=40300)),
+            (image, small, "overflow SRAM +1 B"),
+        ]
+        self.assertTrue(
+            tool.summary(results).startswith("2 migrated images measured: image +100..+300 B.")
+        )
+        self.assertEqual(tool.summary(results[:1]), "no migrated image was measured")
 
 
 if __name__ == "__main__":

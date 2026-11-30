@@ -7,7 +7,7 @@ Builds every image of IMAGES twice from a copy of HEAD in DIR: as committed, and
 minimal edits of `migrate_manifest` / `migrate_source`. Nothing in the repository changes, and
 the trial images were never run. An image that does not build keeps the linker's overflow or
 the compiler's first error in the table; it is not replaced by an estimate. Exits 1 if an image
-could not be measured.
+could not be measured, which is the case today. DSRAM is the statics and the larger declared stack.
 """
 import argparse
 import json
@@ -198,14 +198,22 @@ def parse_failure(output):
 
 
 def parse_stack(output):
-    """The static platform stack bound, `UNKNOWN` if the image cannot be analyzed."""
+    """The static platform stack bound, `UNKNOWN` and why if the image cannot be analyzed."""
     m = re.search(r"stack_static=(?:PASS|FAIL)\b.* s_plat=(\d+)", output)
-    return int(m[1]) if m else "UNKNOWN"
+    if m:
+        return int(m[1])
+    reason = re.search(r"stack_static=FAIL reason=(.*)", output)
+    return f"UNKNOWN ({reason[1].strip() if reason else 'stack-paths failed'})"
+
+
+def is_migrated(image):
+    return image.v3_args is None
 
 
 def row(image, before, after):
     """One table row. `before` / `after` are sizes or the reason there are none."""
-    cells = [image.manifest, " ".join(image.args) or "-"]
+    basis = "migrated" if is_migrated(image) else "another image"
+    cells = [image.manifest, " ".join(image.args) or "-", basis]
     for sizes in (before, after):
         if isinstance(sizes, str):
             cells += [sizes, "-", "-", "-"]
@@ -214,7 +222,9 @@ def row(image, before, after):
     if isinstance(before, str) or isinstance(after, str):
         cells += ["-", "-"]
     else:
-        cells += [f"{after[k] - before[k]:+d}" for k in ("image", "isram")]
+        # Another image differs in more than the link: no cost of the migration.
+        form = "{:+d}" if is_migrated(image) else "({:+d})"
+        cells += [form.format(after[k] - before[k]) for k in ("image", "isram")]
     if isinstance(after, str):
         cells.append("-")
     else:
@@ -222,10 +232,25 @@ def row(image, before, after):
     return "| " + " | ".join(map(str, cells)) + " |"
 
 
+def summary(results):
+    """The range of the migration's cost, over the migrated images only."""
+    cost = [
+        after["image"] - before["image"]
+        for image, before, after in results
+        if is_migrated(image) and not isinstance(before, str) and not isinstance(after, str)
+    ]
+    if not cost:
+        return "no migrated image was measured"
+    return (
+        f"{len(cost)} migrated images measured: image {min(cost):+d}..{max(cost):+d} B. "
+        "Rows of another image are not part of the range."
+    )
+
+
 HEADER = """\
-| manifest | build | legacy image | ISRAM | DSRAM | S_plat | v3 image | ISRAM | DSRAM | S_plat \
+| manifest | build | v3 from | legacy image | ISRAM | DSRAM | S_plat | v3 image | ISRAM | DSRAM | S_plat \
 | Δ image | Δ ISRAM | left image / ISRAM / DSRAM |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"""
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"""
 
 
 def build(work, package, args):
@@ -311,10 +336,12 @@ def main():
         before = build(args.work, image.package, image.args)
         after = measure_v3(args.work, image)
         print(row(image, before, after), flush=True)
-        results.append({"image": image._asdict(), "legacy": before, "v3": after})
+        results.append((image, before, after))
         if args.json:
-            args.json.write_text(json.dumps(results, indent=1) + "\n")
-    sys.exit(any(isinstance(r[k], str) for r in results for k in ("legacy", "v3")))
+            rows = [{"image": i._asdict(), "legacy": b, "v3": a} for i, b, a in results]
+            args.json.write_text(json.dumps(rows, indent=1) + "\n")
+    print(f"\n{summary(results)}")
+    sys.exit(any(isinstance(size, str) for _, *sizes in results for size in sizes))
 
 
 if __name__ == "__main__":
