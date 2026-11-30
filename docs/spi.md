@@ -181,10 +181,12 @@ stage had 0/3 hits and the open stage had 3/3 hits for each controller.
 Detached SRL qualified byte exchange, deadline re-arm and wire-idle
 return on proc1. The proof keeps the alternate functions detached because
 the bench shares GPIO2/3 with I²C and GPIO14/15 with UART0.
-In the loaded diagnostic, each controller completed 9,000 1 MHz flushes
-with a 3 µs maximum residual. Linux recorded 1,200 successful SCMI clock
-replies. The proc0 observation window used a bounded SCMI priority mask
-around shifter sampling. Proc1 received no overlap credit.
+**HW · 2026-11-30, two cold boots, proc1.** Each controller completed 9,000
+1 MHz flushes per boot with a 2 µs maximum residual while Linux read clock
+rates. The proc0 sampler masked its IRQ57 in the observation window and read
+the controller over the APB. The longest interval timed inside that mask was
+111 µs, including one tick of allowance. The effect of proc0's SCMI handler on
+a proc1 flush is NOT RUN, and proc1 received no IRQ57 overlap credit.
 
 HW (2026-11-29, one cold boot). The unloaded regression covered 9,000
 flushes per controller at 100 kHz and 1 MHz. The maximum residual was
