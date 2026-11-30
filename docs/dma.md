@@ -62,10 +62,12 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
 - `copy_polling(&mut src, &mut dst, duration)` and `Transfer::wait_polling(end)` explicitly
   poll in thread mode. `wait_polling` uses
   an absolute `Deadline`. Completion already visible at that deadline wins.
-- A timeout means the same in `wait` and `wait_polling`, for SRAM, raw and PIO transfers.
-  The block keeps running and its claims stay held, so the caller can wait again. Only
-  `try_cancel`, `cancel_until`, a fault or Drop request a stop. `copy_polling` never hands
-  out its transfer, so it also requests the stop on timeout.
+- `Timeout` means the same in `wait` and `wait_polling`, for SRAM, raw and PIO transfers.
+  Nothing was stopped, the claims stay held, and the caller can wait again. If a fault
+  or cancellation is waiting for its stop proof at the deadline, both return
+  `Recovering` and keep the original error. Only `try_cancel`, `cancel_until`, a fault
+  or Drop request a stop. `copy_polling` never hands out its transfer, so it also
+  requests the stop on timeout.
 - If a transfer is forgotten or dropped without a stop proof, both leases yield empty
   slices and reject new ranges and DMA admission. Dropping those leases preserves the
   claims. Use `is_quarantined` to inspect a lease after its borrow ends.
@@ -75,11 +77,12 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   publish ordering need independent proof. Retire the remote mapping for the epoch if
   that proof is unavailable.
 - `Bus(CH_INTSTATUS)` reports a bus fault. `Timeout` reports an elapsed wait deadline.
-  If the stop remains uncertain, cancellation, `copy_polling` and a faulted SRAM
-  `wait_polling` report `Recovering`.
-  An external forced abort reports `Aborted`. An explicit transfer retains its first
-  fault or cancellation for `try_reclaim`. `try_recover` requests graceful disable if forgotten work is
-  active and checks the channel before reuse.
+  `Recovering` reports a stop or request that is not proven yet. An external forced
+  abort reports `Aborted`, whose engine stop is unproven. `Quarantined(CH_INTSTATUS)`
+  reports a faulted PIO request ACK: the engine stopped, the request's consumption is
+  unproven. Both keep their claims for the firmware epoch. An explicit transfer retains
+  its first fault or cancellation for `try_reclaim`. `try_recover` requests graceful
+  disable if forgotten work is active and checks the channel before reuse.
 - Programming (DOC, Linux `dw-axi-dmac` with the RP1 DT properties): 8-channel register map
   (`CHEN` write enables at bit 8), `CFG2` layout (`snps,dma-targets = <64>`), contiguous
   source/destination, memory-to-memory with DMAC flow control, priority = channel, MSIZE 4,
@@ -112,27 +115,39 @@ CHEN and leaves those enables in place for the block. The ISR saves the
 channel's terminal bits and clears them with W1C so the level drops. It
 leaves other channels and common INT_EN alone. Status retained by the ISR
 feeds the same stop proof as status read from the device. Retirement requires
-CHEN clear, a terminal condition, and W1C with readback. Unconfirmed stops
-and forced aborts retain their quarantine. The PIO request ACK is a second
-block with its own delivery and proof.
-A start is refused before its signal is armed if the channel still shows status.
+CHEN clear, a terminal condition, and W1C with readback. The W1C covers only the
+bits that were judged. Bits that latch during it are merged into the outcome.
+Unconfirmed stops and forced aborts retain their quarantine. The PIO request ACK
+is a second block with its own delivery and proof.
+A start is refused before its signal is armed if the channel still shows status,
+and before CHEN unless the signal enable reads back.
 
 `Transfer::wait` and `PioTransfer::wait` use the declaring core's IRQ capability,
-its `WaitTimer`, and an absolute deadline. The wait uses WFE if the notification
-is pending and has a final probe for a completion that raced the alarm. A
-timeout retains the claims so the caller can wait again or cancel. A completion
-latched before the wait is immediately ready.
+its `WaitTimer`, and an absolute deadline. The wait uses WFE until the ISR holds new
+evidence and has a final probe for a completion that raced the alarm. Evidence
+latched before the wait is probed at once.
 
 `completed(&irq).await` is the async form of the same wait. For PIO it covers the
-payload, the request ACK and retirement. Its result is the proven outcome, then
-`try_reclaim` returns the claims. Poll in unmasked thread mode using an IRQ-safe
-waker. Dropping the future removes its waker and leaves the transfer running.
+payload, the request ACK and retirement. `Ok`, `Bus` and `Cancelled` are proven
+outcomes, and `try_reclaim` then returns the claims. A TX still needs its
+[reclaim conditions](#pio-fifos). Poll in unmasked thread mode using an IRQ-safe
+waker. Any other context is refused before the device is touched. Dropping the
+future removes its waker and leaves the transfer running.
 
-Both forms check the device once per new piece of evidence from the ISR. A fault
-or cancellation whose stop is still unproven leaves the await pending until the
-channel reports again, so an await loop cannot spin on old evidence. If the
-channel never reports, only the caller's own timer ends the await. Give it a
-deadline, then use `cancel_until`.
+Both forms check the device once per new piece of evidence from the ISR. If no
+further interrupt can follow and the proof is still missing, they recheck eight
+times and return `Recovering`. This covers a status clear that does not take
+effect, CHEN still set after a final status, and a DREQ mask or TX `STATUS_H` stall
+before the request ACK. Recheck with `try_complete` or use `cancel_until`. Repeating
+the await without either repeats the same eight checks.
+
+Some stops cannot be proven at all. The caller's own timer then ends the wait:
+
+- An engine that reports no terminal status, including after a fault or a disable
+  request. An await stays pending and a deadline returns `Timeout` or `Recovering`.
+- A request ACK whose request never arrives. `cancel_until` and Drop stop its engine.
+  The claims stay held. The next `cancel_until` or `try_complete` forces and masks one
+  request and repeats the ACK. Only its DONE returns the claims.
 
 **HW · 2026-11-29.** Counted D-IRQ passed on proc0 and proc1 in separate
 images, with two cold boots per core and both idle and Linux/SCMI/network
@@ -140,7 +155,9 @@ load on each boot.
 
 **STATIC.** That campaign ran before `completed` and before a start checked
 for stale status. Its cancel, fault and two-channel rows used the waker only.
-The fixture now has those rows for WFE as well. Neither has a hardware run yet.
+The fixture now has those rows for WFE as well, samples each channel before reclaim,
+and adds a row in which the peer disables a waiting channel. It is built as a
+transfer image and a recovery image. Neither has a hardware run yet.
 
 **STATIC.** On either verified core, declaring DMA and `wait_timer` emits
 `dma_irq` and the IRQ-backed channel types by default. Use
@@ -242,20 +259,26 @@ state and preserves the RX FIFO. `start` and `sync_start` return `Precondition`
 until `restart` restores its entry PC and initial outputs. A cancelled RX
 transfer may have written a prefix.
 
+The ACK has two proofs. CHEN clear with a terminal status proves that its engine
+stopped. Only DONE proves that the request was consumed, and only that returns the
+claims. A stopped ACK without DONE is repeated. A faulted ACK becomes `Quarantined`
+once its engine has stopped.
+
 `try_complete` returns `None` while proof is pending, including after a stop
 request. `try_reclaim` returns the transfer for a bounded recheck and can still
 refuse a retired TX until the SM is halted and the TX FIFO is empty. If the
 handle is dropped or forgotten with a claim outstanding,
 `Channel::is_quarantined()` reports a claim that will remain held until
-firmware reload. The lease, FIFO and TX SM stay reserved too. Dropping a TX
-transfer takes one cancellation step.
+firmware reload. The lease, FIFO and TX SM stay reserved too. Dropping a
+transfer takes one cancellation step and stops a request ACK that is still running.
 A full TX FIFO usually needs repeated drain steps and stays quarantined on
 drop. Use `cancel_until` and reclaim explicitly when reuse is required.
 If the transfer was forgotten, call `PioTx::stop()` to halt the still-owned SM.
 
 `wait` and `wait_polling` both cover the payload and the request retirement
-before `end`. A timeout in either phase leaves the TX SM running. Use
-`cancel_until` to halt it.
+before `end`. `Timeout` in either phase does not halt the TX SM. Use
+`cancel_until` to halt it. A fault halts it, and an unproven stop then returns
+`Recovering`. A full TX FIFO can need several `cancel_until` drain steps.
 
 The register model checks thresholds 15 for the joined TX FIFO and 31 for
 forced TX request retirement. Gate D exercises split FIFO transfers.

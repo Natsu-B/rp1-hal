@@ -93,7 +93,7 @@ Configure a pad pull or external resistor to the inactive level for STEP and
 similar outputs.
 
 **STATIC.** Cancelling a DMA TX or handling a transfer failure disconnects
-the pads and halts the SM. A wait timeout does neither. The stop path
+the pads and halts the SM. `Timeout` from a wait does neither. The stop path
 can discard queued TX words to make room for a pending DMA write. After stop
 and DREQ retirement, reclaim clears the TX FIFO and shift state and preserves
 the RX FIFO. Call `restart` before starting the SM. A recovered stopped SM requires `restart` before either start API can
@@ -103,7 +103,7 @@ pending. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
 
 **STATIC · IRQ40.** `PioTransfer::wait` uses the owning core's IRQ
 capability and a dedicated wait timer. `PioTransfer::completed` is its async
-form. Both cover payload completion and PIO request retirement. A timeout
+form. Both cover payload completion and PIO request retirement. `Timeout`
 retains the transfer for another wait or cancellation. Reclamation still
 requires stop proof and request retirement.
 DMA with a same-core wait timer uses IRQ40 by default on its declaring core.
