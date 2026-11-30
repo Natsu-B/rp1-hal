@@ -329,6 +329,41 @@ offset 8.. T             8 バイト境界
 - RP1 が `block` を読むのは PCIe の往復になり遅い（「遅くて大きいメモリ」）。大きなデータは RP1 が書き、Linux が読む向きを推奨する。
 - Linux 側は uncached（Device 属性）で mmap するので、`rp1-linux` は整列した volatile u32/u64 アクセスだけを使い、生の `&[u8]` を渡さない。
 
+### 5.1 latest（模型だけ。配線なし、wire 未凍結）
+
+書き手 1 つの「最新の値」。面が 2 つと公開語 1 つで、書き手は待たない。`rp1_proto::shm::latest` とホスト模型だけがあり、
+宣言・NOTE・`rp1-link`・`rp1-linux` からはまだ使えない。配置は変わりうる。
+
+```
+region  +0x00 u32 seq       公開語。0 = まだ無い。face = seq & 1
+        +0x04 u32[3]        予約 0
+        +0x10 face[0]       stride = align_up(16 + size_of::<T>(), 8)
+        +0x10+stride face[1]
+face    +0x00 u64 stamp     採取時刻（RP1 タイマー µs、0 = 不明）
+        +0x08 u32 generation  書き手が attach した session の SHM_GENERATION。毎回の公開で書く
+        +0x0c u32 arm       計算時の lease の世代（0 = lease なし）
+        +0x10 T             stride まで 0（領域は最初に 0 で、埋め草に 0 以外を書く者はいない）
+next(seq) = seq == 0xffff_ffff ? 2 : seq + 1
+size = 16 + 2 * stride      size_of::<T>() は 1..=1024
+```
+
+| 段 | 書き手 | 読み手 |
+|---|---|---|
+| 1 | `n = next(手元の seq)`。`attach` の時だけ mapping の `seq` を読む（non-posted 読みは死んだ前任の posted 書き込みを追い越さない、という PCIe の順序規則による。実機では未確認） | `t0`、`s1 = seq`。0 なら値なし |
+| 2 | 面 `n & 1` を整列した volatile 語で書く | barrier |
+| 3 | barrier | 面 `s1 & 1` を整列した volatile 語で写す |
+| 4 | `seq = n` | barrier、`s2 = seq`、`t1` |
+| 5 | barrier（次の公開の段 2 は必ずこの後） | `s1 == s2` かつ `t1 - t0 <= 1 s` の時だけ採用。違えば 2 回まで読み直し、駄目なら `Busy`（値は返さない） |
+
+- 同じ `seq` に戻るまで 2^32 − 2 回の公開が要る。1 回 24 B 以上を PCIe 2.0 x4（片方向 2 GB/s）に流すので 51 s 以上（計算、実測ではない）。
+  RP1 → Linux は M3 の store 速度で決まり、これより遅い。時刻は 64 bit で取る（32 bit の µs は 71.6 分で回る）。
+- データの公開だけなら読み戻さない。別経路の通知を足すなら、通知の前に同じ窓から読み戻す。
+- `age_max` は「この `seq` を見なかった最後の成功読み取りの開始」から読み終わりまで。`attach` の時に既に値があれば、次の値を見るまで不明（`None`）。
+- 書き手の周期が写しの時間の 4 倍以上なら `Busy` は続かない。RP1 の読みは `6 + ceil(size / 4)` 回の load（4 B で 7 回、256 B で 70 回、1024 B で 262 回）。
+  DDR に置くと 1 回 1.32 µs（design.md の実測）の往復なので、256 B で約 92 µs、1024 B で約 346 µs（計算）。1 kHz のループで読む型は 256 B 以下を目安にする（仮置き、未実測）。
+- STATIC（ホスト模型）: 1 回の読みと 2 回の公開の全スケジュールで、混ざった値・古い値を返さない。barrier の間の store は、64 bit の語のままでは
+  全順序、32 bit の半分ずつでは順と逆順で着かせた。load 1 回は分割されないと仮定している。実機の窓での順序（P3、HYP）と速度は確かめていない。
+
 ## 6. 型
 
 - payload の型は `#[derive(rp1_proto::Message)]`: `#[repr(C)]`、パディング無し、どのビット列も有効（`bool` や参照、`enum` の不正値を持たない）。

@@ -1,0 +1,219 @@
+//! The newest value of one writer, read without ever blocking it (protocol.md §5.1).
+//!
+//! Two faces and one commit word. The writer fills the face that is not published and then
+//! stores `seq`; `seq & 1` selects the face. The wire layout is not frozen yet.
+use super::access::{aligned, copy_from_mapping, copy_to_mapping, ld, read_value, st};
+use crate::{Error, Message, barrier};
+use core::{marker::PhantomData, mem::size_of, num::NonZeroU64, ptr, time::Duration};
+
+/// `seq`, the commit word. 0 = never written.
+const SEQ: usize = 0;
+/// The first face; `seq` and three zero words precede it.
+const FACES: usize = 16;
+/// `stamp` u64, `generation` u32, `arm` u32; the value follows.
+const FACE_HEADER: usize = 16;
+
+/// Largest value. RP1 reads a face word by word, so a large value costs a long copy.
+pub const LATEST_MAX: usize = 1024;
+
+/// Longest read that is accepted.
+///
+/// `seq` repeats after 2^32 - 2 publications. Each moves at least 24 bytes; at the 2 GB/s of
+/// the x4 PCIe 2.0 link that takes 12 ns, so a whole cycle takes more than 51 s. A read this
+/// short cannot contain one, and equal sequences then mean that nothing was published.
+pub const LATEST_READ_MAX: Duration = Duration::from_secs(1);
+
+/// Distance of the two faces. A multiple of 8: each face starts aligned for the `u64` stamp,
+/// and the 8-byte copies of a 64-bit host stay inside it.
+pub const fn latest_stride(elem: usize) -> usize {
+    FACE_HEADER + ((elem + 7) & !7)
+}
+/// Bytes of a `latest` region.
+pub const fn latest_size(elem: usize) -> usize {
+    FACES + 2 * latest_stride(elem)
+}
+/// The sequence after `seq`: never 0, and the faces keep alternating when it wraps.
+const fn next(seq: u32) -> u32 {
+    if seq == u32::MAX { 2 } else { seq + 1 }
+}
+const fn face(seq: u32, elem: usize) -> usize {
+    FACES + (seq & 1) as usize * latest_stride(elem)
+}
+
+fn check_region<T>(base: *const u8, len: usize) -> Result<(), Error> {
+    let size = size_of::<T>();
+    if aligned(base) && size != 0 && size <= LATEST_MAX && len >= latest_size(size) {
+        Ok(())
+    } else {
+        Err(Error::Invalid)
+    }
+}
+
+/// The writer. One per region.
+pub struct LatestTx<T> {
+    base: *mut u8,
+    seq: u32,
+    generation: u32,
+    _t: PhantomData<fn(T)>,
+}
+unsafe impl<T> Send for LatestTx<T> {}
+impl<T: Message> LatestTx<T> {
+    /// Continue after the last publication. `generation` is the session's `SHM_GENERATION`;
+    /// every publication of this handle carries it.
+    ///
+    /// Reading `seq` back through the writer's own window also makes the posted stores of a
+    /// writer that died land before the first store of this one.
+    ///
+    /// # Safety
+    /// `base` is an 8-byte aligned mapping of `len` bytes that stays valid and is accessed
+    /// only through volatile operations. The region was zeroed before its first use, and no
+    /// other writer of it exists.
+    pub unsafe fn attach(base: *mut u8, len: usize, generation: u32) -> Result<Self, Error> {
+        check_region::<T>(base, len)?;
+        Ok(Self {
+            base,
+            seq: unsafe { ld(base, SEQ) },
+            generation,
+            _t: PhantomData,
+        })
+    }
+    /// Publish `value`. `stamp` is the sampling time (RP1 timer, µs); `arm` is the lease
+    /// generation it was computed under, 0 without a lease.
+    ///
+    /// Data alone needs no readback. A notification on another path does: read back through
+    /// this window before sending it.
+    pub fn write(&mut self, value: &T, stamp: Option<NonZeroU64>, arm: u32) {
+        let seq = next(self.seq);
+        let stamp = stamp.map_or(0, NonZeroU64::get);
+        let header = [stamp as u32, (stamp >> 32) as u32, self.generation, arm].map(u32::to_le);
+        // SAFETY: the face lies inside the region (`check_region`), starts 8-byte aligned and
+        // is not the published one.
+        unsafe {
+            let face = self.base.add(face(seq, size_of::<T>()));
+            copy_to_mapping(face, header.as_ptr().cast(), FACE_HEADER);
+            let data = face.add(FACE_HEADER);
+            copy_to_mapping(data, ptr::from_ref(value).cast(), size_of::<T>());
+            barrier();
+            st(self.base, SEQ, seq);
+            // The next publication reuses the other face. A reader may still be copying it,
+            // and only the commit above tells it so.
+            barrier();
+        }
+        self.seq = seq;
+    }
+}
+
+/// One published value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot<T> {
+    pub value: T,
+    /// When the value was sampled, if the writer knows.
+    pub stamp: Option<NonZeroU64>,
+    /// At most this much time passed since the publication, up to the end of the read. `None`
+    /// if the value was already there when this reader attached.
+    pub age_max: Option<Duration>,
+    /// `SHM_GENERATION` of the session the writer belongs to.
+    pub generation: u32,
+    /// The lease generation the value was computed under, 0 without a lease.
+    pub arm: u32,
+}
+
+/// The writer kept publishing during the read, or the read took too long. There is no value;
+/// the caller decides whether an earlier snapshot may still be used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Busy;
+
+/// A reader. Keeps no copy of the value.
+pub struct LatestRx<T> {
+    base: *const u8,
+    /// `seq` of the last value read, 0 before the first one.
+    seq: u32,
+    /// Start of the last successful read that did not see `seq`.
+    unseen_at: Option<u64>,
+    /// Start of the last successful read.
+    read_at: Option<u64>,
+    _t: PhantomData<fn() -> T>,
+}
+unsafe impl<T> Send for LatestRx<T> {}
+impl<T: Message> LatestRx<T> {
+    const TRIES: u32 = 3;
+
+    /// `now` is a monotonic 64-bit clock in µs, the one later reads use.
+    ///
+    /// # Safety
+    /// `base` is an 8-byte aligned mapping of `len` bytes that stays valid and is accessed
+    /// only through volatile operations.
+    pub unsafe fn attach(
+        base: *const u8,
+        len: usize,
+        now: impl FnOnce() -> u64,
+    ) -> Result<Self, Error> {
+        check_region::<T>(base, len)?;
+        let start = now();
+        let seq = unsafe { ld(base, SEQ) };
+        // A region that is still empty bounds the age of the first value; a value that is
+        // already there may be arbitrarily old.
+        let empty_at = (seq == 0).then_some(start);
+        Ok(Self {
+            base,
+            seq: 0,
+            unseen_at: None,
+            read_at: empty_at,
+            _t: PhantomData,
+        })
+    }
+    /// The newest value, `None` if there is none yet. `now` is a monotonic 64-bit clock in µs
+    /// (32 bits wrap within a stalled read). Retries a torn read twice.
+    ///
+    /// A writer whose period is at least four copy times never makes this fail.
+    pub fn read(&mut self, mut now: impl FnMut() -> u64) -> Result<Option<Snapshot<T>>, Busy> {
+        for _ in 0..Self::TRIES {
+            if let Ok(snapshot) = self.try_read(&mut now) {
+                return Ok(snapshot);
+            }
+        }
+        Err(Busy)
+    }
+    pub(super) fn try_read(
+        &mut self,
+        now: &mut impl FnMut() -> u64,
+    ) -> Result<Option<Snapshot<T>>, Busy> {
+        let start = now();
+        let seq = unsafe { ld(self.base, SEQ) };
+        if seq == 0 {
+            self.read_at = Some(start);
+            return Ok(None);
+        }
+        barrier();
+        let mut header = [0u32; FACE_HEADER / 4];
+        // SAFETY: the face lies inside the region (`check_region`) and starts 8-byte aligned.
+        let value = unsafe {
+            let face = self.base.add(face(seq, size_of::<T>()));
+            copy_from_mapping(header.as_mut_ptr().cast(), face, FACE_HEADER);
+            read_value(face.add(FACE_HEADER))
+        };
+        barrier();
+        // Not `seq + 1` either: once that is committed, the writer may be reusing this face.
+        let unchanged = unsafe { ld(self.base, SEQ) } == seq;
+        let end = now();
+        let in_time = end
+            .checked_sub(start)
+            .is_some_and(|us| us <= LATEST_READ_MAX.as_micros() as u64);
+        if !unchanged || !in_time {
+            return Err(Busy);
+        }
+        if seq != self.seq {
+            self.seq = seq;
+            self.unseen_at = self.read_at;
+        }
+        self.read_at = Some(start);
+        let [low, high, generation, arm] = header.map(u32::from_le);
+        Ok(Some(Snapshot {
+            value,
+            stamp: NonZeroU64::new(u64::from(high) << 32 | u64::from(low)),
+            age_max: self.unseen_at.map(|at| Duration::from_micros(end - at)),
+            generation,
+            arm,
+        }))
+    }
+}
