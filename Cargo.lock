@@ -1136,6 +1136,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "scmi-latency"
+version = "0.1.0"
+dependencies = [
+ "rp1-build",
+ "rp1-hal",
+ "rp1-proto",
+ "rp1-rt",
+]
+
+[[package]]
 name = "scmi-starvation"
 version = "0.1.0"
 dependencies = [
