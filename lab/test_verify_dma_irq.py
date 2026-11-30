@@ -29,6 +29,7 @@ def fixture(suite):
             )
             row["hash"] = GATE.checksum(row)
             lines.append("D_IRQ_ROW " + " ".join(f"{k}={v}" for k, v in row.items()))
+        lines.append(f"D_IRQ_STACK core=1 run={run} owner_free=512 peer_free=900")
         lines.append(f"D_IRQ_END core=1 run={run} rows={seq} start=0 end=30000 pass=1 error=none")
     return lines
 
@@ -48,8 +49,9 @@ def edit(lines, kind, mode, **changes):
 
 class GateTests(unittest.TestCase):
     def check(self, lines, suite="transfer"):
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
             GATE.verify("\n".join(lines), 1, suite)
+        return out.getvalue()
 
     def test_each_suite_needs_its_own_rows(self):
         for suite, other in (("transfer", "recovery"), ("recovery", "transfer")):
@@ -59,7 +61,7 @@ class GateTests(unittest.TestCase):
 
     def test_recovery_and_pair_rows_are_required_in_both_modes(self):
         lines = fixture("recovery")
-        kinds = ("pair", "timeout", "cancel", "cancel-reuse", "stop", "fault", "fault-reuse")
+        kinds = ("pair", "timeout", "cancel", "cancel-reuse", "cancel-tx", "stop", "fault", "fault-reuse")
         for kind in kinds:
             for mode in ("wfe", "async"):
                 def selected(line):
@@ -99,6 +101,31 @@ class GateTests(unittest.TestCase):
         for row in bad:
             with self.subTest(row=row), self.assertRaises(ValueError):
                 self.check(edit(lines, "cancel", "async", **row), "recovery")
+
+    def test_a_cancel_without_a_wait_is_reported_as_unproven(self):
+        lines = fixture("recovery")
+        for kind in ("cancel", "cancel-tx"):
+            report = self.check(edit(lines, kind, "async", wait=0, wake=0), "recovery")
+            self.assertEqual(report.count(f"kind={kind} mode=async n=100 wait=0"), 2)
+            self.assertIn("await after cancel unproven", report)
+        report = self.check(edit(lines, "cancel-tx", "wfe", wait=40), "recovery")
+        self.assertNotIn("unproven", report)
+        self.assertIn("kind=cancel-tx mode=wfe n=100 wait=40", report)
+        self.check(edit(lines, "cancel-tx", "async", wait=40, wake=100), "recovery")
+        for mode, row in (("async", dict(wait=40, wake=101)), ("wfe", dict(wait=101))):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                self.check(edit(lines, "cancel-tx", mode, **row), "recovery")
+
+    def test_stack_headroom_is_required_on_both_cores(self):
+        lines = fixture("transfer")
+        self.assertIn("stack_free=512,900", self.check(lines))
+        for change in ("owner_free=0", "peer_free=0"):
+            key = change.split("=")[0]
+            bad = [GATE.re.sub(f"{key}=\\d+", change, line) for line in lines]
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.check(bad)
+        with self.assertRaises(ValueError):
+            self.check([line for line in lines if not line.startswith("D_IRQ_STACK")])
 
     def test_every_other_await_must_have_waited(self):
         for suite, kind in (("transfer", "rx"), ("recovery", "stop"), ("recovery", "fault")):

@@ -27,6 +27,7 @@ struct Exchange {
     after: [AtomicU32; 8],
     pending: AtomicU32,
     other_isr: AtomicU32,
+    stack_free: AtomicU32,
 }
 
 // Each shared word has one writer. All synchronization uses loads and stores.
@@ -41,6 +42,7 @@ static EXCHANGE: Exchange = Exchange {
     after: values(),
     pending: AtomicU32::new(0),
     other_isr: AtomicU32::new(0),
+    stack_free: AtomicU32::new(0),
 };
 
 // Core-local, cleared in thread mode only when every channel signal is masked.
@@ -144,7 +146,11 @@ pub(super) fn waker(n: u8) -> Waker {
     }
 }
 
-pub(super) fn peer() -> ! {
+pub(super) fn peer_stack_free() -> u32 {
+    EXCHANGE.stack_free.load(Ordering::Acquire)
+}
+
+pub(super) fn peer(stack: &super::stack_watermark::Watermark) -> ! {
     // IRQ40 stays disabled by the peer's ownership policy. Pending is sampled
     // independently of the ISR entry counter.
     assert_eq!(read(ISER1) & IRQ40, 0);
@@ -166,6 +172,9 @@ pub(super) fn peer() -> ! {
         while EXCHANGE.command.load(Ordering::Acquire) != 0 {
             rp1_rt::wait_for_event();
         }
+        EXCHANGE
+            .stack_free
+            .store(stack.free_bytes() as u32, Ordering::Release);
         EXCHANGE.state.store(0, Ordering::Release);
         rp1_rt::send_event();
     }

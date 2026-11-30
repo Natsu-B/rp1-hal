@@ -27,6 +27,7 @@ def expected(suite, trials=TRIALS, recovery=RECOVERY):
             matrix["timeout", 0, 0, 1, mode] = (recovery, 1)
             matrix["cancel", 0, 0, 1, mode] = (recovery, 1)
             matrix["cancel-reuse", 0, 0, 1, mode] = (recovery, 1)
+            matrix["cancel-tx", 0, 0, 257, mode] = (recovery, 1)
             matrix["stop", 0, 0, 1, mode] = (recovery, 1)
             matrix["fault", 7, 0, 4, mode] = (recovery, 1)
             matrix["fault-reuse", 7, 0, 1, mode] = (recovery, 1)
@@ -63,9 +64,10 @@ def checksum(row):
 def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
     rows = {1: [], 2: []}
     ends = {}
+    stacks = {}
     ready = 0
     for line in data.splitlines():
-        if not line.startswith(("D_IRQ_ROW ", "D_IRQ_END ", "D_IRQ_READY ")):
+        if not line.startswith(("D_IRQ_ROW ", "D_IRQ_END ", "D_IRQ_READY ", "D_IRQ_STACK ")):
             continue
         columns = line.split()
         if columns[0] == "D_IRQ_ROW" and "=" not in columns[1]:
@@ -78,6 +80,11 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             require(row["suite"] == suite, line)
             require(int(row["hz"]) == 200_000_000 and int(row["quantization_us"]) == 1, line)
             ready += 1
+        elif line.startswith("D_IRQ_STACK "):
+            run = int(row["run"])
+            free = int(row["owner_free"]), int(row["peer_free"])
+            require(run in rows and run not in stacks and min(free) > 0, line)
+            stacks[run] = free
         elif line.startswith("D_IRQ_END "):
             run = int(row["run"])
             require(run in rows and run not in ends, line)
@@ -86,7 +93,7 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             run = int(row["run"])
             require(run not in ends, line)
             rows[run].append(row)
-    require(ready == 1 and set(ends) == {1, 2}, (ready, ends))
+    require(ready == 1 and set(ends) == set(stacks) == {1, 2}, (ready, ends, stacks))
     for run, end in sorted(ends.items()):
         require(end["pass"] == "1" and end["error"] == "none", end)
         elapsed = (int(end["end"]) - int(end["start"])) & MASK
@@ -108,12 +115,16 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             require(0 < n("elapsed") <= min(CASE_LIMIT, elapsed), row)
             require(n("opposite") == n("bad") == 0 and 0 <= n("pending") <= number, row)
             require(n("notify") == total, row)
+            cancel = row["kind"] in ("cancel", "cancel-tx")
+            # WFE can only wait between the drain steps of a full TX FIFO.
             if row["mode"] == "wfe":
-                require(n("wait") == n("wake") == 0, row)
-            elif row["kind"] == "cancel":
+                require(n("wake") == 0 and 0 <= n("wait") <= (number if row["kind"] == "cancel-tx" else 0), row)
+            elif cancel:
                 # A stop proven inside try_cancel needs no wait. Every real wait needs its wake.
+                # Between drain steps, a wake can also race the end of its short wait.
+                late = number - n("wait") if row["kind"] == "cancel-tx" else 0
                 require(0 <= n("wait") <= number, row)
-                require(n("wait") <= n("wake") <= n("wait") + n("ack"), row)
+                require(n("wait") <= n("wake") <= n("wait") + late + n("ack"), row)
             else:
                 # Each fault may deliver its stop proof separately from the fault itself.
                 late_stops = number if row["kind"] == "fault" else 0
@@ -129,6 +140,12 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
                 require(1_000 <= n("tmin") <= n("tmax") <= 1_050, row)
             else:
                 require(n("tmin") == n("tmax") == 0, row)
+            if cancel and not (row["mode"] == "wfe" and row["kind"] == "cancel"):
+                unproven = " await after cancel unproven" if n("wait") == 0 else ""
+                print(
+                    f"D_IRQ_CANCEL core={core} run={run} kind={row['kind']} mode={row['mode']} "
+                    f"n={number} wait={n('wait')} wake={n('wake')} ack={n('ack')}{unproven}"
+                )
             executed += number
             notifications += total
             pending += n("pending")
@@ -136,7 +153,8 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
         require(not matrix and len(rows[run]) == int(end["rows"]), matrix)
         print(
             f"D_IRQ_VERIFY core={core} suite={suite} run={run} trials={executed} "
-            f"notify={notifications} peer_pending={pending} peer_isr=0 max={maximum}"
+            f"notify={notifications} peer_pending={pending} peer_isr=0 max={maximum} "
+            f"stack_free={stacks[run][0]},{stacks[run][1]}"
         )
 
 

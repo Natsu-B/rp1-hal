@@ -31,7 +31,7 @@ link_wake = "legacy"
 board = "rpi-cm5"
 clock = { authority = "rp1", clk_sys_hz = 200000000 }
 log = { sink = "uart0", baudrate = 115200 }
-stack = { proc0 = "5KiB", proc1 = "5KiB" }
+stack = { proc0 = "5KiB", proc1 = "4KiB" }
 
 [package.metadata.rp1.proc0]
 timer = ["ALARM0"]

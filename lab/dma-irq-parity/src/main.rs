@@ -7,6 +7,9 @@
 )]
 
 mod observe;
+#[allow(dead_code)]
+#[path = "../../shm-firmware/src/stack_watermark.rs"]
+mod stack_watermark;
 
 use core::{
     future::Future,
@@ -84,6 +87,8 @@ static mut FAULT_DESTINATION: [u32; 4] = [0; 4];
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
+    // SAFETY: entry on proc0, before anything enables its interrupts.
+    let stack = unsafe { stack_watermark::paint_core::<0>() };
     let mut sys = rp1::platform::init(&mut core, p.platform).ok().unwrap();
     p.proc1.launch(&mut core).ok().unwrap();
     rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM0, &mut p.irq.TIMER_0)
@@ -91,29 +96,31 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         .unwrap();
 
     #[cfg(feature = "proc0")]
-    campaign!(&sys.clocks, Some(&sys.pcie), p);
+    campaign!(&sys.clocks, Some(&sys.pcie), p, stack);
     #[cfg(not(feature = "proc0"))]
-    observe::peer()
+    observe::peer(&stack)
 }
 
 #[entry(proc1)]
 fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
+    // SAFETY: entry on proc1, before anything enables its interrupts.
+    let stack = unsafe { stack_watermark::paint_core::<1>() };
     #[cfg(not(feature = "proc0"))]
     {
         let clocks = rp1_hal::clocks::Clocks::wait_from_proc0(&core, Duration::millis(10))
             .ok()
             .unwrap();
-        campaign!(&clocks, None, p);
+        campaign!(&clocks, None, p, stack);
     }
     #[cfg(feature = "proc0")]
     {
         let _ = (core, p);
-        observe::peer()
+        observe::peer(&stack)
     }
 }
 
 macro_rules! campaign {
-    ($clocks:expr, $pcie:expr, $p:ident) => {{
+    ($clocks:expr, $pcie:expr, $p:ident, $stack:ident) => {{
         let (pio, sms) = split_pio!($p, $clocks);
         let mut dma = $p.dma.init_pio($clocks).ok().unwrap();
         let mut ping = $p.link.open().ok().unwrap().ping;
@@ -281,6 +288,12 @@ macro_rules! campaign {
                 let sm3 = rig.sm(sm3, &tx, &rx, &mut dma.ch0, &mut dma.ch7)?;
                 Ok((sm0, sm1, sm2, sm3))
             })();
+            log!(
+                "D_IRQ_STACK core={OWNER} run={run} owner_free={} peer_free={}\n",
+                $stack.free_bytes(),
+                observe::peer_stack_free()
+            )
+            .unwrap();
             log!(
                 "D_IRQ_END core={} run={run} rows={} start={start} end={} pass={} error={}\n",
                 OWNER,
@@ -1270,6 +1283,11 @@ impl Rig<'_> {
             self.row("pair", 0, 0, 1, mode, counts)?;
         }
         self.recovery(&mut rx0, a, b, program.offset())?;
+        let mut tx0 = tx0.into_dma(sm0);
+        for mode in [Mode::Blocking, Mode::Async] {
+            self.cancel_tx(&mut tx0, a, mode)?;
+        }
+        let (sm0, tx0) = tx0.try_into_inner().map_err(|_| "cancel TX held")?;
         let rx0 = rx0.try_into_inner().map_err(|_| "pair held 0")?;
         let rx1 = rx1.try_into_inner().map_err(|_| "pair held 7")?;
         Ok((sm0.uninit(rx0, tx0).0, sm1.uninit(rx1, tx1).0))
@@ -1395,6 +1413,61 @@ impl Rig<'_> {
         drop(dst);
         self.row("cancel", 0, 0, 1, mode, body)?;
         self.row("cancel-reuse", 0, 0, 1, mode, reuse)
+    }
+
+    /// A full TX FIFO needs many drain steps, so `try_cancel` returns before the stop and the
+    /// wait between two steps can see it. Each wait is short: only the next step drains.
+    #[inline(never)]
+    fn cancel_tx<I>(
+        &mut self,
+        tx: &mut PioTx<'_, '_, 0, I>,
+        channel: &mut Dma<0>,
+        mode: Mode,
+    ) -> Checked<()> {
+        let mut counts = Counts::new();
+        let mut src = dma(self.pool.lease(0, CAPACITY))?;
+        set_len(&mut src, 257)?;
+        for _ in 0..RECOVERY {
+            scope(self.pcie, &mut || {
+                reset_sm(0);
+                let watch = observe::begin(1, 0, 0)?;
+                let mut t = dma(channel.try_start_to_pio(&mut src, tx))?;
+                check(
+                    until(200, || t.tx_fifo_level() == Some(8)),
+                    "cancel TX fill",
+                )?;
+                let limit = deadline();
+                let waited = loop {
+                    match t.try_cancel() {
+                        Ok(()) => break false,
+                        Err(Error::Recovering) => {}
+                        Err(error) => return dma(Err(error)),
+                    }
+                    check(Timer::new().now() < limit.instant(), "cancel TX stop")?;
+                    let end = dma(Deadline::after(Duration::micros(5)).map_err(Error::from))?;
+                    let (result, pending) = if mode == Mode::Async {
+                        let future = t.completed(&self.irq);
+                        async_wait(&mut self.wait, end, 0, future, Stimulus::None)
+                    } else {
+                        (t.wait(&self.irq, &mut self.wait, end), true)
+                    };
+                    match result {
+                        Err(Error::Cancelled) => break pending,
+                        Err(Error::Timeout | Error::Recovering) => {}
+                        _ => return Err("cancel TX outcome"),
+                    }
+                };
+                returned(limit, 0, Some(dreq(0, true)))?;
+                check(
+                    t.try_reclaim().is_ok_and(|r| r == Err(Error::Cancelled)),
+                    "cancel TX proof",
+                )?;
+                counts.record(watch.collect()?, 1, mode, Kind::Cancel, waited);
+                check(retired(0), "cancel TX late status")
+            })?;
+        }
+        drop(src);
+        self.row("cancel-tx", 0, 0, 257, mode, counts)
     }
 
     /// The peer disables the waiting channel, so the stop proof must arrive by IRQ40.

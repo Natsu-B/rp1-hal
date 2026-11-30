@@ -168,7 +168,9 @@ load on each boot.
 for stale status. Its cancel, fault and two-channel rows used the waker only.
 The fixture now has those rows for WFE as well, samples each channel before reclaim,
 and adds a row in which the peer disables a waiting channel. It is built as a
-transfer image and a recovery image. Neither has a hardware run yet.
+transfer image and a recovery image. Each run reports the unused stack of both cores
+and how often an await after a cancel really waited. Zero is reported as unproven.
+None of this has a hardware run yet.
 
 **STATIC.** On either verified core, declaring DMA and `wait_timer` emits
 `dma_irq` and the IRQ-backed channel types by default. Use
