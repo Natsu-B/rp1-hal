@@ -78,13 +78,15 @@ SM, `build()` reads back EXECCTRL, except the read-only bit 31, and
 SHIFTCTRL. A mismatch releases the SM and its pins and returns
 `BuildError::Readback`.
 
-**STATIC.** With the `unstable-deadman` feature, `DeadMan` runs the
-12-instruction dead-man program on one SM. The pin stays low until the
-first `rearm`. The SM then holds it high while `feed` pushes the token
-and latches it low when the feed stops for the timeout. The longest
-time from the last push to the low level is `dead_man_bound` SM cycles.
-This bound excludes the APB write and pad synchronisation. The feature
-is for the lab probe. `DeadMan` cannot stop, restart or release its SM.
+**STATIC.** The `unstable-deadman` feature exposes `DeadMan`, which runs
+the 12-instruction dead-man program on one SM. The feature is unstable,
+exists for its lab probe, and is not covered by the 1.0 API freeze. The
+planned safe output will use the dead-man without this feature. The pin
+stays low until the first `rearm`. The SM then holds it high while `feed`
+pushes the token and latches it low when the feed stops for the timeout.
+The longest time from the last push to the low level is `dead_man_bound`
+SM cycles. This bound excludes the APB write and pad synchronisation.
+`DeadMan` cannot stop, restart or release its SM.
 
 ## DMA FIFOs
 

@@ -37,6 +37,18 @@ STATIC
   `udevadm trigger --action=add --subsystem-match=uio` did. NOT CHECKED: `rp1:timer` at
   0440 (no such node in the tested image).
 
+- **STATIC. Breaking.** A PIO program that reads STATUS (`mov x, status`)
+  needs `PIOBuilder::mov_status(MovStatus::TxLessThan(n))` or `RxLessThan(n)`.
+  Before, STATUS compared against level 0 and never read all ones. `BuildError`
+  gains `MovStatus` and `Readback`. `build()` returns `MovStatus` when the setting
+  is missing, `n` is 0, or `n` exceeds the selected FIFO's capacity. The capacity
+  check goes beyond the design's `n == 0` rule because a larger `n` always reads
+  all ones. `build()` reads EXECCTRL and SHIFTCTRL back and returns `Readback`
+  on a mismatch, with the SM and pins released. A match on `BuildError` needs
+  both new variants. [MOV STATUS](pio.md#mov-status)
+- **STATIC.** The `unstable-deadman` feature exposes the PIO dead-man for its
+  lab probe. It is unstable and not covered by the 1.0 freeze.
+
 - Owned bank-0 GPIO pins expose `pad_config` and `set_pad_config` for pull, drive strength,
   slew rate and Schmitt trigger settings. Use `into_input_with_pad` or `into_output_with_pad`
   to supply a configuration at mode transition. PWM outputs expose the routed pin via
