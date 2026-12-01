@@ -47,6 +47,11 @@ pub struct Budget {
     /// Recorded count of direct calls from resident code to code that is not resident
     /// (`resident_calls`). Printed next to the measured count; a higher count is a warning.
     pub resident_calls: Option<u64>,
+    /// Recorded count of functions that are not resident and that resident code reaches
+    /// through any number of direct calls (`resident_reach`). Printed and warned about like
+    /// `resident_calls`: the count differs between images (7 to 20 over the CI images), so one
+    /// gate for every image does not exist.
+    pub resident_reach: Option<u64>,
 }
 
 impl Budget {
@@ -73,7 +78,7 @@ impl Budget {
             Ok(value)
         };
         if let Some(key) = table.keys().find(|k| {
-            !["owns", "resident_calls"].contains(&k.as_str())
+            !["owns", "resident_calls", "resident_reach"].contains(&k.as_str())
                 && !ROOM.iter().any(|room| room.key == *k)
         }) {
             return Err(format!("{name}: unknown size budget {key}").into());
@@ -91,19 +96,21 @@ impl Budget {
         for (value, room) in limits.iter_mut().zip(&ROOM) {
             *value = limit(room)?;
         }
-        let resident_calls = match table.get("resident_calls") {
-            None => None,
-            Some(value) => {
-                let value = value.as_integer();
-                let value =
-                    value.ok_or_else(|| format!("{name}: resident_calls must be an integer"))?;
-                Some(u64::try_from(value)?)
+        let count = |key: &str| -> Result<Option<u64>> {
+            match table.get(key) {
+                None => Ok(None),
+                Some(value) => {
+                    let value = value.as_integer();
+                    let value = value.ok_or_else(|| format!("{name}: {key} must be an integer"))?;
+                    Ok(Some(u64::try_from(value)?))
+                }
             }
         };
         Ok(Self {
             limits,
             blocks: owns.iter().map(block).collect::<Result<_>>()?,
-            resident_calls,
+            resident_calls: count("resident_calls")?,
+            resident_reach: count("resident_reach")?,
         })
     }
 
@@ -137,6 +144,15 @@ impl Budget {
                 if calls > baseline {
                     line += &format!(
                         "\nwarning: {calls} direct calls from resident code to code that is not resident, above the recorded {baseline}"
+                    );
+                }
+            }
+            if let (Some(baseline), Some(resident)) = (self.resident_reach, &report.resident) {
+                let reach = resident.reached.len() as u64;
+                line += &format!(" resident_reach {reach} (baseline {baseline})");
+                if reach > baseline {
+                    line += &format!(
+                        "\nwarning: resident code reaches {reach} functions that are not resident, above the recorded {baseline}"
                     );
                 }
             }
@@ -273,6 +289,22 @@ mod tests {
         };
         let line = budget.check(&with_calls(2)).unwrap();
         assert!(line.ends_with(" resident_calls 2 (baseline 2)"), "{line}");
+        let reach = parse(&format!("{LIMITS}{OWNS}\nresident_reach=1")).unwrap();
+        let mut report = with_calls(1);
+        report.resident.as_mut().unwrap().reached = ["f0".to_string()].into();
+        let line = reach.check(&report).unwrap();
+        assert!(line.ends_with(" resident_reach 1 (baseline 1)"), "{line}");
+        report
+            .resident
+            .as_mut()
+            .unwrap()
+            .reached
+            .insert("f1".to_string());
+        let line = reach.check(&report).unwrap();
+        assert!(
+            line.contains("\nwarning: resident code reaches 2 functions"),
+            "{line}"
+        );
         let line = budget.check(&with_calls(3)).unwrap();
         assert!(line.contains("\nwarning: 3 direct calls"), "{line}");
         assert!(parse(&format!("{LIMITS}{OWNS}\nresident_calls='2'")).is_err());
@@ -291,6 +323,7 @@ mod tests {
                 limits: [1256, 356, 3072, 512],
                 blocks: [0].into(),
                 resident_calls: None,
+                resident_reach: None,
             }
         );
         let whole = format!("{LIMITS}{OWNS}");
