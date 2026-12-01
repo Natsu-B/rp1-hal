@@ -108,6 +108,16 @@ class Verify(unittest.TestCase):
         text = log().replace(f"width_max={3 * N + 40 + 2}", f"width_max={3 * N + 40 + 5}")
         self.assertEqual(run(text)[0]["DWELL"], "FAIL")
 
+    def test_a_malformed_line_fails_its_row(self):
+        results, _, _ = run(log(FORCE="pass=1"))
+        self.assertEqual(results["FORCE"], "FAIL")
+
+    def test_an_observer_window_of_5_s_fails(self):
+        late = dump(0)
+        late["window_s"] = 5.2
+        results, _, _ = verify.judge(log(), dump(200), late, dump(2))
+        self.assertEqual(results["REARM"][0], "FAIL")
+
 
 if __name__ == "__main__":
     unittest.main()
