@@ -245,7 +245,7 @@ NVIC だけを見ている。proc1 で受けたのは TIMER_1・IO_BANK0・SPI0 
 | TIMER_3（29） | rp1-hal では `TIMER.INTF` bit 3 で Linux の MSI-X vector 29 が起きるのを確認（`host_irq`、design.md §6.2）。NVIC 29 に届いたのは試作ファームでだけ | MSI-X は HW（2026-11）、NVIC は HW（試作ファーム）。rp1-hal では NVIC を再確認していない |
 | Linux に残したブロック（上の表を立てた rp1-hal ファーム） | Linux 側で割り込みが届くのを見たのは I2C2 / I2C6 / SPI1 / ETH / USB。I2C0/3/4/5、SPI2..8、I2S は値が標準ファームと同じことまで | HW（2026-11、cold boot と再起動で各 1 回） |
 | PIO_0 / PIO_1（50 / 51） | 個別 force で両コアの pending を観測し、proc1 の ISR に配送。各線・各 SM の RX not-empty / TX not-full とタイムアウト後の再転送を確認 | HW（2026-11-28、cold boot 2 回、idle と Linux・SCMI・ネットワーク負荷、`lab/pio-irq-parity`）。公開は proc1 |
-| DMA（40） | proc0 / proc1 の個別イメージで CHEN 前に信号を有効化し、257 語の SRAM コピーと PIO TX の配送を確認。W1C で線が解除された | HW（2026-11-29、各コア cold boot 2 回、idle と Linux・SCMI・ネットワーク負荷で D-IRQ 合格） |
+| DMA（40） | proc0 / proc1 の個別イメージで CHEN 前に信号を有効化し、257 語の SRAM コピーと PIO TX の配送を確認。W1C で線が解除された | HW（2026-11-29、各コア cold boot 2 回、idle と Linux・SCMI・ネットワーク負荷で D-IRQ 合格。2026-12-01 に現 API で再度合格） |
 | CLOCKS（59）、VBUS（60） | 未確認 | 公開しない |
 
 SPI2 / SPI5 は最初と最後の SPI レジスタアクセスを挟む区間で全 54 パッドを比較した。
