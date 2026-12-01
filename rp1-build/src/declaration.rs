@@ -359,6 +359,14 @@ pub struct Core {
     /// One dedicated deadline alarm, with its generated interrupt handler.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_timer: Option<String>,
+    /// `periodic`: where this core's control period runs (design §4.6). `"wait_timer"` puts it
+    /// on the core's wait alarm; `"ALARMn"` dedicates alarm n to an interrupt-driven period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub periodic: Option<Periodic>,
+    /// `systick = true`: the application handles this core's SysTick exception
+    /// (`#[interrupt(procN)] fn SysTick()`) and receives `systick`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub systick: bool,
     /// `host_irq = true`: this core owns the RP1 -> Linux interrupt (`rp1_link::notify`)
     /// and the overlay adds the `rp1:irq` UIO node.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -379,6 +387,25 @@ pub struct Core {
     pub heartbeat: Option<Heartbeat>,
     #[serde(flatten)]
     pub instances: BTreeMap<String, Instance>,
+}
+
+/// The alarm of a core's control period.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(into = "String")]
+pub enum Periodic {
+    /// The period's deadline rides on the core's `wait_timer` alarm.
+    WaitTimer,
+    /// A dedicated alarm whose interrupt the application handles (`#[interrupt] fn TIMER_n`).
+    Alarm(String),
+}
+
+impl From<Periodic> for String {
+    fn from(periodic: Periodic) -> Self {
+        match periodic {
+            Periodic::WaitTimer => "wait_timer".into(),
+            Periodic::Alarm(alarm) => alarm,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -404,6 +431,17 @@ impl Core {
         }
         if let Some(v) = values.remove("wait_timer") {
             core.wait_timer = Some(field(v, format!("{owner}.wait_timer"))?);
+        }
+        if let Some(v) = values.remove("periodic") {
+            let periodic: String = field(v, format!("{owner}.periodic"))?;
+            core.periodic = Some(if periodic == "wait_timer" {
+                Periodic::WaitTimer
+            } else {
+                Periodic::Alarm(periodic)
+            });
+        }
+        if let Some(v) = values.remove("systick") {
+            core.systick = field(v, format!("{owner}.systick"))?;
         }
         if let Some(v) = values.remove("host_irq") {
             core.host_irq = field(v, format!("{owner}.host_irq"))?;
@@ -445,10 +483,20 @@ impl Core {
         pins
     }
 
-    /// Timer alarms in declaration order, then instances in name order.
+    /// The dedicated alarm of `periodic = "ALARMn"`.
+    pub fn periodic_alarm(&self) -> Option<&String> {
+        match &self.periodic {
+            Some(Periodic::Alarm(alarm)) => Some(alarm),
+            _ => None,
+        }
+    }
+
+    /// Timer alarms (`timer` in declaration order, `periodic`, `wait_timer`), then instances in
+    /// name order.
     pub fn peripherals(&self) -> Vec<String> {
         self.timer
             .iter()
+            .chain(self.periodic_alarm())
             .chain(&self.wait_timer)
             .map(|s| format!("TIMER.{s}"))
             .chain(self.instances.keys().map(|s| s.to_ascii_uppercase()))
@@ -512,7 +560,28 @@ impl Declaration {
                     .into());
                 }
             }
-            for alarm in core.timer.iter().chain(&core.wait_timer) {
+            match &core.periodic {
+                Some(Periodic::WaitTimer) if core.wait_timer.is_none() => {
+                    return Err(format!(
+                        "E5: {owner}.periodic = \"wait_timer\" needs {owner}.wait_timer"
+                    )
+                    .into());
+                }
+                Some(Periodic::Alarm(alarm)) if core.wait_timer.as_ref() == Some(alarm) => {
+                    return Err(format!(
+                        "E3: {owner}.periodic and {owner}.wait_timer both name TIMER.{alarm}; \
+                         a period on the wait alarm is periodic = \"wait_timer\""
+                    )
+                    .into());
+                }
+                _ => {}
+            }
+            for alarm in core
+                .timer
+                .iter()
+                .chain(&core.wait_timer)
+                .chain(core.periodic_alarm())
+            {
                 peripheral_type(&format!("TIMER.{alarm}"))?;
                 if let Some(previous) = blocks.insert(format!("timer.{alarm}"), owner.into()) {
                     return Err(format!(

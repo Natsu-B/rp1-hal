@@ -84,7 +84,8 @@ pub fn entry(args: TokenStream, input: TokenStream) -> TokenStream {
 }
 
 /// Bind a named RP1 IRQ to one core. Use `proc0` or `proc1`, optionally followed by
-/// `sram`; handlers otherwise start in ISRAM. System IRQ names are reserved.
+/// `sram`; handlers otherwise start in ISRAM. System IRQ names are reserved. `SysTick` binds
+/// the core's SysTick exception when the core declares `systick = true`.
 #[proc_macro_attribute]
 pub fn interrupt(args: TokenStream, input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(args with syn::punctuated::Punctuated::<syn::Ident, syn::Token![,]>::parse_terminated);
@@ -130,6 +131,9 @@ pub fn interrupt(args: TokenStream, input: TokenStream) -> TokenStream {
         return error("this interrupt is reserved for rp1-platform");
     }
     let bank0 = unraw == "IO_BANK0";
+    // SysTick is the core's exception 15, not an RP1 IRQ: the declaration's `systick = true`
+    // admits it, and its vector names the same symbol.
+    let systick = unraw == "SysTick";
     let symbol = if bank0 {
         format!("__rp1_p{core}_IO_BANK0_user")
     } else {
@@ -153,9 +157,14 @@ pub fn interrupt(args: TokenStream, input: TokenStream) -> TokenStream {
         .iter()
         .filter(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
         .collect();
+    let line = (!systick).then(|| {
+        quote! {
+            #(#cfg)*
+            const _: ::rp1_rt::pac::Interrupt = ::rp1_rt::pac::Interrupt::#name;
+        }
+    });
     quote! {
-        #(#cfg)*
-        const _: ::rp1_rt::pac::Interrupt = ::rp1_rt::pac::Interrupt::#name;
+        #line
         #(#cfg)*
         const _: () = {
             fn check<T: crate::rp1::#ownership::#declared>() {}

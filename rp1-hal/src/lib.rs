@@ -106,6 +106,7 @@ pub mod platform;
 pub mod pwm;
 pub mod scmi;
 pub mod spi;
+pub mod systick;
 pub mod timer;
 pub mod uart;
 

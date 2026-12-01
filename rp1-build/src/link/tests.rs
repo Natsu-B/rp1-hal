@@ -531,6 +531,7 @@ fn generated_ownership_is_checked_by_rust() {
     d.proc0.gpio_irq = vec![22];
     d.proc1.gpio = vec![13];
     d.proc1.timer = vec!["ALARM0".into()];
+    d.proc1.systick = true;
     d.proc1.instances.insert(
         "pio".into(),
         crate::metadata::Instance::Pio(crate::metadata::PioSelection {
@@ -602,6 +603,9 @@ fn pio(p: rp1::Proc1Resources) -> (rp1::PioParts, rp1_hal::pio::PioPin<12>) {{ (
 #[rp1_rt::interrupt(proc0)]
 fn IO_BANK0() {{}}
 fn alarm(irq: rp1::proc1_irq::TIMER_0) -> rp1_rt::interrupt::Binding<rp1_rt::interrupt::AlarmIrq<0>, 26, 1> {{ irq }}
+fn systick(p: rp1::Proc1Resources) -> rp1_hal::systick::SysTick<1> {{ p.systick }}
+#[rp1_rt::interrupt(proc1)]
+fn SysTick() {{}}
 {}",
             include_str!("../../tests/ui-link/ownership_core_local.inc"),
         ),
@@ -700,6 +704,17 @@ fn SPI5() {}
 mod duplicate {
     #[rp1_rt::interrupt(proc1)]
     fn TIMER_0() {}
+}
+#[rp1_rt::interrupt(proc1)]
+fn SysTick() {}
+mod systick {
+    #[rp1_rt::interrupt(proc0)]
+    fn SysTick() {}
+    #[rp1_rt::interrupt(proc1)]
+    fn SysTick() {}
+}
+fn systick_on_proc0(p: rp1::Proc0Resources) {
+    let _ = p.systick;
 }
 fn main() {}
 "#,

@@ -9,6 +9,17 @@ error[E0119]: conflicting implementations of trait `__irq_proc1::Handler` for ty
    |
    = note: this error originates in the attribute macro `rp1_rt::interrupt` (in Nightly builds, run with -Z macro-backtrace for more info)
 
+error[E0119]: conflicting implementations of trait `__irq_proc1::Handler` for type `__irq_proc1::SysTick`
+  --> $CASE:22:5
+   |
+17 | #[rp1_rt::interrupt(proc1)]
+   | --------------------------- first implementation here
+...
+22 |     #[rp1_rt::interrupt(proc1)]
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ conflicting implementation for `__irq_proc1::SysTick`
+   |
+   = note: this error originates in the attribute macro `rp1_rt::interrupt` (in Nightly builds, run with -Z macro-backtrace for more info)
+
 error[E0277]: __irq_proc0::TIMER_0 is not declared for proc0. Add a supported source to [package.metadata.rp1.proc0]
    --> $CASE:5:1
     |
@@ -21,9 +32,9 @@ help: the trait `__irq_proc0::sealed::Admitted` is not implemented for `__irq_pr
 144 | pub enum TIMER_0 {}
     | ^^^^^^^^^^^^^^^^
 help: the trait `__irq_proc0::sealed::Admitted` is implemented for `__irq_proc0::IO_BANK0`
-   --> $GENERATED:179:1
+   --> $GENERATED:180:1
     |
-179 | impl sealed::Admitted for IO_BANK0 {}
+180 | impl sealed::Admitted for IO_BANK0 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 note: required for `__irq_proc0::TIMER_0` to implement `__irq_proc0::Declared`
    --> $GENERATED:114:27
@@ -46,23 +57,25 @@ error[E0277]: IO_BANK0 has no application sources. Declare gpio_irq or set custo
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
     |
 help: the trait `__irq_proc1::sealed::Admitted` is not implemented for `__irq_proc1::IO_BANK0`
-   --> $GENERATED:356:1
+   --> $GENERATED:357:1
     |
-356 | pub enum IO_BANK0 {}
+357 | pub enum IO_BANK0 {}
     | ^^^^^^^^^^^^^^^^^
 help: the following other types implement trait `__irq_proc1::sealed::Admitted`
-   --> $GENERATED:417:1
+   --> $GENERATED:419:1
     |
-417 | impl sealed::Admitted for TIMER_0 {}
+419 | impl sealed::Admitted for SysTick {}
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::SysTick`
+420 | impl sealed::Admitted for TIMER_0 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::TIMER_0`
-418 | impl sealed::Admitted for PIO_0 {}
+421 | impl sealed::Admitted for PIO_0 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::PIO_0`
-419 | impl sealed::Admitted for PIO_1 {}
+422 | impl sealed::Admitted for PIO_1 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::PIO_1`
 note: required for `__irq_proc1::IO_BANK0` to implement `__irq_proc1::Bank0Declared`
-   --> $GENERATED:355:27
+   --> $GENERATED:356:27
     |
-355 | impl<T: sealed::Admitted> Bank0Declared for T {}
+356 | impl<T: sealed::Admitted> Bank0Declared for T {}
     |         ----------------  ^^^^^^^^^^^^^     ^
     |         |
     |         unsatisfied trait bound introduced here
@@ -80,23 +93,25 @@ error[E0277]: __irq_proc1::SPI5 is not declared for proc1. Add a supported sourc
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
     |
 help: the trait `__irq_proc1::sealed::Admitted` is not implemented for `__irq_proc1::SPI5`
-   --> $GENERATED:380:1
+   --> $GENERATED:381:1
     |
-380 | pub enum SPI5 {}
+381 | pub enum SPI5 {}
     | ^^^^^^^^^^^^^
 help: the following other types implement trait `__irq_proc1::sealed::Admitted`
-   --> $GENERATED:417:1
+   --> $GENERATED:419:1
     |
-417 | impl sealed::Admitted for TIMER_0 {}
+419 | impl sealed::Admitted for SysTick {}
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::SysTick`
+420 | impl sealed::Admitted for TIMER_0 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::TIMER_0`
-418 | impl sealed::Admitted for PIO_0 {}
+421 | impl sealed::Admitted for PIO_0 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::PIO_0`
-419 | impl sealed::Admitted for PIO_1 {}
+422 | impl sealed::Admitted for PIO_1 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::PIO_1`
 note: required for `__irq_proc1::SPI5` to implement `__irq_proc1::Declared`
-   --> $GENERATED:352:27
+   --> $GENERATED:353:27
     |
-352 | impl<T: sealed::Admitted> Declared for T {}
+353 | impl<T: sealed::Admitted> Declared for T {}
     |         ----------------  ^^^^^^^^     ^
     |         |
     |         unsatisfied trait bound introduced here
@@ -106,3 +121,41 @@ note: required by a bound in `_::check`
  11 | #[rp1_rt::interrupt(proc1)]
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `check`
     = note: this error originates in the attribute macro `rp1_rt::interrupt` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: __irq_proc0::SysTick is not declared for proc0. Add a supported source to [package.metadata.rp1.proc0]
+   --> $CASE:20:5
+    |
+ 20 |     #[rp1_rt::interrupt(proc0)]
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+    |
+help: the trait `__irq_proc0::sealed::Admitted` is not implemented for `__irq_proc0::SysTick`
+   --> $GENERATED:179:1
+    |
+179 | pub enum SysTick {}
+    | ^^^^^^^^^^^^^^^^
+help: the trait `__irq_proc0::sealed::Admitted` is implemented for `__irq_proc0::IO_BANK0`
+   --> $GENERATED:180:1
+    |
+180 | impl sealed::Admitted for IO_BANK0 {}
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required for `__irq_proc0::SysTick` to implement `__irq_proc0::Declared`
+   --> $GENERATED:114:27
+    |
+114 | impl<T: sealed::Admitted> Declared for T {}
+    |         ----------------  ^^^^^^^^     ^
+    |         |
+    |         unsatisfied trait bound introduced here
+note: required by a bound in `systick::_::check`
+   --> $CASE:20:5
+    |
+ 20 |     #[rp1_rt::interrupt(proc0)]
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `check`
+    = note: this error originates in the attribute macro `rp1_rt::interrupt` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0609]: no field `systick` on type `Proc0Resources`
+  --> $CASE:26:15
+   |
+26 |     let _ = p.systick;
+   |               ^^^^^^^ unknown field
+   |
+   = note: available fields are: `pins`, `irq`, `host_irq`, `link`, `proc1`, `platform`

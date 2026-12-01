@@ -56,6 +56,8 @@ uart2 = { tx = 4, rx = 5 }                # cts/rts は未対応（E4）
 gpio = [8, 22]                            # 8 = SPI0 のチップセレクト（GPIO で駆動）
 gpio_irq = [22]                          # IO_BANK0 のアプリ handler が処理
 timer = ["ALARM2"]
+periodic = "ALARM0"                       # 任意: 割り込みで回す周期の専用アラーム（"wait_timer" なら待ちのアラームに載せる）。§1.3.2
+systick = true                            # 任意: このコアの SysTick をアプリが使う（#[interrupt(proc1)] fn SysTick() が必要）
 adc = {}                                  # ピンの無いブロック
 dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } } # pool は任意（docs/dma.md）
 spi0 = { sck = 11, mosi = 10, miso = 9 }  # ハードの csN は未対応（エラー）
@@ -156,6 +158,8 @@ schema 3 では `notify` は既定で両方向 `irq`。`notify = { dn = "irq", u
 |---|---|---|---|
 | インスタンス | `uart0`..`uart4`、`i2c0`..`i2c3`、`spi0`/`spi1`/`spi2`/`spi3`/`spi5`、`adc` | インスタンス全体。信号ごとのピン | IRQ 線、リセットビット、クロック、ラッパー `+0x108`、割り当てたピン |
 | ブロックの一部 | `timer = ["ALARM0".."ALARM3"]` | アラーム単位。タイマーの計数値は全員が読める | 該当 IRQ（26..29） |
+| 周期のアラーム | `periodic = "ALARMn"`（コアごとに 1 本）/ `periodic = "wait_timer"` | アラーム単位（`timer` と同じ所有） | `"ALARMn"`: リソース `periodic: rp1_hal::timer::Alarm<n>` と IRQ（26..29）。`"wait_timer"`: 何も足さない |
+| SysTick | `systick = true` | コアごと（各コアに 1 個、所有の衝突は無い） | リソース `systick: rp1_hal::systick::SysTick<CORE>`、そのコアの `fn SysTick()` |
 | ピン | `gpio = [..]`、`gpio_irq = [..]` | ピン単位（funcsel、pad、SYS_RIO、イベント選択） | — |
 | RP1 → Linux 割り込み | `host_irq = true`（1 コアだけ） | MSI-X vector 29 の `MSIX_CFG.TEST`（`TIMER.ALARM3` も所有） | リソース `host_irq: rp1_link::notify::HostIrq`、そのコアの `notify = "irq"` rp1-to-linux 端点、overlay の `rp1:irq` UIO |
 | Linux → RP1 ドアベル | `doorbell = N`（コアごとに 1 本、N は 0..=27） | そのコアの `PROCn_INTF` の bit N とピン N（パッドは使わない） | リソース `doorbell: rp1::DoorbellK`（`rp1_link::notify::Doorbell<N, K>`）、そのコアの `IO_BANK0` 線、`notify = "irq"` linux-to-rp1 端点、note LINK のピン。`Pin` / `PinIrq` は作らない |
@@ -176,6 +180,8 @@ STATIC（2026-11-27）: `ProcNResources.irq` は、宣言でそのコアに割�
 | 宣言 | `ProcNIrq` のフィールド |
 |---|---|
 | `timer = ["ALARMn"]` | `TIMER_n: Binding<AlarmIrq<n>, {26+n}, CORE>` |
+| `periodic = "ALARMn"` | `TIMER_n: Binding<AlarmIrq<n>, {26+n}, CORE>`（アラームはリソース `periodic`） |
+| `systick = true` | なし（例外 15 は NVIC の線ではない）。`#[interrupt(procN)] fn SysTick()` を許す |
 | `gpio_irq = [..]`（空でない） | `IO_BANK0: Binding<Bank0Irq, 0, CORE>` と、各ピンの `gpioN: rp1_hal::gpio::PinIrq<N, CORE>` |
 | UART / SPI / I2C と同じコアの `wait_timer` | インスタンスの Parts が線を所有し、ハンドラを生成 |
 | raw `uart0`..`uart4` | IRQ25（UART0）、IRQ42〜45（UART1〜4） |
@@ -199,6 +205,37 @@ STATIC: `PinIrq` はそのコアから見たピンの割り込みを操作する
 `is_pending()`、`clear()`（ラッチしたエッジを消す）、`force()` / `unforce()` / `is_forced()` を持つ。
 コンストラクターは unsafe で、生成コードだけが呼ぶ。ピンの設定（`into_input` など）は GPIOn_CTRL を書き直してイベントのマスクを消すので、
 `enable` より前に済ませる。
+
+### 1.3.2 アラームと SysTick の割当
+
+STATIC（2026-12-02）。TIMER のアラームは 4 本で、`host_irq` があると ALARM3 は使えない。コアの役割を自由にするため、
+1 コアが要るアラームは 1 本を基本にする。
+
+| 用途 | 置き場所 |
+|---|---|
+| 待ちの期限と周期 | そのコアの `wait_timer`（`periodic = "wait_timer"`。周期の API は後の PR） |
+| 割り込みで回す制御の周期 | `periodic = "ALARMn"`（任意、コアごとに 1 本） |
+| 監視・backstop・起動中の照合など、アラームを使わない周期 | そのコアの SysTick |
+| RP1 → Linux 割り込み | ALARM3（`host_irq`） |
+
+SysTick はコアごとにあり、例外 15。rp1-rt はリセット時に両コアの優先度を 2（SHPR3）にする。`systick = true` を宣言した
+コアだけ、ベクタが `#[interrupt(procN)] fn SysTick()` を指す。宣言したのにハンドラが無いとリンクで失敗する。宣言しない
+コアのベクタは既定の例外ハンドラのまま。`SysTick::start(&clocks, period)` は clk_sys の整数サイクル（2〜2^24。200 MHz で
+最長 83.886 ms）の周期を受け付け、それ以外は `Error::Period`。
+
+ビルドエラーになる割当（`rp1-build` の試験表）:
+
+| 宣言 | エラー |
+|---|---|
+| 同じアラームを `timer` / `wait_timer` / `periodic` の 2 か所以上（同じコアでも、両コアでも） | E3 |
+| `periodic` と `wait_timer` が同じアラーム | E3（待ちのアラームに載せるなら `periodic = "wait_timer"`） |
+| `periodic = "wait_timer"` で `wait_timer` が無い | E5 |
+| どちらかのコアが `host_irq` で、`periodic = "ALARM3"` | E3 |
+| `periodic` が `ALARM0`..`ALARM3` でも `"wait_timer"` でもない | unknown or unsupported peripheral / E0 |
+| `systick` が bool でない | E0 |
+
+コンパイルエラー（trybuild）: `systick` を宣言しないコアの `fn SysTick()`、同じコアの 2 個目の `fn SysTick()`、
+宣言しないコアでの `p.systick`。
 
 `log` 用 UART0 の線は渡さない。`host_irq = true` でも `TIMER_3` は渡さず、ALARM3 は両コアの `timer` 宣言から予約する。
 IRQ53（PCIE_OUT）と IRQ57（PROC_MISC）は proc0 のシステムサービス用で、利用者の resources には入らない。

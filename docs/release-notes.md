@@ -7,6 +7,14 @@ STATIC
   Depend on `embedded-io = "0.7"` for the UART stream traits. For the nonblocking UART
   traits use `eh-nb` (embedded-hal-nb 1). For a nonblocking ADC conversion, call
   `adc.try_start(channel)` once and then `adc.try_sample()` until it returns `Some`.
+- **STATIC.** Alarm and SysTick assignment. A core may declare `periodic = "ALARMn"`, a
+  dedicated alarm for an interrupt-driven control period (resource `periodic` and its `TIMER_n`
+  binding), or `periodic = "wait_timer"`, which keeps the period on the core's wait alarm.
+  `systick = true` gives the core `p.systick` (`rp1_hal::systick::SysTick<CORE>`, `start` with a
+  whole number of clk_sys cycles up to 2^24, `stop`) and admits `#[interrupt(procN)] fn
+  SysTick()`; the link fails without that handler. rp1-rt sets SysTick to priority 2 (SHPR3) on
+  both cores, and each core's SysTick vector names its own handler. The conflicting assignments
+  are build errors ([declaration](declaration-and-note.md#132-アラームと-systick-の割当)).
 - **Breaking. STATIC.** The platform starts in two calls, each returning
   `Result<_, platform::InitError>`. `rp1::platform::prepare(&mut core, p.platform)` runs the
   clocks, the Linux blocks, the log, the warm-start check and the endpoint quiesce and returns

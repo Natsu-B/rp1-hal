@@ -328,6 +328,11 @@ fn custom_irq_assertions(d: &metadata::Declaration) -> Result<String> {
             "PROVIDE(__rp1_p{core}_IO_BANK0_user = __rp1_default_irq);\n\
              PROVIDE(__rp1_p{core}_IO_BANK0 = __rp1_p{core}_IO_BANK0_user);\n"
         ));
+        if c.systick {
+            checks.push_str(&format!(
+                "ASSERT(__rp1_p{core}_SysTick != __rp1_default, \"proc{core}.systick needs #[interrupt(proc{core})] fn SysTick()\");\n"
+            ));
+        }
         if c.custom_doorbell_handler || !c.gpio_irq.is_empty() {
             checks.push_str(&format!(
                 "ASSERT(__rp1_p{core}_IO_BANK0_user != __rp1_default_irq, \"proc{core} needs a custom IO_BANK0 handler\");\n"
@@ -588,7 +593,10 @@ fn resources(
                 board::IrqOwner::GpioBank0 => {
                     !c.gpio_irq.is_empty() || c.doorbell.is_some() || startup_pin.is_some()
                 }
-                board::IrqOwner::Alarm(alarm) => c.timer.contains(&format!("ALARM{alarm}")),
+                board::IrqOwner::Alarm(alarm) => {
+                    let alarm = format!("ALARM{alarm}");
+                    c.timer.contains(&alarm) || c.periodic_alarm() == Some(&alarm)
+                }
                 // By block, not name: the ADC's line is ADC_FIFO.
                 board::IrqOwner::Instance(_) => c.instances.keys().any(|key| {
                     metadata::peripheral_id(&key.to_ascii_uppercase()).ok()
@@ -618,6 +626,11 @@ fn resources(
         )?;
         for name in rp1_pac::INTERRUPT_NAMES {
             writeln!(s, "pub enum {name} {{}}")?;
+        }
+        // The core's SysTick exception, admitted by `systick = true`.
+        s.push_str("pub enum SysTick {}\n");
+        if c.systick {
+            s.push_str("impl sealed::Admitted for SysTick {}\n");
         }
         for line in &lines {
             if !doorbell || line.irq != 0 || user_bank0 {
@@ -670,6 +683,13 @@ fn resources(
         }
         if wait_alarm.is_some() {
             s.push_str("pub wait_timer: ::rp1_hal::timer::WaitTimer,\n");
+        }
+        if let Some(alarm) = c.periodic_alarm() {
+            let ty = metadata::peripheral_type(&format!("TIMER.{alarm}"))?;
+            writeln!(s, "pub periodic: {ty},")?;
+        }
+        if c.systick {
+            writeln!(s, "pub systick: ::rp1_hal::systick::SysTick<{index}>,")?;
         }
         if dma_irq {
             writeln!(s, "pub dma_irq: ::rp1_hal::dma::Irq<{index}>,")?;
@@ -732,6 +752,13 @@ fn resources(
         for alarm in &c.timer {
             let ty = metadata::peripheral_type(&format!("TIMER.{alarm}"))?;
             s.push_str(&format!("TIMER_{alarm}: unsafe {{ <{ty}>::new() }},\n"));
+        }
+        if let Some(alarm) = c.periodic_alarm() {
+            let ty = metadata::peripheral_type(&format!("TIMER.{alarm}"))?;
+            writeln!(s, "periodic: unsafe {{ <{ty}>::new() }},")?;
+        }
+        if c.systick {
+            s.push_str("systick: unsafe { ::rp1_hal::systick::SysTick::__new() },\n");
         }
         if let Some(alarm) = wait_alarm {
             writeln!(
@@ -1213,6 +1240,112 @@ mod tests {
         ] {
             let d: metadata::Declaration = toml::from_str(declaration).unwrap();
             assert!(d.validate().is_err(), "{declaration}");
+        }
+    }
+
+    /// The alarm and SysTick assignment of design §4.6: every row is a build error.
+    #[test]
+    fn alarm_and_systick_assignment_errors() {
+        for (declaration, error) in [
+            // One owner per alarm, across cores and roles.
+            (
+                "[proc0]\ntimer=['ALARM1']\nperiodic='ALARM1'",
+                "E3: TIMER.ALARM1 is declared by both proc0 and proc0",
+            ),
+            (
+                "[proc0]\nperiodic='ALARM0'\n[proc1]\nwait_timer='ALARM0'",
+                "E3: TIMER.ALARM0 is declared by both proc0 and proc1",
+            ),
+            (
+                "[proc0]\nperiodic='ALARM2'\n[proc1]\nperiodic='ALARM2'",
+                "E3: TIMER.ALARM2 is declared by both proc0 and proc1",
+            ),
+            // The period on the wait alarm is spelled as such, never as a second claim.
+            (
+                "[proc1]\nwait_timer='ALARM2'\nperiodic='ALARM2'",
+                "E3: proc1.periodic and proc1.wait_timer both name TIMER.ALARM2",
+            ),
+            (
+                "[proc1]\nperiodic='wait_timer'",
+                "E5: proc1.periodic = \"wait_timer\" needs proc1.wait_timer",
+            ),
+            // ALARM3's interrupt is the host interrupt's vector.
+            (
+                "[proc0]\nhost_irq=true\n[proc1]\nperiodic='ALARM3'",
+                "E3: TIMER.ALARM3 is declared by proc1 but proc0.host_irq owns it",
+            ),
+            (
+                "[proc0]\nperiodic='ALARM4'",
+                "unknown or unsupported peripheral 'TIMER.ALARM4'",
+            ),
+            (
+                "[proc0]\nperiodic='alarm1'",
+                "unknown or unsupported peripheral 'TIMER.alarm1'",
+            ),
+            ("[proc0]\nperiodic=1", "E0: proc0.periodic"),
+            ("[proc0]\nsystick='yes'", "E0: proc0.systick"),
+        ] {
+            let message = toml::from_str::<metadata::Declaration>(declaration)
+                .map_err(|e| e.to_string())
+                .and_then(|d| d.validate().map_err(|e| e.to_string()))
+                .expect_err(declaration);
+            assert!(message.contains(error), "{declaration}: {message}");
+        }
+    }
+
+    #[test]
+    fn periodic_alarm_and_systick_are_generated_for_their_core() {
+        for core in 0..2 {
+            let other = 1 - core;
+            let d: metadata::Declaration = toml::from_str(&format!(
+                "[proc{core}]\nwait_timer='ALARM0'\nperiodic='ALARM2'\nsystick=true"
+            ))
+            .unwrap();
+            let generated = generate("assign", "0.1", &d, [0; 32], [0; 20]).unwrap();
+            let raw: metadata::Declaration = toml::from_str(&format!(
+                "[proc{core}]\nwait_timer='ALARM0'\ntimer=['ALARM2']"
+            ))
+            .unwrap();
+            // The dedicated alarm is owned like any declared alarm; SysTick is core-local.
+            assert_eq!(
+                generated.note,
+                generate("assign", "0.1", &raw, [0; 32], [0; 20])
+                    .unwrap()
+                    .note
+            );
+            let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+            assert!(source.contains("pub periodic: ::rp1_hal::timer::Alarm<2>,"));
+            assert!(source.contains(&format!(
+                "pub systick: ::rp1_hal::systick::SysTick<{core}>,"
+            )));
+            // The application handles the dedicated alarm's and SysTick's interrupts.
+            assert!(irq_fields(&source, core).contains("pub TIMER_2:"));
+            let module = |c: usize| {
+                let start = source.find(&format!("pub mod __irq_proc{c} {{")).unwrap();
+                &source[start..start + source[start..].find("\n}\n").unwrap()]
+            };
+            assert!(module(core).contains("impl sealed::Admitted for TIMER_2 {}"));
+            assert!(module(core).contains("impl sealed::Admitted for SysTick {}"));
+            assert!(!module(other).contains("impl sealed::Admitted for SysTick {}"));
+            assert!(generated.layout.contains(&format!(
+                "ASSERT(__rp1_p{core}_SysTick != __rp1_default, \"proc{core}.systick needs #[interrupt(proc{core})] fn SysTick()\");"
+            )));
+            assert!(
+                !generated
+                    .layout
+                    .contains(&format!("ASSERT(__rp1_p{other}_SysTick"))
+            );
+
+            // On the wait alarm the period takes nothing more: no resource, no claim.
+            let d: metadata::Declaration = toml::from_str(&format!(
+                "[proc{core}]\nwait_timer='ALARM0'\nperiodic='wait_timer'"
+            ))
+            .unwrap();
+            d.validate().unwrap();
+            let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+            assert!(!source.contains("pub periodic:"));
+            assert!(!source.contains("pub systick:"));
+            assert!(!source.contains("impl sealed::Admitted for SysTick"));
         }
     }
 
