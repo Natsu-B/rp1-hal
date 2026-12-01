@@ -147,7 +147,8 @@ struct State {
 }
 
 // Proc0-local DSRAM. Init writes it before ISER, then IRQ57 owns it. Proc0 thread readers
-// mask interrupts while copying the stats.
+// mask interrupts while copying the stats. Not `#[rp1_rt::resident]` yet: its own section takes
+// it out of LLVM's global merging at opt-level "z" and changes IRQ57's code.
 static mut STATE: MaybeUninit<State> = MaybeUninit::uninit();
 
 pub(crate) struct Mmio;
@@ -236,10 +237,7 @@ pub(crate) fn stats() -> ScmiStats {
 
 // Platform handler: bypasses #[interrupt], which reserves this line.
 #[unsafe(export_name = "__rp1_p0_PROC_MISC")]
-#[cfg_attr(
-    all(target_arch = "arm", target_os = "none"),
-    unsafe(link_section = ".text.rp1_cold.__rp1_p0_PROC_MISC")
-)]
+#[rp1_rt::resident]
 unsafe extern "C" fn proc_misc_handler() {
     let state = unsafe { &mut *(&raw mut STATE).cast::<State>() };
     handle(

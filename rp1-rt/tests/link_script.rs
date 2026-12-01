@@ -35,3 +35,13 @@ fn per_core_irq_tables_are_retained_and_aligned() {
     assert!(LINK_X.contains("ASSERT(__vectors0_end - __vectors0 == 320,"));
     assert!(LINK_X.contains("ASSERT(SIZEOF(.vectors) == 832,"));
 }
+
+#[test]
+fn resident_text_comes_first_in_the_cold_section() {
+    let cold = LINK_X.split(".text.cold : ALIGN(4) {").nth(1).unwrap();
+    let cold = &cold[..cold.find("> SRAM :code").unwrap()];
+    let resident = cold.find("*(.text.rp1_cold.rp1_resident.*)").unwrap();
+    assert!(cold.find("__rp1_resident_text = .;").unwrap() < resident);
+    assert!(resident < cold.find("__rp1_resident_text_end = .;").unwrap());
+    assert!(resident < cold.find("*(.text.rp1_cold .text.rp1_cold.*)").unwrap());
+}

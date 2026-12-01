@@ -216,6 +216,46 @@ pub fn cold(args: TokenStream, input: TokenStream) -> TokenStream {
     .into()
 }
 
+/// Marks the resident part (design C-1): code and state that keep serving while an application
+/// is reloaded. Only the input section changes, inside the output section the item already
+/// goes to, and only on the RP1 target:
+///
+/// - a function goes to `.text.rp1_cold.rp1_resident.<name>`: shared SRAM, never moved by the
+///   automatic ISRAM plan. rp1-rt's `link.x` keeps these sections together at the start of
+///   `.text.cold`, between `__rp1_resident_text` and `__rp1_resident_text_end`, so that
+///   `cargo rp1 check` can count their calls to code that is not resident;
+/// - a `static` goes to `.bss.rp1_resident.<name>`, so its value must be zero or uninitialised
+///   (the assembler refuses other values in a `.bss` section).
+///
+/// The item must not set its own `link_section`.
+#[proc_macro_attribute]
+pub fn resident(args: TokenStream, input: TokenStream) -> TokenStream {
+    if !args.is_empty() {
+        return error("resident takes no arguments");
+    }
+    let item = parse_macro_input!(input as syn::Item);
+    let (attrs, prefix, ident) = match &item {
+        syn::Item::Fn(f) => (&f.attrs, ".text.rp1_cold.rp1_resident", &f.sig.ident),
+        syn::Item::Static(s) => (&s.attrs, ".bss.rp1_resident", &s.ident),
+        _ => return error("resident applies to a function or a static"),
+    };
+    if attrs
+        .iter()
+        .any(|a| quote!(#a).to_string().contains("link_section"))
+    {
+        return error("resident sets the section itself; remove link_section");
+    }
+    let section = format!("{prefix}.{ident}");
+    quote!(
+        #[cfg_attr(
+            all(target_arch = "arm", target_os = "none"),
+            unsafe(link_section = #section)
+        )]
+        #item
+    )
+    .into()
+}
+
 #[proc_macro_attribute]
 pub fn shared(args: TokenStream, input: TokenStream) -> TokenStream {
     if !args.is_empty() {

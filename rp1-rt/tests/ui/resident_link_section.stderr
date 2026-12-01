@@ -1,0 +1,7 @@
+error: resident sets the section itself; remove link_section
+ --> tests/ui/resident_link_section.rs:1:1
+  |
+1 | #[rp1_rt::resident]
+  | ^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `rp1_rt::resident` (in Nightly builds, run with -Z macro-backtrace for more info)

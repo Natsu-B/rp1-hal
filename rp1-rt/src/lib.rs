@@ -38,7 +38,7 @@
 //! | Fault in IRQ53 or while PRIMASK is set or BASEPRI masks priority 1 (0x20), or HardFault | Terminal on the affected core. HardFault attempts to record CFSR and the stacked PC when stack status and EXC_RETURN allow it. IRQ53/57 cannot preempt it. |
 //! | Infinite loop holding PRIMASK or BASEPRI | No fault containment or watchdog recovery. Linux can detect a stalled heartbeat if configured. |
 use core::{cell::UnsafeCell, marker::PhantomData};
-pub use rp1_macros::{cold, entry, interrupt, isram, proc0, proc1, shared};
+pub use rp1_macros::{cold, entry, interrupt, isram, proc0, proc1, resident, shared};
 pub use rp1_proto::SharedSafe;
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 mod cpu;

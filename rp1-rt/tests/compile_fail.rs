@@ -1,4 +1,4 @@
-//! trybuild: #[interrupt] contract and #[shared] safety.
+//! trybuild: #[interrupt] contract, #[shared] safety and #[resident] placement.
 #[test]
 fn interrupt_contracts_and_shared_safety() {
     let tests = trybuild::TestCases::new();

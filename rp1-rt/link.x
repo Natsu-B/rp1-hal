@@ -24,8 +24,13 @@ SECTIONS {
     . = ALIGN(4); __eisram = .;
   } > ISRAM AT> SRAM :isram
   __siisram = LOADADDR(.isram);
-  /* #[cold]: kept in shared SRAM; automatic ISRAM placement stops here. */
-  .text.cold : ALIGN(4) { __scold = .; *(.text.rp1_cold .text.rp1_cold.*); __ecold = .; } > SRAM :code
+  /* #[cold]: kept in shared SRAM; automatic ISRAM placement stops here. The resident part
+     (#[resident]) comes first, so `cargo rp1 check` can find it by address. */
+  .text.cold : ALIGN(4) {
+    __scold = .;
+    __rp1_resident_text = .; *(.text.rp1_cold.rp1_resident.*); __rp1_resident_text_end = .;
+    *(.text.rp1_cold .text.rp1_cold.*); __ecold = .;
+  } > SRAM :code
   .text : ALIGN(4) { *(.text .text.*); . = ALIGN(4); } > SRAM :code
   /* Not executable: `cargo rp1 check` decodes executable sections and refuses data in them. */
   .rodata : ALIGN(4) { *(.rodata .rodata.*); . = ALIGN(4); } > SRAM :code

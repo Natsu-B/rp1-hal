@@ -13,6 +13,13 @@ STATIC
   `platform::scmi_stats(&sys.pcie)` and `sys.scmi.deferred(|| ...)` replaces
   `platform::with_scmi_deferred(&sys.pcie, || ...)`, with the same context check, the same
   `Result` and the same budget. The two `&Pcie` functions are removed.
+- **STATIC.** `#[rp1_rt::resident]` marks the part that keeps serving Linux while an
+  application is reloaded. A function goes to `.text.rp1_cold.rp1_resident.<name>`, first in
+  `.text.cold` in shared SRAM; a resident function in ISRAM is not supported; a `static` goes to `.bss.rp1_resident.<name>` and must be zero or
+  uninitialised. The SCMI server's code (IRQ57 handler, `serve`, `Server::answer`) and the
+  PERSTn detector (IRQ53) carry the mark; the server state does not yet, because its own
+  section changes IRQ57's code at opt-level "z". `cargo rp1 check` prints the resident functions and
+  warns with the count of their direct calls to code that is not resident.
 
 - **STATIC.** DMA IRQ40 arms channel signaling before CHEN and
   retains completion for deadline-bounded WFE waits and async wakers.

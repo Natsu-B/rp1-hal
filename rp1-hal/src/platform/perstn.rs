@@ -282,10 +282,7 @@ impl Handlers {
 
 // Platform handler: bypasses #[interrupt], which reserves this line.
 #[unsafe(export_name = "__rp1_p0_PCIE_OUT")]
-#[cfg_attr(
-    all(target_arch = "arm", target_os = "none"),
-    unsafe(link_section = ".text.rp1_cold.__rp1_p0_PCIE_OUT")
-)]
+#[rp1_rt::resident]
 unsafe extern "C" fn pcie_out_handler() {
     handle(&mut Mmio);
     if matches!(pcie_state(), PcieState::Lost { .. }) {

@@ -500,6 +500,7 @@ impl<'a, H: ClockHardware> Server<'a, H> {
 
     /// Writes the response and returns its length in words. Arguments are read once, before
     /// the first word is written.
+    #[rp1_rt::resident]
     fn answer(&mut self, header: u32, count: usize, payload: &mut impl Payload) -> usize {
         self.dispatch(header, count, payload)
             .unwrap_or_else(|status| payload.error(status))
@@ -720,6 +721,7 @@ impl<T: Transport> Payload for SharedPayload<'_, T> {
 }
 
 /// Serves at most one pending request.
+#[rp1_rt::resident]
 fn serve<H: ClockHardware>(server: &mut Server<'_, H>, t: &mut impl Transport) -> Served {
     if !t.take_event() {
         return Served::NoEvent;
