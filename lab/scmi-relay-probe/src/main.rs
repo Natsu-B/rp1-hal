@@ -399,7 +399,9 @@ fn run_op(op: Op, arg: u32) -> u32 {
             if check != ARM_OK {
                 return check;
             }
-            access(Access::Vector73, || w::wv_57(on_irq57 as *const () as usize));
+            access(Access::Vector73, || {
+                w::wv_57(on_irq57 as *const () as usize)
+            });
             dsb_isb();
             access(Access::Ipr57, w::wc_ipr57);
             access(Access::Icpr1, w::wc_icpr1);
@@ -587,7 +589,11 @@ impl Banks {
         Self {
             b1,
             b0_intr: rd(B0 + INTR),
-            b0_p1: [rd(B0 + PROC1_INTE), rd(B0 + PROC1_INTF), rd(B0 + PROC1_INTS)],
+            b0_p1: [
+                rd(B0 + PROC1_INTE),
+                rd(B0 + PROC1_INTF),
+                rd(B0 + PROC1_INTS),
+            ],
             p0_iser0: rd(ISER0),
             p0_ispr0: rd(ISPR0),
             intstatl: rd(INTSTATL),
@@ -604,8 +610,16 @@ impl Banks {
     }
     fn print(&self) {
         let names = [
-            "b1_intr", "b1_p0_inte", "b1_p0_intf", "b1_p0_ints", "b1_p1_inte", "b1_p1_intf",
-            "b1_p1_ints", "b1_pcie_inte", "b1_pcie_intf", "b1_pcie_ints",
+            "b1_intr",
+            "b1_p0_inte",
+            "b1_p0_intf",
+            "b1_p0_ints",
+            "b1_p1_inte",
+            "b1_p1_intf",
+            "b1_p1_ints",
+            "b1_pcie_inte",
+            "b1_pcie_intf",
+            "b1_pcie_ints",
         ];
         for (name, value) in names.iter().zip(self.b1) {
             log!(" {name}=0x{value:x}").unwrap();
@@ -692,9 +706,12 @@ impl Pulses {
             && self.intf_set == PULSES
             && self.ints_set == PULSES
             && self.released == PULSES
-            && self.p0_leak | self.pcie | self.msix | self.msix_before | self.p0_ints | self.after == 0
+            && self.p0_leak | self.pcie | self.msix | self.msix_before | self.p0_ints | self.after
+                == 0
             && self.control == Some(0)
-            && self.quick.is_none_or(|(msix, before, intf)| !msix && !before && intf)
+            && self
+                .quick
+                .is_none_or(|(msix, before, intf)| !msix && !before && intf)
     }
 
     fn print(&self, result: &str) {
@@ -803,7 +820,11 @@ impl Probe {
     }
 
     fn set_stop(&mut self, bank: Bank, reason: &'static str) {
-        let stop = if bank.base == B1 { &mut self.a } else { &mut self.b };
+        let stop = if bank.base == B1 {
+            &mut self.a
+        } else {
+            &mut self.b
+        };
         if *stop == Stop::Go {
             *stop = Stop::Stopped(reason);
         }
@@ -814,7 +835,11 @@ impl Probe {
     fn pulse_stage(&mut self, name: &str, bank: Bank, after_link: bool) -> bool {
         log!("RELAY_BEGIN {name}\n").unwrap();
         let begun = self.proc1(Op::Begin, 0).is_some();
-        let prelink_clean = if bank.base == B1 { self.pa_clean } else { self.pb1_clean };
+        let prelink_clean = if bank.base == B1 {
+            self.pa_clean
+        } else {
+            self.pb1_clean
+        };
         let mut p = Pulses::default();
         let (result, skip) = match self.stop(bank) {
             _ if !begun => ("STALL", "-"),
@@ -829,11 +854,14 @@ impl Probe {
         }
         let clean = result == "DONE" && p.clean();
         if !clean {
-            self.set_stop(bank, match result {
-                "DONE" => "UNCLEAN",
-                "SKIPPED" => skip,
-                other => other,
-            });
+            self.set_stop(
+                bank,
+                match result {
+                    "DONE" => "UNCLEAN",
+                    "SKIPPED" => skip,
+                    other => other,
+                },
+            );
         }
         clean
     }
@@ -1099,7 +1127,11 @@ impl Probe {
             self.b2
         )
         .unwrap();
-        let result = if self.abort.is_some() { "ABORTED" } else { "COMPLETE" };
+        let result = if self.abort.is_some() {
+            "ABORTED"
+        } else {
+            "COMPLETE"
+        };
         log!(
             "RELAY_END nonce={:08x} requests={} result={result}\n",
             self.nonce,
@@ -1112,7 +1144,9 @@ impl Probe {
 fn hash(words: &[u32]) -> u32 {
     words
         .iter()
-        .fold(0x811c_9dc5u32, |hash, word| (hash ^ word).wrapping_mul(0x0100_0193))
+        .fold(0x811c_9dc5u32, |hash, word| {
+            (hash ^ word).wrapping_mul(0x0100_0193)
+        })
         .clamp(1, u32::MAX - 1)
 }
 
@@ -1120,10 +1154,7 @@ fn hash(words: &[u32]) -> u32 {
 /// (launch needs it); P2, PA and PB1 in the step after it. Nothing of the init runs between
 /// the two (rp1-hal platform `run`), so all five stages are at the position of the sweep hook.
 #[inline(never)]
-fn before_link_p0_p1(
-    core: &mut Proc0,
-    launcher: rp1_rt::Proc1Launcher,
-) {
+fn before_link_p0_p1(core: &mut Proc0, launcher: rp1_rt::Proc1Launcher) {
     let probe = probe();
     // Not guaranteed to differ between boots this early, but it ties the lines of one boot.
     probe.nonce = hash(&[now(), rd(B1 + INTR), rd(B0 + INTR), now()]);
