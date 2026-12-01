@@ -412,12 +412,37 @@ STATIC (2026-11-28). See [Interrupt priorities](interrupts.md#優先度).
   thread work. Keep SCMI-dependent calls outside the scope.
 - `Pcie` no longer implements `Send`. Retain it in proc0 thread mode. Use
   `pcie_state()` or `scmi_state()` for the published state from either core.
-- `ScmiStats` keeps the request, duplicate and spurious counts. Its serve-time fields
-  are removed: IRQ57 no longer reads the timer. A lab image can time it by wrapping
-  the vector, as `lab/scmi-starvation` does.
-- SCMI checks each register of a fixed clock once per request. A register that changes
-  after its read is reported by the next request to the same clock. Responses to every
-  other register state are unchanged (STATIC).
+
+## SCMI serve path
+
+STATIC unless marked HW.
+
+- **Breaking.** `ScmiStats`: three fields removed: `max_serve_all_us`,
+  `serve_without_irq53_n` and `max_serve_without_irq53_us`. It keeps `requests`,
+  `duplicates` and `spurious57`. IRQ57 no longer reads the timer. The serve times
+  live in the lab now: `lab/scmi-starvation` wraps the IRQ57 and IRQ53 vectors and
+  reports them, and `lab/scmi-latency` records the cycles of each IRQ57 entry.
+- SCMI reads each register of a fixed clock once per request. The second read is
+  gone, so a register that changes after its read is not detected within that
+  request. The next request to the same clock reports it. Responses to every other
+  register state are unchanged.
 - `Server::new` checks that every generator's parent has a legal divider
   (`Generator::is_valid`). `Generator::choose` panicked on such a table before and now
   relies on the check. The table of this crate is checked at build time.
+- **HW · 2026-12-01, diagnostic, not a counted run.** One cold boot of each image,
+  cycles assuming proc0's SysTick at 200 MHz. The IRQ57 occupancy bound (20,000
+  cycles or less in any 1 ms) fails and is unchanged. While Linux discovers the
+  clocks at boot: 51,049 cycles with the peer core in WFE and 83,261 with it busy in
+  shared SRAM (before the change 105,963 and 146,344). During the later
+  `clk_summary` reads: 13,334 with the peer in WFE, within the bound, and 22,580
+  with it busy in SRAM, over it (before 28,221 and 47,565). The boot-time burst and
+  the occupancy are open.
+- **HW · same diagnostic.** These met their bounds: every APB-read row of RATE_GET
+  and CONFIG_SET (Linux generator RATE_GET p99 1,086 with the peer in WFE and 1,847
+  in SRAM, fixed-clock RATE_GET max 1,293 and 2,170), RATE_SET max 1,923 and 3,256
+  and CLOCK_ATTRIBUTES max 1,783 and 3,031 against 3,200 and 4,800, and a priority 2
+  alarm overlap difference of 56 or less against 200. Linux traced 12,000 replies
+  per image without an error.
+- Unproven: RATE_SET to a generator with two parents (dma, eth; none was sent). The
+  RATE_SET stimulus was i2s only, so the worst single-parent rate is unmeasured.
+  With the peer busy in SRAM the former p99 target of 1,900 is not met (2,170).
