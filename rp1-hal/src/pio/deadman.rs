@@ -3,7 +3,7 @@
 //!
 //! Products reach it through the safe output only. The `unstable-deadman` feature exposes it
 //! for the lab probe.
-#![cfg_attr(not(feature = "unstable-deadman"), allow(dead_code))]
+#![cfg_attr(not(feature = "unstable-deadman"), allow(dead_code, unused_imports))]
 
 use super::{
     BuildError, IRQ, InitialOutput, InstallError, InstalledProgram, MovStatus, PIO, PIOBuilder,
@@ -88,7 +88,9 @@ pub(super) fn program() -> Program<32> {
 pub struct DeadManProgram<'pio>(InstalledProgram<'pio>);
 
 impl PIO {
-    /// Install the 12-instruction dead-man program.
+    /// Install the 12-instruction dead-man program. Only with `unstable-deadman`: the allocation
+    /// is never returned.
+    #[cfg(any(test, feature = "unstable-deadman"))]
     pub fn install_dead_man(&self) -> Result<DeadManProgram<'_>, InstallError> {
         self.install(&program()).map(DeadManProgram)
     }
@@ -207,6 +209,10 @@ impl<'program, 'pio, const SM: u8, I> DeadMan<'program, 'pio, SM, I> {
     /// DESIGN §6.3 r3 and r4: on a latched SM, push one token if the FIFO is empty, then clear
     /// the latch and read it back. Leftover tokens are kept; each sets the same deadline.
     /// Writes only the TX FIFO and the IRQ register.
+    ///
+    /// `StillLatched` means the latch was set at the read back. With a token whose deadline
+    /// (`3N + 5L + 6` cycles from the clear) is shorter than the clear and the read back, the SM
+    /// may already have latched again, so use tokens far above that.
     pub fn rearm(&mut self) -> Result<(), Rearm> {
         if !self.latched() {
             return Err(Rearm::NotLatched);

@@ -1,0 +1,5 @@
+error[E0599]: no method named `install_dead_man` found for reference `&rp1_hal::pio::PIO` in the current scope
+ --> tests/ui_default/dead_man_needs_feature.rs:4:17
+  |
+4 |     let _ = pio.install_dead_man();
+  |                 ^^^^^^^^^^^^^^^^ method not found in `&rp1_hal::pio::PIO`

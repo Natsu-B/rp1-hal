@@ -7,3 +7,10 @@ fn logger_needs_log_ownership() {
     tests.pass("tests/pass/slot_uart_half.rs");
     tests.compile_fail("tests/ui/*.rs");
 }
+
+/// The dead-man is public only with `unstable-deadman` (a lab gate, outside the 1.0 freeze).
+#[cfg(not(feature = "unstable-deadman"))]
+#[test]
+fn dead_man_is_not_in_the_default_api() {
+    trybuild::TestCases::new().compile_fail("tests/ui_default/*.rs");
+}

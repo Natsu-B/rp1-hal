@@ -580,6 +580,35 @@ fn rearm_never_writes_pad_od() {
     }
 }
 
+/// A latch that reads set after the clear is reported, with the clear written once.
+#[test]
+fn a_latch_set_at_the_read_back_is_still_latched() {
+    let mut started = 0;
+    let mut trace = trace();
+    // The SM latched again before the read back (or the flag does not clear).
+    trace.read_ones.insert(IRQ, 1 << 1);
+    let trace = record(trace, || {
+        let pio = pio();
+        let program = pio.install_dead_man().unwrap();
+        let mut dm = DeadMan::<1>::start(
+            &program,
+            uninit::<1>(),
+            pin13(),
+            PadConfig::OUTPUT_DEFAULT,
+            100,
+        )
+        .unwrap();
+        started = crate::test_mmio::writes_len();
+        crate::test_mmio::set(FLEVEL, 1 << 8);
+        assert_eq!(dm.rearm(), Err(Rearm::StillLatched));
+        assert_eq!(dm.feed(), Err(Feed::Tripped));
+        // Dropping is part of the check: it must write nothing.
+        #[allow(clippy::drop_non_drop)]
+        drop(dm);
+    });
+    assert_eq!(&trace.writes[started..], &[(IRQ, 1 << 1)]);
+}
+
 /// `start` leaves the pin as a low PIO output with the pad enabled, latched (flag set by the
 /// SM), and refuses a zero token or a builder outside the layout.
 #[test]
