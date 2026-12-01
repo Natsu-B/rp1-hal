@@ -766,12 +766,15 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     ) -> Result<(), Error> {
         loop {
             let remaining = end.check(read_instant(io));
+            // Each step of a stop compares with `matches!`: `==` is a call at opt-level z.
             let result = if cancel {
                 self.stop(io, Error::Cancelled)
             } else {
                 self.settle_ack(io, false)
             };
-            if result != Err(Error::Recovering) || remaining == Err(timer::Error::Timeout) {
+            if !matches!(result, Err(Error::Recovering))
+                || matches!(remaining, Err(timer::Error::Timeout))
+            {
                 return result;
             }
             remaining?;
@@ -781,7 +784,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
 
     /// Stop an ACK whose request has not arrived. The claims stay held.
     fn stop_ack(&mut self, io: &mut impl Registers) -> Result<(), Error> {
-        if self.retirement == Retirement::Ack {
+        if matches!(self.retirement, Retirement::Ack) {
             self.settle_ack(io, true)
         } else {
             Err(Error::Recovering)
@@ -811,12 +814,14 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
 
     fn stop(&mut self, io: &mut impl Registers, reason: Error) -> Result<(), Error> {
         self.halt_tx();
-        if self.retirement == Retirement::Payload {
+        if matches!(self.retirement, Retirement::Payload) {
             if !self.endpoint.is_tx() {
                 self.endpoint.mask(io)?;
             }
             let result = self.raw.stop(io, reason);
-            if result == Err(Error::Recovering) && self.endpoint.is_tx() && enabled(io, self.raw.n)
+            if matches!(result, Err(Error::Recovering))
+                && self.endpoint.is_tx()
+                && enabled(io, self.raw.n)
             {
                 self.endpoint
                     .make_tx_room(io, self.raw.n, self.capacity, &mut self.tx_drain);
@@ -873,7 +878,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         limit: Deadline,
     ) -> Result<(), Error> {
         let result = self.stop(io, Error::Cancelled);
-        if result != Err(Error::Recovering) {
+        if !matches!(result, Err(Error::Recovering)) {
             return self.finish_cancel(io, limit, result);
         }
         let end = Deadline::at(end.instant().min(limit.instant()));
@@ -893,7 +898,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         if result.is_err() {
             // No exit leaves the ACK running. Only its own outcome replaces `Recovering`.
             let stopped = self.stop_ack(io);
-            if result == Err(Error::Recovering) {
+            if matches!(result, Err(Error::Recovering)) {
                 result = stopped;
             }
         }
