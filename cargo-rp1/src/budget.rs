@@ -44,6 +44,9 @@ pub struct Budget {
     pub limits: [u64; ROOM.len()],
     /// The blocks the image owns, by ID. A smaller image without its drivers is not this image.
     pub blocks: BTreeSet<u16>,
+    /// Recorded count of direct calls from resident code to code that is not resident
+    /// (`resident_calls`). Printed next to the measured count; a higher count is a warning.
+    pub resident_calls: Option<u64>,
 }
 
 impl Budget {
@@ -69,10 +72,10 @@ impl Budget {
             }
             Ok(value)
         };
-        if let Some(key) = table
-            .keys()
-            .find(|k| *k != "owns" && !ROOM.iter().any(|room| room.key == *k))
-        {
+        if let Some(key) = table.keys().find(|k| {
+            !["owns", "resident_calls"].contains(&k.as_str())
+                && !ROOM.iter().any(|room| room.key == *k)
+        }) {
             return Err(format!("{name}: unknown size budget {key}").into());
         }
         let owns = table.get("owns").and_then(toml::Value::as_array);
@@ -88,9 +91,19 @@ impl Budget {
         for (value, room) in limits.iter_mut().zip(&ROOM) {
             *value = limit(room)?;
         }
+        let resident_calls = match table.get("resident_calls") {
+            None => None,
+            Some(value) => {
+                let value = value.as_integer();
+                let value =
+                    value.ok_or_else(|| format!("{name}: resident_calls must be an integer"))?;
+                Some(u64::try_from(value)?)
+            }
+        };
         Ok(Self {
             limits,
             blocks: owns.iter().map(block).collect::<Result<_>>()?,
+            resident_calls,
         })
     }
 
@@ -118,6 +131,15 @@ impl Budget {
             }
         }
         if over.is_empty() {
+            if let (Some(baseline), Some(resident)) = (self.resident_calls, &report.resident) {
+                let calls = resident.calls_out.len() as u64;
+                line += &format!(" resident_calls {calls} (baseline {baseline})");
+                if calls > baseline {
+                    line += &format!(
+                        "\nwarning: {calls} direct calls from resident code to code that is not resident, above the recorded {baseline}"
+                    );
+                }
+            }
             Ok(line)
         } else {
             Err(over.join("; ").into())
@@ -233,6 +255,33 @@ mod tests {
         }
     }
 
+    /// The recorded resident count is printed next to the measured one and a higher count only
+    /// warns: it is a baseline, not a limit.
+    #[test]
+    fn the_resident_baseline_is_printed_and_never_fails() {
+        let budget = parse(&format!("{LIMITS}{OWNS}\nresident_calls=2")).unwrap();
+        assert_eq!(budget.resident_calls, Some(2));
+        let with_calls = |n: usize| Report {
+            resident: Some(crate::Resident {
+                functions: ["handler".to_string()].into(),
+                calls_out: (0..n)
+                    .map(|i| ("handler".to_string(), format!("f{i}")))
+                    .collect(),
+            }),
+            ..report([1, 1, 1, 1])
+        };
+        let line = budget.check(&with_calls(2)).unwrap();
+        assert!(line.ends_with(" resident_calls 2 (baseline 2)"), "{line}");
+        let line = budget.check(&with_calls(3)).unwrap();
+        assert!(line.contains("\nwarning: 3 direct calls"), "{line}");
+        assert!(parse(&format!("{LIMITS}{OWNS}\nresident_calls='2'")).is_err());
+        let line = parse(&format!("{LIMITS}{OWNS}"))
+            .unwrap()
+            .check(&with_calls(3))
+            .unwrap();
+        assert!(!line.contains("resident"), "{line}");
+    }
+
     #[test]
     fn a_budget_names_every_limit() {
         assert_eq!(
@@ -240,6 +289,7 @@ mod tests {
             Budget {
                 limits: [1256, 356, 3072, 512],
                 blocks: [0].into(),
+                resident_calls: None,
             }
         );
         let whole = format!("{LIMITS}{OWNS}");

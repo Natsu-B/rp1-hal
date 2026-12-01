@@ -3,6 +3,8 @@
 # image also keeps the room set in cargo-rp1/src/budget.rs; a limit beyond it is refused.
 # `owns` lists every block in the NOTE, so a build without its features cannot pass.
 # After an accepted growth or a reduction, set the measured size plus 256 again by hand.
+# `resident_calls` records the direct calls from resident code to code that is not resident, as
+# `cargo rp1 check` counted them; a higher count prints a warning and does not fail.
 
 [dual-core]
 image = 33144
@@ -10,6 +12,7 @@ isram = 5016
 dsram = 3176
 link_page = 1024
 owns = ["UART0"]
+resident_calls = 5
 
 [peripherals]
 image = 36936
@@ -17,6 +20,7 @@ isram = 6112
 dsram = 3280
 link_page = 256
 owns = ["UART0", "UART1", "SPI0", "I2C1", "PWM0", "ADC"]
+resident_calls = 4
 
 # The planned servo product, with the parts that exist. Not an example yet.
 [servo-skeleton]
@@ -25,6 +29,7 @@ isram = 2432
 dsram = 3176
 link_page = 384
 owns = ["UART0"]
+resident_calls = 5
 
 [servo-skeleton-outputs]
 image = 25672
@@ -32,3 +37,4 @@ isram = 3012
 dsram = 3248
 link_page = 384
 owns = ["UART0", "PWM0", "PIO"]
+resident_calls = 5
