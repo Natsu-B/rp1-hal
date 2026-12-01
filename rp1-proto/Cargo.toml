@@ -17,3 +17,6 @@ unstable-ring-dma = []
 # The newest-value region (`shm::LatestTx`, `shm::LatestRx`). Unstable: the wire layout is not
 # frozen and nothing declares such a region yet.
 unstable-latest = []
+# The lease of the safety outputs (`safety::lease`). Unstable: the words are not placed or
+# frozen and nothing wires them yet.
+unstable-safety = []

@@ -1,0 +1,658 @@
+//! The lease that keeps the safety outputs enabled (v1.0 design §3.4).
+//!
+//! Linux feeds one word, `LEASE = arm << 4 | feed`. The watcher, a periodic interrupt on RP1,
+//! offers each arm generation once, arms only on a word that names the offer, and trips when the
+//! feed stops. Each word has one writer: `LEASE` is Linux's (the holder of the lease lock), the
+//! others are the watcher's. Nothing places or wires these words yet; the host model in
+//! `safety::tests` checks the rules of this file.
+//!
+//! [`Watcher::tick`] runs once per period S on RP1. [`Lease`] is the Linux side, in steps that
+//! each do a few word accesses and never wait; [`Lease::arm`] is the blocking form.
+use core::task::Poll;
+
+/// A rule that a host test switches off to show that the model catches its absence.
+#[cfg(test)]
+macro_rules! mutant {
+    ($name:ident) => {
+        crate::safety::tests::mutation::active(crate::safety::tests::mutation::Mutation::$name)
+    };
+}
+#[cfg(not(test))]
+macro_rules! mutant {
+    ($name:ident) => {
+        false
+    };
+}
+
+/// Bits of an arm generation. The watcher offers them in order and never offers one twice.
+pub const ARM_BITS: u32 = 28;
+/// The last arm generation. After it the watcher stays [`State::Exhausted`].
+pub const ARM_MAX: u32 = (1 << ARM_BITS) - 1;
+/// Feeds cycle through 1..=15; 0 cancels.
+const FEED_MAX: u32 = 15;
+/// The feed after `feed`: 1..=15 in turn, never 0.
+pub(crate) const fn next_feed(feed: u32) -> u32 {
+    if feed >= FEED_MAX { 1 } else { feed + 1 }
+}
+
+/// The words of the lease. Their place in the link page is not fixed yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Word {
+    /// Linux: [`LeaseWord`].
+    Lease,
+    /// Watcher: [`SafeState`]. Stored last when a trip is recorded.
+    SafeState,
+    /// Watcher: the arm of the last trip. Stored first when a trip is recorded.
+    TripArm,
+    /// Watcher: the [`Reason`] of the last trip.
+    TripReason,
+    /// Watcher: the watcher's clock at the last trip, low and high half.
+    TripAtLow,
+    TripAtHigh,
+}
+
+/// The watcher's state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[repr(u32)]
+pub enum State {
+    /// Before the first tick.
+    Off = 0,
+    /// `arm` is offered.
+    Idle = 1,
+    /// Linux asked for `arm`; the owner prepares the outputs.
+    Preparing = 2,
+    /// The outputs run under `arm`.
+    Armed = 3,
+    /// Every arm generation was offered. Safe until RP1 is reloaded.
+    Exhausted = 4,
+    /// `arm` was used or withdrawn; no offer.
+    Blocked = 5,
+}
+
+/// `SAFE_STATE = arm << 4 | state`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct SafeState {
+    pub arm: u32,
+    pub state: State,
+}
+impl SafeState {
+    pub const fn word(self) -> u32 {
+        self.arm << 4 | self.state as u32
+    }
+    /// `None` for a state this version does not know, such as the all ones of a dead link.
+    pub const fn from_word(word: u32) -> Option<Self> {
+        let state = match word & 0xf {
+            0 => State::Off,
+            1 => State::Idle,
+            2 => State::Preparing,
+            3 => State::Armed,
+            4 => State::Exhausted,
+            5 => State::Blocked,
+            _ => return None,
+        };
+        Some(Self {
+            arm: word >> 4,
+            state,
+        })
+    }
+}
+
+/// `LEASE = arm << 4 | feed`. Feed 0 cancels `arm`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct LeaseWord {
+    pub arm: u32,
+    pub feed: u32,
+}
+impl LeaseWord {
+    pub const fn cancel(arm: u32) -> Self {
+        Self { arm, feed: 0 }
+    }
+    pub const fn word(self) -> u32 {
+        self.arm << 4 | self.feed
+    }
+    pub const fn from_word(word: u32) -> Self {
+        Self {
+            arm: word >> 4,
+            feed: word & 0xf,
+        }
+    }
+}
+
+/// Why the watcher left an arm.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[repr(u32)]
+pub enum Reason {
+    /// No new feed for longer than L.
+    Expired = 1,
+    /// Linux cancelled the arm, or `LEASE` names another one.
+    Disarm = 2,
+    /// A core reported a trip.
+    Latch = 3,
+    /// The link, a core's state, a progress deadline or the pin audit failed.
+    Conditions = 4,
+    /// The owner did not prepare in time.
+    PrepareTimeout = 5,
+}
+impl Reason {
+    pub const fn from_word(word: u32) -> Option<Self> {
+        Some(match word {
+            1 => Self::Expired,
+            2 => Self::Disarm,
+            3 => Self::Latch,
+            4 => Self::Conditions,
+            5 => Self::PrepareTimeout,
+            _ => return None,
+        })
+    }
+}
+
+/// The times of one product, in the unit of the watcher's clock (µs on RP1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct Timing {
+    /// S, the watcher's period.
+    pub period: u64,
+    /// L, the longest time without a feed. 0: no lease; the owner asks through `LOCAL_ARM`.
+    pub lease: u64,
+    /// The longest time in [`State::Preparing`].
+    pub prepare: u64,
+    /// The shortest distance of two offers.
+    pub offer_gap: u64,
+}
+impl Timing {
+    /// One offer per second at most: 2^28 offers last 8.5 years.
+    pub const OFFER_GAP: u64 = 1_000_000;
+
+    /// `S/8`: Linux does not store a feed this soon after its last store.
+    pub const fn feed_store_gap(&self) -> u64 {
+        self.period / 8
+    }
+    /// Whether feeding at most `feed` apart never lets the lease expire while every tick enters
+    /// at most `delay` late: `feed + S/8 ≤ L − S − delay`.
+    ///
+    /// The watcher saw a feed at τ1. The next store is at most `feed + S/8` later (a call that
+    /// comes too soon does not store), the next tick sees it at most `S + delay` after that, and
+    /// the deadline is checked before the feed.
+    pub fn feed_fits(&self, feed: u64, delay: u64) -> bool {
+        let gap = if mutant!(FormulaNoStoreGap) {
+            0
+        } else {
+            self.feed_store_gap()
+        };
+        let delay = if mutant!(FormulaNoDelay) { 0 } else { delay };
+        feed + gap + self.period + delay <= self.lease
+    }
+}
+
+/// What the watcher reads and writes besides its own state. Each call is one access.
+pub trait Watch {
+    /// `LEASE` in the link page.
+    fn lease(&mut self) -> u32;
+    /// `LOCAL_ARM`, the owner's request when there is no lease.
+    fn local_arm(&mut self) -> u32;
+    /// `LATCH[core]`, the number of trips the core reported.
+    fn latch(&mut self, core: usize) -> u32;
+    /// The link is up (with a lease), both cores run, every progress deadline holds and the
+    /// pins read back as they should.
+    fn conditions(&mut self) -> bool;
+    /// `PREPARED`, the arm the owner finished preparing for.
+    fn prepared(&mut self) -> u32;
+    /// `ACKED[core]`: trips up to this count are known to the offer.
+    fn set_acked(&mut self, core: usize, count: u32);
+    /// `PREP`: the arm to prepare for, 0 = none.
+    fn set_prep(&mut self, arm: u32);
+    /// Store a word Linux reads.
+    fn publish(&mut self, word: Word, value: u32);
+    fn barrier(&mut self);
+    /// `PERMIT = 0`, the outputs to safe, and the readback (design §5.4).
+    fn force(&mut self);
+    /// Release the outputs for `arm` (design §5.4 m2–m5, up to `PERMIT = arm`). False if a latch
+    /// is no longer `acked`: the outputs were forced again.
+    fn release(&mut self, arm: u32, acked: [u32; 2]) -> bool;
+}
+
+/// The watcher's state machine. One per product, on the watcher core.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct Watcher {
+    // The host model reads and normalizes these fields.
+    pub(crate) state: State,
+    pub(crate) arm: u32,
+    /// The latches of the last tick.
+    pub(crate) seen: [u32; 2],
+    /// The latches the current offer knows.
+    pub(crate) acked: [u32; 2],
+    pub(crate) offered_at: Option<u64>,
+    /// When Preparing began.
+    pub(crate) started_at: u64,
+    /// The last `LEASE` taken as a feed.
+    pub(crate) last: u32,
+    pub(crate) last_feed: u64,
+}
+impl Default for Watcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Watcher {
+    pub const fn new() -> Self {
+        Self {
+            state: State::Off,
+            arm: 0,
+            seen: [0; 2],
+            acked: [0; 2],
+            offered_at: None,
+            started_at: 0,
+            last: 0,
+            last_feed: 0,
+        }
+    }
+    pub const fn state(&self) -> SafeState {
+        SafeState {
+            arm: self.arm,
+            state: self.state,
+        }
+    }
+
+    /// One period. `now` is the watcher's clock at the entry of the tick.
+    pub fn tick(&mut self, timing: &Timing, io: &mut impl Watch, now: u64) {
+        if self.state != State::Armed {
+            io.force();
+        }
+        let latches = [io.latch(0), io.latch(1)];
+        let conditions = io.conditions();
+        let seen = core::mem::replace(&mut self.seen, latches);
+        let broken = if latches != self.acked {
+            Some(Reason::Latch)
+        } else if !conditions {
+            Some(Reason::Conditions)
+        } else {
+            None
+        };
+        match self.state {
+            State::Off => self.publish_state(io, State::Blocked),
+            State::Blocked => {
+                // An offer knows every trip so far, and none came during the last period.
+                let steady = latches == seen || mutant!(OfferUnsteady);
+                let spaced = self
+                    .offered_at
+                    .is_none_or(|at| now.wrapping_sub(at) >= timing.offer_gap)
+                    || mutant!(NoOfferGap);
+                if conditions && steady && spaced {
+                    self.offer(io, latches, now);
+                }
+            }
+            State::Idle => {
+                if let Some(reason) = broken {
+                    if mutant!(IdleReoffer) && reason == Reason::Latch {
+                        return self.offer(io, latches, now);
+                    }
+                    return self.block(io, reason, now);
+                }
+                let request = if timing.lease == 0 {
+                    LeaseWord {
+                        arm: io.local_arm(),
+                        feed: 1,
+                    }
+                } else {
+                    LeaseWord::from_word(io.lease())
+                };
+                if request == LeaseWord::cancel(self.arm) {
+                    return self.block(io, Reason::Disarm, now);
+                }
+                // Only a word written after the offer names it.
+                if request.feed != 0 && (request.arm == self.arm || mutant!(AnyArmRequests)) {
+                    io.set_prep(self.arm);
+                    self.started_at = now;
+                    self.last = request.word();
+                    self.last_feed = now;
+                    self.publish_state(io, State::Preparing);
+                }
+            }
+            State::Preparing => {
+                if let Some(reason) = broken {
+                    return self.block(io, reason, now);
+                }
+                if let Err(reason) = self.check_lease(timing, io, now) {
+                    return self.block(io, reason, now);
+                }
+                if now.wrapping_sub(self.started_at) > timing.prepare {
+                    return self.block(io, Reason::PrepareTimeout, now);
+                }
+                if io.prepared() == self.arm {
+                    if !io.release(self.arm, self.acked) {
+                        return self.block(io, Reason::Latch, now);
+                    }
+                    // `last_feed` stays: a Linux that died while the owner prepared gets no
+                    // more than L from its last feed.
+                    if mutant!(RecountOnArmed) {
+                        self.last_feed = now;
+                    }
+                    self.publish_state(io, State::Armed);
+                }
+            }
+            State::Armed => {
+                // The deadline comes first (inside `check_lease`), then the latches.
+                if let Err(reason) = self.check_lease(timing, io, now) {
+                    return self.block(io, reason, now);
+                }
+                if let Some(reason) = broken {
+                    self.block(io, reason, now);
+                }
+            }
+            State::Exhausted => {}
+        }
+    }
+
+    /// The deadline, then the feed. A feed that arrives after the tick that saw the deadline
+    /// pass is never taken.
+    fn check_lease(
+        &mut self,
+        timing: &Timing,
+        io: &mut impl Watch,
+        now: u64,
+    ) -> Result<(), Reason> {
+        if timing.lease == 0 {
+            return Ok(());
+        }
+        if mutant!(FeedBeforeDeadline) {
+            self.take_feed(io, now)?;
+        }
+        if now.wrapping_sub(self.last_feed) > timing.lease {
+            return Err(Reason::Expired);
+        }
+        if !mutant!(FeedBeforeDeadline) {
+            self.take_feed(io, now)?;
+        }
+        Ok(())
+    }
+    fn take_feed(&mut self, io: &mut impl Watch, now: u64) -> Result<(), Reason> {
+        let word = io.lease();
+        let lease = LeaseWord::from_word(word);
+        let named = lease.arm == self.arm || mutant!(AnyArmRequests);
+        if !named || (lease.feed == 0 && !mutant!(CancelFeeds)) {
+            return Err(Reason::Disarm);
+        }
+        if word != self.last {
+            self.last = word;
+            self.last_feed = now;
+        }
+        Ok(())
+    }
+
+    fn offer(&mut self, io: &mut impl Watch, latches: [u32; 2], now: u64) {
+        if self.arm >= ARM_MAX {
+            return self.publish_state(io, State::Exhausted);
+        }
+        for (core, &count) in latches.iter().enumerate() {
+            io.set_acked(core, count);
+        }
+        self.acked = latches;
+        self.offered_at = Some(now);
+        self.arm += 1;
+        self.publish_state(io, State::Idle);
+    }
+
+    /// Leave the arm for [`State::Blocked`] and record why. `TRIP_ARM` goes first and
+    /// `SAFE_STATE` last, so that [`read_trip`] never takes a mix of two records.
+    fn block(&mut self, io: &mut impl Watch, reason: Reason, now: u64) {
+        if self.state == State::Preparing {
+            io.set_prep(0);
+        }
+        io.force();
+        if !mutant!(TripArmLast) {
+            io.publish(Word::TripArm, self.arm);
+            io.barrier();
+        }
+        io.publish(Word::TripReason, reason as u32);
+        io.publish(Word::TripAtLow, now as u32);
+        io.publish(Word::TripAtHigh, (now >> 32) as u32);
+        io.barrier();
+        if mutant!(TripArmLast) {
+            io.publish(Word::TripArm, self.arm);
+            io.barrier();
+        }
+        self.publish_state(io, State::Blocked);
+    }
+    fn publish_state(&mut self, io: &mut impl Watch, state: State) {
+        self.state = state;
+        io.publish(Word::SafeState, self.state().word());
+    }
+}
+
+/// Linux's access to the words. A load is non-posted: the stores issued before it, by this
+/// process or by one that died, land first.
+pub trait Link {
+    fn load(&mut self, word: Word) -> u32;
+    /// Posted.
+    fn store(&mut self, word: Word, value: u32);
+}
+
+/// A monotonic clock of Linux, in the unit of the [`Lease`] times (µs).
+pub trait Clock {
+    fn now(&mut self) -> u64;
+    fn sleep(&mut self, duration: u64);
+}
+
+/// Why [`Lease::arm`] failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArmError {
+    /// No arm before the deadline. A request in flight was cancelled.
+    Timeout,
+    /// The watcher offers no more arms until RP1 is reloaded.
+    Exhausted,
+    /// [`Lease::poll_arm`] without [`Lease::begin_arm`].
+    NotArming,
+}
+
+/// The arm is gone: the watcher tripped, or this lease does not hold one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Lost(pub Option<SafeState>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum Hold {
+    None,
+    /// Waiting for an offer or for Armed, until `deadline`.
+    Arming {
+        deadline: Option<u64>,
+    },
+    Armed,
+}
+
+/// Linux's side of the lease. Only the holder of the lease lock has one.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct Lease {
+    // The host model reads and normalizes these fields.
+    pub(crate) store_gap: u64,
+    /// Offers up to this arm are not ours to use.
+    pub(crate) floor: u32,
+    /// The arm requested or held, 0 = none.
+    pub(crate) arm: u32,
+    pub(crate) feed: u32,
+    pub(crate) stored_at: Option<u64>,
+    pub(crate) hold: Hold,
+}
+impl Lease {
+    /// Take over the lease after acquiring the lease lock: cancel whatever arm the predecessor
+    /// may have asked for, and use only offers made after it.
+    ///
+    /// A predecessor that died after writing `arm = A` may not have been seen yet; cancelling
+    /// `A` makes the watcher withdraw it, so that its `latest` values never match a new arm.
+    /// `store_gap` is S/8 ([`Timing::feed_store_gap`]).
+    pub fn take(link: &mut impl Link, store_gap: u64) -> Self {
+        // Non-posted: the predecessor's stores land before this.
+        let left = LeaseWord::from_word(link.load(Word::Lease));
+        let offered = link.load(Word::SafeState) >> 4;
+        let mut floor = offered;
+        if mutant!(TakeNoCancel) || (mutant!(TakeOnlyIfLive) && left.feed == 0) {
+            floor = 0;
+        } else if mutant!(TakeWritesZero) {
+            link.store(Word::Lease, 0);
+        } else {
+            link.store(Word::Lease, LeaseWord::cancel(offered).word());
+        }
+        Self {
+            store_gap,
+            floor,
+            arm: 0,
+            feed: 0,
+            stored_at: None,
+            hold: Hold::None,
+        }
+    }
+    /// The arm held, after [`Self::poll_arm`] returned it and until a feed fails.
+    pub fn armed(&self) -> Option<u32> {
+        (self.hold == Hold::Armed).then_some(self.arm)
+    }
+
+    /// Arm within `timeout`: wait for a new offer, ask for it, and feed until it is armed.
+    pub fn arm(
+        &mut self,
+        link: &mut impl Link,
+        clock: &mut impl Clock,
+        timeout: u64,
+    ) -> Result<u32, ArmError> {
+        self.begin_arm(clock.now(), Some(timeout));
+        loop {
+            match self.poll_arm(link, clock.now()) {
+                Poll::Ready(result) => return result,
+                Poll::Pending => clock.sleep(self.store_gap),
+            }
+        }
+    }
+    /// Start arming; [`Self::poll_arm`] does the work. An arm held is given up first.
+    pub fn begin_arm(&mut self, now: u64, timeout: Option<u64>) {
+        if self.hold == Hold::Armed {
+            self.floor = self.floor.max(self.arm);
+            self.arm = 0;
+        }
+        self.hold = Hold::Arming {
+            deadline: timeout.map(|t| now.saturating_add(t)),
+        };
+    }
+    /// One look at the watcher: ask for a new offer, feed the request, or see it armed.
+    pub fn poll_arm(&mut self, link: &mut impl Link, now: u64) -> Poll<Result<u32, ArmError>> {
+        let Hold::Arming { deadline } = self.hold else {
+            return Poll::Ready(Err(ArmError::NotArming));
+        };
+        if deadline.is_some_and(|d| now >= d) {
+            self.cancel(link);
+            return Poll::Ready(Err(ArmError::Timeout));
+        }
+        if self.arm != 0 {
+            self.store_feed(link, now, false);
+        }
+        let seen = link.load(Word::SafeState);
+        let (offered, state) = (seen >> 4, SafeState::from_word(seen).map(|s| s.state));
+        if self.arm != 0 {
+            if offered == self.arm {
+                match state {
+                    Some(State::Armed) => {
+                        self.hold = Hold::Armed;
+                        return Poll::Ready(Ok(self.arm));
+                    }
+                    Some(State::Idle | State::Preparing) => return Poll::Pending,
+                    _ => {}
+                }
+            }
+            // Refused: the watcher left this arm.
+            self.floor = self.floor.max(self.arm);
+            self.arm = 0;
+        }
+        match state {
+            Some(State::Idle) if offered > self.floor => {
+                self.arm = offered;
+                self.store_feed(link, now, true);
+            }
+            Some(State::Exhausted) => {
+                self.hold = Hold::None;
+                return Poll::Ready(Err(ArmError::Exhausted));
+            }
+            _ => {}
+        }
+        Poll::Pending
+    }
+    /// Keep the arm. A call within S/8 of the last store does not store again.
+    pub fn feed(&mut self, link: &mut impl Link, now: u64) -> Result<(), Lost> {
+        if self.hold != Hold::Armed {
+            return Err(Lost(None));
+        }
+        self.store_feed(link, now, false);
+        let seen = link.load(Word::SafeState);
+        let held = SafeState {
+            arm: self.arm,
+            state: State::Armed,
+        };
+        if seen == held.word() {
+            return Ok(());
+        }
+        self.floor = self.floor.max(self.arm);
+        self.arm = 0;
+        self.hold = Hold::None;
+        Err(Lost(SafeState::from_word(seen)))
+    }
+    /// Give the arm up (or the request in flight). The watcher trips with `Disarm`.
+    pub fn disarm(&mut self, link: &mut impl Link) {
+        self.cancel(link);
+    }
+    fn cancel(&mut self, link: &mut impl Link) {
+        if self.arm != 0 {
+            link.store(Word::Lease, LeaseWord::cancel(self.arm).word());
+            link.load(Word::SafeState);
+            self.floor = self.floor.max(self.arm);
+            self.arm = 0;
+        }
+        self.hold = Hold::None;
+    }
+    /// Store the next feed. A request (`first`) always stores; any feed on a new arm asks for it.
+    fn store_feed(&mut self, link: &mut impl Link, now: u64, first: bool) {
+        let soon = self
+            .stored_at
+            .is_some_and(|at| now.wrapping_sub(at) < self.store_gap);
+        if soon && !first {
+            return;
+        }
+        self.feed = next_feed(self.feed);
+        let word = LeaseWord {
+            arm: self.arm,
+            feed: self.feed,
+        };
+        link.store(Word::Lease, word.word());
+        self.stored_at = Some(now);
+    }
+}
+
+/// The last trip record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Trip {
+    pub arm: u32,
+    pub reason: Option<Reason>,
+    /// The watcher's clock at the trip.
+    pub at: u64,
+}
+
+/// The last trip record, if one is complete and not being replaced. Needs no lock.
+///
+/// `TRIP_ARM` is read last and stored first, so a reader that saw any word of a newer record
+/// also sees its arm and refuses it. The state does not go back, so equal states around the
+/// reads mean that no record was completed in between.
+pub fn read_trip(link: &mut impl Link) -> Option<Trip> {
+    let before = link.load(Word::SafeState);
+    let reason = link.load(Word::TripReason);
+    let low = link.load(Word::TripAtLow);
+    let high = link.load(Word::TripAtHigh);
+    let arm = link.load(Word::TripArm);
+    let after = if mutant!(ReadTripOnce) {
+        before
+    } else {
+        link.load(Word::SafeState)
+    };
+    let state = SafeState::from_word(before)?;
+    let current = match state.state {
+        State::Blocked | State::Exhausted => arm == state.arm,
+        _ => arm < state.arm,
+    };
+    (before == after && current && arm != 0).then(|| Trip {
+        arm,
+        reason: Reason::from_word(reason),
+        at: u64::from(high) << 32 | u64::from(low),
+    })
+}

@@ -3,6 +3,8 @@
 
 pub mod bundle;
 pub mod note;
+#[cfg(any(test, feature = "unstable-safety"))]
+pub mod safety;
 pub mod shm;
 pub mod status;
 pub mod wake;

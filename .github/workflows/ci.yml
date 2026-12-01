@@ -46,6 +46,8 @@ jobs:
       - run: cargo clippy --locked -p rp1-hal --all-targets --features unstable-deadman -- -D warnings
       # The unstable latest-value region; its tests run without the feature.
       - run: cargo clippy --locked -p rp1-proto --lib --features unstable-latest -- -D warnings
+      # The unstable lease of the safety outputs; its tests run without the feature.
+      - run: cargo clippy --locked -p rp1-proto --lib --features unstable-safety -- -D warnings
 
   test:
     runs-on: ubuntu-latest
