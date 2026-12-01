@@ -18,6 +18,11 @@ panic = "abort"
 [profile.dev]
 panic = "abort"
 
+# The exhaustive models of rp1-proto (safety::tests) visit millions of states within a 120 s
+# limit; debug assertions and overflow checks stay on.
+[profile.test.package.rp1-proto]
+opt-level = 3
+
 [profile.release.package.pio-sm-parity]
 opt-level = "z"
 

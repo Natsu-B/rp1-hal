@@ -42,3 +42,16 @@ std::thread_local!(static ACTIVE: Cell<Option<Mutation>> = const { Cell::new(Non
 pub(crate) fn active(mutation: Mutation) -> bool {
     ACTIVE.get() == Some(mutation)
 }
+
+/// Run `f` with `mutation` switched on in this thread.
+pub(crate) fn with<R>(mutation: Option<Mutation>, f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE.set(None);
+        }
+    }
+    let _reset = Reset;
+    ACTIVE.set(mutation);
+    f()
+}
