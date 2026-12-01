@@ -620,26 +620,40 @@ SAFE_STATE  監視が書く     arm << 4 | state    0 Off, 1 Idle（arm は提�
 TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM を最初、SAFE_STATE を最後に書く
 ```
 
-- 監視（`Watcher::tick`、周期 S）: 提示は Blocked で条件が揃い、latch が 1 周期変わらず、前の提示から 1 s 以上の tick に 1 回だけ。Idle は提示と同じ arm の feed で Preparing、
-  Preparing / Armed は期限（最後に受け取った feed の tick から L）を feed より先に見て、arm 違い・取消しで抜ける。Armed に入っても `last_feed` は数え直さない。抜ける時は理由と時刻を記録して Blocked。
+- 監視（`Watcher::tick`、周期 S）: 提示は Blocked で条件が揃い、latch が 1 周期変わらず、前の提示から 1 s 以上の tick に 1 回だけ。Idle は提示と同じ arm の feed で Preparing（`PREP = A`）。
+  Preparing は latch・条件、期限（最後に受け取った feed の tick から L）、`LEASE` の順に、Armed は期限、latch・条件、`LEASE` の順に見て、arm 違い・取消しで抜ける。
+  Armed に入っても `last_feed` は数え直さない。Preparing からも Armed からも、抜ける時は `PREP = 0`、理由と時刻を記録して Blocked。
 - Linux（`Lease`）: lease lock を取ったら必ず `take`（`LEASE` を読み戻し、`SAFE_STATE` の arm A を読み、`A << 4 | 0` を書く）。以後 A より新しい提示だけを使う。
-  `arm` は提示を待って要求し、Armed まで feed する。feed は前の store から S/8 未満なら store しない。feed の番号は arm をまたいで 1..15 を回る（要求でも 1 に戻さない）。
-  `read_trip`: `SAFE_STATE` → 理由・時刻 → `TRIP_ARM` → `SAFE_STATE` の順に読み、前後の状態が同じで、Blocked なら `TRIP_ARM == arm`、他なら `TRIP_ARM < arm` の時だけ採る。
-- `Timing::feed_fits(F, M)` = `F + S/8 + S + M <= L`（誤 trip なしの条件）。
+  `SAFE_STATE` が全 1（線断）なら何も書かずに失敗する。`arm` は提示を待って要求し、Armed まで feed する。Armed のまま次の `arm` を始めると、持っている arm を先に取り消す。
+  feed は前の store から S/8 未満なら store しない。feed の番号は arm をまたいで 1..15 を回る（要求でも 1 に戻さない）。
+- `read_trip`: `SAFE_STATE` → 理由・時刻 → `TRIP_ARM` の順に読み、Blocked・Exhausted なら `TRIP_ARM == arm`、他なら `TRIP_ARM < arm` の時だけ採る。
+  `SAFE_STATE` は 1 回で足りる。記録は arm ごとに 1 回で `TRIP_ARM` は増えるだけ、最初に書いて最後に読むので、新しい記録の語を 1 つでも読めば `TRIP_ARM` も新しく、比較で落ちる。
+- `Timing::feed_fits(F, M)` = `F + S/8 + S + M <= L` かつ `8 × M < 5 × S`（誤 trip なしの条件。build の検査はこの関数を使う）。
 
 **STATIC（ホスト模型、`safety::tests`）**: 自作の幅優先列挙器で、監視の tick・前任 P・後任 Q・trip の読み手・環境の全 interleaving を、実コードを 1 アクセスずつ止めて調べる
 （5×10^6 状態・120 s・1 GiB のどれかを超えたら不合格）。行ごとに 1 つ以上の規則を外した変異で反例が出ることも試験にしている。調べた領域は次のとおりで、これより広い主張はしない。
 
+共通の縮約（全部の行）: L = 4S、prepare = 4S、1 s → 2S（提示の間隔は L・prepare と比べないので論理は同じ。提示間隔 ≫ L の比は見ていない）。
+監視だけが読む語（latch・条件・PREPARED）は tick の開始で変わる（m4 の直前だけ別に trip が入る）。Q は P の死後に 1 度だけ始まり、死なない（3 人目の引継ぎは見ていない）。
+下の「呼び出しは時間 0」は、Linux の 1 回の呼び出しの中で時間が進まないこと（止まるのは呼び出しの間、死は任意の step）。その行では、生きた client の store は発行と同じ時刻に着く。
+
 | 行 | 領域 | 結果 |
 |---|---|---|
-| A1、A2、A8（引継ぎ） | 時刻単位 S/2、L = 4S、1 s → 2S、M = S、P は任意の呼び出しで諦める・取り消す・死ぬ、Q は P の死後 | 成立 |
-| A2、A3（提示の間隔と、直前 1 周期に trip 報告が無いこと） | 同上 | 成立 |
-| A4、A7 | 同上で P だけ（死の代わりに任意の停止） | 成立 |
-| A10（後任は 1 s + prepare + 4S 以内に Armed） | 引継ぎと同じ。任意の状態から trip なし・条件成立・owner は prepare − S − M 以内・Q が毎単位動く | 成立 |
-| A9 | S/2、Linux client なし（Blocked と Idle からの記録） | 成立 |
-| A5、A6、A7（feed の余裕） | 時刻単位 S/16、P だけ、F 以内に必ず呼ぶ、owner は直ちに準備、tick の遅れは 0 か M、L ∈ {4S, 4S + M − 1}、M ∈ {0, S/8, S/2} | M < 0.75 S で成立 |
+| A1（Preparing・Armed）、A2、A8（引継ぎ） | 時刻単位 S/2、間引き S/2、M = S、呼び出しは時間 0、P と Q は任意の呼び出しで諦める・取り消す、P は死ぬ | 成立 |
+| 同上、呼び出しの中で時間が進む | 同上（Q は諦めない）、生きた client の store が遅れて着く | 成立 |
+| 同上、drain なし（読みは自分の store だけを着かせる） | 同上で trip 報告・条件の破れなし、M = S/2 | A1・A8 成立 |
+| A2、A3、A3b（直前 1 周期に trip 報告が無いこと） | 引継ぎの 1 行目と同じ | 成立 |
+| A4、A7 | S/2、P だけ、P は死ぬ（死んだ P の store が遅れて着く） | 成立 |
+| 同上、呼び出しの中で時間が進む | S/2、P だけ、P は死なず諦めない、生きた P の store が遅れて着く | 成立 |
+| A10（後任は 1 s + prepare + 4S 以内に Armed） | 引継ぎの 1 行目から Q は諦めない。任意の状態から trip なし・条件成立・owner は prepare − S − M 以内・Q が毎単位動く | 成立 |
+| A10、drain なし | trip 報告なし、P は諦めない、M = 0 | **反例**（下の前提に依存） |
+| A9 | S/2、Linux client なし（Blocked と Idle からの記録。`read_trip` は Blocked・Exhausted とそれ以外しか区別しない） | 成立 |
+| A5、A6、A7（feed の余裕） | 時刻単位 S/16、間引き S/8、P だけ、F 以内に必ず呼ぶ、owner は直ちに準備、tick の遅れは 0・M − 1・M、L ∈ {4S, 4S + M − 1}、M ∈ {0, S/8, S/2}、呼び出しは時間 0 | 成立 |
+| A5、A7（feed の一周） | 同上で L = 4S、F = S/2、M ∈ {9/16 S, 10/16 S, S}、呼び出しの中で時間が進む | M = 9/16 S で成立、10/16 S 以上で早い trip（遅い trip は無い） |
 
-- feed の余裕の式は M < 0.75 S でだけ成り立つ。tick が 0.75 S 以上遅れると 2 回の `LEASE` 読みの間に S/8 間隔の store が 15 回入り、feed 番号が一周して「feed なし」に見え、早く trip する（遅く trip することは無い）。
-- tick は k·S の格子に乗るので、式の上限に届くのは L − M + 1 が S の倍数の時だけ。L = 4S（例えば L = 100 ms、S = 20 ms）では、式はもっと余裕を残す。
-- `read_trip` の 2 回目の `SAFE_STATE` を外しても、上の A9 の領域では混ざった記録を採らない（`TRIP_ARM` を最初に書いて最後に読むことで足りている）。
-- 前提: Linux の非 posted 読みは、死んだ前任の posted 書き込みを先に着かせる（§5.1 と同じ前提、実機では未確認）。
+- 式は締まっている。M > 0 の全点で、F を式の上限より S/8 大きくすると lease が切れる（L = 4S を含む）。M = 0 では tick が k·S の格子に乗るので、上限に届くのは L − M + 1 が S の倍数の時だけ。
+- feed の番号は 15 で一周する。呼び出しは開始時に時計を読み、store はその呼び出しの中で次の呼び出しの直前まで遅れうるので、S/8 間隔の 15 回の store は 13 × S/8 に入る。
+  tick が 5/8 S 以上遅れると 2 回の `LEASE` 読みの間で番号が一周して「feed なし」に見え、早く trip する。`feed_fits` はこれを `8 × M < 5 × S` で拒む（`lease_ms = 4`、`M` = 1 ms は不可）。
+- 前提: Linux の非 posted 読みは、死んだ前任の posted 書き込みを先に着かせる（§5.1 と同じ前提、実機では未確認）。安全性（A1・A8）はこれに依らず、後任が arm するまでの時間（A10）だけが依る。
+  前提が無いと（模型の反例）、死んだ前任が残した古い語が後任の取消しの後に着いて取消しを上書きし、監視は提示 A を引っ込めない。後任は A より新しい提示を待ち続け、
+  時間の上限どころか、条件が崩れて Blocked に入るまで arm できない。
