@@ -10,9 +10,7 @@ test = false
 bench = false
 
 [dependencies]
-embedded-hal-0-2 = { package = "embedded-hal", version = "0.2.7", features = ["unproven"] }
-nb = "1"
-rp1-hal = { path = "../../rp1-hal", features = ["eh02"] }
+rp1-hal = { path = "../../rp1-hal" }
 rp1-rt = { path = "../../rp1-rt" }
 
 [build-dependencies]

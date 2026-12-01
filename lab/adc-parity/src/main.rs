@@ -1,9 +1,9 @@
-//! ADC_FIFO delivery, deadline, legacy OneShot and one-shot recovery on the internal sensor.
+//! ADC_FIFO delivery, deadline, nonblocking start and sample, and one-shot recovery on the
+//! internal sensor.
 #![no_std]
 #![no_main]
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use embedded_hal_0_2::adc::OneShot;
 use rp1_hal::{
     adc::{Error, TEMPERATURE},
     log,
@@ -131,21 +131,20 @@ fn irq_samples(adc: &mut rp1::Adc, wait: &mut WaitTimer) -> Result<(), Error> {
     Ok(())
 }
 
-fn legacy_samples(adc: &mut rp1::Adc) {
-    let mut input = TEMPERATURE;
+fn nonblocking_samples(adc: &mut rp1::Adc) {
     let counts = Counts::read();
     for i in 0..100 {
         let start = now();
-        assert_eq!(OneShot::read(adc, &mut input), Err(nb::Error::WouldBlock));
+        adc.try_start(TEMPERATURE).unwrap();
         let raw = loop {
-            match OneShot::read(adc, &mut input) {
-                Ok(raw) => break raw,
-                Err(nb::Error::WouldBlock) => assert!(now().wrapping_sub(start) <= 1_000),
-                Err(error) => panic!("legacy OneShot error: {error:?}"),
+            match adc.try_sample() {
+                Ok(Some(raw)) => break raw,
+                Ok(None) => assert!(now().wrapping_sub(start) <= 1_000),
+                Err(error) => panic!("nonblocking sample error: {error:?}"),
             }
         };
         let elapsed = now().wrapping_sub(start);
-        log!("ADC_LEGACY_SAMPLE i={i} raw={raw} us={elapsed}\n").unwrap();
+        log!("ADC_NB_SAMPLE i={i} raw={raw} us={elapsed}\n").unwrap();
     }
     let Counts {
         irq,
@@ -153,7 +152,8 @@ fn legacy_samples(adc: &mut rp1::Adc) {
         alarm,
         dropped,
     } = counts.since();
-    log!("ADC_LEGACY_END trials=100 would_block=100 irq={irq} stray={stray} alarm={alarm} dropped={dropped}\n").unwrap();
+    log!("ADC_NB_END trials=100 irq={irq} stray={stray} alarm={alarm} dropped={dropped}\n")
+        .unwrap();
 }
 
 fn faults(adc: &mut rp1::Adc, wait: &mut WaitTimer) -> Result<(), Error> {
@@ -243,7 +243,7 @@ fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let wait = &mut p.wait_timer;
     log!("ADC_PARITY_READY\n").unwrap();
     irq_samples(&mut adc, wait).unwrap();
-    legacy_samples(&mut adc);
+    nonblocking_samples(&mut adc);
     faults(&mut adc, wait).unwrap();
 
     let counts = Counts::read();

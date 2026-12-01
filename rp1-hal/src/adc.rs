@@ -470,33 +470,5 @@ pub const fn millivolts_to_millicelsius(mv: u32) -> i32 {
     27_000 - ((num + half) / 1721) as i32
 }
 
-#[cfg(feature = "eh02-adc")]
-impl<I, const N: u8> embedded_hal_0_2::adc::Channel<Adc<I>> for Input<N> {
-    type ID = u8;
-
-    fn channel() -> u8 {
-        N
-    }
-}
-
-#[cfg(feature = "eh02-adc")]
-impl<I, const N: u8> embedded_hal_0_2::adc::OneShot<Adc<I>, u16, Input<N>> for Adc<I> {
-    type Error = Error;
-
-    /// Starts on the first call and returns `WouldBlock` until the result is ready.
-    /// A different channel while a conversion is pending returns [`Error::Busy`].
-    fn read(&mut self, input: &mut Input<N>) -> nb::Result<u16, Error> {
-        match self.state {
-            State::Converting(channel) if channel == N => {
-                self.try_sample()?.ok_or(nb::Error::WouldBlock)
-            }
-            _ => {
-                self.try_start(&*input)?;
-                Err(nb::Error::WouldBlock)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests;

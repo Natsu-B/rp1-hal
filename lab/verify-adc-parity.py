@@ -37,8 +37,8 @@ def verify(text, irq_slack_us=IRQ_SLACK_US):
     none = r"irq=0 stray=0 alarm=0 dropped=0"
     read("ADC_PARITY_READY")
     samples = [sample(rf"ADC_IRQ_SAMPLE i={i} @ {irq}", 32) for i in range(100)]
-    legacy = [sample(rf"ADC_LEGACY_SAMPLE i={i} @", 10) for i in range(100)]
-    read(rf"ADC_LEGACY_END trials=100 would_block=100 {none}")
+    nonblocking = [sample(rf"ADC_NB_SAMPLE i={i} @", 10) for i in range(100)]
+    read(rf"ADC_NB_END trials=100 {none}")
 
     stray, = read(r"ADC_STRAY us=(\d+) irq=0 stray=1 alarm=0 dropped=0 lowered=1")
     require(0 <= stray <= 5, f"forced IRQ retired in {stray} µs outside [0,5]")
@@ -59,7 +59,7 @@ def verify(text, irq_slack_us=IRQ_SLACK_US):
     require(next(records, None) is None, "unexpected ADC marker after completion")
 
     raws, times = zip(*samples)
-    legacy_times = [us for _, us in legacy]
+    nb_times = [us for _, us in nonblocking]
     require(max(times) - min(times) <= 3, f"IRQ sample spread {max(times) - min(times)} µs exceeds 3")
     irq_min = min(*times, *recovery_times)
     irq_max = max(*times, *recovery_times)
@@ -73,8 +73,8 @@ def verify(text, irq_slack_us=IRQ_SLACK_US):
             f"stray_retire_us={stray} poll_us_range={poll_min}..{poll_max} recovery_us_range="
             f"{min(recovery_times)}..{max(recovery_times)} irq_poll_delta_us={delta} "
             f"irq_slack_us={irq_slack_us} overrun=1 cancel=1 result=PASS\n"
-            f"PARITY_EH02_END driver=adc trials=100 would_block=100 "
-            f"us_range={min(legacy_times)}..{max(legacy_times)} result=PASS")
+            f"PARITY_ADC_NB_END trials=100 "
+            f"us_range={min(nb_times)}..{max(nb_times)} result=PASS")
 
 
 def main():

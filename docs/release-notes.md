@@ -2,6 +2,11 @@
 
 STATIC
 
+- **Breaking. STATIC.** rp1-hal implements embedded-io 0.7 only and no longer implements
+  embedded-hal 0.2. The features `eh02`, `eh02-adc` and `embedded-io-07` are removed.
+  Depend on `embedded-io = "0.7"` for the UART stream traits. For the nonblocking UART
+  traits use `eh-nb` (embedded-hal-nb 1). For a nonblocking ADC conversion, call
+  `adc.try_start(channel)` once and then `adc.try_sample()` until it returns `Some`.
 - **Breaking. STATIC.** The platform starts in two calls, each returning
   `Result<_, platform::InitError>`. `rp1::platform::prepare(&mut core, p.platform)` runs the
   clocks, the Linux blocks, the log, the warm-start check and the endpoint quiesce and returns
@@ -304,11 +309,10 @@ Handler or masked calls fail, and a disabled IRQ or alarm is reported as an
 error. The default RX budget is 100 ms and TX uses its baud-derived FIFO budget.
 Use `with_timeout` to override the adapter budget. Zero expires immediately.
 
-Both synchronous adapters expose embedded-io 0.6 I/O and readiness. Add
-`embedded-io-07` for both 0.6 and 0.7 implementations on the same adapter.
+Both synchronous adapters expose embedded-io 0.7 I/O and readiness.
 UART read, write and flush also implement the native nonblocking serial traits
-on the raw driver and its corresponding halves with `eh-nb` or `eh02`.
-Overrun maps to `InvalidData` in both embedded-io versions.
+on the raw driver and its corresponding halves with `eh-nb`.
+Overrun maps to `InvalidData`.
 
 UART0 and UART2–4 offer immediate operations and explicit `polling()`.
 UART0's boot log sink continues to use its dedicated bounded path. UART5 is
@@ -373,7 +377,7 @@ raw IRQ field. The temperature sensor is powered during setup.
 | `adc.read(TEMPERATURE)?` | `adc.blocking(&mut p.wait_timer).read(TEMPERATURE)?` |
 | `adc.read_temperature()?` | `adc.blocking(&mut p.wait_timer).read_temperature()?`, or `adc.read_temperature_polling()?` for an explicit busy wait |
 | `adc.read(ain)?` | `adc.blocking(&mut p.wait_timer).read(&ain)?` using a typed board input, or `adc.read_polling(&ain)?` |
-| `let mut input = Input::<4>` and a completing `OneShot::read` | `let mut input = TEMPERATURE` and handle `WouldBlock` with `eh02` or `eh02-adc` |
+| `let mut input = Input::<4>` and a completing `OneShot::read` | `adc.try_start(TEMPERATURE)?`, then `adc.try_sample()?` until it returns `Some` |
 | `adc.free()` | `adc.try_free()`, with ownership retained on error. If needed, use `adc.try_cancel()` until recovery succeeds. |
 | `token.init(clocks)?` converting to `adc::Error` | Preserve `adc::InitFailure` or its recovery owner in the caller's error. |
 

@@ -13,8 +13,8 @@ NONE = "irq=0 stray=0 alarm=0 dropped=0"
 def transcript():
     rows = ["ADC_PARITY_READY"]
     rows += [f"ADC_IRQ_SAMPLE i={i} raw=777 us=19 {IRQ}" for i in range(100)]
-    rows += [f"ADC_LEGACY_SAMPLE i={i} raw=777 us=8" for i in range(100)]
-    rows += [f"ADC_LEGACY_END trials=100 would_block=100 {NONE}"]
+    rows += [f"ADC_NB_SAMPLE i={i} raw=777 us=8" for i in range(100)]
+    rows += [f"ADC_NB_END trials=100 {NONE}"]
     rows += ["ADC_STRAY us=2 irq=0 stray=1 alarm=0 dropped=0 lowered=1"]
     for i in range(10):
         rows += [f"ADC_TIMEOUT i={i} us=1012 irq=0 stray=0 alarm=1 dropped=1",
@@ -32,7 +32,7 @@ class VerifyAdc(unittest.TestCase):
     def test_complete_trace(self):
         result = verify(transcript())
         self.assertIn("trials=100 irq=100 unexpected_adc_irq=0", result)
-        self.assertIn("PARITY_EH02_END driver=adc", result)
+        self.assertIn("PARITY_ADC_NB_END trials=100", result)
 
     def test_two_sided_timing_bounds(self):
         for original, replacement in [("us=19", "us=2"), ("us=19", "us=33"),

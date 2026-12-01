@@ -12,7 +12,6 @@ bench = false
 
 [dependencies]
 embedded-hal = "1"
-embedded-io = "0.6"
 rp1-hal = { path = "../../rp1-hal" }
 rp1-rt = { path = "../../rp1-rt" }
 

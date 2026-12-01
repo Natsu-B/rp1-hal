@@ -27,11 +27,9 @@ the default 1 ms timeout. Both the IRQ and explicit polling entry points
 require unmasked thread mode. A caller without a wait alarm can use
 `adc.read_polling(TEMPERATURE)` or `adc.read_temperature_polling()`.
 
-Enable `rp1-hal/eh02` (the `eh02-adc` feature still works) for embedded-hal
-0.2 `OneShot`. Use `let mut input = TEMPERATURE`. The first trait call starts
-a conversion and returns `WouldBlock`. Subsequent calls for the same channel
-return `WouldBlock` until the result is ready. A different channel gets
-`Busy` while the conversion is owned. External AIN0–3 require board-issued
+For a nonblocking conversion, `adc.try_start(TEMPERATURE)` starts one
+conversion and `adc.try_sample()` returns `Ok(None)` until the result is
+ready. A pending conversion keeps its channel. External AIN0–3 require board-issued
 `Input<N>` tokens. The CM5 declaration provides the internal sensor.
 
 ## Ownership
@@ -105,9 +103,11 @@ The PAC also describes FCS, FIFO and INTR/INTE/INTF/INTS.
 
 **HW · 2026-11-28.** During Linux startup on proc0, the IRQ52 parity
 fixture measured 26–27 µs for 100 internal temperature reads, 6–7 µs
-for legacy OneShot, 7–8 µs for explicit polling and 1,012–1,013 µs
-for a 1 ms timeout with the completion suppressed. These measure calls
-from entry through return.
+for the embedded-hal 0.2 `OneShot` (since removed), 7–8 µs for explicit
+polling and 1,012–1,013 µs for a 1 ms timeout with the completion
+suppressed. These measure calls from entry through return. The fixture now
+measures `try_start` and `try_sample` in place of `OneShot` (`ADC_NB_*`),
+not yet on hardware.
 
 Historical polling measurements, HW (2026-10-29, cold boot ×3, lab `shm-firmware` declaring `ADC` on proc0):
 

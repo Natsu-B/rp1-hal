@@ -30,6 +30,13 @@ jobs:
       - name: Examples are independent of lab
         run: |
           if git grep -nE 'feature *= *"|^\[features\]|lab/' -- examples ':!*.md'; then exit 1; fi
+      # embedded-hal 0.2 and embedded-io 0.6 were removed for 1.0. No manifest may name either,
+      # and embedded-io 0.6 may not come back through a dependency. (cortex-m 0.7, under
+      # rp1-pac, still depends on embedded-hal 0.2 for its own delay type.)
+      - name: No embedded-hal 0.2 or embedded-io 0.6
+        run: |
+          if git grep -nE 'embedded-io.*"0\.6|embedded-hal.*"0\.2' -- '*Cargo.toml'; then exit 1; fi
+          if awk '/^name = /{n=$3} /^version = /{print n, $3}' Cargo.lock | grep '^"embedded-io" "0\.6\.'; then exit 1; fi
 
   clippy:
     runs-on: ubuntu-latest
@@ -41,7 +48,7 @@ jobs:
       # The workspace's default-members are the crates that build for the host; firmware-only
       # crates such as irq-proof use thumbv7m inline assembly and are left out.
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo clippy --locked -p rp1-hal --all-targets --features eh02,eh-nb,embedded-io-07 -- -D warnings
+      - run: cargo clippy --locked -p rp1-hal --all-targets --features eh-nb -- -D warnings
       # The dead-man SM is public only for its lab probe.
       - run: cargo clippy --locked -p rp1-hal --all-targets --features unstable-deadman -- -D warnings
       # The unstable latest-value region; its tests run without the feature.
@@ -58,7 +65,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Includes the trybuild UI tests and rp1-build's no_local_paths check.
       - run: cargo test --locked --workspace
-      - run: cargo test --locked -p rp1-hal --features eh02,eh-nb,embedded-io-07
+      - run: cargo test --locked -p rp1-hal --features eh-nb
       - run: "cargo test --locked -p rp1-hal --lib --features unstable-ring-dma dma::"
 
   # The firmware configurations of lab/README.md's size tables. `cargo rp1 build` fails when

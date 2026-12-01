@@ -24,7 +24,7 @@ uart3 = []
 uart4 = []
 
 [dependencies]
-embedded-io = "0.6"
+embedded-io = "0.7.1"
 rp1-hal = { path = "../../rp1-hal" }
 rp1-link = { path = "../../rp1-link", optional = true }
 rp1-rt = { path = "../../rp1-rt" }
