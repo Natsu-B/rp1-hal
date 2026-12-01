@@ -540,8 +540,10 @@ pub(crate) fn reset_all_lines() {
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 pub(crate) fn mask_for_park() {
+    // The SCMI server's line: IRQ57 on either core, enabled only on proc0, which serves.
+    const SCMI_LINE: u8 = crate::pac::Interrupt::PROC_MISC as u8;
     mask_for_park_with(crate::cpu::set_basepri, || {
-        Nvic(Hardware).keep_scmi_on_park()
+        Nvic(Hardware).keep_scmi_on_park(SCMI_LINE)
     });
     crate::cpu::sync();
 }
@@ -596,12 +598,12 @@ impl<R: Registers> Nvic<R> {
             .write_byte(IPR + usize::from(irq), priority::encode(priority.0));
     }
 
+    /// Promotes the SCMI server's `line` to the fault priority if it is enabled and not active.
     #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
-    fn keep_scmi_on_park(&self) {
-        const IRQ: u8 = crate::pac::Interrupt::PROC_MISC as u8;
+    fn keep_scmi_on_park(&self, line: u8) {
         const IABR: usize = 0xe000_e300;
-        if self.is_enabled(IRQ) && !self.read_bit(IABR, IRQ) {
-            self.set_priority(IRQ, Priority(priority::FAULT));
+        if self.is_enabled(line) && !self.read_bit(IABR, line) {
+            self.set_priority(line, Priority(priority::FAULT));
         }
     }
 
@@ -645,16 +647,31 @@ mod tests {
     fn parking_promotes_only_an_enabled_inactive_scmi_line() {
         const IRQ: u8 = crate::pac::Interrupt::PROC_MISC as u8;
         let nvic = Nvic(Fake::default());
-        nvic.keep_scmi_on_park();
+        nvic.keep_scmi_on_park(IRQ);
         assert!(nvic.0.writes.take().is_empty());
         nvic.enable(IRQ);
         nvic.0.writes.take();
-        mask_for_park_with(|mask| assert_eq!(mask, 0x40), || nvic.keep_scmi_on_park());
+        mask_for_park_with(
+            |mask| assert_eq!(mask, 0x40),
+            || nvic.keep_scmi_on_park(IRQ),
+        );
         assert_eq!(nvic.0.writes.take(), [(IPR + usize::from(IRQ), 0x20, 1)]);
         nvic.write_bit(0xe000_e300, IRQ);
         nvic.0.writes.take();
-        nvic.keep_scmi_on_park();
+        nvic.keep_scmi_on_park(IRQ);
         assert!(nvic.0.writes.take().is_empty());
+    }
+
+    #[test]
+    fn parking_promotes_the_line_it_is_given() {
+        const SCMI: u8 = crate::pac::Interrupt::PROC_MISC as u8;
+        const OTHER: u8 = 1;
+        let nvic = Nvic(Fake::default());
+        nvic.enable(SCMI);
+        nvic.enable(OTHER);
+        nvic.0.writes.take();
+        nvic.keep_scmi_on_park(OTHER);
+        assert_eq!(nvic.0.writes.take(), [(IPR + usize::from(OTHER), 0x20, 1)]);
     }
 
     #[derive(Default)]
