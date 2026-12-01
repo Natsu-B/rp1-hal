@@ -162,12 +162,24 @@ pub fn report_trip(io: &mut impl Io, pins: &Pins, me: usize) {
     force(io, pins);
 }
 
-/// The fault handler's first action (`status::finish`): FORCE, then the core's terminal state.
+/// The fault handler's first action (`status::finish`): the core's terminal state, DSB, FORCE.
+///
+/// The state lands before the FORCE, like a trip report's latch: a release whose RUN words
+/// overwrite this FORCE finds the state at m4. With the FORCE first, such a release could end
+/// Armed with EN on until the watcher's next tick.
 pub fn fault(io: &mut impl Io, pins: &Pins, me: usize) {
     io.mask();
-    force(io, pins);
-    io.store(Word::State(me), CoreState::Fault.word());
-    io.dsb();
+    if mutant!(FaultForceFirst) || mutant!(FaultForceAround) {
+        force(io, pins);
+    }
+    if !mutant!(FaultForceFirst) {
+        io.store(Word::State(me), CoreState::Fault.word());
+        io.dsb();
+        force(io, pins);
+    } else {
+        io.store(Word::State(me), CoreState::Fault.word());
+        io.dsb();
+    }
 }
 
 fn latches(io: &mut impl Io) -> [u32; 2] {
@@ -181,7 +193,9 @@ fn running(io: &mut impl Io) -> bool {
 /// The watcher's FORCE: `PERMIT = 0` first, so the owner stops driving, then the outputs.
 pub fn monitor_force(io: &mut impl Io, pins: &Pins) {
     io.store(Word::Permit, 0);
-    force(io, pins);
+    if !mutant!(TripWithoutForce) {
+        force(io, pins);
+    }
 }
 
 /// The release of `arm` (m2–m5), once the watcher saw `PREPARED == arm`, the latches equal to

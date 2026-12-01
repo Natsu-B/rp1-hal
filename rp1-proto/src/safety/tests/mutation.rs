@@ -47,7 +47,7 @@ pub(crate) enum Mutation {
     PermitBeforeRelease,
     /// B3: the owner drives a snapshot of another arm (d2).
     NoSnapshotCheck,
-    /// B3: the owner does not read `PERMIT` again after computing the command (d4).
+    /// B3b: the owner does not read `PERMIT` again after computing the command (d4).
     NoPermitRecheck,
     /// B4: `PREPARED` does not wait for the settle time (p3).
     NoSettle,
@@ -61,6 +61,12 @@ pub(crate) enum Mutation {
     ReleaseEnableFirst,
     /// B7: FORCE writes CTRL through the SET alias.
     ForceAlias,
+    /// B2: the watcher's FORCE stores `PERMIT = 0` only.
+    TripWithoutForce,
+    /// B9: the fault handler forces before it stores its state (the order before M2b's review).
+    FaultForceFirst,
+    /// B9, an alternative evaluated: FORCE, the state, DSB, FORCE again.
+    FaultForceAround,
 }
 
 std::thread_local!(static ACTIVE: Cell<Option<Mutation>> = const { Cell::new(None) });

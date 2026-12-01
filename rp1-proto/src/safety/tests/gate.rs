@@ -206,7 +206,7 @@ fn a_report_reaches_the_latch_before_the_force() {
 }
 
 #[test]
-fn the_fault_handler_forces_before_its_state() {
+fn the_fault_handler_stores_its_state_before_the_force() {
     let mut bench = Bench::running();
     fault(&mut bench, &PINS, 0);
     let state = bench
@@ -219,7 +219,13 @@ fn the_fault_handler_forces_before_its_state() {
         .iter()
         .position(|a| *a == Access::Read(EN.ctrl()))
         .unwrap();
-    assert!(readback < state);
+    let dsb = bench.log.iter().position(|a| *a == Access::Dsb).unwrap();
+    let first_force = bench
+        .log
+        .iter()
+        .position(|a| matches!(a, Access::Write(..)))
+        .unwrap();
+    assert!(state < dsb && dsb < first_force && first_force < readback);
 }
 
 #[test]
