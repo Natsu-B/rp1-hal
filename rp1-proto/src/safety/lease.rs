@@ -167,7 +167,10 @@ impl Timing {
         self.period / 8
     }
     /// Whether feeding at most `feed` apart never lets the lease expire while every tick enters
-    /// at most `delay` late: `feed + S/8 ≤ L − S − delay`, and `8 × delay < 5 × S`.
+    /// at most `delay` late: `feed + S/8 ≤ L − S − delay`, and `8 × delay < 5 × S`. `feed` is
+    /// the longest interval between feed stores as they are issued, preemption of the calling
+    /// thread included. This function is the rule; the build check that will use it is not
+    /// written yet.
     ///
     /// The watcher saw a feed at τ1. The next store is at most `feed + S/8` later (a call that
     /// comes too soon does not store), the next tick sees it at most `S + delay` after that, and
@@ -515,8 +518,9 @@ impl Lease {
     /// `store_gap` is S/8 ([`Timing::feed_store_gap`]). `Err(Down)` without a store if
     /// `SAFE_STATE` reads all ones.
     pub fn take(link: &mut impl Link, store_gap: u64) -> Result<Self, Down> {
-        // Non-posted: the predecessor's stores land before this (design §3.3). Only the time
-        // to arm rests on it; the host model holds A1 and A8 without it.
+        // Non-posted: the predecessor's stores land before this, if posted writes of different
+        // processes arrive in the order they were issued (unverified on hardware). Only the
+        // time to arm rests on it; the host model holds A1 and A8 without it.
         let left = LeaseWord::from_word(link.load(Word::Lease));
         let state = link.load(Word::SafeState);
         // All ones: no memory answered. Nothing is written over a dead link.
@@ -612,7 +616,8 @@ impl Lease {
         }
         Poll::Pending
     }
-    /// Keep the arm. A call within S/8 of the last store does not store again.
+    /// Keep the arm. A call within S/8 of the last store does not store again. `now` is read
+    /// after the previous call returned.
     pub fn feed(&mut self, link: &mut impl Link, now: u64) -> Result<(), Lost> {
         if self.hold != Hold::Armed {
             return Err(Lost(None));

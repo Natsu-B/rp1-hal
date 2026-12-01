@@ -8,8 +8,9 @@
 //!   the trip record when no reader exists) join the next visible one.
 //! - **Stores.** `LEASE` stores enter the client's FIFO and land in order, at any moment, or when
 //!   a Linux load comes (non-posted). With `drain_all` a load lands the stores of every client:
-//!   the predecessor is dead when the successor starts, so its stores were issued earlier
-//!   (design §3.3). Without it only the loading client's own. The watcher's stores are seen in
+//!   the predecessor is dead when the successor starts, so its stores were issued earlier, and
+//!   posted writes of different processes are taken to arrive in the order they were issued (an
+//!   unverified hardware premise). Without it only the loading client's own. The watcher's stores are seen in
 //!   program order.
 //! - **Time** is an integer: one unit = S/2 in the rows of the takeover, offers, feeds, calm and
 //!   trips (S/8 does not fit the limits), S/16 in the feed margin lattice. Tick k is due at k·S
@@ -1519,8 +1520,11 @@ fn a1_a2_a8_hold_when_calls_stop_inside() {
 fn a1_a8_hold_without_the_drain_premise() {
     passes("weak drain", Config::WEAK);
 }
-/// A10 rests on the premise that a non-posted load lands the dead predecessor's stores: without
-/// it P's request can land after Q's cancel and arm the old offer, and Q waits past the bound.
+/// A10 rests on the premise that posted writes of different processes arrive in the order they
+/// were issued. Without it: P stores its take-cancel and dies before the store lands; Q reads
+/// Idle(A) and cancels A; then P's stale word lands and overwrites the cancel. The watcher stays
+/// Idle(A), and Q, waiting for an offer newer than A, waits without bound. Liveness only: A1
+/// and A8 hold without the premise (`a1_a8_hold_without_the_drain_premise`).
 #[test]
 fn a10_rests_on_the_drain_premise() {
     caught_with(None, Config::CALM_WEAK, "A10");
@@ -1548,11 +1552,10 @@ fn a9_a_reader_takes_only_one_trip_record() {
 }
 
 /// A5/A6 on a grid of S/16 (S = 16 units, S/8 = 2): only P, which never dies and calls at
-/// most `feed` apart; no trip, the conditions hold, the owner prepares at once, and a tick
-/// enters 0 or exactly M late (the worst case of the margin is a tick at 0 followed by one at
-/// M, S + M later). A4 and A7
-/// are checked too: with M = S a tick can come 2S = 16 stores after the last, so the feed
-/// cycle of 15 wraps between two loads of `LEASE`.
+/// most `feed` apart (a call takes no time, so this is also the distance of its stores); no
+/// trip, the conditions hold, the owner prepares at once, and a tick enters 0, M − 1 or M late:
+/// the worst case takes the feed in a tick M − 1 late, misses the next store in one 0 late and
+/// finds the deadline passed in one M late. A4 and A7 are checked too.
 fn margin(lease: u64, delay: u64, feed: u64) -> Config {
     let period = 16;
     Config {
@@ -1581,11 +1584,10 @@ fn margin_feed(lease: u64, delay: u64) -> u64 {
         .last()
         .unwrap()
 }
-/// The lattice: M below 0.75 S (beyond it the feed cycle can wrap, see below), and for each M
-/// the design's L = 4S and L = 4S + M − 1. Ticks stay on the k·S grid, so the time between the
-/// tick that took a feed and the one that finds the deadline passed is a whole number of
-/// periods plus at most M. The formula's linear bound is reached only where L − M + 1 is a
-/// multiple of S; at L = 4S it leaves more room.
+/// The lattice: M ∈ {0, S/8, S/2}, all below 5/8 S (from there the feed cycle can wrap, see
+/// below), and for each M the design's L = 4S and L = 4S + M − 1. The formula is tight wherever
+/// a tick can be late (M > 0), L = 4S included: S/8 more trips. With M = 0 the ticks sit on the
+/// k·S grid, and the bound is reached only where L − M + 1 is a multiple of S.
 fn lattice() -> Vec<(u64, u64, u64)> {
     let mut points = Vec::new();
     for delay in [0, 2, 8] {
@@ -1644,10 +1646,6 @@ fn a6_the_margin_is_exact_to_the_grid() {
         );
     }
 }
-/// A tick 0.75 S late or more leaves room for 15 stores 2 apart between two loads of `LEASE`:
-/// the feed cycle comes back to the value the watcher saw last, the feed looks absent, and the
-/// lease trips early (design §3.4). So A5 holds only for M < 0.75 S, even with F far inside the
-/// margin. 11/16 S still holds.
 /// A5 run with time passing inside P's calls: a store may wait in its call until the next.
 fn stalls(delay: u64) -> Config {
     Config {
