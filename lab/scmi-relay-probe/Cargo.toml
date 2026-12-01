@@ -1,0 +1,25 @@
+[package]
+name = "scmi-relay-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "scmi-relay-probe"
+test = false
+bench = false
+
+[dependencies]
+rp1-hal = { path = "../../rp1-hal" }
+rp1-rt = { path = "../../rp1-rt" }
+rp1-proto = { path = "../../rp1-proto" }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }
+
+# No doorbell, gpio_irq, startup_doorbell, host_irq or custom handler on either core: bank-0
+# bit 27 and lines 0 and 1 of both cores are unused by the image.
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }

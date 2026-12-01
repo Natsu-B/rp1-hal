@@ -551,6 +551,13 @@ legacy manifest is added or removed without its row.
 alarm on proc0 in clk_sys cycles, under three proc1 conditions, while Linux reads its clocks.
 It has not been run on hardware.
 
+## Relay line from proc0 to proc1 (STATIC / HW 未検証)
+
+[`scmi-relay-probe`](scmi-relay-probe/README.md) forces IO_BANK1 and IO_BANK0 `PROC1_INTF` from
+proc0, before and after the PCIe link, and records which proc1 line becomes pending and whether the
+bank's MSI-X source rises; then a handler loop on proc1 under SCMI load, and proc1's own line 57.
+It has not been run on hardware.
+
 ## PWM loopback diagnostic (STATIC / HW 未検証)
 
 `pwm-loopback` is a separate, focused firmware example. See [the PWM API, register evidence

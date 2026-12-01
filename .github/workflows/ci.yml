@@ -125,6 +125,7 @@ jobs:
           - { package: scmi-starvation }
           - { package: scmi-latency }
           - { package: scmi-latency, name: boot-sram, features: --features boot-sram }
+          - { package: scmi-relay-probe }
           - { package: irq-priority }
           - { package: shm-firmware, name: default }
           - { package: shm-firmware, name: none, features: --no-default-features }
@@ -180,6 +181,9 @@ jobs:
         run: |
           arm-none-eabi-objdump -t -C target/thumbv7m-none-eabi/release/scmi-latency |
             awk -f lab/scmi-latency/check-placement.awk
+      - name: Check the relay probe's write set
+        if: matrix.package == 'scmi-relay-probe'
+        run: python3 lab/scmi-relay-probe/static_check.py target/thumbv7m-none-eabi/release/scmi-relay-probe
       - name: Inspect the configurable-fault startup priority
         if: matrix.package == 'irq-priority'
         run: python3 lab/irq-priority/check-startup.py target/thumbv7m-none-eabi/release/irq-priority
