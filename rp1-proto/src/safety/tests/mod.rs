@@ -5,6 +5,7 @@ extern crate std;
 
 pub(crate) mod explore;
 mod gate;
+mod gate_model;
 mod lease;
 mod lease_model;
 pub(crate) mod mutation;

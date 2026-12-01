@@ -7,7 +7,7 @@
 //! visible one. The code must be deterministic in its loads and its arguments.
 
 /// The most loads one call makes.
-pub(crate) const LOADS: usize = 6;
+pub(crate) const LOADS: usize = 24;
 
 /// A call in progress: how many visible accesses it did and what its loads returned. `K`
 /// says what a loaded value is, for the model's normal form.
