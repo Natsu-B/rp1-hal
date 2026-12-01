@@ -33,11 +33,28 @@ STATIC
   `platform::scmi_stats(&sys.pcie)` and `sys.scmi.deferred(|| ...)` replaces
   `platform::with_scmi_deferred(&sys.pcie, || ...)`, with the same context check, the same
   `Result` and the same budget. The two `&Pcie` functions are removed.
+- **Breaking. STATIC.** `rp1_rt::Proc1Launcher::launch` returns `Result<Launched, LaunchError>`.
+  `Launched` is a proof that proc1 left reset; it carries no time.
+- **Breaking. STATIC.** The SCMI names live in `rp1_hal::scmi`: `scmi::{ScmiState, ScmiStats,
+  scmi_state}` replace `platform::{ScmiState, ScmiStats, scmi_state}`, next to `scmi::Scmi`.
+- **Lab only. STATIC, host-modelled; not run on hardware.** rp1-hal's feature
+  `unstable-scmi-proc1` is the serving-core switch until a declaration exists: proc1 serves SCMI
+  on IO_BANK1's line, and proc0's IRQ57 relays each request to it by forcing IO_BANK1
+  `PROC1_INTF` bit 0 (the R2-0 probe showed that force reaching proc1 on 2 of 2 cold boots). The
+  feature changes the platform API: `prepared.start(launched, &mut wait_timer)` waits at most
+  10 ms for proc1's server and fails with `InitError::ScmiNotReady` (LTSSM enable stays 0) if
+  proc1 refused the line or did not report; `sys.scmi` is then a `ScmiRelay` (`relays`, `state`,
+  `deferred`), and proc1's `Scmi::<Proc1>` has `stats` and `deferred`. Without the feature the
+  images and IRQ57's code are those of the previous release (all 69 CI images compared).
+- `#[rp1_rt::resident(isram)]` places a resident function first in `.isram` (both cores load
+  it), and `#[rp1_rt::resident(shared)]` a `SharedSafe` static in `.shared`. `cargo rp1 check`
+  also counts the functions resident code reaches through any number of direct calls and prints
+  that count against the `resident_reach` baseline of a `budgets.toml` row (a warning, not a
+  failure: the count differs between images).
 - `#[rp1_rt::resident]` is a placement mark for the part a later application reload must
   leave in place. Reload is not implemented, and nothing keeps running through one; the mark
   only chooses sections. **STATIC:** a function goes to `.text.rp1_cold.rp1_resident.<name>`,
-  first in `.text.cold` in shared SRAM, and a `static` to `.bss.rp1_resident.<name>`. A resident
-  function in ISRAM is not supported. The SCMI server's code (IRQ57 handler, `serve`,
+  first in `.text.cold` in shared SRAM, and a `static` to `.bss.rp1_resident.<name>`. The SCMI server's code (IRQ57 handler, `serve`,
   `Server::answer`) and the PERSTn detector (IRQ53) carry the mark. The server state does not,
   because its own section changes IRQ57's code at opt-level "z". The attribute is hidden from
   the documentation: rp1-hal and generated code use it, applications have no use for it yet.
