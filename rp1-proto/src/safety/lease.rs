@@ -10,20 +10,6 @@
 //! each do a few word accesses and never wait; [`Lease::arm`] is the blocking form.
 use core::task::Poll;
 
-/// A rule that a host test switches off to show that the model catches its absence.
-#[cfg(test)]
-macro_rules! mutant {
-    ($name:ident) => {
-        crate::safety::tests::mutation::active(crate::safety::tests::mutation::Mutation::$name)
-    };
-}
-#[cfg(not(test))]
-macro_rules! mutant {
-    ($name:ident) => {
-        false
-    };
-}
-
 /// Bits of an arm generation. The watcher offers them in order and never offers one twice.
 pub const ARM_BITS: u32 = 28;
 /// The last arm generation. After it the watcher stays [`State::Exhausted`].
@@ -268,6 +254,10 @@ impl Watcher {
         }
         let latches = [io.latch(0), io.latch(1)];
         let conditions = io.conditions();
+        if mutant!(AckedAtRelease) && self.state == State::Preparing {
+            // The grant taken from the latches at the release instead of at the offer.
+            self.acked = latches;
+        }
         let seen = core::mem::replace(&mut self.seen, latches);
         let broken = if latches != self.acked {
             Some(Reason::Latch)

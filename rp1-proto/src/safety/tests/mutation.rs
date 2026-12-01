@@ -37,6 +37,30 @@ pub(crate) enum Mutation {
     /// A10 without the drain premise: the successor does not cancel again an old arm that is
     /// still offered or held.
     NoRecancel,
+    /// B1: the backstop does not force a report the grant does not cover.
+    NoBackstop,
+    /// B2/B5: the release does not load the latches and states again after the RUN words (m4).
+    NoRecheck,
+    /// B2: the owner prepares without applying IDLE (p1).
+    NoIdle,
+    /// B2: `PERMIT = A` before the RUN words (m2) instead of last.
+    PermitBeforeRelease,
+    /// B3: the owner drives a snapshot of another arm (d2).
+    NoSnapshotCheck,
+    /// B3: the owner does not read `PERMIT` again after computing the command (d4).
+    NoPermitRecheck,
+    /// B4: `PREPARED` does not wait for the settle time (p3).
+    NoSettle,
+    /// B5: the release takes the latches it sees in Preparing as the grant.
+    AckedAtRelease,
+    /// B6: the backstop forces on a stall without reporting a trip.
+    NoStallReport,
+    /// B7: FORCE stores EN last.
+    ForceEnableLast,
+    /// B7: RELEASE stores EN first.
+    ReleaseEnableFirst,
+    /// B7: FORCE writes CTRL through the SET alias.
+    ForceAlias,
 }
 
 std::thread_local!(static ACTIVE: Cell<Option<Mutation>> = const { Cell::new(None) });
