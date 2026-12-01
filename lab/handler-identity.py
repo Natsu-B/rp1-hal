@@ -199,18 +199,21 @@ class Elf:
 
     def contents(self, start, end, depth, found=None):
         """A hash of the bytes in `start..end`, with each aligned word that is an image address
-        normalised (`depth` levels)."""
+        normalised (`depth` levels). Other bytes are hashed one by one, so the same bytes at
+        another alignment (a string that moved by a byte) hash the same."""
         _, base, data = self.section(start)
         data = data[start - base : end - base] if data else b""
         out, i = [], 0
         while i < len(data):
             if (start + i) % 4 == 0 and i + 4 <= len(data):
                 word = int.from_bytes(data[i : i + 4], "little")
-                out.append((self.describe(word, depth - 1, found) if depth else None) or f"{word:#x}")
-                i += 4
-            else:
-                out.append(f"{data[i]:02x}")
-                i += 1
+                described = self.describe(word, depth - 1, found) if depth else None
+                if described:
+                    out.append(described)
+                    i += 4
+                    continue
+            out.append(f"{data[i]:02x}")
+            i += 1
         return hashlib.sha1(" ".join(out).encode()).hexdigest()[:12]
 
     def describe(self, value, depth=3, found=None):

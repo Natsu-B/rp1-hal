@@ -63,6 +63,7 @@ unreached:
 __rp1_p0_PCIE_OUT:
   ldr r0, =table
   ldr r1, =.Lanon.loc.1
+  ldr r2, =text + 4
   {pcie}
   bx lr
   .ltorg
@@ -89,6 +90,9 @@ table:
   .word {column}
 .size .Lanon.loc.1, 16
 file: .ascii "rp1-hal/src/a.rs"
+.section .rodata.text,"a"
+.space {text_pad}
+text: .ascii "OSPMFifo    NoConversion"
 .section .bss.state,"aw",%nobits
 .space {bss_pad}
 .type state,%object
@@ -97,7 +101,7 @@ state: .space 8
 """
 BASE = dict(
     mmio="0x40008008", pad=2, helper="adds r0, #1", helper_name="helper", unreached="nop", bss_pad=4,
-    pcie="nop", pointed="adds r0, #4", table_value="0x1234", line=10, column=5,
+    pcie="nop", pointed="adds r0, #4", table_value="0x1234", line=10, column=5, text_pad=0,
 )
 # Two objects, each with a local function `dup`; the first object's comes first. The second
 # object's `twin` branches to its own `dup`, which is `dup#2` in the image.
@@ -276,6 +280,17 @@ class HandlerIdentity(unittest.TestCase):
         self.assertIn("LOCATION_LINES_ONLY", text)
         self.assertIn("-.word\tLocation(rp1-hal/src/a.rs:10:5)+0x0", text)
         self.assertIn("location_lines_only=1", text)
+
+    def test_unnamed_bytes_hash_the_same_at_another_alignment(self):
+        out = io.StringIO()
+        new = build(self.dir.name, "new", text_pad=1)
+        self.assertTrue(identity.compare(self.base, new, ["__rp1_p0_PCIE_OUT"], out), out.getvalue())
+        out = io.StringIO()
+        new = build(self.dir.name, "new", text_pad=1).read_bytes()
+        changed = new.replace(b"OSPMFifo", b"OSPMFifa")
+        path = Path(self.dir.name, "changed.elf")
+        path.write_bytes(changed)
+        self.assertFalse(identity.compare(self.base, path, ["__rp1_p0_PCIE_OUT"], out))
 
     def test_a_location_column_is_never_allowed(self):
         new = build(self.dir.name, "new", column=6)
