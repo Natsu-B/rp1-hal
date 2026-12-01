@@ -1,5 +1,6 @@
 #![doc = include_str!("../../docs/pio.md")]
 
+mod deadman;
 mod fifo;
 mod irq_wait;
 mod program;
@@ -7,6 +8,11 @@ mod sm;
 
 #[cfg(feature = "pio-asm")]
 pub use ::pio::{pio_asm, pio_file};
+#[cfg(feature = "unstable-deadman")]
+pub use deadman::{
+    DeadMan, DeadManError, DeadManFailure, DeadManProgram, Feed, Rearm, dead_man_bound,
+    dead_man_token,
+};
 pub(crate) use fifo::level as fifo_level;
 pub use fifo::{Buffers, Polling, Rx, Tx, WaitError};
 #[cfg(test)]
@@ -16,8 +22,8 @@ pub use pio_core::Program;
 pub use program::{InstallError, InstalledProgram};
 pub(crate) use sm::{AUTOPULL, INSTR, Machine, PINCTRL, SHIFTCTRL, SIDESET_COUNT};
 pub use sm::{
-    BuildError, InitialOutput, PIOBuilder, Pins, Running, ShiftDirection, StateMachine, Stopped,
-    SyncStart,
+    BuildError, InitialOutput, MovStatus, PIOBuilder, Pins, Running, ShiftDirection, StateMachine,
+    Stopped, SyncStart,
 };
 
 use crate::{Error, FreeError, TIMER_RAWL, clocks::Clocks, read, write};

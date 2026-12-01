@@ -17,6 +17,8 @@ pub(crate) const PINCTRL: usize = 20;
 pub(crate) const AUTOPULL: u32 = 1 << 17;
 pub(crate) const SIDESET_COUNT: u32 = 7 << 29;
 
+const EXEC_STALLED: u32 = 1 << 31;
+
 const RXSTALL: u32 = 1 << 0;
 const RXUNDER: u32 = 1 << 8;
 const TXOVER: u32 = 1 << 16;
@@ -115,6 +117,35 @@ pub enum BuildError {
     PinRange,
     UnownedPin,
     IrqFlag,
+    /// The program reads `STATUS` without [`PIOBuilder::mov_status`], or the level is outside
+    /// `1..=capacity` of the selected FIFO.
+    MovStatus,
+    /// EXECCTRL (bit 31 excepted) or SHIFTCTRL read back differently from what was written.
+    /// The SM and its pins are released before the error is returned.
+    Readback,
+}
+
+/// What `MOV x, STATUS` reads: all ones while the selected FIFO holds fewer than `n` words,
+/// otherwise all zeros. RP1 encodes it as EXECCTRL STATUS_SEL (bit 5) and STATUS_N (bits 0–4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MovStatus {
+    TxLessThan(u8),
+    RxLessThan(u8),
+}
+
+impl MovStatus {
+    /// The EXECCTRL bits 5..0 if `n` is a level the FIFO can both reach and leave.
+    pub(super) fn bits(self, buffers: Buffers) -> Result<u32, BuildError> {
+        let (select, n, capacity) = match self {
+            Self::TxLessThan(n) => (0, n, buffers.capacity(false)),
+            Self::RxLessThan(n) => (1, n, buffers.capacity(true)),
+        };
+        // 0 is never true and a level above the capacity is always true.
+        if n == 0 || n > capacity {
+            return Err(BuildError::MovStatus);
+        }
+        Ok(select << 5 | u32::from(n))
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -181,6 +212,7 @@ pub struct PIOBuilder<'program, 'pio> {
     autopush: bool,
     autopull: bool,
     buffers: Buffers,
+    mov_status: Option<MovStatus>,
 }
 
 macro_rules! builder_options {
@@ -213,6 +245,7 @@ impl<'program, 'pio> PIOBuilder<'program, 'pio> {
             autopush: false,
             autopull: false,
             buffers: Buffers::RxTx,
+            mov_status: None,
         }
     }
 
@@ -264,6 +297,13 @@ impl<'program, 'pio> PIOBuilder<'program, 'pio> {
     /// Select the pin tested by JMP PIN.
     pub fn jmp_pin(mut self, pin: u8) -> Self {
         self.jmp_pin = Some(pin);
+        self
+    }
+
+    /// Select the FIFO and level that `MOV x, STATUS` compares. A program that reads STATUS
+    /// requires it. rp-hal names this `set_mov_status_config`.
+    pub fn mov_status(mut self, status: MovStatus) -> Self {
+        self.mov_status = Some(status);
         self
     }
 
@@ -319,6 +359,25 @@ impl<'program, 'pio> PIOBuilder<'program, 'pio> {
             | u32::from(self.out_pins.base))
     }
 
+    pub(super) fn into_pins(self) -> Pins {
+        self.pins
+    }
+
+    /// The dead-man layout of [`super::DeadMan`]: no autopull or autopush, one SET pin that is
+    /// the only owned pin and starts as a low output, divider 1, both FIFOs 8 deep and
+    /// `TX_LESSTHAN 1`.
+    pub(super) fn is_dead_man_layout(&self, pin: u8) -> bool {
+        let bit = 1 << pin;
+        !self.autopull
+            && !self.autopush
+            && (self.set_pins.base, self.set_pins.count) == (pin, 1)
+            && (self.pins.owned, self.pins.outputs, self.pins.initial_dirs) == (bit, bit, bit)
+            && self.pins.initial_high == 0
+            && matches!(self.divider, Divider::Fixed(1, 0))
+            && self.buffers == Buffers::RxTx
+            && self.mov_status == Some(MovStatus::TxLessThan(1))
+    }
+
     fn shiftctrl(&self) -> Result<u32, BuildError> {
         if !(1..=32).contains(&self.push_threshold) || !(1..=32).contains(&self.pull_threshold) {
             return Err(BuildError::Threshold);
@@ -353,7 +412,16 @@ impl<'program, 'pio> PIOBuilder<'program, 'pio> {
         }
     }
 
-    fn config_bits(&self, n: u8) -> Result<(u32, u32, u32), BuildError> {
+    /// EXECCTRL bits 5..0. Without a setting they stay 0, which a STATUS read refuses.
+    fn status_bits(&self) -> Result<u32, BuildError> {
+        match self.mov_status {
+            Some(status) => status.bits(self.buffers),
+            None if self.program.requirements.status => Err(BuildError::MovStatus),
+            None => Ok(0),
+        }
+    }
+
+    fn config_bits(&self, n: u8) -> Result<(u32, u32, u32, u32), BuildError> {
         if !self.program.pio.clocks.sys_current_strict() {
             return Err(BuildError::Clock);
         }
@@ -361,12 +429,13 @@ impl<'program, 'pio> PIOBuilder<'program, 'pio> {
             self.divider.bits(self.program.pio.clocks.sys().raw())?,
             self.pinctrl(n)?,
             self.shiftctrl()?,
+            self.status_bits()?,
         ))
     }
 
     #[inline(never)]
     fn configure(self, n: u8) -> Result<Machine<'program, 'pio>, FreeError<Pins, BuildError>> {
-        let (divider, pinctrl, shiftctrl) = match self.config_bits(n) {
+        let (divider, pinctrl, shiftctrl, status) = match self.config_bits(n) {
             Ok(config) => config,
             Err(error) => return Err(FreeError::new(self.pins, error)),
         };
@@ -380,7 +449,8 @@ impl<'program, 'pio> PIOBuilder<'program, 'pio> {
             | u32::from(side.pindirs()) << 29
             | u32::from(self.jmp_pin.unwrap_or_default()) << 24
             | u32::from(program.wrap_top) << 12
-            | u32::from(program.wrap_bottom) << 7;
+            | u32::from(program.wrap_bottom) << 7
+            | status;
 
         program.pio.active[usize::from(n)].set(program.mask);
         write(sm_reg(n, CLKDIV), divider);
@@ -394,6 +464,12 @@ impl<'program, 'pio> PIOBuilder<'program, 'pio> {
             run: Cell::new(Run::Stopped),
         };
         machine.reset(pinctrl, execctrl);
+        // Bit 31 is the read-only EXEC_STALLED. Every other bit, STATUS_SEL included, must hold.
+        if read(sm_reg(n, EXECCTRL)) & !EXEC_STALLED != execctrl
+            || read(sm_reg(n, SHIFTCTRL)) != shiftctrl
+        {
+            return Err(FreeError::new(machine.release(), BuildError::Readback));
+        }
         Ok(machine)
     }
 }
@@ -591,7 +667,7 @@ impl<'program, 'pio, const N: u8> StateMachine<'program, 'pio, N, Stopped> {
     /// FIFO contents are retained.
     pub fn restart(&mut self) {
         let pinctrl = read(sm_reg(N, PINCTRL));
-        let execctrl = read(sm_reg(N, EXECCTRL)) & 0x7fff_ffff;
+        let execctrl = read(sm_reg(N, EXECCTRL)) & !EXEC_STALLED;
         self.machine.reset(pinctrl, execctrl);
     }
 

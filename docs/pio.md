@@ -62,6 +62,30 @@ direction. For example, `HiZHigh` preloads a high latch with the driver off
 for side-set PINDIRS. The builder checks the program's pin accesses against
 the moved tokens. Recover them with `sm.uninit(rx, tx)` and `Pins::take`.
 
+## MOV STATUS
+
+**STATIC.** A program that reads `STATUS` needs
+`PIOBuilder::mov_status(MovStatus::TxLessThan(n))` or `RxLessThan(n)`.
+`MOV x, STATUS` then reads all ones while the selected FIFO holds fewer
+than `n` words. `build()` returns `BuildError::MovStatus` if the setting
+is missing, `n` is 0, or `n` exceeds that FIFO's capacity in the
+selected JOIN mode. Before this check, a STATUS read without a setting
+compared against 0 and never read all ones.
+
+**STATIC.** RP1 places STATUS_SEL at EXECCTRL bit 5 and STATUS_N at
+bits 0–4. This differs from the RP2040 layout. After configuring the
+SM, `build()` reads back EXECCTRL, except the read-only bit 31, and
+SHIFTCTRL. A mismatch releases the SM and its pins and returns
+`BuildError::Readback`.
+
+**STATIC.** With the `unstable-deadman` feature, `DeadMan` runs the
+12-instruction dead-man program on one SM. The pin stays low until the
+first `rearm`. The SM then holds it high while `feed` pushes the token
+and latches it low when the feed stops for the timeout. The longest
+time from the last push to the low level is `dead_man_bound` SM cycles.
+This bound excludes the APB write and pad synchronisation. The feature
+is for the lab probe. `DeadMan` cannot stop, restart or release its SM.
+
 ## DMA FIFOs
 
 **STATIC.** Declare PIO and DMA with a pool on the same core and initialize DMA
@@ -153,6 +177,9 @@ host runner stopped at load verification.
 
 - `split`, `build` and `start` return `Result` and return ownership on error.
 - **HW (2026-11-28).** `build()` clears the selected SM's sticky FDEBUG flags.
+- `mov_status(MovStatus::TxLessThan(n))` corresponds to rp-hal's
+  `set_mov_status_config(MovStatusConfig::Tx(n))`. It is required when
+  the program reads STATUS, and `n` is checked against the FIFO capacity.
 - `in_pin_base` and `in_count` describe the relative input range. On RP1,
   `in_count` bounds validation of PIO v0 programs in software.
 - `program.uninstall()` uses the originating PIO borrowed by the allocation.

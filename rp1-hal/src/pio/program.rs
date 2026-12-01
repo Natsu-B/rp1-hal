@@ -25,6 +25,8 @@ pub(super) struct Requirements {
     pub(super) out_pins: bool,
     pub(super) flags: u8,
     pub(super) relative_flags: u8,
+    /// A `MOV _, STATUS` needs the comparator in EXECCTRL bits 5..0.
+    pub(super) status: bool,
 }
 
 /// An allocation in PIO instruction memory, shareable by multiple SMs on the owning core.
@@ -157,6 +159,13 @@ fn validate<const L: usize>(program: &Program<L>) -> Result<Requirements, Instal
         {
             return Err(InvalidProgram);
         }
+        r.status |= matches!(
+            op,
+            Op::MOV {
+                source: MovSource::STATUS,
+                ..
+            }
+        );
         match op {
             Op::JMP { condition, address } => {
                 if usize::from(address) >= len {

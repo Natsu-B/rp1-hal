@@ -20,7 +20,7 @@ impl Buffers {
         }
     }
 
-    const fn capacity(self, rx: bool) -> u8 {
+    pub(super) const fn capacity(self, rx: bool) -> u8 {
         match (self, rx) {
             (Self::RxTx, _) => 8,
             (Self::OnlyTx, false) | (Self::OnlyRx, true) => 16,
