@@ -26,7 +26,7 @@ counted unloaded PASS and SPI2 deferred FAILED remain independent records.
   p99 <=8 µs. Deferred max <=3 µs and zero IRQ57 entries in scope. These
   limits are per controller per boot. Preserve histograms, exact maxima
   and the first overlapping/failed stamp per controller and mode.
-- Use with_scmi_deferred around SPI launch and flush, through the return
+- Use Scmi::deferred (with_scmi_deferred when frozen) around SPI launch and flush, through the return
   timestamp and NVIC pending read. Allow at least 3,000 µs of service time
   between operations in the paced workload. The conservative mask scope
   including entry/exit overhead must be <=600 µs, leaving room within the

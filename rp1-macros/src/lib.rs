@@ -216,9 +216,9 @@ pub fn cold(args: TokenStream, input: TokenStream) -> TokenStream {
     .into()
 }
 
-/// Marks the resident part (design C-1): code and state that keep serving while an application
-/// is reloaded. Only the input section changes, inside the output section the item already
-/// goes to, and only on the RP1 target:
+/// Placement mark for the resident part (design C-1): code and state that a later application
+/// reload must leave in place. Reload is not implemented; the mark only chooses the input
+/// section, inside the output section the item already goes to, and only on the RP1 target:
 ///
 /// - a function goes to `.text.rp1_cold.rp1_resident.<name>`: shared SRAM, never moved by the
 ///   automatic ISRAM plan. rp1-rt's `link.x` keeps these sections together at the start of

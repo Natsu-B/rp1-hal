@@ -13,13 +13,17 @@ STATIC
   `platform::scmi_stats(&sys.pcie)` and `sys.scmi.deferred(|| ...)` replaces
   `platform::with_scmi_deferred(&sys.pcie, || ...)`, with the same context check, the same
   `Result` and the same budget. The two `&Pcie` functions are removed.
-- **STATIC.** `#[rp1_rt::resident]` marks the part that keeps serving Linux while an
-  application is reloaded. A function goes to `.text.rp1_cold.rp1_resident.<name>`, first in
-  `.text.cold` in shared SRAM; a resident function in ISRAM is not supported; a `static` goes to `.bss.rp1_resident.<name>` and must be zero or
-  uninitialised. The SCMI server's code (IRQ57 handler, `serve`, `Server::answer`) and the
-  PERSTn detector (IRQ53) carry the mark; the server state does not yet, because its own
-  section changes IRQ57's code at opt-level "z". `cargo rp1 check` prints the resident functions and
-  warns with the count of their direct calls to code that is not resident.
+- `#[rp1_rt::resident]` is a placement mark for the part a later application reload must
+  leave in place. Reload is not implemented, and nothing keeps running through one; the mark
+  only chooses sections. **STATIC:** a function goes to `.text.rp1_cold.rp1_resident.<name>`,
+  first in `.text.cold` in shared SRAM, and a `static` to `.bss.rp1_resident.<name>`. A resident
+  function in ISRAM is not supported. The SCMI server's code (IRQ57 handler, `serve`,
+  `Server::answer`) and the PERSTn detector (IRQ53) carry the mark. The server state does not,
+  because its own section changes IRQ57's code at opt-level "z". The attribute is hidden from
+  the documentation: rp1-hal and generated code use it, applications have no use for it yet.
+  `cargo rp1 check` prints the resident functions and the count of their direct calls to code
+  that is not resident, and compares it with the `resident_calls` baseline of a `budgets.toml`
+  row. A higher count is a warning, not a failure.
 
 - **STATIC.** DMA IRQ40 arms channel signaling before CHEN and
   retains completion for deadline-bounded WFE waits and async wakers.

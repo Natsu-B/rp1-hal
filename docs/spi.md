@@ -224,7 +224,7 @@ phase on both controllers in both boots.
 | Loaded path | SPI2 p99 / max (µs) | SPI5 p99 / max (µs) | Launch to return (µs) |
 | --- | ---: | ---: | ---: |
 | Default | 3 / 5 | 3 / 5 | 516–529 |
-| `with_scmi_deferred` | 3 / 3 | 3 / 3 | 516–518 |
+| `Scmi::deferred` (`with_scmi_deferred` when measured) | 3 / 3 | 3 / 3 | 516–518 |
 
 Each boot had pending IRQ57 overlap on both controllers and zero IRQ57
 entries within deferred scopes. The longest scope was 552 µs. All 4,800
