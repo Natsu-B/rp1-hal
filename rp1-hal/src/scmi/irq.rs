@@ -4,8 +4,8 @@
 //! IRQ53, control and device IRQs can preempt IRQ57.
 
 use super::{
-    CHANNEL, ClockHardware, HOST_EVENTS_SET, PROC_EVENTS, PROC_EVENTS_CLR, RP1_CLOCKS, Registers,
-    Rp1Clocks, SHMEM, Served, Server, Transport,
+    CHANNEL, ClockHardware, Event, HOST_EVENTS_SET, ProcEvents, RP1_CLOCKS, Registers, Rp1Clocks,
+    SHMEM, Served, Server, Transport,
 };
 use core::{
     mem::MaybeUninit,
@@ -62,33 +62,33 @@ pub(crate) trait Io: Registers {
     fn barrier(&mut self);
 }
 
-struct Mailbox<'a, R>(&'a mut R);
+/// The channel's shared memory and doorbells, with `E` as the request event.
+struct Mailbox<'a, R, E> {
+    io: &'a mut R,
+    event: &'a mut E,
+}
 
-impl<R: Io> Transport for Mailbox<'_, R> {
+impl<R: Io, E: Event> Transport for Mailbox<'_, R, E> {
     fn take_event(&mut self) -> bool {
-        if self.0.read(PROC_EVENTS) & CHANNEL == 0 {
-            return false;
-        }
-        self.0.write(PROC_EVENTS_CLR, CHANNEL);
-        true
+        self.event.take(self.io)
     }
     fn read(&mut self, word: usize) -> u32 {
-        self.0.read(SHMEM + 4 * word)
+        self.io.read(SHMEM + 4 * word)
     }
     fn write(&mut self, word: usize, value: u32) {
-        self.0.write(SHMEM + 4 * word, value);
+        self.io.write(SHMEM + 4 * word, value);
     }
     fn barrier(&mut self) {
-        self.0.barrier();
+        self.io.barrier();
     }
     fn notify(&mut self) {
-        self.0.write(HOST_EVENTS_SET, CHANNEL);
-        self.0.barrier();
+        self.io.write(HOST_EVENTS_SET, CHANNEL);
+        self.io.barrier();
     }
 }
 
-fn pend_if_event(io: &mut impl Io) {
-    if io.read(PROC_EVENTS) & CHANNEL != 0 {
+fn pend_if_event(io: &mut impl Io, event: &mut impl Event) {
+    if event.pending(io) {
         io.write(ISPR, IRQ_BIT);
     }
 }
@@ -105,11 +105,16 @@ pub(crate) fn enable(io: &mut impl Io) {
     io.write(ICPR, IRQ_BIT);
     io.write(ISER, IRQ_BIT);
     // The event bit survives a closed gate or an IRQ pending bit cleared by ICPR.
-    pend_if_event(io);
+    pend_if_event(io, &mut ProcEvents);
 }
 
-fn handle(server: &mut Server<'_, impl ClockHardware>, c: &mut Counters, io: &mut impl Io) {
-    let served = super::serve(server, &mut Mailbox(io));
+fn handle(
+    server: &mut Server<'_, impl ClockHardware>,
+    c: &mut Counters,
+    io: &mut impl Io,
+    event: &mut impl Event,
+) {
+    let served = super::serve(server, &mut Mailbox { io, event });
     match served {
         Served::Request => {
             c.stats.requests = c.stats.requests.saturating_add(1);
@@ -133,7 +138,7 @@ fn handle(server: &mut Server<'_, impl ClockHardware>, c: &mut Counters, io: &mu
     let requests = c.stats.requests.min(u16::MAX.into());
     io.publish(SERVING | (requests << 16));
     // A request posted after FREE can arrive before exception return without another IRQ entry.
-    pend_if_event(io);
+    pend_if_event(io, event);
 }
 
 struct State {
@@ -169,7 +174,10 @@ impl Io for Mmio {
 }
 
 fn prepare_server<H: ClockHardware>(io: &mut impl Io, clocks: H, held: u32) -> Server<'static, H> {
-    super::reset_channel(&mut Mailbox(io));
+    super::reset_channel(&mut Mailbox {
+        io,
+        event: &mut ProcEvents,
+    });
     Server::new(RP1_CLOCKS, clocks).holding(held)
 }
 
@@ -234,7 +242,12 @@ pub(crate) fn stats() -> ScmiStats {
 )]
 unsafe extern "C" fn proc_misc_handler() {
     let state = unsafe { &mut *(&raw mut STATE).cast::<State>() };
-    handle(&mut state.server, &mut state.counters, &mut Mmio);
+    handle(
+        &mut state.server,
+        &mut state.counters,
+        &mut Mmio,
+        &mut ProcEvents,
+    );
 }
 
 #[cfg(test)]

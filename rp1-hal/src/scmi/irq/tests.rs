@@ -3,7 +3,8 @@ extern crate std;
 use super::*;
 use crate::TIMER_RAWL;
 use crate::scmi::{
-    self, BASE_PROTOCOL, CLOCK_PROTOCOL, FLAGS, FREE, HEADER, LENGTH, PAYLOAD, STATUS, Status, id,
+    self, BASE_PROTOCOL, CLOCK_PROTOCOL, FLAGS, FREE, HEADER, LENGTH, PAYLOAD, PROC_EVENTS,
+    PROC_EVENTS_CLR, STATUS, Status, id,
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, vec::Vec};
 
@@ -192,7 +193,7 @@ impl FakeRp1 {
             let interrupted = core::mem::replace(&mut self.context, Context::Irq);
             let mut server = self.server.take().unwrap();
             let mut counters = core::mem::take(&mut self.counters);
-            handle(&mut server, &mut counters, self);
+            handle(&mut server, &mut counters, self, &mut ProcEvents);
             self.counters = counters;
             self.server = Some(server);
             self.context = interrupted;

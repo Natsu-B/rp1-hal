@@ -819,6 +819,31 @@ fn fixed_state(id: u32, mut read: impl FnMut(usize) -> u32) -> Result<PhysicalSt
     Ok(PhysicalState { rate_hz, enabled })
 }
 
+/// Where the server learns of a request: an event bit it reads and acknowledges. The server
+/// reads the channel only after [`Event::take`] returned true.
+pub(crate) trait Event {
+    /// Pending request event; acknowledges it.
+    fn take(&mut self, r: &mut impl Registers) -> bool;
+    /// Pending request event, left pending.
+    fn pending(&mut self, r: &mut impl Registers) -> bool;
+}
+
+/// rp1-mailbox channel 0 in SYSCFG `PROC_EVENTS`, the bit Linux sets for each request.
+pub(crate) struct ProcEvents;
+
+impl Event for ProcEvents {
+    fn take(&mut self, r: &mut impl Registers) -> bool {
+        if !self.pending(r) {
+            return false;
+        }
+        r.write(PROC_EVENTS_CLR, CHANNEL);
+        true
+    }
+    fn pending(&mut self, r: &mut impl Registers) -> bool {
+        r.read(PROC_EVENTS) & CHANNEL != 0
+    }
+}
+
 #[cfg(test)]
 mod wire;
 
