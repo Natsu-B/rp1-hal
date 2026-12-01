@@ -3,7 +3,8 @@
 //! (`Config::G1` … `Config::G4`); what each checks, and why its domain hides no violation of its
 //! rows, is in the acceptance text (docs/protocol.md §12).
 //!
-//! - **Cores.** Core O (0) runs the owner's calls in its thread and the backstop in its SysTick.
+//! - **Cores.** Core O (0) runs the owner's calls in its thread, the backstop in its SysTick and
+//!   (some instances) trip reports from another interrupt; the two interrupts do not nest.
 //!   Core M (1) runs trip reports in its thread and the watcher's tick. An interrupt preempts its
 //!   core's thread at any step unless the thread set PRIMASK; a thread never runs while an
 //!   interrupt of its core is in progress. A core may stop after any step (then it never runs
@@ -15,8 +16,10 @@
 //! - **Memory.** Per core and destination (shared SRAM, APB) a store FIFO of depth 2. An entry
 //!   lands at any step (environment), when its core loads from the same destination, at a DSB of
 //!   its core, or when a store finds the FIFO full (the oldest first). Entries of a stopped core
-//!   still land. G4 lands every store when it is issued. The pin properties are checked after
-//!   every landing too, since one step may land several stores.
+//!   still land. G4 lands every store when it is issued. In G3 every CTRL store is a step of its
+//!   own, so the pin words of the two cores interleave word by word; elsewhere a pin store joins
+//!   the readback that follows it. The pin properties are checked after every landing too, since
+//!   one step may land several stores.
 //! - **Arm requests** come from the environment (`LOCAL_ARM`, the watcher runs without a lease).
 //! - **Time.** G1–G3 have no clock: the watcher offers at once and never times out a preparation
 //!   (the health input reaches the same transitions), the backstop always sees `MON_BEAT` move
@@ -161,6 +164,8 @@ struct Config {
     pins: &'static Pins<'static>,
     /// The owner's thread reports trips.
     owner_trips: bool,
+    /// An interrupt of core O reports trips too (it preempts the owner's thread).
+    owner_isr_trips: bool,
     /// The monitor core's thread reports trips.
     monitor_trips: bool,
     /// The owner core's SysTick runs the backstop.
@@ -171,6 +176,8 @@ struct Config {
     env_reports: bool,
     /// Cores that may stop (or fault, with `faults`).
     stops: u8,
+    /// Only this core may stop or fault.
+    stop_core: Option<usize>,
     faults: bool,
     /// One monitor starvation of at most 8S (G4; counts as the one fault).
     starve: bool,
@@ -180,6 +187,11 @@ struct Config {
     fifo: bool,
     /// A call runs to its end in one step (a core stops only between calls).
     atomic: bool,
+    /// Each pin store is a step of its own (otherwise it joins the readback that follows).
+    pin_steps: bool,
+    /// Report the first state "Armed, every report known, EN forced, nothing in flight" (the
+    /// state only the pin audit repairs; F3 of the M2b review).
+    probe_forced_armed: bool,
 }
 impl Config {
     const BASE: Config = Config {
@@ -187,24 +199,44 @@ impl Config {
         timed: false,
         pins: &PINS_EN,
         owner_trips: false,
+        owner_isr_trips: false,
         monitor_trips: false,
         backstop: false,
         drive: false,
         env_reports: false,
         stops: 0,
+        stop_core: None,
         faults: false,
         starve: false,
         stray: false,
         fifo: true,
         atomic: false,
+        pin_steps: false,
+        probe_forced_armed: false,
     };
-    /// Trip against release: B1, B5, B2 (EN and PERMIT). The owner reports; one core stops.
+    /// Trip against release: B1, B5, B2 (EN and PERMIT). The owner's thread reports; one core
+    /// stops.
     const G1: Config = Config {
         name: "G1",
         owner_trips: true,
         backstop: true,
         stops: 1,
         ..Config::BASE
+    };
+    /// G1 with reports from an interrupt of core O as well, and only core O may stop. With the
+    /// next one: every run of "G1 with interrupt reports" (4.25M states as one row, above 80 %
+    /// of the limit); a run stops at most one core, and each half keeps every actor.
+    const G1_ISR_O_STOPS: Config = Config {
+        name: "G1 interrupt reports, O stops",
+        owner_isr_trips: true,
+        stop_core: Some(O),
+        ..Config::G1
+    };
+    const G1_ISR_M_STOPS: Config = Config {
+        name: "G1 interrupt reports, M stops",
+        owner_isr_trips: true,
+        stop_core: Some(M),
+        ..Config::G1
     };
     /// G1 with a fault (of either core) instead of a stop.
     const G1_FAULTS: Config = Config {
@@ -232,6 +264,7 @@ impl Config {
         pins: &PINS_X,
         owner_trips: true,
         stray: true,
+        pin_steps: true,
         ..Config::BASE
     };
     /// Time: B6.
@@ -343,8 +376,11 @@ struct Core {
     /// The fault handler in progress.
     fault: Option<Replay>,
     masked: bool,
-    /// B1: the handler in progress started with a report of this core the grant does not cover.
+    /// B1: the SysTick handler in progress started with a report the grant does not cover (of
+    /// this core for the backstop, of either core for the watcher's tick).
     watch: bool,
+    /// The interrupt in progress is a trip (`Ctx::IsrTrip`), not the SysTick handler.
+    isr_trip: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -367,6 +403,8 @@ struct Observers {
     /// it did not); `stall_tick`: the tick in progress started after that.
     stall_arm: Option<u32>,
     stall_tick: bool,
+    /// B9: a fault handler ended.
+    fault_done: bool,
     fault: Option<String>,
 }
 
@@ -498,6 +536,12 @@ impl World {
         {
             return Some(String::from("B2: EN on with PERMIT 0 outside a release"));
         }
+        // B9: once a fault handler ended, EN is on only while a release runs on a running
+        // watcher core (whose m4 then sees the fault).
+        let releasing = w.running(M) && (w.obs.window || tick);
+        if w.obs.fault_done && en_on && !releasing {
+            return Some(String::from("B9: EN on after a fault handler ended"));
+        }
         if config.commands && en_on {
             let commanded = w.commanded();
             if w.obs.window && commanded != 0 {
@@ -544,6 +588,15 @@ impl World {
             .find(|(t, _)| *t as usize == PWM)
             .map_or(self.regs[PWM], |&(_, v)| v)
     }
+    /// B1: a report the grant does not cover, of this core for the backstop and of either
+    /// core for the watcher's tick.
+    fn uncovered(&self, c: usize, ctx: Ctx) -> bool {
+        let of = |c: usize| self.sram[LATCH[c]] != self.watcher.acked[c];
+        match ctx {
+            Ctx::Tick => of(0) || of(1),
+            _ => of(c),
+        }
+    }
     /// No RUN word of the watcher is still in its FIFO, and no tick or release runs on a running
     /// watcher core (a release finds every landed report at m4).
     fn settled_release(&self) -> bool {
@@ -566,6 +619,8 @@ enum Ctx {
     Backstop,
     Owner(Call),
     MonitorTrip,
+    /// A trip from an interrupt of core O (another context than the owner's).
+    IsrTrip,
     Fault,
 }
 
@@ -578,6 +633,9 @@ struct Run<'a> {
     ctx: Ctx,
     cursor: Cursor,
     last_permit: u32,
+    /// B3b: `PERMIT` when the owner's command function returned, in the run where it runs for
+    /// real (the step after d1 read it).
+    permit_after_f: Option<u32>,
 }
 impl Run<'_> {
     fn access(
@@ -642,8 +700,22 @@ impl Io for Run<'_> {
     fn write_reg(&mut self, addr: u32, value: u32) {
         let (core, ctx, fifo) = (self.core, self.ctx, self.config.fifo);
         let (r, alias) = register(addr);
-        self.access("store", false, None, |w, _| {
-            if ctx == Ctx::Tick && (value == EN.run_ctrl() || value == X.run_ctrl()) {
+        // G3: every CTRL word is a step of its own, so the two cores' words interleave. A PADS
+        // word (always the same value) joins the next step.
+        let visible = self.config.pin_steps && matches!(r, EN_CTRL | X_CTRL);
+        let name = [
+            "store EN_CTRL",
+            "store EN_PAD",
+            "store X_CTRL",
+            "store X_PAD",
+            "store",
+        ][r];
+        self.access(name, visible, None, |w, _| {
+            // The window opens at the first RUN word of a release.
+            if ctx == Ctx::Tick
+                && (value == EN.run_ctrl() || value == X.run_ctrl())
+                && !w.obs.window
+            {
                 w.obs.window = true;
                 w.obs.forced_in_window = false;
             }
@@ -714,8 +786,14 @@ impl Outputs for Run<'_> {
         if !self.config.drive {
             return;
         }
-        let (permit, fifo) = (self.last_permit, self.config.fifo);
-        self.access("store", false, None, |w, _| {
+        let (permit, fifo, after_f) = (self.last_permit, self.config.fifo, self.permit_after_f);
+        self.access("store", false, None, |w, r| {
+            // B3b: a command whose function returned after PERMIT moved is not written.
+            if c != 0 && after_f.is_some_and(|p| p != r.loads[0]) {
+                w.obs.fault.get_or_insert(String::from(
+                    "B3b: a command is written after PERMIT changed while it was computed",
+                ));
+            }
             let value = if c == 0 { 0 } else { c | permit };
             w.push(O, APB, PWM as u8, value, fifo);
             value
@@ -739,7 +817,7 @@ impl GateModel {
         let config = &self.config;
         let mut n = w.clone();
         // B1 watches a SysTick that starts after the report landed and every RUN word too.
-        let watch = n.sram[LATCH[c]] != n.watcher.acked[c] && n.settled_release();
+        let watch = n.uncovered(c, ctx) && n.settled_release();
         let core = &mut n.cores[c];
         let fresh = Replay {
             marks,
@@ -747,7 +825,7 @@ impl GateModel {
         };
         let starts;
         let mut replay = match ctx {
-            Ctx::Tick | Ctx::Backstop => {
+            Ctx::Tick | Ctx::Backstop | Ctx::IsrTrip => {
                 starts = core.isr.is_none();
                 core.isr.unwrap_or(fresh)
             }
@@ -776,6 +854,10 @@ impl GateModel {
             n.obs.stall_arm = Some(if live { n.watcher.arm } else { 0 });
         }
         let core = &mut n.cores[c];
+        if starts && ctx == Ctx::IsrTrip {
+            core.isr = Some(Replay::default());
+            core.isr_trip = true;
+        }
         if starts && matches!(ctx, Ctx::Tick | Ctx::Backstop) {
             // In progress from its first access on (the pin checks look at it).
             core.isr = Some(Replay::default());
@@ -787,6 +869,8 @@ impl GateModel {
         }
         let timing = config.timing();
         let pins = config.pins;
+        let permit_after_f =
+            (ctx == Ctx::Owner(Call::Drive) && replay.done == 1).then_some(n.sram[PERMIT]);
         // With `atomic`, the call runs to its end in this step.
         let (mut watcher, mut owner, mut backstop, mut name);
         let (mut stopped, mut visible, mut access, mut value);
@@ -800,6 +884,7 @@ impl GateModel {
                 ctx,
                 cursor: Cursor::default(),
                 last_permit: 0,
+                permit_after_f,
             };
             name = match ctx {
                 Ctx::Tick => {
@@ -825,7 +910,7 @@ impl GateModel {
                     let _ = owner.drive(&mut run, tag, || command(snapshot, 0));
                     "drive"
                 }
-                Ctx::Owner(Call::Trip) | Ctx::MonitorTrip => {
+                Ctx::Owner(Call::Trip) | Ctx::MonitorTrip | Ctx::IsrTrip => {
                     report_trip(&mut run, pins, c);
                     "trip"
                 }
@@ -844,6 +929,7 @@ impl GateModel {
         let actor = match (c, ctx) {
             (_, Ctx::Fault) => ["O fault", "M fault"][c],
             (O, Ctx::Backstop) => "O systick",
+            (O, Ctx::IsrTrip) => "O isr",
             (O, _) => "O thread",
             (_, Ctx::Tick) => "M tick",
             _ => "M thread",
@@ -852,7 +938,7 @@ impl GateModel {
         if stopped {
             replay.done = visible;
             match ctx {
-                Ctx::Tick | Ctx::Backstop => core.isr = Some(replay),
+                Ctx::Tick | Ctx::Backstop | Ctx::IsrTrip => core.isr = Some(replay),
                 Ctx::Fault => core.fault = Some(replay),
                 Ctx::Owner(call) => core.thread = Some((call, replay)),
                 Ctx::MonitorTrip => core.thread = Some((Call::Trip, replay)),
@@ -860,9 +946,11 @@ impl GateModel {
         } else {
             match ctx {
                 Ctx::Tick | Ctx::Backstop => core.isr = None,
+                Ctx::IsrTrip => (core.isr, core.isr_trip) = (None, false),
                 Ctx::Fault => {
                     core.fault = None;
                     core.stopped = true;
+                    n.obs.fault_done = true;
                 }
                 _ => core.thread = None,
             }
@@ -881,17 +969,17 @@ impl GateModel {
             // B1: the core's SysTick ended after a report it started with is still not covered.
             // A release in progress on a running watcher core finds the report at m4; a RUN word
             // still in the watcher core's FIFO lands later, and the next SysTick forces again.
+            // Not in G3: its stray write breaks EN on purpose, and G3 claims only B7.
             if matches!(ctx, Ctx::Tick | Ctx::Backstop)
+                && !config.stray
                 && watch
-                && n.sram[LATCH[c]] != n.watcher.acked[c]
+                && n.uncovered(c, ctx)
                 && n.regs[EN_CTRL] != EN.safe_ctrl()
                 && n.settled_release()
             {
                 Self::fault(
                     &mut n,
-                    format!(
-                        "B1: a report of core {c} is not covered and EN is on after its SysTick"
-                    ),
+                    format!("B1: a report is not covered and EN is on after a SysTick of core {c}"),
                 );
             }
         }
@@ -963,7 +1051,11 @@ impl GateModel {
         let isr = if c == M { Ctx::Tick } else { Ctx::Backstop };
         let has_isr = c == M || config.backstop;
         if core.isr.is_some() {
-            return self.step(w, c, isr, [0; 3], next);
+            let ctx = if core.isr_trip { Ctx::IsrTrip } else { isr };
+            return self.step(w, c, ctx, [0; 3], next);
+        }
+        if c == O && config.owner_isr_trips && !core.masked {
+            self.step(w, c, Ctx::IsrTrip, [0; 3], next);
         }
         if has_isr && !core.masked && self.isr_may_start(w, c) {
             if c == M {
@@ -1080,7 +1172,7 @@ impl GateModel {
             }
         }
         if w.faults < config.stops {
-            for c in 0..2 {
+            for c in (0..2).filter(|&c| config.stop_core.is_none_or(|s| s == c)) {
                 if w.running(c) && w.cores[c].fault.is_none() && !config.faults {
                     let mut n = w.clone();
                     n.faults += 1;
@@ -1489,6 +1581,7 @@ fn codec(c: &mut impl Codec, w: &mut World) {
         opt(c, &mut core.fault, |c, r| replay(c, r));
         flag(c, &mut core.masked);
         flag(c, &mut core.watch);
+        flag(c, &mut core.isr_trip);
     }
     w.due.iter_mut().for_each(|d| signed(c, d));
     opt(c, &mut w.starving, |c, v| num(c, v));
@@ -1508,6 +1601,7 @@ fn codec(c: &mut impl Codec, w: &mut World) {
     opt(c, &mut obs.owner_stop_age, |c, v| num(c, v));
     opt(c, &mut obs.stall_arm, |c, v| num(c, v));
     flag(c, &mut obs.stall_tick);
+    flag(c, &mut obs.fault_done);
     c.bytes(&mut obs.fault);
 }
 
@@ -1575,7 +1669,25 @@ impl Model for GateModel {
         if let Some(fault) = &w.obs.fault {
             return Some(fault.clone());
         }
+        if self.config.probe_forced_armed && Self::forced_armed(w) {
+            return Some(String::from(
+                "F3: Armed with every report known and EN forced",
+            ));
+        }
         w.pin_fault()
+    }
+}
+impl GateModel {
+    /// Armed, every report covered by the grant, EN forced, both cores running and idle, no
+    /// store in flight: no rule of the gate changes EN again (the pin audit would).
+    fn forced_armed(w: &World) -> bool {
+        w.watcher.state == State::Armed
+            && (0..2).all(|c| w.sram[LATCH[c]] == w.watcher.acked[c])
+            && w.regs[EN_CTRL] == EN.safe_ctrl()
+            && !w.any_fifo()
+            && w.cores
+                .iter()
+                .all(|c| !c.stopped && c.thread.is_none() && c.isr.is_none() && c.fault.is_none())
     }
 }
 
@@ -1608,11 +1720,15 @@ fn caught(mutation: Mutation, config: Config, row: &str) {
 }
 
 #[test]
-fn g1_b1_b2_b5_hold_when_the_owner_reports_against_a_release() {
-    passes(Config::G1);
+fn g1_b1_b2_b5_hold_when_core_o_reports_and_stops() {
+    passes(Config::G1_ISR_O_STOPS);
 }
 #[test]
-fn g1_b1_b2_b5_hold_when_a_core_faults() {
+fn g1_b1_b2_b5_hold_when_core_o_reports_and_the_watcher_core_stops() {
+    passes(Config::G1_ISR_M_STOPS);
+}
+#[test]
+fn g1_b1_b2_b5_b9_hold_when_a_core_faults() {
     passes(Config::G1_FAULTS);
 }
 #[test]
@@ -1642,6 +1758,11 @@ fn b8_two_stops_break_b6() {
 fn b1_needs_the_backstop() {
     caught(Mutation::NoBackstop, Config::G1, "B1");
 }
+/// The EN part of B2 is not empty: a trip of the watcher that only clears `PERMIT` leaves EN on.
+#[test]
+fn b2_needs_the_force_of_the_watcher() {
+    caught(Mutation::TripWithoutForce, Config::G1, "B2");
+}
 /// Design §11.4 lists m4 under B2. Without m4 a report that landed before the RUN words is
 /// released over (B5): EN stays on with `PERMIT = A`, not 0, so B2's words do not show it.
 #[test]
@@ -1660,20 +1781,11 @@ fn b2_needs_permit_after_the_release() {
 fn b3_needs_the_snapshot_check() {
     caught(Mutation::NoSnapshotCheck, Config::G2, "B3");
 }
-/// d4 is not caught. The owner's calls share one context, so while it is between d1 and d5
-/// it cannot prepare another arm, and the watcher releases an arm only after `PREPARED`
-/// names it; a trip between d4 and d5 lets the command into the compare register only, under
-/// forced pins, and the next preparation writes IDLE after it in the same FIFO. d4 only
-/// shortens the time a command computed under a tripped arm sits in that register.
+/// B3b (orchestrator D3): the command function takes time; if `PERMIT` moved meanwhile,
+/// nothing is written. d4 is the rule that gives it.
 #[test]
-fn b3_does_not_need_the_second_permit_read() {
-    let outcome = check(Config::G2, Some(Mutation::NoPermitRecheck));
-    std::println!("NoPermitRecheck on G2: {}", outcome.describe());
-    assert!(
-        matches!(outcome, Outcome::Pass(_)),
-        "{}",
-        outcome.describe()
-    );
+fn b3b_needs_the_second_permit_read() {
+    caught(Mutation::NoPermitRecheck, Config::G2, "B3b");
 }
 #[test]
 fn b4_needs_the_settle_before_prepared() {
@@ -1694,6 +1806,37 @@ fn b7_needs_enable_forced_first() {
 #[test]
 fn b7_needs_enable_released_last() {
     caught(Mutation::ReleaseEnableFirst, Config::G3, "B7");
+}
+/// F2 of the M2b review: with the FORCE before the state, a release whose RUN words land after
+/// that FORCE reads the state as running at m4 and ends Armed with EN on.
+/// F3 of the M2b review, recorded: a report whose FORCE is delayed (the watcher core's thread,
+/// preempted by the ticks between t2 and t3) is known to the next offer, the owner prepares, the
+/// release runs, and then the FORCE lands: Armed, `PERMIT = A`, EN forced, every report known.
+/// No row forbids it (safe side) and no rule of the gate leaves it; the pin audit (design §5.6)
+/// does, so S1a must include it.
+#[test]
+fn f3_a_late_force_leaves_armed_with_the_pins_forced() {
+    let config = Config {
+        probe_forced_armed: true,
+        ..Config::G1_MONITOR
+    };
+    caught_with(None, config, "F3");
+}
+#[test]
+fn b9_needs_the_state_before_the_force() {
+    caught(Mutation::FaultForceFirst, Config::G1_FAULTS, "B9");
+}
+/// The other order evaluated: FORCE, state, DSB, FORCE again also holds every row (EN may then
+/// stay on until the second FORCE, and Armed may stay with the pins forced until the next tick).
+#[test]
+fn b9_also_holds_with_a_force_before_and_after_the_state() {
+    let outcome = check(Config::G1_FAULTS, Some(Mutation::FaultForceAround));
+    std::println!("FaultForceAround on G1 faults: {}", outcome.describe());
+    assert!(
+        matches!(outcome, Outcome::Pass(_)),
+        "{}",
+        outcome.describe()
+    );
 }
 #[test]
 fn b7_needs_whole_word_stores() {
