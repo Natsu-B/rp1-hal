@@ -233,19 +233,27 @@ pub fn cold(args: TokenStream, input: TokenStream) -> TokenStream {
 ///   automatic ISRAM plan. rp1-rt's `link.x` keeps these sections together at the start of
 ///   `.text.cold`, between `__rp1_resident_text` and `__rp1_resident_text_end`, so that
 ///   `cargo rp1 check` can count their calls to code that is not resident;
+/// - `#[resident(isram)]` puts a function in `.isram.rp1_resident.<name>` instead, never inlined
+///   (as `#[isram]`): ISRAM, loaded by both cores from one image, at the start of `.isram`
+///   between `__rp1_resident_isram` and `__rp1_resident_isram_end`;
 /// - a `static` goes to `.bss.rp1_resident.<name>`, so its value must be zero or uninitialised
-///   (the assembler refuses other values in a `.bss` section).
+///   (LLVM refuses other values in a `.bss` section; tested below);
+/// - `#[resident(shared)]` puts a `static` in `.shared.rp1_resident.<name>`: shared SRAM, loaded
+///   with the image, under the rules of `#[shared]` (a `SharedSafe` type, no `static mut`).
 ///
 /// The item must not set its own `link_section`.
 #[proc_macro_attribute]
 pub fn resident(args: TokenStream, input: TokenStream) -> TokenStream {
-    if !args.is_empty() {
-        return error("resident takes no arguments");
-    }
+    let place = match args.to_string().as_str() {
+        "" => Resident::Default,
+        "isram" => Resident::Isram,
+        "shared" => Resident::Shared,
+        _ => return error("resident takes no argument, `isram` or `shared`"),
+    };
     let item = parse_macro_input!(input as syn::Item);
-    let (attrs, prefix, ident) = match &item {
-        syn::Item::Fn(f) => (&f.attrs, ".text.rp1_cold.rp1_resident", &f.sig.ident),
-        syn::Item::Static(s) => (&s.attrs, ".bss.rp1_resident", &s.ident),
+    let (attrs, ident) = match &item {
+        syn::Item::Fn(f) => (&f.attrs, &f.sig.ident),
+        syn::Item::Static(s) => (&s.attrs, &s.ident),
         _ => return error("resident applies to a function or a static"),
     };
     if attrs
@@ -254,15 +262,53 @@ pub fn resident(args: TokenStream, input: TokenStream) -> TokenStream {
     {
         return error("resident sets the section itself; remove link_section");
     }
-    let section = format!("{prefix}.{ident}");
+    let section = match resident_section(&item, place, &ident.to_string()) {
+        Ok(section) => section,
+        Err(message) => return error(message),
+    };
+    let inline = matches!(place, Resident::Isram).then(|| quote!(#[inline(never)]));
+    let check = match (&item, place) {
+        (syn::Item::Static(s), Resident::Shared) => {
+            if matches!(s.mutability, syn::StaticMutability::Mut(_)) {
+                return error("shared static mut is forbidden; use a SharedSafe type");
+            }
+            let ty = &s.ty;
+            Some(
+                quote!(const _: () = { fn check<T: ::rp1_proto::SharedSafe>() {} let _ = check::<#ty>; };),
+            )
+        }
+        _ => None,
+    };
     quote!(
+        #check
         #[cfg_attr(
             all(target_arch = "arm", target_os = "none"),
             unsafe(link_section = #section)
         )]
+        #inline
         #item
     )
     .into()
+}
+
+#[derive(Clone, Copy)]
+enum Resident {
+    Default,
+    Isram,
+    Shared,
+}
+
+/// The input section `#[resident]` gives `item` named `name`.
+fn resident_section(item: &syn::Item, place: Resident, name: &str) -> Result<String, &'static str> {
+    let prefix = match (item, place) {
+        (syn::Item::Fn(_), Resident::Default) => ".text.rp1_cold.rp1_resident",
+        (syn::Item::Fn(_), Resident::Isram) => ".isram.rp1_resident",
+        (syn::Item::Static(_), Resident::Default) => ".bss.rp1_resident",
+        (syn::Item::Static(_), Resident::Shared) => ".shared.rp1_resident",
+        (syn::Item::Fn(_), Resident::Shared) => return Err("resident(shared) applies to a static"),
+        _ => return Err("resident(isram) applies to a function"),
+    };
+    Ok(format!("{prefix}.{name}"))
 }
 
 #[proc_macro_attribute]
@@ -316,4 +362,80 @@ pub fn proc1(args: TokenStream, input: TokenStream) -> TokenStream {
         return error("proc1 takes no arguments");
     }
     local(input, "Proc1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn section(item: &str, place: Resident) -> Result<String, &'static str> {
+        resident_section(&syn::parse_str(item).unwrap(), place, "X")
+    }
+
+    #[test]
+    fn each_kind_of_item_gets_its_section() {
+        assert_eq!(
+            section("fn f() {}", Resident::Default).unwrap(),
+            ".text.rp1_cold.rp1_resident.X"
+        );
+        assert_eq!(
+            section("fn f() {}", Resident::Isram).unwrap(),
+            ".isram.rp1_resident.X"
+        );
+        assert_eq!(
+            section("static S: u8 = 0;", Resident::Default).unwrap(),
+            ".bss.rp1_resident.X"
+        );
+        assert_eq!(
+            section("static S: u8 = 0;", Resident::Shared).unwrap(),
+            ".shared.rp1_resident.X"
+        );
+        assert!(section("fn f() {}", Resident::Shared).is_err());
+        assert!(section("static S: u8 = 0;", Resident::Isram).is_err());
+    }
+
+    /// The claim in the documentation of `resident`: on the RP1 target a non-zero static in the
+    /// section `#[resident]` gives it does not build, and a zero one does.
+    #[test]
+    fn a_non_zero_static_in_the_resident_bss_section_is_refused() {
+        let bss = section("static S: u32 = 0;", Resident::Default).unwrap();
+        let dir = std::env::temp_dir().join(format!("rp1-macros-resident-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let build = |value: u32| {
+            let source = dir.join(format!("resident-bss-{value}.rs"));
+            std::fs::write(
+                &source,
+                format!(
+                    "#![no_std]\n#[unsafe(link_section = \"{bss}\")]\n#[used]\npub static X: u32 = {value};\n"
+                ),
+            )
+            .unwrap();
+            Command::new(&rustc)
+                .args([
+                    "--edition",
+                    "2024",
+                    "--crate-type",
+                    "lib",
+                    "--emit=obj",
+                    "-O",
+                ])
+                .args(["--target", "thumbv7m-none-eabi", "-o"])
+                .arg(source.with_extension("o"))
+                .arg(&source)
+                .output()
+                .unwrap()
+        };
+        let zero = build(0);
+        assert!(
+            zero.status.success(),
+            "{}",
+            String::from_utf8_lossy(&zero.stderr)
+        );
+        let one = build(1);
+        assert!(!one.status.success());
+        assert!(String::from_utf8_lossy(&one.stderr).contains("cannot have non-zero bytes"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -1,0 +1,7 @@
+error: resident takes no argument, `isram` or `shared`
+ --> tests/ui/resident_argument.rs:1:1
+  |
+1 | #[rp1_rt::resident(flash)]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `rp1_rt::resident` (in Nightly builds, run with -Z macro-backtrace for more info)

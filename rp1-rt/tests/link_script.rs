@@ -45,3 +45,16 @@ fn resident_text_comes_first_in_the_cold_section() {
     assert!(resident < cold.find("__rp1_resident_text_end = .;").unwrap());
     assert!(resident < cold.find("*(.text.rp1_cold .text.rp1_cold.*)").unwrap());
 }
+
+#[test]
+fn resident_isram_comes_first_in_the_isram_section() {
+    let isram = LINK_X.split(".isram : ALIGN(4) {").nth(1).unwrap();
+    let isram = &isram[..isram.find("> ISRAM AT> SRAM :isram").unwrap()];
+    let resident = isram.find("*(.isram.rp1_resident.*)").unwrap();
+    assert!(
+        isram.find("__sisram = .;").unwrap() < isram.find("__rp1_resident_isram = .;").unwrap()
+    );
+    assert!(isram.find("__rp1_resident_isram = .;").unwrap() < resident);
+    assert!(resident < isram.find("__rp1_resident_isram_end = .;").unwrap());
+    assert!(resident < isram.find("*(.isram .isram.*)").unwrap());
+}

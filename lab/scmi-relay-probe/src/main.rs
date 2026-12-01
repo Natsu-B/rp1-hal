@@ -1240,7 +1240,7 @@ fn after_link() {
 fn launch_proc1(
     core: &mut Proc0,
     launcher: rp1_rt::Proc1Launcher,
-) -> Result<(), rp1_rt::LaunchError> {
+) -> Result<rp1_rt::Launched, rp1_rt::LaunchError> {
     launcher.launch(core)
 }
 

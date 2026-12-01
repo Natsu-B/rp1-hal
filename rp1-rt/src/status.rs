@@ -53,6 +53,16 @@ fn block(core: u32) -> usize {
     if core == 0 { proc0 } else { proc1 }
 }
 
+/// This core's number, 0 for proc0.
+#[cfg(all(
+    feature = "unstable-scmi-proc1",
+    target_arch = "arm",
+    target_os = "none"
+))]
+pub(crate) fn core() -> u32 {
+    CORE.load(Relaxed)
+}
+
 /// Startup, before `main` and with interrupts masked. proc0 runs it before it can launch proc1.
 #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
 pub(crate) fn start(core: u32) {

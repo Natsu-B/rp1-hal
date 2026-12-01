@@ -542,12 +542,22 @@ pub(crate) fn reset_all_lines() {
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 pub(crate) fn mask_for_park() {
-    // The SCMI server's line: IRQ57 on either core, enabled only on proc0, which serves.
-    const SCMI_LINE: u8 = crate::pac::Interrupt::PROC_MISC as u8;
     mask_for_park_with(crate::cpu::set_basepri, || {
-        Nvic(Hardware).keep_scmi_on_park(SCMI_LINE)
+        Nvic(Hardware).keep_scmi_on_park(scmi_line())
     });
     crate::cpu::sync();
+}
+
+/// This core's SCMI line: IRQ57 on either core, enabled only on proc0, which serves. With
+/// `unstable-scmi-proc1`, proc1 serves on IO_BANK1's line and proc0's IRQ57 is the relay.
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+#[inline(always)]
+fn scmi_line() -> u8 {
+    #[cfg(feature = "unstable-scmi-proc1")]
+    if crate::status::core() != 0 {
+        return crate::pac::Interrupt::IO_BANK1 as u8;
+    }
+    crate::pac::Interrupt::PROC_MISC as u8
 }
 
 #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
