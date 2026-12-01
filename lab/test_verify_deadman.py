@@ -57,8 +57,9 @@ def log(readback=None, **changes):
 
 
 def dump(edges, window=1.2):
+    # As the observer reports it: three PCNT units, the profile's pin in the first.
     data = {"state": {"nonce": 1, "active": 0, "count": edges, "expired": 0, "dropped": 0,
-                      "saturated": 0}, "pcnt": [edges], "edges": []}
+                      "saturated": 0}, "pcnt": [edges, 0, 0], "edges": [[i, 34, (i + 1) % 2] for i in range(edges)]}
     if window is not None:
         data["window_s"] = window
     return data
@@ -138,7 +139,8 @@ class Verify(unittest.TestCase):
 
     def test_excess_is_reported_per_row(self):
         lines = verify.excesses(log())
-        self.assertIn("DEADMAN_EXCESS row=TRIP min=49 max=107 unit=cycles", lines)
+        # Overhead of every trial: [shortest − interpreter max, longest − interpreter min].
+        self.assertIn("DEADMAN_EXCESS row=TRIP min=47 max=109 unit=cycles", lines)
         self.assertIn("DEADMAN_EXCESS row=REARM_L0 min=50 max=150 unit=cycles", lines)
         self.assertIn("DEADMAN_EXCESS row=DWELL_L8 min=-2 max=2 unit=cycles", lines)
 
@@ -149,6 +151,21 @@ class Verify(unittest.TestCase):
         text = log(TRIP=f"pass=1 trials=100 pulses=100 lat_min={3 * N + 60} lat_max={3 * N + 13 + 1008}"
                    " lo=0 hi=0 status=0x1")
         self.assertEqual(run(text)[0]["TRIP"], "PASS")
+
+    def test_the_excess_minimum_never_exceeds_the_maximum(self):
+        text = log(TRIP=f"pass=1 trials=100 pulses=100 lat_min={3 * N + 213} lat_max={3 * N + 214}"
+                   " lo=0 hi=0 status=0x1")
+        line = [x for x in verify.excesses(text) if "row=TRIP" in x][0]
+        self.assertEqual(line, "DEADMAN_EXCESS row=TRIP min=200 max=203 unit=cycles")
+
+    def test_the_real_observer_reports_three_units(self):
+        self.assertEqual(run(log())[0]["TRIP"], "PASS")
+        bad = dump(200)
+        bad["pcnt"] = [200, 1, 0]
+        self.assertEqual(verify.judge(log(), bad, dump(0), dump(2))[0]["TRIP"][0], "FAIL")
+        other = dump(2)
+        other["edges"][0][1] = 4
+        self.assertEqual(verify.judge(log(), dump(200), dump(0), other)[0]["HIZ"][0], "FAIL")
 
     def test_a_malformed_line_fails_its_row(self):
         results, _, _ = run(log(FORCE="pass=1"))

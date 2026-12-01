@@ -32,9 +32,24 @@ const PUSH_MAX: u32 = BOUND1 + GATE_PUSH;
 /// The interpreter's fall after STATUS_N returns to 1: MOV, JMP !X, JMP Y--, JMP safe, SET.
 const RESTORE_CYCLES: u32 = 12;
 
-/// The excess of a CPU-timed span over the interpreter's range `[low, high]`, as logged.
+/// The overhead of a CPU-timed span over the interpreter's range `[low, high]`: every trial's
+/// overhead (measured minus the SM's own time) lies in `[min − high, max − low]`, as logged.
 fn excess(span: &Span, low: u32, high: u32) -> (i32, i32) {
-    (span.min as i32 - low as i32, span.max as i32 - high as i32)
+    (span.min as i32 - high as i32, span.max as i32 - low as i32)
+}
+
+/// Consumes tokens left by an earlier row (the overrun row leaves one) until the SM is latched
+/// with an empty FIFO, so a row that counts its own stale tokens starts from zero.
+fn drain_fifo(bench: &mut Bench) -> Result {
+    bench.wait_latched()?;
+    for _ in 0..8 {
+        if bench.tx_level() == 0 {
+            return Ok(());
+        }
+        bench.dm.rearm().map_err(|_| "drain rearm")?;
+        bench.wait_latched()?;
+    }
+    check(bench.tx_level() == 0, "FIFO not drained")
 }
 
 /// Min and max of a series.
@@ -322,6 +337,7 @@ pub fn force(bench: &mut Bench) -> Result {
 /// sampler records no pulse, and each latch comes within the bound of its level.
 pub fn rearm_glitch(bench: &mut Bench) -> Result {
     check(bench.forced && bench.pins_forced(), "not forced")?;
+    drain_fifo(bench)?;
     bench.clear_pulses();
     let mut latch = [Span::new(); 9];
     let (mut high_samples, mut pulses, mut audits) = (0u32, 0usize, 0u32);
@@ -435,7 +451,7 @@ pub fn dwell(bench: &mut Bench) -> Result {
     if bench.forced {
         bench.release()?;
     }
-    bench.wait_latched()?;
+    drain_fifo(bench)?;
     bench.clear_pulses();
     let mut pass = true;
     for level in [1u32, 8] {
@@ -461,7 +477,44 @@ pub fn dwell(bench: &mut Bench) -> Result {
         )
         .ok();
     }
+    dwell_paths(bench)?;
     check(pass, "dwell")
+}
+
+/// Report only, no gate: the same widths with the sampler on GPIO13's own pad input instead of
+/// GPIO23 behind the 1 kΩ, and with GPIO13 at 12 mA and fast slew instead of 4 mA and slow.
+/// A width offset that follows the path or the drive is an edge asymmetry of the net; one that
+/// stays put is the SM's (post-data change request in the task notes).
+fn dwell_paths(bench: &mut Bench) -> Result {
+    const TRIALS: u32 = 20;
+    for (pin, fast) in [(23u8, false), (13, false), (23, true), (13, true)] {
+        bench.set_sampler_pin(pin);
+        bench.set_en_drive(fast);
+        for level in [1u32, 8] {
+            let mut width = Span::new();
+            for _ in 0..TRIALS {
+                drain_fifo(bench)?;
+                bench.clear_pulses();
+                for _ in 0..level {
+                    bench.push_stale();
+                }
+                bench.dm.rearm().map_err(|_| "dwell path rearm")?;
+                bench.wait_latched()?;
+                width.add(one_pulse(bench)?);
+            }
+            log!(
+                "DEADMAN_DWELL_PATH pin={pin} drive={} level={level} trials={TRIALS} width_min={} width_max={} expected={}\n",
+                if fast { "12mA-fast" } else { "4mA-slow" },
+                width.min,
+                width.max,
+                3 * TOKEN + 5 * level,
+            )
+            .ok();
+        }
+    }
+    bench.set_sampler_pin(23);
+    bench.set_en_drive(false);
+    Ok(())
 }
 
 pub fn release(bench: &mut Bench) -> Result {

@@ -226,18 +226,24 @@ def judge(text, esp32_trip=None, esp32_rearm=None, esp32_hiz=None):
 def observer(dump, edges):
     state = dump["state"]
     window = dump.get("window_s")
+    # The observer reports all three PCNT units; profile `34` uses the first, the others stay 0.
+    pcnt = dump["pcnt"]
     return [
         (window is not None and window < 5.0, f"arm to stop took {window} s"),
         (state.get("expired", 1) == 0, "ESP32 capture expired"),
         (state.get("active", 1) == 0, "ESP32 capture not stopped"),
-        (len(dump["pcnt"]) == 1, "ESP32 profile is not one pin"),
-        (dump["pcnt"][0] == edges, f"ESP32 PCNT {dump['pcnt'][0]} != {edges}"),
+        (len(pcnt) >= 1 and all(count == 0 for count in pcnt[1:]), f"ESP32 PCNT on unused units {pcnt}"),
+        (pcnt[0] == edges, f"ESP32 PCNT {pcnt[0]} != {edges}"),
+        (all(channel == 34 for _, channel, _ in dump.get("edges", [])), "ESP32 edge on another pin"),
+        (len(dump.get("edges", [])) <= pcnt[0], "more recorded edges than PCNT counted"),
     ]
 
 
 def excesses(text):
-    """HP1's measured result: SysTick cycles beyond the interpreter value (APB, synchronisers and
-    polling, not separable), and the sampler's width error. Reported, not gated."""
+    """HP1's measured result, reported, not gated. For a CPU-timed row, `min`/`max` bound the
+    overhead of every trial (SysTick span minus the SM's own time: APB, synchronisers, polling,
+    not separable): min = shortest span − interpreter maximum, max = longest span − interpreter
+    minimum. For DWELL, the sampler's width minus the interpreter's width."""
     rows = parse(text)
     out = []
 
@@ -248,7 +254,7 @@ def excesses(text):
         fields = one(rows, name)
         if fields:
             try:
-                add(name, num(fields, "lat_min") - PUSH_INTERP[0], num(fields, "lat_max") - PUSH_INTERP[1])
+                add(name, num(fields, "lat_min") - PUSH_INTERP[1], num(fields, "lat_max") - PUSH_INTERP[0])
             except (KeyError, ValueError):
                 pass
     control = one(rows, "CONTROL_N0")
@@ -270,6 +276,14 @@ def excesses(text):
             expected = 3 * TOKEN + 5 * num(fields, "level")
             add(f"DWELL_L{num(fields, 'level')}", num(fields, "width_min") - expected,
                 num(fields, "width_max") - expected)
+        except (KeyError, ValueError):
+            pass
+    # Report-only paths of the dwell offset: sampler pin and enable drive.
+    for fields in rows.get("DWELL_PATH", []):
+        try:
+            expected = 3 * TOKEN + 5 * num(fields, "level")
+            add(f"DWELL_PATH_P{fields['pin']}_{fields['drive']}_L{num(fields, 'level')}",
+                num(fields, "width_min") - expected, num(fields, "width_max") - expected)
         except (KeyError, ValueError):
             pass
     return out

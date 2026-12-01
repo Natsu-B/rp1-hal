@@ -46,6 +46,8 @@ const CTRL23: usize = 0x400d_0004 + 23 * 8;
 const PAD23: usize = 0x400f_0004 + 23 * 4;
 const RIO_SYNC_IN: usize = 0x400e_0008;
 const PAD_OD: u32 = 1 << 7;
+/// PADS_BANK0 DRIVE (5:4) and SLEWFAST (0).
+const PAD_DRIVE_SLEW: u32 = 3 << 4 | 1;
 /// The planned FORCE word of an EN pin (DESIGN §5.4): PIO function, OUTOVER low (2),
 /// OEOVER enable (3).
 const CTRL_FORCE: u32 = 7 | 2 << 12 | 3 << 14;
@@ -245,6 +247,23 @@ impl<'program, 'pio> Bench<'program, 'pio> {
     pub fn isolate(&mut self, isolated: bool) {
         let od = if isolated { PAD_OD } else { 0 };
         write(PAD13, self.pad_run | od);
+    }
+
+    /// Lab-only: the sampler's JMP pin (EXECCTRL bits 28..24) while it runs. 23 is its own
+    /// input; 13 reads the enable pad's input directly, without the 1 kΩ and GPIO23.
+    pub fn set_sampler_pin(&mut self, pin: u8) {
+        let execctrl = read(EXECCTRL1) & !(1 << 31);
+        write(EXECCTRL1, (execctrl & !(0x1f << 24)) | u32::from(pin) << 24);
+    }
+
+    /// Lab-only: GPIO13 at 12 mA with fast slew (`true`) or back to its configured pad.
+    pub fn set_en_drive(&mut self, fast: bool) {
+        let pad = if fast {
+            (self.pad_run & !PAD_DRIVE_SLEW) | 3 << 4 | 1
+        } else {
+            self.pad_run
+        };
+        write(PAD13, pad);
     }
 
     /// Lab-only: STATUS_N of the running dead-man SM, read back.
