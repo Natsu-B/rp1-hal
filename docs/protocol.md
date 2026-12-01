@@ -609,3 +609,37 @@ BAR2 readback で返信 tail の公開を完了してから行う。期限後に
 | Test | Result | Evidence or next fixture |
 |---|---|---|
 | Live PERSTn disconnect → `PeerDown(LinkDown)` ≤15 ms and zero stale stores or ACKs into the next generation | **NOT RUN** | Full-board restart terminates the Linux observer. Root-port unbind produced a kernel teardown warning and left live BAR2 access unverified. The remaining test needs a RAM-root bench with a safe RP1-only reset, or the M5 fixture. |
+
+## 11. lease と arm（模型だけ。配線なし、wire 未凍結）
+
+安全出力を Linux が生かし続けるための 1 語。`rp1_proto::safety::lease`（feature `unstable-safety`）とホスト模型だけがあり、語の置き場所・宣言・`rp1-link`・`rp1-linux`・監視 ISR の配線はまだ無い。
+
+```
+LEASE       Linux が書く   arm << 4 | feed     arm 28 bit は監視が提示した世代。feed 1..15 を順に、0 = その arm の取消し
+SAFE_STATE  監視が書く     arm << 4 | state    0 Off, 1 Idle（arm は提示）, 2 Preparing, 3 Armed, 4 Exhausted, 5 Blocked
+TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM を最初、SAFE_STATE を最後に書く
+```
+
+- 監視（`Watcher::tick`、周期 S）: 提示は Blocked で条件が揃い、latch が 1 周期変わらず、前の提示から 1 s 以上の tick に 1 回だけ。Idle は提示と同じ arm の feed で Preparing、
+  Preparing / Armed は期限（最後に受け取った feed の tick から L）を feed より先に見て、arm 違い・取消しで抜ける。Armed に入っても `last_feed` は数え直さない。抜ける時は理由と時刻を記録して Blocked。
+- Linux（`Lease`）: lease lock を取ったら必ず `take`（`LEASE` を読み戻し、`SAFE_STATE` の arm A を読み、`A << 4 | 0` を書く）。以後 A より新しい提示だけを使う。
+  `arm` は提示を待って要求し、Armed まで feed する。feed は前の store から S/8 未満なら store しない。feed の番号は arm をまたいで 1..15 を回る（要求でも 1 に戻さない）。
+  `read_trip`: `SAFE_STATE` → 理由・時刻 → `TRIP_ARM` → `SAFE_STATE` の順に読み、前後の状態が同じで、Blocked なら `TRIP_ARM == arm`、他なら `TRIP_ARM < arm` の時だけ採る。
+- `Timing::feed_fits(F, M)` = `F + S/8 + S + M <= L`（誤 trip なしの条件）。
+
+**STATIC（ホスト模型、`safety::tests`）**: 自作の幅優先列挙器で、監視の tick・前任 P・後任 Q・trip の読み手・環境の全 interleaving を、実コードを 1 アクセスずつ止めて調べる
+（5×10^6 状態・120 s・1 GiB のどれかを超えたら不合格）。行ごとに 1 つ以上の規則を外した変異で反例が出ることも試験にしている。調べた領域は次のとおりで、これより広い主張はしない。
+
+| 行 | 領域 | 結果 |
+|---|---|---|
+| A1、A2、A8（引継ぎ） | 時刻単位 S/2、L = 4S、1 s → 2S、M = S、P は任意の呼び出しで諦める・取り消す・死ぬ、Q は P の死後 | 成立 |
+| A2、A3（提示の間隔と、直前 1 周期に trip 報告が無いこと） | 同上 | 成立 |
+| A4、A7 | 同上で P だけ（死の代わりに任意の停止） | 成立 |
+| A10（後任は 1 s + prepare + 4S 以内に Armed） | 引継ぎと同じ。任意の状態から trip なし・条件成立・owner は prepare − S − M 以内・Q が毎単位動く | 成立 |
+| A9 | S/2、Linux client なし（Blocked と Idle からの記録） | 成立 |
+| A5、A6、A7（feed の余裕） | 時刻単位 S/16、P だけ、F 以内に必ず呼ぶ、owner は直ちに準備、tick の遅れは 0 か M、L ∈ {4S, 4S + M − 1}、M ∈ {0, S/8, S/2} | M < 0.75 S で成立 |
+
+- feed の余裕の式は M < 0.75 S でだけ成り立つ。tick が 0.75 S 以上遅れると 2 回の `LEASE` 読みの間に S/8 間隔の store が 15 回入り、feed 番号が一周して「feed なし」に見え、早く trip する（遅く trip することは無い）。
+- tick は k·S の格子に乗るので、式の上限に届くのは L − M + 1 が S の倍数の時だけ。L = 4S（例えば L = 100 ms、S = 20 ms）では、式はもっと余裕を残す。
+- `read_trip` の 2 回目の `SAFE_STATE` を外しても、上の A9 の領域では混ざった記録を採らない（`TRIP_ARM` を最初に書いて最後に読むことで足りている）。
+- 前提: Linux の非 posted 読みは、死んだ前任の posted 書き込みを先に着かせる（§5.1 と同じ前提、実機では未確認）。
