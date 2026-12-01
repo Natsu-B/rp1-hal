@@ -52,6 +52,11 @@ pub struct Token {
 
 /// Steps 0–5 done: the clocks run, the log is up and the endpoint is quiesced, so Linux cannot
 /// reach RP1 yet. proc0 only (not `Send`).
+///
+/// Call [`Prepared::start`] without delay: until it brings the link up, Linux's PCIe probe finds
+/// no RP1, and how long the probe waits is not measured. The token is spent, so a `Prepared`
+/// that is dropped cannot be made again before the next image load.
+#[must_use = "the link and the SCMI server come up only in `start`"]
 pub struct Prepared {
     _proc0: PhantomData<*mut ()>,
     steps: Rp1,
