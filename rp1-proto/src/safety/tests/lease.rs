@@ -226,7 +226,7 @@ fn the_last_generation_exhausts() {
             state: State::Exhausted
         }
     );
-    let mut lease = Lease::take(&mut bench, TIMING.feed_store_gap()).taken();
+    let mut lease = Lease::take(&mut bench, TIMING.feed_store_gap(), 0).taken();
     lease.begin_arm(&mut bench, now, Some(1));
     assert_eq!(
         lease.poll_arm(&mut bench, now),
@@ -289,7 +289,7 @@ fn feeds_skip_zero_and_close_stores() {
         state: State::Idle,
     }
     .word();
-    let mut lease = Lease::take(&mut bench, 10).taken();
+    let mut lease = Lease::take(&mut bench, 10, 0).taken();
     assert_eq!(bench.lease_stores, [LeaseWord::cancel(3).word()]);
     bench.safe_state = SafeState {
         arm: 4,
@@ -318,10 +318,51 @@ fn feeds_skip_zero_and_close_stores() {
     assert!(bench.lease_stores[1..].iter().all(|&w| w >> 4 == 4));
 }
 
+/// A predecessor's late store may land over the cancel of `take`: while the old arm is still
+/// offered or held, the successor cancels it again, at most once per `store_gap`.
+#[test]
+fn an_old_arm_still_offered_is_cancelled_again() {
+    let mut bench = Bench::new();
+    bench.safe_state = SafeState {
+        arm: 3,
+        state: State::Idle,
+    }
+    .word();
+    let mut lease = Lease::take(&mut bench, 10, 0).taken();
+    lease.begin_arm(&mut bench, 0, None);
+    // The predecessor's word lands over the cancel.
+    bench.lease = LeaseWord { arm: 3, feed: 5 }.word();
+    assert_eq!(lease.poll_arm(&mut bench, 5), Poll::Pending);
+    assert_eq!(bench.lease_stores, [LeaseWord::cancel(3).word()]);
+    assert_eq!(lease.poll_arm(&mut bench, 10), Poll::Pending);
+    assert_eq!(bench.lease, LeaseWord::cancel(3).word());
+    for (state, at) in [(State::Preparing, 15), (State::Armed, 25)] {
+        bench.safe_state = SafeState { arm: 3, state }.word();
+        assert_eq!(lease.poll_arm(&mut bench, at), Poll::Pending);
+        assert_eq!(lease.poll_arm(&mut bench, at + 5), Poll::Pending);
+    }
+    assert_eq!(bench.lease_stores, [LeaseWord::cancel(3).word(); 4]);
+    // Blocked: nothing to cancel. A newer offer is requested.
+    bench.safe_state = SafeState {
+        arm: 3,
+        state: State::Blocked,
+    }
+    .word();
+    assert_eq!(lease.poll_arm(&mut bench, 40), Poll::Pending);
+    assert_eq!(bench.lease_stores.len(), 4);
+    bench.safe_state = SafeState {
+        arm: 4,
+        state: State::Idle,
+    }
+    .word();
+    assert_eq!(lease.poll_arm(&mut bench, 41), Poll::Pending);
+    assert_eq!(LeaseWord::from_word(bench.lease).arm, 4);
+}
+
 #[test]
 fn a_timeout_cancels_the_request() {
     let mut bench = Bench::new();
-    let mut lease = Lease::take(&mut bench, 10).taken();
+    let mut lease = Lease::take(&mut bench, 10, 0).taken();
     lease.begin_arm(&mut bench, 0, Some(100));
     bench.safe_state = SafeState {
         arm: 1,
@@ -386,7 +427,7 @@ fn arm_feed_and_trip_against_a_running_watcher() {
         next_tick: 0,
     });
     system.borrow_mut().run_until(50_000);
-    let mut lease = Lease::take(&mut Handle(&system), TIMING.feed_store_gap()).taken();
+    let mut lease = Lease::take(&mut Handle(&system), TIMING.feed_store_gap(), 0).taken();
     let armed = lease.arm(&mut Handle(&system), &mut Handle(&system), 2_000_000);
     // The take cancelled the first offer; the next comes 1 s after it.
     assert_eq!(armed, Ok(2));
@@ -469,7 +510,7 @@ fn armed_checks_the_latches_before_the_lease() {
 #[test]
 fn arming_again_cancels_the_arm_held() {
     let mut bench = Bench::new();
-    let mut lease = Lease::take(&mut bench, 10).taken();
+    let mut lease = Lease::take(&mut bench, 10, 0).taken();
     bench.safe_state = SafeState {
         arm: 5,
         state: State::Idle,
@@ -523,7 +564,7 @@ fn a_dead_link_is_not_taken_over() {
     let mut bench = Bench::new();
     bench.safe_state = u32::MAX;
     bench.lease = u32::MAX;
-    let _ = Lease::take(&mut bench, 10);
+    let _ = Lease::take(&mut bench, 10, 0);
     assert!(bench.lease_stores.is_empty(), "{:x?}", bench.lease_stores);
 }
 

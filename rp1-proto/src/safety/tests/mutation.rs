@@ -31,8 +31,12 @@ pub(crate) enum Mutation {
     TakeOnlyIfLive,
     /// A9: the watcher stores `TRIP_ARM` after the rest of the record.
     TripArmLast,
-    /// A10: the successor writes 0 and waits for the offer to move (design §3.4, case e).
+    /// A10: the successor writes 0 and waits for the offer to move (design §3.4, case e): no
+    /// cancel naming the arm, neither in `take` nor again later.
     TakeWritesZero,
+    /// A10 without the drain premise: the successor does not cancel again an old arm that is
+    /// still offered or held.
+    NoRecancel,
 }
 
 std::thread_local!(static ACTIVE: Cell<Option<Mutation>> = const { Cell::new(None) });

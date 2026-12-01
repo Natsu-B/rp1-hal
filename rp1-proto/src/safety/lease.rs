@@ -515,9 +515,9 @@ impl Lease {
     ///
     /// A predecessor that died after writing `arm = A` may not have been seen yet; cancelling
     /// `A` makes the watcher withdraw it, so that its `latest` values never match a new arm.
-    /// `store_gap` is S/8 ([`Timing::feed_store_gap`]). `Err(Down)` without a store if
-    /// `SAFE_STATE` reads all ones.
-    pub fn take(link: &mut impl Link, store_gap: u64) -> Result<Self, Down> {
+    /// `store_gap` is S/8 ([`Timing::feed_store_gap`]); `now` is the clock of the feeds.
+    /// `Err(Down)` without a store if `SAFE_STATE` reads all ones.
+    pub fn take(link: &mut impl Link, store_gap: u64, now: u64) -> Result<Self, Down> {
         // Non-posted: the predecessor's stores land before this, if posted writes of different
         // processes arrive in the order they were issued (unverified on hardware). Only the
         // time to arm rests on it; the host model holds A1 and A8 without it.
@@ -528,8 +528,10 @@ impl Lease {
             return Err(Down);
         };
         let mut floor = offered;
+        let mut stored_at = Some(now);
         if mutant!(TakeNoCancel) || (mutant!(TakeOnlyIfLive) && left.feed == 0) {
             floor = 0;
+            stored_at = None;
         } else if mutant!(TakeWritesZero) {
             link.store(Word::Lease, 0);
         } else {
@@ -540,7 +542,7 @@ impl Lease {
             floor,
             arm: 0,
             feed: 0,
-            stored_at: None,
+            stored_at,
             hold: Hold::None,
         })
     }
@@ -612,6 +614,16 @@ impl Lease {
                 self.hold = Hold::None;
                 return Poll::Ready(Err(ArmError::Exhausted));
             }
+            // An arm that is not ours to use is still offered or held: a store of a client that
+            // died before us may have landed over our cancel. Cancel it again.
+            Some(State::Idle | State::Preparing | State::Armed)
+                if offered != 0
+                    && offered <= self.floor
+                    && !mutant!(NoRecancel)
+                    && !mutant!(TakeWritesZero) =>
+            {
+                self.store_cancel(link, offered, now);
+            }
             _ => {}
         }
         Poll::Pending
@@ -648,6 +660,17 @@ impl Lease {
             self.arm = 0;
         }
         self.hold = Hold::None;
+    }
+    /// Store `cancel(arm)` again, at most once per S/8 like a feed.
+    fn store_cancel(&mut self, link: &mut impl Link, arm: u32, now: u64) {
+        if self
+            .stored_at
+            .is_some_and(|at| now.wrapping_sub(at) < self.store_gap)
+        {
+            return;
+        }
+        link.store(Word::Lease, LeaseWord::cancel(arm).word());
+        self.stored_at = Some(now);
     }
     /// Store the next feed. A request (`first`) always stores; any feed on a new arm asks for it.
     fn store_feed(&mut self, link: &mut impl Link, now: u64, first: bool) {

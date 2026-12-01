@@ -82,6 +82,8 @@ struct Config {
     q_chooses: bool,
     /// The environment may report trips and break the conditions (outside the calm).
     trips: bool,
+    /// The calm begins only after every store of the dead P landed.
+    calm_landed: bool,
 }
 impl Config {
     /// The takeover: P (gives up, disarms and dies at any call) and Q. One unit = S/2 (S = 2):
@@ -112,6 +114,7 @@ impl Config {
         p_chooses: true,
         q_chooses: false,
         trips: true,
+        calm_landed: false,
     };
     /// A1, A2, A8. Q too may give up or disarm.
     const TAKEOVER: Config = Config {
@@ -164,6 +167,19 @@ impl Config {
         trips: false,
         p_chooses: false,
         delay: 0,
+        ..Config::FULL
+    };
+    /// A10 without the drain premise, counted from the landing of P's last store: the
+    /// successor cancels an old arm again while it is still offered or held. No trip reports or
+    /// broken conditions, and M = S/2, as in `WEAK`; P does not give up or disarm (it still dies
+    /// at any step): with it the space comes within 2 % of the state limit.
+    const CALM_WEAK_LANDED: Config = Config {
+        calm: true,
+        calm_landed: true,
+        drain_all: false,
+        trips: false,
+        p_chooses: false,
+        delay: 1,
         ..Config::FULL
     };
     /// A10.
@@ -739,7 +755,7 @@ impl LeaseModel {
             let name = match call {
                 Call::Take => {
                     // The model's link is never down; a run stopped early reads 0 (Off).
-                    lease = Lease::take(&mut run, gap).ok();
+                    lease = Lease::take(&mut run, gap, now).ok();
                     rearm = true;
                     "take"
                 }
@@ -854,7 +870,11 @@ impl LeaseModel {
             n.clients[1].life = Life::Running;
             next.push((env("Q starts", 0), self.normal(n)));
         }
-        if config.calm && w.calm == Calm::Off && w.clients[0].life == Life::Dead {
+        if config.calm
+            && w.calm == Calm::Off
+            && w.clients[0].life == Life::Dead
+            && (!config.calm_landed || w.shared.fifo[0].len == 0)
+        {
             let mut n = w.clone();
             n.calm = Calm::On(0);
             next.push((env("calm", 0), self.normal(n)));
@@ -1520,14 +1540,25 @@ fn a1_a2_a8_hold_when_calls_stop_inside() {
 fn a1_a8_hold_without_the_drain_premise() {
     passes("weak drain", Config::WEAK);
 }
-/// A10 rests on the premise that posted writes of different processes arrive in the order they
-/// were issued. Without it: P stores its take-cancel and dies before the store lands; Q reads
-/// Idle(A) and cancels A; then P's stale word lands and overwrites the cancel. The watcher stays
-/// Idle(A), and Q, waiting for an offer newer than A, waits without bound. Liveness only: A1
-/// and A8 hold without the premise (`a1_a8_hold_without_the_drain_premise`).
+/// Without the premise that posted writes of different processes arrive in the order they were
+/// issued, a dead P's store may land at any later time, so A10's bound cannot be counted from
+/// the calm: P's stale word lands after Q's cancel and overwrites it, the watcher stays Idle(A),
+/// and Q arms only after it cancelled A again. Liveness only: A1 and A8 hold without the premise
+/// (`a1_a8_hold_without_the_drain_premise`).
 #[test]
-fn a10_rests_on_the_drain_premise() {
+fn a10_counts_from_the_last_stale_store_without_the_drain_premise() {
     caught_with(None, Config::CALM_WEAK, "A10");
+}
+/// Counted from the landing of P's last store, A10 holds without the drain premise: Q cancels
+/// an old arm again while it is still offered or held.
+#[test]
+fn a10_holds_without_the_drain_premise_after_the_stale_stores() {
+    passes("calm weak landed", Config::CALM_WEAK_LANDED);
+}
+/// Without the second cancel, P's stale word over Q's cancel leaves Q waiting without bound.
+#[test]
+fn a10_needs_the_second_cancel() {
+    caught(Mutation::NoRecancel, Config::CALM_WEAK_LANDED, "A10");
 }
 #[test]
 fn a4_a7_hold_with_late_feeds_of_a_live_client() {
