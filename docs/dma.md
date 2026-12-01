@@ -167,13 +167,44 @@ load on each boot.
 
 **STATIC.** That campaign ran before `completed` and before a start checked
 for stale status. Its cancel, fault and two-channel rows used the waker only.
-The fixture now has those rows for WFE as well, samples each channel before reclaim,
+The current fixture has those rows for WFE as well, samples each channel before reclaim,
 and adds a row in which the peer disables a waiting channel. It is built as a
 transfer image and a recovery image. Each run reports how often an await after a cancel
 really waited, the time from IRQ40 to the return of each wait, the time of a request
 ACK, and the unused stack of both cores. The verifier requires a static bound of the
 worst interrupt nesting on each stack and counts what it could not prove in its result.
-None of this has a hardware run yet.
+
+**HW · 2026-12-01.** Counted D-IRQ passed on `6a2b6cd` with two cold boots of each of the
+four images (transfer and recovery, proc0 and proc1). Each boot ran idle and under Linux CPU,
+network and SCMI load, in opposite orders. Idle means only that the runner started no load.
+
+| Image | Rows per run | Delivery | Retirement | ACK upper bound |
+|---|---|---:|---:|---:|
+| transfer | 96 rows of 1,000 trials | at most 9 µs | 49 to 51 µs | – |
+| recovery | 2 pair rows of 1,000 trials, 14 rows of 100 | at most 17 µs | 51 to 53 µs | 10.1 to 11.4 µs |
+
+All 896 rows had no bad delivery and none on the opposite core. Delivery is the 1 µs timer
+bracket from the terminal status to the entry of the interrupt. Rows that hold IRQ40 back
+(`sram`, `fault` and `fault-reuse`) measure it from the end of the hold, so they are not
+comparable with earlier campaigns. On proc0 it holds with SCMI deferred. Retirement is the
+longest time from the first IRQ40 to the return of a wait at `opt-level = "z"`. It includes
+up to 20 µs in which the fixture's handler lets its observer read the status, so it is no
+product time. Both it and the ACK bound are SysTick cycles at an assumed 200 MHz. The unused
+stack was at least 560 bytes on a proc1 owner (380 required) and 2,176 bytes on a proc0
+owner (1,020 required).
+
+The campaign counted 24 unproven results. In each of its 8 recovery runs, three cancel rows
+(`cancel` async, `cancel-tx` WFE and async) never had a wait that IRQ40 ended. It also does
+not show:
+
+- a stopped ACK that is repeated, ends with DONE and consumes its request once (HYP),
+- `Quarantined`, a PIO payload or ACK fault, a failed signal readback, a TX `STATUS_H` stall,
+  a late abort, or status that a clear cannot remove,
+- `cancel_until` of a TX transfer, the deadline side of `cancel_until`, or an ACK stopped
+  after a refused thread context,
+- a Drop that reaches its 20 µs, or the margin of the eight rechecks,
+- delivery under undeferred SCMI, or the effect of ISRAM placement,
+- a firmware panic after its last status check, `dma-irq-default` or the examples.
 
 **STATIC.** On either verified core, declaring DMA and `wait_timer` emits
 `dma_irq` and the IRQ-backed channel types by default. Use
@@ -265,8 +296,9 @@ outputs.
 
 `try_cancel` takes one step and `cancel_until` rechecks for up to 1 ms.
 RX masks DREQ before disable. TX leaves the handshake available while
-disabling, and injects a pull into the halted SM if the TX FIFO is full.
-That discards a queued word and lets the DMA write into the space. Forced
+disabling. If the TX FIFO is full, a step injects up to one FIFO capacity of
+pulls into the halted SM. They discard queued words and let the DMA write into
+the space. Forced
 instructions temporarily disable autopull and side-set. After observing
 channel disable or completion, the driver masks DREQ and retires the latched
 request with a one-word SRAM self-copy. Reuse requires terminal proof for both
@@ -354,7 +386,9 @@ at most 30 register reads and 20 writes, and interrupts stay enabled.
 
 **HW · 2026-12-01, uncounted boots, one per core and variant.** 100 cancels per row of 257
 words, at `opt-level = "z"` on an IRQ channel. The numbers are the longest, with a difference
-of at most 0.7 µs between the cores. Every cancel pulled 32 words.
+of at most 0.7 µs between the cores. Every cancel pulled 32 words. The values are SysTick
+cycles divided by an assumed 200 MHz. The 1 µs timer of the same runs supports that: between
+the variants, 22.5 million cycles less were about 110 ms less (204 MHz by that difference).
 
 | Step | `cancel_until` | `try_cancel` loop | First step | Longest step |
 |---|---:|---:|---:|---:|
@@ -362,8 +396,9 @@ of at most 0.7 µs between the cores. Every cancel pulled 32 words.
 | up to 8 words | 91 µs | 98 µs, 5 steps | 17.5 µs | 21.0 µs |
 | up to 16 words | 70 µs | 72 µs, 3 steps | 22.4 µs | 24.1 µs |
 
-The last step also runs the request ACK. A single `try_cancel` or Drop of a full FIFO takes
-6 to 11 µs longer than with one word. A transfer without words behind its FIFO is unchanged
+The last step also runs the request ACK. A single `try_cancel` of a full FIFO takes 6 to
+11 µs longer than with one word. Drop takes the same step, so the same is expected of it
+(**HYP**, not measured). A transfer without words behind its FIFO is unchanged
 (23 µs). On a polling channel of an earlier version, with one word per step, `cancel_until`
 took 137 to 143 µs (**HW · 2026-11-29**). A loop of `try_cancel` masks and reopens the
 request on every call.
@@ -389,8 +424,9 @@ check with counter logging and passed it.
 
 **STATIC.** A DREQ reopen alone is the common observed path. If payload
 stop proves first, no drain reopen is needed. While stop is pending, the
-HAL can reopen DREQ and force a PULL from a full FIFO with the SM halted.
-The PULL discards a queued word as part of cancellation. A future failure
+HAL can reopen DREQ and force PULLs from a full FIFO with the SM halted, at
+most one FIFO capacity per step. They discard queued words as part of
+cancellation. A future failure
 needs the drain counters and stop/FIFO state, followed by the same quiet,
 reuse, guard and FDEBUG checks once retirement is proven.
 
@@ -402,8 +438,8 @@ within 217 µs. The measured decay was at most 13 µs with pull-down and
 **HW · 2026-11-29 · deep channel, full-FIFO stop and reuse.** Two cold
 boots ran 800 split-FIFO and 800 TX-joined cancels on all four SMs, idle
 and loaded. Each in-flight 257-word transfer started cancellation with a full
-FIFO, reopened DREQ and issued 32 forced PULLs. Stop and request retirement
-took at most 143 µs. FIFO levels stayed unchanged for 100 µs after stop
+FIFO, reopened DREQ and issued 32 forced PULLs, at that version one per step.
+Stop and request retirement took at most 143 µs. FIFO levels stayed unchanged for 100 µs after stop
 and stayed empty for 100 µs after reclaim. The same channel and SM reused
 exactly seven words with intact guards and clear FDEBUG.
 
