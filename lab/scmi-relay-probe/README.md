@@ -116,7 +116,13 @@ complete under load (A) or 1,000 / 1,000 entries with no unexpected entry (B2), 
 on the bank's `PROC1_*` bits and proc1's line.
 
 `classify.py --decide <boot 1> <boot 2>` compares `a`, `b1`, `b2`, `b1_proc1` and
-`b0_proc1_bit27` (not the times) and prints `RELAY_DECISION design=<A|B|PENDING_B2|NONE>`.
+`b0_proc1_bit27` (not the times) and prints `RELAY_DECISION design=<A|A_UNDECIDED|B|PENDING_B2|NONE>`.
+`a=UNPROVEN` or `a=INCONSISTENT` on both boots gives `A_UNDECIDED` (A neither shown nor refuted; a
+new campaign is needed), never `B` or `PENDING_B2`.
+
+Both forms also print `RELAY_LIMIT`: the MSI-X observation has no positive control (the `INTSTATL`
+address and meaning are checked statically; the bank's `PCIE_INTS` = 0 is observed separately at
+every pulse). A boot's line adds the `INTSTATL` words read at L0 and L9.
 
 ## Abort and recovery
 

@@ -8,7 +8,8 @@ The first form prints `RELAY_NOTE` lines (why a letter is not OK) and one line
 `RELAY_PROBE a=... b1=... b2=... launch_us=... start_us=... b1_proc1=... b0_proc1_bit27=...`.
 It exits 1 when the boot is not complete (a, b1 and b2 are then ABORT): a missing end marker
 is never a pass. The second form reads the RELAY_PROBE lines of two cold boots and prints
-`RELAY_DECISION design=<A|B|PENDING_B2|NONE> ...` by the rule of HW-BOUNDS.md.
+`RELAY_DECISION design=<A|A_UNDECIDED|B|PENDING_B2|NONE> ...` by the rule of HW-BOUNDS.md, and the
+`RELAY_LIMIT` line (no positive control for the MSI-X observation), which the first form prints too.
 """
 
 import argparse
@@ -268,6 +269,15 @@ def line(out):
     return "RELAY_PROBE " + " ".join(f"{k}={out[k]}" for k in keys)
 
 
+# `a` values that neither show nor refute relay A (HW-BOUNDS.md): no B decision follows them.
+A_NOT_SHOWN = ("UNPROVEN", "INCONSISTENT")
+# Printed with every boot and every decision (amendment §1, HW-BOUNDS.md).
+LIMIT = (
+    "RELAY_LIMIT msix=INTSTATL positive_control=none: the INTSTATL address and meaning are checked "
+    "statically only; the bank's PCIE_INTS = 0 is observed separately at every pulse"
+)
+
+
 def decide(texts):
     """RELAY_DECISION from the RELAY_PROBE lines of the campaign's boots (HW-BOUNDS.md)."""
     boots = []
@@ -284,6 +294,9 @@ def decide(texts):
         design, reason = "NONE", "boots_differ"
     elif b["a"] == "OK":
         design, reason = "A", "a=OK"
+    elif b["a"] in A_NOT_SHOWN:
+        # A was neither shown nor refuted: B is not taken on an observation's failure.
+        design, reason = "A_UNDECIDED", f"a={b['a']},new_campaign_needed"
     elif b["b1"] == "OK" and b["b2"] == "OK":
         design, reason = "B", "b1=OK,b2=OK"
     elif b["b1"] == "OK" and b["b2"] == "NOT_APPROVED":
@@ -291,6 +304,13 @@ def decide(texts):
     else:
         design, reason = "NONE", f"a={b['a']},b1={b['b1']},b2={b['b2']}"
     return f"RELAY_DECISION design={design} reason={reason} direct57={direct57} same={int(same)} compared={compared}"
+
+
+def limit(text):
+    """The limit line of one boot, with the INTSTATL words of L0 and L9: a set bit there shows
+    that the address reflects a live source (weak), none shows nothing."""
+    words = {m[0]: m[1] for m in re.findall(r"RELAY_DONE (L0|L9) .*?intstatl=(0x[0-9a-f]+)", text)}
+    return f"{LIMIT}; intstatl_l0={words.get('L0', '-')} intstatl_l9={words.get('L9', '-')}"
 
 
 def main():
@@ -302,13 +322,16 @@ def main():
     args = parser.parse_args()
     if args.decide:
         print(decide([p.read_text(errors="replace") if p.exists() else "" for p in args.decide]))
+        print(LIMIT)
         return 0
     if args.uart is None:
         parser.error("UART0 log or --decide")
     dmesg = [p.read_text(errors="replace") for p in args.dmesg]
-    notes, out, complete = classify(args.uart.read_text(errors="replace"), dmesg, args.approve_b2)
+    text = args.uart.read_text(errors="replace")
+    notes, out, complete = classify(text, dmesg, args.approve_b2)
     for note in notes:
         print(f"RELAY_NOTE {note}")
+    print(limit(text))
     print(line(out))
     return 0 if complete else 1
 

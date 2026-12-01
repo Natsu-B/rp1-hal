@@ -270,7 +270,12 @@ class Incomplete(unittest.TestCase):
             b = subprocess.run(tool + [str(bad), "--approve-b2", "1"], capture_output=True, text=True)
             self.assertEqual((a.returncode, b.returncode), (0, 1))
             self.assertTrue(a.stdout.endswith("b0_proc1_bit27=0\n"))
-            self.assertRegex(b.stdout, r"RELAY_NOTE incomplete: .*\nRELAY_PROBE a=ABORT b1=ABORT b2=ABORT ")
+            self.assertIn("RELAY_LIMIT msix=INTSTATL positive_control=none", a.stdout)
+            self.assertIn("intstatl_l0=0x0 intstatl_l9=0x0", a.stdout)
+            self.assertIn("RELAY_LIMIT", b.stdout)
+            d = subprocess.run(tool + ["--decide", str(ok), str(ok)], capture_output=True, text=True)
+            self.assertEqual(d.stdout.splitlines()[1], c.LIMIT)
+            self.assertRegex(b.stdout, r"RELAY_NOTE incomplete: .*\nRELAY_LIMIT .*\nRELAY_PROBE a=ABORT b1=ABORT b2=ABORT ")
 
 
 class Format(unittest.TestCase):
@@ -317,6 +322,14 @@ class Decision(unittest.TestCase):
         self.assertIn("direct57=1", both)
         self.assertIn("compared=a,b1,b2,b1_proc1,b0_proc1_bit27", both)
         self.assertIn("direct57=1", self.decide(self.probe(b2="DIRECT57"), self.probe()))
+        # A neither shown nor refuted: no B, no PENDING_B2, whatever b1 and b2 say.
+        for a in ("UNPROVEN", "INCONSISTENT"):
+            for b2 in ("OK", "NOT_APPROVED"):
+                got = self.decide(self.probe(a=a, b2=b2), self.probe(a=a, b2=b2))
+                self.assertIn(f"design=A_UNDECIDED reason=a={a},new_campaign_needed", got)
+        # A refuted: B stays possible.
+        for a in ("NO_LINE", "LEAK", "MSIX", "HANDLER", "REFUSED", "REFUSED_AFTER_LINK", "PENDING_BEFORE"):
+            self.assertIn("design=B ", self.decide(self.probe(a=a), self.probe(a=a)))
         # Every boot must be OK: an aborted second boot decides nothing.
         self.assertIn("design=NONE", self.decide(self.probe(), self.probe(a="ABORT", b1="ABORT", b2="ABORT")))
 
