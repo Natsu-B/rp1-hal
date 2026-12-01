@@ -347,6 +347,14 @@ injected pulls, with the SM's enable bit and PC unchanged. A forced abort
 cleared CHEN with CH_ABORTED. CH_STATUS read zero even during the blocked
 prefetch, so the probe lacked an independent AXI drain witness for abort.
 
+A cancelled TX also delivers the words its channel has already read. One step of the stop
+pulls at most one FIFO capacity (8 words, or 16 when joined) while the SM is halted, and
+ends early at an empty FIFO or a stopped channel. **STATIC.** A step of an 8-word FIFO makes
+at most 30 register reads and 20 writes, and interrupts stay enabled. **HW · 2026-11-29**,
+with the former step of one word: `cancel_until` took 137 to 143 µs for 32 words, 400 times
+per capacity. The time of the current step is not measured. A loop of `try_cancel` masks
+and reopens the request on every call, so it is slower than `cancel_until`.
+
 DMATX bit 30 followed the TX threshold with DREQ disabled. It read high on
 an empty FIFO and dropped on refill before any DMA acknowledgement. Bit 31
 controls the gate. A high bit 30 does not prove that a request is retained

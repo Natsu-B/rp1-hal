@@ -13,13 +13,22 @@ pub(super) enum DisableStatus {
     Late,
     Missing,
 }
+/// TX words that a graceful disable of channel 0 must deliver before its engine stops. The DMA
+/// refills the FIFO of SM0 at an opened request, a read of the time and, if `fast`, every pull.
+pub(super) struct TxQueue {
+    pub(super) capacity: u32,
+    pub(super) level: u32,
+    pub(super) behind: u32,
+    pub(super) fast: bool,
+}
+
 /// A fake that retains status separately from CHEN and can refuse disable indefinitely.
 #[derive(Default)]
 pub(super) struct Fake {
     pub(super) regs: BTreeMap<usize, u32>,
     pub(super) writes: Vec<(usize, u32)>,
     pub(super) now: u64,
-    reads: usize,
+    pub(super) reads: usize,
     pub(super) stuck: bool,
     pub(super) refuse_stop: bool,
     pub(super) disable_status: DisableStatus,
@@ -31,8 +40,8 @@ pub(super) struct Fake {
     pub(super) accept_pio_request: bool,
     pending_pio_request: bool,
     pub(super) tx_stop_watch: Option<(u8, u8)>,
-    pub(super) tx_drain_words: u32,
-    tx_disable_requested: bool,
+    pub(super) tx_drain: Option<TxQueue>,
+    pub(super) tx_disable_requested: bool,
     pub(super) tx_fifo: Option<VecDeque<u32>>,
     pub(super) fstat_override: Option<u32>,
     pub(super) tx_osr: u32,
@@ -51,6 +60,20 @@ impl Fake {
         assert_ne!(self.late_disabled & (1 << n), 0);
         self.late_disabled &= !(1 << n);
         self.stop(n, int::CH_DISABLED);
+    }
+
+    fn refill_tx(&mut self) {
+        let open = self.regs.get(&0xf000_00e4).is_some_and(|v| v >> 31 != 0);
+        let Some(tx) = self.tx_drain.as_mut().filter(|_| open) else {
+            return;
+        };
+        let words = (tx.capacity - tx.level).min(tx.behind);
+        tx.level += words;
+        tx.behind -= words;
+        if tx.behind == 0 && self.tx_disable_requested {
+            self.tx_drain = None;
+            self.stop(0, int::CH_DISABLED);
+        }
     }
 
     pub(super) fn stop(&mut self, n: u8, status: u32) {
@@ -92,6 +115,7 @@ impl Registers for Fake {
             0x400a_c024 => (self.now >> 32) as u32,
             0x400a_c028 => {
                 self.now += 1;
+                self.refill_tx();
                 self.now as u32
             }
             FSTAT => {
@@ -99,6 +123,10 @@ impl Registers for Fake {
                     return value;
                 }
                 let flags = *self.regs.get(&a).unwrap_or(&0);
+                if let Some(tx) = &self.tx_drain {
+                    let full = u32::from(tx.level == tx.capacity) << 16;
+                    return full | (u32::from(tx.level == 0) << 24) | 0x0e00_0000;
+                }
                 if self.tx_fifo.as_ref().is_none_or(VecDeque::is_empty) {
                     flags | 0x0f00_0000
                 } else {
@@ -148,7 +176,7 @@ impl Registers for Fake {
                     }
                     if v & en == 0 {
                         // A disable write to an already idle channel cannot synthesize proof.
-                        if self.tx_drain_words != 0 && n == 0 {
+                        if self.tx_drain.is_some() && n == 0 {
                             self.tx_disable_requested = true;
                         } else if !self.refuse_stop
                             && self.regs.get(&a).is_some_and(|value| value & en != 0)
@@ -195,16 +223,17 @@ impl Registers for Fake {
                     .entry(BASE + common::COMMON_INTSTATUS)
                     .or_default() &= !v;
             }
-            _ if a == sm_reg(0, INSTR) && self.tx_drain_words != 0 => {
+            _ if a == sm_reg(0, INSTR) && self.tx_drain.is_some() => {
                 assert_eq!(v, 0x8080);
                 assert!(self.tx_disable_requested);
-                assert_ne!(self.read(0xf000_00e4) & (1 << 31), 0);
-                assert_ne!(self.read(FSTAT) & (1 << 16), 0);
-                assert_eq!(self.read(sm_reg(0, SHIFTCTRL)) & (1 << 17), 0);
-                assert_eq!(self.read(sm_reg(0, PINCTRL)) >> 29, 0);
-                self.tx_drain_words -= 1;
-                if self.tx_drain_words == 0 {
-                    self.stop(0, int::CH_DISABLED);
+                let reg = |a| self.regs.get(&a).copied().unwrap_or(0);
+                assert_ne!(reg(0xf000_00e4) & (1 << 31), 0);
+                assert_eq!(reg(sm_reg(0, SHIFTCTRL)) & (1 << 17), 0);
+                assert_eq!(reg(sm_reg(0, PINCTRL)) >> 29, 0);
+                let tx = self.tx_drain.as_mut().unwrap();
+                tx.level = tx.level.checked_sub(1).expect("a pull from an empty FIFO");
+                if tx.fast {
+                    self.refill_tx();
                 }
             }
             _ if a == sm_reg(0, INSTR) && self.tx_fifo.is_some() => {
@@ -231,6 +260,9 @@ impl Registers for Fake {
                     self.pending_pio_request = true;
                 }
                 self.regs.insert(a, v);
+                if a == 0xf000_00e4 {
+                    self.refill_tx();
+                }
             }
         }
     }

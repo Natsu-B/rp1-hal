@@ -52,7 +52,8 @@ pub enum TxStartError {
 pub struct TxDrain {
     /// Times the stop path reopened a masked DMA request.
     pub reopens: u16,
-    /// Forced PULL instructions issued to make room in a full TX FIFO.
+    /// Forced PULL instructions issued to make room in a full TX FIFO. One step of a stop
+    /// issues at most one per FIFO word.
     pub pulls: u16,
 }
 
@@ -153,7 +154,7 @@ impl Endpoint {
         Ok(())
     }
 
-    fn make_tx_room(self, io: &mut impl Registers, capacity: u8, drain: &mut TxDrain) {
+    fn make_tx_room(self, io: &mut impl Registers, n: u8, capacity: u8, drain: &mut TxDrain) {
         // Forced instructions must not run alongside the program.
         if io.read(CTRL) & (1 << self.sm) != 0 {
             return;
@@ -163,14 +164,19 @@ impl Endpoint {
             drain.reopens = drain.reopens.saturating_add(1);
         }
         if io.read(FSTAT) & tx_full(self.sm) != 0 {
-            self.force_tx(io, |io, instr| io.write(instr, PULL_NOBLOCK));
-            drain.pulls = drain.pulls.saturating_add(1);
+            let pulls = self.pull_tx(io, capacity, Some(n));
+            drain.pulls = drain.pulls.saturating_add(pulls);
         }
     }
 
-    fn force_tx<R: Registers>(self, io: &mut R, issue: impl FnOnce(&mut R, usize)) {
+    /// Pulls words of a halted SM until its FIFO is empty. The DMA can refill it meanwhile, so
+    /// the capacity bounds this. For a channel that still stops, its stop also ends it.
+    /// Without one, the OSR is cleared too.
+    #[rp1_rt::cold]
+    fn pull_tx(self, io: &mut impl Registers, capacity: u8, stopping: Option<u8>) -> u16 {
         let shiftctrl = sm_reg(self.sm, SHIFTCTRL);
         let pinctrl = sm_reg(self.sm, PINCTRL);
+        let instr = sm_reg(self.sm, INSTR);
         let shift = io.read(shiftctrl);
         let pins = io.read(pinctrl);
         if shift & AUTOPULL != 0 {
@@ -181,33 +187,37 @@ impl Endpoint {
             // Forced instructions must preserve the pin latch and directions.
             io.write(pinctrl, pins & !SIDESET_COUNT);
         }
-        issue(io, sm_reg(self.sm, INSTR));
+        let mut pulls = 0;
+        // JOIN changes would also discard the caller's RX FIFO.
+        for _ in 0..capacity {
+            if io.read(FSTAT) & tx_empty(self.sm) != 0
+                || pulls != 0 && stopping.is_some_and(|n| !enabled(io, n))
+            {
+                break;
+            }
+            io.write(instr, PULL_NOBLOCK);
+            pulls += 1;
+        }
+        if stopping.is_none() {
+            io.write(instr, MOV_OSR_NULL);
+        }
         if pins & SIDESET_COUNT != 0 {
             io.write(pinctrl, pins);
         }
         if shift & AUTOPULL != 0 {
             io.write(shiftctrl, shift);
         }
+        pulls
     }
 
     fn discard_tx(self, io: &mut impl Registers, capacity: u8) -> Result<(), Error> {
         if io.read(CTRL) & (1 << self.sm) != 0 {
             return Err(Error::Recovering);
         }
-        let empty = tx_empty(self.sm);
-        self.force_tx(io, |io, instr| {
-            // JOIN changes would also discard the caller's RX FIFO.
-            for _ in 0..capacity {
-                if io.read(FSTAT) & empty != 0 {
-                    break;
-                }
-                io.write(instr, PULL_NOBLOCK);
-            }
-            io.write(instr, MOV_OSR_NULL);
-        });
+        self.pull_tx(io, capacity, None);
         // SM_RESTART clears the ISR and shift counters and leaves the PC alone.
         control_with(io, 0, 0, 1 << self.sm, 0);
-        if io.read(FSTAT) & empty == 0 {
+        if io.read(FSTAT) & tx_empty(self.sm) == 0 {
             return Err(Error::Recovering);
         }
         Ok(())
@@ -809,7 +819,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
             if result == Err(Error::Recovering) && self.endpoint.is_tx() && enabled(io, self.raw.n)
             {
                 self.endpoint
-                    .make_tx_room(io, self.capacity, &mut self.tx_drain);
+                    .make_tx_room(io, self.raw.n, self.capacity, &mut self.tx_drain);
             }
             result?;
         }

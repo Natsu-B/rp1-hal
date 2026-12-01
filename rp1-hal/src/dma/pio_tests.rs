@@ -5,7 +5,7 @@ use crate::dma::{
     BASE, ch, channel_base, common, int,
     irq::tests::{Await, admit, isr, slot},
     pool,
-    tests::{DisableStatus, Fake, reg, running},
+    tests::{DisableStatus, Fake, TxQueue, reg, running},
 };
 use crate::timer::{Deadline, Instant};
 use core::{
@@ -504,8 +504,7 @@ fn a_tx_fault_that_outlasts_the_deadline_is_recovering_with_its_fault_kept() {
             let mut lease = pool.lease(0, 36).unwrap();
             let mut transfer =
                 ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
-            io.tx_drain_words = drain;
-            io.regs.insert(FSTAT, 1 << 16);
+            io.tx_drain = (drain != 0).then(|| queue(8, drain));
             io.regs
                 .insert(channel_base(0) + ch::INTSTATUS, int::SRC_DEC_ERR);
             let end = Deadline::at(Instant::from_ticks(io.now + 40));
@@ -519,7 +518,7 @@ fn a_tx_fault_that_outlasts_the_deadline_is_recovering_with_its_fault_kept() {
             } else {
                 // A full FIFO needs several drain steps before the engine stops.
                 assert_eq!(result, Err(fault));
-                assert_eq!(transfer.tx_drain().pulls, 3);
+                assert_eq!(transfer.tx_drain().pulls, 8);
             }
         });
     }
@@ -1134,26 +1133,25 @@ fn tx_cancel_drains_with_dreq_and_retires_the_request_before_reuse() {
         let mut lease = pool.lease(0, 36).unwrap();
         let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
         io.tx_stop_watch = Some((0, 12));
-        io.tx_drain_words = 3;
-        io.regs.insert(FSTAT, 1 << 16);
+        io.tx_drain = Some(queue(8, 12));
         io.regs.insert(sm_reg(0, 8), 1 << 17);
         io.regs.insert(sm_reg(0, PINCTRL), (1 << 29) | (12 << 10));
         assert_eq!(
             transfer.cancel(&mut io, Error::Cancelled),
             Err(Error::Recovering)
         );
-        assert_eq!(io.tx_drain_words, 2);
+        assert_eq!(io.tx_drain.as_ref().unwrap().behind, 12);
         assert_eq!(io.read(sm_reg(0, 0x18)), 0);
         let deadline = Deadline::at(Instant::from_ticks(io.now + 100));
         assert_eq!(transfer.settle_until(&mut io, deadline, true), Ok(()));
-        assert_eq!(io.tx_drain_words, 0);
+        assert!(io.tx_drain.is_none());
         assert_eq!(io.read(sm_reg(0, 8)), 1 << 17);
         assert_eq!(io.read(sm_reg(0, PINCTRL)), (1 << 29) | (12 << 10));
         assert_eq!(
             transfer.tx_drain(),
             TxDrain {
                 reopens: 1,
-                pulls: 3
+                pulls: 16
             }
         );
         assert_eq!(transfer.terminal_status(), int::CH_DISABLED);
@@ -1220,6 +1218,91 @@ fn reclaim_cancelled_tx_discards_fifo_and_shift_state_before_returning_claims() 
     });
 }
 
+fn queue(capacity: u32, behind: u32) -> TxQueue {
+    TxQueue {
+        capacity,
+        level: capacity,
+        behind,
+        fast: false,
+    }
+}
+
+#[test]
+fn a_full_tx_fifo_drains_in_a_few_bounded_steps() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        io.tx_drain = Some(queue(8, 32));
+        let mut steps = 0;
+        loop {
+            let (reads, writes) = (io.reads, io.writes.len());
+            let pulls = transfer.tx_drain().pulls;
+            let result = transfer.cancel(&mut io, Error::Cancelled);
+            steps += 1;
+            assert!(transfer.tx_drain().pulls - pulls <= 8);
+            let (reads, writes) = (io.reads - reads, io.writes.len() - writes);
+            assert!(
+                reads <= 30 && writes <= 20,
+                "{reads} reads, {writes} writes"
+            );
+            match result {
+                Err(Error::Recovering) => assert!(steps <= 6, "{:?}", transfer.tx_drain()),
+                result => break assert_eq!(result, Ok(())),
+            }
+        }
+        assert_eq!(transfer.tx_drain().pulls, 32);
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+    });
+}
+
+#[test]
+fn a_drain_step_ends_at_the_capacity_an_empty_fifo_or_a_stopped_channel() {
+    let pulls = |io: &mut Fake, capacity| {
+        let mut drain = TxDrain::default();
+        endpoint(false, 0).make_tx_room(io, 0, capacity, &mut drain);
+        drain.pulls
+    };
+    for capacity in [8, 16] {
+        for fast in [false, true] {
+            let mut io = fake();
+            io.regs.insert(BASE + common::CHEN, 1);
+            io.tx_drain = Some(TxQueue {
+                fast,
+                ..queue(capacity, 100)
+            });
+            io.tx_disable_requested = true;
+            assert_eq!(pulls(&mut io, capacity as u8), capacity as u16);
+        }
+
+        // The program's words are gone before the capacity is reached.
+        let mut io = fake();
+        io.regs.insert(BASE + common::CHEN, 1);
+        io.tx_drain = Some(TxQueue {
+            level: 3,
+            capacity: 3,
+            behind: 0,
+            fast: false,
+        });
+        io.tx_disable_requested = true;
+        io.regs.insert(0xf000_00e4, 1 << 31);
+        assert_eq!(pulls(&mut io, capacity as u8), 3);
+
+        // A channel that has stopped needs no more room.
+        let mut io = fake();
+        io.tx_drain = Some(queue(capacity, 100));
+        io.tx_disable_requested = true;
+        assert_eq!(pulls(&mut io, capacity as u8), 1);
+        // A FIFO with room is left to the DMA.
+        io.tx_drain.as_mut().unwrap().level = 1;
+        io.regs.insert(BASE + common::CHEN, 1);
+        assert_eq!(pulls(&mut io, capacity as u8), 0);
+    }
+}
+
 #[test]
 fn refuses_to_inject_while_the_sm_is_enabled() {
     let mut io = fake();
@@ -1227,7 +1310,7 @@ fn refuses_to_inject_while_the_sm_is_enabled() {
     io.regs.insert(CTRL, 1);
     io.regs.insert(FSTAT, 1 << 16);
     let mut drain = TxDrain::default();
-    endpoint.make_tx_room(&mut io, 8, &mut drain);
+    endpoint.make_tx_room(&mut io, 0, 8, &mut drain);
     assert!(io.writes.is_empty());
     assert_eq!(drain, TxDrain::default());
 }
