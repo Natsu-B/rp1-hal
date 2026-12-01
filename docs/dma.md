@@ -385,10 +385,15 @@ ends early at an empty FIFO or a stopped channel. **STATIC.** A step of an 8-wor
 at most 30 register reads and 20 writes, and interrupts stay enabled.
 
 **HW · 2026-12-01, uncounted boots, one per image.** One probe ran on proc1 with each HAL
-version, in the release profile and without load. Each row has 100 trials, the longest is
-shown, in microseconds: the upper three rows from the 1 µs timer, the others from core cycles
-at the 199.6 per µs that both counters of the same intervals gave.
+version, without load. The probe crate was built with `opt-level = "z"` and the other crates
+with the workspace's `"s"`; generic HAL code is compiled at the probe crate's level. Nothing
+ran on proc0, and apart from the `opt-level = 3` run below, no user crate at `"s"` or `3` was
+measured. Each cell is the longest of 100 trials, except the RX Drop cells marked "claims
+lost" and the TX Drop row, which ran once because that Drop does not return the claims.
+Values are in microseconds: the upper three rows from the 1 µs timer, the others from core
+cycles at the 199.6 per µs that both counters of the same intervals gave.
 "Full" is a cancel of 257 words with a full FIFO, and every one pulled 32 words.
+The `matches!` column is `6a2b6cd` with the comparisons of the current step applied as a patch.
 
 | Path | `9b49cc8` polling | `819a722` polling | `819a722` IRQ | `6a2b6cd` polling | `6a2b6cd` IRQ | `6a2b6cd` IRQ + `matches!` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -404,8 +409,10 @@ at the 199.6 per µs that both counters of the same intervals gave.
 `9b49cc8` is the version of the 2026-11-29 campaign, which measured 137 to 143 µs. `819a722`
 precedes `completed`, and `6a2b6cd` is the version of the counted run. The
 current step uses `matches!`. Before it pulled several words per step, the same code took
-310 µs (polling) and 330 µs (IRQ), because the stop path had moved from ISRAM to shared
-SRAM to save ISRAM. At `opt-level = 3` polling took 209 µs.
+310 µs (polling) and 330 µs (IRQ). In that version the stop path had moved from ISRAM to
+shared SRAM to save ISRAM. At `opt-level = 3`, with the same placement, polling took 209 µs,
+so the `"z"` code accounts for about 100 µs of the 310. How much the placement adds was not
+measured (HYP): no image changed the placement alone.
 
 A single `try_cancel` of a full FIFO takes about twice as long as with one word per step, up
 to 17 µs, and a whole cancel takes fewer steps. Drop takes the same step, and gives a running

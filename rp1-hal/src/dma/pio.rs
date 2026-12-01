@@ -766,7 +766,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     ) -> Result<(), Error> {
         loop {
             let remaining = end.check(read_instant(io));
-            // Each step of a stop compares with `matches!`: `==` is a call at opt-level z.
+            // This loop's checks use `matches!`: `==` is a call at opt-level z.
             let result = if cancel {
                 self.stop(io, Error::Cancelled)
             } else {
