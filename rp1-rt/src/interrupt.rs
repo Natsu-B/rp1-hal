@@ -100,6 +100,8 @@ pub mod priority {
     pub const PCIE_RESET: u8 = 0;
     pub const FAULT: u8 = 1;
     pub const CONTROL_MIN: u8 = 2;
+    /// The SysTick exception of each core (SHPR3), with the highest control interrupts.
+    pub const SYSTICK: u8 = CONTROL_MIN;
     pub const DEVICE: u8 = 4;
     pub const DOORBELL: u8 = 5;
     pub const SCMI: u8 = 6;

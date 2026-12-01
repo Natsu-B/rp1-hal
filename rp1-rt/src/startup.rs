@@ -56,25 +56,28 @@ __rp1_setup_exceptions:
     .ltorg
     .size __rp1_setup_exceptions, . - __rp1_setup_exceptions
 
-    .macro system_exceptions
+    // SysTick (exception 15) goes to the core's `#[interrupt(procN)] fn SysTick()`, or to
+    // __rp1_default when the core does not declare `systick` (link.x).
+    .macro system_exceptions systick
     .word __rp1_default
     .word __rp1_hardfault
     .rept 3
     .word __rp1_fault
     .endr
-    .rept 9
+    .rept 8
     .word __rp1_default
     .endr
+    .word \systick
     .endm
 
     .section .vectors.proc0,"a",%progbits
     .word 0x10004000
     .word __rp1_reset0
-    system_exceptions
+    system_exceptions __rp1_p0_SysTick
     .section .vectors.proc1,"a",%progbits
     .word 0x10004000
     .word __rp1_reset1
-    system_exceptions
+    system_exceptions __rp1_p1_SysTick
 "#,
     fault_priority = const crate::interrupt::priority::encode(crate::interrupt::priority::FAULT),
 );
@@ -112,6 +115,15 @@ unsafe extern "C" fn __rp1_initialize(core: u32) -> unsafe extern "C" fn() -> ! 
             addr_of!(__vectors1)
         };
         (0xe000_ed08 as *mut u32).write_volatile(vectors as u32);
+        // A core restarted without a reset may still have SysTick running or pending: stop it
+        // (SYST_CSR) and clear the pending exception (ICSR.PENDSTCLR) while PRIMASK still masks
+        // it, so it cannot enter the default handler at its priority.
+        (0xe000_e010 as *mut u32).write_volatile(0);
+        (0xe000_ed04 as *mut u32).write_volatile(1 << 25);
+        // SHPR3 byte 3: SysTick at its fixed priority. Reset leaves it 0, above the faults.
+        (0xe000_ed23 as *mut u8).write_volatile(crate::interrupt::priority::encode(
+            crate::interrupt::priority::SYSTICK,
+        ));
         core::arch::asm!("dsb sy", "isb sy", options(nostack, preserves_flags));
         crate::interrupt::reset_all_lines();
         crate::status::start(core);

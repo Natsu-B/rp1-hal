@@ -65,5 +65,9 @@ __rp1_fixed_scratch_floor = ORIGIN(LINK);
 ASSERT(__image_end <= __rp1_fixed_scratch_floor, "image overlaps the fixed-address scratch floor (ORIGIN(LINK))")
 ASSERT(__link_end == 0x2000ff00, "link page overlaps ABI reservation")
 
+/* A core without `systick` in its declaration keeps SysTick on the default exception. */
+PROVIDE(__rp1_p0_SysTick = __rp1_default);
+PROVIDE(__rp1_p1_SysTick = __rp1_default);
+
 /* Optional lab instrumentation for priority-ceiling slots. */
 PROVIDE(__rp1_slot_mask_timing = __rp1_no_slot_mask_timing);

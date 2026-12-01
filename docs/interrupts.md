@@ -34,6 +34,7 @@ STATIC。数値が小さいほど先に実行される。各コアの NVIC は�
 | 0 | proc0 PCIE_OUT (53) | PERSTn 検出時に共有窓を Lost として公開 |
 | 1 | 両コアの構成可能 fault | 終端の記録と封じ込め |
 | 2–4 | 宣言したコアの制御 IRQ | 例: 周期アラーム、PWM |
+| 2 | 各コアの SysTick（例外 15、SHPR3） | `systick = true` のコアの `fn SysTick()`。優先度 3〜7 の IRQ とスレッドに割り込む。優先度 0・1、同じ優先度 2 の制御 IRQ（先に入った方が終わるまで待つ）、2〜7 を mask する critical section と PRIMASK が待たせる。起動時に両コアで止めて pending を消す（リセットなしで再起動したコアに残った SysTick を取らない） |
 | 4 | 所有コアの wait alarm、生成 UART/SPI/I²C/ADC/PWM ハンドラ、所有コアの管理 PIO_0/PIO_1 ハンドラ、raw IRQ の既定値 | deadline 通知とデバイス待機の解除 |
 | 5 | ドアベル専用の生成 IO_BANK0 (0) | Linux からのドアベルを ack し、スレッドを起こす |
 | 2–5 | アプリハンドラと生成ドアベルが共有する IO_BANK0 (0) | 共用する GPIO に必要な優先度を設定する |
