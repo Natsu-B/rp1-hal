@@ -274,9 +274,9 @@ impl Fixture {
             .out_pins(12, 1)
             .autopull(autopull)
             .pins(pins)
+            .mov_status(ECHO_STATUS)
             .build(token)
             .map_err(|_| "restart build")?;
-        set_echo_tx_comparator(0)?;
         let entry = sm.instruction_address();
         let stale = entry + stale_offset;
         let instr = ctrl(0, false) - 8;

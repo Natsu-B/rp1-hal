@@ -22,7 +22,7 @@ use rp1_hal::{
     dma::{Channel, Error, Lease, PioFifo, PioRequests, PioTransfer},
     pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, ch, common, int},
     pio::{
-        InstalledProgram, Irq, PIOBuilder, PIOExt, Rx, StateMachine, Stopped, Tx,
+        InstalledProgram, Irq, MovStatus, PIOBuilder, PIOExt, Rx, StateMachine, Stopped, Tx,
         UninitStateMachine,
     },
     timer::{Deadline, Duration, Instant, Timer, WaitTimer},
@@ -74,7 +74,8 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let pool = p.dma_pool;
     let wait = &mut { p.wait_timer };
     let mut lease = pool.lease(0, SLOT).unwrap();
-    // Check TX occupancy before PULL so the idle loop stays clear of TXSTALL.
+    // Check TX occupancy before PULL so the idle loop stays clear of TXSTALL. Every builder of
+    // this program selects ECHO_STATUS: Y is all ones while TX is empty.
     let echo = rp1_hal::pio::pio_asm!(
         ".wrap_target",
         "again:",
@@ -251,12 +252,8 @@ fn ctrl(sm: u8, rx: bool) -> usize {
     0xf000_00e4 + usize::from(sm) * 0x20 + usize::from(rx) * 4
 }
 
-fn set_echo_tx_comparator(sm: u8) -> Checked<()> {
-    // MOV STATUS returns all ones when TX has fewer than one word.
-    let execctrl = ctrl(sm, false) - 0x14;
-    write(execctrl, (read(execctrl) & 0x7fff_ffe0) | 1);
-    check(read(execctrl) & 0x1f == 1, "echo TX comparator")
-}
+/// The STATUS comparator of the echo programs: `jmp !y receive` runs once TX holds a word.
+const ECHO_STATUS: MovStatus = MovStatus::TxLessThan(1);
 
 fn level(sm: u8, rx: bool) -> u32 {
     (read(FLEVEL) >> (sm * 8 + u8::from(rx) * 4)) & 15
@@ -619,9 +616,9 @@ fn run_sm<const SM: u8>(
 ) -> Checked<Sm<SM>> {
     let (mut sm, rx, mut tx) = PIOBuilder::from_installed_program(program)
         .clock_divisor_fixed_point(200, 0)
+        .mov_status(ECHO_STATUS)
         .build(token)
         .map_err(|_| "SM build")?;
-    set_echo_tx_comparator(SM)?;
     let mut rx = rx.into_dma();
     for inbound in [false, true] {
         for n in WORDS {
@@ -813,6 +810,7 @@ fn quarantine<const SM: u8>(
 ) -> Checked<()> {
     let (sm, _rx, mut tx) = PIOBuilder::from_installed_program(program)
         .clock_divisor_fixed_point(200, 0)
+        .mov_status(ECHO_STATUS)
         .build(token)
         .map_err(|_| "quarantine SM build")?;
     // Keep an owned destination and lease through an abort with outstanding payload.
