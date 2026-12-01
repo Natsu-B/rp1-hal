@@ -350,10 +350,23 @@ prefetch, so the probe lacked an independent AXI drain witness for abort.
 A cancelled TX also delivers the words its channel has already read. One step of the stop
 pulls at most one FIFO capacity (8 words, or 16 when joined) while the SM is halted, and
 ends early at an empty FIFO or a stopped channel. **STATIC.** A step of an 8-word FIFO makes
-at most 30 register reads and 20 writes, and interrupts stay enabled. **HW · 2026-11-29**,
-with the former step of one word: `cancel_until` took 137 to 143 µs for 32 words, 400 times
-per capacity. The time of the current step is not measured. A loop of `try_cancel` masks
-and reopens the request on every call, so it is slower than `cancel_until`.
+at most 30 register reads and 20 writes, and interrupts stay enabled.
+
+**HW · 2026-12-01, uncounted boots, one per core and variant.** 100 cancels per row of 257
+words, at `opt-level = "z"` on an IRQ channel. The numbers are the longest, with a difference
+of at most 0.7 µs between the cores. Every cancel pulled 32 words.
+
+| Step | `cancel_until` | `try_cancel` loop | First step | Longest step |
+|---|---:|---:|---:|---:|
+| one word, either FIFO | 328 µs | 401 µs, 33 steps | 11.4 µs | 21.1 µs |
+| up to 8 words | 91 µs | 98 µs, 5 steps | 17.5 µs | 21.0 µs |
+| up to 16 words | 70 µs | 72 µs, 3 steps | 22.4 µs | 24.1 µs |
+
+The last step also runs the request ACK. A single `try_cancel` or Drop of a full FIFO takes
+6 to 11 µs longer than with one word. A transfer without words behind its FIFO is unchanged
+(23 µs). On a polling channel of an earlier version, with one word per step, `cancel_until`
+took 137 to 143 µs (**HW · 2026-11-29**). A loop of `try_cancel` masks and reopens the
+request on every call.
 
 DMATX bit 30 followed the TX threshold with DREQ disabled. It read high on
 an empty FIFO and dropped on refill before any DMA acknowledgement. Bit 31
