@@ -384,24 +384,33 @@ pulls at most one FIFO capacity (8 words, or 16 when joined) while the SM is hal
 ends early at an empty FIFO or a stopped channel. **STATIC.** A step of an 8-word FIFO makes
 at most 30 register reads and 20 writes, and interrupts stay enabled.
 
-**HW · 2026-12-01, uncounted boots, one per core and variant.** 100 cancels per row of 257
-words, at `opt-level = "z"` on an IRQ channel. The numbers are the longest, with a difference
-of at most 0.7 µs between the cores. Every cancel pulled 32 words. The values are SysTick
-cycles divided by an assumed 200 MHz. The 1 µs timer of the same runs supports that: between
-the variants, 22.5 million cycles less were about 110 ms less (204 MHz by that difference).
+**HW · 2026-12-01, uncounted boots, one per image.** One probe ran on proc1 with each HAL
+version, in the release profile and without load. Each row has 100 trials, the longest is
+shown, in microseconds: the upper three rows from the 1 µs timer, the others from core cycles
+at the 199.6 per µs that both counters of the same intervals gave.
+"Full" is a cancel of 257 words with a full FIFO, and every one pulled 32 words.
 
-| Step | `cancel_until` | `try_cancel` loop | First step | Longest step |
-|---|---:|---:|---:|---:|
-| one word, either FIFO | 328 µs | 401 µs, 33 steps | 11.4 µs | 21.1 µs |
-| up to 8 words | 91 µs | 98 µs, 5 steps | 17.5 µs | 21.0 µs |
-| up to 16 words | 70 µs | 72 µs, 3 steps | 22.4 µs | 24.1 µs |
+| Path | `9b49cc8` polling | `819a722` polling | `819a722` IRQ | `6a2b6cd` polling | `6a2b6cd` IRQ | `6a2b6cd` IRQ + `matches!` |
+|---|---:|---:|---:|---:|---:|---:|
+| Full, `cancel_until`, 8-word FIFO | 135 | 156 | 171 | 80 | 90 | 78 |
+| Full, `cancel_until`, 16-word FIFO | 136 | 156 | 171 | 60 | 68 | 61 |
+| Full, `try_cancel` loop, 8-word FIFO | 205 | 260 | 277 | 84 | 93 | 86 |
+| Full, first `try_cancel` | 7.6 | 8.0 | 8.6 | 16.4 | 17.2 | 15.9 |
+| TX `cancel_until`, 4 words in the FIFO | 15 | 18 | 22 | 16 | 21 | 19 |
+| RX `cancel_until`, no request | 22 | 28 | 35 | 22 | 29 | 28 |
+| RX Drop, no request | 11, claims lost | 15, claims lost | 20, claims lost | 23 | 29 | 28 |
+| Full, TX Drop (once, claims lost) | – | – | – | 21 | 22 | 21 |
 
-The last step also runs the request ACK. A single `try_cancel` of a full FIFO takes 6 to
-11 µs longer than with one word. Drop takes the same step, so the same is expected of it
-(**HYP**, not measured). A transfer without words behind its FIFO is unchanged
-(23 µs). On a polling channel of an earlier version, with one word per step, `cancel_until`
-took 137 to 143 µs (**HW · 2026-11-29**). A loop of `try_cancel` masks and reopens the
-request on every call.
+`9b49cc8` is the version of the 2026-11-29 campaign, which measured 137 to 143 µs. `819a722`
+precedes `completed`, and `6a2b6cd` is the version of the counted run. The
+current step uses `matches!`. Before it pulled several words per step, the same code took
+310 µs (polling) and 330 µs (IRQ), because the stop path had moved from ISRAM to shared
+SRAM to save ISRAM. At `opt-level = 3` polling took 209 µs.
+
+A single `try_cancel` of a full FIFO takes about twice as long as with one word per step, up
+to 17 µs, and a whole cancel takes fewer steps. Drop takes the same step, and gives a running
+ACK up to 20 µs, so a Drop of a request that never came now returns the claims. A loop of
+`try_cancel` masks and reopens the request on every call.
 
 DMATX bit 30 followed the TX threshold with DREQ disabled. It read high on
 an empty FIFO and dropped on refill before any DMA acknowledgement. Bit 31
