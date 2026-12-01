@@ -5,7 +5,8 @@
 //! property that breaks yields the shortest sequence of steps that reaches it. A search that
 //! hits a limit (states, time or memory) fails: it never passes on a part of the state space.
 //!
-//! States are kept packed ([`Model::pack`]). No step is stored: a counterexample's steps are
+//! States are kept packed ([`Model::pack`]); every state kept is checked to unpack to itself, so
+//! that two states never share their bytes. No step is stored: a counterexample's steps are
 //! found again by expanding each state of its path. Only one search runs at a time in the test
 //! process, so that the memory limit holds for the whole process.
 extern crate std;
@@ -166,6 +167,7 @@ pub(crate) fn explore<M: Model>(model: &M, limits: &Limits) -> Outcome<M::Step> 
         if index.contains_key(&packed) {
             continue;
         }
+        assert!(model.unpack(&packed) == state, "pack and unpack disagree");
         let id = entries.len();
         index.insert(packed.clone(), id as u32);
         entries.push((packed, id as u32));
@@ -219,12 +221,11 @@ pub(crate) fn explore<M: Model>(model: &M, limits: &Limits) -> Outcome<M::Step> 
             if index.contains_key(&packed) {
                 continue;
             }
-            if entries.len() < 20_000 {
-                assert!(
-                    model.unpack(&packed) == successor,
-                    "pack and unpack disagree"
-                );
-            }
+            // Every state kept: two different states with the same bytes would hide one.
+            assert!(
+                model.unpack(&packed) == successor,
+                "pack and unpack disagree"
+            );
             let id = entries.len();
             bytes += packed.len();
             index.insert(packed.clone(), id as u32);

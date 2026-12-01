@@ -167,19 +167,25 @@ impl Timing {
         self.period / 8
     }
     /// Whether feeding at most `feed` apart never lets the lease expire while every tick enters
-    /// at most `delay` late: `feed + S/8 ≤ L − S − delay`.
+    /// at most `delay` late: `feed + S/8 ≤ L − S − delay`, and `8 × delay < 5 × S`.
     ///
     /// The watcher saw a feed at τ1. The next store is at most `feed + S/8` later (a call that
     /// comes too soon does not store), the next tick sees it at most `S + delay` after that, and
     /// the deadline is checked before the feed.
+    ///
+    /// A tick 5/8 S late or more lets the feed cycle wrap between two loads of `LEASE`: 15
+    /// stores whose calls read the clock S/8 apart fit in S + delay, because a store may wait
+    /// inside its call until the next call starts. The 15th repeats the value the watcher saw,
+    /// the feed looks absent, and the lease trips early.
     pub fn feed_fits(&self, feed: u64, delay: u64) -> bool {
         let gap = if mutant!(FormulaNoStoreGap) {
             0
         } else {
             self.feed_store_gap()
         };
+        let wraps = 8 * delay >= 5 * self.period && !mutant!(FormulaNoWrapBound);
         let delay = if mutant!(FormulaNoDelay) { 0 } else { delay };
-        feed + gap + self.period + delay <= self.lease
+        !wraps && feed + gap + self.period + delay <= self.lease
     }
 }
 
@@ -330,11 +336,21 @@ impl Watcher {
                 }
             }
             State::Armed => {
-                // The deadline comes first (inside `check_lease`), then the latches.
-                if let Err(reason) = self.check_lease(timing, io, now) {
+                // The deadline, the latches and conditions, then `LEASE`.
+                if mutant!(FeedBeforeDeadline)
+                    && let Err(reason) = self.leased_feed(timing, io, now)
+                {
+                    return self.block(io, reason, now);
+                }
+                if let Err(reason) = self.check_deadline(timing, now) {
                     return self.block(io, reason, now);
                 }
                 if let Some(reason) = broken {
+                    return self.block(io, reason, now);
+                }
+                if !mutant!(FeedBeforeDeadline)
+                    && let Err(reason) = self.leased_feed(timing, io, now)
+                {
                     self.block(io, reason, now);
                 }
             }
@@ -356,19 +372,34 @@ impl Watcher {
         if mutant!(FeedBeforeDeadline) {
             self.take_feed(io, now)?;
         }
-        if now.wrapping_sub(self.last_feed) > timing.lease {
-            return Err(Reason::Expired);
-        }
+        self.check_deadline(timing, now)?;
         if !mutant!(FeedBeforeDeadline) {
             self.take_feed(io, now)?;
+        }
+        Ok(())
+    }
+    /// The feed, if there is a lease.
+    fn leased_feed(
+        &mut self,
+        timing: &Timing,
+        io: &mut impl Watch,
+        now: u64,
+    ) -> Result<(), Reason> {
+        if timing.lease == 0 {
+            return Ok(());
+        }
+        self.take_feed(io, now)
+    }
+    fn check_deadline(&self, timing: &Timing, now: u64) -> Result<(), Reason> {
+        if timing.lease != 0 && now.wrapping_sub(self.last_feed) > timing.lease {
+            return Err(Reason::Expired);
         }
         Ok(())
     }
     fn take_feed(&mut self, io: &mut impl Watch, now: u64) -> Result<(), Reason> {
         let word = io.lease();
         let lease = LeaseWord::from_word(word);
-        let named = lease.arm == self.arm || mutant!(AnyArmRequests);
-        if !named || (lease.feed == 0 && !mutant!(CancelFeeds)) {
+        if lease.arm != self.arm || (lease.feed == 0 && !mutant!(CancelFeeds)) {
             return Err(Reason::Disarm);
         }
         if word != self.last {
@@ -394,7 +425,8 @@ impl Watcher {
     /// Leave the arm for [`State::Blocked`] and record why. `TRIP_ARM` goes first and
     /// `SAFE_STATE` last, so that [`read_trip`] never takes a mix of two records.
     fn block(&mut self, io: &mut impl Watch, reason: Reason, now: u64) {
-        if self.state == State::Preparing {
+        // The owner prepares while `PREP` names the arm; leaving it, the arm is withdrawn.
+        if matches!(self.state, State::Preparing | State::Armed) {
             io.set_prep(0);
         }
         io.force();
@@ -443,6 +475,10 @@ pub enum ArmError {
     NotArming,
 }
 
+/// `SAFE_STATE` read all ones: the link to the watcher is down.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Down;
+
 /// The arm is gone: the watcher tripped, or this lease does not hold one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Lost(pub Option<SafeState>);
@@ -476,11 +512,17 @@ impl Lease {
     ///
     /// A predecessor that died after writing `arm = A` may not have been seen yet; cancelling
     /// `A` makes the watcher withdraw it, so that its `latest` values never match a new arm.
-    /// `store_gap` is S/8 ([`Timing::feed_store_gap`]).
-    pub fn take(link: &mut impl Link, store_gap: u64) -> Self {
-        // Non-posted: the predecessor's stores land before this.
+    /// `store_gap` is S/8 ([`Timing::feed_store_gap`]). `Err(Down)` without a store if
+    /// `SAFE_STATE` reads all ones.
+    pub fn take(link: &mut impl Link, store_gap: u64) -> Result<Self, Down> {
+        // Non-posted: the predecessor's stores land before this (design §3.3). Only the time
+        // to arm rests on it; the host model holds A1 and A8 without it.
         let left = LeaseWord::from_word(link.load(Word::Lease));
-        let offered = link.load(Word::SafeState) >> 4;
+        let state = link.load(Word::SafeState);
+        // All ones: no memory answered. Nothing is written over a dead link.
+        let Some(SafeState { arm: offered, .. }) = SafeState::from_word(state) else {
+            return Err(Down);
+        };
         let mut floor = offered;
         if mutant!(TakeNoCancel) || (mutant!(TakeOnlyIfLive) && left.feed == 0) {
             floor = 0;
@@ -489,14 +531,14 @@ impl Lease {
         } else {
             link.store(Word::Lease, LeaseWord::cancel(offered).word());
         }
-        Self {
+        Ok(Self {
             store_gap,
             floor,
             arm: 0,
             feed: 0,
             stored_at: None,
             hold: Hold::None,
-        }
+        })
     }
     /// The arm held, after [`Self::poll_arm`] returned it and until a feed fails.
     pub fn armed(&self) -> Option<u32> {
@@ -510,7 +552,7 @@ impl Lease {
         clock: &mut impl Clock,
         timeout: u64,
     ) -> Result<u32, ArmError> {
-        self.begin_arm(clock.now(), Some(timeout));
+        self.begin_arm(link, clock.now(), Some(timeout));
         loop {
             match self.poll_arm(link, clock.now()) {
                 Poll::Ready(result) => return result,
@@ -518,11 +560,11 @@ impl Lease {
             }
         }
     }
-    /// Start arming; [`Self::poll_arm`] does the work. An arm held is given up first.
-    pub fn begin_arm(&mut self, now: u64, timeout: Option<u64>) {
+    /// Start arming; [`Self::poll_arm`] does the work. An arm held is cancelled first: the
+    /// watcher trips it now instead of when the lease expires.
+    pub fn begin_arm(&mut self, link: &mut impl Link, now: u64, timeout: Option<u64>) {
         if self.hold == Hold::Armed {
-            self.floor = self.floor.max(self.arm);
-            self.arm = 0;
+            self.cancel(link);
         }
         self.hold = Hold::Arming {
             deadline: timeout.map(|t| now.saturating_add(t)),
@@ -631,26 +673,23 @@ pub struct Trip {
 
 /// The last trip record, if one is complete and not being replaced. Needs no lock.
 ///
-/// `TRIP_ARM` is read last and stored first, so a reader that saw any word of a newer record
-/// also sees its arm and refuses it. The state does not go back, so equal states around the
-/// reads mean that no record was completed in between.
+/// The watcher writes one record per arm, `TRIP_ARM` first, and arms only grow. Read last,
+/// `TRIP_ARM` names the newest record any earlier word could come from; the state read first
+/// says which arm the current record must have (that arm when Blocked or Exhausted, an older
+/// one otherwise). A word of a newer record therefore comes with a `TRIP_ARM` that fails the
+/// comparison, and one read of the state is enough.
 pub fn read_trip(link: &mut impl Link) -> Option<Trip> {
     let before = link.load(Word::SafeState);
     let reason = link.load(Word::TripReason);
     let low = link.load(Word::TripAtLow);
     let high = link.load(Word::TripAtHigh);
     let arm = link.load(Word::TripArm);
-    let after = if mutant!(ReadTripOnce) {
-        before
-    } else {
-        link.load(Word::SafeState)
-    };
     let state = SafeState::from_word(before)?;
     let current = match state.state {
         State::Blocked | State::Exhausted => arm == state.arm,
         _ => arm < state.arm,
     };
-    (before == after && current && arm != 0).then(|| Trip {
+    (current && arm != 0).then(|| Trip {
         arm,
         reason: Reason::from_word(reason),
         at: u64::from(high) << 32 | u64::from(low),

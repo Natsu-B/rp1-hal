@@ -141,6 +141,15 @@ fn the_design_example_fits() {
     assert!(TIMING.feed_fits(76_500, 1_000));
     assert!(!TIMING.feed_fits(76_501, 1_000));
     assert_eq!(TIMING.feed_store_gap(), 2_500);
+    // lease_ms = 4 gives S = 1 ms: an entry delay of 1 ms lets the feed cycle wrap.
+    let short = Timing {
+        period: 1_000,
+        lease: 4_000,
+        prepare: 4_000,
+        offer_gap: Timing::OFFER_GAP,
+    };
+    assert!(!short.feed_fits(1, 1_000));
+    assert!(short.feed_fits(1, 624) && !short.feed_fits(1, 625));
 }
 
 #[test]
@@ -217,8 +226,8 @@ fn the_last_generation_exhausts() {
             state: State::Exhausted
         }
     );
-    let mut lease = Lease::take(&mut bench, TIMING.feed_store_gap());
-    lease.begin_arm(now, Some(1));
+    let mut lease = Lease::take(&mut bench, TIMING.feed_store_gap()).taken();
+    lease.begin_arm(&mut bench, now, Some(1));
     assert_eq!(
         lease.poll_arm(&mut bench, now),
         Poll::Ready(Err(ArmError::Exhausted))
@@ -280,14 +289,14 @@ fn feeds_skip_zero_and_close_stores() {
         state: State::Idle,
     }
     .word();
-    let mut lease = Lease::take(&mut bench, 10);
+    let mut lease = Lease::take(&mut bench, 10).taken();
     assert_eq!(bench.lease_stores, [LeaseWord::cancel(3).word()]);
     bench.safe_state = SafeState {
         arm: 4,
         state: State::Idle,
     }
     .word();
-    lease.begin_arm(0, None);
+    lease.begin_arm(&mut bench, 0, None);
     assert_eq!(lease.poll_arm(&mut bench, 0), Poll::Pending);
     bench.safe_state = SafeState {
         arm: 4,
@@ -312,8 +321,8 @@ fn feeds_skip_zero_and_close_stores() {
 #[test]
 fn a_timeout_cancels_the_request() {
     let mut bench = Bench::new();
-    let mut lease = Lease::take(&mut bench, 10);
-    lease.begin_arm(0, Some(100));
+    let mut lease = Lease::take(&mut bench, 10).taken();
+    lease.begin_arm(&mut bench, 0, Some(100));
     bench.safe_state = SafeState {
         arm: 1,
         state: State::Idle,
@@ -326,7 +335,7 @@ fn a_timeout_cancels_the_request() {
     );
     assert_eq!(bench.lease, LeaseWord::cancel(1).word());
     // The next arm waits for a newer offer.
-    lease.begin_arm(100, Some(100));
+    lease.begin_arm(&mut bench, 100, Some(100));
     assert_eq!(lease.poll_arm(&mut bench, 110), Poll::Pending);
     assert_eq!(bench.lease, LeaseWord::cancel(1).word());
 }
@@ -377,7 +386,7 @@ fn arm_feed_and_trip_against_a_running_watcher() {
         next_tick: 0,
     });
     system.borrow_mut().run_until(50_000);
-    let mut lease = Lease::take(&mut Handle(&system), TIMING.feed_store_gap());
+    let mut lease = Lease::take(&mut Handle(&system), TIMING.feed_store_gap()).taken();
     let armed = lease.arm(&mut Handle(&system), &mut Handle(&system), 2_000_000);
     // The take cancelled the first offer; the next comes 1 s after it.
     assert_eq!(armed, Ok(2));
@@ -404,4 +413,128 @@ fn arm_feed_and_trip_against_a_running_watcher() {
     let trip = read_trip(&mut Handle(&system)).unwrap();
     assert_eq!((trip.arm, trip.reason), (2, Some(Reason::Expired)));
     assert!(trip.at > last + TIMING.lease && trip.at <= until);
+}
+
+/// The lease of a successful take, whether `take` can fail or not.
+trait Taken {
+    fn taken(self) -> Lease;
+}
+impl Taken for Lease {
+    fn taken(self) -> Lease {
+        self
+    }
+}
+impl<E: core::fmt::Debug> Taken for Result<Lease, E> {
+    fn taken(self) -> Lease {
+        self.unwrap()
+    }
+}
+
+/// Arms 1 on `bench` with the owner preparing at once; returns the time after.
+fn armed(watcher: &mut Watcher, bench: &mut Bench) -> u64 {
+    let mut now = 0;
+    ticks(watcher, bench, &mut now, 2);
+    bench.lease = LeaseWord { arm: 1, feed: 1 }.word();
+    ticks(watcher, bench, &mut now, 2);
+    assert_eq!(
+        state(bench),
+        SafeState {
+            arm: 1,
+            state: State::Armed
+        }
+    );
+    now
+}
+
+/// Armed checks the deadline, then the latches and conditions, then `LEASE` (the table of
+/// design §3.4): a trip report and a cancel in the same tick are recorded as the trip.
+#[test]
+fn armed_checks_the_latches_before_the_lease() {
+    let (mut watcher, mut bench) = (Watcher::new(), Bench::new());
+    let mut now = armed(&mut watcher, &mut bench);
+    bench.latch[0] += 1;
+    bench.lease = LeaseWord::cancel(1).word();
+    ticks(&mut watcher, &mut bench, &mut now, 1);
+    assert_eq!(
+        state(&bench),
+        SafeState {
+            arm: 1,
+            state: State::Blocked
+        }
+    );
+    assert_eq!(Reason::from_word(bench.trip[1]), Some(Reason::Latch));
+}
+
+/// Leaving Armed for a new arm gives the held one up at once instead of letting it expire.
+#[test]
+fn arming_again_cancels_the_arm_held() {
+    let mut bench = Bench::new();
+    let mut lease = Lease::take(&mut bench, 10).taken();
+    bench.safe_state = SafeState {
+        arm: 5,
+        state: State::Idle,
+    }
+    .word();
+    let mut clock = Steps(0);
+    assert_eq!(lease.arm(&mut Armer(&mut bench), &mut clock, 1_000), Ok(5));
+    bench.lease_stores.clear();
+    // The watcher still holds Armed(5).
+    assert_eq!(
+        lease.arm(&mut bench, &mut clock, 50),
+        Err(ArmError::Timeout)
+    );
+    assert_eq!(
+        bench.lease_stores.first(),
+        Some(&LeaseWord::cancel(5).word())
+    );
+}
+/// A clock that moves only when Linux sleeps.
+struct Steps(u64);
+impl Clock for Steps {
+    fn now(&mut self) -> u64 {
+        self.0
+    }
+    fn sleep(&mut self, duration: u64) {
+        self.0 += duration;
+    }
+}
+/// A link whose watcher arms whatever is asked for.
+struct Armer<'a>(&'a mut Bench);
+impl Link for Armer<'_> {
+    fn load(&mut self, word: Word) -> u32 {
+        self.0.load(word)
+    }
+    fn store(&mut self, word: Word, value: u32) {
+        self.0.store(word, value);
+        let lease = LeaseWord::from_word(value);
+        if lease.feed != 0 {
+            self.0.safe_state = SafeState {
+                arm: lease.arm,
+                state: State::Armed,
+            }
+            .word();
+        }
+    }
+}
+
+/// A link that reads all ones is down: taking over writes nothing.
+#[test]
+fn a_dead_link_is_not_taken_over() {
+    let mut bench = Bench::new();
+    bench.safe_state = u32::MAX;
+    bench.lease = u32::MAX;
+    let _ = Lease::take(&mut bench, 10);
+    assert!(bench.lease_stores.is_empty(), "{:x?}", bench.lease_stores);
+}
+
+/// A trip from Armed withdraws `PREP` too: the owner must not keep preparing for the arm.
+#[test]
+fn a_trip_from_armed_clears_prep() {
+    let (mut watcher, mut bench) = (Watcher::new(), Bench::new());
+    let mut now = armed(&mut watcher, &mut bench);
+    assert_eq!(bench.prep, 1);
+    bench.latch[1] += 1;
+    ticks(&mut watcher, &mut bench, &mut now, 1);
+    assert_eq!(state(&bench).state, State::Blocked);
+    assert_eq!(bench.prep, 0);
 }

@@ -5,9 +5,7 @@ use std::cell::Cell;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Mutation {
-    /// A1: no word is compared with the offered arm (Idle's request, and the feeds of
-    /// Preparing and Armed). Without the comparison in Idle alone, Preparing still refuses the
-    /// word at the next tick.
+    /// A1: Idle takes a request without comparing its arm with the offer.
     AnyArmRequests,
     /// A2/A3: Idle offers the next arm at once when a latch moved (no Blocked).
     IdleReoffer,
@@ -23,6 +21,8 @@ pub(crate) enum Mutation {
     FormulaNoStoreGap,
     /// A5: the feed margin leaves out the tick delay M.
     FormulaNoDelay,
+    /// A5: the feed margin lets the tick be 5/8 S late or more.
+    FormulaNoWrapBound,
     /// A7: a cancel (feed 0) counts as a feed.
     CancelFeeds,
     /// A8: the successor neither cancels nor waits for a newer offer.
@@ -31,8 +31,6 @@ pub(crate) enum Mutation {
     TakeOnlyIfLive,
     /// A9: the watcher stores `TRIP_ARM` after the rest of the record.
     TripArmLast,
-    /// A9: the reader does not read `SAFE_STATE` again after the record.
-    ReadTripOnce,
     /// A10: the successor writes 0 and waits for the offer to move (design §3.4, case e).
     TakeWritesZero,
 }

@@ -3,38 +3,43 @@
 //! Actors: the watcher's tick, the predecessor P, the successor Q, a reader of trip records and
 //! the environment (trips, conditions, the owner's `PREPARED`, store landing, time).
 //!
-//! - **Steps.** The tick and every Linux call run the real code against [`Run`], which performs
-//!   one visible access per step. A step re-runs the call from its start, answers the earlier
-//!   loads from the record, performs the next visible access and stops there. Accesses no other
-//!   actor sees (`force`, `barrier`, `ACKED`, and the trip record when no reader exists) join
-//!   the next visible one.
+//! - **Steps.** The tick and every Linux call run the real code against [`Run`], one visible
+//!   access per step (`replay`). Accesses no other actor sees (`force`, `barrier`, `ACKED`, and
+//!   the trip record when no reader exists) join the next visible one.
 //! - **Stores.** `LEASE` stores enter the client's FIFO and land in order, at any moment, or when
-//!   a Linux load comes (non-posted). By default a load lands the stores of every client: the
-//!   predecessor is dead when the successor starts, so its stores were issued earlier
-//!   (design §3.3). The watcher's stores are seen in program order.
-//! - **Time** is an integer, one unit = S/8 (S/16 in the feed margin lattice). Tick k is due at
-//!   k·S and enters 0..=M late; it runs within one instant, and so does each lease call of
-//!   Linux. The reader may stop anywhere. P may stop between calls and die at any step; Q starts
-//!   after P died.
+//!   a Linux load comes (non-posted). With `drain_all` a load lands the stores of every client:
+//!   the predecessor is dead when the successor starts, so its stores were issued earlier
+//!   (design §3.3). Without it only the loading client's own. The watcher's stores are seen in
+//!   program order.
+//! - **Time** is an integer: one unit = S/2 in the rows of the takeover, offers, feeds, calm and
+//!   trips (S/8 does not fit the limits), S/16 in the feed margin lattice. Tick k is due at k·S
+//!   and enters 0..=M late (0, M − 1 or M in the lattice); a tick runs within one instant. A
+//!   Linux call does too unless `stalls`: then the call reads its clock at its start and time
+//!   may pass between its accesses. The reader may stop anywhere. P may stop between calls and
+//!   die at any step; Q starts after P died and never dies.
 //! - **Normal form.** `now` is always `BASE`, and every stored time is `BASE` minus its age; an
-//!   age past the largest threshold it is compared with is cut there. Arm generations are
-//!   renumbered in order (0 stays 0) and latch counts per core: the code only compares them and
-//!   adds 1 to the largest. So the state space is finite without a horizon.
+//!   age past the largest threshold it is compared with is cut there. Arms: the code compares an
+//!   arm with the current one W (or W + 1, an offer being published), orders them and adds 1 to
+//!   the largest, so older arms collapse to one value unless the reader may still compare them.
+//!   Feeds are turned so that the running client's counter is 1; latch counts are renumbered
+//!   per core. So the state space is finite without a horizon.
 //! - **A10.** The environment may declare "calm" in any state after P died: from then on no
 //!   trip, the conditions hold, the owner prepares within `prepare − S − M`, and Q acts in every
 //!   unit. Q must be armed within `1 s + prepare + 4S` (1 s = `offer_gap`). Once Q is armed the
 //!   calm run stops: everything after it is a run the other checks already cover.
+//!
+//! Values in a counterexample are those of the normal form.
 extern crate std;
 use super::explore::{Limits, Model, Outcome, explore};
 use super::mutation::{self, Mutation};
+use super::pack::{BASE, Pack, Unpack};
+use super::replay::Cursor;
 use crate::safety::lease::*;
 use core::fmt;
 use core::task::Poll;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
-
-const BASE: u64 = 1 << 40;
 
 #[derive(Clone, Copy, Debug)]
 struct Config {
@@ -65,8 +70,17 @@ struct Config {
     feed_every: Option<u64>,
     /// A Linux load lands the stores of every client, not only its own.
     drain_all: bool,
-    /// A tick enters only 0 or exactly M late (the feed margin runs).
+    /// A tick enters only 0, M − 1 or M late (the feed margin runs).
     delay_extremes: bool,
+    /// Time passes inside a Linux call too: the call reads its clock when it starts, and its
+    /// stores may land later while the client lives. Otherwise a call takes no time.
+    stalls: bool,
+    /// P may give up arming or disarm at any call (unless it has a timeout).
+    p_chooses: bool,
+    /// Q too may give up arming or disarm at any call (it never dies: no third client).
+    q_chooses: bool,
+    /// The environment may report trips and break the conditions (outside the calm).
+    trips: bool,
 }
 impl Config {
     /// The takeover: P (gives up, disarms and dies at any call) and Q. One unit = S/2 (S = 2):
@@ -93,20 +107,62 @@ impl Config {
         feed_every: None,
         drain_all: true,
         delay_extremes: false,
+        stalls: false,
+        p_chooses: true,
+        q_chooses: false,
+        trips: true,
     };
-    /// A1, A2, A8.
-    const TAKEOVER: Config = Config::FULL;
+    /// A1, A2, A8. Q too may give up or disarm.
+    const TAKEOVER: Config = Config {
+        q_chooses: true,
+        ..Config::FULL
+    };
+    /// A1, A2, A8 with time passing inside the Linux calls: a live client's store may land
+    /// late, and the take may stop between reading the offer and cancelling it.
+    const TAKEOVER_STALLS: Config = Config {
+        stalls: true,
+        ..Config::FULL
+    };
     /// A2, A3, A3b.
     const OFFERS: Config = Config {
         offers: true,
+        q_chooses: true,
         ..Config::FULL
     };
-    /// A4, A7: P alone, which stops between calls instead of dying (with Q the space exceeds
-    /// the limit).
+    /// A4, A7: P alone, which may die after a store (that store lands late) or stop between
+    /// calls (with Q the space exceeds the limit).
     const FEEDS: Config = Config {
         feeds: true,
         successor: false,
+        ..Config::FULL
+    };
+    /// A4, A7 with time passing inside P's calls (a live store lands late). P neither gives
+    /// up nor disarms and does not die: with them the space exceeds the limit.
+    const FEEDS_STALLS: Config = Config {
+        feeds: true,
+        successor: false,
         p_dies: false,
+        p_chooses: false,
+        stalls: true,
+        ..Config::FULL
+    };
+    /// A1, A8 without the drain premise: a load lands only the loading client's own stores,
+    /// so a dead P's store may land at any time. No trip reports or broken conditions, and
+    /// M = S/2: with them the space exceeds the limit.
+    const WEAK: Config = Config {
+        drain_all: false,
+        trips: false,
+        delay: 1,
+        ..Config::FULL
+    };
+    /// A10 without the drain premise, where a counterexample is expected. Any run found here
+    /// is a run of the full model; the domain only makes the search short.
+    const CALM_WEAK: Config = Config {
+        calm: true,
+        drain_all: false,
+        trips: false,
+        p_chooses: false,
+        delay: 0,
         ..Config::FULL
     };
     /// A10.
@@ -152,17 +208,10 @@ enum Kind {
     Store,
 }
 
-/// A call in progress: how many visible accesses it did and what its loads returned.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-struct Replay {
-    done: u8,
-    nloads: u8,
-    loads: [u32; 6],
-    kinds: [Kind; 6],
-    /// Tick: [latches quiet since the last tick, a feed landed since the last LEASE load].
-    /// Reader: the trips that stored `TRIP_REASON`, `TRIP_AT_LOW`, `TRIP_AT_HIGH`.
-    marks: [u32; 3],
-}
+/// A call in progress. Marks of the tick: [latches quiet since the last tick, a feed landed
+/// since the last LEASE load]; of the reader: the trips that stored `TRIP_REASON`,
+/// `TRIP_AT_LOW`, `TRIP_AT_HIGH`.
+type Replay = super::replay::Replay<Kind>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Fifo {
@@ -236,8 +285,10 @@ struct Client {
     life: Life,
     lease: Option<Lease>,
     call: Option<(Call, Replay)>,
-    /// Units since the last call ended (A5).
+    /// Units since the last call started (A5).
     since_call: u8,
+    /// The client's clock when the call in progress started (`BASE` between calls).
+    started: u64,
     /// Ended a call in this unit (calm).
     acted: bool,
 }
@@ -248,6 +299,7 @@ impl Client {
             lease: None,
             call: None,
             since_call: 0,
+            started: BASE,
             acted: false,
         }
     }
@@ -315,15 +367,11 @@ struct Run<'a> {
     /// The client running, `None` for the watcher and the reader.
     client: Option<usize>,
     watcher_arm: u32,
-    visible: u8,
-    load: u8,
-    /// The visible access of this step is done; the rest of the call is not run for real.
-    stopped: bool,
+    cursor: Cursor,
     /// A trip on core `trip_at_release - 1` lands just before the release reads the latches.
     trip_at_release: u8,
     /// What the conditions read in this tick.
     conditions: bool,
-    access: (&'static str, u32),
 }
 impl<'a> Run<'a> {
     fn new(
@@ -339,12 +387,9 @@ impl<'a> Run<'a> {
             config,
             client,
             watcher_arm,
-            visible: 0,
-            load: 0,
-            stopped: false,
+            cursor: Cursor::default(),
             trip_at_release: 0,
             conditions: true,
-            access: ("end", 0),
         }
     }
     fn access(
@@ -354,33 +399,9 @@ impl<'a> Run<'a> {
         kind: Kind,
         apply: impl FnOnce(&mut Shared, &mut Replay) -> u32,
     ) -> u32 {
-        if self.stopped {
-            return 0;
-        }
-        let is_load = kind != Kind::Store;
-        if self.visible < self.replay.done {
-            // Done in an earlier step.
-            self.visible += u8::from(visible);
-            if !is_load {
-                return 0;
-            }
-            self.load += 1;
-            return self.replay.loads[self.load as usize - 1];
-        }
-        let value = apply(self.shared, self.replay);
-        if is_load {
-            let at = self.load as usize;
-            self.replay.loads[at] = value;
-            self.replay.kinds[at] = kind;
-            self.load += 1;
-            self.replay.nloads = self.load;
-        }
-        if visible {
-            self.visible += 1;
-            self.stopped = true;
-            self.access = (name, value);
-        }
-        value
+        let load = (kind != Kind::Store).then_some(kind);
+        let (cursor, replay, shared) = (&mut self.cursor, &mut *self.replay, &mut *self.shared);
+        cursor.access(replay, shared, name, visible, load, apply)
     }
 }
 fn trip_index(word: Word) -> Option<usize> {
@@ -521,13 +542,28 @@ impl Link for Run<'_> {
     }
 }
 
+/// The link of a step that has no access left.
+struct NoLink;
+impl Link for NoLink {
+    fn load(&mut self, _: Word) -> u32 {
+        unreachable!("no access outside a step")
+    }
+    fn store(&mut self, _: Word, _: u32) {
+        unreachable!("no access outside a step")
+    }
+}
+
 struct LeaseModel {
     config: Config,
 }
 impl LeaseModel {
-    /// P may give up arming or disarm at any call.
-    fn p_chooses(&self) -> bool {
-        self.config.feed_every.is_none() && self.config.p_timeout.is_none()
+    /// The client may give up arming or disarm at any call.
+    fn chooses(&self, client: usize) -> bool {
+        let config = &self.config;
+        match client {
+            0 => config.feed_every.is_none() && config.p_timeout.is_none() && config.p_chooses,
+            _ => config.q_chooses,
+        }
     }
     fn fault(world: &mut World, message: String) {
         world.shared.obs.fault.get_or_insert(message);
@@ -542,7 +578,7 @@ impl LeaseModel {
     fn tick_step(&self, w: &World, next: &mut Vec<(Step, World)>) {
         let config = &self.config;
         let calm = matches!(w.calm, Calm::On(_));
-        let quiet = calm || config.feed_every.is_some();
+        let quiet = calm || config.feed_every.is_some() || !config.trips;
         let starts = w.tick.is_none();
         let mut variants = Vec::new();
         if starts {
@@ -589,7 +625,12 @@ impl LeaseModel {
             run.trip_at_release = trip;
             run.conditions = conditions;
             watcher.tick(&config.timing, &mut run, BASE);
-            let (stopped, visible, (access, value)) = (run.stopped, run.visible, run.access);
+            let Cursor {
+                stopped,
+                visible,
+                access: (access, value),
+                ..
+            } = run.cursor;
             if trip > 0 && access != "release: latches" {
                 break;
             }
@@ -666,11 +707,11 @@ impl LeaseModel {
         let calls = match (client.call, client.lease.as_ref().map(|l| l.hold)) {
             (Some((call, _)), _) => std::vec![call],
             (None, None) => std::vec![Call::Take],
-            (None, Some(Hold::Arming { .. })) if c == 0 && self.p_chooses() => {
+            (None, Some(Hold::Arming { .. })) if self.chooses(c) => {
                 std::vec![Call::PollArm, Call::Disarm]
             }
             (None, Some(Hold::Arming { .. })) => std::vec![Call::PollArm],
-            (None, Some(Hold::Armed)) if c == 0 && self.p_chooses() => {
+            (None, Some(Hold::Armed)) if self.chooses(c) => {
                 std::vec![Call::Feed, Call::Disarm]
             }
             (None, Some(Hold::Armed)) => std::vec![Call::Feed],
@@ -678,6 +719,11 @@ impl LeaseModel {
         };
         for call in calls {
             let mut n = w.clone();
+            if n.clients[c].call.is_none() {
+                n.clients[c].started = BASE;
+                n.clients[c].since_call = 0;
+            }
+            let now = n.clients[c].started;
             let mut replay = n.clients[c].call.map_or_else(Replay::default, |(_, r)| r);
             let mut lease = n.clients[c].lease.clone();
             let gap = self.config.store_gap;
@@ -691,17 +737,18 @@ impl LeaseModel {
             let rearm;
             let name = match call {
                 Call::Take => {
-                    lease = Some(Lease::take(&mut run, gap));
+                    // The model's link is never down; a run stopped early reads 0 (Off).
+                    lease = Lease::take(&mut run, gap).ok();
                     rearm = true;
                     "take"
                 }
                 Call::PollArm => {
-                    let poll = lease.as_mut().unwrap().poll_arm(&mut run, BASE);
+                    let poll = lease.as_mut().unwrap().poll_arm(&mut run, now);
                     rearm = matches!(poll, Poll::Ready(Err(_)));
                     "poll_arm"
                 }
                 Call::Feed => {
-                    rearm = lease.as_mut().unwrap().feed(&mut run, BASE).is_err();
+                    rearm = lease.as_mut().unwrap().feed(&mut run, now).is_err();
                     "feed"
                 }
                 Call::Disarm => {
@@ -710,18 +757,27 @@ impl LeaseModel {
                     "disarm"
                 }
             };
-            let (stopped, visible, (access, value)) = (run.stopped, run.visible, run.access);
+            let Cursor {
+                stopped,
+                visible,
+                access: (access, value),
+                ..
+            } = run.cursor;
             let client = &mut n.clients[c];
             if stopped {
                 replay.done = visible;
                 client.call = Some((call, replay));
             } else {
                 client.call = None;
-                client.since_call = 0;
+                client.started = BASE;
                 client.acted = true;
                 if rearm {
                     let timeout = if c == 0 { self.config.p_timeout } else { None };
-                    lease.as_mut().unwrap().begin_arm(BASE, timeout);
+                    // Never from Armed here, so `begin_arm` cancels nothing.
+                    lease
+                        .as_mut()
+                        .unwrap()
+                        .begin_arm(&mut NoLink, BASE, timeout);
                 }
                 client.lease = lease;
             }
@@ -747,7 +803,12 @@ impl LeaseModel {
             w.watcher.arm,
         );
         let trip = read_trip(&mut run);
-        let (stopped, visible, (access, value)) = (run.stopped, run.visible, run.access);
+        let Cursor {
+            stopped,
+            visible,
+            access: (access, value),
+            ..
+        } = run.cursor;
         if stopped {
             replay.done = visible;
             n.reader = Some(replay);
@@ -807,7 +868,7 @@ impl LeaseModel {
         if w.tick.is_some() || i64::from(w.due) >= config.delay as i64 {
             return false;
         }
-        if w.clients.iter().any(|c| c.call.is_some()) {
+        if !config.stalls && w.clients.iter().any(|c| c.call.is_some()) {
             return false;
         }
         if let Some(every) = config.feed_every
@@ -835,7 +896,16 @@ impl LeaseModel {
         older(&mut watcher.last_feed, timing.lease + 1);
         for client in &mut n.clients {
             if let Some(lease) = client.lease.as_mut() {
-                if let Some(at) = lease.stored_at.as_mut() {
+                if client.call.is_some() {
+                    // A call in progress compares its start with `stored_at`: keep their
+                    // distance up to `store_gap`, and cut both once the start is that old.
+                    let start = client.started - 1;
+                    let shift = (BASE - start).saturating_sub(lease.store_gap);
+                    client.started = start + shift;
+                    if let Some(at) = lease.stored_at.as_mut() {
+                        *at = (*at - 1 + shift).max(client.started - lease.store_gap);
+                    }
+                } else if let Some(at) = lease.stored_at.as_mut() {
                     older(at, lease.store_gap);
                 }
                 if let Hold::Arming {
@@ -1059,89 +1129,24 @@ fn visit_latches(w: &mut World, core: usize, f: &mut impl FnMut(&mut u32)) {
     }
 }
 
-/// Bytes of a state: every field in order, integers as LEB128, times as their distance from
-/// `BASE`.
-#[derive(Default)]
-struct Pack(Vec<u8>);
-impl Pack {
-    fn u(&mut self, mut v: u64) -> &mut Self {
-        loop {
-            let byte = (v & 0x7f) as u8;
-            v >>= 7;
-            if v == 0 {
-                self.0.push(byte);
-                return self;
-            }
-            self.0.push(byte | 0x80);
-        }
-    }
-    fn time(&mut self, t: u64) -> &mut Self {
-        let d = t.wrapping_sub(BASE) as i64;
-        self.u(((d << 1) ^ (d >> 63)) as u64)
-    }
-    fn replay(&mut self, r: &Replay) -> &mut Self {
-        self.u(r.done.into()).u(r.nloads.into());
-        for i in 0..r.nloads as usize {
-            let kind = match r.kinds[i] {
-                Kind::Plain => 0,
-                Kind::Arm => 1,
-                Kind::StateWord => 2,
-                Kind::LeaseWord => 3,
-                Kind::Latch(c) => 4 + u64::from(c),
-                Kind::Store => 6,
-            };
-            self.u(kind).u(r.loads[i].into());
-        }
-        r.marks.iter().fold(self, |p, &m| p.u(m.into()))
+fn kind_code(kind: Kind) -> u64 {
+    match kind {
+        Kind::Plain => 0,
+        Kind::Arm => 1,
+        Kind::StateWord => 2,
+        Kind::LeaseWord => 3,
+        Kind::Latch(c) => 4 + u64::from(c),
+        Kind::Store => 6,
     }
 }
-struct Unpack<'a>(&'a [u8]);
-impl Unpack<'_> {
-    fn u(&mut self) -> u64 {
-        let (mut v, mut shift) = (0, 0);
-        loop {
-            let byte = self.0[0];
-            self.0 = &self.0[1..];
-            v |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return v;
-            }
-            shift += 7;
-        }
-    }
-    fn u32(&mut self) -> u32 {
-        self.u() as u32
-    }
-    fn u8(&mut self) -> u8 {
-        self.u() as u8
-    }
-    fn bool(&mut self) -> bool {
-        self.u() != 0
-    }
-    fn time(&mut self) -> u64 {
-        let z = self.u();
-        let d = (z >> 1) as i64 ^ -((z & 1) as i64);
-        BASE.wrapping_add(d as u64)
-    }
-    fn replay(&mut self) -> Replay {
-        let mut r = Replay {
-            done: self.u8(),
-            nloads: self.u8(),
-            ..Replay::default()
-        };
-        for i in 0..r.nloads as usize {
-            r.kinds[i] = match self.u() {
-                0 => Kind::Plain,
-                1 => Kind::Arm,
-                2 => Kind::StateWord,
-                3 => Kind::LeaseWord,
-                k @ 4..=5 => Kind::Latch(k as u8 - 4),
-                _ => Kind::Store,
-            };
-            r.loads[i] = self.u32();
-        }
-        r.marks = [self.u32(), self.u32(), self.u32()];
-        r
+fn kind_of(code: u64) -> Kind {
+    match code {
+        0 => Kind::Plain,
+        1 => Kind::Arm,
+        2 => Kind::StateWord,
+        3 => Kind::LeaseWord,
+        k @ 4..=5 => Kind::Latch(k as u8 - 4),
+        _ => Kind::Store,
     }
 }
 const STATES: [State; 6] = [
@@ -1199,7 +1204,7 @@ fn pack(w: &World) -> Vec<u8> {
     p.time(r.started_at).u(r.last.into()).time(r.last_feed);
     match &w.tick {
         None => _ = p.u(0),
-        Some(t) => _ = p.u(1).replay(t),
+        Some(t) => _ = p.u(1).replay(t, kind_code),
     }
     p.time(BASE.wrapping_add(w.due as i64 as u64));
     for c in &w.clients {
@@ -1228,14 +1233,14 @@ fn pack(w: &World) -> Vec<u8> {
             None => _ = p.u(0),
             Some((call, r)) => {
                 p.u(1 + CALLS.iter().position(|x| x == call).unwrap() as u64)
-                    .replay(r);
+                    .replay(r, kind_code);
             }
         }
-        p.u(c.since_call.into()).u(c.acted.into());
+        p.u(c.since_call.into()).time(c.started).u(c.acted.into());
     }
     match &w.reader {
         None => _ = p.u(0),
-        Some(r) => _ = p.u(1).replay(r),
+        Some(r) => _ = p.u(1).replay(r, kind_code),
     }
     match w.calm {
         Calm::Off => _ = p.u(0),
@@ -1287,7 +1292,7 @@ fn unpack(bytes: &[u8]) -> World {
         last: u.u32(),
         last_feed: u.time(),
     };
-    let tick = u.bool().then(|| u.replay());
+    let tick = u.bool().then(|| u.replay(kind_of));
     let due = u.time().wrapping_sub(BASE) as i64 as i8;
     let mut client = || {
         let life = LIVES[u.u() as usize];
@@ -1308,18 +1313,19 @@ fn unpack(bytes: &[u8]) -> World {
         });
         let call = match u.u() as usize {
             0 => None,
-            n => Some((CALLS[n - 1], u.replay())),
+            n => Some((CALLS[n - 1], u.replay(kind_of))),
         };
         Client {
             life,
             lease,
             call,
             since_call: u.u8(),
+            started: u.time(),
             acted: u.bool(),
         }
     };
     let clients = [client(), client()];
-    let reader = u.bool().then(|| u.replay());
+    let reader = u.bool().then(|| u.replay(kind_of));
     let calm = match u.u() {
         0 => Calm::Off,
         1 => Calm::On(u.u8()),
@@ -1408,7 +1414,10 @@ impl Model for LeaseModel {
             return;
         }
         let enters = if self.config.delay_extremes {
-            w.due == 0 || i64::from(w.due) == self.config.delay as i64
+            // 0, M − 1 or M: the tick that takes a feed may enter M − 1 late, the one that
+            // misses the next store on time and the one that finds the deadline passed M late.
+            let (due, m) = (i64::from(w.due), self.config.delay as i64);
+            due == 0 || (m > 0 && due == m - 1) || due == m
         } else {
             w.due >= 0
         };
@@ -1433,11 +1442,18 @@ impl Model for LeaseModel {
             return Some(fault.clone());
         }
         let watcher = &w.watcher;
+        // A1: Preparing (`PREP` goes to the owner) and Armed only for an arm a lock holder
+        // asked for after its offer.
+        if matches!(watcher.state, State::Preparing | State::Armed)
+            && !obs.requested.contains(&watcher.arm)
+        {
+            let (state, arm) = (watcher.state, watcher.arm);
+            return Some(format!(
+                "A1: {state:?}({arm}) that no lock holder asked for"
+            ));
+        }
         if watcher.state == State::Armed {
             let arm = watcher.arm;
-            if !obs.requested.contains(&arm) {
-                return Some(format!("A1: Armed({arm}) that no lock holder asked for"));
-            }
             if config.feeds && u64::from(obs.feed_age) > config.a4_bound() {
                 return Some(format!("A4: Armed {} after the last feed", obs.feed_age));
             }
@@ -1477,7 +1493,10 @@ fn passes(name: &str, config: Config) {
 }
 /// With `mutation`, the model finds a counterexample to `row`.
 fn caught(mutation: Mutation, config: Config, row: &str) {
-    let outcome = check(config, Some(mutation));
+    caught_with(Some(mutation), config, row);
+}
+fn caught_with(mutation: Option<Mutation>, config: Config, row: &str) {
+    let outcome = check(config, mutation);
     std::println!("{mutation:?}: {}", outcome.describe());
     match &outcome {
         Outcome::Violation { property, .. } => assert!(
@@ -1491,6 +1510,24 @@ fn caught(mutation: Mutation, config: Config, row: &str) {
 #[test]
 fn a1_a2_a8_hold_through_a_takeover() {
     passes("takeover", Config::TAKEOVER);
+}
+#[test]
+fn a1_a2_a8_hold_when_calls_stop_inside() {
+    passes("takeover with stalls", Config::TAKEOVER_STALLS);
+}
+#[test]
+fn a1_a8_hold_without_the_drain_premise() {
+    passes("weak drain", Config::WEAK);
+}
+/// A10 rests on the premise that a non-posted load lands the dead predecessor's stores: without
+/// it P's request can land after Q's cancel and arm the old offer, and Q waits past the bound.
+#[test]
+fn a10_rests_on_the_drain_premise() {
+    caught_with(None, Config::CALM_WEAK, "A10");
+}
+#[test]
+fn a4_a7_hold_with_late_feeds_of_a_live_client() {
+    passes("feeds with stalls", Config::FEEDS_STALLS);
 }
 #[test]
 fn a3_offers_are_spaced_and_steady() {
@@ -1586,10 +1623,12 @@ fn a6_s_8_beyond_the_margin_trips_the_lease_where_the_grid_allows() {
             "{}",
             outcome.describe()
         );
-        // Not too loose: wherever the bound can be reached, one unit of S/8 more trips.
+        // Not too loose: one unit of S/8 more trips wherever the ticks can be late (M > 0).
+        // With M = 0 the ticks sit on the k·S grid, and only an L − M + 1 that is a multiple
+        // of S lets the bound be reached.
         assert_eq!(
             tripped,
-            (lease - delay + 1) % 16 == 0,
+            delay > 0 || (lease - delay + 1) % 16 == 0,
             "A6 L={lease} M={delay}"
         );
     }
@@ -1609,30 +1648,56 @@ fn a6_the_margin_is_exact_to_the_grid() {
 /// the feed cycle comes back to the value the watcher saw last, the feed looks absent, and the
 /// lease trips early (design §3.4). So A5 holds only for M < 0.75 S, even with F far inside the
 /// margin. 11/16 S still holds.
-/// A7 where the feed cycle wraps: with the tick S late it expires early, never late, and no
-/// feed is taken that did not arrive.
-#[test]
-fn a7_a_wrapped_feed_cycle_only_trips_early() {
-    for delay in [12, 16] {
-        let config = Config {
-            a5: false,
-            ..margin(64, delay, 8)
-        };
-        passes(&format!("A7 L=64 M={delay} F=8"), config);
+/// A5 run with time passing inside P's calls: a store may wait in its call until the next.
+fn stalls(delay: u64) -> Config {
+    Config {
+        stalls: true,
+        ..margin(64, delay, 8)
     }
 }
+/// The model finds a lease that expires (row A5).
+fn expires(name: &str, config: Config) {
+    let outcome = check(config, None);
+    std::println!("{name}: {}", outcome.describe());
+    assert!(
+        matches!(&outcome, Outcome::Violation { property, .. } if property.starts_with("A5:")),
+        "{name}: {}",
+        outcome.describe()
+    );
+}
+
+/// A7 where the feed cycle wraps (the tick 5/8 S late or more): the lease expires early,
+/// never late, and no feed is taken that did not arrive.
 #[test]
-fn a5_does_not_hold_from_three_quarters_of_s() {
-    passes("A5 L=64 M=11", margin(64, 11, 8));
-    for delay in [12, 16] {
-        let outcome = check(margin(64, delay, 8), None);
-        std::println!("A5 L=64 M={delay} F=8: {}", outcome.describe());
-        assert!(
-            matches!(&outcome, Outcome::Violation { property, .. } if property.starts_with("A5:")),
-            "{}",
-            outcome.describe()
-        );
+fn a7_a_wrapped_feed_cycle_only_trips_early() {
+    for delay in [10, 16] {
+        let config = Config {
+            a5: false,
+            ..stalls(delay)
+        };
+        passes(&format!("A7 stalls L=64 M={delay} F=8"), config);
     }
+}
+/// The feed cycle wraps once 15 stores fit between two loads of `LEASE`. Their calls read the
+/// clock at least S/8 apart, but a store may wait inside its call until the next call starts,
+/// so 13 gaps of S/8 suffice: from M = 5/8 S the lease trips with F far inside the margin.
+/// With calls that take no time the threshold would be 3/4 S. `feed_fits` refuses M ≥ 5/8 S.
+#[test]
+fn a5_needs_the_tick_less_than_five_eighths_of_s_late() {
+    let timing = margin(64, 9, 8).timing;
+    assert!(timing.feed_fits(8, 9) && !timing.feed_fits(8, 10));
+    passes("A5 stalls L=64 M=9 F=8", stalls(9));
+    expires("A5 stalls L=64 M=10 F=8", stalls(10));
+    expires("A5 stalls L=64 M=16 F=8", stalls(16));
+    passes("A5 L=64 M=11 F=8", margin(64, 11, 8));
+    expires("A5 L=64 M=12 F=8", margin(64, 12, 8));
+}
+#[test]
+fn a5_needs_the_wrap_bound() {
+    mutation::with(Some(Mutation::FormulaNoWrapBound), || {
+        assert!(margin(64, 10, 8).timing.feed_fits(8, 10));
+        expires("FormulaNoWrapBound stalls L=64 M=10 F=8", stalls(10));
+    });
 }
 fn formula_caught(mutation: Mutation) {
     let caught = mutation::with(Some(mutation), || {
@@ -1704,17 +1769,4 @@ fn a9_needs_trip_arm_first() {
 #[test]
 fn a10_needs_the_arm_in_the_cancel() {
     caught(Mutation::TakeWritesZero, Config::CALM, "A10");
-}
-/// Not caught: `TRIP_ARM` is stored first and loaded last, and the state read before the
-/// record bounds which arm may be current, so a record whose words mix two trips already fails
-/// that comparison. The second `SAFE_STATE` read adds nothing that A9 needs (in this domain).
-#[test]
-fn a9_holds_without_the_second_state_read() {
-    let outcome = check(Config::TRIPS, Some(Mutation::ReadTripOnce));
-    std::println!("ReadTripOnce: {}", outcome.describe());
-    assert!(
-        matches!(outcome, Outcome::Pass(_)),
-        "{}",
-        outcome.describe()
-    );
 }
