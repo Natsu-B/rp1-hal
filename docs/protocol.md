@@ -661,3 +661,67 @@ TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM �
 - 前提: 別のプロセスの posted 書き込みは、出した順に RP1 に着く（実機では未確認の H）。安全性（A1・A8）はこれに依らない。A10 の上限を前任の死から数えることだけが依る。
   前提が無いと、死んだ前任の古い語が後任の取消しの後に着いて取消しを上書きし、監視は Idle(A) のまま提示を引っ込めない。後任は A 以下の arm が見える間取消しを書き直すので、
   古い語が着き終われば 1 s + prepare + 4S 以内に Armed になる（模型）。古い語がいつまでに着くかの上限は前提の側に残る。再取消しの無い版は上限なしに待ち続けた（M2a の反例）。
+
+## 12. 安全出力の gate（模型だけ。配線なし、wire 未凍結）
+
+`rp1_proto::safety::gate`（feature `unstable-safety`）: 安全出力を FORCE する手順、監視が RELEASE する手順、owner の準備と駆動、各コアの backstop。
+語の置き場所・`Safe<T>`・HAL への配線はまだ無い。共有 SRAM の語と IO_BANK0 / PADS_BANK0 のレジスタへのアクセスは全部 trait `Io` を通る（1 呼び出し 1 アクセス）。
+
+```
+LATCH[c]   コア c が書く     trip の報告数。+1 は PRIMASK の中で（読みと書きを同じコアの割り込みが割らない）
+ACKED[c]   監視              今の提示が知っている報告数（提示の tick にだけ書く）
+PERMIT     監視              出力を許した arm。0 = なし。release の最後に A、監視の FORCE の最初に 0
+PREP       監視              owner に準備を求める arm。0 = なし
+MON_BEAT   監視              監視の tick の入口で +1
+PREPARED   owner             準備を終えた arm
+LOCAL_ARM  owner             lease なし製品の arm 要求
+```
+
+- FORCE（`force`、誰でも・いつでも・待たない）: EN を先頭に、ピンごとに CTRL 全体（FUNCSEL + OUTOVER 2/3 + OEOVER 3）と PADS 全体（OD = 0）を store、最後に EN の CTRL を 1 回 readback。
+  alias（SET / CLR / XOR）は使わない。監視の FORCE は `PERMIT = 0` を先に書く。
+- RELEASE（`release`、監視の tick の中だけ）: m2 PRIMASK を立てて latch を読み直す → 出力ピンの RUN 語（FUNCSEL だけ）、EN を最後に → m3 EN の readback、DSB
+  → m4 latch と両コアの状態語をもう一度読む（違えば FORCE して失敗）→ PRIMASK を戻す → m5 `PERMIT = A`。
+- trip の報告（`report_trip`）: `LATCH[me] += 1`（PRIMASK）→ DSB → FORCE。fault handler（`fault`）は FORCE → 状態語 Fault。
+- owner（`Owner`、呼び出しは全部 1 つの文脈）: `service` は `PREP` に新しい arm が出たら IDLE を書き、`settle()` が過ぎた後の呼び出しで `PREPARED = A`。`PREP` が 0 か別の arm になれば準備を捨てる。
+  `drive` は d1 `PERMIT` を読み（0 なら `NotArmed`）、d2 snapshot の session と arm を照合（違えば `Stale`）、d3 指令を計算、d4 `PERMIT` を読み直し、d5 書く。
+- backstop（`Backstop`、各コアの SysTick）: 自分の報告が `ACKED` に入っていない間、毎回 FORCE。`MON_BEAT` が 4S 動かなければ、その停止につき 1 回 trip を報告し、動くまで毎回 FORCE。
+  監視コアでは監視の tick が backstop を兼ねる（Armed 以外では毎 tick FORCE、Armed では latch の変化で trip）。
+
+**STATIC（ホスト模型、`safety::tests::gate_model`）**: M2a と同じ列挙器（5×10^6 状態・120 s・1 GiB のどれかを超えたら不合格）で、2 コアの全 interleaving を実コードを 1 アクセスずつ止めて調べる。
+コア O（owner）の thread（`service` / `drive` / `report_trip`）と SysTick（backstop）、コア M（監視）の thread（`report_trip`）と監視の tick。割り込みは thread を任意の step で横取りする（PRIMASK の間は除く）。
+store はコアごと・宛先（共有 SRAM / APB）ごとの深さ 2 の FIFO に入り、任意の時点、同じコアの同じ宛先からの load・readback、DSB、満杯の時に古い順に着く。止まったコアの FIFO も着く。
+1 step で複数の store が着くことがあるので、ピンの性質は着くたびにも調べる。
+
+| 行 | 性質 | 落ちる変異 |
+|---|---|---|
+| B1 | 報告（`LATCH[c]` の +1）が着き、release の RUN 語が全部着いて走っている release も無い時点より後に始まったコア c の SysTick（O は backstop、M は監視の tick）が終わる時、報告が提示に入っていなければ EN は SAFE | backstop なし |
+| B2 | EN = RUN かつ `PERMIT = 0` は、監視の tick の最中・release の窓（RUN 語を出してから `PERMIT = A` が着くまで）・監視コアの停止後（B6 が上限）だけ。窓の間に owner が書いた指令は IDLE | p1 なし、`PERMIT` を m2 の前 |
+| B3 | EN = RUN で出ている非 IDLE の指令は、snapshot の arm と owner が最後に読んだ `PERMIT` が一致 | d2 |
+| B4 | EN = RUN で出ている指令は IDLE か、今の arm の `PERMIT` の下で書いたもの | p3 の settle |
+| B5 | release が Armed(A) で終わる時、その EN の RUN 語が着いた時点の latch は、A を提示した時の `ACKED` 以下 | `ACKED` を Preparing で読み直す、m4 なし |
+| B6 | 監視の停止・飢餓（≤ 8S）で、最後の `MON_BEAT` から 4S + 2S + 2M' 後に EN は SAFE。owner の停止で、P + 2S + 2M 後に EN は SAFE。backstop が停止を見た後に始まる最初の監視の tick は、その時の arm を Idle・Preparing・Armed に残さない | 停止の報告なし |
+| B7 | EN = RUN の間、出力ピンが FORCE の語でない（FORCE と RELEASE が重なる µs の窓を除く）。FORCE の readback で、その後に RUN が着いていなければ EN は SAFE の語そのもの | FORCE で EN が最後、RELEASE で EN が最初、FORCE を SET alias で |
+| B8 | 両コアの停止では B6 が破れる（模型が単一故障の範囲を示す） | — |
+
+| 模型 | 中身 | 時刻 | 行 | 結果 |
+|---|---|---|---|---|
+| G1 | 監視、owner の `service` と報告、backstop、どちらかのコアの停止（任意の step） | なし | B1・B2・B5 | 成立 |
+| G1 faults | G1 で停止の代わりにどちらかのコアの fault | なし | B1・B2・B5 | 成立 |
+| G1 watcher reports | G1 で owner の報告の代わりに監視コアの thread の報告 | なし | B1・B2・B5 | 成立 |
+| G2 | 監視、owner の `service` と `drive`（snapshot の arm は W・W − 1・それより古い物）、PWM（周期境界で出る）、環境の報告（`LATCH` の +1 だけ） | なし | B2・B3・B4 | 成立 |
+| G3 | 監視、owner の報告、ピン 2 本（EN と出力 1 本）、ピンの CTRL への誤書き込み 1 回 | なし | B7 | 成立 |
+| G4 | 監視、backstop、owner の `service`、監視の停止か owner の停止か監視の飢餓のどれか 1 つ | S/4 単位、tick は 0〜S 遅れ | B6 | 成立 |
+| G4 two stops | G4 で両コアが止まる（飢餓なし） | 同上 | B8 | 反例（期待どおり） |
+
+縮約（全部の行）: 監視は lease なし（arm の要求は環境の `LOCAL_ARM`。lease の経路は §11）。時刻なしの模型では提示の間隔 0・準備の期限なし（条件の破れで同じ遷移に届く）、
+backstop は常に `MON_BEAT` が動いたと見る（停止とその報告は G4。報告は `report_trip` で owner の報告と同じ store なので、release との競合は G1 が見る）、
+owner の settle は IDLE が着いて PWM の周期境界で出た後に過ぎる（`settle()` が PWM の遅れを覆うという設計の仮定）。誰も書かない語の load は別の step にしない。
+G2 は停止・backstop・報告元の FORCE なし（報告元の FORCE は EN を SAFE にするだけ）。G1 で owner と監視コアの報告を同時に入れると 5×10^6 を超えた（それぞれの行は 1 コアの報告で、
+もう 1 つの報告が加えるのは別の latch と FORCE だけ。FORCE は EN を RUN にせず、別の latch は監視を止める側にだけ働くので、両方ある反例は片方だけの反例を含む。**I**）。
+G4 は 1 呼び出しを 1 step（呼び出しの中の競合は G1〜G3）、store は出したその場で着く、提示の間隔 0・準備の期限なし、報告と指令なし、時刻単位 S/4（設計の S/8 は 5×10^6 を超えた）、M = M' = S、P = S。
+
+- **d4（`PERMIT` の読み直し）を外しても、どの行も破れない。** owner の呼び出しは 1 つの文脈なので、d1〜d5 の間に次の arm を準備できず、監視は `PREPARED` がその arm を示すまで release しない。
+  d4 と d5 の間の trip では指令は比較レジスタに入るだけで（ピンは FORCE 済み）、次の準備の IDLE が同じ FIFO で後に着く。d4 が縮めるのは、trip した arm の指令がレジスタに残る時間だけ。
+- 設計 §11.4 は m4 を B2 の変異に挙げるが、m4 が無い時に破れるのは B5（`PERMIT = A` のまま EN が RUN なので、B2 の語には出ない）。
+- 前提（**H**、実機未確認）: APB の readback で自分の store が完了する、2 コアの APB store は readback の順に見える、`settle()` は PWM の更新の遅れより長い。
+  時間の上限（M、M'、W、W_r）は §10 の UNKNOWN のまま。PIO dead-man、ピン照合、PERSTn、lease との組み合わせは模型の外。
