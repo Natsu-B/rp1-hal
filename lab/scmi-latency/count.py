@@ -3,6 +3,8 @@
 
 The handler runs as user code on plain memory that holds the registers' normal values. PROC_EVENTS
 does not clear there, so every request also takes the 4 instructions that pend the next entry.
+With `--relay`, IRQ57 is proc0's relay to proc1's server (rp1-hal `unstable-scmi-proc1`): one entry
+with a request (it relays, resets the streak and, as above, pends the next entry) and one without.
 Needs qemu-arm, arm-none-eabi-gcc and the Python package capstone.
 """
 
@@ -51,6 +53,7 @@ void _start(void){
   load("request",(u32)request);
   W(STATE)=TABLE; W(STATE+4)=12; W(STATE+8)=0; W(STATE+12)=request[6];
   for(u32 i=0;i<sizeof regs/sizeof *regs;i++) W(regs[i][0])=regs[i][1];
+  RELAY
   u32 s=0x2000d7c0; W(s+4)=0; W(s+16)=1; W(s+20)=4+4*request[1]; W(s+24)=request[0];
   for(u32 i=0;i<request[1];i++) W(s+28+4*i)=request[2+i];
   go();
@@ -89,13 +92,16 @@ class Image:
 
 
 class Counter:
-    def __init__(self, image, work):
+    def __init__(self, image, work, relay_mode=False):
         self.image, self.work = image, work
         loads = ""
         for i, (address, data) in enumerate(image.segments):
             (work / f"segment{i}").write_bytes(data)
             loads += f'load("segment{i}",{address:#x});'
         source = HARNESS.replace("LOADS", loads)
+        # The relay's bank (IO_BANK1 with its SET and CLR aliases) and the mailbox bit of the run.
+        relay = "map(0x400d4000,0x4000); W(0x40008008)=request[0];" if relay_mode else ""
+        source = source.replace("RELAY", relay)
         for name, value in (("HANDLER", image.handler), ("STATE", image.state), ("TABLE", image.table)):
             source = source.replace(name, hex(value))
         (work / "harness.c").write_text(source)
@@ -208,12 +214,26 @@ def report(counter):
                   f"rate={rate} status={status} apb_reads={reads} apb_writes={writes} stack={stack}", flush=True)
 
 
+def report_relay(counter):
+    """The relay's two paths. The first request word is the mailbox bit (PROC_EVENTS)."""
+    for name, events in (("RELAY request", 1), ("RELAY empty", 0)):
+        words = [events, 0, 0, 0, 0, 0, 0]
+        (counter.work / "request").write_bytes(struct.pack("<7I", *words))
+        command = "qemu-arm -cpu max -one-insn-per-tb -d exec,cpu,nochain -D trace ./harness"
+        subprocess.run(command.split(), cwd=counter.work)
+        instructions, reads, writes, stack = counter.trace()
+        print(f"{name:28} instructions={instructions} apb_reads={reads} apb_writes={writes} "
+              f"stack={stack}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
+    parser.add_argument("--relay", action="store_true", help="IRQ57 is the relay")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
-        report(Counter(Image(args.elf), Path(work)))
+        counter = Counter(Image(args.elf), Path(work), args.relay)
+        (report_relay if args.relay else report)(counter)
 
 
 if __name__ == "__main__":
