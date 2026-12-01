@@ -37,6 +37,13 @@ jobs:
         run: |
           if git grep -nE 'embedded-io.*"0\.6|embedded-hal.*"0\.2' -- '*Cargo.toml'; then exit 1; fi
           if awk '/^name = /{n=$3} /^version = /{print n, $3}' Cargo.lock | grep '^"embedded-io" "0\.6\.'; then exit 1; fi
+      # Lab entry points that skip a protocol step: only lab manifests may enable test-hooks.
+      # A crate defines its own feature, and its unit tests (dev-dependencies) may use it.
+      - name: test-hooks only in lab
+        run: |
+          for f in $(git ls-files '*Cargo.toml' ':!lab'); do
+            awk '/^\[/ { dev = /dev-dependencies/ } !dev && /test-hooks/ && !/^test-hooks(-[a-z-]+)? = / { print FILENAME ": " $0; bad = 1 } END { exit bad }' "$f" || exit 1
+          done
 
   clippy:
     runs-on: ubuntu-latest

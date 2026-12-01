@@ -9,6 +9,6 @@ default = []
 sram-profile = []
 
 [dependencies]
-rp1-linux = { path = "../../rp1-linux" }
+rp1-linux = { path = "../../rp1-linux", features = ["test-hooks"] }
 rp1-proto = { path = "../../rp1-proto" }
 libc = "0.2"

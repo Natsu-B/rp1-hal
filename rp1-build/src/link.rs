@@ -97,12 +97,22 @@ pub(crate) fn generate(
              /// rechecks requests from older clients every 10 ms until startup completes.\n\
              pub fn enable<const N: u8, const IRQ: u8>(pcie: &mut Pcie, alarm: &mut ::rp1_hal::timer::Alarm<N>, line: &mut ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::AlarmIrq<N>, IRQ, 0>) -> Result<u32, EnableError> {\n\
                  generated::enable(alarm, line, || try_enable(pcie))\n\
-             }\n\
-             #[doc(hidden)]\n\
-             pub fn __map_for_probe(pcie: &mut Pcie) -> Result<u32, EnableError> {\n\
-                 unsafe { generated::map_probe(pcie, AREA) }\n\
              }\n",
         );
+        // The lab's pre-publication window test exists only with rp1-build `test-hooks`. Without
+        // it the item is configured out, so the generated lines stay where they are.
+        let probe = if cfg!(feature = "test-hooks") {
+            "#[doc(hidden)]"
+        } else {
+            "#[cfg(any())]"
+        };
+        writeln!(
+            output,
+            "{probe}\n\
+             pub fn __map_for_probe(pcie: &mut Pcie) -> Result<u32, EnableError> {{\n\
+                 unsafe {{ generated::map_probe(pcie, AREA) }}\n\
+             }}"
+        )?;
     }
     for (index, r) in regions.iter().enumerate() {
         let ty = type_path(r.type_name);

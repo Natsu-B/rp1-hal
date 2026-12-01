@@ -151,7 +151,13 @@ The clients use uncached UIO mappings and aligned word accesses.
 
 STATIC: proc0 calls generated `rp1::link::try_enable(&mut pcie)` once when Linux requests
 publication. It requires the PERSTn detector to be `Up`. The lab uses the hidden
-`rp1::link::__map_for_probe` for its separate, pre-publication window test.
+`rp1::link::__map_for_probe` for its separate, pre-publication window test; rp1-build
+generates it only with its `test-hooks` feature.
+
+STATIC: the lab entry points that skip a protocol step (the ring checks without their
+readback, the probe mapping, the stop before park and the delivery fixture profile) exist only
+with the `test-hooks` feature of their crate, and rp1-rt's Slot mask timing hook with
+`test-hooks-slot-timing`. Only `lab/` manifests enable them; CI rejects them anywhere else.
 Each owning core moves its generated `p.link` into `try_open()` to attach its typed fields.
 Pending publication returns the token for retry. Window loss or attachment failure ends
 the wait. Block writes require the declared writer ownership. Linux `Firmware::open` checks

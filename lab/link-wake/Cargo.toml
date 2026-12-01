@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-firmware = ["rp1-rt/link-wake"]
+firmware = ["rp1-rt/link-wake", "rp1-rt/test-hooks"]
 
 [[bin]]
 name = "link-wake-fixture"
@@ -21,7 +21,7 @@ rp1-proto = { path = "../../rp1-proto" }
 rp1-rt = { path = "../../rp1-rt" }
 
 [build-dependencies]
-rp1-build = { path = "../../rp1-build", features = ["internal-delivery-fixture"] }
+rp1-build = { path = "../../rp1-build", features = ["test-hooks"] }
 
 [package.metadata.rp1]
 

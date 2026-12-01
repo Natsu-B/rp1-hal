@@ -7,6 +7,9 @@ license.workspace = true
 [features]
 # Unstable DMA producer and its HAL channel implementation (docs/dma.md).
 unstable-ring-dma = ["rp1-proto/unstable-ring-dma", "rp1-hal/unstable-ring-dma"]
+# Lab entry points that skip a protocol step to show what the step is for. Products and
+# examples never enable it (CI checks the manifests).
+test-hooks = ["rp1-proto/test-hooks", "rp1-hal/test-hooks"]
 
 [dependencies]
 rp1-hal = { path = "../rp1-hal" }

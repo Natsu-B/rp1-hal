@@ -138,7 +138,7 @@ pub fn configure_with_manifest(path: &Path, types: &[(&str, metadata::TypeInfo)]
 }
 
 /// Build the lab's vector delivery image without enabling link startup.
-#[cfg(feature = "internal-delivery-fixture")]
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub fn __configure_delivery_fixture(types: &[(&str, metadata::TypeInfo)]) -> Result<()> {
     configure_manifest(Path::new("Cargo.toml"), types, |declaration| {

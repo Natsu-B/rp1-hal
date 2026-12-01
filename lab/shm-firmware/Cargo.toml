@@ -23,13 +23,13 @@ ring-dma = ["rp1-link/unstable-ring-dma"]
 
 [dependencies]
 rp1-hal = { path = "../../rp1-hal" }
-rp1-link = { path = "../../rp1-link" }
+rp1-link = { path = "../../rp1-link", features = ["test-hooks"] }
 rp1-rt = { path = "../../rp1-rt" }
 rp1-proto = { path = "../../rp1-proto" }
 embedded-hal = { version = "1", optional = true }
 
 [build-dependencies]
-rp1-build = { path = "../../rp1-build" }
+rp1-build = { path = "../../rp1-build", features = ["test-hooks"] }
 
 [package.metadata.rp1]
 link_wake = "legacy"

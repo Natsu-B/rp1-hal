@@ -14,8 +14,12 @@ critical-section-primask = ["critical-section-single-core"]
 panic-location = []
 # Initialize the v3 mailbox and publish a local event after terminal commit.
 link-wake = []
-# Lab IRQ proof only: time the outermost Slot mask with a firmware-provided hook.
-slot-mask-timing = []
+# Lab entry points: `status::__record_stop_before_park` (with link-wake). Products and examples
+# never enable it (CI checks the manifests).
+test-hooks = []
+# Lab IRQ proof: the outermost Slot mask also calls a firmware-provided timing hook. Separate
+# because the calls grow every Slot user (a ping-test image no longer fits ISRAM with them).
+test-hooks-slot-timing = ["test-hooks"]
 
 [dependencies]
 rp1-pac = { path = "../rp1-pac", features = ["rt"] }

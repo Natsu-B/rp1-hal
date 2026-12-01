@@ -49,7 +49,7 @@ impl Default for InputDeclaration {
 pub enum LinkWakeProfile {
     Irq,
     Legacy,
-    #[cfg(feature = "internal-delivery-fixture")]
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     DeliveryFixture,
 }
@@ -150,7 +150,7 @@ impl Declaration {
     pub(crate) fn has_link_wake(&self) -> bool {
         match self.link_wake {
             LinkWakeProfile::Irq => !self.shm.is_empty() || self.startup_doorbell.is_some(),
-            #[cfg(feature = "internal-delivery-fixture")]
+            #[cfg(feature = "test-hooks")]
             LinkWakeProfile::DeliveryFixture => true,
             _ => false,
         }

@@ -73,6 +73,7 @@ pub fn flush_window() {
 ///
 /// # Safety
 /// The probe must have mapped the window in this cold boot.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 #[inline]
 pub unsafe fn __flush_probe_window() {

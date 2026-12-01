@@ -20,3 +20,6 @@ unstable-latest = []
 # The lease of the safety outputs (`safety::lease`). Unstable: the words are not placed or
 # frozen and nothing wires them yet.
 unstable-safety = []
+# Lab entry points that skip a protocol step to show what the step is for. Products and
+# examples never enable it (CI checks the manifests).
+test-hooks = []

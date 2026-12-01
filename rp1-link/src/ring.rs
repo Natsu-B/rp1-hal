@@ -228,6 +228,7 @@ impl<T: Message, W: Wake> RingRx<T, W> {
 impl<T: Message, const PIN: u8, const CORE: u8> RingRx<T, Doorbell<PIN, CORE>> {
     /// Lab control only: [`Self::drain`] whose arm skips the readback that the protocol needs
     /// (`rp1_proto::shm::RingRx::__drain_without_readback`).
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn __drain_without_readback(
         &mut self,

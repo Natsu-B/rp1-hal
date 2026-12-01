@@ -15,6 +15,13 @@ STATIC
   SysTick()`; the link fails without that handler. rp1-rt sets SysTick to priority 2 (SHPR3) on
   both cores, and each core's SysTick vector names its own handler. The conflicting assignments
   are build errors ([declaration](declaration-and-note.md#132-アラームと-systick-の割当)).
+- **Breaking. STATIC.** The lab entry points that skip a protocol step exist only with the new
+  `test-hooks` feature of their crate: `__reader_asleep_without_readback` and
+  `__drain_without_readback` (rp1-proto, rp1-link), `__send_without_readback` and
+  `__push_without_wake` (rp1-linux), `__record_stop_before_park` (rp1-rt, with `link-wake`), the
+  probe mapping `rp1::link::__map_for_probe` and its helpers (rp1-build, rp1-link, rp1-hal) and
+  `__configure_delivery_fixture` (rp1-build). rp1-build's `internal-delivery-fixture` is now
+  `test-hooks`, and rp1-rt's `slot-mask-timing` is `test-hooks-slot-timing`. Only lab manifests enable it.
 - **Breaking. STATIC.** The platform starts in two calls, each returning
   `Result<_, platform::InitError>`. `rp1::platform::prepare(&mut core, p.platform)` runs the
   clocks, the Linux blocks, the log, the warm-start check and the endpoint quiesce and returns

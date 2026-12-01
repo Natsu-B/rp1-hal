@@ -66,6 +66,7 @@ impl<T: Message> RingTx<T> {
     }
     /// Lab control only: [`Self::reader_asleep`] without the readback of `head`, which the
     /// protocol needs. Shows what the readback is for.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn __reader_asleep_without_readback(&self) -> bool {
         barrier();
@@ -147,6 +148,7 @@ impl<T: Message> RingRx<T> {
     }
     /// Lab control only: [`Self::drain`] whose arm skips the readback of `waiting`, which the
     /// protocol needs. Shows what the readback is for.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     #[cfg_attr(feature = "isram", rp1_macros::isram)]
     pub fn __drain_without_readback(

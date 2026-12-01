@@ -1105,6 +1105,7 @@ impl<T: Message> RingTx<T> {
     }
     /// Lab control only: [`RingTx::send`] whose check of the reader skips the readback of
     /// `head` that the protocol needs (`rp1_proto::shm::RingTx::__reader_asleep_without_readback`).
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn __send_without_readback(&mut self, value: &T) -> Result<()> {
         self.session.check()?;
@@ -1118,6 +1119,7 @@ impl<T: Message> RingTx<T> {
     }
     /// Lab control only: publish without waking the reader, as a writer that ends between its
     /// publish and its doorbell. Only the next writer's opening notify can wake the reader.
+    #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn __push_without_wake(&mut self, value: &T) -> Result<()> {
         self.session.check()?;

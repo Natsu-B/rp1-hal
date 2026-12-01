@@ -4,7 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Lab entry points that skip a protocol step to show what the step is for. Products and
+# examples never enable it (CI checks the manifests).
+test-hooks = ["rp1-proto/test-hooks"]
+
 [dependencies]
 rp1-proto = { path = "../rp1-proto" }
 libc = "0.2"
 sha2 = "0.10"
+
+[dev-dependencies]
+# The unit tests exercise the lab entry points too.
+rp1-proto = { path = "../rp1-proto", features = ["test-hooks"] }

@@ -14,7 +14,7 @@ bench = false
 # build.rs picks the declaration in profiles/ from the features.
 [features]
 # Delayed replies and the proc1 panic request.
-ping-test = []
+ping-test = ["rp1-rt/test-hooks"]
 # Polling comparison without a doorbell.
 ping-poll = ["ping-test"]
 # V7 idle/wake probe, with an explicit polling comparison.

@@ -160,6 +160,7 @@ impl Pcie {
     /// # Safety
     /// Only generated/link lab code may call this, on proc0 in response to the probe request.
     /// The PA and size must be the validated reservation from the firmware declaration.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub unsafe fn __map_shm_for_probe(&mut self, phys: u64, size: u32) -> Result<(), EnableError> {
         map_window(&mut Mmio, &mut self.shm_pinned, Window { phys, size })

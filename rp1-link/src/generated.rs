@@ -115,6 +115,7 @@ fn enable_with(
 /// # Safety
 /// The area must come from this firmware's validated declaration. Only the proc0 request
 /// handler may map and probe the reservation.
+#[cfg(feature = "test-hooks")]
 pub unsafe fn map_probe(pcie: &mut Pcie, area: ShmArea) -> Result<u32, EnableError> {
     probe_with(read_link(link::SHM_REQUEST), || {
         unsafe { pcie.__map_shm_for_probe(area.phys, area.size) }?;
@@ -122,6 +123,7 @@ pub unsafe fn map_probe(pcie: &mut Pcie, area: ShmArea) -> Result<u32, EnableErr
     })
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 fn probe_with(
     request: u32,
     map: impl FnOnce() -> Result<u32, EnableError>,

@@ -119,7 +119,7 @@ pub fn stop(code: u32) -> ! {
     }
 }
 /// Publish a deliberate stop before the vector owner delivers the terminal wake and parks.
-#[cfg(feature = "link-wake")]
+#[cfg(all(feature = "link-wake", feature = "test-hooks"))]
 #[doc(hidden)]
 pub fn __record_stop_before_park(code: u32) {
     finish(

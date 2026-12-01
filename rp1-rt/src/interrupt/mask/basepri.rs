@@ -32,7 +32,11 @@ impl SlotMask {
         set_basepri_max(crate::interrupt::priority::encode(CEILING));
         #[cfg(all(target_arch = "arm", target_os = "none"))]
         crate::cpu::sync();
-        #[cfg(all(target_arch = "arm", target_os = "none", feature = "slot-mask-timing"))]
+        #[cfg(all(
+            target_arch = "arm",
+            target_os = "none",
+            feature = "test-hooks-slot-timing"
+        ))]
         if saved == 0 {
             time_slot_mask(true);
         }
@@ -43,7 +47,11 @@ impl SlotMask {
 impl Drop for SlotMask {
     #[inline(always)]
     fn drop(&mut self) {
-        #[cfg(all(target_arch = "arm", target_os = "none", feature = "slot-mask-timing"))]
+        #[cfg(all(
+            target_arch = "arm",
+            target_os = "none",
+            feature = "test-hooks-slot-timing"
+        ))]
         if self.0 == 0 {
             time_slot_mask(false);
         }
@@ -51,7 +59,11 @@ impl Drop for SlotMask {
     }
 }
 
-#[cfg(all(target_arch = "arm", target_os = "none", feature = "slot-mask-timing"))]
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    feature = "test-hooks-slot-timing"
+))]
 fn time_slot_mask(entering: bool) {
     unsafe extern "C" {
         fn __rp1_slot_mask_timing(entering: bool);
@@ -60,7 +72,11 @@ fn time_slot_mask(entering: bool) {
 }
 
 // Default for other images when a workspace build enables the lab feature.
-#[cfg(all(target_arch = "arm", target_os = "none", feature = "slot-mask-timing"))]
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "none",
+    feature = "test-hooks-slot-timing"
+))]
 #[unsafe(no_mangle)]
 extern "C" fn __rp1_no_slot_mask_timing(_: bool) {}
 
