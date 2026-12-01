@@ -267,6 +267,7 @@ mod tests {
                 calls_out: (0..n)
                     .map(|i| ("handler".to_string(), format!("f{i}")))
                     .collect(),
+                reached: Default::default(),
             }),
             ..report([1, 1, 1, 1])
         };

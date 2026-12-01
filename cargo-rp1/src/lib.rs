@@ -32,18 +32,22 @@ pub struct Report {
     pub resident: Option<Resident>,
 }
 
-/// The resident functions (`#[rp1_rt::resident]`) of an image and their direct calls to
-/// functions that are not resident.
+/// The resident functions (`#[rp1_rt::resident]`) of an image, their direct calls to functions
+/// that are not resident, and every function that is not resident that they reach.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Resident {
     pub functions: BTreeSet<String>,
     /// (resident caller, callee that is not resident), each pair once.
     pub calls_out: BTreeSet<(String, String)>,
+    /// Functions that are not resident and that resident code reaches by direct branches,
+    /// through any number of calls: what a reload would have to keep besides the resident part.
+    pub reached: BTreeSet<String>,
 }
 
-/// Functions inside `__rp1_resident_text..__rp1_resident_text_end` (rp1-rt `link.x`) and their
-/// direct calls, from the direct-branch call graph of the automatic ISRAM plan
-/// ([`isram::call_graph`]). `None` for an image linked without the range.
+/// Functions inside `__rp1_resident_text..__rp1_resident_text_end` and
+/// `__rp1_resident_isram..__rp1_resident_isram_end` (rp1-rt `link.x`), and their calls, from the
+/// direct-branch call graph of the automatic ISRAM plan ([`isram::call_graph`]). `None` for an
+/// image linked without the text range.
 pub fn resident(file: &object::File<'_>, disassembly: &str) -> Result<Option<Resident>> {
     let symbol = |name: &str| {
         file.symbols()
@@ -56,6 +60,14 @@ pub fn resident(file: &object::File<'_>, disassembly: &str) -> Result<Option<Res
     ) else {
         return Ok(None);
     };
+    let text = start..end;
+    let isram = match (
+        symbol("__rp1_resident_isram"),
+        symbol("__rp1_resident_isram_end"),
+    ) {
+        (Some(start), Some(end)) => start..end,
+        _ => 0..0,
+    };
     let mut functions = BTreeMap::new();
     for s in file.symbols() {
         if s.kind() == SymbolKind::Text && s.size() != 0 {
@@ -65,23 +77,38 @@ pub fn resident(file: &object::File<'_>, disassembly: &str) -> Result<Option<Res
     Ok(Some(resident_from(
         &functions,
         &isram::call_graph(disassembly),
-        start..end,
+        &[text, isram],
     )))
 }
 
-/// [`resident`] from the parts (host-testable): function addresses, call graph, range.
+/// [`resident`] from the parts (host-testable): function addresses, call graph, ranges.
 pub fn resident_from(
     functions: &BTreeMap<String, u64>,
     graph: &BTreeMap<String, BTreeSet<String>>,
-    range: Range<u64>,
+    ranges: &[Range<u64>],
 ) -> Resident {
-    let inside = |name: &str| functions.get(name).is_some_and(|a| range.contains(a));
+    let inside = |name: &str| {
+        functions
+            .get(name)
+            .is_some_and(|a| ranges.iter().any(|r| r.contains(a)))
+    };
     let mut r = Resident::default();
     for name in functions.keys().filter(|n| inside(n)) {
         r.functions.insert(name.clone());
         for callee in graph.get(name).into_iter().flatten() {
             if functions.contains_key(callee) && !inside(callee) {
                 r.calls_out.insert((name.clone(), callee.clone()));
+            }
+        }
+    }
+    let mut todo: Vec<&String> = r.calls_out.iter().map(|(_, callee)| callee).collect();
+    while let Some(name) = todo.pop() {
+        if !r.reached.insert(name.clone()) {
+            continue;
+        }
+        for callee in graph.get(name).into_iter().flatten() {
+            if functions.contains_key(callee) && !inside(callee) && !r.reached.contains(callee) {
+                todo.push(callee);
             }
         }
     }
@@ -472,7 +499,7 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<()> {
         .ok_or("missing __rp1_default_irq")?
         .address()
         & !1;
-    check_platform_vectors(file, data, default)?;
+    let proc1_scmi = check_platform_vectors(file, data, default)?;
     let fixture = file
         .section_by_name(board::DMA_IRQ_FIXTURE_SECTION)
         .map(|section| -> Result<_> {
@@ -500,7 +527,10 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<()> {
                     format!("DMA IRQ fixture is missing the proc{core} IRQ40 handler").into(),
                 );
             }
-            if address == default || (matches!(irq, 53 | 57) && core == 0) {
+            if address == default
+                || (matches!(irq, 53 | 57) && core == 0)
+                || (core == 1 && irq == 1 && proc1_scmi == Some(address))
+            {
                 continue;
             }
             let route = board::irq_routes_for(core).find(|line| usize::from(line.irq) == irq);
@@ -534,7 +564,17 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<()> {
 const PLATFORM_VECTORS: [(usize, &str); 2] =
     [(53, "__rp1_p0_PCIE_OUT"), (57, "__rp1_p0_PROC_MISC")];
 
-fn check_platform_vectors(file: &object::File<'_>, vectors: &[u8], default: u64) -> Result<()> {
+/// proc1's IO_BANK1 vector may hold the platform's SCMI server (`__rp1_p1_IO_BANK1`, rp1-hal's
+/// lab feature `unstable-scmi-proc1`), and then only next to both proc0 platform handlers, of
+/// which IRQ57 is the relay to it. Returns that handler's address. The declaration and its
+/// refusals come later; until then this is the only proc1 platform vector.
+const PROC1_SCMI_VECTOR: (usize, &str) = (1, "__rp1_p1_IO_BANK1");
+
+fn check_platform_vectors(
+    file: &object::File<'_>,
+    vectors: &[u8],
+    default: u64,
+) -> Result<Option<u64>> {
     let mut installed = [false; 2];
     for (slot, (irq, name)) in installed.iter_mut().zip(PLATFORM_VECTORS) {
         let vector = u64::from(word(vectors, (16 + irq) * 4)? & !1);
@@ -552,7 +592,24 @@ fn check_platform_vectors(file: &object::File<'_>, vectors: &[u8], default: u64)
         )
         .into());
     }
-    Ok(())
+    let (irq, name) = PROC1_SCMI_VECTOR;
+    let vector = u64::from(word(vectors, 512 + (16 + irq) * 4)? & !1);
+    let server = file
+        .symbols()
+        .find(|s| s.name() == Ok(name) && s.kind() == SymbolKind::Text && s.size() != 0)
+        .map(|s| s.address() & !1);
+    match server {
+        Some(address) if address == vector => {
+            if !installed[1] {
+                return Err(format!(
+                    "proc1 serves SCMI ({name}) but proc0's IRQ57 is not the platform's relay"
+                )
+                .into());
+            }
+            Ok(Some(address))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// A section whose contents cannot change at run time: allocated, not writable and not NOBITS.
@@ -1179,7 +1236,7 @@ mod tests {
             ("serve", "memcpy_unsized"),
             ("user", "handler"),
         ]);
-        let r = resident_from(&functions, &graph, 0x100..0x200);
+        let r = resident_from(&functions, &graph, &[0x100..0x200, 0..0]);
         assert_eq!(
             r.functions,
             ["handler", "serve"].map(String::from).into_iter().collect()
@@ -1190,6 +1247,51 @@ mod tests {
             .map(|(a, b)| (a.as_str(), b.as_str()))
             .collect();
         assert_eq!(calls, [("handler", "helper"), ("serve", "helper")]);
+        assert_eq!(
+            r.reached,
+            ["helper"].map(String::from).into_iter().collect()
+        );
+    }
+
+    /// The reach counts every function that is not resident behind a direct call, once, through
+    /// any depth; resident functions in either range end it.
+    #[test]
+    fn resident_reach_is_transitive_over_both_ranges() {
+        let functions: BTreeMap<String, u64> = [
+            ("handler", 0x100),
+            ("relay", 0x1000_0000),
+            ("a", 0x400),
+            ("b", 0x500),
+            ("c", 0x600),
+            ("unreached", 0x700),
+        ]
+        .into_iter()
+        .map(|(n, a)| (n.to_string(), a))
+        .collect();
+        let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (a, b) in [
+            ("handler", "a"),
+            ("a", "b"),
+            ("b", "a"),
+            ("b", "relay"),
+            ("relay", "c"),
+            ("unreached", "a"),
+        ] {
+            graph
+                .entry(a.to_string())
+                .or_default()
+                .insert(b.to_string());
+        }
+        let ranges = [0x100..0x200, 0x1000_0000..0x1000_0100];
+        let r = resident_from(&functions, &graph, &ranges);
+        assert_eq!(r.functions.len(), 2);
+        assert_eq!(r.calls_out.len(), 2);
+        assert_eq!(
+            r.reached,
+            ["a", "b", "c"].map(String::from).into_iter().collect()
+        );
+        let text_only = resident_from(&functions, &graph, &ranges[..1]);
+        assert!(text_only.reached.contains("relay"));
     }
 
     #[test]

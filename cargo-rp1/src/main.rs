@@ -47,9 +47,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     if let Some(resident) = &report.resident {
         println!(
-            "STATIC: resident part {} functions, {} direct calls to code that is not resident",
+            "STATIC: resident part {} functions, {} direct calls to code that is not resident, {} functions reached that are not resident",
             resident.functions.len(),
-            resident.calls_out.len()
+            resident.calls_out.len(),
+            resident.reached.len()
         );
         if !resident.calls_out.is_empty() {
             println!(
