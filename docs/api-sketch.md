@@ -264,11 +264,25 @@ PCIe の書き込みは posted で速く、読み出しは往復が要って遅�
     `mprotect` でも書けるようにならない（root でも EACCES）。書き込みで開く古いクライアントは新しいルールでは `rp1:header` を開けない。
   - 守らないもの: root は 0440 のノードも書き込みで開ける（`/dev/mem` なども同じ）。グループの利用者は `rp1:link`・`rp1:doorbell`・
     宣言した領域に今までどおり書ける。ルールは後から足したファイルで上書きでき、既にあるノードには再 trigger するまで効かない。
-  - 実機の udev・UIO では未試験。
+  - HW（2026-12-01、カーネル 6.12.75+rpt-rpi-2712、systemd-udevd 257 の NFS ルート、起動 1 回、計数対象外。dual-core 例と、
+    この 2 行をグループ `rp1` で生成したルール）:
+    - 起動後のモード: `rp1:header` は 0440 root:rp1、ほかの `rp1:*` 7 ノード（`link`・`doorbell`・`ping-dn`・`ping-up`・
+      `channel-dn`・`channel-up`・`irq`）は 0660 root:rp1。
+    - グループ内の root 以外の利用者: `rp1:header` は読み取り専用で開けて mmap でき、書き込みで開くと EACCES（`O_WRONLY`・`O_RDWR` とも）。
+      読み取り専用の mmap を `mprotect` で書けるようにすると EACCES（root でも同じ）。ほかの 7 ノードは読み書きで開けた。
+    - グループ外の利用者: 8 ノードとも読み取り・書き込みのどちらも EACCES。クライアントは EACCES で終了コード 1。
+    - 新しいクライアント（`linux-ping` の RPC 1000 回 失敗 0、`--channel`、`linux-status` で Ready / Health Ok）は
+      グループ内の root 以外の利用者で動いた。
+    - 読み取り専用化の前にビルドしたクライアントは、新しいルールではグループ内の root 以外の利用者で EACCES（終了コード 1）。
+      root では動き、古いルール（全ノード 0660）ではグループ内の利用者でも動いた。互換性を壊す変更なので再ビルドが要る。
+      新しいクライアントは古いルールでも動いた。
+    - ルールの差し替え: `udevadm control --reload` だけでは既にあるノードのモードは変わらず、続けて
+      `udevadm trigger --action=add --subsystem-match=uio` を実行すると変わった（古いルールへ・新しいルールへの両方向）。
+    - 未確認: `rp1:timer` の 0440（この起動一式には `rp1:timer` ノードが無い）。
 
   HW（2026-11-05、cold boot 1 回、全ノード 0660 だった版）: そのルールと同じ所有（root:1000、0660）にした `rp1:*` UIO を uid/gid 1000（補助グループ無し）が開き、mmap・IRQ の
-  read/write(1) まで使えた（旧エコーの IRQ 往復 2000 回 成功、この時点の起動一式のみ）。gid 1001 は EACCES。udev 自体の照合は STATIC
-  （`udevadm verify` 通過）で、initramfs に udev が無いため実機の udev では未試験。
+  read/write(1) まで使えた（旧エコーの IRQ 往復 2000 回 成功、この時点の起動一式のみ）。gid 1001 は EACCES。この時点では udev を通さず
+  所有とモードを手で合わせた（initramfs に udev が無かった）。実機の udev での確認は上の 2026-12-01。
 - **mmap の属性**:
   - `uncached`（既定）: UIO の物理メモリ mmap は arm64 では Device 属性になる（DOC: `uio_mmap_physical` が `pgprot_noncached`）。
     Device 属性ではアラインされていないアクセスと `DC ZVA` がフォルトするため、libc の `memcpy` / `memset` を直接使うと SIGBUS になりうる。

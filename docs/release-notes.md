@@ -28,6 +28,14 @@ STATIC
 - **STATIC.** The generated udev rules make `rp1:header` 0440, and `rp1-linux` opens it
   read-only. Clients built before this change open it for writing: under the new rules they
   need root or a rebuild. The shared memory name `timer` is reserved for a built-in node.
+  **HW · 2026-12-01** (kernel 6.12.75+rpt-rpi-2712, udev 257, one boot, uncounted):
+  `rp1:header` was 0440 root:rp1 and the other seven `rp1:*` nodes 0660. A non-root group
+  member opened `rp1:header` read-only and got EACCES for writing; a user outside the group
+  got EACCES on every node. New clients worked as a non-root group member. A client built
+  before this change failed with EACCES as a non-root group member and worked as root or
+  under the old rules. `udevadm control --reload` alone did not change existing node modes;
+  `udevadm trigger --action=add --subsystem-match=uio` did. NOT CHECKED: `rp1:timer` at
+  0440 (no such node in the tested image).
 
 - Owned bank-0 GPIO pins expose `pad_config` and `set_pad_config` for pull, drive strength,
   slew rate and Schmitt trigger settings. Use `into_input_with_pad` or `into_output_with_pad`
