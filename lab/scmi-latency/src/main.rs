@@ -242,8 +242,8 @@ fn batch(sequence: u32, mode: u32, peer: u32) {
 /// the product's request count and the wrapper's must agree.
 fn publish_counters() {
     rp1_rt::interrupt::__primask_free(|| {
-        let requests = match platform::scmi_state() {
-            platform::ScmiState::Serving { requests } => u32::from(requests),
+        let requests = match rp1_hal::scmi::scmi_state() {
+            rp1_hal::scmi::ScmiState::Serving { requests } => u32::from(requests),
             _ => u32::MAX,
         };
         for (index, value) in [

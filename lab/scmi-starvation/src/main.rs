@@ -14,7 +14,7 @@ use core::{
 use rp1_hal::{
     fugit::TimerInstantU32,
     log,
-    platform::{ScmiState, scmi_state},
+    scmi::{ScmiState, scmi_state},
     timer::{Alarm, Timer},
 };
 use rp1_rt::{Proc0, Proc1, entry, interrupt, interrupt::Priority};

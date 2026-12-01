@@ -523,8 +523,8 @@ impl Stop {
 }
 
 fn requests() -> u32 {
-    match platform::scmi_state() {
-        platform::ScmiState::Serving { requests } => requests.into(),
+    match rp1_hal::scmi::scmi_state() {
+        rp1_hal::scmi::ScmiState::Serving { requests } => requests.into(),
         _ => u32::MAX,
     }
 }

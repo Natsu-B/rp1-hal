@@ -16,6 +16,10 @@ unstable-deadman = []
 # Lab entry points that skip a protocol step to show what the step is for. Products and
 # examples never enable it (CI checks the manifests).
 test-hooks = []
+# The serving-core switch until the `services.scmi` declaration exists: proc1 serves SCMI on
+# IO_BANK1's line and proc0's IRQ57 relays each request to it. Lab images only; it changes the
+# platform vectors and the signature of `Prepared::start`.
+unstable-scmi-proc1 = ["rp1-rt/unstable-scmi-proc1"]
 
 [dependencies]
 pio-core = { version = "0.3", default-features = false }

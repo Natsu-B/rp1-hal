@@ -193,7 +193,7 @@ impl FakeRp1 {
             let interrupted = core::mem::replace(&mut self.context, Context::Irq);
             let mut server = self.server.take().unwrap();
             let mut counters = core::mem::take(&mut self.counters);
-            handle(&mut server, &mut counters, self, &mut ProcEvents);
+            handle::<Proc0Line>(&mut server, &mut counters, self, &mut ProcEvents);
             self.counters = counters;
             self.server = Some(server);
             self.context = interrupted;
@@ -259,8 +259,8 @@ impl Registers for FakeRp1 {
 }
 
 impl Io for FakeRp1 {
-    fn set_priority(&mut self, value: u8) {
-        self.write(IPR, u32::from(value));
+    fn set_priority(&mut self, ipr: usize, value: u8) {
+        self.write(ipr, u32::from(value));
     }
     fn publish(&mut self, word: u32) {
         self.write(STATUS_WORD, word);
@@ -268,6 +268,12 @@ impl Io for FakeRp1 {
     fn barrier(&mut self) {
         self.boundary();
         self.bus.borrow_mut().record(self.context, Op::Barrier);
+    }
+    fn relay_state(&mut self) -> u32 {
+        unreachable!("proc0's server does not read the relay's state")
+    }
+    fn quarantine_relay(&mut self) {
+        unreachable!("proc0's server is no relay")
     }
 }
 
@@ -526,7 +532,7 @@ fn deferral_preserves_pending_and_restores_only_an_enabled_line() {
         f.pending = !enabled;
         f.bus.borrow_mut().trace.clear();
 
-        assert_eq!(defer_with(&mut f, || 42), 42);
+        assert_eq!(defer_with::<Proc0Line, _, _>(&mut f, || 42), 42);
 
         assert_eq!(f.enabled, enabled);
         assert_eq!(f.pending, !enabled);

@@ -20,9 +20,24 @@
 //! clock like a fixed one at whatever the generator runs (rate changes `DENIED`, enable/disable
 //! only votes), so `clk_disable_unused` cannot stop it.
 //!
-//! [`crate::platform::Prepared::start`] starts the server on proc0's IRQ57 ([`Scmi`]).
+//! [`crate::platform::Prepared::start`] starts the server on proc0's IRQ57 ([`Scmi`]). With the
+//! lab feature `unstable-scmi-proc1` (the serving-core switch until the declaration exists),
+//! proc1 serves on IO_BANK1's line and proc0's IRQ57 relays each request to it ([`ScmiRelay`]).
+mod event;
+mod handle;
 pub(crate) mod irq;
+#[cfg(any(test, feature = "unstable-scmi-proc1"))]
+pub(crate) mod proc1;
+#[cfg(any(test, feature = "unstable-scmi-proc1"))]
+pub(crate) mod relay;
 use crate::read;
+pub(crate) use event::{Event, ProcEvents};
+pub use handle::Scmi;
+#[cfg(feature = "unstable-scmi-proc1")]
+pub use handle::ScmiRelay;
+pub use irq::{ScmiState, ScmiStats, scmi_state};
+#[cfg(any(test, feature = "unstable-scmi-proc1"))]
+pub use relay::RelayState;
 
 pub const BASE_PROTOCOL: u8 = 0x10;
 pub const CLOCK_PROTOCOL: u8 = 0x14;
@@ -819,68 +834,6 @@ fn fixed_state(id: u32, mut read: impl FnMut(usize) -> u32) -> Result<PhysicalSt
         return Err(Status::HardwareError);
     }
     Ok(PhysicalState { rate_hz, enabled })
-}
-
-/// Where the server learns of a request: an event bit it reads and acknowledges. The server
-/// reads the channel only after [`Event::take`] returned true.
-pub(crate) trait Event {
-    /// Pending request event; acknowledges it.
-    fn take(&mut self, r: &mut impl Registers) -> bool;
-    /// Pending request event, left pending.
-    fn pending(&mut self, r: &mut impl Registers) -> bool;
-}
-
-/// rp1-mailbox channel 0 in SYSCFG `PROC_EVENTS`, the bit Linux sets for each request.
-pub(crate) struct ProcEvents;
-
-impl Event for ProcEvents {
-    fn take(&mut self, r: &mut impl Registers) -> bool {
-        if !self.pending(r) {
-            return false;
-        }
-        r.write(PROC_EVENTS_CLR, CHANNEL);
-        true
-    }
-    fn pending(&mut self, r: &mut impl Registers) -> bool {
-        r.read(PROC_EVENTS) & CHANNEL != 0
-    }
-}
-
-/// The running SCMI server, held by the core that serves it: proc0's IRQ57, from
-/// [`crate::platform::System::scmi`]. Not `Send`, so it stays in that core's thread mode.
-pub struct Scmi<C> {
-    _core: core::marker::PhantomData<(C, *mut ())>,
-}
-
-impl Scmi<rp1_rt::Proc0> {
-    /// Called by [`crate::platform::Prepared::start`] once IRQ57 serves.
-    pub(crate) const fn serving() -> Self {
-        Self {
-            _core: core::marker::PhantomData,
-        }
-    }
-
-    /// Snapshot IRQ57's counters with SCMI masked.
-    pub fn stats(&self) -> irq::ScmiStats {
-        irq::stats()
-    }
-
-    /// Run bounded proc0 thread work with SCMI delivery deferred.
-    ///
-    /// Include the device wait and its latency-sensitive continuation in the closure.
-    /// Limit each scope to 2.1 ms elapsed and allow at least 100 µs with IRQ57
-    /// eligible between scopes. In any 10 ms, spend at most 2.5 ms combined with
-    /// IRQ57 blocked by deferral, masks or higher-priority work. This budgets up
-    /// to 5 ms for a reply against the Linux mailbox timeout of 30 ms. The caller
-    /// budgets its workload.
-    /// Keep waits that depend on Linux outside the scope.
-    ///
-    /// Requires unmasked thread mode. A terminal panic or fault inside the closure
-    /// leaves SCMI disabled until reload.
-    pub fn deferred<T>(&self, f: impl FnOnce() -> T) -> Result<T, rp1_rt::interrupt::ContextError> {
-        rp1_rt::interrupt::ThreadGuard::new()?;
-        Ok(irq::defer(f))
-    }
 }
 
 #[cfg(test)]

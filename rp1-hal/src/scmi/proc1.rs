@@ -1,0 +1,192 @@
+//! The SCMI server on proc1 (lab feature `unstable-scmi-proc1`) and the start handshake with
+//! proc0. proc1 serves on IO_BANK1's line, which proc0's relay forces ([`super::relay`]).
+//!
+//! Start order (design §6.2): proc0's `prepare` quiesces the endpoint, publishes the held clocks
+//! and then [`Handshake::quiesced`] = the boot epoch. proc1 waits in WFE for it. On a cold start
+//! (`ready` is not this epoch) proc1 checks the line (§3.4), clears the channel, installs the
+//! server, enables its line and publishes `ready` = epoch; or it publishes `refused` = epoch with
+//! the reason and leaves the line disabled. proc0's `start` waits for either with its wait timer
+//! (10 ms from the entry into `start`) before it lets the link up. A start in an epoch that
+//! already published `ready` leaves the channel as it is.
+use super::{
+    irq::{self, Io, Line},
+    relay::{FORCE_BIT, FORCE_CLR, PROC1_INTE, PROC1_INTF, PROC1_INTS, QUARANTINED, Word},
+};
+use crate::platform::ScmiNotReady;
+
+/// proc1's IO_BANK1 line, forced by proc0's relay.
+pub(crate) struct Proc1Line;
+
+impl Line for Proc1Line {
+    const IRQ: usize = rp1_rt::pac::Interrupt::IO_BANK1 as usize;
+    fn relay_quarantined(io: &mut impl Io) -> bool {
+        io.relay_state() == QUARANTINED
+    }
+}
+
+/// The start words of proc0 and proc1. `.shared`, zero at image load, RP1-internal (not ABI).
+/// Each word has one writer, named on it.
+pub(crate) struct Handshake {
+    /// proc0: the clocks RP1 holds ([`super::Server::holding`]), before `quiesced`.
+    held: Word,
+    /// proc0: the boot epoch once the endpoint is quiesced (end of `prepare`).
+    quiesced: Word,
+    /// proc1: the epoch once the server is installed and its line enabled.
+    ready: Word,
+    /// proc1: `PROC1_INTE`, `PROC1_INTF`, `PROC1_INTS` of a refused start, before `refused`.
+    busy: [Word; 3],
+    /// proc1: the epoch when it refused to start.
+    refused: Word,
+}
+
+// Words of plain loads and stores.
+unsafe impl rp1_proto::SharedSafe for Handshake {}
+
+#[cfg_attr(not(feature = "unstable-scmi-proc1"), allow(dead_code))]
+#[rp1_rt::resident(shared)]
+pub(crate) static HANDSHAKE: Handshake = Handshake {
+    held: Word::new(),
+    quiesced: Word::new(),
+    ready: Word::new(),
+    busy: [Word::new(), Word::new(), Word::new()],
+    refused: Word::new(),
+};
+
+/// What proc1's start uses besides the registers: the start words, the epoch, events and the
+/// server state. Separate so the host tests can run the start against a fake.
+pub(crate) trait Proc1Io: Io {
+    fn epoch(&mut self) -> u32;
+    fn quiesced(&mut self) -> u32;
+    fn held(&mut self) -> u32;
+    fn ready(&mut self) -> u32;
+    fn set_ready(&mut self, epoch: u32);
+    /// Writes the line's words and then `refused` = `epoch`.
+    fn refuse(&mut self, epoch: u32, busy: [u32; 3]);
+    fn send_event(&mut self);
+    fn wait_for_event(&mut self);
+    /// Writes the server state: with `clear_channel` the channel is cleared first.
+    fn install(&mut self, held: u32, clear_channel: bool);
+}
+
+/// How proc1's server started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    Cold,
+    /// The epoch's server had already started: the channel was left as it was.
+    Again,
+}
+
+/// proc1's start. Returns once the server serves, or with the refusal it published.
+pub(crate) fn start(io: &mut impl Proc1Io) -> Result<Start, ScmiNotReady> {
+    let epoch = io.epoch();
+    while io.quiesced() != epoch {
+        io.wait_for_event();
+    }
+    let held = io.held();
+    if io.ready() == epoch {
+        io.install(held, false);
+        irq::publish_and_arm::<Proc1Line>(io);
+        return Ok(Start::Again);
+    }
+    let inte = io.read(PROC1_INTE);
+    let intf = io.read(PROC1_INTF);
+    let mut ints = io.read(PROC1_INTS);
+    // Any `PROC1_INTE` bit could route a Linux GPIO event to the line; the HAL never clears it.
+    let mut refused = inte != 0 || intf & !FORCE_BIT != 0;
+    if !refused && intf & FORCE_BIT != 0 {
+        // A force left by an earlier image: without the clear, the first entry is a phantom.
+        io.write(FORCE_CLR, FORCE_BIT);
+        let _ = io.read(PROC1_INTF);
+        ints = io.read(PROC1_INTS);
+    }
+    refused |= ints & FORCE_BIT != 0;
+    if refused {
+        io.refuse(epoch, [inte, intf, ints]);
+        io.send_event();
+        return Err(ScmiNotReady::RelayLineBusy { inte, intf, ints });
+    }
+    io.install(held, true);
+    irq::publish_and_arm::<Proc1Line>(io);
+    io.set_ready(epoch);
+    io.send_event();
+    Ok(Start::Cold)
+}
+
+/// proc0, at the end of `prepare`: the held clocks, then `quiesced` = `epoch`, then an event.
+pub(crate) fn publish_quiesced(h: &Handshake, epoch: u32, held: u32) {
+    h.held.store(held);
+    h.quiesced.store(epoch);
+    rp1_rt::send_event();
+}
+
+/// proc0's probe in `start`: `Some` once proc1 published `ready` or `refused` for `epoch`.
+pub(crate) fn readiness(h: &Handshake, epoch: u32) -> Option<Result<(), ScmiNotReady>> {
+    if h.ready.load() == epoch {
+        return Some(Ok(()));
+    }
+    if h.refused.load() != epoch {
+        return None;
+    }
+    let [inte, intf, ints] = h.busy.each_ref().map(Word::load);
+    Some(Err(ScmiNotReady::RelayLineBusy { inte, intf, ints }))
+}
+
+#[cfg_attr(not(feature = "unstable-scmi-proc1"), allow(dead_code))]
+/// The boot epoch proc0's startup wrote in the link page ([`rp1_proto::status::EPOCH`]).
+pub(crate) fn epoch() -> u32 {
+    #[cfg(all(target_arch = "arm", target_os = "none"))]
+    return unsafe {
+        core::sync::atomic::AtomicU32::from_ptr(
+            (rp1_proto::LINK_START as usize + rp1_proto::status::EPOCH) as *mut u32,
+        )
+    }
+    .load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+    0
+}
+
+// proc1's start on RP1.
+#[cfg(feature = "unstable-scmi-proc1")]
+impl Proc1Io for irq::Mmio {
+    fn epoch(&mut self) -> u32 {
+        epoch()
+    }
+    fn quiesced(&mut self) -> u32 {
+        HANDSHAKE.quiesced.load()
+    }
+    fn held(&mut self) -> u32 {
+        HANDSHAKE.held.load()
+    }
+    fn ready(&mut self) -> u32 {
+        HANDSHAKE.ready.load()
+    }
+    fn set_ready(&mut self, epoch: u32) {
+        HANDSHAKE.ready.store(epoch);
+    }
+    fn refuse(&mut self, epoch: u32, busy: [u32; 3]) {
+        for (word, value) in HANDSHAKE.busy.iter().zip(busy) {
+            word.store(value);
+        }
+        HANDSHAKE.refused.store(epoch);
+    }
+    fn send_event(&mut self) {
+        rp1_rt::send_event();
+    }
+    fn wait_for_event(&mut self) {
+        rp1_rt::wait_for_event();
+    }
+    fn install(&mut self, held: u32, clear_channel: bool) {
+        // SAFETY: proc1, once per start, line disabled (startup disabled every line). Proc0
+        // quiesced the endpoint and no longer serves or touches the channel when proc1 serves.
+        unsafe {
+            if clear_channel {
+                irq::install(held);
+            } else {
+                irq::install_keeping_channel(held);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

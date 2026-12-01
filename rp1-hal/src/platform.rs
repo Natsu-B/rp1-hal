@@ -18,9 +18,15 @@
 //!    the link to write the channel, and the link cannot come up while LTSSM enable is 0 (DesignWare
 //!    `app_ltssm_enable`, HYP on RP1), so nothing writes the channel while it is cleared.
 //!    Requests that arrive before IRQ57 is enabled wait in the mailbox.
+//!    With the lab feature `unstable-scmi-proc1`, proc1 serves: `prepare` ends by publishing
+//!    that the endpoint is quiesced, proc1 clears the channel and installs the server, and this
+//!    step waits (with proc0's wait timer, 10 ms from the entry into `start`) until proc1
+//!    reports it serving. A refusal or no report fails `start` with
+//!    [`InitError::ScmiNotReady`] and LTSSM enable stays 0.
 //! 7. Endpoint bring-up: PERSTn wait (up to 20 s), core alive, DBI, LTSSM enable, link.
 //! 8. SYSCFG reset released.
-//! 9. Publish SCMI Serving with zero requests, then enable proc0 IRQ57.
+//! 9. Publish SCMI Serving with zero requests, then enable proc0 IRQ57. When proc1 serves,
+//!    IRQ57 opens as the relay and nothing is published (proc1 publishes).
 //! 10. Arm the PERSTn detector on proc0 IRQ53 (`perstn`). A forced PCIe interrupt source
 //!     leaves it off (`DetectorOff`), and start still succeeds.
 //! 11. Return. Start writes no handler state and no status word after the ISER of its line:
@@ -29,14 +35,14 @@
 //! `start` returns once Linux's PCIe probe has released PERSTn and
 //! the link is up: about 3 s (HW 2026-11, cold boot, reboot and poweroff: the PERSTn wait
 //! ended after 3.06 s each time).
-use crate::{Error, clocks::Clocks, cold, linux_blocks, scmi, scmi::Scmi};
+use crate::{Error, clocks::Clocks, cold, linux_blocks, scmi};
 use core::{fmt, marker::PhantomData};
-use scmi::irq;
+#[cfg(not(feature = "unstable-scmi-proc1"))]
+use scmi::{Scmi, irq};
 
 pub(crate) mod perstn;
 
 pub use crate::cold::ColdError;
-pub use irq::{ScmiState, ScmiStats, scmi_state};
 mod pcie;
 pub use pcie::{__startup_window_live, EnableError, StartupEnableError};
 
@@ -55,7 +61,10 @@ pub struct Token {
 ///
 /// Call [`Prepared::start`] without delay: until it brings the link up, Linux's PCIe probe finds
 /// no RP1, and how long the probe waits is not measured. The token is spent, so a `Prepared`
-/// that is dropped cannot be made again before the next image load.
+/// that is dropped cannot be made again before the next image load. When proc1 serves SCMI
+/// (lab feature `unstable-scmi-proc1`), launching proc1 is the one thing that belongs between
+/// `prepare` and `start` (it may also come before `prepare`: proc1 waits until the endpoint is
+/// quiesced).
 #[must_use = "the link and the SCMI server come up only in `start`"]
 pub struct Prepared {
     _proc0: PhantomData<*mut ()>,
@@ -69,7 +78,11 @@ pub struct System {
     pub clocks: Clocks,
     pub pcie: Pcie,
     /// The SCMI server on proc0's IRQ57.
+    #[cfg(not(feature = "unstable-scmi-proc1"))]
     pub scmi: Scmi<rp1_rt::Proc0>,
+    /// proc0's relay to the SCMI server on proc1.
+    #[cfg(feature = "unstable-scmi-proc1")]
+    pub scmi: scmi::ScmiRelay,
     pub report: InitReport,
 }
 
@@ -124,9 +137,33 @@ pub enum InitError {
         monitor2: u32,
     },
     Quiesce(ColdError),
+    /// proc1 did not report its SCMI server serving (lab feature `unstable-scmi-proc1`).
+    #[cfg(any(test, feature = "unstable-scmi-proc1"))]
+    ScmiNotReady(ScmiNotReady),
     Endpoint(ColdError),
     Syscfg(ColdError),
 }
+
+/// Why proc1's SCMI server is not serving at step 6 (lab feature `unstable-scmi-proc1`). The
+/// link stays down: LTSSM enable is 0.
+#[cfg(any(test, feature = "unstable-scmi-proc1"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScmiNotReady {
+    /// proc1 reported neither serving nor a refusal within [`SCMI_READY_US`] of the entry into
+    /// `start`.
+    Timeout,
+    /// proc1 refused the line: IO_BANK1 `PROC1_INTE` was not 0, a force other than the relay's
+    /// was set, or the relay's force did not clear. The values proc1 read.
+    RelayLineBusy { inte: u32, intf: u32, ints: u32 },
+    /// The wait itself failed (thread context, masks or the wait timer's alarm).
+    Wait(crate::timer::Error),
+}
+
+/// The wait for proc1's SCMI server, in µs from the entry into `start`: the R2-0 probe measured
+/// 59 µs from proc1's release to its `main` (2 of 2 cold boots), under the 1 ms for which the
+/// design keeps 10 ms.
+#[cfg(any(test, feature = "unstable-scmi-proc1"))]
+pub const SCMI_READY_US: u32 = 10_000;
 
 impl Token {
     /// # Safety
@@ -169,6 +206,7 @@ impl Token {
 impl Prepared {
     /// Runs steps 6–11 of this module: the SCMI server on IRQ57, the PCIe endpoint and the
     /// PERSTn detector. Returns once the link is up.
+    #[cfg(not(feature = "unstable-scmi-proc1"))]
     pub fn start(self) -> Result<System, InitError> {
         let Self {
             mut steps,
@@ -184,6 +222,41 @@ impl Prepared {
                 shm_pinned: false,
             },
             scmi: Scmi::serving(),
+            report,
+        })
+    }
+
+    /// Runs steps 6–11 of this module with proc1 serving SCMI: waits until proc1's server
+    /// reports serving (with `wait`, at most [`SCMI_READY_US`] from here), brings up the PCIe
+    /// endpoint, opens IRQ57 as the relay and arms the PERSTn detector. Returns once the link
+    /// is up. `launched` shows that proc1 runs; the wait counts from this call, not from it.
+    #[cfg(feature = "unstable-scmi-proc1")]
+    pub fn start(
+        self,
+        launched: rp1_rt::Launched,
+        wait: &mut crate::timer::WaitTimer,
+    ) -> Result<System, InitError> {
+        let _ = launched;
+        let Self {
+            mut steps,
+            clocks,
+            quiesced,
+            ..
+        } = self;
+        let report = start(
+            &mut relayed::Relayed {
+                steps: &mut steps,
+                wait,
+            },
+            quiesced,
+        )?;
+        Ok(System {
+            clocks,
+            pcie: Pcie {
+                _proc0: PhantomData,
+                shm_pinned: false,
+            },
+            scmi: scmi::ScmiRelay::relaying(),
             report,
         })
     }
@@ -237,8 +310,11 @@ trait Steps {
     fn monitor2(&mut self) -> u32;
     /// Returns PCIE_CONTROL as read back after LTSSM enable was dropped.
     fn quiesce(&mut self) -> Result<u32, ColdError>;
-    /// Clears the SCMI channel (the first write to it) and sets up the server.
-    fn install_scmi(&mut self);
+    /// The end of `prepare`: when proc1 serves, publishes that the endpoint is quiesced.
+    fn quiesced(&mut self);
+    /// Clears the SCMI channel (the first write to it) and sets up the server; when proc1
+    /// serves, waits until proc1 did both.
+    fn install_scmi(&mut self) -> Result<(), InitError>;
     /// Returns (perstn_wait_us, link_wait_us, monitor2).
     fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError>;
     fn release_syscfg(&mut self) -> Result<(), ColdError>;
@@ -285,6 +361,7 @@ fn prepare<S: Steps>(
     if reread & cold::LINK != 0 {
         return Err(InitError::Quiesce(ColdError::LinkUp(reread)));
     }
+    s.quiesced();
     let quiesced = Quiesced {
         clocks_programmed,
         monitor2_at_start,
@@ -297,7 +374,7 @@ fn prepare<S: Steps>(
 
 /// Steps 6..11 of the module documentation.
 fn start<S: Steps>(s: &mut S, q: Quiesced) -> Result<InitReport, InitError> {
-    s.install_scmi();
+    s.install_scmi()?;
     let (perstn_wait_us, link_wait_us, monitor2) = s.bring_up().map_err(InitError::Endpoint)?;
     s.release_syscfg().map_err(InitError::Syscfg)?;
     s.enable_scmi();
@@ -337,10 +414,24 @@ impl Steps for Rp1 {
     fn quiesce(&mut self) -> Result<u32, ColdError> {
         cold::quiesce()
     }
-    fn install_scmi(&mut self) {
+    fn quiesced(&mut self) {
+        #[cfg(feature = "unstable-scmi-proc1")]
+        scmi::proc1::publish_quiesced(
+            &scmi::proc1::HANDSHAKE,
+            scmi::proc1::epoch(),
+            self.linux.held_clocks(),
+        );
+    }
+    #[cfg(not(feature = "unstable-scmi-proc1"))]
+    fn install_scmi(&mut self) -> Result<(), InitError> {
         // SAFETY: The proc0 token is single-use. The link is quiesced and IRQ57 is still
         // disabled. Init has clock authority and reserves channel 0 and its shmem for SCMI.
         unsafe { irq::install(self.linux.held_clocks()) };
+        Ok(())
+    }
+    #[cfg(feature = "unstable-scmi-proc1")]
+    fn install_scmi(&mut self) -> Result<(), InitError> {
+        unreachable!("proc1 serves: Prepared::start uses Relayed")
     }
     fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
         cold::bring_up()
@@ -348,11 +439,75 @@ impl Steps for Rp1 {
     fn release_syscfg(&mut self) -> Result<(), ColdError> {
         cold::release_syscfg()
     }
+    #[cfg(not(feature = "unstable-scmi-proc1"))]
     fn enable_scmi(&mut self) {
         irq::enable(&mut irq::Mmio)
     }
+    #[cfg(feature = "unstable-scmi-proc1")]
+    fn enable_scmi(&mut self) {
+        unreachable!("proc1 serves: Prepared::start uses Relayed")
+    }
     fn arm_perstn(&mut self) -> DetectorReport {
         perstn::arm(&mut perstn::Mmio, perstn::Handlers::linked())
+    }
+}
+
+/// Steps 6 and 9 when proc1 serves: wait for proc1's server, open IRQ57 as the relay.
+#[cfg(feature = "unstable-scmi-proc1")]
+mod relayed {
+    use super::*;
+    use crate::timer::{Deadline, Duration, WaitTimer};
+
+    pub(super) struct Relayed<'a> {
+        pub(super) steps: &'a mut Rp1,
+        pub(super) wait: &'a mut WaitTimer,
+    }
+
+    impl Steps for Relayed<'_> {
+        fn pcie_initializing(&mut self) {
+            self.steps.pcie_initializing()
+        }
+        fn clocks(&mut self) -> Result<bool, ColdError> {
+            self.steps.clocks()
+        }
+        fn authority(&mut self) -> Result<(Clocks, linux_blocks::Report), Error> {
+            self.steps.authority()
+        }
+        fn monitor2(&mut self) -> u32 {
+            self.steps.monitor2()
+        }
+        fn quiesce(&mut self) -> Result<u32, ColdError> {
+            self.steps.quiesce()
+        }
+        fn quiesced(&mut self) {
+            self.steps.quiesced()
+        }
+        fn install_scmi(&mut self) -> Result<(), InitError> {
+            let epoch = scmi::proc1::epoch();
+            let ready = || scmi::proc1::readiness(&scmi::proc1::HANDSHAKE, epoch);
+            let waited = Deadline::after(Duration::from_ticks(SCMI_READY_US))
+                .and_then(|end| self.wait.wait_until(end, ready));
+            match waited {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(refused)) => Err(InitError::ScmiNotReady(refused)),
+                Err(crate::timer::Error::Timeout) => {
+                    Err(InitError::ScmiNotReady(ScmiNotReady::Timeout))
+                }
+                Err(error) => Err(InitError::ScmiNotReady(ScmiNotReady::Wait(error))),
+            }
+        }
+        fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
+            self.steps.bring_up()
+        }
+        fn release_syscfg(&mut self) -> Result<(), ColdError> {
+            self.steps.release_syscfg()
+        }
+        fn enable_scmi(&mut self) {
+            scmi::relay::enable(&mut scmi::irq::Mmio)
+        }
+        fn arm_perstn(&mut self) -> DetectorReport {
+            self.steps.arm_perstn()
+        }
     }
 }
 
@@ -386,6 +541,8 @@ mod tests {
         /// A PCIE_MONITOR2 read and whether it showed the link.
         Monitor2(bool),
         Quiesce,
+        /// The end of prepare: the quiesce published for proc1.
+        Quiesced,
         ScmiReset,
         BringUp,
         Syscfg,
@@ -416,6 +573,8 @@ mod tests {
         h1_violated: bool,
         authority: Result<(), Error>,
         quiesce: Result<(), ColdError>,
+        /// What step 6 returns: `Err` when proc1 serves and did not report ready.
+        scmi: Result<(), InitError>,
         monitor2_reads: u32,
     }
 
@@ -429,6 +588,7 @@ mod tests {
                 h1_violated: false,
                 authority: Ok(()),
                 quiesce: Ok(()),
+                scmi: Ok(()),
                 monitor2_reads: 0,
             }
         }
@@ -504,8 +664,12 @@ mod tests {
             self.trace.push(Ev::Quiesce);
             Ok(0x0000_0081)
         }
-        fn install_scmi(&mut self) {
+        fn quiesced(&mut self) {
+            self.trace.push(Ev::Quiesced);
+        }
+        fn install_scmi(&mut self) -> Result<(), InitError> {
             self.trace.push(Ev::ScmiReset);
+            self.scmi
         }
         fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
             assert!(!self.ltssm, "bring-up starts with LTSSM enable off");
@@ -540,6 +704,7 @@ mod tests {
                 Ev::Monitor2(false),
                 Ev::Quiesce,
                 Ev::Monitor2(false),
+                Ev::Quiesced,
                 Ev::ScmiReset,
                 Ev::BringUp,
                 Ev::Syscfg,
@@ -586,6 +751,7 @@ mod tests {
                 Ev::Monitor2(false),
                 Ev::Quiesce,
                 Ev::Monitor2(false),
+                Ev::Quiesced,
             ]
         );
     }
@@ -599,7 +765,13 @@ mod tests {
         f.link = true;
         assert_eq!(f.run().unwrap_err(), InitError::Warm { monitor2: UP });
         assert_eq!(f.trace.last(), Some(&Ev::Monitor2(true)));
-        for ev in [Ev::Quiesce, Ev::ScmiReset, Ev::BringUp, Ev::Syscfg] {
+        for ev in [
+            Ev::Quiesce,
+            Ev::Quiesced,
+            Ev::ScmiReset,
+            Ev::BringUp,
+            Ev::Syscfg,
+        ] {
             assert!(!f.has(ev), "{ev:?}");
         }
     }
@@ -616,7 +788,7 @@ mod tests {
                 f.run().unwrap_err(),
                 InitError::Quiesce(ColdError::LinkUp(UP))
             );
-            assert!(!f.has(Ev::ScmiReset) && !f.has(Ev::BringUp));
+            assert!(!f.has(Ev::Quiesced) && !f.has(Ev::ScmiReset) && !f.has(Ev::BringUp));
             assert!(!f.h1_violated);
         }
     }
@@ -634,6 +806,44 @@ mod tests {
         assert!(f.h1_violated, "only reachable if H1 is false");
     }
 
+    /// Design §6.2 (`ltssm_waits_for_the_scmi_owner`): when proc1 serves and does not report
+    /// ready (refused, or no report by the deadline), start stops at step 6: LTSSM enable stays
+    /// 0, so Linux never reaches the channel, and IRQ57 and the detector stay off. proc1's side
+    /// is `scmi::proc1::tests::proc0_sees_ready_only_after_the_whole_start`.
+    #[test]
+    fn start_waits_for_proc1() {
+        for reason in [
+            ScmiNotReady::Timeout,
+            ScmiNotReady::RelayLineBusy {
+                inte: 1,
+                intf: 0,
+                ints: 0,
+            },
+            ScmiNotReady::Wait(crate::timer::Error::Masked),
+        ] {
+            let mut f = Fake::cold();
+            f.scmi = Err(InitError::ScmiNotReady(reason));
+            assert_eq!(f.run().unwrap_err(), InitError::ScmiNotReady(reason));
+            assert_eq!(f.trace.last(), Some(&Ev::ScmiReset));
+            assert!(f.has(Ev::Quiesced));
+            assert!(!f.ltssm && !f.link);
+        }
+    }
+
+    /// No clock step after the quiesce is published to proc1: the clocks proc1's server reads
+    /// are set before it can serve (design §5, the clock-writer audit's host assertion).
+    #[test]
+    fn no_clock_step_after_the_quiesce_is_published() {
+        let mut f = Fake::cold();
+        f.run().unwrap();
+        let quiesced = f.trace.iter().position(|e| *e == Ev::Quiesced).unwrap();
+        assert!(
+            !f.trace[quiesced..]
+                .iter()
+                .any(|e| matches!(e, Ev::Clocks | Ev::Authority))
+        );
+    }
+
     /// A quiesce that fails its read-back check stops init before the channel.
     #[test]
     fn failed_quiesce_stops_before_the_channel() {
@@ -644,7 +854,7 @@ mod tests {
             InitError::Quiesce(ColdError::PreState1(0x1fb))
         );
         assert_eq!(f.trace.last(), Some(&Ev::Monitor2(false)));
-        assert!(!f.has(Ev::ScmiReset));
+        assert!(!f.has(Ev::Quiesced) && !f.has(Ev::ScmiReset));
     }
 
     /// I4: the Linux blocks fail (inside step 2): no log, no SCMI server, nothing after. The
@@ -782,8 +992,10 @@ mod tests {
         fn quiesce(&mut self) -> Result<u32, ColdError> {
             cold::quiesce_with(self)
         }
-        fn install_scmi(&mut self) {
+        fn quiesced(&mut self) {}
+        fn install_scmi(&mut self) -> Result<(), InitError> {
             scmi::reset_channel(self);
+            Ok(())
         }
         fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
             Ok((PERSTN_US, LINK_US, UP))
