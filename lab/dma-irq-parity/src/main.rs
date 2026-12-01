@@ -1517,7 +1517,7 @@ impl Rig<'_> {
         self.row("cancel-reuse", 0, 0, 1, mode, reuse)
     }
 
-    /// A full TX FIFO needs many drain steps, so `try_cancel` returns before the stop and the
+    /// A full TX FIFO needs several drain steps, so `try_cancel` returns before the stop and the
     /// wait between two steps can see it. Each wait is short: only the next step drains.
     #[inline(never)]
     fn cancel_tx<I>(
@@ -1547,10 +1547,6 @@ impl Rig<'_> {
                         Err(error) => return dma(Err(error)),
                     }
                     check(Timer::new().now() < limit.instant(), "TX stop")?;
-                    // A full FIFO and channel take 32 pulls. Only the last ones leave time to wait.
-                    if t.tx_drain().pulls < 28 {
-                        continue;
-                    }
                     let end = dma(Deadline::after(Duration::micros(40)).map_err(Error::from))?;
                     let pending = t.try_complete().is_none();
                     let before = observe::deliveries(0);
