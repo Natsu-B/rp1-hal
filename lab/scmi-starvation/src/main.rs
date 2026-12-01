@@ -14,7 +14,7 @@ use core::{
 use rp1_hal::{
     fugit::TimerInstantU32,
     log,
-    platform::{ScmiState, scmi_state, scmi_stats},
+    platform::{ScmiState, scmi_state},
     timer::{Alarm, Timer},
 };
 use rp1_rt::{Proc0, Proc1, entry, interrupt, interrupt::Priority};
@@ -123,10 +123,12 @@ fn TIMER_0() {
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     let prio_bits = priority_bits();
-    let sys = rp1::platform::init(&mut core, p.platform).unwrap_or_else(|_| {
-        let _ = log!("PLAT_INIT ok=0\n");
-        panic!("platform init failed")
-    });
+    let sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap_or_else(|_| {
+            let _ = log!("PLAT_INIT ok=0\n");
+            panic!("platform init failed")
+        });
     log_init(&sys.report, prio_bits);
     vectors::install(pcie, scmi);
     unsafe {
@@ -148,7 +150,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         HOLD_US
     )
     .unwrap();
-    let before = scmi_stats(&sys.pcie);
+    let before = sys.scmi.stats();
     let mut line = p.irq.TIMER_0;
     let mut alarm = p.TIMER_ALARM0;
     alarm.clear_interrupt();
@@ -172,7 +174,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         core::hint::spin_loop();
     };
     line.disable();
-    let after = scmi_stats(&sys.pcie);
+    let after = sys.scmi.stats();
     let serving = matches!(scmi_state(), ScmiState::Serving { .. });
     log!(
         "SCMI_STARVE_END elapsed_us={} ticks={} preempted_holds={} requests_before={} requests_after={} duplicates={} spurious57={} max_serve_all_us={} serve_without_irq53_n={} max_serve_without_irq53_us={} serving={}\n",

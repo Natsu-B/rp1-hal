@@ -226,7 +226,7 @@ fn defer_with<T, R: Io>(io: &mut R, f: impl FnOnce() -> T) -> T {
 pub(crate) fn stats() -> ScmiStats {
     #[cfg(all(target_arch = "arm", target_os = "none"))]
     let stats = rp1_rt::interrupt::__with_scmi_masked(|| {
-        // Proc0's Pcie handle guarantees install ran. IRQ57 is masked here.
+        // Proc0's Scmi handle guarantees install ran. IRQ57 is masked here.
         unsafe { (*(&raw const STATE).cast::<State>()).counters.stats }
     });
     #[cfg(not(all(target_arch = "arm", target_os = "none")))]

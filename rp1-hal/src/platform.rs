@@ -1,8 +1,9 @@
 //! Platform bring-up on proc0: the clocks, the blocks Linux owns, the log, the PCIe endpoint
 //! and the SCMI clock server, once per image, before any driver.
 //!
-//! The firmware calls the generated `rp1::platform::init(&mut core, p.platform)`, which runs
-//! [`Token::init`]. The steps, in order:
+//! The firmware calls the generated `rp1::platform::prepare(&mut core, p.platform)`, which runs
+//! steps 0–5 and returns a [`Prepared`], then [`Prepared::start`] for steps 6–11. The steps, in
+//! order:
 //!
 //! 0. `PLAT_PCIE` = Initializing ([`rp1_proto::status::PLAT_PCIE`], written by `perstn`).
 //! 1. Cold clocks: PLL_SYS and CLK_UART, if RP1 is at cold defaults ([`crate::cold`]).
@@ -12,7 +13,7 @@
 //! 4. A link that is already up is a warm start: refused ([`InitError::Warm`]) before anything
 //!    is written to the SCMI channel or the endpoint.
 //! 5. Quiesce: endpoint clock, LTSSM enable dropped and read back, then the link is read again
-//!    and must be down.
+//!    and must be down. `prepare` returns here.
 //! 6. The SCMI channel is cleared and the server installed with zeroed counters. Linux needs
 //!    the link to write the channel, and the link cannot come up while LTSSM enable is 0 (DesignWare
 //!    `app_ltssm_enable`, HYP on RP1), so nothing writes the channel while it is cleared.
@@ -21,14 +22,14 @@
 //! 8. SYSCFG reset released.
 //! 9. Publish SCMI Serving with zero requests, then enable proc0 IRQ57.
 //! 10. Arm the PERSTn detector on proc0 IRQ53 (`perstn`). A forced PCIe interrupt source
-//!     leaves it off (`DetectorOff`), and init still succeeds.
-//! 11. Return. Init writes no handler state and no status word after the ISER of its line:
+//!     leaves it off (`DetectorOff`), and start still succeeds.
+//! 11. Return. Start writes no handler state and no status word after the ISER of its line:
 //!     a handler that ran at once keeps what it wrote (rule E1).
 //!
-//! Init returns once Linux's PCIe probe has released PERSTn and
+//! `start` returns once Linux's PCIe probe has released PERSTn and
 //! the link is up: about 3 s (HW 2026-11, cold boot, reboot and poweroff: the PERSTn wait
 //! ended after 3.06 s each time).
-use crate::{Error, clocks::Clocks, cold, linux_blocks, scmi};
+use crate::{Error, clocks::Clocks, cold, linux_blocks, scmi, scmi::Scmi};
 use core::{fmt, marker::PhantomData};
 use scmi::irq;
 
@@ -41,24 +42,35 @@ pub use pcie::{__startup_window_live, EnableError, StartupEnableError};
 
 pub use perstn::{DetectorReport, LostDetail, PcieState, pcie_state};
 
-/// The platform resource: one per image, issued to proc0 only. [`Token::init`] consumes it, so
-/// the bring-up runs once.
+/// The platform resource: one per image, issued to proc0 only. [`Token::prepare`] consumes it,
+/// so the bring-up runs once.
 pub struct Token {
     _proc0: PhantomData<core::cell::Cell<()>>,
     linux: linux_blocks::LinuxBlocks,
     sys_hz: u32,
 }
 
-/// What init brought up.
+/// Steps 0–5 done: the clocks run, the log is up and the endpoint is quiesced, so Linux cannot
+/// reach RP1 yet. proc0 only (not `Send`).
+pub struct Prepared {
+    _proc0: PhantomData<*mut ()>,
+    steps: Rp1,
+    clocks: Clocks,
+    quiesced: Quiesced,
+}
+
+/// What [`Prepared::start`] brought up.
 pub struct System {
     pub clocks: Clocks,
     pub pcie: Pcie,
+    /// The SCMI server on proc0's IRQ57.
+    pub scmi: Scmi<rp1_rt::Proc0>,
     pub report: InitReport,
 }
 
-/// The PCIe endpoint init brought up. proc0 only (not `Send`).
+/// The PCIe endpoint start brought up. proc0 only (not `Send`).
 pub struct Pcie {
-    // Keep the handle in proc0 thread mode so its IRQ57 state readers cannot move into a Slot.
+    // Not `Send`: the handle stays on proc0, whose IRQ53 state `lost_detail` reads.
     _proc0: PhantomData<*mut ()>,
     /// The SHM transaction published the reservation, or outbound region 0 read back wrong:
     /// the window stays as it is until RP1 is reloaded.
@@ -72,35 +84,10 @@ impl Pcie {
     }
 }
 
-/// Snapshot IRQ57's counters on proc0 with SCMI masked.
-pub fn scmi_stats(_pcie: &Pcie) -> ScmiStats {
-    irq::stats()
-}
-
-/// Run bounded proc0 thread work with SCMI delivery deferred.
-///
-/// Include the device wait and its latency-sensitive continuation in the closure.
-/// Limit each scope to 2.1 ms elapsed and allow at least 100 µs with IRQ57
-/// eligible between scopes. In any 10 ms, spend at most 2.5 ms combined with
-/// IRQ57 blocked by deferral, masks or higher-priority work. This budgets up
-/// to 5 ms for a reply against the Linux mailbox timeout of 30 ms. The caller
-/// budgets its workload.
-/// Keep waits that depend on Linux outside the scope.
-///
-/// Requires unmasked thread mode. A terminal panic or fault inside the closure
-/// leaves SCMI disabled until reload.
-pub fn with_scmi_deferred<T>(
-    _pcie: &Pcie,
-    f: impl FnOnce() -> T,
-) -> Result<T, rp1_rt::interrupt::ContextError> {
-    rp1_rt::interrupt::ThreadGuard::new()?;
-    Ok(irq::defer(f))
-}
-
-/// The values init read on its way (for the log).
+/// The values prepare and start read on their way (for the log).
 ///
 /// On `Ok`, `warm` / `ltssm_off` / `link_before_scmi` (as printed) are always 0 / 1 / 0: each
-/// other value makes init fail. They record that the checks ran; the facts a log checker
+/// other value makes prepare fail. They record that the checks ran; the facts a log checker
 /// needs are `ok=1` and `perstn_wait_us` (u32::MAX: no fresh PERSTn release).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitReport {
@@ -148,29 +135,50 @@ impl Token {
         }
     }
 
-    /// Runs the steps of this module. `log` initializes the declared log (step 3).
+    /// Runs steps 0–5 of this module. `log` initializes the declared log (step 3).
     /// `before_link` runs between the log and the endpoint, while Linux cannot reach RP1 yet;
     /// only the lab's interrupt sweep needs it.
     ///
-    /// Called by the generated `rp1::platform::init`; use that.
+    /// Called by the generated `rp1::platform::prepare`; use that.
     #[doc(hidden)]
-    pub fn init(
+    pub fn prepare(
         self,
         core: &mut rp1_rt::Proc0,
         log: impl FnOnce(&mut rp1_rt::Proc0) -> Result<(), Error>,
         before_link: impl FnOnce(&Clocks),
-    ) -> Result<System, InitError> {
+    ) -> Result<Prepared, InitError> {
         let mut steps = Rp1 {
             linux: self.linux,
             sys_hz: self.sys_hz,
         };
-        let (clocks, report) = run(&mut steps, |_| log(core), |_, c| before_link(c))?;
+        let (clocks, quiesced) = prepare(&mut steps, |_| log(core), |_, c| before_link(c))?;
+        Ok(Prepared {
+            _proc0: PhantomData,
+            steps,
+            clocks,
+            quiesced,
+        })
+    }
+}
+
+impl Prepared {
+    /// Runs steps 6–11 of this module: the SCMI server on IRQ57, the PCIe endpoint and the
+    /// PERSTn detector. Returns once the link is up.
+    pub fn start(self) -> Result<System, InitError> {
+        let Self {
+            mut steps,
+            clocks,
+            quiesced,
+            ..
+        } = self;
+        let report = start(&mut steps, quiesced)?;
         Ok(System {
             clocks,
             pcie: Pcie {
                 _proc0: PhantomData,
                 shm_pinned: false,
             },
+            scmi: Scmi::serving(),
             report,
         })
     }
@@ -213,7 +221,8 @@ impl fmt::Display for InitReport {
     }
 }
 
-/// The steps of init, apart from their order ([`run`]), so the host tests can check the order.
+/// The steps of prepare and start, apart from their order ([`prepare`], [`start`]), so the host
+/// tests can check the order.
 trait Steps {
     /// Sets the PERSTn detector and its `PLAT_PCIE` word to `Initializing`.
     fn pcie_initializing(&mut self);
@@ -232,19 +241,30 @@ trait Steps {
     fn arm_perstn(&mut self) -> DetectorReport;
 }
 
-/// Steps 0..11 of the module documentation.
-fn run<S: Steps>(
+/// What steps 0–5 read, for the report.
+struct Quiesced {
+    clocks_programmed: bool,
+    monitor2_at_start: u32,
+    /// PCIE_CONTROL as read back after LTSSM enable was dropped.
+    control: u32,
+    /// PCIE_MONITOR2 read again after the quiesce.
+    reread: u32,
+    linux_blocks: linux_blocks::Report,
+}
+
+/// Steps 0..5 of the module documentation.
+fn prepare<S: Steps>(
     s: &mut S,
     log: impl FnOnce(&mut S) -> Result<(), Error>,
     before_link: impl FnOnce(&mut S, &Clocks),
-) -> Result<(Clocks, InitReport), InitError> {
+) -> Result<(Clocks, Quiesced), InitError> {
     s.pcie_initializing();
     let clocks_programmed = s.clocks().map_err(InitError::Clocks)?;
     let (clocks, linux_blocks) = s.authority().map_err(InitError::Authority)?;
     log(s).map_err(InitError::Log)?;
     // Before the warm check on purpose: the lab's sweep keeps the position it had before
     // `init` existed (after the log, before the endpoint), where its hardware results were
-    // taken. A warm start still fails init after it, so a sweep log of such a boot ends in
+    // taken. A warm start still fails prepare after it, so a sweep log of such a boot ends in
     // `PLAT_INIT ok=0`, which lab/verify-irq.py rejects.
     before_link(s, &clocks);
     let monitor2_at_start = s.monitor2();
@@ -260,23 +280,34 @@ fn run<S: Steps>(
     if reread & cold::LINK != 0 {
         return Err(InitError::Quiesce(ColdError::LinkUp(reread)));
     }
+    let quiesced = Quiesced {
+        clocks_programmed,
+        monitor2_at_start,
+        control,
+        reread,
+        linux_blocks,
+    };
+    Ok((clocks, quiesced))
+}
+
+/// Steps 6..11 of the module documentation.
+fn start<S: Steps>(s: &mut S, q: Quiesced) -> Result<InitReport, InitError> {
     s.install_scmi();
     let (perstn_wait_us, link_wait_us, monitor2) = s.bring_up().map_err(InitError::Endpoint)?;
     s.release_syscfg().map_err(InitError::Syscfg)?;
     s.enable_scmi();
     let detector = s.arm_perstn();
-    let report = InitReport {
-        clocks_programmed,
-        monitor2_at_start,
-        ltssm_off: control & cold::LTSSM_ENABLE == 0,
-        link_before_scmi: reread & cold::LINK != 0,
+    Ok(InitReport {
+        clocks_programmed: q.clocks_programmed,
+        monitor2_at_start: q.monitor2_at_start,
+        ltssm_off: q.control & cold::LTSSM_ENABLE == 0,
+        link_before_scmi: q.reread & cold::LINK != 0,
         perstn_wait_us,
         link_wait_us,
         monitor2,
-        linux_blocks,
+        linux_blocks: q.linux_blocks,
         detector,
-    };
-    Ok((clocks, report))
+    })
 }
 
 /// The steps on RP1's registers.
@@ -401,7 +432,11 @@ mod tests {
             self.link = true;
         }
         fn run(&mut self) -> Result<(Clocks, InitReport), InitError> {
-            run(
+            let (clocks, quiesced) = self.prepare()?;
+            Ok((clocks, start(self, quiesced)?))
+        }
+        fn prepare(&mut self) -> Result<(Clocks, Quiesced), InitError> {
+            prepare(
                 self,
                 |f| {
                     f.trace.push(Ev::Log);
@@ -526,6 +561,28 @@ mod tests {
             }
         );
         assert!(!f.h1_violated);
+    }
+
+    /// Prepare stops after the quiesce and its second link read: the SCMI channel, the
+    /// endpoint, SYSCFG and both IRQ lines are left to start.
+    #[test]
+    fn prepare_stops_before_the_channel_and_the_endpoint() {
+        let mut f = Fake::cold();
+        let (clocks, _) = f.prepare().unwrap();
+        assert_eq!(clocks, CLOCKS);
+        assert_eq!(
+            f.trace,
+            [
+                Ev::PcieInitializing,
+                Ev::Clocks,
+                Ev::Authority,
+                Ev::Log,
+                Ev::BeforeLink,
+                Ev::Monitor2(false),
+                Ev::Quiesce,
+                Ev::Monitor2(false),
+            ]
+        );
     }
 
     /// I2: the link is up when init looks: refused, and nothing reaches the SCMI channel, the
@@ -740,14 +797,14 @@ mod tests {
         [0xe000_e100..0xe000_e120, 0xe000_e200..0xe000_e220];
 
     /// I1 / I3 on the registers: LTSSM enable that stays set after the quiesce's write fails
-    /// init with no write to the SCMI area; when it clears, the area is first written after
-    /// the PCIE_CONTROL read-back and the second link read. Failed init leaves the NVIC alone.
+    /// prepare with no write to the SCMI area; when it clears, the area is first written after
+    /// the PCIE_CONTROL read-back and the second link read. Failed prepare leaves the NVIC alone.
     #[test]
     fn ltssm_read_back_guards_the_scmi_area() {
         let mut stuck = Regs::cold(cold::LTSSM_ENABLE, cold::LTSSM_ENABLE);
         assert_eq!(
-            run(&mut stuck, |_| Ok(()), |_, _| {}).unwrap_err(),
-            InitError::Quiesce(ColdError::PreState1(0x1fb))
+            prepare(&mut stuck, |_| Ok(()), |_, _| {}).err(),
+            Some(InitError::Quiesce(ColdError::PreState1(0x1fb)))
         );
         assert!(
             stuck
@@ -758,7 +815,8 @@ mod tests {
         assert!(stuck.writes_in(SHMEM).is_empty());
 
         let mut r = Regs::cold(cold::LTSSM_ENABLE, 0);
-        let (_, report) = run(&mut r, |_| Ok(()), |_, _| {}).unwrap();
+        let (_, quiesced) = prepare(&mut r, |_| Ok(()), |_, _| {}).ok().unwrap();
+        let report = start(&mut r, quiesced).unwrap();
         assert!(report.ltssm_off);
         let first = r.writes_in(SHMEM)[0];
         let reads = |address| {

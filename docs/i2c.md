@@ -73,7 +73,7 @@ cold bring-up must already have started GPIO bank0 and the raw microsecond timer
 
 HW: the controller clock (`ic_clk`) is clk_sys. With clk_sys on XOSC it measured
 50 MHz (high period exactly HCNT + SPKLEN + 7 cycles of 20 ns); since
-`platform::init` selects PLL_SYS it is 200 MHz. The driver computes the counts
+`platform::prepare` selects PLL_SYS it is 200 MHz. The driver computes the counts
 from `Clocks::sys()` at init and `set_speed`: SCL high/low targets 4.6/5.4 us,
 0.9/1.6 us and 0.4/0.6 us (I2C minimums kept, nominal 100 kHz, 400 kHz, 1 MHz), a 50 ns
 spike filter (3 cycles at 50 MHz, 10 at 200 MHz) and 100 ns of pull-up rise taken off
@@ -102,7 +102,7 @@ remain untouched. HYP (2026-11-27): when DONE clears after asserting reset.
 STATIC (host model). A stale clock or impossible speed writes no register and routes
 no pin. The returned parts initialize on retry.
 A controller declared under `[proc1]` takes its `Clocks` from
-`Clocks::wait_from_proc0(&core, timeout)` (the value proc0's `platform::init` published;
+`Clocks::wait_from_proc0(&core, timeout)` (the value proc0's `platform::prepare` published;
 see `docs/adc.md`, "Clocks on proc1"). STATIC: compile-checked in `lab/ping-firmware`.
 
 STATIC (2026-11-28). Both synchronous adapters require unmasked thread

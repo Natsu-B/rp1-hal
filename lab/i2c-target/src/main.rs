@@ -15,7 +15,6 @@ use rp1_hal::{
     },
     log,
     pac::dw_i2c::intr::{RD_REQ, RX_FULL},
-    platform,
     timer::{Deadline, Timer, WaitTimer},
 };
 use rp1_rt::{Proc0, Proc1, entry};
@@ -702,7 +701,10 @@ fn target_registers(instance: u8, phase: u32, general_call: bool) {
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::init(&mut core, p.platform).ok().unwrap();
+    let sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .ok()
+        .unwrap();
     unsafe { TRIGGER.write_volatile(0) };
     p.proc1.launch(&mut core).unwrap();
     let mut sync = Sync::new(0);
@@ -712,7 +714,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         log!("TARGET_AWAIT phase={}\n", phase).unwrap();
         trigger(value);
         assert!(sys.clocks.sys().raw() == 200_000_000);
-        let before = platform::scmi_stats(&sys.pcie).requests;
+        let before = sys.scmi.stats().requests;
         log!("TARGET_BEGIN phase={} requests={}\n", phase, before).unwrap();
         observer.start();
         parts = direction(
@@ -737,7 +739,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         log!(
             "TARGET_DONE phase={} requests={}\n",
             phase,
-            platform::scmi_stats(&sys.pcie).requests
+            sys.scmi.stats().requests
         )
         .unwrap();
     }

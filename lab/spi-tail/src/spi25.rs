@@ -160,7 +160,7 @@ impl<const N: u8, P: CompletePins<N>> Case<N, P> {
         timer: &mut WaitTimer,
         hz: u32,
         trial: usize,
-        #[cfg(feature = "loaded")] defer: Option<&rp1_hal::platform::Pcie>,
+        #[cfg(feature = "loaded")] defer: Option<&rp1_hal::scmi::Scmi<Proc0>>,
     ) -> Result<(), Error> {
         use pac::dw_ssi::sr;
         let depth = self.spi.fifo_depth();
@@ -225,9 +225,9 @@ impl<const N: u8, P: CompletePins<N>> Case<N, P> {
         #[cfg(not(feature = "loaded"))]
         let (launch, start, result, returned) = timed_flush();
         #[cfg(feature = "loaded")]
-        let timing = if let Some(pcie) = defer {
+        let timing = if let Some(scmi) = defer {
             let scope_start = now();
-            let (timing, pending, entries) = rp1_hal::platform::with_scmi_deferred(pcie, || {
+            let (timing, pending, entries) = scmi.deferred(|| {
                 let entries = platform_trace::scmi_entries();
                 let timing = timed_flush();
                 let pending = loaded::scmi_pending();
@@ -411,9 +411,10 @@ fn pad_end(window: &str, before: &pads::Pads) {
 
 fn init(core: &mut Proc0, platform: rp1_hal::platform::Token) -> rp1_hal::platform::System {
     capture::init();
-    let sys = rp1::platform::__init_before_link(core, platform, |_| {
+    let sys = rp1::platform::__prepare_before_link(core, platform, |_| {
         pad_start("bringup");
     })
+    .and_then(|prepared| prepared.start())
     .unwrap();
     log!("SPI25_PLATFORM {}\n", sys.report).unwrap();
     sys
@@ -427,7 +428,7 @@ fn main(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     let sys = init(&mut core, p.platform);
     platform_trace::install();
     p.proc1.launch(&mut core).unwrap();
-    exercise(p.spi2, p.spi5, p.wait_timer, &sys.clocks, Some(&sys.pcie))
+    exercise(p.spi2, p.spi5, p.wait_timer, &sys.clocks, Some(&sys.scmi))
 }
 
 #[cfg(feature = "proc1")]
@@ -451,7 +452,7 @@ fn exercise(
     spi5: rp1::Spi5Parts,
     mut timer: WaitTimer,
     clocks: &rp1_hal::clocks::Clocks,
-    _pcie: Option<&rp1_hal::platform::Pcie>,
+    _scmi: Option<&rp1_hal::scmi::Scmi<Proc0>>,
 ) -> ! {
     platform_trace::wait_for_host("SPI25_AWAIT_START", START_SWEEP);
     capture::init();
@@ -501,7 +502,7 @@ fn exercise(
     let sys_hz = clocks.sys().raw();
 
     #[cfg(feature = "loaded")]
-    loaded::run(&mut spi2, &mut spi5, timer, _pcie, sys_hz);
+    loaded::run(&mut spi2, &mut spi5, timer, _scmi, sys_hz);
     #[cfg(not(feature = "loaded"))]
     let parity = qualify(&mut spi2, &mut spi5, timer, sys_hz, &before);
     spi2.spi.try_cancel().unwrap();

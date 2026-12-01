@@ -61,13 +61,14 @@ fn make_nonce(seeds: [u32; 3]) -> u32 {
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     // SAFETY: proc0, and no NVIC line is enabled yet.
     let stack = unsafe { stack::paint(0) };
-    let sys = match rp1::platform::init(&mut core, p.platform) {
-        Ok(sys) => sys,
-        Err(e) => {
-            let _ = log!("PLAT_INIT ok=0 {:?}\n", e);
-            panic!("platform init failed");
-        }
-    };
+    let sys =
+        match rp1::platform::prepare(&mut core, p.platform).and_then(|prepared| prepared.start()) {
+            Ok(sys) => sys,
+            Err(e) => {
+                let _ = log!("PLAT_INIT ok=0 {:?}\n", e);
+                panic!("platform init failed");
+            }
+        };
     let clocks = sys.clocks;
     log!(
         "PLAT_INIT ok=1 {} sys_hz={} uart_hz={}\n",

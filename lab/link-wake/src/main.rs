@@ -63,7 +63,9 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     write(mailbox::OFFERED_CAPS, LATCHED_WAKE);
     write(mailbox::BOOT_EPOCH, read(rp1_proto::status::EPOCH));
 
-    let _platform = rp1::platform::init(&mut core, p.platform).unwrap();
+    let _platform = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     p.irq.IO_BANK0.enable();
     p.proc1.launch(&mut core).unwrap();
     loop {

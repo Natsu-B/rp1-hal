@@ -170,7 +170,9 @@ fn side_edge(drive: &mut Pin<12, rp1_hal::gpio::Output>, sense: &mut Pin<23, Inp
 #[cfg(not(feature = "proc0"))]
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let mut sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     log!("PIO_C_BOOT {}\n", sys.report).unwrap();
     p.proc1.launch(&mut core).unwrap();
     rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1).unwrap();
@@ -616,7 +618,9 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
 #[cfg(feature = "proc0")]
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let mut sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     log!("PIO_C_BOOT {}\n", sys.report).unwrap();
     p.proc1.launch(&mut core).unwrap();
     rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1).unwrap();

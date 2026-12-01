@@ -802,13 +802,13 @@ fn resources(
         }
     }
     if d.clock.authority == "rp1" {
-        // Step 3 of the platform init is the declared log, if there is one.
+        // Step 3 of the platform's prepare is the declared log, if there is one.
         let log = if d.log.is_some() {
             "super::log::init"
         } else {
             "|_| Ok(())"
         };
-        s.push_str(&format!("pub mod platform {{\n/// Clocks, the blocks Linux owns, the log, the PCIe endpoint and the SCMI server (`rp1_hal::platform`). proc0, once, before any driver; returns when the link is up.\npub fn init(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token) -> ::core::result::Result<::rp1_hal::platform::System, ::rp1_hal::platform::InitError> {{ token.init(core, {log}, |_| {{}}) }}\n/// [`init`] that runs `before_link` after the log, before the PCIe endpoint: lab only.\n#[doc(hidden)]\npub fn __init_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token, before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) -> ::core::result::Result<::rp1_hal::platform::System, ::rp1_hal::platform::InitError> {{ token.init(core, {log}, before_link) }}\n}}\n"));
+        s.push_str(&format!("pub mod platform {{\n/// Clocks, the blocks Linux owns, the log and a quiesced PCIe endpoint (`rp1_hal::platform`). proc0, once, before any driver; `start` on the result brings up the SCMI server and the link.\npub fn prepare(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token) -> ::core::result::Result<::rp1_hal::platform::Prepared, ::rp1_hal::platform::InitError> {{ token.prepare(core, {log}, |_| {{}}) }}\n/// [`prepare`] that runs `before_link` after the log, before the PCIe endpoint: lab only.\n#[doc(hidden)]\npub fn __prepare_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token, before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) -> ::core::result::Result<::rp1_hal::platform::Prepared, ::rp1_hal::platform::InitError> {{ token.prepare(core, {log}, before_link) }}\n}}\n"));
     }
     if let Some(log) = &d.log {
         s.push_str(&format!("pub mod log {{\n#[unsafe(link_section=\".shared\")] static LOGGER: ::rp1_hal::logging::Logger = unsafe {{ ::rp1_hal::logging::Logger::new() }};\npub fn init(core: &mut ::rp1_rt::Proc0) -> Result<(),::rp1_hal::Error> {{ LOGGER.init(core,::rp1_hal::fugit::HertzU32::from_raw({})) }}\npub fn write(args: ::core::fmt::Arguments<'_>) -> ::core::fmt::Result {{ LOGGER.write(args) }}\npub fn dropped() -> u32 {{ ::rp1_hal::logging::dropped() }}\n}}\n",log.baudrate));

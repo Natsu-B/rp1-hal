@@ -1,6 +1,7 @@
 //! Clock-summary workload cohorts, with both SPI controllers on proc0.
 use super::{Case, CompletePins, WaitTimer, capture, log, now, pad_end, pad_start, platform_trace};
-use rp1_hal::platform::{self, Pcie};
+use rp1_hal::scmi::Scmi;
+use rp1_rt::Proc0;
 
 const HZ: u32 = 1_000_000;
 const TRIALS: usize = 9_000;
@@ -91,7 +92,7 @@ pub(super) fn run<P2: CompletePins<2>, P5: CompletePins<5>>(
     spi2: &mut Case<2, P2>,
     spi5: &mut Case<5, P5>,
     timer: &mut WaitTimer,
-    pcie: Option<&Pcie>,
+    scmi: Option<&Scmi<Proc0>>,
     sys_hz: u32,
 ) {
     for (mode, terminal, trigger) in [
@@ -108,8 +109,8 @@ pub(super) fn run<P2: CompletePins<2>, P5: CompletePins<5>>(
         spi2.rate(timer, HZ, sys_hz).unwrap();
         spi5.rate(timer, HZ, sys_hz).unwrap();
         super::inventory();
-        let defer = if mode == "deferred" { pcie } else { None };
-        let stats = pcie.map(platform::scmi_stats);
+        let defer = if mode == "deferred" { scmi } else { None };
+        let stats = scmi.map(Scmi::stats);
         log!(
             "LOAD_BEGIN mode={mode} tick={} entries={} requests={} duplicates={} spurious={}\n",
             now(),
@@ -126,7 +127,7 @@ pub(super) fn run<P2: CompletePins<2>, P5: CompletePins<5>>(
             spi5.flush(timer, HZ, trial, defer).unwrap();
             pause();
         }
-        let stats = pcie.map(platform::scmi_stats);
+        let stats = scmi.map(Scmi::stats);
         log!(
             "LOAD_END mode={mode} tick={} entries={} requests={} duplicates={} spurious={} gap_us={GAP_US}\n",
             now(), platform_trace::scmi_entries(), stats.as_ref().map_or(0, |counts| counts.requests), stats.as_ref().map_or(0, |counts| counts.duplicates), stats.as_ref().map_or(0, |counts| counts.spurious57),

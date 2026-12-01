@@ -90,7 +90,9 @@ fn levels() -> u32 {
 
 #[entry(proc0)]
 fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     let mut bus = parts!(p).init(&sys.clocks, Speed::Standard).unwrap();
     #[cfg(not(any(feature = "i2c0", feature = "i2c2", feature = "i2c3")))]
     let result = esp32::run(&mut bus, &mut p.wait_timer);

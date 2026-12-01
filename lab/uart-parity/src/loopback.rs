@@ -180,7 +180,9 @@ fn run(uart: &mut Driver, timer: &mut WaitTimer, clock: u32) -> Report {
 #[entry(proc0)]
 fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     #[allow(unused_mut)]
-    let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let mut sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     let mut uart = parts!(p).init_loopback(&sys.clocks, BAUD.Hz()).unwrap();
     let report = run(&mut uart, &mut p.wait_timer, sys.clocks.uart().raw());
     #[cfg(feature = "uart0")]

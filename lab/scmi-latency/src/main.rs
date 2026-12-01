@@ -261,10 +261,12 @@ fn publish_counters() {
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::init(&mut core, p.platform).unwrap_or_else(|_| {
-        let _ = log!("PLAT_INIT ok=0\n");
-        panic!("platform init failed")
-    });
+    let sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap_or_else(|_| {
+            let _ = log!("PLAT_INIT ok=0\n");
+            panic!("platform init failed")
+        });
     cycles::init();
     SHARED.describe();
     let nonce = status_nonce::publish(&sys.report);

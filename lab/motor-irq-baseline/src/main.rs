@@ -129,7 +129,9 @@ macro_rules! core_type {
 
 macro_rules! start_core {
     (proc0, $core:ident, $p:ident) => {
-        let mut sys = rp1::platform::init(&mut $core, $p.platform).unwrap();
+        let mut sys = rp1::platform::prepare(&mut $core, $p.platform)
+            .and_then(|prepared| prepared.start())
+            .unwrap();
         let nonce = status_nonce::publish(&sys.report);
         log!(
             "MOTOR_IRQ_BOOT run={nonce:08x} PLAT_INIT ok=1 {}\n",

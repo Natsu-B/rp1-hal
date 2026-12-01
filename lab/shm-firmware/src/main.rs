@@ -77,14 +77,15 @@ fn proof_reply(request: u32, success: bool) {
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
-    let sys = match rp1::platform::init(&mut core, p.platform) {
-        Ok(sys) => sys,
-        // Without the error: its derived Debug costs about 1 KiB of the 48 KiB image.
-        Err(_) => {
-            let _ = log!("PLAT_INIT ok=0\n");
-            panic!("platform init failed");
-        }
-    };
+    let sys =
+        match rp1::platform::prepare(&mut core, p.platform).and_then(|prepared| prepared.start()) {
+            Ok(sys) => sys,
+            // Without the error: its derived Debug costs about 1 KiB of the 48 KiB image.
+            Err(_) => {
+                let _ = log!("PLAT_INIT ok=0\n");
+                panic!("platform init failed");
+            }
+        };
     log!("PLAT_INIT ok=1 {}\n", sys.report).unwrap();
     let clocks = sys.clocks;
     log!(

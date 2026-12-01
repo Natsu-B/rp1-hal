@@ -56,13 +56,14 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     let mut p = p;
     // Clocks (200 MHz clk_sys), Linux's blocks, the log, the PCIe endpoint (waits for Linux's
     // probe, about 3 s after RP1 starts) and the SCMI clock server.
-    let mut sys = match rp1::platform::init(&mut core, p.platform) {
-        Ok(sys) => sys,
-        Err(_) => {
-            let _ = log!("PLAT_INIT ok=0\n");
-            panic!("platform init failed");
-        }
-    };
+    let mut sys =
+        match rp1::platform::prepare(&mut core, p.platform).and_then(|prepared| prepared.start()) {
+            Ok(sys) => sys,
+            Err(_) => {
+                let _ = log!("PLAT_INIT ok=0\n");
+                panic!("platform init failed");
+            }
+        };
     #[cfg(all(irq_link, feature = "ping-test"))]
     let startup_end = rp1_hal::timer::Deadline::after(10.secs()).unwrap();
     log!("PLAT_INIT ok=1 {}\n", sys.report).unwrap();

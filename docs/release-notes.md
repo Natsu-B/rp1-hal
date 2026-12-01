@@ -2,6 +2,18 @@
 
 STATIC
 
+- **Breaking. STATIC.** The platform starts in two calls, each returning
+  `Result<_, platform::InitError>`. `rp1::platform::prepare(&mut core, p.platform)` runs the
+  clocks, the Linux blocks, the log, the warm-start check and the endpoint quiesce and returns
+  a `Prepared`. `prepared.start()` installs the SCMI server, brings up the link, arms the
+  PERSTn detector and returns the `System`. The steps and their order are those of the removed `rp1::platform::init`.
+  The lab hook `__init_before_link` is now `__prepare_before_link` and returns a `Prepared`.
+- **Breaking. STATIC.** `System` carries the SCMI server as `sys.scmi`
+  (`rp1_hal::scmi::Scmi<Proc0>`, not `Send`). `sys.scmi.stats()` replaces
+  `platform::scmi_stats(&sys.pcie)` and `sys.scmi.deferred(|| ...)` replaces
+  `platform::with_scmi_deferred(&sys.pcie, || ...)`, with the same context check, the same
+  `Result` and the same budget. The two `&Pcie` functions are removed.
+
 - **STATIC.** DMA IRQ40 arms channel signaling before CHEN and
   retains completion for deadline-bounded WFE waits and async wakers.
   **HW · 2026-11-29.** On both cores, pre-arming delivered long SRAM and
@@ -70,7 +82,7 @@ STATIC
   `Timer::delay_polling` to choose a busy wait explicitly.
 - Use `fugit::ExtU32` for durations such as `10.millis()` in `WaitTimer::delay`,
   `Deadline::after`, `uart.polling().set_read_timeout` and the DMA wait APIs.
-- Proc0 gets its clocks from `rp1::platform::init`. Proc1 uses
+- Proc0 gets its clocks from `rp1::platform::prepare`. Proc1 uses
   `Clocks::wait_from_proc0(&core, timeout)`. Pass `0.micros()` for a single attempt.
 - `Uart::split` gives a `Tx` and `Rx` for use in main and an ISR on the owning core.
   Each half exposes its own IRQ status and mask operations. Both `Uart::enable_rx_interrupt`
@@ -433,7 +445,7 @@ STATIC (2026-11-28). See [Interrupt priorities](interrupts.md#優先度).
 - Use `Priority::control::<P>()` for priorities 2–4. A handler using a core-local Slot
   can use `Binding::set_slot_priority::<P, _, _>(&slot)` or
   `Slot::control_priority::<P>()` to check its ceiling at compile time.
-- `platform::with_scmi_deferred(&pcie, || ...)` defers IRQ57 during bounded proc0
+- `sys.scmi.deferred(|| ...)` defers IRQ57 during bounded proc0
   thread work. Keep SCMI-dependent calls outside the scope.
 - `Pcie` no longer implements `Send`. Retain it in proc0 thread mode. Use
   `pcie_state()` or `scmi_state()` for the published state from either core.

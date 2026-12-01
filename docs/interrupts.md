@@ -96,12 +96,12 @@ rate は測っていない。相手コア WFE の位相掃引は、SRAM 条件�
 起動時のクロック一覧の集中と占有の上限は未解決。
 
 IRQ57 が遅らせるのは proc0 のスレッドと優先度 6〜7 で、優先度 0〜5 の ISR は割り込める（STATIC）。
-SCMI の実装が IRQ57 用のマスク（`__with_scmi_masked`、優先度 6〜7）を使うのは、`with_scmi_deferred` の
+SCMI の実装が IRQ57 用のマスク（`__with_scmi_masked`、優先度 6〜7）を使うのは、`Scmi::deferred` の
 入口と統計の読み出しの 2 か所（STATIC）。
 proc1 の SPI 負荷試験で記録した 111 µs は、proc0 の観測器がこのマスクの内側で測った最大（+1 tick）で、
 SCMI の処理時間ではない（[SPI の測定条件](spi.md#hardware-proof)、HW、2026-11-30）。
 スレッドの継続を遅延させたくない場合は、短いデバイス待機から継続までを
-`platform::with_scmi_deferred` で囲む。IRQ57 だけを保留し、出口で配送を再開する。
+`sys.scmi.deferred(|| ...)`（`System::scmi`）で囲む。IRQ57 だけを保留し、出口で配送を再開する。
 Linux の応答が必要な処理はスコープの外に置く。
 
 DOC / STATIC。Linux の [SCMI mailbox transport](https://github.com/raspberrypi/linux/blob/rpi-6.12.y/drivers/firmware/arm_scmi/transports/mailbox.c)
@@ -257,9 +257,9 @@ PWM0 と TIMER_3 は試作ファームでの観測を根拠に `IRQ_VERIFIED` �
 
 掃引は lab のイメージだけが行い、ライブラリの起動経路には入っていない（STATIC）。
 
-SCMI（57）は `platform::init` が proc0 に設定する（STATIC）。
+SCMI（57）は `Prepared::start`（`platform::prepare` の結果）が proc0 に設定する（STATIC）。
 
-PCIe（53）は `platform::init` の最後に proc0 で PERSTn の検出器として武装する（優先度 0、STATIC）。
+PCIe（53）は `Prepared::start` の最後に proc0 で PERSTn の検出器として武装する（優先度 0、STATIC）。
 RAM 上で動く Linux から RP1 の PCIe コントローラを unbind した試験では、IRQ53 が 1 回入り、
 本体の測定値は 3 µs、共有窓の状態は Lost になった（HW、2026-11）。
 `PCIE_INTE` を bit 1（PERSTn の辺）だけにし、入場で `PCIE_INTS` に何か立っていれば

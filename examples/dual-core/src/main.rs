@@ -20,9 +20,10 @@ static VALUES: Spsc<u32, 8> = Spsc::new();
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    // Clocks (200 MHz clk_sys), Linux's blocks, the log, the PCIe endpoint (waits for Linux's
-    // probe, about 3 s after RP1 starts) and the SCMI clock server.
-    let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    // Clocks (200 MHz clk_sys), Linux's blocks and the log; then the SCMI clock server and the
+    // PCIe endpoint (waits for Linux's probe, about 3 s after RP1 starts).
+    let prepared = rp1::platform::prepare(&mut core, p.platform).unwrap();
+    let mut sys = prepared.start().unwrap();
     log!("PLAT_INIT ok=1 {}\n", sys.report).unwrap();
     let mut heartbeat = heartbeat::Heartbeat::start(p.TIMER_ALARM0, p.irq.TIMER_0);
     p.proc1.launch(&mut core).unwrap();

@@ -209,7 +209,10 @@ impl Bench<'_> {
 
 #[entry(proc0)]
 fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let clocks = &rp1::platform::init(&mut core, p.platform).unwrap().clocks;
+    let clocks = &rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap()
+        .clocks;
     let mut uart = parts!(p).init(clocks, BAUD.Hz()).unwrap();
     p.proc1.launch(&mut core).unwrap();
     let mut bench = Bench {

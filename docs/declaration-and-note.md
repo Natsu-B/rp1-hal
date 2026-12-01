@@ -284,8 +284,9 @@ pub mod rp1 {
 `host_irq = true` のコアには `host_irq: rp1_link::notify::HostIrq` が、`doorbell = N` のコアには
 `doorbell: rp1::DoorbellK`（`rp1_link::notify::Doorbell<N, K>` の別名）と `p.irq.IO_BANK0` が入る。
 `p.link.try_open()` が作る端点の型は `notify` で決まる（protocol.md §3）。
-`platform` は生成される `rp1::platform::init(&mut core, p.platform)` に渡す。これがクロック・Linux 側ブロック・
-宣言した log・PCIe エンドポイント・SCMI サーバーを順に立ち上げ（`rp1_hal::platform`）、`System`（`clocks`、`pcie`、`report`）を返す。
+`platform` は生成される `rp1::platform::prepare(&mut core, p.platform)` に渡す。これがクロック・Linux 側ブロック・
+宣言した log を立ち上げて PCIe エンドポイントを止めた状態（quiesce）にし、`Prepared` を返す。続く `Prepared::start()` が
+SCMI サーバーと PCIe エンドポイントを立ち上げ（`rp1_hal::platform`）、`System`（`clocks`、`pcie`、`scmi`、`report`）を返す。
 
 ## 2. `.note.rp1` の形式
 

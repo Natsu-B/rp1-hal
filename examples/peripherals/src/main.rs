@@ -17,7 +17,8 @@ rp1_rt::bind!();
 
 #[entry(proc0)]
 fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let prepared = rp1::platform::prepare(&mut core, p.platform).unwrap();
+    let sys = prepared.start().unwrap();
     report(
         "log",
         log!("hello from RP1 proc0\n").map_err(|_| "UART0 log write failed"),

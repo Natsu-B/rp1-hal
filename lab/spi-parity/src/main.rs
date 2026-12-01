@@ -449,7 +449,9 @@ fn devices(bus: &mut Bus<'_>, mut cs0: Pin<22>, mut cs1: Pin<23>) -> Result<(), 
 }
 
 fn run(core: &mut Proc0, mut p: rp1::Proc0Resources) -> Result<(), Error> {
-    let sys = rp1::platform::init(core, p.platform).unwrap();
+    let sys = rp1::platform::prepare(core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     p.proc1.launch(core).unwrap();
     #[cfg(feature = "isr-trace")]
     platform_trace::install();

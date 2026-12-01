@@ -39,7 +39,7 @@ fn observed(bits: u32) {
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let sys = rp1::platform::prepare(&mut core, p.platform).and_then(|prepared| prepared.start()).unwrap();
     unsafe { TRIGGER.write_volatile(0) };
     p.proc1.launch(&mut core).unwrap();
     #[cfg(not(feature = "reload-swapped"))]

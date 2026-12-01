@@ -21,7 +21,9 @@ type Sample = [u32; 4];
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let mut sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     log!("PLAT_INIT ok=1 {}\n", sys.report).unwrap();
     p.proc1.launch(&mut core).unwrap();
     rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, 10.secs()).unwrap();

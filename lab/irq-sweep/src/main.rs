@@ -3,7 +3,7 @@
 //! each block's interrupt output raise? Markers go to UART0; lab/verify-irq.py --sweep reads
 //! them. See sweep.rs.
 //!
-//! The sweep runs inside the platform init (`__init_before_link`), before the PCIe endpoint is
+//! The sweep runs inside the platform's prepare (`__prepare_before_link`), before the PCIe endpoint is
 //! brought up. Until then the host has no link to RP1, so Linux, which the loader starts right
 //! after this image, cannot touch a register while a block is being raised. The cost is a later
 //! link: the sweep must end well before Linux releases PERSTn (about 2.5 s after this image
@@ -40,7 +40,7 @@ fn hash(seeds: &[u32]) -> u32 {
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::__init_before_link(&mut core, p.platform, |clocks| {
+    let prepared = rp1::platform::__prepare_before_link(&mut core, p.platform, |clocks| {
         log!(
             "proc0 clocks sys_hz={} uart_hz={}\n",
             clocks.sys().raw(),
@@ -67,7 +67,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         NONCE.store(hash(&[started, reg::now()]), Relaxed);
         sweep::run(sweep::TABLE);
     });
-    let sys = match sys {
+    let sys = match prepared.and_then(|prepared| prepared.start()) {
         Ok(sys) => sys,
         Err(e) => {
             let _ = log!("PLAT_INIT ok=0 {:?}\n", e);

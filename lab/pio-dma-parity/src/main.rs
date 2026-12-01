@@ -54,7 +54,9 @@ const PHASE_LIMIT: u32 = 30_000_000;
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let stack = unsafe { stack_watermark::paint_core::<0>() };
-    let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let mut sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     log!("PIO_D_PLAT ok=1 stack_free={}\n", stack.free_bytes()).unwrap();
     p.proc1.launch(&mut core).unwrap();
     rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM0, &mut p.irq.TIMER_0).unwrap();

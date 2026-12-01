@@ -95,7 +95,9 @@ fn wait_from(start: u32, us: u32) {
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
-    let _sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let _sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     p.proc1.launch(&mut core).unwrap();
     loop {
         rp1_rt::wait_for_event();

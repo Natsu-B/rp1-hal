@@ -11,7 +11,7 @@ use rp1_hal::{
     dma::{Channel, Error, Irq, Lease, PioFifo, PioRequests, PioTransfer},
     pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, ch, common, int::TERMINAL},
     pio::{PIOBuilder, PIOExt, Rx},
-    platform::Pcie,
+    scmi::Scmi,
     timer::{Deadline, Duration, Timer, WaitTimer},
 };
 use rp1_rt::{Proc0, Proc1, entry};
@@ -55,11 +55,13 @@ static WAKE_VECTOR: AtomicU32 = AtomicU32::new(0);
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let mut sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     p.proc1.launch(&mut core).unwrap();
     rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM0, &mut p.irq.TIMER_0).unwrap();
     #[cfg(feature = "proc0")]
-    campaign!(p, &sys.clocks, Some(&sys.pcie), split, ch0);
+    campaign!(p, &sys.clocks, Some(&sys.scmi), split, ch0);
     #[cfg(not(feature = "proc0"))]
     peer()
 }
@@ -79,7 +81,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
 }
 
 macro_rules! campaign {
-    ($p:ident, $clocks:expr, $pcie:expr, $split:ident, $ch:ident) => {{
+    ($p:ident, $clocks:expr, $scmi:expr, $split:ident, $ch:ident) => {{
         let (pio, sms) = $p.pio.$split($clocks).ok().unwrap();
         let mut dma = $p.dma.init_pio($clocks).unwrap();
         let mut ping = $p.link.open().unwrap().ping;
@@ -116,7 +118,7 @@ macro_rules! campaign {
                 }
             }
             let start = tick();
-            let (rows, result) = rig.run(run, &mut dma.$ch, &mut rx, &mut lease, $pcie);
+            let (rows, result) = rig.run(run, &mut dma.$ch, &mut rx, &mut lease, $scmi);
             log!(
                 "D_DEFAULT_END core={OWNER} run={run} rows={rows} start={start} end={} pass={} error={}\n",
                 tick(),
@@ -442,7 +444,7 @@ impl Rig {
         channel: &mut Channel<CHANNEL, PioRequests, OWNER>,
         rx: &mut PioFifo<Rx<0, I>>,
         lease: &mut Lease<'_>,
-        pcie: Option<&Pcie>,
+        scmi: Option<&Scmi<Proc0>>,
     ) -> (usize, Checked<()>) {
         let cases = [
             Case::Wfe,
@@ -458,10 +460,9 @@ impl Rig {
             let mut executed = 0;
             for _ in 0..case.trials() {
                 let mut trial = || self.trial(case, channel, rx, lease);
-                let result = if let Some(pcie) = pcie {
+                let result = if let Some(scmi) = scmi {
                     let start = tick();
-                    let result = rp1_hal::platform::with_scmi_deferred(pcie, &mut trial)
-                        .unwrap_or(Err("scmi-scope"));
+                    let result = scmi.deferred(&mut trial).unwrap_or(Err("scmi-scope"));
                     let elapsed = tick().wrapping_sub(start);
                     // Keep IRQ57 eligible for at least four ticks per tick deferred.
                     until(100.max(4 * elapsed), || false);

@@ -236,7 +236,9 @@ fn faults(adc: &mut rp1::Adc, wait: &mut WaitTimer) -> Result<(), Error> {
 
 #[entry(proc0)]
 fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     let mut adc = p.adc.init(&sys.clocks).unwrap();
     let wait = &mut p.wait_timer;
     log!("ADC_PARITY_READY\n").unwrap();

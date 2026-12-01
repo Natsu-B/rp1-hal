@@ -56,7 +56,9 @@ const HOLD_LIMIT_US: u32 = 2_000;
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
-    let _sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let _sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     unsafe {
         REPLY.write_volatile(0);
         COMMAND.write_volatile(0);

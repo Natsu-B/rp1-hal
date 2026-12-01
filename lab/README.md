@@ -509,7 +509,7 @@ come from symbol names: platform = `rp1_rt`, `rp1_hal`, `rp1_link`, `rp1_proto`,
 the vector tables, the reset code and the `rp1` module that rp1-build generates; runtime =
 `core` and compiler-builtins; user = the firmware crate and other named symbols;
 unattributed = anonymous constants, literal pools and padding. LTO inlines platform code into
-user functions (for example `platform::init` into `main`), so the platform figure is a lower
+user functions (for example `platform::Prepared::start` into `main`), so the platform figure is a lower
 bound and the user figure an upper bound. The compiler's panic entry symbol is attributed to
 user code by name, including when rp1-rt supplies the handler.
 
@@ -855,7 +855,7 @@ board reads no tach pulses, also with stock RP1 firmware.
 ## PR-E fault injection (`fault-inject`)
 
 STATIC / 実機未検証. This lab image uses the same RP1 clock authority and
-`platform::init` as the realos firmware. The standard kernel, SCMI modules,
+`platform::prepare` / `Prepared::start` as the realos firmware. The standard kernel, SCMI modules,
 Ethernet and USB setup are described in [Real Raspberry Pi OS environment](#real-raspberry-pi-os-environment-realos).
 Deploy the lab image in its own realos boot set. It owns timer alarms 0 and 1
 and accepts one request per firmware boot through the link page's lab scratch

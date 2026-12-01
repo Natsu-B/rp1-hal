@@ -11,6 +11,7 @@ use rp1_hal::{
     fugit::{ExtU32, RateExtU32, TimerInstantU32},
     gpio::{Output, Pin},
     log, pac, platform,
+    scmi::Scmi,
     spi::{Config, Try},
     timer::{Alarm, Deadline, Timer},
     uart,
@@ -256,7 +257,7 @@ impl ScmiProbe {
     fn run<T>(
         &mut self,
         defer: bool,
-        pcie: &platform::Pcie,
+        server: &Scmi<Proc0>,
         f: impl FnOnce() -> T,
     ) -> (T, u32, u32) {
         if !defer {
@@ -284,14 +285,15 @@ impl ScmiProbe {
                 break stamp;
             }
         };
-        let (result, entries, pending) = platform::with_scmi_deferred(pcie, || {
-            let entries = platform_trace::scmi_entries();
-            let result = f();
-            assert_eq!(platform_trace::scmi_entries(), entries);
-            let pending = scmi_pending().then(|| (now(), platform::scmi_stats(pcie).requests));
-            (result, entries, pending)
-        })
-        .unwrap();
+        let (result, entries, pending) = server
+            .deferred(|| {
+                let entries = platform_trace::scmi_entries();
+                let result = f();
+                assert_eq!(platform_trace::scmi_entries(), entries);
+                let pending = scmi_pending().then(|| (now(), server.stats().requests));
+                (result, entries, pending)
+            })
+            .unwrap();
         let returned = now();
         let scope = returned.wrapping_sub(not_pending_at);
         self.scope_max = self.scope_max.max(scope);
@@ -299,7 +301,7 @@ impl ScmiProbe {
         if let Some((pending_at, requests)) = pending {
             assert_eq!(platform_trace::scmi_entries(), entries + 1);
             let served = platform_trace::scmi_last_exit();
-            assert!(platform::scmi_stats(pcie).requests > requests);
+            assert!(server.stats().requests > requests);
             let observed = served.wrapping_sub(pending_at);
             let upper = served.wrapping_sub(not_pending_at);
             assert!(observed <= upper && upper <= scope);
@@ -313,7 +315,9 @@ impl ScmiProbe {
 
 #[entry(proc0)]
 fn run(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     platform_trace::install_with_scmi_exit();
     let _sense = p.pins.gpio23.into_input();
     let mut fall = p.TIMER_ALARM3;
@@ -373,7 +377,7 @@ fn run(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let mut overlap_uart = 0;
     let mut scmi = ScmiProbe::default();
     let mut max_trial_blocked = 0;
-    let before = platform::scmi_stats(&sys.pcie).requests;
+    let before = sys.scmi.stats().requests;
     for trial in 0..1_000 {
         // Vary the phase relative to both alarms and spread the scopes across the clock load.
         let trial_at = first.wrapping_add(trial * 10_000 + trial % PERIOD);
@@ -382,7 +386,7 @@ fn run(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         for value in 0..depth as u8 {
             assert_eq!(spi.try_write_word(value).unwrap(), Try::Ready(()));
         }
-        let ((window, returned), overlap, spi_scope) = scmi.run(defer, &sys.pcie, || {
+        let ((window, returned), overlap, spi_scope) = scmi.run(defer, &sys.scmi, || {
             let end = Deadline::after(2_000.micros()).unwrap();
             let window = idle_probe::arm(status, depth as u32 * 8);
             unsafe { select.write_volatile(1) };
@@ -401,7 +405,7 @@ fn run(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
             assert_eq!(spi.try_read_word::<u8>().unwrap(), Try::Ready(value));
         }
 
-        let ((started, end, returned), overlap, uart_scope) = scmi.run(defer, &sys.pcie, || {
+        let ((started, end, returned), overlap, uart_scope) = scmi.run(defer, &sys.scmi, || {
             let started = now();
             let end = Deadline::after((230 + trial % 71).micros()).unwrap();
             if loaded && (12..=21).contains(&trial) && trial % 3 == 0 {
@@ -471,7 +475,7 @@ fn run(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         )
         .unwrap();
     }
-    let after = platform::scmi_stats(&sys.pcie).requests;
+    let after = sys.scmi.stats().requests;
     let mode = if defer { "deferred" } else { "default" };
     log!("PRIO_DONE mode={mode} requests_before={before} requests_after={after} overlap_spi={overlap_spi} overlap_uart={overlap_uart}\n").unwrap();
     loop {

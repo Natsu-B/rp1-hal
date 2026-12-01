@@ -1152,7 +1152,7 @@ fn hash(words: &[u32]) -> u32 {
 
 /// P0 and P1 run in the log step of the platform init, the only step that holds `&mut Proc0`
 /// (launch needs it); P2, PA and PB1 in the step after it. Nothing of the init runs between
-/// the two (rp1-hal platform `run`), so all five stages are at the position of the sweep hook.
+/// the two (rp1-hal platform `prepare`), so all five stages are at the position of the sweep hook.
 #[inline(never)]
 fn before_link_p0_p1(core: &mut Proc0, launcher: rp1_rt::Proc1Launcher) {
     let probe = probe();
@@ -1244,25 +1244,28 @@ fn launch_proc1(
     launcher.launch(core)
 }
 
-/// The platform init: `Token::init` with the generated log step (`rp1::log::init`), as the
-/// generated `__init_before_link` calls it. The log step also holds `&mut Proc0`, which the
-/// launch needs; the hook after it does not (rp1-hal platform `run`: nothing runs between
-/// the two). The product code is inlined here and nowhere else in the probe's functions.
+/// The platform bring-up: `Token::prepare` with the generated log step (`rp1::log::init`), as
+/// the generated `__prepare_before_link` calls it, then `Prepared::start`. The log step also
+/// holds `&mut Proc0`, which the launch needs; the hook after it does not (rp1-hal platform
+/// `prepare`: nothing runs between the two). The product code is inlined here and nowhere else
+/// in the probe's functions.
 #[inline(never)]
 fn platform_init(
     core: &mut Proc0,
     token: platform::Token,
     launcher: rp1_rt::Proc1Launcher,
 ) -> Result<platform::System, platform::InitError> {
-    token.init(
-        core,
-        |core| {
-            rp1::log::init(core)?;
-            before_link_p0_p1(core, launcher);
-            Ok(())
-        },
-        |_clocks| before_link_rest(),
-    )
+    token
+        .prepare(
+            core,
+            |core| {
+                rp1::log::init(core)?;
+                before_link_p0_p1(core, launcher);
+                Ok(())
+            },
+            |_clocks| before_link_rest(),
+        )
+        .and_then(|prepared| prepared.start())
 }
 
 #[entry(proc0)]

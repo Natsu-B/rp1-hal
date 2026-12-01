@@ -55,26 +55,26 @@ STATIC: declaring `adc` assigns the block, clock and reset.
 Without the declaration, the ADC stays Linux's, as before.
 
 Either core may own the ADC. On proc1, `init` needs proc0's clocks.
-`Clocks::wait_from_proc0` returns the value proc0's `platform::init` published
+`Clocks::wait_from_proc0` returns the value proc0's `platform::prepare` published
 (see [Clocks on proc1](#clocks-on-proc1)).
 
 ## Clocks on proc1
 
-STATIC: only proc0 holds the platform token, so only proc0's `platform::init` creates a
+STATIC: only proc0 holds the platform token, so only proc0's `platform::prepare` creates a
 `Clocks`. When its clock step (step 2: clk_sys and the blocks Linux owns) succeeds, and only
-then, init stores the value in a rp1-hal-private `.shared` cell (frequencies first, then a
+then, prepare stores the value in a rp1-hal-private `.shared` cell (frequencies first, then a
 ready word with a release store). A later step that fails (log, warm start, quiesce,
-endpoint, SYSCFG) does not withdraw it: a published value means the clocks are up, not that
-the whole platform init succeeded. A failing clock step leaves the ready word 0.
-The value is published once per image load: `init` consumes the one `platform::Token`, and
+endpoint, SYSCFG; the last two in `Prepared::start`) does not withdraw it: a published value
+means the clocks are up, not that the whole platform bring-up succeeded. A failing clock step leaves the ready word 0.
+The value is published once per image load: `prepare` consumes the one `platform::Token`, and
 `.shared` is loaded with the image (ready word 0).
 `Clocks::wait_from_proc0(&core, timeout)` reads the ready word with an acquire load,
 checks the published rates and returns a copy. It retries `Error::NotReady` against the
 64-bit 1 MHz timer until `timeout`. Pass `0.micros()` to try once.
 A stale clock tree returns `Error::Precondition` immediately.
 Only loads and stores are used (no LDREX/STREX in shared SRAM). Safe code cannot build a
-`Clocks` from arbitrary numbers, so a proc1 `Clocks` still means "proc0's init ran".
-Launching proc1 after init (the usual order) makes the wait return at once.
+`Clocks` from arbitrary numbers, so a proc1 `Clocks` still means "proc0's clock step ran".
+Launching proc1 after `start` (the order of the examples) makes the wait return at once.
 
 ## Sequence
 

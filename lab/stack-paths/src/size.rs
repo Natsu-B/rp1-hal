@@ -2,7 +2,7 @@
 //! bytes of each section kind by owner.
 //!
 //! Ownership comes from symbol names, so it is approximate (STATIC): LTO inlines platform code
-//! into the user's functions (for example `platform::init` into `main`), which counts as user
+//! into the user's functions (for example `platform::Prepared::start` into `main`), which counts as user
 //! code, and anonymous constants and literal pools have no owner. The platform figure is
 //! therefore a lower bound and the user figure an upper bound.
 

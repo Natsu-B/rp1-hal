@@ -91,7 +91,9 @@ fn TIMER_1() {
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     let nonce = status_nonce::publish(&sys.report);
     log!(
         "PARITY_DELAY_BOOT nonce={nonce:08x} PLAT_INIT ok=1 {}\n",

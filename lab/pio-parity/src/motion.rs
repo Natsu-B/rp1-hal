@@ -29,7 +29,9 @@ use log;
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let stack = unsafe { stack_watermark::paint_core::<0>() };
-    let mut sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let mut sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     rp1_hal::log!(
         "PIO_E_BOOT clock={} stack0_free={}\n",
         sys.clocks.sys().raw(),

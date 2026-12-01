@@ -150,7 +150,9 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     }
     rp1_proto::barrier();
 
-    let sys = rp1::platform::init(&mut core, p.platform).unwrap();
+    let sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap();
     log!("PLAT_INIT ok=1 {}\n", sys.report).unwrap();
     let mut alarm = p.TIMER_ALARM0;
     schedule(&mut alarm);

@@ -26,7 +26,7 @@ use rp1_hal::{
         int::{self, TERMINAL},
     },
     pio::{InstalledProgram, PIOBuilder, PIOExt, Rx, UninitStateMachine},
-    platform::Pcie,
+    scmi::Scmi,
     timer::{Deadline, Duration, Timer, WaitTimer},
 };
 use rp1_rt::{Proc0, Proc1, entry};
@@ -92,14 +92,17 @@ static mut FAULT_DESTINATION: [u32; 4] = [0; 4];
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     // SAFETY: entry on proc0, before anything enables its interrupts.
     let stack = unsafe { stack_watermark::paint_core::<0>() };
-    let mut sys = rp1::platform::init(&mut core, p.platform).ok().unwrap();
+    let mut sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .ok()
+        .unwrap();
     p.proc1.launch(&mut core).ok().unwrap();
     rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM0, &mut p.irq.TIMER_0)
         .ok()
         .unwrap();
 
     #[cfg(feature = "proc0")]
-    campaign!(&sys.clocks, Some(&sys.pcie), p, stack);
+    campaign!(&sys.clocks, Some(&sys.scmi), p, stack);
     #[cfg(not(feature = "proc0"))]
     observe::peer(&stack)
 }
@@ -123,7 +126,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
 }
 
 macro_rules! campaign {
-    ($clocks:expr, $pcie:expr, $p:ident, $stack:ident) => {{
+    ($clocks:expr, $scmi:expr, $p:ident, $stack:ident) => {{
         let (pio, sms) = split_pio!($p, $clocks);
         let mut dma = $p.dma.init_pio($clocks).ok().unwrap();
         let mut ping = $p.link.open().ok().unwrap().ping;
@@ -166,7 +169,7 @@ macro_rules! campaign {
             irq: $p.dma_irq,
             wait: $p.wait_timer,
             pool: $p.dma_pool,
-            pcie: $pcie,
+            scmi: $scmi,
             run: 0,
             sequence: 0,
         };
@@ -452,7 +455,7 @@ struct Rig<'a> {
     irq: Irq<OWNER>,
     wait: WaitTimer,
     pool: rp1_hal::dma::Pool<2>,
-    pcie: Option<&'a Pcie>,
+    scmi: Option<&'a Scmi<Proc0>>,
     run: u32,
     sequence: u32,
 }
@@ -764,10 +767,10 @@ fn terminal_signal(n: u8) -> u32 {
 }
 
 #[inline(never)]
-fn scope(pcie: Option<&Pcie>, f: &mut dyn FnMut() -> Checked<()>) -> Checked<()> {
+fn scope(scmi: Option<&Scmi<Proc0>>, f: &mut dyn FnMut() -> Checked<()>) -> Checked<()> {
     let start = tick();
-    let result = if let Some(pcie) = pcie {
-        rp1_hal::platform::with_scmi_deferred(pcie, f).map_err(|_| "SCMI scope")?
+    let result = if let Some(scmi) = scmi {
+        scmi.deferred(f).map_err(|_| "SCMI scope")?
     } else {
         f()
     };
@@ -1130,7 +1133,7 @@ impl Rig<'_> {
                         set_len(&mut src, len)?;
                         set_len(&mut dst, len)?;
                         src.as_mut_slice().fill(byte);
-                        scope(self.pcie, &mut || {
+                        scope(self.scmi, &mut || {
                             let capture = observe::begin(1 << n, 0, 10)?;
                             capture.hold_irq();
                             let transfer = channel.start(&mut src, &mut dst);
@@ -1224,7 +1227,7 @@ impl Rig<'_> {
                 }
                 lease.as_mut_slice()[..4].copy_from_slice(&(len as u32).to_le_bytes());
             }
-            scope(self.pcie, &mut || {
+            scope(self.scmi, &mut || {
                 reset_sm(sm);
                 reconfigure_fifo(sm, entry);
                 if tx && len == 1 {
@@ -1306,7 +1309,7 @@ impl Rig<'_> {
             let mut counts = Counts::new();
             let [mut dst0, mut dst1] = dma(self.pool.leases(4))?;
             for _ in 0..NORMAL {
-                scope(self.pcie, &mut || {
+                scope(self.scmi, &mut || {
                     reset_sm(0);
                     reset_sm(1);
                     reconfigure_fifo(0, program.offset());
@@ -1373,7 +1376,7 @@ impl Rig<'_> {
             };
             let mut dst = dma(self.pool.lease(0, 4))?;
             for _ in 0..RECOVERY {
-                scope(self.pcie, &mut || {
+                scope(self.scmi, &mut || {
                     reset_sm(0);
                     reconfigure_fifo(0, entry);
                     let watch = observe::begin(1, 0, 0)?;
@@ -1434,7 +1437,7 @@ impl Rig<'_> {
         let mut dst = dma(self.pool.lease(0, 4))?;
         let ack = dma(BusAddr::from_proc(dst.as_slice().as_ptr().addr()))?.0 as u32;
         for _ in 0..RECOVERY {
-            scope(self.pcie, &mut || {
+            scope(self.scmi, &mut || {
                 reset_sm(0);
                 reconfigure_fifo(0, entry);
                 let before = observe::deliveries(0);
@@ -1471,7 +1474,7 @@ impl Rig<'_> {
         let (mut body, mut reuse) = (Counts::new(), Counts::new());
         let mut dst = dma(self.pool.lease(0, 4))?;
         for _ in 0..RECOVERY {
-            scope(self.pcie, &mut || {
+            scope(self.scmi, &mut || {
                 reset_sm(0);
                 reconfigure_fifo(0, entry);
                 let watch = observe::begin(1, 0, 0)?;
@@ -1531,7 +1534,7 @@ impl Rig<'_> {
         let mut src = dma(self.pool.lease(0, CAPACITY))?;
         set_len(&mut src, 257)?;
         for _ in 0..RECOVERY {
-            scope(self.pcie, &mut || {
+            scope(self.scmi, &mut || {
                 reset_sm(0);
                 let watch = observe::begin(1, 0, 0)?;
                 let mut t = dma(channel.try_start_to_pio(&mut src, tx))?;
@@ -1605,7 +1608,7 @@ impl Rig<'_> {
         let mut counts = Counts::new();
         let mut dst = dma(self.pool.lease(0, 4))?;
         for _ in 0..RECOVERY {
-            scope(self.pcie, &mut || {
+            scope(self.scmi, &mut || {
                 reset_sm(0);
                 reconfigure_fifo(0, entry);
                 let watch = observe::begin(1, 0, 10)?;
@@ -1631,7 +1634,7 @@ impl Rig<'_> {
         let [mut src, mut dst] = dma(self.pool.leases(4))?;
         let fault_dst = dma(BusAddr::from_proc((&raw mut FAULT_DESTINATION) as usize))?;
         for _ in 0..RECOVERY {
-            scope(self.pcie, &mut || {
+            scope(self.scmi, &mut || {
                 let watch = observe::begin(1 << 7, 0, 10)?;
                 watch.hold_irq();
                 // This is the same unmapped read stimulus as dma-parity.
@@ -1654,7 +1657,7 @@ impl Rig<'_> {
                 body.record(watch.collect()?, 1 << 7, mode, Kind::Fault, waited);
                 check(retired(7), "late status")
             })?;
-            scope(self.pcie, &mut || {
+            scope(self.scmi, &mut || {
                 let watch = observe::begin(1 << 7, 0, 10)?;
                 src.as_mut_slice().fill(0x53);
                 watch.hold_irq();
