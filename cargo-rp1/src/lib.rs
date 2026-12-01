@@ -28,6 +28,64 @@ pub struct Report {
     pub source: [u8; 20],
     /// IDs of the blocks the note claims.
     pub blocks: BTreeSet<u16>,
+    /// The resident part, if the image was linked with its address range.
+    pub resident: Option<Resident>,
+}
+
+/// The resident functions (`#[rp1_rt::resident]`) of an image and their direct calls to
+/// functions that are not resident.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Resident {
+    pub functions: BTreeSet<String>,
+    /// (resident caller, callee that is not resident), each pair once.
+    pub calls_out: BTreeSet<(String, String)>,
+}
+
+/// Functions inside `__rp1_resident_text..__rp1_resident_text_end` (rp1-rt `link.x`) and their
+/// direct calls, from the direct-branch call graph of the automatic ISRAM plan
+/// ([`isram::call_graph`]). `None` for an image linked without the range.
+pub fn resident(file: &object::File<'_>, disassembly: &str) -> Result<Option<Resident>> {
+    let symbol = |name: &str| {
+        file.symbols()
+            .find(|s| s.name() == Ok(name))
+            .map(|s| s.address())
+    };
+    let (Some(start), Some(end)) = (
+        symbol("__rp1_resident_text"),
+        symbol("__rp1_resident_text_end"),
+    ) else {
+        return Ok(None);
+    };
+    let mut functions = BTreeMap::new();
+    for s in file.symbols() {
+        if s.kind() == SymbolKind::Text && s.size() != 0 {
+            functions.insert(s.name()?.to_string(), s.address() & !1);
+        }
+    }
+    Ok(Some(resident_from(
+        &functions,
+        &isram::call_graph(disassembly),
+        start..end,
+    )))
+}
+
+/// [`resident`] from the parts (host-testable): function addresses, call graph, range.
+pub fn resident_from(
+    functions: &BTreeMap<String, u64>,
+    graph: &BTreeMap<String, BTreeSet<String>>,
+    range: Range<u64>,
+) -> Resident {
+    let inside = |name: &str| functions.get(name).is_some_and(|a| range.contains(a));
+    let mut r = Resident::default();
+    for name in functions.keys().filter(|n| inside(n)) {
+        r.functions.insert(name.clone());
+        for callee in graph.get(name).into_iter().flatten() {
+            if functions.contains_key(callee) && !inside(callee) {
+                r.calls_out.insert((name.clone(), callee.clone()));
+            }
+        }
+    }
+    r
 }
 
 impl Report {
@@ -331,6 +389,7 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         return Err("invalid embedded overlay".into());
     }
     let exclusive_instructions = check_instructions(path, &file, objdump, image_end as u32)?;
+    let resident = resident(&file, &disassemble(path, objdump)?)?;
     Ok(Report {
         image_bytes: image_end - 0x2000_0000,
         isram_bytes: isram,
@@ -342,7 +401,20 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         note_version: note.version(),
         source,
         blocks,
+        resident,
     })
+}
+
+/// `objdump -d` of the image, as the call graph reads it.
+fn disassemble(path: &Path, objdump: &Path) -> Result<String> {
+    let out = Command::new(objdump)
+        .args(["-d", "--no-show-raw-insn"])
+        .arg(path)
+        .output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).to_string().into());
+    }
+    Ok(String::from_utf8(out.stdout)?)
 }
 
 /// Checks every instruction of an image. Returns the number of exclusive ones.
@@ -1080,6 +1152,46 @@ pub fn check_exclusives(text: &str, read_word: impl Fn(u32) -> Option<u32>) -> R
 mod tests {
     use super::*;
 
+    /// Calls from resident code count once per (caller, callee) pair; calls into resident
+    /// code, calls between resident functions and branches to non-functions do not count.
+    #[test]
+    fn resident_calls_out_of_the_range() {
+        let functions: BTreeMap<String, u64> = [
+            ("handler", 0x100),
+            ("serve", 0x180),
+            ("helper", 0x400),
+            ("user", 0x500),
+        ]
+        .into_iter()
+        .map(|(n, a)| (n.to_string(), a))
+        .collect();
+        let edges = |pairs: &[(&str, &str)]| {
+            let mut g: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for (a, b) in pairs {
+                g.entry(a.to_string()).or_default().insert(b.to_string());
+            }
+            g
+        };
+        let graph = edges(&[
+            ("handler", "serve"),
+            ("handler", "helper"),
+            ("serve", "helper"),
+            ("serve", "memcpy_unsized"),
+            ("user", "handler"),
+        ]);
+        let r = resident_from(&functions, &graph, 0x100..0x200);
+        assert_eq!(
+            r.functions,
+            ["handler", "serve"].map(String::from).into_iter().collect()
+        );
+        let calls: Vec<_> = r
+            .calls_out
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        assert_eq!(calls, [("handler", "helper"), ("serve", "helper")]);
+    }
+
     #[test]
     fn note_requirements_reject_another_image() {
         let report = Report {
@@ -1093,6 +1205,7 @@ mod tests {
             note_version: 3,
             source: [0xab; 20],
             blocks: BTreeSet::new(),
+            resident: None,
         };
         let require = |schema, source: &str| Require {
             schema: Some(schema),

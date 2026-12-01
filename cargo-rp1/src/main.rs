@@ -45,6 +45,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         report.link_page_bytes,
         report.exclusive_instructions
     );
+    if let Some(resident) = &report.resident {
+        println!(
+            "STATIC: resident part {} functions, {} direct calls to code that is not resident",
+            resident.functions.len(),
+            resident.calls_out.len()
+        );
+        if !resident.calls_out.is_empty() {
+            println!(
+                "warning: {} direct calls from resident code to code that is not resident:",
+                resident.calls_out.len()
+            );
+            for (caller, callee) in &resident.calls_out {
+                println!("  {caller} -> {callee}");
+            }
+        }
+    }
     if let Some((file, name)) = &check.budget {
         println!(
             "{}",

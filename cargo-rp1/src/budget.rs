@@ -142,6 +142,7 @@ mod tests {
             note_version: 3,
             source: [0; 20],
             blocks: [0, 48, 66].into(),
+            resident: None,
         }
     }
     const LIMITS: &str = "image=1256\nisram=356\ndsram=3072\nlink_page=512\n";
