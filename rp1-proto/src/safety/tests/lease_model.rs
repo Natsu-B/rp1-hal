@@ -84,6 +84,9 @@ struct Config {
     trips: bool,
     /// The calm begins only after every store of the dead P landed.
     calm_landed: bool,
+    /// With `trips`: the environment reports trips, and breaks the conditions.
+    reports: bool,
+    breaks: bool,
 }
 impl Config {
     /// The takeover: P (gives up, disarms and dies at any call) and Q. One unit = S/2 (S = 2):
@@ -115,6 +118,8 @@ impl Config {
         q_chooses: false,
         trips: true,
         calm_landed: false,
+        reports: true,
+        breaks: true,
     };
     /// A1, A2, A8. Q too may give up or disarm.
     const TAKEOVER: Config = Config {
@@ -123,8 +128,23 @@ impl Config {
     };
     /// A1, A2, A8 with time passing inside the Linux calls: a live client's store may land
     /// late, and the take may stop between reading the offer and cancelling it.
-    const TAKEOVER_STALLS: Config = Config {
+    ///
+    /// As one row it takes 4.67M states (above 80 % of the limit), so it runs in two halves:
+    /// trip reports with the conditions holding, and broken conditions without reports. A run
+    /// with both is a run of the first half with every broken-conditions tick replaced by a
+    /// report on core 0 in that tick: both make `broken` hold (Idle, Preparing and Armed block,
+    /// the reason is not read here) and both withhold an offer in Blocked for exactly that
+    /// tick (a report makes the latches unsteady for one period; the next tick sees them steady,
+    /// as it sees the conditions hold again). Only `seen`, `acked` and the latch counts differ,
+    /// and nothing in these rows reads them but the watcher's own comparisons above.
+    const TAKEOVER_STALLS_REPORTS: Config = Config {
         stalls: true,
+        breaks: false,
+        ..Config::FULL
+    };
+    const TAKEOVER_STALLS_BREAKS: Config = Config {
+        stalls: true,
+        reports: false,
         ..Config::FULL
     };
     /// A2, A3, A3b.
@@ -608,10 +628,10 @@ impl LeaseModel {
                     || calm
                         && watcher.state == State::Preparing
                         && BASE - watcher.started_at >= config.owner_bound());
-            for trips in 0..if quiet { 1 } else { 4 } {
+            for trips in 0..if quiet || !config.reports { 1 } else { 4 } {
                 for conditions in [true, false] {
                     for prepare in [false, true] {
-                        let fine = (conditions || !quiet)
+                        let fine = (conditions || (!quiet && config.breaks))
                             && (!prepare || can_prepare)
                             && (prepare || !must_prepare);
                         if fine {
@@ -621,7 +641,7 @@ impl LeaseModel {
                 }
             }
         } else {
-            let trips = if quiet { 1 } else { 3 };
+            let trips = if quiet || !config.reports { 1 } else { 3 };
             variants.extend((0..trips).map(|trip| (0, true, false, trip)));
         }
         for (trips, conditions, prepare, trip) in variants {
@@ -1533,8 +1553,18 @@ fn a1_a2_a8_hold_through_a_takeover() {
     passes("takeover", Config::TAKEOVER);
 }
 #[test]
-fn a1_a2_a8_hold_when_calls_stop_inside() {
-    passes("takeover with stalls", Config::TAKEOVER_STALLS);
+fn a1_a2_a8_hold_when_calls_stop_inside_with_trip_reports() {
+    passes(
+        "takeover with stalls, reports",
+        Config::TAKEOVER_STALLS_REPORTS,
+    );
+}
+#[test]
+fn a1_a2_a8_hold_when_calls_stop_inside_with_broken_conditions() {
+    passes(
+        "takeover with stalls, broken conditions",
+        Config::TAKEOVER_STALLS_BREAKS,
+    );
 }
 #[test]
 fn a1_a8_hold_without_the_drain_premise() {
@@ -1573,8 +1603,22 @@ fn a4_a7_feeds_arrive_in_time_and_count_once() {
     passes("feeds", Config::FEEDS);
 }
 #[test]
-fn a10_the_successor_arms_in_time() {
-    passes("calm", Config::CALM);
+fn a10_the_successor_arms_in_time_after_trip_reports() {
+    let config = Config {
+        breaks: false,
+        ..Config::CALM
+    };
+    passes("calm, reports", config);
+}
+/// With the test above: every run of "calm" (4.28M states as one row), split like
+/// `TAKEOVER_STALLS_REPORTS` (the calm itself has neither).
+#[test]
+fn a10_the_successor_arms_in_time_after_broken_conditions() {
+    let config = Config {
+        reports: false,
+        ..Config::CALM
+    };
+    passes("calm, broken conditions", config);
 }
 
 #[test]
