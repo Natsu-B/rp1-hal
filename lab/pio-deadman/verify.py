@@ -27,6 +27,7 @@ GATE_PUSH = 2 * (5 * 50 + 35 * 7 + 5 + 2 * 2)
 GATE_LATCH = 2 * (9 * 50 + 68 * 7 + 2 + 2 * 2)
 GATE_RESTORE = 2 * (5 * 50 + 35 * 7 + 5 + 2 * 2)
 RESTORE_CYCLES = 12
+SLOPE = 5 * 7
 SKEW = 4
 TRIALS = 100
 REARMS = 10_000
@@ -213,6 +214,18 @@ def judge(text, esp32_trip=None, esp32_rearm=None, esp32_hiz=None):
                 (within(fields, "width_min", "width_max", expected - 4, expected + 4),
                  f"level {level} width"),
             ]
+        # Changed after data (2026-12-01, accepted by an independent review): the same ±4 and
+        # formula, observed on GPIO13's own input; plus the slope, 5 cycles per word ± 2.
+        checks += [(fields.get("pin") == "13", f"level {level} not observed on GPIO13")
+                   for level, fields in sorted(by_level.items())]
+        if sorted(by_level) == [1, 8]:
+            single, eight = by_level[1], by_level[8]
+            slope = (num(eight, "width_min") - num(single, "width_max"),
+                     num(eight, "width_max") - num(single, "width_min"))
+            checks.append((all(SLOPE - 2 <= x <= SLOPE + 2 for x in slope), f"slope {slope}"))
+        jmp = one(rows, "DWELL_JMP")
+        checks.append((jmp is not None and jmp.get("measure") == "13" and jmp.get("after") == "23",
+                       "sampler JMP pin readback (13 while measuring, 23 after)"))
         return checks
 
     j.row("DWELL", None if not dwell else dwell_checks)
@@ -278,7 +291,20 @@ def excesses(text):
                 num(fields, "width_max") - expected)
         except (KeyError, ValueError):
             pass
-    # Report-only paths of the dwell offset: sampler pin and enable drive.
+    # Report only, declared before data: GPIO13's own input for L = 1..8. The sampler returns
+    # even widths: an even expectation must read exactly, an odd one ±1.
+    for fields in rows.get("DWELL_LEVEL", []):
+        try:
+            level = num(fields, "level")
+            expected = 3 * TOKEN + 5 * level
+            low, high = num(fields, "width_min"), num(fields, "width_max")
+            slack = 0 if expected % 2 == 0 else 1
+            match = int(expected - slack <= low and high <= expected + slack)
+            out.append(f"DEADMAN_REPORT row=DWELL_LEVEL level={level} min={low - expected}"
+                       f" max={high - expected} match={match}")
+        except (KeyError, ValueError):
+            pass
+    # Report only: the GPIO23 path carries the net's edge asymmetry, not the SM's time.
     for fields in rows.get("DWELL_PATH", []):
         try:
             expected = 3 * TOKEN + 5 * num(fields, "level")

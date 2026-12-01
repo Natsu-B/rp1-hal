@@ -452,39 +452,112 @@ pub fn dwell(bench: &mut Bench) -> Result {
         bench.release()?;
     }
     drain_fifo(bench)?;
+    // The gate observes GPIO13's own input, the pin SM0 drives. GPIO23 behind the 1 kΩ adds the
+    // net's rise/fall asymmetry (HW 2026-12-01) and is only reported (`dwell_paths`).
+    bench.set_sampler_pin(13);
+    let measuring = bench.sampler_pin();
     bench.clear_pulses();
-    let mut pass = true;
-    for level in [1u32, 8] {
+    let mut result = Ok(());
+    let mut widths = [Span::new(); 2];
+    let mut pass = measuring == 13;
+    for (index, level) in [1u32, 8].into_iter().enumerate() {
         let expected = 3 * TOKEN + 5 * level;
-        let mut width = Span::new();
+        let width = &mut widths[index];
         let mut levels = 0;
         for _ in 0..TRIALS {
             for _ in 0..level {
                 bench.push_stale();
             }
             levels += u32::from(bench.tx_level() == level);
-            bench.dm.rearm().map_err(|_| "dwell rearm")?;
-            bench.wait_latched()?;
-            width.add(one_pulse(bench)?);
+            if let Err(error) = dwell_trial(bench).map(|w| width.add(w)) {
+                result = Err(error);
+                break;
+            }
         }
         let row = width.within(expected - 4, expected + 4) && levels == TRIALS;
         pass &= row;
         log!(
-            "DEADMAN_DWELL pass={} level={level} trials={TRIALS} levels={levels} width_min={} width_max={} expected={expected}\n",
+            "DEADMAN_DWELL pass={} pin={measuring} level={level} trials={TRIALS} levels={levels} width_min={} width_max={} expected={expected}\n",
             u8::from(row),
             width.min,
             width.max,
         )
         .ok();
     }
-    dwell_paths(bench)?;
+    // Every pairing of an L=8 and an L=1 trial: 5 cycles per word, ±2 for the sampler's even
+    // readings.
+    let slope = (
+        widths[1].min as i32 - widths[0].max as i32,
+        widths[1].max as i32 - widths[0].min as i32,
+    );
+    let slope_ok = widths[0].count > 0
+        && widths[1].count > 0
+        && (SLOPE - 2..=SLOPE + 2).contains(&slope.0)
+        && (SLOPE - 2..=SLOPE + 2).contains(&slope.1);
+    pass &= slope_ok;
+    log!(
+        "DEADMAN_DWELL_SLOPE pass={} min={} max={} lo={} hi={}\n",
+        u8::from(slope_ok),
+        slope.0,
+        slope.1,
+        SLOPE - 2,
+        SLOPE + 2,
+    )
+    .ok();
+    let reports = result
+        .and_then(|()| dwell_levels(bench))
+        .and_then(|()| dwell_paths(bench));
+    bench.set_sampler_pin(23);
+    bench.set_en_drive(false);
+    let after = bench.sampler_pin();
+    pass &= after == 23;
+    log!(
+        "DEADMAN_DWELL_JMP pass={} measure={measuring} after={after}\n",
+        u8::from(measuring == 13 && after == 23)
+    )
+    .ok();
+    reports?;
     check(pass, "dwell")
 }
 
-/// Report only, no gate: the same widths with the sampler on GPIO13's own pad input instead of
-/// GPIO23 behind the 1 kΩ, and with GPIO13 at 12 mA and fast slew instead of 4 mA and slow.
-/// A width offset that follows the path or the drive is an edge asymmetry of the net; one that
-/// stays put is the SM's (post-data change request in the task notes).
+/// Interpreter: 5 cycles per queued word.
+const SLOPE: i32 = 5 * 7;
+
+/// One re-arm with the tokens already queued; the high width on the sampler's pin.
+fn dwell_trial(bench: &mut Bench) -> Result<u32> {
+    bench.dm.rearm().map_err(|_| "dwell rearm")?;
+    bench.wait_latched()?;
+    one_pulse(bench)
+}
+
+/// Report only, declared before data: GPIO13's own input for L = 1..8. The sampler returns even
+/// widths only, so an even expectation (odd L) must read exactly and an odd one ±1.
+fn dwell_levels(bench: &mut Bench) -> Result {
+    const TRIALS: u32 = 20;
+    bench.set_sampler_pin(13);
+    for level in 1..=8u32 {
+        let mut width = Span::new();
+        for _ in 0..TRIALS {
+            drain_fifo(bench)?;
+            bench.clear_pulses();
+            for _ in 0..level {
+                bench.push_stale();
+            }
+            width.add(dwell_trial(bench)?);
+        }
+        log!(
+            "DEADMAN_DWELL_LEVEL pin=13 level={level} trials={TRIALS} width_min={} width_max={} expected={}\n",
+            width.min,
+            width.max,
+            3 * TOKEN + 5 * level,
+        )
+        .ok();
+    }
+    Ok(())
+}
+
+/// Report only: the same widths through GPIO23 behind the 1 kΩ (the net's edge asymmetry, not
+/// the SM's time) and on GPIO13, each at 4 mA slow and 12 mA fast slew.
 fn dwell_paths(bench: &mut Bench) -> Result {
     const TRIALS: u32 = 20;
     for (pin, fast) in [(23u8, false), (13, false), (23, true), (13, true)] {
@@ -498,9 +571,7 @@ fn dwell_paths(bench: &mut Bench) -> Result {
                 for _ in 0..level {
                     bench.push_stale();
                 }
-                bench.dm.rearm().map_err(|_| "dwell path rearm")?;
-                bench.wait_latched()?;
-                width.add(one_pulse(bench)?);
+                width.add(dwell_trial(bench)?);
             }
             log!(
                 "DEADMAN_DWELL_PATH pin={pin} drive={} level={level} trials={TRIALS} width_min={} width_max={} expected={}\n",
@@ -512,8 +583,6 @@ fn dwell_paths(bench: &mut Bench) -> Result {
             .ok();
         }
     }
-    bench.set_sampler_pin(23);
-    bench.set_en_drive(false);
     Ok(())
 }
 

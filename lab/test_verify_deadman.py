@@ -17,7 +17,7 @@ spec.loader.exec_module(command)
 N = verify.TOKEN
 
 
-def log(readback=None, **changes):
+def log(readback=None, jmp=None, **changes):
     lines = {
         "SETUP": f"pass=1 readback=1 clk_hz=200000000 token={N} bound1={3 * N + 13} bound8={3 * N + 48}"
         " gate_push=1008 execctrl=0x0001f001 shiftctrl=0x000c0000 status=0x1"
@@ -49,8 +49,15 @@ def log(readback=None, **changes):
                    f" latch_max={cycles + 150} lo={cycles - 4} hi={cycles + 250}")
     for level in (1, 8):
         width = 3 * N + 5 * level
-        out.append(f"DEADMAN_DWELL pass=1 level={level} trials=100 levels=100"
-                   f" width_min={width - 2} width_max={width + 2} expected={width}")
+        out.append(f"DEADMAN_DWELL pass=1 pin=13 level={level} trials=100 levels=100"
+                   f" width_min={width - 1} width_max={width + 1} expected={width}")
+    out.append("DEADMAN_DWELL_SLOPE pass=1 min=33 max=37 lo=33 hi=37")
+    out.append(jmp or "DEADMAN_DWELL_JMP pass=1 measure=13 after=23")
+    for level in range(1, 9):
+        width = 3 * N + 5 * level
+        reading = width - (width % 2)
+        out.append(f"DEADMAN_DWELL_LEVEL pin=13 level={level} trials=20 width_min={reading}"
+                   f" width_max={reading} expected={width}")
     out.append("DEADMAN_RELEASE pass=1")
     out.append("DEADMAN_END pass=1 rows=9 passed=9 forced=0")
     return "\n".join(out)
@@ -122,8 +129,26 @@ class Verify(unittest.TestCase):
         self.assertEqual(len(errors), 1)
 
     def test_a_dwell_off_by_five_cycles_fails(self):
-        text = log().replace(f"width_max={3 * N + 40 + 2}", f"width_max={3 * N + 40 + 5}")
+        text = log().replace(f"width_max={3 * N + 40 + 1} expected", f"width_max={3 * N + 40 + 5} expected")
         self.assertEqual(run(text)[0]["DWELL"], "FAIL")
+
+    def test_the_dwell_gate_reads_gpio13_and_its_slope(self):
+        self.assertEqual(run(log())[0]["DWELL"], "PASS")
+        on23 = log().replace("DEADMAN_DWELL pass=1 pin=13 level=1", "DEADMAN_DWELL pass=1 pin=23 level=1")
+        self.assertEqual(run(on23)[0]["DWELL"], "FAIL")
+        # Both widths inside ±4 but 8 cycles apart in the wrong direction: the slope fails.
+        skew = log().replace(f"width_min={3 * N + 5 - 1} width_max={3 * N + 5 + 1}",
+                             f"width_min={3 * N + 5 + 3} width_max={3 * N + 5 + 4}").replace(
+            f"width_min={3 * N + 40 - 1} width_max={3 * N + 40 + 1}",
+            f"width_min={3 * N + 40 - 4} width_max={3 * N + 40 - 3}")
+        self.assertEqual(run(skew)[0]["DWELL"], "FAIL")
+        self.assertEqual(run(log(jmp="DEADMAN_DWELL_JMP pass=0 measure=13 after=13"))[0]["DWELL"], "FAIL")
+
+    def test_the_level_report_matches_even_readings(self):
+        lines = [x for x in verify.excesses(log()) if "DWELL_LEVEL" in x]
+        self.assertEqual(len(lines), 8)
+        self.assertTrue(all(x.endswith("match=1") for x in lines))
+        self.assertIn("DEADMAN_REPORT row=DWELL_LEVEL level=8 min=-1 max=-1 match=1", lines)
 
     def test_a_readback_mismatch_fails_setup(self):
         bad = ["DEADMAN_SETUP_READBACK case=sideset pass=0 build=readback expected_exec=0x60001128"
@@ -142,7 +167,7 @@ class Verify(unittest.TestCase):
         # Overhead of every trial: [shortest − interpreter max, longest − interpreter min].
         self.assertIn("DEADMAN_EXCESS row=TRIP min=47 max=109 unit=cycles", lines)
         self.assertIn("DEADMAN_EXCESS row=REARM_L0 min=50 max=150 unit=cycles", lines)
-        self.assertIn("DEADMAN_EXCESS row=DWELL_L8 min=-2 max=2 unit=cycles", lines)
+        self.assertIn("DEADMAN_EXCESS row=DWELL_L8 min=-1 max=1 unit=cycles", lines)
 
     def test_the_gate_not_the_excess_decides(self):
         text = log(TRIP=f"pass=1 trials=100 pulses=100 lat_min={3 * N + 60} lat_max={3 * N + 13 + 1009}"

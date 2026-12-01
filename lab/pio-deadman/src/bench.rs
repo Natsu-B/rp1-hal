@@ -256,6 +256,11 @@ impl<'program, 'pio> Bench<'program, 'pio> {
         write(EXECCTRL1, (execctrl & !(0x1f << 24)) | u32::from(pin) << 24);
     }
 
+    /// The sampler's JMP pin as EXECCTRL1 reads it back.
+    pub fn sampler_pin(&self) -> u8 {
+        ((read(EXECCTRL1) >> 24) & 0x1f) as u8
+    }
+
     /// Lab-only: GPIO13 at 12 mA with fast slew (`true`) or back to its configured pad.
     pub fn set_en_drive(&mut self, fast: bool) {
         let pad = if fast {
