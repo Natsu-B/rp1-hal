@@ -23,8 +23,9 @@ clock = { authority = "rp1", clk_sys_hz = 200000000 }
 log = { sink = "uart0", baudrate = 115200 }
 stack = { proc1 = "4KiB" }
 
+# SM2 and SM3 only build the SETUP readback cases and never start.
 # GPIO13 is the enable output (observed by the ESP32 on its input-only GPIO34). GPIO23 is joined
 # to it by the bench's 1 kΩ loopback and is only ever an input with a pull-up, so a released
 # GPIO13 reads high.
 [package.metadata.rp1.proc1]
-pio = { sms = [0, 1], pins = [13, 23] }
+pio = { sms = [0, 1, 2, 3], pins = [13, 23] }

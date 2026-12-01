@@ -8,8 +8,9 @@ UART0_LOG holds one boot from reset to DEADMAN_END. Each JSON file is the output
 stopped after its reply; an optional `window_s` key holds the runner's arm-to-stop time,
 which must stay below the observer's 5 s expiry. The bounds are recomputed here from the
 interpreter formulas, not taken from the log. A row without its data is UNPROVEN, which is not
-a pass. Rows that do not pass get a DEADMAN_DETAIL line; the last line is the single
-`DEADMAN_VERIFY result=PASS|FAIL ...` verdict.
+a pass. DEADMAN_EXCESS lines report each CPU-timed row's excess over the interpreter (HP1's
+measurement of the APB and synchroniser cost, not a gate); rows that do not pass get a
+DEADMAN_DETAIL line; the last line is the single `DEADMAN_VERIFY result=PASS|FAIL ...` verdict.
 """
 import argparse
 import json
@@ -20,7 +21,12 @@ from pathlib import Path
 CLK_SYS_HZ = 200_000_000
 TIMEOUT_US = 20
 TOKEN = (TIMEOUT_US * CLK_SYS_HZ // 1_000_000 - 48) // 3
-ALLOWANCE = 250
+# Coarse sanity gates over the interpreter, from the structural count in HW-BOUNDS.md:
+# 2 × (APB accesses × 50 + instructions × 7 + synchroniser stages + SysTick reads × 2).
+GATE_PUSH = 2 * (5 * 50 + 35 * 7 + 5 + 2 * 2)
+GATE_LATCH = 2 * (9 * 50 + 68 * 7 + 2 + 2 * 2)
+GATE_RESTORE = 2 * (5 * 50 + 35 * 7 + 5 + 2 * 2)
+RESTORE_CYCLES = 12
 SKEW = 4
 TRIALS = 100
 REARMS = 10_000
@@ -34,13 +40,18 @@ def bound(queued):
     return 3 + 5 * queued + 3 * (TOKEN + 1) + 2
 
 
-PUSH = (bound(1) - 2 - SKEW, bound(1) + ALLOWANCE)
+# The interpreter's range for a push into an empty FIFO, and the gated range around it.
+PUSH_INTERP = (bound(1) - 2, bound(1))
+PUSH = (PUSH_INTERP[0] - SKEW, PUSH_INTERP[1] + GATE_PUSH)
+
+
+def latch_cycles(level):
+    """Interpreter: from the clear to the latch, with `level` tokens left at the clear."""
+    return 3 * TOKEN + 5 * max(level, 1) + 6
 
 
 def latch_range(level):
-    words = max(level, 1)
-    cycles = 3 * TOKEN + 5 * words + 6
-    return cycles - SKEW, cycles + ALLOWANCE
+    return latch_cycles(level) - SKEW, latch_cycles(level) + GATE_LATCH
 
 
 ROWS = ["SETUP", "TRIP", "CONTROL_N0", "PRIMASK", "OVERRUN", "FORCE", "REARM", "HIZ", "DWELL"]
@@ -105,7 +116,16 @@ def judge(text, esp32_trip=None, esp32_rearm=None, esp32_hiz=None):
         (num(setup, "clk_hz") == CLK_SYS_HZ, "clk_sys"),
         (num(setup, "token") == TOKEN, "token"),
         (num(setup, "bound1") == bound(1) and num(setup, "bound8") == bound(8), "bounds"),
-        (num(setup, "allowance") == ALLOWANCE, "allowance"),
+        (num(setup, "gate_push") == GATE_PUSH, "gate"),
+        (num(setup, "readback") == 1, "SETUP readback cases"),
+        (len(rows.get("SETUP_READBACK", [])) == 2, "two readback cases"),
+    ] + [
+        (fields.get("pass") == "1" and fields.get("build") == "ok"
+         and int(fields["read_exec"], 0) == int(fields["expected_exec"], 0)
+         and int(fields["read_shift"], 0) == int(fields["expected_shift"], 0),
+         f"readback {fields.get('case')}")
+        for fields in rows.get("SETUP_READBACK", [])
+    ] + [
         # TX_LESSTHAN (bit 5 clear) with N = 1, read back from EXECCTRL.
         (num(setup, "execctrl") & 0x3F == 0x01, "EXECCTRL bits 5..0"),
         (num(setup, "latched") == 1, "starts latched"),
@@ -125,7 +145,8 @@ def judge(text, esp32_trip=None, esp32_rearm=None, esp32_hiz=None):
     j.row("CONTROL_N0", None if control is None else lambda: [
         (num(control, "trials") == CONTROL_TRIALS, "trials"),
         (num(control, "held") == CONTROL_TRIALS, "N = 0 dropped the pin: the control failed"),
-        (within(control, "restore_min", "restore_max", 0, ALLOWANCE + 12), "restore latency"),
+        (within(control, "restore_min", "restore_max", 0, RESTORE_CYCLES + GATE_RESTORE),
+         "restore latency"),
         (num(control, "width_min") >= CONTROL_WATCH_US * 200, "pulse shorter than the watch"),
     ])
 
@@ -133,6 +154,8 @@ def judge(text, esp32_trip=None, esp32_rearm=None, esp32_hiz=None):
     j.row("PRIMASK", None if primask is None else lambda: [
         (num(primask, "trials") == TRIALS, "trials"),
         (num(primask, "covered") == TRIALS, "proc0 PRIMASK did not cover every trip"),
+        (num(primask, "ack_timeouts") == 0, "proc0 did not acknowledge a hold"),
+        (num(primask, "proc0_expired") == 0, "proc0 ended a hold without the release"),
         (within(primask, "lat_min", "lat_max", *PUSH), "latency outside the push range"),
     ])
 
@@ -204,12 +227,52 @@ def observer(dump, edges):
     state = dump["state"]
     window = dump.get("window_s")
     return [
-        (window is None or window < 5.0, f"arm to stop took {window} s"),
+        (window is not None and window < 5.0, f"arm to stop took {window} s"),
         (state.get("expired", 1) == 0, "ESP32 capture expired"),
         (state.get("active", 1) == 0, "ESP32 capture not stopped"),
         (len(dump["pcnt"]) == 1, "ESP32 profile is not one pin"),
         (dump["pcnt"][0] == edges, f"ESP32 PCNT {dump['pcnt'][0]} != {edges}"),
     ]
+
+
+def excesses(text):
+    """HP1's measured result: SysTick cycles beyond the interpreter value (APB, synchronisers and
+    polling, not separable), and the sampler's width error. Reported, not gated."""
+    rows = parse(text)
+    out = []
+
+    def add(name, low, high):
+        out.append(f"DEADMAN_EXCESS row={name} min={low} max={high} unit=cycles")
+
+    for name in ("TRIP", "PRIMASK", "OVERRUN"):
+        fields = one(rows, name)
+        if fields:
+            try:
+                add(name, num(fields, "lat_min") - PUSH_INTERP[0], num(fields, "lat_max") - PUSH_INTERP[1])
+            except (KeyError, ValueError):
+                pass
+    control = one(rows, "CONTROL_N0")
+    if control:
+        try:
+            add("CONTROL_N0", num(control, "restore_min") - RESTORE_CYCLES,
+                num(control, "restore_max") - RESTORE_CYCLES)
+        except (KeyError, ValueError):
+            pass
+    for fields in rows.get("REARM_LEVEL", []):
+        try:
+            level = num(fields, "level")
+            add(f"REARM_L{level}", num(fields, "latch_min") - latch_cycles(level),
+                num(fields, "latch_max") - latch_cycles(level))
+        except (KeyError, ValueError):
+            pass
+    for fields in rows.get("DWELL", []):
+        try:
+            expected = 3 * TOKEN + 5 * num(fields, "level")
+            add(f"DWELL_L{num(fields, 'level')}", num(fields, "width_min") - expected,
+                num(fields, "width_max") - expected)
+        except (KeyError, ValueError):
+            pass
+    return out
 
 
 def main():
@@ -225,6 +288,8 @@ def main():
         capture(args.esp32_rearm),
         capture(args.esp32_hiz),
     )
+    for line in excesses(args.uart0.read_text(errors="replace")):
+        print(line)
     for name in ROWS:
         verdict, detail = results[name]
         if verdict != "PASS":

@@ -1,8 +1,8 @@
 //! The hardware rows of DESIGN §6.5. Each logs one `DEADMAN_<ROW>` result line with its raw
 //! extremes; `verify.py` applies HW-BOUNDS.md to them again.
 use crate::bench::{
-    ALLOWANCE, BOUND1, BOUND8, Bench, Result, SKEW, TOKEN, check, cycle, net_high, now_us, since,
-    until_high, until_low,
+    BOUND1, BOUND8, Bench, GATE_LATCH, GATE_PUSH, GATE_RESTORE, Result, SKEW, TOKEN, check, cycle,
+    net_high, now_us, since, until_high, until_low,
 };
 use crate::{HOLD, log, rp1};
 use core::sync::atomic::Ordering::{Acquire, Release};
@@ -24,10 +24,18 @@ const CONTROL_TRIALS: u32 = 10;
 const STALE_WATCH_US: u32 = 10 * crate::bench::TIMEOUT_US;
 const HIZ_US: u32 = 100;
 
-/// Interpreter range of a push into an empty FIFO, widened by the SysTick skew below and the
-/// fixed allowance above.
-const PUSH_MIN: u32 = BOUND1 - 2 - SKEW;
-const PUSH_MAX: u32 = BOUND1 + ALLOWANCE;
+/// Interpreter range of a push into an empty FIFO: `[bound − 2, bound]`. The lower gate (no
+/// early trip) allows only the SysTick skew; the upper gate is the coarse `GATE_PUSH`.
+const PUSH_LOW: u32 = BOUND1 - 2;
+const PUSH_MIN: u32 = PUSH_LOW - SKEW;
+const PUSH_MAX: u32 = BOUND1 + GATE_PUSH;
+/// The interpreter's fall after STATUS_N returns to 1: MOV, JMP !X, JMP Y--, JMP safe, SET.
+const RESTORE_CYCLES: u32 = 12;
+
+/// The excess of a CPU-timed span over the interpreter's range `[low, high]`, as logged.
+fn excess(span: &Span, low: u32, high: u32) -> (i32, i32) {
+    (span.min as i32 - low as i32, span.max as i32 - high as i32)
+}
 
 /// Min and max of a series.
 #[derive(Clone, Copy)]
@@ -110,10 +118,12 @@ pub fn trip(bench: &mut Bench) -> Result {
     }
     let pass = latency.within(PUSH_MIN, PUSH_MAX) && pulses == TRIALS;
     log!(
-        "DEADMAN_TRIP pass={} trials={TRIALS} pulses={pulses} lat_min={} lat_max={} lo={PUSH_MIN} hi={PUSH_MAX} status={:#x}\n",
+        "DEADMAN_TRIP pass={} trials={TRIALS} pulses={pulses} lat_min={} lat_max={} lo={PUSH_MIN} hi={PUSH_MAX} excess_min={} excess_max={} status={:#x}\n",
         u8::from(pass),
         latency.min,
         latency.max,
+        excess(&latency, PUSH_LOW, BOUND1).0,
+        excess(&latency, PUSH_LOW, BOUND1).1,
         bench.execctrl() & 0x3f,
     )
     .ok();
@@ -126,8 +136,7 @@ pub fn control(bench: &mut Bench) -> Result {
     bench.wait_latched()?;
     bench.clear_pulses();
     let (mut held, mut restore, mut width) = (0, Span::new(), Span::new());
-    let mut result = Ok(());
-    for _ in 0..CONTROL_TRIALS {
+    let mut trial = || -> Result {
         bench.set_status_n(0)?;
         rearm(bench)?;
         let start = now_us();
@@ -138,29 +147,35 @@ pub fn control(bench: &mut Bench) -> Result {
         held += u32::from(stayed);
         let start = cycle();
         bench.set_status_n(1)?;
-        match until_low(start, 4 * BOUND8) {
-            Some(cycles) => restore.add(cycles),
-            None => {
-                result = Err("no trip after restore");
-                break;
-            }
-        }
+        restore.add(until_low(start, 4 * BOUND8).ok_or("no trip after restore")?);
         bench.wait_latched()?;
         width.add(one_pulse(bench)?);
+        Ok(())
+    };
+    let mut result = Ok(());
+    for _ in 0..CONTROL_TRIALS {
+        result = trial();
+        if result.is_err() {
+            break;
+        }
     }
-    bench.set_status_n(1)?;
-    let restore_max = ALLOWANCE + 12;
+    // Leave N = 1 on every path, so a failed control does not disable the later rows.
+    let restored = bench.set_status_n(1);
+    result = result.and(restored);
+    let restore_max = RESTORE_CYCLES + GATE_RESTORE;
     let watch = CONTROL_WATCH_US * 200;
     let pass = result.is_ok()
         && held == CONTROL_TRIALS
         && restore.within(0, restore_max)
         && width.within(watch, u32::MAX);
     log!(
-        "DEADMAN_CONTROL_N0 pass={} trials={CONTROL_TRIALS} held={held} watch_us={CONTROL_WATCH_US} restore_min={} restore_max={} restore_hi={restore_max} width_min={} width_lo={watch}\n",
+        "DEADMAN_CONTROL_N0 pass={} trials={CONTROL_TRIALS} held={held} watch_us={CONTROL_WATCH_US} restore_min={} restore_max={} restore_hi={restore_max} excess_max={} width_min={} width_lo={watch} error={}\n",
         u8::from(pass),
         restore.min,
         restore.max,
+        restore.max as i32 - RESTORE_CYCLES as i32,
         width.min,
+        result.err().unwrap_or("None"),
     )
     .ok();
     result?;
@@ -172,15 +187,22 @@ pub fn primask(bench: &mut Bench) -> Result {
     bench.wait_latched()?;
     bench.clear_pulses();
     let mut latency = Span::new();
-    let mut covered = 0;
+    let (mut covered, mut ack_timeouts) = (0, 0);
+    let mut result = Ok(());
     for trial in 1..=TRIALS {
         rearm(bench)?;
         feed_for(bench, 10, FEED_PERIOD)?;
         HOLD.request.store(trial, Release);
         rp1_rt::send_event();
         let asked = now_us();
-        while HOLD.ack.load(Acquire) != trial {
-            check(now_us().wrapping_sub(asked) < 1_000, "proc0 hold ack")?;
+        while HOLD.ack.load(Acquire) != trial && now_us().wrapping_sub(asked) < 1_000 {}
+        if HOLD.ack.load(Acquire) != trial {
+            // Release the request anyway: proc0 may take it late and must not hold PRIMASK.
+            HOLD.release.store(trial, Release);
+            rp1_rt::send_event();
+            ack_timeouts += 1;
+            result = Err("proc0 hold ack");
+            break;
         }
         let (first, cycles, last) = rp1_rt::interrupt::__primask_free(|| {
             let first = now_us();
@@ -193,9 +215,21 @@ pub fn primask(bench: &mut Bench) -> Result {
             (first, fed.ok().and(cycles), last)
         });
         rp1_rt::send_event();
-        latency.add(cycles.ok_or("no trip under PRIMASK")?);
+        match cycles {
+            Some(cycles) => latency.add(cycles),
+            None => {
+                result = Err("no trip under PRIMASK");
+                break;
+            }
+        }
         while HOLD.done.load(Acquire) != trial {
-            check(now_us().wrapping_sub(asked) < 2_000, "proc0 hold done")?;
+            if now_us().wrapping_sub(asked) >= 4_000 {
+                result = Err("proc0 hold done");
+                break;
+            }
+        }
+        if result.is_err() {
+            break;
         }
         let held_from = HOLD.start.load(Acquire);
         let held_to = HOLD.end.load(Acquire);
@@ -203,17 +237,30 @@ pub fn primask(bench: &mut Bench) -> Result {
         let before = first.wrapping_sub(held_from) < 1 << 31;
         let after = held_to.wrapping_sub(last) < 1 << 31;
         covered += u32::from(before && after);
-        check(bench.latched(), "not latched after hold")?;
-        one_pulse(bench)?;
+        if let Err(error) =
+            check(bench.latched(), "not latched after hold").and(one_pulse(bench).map(|_| ()))
+        {
+            result = Err(error);
+            break;
+        }
     }
-    let pass = latency.within(PUSH_MIN, PUSH_MAX) && covered == TRIALS;
+    let expired = HOLD.expired.load(Acquire);
+    let pass = result.is_ok()
+        && latency.within(PUSH_MIN, PUSH_MAX)
+        && covered == TRIALS
+        && ack_timeouts == 0
+        && expired == 0;
     log!(
-        "DEADMAN_PRIMASK pass={} trials={TRIALS} covered={covered} lat_min={} lat_max={} lo={PUSH_MIN} hi={PUSH_MAX}\n",
+        "DEADMAN_PRIMASK pass={} trials={TRIALS} covered={covered} ack_timeouts={ack_timeouts} proc0_expired={expired} lat_min={} lat_max={} lo={PUSH_MIN} hi={PUSH_MAX} excess_min={} excess_max={} error={}\n",
         u8::from(pass),
         latency.min,
         latency.max,
+        excess(&latency, PUSH_LOW, BOUND1).0,
+        excess(&latency, PUSH_LOW, BOUND1).1,
+        result.err().unwrap_or("None"),
     )
     .ok();
+    result?;
     check(pass, "primask")
 }
 
@@ -243,10 +290,12 @@ pub fn overrun(bench: &mut Bench) -> Result {
     }
     let pass = latency.within(PUSH_MIN, PUSH_MAX) && refused == TRIALS && stale_held == TRIALS;
     log!(
-        "DEADMAN_OVERRUN pass={} trials={TRIALS} refused={refused} stale_held={stale_held} lat_min={} lat_max={} lo={PUSH_MIN} hi={PUSH_MAX} late={LATE_PUSH}\n",
+        "DEADMAN_OVERRUN pass={} trials={TRIALS} refused={refused} stale_held={stale_held} lat_min={} lat_max={} lo={PUSH_MIN} hi={PUSH_MAX} excess_min={} excess_max={} late={LATE_PUSH}\n",
         u8::from(pass),
         latency.min,
         latency.max,
+        excess(&latency, PUSH_LOW, BOUND1).0,
+        excess(&latency, PUSH_LOW, BOUND1).1,
     )
     .ok();
     check(pass, "overrun")
@@ -320,10 +369,12 @@ pub fn rearm_glitch(bench: &mut Bench) -> Result {
         let (low, high) = latch_range(level as u32);
         bounds &= span.within(low, high);
         log!(
-            "DEADMAN_REARM_LEVEL level={level} count={} latch_min={} latch_max={} lo={low} hi={high}\n",
+            "DEADMAN_REARM_LEVEL level={level} count={} latch_min={} latch_max={} lo={low} hi={high} excess_min={} excess_max={}\n",
             span.count,
             span.min,
             span.max,
+            excess(span, low + SKEW, high - GATE_LATCH).0,
+            excess(span, low + SKEW, high - GATE_LATCH).1,
         )
         .ok();
     }
@@ -350,7 +401,7 @@ pub fn rearm_glitch(bench: &mut Bench) -> Result {
 pub const fn latch_range(level: u32) -> (u32, u32) {
     let words = if level == 0 { 1 } else { level };
     let cycles = 3 * TOKEN + 5 * words + 6;
-    (cycles - SKEW, cycles + ALLOWANCE)
+    (cycles - SKEW, cycles + GATE_LATCH)
 }
 
 /// The detector control: isolating GPIO13 for 100 µs under FORCE must read high at GPIO23,

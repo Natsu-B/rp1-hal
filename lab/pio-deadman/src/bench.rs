@@ -20,9 +20,22 @@ pub const TOKEN: u32 = match dead_man_token(TIMEOUT_US, CLK_SYS_HZ) {
 /// Interpreter bounds in SM cycles from the last push, with 1 and 8 words queued.
 pub const BOUND1: u32 = dead_man_bound(TOKEN, 1) as u32;
 pub const BOUND8: u32 = dead_man_bound(TOKEN, 8) as u32;
-/// Cycles that a CPU-timed latency may exceed the interpreter: the APB accesses of the measured
-/// call, the pad output and input synchronisers and one poll iteration (HW-BOUNDS.md).
-pub const ALLOWANCE: u32 = 250;
+/// Coarse sanity gates on how far a CPU-timed latency may exceed the interpreter, decided before
+/// data (HW-BOUNDS.md). The excess itself is the reported result; a gate only catches a broken
+/// measurement. Each is 2 × (APB accesses × 50 + instructions × 7 + synchroniser stages +
+/// SysTick reads × 2) cycles over the measured interval, the poll counted twice (the fall may
+/// land just after a sample).
+/// Last push (TRIP, PRIMASK, OVERRUN): `feed()` 3 APB + 15 instructions, 2 polls of 1 APB +
+/// 8 instructions, 4 final instructions, 5 synchroniser stages, 2 SysTick reads:
+/// 2 × (5 × 50 + 35 × 7 + 5 + 4) = 1008.
+pub const GATE_PUSH: u32 = 1008;
+/// Re-arm under FORCE (REARM): the `rearm()` call 5 APB + 40 instructions, 4 instructions after
+/// it, 2 polls of 2 APB + 12 instructions, 2 synchroniser stages, 2 SysTick reads:
+/// 2 × (9 × 50 + 68 × 7 + 2 + 4) = 1864.
+pub const GATE_LATCH: u32 = 1864;
+/// STATUS_N restored (CONTROL_N0): `set_status_n(1)` 3 APB + 15 instructions, then as for the
+/// last push: 2 × (5 × 50 + 35 × 7 + 5 + 4) = 1008.
+pub const GATE_RESTORE: u32 = 1008;
 /// A SysTick read may land up to this many cycles off the store it brackets.
 pub const SKEW: u32 = 4;
 
@@ -49,6 +62,8 @@ const SYST_CSR: *mut u32 = 0xe000_e010 as *mut u32;
 const SYST_RVR: *mut u32 = 0xe000_e014 as *mut u32;
 const SYST_CVR: *mut u32 = 0xe000_e018 as *mut u32;
 pub const CYCLE_MASK: u32 = 0xff_ffff;
+/// Cycles to wait before draining the sampler, well above its push latency.
+const PULSE_SETTLE: u32 = 64;
 
 pub fn read(address: usize) -> u32 {
     // The fixture owns these PIO, GPIO and pad registers on proc1.
@@ -282,7 +297,11 @@ impl<'program, 'pio> Bench<'program, 'pio> {
 
     /// Writes the widths in SM cycles of the pulses recorded since the last call into `out`.
     /// Returns how many there were; more than `out` holds are counted but not stored.
+    /// Waits first for a pulse that ended just now: the sampler pushes it within 8 cycles of
+    /// the fall reaching GPIO23's synchroniser.
     pub fn take_pulses(&mut self, out: &mut [u32]) -> usize {
+        let start = cycle();
+        while since(start) < PULSE_SETTLE {}
         let mut count = 0;
         while let Some(word) = self.pulses.read() {
             if let Some(slot) = out.get_mut(count) {

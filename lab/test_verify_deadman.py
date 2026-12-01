@@ -8,19 +8,25 @@ spec = importlib.util.spec_from_file_location(
 verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
 
+spec = importlib.util.spec_from_file_location(
+    "deadman_command", Path(__file__).parent / "pio-deadman" / "command.py"
+)
+command = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(command)
+
 N = verify.TOKEN
 
 
-def log(**changes):
+def log(readback=None, **changes):
     lines = {
-        "SETUP": f"pass=1 clk_hz=200000000 token={N} bound1={3 * N + 13} bound8={3 * N + 48}"
-        " allowance=250 execctrl=0x0001f001 shiftctrl=0x000c0000 status=0x1"
+        "SETUP": f"pass=1 readback=1 clk_hz=200000000 token={N} bound1={3 * N + 13} bound8={3 * N + 48}"
+        " gate_push=1008 execctrl=0x0001f001 shiftctrl=0x000c0000 status=0x1"
         " sampler_execctrl=0x17006000 ctrl13=0x7 pad13=0x50 ctrl23=0x8007 pad23=0xca latched=1",
         "TRIP": f"pass=1 trials=100 pulses=100 lat_min={3 * N + 60} lat_max={3 * N + 120}"
         f" lo={3 * N + 7} hi={3 * N + 263} status=0x1",
         "CONTROL_N0": "pass=1 trials=10 held=10 watch_us=2000 restore_min=80 restore_max=140"
         " restore_hi=262 width_min=400100 width_lo=400000",
-        "PRIMASK": f"pass=1 trials=100 covered=100 lat_min={3 * N + 60} lat_max={3 * N + 120}"
+        "PRIMASK": f"pass=1 trials=100 covered=100 ack_timeouts=0 proc0_expired=0 lat_min={3 * N + 60} lat_max={3 * N + 120}"
         f" lo={3 * N + 7} hi={3 * N + 263}",
         "OVERRUN": f"pass=1 trials=100 refused=100 stale_held=100 lat_min={3 * N + 60}"
         f" lat_max={3 * N + 120} lo={3 * N + 7} hi={3 * N + 263} late=6000",
@@ -30,6 +36,12 @@ def log(**changes):
     }
     lines.update(changes)
     out = [f"DEADMAN_{name} {fields}" for name, fields in lines.items() if fields is not None]
+    out += readback or [
+        "DEADMAN_SETUP_READBACK case=sideset pass=1 build=ok expected_exec=0x60001128"
+        " read_exec=0x60001128 expected_shift=0x000c0000 read_shift=0x000c0000",
+        "DEADMAN_SETUP_READBACK case=jointx pass=1 build=ok expected_exec=0x0001f790"
+        " read_exec=0x0001f790 expected_shift=0x50c20000 read_shift=0x50c20000",
+    ]
     for level in range(9):
         count = 1112 if level == 0 else 1111
         cycles = 3 * N + 5 * max(level, 1) + 6
@@ -44,9 +56,12 @@ def log(**changes):
     return "\n".join(out)
 
 
-def dump(edges):
-    return {"state": {"nonce": 1, "active": 0, "count": edges, "expired": 0, "dropped": 0,
+def dump(edges, window=1.2):
+    data = {"state": {"nonce": 1, "active": 0, "count": edges, "expired": 0, "dropped": 0,
                       "saturated": 0}, "pcnt": [edges], "edges": []}
+    if window is not None:
+        data["window_s"] = window
+    return data
 
 
 def run(text, trip=200, rearm=0, hiz=2):
@@ -64,7 +79,8 @@ class Verify(unittest.TestCase):
     def test_bounds_come_from_the_formula(self):
         self.assertEqual(N, 1317)
         self.assertEqual(verify.bound(8), 3 * N + 48)
-        self.assertEqual(verify.PUSH, (3 * N + 7, 3 * N + 263))
+        self.assertEqual(verify.PUSH, (3 * N + 7, 3 * N + 13 + 1008))
+        self.assertEqual((verify.GATE_PUSH, verify.GATE_LATCH, verify.GATE_RESTORE), (1008, 1864, 1008))
 
     def test_each_violation_fails_its_row(self):
         cases = {
@@ -74,7 +90,7 @@ class Verify(unittest.TestCase):
                          f" lat_max=4000 lo=0 hi=0 status=0x1"),
             "CONTROL_N0": dict(CONTROL_N0="pass=1 trials=10 held=9 watch_us=2000 restore_min=80"
                                " restore_max=140 restore_hi=262 width_min=400100 width_lo=400000"),
-            "PRIMASK": dict(PRIMASK=f"pass=1 trials=100 covered=99 lat_min={3 * N + 60}"
+            "PRIMASK": dict(PRIMASK=f"pass=1 trials=100 covered=100 ack_timeouts=1 proc0_expired=0 lat_min={3 * N + 60}"
                             f" lat_max={3 * N + 120} lo=0 hi=0"),
             "OVERRUN": dict(OVERRUN=f"pass=1 trials=100 refused=100 stale_held=99"
                             f" lat_min={3 * N + 60} lat_max={3 * N + 120} lo=0 hi=0 late=6000"),
@@ -108,6 +124,32 @@ class Verify(unittest.TestCase):
         text = log().replace(f"width_max={3 * N + 40 + 2}", f"width_max={3 * N + 40 + 5}")
         self.assertEqual(run(text)[0]["DWELL"], "FAIL")
 
+    def test_a_readback_mismatch_fails_setup(self):
+        bad = ["DEADMAN_SETUP_READBACK case=sideset pass=0 build=readback expected_exec=0x60001128"
+               " read_exec=0x40001128 expected_shift=0x000c0000 read_shift=0x000c0000",
+               "DEADMAN_SETUP_READBACK case=jointx pass=1 build=ok expected_exec=0x0001f790"
+               " read_exec=0x0001f790 expected_shift=0x50c20000 read_shift=0x50c20000"]
+        self.assertEqual(run(log(readback=bad))[0]["SETUP"], "FAIL")
+        self.assertEqual(run(log(readback=bad[1:]))[0]["SETUP"], "FAIL")
+
+    def test_a_capture_without_its_window_fails(self):
+        results, _, _ = verify.judge(log(), dump(200), dump(0, window=None), dump(2))
+        self.assertEqual(results["REARM"][0], "FAIL")
+
+    def test_excess_is_reported_per_row(self):
+        lines = verify.excesses(log())
+        self.assertIn("DEADMAN_EXCESS row=TRIP min=49 max=107 unit=cycles", lines)
+        self.assertIn("DEADMAN_EXCESS row=REARM_L0 min=50 max=150 unit=cycles", lines)
+        self.assertIn("DEADMAN_EXCESS row=DWELL_L8 min=-2 max=2 unit=cycles", lines)
+
+    def test_the_gate_not_the_excess_decides(self):
+        text = log(TRIP=f"pass=1 trials=100 pulses=100 lat_min={3 * N + 60} lat_max={3 * N + 13 + 1009}"
+                   " lo=0 hi=0 status=0x1")
+        self.assertEqual(run(text)[0]["TRIP"], "FAIL")
+        text = log(TRIP=f"pass=1 trials=100 pulses=100 lat_min={3 * N + 60} lat_max={3 * N + 13 + 1008}"
+                   " lo=0 hi=0 status=0x1")
+        self.assertEqual(run(text)[0]["TRIP"], "PASS")
+
     def test_a_malformed_line_fails_its_row(self):
         results, _, _ = run(log(FORCE="pass=1"))
         self.assertEqual(results["FORCE"], "FAIL")
@@ -117,6 +159,32 @@ class Verify(unittest.TestCase):
         late["window_s"] = 5.2
         results, _, _ = verify.judge(log(), dump(200), late, dump(2))
         self.assertEqual(results["REARM"][0], "FAIL")
+
+
+class Command(unittest.TestCase):
+    def page(self, abi=0x0003_4C52):
+        words = [0] * 1024
+        words[0x44 // 4] = abi
+        return words
+
+    def test_only_the_board_link_page_with_the_abi_tag_is_written(self):
+        self.assertIsNone(command.check(0x1F_0040_C000, 6, self.page()))
+        self.assertIn("is not", command.check(0x1F_0040_D000, 6, self.page()))
+        self.assertIn("ABI", command.check(0x1F_0040_C000, 6, self.page(abi=0)))
+        self.assertIn("range", command.check(0x1F_0040_C000, 256, self.page()))
+
+    def test_a_row_writes_the_command_and_reads_the_reply(self):
+        words = self.page()
+
+        class Page(list):
+            def __getitem__(self, index):
+                if index == command.REPLY // 4 and list.__getitem__(self, command.COMMAND // 4):
+                    return command.DONE | 1 << 16 | 6
+                return list.__getitem__(self, index)
+
+        page = Page(words)
+        self.assertEqual(command.run(page, 6, 1.0), 1)
+        self.assertEqual(list.__getitem__(page, command.COMMAND // 4), 0x444D_0006)
 
 
 if __name__ == "__main__":

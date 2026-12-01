@@ -8,6 +8,7 @@
 #![no_main]
 
 mod bench;
+mod readback;
 mod rows;
 
 use core::sync::atomic::{
@@ -32,6 +33,8 @@ pub struct Hold {
     pub done: AtomicU32,
     pub start: AtomicU32,
     pub end: AtomicU32,
+    /// Holds that proc0 ended itself after `HOLD_LIMIT_US` without a release.
+    pub expired: AtomicU32,
 }
 
 // Each word has a single writer and is accessed with aligned loads and stores.
@@ -45,7 +48,11 @@ pub static HOLD: Hold = Hold {
     done: AtomicU32::new(0),
     start: AtomicU32::new(0),
     end: AtomicU32::new(0),
+    expired: AtomicU32::new(0),
 };
+
+/// Proc0 never holds PRIMASK longer than this, whatever proc1 does.
+const HOLD_LIMIT_US: u32 = 2_000;
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
@@ -60,15 +67,19 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         let request = HOLD.request.load(Acquire);
         if request != served {
             served = request;
-            let (start, end) = rp1_rt::interrupt::__primask_free(|| {
+            let (start, end, released) = rp1_rt::interrupt::__primask_free(|| {
                 // Read before the acknowledgement, so it precedes everything proc1 times.
                 let start = bench::now_us();
                 HOLD.ack.store(request, Release);
-                while HOLD.release.load(Acquire) != request {
-                    core::hint::spin_loop();
+                let mut released = false;
+                while !released && bench::now_us().wrapping_sub(start) < HOLD_LIMIT_US {
+                    released = HOLD.release.load(Acquire) == request;
                 }
-                (start, bench::now_us())
+                (start, bench::now_us(), released)
             });
+            if !released {
+                HOLD.expired.store(HOLD.expired.load(Relaxed) + 1, Relaxed);
+            }
             HOLD.start.store(start, Relaxed);
             HOLD.end.store(end, Relaxed);
             HOLD.done.store(request, Release);
@@ -83,13 +94,14 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     bench::cycles_init();
     let (pio, sms) = p.pio.split_wait(&clocks).unwrap();
     let dead_man = pio.install_dead_man().unwrap();
+    let (readback, gpio13) = readback::check(&pio, sms.sm2, sms.sm3, p.pins.gpio13);
     let sampler = pio.install(&bench::sampler()).unwrap();
     let (mut bench, setup) = match bench::Bench::start(
         &dead_man,
         &sampler,
         sms.sm0,
         sms.sm1,
-        p.pins.gpio13,
+        gpio13,
         p.pins.gpio23,
         &clocks,
     ) {
@@ -101,13 +113,14 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     };
     let status = setup.execctrl & 0x3f;
     log!(
-        "DEADMAN_SETUP pass={} clk_hz={} token={} bound1={} bound8={} allowance={} execctrl={:#010x} shiftctrl={:#010x} status={status:#x} sampler_execctrl={:#010x} ctrl13={:#x} pad13={:#x} ctrl23={:#x} pad23={:#x} latched={}\n",
-        u8::from(status == 1),
+        "DEADMAN_SETUP pass={} readback={} clk_hz={} token={} bound1={} bound8={} gate_push={} execctrl={:#010x} shiftctrl={:#010x} status={status:#x} sampler_execctrl={:#010x} ctrl13={:#x} pad13={:#x} ctrl23={:#x} pad23={:#x} latched={}\n",
+        u8::from(status == 1 && readback),
+        u8::from(readback),
         clocks.sys().raw(),
         bench::TOKEN,
         bench::BOUND1,
         bench::BOUND8,
-        bench::ALLOWANCE,
+        bench::GATE_PUSH,
         setup.execctrl,
         setup.shiftctrl,
         setup.sampler_execctrl,
