@@ -124,9 +124,10 @@ uncleared on the first ISR entry re-pended once and stopped after W1C.
 CHEN and leaves those enables in place for the block. The ISR saves the
 channel's terminal bits, writes W1C and reads back the bits it tried to clear.
 If any remain, the ISR closes that channel's terminal signals and retains the
-evidence for thread mode. Other channels continue to use IRQ40 when the mask
-reads back. If the signal cannot be closed, including when CHEN prevents the
-write, the ISR disables the owner's NVIC IRQ40 and notifies waiters, which return
+evidence for thread mode. The ISR skips channels whose signal was already
+closed and continues to service open channels. If the signal cannot be closed
+or an ISR entry reports pending only on already closed channels, the ISR
+disables the owner's NVIC IRQ40 and notifies waiters, which return
 `Wait(IrqUnavailable)`. IRQ delivery stays disabled until DMA IRQ initialization.
 The ISR leaves common INT_EN unchanged. Explicit completion and cancellation can
 still inspect the evidence, which feeds the same stop proof as device status.

@@ -612,6 +612,60 @@ fn an_unmaskable_stuck_channel_disables_irq40_and_notifies_waiters() {
 }
 
 #[test]
+fn only_closed_pending_channels_disable_irq40_even_with_successful_signal_readback() {
+    let _slot = slot();
+    for peer_ready in [false, true] {
+        let (closed, peer, blocked) = (2, 7, 5);
+        let c = channel_base(closed);
+        let mut f = Fixture::new(&[closed, peer, blocked]);
+        let first = f.arm(closed);
+        let other = f.arm(peer);
+        let remaining = f.arm(blocked);
+        f.io.ungated_pending = true;
+        f.io.refuse_ack = true;
+        f.io.stop(closed, int::DMA_TFR_DONE);
+        assert_eq!(f.irq(), 1 << closed);
+        assert_eq!(f.io.read(c + ch::INTSIGNAL_ENA) & int::TERMINAL, 0);
+        assert_eq!(f.io.read(BASE + common::INTSTATUS), 1 << closed);
+        assert!(!f.dispatch.line_faulted);
+        assert_eq!(first.get(), 1);
+        let evidence = f.channel(closed).evidence;
+
+        // An ISR entry shared with an open peer still delivers that peer.
+        if peer_ready {
+            let before = f.io.writes.len();
+            f.io.refuse_ack = false;
+            f.io.stop(peer, int::DMA_TFR_DONE);
+            assert_eq!(
+                f.io.read(BASE + common::INTSTATUS),
+                (1 << closed) | (1 << peer)
+            );
+            assert_eq!(f.irq(), 1 << peer);
+            assert!(!f.dispatch.line_faulted);
+            assert_eq!((other.get(), remaining.get()), (1, 0));
+            assert_eq!(
+                &f.io.writes[before..],
+                &[(channel_base(peer) + ch::INTCLEAR, int::DMA_TFR_DONE)]
+            );
+        }
+        let before = f.io.writes.len();
+
+        assert_eq!(f.io.read(BASE + common::INTSTATUS), 1 << closed);
+        let retry = f.arm(closed);
+        assert_eq!(f.irq(), 0);
+        assert!(f.dispatch.line_faulted);
+        assert_eq!((retry.get(), remaining.get()), (1, 1));
+        assert_eq!(f.channel(closed).evidence, evidence);
+        assert_eq!(f.channel(closed).status, int::DMA_TFR_DONE);
+        assert_eq!(f.io.read(BASE + common::INTSTATUS), 1 << closed);
+        assert!(f.io.writes[before..].is_empty());
+
+        Irq::<0>::with(|state| *state = f.dispatch);
+        assert_eq!(Waiter::<0>::new(blocked).progress(), Err(unavailable()));
+    }
+}
+
+#[test]
 fn a_failed_acknowledge_is_rechecked_and_never_left_pending() {
     let _slot = slot();
     let n = 6;

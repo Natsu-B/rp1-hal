@@ -54,6 +54,8 @@ pub(super) struct Fake {
     ack_countdown: Option<(u8, u32)>,
     /// The device loses signal-enable writes.
     pub(super) ignore_signal: bool,
+    /// Common pending stays asserted for latched status after signal closure.
+    pub(super) ungated_pending: bool,
 }
 impl Fake {
     pub(super) fn deliver_disable(&mut self, n: u8) {
@@ -106,7 +108,8 @@ impl Registers for Fake {
                     .get(&(c + ch::INTSIGNAL_ENA))
                     .copied()
                     .unwrap_or(0);
-                pending | (u32::from(status & signal != 0) << n)
+                let asserted = status != 0 && (self.ungated_pending || status & signal != 0);
+                pending | (u32::from(asserted) << n)
             }),
             _ if a >= channel_base(0) && (a - BASE) % CHANNEL_STRIDE == ch::INTSIGNAL_ENA => {
                 self.regs.get(&a).copied().unwrap_or(0) | ch::INTSIGNAL_RESERVED
