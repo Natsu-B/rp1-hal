@@ -862,6 +862,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-instrument"
+version = "0.1.0"
+dependencies = [
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
 name = "precomputed-hash"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
