@@ -55,15 +55,16 @@ STATIC
   `rp1_rt::Proc0` (the default type) or `rp1_rt::Proc1`. With `core = "proc1"`,
   `prepared.start(launched, &mut p.wait_timer)` takes the `Launched` proof, so proc1 is launched
   before it, waits at most 10 ms for proc1's ready report and decides once, with interrupts
-  masked from its TIMER read to the store, whether proc1 serves: only if the report (stamped
+  masked from its TIMER read through the decision store and DSB/SEV, whether proc1 serves: only
+  if the report (stamped
   with the shared TIMER) came by that deadline and the decision falls within
   `SCMI_DECIDE_US` of it. Otherwise it fails with `InitError::ScmiNotReady` (LTSSM enable
   stays 0); `sys.scmi` is a `ScmiRelay` (`relays`, `state`, `deferred`). proc1's server starts
   before proc1's `main` and enables its line only on proc0's decision, so proc1 serves exactly
   when the link comes up. `p.scmi` of proc1 is `Result<Scmi<Proc1>, ScmiNotReady>` (`stats`,
   `deferred`): `ScmiNotReady::Platform` when proc0's `prepare` failed, proc0 parked on a panic
-  or fault before deciding, or proc0 decided not to; `ScmiNotReady::Timeout` when proc0 did not
-  quiesce within `SCMI_QUIESCE_WAIT_US` (1 s) or did not decide in time. proc1 bounds these
+  or fault before deciding, or proc0 decided not to; `ScmiNotReady::Timeout` if proc1 missed the
+  `SCMI_QUIESCE_WAIT_US` (1 s) observation deadline or proc0 did not decide in time. proc1 bounds these
   waits with its own `wait_timer`, so a proc0 that stops without notifying (HardFault,
   `status::stop`, a hang) does not hold it. With `core = "proc1"`
   proc1's stack also gets the 768 B platform margin, a duplicate on proc1's line adds to the

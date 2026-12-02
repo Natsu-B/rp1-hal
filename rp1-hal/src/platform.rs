@@ -191,8 +191,8 @@ pub enum InitError<N = core::convert::Infallible> {
 pub enum ScmiNotReady {
     /// On proc0: proc1 reported neither ready nor a refusal by [`SCMI_READY_US`] after the
     /// entry into `start`, or proc0 decided more than [`SCMI_DECIDE_US`] after the report. On
-    /// proc1: proc0 did not quiesce within [`SCMI_QUIESCE_WAIT_US`] of proc1's start, or did not
-    /// decide in time.
+    /// proc1: it did not observe the quiesce before its [`SCMI_QUIESCE_WAIT_US`] deadline,
+    /// or proc0 did not decide in time.
     Timeout,
     /// proc1 refused the line: IO_BANK1 `PROC1_INTE` was not 0, a force other than the relay's
     /// was set, or the relay's force did not clear. The values proc1 read.
@@ -215,8 +215,7 @@ pub const SCMI_READY_US: u32 = 10_000;
 /// was launched first.
 pub const SCMI_DECIDE_US: u32 = 10_000;
 
-/// proc1 waits at most this many µs from its start for proc0's `prepare` to quiesce the
-/// endpoint: a proc1 launched before `prepare` does not serve if `prepare` takes longer.
+/// proc1 must observe the endpoint quiesce before this many µs elapse from its start.
 pub const SCMI_QUIESCE_WAIT_US: u32 = 1_000_000;
 
 impl<C: ServingCore> Token<C> {
@@ -577,14 +576,14 @@ mod relayed {
                 self.wait.wait_until(end, reported).map(drop)
             });
             let end = end.map_or(0, |end| end.instant().ticks());
-            // The epoch's one decision. Nothing runs between the TIMER read and the store, so
-            // proc1 sees a `Go` before its own deadline.
-            let verdict = rp1_rt::interrupt::__primask_free(|| {
+            // Complete the store before unmasking. proc1's horizon assumes visibility within
+            // 1 ms of this masked TIMER read.
+            rp1_rt::interrupt::__primask_free(|| {
                 let now = crate::timer::Timer::new().now().ticks();
-                scmi::proc1::decide(h, epoch, end, now, waited)
-            });
-            rp1_rt::send_event();
-            verdict
+                let verdict = scmi::proc1::decide(h, epoch, end, now, waited);
+                rp1_rt::send_event();
+                verdict
+            })
         }
         fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
             self.steps.bring_up()

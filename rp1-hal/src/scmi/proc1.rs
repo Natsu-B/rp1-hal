@@ -4,13 +4,14 @@
 //!
 //! Start order (design §6.2). proc0's `prepare` quiesces the endpoint, publishes the held clocks
 //! and then [`Handshake::quiesced`] = the boot epoch. proc1 waits for it in WFE, bounded by its
-//! own wait timer ([`SCMI_QUIESCE_WAIT_US`]). On a cold start proc1 checks the line (§3.4); a busy
+//! own wait timer ([`SCMI_QUIESCE_WAIT_US`]). For a cold start proc1 must observe the
+//! publication before its deadline. It then checks the line (§3.4); a busy
 //! line is refused (`refused` = epoch, with the values). Otherwise proc1 clears the channel and
 //! installs the server with its line still disabled, then reports `ready` = epoch with the
 //! shared TIMER at that point (`ready_at`).
 //!
 //! proc0 alone decides the epoch, once, in [`decide`]: with interrupts masked between its TIMER
-//! read and the store, it publishes [`Decision::Go`] when proc1 was ready by the deadline of
+//! read, the store, DSB and SEV, it publishes [`Decision::Go`] when proc1 was ready by the deadline of
 //! its `start` ([`crate::platform::SCMI_READY_US`]) and the TIMER is still within
 //! [`SCMI_DECIDE_US`] of `ready_at`, and [`Decision::Abort`] otherwise; a failed `prepare` and a park
 //! before the decision publish `Abort` too. proc1 arms its line (Serving, then ISER) only on
@@ -21,8 +22,8 @@
 //! one of its own deadlines, not an endless wait.
 //!
 //! Premises (not proven on hardware): the shared TIMER reads the same on both cores; proc0's
-//! masked read-decide-store-DSB completes and is visible to proc1 within
-//! [`DECISION_SLACK_US`]; nothing preempts it under PRIMASK but NMI and HardFault, which on RP1
+//! decision store is visible to proc1 within [`DECISION_SLACK_US`] of proc0's masked TIMER
+//! read (1 ms); nothing preempts it under PRIMASK but NMI and HardFault, which on RP1
 //! only stop the core (no NMI source is documented; the vector is the default handler).
 //!
 //! A start in an epoch that already decided `Go` (only a reload of proc1 while Linux runs could
@@ -176,7 +177,7 @@ pub(crate) fn start(
     let epoch = io.epoch();
     // An early decision first: `Abort` (proc0's `prepare` failed or proc0 parked), or `Go`
     // (this epoch's server already started).
-    let end = clock.now() + u64::from(SCMI_QUIESCE_WAIT_US);
+    let end = deadline(clock.now(), SCMI_QUIESCE_WAIT_US)?;
     let quiesced = clock.wait_until(end, || match h.decision(epoch) {
         Some(d) => Some(Some(d)),
         None => (h.quiesced.load() == epoch).then_some(None),
@@ -189,7 +190,9 @@ pub(crate) fn start(
             irq::publish_and_arm::<Proc1Line>(io, priority);
             return Ok(Start::Again);
         }
-        Some(None) => {}
+        // The alarm's final probe can see a publication made after expiry.
+        Some(None) if clock.now() < end => {}
+        Some(None) => return Err(ScmiNotReady::Timeout),
     }
     let inte = io.read(PROC1_INTE);
     let intf = io.read(PROC1_INTF);
@@ -213,13 +216,13 @@ pub(crate) fn start(
     }
     io.install(h.held.load(), true);
     let ready_at = clock.now();
+    let horizon = deadline(ready_at, SCMI_DECIDE_US + DECISION_SLACK_US as u32)?;
     h.ready_at[0].store(ready_at as u32);
     h.ready_at[1].store((ready_at >> 32) as u32);
     h.ready.store(epoch);
     io.send_event();
     // proc0 decides `Go` only up to `DECIDE_US` after `ready_at`: past the horizon the word is
     // final. A failed wait still holds until then, so that a late `Go` is not missed.
-    let horizon = ready_at + DECIDE_US + DECISION_SLACK_US;
     let decision = match clock.wait_until(horizon, || h.decision(epoch)) {
         Ok(Some(decision)) => Some(decision),
         Ok(None) => h.decision(epoch),
@@ -236,6 +239,12 @@ pub(crate) fn start(
         Some(Decision::Abort) => Err(ScmiNotReady::Platform),
         None => Err(ScmiNotReady::Timeout),
     }
+}
+
+fn deadline(now: u64, delay: u32) -> Result<u64, ScmiNotReady> {
+    timer::Deadline::after_ticks(timer::Instant::from_ticks(now), delay)
+        .map(|end| end.instant().ticks())
+        .map_err(ScmiNotReady::Wait)
 }
 
 /// proc0, at the end of `prepare`: the held clocks, then `quiesced` = `epoch`, then an event.
@@ -289,7 +298,7 @@ pub(crate) fn readiness(h: &Handshake, epoch: u32) -> Option<Result<u64, ScmiNot
 /// proc0's one decision for `epoch`, at TIMER `now`: `Go` when proc1 reported ready no later
 /// than `end` (the deadline of `start`) and `now` is within [`DECIDE_US`] of that report, so
 /// proc1 is still waiting for it; `Abort` otherwise. `waited` is how proc0's wait for the report
-/// ended. The caller masks interrupts from its TIMER read to the store here.
+/// ended. The caller keeps interrupts masked from its TIMER read through the store and event.
 pub(crate) fn decide(
     h: &Handshake,
     epoch: u32,

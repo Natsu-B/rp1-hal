@@ -1,8 +1,8 @@
 //! proc1's start against a fake: the line checks (design §3.4), the cold and repeated start, and
 //! a model of the handshake with proc0 (`World`): proc0's quiesce, decision or park at every
 //! step of proc1's start and at every time around its deadlines, proc0 stopping without a word,
-//! and the epoch after a wrap. The invariant: proc1 serves exactly when proc0's `start` lets
-//! the link up.
+//! and the epoch after a wrap. The model checks agreement with the step 6 verdict and that
+//! proc1 publishes Serving and arms its IRQ only after Go becomes visible.
 extern crate std;
 
 use super::*;
@@ -50,9 +50,19 @@ enum Proc0Act {
     /// `prepare` ends: held clocks and `quiesced`.
     Quiesce,
     /// `start`'s decision with its deadline `end` (the TIMER then is the decision's `now`).
-    Decide { end: u64 },
+    Decide {
+        end: u64,
+    },
     /// The same, once proc1 reported (or refused): proc0's wait for the report ended.
-    OnReport { end: u64 },
+    OnReport {
+        end: u64,
+    },
+    /// A decision whose TIMER read, store issue and visibility occupy separate steps.
+    CaptureTime,
+    Issue {
+        end: u64,
+    },
+    MakeVisible,
     /// `prepare` failed.
     Fail,
     /// A park through the generated hook.
@@ -67,8 +77,10 @@ struct World<'h> {
     now: Cell<u64>,
     steps: Cell<usize>,
     proc0: RefCell<Vec<(At, Proc0Act)>>,
-    /// What proc0's `start` returned, if it decided.
+    /// The verdict of proc0's step 6, if it decided.
     verdict: Cell<Option<Result<(), ScmiNotReady>>>,
+    captured: Cell<Option<u64>>,
+    issued: Cell<Option<u32>>,
 }
 
 impl<'h> World<'h> {
@@ -80,6 +92,8 @@ impl<'h> World<'h> {
             steps: Cell::new(0),
             proc0: RefCell::new(proc0.to_vec()),
             verdict: Cell::new(None),
+            captured: Cell::new(None),
+            issued: Cell::new(None),
         }
     }
     fn step(&self) {
@@ -105,6 +119,21 @@ impl<'h> World<'h> {
                     let verdict = decide(self.h, self.epoch, end, now, Ok(()));
                     self.verdict.set(Some(verdict));
                 }
+                Proc0Act::CaptureTime => self.captured.set(Some(now)),
+                Proc0Act::Issue { end } => {
+                    // From proc0's view, READY is visible and the decision store completes
+                    // locally. proc1's view still has its original decision word.
+                    let view = Handshake::new();
+                    for (dest, source) in view.ready_at.iter().zip(&self.h.ready_at) {
+                        dest.store(source.load());
+                    }
+                    view.ready.store(self.h.ready.load());
+                    let verdict =
+                        decide(&view, self.epoch, end, self.captured.get().unwrap(), Ok(()));
+                    self.issued.set(Some(view.decision.load()));
+                    self.verdict.set(Some(verdict));
+                }
+                Proc0Act::MakeVisible => self.h.decision.store(self.issued.take().unwrap()),
                 Proc0Act::Fail => publish_abort(self.h, self.epoch),
                 Proc0Act::Park => publish_parked(self.h, self.epoch),
             }
@@ -120,6 +149,14 @@ impl<'h> World<'h> {
             .filter(|(_, act)| reported || !matches!(act, Proc0Act::OnReport { .. }))
             .map(|(at, _)| at.time.max(now))
             .min()
+    }
+    /// proc0 keeps running while proc1 services the deadline IRQ and returns to thread mode.
+    fn advance_to(&self, resume: u64) {
+        while let Some(t) = self.next_time().filter(|t| *t <= resume) {
+            self.now.set(t);
+            self.step();
+        }
+        self.now.set(resume);
     }
     /// proc0 goes on after proc1's start returned.
     fn finish(&self) {
@@ -137,6 +174,7 @@ struct Fake<'w, 'h> {
     trace: Vec<Ev>,
     /// A force that the CLR alias does not clear.
     stuck: bool,
+    installed_at: Option<u64>,
 }
 
 impl<'w, 'h> Fake<'w, 'h> {
@@ -146,6 +184,7 @@ impl<'w, 'h> Fake<'w, 'h> {
             regs: BTreeMap::new(),
             trace: Vec::new(),
             stuck: false,
+            installed_at: None,
         }
     }
     fn step(&mut self, ev: Ev) {
@@ -231,6 +270,9 @@ impl Proc1Io for Fake<'_, '_> {
         if clear_channel {
             self.regs.insert(SHMEM + 4 * STATUS, FREE);
         }
+        if let Some(at) = self.installed_at {
+            self.world.now.set(at);
+        }
     }
 }
 
@@ -241,6 +283,7 @@ struct Clock<'w, 'h> {
     /// The wait fails (the alarm), and proc1 holds on the TIMER instead.
     broken: bool,
     held_until: Option<u64>,
+    irq_return_delay: u64,
 }
 
 impl<'w, 'h> Clock<'w, 'h> {
@@ -250,6 +293,7 @@ impl<'w, 'h> Clock<'w, 'h> {
             waits: 0,
             broken: false,
             held_until: None,
+            irq_return_delay: 0,
         }
     }
 }
@@ -276,8 +320,14 @@ impl Proc1Clock for Clock<'_, '_> {
                 return Ok(None);
             }
             let next = self.world.next_time().map_or(end, |t| t.min(end));
-            self.world.now.set(next);
             self.waits += 1;
+            if next == end {
+                self.world
+                    .advance_to(end.saturating_add(self.irq_return_delay));
+                self.world.step();
+                return Ok(probe());
+            }
+            self.world.now.set(next);
         }
     }
     fn hold_until(&mut self, end: u64) {
@@ -327,8 +377,8 @@ fn run(proc0: &[(At, Proc0Act)]) -> Run {
     run_with(&Handshake::new(), proc0, |_, _| {}, Priority::Six)
 }
 
-/// proc1 serves exactly when proc0's start succeeded, and returned without proc0 at the latest
-/// at its own last deadline.
+/// With timely visibility and IRQ return, proc1 arms when step 6 allowed it and returns by
+/// its deadlines.
 fn assert_agrees(r: &Run, case: &str) {
     assert_eq!(r.result.is_ok(), r.armed, "{case}: {r:?}", r = r.result);
     assert_eq!(
@@ -350,16 +400,7 @@ const NORMAL: [(At, Proc0Act); 2] = [
 #[test]
 fn cold_start_reports_ready_then_arms_on_go() {
     let h = Handshake::new();
-    // proc0 decides once proc1 reported ready.
-    let ready = |_: &mut Fake, _: &mut Clock| {};
-    let world_decides_after_ready = [
-        (NOW, Proc0Act::Quiesce),
-        (
-            At { step: 8, time: T0 },
-            Proc0Act::Decide { end: T0 + 10_000 },
-        ),
-    ];
-    let r = run_with(&h, &world_decides_after_ready, ready, Priority::Six);
+    let r = run_with(&h, &NORMAL, |_, _| {}, Priority::Six);
     assert_eq!(r.result, Ok(Start::Cold));
     assert_eq!(
         r.trace,
@@ -746,4 +787,100 @@ fn proc1_sleeps_until_proc0_acts() {
     ]);
     assert_eq!(out.result, Ok(Start::Cold));
     assert_eq!(out.waits, 2);
+}
+
+#[test]
+fn quiesce_has_to_be_observed_before_the_deadline() {
+    let end = T0 + QUIESCE_WAIT;
+    for (at, return_delay, expected) in [
+        (end - 1, 0, Ok(Start::Cold)),
+        (end, 0, Err(ScmiNotReady::Timeout)),
+        (end + 1, 1, Err(ScmiNotReady::Timeout)),
+        (end + 1, 50, Err(ScmiNotReady::Timeout)),
+    ] {
+        let h = Handshake::new();
+        let out = run_with(
+            &h,
+            &[
+                (At { step: 0, time: at }, Proc0Act::Quiesce),
+                (NOW, Proc0Act::OnReport { end: at + 10_000 }),
+            ],
+            |_, c| c.irq_return_delay = return_delay,
+            Priority::Six,
+        );
+        assert_eq!(
+            out.result, expected,
+            "quiesce {at}, IRQ return +{return_delay}"
+        );
+        assert_eq!(out.armed, expected.is_ok());
+        assert_eq!(readiness(&h, EPOCH).is_some(), expected.is_ok());
+    }
+}
+
+#[test]
+fn decision_visibility_and_deadline_irq_return_are_independent() {
+    let capture = T0 + DECIDE_US;
+    let horizon = T0 + HORIZON;
+    for (visible, irq_return_delay, arms) in [
+        (horizon - 1, 0, true),
+        (horizon, 0, true),
+        (horizon + 1, 0, false),
+        (horizon + 1, 1, true),
+        (horizon + 2, 1, false),
+    ] {
+        for issue in [capture + 1, visible - 1] {
+            let when = |time| At { step: 0, time };
+            let out = run_with(
+                &Handshake::new(),
+                &[
+                    (NOW, Proc0Act::Quiesce),
+                    (when(capture), Proc0Act::CaptureTime),
+                    (
+                        when(issue),
+                        Proc0Act::Issue {
+                            end: T0 + DECIDE_US,
+                        },
+                    ),
+                    (when(visible), Proc0Act::MakeVisible),
+                ],
+                |_, c| c.irq_return_delay = irq_return_delay,
+                Priority::Six,
+            );
+            // proc0 uses the captured tick, even when issue is after the decision deadline.
+            assert_eq!(out.verdict, Some(Ok(())));
+            assert_eq!(
+                out.armed, arms,
+                "store visible {visible}, IRQ return +{irq_return_delay}"
+            );
+            assert_eq!(
+                out.result,
+                if arms {
+                    Ok(Start::Cold)
+                } else {
+                    Err(ScmiNotReady::Timeout)
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn a_deadline_overflow_returns_a_wait_error_before_ready() {
+    for after_install in [false, true] {
+        let h = Handshake::new();
+        let world = World::new(&h, &NORMAL);
+        let mut fake = Fake::new(&world);
+        if after_install {
+            fake.installed_at = Some(u64::MAX);
+        } else {
+            world.now.set(u64::MAX);
+        }
+        let result = start(&mut fake, &mut Clock::new(&world), &h, Priority::Six);
+        assert_eq!(
+            result,
+            Err(ScmiNotReady::Wait(timer::Error::InvalidDeadline))
+        );
+        assert_eq!(h.ready.load(), 0);
+        assert!(!fake.armed());
+    }
 }
