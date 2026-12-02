@@ -2,7 +2,9 @@ use rp1_build::metadata::TypeInfo;
 use std::path::Path;
 
 fn main() {
-    let manifest = if cfg!(feature = "outputs") {
+    let manifest = if cfg!(feature = "safety") {
+        "safety.toml"
+    } else if cfg!(feature = "outputs") {
         "outputs.toml"
     } else {
         "Cargo.toml"

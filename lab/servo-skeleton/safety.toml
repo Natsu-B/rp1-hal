@@ -1,0 +1,36 @@
+# Keep in step with outputs.toml; only the EN pin (gpio) and [safety] differ.
+[package]
+name = "servo-skeleton"
+version.workspace = true
+
+[package.metadata.rp1]
+startup_doorbell = 26
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+[package.metadata.rp1.proc0]
+wait_timer = "ALARM0"
+
+[package.metadata.rp1.proc1]
+wait_timer = "ALARM2"
+gpio = [13]
+pwm0 = { channel0 = 12 }
+pio = { sms = [0], pins = [22, 23] }
+host_irq = true
+
+[[package.metadata.rp1.shm]]
+name = "samples"
+kind = "ring"
+core = "proc1"
+direction = "rp1-to-linux"
+message = "Sample"
+depth = 64
+overflow = "overwrite"
+
+[package.metadata.rp1.safety]
+monitor = "proc0"
+owner = "proc1"
+progress_ms = 20
+enable = { gpio = 13, kind = "gpio", safe = "low" }
+outputs = [{ gpio = 12, kind = "pwm", safe = "low" }]
