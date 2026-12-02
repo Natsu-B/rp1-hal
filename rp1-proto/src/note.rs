@@ -317,6 +317,7 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         r.kind,
         FIRMWARE | ENTRY | OWNERSHIP | CLOCK | BOOT | SHM_AREA | SHM_REGION
     ) && r.flags != 1
+        || r.kind == SERVICES && r.flags != 0
     {
         return Err(Error::Invalid);
     }
@@ -648,14 +649,16 @@ impl LinkWake {
 }
 
 /// SERVICES (non-critical, at most one per note, 8 bytes): which core runs each platform
-/// service, from the declaration's `services`. Readers that do not know it skip it.
+/// service, from the declaration's `services`. Readers that do not know it skip it; this reader
+/// accepts only what a declaration produces (flags 0, the one relay line).
 ///
 /// - 0: version (u8 = 1)
 /// - 1: platform core (u8, 0 = proc0; the only value today)
 /// - 2: SCMI serving core (u8, 0 = proc0, 1 = proc1)
 /// - 3: SCMI priority (u8, 6 or 7)
 /// - 4: relay line kind (u8, 0 = none, 1 = IO_BANK1 `PROC1_INTF`)
-/// - 5: relay bit (u8, 0 with no relay)
+/// - 5: relay bit (u8, 0: bit 0 of `PROC1_INTF`, the line the relay forces, and 0 with no
+///   relay)
 /// - 6..8: reserved (0)
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Services {
@@ -681,7 +684,8 @@ impl Services {
         }
         let relay = match (v[4], v[5]) {
             (0, 0) => None,
-            (1, bit @ 0..=31) => Some((RelayLine::IoBank1, bit)),
+            // The relay forces bit 0 only (rp1-hal `scmi::relay`).
+            (1, 0) => Some((RelayLine::IoBank1, 0)),
             _ => return Err(Error::Invalid),
         };
         let services = Self {
@@ -799,6 +803,8 @@ mod tests {
             [1, 0, 1, 6, 0, 0, 0, 0],
             [1, 0, 0, 6, 1, 0, 0, 0],
             [1, 0, 1, 6, 2, 0, 0, 0],
+            [1, 0, 1, 6, 1, 1, 0, 0],
+            [1, 0, 1, 6, 1, 31, 0, 0],
             [1, 0, 1, 6, 1, 32, 0, 0],
             [1, 0, 0, 6, 0, 0, 0, 1],
         ] {
