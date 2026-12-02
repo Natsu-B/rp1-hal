@@ -89,15 +89,14 @@ impl Table {
     fn stall_us(&self) -> u64 {
         4 * u64::from(self.period_us)
     }
-    /// Whether an owner whose outputs settle in `settle_us` can prepare an arm in time: it sees
-    /// `PREP` within P, issues IDLE, waits `settle_us`, stores `PREPARED` within P more, and the
-    /// monitor sees it within S + M.
-    fn prepares_in_time(&self, settle_us: u32) -> bool {
-        let needed = 2 * u64::from(self.progress_us)
+    /// The longest an owner whose outputs settle in `settle_us` may take to prepare an arm: it
+    /// sees `PREP` within P, issues IDLE, waits `settle_us`, stores `PREPARED` within P more, and
+    /// the monitor sees it within S + M.
+    fn time_to_prepare_us(&self, settle_us: u32) -> u64 {
+        2 * u64::from(self.progress_us)
             + u64::from(settle_us)
             + u64::from(self.period_us)
-            + u64::from(MONITOR_DELAY_BUDGET_US);
-        needed <= u64::from(self.prepare_us)
+            + u64::from(MONITOR_DELAY_BUDGET_US)
     }
 }
 
@@ -135,20 +134,16 @@ impl<const EN: u8> Token<EN> {
     /// The outputs are dropped on error; the monitor keeps their pins forced.
     pub fn into_safe<T: Outputs>(
         self,
-        enable: Pin<EN>,
+        // Taken so that nothing else configures EN; the gate's table drives it.
+        _enable: Pin<EN>,
         outputs: T,
     ) -> Result<Safe<T>, PrepareTooShort> {
-        let settle_us = outputs.settle().ticks();
-        if !self.table.prepares_in_time(settle_us) {
-            let needed_us = 2 * u64::from(self.table.progress_us)
-                + u64::from(settle_us)
-                + u64::from(self.table.period_us)
-                + u64::from(MONITOR_DELAY_BUDGET_US);
+        let needed_us = self.table.time_to_prepare_us(outputs.settle().ticks());
+        if needed_us > u64::from(self.table.prepare_us) {
             return Err(PrepareTooShort {
                 needed_ms: needed_us.div_ceil(1000) as u32,
             });
         }
-        let _ = enable;
         io::enable_through_rio(EN, !self.table.pins.enable.safe_high);
         let mut safe = Safe {
             owner: gate::Owner::new(SESSION),
