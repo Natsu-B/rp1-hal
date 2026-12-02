@@ -383,6 +383,31 @@ start:
 }
 
 #[test]
+fn a_budget_checks_the_firmware_note_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = link(dir.path(), LEAF, [0; 4]);
+    let report = check_image(&elf).unwrap();
+    let path = dir.path().join("budgets.toml");
+    let budget = |package: &str, digit: &str| {
+        let digest = digit.repeat(64);
+        fs::write(
+            &path,
+            format!(
+                "[fixture]\npackage='{package}'\ndeclaration_sha256='{digest}'\n\
+                 image=2048\nisram=1024\ndsram=2048\nlink_page=1024\nowns=[]"
+            ),
+        )
+        .unwrap();
+        cargo_rp1::budget::Budget::read(&path, "fixture").unwrap()
+    };
+    assert!(budget("fixture", "0").check(&report).is_ok());
+    let error = budget("smaller", "0").check(&report).unwrap_err();
+    assert!(error.to_string().contains("NOTE names package fixture"));
+    let error = budget("fixture", "1").check(&report).unwrap_err();
+    assert!(error.to_string().contains("NOTE declaration SHA-256"));
+}
+
+#[test]
 fn alignment_fill_is_not_a_call() {
     // lld fills with 0xd4d4, which reads as `bmi` to 84 bytes before it.
     let asm = format!(

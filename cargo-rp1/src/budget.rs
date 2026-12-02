@@ -40,6 +40,9 @@ const ROOM: [Room; 4] = [
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Budget {
+    /// Identity of the product declaration in the NOTE's FIRMWARE record.
+    pub package: String,
+    pub declaration_sha256: String,
     /// The limits of [`ROOM`], in its order.
     pub limits: [u64; ROOM.len()],
     /// The blocks the image owns, by ID. A smaller image without its drivers is not this image.
@@ -78,11 +81,30 @@ impl Budget {
             Ok(value)
         };
         if let Some(key) = table.keys().find(|k| {
-            !["owns", "resident_calls", "resident_reach"].contains(&k.as_str())
+            ![
+                "package",
+                "declaration_sha256",
+                "owns",
+                "resident_calls",
+                "resident_reach",
+            ]
+            .contains(&k.as_str())
                 && !ROOM.iter().any(|room| room.key == *k)
         }) {
             return Err(format!("{name}: unknown size budget {key}").into());
         }
+        let package = table
+            .get("package")
+            .and_then(toml::Value::as_str)
+            .filter(|package| !package.is_empty())
+            .ok_or_else(|| format!("{name}: package must name the firmware package"))?;
+        let declaration_sha256 = table
+            .get("declaration_sha256")
+            .and_then(toml::Value::as_str)
+            .filter(|sha| {
+                sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .ok_or_else(|| format!("{name}: declaration_sha256 must be 64 lowercase hex digits"))?;
         let owns = table.get("owns").and_then(toml::Value::as_array);
         let owns = owns.ok_or_else(|| format!("{name}: owns must list the owned blocks"))?;
         let block = |value: &toml::Value| -> Result<u16> {
@@ -107,6 +129,8 @@ impl Budget {
             }
         };
         Ok(Self {
+            package: package.to_owned(),
+            declaration_sha256: declaration_sha256.to_owned(),
             limits,
             blocks: owns.iter().map(block).collect::<Result<_>>()?,
             resident_calls: count("resident_calls")?,
@@ -118,6 +142,19 @@ impl Budget {
     pub fn check(&self, report: &Report) -> Result<String> {
         let mut line = String::from("STATIC: size budget");
         let mut over = Vec::new();
+        if report.package != self.package {
+            over.push(format!(
+                "NOTE names package {}, expected {}",
+                report.package, self.package
+            ));
+        }
+        let digest = rp1boot::hex(&report.declaration_sha256);
+        if digest != self.declaration_sha256 {
+            over.push(format!(
+                "NOTE declaration SHA-256 {digest}, expected {}",
+                self.declaration_sha256
+            ));
+        }
         if report.blocks != self.blocks {
             over.push(format!(
                 "NOTE owns blocks {:?}, expected {:?}",
@@ -178,6 +215,8 @@ mod tests {
             exclusive_instructions: 0,
             link_irq: false,
             note_version: 3,
+            package: "fixture".into(),
+            declaration_sha256: [0; 32],
             source: [0; 20],
             blocks: [0, 48, 66].into(),
             resident: None,
@@ -188,7 +227,13 @@ mod tests {
     const OWNS: &str = "owns=['UART0', 'PWM0', 'PIO']";
 
     fn parse(table: &str) -> Result<Budget> {
-        Budget::parse(&format!("[fw]\n{table}"), "fw")
+        Budget::parse(
+            &format!(
+                "[fw]\npackage='fixture'\ndeclaration_sha256='{}'\n{table}",
+                "0".repeat(64)
+            ),
+            "fw",
+        )
     }
 
     #[test]
@@ -321,6 +366,8 @@ mod tests {
         assert_eq!(
             parse(&format!("{LIMITS}owns=['UART0']")).unwrap(),
             Budget {
+                package: "fixture".into(),
+                declaration_sha256: "0".repeat(64),
                 limits: [1256, 356, 3072, 512],
                 blocks: [0].into(),
                 resident_calls: None,
@@ -341,5 +388,21 @@ mod tests {
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_budget_requires_a_package_and_a_declaration_digest() {
+        let check =
+            |identity: &str| Budget::parse(&format!("[fw]\n{identity}\n{LIMITS}{OWNS}"), "fw");
+        assert!(check("").is_err());
+        assert!(check("package='fixture'").is_err());
+        assert!(check(&format!("declaration_sha256='{}'", "0".repeat(64))).is_err());
+        assert!(
+            check(&format!(
+                "package='fixture'\ndeclaration_sha256='{}'",
+                "A".repeat(64)
+            ))
+            .is_err()
+        );
     }
 }

@@ -31,6 +31,9 @@ STATIC
   and `gate::release` read back every register right after storing it. `lease::Reason` adds
   `PinAudit` and `Clock`. `gate::report_trip_with` stores the caller's details of a report under its
   number, inside the report's PRIMASK section.
+- **Breaking. STATIC.** Each `cargo rp1 check --budget` row requires `package` and
+  `declaration_sha256` from the product's FIRMWARE note. Update the digest when the row's
+  declaration changes. Two feature variants of a package can have different declarations.
 - **Breaking. STATIC.** `cargo-rp1`'s `check_instructions` returns the exclusive instruction
   count and the resident tally from one checked disassembly. The separate `resident` function
   is internal. ELF checks require vectors and executable bytes to match the loader's placement.
