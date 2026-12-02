@@ -429,7 +429,7 @@ fn start(io: &mut Fake, n: u8, state: &mut State) {
 
 /// Run the ISR for one channel and return what it reports to the fixture hook.
 pub(in crate::dma) fn isr(io: &mut Fake, n: u8) -> Option<Phase> {
-    let delivery = Irq::<0>::with(|state| state.fire(io, n, &mut 0))??;
+    let delivery = Irq::<0>::with(|state| state.fire(io, n, &mut PendingChannels::new(0)))??;
     if let Some(waker) = delivery.waker {
         waker.wake();
     }

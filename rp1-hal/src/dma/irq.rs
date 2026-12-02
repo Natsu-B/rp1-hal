@@ -11,7 +11,6 @@ use rp1_rt::interrupt::{Binding, BlockIrq, Slot, ThreadGuard};
 use crate::driver_irq::{DeviceLine, SlotLine};
 
 const IRQ: u8 = crate::pac::Interrupt::DMA as u8;
-const SAW_OPEN_CHANNEL: u16 = 1 << 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -94,6 +93,24 @@ struct Delivery {
     unmaskable: bool,
 }
 
+struct PendingChannels {
+    channels: u8,
+    saw_open_channel: bool,
+}
+
+impl PendingChannels {
+    fn new(channels: u8) -> Self {
+        Self {
+            channels,
+            saw_open_channel: false,
+        }
+    }
+
+    fn only_closed_channels_were_pending(&self) -> bool {
+        self.channels == 0 && !self.saw_open_channel
+    }
+}
+
 struct Dispatch {
     line: Option<SlotLine>,
     line_faulted: bool,
@@ -109,7 +126,12 @@ impl Dispatch {
         }
     }
 
-    fn fire(&mut self, io: &mut impl Registers, n: u8, pending: &mut u16) -> Option<Delivery> {
+    fn fire(
+        &mut self,
+        io: &mut impl Registers,
+        n: u8,
+        pending: &mut PendingChannels,
+    ) -> Option<Delivery> {
         let channel = &mut self.channels[n as usize];
         if self.line_faulted {
             return Some(Delivery {
@@ -120,13 +142,13 @@ impl Dispatch {
             });
         }
         if channel.signal_closed {
-            if *pending == 0 {
+            if pending.only_closed_channels_were_pending() {
                 // Signal-enable readback cannot prove the common interrupt level dropped.
                 self.mask_line(pending, u8::MAX);
             }
             return None;
         }
-        *pending |= SAW_OPEN_CHANNEL;
+        pending.saw_open_channel = true;
         let delivery = channel.fire(io, channel_base(n))?;
         if delivery.unmaskable {
             // The delivery already takes this channel's waker.
@@ -136,9 +158,9 @@ impl Dispatch {
     }
 
     #[rp1_rt::cold]
-    fn mask_line(&mut self, pending: &mut u16, notify: u8) {
+    fn mask_line(&mut self, pending: &mut PendingChannels, notify: u8) {
         // Revisit every channel whose future may still be blocked.
-        *pending = u16::from(notify);
+        *pending = PendingChannels::new(notify);
         if let Some(line) = &mut self.line {
             line.disable();
         }
@@ -297,13 +319,15 @@ fn unavailable() -> Error {
     timer::Error::from(rp1_rt::interrupt::ContextError::IrqUnavailable).into()
 }
 
-fn dispatch_pending(status: u8, mut fire: impl FnMut(u8, &mut u16) -> Option<Phase>) -> u16 {
-    // Bit 8 records an open channel while the low byte holds the pending channels.
-    let mut pending = u16::from(status);
+fn dispatch_pending(
+    status: u8,
+    mut fire: impl FnMut(u8, &mut PendingChannels) -> Option<Phase>,
+) -> u16 {
+    let mut pending = PendingChannels::new(status);
     let mut fired = 0;
-    while pending as u8 != 0 {
-        let n = pending.trailing_zeros() as u8;
-        pending &= !(1 << n);
+    while pending.channels != 0 {
+        let n = pending.channels.trailing_zeros() as u8;
+        pending.channels &= !(1 << n);
         if let Some(phase) = fire(n, &mut pending) {
             // Each half is an eight-channel bitmap, payload low and request ACK high.
             fired |= 1 << (n + 8 * phase as u8);
