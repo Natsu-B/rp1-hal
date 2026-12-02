@@ -350,11 +350,13 @@ With UART0 alone, successful measurements produce an INCOMPLETE verdict (exit 3)
 
 The platform handlers run on proc0's MSP on top of the user's code. With `T` the thread's
 own use, `H_p` the bound of each user handler priority `p`, and `F = 36` B per exception
-frame (32 B of state + 4 B alignment, no FPU), proc0's deepest chain is
+frame (32 B of state + 4 B alignment, no FPU), proc0's deepest chain is a configurable fault
+(priority 1) on IRQ57's frame, IRQ53 (priority 0) preempting the fault handler and a HardFault
+on top:
 
 ```text
-need0  = T + Σ H_p + max(H57, Hfault) + H53 + Hhard + (|U| + 3) · F
-S_plat = max(H57, Hfault) + H53 + Hhard + 3 · F          (the platform's share)
+need0  = T + Σ H_p + H57 + Hfault + H53 + Hhard + (|U| + 4) · F
+S_plat = H57 + Hfault + H53 + Hhard + 4 · F              (the platform's share)
 stack0 = user + roundup(S_plat, 256)                     (user: declared, default 2 KiB)
 ```
 
@@ -363,8 +365,8 @@ rp1-rt's configurable fault stub. `Hhard` is the bound of rp1-rt's HardFault pat
 An NMI handler other than the default one would add
 `Hnmi + F` on top; the platform enables no NMI source (HYP), so the default handler in the NMI
 slot is not counted. The platform bounds only `S_plat`; the user part `T + Σ H_p` has no bound
-here. rp1-build's `PLATFORM_STACK_MARGIN` (768 B) is that roundup for the largest `S_plat` in
-the table below (740 B, STATIC 2026-12-01; 28 B left). rp1-build adds it to proc0's user stack,
+here. rp1-build's `PLATFORM_STACK_MARGIN` (768 B) covers the largest `S_plat` in the table
+below (568 B, STATIC 2026-12-02; 200 B left). rp1-build adds it to proc0's user stack,
 declared or default, and gives it to the linker as `__stack_margin0`: proc0's default stack is
 2816 B, and `stack = { proc0 = "1KiB" }` gives 1792 B.
 
@@ -422,19 +424,19 @@ nonce. For SCMI starvation, run `check-core-status.sh scmi "$NONCE"` after
 `LAB_FINAL_END` with `result=PASS` and both cores `Running` in the captured
 Linux output. These checks are STATIC until the next hardware run.
 
-STATIC (2026-12-01, release builds, rustc 1.99.1, bytes):
+STATIC (2026-12-02, release builds, rustc 1.99.1, bytes):
 
 | Firmware | `stack_static` | H57 | H53 | Hhard | Hfault | Hnmi | `S_plat` |
 |---|---|---:|---:|---:|---:|---:|---:|
-| examples/dual-core | PASS | 584 | 24 | 24 | 56 | none | 740 |
-| examples/peripherals | PASS | 432 | 8 | 24 | 56 | none | 572 |
-| servo-skeleton (default, `outputs`) | PASS | 432 | 24 | 24 | 56 | none | 588 |
-| ping-firmware (`link-wake`) | PASS | 584 | 24 | 24 | 56 | none | 740 |
-| irq-proof | PASS | 432 | 24 | 24 | 56 | none | 588 |
-| irq-sweep | PASS | 432 | 8 | 24 | 56 | none | 572 |
-| pwm-loopback | PASS | 432 | 8 | 24 | 56 | none | 572 |
-| scmi-starvation | PASS | 432 | 8 | 24 | 56 | none | 572 |
-| shm-firmware (default) | PASS | 432 | 24 | 24 | 56 | none | 588 |
+| examples/dual-core | PASS | 320 | 24 | 24 | 56 | none | 568 |
+| examples/peripherals | PASS | 160 | 8 | 24 | 56 | none | 392 |
+| servo-skeleton (default, `outputs`) | PASS | 160 | 24 | 24 | 56 | none | 408 |
+| ping-firmware (`link-wake`) | PASS | 320 | 24 | 24 | 56 | none | 568 |
+| irq-proof | PASS | 160 | 24 | 24 | 56 | none | 408 |
+| irq-sweep | PASS | 160 | 8 | 24 | 56 | none | 392 |
+| pwm-loopback | PASS | 160 | 8 | 24 | 56 | none | 392 |
+| scmi-starvation | PASS | 160 | 8 | 24 | 56 | none | 392 |
+| shm-firmware (default) | PASS | 160 | 24 | 24 | 56 | none | 408 |
 | dma-irq-parity (profile `dma-irq-lab`) | FAIL `sp-above-entry` | - | - | - | - | - | unknown |
 
 dma-irq-parity is built for size: the compiler outlines function epilogues, which the tool does
@@ -442,7 +444,7 @@ not follow. CI requires a bound of at most 768 B of every image with a size budg
 
 ```sh
 python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/release/dual-core
-# stack bound dual-core PASS s_plat=740/768 (28 left)
+# stack bound dual-core PASS s_plat=568/768 (200 left)
 ```
 
 Host tests: `python3 lab/test_check_stack_bound.py`.
