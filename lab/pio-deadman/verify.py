@@ -27,7 +27,10 @@ TOKEN = (TIMEOUT_US * CLK_SYS_HZ // 1_000_000 - 48) // 3
 GATE_PUSH = 2 * (5 * 50 + 35 * 7 + 5 + 2 * 2)
 GATE_LATCH = 2 * (9 * 50 + 68 * 7 + 2 + 2 * 2)
 GATE_RESTORE = 2 * (5 * 50 + 35 * 7 + 5 + 2 * 2)
-RESTORE_CYCLES = 12
+RESTORE_GATE_CYCLES = 12
+# N=0 loop: MOV STATUS, JMP !X, PULL, OUT, JMP run. Restoring just before each
+# instruction in turn leaves 5, 9, 8, 7, or 6 cycles to SET PINS low.
+RESTORE_INTERP = (5, 9)
 SLOPE = 5 * 7
 SKEW = 4
 TRIALS = 100
@@ -224,7 +227,7 @@ def judge(text, esp32_trip=None, esp32_rearm=None, esp32_hiz=None, previous_dwel
     j.row("CONTROL_N0", None if control is None else lambda: [
         (num(control, "trials") == CONTROL_TRIALS, "trials"),
         (num(control, "held") == CONTROL_TRIALS, "N = 0 dropped the pin: the control failed"),
-        (within(control, "restore_min", "restore_max", 0, RESTORE_CYCLES + GATE_RESTORE),
+        (within(control, "restore_min", "restore_max", 0, RESTORE_GATE_CYCLES + GATE_RESTORE),
          "restore latency"),
         (num(control, "width_min") >= CONTROL_WATCH_US * 200, "pulse shorter than the watch"),
     ])
@@ -351,8 +354,8 @@ def excesses(text):
     control = one(rows, "CONTROL_N0")
     if control:
         try:
-            add("CONTROL_N0", num(control, "restore_min") - RESTORE_CYCLES,
-                num(control, "restore_max") - RESTORE_CYCLES)
+            add("CONTROL_N0", num(control, "restore_min") - RESTORE_INTERP[1],
+                num(control, "restore_max") - RESTORE_INTERP[0])
         except (KeyError, ValueError):
             pass
     for fields in rows.get("REARM_LEVEL", []):

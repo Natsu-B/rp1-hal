@@ -29,8 +29,11 @@ const HIZ_US: u32 = 100;
 const PUSH_LOW: u32 = BOUND1 - 2;
 const PUSH_MIN: u32 = PUSH_LOW - SKEW;
 const PUSH_MAX: u32 = BOUND1 + GATE_PUSH;
-/// The interpreter's fall after STATUS_N returns to 1: MOV, JMP !X, JMP Y--, JMP safe, SET.
-const RESTORE_CYCLES: u32 = 12;
+/// Keep the coarse allowance used by the frozen restore gate.
+const RESTORE_GATE_CYCLES: u32 = 12;
+/// N=0 loops through MOV STATUS, JMP !X, PULL, OUT, JMP run. At N=1 each phase
+/// takes 5, 9, 8, 7, or 6 cycles respectively to reach SET PINS low.
+const RESTORE_INTERP: (u32, u32) = (5, 9);
 
 /// The overhead of a CPU-timed span over the interpreter's range `[low, high]`: every trial's
 /// overhead (measured minus the SM's own time) lies in `[min − high, max − low]`, as logged.
@@ -177,18 +180,18 @@ pub fn control(bench: &mut Bench) -> Result {
     // Leave N = 1 on every path, so a failed control does not disable the later rows.
     let restored = bench.set_status_n(1);
     result = result.and(restored);
-    let restore_max = RESTORE_CYCLES + GATE_RESTORE;
+    let restore_max = RESTORE_GATE_CYCLES + GATE_RESTORE;
     let watch = CONTROL_WATCH_US * 200;
     let pass = result.is_ok()
         && held == CONTROL_TRIALS
         && restore.within(0, restore_max)
         && width.within(watch, u32::MAX);
+    let (excess_min, excess_max) = excess(&restore, RESTORE_INTERP.0, RESTORE_INTERP.1);
     log!(
-        "DEADMAN_CONTROL_N0 pass={} trials={CONTROL_TRIALS} held={held} watch_us={CONTROL_WATCH_US} restore_min={} restore_max={} restore_hi={restore_max} excess_max={} width_min={} width_lo={watch} error={}\n",
+        "DEADMAN_CONTROL_N0 pass={} trials={CONTROL_TRIALS} held={held} watch_us={CONTROL_WATCH_US} restore_min={} restore_max={} restore_hi={restore_max} excess_min={excess_min} excess_max={excess_max} width_min={} width_lo={watch} error={}\n",
         u8::from(pass),
         restore.min,
         restore.max,
-        restore.max as i32 - RESTORE_CYCLES as i32,
         width.min,
         result.err().unwrap_or("None"),
     )

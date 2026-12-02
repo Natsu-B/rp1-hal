@@ -218,6 +218,11 @@ class Verify(unittest.TestCase):
     def test_duplicate_readback_case_fails_setup(self):
         self.assertEqual(run(log().replace("case=jointx", "case=sideset"))[0]["SETUP"], "FAIL")
 
+    def test_restore_excess_covers_all_instruction_phases(self):
+        text = log().replace("restore_min=80 restore_max=140", "restore_min=91 restore_max=91")
+        self.assertIn("DEADMAN_EXCESS row=CONTROL_N0 min=82 max=86 unit=cycles",
+                      verify.excesses(text))
+
     def test_a_readback_mismatch_fails_setup(self):
         bad = ["DEADMAN_SETUP_READBACK case=sideset pass=0 build=readback expected_exec=0x60001128"
                " read_exec=0x40001128 expected_shift=0x000c0000 read_shift=0x000c0000",
