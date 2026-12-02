@@ -51,14 +51,14 @@ impl Completion {
         // W1C works with CHEN set. Keep fault evidence here until thread mode proves the stop.
         io.write(c + ch::INTCLEAR, terminal);
         let stuck = io.read(c + ch::INTSTATUS) & terminal != 0;
-        let mask_line = stuck && self.close_signal(io, c);
+        let unmaskable = stuck && !self.close_signal(io, c);
         let changed = new_status || stuck;
         self.evidence = self.evidence.wrapping_add(u32::from(changed));
         Some(Delivery {
             phase: first.then_some(self.phase),
             waker: if changed { self.waker.take() } else { None },
             changed,
-            mask_line,
+            unmaskable,
         })
     }
 
@@ -67,7 +67,7 @@ impl Completion {
         // With CHEN set the device can drop this write.
         io.write(c + ch::INTSIGNAL_ENA, 0);
         self.signal_closed = true;
-        io.read(c + ch::INTSIGNAL_ENA) & int::TERMINAL != 0
+        io.read(c + ch::INTSIGNAL_ENA) & int::TERMINAL == 0
     }
 
     // The waker stays for the next block: a PIO payload is followed by its request ACK.
@@ -90,7 +90,7 @@ struct Delivery {
     phase: Option<Phase>,
     waker: Option<Waker>,
     changed: bool,
-    mask_line: bool,
+    unmaskable: bool,
 }
 
 struct Dispatch {
@@ -115,11 +115,11 @@ impl Dispatch {
                 phase: None,
                 waker: Some(channel.waker.take()?),
                 changed: false,
-                mask_line: false,
+                unmaskable: false,
             });
         }
         let delivery = channel.fire(io, channel_base(n))?;
-        if delivery.mask_line {
+        if delivery.unmaskable {
             self.mask_line();
             // Wake blocked futures even when their own channel had nothing pending.
             *pending = !(1 << n);
