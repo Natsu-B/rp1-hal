@@ -29,8 +29,11 @@ pub const RUN: u32 = 5;
 pub const PAD_NEUTRAL: u32 = 0x56;
 pub const PAD_STORED: u32 = 0x57;
 
-/// The phase: proc0 waits `BASE + max(o, 0)` turns, proc1 `BASE + max(-o, 0)`, each then
-/// `fine` = rep mod 3 single-cycle instructions.
+/// The phase: step `o` in [-OFFSETS, OFFSETS] and the repetition `r` ask for a delay of
+/// `c = 2 o + (r mod 2)` cycles of proc0 behind proc1 (proc1 behind proc0 when negative). The
+/// core that waits takes `BASE + |c| / 4` turns (a turn is 4 cycles) and `|c| mod 4`
+/// single-cycle instructions, the other `BASE` turns and none. The phase that really occurred is
+/// measured (the stamps); this only spreads it.
 pub const OFFSETS: i32 = 128;
 pub const BASE: u32 = 2;
 /// Trials per offset and row: 257 offsets × 192 = 49,344 trials per row and direction.
@@ -108,7 +111,7 @@ const fn kind(
 
 use Family::*;
 use Part::*;
-pub static KINDS: [Kind; 17] = [
+pub static KINDS: [Kind; 22] = [
     kind(
         "MP_SA",
         Sa,
@@ -262,6 +265,53 @@ pub static KINDS: [Kind; 17] = [
         FORCE,
         (1, 0),
     ),
+    // Information only (added after the first diagnostic): the reversed order with a gap, the
+    // resolution of the SA, AF and R shapes.
+    kind(
+        "MP_SA_SWAP_G16",
+        Sa,
+        Info,
+        roles::s1p_x_mp_sa_swap_g16,
+        roles::s1p_y_mp_sa,
+        FORCE,
+        (3, 0),
+    ),
+    kind(
+        "MP_SA_SWAP_G64",
+        Sa,
+        Info,
+        roles::s1p_x_mp_sa_swap_g64,
+        roles::s1p_y_mp_sa,
+        FORCE,
+        (3, 0),
+    ),
+    kind(
+        "MP_AF_SWAP_G16",
+        As(FORCE),
+        Info,
+        roles::s1p_x_mp_af_swap_g16,
+        roles::s1p_y_mp_as,
+        FORCE,
+        (3, 0),
+    ),
+    kind(
+        "MP_AF_SWAP_G64",
+        As(FORCE),
+        Info,
+        roles::s1p_x_mp_af_swap_g64,
+        roles::s1p_y_mp_as,
+        FORCE,
+        (3, 0),
+    ),
+    kind(
+        "R_SWAP_G16",
+        R,
+        Info,
+        roles::s1p_x_r,
+        roles::s1p_y_r_swap_g16,
+        FORCE,
+        (1, 3),
+    ),
 ];
 
 pub struct Order {
@@ -321,13 +371,16 @@ fn word(w: &AtomicU32) -> usize {
 /// The calibration kind: no body.
 const NOP: u32 = u32::MAX;
 
-fn turns(offset: i32, core: usize) -> u32 {
-    let lead = if core == 0 { offset } else { -offset };
-    BASE + lead.max(0) as u32
+/// (turns, fine) of `core` for the requested delay `c` (cycles of proc0 behind proc1).
+fn delay_of(c: i32, core: usize) -> (u32, u32) {
+    let mine = if core == 0 { c } else { -c };
+    let cycles = mine.max(0) as u32;
+    (BASE + cycles / 4, cycles % 4)
 }
 
 /// This core's role in a trial. `x_core` is X's core.
-fn play(kind: u32, x_core: usize, me: usize, k: u32, offset: i32, fine: u32) -> Ctx {
+fn play(kind: u32, x_core: usize, me: usize, k: u32, c: i32) -> Ctx {
+    let (turns, fine) = delay_of(c, me);
     let mut ctx = Ctx {
         marker: word(&ORDER.marker[x_core]) as u32,
         flag: word(&ORDER.flag[x_core]) as u32,
@@ -337,7 +390,7 @@ fn play(kind: u32, x_core: usize, me: usize, k: u32, offset: i32, fine: u32) -> 
         k,
         pad_value: PAD_STORED,
         limit: POLL_MAX,
-        turns: turns(offset, me),
+        turns,
         fine,
         ..Ctx::default()
     };
@@ -385,6 +438,10 @@ struct Tally {
     ranges: [(i32, i32); 5],
     x_cyc: (u32, u32),
     out: u32,
+    /// proc0's PRIMASK windows: the longest, their sum, and the row's elapsed cycles.
+    masked_max: u32,
+    masked_sum: u64,
+    elapsed: u64,
 }
 
 /// The phase histogram of the current row (proc0's DSRAM, proc0's thread only; off the stack).
@@ -411,6 +468,9 @@ impl Tally {
             ranges: [EMPTY; 5],
             x_cyc: (u32::MAX, 0),
             out: 0,
+            masked_max: 0,
+            masked_sum: 0,
+            elapsed: 0,
         }
     }
 
@@ -423,6 +483,8 @@ impl Tally {
         self.trials += 1;
         self.setup += u32::from(t.setup_bad);
         self.x_cyc = (self.x_cyc.0.min(t.x_cyc), self.x_cyc.1.max(t.x_cyc));
+        self.masked_max = self.masked_max.max(t.masked);
+        self.masked_sum += u64::from(t.masked);
         if (-SPAN..=SPAN).contains(&phase) {
             let bin = &HIST[(phase + SPAN) as usize];
             bin.store(bin.load(Relaxed).saturating_add(1), Relaxed);
@@ -538,6 +600,8 @@ struct Trial {
     x_cyc: u32,
     final_ctrl: u32,
     setup_bad: bool,
+    /// proc0's PRIMASK window of this trial, in cycles.
+    masked: u32,
 }
 
 /// What the group found, for the reply.
@@ -572,7 +636,7 @@ pub fn coordinate(stop_seq: u32) -> Outcome {
             break;
         }
         k += 1;
-        match trial(NOP, 0, 0, 0, k) {
+        match trial(NOP, 0, 0, k) {
             Some(t) => *d = t.d,
             None => completed = false,
         }
@@ -591,10 +655,16 @@ pub fn coordinate(stop_seq: u32) -> Outcome {
                 break 'rows;
             }
             let mut tally = Tally::new();
+            let mut prev = cycles();
             for rep in 0..REPS {
                 for offset in -OFFSETS..=OFFSETS {
                     k += 1;
-                    match trial(index as u32, dir, offset, rep % 3, k) {
+                    let c = 2 * offset + (rep % 2) as i32;
+                    let result = trial(index as u32, dir, c, k);
+                    let now = cycles();
+                    tally.elapsed += u64::from(now.wrapping_sub(prev) & 0xff_ffff);
+                    prev = now;
+                    match result {
                         Some(t) => tally.add(row.family, &t, k, t.d - c0),
                         None => {
                             completed = false;
@@ -626,6 +696,17 @@ pub fn coordinate(stop_seq: u32) -> Outcome {
     Outcome { completed, flagged }
 }
 
+/// The window of the phase histogram, two hex digits per 1-cycle bin (saturated at 0xff).
+struct Hist;
+impl core::fmt::Display for Hist {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for bin in &HIST[(SPAN - WINDOW) as usize..=(SPAN + WINDOW) as usize] {
+            write!(f, "{:02x}", bin.load(Relaxed).min(0xff))?;
+        }
+        Ok(())
+    }
+}
+
 fn range((lo, hi): (i32, i32)) -> (i32, i32) {
     if lo > hi { (0, -1) } else { (lo, hi) }
 }
@@ -646,6 +727,20 @@ fn report(row: &Kind, dir: u32, t: &Tally) {
         t.out
     )
     .ok();
+    log!(
+        "S1P_PHASE_HIST row={name} dir={dir} from={} hits={}\n",
+        -WINDOW,
+        Hist
+    )
+    .ok();
+    let duty_ppm = (t.masked_sum * 1_000_000)
+        .checked_div(t.elapsed)
+        .unwrap_or(0);
+    log!(
+        "S1P_MASKED row={name} dir={dir} max_cyc={} sum_cyc={} elapsed_cyc={} duty_ppm={duty_ppm}\n",
+        t.masked_max, t.masked_sum, t.elapsed
+    )
+    .ok();
     if row.family == R {
         let [fo, fnew, un, uo, _] = t.ranges.map(range);
         log!(
@@ -664,15 +759,15 @@ fn report(row: &Kind, dir: u32, t: &Tally) {
 }
 
 /// One trial on proc0. `None` if proc1 did not take part.
-fn trial(kind: u32, dir: u32, offset: i32, fine: u32, k: u32) -> Option<Trial> {
+fn trial(kind: u32, dir: u32, c: i32, k: u32) -> Option<Trial> {
     write(CTRL12, NEUTRAL);
     write(PAD12, PAD_NEUTRAL);
     read(CTRL12);
     read(PAD12);
     dsb();
     ORDER.kind.store(kind, Relaxed);
-    ORDER.offset.store(offset as u32, Relaxed);
-    ORDER.fine.store(fine | dir << 8, Relaxed);
+    ORDER.offset.store(c as u32, Relaxed);
+    ORDER.fine.store(dir << 8, Relaxed);
     dsb();
     ORDER.trial.store(k, Relaxed);
     dsb();
@@ -683,11 +778,12 @@ fn trial(kind: u32, dir: u32, offset: i32, fine: u32, k: u32) -> Option<Trial> {
             return None;
         }
     }
+    let masked_from = cycles();
     mask();
     write(word(&ORDER.go), k);
     while read(word(&ORDER.go)) != k {}
     let x_core = dir as usize;
-    let mine = play(kind, x_core, 0, k, offset, fine);
+    let mine = play(kind, x_core, 0, k, c);
     read(CTRL12);
     dsb();
     let start = cycles();
@@ -703,6 +799,7 @@ fn trial(kind: u32, dir: u32, offset: i32, fine: u32, k: u32) -> Option<Trial> {
     delay(SETTLE);
     let final_ctrl = read(CTRL12);
     unmask();
+    let masked = cycles_since(masked_from);
     let s = |i: usize| ORDER.seen[i].load(Relaxed);
     let theirs = Ctx {
         stamp0: s(0),
@@ -725,6 +822,7 @@ fn trial(kind: u32, dir: u32, offset: i32, fine: u32, k: u32) -> Option<Trial> {
         d,
         final_ctrl,
         setup_bad: ORDER.setup.load(Relaxed) != 0,
+        masked,
     })
 }
 
@@ -749,9 +847,8 @@ pub fn follow(stop_seq: u32) {
         }
         last = k;
         let kind = ORDER.kind.load(Relaxed);
-        let offset = ORDER.offset.load(Relaxed) as i32;
-        let fd = ORDER.fine.load(Relaxed);
-        let (fine, dir) = (fd & 0xff, fd >> 8);
+        let c = ORDER.offset.load(Relaxed) as i32;
+        let dir = ORDER.fine.load(Relaxed) >> 8;
         // proc0 stored the neutral words, read them back and stored `trial` after a DSB: a
         // different value here is the MP_AS shape with readback and DSB failing (setup=).
         let setup_bad = read(CTRL12) != NEUTRAL || read(PAD12) != PAD_NEUTRAL;
@@ -771,7 +868,7 @@ pub fn follow(stop_seq: u32) {
             unmask();
             continue;
         }
-        let ctx = play(kind, dir as usize, 1, k, offset, fine);
+        let ctx = play(kind, dir as usize, 1, k, c);
         read(CTRL12);
         dsb();
         // EV with proc0 waiting: an event it consumed before the flag landed is given again,
