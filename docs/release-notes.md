@@ -534,17 +534,20 @@ STATIC unless marked HW.
 - **HW · 2026-12-01, diagnostic, not a counted run.** One cold boot of each image,
   cycles assuming proc0's SysTick at 200 MHz. The IRQ57 occupancy bound (20,000
   cycles or less in any 1 ms) fails and is unchanged. While Linux discovers the
-  clocks at boot: 51,049 cycles with the peer core in WFE and 83,261 with it busy in
-  shared SRAM (before the change 105,963 and 146,344). During the later
-  `clk_summary` reads: 13,334 with the peer in WFE, within the bound, and 22,580
-  with it busy in SRAM, over it (before 28,221 and 47,565). The boot-time burst and
+  clocks at boot, timed spans cover at least 51,049 cycles with the peer core in WFE
+  and 83,261 with it busy in shared SRAM (before the change 105,963 and 146,344).
+  Replay excluded two boot entries per image with ambiguous SysTick wraps. During the later
+  `clk_summary` reads: 13,334 with the peer in WFE, within the bound, and 22,581
+  with it busy in SRAM, over it (before 28,222 and 47,565). The boot-time burst and
   the occupancy are open.
-- **HW · same diagnostic.** These met their bounds: every APB-read row of RATE_GET
-  and CONFIG_SET (Linux generator RATE_GET p99 1,086 with the peer in WFE and 1,847
-  in SRAM, fixed-clock RATE_GET max 1,293 and 2,170), RATE_SET max 1,923 and 3,256
-  and CLOCK_ATTRIBUTES max 1,783 and 3,031 against 3,200 and 4,800, and a priority 2
-  alarm overlap difference of 56 or less against 200. Linux traced 12,000 replies
-  per image without an error.
+- **HW · same diagnostic.** The timed 4/5/10-read rows for RATE_GET and CONFIG_SET
+  met their bounds. Linux generator RATE_GET p99 was 1,086 with the peer in WFE and
+  1,847 in SRAM. Fixed-clock RATE_GET max was 1,293 and 2,170. The 6-read
+  CONFIG_SET for PWM clock IDs 8/9 had zero samples in both images. RATE_SET max
+  was 1,923 and 3,256, and CLOCK_ATTRIBUTES max was 1,783 and 3,031, against
+  bounds of 3,200 and 4,800. The priority 2 alarm overlap difference was at most
+  56 against a bound of 200. Linux traced 12,000 replies per image without an error.
 - Unproven: RATE_SET to a generator with two parents (dma, eth; none was sent). The
   RATE_SET stimulus was i2s only, so the worst single-parent rate is unmeasured.
+  The SRAM boot image had no overlap in the 400-cycle bin with the peer in WFE.
   With the peer busy in SRAM the former p99 target of 1,900 is not met (2,170).
