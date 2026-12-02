@@ -19,7 +19,6 @@ use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
-    process::Command,
 };
 
 pub const ISRAM_START: u64 = 0x1000_0000;
@@ -268,16 +267,9 @@ pub fn plan(path: &Path, objdump: &Path) -> Result<Plan> {
             }
         }
     }
-    let out = Command::new(objdump)
-        .args(["-d", "--no-show-raw-insn"])
-        .arg(path)
-        .output()?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).to_string().into());
-    }
     // Padding after a function is not one of its calls.
     let text = crate::function_lines(
-        &String::from_utf8(out.stdout)?,
+        &crate::disassemble(path, objdump)?,
         &crate::code_functions(&file)?,
     );
     let graph = call_graph(&text);

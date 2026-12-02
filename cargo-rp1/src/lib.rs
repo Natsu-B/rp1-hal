@@ -51,7 +51,7 @@ pub struct Resident {
 /// `__rp1_resident_isram..__rp1_resident_isram_end` (rp1-rt `link.x`), and their calls, from the
 /// direct-branch call graph of the automatic ISRAM plan ([`isram::call_graph`]). `None` for an
 /// image linked without the text range.
-pub fn resident(file: &object::File<'_>, disassembly: &str) -> Result<Option<Resident>> {
+fn resident(file: &object::File<'_>, disassembly: &str) -> Result<Option<Resident>> {
     let symbol = |name: &str| {
         file.symbols()
             .find(|s| s.name() == Ok(name))
@@ -319,7 +319,6 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         return Err("invalid program header table".into());
     }
     let mut loads = Vec::new();
-    let mut image_end = u64::from(rp1_proto::SRAM_START);
     let mut isram = 0;
     let mut dsram = 0;
     for i in 0..phnum {
@@ -338,13 +337,6 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         let pa = u64::from(word(&bytes, h + 12)?);
         let size = u64::from(word(&bytes, h + 16)?);
         let mem = u64::from(word(&bytes, h + 20)?);
-        if size > mem
-            || offset
-                .checked_add(size)
-                .is_none_or(|end| end > bytes.len() as u64)
-        {
-            return Err("invalid load extent".into());
-        }
         if mem == 0 {
             continue;
         }
@@ -360,25 +352,26 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         if pa != va && mem != size {
             return Err(format!("relocated load 0x{va:x} has memsz != filesz; the loader would zero shared SRAM at its LMA").into());
         }
-        if size != 0 || pa == va {
-            if !within(pa, mem, 0x2000_0000, 0x2000_c000) {
-                return Err("load LMA exceeds shared SRAM image window".into());
-            }
-            for &(start, end) in &loads {
-                if pa < end && pa + mem > start {
-                    return Err("overlapping load images".into());
-                }
-            }
-            loads.push((pa, pa + mem));
-            image_end = image_end.max(pa + mem);
-            if let Some((start, len)) = sec.file_range()
-                && offset < start + len
-                && offset + size > start
-            {
-                return Err("note must not be in a PT_LOAD".into());
-            }
+        if let Some((start, len)) = sec.file_range()
+            && size != 0
+            && offset < start + len
+            && offset + size > start
+        {
+            return Err("note must not be in a PT_LOAD".into());
         }
+        loads.push(Load {
+            offset,
+            va,
+            pa,
+            size,
+            mem,
+        });
     }
+    let base = rp1_proto::SRAM_START;
+    let max = (rp1_proto::IMAGE_END - base) as usize;
+    let image = rp1boot::Elf::parse(&bytes)?.image(base, max)?;
+    let image_end = u64::from(base) + image.len() as u64;
+    check_section_loads(&file, &loads)?;
     // .bss is NOLOAD and outside every PT_LOAD; take the DSRAM high-water mark from the linker symbol.
     let ebss = file
         .symbols()
@@ -418,8 +411,8 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     if overlay.data()?.get(..4) != Some(&[0xd0, 0x0d, 0xfe, 0xed]) {
         return Err("invalid embedded overlay".into());
     }
-    let exclusive_instructions = check_instructions(path, &file, objdump, image_end as u32)?;
-    let resident = resident(&file, &disassemble(path, objdump)?)?;
+    let (exclusive_instructions, resident) =
+        check_instructions(path, &file, objdump, image_end as u32)?;
     Ok(Report {
         image_bytes: image_end - 0x2000_0000,
         isram_bytes: isram,
@@ -436,10 +429,97 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     })
 }
 
+struct Load {
+    offset: u64,
+    va: u64,
+    pa: u64,
+    size: u64,
+    mem: u64,
+}
+
+/// The bytes inspected by the checker must be the bytes installed by rp1boot and startup.
+fn check_section_loads(file: &object::File<'_>, loads: &[Load]) -> Result<()> {
+    use object::{SectionFlags, elf};
+    let symbol = |name| {
+        file.symbols()
+            .find(|s| s.name() == Ok(name))
+            .map(|s| s.address())
+            .ok_or_else(|| format!("missing {name}"))
+    };
+    for section in file.sections().filter(|s| s.size() != 0) {
+        let SectionFlags::Elf { sh_flags } = section.flags() else {
+            continue;
+        };
+        let name = section.name()?;
+        if sh_flags & u64::from(elf::SHF_ALLOC) == 0 {
+            if matches!(name, ".vectors" | ".isram" | ".data" | ".bss" | ".link")
+                || sh_flags & u64::from(elf::SHF_EXECINSTR) != 0
+            {
+                return Err(format!("{name} must be allocated").into());
+            }
+            continue;
+        }
+        let (va, size) = (section.address(), section.size());
+        if matches!(name, ".bss" | ".link") {
+            let valid = if name == ".bss" {
+                within(va, size, 0x1000_2000, 0x1000_4000)
+                    && symbol("__sbss")? == va
+                    && symbol("__ebss")? == va + size
+            } else {
+                va == u64::from(rp1_proto::LINK_START) && size == rp1_proto::LINK_LEN as u64
+            };
+            if !valid
+                || section.file_range().is_some()
+                || sh_flags & u64::from(elf::SHF_EXECINSTR) != 0
+                || loads
+                    .iter()
+                    .any(|load| va < load.va + load.mem && load.va < va + size)
+            {
+                return Err(format!("{name} does not match its NOLOAD range").into());
+            }
+            continue;
+        }
+        let pa = match name {
+            ".isram" | ".data" => {
+                let (start, end, source, lo, hi) = if name == ".isram" {
+                    (
+                        "__sisram",
+                        "__eisram",
+                        "__siisram",
+                        0x1000_0000,
+                        0x1000_2000,
+                    )
+                } else {
+                    ("__sdata", "__edata", "__sidata", 0x1000_2000, 0x1000_4000)
+                };
+                if !within(va, size, lo, hi) || symbol(start)? != va || symbol(end)? != va + size {
+                    return Err(format!("{name} does not match startup's copy range").into());
+                }
+                symbol(source)?
+            }
+            _ => va,
+        };
+        let placed = section.file_range().is_some_and(|(offset, len)| {
+            len == size
+                && loads.iter().any(|load| {
+                    va.checked_sub(load.va).is_some_and(|delta| {
+                        within(delta, size, 0, load.size)
+                            && load.offset + delta == offset
+                            && load.pa + delta == pa
+                    })
+                })
+        });
+        if !placed {
+            return Err(format!("{name} does not match a file-backed PT_LOAD range").into());
+        }
+    }
+    Ok(())
+}
+
 /// `objdump -d` of the image, as the call graph reads it.
 fn disassemble(path: &Path, objdump: &Path) -> Result<String> {
     let out = Command::new(objdump)
-        .args(["-d", "--no-show-raw-insn"])
+        .args(["-d", "--no-show-raw-insn", "-M", "force-thumb"])
         .arg(path)
         .output()?;
     if !out.status.success() {
@@ -448,23 +528,16 @@ fn disassemble(path: &Path, objdump: &Path) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
-/// Checks every instruction of an image. Returns the number of exclusive ones.
+/// Checks the instructions and reports exclusive instructions and resident calls.
 pub fn check_instructions(
     path: &Path,
     file: &object::File<'_>,
     objdump: &Path,
     image_end: u32,
-) -> Result<usize> {
-    let out = Command::new(objdump)
-        .args(["-d", "--no-show-raw-insn"])
-        .arg(path)
-        .output()?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).to_string().into());
-    }
+) -> Result<(usize, Option<Resident>)> {
     let functions = code_functions(file)?;
-    check_vector_targets(file, &functions)?;
-    let text = function_lines(&String::from_utf8(out.stdout)?, &functions);
+    let text = function_lines(&disassemble(path, objdump)?, &functions);
+    check_vector_targets(file, &functions, &text)?;
     let read_literal = |address: u32| {
         // Only immutable bytes count as constants: a literal in .data/.shared/.bss has an
         // initial value in the ELF but can be changed at run time (review #2).
@@ -485,7 +558,8 @@ pub fn check_instructions(
     // The linker reserves nothing between the image end and the fixed scratch floor (the link
     // page): a raw pointer there lands on whatever the next build places there (review 3 #1).
     check_raw_scratch(&text, read_literal, image_end..rp1_proto::IMAGE_END)?;
-    check_exclusives(&text, read_literal)
+    let exclusives = check_exclusives(&text, read_literal)?;
+    Ok((exclusives, resident(file, &text)?))
 }
 
 const VECTOR_SECTION_BYTES: usize = 512 + 80 * 4;
@@ -657,6 +731,9 @@ fn code_functions(file: &object::File<'_>) -> Result<Vec<Range<u64>>> {
             continue;
         }
         let (data, start) = (section.data()?, section.address());
+        let section_end = start
+            .checked_add(data.len() as u64)
+            .ok_or("section end overflow")?;
         let mut extents = Vec::new();
         for symbol in file.symbols() {
             if symbol.section_index() != Some(section.index()) {
@@ -665,6 +742,12 @@ fn code_functions(file: &object::File<'_>) -> Result<Vec<Range<u64>>> {
             match symbol.kind() {
                 SymbolKind::Text if symbol.size() != 0 => {
                     let entry = symbol.address() & !1;
+                    if !within(entry, symbol.size(), start, section_end) {
+                        let symbol = symbol.name()?;
+                        return Err(
+                            format!("function {symbol} is outside executable {name}").into()
+                        );
+                    }
                     extents.push(entry..entry + symbol.size());
                 }
                 SymbolKind::Data => {
@@ -675,7 +758,6 @@ fn code_functions(file: &object::File<'_>) -> Result<Vec<Range<u64>>> {
             }
         }
         extents.sort_by_key(|extent| extent.start);
-        let section_end = start + data.len() as u64;
         let mut end = start;
         for next in extents.iter().chain([&(section_end..section_end)]) {
             let gap = end..next.start.max(end);
@@ -695,18 +777,28 @@ fn code_functions(file: &object::File<'_>) -> Result<Vec<Range<u64>>> {
 
 /// Every used vector enters a function at its first instruction. A vector anywhere else would
 /// run bytes that no instruction check has decoded.
-fn check_vector_targets(file: &object::File<'_>, functions: &[Range<u64>]) -> Result<()> {
+fn check_vector_targets(
+    file: &object::File<'_>,
+    functions: &[Range<u64>],
+    text: &str,
+) -> Result<()> {
     let vectors = file.section_by_name(".vectors").ok_or("missing vectors")?;
     let data = vectors.data()?;
+    let decoded: BTreeSet<_> = parse(text).0.into_iter().map(|ins| ins.address).collect();
     for core in 0..2 {
-        // Word 0 is the initial stack pointer, and a reserved exception has no handler.
+        // Word 0 is the initial SP. Reserved system exceptions may leave the slot empty.
         for vector in 1..80 {
             let handler = word(data, core * 512 + vector * 4)?;
-            let entry = u64::from(handler & !1);
-            let enters = handler & 1 != 0 && functions.iter().any(|f| f.start == entry);
-            if handler != 0 && !enters {
+            if handler == 0 && matches!(vector, 7..=10 | 13) {
+                continue;
+            }
+            let entry = handler & !1;
+            if handler & 1 == 0
+                || !decoded.contains(&entry)
+                || !functions.iter().any(|f| f.start == u64::from(entry))
+            {
                 return Err(format!(
-                    "proc{core} vector {vector} (0x{handler:08x}) is not the entry of a function"
+                    "proc{core} vector {vector} (0x{handler:08x}) is not the entry of a function with a decoded Thumb instruction"
                 )
                 .into());
             }
@@ -930,7 +1022,7 @@ fn parse(text: &str) -> (Vec<Instruction>, Vec<usize>) {
         };
         let mut p = rest.trim().splitn(2, char::is_whitespace);
         let op = p.next().unwrap_or("");
-        if op.is_empty() || op.starts_with('.') {
+        if op.is_empty() || op.starts_with('.') || op == "undefined" {
             continue;
         }
         instructions.push(Instruction {
@@ -1013,9 +1105,10 @@ fn propagate(
             match op {
                 "mov" | "movs" | "movw" => {
                     if let Some(r) = dest {
-                        state[r] = parts
-                            .get(1)
-                            .and_then(|s| immediate(s).or_else(|| state[reg(s)?]));
+                        state[r] = match parts.as_slice() {
+                            [_, source] => immediate(source).or_else(|| state[reg(source)?]),
+                            _ => None,
+                        };
                     }
                 }
                 "movt" => {
@@ -1483,6 +1576,15 @@ mod tests {
         assert!(!pc_literal("r1, [r1, #4]"));
         assert!(pc_literal("r1, [pc, #12]"));
         assert!(pc_literal("r1, [pc]"));
+    }
+
+    #[test]
+    fn shifted_move_does_not_prove_an_exclusive_address() {
+        let text = "00001000 <f>:\n1000: movw r1, #0x2000\n1004: movt r1, #0x1000\n1008: mov.w r2, r1, lsl #1\n100c: ldrex r0, [r2]\n1010: bx lr\n";
+        let error = check_exclusives(text, |_| None).unwrap_err().to_string();
+        assert!(error.contains("cannot be proven to target private DSRAM"));
+        let unshifted = text.replace(", lsl #1", "");
+        assert_eq!(check_exclusives(&unshifted, |_| None).unwrap(), 1);
     }
 
     const ELF_HEADER_BYTES: usize = 52;
