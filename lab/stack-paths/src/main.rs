@@ -173,10 +173,16 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     };
     let (pass, line) = verdict(&handlers, stack, !cut.is_empty());
     println!("{line}");
-    // Images linked before `__stack_margin1` existed have no proc1 platform part.
+    let scmi_core = scmi_core(&file)?;
+    println!("stack_services scmi=proc{scmi_core}");
+    // proc1's platform part exists exactly when proc1 serves SCMI.
     let margin1 = symbol("__stack_margin1").unwrap_or(0);
-    if margin1 == 0 {
+    if scmi_core == 0 {
         return Ok(pass);
+    }
+    if margin1 == 0 {
+        println!("stack_static1=FAIL reason=no-margin1");
+        return Ok(false);
     }
     let mut bytes = Vec::new();
     for (slot, label) in VECTORS1 {
@@ -211,4 +217,22 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     );
     println!("{line}");
     Ok(pass && pass1)
+}
+
+/// The SCMI serving core the NOTE's SERVICES record names; proc0 without the record.
+fn scmi_core(file: &object::File<'_>) -> Result<u8, Box<dyn std::error::Error>> {
+    use rp1_proto::note;
+    let section = file
+        .section_by_name(".note.rp1")
+        .ok_or("missing .note.rp1")?;
+    let invalid = |e: rp1_proto::Error| format!("invalid NOTE: {e:?}");
+    let note =
+        note::Note::parse(note::descriptor(section.data()?).map_err(invalid)?).map_err(invalid)?;
+    let services = note
+        .get(note::SERVICES)
+        .map(|r| note::Services::parse(r.value));
+    Ok(services
+        .transpose()
+        .map_err(invalid)?
+        .map_or(0, |s| s.scmi_core))
 }

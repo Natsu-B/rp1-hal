@@ -849,11 +849,12 @@ pub struct Proc1Handlers {
 }
 
 impl Proc1Handlers {
-    /// The platform's share of the proc1 stack: `max(Hscmi, Hfault) + Hhard + 2 * F`, plus
+    /// The platform's share of the proc1 stack: `Hscmi + Hfault + Hhard + 3 * F`, the deepest
+    /// chain: a configurable fault on the server's frame and a HardFault on top. Plus
     /// `Hnmi + F` for an NMI handler.
     pub fn s_plat(&self) -> u32 {
         let nmi = self.hnmi.map_or(0, |h| h + FRAME);
-        self.hscmi.max(self.hfault) + self.hhard + 2 * FRAME + nmi
+        self.hscmi + self.hfault + self.hhard + 3 * FRAME + nmi
     }
 }
 

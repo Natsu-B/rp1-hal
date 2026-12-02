@@ -389,7 +389,16 @@ cargo run -p stack-paths -- target/thumbv7m-none-eabi/release/irq-proof
 # stack_static=PASS s_plat=N h57=N h53=N hhard=N hfault=N hnmi=none margin=768 stack0=2816
 # stack_static=FAIL reason=<code> at=<symbol+offset> root=<symbol>        (exit status 1)
 # stack_static=FAIL reason=margin|proc0-stack s_plat=N ... stack0=N        (exit status 1)
+# stack_services scmi=proc0|proc1                                          (the NOTE's SERVICES)
+# stack_static1=PASS s_plat=N hscmi=N hhard=N hfault=N hnmi=none margin=768 stack1=2816
 ```
+
+When the NOTE's SERVICES record names proc1 as the SCMI serving core, proc1 runs the server on
+its own MSP and `stack-paths` bounds it too: `S_plat1 = Hscmi + Hfault + Hhard + 3 · F`
+(a configurable fault on the server's frame, a HardFault on top) against `__stack_margin1`.
+A missing or zero `__stack_margin1` is then `stack_static1=FAIL reason=no-margin1`.
+`check-stack-bound.py` requires `stack_static1=PASS` within 768 B exactly when the services
+line names proc1; CI runs it on every budgeted image and on `scmi-relay`.
 
 The rules and the conservative choices (tail calls, noreturn calls, jump tables, linker
 thunks) are documented in `stack-paths/src/lib.rs`. Anything the tool cannot bound is a FAIL:
