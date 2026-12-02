@@ -230,7 +230,10 @@ impl<'program, 'pio, const SM: u8, I> DeadMan<'program, 'pio, SM, I> {
     }
 
     /// DESIGN §6.3 r5: push one token unless the SM has latched or the FIFO is full.
-    /// A token pushed just after a latch stays in the FIFO and never re-arms.
+    ///
+    /// `Ok(())` confirms that the token entered the FIFO. If the last `MOV STATUS`
+    /// already saw the FIFO empty, the output can still trip at the current deadline.
+    /// The token then stays queued until an explicit `rearm()`.
     pub fn feed(&mut self) -> Result<(), Feed> {
         if self.latched() {
             return Err(Feed::Tripped);
