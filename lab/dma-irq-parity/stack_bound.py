@@ -98,6 +98,12 @@ class Program:
             raise Unbounded(f"no code at {address:#x}")
         return self.starts[index]
 
+    def entry(self, address):
+        start = self.owner(address)
+        if address != start:
+            raise Unbounded(f"interior or unknown entry {address:#x} after {self.code[start][0]}")
+        return start
+
     def thunk(self, code):
         """The target of a linker thunk: movw ip, movt ip, bx ip."""
         if [op for _, op, _ in code[:3]] != ["movw", "movt", "bx"] or code[2][2] != "ip":
@@ -112,9 +118,9 @@ class Program:
 
     def outlined_net(self, address):
         """By how much a call to this address leaves SP lower. Only an outlined piece may."""
-        start = self.owner(address)
+        start = self.entry(address)
         if (target := self.thunk(self.code[start][1])) is not None:
-            start = self.owner(target)
+            start = self.entry(target)
         if not self.code[start][0].startswith(OUTLINED):
             return 0
         self.function(start)
@@ -210,7 +216,7 @@ class Program:
                 after.append(("next", target, 0))
             else:
                 function.calls.append(target)
-                name = self.code[self.owner(target)][0]
+                name = self.code[self.entry(target)][0]
                 if op == "bl":
                     if PANIC.search(name):
                         return after
@@ -246,7 +252,7 @@ class Program:
 
     def depth(self, address, below=()):
         """(bytes, path) of the deepest call path."""
-        start = self.owner(address)
+        start = self.entry(address)
         name = self.code[start][0]
         if start in below:
             raise Unbounded(f"recursion through {name}")

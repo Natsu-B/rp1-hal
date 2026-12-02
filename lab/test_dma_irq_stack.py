@@ -42,12 +42,18 @@ class StackBoundTests(unittest.TestCase):
             depth(*functions, waker=waker)
 
     def test_every_kind_of_call_is_followed(self):
-        for call in ("bl\t20002000 <leaf>", "bl\t20002002 <leaf+0x2>"):
-            self.assertEqual(depth(leaf(), framed(call)), 8 + 32)
+        self.assertEqual(depth(leaf(), framed("bl\t20002000 <leaf>")), 8 + 32)
         for jump in ("b.w\t20002000 <leaf>", "beq.w\t20002000 <leaf>", "cbz\tr0, 20002000 <leaf>"):
             self.assertEqual(depth(leaf(), function("root", ROOT, jump, "bx\tlr")), 32)
             # A tail call from below an open frame would not return through it.
             self.unbounded("SP moved", leaf(), framed(jump))
+
+    def test_external_branch_to_an_interior_entry(self):
+        split = function(
+            "split", TARGET, "bx\tlr", "push\t{r4-r7, lr}", "pop\t{r4-r7, pc}",
+        )
+        self.unbounded("interior", split, framed("bl\t20002002 <split+0x2>"))
+        self.unbounded("interior", split, function("root", ROOT, "b.w\t20002002 <split+0x2>"))
 
     def test_a_call_through_a_linker_thunk_is_followed(self):
         thunk = function(
