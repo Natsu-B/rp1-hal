@@ -582,6 +582,7 @@ impl<'a> Trial<'a> {
         channel: u8,
         dreq: usize,
         expected: Result<(), Error>,
+        require_ack: bool,
     ) -> Checked<Wait> {
         let (result, waited) = match self.mode {
             Mode::Blocking => {
@@ -598,6 +599,12 @@ impl<'a> Trial<'a> {
         };
         if result != expected {
             return dma(result).and(Err("PIO result"));
+        }
+        if require_ack {
+            check(
+                observe::acks(channel) == 1,
+                "PIO ACK missing at wait return",
+            )?;
         }
         returned(self.end, channel, Some(dreq))?;
         check(
@@ -1054,6 +1061,7 @@ impl Rig<'_> {
                     channel,
                     dreq(0, tx),
                     Ok(()),
+                    false,
                 )?;
                 if tx {
                     check(until(500, || read_marker(0) == Some(9)), "late TX data")?;
@@ -1244,6 +1252,7 @@ impl Rig<'_> {
                     channel,
                     dreq(sm, tx),
                     Ok(()),
+                    true,
                 )?;
                 if tx {
                     let mut marker = None;
@@ -1409,6 +1418,7 @@ impl Rig<'_> {
                         0,
                         dreq(0, false),
                         Ok(()),
+                        false,
                     )?;
                     counts.record(watch.collect()?, 1, mode, Kind::Pio, waited);
                     check(retired(0) && dst.as_slice() == [1, 0, 0, 0], "re-arm proof")
@@ -1510,6 +1520,7 @@ impl Rig<'_> {
                     0,
                     dreq(0, false),
                     Ok(()),
+                    false,
                 )?;
                 reuse.record(watch.collect()?, 1, mode, Kind::Pio, waited);
                 check(retired(0) && dst.as_slice() == [1, 0, 0, 0], "reuse result")
@@ -1619,6 +1630,7 @@ impl Rig<'_> {
                     0,
                     dreq(0, false),
                     Err(Error::Cancelled),
+                    false,
                 )?;
                 counts.record(watch.collect()?, 1, mode, Kind::Pio, waited);
                 check(retired(0) && same(&dst, CANARY), "late write")
