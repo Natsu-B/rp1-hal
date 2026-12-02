@@ -1,16 +1,17 @@
 //! Lab instrumentation of the safety outputs (`test-hooks`; products never enable it).
 //!
-//! Two clocks, both independent of the SysTick that is measured: TIMER (µs) for the entry of
-//! each tick against its schedule, and each core's DWT cycle counter (clk_sys cycles) for the
-//! short windows (a release's PRIMASK window W_r, a FORCE W). Counts and maxima belong to the
+//! Two counters. TIMER (µs, independent of SysTick) times the entry of each tick against its
+//! schedule (M, M'). The short windows (a release's PRIMASK window W_r, a FORCE W) are cycle
+//! stamps of the core's own SysTick current value: RP1's M3 has no DWT cycle counter
+//! (DWT_CTRL.NOCYCCNT is set, HW). In a [safety] image that SysTick runs the monitor or the
+//! backstop with RELOAD = S cycles, and a window far shorter than S has one length modulo the
+//! reload ([`elapsed`]); [`stamp_pair_cost`] measures what a pair of stamps adds. Counts and maxima belong to the
 //! window the lab's thread names in [`Stats::window`] (normal load, fault injection): a tick
 //! that sees a new window starts its own counts again, so each word keeps one writer.
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-const DEMCR: usize = 0xe000_edfc;
-const DEMCR_TRCENA: u32 = 1 << 24;
-const DWT_CTRL: usize = 0xe000_1000;
-const DWT_CYCCNT: usize = 0xe000_1004;
+const SYST_RVR: usize = 0xe000_e014;
+const SYST_CVR: usize = 0xe000_e018;
 
 /// One core's ticks in the current window.
 pub struct Ticks {
@@ -38,7 +39,7 @@ impl Ticks {
     }
 }
 
-/// The monitor's releases in the current window (W_r, DWT cycles).
+/// The monitor's releases in the current window (W_r, SysTick cycles, with the stamps' cost).
 pub struct Releases {
     pub window: AtomicU32,
     pub count: AtomicU32,
@@ -92,19 +93,45 @@ pub static STATS: Stats = Stats {
 #[rp1_rt::resident]
 static mut DUE: u64 = 0;
 
-/// Before this core's SysTick starts with `period_us`: the cycle counter on, the schedule's
-/// anchor. The anchor is read before the counter starts, so a delay is never under-counted.
+/// Before this core's SysTick starts with `period_us`: the schedule's anchor, read before the
+/// counter starts, so a delay is never under-counted.
 pub(super) fn start(period_us: u32) {
-    crate::write(DEMCR, crate::read(DEMCR) | DEMCR_TRCENA);
-    crate::write(DWT_CTRL, crate::read(DWT_CTRL) | 1);
     let due = super::io::now_us() + u64::from(period_us);
     unsafe { *core::ptr::addr_of_mut!(DUE) = due };
 }
 
-/// The DWT cycle counter of this core (wraps every 21 s at 200 MHz).
+/// This core's SysTick current value: a cycle stamp (it counts down).
 #[inline(always)]
-pub fn cycles() -> u32 {
-    crate::read(DWT_CYCCNT)
+pub fn stamp() -> u32 {
+    crate::read(SYST_CVR)
+}
+
+/// Cycles from stamp `earlier` to stamp `later`, less than one SysTick period apart: the counter
+/// counts down from RELOAD and wraps to it.
+#[inline(always)]
+pub fn elapsed(earlier: u32, later: u32) -> u32 {
+    let reload = crate::read(SYST_RVR) & 0x00ff_ffff;
+    if earlier >= later {
+        earlier - later
+    } else {
+        earlier + reload + 1 - later
+    }
+}
+
+/// (min, max) cycles of 256 stamp pairs with nothing between, under PRIMASK, from ISRAM like the
+/// samplers it calibrates: the stamps' own share of every window.
+#[rp1_rt::isram]
+pub fn stamp_pair_cost() -> (u32, u32) {
+    let (mut min, mut max) = (u32::MAX, 0);
+    for _ in 0..256 {
+        let cycles = rp1_rt::interrupt::__primask_free(|| {
+            let began = stamp();
+            elapsed(began, stamp())
+        });
+        min = min.min(cycles);
+        max = max.max(cycles);
+    }
+    (min, max)
 }
 
 /// At a tick's entry: `which` 0 = monitor, 1 = backstop.
@@ -178,7 +205,7 @@ impl Release {
     /// After `mask()`: the release's window begins (m2).
     #[inline(always)]
     pub(super) fn begin(&mut self) {
-        self.began = Some(cycles());
+        self.began = Some(stamp());
         self.accesses = 0;
         self.run = false;
         self.forced = None;
@@ -228,7 +255,7 @@ impl Release {
         if self.stalled {
             return;
         }
-        let window = cycles().wrapping_sub(began);
+        let window = elapsed(began, stamp());
         let count = r.count.load(Relaxed);
         if count == 0 || window < r.min_cycles.load(Relaxed) {
             r.min_cycles.store(window, Relaxed);

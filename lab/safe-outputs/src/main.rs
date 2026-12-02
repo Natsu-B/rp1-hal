@@ -256,8 +256,14 @@ impl Rows {
         };
         let [m, b] = &STATS.ticks;
         let r = &STATS.releases;
+        // The monitor stamps W_r on this core, proc1 stamps W: each with its own pair cost.
+        let wr_stamp = rp1_hal::safety::lab::stamp_pair_cost();
         log!(
-            "SAFE_M2 window={window} req={seq} window_id={} m_window={} monitor_ticks={} monitor_missed={} m_max_us={} m_early_us={} b_window={} backstop_ticks={} backstop_missed={} m_prime_max_us={} m_prime_early_us={} r_window={} releases={} wr_min={} wr_max={} forced_m2={} forced_m4={} w_sram_n={} w_sram_min={} w_sram_max={} w_isram_n={} w_isram_min={} w_isram_max={}\n",
+            "SAFE_M2 window={window} req={seq} counter=systick_cvr wr_stamp_min={} wr_stamp_max={} w_stamp_min={} w_stamp_max={} window_id={} m_window={} monitor_ticks={} monitor_missed={} m_max_us={} m_early_us={} b_window={} backstop_ticks={} backstop_missed={} m_prime_max_us={} m_prime_early_us={} r_window={} releases={} wr_min={} wr_max={} forced_m2={} forced_m4={} w_sram_n={} w_sram_min={} w_sram_max={} w_isram_n={} w_isram_min={} w_isram_max={}\n",
+            wr_stamp.0,
+            wr_stamp.1,
+            w[6],
+            w[7],
             STATS.window.load(Relaxed),
             m.window.load(Relaxed),
             m.ticks.load(Relaxed),

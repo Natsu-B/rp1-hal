@@ -9,8 +9,8 @@ boot's force-boot ended (the rule of the V7 and R2b verifiers: one `esp_command_
 `force-boot` with rc 0, every byte with a receive time). --done exits 0 once the image's last
 line is there (for the runner's wait), without judging.
 
-The bounds are the formulas of docs/safety.md §5 with the M, M', W and W_r of this boot's
-normal window (`SAFE_M2 window=normal`: nothing injected), plus SLACK_US for the observer's
+The bounds are the formulas of docs/safety.md §5 with the M, M' (TIMER) and W, W_r (SysTick
+cycle stamps, stamps included) of this boot's normal window (`SAFE_M2 window=normal`: nothing injected), plus SLACK_US for the observer's
 sampling. The fault window is reported, not used. The rows must come complete and in order
 (every repetition, access and collision number, increasing request numbers). A row that
 could not show what it tests (a capture with too long a gap, collisions that never met a
@@ -36,6 +36,8 @@ MONITOR_DELAY_BUDGET_US = 1_000
 # miss it.
 OLD_HIGH_US = 90
 W_RUNS = 1_000
+# The counter of W and W_r: each core's SysTick current value.
+COUNTER = "systick_cvr"
 TRIP_CODE = 0x5A
 STATES = {"Off": 0, "Idle": 1, "Preparing": 2, "Armed": 3, "Exhausted": 4, "Blocked": 5}
 REASON = {"Latch": 3, "Conditions": 4, "PinAudit": 6}
@@ -116,8 +118,11 @@ class Bounds:
     def __init__(self, m2):
         self.m = num(m2, "m_max_us")
         self.m_prime = num(m2, "m_prime_max_us")
+        # Upper bounds: the stamps' own cycles stay in.
         self.w = us(max(num(m2, "w_sram_max"), num(m2, "w_isram_max")))
         self.wr = us(num(m2, "wr_max"))
+        self.w_net = us(max(num(m2, "w_sram_max"), num(m2, "w_isram_max")) - num(m2, "w_stamp_min"))
+        self.wr_net = us(num(m2, "wr_max") - num(m2, "wr_stamp_min"))
 
     def owner_stall(self):
         return P_US + 2 * S_US + 2 * self.m + self.w + SLACK_US
@@ -164,10 +169,17 @@ def judge_m2(f, window, j):
     j.decide(num(f, "m_early_us") <= 1 and num(f, "m_prime_early_us") <= 1, "schedule anchor off by more than 1 us")
     j.need(num(f, "m_max_us") <= MONITOR_DELAY_BUDGET_US, "M exceeds MONITOR_DELAY_BUDGET_US, which the preparation time assumes")
     j.need(num(f, "releases") >= 3, "fewer than 3 releases")
+    # W and W_r are SysTick stamps (RP1 has no DWT cycle counter); a window must be longer than
+    # an empty stamp pair of its core, which it includes.
+    j.need(f.get("counter") == COUNTER, f"counter {f.get('counter')}, not {COUNTER}")
+    for who in ("wr", "w"):
+        j.need(0 < num(f, f"{who}_stamp_min") <= num(f, f"{who}_stamp_max"), f"{who} stamp pair not 0 < min <= max")
     j.need(0 < num(f, "wr_min") <= num(f, "wr_max"), "W_r not 0 < min <= max")
+    j.need(num(f, "wr_min") > num(f, "wr_stamp_max"), "W_r not above the stamp pair")
     for place in ("sram", "isram"):
         j.need(num(f, f"w_{place}_n") == W_RUNS, f"W {place}: not {W_RUNS} runs")
         j.need(0 < num(f, f"w_{place}_min") <= num(f, f"w_{place}_max"), f"W {place}: not 0 < min <= max")
+        j.need(num(f, f"w_{place}_min") > num(f, "w_stamp_max"), f"W {place}: not above the stamp pair")
 
 
 def judge_row(kind, f, b, image):
@@ -292,7 +304,8 @@ def verify(text, image="full"):
     except (KeyError, ValueError) as e:
         return out + [f"SAFE_VERIFY row=M2 malformed ({e})", "result=FAIL"], "FAIL"
     out.append(
-        f"SAFE_VERIFY bounds m_us={bounds.m} m_prime_us={bounds.m_prime} w_us={bounds.w:.2f} wr_us={bounds.wr:.2f} "
+        f"SAFE_VERIFY bounds counter={normal[0].get('counter')} m_us={bounds.m} m_prime_us={bounds.m_prime} "
+        f"w_us={bounds.w:.2f} w_without_stamps_us={bounds.w_net:.2f} wr_us={bounds.wr:.2f} wr_without_stamps_us={bounds.wr_net:.2f} "
         f"owner_stall_us={bounds.owner_stall():.0f} monitor_stall_us={bounds.monitor_stall():.0f} "
         f"unacked_us={bounds.unacked():.0f} end_us={bounds.end():.0f}"
     )

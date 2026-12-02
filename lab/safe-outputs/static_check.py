@@ -17,8 +17,9 @@ terminal hook `__rp1_safety_end`), every function reached through direct branche
 The generated table `rp1::safety::TABLE` and its rows `rp1::safety::OUTPUTS` are named statics
 in `.shared`, and every address word of the table points into the rows.
 
-With --lab, the lab's two W measurements run from where their names say: `force_in_isram` in
-ISRAM, `force_in_shared_sram` in shared SRAM.
+With --lab, the lab's two W measurements run from where their names say (`force_in_isram` in
+ISRAM, `force_in_shared_sram` in shared SRAM), and its stamp brackets (`time_force`,
+`stamp_pair_cost`) run from ISRAM.
 
 Prints `SAFETY_STATIC ok=1 ...` and exits 0, or names what failed and exits 1.
 """
@@ -204,7 +205,9 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
                 )
     errors += check_table(image, read)
     if lab:
-        for name, section in (("force_in_isram", ".isram"), ("force_in_shared_sram", ".text")):
+        placed = (("force_in_isram", ".isram"), ("force_in_shared_sram", ".text"), ("time_force", ".isram"),
+                  ("stamp_pair_cost", ".isram"))
+        for name, section in placed:
             hit = [a for n, a, size in image.entries if n.endswith("::" + name) and size]
             if len(hit) != 1 or image.section_of(hit[0] & ~1) != section:
                 errors.append(f"lab: {name} is not one function in {section}")

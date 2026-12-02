@@ -46,7 +46,8 @@ pub const OP_TRIP: u32 = 1;
 /// PRIMASK set for `arg` µs: result `[began, ended]`.
 pub const OP_STALL: u32 = 2;
 /// W: 1,000 FORCEs each from shared SRAM and ISRAM code: result
-/// `[sram_n, sram_min, sram_max, isram_n, isram_min, isram_max]` (DWT cycles).
+/// `[sram_n, sram_min, sram_max, isram_n, isram_min, isram_max, stamp_min, stamp_max]` (cycles of
+/// proc1's SysTick stamps; the last two: a stamp pair with nothing between).
 pub const OP_FORCE_CYCLES: u32 = 3;
 pub const OP_PANIC: u32 = 4;
 pub const OP_FAULT: u32 = 5;
