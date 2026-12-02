@@ -462,6 +462,22 @@ impl Pair {
         let served = former::serve(&mut self.former, &mut old);
         assert_eq!(serve(&mut self.server, &mut new), served);
         let at = std::format!("{:x?}", channel.words);
+        let length = channel.words[LENGTH] as usize;
+        let payload_words = if (4..=4 + 4 * MAX_ARGS).contains(&length) && length.is_multiple_of(4)
+        {
+            (length - 4) / 4
+        } else {
+            0
+        };
+        for &(word, after_store) in &new.reads {
+            if word >= PAYLOAD {
+                assert!(
+                    word < PAYLOAD + payload_words,
+                    "read word {word} outside request {at}"
+                );
+                assert!(!after_store, "read word {word} after a response store {at}");
+            }
+        }
         assert_eq!(new.log, old.log, "{at}");
         assert_eq!(new.words, old.words, "{at}");
         self.same(&at);
@@ -482,6 +498,7 @@ struct Channel {
     words: [u32; WORDS],
     event: bool,
     log: Vec<(usize, u32)>,
+    reads: Vec<(usize, bool)>,
 }
 
 impl Channel {
@@ -497,6 +514,7 @@ impl Channel {
             words,
             event: true,
             log: Vec::new(),
+            reads: Vec::new(),
         }
     }
 }
@@ -511,6 +529,8 @@ impl Transport for Channel {
         core::mem::take(&mut self.event)
     }
     fn read(&mut self, word: usize) -> u32 {
+        let after_store = self.log.iter().any(|&(position, _)| position < WORDS);
+        self.reads.push((word, after_store));
         self.words[word]
     }
     fn write(&mut self, word: usize, value: u32) {
