@@ -625,19 +625,19 @@ TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM �
   Armed に入っても `last_feed` は数え直さない。Preparing からも Armed からも、抜ける時は `PREP = 0`、理由と時刻を記録して Blocked。
 - Linux（`Lease`）: lease lock を取ったら必ず `take`（`LEASE` を読み戻し、`SAFE_STATE` の arm A を読み、`A << 4 | 0` を書く）。以後 A より新しい提示だけを使う。
   `SAFE_STATE` が全 1（線断）なら何も書かずに失敗する。`arm` は提示を待って要求し、Armed まで feed する。Armed のまま次の `arm` を始めると、持っている arm を先に取り消す。
-  feed は前の store から S/8 未満なら store しない。feed の番号は arm をまたいで 1..15 を回る（要求でも 1 に戻さない）。
-  arm を待つ間、自分の使えない arm（`take` で読んだ A 以下）がまだ Idle・Preparing・Armed に見えれば、`A << 4 | 0` を書き直す（取消しも S/8 の間引きに従い、`take` の取消しも 1 回の store に数える）。
+  feed は前の store から g = floor(S/8) 未満なら store しない。feed の番号は arm をまたいで 1..15 を回る（要求でも 1 に戻さない）。
+  arm を待つ間、自分の使えない arm（`take` で読んだ A 以下）がまだ Idle・Preparing・Armed に見えれば、`A << 4 | 0` を書き直す（取消しも g の間引きに従い、`take` の取消しも 1 回の store に数える）。
   死んだ前任の古い語が取消しの上に着いても、これで提示が引っ込む。
 - `read_trip`: `SAFE_STATE` → 理由・時刻 → `TRIP_ARM` の順に読み、Blocked・Exhausted なら `TRIP_ARM == arm`、他なら `TRIP_ARM < arm` の時だけ採る。
   `SAFE_STATE` は 1 回で足りる。記録は arm ごとに 1 回で `TRIP_ARM` は増えるだけ、最初に書いて最後に読むので、新しい記録の語を 1 つでも読めば `TRIP_ARM` も新しく、比較で落ちる。
-- `Timing::feed_fits(F, M)` = `F + S/8 + S + M <= L` かつ `8 × M < 5 × S`（誤 trip なしの条件）。F は feed の store が出る間隔の上限（呼び出すスレッドの preempt を含む）。
+- `Timing::feed_fits(F, M)` の条件は `g > 0`、`F + g + S + M <= L`、`S + M < 13g`（g = floor(S/8)）。F は feed の store が出る間隔の上限（呼び出すスレッドの preempt を含む）。S + M は連続する `LEASE` 読出し間隔の上限。
   規則はこの関数で、build の検査はまだ無い（F5 で作る予定。今これを呼ぶのは試験だけ）。
 
 **STATIC（ホスト模型、`safety::tests`）**: 自作の幅優先列挙器で、監視の tick・前任 P・後任 Q・trip の読み手・環境の全 interleaving を、実コードを 1 アクセスずつ止めて調べる
 （5×10^6 状態・120 s・1 GiB のどれかを超えたら不合格）。行ごとに 1 つ以上の規則を外した変異で反例が出ることも試験にしている。調べた領域は次のとおりで、これより広い主張はしない。
 
 共通の縮約（全部の行）: L = 4S、prepare = 4S、1 s → 2S（提示の間隔は L・prepare と比べないので論理は同じ。提示間隔 ≫ L の比は見ていない）。
-監視だけが読む語（latch・条件・PREPARED）は tick の開始で変わる（m4 の直前だけ別に trip が入る）。Q は P の死後に 1 度だけ始まり、死なない（3 人目の引継ぎは見ていない）。
+模型の tick の実行中は時間が進まず、監視と Linux は同じ整数時計を使う。監視だけが読む語（latch・条件・PREPARED）は tick の開始で変わる（m4 の直前だけ別に trip が入る）。Q は P の死後に 1 度だけ始まり、死なない（3 人目の引継ぎは見ていない）。
 下の「呼び出しは時間 0」は、Linux の 1 回の呼び出しの中で時間が進まないこと（止まるのは呼び出しの間、死は任意の step）。その行では、生きた client の store は発行と同じ時刻に着く。
 
 | 行 | 領域 | 結果 |
@@ -648,12 +648,15 @@ TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM �
 | A2、A3、A3b（直前 1 周期に trip 報告が無いこと） | 引継ぎの 1 行目と同じ | 成立 |
 | A4、A7 | S/2、P だけ、P は死ぬ（死んだ P の store が遅れて着く） | 成立 |
 | 同上、呼び出しの中で時間が進む | S/2、P だけ、P は死なず諦めない、生きた P の store が遅れて着く | 成立 |
-| A10（後任は 1 s + prepare + 4S 以内に Armed） | 引継ぎの 1 行目から Q は諦めない。任意の状態から trip なし・条件成立・owner は prepare − S − M 以内・Q が毎単位動く。上と同じく 2 つに分けた | 成立（2.70M と 1.63M） |
+| A10（Q が要求した arm で監視が 1 s + prepare + 4S 以内に Armed） | 引継ぎの 1 行目から Q は諦めない。任意の状態から trip なし・条件成立・owner は prepare − S − M 以内・Q が毎単位動く。上と同じく 2 つに分けた | 成立（2.70M と 1.63M） |
 | A10、drain なし、calm の宣言から数える | trip 報告なし、P は諦めない、M = 0 | **反例**（前任の古い語は calm の後いつ着いてもよいので、上限は数えられない） |
 | A10、drain なし、前任の最後の store が着いてから数える | trip 報告・条件の破れなし、M = S/2、P は諦めない・取り消さない（死は任意の step） | 成立（後任の再取消しで。再取消しを外すと反例） |
 | A9 | S/2、Linux client なし（Blocked と Idle からの記録。`read_trip` は Blocked・Exhausted とそれ以外しか区別しない） | 成立 |
 | A5、A6、A7（feed の余裕） | 時刻単位 S/16、間引き S/8、P だけ、F 以内に必ず呼ぶ、owner は直ちに準備、tick の遅れは 0・M − 1・M、L ∈ {4S, 4S + M − 1}、M ∈ {0, S/8, S/2}、呼び出しは時間 0 | 成立 |
 | A5、A7（feed の一周） | 同上で L = 4S、F = S/2、M ∈ {9/16 S, 10/16 S, S}、呼び出しの中で時間が進む | M = 9/16 S で成立、10/16 S 以上で早い trip（遅い trip は無い） |
+| A5（整数の間引き） | S = 15、L = 60、M = 0、F = 1、および S = 23、L = 92、M = 2、F = 2 | 前者は一周して早い trip（式で拒否）、後者は成立 |
+
+A10 の終点は、生存中の Q が要求した arm に対して監視の状態が Armed に入った時点。Q の `poll_arm()` が `Ready(Ok(A))` を返すまでの時間は模型の範囲外。
 
 - **行の分け方**（1 つの行では上限の 80 % を超えた: 引継ぎ・呼び出し中の時間 4.67M、A10 4.28M）: 環境が trip を報告する半分（条件は常に成立）と、条件を破る半分（報告なし）。
   両方ある実行は、条件を破った tick を「その tick にコア 0 の報告」に替えた前の半分の実行になる: どちらも Idle・Preparing・Armed では `broken` で block し（理由はこの行では読まない）、
@@ -662,11 +665,13 @@ TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM �
 - A10・drain なし・前任の最後の store から数える行で「P は諦めない・取り消さない」とした縮約は結論を弱めない: P の古い語は floor 以下の arm しか名指せず、監視は新しい arm の Idle ではそれを無視し、
   Preparing・Armed では feed でも取消しでも同じ `Disarm`、古い arm の Idle では取消しの方が後任を助けるだけ。
 - 式は締まっている。M > 0 の全点で、F を式の上限より S/8 大きくすると lease が切れる（L = 4S を含む）。M = 0 では tick が k·S の格子に乗るので、上限に届くのは L − M + 1 が S の倍数の時だけ。
-- feed の番号は 15 で一周する。呼び出しは開始時に時計を読み、store はその呼び出しの中で次の呼び出しの直前まで遅れうるので、S/8 間隔の 15 回の store は 13 × S/8 に入る。
-  tick が 5/8 S 以上遅れると 2 回の `LEASE` 読みの間で番号が一周して「feed なし」に見え、早く trip する。`feed_fits` はこれを `8 × M < 5 × S` で拒む（`lease_ms = 4`、`M` = 1 ms は不可）。
+- feed の番号は 15 で一周する。時計を読んでから store を出すまでに次の呼び出しの直前まで遅れうるため、15 回の store の最短幅は 13g。
+  連続する `LEASE` 読出しの間隔が 13g に達すると、番号が一周して「feed なし」に見え、早く trip しうる。S が 8 の倍数の場合だけ `S + M < 13g` は `8 × M < 5 × S` と等価になる。
+- 前提（HYP、実機未確認）として、実時間の `LEASE` 読出し間隔を S + M 以下に収めるには、IRQ 入場の遅延に加えて、入場から読出しまでの可変遅延を含める。
+  監視と Linux の時計の速度差も含め、expiry 側では F と g の上限、周回側では g の下限と読出し間隔の上限を共通の時間単位で保証する。
 - 前提: 別のプロセスの posted 書き込みは、出した順に RP1 に着く（実機では未確認の H）。安全性（A1・A8）はこれに依らない。A10 の上限を前任の死から数えることだけが依る。
   前提が無いと、死んだ前任の古い語が後任の取消しの後に着いて取消しを上書きし、監視は Idle(A) のまま提示を引っ込めない。後任は A 以下の arm が見える間取消しを書き直すので、
-  古い語が着き終われば 1 s + prepare + 4S 以内に Armed になる（模型）。古い語がいつまでに着くかの上限は前提の側に残る。再取消しの無い版は上限なしに待ち続けた（M2a の反例）。
+  古い語が着き終われば 1 s + prepare + 4S 以内に監視が Q の arm で Armed になる（模型）。古い語がいつまでに着くかの上限は前提の側に残る。再取消しの無い版は上限なしに待ち続けた（M2a の反例）。
 
 ## 12. 安全出力の gate（模型だけ。配線なし、wire 未凍結）
 
@@ -691,7 +696,7 @@ LOCAL_ARM  owner             lease なし製品の arm 要求
 - fault handler（`fault`、`status::finish` の先頭）: 状態語 Fault → DSB → FORCE。報告と同じく「印が先、FORCE が後」。FORCE を先にすると、その FORCE を上書きした release が m4 で
   状態語を Running と読み、Armed・EN = RUN が監視の次の tick まで残る（模型の反例、B9）。この順で §10 の「owner の panic・fault」の上限は、release と競合しても
   **例外入場 + 状態語の store と DSB + W**（release の RUN が後に着いた場合も m4 が状態語を見て FORCE するので、その間の EN は B2 の窓 W_r の中）。前の順では競合時 S + M + W だった。
-- owner（`Owner`、呼び出しは全部 1 つの文脈）: `service` は `PREP` に新しい arm が出たら IDLE を書き、`settle()` が過ぎた後の呼び出しで `PREPARED = A`。`PREP` が 0 か別の arm になれば準備を捨てる。
+- owner（`Owner`、呼び出しは全部 1 つの文脈）: `service` は `PREP` に新しい arm が出たら IDLE を発行してから単調時計を読み、そこから `settle()` が過ぎた後の呼び出しで `PREPARED = A`。`PREP` が 0 か別の arm になれば準備を捨てる。
   `drive` は d1 `PERMIT` を読み（0 なら `NotArmed`）、d2 snapshot の session と arm を照合（違えば `Stale`）、d3 指令を計算、d4 `PERMIT` を読み直し、d5 書く。
 - backstop（`Backstop`、各コアの SysTick）: 自分の報告が `ACKED` に入っていない間、毎回 FORCE。`MON_BEAT` が 4S 動かなければ、その停止につき 1 回 trip を報告し、動くまで毎回 FORCE。
   監視コアでは監視の tick が backstop を兼ねる（Armed 以外では毎 tick FORCE、Armed では latch の変化で trip）。
@@ -708,7 +713,7 @@ FORCE と RELEASE の step は相手コアの SRAM の step と可換で、EN �
 | B2 | EN = RUN かつ `PERMIT = 0` は、監視の tick の最中・release の窓（最初の RUN 語から `PERMIT = A` が着くまで）・監視コアの停止後（B6 が上限）だけ。窓の間に owner が書いた指令は IDLE | 監視の trip が FORCE しない、p1 なし、`PERMIT` を m2 の前 |
 | B3 | EN = RUN で出ている非 IDLE の指令は、snapshot の arm と owner が最後に読んだ `PERMIT` が一致 | d2 |
 | B3b | 指令を計算している間に `PERMIT` が変われば、その指令は書かない | d4 |
-| B4 | EN = RUN で出ている指令は IDLE か、今の arm の `PERMIT` の下で書いたもの | p3 の settle |
+| B4 | EN = RUN で出ている指令は IDLE か、今の arm の `PERMIT` の下で書いたもの | p3 の settle なし、IDLE 発行前に時計を読む |
 | B5 | release が Armed(A) で終わる時、その EN の RUN 語が着いた時点の latch は、A を提示した時の `ACKED` 以下 | `ACKED` を Preparing で読み直す、m4 なし |
 | B6 | 監視の停止・飢餓（≤ 8S）で、最後の `MON_BEAT` から 4S + 2S + 2M' 後に EN は SAFE。owner の停止で、P + 2S + 2M 後に EN は SAFE。backstop が停止を見た後に始まる最初の監視の tick は、その時の arm を Idle・Preparing・Armed に残さない | 停止の報告なし |
 | B7 | EN = RUN の間、出力ピンが FORCE の語でない（FORCE と RELEASE が重なる µs の窓を除く）。FORCE の readback で、その後に RUN が着いていなければ EN は SAFE の語そのもの | FORCE で EN が最後、RELEASE で EN が最初、FORCE を SET alias で |
@@ -721,14 +726,15 @@ FORCE と RELEASE の step は相手コアの SRAM の step と可換で、EN �
 | G1 interrupt reports, M stops | 同上で監視コアの停止 | なし | B1・B2・B5 | 2.89M | 成立 |
 | G1 faults | owner の thread の報告、backstop、どちらかのコアの fault | なし | B1・B2・B5・B9 | 1.03M | 成立 |
 | G1 watcher reports | 監視コアの thread の報告、backstop、どちらかのコアの停止 | なし | B1・B2・B5 | 0.54M | 成立 |
-| G2 | 監視、owner の `service` と `drive`（snapshot の arm は W・W − 1・それより古い物）、PWM（周期境界で出る）、環境の報告（`LATCH` の +1 だけ） | なし | B2・B3・B3b・B4 | 1.91M | 成立 |
+| G2 | 監視、owner の `service` と `drive`（snapshot の arm は W・W − 1・それより古い物）、PWM（周期境界で出る）、環境の報告（`LATCH` の +1 だけ） | owner の独立した settle 時計 | B2・B3・B3b・B4 | 1.92M | 成立 |
 | G3 | 監視、owner の報告、ピン 2 本（EN と出力 1 本、CTRL は語単位）、ピンの CTRL への誤書き込み 1 回 | なし | B7 | 3.48M | 成立 |
 | G4 | 監視、backstop、owner の `service`、監視の停止か owner の停止か監視の飢餓のどれか 1 つ | S/4 単位、tick は 0〜S 遅れ | B6 | 2.06M | 成立 |
 | G4 two stops | G4 で両コアが止まる（飢餓なし） | 同上 | B8 | 0.44M | 反例（期待どおり） |
 
-縮約（全部の行）: 監視は lease なし（arm の要求は環境の `LOCAL_ARM`。lease の経路は §11）。時刻なしの模型では提示の間隔 0・準備の期限なし（条件の破れで同じ遷移に届く）、
+縮約（全部の行）: 監視は lease なし（arm の要求は環境の `LOCAL_ARM`。lease の経路は §11）。G1〜G3 では提示の間隔 0・準備の期限なし（条件の破れで同じ遷移に届く）、
 backstop は常に `MON_BEAT` が動いたと見る（停止とその報告は G4。報告は `report_trip` で owner の報告と同じ store なので、release との競合は G1 が見る）、
-owner の settle は IDLE が着いて PWM の周期境界で出た後に過ぎる（`settle()` が PWM の遅れを覆うという設計の仮定）。誰も書かない語の load は別の step にしない。
+誰も書かない語の load は別の step にしない。G2 では PWM の反映と別に時間を進められる。時計の経過は 1 settle 区間で飽和し、その区間が過ぎた時点までに発行済みの書込みのバス反映と PWM 更新が終わる。
+IDLE を発行する前に時計が進む枝もある。順位で表す `LATCH` と `MON_BEAT` は、同じ観測窓の間に一周しないことが前提。比較される読出し・提示時の値・ACK のうち最も古いものから最新まで、各報告元の報告と tick はそれぞれ最大 2^32 − 1 件。
 G2 は停止・backstop・報告元の FORCE なし（報告元の FORCE は EN を SAFE にするだけ）。G1 の割り込みの報告は一つの模型だと 4.25M（上限の 85 %）なので、止まるコアで 2 つに分けた
 （1 つの実行で止まるコアは高々 1 つなので、2 つで全実行。どちらも全 actor を持つ）。
 **報告元 2 つ（owner と監視コア）を同時に入れた模型は無い**（5×10^6 超）。論証（**I**）: 両方ある反例から片方 c' の報告を消した実行を作る。c' の latch が監視に効くのは
@@ -745,6 +751,6 @@ G4 は 1 呼び出しを 1 step（呼び出しの中の競合は G1〜G3）、st
   安全側（出力は止まる）だが、gate のどの規則もここから出ない。出すのは §5.6 のピン照合だけなので、**S1a はピン照合を必ず含む**。
 - m4 の FORCE を外しても時刻なしの行は破れない（G1 で成立を確かめた。続く trip が同じ tick で FORCE する）。m4 の FORCE は PRIMASK の中で窓を W_r に閉じる時間の規則で、§10 の行が受け持つ。
 - 設計 §11.4 は m4 を B2 の変異に挙げるが、m4 が無い時に破れるのは B5（`PERMIT = A` のまま EN が RUN なので、B2 の語には出ない）。
-- 前提（**H**、実機未確認）: APB の readback で自分の store が完了する、2 コアの APB store は readback の順に見える（m4 の論証全体がこれに載る。S1a の最初の実機項目）、`settle()` は PWM の更新の遅れより長い。
+- 前提（**H**、実機未確認）: APB の readback で自分の store が完了する、2 コアの APB store は readback の順に見える（m4 の論証全体がこれに載る。S1a の最初の実機項目）、`settle()` は IDLE の発行からバス反映と PWM の更新が完了するまでの上限。
   時間の上限（M、M'、W、W_r）は §10 の UNKNOWN のまま。PIO dead-man、ピン照合、PERSTn、lease との組み合わせは模型の外。
 - 行の大きさの規則: どれかの上限の 80 % を超えた行は、次に変更する前に分ける（分けても全実行が残ることを論証する）。

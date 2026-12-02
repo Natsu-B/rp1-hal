@@ -13,7 +13,8 @@ STATIC
   `systick = true` gives the core `p.systick` (`rp1_hal::systick::SysTick<CORE>`, `start` with a
   whole number of clk_sys cycles up to 2^24, `stop`) and admits `#[interrupt(procN)] fn
   SysTick()`; the link fails without that handler. rp1-rt sets SysTick to priority 2 (SHPR3) on
-  both cores, and each core's SysTick vector names its own handler. The conflicting assignments
+  both cores, and each core's SysTick vector names its own handler. Restarting SysTick discards
+  any pending tick from the previous period. The conflicting assignments
   are build errors ([declaration](declaration-and-note.md#132-アラームと-systick-の割当)).
 - **Breaking. STATIC.** The lab entry points that skip a protocol step exist only with the new
   `test-hooks` feature of their crate: `__reader_asleep_without_readback` and
@@ -27,7 +28,11 @@ STATIC
   clocks, the Linux blocks, the log, the warm-start check and the endpoint quiesce and returns
   a `Prepared`. `prepared.start()` installs the SCMI server, brings up the link, arms the
   PERSTn detector and returns the `System`. The steps and their order are those of the removed `rp1::platform::init`.
-  The lab hook `__init_before_link` is now `__prepare_before_link` and returns a `Prepared`.
+  The lab hook `__init_before_link` is now `__prepare_before_link`, returns a `Prepared`,
+  and requires the firmware package's `test-hooks` feature.
+- **Breaking. STATIC.** With `unstable-safety`, `Owner::service` samples the monotonic
+  clock through `Outputs::now` after it issues IDLE. Remove the caller's time argument and
+  include bus delivery and peripheral update latency in `Outputs::settle`.
 - **Breaking. STATIC.** `System` carries the SCMI server as `sys.scmi`
   (`rp1_hal::scmi::Scmi<Proc0>`, not `Send`). `sys.scmi.stats()` replaces
   `platform::scmi_stats(&sys.pcie)` and `sys.scmi.deferred(|| ...)` replaces
