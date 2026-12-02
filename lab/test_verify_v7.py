@@ -319,7 +319,7 @@ class V7Fixtures(unittest.TestCase):
 
     def test_ambiguous_fault_and_repeated_start_are_rejected(self):
         at = round(CUT_REBOOT * 1e9)
-        for marker in (b"HardFault\n", HELLO):
+        for marker in (b"HardFault\n", b"HardFault", b"cutHardFault\n", HELLO):
             with self.subTest(marker=marker):
                 self.peripherals_fail(CUT[:NEW] + [(at, marker)] + CUT[NEW:], "ambiguous")
 

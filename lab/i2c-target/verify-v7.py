@@ -20,7 +20,8 @@ PROBES = (
 QUEUE = ("proc0 received ", "42")
 HELLO = "hello from RP1 proc0"
 BOOT_MARKERS = (HELLO, START[0])
-FAULT = re.compile(r"EXAMPLE_FAIL|STALL|\b(?:panic|fault|HardFault|MemManage|BusFault|UsageFault)\b", re.I)
+# A reset can splice a named exception onto a cut line.
+FAULT = re.compile(r"EXAMPLE_FAIL|STALL|HardFault|MemManage|BusFault|UsageFault|\b(?:panic|fault)\b", re.I)
 # The first client starts at least this long after the capture received PLAT_INIT.
 LATE_OPEN_S = 10
 OPEN_MARGIN_S = 1
@@ -84,7 +85,9 @@ def booted_uart0(log):
     # Include the rest of a split marker, without attributing post-command starts to the interval.
     overlap = boot.partition("\n")[0] if ambiguous and not ambiguous.endswith("\n") else ""
     scan = ambiguous + overlap
-    if any(match.start() < len(ambiguous) for match in FAULT.finditer(scan)):
+    if FAULT.search(ambiguous) or any(
+        match.start() < len(ambiguous) for match in FAULT.finditer(scan)
+    ):
         raise ValueError("uart0.raw: ambiguous fault marker during force-boot")
     lines = boot.splitlines()
     for marker in BOOT_MARKERS:
