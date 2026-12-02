@@ -24,11 +24,12 @@ def fixture(suite):
     for run in (1, 2):
         for seq, (key, (n, width)) in enumerate(GATE.expected(suite).items(), start=1):
             kind, channel, sm, words, mode = key
+            ack = n if kind in ("tx", "rx") else 0
             row = dict(
                 core=1, run=run, seq=seq, kind=kind, ch=channel, sm=sm, words=words,
                 mode=mode, n=n, pending=n, opposite=0, notify=n * width,
                 wait=n if mode == "async" else 0,
-                wake=n * width if mode == "async" else 0, ack=0,
+                wake=n * width + ack if mode == "async" else 0, ack=ack,
                 paired=n if kind == "pair" else 0, bad=0, max=50, lo=100, hi=101,
                 isr=149, tmin=1000 if kind == "timeout" else 0,
                 tmax=1050 if kind == "timeout" else 0,
@@ -89,14 +90,23 @@ class GateTests(unittest.TestCase):
                 with self.subTest(kind=kind, mode=mode), self.assertRaises((ValueError, KeyError)):
                     self.check(kept, "recovery")
 
+    def test_each_normal_pio_trial_requires_an_ack_delivery(self):
+        lines = fixture("transfer")
+        for kind in ("tx", "rx"):
+            for mode in ("wfe", "async"):
+                for ack in (0, 999):
+                    wake = 1000 + ack if mode == "async" else 0
+                    with self.subTest(kind=kind, mode=mode, ack=ack), self.assertRaises(ValueError):
+                        self.check(edit(lines, kind, mode, ack=ack, wake=wake))
+
     def test_every_request_ack_delivery_wakes_the_await(self):
         lines = fixture("transfer")
-        self.check(edit(lines, "rx", "async", ack=700, wake=1700))
-        for wake in (1000, 1699, 1701):
+        self.check(edit(lines, "rx", "async", ack=1000, wake=2000))
+        for wake in (1000, 1999, 2001):
             with self.subTest(wake=wake), self.assertRaises(ValueError):
-                self.check(edit(lines, "rx", "async", ack=700, wake=wake))
+                self.check(edit(lines, "rx", "async", ack=1000, wake=wake))
         with self.assertRaises(ValueError):
-            self.check(edit(lines, "rx", "wfe", ack=700, wake=1))
+            self.check(edit(lines, "rx", "wfe", ack=1000, wake=1))
 
     def test_only_a_fault_may_add_one_wake_for_its_stop(self):
         lines = fixture("recovery")
