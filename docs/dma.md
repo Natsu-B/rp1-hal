@@ -298,7 +298,11 @@ pin pulled low cuts the pulse short, and a driver may still count it as a step.
 Set a pad pull or external resistor to the inactive level for STEP and similar
 outputs.
 
-`try_cancel` takes one step and `cancel_until` rechecks for up to 1 ms.
+`try_cancel` takes one step. `cancel_until` requests the stop even if the caller's
+deadline has elapsed. For both RX and TX, it returns success only if it can
+observe retirement and then sample time before the earlier of the caller's
+deadline and 999 µs after entry. A late proof leaves the handle available for
+reclaim.
 RX masks DREQ before disable. TX leaves the handshake available while
 disabling. If the TX FIFO is full, a step injects up to one FIFO capacity of
 pulls into the halted SM. They discard queued words and let the DMA write into

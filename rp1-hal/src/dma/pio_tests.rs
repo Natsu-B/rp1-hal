@@ -797,6 +797,52 @@ fn an_ack_fault_inside_its_acknowledge_is_not_retried() {
 }
 
 #[test]
+fn cancel_until_applies_the_deadline_to_retirement_in_the_first_step() {
+    use crate::test_mmio::{Trace, record};
+    let mut results = std::vec::Vec::new();
+    for tx in [false, true] {
+        for disable_delay in [0, 20] {
+            let mut io = fake();
+            io.disable_delay = disable_delay;
+            let mut ch = channel();
+            let pool = pool::fake_pool::<1>();
+            let mut lease = pool.lease(0, 36).unwrap();
+            let mut held = false;
+            let mut transfer = ManuallyDrop::new(
+                ch.start_pio(&mut io, &mut lease, &mut held, 8, endpoint(!tx, 0), None)
+                    .unwrap(),
+            );
+            let end = Deadline::at(Instant::from_ticks(io.now + 10));
+            record(Trace::default(), || {
+                let result = if tx {
+                    transfer.cancel_tx(
+                        &mut io,
+                        || -> Result<(), timer::Error> { panic!("unexpected TX recheck") },
+                        end,
+                    )
+                } else {
+                    transfer.cancel_rx(&mut io, |_, _| panic!("unexpected RX wait"), end)
+                };
+                results.push((tx, disable_delay, result));
+            });
+            assert_eq!(disable_requests(&io), 1);
+            assert!(transfer.retirement == Retirement::Retired);
+            assert_eq!(transfer.poll(&mut io), Some(Err(Error::Cancelled)));
+            assert_eq!(transfer.return_endpoints(&mut io), Ok(()));
+        }
+    }
+    assert_eq!(
+        results,
+        [
+            (false, 0, Ok(())),
+            (false, 20, Err(Error::Recovering)),
+            (true, 0, Ok(())),
+            (true, 20, Err(Error::Recovering)),
+        ]
+    );
+}
+
+#[test]
 fn a_cancel_that_crosses_its_deadline_stops_the_ack() {
     let mut io = fake();
     let held = with_ack(&mut io, false, |io, transfer| {
@@ -804,13 +850,9 @@ fn a_cancel_that_crosses_its_deadline_stops_the_ack() {
         // The bench timer stands at 0, so this deadline passes during the first stop.
         record(Trace::default(), || {
             let end = Deadline::at(Instant::from_ticks(0));
-            let limit = Deadline::at(Instant::from_ticks(io.now + 999));
             // A wait whose deadline has passed returns without a probe.
             let wait = |_: Deadline, _: StopProbe<'_>| Err(timer::Error::Timeout);
-            assert_eq!(
-                transfer.cancel_rx(io, wait, end, limit),
-                Err(Error::Recovering)
-            );
+            assert_eq!(transfer.cancel_rx(io, wait, end), Err(Error::Recovering));
         });
         assert_eq!(disable_requests(io), 1);
         assert!(!enabled(io, 0) && *transfer.fifo_held);
@@ -834,9 +876,9 @@ fn a_cancel_whose_context_is_refused_stops_the_ack() {
                 let limit = Deadline::at(Instant::from_ticks(io.now + 999));
                 record(Trace::default(), || {
                     let result = if tx {
-                        transfer.cancel_tx(io, || Err::<(), _>(refused), limit, limit)
+                        transfer.cancel_tx(io, || Err::<(), _>(refused), limit)
                     } else {
-                        transfer.cancel_rx(io, |_, _| Err(refused), limit, limit)
+                        transfer.cancel_rx(io, |_, _| Err(refused), limit)
                     };
                     assert_eq!(result, Err(Error::Wait(refused)));
                 });

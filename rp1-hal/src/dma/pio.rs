@@ -838,22 +838,23 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         }
     }
 
-    /// Request cancellation and recheck within 1 ms. TX polls while making FIFO space.
-    /// `Recovering` at the deadline leaves all claims held. See [Self::try_cancel].
+    /// Request cancellation even when `end` has elapsed. TX polls while making FIFO space.
+    /// Success requires retirement before the earlier of `end` and 999 µs after entry.
+    /// `Recovering` at that deadline leaves all claims held. See [Self::try_cancel].
     /// A request ACK still running at the deadline, or when the thread context is refused, is
     /// stopped, and the next call repeats it. `Wait` reports such a context. The claims stay held.
     /// `Quarantined` is permanent for the firmware epoch.
     pub fn cancel_until(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error> {
         let limit = Deadline::after_ticks(Timer::new().now(), CLEANUP_US)?;
+        let end = Deadline::at(end.instant().min(limit.instant()));
         let io = &mut Mmio;
         if self.endpoint.is_tx() {
-            return self.cancel_tx(io, || wait.thread_context(), end, limit);
+            return self.cancel_tx(io, || wait.thread_context(), end);
         }
         self.cancel_rx(
             io,
             |end, probe| wait.thread_context()?.wait_until(end, probe),
             end,
-            limit,
         )
     }
 
@@ -863,10 +864,9 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         io: &mut impl Registers,
         wait: impl FnOnce(Deadline, StopProbe<'_>) -> Result<Result<(), Error>, timer::Error>,
         end: Deadline,
-        limit: Deadline,
     ) -> Result<(), Error> {
         let result = stop_until(wait, end, || self.cancel(io, Error::Cancelled));
-        self.finish_timed_cancel(io, limit, result)
+        self.finish_timed_cancel(io, end, result)
     }
 
     #[inline(always)]
@@ -875,13 +875,11 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         io: &mut impl Registers,
         context: impl FnOnce() -> Result<C, timer::Error>,
         end: Deadline,
-        limit: Deadline,
     ) -> Result<(), Error> {
         let result = self.stop(io, Error::Cancelled);
         if !matches!(result, Err(Error::Recovering)) {
-            return self.finish_cancel(io, limit, result);
+            return self.finish_cancel(io, end, result);
         }
-        let end = Deadline::at(end.instant().min(limit.instant()));
         let result = match context() {
             Ok(_held) => self.settle_until(io, end, true),
             Err(error) => Err(error.into()),
