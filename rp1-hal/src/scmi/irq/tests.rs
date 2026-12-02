@@ -459,6 +459,8 @@ fn irq57_takes_the_declared_priority() {
     assert_eq!((Priority::Six.value(), Priority::Seven.value()), (6, 7));
 }
 
+/// proc0's server: a duplicate ends the empty streak as a request does (unchanged; proc1's
+/// server counts a duplicate into the streak, `relay::tests::a_force_that_never_drops_*`).
 #[test]
 fn request_and_duplicate_each_break_the_empty_streak() {
     for duplicate in [false, true] {

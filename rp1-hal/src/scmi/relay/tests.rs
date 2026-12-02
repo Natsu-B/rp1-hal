@@ -105,6 +105,8 @@ struct Rig {
     spurious: u32,
     /// What acted inside a handler: (core of the handler, act).
     inside: Vec<(u8, Act)>,
+    /// The force's clear alias has no effect: a force that never drops.
+    stuck_force: bool,
 }
 
 /// The base protocol needs no clock register.
@@ -147,6 +149,7 @@ impl Rig {
             writers: Vec::new(),
             spurious: 0,
             inside: Vec::new(),
+            stuck_force: false,
         };
         // proc1's start (cold): the channel FREE, Serving published, line enabled.
         rig.words.insert(FREE_WORD, FREE);
@@ -299,7 +302,8 @@ fn write(rig: &mut Rig, core: u8, address: usize, value: u32) {
     match address {
         PROC_EVENTS_CLR => rig.events &= value & CHANNEL == 0,
         FORCE_SET => rig.force |= value & FORCE_BIT != 0,
-        FORCE_CLR => rig.force &= value & FORCE_BIT == 0,
+        FORCE_CLR if !rig.stuck_force => rig.force &= value & FORCE_BIT == 0,
+        FORCE_CLR => {}
         a if core == 0 && a == Proc0Line::ICER => line.enabled &= value & Proc0Line::BIT == 0,
         a if core == 0 && a == Proc0Line::ISPR => line.pending |= value & Proc0Line::BIT != 0,
         a if core == 1 && a == Proc1Line::ICER => line.enabled &= value & Proc1Line::BIT == 0,
@@ -561,4 +565,28 @@ fn one_writer_per_status_word() {
             }
         },
     );
+}
+
+/// Handover M5: a force that never drops (its clear does not take, or something sets it again
+/// and again) makes every proc1 entry a duplicate. Duplicates add to the empty streak on proc1's
+/// line, so the 16th entry in a row without a request quarantines proc1's server instead of
+/// holding proc1 at the SCMI priority without end; requests answered before keep working.
+#[test]
+fn a_force_that_never_drops_ends_in_quarantine() {
+    let mut rig = Rig::new(Delivery::Level, 2, Chooser::default());
+    rig.run();
+    assert_eq!(rig.linux.answers, [1, 1]);
+    rig.stuck_force = true;
+    rig.force = true;
+    let before = rig.p1.entries;
+    rig.run();
+    assert_eq!(rig.p1.entries - before, 16);
+    let counters = &rig.server.as_ref().unwrap().1;
+    assert_eq!(counters.stats.requests, 2);
+    assert!(counters.stats.duplicates >= 16);
+    assert!(!rig.p1.enabled);
+    assert_eq!(rig.plat_scmi, PLAT_SCMI_QUARANTINED);
+    assert_eq!(rig.linux.stray, 0);
+    // The relay is not what stopped: proc0 relays on.
+    assert_eq!(rig.relay_state, 0);
 }
