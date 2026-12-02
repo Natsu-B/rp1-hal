@@ -5,7 +5,7 @@
 //! property that breaks yields the shortest sequence of steps that reaches it. A search that
 //! hits a limit (states, time or memory) fails: it never passes on a part of the state space.
 //!
-//! States are kept packed ([`Model::pack`]); every state kept is checked to unpack to itself, so
+//! States are kept packed ([`Model::pack`]); every candidate is checked to unpack to itself, so
 //! that two states never share their bytes. No step is stored: a counterexample's steps are
 //! found again by expanding each state of its path. Only one search runs at a time in the test
 //! process, so that the memory limit holds for the whole process.
@@ -142,6 +142,20 @@ pub(crate) fn explore<M: Model>(model: &M, limits: &Limits) -> Outcome<M::Step> 
         elapsed: start.elapsed(),
         memory,
     };
+    let measure_memory = |entries: usize, bytes: usize| {
+        let counted = bytes + entries * overhead;
+        counted.max(resident().saturating_sub(resident_at_start))
+    };
+    let resource_limit = |stats: Stats| {
+        let limit = if stats.elapsed > limits.time {
+            "time"
+        } else if stats.memory > limits.memory {
+            "memory"
+        } else {
+            return None;
+        };
+        Some(Outcome::Exceeded { limit, stats })
+    };
     // The steps from an initial state to entry `at`.
     let trace = |entries: &Vec<(Rc<[u8]>, u32)>, mut at: usize| {
         let mut path = std::vec![at];
@@ -163,18 +177,26 @@ pub(crate) fn explore<M: Model>(model: &M, limits: &Limits) -> Outcome<M::Step> 
     };
 
     for state in model.initial() {
-        let packed: Rc<[u8]> = model.pack(&state).into();
-        if index.contains_key(&packed) {
-            continue;
-        }
+        let packed = model.pack(&state);
         assert!(model.unpack(&packed) == state, "pack and unpack disagree");
-        let id = entries.len();
-        index.insert(packed.clone(), id as u32);
-        entries.push((packed, id as u32));
         if let Some(property) = model.violation(&state) {
             return Outcome::Violation {
                 property,
                 trace: Vec::new(),
+                stats: stats(&entries, 0, 0, memory),
+            };
+        }
+        if index.contains_key(packed.as_slice()) {
+            continue;
+        }
+        let id = entries.len();
+        bytes += packed.len();
+        let packed: Rc<[u8]> = packed.into();
+        index.insert(packed.clone(), id as u32);
+        entries.push((packed, id as u32));
+        if entries.len() > limits.states {
+            return Outcome::Exceeded {
+                limit: "state",
                 stats: stats(&entries, 0, 0, memory),
             };
         }
@@ -189,20 +211,9 @@ pub(crate) fn explore<M: Model>(model: &M, limits: &Limits) -> Outcome<M::Step> 
             level_end = entries.len();
         }
         if at % 4096 == 0 {
-            let counted = bytes + entries.len() * overhead;
-            memory = counted.max(resident().saturating_sub(resident_at_start));
-            let limit = if start.elapsed() > limits.time {
-                Some("time")
-            } else if memory > limits.memory {
-                Some("memory")
-            } else {
-                None
-            };
-            if let Some(limit) = limit {
-                return Outcome::Exceeded {
-                    limit,
-                    stats: stats(&entries, transitions, depth, memory),
-                };
+            memory = memory.max(measure_memory(entries.len(), bytes));
+            if let Some(exceeded) = resource_limit(stats(&entries, transitions, depth, memory)) {
+                return exceeded;
             }
         }
         let state = model.unpack(&entries[at].0);
@@ -215,19 +226,28 @@ pub(crate) fn explore<M: Model>(model: &M, limits: &Limits) -> Outcome<M::Step> 
                 stats: stats(&entries, transitions, depth, memory),
             };
         }
-        for (_, successor) in next.drain(..) {
+        for (step, successor) in next.drain(..) {
             transitions += 1;
-            let packed: Rc<[u8]> = model.pack(&successor).into();
-            if index.contains_key(&packed) {
-                continue;
-            }
-            // Every state kept: two different states with the same bytes would hide one.
+            let packed = model.pack(&successor);
             assert!(
                 model.unpack(&packed) == successor,
                 "pack and unpack disagree"
             );
+            if let Some(property) = model.violation(&successor) {
+                let mut trace = trace(&entries, at);
+                trace.push(step);
+                return Outcome::Violation {
+                    property,
+                    stats: stats(&entries, transitions, trace.len(), memory),
+                    trace,
+                };
+            }
+            if index.contains_key(packed.as_slice()) {
+                continue;
+            }
             let id = entries.len();
             bytes += packed.len();
+            let packed: Rc<[u8]> = packed.into();
             index.insert(packed.clone(), id as u32);
             entries.push((packed, at as u32));
             if entries.len() > limits.states {
@@ -236,20 +256,12 @@ pub(crate) fn explore<M: Model>(model: &M, limits: &Limits) -> Outcome<M::Step> 
                     stats: stats(&entries, transitions, depth, memory),
                 };
             }
-            if let Some(property) = model.violation(&successor) {
-                let trace = trace(&entries, id);
-                return Outcome::Violation {
-                    property,
-                    stats: stats(&entries, transitions, trace.len(), memory),
-                    trace,
-                };
-            }
         }
         at += 1;
     }
-    let counted = bytes + entries.len() * overhead;
-    memory = counted.max(resident().saturating_sub(resident_at_start));
-    Outcome::Pass(stats(&entries, transitions, depth, memory))
+    memory = memory.max(measure_memory(entries.len(), bytes));
+    let final_stats = stats(&entries, transitions, depth, memory);
+    resource_limit(final_stats).unwrap_or(Outcome::Pass(final_stats))
 }
 
 #[cfg(test)]
@@ -288,6 +300,99 @@ mod tests {
         fn may_end(&self, &(a, b): &(u8, u8)) -> bool {
             a == self.max && b == self.max
         }
+    }
+
+    struct Repeated {
+        bad_codec: bool,
+        delay: Duration,
+        checks: std::cell::Cell<usize>,
+    }
+    impl Model for Repeated {
+        type State = bool;
+        type Step = ();
+
+        fn initial(&self) -> Vec<bool> {
+            vec![false]
+        }
+
+        fn pack(&self, state: &bool) -> Vec<u8> {
+            vec![u8::from(*state && !self.bad_codec)]
+        }
+
+        fn unpack(&self, bytes: &[u8]) -> bool {
+            bytes[0] != 0
+        }
+
+        fn successors(&self, _: &bool, next: &mut Vec<((), bool)>) {
+            std::thread::sleep(self.delay);
+            next.push(((), self.bad_codec));
+        }
+
+        fn violation(&self, _: &bool) -> Option<String> {
+            self.checks.set(self.checks.get() + 1);
+            None
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "pack and unpack disagree")]
+    fn a_duplicate_key_does_not_hide_a_bad_codec() {
+        let model = Repeated {
+            bad_codec: true,
+            delay: Duration::ZERO,
+            checks: std::cell::Cell::new(0),
+        };
+        explore(&model, &Limits::DESIGN);
+    }
+
+    #[test]
+    fn checks_the_property_even_for_a_duplicate_key() {
+        let model = Repeated {
+            bad_codec: false,
+            delay: Duration::ZERO,
+            checks: std::cell::Cell::new(0),
+        };
+        assert!(matches!(explore(&model, &Limits::DESIGN), Outcome::Pass(_)));
+        assert_eq!(model.checks.get(), 2);
+    }
+
+    #[test]
+    fn the_last_batch_is_subject_to_the_time_limit() {
+        let model = Repeated {
+            bad_codec: false,
+            delay: Duration::from_millis(100),
+            checks: std::cell::Cell::new(0),
+        };
+        let limits = Limits {
+            time: Duration::from_millis(50),
+            ..Limits::DESIGN
+        };
+        let outcome = explore(&model, &limits);
+        assert!(
+            matches!(&outcome, Outcome::Exceeded { limit: "time", .. }),
+            "{}",
+            outcome.describe()
+        );
+    }
+
+    #[test]
+    fn the_last_batch_is_subject_to_the_memory_limit() {
+        let limits = Limits {
+            memory: 1024,
+            ..Limits::DESIGN
+        };
+        let outcome = explore(&Counters { max: 9, bad: None }, &limits);
+        assert!(
+            matches!(
+                &outcome,
+                Outcome::Exceeded {
+                    limit: "memory",
+                    ..
+                }
+            ),
+            "{}",
+            outcome.describe()
+        );
     }
 
     #[test]
