@@ -786,3 +786,165 @@ fn main() {}
     }
     trybuild::TestCases::new().compile_fail(path);
 }
+
+/// `services.scmi = { core = "proc1" }`: the generated resources start proc1's server before its
+/// `main`, and proc0's `start` takes the proof that proc1 was launched. The refusals that the
+/// compiler makes, one case each: no `#[entry(proc1)]`, a `start` without a launched proc1, an
+/// application handler on proc1's server line, the server handle on a core that does not serve.
+#[test]
+fn scmi_serving_core_is_wired_by_the_generated_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let declare = |body: &str| {
+        let d: Declaration = toml::from_str(body).unwrap();
+        d.validate().unwrap();
+        resources(&d, &[], &d.shm_layout().unwrap())
+            .unwrap()
+            .replace(
+                r#"include_bytes!(concat!(env!("OUT_DIR"),"/rp1-app.dtbo"))"#,
+                r#"b"""#,
+            )
+    };
+    let proc1 = declare(
+        "[services]\nscmi = { core = 'proc1', priority = 7 }\n[proc0]\nwait_timer = 'ALARM1'",
+    );
+    for text in [
+        "pub platform: ::rp1_hal::platform::Token<::rp1_rt::Proc1>,",
+        "Scmi::<::rp1_rt::Proc1>::__start(::rp1_hal::scmi::Priority::Seven)",
+        "__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8)",
+        "InitError<::rp1_hal::platform::ScmiNotReady>",
+        r#"export_name = "__rp1_scmi_relay")]
+#[::rp1_rt::resident(isram)]"#,
+        "::rp1_hal::scmi::__vector::proc0_relay()",
+        r#"export_name = "__rp1_scmi_proc1_server")]
+#[::rp1_rt::resident]
+#[inline(never)]"#,
+        "::rp1_hal::scmi::__vector::proc1_server()",
+    ] {
+        assert!(proc1.contains(text), "{text}");
+    }
+    let proc0 = declare("[proc0]\nwait_timer = 'ALARM1'");
+    for text in [
+        "pub platform: ::rp1_hal::platform::Token<::rp1_rt::Proc0>,",
+        "::rp1_hal::scmi::Priority::Six) }",
+    ] {
+        assert!(proc0.contains(text), "{text}");
+    }
+    assert!(proc0.contains("fn __rp1_scmi_park() {}"));
+    for absent in [
+        "pub scmi:",
+        "__vector",
+        "__rp1_scmi_relay",
+        "__keep_scmi_on_park",
+    ] {
+        assert!(!proc0.contains(absent), "{absent}");
+    }
+    assert_eq!(
+        proc0,
+        declare(
+            "[services]\nscmi = { core = 'proc0', priority = 6 }\n[proc0]\nwait_timer = 'ALARM1'"
+        ),
+        "naming the default generates the same code"
+    );
+    // The vectors: rp1-hal's IRQ57 server stays bound unless proc1 serves; then the layout binds
+    // IRQ57 to the relay and proc1's IO_BANK1 to proc1's server.
+    let layout = |body: &str| {
+        let d: Declaration = toml::from_str(body).unwrap();
+        crate::custom_irq_assertions(&d).unwrap()
+    };
+    let bound = layout("[services]\nscmi = { core = 'proc1' }\n[proc0]\nwait_timer = 'ALARM1'");
+    assert!(bound.starts_with(
+        "/* services.scmi core = \"proc1\": proc0's IRQ57 relays, proc1's IO_BANK1 serves. */\n\
+         __rp1_p0_PROC_MISC = __rp1_scmi_relay;\n\
+         __rp1_p1_IO_BANK1 = __rp1_scmi_proc1_server;\n"
+    ));
+    for default in ["", "[services]\nscmi = { core = 'proc0', priority = 7 }"] {
+        let text = layout(default);
+        assert!(
+            !text.contains("PROC_MISC") && !text.contains("IO_BANK1"),
+            "{text}"
+        );
+    }
+
+    let t = trybuild::TestCases::new();
+    let case = |name: &str, generated: &str, body: &str, pass: bool| {
+        let resources = dir.path().join(format!("{name}.inc"));
+        fs::write(&resources, generated).unwrap();
+        let path = dir.path().join(format!("{name}.rs"));
+        fs::write(&path, format!("include!(\"{name}.inc\");\n{body}")).unwrap();
+        if pass {
+            t.pass(&path);
+            return;
+        }
+        if let Ok(expected) = fs::read_to_string(format!("tests/ui-link/{name}.stderr")) {
+            fs::write(
+                path.with_extension("stderr"),
+                expected
+                    .replace("$CASE", path.to_str().unwrap())
+                    .replace("$GENERATED", resources.to_str().unwrap()),
+            )
+            .unwrap();
+        }
+        t.compile_fail(&path);
+    };
+    let main0 = "#[rp1_rt::entry(proc0)]
+fn main0(mut core: rp1_rt::Proc0, mut p: rp1::Proc0Resources) -> ! {
+    let prepared = rp1::platform::prepare(&mut core, p.platform).unwrap();
+    let launched = p.proc1.launch(&mut core).unwrap();
+    let sys: rp1_hal::platform::System<rp1_rt::Proc1> =
+        prepared.start(launched, &mut p.wait_timer).unwrap();
+    let _: &rp1_hal::scmi::ScmiRelay = &sys.scmi;
+    loop {}
+}
+";
+    let main1 = "#[rp1_rt::entry(proc1)]
+fn main1(_core: rp1_rt::Proc1, p: rp1::Proc1Resources) -> ! {
+    let _: Result<rp1_hal::scmi::Scmi<rp1_rt::Proc1>, rp1_hal::platform::ScmiNotReady> = p.scmi;
+    loop {}
+}
+";
+    case(
+        "scmi_proc1_pass",
+        &proc1,
+        &format!("{main0}{main1}fn main() {{}}"),
+        true,
+    );
+    case(
+        "scmi_proc1_without_entry",
+        &proc1,
+        &format!("{main0}fn main() {{}}"),
+        false,
+    );
+    case(
+        "scmi_proc1_start_without_launch",
+        &proc1,
+        &format!(
+            "{main1}fn start(mut core: rp1_rt::Proc0, p: rp1::Proc0Resources) {{
+    let _ = rp1::platform::prepare(&mut core, p.platform).unwrap().start();
+}}
+fn main() {{}}
+"
+        ),
+        false,
+    );
+    case(
+        "scmi_proc1_line_handler",
+        &proc1,
+        &format!(
+            "{main1}#[rp1_rt::interrupt(proc1)]\nfn IO_BANK1() {{}}\n#[rp1_rt::interrupt(proc0)]\nfn PROC_MISC() {{}}\nfn main() {{}}"
+        ),
+        false,
+    );
+    case(
+        "scmi_proc0_no_proc1_server",
+        &proc0,
+        "fn handle(p: rp1::Proc1Resources) {
+    let _ = p.scmi;
+}
+fn relay(sys: rp1_hal::platform::System) {
+    let _ = sys.scmi.relays();
+}
+fn main() {}
+",
+        false,
+    );
+}

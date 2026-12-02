@@ -56,10 +56,8 @@ jobs:
       # crates such as irq-proof use thumbv7m inline assembly and are left out.
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked -p rp1-hal --all-targets --features eh-nb -- -D warnings
-      # The serving-core switch of the SCMI relay, for its lab image until the declaration exists.
-      - run: cargo clippy --locked -p rp1-hal --all-targets --features unstable-scmi-proc1 -- -D warnings
-      # With the lab entry that starts proc1's server, as lab/scmi-relay builds it.
-      - run: cargo clippy --locked -p rp1-hal --all-targets --features unstable-scmi-proc1,test-hooks -- -D warnings
+      # The lab entry points.
+      - run: cargo clippy --locked -p rp1-hal --all-targets --features test-hooks -- -D warnings
       # The dead-man SM is public only for its lab probe.
       - run: cargo clippy --locked -p rp1-hal --all-targets --features unstable-deadman -- -D warnings
       # The unstable latest-value region; its tests run without the feature.
@@ -148,7 +146,7 @@ jobs:
           - { package: scmi-latency }
           - { package: scmi-latency, name: boot-sram, features: --features boot-sram }
           - { package: scmi-relay-probe }
-          - { package: scmi-relay, features: --features proc1-serves }
+          - { package: scmi-relay }
           - { package: irq-priority }
           - { package: s1a-premises }
           - { package: pm-instrument }

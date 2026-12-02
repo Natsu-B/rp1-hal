@@ -633,37 +633,37 @@ fn in_tree_declarations_have_stable_notes() {
         (
             "examples/dual-core/Cargo.toml",
             &[][..],
-            "a64e92022c64197f8e953dbc4af3eec9616db106857aa65a77848d9bbbf562b7",
+            "b28a8ef7e4a771c2132b618f94b7d76fc58ababf38197385827b01b87246e05f",
         ),
         (
             "lab/ping-firmware/profiles/default.toml",
             &[][..],
-            "d797ed89f644ec7b54f894d0102d4518408938325e9bb75c9ccbd45d2a96a644",
+            "281b534098fdbd8c997fa60bedf99a558614b63e9e9f622dc002a73e8e5f21be",
         ),
         (
             "lab/ping-firmware/profiles/legacy.toml",
             &[],
-            "b1a10b4478d419c795c23c55d3a01d3fdb9e6a348640e915ba3a1e033762f28e",
+            "6054be66d31834f9967c8790d78ff8764f3dc341c7f7a91fa30d14aff9236960",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &[],
-            "644f8a44d59164e979956f0001e07e529c0bbfa1832120307c22d8885e8c07f0",
+            "013c7c1b2b368a1d9373a1eea67cc541d4d3bb2f6b20b7c3729f051c0b08e953",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &["i2c"],
-            "dff835d41a351bf0e67879c182c2a0108198f5b748d3ccfce60b9170dec7f248",
+            "ac5f33336b47c29cb8160c59376afa369717d2f3b87c2ec704221e70bfaf3873",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &["spi", "proc1-wait"],
-            "558072bd85101ef4b47cf9e3564bf734dc9053f05ecf286edd20c97cd4dfa4a6",
+            "e6873670e1ba80c09c2510f8c04df664264c3783b2b64ff4d41a85a7f747ed55",
         ),
         (
             "lab/spi-parity/Cargo.toml",
             &[],
-            "1a9c899733deba1583f9a160ff115f94b39ce091238f2b50f73963b8c18fd818",
+            "a9f162bf5beb693ddb5cd36c86621792906a713fd15ffece91aa173216f2800b",
         ),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))

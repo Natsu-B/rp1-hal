@@ -582,9 +582,11 @@ fn heartbeat_period() {
 #[test]
 fn proc0_stack_always_holds_the_platform_margin() {
     use rp1_build::metadata::{DEFAULT_STACK, PLATFORM_STACK_MARGIN};
-    let margin = rp1_build::metadata::Declaration::stack_margin;
-    assert_eq!((margin(0), margin(1)), (PLATFORM_STACK_MARGIN, 0));
     let d = parse("");
+    assert_eq!(
+        (d.stack_margin(0), d.stack_margin(1)),
+        (PLATFORM_STACK_MARGIN, 0)
+    );
     assert_eq!(
         d.stack_size(0).unwrap(),
         DEFAULT_STACK + PLATFORM_STACK_MARGIN
@@ -651,5 +653,96 @@ fn pio_ownership_rejections() {
         ("[proc1]\npio={sms=[0],dma=true}", "unknown field"),
     ] {
         error(body, &[expected]);
+    }
+}
+
+/// `services.scmi`: the serving core and its priority, and the refusals of
+/// docs/declaration-and-note.md §1.3.3, one case each.
+#[test]
+fn scmi_serving_core_and_its_refusals() {
+    use rp1_build::metadata::{DEFAULT_STACK, PLATFORM_STACK_MARGIN};
+    let d = parse("");
+    assert_eq!((d.scmi_core(), d.scmi_priority()), (0, 6));
+    let proc1 = "[services]\nscmi={core='proc1',priority=7}\n[proc0]\nwait_timer='ALARM1'";
+    let d = parse(proc1);
+    d.validate().unwrap();
+    assert_eq!((d.scmi_core(), d.scmi_priority()), (1, 7));
+    // The serving core gets the platform margin as proc0 always does.
+    assert_eq!(
+        (d.stack_size(0).unwrap(), d.stack_size(1).unwrap()),
+        (
+            DEFAULT_STACK + PLATFORM_STACK_MARGIN,
+            DEFAULT_STACK + PLATFORM_STACK_MARGIN
+        )
+    );
+    // Naming the default changes nothing but the declaration hash.
+    let d = parse("[services]\nscmi={core='proc0',priority=6}");
+    d.validate().unwrap();
+    assert_eq!((d.scmi_core(), d.scmi_priority()), (0, 6));
+    assert_eq!(d.stack_margin(1), 0);
+    parse("[services]\nplatform='proc0'").validate().unwrap();
+    for (body, expected) in [
+        (
+            "clock={authority='linux'}\n[services]\nscmi={core='proc0'}",
+            &["E5", "services.scmi needs clock.authority = \"rp1\""][..],
+        ),
+        (
+            "[services]\nscmi={priority=5}",
+            &[
+                "E0",
+                "services.scmi.priority must be 6 (the default) or 7, not 5",
+            ],
+        ),
+        (
+            "[services]\nscmi={priority=8}",
+            &[
+                "E0",
+                "services.scmi.priority must be 6 (the default) or 7, not 8",
+            ],
+        ),
+        (
+            "[services]\nscmi={core='proc2'}",
+            &["E0", "services.scmi.core must be \"proc0\" or \"proc1\""],
+        ),
+        (
+            "[services]\nscmi={core='proc1'}",
+            &["E5", "core = \"proc1\" needs proc0.wait_timer"],
+        ),
+        (
+            "[services]\nscmi={core='proc1'}\n[proc1]\nwait_timer='ALARM1'",
+            &["E5", "core = \"proc1\" needs proc0.wait_timer"],
+        ),
+        (
+            "[services]\nplatform='proc1'",
+            &["E4", "services.platform = \"proc1\" is not supported yet"],
+        ),
+        (
+            "[services]\nplatform='linux'",
+            &["E0", "services.platform must be \"proc0\""],
+        ),
+        (
+            "[services]\nscmi={core='proc1',line='io_bank0'}\n[proc0]\nwait_timer='ALARM1'",
+            &["unknown field `line`"],
+        ),
+        ("[services]\ndma='proc1'", &["unknown field `dma`"]),
+        // The relay line is IO_BANK1 PROC1_INTF bit 0, GPIO28's: a board line of Linux, which a
+        // declaration cannot take, and bank 1 has no gpio_irq.
+        (
+            "[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'\n[proc1]\ngpio=[28]",
+            &["E4", "GPIO 28"],
+        ),
+        (
+            "[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'\n[proc1]\ngpio=[28]\ngpio_irq=[28]",
+            &["GPIO 28"],
+        ),
+        // The serving core's stack holds the platform margin within 8 KiB.
+        (
+            "stack={proc1='8KiB'}\n[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'",
+            &[
+                "stack.proc1 must be 8-byte aligned and, with the 768 B platform margin, within 8 KiB",
+            ],
+        ),
+    ] {
+        error(body, expected);
     }
 }

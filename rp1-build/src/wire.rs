@@ -133,6 +133,20 @@ pub(crate) fn descriptor_with_layout(
         cores: [core(&d.proc0), core(&d.proc1)],
     };
     tlv(&mut out, LINK, false, &link.encode());
+    if d.clock.authority == "rp1" {
+        let scmi_core = d.scmi_core() as u8;
+        let services = rp1_proto::note::Services {
+            scmi_core,
+            scmi_priority: d.scmi_priority(),
+            relay: (scmi_core == 1).then_some((rp1_proto::note::RelayLine::IoBank1, 0)),
+        };
+        tlv(
+            &mut out,
+            rp1_proto::note::SERVICES,
+            false,
+            &services.encode(),
+        );
+    }
     if let Some(wake) = d.wake_config(shm) {
         tlv(&mut out, LINK_WAKE, true, &wake.encode());
     }

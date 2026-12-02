@@ -25,6 +25,7 @@ struct InputDeclaration {
     proc1: BTreeMap<String, toml::Value>,
     shm: Vec<Shm>,
     linux: Linux,
+    services: Services,
 }
 impl Default for InputDeclaration {
     fn default() -> Self {
@@ -41,6 +42,7 @@ impl Default for InputDeclaration {
             proc1: BTreeMap::new(),
             shm: Vec::new(),
             linux: Linux::default(),
+            services: Services::default(),
         }
     }
 }
@@ -71,6 +73,10 @@ pub struct Declaration {
     pub proc1: Core,
     pub shm: Vec<Shm>,
     pub linux: Linux,
+    /// Omitted from the declaration hash when it is the default, so images that do not declare
+    /// services keep their hash.
+    #[serde(skip_serializing_if = "Services::is_default")]
+    pub services: Services,
     #[serde(skip)]
     pub types: BTreeMap<String, TypeInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,6 +97,7 @@ impl Default for Declaration {
             proc1: Core::default(),
             shm: Vec::new(),
             linux: Linux::default(),
+            services: Services::default(),
             types: BTreeMap::new(),
             dma_irq_fixture: None,
         }
@@ -142,6 +149,7 @@ impl Declaration {
             proc1: Core::parse(input.proc1, "proc1")?,
             shm: input.shm,
             linux: input.linux,
+            services: input.services,
             types: BTreeMap::new(),
             dma_irq_fixture: None,
         })
@@ -195,6 +203,33 @@ impl Declaration {
         Ok(Sha256::digest(toml::to_string(self)?.as_bytes()).into())
     }
 }
+/// `[package.metadata.rp1.services]`: which core runs each platform service.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Services {
+    /// The platform (clocks, PCIe endpoint). Only `"proc0"` today.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scmi: Option<Scmi>,
+}
+impl Services {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+/// `services.scmi = { core = "proc0" | "proc1", priority = 6 | 7 }`: the core that serves Linux's
+/// SCMI clock requests and the priority of its line (and of proc0's relay when proc1 serves).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Scmi {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
+}
+/// The SCMI priority when the declaration does not name one.
+pub const DEFAULT_SCMI_PRIORITY: u8 = 6;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Clock {
@@ -519,22 +554,90 @@ impl Declaration {
         } else {
             s.parse()?
         };
-        let n = user
-            .checked_add(Self::stack_margin(core))
-            .ok_or("stack overflow")?;
+        let margin = self.stack_margin(core);
+        let n = user.checked_add(margin).ok_or("stack overflow")?;
         if user == 0 || n > 8192 || user % 8 != 0 {
-            return Err(if core == 0 {
-                "stack.proc0 must be 8-byte aligned and, with the 768 B platform margin, within 8 KiB"
+            return Err(if margin != 0 {
+                format!(
+                    "stack.proc{core} must be 8-byte aligned and, with the 768 B platform margin, within 8 KiB"
+                )
             } else {
-                "stack must be 8-byte aligned and within 8 KiB"
+                "stack must be 8-byte aligned and within 8 KiB".to_string()
             }
             .into());
         }
         Ok(n)
     }
-    /// The platform's part of `core`'s stack: [`PLATFORM_STACK_MARGIN`] on proc0, 0 on proc1.
-    pub fn stack_margin(core: usize) -> usize {
-        if core == 0 { PLATFORM_STACK_MARGIN } else { 0 }
+    /// The platform's part of `core`'s stack, [`PLATFORM_STACK_MARGIN`] or 0: always on proc0
+    /// (platform handlers, and IRQ57 as the server or the relay), and on proc1 when it serves
+    /// SCMI (its server line nests under the user's code as IRQ57 does on proc0).
+    pub fn stack_margin(&self, core: usize) -> usize {
+        if core == 0 || self.scmi_core() == 1 {
+            PLATFORM_STACK_MARGIN
+        } else {
+            0
+        }
+    }
+    /// The core that serves SCMI: 0 (the default) or 1.
+    pub fn scmi_core(&self) -> usize {
+        match self.services.scmi.as_ref().and_then(|s| s.core.as_deref()) {
+            Some("proc1") => 1,
+            _ => 0,
+        }
+    }
+    /// The priority of the SCMI line: 6 (the default) or 7.
+    pub fn scmi_priority(&self) -> u8 {
+        self.services
+            .scmi
+            .as_ref()
+            .and_then(|s| s.priority)
+            .unwrap_or(DEFAULT_SCMI_PRIORITY)
+    }
+    /// The refusals of `services` (docs/declaration-and-note.md §1.3.3).
+    fn validate_services(&self) -> Result<()> {
+        if let Some(platform) = self.services.platform.as_deref()
+            && platform != "proc0"
+        {
+            return Err(if platform == "proc1" {
+                "E4: services.platform = \"proc1\" is not supported yet: the platform runs on proc0"
+                    .to_string()
+            } else {
+                format!("E0: services.platform must be \"proc0\", not {platform:?}")
+            }
+            .into());
+        }
+        let Some(scmi) = &self.services.scmi else {
+            return Ok(());
+        };
+        if let Some(core) = scmi.core.as_deref()
+            && !matches!(core, "proc0" | "proc1")
+        {
+            return Err(format!(
+                "E0: services.scmi.core must be \"proc0\" or \"proc1\", not {core:?}"
+            )
+            .into());
+        }
+        if let Some(priority) = scmi.priority
+            && !matches!(priority, 6 | 7)
+        {
+            return Err(format!(
+                "E0: services.scmi.priority must be 6 (the default) or 7, not {priority}: 2-5 are the control, device and doorbell priorities that preempt SCMI"
+            )
+            .into());
+        }
+        if self.clock.authority != "rp1" {
+            return Err(
+                "E5: services.scmi needs clock.authority = \"rp1\": the SCMI server answers for the clocks RP1 holds"
+                    .into(),
+            );
+        }
+        if self.scmi_core() == 1 && self.proc0.wait_timer.is_none() {
+            return Err(
+                "E5: services.scmi core = \"proc1\" needs proc0.wait_timer: proc0's start waits for proc1's server with it"
+                    .into(),
+            );
+        }
+        Ok(())
     }
     pub fn validate(&self) -> Result<()> {
         if self.board != "rpi-cm5" || self.schema != 3 {
@@ -546,6 +649,7 @@ impl Declaration {
         if !matches!(self.clock.authority.as_str(), "rp1" | "linux") {
             return Err("invalid clock authority".into());
         }
+        self.validate_services()?;
         if self.owned_instances().any(|i| i.kind == Kind::Pio) {
             if self.clock.authority != "rp1" {
                 return Err("E4: PIO requires clock.authority = rp1".into());

@@ -18,15 +18,17 @@
 //!    the link to write the channel, and the link cannot come up while LTSSM enable is 0 (DesignWare
 //!    `app_ltssm_enable`, HYP on RP1), so nothing writes the channel while it is cleared.
 //!    Requests that arrive before IRQ57 is enabled wait in the mailbox.
-//!    With the lab feature `unstable-scmi-proc1`, proc1 serves: `prepare` ends by publishing
-//!    that the endpoint is quiesced, proc1 clears the channel and installs the server, and this
-//!    step waits (with proc0's wait timer, 10 ms from the entry into `start`) until proc1
-//!    reports it serving. A refusal or no report fails `start` with
+//!    When the declaration names proc1 as the SCMI serving core (`services.scmi.core =
+//!    "proc1"`, type parameter [`ServingCore`] = [`rp1_rt::Proc1`]), `prepare` ends by
+//!    publishing that the endpoint is quiesced, proc1's generated start clears the channel and
+//!    installs the server, and this step waits (with proc0's wait timer, 10 ms from the entry
+//!    into `start`) until proc1 reports it serving. A refusal or no report fails `start` with
 //!    [`InitError::ScmiNotReady`] and LTSSM enable stays 0.
 //! 7. Endpoint bring-up: PERSTn wait (up to 20 s), core alive, DBI, LTSSM enable, link.
 //! 8. SYSCFG reset released.
-//! 9. Publish SCMI Serving with zero requests, then enable proc0 IRQ57. When proc1 serves,
-//!    IRQ57 opens as the relay and nothing is published (proc1 publishes).
+//! 9. Publish SCMI Serving with zero requests, then enable proc0 IRQ57 at the declared SCMI
+//!    priority. When proc1 serves, IRQ57 opens as the relay and nothing is published (proc1
+//!    publishes).
 //! 10. Arm the PERSTn detector on proc0 IRQ53 (`perstn`). A forced PCIe interrupt source
 //!     leaves it off (`DetectorOff`), and start still succeeds.
 //! 11. Return. Start writes no handler state and no status word after the ISER of its line:
@@ -37,8 +39,7 @@
 //! ended after 3.06 s each time).
 use crate::{Error, clocks::Clocks, cold, linux_blocks, scmi};
 use core::{fmt, marker::PhantomData};
-#[cfg(not(feature = "unstable-scmi-proc1"))]
-use scmi::{Scmi, irq};
+use scmi::{Scmi, ScmiRelay, irq};
 
 pub(crate) mod perstn;
 
@@ -48,12 +49,50 @@ pub use pcie::{__startup_window_live, EnableError, StartupEnableError};
 
 pub use perstn::{DetectorReport, LostDetail, PcieState, pcie_state};
 
+/// The core that serves SCMI, as the declaration names it (`services.scmi.core`):
+/// [`rp1_rt::Proc0`] (the default) or [`rp1_rt::Proc1`]. The generated resources carry it in
+/// the [`Token`]'s type, so [`Prepared::start`] has the signature that core needs. Sealed.
+pub trait ServingCore: sealed::Sealed {
+    /// proc0's SCMI handle in [`System::scmi`]: the server ([`Scmi<Proc0>`]) when proc0 serves,
+    /// the relay ([`ScmiRelay`]) when proc1 serves.
+    ///
+    /// [`Scmi<Proc0>`]: Scmi
+    type Proc0Handle;
+    /// Why [`InitError::ScmiNotReady`] can be returned: [`ScmiNotReady`] when proc1 serves;
+    /// [`Infallible`](core::convert::Infallible) when proc0 serves, which cannot fail that way.
+    type NotReady;
+    #[doc(hidden)]
+    const PROC1: bool;
+}
+
+impl ServingCore for rp1_rt::Proc0 {
+    type Proc0Handle = Scmi<rp1_rt::Proc0>;
+    type NotReady = core::convert::Infallible;
+    const PROC1: bool = false;
+}
+
+impl ServingCore for rp1_rt::Proc1 {
+    type Proc0Handle = ScmiRelay;
+    type NotReady = ScmiNotReady;
+    const PROC1: bool = true;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for rp1_rt::Proc0 {}
+    impl Sealed for rp1_rt::Proc1 {}
+}
+
+/// `Send`, not `Sync`, whatever `C` is: the token moves to proc0 once.
+type Proc0Only<C> = PhantomData<(core::cell::Cell<()>, fn() -> C)>;
+
 /// The platform resource: one per image, issued to proc0 only. [`Token::prepare`] consumes it,
-/// so the bring-up runs once.
-pub struct Token {
-    _proc0: PhantomData<core::cell::Cell<()>>,
+/// so the bring-up runs once. `C` is the declared SCMI serving core.
+pub struct Token<C: ServingCore = rp1_rt::Proc0> {
+    _proc0: Proc0Only<C>,
     linux: linux_blocks::LinuxBlocks,
     sys_hz: u32,
+    scmi_priority: scmi::Priority,
 }
 
 /// Steps 0–5 done: the clocks run, the log is up and the endpoint is quiesced, so Linux cannot
@@ -62,27 +101,24 @@ pub struct Token {
 /// Call [`Prepared::start`] without delay: until it brings the link up, Linux's PCIe probe finds
 /// no RP1, and how long the probe waits is not measured. The token is spent, so a `Prepared`
 /// that is dropped cannot be made again before the next image load. When proc1 serves SCMI
-/// (lab feature `unstable-scmi-proc1`), launching proc1 is the one thing that belongs between
-/// `prepare` and `start` (it may also come before `prepare`: proc1 waits until the endpoint is
-/// quiesced).
+/// (`Prepared<Proc1>`), `start` takes the [`rp1_rt::Launched`] proof, so proc1 is launched
+/// before it: between `prepare` and `start`, or before `prepare` (proc1 waits until the
+/// endpoint is quiesced).
 #[must_use = "the link and the SCMI server come up only in `start`"]
-pub struct Prepared {
+pub struct Prepared<C: ServingCore = rp1_rt::Proc0> {
     _proc0: PhantomData<*mut ()>,
-    steps: Rp1,
+    steps: Rp1<C>,
     clocks: Clocks,
     quiesced: Quiesced,
 }
 
 /// What [`Prepared::start`] brought up.
-pub struct System {
+pub struct System<C: ServingCore = rp1_rt::Proc0> {
     pub clocks: Clocks,
     pub pcie: Pcie,
-    /// The SCMI server on proc0's IRQ57.
-    #[cfg(not(feature = "unstable-scmi-proc1"))]
-    pub scmi: Scmi<rp1_rt::Proc0>,
-    /// proc0's relay to the SCMI server on proc1.
-    #[cfg(feature = "unstable-scmi-proc1")]
-    pub scmi: scmi::ScmiRelay,
+    /// proc0's part in SCMI: the server on IRQ57 ([`Scmi<Proc0>`](Scmi)) when proc0 serves, the
+    /// relay to proc1's server ([`ScmiRelay`]) when proc1 serves.
+    pub scmi: C::Proc0Handle,
     pub report: InitReport,
 }
 
@@ -126,9 +162,10 @@ pub struct InitReport {
     pub detector: DetectorReport,
 }
 
-/// The step that failed. Steps after it did not run.
+/// The step that failed. Steps after it did not run. `N` is the serving core's
+/// [`ServingCore::NotReady`]: the default, `Infallible`, is that of proc0 serving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InitError {
+pub enum InitError<N = core::convert::Infallible> {
     Clocks(ColdError),
     Authority(Error),
     Log(Error),
@@ -137,16 +174,15 @@ pub enum InitError {
         monitor2: u32,
     },
     Quiesce(ColdError),
-    /// proc1 did not report its SCMI server serving (lab feature `unstable-scmi-proc1`).
-    #[cfg(any(test, feature = "unstable-scmi-proc1"))]
-    ScmiNotReady(ScmiNotReady),
+    /// proc1, the declared SCMI serving core, did not report its server serving.
+    ScmiNotReady(N),
     Endpoint(ColdError),
     Syscfg(ColdError),
 }
 
-/// Why proc1's SCMI server is not serving at step 6 (lab feature `unstable-scmi-proc1`). The
-/// link stays down: LTSSM enable is 0.
-#[cfg(any(test, feature = "unstable-scmi-proc1"))]
+/// Why proc1's SCMI server is not serving, when the declaration names proc1 as the serving core:
+/// on proc0 at step 6 of `start` (the link stays down: LTSSM enable is 0), on proc1 in
+/// `Proc1Resources::scmi`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScmiNotReady {
     /// proc1 reported neither serving nor a refusal within [`SCMI_READY_US`] of the entry into
@@ -162,18 +198,24 @@ pub enum ScmiNotReady {
 /// The wait for proc1's SCMI server, in µs from the entry into `start`: the R2-0 probe measured
 /// 59 µs from proc1's release to its `main` (2 of 2 cold boots), under the 1 ms for which the
 /// design keeps 10 ms.
-#[cfg(any(test, feature = "unstable-scmi-proc1"))]
 pub const SCMI_READY_US: u32 = 10_000;
 
-impl Token {
+impl<C: ServingCore> Token<C> {
     /// # Safety
-    /// Issued once to proc0 by the generated resources. `linux` is the set of blocks the
-    /// declaration leaves to Linux, `sys_hz` the declared clk_sys rate.
-    pub const unsafe fn new(linux: linux_blocks::LinuxBlocks, sys_hz: u32) -> Self {
+    /// Issued once to proc0 by the generated resources, with `C` the serving core the
+    /// declaration names and the image's vectors bound for it. `linux` is the set of blocks the
+    /// declaration leaves to Linux, `sys_hz` the declared clk_sys rate, `scmi_priority` the
+    /// declared SCMI priority.
+    pub const unsafe fn new(
+        linux: linux_blocks::LinuxBlocks,
+        sys_hz: u32,
+        scmi_priority: scmi::Priority,
+    ) -> Self {
         Self {
             _proc0: PhantomData,
             linux,
             sys_hz,
+            scmi_priority,
         }
     }
 
@@ -188,10 +230,12 @@ impl Token {
         core: &mut rp1_rt::Proc0,
         log: impl FnOnce(&mut rp1_rt::Proc0) -> Result<(), Error>,
         before_link: impl FnOnce(&Clocks),
-    ) -> Result<Prepared, InitError> {
+    ) -> Result<Prepared<C>, InitError<C::NotReady>> {
         let mut steps = Rp1 {
             linux: self.linux,
             sys_hz: self.sys_hz,
+            scmi_priority: self.scmi_priority,
+            _serving: PhantomData,
         };
         let (clocks, quiesced) = prepare(&mut steps, |_| log(core), |_, c| before_link(c))?;
         Ok(Prepared {
@@ -203,10 +247,9 @@ impl Token {
     }
 }
 
-impl Prepared {
+impl Prepared<rp1_rt::Proc0> {
     /// Runs steps 6–11 of this module: the SCMI server on IRQ57, the PCIe endpoint and the
     /// PERSTn detector. Returns once the link is up.
-    #[cfg(not(feature = "unstable-scmi-proc1"))]
     pub fn start(self) -> Result<System, InitError> {
         let Self {
             mut steps,
@@ -225,17 +268,18 @@ impl Prepared {
             report,
         })
     }
+}
 
+impl Prepared<rp1_rt::Proc1> {
     /// Runs steps 6–11 of this module with proc1 serving SCMI: waits until proc1's server
     /// reports serving (with `wait`, at most [`SCMI_READY_US`] from here), brings up the PCIe
     /// endpoint, opens IRQ57 as the relay and arms the PERSTn detector. Returns once the link
     /// is up. `launched` shows that proc1 runs; the wait counts from this call, not from it.
-    #[cfg(feature = "unstable-scmi-proc1")]
     pub fn start(
         self,
         launched: rp1_rt::Launched,
         wait: &mut crate::timer::WaitTimer,
-    ) -> Result<System, InitError> {
+    ) -> Result<System<rp1_rt::Proc1>, InitError<ScmiNotReady>> {
         let _ = launched;
         let Self {
             mut steps,
@@ -256,7 +300,7 @@ impl Prepared {
                 _proc0: PhantomData,
                 shm_pinned: false,
             },
-            scmi: scmi::ScmiRelay::relaying(),
+            scmi: ScmiRelay::relaying(),
             report,
         })
     }
@@ -299,9 +343,9 @@ impl fmt::Display for InitReport {
     }
 }
 
-/// The steps of prepare and start, apart from their order ([`prepare`], [`start`]), so the host
-/// tests can check the order.
-trait Steps {
+/// The steps of prepare, apart from their order ([`prepare`]), so the host tests can check the
+/// order.
+trait PrepareSteps {
     /// Sets the PERSTn detector and its `PLAT_PCIE` word to `Initializing`.
     fn pcie_initializing(&mut self);
     fn clocks(&mut self) -> Result<bool, ColdError>;
@@ -312,9 +356,16 @@ trait Steps {
     fn quiesce(&mut self) -> Result<u32, ColdError>;
     /// The end of `prepare`: when proc1 serves, publishes that the endpoint is quiesced.
     fn quiesced(&mut self);
+}
+
+/// The steps of start, apart from their order ([`start`]): one implementation for each serving
+/// core.
+trait StartSteps {
+    /// Why the server may not be ready at step 6.
+    type NotReady;
     /// Clears the SCMI channel (the first write to it) and sets up the server; when proc1
     /// serves, waits until proc1 did both.
-    fn install_scmi(&mut self) -> Result<(), InitError>;
+    fn install_scmi(&mut self) -> Result<(), Self::NotReady>;
     /// Returns (perstn_wait_us, link_wait_us, monitor2).
     fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError>;
     fn release_syscfg(&mut self) -> Result<(), ColdError>;
@@ -334,11 +385,11 @@ struct Quiesced {
 }
 
 /// Steps 0..5 of the module documentation.
-fn prepare<S: Steps>(
+fn prepare<S: PrepareSteps, N>(
     s: &mut S,
     log: impl FnOnce(&mut S) -> Result<(), Error>,
     before_link: impl FnOnce(&mut S, &Clocks),
-) -> Result<(Clocks, Quiesced), InitError> {
+) -> Result<(Clocks, Quiesced), InitError<N>> {
     s.pcie_initializing();
     let clocks_programmed = s.clocks().map_err(InitError::Clocks)?;
     let (clocks, linux_blocks) = s.authority().map_err(InitError::Authority)?;
@@ -373,8 +424,8 @@ fn prepare<S: Steps>(
 }
 
 /// Steps 6..11 of the module documentation.
-fn start<S: Steps>(s: &mut S, q: Quiesced) -> Result<InitReport, InitError> {
-    s.install_scmi()?;
+fn start<S: StartSteps>(s: &mut S, q: Quiesced) -> Result<InitReport, InitError<S::NotReady>> {
+    s.install_scmi().map_err(InitError::ScmiNotReady)?;
     let (perstn_wait_us, link_wait_us, monitor2) = s.bring_up().map_err(InitError::Endpoint)?;
     s.release_syscfg().map_err(InitError::Syscfg)?;
     s.enable_scmi();
@@ -392,13 +443,15 @@ fn start<S: Steps>(s: &mut S, q: Quiesced) -> Result<InitReport, InitError> {
     })
 }
 
-/// The steps on RP1's registers.
-struct Rp1 {
+/// The steps on RP1's registers, for serving core `C`.
+struct Rp1<C> {
     linux: linux_blocks::LinuxBlocks,
     sys_hz: u32,
+    scmi_priority: scmi::Priority,
+    _serving: PhantomData<C>,
 }
 
-impl Steps for Rp1 {
+impl<C: ServingCore> PrepareSteps for Rp1<C> {
     fn pcie_initializing(&mut self) {
         perstn::initializing(&mut perstn::Mmio)
     }
@@ -415,85 +468,73 @@ impl Steps for Rp1 {
         cold::quiesce()
     }
     fn quiesced(&mut self) {
-        #[cfg(feature = "unstable-scmi-proc1")]
-        scmi::proc1::publish_quiesced(
-            &scmi::proc1::HANDSHAKE,
-            scmi::proc1::epoch(),
-            self.linux.held_clocks(),
-        );
+        if C::PROC1 {
+            scmi::proc1::publish_quiesced(
+                &scmi::proc1::HANDSHAKE,
+                scmi::proc1::epoch(),
+                self.linux.held_clocks(),
+            );
+        }
     }
-    #[cfg(not(feature = "unstable-scmi-proc1"))]
-    fn install_scmi(&mut self) -> Result<(), InitError> {
-        // SAFETY: The proc0 token is single-use. The link is quiesced and IRQ57 is still
-        // disabled. Init has clock authority and reserves channel 0 and its shmem for SCMI.
-        unsafe { irq::install(self.linux.held_clocks()) };
-        Ok(())
-    }
-    #[cfg(feature = "unstable-scmi-proc1")]
-    fn install_scmi(&mut self) -> Result<(), InitError> {
-        unreachable!("proc1 serves: Prepared::start uses Relayed")
-    }
+}
+
+impl<C> Rp1<C> {
     fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
         cold::bring_up()
     }
     fn release_syscfg(&mut self) -> Result<(), ColdError> {
         cold::release_syscfg()
     }
-    #[cfg(not(feature = "unstable-scmi-proc1"))]
-    fn enable_scmi(&mut self) {
-        irq::enable(&mut irq::Mmio)
-    }
-    #[cfg(feature = "unstable-scmi-proc1")]
-    fn enable_scmi(&mut self) {
-        unreachable!("proc1 serves: Prepared::start uses Relayed")
-    }
     fn arm_perstn(&mut self) -> DetectorReport {
         perstn::arm(&mut perstn::Mmio, perstn::Handlers::linked())
     }
 }
 
+/// Steps 6 and 9 when proc0 serves: the server on IRQ57.
+impl StartSteps for Rp1<rp1_rt::Proc0> {
+    type NotReady = core::convert::Infallible;
+    fn install_scmi(&mut self) -> Result<(), Self::NotReady> {
+        // SAFETY: The proc0 token is single-use. The link is quiesced and IRQ57 is still
+        // disabled. Init has clock authority and reserves channel 0 and its shmem for SCMI.
+        unsafe { irq::install::<irq::Proc0Line>(self.linux.held_clocks()) };
+        Ok(())
+    }
+    fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
+        Rp1::bring_up(self)
+    }
+    fn release_syscfg(&mut self) -> Result<(), ColdError> {
+        Rp1::release_syscfg(self)
+    }
+    fn enable_scmi(&mut self) {
+        irq::enable(&mut irq::Mmio, self.scmi_priority)
+    }
+    fn arm_perstn(&mut self) -> DetectorReport {
+        Rp1::arm_perstn(self)
+    }
+}
+
 /// Steps 6 and 9 when proc1 serves: wait for proc1's server, open IRQ57 as the relay.
-#[cfg(feature = "unstable-scmi-proc1")]
 mod relayed {
     use super::*;
     use crate::timer::{Deadline, Duration, WaitTimer};
 
     pub(super) struct Relayed<'a> {
-        pub(super) steps: &'a mut Rp1,
+        pub(super) steps: &'a mut Rp1<rp1_rt::Proc1>,
         pub(super) wait: &'a mut WaitTimer,
     }
 
-    impl Steps for Relayed<'_> {
-        fn pcie_initializing(&mut self) {
-            self.steps.pcie_initializing()
-        }
-        fn clocks(&mut self) -> Result<bool, ColdError> {
-            self.steps.clocks()
-        }
-        fn authority(&mut self) -> Result<(Clocks, linux_blocks::Report), Error> {
-            self.steps.authority()
-        }
-        fn monitor2(&mut self) -> u32 {
-            self.steps.monitor2()
-        }
-        fn quiesce(&mut self) -> Result<u32, ColdError> {
-            self.steps.quiesce()
-        }
-        fn quiesced(&mut self) {
-            self.steps.quiesced()
-        }
-        fn install_scmi(&mut self) -> Result<(), InitError> {
+    impl StartSteps for Relayed<'_> {
+        type NotReady = ScmiNotReady;
+        fn install_scmi(&mut self) -> Result<(), ScmiNotReady> {
             let epoch = scmi::proc1::epoch();
             let ready = || scmi::proc1::readiness(&scmi::proc1::HANDSHAKE, epoch);
             let waited = Deadline::after(Duration::from_ticks(SCMI_READY_US))
                 .and_then(|end| self.wait.wait_until(end, ready));
             match waited {
                 Ok(Ok(())) => Ok(()),
-                Ok(Err(refused)) => Err(InitError::ScmiNotReady(refused)),
-                Err(crate::timer::Error::Timeout) => {
-                    Err(InitError::ScmiNotReady(ScmiNotReady::Timeout))
-                }
-                Err(error) => Err(InitError::ScmiNotReady(ScmiNotReady::Wait(error))),
+                Ok(Err(refused)) => Err(refused),
+                Err(crate::timer::Error::Timeout) => Err(ScmiNotReady::Timeout),
+                Err(error) => Err(ScmiNotReady::Wait(error)),
             }
         }
         fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
@@ -503,7 +544,7 @@ mod relayed {
             self.steps.release_syscfg()
         }
         fn enable_scmi(&mut self) {
-            scmi::relay::enable(&mut scmi::irq::Mmio)
+            scmi::relay::enable(&mut scmi::irq::Mmio, self.steps.scmi_priority)
         }
         fn arm_perstn(&mut self) -> DetectorReport {
             self.steps.arm_perstn()
@@ -574,7 +615,7 @@ mod tests {
         authority: Result<(), Error>,
         quiesce: Result<(), ColdError>,
         /// What step 6 returns: `Err` when proc1 serves and did not report ready.
-        scmi: Result<(), InitError>,
+        scmi: Result<(), ScmiNotReady>,
         monitor2_reads: u32,
     }
 
@@ -596,11 +637,11 @@ mod tests {
             self.h1_violated |= !self.ltssm;
             self.link = true;
         }
-        fn run(&mut self) -> Result<(Clocks, InitReport), InitError> {
+        fn run(&mut self) -> Result<(Clocks, InitReport), InitError<ScmiNotReady>> {
             let (clocks, quiesced) = self.prepare()?;
             Ok((clocks, start(self, quiesced)?))
         }
-        fn prepare(&mut self) -> Result<(Clocks, Quiesced), InitError> {
+        fn prepare(&mut self) -> Result<(Clocks, Quiesced), InitError<ScmiNotReady>> {
             prepare(
                 self,
                 |f| {
@@ -618,11 +659,33 @@ mod tests {
         }
     }
 
-    impl Steps for Fake {
+    impl StartSteps for Fake {
+        type NotReady = ScmiNotReady;
         fn arm_perstn(&mut self) -> DetectorReport {
             self.trace.push(Ev::ArmPerstn);
             ARMED
         }
+        fn install_scmi(&mut self) -> Result<(), ScmiNotReady> {
+            self.trace.push(Ev::ScmiReset);
+            self.scmi
+        }
+        fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
+            assert!(!self.ltssm, "bring-up starts with LTSSM enable off");
+            self.trace.push(Ev::BringUp);
+            self.ltssm = true;
+            self.link = true;
+            Ok((PERSTN_US, LINK_US, UP))
+        }
+        fn release_syscfg(&mut self) -> Result<(), ColdError> {
+            self.trace.push(Ev::Syscfg);
+            Ok(())
+        }
+        fn enable_scmi(&mut self) {
+            self.trace.push(Ev::EnableScmi);
+        }
+    }
+
+    impl PrepareSteps for Fake {
         fn pcie_initializing(&mut self) {
             self.trace.push(Ev::PcieInitializing);
         }
@@ -666,24 +729,6 @@ mod tests {
         }
         fn quiesced(&mut self) {
             self.trace.push(Ev::Quiesced);
-        }
-        fn install_scmi(&mut self) -> Result<(), InitError> {
-            self.trace.push(Ev::ScmiReset);
-            self.scmi
-        }
-        fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
-            assert!(!self.ltssm, "bring-up starts with LTSSM enable off");
-            self.trace.push(Ev::BringUp);
-            self.ltssm = true;
-            self.link = true;
-            Ok((PERSTN_US, LINK_US, UP))
-        }
-        fn release_syscfg(&mut self) -> Result<(), ColdError> {
-            self.trace.push(Ev::Syscfg);
-            Ok(())
-        }
-        fn enable_scmi(&mut self) {
-            self.trace.push(Ev::EnableScmi);
         }
     }
 
@@ -822,7 +867,7 @@ mod tests {
             ScmiNotReady::Wait(crate::timer::Error::Masked),
         ] {
             let mut f = Fake::cold();
-            f.scmi = Err(InitError::ScmiNotReady(reason));
+            f.scmi = Err(reason);
             assert_eq!(f.run().unwrap_err(), InitError::ScmiNotReady(reason));
             assert_eq!(f.trace.last(), Some(&Ev::ScmiReset));
             assert!(f.has(Ev::Quiesced));
@@ -972,7 +1017,7 @@ mod tests {
         }
     }
     /// The real quiesce, link read and channel reset on [`Regs`]; the other steps succeed.
-    impl Steps for Regs {
+    impl PrepareSteps for Regs {
         fn pcie_initializing(&mut self) {}
         fn clocks(&mut self) -> Result<bool, ColdError> {
             Ok(true)
@@ -993,7 +1038,11 @@ mod tests {
             cold::quiesce_with(self)
         }
         fn quiesced(&mut self) {}
-        fn install_scmi(&mut self) -> Result<(), InitError> {
+    }
+
+    impl StartSteps for Regs {
+        type NotReady = core::convert::Infallible;
+        fn install_scmi(&mut self) -> Result<(), Self::NotReady> {
             scmi::reset_channel(self);
             Ok(())
         }
@@ -1020,7 +1069,7 @@ mod tests {
     fn ltssm_read_back_guards_the_scmi_area() {
         let mut stuck = Regs::cold(cold::LTSSM_ENABLE, cold::LTSSM_ENABLE);
         assert_eq!(
-            prepare(&mut stuck, |_| Ok(()), |_, _| {}).err(),
+            prepare::<_, ScmiNotReady>(&mut stuck, |_| Ok(()), |_, _| {}).err(),
             Some(InitError::Quiesce(ColdError::PreState1(0x1fb)))
         );
         assert!(
@@ -1032,7 +1081,9 @@ mod tests {
         assert!(stuck.writes_in(SHMEM).is_empty());
 
         let mut r = Regs::cold(cold::LTSSM_ENABLE, 0);
-        let (_, quiesced) = prepare(&mut r, |_| Ok(()), |_, _| {}).ok().unwrap();
+        let (_, quiesced) = prepare::<_, ScmiNotReady>(&mut r, |_| Ok(()), |_, _| {})
+            .ok()
+            .unwrap();
         let report = start(&mut r, quiesced).unwrap();
         assert!(report.ltssm_off);
         let first = r.writes_in(SHMEM)[0];
