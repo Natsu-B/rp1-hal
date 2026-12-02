@@ -6,20 +6,22 @@
 //! and then [`Handshake::quiesced`] = the boot epoch. proc1 waits for it in WFE, bounded by its
 //! own wait timer ([`SCMI_QUIESCE_WAIT_US`]). For a cold start proc1 must observe the
 //! publication before its deadline. It then checks the line (§3.4); a busy
-//! line is refused (`refused` = epoch, with the values). Otherwise proc1 clears the channel and
-//! installs the server with its line still disabled, then reports `ready` = epoch with the
-//! shared TIMER at that point (`ready_at`).
+//! line is refused (`refused` = epoch, with the values). Otherwise proc1 reports `ready` = epoch
+//! with the shared TIMER at that point (`ready_at`).
 //!
 //! proc0 alone decides the epoch, once, in [`decide`]: with interrupts masked between its TIMER
 //! read, the store, DSB and SEV, it publishes [`Decision::Go`] when proc1 was ready by the deadline of
 //! its `start` ([`crate::platform::SCMI_READY_US`]) and the TIMER is still within
 //! [`SCMI_DECIDE_US`] of `ready_at`, and [`Decision::Abort`] otherwise; a failed `prepare` and a park
-//! before the decision publish `Abort` too. proc1 arms its line (Serving, then ISER) only on
-//! `Go`. It waits for the decision until `ready_at` + [`DECIDE_US`] + [`DECISION_SLACK_US`], by
-//! when a `Go` of proc0 is visible if there is one, and then reads the word a last time: it
-//! serves exactly when proc0's `start` lets the link up. A proc0 that stopped on a path that
-//! cannot notify (HardFault, a stack or PC fault, `status::stop`, a hang) therefore costs proc1
-//! one of its own deadlines, not an endless wait.
+//! before the decision publish `Abort` too. proc1 waits until `ready_at` + [`DECIDE_US`] +
+//! [`DECISION_SLACK_US`] and then reads the word a last time. A proc0 that stops without notifying
+//! (HardFault, a stack or PC fault, `status::stop`, a hang) leaves proc1 to its own deadline.
+//!
+//! On `Go`, proc1 clears the channel, installs the server, publishes Serving, and enables
+//! its IRQ. It reports `armed` = epoch after a DSB completes the ISER write. proc0 must
+//! observe that report before its arm deadline to attempt the link. If observation times out,
+//! LTSSM and the relay stay disabled. Go still allows proc1 to arm, with no path for Linux
+//! requests to reach the server.
 //!
 //! Premises (not proven on hardware): the shared TIMER reads the same on both cores; proc0's
 //! decision store is visible to proc1 within [`DECISION_SLACK_US`] of proc0's masked TIMER
@@ -37,7 +39,7 @@ use super::{
     relay::{FORCE_BIT, FORCE_CLR, PROC1_INTE, PROC1_INTF, PROC1_INTS, QUARANTINED, Word},
 };
 use crate::{
-    platform::{SCMI_DECIDE_US, SCMI_QUIESCE_WAIT_US, ScmiNotReady},
+    platform::{SCMI_ARM_US, SCMI_DECIDE_US, SCMI_QUIESCE_WAIT_US, ScmiNotReady},
     timer,
 };
 use core::mem::MaybeUninit;
@@ -76,10 +78,9 @@ pub(crate) struct Handshake {
     held: Word,
     /// proc0: the boot epoch once the endpoint is quiesced (end of `prepare`).
     quiesced: Word,
-    /// proc1: the shared TIMER (µs, low and high word) once its server was installed, before
-    /// `ready`.
+    /// proc1: the shared TIMER (µs, low and high word) after the line checks, before `ready`.
     ready_at: [Word; 2],
-    /// proc1: the epoch once the server is installed, its line still disabled.
+    /// proc1: the epoch once the line checks pass, with the IRQ still disabled.
     ready: Word,
     /// proc1: `PROC1_INTE`, `PROC1_INTF`, `PROC1_INTS` of a refused start, before `refused`.
     busy: [Word; 3],
@@ -87,6 +88,8 @@ pub(crate) struct Handshake {
     refused: Word,
     /// proc0: the epoch's one [`Decision`].
     decision: Word,
+    /// proc1: the epoch once the server is installed and the enable write has completed.
+    armed: Word,
 }
 
 // Words of plain loads and stores.
@@ -105,6 +108,7 @@ impl Handshake {
             busy: [Word::new(), Word::new(), Word::new()],
             refused: Word::new(),
             decision: Word::new(),
+            armed: Word::new(),
         }
     }
 
@@ -144,8 +148,8 @@ pub(crate) trait Proc1Io: Io {
     fn install(&mut self, held: u32, clear_channel: bool);
 }
 
-/// proc1's deadlines, on the shared TIMER (µs).
-pub(crate) trait Proc1Clock {
+/// Startup deadlines, on the shared TIMER (µs).
+pub(crate) trait HandshakeClock {
     fn now(&mut self) -> u64;
     /// Waits in WFE until `probe` returns `Some`, or `Ok(None)` once the TIMER reached `end`.
     fn wait_until<T>(
@@ -165,12 +169,12 @@ pub(crate) enum Start {
     Again,
 }
 
-/// proc1's start at `priority`. Returns once the server serves, with the refusal it published,
+/// proc1's start at `priority`. Returns once it reports the server armed, with the refusal it published,
 /// with [`ScmiNotReady::Platform`] once proc0 decided `Abort`, or with
 /// [`ScmiNotReady::Timeout`] when proc0 neither quiesced nor decided in time (handover M6).
 pub(crate) fn start(
     io: &mut impl Proc1Io,
-    clock: &mut impl Proc1Clock,
+    clock: &mut impl HandshakeClock,
     h: &Handshake,
     priority: Priority,
 ) -> Result<Start, ScmiNotReady> {
@@ -187,7 +191,7 @@ pub(crate) fn start(
         Some(Some(Decision::Abort)) => return Err(ScmiNotReady::Platform),
         Some(Some(Decision::Go)) => {
             io.install(h.held.load(), false);
-            irq::publish_and_arm::<Proc1Line>(io, priority);
+            arm_and_report(io, h, epoch, priority);
             return Ok(Start::Again);
         }
         // The alarm's final probe can see a publication made after expiry.
@@ -214,7 +218,6 @@ pub(crate) fn start(
         io.send_event();
         return Err(ScmiNotReady::RelayLineBusy { inte, intf, ints });
     }
-    io.install(h.held.load(), true);
     let ready_at = clock.now();
     let horizon = deadline(ready_at, SCMI_DECIDE_US + DECISION_SLACK_US as u32)?;
     h.ready_at[0].store(ready_at as u32);
@@ -233,11 +236,40 @@ pub(crate) fn start(
     };
     match decision {
         Some(Decision::Go) => {
-            irq::publish_and_arm::<Proc1Line>(io, priority);
+            io.install(h.held.load(), true);
+            arm_and_report(io, h, epoch, priority);
             Ok(Start::Cold)
         }
         Some(Decision::Abort) => Err(ScmiNotReady::Platform),
         None => Err(ScmiNotReady::Timeout),
+    }
+}
+
+fn arm_and_report(io: &mut impl Proc1Io, h: &Handshake, epoch: u32, priority: Priority) {
+    irq::publish_and_arm::<Proc1Line>(io, priority);
+    // Complete ISER before the report makes it safe for proc0 to attempt the link.
+    io.barrier();
+    h.armed.store(epoch);
+    io.send_event();
+}
+
+/// proc0 must observe the current epoch's arm report strictly before the deadline.
+/// A late report cannot reopen the link after this wait fails.
+pub(crate) fn wait_for_arm(
+    clock: &mut impl HandshakeClock,
+    h: &Handshake,
+    epoch: u32,
+    decided_at: u64,
+) -> Result<(), ScmiNotReady> {
+    let end = deadline(decided_at, SCMI_ARM_US)?;
+    let seen = clock
+        .wait_until(end, || (h.armed.load() == epoch).then_some(()))
+        .map_err(ScmiNotReady::Wait)?;
+    // The final probe can see a word that became visible at or after the deadline.
+    if seen.is_some() && clock.now() < end {
+        Ok(())
+    } else {
+        Err(ScmiNotReady::ArmTimeout)
     }
 }
 
@@ -359,8 +391,8 @@ impl Proc1Io for irq::Mmio {
     }
 }
 
-// proc1's deadlines: its declared wait timer.
-impl Proc1Clock for timer::WaitTimer {
+// Each core uses its declared wait timer.
+impl HandshakeClock for timer::WaitTimer {
     fn now(&mut self) -> u64 {
         timer::Timer::new().now().ticks()
     }

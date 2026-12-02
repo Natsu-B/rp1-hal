@@ -31,6 +31,7 @@ enum Ev {
     Write(usize, u32),
     Publish(u32),
     Priority(usize, u8),
+    Barrier,
     Event,
     Install { held: u32, clear: bool },
 }
@@ -81,6 +82,8 @@ struct World<'h> {
     verdict: Cell<Option<Result<(), ScmiNotReady>>>,
     captured: Cell<Option<u64>>,
     issued: Cell<Option<u32>>,
+    /// The arm store is pending in the observer's view until this TIMER tick.
+    arm_visibility: Cell<Option<(u64, u32)>>,
 }
 
 impl<'h> World<'h> {
@@ -94,11 +97,18 @@ impl<'h> World<'h> {
             verdict: Cell::new(None),
             captured: Cell::new(None),
             issued: Cell::new(None),
+            arm_visibility: Cell::new(None),
         }
     }
     fn step(&self) {
         self.steps.set(self.steps.get() + 1);
         let (step, now) = (self.steps.get(), self.now.get());
+        if let Some((visible_at, word)) = self.arm_visibility.get()
+            && visible_at <= now
+        {
+            self.h.armed.store(word);
+            self.arm_visibility.set(None);
+        }
         let reported = readiness(self.h, self.epoch).is_some();
         let due = |(at, act): &(At, Proc0Act)| {
             let waits = matches!(act, Proc0Act::OnReport { .. }) && !reported;
@@ -148,6 +158,7 @@ impl<'h> World<'h> {
         acts.iter()
             .filter(|(_, act)| reported || !matches!(act, Proc0Act::OnReport { .. }))
             .map(|(at, _)| at.time.max(now))
+            .chain(self.arm_visibility.get().map(|(at, _)| at.max(now)))
             .min()
     }
     /// proc0 keeps running while proc1 services the deadline IRQ and returns to thread mode.
@@ -174,7 +185,10 @@ struct Fake<'w, 'h> {
     trace: Vec<Ev>,
     /// A force that the CLR alias does not clear.
     stuck: bool,
-    installed_at: Option<u64>,
+    line_checked_at: Option<u64>,
+    /// Run proc0's deadline while proc1 is stopped just after the ISER write.
+    proc0_wait_at_iser: bool,
+    arm_wait: Option<Result<(), ScmiNotReady>>,
 }
 
 impl<'w, 'h> Fake<'w, 'h> {
@@ -184,7 +198,9 @@ impl<'w, 'h> Fake<'w, 'h> {
             regs: BTreeMap::new(),
             trace: Vec::new(),
             stuck: false,
-            installed_at: None,
+            line_checked_at: None,
+            proc0_wait_at_iser: false,
+            arm_wait: None,
         }
     }
     fn step(&mut self, ev: Ev) {
@@ -220,7 +236,12 @@ impl Registers for Fake<'_, '_> {
     fn read(&mut self, address: usize) -> u32 {
         self.step(Ev::Read(address));
         match address {
-            PROC1_INTS => self.get(PROC1_INTF) | (self.get(0x400d_4100) & self.get(PROC1_INTE)),
+            PROC1_INTS => {
+                if let Some(at) = self.line_checked_at {
+                    self.world.now.set(at);
+                }
+                self.get(PROC1_INTF) | (self.get(0x400d_4100) & self.get(PROC1_INTE))
+            }
             a => self.get(a),
         }
     }
@@ -246,7 +267,16 @@ impl Io for Fake<'_, '_> {
     fn publish(&mut self, word: u32) {
         self.step(Ev::Publish(word));
     }
-    fn barrier(&mut self) {}
+    fn barrier(&mut self) {
+        self.step(Ev::Barrier);
+        if self.proc0_wait_at_iser && self.armed() {
+            assert_ne!(self.world.h.armed.load(), self.world.epoch);
+            let mut clock = Clock::new(self.world);
+            let wait = wait_for_arm(&mut clock, self.world.h, self.world.epoch, T0);
+            crate::platform::tests::assert_relayed_start(wait, false);
+            self.arm_wait = Some(wait);
+        }
+    }
     fn relay_state(&mut self) -> u32 {
         0
     }
@@ -260,18 +290,19 @@ impl Proc1Io for Fake<'_, '_> {
         self.world.epoch
     }
     fn send_event(&mut self) {
+        if self.armed() {
+            assert_eq!(self.world.h.armed.load(), self.world.epoch);
+        }
         self.step(Ev::Event);
     }
     fn install(&mut self, held: u32, clear_channel: bool) {
+        assert_eq!(self.world.h.decision(self.world.epoch), Some(Decision::Go));
         self.step(Ev::Install {
             held,
             clear: clear_channel,
         });
         if clear_channel {
             self.regs.insert(SHMEM + 4 * STATUS, FREE);
-        }
-        if let Some(at) = self.installed_at {
-            self.world.now.set(at);
         }
     }
 }
@@ -298,7 +329,7 @@ impl<'w, 'h> Clock<'w, 'h> {
     }
 }
 
-impl Proc1Clock for Clock<'_, '_> {
+impl HandshakeClock for Clock<'_, '_> {
     fn now(&mut self) -> u64 {
         self.world.step();
         self.world.now.get()
@@ -408,19 +439,23 @@ fn cold_start_reports_ready_then_arms_on_go() {
             Ev::Read(PROC1_INTE),
             Ev::Read(PROC1_INTF),
             Ev::Read(PROC1_INTS),
+            Ev::Event,
             Ev::Install {
                 held: HELD,
                 clear: true
             },
-            Ev::Event,
             Ev::Publish(PLAT_SCMI_SERVING),
+            Ev::Barrier,
             Ev::Priority(LINE_IPR, 6 << 5),
             Ev::Write(ICPR0, 1 << 1),
             Ev::Write(ISER0, 1 << 1),
+            Ev::Barrier,
+            Ev::Event,
         ]
     );
     assert_eq!(readiness(&h, EPOCH), Some(Ok(T0)));
     assert_eq!(r.verdict, Some(Ok(())));
+    assert_eq!(h.armed.load(), EPOCH);
 }
 
 /// A force left by an earlier image is cleared through the CLR alias and read back before the
@@ -519,6 +554,7 @@ fn a_second_start_in_the_epoch_keeps_the_channel() {
     assert_eq!(f.get(SHMEM + 4 * STATUS), 0);
     assert!(!f.trace.iter().any(|e| matches!(e, Ev::Read(_))));
     assert_eq!(h.ready.load(), 0);
+    assert_eq!(h.armed.load(), EPOCH);
 }
 
 /// The report of another epoch, or no report, is not one; nor is a decision of another epoch.
@@ -704,7 +740,7 @@ fn a_failed_wait_still_reads_the_final_decision() {
         // Phase one finds the quiesce at once, then the alarm breaks.
         let result = {
             struct Once<'c, 'w, 'h>(&'c mut Clock<'w, 'h>, bool);
-            impl Proc1Clock for Once<'_, '_, '_> {
+            impl HandshakeClock for Once<'_, '_, '_> {
                 fn now(&mut self) -> u64 {
                     self.0.now()
                 }
@@ -866,12 +902,12 @@ fn decision_visibility_and_deadline_irq_return_are_independent() {
 
 #[test]
 fn a_deadline_overflow_returns_a_wait_error_before_ready() {
-    for after_install in [false, true] {
+    for during_line_check in [false, true] {
         let h = Handshake::new();
         let world = World::new(&h, &NORMAL);
         let mut fake = Fake::new(&world);
-        if after_install {
-            fake.installed_at = Some(u64::MAX);
+        if during_line_check {
+            fake.line_checked_at = Some(u64::MAX);
         } else {
             world.now.set(u64::MAX);
         }
@@ -880,7 +916,106 @@ fn a_deadline_overflow_returns_a_wait_error_before_ready() {
             result,
             Err(ScmiNotReady::Wait(timer::Error::InvalidDeadline))
         );
-        assert_eq!(h.ready.load(), 0);
+        assert_eq!((h.ready.load(), h.armed.load()), (0, 0));
         assert!(!fake.armed());
+    }
+}
+
+#[test]
+fn arm_visibility_and_deadline_irq_return_are_independent() {
+    let completed = Handshake::new();
+    let out = run_with(&completed, &NORMAL, |_, _| {}, Priority::Six);
+    assert_eq!(out.result, Ok(Start::Cold));
+    let end = T0 + u64::from(SCMI_ARM_US);
+    for (visible, irq_return_delay, expected) in [
+        (end - 1, 0, Ok(())),
+        (end, 0, Err(ScmiNotReady::ArmTimeout)),
+        (end + 1, 0, Err(ScmiNotReady::ArmTimeout)),
+        (end + 1, 10, Err(ScmiNotReady::ArmTimeout)),
+    ] {
+        let observer = Handshake::new();
+        let world = World::new(&observer, &[]);
+        world
+            .arm_visibility
+            .set(Some((visible, completed.armed.load())));
+        let mut clock = Clock::new(&world);
+        clock.irq_return_delay = irq_return_delay;
+        assert_eq!(
+            wait_for_arm(&mut clock, &observer, EPOCH, T0),
+            expected,
+            "visible {visible}, IRQ return +{irq_return_delay}"
+        );
+    }
+}
+
+#[test]
+fn go_then_arm_timeout_then_late_publication_keeps_linux_disconnected() {
+    let h = Handshake::new();
+    let world = World::new(&h, &NORMAL);
+    let mut f = Fake::new(&world);
+    f.proc0_wait_at_iser = true;
+    assert_eq!(
+        start(&mut f, &mut Clock::new(&world), &h, Priority::Six),
+        Ok(Start::Cold)
+    );
+    assert_eq!(f.arm_wait, Some(Err(ScmiNotReady::ArmTimeout)));
+    assert_eq!(h.decision(EPOCH), Some(Decision::Go));
+    assert!(f.armed());
+    assert_eq!(h.armed.load(), EPOCH);
+}
+
+#[test]
+fn terminal_fault_after_ready_blocks_start_even_with_a_stale_arm_report() {
+    for armed in [0, EPOCH - 2] {
+        let h = Handshake::new();
+        h.ready_at[0].store(T0 as u32);
+        h.ready_at[1].store((T0 >> 32) as u32);
+        h.ready.store(EPOCH);
+        h.armed.store(armed);
+        // proc1 took a terminal fault after READY, with no further writes for this epoch.
+        assert_eq!(decide(&h, EPOCH, T0, T0, Ok(())), Ok(()));
+        let world = World::new(&h, &[]);
+        let wait = wait_for_arm(&mut Clock::new(&world), &h, EPOCH, T0);
+        assert_eq!(wait, Err(ScmiNotReady::ArmTimeout));
+        assert_eq!(world.now.get(), T0 + u64::from(SCMI_ARM_US));
+        assert_eq!(h.decision(EPOCH), Some(Decision::Go));
+        assert_eq!(h.armed.load(), armed);
+        crate::platform::tests::assert_relayed_start(wait, false);
+    }
+}
+
+#[test]
+fn endpoint_link_timeout_follows_an_accepted_arm_report() {
+    let h = Handshake::new();
+    let world = World::new(&h, &NORMAL);
+    let mut f = Fake::new(&world);
+    assert_eq!(
+        start(&mut f, &mut Clock::new(&world), &h, Priority::Six),
+        Ok(Start::Cold)
+    );
+    let wait = wait_for_arm(&mut Clock::new(&world), &h, EPOCH, T0);
+    assert!(f.armed());
+    assert_eq!(wait, Ok(()));
+    crate::platform::tests::assert_relayed_start(wait, true);
+    crate::platform::tests::assert_relayed_start(wait, false);
+}
+
+#[test]
+fn invalid_arm_deadline_or_alarm_error_stops_before_link() {
+    let h = Handshake::new();
+    h.armed.store(EPOCH);
+    let world = World::new(&h, &[]);
+    let mut clock = Clock::new(&world);
+    clock.broken = true;
+    for (decided_at, error) in [
+        (
+            u64::MAX - u64::from(SCMI_ARM_US) + 1,
+            timer::Error::InvalidDeadline,
+        ),
+        (T0, timer::Error::AlarmUnavailable),
+    ] {
+        let wait = wait_for_arm(&mut clock, &h, EPOCH, decided_at);
+        assert_eq!(wait, Err(ScmiNotReady::Wait(error)));
+        crate::platform::tests::assert_relayed_start(wait, false);
     }
 }
