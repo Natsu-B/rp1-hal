@@ -51,6 +51,8 @@ pub(crate) enum Mutation {
     NoPermitRecheck,
     /// B4: `PREPARED` does not wait for the settle time (p3).
     NoSettle,
+    /// B4: the settle clock is sampled before IDLE is issued.
+    ClockBeforeIdle,
     /// B5: the release takes the latches it sees in Preparing as the grant.
     AckedAtRelease,
     /// B6: the backstop forces on a stall without reporting a trip.

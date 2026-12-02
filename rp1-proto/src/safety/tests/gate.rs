@@ -25,6 +25,7 @@ struct Bench {
     latch_after: Option<usize>,
     applied: Vec<u32>,
     masked: bool,
+    now: u64,
 }
 impl Bench {
     fn running() -> Self {
@@ -84,6 +85,9 @@ impl Outputs for Bench {
     const IDLE: u32 = 0;
     fn apply(&mut self, command: u32) {
         self.applied.push(command);
+    }
+    fn now(&mut self) -> u64 {
+        self.now
     }
     fn settle(&self) -> u64 {
         10
@@ -232,29 +236,39 @@ fn the_fault_handler_stores_its_state_before_the_force() {
 fn the_owner_prepares_after_the_settle_time() {
     let mut owner = Owner::new(1);
     let mut bench = Bench::running();
-    owner.service(&mut bench, 100);
+    bench.now = 100;
+    owner.service(&mut bench);
     assert!(bench.applied.is_empty());
     bench.sram.insert(Word::Prep, 3);
-    owner.service(&mut bench, 100);
+    bench.now = 100;
+    owner.service(&mut bench);
     assert_eq!(bench.applied, [0]);
-    owner.service(&mut bench, 109);
+    bench.now = 109;
+    owner.service(&mut bench);
     assert_eq!(bench.word(Word::Prepared), 0);
-    owner.service(&mut bench, 110);
+    bench.now = 110;
+    owner.service(&mut bench);
     assert_eq!(bench.word(Word::Prepared), 3);
     // Prepared once per arm; withdrawn, then a new arm starts over with IDLE.
-    owner.service(&mut bench, 200);
+    bench.now = 200;
+    owner.service(&mut bench);
     assert_eq!(bench.applied, [0]);
     bench.sram.insert(Word::Prep, 0);
-    owner.service(&mut bench, 201);
+    bench.now = 201;
+    owner.service(&mut bench);
     bench.sram.insert(Word::Prep, 4);
-    owner.service(&mut bench, 202);
+    bench.now = 202;
+    owner.service(&mut bench);
     assert_eq!(bench.applied, [0, 0]);
     // Another arm while settling restarts the settle time.
     bench.sram.insert(Word::Prep, 5);
-    owner.service(&mut bench, 220);
-    owner.service(&mut bench, 225);
+    bench.now = 220;
+    owner.service(&mut bench);
+    bench.now = 225;
+    owner.service(&mut bench);
     assert_eq!(bench.word(Word::Prepared), 3);
-    owner.service(&mut bench, 230);
+    bench.now = 230;
+    owner.service(&mut bench);
     assert_eq!(bench.word(Word::Prepared), 5);
 }
 

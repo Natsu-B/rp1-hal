@@ -21,10 +21,11 @@
 //!   the readback that follows it. The pin properties are checked after every landing too, since
 //!   one step may land several stores.
 //! - **Arm requests** come from the environment (`LOCAL_ARM`, the watcher runs without a lease).
-//! - **Time.** G1–G3 have no clock: the watcher offers at once and never times out a preparation
-//!   (the health input reaches the same transitions), the backstop always sees `MON_BEAT` move
-//!   (stalls are G4's), and the owner's settle has passed once its IDLE landed and a PWM period
-//!   boundary showed it. G4 has a clock in units of S/4: the ticks are due every S and enter
+//! - **Time.** G1–G3: the watcher offers at once and never times out a preparation (the health
+//!   input reaches the same transitions), and the backstop always sees `MON_BEAT` move (stalls
+//!   are G4's). G2 advances the owner's clock independently of the PWM. The settle deadline
+//!   requires delivery and a PWM update of already issued writes. G4 has a clock in units of
+//!   S/4: the ticks are due every S and enter
 //!   0..=S late, the backstop's stall limit is 4S, a starvation lasts at most 8S.
 //! - **Normal form.** Arms are renumbered against the watcher's arm W: 0, older than W − 1,
 //!   W − 1, W, W + 1 (`PERMIT` holds 0, W − 1 or W, asserted in every state, so no comparison
@@ -331,6 +332,7 @@ enum Kind {
     Arm,
     Latch(u8),
     Beat,
+    Clock,
 }
 fn kind_code(kind: Kind) -> u64 {
     match kind {
@@ -338,6 +340,7 @@ fn kind_code(kind: Kind) -> u64 {
         Kind::Arm => 1,
         Kind::Beat => 2,
         Kind::Latch(c) => 3 + u64::from(c),
+        Kind::Clock => 5,
     }
 }
 fn kind_of(code: u64) -> Kind {
@@ -345,6 +348,7 @@ fn kind_of(code: u64) -> Kind {
         0 => Kind::Plain,
         1 => Kind::Arm,
         2 => Kind::Beat,
+        5 => Kind::Clock,
         c => Kind::Latch(c as u8 - 3),
     }
 }
@@ -799,6 +803,11 @@ impl Outputs for Run<'_> {
             value
         });
     }
+    fn now(&mut self) -> u64 {
+        // Clock ages are relative to BASE and saturate at one settle interval.
+        let age = self.access("clock", false, Some(Kind::Clock), |_, _| 0);
+        BASE - u64::from(age)
+    }
     fn settle(&self) -> u64 {
         u64::from(self.config.drive)
     }
@@ -897,8 +906,7 @@ impl GateModel {
                     "backstop"
                 }
                 Ctx::Owner(Call::Service) => {
-                    let now = BASE + u64::from(run.replay.marks[1]);
-                    owner.service(&mut run, now);
+                    owner.service(&mut run);
                     "service"
                 }
                 Ctx::Owner(Call::Drive) => {
@@ -1095,13 +1103,7 @@ impl GateModel {
             }
             return;
         }
-        self.step(
-            w,
-            c,
-            Ctx::Owner(Call::Service),
-            [0, self.settled(w), 0],
-            next,
-        );
+        self.step(w, c, Ctx::Owner(Call::Service), [0; 3], next);
         if config.owner_trips {
             self.step(w, c, Ctx::Owner(Call::Trip), [0; 3], next);
         }
@@ -1112,16 +1114,6 @@ impl GateModel {
                 self.step(w, c, Ctx::Owner(Call::Drive), [snapshot, 0, 0], next);
             }
         }
-    }
-    /// The owner's settle has passed: its IDLE landed and a period boundary showed it.
-    fn settled(&self, w: &World) -> u32 {
-        if !self.config.drive {
-            return 1;
-        }
-        let pwm_in_flight = w.fifo[O][APB].entries[..w.fifo[O][APB].len as usize]
-            .iter()
-            .any(|(t, _)| *t as usize == PWM);
-        u32::from(!pwm_in_flight && w.shown == w.regs[PWM])
     }
     fn isr_may_start(&self, w: &World, c: usize) -> bool {
         if !self.config.timed {
@@ -1163,6 +1155,25 @@ impl GateModel {
             let mut n = w.clone();
             n.shown = n.regs[PWM];
             next.push((env("PWM boundary", n.shown), self.normal(n)));
+        }
+        if config.drive {
+            let waiting = matches!(w.owner.prep, Prep::Settling { since: BASE, .. });
+            let sampled = matches!(w.cores[O].thread, Some((Call::Service, r))
+                if r.nloads > 0 && r.kinds[0] == Kind::Clock && r.loads[0] == 0);
+            if waiting || sampled {
+                let mut n = w.clone();
+                if let Prep::Settling { since, .. } = &mut n.owner.prep {
+                    *since = BASE - 1;
+                }
+                if sampled && let Some((Call::Service, r)) = &mut n.cores[O].thread {
+                    r.loads[0] = 1;
+                }
+                // The bound covers both delivery and the peripheral's update. A later write
+                // has its own bound, even if an earlier clock sample has already aged.
+                n.drain(O, APB);
+                n.shown = n.regs[PWM];
+                next.push((env("settle time", 0), self.normal(n)));
+            }
         }
         if config.env_reports {
             for c in 0..2 {
@@ -1297,9 +1308,6 @@ impl GateModel {
         if !config.timed {
             w.backstop.since = BASE;
             w.backstop.beat = 0;
-        }
-        if let Prep::Settling { arm, .. } = w.owner.prep {
-            w.owner.prep = Prep::Settling { arm, since: BASE };
         }
         // Arms.
         let current = w.watcher.arm;
@@ -1738,6 +1746,10 @@ fn g1_b1_b2_b5_hold_when_the_watcher_core_reports() {
 #[test]
 fn g2_b2_b3_b4_hold_for_commands() {
     passes(Config::G2);
+}
+#[test]
+fn b4_needs_the_clock_after_issuing_idle() {
+    caught(Mutation::ClockBeforeIdle, Config::G2, "B4");
 }
 #[test]
 fn g3_b7_holds_for_the_pins() {

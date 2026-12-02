@@ -69,9 +69,12 @@ pub trait MonitorIo: Io {
 pub trait Outputs {
     type Command: Copy + PartialEq;
     const IDLE: Self::Command;
-    /// Write the command. Never writes IO_BANK0 CTRL or PADS.
+    /// Issue the command. Never writes IO_BANK0 CTRL or PADS.
     fn apply(&mut self, command: Self::Command);
-    /// How long a command takes to reach the pins, in the unit of the owner's clock.
+    /// The owner's monotonic clock in the same units as [`Self::settle`].
+    fn now(&mut self) -> u64;
+    /// Upper bound from issuing a command to its effect at the pins, including bus delivery
+    /// and the peripheral update (for example the next PWM period boundary).
     fn settle(&self) -> u64;
 }
 
@@ -315,7 +318,7 @@ pub struct Tag {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Prep {
     None,
-    /// IDLE was applied at `since`; `PREPARED = arm` once the outputs settled.
+    /// `since` was sampled after issuing IDLE; `PREPARED = arm` once the outputs settled.
     Settling {
         arm: u32,
         since: u64,
@@ -341,10 +344,12 @@ impl Owner {
     /// the first call after `settle()` passed, so that every command written before has reached
     /// the pins and been replaced by IDLE. When `PREP` becomes 0 or another arm, the preparation
     /// is dropped. (p2, re-arming the dead-man, belongs to the PIO dead-man.)
-    pub fn service<X: Io + Outputs>(&mut self, x: &mut X, now: u64) {
+    pub fn service<X: Io + Outputs>(&mut self, x: &mut X) {
+        let early = mutant!(ClockBeforeIdle).then(|| x.now());
         let prep = x.load(Word::Prep);
         match self.prep {
             Prep::Settling { arm, since } if prep == arm => {
+                let now = early.unwrap_or_else(|| x.now());
                 if now.wrapping_sub(since) >= x.settle() || mutant!(NoSettle) {
                     x.store(Word::Prepared, arm);
                     self.prep = Prep::Prepared(arm);
@@ -358,7 +363,7 @@ impl Owner {
                 }
                 self.prep = Prep::Settling {
                     arm: prep,
-                    since: now,
+                    since: early.unwrap_or_else(|| x.now()),
                 };
             }
         }
