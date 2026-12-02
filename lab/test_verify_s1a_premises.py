@@ -16,38 +16,54 @@ SPEC.loader.exec_module(V)
 PREVIOUS = "S1P_TICK_RATE core=0 pass=0 clk_hz=1 period_us=1 window_us=1 count=1\nS1P_ORD"
 
 
+KINDS = ("MP_SA", "MP_SA_CTL", "MP_SA_SWAP", "MP_AS", "MP_AS_CTL", "MP_AS_DSB", "MP_AS_SWAP", "MP_AF",
+         "MP_AF_CTL", "MP_AF_SWAP", "R", "R_CTL", "R_SWAP", "R_SWAP_GAP", "EV", "EV_CTL", "EV_SWAP")
+
+
 def tick_lines(core, hold=(1900, 2100), preempt=60):
     irq = 26 + core
-    lines = [f"S1P_TICK_RATE core={core} pass=1 clk_hz=200000000 period_us=1000 window_us=1000003"
+    lines = [f"S1P_TICK_RATE core={core} fw=1 clk_hz=200000000 period_us=1000 window_us=1000003"
              f" count=1000 entries=1003 int_min_us=999 int_max_us=1001 delay_max_cyc=40 ipsr=15 shpr3=0x40"]
-    lines += [f"S1P_TICK_PREEMPT core={core} prio={p} pass=1 ipr={p << 5:#x} spin_ipsr={16 + irq} trials=10"
+    lines += [f"S1P_TICK_PREEMPT core={core} prio={p} fw=1 ipr={p << 5:#x} spin_ipsr={16 + irq} trials=10"
               f" done=10 preempted=10 delay_min_cyc=30 delay_max_cyc={preempt}" for p in range(3, 8)]
-    lines += [f"S1P_TICK_HOLDOFF core={core} prio={p} pass=1 ipr={p << 5:#x} spin_ipsr={16 + irq} trials=10"
+    lines += [f"S1P_TICK_HOLDOFF core={core} prio={p} fw=1 ipr={p << 5:#x} spin_ipsr={16 + irq} trials=10"
               f" done=10 held=10 delay_min_cyc={hold[0]} delay_max_cyc={hold[1]} lo=1800 hi=2600" for p in (0, 1)]
-    lines += [f"S1P_TICK_PRIMASK core={core} pass=1 trials=10 held=10 delay_min_cyc={hold[0]}"
+    lines += [f"S1P_TICK_PRIMASK core={core} fw=1 trials=10 held=10 delay_min_cyc={hold[0]}"
               f" delay_max_cyc={hold[1]} lo=1800 hi=2600",
-              f"S1P_TICK_STOP core={core} pass=1 before=10 csr=0x0 extra=1 later=0",
-              f"S1P_TICK_STOP_PENDING core={core} pass=1 pending=1 ran=1",
-              f"S1P_TICK_END core={core} rows=11 passed=11 pass=1"]
+              f"S1P_TICK_STOP core={core} fw=1 before=10 csr=0x0 extra=1 later=0",
+              f"S1P_TICK_STOP_PENDING core={core} fw=1 pending=1 ran=1",
+              f"S1P_TICK_END core={core} rows=11 fw_ok=11 fw=1"]
     return lines
 
 
-def order_lines(viol=None, detector=1, control=1, setup=0):
-    """One line per row and direction; `viol` maps (row, dir) to a violation count."""
-    viol = viol or {}
-    lines = [f"S1P_LAT core={c} apb_read_x64=3200 sram_read_x64=700 apb_store_readback_x64=6400" for c in (0, 1)]
+def order_lines(viol=None, detector=1, control=1, setup=0, below=None, missing=(), completed=1):
+    """The P2 lines; `viol` maps (row, dir) to a violation count, `below` (row, dir) to the
+    phase bins under the minimum, `missing` lists (row, dir) left out."""
+    viol, below = viol or {}, below or {}
+    lines = [f"S1P_LAT core={c} apb_read_x64=3200 apb_store_x64=3300 apb_store_readback_x64=6400"
+             f" sram_read_x64=700" for c in (0, 1)]
+    lines.append("S1P_PHASE_ZERO c0=-14 min=-16 max=-12 trials=63")
     trials = V.P2_TRIALS
-    for name in ("MP_SA", "MP_SA_CTL", "MP_SA_SWAP", "MP_AS", "MP_AS_CTL", "MP_AS_DSB", "MP_AS_SWAP",
-                 "R", "R_CTL", "R_SWAP", "EV", "EV_CTL"):
+    flagged = 0
+    for name in KINDS:
         for d in V.DIRS:
-            n = viol.get((name, d), control if name.endswith("_CTL") else detector if name.endswith("_SWAP") else 0)
-            head = (f"S1P_ORDER row={name} dir={d} trials={trials} setup={setup} viol={n}"
-                    f" first_viol_offset={-3 if n else 0} first_viol_trial={7 if n else 0}")
+            if (name, d) in missing:
+                continue
+            n = viol.get((name, d), control if name.endswith("_CTL") else detector
+                         if name.endswith("_SWAP") or name.endswith("_GAP") else 0)
+            flagged |= n > 0 and name in ("MP_SA", "MP_AS", "MP_AF", "R", "EV")
+            lines.append(f"S1P_ORDER row={name} dir={d} trials={trials} setup={setup} viol={n}"
+                         f" first_viol_phase={-3 if n else 0} first_viol_trial={7 if n else 0}"
+                         f" viol_phase={'-3..4' if n else '0..-1'} gap_x_insn=0 gap_y_insn=0 x_cyc_min=4 x_cyc_max=40")
+            b = below.get((name, d), 0)
+            lines.append(f"S1P_PHASE row={name} dir={d} window=200 min_hits={3 if b else 70} below={b}"
+                         f" empty=0 out=0 need=16")
             if name.startswith("R"):
-                lines.append(f"{head} fo=20000 fn=9000 un={trials - 29000 - n} uo={n} other=0")
+                lines.append(f"S1P_ORDER_R row={name} dir={d} fo=20000 fn=9000 un={trials - 29000 - n} uo={n}"
+                             f" other=0 fo_phase=-200..-20 fn_phase=-40..30 un_phase=10..200 uo_phase=0..-1")
             else:
-                lines.append(f"{head} covered=30000 lost=0")
-    lines.append(f"S1P_ORDER_END rows=24 offsets=193 reps=256 alive=1")
+                lines.append(f"S1P_ORDER_MP row={name} dir={d} covered=30000 lost=0")
+    lines.append(f"S1P_ORDER_END rows=34 offsets=257 reps=192 completed={completed} flagged={int(flagged or setup > 0)}")
     return lines
 
 
@@ -55,19 +71,23 @@ def uart_lines(**order):
     return (["PLAT_INIT ok=1 warm=0 ltssm_off=1", "S1P_START core=0 clk_hz=200000000 ctrl22=0x5"]
             + tick_lines(0) + tick_lines(1) + order_lines(**order)
             + ["S1P_TICK_WARM core=0 result=NOT_RUN reason=restarting_proc0_restarts_the_SCMI_provider_and_the_link",
-               "S1P_TICK_WARM_CONTROL core=1 pass=1 pending=1 taken=1", "S1P_TICK_WARM_ARM core=1 control=1",
-               "S1P_TICK_WARM core=1 pass=1 csr=0x0 pending=0 before=20 at_entry=20 after=20",
-               "S1P_END rows=4 passed=4 pass=1"])
+               "S1P_TICK_WARM_CONTROL core=1 fw=1 pending=1 taken=1", "S1P_TICK_WARM_ARM core=1 control=1",
+               "S1P_TICK_WARM core=1 fw=1 csr=0x0 pending=0 before=20 at_entry=20 after=20",
+               "S1P_END groups=4 completed=4 flagged=0"])
 
 
-def console(reads=(40, 40, 1500, 20), before=57, after=None, dmesg="[    3.7] arm-scmi arm-scmi.1.auto: SCMI max-rx-timeout: 30ms\n"):
+def console(reads=(40, 40, 1500, 20), before=57, after=None,
+            dmesg="[    3.7] arm-scmi arm-scmi.1.auto: SCMI max-rx-timeout: 30ms\n", replies=None):
     after = before + sum(reads) + 3 if after is None else after
+    replies = replies or {}
     status = "RP1_STATUS epoch=2 shm=NotRequested shm_generation=0 pcie=Up scmi=Serving(requests={})\n" \
              "RP1_CORE core=0 state=Running reason=0\nRP1_CORE core=1 state=Running reason=0\n"
     files = {"status-before.txt": status.format(before), "status-after.txt": status.format(after),
-             "dmesg.txt": dmesg, "row-255.txt": "S1P_REPLY row=255 pass=1\n"}
+             "dmesg.txt": dmesg,
+             "row-255.txt": f"S1P_REPLY row=255 {replies.get(255, 'completed=1 flagged=0')}\n"}
     for row, n in zip(V.CLIENT_ROWS, reads):
-        files[f"row-{row}.txt"] = f"S1P_SCMI row={row} reads={n} errors=0 max_ms=1.250\nS1P_REPLY row={row} pass=1\n"
+        files[f"row-{row}.txt"] = (f"S1P_SCMI row={row} reads={n} errors=0 max_ms=1.250\n"
+                                   f"S1P_REPLY row={row} {replies.get(row, 'completed=1 flagged=0')}\n")
     return files
 
 
@@ -104,7 +124,7 @@ class Verify(unittest.TestCase):
     def test_all_shapes_proven_is_a_pass(self):
         out, result = self.run_case()
         self.assertEqual(result, "PASS", out)
-        self.assertIn("S1P_VERIFY result=PASS p1=PASS p2=PASS scmi=PASS end=1", out)
+        self.assertIn("S1P_VERIFY result=PASS p1=PASS p2=PASS scmi=PASS faults=0 end=1", out)
 
     def test_a_quiet_control_leaves_the_premise_unproven(self):
         out, result = self.run_case(lines=uart_lines(control=0))
@@ -119,7 +139,7 @@ class Verify(unittest.TestCase):
         self.assertIn("shape=R dir=01 status=PROVEN", out)
 
     def test_a_barrier_violation_falsifies(self):
-        for row in ("MP_SA", "MP_AS", "R", "EV"):
+        for row in ("MP_SA", "MP_AS", "MP_AF", "R", "EV"):
             out, result = self.run_case(lines=uart_lines(viol={(row, "10"): 1}))
             self.assertEqual(result, "FAIL", row)
             self.assertIn("status=FALSIFIED", out)
@@ -139,9 +159,49 @@ class Verify(unittest.TestCase):
         self.assertIn("S1P_P2_INFO MP_AS_DSB dir=01 viol=5", out)
 
     def test_a_missing_row_is_unproven_not_a_pass(self):
-        lines = [line for line in uart_lines() if not line.startswith("S1P_ORDER row=EV_CTL dir=10")]
-        out, result = self.run_case(lines=lines)
+        out, result = self.run_case(lines=uart_lines(missing=[("EV_CTL", "10")]))
         self.assertEqual(result, "UNPROVEN")
+        self.assertIn("shape=EV dir=10 status=MISSING", out)
+
+    def test_a_missing_row_does_not_hide_a_violation(self):
+        # A barrier row saw a violation, then proc1 stopped: later rows are missing.
+        lines = uart_lines(viol={("MP_SA", "01"): 2}, missing=[(k, d) for k in KINDS[3:] for d in V.DIRS])
+        out, result = self.run_case(lines=lines)
+        self.assertEqual(result, "FAIL", out)
+        self.assertIn("shape=SA dir=01 status=FALSIFIED", out)
+        self.assertIn("p2=FAIL", out)
+
+    def test_a_proc1_timeout_fails_even_when_p1_fails_too(self):
+        lines = [line for line in uart_lines() if "core=1" not in line or not line.startswith("S1P_TICK_")]
+        lines += tick_lines(1, hold=(1700, 2100))[:3] + ["S1P_PROC1_TIMEOUT seq=2"]
+        files = console(replies={2: "completed=0 flagged=0"})
+        out, result = self.run_case(lines=lines, files=files)
+        self.assertEqual(result, "FAIL", out)
+        self.assertRegex(out, r"S1P_VERIFY result=FAIL p1=\w+ p2=PASS scmi=PASS faults=2 end=1")
+        # A reply that did not complete is a fault on its own.
+        out, result = self.run_case(files=console(replies={4: "completed=0 flagged=0"}))
+        self.assertEqual(result, "FAIL")
+
+    def test_a_violation_with_the_end_marker_and_a_flagged_reply_fails(self):
+        lines = uart_lines(viol={("R", "01"): 1})
+        self.assertIn("S1P_END groups=4 completed=4 flagged=0", lines)
+        self.assertTrue(any(line.endswith("completed=1 flagged=1") for line in lines))
+        out, result = self.run_case(lines=lines, files=console(replies={3: "completed=1 flagged=1"}))
+        self.assertEqual(result, "FAIL")
+        self.assertIn("S1P_P2_FOR_S1A the_gate_store_order_is_redesigned_before_S1a", out)
+
+    def test_uncovered_phase_bins_leave_the_shape_unproven(self):
+        out, result = self.run_case(lines=uart_lines(below={("R_CTL", "10"): 4}))
+        self.assertEqual(result, "UNPROVEN")
+        self.assertIn("shape=R dir=10 status=UNCOVERED", out)
+        out, result = self.run_case(lines=uart_lines(below={("MP_AF", "01"): 1}))
+        self.assertIn("shape=AF dir=01 status=UNCOVERED", out)
+        # A detector's phase is not judged: its violations are what counts.
+        self.assertEqual(self.run_case(lines=uart_lines(below={("R_SWAP", "10"): 4}))[1], "PASS")
+
+    def test_unproven_states_its_meaning_for_s1a(self):
+        out, _ = self.run_case(lines=uart_lines(control=0))
+        self.assertIn("S1P_P2_FOR_S1A not_a_pass:S1a_only_with_the_premise_carried_as_H", out)
 
     def test_p1_bounds(self):
         for bad in (dict(hold=(1700, 2100)), dict(hold=(1900, 2700)), dict(preempt=201)):
@@ -174,7 +234,7 @@ class Verify(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "S1P_START"):
                 V.verify(log)
         # A failing line of the previous image is not judged.
-        out, result = self.run_case(previous="S1P_PROC1_TIMEOUT seq=1\npanic\n")
+        out, result = self.run_case(previous="S1P_PROC1_TIMEOUT seq=1\npanic\nS1P_ORDER row=MP_SA dir=01 trials=1 setup=1 viol=9\n")
         self.assertEqual(result, "PASS", out)
 
     def test_the_force_boot_event_is_required_once(self):

@@ -9,13 +9,15 @@
 //!
 //! Linux selects a row group by writing `0x5331_00RR` to link+0x28: 1 = P1 on proc0, 2 = P1 on
 //! proc1, 3 = P2, 4 = the warm restart (proc1), 255 = end. proc0 clears it, runs the group (or
-//! hands it to proc1), logs its lines on UART0 and writes `0x8000_0000 | pass << 16 | RR` to
-//! link+0x2c. The verifier (`verify.py`) judges the lines, not `pass`.
+//! hands it to proc1), logs its lines on UART0 and writes `0x8000_0000 | flagged << 17 |
+//! completed << 16 | RR` to
+//! link+0x2c. The verifier (`verify.py`) judges the lines, not the reply.
 #![no_std]
 #![no_main]
 
 mod order;
 mod regs;
+mod roles;
 mod tick;
 
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -120,7 +122,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     )
     .ok();
     let mut seq = 0u32;
-    let (mut rows, mut passed) = (0u32, 0u32);
+    let (mut groups, mut completed, mut flagged) = (0u32, 0u32, 0u32);
     loop {
         let command = read(COMMAND);
         if command & 0xffff_ff00 != TAG {
@@ -130,10 +132,12 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         write(COMMAND, 0);
         write(REPLY, 0);
         let row = command & 0xff;
-        let pass = match row {
+        // The reply: (the group ran to its end, it flagged something). Neither is a verdict:
+        // verify.py judges the lines.
+        let (done, flag) = match row {
             1 => {
                 let g = tick::group(&mut p.systick, &mut line, &clocks);
-                g.rows == g.passed
+                (true, g.rows != g.passed)
             }
             2 => {
                 seq += 1;
@@ -143,7 +147,9 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
                 seq += 1;
                 MAILBOX.request.store(seq << 8 | OP_ORDER, Relaxed);
                 rp1_rt::send_event();
-                order::coordinate(seq) && wait_proc1(seq, 5_000_000).is_some()
+                let o = order::coordinate(seq);
+                let follower = wait_proc1(seq, 5_000_000).is_some();
+                (o.completed && follower, o.flagged)
             }
             4 => {
                 log!("S1P_TICK_WARM core=0 result=NOT_RUN reason=restarting_proc0_restarts_the_SCMI_provider_and_the_link\n").ok();
@@ -151,28 +157,35 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
                 proc1(seq, OP_WARM, 5_000_000)
             }
             0xff => {
-                log!(
-                    "S1P_END rows={rows} passed={passed} pass={}\n",
-                    u8::from(rows > 0 && rows == passed)
-                )
-                .ok();
-                true
+                log!("S1P_END groups={groups} completed={completed} flagged={flagged}\n").ok();
+                (true, false)
             }
-            _ => false,
+            _ => (false, false),
         };
         if row != 0xff {
-            rows += 1;
-            passed += u32::from(pass);
+            groups += 1;
+            completed += u32::from(done);
+            flagged += u32::from(flag);
         }
-        write(REPLY, DONE | u32::from(pass) << 16 | row);
+        write(
+            REPLY,
+            DONE | u32::from(done) << 16 | u32::from(flag) << 17 | row,
+        );
     }
 }
 
-/// Hand `op` to proc1 and wait for its result.
-fn proc1(seq: u32, op: u32, limit_us: u32) -> bool {
+/// proc1's result word: bit 0 the group ran to its end, bit 1 it flagged something.
+const COMPLETED: u32 = 1;
+const FLAGGED: u32 = 2;
+
+/// Hand `op` to proc1 and wait for its result: (completed, flagged).
+fn proc1(seq: u32, op: u32, limit_us: u32) -> (bool, bool) {
     MAILBOX.request.store(seq << 8 | op, Relaxed);
     rp1_rt::send_event();
-    wait_proc1(seq, limit_us) == Some(1)
+    match wait_proc1(seq, limit_us) {
+        Some(r) => (r & COMPLETED != 0, r & FLAGGED != 0),
+        None => (false, false),
+    }
 }
 
 fn wait_proc1(seq: u32, limit_us: u32) -> Option<u32> {
@@ -209,11 +222,11 @@ fn main1(core: Proc1, mut p: rp1::Proc1Resources) -> ! {
         let result = match request & 0xff {
             OP_TICK => {
                 let g = tick::group(&mut p.systick, &mut line, &clocks);
-                u32::from(g.rows == g.passed)
+                COMPLETED | if g.rows == g.passed { 0 } else { FLAGGED }
             }
             OP_ORDER => {
                 order::follow(seq);
-                1
+                COMPLETED
             }
             OP_WARM => warm(seq, &mut p.systick, &clocks),
             _ => 0,
@@ -230,13 +243,13 @@ fn warm(seq: u32, systick: &mut rp1_hal::systick::SysTick<1>, clocks: &Clocks) -
     let control = tick::warm_control(systick);
     log!("S1P_TICK_WARM_ARM core=1 control={}\n", u8::from(control)).ok();
     if !control {
-        return 0;
+        return COMPLETED | FLAGGED;
     }
     WARM.seq.store(seq, Relaxed);
     if !tick::leave_pending(systick, clocks) {
         unmask();
-        log!("S1P_TICK_WARM core=1 pass=0 error=not_pending\n").ok();
-        return 0;
+        log!("S1P_TICK_WARM core=1 fw=0 error=not_pending\n").ok();
+        return COMPLETED | FLAGGED;
     }
     WARM.before.store(WARM.ticks.load(Relaxed), Relaxed);
     WARM.state.store(ARMED, Relaxed);
@@ -256,13 +269,15 @@ fn after_restart() {
     let pass = csr == 0 && !pending && at_entry == before && after == before;
     WARM.state.store(RESTARTED, Relaxed);
     log!(
-        "S1P_TICK_WARM core=1 pass={} csr={csr:#x} pending={} before={before} at_entry={at_entry} after={after}\n",
+        "S1P_TICK_WARM core=1 fw={} csr={csr:#x} pending={} before={before} at_entry={at_entry} after={after}\n",
         u8::from(pass),
         u8::from(pending)
     )
     .ok();
     let seq = WARM.seq.load(Relaxed);
-    MAILBOX.result.store(u32::from(pass), Relaxed);
+    MAILBOX
+        .result
+        .store(COMPLETED | if pass { 0 } else { FLAGGED }, Relaxed);
     dsb();
     MAILBOX.done.store(seq, Relaxed);
 }

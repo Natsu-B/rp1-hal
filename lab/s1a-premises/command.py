@@ -11,8 +11,10 @@ the reply word (+0x2c). ROW is 1 (P1 on proc0), 2 (P1 on proc1), 3 (P2), 4 (warm
 
 With --scmi PATH (a clock's debugfs `clk_rate`, one SCMI request per read), the script reads
 PATH over and over while the group runs, timing every read, and prints
-`S1P_SCMI row=R reads=N errors=E max_ms=M`. It always prints `S1P_REPLY row=R pass=P` and
-exits 0 only for a passing reply (and, with --scmi, at least one read and no error).
+`S1P_SCMI row=R reads=N errors=E max_ms=M`. It prints `S1P_REPLY row=R completed=C flagged=F`
+(the firmware ran the group to its end; it flagged something), or `completed=timeout` /
+`completed=refused`, and exits 0 only when the group completed (and, with --scmi, at least one
+read and no error). Neither field is a verdict: verify.py judges the UART0 lines.
 """
 import argparse
 import mmap
@@ -65,7 +67,7 @@ def run(words, row, timeout, scmi):
     while True:
         reply = words[REPLY // 4]
         if reply & DONE and reply & 0xFF == row:
-            return (reply >> 16) & 1
+            return (reply >> 16) & 1, (reply >> 17) & 1
         if time.monotonic() > end:
             return None
         if scmi:
@@ -89,20 +91,20 @@ def main():
             with memoryview(window) as view, view.cast("I") as words:
                 refused = check(args.link, args.row, words)
                 if refused:
-                    print(f"S1P_REPLY row={args.row} pass=refused reason={refused!r}")
+                    print(f"S1P_REPLY row={args.row} completed=refused reason={refused!r}")
                     return 3
-                passed = run(words, args.row, args.timeout, scmi)
+                reply = run(words, args.row, args.timeout, scmi)
     finally:
         os.close(memory)
-    ok = passed == 1
+    ok = reply is not None and reply[0] == 1
     if scmi:
         print(f"S1P_SCMI row={args.row} reads={scmi.reads} errors={scmi.errors}"
               f" max_ms={scmi.max_s * 1000:.3f}")
         ok = ok and scmi.reads > 0 and scmi.errors == 0
-    if passed is None:
-        print(f"S1P_REPLY row={args.row} pass=timeout")
+    if reply is None:
+        print(f"S1P_REPLY row={args.row} completed=timeout")
         return 2
-    print(f"S1P_REPLY row={args.row} pass={passed}")
+    print(f"S1P_REPLY row={args.row} completed={reply[0]} flagged={reply[1]}")
     return 0 if ok else 1
 
 

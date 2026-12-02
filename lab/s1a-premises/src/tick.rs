@@ -184,7 +184,7 @@ pub fn group<const C: u8, const IRQ: u8>(
     line.set_priority(Priority::default());
     quiet(systick);
     log!(
-        "S1P_TICK_END core={C} rows={} passed={} pass={}\n",
+        "S1P_TICK_END core={C} rows={} fw_ok={} fw={}\n",
         g.rows,
         g.passed,
         u8::from(g.rows == g.passed)
@@ -221,7 +221,7 @@ fn rate<const C: u8>(g: &mut Group, systick: &mut SysTick<C>, clocks: &Clocks, c
         && u32::from(shpr3) == u32::from(encode(2));
     let pass = g.row(pass);
     log!(
-        "S1P_TICK_RATE core={C} pass={pass} clk_hz={clk_hz} period_us={RATE_PERIOD_US} window_us={window} count={n} entries={entries} int_min_us={int_min} int_max_us={int_max} delay_max_cyc={delay_max} ipsr={ipsr} shpr3={shpr3:#x}\n"
+        "S1P_TICK_RATE core={C} fw={pass} clk_hz={clk_hz} period_us={RATE_PERIOD_US} window_us={window} count={n} entries={entries} int_min_us={int_min} int_max_us={int_max} delay_max_cyc={delay_max} ipsr={ipsr} shpr3={shpr3:#x}\n"
     )
     .ok();
     quiet(systick);
@@ -273,7 +273,7 @@ fn preempt<const C: u8, const IRQ: u8>(
         && spin_ipsr == 16 + u32::from(IRQ);
     let pass = g.row(pass);
     log!(
-        "S1P_TICK_PREEMPT core={C} prio={prio} pass={pass} ipr={ipr:#x} spin_ipsr={spin_ipsr} trials={TRIALS} done={done} preempted={preempted} delay_min_cyc={dmin} delay_max_cyc={dmax}\n"
+        "S1P_TICK_PREEMPT core={C} prio={prio} fw={pass} ipr={ipr:#x} spin_ipsr={spin_ipsr} trials={TRIALS} done={done} preempted={preempted} delay_min_cyc={dmin} delay_max_cyc={dmax}\n"
     )
     .ok();
     quiet(systick);
@@ -336,7 +336,7 @@ fn holdoff<const C: u8, const IRQ: u8>(
         && spin_ipsr == 16 + u32::from(IRQ);
     let pass = g.row(pass);
     log!(
-        "S1P_TICK_HOLDOFF core={C} prio={prio} pass={pass} ipr={ipr:#x} spin_ipsr={spin_ipsr} trials={TRIALS} done={done} held={held} delay_min_cyc={dmin} delay_max_cyc={dmax} lo={lo} hi={hi}\n"
+        "S1P_TICK_HOLDOFF core={C} prio={prio} fw={pass} ipr={ipr:#x} spin_ipsr={spin_ipsr} trials={TRIALS} done={done} held={held} delay_min_cyc={dmin} delay_max_cyc={dmax} lo={lo} hi={hi}\n"
     )
     .ok();
     quiet(systick);
@@ -362,7 +362,7 @@ fn primask<const C: u8>(g: &mut Group, systick: &mut SysTick<C>, clocks: &Clocks
     }
     let pass = g.row(started && held == TRIALS && inside == TRIALS);
     log!(
-        "S1P_TICK_PRIMASK core={C} pass={pass} trials={TRIALS} held={held} delay_min_cyc={dmin} delay_max_cyc={dmax} lo={lo} hi={hi}\n"
+        "S1P_TICK_PRIMASK core={C} fw={pass} trials={TRIALS} held={held} delay_min_cyc={dmin} delay_max_cyc={dmax} lo={lo} hi={hi}\n"
     )
     .ok();
     quiet(systick);
@@ -382,7 +382,7 @@ fn stop<const C: u8>(g: &mut Group, systick: &mut SysTick<C>, clocks: &Clocks) {
     let c2 = count();
     let pass = g.row(started && c0 >= 5 && csr == 0 && c1 - c0 <= 1 && c2 == c1);
     log!(
-        "S1P_TICK_STOP core={C} pass={pass} before={c0} csr={csr:#x} extra={} later={}\n",
+        "S1P_TICK_STOP core={C} fw={pass} before={c0} csr={csr:#x} extra={} later={}\n",
         c1 - c0,
         c2 - c1
     )
@@ -404,7 +404,7 @@ fn stop_pending<const C: u8>(g: &mut Group, systick: &mut SysTick<C>, clocks: &C
     let c1 = count();
     let pass = g.row(started && was_pending && c1 - c0 == 1);
     log!(
-        "S1P_TICK_STOP_PENDING core={C} pass={pass} pending={} ran={}\n",
+        "S1P_TICK_STOP_PENDING core={C} fw={pass} pending={} ran={}\n",
         u8::from(was_pending),
         c1 - c0
     )
@@ -425,7 +425,7 @@ pub fn warm_control<const C: u8>(systick: &mut SysTick<C>) -> bool {
     let taken = count() - c0;
     let pass = set && taken == 1;
     log!(
-        "S1P_TICK_WARM_CONTROL core={C} pass={} pending={} taken={taken}\n",
+        "S1P_TICK_WARM_CONTROL core={C} fw={} pending={} taken={taken}\n",
         u8::from(pass),
         u8::from(set)
     )

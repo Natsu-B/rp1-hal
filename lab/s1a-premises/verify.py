@@ -11,19 +11,22 @@ Only the UART0 bytes received after the boot's one force-boot end event are judg
 chunks after it, kept whole), exactly as lab/i2c-target/verify-v7.py does; a capture without
 that event, with a failed force-boot or with a byte that has no receive time fails.
 
-Three verdicts, each PASS, FAIL or UNPROVEN, then one line
-`S1P_VERIFY result=PASS|FAIL|UNPROVEN p1=... p2=... scmi=... end=1`; the result is FAIL if
-any verdict is FAIL, PASS if all are PASS, else UNPROVEN. A row without its data is never a
-pass. Exit status 0 unless the result is FAIL or the input cannot be read.
+Three verdicts, each PASS, FAIL or UNPROVEN, then `S1P_P2_FOR_S1A <meaning>` and one line
+`S1P_VERIFY result=PASS|FAIL|UNPROVEN p1=... p2=... scmi=... faults=N end=1`; the result is
+FAIL if any verdict is FAIL or any fault was seen (`S1P_PROC1_TIMEOUT`, an `error=` field,
+panic/fault, a client reply with completed=0), PASS if all are PASS, else UNPROVEN. A row
+without its data is never a pass, and a missing row never hides a violation of another one.
+Exit status 0 unless the result is FAIL or the input cannot be read.
 
 - P1: the SysTick rows on both cores (`S1P_TICK_*`), bounds recomputed here.
 - SCMI: Linux's SCMI requests kept being answered during the rows.
-- P2: the store-order premise, per shape (SA, AS, R, EV) and direction. A shape is FALSIFIED
-  when its barrier row saw the later store without the earlier one, PROVEN when its barrier
-  row is clean and covered and its control row (barrier omitted) did show the race, UNPROVEN
-  when the control never showed it (the probe could not have seen a violation), INVALID when
-  the barrier row lost trials, missed its coverage or its detector row (program order
-  swapped) saw nothing.
+- P2: the store-order premise, per shape (SA, AS, AF, R, EV) and direction. FALSIFIED: the
+  barrier row saw the later store without the earlier one (P2 FAIL, also when other rows are
+  missing). MISSING: a row of the shape is absent. INVALID: the barrier row lost trials, missed
+  its outcome coverage, or the detector row (program order swapped) saw nothing. UNCOVERED: the
+  measured phase of the barrier or control row left a 1-cycle bin of the window below
+  PHASE_MIN. PROVEN: clean, covered, and the control row (barrier omitted) did show the race.
+  UNPROVEN: the control never showed it. P2 PASS needs every shape PROVEN in both directions.
 """
 import argparse
 import json
@@ -50,19 +53,24 @@ SPINNER_IRQ = {0: 26, 1: 27}
 SCMI_MAX_MS = 30.0
 SCMI_SATURATED = 65_535
 # P2 sizes and coverage bounds.
-OFFSETS = 2 * 96 + 1
-REPS = 256
+OFFSETS = 2 * 128 + 1
+REPS = 192
 P2_TRIALS = OFFSETS * REPS
 MP_COVERED_MIN = 1_000
 R_CLASS_MIN = 100
+# Phase coverage: every 1-cycle bin of the measured phase within +-PHASE_WINDOW of the zero
+# phase is hit at least PHASE_MIN times in the row.
+PHASE_WINDOW = 200
+PHASE_MIN = 16
 SHAPES = {
-    # shape: (barrier, control, detector or None)
+    # shape: (barrier, control, detector)
     "SA": ("MP_SA", "MP_SA_CTL", "MP_SA_SWAP"),
     "AS": ("MP_AS", "MP_AS_CTL", "MP_AS_SWAP"),
+    "AF": ("MP_AF", "MP_AF_CTL", "MP_AF_SWAP"),
     "R": ("R", "R_CTL", "R_SWAP"),
-    "EV": ("EV", "EV_CTL", None),
+    "EV": ("EV", "EV_CTL", "EV_SWAP"),
 }
-INFO_ROWS = ("MP_AS_DSB",)
+INFO_ROWS = ("MP_AS_DSB", "R_SWAP_GAP")
 ROW_NAMES = [name for shape in SHAPES.values() for name in shape if name] + list(INFO_ROWS)
 DIRS = ("01", "10")
 CLIENT_ROWS = (1, 2, 3, 4)
@@ -283,54 +291,75 @@ def judge_scmi(log, report):
 
 
 def judge_p2(lines, report):
-    rows = {}
+    """FAIL first (a violation in any barrier row that is present, a stale set-up word), then
+    UNPROVEN for anything missing, uncovered or silent; PASS only when every shape is PROVEN."""
+    rows, phases, extras = {}, {}, {}
     for name in ROW_NAMES:
         for d in DIRS:
             rows[name, d] = one(lines, "S1P_ORDER", report, row=name, dir=d)
-    if any(f is None for f in rows.values()):
-        return "UNPROVEN"
-    end = one(lines, "S1P_ORDER_END", report)
-    setup = sum(num(f, "setup") for f in rows.values())
-    short = [f"{n}/{d}" for (n, d), f in rows.items() if num(f, "trials") != P2_TRIALS]
-    for (name, d), f in rows.items():
-        report.say(f"S1P_P2_ROW {name} dir={d} viol={f['viol']} first_viol_offset={f['first_viol_offset']}"
-                   + "".join(f" {k}={f[k]}" for k in ("covered", "lost", "fo", "fn", "un", "uo", "other") if k in f))
+            phases[name, d] = one(lines, "S1P_PHASE", report, row=name, dir=d)
+            extras[name, d] = one(lines, "S1P_ORDER_R" if name.startswith("R") else "S1P_ORDER_MP",
+                                  report, row=name, dir=d)
+    present = {key: f for key, f in rows.items() if f is not None}
+    setup = sum(num(f, "setup") for f in present.values())
+    for (name, d), f in present.items():
+        extra = extras[name, d] or {}
+        phase = phases[name, d] or {}
+        report.say(f"S1P_P2_ROW {name} dir={d} trials={f['trials']} viol={f['viol']}"
+                   f" viol_phase={f.get('viol_phase')} gap_x_insn={f.get('gap_x_insn')} gap_y_insn={f.get('gap_y_insn')}"
+                   f" x_cyc={f.get('x_cyc_min')}..{f.get('x_cyc_max')} phase_min_hits={phase.get('min_hits')}"
+                   f" phase_below={phase.get('below')}"
+                   + "".join(f" {k}={extra[k]}" for k in ("covered", "lost", "fo", "fn", "un", "uo", "other") if k in extra))
     verdicts = []
     for shape, (barrier, control, detector) in SHAPES.items():
         for d in DIRS:
-            b, c = rows[barrier, d], rows[control, d]
-            det = rows[detector, d] if detector else None
-            if num(b, "viol") > 0:
+            b, c, det = rows[barrier, d], rows[control, d], rows[detector, d]
+            bx, bp, cp = extras[barrier, d], phases[barrier, d], phases[control, d]
+            if b is not None and num(b, "viol") > 0:
                 state = "FALSIFIED"
-            elif barrier.startswith("R"):
-                state = "INVALID" if (num(b, "fo") < R_CLASS_MIN or num(b, "un") < R_CLASS_MIN
-                                      or num(b, "other") > 0) else None
+            elif None in (b, c, det, bx, bp, cp):
+                state = "MISSING"
+            elif (num(b, "trials") != P2_TRIALS or num(c, "trials") != P2_TRIALS
+                  or (shape == "R" and (min(num(bx, "fo"), num(bx, "fn"), num(bx, "un")) < R_CLASS_MIN
+                                        or num(bx, "other") > 0))
+                  or (shape != "R" and (num(bx, "lost") > 0 or num(bx, "covered") < MP_COVERED_MIN))
+                  or num(det, "viol") == 0):
+                state = "INVALID"
+            elif any(num(p, "below") > 0 or num(p, "min_hits") < PHASE_MIN or num(p, "window") != PHASE_WINDOW
+                     for p in (bp, cp)):
+                state = "UNCOVERED"
             else:
-                state = "INVALID" if (num(b, "lost") > 0 or num(b, "covered") < MP_COVERED_MIN) else None
-            if state is None and det is not None and num(det, "viol") == 0:
-                state = "INVALID"
-            if state is None and num(b, "trials") != P2_TRIALS:
-                state = "INVALID"
-            if state is None:
                 state = "PROVEN" if num(c, "viol") > 0 else "UNPROVEN"
             verdicts.append(state)
-            report.say(f"S1P_P2_SHAPE shape={shape} dir={d} status={state} barrier_viol={b['viol']}"
-                       f" control_viol={c['viol']} detector_viol={det['viol'] if det else 'none'}")
+            report.say(f"S1P_P2_SHAPE shape={shape} dir={d} status={state}"
+                       f" barrier_viol={b['viol'] if b else 'missing'} control_viol={c['viol'] if c else 'missing'}"
+                       f" detector_viol={det['viol'] if det else 'missing'}"
+                       f" phase_min_hits={bp.get('min_hits') if bp else 'missing'}/{cp.get('min_hits') if cp else 'missing'}")
     for name in INFO_ROWS:
         for d in DIRS:
-            report.say(f"S1P_P2_INFO {name} dir={d} viol={rows[name, d]['viol']} (DSB alone after an APB"
-                       " store: not part of the premise)")
+            f = rows[name, d]
+            report.say(f"S1P_P2_INFO {name} dir={d} viol={f['viol'] if f else 'missing'} (not part of the premise)")
     if setup:
         report.say(f"S1P_DETAIL p2_setup_stale={setup} (the trial set-up is MP_AS with readback and DSB)")
         return "FAIL"
     if "FALSIFIED" in verdicts:
         return "FAIL"
-    if end is None or end.get("alive") != "1" or short:
-        report.say(f"S1P_DETAIL p2_incomplete short={short}")
+    end = one(lines, "S1P_ORDER_END", report)
+    if end is None or end.get("completed") != "1" or len(present) != len(rows):
+        report.say("S1P_DETAIL p2_incomplete")
         return "UNPROVEN"
     if all(v == "PROVEN" for v in verdicts):
         return "PASS"
     return "UNPROVEN"
+
+
+# What each P2 result means for S1a (decided before data, in the hardware bounds).
+MEANING = {
+    "FAIL": "the_gate_store_order_is_redesigned_before_S1a",
+    "UNPROVEN": "not_a_pass:S1a_only_with_the_premise_carried_as_H,the_pin_check_mandatory,"
+                "a_reviewed_bus-structure_argument;row_stays_open",
+    "PASS": "every_shape_proven_in_both_directions_with_its_controls_firing",
+}
 
 
 def verify(log):
@@ -344,23 +373,29 @@ def verify(log):
     scmi = judge_scmi(log, report)
     p2 = judge_p2(lines, report)
     end = one(lines, "S1P_END", report)
-    replies = []
+    incomplete = []
     for row in (*CLIENT_ROWS, 255):
         try:
             text = (log / f"row-{row}.txt").read_text(errors="replace")
         except OSError:
             text = ""
-        replies.append(re.search(rf"^S1P_REPLY row={row} pass=(\S+)$", text, re.M))
+        reply = re.search(rf"^S1P_REPLY row={row} completed=([01]) flagged=([01])$", text, re.M)
+        if reply is None:
+            incomplete.append(f"row {row}: no reply")
+        elif reply[1] != "1":
+            # The firmware did not finish the group (a core stopped answering): a failed run.
+            faults.append(f"S1P_REPLY row={row} completed=0")
     if faults:
         report.say("S1P_DETAIL fault_lines " + " | ".join(faults[:5]))
-        p1 = "FAIL" if p1 == "PASS" else p1
-    if end is None or not all(replies):
-        report.say("S1P_DETAIL incomplete: S1P_END or a client reply is missing")
+    if end is None or incomplete:
+        report.say("S1P_DETAIL incomplete: " + "; ".join(incomplete or ["no S1P_END"]))
         p1 = "UNPROVEN" if p1 == "PASS" else p1
         p2 = "UNPROVEN" if p2 == "PASS" else p2
     verdicts = (p1, p2, scmi)
-    result = "FAIL" if "FAIL" in verdicts else "PASS" if all(v == "PASS" for v in verdicts) else "UNPROVEN"
-    report.say(f"S1P_VERIFY result={result} p1={p1} p2={p2} scmi={scmi} end=1")
+    result = ("FAIL" if faults or "FAIL" in verdicts
+              else "PASS" if all(v == "PASS" for v in verdicts) else "UNPROVEN")
+    report.say(f"S1P_P2_FOR_S1A {MEANING[p2]}")
+    report.say(f"S1P_VERIFY result={result} p1={p1} p2={p2} scmi={scmi} faults={len(faults)} end=1")
     return report.lines, result
 
 

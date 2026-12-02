@@ -54,14 +54,6 @@ pub fn sev() {
     }
 }
 
-#[inline(always)]
-pub fn wfe() {
-    #[cfg(target_arch = "arm")]
-    unsafe {
-        core::arch::asm!("wfe", options(nostack, preserves_flags));
-    }
-}
-
 /// `n` turns of a two-instruction loop (at least one).
 #[inline(always)]
 pub fn delay(n: u32) {
