@@ -234,6 +234,30 @@ dead:
 }
 
 #[test]
+fn an_exclusive_uses_the_shifted_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let asm = LEAF.replace(
+        "    movw ip, #0x9999\n    movt ip, #0x1000\n    bx ip",
+        "    movw r1, #0x2000\n    movt r1, #0x1000\n    lsr.w r2, r1, #2\n    ldrex r0, [r2]\n    clrex\n    bx lr",
+    );
+    let elf = link(dir.path(), &asm, [0; 4]);
+    let error = check_image(&elf).unwrap_err().to_string();
+    let shifted = 0x1000_2000u32 >> 2;
+    assert!(
+        error.contains("cannot be proven to target private DSRAM")
+            && error.contains(&format!("target=Some({shifted})")),
+        "{error}"
+    );
+
+    // Shifting this constant produces the start of private DSRAM.
+    let private = asm
+        .replace("#0x2000", "#0x8000")
+        .replace("#0x1000", "#0x4000");
+    let elf = link(dir.path(), &private, [0; 4]);
+    assert_eq!(check_image(&elf).unwrap().exclusive_instructions, 1);
+}
+
+#[test]
 fn executable_sections_hold_nothing_outside_a_function() {
     // Code without a sized symbol is refused, so the filter cannot hide it.
     let unsized_code = format!(
