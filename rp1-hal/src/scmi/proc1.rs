@@ -177,9 +177,14 @@ pub(crate) fn publish_parked(h: &Handshake, epoch: u32) {
 }
 
 /// proc0's part of the generated `__rp1_scmi_park` when proc1 serves: [`publish_parked`].
+///
+/// # Safety
+/// Only on proc0, from its park (rp1-rt's panic or fault park, after `mask_for_park`): proc0
+/// never returns to its `prepare` or `start` in this epoch. Anywhere else it would cancel a
+/// start that proc0 still completes.
 #[doc(hidden)]
 #[inline]
-pub fn proc0_parked() {
+pub unsafe fn proc0_parked() {
     publish_parked(&HANDSHAKE, epoch());
 }
 

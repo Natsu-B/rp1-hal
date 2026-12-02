@@ -370,11 +370,11 @@ fn scmi_priority(d: &metadata::Declaration) -> &'static str {
 /// calls it), whose bodies are rp1-hal's, and the check that proc1 has an entry.
 fn scmi_code(d: &metadata::Declaration) -> String {
     let mut s = String::from(
-        "/// What a parked core does for SCMI besides IRQ57 (rp1-rt).\n#[doc(hidden)]\n#[unsafe(no_mangle)]\nfn __rp1_scmi_park() {",
+        "/// What a parked core does for SCMI besides IRQ57 (rp1-rt).\n#[doc(hidden)]\n#[unsafe(no_mangle)]\nunsafe fn __rp1_scmi_park() {",
     );
     if d.scmi_core() == 1 {
         s.push_str(
-            "\nif ::rp1_rt::status::__core() != 0 { unsafe { ::rp1_rt::interrupt::__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8) } } else { ::rp1_hal::scmi::__vector::proc0_parked() }\n}\n\
+            "\nif ::rp1_rt::status::__core() != 0 { unsafe { ::rp1_rt::interrupt::__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8) } } else { unsafe { ::rp1_hal::scmi::__vector::proc0_parked() } }\n}\n\
              #[unsafe(export_name = \"__rp1_scmi_relay\")]\n#[::rp1_rt::resident(isram)]\n\
              unsafe extern \"C\" fn relay_handler() { unsafe { ::rp1_hal::scmi::__vector::proc0_relay() } }\n\
              #[unsafe(export_name = \"__rp1_scmi_proc1_server\")]\n#[::rp1_rt::resident]\n#[inline(never)]\n\

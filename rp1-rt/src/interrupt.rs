@@ -561,13 +561,17 @@ fn scmi_line() -> u8 {
 /// generated code defines `__rp1_scmi_park`, empty when proc0 serves; with LTO the call then
 /// folds away. A separate call, not part of `mask_for_park`, whose code stays that of an image
 /// without it.
+///
+/// # Safety
+/// Only from a park, after [`mask_for_park`]: the parked context never resumes.
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[inline(always)]
-pub(crate) fn park_other_scmi_line() {
+pub(crate) unsafe fn park_other_scmi_line() {
     unsafe extern "Rust" {
-        safe fn __rp1_scmi_park();
+        // On proc0 it tells a waiting proc1 that this epoch's start will not finish.
+        fn __rp1_scmi_park();
     }
-    __rp1_scmi_park();
+    unsafe { __rp1_scmi_park() };
 }
 
 /// For the generated `__rp1_scmi_park`: promotes this core's SCMI `line` to the fault priority

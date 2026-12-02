@@ -1,0 +1,19 @@
+error[E0603]: function `__rp1_scmi_park` is private
+   --> $CASE:16:20
+    |
+ 16 | fn cancel() { rp1::__rp1_scmi_park(); }
+    |                    ^^^^^^^^^^^^^^^ private function
+    |
+note: the function `__rp1_scmi_park` is defined here
+   --> $GENERATED:230:1
+    |
+230 | unsafe fn __rp1_scmi_park() {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0133]: call to unsafe function `__rp1_scmi_park` is unsafe and requires unsafe block
+  --> $CASE:16:15
+   |
+16 | fn cancel() { rp1::__rp1_scmi_park(); }
+   |               ^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior

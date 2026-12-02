@@ -811,7 +811,7 @@ fn scmi_serving_core_is_wired_by_the_generated_code() {
         "pub platform: ::rp1_hal::platform::Token<::rp1_rt::Proc1>,",
         "Scmi::<::rp1_rt::Proc1>::__start(::rp1_hal::scmi::Priority::Seven)",
         "__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8)",
-        "else { ::rp1_hal::scmi::__vector::proc0_parked() }",
+        "else { unsafe { ::rp1_hal::scmi::__vector::proc0_parked() } }",
         "InitError<::rp1_hal::platform::ScmiNotReady>",
         r#"export_name = "__rp1_scmi_relay")]
 #[::rp1_rt::resident(isram)]"#,
@@ -830,7 +830,7 @@ fn scmi_serving_core_is_wired_by_the_generated_code() {
     ] {
         assert!(proc0.contains(text), "{text}");
     }
-    assert!(proc0.contains("fn __rp1_scmi_park() {}"));
+    assert!(proc0.contains("unsafe fn __rp1_scmi_park() {}"));
     for absent in [
         "pub scmi:",
         "__vector",
@@ -933,6 +933,13 @@ fn main() {{}}
         &format!(
             "{main1}#[rp1_rt::interrupt(proc1)]\nfn IO_BANK1() {{}}\n#[rp1_rt::interrupt(proc0)]\nfn PROC_MISC() {{}}\nfn main() {{}}"
         ),
+        false,
+    );
+    // proc0's park notification cancels the epoch's start: application code cannot send it.
+    case(
+        "scmi_park_hook_not_callable",
+        &proc1,
+        &format!("{main0}{main1}fn cancel() {{ rp1::__rp1_scmi_park(); }}\nfn main() {{}}"),
         false,
     );
     case(
