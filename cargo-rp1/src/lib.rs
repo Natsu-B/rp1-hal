@@ -938,9 +938,9 @@ fn validate_regions(note: &Note<'_>) -> Result<()> {
 
 /// Rejects code that computes a constant address in `gap`: shared SRAM the linker has not
 /// allocated, between the image end and the fixed scratch floor. Constants are followed through
-/// `mov`/`movw`/`movt`/`add`/`sub` and PC-relative literal loads, so `floor - 0x100` is caught as
-/// well as a plain literal. Heuristic, fails open: an address formed in another way (or folded
-/// to a value inside the image) is not seen.
+/// moves, immediate arithmetic and shifts, and PC-relative literal loads, so `floor - 0x100`
+/// is caught as well as a plain literal. Heuristic, fails open: an address formed in another
+/// way (or folded to a value inside the image) is not seen.
 pub fn check_raw_scratch(
     text: &str,
     read_word: impl Fn(u32) -> Option<u32>,
@@ -995,6 +995,17 @@ fn immediate(s: &str) -> Option<u32> {
         u32::from_str_radix(n, 16).ok()
     } else {
         s.parse().ok()
+    }
+}
+/// Thumb immediate shifts have a 32-bit result. RRX and register shifts stay unknown.
+fn immediate_shift(op: &str, value: u32, amount: &str) -> Option<u32> {
+    let amount = immediate(amount)?;
+    match op {
+        "lsl" if amount < 32 => Some(value << amount),
+        "lsr" if (1..=32).contains(&amount) => Some(value.checked_shr(amount).unwrap_or(0)),
+        "asr" if (1..=32).contains(&amount) => Some(((value as i32) >> amount.min(31)) as u32),
+        "ror" if (1..32).contains(&amount) => Some(value.rotate_right(amount)),
+        _ => None,
     }
 }
 fn target(args: &str) -> Option<u32> {
@@ -1125,6 +1136,23 @@ fn propagate(
                     if let Some(r) = dest {
                         state[r] = match parts.as_slice() {
                             [_, source] => immediate(source).or_else(|| state[reg(source)?]),
+                            // GNU objdump can print immediate shifts as a shifted MOV.
+                            [_, source, shift] if op != "movw" => (|| {
+                                let (op, amount) = shift.split_once(char::is_whitespace)?;
+                                immediate_shift(op, state[reg(source)?]?, amount)
+                            })(),
+                            _ => None,
+                        };
+                    }
+                }
+                "lsl" | "lsls" | "lsr" | "lsrs" | "asr" | "asrs" | "ror" | "rors" => {
+                    if let Some(r) = dest {
+                        state[r] = match parts.as_slice() {
+                            [_, source, amount] => {
+                                reg(source).and_then(|s| state[s]).and_then(|value| {
+                                    immediate_shift(op.trim_end_matches('s'), value, amount)
+                                })
+                            }
                             _ => None,
                         };
                     }
@@ -1599,10 +1627,27 @@ mod tests {
     }
 
     #[test]
-    fn shifted_move_does_not_prove_an_exclusive_address() {
+    fn shifted_exclusive_operands_use_the_shift_result() {
         let text = "00001000 <f>:\n1000: movw r1, #0x2000\n1004: movt r1, #0x1000\n1008: mov.w r2, r1, lsl #1\n100c: ldrex r0, [r2]\n1010: bx lr\n";
-        let error = check_exclusives(text, |_| None).unwrap_err().to_string();
-        assert!(error.contains("cannot be proven to target private DSRAM"));
+        for (shift, address) in [
+            ("mov.w r2, r1, lsl #1", Some(0x2000_4000)),
+            ("lsl.w r2, r1, #1", Some(0x2000_4000)),
+            ("mov.w r2, r1, asr #32", Some(0)),
+            ("mov.w r2, r1, ror #1", Some(0x0800_1000)),
+            ("mov.w r2, r1, rrx", None),
+            ("lsl.w r2, r1, r3", None),
+        ] {
+            let text = text.replace("mov.w r2, r1, lsl #1", shift);
+            let error = check_exclusives(&text, |_| None).unwrap_err().to_string();
+            assert!(
+                error.contains("cannot be proven to target private DSRAM"),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("target={address:?}")),
+                "{shift}: {error}"
+            );
+        }
         let unshifted = text.replace(", lsl #1", "");
         assert_eq!(check_exclusives(&unshifted, |_| None).unwrap(), 1);
     }
