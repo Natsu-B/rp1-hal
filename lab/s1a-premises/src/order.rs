@@ -30,7 +30,7 @@ pub const PAD_NEUTRAL: u32 = 0x56;
 pub const PAD_STORED: u32 = 0x57;
 
 /// The phase: step `o` in [-OFFSETS, OFFSETS] and the repetition `r` ask for a delay of
-/// `c = 2 o + (r mod 2)` cycles of proc0 behind proc1 (proc1 behind proc0 when negative). The
+/// `c = 5 o / 2 + (r mod 2)` cycles of proc0 behind proc1 (proc1 behind proc0 when negative). The
 /// core that waits takes `BASE + |c| / 4` turns (a turn is 4 cycles) and `|c| mod 4`
 /// single-cycle instructions, the other `BASE` turns and none. The phase that really occurred is
 /// measured (the stamps); this only spreads it.
@@ -374,23 +374,24 @@ const NOP: u32 = u32::MAX;
 /// (turns, fine) of `core` for the requested delay `c` (cycles of proc0 behind proc1).
 fn delay_of(c: i32, core: usize, k: u32) -> (u32, u32) {
     let mine = if core == 0 { c } else { -c };
-    // proc1 also waits a dither of 0..31 cycles drawn from the trial number. Without it the
-    // phase was a fixed function of c (the start handshake's phase follows the previous trials),
-    // so the same c always gave the same phase and some phases never occurred (second
-    // diagnostic: a 6-cycle gap every 26 cycles). The phase is measured, so the dither only
-    // spreads it.
-    let dither = if core == 1 { dither(k) } else { 0 };
-    let cycles = mine.max(0) as u32 + dither;
+    // A dither v of -32..31 cycles drawn from the trial number: proc1 waits v more when it is
+    // positive, proc0 -v more when it is negative. Without it the phase was a fixed function of
+    // c (the start handshake's phase follows the previous trials), so the same c always gave
+    // the same phase and some phases never occurred (second diagnostic: a 6-cycle gap every 26
+    // cycles, holes up to 20 cycles). The phase is measured, so the dither only spreads it.
+    let v = dither(k) as i32 - 32;
+    let extra = if core == 1 { v.max(0) } else { (-v).max(0) } as u32;
+    let cycles = mine.max(0) as u32 + extra;
     (BASE + cycles / 4, cycles % 4)
 }
 
-/// 0..31 from the trial number (a xorshift step): the same on every run, independent of c.
+/// 0..63 from the trial number (a xorshift step): the same on every run, independent of c.
 fn dither(k: u32) -> u32 {
     let mut x = k.wrapping_mul(0x9e37_79b9) | 1;
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
-    x >> 27
+    x >> 26
 }
 
 /// This core's role in a trial. `x_core` is X's core.
@@ -707,7 +708,9 @@ pub fn coordinate(stop_seq: u32) -> Outcome {
             for rep in 0..REPS {
                 for offset in -OFFSETS..=OFFSETS {
                     k += 1;
-                    let c = 2 * offset + (rep % 2) as i32;
+                    // 2.5 cycles per step (+-321 cycles): the second diagnostic reached only
+                    // about +190 on one side of the window.
+                    let c = 5 * offset / 2 + (rep % 2) as i32;
                     let result = trial(index as u32, dir, c, k);
                     let now = cycles();
                     tally.elapsed += u64::from(now.wrapping_sub(prev) & 0xff_ffff);
