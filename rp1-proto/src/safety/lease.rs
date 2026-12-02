@@ -115,10 +115,13 @@ pub enum Reason {
     Disarm = 2,
     /// A core reported a trip.
     Latch = 3,
-    /// The link, a core's state, a progress deadline or the pin audit failed.
+    /// The link, a core's state or a progress deadline failed.
     Conditions = 4,
     /// The owner did not prepare in time.
     PrepareTimeout = 5,
+    /// A pin's CTRL or PAD did not read back as the gate wrote it (rp1-hal refines
+    /// `Conditions` into this when its pin audit failed).
+    PinAudit = 6,
 }
 impl Reason {
     pub const fn from_word(word: u32) -> Option<Self> {
@@ -128,6 +131,7 @@ impl Reason {
             3 => Self::Latch,
             4 => Self::Conditions,
             5 => Self::PrepareTimeout,
+            6 => Self::PinAudit,
             _ => return None,
         })
     }
