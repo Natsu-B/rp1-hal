@@ -548,16 +548,43 @@ pub(crate) fn mask_for_park() {
     crate::cpu::sync();
 }
 
-/// This core's SCMI line: IRQ57 on either core, enabled only on proc0, which serves. With
-/// `unstable-scmi-proc1`, proc1 serves on IO_BANK1's line and proc0's IRQ57 is the relay.
+/// IRQ57: proc0's SCMI line (the server, or the relay when proc1 serves). proc1 never enables it.
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[inline(always)]
 fn scmi_line() -> u8 {
-    #[cfg(feature = "unstable-scmi-proc1")]
-    if crate::status::core() != 0 {
-        return crate::pac::Interrupt::IO_BANK1 as u8;
-    }
     crate::pac::Interrupt::PROC_MISC as u8
+}
+
+/// After [`mask_for_park`]: the image's other SCMI line, as its declaration binds it
+/// (`services.scmi.core`, rp1-build), IO_BANK1's on proc1 when proc1 serves. The generated code
+/// defines `__rp1_scmi_park`, empty when proc0 serves; with LTO the call then folds away. A
+/// separate call, not part of `mask_for_park`, whose code stays that of an image without it.
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+#[inline(always)]
+pub(crate) fn park_other_scmi_line() {
+    unsafe extern "Rust" {
+        safe fn __rp1_scmi_park();
+    }
+    __rp1_scmi_park();
+}
+
+/// For the generated `__rp1_scmi_park`: promotes this core's SCMI `line` to the fault priority
+/// if it is enabled and not active, as a park does with IRQ57. It reads and writes the NVIC
+/// itself instead of calling the park's own promotion, so that `mask_for_park` stays its only
+/// caller and compiles as in an image without this function.
+///
+/// # Safety
+/// Only from a parking context on RP1, with BASEPRI already masking the control priorities.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn __keep_scmi_on_park(line: u8) {
+    const IABR: usize = 0xe000_e300;
+    let (bank, bit) = (irq_bank_offset(line), irq_bit(line));
+    let read = |base: usize| unsafe { ((base + bank) as *const u32).read_volatile() } & bit != 0;
+    if read(ISER) && !read(IABR) {
+        let ipr = (IPR + usize::from(line)) as *mut u8;
+        unsafe { ipr.write_volatile(priority::encode(priority::FAULT)) };
+    }
 }
 
 #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]

@@ -3,7 +3,7 @@
 
 The handler runs as user code on plain memory that holds the registers' normal values. PROC_EVENTS
 does not clear there, so every request also takes the 4 instructions that pend the next entry.
-With `--relay`, IRQ57 is proc0's relay to proc1's server (rp1-hal `unstable-scmi-proc1`): one entry
+With `--relay`, IRQ57 is proc0's relay to proc1's server (`services.scmi.core = "proc1"`): one entry
 with a request (it relays, resets the streak and, as above, pends the next entry) and one without.
 Needs qemu-arm, arm-none-eabi-gcc and the Python package capstone.
 """
@@ -76,7 +76,8 @@ class Image:
         names = subprocess.check_output(["arm-none-eabi-nm", path], text=True).splitlines()
         symbols = {p[2]: int(p[0], 16) for p in map(str.split, names) if len(p) == 3}
         self.handler = symbols["__rp1_p0_PROC_MISC"] | 1
-        (self.state,) = [a for n, a in symbols.items() if re.search(r"4scmi3irq5STATE$", n)]
+        # The server's state: proc0's (`scmi::irq`) or, when proc1 serves, proc1's (`scmi::proc1`).
+        (self.state,) = [a for n, a in symbols.items() if re.search(r"4scmi(3irq|5proc1)5STATE$", n)]
         # The clock table starts with the name of clock 0.
         self.table = self.find(struct.pack("<II", self.find(b"uart_apb"), 8))
 

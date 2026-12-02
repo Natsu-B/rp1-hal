@@ -28,10 +28,8 @@ impl Event for ProcEvents {
 /// The relay's force on proc1: IO_BANK1 `PROC1_INTF` bit 0, set by proc0's relay for each
 /// request ([`super::relay`]). Acknowledged through the CLR alias before the server reads the
 /// channel, so a force set after the acknowledgement enters again.
-#[cfg(any(test, feature = "unstable-scmi-proc1"))]
 pub(crate) struct RelayForce;
 
-#[cfg(any(test, feature = "unstable-scmi-proc1"))]
 impl Event for RelayForce {
     fn take(&mut self, r: &mut impl Registers) -> bool {
         if !self.pending(r) {

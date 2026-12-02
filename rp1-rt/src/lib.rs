@@ -16,9 +16,10 @@
 //! STATIC. IRQ53 has priority 0. MemManage, BusFault and UsageFault have priority 1.
 //! When a context parks, the runtime promotes an enabled, inactive IRQ57 to
 //! priority 1 so it can still service SCMI. A parked context that interrupted
-//! an active IRQ57 leaves SCMI suspended until reload. With the lab feature
-//! `unstable-scmi-proc1` proc1 serves SCMI on IO_BANK1's line, and a parked proc1 promotes that
-//! line instead; proc0's IRQ57 is then the relay to it.
+//! an active IRQ57 leaves SCMI suspended until reload. When the declaration names proc1 as the
+//! SCMI serving core (rp1-build `services.scmi`), proc1 serves on IO_BANK1's line and a parked
+//! proc1 promotes that line as well; proc0's IRQ57 is then the relay to it. The generated code
+//! of the declaration does that part (`__rp1_scmi_park`).
 //!
 //! The default `default-panic-handler` feature installs the panic handler on bare-metal ARM.
 //! It calls [`status::record_panic`], sets BASEPRI to `0x40`, clears PRIMASK, and waits in

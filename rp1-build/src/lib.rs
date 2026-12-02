@@ -310,10 +310,11 @@ fn generate_with_layout(
 ) -> Result<Artifacts> {
     let note = wire::descriptor_with_layout(name, version, d, hash, source, shm)?;
     let layout = format!(
-        "__stack_size0 = {};\n__stack_size1 = {};\n__stack_margin0 = {};\n{}\n{}{}",
+        "__stack_size0 = {};\n__stack_size1 = {};\n__stack_margin0 = {};\n__stack_margin1 = {};\n{}\n{}{}",
         d.stack_size(0)?,
         d.stack_size(1)?,
-        metadata::Declaration::stack_margin(0),
+        d.stack_margin(0),
+        d.stack_margin(1),
         include_str!("../../rp1-rt/link.x"),
         custom_irq_assertions(d)?,
         include_str!("../../rp1-pac/irq.x")
@@ -323,7 +324,7 @@ fn generate_with_layout(
 }
 
 fn custom_irq_assertions(d: &metadata::Declaration) -> Result<String> {
-    let mut checks = String::new();
+    let mut checks = String::from(scmi_vectors(d));
     for (core, c) in [&d.proc0, &d.proc1].into_iter().enumerate() {
         checks.push_str(&format!(
             "PROVIDE(__rp1_p{core}_IO_BANK0_user = __rp1_default_irq);\n\
@@ -350,6 +351,59 @@ fn custom_irq_assertions(d: &metadata::Declaration) -> Result<String> {
         }
     }
     Ok(checks)
+}
+
+/// The SCMI priority of the declaration, as an `rp1_hal::scmi::Priority` expression.
+fn scmi_priority(d: &metadata::Declaration) -> &'static str {
+    if d.scmi_priority() == 7 {
+        "::rp1_hal::scmi::Priority::Seven"
+    } else {
+        "::rp1_hal::scmi::Priority::Six"
+    }
+}
+
+/// The code of the declared serving core (`services.scmi.core`) besides rp1-hal's IRQ57 server:
+/// what a parked core does for SCMI besides promoting IRQ57 (rp1-rt's `__rp1_scmi_park`, empty
+/// when proc0 serves, so that LTO folds it away), and when proc1 serves, the relay and proc1's
+/// server as resident functions (never inlined into a caller: a lab fixture that wraps a vector
+/// calls it), whose bodies are rp1-hal's, and the check that proc1 has an entry.
+fn scmi_code(d: &metadata::Declaration) -> String {
+    let mut s = String::from(
+        "/// What a parked core does for SCMI besides IRQ57 (rp1-rt).\n#[doc(hidden)]\n#[unsafe(no_mangle)]\nfn __rp1_scmi_park() {",
+    );
+    if d.scmi_core() == 1 {
+        s.push_str(
+            "\nif ::rp1_rt::status::__core() != 0 { unsafe { ::rp1_rt::interrupt::__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8) } }\n}\n\
+             #[unsafe(export_name = \"__rp1_scmi_relay\")]\n#[::rp1_rt::resident(isram)]\n\
+             unsafe extern \"C\" fn relay_handler() { unsafe { ::rp1_hal::scmi::__vector::proc0_relay() } }\n\
+             #[unsafe(export_name = \"__rp1_scmi_proc1_server\")]\n#[::rp1_rt::resident]\n#[inline(never)]\n\
+             unsafe extern \"C\" fn io_bank1_handler() { unsafe { ::rp1_hal::scmi::__vector::proc1_server() } }\n\
+             /// `#[entry(proc1)]` implements it: proc1's SCMI server starts in its generated resources.\n\
+             #[doc(hidden)]\n\
+             #[diagnostic::on_unimplemented(message = \"services.scmi core = \\\"proc1\\\" needs #[entry(proc1)]: proc1's SCMI server starts before its main\")]\n\
+             pub trait __Proc1Entry {}\n\
+             const _: () = { fn check<T: __Proc1Entry>() {} let _ = check::<Proc1Resources>; };\n",
+        );
+    } else {
+        s.push_str("}\n#[doc(hidden)]\npub trait __Proc1Entry {}\n");
+    }
+    s
+}
+
+/// The SCMI vectors of the declared serving core. rp1-hal names proc0's IRQ57 handler, the
+/// server, `__rp1_p0_PROC_MISC`, as before the declaration existed, so the default images keep
+/// its code. When proc1 serves, these assignments bind IRQ57 to the generated relay (resident
+/// ISRAM) and proc1's IO_BANK1 line to proc1's server; a linker-script assignment takes
+/// precedence over the object's definition, and the unreferenced server is not linked. `cargo rp1 check` checks the
+/// result against the NOTE's SERVICES record.
+fn scmi_vectors(d: &metadata::Declaration) -> &'static str {
+    if d.scmi_core() == 1 {
+        "/* services.scmi core = \"proc1\": proc0's IRQ57 relays, proc1's IO_BANK1 serves. */\n\
+         __rp1_p0_PROC_MISC = __rp1_scmi_relay;\n\
+         __rp1_p1_IO_BANK1 = __rp1_scmi_proc1_server;\n"
+    } else {
+        ""
+    }
 }
 
 fn resources(
@@ -714,10 +768,21 @@ fn resources(
         if has_link {
             s.push_str(&format!("pub link: link::Proc{index}LinkInit,\n"));
         }
+        if index == 1 && d.scmi_core() == 1 {
+            s.push_str(
+                "/// The SCMI server on proc1's IO_BANK1 line, started before `main` (`services.scmi`); \
+                 `Err` when it does not serve.\n\
+                 pub scmi: ::core::result::Result<::rp1_hal::scmi::Scmi<::rp1_rt::Proc1>, ::rp1_hal::platform::ScmiNotReady>,\n",
+            );
+        }
         if index == 0 {
             s.push_str("pub proc1: ::rp1_rt::Proc1Launcher,\n");
             if d.clock.authority == "rp1" {
-                s.push_str("pub platform: ::rp1_hal::platform::Token,\n");
+                writeln!(
+                    s,
+                    "pub platform: ::rp1_hal::platform::Token<::rp1_rt::Proc{}>,",
+                    d.scmi_core()
+                )?;
             }
         }
         let resource_init = if owner_kick {
@@ -809,8 +874,16 @@ fn resources(
                 let [r0, r1, r2] = d.linux_resets();
                 // The only clk_sys rate v0.1 accepts, also when the declaration leaves it out.
                 let sys_hz = d.clock.clk_sys_hz.unwrap_or(200_000_000);
-                s.push_str(&format!("platform: unsafe {{ ::rp1_hal::platform::Token::new(::rp1_hal::linux_blocks::LinuxBlocks::new([{r0:#x}, {r1:#x}, {r2:#x}]), {sys_hz}) }},\n"));
+                s.push_str(&format!("platform: unsafe {{ ::rp1_hal::platform::Token::new(::rp1_hal::linux_blocks::LinuxBlocks::new([{r0:#x}, {r1:#x}, {r2:#x}]), {sys_hz}, {}) }},\n", scmi_priority(d)));
             }
+        }
+        if index == 1 && d.scmi_core() == 1 {
+            // Last: the server starts once the other resources exist, before `main`.
+            writeln!(
+                s,
+                "scmi: unsafe {{ ::rp1_hal::scmi::Scmi::<::rp1_rt::Proc1>::__start({}) }},",
+                scmi_priority(d)
+            )?;
         }
         if startup_pin.is_some() {
             s.push_str("};\n");
@@ -836,11 +909,23 @@ fn resources(
         } else {
             "|_| Ok(())"
         };
-        s.push_str(&format!("pub mod platform {{\n/// Clocks, the blocks Linux owns, the log and a quiesced PCIe endpoint (`rp1_hal::platform`). proc0, once, before any driver; `start` on the result brings up the SCMI server and the link.\npub fn prepare(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token) -> ::core::result::Result<::rp1_hal::platform::Prepared, ::rp1_hal::platform::InitError> {{ token.prepare(core, {log}, |_| {{}}) }}\n/// [`prepare`] that runs `before_link` after the log, before the PCIe endpoint: lab only.\n#[cfg(feature = \"test-hooks\")]\n#[doc(hidden)]\npub fn __prepare_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token, before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) -> ::core::result::Result<::rp1_hal::platform::Prepared, ::rp1_hal::platform::InitError> {{ token.prepare(core, {log}, before_link) }}\n}}\n"));
+        let core = format!("::rp1_rt::Proc{}", d.scmi_core());
+        let error = if d.scmi_core() == 1 {
+            "::rp1_hal::platform::InitError<::rp1_hal::platform::ScmiNotReady>"
+        } else {
+            "::rp1_hal::platform::InitError"
+        };
+        let start = if d.scmi_core() == 1 {
+            "`start(launched, &mut p.wait_timer)` on the result waits for proc1's SCMI server and brings up the relay and the link"
+        } else {
+            "`start` on the result brings up the SCMI server and the link"
+        };
+        s.push_str(&format!("pub mod platform {{\n/// Clocks, the blocks Linux owns, the log and a quiesced PCIe endpoint (`rp1_hal::platform`). proc0, once, before any driver; {start}.\npub fn prepare(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<{core}>) -> ::core::result::Result<::rp1_hal::platform::Prepared<{core}>, {error}> {{ token.prepare(core, {log}, |_| {{}}) }}\n/// [`prepare`] that runs `before_link` after the log, before the PCIe endpoint: lab only.\n#[cfg(feature = \"test-hooks\")]\n#[doc(hidden)]\npub fn __prepare_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<{core}>, before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) -> ::core::result::Result<::rp1_hal::platform::Prepared<{core}>, {error}> {{ token.prepare(core, {log}, before_link) }}\n}}\n"));
     }
     if let Some(log) = &d.log {
         s.push_str(&format!("pub mod log {{\n#[unsafe(link_section=\".shared\")] static LOGGER: ::rp1_hal::logging::Logger = unsafe {{ ::rp1_hal::logging::Logger::new() }};\npub fn init(core: &mut ::rp1_rt::Proc0) -> Result<(),::rp1_hal::Error> {{ LOGGER.init(core,::rp1_hal::fugit::HertzU32::from_raw({})) }}\npub fn write(args: ::core::fmt::Arguments<'_>) -> ::core::fmt::Result {{ LOGGER.write(args) }}\npub fn dropped() -> u32 {{ ::rp1_hal::logging::dropped() }}\n}}\n",log.baudrate));
     }
+    s.push_str(&scmi_code(d));
     s.push_str("}\n");
     Ok(s)
 }

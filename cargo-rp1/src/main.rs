@@ -45,10 +45,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         report.link_page_bytes,
         report.exclusive_instructions
     );
-    if report.scmi_on_proc1 {
-        println!(
-            "STATIC: services scmi=proc1 relay=io_bank1.0 (rp1-hal unstable-scmi-proc1, lab only)"
-        );
+    if let Some(services) = report.services {
+        println!("STATIC: {}", cargo_rp1::services_line(services));
     }
     if let Some(resident) = &report.resident {
         println!(

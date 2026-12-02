@@ -20,9 +20,6 @@ test-hooks = []
 # Lab IRQ proof: the outermost Slot mask also calls a firmware-provided timing hook. Separate
 # because the calls grow every Slot user (a ping-test image no longer fits ISRAM with them).
 test-hooks-slot-timing = ["test-hooks"]
-# Set by rp1-hal's `unstable-scmi-proc1`: a parked proc1 keeps IO_BANK1's line, where proc1
-# serves SCMI, instead of IRQ57.
-unstable-scmi-proc1 = []
 
 [dependencies]
 rp1-pac = { path = "../rp1-pac", features = ["rt"] }

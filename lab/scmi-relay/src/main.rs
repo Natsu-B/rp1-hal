@@ -1,5 +1,5 @@
-//! proc1 serves SCMI and proc0's IRQ57 relays each request to it (rp1-hal's lab feature
-//! `unstable-scmi-proc1`). The fixture brackets both handlers with their own core's SysTick and
+//! proc1 serves SCMI and proc0's IRQ57 relays each request to it (the declaration's
+//! `services.scmi = { core = "proc1" }`). The fixture brackets both handlers with their own core's SysTick and
 //! keeps, per batch, the relay's spans, each core's busiest 1 ms and the request counts of both
 //! sides. Linux drives it through the link page's lab command word; proc0 prints the results
 //! on UART0 (`RLY_*` lines, read by `verify.py`).
@@ -69,9 +69,12 @@ static P1_COUNTS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 #[unsafe(link_section = ".shared")]
 static STATS: [Stats; 2] = [Stats::new(stats::BIN[0]), Stats::new(stats::BIN[1])];
 
+// The product's handlers by their own names: the generated linker script binds the vectors
+// `__rp1_p0_PROC_MISC` and `__rp1_p1_IO_BANK1` to them. Inside the LTO module the name
+// `__rp1_p0_PROC_MISC` is rp1-hal's proc0 server, which this image does not link.
 unsafe extern "C" {
-    fn __rp1_p0_PROC_MISC();
-    fn __rp1_p1_IO_BANK1();
+    fn __rp1_scmi_relay();
+    fn __rp1_scmi_proc1_server();
 }
 
 #[inline(always)]
@@ -87,7 +90,7 @@ extern "C" fn relay() {
     let busy = unsafe { PROC_EVENTS.read_volatile() } & 1 != 0 && shmem(1) & 1 == 0;
     let at = now_us();
     let enter = cycles::cycle();
-    unsafe { __rp1_p0_PROC_MISC() };
+    unsafe { __rp1_scmi_relay() };
     let exit = cycles::cycle();
     STATS[0].record(busy, at, exit.wrapping_sub(enter) & cycles::MASK);
 }
@@ -98,7 +101,7 @@ extern "C" fn server() {
     let busy = unsafe { FORCE.read_volatile() } & 1 != 0;
     let at = now_us();
     let enter = cycles::cycle();
-    unsafe { __rp1_p1_IO_BANK1() };
+    unsafe { __rp1_scmi_proc1_server() };
     let exit = cycles::cycle();
     STATS[1].record(busy, at, exit.wrapping_sub(enter) & cycles::MASK);
 }
@@ -174,7 +177,7 @@ fn state_name() -> &'static str {
 }
 
 /// Both cores' statistics of the batch just ended, and the counters at its end.
-fn report(sys: &rp1_hal::platform::System, batch: u32, peer: u32, sequence: &mut u32) {
+fn report(sys: &rp1_hal::platform::System<Proc1>, batch: u32, peer: u32, sequence: &mut u32) {
     for (core, stats) in STATS.iter().enumerate() {
         let b: Batch = stats.snapshot();
         log!(
@@ -203,7 +206,7 @@ fn report(sys: &rp1_hal::platform::System, batch: u32, peer: u32, sequence: &mut
 
 /// The counters of both sides: proc0's relays, proc1's server counters, the published state
 /// word and proc1's unhandled IRQs. `after` names the batch that just ended (`u32::MAX`: none).
-fn counts(sys: &rp1_hal::platform::System, sequence: &mut u32, after: u32) {
+fn counts(sys: &rp1_hal::platform::System<Proc1>, sequence: &mut u32, after: u32) {
     let copied = ask(sequence, peer_kind::COPY, 0, 10_000);
     let get = |i: usize| P1_COUNTS[i].load(Acquire);
     if after == u32::MAX {
@@ -250,7 +253,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         }
     };
     // Batch 0 starts here: it covers Linux's clock discovery.
-    install(57, __rp1_p0_PROC_MISC, relay);
+    install(57, __rp1_scmi_relay, relay);
     STATS[0].start();
     let nonce = status_nonce::publish(&sys.report);
     unsafe { COMMAND.write_volatile(0) };
@@ -348,8 +351,9 @@ fn hold(scmi: &scmi::Scmi<Proc1>, ms: u32) {
 }
 
 #[entry(proc1)]
-fn main1(mut core: Proc1, _p: rp1::Proc1Resources) -> ! {
-    let scmi = match scmi::Scmi::<Proc1>::__start(&mut core) {
+fn main1(_core: Proc1, p: rp1::Proc1Resources) -> ! {
+    // Started by the generated code before this `main`.
+    let scmi = match p.scmi {
         Ok(scmi) => scmi,
         Err(_) => {
             P1_STARTED.store(2, Release);
@@ -359,7 +363,7 @@ fn main1(mut core: Proc1, _p: rp1::Proc1Resources) -> ! {
         }
     };
     cycles::init();
-    install(1, __rp1_p1_IO_BANK1, server);
+    install(1, __rp1_scmi_proc1_server, server);
     let (min, max) = calibrate();
     P1_STAMP[0].store(min, Relaxed);
     P1_STAMP[1].store(max, Relaxed);

@@ -129,6 +129,7 @@ __rp1_hardfault:
 
         fn mask_for_park(&self) {
             crate::interrupt::mask_for_park();
+            crate::interrupt::park_other_scmi_line();
         }
 
         fn sync(&self) {

@@ -181,7 +181,7 @@ mod tests {
             source: [0; 20],
             blocks: [0, 48, 66].into(),
             resident: None,
-            scmi_on_proc1: false,
+            services: None,
         }
     }
     const LIMITS: &str = "image=1256\nisram=356\ndsram=3072\nlink_page=512\n";

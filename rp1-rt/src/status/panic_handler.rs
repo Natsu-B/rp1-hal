@@ -24,6 +24,7 @@ mod hardware {
     impl PanicCpu for CortexM {
         fn mask_for_park(&mut self) {
             crate::interrupt::mask_for_park();
+            crate::interrupt::park_other_scmi_line();
         }
 
         fn enable_interrupts(&mut self) {

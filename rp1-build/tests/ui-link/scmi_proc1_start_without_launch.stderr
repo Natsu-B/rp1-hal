@@ -1,0 +1,15 @@
+error[E0061]: this method takes 2 arguments but 0 arguments were supplied
+ --> $CASE:8:68
+  |
+8 |     let _ = rp1::platform::prepare(&mut core, p.platform).unwrap().start();
+  |                                                                    ^^^^^-- two arguments of type `Launched` and `&mut WaitTimer` are missing
+  |
+note: method defined here
+ --> $WORKSPACE/rp1-hal/src/platform.rs
+  |
+  |     pub fn start(
+  |            ^^^^^
+help: provide the arguments
+  |
+8 |     let _ = rp1::platform::prepare(&mut core, p.platform).unwrap().start(/* Launched */, /* &mut WaitTimer */);
+  |                                                                          ++++++++++++++++++++++++++++++++++++
