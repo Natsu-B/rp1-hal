@@ -3,14 +3,16 @@
 //! MemManage, BusFault, UsageFault and NMI vectors, plus any `--root`. Exits non-zero unless every root has a bound, `S_plat`
 //! fits in the image's platform margin (`__stack_margin0`, which rp1-build adds to proc0's
 //! stack), proc0's stack (`__stack_size0`) is larger than that margin, and both cores
-//! pass the configurable fault vector, entry and startup checks (P2e/P5).
+//! pass the configurable fault vector, entry and startup checks (P2e/P5). When proc1 serves
+//! SCMI (rp1-build sets `__stack_margin1` then), proc1's IO_BANK1 server and fault vectors are
+//! bounded the same way against `__stack_margin1` (`stack_static1=` line).
 //! `--size` first prints the image's size report ([`stack_paths::size`]).
 //! `--cut <symbol>` (diagnostic) counts calls to that function as 0 bytes and noreturn; the
 //! result is then `stack_static=DIAG`, never PASS, and the exit status is non-zero.
 //! `RP1_OBJDUMP` overrides the disassembler (default `arm-none-eabi-objdump`).
 
 use object::{Object, ObjectSection};
-use stack_paths::{Handlers, Proc0Stack, Program, verdict};
+use stack_paths::{Handlers, Proc0Stack, Proc1Handlers, Program, verdict, verdict1};
 use std::process::{Command, ExitCode};
 
 const USAGE: &str =
@@ -20,6 +22,15 @@ const USAGE: &str =
 const VECTORS: [(usize, &str); 7] = [
     (16 + 57, "irq57"),
     (16 + 53, "irq53"),
+    (3, "hardfault"),
+    (4, "memmanage"),
+    (5, "busfault"),
+    (6, "usagefault"),
+    (2, "nmi"),
+];
+/// The proc1 vector slots that are roots when proc1 serves SCMI.
+const VECTORS1: [(usize, &str); 6] = [
+    (16 + 1, "io_bank1"),
     (3, "hardfault"),
     (4, "memmanage"),
     (5, "busfault"),
@@ -162,5 +173,42 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     };
     let (pass, line) = verdict(&handlers, stack, !cut.is_empty());
     println!("{line}");
-    Ok(pass)
+    // Images linked before `__stack_margin1` existed have no proc1 platform part.
+    let margin1 = symbol("__stack_margin1").unwrap_or(0);
+    if margin1 == 0 {
+        return Ok(pass);
+    }
+    let mut bytes = Vec::new();
+    for (slot, label) in VECTORS1 {
+        let address = vector(1, slot)?;
+        let name = program.name_at(address).unwrap_or("?");
+        match program.bound_cut(address, &cut) {
+            Ok(b) => {
+                println!("stack root={name} vector=proc1-{label} bytes={}", b.bytes);
+                bytes.push(b.bytes);
+            }
+            Err(f) => {
+                println!(
+                    "stack_static1=FAIL reason={} at={} root={name}",
+                    f.reason, f.at
+                );
+                return Ok(false);
+            }
+        }
+    }
+    let nmi = (default.map(|a| a & !1) != Some(u64::from(vector(1, 2)? & !1))).then_some(bytes[5]);
+    let handlers = Proc1Handlers {
+        hscmi: bytes[0],
+        hhard: bytes[1],
+        hfault: bytes[2].max(bytes[3]).max(bytes[4]),
+        hnmi: nmi,
+    };
+    let (pass1, line) = verdict1(
+        &handlers,
+        symbol("__stack_size1")?,
+        margin1,
+        !cut.is_empty(),
+    );
+    println!("{line}");
+    Ok(pass && pass1)
 }
