@@ -232,7 +232,7 @@ jobs:
         run: python3 lab/s1a-premises/check-roles.py target/thumbv7m-none-eabi/release/s1a-premises
       - name: Check the safety outputs' placement
         if: matrix.package == 'safe-outputs' || (matrix.package == 'servo-skeleton' && matrix.name == 'safety')
-        run: python3 lab/safe-outputs/static_check.py target/thumbv7m-none-eabi/release/${{ matrix.package }}
+        run: python3 lab/safe-outputs/static_check.py target/thumbv7m-none-eabi/release/${{ matrix.package }} ${{ matrix.package == 'safe-outputs' && '--lab' || '' }}
       - name: Inspect the configurable-fault startup priority
         if: matrix.package == 'irq-priority'
         run: python3 lab/irq-priority/check-startup.py target/thumbv7m-none-eabi/release/irq-priority
