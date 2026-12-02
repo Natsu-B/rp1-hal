@@ -12,6 +12,11 @@ pub(crate) struct Trace {
     pub(crate) read_masks: BTreeMap<usize, u32>,
     /// Bits that read as 1 whatever was written, for read-only status bits.
     pub(crate) read_ones: BTreeMap<usize, u32>,
+    /// Every read, in order, with the value it returned.
+    pub(crate) reads: Vec<(usize, u32)>,
+    /// The position of each write and each read in one sequence of both.
+    pub(crate) write_order: Vec<usize>,
+    pub(crate) read_order: Vec<usize>,
     reset_done_next: Option<u32>,
 }
 
@@ -33,6 +38,10 @@ pub(crate) fn read(address: usize) -> Option<u32> {
         let value = trace.registers.get(&address).copied().unwrap_or_default()
             & trace.read_masks.get(&address).copied().unwrap_or(u32::MAX)
             | trace.read_ones.get(&address).copied().unwrap_or(0);
+        trace.reads.push((address, value));
+        trace
+            .read_order
+            .push(trace.reads.len() + trace.writes.len());
         if address == 0x4001_4018
             && let Some(next) = trace.reset_done_next.take()
         {
@@ -48,6 +57,9 @@ pub(crate) fn write(address: usize, value: u32) -> bool {
             return false;
         };
         trace.writes.push((address, value));
+        trace
+            .write_order
+            .push(trace.reads.len() + trace.writes.len());
         match address {
             // Leave DONE at its old value for one poll after each reset write.
             0x4001_6000 => {
@@ -64,8 +76,12 @@ pub(crate) fn write(address: usize, value: u32) -> bool {
             0xf000_0034 => {
                 *trace.registers.entry(address).or_default() &= !value;
             }
-            // GPIO and pad register aliases.
-            0x400d_1000..=0x400d_3fff | 0x400f_1000..=0x400f_3fff => {
+            // GPIO, pad, RIO and PWM register aliases.
+            0x400d_1000..=0x400d_3fff
+            | 0x400f_1000..=0x400f_3fff
+            | 0x400e_1000..=0x400e_3fff
+            | 0x4009_9000..=0x4009_bfff
+            | 0x4009_d000..=0x4009_ffff => {
                 let register = trace.registers.entry(address & !0x3000).or_default();
                 *register = match address & 0x3000 {
                     0x1000 => *register ^ value,
@@ -92,6 +108,12 @@ pub(crate) fn writes() -> Vec<(usize, u32)> {
 
 pub(crate) fn writes_len() -> usize {
     with(|trace| trace.writes.len())
+}
+
+/// Bits of `address` that read as 0 from now on.
+#[cfg(feature = "safety")]
+pub(crate) fn with_read_mask(address: usize, mask: u32) {
+    with(|trace| trace.read_masks.insert(address, mask));
 }
 
 /// Sets a register as the hardware would, without recording a write.

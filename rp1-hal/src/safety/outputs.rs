@@ -1,55 +1,130 @@
-//! [`Outputs`] for the HAL's PWM channels and GPIO outputs, and tuples of them.
-use super::Outputs;
+//! The outputs a [`super::Safe`] drives: the declared PWM channels and GPIO levels. Only the
+//! generated `rp1::safety` creates them (each from its declared pin, after the FORCE), and
+//! only this module implements [`Outputs`].
+use super::io::{self, ReadBack};
 use crate::{
-    gpio::{self, Pin},
+    linux_blocks::Mmio,
     pwm::{self, DutyTicks},
 };
-use embedded_hal::digital::{OutputPin, PinState};
-use fugit::MicrosDurationU32;
+use embedded_hal::digital::PinState;
 
-/// A running PWM output. IDLE is duty 0 (low in normal polarity); a duty above the period is
-/// clipped to the period. Settles in two periods: DUTY takes effect at the next period
-/// boundary (datasheet; H on hardware).
-impl<const N: u8, const C: u8, const P: u8, I> Outputs for pwm::Output<N, C, P, pwm::Running, I> {
+pub(super) mod sealed {
+    pub trait Sealed {}
+}
+
+/// The outputs of one [`super::Safe`]: one declared output, a tuple of them in declaration
+/// order, or `()` for a declaration with EN only. Sealed: the gate's guarantees rest on what
+/// each implementation writes (never IO_BANK0 or PADS, every store read back).
+pub trait Outputs: sealed::Sealed {
+    type Command: Copy + PartialEq;
+    /// The command written before every release: nothing driven.
+    const IDLE: Self::Command;
+    /// Issue `command`, each store read back.
+    #[doc(hidden)]
+    fn __apply(&mut self, command: Self::Command) -> Result<(), ReadBack>;
+    /// Upper bound, µs, from the readback of a command to its effect at the pins.
+    #[doc(hidden)]
+    fn __settle_us(&self) -> u32;
+}
+
+/// A declared PWM output: channel `C` of block `N`, pinless (the gate owns the pin). The
+/// command is the duty in ticks of 20 ns, clipped to the period; IDLE is duty 0 (low).
+///
+/// Settle: the duty's store is read back (it has reached the block), and the block takes a new
+/// duty at the next period boundary (datasheet): two periods are counted (DOC; H on hardware).
+pub struct PwmOutput<const N: u8, const C: u8, I = ()> {
+    channel: pwm::Channel<N, C, pwm::Running, I>,
+}
+impl<const N: u8, const C: u8, I> PwmOutput<N, C, I> {
+    /// Start the channel with IDLE (`crate::pwm::start_gated`).
+    pub(super) fn start(config: pwm::Config) -> Result<Self, pwm::Error> {
+        let (channel, _) = pwm::start_gated::<N, C, I>(&mut Mmio, config)?;
+        Ok(Self { channel })
+    }
+    /// The period and settle of `config`, µs: two periods, rounded up.
+    pub(super) fn settle_of(config: pwm::Config) -> Result<u32, pwm::Error> {
+        Ok(two_periods_us(config.actual()?))
+    }
+}
+fn two_periods_us(actual: pwm::Actual) -> u32 {
+    u32::try_from((2 * actual.period().ticks()).div_ceil(1000)).unwrap_or(u32::MAX)
+}
+impl<const N: u8, const C: u8, I> sealed::Sealed for PwmOutput<N, C, I> {}
+impl<const N: u8, const C: u8, I> Outputs for PwmOutput<N, C, I> {
     type Command = DutyTicks;
     const IDLE: DutyTicks = DutyTicks::new(0);
-    fn apply(&mut self, command: DutyTicks) {
-        let period = u32::try_from(self.actual().cycle_ticks()).unwrap_or(u32::MAX);
-        // Within the period the write cannot fail.
-        let _ = self.try_set_duty_ticks(DutyTicks::new(command.ticks().min(period)));
+    #[inline]
+    fn __apply(&mut self, command: DutyTicks) -> Result<(), ReadBack> {
+        let period = u32::try_from(self.channel.actual().cycle_ticks()).unwrap_or(u32::MAX);
+        pwm::duty_gated(&mut Mmio, N, C, command.ticks().min(period)).map_err(|_| ReadBack {
+            address: pwm::duty_address(N, C),
+        })
     }
-    fn settle(&self) -> MicrosDurationU32 {
-        let period_ns = self.actual().period().ticks();
-        MicrosDurationU32::from_ticks(
-            u32::try_from((2 * period_ns).div_ceil(1000)).unwrap_or(u32::MAX),
-        )
+    fn __settle_us(&self) -> u32 {
+        two_periods_us(self.channel.actual())
     }
 }
 
-/// A GPIO output: the command is the RIO level. IDLE is low.
-impl<const N: u8> Outputs for Pin<N, gpio::Output> {
-    type Command = PinState;
-    const IDLE: PinState = PinState::Low;
-    fn apply(&mut self, command: PinState) {
-        let Ok(()) = self.set_state(command);
+/// A declared GPIO output driven through RIO, safe level `SAFE_HIGH`. The command is the RIO
+/// level; IDLE is the safe level. Settle 0: the store to RIO OUT is read back, and the pad
+/// follows RIO OUT without a clock (H).
+pub struct GpioOutput<const P: u8, const SAFE_HIGH: bool> {
+    _local: core::marker::PhantomData<*mut ()>,
+}
+impl<const P: u8, const SAFE_HIGH: bool> GpioOutput<P, SAFE_HIGH> {
+    /// RIO OUT at IDLE, then OE: both read back. CTRL is the gate's (forced: RIO is not out).
+    pub(super) fn start() -> Result<Self, ReadBack> {
+        io::rio(io::rio_out(), P, SAFE_HIGH)?;
+        io::rio(io::rio_oe(), P, true)?;
+        Ok(Self {
+            _local: core::marker::PhantomData,
+        })
     }
-    fn settle(&self) -> MicrosDurationU32 {
-        MicrosDurationU32::from_ticks(0)
+}
+impl<const P: u8, const SAFE_HIGH: bool> sealed::Sealed for GpioOutput<P, SAFE_HIGH> {}
+impl<const P: u8, const SAFE_HIGH: bool> Outputs for GpioOutput<P, SAFE_HIGH> {
+    type Command = PinState;
+    const IDLE: PinState = if SAFE_HIGH {
+        PinState::High
+    } else {
+        PinState::Low
+    };
+    #[inline]
+    fn __apply(&mut self, command: PinState) -> Result<(), ReadBack> {
+        io::rio(io::rio_out(), P, command == PinState::High)
+    }
+    fn __settle_us(&self) -> u32 {
+        0
+    }
+}
+
+/// A declaration with EN only.
+impl sealed::Sealed for () {}
+impl Outputs for () {
+    type Command = ();
+    const IDLE: () = ();
+    fn __apply(&mut self, (): ()) -> Result<(), ReadBack> {
+        Ok(())
+    }
+    fn __settle_us(&self) -> u32 {
+        0
     }
 }
 
 macro_rules! tuple_outputs {
     ($($t:ident $i:tt),+) => {
+        impl<$($t: Outputs),+> sealed::Sealed for ($($t,)+) {}
         /// Several outputs under one gate, applied in order; they settle when the slowest does.
         impl<$($t: Outputs),+> Outputs for ($($t,)+) {
             type Command = ($($t::Command,)+);
             const IDLE: Self::Command = ($($t::IDLE,)+);
-            fn apply(&mut self, command: Self::Command) {
-                $(self.$i.apply(command.$i);)+
+            fn __apply(&mut self, command: Self::Command) -> Result<(), ReadBack> {
+                $(self.$i.__apply(command.$i)?;)+
+                Ok(())
             }
-            fn settle(&self) -> MicrosDurationU32 {
-                let mut longest = MicrosDurationU32::from_ticks(0);
-                $(longest = longest.max(self.$i.settle());)+
+            fn __settle_us(&self) -> u32 {
+                let mut longest = 0;
+                $(longest = longest.max(self.$i.__settle_us());)+
                 longest
             }
         }

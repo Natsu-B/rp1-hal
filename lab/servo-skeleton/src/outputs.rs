@@ -12,18 +12,26 @@ use rp1_hal::{
 };
 
 pub fn run(p: rp1::Proc1Resources, clocks: &Clocks) -> ! {
+    #[cfg(not(feature = "safety"))]
     let mut pwm = p.pwm0.init(clocks).unwrap();
+    #[cfg(not(feature = "safety"))]
     let cycle = pwm
         .channel0
         .configure(Config::from_frequency(20.kHz()))
         .unwrap()
         .cycle_ticks() as u32;
-    let output = pwm.channel0.output(p.pins.gpio12);
-    let output = output.enable().unwrap_or_else(|_| panic!("PWM enable"));
     #[cfg(not(feature = "safety"))]
-    let mut output = output;
+    let output = pwm.channel0.output(p.pins.gpio12);
+    #[cfg(not(feature = "safety"))]
+    let mut output = output.enable().unwrap_or_else(|_| panic!("PWM enable"));
     #[cfg(feature = "safety")]
-    let mut output = p.safety.into_safe(p.pins.gpio13, output).unwrap();
+    let config = Config::from_frequency(20.kHz());
+    #[cfg(feature = "safety")]
+    let cycle = config.actual().unwrap().cycle_ticks() as u32;
+    #[cfg(feature = "safety")]
+    let mut output = (p.safety)
+        .gpio12(p.pwm0.init(clocks).unwrap().channel0, config)
+        .unwrap();
 
     let (pio, sms) = p.pio.split_wait(clocks).unwrap();
     let program = pio.install(&quadrature()).unwrap();
@@ -54,11 +62,12 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks) -> ! {
         #[cfg(not(feature = "safety"))]
         output.try_set_duty_ticks(DutyTicks::new(duty)).unwrap();
         #[cfg(feature = "safety")]
-        {
-            if output.service().state == rp1_hal::safety::State::Idle {
-                output.arm_local();
+        match output.service() {
+            rp1_hal::safety::Phase::Offered => output.arm_local(),
+            rp1_hal::safety::Phase::Armed => {
+                let _ = output.drive_local(|| DutyTicks::new(duty));
             }
-            let _ = output.drive_local(|| DutyTicks::new(duty));
+            _ => {}
         }
         (position.unwrap_or(0) as u32, duty)
     })

@@ -3,29 +3,29 @@
 use crate::{rp1, shared::*};
 use core::sync::atomic::Ordering::Relaxed;
 use rp1_hal::{
-    pwm::{Config, DutyTicks, Output, Running},
-    safety::{Safe, State},
+    pwm::{Config, DutyTicks},
+    safety::{Phase, PwmOutput, Safe},
 };
 
+/// The code of the owner's trips.
+const TRIP_CODE: u16 = 0x5a;
 /// 10 kHz on the 50 MHz PWM clock: 5,000 ticks, settles in 200 µs.
 pub const PERIOD_TICKS: u32 = 5_000;
-pub type Motor = Output<0, 0, 12, Running>;
+pub type Motor = PwmOutput<0, 0>;
 
 pub fn run(clocks: &rp1_hal::clocks::Clocks, p: rp1::Proc1Resources) -> ! {
-    let mut channels = p.pwm0.init(clocks).unwrap();
-    channels
-        .channel0
-        .configure(Config::from_ticks(PERIOD_TICKS))
+    let pwm = p.pwm0.init(clocks).unwrap();
+    let mut safe = p
+        .safety
+        .gpio12(pwm.channel0, Config::from_ticks(PERIOD_TICKS))
         .unwrap();
-    let motor: Motor = channels.channel0.output(p.pins.gpio12).enable().unwrap();
-    let mut safe = p.safety.into_safe(p.pins.gpio13, motor).unwrap();
     let mut served = MAILBOX.request.load(Relaxed) >> 8;
     let mut trip_due: Option<u32> = None;
     loop {
         MAILBOX.observer.sample();
-        let state = safe.service();
+        let phase = safe.service();
         let mode = MAILBOX.mode.load(Relaxed);
-        if mode != QUIET && state.state == State::Idle {
+        if mode != QUIET && phase == Phase::Offered {
             safe.arm_local();
             let after = MAILBOX.trip_after_us.load(Relaxed);
             if after != 0 {
@@ -61,7 +61,7 @@ pub fn run(clocks: &rp1_hal::clocks::Clocks, p: rp1::Proc1Resources) -> ! {
 
 fn trip(safe: &Safe<Motor>) {
     MAILBOX.trip_at.store(now_us(), Relaxed);
-    safe.trip();
+    safe.trip(TRIP_CODE);
 }
 
 fn one_shot(safe: &Safe<Motor>, op: u32) {
@@ -107,11 +107,11 @@ fn force_cycles(force: fn()) -> (u32, u32) {
 
 #[inline(never)]
 fn force_in_shared_sram() {
-    rp1_hal::safety::lab::force(&rp1::safety::TABLE);
+    unsafe { rp1_hal::safety::lab::force(&rp1::safety::TABLE) };
 }
 #[rp1_rt::isram]
 fn force_in_isram() {
-    rp1_hal::safety::lab::force(&rp1::safety::TABLE);
+    unsafe { rp1_hal::safety::lab::force(&rp1::safety::TABLE) };
 }
 
 /// proc0 ends (panic or fault) after acknowledging: watch EN fall, then log from this core.

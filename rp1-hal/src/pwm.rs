@@ -60,6 +60,8 @@ pub enum Error {
     Precondition,
     /// The block's reset DONE did not assert within 10 ms (`Token::init` only).
     Timeout,
+    /// A register did not read back as written (the safety outputs' start only).
+    ReadBack,
 }
 impl embedded_hal::pwm::Error for Error {
     fn kind(&self) -> ErrorKind {
@@ -230,6 +232,11 @@ impl Config {
     /// An exact cycle length in clock ticks. Programs RANGE to `ticks - 1`.
     pub const fn from_ticks(ticks: u32) -> Self {
         Self(Period::Ticks(ticks))
+    }
+
+    /// The period this request resolves to, without touching hardware.
+    pub fn actual(self) -> Result<Actual, Error> {
+        self.resolve()
     }
 
     fn resolve(self) -> Result<Actual, Error> {
@@ -509,18 +516,15 @@ impl<const N: u8, const C: u8, const P: u8, State, I> Output<N, C, P, State, I> 
         }
     }
 }
-/// A running output on the host, for the safety outputs' tests.
+/// Block `n` started, as `Token::init` starts it, for the safety outputs' host tests.
 #[cfg(all(test, feature = "safety"))]
-impl<const N: u8, const C: u8, const P: u8> Output<N, C, P, Running> {
-    pub(crate) fn running_for_test(ticks: u32) -> Self {
-        Output {
-            channel: Channel {
-                actual: Actual { ticks },
-                _state: core::marker::PhantomData,
-                _core: core::marker::PhantomData,
-            },
-            pin: unsafe { Pin::<P>::new() }.assume(),
-        }
+pub(crate) fn start_for_test() -> Channels<0> {
+    start(&mut Mmio, 0).unwrap();
+    Channels {
+        channel0: Channel::new(),
+        channel1: Channel::new(),
+        channel2: Channel::new(),
+        channel3: Channel::new(),
     }
 }
 impl<const N: u8, const C: u8, const P: u8, State, I> core::ops::Deref
@@ -644,6 +648,67 @@ fn configure(io: &mut impl Hardware, n: u8, c: u8, config: Config) -> Result<Act
     );
     update(io, n);
     Ok(actual)
+}
+
+/// The safety outputs' channel C (`crate::safety`), pinless: the gate owns the pin. IDLE (duty 0)
+/// and the period first, then the channel on; every store is read back and compared, except
+/// the self-clearing UPDATE, whose readback only completes it.
+#[cfg(feature = "safety")]
+pub(crate) fn start_gated<const N: u8, const C: u8, I>(
+    io: &mut impl Hardware,
+    config: Config,
+) -> Result<(Channel<N, C, Running, I>, Actual), Error> {
+    let actual = config.resolve()?;
+    clock_current(io, N)?;
+    let chan = base(N) + C as usize * STRIDE;
+    if io.read(base(N) + GLOBAL_CTRL) & (1 << C) != 0 {
+        return Err(Error::Enabled);
+    }
+    stored(io, chan + CHAN_DUTY, 0)?;
+    stored(io, chan + CHAN_RANGE, actual.range_ticks())?;
+    stored(io, chan + CHAN_PHASE, 0)?;
+    stored(io, chan + CHAN_CTRL, TRAILING_EDGE)?;
+    io.write(base(N) + GLOBAL_CTRL + SET, 1 << C);
+    if io.read(base(N) + GLOBAL_CTRL) & (1 << C) == 0 {
+        return Err(Error::ReadBack);
+    }
+    latch(io, N);
+    let channel = Channel {
+        actual,
+        _state: PhantomData,
+        _core: PhantomData,
+    };
+    Ok((channel, actual))
+}
+/// The DUTY register of channel `c` of block `n`.
+#[cfg(feature = "safety")]
+pub(crate) const fn duty_address(n: u8, c: u8) -> usize {
+    base(n) + CHAN_DUTY + c as usize * STRIDE
+}
+/// The safety outputs' duty: DUTY read back and compared, then UPDATE read back.
+#[cfg(feature = "safety")]
+#[inline(always)]
+pub(crate) fn duty_gated(io: &mut impl Hardware, n: u8, c: u8, duty: u32) -> Result<(), Error> {
+    stored(io, base(n) + CHAN_DUTY + c as usize * STRIDE, duty)?;
+    latch(io, n);
+    Ok(())
+}
+#[cfg(feature = "safety")]
+#[inline(always)]
+fn stored(io: &mut impl Hardware, address: usize, value: u32) -> Result<(), Error> {
+    io.write_relaxed(address, value);
+    if io.read(address) == value {
+        Ok(())
+    } else {
+        Err(Error::ReadBack)
+    }
+}
+/// [`update`] and the readback of GLOBAL_CTRL that completes it (the bit clears itself).
+#[cfg(feature = "safety")]
+#[inline(always)]
+fn latch(io: &mut impl Hardware, n: u8) {
+    io.write_relaxed(base(n) + GLOBAL_CTRL + SET, UPDATE);
+    io.read(base(n) + GLOBAL_CTRL);
 }
 
 #[inline(always)]

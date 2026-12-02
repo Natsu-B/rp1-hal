@@ -1,0 +1,123 @@
+error[E0277]: the trait bound `Mine: rp1_hal::safety::outputs::sealed::Sealed` is not satisfied
+  --> tests/ui_safety/declared_outputs_only.rs:39:18
+   |
+39 | impl Outputs for Mine {
+   |                  ^^^^ unsatisfied trait bound
+   |
+help: the trait `rp1_hal::safety::outputs::sealed::Sealed` is not implemented for `Mine`
+  --> tests/ui_safety/declared_outputs_only.rs:38:1
+   |
+38 | struct Mine;
+   | ^^^^^^^^^^^
+   = help: the following other types implement trait `rp1_hal::safety::outputs::sealed::Sealed`:
+             ()
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             GpioOutput<P, SAFE_HIGH>
+             PwmOutput<N, C, I>
+note: required by a bound in `rp1_hal::safety::Outputs`
+  --> src/safety/outputs.rs
+   |
+   | pub trait Outputs: sealed::Sealed {
+   |                    ^^^^^^^^^^^^^^ required by this bound in `Outputs`
+   = note: `Outputs` is a "sealed trait", because to implement it you also need to implement `rp1_hal::safety::outputs::sealed::Sealed`, which is not accessible; this is usually done to force you to use one of the provided types that already implement it
+   = help: the following types implement the trait:
+             rp1_hal::safety::PwmOutput<N, C, I>
+             rp1_hal::safety::GpioOutput<P, SAFE_HIGH>
+             ()
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+
+error[E0308]: mismatched types
+  --> tests/ui_safety/declared_outputs_only.rs:10:29
+   |
+10 |     let _ = p.safety.gpio12(pwm.channel1, Config::from_ticks(5_000));
+   |                      ------ ^^^^^^^^^^^^ expected `0`, found `1`
+   |                      |
+   |                      arguments to this method are incorrect
+   |
+   = note: expected struct `Channel<0, 0, Disabled, _>`
+              found struct `Channel<0, 1, Disabled, ()>`
+note: method defined here
+  --> tests/ui_safety/../safety_generated.inc
+   |
+   | pub fn gpio12<I0>(self, channel: ::rp1_hal::pwm::Channel<0, 0, ::rp1_hal::pwm::Disabled, I0>, config: ::rp1_hal::pwm::Config) -> ::...
+   |        ^^^^^^           --------------------------------------------------------------------
+
+error[E0308]: mismatched types
+  --> tests/ui_safety/declared_outputs_only.rs:14:5
+   |
+13 | fn an_output_left_out(p: rp1::Proc1Resources, pwm: Channels<0>) -> Safe<PwmOutput<0, 0>> {
+   |                                                                    --------------------- expected `Safe<PwmOutput<0, 0>>` because of return type
+14 |     p.safety.gpio12(pwm.channel0, Config::from_ticks(5_000)).unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Safe<PwmOutput<0, 0>>`, found `Gpio7Stage<()>`
+   |
+   = note: expected struct `Safe<PwmOutput<0, 0>>`
+              found struct `Gpio7Stage<()>`
+
+error[E0599]: no method named `gpio13` found for struct `Safe<T>` in the current scope
+  --> tests/ui_safety/declared_outputs_only.rs:20:18
+   |
+20 |     let _ = safe.gpio13(pwm.channel1, Config::from_ticks(5_000));
+   |                  ^^^^^^ method not found in `Safe<(PwmOutput<0, 0>, GpioOutput<7, true>)>`
+
+error[E0599]: no method named `gpio7` found for struct `Safety` in the current scope
+  --> tests/ui_safety/declared_outputs_only.rs:24:22
+   |
+24 |     let _ = p.safety.gpio7();
+   |                      ^^^^^ method not found in `Safety`
+   |
+  ::: tests/ui_safety/../safety_generated.inc
+   |
+   | pub struct Safety {
+   | ----------------- method `gpio7` not found for this struct
+
+error[E0609]: no field `gpio12` on type `Proc1Pins`
+  --> tests/ui_safety/declared_outputs_only.rs:28:20
+   |
+28 |     let _ = p.pins.gpio12;
+   |                    ^^^^^^ unknown field
+   |
+help: a field with a similar name exists
+   |
+28 -     let _ = p.pins.gpio12;
+28 +     let _ = p.pins.gpio13;
+   |
+
+error[E0609]: no field `gpio7` on type `Proc1Pins`
+  --> tests/ui_safety/declared_outputs_only.rs:29:20
+   |
+29 |     let _ = p.pins.gpio7;
+   |                    ^^^^^ unknown field
+   |
+   = note: available field is: `gpio13`
+
+error[E0609]: no field `gpio6` on type `Proc1Pins`
+  --> tests/ui_safety/declared_outputs_only.rs:30:20
+   |
+30 |     let _ = p.pins.gpio6;
+   |                    ^^^^^ unknown field
+   |
+   = note: available field is: `gpio13`
+
+error[E0382]: use of moved value: `p.safety`
+  --> tests/ui_safety/declared_outputs_only.rs:35:13
+   |
+34 |     let _ = p.safety.gpio12(pwm.channel0, Config::from_ticks(5_000));
+   |             -------- value moved here
+35 |     let _ = p.safety.gpio12(pwm.channel0, Config::from_ticks(5_000));
+   |             ^^^^^^^^ value used here after move
+   |
+   = note: move occurs because `p.safety` has type `Safety`, which does not implement the `Copy` trait
+
+error[E0382]: use of moved value: `pwm.channel0`
+  --> tests/ui_safety/declared_outputs_only.rs:35:29
+   |
+34 |     let _ = p.safety.gpio12(pwm.channel0, Config::from_ticks(5_000));
+   |                             ------------ value moved here
+35 |     let _ = p.safety.gpio12(pwm.channel0, Config::from_ticks(5_000));
+   |                             ^^^^^^^^^^^^ value used here after move
+   |
+   = note: move occurs because `pwm.channel0` has type `rp1_hal::pwm::Channel<0, 0>`, which does not implement the `Copy` trait

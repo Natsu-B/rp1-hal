@@ -2,11 +2,10 @@
 //! words. One test at a time (the words are one static).
 extern crate std;
 
-use super::io::{self, WORDS, Word, load, store};
+use super::io::{self, Seen, WORDS, Word, load, store};
 use super::*;
 use crate::{
-    gpio,
-    pwm::{DutyTicks, Output, Running},
+    pwm::{self, Config, DutyTicks},
     test_mmio::{Trace, record},
 };
 use embedded_hal::digital::PinState;
@@ -27,40 +26,68 @@ const MOTOR: SafePin = SafePin {
     safe_high: false,
     pad: 0x63,
 };
-static TABLE: Table = Table {
-    pins: Pins {
-        enable: EN,
-        outputs: &[MOTOR],
-    },
-    period_us: 5_000,
-    progress_us: 20_000,
-    prepare_us: 60_000,
-    monitor: 0,
+const LAMP: SafePin = SafePin {
+    gpio: 7,
+    funcsel: 5,
+    safe_high: true,
+    pad: 0x56,
+};
+static OUTPUTS: [SafePin; 1] = [MOTOR];
+static TABLE: Table = unsafe {
+    Table::__new(
+        Pins {
+            enable: EN,
+            outputs: &OUTPUTS,
+        },
+        5_000,
+        20_000,
+        60_000,
+        1,
+        false,
+    )
+};
+static TWO: [SafePin; 2] = [MOTOR, LAMP];
+static TABLE_TWO: Table = unsafe {
+    Table::__new(
+        Pins {
+            enable: EN,
+            outputs: &TWO,
+        },
+        5_000,
+        20_000,
+        60_000,
+        1,
+        true,
+    )
 };
 /// 50 µs: settles in 100 µs.
 const PWM_TICKS: u32 = 2_500;
-type Motor = Output<0, 0, 12, Running>;
+type Motor = PwmOutput<0, 0>;
+type Lamp = GpioOutput<7, true>;
 
 const TIMER_RAWH: usize = 0x400a_c024;
 const IO_BANK0: core::ops::Range<usize> = 0x400d_0000..0x400d_4000;
 const PADS_BANK0: core::ops::Range<usize> = 0x400f_0000..0x400f_4000;
+const RIO: core::ops::Range<usize> = 0x400e_0000..0x400e_4000;
+const PWM0: core::ops::Range<usize> = 0x4009_8000..0x4009_c000;
+const RIO_OUT: usize = 0x400e_0000;
+const RIO_OE: usize = 0x400e_0004;
+const DUTY0: usize = 0x4009_8000 + 0x20;
+const GLOBAL_CTRL0: usize = 0x4009_8000;
+const RESETS_DONE1: usize = 0x4001_401c;
 
-fn state_address(core: usize) -> usize {
-    rp1_proto::LINK_START as usize + rp1_proto::status::BLOCKS[core] + rp1_proto::status::STATE
-}
-
-/// Both cores running, the clock at `now`.
+/// Both cores running, the clock at `now`, IO_BANK0 and PWM0 out of reset.
 fn bench(now: u64) -> Trace {
     WORDS.clear_for_test();
-    let mut trace = Trace::default();
     for core in 0..2 {
-        trace
-            .registers
-            .insert(state_address(core), CoreState::Running.word());
+        rp1_rt::status::__state_word(core).store(CoreState::Running.word(), Relaxed);
     }
+    let mut trace = Trace::default();
+    trace.registers.insert(RESETS_DONE1, 1 << 19 | 1 << 4);
     set_time(&mut trace, now);
     trace
 }
+use core::sync::atomic::Ordering::Relaxed;
 fn set_time(trace: &mut Trace, now: u64) {
     trace.registers.insert(TIMER_RAWH, (now >> 32) as u32);
     trace.registers.insert(crate::TIMER_RAWL, now as u32);
@@ -69,8 +96,11 @@ fn at(now: u64) {
     crate::test_mmio::write(TIMER_RAWH, (now >> 32) as u32);
     crate::test_mmio::write(crate::TIMER_RAWL, now as u32);
 }
+fn tick_of(table: &'static Table) {
+    unsafe { __monitor_tick(table) };
+}
 fn tick() {
-    unsafe { __monitor_tick(&TABLE) };
+    tick_of(&TABLE);
 }
 fn pin_writes(writes: &[(usize, u32)]) -> Vec<(usize, u32)> {
     writes
@@ -79,72 +109,69 @@ fn pin_writes(writes: &[(usize, u32)]) -> Vec<(usize, u32)> {
         .filter(|(a, _)| IO_BANK0.contains(a) || PADS_BANK0.contains(a))
         .collect()
 }
-fn token() -> Token<6> {
-    unsafe { Token::__new(&TABLE, 1) }
+/// What the generated `p.safety.gpio12(channel0, config)` does.
+fn create(table: &'static Table, ticks: u32) -> Result<Safe<Motor>, SetupError> {
+    let channels = pwm::start_for_test();
+    let setup = unsafe { Token::__new(table).__force() }?;
+    let motor = unsafe { setup.__pwm(channels.channel0, Config::from_ticks(ticks)) }?;
+    Ok(unsafe { setup.__finish(motor) })
 }
-fn motor() -> Motor {
-    Output::running_for_test(PWM_TICKS)
+fn safe() -> Safe<Motor> {
+    create(&TABLE, PWM_TICKS).unwrap()
 }
 
 /// Monitor started on proc0 at 0, `Safe` on proc1, the first offer asked for and prepared, then
-/// released: `Armed(1)` at 20 ms.
+/// released: `Armed(1)` at 15 ms.
 fn armed() -> Safe<Motor> {
-    unsafe { io::init_watcher() };
+    unsafe { io::init_monitor() };
     tick();
-    let mut safe = token()
-        .into_safe(unsafe { gpio::Pin::new() }, motor())
-        .unwrap();
+    let mut safe = safe();
     at(5_000);
     tick();
-    assert_eq!(safe.state().state, State::Idle);
+    assert_eq!(safe.service(), Phase::Offered);
     safe.arm_local();
+    assert_eq!(safe.service(), Phase::Requested);
     at(10_000);
     tick();
-    assert_eq!(safe.service().state, State::Preparing);
+    assert_eq!(safe.service(), Phase::Preparing);
     at(10_200);
     safe.service();
     at(15_000);
     tick();
-    assert_eq!(
-        safe.state(),
-        SafeState {
-            arm: 1,
-            state: State::Armed
-        }
-    );
+    assert_eq!(safe.service(), Phase::Armed);
     safe
 }
 
 #[test]
 fn an_arm_is_offered_prepared_released_and_driven() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let trace = record(bench(0), || {
         let mut safe = armed();
         assert_eq!(safe.drive_local(|| DutyTicks::new(1_000)), Ok(()));
         // A duty above the period is clipped.
         assert_eq!(safe.drive_local(|| DutyTicks::new(9_999)), Ok(()));
+        core::mem::forget(safe);
     });
     assert_eq!(trace.registers[&(MOTOR.ctrl() as usize)], MOTOR.run_ctrl());
     assert_eq!(trace.registers[&(EN.ctrl() as usize)], EN.run_ctrl());
     let duties: Vec<u32> = trace
         .writes
         .iter()
-        .filter(|(a, _)| *a == 0x4009_8000 + 0x20)
+        .filter(|(a, _)| *a == DUTY0)
         .map(|&(_, v)| v)
         .collect();
-    // IDLE at the start and at the preparation, then the two commands.
-    assert_eq!(duties, [0, 0, 1_000, PWM_TICKS]);
+    // The block's start, IDLE at the output's start and at the preparation, then the two
+    // commands.
+    assert_eq!(duties, [0, 0, 0, 1_000, PWM_TICKS]);
 }
 
 #[test]
 fn nothing_is_driven_before_the_arm_this_owner_asked_for() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     record(bench(0), || {
-        unsafe { io::init_watcher() };
+        unsafe { io::init_monitor() };
         tick();
-        let mut safe = token()
-            .into_safe(unsafe { gpio::Pin::new() }, motor())
-            .unwrap();
+        let mut safe = safe();
         assert_eq!(
             safe.drive_local(|| DutyTicks::new(1)),
             Err(Refused::NotArmed)
@@ -159,17 +186,20 @@ fn nothing_is_driven_before_the_arm_this_owner_asked_for() {
         // Released for an arm this owner did not ask for.
         store(Word::Permit, 1);
         assert_eq!(safe.drive_local(|| DutyTicks::new(1)), Err(Refused::Stale));
+        core::mem::forget(safe);
     });
 }
 
+/// Design §5.5 with decision D: FORCE first, every store read back and the SAFE words checked,
+/// then EN's RIO (read back), then the output from IDLE to running; the pins' registers are
+/// written by the FORCE only.
 #[test]
-fn creation_forces_enable_first_with_whole_words() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
-    let trace = record(bench(0), || {
-        token()
-            .into_safe(unsafe { gpio::Pin::new() }, motor())
-            .unwrap();
-    });
+fn creation_forces_and_checks_every_pin_before_enable_and_outputs() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = bench(0);
+    // EN left on RIO without override (a previous owner): its RIO must not move first.
+    b.registers.insert(EN.ctrl() as usize, 5);
+    let trace = record(b, || core::mem::forget(safe()));
     assert_eq!(
         pin_writes(&trace.writes),
         [
@@ -179,24 +209,88 @@ fn creation_forces_enable_first_with_whole_words() {
             (MOTOR.pad_addr() as usize, MOTOR.safe_pad()),
         ]
     );
-    // EN's RIO level is the active one (safe low: high), set before the FORCE.
-    let rio_high = trace
+    let position = |w: (usize, u32)| trace.writes.iter().position(|x| *x == w).unwrap();
+    let force = position((EN.ctrl() as usize, EN.safe_ctrl()));
+    let first_rio = trace
         .writes
         .iter()
-        .position(|w| *w == (0x400e_2000, 1 << 6));
-    let force = trace.writes.iter().position(|w| w.0 == EN.ctrl() as usize);
-    assert!(rio_high.unwrap() < force.unwrap());
+        .position(|w| RIO.contains(&w.0))
+        .unwrap();
+    assert!(force < first_rio);
+    // EN active (safe low: high) at RIO OUT, then OE.
+    assert!(position((RIO_OUT + 0x2000, 1 << 6)) < position((RIO_OE + 0x2000, 1 << 6)));
+    // The output's IDLE (DUTY 0 after the block's start) before the channel is on.
+    let block_started = trace
+        .writes
+        .iter()
+        .rposition(|w| w.0 == 0x4009_8000 + 0x3000)
+        .unwrap();
+    let idle = block_started
+        + trace.writes[block_started..]
+            .iter()
+            .position(|w| *w == (DUTY0, 0))
+            .unwrap();
+    assert!(idle < position((GLOBAL_CTRL0 + 0x2000, 1)));
+    every_store_is_read_back(&trace, force);
+}
+
+/// Decision D: from `from` on, every store to a pin, RIO or PWM register is followed by a
+/// read of the same register before the next store.
+fn every_store_is_read_back(trace: &Trace, from: usize) {
+    let watched = |a: usize| {
+        IO_BANK0.contains(&a) || PADS_BANK0.contains(&a) || RIO.contains(&a) || PWM0.contains(&a)
+    };
+    let mut events: Vec<(usize, bool, usize)> = Vec::new();
+    for (i, &(a, _)) in trace.writes.iter().enumerate().skip(from) {
+        if watched(a) {
+            events.push((trace.write_order[i], true, a & !0x3000));
+        }
+    }
+    for (i, &(a, _)) in trace.reads.iter().enumerate() {
+        if watched(a) {
+            events.push((trace.read_order[i], false, a));
+        }
+    }
+    events.sort();
+    for (i, &(_, write, address)) in events.iter().enumerate() {
+        if write {
+            assert!(
+                events
+                    .get(i + 1)
+                    .is_some_and(|&(_, w, a)| !w && a == address),
+                "store to {address:#x} not read back"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pin_that_does_not_read_back_stops_the_creation() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = bench(0);
+    b.read_masks.insert(MOTOR.pad_addr() as usize, !1);
+    let trace = record(b, || {
+        let error = create(&TABLE, PWM_TICKS).err();
+        assert_eq!(
+            error,
+            Some(SetupError::PinAudit(PinMismatch {
+                gpio: 12,
+                register: PinRegister::Pad
+            }))
+        );
+    });
+    // Nothing after the FORCE: EN's RIO and the channel stay untouched.
+    assert!(!trace.writes.iter().any(|w| RIO.contains(&w.0)));
+    assert!(!trace.writes.contains(&(GLOBAL_CTRL0 + 0x2000, 1)));
 }
 
 #[test]
 fn the_release_writes_run_words_with_enable_last() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let trace = record(bench(0), || {
-        unsafe { io::init_watcher() };
+        unsafe { io::init_monitor() };
         tick();
-        let mut safe = token()
-            .into_safe(unsafe { gpio::Pin::new() }, motor())
-            .unwrap();
+        let mut safe = safe();
         at(5_000);
         tick();
         safe.arm_local();
@@ -208,6 +302,7 @@ fn the_release_writes_run_words_with_enable_last() {
         at(15_000);
         crate::test_mmio::write(0, 0);
         tick();
+        core::mem::forget(safe);
     });
     let marker = trace.writes.iter().rposition(|w| *w == (0, 0)).unwrap();
     let release = pin_writes(&trace.writes[marker..]);
@@ -225,103 +320,212 @@ fn the_release_writes_run_words_with_enable_last() {
             .iter()
             .all(|(a, _)| !IO_BANK0.contains(a) || a & 0x3000 == 0)
     );
+    every_store_is_read_back(&trace, marker);
 }
 
 #[test]
-fn a_trip_forces_and_the_next_tick_blocks() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
+fn a_trip_forces_and_the_next_tick_blocks_with_its_code() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let trace = record(bench(0), || {
         let mut safe = armed();
-        safe.trip();
+        safe.trip(42);
         assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
         at(20_000);
         tick();
-        assert_eq!(
-            safe.state(),
-            SafeState {
-                arm: 1,
-                state: State::Blocked
-            }
-        );
+        assert_eq!(safe.service(), Phase::Blocked(Some(Reason::Latch)));
         assert_eq!(
             safe.drive_local(|| DutyTicks::new(1)),
-            Err(Refused::NotArmed)
+            Err(Refused::Tripped(Some(Reason::Latch)))
         );
+        let trip = safe.last_trip().unwrap();
+        assert_eq!((trip.arm, trip.at_us), (1, 20_000));
+        assert_eq!(trip.code, Some(TripCode { core: 1, code: 42 }));
+        assert_eq!(trip.pin, None);
+        core::mem::forget(safe);
     });
     assert_eq!(trace.registers[&(MOTOR.ctrl() as usize)], MOTOR.safe_ctrl());
-    assert_eq!(
-        Reason::from_word(load(Word::TripReason)),
-        Some(Reason::Latch)
-    );
+}
+
+#[test]
+fn a_stall_report_of_the_backstop_carries_no_code() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    record(bench(0), || {
+        let safe = armed();
+        // An earlier code of this core, then a report without one.
+        safe.trip(7);
+        store(Word::Latch(1), load(Word::Latch(1)) + 1);
+        at(20_000);
+        tick();
+        assert_eq!(safe.last_trip().unwrap().code, None);
+        core::mem::forget(safe);
+    });
 }
 
 #[test]
 fn the_pin_audit_ends_an_arm_whose_pins_were_forced_late() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     record(bench(0), || {
-        let safe = armed();
+        let mut safe = armed();
         // A FORCE that landed after the release (design amendment D5): Armed, pins forced,
         // every report acknowledged. Only the audit leaves this state.
         crate::test_mmio::write(EN.ctrl() as usize, EN.safe_ctrl());
         at(20_000);
         tick();
-        assert_eq!(safe.state().state, State::Blocked);
-        assert_eq!(
-            Reason::from_word(load(Word::TripReason)),
-            Some(Reason::Conditions)
-        );
+        assert_eq!(safe.service(), Phase::Blocked(Some(Reason::PinAudit)));
+        let mismatch = PinMismatch {
+            gpio: 6,
+            register: PinRegister::Ctrl,
+        };
+        assert_eq!(safe.last_trip().unwrap().pin, Some(mismatch));
+        core::mem::forget(safe);
     });
 }
 
 #[test]
-fn the_pin_audit_ends_an_arm_after_a_foreign_write() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
+fn the_pin_audit_records_the_first_changed_pin_and_register() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     record(bench(0), || {
         let safe = armed();
         crate::test_mmio::write(MOTOR.pad_addr() as usize, 0x80);
         at(20_000);
         tick();
-        assert_eq!(safe.state().state, State::Blocked);
+        let trip = safe.last_trip().unwrap();
+        assert_eq!(trip.reason, Some(Reason::PinAudit));
+        let mismatch = PinMismatch {
+            gpio: 12,
+            register: PinRegister::Pad,
+        };
+        assert_eq!(trip.pin, Some(mismatch));
+        core::mem::forget(safe);
     });
 }
 
 #[test]
 fn an_owner_without_progress_loses_the_arm() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     record(bench(0), || {
         let safe = armed();
-        // The last service was at 10.2 ms; P = 20 ms.
-        at(30_200);
+        // The last service follows the 15 ms tick; the monitor sees it change at 20 ms, and
+        // P = 20 ms.
+        at(20_000);
+        tick();
+        at(40_000);
         tick();
         assert_eq!(safe.state().state, State::Armed);
-        at(30_201);
+        at(40_001);
         tick();
         assert_eq!(safe.state().state, State::Blocked);
+        assert_eq!(safe.last_trip().unwrap().reason, Some(Reason::Conditions));
+        core::mem::forget(safe);
+    });
+}
+
+/// Decision E: a beat stored after the monitor's snapshot of it and before its time read
+/// counts at the next tick and never as a stale beat (the old check took `now - beat` with
+/// the beat one µs newer than `now`).
+#[test]
+fn a_beat_between_the_monitors_two_reads_is_not_stale() {
+    let mut seen = Seen::new(1_000);
+    // The snapshot is the old beat 0; the owner beats (1) before `now` is read.
+    assert!(seen.progressing(0, 1_000, 20_000));
+    assert!(seen.progressing(0, 21_000, 20_000));
+    assert!(seen.progressing(1, 21_001, 20_000));
+    assert!(seen.progressing(1, 41_001, 20_000));
+    assert!(!seen.progressing(1, 41_002, 20_000));
+}
+
+/// Decision E: the time the monitor last saw a change is 64 bits; across the carry of the low
+/// word and after a stall longer than 2^32 µs, the deadline still holds.
+#[test]
+fn the_progress_deadline_holds_across_the_timers_carry() {
+    let near = (1u64 << 32) - 10;
+    let mut seen = Seen::new(near);
+    assert!(seen.progressing(5, near, 20_000));
+    assert!(seen.progressing(5, near + 20_000, 20_000));
+    assert!(!seen.progressing(5, near + 20_001, 20_000));
+    // The same beat 2^32 µs later is not a fresh beat.
+    assert!(!seen.progressing(5, near + (1 << 32), 20_000));
+    assert!(seen.progressing(6, near + (1 << 32) + 1, 20_000));
+}
+
+#[test]
+fn a_beat_between_the_reads_keeps_an_armed_owner_armed() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    record(bench(0), || {
+        let mut safe = armed();
+        // The owner beats at the µs of the monitor's tick, every 5 ms.
+        for t in [20_000, 25_000, 30_000, 35_000, 40_000] {
+            at(t);
+            safe.service();
+            tick();
+            assert_eq!(safe.state().state, State::Armed);
+        }
+        core::mem::forget(safe);
     });
 }
 
 #[test]
-fn a_core_end_stores_its_state_before_the_force() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
-    let trace = record(bench(0), || {
-        __end(&TABLE, 1, CoreState::Panicked.word());
+fn a_declared_thread_beat_is_a_progress_source() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    record(bench(0), || {
+        unsafe { io::init_monitor() };
+        tick_of(&TABLE_TWO);
+        let channels = pwm::start_for_test();
+        let setup = unsafe { Token::__new(&TABLE_TWO).__force() }.unwrap();
+        let motor = unsafe { setup.__pwm(channels.channel0, Config::from_ticks(PWM_TICKS)) };
+        let lamp: Lamp = unsafe { setup.__gpio() }.unwrap();
+        let mut safe = unsafe { setup.__finish((motor.unwrap(), lamp)) };
+        let thread = unsafe { ThreadBeat::__new() };
+        thread.beat();
+        let mut t = 0;
+        let mut step = |safe: &mut Safe<(Motor, Lamp)>, thread_beats: bool| {
+            t += 5_000;
+            at(t);
+            safe.service();
+            if thread_beats {
+                thread.beat();
+            }
+            if safe.service() == Phase::Offered {
+                safe.arm_local();
+            }
+            tick_of(&TABLE_TWO);
+        };
+        for _ in 0..4 {
+            step(&mut safe, true);
+        }
+        assert_eq!(safe.state().state, State::Armed);
+        // The interrupt keeps serving; the thread stops.
+        for _ in 0..5 {
+            step(&mut safe, false);
+        }
+        assert_eq!(safe.state().state, State::Blocked);
+        assert_eq!(safe.last_trip().unwrap().reason, Some(Reason::Conditions));
+        // IDLE of a GPIO output is its safe level.
+        assert_eq!(crate::read(RIO_OUT) & 1 << 7, 1 << 7);
+        core::mem::forget(safe);
     });
-    let state = trace
-        .writes
-        .iter()
-        .position(|w| *w == (state_address(1), CoreState::Panicked.word()))
-        .unwrap();
-    let force = trace
-        .writes
-        .iter()
-        .position(|w| w.0 == EN.ctrl() as usize)
-        .unwrap();
-    assert!(state < force);
+}
+
+#[test]
+fn a_core_end_stores_its_state_in_the_status_word_and_forces() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let trace = record(bench(0), || {
+        unsafe { __end(&TABLE, 1, CoreState::Panicked.word()) };
+        assert_eq!(
+            rp1_rt::status::__state_word(1).load(Relaxed),
+            CoreState::Panicked.word()
+        );
+        // The FORCE saw the state already stored: it was in place at the first pin write.
+    });
+    assert_eq!(
+        pin_writes(&trace.writes)[0],
+        (EN.ctrl() as usize, EN.safe_ctrl())
+    );
 }
 
 #[test]
 fn the_backstop_reports_a_stalled_monitor_once_and_forces_until_it_beats() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let trace = record(bench(0), || {
         unsafe { io::init_backstop(1) };
         let tick = || unsafe { __backstop_tick(&TABLE) };
@@ -343,38 +547,125 @@ fn the_backstop_reports_a_stalled_monitor_once_and_forces_until_it_beats() {
 }
 
 #[test]
-fn outputs_never_write_io_bank0() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
-    let trace = record(Trace::default(), || {
-        let mut outputs = (
-            motor(),
-            unsafe { gpio::Pin::<7>::new() }.assume::<gpio::Output>(),
-        );
+fn outputs_never_write_io_bank0_and_read_back_every_store() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let trace = record(bench(0), || {
+        let _channels = pwm::start_for_test();
+        crate::test_mmio::write(0, 0);
+        let motor: Motor = PwmOutput::start(Config::from_ticks(PWM_TICKS)).unwrap();
+        let lamp: Lamp = GpioOutput::start().unwrap();
+        let mut outputs = (motor, lamp);
         for command in [
-            <(Motor, gpio::Pin<7, gpio::Output>)>::IDLE,
-            (DutyTicks::new(100), PinState::High),
-            (DutyTicks::new(u32::MAX), PinState::Low),
+            <(Motor, Lamp)>::IDLE,
+            (DutyTicks::new(100), PinState::Low),
+            (DutyTicks::new(u32::MAX), PinState::High),
         ] {
-            outputs.apply(command);
+            outputs.__apply(command).unwrap();
         }
     });
-    assert!(!trace.writes.is_empty());
-    assert!(pin_writes(&trace.writes).is_empty());
+    let marker = trace.writes.iter().position(|w| *w == (0, 0)).unwrap();
+    assert!(trace.writes.len() > marker + 4);
+    assert!(pin_writes(&trace.writes[marker..]).is_empty());
+    every_store_is_read_back(&trace, marker + 1);
+}
+
+/// Decision F (2): the FORCE comes first, so a refused output leaves EN forced; the channel
+/// never starts.
+#[test]
+fn an_output_too_slow_to_prepare_is_refused_after_the_force() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let trace = record(bench(0), || {
+        // Settles in 2 × 20 ms: 2 × 20 + 40 + 5 + 1 = 86 ms > 60 ms.
+        let error = create(&TABLE, 1_000_000).err();
+        assert_eq!(error, Some(SetupError::PrepareTooShort { needed_ms: 86 }));
+    });
+    assert_eq!(
+        pin_writes(&trace.writes)[0],
+        (EN.ctrl() as usize, EN.safe_ctrl())
+    );
+    assert!(!trace.writes.contains(&(GLOBAL_CTRL0 + 0x2000, 1)));
+}
+
+/// Decision H: dropping a `Safe` trips; forgetting it is collected by the progress deadline.
+#[test]
+fn a_dropped_safe_trips_and_a_forgotten_one_loses_its_arm_at_the_deadline() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    record(bench(0), || {
+        let safe = armed();
+        drop(safe);
+        assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
+        at(20_000);
+        tick();
+        let trip = read_trip().unwrap();
+        assert_eq!(trip.reason, Some(Reason::Latch));
+        assert_eq!(
+            trip.code,
+            Some(TripCode {
+                core: 1,
+                code: TripCode::DROPPED
+            })
+        );
+    });
+    record(bench(0), || {
+        core::mem::forget(armed());
+        at(20_000);
+        tick();
+        at(40_000);
+        tick();
+        assert_eq!(published_state().state, State::Armed);
+        at(40_001);
+        tick();
+        assert_eq!(published_state().state, State::Blocked);
+        assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
+    });
 }
 
 #[test]
-fn an_owner_too_slow_to_prepare_is_refused() {
-    let _one = ONE_AT_A_TIME.lock().unwrap();
+fn an_output_store_that_does_not_read_back_trips() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     record(bench(0), || {
-        // Settles in 2 × 20 ms: 2 × 20 + 40 + 5 + 1 = 86 ms > 60 ms.
-        let slow: Motor = Output::running_for_test(1_000_000);
-        let error = token().into_safe(unsafe { gpio::Pin::new() }, slow).err();
-        assert_eq!(error, Some(PrepareTooShort { needed_ms: 86 }));
+        let mut safe = armed();
+        crate::test_mmio::set(DUTY0, 0);
+        crate::test_mmio::with_read_mask(DUTY0, 0xff);
+        assert_eq!(safe.drive_local(|| DutyTicks::new(1_000)), Ok(()));
+        assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
+        at(20_000);
+        tick();
+        let trip = safe.last_trip().unwrap();
+        assert_eq!(
+            trip.code,
+            Some(TripCode {
+                core: 1,
+                code: TripCode::READ_BACK
+            })
+        );
+        core::mem::forget(safe);
+    });
+}
+
+/// Decision H: the slot of design §5.2 holds a `Safe` for the interrupts of its core.
+#[test]
+fn a_safe_moves_into_a_slot_of_its_core() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // On a host every call is core 0 (another core's slot is a debug assertion there).
+    static SLOT: SafeSlot<Motor, 0> = SafeSlot::new();
+    record(bench(0), || {
+        let safe = armed();
+        assert!(SLOT.put(safe).is_ok());
+        assert_eq!(SLOT.try_with(|safe| safe.service()), Some(Phase::Armed));
+        // A full slot gives the second `Safe` back.
+        let second = unsafe { Setup::new_for_test(&TABLE).__finish(()) };
+        let other: SafeSlot<(), 0> = SafeSlot::new();
+        assert!(other.put(second).is_ok());
+        let third = unsafe { Setup::new_for_test(&TABLE).__finish(()) };
+        let third = other.put(third).unwrap_err();
+        core::mem::forget(third);
+        core::mem::forget(other);
     });
 }
 
 /// The hook `rp1_rt::status` calls with the `safety` feature, as generated code defines it.
 #[unsafe(no_mangle)]
 fn __rp1_safety_end(core: u32, state: u32) {
-    __end(&TABLE, core, state);
+    unsafe { __end(&TABLE, core, state) };
 }

@@ -8,4 +8,4 @@ error[E0599]: no method named `into_inner` found for struct `Safe<T>` in the cur
  --> tests/ui_safety/safe_does_not_lend_outputs.rs:9:10
   |
 9 |     safe.into_inner()
-  |          ^^^^^^^^^^ method not found in `Safe<rp1_hal::gpio::Pin<7, rp1_hal::gpio::Output>>`
+  |          ^^^^^^^^^^ method not found in `Safe<GpioOutput<7, true>>`

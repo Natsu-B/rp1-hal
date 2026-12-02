@@ -15,9 +15,14 @@ fn dead_man_is_not_in_the_default_api() {
     trybuild::TestCases::new().compile_fail("tests/ui_default/*.rs");
 }
 
-/// `Safe` lends no `&mut T` and has no way back to `T` (design §5.2).
+/// The safety outputs against the code rp1-build generates for one declaration
+/// (`tests/safety_generated.inc`): `Safe` lends no `&mut T` and has no way back to `T`
+/// (design §5.2), `p.safety` takes exactly the declared outputs, the generated-code entries are
+/// unsafe, and the `Safe` moves into a slot of its core for an interrupt.
 #[cfg(feature = "safety")]
 #[test]
-fn safe_does_not_lend_outputs() {
-    trybuild::TestCases::new().compile_fail("tests/ui_safety/*.rs");
+fn safety_outputs_are_the_declared_ones() {
+    let tests = trybuild::TestCases::new();
+    tests.pass("tests/pass_safety/*.rs");
+    tests.compile_fail("tests/ui_safety/*.rs");
 }
