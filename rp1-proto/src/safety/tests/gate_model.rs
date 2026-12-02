@@ -735,7 +735,18 @@ impl Io for Run<'_> {
         let core = self.core;
         let (r, _) = register(addr);
         let check = self.config.stray;
-        self.access("readback EN", true, Some(Kind::Plain), |w, _| {
+        let name = [
+            "readback EN_CTRL",
+            "readback EN_PAD",
+            "readback X_CTRL",
+            "readback X_PAD",
+            "readback",
+        ][r];
+        // Every CTRL store lands at the latest in the step of its own readback; a PADS readback
+        // (always the same value) joins the next step. The gate never uses the value, so it is
+        // not a load of the replay.
+        let visible = matches!(r, EN_CTRL | X_CTRL);
+        self.access(name, visible, None, |w, _| {
             w.drain(core, APB);
             let value = w.regs[r];
             if r == EN_CTRL {

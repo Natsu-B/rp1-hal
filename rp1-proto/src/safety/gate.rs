@@ -2,9 +2,10 @@
 //! watcher releases them, how the owner prepares and drives, and the backstop of a core.
 //!
 //! - **FORCE** ([`force`]): anyone, at any time, without waiting. Whole-word stores from the pin
-//!   table, EN first (CTRL, then PADS with OD = 0 for every pin), then one readback of EN's CTRL.
+//!   table, EN first (CTRL, then PADS with OD = 0 for every pin), each read back before the next.
 //! - **RELEASE** ([`release`], inside [`monitor_tick`] only): the RUN word of every output, EN
-//!   last, under PRIMASK, then the latches and core states once more (m4); `PERMIT = A` last.
+//!   last, each read back, under PRIMASK, then the latches and core states once more (m4);
+//!   `PERMIT = A` last.
 //! - **Trip report** ([`report_trip`]): `LATCH[me] += 1` under PRIMASK, DSB, FORCE.
 //! - **Owner** ([`Owner`]): prepares an arm (IDLE, settle, `PREPARED = A`) and drives only while
 //!   `PERMIT` names the arm of the snapshot, read before and after computing the command.
@@ -134,7 +135,9 @@ pub struct Pins<'a> {
     pub outputs: &'a [SafePin],
 }
 
-/// FORCE: every pin to its safe words, EN first, whole-word stores, then EN's CTRL read back.
+/// FORCE: every pin to its safe words, EN first, whole-word stores, each read back before the
+/// next store: when this returns, every store has completed (the readback of PADS completes
+/// its own slave's store, not only IO_BANK0's).
 #[inline(always)]
 pub fn force(io: &mut impl Io, pins: &Pins) {
     if !mutant!(ForceEnableLast) {
@@ -146,7 +149,6 @@ pub fn force(io: &mut impl Io, pins: &Pins) {
     if mutant!(ForceEnableLast) {
         force_pin(io, pins.enable);
     }
-    io.read_reg(pins.enable.ctrl());
 }
 
 #[inline(always)]
@@ -154,10 +156,18 @@ fn force_pin(io: &mut impl Io, pin: SafePin) {
     if mutant!(ForceAlias) {
         // The SET alias only adds bits: a CTRL with OUTOVER = 1 becomes 3, high.
         io.write_reg(pin.ctrl() + SET_ALIAS, pin.safe_ctrl());
+        io.read_reg(pin.ctrl());
     } else {
-        io.write_reg(pin.ctrl(), pin.safe_ctrl());
+        store(io, pin.ctrl(), pin.safe_ctrl());
     }
-    io.write_reg(pin.pad_addr(), pin.safe_pad());
+    store(io, pin.pad_addr(), pin.safe_pad());
+}
+
+/// A register store and the readback of the same register, which completes it.
+#[inline(always)]
+fn store(io: &mut impl Io, addr: u32, value: u32) {
+    io.write_reg(addr, value);
+    io.read_reg(addr);
 }
 
 /// A trip report of core `me` (t1–t4): the latch first, then the outputs.
@@ -239,16 +249,15 @@ pub fn release(io: &mut impl Io, pins: &Pins, arm: u32, acked: [u32; 2]) -> bool
     }
     let enable = pins.enable;
     if mutant!(ReleaseEnableFirst) {
-        io.write_reg(enable.ctrl(), enable.run_ctrl());
+        store(io, enable.ctrl(), enable.run_ctrl());
     }
     for &pin in pins.outputs {
-        io.write_reg(pin.ctrl(), pin.run_ctrl());
+        store(io, pin.ctrl(), pin.run_ctrl());
     }
     if !mutant!(ReleaseEnableFirst) {
-        io.write_reg(enable.ctrl(), enable.run_ctrl());
+        store(io, enable.ctrl(), enable.run_ctrl());
     }
-    // m3: the RUN words have landed.
-    io.read_reg(enable.ctrl());
+    // m3: every RUN word was read back, EN's last.
     io.dsb();
     // m4: a report whose FORCE the RUN words overwrote landed before them (t2), so it is seen.
     if !mutant!(NoRecheck) && (latches(io) != acked || !running(io)) {
