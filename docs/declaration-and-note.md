@@ -296,7 +296,7 @@ wait_timer = "ALARM1"                     # core = "proc1" では必須: proc0 �
   サーバーは自分の線を止めて Quarantined を公開する。下がらない force で proc1 が SCMI の優先度に居続けない
   ため。proc0 が処理するときの IRQ57 は従来どおり重複で連続数を 0 に戻す。
 - NOTE の SERVICES レコード（§2.2）に担当コア・優先度・中継線を記録し、`cargo rp1 check` は
-  `STATIC: services scmi=proc1 priority=6 relay=io_bank1.0` を印字して、ベクタが宣言と合うかを検査する。
+  `STATIC: services scmi=proc1 declared_priority=6 relay=io_bank1.0` を印字して、ベクタが宣言と合うかを検査する。
 
 ビルドエラーになる宣言（`rp1-build` の試験表 `scmi_serving_core_and_its_refusals`、コンパイルエラーは
 `scmi_serving_core_is_wired_by_the_generated_code`）:
