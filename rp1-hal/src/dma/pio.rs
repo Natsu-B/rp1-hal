@@ -1,7 +1,7 @@
 use super::{
     Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, LATE, Lease, POLLING, RECHECKS,
-    RawTransfer, State, StopProbe, channel_base, enabled, irq::Phase, observe, program_block,
-    request_stop, stop_until, terminal_status, wait_block,
+    RawTransfer, State, StopProbe, channel_base, check_wait_horizon, enabled, irq::Phase, observe,
+    program_block, request_stop, stop_until, terminal_status, wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
@@ -995,6 +995,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     }
 
     fn wait_accepted(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
+        check_wait_horizon(end, read_instant(io))?;
         let result = wait_block(io, end, |io| self.poll(io));
         self.at_deadline(result)
     }

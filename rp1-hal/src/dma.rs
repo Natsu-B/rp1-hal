@@ -686,7 +686,8 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
     }
 
     /// Wait for this channel's IRQ40 and check the existing stop proof.
-    /// Timeout leaves the raw transfer available for another wait or cancellation.
+    /// Timeout and invalid deadlines leave the raw transfer available for another wait
+    /// or cancellation.
     pub fn wait(
         &mut self,
         irq: &Irq<CORE>,
@@ -695,10 +696,11 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
     ) -> Result<(), Error> {
         let mut context = wait.thread_context()?;
         Irq::<CORE>::admit()?;
-        if !self.expects_irq()
-            && let Some(result) = self.step(&mut Mmio)
-        {
-            return result;
+        if !self.expects_irq() {
+            check_wait_horizon(end, Timer::new().now())?;
+            if let Some(result) = self.step(&mut Mmio) {
+                return result;
+            }
         }
         let result = irq.wait(self.n, &mut context, end, &mut || self.step(&mut Mmio));
         self.at_deadline(result)
@@ -812,8 +814,11 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
     }
 
     fn wait_accepted(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
-        // A retained outcome already has a completion proof or needs cleanup, so it
-        // never enters the completion loop. Bus errors go straight to bounded cleanup.
+        check_wait_horizon(end, read_instant(io))?;
+        self.wait_until(io, end)
+    }
+
+    fn wait_until(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
         let result = self.result.unwrap_or_else(|| {
             wait_block(io, end, |io| {
                 observe::<CORE>(io, self.n, self.state, &mut self.terminal_status)
@@ -824,14 +829,15 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
                 self.result = Some(Ok(()));
                 Ok(())
             }
-            Err(Error::Timeout) => Err(Error::Timeout),
+            Err(error @ (Error::Timeout | Error::Wait(_))) => Err(error),
             Err(error) => self.finish_error(io, error),
         }
     }
 
-    /// For a copy whose caller never gets the handle: a timeout also requests the stop.
+    /// The copy admitted a relative timeout before starting the block.
+    /// A timeout requests the stop because the caller never gets this handle.
     fn wait_or_stop(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
-        match self.wait_accepted(io, end) {
+        match self.wait_until(io, end) {
             Err(Error::Timeout) => self.finish_error(io, Error::Timeout),
             result => result,
         }
@@ -1185,6 +1191,14 @@ fn request_stop<const CORE: u8>(
     result
         .or(stopped.filter(|result| *result != Err(Error::Cancelled)))
         .unwrap_or(Err(reason))
+}
+
+fn check_wait_horizon(end: Deadline, now: timer::Instant) -> Result<(), Error> {
+    // An elapsed deadline still admits the final completion probe.
+    match end.check(now) {
+        Err(error @ timer::Error::InvalidDeadline) => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 #[rp1_rt::isram]
