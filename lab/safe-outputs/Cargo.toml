@@ -1,0 +1,47 @@
+[package]
+name = "safe-outputs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "safe-outputs"
+test = false
+bench = false
+
+[features]
+# One terminal stimulus per image, after the first arm (HW-BOUNDS: one boot each).
+end-owner-panic = []
+end-owner-fault = []
+end-monitor-panic = []
+end-monitor-fault = []
+
+[dependencies]
+rp1-hal = { path = "../../rp1-hal", features = ["safety", "test-hooks"] }
+rp1-proto = { path = "../../rp1-proto" }
+rp1-rt = { path = "../../rp1-rt" }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }
+
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+# The bench joins GPIO12 to GPIO22 and GPIO13 to GPIO23 through 1 kΩ. The safety outputs are
+# GPIO13 (EN, RIO) and GPIO12 (PWM0 channel 0); GPIO22 and GPIO23 are claimed by proc0 and kept
+# inputs, so both cores read the outputs' levels at the pads (RIO SYNC_IN).
+[package.metadata.rp1.proc0]
+gpio = [22, 23]
+
+[package.metadata.rp1.proc1]
+gpio = [13]
+pwm0 = { channel0 = 12 }
+
+[package.metadata.rp1.safety]
+monitor = "proc0"
+owner = "proc1"
+progress_ms = 20
+enable = { gpio = 13, kind = "gpio", safe = "low" }
+outputs = [{ gpio = 12, kind = "pwm", safe = "low" }]
