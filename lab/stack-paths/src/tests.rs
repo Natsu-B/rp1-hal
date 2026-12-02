@@ -891,11 +891,11 @@ fn proc1_serving_core_bound_fits_its_margin() {
         hfault: 100,
         hnmi: None,
     };
-    assert_eq!(h.s_plat(), 200 + 40 + 2 * FRAME);
+    assert_eq!(h.s_plat(), 200 + 100 + 40 + 3 * FRAME);
     let (pass, line) = verdict1(&h, 2048 + 768, 768, false);
     assert!(pass, "{line}");
     assert!(
-        line.starts_with("stack_static1=PASS s_plat=312 hscmi=200"),
+        line.starts_with("stack_static1=PASS s_plat=448 hscmi=200"),
         "{line}"
     );
     assert!(!verdict1(&h, 2048 + 768, 256, false).0);
@@ -906,4 +906,18 @@ fn proc1_serving_core_bound_fits_its_margin() {
         ..h
     };
     assert_eq!(nmi.s_plat(), h.s_plat() + 10 + FRAME);
+}
+
+/// A configurable fault (priority 1) preempts proc1's SCMI server (6 or 7) and stacks on its
+/// frame, and a HardFault can follow on top: every handler of that chain counts, with one
+/// frame per entry.
+#[test]
+fn a_fault_nested_on_proc1s_server_counts_in_full() {
+    let proc1 = Proc1Handlers {
+        hscmi: 300,
+        hhard: 40,
+        hfault: 100,
+        hnmi: None,
+    };
+    assert_eq!(proc1.s_plat(), 300 + 100 + 40 + 3 * FRAME);
 }

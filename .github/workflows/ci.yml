@@ -147,7 +147,7 @@ jobs:
           - { package: scmi-latency }
           - { package: scmi-latency, name: boot-sram, features: --features boot-sram }
           - { package: scmi-relay-probe }
-          - { package: scmi-relay }
+          - { package: scmi-relay, stack: static }
           - { package: irq-priority }
           - { package: shm-firmware, name: default }
           - { package: shm-firmware, name: none, features: --no-default-features }
@@ -182,7 +182,7 @@ jobs:
         if: matrix.budget
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.package }} --budget budgets.toml ${{ matrix.budget }}
       - name: Check the static platform stack bound
-        if: matrix.budget
+        if: matrix.budget || matrix.stack
         run: python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/release/${{ matrix.package }}
       - name: Require IRQ-default firmware NOTE
         if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes' || matrix.name == 'link-wake' || matrix.gpio_priority || matrix.name == 'custom-doorbell-link' || matrix.name == 'baseline-irq')

@@ -6,7 +6,7 @@ import unittest
 import yaml
 
 CI = Path(__file__).parents[1] / ".github/workflows/ci.yml"
-KEYS = {"package", "crate", "name", "features", "profile", "alarm", "gpio_priority", "schema", "budget"}
+KEYS = {"package", "crate", "name", "features", "profile", "alarm", "gpio_priority", "schema", "budget", "stack"}
 
 
 def rows(text):
