@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run on Linux as root: select one s1a-premises row group and wait for its reply.
 
-usage: command.py LINK_PA ROW [--timeout SECONDS] [--scmi PATH]
+usage: command.py LINK_PA ROW [--timeout SECONDS] [--scmi PATH [--trace-out FILE]]
 
 LINK_PA must be RP1's link page as Linux maps it on this board, 0x1f0040c000 (BAR2 + 0xc000).
 Before writing, the script checks the firmware's status ABI word ("RL") in that page, so a
@@ -15,7 +15,11 @@ PATH over and over while the group runs, timing every read, and prints
 reads above 30 ms, and the two parts: open, and the read call that makes the SCMI request).
 Every read above 5 ms is printed at once as `S1P_SCMI_SLOW row=R ms=M open_ms=A read_ms=B
 mono=T` (CLOCK_MONOTONIC of the guest), so the console capture's receive time places it
-against the UART0 lines. It prints `S1P_REPLY row=R completed=C flagged=F`
+against the UART0 lines. The rate values read are reported as `rate_min=` / `rate_max=`.
+
+With --trace-out FILE, the script records Linux's `scmi_xfer_begin` / `scmi_xfer_end` events
+for the duration of the group in its own tracefs instance (clock `mono`, the same clock as the
+`mono=` of the slow reads) and writes the trace and the per-CPU buffer statistics to FILE. It prints `S1P_REPLY row=R completed=C flagged=F`
 (the firmware ran the group to its end; it flagged something), or `completed=timeout` /
 `completed=refused`, and exits 0 only when the group completed (and, with --scmi, at least one
 read and no error). Neither field is a verdict: verify.py judges the UART0 lines.
@@ -56,6 +60,7 @@ class Scmi:
         self.path, self.row, self.reads, self.errors = path, row, 0, 0
         self.max_s = self.max_open_s = self.max_read_s = 0.0
         self.over_30ms = 0
+        self.rate_min, self.rate_max = None, None
 
     def read(self):
         start = time.monotonic()
@@ -65,8 +70,10 @@ class Scmi:
                 opened = time.monotonic()
                 text = f.read()
                 read = time.monotonic()
-            int(text.strip())
+            rate = int(text.strip())
             self.reads += 1
+            self.rate_min = rate if self.rate_min is None else min(self.rate_min, rate)
+            self.rate_max = rate if self.rate_max is None else max(self.rate_max, rate)
         except (OSError, ValueError):
             self.errors += 1
         total = time.monotonic() - start
@@ -78,6 +85,39 @@ class Scmi:
         if total > self.SLOW_S:
             print(f"S1P_SCMI_SLOW row={self.row} ms={total * 1000:.3f} open_ms={open_s * 1000:.3f}"
                   f" read_ms={read_s * 1000:.3f} mono={start:.6f}", flush=True)
+
+
+class Trace:
+    """Linux's SCMI transfer events in a tracefs instance of this script."""
+    BASE = "/sys/kernel/tracing"
+
+    def __init__(self, row):
+        self.dir = f"{self.BASE}/instances/s1p-row-{row}"
+
+    def write(self, name, value):
+        with open(f"{self.dir}/{name}", "w") as f:
+            f.write(value)
+
+    def start(self):
+        if not os.path.ismount(self.BASE):
+            os.system(f"mount -t tracefs tracefs {self.BASE}")
+        os.mkdir(self.dir)
+        self.write("tracing_on", "0")
+        self.write("trace_clock", "mono")
+        self.write("buffer_size_kb", "4096")
+        self.write("events/scmi/scmi_xfer_begin/enable", "1")
+        self.write("events/scmi/scmi_xfer_end/enable", "1")
+        self.write("tracing_on", "1")
+
+    def stop(self, out):
+        self.write("tracing_on", "0")
+        with open(out, "w") as f:
+            with open(f"{self.dir}/trace") as trace:
+                f.write(trace.read())
+            for cpu in sorted(os.listdir(f"{self.dir}/per_cpu")):
+                with open(f"{self.dir}/per_cpu/{cpu}/stats") as stats:
+                    f.write(f"# {cpu}\n" + "".join("# " + line for line in stats))
+        os.rmdir(self.dir)
 
 
 def run(words, row, timeout, scmi):
@@ -101,10 +141,12 @@ def main():
     parser.add_argument("row", type=lambda v: int(v, 0))
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--scmi")
+    parser.add_argument("--trace-out")
     args = parser.parse_args()
     if args.link != LINK_PHYS:
         parser.error(f"link must be {LINK_PHYS:#x}")
     scmi = Scmi(args.scmi, args.row) if args.scmi else None
+    trace = Trace(args.row) if args.scmi and args.trace_out else None
     memory = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
     try:
         with mmap.mmap(memory, PAGE, offset=args.link) as window:
@@ -113,14 +155,21 @@ def main():
                 if refused:
                     print(f"S1P_REPLY row={args.row} completed=refused reason={refused!r}")
                     return 3
-                reply = run(words, args.row, args.timeout, scmi)
+                if trace:
+                    trace.start()
+                try:
+                    reply = run(words, args.row, args.timeout, scmi)
+                finally:
+                    if trace:
+                        trace.stop(args.trace_out)
     finally:
         os.close(memory)
     ok = reply is not None and reply[0] == 1
     if scmi:
         print(f"S1P_SCMI row={args.row} reads={scmi.reads} errors={scmi.errors}"
               f" max_ms={scmi.max_s * 1000:.3f} over_30ms={scmi.over_30ms}"
-              f" max_open_ms={scmi.max_open_s * 1000:.3f} max_read_ms={scmi.max_read_s * 1000:.3f}")
+              f" max_open_ms={scmi.max_open_s * 1000:.3f} max_read_ms={scmi.max_read_s * 1000:.3f}"
+              f" rate_min={scmi.rate_min} rate_max={scmi.rate_max}")
         ok = ok and scmi.reads > 0 and scmi.errors == 0
     if reply is None:
         print(f"S1P_REPLY row={args.row} completed=timeout")

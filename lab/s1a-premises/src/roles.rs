@@ -64,18 +64,21 @@ global_asm!(
 1:
     subs r10, r10, #1
     bne 1b
-    @ fine (0..3): a table branch of fixed cost into a sled of single-cycle instructions.
+    @ fine (0..3): a table branch of fixed cost into a sled of single-cycle instructions. The
+    @ table branch, the sled and stamp 0 are word-aligned 32-bit instructions, so every entry
+    @ of the sled costs the same fetch (check-roles.py checks the alignment).
+    .p2align 2
     tbb [pc, r11]
 7:
     .byte (11f - 7b) / 2, (10f - 7b) / 2, (9f - 7b) / 2, (8f - 7b) / 2
 8:
-    mov r12, r12
+    mov.w r12, r12
 9:
-    mov r12, r12
+    mov.w r12, r12
 10:
-    mov r12, r12
+    mov.w r12, r12
 11:
-    ldr r12, [r7]
+    ldr.w r12, [r7]
     .endm
 
     .macro S1P_END name
@@ -266,6 +269,25 @@ global_asm!(
     str r11, [r0, #60]
     S1P_END s1p_y_mp_as
 
+    @ The AF observer reads in the reverse of the FORCE order: marker, PADS (stored last), CTRL.
+    S1P_FN s1p_y_mp_af
+    mov r11, #0
+4:
+    ldr r10, [r1]
+    ldr r6, [r3]
+    ldr lr, [r2]
+    cmp r10, r4
+    beq 5f
+    adds r11, r11, #1
+    cmp r11, r9
+    blo 4b
+5:
+    str r10, [r0, #48]
+    str lr, [r0, #52]
+    str r6, [r0, #56]
+    str r11, [r0, #60]
+    S1P_END s1p_y_mp_af
+
     S1P_FN s1p_y_r
     str r5, [r2]
     ldr r10, [r2]
@@ -333,11 +355,80 @@ global_asm!(
     str r6, [r0, #56]
     str r11, [r0, #60]
     S1P_END s1p_y_ev
+
+    @ S1P_LAT in ISRAM: each sequence between two reads of SYST_CVR, after a DSB (outside the
+    @ measured span). r0 = out[8], r1 = this core's marker, r2 = CTRL12, r3 = PADS12.
+    .section .isram.text.s1lat_measure,"ax",%progbits
+    .p2align 2
+    .global s1lat_measure
+    .type s1lat_measure,%function
+    .thumb_func
+s1lat_measure:
+    push {{r4-r8, lr}}
+    ldr r7, =0xe000e018
+    mov r6, #0x56
+    ldr r8, [r1]
+    dsb sy
+    ldr r4, [r7]
+    ldr r5, [r7]
+    sub r4, r4, r5
+    str r4, [r0, #0]
+    dsb sy
+    ldr r4, [r7]
+    ldr r12, [r2]
+    ldr r5, [r7]
+    sub r4, r4, r5
+    str r4, [r0, #4]
+    dsb sy
+    ldr r4, [r7]
+    str r6, [r3]
+    ldr r5, [r7]
+    sub r4, r4, r5
+    str r4, [r0, #8]
+    dsb sy
+    ldr r4, [r7]
+    str r6, [r3]
+    ldr r12, [r3]
+    ldr r5, [r7]
+    sub r4, r4, r5
+    str r4, [r0, #12]
+    dsb sy
+    ldr r4, [r7]
+    ldr r12, [r1]
+    ldr r5, [r7]
+    sub r4, r4, r5
+    str r4, [r0, #16]
+    dsb sy
+    ldr r4, [r7]
+    str r6, [r3]
+    ldr r12, [r1]
+    ldr r5, [r7]
+    sub r4, r4, r5
+    str r4, [r0, #20]
+    dsb sy
+    ldr r4, [r7]
+    ldr r12, [r2]
+    ldr r12, [r1]
+    ldr r5, [r7]
+    sub r4, r4, r5
+    str r4, [r0, #24]
+    dsb sy
+    ldr r4, [r7]
+    str r8, [r1]
+    ldr r12, [r1]
+    ldr r5, [r7]
+    sub r4, r4, r5
+    str r4, [r0, #28]
+    pop {{r4-r8, pc}}
+    .ltorg
+    .size s1lat_measure, . - s1lat_measure
 "#
 );
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 unsafe extern "C" {
+    /// The eight `S1P_LAT` sequences (see `order::latency`), stamp differences in cycles.
+    pub fn s1lat_measure(out: *mut [u32; 8], marker: u32);
     pub fn s1p_nop(ctx: *mut Ctx);
     pub fn s1p_x_mp_sa(ctx: *mut Ctx);
     pub fn s1p_x_mp_sa_ctl(ctx: *mut Ctx);
@@ -356,6 +447,7 @@ unsafe extern "C" {
     pub fn s1p_x_ev_swap(ctx: *mut Ctx);
     pub fn s1p_y_mp_sa(ctx: *mut Ctx);
     pub fn s1p_y_mp_as(ctx: *mut Ctx);
+    pub fn s1p_y_mp_af(ctx: *mut Ctx);
     pub fn s1p_y_r(ctx: *mut Ctx);
     pub fn s1p_y_r_ctl(ctx: *mut Ctx);
     pub fn s1p_y_r_swap(ctx: *mut Ctx);
@@ -403,8 +495,10 @@ mod host {
         s1p_x_mp_af_swap_g16,
         s1p_x_mp_af_swap_g64,
         s1p_y_r_swap_g16,
+        s1p_y_mp_af,
         s1p_y_ev
     );
+    pub unsafe extern "C" fn s1lat_measure(_: *mut [u32; 8], _: u32) {}
 }
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
 pub use host::*;

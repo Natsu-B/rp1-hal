@@ -12,21 +12,29 @@ chunks after it, kept whole), exactly as lab/i2c-target/verify-v7.py does; a cap
 that event, with a failed force-boot or with a byte that has no receive time fails.
 
 Three verdicts, each PASS, FAIL or UNPROVEN, then `S1P_P2_FOR_S1A <meaning>` and one line
-`S1P_VERIFY result=PASS|FAIL|UNPROVEN p1=... p2=... scmi=... faults=N end=1`; the result is
+`S1P_VERIFY result=PASS|FAIL|UNPROVEN p1=... p2=... scmi=... faults=N scmi_line=trace|old
+scmi_wall_over_30ms=N end=1`; the result is
 FAIL if any verdict is FAIL or any fault was seen (`S1P_PROC1_TIMEOUT`, an `error=` field,
 panic/fault, a client reply with completed=0), PASS if all are PASS, else UNPROVEN. A row
 without its data is never a pass, and a missing row never hides a violation of another one.
 Exit status 0 unless the result is FAIL or the input cannot be read.
 
 - P1: the SysTick rows on both cores (`S1P_TICK_*`), bounds recomputed here.
-- SCMI: Linux's SCMI requests kept being answered during the rows.
+- SCMI: Linux's SCMI requests kept being answered during the rows. With a tracefs record of every
+  row (`trace-row-R.txt`), the transfer line: every scmi_xfer_begin/end pair under 30 ms and one
+  per read, request difference = reads, every value 48 MHz, no dmesg fault, proc0's longest
+  PRIMASK window <= 400,000 cycles; a client read of 30 ms or more is accepted only when one
+  transfer under 30 ms lies inside it. Without the trace, the original line (each read < 30 ms).
 - P2: the store-order premise, per shape (SA, AS, AF, R, EV) and direction. FALSIFIED: the
   barrier row saw the later store without the earlier one (P2 FAIL, also when other rows are
   missing). MISSING: a row of the shape is absent. INVALID: the barrier row lost trials, missed
   its outcome coverage, or the detector row (program order swapped) saw nothing. UNCOVERED: the
   measured phase of the barrier or control row left a 1-cycle bin of the window below
   PHASE_MIN. PROVEN: clean, covered, and the control row (barrier omitted) did show the race.
-  UNPROVEN: the control never showed it. P2 PASS needs every shape PROVEN in both directions.
+  UNPROVEN: the control never showed it; for SA and R, whose detector is the smallest gapped
+  reversal that fired, UNPROVEN(res=N) with N the detector's extra body cycles over the gap-0 row.
+  P2 PASS needs every shape PROVEN in both directions. An R readback that is neither FORCE nor
+  RUN fails P2.
 """
 import argparse
 import json
@@ -52,6 +60,10 @@ SPINNER_IRQ = {0: 26, 1: 27}
 # SCMI bounds: the Linux mailbox transport's response timeout (docs/interrupts.md, DOC).
 SCMI_MAX_MS = 30.0
 SCMI_SATURATED = 65_535
+# The UART clock's rate as SCMI reports it (HW, 2026-11-25 preflight); 0 would be an error.
+SCMI_RATE = 48_000_000
+# proc0's longest PRIMASK window: the probe's own limit (2 ms at 200 MHz).
+MASKED_MAX_CYC = 400_000
 # P2 sizes and coverage bounds.
 OFFSETS = 2 * 128 + 1
 REPS = 192
@@ -63,16 +75,18 @@ R_CLASS_MIN = 100
 PHASE_WINDOW = 200
 PHASE_MIN = 16
 SHAPES = {
-    # shape: (barrier, control, detector)
-    "SA": ("MP_SA", "MP_SA_CTL", "MP_SA_SWAP"),
-    "AS": ("MP_AS", "MP_AS_CTL", "MP_AS_SWAP"),
-    "AF": ("MP_AF", "MP_AF_CTL", "MP_AF_SWAP"),
-    "R": ("R", "R_CTL", "R_SWAP"),
-    "EV": ("EV", "EV_CTL", "EV_SWAP"),
+    # shape: (barrier, control, detectors in order of the gap, gap-0 row for the resolution)
+    # AS, AF, EV: the gap-0 reversal is the detector. SA, R: the gapped reversal that fired with
+    # the smallest gap (CR2 as accepted by review a51); the gap-0 row is reported and gives the
+    # resolution N: the difference of the smallest x_cyc (SA, gap in X) or y_cyc (R, gap in Y).
+    "SA": ("MP_SA", "MP_SA_CTL", ("MP_SA_SWAP_G16", "MP_SA_SWAP_G64"), "MP_SA_SWAP"),
+    "AS": ("MP_AS", "MP_AS_CTL", ("MP_AS_SWAP",), None),
+    "AF": ("MP_AF", "MP_AF_CTL", ("MP_AF_SWAP",), None),
+    "R": ("R", "R_CTL", ("R_SWAP_G16", "R_SWAP_GAP"), "R_SWAP"),
+    "EV": ("EV", "EV_CTL", ("EV_SWAP",), None),
 }
-INFO_ROWS = ("MP_AS_DSB", "R_SWAP_GAP", "MP_SA_SWAP_G16", "MP_SA_SWAP_G64", "MP_AF_SWAP_G16",
-             "MP_AF_SWAP_G64", "R_SWAP_G16")
-ROW_NAMES = [name for shape in SHAPES.values() for name in shape if name] + list(INFO_ROWS)
+INFO_ROWS = ("MP_AS_DSB", "MP_AF_SWAP_G16", "MP_AF_SWAP_G64")
+ROW_NAMES = [name for b, c, dets, zero in SHAPES.values() for name in (b, c, *dets, zero) if name] + list(INFO_ROWS)
 DIRS = ("01", "10")
 CLIENT_ROWS = (1, 2, 3, 4)
 
@@ -251,47 +265,132 @@ def status(path):
     return int(requests[0]), dict(cores)
 
 
-def judge_scmi(log, report):
+def parse_trace(path):
+    """The SCMI transfers of a client trace: [(begin_s, end_s, status)] and the lost events."""
+    active, pairs, lost = {}, [], 0
+    for line in path.read_text(errors="replace").splitlines():
+        stat = re.match(r"^# (?:overrun|commit overrun|dropped events): (\d+)$", line)
+        if stat:
+            lost += int(stat[1])
+            continue
+        if "scmi_xfer_" not in line:
+            continue
+        m = re.search(r"\s(\d+\.\d{6}): scmi_xfer_(begin|end): pt=([\da-f]+) msg_id=([\da-f]+)"
+                      r" seq=([\da-f]+) transfer_id=([\da-f]+) (poll|s)=(-?\d+)$", line, re.I)
+        if m is None:
+            raise ValueError(f"{path.name}: unreadable trace line {line!r}")
+        stamp, event, key, status = float(m[1]), m[2], (m[3], m[4], m[5], m[6]), int(m[8])
+        if event == "begin":
+            if key in active:
+                raise ValueError(f"{path.name}: begin twice {key}")
+            active[key] = stamp
+        else:
+            if key not in active:
+                raise ValueError(f"{path.name}: end without begin {key}")
+            pairs.append((active.pop(key), stamp, status))
+    if active:
+        raise ValueError(f"{path.name}: {len(active)} transfers without an end")
+    return pairs, lost
+
+
+DMESG_FAULT = r"Kernel panic|Oops:|SError|scmi.*(failed|timed out)|Timeout waiting for a free TX channel"
+
+
+def judge_scmi(log, lines, report):
+    """The SCMI line (HW-BOUNDS section 3): with a trace of every row, the transfer line (a)-(f);
+    without, the original line (each client read < 30 ms). Returns (verdict, line, wall_over_30ms)."""
     try:
         before, _ = status(log / "status-before.txt")
         after, cores = status(log / "status-after.txt")
     except (OSError, ValueError) as error:
         report.say(f"S1P_DETAIL scmi_status {error}")
-        return "UNPROVEN"
-    reads, bad = 0, []
+        return "UNPROVEN", "none", 0
+    traced = all((log / f"trace-row-{row}.txt").exists() for row in CLIENT_ROWS)
+    line = "trace" if traced else "old"
+    reads, bad, wall_over, slow_reads, rows = 0, [], 0, [], {}
     for row in CLIENT_ROWS:
         try:
             text = (log / f"row-{row}.txt").read_text(errors="replace")
         except OSError:
             report.say(f"S1P_DETAIL scmi row {row} has no client output")
-            return "UNPROVEN"
-        # Fields after max_ms (over_30ms, the open and read parts) are reported, not judged.
-        hits = re.findall(rf"^S1P_SCMI row={row} reads=(\d+) errors=(\d+) max_ms=([0-9.]+)(?: .*)?$", text, re.M)
+            return "UNPROVEN", line, 0
+        # Fields after max_ms are optional (clients before the slow-read report have none).
+        hits = re.findall(rf"^S1P_SCMI row={row} reads=(\d+) errors=(\d+) max_ms=([0-9.]+)( .*)?$", text, re.M)
         if len(hits) != 1:
             report.say(f"S1P_DETAIL scmi row {row} has no S1P_SCMI line")
-            return "UNPROVEN"
+            return "UNPROVEN", line, 0
         n, errors, max_ms = int(hits[0][0]), int(hits[0][1]), float(hits[0][2])
+        extra = fields(hits[0][3] or "")
+        over = int(extra.get("over_30ms", "0"))
+        wall_over += over
         reads += n
-        report.say(f"S1P_SCMI_ROW row={row} reads={n} errors={errors} max_ms={max_ms}")
+        rows[row] = (n, extra)
+        report.say(f"S1P_SCMI_ROW row={row} reads={n} errors={errors} max_ms={max_ms} wall_over_30ms={over}"
+                   f" rate={extra.get('rate_min')}..{extra.get('rate_max')}")
+        for slow in re.findall(rf"^S1P_SCMI_SLOW row={row} .*$", text, re.M):
+            f = fields(slow)
+            slow_reads.append((row, float(f["mono"]), float(f["ms"])))
         for slow in re.findall(rf"^S1P_SCMI_SLOW row={row} .*$", text, re.M)[:20]:
             report.say(slow)
-        if n < 1 or errors or max_ms >= SCMI_MAX_MS:
-            bad.append(f"row {row}")
+        if n < 1 or errors:
+            bad.append(f"row {row}: reads or errors")
+        if not traced and max_ms >= SCMI_MAX_MS:
+            bad.append(f"row {row}: a client read of {max_ms} ms (original line, no trace)")
     dmesg = (log / "dmesg.txt").read_text(errors="replace")
-    # As the runners' kernel_clean: every boot prints "SCMI max-rx-timeout: 30ms", which is not
-    # a timeout; a timed-out transfer prints "timed out in resp".
-    timeouts = [line for line in dmesg.splitlines()
-                if re.search(r"Kernel panic|Oops:|SError|scmi.*(failed|timed out)", line, re.I)]
-    report.say(f"S1P_SCMI requests_before={before} requests_after={after} client_reads={reads}"
-               f" dmesg_faults={len(timeouts)} cores={cores}")
-    if bad or timeouts or cores != {"0": "Running", "1": "Running"}:
-        return "FAIL"
+    # Every boot prints "SCMI max-rx-timeout: 30ms", which is not a timeout; a timed-out
+    # transfer prints "timed out in resp", a full channel "Timeout waiting for a free TX channel".
+    faults = [line_ for line_ in dmesg.splitlines() if re.search(DMESG_FAULT, line_, re.I)]
+    if faults or cores != {"0": "Running", "1": "Running"}:
+        bad.append(f"dmesg faults {len(faults)} or cores {cores}")
+    if traced:
+        transfers = []
+        for row in CLIENT_ROWS:
+            pairs, lost = parse_trace(log / f"trace-row-{row}.txt")
+            transfers += pairs
+            longest = max((end - begin for begin, end, _ in pairs), default=0.0)
+            over5 = sum(end - begin > 0.005 for begin, end, _ in pairs)
+            report.say(f"S1P_SCMI_TRACE row={row} pairs={len(pairs)} reads={rows[row][0]} lost={lost}"
+                       f" max_ms={longest * 1000:.3f} over_5ms={over5}")
+            # (a) every read is one transfer, each answered in < 30 ms with status 0.
+            if len(pairs) != rows[row][0] or lost:
+                bad.append(f"row {row}: {len(pairs)} transfers for {rows[row][0]} reads, {lost} lost events")
+            if any(end - begin >= SCMI_MAX_MS / 1000 or status_ != 0 for begin, end, status_ in pairs):
+                bad.append(f"row {row}: a transfer of 30 ms or more, or with an error status")
+            # (c) the values read.
+            extra = rows[row][1]
+            if not (extra.get("rate_min") == extra.get("rate_max") == str(SCMI_RATE)):
+                bad.append(f"row {row}: rates {extra.get('rate_min')}..{extra.get('rate_max')} != {SCMI_RATE}")
+        # (e) proc0's PRIMASK windows.
+        masked = [num(fields(line_), "max_cyc") for line_ in lines if line_.startswith("S1P_MASKED ")]
+        if not masked or max(masked) > MASKED_MAX_CYC:
+            bad.append(f"proc0 PRIMASK windows {max(masked, default=None)} (limit {MASKED_MAX_CYC})")
+        # (f) a client read of 30 ms or more is Linux-side only when the trace shows its transfer
+        # inside it and under 30 ms.
+        for row, mono, ms in slow_reads:
+            if ms < SCMI_MAX_MS:
+                continue
+            inside = [end - begin for begin, end, _ in transfers
+                      if begin >= mono - 0.000_5 and end <= mono + ms / 1000 + 0.000_5]
+            if len(inside) != 1 or inside[0] >= SCMI_MAX_MS / 1000:
+                bad.append(f"row {row}: the {ms} ms read at {mono} has no single transfer under 30 ms in it")
+            else:
+                report.say(f"S1P_SCMI_WALL row={row} read_ms={ms} transfer_ms={inside[0] * 1000:.3f} (Linux side)")
+        if wall_over != len([ms for _, __, ms in slow_reads if ms > SCMI_MAX_MS]):
+            bad.append("the slow-read lines do not match over_30ms")
+    report.say(f"S1P_SCMI line={line} requests_before={before} requests_after={after} client_reads={reads}"
+               f" dmesg_faults={len(faults)} cores={cores} wall_over_30ms={wall_over}")
+    for item in bad:
+        report.say(f"S1P_DETAIL scmi {item}")
+    if bad:
+        return "FAIL", line, wall_over
     if before >= SCMI_SATURATED or after >= SCMI_SATURATED:
         report.say("S1P_DETAIL scmi request counter saturated")
-        return "UNPROVEN"
-    if after - before < reads:
-        return "FAIL"
-    return "PASS"
+        return "UNPROVEN", line, wall_over
+    # (b): with the trace, exactly one request per read; the original line asked for at least.
+    if (after - before != reads) if traced else (after - before < reads):
+        report.say(f"S1P_DETAIL scmi request difference {after - before} for {reads} reads")
+        return "FAIL", line, wall_over
+    return "PASS", line, wall_over
 
 
 def judge_p2(lines, report):
@@ -306,22 +405,30 @@ def judge_p2(lines, report):
                                   report, row=name, dir=d)
     present = {key: f for key, f in rows.items() if f is not None}
     setup = sum(num(f, "setup") for f in present.values())
+    # A readback of R that is neither FORCE nor RUN: H2 / H4 broken (review a51, section 4.3).
+    rb_other = sum(num(f, "rb_other") for f in extras.values() if f is not None and "rb_other" in f)
     for (name, d), f in present.items():
         extra = extras[name, d] or {}
         phase = phases[name, d] or {}
         report.say(f"S1P_P2_ROW {name} dir={d} trials={f['trials']} viol={f['viol']}"
                    f" viol_phase={f.get('viol_phase')} gap_x_insn={f.get('gap_x_insn')} gap_y_insn={f.get('gap_y_insn')}"
-                   f" x_cyc={f.get('x_cyc_min')}..{f.get('x_cyc_max')} phase_min_hits={phase.get('min_hits')}"
-                   f" phase_below={phase.get('below')}"
-                   + "".join(f" {k}={extra[k]}" for k in ("covered", "lost", "fo", "fn", "un", "uo", "other") if k in extra))
+                   f" x_cyc={f.get('x_cyc_min')}..{f.get('x_cyc_max')} y_cyc={f.get('y_cyc_min')}..{f.get('y_cyc_max')}"
+                   f" phase_min_hits={phase.get('min_hits')} phase_below={phase.get('below')}"
+                   + "".join(f" {k}={extra[k]}" for k in ("covered", "lost", "fo", "fn", "un", "uo", "other", "rb_other")
+                             if k in extra))
     verdicts = []
-    for shape, (barrier, control, detector) in SHAPES.items():
+    for shape, (barrier, control, detectors, zero) in SHAPES.items():
         for d in DIRS:
-            b, c, det = rows[barrier, d], rows[control, d], rows[detector, d]
+            b, c = rows[barrier, d], rows[control, d]
+            dets = [rows[name, d] for name in detectors]
+            z = rows[zero, d] if zero else {}
             bx, bp, cp = extras[barrier, d], phases[barrier, d], phases[control, d]
+            fired = [(name, f) for name, f in zip(detectors, dets) if f is not None and num(f, "viol") > 0]
+            det = fired[0][1] if fired else (dets[0] if None not in dets else None)
+            res = None
             if b is not None and num(b, "viol") > 0:
                 state = "FALSIFIED"
-            elif None in (b, c, det, bx, bp, cp):
+            elif None in (b, c, bx, bp, cp, z, *dets):
                 state = "MISSING"
             elif (num(b, "trials") != P2_TRIALS or num(c, "trials") != P2_TRIALS
                   or (shape == "R" and (min(num(bx, "fo"), num(bx, "fn"), num(bx, "un")) < R_CLASS_MIN
@@ -334,10 +441,15 @@ def judge_p2(lines, report):
                 state = "UNCOVERED"
             else:
                 state = "PROVEN" if num(c, "viol") > 0 else "UNPROVEN"
+                if zero and state == "UNPROVEN":
+                    side = "y_cyc_min" if shape == "R" else "x_cyc_min"
+                    res = num(det, side) - num(z, side)
+                    state = f"UNPROVEN(res={res})"
             verdicts.append(state)
             report.say(f"S1P_P2_SHAPE shape={shape} dir={d} status={state}"
                        f" barrier_viol={b['viol'] if b else 'missing'} control_viol={c['viol'] if c else 'missing'}"
-                       f" detector_viol={det['viol'] if det else 'missing'}"
+                       f" detector={fired[0][0] if fired else 'none'} detector_viol={det['viol'] if det else 'missing'}"
+                       f" gap0_viol={z.get('viol') if zero and z else 'n/a'}"
                        f" phase_min_hits={bp.get('min_hits') if bp else 'missing'}/{cp.get('min_hits') if cp else 'missing'}")
     for name in INFO_ROWS:
         for d in DIRS:
@@ -345,6 +457,9 @@ def judge_p2(lines, report):
             report.say(f"S1P_P2_INFO {name} dir={d} viol={f['viol'] if f else 'missing'} (not part of the premise)")
     if setup:
         report.say(f"S1P_DETAIL p2_setup_stale={setup} (the trial set-up is MP_AS with readback and DSB)")
+        return "FAIL"
+    if rb_other:
+        report.say(f"S1P_DETAIL p2_readback_other={rb_other} (an R readback was neither FORCE nor RUN)")
         return "FAIL"
     if "FALSIFIED" in verdicts:
         return "FAIL"
@@ -374,7 +489,7 @@ def verify(log):
     faults = [line for line in lines
               if re.search(r"S1P_PROC1_TIMEOUT|^S1P_\w+ .*\berror=|\b(?:panic|fault)\b", line, re.I)]
     p1 = judge_p1(lines, report)
-    scmi = judge_scmi(log, report)
+    scmi, scmi_line, wall_over = judge_scmi(log, lines, report)
     p2 = judge_p2(lines, report)
     end = one(lines, "S1P_END", report)
     incomplete = []
@@ -399,7 +514,8 @@ def verify(log):
     result = ("FAIL" if faults or "FAIL" in verdicts
               else "PASS" if all(v == "PASS" for v in verdicts) else "UNPROVEN")
     report.say(f"S1P_P2_FOR_S1A {MEANING[p2]}")
-    report.say(f"S1P_VERIFY result={result} p1={p1} p2={p2} scmi={scmi} faults={len(faults)} end=1")
+    report.say(f"S1P_VERIFY result={result} p1={p1} p2={p2} scmi={scmi} faults={len(faults)}"
+               f" scmi_line={scmi_line} scmi_wall_over_30ms={wall_over} end=1")
     return report.lines, result
 
 

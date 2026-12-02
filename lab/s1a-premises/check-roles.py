@@ -6,7 +6,9 @@ usage: check-roles.py ELF [--objdump-text FILE]
 Every `s1p_*` role must (1) start with the same prologue as `s1p_nop` up to and including stamp 0
 (`ldr r12, [r7]`), so the phase is measured at the same point in every role, (2) have exactly the
 body below between stamp 0 and stamp 1 (`ldr r10, [r7]`), so the accesses under test are the
-adjacent instructions the HW-BOUNDS gaps state, and (3) sit in ISRAM (0x1000_0000..0x1000_2000).
+adjacent instructions the HW-BOUNDS gaps state, (3) sit in ISRAM (0x1000_0000..0x1000_2000), and
+(4) have the table branch, the four sled entries and stamp 0 at word-aligned addresses, so every
+fine step costs the same fetch (a branch to a 32-bit instruction at an odd halfword costs one more).
 Prints ROLES_OK or the first difference and exits 1.
 """
 import argparse
@@ -42,6 +44,9 @@ BODIES = {
     "s1p_x_ev_swap": ["str r4,[r8]", "sev", "str r4,[r1]", "str r5,[r2]"],
     "s1p_y_mp_sa": LOOP_SA,
     "s1p_y_mp_as": LOOP_AS,
+    "s1p_y_mp_af": ["mov r11,#0", "ldr r10,[r1]", "ldr r6,[r3]", "ldr lr,[r2]", "cmp r10,r4", "beq",
+                    "adds r11,r11,#1", "cmp r11,r9", "bcc", "str r10,[r0,#48]", "str lr,[r0,#52]",
+                    "str r6,[r0,#56]", "str r11,[r0,#60]"],
     "s1p_y_r": ["str r5,[r2]", "ldr r10,[r2]", "dsb sy", "ldr lr,[r1]", "str r10,[r0,#48]", "str lr,[r0,#52]"],
     "s1p_y_r_ctl": ["str r5,[r2]", "ldr lr,[r1]", "str lr,[r0,#52]"],
     "s1p_y_r_swap": ["ldr lr,[r1]", "str r5,[r2]", "ldr r10,[r2]", "str r10,[r0,#48]", "str lr,[r0,#52]"],
@@ -71,19 +76,21 @@ def normalize(mnemonic, operands):
 
 
 def functions(text):
+    """{name: (address, [normalized instruction], [address of each])}."""
     out, name = {}, None
     for line in text.splitlines():
         head = re.match(r"^([0-9a-f]{8}) <(s1p_\w+)>:$", line)
         if head:
             name = head[2]
-            out[name] = (int(head[1], 16), [])
+            out[name] = (int(head[1], 16), [], [])
             continue
         if not line.strip():
             name = None
             continue
-        insn = re.match(r"^\s*[0-9a-f]+:\s+(\S+)\s*(.*)$", line)
+        insn = re.match(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$", line)
         if name and insn:
-            out[name][1].append(normalize(insn[1], insn[2]))
+            out[name][1].append(normalize(insn[2], insn[3]))
+            out[name][2].append(int(insn[1], 16))
     return out
 
 
@@ -96,12 +103,23 @@ def check(text):
     if extra:
         return f"unchecked roles {extra}"
     base = found["s1p_nop"][1]
+    if STAMP0 not in base:
+        return "s1p_nop: no stamp 0"
     prologue = base[:base.index(STAMP0) + 1]
-    for name, (address, insns) in sorted(found.items()):
+    for name, (address, insns, addresses) in sorted(found.items()):
         if not 0x1000_0000 <= address < 0x1000_2000:
             return f"{name} at {address:#x} is not in ISRAM"
         if insns[:len(prologue)] != prologue:
             return f"{name}: prologue differs from s1p_nop"
+        # The table branch, the three sled instructions and stamp 0: word-aligned.
+        tbb = next((i for i, insn in enumerate(insns) if insn.startswith("tbb")), None)
+        stamp = len(prologue) - 1
+        sled = [i for i in range(tbb or 0, stamp) if insns[i] == "mov r12,r12"] if tbb is not None else []
+        if tbb is None or len(sled) != 3:
+            return f"{name}: no table branch with a sled of three"
+        for i in [tbb, *sled, stamp]:
+            if addresses[i] % 4:
+                return f"{name}: {insns[i]} at {addresses[i]:#x} is not word-aligned"
         rest = insns[len(prologue):]
         if STAMP1 not in rest:
             return f"{name}: no stamp 1"

@@ -180,7 +180,7 @@ pub static KINDS: [Kind; 22] = [
         As(FORCE),
         Barrier,
         roles::s1p_x_mp_af,
-        roles::s1p_y_mp_as,
+        roles::s1p_y_mp_af,
         FORCE,
         (1, 0),
     ),
@@ -189,7 +189,7 @@ pub static KINDS: [Kind; 22] = [
         As(FORCE),
         Control,
         roles::s1p_x_mp_af_ctl,
-        roles::s1p_y_mp_as,
+        roles::s1p_y_mp_af,
         FORCE,
         (0, 0),
     ),
@@ -198,7 +198,7 @@ pub static KINDS: [Kind; 22] = [
         As(FORCE),
         Detector,
         roles::s1p_x_mp_af_swap,
-        roles::s1p_y_mp_as,
+        roles::s1p_y_mp_af,
         FORCE,
         (0, 0),
     ),
@@ -290,7 +290,7 @@ pub static KINDS: [Kind; 22] = [
         As(FORCE),
         Info,
         roles::s1p_x_mp_af_swap_g16,
-        roles::s1p_y_mp_as,
+        roles::s1p_y_mp_af,
         FORCE,
         (3, 0),
     ),
@@ -299,7 +299,7 @@ pub static KINDS: [Kind; 22] = [
         As(FORCE),
         Info,
         roles::s1p_x_mp_af_swap_g64,
-        roles::s1p_y_mp_as,
+        roles::s1p_y_mp_af,
         FORCE,
         (3, 0),
     ),
@@ -437,6 +437,10 @@ struct Tally {
     /// The phase d - c0 of each class (R) and of the violations: (min, max).
     ranges: [(i32, i32); 5],
     x_cyc: (u32, u32),
+    /// Y's body (stamp 1 - stamp 0).
+    y_cyc: (u32, u32),
+    /// R: a readback (X's or Y's) that is neither FORCE nor RUN.
+    rb_other: u32,
     out: u32,
     /// proc0's PRIMASK windows: the longest, their sum, and the row's elapsed cycles.
     masked_max: u32,
@@ -467,6 +471,8 @@ impl Tally {
             other: 0,
             ranges: [EMPTY; 5],
             x_cyc: (u32::MAX, 0),
+            y_cyc: (u32::MAX, 0),
+            rb_other: 0,
             out: 0,
             masked_max: 0,
             masked_sum: 0,
@@ -479,7 +485,14 @@ impl Tally {
         *r = (r.0.min(d), r.1.max(d));
     }
 
-    fn add(&mut self, family: Family, t: &Trial, k: u32, phase: i32) {
+    fn add(&mut self, row: &Kind, t: &Trial, k: u32, phase: i32) {
+        let family = row.family;
+        self.y_cyc = (self.y_cyc.0.min(t.y_cyc), self.y_cyc.1.max(t.y_cyc));
+        // Every R role but R_CTL's reads the pin back (X: after FORCE, Y: after RUN).
+        if family == R && row.name != "R_CTL" {
+            self.rb_other += u32::from(![FORCE, RUN].contains(&t.x_rb));
+            self.rb_other += u32::from(![FORCE, RUN].contains(&t.y.a));
+        }
         self.trials += 1;
         self.setup += u32::from(t.setup_bad);
         self.x_cyc = (self.x_cyc.0.min(t.x_cyc), self.x_cyc.1.max(t.x_cyc));
@@ -560,34 +573,42 @@ impl Tally {
     }
 }
 
-/// `S1P_LAT`: this core's access costs on SysTick as a cycle counter, 64 of each, on PADS12
-/// (the same word for every kind), the other core idle.
+/// `S1P_LAT`: this core's access costs, measured in ISRAM (`roles::s1lat_measure`) with the
+/// other core waiting in WFE: 64 samples of each sequence between two SysTick reads (stamp
+/// difference, the two reads included), min..max.
 fn latency(core: usize) {
-    let marker = word(&ORDER.marker[core]);
-    let start = cycles();
+    const NAMES: [&str; 8] = [
+        "stamps",
+        "apb_read",
+        "apb_store",
+        "apb_store_readback",
+        "sram_read",
+        "apb_store_sram_read",
+        "apb_read_sram_read",
+        "sram_store_sram_read",
+    ];
+    let marker = word(&ORDER.marker[core]) as u32;
+    let mut lo = [u32::MAX; 8];
+    let mut hi = [0u32; 8];
     for _ in 0..64 {
-        read(PAD12);
+        let mut out = [0u32; 8];
+        unsafe { roles::s1lat_measure(&mut out, marker) };
+        for (i, v) in out.iter().enumerate() {
+            let v = v & 0xff_ffff;
+            lo[i] = lo[i].min(v);
+            hi[i] = hi[i].max(v);
+        }
     }
-    let apb_read = cycles_since(start);
-    let start = cycles();
-    for _ in 0..64 {
-        write(PAD12, PAD_NEUTRAL);
+    struct Lat([u32; 8], [u32; 8]);
+    impl core::fmt::Display for Lat {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            for (i, name) in NAMES.iter().enumerate() {
+                write!(f, " {name}={}..{}", self.0[i], self.1[i])?;
+            }
+            Ok(())
+        }
     }
-    let apb_store = cycles_since(start);
-    read(PAD12);
-    let start = cycles();
-    for _ in 0..64 {
-        write(PAD12, PAD_NEUTRAL);
-        read(PAD12);
-    }
-    let pair = cycles_since(start);
-    let start = cycles();
-    for _ in 0..64 {
-        read(marker);
-    }
-    let sram = cycles_since(start);
-    log!("S1P_LAT core={core} apb_read_x64={apb_read} apb_store_x64={apb_store} apb_store_readback_x64={pair} sram_read_x64={sram}\n")
-        .ok();
+    log!("S1P_LAT core={core} where=isram peer=wfe{}\n", Lat(lo, hi)).ok();
 }
 
 /// One trial as proc0 sees it.
@@ -596,8 +617,11 @@ struct Trial {
     y: Ctx,
     /// proc0's stamp 0 minus proc1's (24-bit, signed).
     d: i32,
-    /// X's body in cycles (stamp 1 - stamp 0).
+    /// X's and Y's bodies in cycles (stamp 1 - stamp 0).
     x_cyc: u32,
+    y_cyc: u32,
+    /// X's readback (R roles).
+    x_rb: u32,
     final_ctrl: u32,
     setup_bad: bool,
     /// proc0's PRIMASK window of this trial, in cycles.
@@ -617,16 +641,25 @@ pub fn coordinate(stop_seq: u32) -> Outcome {
     write(PAD12, PAD_NEUTRAL);
     // Both SysTicks free-run from here to the end of the group: one fixed offset between them.
     cycles_start();
+    // proc1 waits in WFE (it set `following` to !stop_seq first) while proc0 measures.
+    let start = now_us();
+    while ORDER.following.load(Relaxed) != !stop_seq && now_us().wrapping_sub(start) < 2_000_000 {
+        core::hint::spin_loop();
+    }
     latency(0);
     ORDER.lat0.store(stop_seq, Relaxed);
+    rp1_rt::send_event();
     let mut k = ORDER.trial.load(Relaxed);
-    let start = now_us();
     let mut completed = true;
+    // proc0 waits in WFE while proc1 measures; proc1 sends an event after `following`. Any
+    // interrupt (Linux's SCMI requests) also ends a WFE, so the limit is checked.
+    let start = now_us();
     while ORDER.following.load(Relaxed) != stop_seq {
         if now_us().wrapping_sub(start) > 2_000_000 {
             completed = false;
             break;
         }
+        rp1_rt::wait_for_event();
     }
     let mut flagged = false;
     // The zero phase c0: the median d of the calibration (no bodies, offset 0, fine 0).
@@ -665,7 +698,7 @@ pub fn coordinate(stop_seq: u32) -> Outcome {
                     tally.elapsed += u64::from(now.wrapping_sub(prev) & 0xff_ffff);
                     prev = now;
                     match result {
-                        Some(t) => tally.add(row.family, &t, k, t.d - c0),
+                        Some(t) => tally.add(row, &t, k, t.d - c0),
                         None => {
                             completed = false;
                             report(row, dir, &tally);
@@ -718,8 +751,8 @@ fn report(row: &Kind, dir: u32, t: &Tally) {
     let (min_hits, below, empty) = t.coverage();
     let (vlo, vhi) = range(t.ranges[4]);
     log!(
-        "S1P_ORDER row={name} dir={dir} trials={} setup={} viol={} first_viol_phase={first_phase} first_viol_trial={first_trial} viol_phase={vlo}..{vhi} gap_x_insn={} gap_y_insn={} x_cyc_min={} x_cyc_max={}\n",
-        t.trials, t.setup, t.viol, row.gap_x, row.gap_y, t.x_cyc.0, t.x_cyc.1
+        "S1P_ORDER row={name} dir={dir} trials={} setup={} viol={} first_viol_phase={first_phase} first_viol_trial={first_trial} viol_phase={vlo}..{vhi} gap_x_insn={} gap_y_insn={} x_cyc_min={} x_cyc_max={} y_cyc_min={} y_cyc_max={}\n",
+        t.trials, t.setup, t.viol, row.gap_x, row.gap_y, t.x_cyc.0, t.x_cyc.1, t.y_cyc.0, t.y_cyc.1
     )
     .ok();
     log!(
@@ -744,8 +777,8 @@ fn report(row: &Kind, dir: u32, t: &Tally) {
     if row.family == R {
         let [fo, fnew, un, uo, _] = t.ranges.map(range);
         log!(
-            "S1P_ORDER_R row={name} dir={dir} fo={} fn={} un={} uo={} other={} fo_phase={}..{} fn_phase={}..{} un_phase={}..{} uo_phase={}..{}\n",
-            t.fo, t.fnew, t.un, t.uo, t.other, fo.0, fo.1, fnew.0, fnew.1, un.0, un.1, uo.0, uo.1
+            "S1P_ORDER_R row={name} dir={dir} fo={} fn={} un={} uo={} other={} rb_other={} fo_phase={}..{} fn_phase={}..{} un_phase={}..{} uo_phase={}..{}\n",
+            t.fo, t.fnew, t.un, t.uo, t.other, t.rb_other, fo.0, fo.1, fnew.0, fnew.1, un.0, un.1, uo.0, uo.1
         )
         .ok();
     } else {
@@ -818,6 +851,8 @@ fn trial(kind: u32, dir: u32, c: i32, k: u32) -> Option<Trial> {
     };
     Some(Trial {
         x_cyc: x.stamp0.wrapping_sub(x.stamp1) & 0xff_ffff,
+        y_cyc: y.stamp0.wrapping_sub(y.stamp1) & 0xff_ffff,
+        x_rb: x.a,
         y,
         d,
         final_ctrl,
@@ -829,13 +864,15 @@ fn trial(kind: u32, dir: u32, c: i32, k: u32) -> Option<Trial> {
 /// proc1's part: follow trials until the coordinator writes `stop_seq`.
 pub fn follow(stop_seq: u32) {
     cycles_start();
-    // One core at a time: the costs are not the other core's contention.
+    // One core at a time, the other in WFE: the costs are not the other core's traffic.
+    ORDER.following.store(!stop_seq, Relaxed);
     while ORDER.lat0.load(Relaxed) != stop_seq {
-        core::hint::spin_loop();
+        rp1_rt::wait_for_event();
     }
     latency(1);
     let mut last = ORDER.trial.load(Relaxed);
     ORDER.following.store(stop_seq, Relaxed);
+    rp1_rt::send_event();
     loop {
         if ORDER.stop.load(Relaxed) == stop_seq {
             write(SYST_CSR, 0);
