@@ -125,7 +125,8 @@ class StaticCheck(unittest.TestCase):
         self.assertTrue(any("TABLE" in e for e in errors))
 
     def test_the_lab_places_its_force_measurements(self):
-        nm = NM + "10000180 00000010 t app::force_in_isram\n20002010 00000010 t app::force_in_shared_sram\n"
+        nm = NM + ("10000180 00000010 t app::force_in_isram\n20002010 00000010 t app::force_in_shared_sram\n"
+                   "10000190 00000010 t app::owner::time_force\n100001a0 00000010 t rp1_hal::safety::lab::stamp_pair_cost\n")
         self.assertEqual(self.check("", nm=nm, lab=True), [])
         swapped = nm.replace("10000180 00000010 t app::force_in_isram", "20002020 00000010 t app::force_in_isram")
         errors = self.check("", nm=swapped, lab=True)
@@ -148,7 +149,8 @@ def firmware_formats():
 
 FORMATS = firmware_formats()
 # A boot that passes: M = 2 µs, M' = 3 µs, W = 1 µs (200 cycles), W_r = 0.5 µs (100 cycles).
-M2 = dict(window="normal", req=2, window_id=1, m_window=1, monitor_ticks=4000, monitor_missed=0, m_max_us=2,
+M2 = dict(window="normal", req=2, counter="systick_cvr", wr_stamp_min=12, wr_stamp_max=19, w_stamp_min=12,
+          w_stamp_max=19, window_id=1, m_window=1, monitor_ticks=4000, monitor_missed=0, m_max_us=2,
           m_early_us=0, b_window=1, backstop_ticks=4000, backstop_missed=0, m_prime_max_us=3, m_prime_early_us=1,
           r_window=1, releases=5, wr_min=80, wr_max=100, forced_m2=0, forced_m4=0, w_sram_n=1000, w_sram_min=150,
           w_sram_max=200, w_isram_n=1000, w_isram_min=100, w_isram_max=120)
@@ -286,13 +288,18 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.result(boot(UNACKED={"fell": 6555})), "FAIL")
         # The fault window's huge delays are reported, not used.
         self.assertIn("m_us=2 ", verify.verify(boot())[0][0])
+        self.assertIn("counter=systick_cvr", verify.verify(boot())[0][0])
 
     def test_the_normal_window_is_checked(self):
         for change in ({"monitor_missed": 1}, {"m_max_us": 1001}, {"wr_min": 0}, {"wr_min": 120},
                        {"w_sram_n": 999}, {"w_isram_min": 0}, {"w_isram_min": 130}, {"releases": 2},
-                       {"m_window": 2}, {"window_id": 2}):
+                       {"m_window": 2}, {"window_id": 2}, {"w_stamp_min": 0},
+                       {"wr_stamp_min": 20}, {"wr_min": 19}, {"w_isram_min": 19}, {"w_sram_min": 19},
+                       {"w_sram_min": 0, "w_sram_max": 0}):
             self.assertEqual(self.result(boot(changes={("M2", "normal"): change})), "FAIL", change)
         self.assertEqual(self.result(boot(changes={("M2", "normal"): {"m_early_us": 5}})), "UNDECIDED")
+        # The firmware names its counter; another one is refused.
+        self.assertEqual(self.result(boot().replace("counter=systick_cvr", "counter=dwt", 1)), "FAIL")
         self.assertEqual(self.result(boot(changes={("M2", "fault"): {"r_window": 1}})), "FAIL")
 
     def test_release_stop_judges_the_backstop_and_m4_cases(self):

@@ -67,7 +67,11 @@ fn one_shot(safe: &mut Safe<Motor>, seq: u32, op: u32) {
                 force_cycles(force_in_shared_sram),
                 force_cycles(force_in_isram),
             );
-            publish(seq, &[sram.0, sram.1, sram.2, isram.0, isram.1, isram.2]);
+            let stamps = lab::stamp_pair_cost();
+            let result = [
+                sram.0, sram.1, sram.2, isram.0, isram.1, isram.2, stamps.0, stamps.1,
+            ];
+            publish(seq, &result);
         }
         OP_PRESENT => publish(seq, &present(safe)),
         OP_CAPTURE_NEXT => publish(seq, &capture_next(safe)),
@@ -179,21 +183,27 @@ fn unacked(safe: &mut Safe<Motor>, seq: u32) -> [u32; 3] {
     [over, o.fell.load(Relaxed), o.en_high.load(Relaxed)]
 }
 
-/// (count, min, max) cycles of 1,000 FORCEs, each under PRIMASK, timed by this core's DWT
-/// cycle counter.
+/// (count, min, max) cycles of 1,000 FORCEs, each under PRIMASK between two stamps of this
+/// core's SysTick (the backstop's, running; `lab::elapsed`), stamps included.
 fn force_cycles(force: fn()) -> (u32, u32, u32) {
     let (mut n, mut min, mut max) = (0, u32::MAX, 0);
     for _ in 0..1_000 {
-        let cycles = rp1_rt::interrupt::__primask_free(|| {
-            let began = lab::cycles();
-            force();
-            lab::cycles().wrapping_sub(began)
-        });
+        let cycles = time_force(force);
         n += 1;
         min = min.min(cycles);
         max = max.max(cycles);
     }
     (n, min, max)
+}
+
+/// One timed FORCE. The stamps run from ISRAM wherever the FORCE's code is.
+#[rp1_rt::isram]
+fn time_force(force: fn()) -> u32 {
+    rp1_rt::interrupt::__primask_free(|| {
+        let began = lab::stamp();
+        force();
+        lab::elapsed(began, lab::stamp())
+    })
 }
 
 #[inline(never)]
