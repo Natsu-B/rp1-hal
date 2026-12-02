@@ -139,9 +139,11 @@ latched before the wait is probed at once.
 `completed(&irq).await` is the async form of the same wait. For PIO it covers the
 payload, the request ACK and retirement. `Ok`, `Bus` and `Cancelled` are proven
 outcomes. Dropping the handle then returns the claims, and `try_reclaim` returns them
-with the same outcome. A TX still needs its [reclaim conditions](#pio-fifos). A transfer
-whose data was complete before `cancel_until` proved it idle still reports `Cancelled`. Poll in unmasked thread mode using an IRQ-safe
-waker. Any other context is refused before the device is touched. Dropping the
+with the same outcome. If the first stop observation proves payload DONE, cancellation
+preserves the successful transfer outcome. If the stop request comes first, the transfer
+reports `Cancelled` after retirement. For TX, cancellation stops the SM in either case,
+and remaining FIFO words may be discarded at reclaim. See the [reclaim conditions](#pio-fifos).
+Poll in unmasked thread mode using an IRQ-safe waker. Any other context is refused before the device is touched. Dropping the
 future removes its waker and leaves the transfer running.
 
 Both forms check the device once per new piece of evidence from the ISR. If no
