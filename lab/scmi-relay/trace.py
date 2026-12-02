@@ -4,6 +4,7 @@
     trace.py replies OUT [--chunks N]   N x 100 reads of clk_summary (12 requests each), traced
     trace.py window OUT --seconds S     clk_summary read in a loop for S s, traced; another
                                         process holds proc1's server meanwhile (rows F2, F3)
+    trace.py irq57-window OUT          one clk_summary sweep for the active IRQ57 window
     trace.py --verify OUT               the result again, from the saved files (on the host)
 
 Each traced transfer is a pair of the kernel's `scmi_xfer_begin` / `scmi_xfer_end` events with
@@ -69,8 +70,8 @@ def sweep():
         stream.read()
 
 
-def transfers(out, failures):
-    """Every transfer that began and ended in a trace, in order: (begin_us, took_us, pt, msg, s)."""
+def transfers(out, failures, strict=False):
+    """Every transfer that began and ended in a trace, in order: (begin_us, took_us, pt, msg, s, seq)."""
     done = []
     files = sorted(out.glob("trace-*.gz"))
     for path in files:
@@ -91,12 +92,16 @@ def transfers(out, failures):
                 continue
             key = fields.group(1, 2, 3, 4)
             if match[3] == "scmi_xfer_begin":
+                if strict and key in active:
+                    failures.append(f"{path.name}: duplicate begin {key}")
                 active[key] = now
                 continue
             if key not in active:
-                continue  # began before the trace
+                if strict:
+                    failures.append(f"{path.name}: end without begin {key}")
+                continue
             begin = active.pop(key)
-            done.append((begin, now - begin, int(fields[1], 16), int(fields[2], 16), int(fields[5])))
+            done.append((begin, now - begin, int(fields[1], 16), int(fields[2], 16), int(fields[5]), int(fields[3], 16)))
         if active:
             failures.append(f"{path.name}: {len(active)} transfers without an end")
     return files, done
@@ -105,12 +110,20 @@ def transfers(out, failures):
 def verify(out):
     mode = json.loads((out / "mode.json").read_text())
     failures = []
-    files, done = transfers(out, failures)
+    irq57 = mode["kind"] == "irq57-window"
+    files, done = transfers(out, failures, strict=irq57)
     if len(files) != mode["chunks"]:
         failures.append(f"{len(files)} of {mode['chunks']} traces")
-    ok = sorted(took for _, took, _, _, s in done if s == 0)
-    errors = [(begin, took, pt, msg, s) for begin, took, pt, msg, s in done if s != 0]
+    ok = sorted(took for _, took, _, _, s, _ in done if s == 0)
+    errors = [(begin, took, pt, msg, s) for begin, took, pt, msg, s, _ in done if s != 0]
     n = len(done)
+    if irq57:
+        for _, _, pt, msg, status, seq in done:
+            print(f"TRACE_IRQ57_REPLY protocol={pt} message={msg} seq={seq} status={status}")
+        for failure in failures[:20]:
+            print(f"TRACE_FAIL {failure}")
+        print(f"TRACE_IRQ57 n={n} errors={len(errors)} result={'FAIL' if failures or errors else 'PASS'}")
+        return bool(failures or errors)
     if mode["kind"] == "replies":
         if n < mode["wanted"]:
             failures.append(f"{n} of {mode['wanted']} replies")
@@ -131,7 +144,7 @@ def verify(out):
     timeouts = sum(s == TIMEOUT for *_, s in errors)
     rate_get_only = all(pt == CLOCK_PROTOCOL and msg == RATE_GET for _, _, pt, msg, _ in errors)
     last = max((begin + took for begin, took, *_ in errors), default=None)
-    after = sum(1 for begin, _, _, _, s in done if s == 0 and last is not None and begin > last)
+    after = sum(1 for begin, _, _, _, s, _ in done if s == 0 and last is not None and begin > last)
     held = sum(1 for took in ok if took >= mode["held_us"])
     for failure in failures[:20]:
         print(f"TRACE_FAIL {failure}")
@@ -148,7 +161,7 @@ def parse(argv=None):
     required one, argparse's default parser stops at the first option and refuses OUT after it,
     so the positionals are collected across the options."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("mode", nargs="?", choices=("replies", "window"))
+    parser.add_argument("mode", nargs="?", choices=("replies", "window", "irq57-window"))
     parser.add_argument("out", type=Path)
     parser.add_argument("--chunks", type=int, default=10)
     parser.add_argument("--seconds", type=float, default=3.0)
@@ -165,6 +178,11 @@ def main():
     args = parse()
     if args.verify:
         return verify(args.out)
+    if args.mode == "irq57-window":
+        def run(_):
+            sweep()
+            return False
+        return record(args.out, {"kind": args.mode, "chunks": 1}, run)
     if args.mode == "replies":
         def run(chunk):
             for _ in range(SWEEPS):

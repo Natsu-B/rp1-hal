@@ -97,6 +97,7 @@ def uart(relay_spans=(120,) * 12_000, occ0=4_000, occ1=60_000, relays=24_160, re
         if n == 0:
             lines.append(count_line(*boot))
         lines.append(f"RLY_DONE cmd=0x52420{2 if n else 5}00 ok=1")
+    lines.append("RLY_IRQ57_WINDOW opened=1 active=1 event=1 first_match=1 header=0x00045006 reentries=1")
     for _ in range(10):
         lines.append("RLY_HOLD ms=20 held_us=20011 requests_before=24100 requests_after=24101 relays=24101")
     lines.append("RLY_HOLD ms=100 held_us=100008 requests_before=24300 requests_after=24301 relays=24302")
@@ -151,6 +152,7 @@ class Boot:
         (self.dir / "dmesg-base.txt").write_text("[    3.654711] arm-scmi arm-scmi.1.auto: SCMI max-rx-timeout: 30ms\n")
         for name, n in (("replies-wfe", 10), ("replies-sram", 10), ("f1", 1)):
             self.trace(name, n, [rate_gets(1_200)] * n)
+        self.irq57(rate_gets(2))
         self.window("f2", [rate_gets(500) + [(90_000_000, 19_800, 0x14, 6, 0)]])
         self.window("f3", [rate_gets(300) + [(81_000_000, 30_010, 0x14, 6, -110)]
                            + rate_gets(300, start=82_000_000)])
@@ -158,6 +160,13 @@ class Boot:
     def trace(self, name, chunks, xfers):
         rc, text = run(trace.verify, self.record(name, chunks, xfers, "replies"))
         (self.dir / f"{name}.txt").write_text(text)
+
+    def irq57(self, xfers):
+        with tempfile.TemporaryDirectory(dir=self.dir) as trace_dir:
+            out = Path(trace_dir) / "trace"
+            write_trace(out, 1, [xfers], "irq57-window")
+            _, text = run(trace.verify, out)
+        (self.dir / "irq57-window.txt").write_text(text)
 
     def window(self, name, xfers):
         rc, text = run(trace.verify, self.record(name, 1, xfers, "window"))
@@ -191,7 +200,7 @@ class Verify(unittest.TestCase):
         self.assertIn("RELAY_HW result=INHERITED_FAIL rows=S1-occ unproven=-", text)
         self.assertNotIn(" PASS rows", text)
         for name in ("boot", "R1-wfe", "R1-sram", "R2-batch0", "R6", "R6-boot", "R6-linux", "R7-wfe",
-                     "R7-boot", "F1", "F2", "F3", "M5-stuck"):
+                     "R7-boot", "F1", "F2", "F3", "M5-stuck", "S8-irq57-window"):
             self.assertEqual(rows[name], "PASS", text)
         self.assertEqual(rows["S1-occ-batch0"], "INHERITED_FAIL")
 
@@ -320,6 +329,19 @@ class Verify(unittest.TestCase):
             capture(self.boot.dir, text)
             _, rows, report = self.boot.judge()
             self.assertEqual(rows["R6-boot"], "FAIL", report)
+
+    def test_irq57_window_requires_reentry_and_one_matching_reply(self):
+        for old, new in [("opened=1", "opened=0"), ("active=1", "active=0"),
+                         ("first_match=1", "first_match=0"), ("reentries=1", "reentries=2"),
+                         ("0x00045006", "0x000c5006")]:
+            capture(self.boot.dir, uart().replace(old, new, 1))
+            _, rows, report = self.boot.judge()
+            self.assertEqual(rows["S8-irq57-window"], "FAIL", report)
+        capture(self.boot.dir, uart())
+        for replies in [rate_gets(1), rate_gets(1) + rate_gets(1, status=-110)]:
+            self.boot.irq57(replies)
+            _, rows, report = self.boot.judge()
+            self.assertEqual(rows["S8-irq57-window"], "FAIL", report)
 
     def test_repeated_force_quarantines_proc1(self):
         for stuck in (None, "Serving(65535)"):

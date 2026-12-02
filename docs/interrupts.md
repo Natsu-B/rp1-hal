@@ -127,6 +127,12 @@ HW。実機ラボで観測したスコープの最大経過時間は 548 µs。
 スタックの見積もりには IRQ57 と、そこへネストする制御・デバイス IRQ を含める。
 終端停止では制御・デバイス IRQ をマスクし、配送が有効で実行中でない IRQ57 を優先度 1 に上げて応答を続ける。
 
+SCMI を proc1 が担当する構成では、proc0 の IRQ57 が中継する。最後の `PROC_EVENTS` read が 0 の後で
+Linux が SET すると、例外復帰までその bit は残る（STATIC）。ARMv7-M の NVIC では、入力がレベルなら
+復帰時の asserted レベルで再び pending になり、パルスなら active 中の新しい入力で active+pending になる
+（DOC、ARMv7-M Architecture Reference Manual の例外状態遷移）。いずれも開いている IRQ57 へ入力が
+届けば再入場する。RP1 の IRQ57 入力経路がこの窓の assertion を NVIC へ届けるかは実機未確認（HYP）。
+
 ## 2. 所有
 
 STATIC（`rp1-build`、`cargo-rp1`）: 線は宣言で所有したコアにだけ渡る。生成される `ProcNResources.irq` に

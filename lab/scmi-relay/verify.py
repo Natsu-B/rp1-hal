@@ -13,6 +13,7 @@ BOOT_DIR holds what the runner saved for the boot:
     status-boot.txt   linux-status at multi-user, before any command
     replies-wfe.txt   trace.py replies, batch 1 (proc1's thread in WFE)
     replies-sram.txt  trace.py replies, batch 2 (proc1's thread busy in shared SRAM)
+    irq57-window.txt trace.py irq57-window, one sweep before the deliberate holds
     dmesg-base.txt    dmesg after batch 2, before any hold
     f2.txt            trace.py window around ten 20 ms holds of proc1's server line
     f3.txt            trace.py window around one 100 ms hold
@@ -306,6 +307,27 @@ def judge(boot):
             verdict = "PASS"
         row("F3", verdict, f"holds=1 serving_after={int(serving)} "
             + " ".join(f"{k}={v}" for k, v in w.items()))
+    # S8: the rising mailbox bit while IRQ57 was active names a specific Linux transfer.
+    window = one(uart, "RLY_IRQ57_WINDOW ")
+    irq57_trace = boot / "irq57-window.txt"
+    trace_summary = one(irq57_trace, "TRACE_IRQ57 ")
+    replies = lines(irq57_trace, "TRACE_IRQ57_REPLY ")
+    raw_header = window.get("header", "") if window else ""
+    header = int(raw_header, 16) if re.fullmatch(r"0x[0-9a-fA-F]{8}", raw_header) else None
+    if header is None:
+        matched = []
+    else:
+        key = (str((header >> 10) & 0xff), str(header & 0xff), str((header >> 18) & 0x3ff))
+        matched = [x for x in replies if (x.get("protocol"), x.get("message"), x.get("seq")) == key]
+    ok = (window and all(window.get(key) == "1" for key in
+                         ("opened", "active", "event", "first_match", "reentries"))
+          and trace_summary and trace_summary.get("result") == "PASS"
+          and trace_summary.get("errors") == "0" and trace_summary.get("n") == str(len(replies))
+          and len(matched) == 1 and matched[0].get("status") == "0")
+    row("S8-irq57-window", "PASS" if ok else "FAIL",
+        f"header={raw_header or '-'} reentries={window.get('reentries') if window else '-'} "
+        f"matched_replies={len(matched)} errors={trace_summary.get('errors') if trace_summary else '-'}")
+
     # F1: proc1's thread stopped; its server keeps answering. The relays proc0 counted around
     # the stop (24 bits, from the COUNTS commands before HALT1 and after the replies) rise by at
     # least the traced replies; PLAT_SCMI's u16 count can saturate and is only printed.
