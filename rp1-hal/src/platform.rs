@@ -23,7 +23,8 @@
 //!    publishing that the endpoint is quiesced, proc1's generated start clears the channel and
 //!    installs the server, and this step waits (with proc0's wait timer, 10 ms from the entry
 //!    into `start`) until proc1 reports it serving. A refusal or no report fails `start` with
-//!    [`InitError::ScmiNotReady`] and LTSSM enable stays 0.
+//!    [`InitError::ScmiNotReady`] and LTSSM enable stays 0. A failed `prepare`, or a `start`
+//!    that stopped waiting, tells proc1, which then does not serve.
 //! 7. Endpoint bring-up: PERSTn wait (up to 20 s), core alive, DBI, LTSSM enable, link.
 //! 8. SYSCFG reset released.
 //! 9. Publish SCMI Serving with zero requests, then enable proc0 IRQ57 at the declared SCMI
@@ -193,6 +194,9 @@ pub enum ScmiNotReady {
     RelayLineBusy { inte: u32, intf: u32, ints: u32 },
     /// The wait itself failed (thread context, masks or the wait timer's alarm).
     Wait(crate::timer::Error),
+    /// proc1's view: proc0's `prepare` failed, or its `start` stopped waiting for proc1, so
+    /// proc1 does not serve (proc0 has its own [`InitError`]).
+    Platform,
 }
 
 /// The wait for proc1's SCMI server, in µs from the entry into `start`: the R2-0 probe measured
@@ -356,6 +360,9 @@ trait PrepareSteps {
     fn quiesce(&mut self) -> Result<u32, ColdError>;
     /// The end of `prepare`: when proc1 serves, publishes that the endpoint is quiesced.
     fn quiesced(&mut self);
+    /// `prepare` failed: when proc1 serves, tells proc1 so that it does not wait for the
+    /// quiesce without end.
+    fn failed(&mut self);
 }
 
 /// The steps of start, apart from their order ([`start`]): one implementation for each serving
@@ -384,8 +391,21 @@ struct Quiesced {
     linux_blocks: linux_blocks::Report,
 }
 
-/// Steps 0..5 of the module documentation.
+/// Steps 0..5 of the module documentation. Any failure is also reported with
+/// [`PrepareSteps::failed`].
 fn prepare<S: PrepareSteps, N>(
+    s: &mut S,
+    log: impl FnOnce(&mut S) -> Result<(), Error>,
+    before_link: impl FnOnce(&mut S, &Clocks),
+) -> Result<(Clocks, Quiesced), InitError<N>> {
+    let prepared = prepare_steps(s, log, before_link);
+    if prepared.is_err() {
+        s.failed();
+    }
+    prepared
+}
+
+fn prepare_steps<S: PrepareSteps, N>(
     s: &mut S,
     log: impl FnOnce(&mut S) -> Result<(), Error>,
     before_link: impl FnOnce(&mut S, &Clocks),
@@ -476,6 +496,11 @@ impl<C: ServingCore> PrepareSteps for Rp1<C> {
             );
         }
     }
+    fn failed(&mut self) {
+        if C::PROC1 {
+            scmi::proc1::publish_failed(&scmi::proc1::HANDSHAKE, scmi::proc1::epoch());
+        }
+    }
 }
 
 impl<C> Rp1<C> {
@@ -530,12 +555,15 @@ mod relayed {
             let ready = || scmi::proc1::readiness(&scmi::proc1::HANDSHAKE, epoch);
             let waited = Deadline::after(Duration::from_ticks(SCMI_READY_US))
                 .and_then(|end| self.wait.wait_until(end, ready));
-            match waited {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(refused)) => Err(refused),
-                Err(crate::timer::Error::Timeout) => Err(ScmiNotReady::Timeout),
-                Err(error) => Err(ScmiNotReady::Wait(error)),
-            }
+            let not_ready = match waited {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(refused)) => refused,
+                Err(crate::timer::Error::Timeout) => ScmiNotReady::Timeout,
+                Err(error) => ScmiNotReady::Wait(error),
+            };
+            // A proc1 that starts late must not serve without a link.
+            scmi::proc1::publish_failed(&scmi::proc1::HANDSHAKE, epoch);
+            Err(not_ready)
         }
         fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
             self.steps.bring_up()
@@ -584,6 +612,8 @@ mod tests {
         Quiesce,
         /// The end of prepare: the quiesce published for proc1.
         Quiesced,
+        /// prepare failed: told to proc1.
+        Failed,
         ScmiReset,
         BringUp,
         Syscfg,
@@ -730,6 +760,9 @@ mod tests {
         fn quiesced(&mut self) {
             self.trace.push(Ev::Quiesced);
         }
+        fn failed(&mut self) {
+            self.trace.push(Ev::Failed);
+        }
     }
 
     /// I1: cold start. The SCMI channel is first written after LTSSM enable read back as 0
@@ -809,7 +842,7 @@ mod tests {
         f.ltssm = true;
         f.link = true;
         assert_eq!(f.run().unwrap_err(), InitError::Warm { monitor2: UP });
-        assert_eq!(f.trace.last(), Some(&Ev::Monitor2(true)));
+        assert!(f.trace.ends_with(&[Ev::Monitor2(true), Ev::Failed]));
         for ev in [
             Ev::Quiesce,
             Ev::Quiesced,
@@ -898,7 +931,7 @@ mod tests {
             f.run().unwrap_err(),
             InitError::Quiesce(ColdError::PreState1(0x1fb))
         );
-        assert_eq!(f.trace.last(), Some(&Ev::Monitor2(false)));
+        assert!(f.trace.ends_with(&[Ev::Monitor2(false), Ev::Failed]));
         assert!(!f.has(Ev::Quiesced) && !f.has(Ev::ScmiReset));
     }
 
@@ -910,7 +943,41 @@ mod tests {
         let mut f = Fake::cold();
         f.authority = Err(Error::Hardware);
         assert_eq!(f.run().unwrap_err(), InitError::Authority(Error::Hardware));
-        assert_eq!(f.trace, [Ev::PcieInitializing, Ev::Clocks, Ev::Authority]);
+        assert_eq!(
+            f.trace,
+            [Ev::PcieInitializing, Ev::Clocks, Ev::Authority, Ev::Failed]
+        );
+    }
+
+    /// Handover M6: every failed prepare tells proc1 (`failed`, which proc1's start waits for
+    /// next to the quiesce), once and as its last step; a prepare that succeeds does not.
+    /// proc1's side is `scmi::proc1::tests::proc1_does_not_wait_after_proc0_gave_up`.
+    #[test]
+    fn a_failed_prepare_tells_proc1() {
+        type Case = (&'static str, fn(&mut Fake));
+        let cases: [Case; 5] = [
+            ("authority", |f| f.authority = Err(Error::Hardware)),
+            ("warm", |f| {
+                f.ltssm = true;
+                f.link = true;
+            }),
+            ("quiesce", |f| f.quiesce = Err(ColdError::PreState1(0x1fb))),
+            ("link up", |f| {
+                f.ltssm = true;
+                f.rise = Rise::InQuiesce;
+            }),
+            ("none", |_| {}),
+        ];
+        for (name, setup) in cases {
+            let mut f = Fake::cold();
+            setup(&mut f);
+            let failed = f.prepare().is_err();
+            assert_eq!(failed, name != "none", "{name}");
+            let told = f.trace.iter().filter(|e| **e == Ev::Failed).count();
+            assert_eq!(told, usize::from(failed), "{name}");
+            assert_eq!(f.trace.last() == Some(&Ev::Failed), failed, "{name}");
+            assert_eq!(f.has(Ev::Quiesced), !failed, "{name}");
+        }
     }
 
     #[test]
@@ -1038,6 +1105,7 @@ mod tests {
             cold::quiesce_with(self)
         }
         fn quiesced(&mut self) {}
+        fn failed(&mut self) {}
     }
 
     impl StartSteps for Regs {

@@ -46,8 +46,9 @@ impl Scmi<rp1_rt::Proc0> {
 
 impl Scmi<rp1_rt::Proc1> {
     /// Starts the server on proc1's IO_BANK1 line, the line proc0's relay forces, at
-    /// `priority`: waits in WFE until proc0's `prepare` has quiesced the endpoint, then, on a
-    /// cold start, checks the line (refused with [`ScmiNotReady::RelayLineBusy`] if bank 1's `PROC1_INTE` is set or a
+    /// `priority`: waits in WFE until proc0's `prepare` has quiesced the endpoint (or proc0
+    /// published that it gave up: [`ScmiNotReady::Platform`]), then, on a cold start, checks the
+    /// line (refused with [`ScmiNotReady::RelayLineBusy`] if bank 1's `PROC1_INTE` is set or a
     /// force other than the relay's is up, which proc0's `start` reports in turn), clears the
     /// channel, installs the server with zero votes, enables the line and publishes
     /// `SCMI_READY`. Linux sees RP1 only after proc0's `start` enabled the relay.

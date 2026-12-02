@@ -43,7 +43,7 @@ pub use relay::RelayState;
 /// Not an API.
 #[doc(hidden)]
 pub mod __vector {
-    pub use super::proc1::proc1_server;
+    pub use super::proc1::{proc0_parked, proc1_server};
     pub use super::relay::proc0_relay;
 }
 

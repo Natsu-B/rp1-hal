@@ -556,9 +556,11 @@ fn scmi_line() -> u8 {
 }
 
 /// After [`mask_for_park`]: the image's other SCMI line, as its declaration binds it
-/// (`services.scmi.core`, rp1-build), IO_BANK1's on proc1 when proc1 serves. The generated code
-/// defines `__rp1_scmi_park`, empty when proc0 serves; with LTO the call then folds away. A
-/// separate call, not part of `mask_for_park`, whose code stays that of an image without it.
+/// (`services.scmi.core`, rp1-build), IO_BANK1's on proc1 when proc1 serves; on proc0 the
+/// generated code then tells a waiting proc1 that the platform start will not finish. The
+/// generated code defines `__rp1_scmi_park`, empty when proc0 serves; with LTO the call then
+/// folds away. A separate call, not part of `mask_for_park`, whose code stays that of an image
+/// without it.
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 #[inline(always)]
 pub(crate) fn park_other_scmi_line() {
