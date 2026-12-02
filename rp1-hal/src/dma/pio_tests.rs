@@ -1175,34 +1175,45 @@ fn tx_terminal_with_data_left_cannot_retire_the_endpoint() {
 }
 
 #[test]
-fn reclaim_cancelled_tx_discards_fifo_and_shift_state_before_returning_claims() {
-    with_running_tx(|mut tx| {
-        let mut io = fake();
-        let mut ch = channel();
-        let pool = pool::fake_pool::<1>();
-        let mut lease = pool.lease(0, 36).unwrap();
-        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
-        io.tx_fifo = Some((1..=8).collect());
-        io.tx_osr = 9;
-        io.tx_isr = 10;
-        io.regs.insert(sm_reg(0, SHIFTCTRL), AUTOPULL);
-        io.regs.insert(sm_reg(0, PINCTRL), 1 << 29);
-        io.regs.insert(CTRL, 1 << 1);
-        assert_eq!(transfer.cancel(&mut io, Error::Cancelled), Ok(()));
-        assert_eq!(io.tx_fifo.as_ref().unwrap().len(), 8);
-        assert_eq!(transfer.return_endpoints(&mut io), Ok(()));
-        assert!(io.tx_fifo.as_ref().unwrap().is_empty());
-        assert_eq!((io.tx_osr, io.tx_isr), (0, 0));
-        assert_eq!(io.read(CTRL), 1 << 1);
-        assert_eq!(io.read(sm_reg(0, SHIFTCTRL)), AUTOPULL);
-        assert_eq!(io.read(sm_reg(0, PINCTRL)), 1 << 29);
-        assert!(!tx.is_quarantined() && !ch.is_quarantined() && !lease.is_quarantined());
-        let (stopped, _) = tx.try_into_inner().ok().unwrap();
-        let (mut stopped, error) = stopped.start().err().unwrap().into_parts();
-        assert_eq!(error, crate::Error::Precondition);
-        stopped.restart();
-        assert!(stopped.start().is_ok());
-    });
+fn reclaim_cancelled_tx_discards_fifo_and_shift_state_even_if_done_won() {
+    for payload_done in [false, true] {
+        with_running_tx(|mut tx| {
+            let mut io = fake();
+            let mut ch = channel();
+            let pool = pool::fake_pool::<1>();
+            let mut lease = pool.lease(0, 36).unwrap();
+            let mut transfer =
+                ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+            io.tx_fifo = Some((1..=8).collect());
+            io.tx_osr = 9;
+            io.tx_isr = 10;
+            io.regs.insert(sm_reg(0, SHIFTCTRL), AUTOPULL);
+            io.regs.insert(sm_reg(0, PINCTRL), 1 << 29);
+            io.regs.insert(CTRL, 1 << 1);
+            let outcome = if payload_done {
+                io.stop(0, int::DMA_TFR_DONE);
+                Ok(())
+            } else {
+                Err(Error::Cancelled)
+            };
+            assert_eq!(transfer.cancel(&mut io, Error::Cancelled), Ok(()));
+            assert_tx_halted();
+            assert_eq!(transfer.poll(&mut io), Some(outcome));
+            assert_eq!(io.tx_fifo.as_ref().unwrap().len(), 8);
+            assert_eq!(transfer.return_endpoints(&mut io), Ok(()));
+            assert!(io.tx_fifo.as_ref().unwrap().is_empty());
+            assert_eq!((io.tx_osr, io.tx_isr), (0, 0));
+            assert_eq!(io.read(CTRL), 1 << 1);
+            assert_eq!(io.read(sm_reg(0, SHIFTCTRL)), AUTOPULL);
+            assert_eq!(io.read(sm_reg(0, PINCTRL)), 1 << 29);
+            assert!(!tx.is_quarantined() && !ch.is_quarantined() && !lease.is_quarantined());
+            let (stopped, _) = tx.try_into_inner().ok().unwrap();
+            let (mut stopped, error) = stopped.start().err().unwrap().into_parts();
+            assert_eq!(error, crate::Error::Precondition);
+            stopped.restart();
+            assert!(stopped.start().is_ok());
+        });
+    }
 }
 
 fn queue(capacity: u32, behind: u32) -> TxQueue {
