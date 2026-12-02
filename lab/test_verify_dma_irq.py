@@ -166,7 +166,7 @@ class GateTests(unittest.TestCase):
 
     def test_stack_headroom_is_required_on_both_cores(self):
         lines = fixture("transfer")
-        self.assertEqual(GATE.STACK_NESTING, {0: (724, 324), 1: (396, 652)})
+        self.assertEqual(GATE.STACK_NESTING, {0: (716, 324), 1: (388, 652)})
         self.assertEqual(GATE.STACK_MARGIN, {0: (1020, 324), 1: (396, 964)})
         self.assertIn("stack_free=512,1024 stack_margin=396,964", self.check(lines))
         self.check([line.replace("=512 peer_free=1024", "=396 peer_free=964") for line in lines])
