@@ -31,3 +31,7 @@ scmi = { core = "proc1" }
 [package.metadata.rp1.proc0]
 # Bounds the wait for proc1's SCMI server in `start`.
 wait_timer = "ALARM1"
+
+[package.metadata.rp1.proc1]
+# Bounds proc1's waits for proc0 in the SCMI start.
+wait_timer = "ALARM2"

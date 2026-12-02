@@ -46,20 +46,25 @@ impl Scmi<rp1_rt::Proc0> {
 
 impl Scmi<rp1_rt::Proc1> {
     /// Starts the server on proc1's IO_BANK1 line, the line proc0's relay forces, at
-    /// `priority`: waits in WFE until proc0's `prepare` has quiesced the endpoint (or proc0
-    /// published that it gave up: [`ScmiNotReady::Platform`]), then, on a cold start, checks the
-    /// line (refused with [`ScmiNotReady::RelayLineBusy`] if bank 1's `PROC1_INTE` is set or a
-    /// force other than the relay's is up, which proc0's `start` reports in turn), clears the
-    /// channel, installs the server with zero votes, enables the line and publishes
-    /// `SCMI_READY`. Linux sees RP1 only after proc0's `start` enabled the relay.
+    /// `priority`, with proc1's waits bounded by `wait` ([`super::proc1`]): waits in WFE until
+    /// proc0's `prepare` has quiesced the endpoint, then, on a cold start, checks the line
+    /// (refused with [`ScmiNotReady::RelayLineBusy`] if bank 1's `PROC1_INTE` is set or a force
+    /// other than the relay's is up, which proc0's `start` reports in turn), clears the channel,
+    /// installs the server with zero votes and reports ready. It enables the line and publishes
+    /// Serving only when proc0's `start` decides that proc1 serves; otherwise it returns
+    /// [`ScmiNotReady::Platform`] or [`ScmiNotReady::Timeout`]. Linux sees RP1 only after proc0's
+    /// `start` enabled the relay.
     ///
     /// # Safety
     /// Only the generated `Proc1Resources::new` of an image whose declaration names proc1 as
     /// the SCMI serving core calls it, once, before proc1's `main`: the vectors of that image
     /// hold the relay and this server.
     #[doc(hidden)]
-    pub unsafe fn __start(priority: Priority) -> Result<Self, ScmiNotReady> {
-        super::proc1::start(&mut irq::Mmio, priority)?;
+    pub unsafe fn __start(
+        priority: Priority,
+        wait: &mut crate::timer::WaitTimer,
+    ) -> Result<Self, ScmiNotReady> {
+        super::proc1::start(&mut irq::Mmio, wait, &super::proc1::HANDSHAKE, priority)?;
         Ok(Self { _core: PhantomData })
     }
 
