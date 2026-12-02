@@ -613,7 +613,7 @@ fn read_trip() -> Option<Trip> {
 #[inline(always)]
 pub unsafe fn __monitor_tick(table: &'static Table) {
     #[cfg(feature = "test-hooks")]
-    lab::on_tick(0);
+    lab::on_tick(0, table.period_us);
     let state = unsafe { io::monitor() };
     let armed = state.watcher.state().state == State::Armed;
     let now = io::now_us();
@@ -635,7 +635,7 @@ pub unsafe fn __monitor_tick(table: &'static Table) {
 #[inline(always)]
 pub unsafe fn __backstop_tick(table: &'static Table) {
     #[cfg(feature = "test-hooks")]
-    lab::on_tick(1);
+    lab::on_tick(1, table.period_us);
     let backstop = unsafe { io::backstop() };
     backstop.tick(&mut Hw(()), &table.pins, table.stall_us(), io::now_us());
 }

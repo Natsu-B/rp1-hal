@@ -127,6 +127,9 @@ pub(super) trait Role {
     /// After each access.
     #[inline(always)]
     fn accessed(&mut self) {}
+    /// After a register store.
+    #[inline(always)]
+    fn stored(&mut self, _addr: u32, _value: u32) {}
     /// After PRIMASK was set.
     #[inline(always)]
     fn masked(&mut self) {}
@@ -161,6 +164,7 @@ impl<R: Role> gate::Io for Hw<R> {
     #[inline(always)]
     fn write_reg(&mut self, addr: u32, value: u32) {
         crate::write_relaxed(addr as usize, value);
+        self.0.stored(addr, value);
         self.0.accessed();
     }
     #[inline(always)]
@@ -269,6 +273,14 @@ impl Role for Monitor<'_> {
     #[inline(always)]
     fn accessed(&mut self) {
         self.release.access();
+    }
+    #[cfg(feature = "test-hooks")]
+    #[inline(always)]
+    fn stored(&mut self, addr: u32, value: u32) {
+        let enable = self.table.pins.enable;
+        if addr == enable.ctrl() {
+            self.release.stored(value, enable);
+        }
     }
     // The monitor masks only in a release (m2..m4).
     #[cfg(feature = "test-hooks")]
@@ -502,6 +514,8 @@ pub(super) fn start_systick(period_us: u32) {
     if io_bank0_out_of_reset().is_err() {
         rp1_rt::status::stop(STOP_IO_BANK0_RESET);
     }
+    #[cfg(feature = "test-hooks")]
+    super::lab::start(period_us);
     // rp1-build checks that S is a whole number of cycles within 24 bits.
     let _ = crate::systick::start_at(SYS_HZ, fugit::MicrosDurationU32::from_ticks(period_us));
 }

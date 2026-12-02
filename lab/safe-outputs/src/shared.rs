@@ -1,28 +1,30 @@
 //! The words the two cores share, and the observer of the loopback pins.
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicU32,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use rp1_rt::shared;
 
 /// What the owner does in its loop.
 pub const QUIET: u32 = 0;
-/// Ask for every offer; drive nothing.
-pub const ARM: u32 = 1;
 /// Ask for every offer and drive `duty`.
 pub const ARM_DRIVE: u32 = 2;
 
-/// proc0 writes `mode`, `duty`, `trip_after_us` and the one-shot `request` (`seq << 8 | op`);
-/// proc1 writes `done` (`seq`), `trip_at`, `stall_began` / `stall_ended` and its observer.
+/// One request at a time, numbered: proc0 writes `mode`, `duty`, `arg` and then
+/// `request` (`seq << 8 | op`, release); proc1 runs it to the end, writes `result` and then
+/// `done = seq` (release), so a result read after `done` (acquire) is that request's. `ready`
+/// (`seq`) tells proc0 that the owner waits for proc0's own stimulus of request `seq`.
 pub struct Mailbox {
     pub mode: AtomicU32,
     pub duty: AtomicU32,
+    pub arg: AtomicU32,
     pub request: AtomicU32,
     pub done: AtomicU32,
-    /// The owner trips this long after its next `arm_local` (0: no trip).
-    pub trip_after_us: AtomicU32,
-    /// TIMER µs (low word) just before the owner's last `trip()`.
-    pub trip_at: AtomicU32,
-    pub stall_began: AtomicU32,
-    pub stall_ended: AtomicU32,
-    /// proc1's observer (the monitor core stalls; proc1 watches).
+    pub ready: AtomicU32,
+    /// TIMER µs (low word) when a core began its own stimulus (a stall, its end).
+    pub stimulus_at: AtomicU32,
+    pub result: [AtomicU32; 8],
+    /// proc1's observer (it watches while proc0, the monitor core, is stopped).
     pub observer: Edges,
 }
 unsafe impl rp1_proto::SharedSafe for Mailbox {}
@@ -30,40 +32,68 @@ unsafe impl rp1_proto::SharedSafe for Mailbox {}
 pub static MAILBOX: Mailbox = Mailbox {
     mode: AtomicU32::new(QUIET),
     duty: AtomicU32::new(0),
+    arg: AtomicU32::new(0),
     request: AtomicU32::new(0),
     done: AtomicU32::new(0),
-    trip_after_us: AtomicU32::new(0),
-    trip_at: AtomicU32::new(0),
-    stall_began: AtomicU32::new(0),
-    stall_ended: AtomicU32::new(0),
+    ready: AtomicU32::new(0),
+    stimulus_at: AtomicU32::new(0),
+    result: [const { AtomicU32::new(0) }; 8],
     observer: Edges::new(),
 };
 
-/// One-shot requests to the owner.
+/// The owner trips: result `[trip_at]`.
 pub const OP_TRIP: u32 = 1;
-/// PRIMASK set for `duty` µs (the argument rides in `duty`).
+/// PRIMASK set for `arg` µs: result `[began, ended]`.
 pub const OP_STALL: u32 = 2;
-/// Measure W: FORCE from the thread, in shared SRAM and in ISRAM.
+/// W: 1,000 FORCEs each from shared SRAM and ISRAM code: result
+/// `[sram_n, sram_min, sram_max, isram_n, isram_min, isram_max]` (DWT cycles).
 pub const OP_FORCE_CYCLES: u32 = 3;
 pub const OP_PANIC: u32 = 4;
 pub const OP_FAULT: u32 = 5;
-/// proc1 waits for proc0's end (`stall_began` set), watches EN for 200 ms and logs.
+/// proc1 waits for proc0's end (`stimulus_at`), watches EN for 200 ms and logs.
 pub const OP_WATCH_MONITOR_END: u32 = 6;
+/// While Armed: 50 ms of proc1's samples: result `[samples, en_high, out_with_en, max_gap_us]`.
+pub const OP_PRESENT: u32 = 7;
+/// Capture from before asking for the next offer until 50 ms after EN rose (3 s at most):
+/// result `[arm, rose, samples, out_with_en, max_gap_us, rise_at]`.
+pub const OP_CAPTURE_NEXT: u32 = 8;
+/// Ask for the next offer and trip `arg` µs after asking: result `[arm, asked_at, trip_at]`.
+pub const OP_ARM_TRIP: u32 = 9;
+/// While Armed: wait for proc0 to stop (`ready`, then `stimulus_at`), trip, then store EN's RUN
+/// word over the trip's FORCE: result `[over_at, fell, en_high_now]`.
+pub const OP_UNACKED: u32 = 10;
 
-/// proc1's results of `OP_FORCE_CYCLES`: min / max cycles, shared SRAM code then ISRAM code.
-pub struct ForceCycles(pub [AtomicU32; 4]);
-unsafe impl rp1_proto::SharedSafe for ForceCycles {}
-#[shared]
-pub static FORCE_CYCLES: ForceCycles = ForceCycles([const { AtomicU32::new(0) }; 4]);
+/// proc1's side of a request: the request to run, if a new one came.
+pub fn next_request(served: &mut u32) -> Option<(u32, u32)> {
+    let request = MAILBOX.request.load(Acquire);
+    (request >> 8 != *served).then(|| {
+        *served = request >> 8;
+        (*served, request & 0xff)
+    })
+}
+/// proc1: publish `result` of request `seq`.
+pub fn publish(seq: u32, result: &[u32]) {
+    for (word, &value) in MAILBOX.result.iter().zip(result) {
+        word.store(value, Relaxed);
+    }
+    MAILBOX.done.store(seq, Release);
+}
+/// proc0: the result of request `seq`, once it is done.
+pub fn result_of(seq: u32) -> Option<[u32; 8]> {
+    (MAILBOX.done.load(Acquire) == seq).then(|| MAILBOX.result.each_ref().map(|w| w.load(Relaxed)))
+}
 
-/// The last rise and fall of EN, as one core's thread saw them at the loopback pad, and the
-/// samples where the PWM pad was high while EN was high. One writer: the core it belongs to.
+/// The last rise and fall of EN, as one core's thread saw them at the loopback pad, the
+/// samples where the PWM pad was high while EN was high, and the longest time between two
+/// samples. One writer: the core it belongs to.
 pub struct Edges {
     pub en_high: AtomicU32,
     pub rose: AtomicU32,
     pub fell: AtomicU32,
     pub out_with_en: AtomicU32,
     pub samples: AtomicU32,
+    pub max_gap_us: AtomicU32,
+    pub last: AtomicU32,
 }
 impl Edges {
     pub const fn new() -> Self {
@@ -73,6 +103,8 @@ impl Edges {
             fell: AtomicU32::new(0),
             out_with_en: AtomicU32::new(0),
             samples: AtomicU32::new(0),
+            max_gap_us: AtomicU32::new(0),
+            last: AtomicU32::new(0),
         }
     }
     /// One sample of GPIO22 (PWM) and GPIO23 (EN) through RIO SYNC_IN.
@@ -92,11 +124,18 @@ impl Edges {
             self.out_with_en
                 .store(self.out_with_en.load(Relaxed) + 1, Relaxed);
         }
+        let gap = now.wrapping_sub(self.last.load(Relaxed));
+        if self.samples.load(Relaxed) != 0 && gap > self.max_gap_us.load(Relaxed) {
+            self.max_gap_us.store(gap, Relaxed);
+        }
+        self.last.store(now, Relaxed);
         self.samples.store(self.samples.load(Relaxed) + 1, Relaxed);
     }
+    /// By the core that samples.
     pub fn clear_counts(&self) {
         self.out_with_en.store(0, Relaxed);
         self.samples.store(0, Relaxed);
+        self.max_gap_us.store(0, Relaxed);
     }
 }
 
@@ -113,16 +152,18 @@ pub fn since(t: u32) -> u32 {
     now_us().wrapping_sub(t)
 }
 
-/// PRIMASK set for `us` µs: the calling core stops.
-pub fn stall(us: u32) {
+/// PRIMASK set for `us` µs: the calling core stops. Returns (began, ended).
+pub fn stall(us: u32) -> (u32, u32) {
     let began = now_us();
     #[cfg(target_arch = "arm")]
     unsafe {
         core::arch::asm!("cpsid i", options(nostack, preserves_flags));
     }
     while since(began) < us {}
+    let ended = now_us();
     #[cfg(target_arch = "arm")]
     unsafe {
         core::arch::asm!("cpsie i", options(nostack, preserves_flags));
     }
+    (began, ended)
 }
