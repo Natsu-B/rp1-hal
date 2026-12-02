@@ -29,6 +29,8 @@ use fugit::MicrosDurationU32;
 const CSR: usize = 0xe000_e010;
 const RVR: usize = 0xe000_e014;
 const CVR: usize = 0xe000_e018;
+const ICSR: usize = 0xe000_ed04;
+const PENDSTCLR: u32 = 1 << 25;
 /// ENABLE, TICKINT and CLKSOURCE = the core clock (clk_sys).
 const CSR_RUN: u32 = 0b111;
 /// The counter is 24 bits wide and counts RELOAD + 1 cycles per period.
@@ -57,15 +59,22 @@ impl<const CORE: u8> SysTick<CORE> {
         }
     }
 
-    /// Interrupt every `period` of clk_sys, counting from this call. A running SysTick is
-    /// restarted with the new period. On error SysTick is left as it was.
+    /// Start a full `period` of clk_sys before the first new interrupt. A restart discards
+    /// any pending SysTick exception from the old period. On error SysTick is left as it was.
     pub fn start(&mut self, clocks: &Clocks, period: MicrosDurationU32) -> Result<(), Error> {
         let reload = reload(clocks.sys().raw(), period)?;
-        crate::write(CSR, 0);
-        crate::write_relaxed(RVR, reload);
-        // Any write clears the counter and COUNTFLAG, so the first period is a whole one.
-        crate::write_relaxed(CVR, 0);
-        crate::write(CSR, CSR_RUN);
+        rp1_rt::interrupt::__primask_free(|| {
+            crate::write(CSR, 0);
+            crate::write_relaxed(ICSR, PENDSTCLR);
+            crate::write_relaxed(RVR, reload);
+            // Any write clears the counter and COUNTFLAG, so the first period is a whole one.
+            crate::write_relaxed(CVR, 0);
+            crate::write(CSR, CSR_RUN);
+            #[cfg(all(target_arch = "arm", target_os = "none"))]
+            unsafe {
+                core::arch::asm!("isb sy", options(nostack, preserves_flags));
+            }
+        });
         Ok(())
     }
 
@@ -108,16 +117,27 @@ mod tests {
     }
 
     #[test]
-    fn start_stops_then_loads_clears_and_runs_on_clk_sys() {
+    fn start_discards_the_previous_period_before_restarting() {
         let clocks = Clocks::for_test(200_000_000, 100_000_000);
         let mut systick = unsafe { SysTick::<0>::__new() };
-        let trace = record(Trace::default(), || {
+        let mut pending = Trace::default();
+        pending.registers.insert(CSR, CSR_RUN);
+        pending.registers.insert(ICSR, 1 << 26);
+        let trace = record(pending, || {
             systick.start(&clocks, 10.millis()).unwrap();
+            assert_eq!(crate::read(ICSR) & (1 << 26), 0);
             systick.stop();
         });
         assert_eq!(
             trace.writes,
-            [(CSR, 0), (RVR, 1_999_999), (CVR, 0), (CSR, 0b111), (CSR, 0)]
+            [
+                (CSR, 0),
+                (0xe000_ed04, 1 << 25),
+                (RVR, 1_999_999),
+                (CVR, 0),
+                (CSR, 0b111),
+                (CSR, 0)
+            ]
         );
         let trace = record(Trace::default(), || {
             assert_eq!(systick.start(&clocks, 100.millis()), Err(Error::Period));

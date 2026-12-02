@@ -56,6 +56,10 @@ pub(crate) fn write(address: usize, value: u32) -> bool {
             0x4001_7000 => {
                 trace.reset_done_next = Some(value);
             }
+            // ICSR.PENDSTCLR clears the pending SysTick exception.
+            0xe000_ed04 if value & (1 << 25) != 0 => {
+                *trace.registers.entry(address).or_default() &= !(1 << 26);
+            }
             // PIO IRQ: write 1 to clear.
             0xf000_0034 => {
                 *trace.registers.entry(address).or_default() &= !value;
