@@ -73,8 +73,12 @@ pub fn entry(args: TokenStream, input: TokenStream) -> TokenStream {
     let wrapper = format_ident!("__rp1_{}_main", core);
     let token = format_ident!("{}", if core == "proc0" { "Proc0" } else { "Proc1" });
     let resources = format_ident!("{}Resources", token);
+    // The generated resources of a declaration in which proc1 serves SCMI require this entry.
+    let entry =
+        (core == "proc1").then(|| quote!(impl rp1::__Proc1Entry for rp1::Proc1Resources {}));
     quote! {
         #f
+        #entry
         #[unsafe(no_mangle)]
         unsafe extern "C" fn #wrapper() -> ! {
             #name(unsafe { ::rp1_rt::#token::new() }, unsafe { rp1::#resources::new() })

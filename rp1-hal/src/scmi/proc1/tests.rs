@@ -163,13 +163,7 @@ impl Proc1Io for Fake {
 
 /// proc0's view of the fake's start words, through the product's probe.
 fn readiness_of(f: &Fake) -> Option<Result<(), ScmiNotReady>> {
-    let h = Handshake {
-        held: Word::new(),
-        quiesced: Word::new(),
-        ready: Word::new(),
-        busy: [Word::new(), Word::new(), Word::new()],
-        refused: Word::new(),
-    };
+    let h = Handshake::new();
     h.ready.store(f.ready);
     h.refused.store(f.refused);
     for (word, value) in h.busy.iter().zip(f.busy) {
@@ -186,7 +180,7 @@ const ICPR0: usize = 0xe000_e280;
 fn cold_start_installs_publishes_enables_then_reports_ready() {
     let mut f = Fake::new();
     f.quiesce_at = 3;
-    assert_eq!(start(&mut f), Ok(Start::Cold));
+    assert_eq!(start(&mut f, Priority::Six), Ok(Start::Cold));
     assert_eq!(
         f.waits, 3,
         "proc1 waits in WFE until the endpoint is quiesced"
@@ -218,7 +212,7 @@ fn cold_start_installs_publishes_enables_then_reports_ready() {
 fn a_stale_force_is_cleared_before_the_install() {
     let mut f = Fake::new();
     f.regs.insert(PROC1_INTF, FORCE_BIT);
-    assert_eq!(start(&mut f), Ok(Start::Cold));
+    assert_eq!(start(&mut f, Priority::Six), Ok(Start::Cold));
     let clear = f.position(&Ev::Write(FORCE_CLR, FORCE_BIT));
     let install = f.position(&Ev::Install {
         held: HELD,
@@ -265,7 +259,7 @@ fn a_busy_line_is_refused_and_left_alone() {
         setup(&mut f);
         let [inte, intf, ints] = busy;
         let refused = ScmiNotReady::RelayLineBusy { inte, intf, ints };
-        assert_eq!(start(&mut f), Err(refused), "{name}");
+        assert_eq!(start(&mut f, Priority::Six), Err(refused), "{name}");
         assert_eq!(readiness_of(&f), Some(Err(refused)), "{name}");
         assert_eq!(f.ready, 0, "{name}");
         assert_eq!(f.trace.last(), Some(&Ev::Event), "{name}");
@@ -288,7 +282,7 @@ fn a_second_start_in_the_epoch_keeps_the_channel() {
     f.ready = EPOCH;
     f.regs.insert(PROC1_INTF, FORCE_BIT);
     f.regs.insert(SHMEM + 4 * STATUS, 0);
-    assert_eq!(start(&mut f), Ok(Start::Again));
+    assert_eq!(start(&mut f, Priority::Six), Ok(Start::Again));
     assert!(f.trace.contains(&Ev::Install {
         held: HELD,
         clear: false
@@ -320,7 +314,7 @@ fn only_this_epochs_report_counts() {
 fn proc0_sees_ready_only_after_the_whole_start() {
     let steps = {
         let mut f = Fake::new();
-        start(&mut f).unwrap();
+        start(&mut f, Priority::Six).unwrap();
         f.trace.len()
     };
     let hook = panic::take_hook();
@@ -328,7 +322,7 @@ fn proc0_sees_ready_only_after_the_whole_start() {
     for stop_after in 0..=steps {
         let mut f = Fake::new();
         f.stop_after = stop_after;
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| start(&mut f)));
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| start(&mut f, Priority::Six)));
         let ready = readiness_of(&f) == Some(Ok(()));
         if ready {
             for ev in [Ev::Publish(PLAT_SCMI_SERVING), Ev::Write(ISER0, 1 << 1)] {
@@ -357,13 +351,15 @@ impl Fake {
 /// proc0's side: the held clocks are in place before `quiesced`, which proc1 waits for.
 #[test]
 fn quiesced_follows_the_held_clocks() {
-    let h = Handshake {
-        held: Word::new(),
-        quiesced: Word::new(),
-        ready: Word::new(),
-        busy: [Word::new(), Word::new(), Word::new()],
-        refused: Word::new(),
-    };
+    let h = Handshake::new();
     publish_quiesced(&h, EPOCH, HELD);
     assert_eq!((h.held.load(), h.quiesced.load()), (HELD, EPOCH));
+}
+
+/// The declared priority 7 is the priority of proc1's line.
+#[test]
+fn the_line_takes_the_declared_priority() {
+    let mut f = Fake::new();
+    assert_eq!(start(&mut f, Priority::Seven), Ok(Start::Cold));
+    assert!(f.trace.contains(&Ev::Priority(LINE_IPR, 7 << 5)));
 }

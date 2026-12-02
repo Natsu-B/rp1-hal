@@ -1,0 +1,13 @@
+error[E0609]: no field `scmi` on type `Proc1Resources`
+ --> $CASE:3:15
+  |
+3 |     let _ = p.scmi;
+  |               ^^^^ unknown field
+  |
+  = note: available fields are: `pins`, `irq`
+
+error[E0599]: no method named `relays` found for struct `Scmi<C>` in the current scope
+ --> $CASE:6:22
+  |
+6 |     let _ = sys.scmi.relays();
+  |                      ^^^^^^ method not found in `Scmi<Proc0>`

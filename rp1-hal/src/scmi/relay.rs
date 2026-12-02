@@ -1,4 +1,5 @@
-//! proc0's relay (lab feature `unstable-scmi-proc1`): IRQ57 takes Linux's mailbox event and
+//! proc0's relay, when the declaration names proc1 as the SCMI serving core
+//! (`services.scmi.core = "proc1"`): IRQ57 takes Linux's mailbox event and
 //! forces IO_BANK1 `PROC1_INTF` bit 0, which only proc1 has enabled, so that proc1's server
 //! answers (relay A of the PR 2 design; the R2-0 probe showed the bank-1 force reaching proc1's
 //! line 1 on 2 of 2 cold boots).
@@ -20,16 +21,8 @@ use irq::{Io, Line, Proc0Line};
 /// IO_BANK1 (regdb `io-bank1.toml`), proc1's interrupt words. The bank-1 `PROC1_*` fields are
 /// inherited from bank 0 in the PAC; the probe read and wrote them on hardware.
 const BANK1: usize = 0x400d_4000;
-#[cfg_attr(
-    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
-    allow(dead_code)
-)]
 pub(crate) const PROC1_INTE: usize = BANK1 + 0x110;
 pub(crate) const PROC1_INTF: usize = BANK1 + 0x114;
-#[cfg_attr(
-    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
-    allow(dead_code)
-)]
 pub(crate) const PROC1_INTS: usize = BANK1 + 0x118;
 /// The SET and CLR aliases of `PROC1_INTF`: no read-modify-write of a shared register.
 pub(crate) const FORCE_SET: usize = PROC1_INTF + 0x2000;
@@ -91,7 +84,6 @@ impl Relay {
     }
 }
 
-#[cfg_attr(not(feature = "unstable-scmi-proc1"), allow(dead_code))]
 #[rp1_rt::resident]
 static mut RELAY: Relay = Relay { word: 0 };
 
@@ -133,19 +125,17 @@ fn empty(io: &mut impl Io, r: &mut Relay) {
     let _ = io.read(PROC1_INTF);
 }
 
-#[cfg_attr(not(feature = "unstable-scmi-proc1"), allow(dead_code))]
-/// Step 9 of `start` when proc1 serves: IRQ57 opens as the relay. Nothing is published.
-pub(crate) fn enable(io: &mut impl Io) {
-    irq::open_irq57(io);
+/// Step 9 of `start` when proc1 serves: IRQ57 opens as the relay at `priority`. Nothing is
+/// published.
+pub(crate) fn enable(io: &mut impl Io, priority: irq::Priority) {
+    irq::open_irq57(io, priority);
 }
 
-#[cfg_attr(not(feature = "unstable-scmi-proc1"), allow(dead_code))]
 pub(crate) fn relays() -> u32 {
     // IRQ57 is masked here; only the relay writes the count.
     rp1_rt::interrupt::__with_scmi_masked(|| unsafe { (*core::ptr::addr_of!(RELAY)).relays() })
 }
 
-#[cfg_attr(not(feature = "unstable-scmi-proc1"), allow(dead_code))]
 pub(crate) fn state() -> RelayState {
     match RELAY_STATE.load() {
         QUARANTINED => RelayState::Quarantined,
@@ -153,11 +143,14 @@ pub(crate) fn state() -> RelayState {
     }
 }
 
-// Platform handler on proc0's IRQ57 when proc1 serves: in ISRAM, which both cores load.
-#[cfg(feature = "unstable-scmi-proc1")]
-#[unsafe(export_name = "__rp1_p0_PROC_MISC")]
-#[rp1_rt::resident(isram)]
-unsafe extern "C" fn relay_handler() {
+/// The body of proc0's IRQ57 when proc1 serves. Only the code generated from a declaration that
+/// names proc1 calls it, from `__rp1_scmi_relay` in resident ISRAM, which the generated linker
+/// script binds to IRQ57: an image in which proc0 serves does not contain it.
+///
+/// # Safety
+/// Only as that vector, after `Prepared::start` opened the relay.
+#[doc(hidden)]
+pub unsafe fn proc0_relay() {
     relay(&mut irq::Mmio, unsafe {
         &mut *core::ptr::addr_of_mut!(RELAY)
     });

@@ -53,13 +53,9 @@ fn block(core: u32) -> usize {
     if core == 0 { proc0 } else { proc1 }
 }
 
-/// This core's number, 0 for proc0.
-#[cfg(all(
-    feature = "unstable-scmi-proc1",
-    target_arch = "arm",
-    target_os = "none"
-))]
-pub(crate) fn core() -> u32 {
+/// This core's number, 0 for proc0. For the generated code of the declaration.
+#[doc(hidden)]
+pub fn __core() -> u32 {
     CORE.load(Relaxed)
 }
 

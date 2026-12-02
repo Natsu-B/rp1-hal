@@ -20,24 +20,32 @@
 //! clock like a fixed one at whatever the generator runs (rate changes `DENIED`, enable/disable
 //! only votes), so `clk_disable_unused` cannot stop it.
 //!
-//! [`crate::platform::Prepared::start`] starts the server on proc0's IRQ57 ([`Scmi`]). With the
-//! lab feature `unstable-scmi-proc1` (the serving-core switch until the declaration exists),
-//! proc1 serves on IO_BANK1's line and proc0's IRQ57 relays each request to it ([`ScmiRelay`]).
+//! The declaration's `services.scmi.core` names the core that serves (rp1-build). By default
+//! [`crate::platform::Prepared::start`] starts the server on proc0's IRQ57 ([`Scmi`]). With
+//! `core = "proc1"`, proc1 serves on IO_BANK1's line, started by the generated code before
+//! proc1's `main`, and proc0's IRQ57 relays each request to it ([`ScmiRelay`]). proc0's IRQ57
+//! names the server (`__rp1_p0_PROC_MISC`); when proc1 serves, the code generated from the
+//! declaration defines the relay (`__rp1_scmi_relay`) and proc1's server
+//! (`__rp1_scmi_proc1_server`) from the bodies in [`__vector`], and its linker script binds IRQ57
+//! and proc1's IO_BANK1 line to them.
 mod event;
 mod handle;
 pub(crate) mod irq;
-#[cfg(any(test, feature = "unstable-scmi-proc1"))]
 pub(crate) mod proc1;
-#[cfg(any(test, feature = "unstable-scmi-proc1"))]
 pub(crate) mod relay;
 use crate::read;
 pub(crate) use event::{Event, ProcEvents};
-pub use handle::Scmi;
-#[cfg(feature = "unstable-scmi-proc1")]
-pub use handle::ScmiRelay;
-pub use irq::{ScmiState, ScmiStats, scmi_state};
-#[cfg(any(test, feature = "unstable-scmi-proc1"))]
+pub use handle::{Scmi, ScmiRelay};
+pub use irq::{Priority, ScmiState, ScmiStats, scmi_state};
 pub use relay::RelayState;
+
+/// The bodies of the handlers that exist only when proc1 serves; the generated code calls them.
+/// Not an API.
+#[doc(hidden)]
+pub mod __vector {
+    pub use super::proc1::proc1_server;
+    pub use super::relay::proc0_relay;
+}
 
 pub const BASE_PROTOCOL: u8 = 0x10;
 pub const CLOCK_PROTOCOL: u8 = 0x14;
@@ -701,19 +709,11 @@ const FLAGS: usize = 4;
 const LENGTH: usize = 5;
 const HEADER: usize = 6;
 const PAYLOAD: usize = 7;
-#[cfg_attr(
-    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
-    allow(dead_code)
-)]
 const WORDS: usize = 64;
 const FREE: u32 = 1;
 const FLAG_INTR: u32 = 1;
 
 /// Zeroes the area and marks the channel free. Linux waits for FREE before its first request.
-#[cfg_attr(
-    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
-    allow(dead_code)
-)]
 pub(crate) fn reset_channel(t: &mut impl Transport) {
     for i in 0..WORDS {
         t.write(i, 0);

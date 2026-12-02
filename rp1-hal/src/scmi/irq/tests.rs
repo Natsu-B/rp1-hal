@@ -109,6 +109,8 @@ struct FakeRp1 {
     entries: usize,
     inject: Option<(Trigger, Request)>,
     thread_accesses: usize,
+    /// The declared SCMI priority `enable_scmi` arms the line at.
+    priority: Priority,
 }
 
 impl FakeRp1 {
@@ -126,6 +128,7 @@ impl FakeRp1 {
             entries: 0,
             inject: None,
             thread_accesses: 0,
+            priority: Priority::Six,
         };
         let clocks = ClockBus(f.bus.clone());
         f.server = Some(prepare_server(&mut f, clocks, held));
@@ -215,7 +218,7 @@ impl FakeRp1 {
             .collect()
     }
     fn enable_scmi(&mut self) {
-        enable(self);
+        enable(self, self.priority);
         self.boundary();
         self.context = Context::Thread;
     }
@@ -444,6 +447,16 @@ fn irq_clock_writes_cannot_clobber_thread_clock_updates() {
             );
         }
     }
+}
+
+/// The declared priority 7 is IRQ57's priority; nothing else of the enable changes.
+#[test]
+fn irq57_takes_the_declared_priority() {
+    let mut f = FakeRp1::ready(Delivery::Pulse, 0);
+    f.priority = Priority::Seven;
+    f.enable_scmi();
+    assert_eq!(f.writes(IPR), [7 << 5]);
+    assert_eq!((Priority::Six.value(), Priority::Seven.value()), (6, 7));
 }
 
 #[test]

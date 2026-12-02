@@ -1,26 +1,29 @@
 //! The handles of the running SCMI service, one per core that has a part in it.
-use super::irq::{self, Proc0Line};
+use super::{
+    irq::{self, Priority, Proc0Line},
+    proc1::Proc1Line,
+};
+use crate::platform::ScmiNotReady;
 use core::marker::PhantomData;
 use rp1_rt::interrupt::{ContextError, ThreadGuard};
 
-/// The running SCMI server, held by the core that serves it: proc0's IRQ57, from
-/// [`crate::platform::System::scmi`]; with the lab feature `unstable-scmi-proc1`, proc1's
-/// IO_BANK1 line, from `Scmi::<Proc1>::__start`. Not `Send`, so it stays in that core's thread
-/// mode.
+/// The running SCMI server, held by the core that serves it, which the declaration names
+/// (`services.scmi.core`): proc0's IRQ57, from [`crate::platform::System::scmi`], or proc1's
+/// IO_BANK1 line, from the generated `Proc1Resources::scmi`. Not `Send`, so it stays in that
+/// core's thread mode.
 pub struct Scmi<C> {
     _core: PhantomData<(C, *mut ())>,
 }
 
 impl Scmi<rp1_rt::Proc0> {
     /// Called by [`crate::platform::Prepared::start`] once IRQ57 serves.
-    #[cfg_attr(feature = "unstable-scmi-proc1", allow(dead_code))]
     pub(crate) const fn serving() -> Self {
         Self { _core: PhantomData }
     }
 
     /// Snapshot IRQ57's counters with SCMI masked.
     pub fn stats(&self) -> irq::ScmiStats {
-        irq::stats()
+        irq::stats::<Proc0Line>()
     }
 
     /// Run bounded proc0 thread work with SCMI delivery deferred.
@@ -41,30 +44,27 @@ impl Scmi<rp1_rt::Proc0> {
     }
 }
 
-#[cfg(feature = "unstable-scmi-proc1")]
 impl Scmi<rp1_rt::Proc1> {
-    /// Starts the server on proc1's IO_BANK1 line, the line proc0's relay forces: waits in WFE
-    /// until proc0's `prepare` has quiesced the endpoint, then, on a cold start, checks the
-    /// line (refused with [`crate::platform::ScmiNotReady::RelayLineBusy`] if bank 1's
-    /// `PROC1_INTE` is set or a force other than the relay's is up, which proc0's `start`
-    /// reports in turn), clears the channel, installs the server with zero votes, enables the
-    /// line and publishes `SCMI_READY`. A start in an epoch that already published it (an
-    /// app-only restart of proc1) leaves the channel as it is; its votes and counters restart
-    /// at zero because proc1's startup zeroes `.bss` (the reload must keep them).
+    /// Starts the server on proc1's IO_BANK1 line, the line proc0's relay forces, at
+    /// `priority`: waits in WFE until proc0's `prepare` has quiesced the endpoint, then, on a
+    /// cold start, checks the line (refused with [`ScmiNotReady::RelayLineBusy`] if bank 1's `PROC1_INTE` is set or a
+    /// force other than the relay's is up, which proc0's `start` reports in turn), clears the
+    /// channel, installs the server with zero votes, enables the line and publishes
+    /// `SCMI_READY`. Linux sees RP1 only after proc0's `start` enabled the relay.
     ///
-    /// Lab only until the declaration exists (R2c), with rp1-hal's `test-hooks`: call it first in
-    /// proc1's `main`, with interrupts unmasked. Linux sees RP1 only after it returned `Ok` and proc0's `start`
-    /// enabled the relay.
+    /// # Safety
+    /// Only the generated `Proc1Resources::new` of an image whose declaration names proc1 as
+    /// the SCMI serving core calls it, once, before proc1's `main`: the vectors of that image
+    /// hold the relay and this server.
     #[doc(hidden)]
-    #[cfg(feature = "test-hooks")]
-    pub fn __start(_core: &mut rp1_rt::Proc1) -> Result<Self, crate::platform::ScmiNotReady> {
-        super::proc1::start(&mut irq::Mmio)?;
+    pub unsafe fn __start(priority: Priority) -> Result<Self, ScmiNotReady> {
+        super::proc1::start(&mut irq::Mmio, priority)?;
         Ok(Self { _core: PhantomData })
     }
 
     /// Snapshot the counters of proc1's server with SCMI masked.
     pub fn stats(&self) -> irq::ScmiStats {
-        irq::stats()
+        irq::stats::<Proc1Line>()
     }
 
     /// Run bounded proc1 thread work with SCMI delivery deferred: the server's line is masked
@@ -72,18 +72,17 @@ impl Scmi<rp1_rt::Proc1> {
     /// applies to proc1 on its own; a request held on both cores waits for the two in series.
     pub fn deferred<T>(&self, f: impl FnOnce() -> T) -> Result<T, ContextError> {
         ThreadGuard::new()?;
-        Ok(irq::defer::<super::proc1::Proc1Line, T>(f))
+        Ok(irq::defer::<Proc1Line, T>(f))
     }
 }
 
-/// proc0's relay of SCMI requests to the server on proc1 (lab feature `unstable-scmi-proc1`),
-/// from [`crate::platform::System::scmi`]. Not `Send`.
-#[cfg(feature = "unstable-scmi-proc1")]
+/// proc0's relay of SCMI requests to the server on proc1, from
+/// [`crate::platform::System::scmi`] when the declaration names proc1 as the serving core. Not
+/// `Send`.
 pub struct ScmiRelay {
     _proc0: PhantomData<*mut ()>,
 }
 
-#[cfg(feature = "unstable-scmi-proc1")]
 impl ScmiRelay {
     /// Called by [`crate::platform::Prepared::start`] once IRQ57 relays.
     pub(crate) const fn relaying() -> Self {
