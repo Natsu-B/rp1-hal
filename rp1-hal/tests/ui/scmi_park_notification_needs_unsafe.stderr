@@ -1,0 +1,7 @@
+error[E0133]: call to unsafe function `rp1_hal::scmi::__vector::proc0_parked` is unsafe and requires unsafe block
+ --> tests/ui/scmi_park_notification_needs_unsafe.rs:4:5
+  |
+4 |     rp1_hal::scmi::__vector::proc0_parked();
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+  |
+  = note: consult the function's documentation for information on how to avoid undefined behavior

@@ -24,7 +24,8 @@ mod hardware {
     impl PanicCpu for CortexM {
         fn mask_for_park(&mut self) {
             crate::interrupt::mask_for_park();
-            crate::interrupt::park_other_scmi_line();
+            // SAFETY: the park, after `mask_for_park`; the parked context never resumes.
+            unsafe { crate::interrupt::park_other_scmi_line() };
         }
 
         fn enable_interrupts(&mut self) {
