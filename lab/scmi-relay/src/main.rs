@@ -89,6 +89,7 @@ fn now_us() -> u32 {
 
 /// proc0's IRQ57: the relay, bracketed.
 #[rp1_rt::isram]
+#[unsafe(export_name = "__scmi_relay_measure_irq57")]
 extern "C" fn relay() {
     let shmem = |index: usize| unsafe { ((SHMEM + 4 * index) as *const u32).read_volatile() };
     // A request is waiting: the mailbox bit set and the channel not FREE.
@@ -102,6 +103,7 @@ extern "C" fn relay() {
 
 /// proc1's IO_BANK1 line: the server, bracketed.
 #[rp1_rt::isram]
+#[unsafe(export_name = "__scmi_relay_measure_irq1")]
 extern "C" fn server() {
     let busy = unsafe { FORCE.read_volatile() } & 1 != 0;
     let at = now_us();

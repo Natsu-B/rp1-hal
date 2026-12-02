@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Require a static platform stack bound (`stack-paths`) of each firmware ELF.
 
-  check-stack-bound.py [--stack-paths EXE] ELF...
+  check-stack-bound.py [--stack-paths EXE] [--scmi-wrappers PROC0 PROC1] ELF...
 
 Passes when stack-paths bounds the image and S_plat is at most LIMIT, whatever margin the image
 declares; when the image's SERVICES record names proc1 as the SCMI serving core, proc1's bound
@@ -58,12 +58,16 @@ def bound(output, code):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--stack-paths", help="executable; default: cargo run in this repository")
+    parser.add_argument("--scmi-wrappers", nargs=2, metavar=("PROC0", "PROC1"),
+                        help="bound the fixture's two runtime replacements as well")
     parser.add_argument("elf", nargs="+", type=Path)
     args = parser.parse_args()
     tool = [args.stack_paths] if args.stack_paths else [
         *("cargo", "run", "--locked", "-q", "--manifest-path", str(REPO / "Cargo.toml")),
         *("-p", "stack-paths", "--"),
     ]
+    if args.scmi_wrappers:
+        tool += ["--scmi-wrappers", *args.scmi_wrappers]
     failed = False
     for elf in args.elf:
         done = subprocess.run([*tool, str(elf)], stdout=subprocess.PIPE, text=True)
