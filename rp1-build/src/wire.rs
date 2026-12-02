@@ -147,6 +147,14 @@ pub(crate) fn descriptor_with_layout(
             &services.encode(),
         );
     }
+    if d.scmi_core() == 1 {
+        tlv(
+            &mut out,
+            SCMI_WAIT_ALARMS,
+            false,
+            &crate::scmi_wait_alarms(d)?,
+        );
+    }
     if let Some(wake) = d.wake_config(shm) {
         tlv(&mut out, LINK_WAKE, true, &wake.encode());
     }
