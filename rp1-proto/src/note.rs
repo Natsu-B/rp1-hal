@@ -40,6 +40,8 @@ pub const LINK: u16 = 0x22;
 pub const RPC: u16 = 0x23;
 /// Critical v3 record containing the wake ABI, mailbox layout, routes and capabilities.
 pub const LINK_WAKE: u16 = 0x24;
+/// Non-critical record naming the cores of the platform services ([`Services`]).
+pub const SERVICES: u16 = 0x25;
 
 /// Decode the length-prefixed name in an RPC record.
 pub fn rpc_name(mut value: &[u8]) -> Result<&str, Error> {
@@ -129,6 +131,7 @@ impl<'a> Note<'a> {
                 SHM_REGION => None,
                 LINK if version == LINK_WAKE_VERSION => Some(7),
                 LINK_WAKE if version == LINK_WAKE_VERSION => Some(8),
+                SERVICES => Some(9),
                 _ if r.flags & 1 != 0 => return Err(Error::Mismatch),
                 _ => None,
             };
@@ -342,6 +345,7 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         }
         SHM_AREA => ShmArea::parse(v).is_ok(),
         SHM_REGION => ShmRegion::parse(v).is_ok(),
+        SERVICES => Services::parse(v).is_ok(),
         _ => true,
     };
     if valid { Ok(()) } else { Err(Error::Invalid) }
@@ -643,6 +647,64 @@ impl LinkWake {
     }
 }
 
+/// SERVICES (non-critical, at most one per note, 8 bytes): which core runs each platform
+/// service, from the declaration's `services`. Readers that do not know it skip it.
+///
+/// - 0: version (u8 = 1)
+/// - 1: platform core (u8, 0 = proc0; the only value today)
+/// - 2: SCMI serving core (u8, 0 = proc0, 1 = proc1)
+/// - 3: SCMI priority (u8, 6 or 7)
+/// - 4: relay line kind (u8, 0 = none, 1 = IO_BANK1 `PROC1_INTF`)
+/// - 5: relay bit (u8, 0 with no relay)
+/// - 6..8: reserved (0)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Services {
+    pub scmi_core: u8,
+    pub scmi_priority: u8,
+    /// proc0's relay to the serving core: `Some((kind, bit))` when proc1 serves.
+    pub relay: Option<(RelayLine, u8)>,
+}
+
+/// Where proc0's relay forces the serving core's line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayLine {
+    /// IO_BANK1 `PROC1_INTF`: relay A of the PR 2 design.
+    IoBank1,
+}
+
+impl Services {
+    pub const LEN: usize = 8;
+
+    pub fn parse(v: &[u8]) -> Result<Self, Error> {
+        if v.len() != Self::LEN || v[0] != 1 || v[1] != 0 || v[6..] != [0, 0] {
+            return Err(Error::Invalid);
+        }
+        let relay = match (v[4], v[5]) {
+            (0, 0) => None,
+            (1, bit @ 0..=31) => Some((RelayLine::IoBank1, bit)),
+            _ => return Err(Error::Invalid),
+        };
+        let services = Self {
+            scmi_core: v[2],
+            scmi_priority: v[3],
+            relay,
+        };
+        // proc1 serves exactly when there is a relay to it.
+        if v[2] > 1 || !matches!(v[3], 6 | 7) || (v[2] == 1) != relay.is_some() {
+            return Err(Error::Invalid);
+        }
+        Ok(services)
+    }
+
+    pub fn encode(self) -> [u8; Self::LEN] {
+        let (kind, bit) = match self.relay {
+            None => (0, 0),
+            Some((RelayLine::IoBank1, bit)) => (1, bit),
+        };
+        [1, 0, self.scmi_core, self.scmi_priority, kind, bit, 0, 0]
+    }
+}
+
 pub struct Records<'a> {
     bytes: &'a [u8],
 }
@@ -710,6 +772,39 @@ pub fn descriptor(section: &[u8]) -> Result<&[u8], Error> {
 mod tests {
     use super::*;
     extern crate std;
+
+    #[test]
+    fn services_round_trip_and_reject_what_they_cannot_be() {
+        for s in [
+            Services {
+                scmi_core: 0,
+                scmi_priority: 6,
+                relay: None,
+            },
+            Services {
+                scmi_core: 1,
+                scmi_priority: 7,
+                relay: Some((RelayLine::IoBank1, 0)),
+            },
+        ] {
+            assert_eq!(Services::parse(&s.encode()), Ok(s));
+        }
+        assert!(Services::parse(&[1, 0, 0, 6, 0, 0, 0]).is_err());
+        assert!(Services::parse(&[1, 0, 0, 6, 0, 0, 0, 0, 0]).is_err());
+        for bad in [
+            [2, 0, 0, 6, 0, 0, 0, 0],
+            [1, 1, 0, 6, 0, 0, 0, 0],
+            [1, 0, 2, 6, 0, 0, 0, 0],
+            [1, 0, 0, 5, 0, 0, 0, 0],
+            [1, 0, 1, 6, 0, 0, 0, 0],
+            [1, 0, 0, 6, 1, 0, 0, 0],
+            [1, 0, 1, 6, 2, 0, 0, 0],
+            [1, 0, 1, 6, 1, 32, 0, 0],
+            [1, 0, 0, 6, 0, 0, 0, 1],
+        ] {
+            assert!(Services::parse(&bad).is_err(), "{bad:?}");
+        }
+    }
     #[test]
     fn crc_and_truncated_records() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
