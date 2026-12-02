@@ -11,7 +11,9 @@ collector and the analyser by SHA-256 before the first counted boot.
 - The stamp cost is the same bracket around an empty function. The analyser prints its minimum
   and maximum and subtracts the minimum.
 - A record holds the entry number, the message header and two arguments, whether a request was
-  waiting, the nested priority 2 alarms and IRQ53 entries, the two stamps and the timer tick.
+  waiting, the nested priority 2 alarms and IRQ53 entries, and the timer ticks outside the two
+  cycle stamps. The fixture records the low entry tick and the elapsed 64-bit timer ticks,
+  saturated to the width of one record word.
   Spans with a nested entry go to a separate table, after the alarm's own span is removed. The
   exception entry and return of the alarm remain in them.
 - IRQ57 arms the priority 2 alarm 2 to 49 µs after its own entry, one step per entry, so the
@@ -41,14 +43,21 @@ collector and the analyser by SHA-256 before the first counted boot.
 
 ## Acceptance
 
-The result is PASS only if every item has its data. Missing data is UNPROVEN, a violated rule is
-FAIL. Neither is a pass. Two cold boots of each image count.
+The result is PASS only if every item has its data. Missing coverage is UNPROVEN, ambiguous
+SysTick timing is UNDECIDED, and a violated rule is FAIL. Two cold boots of each image count.
+
+The IRQ57 cycle stamps must each have a unique occurrence between the recorded entry and exit
+timer ticks. Legacy batches use the next IRQ57 or the stop edge as the exit bound. Replay of
+legacy batches requires a capture shorter than half the 32-bit timer period. The analyser
+excludes ambiguous spans from timing statistics. Occupancy of the known spans gives a lower bound
+for the affected condition and can still establish FAIL.
 
 Every run needs:
 
 - 10,000 requests or more in each of the six conditions (body or alarm × peer).
 - No lost record, no missing entry number or batch, no missed alarm. A stamp cost of 60 cycles or
   less.
+- UART inventory shows IRQ26, IRQ53 and IRQ57 enabled at priorities 2, 0 and 6, respectively.
 - The same final counters read by proc0, proc1 and Linux. The product's request count and the
   wrapper's differ by no more than the entries that began without a request.
 - In the condition of batch 0: 12 CLOCK_ATTRIBUTES, 12 RATE_DESCRIBE, 5 BASE, 4 CONFIG_SET and
@@ -67,7 +76,8 @@ batches and requests without a nested entry.
 
 RATE_GET and CONFIG_SET, p99 and maximum in clk_sys cycles, by the APB reads of the request. Each
 row is judged alone and needs 1,000 requests or more. A CONFIG_SET of pwm0 or pwm1 has 6 reads. Its
-bound is the 5-read row plus one step, and it needs no minimum number.
+bound is the 5-read row plus one step, and it needs no minimum number. An empty 6-read row
+is reported with zero samples.
 
 | Peer | 4 reads | 5 reads | 10 reads |
 |---|---|---|---|

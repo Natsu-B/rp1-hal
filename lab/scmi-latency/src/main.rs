@@ -20,7 +20,7 @@ use core::{
 };
 use cycles::cycle;
 use rp1_hal::{
-    log, platform,
+    log,
     timer::{Alarm, Timer},
 };
 use rp1_rt::{Proc0, Proc1, entry, interrupt, interrupt::Priority};
@@ -116,14 +116,29 @@ extern "C" fn scmi() {
     }
     let request = [shmem(6), shmem(7), shmem(8)];
     let delay = arm(seq);
-    let tick = now();
+    let tick = Timer::new().now().ticks();
     let (alarms, resets) = (ENTRIES_ALARM.load(Relaxed), ENTRIES53.load(Relaxed));
     let (enter, exit) = span(__rp1_p0_PROC_MISC);
     let alarms = ENTRIES_ALARM.load(Relaxed).wrapping_sub(alarms) & 0xff;
     let resets = ENTRIES53.load(Relaxed).wrapping_sub(resets) & 0xff;
+    // Saturation keeps a long interval from looking short after the low timer word wraps.
+    let elapsed = Timer::new()
+        .now()
+        .ticks()
+        .checked_sub(tick)
+        .and_then(|us| u32::try_from(us).ok())
+        .unwrap_or(u32::MAX);
     let flags = u32::from(busy) | (alarms << 8) | (resets << 16) | (delay << 24);
     let more = SHARED.requests.push([
-        seq, request[0], request[1], request[2], flags, enter, exit, tick,
+        seq,
+        request[0],
+        request[1],
+        request[2],
+        flags,
+        enter,
+        exit,
+        tick as u32,
+        elapsed,
     ]);
     if !more {
         ACTIVE.store(false, Relaxed);
