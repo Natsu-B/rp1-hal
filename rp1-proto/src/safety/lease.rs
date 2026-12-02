@@ -148,7 +148,7 @@ impl Timing {
     /// One offer per second at most: 2^28 offers last 8.5 years.
     pub const OFFER_GAP: u64 = 1_000_000;
 
-    /// `g = floor(S/8)`: Linux does not store a feed this soon after its last store.
+    /// `g = floor(S/8)`: minimum clock gap between calls that store regular feeds.
     pub const fn feed_store_gap(&self) -> u64 {
         self.period / 8
     }
@@ -511,7 +511,7 @@ impl Lease {
     ///
     /// A predecessor that died after writing `arm = A` may not have been seen yet; cancelling
     /// `A` makes the watcher withdraw it, so that its `latest` values never match a new arm.
-    /// `store_gap` is S/8 ([`Timing::feed_store_gap`]); `now` is the clock of the feeds.
+    /// `store_gap` comes from [`Timing::feed_store_gap`]. `now` is the clock sample for this call.
     /// `Err(Down)` without a store if `SAFE_STATE` reads all ones.
     pub fn take(link: &mut impl Link, store_gap: u64, now: u64) -> Result<Self, Down> {
         // Non-posted: the predecessor's stores land before this, if posted writes of different
@@ -624,8 +624,8 @@ impl Lease {
         }
         Poll::Pending
     }
-    /// Keep the arm. A call within S/8 of the last store does not store again. `now` is read
-    /// after the previous call returned.
+    /// Keep the arm. A call skips the store if its sample is less than the store gap past
+    /// the last writing call's sample. Read `now` after the previous call returned.
     pub fn feed(&mut self, link: &mut impl Link, now: u64) -> Result<(), Lost> {
         if self.hold != Hold::Armed {
             return Err(Lost(None));
@@ -657,7 +657,7 @@ impl Lease {
         }
         self.hold = Hold::None;
     }
-    /// Store `cancel(arm)` again, at most once per S/8 like a feed.
+    /// Retry the cancellation, using the same clock gap as a regular feed.
     fn store_cancel(&mut self, link: &mut impl Link, arm: u32, now: u64) {
         if self
             .stored_at
