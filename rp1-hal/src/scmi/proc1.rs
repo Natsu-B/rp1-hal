@@ -3,11 +3,14 @@
 //! forces ([`super::relay`]).
 //!
 //! Start order (design §6.2): proc0's `prepare` quiesces the endpoint, publishes the held clocks
-//! and then [`Handshake::quiesced`] = the boot epoch. proc1 waits in WFE for it. On a cold start
-//! (`ready` is not this epoch) proc1 checks the line (§3.4), clears the channel, installs the
-//! server, enables its line and publishes `ready` = epoch; or it publishes `refused` = epoch with
-//! the reason and leaves the line disabled. proc0's `start` waits for either with its wait timer
-//! (10 ms from the entry into `start`) before it lets the link up.
+//! and then [`Handshake::quiesced`] = the boot epoch. proc1 waits in WFE for it, or for
+//! [`Handshake::failed`] = the epoch, which proc0 publishes when its `prepare` fails, when it
+//! parks on a panic or fault before the quiesce, or when its `start` stops waiting for proc1:
+//! then proc1 does not serve. On a cold start (`ready` is not this epoch) proc1 checks the line
+//! (§3.4), clears the channel, installs the server, enables its line and publishes `ready` =
+//! epoch; or it publishes `refused` = epoch with the reason and leaves the line disabled.
+//! proc0's `start` waits for either with its wait timer (10 ms from the entry into `start`)
+//! before it lets the link up.
 //!
 //! A start in an epoch that already published `ready` (only a reload of proc1 while Linux runs
 //! could do it; reload is not implemented) keeps the channel as it is but installs the server
@@ -57,6 +60,8 @@ pub(crate) struct Handshake {
     busy: [Word; 3],
     /// proc1: the epoch when it refused to start.
     refused: Word,
+    /// proc0: the epoch when its `prepare` failed or its `start` stopped waiting for proc1.
+    failed: Word,
 }
 
 // Words of plain loads and stores.
@@ -73,6 +78,7 @@ impl Handshake {
             ready: Word::new(),
             busy: [Word::new(), Word::new(), Word::new()],
             refused: Word::new(),
+            failed: Word::new(),
         }
     }
 }
@@ -82,6 +88,7 @@ impl Handshake {
 pub(crate) trait Proc1Io: Io {
     fn epoch(&mut self) -> u32;
     fn quiesced(&mut self) -> u32;
+    fn failed(&mut self) -> u32;
     fn held(&mut self) -> u32;
     fn ready(&mut self) -> u32;
     fn set_ready(&mut self, epoch: u32);
@@ -101,11 +108,19 @@ pub(crate) enum Start {
     Again,
 }
 
-/// proc1's start at `priority`. Returns once the server serves, or with the refusal it
-/// published.
+/// proc1's start at `priority`. Returns once the server serves, with the refusal it published,
+/// or with [`ScmiNotReady::Platform`] once proc0 published that it gave up: each wait in WFE
+/// ends with an event from proc0 (handover M6).
 pub(crate) fn start(io: &mut impl Proc1Io, priority: Priority) -> Result<Start, ScmiNotReady> {
     let epoch = io.epoch();
-    while io.quiesced() != epoch {
+    // `failed` first: proc0 publishes it after `quiesced` when its start stops waiting.
+    loop {
+        if io.failed() == epoch {
+            return Err(ScmiNotReady::Platform);
+        }
+        if io.quiesced() == epoch {
+            break;
+        }
         io.wait_for_event();
     }
     let held = io.held();
@@ -145,6 +160,29 @@ pub(crate) fn publish_quiesced(h: &Handshake, epoch: u32, held: u32) {
     rp1_rt::send_event();
 }
 
+/// proc0, when its `prepare` failed or its `start` stopped waiting for proc1: `failed` =
+/// `epoch`, then an event, so that a proc1 waiting for the quiesce does not wait without end.
+pub(crate) fn publish_failed(h: &Handshake, epoch: u32) {
+    h.failed.store(epoch);
+    rp1_rt::send_event();
+}
+
+/// proc0, when it parks on a panic or a fault (the generated `__rp1_scmi_park`): a `prepare`
+/// that had not published `quiesced` for `epoch` never will, so `failed` = `epoch` and an event.
+/// After the quiesce proc1 does not wait for proc0 any more, and nothing is published.
+pub(crate) fn publish_parked(h: &Handshake, epoch: u32) {
+    if h.quiesced.load() != epoch {
+        publish_failed(h, epoch);
+    }
+}
+
+/// proc0's part of the generated `__rp1_scmi_park` when proc1 serves: [`publish_parked`].
+#[doc(hidden)]
+#[inline]
+pub fn proc0_parked() {
+    publish_parked(&HANDSHAKE, epoch());
+}
+
 /// proc0's probe in `start`: `Some` once proc1 published `ready` or `refused` for `epoch`.
 pub(crate) fn readiness(h: &Handshake, epoch: u32) -> Option<Result<(), ScmiNotReady>> {
     if h.ready.load() == epoch {
@@ -177,6 +215,9 @@ impl Proc1Io for irq::Mmio {
     }
     fn quiesced(&mut self) -> u32 {
         HANDSHAKE.quiesced.load()
+    }
+    fn failed(&mut self) -> u32 {
+        HANDSHAKE.failed.load()
     }
     fn held(&mut self) -> u32 {
         HANDSHAKE.held.load()

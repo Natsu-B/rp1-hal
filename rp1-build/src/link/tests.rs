@@ -811,6 +811,7 @@ fn scmi_serving_core_is_wired_by_the_generated_code() {
         "pub platform: ::rp1_hal::platform::Token<::rp1_rt::Proc1>,",
         "Scmi::<::rp1_rt::Proc1>::__start(::rp1_hal::scmi::Priority::Seven)",
         "__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8)",
+        "else { ::rp1_hal::scmi::__vector::proc0_parked() }",
         "InitError<::rp1_hal::platform::ScmiNotReady>",
         r#"export_name = "__rp1_scmi_relay")]
 #[::rp1_rt::resident(isram)]"#,

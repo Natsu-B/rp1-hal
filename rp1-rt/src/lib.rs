@@ -18,7 +18,8 @@
 //! priority 1 so it can still service SCMI. A parked context that interrupted
 //! an active IRQ57 leaves SCMI suspended until reload. When the declaration names proc1 as the
 //! SCMI serving core (rp1-build `services.scmi`), proc1 serves on IO_BANK1's line and a parked
-//! proc1 promotes that line as well; proc0's IRQ57 is then the relay to it. The generated code
+//! proc1 promotes that line as well; proc0's IRQ57 is then the relay to it, and a proc0 that
+//! parks before its platform `prepare` finished tells the waiting proc1 so. The generated code
 //! of the declaration does that part (`__rp1_scmi_park`).
 //!
 //! The default `default-panic-handler` feature installs the panic handler on bare-metal ARM.
