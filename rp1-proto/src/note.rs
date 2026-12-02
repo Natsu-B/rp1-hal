@@ -42,6 +42,15 @@ pub const RPC: u16 = 0x23;
 pub const LINK_WAKE: u16 = 0x24;
 /// Non-critical record naming the cores of the platform services ([`Services`]).
 pub const SERVICES: u16 = 0x25;
+/// Non-critical record with two alarm numbers (proc0, proc1) when proc1 serves SCMI.
+pub const SCMI_WAIT_ALARMS: u16 = 0x26;
+
+pub fn scmi_wait_alarms(value: &[u8]) -> Result<[u8; 2], Error> {
+    match value {
+        [a @ 0..=3, b @ 0..=3] if a != b => Ok([*a, *b]),
+        _ => Err(Error::Invalid),
+    }
+}
 
 /// Decode the length-prefixed name in an RPC record.
 pub fn rpc_name(mut value: &[u8]) -> Result<&str, Error> {
@@ -132,6 +141,7 @@ impl<'a> Note<'a> {
                 LINK if version == LINK_WAKE_VERSION => Some(7),
                 LINK_WAKE if version == LINK_WAKE_VERSION => Some(8),
                 SERVICES => Some(9),
+                SCMI_WAIT_ALARMS => Some(10),
                 _ if r.flags & 1 != 0 => return Err(Error::Mismatch),
                 _ => None,
             };
@@ -317,7 +327,7 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         r.kind,
         FIRMWARE | ENTRY | OWNERSHIP | CLOCK | BOOT | SHM_AREA | SHM_REGION
     ) && r.flags != 1
-        || r.kind == SERVICES && r.flags != 0
+        || matches!(r.kind, SERVICES | SCMI_WAIT_ALARMS) && r.flags != 0
     {
         return Err(Error::Invalid);
     }
@@ -347,6 +357,7 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         SHM_AREA => ShmArea::parse(v).is_ok(),
         SHM_REGION => ShmRegion::parse(v).is_ok(),
         SERVICES => Services::parse(v).is_ok(),
+        SCMI_WAIT_ALARMS => scmi_wait_alarms(v).is_ok(),
         _ => true,
     };
     if valid { Ok(()) } else { Err(Error::Invalid) }

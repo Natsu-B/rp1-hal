@@ -324,7 +324,7 @@ fn generate_with_layout(
 }
 
 fn custom_irq_assertions(d: &metadata::Declaration) -> Result<String> {
-    let mut checks = String::from(scmi_vectors(d));
+    let mut checks = scmi_vectors(d)?;
     for (core, c) in [&d.proc0, &d.proc1].into_iter().enumerate() {
         checks.push_str(&format!(
             "PROVIDE(__rp1_p{core}_IO_BANK0_user = __rp1_default_irq);\n\
@@ -430,15 +430,36 @@ const _: () = {
 /// ISRAM) and proc1's IO_BANK1 line to proc1's server; a linker-script assignment takes
 /// precedence over the object's definition, and the unreferenced server is not linked.
 /// `cargo rp1 check` checks the result against the NOTE's SERVICES record.
-fn scmi_vectors(d: &metadata::Declaration) -> &'static str {
-    if d.scmi_core() == 1 {
+fn scmi_vectors(d: &metadata::Declaration) -> Result<String> {
+    if d.scmi_core() != 1 {
+        return Ok(String::new());
+    }
+    let mut vectors = String::from(
         r#"/* services.scmi core = "proc1": proc0's IRQ57 relays, proc1's IO_BANK1 serves. */
 __rp1_p0_PROC_MISC = __rp1_scmi_relay;
 __rp1_p1_IO_BANK1 = __rp1_scmi_proc1_server;
-"#
-    } else {
-        ""
+"#,
+    );
+    for (core, alarm) in scmi_wait_alarms(d)?.into_iter().enumerate() {
+        let dispatcher = board::scmi_wait_dispatcher(core, alarm);
+        writeln!(vectors, "__rp1_p{core}_TIMER_{alarm} = {dispatcher};")?;
     }
+    Ok(vectors)
+}
+
+fn wait_alarm(core: &metadata::Core) -> Result<Option<u8>> {
+    Ok(core
+        .wait_timer
+        .as_deref()
+        .map(|alarm| alarm.strip_prefix("ALARM").unwrap().parse::<u8>())
+        .transpose()?)
+}
+
+fn scmi_wait_alarms(d: &metadata::Declaration) -> Result<[u8; 2]> {
+    let alarm = |core: &metadata::Core| -> Result<u8> {
+        wait_alarm(core)?.ok_or_else(|| "missing SCMI wait timer".into())
+    };
+    Ok([alarm(&d.proc0)?, alarm(&d.proc1)?])
 }
 
 fn resources(
@@ -548,15 +569,16 @@ fn resources(
             }
             s.push_str("}\n");
         }
-        let wait_alarm = c
-            .wait_timer
-            .as_deref()
-            .map(|alarm| alarm.strip_prefix("ALARM").unwrap().parse::<u8>())
-            .transpose()?;
+        let wait_alarm = wait_alarm(c)?;
         if let Some(alarm) = wait_alarm {
+            let dispatcher = if d.scmi_core() == 1 {
+                board::scmi_wait_dispatcher(index, alarm)
+            } else {
+                format!("__rp1_p{index}_TIMER_{alarm}")
+            };
             writeln!(
                 s,
-                "#[unsafe(export_name = \"__rp1_p{index}_TIMER_{alarm}\")]\n\
+                "#[unsafe(export_name = \"{dispatcher}\")]\n\
                 #[unsafe(link_section = \".isram.text.__rp1_p{index}_TIMER_{alarm}\")]\n\
                 unsafe extern \"C\" fn wait_timer_proc{index}() {{\n\
                     unsafe {{ ::rp1_hal::timer::WaitTimer::__on_interrupt::<{alarm}>() }};\n\

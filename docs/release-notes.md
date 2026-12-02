@@ -49,7 +49,10 @@ STATIC
   feature `unstable-scmi-proc1` and rp1-rt's `unstable-scmi-proc1` are removed; the declaration
   is the only way to choose the core. proc0's IRQ57 names rp1-hal's server as before; with
   `core = "proc1"` the generated code defines the relay (resident ISRAM) and proc1's server and
-  its linker script binds IRQ57 and proc1's IO_BANK1 line to them, and a parked proc1 also
+  its linker script binds IRQ57 and proc1's IO_BANK1 line to them. The ELF's
+  `SCMI_WAIT_ALARMS` NOTE record names both wait alarms. `cargo rp1 check` checks each owner
+  and vector against its generated wait dispatcher. Rebuild older proc1 SCMI images before
+  checking them. A parked proc1 also
   keeps IO_BANK1's line serving. The platform types
   carry the serving core: `platform::Token<C>`, `Prepared<C>`, `System<C>` with `C` =
   `rp1_rt::Proc0` (the default type) or `rp1_rt::Proc1`. With `core = "proc1"`,

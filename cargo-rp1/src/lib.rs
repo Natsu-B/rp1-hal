@@ -535,6 +535,21 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<Option<n
         .transpose()?;
     let ownership = note.get(note::OWNERSHIP).unwrap().value;
     let claims = ownership[4..].as_chunks::<4>().0;
+    let wait_alarms = note.get(note::SCMI_WAIT_ALARMS);
+    match (proc1_scmi, wait_alarms) {
+        (Some(_), Some(record)) => {
+            check_scmi_wait_alarms(
+                file,
+                data,
+                default,
+                claims,
+                note::scmi_wait_alarms(record.value)?,
+            )?;
+        }
+        (Some(_), None) => return Err("proc1 SCMI needs the SCMI_WAIT_ALARMS record".into()),
+        (None, Some(_)) => return Err("SCMI_WAIT_ALARMS requires proc1 SCMI".into()),
+        (None, None) => {}
+    }
     for core in 0..2 {
         for irq in 0..64 {
             let handler = word(data, core * 512 + (16 + irq) * 4)?;
@@ -579,6 +594,46 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<Option<n
         }
     }
     Ok(services)
+}
+
+/// The two deadline IRQs must enter the generated wait dispatchers on their owning cores.
+fn check_scmi_wait_alarms(
+    file: &object::File<'_>,
+    vectors: &[u8],
+    default: u64,
+    claims: &[[u8; 4]],
+    alarms: [u8; 2],
+) -> Result<()> {
+    for (core, alarm) in alarms.into_iter().enumerate() {
+        let owner = IrqOwner::Alarm(alarm);
+        let (kind, _) = owner.ownership();
+        if !claims.contains(&[kind, core as u8 + 1, alarm, 0]) {
+            return Err(format!(
+                "proc{core} SCMI wait timer ALARM{alarm} is not owned by proc{core}"
+            )
+            .into());
+        }
+        let irq = board::irq_routes_for(core)
+            .find(|route| matches!(route.owner, IrqOwner::Alarm(n) if n == alarm))
+            .ok_or("SCMI wait timer has no IRQ route")?
+            .irq;
+        let vector = u64::from(word(vectors, core * 512 + (16 + usize::from(irq)) * 4)? & !1);
+        let dispatcher = board::scmi_wait_dispatcher(core, alarm);
+        let installed = vector != default
+            && file.symbols().any(|s| {
+                s.name() == Ok(dispatcher.as_str())
+                    && s.kind() == SymbolKind::Text
+                    && s.size() != 0
+                    && s.address() & !1 == vector
+            });
+        if !installed {
+            return Err(format!(
+                "proc{core} SCMI wait timer ALARM{alarm} IRQ{irq} must enter {dispatcher}"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// The platform's proc0 handlers: the PERSTn detector (IRQ53) and SCMI (IRQ57). Platform init
@@ -1760,15 +1815,29 @@ mod tests {
             0x1000_0041,
             0x2000_0701,
         );
-        let check = |desc: &[u8], v57: u32, v1: u32| {
+        let check = |desc: &[u8], v57: u32, v1: u32, v_alarm2: u32| {
             let symbols = [
                 ("__rp1_p0_PCIE_OUT", pcie),
                 ("__rp1_p0_PROC_MISC", v57),
                 ("__rp1_scmi_relay", isram),
                 ("__rp1_scmi_proc1_server", server1),
+                ("__rp1_scmi_wait_p0_alarm1", 0x1000_0101),
+                ("__rp1_scmi_wait_p1_alarm2", 0x1000_0201),
             ];
             let mut bytes = irq_elf_with(default, VECTOR_SECTION_BYTES, &symbols);
+            let relay_alarms = Note::parse(desc)
+                .ok()
+                .and_then(|n| n.get(note::SCMI_WAIT_ALARMS))
+                .is_some();
             for (offset, vector) in [
+                (
+                    (16 + 27) * 4,
+                    if relay_alarms { 0x1000_0101 } else { default },
+                ),
+                (
+                    512 + (16 + 28) * 4,
+                    if relay_alarms { v_alarm2 } else { default },
+                ),
                 ((16 + 53) * 4, pcie),
                 ((16 + 57) * 4, v57),
                 (512 + 17 * 4, v1),
@@ -1779,15 +1848,22 @@ mod tests {
             let note = Note::parse(desc).unwrap();
             check_irq_tables(&object::File::parse(bytes.as_slice()).unwrap(), &note)
         };
-        let services = check(&proc0, sram, default).unwrap().unwrap();
+        let services = check(&proc0, sram, default, default).unwrap().unwrap();
         assert_eq!(
             services_line(services),
             "services scmi=proc0 declared_priority=6 relay=none"
         );
-        let services = check(&proc1, isram, server1).unwrap().unwrap();
+        let services = check(&proc1, isram, server1, 0x1000_0201).unwrap().unwrap();
         assert_eq!(
             services_line(services),
             "services scmi=proc1 declared_priority=6 relay=io_bank1.0"
+        );
+        let error = check(&proc1, isram, server1, default)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("proc1 SCMI wait timer ALARM2 IRQ28"),
+            "{error}"
         );
         for (desc, v57, v1, error) in [
             (&proc0, isram, default, "IRQ57 is the SCMI relay"),
@@ -1800,7 +1876,7 @@ mod tests {
                 "proc1's IO_BANK1 vector is not its server",
             ),
         ] {
-            let result = check(desc, v57, v1).unwrap_err().to_string();
+            let result = check(desc, v57, v1, 0x1000_0201).unwrap_err().to_string();
             assert!(result.contains(error), "{result}");
         }
     }
@@ -1860,9 +1936,23 @@ mod tests {
                 ("__rp1_p0_PROC_MISC", misc),
                 ("__rp1_scmi_relay", relay),
                 ("__rp1_scmi_proc1_server", server1),
+                ("__rp1_scmi_wait_p0_alarm1", 0x1000_0101),
+                ("__rp1_scmi_wait_p1_alarm2", 0x1000_0201),
             ];
             let mut bytes = irq_elf_with(default, VECTOR_SECTION_BYTES, &symbols);
+            let relay_alarms = Note::parse(desc)
+                .ok()
+                .and_then(|n| n.get(note::SCMI_WAIT_ALARMS))
+                .is_some();
             for (offset, vector) in [
+                (
+                    (16 + 27) * 4,
+                    if relay_alarms { 0x1000_0101 } else { default },
+                ),
+                (
+                    512 + (16 + 28) * 4,
+                    if relay_alarms { 0x1000_0201 } else { default },
+                ),
                 ((16 + 53) * 4, v53),
                 ((16 + 57) * 4, v57),
                 (512 + 17 * 4, v1),
