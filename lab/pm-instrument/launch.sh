@@ -10,15 +10,14 @@ mode=${1:?diagnostic or dry-run}
 if [[ $mode == dry-run ]]; then
     : "${PM_DRY_ROOT:?}" "${PM_DRY_STUBS:?}"
     [[ $(realpath "$CM5_HACK_ROOT") == "$(realpath "$PM_DRY_ROOT")" &&
-        $(realpath "$TFTP_DIR") == "$CM5_HACK_ROOT/tftpboot" &&
+        $(realpath "$TFTP_DIR") == "$CM5_HACK_ROOT/tftp" &&
         $(realpath "$ROOTFS") == "$CM5_HACK_ROOT/rootfs" &&
         $(realpath "$PM_CAPTURE") == "$CM5_HACK_ROOT/capture" ]]
     export PATH="$PM_DRY_STUBS:$PATH"
     export PM_LOCK="$CM5_HACK_ROOT/hardware.lock"
     export LINUX_UART="$CM5_HACK_ROOT/uart10" RP1_UART="$CM5_HACK_ROOT/uart0" ESP32_PORT="$CM5_HACK_ROOT/esp32"
 else
-    export PM_LOCK=/tmp/codex-rp1-priority-hardware.lock
-    export LINUX_UART=/dev/cm5-uart10 RP1_UART=/dev/cm5-uart0 ESP32_PORT=/dev/esp32-control
+    : "${PM_LOCK:?}" "${LINUX_UART:?}" "${RP1_UART:?}" "${ESP32_PORT:?}"
 fi
 head=$(git -C "$repo" rev-parse HEAD)
 test -z "$(git -C "$repo" status --porcelain)"

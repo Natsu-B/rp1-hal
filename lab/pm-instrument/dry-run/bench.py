@@ -23,7 +23,7 @@ def launch(phase):
         package = next((root / "task").glob("packages-*"))
         identity = (package / "BUNDLE-ID").read_text().strip()
         note = 3
-    manifest = (root / "tftpboot/manifest.txt").read_text().splitlines()
+    manifest = (Path(os.environ["TFTP_DIR"]) / "manifest.txt").read_text().splitlines()
     assert manifest[0].split()[1].startswith(identity)
     (phase / "identity").write_text(identity)
     (phase / "continuous/uart10.raw").write_bytes(

@@ -14,7 +14,7 @@ bench=$(mktemp -d "$task/pm-dry-$outcome-XXXXXXXX")
 trap 'printf "dry-run evidence %s\n" "$bench"' EXIT
 
 export CM5_HACK_ROOT=$bench PM_DRY_ROOT=$bench PM_DRY_STUBS=$bench/bin
-export TFTP_DIR=$bench/tftpboot ROOTFS=$bench/rootfs PM_CAPTURE=$bench/capture
+export TFTP_DIR=$bench/tftp ROOTFS=$bench/rootfs PM_CAPTURE=$bench/capture
 export PM_TASK=$bench/task PM_SRC=$src PM_DRY_OUTCOME=$outcome
 mkdir -p "$bench/logs" "$ROOTFS/usr/local/libexec" "$PM_CAPTURE" "$PM_DRY_STUBS" "$PM_TASK"
 cp -al "$PM_RESTORE_BOOT" "$TFTP_DIR"

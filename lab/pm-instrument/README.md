@@ -19,6 +19,8 @@ Supply `CARGO_TARGET_DIR`, `ROOTFS`, `INITRAMFS`, `STOCK_BOOT`,
 `NFS_ROOT` and `KERNEL_RELEASE` for the RealOS package. The launcher also
 needs `CM5_HACK_ROOT`, `TFTP_DIR`, `PM_CAPTURE` (the RealOS continuous
 capture helpers), and `PM_RESTORE_TUPLE` (the pinned normal boot manifest).
+For a diagnostic, supply the bench lock in `PM_LOCK` and the serial device
+paths in `LINUX_UART`, `RP1_UART` and `ESP32_PORT`.
 The dry run takes `PM_RESTORE_BOOT` to seed its temporary TFTP directory.
 
 ```sh
