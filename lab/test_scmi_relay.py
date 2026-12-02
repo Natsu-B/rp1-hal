@@ -69,26 +69,62 @@ def hist(spans, bin_cycles):
     return ",".join(f"{b}:{c}" for b, c in sorted(counts.items())) + ","
 
 
-def uart(relay_spans=(120,) * 12_000, occ0=4_000, occ1=60_000, relays=24_100, requests=24_100):
-    """proc0's UART0 lines in the firmware's formats (checked in `test_formats_match_the_firmware`)."""
+def uart(relay_spans=(120,) * 12_000, occ0=4_000, occ1=60_000, relays=24_160, requests=24_160,
+         empty=0, f1=(30_000, 31_250)):
+    """proc0's UART0 lines in the firmware's formats (checked in `test_formats_match_the_firmware`).
+    `relays` and `requests` are the counts after batch 2, `empty` the relay entries without a
+    request in batches 1 and 2, `f1` the relay counts before and after F1."""
     lines = [
         "PLAT_INIT ok=1 warm=0 ltssm_off=1 link_before_scmi=0 perstn_wait_us=3047239 link_wait_us=8046 monitor2=0x1b0000 clocks_programmed=1 inte=0x2 intf=0x0 intr_at_arm_bit1=0 nvic53=1 vec53_ok=1 intr_at_arm=0x6d",
         "RLY_READY nonce=047af6bb p1_start=1 stamp0_min=14 stamp0_max=14 stamp1_min=14 stamp1_max=16",
     ]
+    counted = {0: (60, 60), 1: (12_110, 12_110), 2: (relays, requests)}
     for n, peer in ((0, "wfe"), (1, "wfe"), (2, "sram")):
         spans = relay_spans if n else (130,) * 60
         for core, occ in ((0, occ0), (1, occ1)):
             ss = spans if core == 0 else (1_500,) * len(spans)
-            lines.append(f"RLY_BATCH n={n} peer={peer} core={core} entries={len(ss)} busy={len(ss)} "
+            extra = empty if n and core == 0 else 0
+            # The histogram holds the entries with a request; the maximum takes every entry.
+            lines.append(f"RLY_BATCH n={n} peer={peer} core={core} entries={len(ss) + extra} busy={len(ss)} "
                          f"max={max(ss)} occ_max={occ} occ_at_us=123456 lost=0")
             lines.append(f"RLY_HIST n={n} core={core} bin={verify.BIN[core]} counts={hist(ss, verify.BIN[core])}")
-        lines.append(f"RLY_COUNTS after={n} relays={relays} relay_state=Relaying p1_copied=1 "
-                     f"p1_requests={requests} p1_duplicates=0 p1_spurious=0 plat_scmi=Serving({min(requests, 65535)}) p1_unhandled=0")
+        r, q = counted[n]
+        lines.append(f"RLY_COUNTS after={n} relays={r} relay_state=Relaying p1_copied=1 "
+                     f"p1_requests={q} p1_duplicates=0 p1_spurious=0 plat_scmi=Serving({min(q, 65535)}) p1_unhandled=0")
+        if n == 0:
+            lines.append(count_line(60, 60))
         lines.append(f"RLY_DONE cmd=0x52420{2 if n else 5}00 ok=1")
     for _ in range(10):
         lines.append("RLY_HOLD ms=20 held_us=20011 requests_before=24100 requests_after=24101 relays=24101")
     lines.append("RLY_HOLD ms=100 held_us=100008 requests_before=24300 requests_after=24301 relays=24302")
+    lines.append(count_line(f1[0], f1[0]))
+    lines.append(count_line(f1[1], 0, copied=0))
     return "\n".join(lines) + "\n"
+
+
+def count_line(relays, requests, copied=1):
+    """A COUNTS command's line. After proc1 stopped it does not copy its counters (`p1_copied=0`)."""
+    return (f"RLY_COUNTS after=- relays={relays} relay_state=Relaying p1_copied={copied} "
+            f"p1_requests={requests} p1_duplicates=0 p1_spurious=0 plat_scmi=Serving({min(requests, 65535)}) p1_unhandled=0")
+
+
+def capture(directory, text, stale=b"", events=True):
+    """The capture of a boot: `stale` bytes of the image before the reboot, the force-boot end
+    event, then `text`, with the layout of capture.py (events.jsonl, timestamps.jsonl)."""
+    c = Path(directory) / "continuous"
+    c.mkdir(parents=True, exist_ok=True)
+    data = text.encode()
+    (c / "uart0.raw").write_bytes(stale + data)
+    stamps = []
+    if stale:
+        stamps.append({"utc": "x", "monotonic_ns": 1_000_000_000, "port": 0, "offset": 0, "bytes": len(stale)})
+    stamps.append({"utc": "x", "monotonic_ns": 30_000_000_000, "port": 0, "offset": len(stale), "bytes": len(data)})
+    (c / "timestamps.jsonl").write_text("".join(json.dumps(s) + "\n" for s in stamps))
+    kinds = [{"utc": "x", "mono": 0.5, "kind": "esp_command_start", "command": "force-boot"}]
+    if events:
+        kinds.append({"utc": "x", "mono": 12.0, "kind": "esp_command_end", "command": "force-boot",
+                      "rc": 0, "output": "OK\n"})
+    (c / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in kinds))
 
 
 class Boot:
@@ -96,10 +132,10 @@ class Boot:
 
     def __init__(self, root):
         self.dir = Path(root)
-        (self.dir / "uart0.clean").write_text(uart())
+        capture(self.dir, uart())
         (self.dir / "status-boot.txt").write_text(STATUS.format(requests=58, state1="Running"))
-        (self.dir / "status-f3.txt").write_text(STATUS.format(requests=24_400, state1="Running"))
-        (self.dir / "status-f1.txt").write_text(STATUS.format(requests=25_600, state1="Stopped"))
+        (self.dir / "status-f3.txt").write_text(STATUS.format(requests=65_535, state1="Running"))
+        (self.dir / "status-f1.txt").write_text(STATUS.format(requests=65_535, state1="Stopped"))
         (self.dir / "dmesg-base.txt").write_text("[    3.654711] arm-scmi arm-scmi.1.auto: SCMI max-rx-timeout: 30ms\n")
         for name, n in (("replies-wfe", 10), ("replies-sram", 10), ("f1", 1)):
             self.trace(name, n, [rate_gets(1_200)] * n)
@@ -142,26 +178,39 @@ class Verify(unittest.TestCase):
         self.assertEqual(rc, 0, text)
         self.assertIn("RELAY_HW result=INHERITED_FAIL rows=S1-occ unproven=-", text)
         self.assertNotIn(" PASS rows", text)
-        for name in ("R1-wfe", "R1-sram", "R2-batch0", "R6", "R7-wfe", "R7-boot", "F1", "F2", "F3"):
+        for name in ("boot", "R1-wfe", "R1-sram", "R2-batch0", "R6", "R6-linux", "R7-wfe", "R7-boot",
+                     "F1", "F2", "F3"):
             self.assertEqual(rows[name], "PASS", text)
         self.assertEqual(rows["S1-occ-batch0"], "INHERITED_FAIL")
 
     def test_relay_span_bounds(self):
         # 1 % at 400 cycles after the 14-cycle stamp: p99 bin edge above 250.
         spans = (120,) * 11_800 + (420,) * 200
-        (self.boot.dir / "uart0.clean").write_text(uart(relay_spans=spans))
+        capture(self.boot.dir, uart(relay_spans=spans))
         _, rows, _ = self.boot.judge()
         self.assertEqual(rows["R1-wfe"], "FAIL")
         spans = (120,) * 11_999 + (430,)
-        (self.boot.dir / "uart0.clean").write_text(uart(relay_spans=spans))
+        capture(self.boot.dir, uart(relay_spans=spans))
         _, rows, text = self.boot.judge()
         self.assertEqual(rows["R1-wfe"], "FAIL", text)  # max 416 > 400
-        (self.boot.dir / "uart0.clean").write_text(uart(relay_spans=(120,) * 9_999))
+        capture(self.boot.dir, uart(relay_spans=(120,) * 9_999))
         _, rows, _ = self.boot.judge()
         self.assertEqual(rows["R1-wfe"], "FAIL")  # fewer than 10,000
+        # Empty entries count neither towards the minimum nor into the percentiles.
+        capture(self.boot.dir, uart(relay_spans=(120,) * 9_999, empty=5_000))
+        _, rows, text = self.boot.judge()
+        self.assertEqual(rows["R1-wfe"], "FAIL")
+        self.assertIn("ROW empty-batch1-core0 REPORT entries=14999 busy=9999 empty=5000", text)
+
+    def test_empty_entries_are_reported_and_not_judged(self):
+        capture(self.boot.dir, uart(empty=12_000))
+        rc, rows, text = self.boot.judge()
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(rows["R1-wfe"], "PASS")
+        self.assertIn("ROW empty-batch2-core0 REPORT entries=24000 busy=12000 empty=12000", text)
 
     def test_occupancy_rows(self):
-        (self.boot.dir / "uart0.clean").write_text(uart(occ0=10_001, occ1=15_000))
+        capture(self.boot.dir, uart(occ0=10_001, occ1=15_000))
         rc, rows, text = self.boot.judge()
         self.assertEqual(rows["R2-batch1"], "FAIL")
         self.assertEqual(rows["S1-occ-batch1"], "INHERITED_FAIL")  # also when within the bound
@@ -170,17 +219,26 @@ class Verify(unittest.TestCase):
         self.assertEqual(rc, 1)
 
     def test_count_reconciliation(self):
-        (self.boot.dir / "uart0.clean").write_text(uart(relays=24_102, requests=24_100))
+        capture(self.boot.dir, uart(relays=24_102, requests=24_100))
         _, rows, _ = self.boot.judge()
         self.assertEqual(rows["R6"], "FAIL")
         # One relay whose force proc1 has not taken yet is allowed (design R6).
-        (self.boot.dir / "uart0.clean").write_text(uart(relays=24_101, requests=24_100))
+        capture(self.boot.dir, uart(relays=24_101, requests=24_100))
         _, rows, text = self.boot.judge()
         self.assertEqual(rows["R6"], "PASS", text)
-        text = uart().replace("plat_scmi=Serving(24100)", "plat_scmi=Serving(24099)")
-        (self.boot.dir / "uart0.clean").write_text(text)
+        text = uart().replace("plat_scmi=Serving(24160)", "plat_scmi=Serving(24159)")
+        capture(self.boot.dir, text)
         _, rows, _ = self.boot.judge()
         self.assertEqual(rows["R6"], "FAIL")  # the published count is not proc1's
+
+    def test_every_traced_reply_was_served_by_proc1(self):
+        # Batch 2: proc1 served 12,050 requests, the trace saw 12,000 replies.
+        _, rows, text = self.boot.judge()
+        self.assertEqual(rows["R6-linux"], "PASS")
+        self.assertIn("proc1_requests_batch2=12050 linux_traced_replies=12000 untraced=50", text)
+        capture(self.boot.dir, uart(relays=24_109, requests=24_109))
+        _, rows, _ = self.boot.judge()
+        self.assertEqual(rows["R6-linux"], "FAIL")  # 11,999 served for 12,000 replies
 
     def test_boot_requests_and_linux_errors(self):
         (self.boot.dir / "status-boot.txt").write_text(STATUS.format(requests=55, state1="Running"))
@@ -217,16 +275,48 @@ class Verify(unittest.TestCase):
         _, rows, _ = self.boot.judge()
         self.assertEqual(rows["F3"], "FAIL")  # too few successes after the timeout
 
-    def test_f1_needs_proc1_stopped_and_the_count_rising(self):
-        (self.boot.dir / "status-f1.txt").write_text(STATUS.format(requests=24_400, state1="Stopped"))
+    def test_f1_needs_proc1_stopped_and_the_relays_rising(self):
+        # The default boot has PLAT_SCMI saturated at 65,535 before and after F1: the u16 count
+        # cannot show the rise, the relays (24 bits) do.
+        rc, rows, text = self.boot.judge()
+        self.assertEqual(rows["F1"], "PASS", text)
+        self.assertIn("relays_rise=1250", text)
+        self.assertIn("plat_scmi_before=65535 after=65535", text)
+        capture(self.boot.dir, uart(f1=(30_000, 31_199)))
         _, rows, _ = self.boot.judge()
-        self.assertEqual(rows["F1"], "FAIL")
-        (self.boot.dir / "status-f1.txt").write_text(STATUS.format(requests=25_600, state1="Running"))
+        self.assertEqual(rows["F1"], "FAIL")  # 1,199 relays for 1,200 replies
+        capture(self.boot.dir, uart())
+        (self.boot.dir / "status-f1.txt").write_text(STATUS.format(requests=65_535, state1="Running"))
         _, rows, _ = self.boot.judge()
         self.assertEqual(rows["F1"], "FAIL")
 
+    def test_bytes_before_the_reboot_are_not_judged(self):
+        # The image before the reboot printed a ready line; this boot's start was refused.
+        stale = uart().encode() + b"RLY_READY nonce=00000000 p1_st"
+        capture(self.boot.dir, "PLAT_INIT ok=0 error=ScmiNotReady(Timeout)\n", stale=stale)
+        rc, rows, text = self.boot.judge()
+        self.assertEqual(rows["start"], "FAIL")
+        self.assertIn(f"ignored_bytes_before_boot={len(stale)}", text)
+        self.assertEqual(rc, 1)
+        # The same bytes before a good boot do not glue to its first line.
+        capture(self.boot.dir, uart(), stale=b"proc0 tick 4323\npartial")
+        rc, rows, text = self.boot.judge()
+        self.assertEqual(rc, 0, text)
+
+    def test_ready_looks_only_after_the_reboot(self):
+        self.assertEqual(verify.ready(self.boot.dir), 0)
+        capture(self.boot.dir, "PLAT_INIT ok=0 error=ScmiNotReady(Timeout)\n", stale=uart().encode())
+        self.assertEqual(verify.ready(self.boot.dir), 1)
+
+    def test_a_boot_without_its_force_boot_end_fails(self):
+        capture(self.boot.dir, uart(), events=False)
+        rc, rows, text = self.boot.judge()
+        self.assertEqual(rows["boot"], "FAIL")
+        self.assertIn("0 force-boot end events", text)
+        self.assertEqual(rc, 1)
+
     def test_a_failed_start_ends_the_judgement(self):
-        (self.boot.dir / "uart0.clean").write_text("PLAT_INIT ok=0 error=ScmiNotReady(Timeout)\n")
+        capture(self.boot.dir, "PLAT_INIT ok=0 error=ScmiNotReady(Timeout)\n")
         rc, rows, text = self.boot.judge()
         self.assertEqual(rows["start"], "FAIL")
         self.assertIn("RELAY_HW result=FAIL", text)

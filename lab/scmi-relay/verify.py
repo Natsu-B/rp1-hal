@@ -2,10 +2,14 @@
 """Judge one cold boot of lab/scmi-relay against the rows of its hardware bounds.
 
     verify.py BOOT_DIR
+    verify.py --ready BOOT_DIR   exit 0 once this boot's UART0 shows the platform up and proc1 serving
 
 BOOT_DIR holds what the runner saved for the boot:
 
-    uart0.clean       proc0's UART0 from reset (RLY_* lines, PLAT_INIT)
+    continuous/       the capture: uart0.raw, timestamps.jsonl and events.jsonl. Only the UART0
+                      bytes received after the boot's force-boot ended (`esp_command_end`) are
+                      judged: earlier bytes belong to the image before the reboot. Without
+                      exactly one such event, with rc 0, the boot fails.
     status-boot.txt   linux-status at multi-user, before any command
     replies-wfe.txt   trace.py replies, batch 1 (proc1's thread in WFE)
     replies-sram.txt  trace.py replies, batch 2 (proc1's thread busy in shared SRAM)
@@ -21,6 +25,7 @@ Prints `ROW <name> <PASS|FAIL|UNPROVEN|INHERITED_FAIL> <values>` per row and one
 for the boot while the inherited row S1-occ exists (design rev 2 §8.1). Exit status 0 only when
 no judged row failed or lacked data (UNPROVEN only where the bounds allow it: F3).
 """
+import json
 import re
 import sys
 from pathlib import Path
@@ -43,14 +48,40 @@ def fields(line):
     return dict(FIELD.findall(line))
 
 
-def lines(path, prefix):
-    if not path.exists():
-        return []
-    return [fields(l) for l in path.read_text(errors="replace").splitlines() if l.startswith(prefix)]
+def lines(source, prefix):
+    """The fields of the lines of `source` (a path or a text) that start with `prefix`."""
+    if isinstance(source, Path):
+        if not source.exists():
+            return []
+        source = source.read_text(errors="replace")
+    return [fields(l) for l in source.splitlines() if l.startswith(prefix)]
 
 
-def one(path, prefix):
-    found = lines(path, prefix)
+ANSI = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]")
+
+
+def boot_uart(boot):
+    """UART0 as received after this boot's force-boot ended, cleaned as console_log.py does,
+    or None with the reason."""
+    c = boot / "continuous"
+    try:
+        events = [json.loads(l) for l in (c / "events.jsonl").read_text().splitlines() if l.strip()]
+        stamps = [json.loads(l) for l in (c / "timestamps.jsonl").read_text().splitlines() if l.strip()]
+        raw = (c / "uart0.raw").read_bytes()
+    except (OSError, ValueError) as error:
+        return None, f"capture unreadable: {error}"
+    ends = [e for e in events if e.get("kind") == "esp_command_end" and e.get("command") == "force-boot"]
+    if len(ends) != 1 or ends[0].get("rc") != 0:
+        return None, f"{len(ends)} force-boot end events"
+    at = ends[0]["mono"] * 1e9
+    after = [s["offset"] for s in stamps if s.get("port") == 0 and s["monotonic_ns"] >= at]
+    cut = min(after) if after else len(raw)
+    text = ANSI.sub(b"", raw[cut:]).replace(b"\r", b"").replace(b"\0", b"").decode(errors="replace")
+    return text, f"ignored_bytes_before_boot={cut}"
+
+
+def one(source, prefix):
+    found = lines(source, prefix)
     return found[0] if len(found) == 1 else None
 
 
@@ -99,7 +130,12 @@ def judge(boot):
         rows.append((name, verdict))
         print(f"ROW {name} {verdict} {text}")
 
-    uart = boot / "uart0.clean"
+    uart, cut = boot_uart(boot)
+    if uart is None:
+        row("boot", "FAIL", cut)
+        print("RELAY_HW result=FAIL rows=- unproven=-")
+        return 1
+    row("boot", "PASS", cut)
     ready = one(uart, "RLY_READY ")
     init = one(uart, "PLAT_INIT ")
     started = ready is not None and ready.get("p1_start") == "1" and init is not None and init.get("ok") == "1"
@@ -119,7 +155,8 @@ def judge(boot):
 
     batches = {(int(f["n"]), int(f["core"])): f for f in lines(uart, "RLY_BATCH ")}
     hists = histograms(uart)
-    # R1: the relay's span, per peer condition, without the bracket's own minimum.
+    # R1: the relay's span, per peer condition, without the bracket's own minimum. The histogram
+    # holds the entries that relayed a request (busy); the maximum is over every entry.
     for n, peer in ((1, "wfe"), (2, "sram")):
         b, h = batches.get((n, 0)), hists.get((n, 0))
         if b is None or h is None or b.get("peer") != peer:
@@ -128,12 +165,17 @@ def judge(boot):
         p99, total = percentile(h, BIN[0], 99)
         p99 = None if p99 is None else p99 - stamp0
         worst = int(b["max"]) - stamp0
-        ok = total >= R1_MIN_N and p99 is not None and p99 <= R1_P99 and worst <= R1_MAX
-        verdict = "PASS" if ok else ("UNPROVEN" if total < R1_MIN_N else "FAIL")
-        if verdict == "UNPROVEN":
-            verdict = "FAIL"  # missing minimum data is no pass, and no allowance exists here
-        row(f"R1-{peer}", verdict,
-            f"n={total} p99<={p99} max={worst} bounds=p99<={R1_P99},max<={R1_MAX} (cycles, stamp {stamp0} removed)")
+        busy = int(b["busy"])
+        # Missing minimum data is no pass, and no allowance exists here.
+        ok = (busy >= R1_MIN_N and total == busy and p99 is not None and p99 <= R1_P99
+              and worst <= R1_MAX)
+        row(f"R1-{peer}", "PASS" if ok else "FAIL",
+            f"busy={busy} histogram={total} p99<={p99} max={worst} "
+            f"bounds=busy>={R1_MIN_N},p99<={R1_P99},max<={R1_MAX} (cycles, stamp {stamp0} removed)")
+    # The entries without a request, per batch and core: reported (the drain read's purpose).
+    for (n, core), b in sorted(batches.items()):
+        row(f"empty-batch{n}-core{core}", "REPORT",
+            f"entries={b['entries']} busy={b['busy']} empty={int(b['entries']) - int(b['busy'])}")
     # R2 and S1-occ: every batch, raw span sums (the bracket stays in, against the bound).
     seen = sorted({n for n, _ in batches})
     for n in seen:
@@ -153,8 +195,9 @@ def judge(boot):
         row("batches", "FAIL", f"batches={seen}")
     # R6: the counts of both sides at the end of batch 2, before any hold.
     counts = [c for c in lines(uart, "RLY_COUNTS ") if c.get("after") == "2"]
-    if len(counts) != 1:
-        row("R6", "FAIL", f"{len(counts)} count lines after batch 2")
+    before2 = [c for c in lines(uart, "RLY_COUNTS ") if c.get("after") == "1"]
+    if len(counts) != 1 or len(before2) != 1:
+        row("R6", "FAIL", f"{len(counts)} count lines after batch 2, {len(before2)} after batch 1")
     else:
         c = counts[0]
         m = re.match(r"Serving\((\d+)\)", c.get("plat_scmi", ""))
@@ -166,6 +209,15 @@ def judge(boot):
         row("R6", "PASS" if ok else "FAIL",
             f"relays={relays} p1_requests={req} p1_duplicates={dup} difference={relays - req - dup} "
             f"plat_scmi={c.get('plat_scmi')} relay_state={c.get('relay_state')} p1_unhandled={c.get('p1_unhandled')}")
+        # Linux replies = proc1 requests, over batch 2: every traced reply was served by proc1.
+        # The trace stops between its chunks, so proc1 may serve more (printed, not bounded).
+        r = one(boot / "replies-sram.txt", "TRACE_REPLIES ")
+        served = req - int(before2[0]["p1_requests"])
+        traced = int(r["n"]) if r is not None else None
+        ok = (traced is not None and served >= traced and before2[0].get("p1_copied") == "1")
+        row("R6-linux", "PASS" if ok else "FAIL",
+            f"proc1_requests_batch2={served} linux_traced_replies={traced} "
+            f"untraced={None if traced is None else served - traced}")
     # R7: Linux's replies with no hold, both peers.
     for peer in ("wfe", "sram"):
         r = one(boot / f"replies-{peer}.txt", "TRACE_REPLIES ")
@@ -206,16 +258,19 @@ def judge(boot):
             verdict = "PASS"
         row("F3", verdict, f"holds=1 serving_after={int(serving)} "
             + " ".join(f"{k}={v}" for k, v in w.items()))
-    # F1: proc1's thread stopped; its server keeps answering, the count rises.
+    # F1: proc1's thread stopped; its server keeps answering. The relays proc0 counted around
+    # the stop (24 bits, from the COUNTS commands before HALT1 and after the replies) rise by at
+    # least the traced replies; PLAT_SCMI's u16 count can saturate and is only printed.
     r = one(boot / "f1.txt", "TRACE_REPLIES ")
-    before = scmi_requests(status) if status.exists() else None
-    after = scmi_requests(boot / "status-f1.txt") if (boot / "status-f1.txt").exists() else None
+    marks = [c for c in lines(uart, "RLY_COUNTS ") if c.get("after") == "-"]
+    rise = int(marks[-1]["relays"]) - int(marks[-2]["relays"]) if len(marks) == 3 else None
+    published = [scmi_requests(p) if p.exists() else None for p in (status, boot / "status-f1.txt")]
     stopped = (boot / "status-f1.txt").exists() and core_state(boot / "status-f1.txt", 1) == "Stopped"
-    rises = before is not None and after is not None and after != before
     ok = (r is not None and r["result"] == "PASS" and int(r["n"]) >= F1_REPLIES and r["errors"] == "0"
-          and stopped and rises)
+          and stopped and rise is not None and rise >= int(r["n"]))
     row("F1", "PASS" if ok else "FAIL",
-        f"proc1_stopped={int(stopped)} requests_before={before} after={after} "
+        f"proc1_stopped={int(stopped)} relays_rise={rise} count_lines={len(marks)} "
+        f"plat_scmi_before={published[0]} after={published[1]} "
         f"{'-' if r is None else ' '.join(f'{k}={v}' for k, v in r.items())}")
 
     failed = [n for n, v in rows if v == "FAIL"]
@@ -227,5 +282,17 @@ def judge(boot):
     return 1 if failed else 0
 
 
+def ready(boot):
+    """For the runner: 0 once this boot's own UART0 (after the force-boot end) shows the platform
+    up and proc1 serving."""
+    uart, _ = boot_uart(boot)
+    if uart is None:
+        return 1
+    init, rly = one(uart, "PLAT_INIT "), one(uart, "RLY_READY ")
+    return 0 if init and init.get("ok") == "1" and rly and rly.get("p1_start") == "1" else 1
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "--ready":
+        sys.exit(ready(Path(sys.argv[2])))
     sys.exit(judge(Path(sys.argv[1])))

@@ -75,8 +75,12 @@ impl Stats {
         if span > self.max.load(Relaxed) {
             self.max.store(span, Relaxed);
         }
-        let bin = (span / self.bin.load(Relaxed)).min(BINS as u32 - 1) as usize;
-        bump(&self.hist[bin], 1);
+        // The histogram holds the entries that found a request; `max` and the occupancy take
+        // every entry, so an empty entry neither dilutes the percentiles nor escapes the sums.
+        if busy {
+            let bin = (span / self.bin.load(Relaxed)).min(BINS as u32 - 1) as usize;
+            bump(&self.hist[bin], 1);
+        }
         let (mut head, mut tail) = (self.head.load(Relaxed), self.tail.load(Relaxed));
         let mut sum = self.sum.load(Relaxed);
         while head != tail
