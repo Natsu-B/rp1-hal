@@ -2,6 +2,14 @@
 //!
 //! Two faces and one commit word. The writer fills the face that is not published and then
 //! stores `seq`; `seq & 1` selects the face. Unstable: the wire layout is not frozen yet.
+//!
+//! Cross-processor use relies on the mapping's I/O semantics. The aligned 32-bit commit
+//! access must be indivisible at the peer, and the barriers and window must preserve the
+//! order of the face stores, commit and next reuse. A reader can copy a face during reuse.
+//! The bytes are valid for `T: Message`, and the second sequence load discards that copy:
+//! reuse follows an intervening commit, and the time limit rules out a full sequence wrap.
+//! The host model checks the protocol under these assumptions. Ordering and access width
+//! on the actual mappings still need hardware verification.
 use super::access::{aligned, copy_from_mapping, copy_to_mapping, ld, read_value, st};
 use crate::{Error, Message, barrier};
 use core::{marker::PhantomData, mem::size_of, num::NonZeroU64, ptr, time::Duration};
@@ -68,9 +76,12 @@ impl<T: Message> LatestTx<T> {
     /// ones: the window is gone.
     ///
     /// # Safety
-    /// `base` is an 8-byte aligned mapping of `len` bytes that stays valid and is accessed
-    /// only through volatile operations. The region was zeroed before its first use, and no
-    /// other writer of it exists.
+    /// `base` is writable, 8-byte aligned, and valid for `len` bytes for the handle's lifetime.
+    /// The region was zeroed before its first use, and this handle is its only writer.
+    /// For concurrent use it must be an I/O mapping outside all Rust allocations, visible
+    /// to an external processor, with volatile access and the ordering and commit semantics
+    /// described above. Concurrent readers must run outside this Rust program.
+    /// Ordinary Rust memory may be used only when conflicting accesses cannot run concurrently.
     pub unsafe fn attach(base: *mut u8, len: usize, generation: u32) -> Result<Self, Error> {
         check_region::<T>(base, len)?;
         let seq = unsafe { ld(base, SEQ) };
@@ -154,8 +165,11 @@ impl<T: Message> LatestRx<T> {
     /// ones.
     ///
     /// # Safety
-    /// `base` is an 8-byte aligned mapping of `len` bytes that stays valid and is accessed
-    /// only through volatile operations.
+    /// `base` is readable, 8-byte aligned, and valid for `len` bytes for the handle's lifetime.
+    /// For concurrent use with a writer it must be an I/O mapping outside all Rust allocations,
+    /// visible to an external processor, with volatile access and the ordering and commit
+    /// semantics described above. A concurrent writer must run outside this Rust program.
+    /// Ordinary Rust memory may be used only when conflicting accesses cannot run concurrently.
     pub unsafe fn attach(
         base: *const u8,
         len: usize,
@@ -178,14 +192,17 @@ impl<T: Message> LatestRx<T> {
             _t: PhantomData,
         })
     }
-    /// The newest value, `None` if there is none yet. Retries a torn read twice.
+    /// The newest value, `None` if there is none yet. Tries at most three times.
+    /// Returns `Busy` with no value if all three attempts are invalidated or time out.
     ///
     /// `now` is a monotonic 64-bit clock in µs that keeps running while this reader does not:
     /// `CLOCK_BOOTTIME` on Linux, the RP1 timer on RP1. A process can be stopped and the system
     /// suspended in the middle of a copy, and `CLOCK_MONOTONIC` does not count the suspend. A
     /// 32-bit clock wraps within such a pause.
     ///
-    /// A writer whose period is at least four copy times never makes this return `Busy`.
+    /// If the reader can run continuously across all three attempts, each full attempt takes at
+    /// most one second, and commits are separated by at least four times the worst-case attempt
+    /// duration, publishing cannot exhaust the retries.
     pub fn read(&mut self, mut now: impl FnMut() -> u64) -> Result<Option<Snapshot<T>>, ReadError> {
         for _ in 0..Self::TRIES {
             match self.try_read(&mut now) {
