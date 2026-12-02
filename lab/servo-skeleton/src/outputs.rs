@@ -1,4 +1,5 @@
-//! PWM output on GPIO12 and a quadrature encoder on GPIO22/23.
+//! PWM output on GPIO12 and a quadrature encoder on GPIO22/23. With `safety` the PWM output is
+//! released by the safety gate only, with EN on GPIO13.
 
 use crate::{control, rp1};
 use pio_motion::{Encoder, quadrature};
@@ -18,7 +19,11 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks) -> ! {
         .unwrap()
         .cycle_ticks() as u32;
     let output = pwm.channel0.output(p.pins.gpio12);
-    let mut output = output.enable().unwrap_or_else(|_| panic!("PWM enable"));
+    let output = output.enable().unwrap_or_else(|_| panic!("PWM enable"));
+    #[cfg(not(feature = "safety"))]
+    let mut output = output;
+    #[cfg(feature = "safety")]
+    let mut output = p.safety.into_safe(p.pins.gpio13, output).unwrap();
 
     let (pio, sms) = p.pio.split_wait(clocks).unwrap();
     let program = pio.install(&quadrature()).unwrap();
@@ -46,7 +51,15 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks) -> ! {
         }
         let position = encoder.position();
         let duty = position.map_or(0, |at| at.unsigned_abs().min(cycle));
+        #[cfg(not(feature = "safety"))]
         output.try_set_duty_ticks(DutyTicks::new(duty)).unwrap();
+        #[cfg(feature = "safety")]
+        {
+            if output.service().state == rp1_hal::safety::State::Idle {
+                output.arm_local();
+            }
+            let _ = output.drive_local(|| DutyTicks::new(duty));
+        }
         (position.unwrap_or(0) as u32, duty)
     })
 }

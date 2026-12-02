@@ -13,6 +13,8 @@ bench = false
 [features]
 # Adds the PWM and encoder drivers, declared in outputs.toml.
 outputs = ["dep:pio-motion"]
+# The PWM output behind the safety gate (EN on GPIO13), declared in safety.toml.
+safety = ["outputs", "rp1-hal/safety"]
 
 [dependencies]
 pio-motion = { path = "../../examples/pio-motion", optional = true }
