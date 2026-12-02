@@ -6,8 +6,8 @@
 //!
 //! The wrappers replace the two vectors at run time, so the measured handlers are the product's.
 //! Failure rows: proc1 holds its server line for a number of ms with `Scmi::deferred` (beyond
-//! the budget, on purpose), or stops its thread; proc0 sets the relay's force without end, as a
-//! force whose clear does not take (the server's quarantine, handover M5).
+//! the budget, on purpose), or stops its thread; proc0 repeatedly sets the relay's force to
+//! observe quarantine under a repeated force (handover M5).
 #![no_std]
 #![no_main]
 
@@ -43,7 +43,7 @@ const PROC_EVENTS: *const u32 = 0x4000_8008 as *const u32;
 /// IO_BANK1 PROC1_INTF: the relay's force, and its SET alias.
 const FORCE: *const u32 = 0x400d_4114 as *const u32;
 const FORCE_SET: *mut u32 = 0x400d_6114 as *mut u32;
-/// How long `STUCK` keeps the force up: far more than 16 entries of proc1's server.
+/// How long `STUCK` repeatedly sets the force.
 const STUCK_US: u32 = 5_000;
 const CALIBRATIONS: u32 = 256;
 
@@ -69,6 +69,14 @@ static P1_STAMP: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 /// proc1's server counters, copied by proc1 when proc0 asks (`want` kind COPY).
 #[unsafe(link_section = ".shared")]
 static P1_COUNTS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// proc0 brackets the repeated force. proc1 alone updates the sample in its IRQ wrapper.
+#[unsafe(link_section = ".shared")]
+static STUCK_ACTIVE: AtomicU32 = AtomicU32::new(0);
+#[unsafe(link_section = ".shared")]
+static STUCK_ENTRIES: AtomicU32 = AtomicU32::new(0);
+#[unsafe(link_section = ".shared")]
+static STUCK_IRQ1_ENABLED: AtomicU32 = AtomicU32::new(0);
+
 /// Each core's batch statistics; the wrapper of that core writes them, proc0 reads them between
 /// batches.
 #[unsafe(link_section = ".shared")]
@@ -111,6 +119,11 @@ extern "C" fn server() {
     unsafe { __rp1_scmi_proc1_server() };
     let exit = cycles::cycle();
     STATS[1].record(busy, at, exit.wrapping_sub(enter) & cycles::MASK);
+    if STUCK_ACTIVE.load(Acquire) == 1 {
+        let enabled = unsafe { (0xe000_e100 as *const u32).read_volatile() } >> 1 & 1;
+        STUCK_IRQ1_ENABLED.store(enabled, Relaxed);
+        STUCK_ENTRIES.store(STUCK_ENTRIES.load(Relaxed) + 1, Release);
+    }
 }
 
 #[rp1_rt::isram]
@@ -334,14 +347,26 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
                 true
             }
             STUCK => {
-                // Every entry of proc1's server finds the force up again and no request: the
-                // 16th in a row quarantines the server. Ends SCMI for this boot.
+                // Reassert the force so proc1 can reach its quarantine streak.
+                let before = STUCK_ENTRIES.load(Acquire);
+                STUCK_ACTIVE.store(1, Release);
                 let at = now_us();
                 while now_us().wrapping_sub(at) < STUCK_US {
                     unsafe { FORCE_SET.write_volatile(1) };
                     let _ = unsafe { FORCE.read_volatile() };
                 }
+                STUCK_ACTIVE.store(0, Release);
                 counts(&sys, &mut sequence, Mark::Stuck);
+                let entries = STUCK_ENTRIES.load(Acquire).wrapping_sub(before);
+                log!(
+                    "RLY_STUCK entries_delta={entries} irq1_enabled={}\n",
+                    match (entries, STUCK_IRQ1_ENABLED.load(Relaxed)) {
+                        (0, _) => "-",
+                        (_, 0) => "0",
+                        _ => "1",
+                    },
+                )
+                .unwrap();
                 true
             }
             _ => false,

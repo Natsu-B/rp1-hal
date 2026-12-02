@@ -19,7 +19,7 @@ BOOT_DIR holds what the runner saved for the boot:
     status-f3.txt     linux-status after F3
     f1.txt            trace.py replies after proc1's thread stopped
     status-f1.txt     linux-status after F1
-    status-stuck.txt  linux-status after the stuck force (M5-stuck)
+    status-stuck.txt  linux-status after the repeated force (M5-stuck)
 
 Prints `ROW <name> <PASS|FAIL|UNPROVEN|INHERITED_FAIL> <values>` per row and one line
 `RELAY_HW result=<FAIL|INHERITED_FAIL> rows=<inherited> unproven=<rows>`. PASS is never printed
@@ -246,13 +246,25 @@ def judge(boot):
         row("R6-linux", "PASS" if ok else "FAIL",
             f"proc1_requests_batch2={served} linux_traced_replies={traced} "
             f"untraced={None if traced is None else served - traced}")
-    # R6-boot: the first COUNTS command, at multi-user before batch 1: the state both sides
-    # serve in after Linux's boot, with the boot's requests served by proc1.
-    marks = [c for c in lines(uart, "RLY_COUNTS ") if c.get("after") == "-"]
-    if not marks:
-        row("R6-boot", "FAIL", "no count line before batch 1")
+    # R6-boot belongs to the COUNTS command that closes batch 0, before the first RUN_WFE.
+    boot_commands = []
+    batch0_closed = False
+    for line in uart.splitlines():
+        if line.startswith("RLY_DONE cmd=0x52420100 "):
+            if line != "RLY_DONE cmd=0x52420100 ok=1":
+                boot_commands.clear()
+            break
+        if line.startswith("RLY_COUNTS after=0 "):
+            batch0_closed = True
+        elif batch0_closed and (line.startswith("RLY_COUNTS after=- ") or line.startswith("RLY_DONE ")):
+            boot_commands.append(line)
     else:
-        ok, text = reconciled(marks[0], BOOT_REQUESTS)
+        boot_commands.clear()
+    if (len(boot_commands) != 2 or not boot_commands[0].startswith("RLY_COUNTS after=- ")
+            or boot_commands[1] != "RLY_DONE cmd=0x52420500 ok=1"):
+        row("R6-boot", "FAIL", "no single completed COUNTS between batch 0 and first RUN_WFE")
+    else:
+        ok, text = reconciled(fields(boot_commands[0]), BOOT_REQUESTS)
         row("R6-boot", "PASS" if ok else "FAIL", f"{text} bound p1_requests>={BOOT_REQUESTS}")
     # R7: Linux's replies with no hold, both peers.
     for peer in ("wfe", "sram"):
@@ -309,18 +321,18 @@ def judge(boot):
         f"plat_scmi_before={published[0]} after={published[1]} "
         f"{'-' if r is None else ' '.join(f'{k}={v}' for k, v in r.items())}")
 
-    # M5-stuck: proc0 sets the relay's force for 5 ms without end, as a force whose clear does
-    # not take: proc1's server quarantines itself (16 entries in a row without a request) and
-    # publishes it, while proc0's relay relays on. proc1's thread is stopped by then, so its
-    # counters are not copied; the published state and linux-status show the quarantine.
+    # M5-stuck observes quarantine under a repeated force. proc1's thread is stopped;
+    # UART and linux-status read the published state, while the relay remains Relaying.
     stuck = lines(uart, "RLY_COUNTS after=stuck ")
     status = boot / "status-stuck.txt"
     linux = status.exists() and "scmi=Quarantined" in status.read_text(errors="replace")
     ok = (len(stuck) == 1 and stuck[0].get("plat_scmi", "").startswith("Quarantined")
           and stuck[0].get("relay_state") == "Relaying" and linux)
+    sample = one(uart, "RLY_STUCK ") or {}
     row("M5-stuck", "PASS" if ok else "FAIL",
         f"count_lines={len(stuck)} plat_scmi={stuck[0].get('plat_scmi') if stuck else '-'} "
-        f"relay_state={stuck[0].get('relay_state') if stuck else '-'} linux_quarantined={int(linux)}")
+        f"relay_state={stuck[0].get('relay_state') if stuck else '-'} linux_quarantined={int(linux)} "
+        f"entries_delta={sample.get('entries_delta', '-')} irq1_enabled={sample.get('irq1_enabled', '-')}")
 
     failed = [n for n, v in rows if v == "FAIL"]
     unproven = [n for n, v in rows if v == "UNPROVEN"]
