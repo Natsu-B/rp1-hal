@@ -62,26 +62,32 @@ impl<const CORE: u8> SysTick<CORE> {
     /// Start a full `period` of clk_sys before the first new interrupt. A restart discards
     /// any pending SysTick exception from the old period. On error SysTick is left as it was.
     pub fn start(&mut self, clocks: &Clocks, period: MicrosDurationU32) -> Result<(), Error> {
-        let reload = reload(clocks.sys().raw(), period)?;
-        rp1_rt::interrupt::__primask_free(|| {
-            crate::write(CSR, 0);
-            crate::write_relaxed(ICSR, PENDSTCLR);
-            crate::write_relaxed(RVR, reload);
-            // Any write clears the counter and COUNTFLAG, so the first period is a whole one.
-            crate::write_relaxed(CVR, 0);
-            crate::write(CSR, CSR_RUN);
-            #[cfg(all(target_arch = "arm", target_os = "none"))]
-            unsafe {
-                core::arch::asm!("isb sy", options(nostack, preserves_flags));
-            }
-        });
-        Ok(())
+        start_at(clocks.sys().raw(), period)
     }
 
     /// Stop the counter and its exception. An exception already pending still runs once.
     pub fn stop(&mut self) {
         crate::write(CSR, 0);
     }
+}
+
+/// [`SysTick::start`] on the calling core, with clk_sys at `sys_hz`.
+#[inline(always)]
+pub(crate) fn start_at(sys_hz: u32, period: MicrosDurationU32) -> Result<(), Error> {
+    let reload = reload(sys_hz, period)?;
+    rp1_rt::interrupt::__primask_free(|| {
+        crate::write(CSR, 0);
+        crate::write_relaxed(ICSR, PENDSTCLR);
+        crate::write_relaxed(RVR, reload);
+        // Any write clears the counter and COUNTFLAG, so the first period is a whole one.
+        crate::write_relaxed(CVR, 0);
+        crate::write(CSR, CSR_RUN);
+        #[cfg(all(target_arch = "arm", target_os = "none"))]
+        unsafe {
+            core::arch::asm!("isb sy", options(nostack, preserves_flags));
+        }
+    });
+    Ok(())
 }
 
 /// RELOAD for `period` at `sys_hz`: whole cycles only, so the period is exact.

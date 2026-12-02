@@ -1,0 +1,11 @@
+error[E0616]: field `outputs` of struct `Safe` is private
+ --> tests/ui_safety/safe_does_not_lend_outputs.rs:5:15
+  |
+5 |     &mut safe.outputs
+  |               ^^^^^^^ private field
+
+error[E0599]: no method named `into_inner` found for struct `Safe<T>` in the current scope
+ --> tests/ui_safety/safe_does_not_lend_outputs.rs:9:10
+  |
+9 |     safe.into_inner()
+  |          ^^^^^^^^^^ method not found in `Safe<rp1_hal::gpio::Pin<7, rp1_hal::gpio::Output>>`

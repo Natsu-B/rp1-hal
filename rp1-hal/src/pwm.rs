@@ -509,6 +509,20 @@ impl<const N: u8, const C: u8, const P: u8, State, I> Output<N, C, P, State, I> 
         }
     }
 }
+/// A running output on the host, for the safety outputs' tests.
+#[cfg(all(test, feature = "safety"))]
+impl<const N: u8, const C: u8, const P: u8> Output<N, C, P, Running> {
+    pub(crate) fn running_for_test(ticks: u32) -> Self {
+        Output {
+            channel: Channel {
+                actual: Actual { ticks },
+                _state: core::marker::PhantomData,
+                _core: core::marker::PhantomData,
+            },
+            pin: unsafe { Pin::<P>::new() }.assume(),
+        }
+    }
+}
 impl<const N: u8, const C: u8, const P: u8, State, I> core::ops::Deref
     for Output<N, C, P, State, I>
 {
