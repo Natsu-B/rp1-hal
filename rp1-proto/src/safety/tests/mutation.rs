@@ -21,8 +21,10 @@ pub(crate) enum Mutation {
     FormulaNoStoreGap,
     /// A5: the feed margin leaves out the tick delay M.
     FormulaNoDelay,
-    /// A5: the feed margin lets the tick be 5/8 S late or more.
+    /// A5: the feed margin does not bound the number of stores between reads.
     FormulaNoWrapBound,
+    /// A5: the wrap bound uses fractional S/8, but the stores use floor(S/8).
+    FormulaFractionalGap,
     /// A7: a cancel (feed 0) counts as a feed.
     CancelFeeds,
     /// A8: the successor neither cancels nor waits for a newer offer.

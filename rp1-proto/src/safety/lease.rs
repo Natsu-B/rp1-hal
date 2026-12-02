@@ -148,33 +148,39 @@ impl Timing {
     /// One offer per second at most: 2^28 offers last 8.5 years.
     pub const OFFER_GAP: u64 = 1_000_000;
 
-    /// `S/8`: Linux does not store a feed this soon after its last store.
+    /// `g = floor(S/8)`: Linux does not store a feed this soon after its last store.
     pub const fn feed_store_gap(&self) -> u64 {
         self.period / 8
     }
-    /// Whether feeding at most `feed` apart never lets the lease expire while every tick enters
-    /// at most `delay` late: `feed + S/8 ≤ L − S − delay`, and `8 × delay < 5 × S`. `feed` is
-    /// the longest interval between feed stores as they are issued, preemption of the calling
-    /// thread included. This function is the rule; the build check that will use it is not
-    /// written yet.
+    /// Whether `g > 0`, `feed + g + S + delay <= L` and `S + delay < 13g`.
     ///
-    /// The watcher saw a feed at τ1. The next store is at most `feed + S/8` later (a call that
-    /// comes too soon does not store), the next tick sees it at most `S + delay` after that, and
-    /// the deadline is checked before the feed.
+    /// `feed` includes preemption of the feeding thread. `S + delay` bounds the gap
+    /// between successive `LEASE` reads, including the delay from tick entry to the read
+    /// and clock error. Express both bounds in consistent clock units.
     ///
-    /// A tick 5/8 S late or more lets the feed cycle wrap between two loads of `LEASE`: 15
-    /// stores whose calls read the clock S/8 apart fit in S + delay, because a store may wait
-    /// inside its call until the next call starts. The 15th repeats the value the watcher saw,
-    /// the feed looks absent, and the lease trips early.
+    /// After a feed is seen, a call that came too soon may add up to `g` before the next
+    /// store, then the next sample may take up to `S + delay`. The deadline is checked
+    /// before the feed.
+    ///
+    /// A store may be delayed inside its call until the next call starts. Thus 15 stores
+    /// may fit into 13 gaps. The 15th repeats the value sampled at the previous read.
     pub fn feed_fits(&self, feed: u64, delay: u64) -> bool {
-        let gap = if mutant!(FormulaNoStoreGap) {
-            0
+        let (period, delay, gap) = (
+            u128::from(self.period),
+            u128::from(delay),
+            u128::from(self.feed_store_gap()),
+        );
+        let wraps = if mutant!(FormulaFractionalGap) {
+            8 * delay >= 5 * period
         } else {
-            self.feed_store_gap()
+            period + delay >= 13 * gap
         };
-        let wraps = 8 * delay >= 5 * self.period && !mutant!(FormulaNoWrapBound);
-        let delay = if mutant!(FormulaNoDelay) { 0 } else { delay };
-        !wraps && feed + gap + self.period + delay <= self.lease
+        let wraps = wraps && !mutant!(FormulaNoWrapBound);
+        let margin_gap = if mutant!(FormulaNoStoreGap) { 0 } else { gap };
+        let margin_delay = if mutant!(FormulaNoDelay) { 0 } else { delay };
+        gap != 0
+            && !wraps
+            && u128::from(feed) + margin_gap + period + margin_delay <= u128::from(self.lease)
     }
 }
 

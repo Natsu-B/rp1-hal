@@ -1626,13 +1626,10 @@ fn a9_a_reader_takes_only_one_trip_record() {
     passes("trips", Config::TRIPS);
 }
 
-/// A5/A6 on a grid of S/16 (S = 16 units, S/8 = 2): only P, which never dies and calls at
-/// most `feed` apart (a call takes no time, so this is also the distance of its stores); no
-/// trip, the conditions hold, the owner prepares at once, and a tick enters 0, M − 1 or M late:
-/// the worst case takes the feed in a tick M − 1 late, misses the next store in one 0 late and
-/// finds the deadline passed in one M late. A4 and A7 are checked too.
-fn margin(lease: u64, delay: u64, feed: u64) -> Config {
-    let period = 16;
+/// A5/A6 with unit time steps: only P, which never dies and calls at most `feed` apart.
+/// Conditions hold, the owner prepares at once, and ticks enter 0, M − 1 or M late.
+/// A4 and A7 are checked too.
+fn margin(period: u64, lease: u64, delay: u64, feed: u64) -> Config {
     Config {
         timing: Timing {
             period,
@@ -1653,7 +1650,7 @@ fn margin(lease: u64, delay: u64, feed: u64) -> Config {
 }
 /// The longest feed interval the formula allows at (L, M).
 fn margin_feed(lease: u64, delay: u64) -> u64 {
-    let timing = margin(lease, delay, 1).timing;
+    let timing = margin(16, lease, delay, 1).timing;
     (0..lease)
         .take_while(|&f| timing.feed_fits(f, delay))
         .last()
@@ -1680,14 +1677,14 @@ fn a5_the_feed_margin_never_trips_the_lease() {
         assert_eq!(feed + 2, lease - 16 - delay);
         passes(
             &format!("A5 L={lease} M={delay} F={feed}"),
-            margin(lease, delay, feed),
+            margin(16, lease, delay, feed),
         );
     }
 }
 #[test]
 fn a6_s_8_beyond_the_margin_trips_the_lease_where_the_grid_allows() {
     for (lease, delay, feed) in lattice() {
-        let outcome = check(margin(lease, delay, feed + 2), None);
+        let outcome = check(margin(16, lease, delay, feed + 2), None);
         std::println!(
             "A6 L={lease} M={delay} F={}: {}",
             feed + 2,
@@ -1717,7 +1714,7 @@ fn a6_the_margin_is_exact_to_the_grid() {
     for (lease, delay, feed) in lattice() {
         passes(
             &format!("A6 L={lease} M={delay} F={}", feed + 1),
-            margin(lease, delay, feed + 1),
+            margin(16, lease, delay, feed + 1),
         );
     }
 }
@@ -1725,7 +1722,7 @@ fn a6_the_margin_is_exact_to_the_grid() {
 fn stalls(delay: u64) -> Config {
     Config {
         stalls: true,
-        ..margin(64, delay, 8)
+        ..margin(16, 64, delay, 8)
     }
 }
 /// The model finds a lease that expires (row A5).
@@ -1737,6 +1734,31 @@ fn expires(name: &str, config: Config) {
         "{name}: {}",
         outcome.describe()
     );
+}
+
+#[test]
+fn a5_rejects_a_feed_cycle_at_the_integer_store_gap() {
+    let config = margin(15, 60, 0, 1);
+    expires("A5 S=15 L=60 M=0 F=1", config);
+    assert!(!config.timing.feed_fits(1, 0));
+    mutation::with(Some(Mutation::FormulaFractionalGap), || {
+        assert!(config.timing.feed_fits(1, 0));
+    });
+
+    let fits = margin(23, 92, 2, 2);
+    assert!(fits.timing.feed_fits(2, 2));
+    assert!(!fits.timing.feed_fits(2, 3));
+    passes("A5 S=23 L=92 M=2 F=2", fits);
+}
+
+#[test]
+fn feed_rule_handles_zero_gap_and_large_intervals() {
+    assert!(!margin(7, 28, 0, 1).timing.feed_fits(1, 0));
+    let timing = margin(16, u64::MAX, 0, 1).timing;
+    assert!(!timing.feed_fits(u64::MAX, 0));
+    assert!(!timing.feed_fits(1, u64::MAX));
+    let timing = margin(u64::MAX / 4, u64::MAX, 0, 1).timing;
+    assert!(timing.feed_fits(1, u64::MAX / 8));
 }
 
 /// A7 where the feed cycle wraps (the tick 5/8 S late or more): the lease expires early,
@@ -1757,18 +1779,18 @@ fn a7_a_wrapped_feed_cycle_only_trips_early() {
 /// With calls that take no time the threshold would be 3/4 S. `feed_fits` refuses M ≥ 5/8 S.
 #[test]
 fn a5_needs_the_tick_less_than_five_eighths_of_s_late() {
-    let timing = margin(64, 9, 8).timing;
+    let timing = margin(16, 64, 9, 8).timing;
     assert!(timing.feed_fits(8, 9) && !timing.feed_fits(8, 10));
     passes("A5 stalls L=64 M=9 F=8", stalls(9));
     expires("A5 stalls L=64 M=10 F=8", stalls(10));
     expires("A5 stalls L=64 M=16 F=8", stalls(16));
-    passes("A5 L=64 M=11 F=8", margin(64, 11, 8));
-    expires("A5 L=64 M=12 F=8", margin(64, 12, 8));
+    passes("A5 L=64 M=11 F=8", margin(16, 64, 11, 8));
+    expires("A5 L=64 M=12 F=8", margin(16, 64, 12, 8));
 }
 #[test]
 fn a5_needs_the_wrap_bound() {
     mutation::with(Some(Mutation::FormulaNoWrapBound), || {
-        assert!(margin(64, 10, 8).timing.feed_fits(8, 10));
+        assert!(margin(16, 64, 10, 8).timing.feed_fits(8, 10));
         expires("FormulaNoWrapBound stalls L=64 M=10 F=8", stalls(10));
     });
 }
@@ -1777,7 +1799,7 @@ fn formula_caught(mutation: Mutation) {
         lattice().into_iter().any(|(lease, delay, feed)| {
             let outcome = explore(
                 &LeaseModel {
-                    config: margin(lease, delay, feed),
+                    config: margin(16, lease, delay, feed),
                 },
                 &Limits::DESIGN,
             );
