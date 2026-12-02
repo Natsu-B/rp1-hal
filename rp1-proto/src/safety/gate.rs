@@ -13,8 +13,12 @@
 //!   moves again.
 //!
 //! Every shared access goes through [`Io`] (one access per call), registers included, so that the
-//! host model in `safety::tests` runs this code against store buffers and two cores. Nothing
-//! places these words or wires this code into the HAL yet.
+//! host model in `safety::tests` runs this code against store buffers and two cores. rp1-hal's
+//! `safety` module runs the same functions on RP1 (its `Io` is the hardware).
+//!
+//! The functions that the monitor, the backstop and a core's end run are `#[inline(always)]`:
+//! rp1-hal's handlers are resident (design §3.9 C-1), and resident code calls nothing outside
+//! the resident part, so this code becomes part of them.
 use crate::safety::lease::{self, Timing, Watch, Watcher};
 use crate::status::CoreState;
 
@@ -131,27 +135,33 @@ pub struct Pins<'a> {
 }
 
 /// FORCE: every pin to its safe words, EN first, whole-word stores, then EN's CTRL read back.
+#[inline(always)]
 pub fn force(io: &mut impl Io, pins: &Pins) {
-    let mut put = |pin: SafePin| {
-        if mutant!(ForceAlias) {
-            // The SET alias only adds bits: a CTRL with OUTOVER = 1 becomes 3, high.
-            io.write_reg(pin.ctrl() + SET_ALIAS, pin.safe_ctrl());
-        } else {
-            io.write_reg(pin.ctrl(), pin.safe_ctrl());
-        }
-        io.write_reg(pin.pad_addr(), pin.safe_pad());
-    };
     if !mutant!(ForceEnableLast) {
-        put(pins.enable);
+        force_pin(io, pins.enable);
     }
-    pins.outputs.iter().for_each(|&pin| put(pin));
+    for &pin in pins.outputs {
+        force_pin(io, pin);
+    }
     if mutant!(ForceEnableLast) {
-        put(pins.enable);
+        force_pin(io, pins.enable);
     }
     io.read_reg(pins.enable.ctrl());
 }
 
+#[inline(always)]
+fn force_pin(io: &mut impl Io, pin: SafePin) {
+    if mutant!(ForceAlias) {
+        // The SET alias only adds bits: a CTRL with OUTOVER = 1 becomes 3, high.
+        io.write_reg(pin.ctrl() + SET_ALIAS, pin.safe_ctrl());
+    } else {
+        io.write_reg(pin.ctrl(), pin.safe_ctrl());
+    }
+    io.write_reg(pin.pad_addr(), pin.safe_pad());
+}
+
 /// A trip report of core `me` (t1–t4): the latch first, then the outputs.
+#[inline(always)]
 pub fn report_trip(io: &mut impl Io, pins: &Pins, me: usize) {
     // t1: the thread and the core's interrupts both report; neither may split the other's +1.
     let was = io.mask();
@@ -170,30 +180,41 @@ pub fn report_trip(io: &mut impl Io, pins: &Pins, me: usize) {
 /// The state lands before the FORCE, like a trip report's latch: a release whose RUN words
 /// overwrite this FORCE finds the state at m4. With the FORCE first, such a release could end
 /// Armed with EN on until the watcher's next tick.
+#[inline(always)]
 pub fn fault(io: &mut impl Io, pins: &Pins, me: usize) {
+    end(io, pins, me, CoreState::Fault);
+}
+
+/// [`fault`] for any terminal `state` (stop, panic, fault): every end of a core forces the
+/// outputs the same way. The core's details are written before this.
+#[inline(always)]
+pub fn end(io: &mut impl Io, pins: &Pins, me: usize, state: CoreState) {
     io.mask();
     if mutant!(FaultForceFirst) || mutant!(FaultForceAround) {
         force(io, pins);
     }
     if !mutant!(FaultForceFirst) {
-        io.store(Word::State(me), CoreState::Fault.word());
+        io.store(Word::State(me), state.word());
         io.dsb();
         force(io, pins);
     } else {
-        io.store(Word::State(me), CoreState::Fault.word());
+        io.store(Word::State(me), state.word());
         io.dsb();
     }
 }
 
+#[inline(always)]
 fn latches(io: &mut impl Io) -> [u32; 2] {
     [io.load(Word::Latch(0)), io.load(Word::Latch(1))]
 }
+#[inline(always)]
 fn running(io: &mut impl Io) -> bool {
     let states = [io.load(Word::State(0)), io.load(Word::State(1))];
     states == [CoreState::Running.word(); 2]
 }
 
 /// The watcher's FORCE: `PERMIT = 0` first, so the owner stops driving, then the outputs.
+#[inline(always)]
 pub fn monitor_force(io: &mut impl Io, pins: &Pins) {
     io.store(Word::Permit, 0);
     if !mutant!(TripWithoutForce) {
@@ -204,6 +225,7 @@ pub fn monitor_force(io: &mut impl Io, pins: &Pins) {
 /// The release of `arm` (m2–m5), once the watcher saw `PREPARED == arm`, the latches equal to
 /// `acked`, both cores running and the health input (m1). False if a trip report or a core's end
 /// came in between: the outputs are forced again.
+#[inline(always)]
 pub fn release(io: &mut impl Io, pins: &Pins, arm: u32, acked: [u32; 2]) -> bool {
     if mutant!(PermitBeforeRelease) {
         io.store(Word::Permit, arm);
@@ -248,37 +270,48 @@ struct Watching<'a, 'p, X> {
     pins: &'a Pins<'p>,
 }
 impl<X: MonitorIo> Watch for Watching<'_, '_, X> {
+    #[inline(always)]
     fn lease(&mut self) -> u32 {
         self.io.lease()
     }
+    #[inline(always)]
     fn local_arm(&mut self) -> u32 {
         self.io.load(Word::LocalArm)
     }
+    #[inline(always)]
     fn latch(&mut self, core: usize) -> u32 {
         self.io.load(Word::Latch(core))
     }
+    #[inline(always)]
     fn conditions(&mut self) -> bool {
         let running = running(self.io);
         self.io.healthy() && running
     }
+    #[inline(always)]
     fn prepared(&mut self) -> u32 {
         self.io.load(Word::Prepared)
     }
+    #[inline(always)]
     fn set_acked(&mut self, core: usize, count: u32) {
         self.io.store(Word::Acked(core), count);
     }
+    #[inline(always)]
     fn set_prep(&mut self, arm: u32) {
         self.io.store(Word::Prep, arm);
     }
+    #[inline(always)]
     fn publish(&mut self, word: lease::Word, value: u32) {
         self.io.publish(word, value);
     }
+    #[inline(always)]
     fn barrier(&mut self) {
         self.io.dsb();
     }
+    #[inline(always)]
     fn force(&mut self) {
         monitor_force(self.io, self.pins);
     }
+    #[inline(always)]
     fn release(&mut self, arm: u32, acked: [u32; 2]) -> bool {
         release(self.io, self.pins, arm, acked)
     }
@@ -286,6 +319,7 @@ impl<X: MonitorIo> Watch for Watching<'_, '_, X> {
 
 /// One tick of the watcher (its periodic interrupt): `MON_BEAT += 1`, then [`Watcher::tick`] with
 /// the gate's FORCE and release.
+#[inline(always)]
 pub fn monitor_tick(
     watcher: &mut Watcher,
     timing: &Timing,
@@ -424,6 +458,7 @@ impl Backstop {
     /// tick: a release may have overwritten the report's FORCE, and the watcher may have
     /// stopped before m4. When the watcher stops beating, one report per stop makes it fall to
     /// Blocked when it comes back, wherever it stopped.
+    #[inline(always)]
     pub fn tick<X: Io>(&mut self, x: &mut X, pins: &Pins, stall: u64, now: u64) {
         let beat = x.load(Word::MonBeat);
         if beat != self.beat {

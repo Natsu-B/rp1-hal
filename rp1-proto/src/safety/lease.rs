@@ -6,7 +6,8 @@
 //! others are the watcher's. Nothing places or wires these words yet; the host model in
 //! `safety::tests` checks the rules of this file.
 //!
-//! [`Watcher::tick`] runs once per period S on RP1. [`Lease`] is the Linux side, in steps that
+//! [`Watcher::tick`] runs once per period S on RP1, inlined (`#[inline(always)]`, with its helpers)
+//! into rp1-hal's resident monitor handler. [`Lease`] is the Linux side, in steps that
 //! each do a few word accesses and never wait; [`Lease::arm`] is the blocking form.
 use core::task::Poll;
 
@@ -254,6 +255,7 @@ impl Watcher {
     }
 
     /// One period. `now` is the watcher's clock at the entry of the tick.
+    #[inline(always)]
     pub fn tick(&mut self, timing: &Timing, io: &mut impl Watch, now: u64) {
         if self.state != State::Armed {
             io.force();
@@ -359,6 +361,7 @@ impl Watcher {
 
     /// The deadline, then the feed. A feed that arrives after the tick that saw the deadline
     /// pass is never taken.
+    #[inline(always)]
     fn check_lease(
         &mut self,
         timing: &Timing,
@@ -378,6 +381,7 @@ impl Watcher {
         Ok(())
     }
     /// The feed, if there is a lease.
+    #[inline(always)]
     fn leased_feed(
         &mut self,
         timing: &Timing,
@@ -389,12 +393,14 @@ impl Watcher {
         }
         self.take_feed(io, now)
     }
+    #[inline(always)]
     fn check_deadline(&self, timing: &Timing, now: u64) -> Result<(), Reason> {
         if timing.lease != 0 && now.wrapping_sub(self.last_feed) > timing.lease {
             return Err(Reason::Expired);
         }
         Ok(())
     }
+    #[inline(always)]
     fn take_feed(&mut self, io: &mut impl Watch, now: u64) -> Result<(), Reason> {
         let word = io.lease();
         let lease = LeaseWord::from_word(word);
@@ -408,6 +414,7 @@ impl Watcher {
         Ok(())
     }
 
+    #[inline(always)]
     fn offer(&mut self, io: &mut impl Watch, latches: [u32; 2], now: u64) {
         if self.arm >= ARM_MAX {
             return self.publish_state(io, State::Exhausted);
@@ -423,6 +430,7 @@ impl Watcher {
 
     /// Leave the arm for [`State::Blocked`] and record why. `TRIP_ARM` goes first and
     /// `SAFE_STATE` last, so that [`read_trip`] never takes a mix of two records.
+    #[inline(always)]
     fn block(&mut self, io: &mut impl Watch, reason: Reason, now: u64) {
         // The owner prepares while `PREP` names the arm; leaving it, the arm is withdrawn.
         if matches!(self.state, State::Preparing | State::Armed) {
@@ -443,6 +451,7 @@ impl Watcher {
         }
         self.publish_state(io, State::Blocked);
     }
+    #[inline(always)]
     fn publish_state(&mut self, io: &mut impl Watch, state: State) {
         self.state = state;
         io.publish(Word::SafeState, self.state().word());
