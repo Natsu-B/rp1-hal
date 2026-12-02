@@ -189,6 +189,8 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             require(n("paired") == (number if row["kind"] == "pair" else 0), row)
             ack = row["kind"] not in ("sram", "fault", "fault-reuse")
             require(0 <= n("ack") <= (total if ack else 0), row)
+            if row["kind"] in ("tx", "rx"):
+                require(n("ack") == number, row)
             require(0 < n("max") <= LIMIT, row)
             require(((n("hi") - n("lo")) & MASK) + 1 <= LIMIT, row)
             require(((n("isr") - n("lo")) & MASK) + 1 == n("max"), row)

@@ -162,6 +162,10 @@ pub(super) fn deliveries(n: u8) -> u32 {
     NOTICES[n].load(Ordering::Acquire) + ACKS[n].load(Ordering::Acquire)
 }
 
+pub(super) fn acks(n: u8) -> u32 {
+    ACKS[usize::from(n)].load(Ordering::Acquire)
+}
+
 pub(super) fn wakes(n: u8) -> u32 {
     WAKES[n as usize].load(Ordering::Acquire)
 }
