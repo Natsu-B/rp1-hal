@@ -325,6 +325,21 @@ fn status_n_zero_never_trips() {
     assert_eq!(sim.until_low(100), Some(sim.edges[0].0 + 3 * 6 + 2));
 }
 
+#[test]
+fn restoring_status_n_with_empty_fifo_takes_five_to_nine_cycles() {
+    let mut steady = armed(1317, 0, 19);
+    for (pc, cycles) in [(5, 5), (6, 9), (9, 8), (10, 7), (11, 6)] {
+        assert_eq!(steady.pc, pc);
+        assert!(steady.pin && steady.fifo.is_empty());
+        let mut restored = steady.clone();
+        let start = restored.cycle;
+        restored.n = 1;
+        assert_eq!(restored.until_low(12), Some(start + cycles));
+        steady.step();
+    }
+    assert_eq!(steady.pc, 5);
+}
+
 /// Pushes while latched stay in the FIFO: the SM never passes `irq wait` without the clear.
 #[test]
 fn a_stale_token_never_rearms() {
