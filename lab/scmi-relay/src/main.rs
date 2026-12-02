@@ -12,6 +12,7 @@
 #![no_main]
 
 mod cycles;
+mod irq57_window;
 mod stats;
 
 #[path = "../../status-nonce.rs"]
@@ -35,6 +36,8 @@ const HOLD: u32 = 0x5242_0300;
 const HALT1: u32 = 0x5242_0400;
 const COUNTS: u32 = 0x5242_0500;
 const STUCK: u32 = 0x5242_0600;
+const ARM_IRQ57_WINDOW: u32 = 0x5242_0700;
+const REPORT_IRQ57_WINDOW: u32 = 0x5242_0800;
 const KIND: u32 = 0xffff_ff00;
 const ARGUMENT: u32 = 0xff;
 
@@ -102,11 +105,13 @@ extern "C" fn relay() {
     let shmem = |index: usize| unsafe { ((SHMEM + 4 * index) as *const u32).read_volatile() };
     // A request is waiting: the mailbox bit set and the channel not FREE.
     let busy = unsafe { PROC_EVENTS.read_volatile() } & 1 != 0 && shmem(1) & 1 == 0;
+    irq57_window::enter(busy);
     let at = now_us();
     let enter = cycles::cycle();
     unsafe { __rp1_scmi_relay() };
     let exit = cycles::cycle();
     STATS[0].record(busy, at, exit.wrapping_sub(enter) & cycles::MASK);
+    irq57_window::after_relay(busy);
 }
 
 /// proc1's IO_BANK1 line: the server, bracketed.
@@ -344,6 +349,14 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
             }
             COUNTS => {
                 counts(&sys, &mut sequence, Mark::Command);
+                true
+            }
+            ARM_IRQ57_WINDOW => {
+                irq57_window::arm();
+                true
+            }
+            REPORT_IRQ57_WINDOW => {
+                irq57_window::report();
                 true
             }
             STUCK => {

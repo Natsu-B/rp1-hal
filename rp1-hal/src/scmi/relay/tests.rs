@@ -6,7 +6,7 @@
 //!
 //! Delivery of proc0's IRQ57: `Level` re-pends while the mailbox bit is set; `Edge` pends when
 //! Linux sets the bit, also while IRQ57 is active (an NVIC latches a rising edge in that state);
-//! `Pulse` pends only when Linux sets the bit while IRQ57 is not active, an input that drops an
+//! `DropBeforeNvicWhileActive` models a hypothetical input path that drops an
 //! assertion during the handler. Which of them RP1's IRQ57 is, is not documented (HYP). The last
 //! choice point of a relay entry is its exception return, after its last access. proc1's line
 //! is a level: the force (design §3.2).
@@ -31,7 +31,7 @@ const BASE_VERSION: u32 = (BASE_PROTOCOL as u32) << 10;
 enum Delivery {
     Level,
     Edge,
-    Pulse,
+    DropBeforeNvicWhileActive,
 }
 
 /// Linux's view: one request in flight at a time, the next only after FREE.
@@ -185,7 +185,9 @@ impl Rig {
             .insert(SHMEM + 4 * PAYLOAD, 0xdead_0000 | k as u32);
         let was = self.events;
         self.events = true;
-        if self.get(GATE) & 1 != 0 && !was && (self.delivery != Delivery::Pulse || !self.p0.active)
+        if self.get(GATE) & 1 != 0
+            && !was
+            && (self.delivery != Delivery::DropBeforeNvicWhileActive || !self.p0.active)
         {
             self.p0.pending = true;
         }
@@ -477,7 +479,7 @@ fn a_ring_at_the_relays_return_is_lost_only_if_the_input_drops_it() {
     let mut lost = 0;
     explore(
         usize::MAX,
-        |chooser| Rig::new(Delivery::Pulse, 2, chooser),
+        |chooser| Rig::new(Delivery::DropBeforeNvicWhileActive, 2, chooser),
         |rig| {
             if rig.linux.sent == 2 && rig.linux.answers == [1, 0] {
                 assert!(rig.events && !rig.p0.pending && !rig.p0.active);
@@ -559,7 +561,7 @@ fn a_quarantine_merged_with_a_request_is_still_published() {
 /// are answered once it is released (design §6.1, the basis of row F2).
 #[test]
 fn a_held_server_answers_after_the_release() {
-    let mut rig = Rig::new(Delivery::Pulse, 2, Chooser::default());
+    let mut rig = Rig::new(Delivery::DropBeforeNvicWhileActive, 2, Chooser::default());
     rig.p1.enabled = false;
     rig.run();
     assert_eq!(rig.linux.sent, 1);
@@ -582,7 +584,7 @@ fn one_writer_per_status_word() {
     explore(
         3,
         |chooser| {
-            let mut rig = Rig::new(Delivery::Pulse, 2, chooser);
+            let mut rig = Rig::new(Delivery::DropBeforeNvicWhileActive, 2, chooser);
             rig.spurious = 16;
             rig
         },
