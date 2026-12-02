@@ -142,7 +142,11 @@ def verify(out):
     return bool(failures)
 
 
-def main():
+def parse(argv=None):
+    """The arguments in any order: the runner writes options before and after OUT
+    (`replies --chunks 1 OUT`, `window OUT --seconds 4`). With an optional positional before a
+    required one, argparse's default parser stops at the first option and refuses OUT after it,
+    so the positionals are collected across the options."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("mode", nargs="?", choices=("replies", "window"))
     parser.add_argument("out", type=Path)
@@ -151,7 +155,14 @@ def main():
     parser.add_argument("--held-us", type=int, default=10_000,
                         help="window: count successful transfers at least this long")
     parser.add_argument("--verify", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args(argv)
+    if args.verify == (args.mode is not None):
+        parser.error("give either replies or window, or --verify")
+    return args
+
+
+def main():
+    args = parse()
     if args.verify:
         return verify(args.out)
     if args.mode == "replies":

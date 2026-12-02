@@ -8,7 +8,7 @@ import json
 import re
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 LAB = Path(__file__).parent / "scmi-relay"
@@ -350,6 +350,20 @@ class Verify(unittest.TestCase):
 
 
 class Trace(unittest.TestCase):
+    def test_every_command_line_of_the_runner_parses(self):
+        # The forms hw-r2b's run.sh writes; `replies --chunks 1 OUT` failed on hardware (F1).
+        for argv, mode, chunks in (
+            (["replies", "/g/f1"], "replies", 10),
+            (["replies", "--chunks", "1", "/g/f1"], "replies", 1),
+            (["window", "/g/f2", "--seconds", "4", "--held-us", "10000"], "window", 10),
+            (["--verify", "/h/f1"], None, 10),
+        ):
+            args = trace.parse(argv)
+            self.assertEqual((args.mode, args.out, args.chunks), (mode, Path(argv[-1] if mode != "window" else "/g/f2"), chunks))
+        for argv in (["/g/f1"], ["replies", "--verify", "/g/f1"], ["replies", "/a", "/b"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                trace.parse(argv)
+
     def test_lost_events_and_unended_transfers_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "t"
