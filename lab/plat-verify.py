@@ -12,7 +12,7 @@ on each line). It prints one line per row, each PASS, FAIL or INCOMPLETE:
   `stack_static=PASS` and exit status 0 (S_plat within proc0's platform stack margin).
 - `stack_watermark_free`: the smallest untouched stack space the firmware reported after its
   load, observed, not a bound. proc0: `IRQ_STACK p0_free= p0_size=`; proc1: `p1_free=`,
-  `stack_free=`, `RINGDMA_STACK free_bytes=`. PASS if every value is at least 512 B. Without a
+  `stack_free=`. PASS if every value is at least 512 B. Without a
   proc0 value with its size the row is INCOMPLETE (the row is about proc0's headroom with the
   platform handlers on top). A `p0_size=`/`p1_size=` that differs from the ELF's
   `stack0`/`stack1` is FAIL `reason=other-image` (the capture is of another build).
@@ -41,7 +41,6 @@ WATERMARKS = [
     (re.compile(r"\bIRQ_STACK\b"), 0, re.compile(r"\bp0_free=(\d+)")),
     (re.compile(r"\bIRQ_STACK\b"), 1, re.compile(r"\bp1_free=(\d+)")),
     (re.compile(r"\bstack_free="), 1, re.compile(r"\bstack_free=(\d+)")),
-    (re.compile(r"\bRINGDMA_STACK\b"), 1, re.compile(r"\bfree_bytes=(\d+)")),
 ]
 # The stack size a watermark line was measured against, per core.
 SIZES = [re.compile(r"\bIRQ_STACK\b.*\bp0_size=(\d+)"), re.compile(r"\bIRQ_STACK\b.*\bp1_size=(\d+)")]

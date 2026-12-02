@@ -22,9 +22,6 @@ cargo rp1 build -p shm-firmware --target thumbv7m-none-eabi --release \
 cargo build -p shm-linux --target aarch64-unknown-linux-musl --release --features sram-profile
 ```
 
-Both DMA features below (`dma`, `ring-dma`) enable rp1-link's feature `unstable-ring-dma`
-(`SlotCopy`, `rp1_link::ring_dma::RingDma`; docs/dma.md).
-
 The `dma` feature (not default) adds the DMA proof (`src/dma_proof.rs`, proc1 declares
 `dma = {}` in every profile, so Linux's `rp1_dma` is always disabled in the lab): at boot an
 SRAM->SRAM check (`DMA_SRAM ... rc=0x0 bad_bytes=0`, `DMA_SRAM_RATE`, `DMA_SRAM_PASS` on
@@ -42,31 +39,7 @@ cargo rp1 build -p shm-firmware --target thumbv7m-none-eabi --release \
 With it, I2C/ADC/SPI requests are refused (`0xffffffff`) as for any focused image, so the
 full `check-shm.sh`/verifier does not apply; check SHM, ping, ring-irq and UART1 directly.
 
-The `ring-dma` feature (not default; use `--no-default-features --features ring-dma`) adds
-command 17 (`shm-linux ring-dma [count]`): RP1 -> Linux streams on `events` (16 B), `wide64`
-(64 B), `wide256` (256 B), with channel 1 and the 4 KiB cancellation buffer as stage.
-Modes 0/1/2 are CPU slice/DMA slice/auto; 3/4 are deliberate early-head/bit30-zero ordering
-controls; 5/6/7 are generated DMA/CPU/auto. Generation uses identical message functions;
-Linux verifies every payload word, newest-first and when consumed. The preferred larger
-batches are 128/56/15; former 32/32/8 batches remain selectable. The generated path has no
-batch array; the slice comparison has a separate stack frame (maximum 3840 B), within
-proc1's declared 6 KiB stack (STATIC: build and disassembly). The focused image paints unused
-proc1 stack words at entry and scans after each command 17, outside the measured interval.
-UART0 `RINGDMA_STACK run_id=... free_bytes=...` reports cumulative untouched stack space
-since entry, in bytes (4-byte granularity). Used bytes = 6144 - free_bytes, including the
-unpainted active entry frame; the scan never counts that frame as free.
-Retain these lines for every slice-comparison condition, especially batches 128/56/15, and
-report the minimum free margin per boot. Require nonzero free_bytes before accepting a
-speed comparison. A watermark is diagnostic, not an overflow guard;
-HW (2026-11-11, two candidate cold boots): the minimum free margin was 448 B.
-Changes to stack use require a new measurement.
-
-STATIC: the focused ring image omits generic DDR microbench command 5 and up/down batch
-commands 10–13 to fit the 48 KiB image budget. Omitted commands return an error. Use the
-ordinary image for `shm-linux`'s full suite; ring-irq commands 14/15 remain available,
-but their stream loop runs from shared SRAM here (the ISRAM is needed by command 17).
-Command 18 fetches detailed timing from the last command 17 without changing its response.
-The separate `dma` image's command 16 also emits pre-generated `RINGDMA_RAW` controls
+Command 16 also emits `RINGDMA_RAW` for single-block SRAM-to-DDR controls
 (channel 1, 768/2304/2112/3072/4032/3960/4080 B, aligned and +8 offsets, 1000 copies each,
 width and final data verification), before its existing bulk proof. Each condition poisons
 its destination with the complement of the expected words and drains posted writes before
@@ -101,7 +74,6 @@ STATIC size measurement (reference revision `9a41f28`, rustc 1.99.1, release,
 | spi | 30712 | 18440 | 3152 | 96 |
 | sram-profile | 28432 | 20720 | 3356 | 736 |
 | dma | 39920 | 9232 | 3592 | 96 |
-| ring-dma | 38784 | 10368 | 8028 | 96 |
 
 **STATIC (2026-11-29).** At `2ab2887`, the standalone
 `dma-parity` profile uses 49,056 of 49,152 B of shared SRAM image space,
@@ -454,7 +426,6 @@ STATIC (2026-12-01, release builds, rustc 1.99.1, bytes):
 | pwm-loopback | PASS | 432 | 8 | 24 | 56 | none | 572 |
 | scmi-starvation | PASS | 432 | 8 | 24 | 56 | none | 572 |
 | shm-firmware (default) | PASS | 432 | 24 | 24 | 56 | none | 588 |
-| shm-firmware (`ring-dma`) | PASS | 432 | 24 | 24 | 56 | none | 588 |
 | dma-irq-parity (profile `dma-irq-lab`) | FAIL `sp-above-entry` | - | - | - | - | - | unknown |
 
 dma-irq-parity is built for size: the compiler outlines function epilogues, which the tool does
@@ -488,10 +459,10 @@ python3 lab/plat-verify.py --elf target/thumbv7m-none-eabi/release/irq-proof \
 
 `stack_watermark_free` is the smallest untouched stack space the firmware reported after its
 load, per core: proc0 from `IRQ_STACK p0_free= p0_size=`, proc1 from `p1_free=` and
-`p1 shm cmd= ... stack_free=` (irq-proof) or `RINGDMA_STACK free_bytes=` (ring-dma). It is an
+`p1 shm cmd= ... stack_free=` (irq-proof). It is an
 observation, not a bound or an overflow guard. The row is about proc0's headroom with the
-platform handlers on top, so it needs a proc0 value and its size: proc1 lines alone (ring-dma,
-shm-firmware) are INCOMPLETE. A `p0_size=` or `p1_size=` that differs from the ELF's `stack0`
+platform handlers on top, so it needs a proc0 value and its size. Proc1 lines alone are INCOMPLETE.
+A `p0_size=` or `p1_size=` that differs from the ELF's `stack0`
 or `stack1` is FAIL `reason=other-image`: the capture is of another build. Give the capture of
 one boot only. A row without evidence (no ELF, no capture, no line, the tool did not run) is
 INCOMPLETE, never PASS. Exit status 0 = PASS, 1 = FAIL, 3 = INCOMPLETE. Host tests:
@@ -529,7 +500,6 @@ STATIC (2026-11-26, reference revision `9a41f28`, rustc 1.99.1, release `cargo r
 | pwm-loopback | 18352 | 30800 | 352 | 8022 | 2892 | 5620 | 1592 | 2816 (768) / 2048 | 5296 / 6064 |
 | scmi-starvation | 16400 | 32752 | 608 | 7108 | 2706 | 4668 | 1704 | 2816 (768) / 2048 | 5280 / 6048 |
 | shm-firmware (default) | 38688 | 10464 | 3744 | 13860 | 8942 | 12404 | 3212 | 2816 (768) / 6144 | 5280 / 1952 |
-| shm-firmware (ring-dma) | 38784 | 10368 | 8028 | 16164 | 5454 | 10288 | 2504 | 2816 (768) / 6144 | 5280 / 1952 |
 
 **STATIC · 2026-11-29.** With link-wake PR C rebased onto PIO DMA, the
 `pio-sm-parity` image has 32 B of shared SRAM headroom.
@@ -540,8 +510,7 @@ STATIC (2026-11-26, reference revision `9a41f28`, rustc 1.99.1, release `cargo r
 `link_wake = "legacy"` twice, as committed and with the least edits the v3 link needs, and
 prints image, ISRAM and DSRAM of both with the room left. It edits a clone in `DIR`, never this
 repository. An image that overflows or does not compile keeps that reason in the table. The
-trial images were not run and their edits are not a port: `irq-proof` and the `ring-dma` build
-of `shm-firmware` need one. `another image` rows compare existing builds with other features;
+trial images were only built. `irq-proof` still needs a port. `another image` rows compare existing builds with other features;
 only the `migrated` rows are the cost of the new link. It exits 1 as long as an image cannot be
 measured, so CI runs only its tests, `python3 lab/test_legacy_sizes.py`. These also fail when a
 legacy manifest is added or removed without its row.
@@ -581,95 +550,6 @@ slept (`sleeps > 0`, `woken > 0`), else it is `INCONCLUSIVE` and no `RINGIRQ_PAS
 the 10 ms re-check still delivers the data; `suppressed-irq` (command 15, irq consumer) must
 recover through the re-check (`pulses=0`, `late > 0`, every wait under RECHECK + 40 ms).
 `RINGIRQ_PASS` only if every run passes, else `RINGIRQ_FAIL`. HW (2026-11-05, cold boot x3): docs/design.md §6.2.
-
-`shm-linux ring-dma-order [count]` runs the three production DMA sizes with both
-legacy and enlarged odd-wrap batches, plus the six ordering controls. `count` applies to each production stream; each control is capped at
-32,000 items. `RINGDMA_PASS` also requires early-head violations for every size. The latest
-slot and batch-prefix errors are checked and deduplicated by logical slot index.
-
-## Ring DMA speed measurement
-
-STATIC: `lab/build-ring-dma.sh` stages a boot set containing the focused firmware, loader,
-overlay and a rootfs with the current client, and records `SHA256SUMS`. Set
-`RP1BOOT_ARTIFACT_ROOT`, `RP1_KERNEL` and `RP1_INITRAMFS` (base rootfs). Supply
-`RP1_BOARD_CHECK_DTB` as an offline board DTB including the stepping/UART overlays, or the
-firmware inputs documented by `build-rp1boot.sh`. It only builds local output; deployment
-and hardware control are separate. `CARGO_BUILD_JOBS` defaults to 2. Use the same kernel,
-rootfs, DTB, client and loader for baseline and candidate; only RP1.elf/bundle identifiers
-should change. Build baseline firmware from `368854d`, not from the historical guard image.
-
-HW plan (not executed here): fix clk_sys=200 MHz, clk_dma=100 MHz, channel 1, Linux mappings
-and consumer. Record exact artifact hashes, toolchain and clocks. Use two cold boots for
-each firmware. Every throughput condition warms 100,000 messages, then measures
-1,000,000 messages five times. Compare per-boot median and range of Linux payload MB/s and
-RP1 `total_us/count`; `push_us` alone excludes slice generation but includes direct generation.
-`shm-linux ring-dma-perf` implements that plan and fails if any response/phase is missing,
-corrupt, stale or erroneous. Each phase has a 180 s limit. Run IDs, size, requested batch,
-start head, count, mode and timing flag appear in `RINGDMA_PERF_BEGIN`; every completed
-phase has `RINGDMA_PERF_END ... status=PASS`. An absent end marker is failure.
-
-```sh
-# Baseline firmware: this uses only modes 0/1 and batches the original firmware accepts.
-shm-linux ring-dma-perf --baseline
-# Candidate: modes 0/1/5/6, same small batches plus the large candidates.
-shm-linux ring-dma-perf
-# Same baseline conditions on candidate, to isolate changes in the slice path.
-shm-linux ring-dma-perf --baseline
-# Repeat candidate sweep starting each phase at an odd logical head.
-shm-linux ring-dma-perf --odd-head
-```
-
-The default batch sweeps are 16 B: 1/2/4/8/12/16/31/32/64/127/128/170;
-64 B: 1/2/4/8/12/16/31/32/48/55/56; 256 B: 1/2/4/7/8/12/14/15.
-`--ring 0|1|2`, `--batch N`, `--mode 0|1|2|5|6|7`, `--count N`, `--warmup N`,
-`--repeat N` narrow the plan. Invalid or firmware-clamped batch sizes are rejected.
-Run poll first; repeat selected conditions with `--irq`. For sleep/wake validation run
-`--irq --gap-us 100` on each size's old and large batch, modes 1 and 5 (mode 1 on baseline).
-Paced runs require sleeps > 0, woken > 0 and late=0; never sleeping is inconclusive/failing.
-
-Add `--timed` on the candidate to repeat selected conditions with lab-only `TimedCopy`.
-It records block copy time, last-copy-return to API-return time (`publish_us`), residual
-prepare time, no-progress push time (`blocked_us`), total blocks, two-block batches and
-8/16-byte width counts per block. Slice generation is timed per batch; direct generation
-is not timed separately (`gen_us=0`, also with `--timed`: it is part of push and prepare
-time). Preparation is elapsed push time minus copy and publication; CPU publication is
-included in that residual. Timer reads and wrapper
-bookkeeping cost time (1 µs resolution); compare timer-on/off e2e and total time, and treat
-components as diagnostics. Generated payloads are written in place over the previous stage
-contents (nothing is zeroed per message). DMA/CPU batch counts use actual copier invocation,
-also without timing. Auto modes 2/7 require at least one DMA batch when the requested wire
-batch reaches 256 B; an entirely CPU run fails the path check even under backpressure.
-Without `--timed` the detailed fields are unavailable (zero). One batch loop serves every
-payload type and mode. It runs from ISRAM, like the slice generator and the ring API; only
-the per-ring dispatch of each push (about 35 instructions) runs from shared SRAM.
-
-At each candidate cold boot, run `shm-linux ring-dma-order 32000` first. Each size's early-head
-control must detect a violation; bit30-zero controls are reported, not judged by violation
-presence. Then run the following ordering stress, using the same full-word observer:
-
-```sh
-for pair in '0 31' '0 127' '1 31' '1 55' '2 7' '2 15'; do
-    set -- $pair
-    repeat=10
-    if [ "$1" = 2 ]; then repeat=5; fi
-    shm-linux ring-dma-perf --ring "$1" --batch "$2" --mode 5 \
-        --count 1000000 --warmup 0 --repeat "$repeat" --odd-head || exit 1
-done
-```
-
-This is 20M/20M/10M messages per boot, 100M over two candidate boots. Split further if any
-phase approaches 180 s. Require got=count, missing/corrupt/stale/errors=0 and all end markers.
-A separate `dma`-feature image plus `shm-linux dma` supplies the raw-copy controls; retain
-UART0 `RINGDMA_RAW ... bad=0` for each size/width. No ring publication occurs in that control.
-Copy-failure injection is a separate transport experiment: fail/stop the second wrap block,
-verify unchanged head and fencing on all retries, source stopped, and no destination reuse
-until an external reset/drain. Host tests cover both block failures; this image does not add
-a hardware failure-injection command.
-
-Adopt only after direct generation improves e2e at the same batch, larger batches improve
-selected workloads, and all validation completes. Finite HW runs qualify only those measured
-conditions; they do not prove the HYP AXI-to-PCIe ordering chain. Larger stages (8 KiB),
-double buffering and threshold retuning are outside this implementation.
 
 ## Real Raspberry Pi OS environment (`realos/`)
 

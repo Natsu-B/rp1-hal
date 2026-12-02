@@ -105,8 +105,6 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   flow control no handshake is used either way (HW: both copy correctly). Single-block contiguous mode
   (no LLI) is not what Linux uses; it works on RP1 (HW below).
 - Linked lists remain deferred.
-- Ring producer: `rp1_link::ring_dma::RingDma`, feature `rp1-link/unstable-ring-dma`
-  (below, "DMA ring producer").
 
 ### IRQ40 completion
 
@@ -228,7 +226,6 @@ and its IRQ. A declaration that enables DMA IRQ on both cores is rejected.
 | `transfer.cancel()`, `dma::Stopped` and blocking Drop | `try_cancel` or timer-backed `cancel_until`. `try_reclaim` ends the borrow after a proven stop. Drop makes a bounded stop attempt. |
 | Exhaustive matches on `dma::Error` | Include a fallback arm for the `#[non_exhaustive]` error type |
 | `Dma::free()` (removed in PR 1a) | `channels.try_free()` or `channels.free_until(&mut wait, end)` after assembling the declared set |
-| A channel implements `SlotCopy`, `dma::RING_TIMEOUT_US` | `unsafe { ch.experimental_ring_dma(&scratch) }` selects the polling adapter with private scratch and a fixed internal timeout |
 
 With the declaration above and initialized clocks, a local SRAM copy uses the generated
 pool and retains the channel set for further operations.
@@ -586,168 +583,6 @@ With ARLEN/AWLEN = `beats - 1` (8 / 4 beats instead of Linux's 9 / 5) SRAM→SRA
 take 16.9 µs (ch0) and 18.3 µs (ch2) instead of 15.0 / 14.6 µs; SRAM→DDR numbers are unchanged
 (16 B 5.0 µs, 512 B 7.0 µs, 1 KiB blocks 86 MB/s, 64 KiB blocks 210 MB/s). The slowdown is
 attributed to the shorter bursts (HYP: not isolated from the other changes of that commit).
-
-## DMA ring producer (RP1 → Linux)
-
-Unstable: behind the cargo feature `rp1-link/unstable-ring-dma` (STATIC). It enables
-the rp1-hal channel implementation and the staged ring methods in rp1-proto. The ordering chain below is HYP
-and the hardware campaign after the review fixes FAILED (sections below). Default builds
-contain none of it; Linux needs nothing, the wire format is the CPU ring's.
-
-`rp1_link::ring_dma::RingDma` moves batches of a `reject` RP1 → Linux ring endpoint
-(`rp1_link::RingTx`) into Linux DDR by DMA.
-The wire format is unchanged: a ring can mix DMA and CPU batches, and the Linux reader is the
-same (STATIC: rp1-proto tests).
-
-```rust
-#[unsafe(link_section = ".shared")]
-static STAGE: Stage = Stage(UnsafeCell::new([0; 4096])); // 8-byte aligned, shared SRAM
-let mut ring_dma = RingDma::new(unsafe { &mut *STAGE.0.get() })?;
-// scratch is a separate, 16-byte-aligned Pool<1> with room for the batch plus 15 bytes.
-let mut copy = unsafe { dma.ch1.experimental_ring_dma(&scratch) };
-let n = tx.send_slice_dma(&mut ring_dma, &mut copy, &batch)?;
-```
-
-- `RingTx::send_slice_dma(&mut ring_dma, &mut copy, values)` returns
-  `Result<usize, Staged<C::Error>>`: batches of at least the threshold
-  (`DEFAULT_THRESHOLD` = 256 staged bytes, `RingDma::set_threshold`) go by DMA, smaller ones by
-  the CPU (`RingTx::push_slice`). Then it wakes the reader as `send_slice` does (on a
-  `notify = "irq"` endpoint; also after an error or a full ring, since the reader may have
-  armed meanwhile). `push_slice_dma` is the same without the wake (follow with `flush`).
-  The copier is lent per call (`C: SlotCopy`). Wrappers can implement the same contract, so lab timing
-  needs no HAL diagnostics. One channel can serve several rings; nothing else may use it
-  during the call. A lost shm window (PERSTn) gives `Staged::Reset` before any access.
-- DMA path (`rp1_proto::shm::RingTx::push_slice_staged` with the experimental `SlotCopy`
-  adapter): stage whole slot images (`seq`, length, payload, zero padding) in the shared-SRAM
-  stage, copy them in one block, or two when the batch wraps around the end of the ring
-  (explicit polling with a 10 ms deadline per copy). The experimental adapter copies the CPU
-  stage into its own SRAM scratch lease before enabling DMA. A failed stop quarantines the
-  scratch so the CPU stage is reusable on every return. Success is followed by the barrier
-  and publication of `head`. The batch is bounded by `RingTx::writable()` and stage capacity;
-  the threshold uses that actual writable count, including when only one slot is free.
-  The CPU path takes the full input slice: reject rings stop at the writable capacity,
-  while overwrite rings process every input, even beyond the ring depth (STATIC: host tests).
-  Stage capacity limits only DMA; the CPU also handles a stage smaller than one slot, even
-  at threshold 0. `usize::MAX` always selects the CPU path.
-- `unsafe trait SlotCopy`: on success ALL copied bytes must reach the ordering point shared
-  with subsequent CPU stores to the same mapping; no such store may overtake them. Source
-  access must stop on every return. The experimental adapter relies on the HYP chain above.
-  Value comparison is not an ordering guarantee, including repeated tails and zero padding;
-  the former last-word guard and its errors/counters/unguarded API have been removed.
-- `Staged::Invalid` publishes nothing. `Staged::Copy` also fences that writer permanently:
-  `push` returns `NotReady`, `push_slice` returns zero, staged pushes return `Staged::Fenced`,
-  and `writable()` returns zero. Pending remote writes could otherwise corrupt a retry.
-  Re-attaching requires an external drain/reset; merely dropping the handle is insufficient.
-  Overwrite rings use the CPU path (no copy is attempted).
-
-### Direct generation (STATIC)
-
-```rust
-// Requires a pinned outbound mapping and the ordering proof described above.
-let mut copy = unsafe { dma.ch1.experimental_ring_dma(&scratch) };
-let n = tx.send_with_dma(&mut ring_dma, &mut copy, count, |offset, payload| {
-    fill_message(first + offset as u32, payload)
-})?;
-// Retry from first + n, using the remaining count.
-```
-
-`RingTx::send_with_dma` (and `push_with_dma`, without the wake) uses the same threshold
-decision as `send_slice_dma`, based on the actual
-writable count and stage capacity. Small batches use `RingTx::push_with`; DMA batches use
-`RingTx::push_with_staged`. Overwrite always uses CPU and accepts the full requested count.
-Both return `Result<usize, Staged<C::Error>>`; `send_with_dma` wakes under the same
-conditions as `send_slice_dma`.
-
-The callback follows the contract in `rp1-proto`'s `RingTx::push_with`. Payloads aligned
-up to 8 bytes are generated directly in ordinary stage memory; higher alignments use one
-aligned temporary. All callbacks finish before the shared commit routine copies the one
-or two physical blocks, fences on error, then barriers and publishes head. The adapter's **HYP** ordering qualification above still applies.
-
-Measured (HW, 2026-11-11): generate-DMA achieved 1.07–1.53× slice-DMA; generate-CPU was
-slower at 23/26 conditions, worst 0.82×. Slice paths were at least baseline at every batch.
-See the [measurement plan](../lab/README.md#ring-dma-speed-measurement).
-
-### Historical HW throughput (before review fixes, 2026-11-05, lab `--no-default-features --features ring-dma`, 2 cold boots)
-
-Lab command 17 (`shm-linux ring-dma`): 10^6 messages per run, every one checked by Linux;
-batches of 32 (16 B, 64 B) or 8 (256 B) messages, channel 1, the stage in shared SRAM.
-`ring` = payload rate of the RP1 time inside the historical ring API (CPU push, or DMA
-staging, copy, the former guard and `head`); `end-to-end` = Linux-measured payload rate including the lab's message
-generation on RP1 (from shared-SRAM code; not part of the ring). Polling consumer; the irq
-consumer gives the same RP1 rates (within 1 %) with 13–29 % consumer CPU. The two boots agree
-within 0.1 %.
-
-| Message | CPU ring | DMA ring | CPU end-to-end | DMA end-to-end |
-|---|---:|---:|---:|---:|
-| 16 B (24 B slots, 768 B per batch) | 14.6 MB/s | 22.1 MB/s | 8.9 MB/s | 11.3 MB/s |
-| 64 B (72 B slots, 2304 B) | 17.7 MB/s | 40.0 MB/s | 12.7 MB/s | 21.1 MB/s |
-| 256 B (264 B slots, 2112 B) | 18.4 MB/s | 43.3 MB/s | 14.4 MB/s | 26.2 MB/s |
-
-Historical counters reported missing 0, corrupt 0, stale 0, guard retries 0, guard failures 0.
-The old batch reader could hide a transient stale slot after a valid prefix; its stale=0
-therefore does not establish absence of premature publication. These rates include the removed guard. The `irq`
-runs were notified (one pulse and one wake per batch, no 10 ms re-check found data), a paced
-DMA run (100 µs between batches) slept and was woken by interrupts. With the default
-threshold a single 16 B message stayed on the CPU (10^6 CPU batches) and a 32-message batch
-used DMA.
-
-Historical crossover with the former guard (RP1 µs per batch inside the ring API, CPU / DMA): 16 B messages 10.1 / 12.0 at
-8 slots (192 B), 14.3 / 14.0 at 12 (288 B), 35.2 / 23.2 at 32; 64 B messages 9.0 / 11.2 at
-2 (144 B), 16.1 / 13.7 at 4 (288 B); 256 B messages 15.5 / 14.1 at 1 (264 B). Hence the
-256 B default was selected from these historical measurements. The historical cost model was
-about 9 µs fixed (block setup/completion, the former guard and `head`) plus about 0.45 µs per
-24 B slot. The current path stages and copies the slots, waits for completion, then performs
-the barrier and publishes `head`; it has no guard read. Its fixed cost and crossover have
-not been remeasured, so the retained 256 B default is provisional. Slots are 8-byte multiples,
-so the DMAC moves 64-bit beats rather than the bulk tests' 128-bit beats (STATIC); attributing
-the rate difference mainly to beat width is HYP.
-
-Staging uses volatile word stores: a plain copy loop became a `memcpy` call, which on RP1 runs
-from shared SRAM and made 256 B slots cost more by DMA than by CPU (HW, an earlier build:
-17.0 MB/s DMA vs 18.4 MB/s CPU).
-
-### Ordering experiment (DMA completion vs a later CPU `head` store)
-
-The previous guard-off experiment reported zero violations, but `pop_into` could hide an
-error after a valid prefix. Those counts are withdrawn as ordering evidence (STATIC review finding).
-
-The revised lab command `shm-linux ring-dma-order [count]` checks the newest published slot
-first (seq, length, every payload word), then consumes using `pop_into_report` so a transient
-error after a prefix is retained. It counts each logical offending slot once across newest,
-prefix and repeated retry observations. Deduplication assumes ring depths <=256 (events and
-wide64: 256, wide256: 128). A slot is classified by its first observed violation; later stale
-or corrupt observations of the same index are suppressed. Only violation presence is meaningful,
-not the stale/corrupt breakdown. The 16 B `events` payload ends in constant
-`0x5250_3148`; the 64/256 B payloads have word 0 = `i`, intermediate words
-`i ^ k * 0x9e37_79b9`, final word = `!i`. Seq alone cannot detect delayed interior payload.
-
-Mode 1 is the experimental ring adapter path. Mode 3 deliberately publishes head BEFORE DMA enable
-and delays 100 µs, with bit30=1, as a positive control; it MUST produce a violation for every
-size or the experiment is insensitive. Mode 4 uses the same lab register-copy path with
-bit30=0, AW_CACHE=0 and normal publication after DONE, as a comparison. These deliberate
-contract violations are confined to `lab/`. Every run requires a response and explicit end
-marker; timeout/truncated capture fails. Zero production errors support only the measured
-conditions, not a universal proof of the endpoint ordering chain.
-
-### Review-fix HW attempt (2026-11-05, two cold boots): FAIL
-
-HW: production CTL_L readback `0x40046400` (bit30=1, AW_CACHE=0), comparison
-`0x00046400` (bit30=0, AW_CACHE=0); endpoint and root port DevCtl2 both IDOReq-/IDOCompl-.
-All 21 completed early-head controls detected violations (32,000 slots per case, all sizes).
-Bit30=0 comparisons observed no violations in 672,000 slots; necessity of bit30 is not proved.
-
-Production streams used batches 31/31/7 for 16/64/256 B, forcing physical ring wraps including
-two-block copies. Completed phases cover 90,000,000 items, zero missing/corrupt/stale. The
-last 256 B stream of boot2 reset unexpectedly, followed by a new BOOTSYS in UART, without
-the experiment's end markers. That phase is FAIL and its partial data is excluded; the
-requested 100,000,000-item complete campaign is therefore NOT VERIFIED. Reset cause remains
-unknown. Neither these finite observations nor the positive control prove the internal
-AXI-to-PCIe ordering chain. Error fencing remains STATIC-tested, not HW fault-injected.
-
-HW rerun (2026-11-05/06): FAIL as well. A spontaneous restart had power-on-reset telemetry;
-another phase was interrupted without end markers. The requested two-boot complete campaign
-remains NOT VERIFIED. Separate 6M-item wide256 DMA and CPU diagnostics completed, but do not
-replace the failed campaign or establish a reset cause. The ordering chain remains HYP.
 
 ## Other peripheral handshakes (HYP)
 

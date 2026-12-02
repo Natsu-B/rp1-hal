@@ -1031,33 +1031,3 @@ fn a_disable_without_terminal_status_quarantines_after_drop() {
     drop((src, dst));
     assert!(matches!(pool.leases(64), Err(Error::Busy)));
 }
-
-#[cfg(feature = "unstable-ring-dma")]
-#[test]
-fn an_unconfirmed_outbound_stop_never_releases_the_engines_scratch_slot() {
-    let mut io = running();
-    io.stuck = true;
-    io.refuse_stop = true;
-    let pool = pool::fake_pool::<1>();
-    let mut channel = channel::<1>();
-    let end = Deadline::after_ticks(read_instant(&mut io), 5).unwrap();
-    let destination = BusAddr(BusAddr::ATU + 0x1000);
-    assert_eq!(
-        ring::copy_scratch(
-            &mut io,
-            1,
-            &mut channel.state,
-            pool.lease(0, 64).unwrap(),
-            destination,
-            end
-        ),
-        Err(Error::Recovering)
-    );
-    assert_eq!(reg(&io, channel_base(1) + ch::DAR + 4), 0x80);
-    assert_eq!(reg(&io, channel_base(1) + ch::SAR + 4), 0xc0);
-    assert!(matches!(pool.lease(0, 64), Err(Error::Busy)));
-    io.stop(1, int::CH_DISABLED);
-    assert_eq!(channel.recover(&mut io), Ok(()));
-    assert!(matches!(pool.lease(0, 64), Err(Error::Busy)));
-    // A DMAC stop still grants no ownership or write-drain proof for the outbound address.
-}

@@ -18,8 +18,6 @@ proc1-wait = []
 sram-profile = []
 # DMA proof (command 16). The DDR checks use the lab raw path.
 dma = ["proc1-wait"]
-# DMA ring producer proof (command 17); a focused image: `--no-default-features --features ring-dma`.
-ring-dma = ["rp1-link/unstable-ring-dma"]
 
 [dependencies]
 rp1-hal = { path = "../../rp1-hal" }
@@ -37,7 +35,6 @@ board = "rpi-cm5"
 clock = { authority = "rp1", clk_sys_hz = 200000000 }
 # UART0 (GPIO 14/15) carries the RP1 log. Linux keeps UART1 (GPIO 0/1) by the board default.
 log = { sink = "uart0", baudrate = 115200 }
-# proc1: the DMA ring proof (command 17) keeps a slice comparison batch of up to 3840 B of messages on the stack.
 stack = { proc1 = "6KiB" }
 
 [package.metadata.rp1.proc0]
@@ -95,8 +92,7 @@ depth = 256
 overflow = "reject"
 notify = "irq"
 
-# Wider RP1 -> Linux rings for the DMA ring producer (rp1_link::ring_dma::RingDma, command 17 with
-# the `ring-dma` feature). The generated proc1 link attaches them in every profile.
+# Wider RP1 -> Linux SHM rings in the shared layout of every profile.
 [[package.metadata.rp1.shm]]
 name = "wide64"
 kind = "ring"

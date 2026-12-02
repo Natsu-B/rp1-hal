@@ -9,8 +9,6 @@ pub(super) mod model;
 mod notify;
 mod overwrite;
 mod ring;
-#[cfg(feature = "unstable-ring-dma")]
-mod staged;
 mod wait;
 mod wake;
 

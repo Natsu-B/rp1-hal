@@ -72,19 +72,6 @@ fn retained_pio_request_blocks_memory_dma() {
     assert_eq!(channel.state, State::Idle);
 }
 
-#[cfg(feature = "unstable-ring-dma")]
-#[test]
-fn retained_pio_request_blocks_ring_dma() {
-    use rp1_proto::shm::SlotCopy;
-    let mut channel = channel();
-    channel.gate.endpoint = Some(endpoint(false, 0));
-    let pool = pool::fake_pool::<1>();
-    let mut copy = unsafe { channel.experimental_ring_dma(&pool) };
-    let result = unsafe { copy.copy_to_remote(&[0; 4], 0x8000_0000 as *mut u8) };
-    assert_eq!(result, Err(Error::Busy));
-    assert!(pool.lease(0, 16).is_ok());
-}
-
 #[test]
 fn external_abort_ack_requires_pio_request_retirement() {
     let mut channel = channel();

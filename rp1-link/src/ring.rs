@@ -104,8 +104,7 @@ impl<T: Message, N: Notify> RingTx<T, N> {
     pub fn free(&self) -> u32 {
         self.ring.free()
     }
-    /// Slots the next publish can fill: all of them for an overwrite ring, none after a failed
-    /// DMA copy. Rereads the local `tail` only when the cached one says the ring is full.
+    /// Slots the next publish can fill. Reject rings reread the local `tail` when needed.
     pub fn writable(&mut self) -> u32 {
         self.ring.writable()
     }

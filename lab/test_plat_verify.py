@@ -30,7 +30,7 @@ def tool(stack=STACK_PASS, budget=BUDGET):
 UART0 = (
     "[12:00:01.000] IRQ_STACK p0_free=1320 p1_free=1104 p0_size=2816 p1_size=2048 nonce=1a2b3c4d\r\n"
     "[12:00:02.000] p1 shm cmd=1 count=1000000 errors=0 us=2000000 stack_free=880\r\n"
-    "[12:00:03.000] RINGDMA_STACK run_id=3 free_bytes=600\r\n"
+    "[12:00:03.000] p1 shm cmd=2 count=1000000 errors=0 us=2000000 stack_free=600\r\n"
 )
 
 
@@ -59,7 +59,7 @@ class Rows(unittest.TestCase):
         row = lambda text: v.watermark_row([text, None], stacks)
         self.assertEqual(row(UART0),
                          (v.PASS, "p0_min=1320 p1_min=600 n=4 need=512 stack0=2816"))
-        self.assertEqual(row(UART0.replace("free_bytes=600", "free_bytes=448"))[0], v.FAIL)
+        self.assertEqual(row(UART0.replace("stack_free=600", "stack_free=448"))[0], v.FAIL)
         self.assertEqual(row(UART0.replace("p0_free=1320", "p0_free=512"))[0], v.PASS)
         self.assertEqual(row(UART0.replace("p0_free=1320", "p0_free=511"))[0], v.FAIL)
         self.assertEqual(v.watermark_row([None, None], stacks)[0], v.INCOMPLETE)

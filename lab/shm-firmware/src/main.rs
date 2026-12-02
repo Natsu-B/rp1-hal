@@ -3,31 +3,20 @@
 #[cfg(feature = "spi")]
 use rp1_hal::fugit::RateExtU32;
 use rp1_hal::log;
-use rp1_link::{Block, OpenError, Progress, flush_window};
-#[cfg(not(feature = "ring-dma"))]
-use rp1_link::{RingRx, RingTx};
+use rp1_link::{Block, OpenError, Progress, RingRx, RingTx, flush_window};
 use rp1_proto::{Error, link};
 use rp1_rt::{Proc0, Proc1, entry, shared, sync::Spsc};
 rp1_rt::bind!();
 #[cfg(feature = "adc")]
 mod adc_proof;
-#[cfg(feature = "ring-dma")]
-mod copy_stats;
-#[cfg(any(feature = "dma", feature = "ring-dma"))]
+#[cfg(feature = "dma")]
 mod dma_proof;
 #[cfg(feature = "i2c")]
 mod i2c_proof;
 #[cfg(feature = "sram-profile")]
 mod prof;
-#[cfg(feature = "ring-dma")]
-mod ring_dma;
-#[cfg(feature = "ring-dma")]
-#[path = "../../ring_dma_protocol.rs"]
-mod ring_dma_protocol;
 #[cfg(feature = "spi")]
 mod spi_proof;
-#[cfg(feature = "ring-dma")]
-mod stack_watermark;
 #[shared]
 static VALUES: Spsc<u32, 8> = Spsc::new();
 /// Zero-initialised, so it lands in .bss. Each core zeroes its own DSRAM copy at startup;
@@ -185,28 +174,15 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
 
 #[entry(proc1)]
 fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
-    #[cfg(feature = "ring-dma")]
-    // SAFETY: proc1 owns its private DSRAM; interrupts are still masked at entry.
-    let stack = unsafe { stack_watermark::paint() };
     log!("p1 ready bss=0x{:x}\n", bss_check(0xb55_1000)).unwrap();
     // The ADC is declared on proc1: its Clocks come from proc0's platform init
     // (published before proc0 launches proc1).
-    #[cfg(any(
-        feature = "adc",
-        feature = "spi",
-        feature = "dma",
-        feature = "ring-dma"
-    ))]
+    #[cfg(any(feature = "adc", feature = "spi", feature = "dma"))]
     let clocks = {
         use rp1_hal::fugit::ExtU32;
         rp1_hal::clocks::Clocks::wait_from_proc0(&core, 10.millis())
     };
-    #[cfg(any(
-        feature = "adc",
-        feature = "spi",
-        feature = "dma",
-        feature = "ring-dma"
-    ))]
+    #[cfg(any(feature = "adc", feature = "spi", feature = "dma"))]
     log!("p1 clocks ready={}\n", u8::from(clocks.is_ok())).unwrap();
     #[cfg(any(feature = "adc", feature = "spi", feature = "dma"))]
     let mut wait_timer = p.wait_timer;
@@ -247,19 +223,13 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
     if let Some(result) = spi_proof::prove(&mut spi, &mut wait_timer, "P1BOOT") {
         spi_proof::log_result("boot", &result);
     }
-    #[cfg(any(feature = "dma", feature = "ring-dma"))]
-    #[allow(unused_mut)]
-    let mut dma = {
-        let dma = clocks.ok().and_then(|c| dma_proof::init(p.dma, &c));
-        #[cfg(feature = "dma")]
-        let dma = dma.and_then(|mut dma| dma_proof::sram(&mut dma).ok().map(|()| dma));
-        dma
-    };
+    #[cfg(feature = "dma")]
+    let mut dma = clocks
+        .ok()
+        .and_then(|c| dma_proof::init(p.dma, &c))
+        .and_then(|mut dma| dma_proof::sram(&mut dma).ok().map(|()| dma));
     #[cfg(feature = "dma")]
     let mut bulk_quarantined = false;
-    #[cfg(feature = "ring-dma")]
-    // SAFETY: proc1 starts once and exclusively owns this separate DMA scratch reservation.
-    let ring_scratch = unsafe { dma_proof::ring_scratch() };
     VALUES.producer(&mut core).push(42).unwrap();
     let doorbell = p.doorbell;
     // Linux may ask for an ADC burst before it enables the shm area.
@@ -290,10 +260,6 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
         mut ping,
         ..
     } = endpoints;
-    #[cfg(feature = "ring-dma")]
-    let (mut wide64, mut wide256) = (endpoints.wide64, endpoints.wide256);
-    #[cfg(feature = "ring-dma")]
-    let mut last_ring_perf = ring_dma_protocol::Perf::default();
     let mut last = 0;
     let mut seen = 0;
     loop {
@@ -384,7 +350,6 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
                 });
                 errors = checked.unwrap_or(1);
             }
-            #[cfg(not(feature = "ring-dma"))]
             5 => {
                 let pointer = unsafe { bulk.raw().as_ptr() };
                 let mut sum = 0u32;
@@ -426,14 +391,12 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
                     }
                 }
             }
-            #[cfg(not(feature = "ring-dma"))]
             10 | 12 => errors = up_batch(&mut up, count, start),
             // `events` stream: seed = batch << 16 | gap_us; 14 notifies after every batch
             // (`flush`), 15 does not (polling baseline on the same ring).
             14 | 15 => {
                 (errors, extra) = events_stream(&mut events, command == 14, count, seed, start);
             }
-            #[cfg(not(feature = "ring-dma"))]
             11 | 13 => errors = down_batch(&mut down, count, start),
             #[cfg(feature = "dma")]
             16 => {
@@ -459,70 +422,6 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
                     None => errors = 1,
                 }
             }
-            // RP1 -> Linux ring stream written by the CPU or by DMA (ring_dma); request words
-            // 8..14 = ring, mode, notify, batch, gap_us, timed; results replace words 8..15.
-            #[cfg(feature = "ring-dma")]
-            17 => {
-                let p = ring_dma::Params {
-                    mode: request[9],
-                    notify: request[10] != 0,
-                    batch: request[11],
-                    gap_us: request[12],
-                    timed: request[13] != 0,
-                };
-                use ring_dma::{Run, sample_into, stream, wide};
-                use ring_dma_protocol::BATCH_CAPACITY;
-                let run = Run {
-                    count,
-                    p: &p,
-                    start,
-                };
-                let o = match (dma.as_mut(), request[8]) {
-                    (Some(d), 0) => stream::<4, { BATCH_CAPACITY[0] }>(
-                        &mut events,
-                        d,
-                        &ring_scratch,
-                        sample_into,
-                        run,
-                    ),
-                    (Some(d), 1) => stream::<16, { BATCH_CAPACITY[1] }>(
-                        &mut wide64,
-                        d,
-                        &ring_scratch,
-                        wide::<16>,
-                        run,
-                    ),
-                    (Some(d), 2) => stream::<64, { BATCH_CAPACITY[2] }>(
-                        &mut wide256,
-                        d,
-                        &ring_scratch,
-                        wide::<64>,
-                        run,
-                    ),
-                    _ => ring_dma::Out {
-                        errors: 1,
-                        ..Default::default()
-                    },
-                };
-                errors = o.errors;
-                if errors != 0 {
-                    dma = None;
-                }
-                last_ring_perf = o.perf;
-                extra = o.pulses;
-                request[8..15].copy_from_slice(&[
-                    o.ctl_l,
-                    o.wraps,
-                    o.dma_batches,
-                    o.cpu_batches,
-                    o.gen_us,
-                    o.push_us,
-                    o.notify_us,
-                ]);
-            }
-            // Fetch command 17's optional detailed timing, after its response was consumed.
-            #[cfg(feature = "ring-dma")]
-            18 => request[8..16].copy_from_slice(&<[u32; 8]>::from(last_ring_perf)),
             #[cfg(feature = "sram-profile")]
             9 => {
                 // Lab micro-profile (ends with PROF_DONE); RP1 holds the bulk writer role and uses
@@ -540,11 +439,6 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
         request[7] = if command == 1 { up.dropped() } else { extra };
         unsafe { control.write(&request) };
         flush_window();
-        #[cfg(feature = "ring-dma")]
-        if command == 17 {
-            let free = stack.free_bytes();
-            log!("RINGDMA_STACK run_id={} free_bytes={}\n", request[0], free).unwrap();
-        }
         log!(
             "p1 shm cmd={} count={} errors={} us={}\n",
             command,
@@ -595,7 +489,6 @@ fn idle0(
 }
 const BATCH: usize = 32;
 /// Batched RP1→Linux stream: one `head` store per `send_slice`; the loop itself runs from ISRAM.
-#[cfg(not(feature = "ring-dma"))]
 #[rp1_rt::isram]
 fn up_batch(tx: &mut RingTx<Sample>, count: u32, start: u32) -> u32 {
     let mut buf = [[0u32; 4]; BATCH];
@@ -622,8 +515,7 @@ fn up_batch(tx: &mut RingTx<Sample>, count: u32, start: u32) -> u32 {
 /// `events` stream (commands 14/15): batches of `seed >> 16` (1..=32, 0 = 32) messages,
 /// `seed & 0xffff` µs apart, each batch published with one `push_slice` (and, with `notify`,
 /// followed by `flush`, which pulses if the reader sleeps). Returns (errors, pulses).
-// The ring-dma image needs this ISRAM for the command 17 loop; there it runs from shared SRAM.
-#[cfg_attr(not(feature = "ring-dma"), rp1_rt::isram)]
+#[rp1_rt::isram]
 fn events_stream(
     tx: &mut rp1::link::Events,
     notify: bool,
@@ -665,7 +557,6 @@ fn events_stream(
     (0, pulses)
 }
 /// Batched Linux→RP1 stream: one `tail` store per `recv_into`, every message checked.
-#[cfg(not(feature = "ring-dma"))]
 #[rp1_rt::isram]
 fn down_batch(rx: &mut RingRx<Sample>, count: u32, start: u32) -> u32 {
     let mut buf = [[0u32; 4]; BATCH];
@@ -693,7 +584,6 @@ fn down_batch(rx: &mut RingRx<Sample>, count: u32, start: u32) -> u32 {
     errors
 }
 // ISRAM removes shared-SRAM instruction fetches from the DDR measurement; identical baseline loop.
-#[cfg(not(feature = "ring-dma"))]
 #[rp1_rt::isram]
 unsafe fn repeat_read(pointer: *const u32, count: usize) -> u32 {
     let mut sum = 0u32;
@@ -702,7 +592,6 @@ unsafe fn repeat_read(pointer: *const u32, count: usize) -> u32 {
     }
     sum
 }
-#[cfg(not(feature = "ring-dma"))]
 #[rp1_rt::isram]
 unsafe fn scan_read(pointer: *const u32, count: usize) -> u32 {
     let mut sum = 0u32;
@@ -711,7 +600,6 @@ unsafe fn scan_read(pointer: *const u32, count: usize) -> u32 {
     }
     sum
 }
-#[cfg(not(feature = "ring-dma"))]
 #[rp1_rt::isram]
 unsafe fn scan_write(pointer: *mut u32, count: usize, seed: u32) {
     for i in 0..count {

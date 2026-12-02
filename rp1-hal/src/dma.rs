@@ -54,15 +54,11 @@ mod irq;
 pub use irq::Irq;
 mod pio;
 mod pool;
-#[cfg(feature = "unstable-ring-dma")]
-mod ring;
 use irq::Phase;
 use pio::Gate;
 pub use pio::{PioFifo, PioRequests, PioTransfer, PioTx, TxDrain, TxStartError};
 use pool::EngineClaim;
 pub use pool::{Lease, Pool};
-#[cfg(feature = "unstable-ring-dma")]
-pub use ring::ExperimentalRingDma;
 
 const CLEANUP_US: u32 = 999;
 /// Device looks before a wait reports that no interrupt will follow. One settles a bit that

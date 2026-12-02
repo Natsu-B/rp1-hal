@@ -13,17 +13,14 @@
 //! - no exclusive (LDREX/STREX) or RMW access; every shared word has a single writer.
 //!
 //! This module holds the layout constants; the mapping accessors are in `access`, the ring
-//! ends in `ring`, the sleep/notify handshake in `wait`, the DMA producer (feature
-//! `unstable-ring-dma`) in `staged`, the newest-value region (feature
-//! `unstable-latest`) in `latest`.
+//! ends in `ring`, the sleep/notify handshake in `wait`, and the newest-value region
+//! (feature `unstable-latest`) in `latest`.
 mod access;
 mod block;
 mod header;
 #[cfg(any(test, feature = "unstable-latest"))]
 mod latest;
 mod ring;
-#[cfg(feature = "unstable-ring-dma")]
-mod staged;
 #[cfg(test)]
 pub(crate) mod tests;
 mod wait;
@@ -38,8 +35,6 @@ pub use latest::{
     latest_stride,
 };
 pub use ring::{Overflow, RingRx, RingTx};
-#[cfg(feature = "unstable-ring-dma")]
-pub use staged::{SlotCopy, Staged};
 pub use wait::{Progress, Wait, Waiter, wait_any_with};
 
 /// DDR region header (one per reservation, at offset 0).

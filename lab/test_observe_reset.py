@@ -12,9 +12,9 @@ spec.loader.exec_module(observer)
 
 class PayloadTest(unittest.TestCase):
     def test_outer_end_follows_telemetry_shutdown(self):
-        payload = observer.payload_for(b'echo RINGDMA_FIX_END\necho DDR_INSPECT_END\n')
+        payload = observer.payload_for(b'echo COPY_FIX_END\necho DDR_INSPECT_END\n')
         self.assertEqual(payload.count(b'echo DDR_INSPECT_END'), 1)
-        self.assertLess(payload.index(b'echo RINGDMA_FIX_END'), payload.rindex(b'reset_telemetry_stop'))
+        self.assertLess(payload.index(b'echo COPY_FIX_END'), payload.rindex(b'reset_telemetry_stop'))
         self.assertTrue(payload.endswith(b'reset_telemetry_stop\necho DDR_INSPECT_END\n'))
         subprocess.run(['sh', '-n'], input=payload, check=True)
 

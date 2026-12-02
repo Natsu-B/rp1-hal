@@ -77,7 +77,6 @@ jobs:
       # Includes the trybuild UI tests and rp1-build's no_local_paths check.
       - run: cargo test --locked --workspace
       - run: cargo test --locked -p rp1-hal --features eh-nb
-      - run: "cargo test --locked -p rp1-hal --lib --features unstable-ring-dma dma::"
 
   # The firmware configurations of lab/README.md's size tables. `cargo rp1 build` fails when
   # an image exceeds the 49,152 B shared SRAM image or the 8,192 B ISRAM budget. Rows with a
@@ -158,7 +157,6 @@ jobs:
           - { package: shm-firmware, name: spi, features: --no-default-features --features spi }
           - { package: shm-firmware, name: sram-profile, features: --no-default-features --features sram-profile }
           - { package: shm-firmware, name: dma, features: --no-default-features --features dma }
-          - { package: shm-firmware, name: ring-dma, features: --no-default-features --features ring-dma }
     name: firmware (${{ matrix.package }}${{ matrix.name && format(' {0}', matrix.name) || '' }})
     steps:
       - uses: actions/checkout@v7

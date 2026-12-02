@@ -46,9 +46,9 @@ fn check_ring<T>(
 pub struct RingTx<T> {
     pub(super) data: *mut u8,
     pub(super) ctrl: *const u8,
-    pub(super) mask: u32,
-    pub(super) overflow: Overflow,
-    pub(super) head: u32,
+    mask: u32,
+    overflow: Overflow,
+    head: u32,
     /// Upper half of the 64-bit logical `head` (overwrite only, see [`HEAD_HI`]).
     head_hi: u32,
     /// Last `tail` read from the local `ctrl`; reread only when the ring looks full.
@@ -58,9 +58,6 @@ pub struct RingTx<T> {
     dropped_dirty: bool,
     /// The odd `waiting` value (reader sleep) already notified; 0 = none.
     pub(super) woken: u32,
-    /// A failed DMA copy may leave remote writes in flight.
-    #[cfg(feature = "unstable-ring-dma")]
-    pub(super) fenced: bool,
     _t: PhantomData<fn(T)>,
 }
 unsafe impl<T> Send for RingTx<T> {}
@@ -69,8 +66,7 @@ impl<T: Message> RingTx<T> {
     ///
     /// # Safety
     /// `data`/`ctrl` are 8-byte aligned mappings of the given lengths that stay valid, use only
-    /// volatile access, and no other writer exists for this ring. No writes from a previous
-    /// failed copier may remain in flight: dropping a fenced handle does not drain them.
+    /// volatile access, and no other writer exists for this ring.
     pub unsafe fn attach(
         data: *mut u8,
         data_len: usize,
@@ -104,18 +100,8 @@ impl<T: Message> RingTx<T> {
             dropped_dirty: false,
             // A reader already asleep when this writer attaches is notified on the next call.
             woken: 0,
-            #[cfg(feature = "unstable-ring-dma")]
-            fenced: false,
             _t: PhantomData,
         })
-    }
-    /// Only a failed DMA copy fences a writer; without the DMA producer this is constant.
-    #[inline(always)]
-    fn fenced(&self) -> bool {
-        #[cfg(feature = "unstable-ring-dma")]
-        return self.fenced;
-        #[cfg(not(feature = "unstable-ring-dma"))]
-        false
     }
     #[inline]
     fn slot(&self, index: u32) -> *mut u8 {
@@ -126,16 +112,13 @@ impl<T: Message> RingTx<T> {
     }
     /// Free slots as last seen (reads the local `tail`).
     pub fn free(&self) -> u32 {
-        if self.fenced() {
-            return 0;
-        }
         let tail = unsafe { ld(self.ctrl, TAIL) };
         (self.mask + 1).saturating_sub(self.head.wrapping_sub(tail))
     }
 
     /// Whether a push can proceed now.
     pub fn can_write(&self) -> bool {
-        !self.fenced() && (self.overflow == Overflow::Overwrite || self.free() != 0)
+        self.overflow == Overflow::Overwrite || self.free() != 0
     }
 
     /// Whether the reader has consumed all published messages.
@@ -143,12 +126,10 @@ impl<T: Message> RingTx<T> {
     pub fn all_consumed(&self) -> bool {
         unsafe { ld(self.ctrl, TAIL) == self.head }
     }
-    /// Slots this writer can publish now (all slots for overwrite, zero when fenced).
+    /// Slots this writer can publish now (all slots for overwrite).
     /// Reject mode refreshes the cached tail only when necessary.
     pub fn writable(&mut self) -> u32 {
-        if self.fenced() {
-            0
-        } else if self.overflow == Overflow::Overwrite {
+        if self.overflow == Overflow::Overwrite {
             self.mask + 1
         } else {
             self.reject_free(self.mask + 1)
@@ -157,7 +138,7 @@ impl<T: Message> RingTx<T> {
     /// Free slots for a reject-mode push, rereading `tail` only when the cached one says
     /// fewer than `want` are free.
     #[inline(always)]
-    pub(super) fn reject_free(&mut self, want: u32) -> u32 {
+    fn reject_free(&mut self, want: u32) -> u32 {
         let depth = self.mask + 1;
         let free = depth.saturating_sub(self.head.wrapping_sub(self.tail_seen));
         if free >= want {
@@ -167,7 +148,7 @@ impl<T: Message> RingTx<T> {
         depth.saturating_sub(self.head.wrapping_sub(self.tail_seen))
     }
     #[inline(always)]
-    pub(super) fn store_dropped(&mut self) {
+    fn store_dropped(&mut self) {
         if self.dropped_dirty {
             self.dropped_dirty = false;
             unsafe { st(self.data, DROPPED, self.dropped) };
@@ -201,9 +182,6 @@ impl<T: Message> RingTx<T> {
 
     #[inline(always)]
     fn push_inner(&mut self, value: &T, seq_xor: u32) -> Result<(), Error> {
-        if self.fenced() {
-            return Err(Error::NotReady);
-        }
         let len = size_of::<T>() as u32;
         let slot = self.slot(self.head);
         match self.overflow {
@@ -247,9 +225,6 @@ impl<T: Message> RingTx<T> {
     /// `dropped`; the caller still holds the rest. `overwrite` rings push one by one.
     #[cfg_attr(feature = "isram", rp1_macros::isram)]
     pub fn push_slice(&mut self, values: &[T]) -> usize {
-        if self.fenced() {
-            return 0;
-        }
         if self.overflow == Overflow::Overwrite {
             for v in values {
                 let _ = self.push(v);
@@ -271,16 +246,14 @@ impl<T: Message> RingTx<T> {
         unsafe { st(self.data, HEAD, self.head) };
         n as usize
     }
-    /// Generate up to `count` payloads and publish them with the CPU. Direct generation
-    /// helps the DMA path by avoiding a staging copy; on the CPU path prefer [`Self::push_slice`].
+    /// Generate and publish up to `count` payloads. Use [`Self::push_slice`] for existing values.
     ///
     /// # Callback contract
     /// `fill` receives the offset within this call and an initialized payload. Previous
     /// contents are visible but unspecified; the callback must write every field.
-    /// A reused stage provides no confidentiality isolation across rings or calls; use
-    /// separate or sanitized storage across confidentiality boundaries.
+    /// Payload contents can carry over between callback invocations within the batch.
     ///
-    /// The callback runs once per accepted message, never for a full or fenced ring.
+    /// The callback runs once per accepted message, never for a full reject ring.
     /// No short write counts as dropped. Reject rings publish the batch together;
     /// overwrite rings publish one by one, as in [`Self::push_slice`].
     ///
@@ -289,9 +262,6 @@ impl<T: Message> RingTx<T> {
     /// An overwrite ring may have published earlier messages.
     #[cfg_attr(feature = "isram", rp1_macros::isram)]
     pub fn push_with(&mut self, count: usize, mut fill: impl FnMut(usize, &mut T)) -> usize {
-        if self.fenced() {
-            return 0;
-        }
         let n = match self.overflow {
             Overflow::Reject => {
                 let want = count.min(u32::MAX as usize) as u32;

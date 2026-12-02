@@ -13,8 +13,6 @@ mod channel;
 mod mmio;
 pub mod notify;
 mod ring;
-#[cfg(feature = "unstable-ring-dma")]
-pub mod ring_dma;
 mod rpc;
 mod wait;
 

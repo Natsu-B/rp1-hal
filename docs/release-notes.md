@@ -166,8 +166,9 @@ STATIC
   [PIO DMA guide](pio.md#dma-fifos)
 - SRAM-to-DDR copies require `unsafe Channel::start_raw` and an independent outbound
   drain and mapping proof.
-- The experimental ring DMA adapter uses its own scratch pool and internal timeout.
-  The public `dma::RING_TIMEOUT_US` constant was removed.
+- **Breaking. STATIC.** The experimental DMA-backed SHM ring writer and its opt-in
+  Cargo feature were removed from rp1-link, rp1-hal and rp1-proto. Use the CPU ring
+  writer (`RingTx::push_slice` in rp1-proto or `RingTx::send_slice` in rp1-link).
 
 
 ## Peripheral migration

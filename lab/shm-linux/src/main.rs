@@ -4,7 +4,6 @@ mod down_irq;
 mod irq_common;
 #[path = "../../irq_message.rs"]
 mod irq_message;
-mod ring_dma;
 mod ring_irq;
 mod up_irq;
 use rp1_proto as proto;
@@ -167,28 +166,6 @@ fn main() -> Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("dma") {
         return dma::main();
-    }
-    if std::env::args().nth(1).as_deref() == Some("ring-dma-perf") {
-        return ring_dma::perf(std::env::args().skip(2));
-    }
-    if matches!(
-        std::env::args().nth(1).as_deref(),
-        Some("ring-dma" | "ring-dma-order" | "ring-dma-wide256-cpu" | "ring-dma-wide256-dma")
-    ) {
-        let count = std::env::args()
-            .nth(2)
-            .map(|v| v.parse())
-            .transpose()?
-            .unwrap_or(1_000_000);
-        return ring_dma::main(
-            count,
-            std::env::args().nth(1).as_deref() == Some("ring-dma-order"),
-            match std::env::args().nth(1).as_deref() {
-                Some("ring-dma-wide256-cpu") => Some(0),
-                Some("ring-dma-wide256-dma") => Some(1),
-                _ => None,
-            },
-        );
     }
     // The notification proofs of lab/irq-proof (down_irq.rs, up_irq.rs).
     match std::env::args().nth(1).as_deref() {

@@ -71,7 +71,6 @@ IMAGES = [
     shm_firmware("spi"),
     shm_firmware("sram-profile"),
     shm_firmware("dma"),
-    shm_firmware("ring-dma"),
     Image("lab/uart-parity/instances/uart0.toml", "uart-parity", features("uart0")),
 ]
 

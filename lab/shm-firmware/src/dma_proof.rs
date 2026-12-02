@@ -15,42 +15,29 @@
 //!   channel must then copy the full block correctly. A last step writes `CH_ABORT` directly
 //!   (`DMAC_CHEN` high word, 0x01C) mid-transfer to confirm the 8-channel abort layout on HW
 //!   (`DMA_ABORT_RAW`): the enable bit must clear with `CH_ABORTED` set.
-#![cfg_attr(not(feature = "dma"), allow(unused_imports))]
 use crate::rp1;
 use crate::rp1::Proc1DmaChannels as Dma;
 use core::cell::UnsafeCell;
-#[cfg(feature = "dma")]
 use rp1_hal::timer::{Deadline, Duration, Timer, WaitTimer};
 use rp1_hal::{
     dma::{BusAddr, Channel, Error, Pool},
     log,
 };
 
-#[cfg(feature = "dma")]
 pub const WORDS: usize = 256;
-#[cfg(feature = "dma")]
 const TIMEOUT: rp1_hal::fugit::MicrosDurationU32 = rp1_hal::fugit::MicrosDurationU32::millis(100);
-#[cfg(feature = "dma")]
 #[repr(C, align(16))]
 struct Buf(UnsafeCell<[u32; WORDS]>);
-#[cfg(feature = "dma")]
 unsafe impl Sync for Buf {}
 /// Shared SRAM (DMA-visible). Only proc1 touches these, and only here.
-#[cfg(feature = "dma")]
 #[unsafe(link_section = ".shared")]
 static SRC: Buf = Buf(UnsafeCell::new([0; WORDS]));
-#[cfg(feature = "dma")]
 #[unsafe(link_section = ".shared")]
 static LOCAL: Local = Local(UnsafeCell::new([0; 2 * WORDS * 4]));
-#[cfg(feature = "dma")]
 #[repr(align(16))]
 struct Local(UnsafeCell<[u8; 2 * WORDS * 4]>);
-#[cfg(feature = "dma")]
 unsafe impl Sync for Local {}
 
-#[cfg(feature = "ring-dma")]
-const BIG_BYTES: usize = crate::ring_dma_protocol::STAGE_BYTES;
-#[cfg(not(feature = "ring-dma"))]
 const BIG_BYTES: usize = 4096;
 #[repr(C, align(16))]
 struct Big(UnsafeCell<[u8; BIG_BYTES]>);
@@ -59,43 +46,15 @@ unsafe impl Sync for Big {}
 #[unsafe(link_section = ".shared")]
 static BIG: Big = Big(UnsafeCell::new([0; BIG_BYTES]));
 
-/// The CPU stage stays reusable on every return from SlotCopy. The DMA engine reads a
-/// separate scratch pool whose claim can survive a wedged DMAC.
-#[cfg(feature = "ring-dma")]
-#[unsafe(link_section = ".shared")]
-static RING_SCRATCH: Scratch = Scratch(UnsafeCell::new([0; BIG_BYTES + 15]));
-#[cfg(feature = "ring-dma")]
-#[repr(align(16))]
-struct Scratch(UnsafeCell<[u8; BIG_BYTES + 15]>);
-#[cfg(feature = "ring-dma")]
-unsafe impl Sync for Scratch {}
-
-/// # Safety
-/// Call once on proc1. No code may independently access RING_SCRATCH during this epoch.
-#[cfg(feature = "ring-dma")]
-pub unsafe fn ring_scratch() -> Pool<1> {
-    Pool::new(unsafe { &mut *RING_SCRATCH.0.get() }).unwrap()
-}
-
-/// # Safety
-/// Only between commands, with no surviving borrow or DMA access to BIG.
-#[cfg(feature = "ring-dma")]
-pub unsafe fn ring_stage() -> &'static mut [u8] {
-    unsafe { &mut *BIG.0.get() }
-}
-#[cfg(feature = "dma")]
 fn now() -> u32 {
     unsafe { (0x400a_c028 as *const u32).read_volatile() }
 }
-#[cfg(feature = "dma")]
 pub const fn pattern(i: usize, seed: u32) -> u32 {
     (i as u32).wrapping_mul(0x9e37_79b9) ^ seed
 }
-#[cfg(feature = "dma")]
 fn src() -> *mut u32 {
     SRC.0.get().cast()
 }
-#[cfg(feature = "dma")]
 fn fill(p: *mut u32, seed: u32) {
     for i in 0..WORDS {
         unsafe { p.add(i).write_volatile(pattern(i, seed)) };
@@ -132,7 +91,6 @@ fn code(r: Result<(), Error>) -> u32 {
 
 /// Boot SRAM -> SRAM proof on channel 0: every byte of the copy and the untouched tail.
 /// Logs `DMA_SRAM_PASS` when every size copied exactly.
-#[cfg(feature = "dma")]
 #[inline(never)]
 pub fn sram(dma: &mut Dma) -> Result<(), Error> {
     // SAFETY: the boot proof is the sole owner of this reservation, and runs exactly once.
@@ -214,7 +172,6 @@ pub fn sram(dma: &mut Dma) -> Result<(), Error> {
 }
 
 /// One block of `bytes` from SRC to `dst` on `ch`, `n` times; elapsed µs or the first error.
-#[cfg(feature = "dma")]
 fn repeat<const N: u8>(
     ch: &mut Channel<N>,
     dst: BusAddr,
@@ -230,7 +187,6 @@ fn repeat<const N: u8>(
     Ok(now().wrapping_sub(t))
 }
 
-#[cfg(feature = "dma")]
 fn raw_copy<const N: u8>(
     channel: &mut Channel<N>,
     src: BusAddr,
@@ -243,10 +199,9 @@ fn raw_copy<const N: u8>(
     unsafe { channel.start_raw(src, dst, len) }?.wait_polling(end)
 }
 
-/// Pre-generated single-block control for the ring batch sizes, on the same channel 1.
+/// Pre-generated SRAM-to-DDR copies on channel 1, with readback after each size.
 /// Offset 8 forces 8-byte beats; aligned even-length blocks also exercise 16-byte beats.
-#[cfg(feature = "dma")]
-fn ring_raw(dma: &mut Dma, data: *mut u32) -> bool {
+fn verify_raw_blocks(dma: &mut Dma, data: *mut u32) -> bool {
     // SAFETY: command 16 exclusively owns BIG and the bulk block until its response.
     let src = BIG.0.get().cast::<u8>();
     for i in 0..BIG_BYTES {
@@ -309,7 +264,6 @@ fn ring_raw(dma: &mut Dma, data: *mut u32) -> bool {
 
 /// Command 16. `data` = M3 pointer of the bulk block data (1 MiB, outbound window), `phys` =
 /// its host physical address. Returns (errors, results for request[8..16]).
-#[cfg(feature = "dma")]
 #[inline(never)]
 pub fn ddr(
     dma: &mut Dma,
@@ -324,11 +278,11 @@ pub fn ddr(
         Err(_) => return (1, out),
     };
     let direct = BusAddr::host_phys(phys);
-    if !ring_raw(dma, data) {
+    if !verify_raw_blocks(dma, data) {
         return (1, out);
     }
     fill(src(), seed);
-    // Small-transfer latency (the ring case): 16 B and 512 B blocks, 1000 each, ATU window.
+    // Small-transfer latency: 16 B and 512 B blocks, 1000 each, ATU window.
     for (slot, bytes) in [(0, 16u32), (1, 512)] {
         match repeat(&mut dma.ch0, atu, bytes, 1000) {
             Ok(us) => out[slot] = us,
@@ -426,14 +380,11 @@ pub fn ddr(
     (errors, out)
 }
 
-#[cfg(feature = "dma")]
 const CANARY: u32 = 0xa5a5_a5a5;
-#[cfg(feature = "dma")]
 const fn big(i: usize) -> u8 {
     ((i * 13 + 1) % 0xa5) as u8
 }
 /// Canary-fills the first `BIG_BYTES` of the DDR block (CPU posted writes, completed).
-#[cfg(feature = "dma")]
 fn canary(data: *mut u32) {
     for w in 0..BIG_BYTES / 4 {
         unsafe { data.add(w).write_volatile(CANARY) };
@@ -442,7 +393,6 @@ fn canary(data: *mut u32) {
 }
 /// DDR bytes `1..BIG_BYTES - 1` against BIG: (copied prefix length, canary bytes missing after
 /// the prefix, guard bytes 0 / BIG_BYTES - 1 changed, FNV hash of the whole range).
-#[cfg(feature = "dma")]
 fn inspect(data: *mut u32) -> (u32, u32, u32, u32) {
     let (mut copied, mut tail_bad, mut guard_bad, mut hash) = (0u32, 0u32, 0u32, 0x811c_9dc5u32);
     let mut in_prefix = true;
@@ -463,13 +413,11 @@ fn inspect(data: *mut u32) -> (u32, u32, u32, u32) {
     }
     (copied, tail_bad, guard_bad, hash)
 }
-#[cfg(feature = "dma")]
 fn chen() -> u32 {
     unsafe { (0x4018_8018 as *const u32).read_volatile() }
 }
 /// Cancellation proof on channel 2 (4-beat FIFO): byte-wide SRAM -> DDR (ATU window), so the
 /// block is slow enough to be cancelled mid-way. Logs `DMA_ABORT_PASS` or `DMA_ABORT_FAIL`.
-#[cfg(feature = "dma")]
 #[inline(never)]
 fn abort(dma: &mut Dma, wait: &mut WaitTimer, data: *mut u32, atu: BusAddr) -> bool {
     let b = BIG.0.get().cast::<u8>();
@@ -591,7 +539,6 @@ fn abort(dma: &mut Dma, wait: &mut WaitTimer, data: *mut u32, atu: BusAddr) -> b
 
 /// Register-layout probe: `CH_ABORT` for channel 2 at `DMAC_CHEN[39:32]` (+ write enable at
 /// `[47:40]`) only, no suspend/disable. Then the Transfer is dropped (finds the channel idle).
-#[cfg(feature = "dma")]
 fn raw_abort(
     dma: &mut Dma,
     wait: &mut WaitTimer,
@@ -672,7 +619,6 @@ fn raw_abort(
 }
 
 /// Explicit polling for the raw register control, isolated from the bounded HAL stop path.
-#[cfg(feature = "dma")]
 fn wait_raw_abort_polling() -> Result<(), Error> {
     const CHANNEL: u32 = 1 << 2;
     let end = Deadline::after(Duration::micros(200))?;
