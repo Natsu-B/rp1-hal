@@ -372,15 +372,30 @@ fn word(w: &AtomicU32) -> usize {
 const NOP: u32 = u32::MAX;
 
 /// (turns, fine) of `core` for the requested delay `c` (cycles of proc0 behind proc1).
-fn delay_of(c: i32, core: usize) -> (u32, u32) {
+fn delay_of(c: i32, core: usize, k: u32) -> (u32, u32) {
     let mine = if core == 0 { c } else { -c };
-    let cycles = mine.max(0) as u32;
+    // proc1 also waits a dither of 0..31 cycles drawn from the trial number. Without it the
+    // phase was a fixed function of c (the start handshake's phase follows the previous trials),
+    // so the same c always gave the same phase and some phases never occurred (second
+    // diagnostic: a 6-cycle gap every 26 cycles). The phase is measured, so the dither only
+    // spreads it.
+    let dither = if core == 1 { dither(k) } else { 0 };
+    let cycles = mine.max(0) as u32 + dither;
     (BASE + cycles / 4, cycles % 4)
+}
+
+/// 0..31 from the trial number (a xorshift step): the same on every run, independent of c.
+fn dither(k: u32) -> u32 {
+    let mut x = k.wrapping_mul(0x9e37_79b9) | 1;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    x >> 27
 }
 
 /// This core's role in a trial. `x_core` is X's core.
 fn play(kind: u32, x_core: usize, me: usize, k: u32, c: i32) -> Ctx {
-    let (turns, fine) = delay_of(c, me);
+    let (turns, fine) = delay_of(c, me, k);
     let mut ctx = Ctx {
         marker: word(&ORDER.marker[x_core]) as u32,
         flag: word(&ORDER.flag[x_core]) as u32,

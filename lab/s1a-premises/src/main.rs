@@ -116,8 +116,9 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     alarm.clear_interrupt();
     let mut line = p.irq.TIMER_0.into_line();
     log!(
-        "S1P_START core=0 clk_hz={} ctrl22={:#x}\n",
+        "S1P_START core=0 clk_hz={} uart_hz={} ctrl22={:#x}\n",
         clocks.sys().raw(),
+        clocks.uart().raw(),
         read(CTRL22)
     )
     .ok();
