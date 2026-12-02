@@ -20,7 +20,8 @@ Supply `CARGO_TARGET_DIR`, `ROOTFS`, `INITRAMFS`, `STOCK_BOOT`,
 needs `CM5_HACK_ROOT`, `TFTP_DIR`, `PM_CAPTURE` (the RealOS continuous
 capture helpers), and `PM_RESTORE_TUPLE` (the pinned normal boot manifest).
 For a diagnostic, supply the bench lock in `PM_LOCK` and the serial device
-paths in `LINUX_UART`, `RP1_UART` and `ESP32_PORT`.
+paths in `LINUX_UART`, `RP1_UART` and `ESP32_PORT`. Set
+`PM_DIAGNOSTIC_ROUND` to append a round number to the campaign directory name.
 The dry run takes `PM_RESTORE_BOOT` to seed its temporary TFTP directory.
 
 ```sh

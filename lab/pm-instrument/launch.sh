@@ -7,6 +7,7 @@ repo=$(git -C "$src" rev-parse --show-toplevel)
 : "${TFTP_DIR:?}" "${ROOTFS:?}" "${KERNEL_RELEASE:?}"
 mode=${1:?diagnostic or dry-run}
 [[ $# == 1 && ( $mode == diagnostic || $mode == dry-run ) ]]
+campaign_name=pm-$mode
 if [[ $mode == dry-run ]]; then
     : "${PM_DRY_ROOT:?}" "${PM_DRY_STUBS:?}"
     [[ $(realpath "$CM5_HACK_ROOT") == "$(realpath "$PM_DRY_ROOT")" &&
@@ -18,6 +19,8 @@ if [[ $mode == dry-run ]]; then
     export LINUX_UART="$CM5_HACK_ROOT/uart10" RP1_UART="$CM5_HACK_ROOT/uart0" ESP32_PORT="$CM5_HACK_ROOT/esp32"
 else
     : "${PM_LOCK:?}" "${LINUX_UART:?}" "${RP1_UART:?}" "${ESP32_PORT:?}"
+    campaign_name+=${PM_DIAGNOSTIC_ROUND:-}
+    [[ $campaign_name =~ ^pm-diagnostic[0-9]*$ ]]
 fi
 head=$(git -C "$repo" rev-parse HEAD)
 test -z "$(git -C "$repo" status --porcelain)"
@@ -50,7 +53,7 @@ if [[ $mode == diagnostic ]] && ! mkdir "$ledger/diagnostic.claim"; then
     exit 3
 fi
 mkdir "$record"
-campaign=$CM5_HACK_ROOT/logs/$(date +%Y%m%d-%H%M%S)-pm-$mode
+campaign=$CM5_HACK_ROOT/logs/$(date +%Y%m%d-%H%M%S)-$campaign_name
 mkdir "$campaign"
 cp "$src"/{launch.sh,package.sh,run.sh,verify.py} "$PM_TASK"/{HW-BOUNDS.md,HW-BOUNDS.sha256,PM-DESIGN.md} "$campaign/"
 mkdir "$campaign/capture"
