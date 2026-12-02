@@ -812,7 +812,7 @@ fn scmi_serving_core_is_wired_by_the_generated_code() {
         "Scmi::<::rp1_rt::Proc1>::__start(::rp1_hal::scmi::Priority::Seven, &mut wait_timer) },\nwait_timer,",
         "unsafe fn new() -> Self { let mut wait_timer = unsafe { ::rp1_hal::timer::WaitTimer::__bind::<2, 28, 1>(",
         "__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8)",
-        "else { unsafe { ::rp1_hal::scmi::__vector::proc0_parked() } }",
+        "} else {\n        // proc0 tells a waiting proc1 that this epoch's start will not finish.\n        unsafe { ::rp1_hal::scmi::__vector::proc0_parked() }",
         "InitError<::rp1_hal::platform::ScmiNotReady>",
         r#"export_name = "__rp1_scmi_relay")]
 #[::rp1_rt::resident(isram)]"#,
