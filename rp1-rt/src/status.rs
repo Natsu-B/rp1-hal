@@ -244,12 +244,34 @@ fn finish(
         field(core, s::AUX).store(aux, Relaxed);
         write_file(core);
         barrier();
-        field(core, s::STATE).store(state.word(), Relaxed);
-        barrier();
+        publish_state(core, state);
         #[cfg(any(test, feature = "link-wake"))]
         terminal_event(core);
     });
 }
+
+/// The terminal state, complete in SRAM when this returns.
+#[cfg(not(feature = "safety"))]
+#[inline(always)]
+fn publish_state(core: u32, state: CoreState) {
+    field(core, s::STATE).store(state.word(), Relaxed);
+    barrier();
+}
+/// With the safety outputs, the state goes through their gate: state, DSB, then FORCE
+/// (`rp1_proto::safety::gate::end`). The declaration's generated code defines the hook.
+#[cfg(feature = "safety")]
+#[inline(always)]
+fn publish_state(core: u32, state: CoreState) {
+    unsafe extern "Rust" {
+        fn __rp1_safety_end(core: u32, state: u32);
+    }
+    unsafe { __rp1_safety_end(core, state.word()) }
+}
+
+/// Generated code of a `[package.metadata.rp1.safety]` declaration requires this feature.
+#[cfg(feature = "safety")]
+#[doc(hidden)]
+pub const __REQUIRES_SAFETY: () = ();
 
 #[cfg(any(test, feature = "link-wake"))]
 #[inline(always)]
@@ -302,6 +324,35 @@ mod tests {
 
     pub(super) fn read(core: u32, offset: usize) -> u32 {
         field(core, offset).load(Relaxed)
+    }
+
+    #[cfg(feature = "safety")]
+    std::thread_local! {
+        /// With `safety`: the core's details as the hook saw them, when it was called.
+        static SAFETY_END: core::cell::Cell<Option<(u32, u32, u32)>> = const { core::cell::Cell::new(None) };
+    }
+    /// The hook as generated code defines it: here only the state store of the gate's `end`.
+    #[cfg(feature = "safety")]
+    #[unsafe(no_mangle)]
+    fn __rp1_safety_end(core: u32, state: u32) {
+        SAFETY_END.with(|end| end.set(Some((core, state, read(core, s::REASON)))));
+        field(core, s::STATE).store(state, Relaxed);
+    }
+
+    #[cfg(feature = "safety")]
+    #[test]
+    fn with_safety_the_state_goes_through_the_hook_after_the_details() {
+        let _page = PAGE_LOCK.lock().unwrap();
+        start(1);
+        finish(1, CoreState::Panicked, 7, 0, 0, clear_file);
+        assert_eq!(
+            SAFETY_END.with(|end| end.take()),
+            Some((1, CoreState::Panicked.word(), 7))
+        );
+        assert_eq!(read(1, s::STATE), CoreState::Panicked.word());
+        // A terminal state is final: no second call.
+        finish(1, CoreState::Fault, 6, 0, 0, clear_file);
+        assert_eq!(SAFETY_END.with(|end| end.take()), None);
     }
     pub(super) fn file(core: u32) -> std::string::String {
         let words = core::array::from_fn(|i| read(core, s::FILE + 4 * i));
