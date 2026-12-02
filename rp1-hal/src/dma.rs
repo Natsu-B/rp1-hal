@@ -730,7 +730,8 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
 
     /// IRQ40 can still bring new evidence for this block.
     fn expects_irq(&self) -> bool {
-        matches!(*self.state, State::Active | State::Stopping) && !Irq::<CORE>::is_final(self.n)
+        matches!(*self.state, State::Active | State::Stopping)
+            && !Irq::<CORE>::signal_closed(self.n)
     }
 
     /// Poll once for an IRQ, or a bounded number of times if no IRQ can follow.

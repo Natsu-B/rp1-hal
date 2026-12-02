@@ -89,14 +89,16 @@ impl Fixture {
     }
 
     fn irq(&mut self) -> u16 {
-        dispatch_pending(self.io.read(BASE + common::INTSTATUS) as u8, |n| {
-            let delivery =
-                self.dispatch.channels[n as usize].fire(&mut self.io, channel_base(n))?;
-            if let Some(waker) = delivery.waker {
-                waker.wake();
-            }
-            delivery.phase
-        })
+        dispatch_pending(
+            self.io.read(BASE + common::INTSTATUS) as u8,
+            |n, pending| {
+                let delivery = self.dispatch.fire(&mut self.io, n, pending)?;
+                if let Some(waker) = delivery.waker {
+                    waker.wake();
+                }
+                delivery.phase
+            },
+        )
     }
 }
 
@@ -275,14 +277,14 @@ fn terminal_after_arm_wakes_the_subscriber() {
 fn only_the_deadline_and_a_retained_notification_probe_the_device() {
     for _ in 0..10 {
         assert_eq!(
-            notice_probe(false, || false, || panic!("spurious SEV")),
-            None::<()>
+            notice_probe(false, || Ok(false), || panic!("spurious SEV")),
+            None::<Result<(), Error>>
         );
     }
     for (final_probe, progress) in [(true, false), (false, true), (true, true)] {
         assert_eq!(
-            notice_probe(final_probe, || progress, || Some(42)),
-            Some(42)
+            notice_probe(final_probe, || Ok(progress), || Some(Ok(42))),
+            Some(Ok(42))
         );
     }
 }
@@ -297,7 +299,7 @@ fn deadline_observation_can_retire_a_racing_completion() {
     assert_eq!(
         notice_probe(
             true,
-            || false,
+            || Ok(false),
             || observe::<POLLING>(&mut f.io, 0, &mut state, &mut status)
         ),
         Some(Ok(()))
@@ -427,7 +429,7 @@ fn start(io: &mut Fake, n: u8, state: &mut State) {
 
 /// Run the ISR for one channel and return what it reports to the fixture hook.
 pub(in crate::dma) fn isr(io: &mut Fake, n: u8) -> Option<Phase> {
-    let delivery = Irq::<0>::channel(n, |channel| channel.fire(io, channel_base(n)))??;
+    let delivery = Irq::<0>::with(|state| state.fire(io, n, &mut 0))??;
     if let Some(waker) = delivery.waker {
         waker.wake();
     }
@@ -531,6 +533,82 @@ fn a_dropped_await_is_not_woken_and_a_forgotten_one_is_replaced() {
     assert_eq!((dropped_count.get(), forgotten_count.get()), (0, 0));
     assert_eq!(waiting.wakes(), 1);
     assert_eq!(waiting.poll(|| raw.step(&mut io)), Poll::Ready(Ok(())));
+}
+
+#[test]
+fn a_stuck_first_w1c_cannot_keep_irq40_asserted() {
+    let _slot = slot();
+    let mut io = held();
+    let (n, peer) = (6, 7);
+    let mut state = State::Idle;
+    let mut peer_state = State::Idle;
+    start(&mut io, n, &mut state);
+    start(&mut io, peer, &mut peer_state);
+    let mut raw = ManuallyDrop::new(RawTransfer::<0>::new(n, &mut state));
+    let mut peer_raw = ManuallyDrop::new(RawTransfer::<0>::new(peer, &mut peer_state));
+    let mut waiting = Await::new(n);
+    let mut peer_wait = Await::new(peer);
+    assert_eq!(waiting.poll(|| raw.step(&mut io)), Poll::Pending);
+    assert_eq!(peer_wait.poll(|| peer_raw.step(&mut io)), Poll::Pending);
+
+    io.refuse_ack = true;
+    io.stop(n, int::DMA_TFR_DONE);
+    assert_eq!(io.read(BASE + common::INTSTATUS), 1 << n);
+    assert!(isr(&mut io, n) == Some(Phase::Payload));
+    assert_eq!(
+        io.read(BASE + common::INTSTATUS),
+        0,
+        "IRQ40 would re-enter before thread mode"
+    );
+    assert_eq!(waiting.wakes(), 1);
+    assert_eq!(
+        waiting.poll(|| raw.step(&mut io)),
+        Poll::Ready(Err(Error::Recovering))
+    );
+    assert_eq!(*raw.state, State::Active);
+
+    // The failing channel still holds DONE when the other channel completes.
+    io.refuse_ack = false;
+    io.stop(peer, int::DMA_TFR_DONE);
+    assert_eq!(io.read(BASE + common::INTSTATUS), 1 << peer);
+    assert!(isr(&mut io, peer) == Some(Phase::Payload));
+    assert_eq!(peer_wait.wakes(), 1);
+    assert_eq!(
+        peer_wait.poll(|| peer_raw.step(&mut io)),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(raw.step(&mut io), Some(Ok(())));
+}
+
+#[test]
+fn an_unmaskable_stuck_channel_disables_irq40_and_notifies_waiters() {
+    let _slot = slot();
+    for active in [true, false] {
+        let mut f = Fixture::new(&[2, 5]);
+        let faulted = f.arm(2);
+        let other = f.arm(5);
+        f.io.refuse_ack = true;
+        if active {
+            f.io.regs
+                .insert(channel_base(2) + ch::INTSTATUS, int::SRC_DEC_ERR);
+        } else {
+            f.io.ignore_signal = true;
+            f.io.stop(2, int::DMA_TFR_DONE);
+        }
+        assert_eq!(f.irq(), 1 << 2);
+        assert_ne!(f.io.read(BASE + common::INTSTATUS), 0);
+        assert!(f.dispatch.line_faulted);
+        assert_ne!(f.channel(2).status, 0);
+        assert_eq!((faulted.get(), other.get()), (1, 1));
+        Irq::<0>::with(|state| *state = f.dispatch);
+        for n in [2, 5] {
+            let mut waiter = Waiter::<0>::new(n);
+            assert_eq!(
+                notice_probe(false, || waiter.progress(), || panic!("IRQ40 disabled")),
+                Some(Err::<(), _>(unavailable()))
+            );
+        }
+    }
 }
 
 #[test]
