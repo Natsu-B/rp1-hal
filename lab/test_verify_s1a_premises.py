@@ -37,7 +37,13 @@ def tick_lines(core, hold=(1900, 2100), preempt=60):
     return lines
 
 
-def order_lines(viol=None, detector=1, control=1, setup=0, below=None, missing=(), completed=1):
+# Smallest body cycles of the reversed rows: the gapped ones are longer by the gap.
+CYC = {"MP_SA_SWAP": 25, "MP_SA_SWAP_G16": 95, "MP_SA_SWAP_G64": 290, "R_SWAP": 40, "R_SWAP_G16": 110,
+       "R_SWAP_GAP": 300}
+
+
+def order_lines(viol=None, detector=1, control=1, setup=0, below=None, missing=(), completed=1,
+                cyc=CYC, masked=2600, rb_other=0):
     """The P2 lines; `viol` maps (row, dir) to a violation count, `below` (row, dir) to the
     phase bins under the minimum, `missing` lists (row, dir) left out."""
     viol, below = viol or {}, below or {}
@@ -50,18 +56,19 @@ def order_lines(viol=None, detector=1, control=1, setup=0, below=None, missing=(
         for d in V.DIRS:
             if (name, d) in missing:
                 continue
-            n = viol.get((name, d), control if name.endswith("_CTL") else detector
-                         if name.endswith("_SWAP") or name.endswith("_GAP") else 0)
+            n = viol.get((name, d), control if name.endswith("_CTL") else detector if "_SWAP" in name else 0)
             flagged |= n > 0 and name in ("MP_SA", "MP_AS", "MP_AF", "R", "EV")
             lines.append(f"S1P_ORDER row={name} dir={d} trials={trials} setup={setup} viol={n}"
                          f" first_viol_phase={-3 if n else 0} first_viol_trial={7 if n else 0}"
-                         f" viol_phase={'-3..4' if n else '0..-1'} gap_x_insn=0 gap_y_insn=0 x_cyc_min=4 x_cyc_max=40")
+                         f" viol_phase={'-3..4' if n else '0..-1'} gap_x_insn=0 gap_y_insn=0"
+                         f" x_cyc_min={cyc.get(name, 30)} x_cyc_max=90 y_cyc_min={cyc.get(name, 30)} y_cyc_max=90")
+            lines.append(f"S1P_MASKED row={name} dir={d} max_cyc={masked} sum_cyc=1 elapsed_cyc=4 duty_ppm=250000")
             b = below.get((name, d), 0)
             lines.append(f"S1P_PHASE row={name} dir={d} window=200 min_hits={3 if b else 70} below={b}"
                          f" empty=0 out=0 need=16")
             if name.startswith("R"):
                 lines.append(f"S1P_ORDER_R row={name} dir={d} fo=20000 fn=9000 un={trials - 29000 - n} uo={n}"
-                             f" other=0 fo_phase=-200..-20 fn_phase=-40..30 un_phase=10..200 uo_phase=0..-1")
+                             f" other=0 rb_other={rb_other if name == 'R' else 0} fo_phase=-200..-20 fn_phase=-40..30 un_phase=10..200 uo_phase=0..-1")
             else:
                 lines.append(f"S1P_ORDER_MP row={name} dir={d} covered=30000 lost=0")
     lines.append(f"S1P_ORDER_END rows=44 offsets=257 reps=192 completed={completed} flagged={int(flagged or setup > 0)}")
@@ -77,9 +84,26 @@ def uart_lines(**order):
                "S1P_END groups=4 completed=4 flagged=0"])
 
 
+def trace(n, start=100.0, long=(), lost=0):
+    """A client trace of `n` transfers 10 ms apart, 0.2 ms each; `long` maps index -> ms."""
+    out = ["# tracer: nop", "#"]
+    long = dict(long)
+    for i in range(n):
+        begin = start + i * 0.010
+        end = begin + long.get(i, 0.2) / 1000
+        out.append(f"   python3-77 [001] ..... {begin:.6f}: scmi_xfer_begin: pt=14 msg_id=06 seq={i:04X}"
+                   f" transfer_id={i:X} poll=0")
+        out.append(f"   python3-77 [001] ..... {end:.6f}: scmi_xfer_end: pt=14 msg_id=06 seq={i:04X}"
+                   f" transfer_id={i:X} s=0")
+    out += ["# cpu0", "# entries: 0", f"# overrun: {lost}", "# commit overrun: 0", "# dropped events: 0"]
+    return "\n".join(out) + "\n"
+
+
 def console(reads=(40, 40, 1500, 20), before=57, after=None,
-            dmesg="[    3.7] arm-scmi arm-scmi.1.auto: SCMI max-rx-timeout: 30ms\n", replies=None):
-    after = before + sum(reads) + 3 if after is None else after
+            dmesg="[    3.7] arm-scmi arm-scmi.1.auto: SCMI max-rx-timeout: 30ms\n", replies=None,
+            traced=False, slow=None, rate=48_000_000):
+    """`slow` = (row, index, wall_ms, transfer_ms): one slow read and its transfer."""
+    after = before + sum(reads) if after is None else after
     replies = replies or {}
     status = "RP1_STATUS epoch=2 shm=NotRequested shm_generation=0 pcie=Up scmi=Serving(requests={})\n" \
              "RP1_CORE core=0 state=Running reason=0\nRP1_CORE core=1 state=Running reason=0\n"
@@ -87,8 +111,19 @@ def console(reads=(40, 40, 1500, 20), before=57, after=None,
              "dmesg.txt": dmesg,
              "row-255.txt": f"S1P_REPLY row=255 {replies.get(255, 'completed=1 flagged=0')}\n"}
     for row, n in zip(V.CLIENT_ROWS, reads):
-        files[f"row-{row}.txt"] = (f"S1P_SCMI row={row} reads={n} errors=0 max_ms=1.250\n"
+        start = 100.0 * row
+        text, wall, over = "", 1.250, 0
+        if slow and slow[0] == row:
+            wall, over = slow[2], int(slow[2] > 30)
+            text = (f"S1P_SCMI_SLOW row={row} ms={slow[2]:.3f} open_ms=0.040 read_ms={slow[2] - 0.1:.3f}"
+                    f" mono={start + slow[1] * 0.010 - 0.0001:.6f}\n")
+        files[f"row-{row}.txt"] = (text + f"S1P_SCMI row={row} reads={n} errors=0 max_ms={wall:.3f}"
+                                   f" over_30ms={over} max_open_ms=0.040 max_read_ms=1.200"
+                                   f" rate_min={rate} rate_max={rate}\n"
                                    f"S1P_REPLY row={row} {replies.get(row, 'completed=1 flagged=0')}\n")
+        if traced:
+            long = {slow[1]: slow[3]} if slow and slow[0] == row else {}
+            files[f"trace-row-{row}.txt"] = trace(n, start, long)
     return files
 
 
@@ -125,7 +160,8 @@ class Verify(unittest.TestCase):
     def test_all_shapes_proven_is_a_pass(self):
         out, result = self.run_case()
         self.assertEqual(result, "PASS", out)
-        self.assertIn("S1P_VERIFY result=PASS p1=PASS p2=PASS scmi=PASS faults=0 end=1", out)
+        self.assertIn("S1P_VERIFY result=PASS p1=PASS p2=PASS scmi=PASS faults=0 scmi_line=old"
+                      " scmi_wall_over_30ms=0 end=1", out)
 
     def test_a_quiet_control_leaves_the_premise_unproven(self):
         out, result = self.run_case(lines=uart_lines(control=0))
@@ -178,7 +214,7 @@ class Verify(unittest.TestCase):
         files = console(replies={2: "completed=0 flagged=0"})
         out, result = self.run_case(lines=lines, files=files)
         self.assertEqual(result, "FAIL", out)
-        self.assertRegex(out, r"S1P_VERIFY result=FAIL p1=\w+ p2=PASS scmi=PASS faults=2 end=1")
+        self.assertRegex(out, r"S1P_VERIFY result=FAIL p1=\w+ p2=PASS scmi=PASS faults=2 .*end=1")
         # A reply that did not complete is a fault on its own.
         out, result = self.run_case(files=console(replies={4: "completed=0 flagged=0"}))
         self.assertEqual(result, "FAIL")
@@ -268,6 +304,70 @@ class Verify(unittest.TestCase):
         v7 = HERE / "i2c-target/verify-v7.py"
         for name in ("booted_uart0", "clean", "jsonl", "ANSI"):
             self.assertEqual(function(HERE / "s1a-premises/verify.py", name), function(v7, name), name)
+
+
+class Revision3(unittest.TestCase):
+    run_case = Verify.run_case
+
+    def test_the_trace_line_passes_and_names_itself(self):
+        out, result = self.run_case(files=console(traced=True))
+        self.assertEqual(result, "PASS", out)
+        self.assertIn("scmi_line=trace scmi_wall_over_30ms=0", out)
+
+    def test_a_transfer_of_30_ms_fails(self):
+        out, result = self.run_case(files=console(traced=True, slow=(3, 1499, 31.0, 30.5)))
+        self.assertEqual(result, "FAIL", out)
+        self.assertIn("a transfer of 30 ms or more", out)
+
+    def test_a_slow_read_with_a_short_transfer_is_linux_side(self):
+        out, result = self.run_case(files=console(traced=True, slow=(3, 1499, 99.956, 0.3)))
+        self.assertEqual(result, "PASS", out)
+        self.assertIn("scmi_wall_over_30ms=1", out)
+        self.assertIn("S1P_SCMI_WALL row=3 read_ms=99.956 transfer_ms=0.300 (Linux side)", out)
+
+    def test_without_the_trace_the_old_line_judges(self):
+        out, result = self.run_case(files=console(slow=(3, 1499, 99.956, 0.3)))
+        self.assertEqual(result, "FAIL", out)
+        self.assertIn("scmi_line=old scmi_wall_over_30ms=1", out)
+        # A trace of only some rows is no trace: the old line.
+        files = console(traced=True, slow=(3, 1499, 99.956, 0.3))
+        del files["trace-row-4.txt"]
+        self.assertIn("scmi_line=old", self.run_case(files=files)[0])
+
+    def test_the_other_scmi_items(self):
+        files = console(traced=True)
+        files["trace-row-2.txt"] = trace(39, 200.0)
+        self.assertEqual(self.run_case(files=files)[1], "FAIL")
+        self.assertEqual(self.run_case(files=console(traced=True, rate=0))[1], "FAIL")
+        self.assertEqual(self.run_case(files=console(traced=True, after=57 + 1600 + 1))[1], "FAIL")
+        self.assertEqual(self.run_case(lines=uart_lines(masked=400_001), files=console(traced=True))[1], "FAIL")
+        dmesg = "arm-scmi arm-scmi.1.auto: Timeout waiting for a free TX channel !\n"
+        self.assertEqual(self.run_case(files=console(dmesg=dmesg))[1], "FAIL")
+
+    def test_a_silent_af_detector_invalidates_af(self):
+        out, result = self.run_case(lines=uart_lines(viol={("MP_AF_SWAP", "10"): 0}))
+        self.assertEqual(result, "UNPROVEN")
+        self.assertIn("shape=AF dir=10 status=INVALID", out)
+
+    def test_sa_and_r_use_the_smallest_gap_that_fired(self):
+        lines = uart_lines(control=0, viol={("MP_SA_SWAP", "01"): 0, ("MP_SA_SWAP_G16", "01"): 0,
+                                            ("R_SWAP", "10"): 0})
+        out, result = self.run_case(lines=lines)
+        self.assertEqual(result, "UNPROVEN")
+        # SA: G16 silent, G64 fired: 290 - 25 cycles (X side). R: G16 fired: 110 - 40 (Y side).
+        self.assertIn("shape=SA dir=01 status=UNPROVEN(res=265)", out)
+        self.assertIn("detector=MP_SA_SWAP_G64", out)
+        self.assertIn("shape=R dir=10 status=UNPROVEN(res=70)", out)
+        self.assertIn("shape=AS dir=01 status=UNPROVEN ", out)
+        lines = uart_lines(control=0, viol={(k, "01"): 0 for k in ("MP_SA_SWAP_G16", "MP_SA_SWAP_G64")})
+        self.assertIn("shape=SA dir=01 status=INVALID", self.run_case(lines=lines)[0])
+        # A firing control keeps the meaning of PROVEN and PASS.
+        self.assertEqual(self.run_case()[1], "PASS")
+
+    def test_a_readback_that_is_neither_word_fails(self):
+        out, result = self.run_case(lines=uart_lines(rb_other=1))
+        self.assertEqual(result, "FAIL")
+        self.assertIn("p2_readback_other=2", out)
 
 
 if __name__ == "__main__":

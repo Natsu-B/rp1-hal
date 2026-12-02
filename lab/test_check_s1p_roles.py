@@ -10,8 +10,10 @@ C = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(C)
 
 # As objdump prints the shared prologue (up to stamp 0) and epilogue of the built roles.
+# Every line is 4 bytes in this synthetic listing, so every address is word-aligned.
 PROLOGUE = ["stmdb\tsp!, {r4, r5, r6, r7, r8, r9, sl, fp, lr}", "ldr\tr1, [r0, #0]", "ldr.w\tr8, [r0, #4]",
-            "subs.w\tsl, sl, #1", "bne.n\t10000106 <x+0x22>", "mov\tip, ip", "ldr.w\tip, [r7]"]
+            "subs.w\tsl, sl, #1", "bne.n\t10000106 <x+0x22>", "tbb\t[pc, fp]", ".word\t0x05040302",
+            "mov.w\tip, ip", "mov.w\tip, ip", "mov.w\tip, ip", "ldr.w\tip, [r7]"]
 EPILOGUE = ["ldr.w\tsl, [r7]", "str.w\tip, [r0, #40]\t@ 0x28", "str.w\tsl, [r0, #44]\t@ 0x2c",
             "ldmia.w\tsp!, {r4, r5, r6, r7, r8, r9, sl, fp, pc}"]
 
@@ -58,6 +60,19 @@ class Roles(unittest.TestCase):
     def test_a_different_prologue_fails(self):
         body = PROLOGUE[:-2] + ["ldr.w\tip, [r7]"] + EPILOGUE
         self.assertRegex(C.check(objdump(text_of={"s1p_y_r": body})), "prologue")
+
+    def test_an_unaligned_stamp_fails(self):
+        text = objdump()
+        lines = text.splitlines()
+        # Shift every instruction of s1p_x_r after the sled by one halfword.
+        start = lines.index(next(line for line in lines if line.endswith("<s1p_x_r>:")))
+        for i in range(start + 1, len(lines)):
+            if not lines[i].strip():
+                break
+            address, rest = lines[i].split(":", 1)
+            if int(address, 16) - int(lines[start][:8], 16) >= 4 * (len(PROLOGUE) - 1):
+                lines[i] = f"{int(address, 16) + 2:8x}:{rest}"
+        self.assertRegex(C.check("\n".join(lines)), "s1p_x_r: ldr r12,\\[r7\\] at .* not word-aligned")
 
     def test_a_role_outside_isram_or_missing_fails(self):
         self.assertRegex(C.check(objdump(base=0x2000_0000)), "not in ISRAM")
