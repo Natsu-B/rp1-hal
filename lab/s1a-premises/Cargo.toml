@@ -1,0 +1,36 @@
+[package]
+name = "s1a-premises"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "s1a-premises"
+test = false
+bench = false
+
+[dependencies]
+rp1-hal = { path = "../../rp1-hal" }
+rp1-proto = { path = "../../rp1-proto" }
+rp1-rt = { path = "../../rp1-rt" }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }
+
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+# Both cores take SysTick (P1) and one alarm line each, used only as a software-pended
+# interrupt at a chosen priority (never armed). GPIO12 is the pin whose CTRL and PADS words
+# both cores store in P2; GPIO22, joined to it by the bench's 1 kΩ loopback, is claimed only so
+# that nothing else drives it and is kept an input.
+[package.metadata.rp1.proc0]
+gpio = [12, 22]
+timer = ["ALARM0"]
+systick = true
+
+[package.metadata.rp1.proc1]
+timer = ["ALARM1"]
+systick = true
