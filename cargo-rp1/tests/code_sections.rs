@@ -1,4 +1,5 @@
 //! `cargo rp1 check` decodes code only: fixtures linked with the firmware's own script.
+use object::{Object, ObjectSection, ObjectSymbol};
 use std::{
     ffi::OsStr,
     fs,
@@ -17,7 +18,7 @@ const LEAF: &str = "
     .thumb_func
 leaf:
     movw ip, #0x9999
-    movt ip, #0x2000
+    movt ip, #0x1000
     bx ip
     .size leaf, . - leaf
 ";
@@ -30,25 +31,46 @@ const IMAGE: &str = "
     .set __stack_margin0, 512
     .set __rp1_no_slot_mask_timing, 0
     .section .vectors.proc0,\"a\",%progbits
-    .space 64
-    .section .vectors.proc0.irq,\"a\",%progbits
-    .global __RP1_IRQS0
-__RP1_IRQS0: .word irq0
-    .weak irq0
-    .space 252
+    .word 0x10004000, __rp1_reset0
+    .rept 14
+    .word __rp1_reset0
+    .endr
     .section .vectors.proc1,\"a\",%progbits
-    .space 64
+    .word 0x10004000, __rp1_reset1
+    .rept 14
+    .word __rp1_reset0
+    .endr
     .section .vectors.proc1.irq,\"a\",%progbits
     .global __RP1_IRQS1
-__RP1_IRQS1: .space 256
+__RP1_IRQS1:
+    .rept 64
+    .word __rp1_default_irq
+    .endr
     .section .text.rp1_reset,\"ax\",%progbits
-    .global __rp1_reset0, __rp1_reset1
+    .global __rp1_reset0, __rp1_reset1, __rp1_default_irq
     .type __rp1_reset0,%function
     .thumb_func
 __rp1_reset0:
-__rp1_reset1:
-    b __rp1_reset1
+    b __rp1_reset0
     .size __rp1_reset0, . - __rp1_reset0
+    .thumb_set __rp1_reset1, __rp1_reset0
+    .thumb_set __rp1_default_irq, __rp1_reset0
+
+    .section .note.rp1,\"a\",%note
+    .incbin \"@NOTE@\"
+    .section .rp1.dtbo,\"a\",%progbits
+    .byte 0xd0, 0x0d, 0xfe, 0xed
+";
+const IRQS0: &str = "
+    .section .vectors.proc0.irq,\"a\",%progbits
+    .global __RP1_IRQS0
+    .ifndef irq0
+    .thumb_set irq0, __rp1_default_irq
+    .endif
+__RP1_IRQS0: .word irq0
+    .rept 63
+    .word __rp1_default_irq
+    .endr
 ";
 
 fn run(program: impl AsRef<OsStr>, args: &[&OsStr]) -> Vec<u8> {
@@ -63,10 +85,16 @@ fn run(program: impl AsRef<OsStr>, args: &[&OsStr]) -> Vec<u8> {
 /// function diverges, as a panic path does, so nothing returns before the data.
 fn link(dir: &Path, asm: &str, data: [u32; 4]) -> PathBuf {
     let [source, obj, elf] = ["fixture.rs", "fixture.o", "fixture.elf"].map(|name| dir.join(name));
+    let note = dir.join("note");
+    let declaration = toml::from_str("").unwrap();
+    let descriptor =
+        rp1_build::wire::descriptor("fixture", "0.1.0", &declaration, [0; 32], [0; 20]).unwrap();
+    fs::write(&note, rp1_build::wire::elf_note(&descriptor)).unwrap();
+    let image = IMAGE.replace("@NOTE@", note.to_str().unwrap());
     fs::write(
         &source,
         format!(
-            "#![no_std]\ncore::arch::global_asm!(r#\"{IMAGE}{asm}\"#);\n\
+            "#![no_std]\ncore::arch::global_asm!(r#\"{image}{asm}{IRQS0}\"#);\n\
              unsafe extern \"C\" {{ fn leaf(data: &[u32; 4]) -> !; }}\n\
              #[unsafe(no_mangle)] pub fn data() -> ! {{ unsafe {{ leaf(&{data:?}) }} }}\n"
         ),
@@ -127,6 +155,30 @@ fn check(elf: &Path) -> cargo_rp1::Result<usize> {
         OsStr::new("arm-none-eabi-objdump").as_ref(),
         0x2000_b000,
     )
+    .map(|(exclusives, _)| exclusives)
+}
+
+fn check_image(elf: &Path) -> cargo_rp1::Result<cargo_rp1::Report> {
+    cargo_rp1::check(elf, "arm-none-eabi-objdump".as_ref())
+}
+
+fn put_word(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn read_word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn symbol_offset(bytes: &[u8], name: &str) -> usize {
+    let file = object::File::parse(bytes).unwrap();
+    let symbol = file.symbols().find(|s| s.name() == Ok(name)).unwrap();
+    let (start, _) = file
+        .section_by_name(".symtab")
+        .unwrap()
+        .file_range()
+        .unwrap();
+    start as usize + symbol.index().0 * 16
 }
 
 fn rejected(asm: &str, data: [u32; 4]) -> String {
@@ -243,6 +295,94 @@ hidden:
 }
 
 #[test]
+fn proc1_reset_requires_a_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = link(dir.path(), LEAF, [0; 4]);
+    let mut bytes = fs::read(&elf).unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    let (start, _) = file
+        .section_by_name(".vectors")
+        .unwrap()
+        .file_range()
+        .unwrap();
+    let table = start as usize + 512;
+    put_word(&mut bytes, table + 7 * 4, 0);
+    fs::write(&elf, &bytes).unwrap();
+    assert_eq!(check(&elf).unwrap(), 0);
+    put_word(&mut bytes, table + 4, 0);
+    fs::write(&elf, &bytes).unwrap();
+    let error = check(&elf).unwrap_err().to_string();
+    assert!(error.contains("proc1 vector 1"), "{error}");
+}
+
+#[test]
+fn a_vector_requires_a_decoded_instruction_at_the_function_entry() {
+    let asm = format!(
+        "{LEAF}
+    .section .text.table,\"ax\",%progbits
+    .type table,%function
+    .thumb_func
+table:
+    .word 0x12345678
+    bx lr
+    .size table, . - table
+    .thumb_set irq0, table
+"
+    );
+    assert!(rejected(&asm, [0; 4]).contains("proc0 vector 16"));
+}
+
+#[test]
+fn a_function_symbol_must_fit_its_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let asm = format!("{LEAF}\n.global bad_leaf\n.thumb_set bad_leaf, leaf\n");
+    let elf = link(dir.path(), &asm, [0; 4]);
+    let original = fs::read(&elf).unwrap();
+    let offset = symbol_offset(&original, "bad_leaf");
+    for (field, value) in [(4, 0x2000_1001), (8, 0x1000)] {
+        let mut bytes = original.clone();
+        put_word(&mut bytes, offset + field, value);
+        fs::write(&elf, bytes).unwrap();
+        let error = check(&elf).unwrap_err().to_string();
+        assert!(
+            error.contains("function bad_leaf") && error.contains(".text"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_removed_isram_load_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let asm = format!(
+        "{LEAF}
+    .section .isram.text.start,\"ax\",%progbits
+    .type start,%function
+    .thumb_func
+start:
+    bx lr
+    .size start, . - start
+"
+    );
+    let elf = link(dir.path(), &asm, [0; 4]);
+    assert_eq!(check_image(&elf).unwrap().isram_bytes, 4);
+    let mut bytes = fs::read(&elf).unwrap();
+    let phoff = read_word(&bytes, 28) as usize;
+    let phnum = u16::from_le_bytes(bytes[44..46].try_into().unwrap());
+    let header = (0..usize::from(phnum))
+        .map(|i| phoff + i * 32)
+        .find(|&h| read_word(&bytes, h) == 1 && read_word(&bytes, h + 8) == 0x1000_0000)
+        .unwrap();
+    put_word(&mut bytes, header, 0);
+    fs::write(&elf, bytes).unwrap();
+    let error = check_image(&elf).unwrap_err().to_string();
+    assert!(
+        error.contains(".isram") && error.contains("PT_LOAD"),
+        "{error}"
+    );
+}
+
+#[test]
 fn alignment_fill_is_not_a_call() {
     // lld fills with 0xd4d4, which reads as `bmi` to 84 bytes before it.
     let asm = format!(
@@ -281,4 +421,22 @@ tail:
         .map(|(name, _)| name.as_str())
         .collect();
     assert_eq!(planned, ["leaf"]);
+
+    let mut bytes = fs::read(&elf).unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    let leaf = file.symbols().find(|s| s.name() == Ok("leaf")).unwrap();
+    let start = (leaf.address() & !1) as u32;
+    let end = start + leaf.size() as u32;
+    for (name, value) in [
+        ("__rp1_resident_text", start),
+        ("__rp1_resident_text_end", end),
+    ] {
+        let offset = symbol_offset(&bytes, name);
+        put_word(&mut bytes, offset + 4, value);
+    }
+    fs::write(&elf, bytes).unwrap();
+    let resident = check_image(&elf).unwrap().resident.unwrap();
+    assert!(resident.functions.contains("leaf"));
+    assert!(resident.calls_out.is_empty(), "{resident:?}");
+    assert!(resident.reached.is_empty(), "{resident:?}");
 }

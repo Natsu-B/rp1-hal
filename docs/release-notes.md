@@ -31,6 +31,9 @@ STATIC
   and `gate::release` read back every register right after storing it. `lease::Reason` adds
   `PinAudit` and `Clock`. `gate::report_trip_with` stores the caller's details of a report under its
   number, inside the report's PRIMASK section.
+- **Breaking. STATIC.** `cargo-rp1`'s `check_instructions` returns the exclusive instruction
+  count and the resident tally from one checked disassembly. The separate `resident` function
+  is internal. ELF checks require vectors and executable bytes to match the loader's placement.
 - **Breaking. STATIC.** rp1-hal implements embedded-io 0.7 only and no longer implements
   embedded-hal 0.2. The features `eh02`, `eh02-adc` and `embedded-io-07` are removed.
   Depend on `embedded-io = "0.7"` for the UART stream traits. For the nonblocking UART
