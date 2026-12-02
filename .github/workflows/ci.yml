@@ -67,6 +67,10 @@ jobs:
       - run: cargo clippy --locked -p rp1-proto --lib --features unstable-latest -- -D warnings
       # The unstable lease of the safety outputs; its tests run without the feature.
       - run: cargo clippy --locked -p rp1-proto --lib --features unstable-safety -- -D warnings
+      # The safety outputs of a `[package.metadata.rp1.safety]` declaration, and their lab hooks.
+      - run: cargo clippy --locked -p rp1-hal --all-targets --features safety -- -D warnings
+      - run: cargo clippy --locked -p rp1-hal --all-targets --features safety,test-hooks -- -D warnings
+      - run: cargo clippy --locked -p rp1-rt --all-targets --features safety -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -78,6 +82,9 @@ jobs:
       # Includes the trybuild UI tests and rp1-build's no_local_paths check.
       - run: cargo test --locked --workspace
       - run: cargo test --locked -p rp1-hal --features eh-nb
+      # The safety outputs (also unified into the workspace run by lab/safe-outputs).
+      - run: cargo test --locked -p rp1-hal --features safety
+      - run: cargo test --locked -p rp1-rt --features safety
 
   # The firmware configurations of lab/README.md's size tables. `cargo rp1 build` fails when
   # an image exceeds the 49,152 B shared SRAM image or the 8,192 B ISRAM budget. Rows with a
@@ -107,6 +114,12 @@ jobs:
           - { package: peripherals, budget: peripherals }
           - { package: servo-skeleton, budget: servo-skeleton }
           - { package: servo-skeleton, name: outputs, features: --features outputs, budget: servo-skeleton-outputs }
+          - { package: servo-skeleton, name: safety, features: --features safety, budget: servo-skeleton-safety }
+          - { package: safe-outputs }
+          - { package: safe-outputs, name: end-owner-panic, features: --features end-owner-panic }
+          - { package: safe-outputs, name: end-owner-fault, features: --features end-owner-fault }
+          - { package: safe-outputs, name: end-monitor-panic, features: --features end-monitor-panic }
+          - { package: safe-outputs, name: end-monitor-fault, features: --features end-monitor-fault }
           - { package: edge-observer }
           - { package: gpio-link-scan }
           - { package: pwm-loopback }
@@ -217,6 +230,9 @@ jobs:
       - name: Check the hand-placed litmus roles
         if: matrix.package == 's1a-premises'
         run: python3 lab/s1a-premises/check-roles.py target/thumbv7m-none-eabi/release/s1a-premises
+      - name: Check the safety outputs' placement
+        if: matrix.package == 'safe-outputs' || (matrix.package == 'servo-skeleton' && matrix.name == 'safety')
+        run: python3 lab/safe-outputs/static_check.py target/thumbv7m-none-eabi/release/${{ matrix.package }}
       - name: Inspect the configurable-fault startup priority
         if: matrix.package == 'irq-priority'
         run: python3 lab/irq-priority/check-startup.py target/thumbv7m-none-eabi/release/irq-priority
