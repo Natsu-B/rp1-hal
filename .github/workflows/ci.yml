@@ -183,7 +183,9 @@ jobs:
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.package }} --budget budgets.toml ${{ matrix.budget }}
       - name: Check the static platform stack bound
         if: matrix.budget || matrix.stack
-        run: python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/release/${{ matrix.package }}
+        run: >-
+          python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/release/${{ matrix.package }}
+          ${{ matrix.package == 'scmi-relay' && '--scmi-wrappers __scmi_relay_measure_irq57 __scmi_relay_measure_irq1' || '' }}
       - name: Require IRQ-default firmware NOTE
         if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes' || matrix.name == 'link-wake' || matrix.gpio_priority || matrix.name == 'custom-doorbell-link' || matrix.name == 'baseline-irq')
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} --require-link-wake

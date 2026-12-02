@@ -6,6 +6,8 @@
 //! pass the configurable fault vector, entry and startup checks (P2e/P5). When proc1 serves
 //! SCMI (rp1-build sets `__stack_margin1` then), proc1's IO_BANK1 server and fault vectors are
 //! bounded the same way against `__stack_margin1` (`stack_static1=` line).
+//! `--scmi-wrappers <proc0 symbol> <proc1 symbol>` also bounds the fixture's replacement IRQ57
+//! and IO_BANK1 vectors. Each verdict uses the larger bound of the linked and wrapper roots.
 //! `--size` first prints the image's size report ([`stack_paths::size`]).
 //! `--cut <symbol>` (diagnostic) counts calls to that function as 0 bytes and noreturn; the
 //! result is then `stack_static=DIAG`, never PASS, and the exit status is non-zero.
@@ -15,8 +17,7 @@ use object::{Object, ObjectSection};
 use stack_paths::{Handlers, Proc0Stack, Proc1Handlers, Program, verdict, verdict1};
 use std::process::{Command, ExitCode};
 
-const USAGE: &str =
-    "usage: stack-paths <firmware.elf> [--root <symbol>]... [--cut <symbol>]... [--size]";
+const USAGE: &str = "usage: stack-paths <firmware.elf> [--root <symbol>]... [--scmi-wrappers <proc0 symbol> <proc1 symbol>] [--cut <symbol>]... [--size]";
 
 /// The proc0 vector slots that are roots, with their names on the `stack root=` lines.
 const VECTORS: [(usize, &str); 7] = [
@@ -57,11 +58,15 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let mut extra = Vec::new();
     let mut cut_names = Vec::new();
     let mut size = false;
+    let mut wrappers = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--root" => extra.push(args.next().ok_or(USAGE)?),
             "--cut" => cut_names.push(args.next().ok_or(USAGE)?),
             "--size" => size = true,
+            "--scmi-wrappers" if wrappers.is_none() => {
+                wrappers = Some([args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?]);
+            }
             _ if elf.is_none() && !a.starts_with('-') => elf = Some(a),
             _ => return Err(USAGE.into()),
         }
@@ -119,6 +124,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     }
     println!("stack_fault_setup=PASS");
 
+    let scmi_core = scmi_core(&file)?;
+    if wrappers.is_some() && scmi_core != 1 {
+        return Err("SCMI wrappers require a proc1 SCMI server".into());
+    }
     let mut cut = std::collections::HashSet::new();
     for name in &cut_names {
         cut.insert(
@@ -164,8 +173,28 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     // default handler there is not counted: the platform enables no NMI source (HYP).
     let default = stack_paths::size::symbol(&file, DEFAULT_HANDLER).ok();
     let nmi = (default.map(|a| a & !1) != Some(u64::from(vector(0, 2)? & !1))).then_some(bytes[6]);
+    let wrapper_bound = |core: usize, initial: u32| {
+        let Some(names) = &wrappers else {
+            return Ok(initial);
+        };
+        let name = &names[core];
+        let address = program
+            .address_of(name)
+            .ok_or_else(|| format!("no function {name}"))?;
+        let b = program.bound_cut(address, &cut).map_err(|f| {
+            format!(
+                "unbounded proc{core} SCMI wrapper {name}: {} at {}",
+                f.reason, f.at
+            )
+        })?;
+        println!(
+            "stack root={name} vector=proc{core}-scmi-wrapper bytes={}",
+            b.bytes
+        );
+        Ok::<_, String>(initial.max(b.bytes))
+    };
     let handlers = Handlers {
-        h57: bytes[0],
+        h57: wrapper_bound(0, bytes[0])?,
         h53: bytes[1],
         hhard: bytes[2],
         hfault: bytes[3].max(bytes[4]).max(bytes[5]),
@@ -173,7 +202,6 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     };
     let (pass, line) = verdict(&handlers, stack, !cut.is_empty());
     println!("{line}");
-    let scmi_core = scmi_core(&file)?;
     println!("stack_services scmi=proc{scmi_core}");
     // proc1's platform part exists exactly when proc1 serves SCMI.
     let margin1 = symbol("__stack_margin1").unwrap_or(0);
@@ -204,7 +232,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     }
     let nmi = (default.map(|a| a & !1) != Some(u64::from(vector(1, 2)? & !1))).then_some(bytes[5]);
     let handlers = Proc1Handlers {
-        hscmi: bytes[0],
+        hscmi: wrapper_bound(1, bytes[0])?,
         hhard: bytes[1],
         hfault: bytes[2].max(bytes[3]).max(bytes[4]),
         hnmi: nmi,
