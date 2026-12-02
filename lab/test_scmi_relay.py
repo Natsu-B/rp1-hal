@@ -81,6 +81,8 @@ def uart(relay_spans=(120,) * 12_000, occ0=4_000, occ1=60_000, relays=24_160, re
     ]
     counted = {0: (60, 60), 1: (12_110, 12_110), 2: (relays, requests)}
     for n, peer in ((0, "wfe"), (1, "wfe"), (2, "sram")):
+        if n:
+            lines.append(f"RLY_DONE cmd=0x5242010{n - 1} ok=1")
         spans = relay_spans if n else (130,) * 60
         for core, occ in ((0, occ0), (1, occ1)):
             ss = spans if core == 0 else (1_500,) * len(spans)
@@ -99,10 +101,13 @@ def uart(relay_spans=(120,) * 12_000, occ0=4_000, occ1=60_000, relays=24_160, re
         lines.append("RLY_HOLD ms=20 held_us=20011 requests_before=24100 requests_after=24101 relays=24101")
     lines.append("RLY_HOLD ms=100 held_us=100008 requests_before=24300 requests_after=24301 relays=24302")
     lines.append(count_line(f1[0], f1[0]))
+    lines.append("RLY_DONE cmd=0x52420500 ok=1")
     lines.append(count_line(f1[1], 0, copied=0))
+    lines.append("RLY_DONE cmd=0x52420500 ok=1")
     if stuck is not None:
         lines.append(count_line(f1[1] + 3, 0, copied=0).replace("after=-", "after=stuck")
                      .replace("plat_scmi=Serving(0)", f"plat_scmi={stuck}"))
+        lines.append("RLY_STUCK entries_delta=16 irq1_enabled=0")
         lines.append("RLY_DONE cmd=0x52420600 ok=1")
     return "\n".join(lines) + "\n"
 
@@ -295,7 +300,28 @@ class Verify(unittest.TestCase):
         _, rows, _ = self.boot.judge()
         self.assertEqual(rows["R6-boot"], "FAIL")
 
-    def test_a_stuck_force_ends_in_proc1s_quarantine(self):
+    def test_boot_counts_must_complete_before_the_first_run(self):
+        uart_lines = uart(boot=(55, 55)).splitlines()
+        first = next(i for i, line in enumerate(uart_lines) if line.startswith("RLY_COUNTS after=- "))
+        later = next(i for i in range(first + 1, len(uart_lines))
+                     if uart_lines[i].startswith("RLY_COUNTS after=- "))
+        after_zero = next(i for i, line in enumerate(uart_lines) if line.startswith("RLY_COUNTS after=0 "))
+        completion = uart_lines.pop(later + 1)
+        uart_lines[after_zero:after_zero] = [uart_lines.pop(later), completion]
+        capture(self.boot.dir, "\n".join(uart_lines) + "\n")
+        _, rows, text = self.boot.judge()
+        self.assertEqual(rows["R6-boot"], "FAIL", text)
+
+    def test_boot_counts_need_a_completion_in_the_boot_interval(self):
+        completed = "RLY_DONE cmd=0x52420500 ok=1\n"
+        run = "RLY_DONE cmd=0x52420100 ok=1\n"
+        for text in (uart().replace(completed, "", 1),
+                     uart().replace(completed + run, run + completed, 1)):
+            capture(self.boot.dir, text)
+            _, rows, report = self.boot.judge()
+            self.assertEqual(rows["R6-boot"], "FAIL", report)
+
+    def test_repeated_force_quarantines_proc1(self):
         for stuck in (None, "Serving(65535)"):
             capture(self.boot.dir, uart(stuck=stuck))
             rc, rows, text = self.boot.judge()
