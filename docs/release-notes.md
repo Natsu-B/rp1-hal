@@ -54,23 +54,38 @@ STATIC
   carry the serving core: `platform::Token<C>`, `Prepared<C>`, `System<C>` with `C` =
   `rp1_rt::Proc0` (the default type) or `rp1_rt::Proc1`. With `core = "proc1"`,
   `prepared.start(launched, &mut p.wait_timer)` takes the `Launched` proof, so proc1 is launched
-  before it, waits at most 10 ms for proc1's server and fails with `InitError::ScmiNotReady`
-  (LTSSM enable stays 0) if proc1 refused the line or did not report; `sys.scmi` is a
-  `ScmiRelay` (`relays`, `state`, `deferred`). proc1's server starts before proc1's `main`, and
-  `p.scmi` of proc1 is `Result<Scmi<Proc1>, ScmiNotReady>` (`stats`, `deferred`):
-  `ScmiNotReady::Platform` when proc0's `prepare` failed, proc0 parked on a panic or fault
-  (rp1-rt's handlers) before the quiesce, or its `start` stopped waiting, which proc0 publishes,
-  so proc1 does not wait for the quiesce without end. With `core = "proc1"`
+  before it, waits at most 10 ms for proc1's ready report and decides once, with interrupts
+  masked from its TIMER read to the store, whether proc1 serves: only if the report (stamped
+  with the shared TIMER) came by that deadline and the decision falls within
+  `SCMI_DECIDE_US` of it. Otherwise it fails with `InitError::ScmiNotReady` (LTSSM enable
+  stays 0); `sys.scmi` is a `ScmiRelay` (`relays`, `state`, `deferred`). proc1's server starts
+  before proc1's `main` and enables its line only on proc0's decision, so proc1 serves exactly
+  when the link comes up. `p.scmi` of proc1 is `Result<Scmi<Proc1>, ScmiNotReady>` (`stats`,
+  `deferred`): `ScmiNotReady::Platform` when proc0's `prepare` failed, proc0 parked on a panic
+  or fault before deciding, or proc0 decided not to; `ScmiNotReady::Timeout` when proc0 did not
+  quiesce within `SCMI_QUIESCE_WAIT_US` (1 s) or did not decide in time. proc1 bounds these
+  waits with its own `wait_timer`, so a proc0 that stops without notifying (HardFault,
+  `status::stop`, a hang) does not hold it. With `core = "proc1"`
   proc1's stack also gets the 768 B platform margin, a duplicate on proc1's line adds to the
   empty-entry streak (a force that never drops ends in quarantine), and `priority = 7` puts the
   serving line and the relay at 7. The build refuses `services.scmi` without
   `clock.authority = "rp1"`, a priority other than 6 or 7, `core = "proc1"` without
-  `proc0.wait_timer` or without `#[entry(proc1)]`, and `services.platform` other than `"proc0"`
+  `proc0.wait_timer`, `proc1.wait_timer` or `#[entry(proc1)]`, and `services.platform` other than `"proc0"`
   ([declaration](declaration-and-note.md#133-scmi-の担当コア)). `cargo rp1 check` prints
-  `services scmi=procN priority=P relay=…` from the new non-critical NOTE record SERVICES and
-  refuses vectors that do not match it. With the declaration omitted, the code that proc0's
+  `services scmi=procN declared_priority=P relay=…` from the new non-critical NOTE record
+  SERVICES (the priority as declared, not checked against the image's IPR writes) and refuses
+  vectors that do not match it: IRQ57 must be `__rp1_scmi_relay` when proc1 serves, proc0's
+  IRQ53/IRQ57 the platform's handlers or both the default handler, the relay line IO_BANK1 bit
+  0 and the record non-critical. `scmi::__vector::proc0_parked` and the generated
+  `__rp1_scmi_park` are unsafe: only proc0's park may cancel proc1's start. With the declaration omitted, the code that proc0's
   IRQ57 and IRQ53 reach is the same as before after address normalisation, in every CI image;
   the images are not byte-identical (the NOTE has the new record, the start path changed).
+- **STATIC.** The boot epoch skips 0 when it wraps (`rp1_proto::status::next_epoch`): words
+  zeroed at image load never match a boot (proc1's start handshake, the link's `BOOT_EPOCH`).
+  Every image's proc0 startup changes by that comparison.
+- **STATIC.** `stack-paths` bounds proc1's platform share as `Hscmi + Hfault + Hhard + 3 · F`
+  (a fault nested on proc1's server) and, when the NOTE names proc1 as the SCMI serving core,
+  requires `__stack_margin1` and `stack_static1=PASS`; CI checks it on the relay image.
 - `#[rp1_rt::resident(isram)]` places a resident function first in `.isram` (both cores load
   it), and `#[rp1_rt::resident(shared)]` a `SharedSafe` static in `.shared`. `cargo rp1 check`
   also counts the functions resident code reaches through any number of direct calls and prints

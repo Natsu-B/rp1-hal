@@ -271,6 +271,9 @@ scmi = { core = "proc1", priority = 6 }
 
 [package.metadata.rp1.proc0]
 wait_timer = "ALARM1"                     # core = "proc1" では必須: proc0 の start が proc1 の準備完了をこれで待つ
+
+[package.metadata.rp1.proc1]
+wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 の起動が proc0 を待つ時間をこれで区切る
 ```
 
 | 宣言 | 処理するもの | 生成されるもの |
@@ -282,11 +285,22 @@ wait_timer = "ALARM1"                     # core = "proc1" では必須: proc0 �
   `Scmi::deferred` と統計の読み出しが使うマスク（`__with_scmi_masked`）は優先度 6〜7 を止めるので、7 を選ぶと
   その区間はそのコアの優先度 6 のアプリ線も待たせる。
 - proc1 のサーバーは proc1 の `main` の前（生成した `Proc1Resources::new` の中）で始まる。proc0 の `prepare` が
-  エンドポイントを quiesce するまで WFE で待つ。proc0 の `prepare` が失敗したとき、または `start` が待つのを
-  やめたとき（10 ms、`ScmiNotReady::Timeout` など）、proc0 がそれを公開するので、proc1 は待ち続けずに
-  `Err(ScmiNotReady::Platform)` で `main` に入る。proc0 が quiesce の公開より前に panic・fault で止まったとき
-  （rp1-rt の既定の panic ハンドラと fault ハンドラ）も、止まる経路の生成コードが同じ公開をする。独自の panic
-  ハンドラで止まった proc0 は公開しないので、proc1 は次のイベントまで待つ。
+  エンドポイントを quiesce するまで WFE で待ち（proc1 の `wait_timer` で最大 `SCMI_QUIESCE_WAIT_US` = 1 s）、
+  線を検査し、channel を消してサーバーを入れ、線は**無効のまま**、共有 TIMER の時刻を付けて ready を公開する。
+  proc0 の `start` だけが、その起動回（epoch）について一度だけ決める（`rp1_hal::scmi` の `decide`）: proc1 が
+  `start` の期限（入ってから 10 ms）までに ready を出し、かつ決める時点がその ready から `SCMI_DECIDE_US`
+  = 10 ms 以内なら Go、それ以外は Abort。TIMER の読みと決定の store の間は PRIMASK で割り込みを止める。
+  proc1 は Go のときだけ Serving を公開して線を有効にする。proc1 は決定を ready + 10 ms + 1 ms まで待ち、
+  その後にもう一度だけ読む（その時刻より後に proc0 が Go を書くことはない）ので、両コアの結果は必ず一致する:
+  proc1 が処理する ⇔ proc0 の `start` がリンクを上げる。proc0 の `prepare` 失敗と、決定前の panic・fault
+  （rp1-rt の既定のハンドラ、生成した park 経路）は Abort を公開し、proc1 はすぐ `Err(ScmiNotReady::Platform)`
+  で `main` に入る。通知できない止まり方（HardFault、スタック・PC の fault、`status::stop`、独自の panic
+  ハンドラ、ハング）では、proc1 は自分の期限で `Err(ScmiNotReady::Timeout)` になる（待ち続けない）。
+  proc1 を `prepare` の前に launch するなら、`prepare` は 1 s 以内に終え、`start` は `prepare` のすぐ後に呼ぶ。
+  前提（HYP、実機未確認）: 両コアが同じ TIMER を読む。proc0 の TIMER 読み〜store〜DSB が 1 ms 以内に proc1 から
+  見える。PRIMASK 中にこれを遅らせうるのは NMI と HardFault だけで、RP1 では NMI 源の記載が無く（ベクタは既定
+  ハンドラ）、どちらもコアを止めるだけ。有効な epoch は 0 にならない（`rp1_proto::status::next_epoch`）ので、
+  像の読み込みでゼロの語はどの起動回にも一致しない。
 - `start(launched, ..)` は proc1 を `launch` した証明（`rp1_rt::Launched`）を取るので、proc1 を起動せずに
   `start` を呼ぶ像はコンパイルできない。`launch` は `prepare` の前でも後でもよい。
 - 同じ起動回（epoch）の中で proc1 のサーバーがもう一度始まる場合（proc1 のアプリだけの再ロード。未実装）、
@@ -307,6 +321,7 @@ wait_timer = "ALARM1"                     # core = "proc1" では必須: proc0 �
 | `priority` が 6・7 以外 | E0 |
 | `core` が `"proc0"`・`"proc1"` 以外 | E0 |
 | `core = "proc1"` で `proc0.wait_timer` が無い | E5 |
+| `core = "proc1"` で `proc1.wait_timer` が無い | E5 |
 | `services.platform` が `"proc0"` 以外 | E4（`"proc1"`）/ E0 |
 | `core = "proc1"` で proc1 のスタックがマージン込みで 8 KiB を超える | stack のエラー |
 | 中継線（IO_BANK1 の bit 0 = GPIO28）の資源: GPIO28〜33 は Linux のボード線で、bank 1 に `gpio_irq` は無い | E4 |
