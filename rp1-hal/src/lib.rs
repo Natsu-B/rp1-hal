@@ -104,6 +104,8 @@ mod pinmux;
 pub mod pio;
 pub mod platform;
 pub mod pwm;
+#[cfg(feature = "safety")]
+pub mod safety;
 pub mod scmi;
 pub mod spi;
 pub mod systick;

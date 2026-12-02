@@ -14,3 +14,10 @@ fn logger_needs_log_ownership() {
 fn dead_man_is_not_in_the_default_api() {
     trybuild::TestCases::new().compile_fail("tests/ui_default/*.rs");
 }
+
+/// `Safe` lends no `&mut T` and has no way back to `T` (design §5.2).
+#[cfg(feature = "safety")]
+#[test]
+fn safe_does_not_lend_outputs() {
+    trybuild::TestCases::new().compile_fail("tests/ui_safety/*.rs");
+}
