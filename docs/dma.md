@@ -122,10 +122,15 @@ uncleared on the first ISR entry re-pended once and stopped after W1C.
 
 **STATIC.** The IRQ40 path configures terminal and error signals before
 CHEN and leaves those enables in place for the block. The ISR saves the
-channel's terminal bits and clears them with W1C so the level drops. It
-leaves other channels and common INT_EN alone. Status retained by the ISR
-feeds the same stop proof as status read from the device. Retirement requires
-CHEN clear, a terminal condition, and W1C with readback. The W1C covers only the
+channel's terminal bits, writes W1C and reads back the bits it tried to clear.
+If any remain, the ISR closes that channel's terminal signals and retains the
+evidence for thread mode. Other channels continue to use IRQ40 when the mask
+reads back. If the signal cannot be closed, including when CHEN prevents the
+write, the ISR disables the owner's NVIC IRQ40 and notifies waiters, which return
+`Wait(IrqUnavailable)`. IRQ delivery stays disabled until DMA IRQ initialization.
+The ISR leaves common INT_EN unchanged. Explicit completion and cancellation can
+still inspect the evidence, which feeds the same stop proof as device status.
+Retirement requires CHEN clear, a terminal condition, and W1C with readback. The W1C covers only the
 bits that were judged. Bits that latch during it are merged into the outcome.
 Unconfirmed stops and forced aborts retain their quarantine. The PIO request ACK
 is a second block with its own delivery and proof.
@@ -151,9 +156,10 @@ future removes its waker and leaves the transfer running.
 Both forms check the device once per new piece of evidence from the ISR. If no
 further interrupt can follow and the proof is still missing, they recheck eight
 times and return `Recovering`. This covers a status clear that does not take
-effect, CHEN still set after a final status, and a DREQ mask or TX `STATUS_H` stall
-before the request ACK. Recheck with `try_complete` or use `cancel_until`. Repeating
-the await without either repeats the same eight checks.
+effect on a channel whose signal the ISR closed, CHEN still set after a final
+status, and a DREQ mask or TX `STATUS_H` stall before the request ACK.
+Recheck with `try_complete` or use `cancel_until`. Repeating the await without
+either repeats the same eight checks.
 
 Some stops cannot be proven at all. The caller's own timer then ends the wait:
 

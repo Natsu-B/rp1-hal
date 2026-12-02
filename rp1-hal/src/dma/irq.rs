@@ -20,7 +20,8 @@ pub(super) enum Phase {
 
 struct Completion {
     phase: Phase,
-    /// Terminal bits the ISR cleared from the device for the current block.
+    signal_closed: bool,
+    /// Terminal bits the ISR observed for the current block.
     status: u32,
     /// Counts changes of `status`, which repeats its values across blocks.
     evidence: u32,
@@ -31,6 +32,7 @@ impl Completion {
     const fn new(phase: Phase) -> Self {
         Self {
             phase,
+            signal_closed: false,
             status: 0,
             evidence: 0,
             waker: None,
@@ -44,16 +46,28 @@ impl Completion {
             return None;
         }
         let first = self.status == 0;
-        let changed = terminal & !self.status != 0;
+        let new_status = terminal & !self.status != 0;
         self.status |= terminal;
-        self.evidence = self.evidence.wrapping_add(u32::from(changed));
         // W1C works with CHEN set. Keep fault evidence here until thread mode proves the stop.
         io.write(c + ch::INTCLEAR, terminal);
+        let stuck = io.read(c + ch::INTSTATUS) & terminal != 0;
+        let mask_line = stuck && self.close_signal(io, c);
+        let changed = new_status || stuck;
+        self.evidence = self.evidence.wrapping_add(u32::from(changed));
         Some(Delivery {
             phase: first.then_some(self.phase),
             waker: if changed { self.waker.take() } else { None },
             changed,
+            mask_line,
         })
+    }
+
+    #[rp1_rt::cold]
+    fn close_signal(&mut self, io: &mut impl Registers, c: usize) -> bool {
+        // With CHEN set the device can drop this write.
+        io.write(c + ch::INTSIGNAL_ENA, 0);
+        self.signal_closed = true;
+        io.read(c + ch::INTSIGNAL_ENA) & int::TERMINAL != 0
     }
 
     // The waker stays for the next block: a PIO payload is followed by its request ACK.
@@ -67,6 +81,7 @@ impl Completion {
         let cleared = clear_status(io, c, status);
         // Keep bits that only this thread has read and cleared.
         self.status = cleared.err().unwrap_or(0);
+        self.signal_closed = cleared.is_err();
         cleared
     }
 }
@@ -75,10 +90,12 @@ struct Delivery {
     phase: Option<Phase>,
     waker: Option<Waker>,
     changed: bool,
+    mask_line: bool,
 }
 
 struct Dispatch {
     line: Option<SlotLine>,
+    line_faulted: bool,
     channels: [Completion; 8],
 }
 
@@ -86,8 +103,36 @@ impl Dispatch {
     const fn new() -> Self {
         Self {
             line: None,
+            line_faulted: false,
             channels: [const { Completion::new(Phase::Payload) }; 8],
         }
+    }
+
+    fn fire(&mut self, io: &mut impl Registers, n: u8, pending: &mut u8) -> Option<Delivery> {
+        let channel = &mut self.channels[n as usize];
+        if self.line_faulted {
+            return Some(Delivery {
+                phase: None,
+                waker: Some(channel.waker.take()?),
+                changed: false,
+                mask_line: false,
+            });
+        }
+        let delivery = channel.fire(io, channel_base(n))?;
+        if delivery.mask_line {
+            self.mask_line();
+            // Wake blocked futures even when their own channel had nothing pending.
+            *pending = !(1 << n);
+        }
+        Some(delivery)
+    }
+
+    #[rp1_rt::cold]
+    fn mask_line(&mut self) {
+        if let Some(line) = &mut self.line {
+            line.disable();
+        }
+        self.line_faulted = true;
     }
 }
 
@@ -130,6 +175,7 @@ impl<const CORE: u8> Irq<CORE> {
         Self::with(|state| {
             let line = state.line.as_mut().ok_or_else(unavailable)?;
             line.start();
+            state.line_faulted = false;
             Ok::<(), Error>(())
         })
         .ok_or(Error::Busy)??;
@@ -144,6 +190,7 @@ impl<const CORE: u8> Irq<CORE> {
             if channel.status != 0 {
                 return Err(Error::Busy);
             }
+            channel.signal_closed = false;
             channel.phase = phase;
             Ok(match phase {
                 Phase::Payload => channel.waker.take(),
@@ -158,9 +205,12 @@ impl<const CORE: u8> Irq<CORE> {
         Self::channel(n, |channel| channel.status).unwrap_or(0)
     }
 
-    /// The ISR holds a final status, so this block raises no further interrupt.
-    pub(super) fn is_final(n: u8) -> bool {
-        Self::status(n) & (int::DMA_TFR_DONE | int::CH_DISABLED) != 0
+    /// The ISR holds a final status or has closed the signal for this block.
+    pub(super) fn signal_closed(n: u8) -> bool {
+        Self::channel(n, |channel| {
+            channel.signal_closed || channel.status & (int::DMA_TFR_DONE | int::CH_DISABLED) != 0
+        })
+        .unwrap_or(false)
     }
 
     pub(super) fn acknowledge(io: &mut impl Registers, n: u8, status: u32) -> Result<u32, u32> {
@@ -174,8 +224,8 @@ impl<const CORE: u8> Irq<CORE> {
     /// Call only from the installed IRQ40 handler on CORE.
     #[doc(hidden)]
     pub unsafe fn __on_interrupt() -> u16 {
-        dispatch_pending(Mmio.read(BASE + common::INTSTATUS) as u8, |n| {
-            let delivery = Self::channel(n, |channel| channel.fire(&mut Mmio, channel_base(n)))??;
+        dispatch_pending(Mmio.read(BASE + common::INTSTATUS) as u8, |n, pending| {
+            let delivery = Self::with(|state| state.fire(&mut Mmio, n, pending))??;
             if delivery.changed {
                 // A fault can be followed by a disable event needed for the stop proof.
                 rp1_rt::send_event();
@@ -236,12 +286,12 @@ fn unavailable() -> Error {
     timer::Error::from(rp1_rt::interrupt::ContextError::IrqUnavailable).into()
 }
 
-fn dispatch_pending(mut pending: u8, mut fire: impl FnMut(u8) -> Option<Phase>) -> u16 {
+fn dispatch_pending(mut pending: u8, mut fire: impl FnMut(u8, &mut u8) -> Option<Phase>) -> u16 {
     let mut fired = 0;
     while pending != 0 {
         let n = pending.trailing_zeros() as u8;
         pending &= !(1 << n);
-        if let Some(phase) = fire(n) {
+        if let Some(phase) = fire(n, &mut pending) {
             // Each half is an eight-channel bitmap, payload low and request ACK high.
             fired |= 1 << (n + 8 * phase as u8);
         }
@@ -251,13 +301,13 @@ fn dispatch_pending(mut pending: u8, mut fire: impl FnMut(u8) -> Option<Phase>) 
 
 fn notice_probe<T>(
     final_probe: bool,
-    progress: impl FnOnce() -> bool,
-    probe: impl FnOnce() -> Option<T>,
-) -> Option<T> {
-    if final_probe || progress() {
-        probe()
-    } else {
-        None
+    progress: impl FnOnce() -> Result<bool, Error>,
+    probe: impl FnOnce() -> Option<Result<T, Error>>,
+) -> Option<Result<T, Error>> {
+    match progress() {
+        Err(error) => Some(Err(error)),
+        Ok(progress) if final_probe || progress => probe(),
+        Ok(_) => None,
     }
 }
 
@@ -273,14 +323,16 @@ impl<const CORE: u8> Waiter<CORE> {
     }
 
     /// True once per delivery, so an unproven stop cannot keep a waiter ready.
-    fn progress(&mut self) -> bool {
-        let Some(evidence) = Irq::<CORE>::channel(self.n, |channel| {
-            (channel.status != 0).then_some(channel.evidence)
+    fn progress(&mut self) -> Result<bool, Error> {
+        let evidence = Irq::<CORE>::with(|state| {
+            if state.line_faulted {
+                return Err(unavailable());
+            }
+            let channel = &state.channels[self.n as usize];
+            Ok((channel.status != 0).then_some(channel.evidence))
         })
-        .flatten() else {
-            return false;
-        };
-        self.seen.replace(evidence) != Some(evidence)
+        .ok_or(Error::Busy)??;
+        Ok(evidence.is_some_and(|evidence| self.seen.replace(evidence) != Some(evidence)))
     }
 
     fn set_waker(&self, mut waker: Option<Waker>) -> Result<(), Error> {
@@ -298,7 +350,7 @@ impl<const CORE: u8> Waiter<CORE> {
     ) -> Poll<Result<(), Error>> {
         // Evidence that arrives after this registration wakes the task again.
         self.set_waker(Some(cx.waker().clone()))?;
-        if self.progress()
+        if self.progress()?
             && let Some(result) = probe()
         {
             return Poll::Ready(result);

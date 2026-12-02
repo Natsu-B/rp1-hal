@@ -63,6 +63,11 @@ impl SlotLine {
     ) -> Self {
         Self(line.into_owned_line())
     }
+
+    pub(crate) fn disable(&mut self) {
+        self.0.disable();
+        rp1_proto::barrier();
+    }
 }
 
 impl DeviceLine for SlotLine {
