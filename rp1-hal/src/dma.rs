@@ -831,6 +831,8 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
     }
 
     fn wait_until(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
+        // Retained outcomes already hold proof or need cleanup, which a completion wait
+        // cannot provide. Bus errors go straight to bounded cleanup below.
         let result = self.result.unwrap_or_else(|| {
             wait_block(io, end, |io| {
                 observe::<CORE>(io, self.n, self.state, &mut self.terminal_status)
