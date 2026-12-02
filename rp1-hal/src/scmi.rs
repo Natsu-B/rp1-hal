@@ -559,21 +559,32 @@ impl<'a, H: ClockHardware> Server<'a, H> {
     }
 
     fn base(message: usize, payload: &mut impl Payload) -> Result<usize, Status> {
-        let (agent, name) = match (message, payload.argument(0)) {
-            (0, _) => return Ok(payload.success([VERSION_2_0])),
+        let (agent, name) = match message {
+            0 => return Ok(payload.success([VERSION_2_0])),
             // One protocol besides Base, two agents (RP1 firmware, Linux).
-            (1, _) => return Ok(payload.success([0x0201])),
-            (2, 0..=7) => return Ok(payload.success([0])),
-            (2, _) => return Err(Status::NotSupported),
-            (3, _) => (None, "Natsu-B"),
-            (4, _) => (None, "rp1-hal"),
-            (5, _) => return Ok(payload.success([1])),
-            (6, 0) => return Ok(payload.success([1, u32::from(CLOCK_PROTOCOL)])),
-            (6, 1) => return Ok(payload.success([0])),
-            (6, _) => return Err(Status::InvalidParameters),
-            (7, 0) => (Some(0), "RP1"),
-            (7, 1 | 0xffff_ffff) => (Some(1), "OSPM"),
-            (7, _) => return Err(Status::NotFound),
+            1 => return Ok(payload.success([0x0201])),
+            2 => {
+                return if payload.argument(0) <= 7 {
+                    Ok(payload.success([0]))
+                } else {
+                    Err(Status::NotSupported)
+                };
+            }
+            3 => (None, "Natsu-B"),
+            4 => (None, "rp1-hal"),
+            5 => return Ok(payload.success([1])),
+            6 => {
+                return match payload.argument(0) {
+                    0 => Ok(payload.success([1, u32::from(CLOCK_PROTOCOL)])),
+                    1 => Ok(payload.success([0])),
+                    _ => Err(Status::InvalidParameters),
+                };
+            }
+            7 => match payload.argument(0) {
+                0 => (Some(0), "RP1"),
+                1 | 0xffff_ffff => (Some(1), "OSPM"),
+                _ => return Err(Status::NotFound),
+            },
             _ => return Err(Status::NotSupported),
         };
         let [a, b, c, d] = name_field(name);
@@ -589,19 +600,33 @@ impl<'a, H: ClockHardware> Server<'a, H> {
         message: usize,
         payload: &mut impl Payload,
     ) -> Result<usize, Status> {
-        let (a0, a1) = (payload.argument(0), payload.argument(1));
-        let id = match message {
+        let (id, option) = match message {
             0 => return Ok(payload.success([VERSION_2_0])),
             1 => return Ok(payload.success([self.clocks.len() as u32])),
             // RATE_GET..CONFIG_SET; notifications (9, 10) and 3.x messages are not supported.
-            2 if a0 <= 7 => return Ok(payload.success([0])),
-            2 => return Err(Status::NotSupported),
-            // RATE_SET flags: bit0 async (not offered), bit2 round up, bit3 round auto (else
-            // down). CONFIG_SET: only bit0 (enable).
-            5 if a0 & !0xc != 0 => return Err(Status::InvalidParameters),
-            7 if a1 & !1 != 0 => return Err(Status::InvalidParameters),
-            5 => a1,
-            3 | 4 | 6 | 7 => a0,
+            2 => {
+                return if payload.argument(0) <= 7 {
+                    Ok(payload.success([0]))
+                } else {
+                    Err(Status::NotSupported)
+                };
+            }
+            3 | 4 | 6 => (payload.argument(0), 0),
+            5 => {
+                // Bit 0 async is not offered; bits 2 and 3 select rounding.
+                let flags = payload.argument(0);
+                if flags & !0xc != 0 {
+                    return Err(Status::InvalidParameters);
+                }
+                (payload.argument(1), flags)
+            }
+            7 => {
+                let enable = payload.argument(1);
+                if enable > 1 {
+                    return Err(Status::InvalidParameters);
+                }
+                (payload.argument(0), enable)
+            }
             _ => return Err(Status::NotSupported),
         };
         let (spec, state) = self.clock(id)?;
@@ -614,7 +639,7 @@ impl<'a, H: ClockHardware> Server<'a, H> {
             // Discrete list, none remaining: the fixed (or held) rate, or the lowest and highest
             // rate of a Linux generator (Linux takes them as its rate range and asks for any
             // rate in it).
-            4 => match (a1, self.settable(id, spec)) {
+            4 => match (payload.argument(1), self.settable(id, spec)) {
                 (0, None) => payload.success([1, state.rate_hz, 0]),
                 (0, Some(g)) => {
                     let (low, high) = g.range();
@@ -633,7 +658,7 @@ impl<'a, H: ClockHardware> Server<'a, H> {
                     // overshoot.
                     Some(g) => {
                         let (aux, div, _) = g
-                            .choose(rate, Round::from_flags(a0))
+                            .choose(rate, Round::from_flags(option))
                             .ok_or(Status::InvalidParameters)?;
                         g.program(&mut self.hw, aux, div);
                     }
@@ -644,7 +669,7 @@ impl<'a, H: ClockHardware> Server<'a, H> {
             }
             6 => payload.success([state.rate_hz, 0]),
             7 => {
-                let on = a1 != 0;
+                let on = option != 0;
                 // Fixed / held: the vote only, the clock stays on for RP1. Linux: the vote is
                 // the state.
                 if let Some(g) = self.settable(id, spec) {
