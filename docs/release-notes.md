@@ -44,8 +44,14 @@ STATIC
   feature changes the platform API: `prepared.start(launched, &mut wait_timer)` waits at most
   10 ms for proc1's server and fails with `InitError::ScmiNotReady` (LTSSM enable stays 0) if
   proc1 refused the line or did not report; `sys.scmi` is then a `ScmiRelay` (`relays`, `state`,
-  `deferred`), and proc1's `Scmi::<Proc1>` has `stats` and `deferred`. Without the feature the
-  images and IRQ57's code are those of the previous release (all 69 CI images compared).
+  `deferred`), and proc1's `Scmi::<Proc1>` has `stats` and `deferred`; proc1 starts its server
+  with `Scmi::<Proc1>::__start`, which also needs rp1-hal's `test-hooks` until the declaration
+  generates the call. Without the feature, the code that proc0's IRQ57 and IRQ53 reach is the
+  same as before after address normalisation, in every CI image (compared function by function;
+  panic locations may name other lines). The images themselves are not byte-identical, and the
+  start path (`prepare`, `start`) is not part of that comparison. The relay reads the force back
+  after setting it, as designed; that this spares an empty IRQ57 entry is HYP, and the hardware
+  run counts the empty entries.
 - `#[rp1_rt::resident(isram)]` places a resident function first in `.isram` (both cores load
   it), and `#[rp1_rt::resident(shared)]` a `SharedSafe` static in `.shared`. `cargo rp1 check`
   also counts the functions resident code reaches through any number of direct calls and prints
