@@ -680,9 +680,9 @@ PREPARED   owner             準備を終えた arm
 LOCAL_ARM  owner             lease なし製品の arm 要求
 ```
 
-- FORCE（`force`、誰でも・いつでも・待たない）: EN を先頭に、ピンごとに CTRL 全体（FUNCSEL + OUTOVER 2/3 + OEOVER 3）と PADS 全体（OD = 0）を store、最後に EN の CTRL を 1 回 readback。
+- FORCE（`force`、誰でも・いつでも・待たない）: EN を先頭に、ピンごとに CTRL 全体（FUNCSEL + OUTOVER 2/3 + OEOVER 3）と PADS 全体（OD = 0）を store、各 store の直後に同じレジスタを readback（PADS は IO_BANK0 と別の slave なので、その store は PADS 自身の readback が完了させる）。
   alias（SET / CLR / XOR）は使わない。監視の FORCE は `PERMIT = 0` を先に書く。
-- RELEASE（`release`、監視の tick の中だけ）: m2 PRIMASK を立てて latch を読み直す → 出力ピンの RUN 語（FUNCSEL だけ）、EN を最後に → m3 EN の readback、DSB
+- RELEASE（`release`、監視の tick の中だけ）: m2 PRIMASK を立てて latch を読み直す → 出力ピンの RUN 語（FUNCSEL だけ）、EN を最後に、各語の直後にその CTRL の readback → m3 DSB
   → m4 latch と両コアの状態語をもう一度読む（違えば FORCE して失敗）→ PRIMASK を戻す → m5 `PERMIT = A`。
 - trip の報告（`report_trip`）: `LATCH[me] += 1`（PRIMASK）→ DSB → FORCE。どの文脈から呼んでもよい（thread、割り込み）。
 - core の終わり（`end`、`fault` はその Fault 版。`status::finish` の詳細の後）: 状態語（Stopped / Panicked / Fault）→ DSB → FORCE。報告と同じく「印が先、FORCE が後」。FORCE を先にすると、その FORCE を上書きした release が m4 で
@@ -696,8 +696,8 @@ LOCAL_ARM  owner             lease なし製品の arm 要求
 **STATIC（ホスト模型、`safety::tests::gate_model`）**: M2a と同じ列挙器（5×10^6 状態・120 s・1 GiB のどれかを超えたら不合格）で、2 コアの全 interleaving を実コードを 1 アクセスずつ止めて調べる。
 コア O（owner）の thread（`service` / `drive` / `report_trip`）、SysTick（backstop）、別の割り込みからの `report_trip`（一部の模型。2 つの割り込みは入れ子にしない）。コア M（監視）の thread（`report_trip`）と監視の tick。
 割り込みは thread を任意の step で横取りする（PRIMASK の間は除く）。store はコアごと・宛先（共有 SRAM / APB）ごとの深さ 2 の FIFO に入り、任意の時点、同じコアの同じ宛先からの load・readback、DSB、満杯の時に古い順に着く。止まったコアの FIFO も着く。
-**ピンの語**: G3 では CTRL の store を 1 つずつ別の step にするので、2 コアのピンの語は語単位で入り交じる。G1・G2・G4 ではピンの store は直後の readback と同じ step で着く（EN 1 本の模型なので、
-FORCE と RELEASE の step は相手コアの SRAM の step と可換で、EN の着く順はどれも step の順で現れる。**I**）。1 step で複数の store が着くことがあるので、ピンの性質は着くたびにも調べる。
+**ピンの語**: G3 では CTRL の store を 1 つずつ別の step にするので、2 コアのピンの語は語単位で入り交じる。G1・G2・G4 では CTRL の store は直後の自分の readback と同じ step で着く（各 store に readback が続くので、store が FIFO に残ったまま相手の step が入ることは無い）。
+PADS の store と readback は次の step に入る（値は常に SAFE の語）。readback の値は gate が使わないので、replay の load にはしない。1 step で複数の store が着くことがあるので、ピンの性質は着くたびにも調べる。
 
 | 行 | 性質 | 落ちる変異 |
 |---|---|---|

@@ -135,14 +135,16 @@ fn pin_words_and_addresses() {
 fn force_is_whole_words_with_enable_first() {
     let mut bench = Bench::running();
     force(&mut bench, &PINS);
+    // Each store is read back from its own register before the next.
     let mut expected = Vec::new();
     for pin in [EN, OUT[0], OUT[1]] {
-        expected.push((pin.ctrl(), pin.safe_ctrl()));
-        expected.push((pin.pad_addr(), pin.safe_pad()));
+        expected.push(Access::Write(pin.ctrl(), pin.safe_ctrl()));
+        expected.push(Access::Read(pin.ctrl()));
+        expected.push(Access::Write(pin.pad_addr(), pin.safe_pad()));
+        expected.push(Access::Read(pin.pad_addr()));
     }
-    assert_eq!(bench.writes(), expected);
+    assert_eq!(bench.log, expected);
     assert!(bench.writes().iter().all(|(addr, _)| addr & SET_ALIAS == 0));
-    assert_eq!(bench.log.last(), Some(&Access::Read(EN.ctrl())));
 }
 
 #[test]
@@ -154,6 +156,14 @@ fn release_writes_enable_last_and_permit_after_the_second_check() {
         .map(|p| (p.ctrl(), p.run_ctrl()))
         .collect();
     assert_eq!(bench.writes(), run);
+    for (addr, value) in run {
+        let at = bench
+            .log
+            .iter()
+            .position(|a| *a == Access::Write(addr, value))
+            .unwrap();
+        assert_eq!(bench.log[at + 1], Access::Read(addr));
+    }
     let en = bench
         .log
         .iter()
