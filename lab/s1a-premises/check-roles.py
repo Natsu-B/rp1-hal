@@ -48,6 +48,13 @@ BODIES = {
     "s1p_y_r_swap_gap": ["ldr lr,[r1]", "mov r11,#64", "subs r11,r11,#1", "bne", "str r5,[r2]",
                          "ldr r10,[r2]", "str r10,[r0,#48]", "str lr,[r0,#52]"],
     "s1p_y_ev": LOOP_EV,
+    # Information only: the reversed order with a gap.
+    "s1p_x_mp_sa_swap_g16": ["str r5,[r2]", "mov r11,#16", "subs r11,r11,#1", "bne", "str r4,[r1]"],
+    "s1p_x_mp_sa_swap_g64": ["str r5,[r2]", "mov r11,#64", "subs r11,r11,#1", "bne", "str r4,[r1]"],
+    "s1p_x_mp_af_swap_g16": ["str r4,[r1]", "mov r11,#16", "subs r11,r11,#1", "bne", "str r5,[r2]", "str r6,[r3]"],
+    "s1p_x_mp_af_swap_g64": ["str r4,[r1]", "mov r11,#64", "subs r11,r11,#1", "bne", "str r5,[r2]", "str r6,[r3]"],
+    "s1p_y_r_swap_g16": ["ldr lr,[r1]", "mov r11,#16", "subs r11,r11,#1", "bne", "str r5,[r2]",
+                         "ldr r10,[r2]", "str r10,[r0,#48]", "str lr,[r0,#52]"],
 }
 STAMP0, STAMP1 = "ldr r12,[r7]", "ldr r10,[r7]"
 ALIASES = {"ip": "r12", "sl": "r10", "fp": "r11"}

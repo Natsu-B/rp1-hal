@@ -3,7 +3,7 @@
 //! back from the ELF).
 //!
 //! Each role is `fn(&mut Ctx)`: load the context, wait `turns` turns of a two-instruction loop and
-//! `fine` (0..2) single-cycle instructions (the phase), read the core's own SysTick (stamp 0,
+//! `fine` (0..3) single-cycle instructions (the phase), read the core's own SysTick (stamp 0,
 //! a private-bus access that does not touch the shared bus), run the body, read SysTick again
 //! (stamp 1) and store both stamps. Registers in the body: r1 marker, r2 CTRL, r3 PADS, r4 k,
 //! r5 the pin word (FORCE or RUN), r6 the PADS value, r7 SYST_CVR, r8 flag, r9 the poll limit;
@@ -64,13 +64,17 @@ global_asm!(
 1:
     subs r10, r10, #1
     bne 1b
-    cmp r11, #1
-    blo 3f
-    beq 2f
+    @ fine (0..3): a table branch of fixed cost into a sled of single-cycle instructions.
+    tbb [pc, r11]
+7:
+    .byte (11f - 7b) / 2, (10f - 7b) / 2, (9f - 7b) / 2, (8f - 7b) / 2
+8:
     mov r12, r12
-2:
+9:
     mov r12, r12
-3:
+10:
+    mov r12, r12
+11:
     ldr r12, [r7]
     .endm
 
@@ -150,6 +154,45 @@ global_asm!(
     S1P_END s1p_x_mp_af_swap
 
     @ R (t1-t4) and its detectors: X keeps the barrier and records its readback.
+    @ Information only: the reversed order with a gap of 16 or 64 turns between the stores.
+    S1P_FN s1p_x_mp_sa_swap_g16
+    str r5, [r2]
+    mov r11, #16
+6:
+    subs r11, r11, #1
+    bne 6b
+    str r4, [r1]
+    S1P_END s1p_x_mp_sa_swap_g16
+
+    S1P_FN s1p_x_mp_sa_swap_g64
+    str r5, [r2]
+    mov r11, #64
+6:
+    subs r11, r11, #1
+    bne 6b
+    str r4, [r1]
+    S1P_END s1p_x_mp_sa_swap_g64
+
+    S1P_FN s1p_x_mp_af_swap_g16
+    str r4, [r1]
+    mov r11, #16
+6:
+    subs r11, r11, #1
+    bne 6b
+    str r5, [r2]
+    str r6, [r3]
+    S1P_END s1p_x_mp_af_swap_g16
+
+    S1P_FN s1p_x_mp_af_swap_g64
+    str r4, [r1]
+    mov r11, #64
+6:
+    subs r11, r11, #1
+    bne 6b
+    str r5, [r2]
+    str r6, [r3]
+    S1P_END s1p_x_mp_af_swap_g64
+
     S1P_FN s1p_x_r
     str r4, [r1]
     dsb sy
@@ -259,6 +302,18 @@ global_asm!(
     str lr, [r0, #52]
     S1P_END s1p_y_r_swap_gap
 
+    S1P_FN s1p_y_r_swap_g16
+    ldr lr, [r1]
+    mov r11, #16
+6:
+    subs r11, r11, #1
+    bne 6b
+    str r5, [r2]
+    ldr r10, [r2]
+    str r10, [r0, #48]
+    str lr, [r0, #52]
+    S1P_END s1p_y_r_swap_g16
+
     S1P_FN s1p_y_ev
     mov r11, #0
 4:
@@ -305,6 +360,11 @@ unsafe extern "C" {
     pub fn s1p_y_r_ctl(ctx: *mut Ctx);
     pub fn s1p_y_r_swap(ctx: *mut Ctx);
     pub fn s1p_y_r_swap_gap(ctx: *mut Ctx);
+    pub fn s1p_x_mp_sa_swap_g16(ctx: *mut Ctx);
+    pub fn s1p_x_mp_sa_swap_g64(ctx: *mut Ctx);
+    pub fn s1p_x_mp_af_swap_g16(ctx: *mut Ctx);
+    pub fn s1p_x_mp_af_swap_g64(ctx: *mut Ctx);
+    pub fn s1p_y_r_swap_g16(ctx: *mut Ctx);
     pub fn s1p_y_ev(ctx: *mut Ctx);
 }
 
@@ -338,6 +398,11 @@ mod host {
         s1p_y_r_ctl,
         s1p_y_r_swap,
         s1p_y_r_swap_gap,
+        s1p_x_mp_sa_swap_g16,
+        s1p_x_mp_sa_swap_g64,
+        s1p_x_mp_af_swap_g16,
+        s1p_x_mp_af_swap_g64,
+        s1p_y_r_swap_g16,
         s1p_y_ev
     );
 }

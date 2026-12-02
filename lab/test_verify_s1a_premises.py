@@ -17,7 +17,8 @@ PREVIOUS = "S1P_TICK_RATE core=0 pass=0 clk_hz=1 period_us=1 window_us=1 count=1
 
 
 KINDS = ("MP_SA", "MP_SA_CTL", "MP_SA_SWAP", "MP_AS", "MP_AS_CTL", "MP_AS_DSB", "MP_AS_SWAP", "MP_AF",
-         "MP_AF_CTL", "MP_AF_SWAP", "R", "R_CTL", "R_SWAP", "R_SWAP_GAP", "EV", "EV_CTL", "EV_SWAP")
+         "MP_AF_CTL", "MP_AF_SWAP", "R", "R_CTL", "R_SWAP", "R_SWAP_GAP", "EV", "EV_CTL", "EV_SWAP", "MP_SA_SWAP_G16", "MP_SA_SWAP_G64",
+         "MP_AF_SWAP_G16", "MP_AF_SWAP_G64", "R_SWAP_G16")
 
 
 def tick_lines(core, hold=(1900, 2100), preempt=60):
@@ -63,7 +64,7 @@ def order_lines(viol=None, detector=1, control=1, setup=0, below=None, missing=(
                              f" other=0 fo_phase=-200..-20 fn_phase=-40..30 un_phase=10..200 uo_phase=0..-1")
             else:
                 lines.append(f"S1P_ORDER_MP row={name} dir={d} covered=30000 lost=0")
-    lines.append(f"S1P_ORDER_END rows=34 offsets=257 reps=192 completed={completed} flagged={int(flagged or setup > 0)}")
+    lines.append(f"S1P_ORDER_END rows=44 offsets=257 reps=192 completed={completed} flagged={int(flagged or setup > 0)}")
     return lines
 
 
@@ -222,6 +223,14 @@ class Verify(unittest.TestCase):
         files = console()
         files["row-3.txt"] = files["row-3.txt"].replace("max_ms=1.250", "max_ms=31.000")
         self.assertEqual(self.run_case(files=files)[1], "FAIL")
+        # The client's extra fields and slow-read lines are reported, the bound is unchanged.
+        files = console()
+        files["row-3.txt"] = files["row-3.txt"].replace(
+            "max_ms=1.250", "max_ms=29.000 over_30ms=0 max_open_ms=0.050 max_read_ms=28.900")
+        files["row-3.txt"] = "S1P_SCMI_SLOW row=3 ms=29.000 open_ms=0.050 read_ms=28.900 mono=12.5\n" + files["row-3.txt"]
+        out, result = self.run_case(files=files)
+        self.assertEqual(result, "PASS", out)
+        self.assertIn("S1P_SCMI_SLOW row=3 ms=29.000", out)
         files = console()
         del files["row-2.txt"]
         self.assertEqual(self.run_case(files=files)[1], "UNPROVEN")

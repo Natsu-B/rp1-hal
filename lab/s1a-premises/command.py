@@ -11,7 +11,11 @@ the reply word (+0x2c). ROW is 1 (P1 on proc0), 2 (P1 on proc1), 3 (P2), 4 (warm
 
 With --scmi PATH (a clock's debugfs `clk_rate`, one SCMI request per read), the script reads
 PATH over and over while the group runs, timing every read, and prints
-`S1P_SCMI row=R reads=N errors=E max_ms=M`. It prints `S1P_REPLY row=R completed=C flagged=F`
+`S1P_SCMI row=R reads=N errors=E max_ms=M over_30ms=O max_open_ms=A max_read_ms=B` (whole read,
+reads above 30 ms, and the two parts: open, and the read call that makes the SCMI request).
+Every read above 5 ms is printed at once as `S1P_SCMI_SLOW row=R ms=M open_ms=A read_ms=B
+mono=T` (CLOCK_MONOTONIC of the guest), so the console capture's receive time places it
+against the UART0 lines. It prints `S1P_REPLY row=R completed=C flagged=F`
 (the firmware ran the group to its end; it flagged something), or `completed=timeout` /
 `completed=refused`, and exits 0 only when the group completed (and, with --scmi, at least one
 read and no error). Neither field is a verdict: verify.py judges the UART0 lines.
@@ -46,18 +50,34 @@ def check(link, row, words):
 
 
 class Scmi:
-    def __init__(self, path):
-        self.path, self.reads, self.errors, self.max_s = path, 0, 0, 0.0
+    SLOW_S = 0.005
+
+    def __init__(self, path, row):
+        self.path, self.row, self.reads, self.errors = path, row, 0, 0
+        self.max_s = self.max_open_s = self.max_read_s = 0.0
+        self.over_30ms = 0
 
     def read(self):
         start = time.monotonic()
+        opened = read = start
         try:
             with open(self.path) as f:
-                int(f.read().strip())
+                opened = time.monotonic()
+                text = f.read()
+                read = time.monotonic()
+            int(text.strip())
             self.reads += 1
         except (OSError, ValueError):
             self.errors += 1
-        self.max_s = max(self.max_s, time.monotonic() - start)
+        total = time.monotonic() - start
+        open_s, read_s = max(opened - start, 0.0), max(read - opened, 0.0)
+        self.max_s = max(self.max_s, total)
+        self.max_open_s = max(self.max_open_s, open_s)
+        self.max_read_s = max(self.max_read_s, read_s)
+        self.over_30ms += total > 0.030
+        if total > self.SLOW_S:
+            print(f"S1P_SCMI_SLOW row={self.row} ms={total * 1000:.3f} open_ms={open_s * 1000:.3f}"
+                  f" read_ms={read_s * 1000:.3f} mono={start:.6f}", flush=True)
 
 
 def run(words, row, timeout, scmi):
@@ -84,7 +104,7 @@ def main():
     args = parser.parse_args()
     if args.link != LINK_PHYS:
         parser.error(f"link must be {LINK_PHYS:#x}")
-    scmi = Scmi(args.scmi) if args.scmi else None
+    scmi = Scmi(args.scmi, args.row) if args.scmi else None
     memory = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
     try:
         with mmap.mmap(memory, PAGE, offset=args.link) as window:
@@ -99,7 +119,8 @@ def main():
     ok = reply is not None and reply[0] == 1
     if scmi:
         print(f"S1P_SCMI row={args.row} reads={scmi.reads} errors={scmi.errors}"
-              f" max_ms={scmi.max_s * 1000:.3f}")
+              f" max_ms={scmi.max_s * 1000:.3f} over_30ms={scmi.over_30ms}"
+              f" max_open_ms={scmi.max_open_s * 1000:.3f} max_read_ms={scmi.max_read_s * 1000:.3f}")
         ok = ok and scmi.reads > 0 and scmi.errors == 0
     if reply is None:
         print(f"S1P_REPLY row={args.row} completed=timeout")

@@ -70,7 +70,8 @@ SHAPES = {
     "R": ("R", "R_CTL", "R_SWAP"),
     "EV": ("EV", "EV_CTL", "EV_SWAP"),
 }
-INFO_ROWS = ("MP_AS_DSB", "R_SWAP_GAP")
+INFO_ROWS = ("MP_AS_DSB", "R_SWAP_GAP", "MP_SA_SWAP_G16", "MP_SA_SWAP_G64", "MP_AF_SWAP_G16",
+             "MP_AF_SWAP_G64", "R_SWAP_G16")
 ROW_NAMES = [name for shape in SHAPES.values() for name in shape if name] + list(INFO_ROWS)
 DIRS = ("01", "10")
 CLIENT_ROWS = (1, 2, 3, 4)
@@ -264,13 +265,16 @@ def judge_scmi(log, report):
         except OSError:
             report.say(f"S1P_DETAIL scmi row {row} has no client output")
             return "UNPROVEN"
-        hits = re.findall(rf"^S1P_SCMI row={row} reads=(\d+) errors=(\d+) max_ms=([0-9.]+)$", text, re.M)
+        # Fields after max_ms (over_30ms, the open and read parts) are reported, not judged.
+        hits = re.findall(rf"^S1P_SCMI row={row} reads=(\d+) errors=(\d+) max_ms=([0-9.]+)(?: .*)?$", text, re.M)
         if len(hits) != 1:
             report.say(f"S1P_DETAIL scmi row {row} has no S1P_SCMI line")
             return "UNPROVEN"
         n, errors, max_ms = int(hits[0][0]), int(hits[0][1]), float(hits[0][2])
         reads += n
         report.say(f"S1P_SCMI_ROW row={row} reads={n} errors={errors} max_ms={max_ms}")
+        for slow in re.findall(rf"^S1P_SCMI_SLOW row={row} .*$", text, re.M)[:20]:
+            report.say(slow)
         if n < 1 or errors or max_ms >= SCMI_MAX_MS:
             bad.append(f"row {row}")
     dmesg = (log / "dmesg.txt").read_text(errors="replace")
