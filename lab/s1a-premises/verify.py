@@ -22,7 +22,8 @@ Exit status 0 unless the result is FAIL or the input cannot be read.
 - P1: the SysTick rows on both cores (`S1P_TICK_*`), bounds recomputed here.
 - SCMI: Linux's SCMI requests kept being answered during the rows. With a tracefs record of every
   row (`trace-row-R.txt`), the transfer line: every scmi_xfer_begin/end pair under 30 ms and one
-  per read, request difference = reads, every value 48 MHz, no dmesg fault, proc0's longest
+  per read, request difference = reads, every value the image's clk_uart (`S1P_START uart_hz`),
+  no dmesg fault, proc0's longest
   PRIMASK window <= 400,000 cycles; a client read of 30 ms or more is accepted only when one
   transfer under 30 ms lies inside it. Without the trace, the original line (each read < 30 ms).
 - P2: the store-order premise, per shape (SA, AS, AF, R, EV) and direction. FALSIFIED: the
@@ -60,8 +61,6 @@ SPINNER_IRQ = {0: 26, 1: 27}
 # SCMI bounds: the Linux mailbox transport's response timeout (docs/interrupts.md, DOC).
 SCMI_MAX_MS = 30.0
 SCMI_SATURATED = 65_535
-# The UART clock's rate as SCMI reports it (HW, 2026-11-25 preflight); 0 would be an error.
-SCMI_RATE = 48_000_000
 # proc0's longest PRIMASK window: the probe's own limit (2 ms at 200 MHz).
 MASKED_MAX_CYC = 400_000
 # P2 sizes and coverage bounds.
@@ -306,6 +305,8 @@ def judge_scmi(log, lines, report):
         report.say(f"S1P_DETAIL scmi_status {error}")
         return "UNPROVEN", "none", 0
     traced = all((log / f"trace-row-{row}.txt").exists() for row in CLIENT_ROWS)
+    start = [fields(line_) for line_ in lines if line_.startswith("S1P_START ")]
+    expected = int(start[0].get("uart_hz", "0")) if len(start) == 1 else 0
     line = "trace" if traced else "old"
     reads, bad, wall_over, slow_reads, rows = 0, [], 0, [], {}
     for row in CLIENT_ROWS:
@@ -356,10 +357,10 @@ def judge_scmi(log, lines, report):
                 bad.append(f"row {row}: {len(pairs)} transfers for {rows[row][0]} reads, {lost} lost events")
             if any(end - begin >= SCMI_MAX_MS / 1000 or status_ != 0 for begin, end, status_ in pairs):
                 bad.append(f"row {row}: a transfer of 30 ms or more, or with an error status")
-            # (c) the values read.
+            # (c) the values read: the image's own clk_uart (S1P_START uart_hz, from its clock tree).
             extra = rows[row][1]
-            if not (extra.get("rate_min") == extra.get("rate_max") == str(SCMI_RATE)):
-                bad.append(f"row {row}: rates {extra.get('rate_min')}..{extra.get('rate_max')} != {SCMI_RATE}")
+            if not (expected and extra.get("rate_min") == extra.get("rate_max") == str(expected)):
+                bad.append(f"row {row}: rates {extra.get('rate_min')}..{extra.get('rate_max')} != {expected}")
         # (e) proc0's PRIMASK windows.
         masked = [num(fields(line_), "max_cyc") for line_ in lines if line_.startswith("S1P_MASKED ")]
         if not masked or max(masked) > MASKED_MAX_CYC:

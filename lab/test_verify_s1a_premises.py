@@ -43,7 +43,7 @@ CYC = {"MP_SA_SWAP": 25, "MP_SA_SWAP_G16": 95, "MP_SA_SWAP_G64": 290, "R_SWAP": 
 
 
 def order_lines(viol=None, detector=1, control=1, setup=0, below=None, missing=(), completed=1,
-                cyc=CYC, masked=2600, rb_other=0):
+                cyc=CYC, masked=2600, rb_other=0, below_all=0):
     """The P2 lines; `viol` maps (row, dir) to a violation count, `below` (row, dir) to the
     phase bins under the minimum, `missing` lists (row, dir) left out."""
     viol, below = viol or {}, below or {}
@@ -63,7 +63,7 @@ def order_lines(viol=None, detector=1, control=1, setup=0, below=None, missing=(
                          f" viol_phase={'-3..4' if n else '0..-1'} gap_x_insn=0 gap_y_insn=0"
                          f" x_cyc_min={cyc.get(name, 30)} x_cyc_max=90 y_cyc_min={cyc.get(name, 30)} y_cyc_max=90")
             lines.append(f"S1P_MASKED row={name} dir={d} max_cyc={masked} sum_cyc=1 elapsed_cyc=4 duty_ppm=250000")
-            b = below.get((name, d), 0)
+            b = below.get((name, d), below_all)
             lines.append(f"S1P_PHASE row={name} dir={d} window=200 min_hits={3 if b else 70} below={b}"
                          f" empty=0 out=0 need=16")
             if name.startswith("R"):
@@ -76,7 +76,7 @@ def order_lines(viol=None, detector=1, control=1, setup=0, below=None, missing=(
 
 
 def uart_lines(**order):
-    return (["PLAT_INIT ok=1 warm=0 ltssm_off=1", "S1P_START core=0 clk_hz=200000000 ctrl22=0x5"]
+    return (["PLAT_INIT ok=1 warm=0 ltssm_off=1", "S1P_START core=0 clk_hz=200000000 uart_hz=50000000 ctrl22=0x5"]
             + tick_lines(0) + tick_lines(1) + order_lines(**order)
             + ["S1P_TICK_WARM core=0 result=NOT_RUN reason=restarting_proc0_restarts_the_SCMI_provider_and_the_link",
                "S1P_TICK_WARM_CONTROL core=1 fw=1 pending=1 taken=1", "S1P_TICK_WARM_ARM core=1 control=1",
@@ -101,7 +101,7 @@ def trace(n, start=100.0, long=(), lost=0):
 
 def console(reads=(40, 40, 1500, 20), before=57, after=None,
             dmesg="[    3.7] arm-scmi arm-scmi.1.auto: SCMI max-rx-timeout: 30ms\n", replies=None,
-            traced=False, slow=None, rate=48_000_000):
+            traced=False, slow=None, rate=50_000_000):
     """`slow` = (row, index, wall_ms, transfer_ms): one slow read and its transfer."""
     after = before + sum(reads) if after is None else after
     replies = replies or {}
@@ -236,6 +236,12 @@ class Verify(unittest.TestCase):
         # A detector's phase is not judged: its violations are what counts.
         self.assertEqual(self.run_case(lines=uart_lines(below={("R_SWAP", "10"): 4}))[1], "PASS")
 
+    def test_the_second_diagnostics_comb_is_uncovered(self):
+        # As on hardware (7a47901): about 110 of the 401 bins under 16 hits in every row.
+        out, result = self.run_case(lines=uart_lines(control=0, below_all=110))
+        self.assertEqual(result, "UNPROVEN")
+        self.assertEqual(out.count("status=UNCOVERED"), 10)
+
     def test_unproven_states_its_meaning_for_s1a(self):
         out, _ = self.run_case(lines=uart_lines(control=0))
         self.assertIn("S1P_P2_FOR_S1A not_a_pass:S1a_only_with_the_premise_carried_as_H", out)
@@ -339,6 +345,11 @@ class Revision3(unittest.TestCase):
         files["trace-row-2.txt"] = trace(39, 200.0)
         self.assertEqual(self.run_case(files=files)[1], "FAIL")
         self.assertEqual(self.run_case(files=console(traced=True, rate=0))[1], "FAIL")
+        # The expectation is the image's own clk_uart: 48 MHz against an image of 50 MHz fails,
+        # and an image that does not state its clk_uart cannot pass the trace line.
+        self.assertEqual(self.run_case(files=console(traced=True, rate=48_000_000))[1], "FAIL")
+        lines = [line.replace(" uart_hz=50000000", "") for line in uart_lines()]
+        self.assertEqual(self.run_case(lines=lines, files=console(traced=True))[1], "FAIL")
         self.assertEqual(self.run_case(files=console(traced=True, after=57 + 1600 + 1))[1], "FAIL")
         self.assertEqual(self.run_case(lines=uart_lines(masked=400_001), files=console(traced=True))[1], "FAIL")
         dmesg = "arm-scmi arm-scmi.1.auto: Timeout waiting for a free TX channel !\n"
