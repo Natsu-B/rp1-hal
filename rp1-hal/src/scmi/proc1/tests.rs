@@ -27,6 +27,9 @@ enum Ev {
 struct Fake {
     regs: BTreeMap<usize, u32>,
     quiesced: u32,
+    /// What proc0 published in `failed`, and after how many waits.
+    failed: u32,
+    fail_at: u32,
     held: u32,
     ready: u32,
     refused: u32,
@@ -48,6 +51,8 @@ impl Fake {
         Self {
             regs: BTreeMap::new(),
             quiesced: 0,
+            failed: 0,
+            fail_at: u32::MAX,
             held: HELD,
             ready: 0,
             refused: 0,
@@ -128,6 +133,12 @@ impl Proc1Io for Fake {
             self.quiesced = EPOCH;
         }
         self.quiesced
+    }
+    fn failed(&mut self) -> u32 {
+        if self.waits >= self.fail_at {
+            self.failed = EPOCH;
+        }
+        self.failed
     }
     fn held(&mut self) -> u32 {
         self.held
@@ -354,6 +365,58 @@ fn quiesced_follows_the_held_clocks() {
     let h = Handshake::new();
     publish_quiesced(&h, EPOCH, HELD);
     assert_eq!((h.held.load(), h.quiesced.load()), (HELD, EPOCH));
+}
+
+/// Handover M6: proc1 waits in WFE for the quiesce only until proc0 published that it gave up
+/// (`failed` = epoch, after a failed `prepare` or a `start` that stopped waiting). Then proc1
+/// installs nothing, enables nothing and reports [`ScmiNotReady::Platform`]; a `failed` of
+/// another epoch is not a failure. The wait ends at the first wake after the publication: each
+/// publication comes with an event (`publish_failed`).
+#[test]
+fn proc1_does_not_wait_after_proc0_gave_up() {
+    for (quiesce_at, fail_at) in [(u32::MAX, 0), (u32::MAX, 5), (0, 0), (3, 3)] {
+        let mut f = Fake::new();
+        f.quiesce_at = quiesce_at;
+        f.fail_at = fail_at;
+        assert_eq!(
+            start(&mut f, Priority::Six),
+            Err(ScmiNotReady::Platform),
+            "{quiesce_at} {fail_at}"
+        );
+        assert_eq!(f.waits, fail_at);
+        assert!(f.trace.is_empty(), "{:?}", f.trace);
+        assert_eq!(readiness_of(&f), None);
+    }
+    let mut f = Fake::new();
+    f.failed = EPOCH - 2;
+    assert_eq!(start(&mut f, Priority::Six), Ok(Start::Cold));
+    let h = Handshake::new();
+    publish_failed(&h, EPOCH);
+    assert_eq!(h.failed.load(), EPOCH);
+}
+
+/// Handover M6 / R2d D-5: a proc0 that parks on a panic or fault before its `prepare` published
+/// `quiesced` publishes `failed` (with an event), so proc1 reports [`ScmiNotReady::Platform`]
+/// instead of waiting; after the quiesce, or for the quiesce of another epoch, it publishes
+/// nothing more.
+#[test]
+fn a_proc0_parked_before_the_quiesce_tells_proc1() {
+    let h = Handshake::new();
+    publish_parked(&h, EPOCH);
+    assert_eq!(h.failed.load(), EPOCH);
+    let mut f = Fake::new();
+    f.failed = h.failed.load();
+    assert_eq!(start(&mut f, Priority::Six), Err(ScmiNotReady::Platform));
+
+    let h = Handshake::new();
+    h.quiesced.store(EPOCH - 1);
+    publish_parked(&h, EPOCH);
+    assert_eq!(h.failed.load(), EPOCH);
+
+    let h = Handshake::new();
+    publish_quiesced(&h, EPOCH, HELD);
+    publish_parked(&h, EPOCH);
+    assert_eq!(h.failed.load(), 0);
 }
 
 /// The declared priority 7 is the priority of proc1's line.
