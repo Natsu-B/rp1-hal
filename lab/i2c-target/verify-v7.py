@@ -23,8 +23,9 @@ LATE_OPEN_S = 10
 OPEN_MARGIN_S = 1
 
 
-def ordered(path, patterns):
-    lines = path.read_text(errors="replace").splitlines()
+def ordered(path, patterns, lines=None):
+    if lines is None:
+        lines = path.read_text(errors="replace").splitlines()
     last = -1
     for pattern in patterns:
         matches = [i for i, line in enumerate(lines) if re.fullmatch(pattern, line)]
@@ -33,6 +34,48 @@ def ordered(path, patterns):
         last = matches[0]
     if any(re.search(r"EXAMPLE_FAIL|panic|STALL", line) for line in lines):
         raise ValueError(f"{path.name}: fault marker")
+
+
+# As the runner's console_log.py prints uart0.clean.
+ANSI = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]")
+
+
+def clean(data):
+    return ANSI.sub(b"", data).replace(b"\r", b"").replace(b"\0", b"").decode(errors="replace")
+
+
+def jsonl(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def booted_uart0(log):
+    """The UART0 lines of the booted image: the chunks received after force-boot returned.
+
+    force-boot returns after the power cut and the power-on, so bytes received before that
+    are the previous image's, including a line the power cut broke off. A chunk is kept
+    whole, so a chunk that also holds older bytes stays in and fails the exact lines.
+    """
+    run = log / "continuous"
+    raw = (run / "uart0.raw").read_bytes()
+    reboots = [event for event in jsonl(run / "events.jsonl")
+               if event["kind"] == "esp_command_end" and event.get("command") == "force-boot"]
+    if len(reboots) != 1:
+        raise ValueError(f"uart0.raw: expected one force-boot, found {len(reboots)}")
+    if reboots[0]["rc"] != 0:
+        raise ValueError(f"uart0.raw: force-boot returned {reboots[0]['rc']}")
+    chunks = [chunk for chunk in jsonl(run / "timestamps.jsonl") if chunk["port"] == 0]
+    # Every byte has one receive time, and the times do not go back.
+    offset, time_ns = 0, 0
+    for chunk in chunks:
+        if chunk["offset"] != offset or chunk["bytes"] < 0 or chunk["monotonic_ns"] < time_ns:
+            raise ValueError(f"uart0.raw: no receive time for byte {offset}")
+        offset += chunk["bytes"]
+        time_ns = chunk["monotonic_ns"]
+    if offset != len(raw):
+        raise ValueError(f"uart0.raw: no receive time for byte {offset}")
+    reboot_ns = round(reboots[0]["mono"] * 1e9)
+    start = next((chunk["offset"] for chunk in chunks if chunk["monotonic_ns"] > reboot_ns), len(raw))
+    return clean(raw[start:]).splitlines()
 
 
 def peer(path):
@@ -45,7 +88,7 @@ def peer(path):
 
 
 def verify_peripherals(log):
-    ordered(log / "uart0.clean", [
+    ordered(log / "uart0.raw", [
         "hello from RP1 proc0",
         "EXAMPLE_END name=log result=PASS",
         *(f"EXAMPLE_END name={name} result=PASS" for name in ("blinky", "interrupt", "spi")),
@@ -53,7 +96,7 @@ def verify_peripherals(log):
         *(f"EXAMPLE_END name={name} result=PASS" for name in ("adc", "pwm", "i2c")),
         "UART1 READY",
         "EXAMPLE_END name=uart result=PASS",
-    ])
+    ], booted_uart0(log))
     ordered(log / "uart1-peer.log", ["UART_PEER_ARMED", "UART_PEER_END rc=0"])
     before, after = (peer(log / f"esp32-{sample}.txt") for sample in ("before", "after"))
     delta = tuple(new - old for old, new in zip(before, after))
@@ -105,15 +148,14 @@ def verify_late_open(log):
     print(f"FIRST_CLIENT utc={sends[0]['utc']} mono={sends[0]['mono']} plat_init_ns={start} delay_s={delay:.3f}")
 
 
-def verify_uart0(path, probes):
+def verify_uart0(log, probes):
     def fail(message):
-        raise ValueError(f"{path.name}: {message}")
+        raise ValueError(f"uart0.raw: {message}")
 
-    lines = path.read_text(errors="replace").splitlines()
+    lines = booted_uart0(log)
     starts = [i for i, line in enumerate(lines) if line.startswith(START[0])]
     if len(starts) != 1:
         fail(f"expected one boot, found {len(starts)}")
-    # Earlier lines belong to the previous image.
     boot = lines[starts[0]:]
     last = -1
     for prefix, value in (START, *(PROBES if probes else ()), QUEUE):
@@ -126,9 +168,9 @@ def verify_uart0(path, probes):
         # The main loop prints ticks, so every start-up line comes before the first one.
         if prefix != QUEUE[0] and any(line.startswith("proc0 tick ") for line in boot[:last]):
             fail(f"a tick came before {boot[last]!r}")
-    if not probes and any(line.startswith(prefix) for line in boot for prefix, _ in PROBES):
+    if not probes and any(line.startswith(prefix) for line in lines for prefix, _ in PROBES):
         fail("the example prints no probe lines, so this is another image")
-    if any(re.search(r"EXAMPLE_FAIL|STALL|\b(?:panic|fault)\b", line, re.I) for line in boot):
+    if any(re.search(r"EXAMPLE_FAIL|STALL|\b(?:panic|fault)\b", line, re.I) for line in lines):
         fail("fault marker")
     ticks = [int(m[1]) for line in boot[:last] if (m := re.fullmatch(r"proc0 tick (\d+)", line))]
     if not ticks or ticks[0] < LATE_OPEN_S:
@@ -140,7 +182,7 @@ def verify_uart0(path, probes):
 
 
 def verify_dual_core(log, probes):
-    verify_uart0(log / "uart0.clean", probes)
+    verify_uart0(log, probes)
     verify_late_open(log)
     ordered(log / "rpc.txt", [
         r"PING_RTT n=1000 failed=0 p50_us=\d+ p99_us=\d+ max_us=\d+",

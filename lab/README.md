@@ -741,6 +741,9 @@ STOCK_BOOT=... ROOTFS=... INITRAMFS=... NFS_ROOT=... bash lab/v7/package.sh "$IM
 
 Boot each image on its own from the standard NFS root and pass the capture to
 `i2c-target/verify-v7.py` with the image's label. A pass of one label says nothing about another.
+The verifier judges only the UART0 chunks the capture received after `force-boot` returned,
+after the power-on. The previous image keeps printing until the power cut, which can break
+off a line. A capture without that event or without a receive time for every byte fails.
 Stage `ping/v7-dual-core.sh`, `linux-ping` and `linux-status` from the same checkout
 in one guest directory. Run the gate with no arguments for the default v3 wire.
 It checks 1,000 RPCs, a channel nonce echo and both cores' status over 2.2 s.
