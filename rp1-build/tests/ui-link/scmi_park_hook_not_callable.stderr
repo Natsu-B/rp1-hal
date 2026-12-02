@@ -5,9 +5,9 @@ error[E0603]: function `__rp1_scmi_park` is private
     |                    ^^^^^^^^^^^^^^^ private function
     |
 note: the function `__rp1_scmi_park` is defined here
-   --> $GENERATED:239:1
+   --> $GENERATED:240:1
     |
-239 | unsafe fn __rp1_scmi_park() {
+240 | unsafe fn __rp1_scmi_park() {
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error[E0133]: call to unsafe function `__rp1_scmi_park` is unsafe and requires unsafe block
