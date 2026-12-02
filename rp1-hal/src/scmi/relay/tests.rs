@@ -4,9 +4,12 @@
 //! entry of its handler; between entries any of them may act. Every schedule up to a bound of
 //! such choices is run (`explore`).
 //!
-//! Delivery of proc0's IRQ57: `Level` re-pends while the mailbox bit is set; `Pulse` pends only
-//! when Linux sets the bit while IRQ57 is not active, the conservative case behind the tail
-//! pend. proc1's line is a level: the force (design §3.2).
+//! Delivery of proc0's IRQ57: `Level` re-pends while the mailbox bit is set; `Edge` pends when
+//! Linux sets the bit, also while IRQ57 is active (an NVIC latches a rising edge in that state);
+//! `Pulse` pends only when Linux sets the bit while IRQ57 is not active, an input that drops an
+//! assertion during the handler. Which of them RP1's IRQ57 is, is not documented (HYP). The last
+//! choice point of a relay entry is its exception return, after its last access. proc1's line
+//! is a level: the force (design §3.2).
 extern crate std;
 
 use super::super::{
@@ -27,6 +30,7 @@ const BASE_VERSION: u32 = (BASE_PROTOCOL as u32) << 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Delivery {
     Level,
+    Edge,
     Pulse,
 }
 
@@ -181,7 +185,7 @@ impl Rig {
             .insert(SHMEM + 4 * PAYLOAD, 0xdead_0000 | k as u32);
         let was = self.events;
         self.events = true;
-        if self.get(GATE) & 1 != 0 && !was && (self.delivery == Delivery::Level || !self.p0.active)
+        if self.get(GATE) & 1 != 0 && !was && (self.delivery != Delivery::Pulse || !self.p0.active)
         {
             self.p0.pending = true;
         }
@@ -240,6 +244,8 @@ impl Rig {
         let mut relay = self.relay.take().unwrap();
         super::relay(&mut Core0(self), &mut relay);
         self.relay = Some(relay);
+        // The exception return: Linux may ring after the entry's last read of the mailbox.
+        self.access(0);
         self.p0.active = false;
         if self.p0.enabled && self.level0() {
             self.p0.pending = true;
@@ -420,15 +426,15 @@ fn explore(
 }
 
 /// Every request is answered exactly once, nothing else writes FREE, the counts agree, and no
-/// quarantine: under both deliveries, for every schedule. Writes take effect at once here, so
-/// the relay's drain read is not needed for any of these properties: without it the schedules
-/// lose one choice point and only the coverage check below notices (its purpose, fewer empty
-/// entries, is HYP and left to the hardware run). Every schedule (the search is exhaustive: the protocol
-/// is run; the protocol leaves few choice points: 3,303 schedules for four requests under each delivery).
+/// quarantine: under a level and an edge input, for every schedule (exhaustive: 14,116
+/// schedules for four requests under each). Writes take effect at once here, so the relay's
+/// drain read is not needed for any of these properties: without it the schedules lose one
+/// choice point and only the coverage check below notices (its purpose, fewer empty entries,
+/// is HYP and left to the hardware run).
 #[test]
 fn no_lost_request() {
     const N: usize = 4;
-    for delivery in [Delivery::Level, Delivery::Pulse] {
+    for delivery in [Delivery::Level, Delivery::Edge] {
         let mut seen = Vec::new();
         let runs = explore(
             usize::MAX,
@@ -457,6 +463,32 @@ fn no_lost_request() {
         assert!(runs > 100, "{delivery:?}: {runs} schedules");
         std::println!("{delivery:?}: {runs} schedules");
     }
+}
+
+/// r4 #2: a ring after the relay entry's last read of the mailbox, before its exception return.
+/// A `Level` or `Edge` input pends IRQ57 again and the request is relayed (`no_lost_request`).
+/// An input that drops the assertion while IRQ57 is active loses it: the request waits in the
+/// mailbox with IRQ57 idle until Linux times out. The relay's hot path cannot close that window
+/// in software (any last check leaves one before the return, and R4 has 1 instruction left), so
+/// the relay relies on RP1's IRQ57 being a level or an edge (HYP; a lost ring shows on hardware
+/// as a Linux SCMI timeout).
+#[test]
+fn a_ring_at_the_relays_return_is_lost_only_if_the_input_drops_it() {
+    let mut lost = 0;
+    explore(
+        usize::MAX,
+        |chooser| Rig::new(Delivery::Pulse, 2, chooser),
+        |rig| {
+            if rig.linux.sent == 2 && rig.linux.answers == [1, 0] {
+                assert!(rig.events && !rig.p0.pending && !rig.p0.active);
+                lost += 1;
+            }
+        },
+    );
+    assert!(
+        lost > 0,
+        "the exception return is a choice point of the model"
+    );
 }
 
 /// Up to 15 empty IRQ57 entries before each of several requests: each relayed request ends the
