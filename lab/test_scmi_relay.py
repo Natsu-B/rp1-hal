@@ -108,7 +108,7 @@ def count_line(relays, requests, copied=1):
             f"p1_requests={requests} p1_duplicates=0 p1_spurious=0 plat_scmi=Serving({min(requests, 65535)}) p1_unhandled=0")
 
 
-def capture(directory, text, stale=b"", events=True):
+def capture(directory, text, stale=b"", events=True, end=None):
     """The capture of a boot: `stale` bytes of the image before the reboot, the force-boot end
     event, then `text`, with the layout of capture.py (events.jsonl, timestamps.jsonl)."""
     c = Path(directory) / "continuous"
@@ -123,7 +123,7 @@ def capture(directory, text, stale=b"", events=True):
     kinds = [{"utc": "x", "mono": 0.5, "kind": "esp_command_start", "command": "force-boot"}]
     if events:
         kinds.append({"utc": "x", "mono": 12.0, "kind": "esp_command_end", "command": "force-boot",
-                      "rc": 0, "output": "OK\n"})
+                      "rc": 0, "output": "OK\n", **(end or {})})
     (c / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in kinds))
 
 
@@ -307,6 +307,32 @@ class Verify(unittest.TestCase):
         self.assertEqual(verify.ready(self.boot.dir), 0)
         capture(self.boot.dir, "PLAT_INIT ok=0 error=ScmiNotReady(Timeout)\n", stale=uart().encode())
         self.assertEqual(verify.ready(self.boot.dir), 1)
+
+    def test_the_boundary_follows_the_v7_rule(self):
+        c = self.boot.dir / "continuous"
+        # A chunk received at the very time of the event is not after it.
+        capture(self.boot.dir, uart(), stale=b"proc0 tick 1\n", end={"mono": 30.0})
+        rc, rows, text = self.boot.judge()
+        self.assertEqual(rows["start"], "FAIL", text)
+        for end, reason in (({"rc": 1}, "force-boot ended with rc 1"),):
+            capture(self.boot.dir, uart(), end=end)
+            rc, rows, text = self.boot.judge()
+            self.assertEqual(rows["boot"], "FAIL")
+            self.assertIn(reason, text)
+        capture(self.boot.dir, uart())
+        events = (c / "events.jsonl").read_text()
+        (c / "events.jsonl").write_text(events + events.splitlines()[-1] + "\n")
+        rc, rows, text = self.boot.judge()
+        self.assertIn("ROW boot FAIL 2 force-boot end events", text)
+        # Every byte needs one receive time: a gap, an overlap or a time going back fails.
+        for change in ({"offset": 3}, {"bytes": 10**9}, {"monotonic_ns": 0}):
+            capture(self.boot.dir, uart(), stale=b"proc0 tick 1\n")
+            stamps = [json.loads(l) for l in (c / "timestamps.jsonl").read_text().splitlines()]
+            stamps[-1].update(change)
+            (c / "timestamps.jsonl").write_text("".join(json.dumps(x) + "\n" for x in stamps))
+            rc, rows, text = self.boot.judge()
+            self.assertEqual(rows["boot"], "FAIL", (change, text))
+            self.assertEqual(rc, 1)
 
     def test_a_boot_without_its_force_boot_end_fails(self):
         capture(self.boot.dir, uart(), events=False)

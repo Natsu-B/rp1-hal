@@ -62,7 +62,11 @@ ANSI = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\
 
 def boot_uart(boot):
     """UART0 as received after this boot's force-boot ended, cleaned as console_log.py does,
-    or None with the reason."""
+    or None with the reason. The rule of the V7 verifier: exactly one `esp_command_end` of
+    `force-boot`, with rc 0; every byte of uart0.raw has a receive time (the chunks of
+    timestamps.jsonl follow each other without a gap or an overlap, and their times do not go
+    back); only whole chunks received strictly after the event are judged. Anything else fails
+    the boot; there is no fallback to the whole capture."""
     c = boot / "continuous"
     try:
         events = [json.loads(l) for l in (c / "events.jsonl").read_text().splitlines() if l.strip()]
@@ -71,11 +75,24 @@ def boot_uart(boot):
     except (OSError, ValueError) as error:
         return None, f"capture unreadable: {error}"
     ends = [e for e in events if e.get("kind") == "esp_command_end" and e.get("command") == "force-boot"]
-    if len(ends) != 1 or ends[0].get("rc") != 0:
+    if len(ends) != 1:
         return None, f"{len(ends)} force-boot end events"
-    at = ends[0]["mono"] * 1e9
-    after = [s["offset"] for s in stamps if s.get("port") == 0 and s["monotonic_ns"] >= at]
-    cut = min(after) if after else len(raw)
+    if ends[0].get("rc") != 0:
+        return None, f"force-boot ended with rc {ends[0].get('rc')}"
+    chunks = [s for s in stamps if s.get("port") == 0]
+    offset, time_ns = 0, 0
+    for chunk in chunks:
+        try:
+            if chunk["offset"] != offset or chunk["bytes"] <= 0 or chunk["monotonic_ns"] < time_ns:
+                return None, f"no single receive time for byte {offset}"
+        except (KeyError, TypeError):
+            return None, f"unreadable chunk at byte {offset}"
+        offset += chunk["bytes"]
+        time_ns = chunk["monotonic_ns"]
+    if offset != len(raw):
+        return None, f"no receive time for byte {offset} of {len(raw)}"
+    at = round(ends[0]["mono"] * 1e9)
+    cut = next((s["offset"] for s in chunks if s["monotonic_ns"] > at), len(raw))
     text = ANSI.sub(b"", raw[cut:]).replace(b"\r", b"").replace(b"\0", b"").decode(errors="replace")
     return text, f"ignored_bytes_before_boot={cut}"
 
