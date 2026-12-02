@@ -828,6 +828,41 @@ fn an_invalid_polling_deadline_leaves_the_transfer_running() {
 }
 
 #[test]
+fn an_invalid_raw_irq_wait_deadline_cannot_consume_visible_done() {
+    use super::irq::tests::{isr, slot};
+    use core::mem::ManuallyDrop;
+
+    let _slot = slot();
+    let mut io = running();
+    io.stuck = true;
+    let n = 2;
+    let mut state = State::Idle;
+    start_block::<0>(
+        &mut io,
+        n,
+        &mut state,
+        BusAddr(BusAddr::SRAM),
+        BusAddr(BusAddr::SRAM + 0x100),
+        32,
+    )
+    .unwrap();
+    let mut raw = ManuallyDrop::new(RawTransfer::<0>::new(n, &mut state));
+    io.stop(n, int::DMA_TFR_DONE);
+    isr(&mut io, n).unwrap();
+    assert!(!raw.expects_irq());
+    let invalid = Deadline::at(timer::Instant::from_ticks(io.now + u64::from(u32::MAX)));
+    let before = io.writes.len();
+    assert_eq!(
+        raw.probe_before_irq_wait(&mut io, invalid),
+        Some(Err(Error::Wait(timer::Error::InvalidDeadline)))
+    );
+    assert_eq!(&io.writes[before..], &[]);
+    assert_eq!(raw.result, None);
+    let expired = Deadline::at(timer::Instant::from_ticks(io.now));
+    assert_eq!(raw.probe_before_irq_wait(&mut io, expired), Some(Ok(())));
+}
+
+#[test]
 fn a_polling_timeout_keeps_the_copy_running_and_its_leases_claimed() {
     for complete in [true, false] {
         let mut io = running();

@@ -245,6 +245,53 @@ fn pio_polling_accepts_completion_at_deadline_and_retires_request() {
 }
 
 #[test]
+fn an_invalid_pio_wait_deadline_cannot_start_request_ack() {
+    let _slot = slot();
+    for polling in [true, false] {
+        let mut io = fake();
+        let mut ch = irq_channel::<3>();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut held = false;
+        let transfer = ch
+            .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(true, 0), None)
+            .unwrap();
+        let mut transfer = ManuallyDrop::new(transfer);
+        io.stop(3, int::DMA_TFR_DONE);
+        isr(&mut io, 3).unwrap();
+        assert!(!transfer.expects_irq());
+
+        let invalid = Deadline::at(Instant::from_ticks(io.now + u64::from(u32::MAX)));
+        let before = io.writes.len();
+        let result = if polling {
+            Some(transfer.wait_accepted(&mut io, invalid))
+        } else {
+            transfer.probe_before_irq_wait(&mut io, invalid)
+        };
+        assert_eq!(
+            result,
+            Some(Err(Error::Wait(crate::timer::Error::InvalidDeadline))),
+            "polling={polling}, writes={:?}",
+            &io.writes[before..]
+        );
+        assert!(io.writes[before..].is_empty());
+        assert!(transfer.retirement == Retirement::Payload);
+        assert!(transfer.raw.result.is_none() && *transfer.fifo_held);
+
+        let expired = Deadline::at(Instant::from_ticks(io.now));
+        let result = if polling {
+            Some(transfer.wait_accepted(&mut io, expired))
+        } else {
+            transfer.probe_before_irq_wait(&mut io, expired)
+        };
+        assert_eq!(result, Some(Ok(())));
+        transfer.release_on_drop(&mut io);
+        let _ = transfer;
+        assert!(!held && !lease.is_quarantined());
+    }
+}
+
+#[test]
 fn a_missing_request_ack_leaves_the_lease_and_fifo_quarantined() {
     let mut io = fake();
     io.accept_pio_request = false;

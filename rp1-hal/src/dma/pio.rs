@@ -918,7 +918,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
 
     /// Wait for payload completion and request retirement by IRQ40 in thread mode.
     ///
-    /// `Timeout` leaves the claims held and requests no stop. Wait again or cancel.
+    /// A timeout or invalid deadline leaves the claims held and requests no stop.
     /// `Recovering` leaves them held while a fault or cancellation is not yet proven
     /// stopped, or if no interrupt can report that proof. TX completion covers the DMA request, while the SM can
     /// continue consuming words after this call.
@@ -930,13 +930,25 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     ) -> Result<(), Error> {
         let mut context = wait.thread_context()?;
         Irq::<CORE>::admit()?;
-        if !self.expects_irq()
-            && let Some(result) = self.step(&mut Mmio)
-        {
+        if let Some(result) = self.probe_before_irq_wait(&mut Mmio, end) {
             return result;
         }
         let result = irq.wait(self.raw.n, &mut context, end, &mut || self.step(&mut Mmio));
         self.at_deadline(result)
+    }
+
+    fn probe_before_irq_wait(
+        &mut self,
+        io: &mut impl Registers,
+        end: Deadline,
+    ) -> Option<Result<(), Error>> {
+        if self.expects_irq() {
+            return None;
+        }
+        if let Err(error) = check_wait_horizon(end, read_instant(io)) {
+            return Some(Err(error));
+        }
+        self.step(io)
     }
 
     /// Await payload completion and request retirement, with the same proof as
