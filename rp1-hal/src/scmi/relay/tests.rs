@@ -416,8 +416,11 @@ fn explore(
 }
 
 /// Every request is answered exactly once, nothing else writes FREE, the counts agree, and no
-/// quarantine: under both deliveries, for every schedule (the search is exhaustive: the protocol
-/// leaves few choice points: 3,303 schedules for four requests under each delivery).
+/// quarantine: under both deliveries, for every schedule. Writes take effect at once here, so
+/// the relay's drain read is not needed for any of these properties: without it the schedules
+/// lose one choice point and only the coverage check below notices (its purpose, fewer empty
+/// entries, is HYP and left to the hardware run). Every schedule (the search is exhaustive: the protocol
+/// is run; the protocol leaves few choice points: 3,303 schedules for four requests under each delivery).
 #[test]
 fn no_lost_request() {
     const N: usize = 4;

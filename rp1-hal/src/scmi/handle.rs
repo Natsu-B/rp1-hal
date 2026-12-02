@@ -52,10 +52,11 @@ impl Scmi<rp1_rt::Proc1> {
     /// app-only restart of proc1) leaves the channel as it is; its votes and counters restart
     /// at zero because proc1's startup zeroes `.bss` (the reload must keep them).
     ///
-    /// Lab only until the declaration exists (R2c): call it first in proc1's `main`, with
-    /// interrupts unmasked. Linux sees RP1 only after it returned `Ok` and proc0's `start`
+    /// Lab only until the declaration exists (R2c), with rp1-hal's `test-hooks`: call it first in
+    /// proc1's `main`, with interrupts unmasked. Linux sees RP1 only after it returned `Ok` and proc0's `start`
     /// enabled the relay.
     #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
     pub fn __start(_core: &mut rp1_rt::Proc1) -> Result<Self, crate::platform::ScmiNotReady> {
         super::proc1::start(&mut irq::Mmio)?;
         Ok(Self { _core: PhantomData })

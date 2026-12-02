@@ -58,6 +58,8 @@ jobs:
       - run: cargo clippy --locked -p rp1-hal --all-targets --features eh-nb -- -D warnings
       # The serving-core switch of the SCMI relay, for its lab image until the declaration exists.
       - run: cargo clippy --locked -p rp1-hal --all-targets --features unstable-scmi-proc1 -- -D warnings
+      # With the lab entry that starts proc1's server, as lab/scmi-relay builds it.
+      - run: cargo clippy --locked -p rp1-hal --all-targets --features unstable-scmi-proc1,test-hooks -- -D warnings
       # The dead-man SM is public only for its lab probe.
       - run: cargo clippy --locked -p rp1-hal --all-targets --features unstable-deadman -- -D warnings
       # The unstable latest-value region; its tests run without the feature.

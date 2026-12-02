@@ -8,6 +8,10 @@
 //! the reason and leaves the line disabled. proc0's `start` waits for either with its wait timer
 //! (10 ms from the entry into `start`) before it lets the link up. A start in an epoch that
 //! already published `ready` leaves the channel as it is.
+//!
+//! proc1 reaches its start only through `Scmi::<Proc1>::__start`, which also needs rp1-hal's
+//! `test-hooks` until the declaration generates the call; without it the start is built and
+//! unused.
 use super::{
     irq::{self, Io, Line},
     relay::{FORCE_BIT, FORCE_CLR, PROC1_INTE, PROC1_INTF, PROC1_INTS, QUARANTINED, Word},
@@ -54,6 +58,10 @@ pub(crate) static HANDSHAKE: Handshake = Handshake {
 
 /// What proc1's start uses besides the registers: the start words, the epoch, events and the
 /// server state. Separate so the host tests can run the start against a fake.
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 pub(crate) trait Proc1Io: Io {
     fn epoch(&mut self) -> u32;
     fn quiesced(&mut self) -> u32;
@@ -70,6 +78,10 @@ pub(crate) trait Proc1Io: Io {
 
 /// How proc1's server started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 pub(crate) enum Start {
     Cold,
     /// The epoch's server had already started: the channel was left as it was.
@@ -77,6 +89,10 @@ pub(crate) enum Start {
 }
 
 /// proc1's start. Returns once the server serves, or with the refusal it published.
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 pub(crate) fn start(io: &mut impl Proc1Io) -> Result<Start, ScmiNotReady> {
     let epoch = io.epoch();
     while io.quiesced() != epoch {

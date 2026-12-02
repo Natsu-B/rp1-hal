@@ -8,7 +8,7 @@ license.workspace = true
 # a feature of this crate, not of its dependency line, so that a build of the whole workspace does
 # not turn the switch on for every crate (Cargo unifies features).
 [features]
-proc1-serves = ["rp1-hal/unstable-scmi-proc1"]
+proc1-serves = ["rp1-hal/unstable-scmi-proc1", "rp1-hal/test-hooks"]
 
 [[bin]]
 name = "scmi-relay"

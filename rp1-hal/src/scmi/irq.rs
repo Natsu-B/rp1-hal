@@ -150,6 +150,10 @@ pub(crate) fn open_irq57(io: &mut impl Io) {
 
 /// proc1's server: publishes Serving with zero requests, then enables its line `L`.
 #[cfg(any(test, feature = "unstable-scmi-proc1"))]
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 pub(crate) fn publish_and_arm<L: Line>(io: &mut impl Io) {
     io.publish(SERVING);
     io.barrier();
@@ -243,6 +247,10 @@ impl Io for Mmio {
     }
 }
 
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 fn prepare_server<H: ClockHardware>(io: &mut impl Io, clocks: H, held: u32) -> Server<'static, H> {
     super::reset_channel(&mut Mailbox {
         io,
@@ -255,6 +263,10 @@ fn prepare_server<H: ClockHardware>(io: &mut impl Io, clocks: H, held: u32) -> S
 /// Call once on the serving core with clock authority and the server's line disabled. The
 /// server must have exclusive use of mailbox channel 0, its shared memory, and the
 /// Linux-owned clock generators on RP1.
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 pub(crate) unsafe fn install(held: u32) {
     let state = State {
         server: prepare_server(&mut Mmio, Rp1Clocks { _private: () }, held),
@@ -270,6 +282,10 @@ pub(crate) unsafe fn install(held: u32) {
 /// As [`install`].
 #[cfg_attr(not(feature = "unstable-scmi-proc1"), allow(dead_code))]
 #[cfg(any(test, feature = "unstable-scmi-proc1"))]
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 pub(crate) unsafe fn install_keeping_channel(held: u32) {
     let state = State {
         server: Server::new(RP1_CLOCKS, Rp1Clocks { _private: () }).holding(held),

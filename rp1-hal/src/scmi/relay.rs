@@ -20,8 +20,16 @@ use irq::{Io, Line, Proc0Line};
 /// IO_BANK1 (regdb `io-bank1.toml`), proc1's interrupt words. The bank-1 `PROC1_*` fields are
 /// inherited from bank 0 in the PAC; the probe read and wrote them on hardware.
 const BANK1: usize = 0x400d_4000;
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 pub(crate) const PROC1_INTE: usize = BANK1 + 0x110;
 pub(crate) const PROC1_INTF: usize = BANK1 + 0x114;
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 pub(crate) const PROC1_INTS: usize = BANK1 + 0x118;
 /// The SET and CLR aliases of `PROC1_INTF`: no read-modify-write of a shared register.
 pub(crate) const FORCE_SET: usize = PROC1_INTF + 0x2000;
@@ -94,7 +102,10 @@ pub(crate) fn relay(io: &mut impl Io, r: &mut Relay) {
         empty(io, r);
         return;
     }
-    // Both posted. The read of the force drains them before the mailbox is read again.
+    // Both posted. HYP (unverified): the read of the force drains them before the mailbox is
+    // read again and before exception return, so a clear still in flight does not pend an
+    // empty entry. No property of the host model needs it (removing it loses or doubles no
+    // request); the hardware run prints the empty entries, from which R2d decides.
     io.write(PROC_EVENTS_CLR, CHANNEL);
     io.write(FORCE_SET, FORCE_BIT);
     let _ = io.read(PROC1_INTF);

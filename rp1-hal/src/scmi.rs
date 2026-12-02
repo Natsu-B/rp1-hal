@@ -701,11 +701,19 @@ const FLAGS: usize = 4;
 const LENGTH: usize = 5;
 const HEADER: usize = 6;
 const PAYLOAD: usize = 7;
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 const WORDS: usize = 64;
 const FREE: u32 = 1;
 const FLAG_INTR: u32 = 1;
 
 /// Zeroes the area and marks the channel free. Linux waits for FREE before its first request.
+#[cfg_attr(
+    all(feature = "unstable-scmi-proc1", not(feature = "test-hooks")),
+    allow(dead_code)
+)]
 pub(crate) fn reset_channel(t: &mut impl Transport) {
     for i in 0..WORDS {
         t.write(i, 0);
