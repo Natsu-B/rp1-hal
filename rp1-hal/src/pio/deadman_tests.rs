@@ -340,6 +340,24 @@ fn restoring_status_n_with_empty_fifo_takes_five_to_nine_cycles() {
     assert_eq!(steady.pc, 5);
 }
 
+#[test]
+fn a_token_after_the_last_empty_status_read_does_not_extend_the_deadline() {
+    let mut sim = armed(1, 1, 0);
+    sim.run(8); // The second MOV STATUS has just read an empty FIFO.
+    assert_eq!(sim.pc, 6);
+    assert!(sim.pin && !sim.flag);
+    sim.push(1);
+    let saved = sim.cycle;
+    assert_eq!(sim.until_low(10), Some(saved + 4));
+    sim.run(30);
+    assert!(sim.flag && !sim.pin);
+    assert_eq!(sim.fifo.len(), 1);
+    sim.rearm(1);
+    sim.run(5);
+    assert!(sim.pin);
+    assert!(sim.fifo.is_empty());
+}
+
 /// Pushes while latched stay in the FIFO: the SM never passes `irq wait` without the clear.
 #[test]
 fn a_stale_token_never_rearms() {

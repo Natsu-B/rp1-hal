@@ -83,7 +83,11 @@ the 12-instruction dead-man program on one SM. The feature is unstable,
 exists for its lab probe, and is not covered by the 1.0 API freeze. The
 planned safe output will use the dead-man without this feature. The pin
 stays low until the first `rearm`. The SM then holds it high while `feed`
-pushes the token and latches it low when the feed stops for the timeout.
+pushes the token in time and latches it low when the deadline expires.
+A successful `feed` confirms that the FIFO accepted the token. After the
+last empty `MOV STATUS` read, a successful push can coincide with a trip
+at the current deadline. The token then stays queued until an explicit
+`rearm`.
 The longest time from the last push to the low level is `dead_man_bound`
 SM cycles. This bound excludes the APB write and pad synchronisation.
 `DeadMan` cannot stop, restart or release its SM.
