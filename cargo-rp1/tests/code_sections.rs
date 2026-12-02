@@ -439,19 +439,20 @@ tail:
     );
     let dir = tempfile::tempdir().unwrap();
     let elf = link(dir.path(), &asm, [0; 4]);
-    let plan = cargo_rp1::isram::plan(&elf, "arm-none-eabi-objdump".as_ref()).unwrap();
-    let planned: Vec<_> = plan
-        .functions
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
-    assert_eq!(planned, ["leaf"]);
+    let objdump = OsStr::new("arm-none-eabi-objdump");
+    let plan = || cargo_rp1::isram::plan(&elf, objdump.as_ref());
 
     let mut bytes = fs::read(&elf).unwrap();
     let file = object::File::parse(bytes.as_slice()).unwrap();
     let leaf = file.symbols().find(|s| s.name() == Ok("leaf")).unwrap();
     let start = (leaf.address() & !1) as u32;
     let end = start + leaf.size() as u32;
+    let section = file
+        .section_by_index(leaf.section_index().unwrap())
+        .unwrap();
+    let (offset, _) = section.file_range().unwrap();
+    let gap = (offset + u64::from(end) - section.address()) as usize;
+    assert_eq!(&bytes[gap..gap + 2], &[0xd4, 0xd4]);
     for (name, value) in [
         ("__rp1_resident_text", start),
         ("__rp1_resident_text_end", end),
@@ -459,9 +460,35 @@ tail:
         let offset = symbol_offset(&bytes, name);
         put_word(&mut bytes, offset + 4, value);
     }
-    fs::write(&elf, bytes).unwrap();
+    fs::write(&elf, &bytes).unwrap();
+    let dump = run(
+        objdump,
+        &[
+            "-d".as_ref(),
+            "--no-show-raw-insn".as_ref(),
+            elf.as_os_str(),
+        ],
+    );
+    assert!(
+        cargo_rp1::isram::call_graph(std::str::from_utf8(&dump).unwrap())["leaf"].contains("far")
+    );
+    let plan_result = plan().unwrap();
+    let planned: Vec<_> = plan_result
+        .functions
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(planned, ["leaf"]);
     let resident = check_image(&elf).unwrap().resident.unwrap();
     assert!(resident.functions.contains("leaf"));
     assert!(resident.calls_out.is_empty(), "{resident:?}");
     assert!(resident.reached.is_empty(), "{resident:?}");
+
+    // A real branch placed in the gap is executable code outside any function.
+    bytes[gap..gap + 2].copy_from_slice(&0xe000u16.to_le_bytes());
+    fs::write(&elf, bytes).unwrap();
+    let error = check_image(&elf).unwrap_err().to_string();
+    assert!(error.contains("outside every function"), "{error}");
+    let error = plan().unwrap_err().to_string();
+    assert!(error.contains("outside every function"), "{error}");
 }
