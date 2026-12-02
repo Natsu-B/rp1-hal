@@ -132,7 +132,7 @@ impl Summary {
         self.old_max = self.old_max.max(late);
         self.old_span = self.old_span.max(SPAN_US.load(Relaxed));
         self.span = self.span.max(SPAN.load(Relaxed));
-        let Some(edge) = edge() else {
+        let Some(edge) = edge(None) else {
             self.invalid += 1;
             return;
         };

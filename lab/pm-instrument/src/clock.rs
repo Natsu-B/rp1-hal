@@ -58,17 +58,17 @@ pub fn free_run() {
 }
 
 #[rp1_rt::isram]
-pub fn edge() -> Option<Edge> {
-    crate::edge::sample_edge(now, stamp, None)
+pub fn edge(target: Option<u32>) -> Option<Edge> {
+    crate::edge::sample_edge(now, stamp, target)
 }
 
 pub fn check(core: u8, hz: u32) {
     free_run();
-    let Some(begin) = edge() else {
+    let Some(begin) = edge(None) else {
         log!("PM_CALIBRATION_MISS core={core} edge=begin\n").unwrap();
         return;
     };
-    let Some(end) = crate::edge::calibration_end(begin.us, now, stamp) else {
+    let Some(end) = crate::edge::calibration_end(begin.us, now, edge) else {
         log!("PM_CALIBRATION_MISS core={core} edge=target\n").unwrap();
         return;
     };

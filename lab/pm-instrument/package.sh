@@ -14,6 +14,8 @@ disk
 if [[ -d $sets ]]; then
     (cd "$sets" && sha256sum --strict --quiet -c MANIFEST.sha256)
     test "$(cat "$sets/SOURCE")" = "$head"
+    cmp "$sets/pm-instrument.elf" "$sets/set/boot/rp1.elf"
+    python3 lab/pm-instrument/check-sampler.py "$sets/pm-instrument.elf"
     printf 'package verified %s\n' "$sets"
     exit 0
 fi
@@ -26,6 +28,7 @@ build() {
 
 build cargo rp1 build --locked -p pm-instrument --target thumbv7m-none-eabi --release
 cp "$CARGO_TARGET_DIR/thumbv7m-none-eabi/release/pm-instrument" "$stage/pm-instrument.elf"
+python3 lab/pm-instrument/check-sampler.py "$stage/pm-instrument.elf" > "$stage/sampler-check.txt"
 build cargo rp1 check "$stage/pm-instrument.elf" --require-source "$head" --require-schema 3 --require-link-irq --require-link-wake > "$stage/elf-check.txt"
 build cargo build --locked -p rp1boot --target aarch64-unknown-none-softfloat --release
 llvm-objcopy -O binary "$CARGO_TARGET_DIR/aarch64-unknown-none-softfloat/release/rp1boot" "$stage/rp1boot.img"
