@@ -513,6 +513,12 @@ STATIC (2026-11-28). See [Interrupt priorities](interrupts.md#優先度).
 - `Pcie` no longer implements `Send`. Retain it in proc0 thread mode. Use
   `pcie_state()` or `scmi_state()` for the published state from either core.
 
+## Latest-value region
+
+- **Breaking · STATIC.** Concurrent writes and reads through `LatestTx::attach` and
+  `LatestRx::attach` require an I/O mapping shared with an external processor.
+  Serialize conflicting accesses when using ordinary Rust memory.
+
 ## SCMI serve path
 
 STATIC unless marked HW.
