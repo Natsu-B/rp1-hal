@@ -2,19 +2,32 @@
 //! and the start handshake with proc0. proc1 serves on IO_BANK1's line, which proc0's relay
 //! forces ([`super::relay`]).
 //!
-//! Start order (design §6.2): proc0's `prepare` quiesces the endpoint, publishes the held clocks
-//! and then [`Handshake::quiesced`] = the boot epoch. proc1 waits in WFE for it, or for
-//! [`Handshake::failed`] = the epoch, which proc0 publishes when its `prepare` fails, when it
-//! parks on a panic or fault before the quiesce, or when its `start` stops waiting for proc1:
-//! then proc1 does not serve. On a cold start (`ready` is not this epoch) proc1 checks the line
-//! (§3.4), clears the channel, installs the server, enables its line and publishes `ready` =
-//! epoch; or it publishes `refused` = epoch with the reason and leaves the line disabled.
-//! proc0's `start` waits for either with its wait timer (10 ms from the entry into `start`)
-//! before it lets the link up.
+//! Start order (design §6.2). proc0's `prepare` quiesces the endpoint, publishes the held clocks
+//! and then [`Handshake::quiesced`] = the boot epoch. proc1 waits for it in WFE, bounded by its
+//! own wait timer ([`SCMI_QUIESCE_WAIT_US`]). On a cold start proc1 checks the line (§3.4); a busy
+//! line is refused (`refused` = epoch, with the values). Otherwise proc1 clears the channel and
+//! installs the server with its line still disabled, then reports `ready` = epoch with the
+//! shared TIMER at that point (`ready_at`).
 //!
-//! A start in an epoch that already published `ready` (only a reload of proc1 while Linux runs
-//! could do it; reload is not implemented) keeps the channel as it is but installs the server
-//! again with zero votes and counters and publishes Serving with zero requests (handover M4).
+//! proc0 alone decides the epoch, once, in [`decide`]: with interrupts masked between its TIMER
+//! read and the store, it publishes [`Decision::Go`] when proc1 was ready by the deadline of
+//! its `start` ([`crate::platform::SCMI_READY_US`]) and the TIMER is still within
+//! [`SCMI_DECIDE_US`] of `ready_at`, and [`Decision::Abort`] otherwise; a failed `prepare` and a park
+//! before the decision publish `Abort` too. proc1 arms its line (Serving, then ISER) only on
+//! `Go`. It waits for the decision until `ready_at` + [`DECIDE_US`] + [`DECISION_SLACK_US`], by
+//! when a `Go` of proc0 is visible if there is one, and then reads the word a last time: it
+//! serves exactly when proc0's `start` lets the link up. A proc0 that stopped on a path that
+//! cannot notify (HardFault, a stack or PC fault, `status::stop`, a hang) therefore costs proc1
+//! one of its own deadlines, not an endless wait.
+//!
+//! Premises (not proven on hardware): the shared TIMER reads the same on both cores; proc0's
+//! masked read-decide-store-DSB completes and is visible to proc1 within
+//! [`DECISION_SLACK_US`]; nothing preempts it under PRIMASK but NMI and HardFault, which on RP1
+//! only stop the core (no NMI source is documented; the vector is the default handler).
+//!
+//! A start in an epoch that already decided `Go` (only a reload of proc1 while Linux runs could
+//! do it; reload is not implemented) keeps the channel as it is but installs the server again
+//! with zero votes and counters and publishes Serving with zero requests (handover M4).
 //!
 //! The generated code of the declaration calls the start before proc1's `main`
 //! (`Scmi::<Proc1>::__start` in `Proc1Resources::new`).
@@ -22,8 +35,16 @@ use super::{
     irq::{self, Io, Line, Priority, State},
     relay::{FORCE_BIT, FORCE_CLR, PROC1_INTE, PROC1_INTF, PROC1_INTS, QUARANTINED, Word},
 };
-use crate::platform::ScmiNotReady;
+use crate::{
+    platform::{SCMI_DECIDE_US, SCMI_QUIESCE_WAIT_US, ScmiNotReady},
+    timer,
+};
 use core::mem::MaybeUninit;
+
+const DECIDE_US: u64 = SCMI_DECIDE_US as u64;
+/// What proc1 waits beyond [`DECIDE_US`] before the decision word is final: proc0's masked TIMER
+/// read, compare, store and DSB.
+const DECISION_SLACK_US: u64 = 1_000;
 
 /// proc1's IO_BANK1 line, forced by proc0's relay.
 pub(crate) struct Proc1Line;
@@ -47,21 +68,24 @@ impl Line for Proc1Line {
 #[rp1_rt::resident]
 static mut STATE: MaybeUninit<State> = MaybeUninit::uninit();
 
-/// The start words of proc0 and proc1. `.shared`, zero at image load, RP1-internal (not ABI).
-/// Each word has one writer, named on it.
+/// The start words of proc0 and proc1. `.shared`, zero at image load (no valid epoch is 0),
+/// RP1-internal (not ABI). Each word has one writer, named on it.
 pub(crate) struct Handshake {
     /// proc0: the clocks RP1 holds ([`super::Server::holding`]), before `quiesced`.
     held: Word,
     /// proc0: the boot epoch once the endpoint is quiesced (end of `prepare`).
     quiesced: Word,
-    /// proc1: the epoch once the server is installed and its line enabled.
+    /// proc1: the shared TIMER (µs, low and high word) once its server was installed, before
+    /// `ready`.
+    ready_at: [Word; 2],
+    /// proc1: the epoch once the server is installed, its line still disabled.
     ready: Word,
     /// proc1: `PROC1_INTE`, `PROC1_INTF`, `PROC1_INTS` of a refused start, before `refused`.
     busy: [Word; 3],
     /// proc1: the epoch when it refused to start.
     refused: Word,
-    /// proc0: the epoch when its `prepare` failed or its `start` stopped waiting for proc1.
-    failed: Word,
+    /// proc0: the epoch's one [`Decision`].
+    decision: Word,
 }
 
 // Words of plain loads and stores.
@@ -75,29 +99,61 @@ impl Handshake {
         Self {
             held: Word::new(),
             quiesced: Word::new(),
+            ready_at: [Word::new(), Word::new()],
             ready: Word::new(),
             busy: [Word::new(), Word::new(), Word::new()],
             refused: Word::new(),
-            failed: Word::new(),
+            decision: Word::new(),
         }
+    }
+
+    fn decision(&self, epoch: u32) -> Option<Decision> {
+        Decision::of(self.decision.load(), epoch)
     }
 }
 
-/// What proc1's start uses besides the registers: the start words, the epoch, events and the
-/// server state. Separate so the host tests can run the start against a fake.
+/// proc0's decision for an epoch, in one word: the epoch for `Go`, the epoch | 1 for `Abort`.
+/// Valid epochs are even and never 0, so neither is the image-load zero or another epoch's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Go,
+    Abort,
+}
+
+impl Decision {
+    const fn word(self, epoch: u32) -> u32 {
+        match self {
+            Self::Go => epoch,
+            Self::Abort => epoch | 1,
+        }
+    }
+    fn of(word: u32, epoch: u32) -> Option<Self> {
+        [Self::Go, Self::Abort]
+            .into_iter()
+            .find(|d| d.word(epoch) == word)
+    }
+}
+
+/// What proc1's start uses besides the registers and the start words. Separate so the host
+/// tests can run the start against a fake.
 pub(crate) trait Proc1Io: Io {
     fn epoch(&mut self) -> u32;
-    fn quiesced(&mut self) -> u32;
-    fn failed(&mut self) -> u32;
-    fn held(&mut self) -> u32;
-    fn ready(&mut self) -> u32;
-    fn set_ready(&mut self, epoch: u32);
-    /// Writes the line's words and then `refused` = `epoch`.
-    fn refuse(&mut self, epoch: u32, busy: [u32; 3]);
     fn send_event(&mut self);
-    fn wait_for_event(&mut self);
     /// Writes the server state: with `clear_channel` the channel is cleared first.
     fn install(&mut self, held: u32, clear_channel: bool);
+}
+
+/// proc1's deadlines, on the shared TIMER (µs).
+pub(crate) trait Proc1Clock {
+    fn now(&mut self) -> u64;
+    /// Waits in WFE until `probe` returns `Some`, or `Ok(None)` once the TIMER reached `end`.
+    fn wait_until<T>(
+        &mut self,
+        end: u64,
+        probe: impl FnMut() -> Option<T>,
+    ) -> Result<Option<T>, timer::Error>;
+    /// Returns once the TIMER reached `end`, without the alarm: only after a failed wait.
+    fn hold_until(&mut self, end: u64);
 }
 
 /// How proc1's server started.
@@ -109,25 +165,31 @@ pub(crate) enum Start {
 }
 
 /// proc1's start at `priority`. Returns once the server serves, with the refusal it published,
-/// or with [`ScmiNotReady::Platform`] once proc0 published that it gave up: each wait in WFE
-/// ends with an event from proc0 (handover M6).
-pub(crate) fn start(io: &mut impl Proc1Io, priority: Priority) -> Result<Start, ScmiNotReady> {
+/// with [`ScmiNotReady::Platform`] once proc0 decided `Abort`, or with
+/// [`ScmiNotReady::Timeout`] when proc0 neither quiesced nor decided in time (handover M6).
+pub(crate) fn start(
+    io: &mut impl Proc1Io,
+    clock: &mut impl Proc1Clock,
+    h: &Handshake,
+    priority: Priority,
+) -> Result<Start, ScmiNotReady> {
     let epoch = io.epoch();
-    // `failed` first: proc0 publishes it after `quiesced` when its start stops waiting.
-    loop {
-        if io.failed() == epoch {
-            return Err(ScmiNotReady::Platform);
+    // An early decision first: `Abort` (proc0's `prepare` failed or proc0 parked), or `Go`
+    // (this epoch's server already started).
+    let end = clock.now() + u64::from(SCMI_QUIESCE_WAIT_US);
+    let quiesced = clock.wait_until(end, || match h.decision(epoch) {
+        Some(d) => Some(Some(d)),
+        None => (h.quiesced.load() == epoch).then_some(None),
+    });
+    match quiesced.map_err(ScmiNotReady::Wait)? {
+        None => return Err(ScmiNotReady::Timeout),
+        Some(Some(Decision::Abort)) => return Err(ScmiNotReady::Platform),
+        Some(Some(Decision::Go)) => {
+            io.install(h.held.load(), false);
+            irq::publish_and_arm::<Proc1Line>(io, priority);
+            return Ok(Start::Again);
         }
-        if io.quiesced() == epoch {
-            break;
-        }
-        io.wait_for_event();
-    }
-    let held = io.held();
-    if io.ready() == epoch {
-        io.install(held, false);
-        irq::publish_and_arm::<Proc1Line>(io, priority);
-        return Ok(Start::Again);
+        Some(None) => {}
     }
     let inte = io.read(PROC1_INTE);
     let intf = io.read(PROC1_INTF);
@@ -142,15 +204,38 @@ pub(crate) fn start(io: &mut impl Proc1Io, priority: Priority) -> Result<Start, 
     }
     refused |= ints & FORCE_BIT != 0;
     if refused {
-        io.refuse(epoch, [inte, intf, ints]);
+        for (word, value) in h.busy.iter().zip([inte, intf, ints]) {
+            word.store(value);
+        }
+        h.refused.store(epoch);
         io.send_event();
         return Err(ScmiNotReady::RelayLineBusy { inte, intf, ints });
     }
-    io.install(held, true);
-    irq::publish_and_arm::<Proc1Line>(io, priority);
-    io.set_ready(epoch);
+    io.install(h.held.load(), true);
+    let ready_at = clock.now();
+    h.ready_at[0].store(ready_at as u32);
+    h.ready_at[1].store((ready_at >> 32) as u32);
+    h.ready.store(epoch);
     io.send_event();
-    Ok(Start::Cold)
+    // proc0 decides `Go` only up to `DECIDE_US` after `ready_at`: past the horizon the word is
+    // final. A failed wait still holds until then, so that a late `Go` is not missed.
+    let horizon = ready_at + DECIDE_US + DECISION_SLACK_US;
+    let decision = match clock.wait_until(horizon, || h.decision(epoch)) {
+        Ok(Some(decision)) => Some(decision),
+        Ok(None) => h.decision(epoch),
+        Err(_) => {
+            clock.hold_until(horizon);
+            h.decision(epoch)
+        }
+    };
+    match decision {
+        Some(Decision::Go) => {
+            irq::publish_and_arm::<Proc1Line>(io, priority);
+            Ok(Start::Cold)
+        }
+        Some(Decision::Abort) => Err(ScmiNotReady::Platform),
+        None => Err(ScmiNotReady::Timeout),
+    }
 }
 
 /// proc0, at the end of `prepare`: the held clocks, then `quiesced` = `epoch`, then an event.
@@ -160,19 +245,18 @@ pub(crate) fn publish_quiesced(h: &Handshake, epoch: u32, held: u32) {
     rp1_rt::send_event();
 }
 
-/// proc0, when its `prepare` failed or its `start` stopped waiting for proc1: `failed` =
-/// `epoch`, then an event, so that a proc1 waiting for the quiesce does not wait without end.
-pub(crate) fn publish_failed(h: &Handshake, epoch: u32) {
-    h.failed.store(epoch);
+/// proc0, when its `prepare` failed: `Abort` for `epoch`, then an event.
+pub(crate) fn publish_abort(h: &Handshake, epoch: u32) {
+    h.decision.store(Decision::Abort.word(epoch));
     rp1_rt::send_event();
 }
 
-/// proc0, when it parks on a panic or a fault (the generated `__rp1_scmi_park`): a `prepare`
-/// that had not published `quiesced` for `epoch` never will, so `failed` = `epoch` and an event.
-/// After the quiesce proc1 does not wait for proc0 any more, and nothing is published.
+/// proc0, when it parks on a panic or a fault (the generated `__rp1_scmi_park`): a `start`
+/// that had not decided for `epoch` never will, so `Abort`. A decision already published
+/// stays.
 pub(crate) fn publish_parked(h: &Handshake, epoch: u32) {
-    if h.quiesced.load() != epoch {
-        publish_failed(h, epoch);
+    if h.decision(epoch).is_none() {
+        publish_abort(h, epoch);
     }
 }
 
@@ -188,16 +272,48 @@ pub unsafe fn proc0_parked() {
     publish_parked(&HANDSHAKE, epoch());
 }
 
-/// proc0's probe in `start`: `Some` once proc1 published `ready` or `refused` for `epoch`.
-pub(crate) fn readiness(h: &Handshake, epoch: u32) -> Option<Result<(), ScmiNotReady>> {
+/// What proc0 sees of proc1's start: `Some(Ok(ready_at))` once proc1 reported ready for
+/// `epoch`, `Some(Err)` once it refused.
+pub(crate) fn readiness(h: &Handshake, epoch: u32) -> Option<Result<u64, ScmiNotReady>> {
     if h.ready.load() == epoch {
-        return Some(Ok(()));
+        let [low, high] = h.ready_at.each_ref().map(Word::load);
+        return Some(Ok(u64::from(high) << 32 | u64::from(low)));
     }
     if h.refused.load() != epoch {
         return None;
     }
     let [inte, intf, ints] = h.busy.each_ref().map(Word::load);
     Some(Err(ScmiNotReady::RelayLineBusy { inte, intf, ints }))
+}
+
+/// proc0's one decision for `epoch`, at TIMER `now`: `Go` when proc1 reported ready no later
+/// than `end` (the deadline of `start`) and `now` is within [`DECIDE_US`] of that report, so
+/// proc1 is still waiting for it; `Abort` otherwise. `waited` is how proc0's wait for the report
+/// ended. The caller masks interrupts from its TIMER read to the store here.
+pub(crate) fn decide(
+    h: &Handshake,
+    epoch: u32,
+    end: u64,
+    now: u64,
+    waited: Result<(), timer::Error>,
+) -> Result<(), ScmiNotReady> {
+    let in_time = |at: u64| at <= end && now.checked_sub(at).is_some_and(|d| d <= DECIDE_US);
+    let verdict = match readiness(h, epoch) {
+        Some(Ok(at)) if in_time(at) => Ok(()),
+        Some(Ok(_)) => Err(ScmiNotReady::Timeout),
+        Some(Err(refused)) => Err(refused),
+        None => Err(match waited {
+            Err(error) if error != timer::Error::Timeout => ScmiNotReady::Wait(error),
+            _ => ScmiNotReady::Timeout,
+        }),
+    };
+    let decision = if verdict.is_ok() {
+        Decision::Go
+    } else {
+        Decision::Abort
+    };
+    h.decision.store(decision.word(epoch));
+    verdict
 }
 
 /// The boot epoch proc0's startup wrote in the link page ([`rp1_proto::status::EPOCH`]).
@@ -218,32 +334,8 @@ impl Proc1Io for irq::Mmio {
     fn epoch(&mut self) -> u32 {
         epoch()
     }
-    fn quiesced(&mut self) -> u32 {
-        HANDSHAKE.quiesced.load()
-    }
-    fn failed(&mut self) -> u32 {
-        HANDSHAKE.failed.load()
-    }
-    fn held(&mut self) -> u32 {
-        HANDSHAKE.held.load()
-    }
-    fn ready(&mut self) -> u32 {
-        HANDSHAKE.ready.load()
-    }
-    fn set_ready(&mut self, epoch: u32) {
-        HANDSHAKE.ready.store(epoch);
-    }
-    fn refuse(&mut self, epoch: u32, busy: [u32; 3]) {
-        for (word, value) in HANDSHAKE.busy.iter().zip(busy) {
-            word.store(value);
-        }
-        HANDSHAKE.refused.store(epoch);
-    }
     fn send_event(&mut self) {
         rp1_rt::send_event();
-    }
-    fn wait_for_event(&mut self) {
-        rp1_rt::wait_for_event();
     }
     fn install(&mut self, held: u32, clear_channel: bool) {
         // SAFETY: proc1, once per start, line disabled (startup disabled every line). Proc0
@@ -255,6 +347,27 @@ impl Proc1Io for irq::Mmio {
                 irq::install_keeping_channel::<Proc1Line>(held);
             }
         }
+    }
+}
+
+// proc1's deadlines: its declared wait timer.
+impl Proc1Clock for timer::WaitTimer {
+    fn now(&mut self) -> u64 {
+        timer::Timer::new().now().ticks()
+    }
+    fn wait_until<T>(
+        &mut self,
+        end: u64,
+        probe: impl FnMut() -> Option<T>,
+    ) -> Result<Option<T>, timer::Error> {
+        match timer::WaitTimer::wait_until(self, timer::Instant::from_ticks(end), probe) {
+            Ok(value) => Ok(Some(value)),
+            Err(timer::Error::Timeout) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    fn hold_until(&mut self, end: u64) {
+        while self.now() < end {}
     }
 }
 

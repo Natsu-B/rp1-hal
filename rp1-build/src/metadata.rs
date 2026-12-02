@@ -637,6 +637,12 @@ impl Declaration {
                     .into(),
             );
         }
+        if self.scmi_core() == 1 && self.proc1.wait_timer.is_none() {
+            return Err(
+                "E5: services.scmi core = \"proc1\" needs proc1.wait_timer: proc1's start bounds its waits for proc0 with it"
+                    .into(),
+            );
+        }
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {

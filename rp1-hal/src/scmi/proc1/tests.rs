@@ -1,14 +1,29 @@
-//! proc1's start against a fake: the line checks (design §3.4), the cold and repeated start, the
-//! order of the handshake, and proc0's view of it when proc1 stops after any of its steps.
+//! proc1's start against a fake: the line checks (design §3.4), the cold and repeated start, and
+//! a model of the handshake with proc0 (`World`): proc0's quiesce, decision or park at every
+//! step of proc1's start and at every time around its deadlines, proc0 stopping without a word,
+//! and the epoch after a wrap. The invariant: proc1 serves exactly when proc0's `start` lets
+//! the link up.
 extern crate std;
 
 use super::*;
 use crate::scmi::{FREE, Registers, SHMEM, STATUS};
 use rp1_proto::status::PLAT_SCMI_SERVING;
-use std::{collections::BTreeMap, panic, vec::Vec};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    vec::Vec,
+};
 
 const EPOCH: u32 = 6;
 const HELD: u32 = 1 << 7;
+/// proc1's start begins at this TIMER value.
+const T0: u64 = 0x1_0000_0000 - 3_000;
+const QUIESCE_WAIT: u64 = SCMI_QUIESCE_WAIT_US as u64;
+const HORIZON: u64 = DECIDE_US + DECISION_SLACK_US;
+
+const LINE_IPR: usize = 0xe000_e400 + 1;
+const ISER0: usize = 0xe000_e100;
+const ICPR0: usize = 0xe000_e280;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Ev {
@@ -16,57 +31,131 @@ enum Ev {
     Write(usize, u32),
     Publish(u32),
     Priority(usize, u8),
-    Ready(u32),
-    Refused(u32, [u32; 3]),
     Event,
     Install { held: u32, clear: bool },
 }
 
-/// The registers and start words proc1 sees. After `stop_after` steps proc1 stops (a panic, so
-/// that the product's start ends wherever it is).
-struct Fake {
+/// What proc0 does, and when: at the first of proc1's steps at or after `step` whose TIMER is
+/// at or after `time`.
+#[derive(Clone, Copy, Debug)]
+struct At {
+    step: usize,
+    time: u64,
+}
+
+const NOW: At = At { step: 0, time: 0 };
+
+#[derive(Clone, Copy, Debug)]
+enum Proc0Act {
+    /// `prepare` ends: held clocks and `quiesced`.
+    Quiesce,
+    /// `start`'s decision with its deadline `end` (the TIMER then is the decision's `now`).
+    Decide { end: u64 },
+    /// The same, once proc1 reported (or refused): proc0's wait for the report ended.
+    OnReport { end: u64 },
+    /// `prepare` failed.
+    Fail,
+    /// A park through the generated hook.
+    Park,
+}
+
+/// proc0 and the shared TIMER, seen from proc1's fakes. Each register access, event, install,
+/// clock read, probe and WFE wake of proc1 is a step; proc0 acts between steps.
+struct World<'h> {
+    h: &'h Handshake,
+    epoch: u32,
+    now: Cell<u64>,
+    steps: Cell<usize>,
+    proc0: RefCell<Vec<(At, Proc0Act)>>,
+    /// What proc0's `start` returned, if it decided.
+    verdict: Cell<Option<Result<(), ScmiNotReady>>>,
+}
+
+impl<'h> World<'h> {
+    fn new(h: &'h Handshake, proc0: &[(At, Proc0Act)]) -> Self {
+        Self {
+            h,
+            epoch: EPOCH,
+            now: Cell::new(T0),
+            steps: Cell::new(0),
+            proc0: RefCell::new(proc0.to_vec()),
+            verdict: Cell::new(None),
+        }
+    }
+    fn step(&self) {
+        self.steps.set(self.steps.get() + 1);
+        let (step, now) = (self.steps.get(), self.now.get());
+        let reported = readiness(self.h, self.epoch).is_some();
+        let due = |(at, act): &(At, Proc0Act)| {
+            let waits = matches!(act, Proc0Act::OnReport { .. }) && !reported;
+            step >= at.step && now >= at.time && !waits
+        };
+        let acts: Vec<_> = self
+            .proc0
+            .borrow()
+            .iter()
+            .filter(|a| due(a))
+            .copied()
+            .collect();
+        self.proc0.borrow_mut().retain(|a| !due(a));
+        for (_, act) in acts {
+            match act {
+                Proc0Act::Quiesce => publish_quiesced(self.h, self.epoch, HELD),
+                Proc0Act::Decide { end } | Proc0Act::OnReport { end } => {
+                    let verdict = decide(self.h, self.epoch, end, now, Ok(()));
+                    self.verdict.set(Some(verdict));
+                }
+                Proc0Act::Fail => publish_abort(self.h, self.epoch),
+                Proc0Act::Park => publish_parked(self.h, self.epoch),
+            }
+        }
+    }
+    /// The next TIMER value at which proc0 acts (`now` if it acts at a later step).
+    fn next_time(&self) -> Option<u64> {
+        let now = self.now.get();
+        // A decision on a report waits for a report that may never come.
+        let reported = readiness(self.h, self.epoch).is_some();
+        let acts = self.proc0.borrow();
+        acts.iter()
+            .filter(|(_, act)| reported || !matches!(act, Proc0Act::OnReport { .. }))
+            .map(|(at, _)| at.time.max(now))
+            .min()
+    }
+    /// proc0 goes on after proc1's start returned.
+    fn finish(&self) {
+        while let Some(t) = self.next_time() {
+            self.now.set(t);
+            self.step();
+        }
+    }
+}
+
+/// proc1's registers and events.
+struct Fake<'w, 'h> {
+    world: &'w World<'h>,
     regs: BTreeMap<usize, u32>,
-    quiesced: u32,
-    /// What proc0 published in `failed`, and after how many waits.
-    failed: u32,
-    fail_at: u32,
-    held: u32,
-    ready: u32,
-    refused: u32,
-    busy: [u32; 3],
     trace: Vec<Ev>,
-    stop_after: usize,
-    /// Events proc1 waited for before `quiesced` was the epoch.
-    waits: u32,
-    /// `quiesced` becomes the epoch after this many waits.
-    quiesce_at: u32,
     /// A force that the CLR alias does not clear.
     stuck: bool,
 }
 
-struct Stopped;
-
-impl Fake {
-    fn new() -> Self {
+impl<'w, 'h> Fake<'w, 'h> {
+    fn new(world: &'w World<'h>) -> Self {
         Self {
+            world,
             regs: BTreeMap::new(),
-            quiesced: 0,
-            failed: 0,
-            fail_at: u32::MAX,
-            held: HELD,
-            ready: 0,
-            refused: 0,
-            busy: [0; 3],
             trace: Vec::new(),
-            stop_after: usize::MAX,
-            waits: 0,
-            quiesce_at: 0,
             stuck: false,
         }
     }
     fn step(&mut self, ev: Ev) {
-        if self.trace.len() == self.stop_after {
-            panic::panic_any(Stopped);
+        self.world.step();
+        if ev == Ev::Write(ISER0, 1 << 1) || ev == Ev::Publish(PLAT_SCMI_SERVING) {
+            assert_eq!(
+                self.world.h.decision(self.world.epoch),
+                Some(Decision::Go),
+                "proc1 arms only on Go"
+            );
         }
         self.trace.push(ev);
     }
@@ -83,9 +172,12 @@ impl Fake {
     fn position(&self, wanted: &Ev) -> usize {
         self.trace.iter().position(|e| e == wanted).unwrap()
     }
+    fn armed(&self) -> bool {
+        self.trace.contains(&Ev::Write(ISER0, 1 << 1))
+    }
 }
 
-impl Registers for Fake {
+impl Registers for Fake<'_, '_> {
     fn read(&mut self, address: usize) -> u32 {
         self.step(Ev::Read(address));
         match address {
@@ -108,7 +200,7 @@ impl Registers for Fake {
     }
 }
 
-impl Io for Fake {
+impl Io for Fake<'_, '_> {
     fn set_priority(&mut self, ipr: usize, value: u8) {
         self.step(Ev::Priority(ipr, value));
     }
@@ -124,42 +216,12 @@ impl Io for Fake {
     }
 }
 
-impl Proc1Io for Fake {
+impl Proc1Io for Fake<'_, '_> {
     fn epoch(&mut self) -> u32 {
-        EPOCH
-    }
-    fn quiesced(&mut self) -> u32 {
-        if self.waits >= self.quiesce_at {
-            self.quiesced = EPOCH;
-        }
-        self.quiesced
-    }
-    fn failed(&mut self) -> u32 {
-        if self.waits >= self.fail_at {
-            self.failed = EPOCH;
-        }
-        self.failed
-    }
-    fn held(&mut self) -> u32 {
-        self.held
-    }
-    fn ready(&mut self) -> u32 {
-        self.ready
-    }
-    fn set_ready(&mut self, epoch: u32) {
-        self.step(Ev::Ready(epoch));
-        self.ready = epoch;
-    }
-    fn refuse(&mut self, epoch: u32, busy: [u32; 3]) {
-        self.step(Ev::Refused(epoch, busy));
-        self.busy = busy;
-        self.refused = epoch;
+        self.world.epoch
     }
     fn send_event(&mut self) {
         self.step(Ev::Event);
-    }
-    fn wait_for_event(&mut self) {
-        self.waits += 1;
     }
     fn install(&mut self, held: u32, clear_channel: bool) {
         self.step(Ev::Install {
@@ -172,32 +234,135 @@ impl Proc1Io for Fake {
     }
 }
 
-/// proc0's view of the fake's start words, through the product's probe.
-fn readiness_of(f: &Fake) -> Option<Result<(), ScmiNotReady>> {
-    let h = Handshake::new();
-    h.ready.store(f.ready);
-    h.refused.store(f.refused);
-    for (word, value) in h.busy.iter().zip(f.busy) {
-        word.store(value);
-    }
-    readiness(&h, EPOCH)
+/// proc1's wait timer on the world's TIMER: a WFE wakes at proc0's next act or at the deadline.
+struct Clock<'w, 'h> {
+    world: &'w World<'h>,
+    waits: u32,
+    /// The wait fails (the alarm), and proc1 holds on the TIMER instead.
+    broken: bool,
+    held_until: Option<u64>,
 }
 
-const LINE_IPR: usize = 0xe000_e400 + 1;
-const ISER0: usize = 0xe000_e100;
-const ICPR0: usize = 0xe000_e280;
+impl<'w, 'h> Clock<'w, 'h> {
+    fn new(world: &'w World<'h>) -> Self {
+        Self {
+            world,
+            waits: 0,
+            broken: false,
+            held_until: None,
+        }
+    }
+}
+
+impl Proc1Clock for Clock<'_, '_> {
+    fn now(&mut self) -> u64 {
+        self.world.step();
+        self.world.now.get()
+    }
+    fn wait_until<T>(
+        &mut self,
+        end: u64,
+        mut probe: impl FnMut() -> Option<T>,
+    ) -> Result<Option<T>, timer::Error> {
+        if self.broken {
+            return Err(timer::Error::AlarmUnavailable);
+        }
+        loop {
+            self.world.step();
+            if let Some(value) = probe() {
+                return Ok(Some(value));
+            }
+            if self.world.now.get() >= end {
+                return Ok(None);
+            }
+            let next = self.world.next_time().map_or(end, |t| t.min(end));
+            self.world.now.set(next);
+            self.waits += 1;
+        }
+    }
+    fn hold_until(&mut self, end: u64) {
+        self.held_until = Some(end);
+        while let Some(t) = self.world.next_time().filter(|t| *t <= end) {
+            self.world.now.set(t);
+            self.world.step();
+        }
+        self.world.now.set(self.world.now.get().max(end));
+        self.world.step();
+    }
+}
+
+struct Run {
+    result: Result<Start, ScmiNotReady>,
+    trace: Vec<Ev>,
+    armed: bool,
+    verdict: Option<Result<(), ScmiNotReady>>,
+    end_time: u64,
+    waits: u32,
+}
+
+fn run_with(
+    h: &Handshake,
+    proc0: &[(At, Proc0Act)],
+    setup: impl FnOnce(&mut Fake, &mut Clock),
+    priority: Priority,
+) -> Run {
+    let world = World::new(h, proc0);
+    let mut f = Fake::new(&world);
+    let mut clock = Clock::new(&world);
+    setup(&mut f, &mut clock);
+    let result = start(&mut f, &mut clock, h, priority);
+    let end_time = world.now.get();
+    world.finish();
+    Run {
+        result,
+        armed: f.armed(),
+        trace: f.trace,
+        verdict: world.verdict.get(),
+        end_time,
+        waits: clock.waits,
+    }
+}
+
+fn run(proc0: &[(At, Proc0Act)]) -> Run {
+    run_with(&Handshake::new(), proc0, |_, _| {}, Priority::Six)
+}
+
+/// proc1 serves exactly when proc0's start succeeded, and returned without proc0 at the latest
+/// at its own last deadline.
+fn assert_agrees(r: &Run, case: &str) {
+    assert_eq!(r.result.is_ok(), r.armed, "{case}: {r:?}", r = r.result);
+    assert_eq!(
+        r.armed,
+        r.verdict == Some(Ok(())),
+        "{case}: {:?} {:?}",
+        r.result,
+        r.verdict
+    );
+    assert!(r.end_time <= T0 + QUIESCE_WAIT + HORIZON, "{case}");
+}
+
+/// A normal start: proc0 quiesced first and decides as soon as proc1 reports.
+const NORMAL: [(At, Proc0Act); 2] = [
+    (NOW, Proc0Act::Quiesce),
+    (NOW, Proc0Act::OnReport { end: T0 + 10_000 }),
+];
 
 #[test]
-fn cold_start_installs_publishes_enables_then_reports_ready() {
-    let mut f = Fake::new();
-    f.quiesce_at = 3;
-    assert_eq!(start(&mut f, Priority::Six), Ok(Start::Cold));
+fn cold_start_reports_ready_then_arms_on_go() {
+    let h = Handshake::new();
+    // proc0 decides once proc1 reported ready.
+    let ready = |_: &mut Fake, _: &mut Clock| {};
+    let world_decides_after_ready = [
+        (NOW, Proc0Act::Quiesce),
+        (
+            At { step: 8, time: T0 },
+            Proc0Act::Decide { end: T0 + 10_000 },
+        ),
+    ];
+    let r = run_with(&h, &world_decides_after_ready, ready, Priority::Six);
+    assert_eq!(r.result, Ok(Start::Cold));
     assert_eq!(
-        f.waits, 3,
-        "proc1 waits in WFE until the endpoint is quiesced"
-    );
-    assert_eq!(
-        f.trace,
+        r.trace,
         [
             Ev::Read(PROC1_INTE),
             Ev::Read(PROC1_INTF),
@@ -206,24 +371,29 @@ fn cold_start_installs_publishes_enables_then_reports_ready() {
                 held: HELD,
                 clear: true
             },
+            Ev::Event,
             Ev::Publish(PLAT_SCMI_SERVING),
             Ev::Priority(LINE_IPR, 6 << 5),
             Ev::Write(ICPR0, 1 << 1),
             Ev::Write(ISER0, 1 << 1),
-            Ev::Ready(EPOCH),
-            Ev::Event,
         ]
     );
-    assert_eq!(readiness_of(&f), Some(Ok(())));
+    assert_eq!(readiness(&h, EPOCH), Some(Ok(T0)));
+    assert_eq!(r.verdict, Some(Ok(())));
 }
 
 /// A force left by an earlier image is cleared through the CLR alias and read back before the
 /// server is installed; no other register of the bank is written.
 #[test]
 fn a_stale_force_is_cleared_before_the_install() {
-    let mut f = Fake::new();
+    let h = Handshake::new();
+    let world = World::new(&h, &NORMAL);
+    let mut f = Fake::new(&world);
     f.regs.insert(PROC1_INTF, FORCE_BIT);
-    assert_eq!(start(&mut f, Priority::Six), Ok(Start::Cold));
+    assert_eq!(
+        start(&mut f, &mut Clock::new(&world), &h, Priority::Six),
+        Ok(Start::Cold)
+    );
     let clear = f.position(&Ev::Write(FORCE_CLR, FORCE_BIT));
     let install = f.position(&Ev::Install {
         held: HELD,
@@ -240,8 +410,8 @@ fn a_stale_force_is_cleared_before_the_install() {
 }
 
 /// The refusals of §3.4: `PROC1_INTE` not 0, a force other than the relay's, a force that
-/// does not clear. The line stays disabled, nothing is installed or published, and proc0 reads
-/// the values.
+/// does not clear. The line stays disabled, nothing is installed or published, proc0 reads the
+/// values and decides `Abort`.
 #[test]
 fn a_busy_line_is_refused_and_left_alone() {
     type Case = (&'static str, fn(&mut Fake), [u32; 3]);
@@ -266,96 +436,257 @@ fn a_busy_line_is_refused_and_left_alone() {
         ),
     ];
     for (name, setup, busy) in cases {
-        let mut f = Fake::new();
-        setup(&mut f);
+        let h = Handshake::new();
+        let r = run_with(&h, &NORMAL, |f, _| setup(f), Priority::Six);
         let [inte, intf, ints] = busy;
         let refused = ScmiNotReady::RelayLineBusy { inte, intf, ints };
-        assert_eq!(start(&mut f, Priority::Six), Err(refused), "{name}");
-        assert_eq!(readiness_of(&f), Some(Err(refused)), "{name}");
-        assert_eq!(f.ready, 0, "{name}");
-        assert_eq!(f.trace.last(), Some(&Ev::Event), "{name}");
-        for ev in &f.trace {
+        assert_eq!(r.result, Err(refused), "{name}");
+        assert_eq!(r.verdict, Some(Err(refused)), "{name}");
+        assert_eq!(readiness(&h, EPOCH), Some(Err(refused)), "{name}");
+        assert_eq!(h.ready.load(), 0, "{name}");
+        assert_eq!(r.trace.last(), Some(&Ev::Event), "{name}");
+        for ev in &r.trace {
             assert!(
                 !matches!(ev, Ev::Install { .. } | Ev::Publish(_) | Ev::Priority(..))
-                    && *ev != Ev::Write(ISER0, 1 << 1)
-                    && !matches!(ev, Ev::Write(PROC1_INTE, _)),
+                    && !matches!(ev, Ev::Write(ISER0 | PROC1_INTE, _)),
                 "{name}: {ev:?}"
             );
         }
     }
 }
 
-/// A start in an epoch that already reported ready leaves the channel and a pending force as
-/// they are: no channel clear, no line check, no second ready.
+/// A start in an epoch that proc0 already decided `Go` leaves the channel and a pending force as
+/// they are: no channel clear, no line check, no second report.
 #[test]
 fn a_second_start_in_the_epoch_keeps_the_channel() {
-    let mut f = Fake::new();
-    f.ready = EPOCH;
+    let h = Handshake::new();
+    h.decision.store(Decision::Go.word(EPOCH));
+    let world = World::new(&h, &[]);
+    let mut f = Fake::new(&world);
     f.regs.insert(PROC1_INTF, FORCE_BIT);
     f.regs.insert(SHMEM + 4 * STATUS, 0);
-    assert_eq!(start(&mut f, Priority::Six), Ok(Start::Again));
+    assert_eq!(
+        start(&mut f, &mut Clock::new(&world), &h, Priority::Six),
+        Ok(Start::Again)
+    );
     assert!(f.trace.contains(&Ev::Install {
-        held: HELD,
+        held: 0,
         clear: false
     }));
+    assert!(f.armed());
     assert_eq!(f.get(PROC1_INTF), FORCE_BIT);
     assert_eq!(f.get(SHMEM + 4 * STATUS), 0);
-    assert!(
-        !f.trace
-            .iter()
-            .any(|e| matches!(e, Ev::Ready(_) | Ev::Read(_)))
-    );
+    assert!(!f.trace.iter().any(|e| matches!(e, Ev::Read(_))));
+    assert_eq!(h.ready.load(), 0);
 }
 
-/// The ready report of another epoch, or no report, is not ready.
+/// The report of another epoch, or no report, is not one; nor is a decision of another epoch.
 #[test]
-fn only_this_epochs_report_counts() {
-    let mut f = Fake::new();
-    assert_eq!(readiness_of(&f), None);
-    f.ready = EPOCH - 2;
-    f.refused = EPOCH - 2;
-    assert_eq!(readiness_of(&f), None);
+fn only_this_epochs_words_count() {
+    let h = Handshake::new();
+    assert_eq!(readiness(&h, EPOCH), None);
+    h.ready.store(EPOCH - 2);
+    h.refused.store(EPOCH - 2);
+    assert_eq!(readiness(&h, EPOCH), None);
+    for word in [0, EPOCH - 2, EPOCH - 1, EPOCH + 2, EPOCH + 3] {
+        assert_eq!(Decision::of(word, EPOCH), None, "{word}");
+    }
+    assert_eq!(Decision::of(EPOCH, EPOCH), Some(Decision::Go));
+    assert_eq!(Decision::of(EPOCH | 1, EPOCH), Some(Decision::Abort));
 }
 
-/// Design §6.2, `ltssm_waits_for_the_scmi_owner`: proc1 stops after each of its steps in turn;
-/// proc0 reports ready only when proc1 got to its ready report, and by then the server is
-/// installed, Serving published and the line enabled. Otherwise proc0's start fails and leaves
-/// LTSSM enable at 0 (`platform::tests::start_waits_for_proc1`).
+/// r7 #2: the first epoch after a wrap (rp1-proto's rule from 0xffff_fffe or 0xffff_ffff) is
+/// not the image-load zero of the start words: proc0 sees no report and decides `Abort` when
+/// proc1 does not report, and proc1 neither reads a decision into the zero word nor serves.
 #[test]
-fn proc0_sees_ready_only_after_the_whole_start() {
-    let steps = {
-        let mut f = Fake::new();
-        start(&mut f, Priority::Six).unwrap();
-        f.trace.len()
-    };
-    let hook = panic::take_hook();
-    panic::set_hook(std::boxed::Box::new(|_| {}));
-    for stop_after in 0..=steps {
-        let mut f = Fake::new();
-        f.stop_after = stop_after;
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| start(&mut f, Priority::Six)));
-        let ready = readiness_of(&f) == Some(Ok(()));
-        if ready {
-            for ev in [Ev::Publish(PLAT_SCMI_SERVING), Ev::Write(ISER0, 1 << 1)] {
-                assert!(f.position(&ev) < f.position(&Ev::Ready(EPOCH)));
+fn the_epoch_after_a_wrap_matches_no_zero_word() {
+    for old in [0xffff_fffe, 0xffff_ffff] {
+        let epoch = rp1_proto::status::next_epoch(old, true);
+        let h = Handshake::new();
+        assert_eq!(readiness(&h, epoch), None, "{old:#x}");
+        assert_eq!(h.decision(epoch), None, "{old:#x}");
+        assert_eq!(
+            decide(&h, epoch, T0, T0, Err(timer::Error::Timeout)),
+            Err(ScmiNotReady::Timeout)
+        );
+        // proc1 against a zero handshake in which proc0 only quiesces, then stops.
+        let h = Handshake::new();
+        let mut world = World::new(&h, &[(NOW, Proc0Act::Quiesce)]);
+        world.epoch = epoch;
+        let mut f = Fake::new(&world);
+        let mut clock = Clock::new(&world);
+        assert_eq!(
+            start(&mut f, &mut clock, &h, Priority::Six),
+            Err(ScmiNotReady::Timeout),
+            "{old:#x}"
+        );
+        assert!(!f.armed());
+        assert_eq!(readiness(&h, epoch), Some(Ok(T0)));
+    }
+}
+
+/// r7 #3: proc0's decision at every TIMER value around proc1's report and deadlines, with
+/// proc0's own deadline before, at and after the report. Both sides agree in every case: a
+/// report after proc0's deadline is never `Go`, a decision more than `DECIDE_US` after the
+/// report is `Abort`, and a `Go` proc1 sees is always in time.
+#[test]
+fn the_decision_is_the_same_on_both_cores_at_every_time() {
+    let r = T0; // proc0 quiesced first, so proc1 reports at T0.
+    let times = [
+        r,
+        r + 1,
+        r + DECIDE_US - 1,
+        r + DECIDE_US,
+        r + DECIDE_US + 1,
+        r + HORIZON - 1,
+        r + HORIZON,
+        r + HORIZON + 1,
+        r + HORIZON + 50_000,
+    ];
+    for end in [r - 1, r, r + 1, r + 10_000] {
+        for time in times {
+            let proc0 = [
+                (NOW, Proc0Act::Quiesce),
+                (At { step: 0, time }, Proc0Act::OnReport { end }),
+            ];
+            let out = run(&proc0);
+            let case = std::format!("end {end:#x} decide at {time:#x}");
+            assert_agrees(&out, &case);
+            let go = end >= r && time - r <= DECIDE_US;
+            assert_eq!(out.armed, go, "{case}");
+            if time > r + DECIDE_US {
+                // A late decision is `Abort`; past the horizon proc1 had already stopped waiting.
+                assert_eq!(out.verdict, Some(Err(ScmiNotReady::Timeout)), "{case}");
+            }
+            if time > r + HORIZON {
+                assert_eq!(out.result, Err(ScmiNotReady::Timeout), "{case}");
             }
         }
-        assert_eq!(
-            ready,
-            stop_after > f.position_or(&Ev::Ready(EPOCH)),
-            "{stop_after}"
-        );
-        assert_eq!(result.is_ok(), stop_after == steps, "{stop_after}");
     }
-    panic::set_hook(hook);
 }
 
-impl Fake {
-    fn position_or(&self, wanted: &Ev) -> usize {
-        self.trace
-            .iter()
-            .position(|e| e == wanted)
-            .unwrap_or(usize::MAX)
+/// r7 #3: proc0's `Abort` (its `start` timed out, or `prepare` failed, or it parked) at every
+/// step of proc1's start, including between proc1's check of the quiesce and its install, and
+/// proc0's `Go` at every step: proc1 never arms on anything but `Go`, and always agrees.
+#[test]
+fn an_abort_or_go_at_any_step_of_proc1_agrees() {
+    let steps = run(&NORMAL).trace.len() + 12;
+    for step in 0..steps {
+        let at = At { step, time: 0 };
+        for act in [
+            Proc0Act::Fail,
+            Proc0Act::Park,
+            Proc0Act::Decide { end: T0 - 1 },
+        ] {
+            let out = run(&[(NOW, Proc0Act::Quiesce), (at, act)]);
+            assert!(!out.armed, "{step} {act:?}");
+            assert!(out.result.is_err(), "{step} {act:?}");
+        }
+        let out = run(&[
+            (NOW, Proc0Act::Quiesce),
+            (at, Proc0Act::Decide { end: T0 + 10_000 }),
+        ]);
+        assert_agrees(&out, &std::format!("go at {step}"));
+        // A decision before proc1's report sees no report: `Abort`, which proc1 follows.
+        assert_eq!(out.armed, out.verdict == Some(Ok(())), "{step}");
+    }
+}
+
+/// r7 #5: proc0 stops on a path that cannot notify (HardFault, `status::stop`, a hang): before
+/// the quiesce proc1 gives up after its quiesce wait, after the quiesce at its decision
+/// horizon. It never serves, and it never needs an event from proc0 to end.
+#[test]
+fn proc1_ends_its_wait_when_proc0_stops_without_a_word() {
+    let out = run(&[]);
+    assert_eq!(out.result, Err(ScmiNotReady::Timeout));
+    assert_eq!(out.end_time, T0 + QUIESCE_WAIT);
+    assert!(out.trace.is_empty(), "{:?}", out.trace);
+
+    let out = run(&[(NOW, Proc0Act::Quiesce)]);
+    assert_eq!(out.result, Err(ScmiNotReady::Timeout));
+    assert_eq!(out.end_time, T0 + HORIZON);
+    assert!(!out.armed);
+}
+
+/// Handover M6: a failed `prepare` or a park before the decision ends proc1's wait at the next
+/// wake with [`ScmiNotReady::Platform`]; nothing is installed or enabled. A park after the
+/// decision changes nothing.
+#[test]
+fn a_failed_prepare_or_a_park_tells_proc1_at_once() {
+    for act in [Proc0Act::Fail, Proc0Act::Park] {
+        let out = run(&[(At { step: 3, time: 0 }, act)]);
+        assert_eq!(out.result, Err(ScmiNotReady::Platform), "{act:?}");
+        assert!(out.trace.is_empty(), "{act:?}: {:?}", out.trace);
+        assert!(out.end_time < T0 + QUIESCE_WAIT, "{act:?}");
+    }
+    let h = Handshake::new();
+    h.decision.store(Decision::Go.word(EPOCH));
+    publish_parked(&h, EPOCH);
+    assert_eq!(h.decision(EPOCH), Some(Decision::Go));
+    let h = Handshake::new();
+    h.decision.store(Decision::Abort.word(EPOCH - 2));
+    publish_parked(&h, EPOCH);
+    assert_eq!(h.decision(EPOCH), Some(Decision::Abort));
+}
+
+/// A wait whose alarm fails holds proc1 until the horizon on the TIMER and then reads the
+/// decision: a `Go` published before the horizon is not missed, none means `Timeout`.
+#[test]
+fn a_failed_wait_still_reads_the_final_decision() {
+    // The phase before the report has published nothing: the error is proc1's.
+    let out = run_with(
+        &Handshake::new(),
+        &NORMAL,
+        |_, c| c.broken = true,
+        Priority::Six,
+    );
+    assert_eq!(
+        out.result,
+        Err(ScmiNotReady::Wait(timer::Error::AlarmUnavailable))
+    );
+    assert!(out.trace.is_empty());
+    for (decide_at, served) in [(T0 + 5, true), (T0 + HORIZON + 1, false)] {
+        let h = Handshake::new();
+        publish_quiesced(&h, EPOCH, HELD);
+        let world = World::new(
+            &h,
+            &[(
+                At {
+                    step: 0,
+                    time: decide_at,
+                },
+                Proc0Act::Decide { end: T0 + 10_000 },
+            )],
+        );
+        let mut f = Fake::new(&world);
+        let mut clock = Clock::new(&world);
+        // Phase one finds the quiesce at once, then the alarm breaks.
+        let result = {
+            struct Once<'c, 'w, 'h>(&'c mut Clock<'w, 'h>, bool);
+            impl Proc1Clock for Once<'_, '_, '_> {
+                fn now(&mut self) -> u64 {
+                    self.0.now()
+                }
+                fn wait_until<T>(
+                    &mut self,
+                    end: u64,
+                    probe: impl FnMut() -> Option<T>,
+                ) -> Result<Option<T>, timer::Error> {
+                    self.0.broken = self.1;
+                    self.1 = true;
+                    self.0.wait_until(end, probe)
+                }
+                fn hold_until(&mut self, end: u64) {
+                    self.0.hold_until(end)
+                }
+            }
+            start(&mut f, &mut Once(&mut clock, false), &h, Priority::Six)
+        };
+        assert_eq!(clock.held_until, Some(T0 + HORIZON), "{decide_at}");
+        assert_eq!(result.is_ok(), served, "{decide_at}: {result:?}");
+        assert_eq!(f.armed(), served);
+        world.finish();
+        assert_eq!(world.verdict.get().map(|v| v.is_ok()), Some(served));
     }
 }
 
@@ -367,62 +698,52 @@ fn quiesced_follows_the_held_clocks() {
     assert_eq!((h.held.load(), h.quiesced.load()), (HELD, EPOCH));
 }
 
-/// Handover M6: proc1 waits in WFE for the quiesce only until proc0 published that it gave up
-/// (`failed` = epoch, after a failed `prepare` or a `start` that stopped waiting). Then proc1
-/// installs nothing, enables nothing and reports [`ScmiNotReady::Platform`]; a `failed` of
-/// another epoch is not a failure. The wait ends at the first wake after the publication: each
-/// publication comes with an event (`publish_failed`).
+/// proc0's decision from its own wait: a refusal is reported as such, a failed wait without a
+/// report as the wait's error, and a report in time is `Go` even when the wait itself failed.
 #[test]
-fn proc1_does_not_wait_after_proc0_gave_up() {
-    for (quiesce_at, fail_at) in [(u32::MAX, 0), (u32::MAX, 5), (0, 0), (3, 3)] {
-        let mut f = Fake::new();
-        f.quiesce_at = quiesce_at;
-        f.fail_at = fail_at;
-        assert_eq!(
-            start(&mut f, Priority::Six),
-            Err(ScmiNotReady::Platform),
-            "{quiesce_at} {fail_at}"
-        );
-        assert_eq!(f.waits, fail_at);
-        assert!(f.trace.is_empty(), "{:?}", f.trace);
-        assert_eq!(readiness_of(&f), None);
-    }
-    let mut f = Fake::new();
-    f.failed = EPOCH - 2;
-    assert_eq!(start(&mut f, Priority::Six), Ok(Start::Cold));
+fn proc0_decides_from_the_words_not_from_its_wait() {
     let h = Handshake::new();
-    publish_failed(&h, EPOCH);
-    assert_eq!(h.failed.load(), EPOCH);
-}
-
-/// Handover M6 / R2d D-5: a proc0 that parks on a panic or fault before its `prepare` published
-/// `quiesced` publishes `failed` (with an event), so proc1 reports [`ScmiNotReady::Platform`]
-/// instead of waiting; after the quiesce, or for the quiesce of another epoch, it publishes
-/// nothing more.
-#[test]
-fn a_proc0_parked_before_the_quiesce_tells_proc1() {
+    let alarm = Err(timer::Error::AlarmUnavailable);
+    assert_eq!(
+        decide(&h, EPOCH, T0, T0, alarm),
+        Err(ScmiNotReady::Wait(timer::Error::AlarmUnavailable))
+    );
+    assert_eq!(h.decision(EPOCH), Some(Decision::Abort));
     let h = Handshake::new();
-    publish_parked(&h, EPOCH);
-    assert_eq!(h.failed.load(), EPOCH);
-    let mut f = Fake::new();
-    f.failed = h.failed.load();
-    assert_eq!(start(&mut f, Priority::Six), Err(ScmiNotReady::Platform));
-
-    let h = Handshake::new();
-    h.quiesced.store(EPOCH - 1);
-    publish_parked(&h, EPOCH);
-    assert_eq!(h.failed.load(), EPOCH);
-
-    let h = Handshake::new();
-    publish_quiesced(&h, EPOCH, HELD);
-    publish_parked(&h, EPOCH);
-    assert_eq!(h.failed.load(), 0);
+    h.ready_at[0].store(T0 as u32);
+    h.ready_at[1].store((T0 >> 32) as u32);
+    h.ready.store(EPOCH);
+    assert_eq!(decide(&h, EPOCH, T0, T0 + DECIDE_US, alarm), Ok(()));
+    assert_eq!(h.decision(EPOCH), Some(Decision::Go));
 }
 
 /// The declared priority 7 is the priority of proc1's line.
 #[test]
 fn the_line_takes_the_declared_priority() {
-    let mut f = Fake::new();
-    assert_eq!(start(&mut f, Priority::Seven), Ok(Start::Cold));
-    assert!(f.trace.contains(&Ev::Priority(LINE_IPR, 7 << 5)));
+    let out = run_with(&Handshake::new(), &NORMAL, |_, _| {}, Priority::Seven);
+    assert_eq!(out.result, Ok(Start::Cold));
+    assert!(out.trace.contains(&Ev::Priority(LINE_IPR, 7 << 5)));
+}
+
+/// proc1 waits in WFE between proc0's acts: one wake per act, none while nothing changes.
+#[test]
+fn proc1_sleeps_until_proc0_acts() {
+    let out = run(&[
+        (
+            At {
+                step: 0,
+                time: T0 + 500,
+            },
+            Proc0Act::Quiesce,
+        ),
+        (
+            At {
+                step: 0,
+                time: T0 + 900,
+            },
+            Proc0Act::Decide { end: T0 + 10_000 },
+        ),
+    ]);
+    assert_eq!(out.result, Ok(Start::Cold));
+    assert_eq!(out.waits, 2);
 }

@@ -793,7 +793,22 @@ fn resources(
         } else {
             "Self"
         };
-        s.push_str(&format!("_core: ::core::marker::PhantomData<::rp1_rt::Proc{index}>,\n}}\nimpl {ty} {{\n/// # Safety\n/// Runtime only, once on the owning core.\npub(crate) unsafe fn new() -> Self {{ {resource_init} {{ _core: ::core::marker::PhantomData, pins: Proc{index}Pins {{\n_private: ::core::marker::PhantomData,\n"));
+        // proc1's SCMI start bounds its waits with proc1's wait timer, before `main` has it.
+        let scmi_start = index == 1 && d.scmi_core() == 1;
+        let bind_wait_timer = |alarm: u8| {
+            format!(
+                "unsafe {{ ::rp1_hal::timer::WaitTimer::__bind::<{alarm}, {}, {index}>(\n\
+                    ::rp1_hal::timer::Alarm::new(), ::rp1_rt::interrupt::Binding::new()) }}",
+                26 + alarm
+            )
+        };
+        let early_wait_timer = match wait_alarm {
+            Some(alarm) if scmi_start => {
+                format!("let mut wait_timer = {};\n", bind_wait_timer(alarm))
+            }
+            _ => String::new(),
+        };
+        s.push_str(&format!("_core: ::core::marker::PhantomData<::rp1_rt::Proc{index}>,\n}}\nimpl {ty} {{\n/// # Safety\n/// Runtime only, once on the owning core.\npub(crate) unsafe fn new() -> Self {{ {early_wait_timer}{resource_init} {{ _core: ::core::marker::PhantomData, pins: Proc{index}Pins {{\n_private: ::core::marker::PhantomData,\n"));
         for (pin, ty, constructor) in &pins {
             writeln!(
                 s,
@@ -827,13 +842,8 @@ fn resources(
         if c.systick {
             s.push_str("systick: unsafe { ::rp1_hal::systick::SysTick::__new() },\n");
         }
-        if let Some(alarm) = wait_alarm {
-            writeln!(
-                s,
-                "wait_timer: unsafe {{ ::rp1_hal::timer::WaitTimer::__bind::<{alarm}, {}, {index}>(\n\
-                    ::rp1_hal::timer::Alarm::new(), ::rp1_rt::interrupt::Binding::new()) }},",
-                26 + alarm
-            )?;
+        if let Some(alarm) = wait_alarm.filter(|_| !scmi_start) {
+            writeln!(s, "wait_timer: {},", bind_wait_timer(alarm))?;
         }
         if dma_irq {
             let irq = board::DMA_IRQ;
@@ -878,11 +888,12 @@ fn resources(
                 s.push_str(&format!("platform: unsafe {{ ::rp1_hal::platform::Token::new(::rp1_hal::linux_blocks::LinuxBlocks::new([{r0:#x}, {r1:#x}, {r2:#x}]), {sys_hz}, {}) }},\n", scmi_priority(d)));
             }
         }
-        if index == 1 && d.scmi_core() == 1 {
-            // Last: the server starts once the other resources exist, before `main`.
+        if scmi_start {
+            // Last: the server starts once the other resources exist, before `main`, which
+            // then gets the wait timer.
             writeln!(
                 s,
-                "scmi: unsafe {{ ::rp1_hal::scmi::Scmi::<::rp1_rt::Proc1>::__start({}) }},",
+                "scmi: unsafe {{ ::rp1_hal::scmi::Scmi::<::rp1_rt::Proc1>::__start({}, &mut wait_timer) }},\nwait_timer,",
                 scmi_priority(d)
             )?;
         }

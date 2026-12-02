@@ -1732,7 +1732,9 @@ mod tests {
             rp1_build::wire::descriptor("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap()
         };
         let proc0 = note_of("");
-        let proc1 = note_of("[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'");
+        let proc1 = note_of(
+            "[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nwait_timer='ALARM2'",
+        );
         let (default, pcie, sram, isram, server1) = (
             0x2000_0401,
             0x2000_0501,
