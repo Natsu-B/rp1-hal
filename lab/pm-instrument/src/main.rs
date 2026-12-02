@@ -4,6 +4,7 @@
 
 mod alarm;
 mod clock;
+mod edge;
 mod monitor;
 
 #[path = "../control.rs"]

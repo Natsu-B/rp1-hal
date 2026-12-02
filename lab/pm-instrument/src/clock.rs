@@ -1,6 +1,6 @@
 //! Per-core cycle stamps. The 1 MHz timer is the independent wrap and rate check.
 
-use crate::rp1;
+use crate::{edge::Edge, rp1};
 use rp1_hal::{log, timer::Timer};
 
 pub const CSR: usize = 0xe000_e010;
@@ -57,49 +57,24 @@ pub fn free_run() {
     write(CSR, FREE_RUN);
 }
 
-#[derive(Clone, Copy)]
-pub struct Edge {
-    pub us: u32,
-    pub lo: u32,
-    pub hi: u32,
-}
-
 #[rp1_rt::isram]
 pub fn edge() -> Option<Edge> {
-    let start = now();
-    let mut lo = stamp();
-    let mut us = now();
-    loop {
-        let next_lo = stamp();
-        let next_us = now();
-        let hi = stamp();
-        if next_us == us.wrapping_add(1) {
-            return Some(Edge {
-                us: next_us,
-                lo,
-                hi,
-            });
-        }
-        if next_us.wrapping_sub(start) > 50 {
-            return None;
-        }
-        lo = next_lo;
-        us = next_us;
-    }
+    crate::edge::sample_edge(now, stamp, None)
 }
 
 pub fn check(core: u8, hz: u32) {
     free_run();
-    let begin = edge().unwrap();
-    while now().wrapping_sub(begin.us) < 999 {
-        core::hint::spin_loop();
-    }
-    let end = edge().unwrap();
+    let Some(begin) = edge() else {
+        log!("PM_CALIBRATION_MISS core={core} edge=begin\n").unwrap();
+        return;
+    };
+    let Some(end) = crate::edge::calibration_end(begin.us, now, stamp) else {
+        log!("PM_CALIBRATION_MISS core={core} edge=target\n").unwrap();
+        return;
+    };
     let delta = end.us.wrapping_sub(begin.us);
-    // An interrupt before acquiring the second edge can shift it. Express the measured
-    // rate as a conservative interval for 1,000 TIMER ticks.
-    let lo = u64::from(elapsed(begin.hi, end.lo)) * 1000 / u64::from(delta);
-    let hi = (u64::from(elapsed(begin.lo, end.hi)) * 1000).div_ceil(u64::from(delta));
+    let lo = elapsed(begin.hi, end.lo);
+    let hi = elapsed(begin.lo, end.hi);
     let mut stamp_min = u32::MAX;
     let mut stamp_max = 0;
     for _ in 0..256 {
