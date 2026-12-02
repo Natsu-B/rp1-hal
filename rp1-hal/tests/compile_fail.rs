@@ -26,3 +26,10 @@ fn safety_outputs_are_the_declared_ones() {
     tests.pass("tests/pass_safety/*.rs");
     tests.compile_fail("tests/ui_safety/*.rs");
 }
+
+/// The lab's MMIO entry of the safety outputs is unsafe as well (`test-hooks`).
+#[cfg(all(feature = "safety", feature = "test-hooks"))]
+#[test]
+fn safety_lab_entries_are_unsafe() {
+    trybuild::TestCases::new().compile_fail("tests/ui_safety_hooks/*.rs");
+}
