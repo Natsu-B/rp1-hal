@@ -838,5 +838,48 @@ pub fn verdict(h: &Handlers, stack: Proc0Stack, diagnostic: bool) -> (bool, Stri
     }
 }
 
+/// proc1's platform handlers when the declaration names proc1 as the SCMI serving core: its
+/// server on IO_BANK1's line and its faults. There is no IRQ53 on proc1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Proc1Handlers {
+    pub hscmi: u32,
+    pub hhard: u32,
+    pub hfault: u32,
+    pub hnmi: Option<u32>,
+}
+
+impl Proc1Handlers {
+    /// The platform's share of the proc1 stack: `max(Hscmi, Hfault) + Hhard + 2 * F`, plus
+    /// `Hnmi + F` for an NMI handler.
+    pub fn s_plat(&self) -> u32 {
+        let nmi = self.hnmi.map_or(0, |h| h + FRAME);
+        self.hscmi.max(self.hfault) + self.hhard + 2 * FRAME + nmi
+    }
+}
+
+/// The `stack_static1=` line for proc1 when it serves SCMI: its `S_plat` must fit in
+/// `__stack_margin1`, which rp1-build adds to proc1's stack then, and the margin must leave room
+/// for the user's stack (`__stack_size1`).
+pub fn verdict1(h: &Proc1Handlers, stack1: u32, margin: u32, diagnostic: bool) -> (bool, String) {
+    let s = h.s_plat();
+    let hnmi = h.hnmi.map_or("none".into(), |n| n.to_string());
+    let terms = format!(
+        "s_plat={s} hscmi={} hhard={} hfault={} hnmi={hnmi} margin={margin} stack1={stack1}",
+        h.hscmi, h.hhard, h.hfault
+    );
+    if diagnostic {
+        (false, format!("stack_static1=DIAG {terms}"))
+    } else if margin >= stack1 {
+        (
+            false,
+            format!("stack_static1=FAIL reason=proc1-stack {terms}"),
+        )
+    } else if s > margin {
+        (false, format!("stack_static1=FAIL reason=margin {terms}"))
+    } else {
+        (true, format!("stack_static1=PASS {terms}"))
+    }
+}
+
 #[cfg(test)]
 mod tests;
