@@ -17,19 +17,23 @@ DROP_ACK_US = 20
 # linked handlers in bytes, from stack_bound.py. One level per priority, each with a 36-byte
 # exception frame.
 FRAME = 36
-SCMI, DEVICE, DEFAULT, FAULT, PCIE, HARDFAULT = 520, 64, 8, 120, 48, 88
+SCMI, DEVICE, DEFAULT, FAULT, PCIE, HARDFAULT = 216, 80, 8, 120, 40, 88
 
 
 def nesting(*levels):
     return sum(levels) + FRAME * len(levels)
 
 
-# (owner, peer) free bytes required, by owner core. Proc0 also runs SCMI and the PCIe reset
+# (owner, peer) static nesting bound, by owner core. Proc0 also runs SCMI and the PCIe reset
 # detector. A peer has no device handler of its own, only the default one at that priority.
-STACK_MARGIN = {
+STACK_NESTING = {
     0: (nesting(SCMI, DEVICE, FAULT, PCIE, HARDFAULT), nesting(DEFAULT, FAULT, HARDFAULT)),
     1: (nesting(DEVICE, FAULT, HARDFAULT), nesting(SCMI, DEFAULT, FAULT, PCIE, HARDFAULT)),
 }
+
+
+# The UART gate retains the existing headroom when a linked handler gets smaller.
+STACK_MARGIN = {0: (1020, 324), 1: (396, 964)}
 
 
 def fields(line):

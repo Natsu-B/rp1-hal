@@ -4,12 +4,12 @@
 Each handler is bounded by its deepest call path, where every stack decrease of a function
 counts once and returns never count. That needs every path to an instruction, loops included, to
 have the same depth, which is checked. Tail calls and linker thunks are calls. Panic paths are
-cut: a panic fails the run. The one call through a register is the DMA handler's wake, whose
-target is read from the fixture's waker table. Anything else the tool cannot follow is an error.
+cut: a panic fails the run. A register call must use the fixture's waker table or a Thumb
+address loaded from a literal pool in straight-line code. Unresolved targets are errors.
 `stack-paths` (lab/README.md) does not accept these images: their outlined epilogues raise SP
 above the piece's entry.
 
-    stack_bound.py --owner 0 IMAGE...    compare with STACK_MARGIN in verify.py
+    stack_bound.py --owner 0 IMAGE...    compare with STACK_NESTING in verify.py
 """
 import argparse
 import bisect
@@ -88,7 +88,10 @@ class Program:
                 code := re.match(r"\s*([0-9a-f]+):\t(\S+)\s*(.*)$", line)
             ):
                 args = re.sub(r"\s*@ .*", "", code[3]).strip()
-                self.code[start][1].append((int(code[1], 16), code[2].split(".")[0], args))
+                op = code[2]
+                if not op.startswith("."):
+                    op = op.split(".")[0]
+                self.code[start][1].append((int(code[1], 16), op, args))
         self.starts = sorted(self.code)
         self.known, self.net, self.cuts, self.wakes = {}, {}, set(), []
 
@@ -152,7 +155,7 @@ class Program:
         while True:
             if not pending:
                 # The targets of a jump table are not decoded. Each has the jump's depth.
-                rest = [pc for pc, op, _ in code if pc not in done and op and op != "udf"]
+                rest = [pc for pc, op, _ in code if pc not in done and not op.startswith(".") and op != "udf"]
                 if table is None or not rest:
                     break
                 reach(rest[0], table)
@@ -192,14 +195,18 @@ class Program:
         branch = re.match(rf"(b|bl|b({CONDITION})|cbn?z)$", op)
         target = int(found[1], 16) if (found := TARGET.search(args)) else None
         after = []
-        if op == "" or op == "udf":
+        if op.startswith(".") or op == "udf":
             return after
         if op in ("ldr", "mov", "add") and args.startswith("pc,") and not leaves:
             raise Unbounded(f"{function.name}: computed jump at {pc:#x}")
         if op == "bx" and args != "lr":
             raise Unbounded(f"{function.name}: jump through a register at {pc:#x}")
         if op == "blx":
-            function.calls.append(self.wake(function, code, n))
+            indirect = self.literal_call(code, n)
+            if indirect is None:
+                indirect = self.wake(function, code, n)
+            function.calls.append(indirect)
+            change += self.outlined_net(indirect)
         if op in ("tbb", "tbh"):
             return [("table", None, 0)]
         if leaves:
@@ -229,6 +236,40 @@ class Program:
             # The end of a function that does not return, or of a listing without one.
             return after
         return [*after, ("next", following, change)]
+
+    def literal_call(self, code, n):
+        """Resolve the repeated BLX of a callee-saved literal in a straight-line function."""
+        register = code[n][2]
+        if register not in REGISTERS[4:12]:
+            return None
+        # No branch may bypass the load or return to an earlier call with a new value.
+        linear = {
+            "push", "add", "stmdb", "mov", "ldr", "str", "cmp", "it", "movcs",
+            "blx", "strd", "ldmia", "pop", "nop", ".word",
+        }
+        literal = re.compile(rf"{register}, \[pc, #(\d+)\]$")
+        mentioned = re.compile(rf"\b{register}\b")
+        pool = None
+        for i, (pc, op, args) in enumerate(code):
+            if op not in linear:
+                return None
+            if op == "ldr" and (load := literal.fullmatch(args)):
+                if pool is not None or i >= n:
+                    return None
+                pool = ((pc + 4) & ~3) + int(load[1])
+            elif op == "blx":
+                # Ordinary Thumb calls preserve this register.
+                if pool is None or args != register:
+                    return None
+            elif op != "pop" and re.search(r"\bpc\b", args):
+                return None
+            elif pool is not None and i < n:
+                if mentioned.search(args) or ("{" in args and "-" in args):
+                    return None
+        word = next((args for pc, op, args in code if pc == pool and op == ".word"), "")
+        if re.fullmatch(r"0x[0-9a-f]+", word) and int(word, 16) & 1:
+            return int(word, 16) & ~1
+        return None
 
     def wake(self, function, code, n):
         """The target of the DMA handler's one call through a register: a waker table slot."""
@@ -331,7 +372,7 @@ def main():
     parser.add_argument("--owner", type=int, choices=(0, 1), required=True)
     parser.add_argument("images", nargs="+")
     args = parser.parse_args()
-    from verify import STACK_MARGIN
+    from verify import STACK_MARGIN, STACK_NESTING
 
     bounds = {core: {} for core in (0, 1)}
     for path in args.images:
@@ -343,8 +384,10 @@ def main():
                 bounds[core][level] = max(bounds[core].get(level, 0), size)
         print(f"{path} cut: {' '.join(sorted(image.program.cuts))}")
     need = tuple(nesting(bounds[core].values()) for core in (args.owner, 1 - args.owner))
-    print(f"owner core{args.owner}: need owner={need[0]} peer={need[1]}, verify.py {STACK_MARGIN[args.owner]}")
-    return need != STACK_MARGIN[args.owner]
+    expected = STACK_NESTING[args.owner]
+    margin = STACK_MARGIN[args.owner]
+    print(f"owner core{args.owner}: need owner={need[0]} peer={need[1]}, expected {expected}, UART margin {margin}")
+    return need != expected or any(needed > free for needed, free in zip(need, margin))
 
 
 if __name__ == "__main__":

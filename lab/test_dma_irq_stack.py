@@ -100,6 +100,24 @@ class StackBoundTests(unittest.TestCase):
         table = framed("tbb\t[pc, r0]", ".short\t0x0102", "bl\t20002000 <leaf>")
         self.assertEqual(depth(leaf(), table), 8 + 32)
 
+    def test_a_literal_call_in_a_straight_line_is_followed(self):
+        # The literal is reached from 0x1002, with Align(PC+4, 4) = 0x1004.
+        name = "scmi_name"
+        instructions = (
+            "push\t{r7, sl, lr}", "ldr.w\tsl, [pc, #8]", "blx\tsl",
+            "mov\tr7, r0", "blx\tsl", "pop\t{r7, sl, pc}", ".word\t0x20002001",
+        )
+        self.assertEqual(depth(leaf(), function(name, ROOT, *instructions)), 12 + 32)
+        for replacement, reason in (
+            ("mov\tsl, r0", "through a register"),
+            ("bne\t2000100a <scmi_name+0xa>", "through a register"),
+            ("ldr.w\tpc, [r0, #4]", "through a register"),
+        ):
+            bad = (*instructions[:3], replacement, *instructions[4:])
+            self.unbounded(reason, leaf(), function(name, ROOT, *bad))
+        middle = (*instructions[:-1], ".word\t0x20002003")
+        self.unbounded("interior", leaf(), function(name, ROOT, *middle))
+
     def test_only_the_waker_site_may_call_through_a_register(self):
         def handler(*body, name="__rp1_p0_DMA"):
             return framed(*body, name=name)
