@@ -673,10 +673,12 @@ A10 の終点は、生存中の Q が要求した arm に対して監視の状�
   前提が無いと、死んだ前任の古い語が後任の取消しの後に着いて取消しを上書きし、監視は Idle(A) のまま提示を引っ込めない。後任は A 以下の arm が見える間取消しを書き直すので、
   古い語が着き終われば 1 s + prepare + 4S 以内に監視が Q の arm で Armed になる（模型）。古い語がいつまでに着くかの上限は前提の側に残る。再取消しの無い版は上限なしに待ち続けた（M2a の反例）。
 
-## 12. 安全出力の gate（模型だけ。配線なし、wire 未凍結）
+## 12. 安全出力の gate（lease なしで配線済み、wire 未凍結）
 
 `rp1_proto::safety::gate`（feature `unstable-safety`）: 安全出力を FORCE する手順、監視が RELEASE する手順、owner の準備と駆動、各コアの backstop。
-語の置き場所・`Safe<T>`・HAL への配線はまだ無い。共有 SRAM の語と IO_BANK0 / PADS_BANK0 のレジスタへのアクセスは全部 trait `Io` を通る（1 呼び出し 1 アクセス）。
+共有 SRAM の語と IO_BANK0 / PADS_BANK0 のレジスタへのアクセスは全部 trait `Io` を通る（1 呼び出し 1 アクセス）。
+rp1-hal の `safety`（`[package.metadata.rp1.safety]`、[safety.md](safety.md)）が同じ関数をハードウェアの `Io` で動かす。語は RP1 の中だけの共有 SRAM にあり、
+lease の語（§11）と同じく wire にはまだ載らない。core の終わりは `gate::end`（`fault` はその Fault 版）。
 
 ```
 LATCH[c]   コア c が書く     trip の報告数。+1 は PRIMASK の中で（読みと書きを同じコアの割り込みが割らない）
@@ -693,7 +695,7 @@ LOCAL_ARM  owner             lease なし製品の arm 要求
 - RELEASE（`release`、監視の tick の中だけ）: m2 PRIMASK を立てて latch を読み直す → 出力ピンの RUN 語（FUNCSEL だけ）、EN を最後に → m3 EN の readback、DSB
   → m4 latch と両コアの状態語をもう一度読む（違えば FORCE して失敗）→ PRIMASK を戻す → m5 `PERMIT = A`。
 - trip の報告（`report_trip`）: `LATCH[me] += 1`（PRIMASK）→ DSB → FORCE。どの文脈から呼んでもよい（thread、割り込み）。
-- fault handler（`fault`、`status::finish` の先頭）: 状態語 Fault → DSB → FORCE。報告と同じく「印が先、FORCE が後」。FORCE を先にすると、その FORCE を上書きした release が m4 で
+- core の終わり（`end`、`fault` はその Fault 版。`status::finish` の詳細の後）: 状態語（Stopped / Panicked / Fault）→ DSB → FORCE。報告と同じく「印が先、FORCE が後」。FORCE を先にすると、その FORCE を上書きした release が m4 で
   状態語を Running と読み、Armed・EN = RUN が監視の次の tick まで残る（模型の反例、B9）。この順で §10 の「owner の panic・fault」の上限は、release と競合しても
   **例外入場 + 状態語の store と DSB + W**（release の RUN が後に着いた場合も m4 が状態語を見て FORCE するので、その間の EN は B2 の窓 W_r の中）。前の順では競合時 S + M + W だった。
 - owner（`Owner`、呼び出しは全部 1 つの文脈）: `service` は `PREP` に新しい arm が出たら IDLE を発行してから単調時計を読み、そこから `settle()` が過ぎた後の呼び出しで `PREPARED = A`。`PREP` が 0 か別の arm になれば準備を捨てる。

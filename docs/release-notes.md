@@ -2,6 +2,18 @@
 
 STATIC
 
+- **STATIC. HW: not run.** Safety outputs without a lease (`docs/safety.md`). A product that
+  declares `[package.metadata.rp1.safety]` (monitor core, owner core, `progress_ms`, the enable
+  pin and the outputs with their safe levels) and enables rp1-hal's `safety` feature gets
+  `p.safety`: on the owner core a `Token<EN>` whose `into_safe(enable_pin, outputs)` returns
+  `Safe<T>` (`service`, `arm_local`, `drive_local`, `trip`, `state`; no way back to `T`), on the
+  other core a `Reporter` (`trip`, `state`). The monitor runs on the monitor core's SysTick and
+  the backstop on the other core's, both started before `main`; every terminal state of a core
+  forces the outputs. `Outputs` is implemented for running PWM outputs, GPIO outputs and tuples.
+  The rules are build errors (E7); both cores' `systick = true` is refused with the
+  declaration. Images without the declaration are unchanged.
+- **Breaking. STATIC.** With `unstable-safety`, `gate::end(io, pins, core, state)` is the
+  terminal-state step for any `CoreState`; `gate::fault` is `end` with `Fault`.
 - **Breaking. STATIC.** rp1-hal implements embedded-io 0.7 only and no longer implements
   embedded-hal 0.2. The features `eh02`, `eh02-adc` and `embedded-io-07` are removed.
   Depend on `embedded-io = "0.7"` for the UART stream traits. For the nonblocking UART
