@@ -798,6 +798,36 @@ fn a_bus_error_requests_stop_then_reports_the_original_fault() {
 }
 
 #[test]
+fn an_invalid_polling_deadline_leaves_the_transfer_running() {
+    let mut io = running();
+    io.stuck = true;
+    let pool = pool::fake_pool::<2>();
+    let [mut src, mut dst] = pool.leases(64).unwrap();
+    let mut channel = channel::<2>();
+    let mut transfer = core::mem::ManuallyDrop::new(
+        start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut src, &mut dst).unwrap(),
+    );
+    let invalid = Deadline::at(timer::Instant::from_ticks(io.now + u64::from(u32::MAX)));
+    let before = io.writes.len();
+    assert_eq!(
+        transfer.raw.wait_accepted(&mut io, invalid),
+        Err(Error::Wait(timer::Error::InvalidDeadline))
+    );
+    assert_eq!(&io.writes[before..], &[]);
+    assert_eq!(transfer.raw.result, None);
+    assert!(enabled(&mut io, 2));
+    io.stop(2, int::DMA_TFR_DONE);
+    assert_eq!(
+        transfer.raw.wait_accepted(&mut io, invalid),
+        Err(Error::Wait(timer::Error::InvalidDeadline))
+    );
+    assert_eq!(&io.writes[before..], &[]);
+    let valid = Deadline::at(timer::Instant::from_ticks(io.now + 10));
+    assert_eq!(transfer.raw.wait_accepted(&mut io, valid), Ok(()));
+    transfer.release_on_drop(&mut io);
+}
+
+#[test]
 fn a_polling_timeout_keeps_the_copy_running_and_its_leases_claimed() {
     for complete in [true, false] {
         let mut io = running();
