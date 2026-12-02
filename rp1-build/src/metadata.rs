@@ -261,8 +261,8 @@ pub struct Stack {
 pub const DEFAULT_STACK: usize = 2048;
 /// Stack that rp1-build always adds to proc0's user stack, declared or default, for the platform
 /// handlers (IRQ57, IRQ53, HardFault), which run on proc0's MSP on top of the user's code:
-/// `roundup(S_plat, 256)`, with `S_plat = max(H57, Hfault) + H53 + Hhard + 3 * 36` (36 B per
-/// exception frame). The linker script gets it as `__stack_margin0`, and `stack-paths` fails an
+/// `roundup(S_plat, 256)`, with `S_plat = H57 + Hfault + H53 + Hhard + 4 * 36` (a fault on
+/// IRQ57's frame, IRQ53 and a HardFault on top; 36 B per exception frame). The linker script gets it as `__stack_margin0`, and `stack-paths` fails an
 /// image whose `S_plat` exceeds that symbol.
 pub const PLATFORM_STACK_MARGIN: usize = 768;
 /// proc0's default stack: [`DEFAULT_STACK`] plus [`PLATFORM_STACK_MARGIN`].

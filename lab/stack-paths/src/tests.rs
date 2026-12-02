@@ -815,7 +815,7 @@ const HANDLERS: Handlers = Handlers {
 
 #[test]
 fn platform_share() {
-    assert_eq!(HANDLERS.s_plat(), 440 + 8 + 8 + 108);
+    assert_eq!(HANDLERS.s_plat(), 440 + 8 + 8 + 4 * FRAME);
     let faults = Handlers {
         h57: 10,
         hfault: 20,
@@ -823,7 +823,7 @@ fn platform_share() {
         hhard: 0,
         hnmi: None,
     };
-    assert_eq!(faults.s_plat(), 20 + 108);
+    assert_eq!(faults.s_plat(), 10 + 20 + 4 * FRAME);
     // An NMI handler stacks on top of everything, with its own frame.
     let nmi = Handlers {
         hnmi: Some(8),
@@ -840,14 +840,14 @@ fn s_plat_must_fit_the_margin() {
         line(false, 768, 2816),
         (
             true,
-            "stack_static=PASS s_plat=564 h57=440 h53=8 hhard=8 hfault=0 hnmi=none margin=768 \
+            "stack_static=PASS s_plat=600 h57=440 h53=8 hhard=8 hfault=0 hnmi=none margin=768 \
              stack0=2816"
                 .into()
         )
     );
-    assert!(line(false, 564, 2816).0);
+    assert!(line(false, 600, 2816).0);
     let (pass, text) = line(false, 512, 2816);
-    assert!(!pass && text.starts_with("stack_static=FAIL reason=margin s_plat=564 "));
+    assert!(!pass && text.starts_with("stack_static=FAIL reason=margin s_plat=600 "));
     let (pass, text) = line(true, 768, 2816);
     assert!(!pass && text.starts_with("stack_static=DIAG "));
     let nmi = Handlers {
@@ -863,7 +863,7 @@ fn s_plat_must_fit_the_margin() {
         false,
     );
     assert!(
-        !pass && text.contains("s_plat=800 ") && text.contains("hnmi=200 "),
+        !pass && text.contains("s_plat=836 ") && text.contains("hnmi=200 "),
         "{text}"
     );
 }
@@ -908,11 +908,19 @@ fn proc1_serving_core_bound_fits_its_margin() {
     assert_eq!(nmi.s_plat(), h.s_plat() + 10 + FRAME);
 }
 
-/// A configurable fault (priority 1) preempts proc1's SCMI server (6 or 7) and stacks on its
-/// frame, and a HardFault can follow on top: every handler of that chain counts, with one
-/// frame per entry.
+/// A configurable fault (priority 1) preempts the SCMI handler (6 or 7) and stacks on its
+/// frame; a HardFault can follow on top, and on proc0 IRQ53 (priority 0) can preempt the fault
+/// handler. Every handler of that chain counts, with one frame per entry.
 #[test]
-fn a_fault_nested_on_proc1s_server_counts_in_full() {
+fn a_fault_nested_on_the_scmi_handler_counts_in_full() {
+    let proc0 = Handlers {
+        h57: 300,
+        h53: 20,
+        hhard: 40,
+        hfault: 100,
+        hnmi: None,
+    };
+    assert_eq!(proc0.s_plat(), 300 + 100 + 20 + 40 + 4 * FRAME);
     let proc1 = Proc1Handlers {
         hscmi: 300,
         hhard: 40,

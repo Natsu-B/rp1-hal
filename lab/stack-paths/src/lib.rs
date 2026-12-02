@@ -797,11 +797,13 @@ pub struct Handlers {
 }
 
 impl Handlers {
-    /// The platform's share of the proc0 stack: `max(H57, Hfault) + H53 + Hhard + 3 * F`, plus
-    /// `Hnmi + F` for an NMI handler, which can preempt all of them.
+    /// The platform's share of the proc0 stack: `H57 + Hfault + H53 + Hhard + 4 * F`, the
+    /// deepest chain: a configurable fault (priority 1) on IRQ57's frame, IRQ53 (priority 0)
+    /// preempting the fault handler, and a HardFault on top. Plus `Hnmi + F` for an NMI
+    /// handler, which can preempt all of them.
     pub fn s_plat(&self) -> u32 {
         let nmi = self.hnmi.map_or(0, |h| h + FRAME);
-        self.h57.max(self.hfault) + self.h53 + self.hhard + 3 * FRAME + nmi
+        self.h57 + self.hfault + self.h53 + self.hhard + 4 * FRAME + nmi
     }
 }
 

@@ -83,9 +83,11 @@ STATIC
 - **STATIC.** The boot epoch skips 0 when it wraps (`rp1_proto::status::next_epoch`): words
   zeroed at image load never match a boot (proc1's start handshake, the link's `BOOT_EPOCH`).
   Every image's proc0 startup changes by that comparison.
-- **STATIC.** `stack-paths` bounds proc1's platform share as `Hscmi + Hfault + Hhard + 3 · F`
-  (a fault nested on proc1's server) and, when the NOTE names proc1 as the SCMI serving core,
-  requires `__stack_margin1` and `stack_static1=PASS`; CI checks it on the relay image.
+- **STATIC.** `stack-paths` counts a configurable fault nested on the SCMI handler's frame:
+  proc0's platform share is `H57 + Hfault + H53 + Hhard + 4 · F` (largest 568 B of the 768 B
+  margin) and proc1's, when it serves, `Hscmi + Hfault + Hhard + 3 · F`. When the NOTE names
+  proc1 as the SCMI serving core it requires `__stack_margin1` and `stack_static1=PASS`; CI
+  checks it on the relay image.
 - `#[rp1_rt::resident(isram)]` places a resident function first in `.isram` (both cores load
   it), and `#[rp1_rt::resident(shared)]` a `SharedSafe` static in `.shared`. `cargo rp1 check`
   also counts the functions resident code reaches through any number of direct calls and prints
