@@ -268,10 +268,23 @@ fn publish_state(core: u32, state: CoreState) {
     unsafe { __rp1_safety_end(core, state.word()) }
 }
 
-/// Generated code of a `[package.metadata.rp1.safety]` declaration requires this feature.
+/// The status word `STATE` of `core`, for the safety outputs' gate: the gate loads and stores
+/// the same atomic word as this module, never the word through another pointer.
 #[cfg(feature = "safety")]
 #[doc(hidden)]
-pub const __REQUIRES_SAFETY: () = ();
+#[inline(always)]
+pub fn __state_word(core: u32) -> &'static AtomicU32 {
+    // Spelled out rather than through `field`: the gate's handlers are resident and call
+    // nothing outside it (design §3.9 C-1).
+    #[cfg(all(target_arch = "arm", target_os = "none"))]
+    {
+        let [proc0, proc1] = s::BLOCKS;
+        let block = if core == 0 { proc0 } else { proc1 };
+        unsafe { &*((rp1_proto::LINK_START as usize + block + s::STATE) as *const AtomicU32) }
+    }
+    #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+    field(core, s::STATE)
+}
 
 #[cfg(any(test, feature = "link-wake"))]
 #[inline(always)]

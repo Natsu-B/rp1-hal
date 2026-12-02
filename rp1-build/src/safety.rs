@@ -5,19 +5,25 @@
 //! [package.metadata.rp1.safety]
 //! monitor = "proc0"       # its SysTick runs the monitor; the other core's runs the backstop
 //! owner = "proc1"         # creates `Safe` and drives
-//! progress_ms = 20        # P: the owner calls `Safe::service` at least this often
+//! progress_ms = 20        # P: each progress source beats at least this often
+//! progress = ["loop"]     # the context of `Safe::service` ("loop" or "isr"), and "thread"
 //! enable = { gpio = 6, kind = "gpio", safe = "low" }
-//! outputs = [{ gpio = 12, kind = "pwm", safe = "low" }]
+//! outputs = [{ gpio = 12, kind = "pwm", safe = "low", drive = "8mA" }]
 //! ```
 //!
+//! Each pin's pad (`drive`, `slew`, `pull`) is part of the declaration: FORCE stores it, and
+//! nothing else writes the pad. Defaults: a `gpio` pin 4 mA, slow, pull-down (the HAL's
+//! `PadConfig::OUTPUT_DEFAULT`), a `pwm` pin 8 mA, fast, no pull (the PWM driver's); input
+//! enabled and Schmitt trigger on both.
+//!
 //! Refusals carry E7. The FORCE / RUN table is generated from the declaration, so the gate's
-//! words are constants.
+//! words are constants, and the declared pins belong to the generated `rp1::safety` only.
 use crate::{
     Result,
     declaration::{Core, Instance},
     metadata::Declaration,
 };
-use rp1_pinmux::Signal;
+use rp1_pinmux::{PwmSignal, Signal};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
@@ -27,6 +33,10 @@ pub struct Safety {
     pub monitor: String,
     pub owner: String,
     pub progress_ms: u32,
+    /// The progress sources: the context of `Safe::service` ("loop" or "isr"), optionally
+    /// "thread" (`ThreadBeat`). Default `["loop"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Vec<String>>,
     /// The longest time an arm may stay prepared but not released. Default 3 × progress_ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare_ms: Option<u32>,
@@ -39,23 +49,31 @@ pub struct Safety {
 #[serde(deny_unknown_fields)]
 pub struct SafetyPin {
     pub gpio: u8,
-    /// What drives the pin when released: "gpio" (RIO), "pwm" or "pio".
+    /// What drives the pin when released: "gpio" (RIO) or "pwm".
     pub kind: String,
     /// The level FORCE drives: "low" or "high".
     pub safe: String,
+    /// "2mA", "4mA", "8mA" or "12mA".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<String>,
+    /// "slow" or "fast".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slew: Option<String>,
+    /// "none", "down", "up" or "keep".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<String>,
 }
 
 /// The SysTick counts at most 2^24 cycles of the 200 MHz clk_sys: S ≤ 83,886 µs.
 const MAX_PROGRESS_MS: u32 = 335;
 /// S = P/4 must be at least 1 ms.
 const MIN_PROGRESS_MS: u32 = 4;
-/// FUNCSEL of RIO and of PIO.
+/// M of design §10 that the preparation time assumes (rp1-hal `MONITOR_DELAY_BUDGET_US`).
+const MONITOR_DELAY_BUDGET_US: u32 = 1_000;
 const FUNCSEL_RIO: u8 = 5;
-const FUNCSEL_PIO: u8 = 7;
-/// The pads FORCE stores: the PWM driver's (IE, 8 mA, Schmitt, fast) and
-/// `PadConfig::OUTPUT_DEFAULT` with IE (4 mA, pull-down, Schmitt) for RIO and PIO.
-const PAD_PWM: u8 = 0x63;
-const PAD_OUTPUT: u8 = 0x56;
+/// PADS_BANK0 bits: IE, DRIVE[5:4], PUE, PDE, SCHMITT, SLEWFAST.
+const PAD_IE: u8 = 1 << 6;
+const PAD_SCHMITT: u8 = 1 << 1;
 
 /// One generated table row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +82,8 @@ pub(crate) struct TablePin {
     pub funcsel: u8,
     pub safe_high: bool,
     pub pad: u8,
+    /// PWM block and channel of a `pwm` row.
+    pub pwm: Option<(u8, u8)>,
 }
 
 fn core_index(name: &str, key: &str) -> Result<usize> {
@@ -88,6 +108,26 @@ impl Safety {
     pub(crate) fn prepare_ms(&self) -> u32 {
         self.prepare_ms.unwrap_or(3 * self.progress_ms)
     }
+    /// Whether "thread" is a progress source.
+    fn thread_progress(&self) -> Result<bool> {
+        let sources = self.progress.clone().unwrap_or_else(|| vec!["loop".into()]);
+        let service = sources
+            .iter()
+            .filter(|s| *s == "loop" || *s == "isr")
+            .count();
+        let thread = sources.iter().filter(|s| *s == "thread").count();
+        if service != 1 || thread > 1 || service + thread != sources.len() {
+            return Err(
+                "E7: safety.progress must name the context of Safe::service once (\"loop\" or \"isr\"), and may add \"thread\""
+                    .into(),
+            );
+        }
+        Ok(thread == 1)
+    }
+    /// The pins declared, EN first.
+    pub(crate) fn pins(&self) -> impl Iterator<Item = &SafetyPin> {
+        std::iter::once(&self.enable).chain(&self.outputs)
+    }
 
     /// The rules of the declaration and the table rows, EN first.
     pub(crate) fn table(&self, d: &Declaration) -> Result<Vec<TablePin>> {
@@ -99,15 +139,11 @@ impl Safety {
             )
             .into());
         }
-        let prepare = self.prepare_ms();
-        if prepare < self.progress_ms || prepare > u32::MAX / 1000 {
-            return Err(
-                "E7: safety.prepare_ms must be at least progress_ms (4 monitor periods)".into(),
-            );
-        }
+        self.thread_progress()?;
+        self.check_prepare()?;
         if self.enable.kind != "gpio" {
             return Err(
-                "E7: safety.enable must be kind = \"gpio\": Safe drives EN through RIO".into(),
+                "E7: safety.enable must be kind = \"gpio\": the gate drives EN through RIO".into(),
             );
         }
         for (index, core) in [&d.proc0, &d.proc1].into_iter().enumerate() {
@@ -120,10 +156,7 @@ impl Safety {
         }
         let core = if owner == 0 { &d.proc0 } else { &d.proc1 };
         let mut rows = Vec::new();
-        for (index, pin) in std::iter::once(&self.enable)
-            .chain(&self.outputs)
-            .enumerate()
-        {
+        for (index, pin) in self.pins().enumerate() {
             let name = if index == 0 {
                 "safety.enable".to_string()
             } else {
@@ -135,6 +168,23 @@ impl Safety {
             rows.push(self.row(d, core, pin, &name)?);
         }
         Ok(rows)
+    }
+
+    /// The owner prepares within 2P + settle + S + M (see `rp1_hal::safety`); the settle of a
+    /// PWM output depends on its period, which `p.safety` checks when it starts the output.
+    fn check_prepare(&self) -> Result<()> {
+        let prepare = u64::from(self.prepare_ms()) * 1000;
+        let fixed = 2 * u64::from(self.progress_ms) * 1000
+            + u64::from(self.period_us())
+            + u64::from(MONITOR_DELAY_BUDGET_US);
+        if prepare > u64::from(u32::MAX) || fixed > prepare {
+            return Err(format!(
+                "E7: safety.prepare_ms must hold 2 × progress_ms + progress_ms / 4 + 1 ms (the monitor's delay) and the outputs' settle: at least {} ms",
+                fixed.div_ceil(1000)
+            )
+            .into());
+        }
+        Ok(())
     }
 
     fn row(&self, d: &Declaration, core: &Core, pin: &SafetyPin, name: &str) -> Result<TablePin> {
@@ -160,24 +210,60 @@ impl Safety {
             )
             .into())
         };
-        let (funcsel, pad) = match pin.kind.as_str() {
-            "gpio" if core.gpio.contains(&gpio) => (FUNCSEL_RIO, PAD_OUTPUT),
-            "pio" if pio_pins(core).contains(&gpio) => (FUNCSEL_PIO, PAD_OUTPUT),
-            "pwm" => match pwm_funcsel(core, gpio) {
-                Some(funcsel) => (funcsel, PAD_PWM),
+        let (funcsel, pwm) = match pin.kind.as_str() {
+            "gpio" if core.gpio.contains(&gpio) => (FUNCSEL_RIO, None),
+            "pwm" => match pwm_route(core, gpio) {
+                Some((funcsel, block, channel)) => {
+                    self.check_single_route(d, gpio, block, channel, name)?;
+                    (funcsel, Some((block, channel)))
+                }
                 None => return not_owned(),
             },
-            "gpio" | "pio" => return not_owned(),
+            "gpio" => return not_owned(),
+            "pio" => {
+                return Err(format!(
+                    "E7: {name}: kind = \"pio\" is not supported yet; PIO outputs come with the PIO dead-man (S2)"
+                )
+                .into());
+            }
             _ => {
-                return Err(format!("E0: {name}.kind must be \"gpio\", \"pwm\" or \"pio\"").into());
+                return Err(format!("E0: {name}.kind must be \"gpio\" or \"pwm\"").into());
             }
         };
         Ok(TablePin {
             gpio,
             funcsel,
             safe_high,
-            pad,
+            pad: pad(pin, name)?,
+            pwm,
         })
+    }
+
+    /// A declared PWM channel drives the declared pin only: no other pin of either core can
+    /// carry its signal (the channel could be routed there before `p.safety` takes it, and the
+    /// gate does not force that pin).
+    fn check_single_route(
+        &self,
+        d: &Declaration,
+        gpio: u8,
+        block: u8,
+        channel: u8,
+        name: &str,
+    ) -> Result<()> {
+        let signal = Signal::Pwm(block, pwm_signal(channel));
+        for core in [&d.proc0, &d.proc1] {
+            if let Some(other) = core
+                .pins()
+                .into_iter()
+                .find(|&p| p != gpio && rp1_pinmux::funcsel(p, signal).is_some())
+            {
+                return Err(format!(
+                    "E7: {name}: GPIO {other} can also carry PWM{block} channel {channel}, which the gate cannot force; do not claim GPIO {other}"
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
 
     /// Warnings for build.rs.
@@ -192,19 +278,62 @@ impl Safety {
     }
 }
 
-fn pio_pins(core: &Core) -> Vec<u8> {
-    core.instances
-        .values()
-        .filter_map(|instance| match instance {
-            Instance::Pio(p) => Some(p.pins.clone()),
-            _ => None,
-        })
-        .flatten()
-        .collect()
+/// The PADS_BANK0 word of a declared pin (FORCE stores it with OD = 0).
+fn pad(pin: &SafetyPin, name: &str) -> Result<u8> {
+    let pwm = pin.kind == "pwm";
+    let drive = match pin
+        .drive
+        .as_deref()
+        .unwrap_or(if pwm { "8mA" } else { "4mA" })
+    {
+        "2mA" => 0,
+        "4mA" => 1,
+        "8mA" => 2,
+        "12mA" => 3,
+        _ => {
+            return Err(
+                format!("E0: {name}.drive must be \"2mA\", \"4mA\", \"8mA\" or \"12mA\"").into(),
+            );
+        }
+    };
+    let slew = match pin
+        .slew
+        .as_deref()
+        .unwrap_or(if pwm { "fast" } else { "slow" })
+    {
+        "slow" => 0,
+        "fast" => 1,
+        _ => return Err(format!("E0: {name}.slew must be \"slow\" or \"fast\"").into()),
+    };
+    let pull = match pin
+        .pull
+        .as_deref()
+        .unwrap_or(if pwm { "none" } else { "down" })
+    {
+        "none" => 0,
+        "down" => 1,
+        "up" => 2,
+        "keep" => 3,
+        _ => {
+            return Err(
+                format!("E0: {name}.pull must be \"none\", \"down\", \"up\" or \"keep\"").into(),
+            );
+        }
+    };
+    Ok(PAD_IE | drive << 4 | pull << 2 | PAD_SCHMITT | slew)
 }
 
-/// The FUNCSEL of the owner's PWM channel routed to `gpio`.
-fn pwm_funcsel(core: &Core, gpio: u8) -> Option<u8> {
+fn pwm_signal(channel: u8) -> PwmSignal {
+    [
+        PwmSignal::Channel0,
+        PwmSignal::Channel1,
+        PwmSignal::Channel2,
+        PwmSignal::Channel3,
+    ][usize::from(channel & 3)]
+}
+
+/// The FUNCSEL, block and channel of the owner's PWM channel routed to `gpio`.
+fn pwm_route(core: &Core, gpio: u8) -> Option<(u8, u8, u8)> {
     core.instances
         .iter()
         .find_map(|(name, instance)| match instance {
@@ -212,7 +341,12 @@ fn pwm_funcsel(core: &Core, gpio: u8) -> Option<u8> {
                 .pin_signals(name)
                 .into_iter()
                 .find(|&(pin, signal)| pin == gpio && matches!(signal, Signal::Pwm(..)))
-                .and_then(|(pin, signal)| rp1_pinmux::funcsel(pin, signal)),
+                .and_then(|(pin, signal)| {
+                    let Signal::Pwm(block, channel) = signal else {
+                        return None;
+                    };
+                    Some((rp1_pinmux::funcsel(pin, signal)?, block, channel as u8))
+                }),
             _ => None,
         })
 }
@@ -222,12 +356,15 @@ pub(crate) struct Generated {
     pub module: String,
     /// `(field, initializer)` per core.
     pub fields: [(String, String); 2],
+    /// The declared pins, which the owner's `ProcNPins` leaves out.
+    pub pins: Vec<u8>,
 }
 
 pub(crate) fn generate(safety: &Safety, d: &Declaration) -> Result<Generated> {
     let rows = safety.table(d)?;
     let monitor = safety.monitor_core()?;
     let owner = safety.owner_core()?;
+    let thread = safety.thread_progress()?;
     let backstop = 1 - monitor;
     let row = |p: &TablePin| {
         format!(
@@ -238,17 +375,20 @@ pub(crate) fn generate(safety: &Safety, d: &Declaration) -> Result<Generated> {
     let outputs: Vec<String> = rows[1..].iter().map(row).collect();
     let mut m = String::from(
         "/// The safety outputs of `[package.metadata.rp1.safety]` (`rp1_hal::safety`).\npub mod safety {\n\
-         const _: () = ::rp1_rt::status::__REQUIRES_SAFETY;\n",
+         ::rp1_rt::__safety_declared!();\n",
     );
+    // The rows and the table are named resident statics (design C-1): the monitor reads them.
     writeln!(
         m,
-        "/// The FORCE / RUN table and times. Resident (design C-1).\n\
-         #[cfg_attr(all(target_arch = \"arm\", target_os = \"none\"), unsafe(link_section = \".shared.rp1_resident.rp1_safety_table\"))]\n\
-         pub static TABLE: ::rp1_hal::safety::Table = ::rp1_hal::safety::Table {{\n\
-         pins: ::rp1_hal::safety::Pins {{ enable: {}, outputs: &[{}] }},\n\
-         period_us: {}, progress_us: {}, prepare_us: {}, monitor: {monitor},\n}};",
-        row(&rows[0]),
+        "/// The outputs' rows, in declaration order.\n#[::rp1_rt::resident(shared)]\n\
+         static OUTPUTS: ::rp1_hal::safety::Rows<{}> = ::rp1_hal::safety::Rows([{}]);\n\
+         /// The FORCE / RUN table and times.\n#[::rp1_rt::resident(shared)]\n\
+         pub(crate) static TABLE: ::rp1_hal::safety::Table = unsafe {{ ::rp1_hal::safety::Table::__new(\n\
+         ::rp1_hal::safety::Pins {{ enable: {}, outputs: &OUTPUTS.0 }},\n\
+         {}, {}, {}, {owner}, {thread}) }};",
+        outputs.len(),
         outputs.join(", "),
+        row(&rows[0]),
         safety.period_us(),
         safety.progress_ms * 1000,
         safety.prepare_ms() * 1000,
@@ -261,8 +401,10 @@ pub(crate) fn generate(safety: &Safety, d: &Declaration) -> Result<Generated> {
          unsafe extern \"C\" fn backstop() {{ unsafe {{ ::rp1_hal::safety::__backstop_tick(&TABLE) }} }}\n\
          /// Every terminal state of a core forces the outputs (`rp1_rt::status`).\n\
          #[unsafe(no_mangle)]\n#[::rp1_rt::resident]\n\
-         fn __rp1_safety_end(core: u32, state: u32) {{ ::rp1_hal::safety::__end(&TABLE, core, state) }}\n}}"
+         fn __rp1_safety_end(core: u32, state: u32) {{ unsafe {{ ::rp1_hal::safety::__end(&TABLE, core, state) }} }}"
     )?;
+    owner_api(&mut m, &rows, thread)?;
+    m.push_str("}\n");
     let start = |core: usize| {
         if core == monitor {
             "unsafe { ::rp1_hal::safety::__start_monitor(&safety::TABLE) };".to_string()
@@ -273,8 +415,8 @@ pub(crate) fn generate(safety: &Safety, d: &Declaration) -> Result<Generated> {
     let fields = [0, 1].map(|core| {
         let (ty, value) = if core == owner {
             (
-                format!("::rp1_hal::safety::Token<{}>", rows[0].gpio),
-                format!("::rp1_hal::safety::Token::__new(&safety::TABLE, {core})"),
+                "safety::Safety".to_string(),
+                "safety::Safety::__new()".to_string(),
             )
         } else {
             (
@@ -287,18 +429,171 @@ pub(crate) fn generate(safety: &Safety, d: &Declaration) -> Result<Generated> {
             format!("safety: {{ {} unsafe {{ {value} }} }},\n", start(core)),
         )
     });
-    Ok(Generated { module: m, fields })
+    Ok(Generated {
+        module: m,
+        fields,
+        pins: rows.iter().map(|row| row.gpio).collect(),
+    })
+}
+
+/// `Safety`, the owner's `p.safety`: one method per declared output in declaration order,
+/// each on the stage the previous one returns, the last returning the `Safe`. The first
+/// forces every declared pin. With no output, `enable()` returns the `Safe` of EN alone.
+fn owner_api(m: &mut String, rows: &[TablePin], thread: bool) -> Result<()> {
+    let outputs = &rows[1..];
+    let ty = |row: &TablePin, generic: &str| match row.pwm {
+        Some((block, channel)) => {
+            format!("::rp1_hal::safety::PwmOutput<{block}, {channel}, {generic}>")
+        }
+        None => format!(
+            "::rp1_hal::safety::GpioOutput<{}, {}>",
+            row.gpio, row.safe_high
+        ),
+    };
+    // The generic of output k (a PWM channel's interrupt capability), if it has one.
+    let generic = |k: usize| outputs[k].pwm.map(|_| format!("I{k}"));
+    let generics = |upto: usize| -> Vec<String> { (0..upto).filter_map(generic).collect() };
+    let angle = |list: &[String]| {
+        if list.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", list.join(", "))
+        }
+    };
+    let tuple = |upto: usize| -> String {
+        let types: Vec<String> = (0..upto)
+            .map(|k| ty(&outputs[k], generic(k).as_deref().unwrap_or("()")))
+            .collect();
+        match types.len() {
+            1 => types[0].clone(),
+            _ => format!("({})", types.join(", ")),
+        }
+    };
+    let thread_field = if thread {
+        "/// The thread's progress beat (`progress = [.., \"thread\"]`).\npub thread: ::rp1_hal::safety::ThreadBeat,\n"
+    } else {
+        ""
+    };
+    let thread_init = if thread {
+        "thread: unsafe { ::rp1_hal::safety::ThreadBeat::__new() }, "
+    } else {
+        ""
+    };
+    writeln!(
+        m,
+        "/// The declared pins and the owner's right to create the one `Safe` (`rp1_hal::safety`).\n\
+         pub struct Safety {{\n{thread_field}token: ::rp1_hal::safety::Token,\n}}\n\
+         impl Safety {{\n/// # Safety\n/// Resources only, once, on the owner core.\n\
+         pub(crate) unsafe fn __new() -> Self {{ Self {{ {thread_init}token: unsafe {{ ::rp1_hal::safety::Token::__new(&TABLE) }} }} }}\n}}"
+    )?;
+    if outputs.is_empty() {
+        writeln!(
+            m,
+            "impl Safety {{\n/// FORCE and check EN, then its `Safe`.\n\
+             pub fn enable(self) -> ::core::result::Result<::rp1_hal::safety::Safe<()>, ::rp1_hal::safety::SetupError> {{\n\
+             let setup = unsafe {{ self.token.__force() }}?;\nOk(unsafe {{ setup.__finish(()) }})\n}}\n}}"
+        )?;
+        return Ok(());
+    }
+    for (k, row) in outputs.iter().enumerate() {
+        let stage = if k == 0 {
+            "Safety".to_string()
+        } else {
+            format!("Gpio{}Stage", row.gpio)
+        };
+        let earlier = generics(k);
+        let own = generic(k);
+        let mut method_generics = Vec::new();
+        method_generics.extend(own.clone());
+        let last = k + 1 == outputs.len();
+        let next_generics = generics(k + 1);
+        let output = if last {
+            format!("::rp1_hal::safety::Safe<{}>", tuple(k + 1))
+        } else {
+            format!("Gpio{}Stage{}", outputs[k + 1].gpio, angle(&next_generics))
+        };
+        if k > 0 {
+            writeln!(
+                m,
+                "/// The outputs before GPIO {gpio} have started; GPIO {gpio} is next.\n\
+                 pub struct {stage}{g} {{ setup: ::rp1_hal::safety::Setup, started: ({}), }}",
+                (0..k)
+                    .map(|j| ty(&outputs[j], generic(j).as_deref().unwrap_or("()")) + ",")
+                    .collect::<String>(),
+                gpio = row.gpio,
+                g = angle(&earlier),
+            )?;
+        }
+        let (params, start, doc) = match row.pwm {
+            Some((block, channel)) => (
+                format!(
+                    "channel: ::rp1_hal::pwm::Channel<{block}, {channel}, ::rp1_hal::pwm::Disabled, {}>, config: ::rp1_hal::pwm::Config",
+                    own.as_deref().unwrap_or("()")
+                ),
+                "unsafe { setup.__pwm(channel, config) }?".to_string(),
+                format!(
+                    "GPIO {}: PWM{block} channel {channel} with `config`, from IDLE (duty 0).",
+                    row.gpio
+                ),
+            ),
+            None => (
+                String::new(),
+                "unsafe { setup.__gpio() }?".to_string(),
+                format!(
+                    "GPIO {}: a RIO output, from IDLE (its safe level, {}).",
+                    row.gpio,
+                    if row.safe_high { "high" } else { "low" }
+                ),
+            ),
+        };
+        let force_doc = if k == 0 {
+            " First FORCE every declared pin and check it."
+        } else {
+            ""
+        };
+        let setup = if k == 0 {
+            "let setup = unsafe { self.token.__force() }?;"
+        } else {
+            "let setup = self.setup;"
+        };
+        let started: Vec<String> = (0..k).map(|j| format!("self.started.{j}, ")).collect();
+        let result = if last {
+            format!(
+                "Ok(unsafe {{ setup.__finish({}) }})",
+                if k == 0 {
+                    "out".to_string()
+                } else {
+                    format!("({}out)", started.concat())
+                }
+            )
+        } else {
+            format!(
+                "Ok(Gpio{}Stage {{ setup, started: ({}out,) }})",
+                outputs[k + 1].gpio,
+                started.concat()
+            )
+        };
+        writeln!(
+            m,
+            "impl{eg} {stage}{eg} {{\n/// {doc}{force_doc}\n\
+             pub fn gpio{gpio}{mg}(self, {params}) -> ::core::result::Result<{output}, ::rp1_hal::safety::SetupError> {{\n\
+             {setup}\nlet out = {start};\n{result}\n}}\n}}",
+            eg = angle(&earlier),
+            gpio = row.gpio,
+            mg = angle(&method_generics),
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const OWNER: &str =
-        "[proc1]\ngpio = [6, 7]\npwm0 = { channel0 = 12 }\npio = { sms = [0], pins = [20] }\n";
+    const OWNER: &str = "[proc1]\ngpio = [6, 7]\npwm0 = { channel0 = 12 }\n";
     const SAFETY: &str = "[safety]\nmonitor = 'proc0'\nowner = 'proc1'\nprogress_ms = 20\n\
         enable = { gpio = 6, kind = 'gpio', safe = 'low' }\n\
-        outputs = [{ gpio = 12, kind = 'pwm', safe = 'low' }, { gpio = 7, kind = 'gpio', safe = 'high' }, { gpio = 20, kind = 'pio', safe = 'low' }]\n";
+        outputs = [{ gpio = 12, kind = 'pwm', safe = 'low' }, { gpio = 7, kind = 'gpio', safe = 'high', drive = '12mA', pull = 'none' }]\n";
 
     fn declaration(cores: &str, safety: &str) -> std::result::Result<Declaration, String> {
         let d: Declaration =
@@ -311,20 +606,22 @@ mod tests {
     fn the_table_follows_the_declared_pins_enable_first() {
         let d = declaration(OWNER, SAFETY).unwrap();
         let table = d.safety.as_ref().unwrap().table(&d).unwrap();
-        let pin = |gpio, funcsel, safe_high, pad| TablePin {
+        let pin = |gpio, funcsel, safe_high, pad, pwm| TablePin {
             gpio,
             funcsel,
             safe_high,
             pad,
+            pwm,
         };
         assert_eq!(
             table,
             [
-                pin(6, FUNCSEL_RIO, false, PAD_OUTPUT),
-                // PWM0 channel 0 is FUNCSEL 0 on GPIO 12.
-                pin(12, 0, false, PAD_PWM),
-                pin(7, FUNCSEL_RIO, true, PAD_OUTPUT),
-                pin(20, FUNCSEL_PIO, false, PAD_OUTPUT),
+                // The gpio default: 4 mA, pull-down, Schmitt, slow, IE (PadConfig::OUTPUT_DEFAULT).
+                pin(6, FUNCSEL_RIO, false, 0x56, None),
+                // PWM0 channel 0 is FUNCSEL 0 on GPIO 12; the pwm default 8 mA, fast, no pull.
+                pin(12, 0, false, 0x63, Some((0, 0))),
+                // Declared: 12 mA, no pull.
+                pin(7, FUNCSEL_RIO, true, 0x72, None),
             ]
         );
     }
@@ -348,14 +645,31 @@ mod tests {
                 with("progress_ms = 20", "progress_ms = 336"),
                 "E7: safety.progress_ms",
             ),
+            // 2 × 20 + 5 + 1 = 46 ms.
             (
                 OWNER,
-                with("progress_ms = 20", "progress_ms = 20\nprepare_ms = 19"),
-                "E7: safety.prepare_ms",
+                with("progress_ms = 20", "progress_ms = 20\nprepare_ms = 45"),
+                "E7: safety.prepare_ms must hold 2 × progress_ms + progress_ms / 4 + 1 ms (the monitor's delay) and the outputs' settle: at least 46 ms",
             ),
             (
                 OWNER,
-                with("gpio = 6, kind = 'gpio'", "gpio = 6, kind = 'pio'"),
+                with(
+                    "progress_ms = 20",
+                    "progress_ms = 20\nprogress = ['thread']",
+                ),
+                "E7: safety.progress must name the context",
+            ),
+            (
+                OWNER,
+                with(
+                    "progress_ms = 20",
+                    "progress_ms = 20\nprogress = ['loop', 'isr']",
+                ),
+                "E7: safety.progress must name the context",
+            ),
+            (
+                OWNER,
+                with("gpio = 6, kind = 'gpio'", "gpio = 6, kind = 'pwm'"),
                 "E7: safety.enable must be kind = \"gpio\"",
             ),
             (
@@ -367,6 +681,27 @@ mod tests {
                 OWNER,
                 with("kind = 'pwm'", "kind = 'dac'"),
                 "E0: safety.outputs[0].kind",
+            ),
+            (
+                OWNER,
+                with("drive = '12mA'", "drive = '16mA'"),
+                "E0: safety.outputs[1].drive",
+            ),
+            (
+                OWNER,
+                with("pull = 'none'", "pull = 'weak'"),
+                "E0: safety.outputs[1].pull",
+            ),
+            (
+                OWNER,
+                with("pull = 'none'", "slew = 'medium'"),
+                "E0: safety.outputs[1].slew",
+            ),
+            // PIO outputs wait for the PIO dead-man (S2).
+            (
+                &format!("{OWNER}pio = {{ sms = [0], pins = [20] }}\n"),
+                with("gpio = 7, kind = 'gpio'", "gpio = 20, kind = 'pio'"),
+                "E7: safety.outputs[1]: kind = \"pio\" is not supported yet; PIO outputs come with the PIO dead-man (S2)",
             ),
             // Not the owner's: another core's pin, an undeclared pin, a pin of another driver.
             (
@@ -388,8 +723,8 @@ mod tests {
             ),
             (
                 OWNER,
-                with("gpio = 20, kind = 'pio'", "gpio = 6, kind = 'gpio'"),
-                "E7: safety.outputs[2]: GPIO 6 is listed twice",
+                with("gpio = 7, kind = 'gpio'", "gpio = 6, kind = 'gpio'"),
+                "E7: safety.outputs[1]: GPIO 6 is listed twice",
             ),
             (
                 &OWNER.replace("gpio = [6, 7]", "gpio = [6, 7]\ngpio_irq = [7]"),
@@ -413,26 +748,82 @@ mod tests {
         }
     }
 
+    /// Another pin that can carry the declared PWM channel would let the channel drive a pin
+    /// the gate does not force. PWM0 channel 2 routes to GPIO 14 and 18.
     #[test]
-    fn the_monitor_and_backstop_own_both_systicks_and_the_owner_gets_the_token() {
+    fn a_pwm_channel_that_another_claimed_pin_can_carry_is_refused() {
+        let signal = Signal::Pwm(0, PwmSignal::Channel2);
+        assert_eq!(
+            rp1_pinmux::candidate_pins(signal).collect::<Vec<_>>(),
+            [14, 18]
+        );
+        let owner = OWNER.replace("channel0 = 12", "channel2 = 14");
+        let safety = SAFETY.replace("gpio = 12, kind = 'pwm'", "gpio = 14, kind = 'pwm'");
+        declaration(&owner, &safety).unwrap();
+        for cores in [
+            owner.replace("[6, 7]", "[6, 7, 18]"),
+            format!("[proc0]\ngpio = [18]\n{owner}"),
+        ] {
+            let error = declaration(&cores, &safety).unwrap_err();
+            assert!(
+                error.contains("E7: safety.outputs[0]: GPIO 18 can also carry PWM0 channel 2"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_monitor_and_backstop_own_both_systicks_and_the_owner_gets_the_pins() {
         let d = declaration(OWNER, SAFETY).unwrap();
         let source = crate::resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
         for expected in [
-            "const _: () = ::rp1_rt::status::__REQUIRES_SAFETY;",
-            "enable: ::rp1_hal::safety::SafePin { gpio: 6, funcsel: 5, safe_high: false, pad: 0x56 }",
-            "outputs: &[::rp1_hal::safety::SafePin { gpio: 12, funcsel: 0, safe_high: false, pad: 0x63 }, ",
-            "period_us: 5000, progress_us: 20000, prepare_us: 60000, monitor: 0,",
+            "::rp1_rt::__safety_declared!();",
+            "#[::rp1_rt::resident(shared)]\nstatic OUTPUTS: ::rp1_hal::safety::Rows<2> = ::rp1_hal::safety::Rows([::rp1_hal::safety::SafePin { gpio: 12, funcsel: 0, safe_high: false, pad: 0x63 }, ",
+            "#[::rp1_rt::resident(shared)]\npub(crate) static TABLE: ::rp1_hal::safety::Table = unsafe { ::rp1_hal::safety::Table::__new(\n::rp1_hal::safety::Pins { enable: ::rp1_hal::safety::SafePin { gpio: 6, funcsel: 5, safe_high: false, pad: 0x56 }, outputs: &OUTPUTS.0 },\n5000, 20000, 60000, 1, false) };",
             "#[unsafe(export_name = \"__rp1_p0_SysTick\")]\n#[::rp1_rt::resident(isram)]\nunsafe extern \"C\" fn monitor() { unsafe { ::rp1_hal::safety::__monitor_tick(&TABLE) } }",
             "#[unsafe(export_name = \"__rp1_p1_SysTick\")]\n#[::rp1_rt::resident(isram)]\nunsafe extern \"C\" fn backstop() { unsafe { ::rp1_hal::safety::__backstop_tick(&TABLE) } }",
             "#[unsafe(no_mangle)]\n#[::rp1_rt::resident]\nfn __rp1_safety_end(",
-            "pub safety: ::rp1_hal::safety::Token<6>,",
+            "pub fn gpio12<I0>(self, channel: ::rp1_hal::pwm::Channel<0, 0, ::rp1_hal::pwm::Disabled, I0>, config: ::rp1_hal::pwm::Config) -> ::core::result::Result<Gpio7Stage<I0>, ::rp1_hal::safety::SetupError>",
+            "pub fn gpio7(self, ) -> ::core::result::Result<::rp1_hal::safety::Safe<(::rp1_hal::safety::PwmOutput<0, 0, I0>, ::rp1_hal::safety::GpioOutput<7, true>)>, ::rp1_hal::safety::SetupError>",
+            "pub safety: safety::Safety,",
             "pub safety: ::rp1_hal::safety::Reporter,",
             "safety: { unsafe { ::rp1_hal::safety::__start_monitor(&safety::TABLE) }; unsafe { ::rp1_hal::safety::Reporter::__new(&safety::TABLE, 0) } },",
-            "safety: { unsafe { ::rp1_hal::safety::__start_backstop(&safety::TABLE, 1) }; unsafe { ::rp1_hal::safety::Token::__new(&safety::TABLE, 1) } },",
+            "safety: { unsafe { ::rp1_hal::safety::__start_backstop(&safety::TABLE, 1) }; unsafe { safety::Safety::__new() } },",
         ] {
             assert!(source.contains(expected), "{expected}\n{source}");
         }
+        // The declared pins are not in the owner's pins.
+        let pins = &source[source.find("pub struct Proc1Pins {").unwrap()..];
+        let pins = &pins[..pins.find('}').unwrap()];
+        for gpio in [6, 7, 12] {
+            assert!(!pins.contains(&format!("gpio{gpio}:")), "{pins}");
+        }
+        assert!(!source.contains("ThreadBeat"));
         assert!(d.warnings().iter().all(|w| !w.starts_with("safety")));
+    }
+
+    #[test]
+    fn a_thread_progress_source_gives_the_owner_its_beat() {
+        let d = declaration(
+            OWNER,
+            &SAFETY.replace(
+                "progress_ms = 20",
+                "progress_ms = 20\nprogress = ['isr', 'thread']",
+            ),
+        )
+        .unwrap();
+        let source = crate::resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+        assert!(source.contains("pub thread: ::rp1_hal::safety::ThreadBeat,"));
+        assert!(source.contains("5000, 20000, 60000, 1, true) };"));
+    }
+
+    #[test]
+    fn enable_alone_gives_its_safe() {
+        let d = declaration(OWNER, &SAFETY.replace("outputs = [", "outputs = []\n#")).unwrap();
+        let source = crate::resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+        assert!(source.contains(
+            "pub fn enable(self) -> ::core::result::Result<::rp1_hal::safety::Safe<()>, ::rp1_hal::safety::SetupError>"
+        ));
     }
 
     #[test]
@@ -455,10 +846,47 @@ mod tests {
     }
 
     #[test]
-    fn without_the_declaration_nothing_is_generated_and_the_hash_is_unchanged() {
+    fn without_the_declaration_only_the_feature_check_is_generated() {
         let d = declaration(OWNER, "").unwrap();
         let source = crate::resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
-        assert!(!source.contains("safety"));
+        assert_eq!(source.matches("safety").count(), 1);
+        assert!(source.contains("::rp1_rt::__safety_undeclared!();"));
         assert!(!toml::to_string(&d).unwrap().contains("safety"));
     }
+}
+
+/// The generated code of one declaration, compiled by rp1-hal's `safety` tests (its pins, its
+/// chain, the unsafe entries). `RP1_BLESS=1` rewrites the file.
+#[cfg(test)]
+#[test]
+fn rp1_hals_compile_fixture_is_current() {
+    const FIXTURE: &str = "[proc0]\nwait_timer = 'ALARM1'\n[proc1]\ngpio = [6, 7]\ntimer = ['ALARM0']\n\
+        pwm0 = { channel0 = 12, channel1 = 13 }\n\
+        [safety]\nmonitor = 'proc0'\nowner = 'proc1'\nprogress_ms = 20\nprogress = ['isr', 'thread']\n\
+        enable = { gpio = 6, kind = 'gpio', safe = 'low' }\n\
+        outputs = [{ gpio = 12, kind = 'pwm', safe = 'low' }, { gpio = 7, kind = 'gpio', safe = 'high' }]\n";
+    let d: Declaration = toml::from_str(FIXTURE).unwrap();
+    d.validate().unwrap();
+    let source = crate::resources(&d, &[], &d.shm_layout().unwrap())
+        .unwrap()
+        .replace(
+            r#"include_bytes!(concat!(env!("OUT_DIR"),"/rp1-app.dtbo"))"#,
+            r#"b"""#,
+        );
+    let text = format!(
+        "// Generated by rp1-build's `rp1_hals_compile_fixture_is_current` from:\n{}\n{source}",
+        FIXTURE
+            .lines()
+            .map(|l| format!("// {l}\n"))
+            .collect::<String>()
+    );
+    let path = std::path::Path::new("../rp1-hal/tests/safety_generated.inc");
+    if std::env::var_os("RP1_BLESS").is_some() {
+        std::fs::write(path, &text).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap_or_default(),
+        text,
+        "rerun with RP1_BLESS=1"
+    );
 }

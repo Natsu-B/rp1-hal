@@ -1,10 +1,17 @@
 //! The hardware side of the gate: its words in shared SRAM, the pins' registers, PRIMASK, the
 //! clock, and the per-core state of the monitor and the backstop.
+//!
+//! Every access of the gate goes through [`Hw`]: one `gate::Io` implementation, which a
+//! [`Role`] extends (the monitor's health input, the owner's outputs, the lab's count).
 use super::{Outputs, Table};
-use core::{mem::MaybeUninit, ptr::addr_of_mut, sync::atomic::AtomicU32};
+use core::{
+    mem::MaybeUninit,
+    ptr::addr_of_mut,
+    sync::atomic::{AtomicU32, Ordering, compiler_fence},
+};
 use rp1_proto::safety::{gate, lease};
 
-/// The words of [`WORDS`]. `State` is the core's status word in the link page instead.
+/// The words of [`WORDS`]. A core's state is its status word in the link page instead.
 #[derive(Clone, Copy)]
 pub(super) enum Word {
     Latch(usize),
@@ -14,14 +21,22 @@ pub(super) enum Word {
     MonBeat,
     Prepared,
     LocalArm,
-    /// The owner's last [`beat`], TIMER µs (low 32 bits).
+    /// +1 at every [`super::Safe::service`].
     Progress,
+    /// +1 at every [`super::ThreadBeat::beat`].
+    ThreadProgress,
     /// What the monitor publishes ([`lease::Word`] without `Lease`).
     SafeState,
     TripArm,
     TripReason,
     TripAtLow,
     TripAtHigh,
+    /// The pin audit's first mismatch of the last trip ([`super::PinMismatch::word`]).
+    TripPin,
+    /// The code of the last trip ([`super::TripCode`] word), published with the record.
+    TripCode,
+    /// `count << 16 | code`: the code of a core's report number `count` (its latch after it).
+    Code(usize),
 }
 impl Word {
     #[inline(always)]
@@ -35,19 +50,23 @@ impl Word {
             Self::Prepared => 7,
             Self::LocalArm => 8,
             Self::Progress => 9,
-            Self::SafeState => 10,
-            Self::TripArm => 11,
-            Self::TripReason => 12,
-            Self::TripAtLow => 13,
-            Self::TripAtHigh => 14,
+            Self::ThreadProgress => 10,
+            Self::SafeState => 11,
+            Self::TripArm => 12,
+            Self::TripReason => 13,
+            Self::TripAtLow => 14,
+            Self::TripAtHigh => 15,
+            Self::TripPin => 16,
+            Self::TripCode => 17,
+            Self::Code(core) => 18 + (core & 1),
         }
     }
 }
-const WORD_COUNT: usize = 15;
+const WORD_COUNT: usize = 20;
 
 /// The gate's words, one writer context each (design §3.6). RP1-internal: not on the wire.
 pub(super) struct Words([AtomicU32; WORD_COUNT]);
-// Plain loads and stores only.
+// Plain atomic loads and stores only (no read-modify-write instruction on shared SRAM).
 unsafe impl rp1_proto::SharedSafe for Words {}
 
 #[rp1_rt::resident(shared)]
@@ -57,74 +76,38 @@ pub(super) static WORDS: Words = Words([const { AtomicU32::new(0) }; WORD_COUNT]
 impl Words {
     pub(super) fn clear_for_test(&self) {
         for word in &self.0 {
-            word.store(0, core::sync::atomic::Ordering::Relaxed);
+            word.store(0, Ordering::Relaxed);
         }
     }
 }
 
-// Volatile accesses keep program order with the register accesses around them.
+// A shared word is a plain atomic load or store. The compiler fences keep it in program order
+// with the volatile register accesses around it, as the model orders them; DSB stays where the
+// model has a barrier (`Io::dsb`).
+#[inline(always)]
+fn load_atomic(word: &AtomicU32) -> u32 {
+    compiler_fence(Ordering::SeqCst);
+    let value = word.load(Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
+    value
+}
+#[inline(always)]
+fn store_atomic(word: &AtomicU32, value: u32) {
+    compiler_fence(Ordering::SeqCst);
+    word.store(value, Ordering::Relaxed);
+    compiler_fence(Ordering::SeqCst);
+}
 #[inline(always)]
 pub(super) fn load(word: Word) -> u32 {
-    unsafe { WORDS.0[word.index()].as_ptr().read_volatile() }
+    load_atomic(&WORDS.0[word.index()])
 }
 #[inline(always)]
 pub(super) fn store(word: Word, value: u32) {
-    unsafe { WORDS.0[word.index()].as_ptr().write_volatile(value) }
+    store_atomic(&WORDS.0[word.index()], value)
 }
 
-/// The status word of `core` in the link page.
-#[inline(always)]
-fn state_address(core: usize) -> usize {
-    let [proc0, proc1] = rp1_proto::status::BLOCKS;
-    let block = if core == 0 { proc0 } else { proc1 };
-    rp1_proto::LINK_START as usize + block + rp1_proto::status::STATE
-}
-
-/// One core's access to the gate.
-pub(super) struct HwIo;
-impl HwIo {
-    pub(super) fn store_word(&mut self, word: Word, value: u32) {
-        store(word, value);
-    }
-}
-impl gate::Io for HwIo {
-    #[inline(always)]
-    fn load(&mut self, word: gate::Word) -> u32 {
-        match gate_word(word) {
-            Ok(word) => load(word),
-            Err(core) => crate::read(state_address(core)),
-        }
-    }
-    #[inline(always)]
-    fn store(&mut self, word: gate::Word, value: u32) {
-        match gate_word(word) {
-            Ok(word) => store(word, value),
-            Err(core) => crate::write_relaxed(state_address(core), value),
-        }
-    }
-    #[inline(always)]
-    fn write_reg(&mut self, addr: u32, value: u32) {
-        crate::write_relaxed(addr as usize, value);
-    }
-    #[inline(always)]
-    fn read_reg(&mut self, addr: u32) -> u32 {
-        crate::read(addr as usize)
-    }
-    #[inline(always)]
-    fn dsb(&mut self) {
-        rp1_proto::barrier();
-    }
-    #[inline(always)]
-    fn mask(&mut self) -> bool {
-        primask::mask()
-    }
-    #[inline(always)]
-    fn unmask(&mut self, was: bool) {
-        primask::unmask(was);
-    }
-}
-
-/// A gate word in [`WORDS`], or `Err(core)` for a core's status word.
+/// A gate word in [`WORDS`], or `Err(core)` for a core's status word, which `rp1_rt::status`
+/// stores (the same atomic word on both sides).
 #[inline(always)]
 fn gate_word(word: gate::Word) -> Result<Word, usize> {
     Ok(match word {
@@ -139,75 +122,167 @@ fn gate_word(word: gate::Word) -> Result<Word, usize> {
     })
 }
 
-/// The monitor's access: the gate's, plus its health input and published words.
-pub(super) struct MonitorHw {
-    table: &'static Table,
-    /// The monitor was Armed when the tick began: the pins must read as released.
-    armed: bool,
-    #[cfg(feature = "test-hooks")]
-    release: super::lab::Release,
-}
-impl MonitorHw {
+/// What a context adds to the gate's accesses. Nothing, except for the monitor.
+pub(super) trait Role {
+    /// After each access.
     #[inline(always)]
-    pub(super) fn new(table: &'static Table, armed: bool) -> Self {
-        Self {
-            table,
-            armed,
-            #[cfg(feature = "test-hooks")]
-            release: super::lab::Release::new(),
-        }
-    }
-    /// The lab's count of the release's accesses; nothing without `test-hooks`.
+    fn accessed(&mut self) {}
+    /// After PRIMASK was set.
     #[inline(always)]
-    fn accessed(&mut self) {
-        #[cfg(feature = "test-hooks")]
-        self.release.access();
-    }
+    fn masked(&mut self) {}
+    /// Before PRIMASK is restored.
+    #[inline(always)]
+    fn unmasking(&mut self) {}
 }
-impl gate::Io for MonitorHw {
+impl Role for () {}
+
+/// One context's access to the gate: every word, register, barrier and PRIMASK access of the
+/// gate's code on RP1 is one call here.
+pub(super) struct Hw<R = ()>(pub(super) R);
+
+impl<R: Role> gate::Io for Hw<R> {
     #[inline(always)]
     fn load(&mut self, word: gate::Word) -> u32 {
-        let value = HwIo.load(word);
-        self.accessed();
+        let value = match gate_word(word) {
+            Ok(word) => load(word),
+            Err(core) => load_atomic(rp1_rt::status::__state_word(core as u32)),
+        };
+        self.0.accessed();
         value
     }
     #[inline(always)]
     fn store(&mut self, word: gate::Word, value: u32) {
-        HwIo.store(word, value);
-        self.accessed();
+        match gate_word(word) {
+            Ok(word) => store(word, value),
+            Err(core) => store_atomic(rp1_rt::status::__state_word(core as u32), value),
+        }
+        self.0.accessed();
     }
     #[inline(always)]
     fn write_reg(&mut self, addr: u32, value: u32) {
-        HwIo.write_reg(addr, value);
-        self.accessed();
+        crate::write_relaxed(addr as usize, value);
+        self.0.accessed();
     }
     #[inline(always)]
     fn read_reg(&mut self, addr: u32) -> u32 {
-        let value = HwIo.read_reg(addr);
-        self.accessed();
+        let value = crate::read(addr as usize);
+        self.0.accessed();
         value
     }
     #[inline(always)]
     fn dsb(&mut self) {
-        HwIo.dsb();
-        self.accessed();
+        rp1_proto::barrier();
+        self.0.accessed();
     }
-    // The monitor masks only in a release (m2..m4).
     #[inline(always)]
     fn mask(&mut self) -> bool {
-        let was = HwIo.mask();
-        #[cfg(feature = "test-hooks")]
-        self.release.begin();
+        let was = primask::mask();
+        self.0.masked();
         was
     }
     #[inline(always)]
     fn unmask(&mut self, was: bool) {
-        #[cfg(feature = "test-hooks")]
-        self.release.end();
-        HwIo.unmask(was);
+        self.0.unmasking();
+        primask::unmask(was);
     }
 }
-impl gate::MonitorIo for MonitorHw {
+
+/// The owner's role: its outputs, and the pins to force when an output does not read back.
+pub(super) struct Owned<'a, T> {
+    pub(super) outputs: &'a mut T,
+    pub(super) table: &'static Table,
+}
+impl<T> Role for Owned<'_, T> {}
+impl<T: Outputs> gate::Outputs for Hw<Owned<'_, T>> {
+    type Command = T::Command;
+    const IDLE: T::Command = T::IDLE;
+    fn apply(&mut self, command: T::Command) {
+        // A store that does not read back is a fault of the outputs: trip.
+        if self.0.outputs.__apply(command).is_err() {
+            let table = self.0.table;
+            super::report(table, table.owner, super::TripCode::READ_BACK);
+        }
+    }
+    fn now(&mut self) -> u64 {
+        now_us()
+    }
+    fn settle(&self) -> u64 {
+        u64::from(self.0.outputs.__settle_us())
+    }
+}
+
+/// What the monitor sees of one progress source: the beat it last saw change, and when.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Seen {
+    beat: u32,
+    /// The monitor's own clock, 64 bits: no wrap within a boot.
+    at: u64,
+}
+impl Seen {
+    pub(super) const fn new(now: u64) -> Self {
+        Self { beat: 0, at: now }
+    }
+    /// `beat` must be loaded before `now` is read: a beat stored in between is newer than the
+    /// snapshot and is seen at the next tick, and `now` never precedes `at`.
+    #[inline(always)]
+    pub(super) fn progressing(&mut self, beat: u32, now: u64, limit_us: u32) -> bool {
+        if beat != self.beat {
+            self.beat = beat;
+            self.at = now;
+        }
+        now.wrapping_sub(self.at) <= u64::from(limit_us)
+    }
+}
+
+/// Why the health input failed this tick, for the record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Unhealthy {
+    Progress,
+    Pin(super::PinMismatch),
+}
+
+/// The monitor's role: its health input, its record and, with `test-hooks`, the lab's count.
+pub(super) struct Monitor<'a> {
+    table: &'static Table,
+    /// The monitor was Armed when the tick began: the pins must read as released.
+    armed: bool,
+    progress: &'a mut [Seen; 2],
+    unhealthy: Option<Unhealthy>,
+    #[cfg(feature = "test-hooks")]
+    release: super::lab::Release,
+}
+impl<'a> Monitor<'a> {
+    #[inline(always)]
+    pub(super) fn new(table: &'static Table, armed: bool, progress: &'a mut [Seen; 2]) -> Self {
+        Self {
+            table,
+            armed,
+            progress,
+            unhealthy: None,
+            #[cfg(feature = "test-hooks")]
+            release: super::lab::Release::new(),
+        }
+    }
+}
+impl Role for Monitor<'_> {
+    #[cfg(feature = "test-hooks")]
+    #[inline(always)]
+    fn accessed(&mut self) {
+        self.release.access();
+    }
+    // The monitor masks only in a release (m2..m4).
+    #[cfg(feature = "test-hooks")]
+    #[inline(always)]
+    fn masked(&mut self) {
+        self.release.begin();
+    }
+    #[cfg(feature = "test-hooks")]
+    #[inline(always)]
+    fn unmasking(&mut self) {
+        self.release.end();
+    }
+}
+impl gate::MonitorIo for Hw<Monitor<'_>> {
     #[inline(always)]
     fn lease(&mut self) -> u32 {
         // No lease: `Timing::lease` is 0 and the watcher reads `LOCAL_ARM` instead.
@@ -220,7 +295,7 @@ impl gate::MonitorIo for MonitorHw {
             lease::Word::Lease => return,
             lease::Word::SafeState => Word::SafeState,
             lease::Word::TripArm => Word::TripArm,
-            lease::Word::TripReason => Word::TripReason,
+            lease::Word::TripReason => return self.publish_reason(value),
             lease::Word::TripAtLow => Word::TripAtLow,
             lease::Word::TripAtHigh => Word::TripAtHigh,
         };
@@ -228,90 +303,94 @@ impl gate::MonitorIo for MonitorHw {
     }
     #[inline(always)]
     fn healthy(&mut self) -> bool {
-        progressing(self.table) && audit(&self.table.pins, self.armed)
+        let monitor = &mut self.0;
+        let table = monitor.table;
+        // The beats first, then the time (a beat between the two is seen next tick).
+        let beat = load(Word::Progress);
+        let thread = load(Word::ThreadProgress);
+        let now = now_us();
+        let [service, thread_seen] = &mut *monitor.progress;
+        let mut progressing = service.progressing(beat, now, table.progress_us);
+        if table.thread_progress {
+            progressing &= thread_seen.progressing(thread, now, table.progress_us);
+        }
+        monitor.unhealthy = if !progressing {
+            Some(Unhealthy::Progress)
+        } else {
+            audit(&table.pins, monitor.armed).err().map(Unhealthy::Pin)
+        };
+        monitor.unhealthy.is_none()
+    }
+}
+impl Hw<Monitor<'_>> {
+    /// The reason, refined: a failed pin audit is recorded as `PinAudit` with its first
+    /// mismatch, and a trip report with the reporting core's code. Both details are stored
+    /// before the reason, so that the record's readers ([`super::read_trip`]) see them with it.
+    #[inline(always)]
+    fn publish_reason(&mut self, reason: u32) {
+        let mut reason = reason;
+        let mut pin = 0;
+        if reason == lease::Reason::Conditions as u32
+            && let Some(Unhealthy::Pin(mismatch)) = self.0.unhealthy
+        {
+            reason = lease::Reason::PinAudit as u32;
+            pin = mismatch.word();
+        }
+        let code = if reason == lease::Reason::Latch as u32 {
+            reported_code()
+        } else {
+            0
+        };
+        store(Word::TripPin, pin);
+        store(Word::TripCode, code);
+        store(Word::TripReason, reason);
     }
 }
 
-/// The owner's last beat is at most P old.
+/// The code of the first core whose report the offer does not know, if the code word belongs
+/// to its latest report (a backstop's stall report has none): `1 << 31 | core << 16 | code`.
 #[inline(always)]
-fn progressing(table: &Table) -> bool {
-    let now = crate::read(crate::TIMER_RAWL);
-    now.wrapping_sub(load(Word::Progress)) <= table.progress_us
+fn reported_code() -> u32 {
+    for core in 0..2 {
+        let latch = load(Word::Latch(core));
+        if latch != load(Word::Acked(core)) {
+            let code = load(Word::Code(core));
+            return if code >> 16 == latch & 0xffff {
+                1 << 31 | (core as u32) << 16 | (code & 0xffff)
+            } else {
+                0
+            };
+        }
+    }
+    0
 }
 
 /// The pin audit (design §5.6): every pin's CTRL and PAD read back as the gate wrote them, the
 /// RUN words when the outputs are released, the SAFE words otherwise. It catches a write by
-/// anyone else, and a FORCE that landed after a release ("Armed with the pins forced").
+/// anyone else, and a FORCE that landed after a release ("Armed with the pins forced"). It
+/// proves the registers, not the pins' levels.
 #[inline(always)]
-pub(super) fn audit(pins: &gate::Pins, released: bool) -> bool {
-    let matches = |pin: gate::SafePin| {
+pub(super) fn audit(pins: &gate::Pins, released: bool) -> Result<(), super::PinMismatch> {
+    let check = |pin: gate::SafePin| {
         let ctrl = if released {
             pin.run_ctrl()
         } else {
             pin.safe_ctrl()
         };
-        crate::read(pin.ctrl() as usize) == ctrl
-            && crate::read(pin.pad_addr() as usize) == pin.safe_pad()
+        let mismatch = |register| super::PinMismatch {
+            gpio: pin.gpio,
+            register,
+        };
+        if crate::read(pin.ctrl() as usize) != ctrl {
+            return Err(mismatch(super::PinRegister::Ctrl));
+        }
+        if crate::read(pin.pad_addr() as usize) != pin.safe_pad() {
+            return Err(mismatch(super::PinRegister::Pad));
+        }
+        Ok(())
     };
-    matches(pins.enable) && pins.outputs.iter().all(|&pin| matches(pin))
-}
-
-/// The owner's access: the gate's, plus its outputs and clock.
-pub(super) struct Owned<'a, T> {
-    outputs: &'a mut T,
-}
-impl<'a, T> Owned<'a, T> {
-    pub(super) fn new(outputs: &'a mut T) -> Self {
-        Self { outputs }
-    }
-}
-impl<T> gate::Io for Owned<'_, T> {
-    fn load(&mut self, word: gate::Word) -> u32 {
-        HwIo.load(word)
-    }
-    fn store(&mut self, word: gate::Word, value: u32) {
-        HwIo.store(word, value);
-    }
-    fn write_reg(&mut self, addr: u32, value: u32) {
-        HwIo.write_reg(addr, value);
-    }
-    fn read_reg(&mut self, addr: u32) -> u32 {
-        HwIo.read_reg(addr)
-    }
-    fn dsb(&mut self) {
-        HwIo.dsb();
-    }
-    fn mask(&mut self) -> bool {
-        HwIo.mask()
-    }
-    fn unmask(&mut self, was: bool) {
-        HwIo.unmask(was);
-    }
-}
-impl<T: Outputs> gate::Outputs for Owned<'_, T> {
-    type Command = T::Command;
-    const IDLE: T::Command = T::IDLE;
-    fn apply(&mut self, command: T::Command) {
-        self.outputs.apply(command);
-    }
-    fn now(&mut self) -> u64 {
-        now_us()
-    }
-    fn settle(&self) -> u64 {
-        u64::from(self.outputs.settle().ticks())
-    }
-}
-
-/// The owner's progress beat.
-pub(super) fn beat() {
-    store(Word::Progress, crate::read(crate::TIMER_RAWL));
-}
-
-pub(super) fn published_state() -> lease::SafeState {
-    lease::SafeState::from_word(load(Word::SafeState)).unwrap_or(lease::SafeState {
-        arm: 0,
-        state: lease::State::Off,
-    })
+    check(pins.enable)?;
+    pins.outputs.iter().try_for_each(|&pin| check(pin))
 }
 
 /// TIMER µs, 64 bits (the high word read on both sides of the low one).
@@ -327,23 +406,33 @@ pub(super) fn now_us() -> u64 {
 }
 const TIMER_RAWH: usize = 0x400a_c024;
 
-// Per-core state in the core's own DSRAM (`.bss`), written before the core's SysTick starts and
-// then only by that SysTick.
+/// The monitor's state, in the monitor core's own DSRAM (`.bss`): written before its SysTick
+/// starts and then only by that SysTick.
+pub(super) struct MonitorState {
+    pub(super) watcher: lease::Watcher,
+    /// The service beat and the thread beat.
+    pub(super) progress: [Seen; 2],
+}
 #[rp1_rt::resident]
-static mut WATCHER: MaybeUninit<lease::Watcher> = MaybeUninit::uninit();
+static mut MONITOR: MaybeUninit<MonitorState> = MaybeUninit::uninit();
 #[rp1_rt::resident]
 static mut BACKSTOP: MaybeUninit<gate::Backstop> = MaybeUninit::uninit();
 
 /// # Safety
 /// The monitor core, before its SysTick starts.
-pub(super) unsafe fn init_watcher() {
-    unsafe { (*addr_of_mut!(WATCHER)).write(lease::Watcher::new()) };
+pub(super) unsafe fn init_monitor() {
+    let now = now_us();
+    let state = MonitorState {
+        watcher: lease::Watcher::new(),
+        progress: [Seen::new(now); 2],
+    };
+    unsafe { (*addr_of_mut!(MONITOR)).write(state) };
 }
 /// # Safety
-/// The monitor core's SysTick, after [`init_watcher`].
+/// The monitor core's SysTick, after [`init_monitor`].
 #[inline(always)]
-pub(super) unsafe fn watcher() -> &'static mut lease::Watcher {
-    unsafe { (*addr_of_mut!(WATCHER)).assume_init_mut() }
+pub(super) unsafe fn monitor() -> &'static mut MonitorState {
+    unsafe { (*addr_of_mut!(MONITOR)).assume_init_mut() }
 }
 /// # Safety
 /// The backstop core, before its SysTick starts.
@@ -358,30 +447,66 @@ pub(super) unsafe fn backstop() -> &'static mut gate::Backstop {
     unsafe { (*addr_of_mut!(BACKSTOP)).assume_init_mut() }
 }
 
-const IO_BANK0_RESET_CLEAR: usize = 0x4001_7004;
+const RESETS_RESET1: usize = 0x4001_4004;
+const RESETS_DONE1: usize = 0x4001_401c;
 const IO_BANK0_RESET: u32 = 1 << 19;
-const RIO_OUT_SET: usize = 0x400e_2000;
-const RIO_OUT_CLEAR: usize = 0x400e_3000;
-const RIO_OE_SET: usize = 0x400e_2004;
+const RIO_OUT: usize = 0x400e_0000;
+const RIO_OE: usize = 0x400e_0004;
+const SET: usize = 0x2000;
+const CLR: usize = 0x3000;
 
-/// Prepare EN's RIO level and output enable. Neither reaches the pin before a release: CTRL is
-/// the SAFE word (FORCE follows) or not yet RIO.
-pub(super) fn enable_through_rio(gpio: u8, high: bool) {
-    crate::write(IO_BANK0_RESET_CLEAR, IO_BANK0_RESET);
-    crate::write(if high { RIO_OUT_SET } else { RIO_OUT_CLEAR }, 1 << gpio);
-    crate::write(RIO_OE_SET, 1 << gpio);
+/// A register did not read back as written, or a reset did not end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadBack {
+    pub address: usize,
+}
+
+/// IO_BANK0 out of reset: the reset bit read back clear, then DONE, so that a FORCE lands.
+pub(super) fn io_bank0_out_of_reset() -> Result<(), ReadBack> {
+    crate::write_relaxed(RESETS_RESET1 + CLR, IO_BANK0_RESET);
+    if crate::read(RESETS_RESET1) & IO_BANK0_RESET != 0 {
+        return Err(ReadBack {
+            address: RESETS_RESET1,
+        });
+    }
+    crate::poll(RESETS_DONE1, IO_BANK0_RESET, IO_BANK0_RESET).map_err(|_| ReadBack {
+        address: RESETS_DONE1,
+    })
+}
+
+/// Set or clear `gpio`'s bit of a RIO register (OUT, OE) and read it back.
+#[inline(always)]
+pub(super) fn rio(register: usize, gpio: u8, high: bool) -> Result<(), ReadBack> {
+    let bit = 1 << gpio;
+    crate::write_relaxed(register + if high { SET } else { CLR }, bit);
+    if (crate::read(register) & bit != 0) == high {
+        Ok(())
+    } else {
+        Err(ReadBack { address: register })
+    }
+}
+pub(super) const fn rio_out() -> usize {
+    RIO_OUT
+}
+pub(super) const fn rio_oe() -> usize {
+    RIO_OE
 }
 
 /// The only clk_sys rate v0.1 accepts.
 const SYS_HZ: u32 = 200_000_000;
 
 /// Start this core's SysTick with period S. IO_BANK0 leaves reset first, so the first tick's
-/// FORCE lands.
+/// FORCE lands. A reset that does not end is a terminal fault of this core: its end forces
+/// nothing that could land, and the other core's monitor or backstop sees it.
 pub(super) fn start_systick(period_us: u32) {
-    crate::write(IO_BANK0_RESET_CLEAR, IO_BANK0_RESET);
+    if io_bank0_out_of_reset().is_err() {
+        rp1_rt::status::stop(STOP_IO_BANK0_RESET);
+    }
     // rp1-build checks that S is a whole number of cycles within 24 bits.
     let _ = crate::systick::start_at(SYS_HZ, fugit::MicrosDurationU32::from_ticks(period_us));
 }
+/// The stop code of [`start_systick`] when IO_BANK0 stays in reset.
+const STOP_IO_BANK0_RESET: u32 = 0x5afe_0001;
 
 mod primask {
     /// Set PRIMASK; whether it was set.

@@ -1,0 +1,71 @@
+error[E0133]: call to unsafe function `Table::__new` is unsafe and requires unsafe block
+  --> tests/ui_safety/generated_entries_are_unsafe.rs:10:13
+   |
+10 |     let _ = Table::__new(Pins { enable: pin, outputs: &ROWS }, 5_000, 20_000, 60_000, 1, false);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior
+
+error[E0133]: call to unsafe function `rp1_hal::safety::__end` is unsafe and requires unsafe block
+  --> tests/ui_safety/generated_entries_are_unsafe.rs:11:5
+   |
+11 |     safety::__end(&rp1::safety::TABLE, 1, 0);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior
+
+error[E0133]: call to unsafe function `rp1_hal::safety::__monitor_tick` is unsafe and requires unsafe block
+  --> tests/ui_safety/generated_entries_are_unsafe.rs:12:5
+   |
+12 |     safety::__monitor_tick(&rp1::safety::TABLE);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior
+
+error[E0133]: call to unsafe function `rp1_hal::safety::__backstop_tick` is unsafe and requires unsafe block
+  --> tests/ui_safety/generated_entries_are_unsafe.rs:13:5
+   |
+13 |     safety::__backstop_tick(&rp1::safety::TABLE);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior
+
+error[E0133]: call to unsafe function `rp1_hal::safety::__start_monitor` is unsafe and requires unsafe block
+  --> tests/ui_safety/generated_entries_are_unsafe.rs:14:5
+   |
+14 |     safety::__start_monitor(&rp1::safety::TABLE);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior
+
+error[E0133]: call to unsafe function `rp1_hal::safety::__start_backstop` is unsafe and requires unsafe block
+  --> tests/ui_safety/generated_entries_are_unsafe.rs:15:5
+   |
+15 |     safety::__start_backstop(&rp1::safety::TABLE, 1);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior
+
+error[E0133]: call to unsafe function `rp1_hal::safety::Token::__new` is unsafe and requires unsafe block
+  --> tests/ui_safety/generated_entries_are_unsafe.rs:16:13
+   |
+16 |     let _ = safety::Token::__new(&rp1::safety::TABLE);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior
+
+error[E0133]: call to unsafe function `Reporter::__new` is unsafe and requires unsafe block
+  --> tests/ui_safety/generated_entries_are_unsafe.rs:17:13
+   |
+17 |     let _ = safety::Reporter::__new(&rp1::safety::TABLE, 0);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior
+
+error[E0133]: call to unsafe function `ThreadBeat::__new` is unsafe and requires unsafe block
+  --> tests/ui_safety/generated_entries_are_unsafe.rs:18:13
+   |
+18 |     let _ = safety::ThreadBeat::__new();
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior

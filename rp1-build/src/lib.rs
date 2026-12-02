@@ -698,6 +698,12 @@ fn resources(
             .into_iter()
             .filter(|p| Some(*p) != c.doorbell)
             .filter(|p| !parts.iter().any(|(_, _, used)| used.contains(p)))
+            // The declared safety pins belong to `rp1::safety` (the owner's only).
+            .filter(|p| {
+                !safety
+                    .as_ref()
+                    .is_some_and(|safety| safety.pins.contains(p))
+            })
             .map(|pin| {
                 if pio_pins.contains(&pin) {
                     (pin, "pio::PioPin", "__new")
@@ -1012,8 +1018,9 @@ fn resources(
         };
         s.push_str(&format!("pub mod platform {{\n/// Clocks, the blocks Linux owns, the log and a quiesced PCIe endpoint (`rp1_hal::platform`). proc0, once, before any driver; {start}.\npub fn prepare(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<{core}>) -> ::core::result::Result<::rp1_hal::platform::Prepared<{core}>, {error}> {{ token.prepare(core, {log}, |_| {{}}) }}\n/// [`prepare`] that runs `before_link` after the log, before the PCIe endpoint: lab only.\n#[cfg(feature = \"test-hooks\")]\n#[doc(hidden)]\npub fn __prepare_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<{core}>, before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) -> ::core::result::Result<::rp1_hal::platform::Prepared<{core}>, {error}> {{ token.prepare(core, {log}, before_link) }}\n}}\n"));
     }
-    if let Some(safety) = &safety {
-        s.push_str(&safety.module);
+    match &safety {
+        Some(safety) => s.push_str(&safety.module),
+        None => s.push_str("::rp1_rt::__safety_undeclared!();\n"),
     }
     if let Some(log) = &d.log {
         s.push_str(&format!("pub mod log {{\n#[unsafe(link_section=\".shared\")] static LOGGER: ::rp1_hal::logging::Logger = unsafe {{ ::rp1_hal::logging::Logger::new() }};\npub fn init(core: &mut ::rp1_rt::Proc0) -> Result<(),::rp1_hal::Error> {{ LOGGER.init(core,::rp1_hal::fugit::HertzU32::from_raw({})) }}\npub fn write(args: ::core::fmt::Arguments<'_>) -> ::core::fmt::Result {{ LOGGER.write(args) }}\npub fn dropped() -> u32 {{ ::rp1_hal::logging::dropped() }}\n}}\n",log.baudrate));

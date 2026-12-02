@@ -48,6 +48,45 @@ use core::{cell::UnsafeCell, marker::PhantomData};
 pub use rp1_macros::resident;
 pub use rp1_macros::{cold, entry, interrupt, isram, proc0, proc1, shared};
 pub use rp1_proto::SharedSafe;
+
+// The `safety` feature (set by rp1-hal's) and `[package.metadata.rp1.safety]` go together.
+// Generated code calls one of these two macros, so that a mismatch is an error naming the fix,
+// before any missing item or undefined symbol.
+/// Generated code of a declaration with `[package.metadata.rp1.safety]`.
+#[cfg(feature = "safety")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __safety_declared {
+    () => {};
+}
+#[cfg(not(feature = "safety"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __safety_declared {
+    () => {
+        compile_error!(
+            "[package.metadata.rp1.safety] needs rp1-hal's `safety` feature: rp1-hal = { features = [\"safety\"] }"
+        );
+    };
+}
+/// Generated code of a declaration without `[package.metadata.rp1.safety]`. Host builds of a
+/// workspace unify features across packages, so only an RP1 image is checked.
+#[cfg(all(feature = "safety", target_arch = "arm", target_os = "none"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __safety_undeclared {
+    () => {
+        compile_error!(
+            "rp1-hal's `safety` feature is on, but the declaration has no [package.metadata.rp1.safety]: declare the safety outputs or turn the feature off"
+        );
+    };
+}
+#[cfg(not(all(feature = "safety", target_arch = "arm", target_os = "none")))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __safety_undeclared {
+    () => {};
+}
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 mod cpu;
 #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]

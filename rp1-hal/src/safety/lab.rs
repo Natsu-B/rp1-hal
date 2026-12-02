@@ -133,9 +133,12 @@ fn stall(access: u32) {
 }
 
 /// FORCE from the calling context, for measuring W.
+///
+/// # Safety
+/// The lab image only, with its generated table.
 #[inline(always)]
-pub fn force(table: &'static super::Table) {
-    rp1_proto::safety::gate::force(&mut super::io::HwIo, &table.pins);
+pub unsafe fn force(table: &'static super::Table) {
+    rp1_proto::safety::gate::force(&mut super::io::Hw(()), &table.pins);
 }
 
 /// The reason the monitor last recorded (`lease::Reason` as a word).

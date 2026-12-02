@@ -3,17 +3,26 @@
 STATIC
 
 - **STATIC. HW: not run.** Safety outputs without a lease (`docs/safety.md`). A product that
-  declares `[package.metadata.rp1.safety]` (monitor core, owner core, `progress_ms`, the enable
-  pin and the outputs with their safe levels) and enables rp1-hal's `safety` feature gets
-  `p.safety`: on the owner core a `Token<EN>` whose `into_safe(enable_pin, outputs)` returns
-  `Safe<T>` (`service`, `arm_local`, `drive_local`, `trip`, `state`; no way back to `T`), on the
-  other core a `Reporter` (`trip`, `state`). The monitor runs on the monitor core's SysTick and
-  the backstop on the other core's, both started before `main`; every terminal state of a core
-  forces the outputs. `Outputs` is implemented for running PWM outputs, GPIO outputs and tuples.
-  The rules are build errors (E7); both cores' `systick = true` is refused with the
-  declaration. Images without the declaration are unchanged.
+  declares `[package.metadata.rp1.safety]` (monitor core, owner core, `progress_ms`, the
+  progress sources, the enable pin and the outputs with their safe levels and pads) and enables
+  rp1-hal's `safety` feature gets `p.safety`. The declared pins belong to it: on the owner core
+  one call per declared output, in declaration order (`gpio12(pwm.channel0, config)` for a PWM
+  output, `gpio7()` for a GPIO output), forces and checks every declared pin first and returns
+  the `Safe<T>` (`service -> Phase`, `arm_local`, `drive_local -> Result<(), Refused>`,
+  `trip(code)`, `state`, `last_trip`; no way back to `T`; dropping it trips). `SafeSlot` hands a
+  `Safe` to the interrupts of its core; `ThreadBeat` is a second progress source. The other
+  core gets a `Reporter` (`trip(code)`, `state`, `last_trip`). The monitor runs on the monitor
+  core's SysTick and the backstop on the other core's, both started before `main`; every
+  terminal state of a core forces the outputs; a failed pin audit is recorded as
+  `Reason::PinAudit` with its pin and register. `Outputs` is sealed (PWM, GPIO, `()`, tuples).
+  PIO outputs are refused until the PIO dead-man (S2). The rules are build errors (E7); both
+  cores' `systick = true` is refused with the declaration; a declaration without the feature or
+  the feature without a declaration stops the build with the fix. Images without the
+  declaration are unchanged.
 - **Breaking. STATIC.** With `unstable-safety`, `gate::end(io, pins, core, state)` is the
-  terminal-state step for any `CoreState`; `gate::fault` is `end` with `Fault`.
+  terminal-state step for any `CoreState`; `gate::fault` is `end` with `Fault`. `gate::force`
+  and `gate::release` read back every register right after storing it. `lease::Reason` adds
+  `PinAudit`.
 - **Breaking. STATIC.** rp1-hal implements embedded-io 0.7 only and no longer implements
   embedded-hal 0.2. The features `eh02`, `eh02-adc` and `embedded-io-07` are removed.
   Depend on `embedded-io = "0.7"` for the UART stream traits. For the nonblocking UART

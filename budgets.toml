@@ -47,9 +47,9 @@ resident_reach = 8
 
 # servo-skeleton-outputs with its PWM output behind the safety gate (EN on GPIO13), lease-less.
 [servo-skeleton-safety]
-image = 28072
-isram = 5728
-dsram = 3312
+image = 29848
+isram = 5984
+dsram = 3344
 link_page = 384
 owns = ["UART0", "PWM0", "PIO"]
 resident_calls = 5
