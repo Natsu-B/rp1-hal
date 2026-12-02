@@ -73,13 +73,8 @@ pub(crate) fn start(core: u32) {
 #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
 fn init_epoch() {
     let old = word(s::EPOCH).load(Relaxed);
-    // An odd value is a start that did not finish: continue above it, never repeat a value.
-    let epoch = if word(s::ABI).load(Relaxed) == s::ABI_VALUE {
-        old & !1
-    } else {
-        0
-    };
-    word(s::EPOCH).store(epoch.wrapping_add(1), Relaxed);
+    let epoch = s::next_epoch(old, word(s::ABI).load(Relaxed) == s::ABI_VALUE);
+    word(s::EPOCH).store(epoch - 1, Relaxed);
     barrier();
     // Clear the v3 mailbox before the boot owner can publish its offered caps and BOOT_EPOCH.
     for offset in (s::ABI + 4..INIT_END).step_by(4) {
@@ -87,7 +82,7 @@ fn init_epoch() {
     }
     word(s::ABI).store(s::ABI_VALUE, Relaxed);
     barrier();
-    word(s::EPOCH).store(epoch.wrapping_add(2), Relaxed);
+    word(s::EPOCH).store(epoch, Relaxed);
 }
 
 /// Liveness mark for Linux's `health` check: stores the TIMER µs (low 32 bits). Call it at
@@ -332,6 +327,12 @@ mod tests {
         word(s::EPOCH).store(5, Relaxed);
         start(0);
         assert_eq!(word(s::EPOCH).load(Relaxed), 6);
+        // 0 is never valid: the start-up words zeroed at image load must match no boot.
+        for old in [0xffff_fffe, 0xffff_ffff] {
+            word(s::EPOCH).store(old, Relaxed);
+            start(0);
+            assert_eq!(word(s::EPOCH).load(Relaxed), 2, "{old:#x}");
+        }
     }
 
     #[test]
