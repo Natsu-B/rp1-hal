@@ -1,7 +1,8 @@
 # CI size limits in bytes: the measured size plus 256. `image` is the shared SRAM image, `dsram`
 # one core's statics and the larger declared stack, `link_page` the declared regions. Every
 # image also keeps the room set in cargo-rp1/src/budget.rs; a limit beyond it is refused.
-# `owns` lists every block in the NOTE, so a build without its features cannot pass.
+# `package` and `declaration_sha256` match the NOTE's FIRMWARE record. Update the digest
+# when the row's declaration changes. `owns` lists every block in the NOTE.
 # After an accepted growth or a reduction, set the measured size plus 256 again by hand.
 # `resident_calls` records the direct calls from resident code to code that is not resident, as
 # `cargo rp1 check` counted them, and `resident_reach` the functions that are not resident and
@@ -9,6 +10,8 @@
 # and does not fail.
 
 [dual-core]
+package = "dual-core"
+declaration_sha256 = "379781f44b242e7f66f825b32d00f20502c04cb38c5549f18205757363dabf89"
 image = 33144
 isram = 5016
 dsram = 3176
@@ -18,6 +21,8 @@ resident_calls = 5
 resident_reach = 11
 
 [peripherals]
+package = "peripherals"
+declaration_sha256 = "f503d6d618cec0f213e0bfc8dc01b364a7109e923c4aa167b4249b722b4a519d"
 image = 36936
 isram = 6112
 dsram = 3280
@@ -28,6 +33,8 @@ resident_reach = 7
 
 # The planned servo product, with the parts that exist. Not an example yet.
 [servo-skeleton]
+package = "servo-skeleton"
+declaration_sha256 = "45b469a202cfd5bb6ae6b25e8be93e13d7c94c3ccf949c8cba453bbd8d0f002c"
 image = 19848
 isram = 2432
 dsram = 3176
@@ -37,6 +44,8 @@ resident_calls = 5
 resident_reach = 8
 
 [servo-skeleton-outputs]
+package = "servo-skeleton"
+declaration_sha256 = "bf35e3809f5417d6d30796195f2c171247ec54ae6f111d361694b4897dd30d19"
 image = 25672
 isram = 3012
 dsram = 3248

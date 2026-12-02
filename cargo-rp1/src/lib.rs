@@ -24,6 +24,9 @@ pub struct Report {
     pub exclusive_instructions: usize,
     pub link_irq: bool,
     pub note_version: u16,
+    /// Package and declaration digest from the FIRMWARE record.
+    pub package: String,
+    pub declaration_sha256: [u8; 32],
     /// Source commit recorded in the note.
     pub source: [u8; 20],
     /// IDs of the blocks the note claims.
@@ -288,7 +291,8 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     let note = Note::parse(descriptor(sec.data()?)?).map_err(|e| format!("note parse: {e:?}"))?;
     let firmware = note.get(note::FIRMWARE).ok_or("missing firmware")?.value;
     // The validated record ends with the 20-byte commit and the 32-byte declaration hash.
-    let source = firmware[firmware.len() - 52..][..20].try_into()?;
+    let package = std::str::from_utf8(&firmware[1..1 + usize::from(firmware[0])])?.to_owned();
+    let (source, declaration_sha256) = firmware[firmware.len() - 52..].split_at(20);
     let blocks = note.get(note::OWNERSHIP).ok_or("missing ownership")?.value[4..]
         .as_chunks::<4>()
         .0
@@ -422,7 +426,9 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         exclusive_instructions,
         link_irq,
         note_version: note.version(),
-        source,
+        package,
+        declaration_sha256: declaration_sha256.try_into()?,
+        source: source.try_into()?,
         blocks,
         resident,
         scmi_on_proc1,
@@ -1403,6 +1409,8 @@ mod tests {
             exclusive_instructions: 0,
             link_irq: true,
             note_version: 3,
+            package: "fixture".into(),
+            declaration_sha256: [0; 32],
             source: [0xab; 20],
             blocks: BTreeSet::new(),
             resident: None,
