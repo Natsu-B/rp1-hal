@@ -45,6 +45,10 @@ log = { sink = "uart0", baudrate = 115_200 }             # = システム所有�
 stack = { proc1 = "6KiB" }                # ユーザー分のスタック（DSRAM）。省略時は各 2 KiB。proc0 には宣言の有無によらずプラットフォーム分 768 B が足される
 link_page = "16KiB"                       # 共有 SRAM の Linux 用ページ。"none" なら全リングが placement = "linux"（v0.1 未実装）
 
+[package.metadata.rp1.services]
+scmi = { core = "proc0", priority = 6 }   # 任意: SCMI を処理するコア "proc0"（既定）| "proc1"、優先度 6（既定）| 7。§1.3.3
+platform = "proc0"                        # 任意: プラットフォーム（クロック・PCIe）のコア。今は "proc0" だけ
+
 [package.metadata.rp1.proc0]
 gpio = [13]                              # GPIO として使うピン
 timer = ["ALARM0"]                        # タイマーのアラーム
@@ -256,6 +260,62 @@ STATIC: UART0–4、SPI0/1/3、I2C0–3 と proc0 の SPI2/5 は同じコアの 
 `#[interrupt(procN)] fn UART1()` などが必要になる。
 UART0 ドライバを使う宣言では `log` を省く。SPI2 を使う宣言では `linux.keep` から UART1 を外す。
 
+### 1.3.3 SCMI の担当コア
+
+STATIC（2026-12-02、ホスト試験。宣言で proc1 を選んだ像は実機で起動していない）。Linux の SCMI クロック要求を
+どのコアが処理するかを `services.scmi` で選ぶ。コアの役割は固定しない。
+
+```toml
+[package.metadata.rp1.services]
+scmi = { core = "proc1", priority = 6 }
+
+[package.metadata.rp1.proc0]
+wait_timer = "ALARM1"                     # core = "proc1" では必須: proc0 の start が proc1 の準備完了をこれで待つ
+```
+
+| 宣言 | 処理するもの | 生成されるもの |
+|---|---|---|
+| 省略、または `core = "proc0"` | proc0 の IRQ57 が SCMI サーバー（従来どおり） | proc0 の IRQ57 ベクタ = rp1-hal のサーバー `__rp1_p0_PROC_MISC`（共有 SRAM の常駐部、従来と同じコード）。`platform: Token<Proc0>`、`prepared.start()` |
+| `core = "proc1"` | proc1 の IO_BANK1 線（1）がサーバー。proc0 の IRQ57 は要求ごとに IO_BANK1 `PROC1_INTF` bit 0 を force する中継 | 生成コードが中継 `__rp1_scmi_relay`（常駐 ISRAM、両コアが読み込む）と proc1 のサーバー `__rp1_scmi_proc1_server`（常駐）を定義し、生成した linker script が IRQ57 と proc1 の IO_BANK1 をそれらに結ぶ（script の代入が rp1-hal の定義より優先し、使われない proc0 のサーバーはリンクされない）。`platform: Token<Proc1>`、`prepared.start(launched, &mut p.wait_timer)`、proc1 の `p.scmi: Result<Scmi<Proc1>, ScmiNotReady>`。proc1 のスタックにもプラットフォーム分 768 B を足す |
+
+- `priority` はサーバーの線と（proc1 が処理するときは）proc0 の中継の優先度。6 か 7。どちらでも 0〜5 の線が割り込める。
+  `Scmi::deferred` と統計の読み出しが使うマスク（`__with_scmi_masked`）は優先度 6〜7 を止めるので、7 を選ぶと
+  その区間はそのコアの優先度 6 のアプリ線も待たせる。
+- proc1 のサーバーは proc1 の `main` の前（生成した `Proc1Resources::new` の中）で始まる。proc0 の `prepare` が
+  エンドポイントを quiesce するまで WFE で待つ。proc0 の `prepare` が失敗したとき、または `start` が待つのを
+  やめたとき（10 ms、`ScmiNotReady::Timeout` など）、proc0 がそれを公開するので、proc1 は待ち続けずに
+  `Err(ScmiNotReady::Platform)` で `main` に入る。proc0 が quiesce の公開より前に panic・fault で止まったとき
+  （rp1-rt の既定の panic ハンドラと fault ハンドラ）も、止まる経路の生成コードが同じ公開をする。独自の panic
+  ハンドラで止まった proc0 は公開しないので、proc1 は次のイベントまで待つ。
+- `start(launched, ..)` は proc1 を `launch` した証明（`rp1_rt::Launched`）を取るので、proc1 を起動せずに
+  `start` を呼ぶ像はコンパイルできない。`launch` は `prepare` の前でも後でもよい。
+- 同じ起動回（epoch）の中で proc1 のサーバーがもう一度始まる場合（proc1 のアプリだけの再ロード。未実装）、
+  channel はそのまま残すが、票と計数は 0 から始め、Serving（要求数 0）を公開し直す。再ロードではこれらを
+  残す必要がある（未実装）。
+- proc1 が処理するとき、proc1 の線に入って channel が FREE（重複）だった回も空入場と同じく数え、16 回続くと
+  サーバーは自分の線を止めて Quarantined を公開する。下がらない force で proc1 が SCMI の優先度に居続けない
+  ため。proc0 が処理するときの IRQ57 は従来どおり重複で連続数を 0 に戻す。
+- NOTE の SERVICES レコード（§2.2）に担当コア・優先度・中継線を記録し、`cargo rp1 check` は
+  `STATIC: services scmi=proc1 priority=6 relay=io_bank1.0` を印字して、ベクタが宣言と合うかを検査する。
+
+ビルドエラーになる宣言（`rp1-build` の試験表 `scmi_serving_core_and_its_refusals`、コンパイルエラーは
+`scmi_serving_core_is_wired_by_the_generated_code`）:
+
+| 宣言・コード | エラー |
+|---|---|
+| `services.scmi` があり `clock.authority` が `"rp1"` でない | E5 |
+| `priority` が 6・7 以外 | E0 |
+| `core` が `"proc0"`・`"proc1"` 以外 | E0 |
+| `core = "proc1"` で `proc0.wait_timer` が無い | E5 |
+| `services.platform` が `"proc0"` 以外 | E4（`"proc1"`）/ E0 |
+| `core = "proc1"` で proc1 のスタックがマージン込みで 8 KiB を超える | stack のエラー |
+| 中継線（IO_BANK1 の bit 0 = GPIO28）の資源: GPIO28〜33 は Linux のボード線で、bank 1 に `gpio_irq` は無い | E4 |
+| `core = "proc1"` で `#[entry(proc1)]` が無い | コンパイルエラー（`services.scmi core = "proc1" needs #[entry(proc1)]`） |
+| `core = "proc1"` で `start()`（`launched` なし） | コンパイルエラー（引数の数） |
+| proc1 の `#[interrupt(proc1)] fn IO_BANK1()` | コンパイルエラー（宣言していない線）。proc0 の `PROC_MISC` は従来どおり予約 |
+| `core = "proc0"` の像で proc1 の `p.scmi`、`sys.scmi.relays()` | コンパイルエラー（無いフィールド・メソッド） |
+| ベクタが SERVICES と合わない（IRQ57 が中継／サーバーの取り違え、proc1 の IO_BANK1 にサーバーが無い） | `cargo rp1 check` のエラー |
+
 ### 1.4 ビルド時のエラー（build.rs が止める）
 
 | # | 条件 | メッセージの例 |
@@ -317,13 +377,15 @@ pub mod rp1 {
 
 `#[entry(proc0)]` / `#[entry(proc1)]` は、対応する `rp1::ProcNResources` を受け取る。
 `Proc0Resources` だけが `proc1: rp1_rt::Proc1Launcher` と、`clock.authority = "rp1"` のときの
-`platform: rp1_hal::platform::Token` を持つ。宣言が空でも `ProcNIrq` と `irq` フィールドは生成する。
+`platform: rp1_hal::platform::Token<C>`（`C` は SCMI の担当コア `rp1_rt::Proc0` / `rp1_rt::Proc1`、§1.3.3）を持つ。
+`services.scmi.core = "proc1"` のときだけ `Proc1Resources` に `scmi` が入る。宣言が空でも `ProcNIrq` と `irq` フィールドは生成する。
 `host_irq = true` のコアには `host_irq: rp1_link::notify::HostIrq` が、`doorbell = N` のコアには
 `doorbell: rp1::DoorbellK`（`rp1_link::notify::Doorbell<N, K>` の別名）と `p.irq.IO_BANK0` が入る。
 `p.link.try_open()` が作る端点の型は `notify` で決まる（protocol.md §3）。
 `platform` は生成される `rp1::platform::prepare(&mut core, p.platform)` に渡す。これがクロック・Linux 側ブロック・
-宣言した log を立ち上げて PCIe エンドポイントを止めた状態（quiesce）にし、`Prepared` を返す。続く `Prepared::start()` が
-SCMI サーバーと PCIe エンドポイントを立ち上げ（`rp1_hal::platform`）、`System`（`clocks`、`pcie`、`scmi`、`report`）を返す。
+宣言した log を立ち上げて PCIe エンドポイントを止めた状態（quiesce）にし、`Prepared<C>` を返す。続く `Prepared::start()`
+（proc1 が処理するときは `start(launched, &mut p.wait_timer)`）が SCMI サーバー（または中継）と PCIe エンドポイントを
+立ち上げ（`rp1_hal::platform`）、`System<C>`（`clocks`、`pcie`、`scmi`、`report`）を返す。
 
 ## 2. `.note.rp1` の形式
 
@@ -363,6 +425,7 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 | 0x0021 | 1 | SHM_REGION | 1 件 1 レコード: kind u8、direction u8、core u8、notify u8、linux_map u8、writer u8、overflow u8（1 reject / 2 overwrite）、placement u8（1 reader-local / 2 linux）、DDR オフセット/長さ u32×2、SRAM オフセット/長さ u16×2、要素長 u32、depth u32、型 ID u64、名前（u8 長さ + UTF-8）、型名（同） |
 | 0x0022 | 0 | LINK | 12 bytes: 版 u8 = 1、予約 u8 = 0、状態語のオフセット u16 = 0x40、コアごとに（proc0、proc1）ドアベルのピン u8（0..=27、宣言なしは 0xff）、host_irq の MSI-X vector u8（0 = 無し）、心拍の周期 ms u16（0 = 宣言なし） |
 | 0x0023 | 0 | RPC | 論理名（u8 長さ + UTF-8）。RPC ごとに 1 件。対応する `-dn` と `-up` は SHM_REGION |
+| 0x0025 | 0 | SERVICES | 8 bytes: 版 u8 = 1、プラットフォームのコア u8 = 0、SCMI の担当コア u8（0 proc0 / 1 proc1）、SCMI の優先度 u8（6 / 7）、中継線 u8（0 なし / 1 IO_BANK1 `PROC1_INTF`）、中継の bit u8、予約 0 ×2。`clock.authority = "rp1"` の像に 1 件。知らない読み手は読み飛ばす |
 
 - 文字列は `u8 長さ + UTF-8`（最大 255）。
 - id（ピン番号、ブロック番号）の割り当ては `rp1-proto` の enum が正本。番号は一度決めたら変えない。

@@ -38,8 +38,9 @@ STATIC。数値が小さいほど先に実行される。各コアの NVIC は�
 | 4 | 所有コアの wait alarm、生成 UART/SPI/I²C/ADC/PWM ハンドラ、所有コアの管理 PIO_0/PIO_1 ハンドラ、raw IRQ の既定値 | deadline 通知とデバイス待機の解除 |
 | 5 | ドアベル専用の生成 IO_BANK0 (0) | Linux からのドアベルを ack し、スレッドを起こす |
 | 2–5 | アプリハンドラと生成ドアベルが共有する IO_BANK0 (0) | 共用する GPIO に必要な優先度を設定する |
-| 6 | proc0 PROC_MISC (57) | SCMI クロック要求を処理して Linux に応答 |
-| 2–7 | 所有コアのアプリ独自 IRQ | `Priority::new` で選択。5 はドアベル専用線、proc0 の 6 は SCMI と同じ優先度で、相互に割り込めない |
+| 6（宣言で 7） | SCMI の担当コアの線: proc0 の PROC_MISC (57)、`services.scmi.core = "proc1"` なら proc1 の IO_BANK1 (1) | SCMI クロック要求を処理して Linux に応答 |
+| 6（宣言で 7） | `core = "proc1"` のときの proc0 の PROC_MISC (57) | 中継: 要求ごとに IO_BANK1 `PROC1_INTF` bit 0 を force する。channel・クロック・`PLAT_SCMI` には触れない |
+| 2–7 | 所有コアのアプリ独自 IRQ | `Priority::new` で選択。5 はドアベル専用線、SCMI の線（サーバー・中継）と同じ優先度のアプリ線とは相互に割り込めない |
 
 `Priority::control::<P>()` は 2〜4 を検査する。`Binding::set_slot_priority::<P, _, _>(&slot)`
 は加えて `P >= CEILING` と同一コアを検査する。複数の Slot を参照するハンドラは全ての ceiling
@@ -63,7 +64,13 @@ Lost 公開前に新規アクセスを許す区間を伸ばさないため、制
 Lost はソフトウェアの利用停止通知で、IRQ53 は outbound iATU を書き換えない。
 窓公開時の短い PRIMASK 区間は IRQ53 も保留する。新しいホストとの復旧には RP1 の再ロードが必要。
 
-SCMI は IRQ57 内で全処理する。制御・デバイス ISR は IRQ57 に割り込める。
+STATIC。SCMI を処理するコアは宣言で選ぶ（[宣言 §1.3.3](declaration-and-note.md#133-scmi-の担当コア)）。既定では proc0 が
+IRQ57 内で全処理する。`core = "proc1"` では proc1 が IO_BANK1 の線で全処理し、proc0 の IRQ57 は中継だけをする
+（命令数は要求あり 31、常駐 ISRAM 110 B、`lab/scmi-latency/count.py --relay`・`lab/scmi-relay/static_check.py`）。
+どちらのコアでも、同じ優先度と下位の線、スレッドはサーバー（中継）の 1 回分を待ち、優先度 0〜5 は割り込める。
+panic・fault で止まったコアは自分の SCMI の線（proc0 は 57、proc1 が処理するときの proc1 は IO_BANK1）を、有効で実行中でなければ優先度 1 に上げて応答を続ける。
+以下の測定値は proc0 が処理する像のもの。proc1 が処理する像の値は R2d の測定で出す。
+制御・デバイス ISR は IRQ57 に割り込める。
 既定のスレッド継続は、実行中の IRQ57 の残りも待つ。
 HW（2026-11-30、Linux の SCMI 負荷、1 µs 分解能）: IRQ57 の入口から出口までの最大は、計数した 2 起動で
 29 µs と 32 µs、診断の 1 起動で 33 µs。2026-11-29 の像で 34 µs、2026-11-28 の SPI3 の計装像で 39 µs も観測した。
@@ -142,7 +149,8 @@ STATIC（`rp1-build`、`cargo-rp1`）: 線は宣言で所有したコアにだ�
 - `cargo rp1 check` / `build` は、既定ハンドラ以外のベクタを note の OWNERSHIP と照合する。所有しない線や
   表に無い線にハンドラを置くとビルドエラー。
 - 渡さない線: `log` の UART0、`host_irq = true` のときの `TIMER_3`、システム用の PCIE_OUT（53）・
-  PROC_MISC（57）・CLOCKS_DEFAULT（59）。53 / 57 のハンドラは proc0 のシステムサービスだけが置ける。
+  PROC_MISC（57）・CLOCKS_DEFAULT（59）、IO_BANK1（1）。53 / 57 のハンドラは proc0 のシステムサービスだけが置ける。
+  proc1 の IO_BANK1 には、宣言が proc1 を SCMI の担当コアにしたときだけ生成コードがサーバーを置く。
 
 STATIC: `notify = "irq"` の Linux → RP1 リングがあるコアでは、生成された `link.open(&mut irq.IO_BANK0)`
 が線を有効にし、共有窓の結果を WFE で待つ。絶対期限が必要な場合は
@@ -258,7 +266,8 @@ PWM0 と TIMER_3 は試作ファームでの観測を根拠に `IRQ_VERIFIED` �
 
 掃引は lab のイメージだけが行い、ライブラリの起動経路には入っていない（STATIC）。
 
-SCMI（57）は `Prepared::start`（`platform::prepare` の結果）が proc0 に設定する（STATIC）。
+SCMI（57）は `Prepared::start`（`platform::prepare` の結果）が proc0 に設定する（STATIC）。宣言が proc1 を担当コアに
+したときは、proc1 の IO_BANK1 線を proc1 の `main` の前に生成コードが設定し、proc0 の `start` が 57 を中継として開く。
 
 PCIe（53）は `Prepared::start` の最後に proc0 で PERSTn の検出器として武装する（優先度 0、STATIC）。
 RAM 上で動く Linux から RP1 の PCIe コントローラを unbind した試験では、IRQ53 が 1 回入り、
