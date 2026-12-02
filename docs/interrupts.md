@@ -69,6 +69,11 @@ IRQ57 内で全処理する。`core = "proc1"` では proc1 が IO_BANK1 の線�
 （命令数は要求あり 31、常駐 ISRAM 110 B、`lab/scmi-latency/count.py --relay`・`lab/scmi-relay/static_check.py`）。
 どちらのコアでも、同じ優先度と下位の線、スレッドはサーバー（中継）の 1 回分を待ち、優先度 0〜5 は割り込める。
 panic・fault で止まったコアは自分の SCMI の線（proc0 は 57、proc1 が処理するときの proc1 は IO_BANK1）を、有効で実行中でなければ優先度 1 に上げて応答を続ける。
+中継の各入場は最後に mailbox を読んでから例外復帰するまでの間に来た要求を自分では拾えない。拾えるのは、IRQ57 の
+入力がレベル（復帰時にまだ立っていれば再 pend）かエッジ（実行中の立ち上がりも NVIC が pend として保持）であるとき。
+RP1 の IRQ57 がどちらかは文書に無い（HYP。host model `relay::tests` は両方で取りこぼし 0、実行中の立ち上がりを捨てる
+入力では取りこぼす）。ソフトでは閉じられない窓で、取りこぼしは Linux の SCMI timeout として現れる（実機行 R7-dmesg）。
+proc1 が処理するとき、proc1 の `wait_timer` のアラーム線は `main` 前の起動の待ちにも使う。
 以下の測定値は proc0 が処理する像のもの。proc1 が処理する像の値は R2d の測定で出す。
 制御・デバイス ISR は IRQ57 に割り込める。
 既定のスレッド継続は、実行中の IRQ57 の残りも待つ。
