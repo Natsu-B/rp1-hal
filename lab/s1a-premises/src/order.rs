@@ -3,17 +3,19 @@
 //!
 //! A trial: proc0 (the coordinator) puts GPIO12's CTRL and PADS words at their neutral values,
 //! reads both back, publishes the trial, and both cores, PRIMASK set, start on one shared word.
-//! Each then waits its own delay (the phase, swept over `OFFSETS`) and plays its role: X the
-//! writer, Y the observer (`dir` 0: X = proc0, 1: X = proc1). Y's observations and the final
-//! CTRL word decide the outcome. Every shared SRAM word has one writer and is accessed with
-//! plain loads and stores (no LDREX/STREX on shared SRAM).
+//! Each then plays its role (`roles`, hand-placed assembly): its phase delay, a stamp of its own
+//! SysTick, the litmus body. X writes, Y observes (`dir` 0: X = proc0, 1: X = proc1). Y's
+//! observations and the final CTRL word decide the outcome; the two stamps give the phase that
+//! really occurred. Every shared SRAM word has one writer and is accessed with plain loads and
+//! stores (no LDREX/STREX on shared SRAM).
 //!
-//! The pin words are real FORCE and RUN words of an EN pin on GPIO12 (function SYS_RIO, whose
-//! output enable stays 0): `FORCE` drives the pin low, `RUN` and `NEUTRAL` leave it an input.
-//! GPIO22, the other end of the bench's 1 kΩ loopback, is an input throughout.
+//! The pin words are FORCE and RUN words of an EN pin on GPIO12 (function SYS_RIO, whose output
+//! enable stays 0): `FORCE` drives the pin low, `RUN` and `NEUTRAL` leave it an input. GPIO22,
+//! the other end of the bench's 1 kΩ loopback, is an input throughout.
 use crate::regs::*;
+use crate::roles::{self, Ctx, Role};
 use crate::rp1;
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
 use rp1_hal::log;
 use rp1_rt::shared;
 
@@ -27,43 +29,239 @@ pub const RUN: u32 = 5;
 pub const PAD_NEUTRAL: u32 = 0x56;
 pub const PAD_STORED: u32 = 0x57;
 
-/// The phase: proc0 waits `BASE + max(o, 0)` turns of the delay loop, proc1 `BASE + max(-o, 0)`.
-pub const OFFSETS: i32 = 96;
+/// The phase: proc0 waits `BASE + max(o, 0)` turns, proc1 `BASE + max(-o, 0)`, each then
+/// `fine` = rep mod 3 single-cycle instructions.
+pub const OFFSETS: i32 = 128;
 pub const BASE: u32 = 2;
-/// Trials per offset and row: 193 offsets × 256 = 49,408 trials per row and direction.
-pub const REPS: u32 = 256;
+/// Trials per offset and row: 257 offsets × 192 = 49,344 trials per row and direction.
+pub const REPS: u32 = 192;
 /// Y's polls before it gives a trial up as lost.
 pub const POLL_MAX: u32 = 1024;
-/// R_SWAP: Y's gap between its early load and its store, in delay-loop turns.
-pub const SWAP_GAP: u32 = 64;
 /// After both cores reported a trial, before the coordinator reads the final words.
 pub const SETTLE: u32 = 200;
+/// Phase coverage (HW-BOUNDS.md): every 1-cycle bin of `d - c0` in [-WINDOW, WINDOW] must be
+/// hit at least `PHASE_MIN` times; the histogram spans [-SPAN, SPAN].
+pub const WINDOW: i32 = 200;
+pub const SPAN: i32 = 320;
+pub const PHASE_MIN: u16 = 16;
+/// Trials of the calibration (no body, offset 0, fine 0) that fix the zero phase `c0`.
+pub const CALIBRATION: usize = 63;
+/// A wait under PRIMASK ends after this many cycles (2 ms at 200 MHz).
+const MASKED_LIMIT: u32 = 400_000;
 
-pub const MP_SA: u32 = 0;
-pub const MP_SA_CTL: u32 = 1;
-pub const MP_SA_SWAP: u32 = 2;
-pub const MP_AS: u32 = 3;
-pub const MP_AS_CTL: u32 = 4;
-pub const MP_AS_DSB: u32 = 5;
-pub const MP_AS_SWAP: u32 = 6;
-pub const R: u32 = 7;
-pub const R_CTL: u32 = 8;
-pub const R_SWAP: u32 = 9;
-pub const EV: u32 = 10;
-pub const EV_CTL: u32 = 11;
-pub const NAMES: [&str; 12] = [
-    "MP_SA",
-    "MP_SA_CTL",
-    "MP_SA_SWAP",
-    "MP_AS",
-    "MP_AS_CTL",
-    "MP_AS_DSB",
-    "MP_AS_SWAP",
-    "R",
-    "R_CTL",
-    "R_SWAP",
-    "EV",
-    "EV_CTL",
+/// Families, by what Y observes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// Y polls CTRL for FORCE, then reads the marker.
+    Sa,
+    /// Y polls the marker, then reads CTRL (expects `pin`) and PADS.
+    As(u32),
+    /// The R shape: the final CTRL and Y's marker load.
+    R,
+    /// Y waits for the flag, then reads CTRL (FORCE) and the marker.
+    Ev,
+}
+
+/// What a row is for the premise.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Barrier,
+    Control,
+    Detector,
+    Info,
+}
+
+pub struct Kind {
+    pub name: &'static str,
+    pub family: Family,
+    pub part: Part,
+    x: Role,
+    y: Role,
+    /// The pin word X stores.
+    word_x: u32,
+    /// Instructions between X's two critical accesses and between Y's two observations
+    /// (the hand-placed bodies; `check-roles.py` checks them in the ELF).
+    pub gap_x: u8,
+    pub gap_y: u8,
+}
+
+const fn kind(
+    name: &'static str,
+    family: Family,
+    part: Part,
+    x: Role,
+    y: Role,
+    word_x: u32,
+    (gap_x, gap_y): (u8, u8),
+) -> Kind {
+    Kind {
+        name,
+        family,
+        part,
+        x,
+        y,
+        word_x,
+        gap_x,
+        gap_y,
+    }
+}
+
+use Family::*;
+use Part::*;
+pub static KINDS: [Kind; 17] = [
+    kind(
+        "MP_SA",
+        Sa,
+        Barrier,
+        roles::s1p_x_mp_sa,
+        roles::s1p_y_mp_sa,
+        FORCE,
+        (1, 0),
+    ),
+    kind(
+        "MP_SA_CTL",
+        Sa,
+        Control,
+        roles::s1p_x_mp_sa_ctl,
+        roles::s1p_y_mp_sa,
+        FORCE,
+        (0, 0),
+    ),
+    kind(
+        "MP_SA_SWAP",
+        Sa,
+        Detector,
+        roles::s1p_x_mp_sa_swap,
+        roles::s1p_y_mp_sa,
+        FORCE,
+        (0, 0),
+    ),
+    kind(
+        "MP_AS",
+        As(RUN),
+        Barrier,
+        roles::s1p_x_mp_as,
+        roles::s1p_y_mp_as,
+        RUN,
+        (1, 0),
+    ),
+    kind(
+        "MP_AS_CTL",
+        As(RUN),
+        Control,
+        roles::s1p_x_mp_as_ctl,
+        roles::s1p_y_mp_as,
+        RUN,
+        (0, 0),
+    ),
+    kind(
+        "MP_AS_DSB",
+        As(RUN),
+        Info,
+        roles::s1p_x_mp_as_dsb,
+        roles::s1p_y_mp_as,
+        RUN,
+        (1, 0),
+    ),
+    kind(
+        "MP_AS_SWAP",
+        As(RUN),
+        Detector,
+        roles::s1p_x_mp_as_swap,
+        roles::s1p_y_mp_as,
+        RUN,
+        (0, 0),
+    ),
+    kind(
+        "MP_AF",
+        As(FORCE),
+        Barrier,
+        roles::s1p_x_mp_af,
+        roles::s1p_y_mp_as,
+        FORCE,
+        (1, 0),
+    ),
+    kind(
+        "MP_AF_CTL",
+        As(FORCE),
+        Control,
+        roles::s1p_x_mp_af_ctl,
+        roles::s1p_y_mp_as,
+        FORCE,
+        (0, 0),
+    ),
+    kind(
+        "MP_AF_SWAP",
+        As(FORCE),
+        Detector,
+        roles::s1p_x_mp_af_swap,
+        roles::s1p_y_mp_as,
+        FORCE,
+        (0, 0),
+    ),
+    kind(
+        "R",
+        R,
+        Barrier,
+        roles::s1p_x_r,
+        roles::s1p_y_r,
+        FORCE,
+        (1, 2),
+    ),
+    kind(
+        "R_CTL",
+        R,
+        Control,
+        roles::s1p_x_r_ctl,
+        roles::s1p_y_r_ctl,
+        FORCE,
+        (0, 0),
+    ),
+    kind(
+        "R_SWAP",
+        R,
+        Detector,
+        roles::s1p_x_r,
+        roles::s1p_y_r_swap,
+        FORCE,
+        (1, 0),
+    ),
+    kind(
+        "R_SWAP_GAP",
+        R,
+        Info,
+        roles::s1p_x_r,
+        roles::s1p_y_r_swap_gap,
+        FORCE,
+        (1, 3),
+    ),
+    kind(
+        "EV",
+        Ev,
+        Barrier,
+        roles::s1p_x_ev,
+        roles::s1p_y_ev,
+        FORCE,
+        (1, 0),
+    ),
+    kind(
+        "EV_CTL",
+        Ev,
+        Control,
+        roles::s1p_x_ev_ctl,
+        roles::s1p_y_ev,
+        FORCE,
+        (0, 0),
+    ),
+    kind(
+        "EV_SWAP",
+        Ev,
+        Detector,
+        roles::s1p_x_ev_swap,
+        roles::s1p_y_ev,
+        FORCE,
+        (1, 0),
+    ),
 ];
 
 pub struct Order {
@@ -71,14 +269,17 @@ pub struct Order {
     trial: AtomicU32,
     kind: AtomicU32,
     offset: AtomicU32,
+    fine: AtomicU32,
     go: AtomicU32,
     stop: AtomicU32,
+    lat0: AtomicU32,
     // proc1
     following: AtomicU32,
     ready: AtomicU32,
     done: AtomicU32,
     setup: AtomicU32,
-    seen: [AtomicU32; 5],
+    /// stamp0, stamp1, a, b, c, n of proc1's role.
+    seen: [AtomicU32; 6],
     // core c writes marker[c] and flag[c]
     marker: [AtomicU32; 2],
     flag: [AtomicU32; 2],
@@ -92,13 +293,16 @@ static ORDER: Order = Order {
     trial: AtomicU32::new(0),
     kind: AtomicU32::new(0),
     offset: AtomicU32::new(0),
+    fine: AtomicU32::new(0),
     go: AtomicU32::new(0),
     stop: AtomicU32::new(0),
+    lat0: AtomicU32::new(0),
     following: AtomicU32::new(0),
     ready: AtomicU32::new(0),
     done: AtomicU32::new(0),
     setup: AtomicU32::new(0),
     seen: [
+        AtomicU32::new(0),
         AtomicU32::new(0),
         AtomicU32::new(0),
         AtomicU32::new(0),
@@ -114,166 +318,56 @@ fn word(w: &AtomicU32) -> usize {
     w.as_ptr() as usize
 }
 
-/// What Y saw.
-#[derive(Clone, Copy, Default)]
-pub struct Seen {
-    /// Polls (MP) or waits (EV) that found the later store absent.
-    polls: u32,
-    saw: bool,
-    marker: u32,
-    ctrl: u32,
-    pad: u32,
-}
-
-/// X's stores (`me` is X's core).
-#[inline(always)]
-fn x_role(kind: u32, me: usize, k: u32) {
-    let marker = word(&ORDER.marker[me]);
-    let flag = word(&ORDER.flag[me]);
-    match kind {
-        MP_SA | R => {
-            write(marker, k);
-            dsb();
-            write(CTRL12, FORCE);
-            if kind == R {
-                read(CTRL12);
-            }
-        }
-        MP_SA_CTL | R_CTL => {
-            write(marker, k);
-            write(CTRL12, FORCE);
-        }
-        MP_SA_SWAP => {
-            write(CTRL12, FORCE);
-            write(marker, k);
-        }
-        R_SWAP => {
-            write(marker, k);
-            dsb();
-            write(CTRL12, FORCE);
-            read(CTRL12);
-        }
-        MP_AS => {
-            write(PAD12, PAD_STORED);
-            write(CTRL12, RUN);
-            read(CTRL12);
-            write(marker, k);
-        }
-        MP_AS_CTL => {
-            write(PAD12, PAD_STORED);
-            write(CTRL12, RUN);
-            write(marker, k);
-        }
-        MP_AS_DSB => {
-            write(PAD12, PAD_STORED);
-            write(CTRL12, RUN);
-            dsb();
-            write(marker, k);
-        }
-        MP_AS_SWAP => {
-            write(marker, k);
-            write(PAD12, PAD_STORED);
-            write(CTRL12, RUN);
-        }
-        EV => {
-            write(marker, k);
-            dsb();
-            write(CTRL12, FORCE);
-            read(CTRL12);
-            write(flag, k);
-            dsb();
-            sev();
-        }
-        EV_CTL => {
-            write(marker, k);
-            write(CTRL12, FORCE);
-            write(flag, k);
-            sev();
-        }
-        _ => {}
-    }
-}
-
-/// Y's observations (`x` is X's core).
-#[inline(always)]
-fn y_role(kind: u32, x: usize, k: u32) -> Seen {
-    let marker = word(&ORDER.marker[x]);
-    let flag = word(&ORDER.flag[x]);
-    let mut s = Seen::default();
-    match kind {
-        MP_SA | MP_SA_CTL | MP_SA_SWAP => {
-            while s.polls < POLL_MAX {
-                if read(CTRL12) == FORCE {
-                    s.saw = true;
-                    break;
-                }
-                s.polls += 1;
-            }
-            s.marker = read(marker);
-        }
-        MP_AS | MP_AS_CTL | MP_AS_DSB | MP_AS_SWAP => {
-            while s.polls < POLL_MAX {
-                if read(marker) == k {
-                    s.saw = true;
-                    break;
-                }
-                s.polls += 1;
-            }
-            s.ctrl = read(CTRL12);
-            s.pad = read(PAD12);
-        }
-        R => {
-            write(CTRL12, RUN);
-            read(CTRL12);
-            dsb();
-            s.marker = read(marker);
-        }
-        R_CTL => {
-            write(CTRL12, RUN);
-            s.marker = read(marker);
-        }
-        R_SWAP => {
-            s.marker = read(marker);
-            delay(SWAP_GAP);
-            write(CTRL12, RUN);
-            read(CTRL12);
-        }
-        EV | EV_CTL => {
-            while s.polls < POLL_MAX {
-                if read(flag) == k {
-                    s.saw = true;
-                    break;
-                }
-                s.polls += 1;
-                wfe();
-            }
-            s.ctrl = read(CTRL12);
-            s.marker = read(marker);
-        }
-        _ => {}
-    }
-    s
-}
-
-/// One core's part of a trial, from the start word on: its delay, then its role.
-#[rp1_rt::isram]
-fn play(kind: u32, is_x: bool, me: usize, k: u32, turns: u32) -> Seen {
-    delay(turns);
-    if is_x {
-        x_role(kind, me, k);
-        Seen::default()
-    } else {
-        y_role(kind, 1 - me, k)
-    }
-}
+/// The calibration kind: no body.
+const NOP: u32 = u32::MAX;
 
 fn turns(offset: i32, core: usize) -> u32 {
     let lead = if core == 0 { offset } else { -offset };
     BASE + lead.max(0) as u32
 }
 
+/// This core's role in a trial. `x_core` is X's core.
+fn play(kind: u32, x_core: usize, me: usize, k: u32, offset: i32, fine: u32) -> Ctx {
+    let mut ctx = Ctx {
+        marker: word(&ORDER.marker[x_core]) as u32,
+        flag: word(&ORDER.flag[x_core]) as u32,
+        ctrl: CTRL12 as u32,
+        pad: PAD12 as u32,
+        cvr: SYST_CVR as u32,
+        k,
+        pad_value: PAD_STORED,
+        limit: POLL_MAX,
+        turns: turns(offset, me),
+        fine,
+        ..Ctx::default()
+    };
+    let role = if kind == NOP {
+        roles::s1p_nop as Role
+    } else {
+        let row = &KINDS[kind as usize];
+        if me == x_core {
+            ctx.word = row.word_x;
+            row.x
+        } else {
+            ctx.word = if row.family == R { RUN } else { FORCE };
+            row.y
+        }
+    };
+    unsafe { role(&mut ctx) };
+    ctx
+}
+
+/// SysTick counts down; a stamp is the count up.
+fn up(cvr: u32) -> u32 {
+    0xff_ffff - cvr
+}
+
+/// `a - b` on the 24-bit counters, signed.
+fn diff24(a: u32, b: u32) -> i32 {
+    ((a.wrapping_sub(b) << 8) as i32) >> 8
+}
+
 /// Per row and direction.
-#[derive(Default)]
 struct Tally {
     trials: u32,
     covered: u32,
@@ -287,115 +381,231 @@ struct Tally {
     un: u32,
     uo: u32,
     other: u32,
+    /// The phase d - c0 of each class (R) and of the violations: (min, max).
+    ranges: [(i32, i32); 5],
+    x_cyc: (u32, u32),
+    out: u32,
 }
 
-fn family(kind: u32) -> u8 {
-    match kind {
-        MP_SA..=MP_SA_SWAP => 0,
-        MP_AS..=MP_AS_SWAP => 1,
-        R..=R_SWAP => 2,
-        _ => 3,
-    }
-}
+/// The phase histogram of the current row (proc0's DSRAM, proc0's thread only; off the stack).
+static HIST: [AtomicU16; (2 * SPAN + 1) as usize] =
+    [const { AtomicU16::new(0) }; (2 * SPAN + 1) as usize];
+
+const EMPTY: (i32, i32) = (i32::MAX, i32::MIN);
 
 impl Tally {
-    fn add(&mut self, kind: u32, offset: i32, k: u32, s: Seen, final_ctrl: u32, setup_bad: bool) {
+    fn new() -> Self {
+        HIST.iter().for_each(|bin| bin.store(0, Relaxed));
+        Self {
+            trials: 0,
+            covered: 0,
+            lost: 0,
+            setup: 0,
+            viol: 0,
+            first_viol: None,
+            fo: 0,
+            fnew: 0,
+            un: 0,
+            uo: 0,
+            other: 0,
+            ranges: [EMPTY; 5],
+            x_cyc: (u32::MAX, 0),
+            out: 0,
+        }
+    }
+
+    fn widen(&mut self, class: usize, d: i32) {
+        let r = &mut self.ranges[class];
+        *r = (r.0.min(d), r.1.max(d));
+    }
+
+    fn add(&mut self, family: Family, t: &Trial, k: u32, phase: i32) {
         self.trials += 1;
-        self.setup += u32::from(setup_bad);
-        let viol = match family(kind) {
-            0 => {
-                self.lost += u32::from(!s.saw);
-                self.covered += u32::from(s.saw && s.polls > 0);
-                s.saw && s.marker != k
+        self.setup += u32::from(t.setup_bad);
+        self.x_cyc = (self.x_cyc.0.min(t.x_cyc), self.x_cyc.1.max(t.x_cyc));
+        if (-SPAN..=SPAN).contains(&phase) {
+            let bin = &HIST[(phase + SPAN) as usize];
+            bin.store(bin.load(Relaxed).saturating_add(1), Relaxed);
+        } else {
+            self.out += 1;
+        }
+        let y = &t.y;
+        let viol = match family {
+            Sa => {
+                let saw = y.a == FORCE;
+                self.lost += u32::from(!saw);
+                self.covered += u32::from(saw && y.n > 0);
+                saw && y.b != k
             }
-            1 => {
-                self.lost += u32::from(!s.saw);
-                self.covered += u32::from(s.saw && s.polls > 0);
-                s.saw && (s.ctrl != RUN || s.pad != PAD_STORED)
+            As(pin) => {
+                let saw = y.a == k;
+                self.lost += u32::from(!saw);
+                self.covered += u32::from(saw && y.n > 0);
+                saw && (y.b != pin || y.c != PAD_STORED)
             }
-            2 => {
-                let new = s.marker == k;
-                match (final_ctrl, new) {
-                    (FORCE, false) => self.fo += 1,
-                    (FORCE, true) => self.fnew += 1,
-                    (RUN, true) => self.un += 1,
-                    (RUN, false) => self.uo += 1,
-                    _ => self.other += 1,
+            R => {
+                let new = y.b == k;
+                let class = match (t.final_ctrl, new) {
+                    (FORCE, false) => {
+                        self.fo += 1;
+                        0
+                    }
+                    (FORCE, true) => {
+                        self.fnew += 1;
+                        1
+                    }
+                    (RUN, true) => {
+                        self.un += 1;
+                        2
+                    }
+                    (RUN, false) => {
+                        self.uo += 1;
+                        3
+                    }
+                    _ => {
+                        self.other += 1;
+                        4
+                    }
+                };
+                if class < 4 {
+                    self.widen(class, phase);
                 }
-                final_ctrl == RUN && !new
+                t.final_ctrl == RUN && !new
             }
-            _ => {
-                self.lost += u32::from(!s.saw);
-                self.covered += u32::from(s.saw && s.polls > 0);
-                s.saw && (s.ctrl != FORCE || s.marker != k)
+            Ev => {
+                let saw = y.a == k;
+                self.lost += u32::from(!saw);
+                self.covered += u32::from(saw && y.n > 0);
+                saw && (y.b != FORCE || y.c != k)
             }
         };
         if viol {
             self.viol += 1;
-            self.first_viol.get_or_insert((offset, self.trials));
+            self.first_viol.get_or_insert((phase, self.trials));
+            self.widen(4, phase);
         }
+    }
+
+    /// (minimum hits in the window, bins below `PHASE_MIN`, empty bins).
+    fn coverage(&self) -> (u16, u32, u32) {
+        let window = HIST[(SPAN - WINDOW) as usize..=(SPAN + WINDOW) as usize]
+            .iter()
+            .map(|bin| bin.load(Relaxed));
+        let min = window.clone().min().unwrap_or(0);
+        let below = window.clone().filter(|&h| h < PHASE_MIN).count() as u32;
+        let empty = window.filter(|&h| h == 0).count() as u32;
+        (min, below, empty)
     }
 }
 
-/// `S1P_LAT`: this core's access costs on SysTick as a cycle counter, 64 of each.
-pub fn latency(core: usize) {
-    cycles_start();
-    let start = cycles();
-    for _ in 0..64 {
-        read(CTRL12);
-    }
-    let apb = cycles_since(start);
+/// `S1P_LAT`: this core's access costs on SysTick as a cycle counter, 64 of each, on PADS12
+/// (the same word for every kind), the other core idle.
+fn latency(core: usize) {
     let marker = word(&ORDER.marker[core]);
     let start = cycles();
     for _ in 0..64 {
-        read(marker);
+        read(PAD12);
     }
-    let sram = cycles_since(start);
+    let apb_read = cycles_since(start);
+    let start = cycles();
+    for _ in 0..64 {
+        write(PAD12, PAD_NEUTRAL);
+    }
+    let apb_store = cycles_since(start);
+    read(PAD12);
     let start = cycles();
     for _ in 0..64 {
         write(PAD12, PAD_NEUTRAL);
         read(PAD12);
     }
     let pair = cycles_since(start);
-    write(SYST_CSR, 0);
-    log!("S1P_LAT core={core} apb_read_x64={apb} sram_read_x64={sram} apb_store_readback_x64={pair}\n")
+    let start = cycles();
+    for _ in 0..64 {
+        read(marker);
+    }
+    let sram = cycles_since(start);
+    log!("S1P_LAT core={core} apb_read_x64={apb_read} apb_store_x64={apb_store} apb_store_readback_x64={pair} sram_read_x64={sram}\n")
         .ok();
 }
 
-/// The coordinator's part on proc0: every row in both directions. False if proc1 stopped
-/// answering (the group ends there).
-pub fn coordinate(stop_seq: u32) -> bool {
+/// One trial as proc0 sees it.
+#[derive(Default)]
+struct Trial {
+    y: Ctx,
+    /// proc0's stamp 0 minus proc1's (24-bit, signed).
+    d: i32,
+    /// X's body in cycles (stamp 1 - stamp 0).
+    x_cyc: u32,
+    final_ctrl: u32,
+    setup_bad: bool,
+}
+
+/// What the group found, for the reply.
+pub struct Outcome {
+    pub completed: bool,
+    /// A barrier row saw a violation, or a trial's set-up word was stale.
+    pub flagged: bool,
+}
+
+/// The coordinator's part on proc0: the calibration, then every row in both directions.
+pub fn coordinate(stop_seq: u32) -> Outcome {
     write(CTRL12, NEUTRAL);
     write(PAD12, PAD_NEUTRAL);
+    // Both SysTicks free-run from here to the end of the group: one fixed offset between them.
+    cycles_start();
     latency(0);
+    ORDER.lat0.store(stop_seq, Relaxed);
     let mut k = ORDER.trial.load(Relaxed);
     let start = now_us();
-    let mut alive = true;
+    let mut completed = true;
     while ORDER.following.load(Relaxed) != stop_seq {
-        if now_us().wrapping_sub(start) > 1_000_000 {
-            alive = false;
+        if now_us().wrapping_sub(start) > 2_000_000 {
+            completed = false;
             break;
         }
     }
-    'rows: for kind in 0..NAMES.len() as u32 * u32::from(alive) {
+    let mut flagged = false;
+    // The zero phase c0: the median d of the calibration (no bodies, offset 0, fine 0).
+    let mut ds = [0i32; CALIBRATION];
+    for d in ds.iter_mut() {
+        if !completed {
+            break;
+        }
+        k += 1;
+        match trial(NOP, 0, 0, 0, k) {
+            Some(t) => *d = t.d,
+            None => completed = false,
+        }
+    }
+    ds.sort_unstable();
+    let c0 = ds[CALIBRATION / 2];
+    log!(
+        "S1P_PHASE_ZERO c0={c0} min={} max={} trials={CALIBRATION}\n",
+        ds[0],
+        ds[CALIBRATION - 1]
+    )
+    .ok();
+    'rows: for (index, row) in KINDS.iter().enumerate() {
         for dir in 0..2u32 {
-            let mut tally = Tally::default();
-            for _ in 0..REPS {
+            if !completed {
+                break 'rows;
+            }
+            let mut tally = Tally::new();
+            for rep in 0..REPS {
                 for offset in -OFFSETS..=OFFSETS {
                     k += 1;
-                    match trial(kind, dir, offset, k) {
-                        Some((s, final_ctrl, setup_bad)) => {
-                            tally.add(kind, offset, k, s, final_ctrl, setup_bad)
-                        }
+                    match trial(index as u32, dir, offset, rep % 3, k) {
+                        Some(t) => tally.add(row.family, &t, k, t.d - c0),
                         None => {
-                            alive = false;
-                            report(kind, dir, &tally);
+                            completed = false;
+                            report(row, dir, &tally);
                             break 'rows;
                         }
                     }
                 }
             }
-            report(kind, dir, &tally);
+            flagged |= tally.setup > 0 || (row.part == Barrier && tally.viol > 0);
+            report(row, dir, &tally);
         }
     }
     ORDER.stop.store(stop_seq, Relaxed);
@@ -404,93 +614,133 @@ pub fn coordinate(stop_seq: u32) -> bool {
     write(CTRL12, NEUTRAL);
     write(PAD12, PAD_NEUTRAL);
     read(CTRL12);
+    write(SYST_CSR, 0);
     log!(
-        "S1P_ORDER_END rows={} offsets={} reps={REPS} alive={}\n",
-        NAMES.len() * 2,
+        "S1P_ORDER_END rows={} offsets={} reps={REPS} completed={} flagged={}\n",
+        KINDS.len() * 2,
         2 * OFFSETS + 1,
-        u8::from(alive)
+        u8::from(completed),
+        u8::from(flagged)
     )
     .ok();
-    alive
+    Outcome { completed, flagged }
 }
 
-fn report(kind: u32, dir: u32, t: &Tally) {
-    let name = NAMES[kind as usize];
+fn range((lo, hi): (i32, i32)) -> (i32, i32) {
+    if lo > hi { (0, -1) } else { (lo, hi) }
+}
+
+fn report(row: &Kind, dir: u32, t: &Tally) {
+    let name = row.name;
     let dir = ["01", "10"][dir as usize];
-    let (first_offset, first_trial) = t.first_viol.unwrap_or((0, 0));
-    if family(kind) == 2 {
+    let (first_phase, first_trial) = t.first_viol.unwrap_or((0, 0));
+    let (min_hits, below, empty) = t.coverage();
+    let (vlo, vhi) = range(t.ranges[4]);
+    log!(
+        "S1P_ORDER row={name} dir={dir} trials={} setup={} viol={} first_viol_phase={first_phase} first_viol_trial={first_trial} viol_phase={vlo}..{vhi} gap_x_insn={} gap_y_insn={} x_cyc_min={} x_cyc_max={}\n",
+        t.trials, t.setup, t.viol, row.gap_x, row.gap_y, t.x_cyc.0, t.x_cyc.1
+    )
+    .ok();
+    log!(
+        "S1P_PHASE row={name} dir={dir} window={WINDOW} min_hits={min_hits} below={below} empty={empty} out={} need={PHASE_MIN}\n",
+        t.out
+    )
+    .ok();
+    if row.family == R {
+        let [fo, fnew, un, uo, _] = t.ranges.map(range);
         log!(
-            "S1P_ORDER row={name} dir={dir} trials={} setup={} viol={} first_viol_offset={first_offset} first_viol_trial={first_trial} fo={} fn={} un={} uo={} other={}\n",
-            t.trials, t.setup, t.viol, t.fo, t.fnew, t.un, t.uo, t.other
+            "S1P_ORDER_R row={name} dir={dir} fo={} fn={} un={} uo={} other={} fo_phase={}..{} fn_phase={}..{} un_phase={}..{} uo_phase={}..{}\n",
+            t.fo, t.fnew, t.un, t.uo, t.other, fo.0, fo.1, fnew.0, fnew.1, un.0, un.1, uo.0, uo.1
         )
         .ok();
     } else {
         log!(
-            "S1P_ORDER row={name} dir={dir} trials={} setup={} viol={} first_viol_offset={first_offset} first_viol_trial={first_trial} covered={} lost={}\n",
-            t.trials, t.setup, t.viol, t.covered, t.lost
+            "S1P_ORDER_MP row={name} dir={dir} covered={} lost={}\n",
+            t.covered,
+            t.lost
         )
         .ok();
     }
 }
 
 /// One trial on proc0. `None` if proc1 did not take part.
-fn trial(kind: u32, dir: u32, offset: i32, k: u32) -> Option<(Seen, u32, bool)> {
+fn trial(kind: u32, dir: u32, offset: i32, fine: u32, k: u32) -> Option<Trial> {
     write(CTRL12, NEUTRAL);
     write(PAD12, PAD_NEUTRAL);
     read(CTRL12);
     read(PAD12);
     dsb();
-    ORDER.kind.store(kind | dir << 8, Relaxed);
+    ORDER.kind.store(kind, Relaxed);
     ORDER.offset.store(offset as u32, Relaxed);
+    ORDER.fine.store(fine | dir << 8, Relaxed);
     dsb();
     ORDER.trial.store(k, Relaxed);
     dsb();
     let start = now_us();
     while ORDER.ready.load(Relaxed) != k {
         if now_us().wrapping_sub(start) > 2_000 {
+            log!("S1P_PROC1_TIMEOUT trial={k} stage=ready\n").ok();
             return None;
         }
     }
     mask();
     write(word(&ORDER.go), k);
     while read(word(&ORDER.go)) != k {}
-    let mine = play(kind, dir == 0, 0, k, turns(offset, 0));
+    let x_core = dir as usize;
+    let mine = play(kind, x_core, 0, k, offset, fine);
     read(CTRL12);
     dsb();
-    let mut spins = 0u32;
+    let start = cycles();
     while read(word(&ORDER.done)) != k {
         // EV with proc1 waiting: an event it may have missed is given again.
         sev();
-        spins += 1;
-        if spins > 1_000_000 {
+        if cycles_since(start) > MASKED_LIMIT {
             unmask();
+            log!("S1P_PROC1_TIMEOUT trial={k} stage=done\n").ok();
             return None;
         }
     }
     delay(SETTLE);
     let final_ctrl = read(CTRL12);
     unmask();
-    let seen = if dir == 0 {
-        Seen {
-            polls: ORDER.seen[0].load(Relaxed),
-            saw: ORDER.seen[1].load(Relaxed) != 0,
-            marker: ORDER.seen[2].load(Relaxed),
-            ctrl: ORDER.seen[3].load(Relaxed),
-            pad: ORDER.seen[4].load(Relaxed),
-        }
-    } else {
-        mine
+    let s = |i: usize| ORDER.seen[i].load(Relaxed);
+    let theirs = Ctx {
+        stamp0: s(0),
+        stamp1: s(1),
+        a: s(2),
+        b: s(3),
+        c: s(4),
+        n: s(5),
+        ..Ctx::default()
     };
-    Some((seen, final_ctrl, ORDER.setup.load(Relaxed) != 0))
+    let d = diff24(up(mine.stamp0), up(theirs.stamp0));
+    let (x, y) = if x_core == 0 {
+        (mine, theirs)
+    } else {
+        (theirs, mine)
+    };
+    Some(Trial {
+        x_cyc: x.stamp0.wrapping_sub(x.stamp1) & 0xff_ffff,
+        y,
+        d,
+        final_ctrl,
+        setup_bad: ORDER.setup.load(Relaxed) != 0,
+    })
 }
 
 /// proc1's part: follow trials until the coordinator writes `stop_seq`.
 pub fn follow(stop_seq: u32) {
+    cycles_start();
+    // One core at a time: the costs are not the other core's contention.
+    while ORDER.lat0.load(Relaxed) != stop_seq {
+        core::hint::spin_loop();
+    }
     latency(1);
     let mut last = ORDER.trial.load(Relaxed);
     ORDER.following.store(stop_seq, Relaxed);
     loop {
         if ORDER.stop.load(Relaxed) == stop_seq {
+            write(SYST_CSR, 0);
             return;
         }
         let k = ORDER.trial.load(Relaxed);
@@ -498,9 +748,10 @@ pub fn follow(stop_seq: u32) {
             continue;
         }
         last = k;
-        let kd = ORDER.kind.load(Relaxed);
-        let (kind, dir) = (kd & 0xff, kd >> 8);
+        let kind = ORDER.kind.load(Relaxed);
         let offset = ORDER.offset.load(Relaxed) as i32;
+        let fd = ORDER.fine.load(Relaxed);
+        let (fine, dir) = (fd & 0xff, fd >> 8);
         // proc0 stored the neutral words, read them back and stored `trial` after a DSB: a
         // different value here is the MP_AS shape with readback and DSB failing (setup=).
         let setup_bad = read(CTRL12) != NEUTRAL || read(PAD12) != PAD_NEUTRAL;
@@ -508,28 +759,30 @@ pub fn follow(stop_seq: u32) {
         mask();
         dsb();
         ORDER.ready.store(k, Relaxed);
-        let mut waited = 0u32;
+        let start = cycles();
+        let mut started = true;
         while read(word(&ORDER.go)) != k {
-            waited += 1;
-            if waited > 1_000_000 {
+            if cycles_since(start) > MASKED_LIMIT {
+                started = false;
                 break;
             }
         }
-        if waited > 1_000_000 {
+        if !started {
             unmask();
             continue;
         }
-        let s = play(kind, dir == 1, 1, k, turns(offset, 1));
+        let ctx = play(kind, dir as usize, 1, k, offset, fine);
         read(CTRL12);
         dsb();
         // EV with proc0 waiting: an event it consumed before the flag landed is given again,
         // now that every store of this core has completed.
         sev();
-        ORDER.seen[0].store(s.polls, Relaxed);
-        ORDER.seen[1].store(u32::from(s.saw), Relaxed);
-        ORDER.seen[2].store(s.marker, Relaxed);
-        ORDER.seen[3].store(s.ctrl, Relaxed);
-        ORDER.seen[4].store(s.pad, Relaxed);
+        for (i, v) in [ctx.stamp0, ctx.stamp1, ctx.a, ctx.b, ctx.c, ctx.n]
+            .into_iter()
+            .enumerate()
+        {
+            ORDER.seen[i].store(v, Relaxed);
+        }
         dsb();
         write(word(&ORDER.done), k);
         unmask();

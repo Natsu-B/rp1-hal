@@ -210,6 +210,9 @@ jobs:
       - name: Check the SCMI relay's placement
         if: matrix.package == 'scmi-relay'
         run: python3 lab/scmi-relay/static_check.py target/thumbv7m-none-eabi/release/scmi-relay
+      - name: Check the hand-placed litmus roles
+        if: matrix.package == 's1a-premises'
+        run: python3 lab/s1a-premises/check-roles.py target/thumbv7m-none-eabi/release/s1a-premises
       - name: Inspect the configurable-fault startup priority
         if: matrix.package == 'irq-priority'
         run: python3 lab/irq-priority/check-startup.py target/thumbv7m-none-eabi/release/irq-priority
