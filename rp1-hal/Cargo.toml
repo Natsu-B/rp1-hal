@@ -10,6 +10,8 @@ eh-nb = ["dep:embedded-hal-nb", "dep:nb"]
 # The PIO dead-man of the planned safe output, for its lab probe only. Products get it through
 # the safe output, which never stops, restarts or releases its SM.
 unstable-deadman = []
+# The safety gate of a `[package.metadata.rp1.safety]` declaration (`rp1_proto::safety`).
+safety = ["rp1-proto/unstable-safety"]
 # Lab entry points that skip a protocol step to show what the step is for. Products and
 # examples never enable it (CI checks the manifests).
 test-hooks = []
