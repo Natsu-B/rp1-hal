@@ -147,18 +147,28 @@ def firmware_formats():
 
 
 FORMATS = firmware_formats()
-# A boot that passes: M = 2 µs, M' = 3 µs, W = 1 µs, W_r = 0.5 µs.
+# A boot that passes: M = 2 µs, M' = 3 µs, W = 1 µs (200 cycles), W_r = 0.5 µs (100 cycles).
+M2 = dict(window="normal", req=2, window_id=1, m_window=1, monitor_ticks=4000, monitor_missed=0, m_max_us=2,
+          m_early_us=0, b_window=1, backstop_ticks=4000, backstop_missed=0, m_prime_max_us=3, m_prime_early_us=1,
+          r_window=1, releases=5, wr_min=80, wr_max=100, forced_m2=0, forced_m4=0, w_sram_n=1000, w_sram_min=150,
+          w_sram_max=200, w_isram_n=1000, w_isram_min=100, w_isram_max=120)
 GOOD = {
     "START": dict(clk_hz=200000000, s_us=5000, p_us=20000),
     "PRE": dict(samples=90000, en_high=0, out_high=0, state=1, arm=1),
-    "ARM": dict(armed="true", arm=1, to_armed_us=10000, samples=60000, en_low=0, out_with_en=30000,
-                trip_done="true", blocked="true", trip_to_en_low_us=3),
-    "M2": dict(done="true", w_sram_min=150, w_sram_max=200, w_isram_min=100, w_isram_max=120, wr_max=100,
-               releases=120, m_max=400, m_prime_max=600, monitor_ticks=40000, backstop_ticks=40000),
-    "OLD_DUTY": dict(first=2, blocked="true", second=3, samples=20000, en_high=19990, out_with_en=0),
-    "OWNER_STALL": dict(arm=4, done="true", stall_to_en_low_us=29000, en_high_now=0, state=5, state_arm=4, reason=4),
-    "MONITOR_STALL": dict(arm=5, stall_to_en_low_us=28000, state_at_resume=5, next_state=5, next_arm=5),
-    "COLLIDE": dict(n=0, delay_us=1, tripped="true", late_en_high=0, state=5, arm=6),
+    "ARM": dict(req=1, armed="true", arm=1, to_armed_us=10000, samples=60000, en_low=0, out_with_en=30000,
+                trip_at=1000, blocked="true", fell=1002, reason=3, code=0x5A),
+    "M2": M2,
+    "M2_FAULT": {**M2, "window": "fault", "req": 0, "window_id": 2, "m_window": 2, "b_window": 2, "r_window": 2,
+                 "monitor_missed": 80, "m_max_us": 200000},
+    "OLD_DUTY": dict(first=2, present_samples=2000, present_en_high=2000, present_out=1800, present_gap_us=20,
+                     blocked="true", second=3, rose=1, samples=2000, out_with_en=0, gap_us=40, rise_at=5000),
+    "OWNER_STALL": dict(arm=4, done=1, began=1000, ended=201000, fell=30000, en_high_now=0, state=5, state_arm=4,
+                        reason=4),
+    "MONITOR_STALL": dict(arm=5, began=1000, ended=201000, fell=29000, state_at_resume=5, next_state=5, next_arm=5),
+    "COLLIDE": dict(delay_us=1, arm=6, asked_at=1000, trip_at=1001, late_en_high=0, forced_m2=0, forced_m4=1,
+                    state=5, arm_after=6),
+    "UNACKED": dict(arm=7, over_at=1500, fell=6000, en_high_now=0, began=1000, ended=201000, state=5,
+                    state_arm=7, reason=3),
     "END": {},
 }
 
@@ -166,12 +176,12 @@ GOOD = {
 def render(kind, values):
     """The firmware's line for `kind` with `values` in place of its arguments."""
     fmt = FORMATS[kind]
-    line = re.sub(r"([a-z_]+)=\{[A-Za-z_]*\}", lambda m: f"{m.group(1)}={values[m.group(1)]}", fmt)
-    return re.sub(r"\{\}", lambda m: str(values[re.search(r"([a-z_]+)=$", line[: m.start()]).group(1)]), line)
+    line = re.sub(r"([a-z_0-9]+)=\{[A-Za-z_0-9]*\}", lambda m: f"{m.group(1)}={values[m.group(1)]}", fmt)
+    return re.sub(r"\{\}", lambda m: str(values[re.search(r"([a-z_0-9]+)=$", line[: m.start()]).group(1)]), line)
 
 
-def release_stop(access, **over):
-    v = dict(access=access, settled="true", stopped_at=access, began=1000, ended=201000, en_rose="false",
+def release_stop(access, rep, **over):
+    v = dict(access=access, rep=rep, settled="true", stopped_at=access, began=1000, ended=201000, en_rose="false",
              rose=0, fell=0, en_high_now=0, state=5, arm=7)
     if access > verify.RELEASE_ACCESSES:
         v.update(stopped_at=0, state=3, en_high_now=1, en_rose="true", rose=500, fell=0)
@@ -181,80 +191,175 @@ def release_stop(access, **over):
     return render("RELEASE_STOP", v)
 
 
-def full_boot(**changes):
-    counts = verify.COUNTS["full"]
-    lines = ["noise from the platform"]
-    order = ["START", "PRE", "ARM", "M2", "OLD_DUTY", "OWNER_STALL", "MONITOR_STALL", "RELEASE_STOP", "COLLIDE", "M2", "END"]
-    for kind in order:
-        n = 1 if kind == "M2" else counts[kind]
-        for i in range(n):
-            if kind == "RELEASE_STOP":
-                lines.append(release_stop(i // 3 + 1, **changes.get(kind, {})))
-            else:
-                lines.append(render(kind, {**GOOD[kind], **changes.get(kind, {})}))
-    return "\n".join(lines) + "\n"
+def boot_lines(image="full", changes=None, **named):
+    """[(kind, key, line)] of a boot that passes, with `changes[kind]` applied to every row of
+    a kind (or `changes[(kind, key)]` to one)."""
+    changes = {**(changes or {}), **named}
+    out, req = [], [10]
+
+    def values(kind, key, base):
+        v = {**base, **changes.get(kind, {}), **changes.get((kind, key), {})}
+        for field in ("req", "present_req", "capture_req"):
+            if field in FORMATS[kind] and field not in changes.get((kind, key), {}) and v.get(field, 1) != 0:
+                req[0] += 1
+                v[field] = req[0]
+        return v
+
+    for kind, key in verify.expected_rows(image):
+        if kind == "M2":
+            base = GOOD["M2" if key == "normal" else "M2_FAULT"]
+            line = render(kind, values(kind, key, base))
+        elif kind == "RELEASE_STOP":
+            line = release_stop(*key, **changes.get(kind, {}), **changes.get((kind, key), {}))
+        elif kind in ("END_BEGIN", "END_RESULT"):
+            name, core, state = verify.TERMINAL[image]
+            base = {"kind": name, "arm": 2} if kind == "END_BEGIN" else dict(
+                kind=name, ended_core=core, core_state=verify.CORE_STATE[state], began=1000, fell=1004,
+                en_high_now=0, state=5)
+            line = render(kind, values(kind, key, base))
+        else:
+            base = dict(GOOD[kind])
+            if kind == "COLLIDE":
+                base["n"] = key
+            elif key is not None:
+                base["rep"] = key
+            line = render(kind, values(kind, key, base))
+        out.append((kind, key, line))
+    return out
+
+
+def boot(image="full", changes=None, **named):
+    return "noise from the platform\n" + "\n".join(line for _, _, line in boot_lines(image, changes, **named)) + "\n"
 
 
 class Verify(unittest.TestCase):
+    def result(self, text, image="full"):
+        return verify.verify(text, image)[1]
+
     def test_every_firmware_line_has_a_format(self):
         for kind in ["START", "PRE", "ARM", "M2", "OLD_DUTY", "OWNER_STALL", "MONITOR_STALL", "RELEASE_STOP",
-                     "COLLIDE", "END", "END_BEGIN", "END_RESULT"]:
+                     "COLLIDE", "UNACKED", "END", "END_BEGIN", "END_RESULT"]:
             self.assertIn(kind, FORMATS)
 
     def test_a_good_boot_passes(self):
-        lines, ok = verify.verify(full_boot())
-        self.assertTrue(ok, "\n".join(lines))
+        lines, result = verify.verify(boot())
+        self.assertEqual(result, "PASS", "\n".join(lines))
         self.assertEqual(lines[-1], "result=PASS")
 
     def test_each_broken_row_fails(self):
         for change, row in [
             ({"PRE": {"en_high": 1}}, "PRE"),
-            ({"ARM": {"trip_to_en_low_us": 52}}, "ARM"),
+            ({"ARM": {"fell": 1052}}, "ARM"),
+            ({"ARM": {"code": 1}}, "ARM"),
             ({"OLD_DUTY": {"out_with_en": 1}}, "OLD_DUTY"),
-            ({"OWNER_STALL": {"stall_to_en_low_us": 31000}}, "OWNER_STALL"),
+            ({"OLD_DUTY": {"present_out": 0}}, "OLD_DUTY"),
+            ({"OWNER_STALL": {"fell": 31056}}, "OWNER_STALL"),
             ({"OWNER_STALL": {"reason": 3}}, "OWNER_STALL"),
+            ({"OWNER_STALL": {"ended": 101000}}, "OWNER_STALL"),
             ({"MONITOR_STALL": {"next_state": 3}}, "MONITOR_STALL"),
-            ({"MONITOR_STALL": {"stall_to_en_low_us": 30100}}, "MONITOR_STALL"),
+            ({"MONITOR_STALL": {"fell": 31100}}, "MONITOR_STALL"),
             ({"RELEASE_STOP": {"state": 3}}, "RELEASE_STOP"),
             ({"COLLIDE": {"late_en_high": 1}}, "COLLIDE"),
+            ({"COLLIDE": {"trip_at": 1000, "delay_us": 5}}, "COLLIDE"),
+            ({"UNACKED": {"fell": 6600}}, "UNACKED"),
+            ({"UNACKED": {"over_at": 300000}}, "UNACKED"),
+            ({"UNACKED": {"reason": 4}}, "UNACKED"),
         ]:
-            lines, ok = verify.verify(full_boot(**change))
-            self.assertFalse(ok, change)
+            lines, result = verify.verify(boot(**change))
+            self.assertEqual(result, "FAIL", change)
             self.assertIn(f"SAFE_VERIFY row={row} ", "\n".join(l for l in lines if "pass=0" in l), change)
 
-    def test_the_stall_bounds_use_this_boots_m_and_w(self):
-        # 20 + 10 ms + 2 × 2 µs + 1 µs + 50 µs = 30,055 µs.
-        ok_line = full_boot(OWNER_STALL={"stall_to_en_low_us": 30055})
-        self.assertTrue(verify.verify(ok_line)[1])
-        self.assertFalse(verify.verify(full_boot(OWNER_STALL={"stall_to_en_low_us": 30056}))[1])
+    def test_negative_intervals_fail(self):
+        # EN fell before the stimulus began (a fall of an earlier row): never within the bound.
+        for change in ({"OWNER_STALL": {"fell": 900}}, {"MONITOR_STALL": {"fell": 900}},
+                       {"UNACKED": {"fell": 1400}}, {"ARM": {"fell": 999}}):
+            lines, result = verify.verify(boot(**change))
+            self.assertEqual(result, "FAIL", change)
+            self.assertIn("negative interval", "\n".join(lines), change)
+
+    def test_the_bounds_use_this_boots_normal_window(self):
+        # 20 + 10 ms + 2 × 2 µs + 1 µs + 50 µs = 30,055 µs after `began` = 1000.
+        self.assertEqual(self.result(boot(OWNER_STALL={"fell": 31055})), "PASS")
+        self.assertEqual(self.result(boot(OWNER_STALL={"fell": 31056})), "FAIL")
+        # S + M' + W + slack = 5,054 µs after the overwrite at 1500.
+        self.assertEqual(self.result(boot(UNACKED={"fell": 6554})), "PASS")
+        self.assertEqual(self.result(boot(UNACKED={"fell": 6555})), "FAIL")
+        # The fault window's huge delays are reported, not used.
+        self.assertIn("m_us=2 ", verify.verify(boot())[0][0])
+
+    def test_the_normal_window_is_checked(self):
+        for change in ({"monitor_missed": 1}, {"m_max_us": 1001}, {"wr_min": 0}, {"wr_min": 120},
+                       {"w_sram_n": 999}, {"w_isram_min": 0}, {"w_isram_min": 130}, {"releases": 2},
+                       {"m_window": 2}, {"window_id": 2}):
+            self.assertEqual(self.result(boot(changes={("M2", "normal"): change})), "FAIL", change)
+        self.assertEqual(self.result(boot(changes={("M2", "normal"): {"m_early_us": 5}})), "UNDECIDED")
+        self.assertEqual(self.result(boot(changes={("M2", "fault"): {"r_window": 1}})), "FAIL")
 
     def test_release_stop_judges_the_backstop_and_m4_cases(self):
-        good = full_boot()
+        good = boot()
         # EN rose after the stall and fell later than W_r + slack.
-        late_m4 = good.replace(release_stop(2), release_stop(2, en_rose="true", rose=201001, fell=201060))
-        self.assertFalse(verify.verify(late_m4)[1])
-        in_time = good.replace(release_stop(2), release_stop(2, en_rose="true", rose=201001, fell=201050))
-        self.assertTrue(verify.verify(in_time)[1])
+        late_m4 = good.replace(release_stop(2, 0), release_stop(2, 0, en_rose="true", rose=201001, fell=201051))
+        self.assertEqual(self.result(late_m4), "FAIL")
+        in_time = good.replace(release_stop(2, 0), release_stop(2, 0, en_rose="true", rose=201001, fell=201050))
+        self.assertEqual(self.result(in_time), "PASS")
         # EN rose before and the backstop forced it too late; TIMER wraps between.
-        wrap = good.replace(release_stop(5), release_stop(5, began=0xFFFF_FF00, rose=0xFFFF_FE00, fell=30000))
-        self.assertFalse(verify.verify(wrap)[1])
+        wrap = good.replace(release_stop(5, 1), release_stop(5, 1, began=0xFFFF_FF00, ended=0x0003_0D40 - 0x100,
+                                                             rose=0xFFFF_FE00, fell=30000))
+        self.assertEqual(self.result(wrap), "FAIL")
+        # m4: EN fell before the stall ended.
+        early = good.replace(release_stop(2, 0), release_stop(2, 0, en_rose="true", rose=201001, fell=200000))
+        self.assertIn("negative interval", "\n".join(verify.verify(early)[0]))
 
-    def test_counts_missing_m2_and_failure_lines_fail(self):
-        text = full_boot()
-        self.assertFalse(verify.verify(text.replace(render("COLLIDE", GOOD["COLLIDE"]) + "\n", "", 1))[1])
-        self.assertFalse(verify.verify(text.replace("SAFE_M2", "SAFE_X2"))[1])
-        self.assertFalse(verify.verify(text + "panicked at boom\n")[1])
-        self.assertFalse(verify.verify(text.replace("trip_done=true", "trip_done=maybe"))[1])
+    def test_every_row_number_comes_once_and_in_order(self):
+        lines = boot_lines()
+        text = lambda rows: "\n".join(l for _, _, l in rows) + "\n"
+        index = {(k, key): i for i, (k, key, _) in enumerate(lines)}
+        missing = [r for r in lines if (r[0], r[1]) != ("RELEASE_STOP", (7, 2))]
+        twice = lines[: index[("COLLIDE", 4)]] + [lines[index[("COLLIDE", 3)]]] + lines[index[("COLLIDE", 4)] + 1:]
+        a, b = index[("OLD_DUTY", 3)], index[("OLD_DUTY", 4)]
+        swapped = list(lines)
+        swapped[a], swapped[b] = swapped[b], swapped[a]
+        other_access = [(k, key, l.replace("access=3 rep=1", "access=13 rep=1")) for k, key, l in lines]
+        for name, rows in (("missing", missing), ("twice", twice), ("swapped", swapped), ("access", other_access)):
+            out, result = verify.verify(text(rows))
+            self.assertEqual(result, "FAIL", name)
+            self.assertTrue(any(l.startswith("SAFE_VERIFY sequence") for l in out), name)
 
-    def test_a_terminal_image(self):
-        lines = [render(k, GOOD[k]) for k in ("START", "PRE", "ARM", "M2")]
-        lines.append(render("END_BEGIN", {"kind": "owner_panic", "arm": 2}))
-        end = {"kind": "owner_panic", "end_to_en_low_us": 4, "en_high_now": 0, "state": 5}
-        good = "\n".join(lines + [render("END_RESULT", end)])
-        self.assertTrue(verify.verify(good + "\npanicked\n", "owner-panic")[1])
-        late = "\n".join(lines + [render("END_RESULT", {**end, "end_to_en_low_us": 5100})])
-        self.assertFalse(verify.verify(late, "owner-panic")[1])
-        self.assertFalse(verify.verify(good, "full")[1])
+    def test_request_numbers_increase(self):
+        lines = boot_lines()
+        text = "\n".join(l for _, _, l in lines) + "\n"
+        reqs = re.findall(r" req=(\d+)", text)
+        repeated = text.replace(f" req={reqs[5]} ", f" req={reqs[4]} ", 1)
+        out, result = verify.verify(repeated)
+        self.assertEqual(result, "FAIL")
+        self.assertTrue(any("requests not increasing" in l for l in out))
+
+    def test_what_a_row_cannot_show_is_undecided(self):
+        for change in ({("OLD_DUTY", 3): {"gap_us": 90}}, {("OLD_DUTY", 0): {"rose": 0}},
+                       {"COLLIDE": {"forced_m2": 0, "forced_m4": 0}}):
+            lines, result = verify.verify(boot(changes=change))
+            self.assertEqual(result, "UNDECIDED", (change, lines))
+            self.assertTrue(any(l.startswith("SAFE_VERIFY_UNDECIDED") for l in lines))
+        # A failure wins over undecided rows.
+        both = {("OLD_DUTY", 3): {"gap_us": 90}, ("OLD_DUTY", 4): {"out_with_en": 2}}
+        self.assertEqual(self.result(boot(changes=both)), "FAIL")
+
+    def test_missing_m2_failure_lines_and_malformed_rows_fail(self):
+        text = boot()
+        self.assertEqual(self.result(text.replace("SAFE_M2 window=normal", "SAFE_X2 window=normal")), "FAIL")
+        self.assertEqual(self.result(text + "panicked at boom\n"), "FAIL")
+        self.assertEqual(self.result(text.replace("blocked=true", "blocked=maybe", 1)), "FAIL")
+
+    def test_terminal_images(self):
+        for image in verify.TERMINAL:
+            good = boot(image)
+            self.assertEqual(self.result(good + "panicked\n", image), "PASS", image)
+            self.assertEqual(self.result(boot(image, END_RESULT={"fell": 7000}), image), "FAIL", image)
+            name, core, state = verify.TERMINAL[image]
+            self.assertEqual(self.result(boot(image, END_RESULT={"ended_core": 1 - core}), image), "FAIL", image)
+            other = verify.CORE_STATE["Fault" if state == "Panicked" else "Panicked"]
+            self.assertEqual(self.result(boot(image, END_RESULT={"core_state": other}), image), "FAIL", image)
+            self.assertEqual(self.result(good, "full"), "FAIL", image)
 
 
 class BootUart(unittest.TestCase):
@@ -285,7 +390,7 @@ class BootUart(unittest.TestCase):
         self.assertIsNone(verify.boot_uart(boot)[0])
 
     def test_the_runner_waits_for_the_last_line_of_its_image(self):
-        boot = self.capture([(3_000_000_000, full_boot().encode())], 2.0)
+        boot = self.capture([(3_000_000_000, globals()["boot"]().encode())], 2.0)
         for image, done in (("full", 0), ("owner-panic", 1)):
             rc = subprocess.run([sys.executable, str(LAB / "verify.py"), "--boot", str(boot), "--image", image, "--done"]).returncode
             self.assertEqual(rc, done, image)

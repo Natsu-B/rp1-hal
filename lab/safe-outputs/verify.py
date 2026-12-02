@@ -9,9 +9,13 @@ boot's force-boot ended (the rule of the V7 and R2b verifiers: one `esp_command_
 `force-boot` with rc 0, every byte with a receive time). --done exits 0 once the image's last
 line is there (for the runner's wait), without judging.
 
-The bounds are the formulas of docs/safety.md §5 with the M, M' and W this boot measured
-(`SAFE_M2`), plus SLACK_US for the observer's sampling. Rows whose design value is UNKNOWN only
-report. Prints one `SAFE_VERIFY` line per row kind and `result=PASS|FAIL` last; exit 0 on PASS.
+The bounds are the formulas of docs/safety.md §5 with the M, M', W and W_r of this boot's
+normal window (`SAFE_M2 window=normal`: nothing injected), plus SLACK_US for the observer's
+sampling. The fault window is reported, not used. The rows must come complete and in order
+(every repetition, access and collision number, increasing request numbers). A row that
+could not show what it tests (a capture with too long a gap, collisions that never met a
+release window) is UNDECIDED, never PASS. Prints one `SAFE_VERIFY` line per row kind and
+`result=PASS|UNDECIDED|FAIL` last; exit 0 on PASS only.
 """
 import argparse
 import json
@@ -23,21 +27,58 @@ from collections import defaultdict
 CLK_HZ = 200_000_000
 S_US = 5_000
 P_US = 20_000
+STALL_US = 200_000
 # One sample of the observer loop, the TIMER read and the log path (µs). HW-BOUNDS §2.
 SLACK_US = 50
-# A trip, then nothing may raise EN later than this (µs). HW-BOUNDS §3 (collide).
-LATE_US = 1_000
+# rp1-hal's MONITOR_DELAY_BUDGET_US: the preparation time of the declaration assumes M below it.
+MONITOR_DELAY_BUDGET_US = 1_000
+# The old arm's 90 % duty at 100 µs: a high pulse of 90 µs. A capture with a longer gap could
+# miss it.
+OLD_HIGH_US = 90
+W_RUNS = 1_000
+TRIP_CODE = 0x5A
 STATES = {"Off": 0, "Idle": 1, "Preparing": 2, "Armed": 3, "Exhausted": 4, "Blocked": 5}
-REASON_CONDITIONS = 4
-RELEASE_ACCESSES = 10
-COUNTS = {
-    "full": {"START": 1, "PRE": 1, "ARM": 1, "M2": 2, "OLD_DUTY": 20, "OWNER_STALL": 20,
-             "MONITOR_STALL": 20, "RELEASE_STOP": 3 * (RELEASE_ACCESSES + 1), "COLLIDE": 50, "END": 1},
+REASON = {"Latch": 3, "Conditions": 4, "PinAudit": 6}
+CORE_STATE = {"Panicked": 4, "Fault": 5}
+RELEASE_ACCESSES = 11
+REPEATS = 20
+STOP_REPEATS = 3
+COLLISIONS = 50
+WINDOW = {"normal": 1, "fault": 2}
+TERMINAL = {
+    "owner-panic": ("owner_panic", 1, "Panicked"),
+    "owner-fault": ("owner_fault", 1, "Fault"),
+    "monitor-panic": ("monitor_panic", 0, "Panicked"),
+    "monitor-fault": ("monitor_fault", 0, "Fault"),
 }
-for kind in ("owner-panic", "owner-fault", "monitor-panic", "monitor-fault"):
-    COUNTS[kind] = {"START": 1, "PRE": 1, "ARM": 1, "M2": 1, "END_BEGIN": 1, "END_RESULT": 1}
 FAILURE = re.compile(r"panicked|PANIC|HardFault|SAFE_[A-Z_]*FAIL")
-LINE = re.compile(r"SAFE_([A-Z0-9_]+)((?: [a-z_]+=\S+)*)\s*$")
+LINE = re.compile(r"SAFE_([A-Z0-9_]+)((?: [a-z_0-9]+=\S+)*)\s*$")
+
+
+def expected_rows(image):
+    """[(kind, key)] in the order the image logs them; key is the row's repetition number."""
+    rows = [("START", None), ("PRE", None), ("ARM", None), ("M2", "normal")]
+    if image != "full":
+        return rows + [("END_BEGIN", None), ("END_RESULT", None)]
+    rows += [("OLD_DUTY", r) for r in range(REPEATS)]
+    rows += [("OWNER_STALL", r) for r in range(REPEATS)]
+    rows += [("MONITOR_STALL", r) for r in range(REPEATS)]
+    rows += [("RELEASE_STOP", (a, r)) for a in range(1, RELEASE_ACCESSES + 2) for r in range(STOP_REPEATS)]
+    rows += [("COLLIDE", n) for n in range(COLLISIONS)]
+    rows += [("UNACKED", r) for r in range(REPEATS)]
+    return rows + [("M2", "fault"), ("END", None)]
+
+
+def key_of(kind, f):
+    if kind == "M2":
+        return f.get("window")
+    if kind == "RELEASE_STOP":
+        return (int(f["access"]), int(f["rep"]))
+    if kind == "COLLIDE":
+        return int(f["n"])
+    if "rep" in f:
+        return int(f["rep"])
+    return None
 
 
 def parse(text):
@@ -70,11 +111,11 @@ def since(later, earlier):
 
 
 class Bounds:
-    """The time bounds of this boot, from its last SAFE_M2 line."""
+    """The time bounds of this boot, from its normal window."""
 
     def __init__(self, m2):
-        self.m = us(num(m2, "m_max"))
-        self.m_prime = us(num(m2, "m_prime_max"))
+        self.m = num(m2, "m_max_us")
+        self.m_prime = num(m2, "m_prime_max_us")
         self.w = us(max(num(m2, "w_sram_max"), num(m2, "w_isram_max")))
         self.wr = us(num(m2, "wr_max"))
 
@@ -84,14 +125,55 @@ class Bounds:
     def monitor_stall(self):
         return 4 * S_US + 2 * S_US + 2 * self.m_prime + self.w + SLACK_US
 
+    def unacked(self):
+        return S_US + self.m_prime + self.w + SLACK_US
+
     def end(self):
         return S_US + self.m + self.w + SLACK_US
 
 
-def judge_row(kind, f, b):
-    """A list of why the row fails (empty: it passes)."""
-    why = []
-    need = lambda ok, text: ok or why.append(text)
+class Judge:
+    """Collects why a row fails, or why it cannot be decided."""
+
+    def __init__(self):
+        self.why, self.undecided = [], []
+
+    def need(self, ok, text):
+        if not ok:
+            self.why.append(text)
+
+    def decide(self, ok, text):
+        if not ok:
+            self.undecided.append(text)
+
+    def interval(self, later, earlier, limit, text):
+        """`later - earlier` within 0..=limit (µs); a negative interval fails."""
+        d = since(later, earlier)
+        self.need(d >= 0, f"{text}: negative interval {d}")
+        self.need(d <= limit, f"{text}: {d} us > {limit:.0f} us")
+
+
+def judge_m2(f, window, j):
+    want = WINDOW[window]
+    for key in ("window_id", "m_window", "b_window", "r_window"):
+        j.need(num(f, key) == want, f"{key} is not the {window} window")
+    j.need(num(f, "monitor_ticks") > 0 and num(f, "backstop_ticks") > 0, "ticks")
+    if window != "normal":
+        return
+    j.need(num(f, "monitor_missed") == 0 and num(f, "backstop_missed") == 0, "missed ticks under normal load")
+    j.decide(num(f, "m_early_us") <= 1 and num(f, "m_prime_early_us") <= 1, "schedule anchor off by more than 1 us")
+    j.need(num(f, "m_max_us") <= MONITOR_DELAY_BUDGET_US, "M exceeds MONITOR_DELAY_BUDGET_US, which the preparation time assumes")
+    j.need(num(f, "releases") >= 3, "fewer than 3 releases")
+    j.need(0 < num(f, "wr_min") <= num(f, "wr_max"), "W_r not 0 < min <= max")
+    for place in ("sram", "isram"):
+        j.need(num(f, f"w_{place}_n") == W_RUNS, f"W {place}: not {W_RUNS} runs")
+        j.need(0 < num(f, f"w_{place}_min") <= num(f, f"w_{place}_max"), f"W {place}: not 0 < min <= max")
+
+
+def judge_row(kind, f, b, image):
+    """A Judge with the reasons the row fails or cannot be decided."""
+    j = Judge()
+    need, decide = j.need, j.decide
     if kind == "START":
         need(num(f, "clk_hz") == CLK_HZ and num(f, "s_us") == S_US and num(f, "p_us") == P_US, "declaration")
     elif kind == "PRE":
@@ -104,96 +186,165 @@ def judge_row(kind, f, b):
         need(num(f, "en_low") == 0, "EN low while Armed")
         samples = num(f, "samples")
         need(samples >= 1000 and 0.1 * samples <= num(f, "out_with_en") <= 0.9 * samples, "PWM not driven")
-        need(num(f, "trip_done") == 1 and num(f, "blocked") == 1, "trip did not block")
-        need(num(f, "trip_to_en_low_us") <= b.w + SLACK_US, "EN late after the trip")
+        need(num(f, "blocked") == 1, "trip did not block")
+        j.interval(num(f, "fell"), num(f, "trip_at"), b.w + SLACK_US, "trip to EN low")
+        need(num(f, "reason") == REASON["Latch"] and num(f, "code") == TRIP_CODE, "trip record")
+    elif kind == "M2":
+        judge_m2(f, f["window"], j)
     elif kind == "OLD_DUTY":
         need(num(f, "first") != 0 and num(f, "second") > num(f, "first"), "arms")
+        en_high = num(f, "present_en_high")
+        need(num(f, "present_samples") >= 100 and en_high >= 0.9 * num(f, "present_samples"), "old arm not released")
+        need(0.8 * en_high <= num(f, "present_out") <= 0.95 * en_high, "the old arm's 90 % duty was not at the pad")
         need(num(f, "blocked") == 1, "not blocked between the arms")
-        need(num(f, "en_high") >= 0.9 * num(f, "samples"), "EN not released")
+        decide(num(f, "rose") == 1, "the capture saw no release")
+        decide(num(f, "gap_us") < OLD_HIGH_US, f"capture gap {f['gap_us']} us could miss a {OLD_HIGH_US} us pulse")
+        decide(num(f, "samples") >= 100, "too few samples after the release")
         need(num(f, "out_with_en") == 0, "old duty at the release")
     elif kind == "OWNER_STALL":
         need(num(f, "arm") != 0 and num(f, "done") == 1, "stimulus")
-        need(num(f, "stall_to_en_low_us") <= b.owner_stall(), "EN late")
+        began, ended, fell = num(f, "began"), num(f, "ended"), num(f, "fell")
+        j.interval(ended, began, 2 * STALL_US, "stall")
+        need(since(ended, began) >= STALL_US, "stall shorter than asked")
+        j.interval(fell, began, b.owner_stall(), "stall to EN low")
+        need(since(ended, fell) >= 0, "EN fell after the stall ended")
         need(num(f, "en_high_now") == 0, "EN high after")
         need(num(f, "state") == STATES["Blocked"] and num(f, "state_arm") == num(f, "arm"), "not Blocked")
-        need(num(f, "reason") == REASON_CONDITIONS, "reason")
+        need(num(f, "reason") == REASON["Conditions"], "reason")
     elif kind == "MONITOR_STALL":
         need(num(f, "arm") != 0, "stimulus")
-        need(num(f, "stall_to_en_low_us") <= b.monitor_stall(), "EN late")
+        began, ended, fell = num(f, "began"), num(f, "ended"), num(f, "fell")
+        need(since(ended, began) >= STALL_US, "stall shorter than asked")
+        j.interval(fell, began, b.monitor_stall(), "stall to EN low")
+        need(since(ended, fell) >= 0, "EN fell after the stall ended")
         need(num(f, "next_state") == STATES["Blocked"] and num(f, "next_arm") == num(f, "arm"), "B6: not Blocked")
     elif kind == "RELEASE_STOP":
         access = num(f, "access")
         need(num(f, "settled") == 1, "no release")
-        need(num(f, "en_high_now") == 0 or access > RELEASE_ACCESSES, "EN high after")
         if access > RELEASE_ACCESSES:
             need(num(f, "stopped_at") == 0 and num(f, "state") == STATES["Armed"], "control did not release")
         else:
+            need(num(f, "en_high_now") == 0, "EN high after")
             need(num(f, "stopped_at") == access, "stall at another access")
             need(num(f, "state") == STATES["Blocked"], "released after the stall")
             began, ended = num(f, "began"), num(f, "ended")
             fell, rose = num(f, "fell"), num(f, "rose")
+            need(since(ended, began) >= STALL_US, "stall shorter than asked")
             if num(f, "en_rose"):
                 if since(rose, began) < 0:
                     # EN rose before the stall: the backstop ends it.
-                    need(since(fell, began) <= b.monitor_stall(), "EN late (backstop)")
+                    j.interval(fell, began, b.monitor_stall(), "EN low (backstop)")
                 else:
                     # EN rose after the stall: m4 ends it within the release window.
-                    need(since(fell, ended) <= b.wr + SLACK_US, "EN late (m4)")
+                    j.interval(fell, ended, b.wr + SLACK_US, "EN low (m4)")
     elif kind == "COLLIDE":
-        need(num(f, "tripped") == 1, "no trip")
+        need(num(f, "arm") != 0, "no arm asked for")
+        j.interval(num(f, "trip_at"), num(f, "asked_at"), num(f, "delay_us") + 3 * S_US, "ask to trip")
+        need(since(num(f, "trip_at"), num(f, "asked_at")) >= num(f, "delay_us"), "trip before its delay")
         need(num(f, "late_en_high") == 0, "EN high after the trip")
         need(num(f, "state") == STATES["Blocked"], "not Blocked")
-    elif kind == "M2":
-        need(num(f, "done") == 1, "no measurement")
-        need(num(f, "monitor_ticks") > 0 and num(f, "backstop_ticks") > 0, "ticks")
-    elif kind == "END_RESULT":
-        need(num(f, "end_to_en_low_us") <= b.end(), "EN late")
+    elif kind == "UNACKED":
+        need(num(f, "arm") != 0, "stimulus")
+        began, ended, over, fell = num(f, "began"), num(f, "ended"), num(f, "over_at"), num(f, "fell")
+        need(since(ended, began) >= STALL_US, "stall shorter than asked")
+        need(since(over, began) >= 0 and since(ended, over) >= 0, "the overwrite was not inside the stall")
+        j.interval(fell, over, b.unacked(), "overwrite to EN low")
+        need(since(ended, fell) >= 0, "EN fell after the monitor came back")
         need(num(f, "en_high_now") == 0, "EN high after")
-    return why
+        need(num(f, "state") == STATES["Blocked"] and num(f, "state_arm") == num(f, "arm"), "not Blocked")
+        need(num(f, "reason") == REASON["Latch"], "reason")
+    elif kind == "END_BEGIN":
+        need(f["kind"] == TERMINAL[image][0] and num(f, "arm") != 0, "terminal stimulus")
+    elif kind == "END_RESULT":
+        name, core, state = TERMINAL[image]
+        need(f["kind"] == name, "terminal kind")
+        need(num(f, "ended_core") == core, "the core that ended")
+        need(num(f, "core_state") == CORE_STATE[state], f"the ended core is not {state}")
+        j.interval(num(f, "fell"), num(f, "began"), b.end(), "end to EN low")
+        need(num(f, "en_high_now") == 0, "EN high after")
+    return j
+
+
+def requests(rows):
+    """Request numbers in log order (every `req` field but the fault window's 0)."""
+    out = []
+    for kind, f in rows:
+        for key in ("req", "present_req", "capture_req"):
+            if key in f and not (kind == "M2" and f.get("window") == "fault"):
+                out.append(int(f[key]))
+    return out
 
 
 def verify(text, image="full"):
-    """(report lines, passed)."""
+    """(report lines, result) with result PASS, UNDECIDED or FAIL."""
     rows = parse(text)
-    out = []
-    ok = True
+    out, failed_any, undecided_any = [], False, False
     failures = [line for line in text.splitlines() if FAILURE.search(line)]
     if failures and image == "full":
         out.append(f"SAFE_VERIFY failure_lines={len(failures)} first={failures[0]!r}")
-        ok = False
-    m2 = [f for k, f in rows if k == "M2" and f.get("done") == "true"]
-    if not m2:
-        out.append("SAFE_VERIFY row=M2 missing: no bounds")
-        return out + ["result=FAIL"], False
-    bounds = Bounds(m2[-1])
+        failed_any = True
+    normal = [f for k, f in rows if k == "M2" and f.get("window") == "normal"]
+    if len(normal) != 1:
+        out.append(f"SAFE_VERIFY row=M2 normal windows={len(normal)}: no bounds")
+        return out + ["result=FAIL"], "FAIL"
+    try:
+        bounds = Bounds(normal[0])
+    except (KeyError, ValueError) as e:
+        return out + [f"SAFE_VERIFY row=M2 malformed ({e})", "result=FAIL"], "FAIL"
     out.append(
-        f"SAFE_VERIFY bounds m_us={bounds.m:.2f} m_prime_us={bounds.m_prime:.2f} w_us={bounds.w:.2f} "
-        f"wr_us={bounds.wr:.2f} owner_stall_us={bounds.owner_stall():.0f} monitor_stall_us={bounds.monitor_stall():.0f} end_us={bounds.end():.0f}"
+        f"SAFE_VERIFY bounds m_us={bounds.m} m_prime_us={bounds.m_prime} w_us={bounds.w:.2f} wr_us={bounds.wr:.2f} "
+        f"owner_stall_us={bounds.owner_stall():.0f} monitor_stall_us={bounds.monitor_stall():.0f} "
+        f"unacked_us={bounds.unacked():.0f} end_us={bounds.end():.0f}"
     )
-    seen = defaultdict(int)
-    failed = defaultdict(list)
+    try:
+        got = [(k, key_of(k, f)) for k, f in rows]
+    except (KeyError, ValueError) as e:
+        got = [("malformed", str(e))]
+    want = expected_rows(image)
+    if got != want:
+        first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+        out.append(f"SAFE_VERIFY sequence n={len(got)} expected={len(want)} first_difference={first} "
+                   f"got={got[first] if first < len(got) else None} want={want[first] if first < len(want) else None}")
+        failed_any = True
+    reqs = requests(rows)
+    if any(r <= 0 for r in reqs) or any(b <= a for a, b in zip(reqs, reqs[1:])):
+        out.append(f"SAFE_VERIFY requests not increasing: {reqs[:12]}")
+        failed_any = True
+    seen, failed, undecided = defaultdict(int), defaultdict(list), defaultdict(list)
     for kind, fields in rows:
         seen[kind] += 1
         try:
-            why = judge_row(kind, fields, bounds)
+            j = judge_row(kind, fields, bounds, image)
+            why, unsure = j.why, j.undecided
         except (KeyError, ValueError) as e:
-            why = [f"malformed ({e})"]
+            why, unsure = [f"malformed ({e})"], []
+        line = " ".join(f"{k}={v}" for k, v in fields.items())
         if why:
-            failed[kind].append(f"{'/'.join(why)} [{' '.join(f'{k}={v}' for k, v in fields.items())}]")
-    expected = COUNTS[image]
-    for kind in sorted(set(expected) | set(seen)):
-        n, want = seen[kind], expected.get(kind, 0)
-        row_ok = n == want and not failed[kind]
-        ok &= row_ok
-        out.append(f"SAFE_VERIFY row={kind} n={n} expected={want} failed={len(failed[kind])} pass={int(row_ok)}")
+            failed[kind].append(f"{'/'.join(why)} [{line}]")
+        elif unsure:
+            undecided[kind].append(f"{'/'.join(unsure)} [{line}]")
+    hits = sum(num(f, "forced_m2") + num(f, "forced_m4") for k, f in rows if k == "COLLIDE" and "forced_m2" in f)
+    if image == "full" and seen["COLLIDE"] and hits == 0:
+        undecided["COLLIDE"].append("no trip landed inside a release window (forced_m2 + forced_m4 = 0)")
+    for kind in sorted({k for k, _ in want} | set(seen)):
+        n, expected = seen[kind], sum(1 for k, _ in want if k == kind)
+        row_ok = n == expected and not failed[kind]
+        failed_any |= not row_ok
+        undecided_any |= bool(undecided[kind])
+        state = 0 if not row_ok else (2 if undecided[kind] else 1)
+        extra = f" window_hits={hits}" if kind == "COLLIDE" else ""
+        out.append(f"SAFE_VERIFY row={kind} n={n} expected={expected} failed={len(failed[kind])} "
+                   f"undecided={len(undecided[kind])}{extra} pass={int(state == 1)}")
         out.extend(f"SAFE_VERIFY_FAIL row={kind} {reason}" for reason in failed[kind][:5])
-    out.append(f"result={'PASS' if ok else 'FAIL'}")
-    return out, ok
+        out.extend(f"SAFE_VERIFY_UNDECIDED row={kind} {reason}" for reason in undecided[kind][:5])
+    result = "FAIL" if failed_any else ("UNDECIDED" if undecided_any else "PASS")
+    out.append(f"result={result}")
+    return out, result
 
 
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 LAST = {"full": re.compile(r"^SAFE_END\s*$", re.M)}
-for kind in ("owner-panic", "owner-fault", "monitor-panic", "monitor-fault"):
+for kind in TERMINAL:
     LAST[kind] = re.compile(r"^SAFE_END_RESULT ", re.M)
 
 
@@ -234,7 +385,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("log", nargs="?")
     ap.add_argument("--boot")
-    ap.add_argument("--image", default="full", choices=sorted(COUNTS))
+    ap.add_argument("--image", default="full", choices=["full", *sorted(TERMINAL)])
     ap.add_argument("--done", action="store_true")
     a = ap.parse_args()
     if a.boot:
@@ -248,9 +399,9 @@ def main():
     else:
         with open(a.log, errors="replace") as f:
             text = f.read()
-    lines, ok = verify(text, a.image)
+    lines, result = verify(text, a.image)
     print("\n".join(lines))
-    sys.exit(0 if ok else 1)
+    sys.exit(0 if result == "PASS" else 1)
 
 
 if __name__ == "__main__":

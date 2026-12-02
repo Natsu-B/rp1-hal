@@ -5,17 +5,19 @@
 //! samples those pads. proc0 runs the rows by itself after boot and logs one `SAFE_*` line per
 //! result on UART0; `verify.py` judges the lines.
 //!
-//! Rows: `pre` (before the first arm), `arm` (release, drive, trip), `old_duty` (no old duty at a
-//! release), `owner_stall` / `monitor_stall` (PRIMASK), `release_stop` (the monitor stopped after
-//! each access of the release window), `collide` (a trip racing the release), `m2` (W, W_r, M,
-//! M'). With an `end-*` feature the image ends with one terminal stimulus instead.
+//! Windows: `normal` (arms, drives and trips only) gives M, M', W_r and W; `fault` holds every
+//! stimulus row and is reported, not used for bounds. Rows: `pre`, `arm`, `old_duty`,
+//! `owner_stall` / `monitor_stall` (PRIMASK), `release_stop` (the monitor stopped after each
+//! access of the release window), `collide` (a trip racing the release), `unacked` (the monitor
+//! stopped with an unacknowledged trip). With an `end-*` feature the image ends with one
+//! terminal stimulus after the normal window instead.
 #![no_std]
 #![no_main]
 
 mod owner;
 mod shared;
 
-use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::Ordering::{Relaxed, Release};
 use rp1_hal::{
     clocks::Clocks,
     fugit::MicrosDurationU32,
@@ -33,10 +35,14 @@ const P: u32 = 20_000;
 /// A stall far longer than every bound it is checked against.
 const STALL_US: u32 = 200_000;
 /// Accesses in the release window with one output (`gate::release`, m2..m4).
-const RELEASE_ACCESSES: u32 = 10;
+const RELEASE_ACCESSES: u32 = 11;
 const REPEATS: u32 = 20;
 const STOP_REPEATS: u32 = 3;
 const COLLISIONS: u32 = 50;
+const NORMAL_ARMS: u32 = 4;
+/// `Stats::window` values.
+const NORMAL: u32 = 1;
+const FAULT: u32 = 2;
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
@@ -51,15 +57,16 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     )
     .ok();
     p.proc1.launch(&mut core).unwrap();
-    let reporter = p.safety;
     let mut rows = Rows {
         observer: shared::Edges::new(),
-        reporter,
+        reporter: p.safety,
         seq: 0,
     };
     rows.pre();
+    STATS.window.store(NORMAL, Relaxed);
     rows.arm();
-    rows.m2();
+    rows.normal_load();
+    rows.m2("normal", true);
     if cfg!(any(
         feature = "end-owner-panic",
         feature = "end-owner-fault",
@@ -68,24 +75,28 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     )) {
         rows.end();
     }
-    for _ in 0..REPEATS {
-        rows.old_duty();
+    STATS.window.store(FAULT, Relaxed);
+    for rep in 0..REPEATS {
+        rows.old_duty(rep);
     }
-    for _ in 0..REPEATS {
-        rows.owner_stall();
+    for rep in 0..REPEATS {
+        rows.owner_stall(rep);
     }
-    for _ in 0..REPEATS {
-        rows.monitor_stall();
+    for rep in 0..REPEATS {
+        rows.monitor_stall(rep);
     }
     for access in 1..=RELEASE_ACCESSES + 1 {
-        for _ in 0..STOP_REPEATS {
-            rows.release_stop(access);
+        for rep in 0..STOP_REPEATS {
+            rows.release_stop(access, rep);
         }
     }
     for n in 0..COLLISIONS {
         rows.collide(n);
     }
-    rows.m2();
+    for rep in 0..REPEATS {
+        rows.unacked(rep);
+    }
+    rows.m2("fault", false);
     log!("SAFE_END\n").ok();
     loop {
         rows.observer.sample();
@@ -125,12 +136,21 @@ impl Rows {
     fn wait_state(&self, state: State, limit_us: u32) -> bool {
         self.watch(limit_us, |r| r.state().state == state)
     }
-    fn request(&mut self, op: u32) {
+    /// Request `op` with `arg`; its number.
+    fn request(&mut self, op: u32, arg: u32) -> u32 {
         self.seq += 1;
-        MAILBOX.request.store(self.seq << 8 | op, Relaxed);
+        MAILBOX.arg.store(arg, Relaxed);
+        MAILBOX.request.store(self.seq << 8 | op, Release);
+        self.seq
     }
-    fn wait_done(&self, limit_us: u32) -> bool {
-        self.watch(limit_us, |r| MAILBOX.done.load(Relaxed) == r.seq)
+    /// The result of request `seq`, published after the owner ran it to the end.
+    fn result(&self, seq: u32, limit_us: u32) -> Option<[u32; 8]> {
+        let mut result = None;
+        self.watch(limit_us, |_| {
+            result = result_of(seq);
+            result.is_some()
+        });
+        result
     }
     fn mode(&self, mode: u32, duty: u32) {
         MAILBOX.duty.store(duty, Relaxed);
@@ -139,13 +159,12 @@ impl Rows {
     /// The owner stops asking and trips; the monitor blocks. The next offer comes ≥ 1 s later.
     fn settle_blocked(&mut self) -> bool {
         self.mode(QUIET, 0);
-        MAILBOX.trip_after_us.store(0, Relaxed);
         if matches!(
             self.state().state,
             State::Idle | State::Preparing | State::Armed
         ) {
-            self.request(OP_TRIP);
-            self.wait_done(100_000);
+            let seq = self.request(OP_TRIP, 0);
+            self.result(seq, 100_000);
         }
         self.wait_state(State::Blocked, 100_000)
     }
@@ -154,6 +173,12 @@ impl Rows {
         self.mode(mode, duty);
         self.wait_state(State::Armed, 3_000_000)
             .then(|| self.state().arm)
+    }
+    fn reason(&self) -> u32 {
+        self.reporter
+            .last_trip()
+            .and_then(|t| t.reason)
+            .map_or(0, |r| r as u32)
     }
 
     /// Before the first offer is asked for: EN and the PWM pad stay low.
@@ -184,76 +209,129 @@ impl Rows {
         let arm = self.armed(ARM_DRIVE, owner::PERIOD_TICKS / 2);
         let to_armed = since(began);
         self.observer.clear_counts();
-        let en_low_while_armed = {
-            let mut low = 0u32;
-            let start = now_us();
-            while since(start) < 200_000 {
-                self.observer.sample();
-                low += u32::from(self.observer.en_high.load(Relaxed) == 0);
-            }
-            low
-        };
+        let mut low = 0u32;
+        let start = now_us();
+        while since(start) < 200_000 {
+            self.observer.sample();
+            low += u32::from(self.observer.en_high.load(Relaxed) == 0);
+        }
         let samples = self.observer.samples.load(Relaxed);
         let out_with_en = self.observer.out_with_en.load(Relaxed);
-        self.request(OP_TRIP);
-        let done = self.wait_done(100_000);
+        let seq = self.request(OP_TRIP, 0);
+        let trip_at = self.result(seq, 100_000).map_or(0, |r| r[0]);
         let blocked = self.wait_state(State::Blocked, 100_000);
-        let fell = self
-            .observer
-            .fell
-            .load(Relaxed)
-            .wrapping_sub(MAILBOX.trip_at.load(Relaxed));
+        let code = self
+            .reporter
+            .last_trip()
+            .and_then(|t| t.code)
+            .map_or(0, |c| c.code);
         log!(
-            "SAFE_ARM armed={} arm={} to_armed_us={to_armed} samples={samples} en_low={en_low_while_armed} out_with_en={out_with_en} trip_done={done} blocked={blocked} trip_to_en_low_us={fell}\n",
+            "SAFE_ARM req={seq} armed={} arm={} to_armed_us={to_armed} samples={samples} en_low={low} out_with_en={out_with_en} trip_at={trip_at} blocked={blocked} fell={} reason={} code={code}\n",
             arm.is_some(),
-            arm.unwrap_or(0)
+            arm.unwrap_or(0),
+            self.observer.fell.load(Relaxed),
+            self.reason()
         )
         .ok();
         self.mode(QUIET, 0);
     }
 
-    /// After an arm that drove 90 %, the next release shows no duty before the owner drives.
-    fn old_duty(&mut self) {
-        let first = self.armed(ARM_DRIVE, owner::PERIOD_TICKS * 9 / 10);
-        self.watch(50_000, |_| false);
-        let blocked = self.settle_blocked();
-        let second = self.armed(ARM, 0);
-        self.observer.clear_counts();
-        let mut en_high = 0u32;
-        let start = now_us();
-        while since(start) < 50_000 {
-            self.observer.sample();
-            en_high += self.observer.en_high.load(Relaxed);
+    /// The normal window: arms that drive and end in the owner's trip, nothing injected.
+    fn normal_load(&mut self) {
+        for _ in 0..NORMAL_ARMS {
+            self.armed(ARM_DRIVE, owner::PERIOD_TICKS / 2);
+            self.watch(300_000, |_| false);
+            self.settle_blocked();
         }
+    }
+
+    /// Measurement 2 of a window: the ticks against their schedule (M, M', missed ticks),
+    /// the releases (W_r), and in the normal window W.
+    fn m2(&mut self, window: &str, with_w: bool) {
+        let (seq, w) = if with_w {
+            let seq = self.request(OP_FORCE_CYCLES, 0);
+            (seq, self.result(seq, 1_000_000).unwrap_or([0; 8]))
+        } else {
+            (0, [0; 8])
+        };
+        let [m, b] = &STATS.ticks;
+        let r = &STATS.releases;
         log!(
-            "SAFE_OLD_DUTY first={} blocked={blocked} second={} samples={} en_high={en_high} out_with_en={}\n",
+            "SAFE_M2 window={window} req={seq} window_id={} m_window={} monitor_ticks={} monitor_missed={} m_max_us={} m_early_us={} b_window={} backstop_ticks={} backstop_missed={} m_prime_max_us={} m_prime_early_us={} r_window={} releases={} wr_min={} wr_max={} forced_m2={} forced_m4={} w_sram_n={} w_sram_min={} w_sram_max={} w_isram_n={} w_isram_min={} w_isram_max={}\n",
+            STATS.window.load(Relaxed),
+            m.window.load(Relaxed),
+            m.ticks.load(Relaxed),
+            m.missed.load(Relaxed),
+            m.delay_max_us.load(Relaxed),
+            m.early_max_us.load(Relaxed),
+            b.window.load(Relaxed),
+            b.ticks.load(Relaxed),
+            b.missed.load(Relaxed),
+            b.delay_max_us.load(Relaxed),
+            b.early_max_us.load(Relaxed),
+            r.window.load(Relaxed),
+            r.count.load(Relaxed),
+            r.min_cycles.load(Relaxed),
+            r.max_cycles.load(Relaxed),
+            r.forced_m2.load(Relaxed),
+            r.forced_m4.load(Relaxed),
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            w[4],
+            w[5]
+        )
+        .ok();
+    }
+
+    /// The old arm drove 90 % and that waveform was at the pads (proc1 saw it); the next
+    /// release, captured by proc1 from before it asks for the arm, shows no PWM while EN is
+    /// high.
+    fn old_duty(&mut self, rep: u32) {
+        let first = self.armed(ARM_DRIVE, owner::PERIOD_TICKS * 9 / 10);
+        let present_req = self.request(OP_PRESENT, 0);
+        let present = self.result(present_req, 200_000).unwrap_or([0; 8]);
+        let blocked = self.settle_blocked();
+        let capture_req = self.request(OP_CAPTURE_NEXT, 0);
+        let capture = self.result(capture_req, 4_000_000).unwrap_or([0; 8]);
+        log!(
+            "SAFE_OLD_DUTY rep={rep} first={} present_req={present_req} present_samples={} present_en_high={} present_out={} present_gap_us={} blocked={blocked} capture_req={capture_req} second={} rose={} samples={} out_with_en={} gap_us={} rise_at={}\n",
             first.unwrap_or(0),
-            second.unwrap_or(0),
-            self.observer.samples.load(Relaxed),
-            self.observer.out_with_en.load(Relaxed)
+            present[0],
+            present[1],
+            present[2],
+            present[3],
+            capture[0],
+            capture[1],
+            capture[2],
+            capture[3],
+            capture[4],
+            capture[5]
         )
         .ok();
         self.settle_blocked();
     }
 
     /// The owner core stops (PRIMASK) while Armed and driving: EN falls on progress.
-    fn owner_stall(&mut self) {
+    fn owner_stall(&mut self, rep: u32) {
         let arm = self.armed(ARM_DRIVE, owner::PERIOD_TICKS / 2);
         self.watch(20_000, |_| false);
-        MAILBOX.duty.store(STALL_US, Relaxed);
         MAILBOX.mode.store(QUIET, Relaxed);
-        self.request(OP_STALL);
-        let done = self.wait_done(STALL_US + 100_000);
-        let began = MAILBOX.stall_began.load(Relaxed);
-        let fell = self.observer.fell.load(Relaxed).wrapping_sub(began);
+        let seq = self.request(OP_STALL, STALL_US);
+        let r = self.result(seq, STALL_US + 100_000).unwrap_or([0; 8]);
         let s = self.state();
         log!(
-            "SAFE_OWNER_STALL arm={} done={done} stall_to_en_low_us={fell} en_high_now={} state={} state_arm={} reason={}\n",
+            "SAFE_OWNER_STALL rep={rep} arm={} req={seq} done={} began={} ended={} fell={} en_high_now={} state={} state_arm={} reason={}\n",
             arm.unwrap_or(0),
+            u32::from(r[1] != 0),
+            r[0],
+            r[1],
+            self.observer.fell.load(Relaxed),
             self.observer.en_high.load(Relaxed),
             s.state as u32,
             s.arm,
-            rp1_hal::safety::lab::trip_reason()
+            self.reason()
         )
         .ok();
         self.settle_blocked();
@@ -261,21 +339,20 @@ impl Rows {
 
     /// The monitor core stops (PRIMASK) while Armed: the backstop on proc1 reports the stall and
     /// forces; the first tick after it blocks.
-    fn monitor_stall(&mut self) {
+    fn monitor_stall(&mut self, rep: u32) {
         let arm = self.armed(ARM_DRIVE, owner::PERIOD_TICKS / 2);
         self.watch(20_000, |_| false);
-        let began = now_us();
-        stall(STALL_US);
+        let (began, ended) = stall(STALL_US);
         let after = self.state();
-        let ticks = STATS.ticks[0].load(Relaxed);
+        let ticks = STATS.ticks[0].ticks.load(Relaxed);
         self.watch(2 * S, |r| {
-            STATS.ticks[0].load(Relaxed).wrapping_sub(ticks) >= 2 && r.state().arm != 0
+            STATS.ticks[0].ticks.load(Relaxed).wrapping_sub(ticks) >= 2 && r.state().arm != 0
         });
         let next = self.state();
-        let fell = MAILBOX.observer.fell.load(Relaxed).wrapping_sub(began);
         log!(
-            "SAFE_MONITOR_STALL arm={} stall_to_en_low_us={fell} state_at_resume={} next_state={} next_arm={}\n",
+            "SAFE_MONITOR_STALL rep={rep} arm={} began={began} ended={ended} fell={} state_at_resume={} next_state={} next_arm={}\n",
             arm.unwrap_or(0),
+            MAILBOX.observer.fell.load(Relaxed),
             after.state as u32,
             next.state as u32,
             next.arm
@@ -286,7 +363,7 @@ impl Rows {
 
     /// The monitor core stops for STALL_US right after access `access` of the release window
     /// (beyond the window: a control that must release).
-    fn release_stop(&mut self, access: u32) {
+    fn release_stop(&mut self, access: u32, rep: u32) {
         STATS.stall_us.store(STALL_US, Relaxed);
         STATS.stopped_at.store(0, Relaxed);
         STATS.stop_after.store(access, Relaxed);
@@ -299,15 +376,15 @@ impl Rows {
         });
         self.mode(QUIET, 0);
         STATS.stop_after.store(0, Relaxed);
-        let ticks = STATS.ticks[0].load(Relaxed);
+        let ticks = STATS.ticks[0].ticks.load(Relaxed);
         self.watch(3 * S, |_| {
-            STATS.ticks[0].load(Relaxed).wrapping_sub(ticks) >= 2
+            STATS.ticks[0].ticks.load(Relaxed).wrapping_sub(ticks) >= 2
         });
         let s = self.state();
         // Raw TIMER words (µs, low 32 bits): the verifier places EN's last rise and fall
         // against the stall.
         log!(
-            "SAFE_RELEASE_STOP access={access} settled={settled} stopped_at={} began={} ended={} en_rose={} rose={} fell={} en_high_now={} state={} arm={}\n",
+            "SAFE_RELEASE_STOP access={access} rep={rep} settled={settled} stopped_at={} began={} ended={} en_rose={} rose={} fell={} en_high_now={} state={} arm={}\n",
             STATS.stopped_at.load(Relaxed),
             STATS.stall_began.load(Relaxed),
             STATS.stall_ended.load(Relaxed),
@@ -322,17 +399,16 @@ impl Rows {
         self.settle_blocked();
     }
 
-    /// The owner trips 0..3S after asking for an offer, racing the preparation and release.
+    /// The owner asks for the next offer and trips 0..3S later, racing the preparation and the
+    /// release; the monitor counts the releases whose PRIMASK window forced (m2, m4).
     fn collide(&mut self, n: u32) {
         let delay = 1 + (n * 7_919) % (3 * S);
-        MAILBOX.trip_after_us.store(delay, Relaxed);
-        let trips = MAILBOX.trip_at.load(Relaxed);
-        self.mode(ARM_DRIVE, owner::PERIOD_TICKS / 2);
-        let tripped = self.watch(3_000_000, |_| MAILBOX.trip_at.load(Relaxed) != trips);
-        self.mode(QUIET, 0);
-        MAILBOX.trip_after_us.store(0, Relaxed);
+        let r = &STATS.releases;
+        let (m2, m4) = (r.forced_m2.load(Relaxed), r.forced_m4.load(Relaxed));
+        let seq = self.request(OP_ARM_TRIP, delay);
+        let result = self.result(seq, 4_000_000).unwrap_or([0; 8]);
+        let trip_at = result[2];
         // After the trip: EN must not be high later than the release window allows.
-        let trip_at = MAILBOX.trip_at.load(Relaxed);
         let mut late_high = 0u32;
         let start = now_us();
         while since(start) < 6 * S {
@@ -343,7 +419,11 @@ impl Rows {
         }
         let s = self.state();
         log!(
-            "SAFE_COLLIDE n={n} delay_us={delay} tripped={tripped} late_en_high={late_high} state={} arm={}\n",
+            "SAFE_COLLIDE n={n} req={seq} delay_us={delay} arm={} asked_at={} trip_at={trip_at} late_en_high={late_high} forced_m2={} forced_m4={} state={} arm_after={}\n",
+            result[0],
+            result[1],
+            r.forced_m2.load(Relaxed).wrapping_sub(m2),
+            r.forced_m4.load(Relaxed).wrapping_sub(m4),
             s.state as u32,
             s.arm
         )
@@ -351,25 +431,30 @@ impl Rows {
         self.settle_blocked();
     }
 
-    /// Measurement 2: W (FORCE, thread, shared SRAM and ISRAM code), W_r, M, M'.
-    fn m2(&mut self) {
-        self.request(OP_FORCE_CYCLES);
-        let done = self.wait_done(1_000_000);
-        let w = FORCE_CYCLES.0.each_ref().map(|w| w.load(Relaxed));
+    /// The monitor core stops with an unacknowledged trip of the owner, and a RUN word lands
+    /// over the trip's FORCE: the backstop forces again within S + M' + W.
+    fn unacked(&mut self, rep: u32) {
+        let arm = self.armed(ARM_DRIVE, owner::PERIOD_TICKS / 2);
+        self.watch(20_000, |_| false);
+        let seq = self.request(OP_UNACKED, 0);
+        self.watch(100_000, |_| MAILBOX.ready.load(Relaxed) == seq);
+        MAILBOX.stimulus_at.store(now_us(), Relaxed);
+        let (began, ended) = stall(STALL_US);
+        let r = self.result(seq, 200_000).unwrap_or([0; 8]);
+        self.wait_state(State::Blocked, 3 * S);
+        let s = self.state();
         log!(
-            "SAFE_M2 done={done} w_sram_min={} w_sram_max={} w_isram_min={} w_isram_max={} wr_max={} releases={} m_max={} m_prime_max={} monitor_ticks={} backstop_ticks={}\n",
-            w[0],
-            w[1],
-            w[2],
-            w[3],
-            STATS.release_max.load(Relaxed),
-            STATS.releases.load(Relaxed),
-            STATS.entry_max[0].load(Relaxed),
-            STATS.entry_max[1].load(Relaxed),
-            STATS.ticks[0].load(Relaxed),
-            STATS.ticks[1].load(Relaxed)
+            "SAFE_UNACKED rep={rep} arm={} req={seq} over_at={} fell={} en_high_now={} began={began} ended={ended} state={} state_arm={} reason={}\n",
+            arm.unwrap_or(0),
+            r[0],
+            r[1],
+            r[2],
+            s.state as u32,
+            s.arm,
+            self.reason()
         )
         .ok();
+        self.settle_blocked();
     }
 
     /// One terminal stimulus (feature `end-*`): the core ends while Armed and driving; the
@@ -391,16 +476,22 @@ impl Rows {
             feature = "end-owner-panic",
             feature = "end-owner-fault"
         )) {
-            self.request(if cfg!(feature = "end-owner-panic") {
-                OP_PANIC
-            } else {
-                OP_FAULT
-            });
-            self.watch(100_000, |_| false);
-            let began = MAILBOX.stall_began.load(Relaxed);
-            let fell = self.observer.fell.load(Relaxed).wrapping_sub(began);
+            MAILBOX.stimulus_at.store(0, Relaxed);
+            let seq = self.request(
+                if cfg!(feature = "end-owner-panic") {
+                    OP_PANIC
+                } else {
+                    OP_FAULT
+                },
+                0,
+            );
+            self.watch(200_000, |_| false);
+            let state = rp1_rt::status::terminal(1).map_or(0, |t| t.state.word());
             log!(
-                "SAFE_END_RESULT kind={kind} end_to_en_low_us={fell} en_high_now={} state={}\n",
+                "SAFE_END_RESULT kind={kind} req={seq} ended_core={} core_state={state} began={} fell={} en_high_now={} state={}\n",
+                1,
+                MAILBOX.stimulus_at.load(Relaxed),
+                self.observer.fell.load(Relaxed),
                 self.observer.en_high.load(Relaxed),
                 self.state().state as u32
             )
@@ -410,8 +501,8 @@ impl Rows {
             }
         }
         // The monitor core ends here; proc1 observes and logs (`owner::monitor_ended`).
-        self.request(OP_WATCH_MONITOR_END);
-        self.wait_done(100_000);
+        let seq = self.request(OP_WATCH_MONITOR_END, 0);
+        self.watch(100_000, |_| MAILBOX.ready.load(Relaxed) == seq);
         if cfg!(feature = "end-monitor-panic") {
             owner::end_with_panic()
         }
