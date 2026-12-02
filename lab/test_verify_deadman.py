@@ -58,6 +58,13 @@ def log(readback=None, jmp=None, **changes):
         reading = width - (width % 2)
         out.append(f"DEADMAN_DWELL_LEVEL pin=13 level={level} trials=20 width_min={reading}"
                    f" width_max={reading} expected={width}")
+    for pin in (13, 23):
+        for drive, offset in (("4mA-slow", 4), ("12mA-fast", 6)):
+            for level in (1, 8):
+                width = 3 * N + 5 * level
+                reading = width - width % 2 + (offset + 2 * (level == 8) if pin == 23 else 0)
+                out.append(f"DEADMAN_DWELL_PATH pin={pin} drive={drive} level={level} trials=20"
+                           f" width_min={reading} width_max={reading} expected={width}")
     out.append("DEADMAN_RELEASE pass=1")
     out.append("DEADMAN_END pass=1 rows=9 passed=9 forced=0")
     return "\n".join(out)
@@ -149,6 +156,67 @@ class Verify(unittest.TestCase):
         self.assertEqual(len(lines), 8)
         self.assertTrue(all(x.endswith("match=1") for x in lines))
         self.assertIn("DEADMAN_REPORT row=DWELL_LEVEL level=8 min=-1 max=-1 match=1", lines)
+
+    def test_incomplete_or_contradicted_dwell_reports_hold_the_boot(self):
+        baseline = log()
+        cases = {
+            "missing level": ("DEADMAN_DWELL_LEVEL pin=13 level=3", None),
+            "duplicate level": ("DEADMAN_DWELL_LEVEL pin=13 level=3", "level=4"),
+            "too few trials": ("DEADMAN_DWELL_LEVEL pin=13 level=3", "trials=19"),
+            "even width mismatch": ("DEADMAN_DWELL_LEVEL pin=13 level=3",
+                                    "width_min=3968 width_max=3968"),
+            "missing path": ("DEADMAN_DWELL_PATH pin=23 drive=4mA-slow level=1", None),
+            "duplicate path": ("DEADMAN_DWELL_PATH pin=23 drive=4mA-slow level=1", "drive=12mA-fast"),
+            "path skew disappears": ("DEADMAN_DWELL_PATH pin=23 drive=4mA-slow level=1",
+                                     "width_min=3956 width_max=3956"),
+            "path skew grows": ("DEADMAN_DWELL_PATH pin=23 drive=12mA-fast level=1",
+                                "width_min=3976 width_max=3976"),
+            "GPIO13 varies by drive": ("DEADMAN_DWELL_PATH pin=13 drive=12mA-fast level=8",
+                                       "width_min=3992 width_max=3992"),
+        }
+        for case, (prefix, replacement) in cases.items():
+            with self.subTest(case=case):
+                line = next(line for line in baseline.splitlines() if line.startswith(prefix))
+                fields = dict(field.split("=", 1) for field in line.split()[1:])
+                if replacement is not None:
+                    fields.update(field.split("=", 1) for field in replacement.split())
+                changed = " ".join([line.split()[0], *(f"{k}={v}" for k, v in fields.items())])
+                results, ended, errors = run(baseline.replace(line, changed if replacement else ""))
+                self.assertEqual(results["DWELL"], "PASS")
+                self.assertTrue(ended)
+                self.assertEqual(errors, [])
+                self.assertNotEqual(set(results.values()), {"PASS"})
+
+    def test_dwell_spread_across_boots_requires_review(self):
+        first = log().replace("width_min=3955 width_max=3957", "width_min=3954 width_max=3954").replace(
+            "width_min=3990 width_max=3992", "width_min=3988 width_max=3988")
+        second = log().replace("width_min=3955 width_max=3957", "width_min=3958 width_max=3958").replace(
+            "width_min=3990 width_max=3992", "width_min=3992 width_max=3992")
+        for text in (first, second):
+            self.assertEqual(run(text)[0]["DWELL"], "PASS")
+            self.assertEqual(run(text)[0]["DWELL_REVIEW"], "PASS")
+        results, _, _ = verify.judge(second, dump(200), dump(0), dump(2), verify.parse(first)["DWELL"])
+        self.assertEqual(results["DWELL"][0], "PASS")
+        self.assertEqual(results["DWELL_REVIEW"][0], "FAIL")
+
+    def test_end_counts_and_release_must_agree(self):
+        for old, new in [
+            ("DEADMAN_RELEASE pass=1", ""),
+            ("DEADMAN_RELEASE pass=1", "DEADMAN_RELEASE pass=0"),
+            ("DEADMAN_RELEASE pass=1", "DEADMAN_RELEASE pass=1\nDEADMAN_RELEASE pass=1"),
+            ("rows=9 passed=9", "rows=8 passed=8"),
+            ("rows=9 passed=9", "rows=9 passed=8"),
+        ]:
+            with self.subTest(old=old, new=new):
+                _, ended, _ = run(log().replace(old, new))
+                self.assertFalse(ended)
+
+    def test_inverted_range_fails_its_row(self):
+        results, _, _ = run(log(TRIP="pass=1 trials=100 pulses=100 lat_min=6000 lat_max=0 status=0x1"))
+        self.assertEqual(results["TRIP"], "FAIL")
+
+    def test_duplicate_readback_case_fails_setup(self):
+        self.assertEqual(run(log().replace("case=jointx", "case=sideset"))[0]["SETUP"], "FAIL")
 
     def test_a_readback_mismatch_fails_setup(self):
         bad = ["DEADMAN_SETUP_READBACK case=sideset pass=0 build=readback expected_exec=0x60001128"

@@ -10,7 +10,8 @@ which must stay below the observer's 5 s expiry. The bounds are recomputed here 
 interpreter formulas, not taken from the log. A row without its data is UNPROVEN, which is not
 a pass. DEADMAN_EXCESS lines report each CPU-timed row's excess over the interpreter (HP1's
 measurement of the APB and synchroniser cost, not a gate); rows that do not pass get a
-DEADMAN_DETAIL line; the last line is the single `DEADMAN_VERIFY result=PASS|FAIL ...` verdict.
+DEADMAN_DETAIL line; the last line is the single `DEADMAN_VERIFY result=PASS|FAIL ...` verdict. Missing or
+contradictory DWELL reports require independent review before accepting the measurement.
 """
 import argparse
 import json
@@ -93,7 +94,7 @@ class Judge:
 
 
 def within(fields, low_key, high_key, low, high):
-    return num(fields, low_key) >= low and num(fields, high_key) <= high
+    return low <= num(fields, low_key) <= num(fields, high_key) <= high
 
 
 def one(rows, name):
@@ -108,24 +109,101 @@ def capture(path):
     return data
 
 
-def judge(text, esp32_trip=None, esp32_rearm=None, esp32_hiz=None):
+def end_checks(rows):
+    end = one(rows, "END")
+    release = one(rows, "RELEASE")
+    if end is None:
+        return [(False, "exactly one END required")]
+    return [
+        (end.get("pass") == "1" and end.get("forced") == "0", "END pass and FORCE state"),
+        (num(end, "rows") == num(end, "passed") == len(ROWS), "END row counts"),
+        (release is not None and release.get("pass") == "1", "exactly one successful RELEASE required"),
+    ]
+
+
+def dwell_width(fields):
+    return num(fields, "width_min"), num(fields, "width_max")
+
+
+def dwell_spread(dwell, previous):
+    """a37: compare extrema at each level across trials and, for counted, both boots."""
+    checks = []
+    for level in (1, 8):
+        spans = [dwell_width(fields) for fields in dwell + previous if num(fields, "level") == level]
+        checks.append((bool(spans) and max(high for _, high in spans) - min(low for low, _ in spans) <= 2,
+                       f"GPIO13 level {level} spread exceeds two cycles or is missing"))
+    return checks
+
+
+def dwell_report(fields, level):
+    expected = 3 * TOKEN + 5 * level
+    low, high = dwell_width(fields)
+    return (num(fields, "trials") == 20 and num(fields, "expected") == expected
+            and 0 < low <= high and low % 2 == high % 2 == 0)
+
+
+def matches_sampler(fields, expected):
+    low, high = dwell_width(fields)
+    slack = expected % 2
+    return expected - slack <= low <= high <= expected + slack and low % 2 == high % 2 == 0
+
+
+def dwell_review(rows, previous_dwell):
+    """Review the evidence required by the DWELL observation-point decision."""
+    levels = rows.get("DWELL_LEVEL", [])
+    by_level = {num(fields, "level"): fields for fields in levels}
+    paths = rows.get("DWELL_PATH", [])
+    by_path = {(num(fields, "pin"), fields["drive"], num(fields, "level")): fields
+               for fields in paths}
+    drives = ("4mA-slow", "12mA-fast")
+    expected_paths = {(pin, drive, level) for pin in (13, 23) for drive in drives for level in (1, 8)}
+    checks = [
+        (len(levels) == 8 and set(by_level) == set(range(1, 9)), "one GPIO13 report per level 1..8"),
+        (len(paths) == 8 and set(by_path) == expected_paths, "one report per pin, drive, and endpoint"),
+    ]
+    if not all(ok for ok, _ in checks):
+        return checks
+    checks += dwell_spread(rows.get("DWELL", []), previous_dwell)
+    for level, fields in sorted(by_level.items()):
+        expected = 3 * TOKEN + 5 * level
+        checks.append((num(fields, "pin") == 13 and dwell_report(fields, level)
+                       and matches_sampler(fields, expected), f"GPIO13 level {level} report"))
+    for level in (1, 8):
+        expected = 3 * TOKEN + 5 * level
+        slow, fast = (by_path[13, drive, level] for drive in drives)
+        checks.append((dwell_width(slow) == dwell_width(fast), f"GPIO13 level {level} changed with drive"))
+        for drive in drives:
+            direct, loopback = (by_path[pin, drive, level] for pin in (13, 23))
+            checks.append((dwell_report(direct, level) and matches_sampler(direct, expected),
+                           f"GPIO13 level {level} {drive} comparison"))
+            # a37 expects the +4..+7 cycle excess to recur. Allow one sampler tick
+            # on either end for this review check.
+            checks.append((dwell_report(loopback, level)
+                           and within(loopback, "width_min", "width_max", expected + 2, expected + 9),
+                           f"GPIO23 level {level} {drive} comparison did not reproduce the excess"))
+    return checks
+
+
+def judge(text, esp32_trip=None, esp32_rearm=None, esp32_hiz=None, previous_dwell=None):
     rows = parse(text)
     j = Judge()
 
     setup = one(rows, "SETUP")
+    readbacks = rows.get("SETUP_READBACK", [])
     j.row("SETUP", None if setup is None else lambda: [
         (num(setup, "clk_hz") == CLK_SYS_HZ, "clk_sys"),
         (num(setup, "token") == TOKEN, "token"),
         (num(setup, "bound1") == bound(1) and num(setup, "bound8") == bound(8), "bounds"),
         (num(setup, "gate_push") == GATE_PUSH, "gate"),
         (num(setup, "readback") == 1, "SETUP readback cases"),
-        (len(rows.get("SETUP_READBACK", [])) == 2, "two readback cases"),
+        (sorted(fields.get("case", "") for fields in readbacks) == ["jointx", "sideset"],
+         "one jointx and one sideset readback"),
     ] + [
         (fields.get("pass") == "1" and fields.get("build") == "ok"
          and int(fields["read_exec"], 0) == int(fields["expected_exec"], 0)
          and int(fields["read_shift"], 0) == int(fields["expected_shift"], 0),
          f"readback {fields.get('case')}")
-        for fields in rows.get("SETUP_READBACK", [])
+        for fields in readbacks
     ] + [
         # TX_LESSTHAN (bit 5 clear) with N = 1, read back from EXECCTRL.
         (num(setup, "execctrl") & 0x3F == 0x01, "EXECCTRL bits 5..0"),
@@ -230,10 +308,10 @@ def judge(text, esp32_trip=None, esp32_rearm=None, esp32_hiz=None):
 
     j.row("DWELL", None if not dwell else dwell_checks)
 
-    end = rows.get("END", [])
+    j.row("DWELL_REVIEW", lambda: dwell_review(rows, previous_dwell or []))
+    j.row("END", lambda: end_checks(rows))
     errors = rows.get("ROW_ERROR", [])
-    ended = len(end) == 1 and end[0].get("pass") == "1" and end[0].get("forced") == "0"
-    return j.results, ended, errors
+    return j.results, j.results["END"][0] == "PASS", errors
 
 
 def observer(dump, edges):
@@ -298,8 +376,7 @@ def excesses(text):
             level = num(fields, "level")
             expected = 3 * TOKEN + 5 * level
             low, high = num(fields, "width_min"), num(fields, "width_max")
-            slack = 0 if expected % 2 == 0 else 1
-            match = int(expected - slack <= low and high <= expected + slack)
+            match = int(matches_sampler(fields, expected))
             out.append(f"DEADMAN_REPORT row=DWELL_LEVEL level={level} min={low - expected}"
                        f" max={high - expected} match={match}")
         except (KeyError, ValueError):
@@ -321,25 +398,34 @@ def main():
     parser.add_argument("--esp32-trip")
     parser.add_argument("--esp32-rearm")
     parser.add_argument("--esp32-hiz")
+    parser.add_argument("--compare-dwell", type=Path, help="first counted boot UART0 log")
     args = parser.parse_args()
+    uart = args.uart0.read_text(errors="replace")
+    previous = None
+    if args.compare_dwell is not None:
+        previous = parse(args.compare_dwell.read_text(errors="replace")).get("DWELL", [])
+        if sorted(fields.get("level", "") for fields in previous) != ["1", "8"]:
+            parser.error("--compare-dwell requires both first-boot DWELL rows")
     results, ended, errors = judge(
-        args.uart0.read_text(errors="replace"),
+        uart,
         capture(args.esp32_trip),
         capture(args.esp32_rearm),
         capture(args.esp32_hiz),
+        previous,
     )
-    for line in excesses(args.uart0.read_text(errors="replace")):
+    for line in excesses(uart):
         print(line)
-    for name in ROWS:
+    for name in (*ROWS, "DWELL_REVIEW", "END"):
         verdict, detail = results[name]
         if verdict != "PASS":
             print(f"DEADMAN_DETAIL row={name} result={verdict} detail={detail!r}")
     for error in errors:
         print(f"DEADMAN_DETAIL row_error={error}")
-    passed = ended and not errors and all(results[name][0] == "PASS" for name in ROWS)
+    review = "PASS" if results["DWELL_REVIEW"][0] == "PASS" else "REQUIRED"
+    passed = not errors and all(verdict == "PASS" for verdict, _ in results.values())
     rows = ",".join(f"{name}:{results[name][0]}" for name in ROWS)
     print(f"DEADMAN_VERIFY result={'PASS' if passed else 'FAIL'} end={int(ended)}"
-          f" errors={len(errors)} rows={rows}")
+          f" errors={len(errors)} rows={rows} dwell_review={review}")
     return 0 if passed else 1
 
 
