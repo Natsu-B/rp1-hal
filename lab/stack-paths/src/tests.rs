@@ -882,3 +882,28 @@ fn margin_must_leave_a_user_stack() {
         );
     }
 }
+
+#[test]
+fn proc1_serving_core_bound_fits_its_margin() {
+    let h = Proc1Handlers {
+        hscmi: 200,
+        hhard: 40,
+        hfault: 100,
+        hnmi: None,
+    };
+    assert_eq!(h.s_plat(), 200 + 40 + 2 * FRAME);
+    let (pass, line) = verdict1(&h, 2048 + 768, 768, false);
+    assert!(pass, "{line}");
+    assert!(
+        line.starts_with("stack_static1=PASS s_plat=312 hscmi=200"),
+        "{line}"
+    );
+    assert!(!verdict1(&h, 2048 + 768, 256, false).0);
+    assert!(!verdict1(&h, 768, 768, false).0);
+    assert!(!verdict1(&h, 2048 + 768, 768, true).0);
+    let nmi = Proc1Handlers {
+        hnmi: Some(10),
+        ..h
+    };
+    assert_eq!(nmi.s_plat(), h.s_plat() + 10 + FRAME);
+}
