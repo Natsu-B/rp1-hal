@@ -8,6 +8,7 @@
 #![no_main]
 
 mod bench;
+mod campaign;
 mod readback;
 mod rows;
 
@@ -133,7 +134,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
         u8::from(bench.latched()),
     )
     .ok();
-    let (mut run, mut passed) = (0u32, 0u32);
+    let mut campaign = campaign::Campaign::default();
     loop {
         let command = unsafe { COMMAND.read_volatile() };
         if command & 0xffff_ff00 != TAG {
@@ -145,31 +146,31 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
             REPLY.write_volatile(0);
         }
         let row = command & 0xff;
-        let result = match row {
-            1 => rows::trip(&mut bench),
-            2 => rows::control(&mut bench),
-            3 => rows::primask(&mut bench),
-            4 => rows::overrun(&mut bench),
-            5 => rows::force(&mut bench),
-            6 => rows::rearm_glitch(&mut bench),
-            7 => rows::hiz_control(&mut bench),
-            8 => rows::dwell(&mut bench),
-            9 => rows::release(&mut bench),
-            0xff => {
-                log!(
-                    "DEADMAN_END pass={} rows={run} passed={passed} forced={}\n",
-                    u8::from(run > 0 && passed == run),
-                    u8::from(bench.forced),
-                )
-                .ok();
-                Ok(())
-            }
-            _ => Err("unknown row"),
+        let result = if row == 0xff {
+            let end = campaign.end(bench.forced);
+            log!(
+                "DEADMAN_END pass={} rows={} passed={} forced={}\n",
+                u8::from(end.result.is_ok()),
+                end.rows,
+                end.passed,
+                u8::from(bench.forced),
+            )
+            .ok();
+            end.result
+        } else {
+            campaign.run(row, || match row {
+                1 => rows::trip(&mut bench),
+                2 => rows::control(&mut bench),
+                3 => rows::primask(&mut bench),
+                4 => rows::overrun(&mut bench),
+                5 => rows::force(&mut bench),
+                6 => rows::rearm_glitch(&mut bench),
+                7 => rows::hiz_control(&mut bench),
+                8 => rows::dwell(&mut bench),
+                9 => rows::release(&mut bench),
+                _ => unreachable!(),
+            })
         };
-        if row != 0xff {
-            run += 1;
-            passed += u32::from(result.is_ok());
-        }
         if let Err(stage) = result {
             log!("DEADMAN_ROW_ERROR row={row} error={stage}\n").ok();
         }
