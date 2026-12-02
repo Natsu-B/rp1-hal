@@ -25,6 +25,7 @@ struct InputDeclaration {
     proc1: BTreeMap<String, toml::Value>,
     shm: Vec<Shm>,
     linux: Linux,
+    safety: Option<crate::safety::Safety>,
 }
 impl Default for InputDeclaration {
     fn default() -> Self {
@@ -41,6 +42,7 @@ impl Default for InputDeclaration {
             proc1: BTreeMap::new(),
             shm: Vec::new(),
             linux: Linux::default(),
+            safety: None,
         }
     }
 }
@@ -71,6 +73,9 @@ pub struct Declaration {
     pub proc1: Core,
     pub shm: Vec<Shm>,
     pub linux: Linux,
+    /// `[safety]`: absent leaves the declaration's hash as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety: Option<crate::safety::Safety>,
     #[serde(skip)]
     pub types: BTreeMap<String, TypeInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,6 +96,7 @@ impl Default for Declaration {
             proc1: Core::default(),
             shm: Vec::new(),
             linux: Linux::default(),
+            safety: None,
             types: BTreeMap::new(),
             dma_irq_fixture: None,
         }
@@ -142,6 +148,7 @@ impl Declaration {
             proc1: Core::parse(input.proc1, "proc1")?,
             shm: input.shm,
             linux: input.linux,
+            safety: input.safety,
             types: BTreeMap::new(),
             dma_irq_fixture: None,
         })
@@ -187,6 +194,9 @@ impl Declaration {
         let mut warnings = Vec::new();
         if !self.linux.kept().contains_key("uart1") {
             warnings.push("linux.keep omits uart1: GPIO 0/1 are available to RP1 on rpi-cm5");
+        }
+        if let Some(safety) = &self.safety {
+            warnings.extend(safety.warnings());
         }
         warnings
     }
@@ -571,6 +581,9 @@ impl Declaration {
         self.stack_size(1)?;
         crate::driver_irq::dma_irq_owner(self)?;
         self.validate_ownership()?;
+        if let Some(safety) = &self.safety {
+            safety.table(self)?;
+        }
         if self.has_link_wake() && !(self.proc0.host_irq || self.proc1.host_irq) {
             return Err("IRQ link requires host_irq = true on its vector owner".into());
         }

@@ -15,6 +15,7 @@ mod driver_irq;
 mod link;
 pub mod metadata;
 pub mod overlay;
+pub mod safety;
 pub mod wire;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -372,6 +373,11 @@ fn resources(
             "#[used] #[unsafe(link_section = {section:?})] static DMA_IRQ_FIXTURE: [u8; 1] = [{core}];"
         )?;
     }
+    let safety = d
+        .safety
+        .as_ref()
+        .map(|safety| safety::generate(safety, d))
+        .transpose()?;
     let wake = d.wake_config(shm);
     let irq_link = wake.is_some();
     if irq_link {
@@ -692,6 +698,9 @@ fn resources(
         if c.systick {
             writeln!(s, "pub systick: ::rp1_hal::systick::SysTick<{index}>,")?;
         }
+        if let Some(safety) = &safety {
+            s.push_str(&safety.fields[index].0);
+        }
         if dma_irq {
             writeln!(s, "pub dma_irq: ::rp1_hal::dma::Irq<{index}>,")?;
         }
@@ -760,6 +769,9 @@ fn resources(
         }
         if c.systick {
             s.push_str("systick: unsafe { ::rp1_hal::systick::SysTick::__new() },\n");
+        }
+        if let Some(safety) = &safety {
+            s.push_str(&safety.fields[index].1);
         }
         if let Some(alarm) = wait_alarm {
             writeln!(
@@ -837,6 +849,9 @@ fn resources(
             "|_| Ok(())"
         };
         s.push_str(&format!("pub mod platform {{\n/// Clocks, the blocks Linux owns, the log and a quiesced PCIe endpoint (`rp1_hal::platform`). proc0, once, before any driver; `start` on the result brings up the SCMI server and the link.\npub fn prepare(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token) -> ::core::result::Result<::rp1_hal::platform::Prepared, ::rp1_hal::platform::InitError> {{ token.prepare(core, {log}, |_| {{}}) }}\n/// [`prepare`] that runs `before_link` after the log, before the PCIe endpoint: lab only.\n#[cfg(feature = \"test-hooks\")]\n#[doc(hidden)]\npub fn __prepare_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token, before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) -> ::core::result::Result<::rp1_hal::platform::Prepared, ::rp1_hal::platform::InitError> {{ token.prepare(core, {log}, before_link) }}\n}}\n"));
+    }
+    if let Some(safety) = &safety {
+        s.push_str(&safety.module);
     }
     if let Some(log) = &d.log {
         s.push_str(&format!("pub mod log {{\n#[unsafe(link_section=\".shared\")] static LOGGER: ::rp1_hal::logging::Logger = unsafe {{ ::rp1_hal::logging::Logger::new() }};\npub fn init(core: &mut ::rp1_rt::Proc0) -> Result<(),::rp1_hal::Error> {{ LOGGER.init(core,::rp1_hal::fugit::HertzU32::from_raw({})) }}\npub fn write(args: ::core::fmt::Arguments<'_>) -> ::core::fmt::Result {{ LOGGER.write(args) }}\npub fn dropped() -> u32 {{ ::rp1_hal::logging::dropped() }}\n}}\n",log.baudrate));
