@@ -18,6 +18,9 @@ PROBES = (
     ("proc1 temp_mc=", r"-?\d+"),
 )
 QUEUE = ("proc0 received ", "42")
+HELLO = "hello from RP1 proc0"
+BOOT_MARKERS = (HELLO, START[0])
+FAULT = re.compile(r"EXAMPLE_FAIL|STALL|\b(?:panic|fault|HardFault|MemManage|BusFault|UsageFault)\b", re.I)
 # The first client starts at least this long after the capture received PLAT_INIT.
 LATE_OPEN_S = 10
 OPEN_MARGIN_S = 1
@@ -32,7 +35,7 @@ def ordered(path, patterns, lines=None):
         if len(matches) != 1 or matches[0] <= last:
             raise ValueError(f"{path.name}: missing, repeated or unordered {pattern}")
         last = matches[0]
-    if any(re.search(r"EXAMPLE_FAIL|panic|STALL", line) for line in lines):
+    if any(FAULT.search(line) for line in lines):
         raise ValueError(f"{path.name}: fault marker")
 
 
@@ -49,20 +52,19 @@ def jsonl(path):
 
 
 def booted_uart0(log):
-    """The UART0 lines of the booted image: the chunks received after force-boot returned.
-
-    force-boot returns after the power cut and the power-on, so bytes received before that
-    are the previous image's, including a line the power cut broke off. A chunk is kept
-    whole, so a chunk that also holds older bytes stays in and fails the exact lines.
-    """
+    """Check ambiguous receive times and return the lines after force-boot returned."""
     run = log / "continuous"
     raw = (run / "uart0.raw").read_bytes()
     reboots = [event for event in jsonl(run / "events.jsonl")
-               if event["kind"] == "esp_command_end" and event.get("command") == "force-boot"]
-    if len(reboots) != 1:
-        raise ValueError(f"uart0.raw: expected one force-boot, found {len(reboots)}")
-    if reboots[0]["rc"] != 0:
-        raise ValueError(f"uart0.raw: force-boot returned {reboots[0]['rc']}")
+               if event.get("command") == "force-boot"]
+    ends = [event for event in reboots if event["kind"] == "esp_command_end"]
+    if len(ends) != 1:
+        raise ValueError(f"uart0.raw: expected one force-boot, found {len(ends)}")
+    if ends[0]["rc"] != 0:
+        raise ValueError(f"uart0.raw: force-boot returned {ends[0]['rc']}")
+    starts = [event for event in reboots if event["kind"] == "esp_command_start"]
+    if len(starts) != 1 or starts[0]["mono"] > ends[0]["mono"]:
+        raise ValueError("uart0.raw: missing, repeated or unordered force-boot start")
     chunks = [chunk for chunk in jsonl(run / "timestamps.jsonl") if chunk["port"] == 0]
     # Every byte has one receive time, and the times do not go back.
     offset, time_ns = 0, 0
@@ -73,9 +75,39 @@ def booted_uart0(log):
         time_ns = chunk["monotonic_ns"]
     if offset != len(raw):
         raise ValueError(f"uart0.raw: no receive time for byte {offset}")
-    reboot_ns = round(reboots[0]["mono"] * 1e9)
-    start = next((chunk["offset"] for chunk in chunks if chunk["monotonic_ns"] > reboot_ns), len(raw))
-    return clean(raw[start:]).splitlines()
+    begin_ns = round(starts[0]["mono"] * 1e9)
+    end_ns = round(ends[0]["mono"] * 1e9)
+    begin = next((c["offset"] for c in chunks if c["monotonic_ns"] >= begin_ns), len(raw))
+    end = next((c["offset"] for c in chunks if c["monotonic_ns"] > end_ns), len(raw))
+    ambiguous = clean(raw[begin:end])
+    boot = clean(raw[end:])
+    # Include the rest of a split marker, without attributing post-command starts to the interval.
+    overlap = boot.partition("\n")[0] if ambiguous and not ambiguous.endswith("\n") else ""
+    scan = ambiguous + overlap
+    if any(match.start() < len(ambiguous) for match in FAULT.finditer(scan)):
+        raise ValueError("uart0.raw: ambiguous fault marker during force-boot")
+    lines = boot.splitlines()
+    for marker in BOOT_MARKERS:
+        early = sum(match.start() < len(ambiguous) for match in re.finditer(re.escape(marker), scan))
+        if early and early + sum(line.startswith(marker) for line in lines) > 1:
+            raise ValueError("uart0.raw: ambiguous repeated start marker during force-boot")
+    if any(FAULT.search(line) for line in lines):
+        raise ValueError("uart0.raw: fault marker")
+    return lines
+
+
+def required_lines(lines, patterns):
+    found = []
+    last = -1
+    for prefix, value in patterns:
+        hits = [i for i, line in enumerate(lines) if line.startswith(prefix)]
+        if len(hits) != 1 or hits[0] <= last:
+            raise ValueError(f"uart0.raw: expected one ordered {prefix!r} line, found {len(hits)}")
+        last = hits[0]
+        if not re.fullmatch(re.escape(prefix) + value, lines[last]):
+            raise ValueError(f"uart0.raw: wrong value in {lines[last]!r}")
+        found.append(last)
+    return found
 
 
 def peer(path):
@@ -88,15 +120,18 @@ def peer(path):
 
 
 def verify_peripherals(log):
-    ordered(log / "uart0.raw", [
-        "hello from RP1 proc0",
-        "EXAMPLE_END name=log result=PASS",
-        *(f"EXAMPLE_END name={name} result=PASS" for name in ("blinky", "interrupt", "spi")),
-        r"adc raw=\[\d+, \d+, \d+\] temperature_mc=-?\d+",
-        *(f"EXAMPLE_END name={name} result=PASS" for name in ("adc", "pwm", "i2c")),
-        "UART1 READY",
-        "EXAMPLE_END name=uart result=PASS",
-    ], booted_uart0(log))
+    def example(name):
+        return (f"EXAMPLE_END name={name} ", "result=PASS")
+
+    lines = booted_uart0(log)
+    required_lines(lines, [
+        (HELLO, ""),
+        *(example(name) for name in ("log", "blinky", "interrupt", "spi")),
+        ("adc raw=", r"\[\d+, \d+, \d+\] temperature_mc=-?\d+"),
+        *(example(name) for name in ("adc", "pwm", "i2c")),
+        ("UART1 READY", ""),
+        example("uart"),
+    ])
     ordered(log / "uart1-peer.log", ["UART_PEER_ARMED", "UART_PEER_END rc=0"])
     before, after = (peer(log / f"esp32-{sample}.txt") for sample in ("before", "after"))
     delta = tuple(new - old for old, new in zip(before, after))
@@ -153,30 +188,18 @@ def verify_uart0(log, probes):
         raise ValueError(f"uart0.raw: {message}")
 
     lines = booted_uart0(log)
-    starts = [i for i, line in enumerate(lines) if line.startswith(START[0])]
-    if len(starts) != 1:
-        fail(f"expected one boot, found {len(starts)}")
-    boot = lines[starts[0]:]
-    last = -1
-    for prefix, value in (START, *(PROBES if probes else ()), QUEUE):
-        hits = [i for i, line in enumerate(boot) if line.startswith(prefix)]
-        if len(hits) != 1 or hits[0] <= last:
-            fail(f"expected one ordered {prefix!r} line, found {len(hits)}")
-        last = hits[0]
-        if not re.fullmatch(re.escape(prefix) + value, boot[last]):
-            fail(f"wrong value in {boot[last]!r}")
-        # The main loop prints ticks, so every start-up line comes before the first one.
-        if prefix != QUEUE[0] and any(line.startswith("proc0 tick ") for line in boot[:last]):
-            fail(f"a tick came before {boot[last]!r}")
+    *startup, queue = required_lines(lines, (START, *(PROBES if probes else ()), QUEUE))
+    for index in startup:
+        if any(line.startswith("proc0 tick ") for line in lines[:index]):
+            fail(f"a tick came before {lines[index]!r}")
     if not probes and any(line.startswith(prefix) for line in lines for prefix, _ in PROBES):
         fail("the example prints no probe lines, so this is another image")
-    if any(re.search(r"EXAMPLE_FAIL|STALL|\b(?:panic|fault)\b", line, re.I) for line in lines):
-        fail("fault marker")
-    ticks = [int(m[1]) for line in boot[:last] if (m := re.fullmatch(r"proc0 tick (\d+)", line))]
+    ticks = [int(m[1]) for line in lines[startup[0]:queue]
+             if (m := re.fullmatch(r"proc0 tick (\d+)", line))]
     if not ticks or ticks[0] < LATE_OPEN_S:
         fail(f"the main loop did not wait {LATE_OPEN_S} s for the link")
     if probes:
-        temperature = int(next(line for line in boot if line.startswith("proc1 temp_mc="))[14:])
+        temperature = int(lines[startup[-1]][len(PROBES[-1][0]):])
         if not -40_000 <= temperature <= 125_000:
             fail("temperature out of range")
 

@@ -303,7 +303,7 @@ class V7Fixtures(unittest.TestCase):
         # A whole old line received late is one more line. It matches no required line, so it
         # neither replaces nor hides one, as a whole old line before the reboot did not.
         self.peripherals_pass(cut + [(late, b"proc0 tick 38\n")] + rest)
-        # A chunk received at the same nanosecond as the reboot is the previous image's.
+        # A harmless fragment at the same nanosecond as the reboot is ambiguous.
         self.peripherals_pass(cut + [(round(CUT_REBOOT * 1e9), CUT_TICK)] + rest)
 
     def test_the_dual_core_rows_ignore_a_line_cut_before_the_reboot(self):
@@ -316,6 +316,33 @@ class V7Fixtures(unittest.TestCase):
                 # Every line after the reboot is the new image's, also before PLAT_INIT.
                 self.rejects(fixture, "proc1 panic\n" + uart0, "fault marker")
                 self.rejects(fixture, uart0.replace(PLAT, ""), "found 0")
+
+    def test_ambiguous_fault_and_repeated_start_are_rejected(self):
+        at = round(CUT_REBOOT * 1e9)
+        for marker in (b"HardFault\n", HELLO):
+            with self.subTest(marker=marker):
+                self.peripherals_fail(CUT[:NEW] + [(at, marker)] + CUT[NEW:], "ambiguous")
+
+    def test_fault_split_across_the_boundary_is_rejected(self):
+        end = round(CUT_REBOOT * 1e9)
+        self.peripherals_fail(
+            CUT[:NEW] + [(end, b"Hard"), (end + 1, b"Fault\n")] + CUT[NEW:], "ambiguous fault"
+        )
+
+    def test_conflicting_peripherals_prefix_is_rejected(self):
+        self.peripherals_fail(
+            CUT + [(CUT[-1][0], b"adc raw=invalid\n")], "found 2"
+        )
+
+    def test_every_fixture_rejects_hard_fault(self):
+        fault = "HardFault"
+        self.peripherals_fail(CUT + [(CUT[-1][0], (fault + "\n").encode())], "fault marker")
+        for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED), ("legacy", PROBED)):
+            self.rejects(fixture, uart0 + fault + "\n", "fault marker")
+
+    def test_probe_before_platform_init_counts_as_duplicate(self):
+        first, *_ = PROBES.splitlines(keepends=True)
+        self.rejects("startup-probes", first + PROBED, "found 2")
 
     def test_client_markers_are_still_required(self):
         for name, text in CONSOLE.items():
