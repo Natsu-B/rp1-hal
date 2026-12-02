@@ -8,6 +8,11 @@ license.workspace = true
 name = "irq-sweep"
 test = false
 bench = false
+required-features = ["test-hooks"]
+
+[features]
+default = ["test-hooks"]
+test-hooks = []
 
 [dependencies]
 rp1-hal = { path = "../../rp1-hal" }

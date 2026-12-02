@@ -8,6 +8,11 @@ license.workspace = true
 name = "spi-tail"
 test = false
 bench = false
+required-features = ["test-hooks"]
+
+[features]
+default = ["test-hooks"]
+test-hooks = []
 
 [dependencies]
 embedded-hal = "1"
