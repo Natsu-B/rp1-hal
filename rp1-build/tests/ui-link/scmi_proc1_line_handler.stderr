@@ -13,19 +13,19 @@ error[E0277]: __irq_proc1::IO_BANK1 is not declared for proc1. Add a supported s
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
     |
 help: the trait `__irq_proc1::sealed::Admitted` is not implemented for `__irq_proc1::IO_BANK1`
-   --> $GENERATED:131:1
+   --> $GENERATED:136:1
     |
-131 | pub enum IO_BANK1 {}
+136 | pub enum IO_BANK1 {}
     | ^^^^^^^^^^^^^^^^^
 help: this trait has no implementations, consider adding one
-   --> $GENERATED:123:14
+   --> $GENERATED:128:14
     |
-123 | mod sealed { pub trait Admitted {} }
+128 | mod sealed { pub trait Admitted {} }
     |              ^^^^^^^^^^^^^^^^^^
 note: required for `__irq_proc1::IO_BANK1` to implement `__irq_proc1::Declared`
-   --> $GENERATED:126:27
+   --> $GENERATED:131:27
     |
-126 | impl<T: sealed::Admitted> Declared for T {}
+131 | impl<T: sealed::Admitted> Declared for T {}
     |         ----------------  ^^^^^^^^     ^
     |         |
     |         unsatisfied trait bound introduced here

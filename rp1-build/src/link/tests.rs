@@ -805,11 +805,12 @@ fn scmi_serving_core_is_wired_by_the_generated_code() {
             )
     };
     let proc1 = declare(
-        "[services]\nscmi = { core = 'proc1', priority = 7 }\n[proc0]\nwait_timer = 'ALARM1'",
+        "[services]\nscmi = { core = 'proc1', priority = 7 }\n[proc0]\nwait_timer = 'ALARM1'\n[proc1]\nwait_timer = 'ALARM2'",
     );
     for text in [
         "pub platform: ::rp1_hal::platform::Token<::rp1_rt::Proc1>,",
-        "Scmi::<::rp1_rt::Proc1>::__start(::rp1_hal::scmi::Priority::Seven)",
+        "Scmi::<::rp1_rt::Proc1>::__start(::rp1_hal::scmi::Priority::Seven, &mut wait_timer) },\nwait_timer,",
+        "unsafe fn new() -> Self { let mut wait_timer = unsafe { ::rp1_hal::timer::WaitTimer::__bind::<2, 28, 1>(",
         "__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8)",
         "else { unsafe { ::rp1_hal::scmi::__vector::proc0_parked() } }",
         "InitError<::rp1_hal::platform::ScmiNotReady>",
@@ -852,7 +853,9 @@ fn scmi_serving_core_is_wired_by_the_generated_code() {
         let d: Declaration = toml::from_str(body).unwrap();
         crate::custom_irq_assertions(&d).unwrap()
     };
-    let bound = layout("[services]\nscmi = { core = 'proc1' }\n[proc0]\nwait_timer = 'ALARM1'");
+    let bound = layout(
+        "[services]\nscmi = { core = 'proc1' }\n[proc0]\nwait_timer = 'ALARM1'\n[proc1]\nwait_timer = 'ALARM2'",
+    );
     assert!(bound.starts_with(
         "/* services.scmi core = \"proc1\": proc0's IRQ57 relays, proc1's IO_BANK1 serves. */\n\
          __rp1_p0_PROC_MISC = __rp1_scmi_relay;\n\

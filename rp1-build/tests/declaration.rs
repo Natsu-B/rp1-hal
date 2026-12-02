@@ -663,7 +663,7 @@ fn scmi_serving_core_and_its_refusals() {
     use rp1_build::metadata::{DEFAULT_STACK, PLATFORM_STACK_MARGIN};
     let d = parse("");
     assert_eq!((d.scmi_core(), d.scmi_priority()), (0, 6));
-    let proc1 = "[services]\nscmi={core='proc1',priority=7}\n[proc0]\nwait_timer='ALARM1'";
+    let proc1 = "[services]\nscmi={core='proc1',priority=7}\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nwait_timer='ALARM2'";
     let d = parse(proc1);
     d.validate().unwrap();
     assert_eq!((d.scmi_core(), d.scmi_priority()), (1, 7));
@@ -713,6 +713,10 @@ fn scmi_serving_core_and_its_refusals() {
             &["E5", "core = \"proc1\" needs proc0.wait_timer"],
         ),
         (
+            "[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'",
+            &["E5", "core = \"proc1\" needs proc1.wait_timer"],
+        ),
+        (
             "[services]\nplatform='proc1'",
             &["E4", "services.platform = \"proc1\" is not supported yet"],
         ),
@@ -728,16 +732,16 @@ fn scmi_serving_core_and_its_refusals() {
         // The relay line is IO_BANK1 PROC1_INTF bit 0, GPIO28's: a board line of Linux, which a
         // declaration cannot take, and bank 1 has no gpio_irq.
         (
-            "[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'\n[proc1]\ngpio=[28]",
+            "[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'\n[proc1]\ngpio=[28]\nwait_timer='ALARM2'",
             &["E4", "GPIO 28"],
         ),
         (
-            "[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'\n[proc1]\ngpio=[28]\ngpio_irq=[28]",
+            "[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'\n[proc1]\ngpio=[28]\ngpio_irq=[28]\nwait_timer='ALARM2'",
             &["GPIO 28"],
         ),
         // The serving core's stack holds the platform margin within 8 KiB.
         (
-            "stack={proc1='8KiB'}\n[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'",
+            "stack={proc1='8KiB'}\n[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nwait_timer='ALARM2'",
             &[
                 "stack.proc1 must be 8-byte aligned and, with the 768 B platform margin, within 8 KiB",
             ],

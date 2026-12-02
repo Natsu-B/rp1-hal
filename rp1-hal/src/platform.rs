@@ -22,9 +22,11 @@
 //!    "proc1"`, type parameter [`ServingCore`] = [`rp1_rt::Proc1`]), `prepare` ends by
 //!    publishing that the endpoint is quiesced, proc1's generated start clears the channel and
 //!    installs the server, and this step waits (with proc0's wait timer, 10 ms from the entry
-//!    into `start`) until proc1 reports it serving. A refusal or no report fails `start` with
-//!    [`InitError::ScmiNotReady`] and LTSSM enable stays 0. A failed `prepare`, or a `start`
-//!    that stopped waiting, tells proc1, which then does not serve.
+//!    into `start`) until proc1 reports it ready, then decides once whether proc1 serves
+//!    (`scmi::proc1`): proc1 enables its line only on that decision. A refusal, no report or a
+//!    late decision fails `start` with [`InitError::ScmiNotReady`] and LTSSM enable stays 0.
+//!    A failed `prepare` or a park also tells proc1, which then does not serve; a proc0 that
+//!    stops without a word costs proc1 one of its own deadlines.
 //! 7. Endpoint bring-up: PERSTn wait (up to 20 s), core alive, DBI, LTSSM enable, link.
 //! 8. SYSCFG reset released.
 //! 9. Publish SCMI Serving with zero requests, then enable proc0 IRQ57 at the declared SCMI
@@ -183,19 +185,23 @@ pub enum InitError<N = core::convert::Infallible> {
 
 /// Why proc1's SCMI server is not serving, when the declaration names proc1 as the serving core:
 /// on proc0 at step 6 of `start` (the link stays down: LTSSM enable is 0), on proc1 in
-/// `Proc1Resources::scmi`.
+/// `Proc1Resources::scmi`. Both cores see the same outcome: proc1 serves exactly when proc0's
+/// `start` lets the link up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScmiNotReady {
-    /// proc1 reported neither serving nor a refusal within [`SCMI_READY_US`] of the entry into
-    /// `start`.
+    /// On proc0: proc1 reported neither ready nor a refusal by [`SCMI_READY_US`] after the
+    /// entry into `start`, or proc0 decided more than [`SCMI_DECIDE_US`] after the report. On
+    /// proc1: proc0 did not quiesce within [`SCMI_QUIESCE_WAIT_US`] of proc1's start, or did not
+    /// decide in time.
     Timeout,
     /// proc1 refused the line: IO_BANK1 `PROC1_INTE` was not 0, a force other than the relay's
     /// was set, or the relay's force did not clear. The values proc1 read.
     RelayLineBusy { inte: u32, intf: u32, ints: u32 },
     /// The wait itself failed (thread context, masks or the wait timer's alarm).
     Wait(crate::timer::Error),
-    /// proc1's view: proc0's `prepare` failed, or its `start` stopped waiting for proc1, so
-    /// proc1 does not serve (proc0 has its own [`InitError`]).
+    /// proc1's view: proc0's `prepare` failed, proc0 parked before its `start` decided, or the
+    /// `start` stopped waiting for proc1, so proc1 does not serve (proc0 has its own
+    /// [`InitError`]).
     Platform,
 }
 
@@ -203,6 +209,15 @@ pub enum ScmiNotReady {
 /// 59 µs from proc1's release to its `main` (2 of 2 cold boots), under the 1 ms for which the
 /// design keeps 10 ms.
 pub const SCMI_READY_US: u32 = 10_000;
+
+/// proc0 lets proc1 serve only if it decides within this many µs of proc1's ready report; proc1
+/// stops waiting for the decision 1 ms later. `start` must follow `prepare` closely when proc1
+/// was launched first.
+pub const SCMI_DECIDE_US: u32 = 10_000;
+
+/// proc1 waits at most this many µs from its start for proc0's `prepare` to quiesce the
+/// endpoint: a proc1 launched before `prepare` does not serve if `prepare` takes longer.
+pub const SCMI_QUIESCE_WAIT_US: u32 = 1_000_000;
 
 impl<C: ServingCore> Token<C> {
     /// # Safety
@@ -276,9 +291,12 @@ impl Prepared<rp1_rt::Proc0> {
 
 impl Prepared<rp1_rt::Proc1> {
     /// Runs steps 6–11 of this module with proc1 serving SCMI: waits until proc1's server
-    /// reports serving (with `wait`, at most [`SCMI_READY_US`] from here), brings up the PCIe
-    /// endpoint, opens IRQ57 as the relay and arms the PERSTn detector. Returns once the link
-    /// is up. `launched` shows that proc1 runs; the wait counts from this call, not from it.
+    /// reports ready (with `wait`, at most [`SCMI_READY_US`] from here) and decides, once for
+    /// the boot, whether proc1 serves: only if the report came by then and within
+    /// [`SCMI_DECIDE_US`] of now. proc1 enables its line on that decision and on no other.
+    /// Then brings up the PCIe endpoint, opens IRQ57 as the relay and arms the PERSTn
+    /// detector. Returns once the link is up. `launched` shows that proc1 runs; the wait counts
+    /// from this call, not from it.
     pub fn start(
         self,
         launched: rp1_rt::Launched,
@@ -498,7 +516,7 @@ impl<C: ServingCore> PrepareSteps for Rp1<C> {
     }
     fn failed(&mut self) {
         if C::PROC1 {
-            scmi::proc1::publish_failed(&scmi::proc1::HANDSHAKE, scmi::proc1::epoch());
+            scmi::proc1::publish_abort(&scmi::proc1::HANDSHAKE, scmi::proc1::epoch());
         }
     }
 }
@@ -551,19 +569,22 @@ mod relayed {
     impl StartSteps for Relayed<'_> {
         type NotReady = ScmiNotReady;
         fn install_scmi(&mut self) -> Result<(), ScmiNotReady> {
+            let h = &scmi::proc1::HANDSHAKE;
             let epoch = scmi::proc1::epoch();
-            let ready = || scmi::proc1::readiness(&scmi::proc1::HANDSHAKE, epoch);
-            let waited = Deadline::after(Duration::from_ticks(SCMI_READY_US))
-                .and_then(|end| self.wait.wait_until(end, ready));
-            let not_ready = match waited {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(refused)) => refused,
-                Err(crate::timer::Error::Timeout) => ScmiNotReady::Timeout,
-                Err(error) => ScmiNotReady::Wait(error),
-            };
-            // A proc1 that starts late must not serve without a link.
-            scmi::proc1::publish_failed(&scmi::proc1::HANDSHAKE, epoch);
-            Err(not_ready)
+            let end = Deadline::after(Duration::from_ticks(SCMI_READY_US));
+            let waited = end.and_then(|end| {
+                let reported = || scmi::proc1::readiness(h, epoch);
+                self.wait.wait_until(end, reported).map(drop)
+            });
+            let end = end.map_or(0, |end| end.instant().ticks());
+            // The epoch's one decision. Nothing runs between the TIMER read and the store, so
+            // proc1 sees a `Go` before its own deadline.
+            let verdict = rp1_rt::interrupt::__primask_free(|| {
+                let now = crate::timer::Timer::new().now().ticks();
+                scmi::proc1::decide(h, epoch, end, now, waited)
+            });
+            rp1_rt::send_event();
+            verdict
         }
         fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
             self.steps.bring_up()
@@ -949,9 +970,9 @@ mod tests {
         );
     }
 
-    /// Handover M6: every failed prepare tells proc1 (`failed`, which proc1's start waits for
+    /// Handover M6: every failed prepare tells proc1 (`Abort`, which proc1's start waits for
     /// next to the quiesce), once and as its last step; a prepare that succeeds does not.
-    /// proc1's side is `scmi::proc1::tests::proc1_does_not_wait_after_proc0_gave_up`.
+    /// proc1's side is `scmi::proc1::tests::a_failed_prepare_or_a_park_tells_proc1_at_once`.
     #[test]
     fn a_failed_prepare_tells_proc1() {
         type Case = (&'static str, fn(&mut Fake));

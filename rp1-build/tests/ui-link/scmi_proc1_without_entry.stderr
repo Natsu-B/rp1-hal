@@ -1,21 +1,21 @@
 error[E0277]: services.scmi core = "proc1" needs #[entry(proc1)]: proc1's SCMI server starts before its main
-   --> $GENERATED:244:64
+   --> $GENERATED:253:64
     |
-244 | const _: () = { fn check<T: __Proc1Entry>() {} let _ = check::<Proc1Resources>; };
+253 | const _: () = { fn check<T: __Proc1Entry>() {} let _ = check::<Proc1Resources>; };
     |                                                                ^^^^^^^^^^^^^^ unsatisfied trait bound
     |
 help: the trait `__Proc1Entry` is not implemented for `Proc1Resources`
-   --> $GENERATED:203:1
+   --> $GENERATED:208:1
     |
-203 | pub struct Proc1Resources { pub pins: Proc1Pins, pub irq: Proc1Irq,
+208 | pub struct Proc1Resources { pub pins: Proc1Pins, pub irq: Proc1Irq,
     | ^^^^^^^^^^^^^^^^^^^^^^^^^
 help: this trait has no implementations, consider adding one
-   --> $GENERATED:243:1
+   --> $GENERATED:252:1
     |
-243 | pub trait __Proc1Entry {}
+252 | pub trait __Proc1Entry {}
     | ^^^^^^^^^^^^^^^^^^^^^^
 note: required by a bound in `check`
-   --> $GENERATED:244:29
+   --> $GENERATED:253:29
     |
-244 | const _: () = { fn check<T: __Proc1Entry>() {} let _ = check::<Proc1Resources>; };
+253 | const _: () = { fn check<T: __Proc1Entry>() {} let _ = check::<Proc1Resources>; };
     |                             ^^^^^^^^^^^^ required by this bound in `check`
