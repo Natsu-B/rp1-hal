@@ -146,6 +146,7 @@ jobs:
           - { package: scmi-latency, name: boot-sram, features: --features boot-sram }
           - { package: scmi-relay-probe }
           - { package: irq-priority }
+          - { package: s1a-premises }
           - { package: shm-firmware, name: default }
           - { package: shm-firmware, name: none, features: --no-default-features }
           - { package: shm-firmware, name: i2c, features: --no-default-features --features i2c }
