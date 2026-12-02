@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Check and summarise the batches of one scmi-latency run.
 
-PASS needs every datum the bounds name. Missing data ends in UNPROVEN, a violated rule in FAIL.
+PASS needs every datum the bounds name. Missing coverage is UNPROVEN, ambiguous timing is
+UNDECIDED, and a violated rule is FAIL.
 """
 
 import argparse
 import json
+import math
 import re
 import statistics
 import struct
@@ -16,8 +18,9 @@ from pathlib import Path
 
 # The header words of src/shared.rs.
 MAGIC = int.from_bytes(b"SLAT", "little")
-HEADER_WORDS, RECORDS, REQUEST_WORDS, ALARM_WORDS = 32, 256, 8, 4
-LAYOUT = [MAGIC, 1, HEADER_WORDS, RECORDS, REQUEST_WORDS, RECORDS, ALARM_WORDS]
+HEADER_WORDS, RECORDS, REQUEST_WORDS, ALARM_WORDS = 32, 256, 9, 4
+LAYOUT = [MAGIC, 2, HEADER_WORDS, RECORDS, REQUEST_WORDS, RECORDS, ALARM_WORDS]
+LEGACY_LAYOUT = [MAGIC, 1, HEADER_WORDS, RECORDS, 8, RECORDS, ALARM_WORDS]
 STATE, MODE, PEER, BATCH, EDGE_BEGIN, EDGE_END = 7, 8, 9, 10, 11, 14
 STAMP_MIN, STAMP_MAX, ENTRIES57, BUSY57, REQUESTS = 17, 18, 19, 20, 21
 ENTRIES53, ENTRIES_ALARM, ARMS, MISSED = 22, 23, 24, 25
@@ -88,6 +91,7 @@ class Request:
     enter: int
     exit: int
     tick: int
+    elapsed: int | None = None
 
     @property
     def nested(self):
@@ -142,7 +146,7 @@ class Batch:
 
 
 def pack(header, requests, lost57, alarms, lost_alarm):
-    counts = [len(requests) // REQUEST_WORDS, lost57, len(alarms) // ALARM_WORDS, lost_alarm]
+    counts = [len(requests) // header[4], lost57, len(alarms) // ALARM_WORDS, lost_alarm]
     words = [*header, *counts, *requests, *alarms]
     return struct.pack(f"<{len(words)}I", *words)
 
@@ -151,20 +155,21 @@ def parse(data):
     if len(data) % 4:
         raise Bad("partial word")
     words = list(struct.unpack(f"<{len(data) // 4}I", data))
-    if len(words) < HEADER_WORDS + 4 or words[: len(LAYOUT)] != LAYOUT:
+    if len(words) < HEADER_WORDS + 4 or words[: len(LAYOUT)] not in (LAYOUT, LEGACY_LAYOUT):
         raise Bad("unexpected layout")
     header, rest = words[:HEADER_WORDS], words[HEADER_WORDS:]
     n57, lost57, n_alarm, lost_alarm = rest[:4]
     rest = rest[4:]
-    if len(rest) != n57 * REQUEST_WORDS + n_alarm * ALARM_WORDS:
+    request_words = header[4]
+    if len(rest) != n57 * request_words + n_alarm * ALARM_WORDS:
         raise Bad("record count does not match the length")
     requests, alarms = [], []
     for i in range(n57):
-        seq, head, a0, a1, flags, enter, leave, tick = rest[i * REQUEST_WORDS :][:REQUEST_WORDS]
+        seq, head, a0, a1, flags, enter, leave, tick, *coarse = rest[i * request_words :][:request_words]
         bits = flags & 1, flags >> 8 & 0xFF, flags >> 16 & 0xFF, flags >> 24
-        requests.append(Request(seq, head, (a0, a1), bool(bits[0]), *bits[1:], enter, leave, tick))
+        requests.append(Request(seq, head, (a0, a1), bool(bits[0]), *bits[1:], enter, leave, tick, *coarse))
     for i in range(n_alarm):
-        seq, target, enter, leave = rest[n57 * REQUEST_WORDS + i * ALARM_WORDS :][:ALARM_WORDS]
+        seq, target, enter, leave = rest[n57 * request_words + i * ALARM_WORDS :][:ALARM_WORDS]
         alarms.append(Alarm(seq & 0x7FFF_FFFF, bool(seq >> 31), target, enter, leave))
     return Batch(header, requests, alarms, lost57 + lost_alarm)
 
@@ -182,10 +187,12 @@ class Timeline:
         self.width = signed(hi - lo, 24)
         self.middle = lo + self.width / 2
         tick, lo, hi = header[EDGE_END : EDGE_END + 3]
-        end = lo + signed(hi - lo, 24) / 2
-        error = self.at(end, tick) - self.ticks(tick)
-        self.uncertainty = (self.width + signed(hi - lo, 24)) / 2
-        if self.width <= 0 or abs(error) > self.uncertainty:
+        end_width = signed(hi - lo, 24)
+        end = lo + end_width / 2
+        self.end_tick = self.ticks(tick)
+        self.uncertainty = self.width / 2
+        error = self.at(end, tick) - self.end_tick
+        if min(self.width, end_width, self.end_tick) <= 0 or abs(error) > (self.width + end_width) / 2:
             raise Bad(f"SysTick and timer disagree by {error} cycles")
 
     def ticks(self, tick):
@@ -196,6 +203,39 @@ class Timeline:
         coarse = self.ticks(tick)
         delta = cycle - self.middle - coarse
         return coarse + (delta + WRAP / 2) % WRAP - WRAP / 2
+
+
+    def stamp(self, cycle, lower, upper):
+        """Return the unique occurrence of a cycle stamp inside a coarse interval."""
+        if not 0 <= cycle < WRAP:
+            raise Bad(f"invalid SysTick stamp {cycle}")
+        offset = cycle - self.middle
+        first = offset + math.ceil((lower - offset) / WRAP) * WRAP
+        if first > upper:
+            raise Bad("IRQ57 cycle and tick disagree or stamps are out of order")
+        if first + WRAP <= upper:
+            return None
+        return first
+
+    def request_span(self, request, following):
+        lower = self.ticks(request.tick)
+        if request.elapsed is not None:
+            # Both coarse reads are outside the measured span, including any preemption.
+            upper = lower + (request.elapsed + 1) * CYCLES_PER_US
+            if request.elapsed == 0xFFFF_FFFF:
+                return None, None
+            if upper > self.end_tick + CYCLES_PER_US:
+                raise Bad("IRQ57 coarse stamps fall outside the batch")
+        elif following is not None:
+            # In the old layout the next IRQ or the stop edge bounds the exit.
+            upper = self.ticks(following.tick) + CYCLES_PER_US
+        else:
+            upper = self.end_tick
+        lower = max(lower, 0) - self.uncertainty
+        upper = min(upper, self.end_tick) + self.uncertainty
+        enter = self.stamp(request.enter, lower, upper)
+        leave = self.stamp(request.exit, lower if enter is None else enter, upper)
+        return enter, leave
 
 
 def percentile(values, rank):
@@ -233,6 +273,8 @@ class Run:
         self.meta = meta
         self.failures = []
         self.unproven = []
+        self.undecided = []
+        self.incomplete_occupancy = set()
         self.lines = []
         self.spans = defaultdict(list)  # (mode, peer, name) -> net cycles
         self.nested = defaultdict(list)
@@ -292,19 +334,34 @@ class Run:
         inside = defaultdict(list)
         for start, alarm in alarms:
             inside[alarm.seq].append((start, start + signed(alarm.exit - alarm.enter, 24)))
+        samples = []
+        previous = None
+        for i, request in enumerate(batch.requests):
+            following = batch.requests[i + 1] if i + 1 < len(batch.requests) else None
+            try:
+                start, end = timeline.request_span(request, following)
+                if start is None or end is None:
+                    self.undecided.append(f"{where}: IRQ57 entry {request.seq} has an ambiguous SysTick wrap")
+                    if mode == 0:
+                        self.incomplete_occupancy.add(peer)
+                    continue
+                if previous is not None and start < previous:
+                    raise Bad("IRQ57 spans overlap or are out of order")
+                previous = end
+                taken = sum(
+                    max(0, min(b, end) - max(a, start)) for a, b in inside[request.seq & 0x7FFF_FFFF]
+                )
+                net = end - start - stamp - taken
+                if net < 0:
+                    raise Bad("IRQ57 span is shorter than the stamp and nested time")
+            except Bad as error:
+                raise Bad(f"{where}: entry {request.seq}: {error}") from error
+            samples.append((request, start, end, net))
+
         spans, starts = [], {}
-        for request in batch.requests:
-            start = timeline.at(request.enter, request.tick)
-            end = start + signed(request.exit - request.enter, 24)
-            early = start - timeline.ticks(request.tick)
-            if not -timeline.width <= early <= 50 * CYCLES_PER_US:
-                raise Bad(f"{where}: IRQ57 cycle and tick disagree by {early}")
+        for request, start, end, net in samples:
             starts[request.seq] = start
             spans.append((start, end))
-            taken = sum(
-                max(0, min(b, end) - max(a, start)) for a, b in inside[request.seq & 0x7FFF_FFFF]
-            )
-            net = end - start - stamp - taken
             table = self.nested if request.nested else self.spans
             table[mode, peer, request.name].append(net)
             if mode == 0 and request.busy and not request.nested:
@@ -336,6 +393,10 @@ class Run:
                         self.phases[peer].add(int(position // PHASE_BIN))
 
     def uart(self, text):
+        irq_lines = re.findall(r"(?:^|[ \t])SCMI_LAT_IRQ\b([^\r\n]*)", text, re.MULTILINE)
+        inventory = sorted(line.strip() for line in irq_lines)
+        expected = [f"irq={irq} priority={priority} enabled=1" for irq, priority in ((26, 2), (53, 0), (57, 6))]
+        self.check(inventory == expected, "IRQ26/53/57 must be enabled at priorities 2/0/6")
         shared = dict(re.findall(r"SCMI_LAT_SHARED core=(\d) ([^\r\n]+)", text))
         ready = re.findall(r"SCMI_LAT_READY nonce=(\w+) boot_peer=(\d)", text)
         end = re.findall(r"SCMI_LAT_END nonce=(\w+) batches=(\d+)", text)
@@ -387,13 +448,20 @@ class Run:
         for title, table in (("span", self.spans), ("nested span", self.nested)):
             for (mode, peer, name), values in sorted(table.items()):
                 self.lines.append(f"{title} mode={mode} peer={PEERS.get(peer)} {name}: {summary(values)}")
-        for (peer, reads), values in sorted(self.rows.items()):
-            self.lines.append(f"row peer={PEERS.get(peer)} reads={reads}: {summary(values)}")
+        optional = {(peer, 6) for peer in IRQ57_BOUNDS} if bounds == "irq57" else set()
+        for peer, reads in sorted(self.rows.keys() | optional):
+            values = self.rows[peer, reads]
+            score = summary(values) if values else "n=0"
+            self.lines.append(f"row peer={PEERS.get(peer)} reads={reads}: {score}")
         for (peer, nested), values in sorted(self.latency.items()):
             self.lines.append(f"alarm peer={PEERS.get(peer)} overlap={int(nested)}: {summary(values)}")
         for peer, name in PEERS.items():
             self.overlap(peer, name)
-            self.lines.append(f"occupancy 1ms peer={name}: {self.occupancy[peer]:.0f} cycles")
+            used = self.occupancy[peer]
+            score = f"{used:.0f} cycles"
+            if peer in self.incomplete_occupancy:
+                score = f"UNDECIDED (known spans cover at least {score})"
+            self.lines.append(f"occupancy 1ms peer={name}: {score}")
         self.presence()
         if bounds == "irq57":
             self.irq57()
@@ -461,7 +529,11 @@ class Run:
 
     @property
     def verdict(self):
-        return "FAIL" if self.failures else "UNPROVEN" if self.unproven else "PASS"
+        if self.failures:
+            return "FAIL"
+        if self.undecided:
+            return "UNDECIDED"
+        return "UNPROVEN" if self.unproven else "PASS"
 
 
 def analyse(batches, uart, bounds, meta, final):
@@ -499,12 +571,14 @@ def main():
     print("\n".join(run.lines))
     for failure in run.failures:
         print(f"FAIL {failure}")
+    for text in run.undecided:
+        print(f"UNDECIDED {text}")
     for text in run.unproven:
         print(f"UNPROVEN {text}")
     boot = PEERS.get(run.boot_peer)
     rows = "none" if run.two_parents else "RATE_SET_two_parents"
     print(f"SCMI_LATENCY bounds={args.bounds} heavy={boot} unproven_rows={rows} result={run.verdict}")
-    return {"PASS": 0, "FAIL": 1, "UNPROVEN": 2}[run.verdict]
+    return {"PASS": 0, "FAIL": 1, "UNPROVEN": 2, "UNDECIDED": 2}[run.verdict]
 
 
 if __name__ == "__main__":

@@ -38,13 +38,14 @@ def tick(time):
 
 
 class Trace:
-    def __init__(self, peer=0):
+    def __init__(self, peer=0, legacy=False):
+        self.layout = a.LEGACY_LAYOUT if legacy else a.LAYOUT
         self.peer = peer  # condition of the boot batch
         self.batches = []
         self.seq = self.busy = self.alarms = 0
 
     def header(self, mode, peer, sequence, end):
-        words = [*a.LAYOUT, collect.STOPPED, mode, peer, sequence]
+        words = [*self.layout, collect.STOPPED, mode, peer, sequence]
         for edge in (0, end):
             lo = (ORIGIN + edge - EDGE_WIDTH // 2) % a.WRAP
             words += [tick(edge), lo, (lo + EDGE_WIDTH) % a.WRAP]
@@ -66,7 +67,10 @@ class Trace:
             args = (0, rate_clock) if header == RATE_SET else (i % 12, 0)
             flags = 1 | (int(nested) << 8) | ((10 << 24) if mode else 0)
             request = [self.seq - 1, header, *args, flags]
-            requests += [*request, cyc(time), cyc(time + length), tick(time - 30)]
+            end = time + length
+            requests += [*request, cyc(time), cyc(end), tick(time - 30)]
+            if self.layout == a.LAYOUT:
+                requests += [(tick(end + 10) - tick(time - 30)) % (1 << 32)]
             if mode == 1:
                 self.alarms += 1
                 offset = (self.seq * 53 % span) if phases is None else phases
@@ -92,6 +96,9 @@ class Trace:
             f"alarms={self.alarms} arms={self.alarms} missed=0 lost57=0 lost_alarm=0"
         )
         return (
+            "SCMI_LAT_IRQ irq=26 priority=2 enabled=1\r\n"
+            "SCMI_LAT_IRQ irq=53 priority=0 enabled=1\r\n"
+            "SCMI_LAT_IRQ irq=57 priority=6 enabled=1\r\n"
             f"SCMI_LAT_READY nonce={NONCE} boot_peer={self.peer} stamp_min=8 stamp_max=10\r\n"
             f"SCMI_LAT_SHARED core=0 {shared}\r\nSCMI_LAT_SHARED core=1 {shared}\r\n"
             f"SCMI_LAT_END nonce={NONCE} batches={len(self.batches)}\r\n"
@@ -303,6 +310,67 @@ class Analyse(unittest.TestCase):
         self.assertEqual(a.occupancy([(5, 10), (500_000, 500_001)]), 5)
         self.assertRegex(failures(full(gap=8_000), "irq57"), r"peer wfe: 2\d{4} cycles in 1 ms")
 
+    def test_long_irq57_is_measured_across_wraps(self):
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                trace = Trace(legacy=legacy)
+                length = a.WRAP // 2 + 1_000
+                trace.batch(0, 0, span=length, gap=length + 5_000, headers=[RATE_GET])
+                run = self.verdict(trace, "FAIL", "irq57")
+                self.assertEqual(run.spans[0, 0, "RATE_GET fixed"], [length])
+                self.assertEqual(run.occupancy[0], 1_000 * a.CYCLES_PER_US)
+
+    def test_legacy_irq57_a_whole_wrap_longer_is_undecided(self):
+        trace = Trace(legacy=True)
+        trace.batch(0, 0, span=a.WRAP + 1_000, gap=a.WRAP + 6_000, headers=[RATE_GET])
+        run = self.verdict(trace, "UNDECIDED", "irq57")
+        self.assertFalse(run.spans[0, 0, "RATE_GET fixed"])
+        self.assertIn("occupancy 1ms peer=wfe: UNDECIDED (known spans cover at least 0 cycles)", run.lines)
+
+    def test_v2_exit_bracket_that_spans_a_wrap_is_undecided(self):
+        trace = Trace()
+        trace.batch(0, 0, span=a.WRAP + 1_000, gap=2 * a.WRAP, headers=[RATE_GET])
+        self.assertIn("ambiguous SysTick wrap", self.verdict(trace, "UNDECIDED").undecided[0])
+
+    def test_a_saturated_timer_interval_is_undecided(self):
+        trace = Trace()
+        request, = trace.batch(0, 0, headers=[RATE_GET]).requests
+        request.elapsed = (1 << 32) - 1
+        self.assertIn("ambiguous SysTick wrap", self.verdict(trace, "UNDECIDED").undecided[0])
+
+    def test_v2_exit_tick_resolves_a_short_span_before_a_long_gap(self):
+        trace = Trace()
+        trace.batch(0, 0, gap=2 * a.WRAP, headers=[RATE_GET])
+        run = self.verdict(trace, "UNPROVEN", "irq57")
+        self.assertEqual(run.spans[0, 0, "RATE_GET fixed"], [1_000])
+
+    def test_v2_cycle_and_exit_tick_must_agree(self):
+        trace = Trace()
+        request, = trace.batch(0, 0, headers=[RATE_GET]).requests
+        request.elapsed = 0
+        self.assertIn("cycle and tick disagree", self.verdict(trace, "FAIL").failures[0])
+
+    def test_irq57_shorter_than_its_stamp_fails(self):
+        trace = Trace()
+        request, = trace.batch(0, 0, headers=[RATE_GET]).requests
+        request.exit = (request.enter + STAMP - 1) % a.WRAP
+        request.elapsed = 1
+        self.verdict(trace, "FAIL")
+
+    def test_irq_priorities_and_enables_are_required(self):
+        uart = self.good.uart()
+        for irq, priority in ((26, 2), (53, 0), (57, 6)):
+            line = f"SCMI_LAT_IRQ irq={irq} priority={priority} enabled=1"
+            for invalid in ("", line + "\r\n" + line, line[:-1] + "0",
+                            line.replace(f"priority={priority}", "priority=3")):
+                with self.subTest(irq=irq, invalid=invalid):
+                    self.verdict(self.good, "FAIL", "irq57", uart=uart.replace(line, invalid))
+
+    def test_a_zero_sample_apb_row_is_visible(self):
+        run = self.verdict(self.good, "PASS", "irq57")
+        self.assertIn("row peer=wfe reads=6: n=1 min=1000 p50=1000 p99=1000 max=1000", run.lines)
+        self.assertIn("row peer=sram reads=6: n=0", run.lines)
+
     def test_clock_disagreement_is_not_scored(self):
         for index, change in ((a.EDGE_END + 1, 200), (a.EDGE_BEGIN + 1, 20_000)):
             trace = Trace()
@@ -322,7 +390,7 @@ class Analyse(unittest.TestCase):
 
     def test_truncated_batch(self):
         with self.assertRaisesRegex(a.Bad, "record count"):
-            a.parse(a.pack([*a.LAYOUT, *[0] * 25], [0] * 8, 0, [], 0) + bytes(4))
+            a.parse(a.pack([*a.LAYOUT, *[0] * 25], [0] * a.REQUEST_WORDS, 0, [], 0) + bytes(4))
         with self.assertRaisesRegex(a.Bad, "layout"):
             a.parse(bytes(256))
 
@@ -345,7 +413,8 @@ class Analyse(unittest.TestCase):
 
 def raw(r):
     flags = r.busy | r.alarms << 8 | r.resets << 16 | r.delay << 24
-    return r.seq, r.header, *r.args, flags, r.enter, r.exit, r.tick
+    words = (r.seq, r.header, *r.args, flags, r.enter, r.exit, r.tick)
+    return words if r.elapsed is None else (*words, r.elapsed)
 
 
 class Firmware:
@@ -359,7 +428,7 @@ class Firmware:
         self.words[self.base + a.STATE] = collect.RUNNING
         self.words[self.base + a.PEER] = 1
         self.ring = self.base + a.HEADER_WORDS
-        self.alarms = self.ring + 3 + a.RECORDS * 8
+        self.alarms = self.ring + 3 + a.RECORDS * a.REQUEST_WORDS
         self.commands = []
 
     def __getitem__(self, index):
@@ -389,7 +458,7 @@ class Collect(unittest.TestCase):
         words, ring, alarms = firmware.words, firmware.ring, firmware.alarms
         words[ring : ring + 3] = [258, 255, 0]  # head, tail, lost
         for index, seq in ((255, 7), (0, 8), (1, 9)):
-            words[ring + 3 + index * 8] = seq
+            words[ring + 3 + index * a.REQUEST_WORDS] = seq
         words[alarms : alarms + 3] = [2, 1, 5]
         words[alarms + 3 + 4] = 0x8000_0009
         batch = a.parse(collect.Fixture(words).batch())
@@ -443,6 +512,7 @@ class Collect(unittest.TestCase):
         for name in ("RUNNING", "STOPPED", "DONE"):
             self.assertIn(f"pub const {name}: u32 = {getattr(collect, name)};", source)
         self.assertEqual(a.HEADER_WORDS, consts["COUNT"])
+        self.assertIn(f"const VERSION: u32 = {a.LAYOUT[1]};", source)
         self.assertIn(f"const RECORDS: usize = {a.RECORDS};", source)
         self.assertIn(f"pub requests: Ring<{a.REQUEST_WORDS}>", source)
         self.assertIn(f"pub alarms: Ring<{a.ALARM_WORDS}>", source)

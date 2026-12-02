@@ -37,7 +37,7 @@ pub const RUNNING: u32 = 1;
 pub const STOPPED: u32 = 2;
 pub const DONE: u32 = 3;
 const MAGIC: u32 = u32::from_le_bytes(*b"SLAT");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const RECORDS: usize = 256;
 /// Entries that may still arrive after a push reported the ring full.
 const RESERVE: u32 = 4;
@@ -86,7 +86,7 @@ impl<const W: usize> Ring<W> {
 #[repr(C)]
 pub struct Shared {
     header: [AtomicU32; word::COUNT],
-    pub requests: Ring<8>,
+    pub requests: Ring<9>,
     pub alarms: Ring<4>,
 }
 
@@ -103,7 +103,7 @@ impl Shared {
             (word::VERSION, VERSION),
             (word::HEADER_WORDS, word::COUNT as u32),
             (word::REQUEST_CAPACITY, RECORDS as u32),
-            (word::REQUEST_WORDS, 8),
+            (word::REQUEST_WORDS, 9),
             (word::ALARM_CAPACITY, RECORDS as u32),
             (word::ALARM_WORDS, 4),
         ] {
