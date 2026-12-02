@@ -785,6 +785,49 @@ fn two_registers_that_swap_between_their_reads_pass_once() {
 }
 
 #[test]
+fn generator_validation_handles_zero_max_hz() {
+    assert!(
+        !Generator {
+            max_hz: 0,
+            ..valid_generator()
+        }
+        .is_valid()
+    );
+}
+
+#[test]
+fn generator_validation_handles_zero_div_max() {
+    assert!(
+        !Generator {
+            div_max: 0,
+            ..valid_generator()
+        }
+        .is_valid()
+    );
+}
+
+#[test]
+fn generator_validation_handles_no_parents() {
+    assert!(
+        !Generator {
+            parents: &[],
+            ..valid_generator()
+        }
+        .is_valid()
+    );
+}
+
+fn valid_generator() -> Generator {
+    Generator {
+        ctrl: CLOCKS,
+        frac: false,
+        div_max: 1,
+        max_hz: 50_000_000,
+        parents: &[(0, Source::Xosc)],
+    }
+}
+
+#[test]
 fn no_table_is_driven_above_its_maximum_rate() {
     static PARENTS: [(u8, Source); 2] = [(0, Source::PllSys), (1, Source::Xosc)];
     let g = |max_hz, div_max| Generator {

@@ -169,8 +169,12 @@ impl Generator {
         (parent.hz().div_ceil(self.max_hz), self.div_max)
     }
 
-    /// Every parent has a legal divider. [`Server::new`] requires it of its table.
+    /// There is at least one parent and every parent has a legal divider.
+    /// [`Server::new`] requires it of its table.
     pub const fn is_valid(&self) -> bool {
+        if self.max_hz == 0 || self.parents.is_empty() {
+            return false;
+        }
         let mut i = 0;
         while i < self.parents.len() {
             let (lo, hi) = self.dividers(self.parents[i].1);
