@@ -42,21 +42,35 @@ STATIC
   `Launched` is a proof that proc1 left reset; it carries no time.
 - **Breaking. STATIC.** The SCMI names live in `rp1_hal::scmi`: `scmi::{ScmiState, ScmiStats,
   scmi_state}` replace `platform::{ScmiState, ScmiStats, scmi_state}`, next to `scmi::Scmi`.
-- **Lab only. STATIC, host-modelled; not run on hardware.** rp1-hal's feature
-  `unstable-scmi-proc1` is the serving-core switch until a declaration exists: proc1 serves SCMI
-  on IO_BANK1's line, and proc0's IRQ57 relays each request to it by forcing IO_BANK1
-  `PROC1_INTF` bit 0 (the R2-0 probe showed that force reaching proc1 on 2 of 2 cold boots). The
-  feature changes the platform API: `prepared.start(launched, &mut wait_timer)` waits at most
-  10 ms for proc1's server and fails with `InitError::ScmiNotReady` (LTSSM enable stays 0) if
-  proc1 refused the line or did not report; `sys.scmi` is then a `ScmiRelay` (`relays`, `state`,
-  `deferred`), and proc1's `Scmi::<Proc1>` has `stats` and `deferred`; proc1 starts its server
-  with `Scmi::<Proc1>::__start`, which also needs rp1-hal's `test-hooks` until the declaration
-  generates the call. Without the feature, the code that proc0's IRQ57 and IRQ53 reach is the
-  same as before after address normalisation, in every CI image (compared function by function;
-  panic locations may name other lines). The images themselves are not byte-identical, and the
-  start path (`prepare`, `start`) is not part of that comparison. The relay reads the force back
-  after setting it, as designed; that this spares an empty IRQ57 entry is HYP, and the hardware
-  run counts the empty entries.
+- **Breaking. STATIC, host-modelled; the relay image ran on hardware before this change, not
+  with it.** The declaration names the core that serves SCMI:
+  `[package.metadata.rp1.services] scmi = { core = "proc0" | "proc1", priority = 6 | 7 }`.
+  Omitted, it is `core = "proc0", priority = 6`: proc0's IRQ57 serves, as before. rp1-hal's
+  feature `unstable-scmi-proc1` and rp1-rt's `unstable-scmi-proc1` are removed; the declaration
+  is the only way to choose the core. proc0's IRQ57 names rp1-hal's server as before; with
+  `core = "proc1"` the generated code defines the relay (resident ISRAM) and proc1's server and
+  its linker script binds IRQ57 and proc1's IO_BANK1 line to them, and a parked proc1 also
+  keeps IO_BANK1's line serving. The platform types
+  carry the serving core: `platform::Token<C>`, `Prepared<C>`, `System<C>` with `C` =
+  `rp1_rt::Proc0` (the default type) or `rp1_rt::Proc1`. With `core = "proc1"`,
+  `prepared.start(launched, &mut p.wait_timer)` takes the `Launched` proof, so proc1 is launched
+  before it, waits at most 10 ms for proc1's server and fails with `InitError::ScmiNotReady`
+  (LTSSM enable stays 0) if proc1 refused the line or did not report; `sys.scmi` is a
+  `ScmiRelay` (`relays`, `state`, `deferred`). proc1's server starts before proc1's `main`, and
+  `p.scmi` of proc1 is `Result<Scmi<Proc1>, ScmiNotReady>` (`stats`, `deferred`):
+  `ScmiNotReady::Platform` when proc0's `prepare` failed, proc0 parked on a panic or fault
+  (rp1-rt's handlers) before the quiesce, or its `start` stopped waiting, which proc0 publishes,
+  so proc1 does not wait for the quiesce without end. With `core = "proc1"`
+  proc1's stack also gets the 768 B platform margin, a duplicate on proc1's line adds to the
+  empty-entry streak (a force that never drops ends in quarantine), and `priority = 7` puts the
+  serving line and the relay at 7. The build refuses `services.scmi` without
+  `clock.authority = "rp1"`, a priority other than 6 or 7, `core = "proc1"` without
+  `proc0.wait_timer` or without `#[entry(proc1)]`, and `services.platform` other than `"proc0"`
+  ([declaration](declaration-and-note.md#133-scmi-の担当コア)). `cargo rp1 check` prints
+  `services scmi=procN priority=P relay=…` from the new non-critical NOTE record SERVICES and
+  refuses vectors that do not match it. With the declaration omitted, the code that proc0's
+  IRQ57 and IRQ53 reach is the same as before after address normalisation, in every CI image;
+  the images are not byte-identical (the NOTE has the new record, the start path changed).
 - `#[rp1_rt::resident(isram)]` places a resident function first in `.isram` (both cores load
   it), and `#[rp1_rt::resident(shared)]` a `SharedSafe` static in `.shared`. `cargo rp1 check`
   also counts the functions resident code reaches through any number of direct calls and prints
