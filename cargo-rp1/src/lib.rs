@@ -436,15 +436,17 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     })
 }
 
-/// `services scmi=proc1 priority=6 relay=io_bank1.0`: the serving core, its priority and
-/// proc0's relay line (`none` when proc0 serves), as `cargo rp1 check` prints them.
+/// `services scmi=proc1 declared_priority=6 relay=io_bank1.0`: the serving core, the priority
+/// its declaration names and proc0's relay line (`none` when proc0 serves), as `cargo rp1
+/// check` prints them. The vectors are checked against the core and the relay; the priority is
+/// what the NOTE declares, which the image's IPR writes are not checked against.
 pub fn services_line(s: note::Services) -> String {
     let relay = match s.relay {
         None => "none".to_string(),
         Some((note::RelayLine::IoBank1, bit)) => format!("io_bank1.{bit}"),
     };
     format!(
-        "services scmi=proc{} priority={} relay={relay}",
+        "services scmi=proc{} declared_priority={} relay={relay}",
         s.scmi_core, s.scmi_priority
     )
 }
@@ -615,8 +617,20 @@ fn check_platform_vectors(
         )
         .into());
     }
+    let slot = |irq: usize| -> Result<u64> { Ok(u64::from(word(vectors, (16 + irq) * 4)? & !1)) };
+    // Without the platform both slots keep the default handler: no other handler may sit there.
+    if !installed[0] && (slot(53)? != default || slot(57)? != default) {
+        return Err(
+            "proc0's IRQ53 and IRQ57 hold neither the platform's handlers nor the default handler"
+                .into(),
+        );
+    }
     let proc1_serves = services.is_some_and(|s| s.scmi_core == 1);
-    let irq57 = u64::from(word(vectors, (16 + 57) * 4)? & !1);
+    let irq57 = slot(57)?;
+    let relay = file
+        .symbols()
+        .find(|s| s.name() == Ok("__rp1_scmi_relay"))
+        .map(|s| s.address() & !1);
     if installed[1] && within(irq57, 2, 0x1000_0000, 0x1000_2000) != proc1_serves {
         return Err(format!(
             "proc0's IRQ57 is the SCMI {}, but the declaration names proc{} as the serving core",
@@ -624,6 +638,9 @@ fn check_platform_vectors(
             u8::from(proc1_serves),
         )
         .into());
+    }
+    if installed[1] && proc1_serves && relay != Some(irq57) {
+        return Err("the declaration names proc1 as the SCMI serving core, but proc0's IRQ57 is not __rp1_scmi_relay".into());
     }
     let (irq, name) = PROC1_SCMI_VECTOR;
     let vector = u64::from(word(vectors, 512 + (16 + irq) * 4)? & !1);
@@ -1644,17 +1661,18 @@ mod tests {
                         check_irq_tables(&object::File::parse(bytes.as_slice()).unwrap(), &note);
                     let owned = (irq == 0 && gpio_irq)
                         || match core {
-                            0 => [19, 21, 26, 40, 50, 51, 53, 57].contains(&irq),
+                            0 => [19, 21, 26, 40, 50, 51].contains(&irq),
                             _ => [24, 27, 41, 43, 52].contains(&irq),
                         };
                     assert_eq!(result.is_ok(), owned, "proc{core} IRQ{irq}: {result:?}");
+                    // proc0's platform slots hold its handlers or the default, nothing else.
+                    let refusal = if core == 0 && matches!(irq, 53 | 57) {
+                        "neither the platform's handlers nor the default handler".into()
+                    } else {
+                        format!("proc{core} defines a handler")
+                    };
                     if let Err(error) = result {
-                        assert!(
-                            error
-                                .to_string()
-                                .contains(&format!("proc{core} defines a handler")),
-                            "{error}"
-                        );
+                        assert!(error.to_string().contains(&refusal), "{error}");
                     }
                 }
             }
@@ -1746,6 +1764,7 @@ mod tests {
             let symbols = [
                 ("__rp1_p0_PCIE_OUT", pcie),
                 ("__rp1_p0_PROC_MISC", v57),
+                ("__rp1_scmi_relay", isram),
                 ("__rp1_scmi_proc1_server", server1),
             ];
             let mut bytes = irq_elf_with(default, VECTOR_SECTION_BYTES, &symbols);
@@ -1763,12 +1782,12 @@ mod tests {
         let services = check(&proc0, sram, default).unwrap().unwrap();
         assert_eq!(
             services_line(services),
-            "services scmi=proc0 priority=6 relay=none"
+            "services scmi=proc0 declared_priority=6 relay=none"
         );
         let services = check(&proc1, isram, server1).unwrap().unwrap();
         assert_eq!(
             services_line(services),
-            "services scmi=proc1 priority=6 relay=io_bank1.0"
+            "services scmi=proc1 declared_priority=6 relay=io_bank1.0"
         );
         for (desc, v57, v1, error) in [
             (&proc0, isram, default, "IRQ57 is the SCMI relay"),
@@ -1784,6 +1803,105 @@ mod tests {
             let result = check(desc, v57, v1).unwrap_err().to_string();
             assert!(result.contains(error), "{result}");
         }
+    }
+
+    /// A descriptor whose SERVICES record is edited by hand, with the CRC made valid again.
+    fn edit_services(desc: &[u8], edit: impl FnOnce(&mut u16, &mut [u8])) -> Vec<u8> {
+        let mut out = desc.to_vec();
+        let mut at = 32;
+        loop {
+            let kind = u16::from_le_bytes([out[at], out[at + 1]]);
+            let len = u32::from_le_bytes(out[at + 4..at + 8].try_into().unwrap()) as usize;
+            if kind == note::SERVICES {
+                let mut flags = u16::from_le_bytes([out[at + 2], out[at + 3]]);
+                edit(&mut flags, &mut out[at + 8..at + 8 + len]);
+                out[at + 2..at + 4].copy_from_slice(&flags.to_le_bytes());
+                break;
+            }
+            at += (8 + len + 3) & !3;
+        }
+        let crc = note::crc32(&out[32..]);
+        out[20..24].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Hand-edited NOTE and ELF combinations that no declaration produces: a relay line or bit
+    /// other than the implemented one, a critical SERVICES record, an IRQ57 that is not the
+    /// relay itself when proc1 serves, and proc0's two platform slots on other handlers.
+    #[test]
+    fn scmi_checks_refuse_hand_edited_combinations() {
+        let note_of = |body: &str| {
+            let d: rp1_build::metadata::Declaration = toml::from_str(body).unwrap();
+            d.validate().unwrap();
+            rp1_build::wire::descriptor("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap()
+        };
+        let proc0 = note_of("");
+        let proc1 = note_of(
+            "[services]\nscmi={core='proc1'}\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nwait_timer='ALARM2'",
+        );
+        let (default, pcie, sram, relay, server1, other) = (
+            0x2000_0401,
+            0x2000_0501,
+            0x2000_0601,
+            0x1000_0041,
+            0x2000_0701,
+            0x1000_0081,
+        );
+        // The vectors, and the address of the symbols the image defines.
+        let check = |desc: &[u8],
+                     v53: u32,
+                     v57: u32,
+                     v1: u32,
+                     misc: u32|
+         -> std::result::Result<_, String> {
+            let note = Note::parse(desc).map_err(|e| format!("{e:?}"))?;
+            let symbols = [
+                ("__rp1_p0_PCIE_OUT", pcie),
+                ("__rp1_p0_PROC_MISC", misc),
+                ("__rp1_scmi_relay", relay),
+                ("__rp1_scmi_proc1_server", server1),
+            ];
+            let mut bytes = irq_elf_with(default, VECTOR_SECTION_BYTES, &symbols);
+            for (offset, vector) in [
+                ((16 + 53) * 4, v53),
+                ((16 + 57) * 4, v57),
+                (512 + 17 * 4, v1),
+            ] {
+                let at = ELF_HEADER_BYTES + offset;
+                bytes[at..at + 4].copy_from_slice(&vector.to_le_bytes());
+            }
+            check_irq_tables(&object::File::parse(bytes.as_slice()).unwrap(), &note)
+                .map_err(|e| e.to_string())
+        };
+        check(&proc1, pcie, relay, server1, relay).unwrap();
+        check(&proc0, pcie, sram, default, sram).unwrap();
+        check(&proc0, default, default, default, sram).unwrap();
+        let relay_bit = |bit| edit_services(&proc1, |_, v| v[5] = bit);
+        let critical = edit_services(&proc1, |flags, _| *flags = 1);
+        let cases = [
+            (
+                "relay bit 1",
+                check(&relay_bit(1), pcie, relay, server1, relay),
+            ),
+            (
+                "relay bit 31",
+                check(&relay_bit(31), pcie, relay, server1, relay),
+            ),
+            ("critical", check(&critical, pcie, relay, server1, relay)),
+            // IRQ57 at another ISRAM function that the platform alias also names.
+            ("not the relay", check(&proc1, pcie, other, server1, other)),
+            // proc0 serves, and both platform slots hold other valid handlers.
+            (
+                "both elsewhere",
+                check(&proc0, other, other | 0x100, default, sram),
+            ),
+            (
+                "one elsewhere",
+                check(&proc0, default, other, default, sram),
+            ),
+        ];
+        let accepted: Vec<_> = cases.iter().filter(|(_, r)| r.is_ok()).collect();
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
     }
 
     #[test]
