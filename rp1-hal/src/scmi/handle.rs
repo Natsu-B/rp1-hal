@@ -49,11 +49,11 @@ impl Scmi<rp1_rt::Proc1> {
     /// `priority`, with proc1's waits bounded by `wait` ([`super::proc1`]): waits in WFE until
     /// proc0's `prepare` has quiesced the endpoint, then, on a cold start, checks the line
     /// (refused with [`ScmiNotReady::RelayLineBusy`] if bank 1's `PROC1_INTE` is set or a force
-    /// other than the relay's is up, which proc0's `start` reports in turn), clears the channel,
-    /// installs the server with zero votes and reports ready. It enables the line and publishes
-    /// Serving only when proc0's `start` decides that proc1 serves; otherwise it returns
-    /// [`ScmiNotReady::Platform`] or [`ScmiNotReady::Timeout`]. Linux sees RP1 only after proc0's
-    /// `start` enabled the relay.
+    /// other than the relay's is up, which proc0's `start` reports in turn). After reporting
+    /// ready it waits for Go before clearing the channel, installing the server with zero votes,
+    /// publishing Serving and enabling the line. It reports the IRQ armed before proc0 attempts
+    /// the link. Abort or a missing decision returns [`ScmiNotReady::Platform`] or
+    /// [`ScmiNotReady::Timeout`], respectively.
     ///
     /// # Safety
     /// Only the generated `Proc1Resources::new` of an image whose declaration names proc1 as

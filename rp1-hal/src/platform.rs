@@ -20,13 +20,12 @@
 //!    Requests that arrive before IRQ57 is enabled wait in the mailbox.
 //!    When the declaration names proc1 as the SCMI serving core (`services.scmi.core =
 //!    "proc1"`, type parameter [`ServingCore`] = [`rp1_rt::Proc1`]), `prepare` ends by
-//!    publishing that the endpoint is quiesced, proc1's generated start clears the channel and
-//!    installs the server, and this step waits (with proc0's wait timer, 10 ms from the entry
-//!    into `start`) until proc1 reports it ready, then decides once whether proc1 serves
-//!    (`scmi::proc1`): proc1 enables its line only on that decision. A refusal, no report or a
-//!    late decision fails `start` with [`InitError::ScmiNotReady`] and LTSSM enable stays 0.
-//!    A failed `prepare` or a park also tells proc1, which then does not serve; a proc0 that
-//!    stops without a word costs proc1 one of its own deadlines.
+//!    publishing that the endpoint is quiesced. proc1 checks its line and reports ready.
+//!    proc0 waits up to [`SCMI_READY_US`] from entry into `start` for this report and decides
+//!    once, Go or Abort. On Go, proc1 clears the channel, installs and arms the server, then
+//!    reports completion. proc0 must observe that report before [`SCMI_ARM_US`] elapses from
+//!    the decision's TIMER sample. A refusal or failed wait returns [`InitError::ScmiNotReady`]
+//!    with LTSSM and the relay disabled.
 //! 7. Endpoint bring-up: PERSTn wait (up to 20 s), core alive, DBI, LTSSM enable, link.
 //! 8. SYSCFG reset released.
 //! 9. Publish SCMI Serving with zero requests, then enable proc0 IRQ57 at the declared SCMI
@@ -177,16 +176,15 @@ pub enum InitError<N = core::convert::Infallible> {
         monitor2: u32,
     },
     Quiesce(ColdError),
-    /// proc1, the declared SCMI serving core, did not report its server serving.
+    /// The startup handshake with proc1, the declared SCMI serving core, failed.
     ScmiNotReady(N),
     Endpoint(ColdError),
     Syscfg(ColdError),
 }
 
-/// Why proc1's SCMI server is not serving, when the declaration names proc1 as the serving core:
-/// on proc0 at step 6 of `start` (the link stays down: LTSSM enable is 0), on proc1 in
-/// `Proc1Resources::scmi`. Both cores see the same outcome: proc1 serves exactly when proc0's
-/// `start` lets the link up.
+/// A failure during startup with proc1 declared as the SCMI serving core.
+/// On proc0 this stops `start` at step 6, with LTSSM and the relay disabled.
+/// proc1 reports its own failure through `Proc1Resources::scmi`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScmiNotReady {
     /// On proc0: proc1 reported neither ready nor a refusal by [`SCMI_READY_US`] after the
@@ -194,6 +192,9 @@ pub enum ScmiNotReady {
     /// proc1: it did not observe the quiesce before its [`SCMI_QUIESCE_WAIT_US`] deadline,
     /// or proc0 did not decide in time.
     Timeout,
+    /// On proc0: Go was published, but this epoch's arm report was not observed before
+    /// [`SCMI_ARM_US`] elapsed. proc1 may still arm on the closed link.
+    ArmTimeout,
     /// proc1 refused the line: IO_BANK1 `PROC1_INTE` was not 0, a force other than the relay's
     /// was set, or the relay's force did not clear. The values proc1 read.
     RelayLineBusy { inte: u32, intf: u32, ints: u32 },
@@ -214,6 +215,11 @@ pub const SCMI_READY_US: u32 = 10_000;
 /// stops waiting for the decision 1 ms later. `start` must follow `prepare` closely when proc1
 /// was launched first.
 pub const SCMI_DECIDE_US: u32 = 10_000;
+
+/// Time in µs from proc0's Go decision TIMER sample to observe proc1's armed report.
+/// Allows the 1 ms Go visibility premise plus 2 ms for completion. The R2-0 probe's
+/// 59 µs launch-to-entry time is a sizing reference (HW), and the new path is unmeasured (HYP).
+pub const SCMI_ARM_US: u32 = 3_000;
 
 /// proc1 must observe the endpoint quiesce before this many µs elapse from its start.
 pub const SCMI_QUIESCE_WAIT_US: u32 = 1_000_000;
@@ -289,13 +295,19 @@ impl Prepared<rp1_rt::Proc0> {
 }
 
 impl Prepared<rp1_rt::Proc1> {
-    /// Runs steps 6–11 of this module with proc1 serving SCMI: waits until proc1's server
-    /// reports ready (with `wait`, at most [`SCMI_READY_US`] from here) and decides, once for
-    /// the boot, whether proc1 serves: only if the report came by then and within
-    /// [`SCMI_DECIDE_US`] of now. proc1 enables its line on that decision and on no other.
-    /// Then brings up the PCIe endpoint, opens IRQ57 as the relay and arms the PERSTn
-    /// detector. Returns once the link is up. `launched` shows that proc1 runs; the wait counts
-    /// from this call, not from it.
+    /// Runs steps 6–11 of platform startup with proc1 serving SCMI. The READY wait
+    /// ([`SCMI_READY_US`]) starts at this call. `launched` proves proc1 was launched.
+    /// proc0 decides Go once if READY arrived by that deadline and is within
+    /// [`SCMI_DECIDE_US`] of the decision.
+    ///
+    /// Success means proc1's server reported its line armed for this boot before proc0
+    /// attempted the link. proc0 brings up the endpoint, opens IRQ57 as the relay and
+    /// arms the PERSTn detector before returning. If proc1 later dies, Linux sees SCMI
+    /// timeouts. proc0 never answers in its place.
+    ///
+    /// If the arm report misses [`SCMI_ARM_US`], this returns
+    /// `InitError::ScmiNotReady(ScmiNotReady::ArmTimeout)` with LTSSM and the relay disabled.
+    /// Go remains in effect. A later proc1 arm leaves the server unreachable from Linux.
     pub fn start(
         self,
         launched: rp1_rt::Launched,
@@ -578,12 +590,13 @@ mod relayed {
             let end = end.map_or(0, |end| end.instant().ticks());
             // Complete the store before unmasking. proc1's horizon assumes visibility within
             // 1 ms of this masked TIMER read.
-            rp1_rt::interrupt::__primask_free(|| {
+            let decided_at = rp1_rt::interrupt::__primask_free(|| {
                 let now = crate::timer::Timer::new().now().ticks();
                 let verdict = scmi::proc1::decide(h, epoch, end, now, waited);
                 rp1_rt::send_event();
-                verdict
-            })
+                verdict.map(|()| now)
+            })?;
+            scmi::proc1::wait_for_arm(self.wait, h, epoch, decided_at)
         }
         fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {
             self.steps.bring_up()
@@ -601,7 +614,7 @@ mod relayed {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
     use std::{format, vec::Vec};
@@ -664,8 +677,9 @@ mod tests {
         h1_violated: bool,
         authority: Result<(), Error>,
         quiesce: Result<(), ColdError>,
-        /// What step 6 returns: `Err` when proc1 serves and did not report ready.
+        /// What step 6 returns when proc1 serves.
         scmi: Result<(), ScmiNotReady>,
+        link_timeout: bool,
         monitor2_reads: u32,
     }
 
@@ -680,6 +694,7 @@ mod tests {
                 authority: Ok(()),
                 quiesce: Ok(()),
                 scmi: Ok(()),
+                link_timeout: false,
                 monitor2_reads: 0,
             }
         }
@@ -723,6 +738,9 @@ mod tests {
             assert!(!self.ltssm, "bring-up starts with LTSSM enable off");
             self.trace.push(Ev::BringUp);
             self.ltssm = true;
+            if self.link_timeout {
+                return Err(ColdError::LinkTimeout(0));
+            }
             self.link = true;
             Ok((PERSTN_US, LINK_US, UP))
         }
@@ -904,14 +922,36 @@ mod tests {
         assert!(f.h1_violated, "only reachable if H1 is false");
     }
 
-    /// Design §6.2 (`ltssm_waits_for_the_scmi_owner`): when proc1 serves and does not report
-    /// ready (refused, or no report by the deadline), start stops at step 6: LTSSM enable stays
-    /// 0, so Linux never reaches the channel, and IRQ57 and the detector stay off. proc1's side
-    /// is `scmi::proc1::tests::proc0_sees_ready_only_after_the_whole_start`.
+    pub(crate) fn assert_relayed_start(scmi: Result<(), ScmiNotReady>, link_timeout: bool) {
+        let mut f = Fake::cold();
+        f.scmi = scmi;
+        f.link_timeout = link_timeout;
+        let result = f.run();
+        assert!(f.has(Ev::Quiesced));
+        assert_eq!(f.has(Ev::BringUp), scmi.is_ok());
+        assert_eq!(f.ltssm, scmi.is_ok());
+        let link_up = scmi.is_ok() && !link_timeout;
+        assert_eq!(f.link, link_up, "Linux needs a link to reach the channel");
+        assert_eq!(f.has(Ev::EnableScmi), link_up);
+        assert_eq!(f.has(Ev::ArmPerstn), link_up);
+        match scmi {
+            Err(reason) => assert_eq!(result.unwrap_err(), InitError::ScmiNotReady(reason)),
+            Ok(()) if link_timeout => {
+                assert_eq!(
+                    result.unwrap_err(),
+                    InitError::Endpoint(ColdError::LinkTimeout(0))
+                );
+            }
+            Ok(()) => assert!(result.is_ok()),
+        }
+    }
+
+    /// Design §6.2: a failed startup handshake leaves LTSSM and IRQ57 off.
     #[test]
     fn start_waits_for_proc1() {
         for reason in [
             ScmiNotReady::Timeout,
+            ScmiNotReady::ArmTimeout,
             ScmiNotReady::RelayLineBusy {
                 inte: 1,
                 intf: 0,
@@ -919,12 +959,7 @@ mod tests {
             },
             ScmiNotReady::Wait(crate::timer::Error::Masked),
         ] {
-            let mut f = Fake::cold();
-            f.scmi = Err(reason);
-            assert_eq!(f.run().unwrap_err(), InitError::ScmiNotReady(reason));
-            assert_eq!(f.trace.last(), Some(&Ev::ScmiReset));
-            assert!(f.has(Ev::Quiesced));
-            assert!(!f.ltssm && !f.link);
+            assert_relayed_start(Err(reason), false);
         }
     }
 

@@ -61,11 +61,16 @@ STATIC
   masked from its TIMER read through the decision store and DSB/SEV, whether proc1 serves: only
   if the report (stamped
   with the shared TIMER) came by that deadline and the decision falls within
-  `SCMI_DECIDE_US` of it. Otherwise it fails with `InitError::ScmiNotReady` (LTSSM enable
-  stays 0); `sys.scmi` is a `ScmiRelay` (`relays`, `state`, `deferred`). proc1's server starts
-  before proc1's `main` and enables its line only on proc0's decision, so proc1 serves exactly
-  when the link comes up. `p.scmi` of proc1 is `Result<Scmi<Proc1>, ScmiNotReady>` (`stats`,
-  `deferred`): `ScmiNotReady::Platform` when proc0's `prepare` failed, proc0 parked on a panic
+  `SCMI_DECIDE_US` of it. Abort returns `InitError::ScmiNotReady` and leaves LTSSM disabled.
+  After Go, proc1 clears the channel, installs the server, enables its IRQ and publishes an
+  arm report for the boot epoch. Success means proc0 observed the
+  report before attempting PCIe bring-up. If it misses the 3 ms arm deadline from the Go
+  decision's TIMER sample, `start` returns `InitError::ScmiNotReady(ScmiNotReady::ArmTimeout)`
+  with LTSSM and the relay disabled. Go remains valid, so proc1 can arm later on the closed
+  link. After successful startup, a dead proc1 leaves Linux with SCMI timeouts. proc0 serves
+  only as a relay (`sys.scmi: ScmiRelay`: `relays`, `state`, `deferred`). The arm deadline
+  is unmeasured on hardware. `p.scmi` of proc1 is `Result<Scmi<Proc1>, ScmiNotReady>`
+  (`stats`, `deferred`): `ScmiNotReady::Platform` when proc0's `prepare` failed, proc0 parked on a panic
   or fault before deciding, or proc0 decided not to; `ScmiNotReady::Timeout` if proc1 missed the
   `SCMI_QUIESCE_WAIT_US` (1 s) observation deadline or proc0 did not decide in time. proc1 bounds these
   waits with its own `wait_timer`, so a proc0 that stops without notifying (HardFault,

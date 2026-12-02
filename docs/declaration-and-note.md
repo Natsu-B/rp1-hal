@@ -285,13 +285,17 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
   その区間はそのコアの優先度 6 のアプリ線も待たせる。
 - proc1 のサーバーは proc1 の `main` の前（生成した `Proc1Resources::new` の中）で始まる。proc0 の `prepare` が
   エンドポイントを quiesce するまで WFE で待ち（proc1 の `wait_timer` で最大 `SCMI_QUIESCE_WAIT_US` = 1 s）、
-  線を検査し、channel を消してサーバーを入れ、線は**無効のまま**、共有 TIMER の時刻を付けて ready を公開する。
+  線を検査する。線は**無効のまま**、共有 TIMER の時刻を付けて ready を公開する。
   proc0 の `start` だけが、その起動回（epoch）について一度だけ決める（`rp1_hal::scmi` の `decide`）: proc1 が
   `start` の期限（入ってから 10 ms）までに ready を出し、かつ決める時点がその ready から `SCMI_DECIDE_US`
-  = 10 ms 以内なら Go、それ以外は Abort。TIMER の読みと決定の store の間は PRIMASK で割り込みを止める。
-  proc1 は Go のときだけ Serving を公開して線を有効にする。proc1 は決定を ready + 10 ms + 1 ms まで待ち、
-  その後にもう一度だけ読む（その時刻より後に proc0 が Go を書くことはない）ので、両コアの結果は必ず一致する:
-  proc1 が処理する ⇔ proc0 の `start` がリンクを上げる。proc0 の `prepare` 失敗と、決定前の panic・fault
+  = 10 ms 以内なら Go、それ以外は Abort。TIMER の読みから決定の store と DSB、SEV まで PRIMASK で割り込みを止める。
+  proc1 は決定を ready + 10 ms + 1 ms まで待ち、最後にもう一度読む。Go を受けると channel を消してサーバーを入れ、
+  Serving を公開して線を有効にする。DSB で ISER 書き込みを完了してから、同じ epoch の armed を公開し、DSB、SEV で通知する。
+  proc0 は決定時の TIMER 値から `SCMI_ARM_US` = 3 ms 未満で armed を確認してからリンクの立ち上げを始める（STATIC）。
+  期限切れは `ScmiNotReady::ArmTimeout` で、LTSSM と中継は無効のまま。Go は有効なので proc1 が後から線を有効にできるが、
+  Linux から要求は届かない。起動成功後に proc1 が停止して処理不能になれば、Linux は SCMI のタイムアウトを受ける。
+  proc0 の役割は中継。3 ms は Go の可視化 1 ms と完了 2 ms の見積もり（HYP、実機未確認）。
+  proc0 の `prepare` 失敗と、決定前の panic・fault
   （rp1-rt の既定のハンドラ、生成した park 経路）は Abort を公開し、proc1 はすぐ `Err(ScmiNotReady::Platform)`
   で `main` に入る。通知できない止まり方（HardFault、スタック・PC の fault、`status::stop`、独自の panic
   ハンドラ、ハング）では、proc1 は自分の期限で `Err(ScmiNotReady::Timeout)` になる（待ち続けない）。
