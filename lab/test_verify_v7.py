@@ -340,6 +340,12 @@ class V7Fixtures(unittest.TestCase):
         for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED), ("legacy", PROBED)):
             self.rejects(fixture, uart0 + fault + "\n", "fault marker")
 
+    def test_fault_detection_still_rejects_panicked_lines(self):
+        message = "proc0 panicked at example.rs:42\n"
+        self.peripherals_fail(CUT + [(CUT[-1][0], message.encode())], "fault marker")
+        for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED), ("legacy", PROBED)):
+            self.rejects(fixture, uart0 + message, "fault marker")
+
     def test_probe_before_platform_init_counts_as_duplicate(self):
         first, *_ = PROBES.splitlines(keepends=True)
         self.rejects("startup-probes", first + PROBED, "found 2")

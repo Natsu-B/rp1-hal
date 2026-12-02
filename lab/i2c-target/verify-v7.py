@@ -21,7 +21,7 @@ QUEUE = ("proc0 received ", "42")
 HELLO = "hello from RP1 proc0"
 BOOT_MARKERS = (HELLO, START[0])
 # A reset can splice a named exception onto a cut line.
-FAULT = re.compile(r"EXAMPLE_FAIL|STALL|HardFault|MemManage|BusFault|UsageFault|\b(?:panic|fault)\b", re.I)
+FAULT = re.compile(r"EXAMPLE_FAIL|STALL|HardFault|MemManage|BusFault|UsageFault|panic|\bfault\b", re.I)
 # The first client starts at least this long after the capture received PLAT_INIT.
 LATE_OPEN_S = 10
 OPEN_MARGIN_S = 1
