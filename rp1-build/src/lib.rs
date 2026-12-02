@@ -363,45 +363,79 @@ fn scmi_priority(d: &metadata::Declaration) -> &'static str {
 }
 
 /// The code of the declared serving core (`services.scmi.core`) besides rp1-hal's IRQ57 server:
-/// what a parked core does for SCMI besides promoting IRQ57 (rp1-rt's `__rp1_scmi_park`, empty
-/// when proc0 serves, so that LTO folds it away; when proc1 serves, a parked proc1 promotes its
-/// line and a parked proc0 tells a waiting proc1 that `prepare` will not finish), and when
-/// proc1 serves, the relay and proc1's server as resident functions (never inlined into a caller: a lab fixture that wraps a vector
-/// calls it), whose bodies are rp1-hal's, and the check that proc1 has an entry.
-fn scmi_code(d: &metadata::Declaration) -> String {
-    let mut s = String::from(
-        "/// What a parked core does for SCMI besides IRQ57 (rp1-rt).\n#[doc(hidden)]\n#[unsafe(no_mangle)]\nunsafe fn __rp1_scmi_park() {",
-    );
+/// what a parked core does for SCMI besides promoting IRQ57 (rp1-rt's `__rp1_scmi_park`), and,
+/// when proc1 serves, the relay and proc1's server as resident functions whose bodies are
+/// rp1-hal's, and the check that proc1 has an entry.
+fn scmi_code(d: &metadata::Declaration) -> &'static str {
     if d.scmi_core() == 1 {
-        s.push_str(
-            "\nif ::rp1_rt::status::__core() != 0 { unsafe { ::rp1_rt::interrupt::__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8) } } else { unsafe { ::rp1_hal::scmi::__vector::proc0_parked() } }\n}\n\
-             #[unsafe(export_name = \"__rp1_scmi_relay\")]\n#[::rp1_rt::resident(isram)]\n\
-             unsafe extern \"C\" fn relay_handler() { unsafe { ::rp1_hal::scmi::__vector::proc0_relay() } }\n\
-             #[unsafe(export_name = \"__rp1_scmi_proc1_server\")]\n#[::rp1_rt::resident]\n#[inline(never)]\n\
-             unsafe extern \"C\" fn io_bank1_handler() { unsafe { ::rp1_hal::scmi::__vector::proc1_server() } }\n\
-             /// `#[entry(proc1)]` implements it: proc1's SCMI server starts in its generated resources.\n\
-             #[doc(hidden)]\n\
-             #[diagnostic::on_unimplemented(message = \"services.scmi core = \\\"proc1\\\" needs #[entry(proc1)]: proc1's SCMI server starts before its main\")]\n\
-             pub trait __Proc1Entry {}\n\
-             const _: () = { fn check<T: __Proc1Entry>() {} let _ = check::<Proc1Resources>; };\n",
-        );
+        SCMI_PROC1
     } else {
-        s.push_str("}\n#[doc(hidden)]\npub trait __Proc1Entry {}\n");
+        SCMI_PROC0
     }
-    s
 }
+
+// Empty when proc0 serves, so that LTO folds the park's call away.
+const SCMI_PROC0: &str = r#"
+/// What a parked core does for SCMI besides IRQ57 (rp1-rt): nothing when proc0 serves.
+#[doc(hidden)]
+#[unsafe(no_mangle)]
+unsafe fn __rp1_scmi_park() {}
+#[doc(hidden)]
+pub trait __Proc1Entry {}
+"#;
+
+// The handlers are never inlined into a caller: a lab fixture that wraps a vector calls them.
+const SCMI_PROC1: &str = r#"
+/// What a parked core does for SCMI besides IRQ57 (rp1-rt).
+#[doc(hidden)]
+#[unsafe(no_mangle)]
+unsafe fn __rp1_scmi_park() {
+    if ::rp1_rt::status::__core() != 0 {
+        // proc1 keeps its server's line serving.
+        unsafe { ::rp1_rt::interrupt::__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8) }
+    } else {
+        // proc0 tells a waiting proc1 that this epoch's start will not finish.
+        unsafe { ::rp1_hal::scmi::__vector::proc0_parked() }
+    }
+}
+
+#[unsafe(export_name = "__rp1_scmi_relay")]
+#[::rp1_rt::resident(isram)]
+unsafe extern "C" fn relay_handler() {
+    unsafe { ::rp1_hal::scmi::__vector::proc0_relay() }
+}
+
+#[unsafe(export_name = "__rp1_scmi_proc1_server")]
+#[::rp1_rt::resident]
+#[inline(never)]
+unsafe extern "C" fn io_bank1_handler() {
+    unsafe { ::rp1_hal::scmi::__vector::proc1_server() }
+}
+
+/// `#[entry(proc1)]` implements it: proc1's SCMI server starts in its generated resources.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "services.scmi core = \"proc1\" needs #[entry(proc1)]: proc1's SCMI server starts before its main"
+)]
+pub trait __Proc1Entry {}
+const _: () = {
+    fn check<T: __Proc1Entry>() {}
+    let _ = check::<Proc1Resources>;
+};
+"#;
 
 /// The SCMI vectors of the declared serving core. rp1-hal names proc0's IRQ57 handler, the
 /// server, `__rp1_p0_PROC_MISC`, as before the declaration existed, so the default images keep
 /// its code. When proc1 serves, these assignments bind IRQ57 to the generated relay (resident
 /// ISRAM) and proc1's IO_BANK1 line to proc1's server; a linker-script assignment takes
-/// precedence over the object's definition, and the unreferenced server is not linked. `cargo rp1 check` checks the
-/// result against the NOTE's SERVICES record.
+/// precedence over the object's definition, and the unreferenced server is not linked.
+/// `cargo rp1 check` checks the result against the NOTE's SERVICES record.
 fn scmi_vectors(d: &metadata::Declaration) -> &'static str {
     if d.scmi_core() == 1 {
-        "/* services.scmi core = \"proc1\": proc0's IRQ57 relays, proc1's IO_BANK1 serves. */\n\
-         __rp1_p0_PROC_MISC = __rp1_scmi_relay;\n\
-         __rp1_p1_IO_BANK1 = __rp1_scmi_proc1_server;\n"
+        r#"/* services.scmi core = "proc1": proc0's IRQ57 relays, proc1's IO_BANK1 serves. */
+__rp1_p0_PROC_MISC = __rp1_scmi_relay;
+__rp1_p1_IO_BANK1 = __rp1_scmi_proc1_server;
+"#
     } else {
         ""
     }
@@ -937,7 +971,7 @@ fn resources(
     if let Some(log) = &d.log {
         s.push_str(&format!("pub mod log {{\n#[unsafe(link_section=\".shared\")] static LOGGER: ::rp1_hal::logging::Logger = unsafe {{ ::rp1_hal::logging::Logger::new() }};\npub fn init(core: &mut ::rp1_rt::Proc0) -> Result<(),::rp1_hal::Error> {{ LOGGER.init(core,::rp1_hal::fugit::HertzU32::from_raw({})) }}\npub fn write(args: ::core::fmt::Arguments<'_>) -> ::core::fmt::Result {{ LOGGER.write(args) }}\npub fn dropped() -> u32 {{ ::rp1_hal::logging::dropped() }}\n}}\n",log.baudrate));
     }
-    s.push_str(&scmi_code(d));
+    s.push_str(scmi_code(d));
     s.push_str("}\n");
     Ok(s)
 }
