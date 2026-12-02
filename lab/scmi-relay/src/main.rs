@@ -6,7 +6,8 @@
 //!
 //! The wrappers replace the two vectors at run time, so the measured handlers are the product's.
 //! Failure rows: proc1 holds its server line for a number of ms with `Scmi::deferred` (beyond
-//! the budget, on purpose), or stops its thread.
+//! the budget, on purpose), or stops its thread; proc0 sets the relay's force without end, as a
+//! force whose clear does not take (the server's quarantine, handover M5).
 #![no_std]
 #![no_main]
 
@@ -33,13 +34,17 @@ const STOP: u32 = 0x5242_0200;
 const HOLD: u32 = 0x5242_0300;
 const HALT1: u32 = 0x5242_0400;
 const COUNTS: u32 = 0x5242_0500;
+const STUCK: u32 = 0x5242_0600;
 const KIND: u32 = 0xffff_ff00;
 const ARGUMENT: u32 = 0xff;
 
 const SHMEM: usize = scmi::SHMEM;
 const PROC_EVENTS: *const u32 = 0x4000_8008 as *const u32;
-/// IO_BANK1 PROC1_INTF: the relay's force.
+/// IO_BANK1 PROC1_INTF: the relay's force, and its SET alias.
 const FORCE: *const u32 = 0x400d_4114 as *const u32;
+const FORCE_SET: *mut u32 = 0x400d_6114 as *mut u32;
+/// How long `STUCK` keeps the force up: far more than 16 entries of proc1's server.
+const STUCK_US: u32 = 5_000;
 const CALIBRATIONS: u32 = 256;
 
 /// What proc1's thread does: proc0 writes `want` (kind | argument | sequence << 16), proc1
@@ -201,18 +206,26 @@ fn report(sys: &rp1_hal::platform::System<Proc1>, batch: u32, peer: u32, sequenc
         });
         log!("\n").unwrap();
     }
-    counts(sys, sequence, batch);
+    counts(sys, sequence, Mark::Batch(batch));
+}
+
+/// What `counts` follows: the end of a batch, a `COUNTS` command, or the stuck force.
+#[derive(Clone, Copy)]
+enum Mark {
+    Batch(u32),
+    Command,
+    Stuck,
 }
 
 /// The counters of both sides: proc0's relays, proc1's server counters, the published state
-/// word and proc1's unhandled IRQs. `after` names the batch that just ended (`u32::MAX`: none).
-fn counts(sys: &rp1_hal::platform::System<Proc1>, sequence: &mut u32, after: u32) {
+/// word and proc1's unhandled IRQs, marked with what they follow.
+fn counts(sys: &rp1_hal::platform::System<Proc1>, sequence: &mut u32, after: Mark) {
     let copied = ask(sequence, peer_kind::COPY, 0, 10_000);
     let get = |i: usize| P1_COUNTS[i].load(Acquire);
-    if after == u32::MAX {
-        log!("RLY_COUNTS after=-").unwrap();
-    } else {
-        log!("RLY_COUNTS after={after}").unwrap();
+    match after {
+        Mark::Batch(n) => log!("RLY_COUNTS after={n}").unwrap(),
+        Mark::Command => log!("RLY_COUNTS after=-").unwrap(),
+        Mark::Stuck => log!("RLY_COUNTS after=stuck").unwrap(),
     }
     log!(
         " relays={} relay_state={:?} p1_copied={} p1_requests={} p1_duplicates={} p1_spurious={} plat_scmi={}({}) p1_unhandled={}\n",
@@ -315,7 +328,18 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
                 true
             }
             COUNTS => {
-                counts(&sys, &mut sequence, u32::MAX);
+                counts(&sys, &mut sequence, Mark::Command);
+                true
+            }
+            STUCK => {
+                // Every entry of proc1's server finds the force up again and no request: the
+                // 16th in a row quarantines the server. Ends SCMI for this boot.
+                let at = now_us();
+                while now_us().wrapping_sub(at) < STUCK_US {
+                    unsafe { FORCE_SET.write_volatile(1) };
+                    let _ = unsafe { FORCE.read_volatile() };
+                }
+                counts(&sys, &mut sequence, Mark::Stuck);
                 true
             }
             _ => false,

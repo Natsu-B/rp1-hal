@@ -70,10 +70,11 @@ def hist(spans, bin_cycles):
 
 
 def uart(relay_spans=(120,) * 12_000, occ0=4_000, occ1=60_000, relays=24_160, requests=24_160,
-         empty=0, f1=(30_000, 31_250)):
+         empty=0, f1=(30_000, 31_250), boot=(60, 60), stuck="Quarantined(65535)"):
     """proc0's UART0 lines in the firmware's formats (checked in `test_formats_match_the_firmware`).
     `relays` and `requests` are the counts after batch 2, `empty` the relay entries without a
-    request in batches 1 and 2, `f1` the relay counts before and after F1."""
+    request in batches 1 and 2, `f1` the relay counts before and after F1, `boot` the relays and
+    requests of the first COUNTS command, `stuck` PLAT_SCMI after the stuck force (None: no line)."""
     lines = [
         "PLAT_INIT ok=1 warm=0 ltssm_off=1 link_before_scmi=0 perstn_wait_us=3047239 link_wait_us=8046 monitor2=0x1b0000 clocks_programmed=1 inte=0x2 intf=0x0 intr_at_arm_bit1=0 nvic53=1 vec53_ok=1 intr_at_arm=0x6d",
         "RLY_READY nonce=047af6bb p1_start=1 stamp0_min=14 stamp0_max=14 stamp1_min=14 stamp1_max=16",
@@ -92,13 +93,17 @@ def uart(relay_spans=(120,) * 12_000, occ0=4_000, occ1=60_000, relays=24_160, re
         lines.append(f"RLY_COUNTS after={n} relays={r} relay_state=Relaying p1_copied=1 "
                      f"p1_requests={q} p1_duplicates=0 p1_spurious=0 plat_scmi=Serving({min(q, 65535)}) p1_unhandled=0")
         if n == 0:
-            lines.append(count_line(60, 60))
+            lines.append(count_line(*boot))
         lines.append(f"RLY_DONE cmd=0x52420{2 if n else 5}00 ok=1")
     for _ in range(10):
         lines.append("RLY_HOLD ms=20 held_us=20011 requests_before=24100 requests_after=24101 relays=24101")
     lines.append("RLY_HOLD ms=100 held_us=100008 requests_before=24300 requests_after=24301 relays=24302")
     lines.append(count_line(f1[0], f1[0]))
     lines.append(count_line(f1[1], 0, copied=0))
+    if stuck is not None:
+        lines.append(count_line(f1[1] + 3, 0, copied=0).replace("after=-", "after=stuck")
+                     .replace("plat_scmi=Serving(0)", f"plat_scmi={stuck}"))
+        lines.append("RLY_DONE cmd=0x52420600 ok=1")
     return "\n".join(lines) + "\n"
 
 
@@ -136,6 +141,8 @@ class Boot:
         (self.dir / "status-boot.txt").write_text(STATUS.format(requests=58, state1="Running"))
         (self.dir / "status-f3.txt").write_text(STATUS.format(requests=65_535, state1="Running"))
         (self.dir / "status-f1.txt").write_text(STATUS.format(requests=65_535, state1="Stopped"))
+        (self.dir / "status-stuck.txt").write_text(
+            STATUS.format(requests=0, state1="Stopped").replace("scmi=Serving(requests=0)", "scmi=Quarantined"))
         (self.dir / "dmesg-base.txt").write_text("[    3.654711] arm-scmi arm-scmi.1.auto: SCMI max-rx-timeout: 30ms\n")
         for name, n in (("replies-wfe", 10), ("replies-sram", 10), ("f1", 1)):
             self.trace(name, n, [rate_gets(1_200)] * n)
@@ -178,8 +185,8 @@ class Verify(unittest.TestCase):
         self.assertEqual(rc, 0, text)
         self.assertIn("RELAY_HW result=INHERITED_FAIL rows=S1-occ unproven=-", text)
         self.assertNotIn(" PASS rows", text)
-        for name in ("boot", "R1-wfe", "R1-sram", "R2-batch0", "R6", "R6-linux", "R7-wfe", "R7-boot",
-                     "F1", "F2", "F3"):
+        for name in ("boot", "R1-wfe", "R1-sram", "R2-batch0", "R6", "R6-boot", "R6-linux", "R7-wfe",
+                     "R7-boot", "F1", "F2", "F3", "M5-stuck"):
             self.assertEqual(rows[name], "PASS", text)
         self.assertEqual(rows["S1-occ-batch0"], "INHERITED_FAIL")
 
@@ -274,6 +281,30 @@ class Verify(unittest.TestCase):
                                 + rate_gets(50, start=82_000_000)])
         _, rows, _ = self.boot.judge()
         self.assertEqual(rows["F3"], "FAIL")  # too few successes after the timeout
+
+    def test_the_first_counts_show_both_sides_serving_the_boot(self):
+        for boot in ((55, 55), (60, 58), (62, 60)):
+            capture(self.boot.dir, uart(boot=boot))
+            _, rows, text = self.boot.judge()
+            self.assertEqual(rows["R6-boot"], "FAIL", (boot, text))
+        capture(self.boot.dir, uart(boot=(57, 56)))
+        _, rows, text = self.boot.judge()
+        self.assertEqual(rows["R6-boot"], "PASS", text)
+        capture(self.boot.dir, uart().replace("RLY_COUNTS after=- relays=60 relay_state=Relaying",
+                                              "RLY_COUNTS after=- relays=60 relay_state=Quarantined", 1))
+        _, rows, _ = self.boot.judge()
+        self.assertEqual(rows["R6-boot"], "FAIL")
+
+    def test_a_stuck_force_ends_in_proc1s_quarantine(self):
+        for stuck in (None, "Serving(65535)"):
+            capture(self.boot.dir, uart(stuck=stuck))
+            rc, rows, text = self.boot.judge()
+            self.assertEqual(rows["M5-stuck"], "FAIL", (stuck, text))
+            self.assertEqual(rc, 1)
+        capture(self.boot.dir, uart())
+        (self.boot.dir / "status-stuck.txt").write_text(STATUS.format(requests=0, state1="Stopped"))
+        _, rows, _ = self.boot.judge()
+        self.assertEqual(rows["M5-stuck"], "FAIL")
 
     def test_f1_needs_proc1_stopped_and_the_relays_rising(self):
         # The default boot has PLAT_SCMI saturated at 65,535 before and after F1: the u16 count

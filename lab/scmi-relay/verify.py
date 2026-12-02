@@ -19,6 +19,7 @@ BOOT_DIR holds what the runner saved for the boot:
     status-f3.txt     linux-status after F3
     f1.txt            trace.py replies after proc1's thread stopped
     status-f1.txt     linux-status after F1
+    status-stuck.txt  linux-status after the stuck force (M5-stuck)
 
 Prints `ROW <name> <PASS|FAIL|UNPROVEN|INHERITED_FAIL> <values>` per row and one line
 `RELAY_HW result=<FAIL|INHERITED_FAIL> rows=<inherited> unproven=<rows>`. PASS is never printed
@@ -140,6 +141,22 @@ def core_state(path, core):
     return None
 
 
+def reconciled(c, minimum=0):
+    """A COUNTS line in which both sides agree and serve: proc1 copied its counters, proc0's
+    relays − (proc1 Request + Duplicate) ∈ {0, 1}, PLAT_SCMI is Serving with proc1's request
+    count (u16 saturated) of at least `minimum`, the relay relays, and proc1 saw no unhandled
+    IRQ. Returns (ok, text)."""
+    m = re.match(r"Serving\((\d+)\)", c.get("plat_scmi", ""))
+    relays, req, dup = int(c["relays"]), int(c["p1_requests"]), int(c["p1_duplicates"])
+    published = int(m[1]) if m else None
+    ok = (c.get("p1_copied") == "1" and 0 <= relays - (req + dup) <= 1 and req >= minimum
+          and published == min(req, 65_535) and c.get("relay_state") == "Relaying"
+          and c.get("p1_unhandled") == "0")
+    return ok, (f"relays={relays} p1_requests={req} p1_duplicates={dup} difference={relays - req - dup} "
+                f"plat_scmi={c.get('plat_scmi')} relay_state={c.get('relay_state')} "
+                f"p1_unhandled={c.get('p1_unhandled')}")
+
+
 def judge(boot):
     rows = []
 
@@ -217,15 +234,9 @@ def judge(boot):
         row("R6", "FAIL", f"{len(counts)} count lines after batch 2, {len(before2)} after batch 1")
     else:
         c = counts[0]
-        m = re.match(r"Serving\((\d+)\)", c.get("plat_scmi", ""))
-        relays, req, dup = int(c["relays"]), int(c["p1_requests"]), int(c["p1_duplicates"])
-        published = int(m[1]) if m else None
-        ok = (c.get("p1_copied") == "1" and 0 <= relays - (req + dup) <= 1
-              and published == min(req, 65_535) and c.get("relay_state") == "Relaying"
-              and c.get("p1_unhandled") == "0")
-        row("R6", "PASS" if ok else "FAIL",
-            f"relays={relays} p1_requests={req} p1_duplicates={dup} difference={relays - req - dup} "
-            f"plat_scmi={c.get('plat_scmi')} relay_state={c.get('relay_state')} p1_unhandled={c.get('p1_unhandled')}")
+        req = int(c["p1_requests"])
+        ok, text = reconciled(c)
+        row("R6", "PASS" if ok else "FAIL", text)
         # Linux replies = proc1 requests, over batch 2: every traced reply was served by proc1.
         # The trace stops between its chunks, so proc1 may serve more (printed, not bounded).
         r = one(boot / "replies-sram.txt", "TRACE_REPLIES ")
@@ -235,6 +246,14 @@ def judge(boot):
         row("R6-linux", "PASS" if ok else "FAIL",
             f"proc1_requests_batch2={served} linux_traced_replies={traced} "
             f"untraced={None if traced is None else served - traced}")
+    # R6-boot: the first COUNTS command, at multi-user before batch 1: the state both sides
+    # serve in after Linux's boot, with the boot's requests served by proc1.
+    marks = [c for c in lines(uart, "RLY_COUNTS ") if c.get("after") == "-"]
+    if not marks:
+        row("R6-boot", "FAIL", "no count line before batch 1")
+    else:
+        ok, text = reconciled(marks[0], BOOT_REQUESTS)
+        row("R6-boot", "PASS" if ok else "FAIL", f"{text} bound p1_requests>={BOOT_REQUESTS}")
     # R7: Linux's replies with no hold, both peers.
     for peer in ("wfe", "sram"):
         r = one(boot / f"replies-{peer}.txt", "TRACE_REPLIES ")
@@ -289,6 +308,19 @@ def judge(boot):
         f"proc1_stopped={int(stopped)} relays_rise={rise} count_lines={len(marks)} "
         f"plat_scmi_before={published[0]} after={published[1]} "
         f"{'-' if r is None else ' '.join(f'{k}={v}' for k, v in r.items())}")
+
+    # M5-stuck: proc0 sets the relay's force for 5 ms without end, as a force whose clear does
+    # not take: proc1's server quarantines itself (16 entries in a row without a request) and
+    # publishes it, while proc0's relay relays on. proc1's thread is stopped by then, so its
+    # counters are not copied; the published state and linux-status show the quarantine.
+    stuck = lines(uart, "RLY_COUNTS after=stuck ")
+    status = boot / "status-stuck.txt"
+    linux = status.exists() and "scmi=Quarantined" in status.read_text(errors="replace")
+    ok = (len(stuck) == 1 and stuck[0].get("plat_scmi", "").startswith("Quarantined")
+          and stuck[0].get("relay_state") == "Relaying" and linux)
+    row("M5-stuck", "PASS" if ok else "FAIL",
+        f"count_lines={len(stuck)} plat_scmi={stuck[0].get('plat_scmi') if stuck else '-'} "
+        f"relay_state={stuck[0].get('relay_state') if stuck else '-'} linux_quarantined={int(linux)}")
 
     failed = [n for n, v in rows if v == "FAIL"]
     unproven = [n for n, v in rows if v == "UNPROVEN"]
