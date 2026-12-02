@@ -1,7 +1,8 @@
 //! Schema 2 ownership model and its validation. Error codes:
 //! E0 malformed declaration (unknown key, wrong value type), E1 pin claimed twice,
 //! E2 pin cannot carry that signal, E3 instance declared twice, E4 not available on the board
-//! (kept for Linux, unsupported), E5 missing signal or `gpio_irq` outside `gpio`.
+//! (kept for Linux, unsupported), E5 missing signal or `gpio_irq` outside `gpio`,
+//! E7 a `safety` rule (`crate::safety`).
 use crate::{
     Result,
     board::{self, Kind},
@@ -306,6 +307,13 @@ impl Instance {
         self.signals(Self::number(name))
             .into_iter()
             .filter_map(|(role, pin, _)| pin.map(|pin| (role, pin)))
+            .collect()
+    }
+    /// The declared GPIOs of a pin-table instance with their signals (not PIO).
+    pub(crate) fn pin_signals(&self, name: &str) -> Vec<(u8, Signal)> {
+        self.signals(Self::number(name))
+            .into_iter()
+            .filter_map(|(_, pin, signal)| pin.map(|pin| (pin, signal)))
             .collect()
     }
     fn validate(&self, name: &str, owner: &str) -> Result<()> {

@@ -26,6 +26,7 @@ struct InputDeclaration {
     shm: Vec<Shm>,
     linux: Linux,
     services: Services,
+    safety: Option<crate::safety::Safety>,
 }
 impl Default for InputDeclaration {
     fn default() -> Self {
@@ -43,6 +44,7 @@ impl Default for InputDeclaration {
             shm: Vec::new(),
             linux: Linux::default(),
             services: Services::default(),
+            safety: None,
         }
     }
 }
@@ -85,6 +87,9 @@ pub struct Declaration {
     /// services keep their hash.
     #[serde(skip_serializing_if = "Services::is_default")]
     pub services: Services,
+    /// `[safety]`: absent leaves the declaration's hash as it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety: Option<crate::safety::Safety>,
     #[serde(skip)]
     pub types: BTreeMap<String, TypeInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +114,7 @@ impl Default for Declaration {
             shm: Vec::new(),
             linux: Linux::default(),
             services: Services::default(),
+            safety: None,
             types: BTreeMap::new(),
             dma_irq_fixture: None,
             map_probe: false,
@@ -162,6 +168,7 @@ impl Declaration {
             shm: input.shm,
             linux: input.linux,
             services: input.services,
+            safety: input.safety,
             types: BTreeMap::new(),
             dma_irq_fixture: None,
             map_probe: false,
@@ -208,6 +215,9 @@ impl Declaration {
         let mut warnings = Vec::new();
         if !self.linux.kept().contains_key("uart1") {
             warnings.push("linux.keep omits uart1: GPIO 0/1 are available to RP1 on rpi-cm5");
+        }
+        if let Some(safety) = &self.safety {
+            warnings.extend(safety.warnings());
         }
         warnings
     }
@@ -694,6 +704,9 @@ impl Declaration {
         self.stack_size(1)?;
         crate::driver_irq::dma_irq_owner(self)?;
         self.validate_ownership()?;
+        if let Some(safety) = &self.safety {
+            safety.table(self)?;
+        }
         if self.has_link_wake() && !(self.proc0.host_irq || self.proc1.host_irq) {
             return Err("IRQ link requires host_irq = true on its vector owner".into());
         }
