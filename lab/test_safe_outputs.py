@@ -28,40 +28,112 @@ NM = """10000000 T __rp1_resident_isram
 10000140 00000020 t count_access
 10000160 T __rp1_resident_isram_end
 20001000 T __rp1_resident_text
+20001000 00000010 t resident_helper
 20001100 T __rp1_resident_text_end
+20002000 00000010 t app::not_resident
+20005000 00000004 r app::CONST
 20006000 0000001c d app::rp1::safety::TABLE
+20006020 00000018 d app::rp1::safety::OUTPUTS
+20006040 00000040 d rp1_hal::safety::io::WORDS
+20006080 00000004 d app::OTHER
+10002000 00000008 b rp1_hal::safety::io::MONITOR
+10002008 00000004 b rp1_hal::safety::io::MONITOR
+2000c000 T __rp1_fixed_scratch_floor
 """
+SECTIONS = [(".isram", 0x10000000, 0x10000200), (".text.cold", 0x20001000, 0x20001200),
+            (".text", 0x20002000, 0x20005000), (".rodata", 0x20005000, 0x20005100),
+            (".shared", 0x20006000, 0x20006100), (".bss", 0x10002000, 0x10002100)]
 
 
 def dis(*lines):
     return "\n".join(f"{a:08x}:\t0000 \t{insn}" for a, insn in lines)
 
 
+def table_words(*words):
+    """`read` of an image whose TABLE holds `words`, then zeros."""
+    data = b"".join(w.to_bytes(4, "little") for w in words).ljust(0x1c, b"\0")
+    return lambda address, size: data[address - 0x20006000:][:size]
+
+
+GOOD_TABLE = table_words(0x56050d00, 0x20006020, 3)
+
+
 class StaticCheck(unittest.TestCase):
+    def check(self, text, nm=NM, read=GOOD_TABLE, lab=False):
+        errors, _, _ = sc.check(nm, text, SECTIONS, read, lab)
+        return errors
+
     def test_branches_inside_or_into_the_resident_part_pass(self):
         text = dis((0x10000010, "bl\t10000140 <count_access>"), (0x10000020, "beq.n\t10000030 <x>"),
-                   (0x10000104, "b.w\t20001010 <resident>"))
-        errors, handlers = sc.check(NM, text)
-        self.assertEqual(errors, [])
-        self.assertEqual(handlers["__rp1_p0_SysTick"], (0x10000000, 0x10000100))
+                   (0x10000104, "b.w\t20001000 <resident_helper>"), (0x10000110, "bx\tlr"))
+        self.assertEqual(self.check(text), [])
+        _, roots, reached = sc.check(NM, text, SECTIONS, GOOD_TABLE)
+        self.assertEqual(roots["__rp1_p0_SysTick"], (0x10000000, 0x10000100))
+        self.assertEqual(reached, 4)
 
     def test_a_call_out_of_the_resident_part_fails(self):
-        for insn in ("bl\t20002000 <gate::force>", "b.w\t20002000 <tail>", "bne.w\t20002000 <x>"):
-            errors, _ = sc.check(NM, dis((0x10000010, insn)))
+        for insn in ("bl\t20002000 <app::not_resident>", "b.w\t20002000 <tail>", "bne.w\t20002000 <x>"):
+            errors = self.check(dis((0x10000010, insn)))
             self.assertTrue(any("leaves the resident part" in e for e in errors), insn)
+            self.assertTrue(any("app::not_resident at 0x20002000 is reached" in e for e in errors), insn)
+
+    def test_a_call_out_of_a_resident_helper_fails(self):
+        text = dis((0x10000010, "bl\t20001000 <resident_helper>"), (0x20001004, "bl\t20002000 <app::not_resident>"))
+        errors = self.check(text)
+        self.assertTrue(any("0x20001004: bl leaves the resident part" in e for e in errors), errors)
+
+    def test_an_indirect_branch_fails(self):
+        for insn in ("blx\tr3", "bx\tr2", "ldr.w\tpc, [r0]", "mov\tpc, r1"):
+            errors = self.check(dis((0x10000010, insn)))
+            self.assertTrue(any("indirect branch" in e for e in errors), insn)
+        # Also in a helper the handler calls.
+        errors = self.check(dis((0x10000010, "bl\t10000140 <count_access>"), (0x10000144, "blx\tr0")))
+        self.assertTrue(any("0x10000144: indirect branch" in e for e in errors), errors)
+
+    def test_data_outside_the_resident_statics_fails(self):
+        for low, high, place in ((0x5000, 0x2000, ".rodata"), (0x6080, 0x2000, ".shared")):
+            text = dis((0x10000010, f"movw\tr4, #{low}"), (0x10000014, "ldr\tr0, [r1]"),
+                       (0x10000018, f"movt\tr4, #{high}"))
+            errors = self.check(text)
+            self.assertTrue(any(f"in {place}, not a resident static" in e for e in errors), (place, errors))
+        self.assertTrue(self.check(dis((0x10000040, ".word\t0x20005000"))))
+
+    def test_resident_statics_the_link_page_and_registers_pass(self):
+        lines = []
+        for n, address in enumerate((0x20006040, 0x20006000, 0x10002008, 0x2000c050, 0x400d0064, 0xe000e018)):
+            lines += [(0x10000010 + 8 * n, f"movw\tr{n}, #{address & 0xffff}"),
+                      (0x10000014 + 8 * n, f"movt\tr{n}, #{address >> 16}")]
+        self.assertEqual(self.check(dis(*lines)), [])
+
+    def test_the_table_points_into_its_named_rows(self):
+        self.assertEqual(self.check(""), [])
+        errors = self.check("", read=table_words(0x56050d00, 0x2000500d, 1))
+        self.assertTrue(any("not into OUTPUTS" in e for e in errors), errors)
+        errors = self.check("", nm=NM.replace("app::rp1::safety::OUTPUTS", "app::anon"))
+        self.assertTrue(any("expected one rp1::safety::OUTPUTS" in e for e in errors), errors)
+        errors = self.check("", nm=NM.replace("20006000 0000001c d app::rp1::safety::TABLE", "20005000 0000001c r app::rp1::safety::TABLE"))
+        self.assertTrue(any("TABLE at 0x20005000 is not in .shared" in e for e in errors), errors)
 
     def test_a_handler_outside_the_resident_isram_fails(self):
-        errors, _ = sc.check(NM.replace("10000100 00000040 T __rp1_p1_SysTick", "20002000 00000040 T __rp1_p1_SysTick"), "")
-        self.assertTrue(any("__rp1_p1_SysTick at 0x20002000" in e for e in errors))
+        errors = self.check("", nm=NM.replace("10000100 00000040 T __rp1_p1_SysTick", "20002000 00000040 T __rp1_p1_SysTick"))
+        self.assertTrue(any("__rp1_p1_SysTick at 0x20002000 is not in the resident ISRAM" in e for e in errors))
 
     def test_missing_pieces_are_named(self):
-        errors, _ = sc.check("", "")
+        errors, _, _ = sc.check("", "", SECTIONS)
         self.assertIn("__rp1_p0_SysTick is missing", errors)
+        self.assertNotIn("__rp1_safety_end is missing", errors)
         self.assertTrue(any("TABLE" in e for e in errors))
+
+    def test_the_lab_places_its_force_measurements(self):
+        nm = NM + "10000180 00000010 t app::force_in_isram\n20002010 00000010 t app::force_in_shared_sram\n"
+        self.assertEqual(self.check("", nm=nm, lab=True), [])
+        swapped = nm.replace("10000180 00000010 t app::force_in_isram", "20002020 00000010 t app::force_in_isram")
+        errors = self.check("", nm=swapped, lab=True)
+        self.assertIn("lab: force_in_isram is not one function in .isram", errors)
 
     def test_objdump_without_raw_bytes_is_read(self):
         text = sc.raw_insn("10000010:\tbl\t20002000 <out>")
-        self.assertEqual(list(sc.branches(text)), [(0x10000010, "bl", 0x20002000)])
+        self.assertEqual(list(sc.instructions(text)), [(0x10000010, "bl", "20002000 <out>")])
 
 
 def firmware_formats():

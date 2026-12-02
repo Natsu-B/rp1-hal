@@ -30,7 +30,8 @@ pub struct Stats {
 }
 unsafe impl rp1_proto::SharedSafe for Stats {}
 
-#[rp1_rt::shared]
+// The monitor's handler writes it: resident like the handler (C-1).
+#[rp1_rt::resident(shared)]
 pub static STATS: Stats = Stats {
     ticks: [const { AtomicU32::new(0) }; 2],
     entry_max: [const { AtomicU32::new(0) }; 2],
