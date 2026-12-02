@@ -79,7 +79,7 @@ host の workspace の build は package の間で feature が混ざるため）
 | `monitor`・`owner` は `"proc0"` / `"proc1"`。同じ core も可（警告。§5 の「片コア停止」の行は名乗れない） | 設計 §10 |
 | `progress_ms` は 4〜335。監視周期 S = progress_ms / 4 | SysTick は 200 MHz で 24 bit（S ≤ 83,886 µs）、S ≥ 1 ms |
 | `progress`（任意、既定 `["loop"]`）: `service()` の文脈 `"loop"` か `"isr"` を 1 つ、加えて `"thread"` | 各源が P 以内に進まなければ Blocked |
-| `prepare_ms`（任意、既定 3 × progress_ms）≥ 2P + S + M（M = 1 ms、H） | 準備は 2P + settle + S + M かかる。PWM の settle（2 周期）は `config` で決まるので `p.safety.gpioN` が FORCE の後に調べ、超えれば `SetupError::PrepareTooShort { needed_ms }`（EN は FORCE 済み、channel は始めない） |
+| `prepare_ms`（任意、既定 3 × progress_ms） | 下の「準備時間」 |
 | `enable.kind = "gpio"`、出力の `kind` は `"gpio"` か `"pwm"` | EN は RIO で出す。`"pio"` は拒否（PIO の出力は PIO dead-man と一緒に S2） |
 | 各ピンは owner の所有（`gpio` / `pwmN` の channel）、重複なし | 表の FUNCSEL を宣言から作る |
 | PWM 出力の channel を運べる別のピンを、どちらの core も持たない | その channel を別のピンに出してから `p.safety` に渡すと、gate が FORCE しないピンを駆動できる |
@@ -90,8 +90,10 @@ host の workspace の build は package の間で feature が混ざるため）
 既定: `gpio` は 4 mA・slow・pull-down（`PadConfig::OUTPUT_DEFAULT`）、`pwm` は 8 mA・fast・pull なし（PWM driver の値）。どちらも IE と Schmitt は有効。
 pad を書くのは FORCE だけ（OD = 0）で、driver はこのピンの pad に触れない（ピンを持たない）。だから FORCE が製品の pad を変えることは無い。
 
-**設計からの逸脱**（記録）: 設計 §3.4 の `prepare_ms = max(P, 4S)`（lease なし）は準備の 2P + settle + S + M を収めず、どの arm も準備を終えられない。
-既定を 3P にし、build で 2P + S + M ≤ `prepare_ms` を、`p.safety` で settle の残りを調べる。
+**準備時間**（設計 §3.4 からの逸脱、記録）: owner は arm の準備に 2P + settle + S + M（M = `MONITOR_DELAY_BUDGET_US` = 1 ms、H）かかる。
+設計の `prepare_ms = max(P, 4S)`（lease なし）はこれを収めず、どの arm も準備を終えられないので、既定を 3P にした。
+検査は 2 段: **build** が 2P + S + M ≤ `prepare_ms` を調べ（E7）、**`p.safety.gpioN`** が FORCE の後に出力の settle（PWM は `config` で決まる 2 周期）が残り
+`prepare_ms − (2P + S + M)` に入るかを調べる。入らなければ `SetupError::PrepareTooShort { needed_ms }`（EN は FORCE 済み、channel は始めない）。
 
 ## 3. 動き
 
