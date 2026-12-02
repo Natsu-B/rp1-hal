@@ -30,6 +30,9 @@ pub struct Report {
     pub blocks: BTreeSet<u16>,
     /// The resident part, if the image was linked with its address range.
     pub resident: Option<Resident>,
+    /// proc1 serves SCMI and proc0's IRQ57 relays to it (rp1-hal's lab feature
+    /// `unstable-scmi-proc1`), as the vector tables show.
+    pub scmi_on_proc1: bool,
 }
 
 /// The resident functions (`#[rp1_rt::resident]`) of an image, their direct calls to functions
@@ -401,7 +404,7 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         }
         *stack_bytes = stack;
     }
-    check_irq_tables(&file, &note)?;
+    let scmi_on_proc1 = check_irq_tables(&file, &note)?;
     validate_regions(&note)?;
     let mut rings = note
         .records()
@@ -429,6 +432,7 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         source,
         blocks,
         resident,
+        scmi_on_proc1,
     })
 }
 
@@ -487,7 +491,8 @@ pub fn check_instructions(
 const VECTOR_SECTION_BYTES: usize = 512 + 80 * 4;
 
 /// Validate all 64 external IRQ vectors on each core, including reserved slots.
-fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<()> {
+/// Returns whether proc1's IO_BANK1 vector holds the platform's SCMI server.
+fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<bool> {
     let vectors = file.section_by_name(".vectors").ok_or("missing vectors")?;
     let data = vectors.data()?;
     if vectors.address() != 0x2000_0000 || data.len() != VECTOR_SECTION_BYTES {
@@ -554,7 +559,7 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<()> {
             .into());
         }
     }
-    Ok(())
+    Ok(proc1_scmi.is_some())
 }
 
 /// The platform's proc0 handlers: the PERSTn detector (IRQ53) and SCMI (IRQ57). Platform init
@@ -1308,6 +1313,7 @@ mod tests {
             source: [0xab; 20],
             blocks: BTreeSet::new(),
             resident: None,
+            scmi_on_proc1: false,
         };
         let require = |schema, source: &str| Require {
             schema: Some(schema),
