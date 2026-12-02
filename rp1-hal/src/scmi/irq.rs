@@ -24,6 +24,10 @@ pub(crate) trait Line {
     const ISPR: usize = Self::ISER + 0x100;
     const ICPR: usize = Self::ISER + 0x180;
     const IPR: usize = 0xe000_e400 + Self::IRQ;
+    /// A duplicate (an event with the channel FREE) adds to the empty streak instead of ending
+    /// it, so that an event that never drops ends in quarantine. proc0's IRQ57 server keeps
+    /// ending the streak on a duplicate, as it always has.
+    const DUPLICATE_EXTENDS_STREAK: bool = false;
     /// The server's state on this core.
     fn state() -> *mut MaybeUninit<State>;
     /// The relay that forces this line quarantined itself. Read before each publish.
@@ -199,7 +203,11 @@ pub(crate) fn handle<L: Line>(
         }
         Served::Duplicate => {
             c.stats.duplicates = c.stats.duplicates.saturating_add(1);
-            c.streak = 0;
+            if L::DUPLICATE_EXTENDS_STREAK {
+                c.streak += 1;
+            } else {
+                c.streak = 0;
+            }
         }
         Served::NoEvent => {
             c.stats.spurious57 = c.stats.spurious57.saturating_add(1);

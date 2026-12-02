@@ -27,6 +27,10 @@ pub(crate) struct Proc1Line;
 
 impl Line for Proc1Line {
     const IRQ: usize = rp1_rt::pac::Interrupt::IO_BANK1 as usize;
+    // Another core sets the force: if its clear never takes, every entry is a duplicate, and
+    // the line must still end in quarantine instead of holding proc1 at the SCMI priority
+    // (handover M5).
+    const DUPLICATE_EXTENDS_STREAK: bool = true;
     fn state() -> *mut MaybeUninit<State> {
         &raw mut STATE
     }
