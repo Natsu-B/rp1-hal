@@ -352,6 +352,28 @@ fn a_function_symbol_must_fit_its_section() {
 }
 
 #[test]
+fn a_defined_function_symbol_requires_a_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let asm = format!("{LEAF}\n.global bad_leaf\n.thumb_set bad_leaf, leaf\n");
+    let elf = link(dir.path(), &asm, [0; 4]);
+    check_image(&elf).unwrap();
+    let original = fs::read(&elf).unwrap();
+    let offset = symbol_offset(&original, "bad_leaf");
+    let section_count = u16::from_le_bytes(original[48..50].try_into().unwrap());
+    for index in [object::elf::SHN_ABS, section_count] {
+        let mut bytes = original.clone();
+        put_word(&mut bytes, offset + 4, 0x2000_1001);
+        bytes[offset + 14..offset + 16].copy_from_slice(&index.to_le_bytes());
+        fs::write(&elf, bytes).unwrap();
+        let error = check_image(&elf).unwrap_err().to_string();
+        assert!(
+            error.contains("function bad_leaf has no section"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn a_removed_isram_load_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let asm = format!(

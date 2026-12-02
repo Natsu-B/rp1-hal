@@ -715,6 +715,18 @@ fn literal_section(section: &object::Section<'_, '_>) -> bool {
 /// Anything else there is data, or code that the instruction checks could not attribute.
 fn code_functions(file: &object::File<'_>) -> Result<Vec<Range<u64>>> {
     use object::{SectionFlags, elf};
+    for symbol in file.symbols().filter(|s| s.kind() == SymbolKind::Text) {
+        // An undefined function has no extent in the image.
+        if symbol.is_undefined() && symbol.address() == 0 && symbol.size() == 0 {
+            continue;
+        }
+        if symbol
+            .section_index()
+            .is_none_or(|index| file.section_by_index(index).is_err())
+        {
+            return Err(format!("function {} has no section", symbol.name()?).into());
+        }
+    }
     let mut functions = Vec::new();
     for section in file.sections() {
         let SectionFlags::Elf { sh_flags } = section.flags() else {
