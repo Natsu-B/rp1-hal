@@ -276,8 +276,9 @@ UART0 ドライバを使う宣言では `log` を省く。SPI2 を使う宣言�
 | — | shm の名前が重複・形式違反、depth が 2 の冪でない、kind と項目が合わない | `shm 'ctl': 'direction' is only valid for kind = "ring"` |
 | — | Linux → RP1 のリングが共有 SRAM の予算を超える | `shm 'cmds': linux-to-rp1 ring needs 8.0 KiB of shared SRAM, 2.5 KiB left` |
 | — | 型が存在しない、`Message` を実装していない | rustc のエラー（生成コードがその型を参照するため） |
+| E7 | `[safety]` の規則（[safety.md](safety.md) §2）: EN が gpio でない、owner の所有でないピン、重複、`gpio_irq` のピン、`systick = true`、`progress_ms` / `prepare_ms` の範囲 | `safety.outputs[1]: GPIO 7 (gpio) is not owned by the owner proc1` / `proc1.systick: the safety monitor and backstop use both cores' SysTick` |
 
-E1〜E5 は `rp1-build` の単体試験で 1 件ずつ固定している（STATIC）。config.txt の `dtoverlay=` はビルドから見えないので、
+E1〜E5 と E7 は `rp1-build` の単体試験で 1 件ずつ固定している（STATIC）。config.txt の `dtoverlay=` はビルドから見えないので、
 Linux 側の衝突は `cargo rp1 check --dtb`（E6 と同じ予測、[build.md](build.md)）か、起動時の rp1boot（§3.2）で扱う。
 
 ### 1.5 生成されるもの（`OUT_DIR/rp1.rs`）
