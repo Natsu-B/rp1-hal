@@ -62,7 +62,7 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
 - `copy_polling(&mut src, &mut dst, duration)` and `Transfer::wait_polling(end)` explicitly
   poll in thread mode. `wait_polling` uses
   an absolute `Deadline`. Completion already visible at that deadline wins.
-  For raw and SRAM transfers, an invalid deadline reports `Wait(InvalidDeadline)`
+  An invalid deadline in `wait` or `wait_polling` reports `Wait(InvalidDeadline)`
   before observing or stopping the transfer. The same handle can wait again.
 - `Timeout` means the same in `wait` and `wait_polling`, for SRAM, raw and PIO transfers.
   Nothing was stopped, the claims stay held, and the caller can wait again. If a fault

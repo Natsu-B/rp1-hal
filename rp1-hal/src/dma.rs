@@ -696,14 +696,25 @@ impl<'a, const CORE: u8> RawTransfer<'a, CORE> {
     ) -> Result<(), Error> {
         let mut context = wait.thread_context()?;
         Irq::<CORE>::admit()?;
-        if !self.expects_irq() {
-            check_wait_horizon(end, Timer::new().now())?;
-            if let Some(result) = self.step(&mut Mmio) {
-                return result;
-            }
+        if let Some(result) = self.probe_before_irq_wait(&mut Mmio, end) {
+            return result;
         }
         let result = irq.wait(self.n, &mut context, end, &mut || self.step(&mut Mmio));
         self.at_deadline(result)
+    }
+
+    fn probe_before_irq_wait(
+        &mut self,
+        io: &mut impl Registers,
+        end: Deadline,
+    ) -> Option<Result<(), Error>> {
+        if self.expects_irq() {
+            return None;
+        }
+        if let Err(error) = check_wait_horizon(end, read_instant(io)) {
+            return Some(Err(error));
+        }
+        self.step(io)
     }
 
     /// Await the proven outcome of this block. IRQ40 evidence alone never completes it.
