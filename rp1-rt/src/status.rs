@@ -23,12 +23,6 @@ mod panic_handler;
 #[doc(hidden)]
 pub const __REQUIRES_LINK_WAKE: () = ();
 
-// Only an opted-in firmware owns the mailbox. The v2 layout can place rings here.
-#[cfg(any(test, feature = "link-wake"))]
-const INIT_END: usize = rp1_proto::wake::mailbox::END;
-#[cfg(not(any(test, feature = "link-wake")))]
-const INIT_END: usize = s::END;
-
 /// This core's number (0 = proc0). `.bss` has one copy per core.
 static CORE: AtomicU32 = AtomicU32::new(0);
 
@@ -39,7 +33,8 @@ fn word(offset: usize) -> &'static AtomicU32 {
 }
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
 fn word(offset: usize) -> &'static AtomicU32 {
-    static PAGE: [AtomicU32; INIT_END / 4] = [const { AtomicU32::new(0) }; INIT_END / 4];
+    const WORDS: usize = rp1_proto::wake::mailbox::END / 4;
+    static PAGE: [AtomicU32; WORDS] = [const { AtomicU32::new(0) }; WORDS];
     &PAGE[offset / 4]
 }
 fn field(core: u32, offset: usize) -> &'static AtomicU32 {
@@ -63,7 +58,21 @@ pub fn __core() -> u32 {
 #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
 pub(crate) fn start(core: u32) {
     if core == 0 {
-        init_epoch();
+        #[cfg(test)]
+        let end = rp1_proto::wake::mailbox::END;
+        #[cfg(all(not(test), not(feature = "link-wake")))]
+        let end = s::END;
+        #[cfg(all(not(test), feature = "link-wake"))]
+        let end = {
+            unsafe extern "C" {
+                static __rp1_status_clear_end: u8;
+            }
+            // Cargo feature unification can enable link-wake in a legacy layout.
+            (&raw const __rp1_status_clear_end)
+                .addr()
+                .wrapping_sub(rp1_proto::LINK_START as usize)
+        };
+        init_epoch(end);
     }
     CORE.store(core, Relaxed);
     field(core, s::STATE).store(CoreState::Running.word(), Relaxed);
@@ -71,13 +80,12 @@ pub(crate) fn start(core: u32) {
 }
 
 #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
-fn init_epoch() {
+fn init_epoch(end: usize) {
     let old = word(s::EPOCH).load(Relaxed);
     let epoch = s::next_epoch(old, word(s::ABI).load(Relaxed) == s::ABI_VALUE);
     word(s::EPOCH).store(epoch - 1, Relaxed);
     barrier();
-    // Clear the v3 mailbox before the boot owner can publish its offered caps and BOOT_EPOCH.
-    for offset in (s::ABI + 4..INIT_END).step_by(4) {
+    for offset in (s::ABI + 4..end).step_by(4) {
         word(offset).store(0, Relaxed);
     }
     word(s::ABI).store(s::ABI_VALUE, Relaxed);
@@ -397,6 +405,16 @@ mod tests {
             start(0);
             assert_eq!(word(s::EPOCH).load(Relaxed), 2, "{old:#x}");
         }
+    }
+
+    #[test]
+    fn legacy_initialization_preserves_words_at_the_first_ring_offset() {
+        let _page = PAGE_LOCK.lock().unwrap();
+        word(s::END).store(17, Relaxed);
+        field(1, s::LINE).store(99, Relaxed);
+        init_epoch(s::END);
+        assert_eq!(read(1, s::LINE), 0);
+        assert_eq!(word(s::END).load(Relaxed), 17);
     }
 
     #[test]

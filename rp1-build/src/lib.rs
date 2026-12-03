@@ -320,8 +320,14 @@ fn generate_with_layout(
     shm: &metadata::ShmLayout<'_>,
 ) -> Result<Artifacts> {
     let note = wire::descriptor_with_layout(name, version, d, hash, source, shm)?;
+    let status_end = if d.has_link_wake() {
+        rp1_proto::wake::mailbox::END
+    } else {
+        rp1_proto::status::END
+    };
     let layout = format!(
-        "__stack_size0 = {};\n__stack_size1 = {};\n__stack_margin0 = {};\n__stack_margin1 = {};\n{}\n{}{}",
+        "__stack_size0 = {};\n__stack_size1 = {};\n__stack_margin0 = {};\n__stack_margin1 = {};\n{}\n\
+         __rp1_status_clear_end = ORIGIN(LINK) + {status_end:#x};\n{}{}",
         d.stack_size(0)?,
         d.stack_size(1)?,
         d.stack_margin(0),

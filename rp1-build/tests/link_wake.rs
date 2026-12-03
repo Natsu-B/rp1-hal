@@ -49,6 +49,9 @@ fn schemas_keep_v2_and_v3_note_layouts_distinct() {
         assert!(a.dts.contains(&format!("rp1,abi = <{version}>;")));
         let region = ShmRegion::parse(parsed.get(note::SHM_REGION).unwrap().value).unwrap();
         assert_eq!(region.sram_offset, start);
+        assert!(a.layout.contains(&format!(
+            "__rp1_status_clear_end = ORIGIN(LINK) + {start:#x};"
+        )));
         assert_eq!(region.notify_irq, version == 3);
         assert_eq!(region.sram_len, 128);
         assert_eq!(region.ddr_offset, 65536);

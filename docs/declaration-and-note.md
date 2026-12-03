@@ -485,7 +485,8 @@ SHM リンクは既定で `link_wake = "irq"`、リングの `notify` も既定�
 
 IRQ リンクは `LINK`、`SHM_AREA`、critical `LINK_WAKE`（type `0x0024`、flags 1）を
 持つ。vector owner の `host_irq = true`、`startup_doorbell`、proc0 の `wait_timer` と
-`rp1-rt` の `link-wake` feature を指定する。この feature で起動時に mailbox をゼロ化する。
+`rp1-rt` の `link-wake` feature を指定する。起動時の mailbox のゼロ化は宣言から生成される
+リンク設定で決まる（STATIC）。legacy wire は feature が有効でも mailbox と同じ位置の ring を保持する。
 ローダーは有効な `rp1:irq` が RP1 MSI-X vector 29 の edge であることを照合する。
 
 `gpio_irq` とリンクのドアベルは proc0 と vector owner のどちらでも `IO_BANK0` を
