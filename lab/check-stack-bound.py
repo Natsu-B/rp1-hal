@@ -15,7 +15,7 @@ import sys
 REPO = Path(__file__).resolve().parent.parent
 # rp1-build's PLATFORM_STACK_MARGIN. Raising it is a decision, so it is repeated here.
 LIMIT = 768
-BOUND = re.compile(r"^stack_static=PASS s_plat=(\d+) .*\bmargin=(\d+)\b.*$")
+BOUND_FIELDS = re.compile(r"(?:^|\s)(s_plat|margin)=(\S*)")
 
 
 class NoBound(Exception):
@@ -29,10 +29,13 @@ def bound(output, code):
     setup = [line for line in lines if line.startswith("stack_fault_setup=")]
     if code != 0 or len(static) != 1 or setup != ["stack_fault_setup=PASS"]:
         raise NoBound("; ".join(setup + static) or f"stack-paths exit {code} without a result")
-    m = BOUND.match(static[0])
-    if not m:
+    fields = BOUND_FIELDS.findall(static[0])
+    if (not static[0].startswith("stack_static=PASS s_plat=")
+            or sorted(key for key, _ in fields) != ["margin", "s_plat"]
+            or any(re.fullmatch(r"[0-9]+", value) is None for _, value in fields)):
         raise NoBound(static[0])
-    s_plat, margin = map(int, m.groups())
+    values = dict(fields)
+    s_plat, margin = int(values["s_plat"]), int(values["margin"])
     if s_plat > margin:
         raise NoBound(f"s_plat={s_plat} exceeds the image's margin={margin}")
     if s_plat > LIMIT:
