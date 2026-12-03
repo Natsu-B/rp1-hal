@@ -298,7 +298,9 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
   戻っても、期限前の読みは有効（proc1 の quiesce の待ちも同じ）。
   proc1 の起動は最初の待ちで線を有効にする前に、自分の `wait_timer` の TIMER `INTF` bit を読む。立っていれば
   その線は有効にした時から入り続け、期限を判定できないので、`Err(ScmiNotReady::Wait(AlarmUnavailable))` を返す
-  （force が残る経路は実機未確認、HYP）。
+  （force が残る経路は実機未確認、HYP）。proc0 も最初の待ちの前に自分の `wait_timer` の `INTF` を読み、
+  立っていれば Abort を公開して（proc1 はすぐ終わる）`Err(ScmiNotReady::Wait(AlarmUnavailable))` を返す
+  （IRQ に入り続けて止まらない。HYP）。
   期限切れは `ScmiNotReady::ArmTimeout` で、LTSSM と中継は無効のまま。Go は有効なので proc1 が後から線を有効にできるが、
   Linux から要求は届かない。起動成功後に proc1 が停止して処理不能になれば、Linux は SCMI のタイムアウトを受ける。
   proc0 の役割は中継。3 ms は Go の可視化 1 ms と完了 2 ms の見積もり（HYP、実機未確認）。

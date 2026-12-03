@@ -305,6 +305,21 @@ pub(crate) fn publish_abort(h: &Handshake, epoch: u32) {
     rp1_rt::send_event();
 }
 
+/// proc0, before its first wait for proc1: a force left on its wait alarm would make the line
+/// re-enter from that wait's enable on, and proc0 would hang without deciding. Refused: `Abort`
+/// is published so proc1 leaves at once, and `start` returns `Wait(AlarmUnavailable)`.
+pub(crate) fn refuse_forced_wait(
+    clock: &mut impl HandshakeClock,
+    h: &Handshake,
+    epoch: u32,
+) -> Result<(), ScmiNotReady> {
+    if clock.alarm_forced() {
+        publish_abort(h, epoch);
+        return Err(ScmiNotReady::Wait(timer::Error::AlarmUnavailable));
+    }
+    Ok(())
+}
+
 /// proc0, when it parks on a panic or a fault (the generated `__rp1_scmi_park`): a `start`
 /// that had not decided for `epoch` never will, so `Abort`. A decision already published
 /// stays.

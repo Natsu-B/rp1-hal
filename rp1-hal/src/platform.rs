@@ -582,6 +582,7 @@ mod relayed {
         fn install_scmi(&mut self) -> Result<(), ScmiNotReady> {
             let h = &scmi::proc1::HANDSHAKE;
             let epoch = scmi::proc1::epoch();
+            scmi::proc1::refuse_forced_wait(self.wait, h, epoch)?;
             let now = || crate::timer::Timer::new().now().ticks();
             let end = Deadline::after(Duration::from_ticks(SCMI_READY_US));
             // The TIMER after the probe that saw the report: when proc0 observed it.

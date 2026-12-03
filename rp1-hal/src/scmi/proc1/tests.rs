@@ -1164,6 +1164,26 @@ fn a_forced_wait_alarm_is_refused_before_the_first_wait() {
     assert_eq!(out.waits, 0);
 }
 
+/// A force left on proc0's wait alarm (HYP on hardware, as for proc1): proc0 refuses before its
+/// first wait and publishes `Abort`, so proc1 ends its start at once instead of at its horizon.
+#[test]
+fn proc0_refuses_a_forced_wait_alarm_and_tells_proc1() {
+    let h = Handshake::new();
+    let world = World::new(&h, &[]);
+    let mut clock = Clock::new(&world);
+    assert_eq!(refuse_forced_wait(&mut clock, &h, EPOCH), Ok(()));
+    assert_eq!(h.decision(EPOCH), None);
+    clock.forced = true;
+    assert_eq!(
+        refuse_forced_wait(&mut clock, &h, EPOCH),
+        Err(ScmiNotReady::Wait(timer::Error::AlarmUnavailable))
+    );
+    assert_eq!(h.decision(EPOCH), Some(Decision::Abort));
+    let out = run_with(&h, &[], |_, _| {}, Priority::Six);
+    assert_eq!(out.result, Err(ScmiNotReady::Platform));
+    assert!(!out.armed);
+}
+
 /// proc1 sampled `ready_at` by proc0's deadline, but proc0 observes the report
 /// only after it. proc0 did not see READY by its deadline: `Abort`, which proc1 follows.
 #[test]

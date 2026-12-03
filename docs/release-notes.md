@@ -77,7 +77,11 @@ STATIC
   waits with its own `wait_timer`, so a proc0 that stops without notifying (HardFault,
   `status::stop`, a hang) does not hold it. A force left in TIMER `INTF` for that alarm returns
   `ScmiNotReady::Wait(AlarmUnavailable)` before the first wait enables its line, and a decision
-  wait whose alarm fails polls the decision word until its horizon. With `core = "proc1"`
+  wait whose alarm fails polls the decision word until its horizon. proc0 checks its own wait
+  alarm the same way before its first wait: it publishes Abort, so proc1 stops at once, and
+  `start` returns `InitError::ScmiNotReady(ScmiNotReady::Wait(AlarmUnavailable))` instead of
+  hanging in the alarm's IRQ (HYP: whether a force survives to these points is not verified on
+  hardware). With `core = "proc1"`
   proc1's stack also gets the 768 B platform margin, a duplicate on proc1's line adds to the
   empty-entry streak (a force that never drops ends in quarantine), and `priority = 7` puts the
   serving line and the relay at 7. The build refuses `services.scmi` without
