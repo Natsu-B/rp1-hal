@@ -35,7 +35,7 @@ config.txt（生成）
   auto_initramfs=0
   arm_64bit=1 ...（固定の行） + config_extra
 cmdline.txt（生成）
-  console=... uio_pdrv_genirq.of_id=generic-uio ... rp1.bundle=<束の SHA-256 先頭 16 桁> + cmdline_extra
+  console=... uio_pdrv_genirq.of_id=generic-uio ... + cmdline_extra + rp1.bundle=<束の id の先頭 16 桁>（必ず最後）
 
 rp1-bundle.img（生成。cargo rp1 build が組み立てる）
   ヘッダー（magic、版、各要素の位置・長さ・SHA-256）
