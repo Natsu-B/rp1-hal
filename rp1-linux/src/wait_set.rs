@@ -193,7 +193,8 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     }
 
     fn arm_mailbox(&mut self) -> Result<()> {
-        self.strict().mailbox.borrow_mut().arm()?;
+        let link = &self.session.link;
+        self.strict().with_mailbox(link, |t| t.arm())?;
         self.mailbox_armed = true;
         Ok(())
     }
@@ -294,7 +295,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
                 match self.session.check_peer(core) {
                     Err(e @ Error::PeerDown(PeerDown::Terminal { .. })) => {
                         if self.mailbox_armed {
-                            strict.mailbox.borrow_mut().acknowledge()?;
+                            strict.with_mailbox(&self.session.link, |t| t.acknowledge())?;
                         }
                         return Err(e);
                     }
@@ -356,7 +357,8 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
             ep.cancel()?;
         }
         if mailbox_armed {
-            self.strict().mailbox.borrow_mut().cancel()?;
+            let link = &self.session.link;
+            self.strict().with_mailbox(link, |t| t.cancel())?;
         }
         Ok(())
     }

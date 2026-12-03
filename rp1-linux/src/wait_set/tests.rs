@@ -738,3 +738,27 @@ fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
     assert_eq!(&left[..3], &[6, 7, 8]);
     drop(peer);
 }
+
+/// The mailbox ticket's liveness check sees the lost window first; it is still LinkDown.
+#[test]
+fn window_loss_seen_by_the_mailbox_arm_is_link_down() {
+    for status in [rp1_proto::link::SHM_WINDOW_LOST, u32::MAX] {
+        let Rig {
+            session,
+            peer: _peer,
+            mut rx,
+            ..
+        } = Rig::new();
+        let mut endpoints: [&mut dyn Waitable; 1] = [&mut rx[0]];
+        let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+        let link = session.link.clone();
+        wait.before_arm = Some(Box::new(move || {
+            link.write(rp1_proto::link::SHM_STATUS, status);
+        }));
+        let result = wait.prepare(Instant::now() + Duration::from_secs(1));
+        assert!(
+            matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))),
+            "{status:#x}: {result:?}"
+        );
+    }
+}

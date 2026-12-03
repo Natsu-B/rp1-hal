@@ -89,7 +89,7 @@ impl Profile {
         let doorbell = doorbell(self.pin)?;
         let live = || ticket_epoch(page, epoch);
         let mut ticket = unsafe { Words::link(page.ptr()).waiter(epoch, live) }?;
-        ticket.arm()?;
+        ticket.arm().map_err(|e| ticket_error(page, e))?;
         let ready = (|| {
             if let Some(ready) = result()? {
                 return Ok(ready);
@@ -100,7 +100,9 @@ impl Profile {
             Self::publish_request(page, request, offered, &doorbell)?;
             wait_startup(listener, end, result)
         })();
-        let cleanup = ticket.acknowledge_and_cancel();
+        let cleanup = ticket
+            .acknowledge_and_cancel()
+            .map_err(|e| ticket_error(page, e));
         ready.and_then(|ready| {
             cleanup?;
             Ok(ready)
@@ -293,7 +295,7 @@ pub(crate) struct StrictSession {
     pub(crate) listener: Rc<Listener>,
     pub(crate) busy: Cell<bool>,
     pub(crate) supervisor_down: Cell<bool>,
-    pub(crate) mailbox: RefCell<Ticket<BootEpoch>>,
+    mailbox: RefCell<Ticket<BootEpoch>>,
     epoch: BootEpoch,
     pub(crate) rpc_reply_wake: bool,
     pub(crate) credit_wake: bool,
@@ -309,6 +311,15 @@ impl StrictSession {
 
     pub(crate) fn check_terminal_epoch(&self, link: &Mapping) -> Result<()> {
         check_status_epoch(link, self.epoch)
+    }
+
+    /// Run `op` on the terminal mailbox ticket, reporting a lost window as LinkDown.
+    pub(crate) fn with_mailbox<T>(
+        &self,
+        link: &Mapping,
+        op: impl FnOnce(&mut Ticket<BootEpoch>) -> std::result::Result<T, SessionError>,
+    ) -> Result<T> {
+        op(&mut self.mailbox.borrow_mut()).map_err(|e| ticket_error(link, e))
     }
 
     pub(crate) fn check_supervisor(&self) -> Result<()> {
@@ -366,6 +377,18 @@ fn ticket_epoch(
         return Err(SessionError::Restarted);
     }
     BootEpoch::new(link.read(mailbox::BOOT_EPOCH))
+}
+
+/// `ticket_epoch` can only say Restarted; the link page tells a lost window apart, so the
+/// diagnosis does not depend on which check read first.
+fn ticket_error(link: &Mapping, error: SessionError) -> Error {
+    if matches!(
+        link.read(proto::link::SHM_STATUS),
+        proto::link::SHM_WINDOW_LOST | u32::MAX
+    ) {
+        return Error::PeerDown(PeerDown::LinkDown);
+    }
+    error.into()
 }
 
 fn check_epoch(link: &Mapping, epoch: BootEpoch) -> Result<()> {
