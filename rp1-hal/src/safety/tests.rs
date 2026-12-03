@@ -251,7 +251,7 @@ fn creation_forces_and_checks_every_pin_before_enable_and_outputs() {
     every_store_is_read_back(&trace, force);
 }
 
-/// Decision D: from `from` on, every store to a pin, RIO or PWM register is followed by a
+/// From `from` on, every store to a pin, RIO or PWM register is followed by a
 /// read of the same register before the next store.
 fn every_store_is_read_back(trace: &Trace, from: usize) {
     let watched = |a: usize| {
@@ -383,7 +383,7 @@ fn the_pin_audit_ends_an_arm_whose_pins_were_forced_late() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     record(bench(0), || {
         let mut safe = armed();
-        // A FORCE that landed after the release (design amendment D5): Armed, pins forced,
+        // A FORCE that landed after the release: Armed, pins forced,
         // every report acknowledged. Only the audit leaves this state.
         crate::test_mmio::write(EN.ctrl() as usize, EN.safe_ctrl());
         at(20_000);
@@ -493,7 +493,7 @@ fn an_owner_without_progress_loses_the_arm() {
     });
 }
 
-/// Decision E: a beat stored after the monitor's snapshot of it and before its time read
+/// A beat stored after the monitor's snapshot of it and before its time read
 /// counts at the next tick and never as a stale beat (the old check took `now - beat` with
 /// the beat one µs newer than `now`).
 #[test]
@@ -507,7 +507,7 @@ fn a_beat_between_the_monitors_two_reads_is_not_stale() {
     assert!(!seen.progressing(1, 41_002, 20_000));
 }
 
-/// Decision E: the time the monitor last saw a change is 64 bits; across the carry of the low
+/// The time the monitor last saw a change is 64 bits; across the carry of the low
 /// word and after a stall longer than 2^32 µs, the deadline still holds.
 #[test]
 fn the_progress_deadline_holds_across_the_timers_carry() {
@@ -642,7 +642,7 @@ fn outputs_never_write_io_bank0_and_read_back_every_store() {
     every_store_is_read_back(&trace, marker + 1);
 }
 
-/// Decision F (2): the FORCE comes first, so a refused output leaves EN forced; the channel
+/// The FORCE comes first, so a refused output leaves EN forced; the channel
 /// never starts.
 #[test]
 fn an_output_too_slow_to_prepare_is_refused_after_the_force() {
@@ -659,7 +659,7 @@ fn an_output_too_slow_to_prepare_is_refused_after_the_force() {
     assert!(!trace.writes.contains(&(GLOBAL_CTRL0 + 0x2000, 1)));
 }
 
-/// Decision H: dropping a `Safe` trips; forgetting it is collected by the progress deadline.
+/// Dropping a `Safe` trips; forgetting it is collected by the progress deadline.
 #[test]
 fn a_dropped_safe_trips_and_a_forgotten_one_loses_its_arm_at_the_deadline() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -790,7 +790,7 @@ fn a_report_from_an_interrupt_inside_a_report_keeps_code_and_latch_together() {
     });
 }
 
-/// Decision H: the slot of design §5.2 holds a `Safe` for the interrupts of its core.
+/// The slot of design §5.2 holds a `Safe` for the interrupts of its core.
 #[test]
 fn a_safe_moves_into_a_slot_of_its_core() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());

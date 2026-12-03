@@ -4,7 +4,7 @@
 EN が落ちてからモータが止まるまでの時間や惰行はドライバと機械の側の話で、ここでは扱わない。
 **ピン照合が通ることと、端子が物理的に safe であることも別。** 照合が確かめるのはレジスタの語で、端子のレベルではない（§5）。
 
-`[package.metadata.rp1.safety]` を宣言した製品だけが使う任意の機能（設計 §5、改訂 3.1 と a39 の修正）。宣言の無い像には何も入らない（0 B。全 CI 像で確認、STATIC）。
+`[package.metadata.rp1.safety]` を宣言した製品だけが使う任意の機能（設計 §5）。宣言の無い像には何も入らない（0 B。全 CI 像で確認、STATIC）。
 lease（Linux が生きている間だけ出力を許す仕組み、S1b）と PIO dead-man・PIO の出力（S2）はまだ無い。今あるのは「RP1 の中だけで閉じる安全出力」。
 
 ## 1. 使い方
@@ -91,7 +91,7 @@ host の workspace の build は package の間で feature が混ざるため）
 | `gpio_irq` のピンは不可 | FORCE / RELEASE は CTRL を語全体で書くので、CTRL の IRQ mask を消す |
 | どちらの core も `systick = true` 不可 | 両 core の SysTick を監視と backstop が使う |
 | `clock.clk_sys_hz` は 200 MHz（v0.1 が受け付ける唯一の値） | 両 SysTick の reload は 200 MHz の S。監視は clk_sys がこの時計でない間 arm を出さない（§3） |
-| `services.scmi` の `core = "proc1"` と一緒に宣言できない（この版） | gate と同居を調べた SCMI サーバーは proc0 の IRQ57 だけ（host 試験、静的検査、ISRAM の収まり、S1a の測定）。proc1 のサーバーと IRQ57 の中継は gate と一緒に試験した像が無い |
+| `services.scmi` の `core = "proc1"` と一緒に宣言できない（この版） | gate と同居を調べた SCMI サーバーは proc0 の IRQ57 だけ（host 試験、静的検査、ISRAM の収まり、実機の診断 1 boot）。proc1 のサーバーと IRQ57 の中継は gate と一緒に試験した像が無い |
 
 **pad は宣言から作る**（`drive = "2mA" | "4mA" | "8mA" | "12mA"`、`slew = "slow" | "fast"`、`pull = "none" | "down" | "up" | "keep"`）。
 既定: `gpio` は 4 mA・slow・pull-down（`PadConfig::OUTPUT_DEFAULT`）、`pwm` は 8 mA・fast・pull なし（PWM driver の値）。どちらも IE と Schmitt は有効。
@@ -127,14 +127,20 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 - **健康**: clk_sys（上）、progress と**ピン照合**。progress は各源の印（`service()` ごと、`ThreadBeat::beat()` ごとに +1）を先に読み、次に時刻を読む。
   監視は印が変わったのを見た時刻を 64 bit で持ち、その時刻から P を過ぎたら健康でない（2 つの読みの間の印は次の tick で数える。時刻の繰り上がり・長い停止の後も同じ）。
   ピン照合は表の全ピンの CTRL と PAD を読み、tick の開始が Armed なら RUN の語、それ以外は SAFE の語と比べる。違えば Blocked、理由 `PinAudit`、記録に最初の不一致のピンとレジスタ。
-  照合は「Armed なのに端子は FORCE 済み」（遅れて着いた FORCE、a39 D5）から出る唯一の経路なので必須。
+  照合は「Armed なのに端子は FORCE 済み」（遅れて着いた FORCE）から出る唯一の経路なので必須。
 - **backstop**（もう一方の core の SysTick、周期 S）: 自分の未承認の報告がある間は毎回 FORCE。`MON_BEAT` が 4S 動かなければ 1 回だけ trip を報告して（code なし）、動くまで毎回 FORCE。
   開始時の `MON_BEAT` は 0 なので、監視が backstop より 4S 以上遅れて始まると起動時に 1 回報告する（無害、latch が 1 進むだけ）。
-- **core の終わり**（`status::stop`・panic・fault）: 詳細 → `STATE` → DSB → FORCE（`gate::end`、a39 の順）。feature `safety` の rp1-rt が `finish` の中で生成した hook を呼ぶ。
+- **core の終わり**（`status::stop`・panic・fault）: 詳細 → `STATE` → DSB → FORCE（`gate::end`）。feature `safety` の rp1-rt が `finish` の中で生成した hook を呼ぶ。
 - **SCMI**（この版では proc0 の IRQ57 がサーバー。monitor でも owner でもよい）: SCMI の線は優先度 6 / 7、監視と backstop の SysTick は 2 なので、
-  SCMI は gate を遅らせない。SCMI を処理する proc0 が終わり（`stop`・panic・fault）に入ると、他の core と同じく `finish` が FORCE し、SCMI もそこで止まる。
-  以後 Linux の SCMI 要求は再起動まで 1 件ずつタイムアウトする（Linux の mailbox の待ち 30 ms）。proc1 は出力を FORCE したまま保つ
-  （proc1 が backstop なら `MON_BEAT` が止まって毎回 FORCE、monitor なら proc0 の `STATE` を見て Blocked）。gate のどの経路も SCMI に依らない。
+  SCMI は gate を遅らせない。gate のどの経路も SCMI に依らない。
+- **SCMI を処理する core の終わり**（STATIC、コードから。実機は `lab/safe-outputs` の end-monitor 像の行）: `finish` が他の core と同じく FORCE する。
+  **SCMI は止まらない**: panic・fault の park は BASEPRI を優先度 2 まで上げ、IRQ57 が動いていなければ fault の優先度に上げて処理を続ける
+  （rp1-rt の `mask_for_park`）。その core の SysTick は止まり、もう一方の core が FORCE を保つ（backstop なら `MON_BEAT` が止まって毎回 FORCE、
+  監視なら相手の `STATE` を見て Blocked）。`status::stop` は何も mask しないので、SCMI もその core の SysTick も動き続ける。
+  止まるのは IRQ57 が終わりの時点で処理中だった時（その要求と以後が Linux の待ち 30 ms ごとにタイムアウト）だけ。これを許すのは、SCMI が書けるものが FORCE した端子に届かないから: FORCE は IO_BANK0 の
+  override（OUTOVER・OEOVER）でどの時計にも依らない。clk_sys などの固定の時計と、像が宣言した block（PWM 出力の PWM）の時計は SCMI では
+  変わらない（rate の変更は `DENIED`、enable は票だけ、`rp1_hal::scmi`）。SCMI が書くのは Linux の block の時計の生成器だけ。止めると Linux の
+  時計の操作が再起動まで 1 件ずつ止まり、安全側に得るものは無い。
 - **語**: `LATCH[2]`・`ACKED[2]`・`PERMIT`・`PREP`・`MON_BEAT`・`PREPARED`・`LOCAL_ARM`・2 つの progress・`SAFE_STATE`・`TRIP_*`・trip の pin と code は共有 SRAM の 1 つの static
   （`.shared`、resident）で、すべて atomic の素の load / store（RMW なし）。core の `STATE` は rp1-rt の status と同じ atomic の語（`rp1_rt::status::__state_word`）。
   compiler fence で MMIO（volatile）との順を保ち、DSB は模型のある場所だけ。RP1 の中だけの語で、wire には載らない（Linux から読めるのは F5 から）。
@@ -151,10 +157,10 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 ## 5. 保証表（lease なし）
 
 記号: P = progress_ms、S = P/4、M = 監視 SysTick の最大入場遅延、M' = backstop の同じ値、W = FORCE の表の時間（store と readback × 2 × ピン）、W_r = release の m2〜m4。
-M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。測るまで数値を名乗らない）。
+M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。実機の診断 1 boot が PASS したが、判定に使う counted の boot は未実行なので数値を名乗らない）。
 
 根拠の印: **model** = host の模型（`rp1_proto::safety::tests`、全 interleaving、STATIC）、**host** = HAL の host 試験（`rp1_hal::safety::tests`、記録した MMIO、STATIC）、
-**H** = 前提 H の下でだけ成り立つ（下）、**HW** = 実機で測った（**まだどの行にも無い**）、**UNKNOWN** = 値が無い。
+**H** = 前提 H の下でだけ成り立つ（下）、**HW** = 実機で測った（**まだどの行にも無い**: 診断 1 boot の PASS だけで、counted は未実行）、**UNKNOWN** = 値が無い。
 
 **模型が扱うもの・扱わないもの**: 模型（M2a / M2b）は gate と Watcher の手順を語と 2 つのピン（EN・X）の単位で、全 interleaving と core の停止で調べる。
 扱わないもの: 時刻の値（G1〜G3 は時計なし、G4 は S/4 単位）、RT の詳細記録・例外入場・割り込み待ち、端子への到達（レジスタの語まで）、HAL の配線（host 試験が見る）、
@@ -180,21 +186,21 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 | 古い指令が release で出る | p1 / p3 | 出ない（release の前に IDLE が settle 済み） | model（B4）、settle = 2 PWM 周期は **H** | settle の値は S1b で測る |
 | 別の arm の指令 | d2・d4 | 書かない | model（B3・B3b）+ host | — |
 | 1 回の誤書き込み（IO_BANK0 / PADS、表のピン） | ピン照合 | **S + M + W**。その間は誤った出力が出る | host（`the_pin_audit_*`）。H に依らない | 表のピンだけ。照合が通るのはレジスタの語で、端子のレベルではない（壊れた PAD が FORCE を受け付けなければ、Blocked は端子のレベルを決めない） |
-| 「Armed なのに端子は FORCE 済み」（遅れて着いた FORCE） | ピン照合 | 次の tick（S + M）で Blocked（`PinAudit`） | 模型の記録 trace（a39 D5）+ host、H に依らない | 安全側（端子は safe）の食い違い |
+| 「Armed なのに端子は FORCE 済み」（遅れて着いた FORCE） | ピン照合 | 次の tick（S + M）で Blocked（`PinAudit`） | 模型の記録 trace + host、H に依らない | 安全側（端子は safe）の食い違い |
 | 別の主体が出力レジスタを書き続ける | ピン照合 | **上限なし**（毎 tick FORCE しても、また書かれる） | — | 非 Armed の tick は照合の前に FORCE するので、直前の誤書き込みを直して照合が通ることもある |
 | 表の外のピン、Linux の停止 | なし | 対象外 | — | lease（S1b）まで |
 | 優先度 0 / 1 か PRIMASK の暴走で両 core の SysTick が飢餓、APB / PCIe の bus stall、両 core 停止 | なし | **上限なし** | model（B8: 2 core 停止は反例が出る） | dead-man（S2）か外部 watchdog |
 | 電源投入 → 監視の最初の tick、RP1 reset 中 | なし | pad は reset 時 OD = 1（DS 表 21、DOC）。レベルは pull / 外付け抵抗次第 | DOC | 最初の tick 以後は FORCE |
 | `p.safety` の前 | 監視の FORCE | 監視の開始から **4S + M** 以内の最初の tick から FORCE（clk_sys が XOSC の間の周期は 4S）。driver はピンを持たないので、`p.safety` が FORCE するまでピンを駆動できない | STATIC | — |
-| `platform::prepare` の前（clk_sys = XOSC） | 健康（clk_sys のレジスタ） | arm を出さない・release しない（周期 4S の間、§3「prepare の前」）。arm の途中で clk_sys が変われば次の tick（S + M）で Blocked（`Clock`） | host（`no_arm_is_offered_or_released_before_clk_sys_is_final`、`an_arm_ends_when_clk_sys_leaves_its_final_clock`）、HW の行は `lab/safe-outputs` | この間の上限は 4S を使う（progress の行は P + 8S + 2M + W） |
+| `platform::prepare` の前（clk_sys = XOSC） | 健康（clk_sys のレジスタ） | arm を出さない・release しない（周期 4S の間、§3「prepare の前」）。arm の途中で clk_sys が変われば次の tick（S + M）で Blocked（`Clock`） | host（`no_arm_is_offered_or_released_before_clk_sys_is_final`、`an_arm_ends_when_clk_sys_leaves_its_final_clock`）。実機の行（`lab/safe-outputs` の `SAFE_CLOCK`、`lab/safe-outputs-early`）は未実行 | この間の上限は 4S を使う（progress の行は P + 8S + 2M + W） |
 | clk_sys / PLL / XOSC 停止 | なし | 上限なし | — | 最後の出力が続く見込み（I） |
 | 誤った duty・目標 | なし | 防げない | — | 利用者の上限検査 |
 | 監視と owner が同じ core | — | 「片コア停止」の行（owner と監視の停止）は名乗れない | — | build が警告 |
 
-**前提 H**（a39、a51 §4。`docs/protocol.md` §12）: APB の readback でその core の store が完了する、2 core の APB store は readback の順に見える。
+**前提 H**（`docs/protocol.md` §12）: APB の readback でその core の store が完了する、2 core の APB store は readback の順に見える。
 m4（B5）・fault と release（B9）・release の窓（B2）・FORCE の readback の意味（B7）は行全体がこの下。B1・B6 は「報告が着く → FORCE が着く」と「readback の時点で FORCE が着いている」の部分がこの下。
 B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完了する」（DOC + HYP）の下。実機の S1P 探針は反例 0 だが位相の被覆が不完全で、H は HW に上がっていない。
-そのため S1a の APB の store は DSB だけに頼らず、どれも同じレジスタの readback が続く（FORCE・RELEASE は各 CTRL・PAD、作る順の RESETS・RIO・PWM、出力の DUTY・UPDATE・RIO OUT。
+そのため安全出力の APB の store は DSB だけに頼らず、どれも同じレジスタの readback が続く（FORCE・RELEASE は各 CTRL・PAD、作る順の RESETS・RIO・PWM、出力の DUTY・UPDATE・RIO OUT。
 自分で消える UPDATE だけは値を比べず、readback が完了させるだけ）。PADS は IO_BANK0 と別の slave で、その store を完了させるのは PADS 自身の readback。
 ピン照合と backstop を必ず含む。
 
@@ -210,10 +216,10 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 
 | 試験 | 壊すと落ちるもの |
 |---|---|
-| rp1-proto `safety::tests`（M2a / M2b の模型、変異つき） | gate と Watcher の規則（docs/protocol.md §11・§12）。S1a は FORCE と RELEASE の各 store に readback を足した（模型は各 CTRL の readback を 1 step にする） |
+| rp1-proto `safety::tests`（M2a / M2b の模型、変異つき） | gate と Watcher の規則（docs/protocol.md §11・§12）。HAL は FORCE と RELEASE の各 store に readback を足した（模型は各 CTRL の readback を 1 step にする） |
 | rp1-hal `safety::tests`（`an_arm_is_offered_prepared_released_and_driven` ほか） | HAL の配線: 作る順と readback、語の対応、IDLE → settle → PREPARED、RUN の順、trip と code（同じ core の割り込みの報告が重なる場合を含む）、読み戻せない指令の戻り値、progress（2 つの読みの間の印、繰り上がり、thread）、ピン照合の記録、backstop、drop / forget、`SafeSlot`、`PrepareTooShort` |
 | rp1-hal `tests/ui_safety`・`tests/pass_safety`（rp1-build が生成したコード `tests/safety_generated.inc`・`safety_generated_four.inc` に対して） | 別の channel・出力の抜け・足し・宣言したピンの `Pin`・利用者の `Outputs`・`&mut T` / `T` を返す API・safe なコードからの生成コード用の入口がコンパイルできること、`SafeSlot` を割り込みから使う例・出力 4 本の宣言がコンパイルできないこと |
 | rp1-build `safety::tests` | 表の生成（EN 先頭、FUNCSEL、pad）、E7 の拒否（出力 5 本を含む）、生成コード、宣言の無い時の 1 行、生成した試験用のコードが最新であること |
 | rp1-rt `with_safety_the_state_goes_through_the_hook_after_the_details` | hook の位置（詳細の後、STATE の store を hook が持つ） |
 | `lab/safe-outputs/static_check.py`（CI の firmware 行） | handler・そこから呼ぶ関数・表・行の配置、常駐部の外への分岐、間接分岐 |
-| 実機 `lab/safe-outputs`（測定 2 と刺激） | §5 の UNKNOWN の値と各行の上限。**未実行** |
+| 実機 `lab/safe-outputs`（測定 2 と刺激）、`lab/safe-outputs-early`（prepare の前の arm） | §5 の UNKNOWN の値と各行の上限。全行の像の診断 1 boot が PASS（2026-12-04、RP1 の中の観測だけ。m4 の窓の EN のパルスは見えていない）。counted の boot、`safe-outputs-early`、prepare の前の tick の行、ESP32 での EN のパルスの観測は**未実行** |
