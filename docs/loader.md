@@ -79,38 +79,37 @@ VPU ファーム: config.txt / cmdline.txt を処理、rp1-bundle.img を initra
 - 手順 6 の I2C 書き込みは約 3 秒かかる（HW）。v0.1 はそのまま受け入れる。短くする案（I2C で小さな stub だけ書き、残りは PCIe の BAR2 経由で書く）は v0.2 で検討。
 - 手順 7 は、Linux が起動してから RP1 の不調に気づく（SCMI のクロック待ちで止まる等）のを避けるため。既存 PoC で動いている経路。
 
-## 3. 失敗したとき（公式のブートローダーに合わせる）
+## 3. 失敗したとき
 
 公式の EEPROM ブートローダーは、起動方法が失敗すると `BOOT_ORDER` の次の起動方法へ進み、`0xf`（RESTART）なら最初からやり直し、
 `0xe`（STOP）ならエラー表示を出して止まる（DOC: Raspberry Pi の BOOT_ORDER の説明。boot.conf のコメントが参照している）。
 この CM5 の現在の起動順は `order f1`（NETWORK → SD → RESTART、UART10 の `Boot mode: NETWORK (02) order f1`、HW）。
 
-ローダーの失敗は「この起動方法の失敗」とみなし、同じ規則に従いたい。ただし **`/chosen/bootloader` に残りの起動順は無い**
+ローダーの失敗を「この起動方法の失敗」として同じ規則に従わせたいが、**`/chosen/bootloader` に残りの起動順は無い**
 （HW 2026-10-28: 全 10 属性 `boot-mode=2`, `version`, `capabilities`, `update-timestamp`, `build-timestamp`, `tryboot`, `rsts`,
-`partition`, `arg1`, `count`。BOOT_ORDER 相当は無い）。
-今の起動方法（`boot-mode`）は分かるが、「次」はローダーが自分では知らない。そこで:
+`partition`, `arg1`, `count`。BOOT_ORDER 相当は無い）。今の起動方法（`boot-mode`）の種類は分かるが、「次」はローダーが自分では知らない。
 
-1. 理由を UART10 に出し、ACT LED でエラーを示す。形式は公式に合わせ「長い点滅 n 回 → 短い点滅 m 回、通常 2 秒休んで繰り返す」
-   （DOC: Raspberry Pi「LED warning flash codes」。例 0/3 一般的な起動失敗、4/3 RP1 が無い）。EL2 からの LED 制御は未実装・未試験。
-2. 次の起動方法を決める。候補（どれも未試験）:
-   - **案 A（DOC/HYP）: 一回限りの起動順で再起動する。** ファームの `set_reboot_order`（config.txt の説明。実行時は mailbox
-     property tag `0x0003808b`、4 byte の新しい BOOT_ORDER）。再起動に耐えるレジスタに置かれ、使われたら消える（DOC）。
-     値は宣言（例 `boot.fallback_order`、束のヘッダーに入れる）と現在の `boot-mode` から作る。EL2 の third stage loader から
-     この mailbox が使えるかは HYP。
-   - **案 B（HYP）: EEPROM 側の BOOT_ORDER をそのまま次へ進める。** 再起動後は EEPROM が BOOT_ORDER を最初から辿るので、
-     普通に再起動すると同じ方法を再試行するだけになる（= RESTART 相当）。EEPROM の BOOT_ORDER をローダーが読む手段
-     （mailbox で bootloader 設定を読む等）は未確認。読めれば「現在の `boot-mode` の次の nibble」を案 A に渡せる。
-   - どちらも使えない場合は普通に再起動する（結果として RESTART と同じくやり直しになる）。
-3. 次が STOP（`0xe`）なら停止する（案 A/B で次が分かるときだけ判断できる）。
+**実装している規則（v0.1）**: どの手順で失敗しても、理由を UART10 に `FAIL: <理由>` と出して停止する（WFE で止まり、
+再起動しない。例外も ESR/ELR/FAR を出して同じく停止）。HW（2026-10-29、負例 ×1）。次の起動方法へは進まない。
+手順 6 以降で止まった場合、再起動しないので RP1 は標準ファームに戻らない（STATIC）。
+ACT LED のエラー表示（公式の「長い点滅 n 回 → 短い点滅 m 回」、DOC: Raspberry Pi「LED warning flash codes」）は未実装。
 
-| どこで | RP1 の状態 | 動作 |
-|---|---|---|
-| 手順 1〜5（RP1 に触る前） | EEPROM が載せた標準の RP1 ファームのまま | 上記 1〜3 |
-| 手順 6〜7（RP1 を再ロードした後） | ファームが無い / 動いていない | 上記 1〜3（再起動で EEPROM が RP1 を標準ファームに戻す） |
-| 手順 8 | — | 上記 1〜3 |
+**次の起動方法へ進む（未実装の設計項目）**。満たすべき制約:
 
-- 宣言 `boot.on_failure = "stock"` を書いた場合だけ、手順 1〜5 の失敗では overlay を当てずに元の DTB で本来のカーネルを起動する（素の Raspberry Pi OS として動く）。既定ではない。
-- 同じ失敗で再起動を繰り返し続けるのは公式の RESTART と同じ振る舞い。止めたい場合は起動順を STOP で終える（公式と同じ設定で制御する）。
+- 先へ進めるのは、BOOT_ORDER の中の現在位置と次の値が一意に分かるときだけ。分からないときは停止する。
+  普通の再起動では EEPROM が BOOT_ORDER を先頭から辿り直すので、先頭の起動方法で毎回ローダーまで届く構成では同じ失敗を
+  繰り返し、末尾に置いた STOP（`0xe`）に届かない。
+- `boot-mode` だけでは位置は決まらない。同じ起動方法が BOOT_ORDER に 2 回以上あると、どれが今の試行か区別できない。
+  BOOT_ORDER を読めても、`boot-mode` の値が一度だけ現れる場合に限り次の nibble が決まる。
+- 次が STOP なら停止する。
+
+候補（どれも未試験）:
+
+- **案 A（DOC/HYP）: 一回限りの起動順で再起動する。** ファームの `set_reboot_order`（config.txt の説明。実行時は mailbox
+  property tag `0x0003808b`、4 byte の新しい BOOT_ORDER）。再起動に耐えるレジスタに置かれ、使われたら消える（DOC）。
+  EL2 の third stage loader からこの mailbox が使えるかは HYP。
+- **案 B（HYP）: EEPROM の BOOT_ORDER を読み、現在位置の次を案 A に渡す。** 読む手段（mailbox で bootloader 設定を読む等）は未確認。
+- `boot.on_failure = "stock"`（手順 1〜5 の失敗では overlay を当てずに元の DTB で本来のカーネルを起動する）は案のまま。宣言には無い。
 
 ### 3.1 Linux 側の衝突は既定で「無効化して印」、停止は選択（2026-10-30 改訂）
 
@@ -124,8 +123,7 @@ v0.1 は「overlay 適用後の検査で衝突が 1 件でもあれば停止（�
 | `linux.on_conflict = "refuse"` で衝突あり | 停止（RP1 も Linux も起動しない） | 理由ごとに `RP1BOOT_LINUX_REFUSED why=..`、`FAIL: .. RP1 not started` |
 | 保護ノードに衝突・コンソールが RP1 所有・DT の不備・再検査の失敗 | 停止（方針によらない） | 同上 |
 
-- 停止からの戻し方は config.txt の該当 `dtoverlay=` を外すこと（または宣言を直して作り直す）。停止後の次の起動方法は §3 の
-  とおり未実装（理由を出して止まるだけ）。
+- 停止からの戻し方は config.txt の該当 `dtoverlay=` を外すこと（または宣言を直して作り直す）。停止後に次の起動方法へは進まない（§3）。
 - RP1 と無関係な DT の不備（解決できない `stdout-path` の別名、他のコントローラ宛ての壊れた `*-gpios` など）では止めない。
   Linux も無視して起動できるため。コンソールが分からないときに止めるのは、gpiomem 方針以外の無効化候補（衝突）があるときだけ。
   既定の gpiomem 方針では実機の DTB に常に `gpiomem@d0000` の無効化が 1 件あるが、gpiomem は互換と reg で特定でき、コンソールには
@@ -149,8 +147,8 @@ v0.1 は「overlay 適用後の検査で衝突が 1 件でもあれば停止（�
 
 1. **大きなファイルを VPU ファームに読ませる（束を `initramfs` として渡す）**。ローダーから SD・TFTP・Ethernet の処理が消え、起動も速くなる見込み。
    前に決めた「ローダーが config.txt を読み直してハッシュ照合」は、§1 の確かめ方（束・cmdline のハッシュ・衝突検査）に置き換える。
-2. **失敗時は公式のブートローダーと同じ規則**（§3）。BOOT_ORDER の次へ進むか、STOP なら止まる。`on_failure = "stock"` は任意の選択肢。
-   2026-10-28 修正: DTB から残りの起動順は読めない（HW）。次の方法は `set_reboot_order`（案 A、DOC/HYP）か EEPROM の BOOT_ORDER（案 B、HYP）で決め、どちらも検証してから確定する。
+2. **失敗時は停止する**（§3）。DTB から残りの起動順は読めない（HW）。次の起動方法へ進むのは、BOOT_ORDER 上の位置と次の値が
+   一意に分かる手段（案 A・B、未検証）ができてからで、それまでは不明として停止する。
 3. **手順 7（PCIe を初期化し直して準備完了を待つ）を既定で有効**にする。
 4. **I2C の約 3 秒は v0.1 では受け入れる**。PoC ローダーが遅い原因は 2026-10-28 に調べた（§0）: 主因は TFTP ではなくソフトウェアの gzip 展開と SHA-256。
 
