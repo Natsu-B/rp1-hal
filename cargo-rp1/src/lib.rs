@@ -1159,7 +1159,7 @@ fn table_successors(
     ins: &Instruction,
     width: u32,
     state: &State,
-    bound: Option<(usize, u32)>,
+    bounds: &State,
     by_address: &BTreeMap<u32, usize>,
     read_word: &impl Fn(u32) -> Option<u32>,
 ) -> Option<Vec<usize>> {
@@ -1181,7 +1181,7 @@ fn table_successors(
         index..=index
     } else {
         // A bounded compiler switch may have padding after its last entry.
-        let (_, limit) = bound.filter(|&(r, limit)| r == index && limit <= u32::from(u16::MAX))?;
+        let limit = bounds[index].filter(|&limit| limit <= u32::from(u16::MAX))?;
         0..=limit
     };
     let mask = if width == 1 {
@@ -1220,8 +1220,9 @@ fn propagate(
         .map(|(i, x)| (x.address, i))
         .collect();
     let mut states: Vec<Option<State>> = vec![None; instructions.len()];
-    // Strict mode only: adjacent `cmp rN, #max; bhi default; tbb/tbh` fall-through evidence.
-    let mut index_bounds = vec![None; instructions.len()];
+    // Strict mode only: unsigned upper bounds, and a comparison available to the next BHI.
+    let mut bounds_at = vec![[None; 16]; instructions.len()];
+    let mut compares_at: Vec<Option<(usize, u32)>> = vec![None; instructions.len()];
     // Permissive mode only: registers that reached an instruction with two different constants.
     let mut conflicts = vec![0u16; instructions.len()];
     let mut queue = VecDeque::new();
@@ -1237,6 +1238,7 @@ fn propagate(
         while let Some(i) = queue.pop_front() {
             let ins = &instructions[i];
             let mut state = states[i].unwrap();
+            let mut bounds = bounds_at[i];
             let parts: Vec<_> = ins.args.split(',').map(str::trim).collect();
             let dest = parts.first().and_then(|s| reg(s));
             let op = ins.op.as_str();
@@ -1245,6 +1247,7 @@ fn propagate(
             match op {
                 "mov" | "movs" | "movw" => {
                     if let Some(r) = dest {
+                        bounds[r] = None;
                         state[r] = match parts.as_slice() {
                             [_, source] => immediate(source).or_else(|| state[reg(source)?]),
                             // GNU objdump can print immediate shifts as a shifted MOV.
@@ -1258,6 +1261,7 @@ fn propagate(
                 }
                 "lsl" | "lsls" | "lsr" | "lsrs" | "asr" | "asrs" | "ror" | "rors" => {
                     if let Some(r) = dest {
+                        bounds[r] = None;
                         state[r] = match parts.as_slice() {
                             [_, source, amount] => {
                                 reg(source).and_then(|s| state[s]).and_then(|value| {
@@ -1270,12 +1274,14 @@ fn propagate(
                 }
                 "movt" => {
                     if let Some(r) = dest {
+                        bounds[r] = None;
                         state[r] = state[r]
                             .and_then(|lo| Some((lo & 0xffff) | (immediate(parts.get(1)?)? << 16)));
                     }
                 }
                 "add" | "adds" | "sub" | "subs" => {
                     if let Some(r) = dest {
+                        bounds[r] = None;
                         state[r] = (|| {
                             let (base, offset) = if parts.len() == 2 {
                                 (state[r]?, immediate(parts[1])?)
@@ -1292,6 +1298,7 @@ fn propagate(
                 }
                 "ldr" => {
                     if let Some(r) = dest {
+                        bounds[r] = None;
                         // Fold only PC-relative literal-pool loads. A load through any other register
                         // reads memory whose run-time value the checker cannot know (review #2).
                         state[r] = if pc_literal(&ins.args) {
@@ -1301,9 +1308,22 @@ fn propagate(
                         };
                     }
                 }
+                "and" | "ands" | "ubfx" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" if !permissive => {
+                    if let Some(r) = dest {
+                        bounds[r] = match (op, parts.as_slice()) {
+                            ("and" | "ands", [_, mask] | [_, _, mask]) => immediate(mask),
+                            ("ubfx", [_, _, _, width]) => immediate(width)
+                                .filter(|n| (1..=32).contains(n))
+                                .map(|n| u32::MAX >> (32 - n)),
+                            _ => None,
+                        };
+                        state[r] = None;
+                    }
+                }
                 "bl" | "blx" => {
                     for r in [0, 1, 2, 3, 12, 14] {
                         state[r] = None;
+                        bounds[r] = None;
                     }
                 }
                 "b" => {
@@ -1312,14 +1332,9 @@ fn propagate(
                     }
                 }
                 op if !permissive && let Some(width) = table_width(op) => {
-                    if let Some(targets) = table_successors(
-                        ins,
-                        width,
-                        &state,
-                        index_bounds[i],
-                        &by_address,
-                        &read_word,
-                    ) {
+                    if let Some(targets) =
+                        table_successors(ins, width, &state, &bounds, &by_address, &read_word)
+                    {
                         successors = targets;
                     } else {
                         // Any decoded forward target within the entry width may be reached.
@@ -1361,6 +1376,7 @@ fn propagate(
                 op if op.starts_with("ldrex") || op.starts_with("strex") => {
                     if let Some(r) = dest {
                         state[r] = None;
+                        bounds[r] = None;
                     }
                 }
                 _ if permissive => {
@@ -1368,13 +1384,19 @@ fn propagate(
                         state[r] = None;
                     }
                 }
-                _ => state.fill(None),
+                _ => {
+                    state.fill(None);
+                    bounds.fill(None);
+                }
             }
             if ins.args.contains('!') || ins.args.contains("],") {
                 let base = ins.args.split('[').nth(1).unwrap_or(&ins.args);
                 match base.split([',', '!', ']']).next().and_then(reg) {
                     Some(r) if permissive => state[r] = None,
-                    _ => state.fill(None),
+                    _ => {
+                        state.fill(None);
+                        bounds.fill(None);
+                    }
                 }
             }
             visit(ins.address, &state);
@@ -1386,36 +1408,54 @@ fn propagate(
                 && i + 1 < instructions.len()
                 && !(permissive && roots.binary_search(&(i + 1)).is_ok()))
             .then_some(i + 1);
-            let next_bound = fallthrough
-                .filter(|&j| {
-                    !permissive
-                        && !instructions[j].after_data
-                        && matches!(
-                            instructions[j].address.checked_sub(ins.address),
-                            Some(2 | 4)
-                        )
-                })
-                .and_then(
-                    |j| match (op, instructions[j].op.as_str(), parts.as_slice()) {
-                        ("cmp", "bhi", [r, limit]) => Some((reg(r)?, immediate(limit)?)),
-                        ("bhi", next, _) if table_width(next).is_some() => index_bounds[i],
-                        _ => None,
-                    },
-                );
+            let adjacent = fallthrough.is_some_and(|j| {
+                !instructions[j].after_data
+                    && matches!(
+                        instructions[j].address.checked_sub(ins.address),
+                        Some(2 | 4)
+                    )
+            });
+            let comparison = match (op, parts.as_slice()) {
+                ("cmp", [r, limit]) if !permissive && adjacent => reg(r).zip(immediate(limit)),
+                _ => None,
+            };
+            let mut fallthrough_bounds = if adjacent { bounds } else { [None; 16] };
+            if adjacent
+                && op == "bhi"
+                && let Some((r, limit)) = compares_at[i]
+            {
+                fallthrough_bounds[r] = Some(bounds[r].map_or(limit, |old| old.min(limit)));
+            }
             // A register written with a constant here is no longer a merge conflict.
             let mask = (0..16)
                 .filter(|r| conflicts[i] & (1 << r) != 0 && state[*r].is_none())
                 .fold(0u16, |m, r| m | (1 << r));
-            let branch_state = if unresolved_table { [None; 16] } else { state };
+            let (branch_state, branch_bounds) = if unresolved_table {
+                ([None; 16], [None; 16])
+            } else {
+                (state, bounds)
+            };
             let edges = successors
                 .into_iter()
-                .map(|next| (next, None, branch_state))
-                .chain(fallthrough.map(|next| (next, next_bound, state)));
-            for (next, bound, state) in edges {
-                let merged_bound = if states[next].is_none() || index_bounds[next] == bound {
-                    bound
+                .map(|next| (next, branch_state, branch_bounds, None))
+                .chain(fallthrough.map(|next| (next, state, fallthrough_bounds, comparison)));
+            for (next, state, bounds, comparison) in edges {
+                let merged_comparison = if states[next].is_none() || compares_at[next] == comparison
+                {
+                    comparison
                 } else {
                     None
+                };
+                let merged_bounds = match states[next] {
+                    _ if permissive => [None; 16],
+                    None => bounds,
+                    // Both paths must bound the index. Use the larger of their bounds.
+                    Some(old) => core::array::from_fn(|r| {
+                        bounds_at[next][r]
+                            .or(old[r])
+                            .zip(bounds[r].or(state[r]))
+                            .map(|(a, b)| a.max(b))
+                    }),
                 };
                 let (merged, merged_mask) = match states[next] {
                     None => (state, mask),
@@ -1445,11 +1485,13 @@ fn propagate(
                 };
                 if states[next] != Some(merged)
                     || conflicts[next] != merged_mask
-                    || index_bounds[next] != merged_bound
+                    || bounds_at[next] != merged_bounds
+                    || compares_at[next] != merged_comparison
                 {
                     states[next] = Some(merged);
                     conflicts[next] = merged_mask;
-                    index_bounds[next] = merged_bound;
+                    bounds_at[next] = merged_bounds;
+                    compares_at[next] = merged_comparison;
                     queue.push_back(next);
                 }
             }
@@ -1730,6 +1772,42 @@ mod tests {
             assert_eq!(check_exclusives(&known_index, read).unwrap(), 1);
             let unguarded = text.replace("bhi 1018", "cbnz r0, 1018");
             assert!(check_exclusives(&unguarded, read).is_err());
+            assert!(check_exclusives(&text, |_| None).is_err());
+        }
+    }
+
+    #[test]
+    fn switch_index_bounds_survive_intervening_instructions() {
+        for (op, word) in [
+            ("tbb [pc, r2]", 0x0000_0502),
+            ("tbh [pc, r2, lsl #1]", 0x0005_0002),
+        ] {
+            let text = format!(
+                "00001000 <f>:
+1000: movw r1, #0x2000
+1004: movt r1, #0x1000
+1008: cmp r2, #1
+100a: bhi 1024
+100c: ubfx r3, r0, #0, #4
+1010: {op}
+1014: .word {word:#x}
+1018: movt r1, #0x1000
+101c: b 1020
+101e: b 1020
+1020: ldrex r0, [r1]
+1024: bx lr"
+            );
+            let read = |addr| (addr == 0x1014).then_some(word);
+            let masked = text.replace("1008: cmp r2, #1\n100a: bhi 1024", "1008: and.w r2, r0, #1");
+            assert_eq!(check_exclusives(&text, read).unwrap(), 1);
+            assert_eq!(check_exclusives(&masked, read).unwrap(), 1);
+
+            let shared = text.replace("1018: movt r1, #0x1000", "1018: movt r1, #0x2000");
+            let changed_index = text.replace("ubfx r3, r0", "ubfx r2, r0");
+            for rejected in [&shared, &changed_index] {
+                let error = check_exclusives(rejected, read).unwrap_err().to_string();
+                assert!(error.contains("exclusive at 0x00001020"), "{error}");
+            }
             assert!(check_exclusives(&text, |_| None).is_err());
         }
     }
