@@ -1272,6 +1272,27 @@ fn tx_cancel_drains_with_dreq_and_retires_the_request_before_reuse() {
 }
 
 #[test]
+fn elapsed_tx_cancel_does_not_pull_another_fifo_batch() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        io.tx_drain = Some(queue(8, 32));
+        let end = Deadline::at(Instant::from_ticks(io.now));
+
+        assert_eq!(
+            transfer.cancel_tx(&mut io, || Ok(()), end),
+            Err(Error::Recovering)
+        );
+        assert_eq!(transfer.tx_drain().pulls, 8);
+        assert!(matches!(transfer.retirement, Retirement::Payload));
+        assert_tx_halted();
+    });
+}
+
+#[test]
 fn tx_terminal_with_data_left_cannot_retire_the_endpoint() {
     with_running_tx(|mut tx| {
         let mut io = fake();

@@ -768,7 +768,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
             let remaining = end.check(read_instant(io));
             // This loop's checks use `matches!`: `==` is a call at opt-level z.
             let result = if cancel {
-                self.stop(io, Error::Cancelled)
+                self.stop(io, Error::Cancelled, remaining.is_ok())
             } else {
                 self.settle_ack(io, false)
             };
@@ -808,25 +808,32 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
 
     fn cancel(&mut self, io: &mut impl Registers, reason: Error) -> Result<(), Error> {
         let end = Deadline::after_ticks(read_instant(io), CLEANUP_US)?;
-        let result = self.stop(io, reason);
+        let result = self.stop(io, reason, true);
         self.finish_cancel(io, end, result)
     }
 
-    fn stop(&mut self, io: &mut impl Registers, reason: Error) -> Result<(), Error> {
+    fn stop(
+        &mut self,
+        io: &mut impl Registers,
+        reason: Error,
+        drain_tx: bool,
+    ) -> Result<(), Error> {
         self.halt_tx();
         if matches!(self.retirement, Retirement::Payload) {
             if !self.endpoint.is_tx() {
                 self.endpoint.mask(io)?;
             }
-            let result = self.raw.stop(io, reason);
-            if matches!(result, Err(Error::Recovering))
-                && self.endpoint.is_tx()
-                && enabled(io, self.raw.n)
-            {
-                self.endpoint
-                    .make_tx_room(io, self.raw.n, self.capacity, &mut self.tx_drain);
+            if let Err(error) = self.raw.stop(io, reason) {
+                if drain_tx
+                    && matches!(error, Error::Recovering)
+                    && self.endpoint.is_tx()
+                    && enabled(io, self.raw.n)
+                {
+                    self.endpoint
+                        .make_tx_room(io, self.raw.n, self.capacity, &mut self.tx_drain);
+                }
+                return Err(error);
             }
-            result?;
         }
         self.retire(io)
     }
@@ -885,7 +892,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         context: impl FnOnce() -> Result<C, timer::Error>,
         end: Deadline,
     ) -> Result<(), Error> {
-        let result = self.stop(io, Error::Cancelled);
+        let result = self.stop(io, Error::Cancelled, true);
         if !matches!(result, Err(Error::Recovering)) {
             return self.finish_cancel(io, end, result);
         }
