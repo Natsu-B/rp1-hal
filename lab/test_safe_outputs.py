@@ -167,9 +167,9 @@ GOOD = {
     "OWNER_STALL": dict(arm=4, done=1, began=1000, ended=201000, fell=30000, en_high_now=0, state=5, state_arm=4,
                         reason=4),
     "MONITOR_STALL": dict(arm=5, began=1000, ended=201000, fell=29000, state_at_resume=5, next_state=5, next_arm=5),
-    "COLLIDE": dict(delay_us=1, arm=6, asked_at=1000, trip_at=1001, observed_from=990, observed_until=31010,
-                    samples=3000, max_gap_us=8, high_samples=10, last_high_at=1020, forced_m2=0, forced_m4=1,
-                    state=5, arm_after=6),
+    # The timing of a collision row is collide_values'.
+    "COLLIDE": dict(arm=6, asked_at=1000, samples=3000, max_gap_us=8, high_samples=10, release_ran=1, forced_m2=0,
+                    forced_m4=0, state=5, arm_after=6),
     # The capture's gap limit: a 5 µs turn + a 3 µs backstop tick + W (1 µs) + 2 µs = 11 µs.
     "SCHEDULE": dict(m_latency_max_cycles=400, m_span_max_cycles=900, m_anchor_over_us=1, m_anchor_under_us=0,
                      b_latency_max_cycles=600, b_span_max_cycles=600, b_anchor_over_us=0, b_anchor_under_us=1),
@@ -179,6 +179,44 @@ GOOD = {
                     state_arm=7, reason=3),
     "END": {},
 }
+
+
+# Releases 10,000..10,004 µs after the ask (median 10,002), windows of 20 µs; the sweep runs
+# from -5 µs (one loop turn, SAFE_LOOP's 1,000 cycles) to 20 µs (the reach) around it. The
+# first ten swept trips hit at m4.
+SEED = 0x0000_9a37
+RELEASE_AFTER_ASK = (10_000, 10_004, 10_001, 10_003, 10_002)
+REACH_US = 20
+M4_HITS = 10
+
+
+def sweep_of(turn_us):
+    """The sweep a boot's calibration rows and loop turn give."""
+    return verify.Sweep([{"asked_at": "1000", "trip_at": str(1000 + verify.AIM_DELAY_US), "release_ran": "1",
+                          "release_entry": str(1000 + after), "release_end": str(1000 + after + REACH_US)}
+                         for after in RELEASE_AFTER_ASK], turn_us, SEED)
+
+
+SWEEP = sweep_of(5)
+
+
+def collide_values(n, sweep=SWEEP):
+    """A collision row that passes: calibration rows trip after their release, swept rows at
+    the sweep's delays."""
+    v = dict(GOOD["COLLIDE"], n=n)
+    asked = v["asked_at"]
+    if n < verify.AIMS:
+        entry = asked + RELEASE_AFTER_ASK[n]
+        v.update(delay_us=verify.AIM_DELAY_US, aim_us=0, lo_us=0, hi_us=0, seed=0, offset_us=0)
+    else:
+        i = n - verify.AIMS
+        entry = asked + sweep.aim
+        v.update(delay_us=sweep.delay(i), aim_us=sweep.aim, lo_us=sweep.lo, hi_us=sweep.hi, seed=SEED,
+                 offset_us=sweep.offset(i), forced_m4=int(i < M4_HITS))
+    trip = asked + v["delay_us"]
+    v.update(trip_at=trip, observed_from=asked - 10, observed_until=trip + 30_010, last_high_at=trip + 19,
+             release_entry=entry, release_end=entry + REACH_US)
+    return v
 
 
 def render(kind, values):
@@ -204,6 +242,8 @@ def boot_lines(image="full", changes=None, **named):
     a kind (or `changes[(kind, key)]` to one)."""
     changes = {**(changes or {}), **named}
     out, req = [], [10]
+    turn = {**GOOD["LOOP"], **changes.get("LOOP", {}), **changes.get(("LOOP", None), {})}["max_cycles"]
+    sweep = sweep_of(-(-turn // verify.CYCLES_PER_US))
 
     def values(kind, key, base):
         v = {**base, **changes.get(kind, {}), **changes.get((kind, key), {})}
@@ -231,7 +271,7 @@ def boot_lines(image="full", changes=None, **named):
         else:
             base = dict(GOOD[kind])
             if kind == "COLLIDE":
-                base["n"] = key
+                base = collide_values(key, sweep)
             elif key is not None:
                 base["rep"] = key
             line = render(kind, values(kind, key, base))
@@ -275,13 +315,13 @@ class Verify(unittest.TestCase):
             ({"MONITOR_STALL": {"next_state": 3}}, "MONITOR_STALL"),
             ({"MONITOR_STALL": {"fell": 31100}}, "MONITOR_STALL"),
             ({"RELEASE_STOP": {"state": 3}}, "RELEASE_STOP"),
-            ({"COLLIDE": {"last_high_at": 1053}}, "COLLIDE"),
-            ({"COLLIDE": {"trip_at": 1000, "delay_us": 5}}, "COLLIDE"),
+            ({("COLLIDE", 7): {"last_high_at": collide_values(7)["trip_at"] + 52}}, "COLLIDE"),
+            ({("COLLIDE", 7): {"trip_at": 1000}}, "COLLIDE"),
             ({"UNACKED": {"fell": 6600}}, "UNACKED"),
             ({"UNACKED": {"over_at": 300000}}, "UNACKED"),
             ({"UNACKED": {"reason": 4}}, "UNACKED"),
         ]:
-            lines, result = verify.verify(boot(**change))
+            lines, result = verify.verify(boot(changes=change))
             self.assertEqual(result, "FAIL", change)
             self.assertIn(f"SAFE_VERIFY row={row} ", "\n".join(l for l in lines if "pass=0" in l), change)
 
@@ -317,29 +357,79 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.result(boot(changes={("M2", "fault"): {"r_window": 1}})), "FAIL")
 
     def test_collide_judges_the_capture_with_this_boots_release_window(self):
-        # W_r + W + slack = 0.5 + 1 + 50 µs after the trip at 1001.
-        self.assertEqual(self.result(boot(changes={("COLLIDE", 7): {"last_high_at": 1052}})), "PASS")
-        lines, result = verify.verify(boot(changes={("COLLIDE", 7): {"last_high_at": 1053}}))
+        # W_r + W + slack = 0.5 + 1 + 50 µs after the trip.
+        trip = collide_values(7)["trip_at"]
+        self.assertEqual(self.result(boot(changes={("COLLIDE", 7): {"last_high_at": trip + 51}})), "PASS")
+        lines, result = verify.verify(boot(changes={("COLLIDE", 7): {"last_high_at": trip + 52}}))
         self.assertEqual(result, "FAIL")
         self.assertIn("EN high 52 us after the trip > 52 us", "\n".join(lines))
         # A high sample after the trip is judged even with gaps; no high sample has no time.
-        late_with_gap = {("COLLIDE", 7): {"last_high_at": 5000, "max_gap_us": 4000}}
+        late_with_gap = {("COLLIDE", 7): {"last_high_at": trip + 4000, "max_gap_us": 4000}}
         self.assertEqual(self.result(boot(changes=late_with_gap)), "FAIL")
         self.assertEqual(self.result(boot(changes={("COLLIDE", 7): {"high_samples": 0, "last_high_at": 9}})), "PASS")
         # The last high outside the capture: the capture is not one.
         self.assertEqual(self.result(boot(changes={("COLLIDE", 7): {"last_high_at": 900}})), "FAIL")
 
+    def test_the_sweep_is_the_one_its_calibration_gives(self):
+        lines, result = verify.verify(boot())
+        self.assertEqual(result, "PASS", lines)
+        line = next(l for l in lines if l.startswith("SAFE_VERIFY row=COLLIDE "))
+        self.assertIn(f"hits_m2=0 hits_m4={M4_HITS} min_m4=5 aim_us=10002 offsets_us=-5..20 seed={SEED}", line)
+        # Every point once, in the seed's order, within the stated span.
+        offsets = [SWEEP.offset(i) for i in range(verify.SWEPT)]
+        self.assertEqual(min(offsets), -5)
+        self.assertLessEqual(max(offsets), 20)
+        steps = sorted(set(offsets))
+        self.assertLessEqual(max(b - a for a, b in zip(steps, steps[1:])), 1)
+        self.assertEqual(len({(SEED % verify.SWEPT + 17 * i) % verify.SWEPT for i in range(verify.SWEPT)}),
+                         verify.SWEPT)
+        # Another seed's phase moves the points.
+        other = verify.Sweep([], 0, SEED + 0x100)
+        other.lo, other.hi = SWEEP.lo, SWEEP.hi
+        self.assertNotEqual([other.offset(i) for i in range(verify.SWEPT)], offsets)
+        # A longer turn of the loop starts the sweep earlier.
+        loop = next(l for l in boot().splitlines() if l.startswith("SAFE_LOOP "))
+        longer = boot().replace(loop, loop.replace("max_cycles=1000", "max_cycles=1201"))
+        self.assertEqual(self.result(longer), "FAIL")
+        self.assertIn("sweep (10002, -5, 20) is not the calibration's (10002, -7, 20)", "\n".join(verify.verify(longer)[0]))
+        # A swept row whose delay or plan is not the calibration's fails.
+        for change in ({"delay_us": collide_values(9)["delay_us"] + 1}, {"aim_us": 10_001}, {"lo_us": -9},
+                       {"seed": SEED + 1}, {"offset_us": 3}):
+            lines, result = verify.verify(boot(changes={("COLLIDE", 9): change}))
+            self.assertEqual(result, "FAIL", change)
+            self.assertTrue(any("SAFE_VERIFY_FAIL row=COLLIDE sweep:" in l for l in lines), (change, lines))
+        # A calibration row with another delay fails.
+        self.assertEqual(self.result(boot(changes={("COLLIDE", 1): {"delay_us": 14_000}})), "FAIL")
+
+    def test_fewer_than_five_hits_after_the_run_words_is_undecided(self):
+        few = {("COLLIDE", n): {"forced_m4": 0} for n in range(verify.AIMS + 4, verify.AIMS + M4_HITS)}
+        lines, result = verify.verify(boot(changes=few))
+        self.assertEqual(result, "UNDECIDED", lines)
+        self.assertIn("4 trips landed in a release window after its RUN words (m4); at least 5", "\n".join(lines))
+        # Hits at m2 (EN never rose) do not count toward the five.
+        m2 = {**few, **{("COLLIDE", n): {"forced_m2": 1} for n in range(20, 40)}}
+        self.assertEqual(self.result(boot(changes=m2)), "UNDECIDED")
+        five = {("COLLIDE", n): {"forced_m4": 0} for n in range(verify.AIMS + 5, verify.AIMS + M4_HITS)}
+        self.assertEqual(self.result(boot(changes=five)), "PASS")
+
+    def test_calibration_without_releases_leaves_no_sweep(self):
+        # Three calibration trips before their release: no aim, the sweep is undecided.
+        early = {("COLLIDE", n): {"release_end": collide_values(n)["trip_at"] + 5} for n in range(3)}
+        lines, result = verify.verify(boot(changes=early))
+        self.assertIn(result, ("UNDECIDED", "FAIL"))
+        self.assertIn("no sweep", "\n".join(lines))
+
     def test_the_capture_gap_limit_is_this_boots_loop_tick_and_force(self):
         # 1,000 cycles (5 µs) + 600 cycles (3 µs) + W 1 µs + 2 µs = 11 µs.
         self.assertIn("capture_gap_us=11.0 ", verify.verify(boot())[0][0])
-        self.assertEqual(self.result(boot(changes={("COLLIDE", 3): {"max_gap_us": 11}})), "PASS")
-        self.assertEqual(self.result(boot(changes={("COLLIDE", 3): {"max_gap_us": 12}})), "UNDECIDED")
-        longer_turn = {("LOOP", None): {"max_cycles": 1200}, ("COLLIDE", 3): {"max_gap_us": 12}}
+        self.assertEqual(self.result(boot(changes={("COLLIDE", 12): {"max_gap_us": 11}})), "PASS")
+        self.assertEqual(self.result(boot(changes={("COLLIDE", 12): {"max_gap_us": 12}})), "UNDECIDED")
+        longer_turn = {("LOOP", None): {"max_cycles": 1200}, ("COLLIDE", 12): {"max_gap_us": 12}}
         self.assertEqual(self.result(boot(changes=longer_turn)), "PASS")
-        longer_tick = {("SCHEDULE", "normal"): {"b_span_max_cycles": 800}, ("COLLIDE", 3): {"max_gap_us": 12}}
+        longer_tick = {("SCHEDULE", "normal"): {"b_span_max_cycles": 800}, ("COLLIDE", 12): {"max_gap_us": 12}}
         self.assertEqual(self.result(boot(changes=longer_tick)), "PASS")
         # The fault window's span is reported, not used.
-        fault_tick = {("SCHEDULE", "fault"): {"b_span_max_cycles": 9000}, ("COLLIDE", 3): {"max_gap_us": 12}}
+        fault_tick = {("SCHEDULE", "fault"): {"b_span_max_cycles": 9000}, ("COLLIDE", 12): {"max_gap_us": 12}}
         self.assertEqual(self.result(boot(changes=fault_tick)), "UNDECIDED")
 
     def test_a_schedule_that_strayed_from_systick_leaves_m_undecided(self):
@@ -364,8 +454,9 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.result(boot().replace(gaps, gaps.replace("capture=collide", "capture=other"))), "FAIL")
 
     def test_a_collision_capture_that_cannot_show_the_trip_is_undecided(self):
-        for change in ({"observed_from": 1001}, {"observed_from": 1500, "high_samples": 0},
-                       {"observed_until": 31000}, {"max_gap_us": 12}, {"samples": 1}):
+        trip = collide_values(7)["trip_at"]
+        for change in ({"observed_from": trip}, {"observed_from": trip + 500, "high_samples": 0},
+                       {"observed_until": trip + 29_999}, {"max_gap_us": 12}, {"samples": 1}):
             lines, result = verify.verify(boot(changes={("COLLIDE", 7): change}))
             self.assertEqual(result, "UNDECIDED", (change, lines))
             self.assertTrue(any(l.startswith("SAFE_VERIFY_UNDECIDED row=COLLIDE") for l in lines), change)

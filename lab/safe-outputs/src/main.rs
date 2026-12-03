@@ -18,6 +18,7 @@
 
 mod owner;
 mod shared;
+mod sweep;
 
 use core::sync::atomic::Ordering::{Relaxed, Release};
 use rp1_hal::{
@@ -34,13 +35,14 @@ rp1_rt::bind!();
 /// S, P (the declaration) in µs.
 const S: u32 = 5_000;
 const P: u32 = 20_000;
+/// clk_sys (the declaration): SysTick cycles per µs.
+const CYCLES_PER_US: u32 = 200;
 /// A stall far longer than every bound it is checked against.
 const STALL_US: u32 = 200_000;
 /// Accesses in the release window with one output (`gate::release`, m2..m4).
 const RELEASE_ACCESSES: u32 = 11;
 const REPEATS: u32 = 20;
 const STOP_REPEATS: u32 = 3;
-const COLLISIONS: u32 = 50;
 const NORMAL_ARMS: u32 = 4;
 /// `Stats::window` values.
 const NORMAL: u32 = 1;
@@ -63,6 +65,9 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         observer: shared::Edges::new(),
         reporter: p.safety,
         seq: 0,
+        aims: [None; sweep::AIMS as usize],
+        sweep: None,
+        turn_us: 0,
     };
     rows.pre();
     STATS.window.store(NORMAL, Relaxed);
@@ -95,7 +100,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
             rows.release_stop(access, rep);
         }
     }
-    for n in 0..COLLISIONS {
+    for n in 0..sweep::AIMS + sweep::SWEPT {
         rows.collide(n);
     }
     rows.gaps("collide", CAPTURE_COLLIDE);
@@ -121,6 +126,11 @@ struct Rows {
     observer: shared::Edges,
     reporter: rp1_hal::safety::Reporter,
     seq: u32,
+    /// The collisions' calibration trips, then their sweep.
+    aims: [Option<sweep::Aim>; sweep::AIMS as usize],
+    sweep: Option<sweep::Sweep>,
+    /// The longest turn of proc1's capture loop (`SAFE_LOOP`), whole µs up.
+    turn_us: u32,
 }
 
 impl Rows {
@@ -322,6 +332,7 @@ impl Rows {
     fn loop_cycles(&mut self) {
         let seq = self.request(OP_LOOP_CYCLES, 0);
         let r = self.result(seq, 1_000_000).unwrap_or(NO_RESULT);
+        self.turn_us = r[2].div_ceil(CYCLES_PER_US);
         log!(
             "SAFE_LOOP req={seq} n={} min_cycles={} max_cycles={}\n",
             r[0],
@@ -465,19 +476,42 @@ impl Rows {
         self.settle_blocked();
     }
 
-    /// The owner asks for the next offer and trips 0..3S later, racing the preparation and the
-    /// release; the monitor counts the releases whose PRIMASK window forced (m2, m4). proc1
-    /// captures EN from before it asks until `COLLIDE_WATCH_US` after the trip: this core, the
-    /// monitor's, cannot sample inside a release window.
+    /// The owner asks for the next offer and trips: the first `sweep::AIMS` trips 3S later,
+    /// after the release, to place it; the rest swept across the release's tick (`sweep`). The
+    /// monitor counts the releases whose PRIMASK window forced (m2, m4). proc1 captures EN from
+    /// before it asks until `COLLIDE_WATCH_US` after the trip: this core, the monitor's, cannot
+    /// sample inside a release window.
     fn collide(&mut self, n: u32) {
-        let delay = 1 + (n * 7_919) % (3 * S);
+        let (delay, plan, offset) = match n.checked_sub(sweep::AIMS) {
+            None => (sweep::AIM_DELAY_US, None, 0),
+            Some(i) => {
+                let (aims, turn) = (self.aims, self.turn_us);
+                let plan = *self
+                    .sweep
+                    .get_or_insert_with(|| sweep::Sweep::plan(&aims, turn, now_us()));
+                (plan.delay(i), Some(plan), plan.offset(i))
+            }
+        };
         let r = &STATS.releases;
         let (m2, m4) = (r.forced_m2.load(Relaxed), r.forced_m4.load(Relaxed));
         let seq = self.request(OP_ARM_TRIP, delay);
         let capture = self.result(seq, 4_000_000).unwrap_or(NO_RESULT);
+        if n < sweep::AIMS {
+            self.aims[n as usize] = aim_of(&capture);
+        }
         let s = self.state();
+        let plan = plan.unwrap_or(sweep::Sweep {
+            aim: 0,
+            lo: 0,
+            hi: 0,
+            seed: 0,
+        });
         log!(
-            "SAFE_COLLIDE n={n} req={seq} delay_us={delay} arm={} asked_at={} trip_at={} observed_from={} observed_until={} samples={} max_gap_us={} high_samples={} last_high_at={} forced_m2={} forced_m4={} state={} arm_after={}\n",
+            "SAFE_COLLIDE n={n} req={seq} delay_us={delay} aim_us={} lo_us={} hi_us={} seed={} offset_us={offset} arm={} asked_at={} trip_at={} observed_from={} observed_until={} samples={} max_gap_us={} high_samples={} last_high_at={} release_ran={} release_entry={} release_end={} forced_m2={} forced_m4={} state={} arm_after={}\n",
+            plan.aim,
+            plan.lo,
+            plan.hi,
+            plan.seed,
             capture[0],
             capture[1],
             capture[2],
@@ -487,6 +521,9 @@ impl Rows {
             capture[6],
             capture[7],
             capture[8],
+            capture[9],
+            capture[10],
+            capture[11],
             r.forced_m2.load(Relaxed).wrapping_sub(m2),
             r.forced_m4.load(Relaxed).wrapping_sub(m4),
             s.state as u32,
@@ -573,4 +610,17 @@ impl Rows {
         }
         owner::end_with_fault()
     }
+}
+
+/// A calibration trip's place of the release (`OP_ARM_TRIP`'s result), if a release window
+/// ran and ended before the trip.
+fn aim_of(capture: &[u32; RESULT_WORDS]) -> Option<sweep::Aim> {
+    let [_, asked_at, trip_at, .., ran, entry, end] = *capture;
+    let (entry_after_ask, reach) = (entry.wrapping_sub(asked_at), end.wrapping_sub(entry));
+    let before_trip = (trip_at.wrapping_sub(end) as i32) > 0;
+    let placed = ran == 1 && before_trip && entry_after_ask < sweep::AIM_DELAY_US && reach < S;
+    placed.then_some(sweep::Aim {
+        entry_after_ask,
+        reach,
+    })
 }

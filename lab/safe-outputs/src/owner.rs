@@ -245,7 +245,9 @@ fn time_turn(turn: &mut dyn FnMut()) -> u32 {
 }
 
 /// `OP_ARM_TRIP`: ask, trip `delay_us` after asking, keep sampling for `COLLIDE_WATCH_US`.
-fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32; 9] {
+fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32; 12] {
+    let releases = &lab::STATS.releases;
+    let windows = releases.windows.load(Relaxed);
     let mut en = EnCapture::new();
     let start = now_us();
     let mut asked = None;
@@ -269,12 +271,22 @@ fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32
         }
     }
     let Some((arm, asked_at, trip_at)) = tripped else {
-        return [0; 9];
+        return [0; 12];
     };
     while since(trip_at) < COLLIDE_WATCH_US {
         capture_turn(safe, &mut en);
     }
     gaps.merge(&en.gaps);
+    // The window, if one ran: no offer, so no other release, comes within the watch.
+    let ran = releases.windows.load(Relaxed) != windows;
+    let (entry, end) = if ran {
+        (
+            releases.entry_us.load(Relaxed),
+            releases.end_us.load(Relaxed),
+        )
+    } else {
+        (0, 0)
+    };
     [
         arm,
         asked_at,
@@ -285,6 +297,9 @@ fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32
         en.max_gap_us,
         en.high_samples,
         en.last_high_at,
+        u32::from(ran),
+        entry,
+        end,
     ]
 }
 

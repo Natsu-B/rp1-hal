@@ -17,7 +17,8 @@ Every line must have all fields of its kind (FIELDS), integers where they are nu
 of the allowed words where they are text, before anything else is judged; a line that does
 not is FAIL. The rows must come complete and in order (every repetition, access and collision
 number, increasing request numbers). A row that could not show what it tests (a capture with
-too long a gap, collisions that never met a release window) is UNDECIDED, never PASS. Prints
+too long a gap, fewer than MIN_M4_HITS collisions after a release's RUN words) is UNDECIDED,
+never PASS. The collisions' sweep is recomputed from their calibration rows. Prints
 one `SAFE_VERIFY` line per row kind and `result=PASS|UNDECIDED|FAIL` last; exit 0 on PASS only.
 """
 import argparse
@@ -28,6 +29,7 @@ from pathlib import Path
 from collections import defaultdict
 
 CLK_HZ = 200_000_000
+CYCLES_PER_US = CLK_HZ // 1_000_000
 S_US = 5_000
 P_US = 20_000
 STALL_US = 200_000
@@ -58,7 +60,17 @@ CORE_STATE = {"Panicked": 4, "Fault": 5}
 RELEASE_ACCESSES = 11
 REPEATS = 20
 STOP_REPEATS = 3
-COLLISIONS = 50
+# The collisions: AIMS calibration trips AIM_DELAY_US after asking, then SWEPT trips swept
+# across the release's tick (src/sweep.rs).
+AIMS = 5
+AIM_DELAY_US = 3 * S_US
+SWEPT = 150
+SWEEP_STRIDE = 17
+SWEEP_PHASES = 16
+# Trips that must land in a release window after its RUN words (forced at m4: EN rose) for the
+# row to be judged. If a fault showed in at least half of such trips, 5 trips would all miss
+# it with probability 2^-5 = 3 % (< 5 %); fewer is UNDECIDED.
+MIN_M4_HITS = 5
 WINDOW = {"normal": 1, "fault": 2}
 TERMINAL = {
     "owner-panic": ("owner_panic", 1, "Panicked"),
@@ -81,8 +93,9 @@ FIELDS = {
     "OWNER_STALL": "rep arm req done began ended fell en_high_now state state_arm reason",
     "MONITOR_STALL": "rep arm began ended fell state_at_resume next_state next_arm",
     "RELEASE_STOP": "access rep settled stopped_at began ended en_rose rose fell en_high_now state arm",
-    "COLLIDE": "n req delay_us arm asked_at trip_at observed_from observed_until samples max_gap_us high_samples "
-               "last_high_at forced_m2 forced_m4 state arm_after",
+    "COLLIDE": "n req delay_us aim_us lo_us hi_us seed offset_us arm asked_at trip_at observed_from observed_until "
+               "samples max_gap_us high_samples last_high_at release_ran release_entry release_end forced_m2 forced_m4 "
+               "state arm_after",
     "UNACKED": "rep arm req over_at fell en_high_now began ended state state_arm reason",
     "SCHEDULE": "window m_latency_max_cycles m_span_max_cycles m_anchor_over_us m_anchor_under_us "
                 "b_latency_max_cycles b_span_max_cycles b_anchor_over_us b_anchor_under_us",
@@ -112,7 +125,7 @@ def expected_rows(image):
     rows += [("OWNER_STALL", r) for r in range(REPEATS)]
     rows += [("MONITOR_STALL", r) for r in range(REPEATS)]
     rows += [("RELEASE_STOP", (a, r)) for a in range(1, RELEASE_ACCESSES + 2) for r in range(STOP_REPEATS)]
-    rows += [("COLLIDE", n) for n in range(COLLISIONS)]
+    rows += [("COLLIDE", n) for n in range(AIMS + SWEPT)]
     rows += [("GAPS", "collide")]
     rows += [("UNACKED", r) for r in range(REPEATS)]
     return rows + [("M2", "fault"), ("SCHEDULE", "fault"), ("END", None)]
@@ -285,6 +298,8 @@ def judge_collide(f, b, j):
     trip_at, start, until = num(f, "trip_at"), num(f, "observed_from"), num(f, "observed_until")
     need(num(f, "arm") != 0, "no arm asked for")
     j.interval(trip_at, num(f, "asked_at"), num(f, "delay_us") + 3 * S_US, "ask to trip")
+    if num(f, "release_ran"):
+        need(since(num(f, "release_end"), num(f, "release_entry")) >= 0, "release window: negative interval")
     need(since(trip_at, num(f, "asked_at")) >= num(f, "delay_us"), "trip before its delay")
     need(since(until, start) >= 0, "capture: negative interval")
     if num(f, "high_samples"):
@@ -299,6 +314,72 @@ def judge_collide(f, b, j):
     decide(num(f, "samples") >= 2 and (limit is None or num(f, "max_gap_us") <= limit),
            f"capture gap {f['max_gap_us']} us > {limit or 0:.0f} us")
     need(num(f, "state") == STATES["Blocked"], "not Blocked")
+
+
+class Sweep:
+    """The sweep of the collisions, recomputed from the calibration rows and SAFE_LOOP as
+    src/sweep.rs does."""
+
+    def __init__(self, aims, turn_us, seed):
+        """aims: the calibration rows; turn_us: SAFE_LOOP's max_cycles in whole µs up; seed:
+        the sweep rows' seed."""
+        places = [aim_of(f) for f in aims]
+        places = [p for p in places if p is not None]
+        self.seed, self.valid = seed, len(places) >= 3
+        if self.valid:
+            entries = sorted(entry for entry, _ in places)
+            self.aim = entries[len(entries) // 2]
+            self.lo, self.hi = -turn_us, max(reach for _, reach in places)
+        else:
+            self.aim, self.lo, self.hi = 0, 0, 0
+
+    def offset(self, i):
+        k = (self.seed % SWEPT + SWEEP_STRIDE * i) % SWEPT
+        phase = (self.seed >> 8) & (SWEEP_PHASES - 1)
+        return self.lo + (k * SWEEP_PHASES + phase) * (self.hi - self.lo) // (SWEPT * SWEEP_PHASES)
+
+    def delay(self, i):
+        return max(1, self.aim + self.offset(i))
+
+
+def aim_of(f):
+    """(entry after the ask, reach) µs of a calibration row whose release ran and ended before
+    its trip, or None."""
+    entry_after_ask = since(num(f, "release_entry"), num(f, "asked_at"))
+    reach = since(num(f, "release_end"), num(f, "release_entry"))
+    if num(f, "release_ran") != 1 or since(num(f, "trip_at"), num(f, "release_end")) <= 0:
+        return None
+    if not (0 <= entry_after_ask < AIM_DELAY_US and 0 <= reach < S_US):
+        return None
+    return entry_after_ask, reach
+
+
+def judge_sweep(rows, j):
+    """The collisions as a whole: the sweep is the one its calibration rows give, and enough
+    trips landed in a window after its RUN words. Returns (m2 hits, m4 hits, sweep)."""
+    collide = [f for k, f in rows if k == "COLLIDE"]
+    aims = [f for f in collide if num(f, "n") < AIMS]
+    swept = [f for f in collide if num(f, "n") >= AIMS]
+    seeds = {num(f, "seed") for f in swept}
+    j.need(len(seeds) <= 1, f"the sweep rows carry {len(seeds)} seeds")
+    loop = [f for k, f in rows if k == "LOOP"]
+    turn_us = -(-num(loop[0], "max_cycles") // CYCLES_PER_US) if len(loop) == 1 else 0
+    sweep = Sweep(aims, turn_us, min(seeds) if seeds else 0)
+    j.decide(sweep.valid, "fewer than 3 calibration trips saw a release before their trip: no sweep")
+    for f in aims:
+        j.need(num(f, "delay_us") == AIM_DELAY_US and num(f, "offset_us") == 0, f"calibration row {f['n']}: delay")
+    for f in swept:
+        i = num(f, "n") - AIMS
+        stated = (num(f, "aim_us"), num(f, "lo_us"), num(f, "hi_us"))
+        j.need(stated == (sweep.aim, sweep.lo, sweep.hi), f"row {f['n']}: sweep {stated} is not the calibration's "
+               f"{(sweep.aim, sweep.lo, sweep.hi)}")
+        j.need(num(f, "offset_us") == sweep.offset(i) and num(f, "delay_us") == sweep.delay(i),
+               f"row {f['n']}: offset/delay not the sweep's {sweep.offset(i)}/{sweep.delay(i)}")
+    m2 = sum(num(f, "forced_m2") for f in collide)
+    m4 = sum(num(f, "forced_m4") for f in collide)
+    j.decide(m4 >= MIN_M4_HITS, f"{m4} trips landed in a release window after its RUN words (m4); "
+             f"at least {MIN_M4_HITS} are needed")
+    return m2, m4, sweep
 
 
 def judge_row(kind, f, b, image):
@@ -469,18 +550,22 @@ def verify(text, image="full"):
             failed[kind].append(f"{'/'.join(why)} [{line}]")
         elif unsure:
             undecided[kind].append(f"{'/'.join(unsure)} [{line}]")
-    hits = sum(num(f, "forced_m2") + num(f, "forced_m4") for k, f in rows if k == "COLLIDE")
-    if image == "full" and seen["COLLIDE"] and hits == 0:
-        undecided["COLLIDE"].append("no trip landed inside a release window (forced_m2 + forced_m4 = 0)")
+    extra = {}
+    if image == "full" and seen["COLLIDE"]:
+        j = Judge()
+        m2, m4, sweep = judge_sweep(rows, j)
+        failed["COLLIDE"] += [f"sweep: {why}" for why in j.why]
+        undecided["COLLIDE"] += [f"sweep: {why}" for why in j.undecided]
+        extra["COLLIDE"] = (f" hits_m2={m2} hits_m4={m4} min_m4={MIN_M4_HITS} aim_us={sweep.aim} "
+                            f"offsets_us={sweep.lo}..{sweep.hi} seed={sweep.seed}")
     for kind in sorted({k for k, _ in want} | set(seen)):
         n, expected = seen[kind], sum(1 for k, _ in want if k == kind)
         row_ok = n == expected and not failed[kind]
         failed_any |= not row_ok
         undecided_any |= bool(undecided[kind])
         state = 0 if not row_ok else (2 if undecided[kind] else 1)
-        extra = f" window_hits={hits}" if kind == "COLLIDE" else ""
         out.append(f"SAFE_VERIFY row={kind} n={n} expected={expected} failed={len(failed[kind])} "
-                   f"undecided={len(undecided[kind])}{extra} pass={int(state == 1)}")
+                   f"undecided={len(undecided[kind])}{extra.get(kind, '')} pass={int(state == 1)}")
         out.extend(f"SAFE_VERIFY_FAIL row={kind} {reason}" for reason in failed[kind][:5])
         out.extend(f"SAFE_VERIFY_UNDECIDED row={kind} {reason}" for reason in undecided[kind][:5])
     result = "FAIL" if failed_any else ("UNDECIDED" if undecided_any else "PASS")
