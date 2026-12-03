@@ -244,6 +244,11 @@ class Verify(unittest.TestCase):
                      "COLLIDE", "UNACKED", "END", "END_BEGIN", "END_RESULT"]:
             self.assertIn(kind, FORMATS)
 
+    def test_the_verifiers_fields_are_the_firmwares(self):
+        self.assertEqual(set(verify.FIELDS), set(FORMATS))
+        for kind, fmt in FORMATS.items():
+            self.assertEqual(verify.FIELDS[kind], tuple(re.findall(r" ([a-z_0-9]+)=", fmt)), kind)
+
     def test_a_good_boot_passes(self):
         lines, result = verify.verify(boot())
         self.assertEqual(result, "PASS", "\n".join(lines))
@@ -322,6 +327,25 @@ class Verify(unittest.TestCase):
             lines, result = verify.verify(boot(changes={("COLLIDE", 7): change}))
             self.assertEqual(result, "UNDECIDED", (change, lines))
             self.assertTrue(any(l.startswith("SAFE_VERIFY_UNDECIDED row=COLLIDE") for l in lines), change)
+
+    def test_a_line_without_a_field_or_with_a_text_number_fails(self):
+        text = boot()
+        stall = next(l for l in text.splitlines() if l.startswith("SAFE_OWNER_STALL rep=0 "))
+        for name, line in (("missing req", re.sub(r" req=\d+", "", stall)),
+                           ("text req", re.sub(r" req=\d+", " req=x", stall)),
+                           ("missing fell", re.sub(r" fell=\d+", "", stall)),
+                           ("text state", stall.replace(" state=5", " state=five"))):
+            lines, result = verify.verify(text.replace(stall, line))
+            self.assertEqual(result, "FAIL", name)
+            self.assertIn("SAFE_VERIFY_FAIL row=OWNER_STALL malformed", "\n".join(lines), name)
+        # Each kind's request fields are mandatory, the old duty's two included.
+        duty = next(l for l in text.splitlines() if l.startswith("SAFE_OLD_DUTY rep=2 "))
+        self.assertEqual(self.result(text.replace(duty, re.sub(r" capture_req=\d+", "", duty))), "FAIL")
+        # The normal window without a number: no bounds.
+        m2 = next(l for l in text.splitlines() if l.startswith("SAFE_M2 window=normal"))
+        lines, result = verify.verify(text.replace(m2, m2.replace(" wr_max=100", " wr_max=")))
+        self.assertEqual(result, "FAIL")
+        self.assertIn("no bounds", "\n".join(lines))
 
     def test_release_stop_judges_the_backstop_and_m4_cases(self):
         good = boot()

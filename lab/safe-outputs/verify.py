@@ -11,8 +11,10 @@ line is there (for the runner's wait), without judging.
 
 The bounds are the formulas of docs/safety.md §5 with the M, M' (TIMER) and W, W_r (SysTick
 cycle stamps, stamps included) of this boot's normal window (`SAFE_M2 window=normal`: nothing injected), plus SLACK_US for the observer's
-sampling. The fault window is reported, not used. The rows must come complete and in order
-(every repetition, access and collision number, increasing request numbers). A row that
+sampling. The fault window is reported, not used. Every line must have all fields of its kind
+(FIELDS), integers where they are numbers, before anything else is judged; a line that does
+not is FAIL. The rows must come complete and in order (every repetition, access and collision
+number, increasing request numbers). A row that
 could not show what it tests (a capture with too long a gap, collisions that never met a
 release window) is UNDECIDED, never PASS. Prints one `SAFE_VERIFY` line per row kind and
 `result=PASS|UNDECIDED|FAIL` last; exit 0 on PASS only.
@@ -55,6 +57,32 @@ TERMINAL = {
     "monitor-panic": ("monitor_panic", 0, "Panicked"),
     "monitor-fault": ("monitor_fault", 0, "Fault"),
 }
+# The fields of each line, as the firmware prints them; every one is mandatory and an integer
+# (or true/false) except TEXT_FIELDS. lab/test_safe_outputs.py compares them with the firmware.
+FIELDS = {
+    "START": "clk_hz s_us p_us",
+    "PRE": "samples en_high out_high state arm",
+    "ARM": "req armed arm to_armed_us samples en_low out_with_en trip_at blocked fell reason code",
+    "M2": "window req counter wr_stamp_min wr_stamp_max w_stamp_min w_stamp_max window_id m_window monitor_ticks "
+          "monitor_missed m_max_us m_early_us b_window backstop_ticks backstop_missed m_prime_max_us "
+          "m_prime_early_us r_window releases wr_min wr_max forced_m2 forced_m4 w_sram_n w_sram_min w_sram_max "
+          "w_isram_n w_isram_min w_isram_max",
+    "OLD_DUTY": "rep first present_req present_samples present_en_high present_out present_gap_us blocked "
+                "capture_req second rose samples out_with_en gap_us rise_at",
+    "OWNER_STALL": "rep arm req done began ended fell en_high_now state state_arm reason",
+    "MONITOR_STALL": "rep arm began ended fell state_at_resume next_state next_arm",
+    "RELEASE_STOP": "access rep settled stopped_at began ended en_rose rose fell en_high_now state arm",
+    "COLLIDE": "n req delay_us arm asked_at trip_at observed_from observed_until samples max_gap_us high_samples "
+               "last_high_at forced_m2 forced_m4 state arm_after",
+    "UNACKED": "rep arm req over_at fell en_high_now began ended state state_arm reason",
+    "END": "",
+    "END_BEGIN": "kind arm",
+    "END_RESULT": "kind req ended_core core_state began fell en_high_now state",
+}
+FIELDS = {kind: tuple(names.split()) for kind, names in FIELDS.items()}
+TEXT_FIELDS = {"window", "counter", "kind"}
+# The request number fields; the fault window's SAFE_M2 has none (req=0).
+REQUEST_FIELDS = ("req", "present_req", "capture_req")
 FAILURE = re.compile(r"panicked|PANIC|HardFault|SAFE_[A-Z_]*FAIL")
 LINE = re.compile(r"SAFE_([A-Z0-9_]+)((?: [a-z_0-9]+=\S+)*)\s*$")
 
@@ -95,6 +123,22 @@ def parse(text):
         fields = dict(f.split("=", 1) for f in m.group(2).split())
         rows.append((m.group(1), fields))
     return rows
+
+
+def malformed(kind, f):
+    """Why a row is not a complete line of its kind, or None."""
+    if kind not in FIELDS:
+        return f"unknown line SAFE_{kind}"
+    missing = [name for name in FIELDS[kind] if name not in f]
+    if missing:
+        return f"missing {' '.join(missing)}"
+    for name in FIELDS[kind]:
+        if name not in TEXT_FIELDS:
+            try:
+                num(f, name)
+            except ValueError:
+                return f"{name}={f[name]} is not an integer"
+    return None
 
 
 def num(fields, key):
@@ -142,7 +186,6 @@ class Bounds:
         """A trip racing a release: the release's PRIMASK window (W_r) that overwrote the trip's
         FORCE, plus the FORCE at its m4 (W); without a release, the trip's own FORCE (W)."""
         return self.wr + self.w + SLACK_US
-
 
 
 class Judge:
@@ -291,6 +334,8 @@ def judge_row(kind, f, b, image):
         need(num(f, "en_high_now") == 0, "EN high after")
         need(num(f, "state") == STATES["Blocked"] and num(f, "state_arm") == num(f, "arm"), "not Blocked")
         need(num(f, "reason") == REASON["Latch"], "reason")
+    elif kind in ("END_BEGIN", "END_RESULT") and image not in TERMINAL:
+        need(False, "a terminal image's line")
     elif kind == "END_BEGIN":
         need(f["kind"] == TERMINAL[image][0] and num(f, "arm") != 0, "terminal stimulus")
     elif kind == "END_RESULT":
@@ -304,19 +349,23 @@ def judge_row(kind, f, b, image):
 
 
 def requests(rows):
-    """Request numbers in log order (every `req` field but the fault window's 0)."""
+    """Request numbers in log order (every request field but the fault window's 0). The rows
+    are complete (`malformed`): each kind's request fields are there and integers."""
     out = []
     for kind, f in rows:
-        for key in ("req", "present_req", "capture_req"):
-            if key in f and not (kind == "M2" and f.get("window") == "fault"):
-                out.append(int(f[key]))
+        for key in REQUEST_FIELDS:
+            if key in FIELDS[kind] and not (kind == "M2" and f["window"] == "fault"):
+                out.append(num(f, key))
     return out
 
 
 def verify(text, image="full"):
     """(report lines, result) with result PASS, UNDECIDED or FAIL."""
-    rows = parse(text)
     out, failed_any, undecided_any = [], False, False
+    # Every line complete first: the checks below read only complete rows.
+    checked = [(kind, f, malformed(kind, f)) for kind, f in parse(text)]
+    rows = [(kind, f) for kind, f, why in checked if why is None]
+    broken = [(kind, f, why) for kind, f, why in checked if why is not None]
     failures = [line for line in text.splitlines() if FAILURE.search(line)]
     if failures and image == "full":
         out.append(f"SAFE_VERIFY failure_lines={len(failures)} first={failures[0]!r}")
@@ -324,21 +373,16 @@ def verify(text, image="full"):
     normal = [f for k, f in rows if k == "M2" and f.get("window") == "normal"]
     if len(normal) != 1:
         out.append(f"SAFE_VERIFY row=M2 normal windows={len(normal)}: no bounds")
+        out.extend(f"SAFE_VERIFY_FAIL row={kind} malformed ({why})" for kind, _, why in broken if kind == "M2")
         return out + ["result=FAIL"], "FAIL"
-    try:
-        bounds = Bounds(normal[0])
-    except (KeyError, ValueError) as e:
-        return out + [f"SAFE_VERIFY row=M2 malformed ({e})", "result=FAIL"], "FAIL"
+    bounds = Bounds(normal[0])
     out.append(
         f"SAFE_VERIFY bounds counter={normal[0].get('counter')} m_us={bounds.m} m_prime_us={bounds.m_prime} "
         f"w_us={bounds.w:.2f} w_without_stamps_us={bounds.w_net:.2f} wr_us={bounds.wr:.2f} wr_without_stamps_us={bounds.wr_net:.2f} "
         f"owner_stall_us={bounds.owner_stall():.0f} monitor_stall_us={bounds.monitor_stall():.0f} "
         f"unacked_us={bounds.unacked():.0f} end_us={bounds.end():.0f} collide_us={bounds.collide():.0f}"
     )
-    try:
-        got = [(k, key_of(k, f)) for k, f in rows]
-    except (KeyError, ValueError) as e:
-        got = [("malformed", str(e))]
+    got = [(k, key_of(k, f) if why is None else "malformed") for k, f, why in checked]
     want = expected_rows(image)
     if got != want:
         first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
@@ -350,19 +394,19 @@ def verify(text, image="full"):
         out.append(f"SAFE_VERIFY requests not increasing: {reqs[:12]}")
         failed_any = True
     seen, failed, undecided = defaultdict(int), defaultdict(list), defaultdict(list)
+    for kind, fields, why in broken:
+        seen[kind] += 1
+        failed[kind].append(f"malformed ({why}) [{' '.join(f'{k}={v}' for k, v in fields.items())}]")
     for kind, fields in rows:
         seen[kind] += 1
-        try:
-            j = judge_row(kind, fields, bounds, image)
-            why, unsure = j.why, j.undecided
-        except (KeyError, ValueError) as e:
-            why, unsure = [f"malformed ({e})"], []
+        j = judge_row(kind, fields, bounds, image)
+        why, unsure = j.why, j.undecided
         line = " ".join(f"{k}={v}" for k, v in fields.items())
         if why:
             failed[kind].append(f"{'/'.join(why)} [{line}]")
         elif unsure:
             undecided[kind].append(f"{'/'.join(unsure)} [{line}]")
-    hits = sum(num(f, "forced_m2") + num(f, "forced_m4") for k, f in rows if k == "COLLIDE" and "forced_m2" in f)
+    hits = sum(num(f, "forced_m2") + num(f, "forced_m4") for k, f in rows if k == "COLLIDE")
     if image == "full" and seen["COLLIDE"] and hits == 0:
         undecided["COLLIDE"].append("no trip landed inside a release window (forced_m2 + forced_m4 = 0)")
     for kind in sorted({k for k, _ in want} | set(seen)):
