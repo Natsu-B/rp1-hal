@@ -297,12 +297,29 @@ impl<const CORE: u8> Irq<CORE> {
         end: Deadline,
         probe: &mut dyn FnMut() -> Option<Result<(), Error>>,
     ) -> Result<(), Error> {
-        end.check(Timer::new().now())?;
+        Self::wait_checked(n, end, probe, |probe| wait.wait_accepted(end, probe)?)
+    }
+
+    #[inline(always)]
+    fn wait_checked(
+        n: u8,
+        end: Deadline,
+        probe: &mut dyn FnMut() -> Option<Result<(), Error>>,
+        wait: impl FnOnce(&mut dyn FnMut(bool) -> Option<Result<(), Error>>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let expired = match end.check(Timer::new().now()) {
+            Ok(()) => false,
+            Err(timer::Error::Timeout) => true,
+            Err(error) => return Err(error.into()),
+        };
         Self::admit()?;
         let mut waiter = Waiter::<CORE>::new(n);
-        wait.wait_accepted(end, |final_probe| {
-            notice_probe(final_probe, || waiter.progress(), &mut *probe)
-        })?
+        let mut probe = |final_probe| notice_probe(final_probe, || waiter.progress(), &mut *probe);
+        if expired {
+            probe(true).unwrap_or(Err(Error::Timeout))
+        } else {
+            wait(&mut probe)
+        }
     }
 
     /// Run `probe` after each new piece of ISR evidence until it reports an outcome.

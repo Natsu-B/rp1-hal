@@ -704,6 +704,61 @@ fn closed_pending_with_a_suspended_peer_cannot_reenter_irq40() {
 }
 
 #[test]
+fn irq_wait_admission_probes_a_completion_at_the_deadline() {
+    use crate::test_mmio::{Trace, record, set};
+    use crate::timer::Instant;
+
+    let _slot = slot();
+    let n = 2;
+    let mut io = held();
+    let mut state = State::Idle;
+    start(&mut io, n, &mut state);
+    let mut raw = ManuallyDrop::new(RawTransfer::<0>::new(n, &mut state));
+    let end = Deadline::at(Instant::from_ticks(10));
+
+    assert!(raw.probe_before_irq_wait(&mut io, end).is_none());
+    io.stop(n, int::DMA_TFR_DONE);
+    isr(&mut io, n).unwrap();
+    assert_eq!(io.read(channel_base(n) + ch::INTSTATUS), 0);
+    assert_eq!(Irq::<0>::status(n), int::DMA_TFR_DONE);
+    record(Trace::default(), || {
+        set(crate::TIMER_RAWL, end.instant().ticks() as u32);
+        let no_alarm = |_: &mut dyn FnMut(bool) -> Option<Result<(), Error>>| {
+            panic!("an elapsed or invalid deadline must not arm the timer")
+        };
+        let invalid = Deadline::at(Instant::from_ticks(u64::MAX));
+        assert_eq!(
+            admit(|| Irq::<0>::wait_checked(
+                n,
+                invalid,
+                &mut || panic!("invalid horizon"),
+                no_alarm
+            )),
+            Err(timer::Error::InvalidDeadline.into())
+        );
+        let mut probes = 0;
+        assert_eq!(
+            admit(|| Irq::<0>::wait_checked(
+                n,
+                end,
+                &mut || {
+                    probes += 1;
+                    raw.step(&mut io)
+                },
+                no_alarm
+            )),
+            Ok(())
+        );
+        assert_eq!(probes, 1);
+        assert_eq!(
+            admit(|| Irq::<0>::wait_checked(n, end, &mut || None, no_alarm)),
+            Err(Error::Timeout)
+        );
+    });
+    assert_eq!(*raw.state, State::Idle);
+}
+
+#[test]
 fn a_failed_acknowledge_is_rechecked_and_never_left_pending() {
     let _slot = slot();
     let n = 6;
