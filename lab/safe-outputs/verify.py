@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Judge the UART0 lines of one lab/safe-outputs boot against HW-BOUNDS.md.
 
-usage: verify.py UART0_LOG [--image full|owner-panic|owner-fault|monitor-panic|monitor-fault]
+usage: verify.py UART0_LOG [--image full|owner-panic|owner-fault|monitor-panic|monitor-fault|early]
        verify.py --boot BOOT_DIR [--image ...] [--done] [--dmesg FILE]
 
 With --boot, the UART0 bytes of BOOT_DIR/continuous are judged, only those received after the
@@ -10,6 +10,8 @@ boot's force-boot ended (the rule of the V7 and R2b verifiers: one `esp_command_
 line is there (for the runner's wait), without judging. --boot also judges Linux's SCMI
 failures on UART10 against the image's allowed window (judge_scmi), and with --dmesg the
 kernel's log against UART10.
+
+`--image early` judges lab/safe-outputs-early's one SAFE_EARLY line (verify_early).
 
 The bounds are the formulas of docs/safety.md §5 with the M, M' (TIMER) and W, W_r (SysTick
 cycle stamps, stamps included) of this boot's normal window (`SAFE_M2 window=normal`: nothing
@@ -630,8 +632,48 @@ def requests(rows):
     return out
 
 
+# lab/safe-outputs-early: an owner on proc0 that asks for an arm before platform::prepare.
+EARLY_FIELDS = ("clk_hz before_us turns offered active not_blocked driven en_high armed_after to_armed_us "
+                "blocked_after_trip trip_us en_low state").split()
+# The monitor ticks every 4S before prepare: the turns must span at least ten of them.
+EARLY_BEFORE_US = 40 * S_US
+EARLY_TRIP_US = 100_000
+
+
+def verify_early(text):
+    """(report lines, result): one complete SAFE_EARLY line; before prepare no turn saw an offer,
+    an active monitor state, a state other than Blocked(None), an applied command or EN high;
+    after prepare the same owner armed (the refusal was the clock's) and its trip blocked with
+    EN low."""
+    rows = [f for kind, f in parse(text) if kind == "EARLY"]
+    if len(rows) != 1 or any(name not in rows[0] for name in EARLY_FIELDS):
+        return [f"SAFE_VERIFY row=EARLY n={len(rows)} expected=1 complete=0 pass=0", "result=FAIL"], "FAIL"
+    f = rows[0]
+    try:
+        n = {name: num(f, name) for name in EARLY_FIELDS}
+    except ValueError:
+        return ["SAFE_VERIFY row=EARLY not integers pass=0", "result=FAIL"], "FAIL"
+    j = Judge()
+    j.need(n["clk_hz"] == CLK_HZ, "declaration")
+    j.need(n["before_us"] >= EARLY_BEFORE_US and n["turns"] > 0, "too short a time before prepare")
+    for name in ("offered", "active", "not_blocked", "driven", "en_high"):
+        j.need(n[name] == 0, f"before prepare: {name}={n[name]}")
+    j.need(n["armed_after"] == 1, "no arm after prepare: the refusal does not show the clock")
+    j.need(n["blocked_after_trip"] == 1 and n["trip_us"] <= EARLY_TRIP_US and n["en_low"] == 1, "trip after prepare")
+    j.need(n["state"] == STATES["Blocked"], "state after the trip")
+    line = " ".join(f"{k}={v}" for k, v in f.items())
+    out = [f"SAFE_VERIFY row=EARLY n=1 expected=1 failed={int(bool(j.why))} pass={int(not j.why)}"]
+    out += [f"SAFE_VERIFY_FAIL row=EARLY {'/'.join(j.why)} [{line}]"] if j.why else []
+    out.append(f"SAFE_VERIFY bound=early exercised={n['turns']} min=1 {'ok' if n['turns'] else 'UNPROVEN'}")
+    out.append(f"SAFE_VERIFY unproven={'none' if n['turns'] else 'early'}")
+    result = "FAIL" if j.why else "PASS"
+    return out + [f"result={result}"], result
+
+
 def verify(text, image="full"):
     """(report lines, result) with result PASS, UNDECIDED or FAIL."""
+    if image == "early":
+        return verify_early(text)
     out, failed_any, undecided_any = [], False, False
     # Every line complete first: the checks below read only complete rows.
     checked = [(kind, f, malformed(kind, f)) for kind, f in parse(text)]
@@ -713,6 +755,7 @@ ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 LAST = {"full": re.compile(r"^SAFE_END\s*$", re.M)}
 for kind in TERMINAL:
     LAST[kind] = re.compile(r"^SAFE_END_RESULT ", re.M)
+LAST["early"] = re.compile(r"^SAFE_EARLY ", re.M)
 
 
 def clean(raw):
@@ -861,7 +904,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("log", nargs="?")
     ap.add_argument("--boot")
-    ap.add_argument("--image", default="full", choices=["full", *sorted(TERMINAL)])
+    ap.add_argument("--image", default="full", choices=["full", *sorted(TERMINAL), "early"])
     ap.add_argument("--done", action="store_true")
     ap.add_argument("--dmesg", help="with --boot: the runner's final dmesg, judged against UART10")
     a = ap.parse_args()

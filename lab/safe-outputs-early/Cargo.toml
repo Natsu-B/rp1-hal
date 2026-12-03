@@ -1,0 +1,36 @@
+[package]
+name = "safe-outputs-early"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "safe-outputs-early"
+test = false
+bench = false
+
+[dependencies]
+rp1-hal = { path = "../../rp1-hal", features = ["safety"] }
+rp1-proto = { path = "../../rp1-proto" }
+rp1-rt = { path = "../../rp1-rt" }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }
+
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+# The owner on proc0 with EN (GPIO13) and one RIO output (GPIO12), so `Safe` exists before
+# `platform::prepare`; the monitor on proc1, launched first. GPIO22/23 (the bench's loopback
+# pads) stay unclaimed inputs.
+[package.metadata.rp1.proc0]
+gpio = [12, 13]
+
+[package.metadata.rp1.safety]
+monitor = "proc1"
+owner = "proc0"
+progress_ms = 20
+enable = { gpio = 13, kind = "gpio", safe = "low" }
+outputs = [{ gpio = 12, kind = "gpio", safe = "low" }]

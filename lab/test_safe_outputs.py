@@ -315,6 +315,41 @@ def boot(image="full", changes=None, **named):
     return "noise from the platform\n" + "\n".join(line for _, _, line in boot_lines(image, changes, **named)) + "\n"
 
 
+EARLY_SOURCE = LAB.parent / "safe-outputs-early" / "src" / "main.rs"
+EARLY_GOOD = dict(clk_hz=200000000, before_us=200000, turns=50000, offered=0, active=0, not_blocked=0, driven=0,
+                  en_high=0, armed_after=1, to_armed_us=1200000, blocked_after_trip=1, trip_us=5100, en_low=1, state=5)
+
+
+def early_line(**over):
+    fmt = re.search(r'"(SAFE_EARLY [^"]*)\\n"', EARLY_SOURCE.read_text()).group(1)
+    values = {**EARLY_GOOD, **over}
+    line = re.sub(r"([a-z_0-9]+)=\{[A-Za-z_0-9]*\}", lambda m: f"{m.group(1)}={values[m.group(1)]}", fmt)
+    return re.sub(r"\{\}", lambda m: str(values[re.search(r"([a-z_0-9]+)=$", line[: m.start()]).group(1)]), line)
+
+
+class Early(unittest.TestCase):
+    def test_the_firmware_line_has_the_verifiers_fields(self):
+        fmt = re.search(r'"(SAFE_EARLY [^"]*)\\n"', EARLY_SOURCE.read_text()).group(1)
+        self.assertEqual(re.findall(r" ([a-z_0-9]+)=", fmt), verify.EARLY_FIELDS)
+
+    def test_an_owner_refused_before_prepare_and_armed_after_passes(self):
+        lines, result = verify.verify("boot noise\n" + early_line() + "\n", "early")
+        self.assertEqual(result, "PASS", lines)
+        self.assertIn("SAFE_VERIFY unproven=none", lines)
+
+    def test_anything_offered_or_driven_before_prepare_fails(self):
+        for name in ("offered", "active", "not_blocked", "driven", "en_high"):
+            lines, result = verify.verify(early_line(**{name: 1}), "early")
+            self.assertEqual(result, "FAIL", name)
+            self.assertIn(f"before prepare: {name}=1", "\n".join(lines))
+        # Without an arm after prepare the refusal could be anything's.
+        self.assertEqual(verify.verify(early_line(armed_after=0), "early")[1], "FAIL")
+        self.assertEqual(verify.verify(early_line(en_low=0), "early")[1], "FAIL")
+        self.assertEqual(verify.verify(early_line(before_us=100000), "early")[1], "FAIL")
+        self.assertEqual(verify.verify(early_line() + "\n" + early_line(), "early")[1], "FAIL")
+        self.assertEqual(verify.verify(early_line().replace(" en_low=1", ""), "early")[1], "FAIL")
+
+
 class Verify(unittest.TestCase):
     def result(self, text, image="full"):
         return verify.verify(text, image)[1]
