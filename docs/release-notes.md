@@ -154,8 +154,9 @@ STATIC
   got EACCES on every node. New clients worked as a non-root group member. A client built
   before this change failed with EACCES as a non-root group member and worked as root or
   under the old rules. `udevadm control --reload` alone did not change existing node modes;
-  `udevadm trigger --action=add --subsystem-match=uio` did. NOT CHECKED: `rp1:timer` at
-  0440 (no such node in the tested image).
+  `udevadm trigger --action=add --subsystem-match=uio` did. `rp1:timer` stays 0660 until its
+  node exists: a DT built before the name was reserved may still have a region called `timer`.
+  **Breaking.** `rp1_proto::uio::READ_ONLY` is `[&str; 1]` (only `rp1:header`).
 
 - **STATIC. Breaking.** A PIO program that reads STATUS (`mov x, status`)
   needs `PIOBuilder::mov_status(MovStatus::TxLessThan(n))` or `RxLessThan(n)`.

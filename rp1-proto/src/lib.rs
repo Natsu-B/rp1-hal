@@ -79,8 +79,9 @@ pub mod uio {
     /// The RP1 timer. No overlay creates the node yet; the name is reserved for it.
     pub const TIMER: &str = "timer";
     pub const BUILTIN: [&str; 5] = [LINK, DOORBELL, HEADER, IRQ, TIMER];
-    /// Nodes Linux only reads. The generated udev rules make them 0440.
-    pub const READ_ONLY: [&str; 2] = [HEADER, TIMER];
+    /// Nodes Linux only reads. The generated udev rules make them 0440. `TIMER` joins once
+    /// its node exists: until then a DT may still carry a region of that name.
+    pub const READ_ONLY: [&str; 1] = [HEADER];
 }
 
 /// proc1 -> Linux interrupt without hwirq 58 (SYSCFG HOST_EVENTS, kept by rp1-mailbox / SCMI).

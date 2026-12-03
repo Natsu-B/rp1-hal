@@ -255,11 +255,11 @@ PCIe の書き込みは posted で速く、読み出しは往復が要って遅�
 
   ```
   SUBSYSTEM=="uio", ATTR{name}=="rp1:*", GROUP="<uio_group>", MODE="0660"
-  SUBSYSTEM=="uio", ATTR{name}=="rp1:header|rp1:timer", MODE="0440"
+  SUBSYSTEM=="uio", ATTR{name}=="rp1:header", MODE="0440"
   ```
 
   Linux が読むだけのノードは 0440（`rp1_proto::uio::READ_ONLY`）。`rp1:timer` のノードはまだ無く、名前だけ予約してある
-  （`[[shm]]` の名前に `timer` は使えない）。`rp1-linux` は `rp1:header` を読み取り専用で開く。
+  （`[[shm]]` の名前に `timer` は使えない）。予約前の DT には `timer` という領域があり得るので、ノードを作るまでは 0440 にしない。`rp1-linux` は `rp1:header` を読み取り専用で開く。
   - STATIC（ホスト試験、同じモードの通常ファイルで代用）: 書き込みで開くと root 以外は EACCES。読み取り専用の mmap は
     `mprotect` でも書けるようにならない（root でも EACCES）。書き込みで開く古いクライアントは新しいルールでは `rp1:header` を開けない。
   - 守らないもの: root は 0440 のノードも書き込みで開ける（`/dev/mem` なども同じ）。グループの利用者は `rp1:link`・`rp1:doorbell`・
@@ -281,7 +281,6 @@ PCIe の書き込みは posted で速く、読み出しは往復が要って遅�
       新しいクライアントは古いルールでも動いた。
     - ルールの差し替え: `udevadm control --reload` だけでは既にあるノードのモードは変わらず、続けて
       `udevadm trigger --action=add --subsystem-match=uio` を実行すると変わった（古いルールへ・新しいルールへの両方向）。
-    - 未確認: `rp1:timer` の 0440（この起動一式には `rp1:timer` ノードが無い）。
 
   HW（2026-11-05、cold boot 1 回、全ノード 0660 だった版）: そのルールと同じ所有（root:1000、0660）にした `rp1:*` UIO を uid/gid 1000（補助グループ無し）が開き、mmap・IRQ の
   read/write(1) まで使えた（旧エコーの IRQ 往復 2000 回 成功、この時点の起動一式のみ）。gid 1001 は EACCES。この時点では udev を通さず

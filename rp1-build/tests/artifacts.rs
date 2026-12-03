@@ -499,12 +499,12 @@ fn udev_modes() {
     assert_eq!(
         rules,
         "SUBSYSTEM==\"uio\", ATTR{name}==\"rp1:*\", GROUP=\"gpio\", MODE=\"0660\"\n\
-         SUBSYSTEM==\"uio\", ATTR{name}==\"rp1:header|rp1:timer\", MODE=\"0440\"\n"
+         SUBSYSTEM==\"uio\", ATTR{name}==\"rp1:header\", MODE=\"0440\"\n"
     );
     let node = |group: &str, mode: &str| (Some(group.to_string()), Some(mode.to_string()));
-    for name in ["rp1:header", "rp1:timer"] {
-        assert_eq!(udev_node(&rules, name), node("gpio", "0440"), "{name}");
-    }
+    assert_eq!(udev_node(&rules, "rp1:header"), node("gpio", "0440"));
+    // A region named `timer` in a DT built before the name was reserved stays writable.
+    assert_eq!(udev_node(&rules, "rp1:timer"), node("gpio", "0660"));
     // Everything else as before, also regions whose names only resemble the read-only ones.
     for name in [
         "link",
