@@ -188,11 +188,14 @@ fn TIMER_0() {
     bump(&ENTRIES_ALARM);
     if ACTIVE.load(Relaxed) {
         let seq = ENTRIES57.load(Relaxed).wrapping_sub(1) & 0x7fff_ffff;
+        let exit = cycle();
+        // The tick after the exit stamp bounds both stamps, so a late entry keeps its lap.
         let more = SHARED.alarms.push([
             seq | (u32::from(nested) << 31),
             TARGET.load(Relaxed),
             enter,
-            cycle(),
+            exit,
+            now(),
         ]);
         if !more {
             ACTIVE.store(false, Relaxed);
@@ -247,7 +250,9 @@ fn batch(sequence: u32, mode: u32, peer: u32) {
     SHARED.set(word::MODE, u32::from(mode != 0));
     SHARED.set(word::PEER, peer);
     SHARED.set(word::BATCH, sequence);
-    SHARED.edge(word::EDGE_BEGIN, cycles::edge());
+    let begin = cycles::edge();
+    SHARED.edge(word::EDGE_BEGIN, begin);
+    let begin = widen(begin.tick);
     ALARMS.store(mode != 0, Relaxed);
     SHARED.set(word::STATE, shared::RUNNING);
     ACTIVE.store(true, Relaxed);
@@ -262,10 +267,20 @@ fn batch(sequence: u32, mode: u32, peer: u32) {
             ALARM_PENDING.store(false, Relaxed);
         }
     }
-    SHARED.edge(word::EDGE_END, cycles::edge());
+    let end = cycles::edge();
+    SHARED.edge(word::EDGE_END, end);
+    let length = u32::try_from(widen(end.tick) - begin).unwrap_or(u32::MAX);
+    SHARED.set(word::LENGTH_US, length);
     publish_counters();
     unsafe { COMMAND.write_volatile(0) };
     SHARED.set_release(word::STATE, shared::STOPPED);
+}
+
+/// The 64-bit timer value of `tick`, a low word read moments ago. The low words alone wrap
+/// within a long batch.
+fn widen(tick: u32) -> u64 {
+    let now = Timer::new().now().ticks();
+    now - u64::from((now as u32).wrapping_sub(tick))
 }
 
 /// Copies proc0's DSRAM counters to shared SRAM, where proc1 and Linux read them. One snapshot:

@@ -541,7 +541,10 @@ STATIC unless marked HW.
   cycles or less in any 1 ms) fails and is unchanged. While Linux discovers the
   clocks at boot, timed spans cover at least 51,049 cycles with the peer core in WFE
   and 83,261 with it busy in shared SRAM (before the change 105,963 and 146,344).
-  Replay excluded two boot entries per image with ambiguous SysTick wraps. During the later
+  Replay excluded two boot entries per image with ambiguous SysTick wraps. The records
+  are layout v2, without the batch length or the alarm's exit tick: the figures assume
+  batches under 35.8 min and alarm delivery within 41.9 ms, and the current `analyse.py`
+  judges such a run UNDECIDED at best. During the later
   `clk_summary` reads: 13,334 with the peer in WFE, within the bound, and 22,581
   with it busy in SRAM, over it (before 28,222 and 47,565). The boot-time burst and
   the occupancy are open.

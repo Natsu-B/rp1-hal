@@ -30,6 +30,8 @@ pub mod word {
     pub const ENTRIES_ALARM: usize = 23;
     pub const ARMS: usize = 24;
     pub const MISSED: usize = 25;
+    /// 64-bit timer ticks between the two edges, saturated to one word.
+    pub const LENGTH_US: usize = 26;
     pub const COUNT: usize = 32;
 }
 
@@ -37,7 +39,7 @@ pub const RUNNING: u32 = 1;
 pub const STOPPED: u32 = 2;
 pub const DONE: u32 = 3;
 const MAGIC: u32 = u32::from_le_bytes(*b"SLAT");
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const RECORDS: usize = 256;
 /// Entries that may still arrive after a push reported the ring full.
 const RESERVE: u32 = 4;
@@ -87,7 +89,7 @@ impl<const W: usize> Ring<W> {
 pub struct Shared {
     header: [AtomicU32; word::COUNT],
     pub requests: Ring<9>,
-    pub alarms: Ring<4>,
+    pub alarms: Ring<5>,
 }
 
 #[unsafe(link_section = ".shared")]
@@ -105,7 +107,7 @@ impl Shared {
             (word::REQUEST_CAPACITY, RECORDS as u32),
             (word::REQUEST_WORDS, 9),
             (word::ALARM_CAPACITY, RECORDS as u32),
-            (word::ALARM_WORDS, 4),
+            (word::ALARM_WORDS, 5),
         ] {
             self.set(index, value);
         }

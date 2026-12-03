@@ -37,9 +37,12 @@ def tick(time):
     return (FIRST_TICK + time // a.CYCLES_PER_US) % (1 << 32)
 
 
+V2_LAYOUT, LEGACY_LAYOUT = a.EARLIER_LAYOUTS
+
+
 class Trace:
-    def __init__(self, peer=0, legacy=False):
-        self.layout = a.LEGACY_LAYOUT if legacy else a.LAYOUT
+    def __init__(self, peer=0, layout=a.LAYOUT):
+        self.layout = layout
         self.peer = peer  # condition of the boot batch
         self.batches = []
         self.seq = self.busy = self.alarms = 0
@@ -52,10 +55,23 @@ class Trace:
         # The product also served 5 requests before the fixture's wrapper was in place.
         requests = min(self.busy + 5, a.REQUESTS_MAX)
         words += [STAMP, STAMP + 2, self.seq, self.busy, requests, 0, self.alarms, self.alarms, 0]
+        if self.layout == a.LAYOUT:
+            words.append(min(end // a.CYCLES_PER_US, 0xFFFF_FFFF))
         return words + [0] * (a.HEADER_WORDS - len(words))
 
     def batch(
-        self, mode, peer, span=1_000, gap=12_000, headers=(RATE_GET,) * 100, overlap_cost=12, phases=None, outside=True, rate_clock=11
+        self,
+        mode,
+        peer,
+        span=1_000,
+        gap=12_000,
+        headers=(RATE_GET,) * 100,
+        overlap_cost=12,
+        phases=None,
+        outside=True,
+        rate_clock=11,
+        clock=None,
+        alarm_delay=70,
     ):
         requests, alarms = [], []
         time = 5_000
@@ -64,21 +80,23 @@ class Trace:
             self.busy += 1
             nested = mode == 1 and (i % 2 == 0 or not outside)
             length = span + STAMP + (300 if nested else 0)
-            args = (0, rate_clock) if header == RATE_SET else (i % 12, 0)
+            args = (0, rate_clock) if header == RATE_SET else (i % 12 if clock is None else clock, 0)
             flags = 1 | (int(nested) << 8) | ((10 << 24) if mode else 0)
             request = [self.seq - 1, header, *args, flags]
             end = time + length
             requests += [*request, cyc(time), cyc(end), tick(time - 30)]
-            if self.layout == a.LAYOUT:
+            if self.layout[4] == a.REQUEST_WORDS:
                 requests += [(tick(end + 10) - tick(time - 30)) % (1 << 32)]
             if mode == 1:
                 self.alarms += 1
                 offset = (self.seq * 53 % span) if phases is None else phases
                 at = time + offset if nested else time + 4_000
                 at -= at % a.CYCLES_PER_US
-                start = at + 70 + (overlap_cost if nested else 0)
+                start = at + alarm_delay + (overlap_cost if nested else 0)
                 word = (self.seq - 1) | int(nested) << 31
                 alarms += [word, tick(at), cyc(start), cyc(start + 300)]
+                if self.layout == a.LAYOUT:
+                    alarms.append(tick(start + 310))
             time += gap + 10 * (i % 20)
         end = time + 1_000 - time % a.CYCLES_PER_US
         header_words = self.header(mode, peer, len(self.batches), end)
@@ -105,8 +123,8 @@ class Trace:
         )
 
 
-def full(boot=tuple(HEAVY), load=tuple(LOAD), peer=0, rate_clock=11, **changes):
-    trace = Trace(peer)
+def full(boot=tuple(HEAVY), load=tuple(LOAD), peer=0, rate_clock=11, layout=a.LAYOUT, **changes):
+    trace = Trace(peer, layout)
     trace.batch(0, peer, headers=boot)
     for mode in (0, 1):
         for condition in a.PEERS:
@@ -122,7 +140,7 @@ def save(trace, out, meta=META):
     (out / "run.json").write_text(json.dumps(meta))
     for batch in trace.batches:
         flat = [w for r in batch.requests for w in raw(r)]
-        alarms = [w for x in batch.alarms for w in (x.seq | x.nested << 31, x.target, x.enter, x.exit)]
+        alarms = [w for x in batch.alarms for w in (x.seq | x.nested << 31, x.target, x.enter, x.exit, x.tick)]
         data = a.pack(batch.header, flat, batch.lost, alarms, 0)
         (out / f"batch-{batch.sequence:05}.bin").write_bytes(data)
     (out / "final.bin").write_bytes(a.pack(trace.final().header, [], 0, [], 0))
@@ -311,9 +329,9 @@ class Analyse(unittest.TestCase):
         self.assertRegex(failures(full(gap=8_000), "irq57"), r"peer wfe: 2\d{4} cycles in 1 ms")
 
     def test_long_irq57_is_measured_across_wraps(self):
-        for legacy in (True, False):
-            with self.subTest(legacy=legacy):
-                trace = Trace(legacy=legacy)
+        for layout in (LEGACY_LAYOUT, V2_LAYOUT, a.LAYOUT):
+            with self.subTest(layout=layout[1]):
+                trace = Trace(layout=layout)
                 length = a.WRAP // 2 + 1_000
                 trace.batch(0, 0, span=length, gap=length + 5_000, headers=[RATE_GET])
                 run = self.verdict(trace, "FAIL", "irq57")
@@ -321,7 +339,7 @@ class Analyse(unittest.TestCase):
                 self.assertEqual(run.occupancy[0], 1_000 * a.CYCLES_PER_US)
 
     def test_legacy_irq57_a_whole_wrap_longer_is_undecided(self):
-        trace = Trace(legacy=True)
+        trace = Trace(layout=LEGACY_LAYOUT)
         trace.batch(0, 0, span=a.WRAP + 1_000, gap=a.WRAP + 6_000, headers=[RATE_GET])
         run = self.verdict(trace, "UNDECIDED", "irq57")
         self.assertFalse(run.spans[0, 0, "RATE_GET fixed"])
@@ -337,6 +355,78 @@ class Analyse(unittest.TestCase):
         request, = trace.batch(0, 0, headers=[RATE_GET]).requests
         request.elapsed = (1 << 32) - 1
         self.assertIn("ambiguous SysTick wrap", self.verdict(trace, "UNDECIDED").undecided[0])
+
+    def test_a_batch_of_half_the_timer_period_is_undecided(self):
+        # Each request is followed by `gap`: the batch lasts 2^31 µs, or one gap is 2^32 µs.
+        for gap in ((1 << 30) * a.CYCLES_PER_US, (1 << 32) * a.CYCLES_PER_US):
+            with self.subTest(gap=gap):
+                trace = Trace()
+                trace.batch(0, 0, headers=[RATE_GET] * 2, gap=gap, clock=3)
+                run = self.verdict(trace, "UNDECIDED", "irq57")
+                self.assertRegex(run.undecided[0], r"batch 0: lasts \d+ µs, too long to place its records")
+                self.assertFalse(run.spans)
+                self.assertIn("row peer=wfe reads=4: n=0 untimed=2", run.lines)
+        # Just under half the period is placed.
+        trace = Trace()
+        trace.batch(0, 0, headers=[RATE_GET] * 2, gap=((1 << 30) - 2_000) * a.CYCLES_PER_US, clock=3)
+        run = self.verdict(trace, "UNPROVEN", "irq57")
+        self.assertEqual(run.spans[0, 0, "RATE_GET fixed"], [1_000, 1_000])
+
+    def test_a_batch_length_that_disagrees_with_the_edges_fails(self):
+        trace = Trace()
+        trace.batch(0, 0).header[a.LENGTH_US] += 1
+        self.assertRegex(failures(trace), "batch length \\d+ and timer edges \\d+ disagree")
+
+    def test_earlier_layouts_are_never_decided(self):
+        for layout in (LEGACY_LAYOUT, V2_LAYOUT):
+            with self.subTest(layout=layout[1]):
+                run = self.verdict(full(layout=layout), "UNDECIDED", "irq57")
+                self.assertEqual(len(run.undecided), 1)
+                self.assertIn(f"layout v{layout[1]} has no batch length", run.undecided[0])
+
+    def test_a_late_alarm_keeps_its_lap(self):
+        late = a.WRAP // 2 + 20_000
+        trace = Trace()
+        trace.batch(1, 0, headers=[RATE_GET] * 2, alarm_delay=late)
+        run = analyse(trace)
+        self.assertEqual(run.latency[0, False], [late])
+        self.assertFalse(run.undecided)
+
+    def test_an_alarm_a_whole_wrap_late_is_undecided(self):
+        trace = Trace()
+        trace.batch(1, 0, headers=[RATE_GET] * 2, alarm_delay=a.WRAP + 1_000)
+        run = self.verdict(trace, "UNDECIDED")
+        self.assertFalse(run.latency)
+        text = "\n".join(run.undecided)
+        self.assertIn("batch 0: alarm after IRQ57 entry 0 has an ambiguous SysTick wrap", text)
+        # Its nested IRQ57 entry has unknown nested time, the other entry keeps its span.
+        self.assertIn("batch 0: IRQ57 entry 0 has a nested alarm of unknown time", text)
+        self.assertEqual(sum(map(len, run.spans.values())), 1)
+
+    def test_untimed_requests_count_within_the_p99(self):
+        def row(over, untimed):
+            trace = Trace()
+            batch = trace.batch(0, 0, headers=[RATE_GET] * 1100, clock=3)
+            for request in batch.requests[:over]:
+                request.exit = (request.exit + 400) % a.WRAP
+                request.elapsed += 3
+            for request in batch.requests[-untimed:] if untimed else []:
+                request.elapsed = 0xFFFF_FFFF
+            return analyse(trace, "irq57")
+
+        # 1,100 requests: the p99 is the 1,089th, so 11 may lie above the bound.
+        run = row(over=11, untimed=0)
+        self.assertNotIn("p99", "\n".join(run.failures + run.undecided))
+        run = row(over=11, untimed=1)
+        self.assertNotIn("p99", "\n".join(run.failures))
+        self.assertIn("peer wfe reads 4: p99 against 1300 depends on 1 untimed requests", run.undecided)
+        self.assertIn("row peer=wfe reads=4: n=1099 min=1000 p50=1000 p99=1400 max=1400 untimed=1", run.lines)
+        run = row(over=12, untimed=1)
+        self.assertIn("peer wfe reads 4: p99 over 1300 even with 1 untimed requests within", run.failures)
+        # 201 requests: two may lie above the bound.
+        self.assertIs(a.p99_over([1] * 200, 1, 2), False)
+        self.assertIsNone(a.p99_over([3] * 2 + [1] * 198, 1, 2))
+        self.assertIs(a.p99_over([3] * 3 + [1] * 197, 1, 2), True)
 
     def test_v2_exit_tick_resolves_a_short_span_before_a_long_gap(self):
         trace = Trace()
@@ -460,7 +550,7 @@ class Collect(unittest.TestCase):
         for index, seq in ((255, 7), (0, 8), (1, 9)):
             words[ring + 3 + index * a.REQUEST_WORDS] = seq
         words[alarms : alarms + 3] = [2, 1, 5]
-        words[alarms + 3 + 4] = 0x8000_0009
+        words[alarms + 3 + a.ALARM_WORDS] = 0x8000_0009
         batch = a.parse(collect.Fixture(words).batch())
         self.assertEqual([r.seq for r in batch.requests], [7, 8, 9])
         self.assertEqual([(r.seq, r.nested) for r in batch.alarms], [(9, True)])

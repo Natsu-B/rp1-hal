@@ -15,6 +15,8 @@ collector and the analyser by SHA-256 before the first counted boot.
   cycle stamps. The fixture records the low entry tick and the elapsed 64-bit timer ticks,
   saturated to the width of one record word. It reads the header and arguments only as far as
   the request's LENGTH covers them, and records zeros for the rest.
+- Each batch records the 64-bit timer ticks between its two edges, saturated to one word, so
+  the low ticks of its records have one place in it.
   Spans with a nested entry go to a separate table, after the alarm's own span is removed. The
   exception entry and return of the alarm remain in them.
 - IRQ57 arms the priority 2 alarm 2 to 49 µs after its own entry, one step per entry, so the
@@ -23,7 +25,9 @@ collector and the analyser by SHA-256 before the first counted boot.
   phase below 1 µs.
 - The alarm latency is its entry stamp minus the compare time. The compare time comes from a
   timer edge bracketed by SysTick at the start of each batch, and a second edge at the end
-  checks the relation. The bracket's width is a common offset of the batch's latencies.
+  checks the relation. The bracket's width is a common offset of the batch's latencies. The
+  alarm records the timer tick after its exit stamp, and the compare time and that tick bound
+  both stamps.
 - The overlap difference is a latency with IRQ57 active minus the smallest latency without it
   in the same batch. The common offset cancels, and jitter counts against the bound.
 - During a batch the proc0 thread runs `nop` from ISRAM and reads one shared SRAM word per 1,024
@@ -48,10 +52,13 @@ The result is PASS only if every item has its data. Missing coverage is UNPROVEN
 SysTick timing is UNDECIDED, and a violated rule is FAIL. Two cold boots of each image count.
 
 The IRQ57 cycle stamps must each have a unique occurrence between the recorded entry and exit
-timer ticks. Legacy batches use the next IRQ57 or the stop edge as the exit bound. Replay of
-legacy batches requires a capture shorter than half the 32-bit timer period. The analyser
-excludes ambiguous spans from timing statistics. Occupancy of the known spans gives a lower bound
-for the affected condition and can still establish FAIL.
+timer ticks. Legacy batches use the next IRQ57 or the stop edge as the exit bound. An alarm's
+stamps must each have a unique occurrence between its compare time and the tick after its exit.
+Otherwise the alarm, and the IRQ57 entry it is nested in, are UNDECIDED. A batch of 2^31 µs
+(35.8 min) or more is UNDECIDED as a whole: its low ticks have no unique place. Batches of
+layouts 1 and 2 record neither the batch length nor the alarm's exit tick, so a run with them is
+at best UNDECIDED. The analyser excludes ambiguous spans from timing statistics. Occupancy of the
+known spans gives a lower bound for the affected condition and can still establish FAIL.
 
 Every run needs:
 
@@ -76,7 +83,9 @@ it. Its maximum counts in the row of all requests only if it was measured.
 batches and requests without a nested entry.
 
 RATE_GET and CONFIG_SET, p99 and maximum in clk_sys cycles, by the APB reads of the request. Each
-row is judged alone and needs 1,000 requests or more. A CONFIG_SET of pwm0 or pwm1 has 6 reads. Its
+row is judged alone and needs 1,000 timed requests or more. A p99 is FAIL only if it exceeds its
+bound with every untimed request of the row inside the bound, and UNDECIDED if the untimed
+requests decide it. A timed maximum over its bound is FAIL. A CONFIG_SET of pwm0 or pwm1 has 6 reads. Its
 bound is the 5-read row plus one step, and it needs no minimum number. An empty 6-read row
 is reported with zero samples.
 

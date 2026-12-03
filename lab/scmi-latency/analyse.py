@@ -18,16 +18,22 @@ from pathlib import Path
 
 # The header words of src/shared.rs.
 MAGIC = int.from_bytes(b"SLAT", "little")
-HEADER_WORDS, RECORDS, REQUEST_WORDS, ALARM_WORDS = 32, 256, 9, 4
-LAYOUT = [MAGIC, 2, HEADER_WORDS, RECORDS, REQUEST_WORDS, RECORDS, ALARM_WORDS]
-LEGACY_LAYOUT = [MAGIC, 1, HEADER_WORDS, RECORDS, 8, RECORDS, ALARM_WORDS]
+HEADER_WORDS, RECORDS, REQUEST_WORDS, ALARM_WORDS = 32, 256, 9, 5
+LAYOUT = [MAGIC, 3, HEADER_WORDS, RECORDS, REQUEST_WORDS, RECORDS, ALARM_WORDS]
+# Earlier layouts record neither the batch length nor the tick after an alarm's exit.
+EARLIER_LAYOUTS = (
+    [MAGIC, 2, HEADER_WORDS, RECORDS, REQUEST_WORDS, RECORDS, 4],
+    [MAGIC, 1, HEADER_WORDS, RECORDS, 8, RECORDS, 4],
+)
 STATE, MODE, PEER, BATCH, EDGE_BEGIN, EDGE_END = 7, 8, 9, 10, 11, 14
 STAMP_MIN, STAMP_MAX, ENTRIES57, BUSY57, REQUESTS = 17, 18, 19, 20, 21
-ENTRIES53, ENTRIES_ALARM, ARMS, MISSED = 22, 23, 24, 25
+ENTRIES53, ENTRIES_ALARM, ARMS, MISSED, LENGTH_US = 22, 23, 24, 25, 26
 
 PEERS = {0: "wfe", 1: "sram", 2: "isram"}
 CYCLES_PER_US = 200
 WRAP = 1 << 24
+# Record ticks are the timer's low word, placed relative to the batch's first edge.
+TICK_HALF = 1 << 31
 MESSAGES = {
     (0x14, 0): "VERSION",
     (0x14, 1): "ATTRIBUTES",
@@ -127,6 +133,7 @@ class Alarm:
     target: int
     enter: int
     exit: int
+    tick: int | None = None
 
 
 @dataclass
@@ -144,9 +151,23 @@ class Batch:
     def condition(self):
         return self.header[MODE], self.header[PEER]
 
+    @property
+    def version(self):
+        return self.header[1]
+
+    def length(self):
+        """Timer ticks between the edges, or None if the layout does not record them."""
+        if self.version < LAYOUT[1]:
+            return None
+        length = self.header[LENGTH_US]
+        low = (self.header[EDGE_END] - self.header[EDGE_BEGIN]) % (1 << 32)
+        if length != 0xFFFF_FFFF and length != low:
+            raise Bad(f"batch length {length} and timer edges {low} disagree")
+        return length
+
 
 def pack(header, requests, lost57, alarms, lost_alarm):
-    counts = [len(requests) // header[4], lost57, len(alarms) // ALARM_WORDS, lost_alarm]
+    counts = [len(requests) // header[4], lost57, len(alarms) // header[6], lost_alarm]
     words = [*header, *counts, *requests, *alarms]
     return struct.pack(f"<{len(words)}I", *words)
 
@@ -155,13 +176,13 @@ def parse(data):
     if len(data) % 4:
         raise Bad("partial word")
     words = list(struct.unpack(f"<{len(data) // 4}I", data))
-    if len(words) < HEADER_WORDS + 4 or words[: len(LAYOUT)] not in (LAYOUT, LEGACY_LAYOUT):
+    if len(words) < HEADER_WORDS + 4 or words[: len(LAYOUT)] not in (LAYOUT, *EARLIER_LAYOUTS):
         raise Bad("unexpected layout")
     header, rest = words[:HEADER_WORDS], words[HEADER_WORDS:]
     n57, lost57, n_alarm, lost_alarm = rest[:4]
     rest = rest[4:]
-    request_words = header[4]
-    if len(rest) != n57 * request_words + n_alarm * ALARM_WORDS:
+    request_words, alarm_words = header[4], header[6]
+    if len(rest) != n57 * request_words + n_alarm * alarm_words:
         raise Bad("record count does not match the length")
     requests, alarms = [], []
     for i in range(n57):
@@ -169,8 +190,8 @@ def parse(data):
         bits = flags & 1, flags >> 8 & 0xFF, flags >> 16 & 0xFF, flags >> 24
         requests.append(Request(seq, head, (a0, a1), bool(bits[0]), *bits[1:], enter, leave, tick, *coarse))
     for i in range(n_alarm):
-        seq, target, enter, leave = rest[n57 * request_words + i * ALARM_WORDS :][:ALARM_WORDS]
-        alarms.append(Alarm(seq & 0x7FFF_FFFF, bool(seq >> 31), target, enter, leave))
+        seq, target, enter, leave, *tick = rest[n57 * request_words + i * alarm_words :][:alarm_words]
+        alarms.append(Alarm(seq & 0x7FFF_FFFF, bool(seq >> 31), target, enter, leave, *tick))
     return Batch(header, requests, alarms, lost57 + lost_alarm)
 
 
@@ -212,7 +233,7 @@ class Timeline:
         offset = cycle - self.middle
         first = offset + math.ceil((lower - offset) / WRAP) * WRAP
         if first > upper:
-            raise Bad("IRQ57 cycle and tick disagree or stamps are out of order")
+            raise Bad("SysTick cycle and tick disagree or stamps are out of order")
         if first + WRAP <= upper:
             return None
         return first
@@ -237,10 +258,34 @@ class Timeline:
         leave = self.stamp(request.exit, lower if enter is None else enter, upper)
         return enter, leave
 
+    def alarm_span(self, alarm):
+        """Entry and exit cycles of an alarm, or None if a SysTick wrap leaves them ambiguous."""
+        if alarm.tick is None:
+            # Earlier layouts: the lap nearest the compare time, right if delivery took < 41.9 ms.
+            start = self.at(alarm.enter, alarm.target)
+            return start, start + signed(alarm.exit - alarm.enter, 24)
+        # The alarm enters after its compare time. The tick read after the exit stamp bounds both.
+        lower = self.ticks(alarm.target) - self.uncertainty
+        upper = self.ticks(alarm.tick) + CYCLES_PER_US + self.uncertainty
+        enter = self.stamp(alarm.enter, lower, upper)
+        leave = self.stamp(alarm.exit, lower if enter is None else enter, upper)
+        return None if enter is None or leave is None else (enter, leave)
+
 
 def percentile(values, rank):
     values = sorted(values)
     return values[max(0, -(-rank * len(values) // 100) - 1)]
+
+
+def p99_over(values, untimed, bound):
+    """Whether the p99 of the timed and untimed requests exceeds `bound`: True, False, or None
+    if it depends on the untimed ones."""
+    total = len(values) + untimed
+    allowed = total - -(-99 * total // 100)  # requests that may lie above the p99
+    above = sum(value > bound for value in values)
+    if above > allowed:
+        return True
+    return None if above + untimed > allowed else False
 
 
 def summary(values):
@@ -279,6 +324,7 @@ class Run:
         self.spans = defaultdict(list)  # (mode, peer, name) -> net cycles
         self.nested = defaultdict(list)
         self.rows = defaultdict(list)  # (peer, APB reads) -> net cycles of body batches
+        self.untimed = defaultdict(int)  # (peer, APB reads) -> requests of a row without a span
         self.bodies = defaultdict(list)  # peer -> net cycles of every request of body batches
         self.heavy = defaultdict(int)  # (peer, message) -> count
         self.two_parents = 0
@@ -290,6 +336,7 @@ class Run:
         self.sequences = []
         self.headers = []
         self.boot_peer = None
+        self.earlier_layouts = set()
 
     def check(self, ok, text):
         if not ok:
@@ -325,15 +372,36 @@ class Run:
         self.sequences.append(batch.sequence)
         self.counters(header, where)
         stamp = header[STAMP_MIN]
-        timeline = Timeline(header)
         steps = zip(batch.requests, batch.requests[1:])
         self.check(all(b.seq == a.seq + 1 for a, b in steps), f"{where}: IRQ57 entry not recorded")
+        if mode == 0:
+            self.check(not batch.alarms, f"{where}: alarm in a body batch")
+        length = batch.length()
+        if length is None:
+            self.earlier_layouts.add(batch.version)
+        elif length >= TICK_HALF:
+            self.undecided.append(f"{where}: lasts {length} µs, too long to place its records")
+            for request in batch.requests:
+                self.untime(mode, peer, request)
+            return
+        timeline = Timeline(header)
         self.requests[mode, peer] += sum(r.busy for r in batch.requests)
 
-        alarms = [(timeline.at(a.enter, a.target), a) for a in batch.alarms]
+        alarms, unplaced = [], set()
+        for alarm in batch.alarms:
+            try:
+                span = timeline.alarm_span(alarm)
+            except Bad as error:
+                raise Bad(f"{where}: alarm after IRQ57 entry {alarm.seq}: {error}") from error
+            if span is None:
+                self.undecided.append(f"{where}: alarm after IRQ57 entry {alarm.seq} has an ambiguous SysTick wrap")
+                if alarm.nested:
+                    unplaced.add(alarm.seq)
+            else:
+                alarms.append((*span, alarm))
         inside = defaultdict(list)
-        for start, alarm in alarms:
-            inside[alarm.seq].append((start, start + signed(alarm.exit - alarm.enter, 24)))
+        for start, end, alarm in alarms:
+            inside[alarm.seq].append((start, end))
         samples = []
         previous = None
         for i, request in enumerate(batch.requests):
@@ -341,9 +409,10 @@ class Run:
             try:
                 start, end = timeline.request_span(request, following)
                 if start is None or end is None:
-                    self.undecided.append(f"{where}: IRQ57 entry {request.seq} has an ambiguous SysTick wrap")
-                    if mode == 0:
-                        self.incomplete_occupancy.add(peer)
+                    self.untime(mode, peer, request, f"{where}: IRQ57 entry {request.seq} has an ambiguous SysTick wrap")
+                    continue
+                if request.seq & 0x7FFF_FFFF in unplaced:
+                    self.untime(mode, peer, request, f"{where}: IRQ57 entry {request.seq} has a nested alarm of unknown time")
                     continue
                 if previous is not None and start < previous:
                     raise Bad("IRQ57 spans overlap or are out of order")
@@ -370,13 +439,13 @@ class Run:
                     self.heavy[peer, request.message] += 1
                 if request.message == "RATE_SET" and request.clock in TWO_PARENTS:
                     self.two_parents += 1
-                if request.message in ("RATE_GET", "CONFIG_SET") and request.clock is not None:
-                    self.rows[peer, apb_reads(request.message, request.clock)].append(net)
+            row = self.row(mode, peer, request)
+            if row:
+                self.rows[row].append(net)
         if mode == 0:
-            self.check(not batch.alarms, f"{where}: alarm in a body batch")
             self.occupancy[peer] = max(self.occupancy[peer], occupancy(spans))
 
-        latencies = [(start - timeline.ticks(a.target), a) for start, a in alarms]
+        latencies = [(start - timeline.ticks(a.target), a) for start, _, a in alarms]
         base = [latency for latency, a in latencies if not a.nested]
         overlapped = sum(a.nested for _, a in latencies)
         self.check(
@@ -391,6 +460,25 @@ class Run:
                     position = timeline.ticks(alarm.target) - starts[alarm.seq]
                     if position >= 0:
                         self.phases[peer].add(int(position // PHASE_BIN))
+
+    @staticmethod
+    def row(mode, peer, request):
+        """The APB-read row of a body request, or None."""
+        if mode != 0 or not request.busy or request.nested or request.clock is None:
+            return None
+        if request.message not in ("RATE_GET", "CONFIG_SET"):
+            return None
+        return peer, apb_reads(request.message, request.clock)
+
+    def untime(self, mode, peer, request, reason=None):
+        """A request whose span is unknown: its row and the occupancy are incomplete."""
+        if reason:
+            self.undecided.append(reason)
+        row = self.row(mode, peer, request)
+        if row:
+            self.untimed[row] += 1
+        if mode == 0:
+            self.incomplete_occupancy.add(peer)
 
     def uart(self, text):
         irq_lines = re.findall(r"(?:^|[ \t])SCMI_LAT_IRQ\b([^\r\n]*)", text, re.MULTILINE)
@@ -434,6 +522,11 @@ class Run:
         if not self.headers:
             return
         last = self.headers[-1]
+        for version in sorted(self.earlier_layouts):
+            self.undecided.append(
+                f"layout v{version} has no batch length or alarm exit tick: positions assume batches "
+                "under 35.8 min and alarm delivery within 41.9 ms"
+            )
         self.check(self.sequences == list(range(len(self.sequences))), "batches missing")
         stamp = max(header[STAMP_MAX] for header in self.headers)
         self.check(stamp <= STAMP_LIMIT, f"stamp cost {stamp}")
@@ -449,9 +542,12 @@ class Run:
             for (mode, peer, name), values in sorted(table.items()):
                 self.lines.append(f"{title} mode={mode} peer={PEERS.get(peer)} {name}: {summary(values)}")
         optional = {(peer, 6) for peer in IRQ57_BOUNDS} if bounds == "irq57" else set()
-        for peer, reads in sorted(self.rows.keys() | optional):
+        for peer, reads in sorted(self.rows.keys() | self.untimed.keys() | optional):
             values = self.rows[peer, reads]
             score = summary(values) if values else "n=0"
+            untimed = self.untimed[peer, reads]
+            if untimed:
+                score += f" untimed={untimed}"
             self.lines.append(f"row peer={PEERS.get(peer)} reads={reads}: {score}")
         for (peer, nested), values in sorted(self.latency.items()):
             self.lines.append(f"alarm peer={PEERS.get(peer)} overlap={int(nested)}: {summary(values)}")
@@ -501,14 +597,21 @@ class Run:
             for reads in sorted(set(RATE_GET_READS)):
                 n = len(self.rows[peer, reads])
                 self.prove(n >= ROW_MIN, f"peer {name} reads {reads}: {n} of {ROW_MIN} requests")
-            for (where, reads), values in sorted(self.rows.items()):
-                if where != peer or not values:
+            for where, reads in sorted(self.rows.keys() | self.untimed.keys()):
+                values, untimed = self.rows[where, reads], self.untimed[where, reads]
+                if where != peer:
                     continue
                 more = step * (reads - 4)
                 row = f"peer {name} reads {reads}"
-                high = percentile(values, 99)
-                self.check(high <= p99 + more, f"{row}: p99 {high:.0f} over {p99 + more}")
-                self.check(max(values) <= maximum + more, f"{row}: max {max(values):.0f} over {maximum + more}")
+                over = p99_over(values, untimed, p99 + more)
+                if over and not untimed:
+                    self.check(False, f"{row}: p99 {percentile(values, 99):.0f} over {p99 + more}")
+                elif over:
+                    self.check(False, f"{row}: p99 over {p99 + more} even with {untimed} untimed requests within")
+                elif over is None:
+                    self.undecided.append(f"{row}: p99 against {p99 + more} depends on {untimed} untimed requests")
+                if values:
+                    self.check(max(values) <= maximum + more, f"{row}: max {max(values):.0f} over {maximum + more}")
             everything = [v for (where, _), values in self.rows.items() if where == peer for v in values]
             if everything:
                 # Reported only: the bounds above replace these targets for more than 4 reads.
