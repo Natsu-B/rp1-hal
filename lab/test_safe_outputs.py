@@ -175,8 +175,12 @@ GOOD = {
                      b_latency_max_cycles=600, b_span_max_cycles=600, b_anchor_over_us=0, b_anchor_under_us=1),
     "LOOP": dict(n=1000, min_cycles=400, max_cycles=1000),
     "GAPS": dict(le1=10, le3=2000, le7=900, le15=20, le31=0, le63=0, le127=0, le255=0, more=0, max_us=9),
-    "UNACKED": dict(arm=7, over_at=1500, fell=6000, en_high_now=0, began=1000, ended=201000, state=5,
+    "UNACKED": dict(arm=7, over_at=1500, fell=6000, en_high_now=0, began=1000, ended=21000, state=5,
                     state_arm=7, reason=3),
+    "LINUX_WAIT": {},
+    "LINUX_READY": dict(waited_us=60_000_000, ready=1, word=0x55584E4C),
+    "SCMI_HOLD_BEGIN": dict(stall_us=200_000),
+    "SCMI_HOLD_END": {},
     "END": {},
 }
 
@@ -288,8 +292,9 @@ class Verify(unittest.TestCase):
         return verify.verify(text, image)[1]
 
     def test_every_firmware_line_has_a_format(self):
-        for kind in ["START", "PRE", "ARM", "M2", "SCHEDULE", "LOOP", "OLD_DUTY", "GAPS", "OWNER_STALL",
-                     "MONITOR_STALL", "RELEASE_STOP", "COLLIDE", "UNACKED", "END", "END_BEGIN", "END_RESULT"]:
+        for kind in ["START", "PRE", "ARM", "M2", "SCHEDULE", "LOOP", "LINUX_WAIT", "LINUX_READY", "OLD_DUTY",
+                     "GAPS", "OWNER_STALL", "SCMI_HOLD_BEGIN", "MONITOR_STALL", "RELEASE_STOP", "SCMI_HOLD_END",
+                     "COLLIDE", "UNACKED", "END", "END_BEGIN", "END_RESULT"]:
             self.assertIn(kind, FORMATS)
 
     def test_the_verifiers_fields_are_the_firmwares(self):
@@ -324,6 +329,23 @@ class Verify(unittest.TestCase):
             lines, result = verify.verify(boot(changes=change))
             self.assertEqual(result, "FAIL", change)
             self.assertIn(f"SAFE_VERIFY row={row} ", "\n".join(l for l in lines if "pass=0" in l), change)
+
+    def test_the_rows_that_stop_proc0_wait_for_linux_and_unacked_stays_below_the_scmi_timeout(self):
+        self.assertEqual(verify.LINUX_READY_MAGIC, 0x55584E4C)
+        for change in ({"LINUX_READY": {"ready": 0}}, {"LINUX_READY": {"word": 0}},
+                       {"SCMI_HOLD_BEGIN": {"stall_us": 20_000}},
+                       {"UNACKED": {"ended": 20_999}}, {"UNACKED": {"ended": 31_000}}):
+            self.assertEqual(self.result(boot(changes=change)), "FAIL", change)
+        for image in ("full", "owner-panic", "monitor-fault"):
+            rows = verify.expected_rows(image)
+            ready = rows.index(("LINUX_READY", None))
+            self.assertEqual(rows[ready - 1:ready + 2][:2], [("LINUX_WAIT", None), ("LINUX_READY", None)])
+            # Nothing that stops proc0 or ends a core comes before Linux is ready.
+            self.assertFalse({k for k, _ in rows[:ready]} & {"MONITOR_STALL", "RELEASE_STOP", "UNACKED", "END_BEGIN"})
+        rows = [k for k, _ in verify.expected_rows("full")]
+        hold = rows[rows.index("SCMI_HOLD_BEGIN"):rows.index("SCMI_HOLD_END")]
+        self.assertEqual(set(hold) - {"SCMI_HOLD_BEGIN"}, {"MONITOR_STALL", "RELEASE_STOP"})
+        self.assertEqual({k for k in rows if k in ("MONITOR_STALL", "RELEASE_STOP")} - set(hold), set())
 
     def test_negative_intervals_fail(self):
         # EN fell before the stimulus began (a fall of an earlier row): never within the bound.
@@ -558,16 +580,19 @@ class Verify(unittest.TestCase):
 
 
 class BootUart(unittest.TestCase):
-    def capture(self, chunks, end_mono, rc=0):
+    def capture(self, chunks, end_mono, rc=0, uart10=()):
         d = Path(tempfile.mkdtemp())
         c = d / "continuous"
         c.mkdir()
-        raw, stamps, offset = b"", [], 0
-        for ns, text in chunks:
-            stamps.append({"port": 0, "offset": offset, "bytes": len(text), "monotonic_ns": ns})
-            raw += text
-            offset += len(text)
-        (c / "uart0.raw").write_bytes(raw)
+        stamps = []
+        for port, port_chunks in ((0, chunks), (1, uart10)):
+            raw, offset = b"", 0
+            for ns, text in port_chunks:
+                stamps.append({"port": port, "offset": offset, "bytes": len(text), "monotonic_ns": ns})
+                raw += text
+                offset += len(text)
+            (c / f"uart{port * 10}.raw").write_bytes(raw)
+        stamps.sort(key=lambda s: s["monotonic_ns"])
         (c / "timestamps.jsonl").write_text("\n".join(json.dumps(s) for s in stamps) + "\n")
         (c / "events.jsonl").write_text(json.dumps({"kind": "esp_command_end", "command": "force-boot", "rc": rc, "mono": end_mono}) + "\n")
         return d
@@ -592,6 +617,76 @@ class BootUart(unittest.TestCase):
         out = subprocess.run([sys.executable, str(LAB / "verify.py"), "--boot", str(boot)], capture_output=True, text=True)
         self.assertEqual(out.returncode, 0, out.stdout)
         self.assertTrue(out.stdout.endswith("result=PASS\n"))
+
+
+class Scmi(BootUart):
+    """SCMI failures on UART10 against the image's allowed window (UART0 markers, receive
+    times), the runner's console commands and its final dmesg."""
+
+    FAILURE = b"[  99.000000] arm-scmi arm-scmi.1.auto: timed out in resp(caller: scmi_clock_rate_get+0x5c/0xa0)\n"
+    MS = 1_000_000
+
+    STEP_MS = 20
+
+    def bench(self, image, failures_ms, commands=(), dmesg=None):
+        """A boot of `image` whose UART0 lines arrive STEP_MS apart from 3 s on; UART10 prints
+        FAILURE at each of `failures_ms` (ms from 3 s) and the console `commands` [(ms, text)].
+        (verify result, report lines)."""
+        lines = globals()["boot"](image.removeprefix("full") or "full").splitlines(keepends=True)
+        u0 = [(3_000 * self.MS + i * self.STEP_MS * self.MS, line.encode()) for i, line in enumerate(lines)]
+        events = sorted([(ms, self.FAILURE, None) for ms in failures_ms] + [(ms, text, True) for ms, text in commands],
+                        key=lambda e: e[0])
+        u10, offset, records = [], 0, []
+        for ms, text, command in events:
+            u10.append((3_000 * self.MS + ms * self.MS, text))
+            if command:
+                records.append({"raw_start": offset, "raw_end": offset + len(text)})
+            offset += len(text)
+        d = self.capture(u0, 2.0, uart10=u10)
+        for i, record in enumerate(records):
+            (d / f"END_{i:08x}.json").write_text(json.dumps(record))
+        args = [sys.executable, str(LAB / "verify.py"), "--boot", str(d), "--image", image]
+        if dmesg is not None:
+            (d / "dmesg.txt").write_text(dmesg)
+            args += ["--dmesg", str(d / "dmesg.txt")]
+        out = subprocess.run(args, capture_output=True, text=True)
+        return out.stdout.strip().splitlines()[-1], out.stdout
+
+    def at(self, image, marker):
+        """ms (from 3 s) of the UART0 line that starts with `marker`."""
+        lines = globals()["boot"](image).splitlines()
+        return self.STEP_MS * next(i for i, line in enumerate(lines) if line.startswith(marker))
+
+    def test_full_image_allows_failures_only_inside_the_hold(self):
+        begin, end = self.at("full", "SAFE_SCMI_HOLD_BEGIN"), self.at("full", "SAFE_SCMI_HOLD_END")
+        result, out = self.bench("full", [begin + 1, end + 999])
+        self.assertEqual(result, "result=PASS", out)
+        self.assertIn("SAFE_VERIFY scmi failures=2 outside_allowed=0 windows=1", out)
+        unacked = self.at("full", "SAFE_UNACKED rep=19")
+        self.assertGreater(unacked, end + 1001)
+        for ms in (begin - 1, end + 1001, unacked):
+            result, out = self.bench("full", [ms])
+            self.assertEqual(result, "result=FAIL", (ms, out))
+            self.assertIn("SAFE_VERIFY_FAIL scmi outside the allowed window", out)
+
+    def test_monitor_end_allows_failures_after_its_begin_only(self):
+        begin = self.at("monitor-panic", "SAFE_END_BEGIN")
+        self.assertEqual(self.bench("monitor-panic", [begin, begin + 60_000])[0], "result=PASS")
+        self.assertEqual(self.bench("monitor-panic", [begin - 1])[0], "result=FAIL")
+        # The owner core does not serve SCMI: no window.
+        self.assertEqual(self.bench("owner-panic", [self.at("owner-panic", "SAFE_END_BEGIN") + 5])[0], "result=FAIL")
+
+    def test_console_output_is_not_linux_s_own_line_and_dmesg_must_agree(self):
+        begin = self.at("full", "SAFE_SCMI_HOLD_BEGIN")
+        dmesg_out = b"dmesg; echo END_''x rc=$?\n" + self.FAILURE + b"END_x rc=0\n"
+        end_ms = self.STEP_MS * len(globals()["boot"]().splitlines()) + 10
+        result, out = self.bench("full", [begin + 3], commands=[(end_ms, dmesg_out)], dmesg=self.FAILURE.decode())
+        self.assertEqual(result, "result=PASS", out)
+        # The kernel logged one more than UART10 showed, or none of it.
+        for dmesg in (self.FAILURE.decode() * 2, "quiet\n"):
+            result, out = self.bench("full", [begin + 3], commands=[(end_ms, dmesg_out)], dmesg=dmesg)
+            self.assertEqual(result, "result=FAIL", out)
+            self.assertIn("SAFE_VERIFY_FAIL scmi dmesg has", out)
 
 
 if __name__ == "__main__":

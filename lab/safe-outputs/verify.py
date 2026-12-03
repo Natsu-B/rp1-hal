@@ -2,12 +2,14 @@
 """Judge the UART0 lines of one lab/safe-outputs boot against HW-BOUNDS.md.
 
 usage: verify.py UART0_LOG [--image full|owner-panic|owner-fault|monitor-panic|monitor-fault]
-       verify.py --boot BOOT_DIR [--image ...] [--done]
+       verify.py --boot BOOT_DIR [--image ...] [--done] [--dmesg FILE]
 
 With --boot, the UART0 bytes of BOOT_DIR/continuous are judged, only those received after the
 boot's force-boot ended (the rule of the V7 and R2b verifiers: one `esp_command_end` of
 `force-boot` with rc 0, every byte with a receive time). --done exits 0 once the image's last
-line is there (for the runner's wait), without judging.
+line is there (for the runner's wait), without judging. --boot also judges Linux's SCMI
+failures on UART10 against the image's allowed window (judge_scmi), and with --dmesg the
+kernel's log against UART10.
 
 The bounds are the formulas of docs/safety.md §5 with the M, M' (TIMER) and W, W_r (SysTick
 cycle stamps, stamps included) of this boot's normal window (`SAFE_M2 window=normal`: nothing
@@ -33,6 +35,17 @@ CYCLES_PER_US = CLK_HZ // 1_000_000
 S_US = 5_000
 P_US = 20_000
 STALL_US = 200_000
+# The unacknowledged trip's stall: above S + M' + W, below Linux's SCMI timeout.
+UNACKED_STALL_US = 20_000
+# Linux's SCMI mailbox transport waits 30 ms for a reply (max_rx_timeout_ms, no DT override).
+SCMI_TIMEOUT_US = 30_000
+# The word the runner writes once Linux has booted: b"LNXU" little-endian.
+LINUX_READY_MAGIC = int.from_bytes(b"LNXU", "little")
+# A Linux line that reports an SCMI request that failed (the runner's kernel check).
+SCMI_FAILURE = re.compile(r"scmi.*(timed out|failed|error)|timeout waiting for a free tx channel", re.I)
+# After SAFE_SCMI_HOLD_END: the last stall's timeout (30 ms) and its line at 115200 Bd on a busy
+# console, with room.
+SCMI_TAIL_NS = 1_000_000_000
 # One sample of the observer loop, the TIMER read and the log path (µs). HW-BOUNDS §2.
 SLACK_US = 50
 # rp1-hal's MONITOR_DELAY_BUDGET_US: the preparation time of the declaration assumes M below it.
@@ -101,6 +114,10 @@ FIELDS = {
                 "b_latency_max_cycles b_span_max_cycles b_anchor_over_us b_anchor_under_us",
     "LOOP": "req n min_cycles max_cycles",
     "GAPS": "capture req le1 le3 le7 le15 le31 le63 le127 le255 more max_us",
+    "LINUX_WAIT": "",
+    "LINUX_READY": "waited_us ready word",
+    "SCMI_HOLD_BEGIN": "stall_us",
+    "SCMI_HOLD_END": "",
     "END": "",
     "END_BEGIN": "kind arm",
     "END_RESULT": "kind req ended_core core_state began fell en_high_now state",
@@ -117,14 +134,17 @@ LINE = re.compile(r"SAFE_([A-Z0-9_]+)((?: [a-z_0-9]+=\S+)*)\s*$")
 
 def expected_rows(image):
     """[(kind, key)] in the order the image logs them; key is the row's repetition number."""
-    rows = [("START", None), ("PRE", None), ("ARM", None), ("M2", "normal"), ("SCHEDULE", "normal"), ("LOOP", None)]
+    rows = [("START", None), ("PRE", None), ("ARM", None), ("M2", "normal"), ("SCHEDULE", "normal"), ("LOOP", None),
+            ("LINUX_WAIT", None), ("LINUX_READY", None)]
     if image != "full":
         return rows + [("END_BEGIN", None), ("END_RESULT", None)]
     rows += [("OLD_DUTY", r) for r in range(REPEATS)]
     rows += [("GAPS", "old_duty")]
     rows += [("OWNER_STALL", r) for r in range(REPEATS)]
+    rows += [("SCMI_HOLD_BEGIN", None)]
     rows += [("MONITOR_STALL", r) for r in range(REPEATS)]
     rows += [("RELEASE_STOP", (a, r)) for a in range(1, RELEASE_ACCESSES + 2) for r in range(STOP_REPEATS)]
+    rows += [("SCMI_HOLD_END", None)]
     rows += [("COLLIDE", n) for n in range(AIMS + SWEPT)]
     rows += [("GAPS", "collide")]
     rows += [("UNACKED", r) for r in range(REPEATS)]
@@ -465,10 +485,16 @@ def judge_row(kind, f, b, image):
                     j.interval(fell, ended, b.wr + SLACK_US, "EN low (m4)")
     elif kind == "COLLIDE":
         judge_collide(f, b, j)
+    elif kind == "LINUX_READY":
+        need(num(f, "ready") == 1 and num(f, "word") == LINUX_READY_MAGIC, "Linux was not reported booted")
+    elif kind == "SCMI_HOLD_BEGIN":
+        need(num(f, "stall_us") == STALL_US, "stall")
     elif kind == "UNACKED":
         need(num(f, "arm") != 0, "stimulus")
         began, ended, over, fell = num(f, "began"), num(f, "ended"), num(f, "over_at"), num(f, "fell")
-        need(since(ended, began) >= STALL_US, "stall shorter than asked")
+        need(since(ended, began) >= UNACKED_STALL_US, "stall shorter than asked")
+        # Above this, an SCMI request from Linux could time out outside SAFE_SCMI_HOLD_*.
+        need(since(ended, began) < SCMI_TIMEOUT_US, "stall reaches Linux's SCMI timeout")
         need(since(over, began) >= 0 and since(ended, over) >= 0, "the overwrite was not inside the stall")
         j.interval(fell, over, b.unacked(), "overwrite to EN low")
         need(since(ended, fell) >= 0, "EN fell after the monitor came back")
@@ -579,14 +605,19 @@ for kind in TERMINAL:
     LAST[kind] = re.compile(r"^SAFE_END_RESULT ", re.M)
 
 
-def boot_uart(boot):
-    """UART0 received after this boot's force-boot ended, or None with the reason. Only whole
-    chunks received strictly after the event count; anything unreadable fails the boot."""
+def clean(raw):
+    return ANSI.sub(b"", raw).replace(b"\r", b"").replace(b"\0", b"").decode(errors="replace")
+
+
+def received(boot, port):
+    """(raw bytes, [(offset, bytes, receive ns)], first byte of this boot) of capture port 0
+    (UART0) or 1 (UART10), or (None, reason). The boot starts at the first chunk received
+    strictly after its force-boot ended; anything unreadable fails the boot."""
     c = Path(boot) / "continuous"
     try:
         events = [json.loads(l) for l in (c / "events.jsonl").read_text().splitlines() if l.strip()]
         stamps = [json.loads(l) for l in (c / "timestamps.jsonl").read_text().splitlines() if l.strip()]
-        raw = (c / "uart0.raw").read_bytes()
+        raw = (c / f"uart{port * 10}.raw").read_bytes()
     except (OSError, ValueError) as error:
         return None, f"capture unreadable: {error}"
     ends = [e for e in events if e.get("kind") == "esp_command_end" and e.get("command") == "force-boot"]
@@ -594,22 +625,104 @@ def boot_uart(boot):
         return None, f"{len(ends)} force-boot end events"
     if ends[0].get("rc") != 0:
         return None, f"force-boot ended with rc {ends[0].get('rc')}"
-    chunks = [s for s in stamps if s.get("port") == 0]
-    offset, time_ns = 0, 0
-    for chunk in chunks:
+    chunks, offset, time_ns = [], 0, 0
+    for chunk in (s for s in stamps if s.get("port") == port):
         try:
             if chunk["offset"] != offset or chunk["bytes"] <= 0 or chunk["monotonic_ns"] < time_ns:
                 return None, f"no single receive time for byte {offset}"
         except (KeyError, TypeError):
             return None, f"unreadable chunk at byte {offset}"
+        chunks.append((offset, chunk["bytes"], chunk["monotonic_ns"]))
         offset += chunk["bytes"]
         time_ns = chunk["monotonic_ns"]
     if offset != len(raw):
         return None, f"no receive time for byte {offset} of {len(raw)}"
     at = round(ends[0]["mono"] * 1e9)
-    cut = next((s["offset"] for s in chunks if s["monotonic_ns"] > at), len(raw))
-    text = ANSI.sub(b"", raw[cut:]).replace(b"\r", b"").replace(b"\0", b"").decode(errors="replace")
-    return text, f"ignored_bytes_before_boot={cut}"
+    cut = next((o for o, _, ns in chunks if ns > at), len(raw))
+    return raw, chunks, cut
+
+
+def boot_uart(boot):
+    """UART0 received after this boot's force-boot ended, or None with the reason."""
+    got = received(boot, 0)
+    if got[0] is None:
+        return got
+    raw, _, cut = got
+    return clean(raw[cut:]), f"ignored_bytes_before_boot={cut}"
+
+
+def timed_lines(raw, chunks, cut, skip=()):
+    """[(receive ns, line)] from byte `cut` on: a line is received with the chunk that holds
+    its last byte. Lines that start inside a byte range of `skip` are left out."""
+    out, start = [], cut
+    ends = iter(chunks)
+    chunk = next(ends, None)
+    while start < len(raw):
+        stop = raw.find(b"\n", start)
+        stop = len(raw) - 1 if stop < 0 else stop
+        while chunk is not None and chunk[0] + chunk[1] <= stop:
+            chunk = next(ends, None)
+        if not any(a <= start < b for a, b in skip):
+            out.append((chunk[2], clean(raw[start:stop + 1]).rstrip("\n")))
+        start = stop + 1
+    return out
+
+
+def console_ranges(boot):
+    """The UART10 byte ranges of the runner's console commands (sh.py's records): their echo
+    and output, a `dmesg` included, are not Linux's own lines."""
+    ranges = []
+    for record in sorted(Path(boot).glob("END_*.json")):
+        try:
+            r = json.loads(record.read_text())
+            ranges.append((int(r["raw_start"]), int(r["raw_end"])))
+        except (OSError, ValueError, KeyError, TypeError):
+            raise ValueError(f"unreadable console record {record.name}")
+    return ranges
+
+
+def judge_scmi(boot, image, dmesg=None):
+    """(report lines, ok): every SCMI failure Linux printed on UART10 in this boot was received
+    where the image allows one: between SAFE_SCMI_HOLD_BEGIN and SAFE_SCMI_HOLD_END +
+    SCMI_TAIL_NS (full image), after SAFE_END_BEGIN (images that end the monitor core, which
+    serves SCMI), nowhere else. With `dmesg` (the runner's final `dmesg`), the kernel's log
+    holds no SCMI failure that UART10 did not show."""
+    u0, u10 = received(boot, 0), received(boot, 1)
+    for port, got in ((0, u0), (1, u10)):
+        if got[0] is None:
+            return [f"SAFE_VERIFY_FAIL scmi uart{port * 10} unusable: {got[1]}"], False
+    try:
+        skip = console_ranges(boot)
+    except ValueError as error:
+        return [f"SAFE_VERIFY_FAIL scmi {error}"], False
+    marks = timed_lines(*u0)
+    failures = [(ns, line) for ns, line in timed_lines(*u10, skip=skip) if SCMI_FAILURE.search(line)]
+
+    def at(pattern):
+        return [ns for ns, line in marks if re.match(pattern, line)]
+
+    if image == "full":
+        begin, end = at(r"SAFE_SCMI_HOLD_BEGIN "), at(r"SAFE_SCMI_HOLD_END\s*$")
+        windows = [(begin[0], end[0] + SCMI_TAIL_NS)] if len(begin) == len(end) == 1 else []
+    elif TERMINAL[image][1] == 0:
+        windows = [(ns, float("inf")) for ns in at(r"SAFE_END_BEGIN ")[:1]]
+    else:
+        windows = []
+    outside = [(ns, line) for ns, line in failures if not any(a <= ns <= b for a, b in windows)]
+    out = [f"SAFE_VERIFY scmi failures={len(failures)} outside_allowed={len(outside)} windows={len(windows)}"]
+    out += [f"SAFE_VERIFY_FAIL scmi outside the allowed window: {line!r}" for _, line in outside[:5]]
+    ok = not outside
+    if dmesg is not None:
+        try:
+            logged = sum(1 for line in Path(dmesg).read_text(errors="replace").splitlines()
+                         if SCMI_FAILURE.search(line))
+        except OSError as error:
+            logged = None
+            out.append(f"SAFE_VERIFY_FAIL scmi dmesg unreadable: {error}")
+        if logged is not None and logged != len(failures):
+            out.append(f"SAFE_VERIFY_FAIL scmi dmesg has {logged} failures, UART10 showed {len(failures)}")
+        ok = ok and logged == len(failures)
+    return out, ok
 
 
 def main():
@@ -618,6 +731,7 @@ def main():
     ap.add_argument("--boot")
     ap.add_argument("--image", default="full", choices=["full", *sorted(TERMINAL)])
     ap.add_argument("--done", action="store_true")
+    ap.add_argument("--dmesg", help="with --boot: the runner's final dmesg, judged against UART10")
     a = ap.parse_args()
     if a.boot:
         text, note = boot_uart(a.boot)
@@ -631,6 +745,12 @@ def main():
         with open(a.log, errors="replace") as f:
             text = f.read()
     lines, result = verify(text, a.image)
+    if a.boot:
+        scmi, ok = judge_scmi(a.boot, a.image, a.dmesg)
+        lines[-1:-1] = scmi
+        if not ok:
+            result = "FAIL"
+            lines[-1] = "result=FAIL"
     print("\n".join(lines))
     sys.exit(0 if result == "PASS" else 1)
 

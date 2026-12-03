@@ -12,7 +12,8 @@
 //! `owner_stall` / `monitor_stall` (PRIMASK), `release_stop` (the monitor stopped after each
 //! access of the release window), `collide` (a trip racing the release), `unacked` (the monitor
 //! stopped with an unacknowledged trip). With an `end-*` feature the image ends with one
-//! terminal stimulus after the normal window instead.
+//! terminal stimulus after the normal window instead. Everything after the normal window waits
+//! for the runner's word that Linux has booted (`linux`): proc0 serves SCMI.
 #![no_std]
 #![no_main]
 
@@ -20,7 +21,10 @@ mod owner;
 mod shared;
 mod sweep;
 
-use core::sync::atomic::Ordering::{Relaxed, Release};
+use core::sync::atomic::{
+    AtomicU32,
+    Ordering::{Relaxed, Release},
+};
 use rp1_hal::{
     clocks::Clocks,
     fugit::MicrosDurationU32,
@@ -37,8 +41,16 @@ const S: u32 = 5_000;
 const P: u32 = 20_000;
 /// clk_sys (the declaration): SysTick cycles per µs.
 const CYCLES_PER_US: u32 = 200;
-/// A stall far longer than every bound it is checked against.
+/// A stall far longer than every bound it is checked against. Linux's SCMI requests time out
+/// after 30 ms (mailbox transport), so these stalls run only inside `SAFE_SCMI_HOLD_*`.
 const STALL_US: u32 = 200_000;
+/// The unacknowledged trip's stall: above its bound S + M' + W, below Linux's SCMI timeout.
+const UNACKED_STALL_US: u32 = 20_000;
+/// The lab word (link page 0x24..0x3f) the runner sets once Linux has booted; the rows that
+/// stop proc0, which serves SCMI, wait for it.
+const LINUX_READY: usize = 0x24;
+const LINUX_READY_MAGIC: u32 = u32::from_le_bytes(*b"LNXU");
+const LINUX_WAIT_US: u32 = 600_000_000;
 /// Accesses in the release window with one output (`gate::release`, m2..m4).
 const RELEASE_ACCESSES: u32 = 11;
 const REPEATS: u32 = 20;
@@ -60,6 +72,8 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         sys.clocks.sys().raw()
     )
     .ok();
+    // A word left by an earlier boot must not count as this boot's Linux.
+    linux_ready().store(0, Relaxed);
     p.proc1.launch(&mut core).unwrap();
     let mut rows = Rows {
         observer: shared::Edges::new(),
@@ -76,6 +90,11 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     rows.m2("normal", true);
     rows.schedule("normal");
     rows.loop_cycles();
+    if !rows.wait_linux() {
+        loop {
+            rows.observer.sample();
+        }
+    }
     if cfg!(any(
         feature = "end-owner-panic",
         feature = "end-owner-fault",
@@ -92,6 +111,9 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     for rep in 0..REPEATS {
         rows.owner_stall(rep);
     }
+    // Stalls longer than Linux's SCMI timeout: the verifier allows SCMI timeouts only between
+    // these two lines.
+    log!("SAFE_SCMI_HOLD_BEGIN stall_us={STALL_US}\n").ok();
     for rep in 0..REPEATS {
         rows.monitor_stall(rep);
     }
@@ -100,6 +122,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
             rows.release_stop(access, rep);
         }
     }
+    log!("SAFE_SCMI_HOLD_END\n").ok();
     for n in 0..sweep::AIMS + sweep::SWEPT {
         rows.collide(n);
     }
@@ -306,6 +329,23 @@ impl Rows {
             w[5]
         )
         .ok();
+    }
+
+    /// Wait for the runner's word that Linux has booted; false if it did not come.
+    fn wait_linux(&self) -> bool {
+        log!("SAFE_LINUX_WAIT\n").ok();
+        let start = now_us();
+        let ready = self.watch(LINUX_WAIT_US, |_| {
+            linux_ready().load(Relaxed) == LINUX_READY_MAGIC
+        });
+        log!(
+            "SAFE_LINUX_READY waited_us={} ready={} word={}\n",
+            since(start),
+            u32::from(ready),
+            linux_ready().load(Relaxed)
+        )
+        .ok();
+        ready
     }
 
     /// The ticks of a window against SysTick itself: each core's largest latency from the
@@ -541,7 +581,7 @@ impl Rows {
         let seq = self.request(OP_UNACKED, 0);
         self.watch(100_000, |_| MAILBOX.ready.load(Relaxed) == seq);
         MAILBOX.stimulus_at.store(now_us(), Relaxed);
-        let (began, ended) = stall(STALL_US);
+        let (began, ended) = stall(UNACKED_STALL_US);
         let r = self.result(seq, 200_000).unwrap_or(NO_RESULT);
         self.wait_state(State::Blocked, 3 * S);
         let s = self.state();
@@ -623,4 +663,10 @@ fn aim_of(capture: &[u32; RESULT_WORDS]) -> Option<sweep::Aim> {
         entry_after_ask,
         reach,
     })
+}
+
+fn linux_ready() -> &'static AtomicU32 {
+    // SAFETY: the link page is mapped for the image's life, and its lab words are this
+    // image's (docs/protocol.md); Linux writes the word only after rp1boot handed over.
+    unsafe { &*((rp1_proto::LINK_START as usize + LINUX_READY) as *const AtomicU32) }
 }
