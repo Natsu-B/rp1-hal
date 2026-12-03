@@ -35,13 +35,11 @@ impl Words<Session> {
     /// # Safety
     /// Each base is the correctly aligned, mapped ring part (see [`super::CONTROL_SIZE`]).
     pub unsafe fn rx(data: *mut u8, ctrl: *mut u8) -> Self {
-        unsafe {
-            Self {
-                arm: ctrl.add(RX_WAIT),
-                seq: data.add(RX_SEQ),
-                ack: ctrl.add(RX_ACK),
-                scope: PhantomData,
-            }
+        Self {
+            arm: ctrl.wrapping_add(RX_WAIT),
+            seq: data.wrapping_add(RX_SEQ),
+            ack: ctrl.wrapping_add(RX_ACK),
+            scope: PhantomData,
         }
     }
 
@@ -56,13 +54,11 @@ impl Words<Session> {
     }
 
     unsafe fn credit_words(data: *mut u8, ctrl: *mut u8) -> Self {
-        unsafe {
-            Self {
-                arm: data.add(CREDIT_WAIT),
-                seq: ctrl.add(CREDIT_SEQ),
-                ack: data.add(CREDIT_ACK),
-                scope: PhantomData,
-            }
+        Self {
+            arm: data.wrapping_add(CREDIT_WAIT),
+            seq: ctrl.wrapping_add(CREDIT_SEQ),
+            ack: data.wrapping_add(CREDIT_ACK),
+            scope: PhantomData,
         }
     }
 }
@@ -71,13 +67,11 @@ impl Words<BootEpoch> {
     /// # Safety
     /// `base` is the correctly aligned mapping of the link page with a v3 mailbox.
     pub unsafe fn link(base: *mut u8) -> Self {
-        unsafe {
-            Self {
-                arm: base.add(mailbox::WAIT),
-                seq: base.add(mailbox::SEQ),
-                ack: base.add(mailbox::ACK),
-                scope: PhantomData,
-            }
+        Self {
+            arm: base.wrapping_add(mailbox::WAIT),
+            seq: base.wrapping_add(mailbox::SEQ),
+            ack: base.wrapping_add(mailbox::ACK),
+            scope: PhantomData,
         }
     }
 }

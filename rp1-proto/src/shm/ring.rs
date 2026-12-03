@@ -82,8 +82,7 @@ impl<T: Message> RingTx<T> {
             // of with every message (one posted store less per push over PCIe). Rewriting
             // the same value is harmless for slots the reader has not consumed yet.
             for i in 0..depth {
-                let slot =
-                    unsafe { data.add(CONTROL_SIZE + i as usize * slot_size(size_of::<T>())) };
+                let slot = data.wrapping_add(CONTROL_SIZE + i as usize * slot_size(size_of::<T>()));
                 unsafe { st(slot, 4, size_of::<T>() as u32) };
             }
         }
@@ -105,10 +104,8 @@ impl<T: Message> RingTx<T> {
     }
     #[inline]
     fn slot(&self, index: u32) -> *mut u8 {
-        unsafe {
-            self.data
-                .add(CONTROL_SIZE + (index & self.mask) as usize * slot_size(size_of::<T>()))
-        }
+        self.data
+            .wrapping_add(CONTROL_SIZE + (index & self.mask) as usize * slot_size(size_of::<T>()))
     }
     /// Free slots as last seen (reads the local `tail`).
     pub fn free(&self) -> u32 {
@@ -161,7 +158,11 @@ impl<T: Message> RingTx<T> {
         let index = self.head.wrapping_add(k);
         let slot = self.slot(index);
         unsafe {
-            copy_to_mapping(slot.add(8), ptr::from_ref(value).cast(), size_of::<T>());
+            copy_to_mapping(
+                slot.wrapping_add(8),
+                ptr::from_ref(value).cast(),
+                size_of::<T>(),
+            );
             st(slot, 0, index ^ seq_xor);
         }
     }
@@ -200,7 +201,11 @@ impl<T: Message> RingTx<T> {
             Overflow::Overwrite => unsafe {
                 st(slot, 4, BUSY | len);
                 barrier();
-                copy_to_mapping(slot.add(8), ptr::from_ref(value).cast(), size_of::<T>());
+                copy_to_mapping(
+                    slot.wrapping_add(8),
+                    ptr::from_ref(value).cast(),
+                    size_of::<T>(),
+                );
                 st(slot, 0, self.head);
                 barrier();
                 st(slot, 4, len);
@@ -385,10 +390,8 @@ impl<T: Message> RingRx<T> {
     }
     #[inline]
     fn slot(&self, index: u32) -> *const u8 {
-        unsafe {
-            self.data
-                .add(CONTROL_SIZE + (index & self.mask) as usize * slot_size(size_of::<T>()))
-        }
+        self.data
+            .wrapping_add(CONTROL_SIZE + (index & self.mask) as usize * slot_size(size_of::<T>()))
     }
     /// Messages available as seen now (reads the local `head`). Overwrite rings count with
     /// the 64-bit indices and saturate at `u32::MAX`.
@@ -458,7 +461,10 @@ impl<T: Message> RingRx<T> {
         if word != size_of::<T>() as u32 {
             return Err(Error::Invalid);
         }
-        Ok((unsafe { read_value::<T>(slot.add(8)) }, notify_reply))
+        Ok((
+            unsafe { read_value::<T>(slot.wrapping_add(8)) },
+            notify_reply,
+        ))
     }
 
     /// Consume a reject-ring request and its negotiated `RPC_REPLY_WAKE` flag.
@@ -508,7 +514,7 @@ impl<T: Message> RingRx<T> {
                         continue;
                     }
                     barrier();
-                    let value = unsafe { read_value::<T>(slot.add(8)) };
+                    let value = unsafe { read_value::<T>(slot.wrapping_add(8)) };
                     barrier();
                     let (word2, seq2) = unsafe { (ld(slot, 4), ld(slot, 0)) };
                     if word2 != word || seq2 != seq {

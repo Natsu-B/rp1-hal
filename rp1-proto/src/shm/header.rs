@@ -137,18 +137,16 @@ impl HeaderInitV2 {
         }
         let base = self.header.base;
         for region in regions {
-            let (data, ctrl) = unsafe {
-                match region.kind {
-                    ShmKind::RingToLinux => (
-                        base.add(region.ddr_offset as usize),
-                        link.add(region.sram_offset as usize),
-                    ),
-                    ShmKind::RingToRp1 => (
-                        link.add(region.sram_offset as usize),
-                        base.add(region.ddr_offset as usize),
-                    ),
-                    ShmKind::Block { .. } => continue,
-                }
+            let (data, ctrl) = match region.kind {
+                ShmKind::RingToLinux => (
+                    base.wrapping_add(region.ddr_offset as usize),
+                    link.wrapping_add(region.sram_offset as usize),
+                ),
+                ShmKind::RingToRp1 => (
+                    link.wrapping_add(region.sram_offset as usize),
+                    base.wrapping_add(region.ddr_offset as usize),
+                ),
+                ShmKind::Block { .. } => continue,
             };
             // Credit is reserved even on overwrite rings, which never arm it.
             unsafe {

@@ -58,7 +58,7 @@ impl<T: Message> Block<T> {
     }
     /// Reader: copy the whole value; `Err(NotReady)` if a write was in progress or overlapped.
     pub fn read(&self) -> Result<T, Error> {
-        self.read_with(|r| unsafe { read_value::<T>(r.block.base.add(8)) })
+        self.read_with(|r| unsafe { read_value::<T>(r.block.base.wrapping_add(8)) })
     }
     /// Reader: run `f` inside one SeqLock read section.
     pub fn read_with<R>(&self, f: impl FnOnce(&BlockReader<'_, T>) -> R) -> Result<R, Error> {
@@ -87,7 +87,7 @@ pub struct BlockWriter<'a, T> {
 }
 impl<T: Message> BlockWriter<'_, T> {
     fn data(&mut self) -> *mut u8 {
-        unsafe { self.block.base.add(8) }
+        self.block.base.wrapping_add(8)
     }
     /// Store `words` at word index `at` of `T`.
     pub fn write_words(&mut self, at: usize, words: &[u32]) -> Result<(), Error> {
@@ -168,6 +168,6 @@ impl<T: Message> BlockReader<'_, T> {
     /// # Safety
     /// Stay within `Block::<T>::WORDS` words and use only aligned volatile loads.
     pub unsafe fn as_ptr(&self) -> *const u32 {
-        unsafe { self.block.base.add(8).cast() }
+        self.block.base.wrapping_add(8).cast()
     }
 }
