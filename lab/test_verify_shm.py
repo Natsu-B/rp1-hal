@@ -64,6 +64,12 @@ class Verify(unittest.TestCase):
         self.assertTrue(v.verify(done, UART10, DONE, profile=True))
         self.assertTrue(v.verify(done, profiled, DONE))
         self.assertTrue(v.verify(UART0, UART10.replace("PROFILE skipped", ""), DONE))
+        # One mode per capture: a mixed one is no PASS in either mode.
+        both = UART10.replace("[t] PROFILE skipped", "[t] PROFILE skipped\n[t] PROFILE rp1_us=99 (results on UART0)")
+        self.assertTrue(v.verify(UART0, both, DONE))
+        self.assertTrue(v.verify(done, both, DONE, profile=True))
+        self.assertTrue(v.verify(UART0 + "[t] PROF_DONE\n", UART10, DONE))
+        self.assertTrue(v.verify(UART0 + "[t] p1 shm cmd=9 count=0 errors=1 us=9\n", UART10, DONE))
         # Firmware/client profile mismatch, both directions.
         self.assertTrue(v.verify(UART0 + "[t] p0 sram-profile\n", UART10, DONE))
         self.assertTrue(v.verify(done.replace("p0 sram-profile", ""), profiled, DONE, profile=True))

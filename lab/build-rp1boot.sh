@@ -9,6 +9,8 @@
 # FIRMWARE_PKG (default shm-firmware; package and binary names must match).
 # FIRMWARE_FEATURES: cargo feature arguments (e.g. "--no-default-features
 # --features sram-profile"); use the same ones for the `cargo rp1 build` that made RP1_ISRAM_PLAN.
+# RP1_INITRAMFS must carry shm-linux built with the same profile (build-shm.sh SHM_PROFILE) as
+# FIRMWARE_FEATURES; this script cannot tell, and a mismatch shows as cmd=9 `errors=1` at the end.
 # SHM_FIRMWARE_FEATURES remains a fallback for existing shm-firmware callers.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)

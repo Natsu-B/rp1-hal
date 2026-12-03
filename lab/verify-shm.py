@@ -99,6 +99,15 @@ def verify(uart0, uart10, result, profile=False):
             failures.append(f"UART0 {name}: missing ({pattern})")
     if not profile and re.search(r"\bp0 sram-profile\b", uart0):
         failures.append("UART0 firmware built with sram-profile but verifying without --profile")
+    # A capture shows one mode only: the other mode's markers mean a mismatched client or firmware.
+    other = [(uart10, "UART10", r"\bPROFILE skipped\b")] if profile else [
+        (uart10, "UART10", r"\bPROFILE rp1_us="),
+        (uart0, "UART0", r"\bPROF_DONE\b"),
+        (uart0, "UART0", r"\bp1 shm cmd=9\b"),
+    ]
+    for text, label, pattern in other:
+        if re.search(pattern, text):
+            failures.append(f"{label} marker of the other profile mode: {pattern}")
     for text, label, patterns in ((uart10, "UART10", UART10_FORBIDDEN), (uart0, "UART0", UART0_FORBIDDEN)):
         for pattern in patterns:
             line = next((l for l in text.splitlines() if re.search(pattern, l)), None)
