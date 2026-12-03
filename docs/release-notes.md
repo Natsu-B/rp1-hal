@@ -25,6 +25,7 @@ STATIC
   `test-hooks`, and rp1-rt's `slot-mask-timing` is `test-hooks-slot-timing`. Only lab manifests enable it.
   The probe mapping is generated only for an image whose build script calls
   `rp1_build::__configure_with_probe`, whatever features other packages enable on rp1-build.
+  `lab/shm-linux` is no longer a default workspace member: build it with `-p shm-linux`.
 - **Breaking. STATIC.** The platform starts in two calls, each returning
   `Result<_, platform::InitError>`. `rp1::platform::prepare(&mut core, p.platform)` runs the
   clocks, the Linux blocks, the log, the warm-start check and the endpoint quiesce and returns

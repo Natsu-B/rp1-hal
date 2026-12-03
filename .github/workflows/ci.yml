@@ -55,6 +55,9 @@ jobs:
       # The workspace's default-members are the crates that build for the host; firmware-only
       # crates such as irq-proof use thumbv7m inline assembly and are left out.
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # The Linux lab tool enables rp1-linux's test-hooks; built alone so that the default
+      # build sees rp1-linux as products do.
+      - run: cargo clippy --locked -p shm-linux --all-targets -- -D warnings
       - run: cargo clippy --locked -p rp1-hal --all-targets --features eh-nb -- -D warnings
       # The lab entry points.
       - run: cargo clippy --locked -p rp1-hal --all-targets --features test-hooks -- -D warnings
