@@ -398,6 +398,7 @@ pub struct StartupLayout<'a> {
     pub area: ShmArea,
     pub regions: &'a [ShmRegion<'a>],
     pub digest: &'a [u8; 32],
+    pub required_caps: u32,
 }
 
 /// # Safety
@@ -415,7 +416,9 @@ pub unsafe fn enable_v3<P: LinePriority>(
     // Do not discard a force that arrived while proc0 was in platform initialization.
     irq.enable();
     context.check_irq(irq).map_err(StartupEnableError::Wait)?;
-    let request = match context.wait_until(end, || startup_request(read_link, boot, offered)) {
+    let request = match context.wait_until(end, || {
+        startup_request(read_link, boot, offered, layout.required_caps)
+    }) {
         Ok(request) => request,
         Err(rp1_hal::timer::Error::Timeout) => {
             return commit_v3(pcie, 0, Err(StartupError::Timeout), end, notify);
@@ -443,7 +446,7 @@ pub unsafe fn enable_v3_on_request<P: LinePriority>(
         .check_irq(irq)
         .map_err(|error| StartupEnableError::Wait(error.into()))?;
     let (request, end) = startup_on_request(
-        || startup_request(read_link, boot, offered),
+        || startup_request(read_link, boot, offered, layout.required_caps),
         rp1_rt::wait_for_event,
         || Deadline::after(timeout),
     )?;
@@ -515,6 +518,7 @@ fn startup_request(
     read: impl Fn(usize) -> u32,
     boot: BootEpoch,
     offered: u32,
+    required: u32,
 ) -> Option<Result<(Request, u32), StartupEnableError>> {
     match PcieState::from_word(read(rp1_proto::status::PLAT_PCIE)) {
         PcieState::Up => {}
@@ -550,9 +554,7 @@ fn startup_request(
             })
         });
     Some(result.and_then(|caps| {
-        if caps & (rp1_proto::wake::LATCHED_WAKE | rp1_proto::wake::STARTUP_WAKE)
-            != rp1_proto::wake::LATCHED_WAKE | rp1_proto::wake::STARTUP_WAKE
-        {
+        if caps & required != required {
             return Err(StartupEnableError::Rejected(StartupError::Unsupported));
         }
         Ok((request, caps))
@@ -576,6 +578,7 @@ unsafe fn initialize_v3(
         area,
         regions,
         digest,
+        ..
     }: StartupLayout<'_>,
     boot: BootEpoch,
     caps: u32,
@@ -821,7 +824,12 @@ mod tests {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
-    use rp1_proto::{status, wake::IRQ_STARTUP_CAPS};
+    use rp1_proto::{
+        status,
+        wake::{CREDIT_WAKE, IRQ_STARTUP_CAPS, LATCHED_WAKE, STARTUP_WAKE},
+    };
+
+    const REQUIRED: u32 = LATCHED_WAKE | STARTUP_WAKE;
 
     #[test]
     fn late_request_gets_the_full_transaction_timeout() {
@@ -853,6 +861,7 @@ mod startup_tests {
                     },
                     boot,
                     offered,
+                    REQUIRED,
                 )
             },
             || {
@@ -903,6 +912,7 @@ mod startup_tests {
                 },
                 boot,
                 offered,
+                REQUIRED,
             )
         };
         assert_eq!(req(0, 0, 0, 0, 0), None);
@@ -941,6 +951,32 @@ mod startup_tests {
     }
 
     #[test]
+    fn startup_rejects_a_request_omitting_required_credit_wake() {
+        let boot = BootEpoch::new(2).unwrap();
+        let read_request = |caps| {
+            startup_request(
+                |offset| match offset {
+                    status::PLAT_PCIE => status::PLAT_PCIE_UP,
+                    link::SHM_STATUS => 0,
+                    link::SHM_REQUEST => mailbox::REQUEST_OPCODE,
+                    mailbox::REQUEST_EPOCH => boot.word(),
+                    mailbox::REQUEST_SEQ => mailbox::FIRST_REQUEST,
+                    mailbox::REQUIRED_CAPS => caps,
+                    _ => unreachable!(),
+                },
+                boot,
+                IRQ_STARTUP_CAPS | CREDIT_WAKE,
+                REQUIRED | CREDIT_WAKE,
+            )
+        };
+        assert_eq!(
+            read_request(IRQ_STARTUP_CAPS),
+            Some(Err(StartupEnableError::Rejected(StartupError::Unsupported)))
+        );
+        assert!(matches!(read_request(REQUIRED | CREDIT_WAKE), Some(Ok(_))));
+    }
+
+    #[test]
     fn stale_request_stays_pending_until_replaced_for_this_boot() {
         let boot = BootEpoch::new(4).unwrap();
         let read_request = |epoch| {
@@ -956,6 +992,7 @@ mod startup_tests {
                 },
                 boot,
                 IRQ_STARTUP_CAPS,
+                REQUIRED,
             )
         };
         assert_eq!(read_request(2), None);

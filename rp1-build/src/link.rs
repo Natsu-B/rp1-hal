@@ -71,16 +71,17 @@ pub(crate) fn generate(
     }
     if let Some(wake) = wake {
         if let Some(pin) = wake.startup_doorbell {
+            let required_caps = wake.required_caps;
             writeln!(
                 output,
                 "/// Wait for Linux to request startup, with a fresh timeout for the window transaction.\n\
                  pub fn enable_on_request(pcie: &mut Pcie, startup_doorbell: &mut super::proc0_irq::IO_BANK0, timeout: ::rp1_hal::timer::Duration) -> Result<u32, ::rp1_link::StartupEnableError> {{\n\
-                     let layout = generated::StartupLayout {{ area: AREA, regions: &REGIONS, digest: &DIGEST }};\n\
+                     let layout = generated::StartupLayout {{ area: AREA, regions: &REGIONS, digest: &DIGEST, required_caps: {required_caps} }};\n\
                      unsafe {{ generated::enable_v3_on_request(pcie, startup_doorbell, timeout, layout, || ::rp1_link::notify::__kick_startup_owner::<{pin}, {}>()) }}\n\
                  }}\n\
                  /// Wait for the startup doorbell and commit the link result by `end`.\n\
                  pub fn enable(pcie: &mut Pcie, startup_doorbell: &mut super::proc0_irq::IO_BANK0, context: &mut ::rp1_hal::timer::WaitContext<'_>, end: ::rp1_hal::timer::Deadline) -> Result<u32, ::rp1_link::StartupEnableError> {{\n\
-                     let layout = generated::StartupLayout {{ area: AREA, regions: &REGIONS, digest: &DIGEST }};\n\
+                     let layout = generated::StartupLayout {{ area: AREA, regions: &REGIONS, digest: &DIGEST, required_caps: {required_caps} }};\n\
                      unsafe {{ generated::enable_v3(pcie, startup_doorbell, context, end, layout, || ::rp1_link::notify::__kick_startup_owner::<{pin}, {}>()) }}\n\
                  }}",
                 wake.owner, wake.owner
