@@ -146,6 +146,16 @@ pub fn __configure_delivery_fixture(types: &[(&str, metadata::TypeInfo)]) -> Res
     })
 }
 
+/// Configure a lab image that maps the link window before Ready through
+/// `rp1::link::__map_for_probe`. The firmware enables `rp1-link/test-hooks`.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn __configure_with_probe(types: &[(&str, metadata::TypeInfo)]) -> Result<()> {
+    configure_manifest(Path::new("Cargo.toml"), types, |declaration| {
+        declaration.map_probe = true;
+    })
+}
+
 /// Generate the lab-only IRQ40 route through the fixture crate’s observe_irq hook.
 #[cfg(feature = "internal-dma-irq-fixture")]
 #[doc(hidden)]
@@ -1970,6 +1980,27 @@ mod pwm_tests {
         assert!(source.contains(
             "#[cfg(feature = \"test-hooks\")]\n#[doc(hidden)]\npub fn __prepare_before_link("
         ));
+    }
+
+    /// The probe calls rp1-link's test-hooks mapping, so only an image that asks for it in its
+    /// build script gets it, whatever features other packages enable on rp1-build.
+    #[test]
+    fn only_a_probe_image_generates_the_probe_mapping() {
+        let mut d: metadata::Declaration = toml::from_str(
+            "link_wake='legacy'\n[proc1]\nhost_irq=true\n[[shm]]\nname='up'\nkind='ring'\n\
+             core='proc1'\ndirection='rp1-to-linux'\nmessage='u32'\ndepth=4\n",
+        )
+        .unwrap();
+        d.types
+            .insert("u32".into(), metadata::TypeInfo::of::<u32>());
+        let probe = |d: &metadata::Declaration| {
+            let source = resources(d, &[], &d.shm_layout().unwrap()).unwrap();
+            let at = source.find("pub fn __map_for_probe").unwrap();
+            source[..at].lines().last().unwrap().to_owned()
+        };
+        assert_eq!(probe(&d), "#[cfg(any())]");
+        d.map_probe = true;
+        assert_eq!(probe(&d), "#[doc(hidden)]");
     }
 
     #[test]

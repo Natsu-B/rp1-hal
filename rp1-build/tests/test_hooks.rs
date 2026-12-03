@@ -45,14 +45,17 @@ fn every_hook_is_behind_test_hooks() {
             .any(|line| line.contains("feature = \"test-hooks\""));
         assert!(gated, "{file}: {item} is not behind the test-hooks feature");
     }
-    // The generated probe mapping follows rp1-build's own feature: without it the item is
-    // configured out.
-    let generator = fs::read_to_string(root().join("rp1-build/src/link.rs")).unwrap();
-    let at = generator.find("pub fn __map_for_probe").unwrap();
-    let gate = generator[..at]
-        .rfind("if cfg!(feature = \"test-hooks\") {")
-        .expect("__map_for_probe is generated without the test-hooks check");
-    assert!(generator[gate..at].contains("\"#[cfg(any())]\""));
+    // The generated probe mapping is opted into by `__configure_with_probe` (behind
+    // rp1-build `test-hooks`); rp1-build's unit tests check both outputs.
+    let lib = fs::read_to_string(root().join("rp1-build/src/lib.rs")).unwrap();
+    let at = lib.find("pub fn __configure_with_probe").unwrap();
+    assert!(
+        lib[..at]
+            .lines()
+            .rev()
+            .take(4)
+            .any(|l| l == "#[cfg(feature = \"test-hooks\")]")
+    );
 }
 
 /// `test-hooks = [...]` or a named part such as `test-hooks-slot-timing = [...]`.

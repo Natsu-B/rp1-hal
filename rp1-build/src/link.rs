@@ -99,9 +99,10 @@ pub(crate) fn generate(
                  generated::enable(alarm, line, || try_enable(pcie))\n\
              }\n",
         );
-        // The lab's pre-publication window test exists only with rp1-build `test-hooks`. Without
-        // it the item is configured out, so the generated lines stay where they are.
-        let probe = if cfg!(feature = "test-hooks") {
+        // The lab's pre-publication window test exists only in the images whose build script
+        // asks for it, so no other firmware refers to rp1-link's probe mapping. Otherwise the
+        // item is configured out and the generated lines stay where they are.
+        let probe = if declaration.map_probe {
             "#[doc(hidden)]"
         } else {
             "#[cfg(any())]"

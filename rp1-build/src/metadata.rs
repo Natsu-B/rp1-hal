@@ -81,6 +81,9 @@ pub struct Declaration {
     pub types: BTreeMap<String, TypeInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) dma_irq_fixture: Option<u8>,
+    /// Generate the lab probe `__map_for_probe` (`__configure_with_probe`).
+    #[serde(skip)]
+    pub(crate) map_probe: bool,
 }
 impl Default for Declaration {
     fn default() -> Self {
@@ -100,6 +103,7 @@ impl Default for Declaration {
             services: Services::default(),
             types: BTreeMap::new(),
             dma_irq_fixture: None,
+            map_probe: false,
         }
     }
 }
@@ -152,6 +156,7 @@ impl Declaration {
             services: input.services,
             types: BTreeMap::new(),
             dma_irq_fixture: None,
+            map_probe: false,
         })
     }
 
