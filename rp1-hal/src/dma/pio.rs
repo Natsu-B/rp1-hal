@@ -1031,8 +1031,9 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
 
     /// Return the endpoints and the transfer outcome after a proven stop.
     /// An unconfirmed stop returns the handle for a bounded recheck.
-    /// After request retirement, TX reclamation still requires a halted SM and
-    /// an empty TX FIFO.
+    /// A normal TX returns the endpoints after DMA request retirement while the SM
+    /// can still consume queued words. Verify waveform completion separately.
+    /// Reclaiming a cancelled or failed TX clears the TX FIFO of the halted SM.
     pub fn try_reclaim(mut self) -> Result<Result<(), Error>, Self> {
         match self.poll(&mut Mmio) {
             Some(result) if self.return_endpoints(&mut Mmio).is_ok() => Ok(result),

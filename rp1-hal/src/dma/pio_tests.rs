@@ -1293,6 +1293,27 @@ fn tx_terminal_with_data_left_cannot_retire_the_endpoint() {
 }
 
 #[test]
+fn reclaim_normal_tx_leaves_a_running_sm_and_queued_words() {
+    with_running_tx(|mut tx| {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut transfer = ManuallyDrop::new(ch.start_tx(&mut io, &mut lease, &mut tx).unwrap());
+        io.tx_fifo = Some([1, 2].into());
+        io.regs.insert(CTRL, 1);
+        io.stop(0, int::DMA_TFR_DONE);
+
+        assert_eq!(transfer.poll(&mut io), Some(Ok(())));
+        assert_eq!(transfer.return_endpoints(&mut io), Ok(()));
+        assert_eq!(io.read(CTRL) & 1, 1);
+        assert_eq!(io.tx_fifo.as_ref().unwrap().len(), 2);
+        assert!(tx.try_cpu().is_some());
+        assert!(!lease.is_quarantined());
+    });
+}
+
+#[test]
 fn reclaim_cancelled_tx_discards_fifo_and_shift_state_even_if_done_won() {
     for payload_done in [false, true] {
         with_running_tx(|mut tx| {

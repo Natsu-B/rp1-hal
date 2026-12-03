@@ -343,9 +343,11 @@ Fault, stop and cancellation paths stay in shared SRAM. The lab reports the time
 this placement and makes no claim against another one.
 
 `try_complete` returns `None` while proof is pending, including after a stop
-request. `try_reclaim` returns the transfer for a bounded recheck and can still
-refuse a retired TX until the SM is halted and the TX FIFO is empty. If the
-handle is dropped or forgotten with a claim outstanding,
+request. **STATIC.** After normal TX request retirement, `try_reclaim` can
+return the endpoints while the SM still consumes queued words. Verify waveform
+completion separately. Reclaiming a cancelled or failed TX clears the TX FIFO
+of the halted SM. When proof is pending, `try_reclaim` returns the transfer for a
+bounded recheck. If the handle is dropped or forgotten with a claim outstanding,
 `Channel::is_quarantined()` reports a claim that will remain held until
 firmware reload. The lease, FIFO and TX SM stay reserved too. Dropping a
 transfer takes one cancellation step. It gives a running request ACK up to 20 µs and
