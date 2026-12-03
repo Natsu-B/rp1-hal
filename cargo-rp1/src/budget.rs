@@ -12,6 +12,20 @@ struct Room {
     size: u64,
     floor: u64,
 }
+impl Room {
+    fn check_limit(&self, limit: u64) -> Result<()> {
+        let max = self.size - self.floor;
+        if limit > max {
+            return Err(format!(
+                "{} {limit} B exceeds {max} B, the size less the room every image keeps",
+                self.key,
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
 const ROOM: [Room; 4] = [
     Room {
         key: "image",
@@ -74,10 +88,8 @@ impl Budget {
             let value = table.get(key).and_then(toml::Value::as_integer);
             let value = value.ok_or_else(|| format!("{name}: {key} must be an integer"))?;
             let value = u64::try_from(value)?;
-            let max = room.size - room.floor;
-            if value > max {
-                return Err(format!("{name}: {key} {value} B exceeds {max} B, the size less the room every image keeps").into());
-            }
+            room.check_limit(value)
+                .map_err(|error| format!("{name}: {error}"))?;
             Ok(value)
         };
         if let Some(key) = table.keys().find(|k| {
@@ -168,6 +180,7 @@ impl Budget {
             report.link_page_bytes,
         ];
         for ((room, used), limit) in ROOM.iter().zip(used).zip(self.limits) {
+            room.check_limit(limit)?;
             let what = room.key;
             match limit.checked_sub(used) {
                 Some(room) => line += &format!(" {what} {used}/{limit} B ({room} left)"),
@@ -260,6 +273,17 @@ mod tests {
             "{all}"
         );
         assert!(all.contains("image 1556 B exceeds its 1256 B size budget"));
+    }
+
+    #[test]
+    fn a_mutated_budget_still_reserves_the_required_room() {
+        let mut budget = parse(&format!("{LIMITS}{OWNS}")).unwrap();
+        budget.limits[0] = 49_152;
+        let error = budget
+            .check(&report([49_152, 356, 3072 - 2816, 512]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("image 49152 B exceeds 40960 B"), "{error}");
     }
 
     #[test]
