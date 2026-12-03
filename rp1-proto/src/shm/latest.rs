@@ -20,9 +20,11 @@ pub const LATEST_MAX: usize = 1024;
 
 /// Longest read that is accepted.
 ///
-/// `seq` repeats after 2^32 - 2 publications. Each moves at least 24 bytes; at the 2 GB/s of
-/// the x4 PCIe 2.0 link that takes 12 ns, so a whole cycle takes more than 51 s. A read this
-/// short cannot contain one, and equal sequences then mean that nothing was published.
+/// `seq` repeats after 2^32 - 2 publications. When every publication crosses the link (at least
+/// 24 bytes at the 2 GB/s of x4 PCIe 2.0, 12 ns), a whole cycle takes more than 51 s, so a read
+/// this short cannot contain one and equal sequences mean that nothing was published. A writer
+/// that stores to its own local memory is not bounded by the link; such a placement needs its
+/// own bound from the writer's fastest publication rate (protocol.md §5.1).
 pub const LATEST_READ_MAX: Duration = Duration::from_secs(1);
 
 /// Distance of the two faces. A multiple of 8: each face starts aligned for the `u64` stamp,
