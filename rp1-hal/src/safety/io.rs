@@ -273,7 +273,7 @@ impl<T: Outputs> gate::Outputs for Hw<Owned<'_, T>> {
         } = &mut self.0;
         // A store that does not read back is a fault of the outputs: trip at once, so the pins
         // are forced before the later outputs' stores.
-        outputs.__apply_each(command, &mut |error| {
+        outputs.__apply(command, &mut |error| {
             if failed.is_none() {
                 super::report(table, table.owner, super::TripCode::READ_BACK);
             }

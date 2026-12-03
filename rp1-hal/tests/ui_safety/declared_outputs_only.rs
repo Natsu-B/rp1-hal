@@ -39,9 +39,7 @@ struct Mine;
 impl Outputs for Mine {
     type Command = u32;
     const IDLE: u32 = 0;
-    fn __apply(&mut self, _: u32) -> Result<(), rp1_hal::safety::ReadBack> {
-        Ok(())
-    }
+    fn __apply(&mut self, _: u32, _: &mut impl FnMut(rp1_hal::safety::ReadBack)) {}
     fn __settle_us(&self) -> u32 {
         0
     }

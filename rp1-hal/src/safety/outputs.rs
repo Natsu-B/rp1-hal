@@ -20,17 +20,11 @@ pub trait Outputs: sealed::Sealed {
     type Command: Copy + PartialEq;
     /// The command written before every release: nothing driven.
     const IDLE: Self::Command;
-    /// Issue `command`, each store read back.
+    /// Issue `command` output by output, each store read back; `failed` runs for a store that
+    /// does not read back before any later output's store, so the caller can force the pins
+    /// first.
     #[doc(hidden)]
-    fn __apply(&mut self, command: Self::Command) -> Result<(), ReadBack>;
-    /// Issue `command` output by output; `failed` runs for a store that does not read back
-    /// before any later output's store, so the caller can force the pins first.
-    #[doc(hidden)]
-    fn __apply_each(&mut self, command: Self::Command, failed: &mut impl FnMut(ReadBack)) {
-        if let Err(error) = self.__apply(command) {
-            failed(error);
-        }
-    }
+    fn __apply(&mut self, command: Self::Command, failed: &mut impl FnMut(ReadBack));
     /// Upper bound, µs, from the readback of a command to its effect at the pins.
     #[doc(hidden)]
     fn __settle_us(&self) -> u32;
@@ -63,11 +57,13 @@ impl<const N: u8, const C: u8, I> Outputs for PwmOutput<N, C, I> {
     type Command = DutyTicks;
     const IDLE: DutyTicks = DutyTicks::new(0);
     #[inline]
-    fn __apply(&mut self, command: DutyTicks) -> Result<(), ReadBack> {
+    fn __apply(&mut self, command: DutyTicks, failed: &mut impl FnMut(ReadBack)) {
         let period = u32::try_from(self.channel.actual().cycle_ticks()).unwrap_or(u32::MAX);
-        pwm::duty_gated(&mut Mmio, N, C, command.ticks().min(period)).map_err(|_| ReadBack {
-            address: pwm::duty_address(N, C),
-        })
+        if pwm::duty_gated(&mut Mmio, N, C, command.ticks().min(period)).is_err() {
+            failed(ReadBack {
+                address: pwm::duty_address(N, C),
+            });
+        }
     }
     fn __settle_us(&self) -> u32 {
         two_periods_us(self.channel.actual())
@@ -99,8 +95,10 @@ impl<const P: u8, const SAFE_HIGH: bool> Outputs for GpioOutput<P, SAFE_HIGH> {
         PinState::Low
     };
     #[inline]
-    fn __apply(&mut self, command: PinState) -> Result<(), ReadBack> {
-        io::rio(io::rio_out(), P, command == PinState::High)
+    fn __apply(&mut self, command: PinState, failed: &mut impl FnMut(ReadBack)) {
+        if let Err(error) = io::rio(io::rio_out(), P, command == PinState::High) {
+            failed(error);
+        }
     }
     fn __settle_us(&self) -> u32 {
         0
@@ -112,9 +110,7 @@ impl sealed::Sealed for () {}
 impl Outputs for () {
     type Command = ();
     const IDLE: () = ();
-    fn __apply(&mut self, (): ()) -> Result<(), ReadBack> {
-        Ok(())
-    }
+    fn __apply(&mut self, (): (), _: &mut impl FnMut(ReadBack)) {}
     fn __settle_us(&self) -> u32 {
         0
     }
@@ -125,19 +121,12 @@ macro_rules! tuple_outputs {
         impl<$($t: Outputs),+> sealed::Sealed for ($($t,)+) {}
         /// Several outputs under one gate, applied in order; they settle when the slowest does.
         /// A store that does not read back does not stop the later outputs (IDLE still reaches
-        /// them, behind the FORCE the caller issues first); the first such store is the result.
+        /// them, behind the FORCE the caller issues first).
         impl<$($t: Outputs),+> Outputs for ($($t,)+) {
             type Command = ($($t::Command,)+);
             const IDLE: Self::Command = ($($t::IDLE,)+);
-            fn __apply(&mut self, command: Self::Command) -> Result<(), ReadBack> {
-                let mut first = None;
-                self.__apply_each(command, &mut |error| {
-                    first.get_or_insert(error);
-                });
-                first.map_or(Ok(()), Err)
-            }
-            fn __apply_each(&mut self, command: Self::Command, failed: &mut impl FnMut(ReadBack)) {
-                $(self.$i.__apply_each(command.$i, failed);)+
+            fn __apply(&mut self, command: Self::Command, failed: &mut impl FnMut(ReadBack)) {
+                $(self.$i.__apply(command.$i, failed);)+
             }
             fn __settle_us(&self) -> u32 {
                 let mut longest = 0;

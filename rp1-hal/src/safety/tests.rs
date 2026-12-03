@@ -633,7 +633,7 @@ fn outputs_never_write_io_bank0_and_read_back_every_store() {
             (DutyTicks::new(100), PinState::Low),
             (DutyTicks::new(u32::MAX), PinState::High),
         ] {
-            outputs.__apply(command).unwrap();
+            outputs.__apply(command, &mut |error| panic!("{error:?}"));
         }
     });
     let marker = trace.writes.iter().position(|w| *w == (0, 0)).unwrap();
