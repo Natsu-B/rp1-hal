@@ -28,7 +28,11 @@ SRAM->SRAM check (`DMA_SRAM ... rc=0x0 bad_bytes=0`, `DMA_SRAM_RATE`, `DMA_SRAM_
 UART0), and command 16 (`shm-linux dma`, after `shm-linux`): RP1 SRAM -> Linux DDR through
 the ATU window and the direct-mapped PCIe space, against CPU posted writes, verified word by
 word by Linux and by an RP1 read-back (`DMA_DDR_LINUX`, `DMA_DDR_VERIFY ... bad=0
-canary_left=0`, `DMA_DDR_PASS` on UART10). The default + `dma` image does not fit (about
+canary_left=0`, `DMA_DDR_PASS` on UART10). A failed DMA leaves `bulk` fenced (odd sequence)
+and Linux refuses to rewrite it. An `shm-linux` killed inside a write section leaves `control`
+or `bulk` odd in the same way, and the block does not record which side left it open, so
+`shm-linux` refuses both cases. The way out is an RP1 reset: RP1's link start reinitializes the
+declared shared blocks (STATIC). The default + `dma` image does not fit (about
 3.3 KiB over); use the focused image:
 
 ```sh

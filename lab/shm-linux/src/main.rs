@@ -23,6 +23,21 @@ fn expired(start: Instant) -> Result<()> {
         Ok(())
     }
 }
+/// Open a write section on a writer=both block, explaining a section left open.
+fn open_section<'a, T: proto::Message>(
+    block: &'a mut BlockMap<T>,
+    name: &str,
+) -> Result<proto::shm::BlockWriter<'a, T>> {
+    match unsafe { block.begin_write() } {
+        Err(Error::Busy) => Err(format!(
+            "{name} has an odd sequence: a write section was left open (by RP1, e.g. after a \
+             failed DMA, or by an interrupted shm-linux); reset RP1, whose link start \
+             reinitializes the shared blocks"
+        )
+        .into()),
+        w => Ok(w?),
+    }
+}
 fn request(
     ctrl: &mut BlockMap<Control>,
     id: u32,
@@ -45,7 +60,7 @@ fn request_with(
     words[..5].copy_from_slice(&[id, command, count, seed, 1]);
     words[8..8 + extra.len()].copy_from_slice(extra);
     // Only Linux writes until the command is published; it then yields the writer role.
-    let mut writer = unsafe { ctrl.begin_write() }?;
+    let mut writer = open_section(ctrl, "control")?;
     writer.write_words(0, &words)?;
     writer.commit();
     Ok(Instant::now())
@@ -285,7 +300,7 @@ fn workload(count: u32) -> Result<()> {
     );
     let seed = !seed;
     let write = Instant::now();
-    let mut writer = unsafe { bulk.begin_write() }?;
+    let mut writer = open_section(&mut bulk, "bulk")?;
     writer.fill(0, 262144, |i| i as u32 ^ seed)?;
     writer.commit();
     let seconds = write.elapsed().as_secs_f64();

@@ -1156,6 +1156,13 @@ impl<T: Message> BlockMap<T> {
         }
         Ok(())
     }
+    /// For writer=both, `Err(Busy)` while the sequence is odd: a write section is open or was
+    /// left open. The block layout does not record who opened it: RP1 holding the section,
+    /// RP1 fencing the block after a failed DMA whose writes may still land, or a Linux writer
+    /// killed before it committed all look the same. RP1's link start reinitializes the
+    /// declared DDR mappings, so an RP1 reset clears all three; see [`Self::reclaim`] for a
+    /// caller that can rule out the RP1 cases itself.
+    ///
     /// # Safety
     /// For writer=both, the caller must exclude the RP1 writer for the entire section.
     pub unsafe fn begin_write(&mut self) -> Result<shm::BlockWriter<'_, T>> {
@@ -1163,7 +1170,32 @@ impl<T: Message> BlockMap<T> {
         if self.writer == Writer::Rp1 {
             return Err(proto::Error::Invalid.into());
         }
+        if self.writer == Writer::Both && self.inner.sequence() & 1 != 0 {
+            return Err(Error::Busy);
+        }
         Ok(unsafe { self.inner.begin_write() })
+    }
+    /// Close a section that was left open, so that [`Self::begin_write`] accepts the block
+    /// again. The value is unchanged and may be partly written. Does nothing when no section
+    /// is open: closing one there could hide a section RP1 opens during the call.
+    ///
+    /// # Safety
+    /// No write of whoever opened the section can still land in the block, and RP1 does not
+    /// open a section during the call. For a section left by a Linux writer, that writer has
+    /// exited (it held this endpoint, which has one owner) and RP1 neither holds nor fenced
+    /// the block; for RP1's own section, its writes (including DMA) were drained by an
+    /// independent check. After an RP1 reset this call is not needed: the old mapping fails
+    /// the session check, and a new one finds the block reinitialized.
+    pub unsafe fn reclaim(&mut self) -> Result<()> {
+        self.session.check()?;
+        if self.writer == Writer::Rp1 {
+            return Err(proto::Error::Invalid.into());
+        }
+        if self.inner.sequence() & 1 == 0 {
+            return Ok(());
+        }
+        drop(unsafe { self.inner.begin_write() });
+        Ok(())
     }
 }
 
@@ -1806,6 +1838,36 @@ mod tests {
         drop(tx);
         let _tx = writer(&r, &ddr, Some(&page));
         assert!(rung(&page));
+    }
+
+    fn block_map(writer: Writer, seq: u32) -> BlockMap<u32> {
+        let map = anon(4096);
+        map.write(0, seq);
+        BlockMap {
+            inner: unsafe { shm::Block::attach(map.ptr(), map.len) }.unwrap(),
+            writer,
+            _map: map,
+            session: new_session(),
+        }
+    }
+
+    /// RP1 leaves a shared block odd when it fences it after a failed DMA; Linux must not
+    /// reopen it on its own.
+    #[test]
+    fn a_shared_block_left_odd_by_the_peer_is_not_retaken() {
+        let mut b = block_map(Writer::Both, 7);
+        assert!(matches!(unsafe { b.begin_write() }, Err(Error::Busy)));
+        assert_eq!(b.inner.sequence(), 7);
+        unsafe { b.reclaim() }.unwrap();
+        assert_eq!(b.inner.sequence() & 1, 0);
+        unsafe { b.begin_write() }.unwrap().commit();
+        // With no section open, reclaim does not write: RP1 may open one meanwhile.
+        let mut even = block_map(Writer::Both, 6);
+        unsafe { even.reclaim() }.unwrap();
+        assert_eq!(even.inner.sequence(), 6);
+        // A sole Linux writer reopens its own interrupted section.
+        let mut own = block_map(Writer::Linux, 7);
+        unsafe { own.begin_write() }.unwrap().commit();
     }
 
     #[test]

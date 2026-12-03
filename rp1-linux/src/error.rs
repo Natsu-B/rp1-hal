@@ -29,7 +29,8 @@ pub enum Error {
     NoteVersion { found: u16, expected: u16 },
     /// RP1 rejected shared-memory startup for the current boot.
     Startup(StartupError),
-    /// Another owner holds the endpoint, or all RPC slots have outstanding requests.
+    /// Another owner holds the endpoint, all RPC slots have outstanding requests, or a
+    /// writer=both block has a write section open ([`crate::BlockMap::begin_write`]).
     Busy,
     /// The firmware's note has no such endpoint (or, for status, no LINK record).
     Unknown,
@@ -115,7 +116,10 @@ impl fmt::Display for Error {
                 };
                 write!(f, "boot NOTE is v{found}, expected v{expected}; {action}")
             }
-            Self::Busy => write!(f, "the endpoint is held or all RPC slots are outstanding"),
+            Self::Busy => write!(
+                f,
+                "the endpoint is held, all RPC slots are outstanding, or a shared block has a write section open"
+            ),
             Self::Unknown => write!(f, "the firmware's note has no such endpoint"),
             Self::PeerDown(PeerDown::Terminal {
                 core,

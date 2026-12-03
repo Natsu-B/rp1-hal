@@ -6,7 +6,7 @@
 //! half `h` is the firmware pattern with word 0 = `k | h << 16`. A canary left anywhere means a
 //! copy went missing or landed elsewhere. Prints the RP1 timings (`DMA_DDR_LINUX`) and
 //! `DMA_DDR_PASS` only when RP1 reported no error and every word matches.
-use crate::{Bulk, Control, READY, Result, expired, request};
+use crate::{Bulk, Control, READY, Result, expired, open_section, request};
 use rp1_linux::{Error, Firmware};
 use rp1_proto as proto;
 
@@ -32,7 +32,8 @@ pub fn main() -> Result<()> {
     let mut bulk = fw.block::<Bulk>("bulk")?;
     drop(fw);
     {
-        let mut writer = unsafe { bulk.begin_write() }?;
+        // A failed run leaves `bulk` fenced: its DMA may still land, so only a reset reopens it.
+        let mut writer = open_section(&mut bulk, "bulk")?;
         writer.fill(0, 262144, |_| CANARY)?;
         writer.commit();
     }

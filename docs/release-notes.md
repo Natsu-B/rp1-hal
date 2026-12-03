@@ -216,6 +216,14 @@ STATIC
 - **Breaking. STATIC.** The experimental DMA-backed SHM ring writer and its opt-in
   Cargo feature were removed from rp1-link, rp1-hal and rp1-proto. Use the CPU ring
   writer (`RingTx::push_slice` in rp1-proto or `RingTx::send_slice` in rp1-link).
+- **Breaking. STATIC.** rp1-linux `BlockMap::begin_write` on a `writer = "both"` block
+  returns `Err(Busy)` while the sequence is odd. The block does not record who left it odd:
+  RP1 holding the section, RP1 fencing it after a failed DMA, or a Linux writer killed inside
+  its section. Before, Linux reopened the section in all three cases. An RP1 reset
+  reinitializes the block. A caller that can rule out the RP1 cases (its own writer exited, or
+  RP1's writes were drained by an independent check) may call `unsafe BlockMap::reclaim`,
+  which closes an open section and does nothing on an even sequence. `Error::Busy` now also
+  covers this case.
 
 
 ## Peripheral migration
