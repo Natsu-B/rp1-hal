@@ -322,3 +322,38 @@ fn a_misplaced_check_flag_cannot_write_outputs() {
     assert_eq!(fs::read_to_string(&output).unwrap(), "// previous\n");
     assert!(!temp.path().join("--check").exists());
 }
+
+#[test]
+#[cfg(unix)]
+fn formatter_failure_preserves_pinmux_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let formatter = temp.path().join("rustfmt");
+    let output = temp.path().join("generated.rs");
+    let hal = temp.path().join("hal.rs");
+    fs::write(&output, "// previous\n").unwrap();
+    for status in [None, Some(1)] {
+        if let Some(code) = status {
+            fs::write(&formatter, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            fs::set_permissions(&formatter, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let done = Command::new(env!("CARGO_BIN_EXE_rp1-regdb"))
+            .arg("generate-pinmux")
+            .arg(root().join("data/pinmux/bank0.toml"))
+            .args([&output, &hal])
+            .env("PATH", temp.path())
+            .output()
+            .unwrap();
+        assert!(!done.status.success());
+        let stderr = String::from_utf8_lossy(&done.stderr);
+        let expected = if status.is_some() {
+            "rustfmt failed"
+        } else {
+            "running rustfmt"
+        };
+        assert!(stderr.contains(expected), "{stderr}");
+        assert_eq!(fs::read_to_string(&output).unwrap(), "// previous\n");
+        assert!(!hal.exists());
+    }
+}
