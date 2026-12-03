@@ -848,7 +848,7 @@ const HANDLERS: Handlers = Handlers {
 
 #[test]
 fn platform_share() {
-    assert_eq!(HANDLERS.s_plat(), 440 + 8 + 8 + 108);
+    assert_eq!(HANDLERS.s_plat(), 440 + 8 + 8 + 144);
     let faults = Handlers {
         h57: 10,
         hfault: 20,
@@ -856,13 +856,47 @@ fn platform_share() {
         hhard: 0,
         hnmi: None,
     };
-    assert_eq!(faults.s_plat(), 20 + 108);
+    assert_eq!(faults.s_plat(), 10 + 20 + 144);
     // An NMI handler stacks on top of everything, with its own frame.
     let nmi = Handlers {
         hnmi: Some(8),
         ..HANDLERS
     };
     assert_eq!(nmi.s_plat(), HANDLERS.s_plat() + 8 + 36);
+}
+
+#[test]
+fn irq57_and_a_nested_configurable_fault_exceed_the_historical_margin() {
+    let mut text = String::new();
+    for (i, bytes) in [584, 24, 24, 56].into_iter().enumerate() {
+        let address = 0x1000 + i * 0x10;
+        text += &format!(
+            "{address:x} <root{i}>:\n{address:x}: sub sp, #{bytes}\n{:x}: add sp, #{bytes}\n{:x}: bx lr\n",
+            address + 4,
+            address + 8
+        );
+    }
+    let p = Program::parse(&text);
+    let [h57, h53, hhard, hfault] =
+        [0x1000, 0x1010, 0x1020, 0x1030].map(|root| p.bound(root).unwrap().bytes);
+    let (pass, line) = verdict(
+        &Handlers {
+            h57,
+            h53,
+            hhard,
+            hfault,
+            hnmi: None,
+        },
+        Proc0Stack {
+            stack0: 2816,
+            margin: 768,
+        },
+        false,
+    );
+    assert!(
+        !pass && line.starts_with("stack_static=FAIL reason=margin s_plat=832 "),
+        "{line}"
+    );
 }
 
 #[test]
@@ -873,14 +907,14 @@ fn s_plat_must_fit_the_margin() {
         line(false, 768, 2816),
         (
             true,
-            "stack_static=PASS s_plat=564 h57=440 h53=8 hhard=8 hfault=0 hnmi=none margin=768 \
+            "stack_static=PASS s_plat=600 h57=440 h53=8 hhard=8 hfault=0 hnmi=none margin=768 \
              stack0=2816"
                 .into()
         )
     );
-    assert!(line(false, 564, 2816).0);
+    assert!(line(false, 600, 2816).0);
     let (pass, text) = line(false, 512, 2816);
-    assert!(!pass && text.starts_with("stack_static=FAIL reason=margin s_plat=564 "));
+    assert!(!pass && text.starts_with("stack_static=FAIL reason=margin s_plat=600 "));
     let (pass, text) = line(true, 768, 2816);
     assert!(!pass && text.starts_with("stack_static=DIAG "));
     let nmi = Handlers {
@@ -896,7 +930,7 @@ fn s_plat_must_fit_the_margin() {
         false,
     );
     assert!(
-        !pass && text.contains("s_plat=800 ") && text.contains("hnmi=200 "),
+        !pass && text.contains("s_plat=836 ") && text.contains("hnmi=200 "),
         "{text}"
     );
 }

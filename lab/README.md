@@ -354,19 +354,19 @@ own use, `H_p` the bound of each user handler priority `p`, and `F = 36` B per e
 frame (32 B of state + 4 B alignment, no FPU), proc0's deepest chain is
 
 ```text
-need0  = T + Σ H_p + max(H57, Hfault) + H53 + Hhard + (|U| + 3) · F
-S_plat = max(H57, Hfault) + H53 + Hhard + 3 · F          (the platform's share)
-stack0 = user + roundup(S_plat, 256)                     (user: declared, default 2 KiB)
+need0  = T + Σ H_p + H57 + Hfault + H53 + Hhard + (|U| + 4) · F
+S_plat = H57 + Hfault + H53 + Hhard + 4 · F              (the platform's share)
+stack0 = user + PLATFORM_STACK_MARGIN                  (user: declared, default 2 KiB)
 ```
 
 `Hfault` is the deepest of the MemManage, BusFault and UsageFault handlers, which share
-rp1-rt's configurable fault stub. `Hhard` is the bound of rp1-rt's HardFault path.
-An NMI handler other than the default one would add
+rp1-rt's configurable fault stub. A priority-1 fault can preempt normal priority-6 IRQ57.
+IRQ53 can preempt that fault before it masks interrupts, and HardFault can preempt IRQ53.
+`Hhard` is the bound of rp1-rt's HardFault path. An NMI handler other than the default one would add
 `Hnmi + F` on top; the platform enables no NMI source (HYP), so the default handler in the NMI
 slot is not counted. The platform bounds only `S_plat`; the user part `T + Σ H_p` has no bound
-here. rp1-build's `PLATFORM_STACK_MARGIN` (768 B) is that roundup for the largest `S_plat` in
-the table below (740 B, STATIC 2026-12-01; 28 B left). rp1-build adds it to proc0's user stack,
-declared or default, and gives it to the linker as `__stack_margin0`: proc0's default stack is
+here. rp1-build adds its 768 B `PLATFORM_STACK_MARGIN` to proc0's user stack
+and gives it to the linker as `__stack_margin0`. Proc0's default stack is
 2816 B, and `stack = { proc0 = "1KiB" }` gives 1792 B.
 
 ### Static bound (`stack-paths`)
@@ -414,19 +414,20 @@ nonce. For SCMI starvation, run `check-core-status.sh scmi "$NONCE"` after
 `LAB_FINAL_END` with `result=PASS` and both cores `Running` in the captured
 Linux output. These checks are STATIC until the next hardware run.
 
-STATIC (2026-12-01, release builds, rustc 1.99.1, bytes):
+STATIC (handler depths from 2026-12-01 release builds, rustc 1.99.1, in bytes). The verdicts
+and bounds below apply the nested-fault formula to those recorded depths.
 
 | Firmware | `stack_static` | H57 | H53 | Hhard | Hfault | Hnmi | `S_plat` |
 |---|---|---:|---:|---:|---:|---:|---:|
-| examples/dual-core | PASS | 584 | 24 | 24 | 56 | none | 740 |
-| examples/peripherals | PASS | 432 | 8 | 24 | 56 | none | 572 |
-| servo-skeleton (default, `outputs`) | PASS | 432 | 24 | 24 | 56 | none | 588 |
-| ping-firmware (`link-wake`) | PASS | 584 | 24 | 24 | 56 | none | 740 |
-| irq-proof | PASS | 432 | 24 | 24 | 56 | none | 588 |
-| irq-sweep | PASS | 432 | 8 | 24 | 56 | none | 572 |
-| pwm-loopback | PASS | 432 | 8 | 24 | 56 | none | 572 |
-| scmi-starvation | PASS | 432 | 8 | 24 | 56 | none | 572 |
-| shm-firmware (default) | PASS | 432 | 24 | 24 | 56 | none | 588 |
+| examples/dual-core | FAIL `margin` | 584 | 24 | 24 | 56 | none | 832 |
+| examples/peripherals | PASS | 432 | 8 | 24 | 56 | none | 664 |
+| servo-skeleton (default, `outputs`) | PASS | 432 | 24 | 24 | 56 | none | 680 |
+| ping-firmware (`link-wake`) | FAIL `margin` | 584 | 24 | 24 | 56 | none | 832 |
+| irq-proof | PASS | 432 | 24 | 24 | 56 | none | 680 |
+| irq-sweep | PASS | 432 | 8 | 24 | 56 | none | 664 |
+| pwm-loopback | PASS | 432 | 8 | 24 | 56 | none | 664 |
+| scmi-starvation | PASS | 432 | 8 | 24 | 56 | none | 664 |
+| shm-firmware (default) | PASS | 432 | 24 | 24 | 56 | none | 680 |
 | dma-irq-parity (profile `dma-irq-lab`) | FAIL `sp-above-entry` | - | - | - | - | - | unknown |
 
 dma-irq-parity is built for size: the compiler outlines function epilogues, which the tool does
@@ -434,7 +435,7 @@ not follow. CI requires a bound of at most 768 B of every image with a size budg
 
 ```sh
 python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/release/dual-core
-# stack bound dual-core PASS s_plat=740/768 (28 left)
+# Historical depths above: stack bound dual-core FAIL: ... reason=margin s_plat=832 ...
 ```
 
 Host tests: `python3 lab/test_check_stack_bound.py`.
