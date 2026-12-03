@@ -220,8 +220,9 @@ fn loop_cycles(safe: &mut Safe<Motor>) -> [u32; 3] {
     let (mut n, mut min, mut max) = (0, u32::MAX, 0);
     let start = now_us();
     for _ in 0..1_000 {
+        // The watch loop's own check: the last sample's stamp against a time.
         let mut turn = || {
-            if since(start) < COLLIDE_WATCH_US {
+            if (en.last.wrapping_sub(start) as i32) < COLLIDE_WATCH_US as i32 {
                 capture_turn(safe, &mut en);
             }
         };
@@ -273,7 +274,9 @@ fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32
     let Some((arm, asked_at, trip_at)) = tripped else {
         return [0; 12];
     };
-    while since(trip_at) < COLLIDE_WATCH_US {
+    // Until a sample is stamped COLLIDE_WATCH_US after the trip: the turn's sample comes before
+    // its service, so a loop on the time after the turn ends a few µs short.
+    while (en.last.wrapping_sub(trip_at) as i32) < COLLIDE_WATCH_US as i32 {
         capture_turn(safe, &mut en);
     }
     gaps.merge(&en.gaps);
