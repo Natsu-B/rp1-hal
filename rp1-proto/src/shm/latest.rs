@@ -151,7 +151,7 @@ pub enum ReadError {
 /// A reader. Keeps no copy of the value.
 pub struct LatestRx<T> {
     base: *const u8,
-    /// `seq` of the last value read, 0 before the first one.
+    /// `seq` of the last value read, or the one seen at attach.
     seq: u32,
     /// Start of the last successful read that did not see `seq`.
     unseen_at: Option<u64>,
@@ -183,14 +183,13 @@ impl<T: Message> LatestRx<T> {
         if seq == ALL_ONES {
             return Err(Error::Reset);
         }
-        // A region that is still empty bounds the age of the first value; a value that is
-        // already there may be arbitrarily old.
-        let empty_at = (seq == 0).then_some(start);
+        // The value already there may be arbitrarily old, but any later one was published
+        // after `start`: keep the observed `seq` as the last one seen.
         Ok(Self {
             base,
-            seq: 0,
+            seq,
             unseen_at: None,
-            read_at: empty_at,
+            read_at: Some(start),
             _t: PhantomData,
         })
     }

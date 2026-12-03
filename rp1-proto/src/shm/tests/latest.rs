@@ -764,3 +764,20 @@ fn age_is_an_upper_bound_in_every_history() {
     }
     assert!(bounded > 1000, "{bounded}");
 }
+
+/// A reader that attaches to a published value still bounds the age of the next one.
+#[test]
+fn attaching_to_a_published_value_bounds_the_next_age() {
+    let (mut memory, len) = region(4);
+    let base = memory.as_mut_ptr().cast::<u8>();
+    let mut tx = unsafe { LatestTx::<u32>::attach(base, len, 2) }.unwrap();
+    tx.write(&1, None, 0);
+    let mut rx = unsafe { LatestRx::<u32>::attach(base, len, || 100) }.unwrap();
+    // The value that was there at attach may be arbitrarily old.
+    let mut same = unsafe { LatestRx::<u32>::attach(base, len, || 100) }.unwrap();
+    assert_eq!(same.read(|| 150).unwrap().unwrap().age_max, None);
+    tx.write(&2, None, 0);
+    let snapshot = rx.read(|| 150).unwrap().unwrap();
+    assert_eq!(snapshot.value, 2);
+    assert_eq!(snapshot.age_max, Some(Duration::from_micros(50)));
+}
