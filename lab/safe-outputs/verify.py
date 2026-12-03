@@ -461,6 +461,10 @@ EXERCISED = {
     "end": ("END_RESULT", 1, lambda f: num(f, "ended_core") in (0, 1)),
     # The fault window's m4 windows, inside RP1 (SAFE_M2 window=fault forced_m4).
     "m4_window": ("M2", 5, None),
+    # The same windows' EN pulses as the ESP32 saw them, and the collisions whose EN the ESP32
+    # saw high at the trip (judge_pulses).
+    "m4_pulse": ("ESP32", 5, None),
+    "collide_pulse": ("ESP32", 5, None),
 }
 
 
@@ -468,7 +472,7 @@ EXERCISED = {
 TERMINAL_BOUNDS = ("trip", "clock", "end")
 
 
-def exercised(rows, image):
+def exercised(rows, image, seen_outside=None):
     """[(bound, exercised, minimum)] of the bounds this image has rows for."""
     out = []
     for bound, (kind, minimum, by) in EXERCISED.items():
@@ -476,6 +480,8 @@ def exercised(rows, image):
         if has_rows:
             if bound == "m4_window":
                 n = sum(num(f, "forced_m4") for k, f in rows if k == "M2" and f["window"] == "fault")
+            elif kind == "ESP32":
+                n = (seen_outside or {}).get(bound, 0)
             else:
                 n = sum(1 for k, f in rows if k == kind and by(f))
             out.append((bound, n, minimum))
@@ -670,8 +676,9 @@ def verify_early(text):
     return out + [f"result={result}"], result
 
 
-def verify(text, image="full"):
-    """(report lines, result) with result PASS, UNDECIDED or FAIL."""
+def verify(text, image="full", pulses=None):
+    """(report lines, result) with result PASS, UNDECIDED or FAIL. `pulses`: the ESP32's record
+    of EN (full image); without it the m4 pulses stay UNPROVEN."""
     if image == "early":
         return verify_early(text)
     out, failed_any, undecided_any = [], False, False
@@ -740,8 +747,15 @@ def verify(text, image="full"):
                    f"undecided={len(undecided[kind])}{extra.get(kind, '')} pass={int(state == 1)}")
         out.extend(f"SAFE_VERIFY_FAIL row={kind} {reason}" for reason in failed[kind][:5])
         out.extend(f"SAFE_VERIFY_UNDECIDED row={kind} {reason}" for reason in undecided[kind][:5])
+    outside = {}
+    if image == "full" and pulses is not None and not failed_any:
+        report, why, outside, _ = judge_pulses(rows, bounds, pulses)
+        out += report
+        out += [f"SAFE_VERIFY_FAIL esp32 {reason}" for reason in why[:5]]
+        # An unusable record proves nothing (its bounds stay UNPROVEN) and fails nothing.
+        failed_any |= bool(why)
     unproven = []
-    for bound, n, minimum in exercised(rows, image):
+    for bound, n, minimum in exercised(rows, image, outside):
         out.append(f"SAFE_VERIFY bound={bound} exercised={n} min={minimum} {'ok' if n >= minimum else 'UNPROVEN'}")
         if n < minimum:
             unproven.append(bound)
@@ -880,6 +894,185 @@ def judge_scmi(boot, image, dmesg=None):
     return out, ok
 
 
+# The ESP32's record of EN (GPIO13, wired straight to its GPIO34): `obs_arm N pulse34 2048` before
+# the runner lets the fault window start, `obs_stop` and `obs_read` pages after SAFE_END
+# (esp32-pulses.txt). Capture ticks of 12.5 ns; each latch is read by an interrupt, which also
+# stamps the ESP32's µs clock to tell the capture counter's wraps apart.
+ESP_TICK_NS = 12.5
+ESP_WRAP = 1 << 32
+EDGE = re.compile(r"^edge (\d+) 34 ([01]) (\d+)\s*$", re.M)
+OBS_STATUS = re.compile(r"^obs nonce=\d+ active=(\d) expired=(\d) count=(\d+) dropped=(\d+) saturated=(\d+) "
+                        r"pcnt=(-?\d+),(-?\d+),(-?\d+)\s*$", re.M)
+# A pulse shorter than this in the fault window must be one a row explains (an m4 window, a
+# collision's release before its trip). Every other row holds EN high for milliseconds.
+SHORT_PULSE_NS = 1_000_000
+# How far a pulse may be from where the rows put it: the two clocks drift by up to 100 µs
+# between neighbouring rows (50 ppm over 2 s); rows are a second or more apart.
+MATCH_NS = 300_000
+# The width the ESP32 adds or loses: one tick per edge for the input synchroniser.
+ESP_WIDTH_NS = 2 * ESP_TICK_NS
+
+
+def esp_pulses(text):
+    """([(rise_ns, width_ns)], why not usable or None) from the runner's ESP32 record: complete
+    (stopped, no edge dropped, PCNT saturated nowhere and agreeing with the latches) and paired
+    (EN low at the start, rise and fall alternating)."""
+    status = OBS_STATUS.findall(text)
+    edges = [(int(t), int(h), int(u)) for t, h, u in EDGE.findall(text)]
+    if len(status) != 1:
+        return [], f"{len(status)} obs status lines"
+    active, _, count, dropped, saturated, p0, p1, _ = map(int, status[0])
+    if active or dropped or saturated:
+        return [], f"capture active={active} dropped={dropped} saturated={saturated}"
+    if count != len(edges) or p0 != p1 or p0 != len(edges):
+        # PCNT counts both polarities on both units; each channel latches one polarity.
+        return [], f"{len(edges)} edges read, count={count}, pcnt={p0},{p1}: a latch was lost"
+    if not edges:
+        return [], None
+    # Unwrap: µs relative to the first edge, then the capture counter against it.
+    t0, _, u0 = edges[0]
+    timed, wraps_us, last_us = [], 0, u0
+    for tick, high, us in edges:
+        if us < last_us:
+            wraps_us += 1 << 32
+        last_us = us
+        rel_us = us + wraps_us - u0
+        k = round((rel_us * 80 - (tick - t0)) / ESP_WRAP)
+        timed.append(((tick - t0 + k * ESP_WRAP) * ESP_TICK_NS, high))
+    timed.sort()
+    pulses, rise = [], None
+    for ns, high in timed:
+        if high == (rise is not None):
+            return [], f"edges out of order at {ns:.0f} ns"
+        if high:
+            rise = ns
+        else:
+            pulses.append((rise, ns - rise))
+            rise = None
+    if rise is not None:
+        return [], "EN high at the end of the capture"
+    return pulses, None
+
+
+# How far an anchor's width may be from the rows' stamps: the internal sampler's resolution.
+ANCHOR_WIDTH_NS = 20_000
+
+
+def pulse_events(rows):
+    """[(rp1_us, kind, row)] of the fault window's EN pulses the rows predict, in TIMER order:
+    `anchor` (a release the internal sampler saw rise and fall), `m4` (a window that forced
+    after EN's RUN store: a short pulse), `none` (forced before it: no pulse), `release` (a
+    collision's release before its trip)."""
+    events = []
+    for kind, f in rows:
+        if kind == "RELEASE_STOP" and num(f, "access") <= RELEASE_ACCESSES:
+            access = num(f, "access")
+            if num(f, "en_run") and num(f, "en_rose"):
+                events.append((num(f, "rose"), "anchor", f))
+            elif forced_at(access) == "m4":
+                events.append((num(f, "ended"), "m4", f))
+            elif forced_at(access) == "m2":
+                events.append((num(f, "ended"), "none", f))
+        elif kind == "COLLIDE" and num(f, "release_ran"):
+            if num(f, "forced_m2"):
+                events.append((num(f, "release_entry"), "none", f))
+            elif num(f, "forced_m4"):
+                events.append((num(f, "release_entry"), "m4", f))
+            elif num(f, "n") < AIMS:
+                events.append((num(f, "release_entry"), "anchor", f))
+            else:
+                events.append((num(f, "release_entry"), "release", f))
+    return events
+
+
+def anchor_width_ns(f):
+    """(width, tolerance) in ns an anchor's pulse has by its row's stamps."""
+    if "rose" in f:
+        return since(num(f, "fell"), num(f, "rose")) * 1000, ANCHOR_WIDTH_NS
+    # A calibration collision: EN rises inside the release window and falls at the trip.
+    window = since(num(f, "release_end"), num(f, "release_entry"))
+    return since(num(f, "trip_at"), num(f, "release_entry")) * 1000, window * 1000 + ANCHOR_WIDTH_NS
+
+
+def judge_pulses(rows, bounds, text):
+    """(report lines, failures, {bound: rows that exercised it}, why unusable or None). The
+    ESP32's pulses are placed on RP1's TIMER by the first internally seen release that fits,
+    then row by row. Each m4 pulse must be no wider than W_r + W; a collision's pulse must end
+    within W_r + W + SLACK of its trip, its rise taken at the end of the release window (it
+    rose inside it); no pulse may come where a window forced before EN's RUN store, and no
+    short pulse may be one no row explains."""
+    none = {"m4_pulse": 0, "collide_pulse": 0}
+    pulses, why = esp_pulses(text)
+    if why:
+        return [f"SAFE_VERIFY esp32 unusable: {why}"], [], none, why
+    events = pulse_events(rows)
+    anchors = [(at, f) for at, kind, f in events if kind == "anchor"]
+    if not anchors or not pulses:
+        return [f"SAFE_VERIFY esp32 pulses={len(pulses)} anchors={len(anchors)}"], [], none, "nothing to align"
+    base = anchors[0][0]
+    # The offset (ESP32 ns - RP1 µs * 1000) that puts the most of the first ten anchors on a
+    # pulse of their width.
+    def fits(f, hit):
+        width, tolerance = anchor_width_ns(f)
+        return hit is not None and abs(pulses[hit][1] - width) <= tolerance
+
+    def score(offset):
+        return sum(1 for at, f in anchors[:10] if fits(f, nearest(pulses, since(at, base) * 1000 + offset, MATCH_NS)))
+    offset = max((rise for rise, _ in pulses), key=lambda rise: score(rise))
+    if score(offset) < min(len(anchors), 10) * 8 // 10:
+        return [f"SAFE_VERIFY esp32 no alignment: {score(offset)} of {min(len(anchors), 10)} anchors"], [], none, "no alignment"
+    limit_ns = (bounds.wr_cycles + bounds.w_cycles) * 1000 / CYCLES_PER_US + ESP_WIDTH_NS
+    collide_ns = limit_ns + SLACK_US * 1000
+    used, failures, widths, unseen, collided = set(), [], [], 0, 0
+    # Outwards from the first anchor, each match moving the offset: the clocks drift apart by
+    # less than MATCH_NS between neighbouring rows.
+    timed = sorted(((since(at, base) * 1000, kind, f) for at, kind, f in events), key=lambda e: e[0])
+    later = [e for e in timed if e[0] >= 0]
+    earlier = [e for e in reversed(timed) if e[0] < 0]
+    matched = []
+    for walk in (later, earlier):
+        moving = offset
+        for rel_ns, kind, f in walk:
+            hit = nearest(pulses, rel_ns + moving, MATCH_NS)
+            if hit in used or (kind == "anchor" and not fits(f, hit)):
+                hit = None
+            if hit is not None:
+                used.add(hit)
+                moving = pulses[hit][0] - rel_ns
+            matched.append((rel_ns + moving, kind, f, hit))
+    for _, kind, f, hit in matched:
+        where = f"access={f['access']} rep={f['rep']}" if "access" in f else f"collide n={f['n']}"
+        if kind == "none" and hit is not None:
+            failures.append(f"EN pulse of {pulses[hit][1]:.0f} ns where {where} forced before EN's RUN store")
+        elif kind == "m4" and hit is None:
+            unseen += 1
+        elif kind == "m4":
+            widths.append(pulses[hit][1])
+            if pulses[hit][1] > limit_ns:
+                failures.append(f"m4 pulse {pulses[hit][1]:.0f} ns > W_r + W {limit_ns:.0f} ns at {where}")
+        if hit is not None and kind in ("m4", "release") and "trip_at" in f:
+            width = pulses[hit][1]
+            latest = since(num(f, "release_end"), num(f, "trip_at")) * 1000 + width
+            earliest = since(num(f, "release_entry"), num(f, "trip_at")) * 1000 + width
+            collided += earliest >= 0
+            if latest > collide_ns:
+                failures.append(f"EN fell up to {latest:.0f} ns after the trip > W_r + W + SLACK at {where}")
+    first = min(at for at, _, _, _ in matched) - MATCH_NS
+    last = max(at for at, _, _, _ in matched) + MATCH_NS
+    stray = [p for i, p in enumerate(pulses) if i not in used and p[1] < SHORT_PULSE_NS and first <= p[0] <= last]
+    failures += [f"EN pulse of {width:.0f} ns that no row explains" for _, width in stray[:5]]
+    out = [f"SAFE_VERIFY esp32 pulses={len(pulses)} events={len(events)} matched={len(used)} m4_seen={len(widths)} "
+           f"m4_unseen={unseen} m4_width_max_ns={max(widths, default=0):.0f} limit_ns={limit_ns:.0f} stray={len(stray)} "
+           f"collide_high_at_trip={collided}"]
+    return out, failures, {"m4_pulse": len(widths), "collide_pulse": collided}, None
+
+
+def nearest(pulses, ns, within):
+    """The index of the pulse rising nearest `ns`, if within `within`."""
+    best = min(range(len(pulses)), key=lambda i: abs(pulses[i][0] - ns), default=None)
+    return best if best is not None and abs(pulses[best][0] - ns) <= within else None
+
+
 # The runner's reads of an SCMI clock's rate after SAFE_END_RESULT (one SCMI request per read).
 SCMI_AFTER_END = re.compile(r"^S1A_SCMI_AFTER_END reads=(\d+) errors=(\d+) over_30ms=(\d+) max_ms=(\d+)\s*$", re.M)
 SCMI_AFTER_END_READS = 20
@@ -919,7 +1112,13 @@ def main():
     else:
         with open(a.log, errors="replace") as f:
             text = f.read()
-    lines, result = verify(text, a.image)
+    pulses = None
+    if a.boot and a.image == "full":
+        try:
+            pulses = (Path(a.boot) / "esp32-pulses.txt").read_text(errors="replace")
+        except OSError:
+            pulses = None
+    lines, result = verify(text, a.image, pulses)
     if a.boot:
         scmi, ok = judge_scmi(a.boot, a.image, a.dmesg)
         lines[-1:-1] = scmi

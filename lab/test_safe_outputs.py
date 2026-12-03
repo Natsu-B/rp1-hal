@@ -350,6 +350,116 @@ class Early(unittest.TestCase):
         self.assertEqual(verify.verify(early_line().replace(" en_low=1", ""), "early")[1], "FAIL")
 
 
+# TIMER fields of the rows the ESP32's record is checked against.
+STAMPS = {"RELEASE_STOP": ("began", "ended", "rose", "fell"),
+          "COLLIDE": ("asked_at", "trip_at", "observed_from", "observed_until", "last_high_at", "release_entry",
+                      "release_end")}
+
+
+def spread_boot():
+    """A good boot whose RELEASE_STOP and COLLIDE rows are 2 s apart on TIMER."""
+    out = []
+    for i, (kind, _, line) in enumerate(boot_lines()):
+        if kind in STAMPS:
+            line = re.sub(rf"\b({'|'.join(STAMPS[kind])})=(\d+)",
+                          lambda m: f"{m.group(1)}={(int(m.group(2)) + 2_000_000 * i) % (1 << 32) if int(m.group(2)) else 0}", line)
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def predicted_pulses(text, m4_ns=1_000, late_ns=0):
+    """[(rise µs on TIMER, width ns)] of the EN pulses a boot's rows predict (pulse_events): a
+    collision's release pulse ends at its trip, `late_ns` after it if given."""
+    rows = [(k, f) for k, f in verify.parse(text) if k in STAMPS]
+    pulses = []
+    for at, kind, f in verify.pulse_events(rows):
+        if kind == "anchor" and "rose" in f:
+            pulses.append((at, (int(f["fell"]) - at) * 1000))
+        elif kind == "m4":
+            pulses.append((at + 1, m4_ns))
+        elif kind in ("anchor", "release") and int(f["trip_at"]) > at + 5:
+            # GOOD's swept rows that trip before their release force nowhere: no pulse.
+            pulses.append((at + 5, (int(f["trip_at"]) - at - 5) * 1000 + (late_ns if kind == "release" else 0)))
+    return pulses
+
+
+def esp_record(text, m4_ns=1_000, extra=(), drop=None, ppm=20, late_ns=0):
+    """The ESP32's record of a boot's predicted EN pulses: the ESP32 clock runs `ppm` fast and
+    starts 7 s before the first pulse; its capture counter wraps."""
+    pulses = predicted_pulses(text, m4_ns, late_ns) + list(extra)
+    base = min(at for at, _ in pulses)
+    edges = []
+    for at, width in sorted(pulses):
+        rise = ((at - base) * 1000 + 7e9) * (1 + ppm * 1e-6)
+        for ns, high in ((rise, 1), (rise + width, 0)):
+            tick = round(ns / verify.ESP_TICK_NS)
+            edges.append(f"edge {tick % (1 << 32)} 34 {high} {(round(ns / 1000) + 4_000_000_000) % (1 << 32)}")
+    if drop is not None:
+        del edges[drop]
+    n, counted = len(edges), len(edges) + (drop is not None)
+    return (f"obs nonce=7 active=0 expired=0 count={n} dropped=0 saturated=0 pcnt={counted},{counted},0\nOK\n"
+            + "\n".join(edges) + "\n")
+
+
+class Pulses(unittest.TestCase):
+    def setUp(self):
+        self.text = spread_boot()
+
+    def judge(self, record, text=None):
+        lines, result = verify.verify(text or self.text, "full", record)
+        return "\n".join(lines), result
+
+    def test_m4_pulses_within_wr_plus_w_prove_the_bound(self):
+        self.assertEqual(verify.verify(self.text)[1], "PASS")
+        report, result = self.judge(esp_record(self.text))
+        self.assertEqual(result, "PASS", report)
+        # GOOD: 10 swept m4 hits and six RELEASE_STOP stops at accesses 2..4... 2..8 force at m4.
+        self.assertRegex(report, r"esp32 pulses=\d+ events=\d+ matched=\d+ m4_seen=(\d+) m4_unseen=0")
+        self.assertIn("bound=m4_pulse exercised=", report)
+        self.assertNotIn("m4_pulse exercised=0", report)
+        self.assertNotIn("m4_pulse", report.split("unproven=")[1])
+
+    def test_a_wide_m4_pulse_fails(self):
+        # W_r + W = 300 cycles = 1,500 ns, plus 25 ns for the ESP32's edges.
+        self.assertEqual(self.judge(esp_record(self.text, m4_ns=1_520))[1], "PASS")
+        report, result = self.judge(esp_record(self.text, m4_ns=1_600))
+        self.assertEqual(result, "FAIL")
+        self.assertIn("m4 pulse 1600 ns > W_r + W 1525 ns", report)
+
+    def test_a_collision_s_en_must_fall_within_wr_plus_w_plus_slack_of_its_trip(self):
+        report, _ = self.judge(esp_record(self.text))
+        self.assertRegex(report, r"collide_high_at_trip=[1-9]")
+        self.assertNotIn("collide_pulse exercised=0", report)
+        # The release pulse rises 5 µs into a 20 µs window: its fall is at most 15 µs + late
+        # after the trip; the limit is W_r + W + SLACK = 51.5 µs (+ 25 ns).
+        self.assertEqual(self.judge(esp_record(self.text, late_ns=36_000))[1], "PASS")
+        report, result = self.judge(esp_record(self.text, late_ns=37_000))
+        self.assertEqual(result, "FAIL")
+        self.assertIn("EN fell up to 52000 ns after the trip > W_r + W + SLACK", report)
+
+    def test_a_pulse_where_the_window_forced_before_en_or_no_row_explains_fails(self):
+        rows = [(k, f) for k, f in verify.parse(self.text) if k in STAMPS]
+        none = [at for at, kind, _ in verify.pulse_events(rows) if kind == "none"]
+        self.assertTrue(none)
+        report, result = self.judge(esp_record(self.text, extra=[(none[0] + 1, 800)]))
+        self.assertEqual(result, "FAIL")
+        self.assertIn("forced before EN's RUN store", report)
+        report, result = self.judge(esp_record(self.text, extra=[(none[0] + 700_000, 800)]))
+        self.assertEqual(result, "FAIL")
+        self.assertIn("EN pulse of 800 ns that no row explains", report)
+
+    def test_an_incomplete_record_leaves_the_bound_unproven(self):
+        for record, why in ((esp_record(self.text, drop=3), "a latch was lost"),
+                            (esp_record(self.text).replace("dropped=0", "dropped=2"), "dropped=2"),
+                            ("OK\n", "0 obs status lines")):
+            report, result = self.judge(record)
+            self.assertEqual(result, "PASS", why)
+            self.assertRegex(report, f"esp32 unusable: .*{why}")
+            self.assertIn("m4_pulse exercised=0 min=5 UNPROVEN", report)
+        # No record at all: the same.
+        self.assertIn("m4_pulse exercised=0 min=5 UNPROVEN", "\n".join(verify.verify(self.text)[0]))
+
+
 class Verify(unittest.TestCase):
     def result(self, text, image="full"):
         return verify.verify(text, image)[1]
@@ -402,13 +512,14 @@ class Verify(unittest.TestCase):
         self.assertIn("bound=release_stop_m4 exercised=0 min=5 UNPROVEN", report)
         self.assertIn("bound=collide_m4 exercised=10 min=5 ok", report)
         self.assertIn("bound=m4_window exercised=12 min=5 ok", report)
-        self.assertIn("SAFE_VERIFY unproven=release_stop_m4\n", report + "\n")
+        # Without the ESP32's record its two bounds stay unproven too.
+        self.assertIn("SAFE_VERIFY unproven=release_stop_m4,m4_pulse,collide_pulse\n", report + "\n")
         # As on HW 2026-12-04: the m4 hits' captures saw EN low throughout.
         unseen = boot(COLLIDE=dict(high_samples=0))
         lines, result = verify.verify(unseen)
         self.assertEqual(result, "PASS")
         self.assertIn("bound=collide_m4 exercised=0 min=5 UNPROVEN", "\n".join(lines))
-        self.assertIn("SAFE_VERIFY unproven=release_stop_m4,collide,collide_m4", "\n".join(lines))
+        self.assertIn("SAFE_VERIFY unproven=release_stop_m4,collide,collide_m4,m4_pulse,collide_pulse", "\n".join(lines))
         # Rows whose EN was high when the bound began count; a FAIL among them is still a FAIL.
         m4 = boot()
         for rep in range(verify.STOP_REPEATS):
