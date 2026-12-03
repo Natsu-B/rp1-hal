@@ -155,7 +155,9 @@ pub(crate) trait HandshakeClock {
     fn now(&mut self) -> u64;
     /// Waits in WFE until `probe` returns `Some`, or `Ok(None)` once the TIMER reached `end`.
     /// The value comes with the TIMER read just after the probe that returned it: what the probe
-    /// read was visible by then, however late the wait itself returns.
+    /// read was visible by then, however late the wait itself returns. The alarm's final probe
+    /// after expiry can return `Some` with a stamp at or after `end`. Stamping after the read
+    /// can only make a word look later (an interrupt in between), never earlier: keep it so.
     fn wait_until<T>(
         &mut self,
         end: u64,
@@ -355,6 +357,9 @@ pub(crate) fn decide(
     let report = readiness(h, epoch);
     let now = now();
     let observed_at = *waited.as_ref().unwrap_or(&now);
+    // READY is due by the deadline (`ready_at <= end`), so its observation shares that inclusive
+    // edge. The arm report is due in less than `SCMI_ARM_US`, and the quiesce before its wait's
+    // end: both are strict (`< end`).
     let in_time = |at: u64| {
         at <= end && observed_at <= end && now.checked_sub(at).is_some_and(|d| d <= DECIDE_US)
     };

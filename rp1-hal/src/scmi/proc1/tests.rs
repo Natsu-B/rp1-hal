@@ -612,7 +612,7 @@ fn only_this_epochs_words_count() {
     assert_eq!(Decision::of(EPOCH | 1, EPOCH), Some(Decision::Abort));
 }
 
-/// r7 #2: the first epoch after a wrap (rp1-proto's rule from 0xffff_fffe or 0xffff_ffff) is
+/// The first epoch after a wrap (rp1-proto's rule from 0xffff_fffe or 0xffff_ffff) is
 /// not the image-load zero of the start words: proc0 sees no report and decides `Abort` when
 /// proc1 does not report, and proc1 neither reads a decision into the zero word nor serves.
 #[test]
@@ -642,7 +642,7 @@ fn the_epoch_after_a_wrap_matches_no_zero_word() {
     }
 }
 
-/// r7 #3: proc0's decision at every TIMER value around proc1's report and deadlines, with
+/// proc0's decision at every TIMER value around proc1's report and deadlines, with
 /// proc0's own deadline before, at and after the report. Both sides agree in every case: a
 /// report after proc0's deadline is never `Go`, a decision more than `DECIDE_US` after the
 /// report is `Abort`, and a `Go` proc1 sees is always in time.
@@ -683,7 +683,7 @@ fn the_decision_is_the_same_on_both_cores_at_every_time() {
     }
 }
 
-/// r7 #3: proc0's `Abort` (its `start` timed out, or `prepare` failed, or it parked) at every
+/// proc0's `Abort` (its `start` timed out, or `prepare` failed, or it parked) at every
 /// step of proc1's start, including between proc1's check of the quiesce and its install, and
 /// proc0's `Go` at every step: proc1 never arms on anything but `Go`, and always agrees.
 #[test]
@@ -710,7 +710,7 @@ fn an_abort_or_go_at_any_step_of_proc1_agrees() {
     }
 }
 
-/// r7 #5: proc0 stops on a path that cannot notify (HardFault, `status::stop`, a hang): before
+/// proc0 stops on a path that cannot notify (HardFault, `status::stop`, a hang): before
 /// the quiesce proc1 gives up after its quiesce wait, after the quiesce at its decision
 /// horizon. It never serves, and it never needs an event from proc0 to end.
 #[test]
@@ -806,7 +806,7 @@ fn quiesced_follows_the_held_clocks() {
 
 /// proc0's decision from its own wait: a failed wait without a report is reported as the
 /// wait's error, and a report that the decision itself reads by the deadline is `Go` even when
-/// the wait failed. One it reads only after the deadline is `Abort` (round 5 P3-1).
+/// the wait failed. One it reads only after the deadline is `Abort`.
 #[test]
 fn proc0_decides_from_the_words_not_from_its_wait() {
     let h = Handshake::new();
@@ -831,6 +831,25 @@ fn proc0_decides_from_the_words_not_from_its_wait() {
         let decided = decide(&h, EPOCH, end, alarm, || T0 + DECIDE_US);
         assert_eq!(decided, (verdict, T0 + DECIDE_US), "deadline {end}");
         assert_eq!(h.decision(EPOCH), Some(decision));
+    }
+}
+
+/// proc0's wait saw the report at its deadline and returned later (alarm cleanup, an IRQ): the
+/// TIMER of the probe that saw it, not the decision's, says whether proc0 observed it in time.
+#[test]
+fn proc0_judges_the_report_by_the_time_its_probe_saw_it() {
+    let end = T0;
+    for (seen, verdict, decision) in [
+        (end, Ok(()), Decision::Go),
+        (end + 1, Err(ScmiNotReady::Timeout), Decision::Abort),
+    ] {
+        let h = Handshake::new();
+        h.ready_at[0].store(end as u32);
+        h.ready_at[1].store((end >> 32) as u32);
+        h.ready.store(EPOCH);
+        let decided = decide(&h, EPOCH, end, Ok(seen), || end + 9);
+        assert_eq!(decided, (verdict, end + 9), "seen at {seen}");
+        assert_eq!(h.decision(EPOCH), Some(decision), "seen at {seen}");
     }
 }
 
@@ -1060,7 +1079,7 @@ fn invalid_arm_deadline_or_alarm_error_stops_before_link() {
     }
 }
 
-/// Round 5 P2-1: the probe reads the word before the deadline, and the wait returns after it
+/// The probe reads the word before the deadline, and the wait returns after it
 /// (alarm cleanup, an IRQ). The read in time counts, for proc0's arm wait and proc1's quiesce.
 #[test]
 fn a_word_read_before_the_deadline_counts_when_the_wait_returns_after_it() {
@@ -1092,7 +1111,7 @@ fn a_word_read_before_the_deadline_counts_when_the_wait_returns_after_it() {
     assert_eq!(out.result, Ok(Start::Cold));
 }
 
-/// Round 5 P2-2: proc1's decision wait fails just after READY and proc0 decides `Go` at once.
+/// proc1's decision wait fails just after READY and proc0 decides `Go` at once.
 /// proc1 still arms within proc0's arm deadline.
 #[test]
 fn a_failed_decision_wait_still_arms_within_the_arm_deadline() {
@@ -1126,8 +1145,8 @@ fn a_failed_decision_wait_still_arms_within_the_arm_deadline() {
     );
 }
 
-/// Round 5 P2-3 (HYP on hardware: whether a force survives into proc1's start): a force left
-/// on proc1's wait alarm would make its line re-enter from the first enable on, before any
+/// A force left on proc1's wait alarm (HYP on hardware: whether one survives into proc1's
+/// start) would make its line re-enter from the first enable on, before any
 /// deadline is judged. The start refuses it before its first wait.
 #[test]
 fn a_forced_wait_alarm_is_refused_before_the_first_wait() {
@@ -1145,7 +1164,7 @@ fn a_forced_wait_alarm_is_refused_before_the_first_wait() {
     assert_eq!(out.waits, 0);
 }
 
-/// Round 5 P3-1: proc1 sampled `ready_at` by proc0's deadline, but proc0 observes the report
+/// proc1 sampled `ready_at` by proc0's deadline, but proc0 observes the report
 /// only after it. proc0 did not see READY by its deadline: `Abort`, which proc1 follows.
 #[test]
 fn a_ready_report_observed_after_the_deadline_is_aborted() {
