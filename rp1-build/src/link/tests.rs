@@ -52,6 +52,37 @@ writer = "linux"
 }
 
 #[test]
+fn startup_handler_acks_a_plain_doorbell_without_a_receiving_ring() {
+    for core in 0..2 {
+        for custom in [false, true] {
+            let mut d: Declaration = toml::from_str(
+                "startup_doorbell=26\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nhost_irq=true",
+            )
+            .unwrap();
+            let c = if core == 0 {
+                &mut d.proc0
+            } else {
+                &mut d.proc1
+            };
+            c.doorbell = Some(27);
+            c.custom_doorbell_handler = custom;
+            d.validate().unwrap();
+            let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+            let handler = source
+                .split_once(&format!("fn doorbell_proc{core}() {{\n"))
+                .unwrap()
+                .1
+                .split_once("\n}\n")
+                .unwrap()
+                .0;
+            let ack = format!("Doorbell{core}::new() }}.ack_and_signal();");
+            assert_eq!(handler.matches(&ack).count(), usize::from(!custom));
+            assert_eq!(handler.contains("IO_BANK0_user"), custom);
+        }
+    }
+}
+
+#[test]
 fn generated_resources_only_reference_their_link_features() {
     let plain = toml::from_str::<Declaration>("").unwrap();
     let source = resources(&plain, &[], &plain.shm_layout().unwrap()).unwrap();

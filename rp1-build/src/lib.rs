@@ -562,7 +562,7 @@ fn resources(
                     )?;
                 }
             }
-            if data_bell {
+            if c.doorbell.is_some() && !c.custom_doorbell_handler {
                 writeln!(s, "unsafe {{ Doorbell{index}::new() }}.ack_and_signal();")?;
             }
             if user_bank0 {
