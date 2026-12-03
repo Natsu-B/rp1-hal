@@ -103,7 +103,61 @@ pub(super) fn load(word: Word) -> u32 {
 }
 #[inline(always)]
 pub(super) fn store(word: Word, value: u32) {
-    store_atomic(&WORDS.0[word.index()], value)
+    store_atomic(&WORDS.0[word.index()], value);
+    #[cfg(test)]
+    interrupt::stored(word.index());
+}
+
+/// An interrupt of this core on the host: [`interrupt::pend_after`] runs a handler right after
+/// a store to a word, or at the unmask if PRIMASK held it back.
+#[cfg(test)]
+pub(super) mod interrupt {
+    extern crate std;
+    use super::Word;
+    use std::{boxed::Box, cell::Cell, cell::RefCell};
+
+    type Handler = Box<dyn FnOnce()>;
+    std::thread_local! {
+        static MASKED: Cell<bool> = const { Cell::new(false) };
+        /// The handler and the index of the word whose store makes it pending.
+        static PENDING: RefCell<Option<(usize, Handler)>> = RefCell::new(None);
+        static DUE: RefCell<Option<Handler>> = RefCell::new(None);
+    }
+
+    /// Run `handler` after the next store to `word`.
+    pub(in crate::safety) fn pend_after(word: Word, handler: impl FnOnce() + 'static) {
+        PENDING.with(|p| *p.borrow_mut() = Some((word.index(), Box::new(handler))));
+    }
+    pub(super) fn stored(index: usize) {
+        let fired = PENDING.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.as_ref().is_some_and(|(at, _)| *at == index) {
+                p.take().map(|(_, handler)| handler)
+            } else {
+                None
+            }
+        });
+        if let Some(handler) = fired {
+            DUE.with(|d| *d.borrow_mut() = Some(handler));
+            if !MASKED.get() {
+                run_due();
+            }
+        }
+    }
+    fn run_due() {
+        if let Some(handler) = DUE.with(|d| d.borrow_mut().take()) {
+            handler();
+        }
+    }
+    pub(super) fn mask() -> bool {
+        MASKED.replace(true)
+    }
+    pub(super) fn unmask(was: bool) {
+        if !was {
+            MASKED.set(false);
+            run_due();
+        }
+    }
 }
 
 /// A gate word in [`WORDS`], or `Err(core)` for a core's status word, which `rp1_rt::status`
@@ -540,10 +594,12 @@ mod primask {
             unsafe { core::arch::asm!("cpsie i", options(nostack, preserves_flags)) };
         }
     }
-    #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+    #[cfg(test)]
+    pub(super) use super::interrupt::{mask, unmask};
+    #[cfg(not(any(test, all(target_arch = "arm", target_os = "none"))))]
     pub(super) fn mask() -> bool {
         false
     }
-    #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+    #[cfg(not(any(test, all(target_arch = "arm", target_os = "none"))))]
     pub(super) fn unmask(_was: bool) {}
 }

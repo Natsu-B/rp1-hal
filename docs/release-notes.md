@@ -22,7 +22,8 @@ STATIC
 - **Breaking. STATIC.** With `unstable-safety`, `gate::end(io, pins, core, state)` is the
   terminal-state step for any `CoreState`; `gate::fault` is `end` with `Fault`. `gate::force`
   and `gate::release` read back every register right after storing it. `lease::Reason` adds
-  `PinAudit`.
+  `PinAudit`. `gate::report_trip_with` stores the caller's details of a report under its
+  number, inside the report's PRIMASK section.
 - **Breaking. STATIC.** rp1-hal implements embedded-io 0.7 only and no longer implements
   embedded-hal 0.2. The features `eh02`, `eh02-adc` and `embedded-io-07` are removed.
   Depend on `embedded-io = "0.7"` for the UART stream traits. For the nonblocking UART

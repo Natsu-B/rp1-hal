@@ -463,12 +463,14 @@ impl<T: Outputs> Drop for Safe<T> {
     }
 }
 
-/// A trip report of `core`: the code word for this report number, then t1–t4.
+/// A trip report of `core` (t1–t4) whose code word carries the report's number. Both are
+/// stored in t1's PRIMASK section, so a report of an interrupt of this core never splits them:
+/// that section is one load and two stores, about 10 instructions.
 fn report(table: &Table, core: u8, code: u16) {
     let core = usize::from(core);
-    let next = io::load(Word::Latch(core)).wrapping_add(1);
-    io::store(Word::Code(core), (next & 0xffff) << 16 | u32::from(code));
-    gate::report_trip(&mut Hw(()), &table.pins, core);
+    gate::report_trip_with(&mut Hw(()), &table.pins, core, |_, count| {
+        io::store(Word::Code(core), (count & 0xffff) << 16 | u32::from(code));
+    });
 }
 
 /// The [`Safe`] of the owner core in a [`rp1_rt::interrupt::Slot`], for its interrupts
