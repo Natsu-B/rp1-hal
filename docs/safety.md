@@ -89,6 +89,7 @@ host の workspace の build は package の間で feature が混ざるため）
 | PWM 出力の channel を運べる別のピンを、どちらの core も持たない | その channel を別のピンに出してから `p.safety` に渡すと、gate が FORCE しないピンを駆動できる |
 | `gpio_irq` のピンは不可 | FORCE / RELEASE は CTRL を語全体で書くので、CTRL の IRQ mask を消す |
 | どちらの core も `systick = true` 不可 | 両 core の SysTick を監視と backstop が使う |
+| `services.scmi` の `core = "proc1"` と一緒に宣言できない（この版） | gate と同居を調べた SCMI サーバーは proc0 の IRQ57 だけ（host 試験、静的検査、ISRAM の収まり、S1a の測定）。proc1 のサーバーと IRQ57 の中継は gate と一緒に試験した像が無い |
 
 **pad は宣言から作る**（`drive = "2mA" | "4mA" | "8mA" | "12mA"`、`slew = "slow" | "fast"`、`pull = "none" | "down" | "up" | "keep"`）。
 既定: `gpio` は 4 mA・slow・pull-down（`PadConfig::OUTPUT_DEFAULT`）、`pwm` は 8 mA・fast・pull なし（PWM driver の値）。どちらも IE と Schmitt は有効。
@@ -121,6 +122,10 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 - **backstop**（もう一方の core の SysTick、周期 S）: 自分の未承認の報告がある間は毎回 FORCE。`MON_BEAT` が 4S 動かなければ 1 回だけ trip を報告して（code なし）、動くまで毎回 FORCE。
   開始時の `MON_BEAT` は 0 なので、監視が backstop より 4S 以上遅れて始まると起動時に 1 回報告する（無害、latch が 1 進むだけ）。
 - **core の終わり**（`status::stop`・panic・fault）: 詳細 → `STATE` → DSB → FORCE（`gate::end`、a39 の順）。feature `safety` の rp1-rt が `finish` の中で生成した hook を呼ぶ。
+- **SCMI**（この版では proc0 の IRQ57 がサーバー。monitor でも owner でもよい）: SCMI の線は優先度 6 / 7、監視と backstop の SysTick は 2 なので、
+  SCMI は gate を遅らせない。SCMI を処理する proc0 が終わり（`stop`・panic・fault）に入ると、他の core と同じく `finish` が FORCE し、SCMI もそこで止まる。
+  以後 Linux の SCMI 要求は再起動まで 1 件ずつタイムアウトする（Linux の mailbox の待ち 30 ms）。proc1 は出力を FORCE したまま保つ
+  （proc1 が backstop なら `MON_BEAT` が止まって毎回 FORCE、monitor なら proc0 の `STATE` を見て Blocked）。gate のどの経路も SCMI に依らない。
 - **語**: `LATCH[2]`・`ACKED[2]`・`PERMIT`・`PREP`・`MON_BEAT`・`PREPARED`・`LOCAL_ARM`・2 つの progress・`SAFE_STATE`・`TRIP_*`・trip の pin と code は共有 SRAM の 1 つの static
   （`.shared`、resident）で、すべて atomic の素の load / store（RMW なし）。core の `STATE` は rp1-rt の status と同じ atomic の語（`rp1_rt::status::__state_word`）。
   compiler fence で MMIO（volatile）との順を保ち、DSB は模型のある場所だけ。RP1 の中だけの語で、wire には載らない（Linux から読めるのは F5 から）。

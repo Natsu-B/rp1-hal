@@ -337,6 +337,7 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
 | `services.platform` が `"proc0"` 以外 | E4（`"proc1"`）/ E0 |
 | `core = "proc1"` で proc1 のスタックがマージン込みで 8 KiB を超える | stack のエラー |
 | 中継線（IO_BANK1 の bit 0 = GPIO28）の資源: GPIO28〜33 は Linux のボード線で、bank 1 に `gpio_irq` は無い | E4 |
+| `core = "proc1"` と `[safety]`（この版では未対応。[safety.md](safety.md) §2） | E7 |
 | `core = "proc1"` で `#[entry(proc1)]` が無い | コンパイルエラー（`services.scmi core = "proc1" needs #[entry(proc1)]`） |
 | `core = "proc1"` で `start()`（`launched` なし） | コンパイルエラー（引数の数） |
 | proc1 の `#[interrupt(proc1)] fn IO_BANK1()` | コンパイルエラー（宣言していない線）。proc0 の `PROC_MISC` は従来どおり予約 |
@@ -363,7 +364,7 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
 | — | shm の名前が重複・形式違反、depth が 2 の冪でない、kind と項目が合わない | `shm 'ctl': 'direction' is only valid for kind = "ring"` |
 | — | Linux → RP1 のリングが共有 SRAM の予算を超える | `shm 'cmds': linux-to-rp1 ring needs 8.0 KiB of shared SRAM, 2.5 KiB left` |
 | — | 型が存在しない、`Message` を実装していない | rustc のエラー（生成コードがその型を参照するため） |
-| E7 | `[safety]` の規則（[safety.md](safety.md) §2）: EN が gpio でない、`kind = "pio"`（S2 まで）、owner の所有でないピン、PWM channel を運べる別のピン、重複、`gpio_irq` のピン、`systick = true`、`progress_ms` / `prepare_ms` の範囲、`progress` の源、EN の他に 5 本以上の出力 | `safety.outputs[1]: GPIO 7 (gpio) is not owned by the owner proc1` / `proc1.systick: the safety monitor and backstop use both cores' SysTick` |
+| E7 | `[safety]` の規則（[safety.md](safety.md) §2）: EN が gpio でない、`kind = "pio"`（S2 まで）、owner の所有でないピン、PWM channel を運べる別のピン、重複、`gpio_irq` のピン、`systick = true`、`services.scmi` の `core = "proc1"`（この版）、`progress_ms` / `prepare_ms` の範囲、`progress` の源、EN の他に 5 本以上の出力 | `safety.outputs[1]: GPIO 7 (gpio) is not owned by the owner proc1` / `proc1.systick: the safety monitor and backstop use both cores' SysTick` |
 
 E1〜E5 と E7 は `rp1-build` の単体試験で 1 件ずつ固定している（STATIC）。config.txt の `dtoverlay=` はビルドから見えないので、
 Linux 側の衝突は `cargo rp1 check --dtb`（E6 と同じ予測、[build.md](build.md)）か、起動時の rp1boot（§3.2）で扱う。

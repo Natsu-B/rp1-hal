@@ -164,6 +164,14 @@ impl Safety {
                 .into());
             }
         }
+        // Only proc0's IRQ57 server has been checked with the gate (host tests, the static check,
+        // the ISRAM fit, the S1a measurements); proc1's server and relay have not.
+        if d.scmi_core() != 0 {
+            return Err(
+                "E7: [safety] with services.scmi core = \"proc1\" is not supported in this version; leave the SCMI server on proc0"
+                    .into(),
+            );
+        }
         let core = if owner == 0 { &d.proc0 } else { &d.proc1 };
         let mut rows = Vec::new();
         for (index, pin) in self.pins().enumerate() {
@@ -605,6 +613,31 @@ mod tests {
         enable = { gpio = 6, kind = 'gpio', safe = 'low' }\n\
         outputs = [{ gpio = 12, kind = 'pwm', safe = 'low' }, { gpio = 7, kind = 'gpio', safe = 'high', drive = '12mA', pull = 'none' }]\n";
 
+    const SCMI_PROC1: &str =
+        "[services]\nscmi = { core = 'proc1' }\n[proc0]\nwait_timer = 'ALARM1'\n";
+
+    #[test]
+    fn the_scmi_server_on_proc0_by_name_is_accepted() {
+        // Either core may monitor or own; the refusal is about proc1 serving SCMI only.
+        for safety in [
+            SAFETY.to_string(),
+            SAFETY
+                .replace("monitor = 'proc0'", "monitor = 'proc1'")
+                .replace("owner = 'proc1'", "owner = 'proc0'"),
+        ] {
+            let cores = format!(
+                "[services]\nscmi = {{ core = 'proc0', priority = 7 }}\n{}",
+                if safety.contains("owner = 'proc0'") {
+                    OWNER.replace("[proc1]", "[proc0]")
+                } else {
+                    OWNER.to_string()
+                }
+            );
+            let d = declaration(&cores, &safety).unwrap();
+            d.safety.as_ref().unwrap().table(&d).unwrap();
+        }
+    }
+
     fn declaration(cores: &str, safety: &str) -> std::result::Result<Declaration, String> {
         let d: Declaration =
             toml::from_str(&format!("{cores}{safety}")).map_err(|e| e.to_string())?;
@@ -752,6 +785,14 @@ mod tests {
                 "E7: proc0.systick",
             ),
             (OWNER, with("outputs", "output"), "unknown field `output`"),
+            (
+                &format!(
+                    "{SCMI_PROC1}{}",
+                    OWNER.replace("[proc1]\n", "[proc1]\nwait_timer = 'ALARM2'\n")
+                ),
+                SAFETY.to_string(),
+                "E7: [safety] with services.scmi core = \"proc1\" is not supported in this version",
+            ),
         ] {
             let error_text = declaration(cores, &safety).expect_err(&safety);
             assert!(error_text.contains(error), "{safety}: {error_text}");

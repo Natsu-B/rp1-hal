@@ -18,7 +18,9 @@ STATIC
   and is returned as `Refused::ReadBack`. `Outputs` is sealed (PWM, GPIO, `()`, tuples of up to
   four; a declaration with more outputs is refused). PIO outputs are refused until the PIO
   dead-man (S2). The rules are build errors (E7); both
-  cores' `systick = true` is refused with the declaration; a declaration without the feature or
+  cores' `systick = true` is refused with the declaration, and so is `services.scmi`
+  `core = "proc1"` in this version (the SCMI server stays on proc0, which may be either the
+  monitor or the owner); a declaration without the feature or
   the feature without a declaration stops the build with the fix. Images without the
   declaration are unchanged.
 - **Breaking. STATIC.** With `unstable-safety`, `gate::end(io, pins, core, state)` is the
