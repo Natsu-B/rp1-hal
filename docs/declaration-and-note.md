@@ -358,7 +358,7 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 | 0x0010 | 1 | OWNERSHIP | 件数 u32 + `{ kind u8, owner u8, id u16 }` の列。kind: 1 ピン / 2 ブロック / 3 アラーム / 4 バンク電圧 / 5 システム / 6 GPIO 割り込みバンク（id = 0、`gpio_irq` が空でないコアにだけ付く）。owner: 1 proc0 / 2 proc1 / 3 RP1 システム |
 | 0x0011 | 1 | CLOCK | authority u8（1 rp1 / 2 linux）、clk_sys_hz u32 |
 | 0x0012 | 0 | LOG | sink u8（1 uart0）、baudrate u32 |
-| 0x0013 | 1 | BOOT | config.txt の SHA-256、cmdline.txt の SHA-256、本来のカーネルのファイル名（文字列） |
+| 0x0013 | 1 | BOOT | 32 B + 32 B の予約（`rp1-build` は 0 を書く = 束縛なし）、カーネルのファイル名（文字列。`rp1-build` は固定で `linux_2712.img`）。ローダーは形式だけ検査する |
 | 0x0020 | 1 | SHM_AREA | 24 bytes: DDR 合計サイズ u32（1 MiB 単位、1..16 MiB）、領域境界 u32（65536）、SRAM ハンドオフアドレス u32、SRAM 使用末尾 u16、予約 0 u16、DDR CPU 物理アドレス u64（STATIC: rpi-cm5 は 0x22000000）。旧 14-byte 形式は拒否 |
 | 0x0021 | 1 | SHM_REGION | 1 件 1 レコード: kind u8、direction u8、core u8、notify u8、linux_map u8、writer u8、overflow u8（1 reject / 2 overwrite）、placement u8（1 reader-local / 2 linux）、DDR オフセット/長さ u32×2、SRAM オフセット/長さ u16×2、要素長 u32、depth u32、型 ID u64、名前（u8 長さ + UTF-8）、型名（同） |
 | 0x0022 | 0 | LINK | 12 bytes: 版 u8 = 1、予約 u8 = 0、状態語のオフセット u16 = 0x40、コアごとに（proc0、proc1）ドアベルのピン u8（0..=27、宣言なしは 0xff）、host_irq の MSI-X vector u8（0 = 無し）、心拍の周期 ms u16（0 = 宣言なし） |
@@ -543,10 +543,13 @@ config_extra = ["dtparam=audio=off"]    # config.txt に足す行（rp1 の所�
 cmdline_extra = "quiet"                 # cmdline.txt に足す引数
 ```
 
-**必ずこの一式を使う**: config.txt と cmdline.txt の SHA-256 を note の BOOT レコードに入れる。ローダーは自分が起動した経路
-（SD / TFTP）から config.txt と cmdline.txt を読み直してハッシュを照合し、違えば RP1 を起動せず停止する
-（「手で config.txt を書き換えた」「別の一式と混ざった」を止める）。
-これで利用者の dtparam や別の overlay との衝突が原則起きなくなるので、ローダーの当てた後の検査（§3.2 手順 3）は保険として残す。
+**一式の照合（実装、STATIC）**: config.txt と cmdline.txt は `cargo rp1 bundle` が ELF の後で作る。cmdline.txt の末尾の
+`rp1.bundle=<束の id の先頭 16 桁>` をローダーが束のヘッダーと照合する（loader.md §1）。config.txt の中身は照合せず、
+overlay を当てた後の衝突検査（§3.2）で結果を確かめる。
+
+cmdline.txt のハッシュは note に入れられない: 束の id は ELF（note を含む）のハッシュから決まり、cmdline.txt はその id を含む。
+BOOT レコードのハッシュ欄は 0（束縛なし）のまま。使う場合の制約（未実装の設計項目）: 対象はトークンを足す前の cmdline とし、
+ELF → 束 → 最終 cmdline の順に確定する。
 
 ## 5. 決めたいこと（設計 B の論点）
 

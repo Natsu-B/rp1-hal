@@ -6,7 +6,7 @@
 
 | 道具 | 種類 | 役割 |
 |---|---|---|
-| `rp1-build` | ライブラリ（ファーム crate の build.rs から呼ぶ） | 宣言とボード表を読み、型・linker script・note・overlay・config.txt・cmdline.txt を生成する |
+| `rp1-build` | ライブラリ（ファーム crate の build.rs から呼ぶ） | 宣言とボード表を読み、型・linker script・note・overlay を生成する |
 | `cargo-rp1` | cargo のサブコマンド（ホストで動く） | ファームのビルド、ELF 検査、overlay の試し当て、起動一式の組み立て、配置、実機の起動と表示 |
 | `rp1boot` | ローダー（aarch64、no_std） | 起動一式の一部。ビルド済みを配布し、ソースからも作れる（§5） |
 
@@ -28,7 +28,6 @@
 |---|---|---|
 | `rp1.rs` | `Proc0Resources` / `Proc1Resources`、shm のハンドル型、note と overlay のバイト列（`#[link_section]` 付き static） | `rp1_rt::bind!()` が include する |
 | `rp1-layout.x` | 共有 SRAM（イメージ 48 KiB / link ページ 16 KiB / 予約）、ISRAM・DSRAM（共通イメージ、スタック）、`.note.rp1` と `.rp1.dtbo` を非ロードの節に置く指定、予算の `ASSERT` | `cargo:rustc-link-arg=-T…` |
-| `boot/config.txt`、`boot/cmdline.txt` | 固定の行 + 宣言の `config_extra` / `cmdline_extra` | ⑤で起動一式へコピー。ハッシュは note の BOOT レコードへ |
 | `cargo:rustc-cfg` | `rp1_log`、`rp1_clock_authority_rp1` など | `log!` 等の条件分岐 |
 | `cargo:rerun-if-changed` | Cargo.toml、ボード表 | 再生成の条件 |
 
@@ -60,13 +59,18 @@
 
 ### ⑤ 起動一式の組み立て
 
+`cargo rp1 bundle <elf> --kernel <Image[.gz]> [--initramfs <file>]` が、リンク済みの ELF から次を書く（STATIC）。
+
 ```
-target/rp1/boot/
-  config.txt  cmdline.txt  rp1boot.img  rp1.elf
-  manifest.txt   各ファイルの SHA-256、ファームとローダーの版、宣言のハッシュ
+<出力先>/
+  rp1-bundle.img  rp1.elf  config.txt  cmdline.txt  [rp1boot.img]
+  manifest.txt   束の id と各ファイルの SHA-256
 ```
 
-本来のカーネルと initramfs は利用者が用意する（ファイル名は宣言の `boot.kernel` / `boot.initramfs`）。
+順序は ELF → 束 → cmdline.txt。cmdline.txt は束の id から作るトークン `rp1.bundle=` を末尾に持つので、束（と中の ELF・note）より
+後でしか決まらない。config.txt・cmdline.txt のハッシュは note に入れない（BOOT レコードのハッシュは 0。declaration-and-note.md §2.2・§4）。
+
+本来のカーネルと initramfs は利用者が用意し、`--kernel` / `--initramfs` で渡す（束に入る）。
 
 ## 3. 他のサブコマンド
 
