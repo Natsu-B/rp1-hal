@@ -582,20 +582,22 @@ mod relayed {
         fn install_scmi(&mut self) -> Result<(), ScmiNotReady> {
             let h = &scmi::proc1::HANDSHAKE;
             let epoch = scmi::proc1::epoch();
+            let now = || crate::timer::Timer::new().now().ticks();
             let end = Deadline::after(Duration::from_ticks(SCMI_READY_US));
+            // The TIMER after the probe that saw the report: when proc0 observed it.
             let waited = end.and_then(|end| {
-                let reported = || scmi::proc1::readiness(h, epoch);
-                self.wait.wait_until(end, reported).map(drop)
+                let reported = || scmi::proc1::readiness(h, epoch).map(|_| now());
+                self.wait.wait_until(end, reported)
             });
             let end = end.map_or(0, |end| end.instant().ticks());
             // Complete the store before unmasking. proc1's horizon assumes visibility within
             // 1 ms of this masked TIMER read.
-            let decided_at = rp1_rt::interrupt::__primask_free(|| {
-                let now = crate::timer::Timer::new().now().ticks();
-                let verdict = scmi::proc1::decide(h, epoch, end, now, waited);
+            let (verdict, decided_at) = rp1_rt::interrupt::__primask_free(|| {
+                let decision = scmi::proc1::decide(h, epoch, end, waited, now);
                 rp1_rt::send_event();
-                verdict.map(|()| now)
-            })?;
+                decision
+            });
+            verdict?;
             scmi::proc1::wait_for_arm(self.wait, h, epoch, decided_at)
         }
         fn bring_up(&mut self) -> Result<(u32, u32, u32), ColdError> {

@@ -287,11 +287,18 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
   エンドポイントを quiesce するまで WFE で待ち（proc1 の `wait_timer` で最大 `SCMI_QUIESCE_WAIT_US` = 1 s）、
   線を検査する。線は**無効のまま**、共有 TIMER の時刻を付けて ready を公開する。
   proc0 の `start` だけが、その起動回（epoch）について一度だけ決める（`rp1_hal::scmi` の `decide`）: proc1 が
-  `start` の期限（入ってから 10 ms）までに ready を出し、かつ決める時点がその ready から `SCMI_DECIDE_US`
-  = 10 ms 以内なら Go、それ以外は Abort。TIMER の読みから決定の store と DSB、SEV まで PRIMASK で割り込みを止める。
-  proc1 は決定を ready + 10 ms + 1 ms まで待ち、最後にもう一度読む。Go を受けると channel を消してサーバーを入れ、
+  `start` の期限（入ってから 10 ms）までに ready を出し、proc0 がその期限までに ready を読み、かつ決める時点が
+  その ready から `SCMI_DECIDE_US` = 10 ms 以内なら Go、それ以外は Abort。期限後に初めて見えた ready は、時刻が
+  期限内でも Go にしない。語の読みと TIMER の読みから決定の store と DSB、SEV まで PRIMASK で割り込みを止める。
+  proc1 は決定を ready + 10 ms + 1 ms まで待ち、最後にもう一度読む。待ちのアラームが使えないときは、その時刻まで
+  決定の語を読み続け、Go か Abort が見えたらすぐ進む。Go を受けると channel を消してサーバーを入れ、
   Serving を公開して線を有効にする。DSB で ISER 書き込みを完了してから、同じ epoch の armed を公開し、DSB、SEV で通知する。
   proc0 は決定時の TIMER 値から `SCMI_ARM_US` = 3 ms 未満で armed を確認してからリンクの立ち上げを始める（STATIC）。
+  期限内かどうかは、待ちの中で語を読んだ直後の TIMER で決める。待ちがアラームの後始末や割り込みで期限後に
+  戻っても、期限前の読みは有効（proc1 の quiesce の待ちも同じ）。
+  proc1 の起動は最初の待ちで線を有効にする前に、自分の `wait_timer` の TIMER `INTF` bit を読む。立っていれば
+  その線は有効にした時から入り続け、期限を判定できないので、`Err(ScmiNotReady::Wait(AlarmUnavailable))` を返す
+  （force が残る経路は実機未確認、HYP）。
   期限切れは `ScmiNotReady::ArmTimeout` で、LTSSM と中継は無効のまま。Go は有効なので proc1 が後から線を有効にできるが、
   Linux から要求は届かない。起動成功後に proc1 が停止して処理不能になれば、Linux は SCMI のタイムアウトを受ける。
   proc0 の役割は中継。3 ms は Go の可視化 1 ms と完了 2 ms の見積もり（HYP、実機未確認）。

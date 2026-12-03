@@ -9,13 +9,15 @@
 //! line is refused (`refused` = epoch, with the values). Otherwise proc1 reports `ready` = epoch
 //! with the shared TIMER at that point (`ready_at`).
 //!
-//! proc0 alone decides the epoch, once, in [`decide`]: with interrupts masked between its TIMER
-//! read, the store, DSB and SEV, it publishes [`Decision::Go`] when proc1 was ready by the deadline of
-//! its `start` ([`crate::platform::SCMI_READY_US`]) and the TIMER is still within
-//! [`SCMI_DECIDE_US`] of `ready_at`, and [`Decision::Abort`] otherwise; a failed `prepare` and a park
-//! before the decision publish `Abort` too. proc1 waits until `ready_at` + [`DECIDE_US`] +
-//! [`DECISION_SLACK_US`] and then reads the word a last time. A proc0 that stops without notifying
-//! (HardFault, a stack or PC fault, `status::stop`, a hang) leaves proc1 to its own deadline.
+//! proc0 alone decides the epoch, once, in [`decide`]: with interrupts masked from its read of the
+//! words and the TIMER through the store, DSB and SEV, it publishes [`Decision::Go`] when proc1
+//! was ready by the deadline of its `start` ([`crate::platform::SCMI_READY_US`]), proc0 observed
+//! the report by that deadline, and the TIMER is still within [`SCMI_DECIDE_US`] of `ready_at`,
+//! and [`Decision::Abort`] otherwise; a failed `prepare` and a park before the decision publish
+//! `Abort` too. proc1 waits until `ready_at` + [`DECIDE_US`] + [`DECISION_SLACK_US`] and then
+//! reads the word a last time; without its alarm it polls the word until then. A proc0 that
+//! stops without notifying (HardFault, a stack or PC fault, `status::stop`, a hang) leaves proc1
+//! to its own deadline.
 //!
 //! On `Go`, proc1 clears the channel, installs the server, publishes Serving, and enables
 //! its IRQ. It reports `armed` = epoch after a DSB completes the ISER write. proc0 must
@@ -152,13 +154,19 @@ pub(crate) trait Proc1Io: Io {
 pub(crate) trait HandshakeClock {
     fn now(&mut self) -> u64;
     /// Waits in WFE until `probe` returns `Some`, or `Ok(None)` once the TIMER reached `end`.
+    /// The value comes with the TIMER read just after the probe that returned it: what the probe
+    /// read was visible by then, however late the wait itself returns.
     fn wait_until<T>(
         &mut self,
         end: u64,
         probe: impl FnMut() -> Option<T>,
-    ) -> Result<Option<T>, timer::Error>;
-    /// Returns once the TIMER reached `end`, without the alarm: only after a failed wait.
-    fn hold_until(&mut self, end: u64);
+    ) -> Result<Option<(T, u64)>, timer::Error>;
+    /// Without the alarm, only after a failed wait: polls `probe` until it returns `Some` or
+    /// the TIMER reached `end`.
+    fn poll_until<T>(&mut self, end: u64, probe: impl FnMut() -> Option<T>) -> Option<T>;
+    /// The wait alarm's force bit is set. Its line would re-enter from the first enable on,
+    /// and no wait would return to judge its deadline.
+    fn alarm_forced(&mut self) -> bool;
 }
 
 /// How proc1's server started.
@@ -179,6 +187,10 @@ pub(crate) fn start(
     priority: Priority,
 ) -> Result<Start, ScmiNotReady> {
     let epoch = io.epoch();
+    // Before the first wait enables the line.
+    if clock.alarm_forced() {
+        return Err(ScmiNotReady::Wait(timer::Error::AlarmUnavailable));
+    }
     // An early decision first: `Abort` (proc0's `prepare` failed or proc0 parked), or `Go`
     // (this epoch's server already started).
     let end = deadline(clock.now(), SCMI_QUIESCE_WAIT_US)?;
@@ -188,15 +200,15 @@ pub(crate) fn start(
     });
     match quiesced.map_err(ScmiNotReady::Wait)? {
         None => return Err(ScmiNotReady::Timeout),
-        Some(Some(Decision::Abort)) => return Err(ScmiNotReady::Platform),
-        Some(Some(Decision::Go)) => {
+        Some((Some(Decision::Abort), _)) => return Err(ScmiNotReady::Platform),
+        Some((Some(Decision::Go), _)) => {
             io.install(h.held.load(), false);
             arm_and_report(io, h, epoch, priority);
             return Ok(Start::Again);
         }
         // The alarm's final probe can see a publication made after expiry.
-        Some(None) if clock.now() < end => {}
-        Some(None) => return Err(ScmiNotReady::Timeout),
+        Some((None, seen_at)) if seen_at < end => {}
+        Some((None, _)) => return Err(ScmiNotReady::Timeout),
     }
     let inte = io.read(PROC1_INTE);
     let intf = io.read(PROC1_INTF);
@@ -225,14 +237,14 @@ pub(crate) fn start(
     h.ready.store(epoch);
     io.send_event();
     // proc0 decides `Go` only up to `DECIDE_US` after `ready_at`: past the horizon the word is
-    // final. A failed wait still holds until then, so that a late `Go` is not missed.
+    // final. A failed wait polls the word until then, so that a `Go` is armed within proc0's
+    // arm deadline and a late one is not missed.
     let decision = match clock.wait_until(horizon, || h.decision(epoch)) {
-        Ok(Some(decision)) => Some(decision),
+        Ok(Some((decision, _))) => Some(decision),
         Ok(None) => h.decision(epoch),
-        Err(_) => {
-            clock.hold_until(horizon);
-            h.decision(epoch)
-        }
+        Err(_) => clock
+            .poll_until(horizon, || h.decision(epoch))
+            .or_else(|| h.decision(epoch)),
     };
     match decision {
         Some(Decision::Go) => {
@@ -266,10 +278,9 @@ pub(crate) fn wait_for_arm(
         .wait_until(end, || (h.armed.load() == epoch).then_some(()))
         .map_err(ScmiNotReady::Wait)?;
     // The final probe can see a word that became visible at or after the deadline.
-    if seen.is_some() && clock.now() < end {
-        Ok(())
-    } else {
-        Err(ScmiNotReady::ArmTimeout)
+    match seen {
+        Some(((), seen_at)) if seen_at < end => Ok(()),
+        _ => Err(ScmiNotReady::ArmTimeout),
     }
 }
 
@@ -327,19 +338,27 @@ pub(crate) fn readiness(h: &Handshake, epoch: u32) -> Option<Result<u64, ScmiNot
     Some(Err(ScmiNotReady::RelayLineBusy { inte, intf, ints }))
 }
 
-/// proc0's one decision for `epoch`, at TIMER `now`: `Go` when proc1 reported ready no later
-/// than `end` (the deadline of `start`) and `now` is within [`DECIDE_US`] of that report, so
-/// proc1 is still waiting for it; `Abort` otherwise. `waited` is how proc0's wait for the report
-/// ended. The caller keeps interrupts masked from its TIMER read through the store and event.
+/// proc0's one decision for `epoch`: `Go` when proc1 reported ready no later than `end` (the
+/// deadline of `start`), proc0 observed that report no later than `end`, and the decision is
+/// within [`DECIDE_US`] of the report, so proc1 is still waiting for it; `Abort` otherwise.
+/// `waited` is how proc0's wait for the report ended: the TIMER just after the probe that saw a
+/// report, or the wait's error. `now` reads the TIMER after the words, so a report read here
+/// was visible by then. Returns the verdict and that TIMER, the decision's time. The caller
+/// keeps interrupts masked from here through the event.
 pub(crate) fn decide(
     h: &Handshake,
     epoch: u32,
     end: u64,
-    now: u64,
-    waited: Result<(), timer::Error>,
-) -> Result<(), ScmiNotReady> {
-    let in_time = |at: u64| at <= end && now.checked_sub(at).is_some_and(|d| d <= DECIDE_US);
-    let verdict = match readiness(h, epoch) {
+    waited: Result<u64, timer::Error>,
+    now: impl FnOnce() -> u64,
+) -> (Result<(), ScmiNotReady>, u64) {
+    let report = readiness(h, epoch);
+    let now = now();
+    let observed_at = *waited.as_ref().unwrap_or(&now);
+    let in_time = |at: u64| {
+        at <= end && observed_at <= end && now.checked_sub(at).is_some_and(|d| d <= DECIDE_US)
+    };
+    let verdict = match report {
         Some(Ok(at)) if in_time(at) => Ok(()),
         Some(Ok(_)) => Err(ScmiNotReady::Timeout),
         Some(Err(refused)) => Err(refused),
@@ -354,7 +373,7 @@ pub(crate) fn decide(
         Decision::Abort
     };
     h.decision.store(decision.word(epoch));
-    verdict
+    (verdict, now)
 }
 
 /// The boot epoch proc0's startup wrote in the link page ([`rp1_proto::status::EPOCH`]).
@@ -399,16 +418,27 @@ impl HandshakeClock for timer::WaitTimer {
     fn wait_until<T>(
         &mut self,
         end: u64,
-        probe: impl FnMut() -> Option<T>,
-    ) -> Result<Option<T>, timer::Error> {
-        match timer::WaitTimer::wait_until(self, timer::Instant::from_ticks(end), probe) {
+        mut probe: impl FnMut() -> Option<T>,
+    ) -> Result<Option<(T, u64)>, timer::Error> {
+        let observed = || probe().map(|value| (value, timer::Timer::new().now().ticks()));
+        match timer::WaitTimer::wait_until(self, timer::Instant::from_ticks(end), observed) {
             Ok(value) => Ok(Some(value)),
             Err(timer::Error::Timeout) => Ok(None),
             Err(error) => Err(error),
         }
     }
-    fn hold_until(&mut self, end: u64) {
-        while self.now() < end {}
+    fn poll_until<T>(&mut self, end: u64, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+        loop {
+            if let Some(value) = probe() {
+                return Some(value);
+            }
+            if self.now() >= end {
+                return None;
+            }
+        }
+    }
+    fn alarm_forced(&mut self) -> bool {
+        self.forced()
     }
 }
 

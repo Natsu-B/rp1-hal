@@ -125,8 +125,15 @@ impl<'h> World<'h> {
         for (_, act) in acts {
             match act {
                 Proc0Act::Quiesce => publish_quiesced(self.h, self.epoch, HELD),
-                Proc0Act::Decide { end } | Proc0Act::OnReport { end } => {
-                    let verdict = decide(self.h, self.epoch, end, now, Ok(()));
+                // `Decide`: proc0's wait ended without a report; its decision reads the words.
+                Proc0Act::Decide { end } => {
+                    let (verdict, _) =
+                        decide(self.h, self.epoch, end, Err(timer::Error::Timeout), || now);
+                    self.verdict.set(Some(verdict));
+                }
+                // `OnReport`: proc0's wait observed the report now.
+                Proc0Act::OnReport { end } => {
+                    let (verdict, _) = decide(self.h, self.epoch, end, Ok(now), || now);
                     self.verdict.set(Some(verdict));
                 }
                 Proc0Act::CaptureTime => self.captured.set(Some(now)),
@@ -138,8 +145,11 @@ impl<'h> World<'h> {
                         dest.store(source.load());
                     }
                     view.ready.store(self.h.ready.load());
-                    let verdict =
-                        decide(&view, self.epoch, end, self.captured.get().unwrap(), Ok(()));
+                    let captured = self.captured.get().unwrap();
+                    let (verdict, _) =
+                        decide(&view, self.epoch, end, Err(timer::Error::Timeout), || {
+                            captured
+                        });
                     self.issued.set(Some(view.decision.load()));
                     self.verdict.set(Some(verdict));
                 }
@@ -313,8 +323,12 @@ struct Clock<'w, 'h> {
     waits: u32,
     /// The wait fails (the alarm), and proc1 holds on the TIMER instead.
     broken: bool,
-    held_until: Option<u64>,
+    polled_until: Option<u64>,
     irq_return_delay: u64,
+    /// TIMER ticks between a successful probe and the wait's return: alarm cleanup, an IRQ.
+    exit_delay: u64,
+    /// The wait alarm's force bit is set: its line would re-enter at the first enable.
+    forced: bool,
 }
 
 impl<'w, 'h> Clock<'w, 'h> {
@@ -323,8 +337,10 @@ impl<'w, 'h> Clock<'w, 'h> {
             world,
             waits: 0,
             broken: false,
-            held_until: None,
+            polled_until: None,
             irq_return_delay: 0,
+            exit_delay: 0,
+            forced: false,
         }
     }
 }
@@ -338,14 +354,18 @@ impl HandshakeClock for Clock<'_, '_> {
         &mut self,
         end: u64,
         mut probe: impl FnMut() -> Option<T>,
-    ) -> Result<Option<T>, timer::Error> {
+    ) -> Result<Option<(T, u64)>, timer::Error> {
         if self.broken {
             return Err(timer::Error::AlarmUnavailable);
         }
+        assert!(
+            !self.forced,
+            "the forced alarm line re-enters before any deadline is judged"
+        );
         loop {
             self.world.step();
             if let Some(value) = probe() {
-                return Ok(Some(value));
+                return Ok(Some(self.observed(value)));
             }
             if self.world.now.get() >= end {
                 return Ok(None);
@@ -356,19 +376,39 @@ impl HandshakeClock for Clock<'_, '_> {
                 self.world
                     .advance_to(end.saturating_add(self.irq_return_delay));
                 self.world.step();
-                return Ok(probe());
+                return Ok(probe().map(|value| self.observed(value)));
             }
             self.world.now.set(next);
         }
     }
-    fn hold_until(&mut self, end: u64) {
-        self.held_until = Some(end);
-        while let Some(t) = self.world.next_time().filter(|t| *t <= end) {
-            self.world.now.set(t);
+    fn poll_until<T>(&mut self, end: u64, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+        self.polled_until = Some(end);
+        loop {
             self.world.step();
+            if let Some(value) = probe() {
+                return Some(value);
+            }
+            if self.world.now.get() >= end {
+                return None;
+            }
+            // Each poll reads the TIMER; between proc0's acts nothing changes.
+            let next = self.world.next_time().map_or(end, |t| t.min(end));
+            self.world.now.set(next.max(self.world.now.get() + 1));
         }
-        self.world.now.set(self.world.now.get().max(end));
+    }
+    fn alarm_forced(&mut self) -> bool {
         self.world.step();
+        self.forced
+    }
+}
+
+impl Clock<'_, '_> {
+    /// The TIMER read just after a successful probe, then the wait's own return.
+    fn observed<T>(&mut self, value: T) -> (T, u64) {
+        self.world.step();
+        let seen_at = self.world.now.get();
+        self.world.advance_to(seen_at + self.exit_delay);
+        (value, seen_at)
     }
 }
 
@@ -583,8 +623,8 @@ fn the_epoch_after_a_wrap_matches_no_zero_word() {
         assert_eq!(readiness(&h, epoch), None, "{old:#x}");
         assert_eq!(h.decision(epoch), None, "{old:#x}");
         assert_eq!(
-            decide(&h, epoch, T0, T0, Err(timer::Error::Timeout)),
-            Err(ScmiNotReady::Timeout)
+            decide(&h, epoch, T0, Err(timer::Error::Timeout), || T0),
+            (Err(ScmiNotReady::Timeout), T0)
         );
         // proc1 against a zero handshake in which proc0 only quiesces, then stops.
         let h = Handshake::new();
@@ -629,7 +669,8 @@ fn the_decision_is_the_same_on_both_cores_at_every_time() {
             let out = run(&proc0);
             let case = std::format!("end {end:#x} decide at {time:#x}");
             assert_agrees(&out, &case);
-            let go = end >= r && time - r <= DECIDE_US;
+            // proc0's wait observes the report at `time`, which must be by its deadline.
+            let go = end >= time && time - r <= DECIDE_US;
             assert_eq!(out.armed, go, "{case}");
             if time > r + DECIDE_US {
                 // A late decision is `Abort`; past the horizon proc1 had already stopped waiting.
@@ -706,8 +747,8 @@ fn a_failed_prepare_or_a_park_tells_proc1_at_once() {
     assert_eq!(h.decision(EPOCH), Some(Decision::Abort));
 }
 
-/// A wait whose alarm fails holds proc1 until the horizon on the TIMER and then reads the
-/// decision: a `Go` published before the horizon is not missed, none means `Timeout`.
+/// A wait whose alarm fails polls the decision word on the TIMER until the horizon and then
+/// reads it a last time: a `Go` ends the poll at once, none means `Timeout`.
 #[test]
 fn a_failed_wait_still_reads_the_final_decision() {
     // The phase before the report has published nothing: the error is proc1's.
@@ -738,29 +779,17 @@ fn a_failed_wait_still_reads_the_final_decision() {
         let mut f = Fake::new(&world);
         let mut clock = Clock::new(&world);
         // Phase one finds the quiesce at once, then the alarm breaks.
-        let result = {
-            struct Once<'c, 'w, 'h>(&'c mut Clock<'w, 'h>, bool);
-            impl HandshakeClock for Once<'_, '_, '_> {
-                fn now(&mut self) -> u64 {
-                    self.0.now()
-                }
-                fn wait_until<T>(
-                    &mut self,
-                    end: u64,
-                    probe: impl FnMut() -> Option<T>,
-                ) -> Result<Option<T>, timer::Error> {
-                    self.0.broken = self.1;
-                    self.1 = true;
-                    self.0.wait_until(end, probe)
-                }
-                fn hold_until(&mut self, end: u64) {
-                    self.0.hold_until(end)
-                }
-            }
-            start(&mut f, &mut Once(&mut clock, false), &h, Priority::Six)
-        };
-        assert_eq!(clock.held_until, Some(T0 + HORIZON), "{decide_at}");
+        let result = start(
+            &mut f,
+            &mut FailsAfterFirst(&mut clock, false),
+            &h,
+            Priority::Six,
+        );
+        assert_eq!(clock.polled_until, Some(T0 + HORIZON), "{decide_at}");
         assert_eq!(result.is_ok(), served, "{decide_at}: {result:?}");
+        // A `Go` ends the poll at once, none holds proc1 until the horizon.
+        let returned = if served { decide_at } else { T0 + HORIZON };
+        assert_eq!(world.now.get(), returned, "{decide_at}");
         assert_eq!(f.armed(), served);
         world.finish();
         assert_eq!(world.verdict.get().map(|v| v.is_ok()), Some(served));
@@ -775,23 +804,34 @@ fn quiesced_follows_the_held_clocks() {
     assert_eq!((h.held.load(), h.quiesced.load()), (HELD, EPOCH));
 }
 
-/// proc0's decision from its own wait: a refusal is reported as such, a failed wait without a
-/// report as the wait's error, and a report in time is `Go` even when the wait itself failed.
+/// proc0's decision from its own wait: a failed wait without a report is reported as the
+/// wait's error, and a report that the decision itself reads by the deadline is `Go` even when
+/// the wait failed. One it reads only after the deadline is `Abort` (round 5 P3-1).
 #[test]
 fn proc0_decides_from_the_words_not_from_its_wait() {
     let h = Handshake::new();
     let alarm = Err(timer::Error::AlarmUnavailable);
     assert_eq!(
-        decide(&h, EPOCH, T0, T0, alarm),
+        decide(&h, EPOCH, T0, alarm, || T0).0,
         Err(ScmiNotReady::Wait(timer::Error::AlarmUnavailable))
     );
     assert_eq!(h.decision(EPOCH), Some(Decision::Abort));
-    let h = Handshake::new();
-    h.ready_at[0].store(T0 as u32);
-    h.ready_at[1].store((T0 >> 32) as u32);
-    h.ready.store(EPOCH);
-    assert_eq!(decide(&h, EPOCH, T0, T0 + DECIDE_US, alarm), Ok(()));
-    assert_eq!(h.decision(EPOCH), Some(Decision::Go));
+    for (end, verdict, decision) in [
+        (T0 + DECIDE_US, Ok(()), Decision::Go),
+        (
+            T0 + DECIDE_US - 1,
+            Err(ScmiNotReady::Timeout),
+            Decision::Abort,
+        ),
+    ] {
+        let h = Handshake::new();
+        h.ready_at[0].store(T0 as u32);
+        h.ready_at[1].store((T0 >> 32) as u32);
+        h.ready.store(EPOCH);
+        let decided = decide(&h, EPOCH, end, alarm, || T0 + DECIDE_US);
+        assert_eq!(decided, (verdict, T0 + DECIDE_US), "deadline {end}");
+        assert_eq!(h.decision(EPOCH), Some(decision));
+    }
 }
 
 /// The declared priority 7 is the priority of proc1's line.
@@ -973,7 +1013,7 @@ fn terminal_fault_after_ready_blocks_start_even_with_a_stale_arm_report() {
         h.ready.store(EPOCH);
         h.armed.store(armed);
         // proc1 took a terminal fault after READY, with no further writes for this epoch.
-        assert_eq!(decide(&h, EPOCH, T0, T0, Ok(())), Ok(()));
+        assert_eq!(decide(&h, EPOCH, T0, Ok(T0), || T0), (Ok(()), T0));
         let world = World::new(&h, &[]);
         let wait = wait_for_arm(&mut Clock::new(&world), &h, EPOCH, T0);
         assert_eq!(wait, Err(ScmiNotReady::ArmTimeout));
@@ -1017,5 +1057,134 @@ fn invalid_arm_deadline_or_alarm_error_stops_before_link() {
         let wait = wait_for_arm(&mut clock, &h, EPOCH, decided_at);
         assert_eq!(wait, Err(ScmiNotReady::Wait(error)));
         crate::platform::tests::assert_relayed_start(wait, false);
+    }
+}
+
+/// Round 5 P2-1: the probe reads the word before the deadline, and the wait returns after it
+/// (alarm cleanup, an IRQ). The read in time counts, for proc0's arm wait and proc1's quiesce.
+#[test]
+fn a_word_read_before_the_deadline_counts_when_the_wait_returns_after_it() {
+    let h = Handshake::new();
+    let world = World::new(&h, &[]);
+    let end = T0 + u64::from(SCMI_ARM_US);
+    world.arm_visibility.set(Some((end - 1, EPOCH)));
+    let mut clock = Clock::new(&world);
+    clock.exit_delay = 10;
+    assert_eq!(wait_for_arm(&mut clock, &h, EPOCH, T0), Ok(()));
+    assert!(world.now.get() >= end);
+
+    let end = T0 + QUIESCE_WAIT;
+    let out = run_with(
+        &Handshake::new(),
+        &[
+            (
+                At {
+                    step: 0,
+                    time: end - 1,
+                },
+                Proc0Act::Quiesce,
+            ),
+            (NOW, Proc0Act::OnReport { end: end + 10_000 }),
+        ],
+        |_, c| c.exit_delay = 10,
+        Priority::Six,
+    );
+    assert_eq!(out.result, Ok(Start::Cold));
+}
+
+/// Round 5 P2-2: proc1's decision wait fails just after READY and proc0 decides `Go` at once.
+/// proc1 still arms within proc0's arm deadline.
+#[test]
+fn a_failed_decision_wait_still_arms_within_the_arm_deadline() {
+    let h = Handshake::new();
+    publish_quiesced(&h, EPOCH, HELD);
+    let decide_at = T0 + 5;
+    let world = World::new(
+        &h,
+        &[(
+            At {
+                step: 0,
+                time: decide_at,
+            },
+            Proc0Act::Decide { end: T0 + 10_000 },
+        )],
+    );
+    let mut f = Fake::new(&world);
+    let mut clock = Clock::new(&world);
+    let result = start(
+        &mut f,
+        &mut FailsAfterFirst(&mut clock, false),
+        &h,
+        Priority::Six,
+    );
+    assert_eq!(result, Ok(Start::Cold));
+    assert_eq!(world.verdict.get(), Some(Ok(())));
+    assert!(
+        world.now.get() < decide_at + u64::from(SCMI_ARM_US),
+        "armed at {}",
+        world.now.get() - T0
+    );
+}
+
+/// Round 5 P2-3 (HYP on hardware: whether a force survives into proc1's start): a force left
+/// on proc1's wait alarm would make its line re-enter from the first enable on, before any
+/// deadline is judged. The start refuses it before its first wait.
+#[test]
+fn a_forced_wait_alarm_is_refused_before_the_first_wait() {
+    let out = run_with(
+        &Handshake::new(),
+        &NORMAL,
+        |_, c| c.forced = true,
+        Priority::Six,
+    );
+    assert_eq!(
+        out.result,
+        Err(ScmiNotReady::Wait(timer::Error::AlarmUnavailable))
+    );
+    assert!(out.trace.is_empty());
+    assert_eq!(out.waits, 0);
+}
+
+/// Round 5 P3-1: proc1 sampled `ready_at` by proc0's deadline, but proc0 observes the report
+/// only after it. proc0 did not see READY by its deadline: `Abort`, which proc1 follows.
+#[test]
+fn a_ready_report_observed_after_the_deadline_is_aborted() {
+    for (seen, go) in [(T0, true), (T0 + 1, false)] {
+        let out = run(&[
+            (NOW, Proc0Act::Quiesce),
+            (
+                At {
+                    step: 0,
+                    time: seen,
+                },
+                Proc0Act::OnReport { end: T0 },
+            ),
+        ]);
+        assert_agrees(&out, &std::format!("seen at {seen}"));
+        assert_eq!(out.armed, go, "seen at {seen}");
+    }
+}
+
+/// The first wait succeeds, every later one fails (the alarm broke after the quiesce).
+struct FailsAfterFirst<'c, 'w, 'h>(&'c mut Clock<'w, 'h>, bool);
+
+impl HandshakeClock for FailsAfterFirst<'_, '_, '_> {
+    fn now(&mut self) -> u64 {
+        self.0.now()
+    }
+    fn wait_until<T>(
+        &mut self,
+        end: u64,
+        probe: impl FnMut() -> Option<T>,
+    ) -> Result<Option<(T, u64)>, timer::Error> {
+        self.0.broken = self.1;
+        self.1 = true;
+        self.0.wait_until(end, probe)
+    }
+    fn poll_until<T>(&mut self, end: u64, probe: impl FnMut() -> Option<T>) -> Option<T> {
+        self.0.poll_until(end, probe)
+    }
+    fn alarm_forced(&mut self) -> bool {
+        self.0.alarm_forced()
     }
 }

@@ -3,7 +3,8 @@
 //! paths reuse a caller's full-sample admission.
 
 use super::{
-    ALARM0, ARMED, Alarm, Deadline, Duration, Error, INTE_CLEAR, INTE_SET, INTR, MAX_ARM, Timer,
+    ALARM0, ARMED, Alarm, Deadline, Duration, Error, INTE_CLEAR, INTE_SET, INTF, INTR, MAX_ARM,
+    Timer,
 };
 use crate::{linux_blocks::Mmio, scmi::Registers, write_relaxed};
 use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
@@ -64,6 +65,11 @@ impl WaitTimer {
             event: &EVENTS[usize::from(N)],
             generation: 0,
         }
+    }
+
+    /// This alarm's bit in TIMER `INTF`: a force no acknowledgement clears.
+    pub(crate) fn forced(&self) -> bool {
+        Mmio.read(INTF) & 1 << self.alarm != 0
     }
 
     #[rp1_rt::isram]

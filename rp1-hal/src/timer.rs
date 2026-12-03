@@ -22,6 +22,7 @@ const ARMED: usize = 0x400a_c020;
 const RAWH: usize = 0x400a_c024;
 const RAWL: usize = 0x400a_c028;
 const INTR: usize = 0x400a_c034;
+const INTF: usize = 0x400a_c03c;
 const INTE_SET: usize = 0x400a_e038;
 const INTE_CLEAR: usize = 0x400a_f038;
 

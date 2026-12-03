@@ -58,14 +58,15 @@ STATIC
   `rp1_rt::Proc0` (the default type) or `rp1_rt::Proc1`. With `core = "proc1"`,
   `prepared.start(launched, &mut p.wait_timer)` takes the `Launched` proof, so proc1 is launched
   before it, waits at most 10 ms for proc1's ready report and decides once, with interrupts
-  masked from its TIMER read through the decision store and DSB/SEV, whether proc1 serves: only
-  if the report (stamped
-  with the shared TIMER) came by that deadline and the decision falls within
-  `SCMI_DECIDE_US` of it. Abort returns `InitError::ScmiNotReady` and leaves LTSSM disabled.
+  masked from its reads of the words and the TIMER through the decision store and DSB/SEV,
+  whether proc1 serves: only if the report (stamped with the shared TIMER) came by that
+  deadline, proc0 read it by that deadline, and the decision falls within `SCMI_DECIDE_US` of
+  it. Abort returns `InitError::ScmiNotReady` and leaves LTSSM disabled.
   After Go, proc1 clears the channel, installs the server, enables its IRQ and publishes an
   arm report for the boot epoch. Success means proc0 observed the
-  report before attempting PCIe bring-up. If it misses the 3 ms arm deadline from the Go
-  decision's TIMER sample, `start` returns `InitError::ScmiNotReady(ScmiNotReady::ArmTimeout)`
+  report before attempting PCIe bring-up. The TIMER read right after the word decides whether
+  a report came in time, however late the wait returns. If it misses the 3 ms arm deadline
+  from the Go decision's TIMER sample, `start` returns `InitError::ScmiNotReady(ScmiNotReady::ArmTimeout)`
   with LTSSM and the relay disabled. Go remains valid, so proc1 can arm later on the closed
   link. After successful startup, a dead proc1 leaves Linux with SCMI timeouts. proc0 serves
   only as a relay (`sys.scmi: ScmiRelay`: `relays`, `state`, `deferred`). The arm deadline
@@ -74,7 +75,9 @@ STATIC
   or fault before deciding, or proc0 decided not to; `ScmiNotReady::Timeout` if proc1 missed the
   `SCMI_QUIESCE_WAIT_US` (1 s) observation deadline or proc0 did not decide in time. proc1 bounds these
   waits with its own `wait_timer`, so a proc0 that stops without notifying (HardFault,
-  `status::stop`, a hang) does not hold it. With `core = "proc1"`
+  `status::stop`, a hang) does not hold it. A force left in TIMER `INTF` for that alarm returns
+  `ScmiNotReady::Wait(AlarmUnavailable)` before the first wait enables its line, and a decision
+  wait whose alarm fails polls the decision word until its horizon. With `core = "proc1"`
   proc1's stack also gets the 768 B platform margin, a duplicate on proc1's line adds to the
   empty-entry streak (a force that never drops ends in quarantine), and `priority = 7` puts the
   serving line and the relay at 7. The build refuses `services.scmi` without
