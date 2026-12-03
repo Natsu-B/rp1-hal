@@ -9,7 +9,9 @@ terminal hook `__rp1_safety_end`), every function reached through direct branche
 - lies in the resident part (`#[rp1_rt::resident]`: resident ISRAM or resident text); the two
   SysTick handlers in the resident ISRAM;
 - has no indirect branch (`blx rN`, `bx rN` other than `bx lr`, a load or move to pc): every
-  callee is then one of the reached functions;
+  callee is then one of the reached functions. A linker's long-branch thunk (`movw`/`movt` of
+  one address into ip, `bx ip`, from the resident ISRAM to resident text) is a direct branch to
+  that address;
 - addresses data only in the resident statics (the gate's words, the table, its rows, each core's
   monitor and backstop state, the lab's counters), the link page and above, or registers. An
   address is a `movw`/`movt` (or `mov`/`movt`) pair or a literal word.
@@ -50,6 +52,8 @@ INSN = re.compile(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{4} ?){1,2}\s+(\S+)\s*(.*)$")
 DIRECT = re.compile(r"^(bl|blx|b|b[a-z]{2}|cbn?z)(\.[nw])?$")
 TARGET = re.compile(r"(?:^|[\s,])([0-9a-f]{6,8})\b")
 REG = re.compile(r"^(r\d+|sb|sl|fp|ip|lr|sp)\b")
+# lld's Thumb range-extension thunk, named after its target.
+THUNK = re.compile(r"^__Thumbv7ABSLongThunk_")
 
 
 def symbols(nm_text):
@@ -91,6 +95,17 @@ def addresses(insns):
             low[reg.group(1)] = int(imm.group(1)) & 0xFFFF
         elif base == "movt" and reg and imm:
             yield at, (int(imm.group(1)) & 0xFFFF) << 16 | low.pop(reg.group(1), 0)
+
+
+def thunk_target(body):
+    """The address a long-branch thunk's three instructions jump to, or None if `body` is not
+    exactly `movw ip` / `movt ip` / `bx ip`."""
+    if [m.split(".")[0] for _, m, _ in body] != ["movw", "movt", "bx"] or body[2][2].strip() != "ip":
+        return None
+    loaded = list(addresses(body))
+    if len(loaded) != 1 or not all(o.startswith("ip,") for _, _, o in body[:2]):
+        return None
+    return loaded[0][1] & ~1
 
 
 def indirect(mnemonic, operands):
@@ -184,6 +199,18 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
             name = (image.function_at(start) or (0, 0, hex(start)))[2]
             errors.append(f"{name} at {start:#x} is reached from a root but is not resident")
         body = [i for i in image.insns if start <= i[0] < end]
+        name = (image.function_at(start) or (0, 0, ""))[2]
+        if THUNK.match(name):
+            target = thunk_target(body)
+            if target is None:
+                errors.append(f"{name} at {start:#x} is not a movw/movt/bx ip thunk")
+            else:
+                if not image.resident(target):
+                    errors.append(f"{start:#x}: {name} leaves the resident part for {target:#x}")
+                callee = image.function_at(target)
+                if callee:
+                    todo.append(callee[:2])
+            continue
         for at, mnemonic, operands in body:
             if indirect(mnemonic, operands):
                 errors.append(f"{at:#x}: indirect branch {mnemonic} {operands}")

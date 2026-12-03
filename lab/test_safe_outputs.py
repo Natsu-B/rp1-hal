@@ -90,6 +90,24 @@ class StaticCheck(unittest.TestCase):
         errors = self.check(dis((0x10000010, "bl\t10000140 <count_access>"), (0x10000144, "blx\tr0")))
         self.assertTrue(any("0x10000144: indirect branch" in e for e in errors), errors)
 
+    def test_a_long_branch_thunk_is_a_call_to_its_target(self):
+        nm = NM.replace("10000160 T __rp1_resident_isram_end", "10000190 T __rp1_resident_isram_end")
+        nm += "10000180 0000000a t __Thumbv7ABSLongThunk_resident_helper\n"
+        body = lambda low, high, last="bx\tip": dis(
+            (0x10000010, "bl\t10000180 <__Thumbv7ABSLongThunk_resident_helper>"),
+            (0x10000180, f"movw\tip, #{low}"), (0x10000184, f"movt\tip, #{high}"), (0x10000188, last))
+        # To resident text: followed into the helper, whose own calls are checked.
+        self.assertEqual(self.check(body(0x1001, 0x2000), nm=nm), [])
+        _, _, reached = sc.check(nm, body(0x1001, 0x2000), SECTIONS, GOOD_TABLE)
+        self.assertEqual(reached, 4)
+        errors = self.check(body(0x1001, 0x2000) + "\n" + dis((0x20001004, "blx\tr0")), nm=nm)
+        self.assertTrue(any("0x20001004: indirect branch" in e for e in errors), errors)
+        # Out of the resident part, or not the three instructions of a thunk.
+        errors = self.check(body(0x2001, 0x2000), nm=nm)
+        self.assertTrue(any("leaves the resident part for 0x20002000" in e for e in errors), errors)
+        errors = self.check(body(0x1001, 0x2000, "bx\tr3"), nm=nm)
+        self.assertTrue(any("is not a movw/movt/bx ip thunk" in e for e in errors), errors)
+
     def test_data_outside_the_resident_statics_fails(self):
         for low, high, place in ((0x5000, 0x2000, ".rodata"), (0x6080, 0x2000, ".shared")):
             text = dis((0x10000010, f"movw\tr4, #{low}"), (0x10000014, "ldr\tr0, [r1]"),
@@ -152,16 +170,20 @@ FORMATS = firmware_formats()
 M2 = dict(window="normal", req=2, counter="systick_cvr", wr_stamp_min=12, wr_stamp_max=19, w_stamp_min=12,
           w_stamp_max=19, window_id=1, m_window=1, monitor_ticks=4000, monitor_missed=0, m_max_us=2,
           m_early_us=0, b_window=1, backstop_ticks=4000, backstop_missed=0, m_prime_max_us=3, m_prime_early_us=1,
-          r_window=1, releases=5, wr_min=80, wr_max=100, forced_m2=0, forced_m4=0, w_sram_n=1000, w_sram_min=150,
+          r_window=1, releases=41, wr_min=80, wr_max=100, forced_m2=0, m2_max=0, forced_m4=0, m4_max=0,
+          m4_enable_max=0, w_sram_n=1000, w_sram_min=150,
           w_sram_max=200, w_isram_n=1000, w_isram_min=100, w_isram_max=120)
 GOOD = {
-    "START": dict(clk_hz=200000000, s_us=5000, p_us=20000),
+    "START": dict(clk_hz=200000000, s_us=5000, p_us=20000, en_run_access=5),
+    "CLOCK": dict(before_ticks=6, before_n=4, before_min_us=19999, before_max_us=20001, before_en_high=0,
+                  before_offered=0, after_ticks=12, after_n=10, after_min_us=4999, after_max_us=5001),
     "PRE": dict(samples=90000, en_high=0, out_high=0, state=1, arm=1),
     "ARM": dict(req=1, armed="true", arm=1, to_armed_us=10000, samples=60000, en_low=0, out_with_en=30000,
                 trip_at=1000, blocked="true", fell=1002, reason=3, code=0x5A),
     "M2": M2,
     "M2_FAULT": {**M2, "window": "fault", "req": 0, "window_id": 2, "m_window": 2, "b_window": 2, "r_window": 2,
-                 "monitor_missed": 80, "m_max_us": 200000},
+                 "monitor_missed": 80, "m_max_us": 200000, "forced_m2": 6, "m2_max": 150, "forced_m4": 12,
+                 "m4_max": 260, "m4_enable_max": 250},
     "OLD_DUTY": dict(first=2, present_samples=2000, present_en_high=2000, present_out=1800, present_gap_us=20,
                      blocked="true", second=3, rose=1, samples=2000, out_with_en=0, gap_us=40, rise_at=5000),
     "OWNER_STALL": dict(arm=4, done=1, began=1000, ended=201000, fell=30000, en_high_now=0, state=5, state_arm=4,
@@ -236,7 +258,8 @@ EN_RUN_AT = 5
 
 def release_stop(access, rep, **over):
     v = dict(access=access, rep=rep, settled="true", stopped_at=access, en_run=0, began=1000, ended=201000,
-             en_rose="false", rose=0, fell=0, en_high_now=0, state=5, arm=7)
+             en_rose="false", rose=0, fell=0, en_high_now=0, state=5, arm=7, forced_m2=int(access == 1),
+             forced_m4=int(2 <= access <= EN_RUN_AT + 3))
     if access > verify.RELEASE_ACCESSES:
         v.update(stopped_at=0, state=3, en_high_now=1, en_rose="true", rose=500, fell=0)
     elif access >= EN_RUN_AT:
@@ -297,7 +320,7 @@ class Verify(unittest.TestCase):
         return verify.verify(text, image)[1]
 
     def test_every_firmware_line_has_a_format(self):
-        for kind in ["START", "PRE", "ARM", "M2", "SCHEDULE", "LOOP", "LINUX_WAIT", "LINUX_READY", "OLD_DUTY",
+        for kind in ["START", "CLOCK", "PRE", "ARM", "M2", "SCHEDULE", "LOOP", "LINUX_WAIT", "LINUX_READY", "OLD_DUTY",
                      "GAPS", "OWNER_STALL", "SCMI_HOLD_BEGIN", "MONITOR_STALL", "RELEASE_STOP", "SCMI_HOLD_END",
                      "COLLIDE", "UNACKED", "END", "END_BEGIN", "END_RESULT"]:
             self.assertIn(kind, FORMATS)
@@ -311,6 +334,52 @@ class Verify(unittest.TestCase):
         lines, result = verify.verify(boot())
         self.assertEqual(result, "PASS", "\n".join(lines))
         self.assertEqual(lines[-1], "result=PASS")
+
+    def test_the_clock_row_shows_4s_before_prepare_and_s_after(self):
+        for change, why in [({"before_max_us": 20003}, "before prepare: intervals"),
+                            ({"before_min_us": 4999, "before_max_us": 5001}, "before prepare: intervals"),
+                            ({"after_min_us": 19999, "after_max_us": 20001}, "after prepare: intervals"),
+                            ({"before_n": 2}, "before prepare: fewer than 3"),
+                            ({"after_n": 8}, "after prepare: fewer than 9"),
+                            ({"before_en_high": 1}, "EN high before prepare"),
+                            ({"before_offered": 1}, "an arm offered before prepare")]:
+            lines, result = verify.verify(boot(CLOCK=change))
+            self.assertEqual(result, "FAIL", change)
+            self.assertIn(why, "\n".join(lines), change)
+
+    def test_the_normal_window_needs_forty_unforced_releases(self):
+        lines, result = verify.verify(boot(M2=dict(releases=39)))
+        self.assertEqual(result, "FAIL")
+        self.assertIn("fewer than 40 unforced releases", "\n".join(lines))
+
+    def test_an_m4_window_holds_en_no_longer_than_wr_plus_w(self):
+        # W_r + W = 100 + 200 cycles in GOOD; no SLACK on top.
+        self.assertEqual(self.result(boot(changes={("M2", "fault"): {"m4_enable_max": 300}})), "PASS")
+        lines, result = verify.verify(boot(changes={("M2", "fault"): {"m4_enable_max": 301}}))
+        self.assertEqual(result, "FAIL")
+        self.assertIn("EN's SAFE store 301 cycles > W_r + W 300", "\n".join(lines))
+
+    def test_bounds_with_too_few_exercising_rows_are_unproven_not_failed(self):
+        lines, result = verify.verify(boot())
+        report = "\n".join(lines)
+        self.assertEqual(result, "PASS")
+        # GOOD's m4 stops never see EN rise; its collisions all see EN high at the trip.
+        self.assertIn("bound=release_stop_m4 exercised=0 min=5 UNPROVEN", report)
+        self.assertIn("bound=collide_m4 exercised=10 min=5 ok", report)
+        self.assertIn("bound=m4_window exercised=12 min=5 ok", report)
+        self.assertIn("SAFE_VERIFY unproven=release_stop_m4\n", report + "\n")
+        # As on HW 2026-12-04: the m4 hits' captures saw EN low throughout.
+        unseen = boot(COLLIDE=dict(high_samples=0))
+        lines, result = verify.verify(unseen)
+        self.assertEqual(result, "PASS")
+        self.assertIn("bound=collide_m4 exercised=0 min=5 UNPROVEN", "\n".join(lines))
+        self.assertIn("SAFE_VERIFY unproven=release_stop_m4,collide,collide_m4", "\n".join(lines))
+        # Rows whose EN was high when the bound began count; a FAIL among them is still a FAIL.
+        m4 = boot()
+        for rep in range(verify.STOP_REPEATS):
+            for access in (2, 3):
+                m4 = m4.replace(release_stop(access, rep), release_stop(access, rep, en_rose="true", rose=201001, fell=201040))
+        self.assertIn("bound=release_stop_m4 exercised=6 min=5 ok", "\n".join(verify.verify(m4)[0]))
 
     def test_each_broken_row_fails(self):
         for change, row in [
@@ -551,13 +620,25 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.result(edge), "PASS")
         # The old rule's FAIL on HW: a stop after the RUN word whose rise is stamped after `began`.
         self.assertEqual(self.result(good.replace(release_stop(5, 0), release_stop(5, 0, rose=1000, fell=22957))), "PASS")
-        # A report that contradicts the gate's fixed order (each row alone would pass).
+        # A report that contradicts the firmware's declared RUN access (access 5): an EN-first
+        # release would store RUN at access 3 and pass every row's timing.
         released = dict(en_rose="true", rose=1000, fell=22965)
         for name, (access, rep), over, why in (
-                ("before the RUN access", (3, 0), dict(en_run=1, **released), "(access 3) not reported in the order of the stops: accesses [3, 4]"),
-                ("not reported", (7, 2), dict(en_run=0, en_rose="false"), "accesses [7]")):
+                ("before the RUN access", (3, 0), dict(en_run=1, **released), "EN's RUN word stored before a stop at access 3"),
+                ("not reported", (7, 2), dict(en_run=0, en_rose="false"), "EN's RUN word not stored before a stop at access 7")):
             text = good.replace(release_stop(access, rep), release_stop(access, rep, **over))
             self.assertIn(why, "\n".join(verify.verify(text)[0]), name)
+        # Every row moved one access earlier, as an EN-first gate would report: each fails.
+        shifted = good
+        for access in range(3, verify.RELEASE_ACCESSES + 1):
+            for rep in range(verify.STOP_REPEATS):
+                over = dict(en_run=int(access >= EN_RUN_AT - 2), **(released if access >= EN_RUN_AT - 2 else {}))
+                shifted = shifted.replace(release_stop(access, rep), release_stop(access, rep, **over))
+        self.assertEqual(self.result(shifted), "FAIL")
+        # The firmware must declare access 5, and the window must force where the stop says.
+        self.assertIn("EN's RUN access is not 5", "\n".join(verify.verify(good.replace("en_run_access=5", "en_run_access=3"))[0]))
+        moved = good.replace(release_stop(1, 0), release_stop(1, 0, forced_m2=0, forced_m4=1))
+        self.assertIn("a stop at access 1 forced m2=0 m4=1, not at m2", "\n".join(verify.verify(moved)[0]))
 
     def test_every_row_number_comes_once_and_in_order(self):
         lines = boot_lines()
@@ -660,7 +741,9 @@ class Scmi(BootUart):
 
     STEP_MS = 20
 
-    def bench(self, image, failures_ms, commands=(), dmesg=None):
+    AFTER_END = "S1A_SCMI_AFTER_END reads=20 errors=0 over_30ms=0 max_ms=2\n"
+
+    def bench(self, image, failures_ms, commands=(), dmesg=None, scmi_after_end=AFTER_END):
         """A boot of `image` whose UART0 lines arrive STEP_MS apart from 3 s on; UART10 prints
         FAILURE at each of `failures_ms` (ms from 3 s) and the console `commands` [(ms, text)].
         (verify result, report lines)."""
@@ -677,6 +760,8 @@ class Scmi(BootUart):
         d = self.capture(u0, 2.0, uart10=u10)
         for i, record in enumerate(records):
             (d / f"END_{i:08x}.json").write_text(json.dumps(record))
+        if scmi_after_end is not None:
+            (d / "scmi-after-end.txt").write_text(scmi_after_end)
         args = [sys.executable, str(LAB / "verify.py"), "--boot", str(d), "--image", image]
         if dmesg is not None:
             (d / "dmesg.txt").write_text(dmesg)
@@ -701,12 +786,22 @@ class Scmi(BootUart):
             self.assertEqual(result, "result=FAIL", (ms, out))
             self.assertIn("SAFE_VERIFY_FAIL scmi outside the allowed window", out)
 
-    def test_monitor_end_allows_failures_after_its_begin_only(self):
+    def test_scmi_keeps_serving_after_a_core_ends(self):
+        # The core that serves SCMI keeps serving from its park: no failure is allowed after
+        # SAFE_END_BEGIN, and the runner's reads after the end must all be answered.
         begin = self.at("monitor-panic", "SAFE_END_BEGIN")
-        self.assertEqual(self.bench("monitor-panic", [begin, begin + 60_000])[0], "result=PASS")
-        self.assertEqual(self.bench("monitor-panic", [begin - 1])[0], "result=FAIL")
-        # The owner core does not serve SCMI: no window.
-        self.assertEqual(self.bench("owner-panic", [self.at("owner-panic", "SAFE_END_BEGIN") + 5])[0], "result=FAIL")
+        for image in ("monitor-panic", "owner-panic"):
+            result, out = self.bench(image, [])
+            self.assertEqual(result, "result=PASS", out)
+            self.assertIn("SAFE_VERIFY scmi after_end=ok reads=20 errors=0", out)
+        self.assertEqual(self.bench("monitor-panic", [begin + 5])[0], "result=FAIL")
+        for record, why in (("S1A_SCMI_AFTER_END reads=19 errors=0 over_30ms=0 max_ms=2\n", "reads=19"),
+                            ("S1A_SCMI_AFTER_END reads=20 errors=1 over_30ms=0 max_ms=2\n", "reads=20 errors=1"),
+                            ("S1A_SCMI_AFTER_END reads=20 errors=0 over_30ms=1 max_ms=31\n", "reads=20 errors=0 over_30ms=1"),
+                            (None, "no record")):
+            result, out = self.bench("monitor-panic", [], scmi_after_end=record)
+            self.assertEqual(result, "result=FAIL", record)
+            self.assertIn(f"after_end=FAIL {why}", out)
 
     def test_console_output_is_not_linux_s_own_line_and_dmesg_must_agree(self):
         begin = self.at("full", "SAFE_SCMI_HOLD_BEGIN")

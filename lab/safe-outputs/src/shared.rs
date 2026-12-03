@@ -67,6 +67,8 @@ pub const OP_CAPTURE_NEXT: u32 = 8;
 /// observed_until, samples, max_gap_us (from the last sample before the trip on), high_samples,
 /// last_high_at, release_ran, release_entry, release_end]` (whether a release window ran, its tick's entry and its end, TIMER µs).
 pub const OP_ARM_TRIP: u32 = 9;
+/// `OP_ARM_TRIP` for the normal window: its capture's gaps are not the collisions'.
+pub const OP_ARM_CONTENDED: u32 = 13;
 /// How long `OP_ARM_TRIP` samples EN after its trip: 6S.
 pub const COLLIDE_WATCH_US: u32 = 30_000;
 /// While Armed: wait for proc0 to stop (`ready`, then `stimulus_at`), trip, then store EN's RUN

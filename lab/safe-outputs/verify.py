@@ -20,8 +20,13 @@ of the allowed words where they are text, before anything else is judged; a line
 not is FAIL. The rows must come complete and in order (every repetition, access and collision
 number, increasing request numbers). A row that could not show what it tests (a capture with
 too long a gap, fewer than MIN_M4_HITS collisions after a release's RUN words) is UNDECIDED,
-never PASS. The collisions' sweep is recomputed from their calibration rows. Prints
-one `SAFE_VERIFY` line per row kind and `result=PASS|UNDECIDED|FAIL` last; exit 0 on PASS only.
+never PASS. The collisions' sweep is recomputed from their calibration rows.
+
+A bound is exercised by a row whose data could have broken it (EXERCISED: EN was high when the
+bound's interval began). A bound exercised by fewer rows than its minimum is UNPROVEN: named
+in `SAFE_VERIFY unproven=`, never claimed, and it does not turn a PASS into anything else
+(HW-BOUNDS §2). Prints one `SAFE_VERIFY` line per row kind and per bound, and
+`result=PASS|UNDECIDED|FAIL` last; exit 0 on PASS only.
 """
 import argparse
 import json
@@ -71,6 +76,18 @@ STATES = {"Off": 0, "Idle": 1, "Preparing": 2, "Armed": 3, "Exhausted": 4, "Bloc
 REASON = {"Latch": 3, "Conditions": 4, "PinAudit": 6}
 CORE_STATE = {"Panicked": 4, "Fault": 5}
 RELEASE_ACCESSES = 11
+# The access that stores EN's RUN word with one output (`gate::release`: two latch reads, the
+# output's CTRL store and readback, then EN), as SAFE_START declares it. The window re-reads the
+# latches at EN_RUN_ACCESS + 3 and + 4 (after EN's readback and the DSB): a stop at access 1
+# leaves the second latch read after the stall (m2), a stop from 2 to EN_RUN_ACCESS + 3 leaves a
+# re-read after it (m4), a later stop neither.
+EN_RUN_ACCESS = 5
+# Unforced releases of the normal window that give W_r: if a later window is no longer than the
+# n before it with equal chance, it exceeds their maximum with probability <= 1/(n + 1): 2.4 %.
+MIN_RELEASES = 40
+# The monitor's ticks timed before platform::prepare (period 4S on XOSC) and after it (S).
+CLOCK_BEFORE_INTERVALS = 3
+CLOCK_AFTER_INTERVALS = 9
 # proc1 stamps a sample with TIMER before it reads the pads: a rise is stamped at most 1 µs
 # before the TIMER word in which it happened.
 STAMP_BEFORE_LEVEL_US = 1
@@ -97,18 +114,22 @@ TERMINAL = {
 # The fields of each line, as the firmware prints them; every one is mandatory and an integer
 # (or true/false), or one of the words TEXT_FIELDS allows. lab/test_safe_outputs.py compares them with the firmware.
 FIELDS = {
-    "START": "clk_hz s_us p_us",
+    "START": "clk_hz s_us p_us en_run_access",
+    "CLOCK": "before_ticks before_n before_min_us before_max_us before_en_high before_offered after_ticks after_n "
+             "after_min_us after_max_us",
     "PRE": "samples en_high out_high state arm",
     "ARM": "req armed arm to_armed_us samples en_low out_with_en trip_at blocked fell reason code",
     "M2": "window req counter wr_stamp_min wr_stamp_max w_stamp_min w_stamp_max window_id m_window monitor_ticks "
           "monitor_missed m_max_us m_early_us b_window backstop_ticks backstop_missed m_prime_max_us "
-          "m_prime_early_us r_window releases wr_min wr_max forced_m2 forced_m4 w_sram_n w_sram_min w_sram_max "
+          "m_prime_early_us r_window releases wr_min wr_max forced_m2 m2_max forced_m4 m4_max m4_enable_max w_sram_n "
+          "w_sram_min w_sram_max "
           "w_isram_n w_isram_min w_isram_max",
     "OLD_DUTY": "rep first present_req present_samples present_en_high present_out present_gap_us blocked "
                 "capture_req second rose samples out_with_en gap_us rise_at",
     "OWNER_STALL": "rep arm req done began ended fell en_high_now state state_arm reason",
     "MONITOR_STALL": "rep arm began ended fell state_at_resume next_state next_arm",
-    "RELEASE_STOP": "access rep settled stopped_at en_run began ended en_rose rose fell en_high_now state arm",
+    "RELEASE_STOP": "access rep settled stopped_at en_run forced_m2 forced_m4 began ended en_rose rose fell en_high_now "
+                    "state arm",
     "COLLIDE": "n req delay_us aim_us lo_us hi_us seed offset_us arm asked_at trip_at observed_from observed_until "
                "samples max_gap_us high_samples last_high_at release_ran release_entry release_end forced_m2 forced_m4 "
                "state arm_after",
@@ -137,7 +158,7 @@ LINE = re.compile(r"SAFE_([A-Z0-9_]+)((?: [a-z_0-9]+=\S+)*)\s*$")
 
 def expected_rows(image):
     """[(kind, key)] in the order the image logs them; key is the row's repetition number."""
-    rows = [("START", None), ("PRE", None), ("ARM", None), ("M2", "normal"), ("SCHEDULE", "normal"), ("LOOP", None),
+    rows = [("START", None), ("CLOCK", None), ("PRE", None), ("ARM", None), ("M2", "normal"), ("SCHEDULE", "normal"), ("LOOP", None),
             ("LINUX_WAIT", None), ("LINUX_READY", None)]
     if image != "full":
         return rows + [("END_BEGIN", None), ("END_RESULT", None)]
@@ -225,8 +246,10 @@ class Bounds:
         self.m = num(m2, "m_max_us")
         self.m_prime = num(m2, "m_prime_max_us")
         # Upper bounds: the stamps' own cycles stay in.
-        self.w = us(max(num(m2, "w_sram_max"), num(m2, "w_isram_max")))
-        self.wr = us(num(m2, "wr_max"))
+        self.w_cycles = max(num(m2, "w_sram_max"), num(m2, "w_isram_max"))
+        self.wr_cycles = num(m2, "wr_max")
+        self.w = us(self.w_cycles)
+        self.wr = us(self.wr_cycles)
         self.w_net = us(max(num(m2, "w_sram_max"), num(m2, "w_isram_max")) - num(m2, "w_stamp_min"))
         self.wr_net = us(num(m2, "wr_max") - num(m2, "wr_stamp_min"))
 
@@ -298,7 +321,7 @@ def judge_m2(f, window, j, drift=None):
     else:
         j.need(num(f, "m_max_us") <= MONITOR_DELAY_BUDGET_US,
                "M exceeds MONITOR_DELAY_BUDGET_US, which the preparation time assumes")
-    j.need(num(f, "releases") >= 3, "fewer than 3 releases")
+    j.need(num(f, "releases") >= MIN_RELEASES, f"fewer than {MIN_RELEASES} unforced releases")
     # W and W_r are SysTick stamps (RP1 has no DWT cycle counter; `malformed` checked the
     # counter's name); a window must be longer than an empty stamp pair of its core, which it
     # includes.
@@ -405,15 +428,56 @@ def judge_sweep(rows, j):
     return m2, m4, sweep
 
 
-def judge_release_order(rows, j):
-    """The stops as a whole: the release stores EN's RUN word at one fixed access (the gate's
-    order), so every stop from the first that reports it on reports it, and none before."""
-    stops = [f for k, f in rows if k == "RELEASE_STOP" and num(f, "access") <= RELEASE_ACCESSES]
-    after = [num(f, "access") for f in stops if num(f, "en_run")]
-    if after:
-        place = min(after)
-        disagree = sorted({num(f, "access") for f in stops if (num(f, "access") >= place) != bool(num(f, "en_run"))})
-        j.need(not disagree, f"EN's RUN word (access {place}) not reported in the order of the stops: accesses {disagree}")
+def forced_at(access):
+    """Where a release stopped after `access` forces: "m2", "m4" or None (EN_RUN_ACCESS)."""
+    if access == 1:
+        return "m2"
+    return "m4" if 2 <= access <= EN_RUN_ACCESS + 3 else None
+
+
+def en_high_at_trip(f):
+    """A collision row's capture saw EN high at or after its trip."""
+    return num(f, "high_samples") > 0 and since(num(f, "last_high_at"), num(f, "trip_at")) >= 0
+
+
+# The bounds, the rows that exercise each (EN was high when the bound's interval began, so the
+# row could have broken it), and how many must. One row for the single-row bounds; five
+# otherwise: if a fault showed in at least half of the exercising rows, five would all miss it
+# with probability 2^-5 = 3 %.
+EXERCISED = {
+    "trip": ("ARM", 1, lambda f: num(f, "armed") == 1 and num(f, "en_low") == 0),
+    "clock": ("CLOCK", 1, lambda f: num(f, "before_n") >= CLOCK_BEFORE_INTERVALS),
+    "owner_stall": ("OWNER_STALL", 5, lambda f: num(f, "arm") != 0 and since(num(f, "fell"), num(f, "began")) >= 0),
+    "monitor_stall": ("MONITOR_STALL", 5, lambda f: num(f, "arm") != 0 and since(num(f, "fell"), num(f, "began")) >= 0),
+    "release_stop_backstop": ("RELEASE_STOP", 5, lambda f: num(f, "access") <= RELEASE_ACCESSES and num(f, "en_run")
+                              and num(f, "en_rose")),
+    "release_stop_m4": ("RELEASE_STOP", 5, lambda f: num(f, "access") <= RELEASE_ACCESSES and not num(f, "en_run")
+                        and num(f, "en_rose")),
+    "collide": ("COLLIDE", 5, lambda f: en_high_at_trip(f)),
+    "collide_m4": ("COLLIDE", 5, lambda f: num(f, "forced_m4") and en_high_at_trip(f)),
+    "unacked": ("UNACKED", 5, lambda f: num(f, "arm") != 0),
+    "end": ("END_RESULT", 1, lambda f: num(f, "ended_core") in (0, 1)),
+    # The fault window's m4 windows, inside RP1 (SAFE_M2 window=fault forced_m4).
+    "m4_window": ("M2", 5, None),
+}
+
+
+# The bounds a terminal image has rows for; the full image has all others.
+TERMINAL_BOUNDS = ("trip", "clock", "end")
+
+
+def exercised(rows, image):
+    """[(bound, exercised, minimum)] of the bounds this image has rows for."""
+    out = []
+    for bound, (kind, minimum, by) in EXERCISED.items():
+        has_rows = bound in TERMINAL_BOUNDS if image != "full" else bound != "end"
+        if has_rows:
+            if bound == "m4_window":
+                n = sum(num(f, "forced_m4") for k, f in rows if k == "M2" and f["window"] == "fault")
+            else:
+                n = sum(1 for k, f in rows if k == kind and by(f))
+            out.append((bound, n, minimum))
+    return out
 
 
 def judge_row(kind, f, b, image):
@@ -422,6 +486,15 @@ def judge_row(kind, f, b, image):
     need, decide = j.need, j.decide
     if kind == "START":
         need(num(f, "clk_hz") == CLK_HZ and num(f, "s_us") == S_US and num(f, "p_us") == P_US, "declaration")
+        need(num(f, "en_run_access") == EN_RUN_ACCESS, f"EN's RUN access is not {EN_RUN_ACCESS}")
+    elif kind == "CLOCK":
+        # Both SysTicks count 200 MHz cycles: 4S on XOSC before prepare, S after the switch.
+        for when, period, least in (("before", 4 * S_US, CLOCK_BEFORE_INTERVALS), ("after", S_US, CLOCK_AFTER_INTERVALS)):
+            need(num(f, f"{when}_n") >= least, f"{when} prepare: fewer than {least} intervals")
+            need(period - ANCHOR_US <= num(f, f"{when}_min_us") <= num(f, f"{when}_max_us") <= period + ANCHOR_US,
+                 f"{when} prepare: intervals {f[f'{when}_min_us']}..{f[f'{when}_max_us']} us are not {period} us")
+        need(num(f, "before_en_high") == 0, "EN high before prepare")
+        need(num(f, "before_offered") == 0, "an arm offered before prepare")
     elif kind == "PRE":
         need(num(f, "samples") >= 1000, "samples")
         need(num(f, "en_high") == 0, "EN high before the first arm")
@@ -437,6 +510,12 @@ def judge_row(kind, f, b, image):
         need(num(f, "reason") == REASON["Latch"] and num(f, "code") == TRIP_CODE, "trip record")
     elif kind == "M2":
         judge_m2(f, f["window"], j, b.drift_us() if f["window"] == "normal" else None)
+        if f["window"] == "fault":
+            # An m4 window held EN's RUN word from its start to its store of EN's SAFE word at
+            # most; the m4 rows' bound W_r + W must cover that, without SLACK.
+            need(num(f, "m4_enable_max") <= b.wr_cycles + b.w_cycles,
+                 f"m4 window start to EN's SAFE store {f['m4_enable_max']} cycles > W_r + W "
+                 f"{b.wr_cycles + b.w_cycles}")
     elif kind == "SCHEDULE":
         if f["window"] == "normal":
             drift = b.drift_us()
@@ -483,7 +562,14 @@ def judge_row(kind, f, b, image):
         need(num(f, "settled") == 1, "no release")
         if access > RELEASE_ACCESSES:
             need(num(f, "stopped_at") == 0 and num(f, "state") == STATES["Armed"], "control did not release")
+            need(num(f, "forced_m2") == num(f, "forced_m4") == 0, "control forced")
         else:
+            # The gate's order fixes what was stored before the stall and where the window forces.
+            need(num(f, "en_run") == int(access >= EN_RUN_ACCESS),
+                 f"EN's RUN word {'not ' if access >= EN_RUN_ACCESS else ''}stored before a stop at access {access}")
+            where = forced_at(access)
+            need((num(f, "forced_m2"), num(f, "forced_m4")) == (int(where == "m2"), int(where == "m4")),
+                 f"a stop at access {access} forced m2={f['forced_m2']} m4={f['forced_m4']}, not at {where}")
             need(num(f, "en_high_now") == 0, "EN high after")
             need(num(f, "stopped_at") == access, "stall at another access")
             need(num(f, "state") == STATES["Blocked"], "released after the stall")
@@ -602,10 +688,6 @@ def verify(text, image="full"):
         undecided["COLLIDE"] += [f"sweep: {why}" for why in j.undecided]
         extra["COLLIDE"] = (f" hits_m2={m2} hits_m4={m4} min_m4={MIN_M4_HITS} aim_us={sweep.aim} "
                             f"offsets_us={sweep.lo}..{sweep.hi} seed={sweep.seed}")
-    if image == "full" and seen["RELEASE_STOP"]:
-        j = Judge()
-        judge_release_order(rows, j)
-        failed["RELEASE_STOP"] += [f"order: {why}" for why in j.why]
     for kind in sorted({k for k, _ in want} | set(seen)):
         n, expected = seen[kind], sum(1 for k, _ in want if k == kind)
         row_ok = n == expected and not failed[kind]
@@ -616,6 +698,12 @@ def verify(text, image="full"):
                    f"undecided={len(undecided[kind])}{extra.get(kind, '')} pass={int(state == 1)}")
         out.extend(f"SAFE_VERIFY_FAIL row={kind} {reason}" for reason in failed[kind][:5])
         out.extend(f"SAFE_VERIFY_UNDECIDED row={kind} {reason}" for reason in undecided[kind][:5])
+    unproven = []
+    for bound, n, minimum in exercised(rows, image):
+        out.append(f"SAFE_VERIFY bound={bound} exercised={n} min={minimum} {'ok' if n >= minimum else 'UNPROVEN'}")
+        if n < minimum:
+            unproven.append(bound)
+    out.append(f"SAFE_VERIFY unproven={','.join(unproven) or 'none'}")
     result = "FAIL" if failed_any else ("UNDECIDED" if undecided_any else "PASS")
     out.append(f"result={result}")
     return out, result
@@ -706,8 +794,8 @@ def console_ranges(boot):
 def judge_scmi(boot, image, dmesg=None):
     """(report lines, ok): every SCMI failure Linux printed on UART10 in this boot was received
     where the image allows one: between SAFE_SCMI_HOLD_BEGIN and SAFE_SCMI_HOLD_END +
-    SCMI_TAIL_NS (full image), after SAFE_END_BEGIN (images that end the monitor core, which
-    serves SCMI), nowhere else. With `dmesg` (the runner's final `dmesg`), the kernel's log
+    SCMI_TAIL_NS (full image), nowhere else: SCMI keeps serving after the end of the core that
+    serves it (docs/safety.md §3). With `dmesg` (the runner's final `dmesg`), the kernel's log
     holds no SCMI failure that UART10 did not show."""
     u0, u10 = received(boot, 0), received(boot, 1)
     for port, got in ((0, u0), (1, u10)):
@@ -726,14 +814,16 @@ def judge_scmi(boot, image, dmesg=None):
     if image == "full":
         begin, end = at(r"SAFE_SCMI_HOLD_BEGIN "), at(r"SAFE_SCMI_HOLD_END\s*$")
         windows = [(begin[0], end[0] + SCMI_TAIL_NS)] if len(begin) == len(end) == 1 else []
-    elif TERMINAL[image][1] == 0:
-        windows = [(ns, float("inf")) for ns in at(r"SAFE_END_BEGIN ")[:1]]
     else:
         windows = []
     outside = [(ns, line) for ns, line in failures if not any(a <= ns <= b for a, b in windows)]
     out = [f"SAFE_VERIFY scmi failures={len(failures)} outside_allowed={len(outside)} windows={len(windows)}"]
     out += [f"SAFE_VERIFY_FAIL scmi outside the allowed window: {line!r}" for _, line in outside[:5]]
     ok = not outside
+    if image != "full":
+        answered, why = scmi_after_end(boot)
+        out.append(f"SAFE_VERIFY scmi after_end={'ok' if answered else 'FAIL'} {why}")
+        ok = ok and answered
     if dmesg is not None:
         try:
             logged = sum(1 for line in Path(dmesg).read_text(errors="replace").splitlines()
@@ -745,6 +835,26 @@ def judge_scmi(boot, image, dmesg=None):
             out.append(f"SAFE_VERIFY_FAIL scmi dmesg has {logged} failures, UART10 showed {len(failures)}")
         ok = ok and logged == len(failures)
     return out, ok
+
+
+# The runner's reads of an SCMI clock's rate after SAFE_END_RESULT (one SCMI request per read).
+SCMI_AFTER_END = re.compile(r"^S1A_SCMI_AFTER_END reads=(\d+) errors=(\d+) over_30ms=(\d+) max_ms=(\d+)\s*$", re.M)
+SCMI_AFTER_END_READS = 20
+
+
+def scmi_after_end(boot):
+    """(ok, why): after the image ended a core, Linux's SCMI requests were answered: the runner's
+    record (scmi-after-end.txt) has SCMI_AFTER_END_READS reads or more, none failed and none took
+    Linux's SCMI timeout."""
+    try:
+        found = SCMI_AFTER_END.findall((Path(boot) / "scmi-after-end.txt").read_text(errors="replace"))
+    except OSError as error:
+        return False, f"no record: {error.strerror}"
+    if len(found) != 1:
+        return False, f"{len(found)} result lines"
+    reads, errors, over, slowest = map(int, found[0])
+    ok = reads >= SCMI_AFTER_END_READS and errors == 0 and over == 0
+    return ok, f"reads={reads} errors={errors} over_30ms={over} max_ms={slowest}"
 
 
 def main():

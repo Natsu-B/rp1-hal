@@ -83,6 +83,7 @@ fn one_shot(safe: &mut Safe<Motor>, gaps: &mut [Gaps; 2], seq: u32, op: u32) {
             let collide = &mut gaps[CAPTURE_COLLIDE as usize];
             publish(seq, &arm_then_trip(safe, collide, arg));
         }
+        OP_ARM_CONTENDED => publish(seq, &arm_then_trip(safe, &mut Gaps::default(), arg)),
         OP_UNACKED => publish(seq, &unacked(safe, seq)),
         OP_LOOP_CYCLES => publish(seq, &loop_cycles(safe)),
         OP_GAPS => publish(seq, &gaps[arg as usize & 1].words()),

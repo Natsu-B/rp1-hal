@@ -5,10 +5,12 @@
 //! samples those pads. proc0 runs the rows by itself after boot and logs one `SAFE_*` line per
 //! result on UART0; `verify.py` judges the lines.
 //!
-//! Windows: `normal` (arms, drives and trips only) gives M, M', W_r and W, the ticks against
-//! SysTick (`schedule`) and the turn of proc1's collision capture (`loop`); `fault` holds every
-//! stimulus row and is reported, not used for bounds. `gaps` reports how far apart proc1's
-//! capture samples were. Rows: `pre`, `arm`, `old_duty`,
+//! Before `platform::prepare`, `clock` times the monitor's ticks while clk_sys is XOSC (period
+//! 4S, no arm offered) and right after the switch (S). Windows: `normal` (arms, drives and
+//! trips only; half of its arms released while proc1 runs its capture loop) gives M, M', W_r and
+//! W, the ticks against SysTick (`schedule`) and the turn of proc1's collision capture (`loop`);
+//! `fault` holds every stimulus row and is reported, not used for bounds. `gaps` reports how
+//! far apart proc1's capture samples were. Rows: `pre`, `arm`, `old_duty`,
 //! `owner_stall` / `monitor_stall` (PRIMASK), `release_stop` (the monitor stopped after each
 //! access of the release window), `collide` (a trip racing the release), `unacked` (the monitor
 //! stopped with an unacknowledged trip). With an `end-*` feature the image ends with one
@@ -20,6 +22,7 @@
 mod owner;
 mod shared;
 mod sweep;
+mod ticks;
 
 use core::sync::atomic::{
     AtomicU32,
@@ -53,23 +56,47 @@ const LINUX_READY_MAGIC: u32 = u32::from_le_bytes(*b"LNXU");
 const LINUX_WAIT_US: u32 = 600_000_000;
 /// Accesses in the release window with one output (`gate::release`, m2..m4).
 const RELEASE_ACCESSES: u32 = 11;
+/// The access of the release window that stores EN's RUN word: after the two latch reads and
+/// each output's CTRL store and readback (`gate::release`).
+const EN_RUN_ACCESS: u32 = 2 + 2 + 1;
 const REPEATS: u32 = 20;
 const STOP_REPEATS: u32 = 3;
-const NORMAL_ARMS: u32 = 4;
+/// The normal window's arms besides the first: plain ones, and as many released while proc1
+/// runs its collision capture, whose APB reads race the window as in the fault window's
+/// collisions. With the first arm, 41 windows give W_r (HW-BOUNDS §1).
+const NORMAL_ARMS: u32 = 20;
+const NORMAL_CONTENDED: u32 = 20;
+/// How long the monitor's ticks are timed before `platform::prepare` (at least four intervals
+/// of 4S) and after it (ten of S).
+const BEFORE_PREPARE_US: u32 = 120_000;
+const AFTER_PREPARE_US: u32 = 60_000;
 /// `Stats::window` values.
 const NORMAL: u32 = 1;
 const FAULT: u32 = 2;
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
-    let sys = rp1::platform::prepare(&mut core, p.platform)
-        .and_then(|prepared| prepared.start())
-        .unwrap();
+    let (before, en_high, offered) = before_prepare(&p.safety);
+    let prepared = rp1::platform::prepare(&mut core, p.platform).unwrap();
+    let after = ticks::watch(AFTER_PREPARE_US, || {});
+    let sys = prepared.start().unwrap();
     let _en = p.pins.gpio23.into_input();
     let _out = p.pins.gpio22.into_input();
     log!(
-        "SAFE_START clk_hz={} s_us={S} p_us={P}\n",
+        "SAFE_START clk_hz={} s_us={S} p_us={P} en_run_access={EN_RUN_ACCESS}\n",
         sys.clocks.sys().raw()
+    )
+    .ok();
+    log!(
+        "SAFE_CLOCK before_ticks={} before_n={} before_min_us={} before_max_us={} before_en_high={en_high} before_offered={offered} after_ticks={} after_n={} after_min_us={} after_max_us={}\n",
+        before.ticks,
+        before.n,
+        before.min_us,
+        before.max_us,
+        after.ticks,
+        after.n,
+        after.min_us,
+        after.max_us
     )
     .ok();
     // A word left by an earlier boot must not count as this boot's Linux.
@@ -136,6 +163,21 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     loop {
         rows.observer.sample();
     }
+}
+
+/// The monitor's ticks while clk_sys is still XOSC, and the turns that saw EN's pad high or the
+/// state offering, preparing or armed. EN is read at its own pad: the loopback pads are set up
+/// only after `prepare`.
+fn before_prepare(reporter: &rp1_hal::safety::Reporter) -> (ticks::Intervals, u32, u32) {
+    let (mut en_high, mut offered) = (0, 0);
+    let intervals = ticks::watch(BEFORE_PREPARE_US, || {
+        en_high += u32::from(read(0x400e_0008) & (1 << 13) != 0);
+        offered += u32::from(matches!(
+            reporter.state().state,
+            State::Idle | State::Preparing | State::Armed
+        ));
+    });
+    (intervals, en_high, offered)
 }
 
 #[entry(proc1)]
@@ -276,11 +318,18 @@ impl Rows {
         self.mode(QUIET, 0);
     }
 
-    /// The normal window: arms that drive and end in the owner's trip, nothing injected.
+    /// The normal window: arms that drive and end in the owner's trip, nothing injected. In
+    /// half of them proc1 runs its collision capture from asking until 6S after a trip 3S after
+    /// asking, so their windows race its APB reads.
     fn normal_load(&mut self) {
         for _ in 0..NORMAL_ARMS {
             self.armed(ARM_DRIVE, owner::PERIOD_TICKS / 2);
             self.watch(300_000, |_| false);
+            self.settle_blocked();
+        }
+        for _ in 0..NORMAL_CONTENDED {
+            let seq = self.request(OP_ARM_CONTENDED, sweep::AIM_DELAY_US);
+            self.result(seq, 4_000_000);
             self.settle_blocked();
         }
     }
@@ -299,7 +348,7 @@ impl Rows {
         // The monitor stamps W_r on this core, proc1 stamps W: each with its own pair cost.
         let wr_stamp = rp1_hal::safety::lab::stamp_pair_cost();
         log!(
-            "SAFE_M2 window={window} req={seq} counter=systick_cvr wr_stamp_min={} wr_stamp_max={} w_stamp_min={} w_stamp_max={} window_id={} m_window={} monitor_ticks={} monitor_missed={} m_max_us={} m_early_us={} b_window={} backstop_ticks={} backstop_missed={} m_prime_max_us={} m_prime_early_us={} r_window={} releases={} wr_min={} wr_max={} forced_m2={} forced_m4={} w_sram_n={} w_sram_min={} w_sram_max={} w_isram_n={} w_isram_min={} w_isram_max={}\n",
+            "SAFE_M2 window={window} req={seq} counter=systick_cvr wr_stamp_min={} wr_stamp_max={} w_stamp_min={} w_stamp_max={} window_id={} m_window={} monitor_ticks={} monitor_missed={} m_max_us={} m_early_us={} b_window={} backstop_ticks={} backstop_missed={} m_prime_max_us={} m_prime_early_us={} r_window={} releases={} wr_min={} wr_max={} forced_m2={} m2_max={} forced_m4={} m4_max={} m4_enable_max={} w_sram_n={} w_sram_min={} w_sram_max={} w_isram_n={} w_isram_min={} w_isram_max={}\n",
             wr_stamp.0,
             wr_stamp.1,
             w[6],
@@ -320,7 +369,10 @@ impl Rows {
             r.min_cycles.load(Relaxed),
             r.max_cycles.load(Relaxed),
             r.forced_m2.load(Relaxed),
+            r.m2_max_cycles.load(Relaxed),
             r.forced_m4.load(Relaxed),
+            r.m4_max_cycles.load(Relaxed),
+            r.m4_enable_max_cycles.load(Relaxed),
             w[0],
             w[1],
             w[2],
@@ -485,6 +537,8 @@ impl Rows {
         STATS.stopped_at.store(0, Relaxed);
         STATS.stopped_after_run.store(0, Relaxed);
         STATS.stop_after.store(access, Relaxed);
+        let r = &STATS.releases;
+        let (m2, m4) = (r.forced_m2.load(Relaxed), r.forced_m4.load(Relaxed));
         let rose_before = MAILBOX.observer.rose.load(Relaxed);
         self.mode(ARM_DRIVE, owner::PERIOD_TICKS / 2);
         // This thread is frozen with the monitor core during the stall; the next offer is 1 s
@@ -502,9 +556,11 @@ impl Rows {
         // Raw TIMER words (µs, low 32 bits): the verifier places EN's last rise and fall
         // against the stall; `en_run` says whether EN's RUN word was stored before it.
         log!(
-            "SAFE_RELEASE_STOP access={access} rep={rep} settled={settled} stopped_at={} en_run={} began={} ended={} en_rose={} rose={} fell={} en_high_now={} state={} arm={}\n",
+            "SAFE_RELEASE_STOP access={access} rep={rep} settled={settled} stopped_at={} en_run={} forced_m2={} forced_m4={} began={} ended={} en_rose={} rose={} fell={} en_high_now={} state={} arm={}\n",
             STATS.stopped_at.load(Relaxed),
             STATS.stopped_after_run.load(Relaxed),
+            r.forced_m2.load(Relaxed).wrapping_sub(m2),
+            r.forced_m4.load(Relaxed).wrapping_sub(m4),
             STATS.stall_began.load(Relaxed),
             STATS.stall_ended.load(Relaxed),
             MAILBOX.observer.rose.load(Relaxed) != rose_before,

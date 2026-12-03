@@ -53,15 +53,23 @@ impl Ticks {
     }
 }
 
-/// The monitor's releases in the current window (W_r, SysTick cycles, with the stamps' cost).
+/// The monitor's releases in the current window (SysTick cycles, with the stamps' cost). A
+/// window without a stall is counted once: as W_r if it forced nothing, else by where it forced.
 pub struct Releases {
     pub window: AtomicU32,
+    /// Windows that forced nothing (W_r).
     pub count: AtomicU32,
     pub min_cycles: AtomicU32,
     pub max_cycles: AtomicU32,
-    /// Releases whose PRIMASK window forced the pins (a report seen at m2 or m4).
+    /// Windows that forced the pins at m2 (a report seen before the RUN words) and at m4
+    /// (after them), and the longest of each.
     pub forced_m2: AtomicU32,
+    pub m2_max_cycles: AtomicU32,
     pub forced_m4: AtomicU32,
+    pub m4_max_cycles: AtomicU32,
+    /// The longest time from an m4 window's start to its store of EN's SAFE word: the most
+    /// that EN's RUN word can have stood inside a window.
+    pub m4_enable_max_cycles: AtomicU32,
     /// The last release window: TIMER µs of its tick's entry and of its end, and the windows
     /// so far (never restarted), for the owner to place its trips.
     pub entry_us: AtomicU32,
@@ -102,7 +110,10 @@ pub static STATS: Stats = Stats {
         min_cycles: AtomicU32::new(0),
         max_cycles: AtomicU32::new(0),
         forced_m2: AtomicU32::new(0),
+        m2_max_cycles: AtomicU32::new(0),
         forced_m4: AtomicU32::new(0),
+        m4_max_cycles: AtomicU32::new(0),
+        m4_enable_max_cycles: AtomicU32::new(0),
         entry_us: AtomicU32::new(0),
         end_us: AtomicU32::new(0),
         windows: AtomicU32::new(0),
@@ -166,11 +177,17 @@ pub fn stamp_pair_cost() -> (u32, u32) {
     (min, max)
 }
 
-/// At a tick's entry: `which` 0 = monitor, 1 = backstop.
+/// At a tick's entry: `which` 0 = monitor, 1 = backstop. Only the stamps are inline; the
+/// bookkeeping runs from resident SRAM, out of the handlers' ISRAM.
 #[inline(always)]
 pub(super) fn on_tick(which: usize, period_us: u32) {
     let entry = stamp();
     let now = super::io::now_us();
+    record_tick(which, period_us, entry, now);
+}
+
+#[rp1_rt::resident]
+fn record_tick(which: usize, period_us: u32, entry: u32, now: u64) {
     // The counter wrapped to RELOAD at the due time and counts down since.
     let latency = (crate::read(SYST_RVR).wrapping_sub(entry)) & 0x00ff_ffff;
     let t = &STATS.ticks[which];
@@ -225,6 +242,19 @@ pub(super) fn on_tick(which: usize, period_us: u32) {
         .store(t.ticks.load(Relaxed).wrapping_add(1), Relaxed);
 }
 
+/// The calling core's tick count (the monitor's on its core) and the TIMER µs at its last tick's
+/// entry, read without a tick in between. From the thread.
+pub fn last_tick(which: usize) -> (u32, u32) {
+    let ticks = &STATS.ticks[which].ticks;
+    loop {
+        let count = ticks.load(Relaxed);
+        let (_, entry_us) = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ENTRY)) };
+        if ticks.load(Relaxed) == count {
+            return (count, entry_us);
+        }
+    }
+}
+
 /// At a tick's end: its span from [`on_tick`].
 #[inline(always)]
 pub(super) fn tick_end(which: usize) {
@@ -260,6 +290,8 @@ pub(super) struct Release {
     /// A RUN word was stored in this window, and a SAFE word of EN after it or before it.
     run: bool,
     forced: Option<bool>,
+    /// The stamp of the store of EN's SAFE word that forced after the RUN words (m4).
+    enable_forced: u32,
     /// The lab stalled this window: it is no W_r.
     stalled: bool,
 }
@@ -270,6 +302,7 @@ impl Release {
             accesses: 0,
             run: false,
             forced: None,
+            enable_forced: 0,
             stalled: false,
         }
     }
@@ -295,36 +328,61 @@ impl Release {
     pub(super) fn stored(&mut self, value: u32, enable: rp1_proto::safety::gate::SafePin) {
         if self.began.is_some() {
             if value == enable.safe_ctrl() {
+                if self.forced.is_none() && self.run {
+                    self.enable_forced = stamp();
+                }
                 self.forced.get_or_insert(self.run);
             } else if value == enable.run_ctrl() {
                 self.run = true;
             }
         }
     }
-    /// Before `unmask()`: the window ends (m4). A window with an injected stall is no W_r.
+    /// Before `unmask()`: the window ends (m4), stamped before its bookkeeping, which runs from
+    /// resident SRAM. A window with an injected stall is no W_r.
     #[inline(always)]
     pub(super) fn end(&mut self) {
-        let Some(began) = self.began.take() else {
-            return;
-        };
-        let r = &STATS.releases;
-        fresh_window(
-            &r.window,
-            &[
-                &r.count,
-                &r.min_cycles,
-                &r.max_cycles,
-                &r.forced_m2,
-                &r.forced_m4,
-            ],
-        );
-        match self.forced {
-            Some(true) => r.forced_m4.store(r.forced_m4.load(Relaxed) + 1, Relaxed),
-            Some(false) => r.forced_m2.store(r.forced_m2.load(Relaxed) + 1, Relaxed),
-            None => {}
+        let ended = stamp();
+        if let Some(began) = self.began.take() {
+            record_release(self, began, ended);
         }
-        if !self.stalled {
-            let window = elapsed(began, stamp());
+    }
+}
+
+#[rp1_rt::resident]
+fn record_release(release: &Release, began: u32, ended: u32) {
+    let r = &STATS.releases;
+    fresh_window(
+        &r.window,
+        &[
+            &r.count,
+            &r.min_cycles,
+            &r.max_cycles,
+            &r.forced_m2,
+            &r.m2_max_cycles,
+            &r.forced_m4,
+            &r.m4_max_cycles,
+            &r.m4_enable_max_cycles,
+        ],
+    );
+    let window = elapsed(began, ended);
+    // A stalled window is counted where it forced, but its length is no W_r.
+    let length = if release.stalled { 0 } else { window };
+    match release.forced {
+        Some(true) => {
+            r.forced_m4.store(r.forced_m4.load(Relaxed) + 1, Relaxed);
+            raise(&r.m4_max_cycles, length);
+            if !release.stalled {
+                raise(
+                    &r.m4_enable_max_cycles,
+                    elapsed(began, release.enable_forced),
+                );
+            }
+        }
+        Some(false) => {
+            r.forced_m2.store(r.forced_m2.load(Relaxed) + 1, Relaxed);
+            raise(&r.m2_max_cycles, length);
+        }
+        None if !release.stalled => {
             let count = r.count.load(Relaxed);
             if count == 0 || window < r.min_cycles.load(Relaxed) {
                 r.min_cycles.store(window, Relaxed);
@@ -332,13 +390,14 @@ impl Release {
             raise(&r.max_cycles, window);
             r.count.store(count + 1, Relaxed);
         }
-        // After the window's last stamp: not part of W_r.
-        let (_, entry_us) = unsafe { *core::ptr::addr_of!(ENTRY) };
-        r.entry_us.store(entry_us, Relaxed);
-        r.end_us.store(crate::read(crate::TIMER_RAWL), Relaxed);
-        r.windows
-            .store(r.windows.load(Relaxed).wrapping_add(1), Relaxed);
+        None => {}
     }
+    // After the window's last stamp: not part of W_r.
+    let (_, entry_us) = unsafe { *core::ptr::addr_of!(ENTRY) };
+    r.entry_us.store(entry_us, Relaxed);
+    r.end_us.store(crate::read(crate::TIMER_RAWL), Relaxed);
+    r.windows
+        .store(r.windows.load(Relaxed).wrapping_add(1), Relaxed);
 }
 
 /// One counted access of a release; the stall when it is the chosen one (then true). Out of
