@@ -341,6 +341,16 @@ class Verify(unittest.TestCase):
         # Each kind's request fields are mandatory, the old duty's two included.
         duty = next(l for l in text.splitlines() if l.startswith("SAFE_OLD_DUTY rep=2 "))
         self.assertEqual(self.result(text.replace(duty, re.sub(r" capture_req=\d+", "", duty))), "FAIL")
+        # A text field with a word the line does not allow fails like a missing one.
+        for name, old, new in (("window", "SAFE_M2 window=fault", "SAFE_M2 window=later"),
+                               ("counter", "counter=systick_cvr", "counter=dwt")):
+            lines, result = verify.verify(text.replace(old, new, 1))
+            self.assertEqual(result, "FAIL", name)
+            self.assertIn(f"SAFE_VERIFY_FAIL row=M2 malformed ({name}=", "\n".join(lines), name)
+        end = boot("owner-panic")
+        lines, result = verify.verify(end.replace("kind=owner_panic", "kind=owner_stop", 1), "owner-panic")
+        self.assertEqual(result, "FAIL")
+        self.assertIn("SAFE_VERIFY_FAIL row=END_BEGIN malformed (kind=owner_stop", "\n".join(lines))
         # The normal window without a number: no bounds.
         m2 = next(l for l in text.splitlines() if l.startswith("SAFE_M2 window=normal"))
         lines, result = verify.verify(text.replace(m2, m2.replace(" wr_max=100", " wr_max=")))

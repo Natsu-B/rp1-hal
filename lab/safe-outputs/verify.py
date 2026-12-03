@@ -10,14 +10,15 @@ boot's force-boot ended (the rule of the V7 and R2b verifiers: one `esp_command_
 line is there (for the runner's wait), without judging.
 
 The bounds are the formulas of docs/safety.md §5 with the M, M' (TIMER) and W, W_r (SysTick
-cycle stamps, stamps included) of this boot's normal window (`SAFE_M2 window=normal`: nothing injected), plus SLACK_US for the observer's
-sampling. The fault window is reported, not used. Every line must have all fields of its kind
-(FIELDS), integers where they are numbers, before anything else is judged; a line that does
+cycle stamps, stamps included) of this boot's normal window (`SAFE_M2 window=normal`: nothing
+injected), plus SLACK_US for the observer's sampling. The fault window is reported, not used.
+
+Every line must have all fields of its kind (FIELDS), integers where they are numbers and one
+of the allowed words where they are text, before anything else is judged; a line that does
 not is FAIL. The rows must come complete and in order (every repetition, access and collision
-number, increasing request numbers). A row that
-could not show what it tests (a capture with too long a gap, collisions that never met a
-release window) is UNDECIDED, never PASS. Prints one `SAFE_VERIFY` line per row kind and
-`result=PASS|UNDECIDED|FAIL` last; exit 0 on PASS only.
+number, increasing request numbers). A row that could not show what it tests (a capture with
+too long a gap, collisions that never met a release window) is UNDECIDED, never PASS. Prints
+one `SAFE_VERIFY` line per row kind and `result=PASS|UNDECIDED|FAIL` last; exit 0 on PASS only.
 """
 import argparse
 import json
@@ -58,7 +59,7 @@ TERMINAL = {
     "monitor-fault": ("monitor_fault", 0, "Fault"),
 }
 # The fields of each line, as the firmware prints them; every one is mandatory and an integer
-# (or true/false) except TEXT_FIELDS. lab/test_safe_outputs.py compares them with the firmware.
+# (or true/false), or one of the words TEXT_FIELDS allows. lab/test_safe_outputs.py compares them with the firmware.
 FIELDS = {
     "START": "clk_hz s_us p_us",
     "PRE": "samples en_high out_high state arm",
@@ -80,7 +81,8 @@ FIELDS = {
     "END_RESULT": "kind req ended_core core_state began fell en_high_now state",
 }
 FIELDS = {kind: tuple(names.split()) for kind, names in FIELDS.items()}
-TEXT_FIELDS = {"window", "counter", "kind"}
+# The text fields and the words they may hold.
+TEXT_FIELDS = {"window": set(WINDOW), "counter": {COUNTER}, "kind": {name for name, _, _ in TERMINAL.values()}}
 # The request number fields; the fault window's SAFE_M2 has none (req=0).
 REQUEST_FIELDS = ("req", "present_req", "capture_req")
 FAILURE = re.compile(r"panicked|PANIC|HardFault|SAFE_[A-Z_]*FAIL")
@@ -133,11 +135,14 @@ def malformed(kind, f):
     if missing:
         return f"missing {' '.join(missing)}"
     for name in FIELDS[kind]:
-        if name not in TEXT_FIELDS:
-            try:
-                num(f, name)
-            except ValueError:
-                return f"{name}={f[name]} is not an integer"
+        if name in TEXT_FIELDS:
+            if f[name] not in TEXT_FIELDS[name]:
+                return f"{name}={f[name]} is not one of {' '.join(sorted(TEXT_FIELDS[name]))}"
+            continue
+        try:
+            num(f, name)
+        except ValueError:
+            return f"{name}={f[name]} is not an integer"
     return None
 
 
@@ -220,9 +225,9 @@ def judge_m2(f, window, j):
     j.decide(num(f, "m_early_us") <= 1 and num(f, "m_prime_early_us") <= 1, "schedule anchor off by more than 1 us")
     j.need(num(f, "m_max_us") <= MONITOR_DELAY_BUDGET_US, "M exceeds MONITOR_DELAY_BUDGET_US, which the preparation time assumes")
     j.need(num(f, "releases") >= 3, "fewer than 3 releases")
-    # W and W_r are SysTick stamps (RP1 has no DWT cycle counter); a window must be longer than
-    # an empty stamp pair of its core, which it includes.
-    j.need(f.get("counter") == COUNTER, f"counter {f.get('counter')}, not {COUNTER}")
+    # W and W_r are SysTick stamps (RP1 has no DWT cycle counter; `malformed` checked the
+    # counter's name); a window must be longer than an empty stamp pair of its core, which it
+    # includes.
     for who in ("wr", "w"):
         j.need(0 < num(f, f"{who}_stamp_min") <= num(f, f"{who}_stamp_max"), f"{who} stamp pair not 0 < min <= max")
     j.need(0 < num(f, "wr_min") <= num(f, "wr_max"), "W_r not 0 < min <= max")
@@ -302,7 +307,7 @@ def judge_row(kind, f, b, image):
         need(since(ended, began) >= STALL_US, "stall shorter than asked")
         j.interval(fell, began, b.monitor_stall(), "stall to EN low")
         need(since(ended, fell) >= 0, "EN fell after the stall ended")
-        need(num(f, "next_state") == STATES["Blocked"] and num(f, "next_arm") == num(f, "arm"), "B6: not Blocked")
+        need(num(f, "next_state") == STATES["Blocked"] and num(f, "next_arm") == num(f, "arm"), "not Blocked")
     elif kind == "RELEASE_STOP":
         access = num(f, "access")
         need(num(f, "settled") == 1, "no release")
