@@ -122,6 +122,9 @@ pub enum Reason {
     /// A pin's CTRL or PAD did not read back as the gate wrote it (rp1-hal refines
     /// `Conditions` into this when its pin audit failed).
     PinAudit = 6,
+    /// clk_sys was not the clock the watcher's period was computed for (rp1-hal refines
+    /// `Conditions` into this).
+    Clock = 7,
 }
 impl Reason {
     pub const fn from_word(word: u32) -> Option<Self> {
@@ -132,6 +135,7 @@ impl Reason {
             4 => Self::Conditions,
             5 => Self::PrepareTimeout,
             6 => Self::PinAudit,
+            7 => Self::Clock,
             _ => return None,
         })
     }

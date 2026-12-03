@@ -357,6 +357,28 @@ pub(crate) fn pri_ph_once(read: &mut impl FnMut(usize) -> u32) -> Option<bool> {
     (pll.is_200mhz() && uart_once(read).is_some()).then_some(pll.prim & PLL_PRIM_PRI_PH != 0)
 }
 
+/// clk_sys's registers for other modules' host tests: PLL_SYS locked at 200 MHz, as the cold
+/// bring-up leaves it, and clk_sys on it (`switched`) or still on XOSC, as before
+/// [`crate::platform`]'s step 2.
+#[cfg(all(test, feature = "safety"))]
+pub(crate) fn sys_registers_for_test(switched: bool) -> [(usize, u32); 8] {
+    let (src, sel) = if switched {
+        (SRC_PLL_SYS, SEL_PLL_SYS)
+    } else {
+        (SRC_XOSC, SEL_XOSC)
+    };
+    [
+        (CLK_SYS_CTRL, 0x800 | src),
+        (CLK_SYS_DIV_INT, 1),
+        (CLK_SYS_SEL, sel),
+        (PLL_SYS_CS, PLL_CS_LOCKED),
+        (PLL_SYS_PWR, 4),
+        (PLL_SYS_FBDIV_INT, PLL_FBDIV_INT),
+        (PLL_SYS_FBDIV_FRAC, 0),
+        (PLL_SYS_PRIM, PLL_PRIM | PLL_PRIM_PRI_PH),
+    ]
+}
+
 trait Registers {
     fn read(&mut self, address: usize) -> u32;
     fn write_ctrl(&mut self, value: u32);

@@ -13,7 +13,9 @@ STATIC
   `Safe` to the interrupts of its core; `ThreadBeat` is a second progress source. The other
   core gets a `Reporter` (`trip(code)`, `state`, `last_trip`). The monitor runs on the monitor
   core's SysTick and the backstop on the other core's, both started before `main`; every
-  terminal state of a core forces the outputs; a failed pin audit is recorded as
+  terminal state of a core forces the outputs; the monitor offers and releases no arm while
+  clk_sys is not PLL_SYS at 200 MHz (before `platform::prepare` both SysTicks tick every 4S),
+  and an arm ends with `Reason::Clock` if it changes; a failed pin audit is recorded as
   `Reason::PinAudit` with its pin and register; a command whose store does not read back trips
   and is returned as `Refused::ReadBack`. `Outputs` is sealed (PWM, GPIO, `()`, tuples of up to
   four; a declaration with more outputs is refused). PIO outputs are refused until the PIO
@@ -26,7 +28,7 @@ STATIC
 - **Breaking. STATIC.** With `unstable-safety`, `gate::end(io, pins, core, state)` is the
   terminal-state step for any `CoreState`; `gate::fault` is `end` with `Fault`. `gate::force`
   and `gate::release` read back every register right after storing it. `lease::Reason` adds
-  `PinAudit`. `gate::report_trip_with` stores the caller's details of a report under its
+  `PinAudit` and `Clock`. `gate::report_trip_with` stores the caller's details of a report under its
   number, inside the report's PRIMASK section.
 - **Breaking. STATIC.** rp1-hal implements embedded-io 0.7 only and no longer implements
   embedded-hal 0.2. The features `eh02`, `eh02-adc` and `embedded-io-07` are removed.

@@ -314,6 +314,8 @@ impl Seen {
 /// Why the health input failed this tick, for the record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Unhealthy {
+    /// clk_sys is not PLL_SYS at 200 MHz: S, the period of both SysTicks, is not S.
+    Clock,
     Progress,
     Pin(super::PinMismatch),
 }
@@ -390,6 +392,13 @@ impl gate::MonitorIo for Hw<Monitor<'_>> {
     fn healthy(&mut self) -> bool {
         let monitor = &mut self.0;
         let table = monitor.table;
+        // Both SysTicks count clk_sys with a reload for 200 MHz: before `platform::prepare`
+        // switches clk_sys from XOSC (50 MHz) their period is 4S, so no arm is offered or
+        // released until the registers show the final clock.
+        if !crate::clocks::sys_on_pll_once(&mut crate::read) {
+            monitor.unhealthy = Some(Unhealthy::Clock);
+            return false;
+        }
         // The beats first, then the time (a beat between the two is seen next tick).
         let beat = load(Word::Progress);
         let thread = load(Word::ThreadProgress);
@@ -408,18 +417,23 @@ impl gate::MonitorIo for Hw<Monitor<'_>> {
     }
 }
 impl Hw<Monitor<'_>> {
-    /// The reason, refined: a failed pin audit is recorded as `PinAudit` with its first
-    /// mismatch, and a trip report with the reporting core's code. Both details are stored
-    /// before the reason, so that the record's readers ([`super::read_trip`]) see them with it.
+    /// The reason, refined: a clk_sys off its final clock is recorded as `Clock`, a failed pin
+    /// audit as `PinAudit` with its first mismatch, and a trip report with the reporting core's
+    /// code. Both details are stored before the reason, so that the record's readers
+    /// ([`super::read_trip`]) see them with it.
     #[inline(always)]
     fn publish_reason(&mut self, reason: u32) {
         let mut reason = reason;
         let mut pin = 0;
-        if reason == lease::Reason::Conditions as u32
-            && let Some(Unhealthy::Pin(mismatch)) = self.0.unhealthy
-        {
-            reason = lease::Reason::PinAudit as u32;
-            pin = mismatch.word();
+        if reason == lease::Reason::Conditions as u32 {
+            match self.0.unhealthy {
+                Some(Unhealthy::Pin(mismatch)) => {
+                    reason = lease::Reason::PinAudit as u32;
+                    pin = mismatch.word();
+                }
+                Some(Unhealthy::Clock) => reason = lease::Reason::Clock as u32,
+                _ => {}
+            }
         }
         let code = if reason == lease::Reason::Latch as u32 {
             reported_code()
@@ -577,23 +591,28 @@ pub(super) const fn rio_oe() -> usize {
     RIO_OE
 }
 
-/// The only clk_sys rate v0.1 accepts.
-const SYS_HZ: u32 = 200_000_000;
-
-/// Start this core's SysTick with period S. IO_BANK0 leaves reset first, so the first tick's
-/// FORCE lands. A reset that does not end is a terminal fault of this core: its end forces
-/// nothing that could land, and the other core's monitor or backstop sees it.
+/// Start this core's SysTick with period S at clk_sys = 200 MHz, the only rate v0.1 accepts.
+/// It starts before `platform::prepare`, while clk_sys may still be XOSC: the period is then 4S,
+/// and the monitor offers no arm until the clock is final ([`gate::MonitorIo::healthy`]).
+/// IO_BANK0 leaves reset first, so the first tick's FORCE lands. A reset that does not end, or
+/// a period SysTick cannot count, is a terminal fault of this core: its end forces, and the
+/// other core's monitor or backstop sees it.
 pub(super) fn start_systick(period_us: u32) {
     if io_bank0_out_of_reset().is_err() {
         rp1_rt::status::stop(STOP_IO_BANK0_RESET);
     }
     #[cfg(feature = "test-hooks")]
     super::lab::start(period_us);
+    let period = fugit::MicrosDurationU32::from_ticks(period_us);
     // rp1-build checks that S is a whole number of cycles within 24 bits.
-    let _ = crate::systick::start_at(SYS_HZ, fugit::MicrosDurationU32::from_ticks(period_us));
+    if crate::systick::start_at(crate::clocks::PLL_SYS_HZ, period).is_err() {
+        rp1_rt::status::stop(STOP_SYSTICK_PERIOD);
+    }
 }
 /// The stop code of [`start_systick`] when IO_BANK0 stays in reset.
 const STOP_IO_BANK0_RESET: u32 = 0x5afe_0001;
+/// The stop code of [`start_systick`] when SysTick cannot count S.
+const STOP_SYSTICK_PERIOD: u32 = 0x5afe_0002;
 
 mod primask {
     /// Set PRIMASK; whether it was set.

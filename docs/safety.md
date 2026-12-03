@@ -56,6 +56,7 @@ owner の `p.safety` は宣言の順に出力 1 本につき 1 回の呼び出�
 
 - `service() -> Phase`: progress の印と準備（監視が arm を提示 → owner が IDLE → settle の後の呼び出しで `PREPARED`）。`Phase` は
   `Off`・`Offered`（`arm_local()` で求める）・`Requested`・`Preparing`・`Armed`・`Blocked(Option<Reason>)`・`Exhausted`。
+  `platform::prepare` が clk_sys を 200 MHz にするまでは `Blocked(None)` のまま提示が来ない（§3「prepare の前」）。`Safe` はその前に作ってよい。
 - `arm_local()`: いま提示されている arm を要求する（`LOCAL_ARM`）。trip の後は 1 s 以上後の次の提示を待つ。
 - `drive_local(f)`: 自分が要求した arm で出力が release されている間だけ `f()` の指令を書く。`PERMIT` を `f` の前と後で読む（d1・d4）。
   拒否は `Refused::NotArmed`・`Stale`・`Tripped(Option<Reason>)`（自分の arm が trip で終わった）。
@@ -89,6 +90,7 @@ host の workspace の build は package の間で feature が混ざるため）
 | PWM 出力の channel を運べる別のピンを、どちらの core も持たない | その channel を別のピンに出してから `p.safety` に渡すと、gate が FORCE しないピンを駆動できる |
 | `gpio_irq` のピンは不可 | FORCE / RELEASE は CTRL を語全体で書くので、CTRL の IRQ mask を消す |
 | どちらの core も `systick = true` 不可 | 両 core の SysTick を監視と backstop が使う |
+| `clock.clk_sys_hz` は 200 MHz（v0.1 が受け付ける唯一の値） | 両 SysTick の reload は 200 MHz の S。監視は clk_sys がこの時計でない間 arm を出さない（§3） |
 | `services.scmi` の `core = "proc1"` と一緒に宣言できない（この版） | gate と同居を調べた SCMI サーバーは proc0 の IRQ57 だけ（host 試験、静的検査、ISRAM の収まり、S1a の測定）。proc1 のサーバーと IRQ57 の中継は gate と一緒に試験した像が無い |
 
 **pad は宣言から作る**（`drive = "2mA" | "4mA" | "8mA" | "12mA"`、`slew = "slow" | "fast"`、`pull = "none" | "down" | "up" | "keep"`）。
@@ -115,7 +117,14 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
   channel の enable → 読み戻し、UPDATE → GLOBAL_CTRL の readback。GPIO: RIO OUT = safe → 読み戻し、OE → 読み戻し）。EN が RIO を出すのは release の後だけ。
 - **監視**（monitor core の SysTick、優先度 2、周期 S）: `MON_BEAT += 1` → Armed 以外は FORCE → latch・両 core の `STATE`・健康を見て
   Blocked / Idle（提示、1 s に 1 回まで）/ Preparing / release（m2〜m4 を PRIMASK 内）/ Armed。
-- **健康**: progress と**ピン照合**。progress は各源の印（`service()` ごと、`ThreadBeat::beat()` ごとに +1）を先に読み、次に時刻を読む。
+- **prepare の前**（STATIC）: 両 core の SysTick は生成した resources が `main` の前に始める（宣言したピンをどの経路より先に FORCE するため）。
+  reload は clk_sys = 200 MHz の S だが、clk_sys は `platform::prepare` の step 2 までは XOSC（50 MHz）なので、その間の周期は **4S**
+  （backstop も同じ。proc1 を prepare の前に起動した場合）。監視はこの間も毎 tick FORCE する。arm は出さない: 健康の最初の項目が
+  clk_sys のレジスタ（CTRL・DIV・SEL と PLL_SYS）を毎 tick 読み、PLL_SYS 200 MHz でなければ健康でない。だから提示も release も、
+  2 つの SysTick の周期が S になった後の tick だけ（owner が `LOCAL_ARM` を書いても、`Safe` を早く作っても、prepare が切り替えの前に
+  失敗しても同じ）。arm の途中で clk_sys が変われば Blocked、理由 `Clock`。この間の backstop の停止検出は TIMER の 4S なので、
+  監視の 4S の拍と重なって 1 回報告することがある（安全側、latch が 1 進むだけ）。
+- **健康**: clk_sys（上）、progress と**ピン照合**。progress は各源の印（`service()` ごと、`ThreadBeat::beat()` ごとに +1）を先に読み、次に時刻を読む。
   監視は印が変わったのを見た時刻を 64 bit で持ち、その時刻から P を過ぎたら健康でない（2 つの読みの間の印は次の tick で数える。時刻の繰り上がり・長い停止の後も同じ）。
   ピン照合は表の全ピンの CTRL と PAD を読み、tick の開始が Armed なら RUN の語、それ以外は SAFE の語と比べる。違えば Blocked、理由 `PinAudit`、記録に最初の不一致のピンとレジスタ。
   照合は「Armed なのに端子は FORCE 済み」（遅れて着いた FORCE、a39 D5）から出る唯一の経路なので必須。
@@ -176,7 +185,8 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 | 表の外のピン、Linux の停止 | なし | 対象外 | — | lease（S1b）まで |
 | 優先度 0 / 1 か PRIMASK の暴走で両 core の SysTick が飢餓、APB / PCIe の bus stall、両 core 停止 | なし | **上限なし** | model（B8: 2 core 停止は反例が出る） | dead-man（S2）か外部 watchdog |
 | 電源投入 → 監視の最初の tick、RP1 reset 中 | なし | pad は reset 時 OD = 1（DS 表 21、DOC）。レベルは pull / 外付け抵抗次第 | DOC | 最初の tick 以後は FORCE |
-| `p.safety` の前 | 監視の FORCE | 最初の tick から FORCE。driver はピンを持たないので、`p.safety` が FORCE するまでピンを駆動できない | STATIC | — |
+| `p.safety` の前 | 監視の FORCE | 監視の開始から **4S + M** 以内の最初の tick から FORCE（clk_sys が XOSC の間の周期は 4S）。driver はピンを持たないので、`p.safety` が FORCE するまでピンを駆動できない | STATIC | — |
+| `platform::prepare` の前（clk_sys = XOSC） | 健康（clk_sys のレジスタ） | arm を出さない・release しない（周期 4S の間、§3「prepare の前」）。arm の途中で clk_sys が変われば次の tick（S + M）で Blocked（`Clock`） | host（`no_arm_is_offered_or_released_before_clk_sys_is_final`、`an_arm_ends_when_clk_sys_leaves_its_final_clock`）、HW の行は `lab/safe-outputs` | この間の上限は 4S を使う（progress の行は P + 8S + 2M + W） |
 | clk_sys / PLL / XOSC 停止 | なし | 上限なし | — | 最後の出力が続く見込み（I） |
 | 誤った duty・目標 | なし | 防げない | — | 利用者の上限検査 |
 | 監視と owner が同じ core | — | 「片コア停止」の行（owner と監視の停止）は名乗れない | — | build が警告 |

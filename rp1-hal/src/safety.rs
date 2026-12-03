@@ -342,7 +342,8 @@ pub enum Phase {
     /// Released: [`Safe::drive_local`] applies commands.
     Armed,
     /// Forced safe; why, if the record is complete. A new offer follows once every condition
-    /// holds, at least 1 s after the last one.
+    /// holds, at least 1 s after the last one. Before `platform::prepare` moves clk_sys to
+    /// 200 MHz this is `Blocked(None)`: no arm is offered while the SysTicks' period is not S.
     Blocked(Option<Reason>),
     /// Every arm number of this boot was used: safe until RP1 is reloaded.
     Exhausted,

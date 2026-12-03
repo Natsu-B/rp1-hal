@@ -76,16 +76,33 @@ const DUTY0: usize = 0x4009_8000 + 0x20;
 const GLOBAL_CTRL0: usize = 0x4009_8000;
 const RESETS_DONE1: usize = 0x4001_401c;
 
-/// Both cores running, the clock at `now`, IO_BANK0 and PWM0 out of reset.
+/// Both cores running, the clock at `now`, IO_BANK0 and PWM0 out of reset, clk_sys at 200 MHz.
 fn bench(now: u64) -> Trace {
+    let mut trace = bench_before_prepare(now);
+    trace
+        .registers
+        .extend(crate::clocks::sys_registers_for_test(true));
+    trace
+}
+/// [`bench`] with clk_sys still on XOSC, as before `platform::prepare`.
+fn bench_before_prepare(now: u64) -> Trace {
     WORDS.clear_for_test();
     for core in 0..2 {
         rp1_rt::status::__state_word(core).store(CoreState::Running.word(), Relaxed);
     }
     let mut trace = Trace::default();
     trace.registers.insert(RESETS_DONE1, 1 << 19 | 1 << 4);
+    trace
+        .registers
+        .extend(crate::clocks::sys_registers_for_test(false));
     set_time(&mut trace, now);
     trace
+}
+/// Move clk_sys to PLL_SYS (`switched`) or back to XOSC.
+fn switch_clk_sys(switched: bool) {
+    for (address, value) in crate::clocks::sys_registers_for_test(switched) {
+        crate::test_mmio::write(address, value);
+    }
 }
 use core::sync::atomic::Ordering::Relaxed;
 fn set_time(trace: &mut Trace, now: u64) {
@@ -398,6 +415,62 @@ fn the_pin_audit_records_the_first_changed_pin_and_register() {
         assert_eq!(trip.pin, Some(mismatch));
         core::mem::forget(safe);
     });
+}
+
+/// Both SysTicks run before `platform::prepare` with a reload for 200 MHz while clk_sys is still
+/// XOSC: their period is 4S. The monitor forces every tick but offers nothing, and an arm asked
+/// for by hand is not released, until clk_sys is PLL_SYS.
+#[test]
+fn no_arm_is_offered_or_released_before_clk_sys_is_final() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let trace = record(bench_before_prepare(0), || {
+        unsafe { io::init_monitor() };
+        tick();
+        let mut safe = safe();
+        for (n, now) in [20_000, 40_000, 60_000, 80_000].into_iter().enumerate() {
+            at(now);
+            tick();
+            assert_eq!(safe.service(), Phase::Blocked(None), "tick {n}");
+            safe.arm_local();
+            // An owner that wrote the word anyway.
+            store(Word::LocalArm, safe.state().arm + 1);
+            store(Word::Prepared, safe.state().arm + 1);
+        }
+        assert_eq!(load(Word::Permit), 0);
+        switch_clk_sys(true);
+        at(100_000);
+        tick();
+        assert_eq!(safe.service(), Phase::Offered);
+        core::mem::forget(safe);
+    });
+    let en_run = (EN.ctrl() as usize, EN.run_ctrl());
+    assert!(!trace.writes.contains(&en_run));
+    // The creation's FORCE and every one of the six ticks'.
+    let forced = trace
+        .writes
+        .iter()
+        .filter(|&&w| w == (EN.ctrl() as usize, EN.safe_ctrl()))
+        .count();
+    assert_eq!(forced, 7);
+}
+
+#[test]
+fn an_arm_ends_when_clk_sys_leaves_its_final_clock() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let trace = record(bench(0), || {
+        let mut safe = armed();
+        switch_clk_sys(false);
+        at(20_000);
+        tick();
+        assert_eq!(safe.service(), Phase::Blocked(Some(Reason::Clock)));
+        assert_eq!(safe.last_trip().unwrap().pin, None);
+        core::mem::forget(safe);
+    });
+    assert_eq!(
+        trace.registers[&(EN.ctrl() as usize)],
+        EN.safe_ctrl(),
+        "EN forced"
+    );
 }
 
 #[test]
