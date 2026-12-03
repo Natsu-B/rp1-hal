@@ -25,7 +25,7 @@ fn run() -> Result<()> {
             if check {
                 remaining.remove(0);
             }
-            if remaining.len() > 3 {
+            if remaining.len() > 3 || remaining.iter().any(|arg| arg == "--check") {
                 bail!(
                     "usage: rp1-regdb generate-pinmux [--check] [bank TOML] [rp1-pinmux Rust] [rp1-hal Rust]"
                 );
