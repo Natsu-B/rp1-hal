@@ -316,10 +316,14 @@ Use `Monitor` heartbeats or an independent supervisor for bounded
 detection, especially during indefinite waits. The v3 dual-core owner
 checks local terminal records before sleeping.
 
-Startup still uses the compatibility retry. The named-channel reply-tail
-doorbell uses two non-posted reads and can raise an RP1 IRQ per receive
-batch. RPC reserves response slots and skips that doorbell. PR C owns the
-credit-based path. The strict DMA publication contract remains reserved.
+**STATIC.** v3 startup publishes one request and waits on the IRQ
+ticket until the deadline, with no periodic recheck. Only schema 2
+startup polls `SHM_STATUS` (every 1 ms). Only schema 2 named channels
+ring the reply-tail doorbell after every receive batch. A v3 IRQ reject
+channel needs `CREDIT_WAKE` and notifies space only when the writer
+armed a credit; without it, opening the channel returns `Unsupported`.
+RPC reserves response slots and uses neither. The strict DMA publication
+contract remains reserved.
 
 **HYP · 2026-11-27.** Physical delivery through MSI-X/UIO and the posted
 window ordering still require hardware verification.
