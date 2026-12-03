@@ -78,6 +78,11 @@ class StackBoundTests(unittest.TestCase):
         back = function("leaf", TARGET, "push\t{lr}", "bl\t20001000 <root>", "pop\t{pc}")
         self.unbounded("recursion", back, framed("bl\t20002000 <leaf>"))
 
+    def test_conditional_calls_inside_it_are_unbounded(self):
+        for condition in ("eq", "al"):
+            for instruction in (f"bl{condition}\t20002000 <leaf>", f"blx{condition}\tr3"):
+                self.unbounded("conditional call", leaf(), framed(f"it\t{condition}", instruction))
+
     def test_a_loop_must_restore_the_stack(self):
         self.assertEqual(depth(framed("bne.n\t20001002 <root+0x2>")), 8)
         body = ("push\t{r4, r5}", "pop\t{r4, r5}", "bne.n\t20001002 <root+0x2>")

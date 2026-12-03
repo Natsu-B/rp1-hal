@@ -184,6 +184,8 @@ class Program:
         n = index[pc]
         _, op, args = code[n]
         following = code[n + 1][0] if n + 1 < len(code) else None
+        if re.fullmatch(rf"blx?(?:{CONDITION}|al)", op):
+            raise Unbounded(f"{function.name}: conditional call at {pc:#x}")
         base = re.match(rf"(push|pop|bx|ldr|ldmia|add|sub)({CONDITION})$", op)
         conditional = base and not (op in ("subs", "adds"))
         if conditional:
