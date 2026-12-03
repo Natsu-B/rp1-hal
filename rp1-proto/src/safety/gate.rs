@@ -173,10 +173,24 @@ fn store(io: &mut impl Io, addr: u32, value: u32) {
 /// A trip report of core `me` (t1–t4): the latch first, then the outputs.
 #[inline(always)]
 pub fn report_trip(io: &mut impl Io, pins: &Pins, me: usize) {
+    report_trip_with(io, pins, me, |_, _| {});
+}
+
+/// [`report_trip`] with `publish(io, count)` inside t1, before `LATCH[me]` becomes `count`:
+/// the caller's details of this report, under its number and the same PRIMASK, so that no
+/// report of an interrupt of this core comes between them.
+#[inline(always)]
+pub fn report_trip_with<I: Io>(
+    io: &mut I,
+    pins: &Pins,
+    me: usize,
+    publish: impl FnOnce(&mut I, u32),
+) {
     // t1: the thread and the core's interrupts both report; neither may split the other's +1.
     let was = io.mask();
-    let count = io.load(Word::Latch(me));
-    io.store(Word::Latch(me), count.wrapping_add(1));
+    let count = io.load(Word::Latch(me)).wrapping_add(1);
+    publish(io, count);
+    io.store(Word::Latch(me), count);
     io.unmask(was);
     // t2: the report lands before the FORCE does, so a release that sees the FORCE overwritten
     // finds the report at m4.

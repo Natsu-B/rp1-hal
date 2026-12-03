@@ -59,7 +59,8 @@ owner の `p.safety` は宣言の順に出力 1 本につき 1 回の呼び出�
 - `arm_local()`: いま提示されている arm を要求する（`LOCAL_ARM`）。trip の後は 1 s 以上後の次の提示を待つ。
 - `drive_local(f)`: 自分が要求した arm で出力が release されている間だけ `f()` の指令を書く。`PERMIT` を `f` の前と後で読む（d1・d4）。
   拒否は `Refused::NotArmed`・`Stale`・`Tripped(Option<Reason>)`（自分の arm が trip で終わった）。
-- `trip(code)`: この core の trip 報告（code の語 → latch → DSB → FORCE）。次の監視 tick で Blocked、記録（`last_trip()`）に code が残る。
+- `trip(code)`: この core の trip 報告（PRIMASK 内で code の語と latch を同じ報告番号で → DSB → FORCE）。次の監視 tick で Blocked、記録（`last_trip()`）に code が残る。
+  同じ core の割り込みの報告は code と latch の間に入らない（入れば latch と code の番号が食い違い、code が記録から落ちる）。PRIMASK の区間は load 1 回と store 2 回（約 10 命令）。
   予約: `TripCode::DROPPED`（0xffff、`Safe` の drop）、`TripCode::READ_BACK`（0xfffe、出力の store が読み戻せなかった）。
 - **drop と forget**: `Safe` を drop すると trip（`DROPPED`）。`mem::forget` すると progress が止まり、監視が progress の期限で FORCE する（§5 の行）。
 - **割り込みから使う**: `static SAFE: SafeSlot<T, 1> = SafeSlot::new();` に `put` し、その core の割り込みで `SAFE.try_with(|safe| …)`。
@@ -144,7 +145,7 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 `arm_local` は見た提示の番号を書くので、古い番号は別の提示を解放しない。backstop は別の core の SysTick と自分の状態で `MON_BEAT` と自分の `LATCH`・`ACKED` を読み、
 監視の thread の再開を要らない。どれも TIMER・共有 SRAM・APB が動くことに依る。
 
-上限の起点: 「trip」の行は報告の FORCE の始まりから（その前の code・latch の store と DSB、割り込み待ちは含まない）。「core の終わり」の行は `finish` に入った時から
+上限の起点: 「trip」の行は報告の FORCE の始まりから（その前の PRIMASK 内の code・latch の store と DSB、割り込み待ちは含まない）。「core の終わり」の行は `finish` に入った時から
 （詳細の store と barrier、STATE の store と DSB、FORCE）。`finish` に入れず `STATE` が Running のままなら、効くのは progress か `MON_BEAT` の期限の行。
 
 | 状況 | 検出 | 上限 | 根拠 | 前提・限界 |
@@ -157,7 +158,7 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 | 監視 core の停止（trip なし） | `MON_BEAT` | **4S + 2S + 2M' + W** | model（B6、G4）+ host（backstop の試験）、H | owner 側の SysTick が動くこと |
 | 監視 core の停止、未承認の trip あり（release 直後を含む） | backstop | **S + M' + W** | model（B1）、H | 報告した core が生きていること |
 | trip と release の同時（EN が FORCE の後に一瞬上がる） | m4 | 正常時 **W_r**。監視 core が m2〜m4 で停止なら S + M' + W | model（B2・B5）、H | その間の duty は IDLE。EN だけを見る機器には µs のパルスが見えうる |
-| trip（`trip(code)`、`Reporter::trip(code)`） | 報告した文脈の FORCE | **W**（FORCE の始まりから）。arm は次の tick で Blocked、記録に code | model（B1・B7）+ host（`a_trip_forces_and_the_next_tick_blocks_with_its_code`）、H | — |
+| trip（`trip(code)`、`Reporter::trip(code)`） | 報告した文脈の FORCE | **W**（FORCE の始まりから）。arm は次の tick で Blocked、記録に code（同じ core の割り込みが報告に重なっても、記録の code は最後の報告のもの） | model（B1・B7）+ host（`a_trip_forces_and_the_next_tick_blocks_with_its_code`、`a_report_from_an_interrupt_inside_a_report_keeps_code_and_latch_together`）、H | — |
 | 出力の store が読み戻せない（DUTY・RIO OUT） | readback | **W**（readback から）+ 次の tick で Blocked | host（`an_output_store_that_does_not_read_back_trips`） | 模型の外 |
 | 古い指令が release で出る | p1 / p3 | 出ない（release の前に IDLE が settle 済み） | model（B4）、settle = 2 PWM 周期は **H** | settle の値は S1b で測る |
 | 別の arm の指令 | d2・d4 | 書かない | model（B3・B3b）+ host | — |
@@ -192,7 +193,7 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 | 試験 | 壊すと落ちるもの |
 |---|---|
 | rp1-proto `safety::tests`（M2a / M2b の模型、変異つき） | gate と Watcher の規則（docs/protocol.md §11・§12）。S1a は FORCE と RELEASE の各 store に readback を足した（模型は各 CTRL の readback を 1 step にする） |
-| rp1-hal `safety::tests`（`an_arm_is_offered_prepared_released_and_driven` ほか） | HAL の配線: 作る順と readback、語の対応、IDLE → settle → PREPARED、RUN の順、trip と code、progress（2 つの読みの間の印、繰り上がり、thread）、ピン照合の記録、backstop、drop / forget、`SafeSlot`、`PrepareTooShort` |
+| rp1-hal `safety::tests`（`an_arm_is_offered_prepared_released_and_driven` ほか） | HAL の配線: 作る順と readback、語の対応、IDLE → settle → PREPARED、RUN の順、trip と code（同じ core の割り込みの報告が重なる場合を含む）、progress（2 つの読みの間の印、繰り上がり、thread）、ピン照合の記録、backstop、drop / forget、`SafeSlot`、`PrepareTooShort` |
 | rp1-hal `tests/ui_safety`・`tests/pass_safety`（rp1-build が生成したコード `tests/safety_generated.inc` に対して） | 別の channel・出力の抜け・足し・宣言したピンの `Pin`・利用者の `Outputs`・`&mut T` / `T` を返す API・safe なコードからの生成コード用の入口がコンパイルできること、`SafeSlot` を割り込みから使う例がコンパイルできないこと |
 | rp1-build `safety::tests` | 表の生成（EN 先頭、FUNCSEL、pad）、E7 の拒否、生成コード、宣言の無い時の 1 行、`safety_generated.inc` が最新であること |
 | rp1-rt `with_safety_the_state_goes_through_the_hook_after_the_details` | hook の位置（詳細の後、STATE の store を hook が持つ） |

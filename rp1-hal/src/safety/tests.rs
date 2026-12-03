@@ -643,6 +643,29 @@ fn an_output_store_that_does_not_read_back_trips() {
     });
 }
 
+/// A trip from an interrupt of the same core between the thread's code and its latch: both
+/// reports count, and the code word belongs to the latest.
+#[test]
+fn a_report_from_an_interrupt_inside_a_report_keeps_code_and_latch_together() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    record(bench(0), || {
+        let safe = armed();
+        let thread = unsafe { Reporter::__new(&TABLE, 0) };
+        let interrupt = thread;
+        io::interrupt::pend_after(Word::Code(0), move || interrupt.trip(9));
+        thread.trip(42);
+        assert_eq!(load(Word::Latch(0)), 2);
+        assert_eq!(load(Word::Code(0)) >> 16, 2);
+        at(20_000);
+        tick();
+        assert_eq!(
+            safe.last_trip().unwrap().code,
+            Some(TripCode { core: 0, code: 9 })
+        );
+        core::mem::forget(safe);
+    });
+}
+
 /// Decision H: the slot of design §5.2 holds a `Safe` for the interrupts of its core.
 #[test]
 fn a_safe_moves_into_a_slot_of_its_core() {
