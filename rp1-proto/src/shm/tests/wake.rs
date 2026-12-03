@@ -445,7 +445,8 @@ fn invalidation_drains_posted_stores_before_reusing_the_mailbox() {
             old_write.land(1);
         }
 
-        page.0.fill(0);
+        // Through `base`: a `&mut` to the page would invalidate `ack`.
+        unsafe { base.write_bytes(0, mailbox::END) };
         let boot = BootEpoch::new(4).unwrap();
         let words = unsafe { Words::link(base) };
         let live = || Ok(boot);

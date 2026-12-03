@@ -176,8 +176,11 @@ fn push_with_wraps_stops_when_full_and_overwrites() {
     assert_eq!(rx.pop_into(&mut out), Ok(4));
     assert_eq!(out, [10, 11, 12, 13]);
 
-    data.0.fill(0);
-    ctrl.0.fill(0);
+    // Through the raw pointers: a `&mut` to the buffers would invalidate `d` and `c`.
+    unsafe {
+        d.write_bytes(0, len);
+        c.write_bytes(0, CONTROL_SIZE);
+    }
     let mut tx = unsafe { RingTx::<u64>::attach(d, len, c, 128, 4, Overflow::Overwrite) }.unwrap();
     let mut rx = unsafe { RingRx::<u64>::attach(d, len, c, 128, 4, Overflow::Overwrite) }.unwrap();
     assert_eq!(tx.push_with(6, |k, v| *v = k as u64), 6);
