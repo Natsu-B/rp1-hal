@@ -183,7 +183,8 @@ fn signal_names() -> BTreeMap<String, String> {
             format!("Signal::Uart(0, UartSignal::{variant})"),
         );
     }
-    for n in 0..=5 {
+    // DOC: RP1 Peripherals §3.6.1 chip-select count for SPI0 through SPI5.
+    for (n, chip_selects) in [4, 3, 2, 2, 1, 2].into_iter().enumerate() {
         add(
             format!("SPI{n}_SCLK"),
             format!("Signal::Spi({n}, SpiSignal::Sclk)"),
@@ -201,7 +202,7 @@ fn signal_names() -> BTreeMap<String, String> {
                 format!("Signal::Spi({n}, SpiSignal::{role})"),
             );
         }
-        for cs in 0..4 {
+        for cs in 0..chip_selects {
             add(
                 format!("SPI{n}_CSn[{cs}]"),
                 format!("Signal::Spi({n}, SpiSignal::Cs({cs}))"),
