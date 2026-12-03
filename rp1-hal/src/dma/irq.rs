@@ -93,21 +93,23 @@ struct Delivery {
     unmaskable: bool,
 }
 
+enum DispatchProgress {
+    None,
+    Closed,
+    Terminal,
+}
+
 struct PendingChannels {
     channels: u8,
-    saw_open_channel: bool,
+    progress: DispatchProgress,
 }
 
 impl PendingChannels {
     fn new(channels: u8) -> Self {
         Self {
             channels,
-            saw_open_channel: false,
+            progress: DispatchProgress::None,
         }
-    }
-
-    fn only_closed_channels_were_pending(&self) -> bool {
-        self.channels == 0 && !self.saw_open_channel
     }
 }
 
@@ -142,25 +144,28 @@ impl Dispatch {
             });
         }
         if channel.signal_closed {
-            if pending.only_closed_channels_were_pending() {
-                // Signal-enable readback cannot prove the common interrupt level dropped.
-                self.mask_line(pending, u8::MAX);
+            if matches!(pending.progress, DispatchProgress::None) {
+                pending.progress = DispatchProgress::Closed;
             }
-            return None;
+        } else if let Some(delivery) = channel.fire(io, channel_base(n)) {
+            pending.progress = DispatchProgress::Terminal;
+            if delivery.unmaskable {
+                // The delivery already takes this channel's waker.
+                self.mask_line(pending, !(1 << n));
+            }
+            return Some(delivery);
         }
-        pending.saw_open_channel = true;
-        let delivery = channel.fire(io, channel_base(n))?;
-        if delivery.unmaskable {
-            // The delivery already takes this channel's waker.
-            self.mask_line(pending, !(1 << n));
+        if pending.channels == 0 && matches!(pending.progress, DispatchProgress::Closed) {
+            // Signal-enable readback cannot prove the common interrupt level dropped.
+            self.mask_line(pending, u8::MAX);
         }
-        Some(delivery)
+        None
     }
 
     #[rp1_rt::cold]
     fn mask_line(&mut self, pending: &mut PendingChannels, notify: u8) {
         // Revisit every channel whose future may still be blocked.
-        *pending = PendingChannels::new(notify);
+        pending.channels = notify;
         if let Some(line) = &mut self.line {
             line.disable();
         }

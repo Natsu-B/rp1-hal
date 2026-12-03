@@ -125,9 +125,9 @@ CHEN and leaves those enables in place for the block. The ISR saves the
 channel's terminal bits, writes W1C and reads back the bits it tried to clear.
 If any remain, the ISR closes that channel's terminal signals and retains the
 evidence for thread mode. The ISR skips channels whose signal was already
-closed and continues to service open channels. If the signal cannot be closed
-or an ISR entry reports pending only on already closed channels, the ISR
-disables the owner's NVIC IRQ40 and notifies waiters, which return
+closed and continues to service open channels. If the signal cannot be closed,
+or a scan sees pending on a closed channel and handles no terminal bits, the
+ISR disables the owner's NVIC IRQ40 and notifies waiters, which return
 `Wait(IrqUnavailable)`. IRQ delivery stays disabled until DMA IRQ initialization.
 The ISR leaves common INT_EN unchanged. Explicit completion and cancellation can
 still inspect the evidence, which feeds the same stop proof as device status.
@@ -135,6 +135,13 @@ Retirement requires CHEN clear, a terminal condition, and W1C with readback. The
 bits that were judged. Bits that latch during it are merged into the outcome.
 Unconfirmed stops and forced aborts retain their quarantine. The PIO request ACK
 is a second block with its own delivery and proof.
+
+**HYP.** Common pending may still include status after its channel signal has
+been masked. The register model also covers signal-gated pending, which drops
+the closed channel from the bitmap. With ungated pending, a closed channel and
+an open peer reporting only `CH_SUSPENDED` cause IRQ40 to be disabled at the end
+of the scan. The mixed pending snapshot has no hardware confirmation.
+
 A start is refused before its signal is armed if the channel still shows status,
 and before CHEN unless the signal enable reads back. It does not clear a fault or
 abort that latched after the last block retired. `try_recover` acknowledges a fault.

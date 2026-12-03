@@ -666,6 +666,44 @@ fn only_closed_pending_channels_disable_irq40_even_with_successful_signal_readba
 }
 
 #[test]
+fn closed_pending_with_a_suspended_peer_cannot_reenter_irq40() {
+    let mut outcomes = std::vec::Vec::new();
+    for (closed, peer) in [(2, 7), (7, 2)] {
+        for ungated in [false, true] {
+            let mut f = Fixture::new(&[closed, peer]);
+            let peer_waker = f.arm(peer);
+            f.io.ungated_pending = ungated;
+            f.io.refuse_ack = true;
+            f.io.stop(closed, int::DMA_TFR_DONE);
+            assert_eq!(f.irq(), 1 << closed);
+            assert!(!f.dispatch.line_faulted);
+            assert!(f.channel(closed).signal_closed);
+
+            f.io.regs
+                .insert(channel_base(peer) + ch::INTSTATUS, int::CH_SUSPENDED);
+            let expected_pending = if ungated {
+                (1 << closed) | (1 << peer)
+            } else {
+                0
+            };
+            assert_eq!(f.io.read(BASE + common::INTSTATUS), expected_pending);
+            assert_eq!(f.irq(), 0);
+            outcomes.push((closed, ungated, f.dispatch.line_faulted, peer_waker.get()));
+            assert_eq!(f.channel(peer).status, 0);
+        }
+    }
+    assert_eq!(
+        outcomes,
+        [
+            (2, false, false, 0),
+            (2, true, true, 1),
+            (7, false, false, 0),
+            (7, true, true, 1)
+        ]
+    );
+}
+
+#[test]
 fn a_failed_acknowledge_is_rechecked_and_never_left_pending() {
     let _slot = slot();
     let n = 6;
