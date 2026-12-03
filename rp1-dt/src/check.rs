@@ -89,9 +89,10 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
     }
 
     if parsed.version() == note::LINK_WAKE_VERSION && parsed.get(note::LINK_WAKE).is_some() {
-        let mut nodes = (0..fdt.nodes.len())
-            .filter(|&n| fdt.enabled(n) && fdt.strings(n, "linux,uio-name") == ["rp1:irq"]);
-        let valid = nodes.next().is_some_and(|n| {
+        let uio: Vec<usize> = (0..fdt.nodes.len())
+            .filter(|&n| fdt.enabled(n) && fdt.strings(n, "linux,uio-name") == ["rp1:irq"])
+            .collect();
+        let uio_ok = |n: usize| {
             fdt.strings(n, "compatible") == ["generic-uio"]
                 && fdt
                     .cells(n, "interrupts")
@@ -103,9 +104,26 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
                         && fdt.prop(p, "interrupt-controller").is_some()
                         && fdt.cells(p, "#interrupt-cells").is_some_and(|c| c == [2])
                 })
-        });
-        if !valid || nodes.next().is_some() {
+        };
+        let valid = matches!(*uio, [n] if uio_ok(n));
+        if !valid {
             bad.push("link wake needs one enabled rp1:irq on RP1 MSI-X vector 29 (edge)".into());
+        }
+        // Linux gives the vector to one handler: another user would take it from rp1:irq.
+        if let Some(rp1) = fdt
+            .label("rp1")
+            .filter(|&p| fdt.prop(p, "#interrupt-cells").is_some())
+        {
+            let vector = rp1_proto::irq::VECTOR;
+            // rp1:irq candidates are reported above when they are not exactly one valid node.
+            for n in resolve::vector_users(fdt, rp1, "rp1", vector, &mut bad)? {
+                if !uio.contains(&n) {
+                    bad.push(format!(
+                        "{} uses RP1 MSI-X vector {vector}, reserved for rp1:irq",
+                        fdt.path(n)
+                    ));
+                }
+            }
         }
     }
 

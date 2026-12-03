@@ -1300,3 +1300,116 @@ fn owned_dma_consumers_are_disabled_and_rp1_dma_is_no_longer_protected() {
     set(&mut fdt, "/rp1-firmware", "rp1,note", note.clone());
     assert!(disables(&resolve(&fdt, &note, policy).unwrap()).is_empty());
 }
+
+/// A v3 note with link wake (owner proc0, no startup doorbell).
+fn link_wake_note() -> Vec<u8> {
+    let mut bytes = descriptor(&[]);
+    bytes[8] = note::LINK_WAKE_VERSION as u8;
+    let link = note::Link {
+        cores: [
+            note::LinkCore {
+                host_irq_vector: Some(rp1_proto::irq::VECTOR as u8),
+                ..Default::default()
+            },
+            note::LinkCore::default(),
+        ],
+    };
+    let wake = note::LinkWake {
+        required_caps: rp1_proto::wake::LATCHED_WAKE,
+        offered_caps: rp1_proto::wake::LATCHED_WAKE,
+        owner: 0,
+        startup_doorbell: None,
+    };
+    // Link wake needs the shared-memory area that holds its mailbox.
+    let area = note::ShmArea {
+        size: 0x10_0000,
+        handoff: rp1_proto::HANDOFF,
+        sram_end: rp1_proto::wake::mailbox::END as u16,
+        phys: rp1_proto::SHM_PHYS,
+    };
+    for (kind, value) in [
+        (note::SHM_AREA, &area.encode()[..]),
+        (note::LINK, &link.encode()),
+        (note::LINK_WAKE, &wake.encode()),
+    ] {
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend((value.len() as u32).to_le_bytes());
+        bytes.extend(value);
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+    }
+    let len = bytes.len() as u32;
+    bytes[12..16].copy_from_slice(&len.to_le_bytes());
+    let crc = note::crc32(&bytes[32..]);
+    bytes[20..24].copy_from_slice(&crc.to_le_bytes());
+    note::Note::parse(&bytes).unwrap();
+    bytes
+}
+
+/// Vector 29 belongs to the one `rp1:irq` UIO node; any other enabled user is refused,
+/// however it names RP1 as its interrupt parent.
+#[test]
+fn link_wake_refuses_other_users_of_vector_29() {
+    let rp1_irq = format!(
+        "/ {{ pcie@1000120000 {{ rp1: rp1 {{ interrupt-controller; #interrupt-cells = <2>;
+            uio-irq {{ compatible = \"generic-uio\"; linux,uio-name = \"rp1:irq\";
+                interrupts = <{} 1>; }}; }}; }}; }};",
+        rp1_proto::irq::VECTOR
+    );
+    let check = |extra: &str| {
+        let (mut fdt, _) = fixture(&format!("{rp1_irq}\n{extra}"));
+        let note = link_wake_note();
+        set(&mut fdt, "/rp1-firmware", "rp1,note", note.clone());
+        set(
+            &mut fdt,
+            "/rp1-firmware",
+            "rp1,abi",
+            3u32.to_be_bytes().into(),
+        );
+        check::final_conflicts(&fdt, &note)
+    };
+    let conflicts = |extra: &str| {
+        check(extra)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.contains("vector 29") || c.contains("rp1:irq"))
+            .collect::<Vec<_>>()
+    };
+    // The stock CM5 tree names rp1 as its own interrupt parent.
+    let stock = "&rp1 { interrupt-parent = <&rp1>; };";
+    for shape in ["", stock] {
+        assert_eq!(conflicts(shape), Vec::<String>::new());
+        // Another vector, a disabled node or a child of a disabled bus is no user.
+        for idle in [
+            "&rp1 { other { interrupts = <30 4>; }; };",
+            "&rp1 { other { status = \"disabled\"; interrupts = <29 4>; }; };",
+            "/ { bus { status = \"disabled\"; other { interrupt-parent = <&rp1>; interrupts = <29 4>; }; }; };",
+        ] {
+            assert!(conflicts(&format!("{shape}\n{idle}")).is_empty(), "{idle}");
+        }
+        for user in [
+            "&rp1 { other { interrupts = <29 4>; }; };",
+            "/ { other { interrupt-parent = <&rp1>; interrupts = <29 4>; }; };",
+            "/ { other { interrupts-extended = <&rp1_gpio 3 4>, <&rp1 29 4>; }; };",
+        ] {
+            let found = conflicts(&format!("{shape}\n{user}"));
+            assert!(
+                found
+                    .iter()
+                    .any(|c| c.contains("/other") && c.contains("vector 29")),
+                "{user}: {found:?}"
+            );
+        }
+    }
+    // A second rp1:irq is reported once, as an invalid rp1:irq set.
+    let found = conflicts(
+        "&rp1 { uio-irq2 { compatible = \"generic-uio\"; linux,uio-name = \"rp1:irq\";
+            interrupts = <29 1>; }; };",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("link wake needs one"), "{found:?}");
+    // A malformed RP1 specifier cannot be checked for vector 29: the check fails closed.
+    assert!(check("&rp1 { other { interrupts = <29>; }; };").is_err());
+}

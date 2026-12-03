@@ -651,6 +651,27 @@ pub(super) fn node_conflicts(fdt: &Fdt, own: &[u8]) -> Result<Conflicts> {
     Ok(out)
 }
 
+/// Enabled nodes whose interrupts name `vector` of the controller `domain`, directly, through
+/// an inherited `interrupt-parent` or through `interrupts-extended`.
+pub(super) fn vector_users(
+    fdt: &Fdt,
+    domain: usize,
+    label: &str,
+    vector: u32,
+    unresolved: &mut Vec<String>,
+) -> Result<Vec<usize>> {
+    let mut users = Vec::new();
+    for n in (0..fdt.nodes.len()).filter(|&n| fdt.enabled(n) && !metadata_node(fdt, n)) {
+        if irq_lines(fdt, n, domain, label, unresolved)?
+            .iter()
+            .any(|&(_, line)| line == vector)
+        {
+            users.push(n);
+        }
+    }
+    Ok(users)
+}
+
 /// Interrupt specifiers for this domain, including an inherited interrupt parent.
 /// An undecodable entry on another domain is relevant if the tail may name this domain.
 fn irq_lines(

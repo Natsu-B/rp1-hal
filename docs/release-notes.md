@@ -228,6 +228,10 @@ STATIC
   `PLAT_PCIE` reads DetectorOff (or an undefined word) and no startup result is published,
   instead of `Timeout` at the deadline: proc0 refuses startup in that state without
   publishing a result. A link that already published Ready still attaches.
+- **STATIC.** With link wake, the loader's final-DTB check refuses any enabled node other than
+  the one `rp1:irq` UIO node whose interrupts (direct, inherited `interrupt-parent` or
+  `interrupts-extended`) name RP1 vector 29. A malformed RP1 interrupt specifier on any enabled
+  node fails the check, since it cannot be checked for vector 29.
 
 
 ## Peripheral migration
