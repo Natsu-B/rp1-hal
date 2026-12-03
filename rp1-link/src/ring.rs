@@ -482,6 +482,27 @@ mod tests {
     }
 
     #[test]
+    fn full_poll_reply_ring_rearms_legacy_rpc_requests() {
+        ready();
+        let mut down = Memory::new();
+        let mut up = Memory::new();
+        let tx = up.tx::<Poll>();
+        let mut server = crate::Server::new(tx, down.rx::<Doorbell<27, 1>>());
+        let mut requests = down.linux_tx();
+        let mut replies = up.rx::<Poll>();
+        for value in 0..DEPTH {
+            requests.push(&[value; 4]).unwrap();
+        }
+        assert_eq!(server.serve(DEPTH, |v| v), Ok(Progress::More));
+        assert_eq!(server.serve(1, |_| unreachable!()), Ok(Progress::Idle));
+        assert_eq!(replies.recv(), Ok(Some([0; 4])));
+
+        requests.push(&[DEPTH; 4]).unwrap();
+        assert!(requests.wake_needed());
+        assert_eq!(server.serve(1, |v| v), Ok(Progress::More));
+    }
+
+    #[test]
     fn a_full_reply_ring_keeps_requests_queued() {
         ready();
         let mut down = Memory::new();

@@ -31,6 +31,7 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
     ///
     /// Readiness and notification follow [`RingRx::drain`]. If publishing a reply fails, later
     /// calls return [`Error::Reset`] because request and reply indices can no longer match.
+    /// An idle server with a full reply ring also rearms request notification.
     pub fn serve(
         &mut self,
         max: u32,
@@ -41,9 +42,16 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
         }
         // Each unreclaimed request reserves a reply index. Verify space
         // before consuming even if a caller does not honor that invariant.
-        let budget = self.tx.reserve(max.clamp(1, 8))?;
+        let max = max.clamp(1, 8);
+        let budget = match self.tx.reserve(max)? {
+            // A request racing the RX arm can already have a reclaimed reply slot.
+            0 => self
+                .rx
+                .wake
+                .reserve_after_rearm(Token(()), &mut self.rx.ring, || self.tx.reserve(max))?,
+            free => free,
+        };
         let progress = if budget == 0 {
-            self.rx.cancel_receive()?;
             Progress::Idle
         } else {
             self.rx.try_drain_requests(budget, |request, notify| {

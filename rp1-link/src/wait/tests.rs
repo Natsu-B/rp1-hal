@@ -254,6 +254,44 @@ fn rx_wait_rejects_generation_change_before_rechecking() {
 }
 
 #[test]
+fn full_poll_reply_ring_rearms_ticketed_rpc_requests() {
+    set_session(2);
+    let mut up = Memory::new();
+    let mut down = Memory::new();
+    let (tx, mut replies) = up.rings(1);
+    let (mut requests, rx) = down.rings(1);
+    let (data, ctrl) = down.parts();
+    let mut publisher = unsafe {
+        shm::wake::Words::rx(data, ctrl).publisher(
+            crate::generated::wake_session().unwrap(),
+            crate::generated::wake_session,
+        )
+    }
+    .unwrap();
+    let mut server = Server::new(
+        RingTx::new(tx, crate::notify::Poll),
+        RingRx::open(
+            rx,
+            unsafe { TicketDoorbell::<27, 1>::attach(data, ctrl, false, false) }.unwrap(),
+        ),
+    );
+
+    requests.push(&23).unwrap();
+    assert_eq!(publisher.publish(|| {}), Ok(true));
+    assert_eq!(server.serve(1, |value| value), Ok(crate::Progress::More));
+    assert_eq!(
+        server.serve(1, |_| unreachable!()),
+        Ok(crate::Progress::Idle)
+    );
+    assert_eq!(replies.pop(), Ok(Some(23)));
+
+    requests.push(&42).unwrap();
+    assert_eq!(publisher.publish(|| {}), Ok(true));
+    assert_eq!(server.serve(1, |value| value), Ok(crate::Progress::More));
+    assert_eq!(replies.pop(), Ok(Some(42)));
+}
+
+#[test]
 fn server_reserves_space_before_pop_and_caps_each_slice_at_eight() {
     set_session(2);
     let mut up = Memory::new();

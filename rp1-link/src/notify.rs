@@ -127,6 +127,16 @@ pub(crate) mod sealed {
             Ok(())
         }
 
+        /// Arm IRQ requests and retry reserving if a request raced the arm.
+        fn reserve_after_rearm<T: Message>(
+            &mut self,
+            _: Token,
+            _: &mut shm::RingRx<T>,
+            _: impl FnOnce() -> Result<u32, Error>,
+        ) -> Result<u32, Error> {
+            Ok(0)
+        }
+
         fn try_drain<T: Message>(
             &mut self,
             _: Token,
@@ -685,6 +695,27 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for TicketDoorbell<PIN, CORE> {
         Ok(())
     }
 
+    #[rp1_rt::cold]
+    fn reserve_after_rearm<T: Message>(
+        &mut self,
+        _: sealed::Token,
+        ring: &mut shm::RingRx<T>,
+        reserve: impl FnOnce() -> Result<u32, Error>,
+    ) -> Result<u32, Error> {
+        let Some(ticket) = &mut self.ticket else {
+            return Ok(0);
+        };
+        let reset = |_| Error::Reset;
+        if !ticket.is_armed() || ticket.pending().map_err(reset)? {
+            ticket.arm().map_err(reset)?;
+        }
+        if ring.available() != 0 {
+            reserve()
+        } else {
+            Ok(0)
+        }
+    }
+
     fn try_drain<T: Message>(
         &mut self,
         _: sealed::Token,
@@ -851,6 +882,22 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for Doorbell<PIN, CORE> {
             self.raise();
         }
     }
+
+    #[rp1_rt::cold]
+    fn reserve_after_rearm<T: Message>(
+        &mut self,
+        token: sealed::Token,
+        ring: &mut shm::RingRx<T>,
+        reserve: impl FnOnce() -> Result<u32, Error>,
+    ) -> Result<u32, Error> {
+        self.check(token)?;
+        if ring.prepare_wait() {
+            Ok(0)
+        } else {
+            reserve()
+        }
+    }
+
     #[inline(always)]
     fn try_drain<T: Message>(
         &mut self,
