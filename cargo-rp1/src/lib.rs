@@ -1011,6 +1011,7 @@ struct Instruction {
     address: u32,
     op: String,
     args: String,
+    after_data: bool,
 }
 type State = [Option<u32>; 16];
 fn reg(s: &str) -> Option<usize> {
@@ -1079,7 +1080,11 @@ fn pc_literal(args: &str) -> bool {
 fn parse(text: &str) -> (Vec<Instruction>, Vec<usize>) {
     let mut instructions = Vec::new();
     let mut roots = Vec::new();
+    let mut after_data = false;
     for line in text.lines() {
+        if line.trim() == "..." {
+            after_data = true;
+        }
         if line.trim_end().ends_with(">:") {
             roots.push(instructions.len());
             continue;
@@ -1094,12 +1099,14 @@ fn parse(text: &str) -> (Vec<Instruction>, Vec<usize>) {
         let mut p = body.splitn(2, char::is_whitespace);
         let op = p.next().unwrap_or("");
         if op.is_empty() || op.starts_with('.') || op == "undefined" {
+            after_data = true;
             continue;
         }
         instructions.push(Instruction {
             address,
             op: op.split('.').next().unwrap().to_string(),
             args: p.next().unwrap_or("").trim().to_string(),
+            after_data: std::mem::take(&mut after_data),
         });
     }
     (instructions, roots)
@@ -1130,6 +1137,72 @@ fn written(op: &str, args: &str, parts: &[&str]) -> Vec<usize> {
     };
     parts.iter().take(n).filter_map(|p| reg(p)).collect()
 }
+fn table_width(op: &str) -> Option<u32> {
+    let (kind, condition) = op.split_at_checked(3)?;
+    if ![
+        "", "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt",
+        "gt", "le", "al",
+    ]
+    .contains(&condition)
+    {
+        return None;
+    }
+    match kind {
+        "tbb" => Some(1),
+        "tbh" => Some(2),
+        _ => None,
+    }
+}
+
+/// PC advances by twice the unsigned table entry, independent of the table's base register.
+fn table_successors(
+    ins: &Instruction,
+    width: u32,
+    state: &State,
+    bound: Option<(usize, u32)>,
+    by_address: &BTreeMap<u32, usize>,
+    read_word: &impl Fn(u32) -> Option<u32>,
+) -> Option<Vec<usize>> {
+    let mut args = ins
+        .args
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .split(',')
+        .map(str::trim);
+    let base = reg(args.next()?)?;
+    let index = reg(args.next()?)?;
+    match (width, args.next(), args.next()) {
+        (1, None, None) | (2, Some("lsl #1"), None) => {}
+        _ => return None,
+    }
+    let pc = ins.address.checked_add(4)?;
+    let base = if base == 15 { pc } else { state[base]? };
+    let indexes = if let Some(index) = state[index] {
+        index..=index
+    } else {
+        // A bounded compiler switch may have padding after its last entry.
+        let (_, limit) = bound.filter(|&(r, limit)| r == index && limit <= u32::from(u16::MAX))?;
+        0..=limit
+    };
+    let mask = if width == 1 {
+        u32::from(u8::MAX)
+    } else {
+        u32::from(u16::MAX)
+    };
+    indexes
+        .map(|index| {
+            let entry = base.checked_add(width.checked_mul(index)?)?;
+            if width == 2 && !entry.is_multiple_of(2) {
+                return None;
+            }
+            let word = read_word(entry & !3)?;
+            let offset = (word >> (8 * (entry % 4))) & mask;
+            let address = pc.checked_add(2 * offset)?;
+            by_address.get(&address).copied()
+        })
+        .collect()
+}
+
 /// Control-flow constant propagation over the disassembly. Calls `visit(address, after)` with
 /// the register state after each processed instruction. `permissive = false` is the fail-closed
 /// mode (an unknown instruction forgets every register); `permissive = true` forgets only the
@@ -1147,6 +1220,8 @@ fn propagate(
         .map(|(i, x)| (x.address, i))
         .collect();
     let mut states: Vec<Option<State>> = vec![None; instructions.len()];
+    // Strict mode only: adjacent `cmp rN, #max; bhi default; tbb/tbh` fall-through evidence.
+    let mut index_bounds = vec![None; instructions.len()];
     // Permissive mode only: registers that reached an instruction with two different constants.
     let mut conflicts = vec![0u16; instructions.len()];
     let mut queue = VecDeque::new();
@@ -1166,6 +1241,7 @@ fn propagate(
             let dest = parts.first().and_then(|s| reg(s));
             let op = ins.op.as_str();
             let mut successors = Vec::new();
+            let mut unresolved_table = false;
             match op {
                 "mov" | "movs" | "movw" => {
                     if let Some(r) = dest {
@@ -1235,6 +1311,32 @@ fn propagate(
                         successors.push(j);
                     }
                 }
+                op if !permissive && let Some(width) = table_width(op) => {
+                    if let Some(targets) = table_successors(
+                        ins,
+                        width,
+                        &state,
+                        index_bounds[i],
+                        &by_address,
+                        &read_word,
+                    ) {
+                        successors = targets;
+                    } else {
+                        // Any decoded forward target within the entry width may be reached.
+                        unresolved_table = true;
+                        let pc = ins.address.saturating_add(4);
+                        let max = if width == 1 {
+                            u32::from(u8::MAX)
+                        } else {
+                            u32::from(u16::MAX)
+                        };
+                        successors.extend(
+                            by_address
+                                .range(pc..=pc.saturating_add(2 * max))
+                                .map(|(_, &j)| j),
+                        );
+                    }
+                }
                 "bx" | "tbb" | "tbh" => {}
                 op if op.starts_with('b')
                     && !matches!(op, "bic" | "bics" | "bfi" | "bfc" | "bkpt") =>
@@ -1279,18 +1381,42 @@ fn propagate(
             let is_return =
                 matches!(op, "bx" | "tbb" | "tbh") || (op == "pop" && ins.args.contains("pc"));
             // Permissive: no fall-through into the next function (after a no-return call).
-            if op != "b"
+            let fallthrough = (op != "b"
                 && !is_return
                 && i + 1 < instructions.len()
-                && !(permissive && roots.binary_search(&(i + 1)).is_ok())
-            {
-                successors.push(i + 1);
-            }
+                && !(permissive && roots.binary_search(&(i + 1)).is_ok()))
+            .then_some(i + 1);
+            let next_bound = fallthrough
+                .filter(|&j| {
+                    !permissive
+                        && !instructions[j].after_data
+                        && matches!(
+                            instructions[j].address.checked_sub(ins.address),
+                            Some(2 | 4)
+                        )
+                })
+                .and_then(
+                    |j| match (op, instructions[j].op.as_str(), parts.as_slice()) {
+                        ("cmp", "bhi", [r, limit]) => Some((reg(r)?, immediate(limit)?)),
+                        ("bhi", next, _) if table_width(next).is_some() => index_bounds[i],
+                        _ => None,
+                    },
+                );
             // A register written with a constant here is no longer a merge conflict.
             let mask = (0..16)
                 .filter(|r| conflicts[i] & (1 << r) != 0 && state[*r].is_none())
                 .fold(0u16, |m, r| m | (1 << r));
-            for next in successors {
+            let branch_state = if unresolved_table { [None; 16] } else { state };
+            let edges = successors
+                .into_iter()
+                .map(|next| (next, None, branch_state))
+                .chain(fallthrough.map(|next| (next, next_bound, state)));
+            for (next, bound, state) in edges {
+                let merged_bound = if states[next].is_none() || index_bounds[next] == bound {
+                    bound
+                } else {
+                    None
+                };
                 let (merged, merged_mask) = match states[next] {
                     None => (state, mask),
                     // Must analysis: a value survives only if every path agrees.
@@ -1317,9 +1443,13 @@ fn propagate(
                         (merged, m)
                     }
                 };
-                if states[next] != Some(merged) || conflicts[next] != merged_mask {
+                if states[next] != Some(merged)
+                    || conflicts[next] != merged_mask
+                    || index_bounds[next] != merged_bound
+                {
                     states[next] = Some(merged);
                     conflicts[next] = merged_mask;
+                    index_bounds[next] = merged_bound;
                     queue.push_back(next);
                 }
             }
@@ -1327,9 +1457,8 @@ fn propagate(
         if !permissive {
             break;
         }
-        // Jump tables (`tbb`/`tbh`) are not decoded, so their case blocks look unreachable. In the
-        // permissive mode, enter every unreached instruction of a function with the merged state of
-        // that function's reached table jumps (the registers do not change across the jump).
+        // For scratch discovery, seed unreached case code with the merged state of the function's
+        // table jumps. The registers do not change across the jump.
         let mut bounds: Vec<usize> = roots.clone();
         bounds.insert(0, 0);
         bounds.push(instructions.len());
@@ -1549,6 +1678,62 @@ mod tests {
         let call = "1000: ldr r1, [pc, #12]\n1002: bl 2000\n1006: ldrex r0, [r1]\n100a: bx lr";
         assert!(check_exclusives(call, |_| Some(0x1000_2000)).is_err());
     }
+    #[test]
+    fn jump_table_paths_join_the_exclusive_address_proof() {
+        for (op, table) in [
+            ("tbb [pc, r2]", ".word 0x04040202"),
+            ("tbh [pc, r2, lsl #1]", ".word 0x00040002"),
+        ] {
+            let text = format!(
+                "00001000 <f>:
+1000: movw r1, #0x2000
+1004: movt r1, #0x1000
+1008: cbz r0, 1018
+100a: {op}
+100e: {table}
+1012: movt r1, #0x2000
+1016: b 1018
+1018: ldrex r0, [r1]
+101c: bx lr"
+            );
+            let error = check_exclusives(&text, |_| None).unwrap_err().to_string();
+            assert!(error.contains("exclusive at 0x00001018"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_guarded_jump_table_proves_all_of_its_case_paths() {
+        for (op, word) in [
+            ("tbb [pc, r2]", 0x0000_0302),
+            ("tbh [pc, r2, lsl #1]", 0x0003_0002),
+        ] {
+            let text = format!(
+                "00001000 <f>:
+1000: movw r1, #0x2000
+1004: movt r1, #0x1000
+1008: cmp r2, #1
+100a: bhi 1018
+100c: {op}
+1010: .word {word:#x}
+1014: b 1018
+1016: b 1018
+1018: ldrex r0, [r1]
+101c: bx lr"
+            );
+            let read = |a| (a == 0x1010).then_some(word);
+            assert_eq!(check_exclusives(&text, read).unwrap(), 1);
+            let inconsistent = text.replace("1014: b 1018", "1014: movs r1, #0");
+            assert!(check_exclusives(&inconsistent, read).is_err());
+            let known_index = text
+                .replace("cmp r2, #1", "movs r2, #1")
+                .replace("bhi 1018", "nop");
+            assert_eq!(check_exclusives(&known_index, read).unwrap(), 1);
+            let unguarded = text.replace("bhi 1018", "cbnz r0, 1018");
+            assert!(check_exclusives(&unguarded, read).is_err());
+            assert!(check_exclusives(&text, |_| None).is_err());
+        }
+    }
+
     /// A double store writes memory and, with writeback, its base register. Nothing else.
     #[test]
     fn a_double_store_keeps_the_other_registers() {
