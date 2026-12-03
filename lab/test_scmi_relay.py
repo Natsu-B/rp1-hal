@@ -354,6 +354,17 @@ class Verify(unittest.TestCase):
         _, rows, _ = self.boot.judge()
         self.assertEqual(rows["M5-stuck"], "FAIL")
 
+    def test_repeated_force_needs_proc1_entries_and_its_line_off(self):
+        good = "RLY_STUCK entries_delta=16 irq1_enabled=0"
+        for line in ("", good + "\n" + good, "RLY_STUCK entries_delta=0 irq1_enabled=-",
+                     "RLY_STUCK entries_delta=16 irq1_enabled=1", "RLY_STUCK entries_delta=x irq1_enabled=0"):
+            capture(self.boot.dir, uart().replace(good, line))
+            _, rows, text = self.boot.judge()
+            self.assertEqual(rows["M5-stuck"], "FAIL", (line, text))
+        capture(self.boot.dir, uart())
+        _, rows, text = self.boot.judge()
+        self.assertEqual(rows["M5-stuck"], "PASS", text)
+
     def test_f1_needs_proc1_stopped_and_the_relays_rising(self):
         # The default boot has PLAT_SCMI saturated at 65,535 before and after F1: the u16 count
         # cannot show the rise, the relays (24 bits) do.

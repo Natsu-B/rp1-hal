@@ -345,16 +345,22 @@ def judge(boot):
 
     # M5-stuck observes quarantine under a repeated force. proc1's thread is stopped;
     # UART and linux-status read the published state, while the relay remains Relaying.
+    # The published state alone would pass a server that quarantined without disabling its
+    # line, so proc1's own sample must show entries and IRQ1 off.
     stuck = lines(uart, "RLY_COUNTS after=stuck ")
     status = boot / "status-stuck.txt"
     linux = status.exists() and "scmi=Quarantined" in status.read_text(errors="replace")
+    samples = lines(uart, "RLY_STUCK ")
+    sample = samples[0] if len(samples) == 1 else {}
+    entered = sample.get("entries_delta", "").isdigit() and int(sample["entries_delta"]) > 0
     ok = (len(stuck) == 1 and stuck[0].get("plat_scmi", "").startswith("Quarantined")
-          and stuck[0].get("relay_state") == "Relaying" and linux)
-    sample = one(uart, "RLY_STUCK ") or {}
+          and stuck[0].get("relay_state") == "Relaying" and linux
+          and entered and sample.get("irq1_enabled") == "0")
     row("M5-stuck", "PASS" if ok else "FAIL",
         f"count_lines={len(stuck)} plat_scmi={stuck[0].get('plat_scmi') if stuck else '-'} "
         f"relay_state={stuck[0].get('relay_state') if stuck else '-'} linux_quarantined={int(linux)} "
-        f"entries_delta={sample.get('entries_delta', '-')} irq1_enabled={sample.get('irq1_enabled', '-')}")
+        f"stuck_samples={len(samples)} entries_delta={sample.get('entries_delta', '-')} "
+        f"irq1_enabled={sample.get('irq1_enabled', '-')}")
 
     failed = [n for n, v in rows if v == "FAIL"]
     unproven = [n for n, v in rows if v == "UNPROVEN"]
