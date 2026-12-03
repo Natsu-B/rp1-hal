@@ -352,6 +352,13 @@ fn custom_irq_assertions(d: &metadata::Declaration) -> Result<String> {
                 "ASSERT(__rp1_p{core}_SysTick != __rp1_default, \"proc{core}.systick needs #[interrupt(proc{core})] fn SysTick()\");\n"
             ));
         }
+        if let Some(alarm) = c.periodic_alarm() {
+            let n = alarm.strip_prefix("ALARM").unwrap();
+            writeln!(
+                checks,
+                "ASSERT(__rp1_p{core}_TIMER_{n} != __rp1_default_irq, \"proc{core}.periodic needs #[interrupt(proc{core})] fn TIMER_{n}()\");"
+            )?;
+        }
         if c.custom_doorbell_handler || !c.gpio_irq.is_empty() {
             checks.push_str(&format!(
                 "ASSERT(__rp1_p{core}_IO_BANK0_user != __rp1_default_irq, \"proc{core} needs a custom IO_BANK0 handler\");\n"
@@ -1522,6 +1529,20 @@ mod tests {
             assert!(generated.layout.contains(&format!(
                 "ASSERT(__rp1_p{core}_SysTick != __rp1_default, \"proc{core}.systick needs #[interrupt(proc{core})] fn SysTick()\");"
             )));
+            assert!(generated.layout.contains(&format!(
+                "ASSERT(__rp1_p{core}_TIMER_2 != __rp1_default_irq,"
+            )));
+            assert!(
+                !generated
+                    .layout
+                    .contains(&format!("ASSERT(__rp1_p{other}_TIMER_2"))
+            );
+            assert!(
+                !generate("assign", "0.1", &raw, [0; 32], [0; 20])
+                    .unwrap()
+                    .layout
+                    .contains(&format!("ASSERT(__rp1_p{core}_TIMER_2"))
+            );
             assert!(
                 !generated
                     .layout
@@ -1534,6 +1555,12 @@ mod tests {
             ))
             .unwrap();
             d.validate().unwrap();
+            assert!(
+                !generate("assign", "0.1", &d, [0; 32], [0; 20])
+                    .unwrap()
+                    .layout
+                    .contains(&format!("ASSERT(__rp1_p{core}_TIMER_0"))
+            );
             let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
             assert!(!source.contains("pub periodic:"));
             assert!(!source.contains("pub systick:"));

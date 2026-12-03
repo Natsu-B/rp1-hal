@@ -54,6 +54,8 @@ STATIC
   both cores, and each core's SysTick vector names its own handler. Restarting SysTick discards
   any pending tick from the previous period. The conflicting assignments
   are build errors ([declaration](declaration-and-note.md#132-アラームと-systick-の割当)).
+- **Breaking. STATIC.** A dedicated `periodic = "ALARMn"` declaration requires the owning
+  core's `#[interrupt(procN)] fn TIMER_n()` at link time.
 - **Breaking. STATIC.** `rp1_link::generated::StartupLayout` requires the
   NOTE's `required_caps` mask. The generated startup functions supply it and
   refuse requests that omit a required capability.
