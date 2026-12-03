@@ -17,7 +17,7 @@ import sys
 REPO = Path(__file__).resolve().parent.parent
 # rp1-build's PLATFORM_STACK_MARGIN. Raising it is a decision, so it is repeated here.
 LIMIT = 768
-BOUND = re.compile(r"^stack_static1?=PASS s_plat=(\d+) .*\bmargin=(\d+)\b.*$")
+BOUND_FIELDS = re.compile(r"(?:^|\s)(s_plat|margin)=(\S*)")
 SERVICES = re.compile(r"^stack_services scmi=proc([01])$")
 
 
@@ -27,10 +27,13 @@ class NoBound(Exception):
 
 def within(line):
     """S_plat of a passing `stack_static` or `stack_static1` line within its margin and LIMIT."""
-    m = BOUND.match(line)
-    if not m:
+    fields = BOUND_FIELDS.findall(line)
+    if (not line.startswith(("stack_static=PASS s_plat=", "stack_static1=PASS s_plat="))
+            or sorted(key for key, _ in fields) != ["margin", "s_plat"]
+            or any(re.fullmatch(r"[0-9]+", value) is None for _, value in fields)):
         raise NoBound(line)
-    s_plat, margin = map(int, m.groups())
+    values = dict(fields)
+    s_plat, margin = int(values["s_plat"]), int(values["margin"])
     if s_plat > margin:
         raise NoBound(f"s_plat={s_plat} exceeds the image's margin={margin}")
     if s_plat > LIMIT:

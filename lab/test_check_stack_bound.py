@@ -78,6 +78,18 @@ class Bound(unittest.TestCase):
             with self.subTest(output=output), self.assertRaisesRegex(tool.NoBound, reason):
                 tool.bound(output, code)
 
+    def test_repeated_bound_fields_fail(self):
+        served = result(240, services="stack_services scmi=proc1\n")
+        for prefix, line in (("", result(740)), (served, proc1(740))):
+            for field, duplicate in (
+                ("margin=768", "margin=512 margin=768"),
+                ("s_plat=740", "s_plat=740 s_plat=900"),
+                ("margin=768", "margin=bad margin=768"),
+            ):
+                output = prefix + line.replace(field, duplicate)
+                with self.subTest(output=output), self.assertRaises(tool.NoBound):
+                    tool.bound(output, 0)
+
     def test_the_reason_is_reported(self):
         failed = SETUP + "stack_static=FAIL reason=recursion at=f+0x2\n"
         with self.assertRaisesRegex(tool.NoBound, r"reason=recursion at=f\+0x2"):
