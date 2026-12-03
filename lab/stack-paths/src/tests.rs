@@ -324,7 +324,6 @@ fn p2e_no_notation_of_a_shift_keeps_the_value() {
         "bic.w r0, r1, r2, rrx",
         "uxtb.w r0, r1, ror #8",
         "it eq\n lsleq r0, r1, #2",
-        "itt eq\n lsleq.w r0, r1, #2\n nopeq",
     ];
     // A shifted register would name another address than the one it was loaded with.
     let constant = "push {r4, lr}\n movw r1, #0xed28\n movt r1, #0xe000\n movs r2, #4\n mov r0, r1";
@@ -345,6 +344,16 @@ fn p2e_no_notation_of_a_shift_keeps_the_value() {
             "{shift}: {error}"
         );
     }
+    let conditional = |op| {
+        helper(&format!(
+            "{constant}\n itt eq\n {op}\n moveq r4, r4\n {store}"
+        ))
+    };
+    conditional("moveq.w r0, r1").unwrap();
+    assert_eq!(
+        conditional("lsleq.w r0, r1, #2").unwrap_err().reason,
+        "fault-return-store"
+    );
     // Nor does it keep the link.
     helper("mov r1, lr\n mov lr, r1\n bx lr").unwrap();
     for shift in shifts
@@ -358,6 +367,30 @@ fn p2e_no_notation_of_a_shift_keeps_the_value() {
         .expect_err(&shift);
     }
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn p2e_loads_a_conditional_mmio_literal() {
+    helper_return(
+        "1200: movs r1, #1
+1202: itt eq
+1204: ldreq r0, [pc, #4]
+1206: streq r1, [r0]
+1208: bx lr
+120c: .word 0xe000ed28",
+    )
+    .unwrap();
+}
+
+#[test]
+fn p2e_requires_each_it_slot_to_match_the_pattern() {
+    let body = "1200: itt ne
+1202: movne r0, r0
+1204: moveq r1, r1
+1206: bx lr";
+    assert_eq!(helper_return(body).unwrap_err().reason, "fault-return-it");
+    helper_return(&body.replace("itt ne", "ite ne")).unwrap();
+    helper_return(&body.replace("moveq", "movne")).unwrap();
 }
 
 #[test]

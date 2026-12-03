@@ -34,6 +34,8 @@ impl Value {
 struct ItBlock {
     /// Index after the last instruction of the block.
     end: usize,
+    // Bit zero describes the last slot; the implicit first slot is always Then.
+    then_slots: u8,
     condition: &'static str,
     holds: bool,
 }
@@ -50,19 +52,27 @@ impl ItBlock {
             return Some(Err("fault-return-it"));
         };
         let end = i + 2 + pattern.len();
+        let then_slots = pattern
+            .bytes()
+            .fold(1, |slots, c| (slots << 1) | u8::from(c == b't'));
         Some(Ok([true, false].map(|holds| Self {
             end,
+            then_slots,
             condition,
             holds,
         })))
     }
 
     /// Whether the instruction runs on this path.
-    fn runs(self, op: &str) -> Result<bool, &'static str> {
-        if op.ends_with(self.condition) {
-            Ok(self.holds)
-        } else if opposite(self.condition).is_some_and(|c| op.ends_with(c)) {
-            Ok(!self.holds)
+    fn runs(self, i: usize, op: &str) -> Result<bool, &'static str> {
+        let is_then = self.then_slots & (1 << (self.end - i - 1)) != 0;
+        let expected = if is_then {
+            Some(self.condition)
+        } else {
+            opposite(self.condition)
+        };
+        if expected.is_some_and(|condition| op.ends_with(condition)) {
+            Ok(self.holds == is_then)
         } else {
             Err("fault-return-it")
         }
@@ -220,7 +230,7 @@ impl Program {
                 continue;
             }
             if let Some(it) = block {
-                let runs = it.runs(&insn.op).map_err(fail)?;
+                let runs = it.runs(i, &insn.op).map_err(fail)?;
                 if i + 1 == it.end {
                     state.it = None;
                 } else if data_op(&insn.op).is_some_and(|(base, _)| writes_flags(base)) {
@@ -406,9 +416,10 @@ impl Program {
         }
         for (n, reg) in regs.into_iter().enumerate() {
             if base == PC && load && op == "ldr" {
-                let dest = insn.args.split(',').next().unwrap_or("");
-                state.regs[reg] = self
-                    .literal(insn, dest)
+                state.regs[reg] = insn
+                    .args
+                    .split_once(',')
+                    .and_then(|(_, operand)| self.literal_word(insn.address, operand.trim()))
                     .map_or(Value::Unknown, Value::Constant);
             } else {
                 state.transfer(address.add(Value::Constant(4 * n as u32)), reg, width, load)?;
