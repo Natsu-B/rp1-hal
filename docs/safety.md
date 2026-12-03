@@ -69,7 +69,7 @@ owner の `p.safety` は宣言の順に出力 1 本につき 1 回の呼び出�
   `Safe` は owner の core で作られ、`SafeSlot` はその core でしか出し入れできない（他の core では `Err` / `None`）。
   thread の生存も要るなら `progress = ["isr", "thread"]` と宣言し、thread が `p.safety.thread.beat()` を打つ（`ThreadBeat`、owner の core）。
 - `Safe<T>` は `T` を返さず、`&mut T` も貸さない。`Outputs` は封印（sealed）: 実装は `PwmOutput<N, C>`（指令 `DutyTicks`、IDLE = duty 0、
-  周期を超える duty は周期に切り詰め）、`GpioOutput<P, SAFE_HIGH>`（指令 `PinState`、IDLE = safe のレベル）、`()`、それらの tuple（2〜4 個）だけ。
+  周期を超える duty は周期に切り詰め）、`GpioOutput<P, SAFE_HIGH>`（指令 `PinState`、IDLE = safe のレベル）、`()`、それらの tuple（2〜4 個）だけ。宣言の出力は EN の他に 4 本まで（§2）。
 
 feature `safety` は宣言とセットで要る（宣言の無い像の fault 経路を 1 byte も変えないため、§6）。片方だけだと、生成コードの
 `rp1_rt::__safety_declared!()` / `__safety_undeclared!()` が直し方を書いたエラーで止める（未定義の名前やリンクエラーより前。宣言なしで feature だけの検査は RP1 の像のときだけ:
@@ -83,6 +83,7 @@ host の workspace の build は package の間で feature が混ざるため）
 | `progress_ms` は 4〜335。監視周期 S = progress_ms / 4 | SysTick は 200 MHz で 24 bit（S ≤ 83,886 µs）、S ≥ 1 ms |
 | `progress`（任意、既定 `["loop"]`）: `service()` の文脈 `"loop"` か `"isr"` を 1 つ、加えて `"thread"` | 各源が P 以内に進まなければ Blocked |
 | `prepare_ms`（任意、既定 3 × progress_ms） | 下の「準備時間」 |
+| 出力は EN の他に 4 本まで | `Outputs` の tuple は 4 個まで（設計の tuple の上限）。出力ごとに監視の毎 tick のピン照合と FORCE が長くなる |
 | `enable.kind = "gpio"`、出力の `kind` は `"gpio"` か `"pwm"` | EN は RIO で出す。`"pio"` は拒否（PIO の出力は PIO dead-man と一緒に S2） |
 | 各ピンは owner の所有（`gpio` / `pwmN` の channel）、重複なし | 表の FUNCSEL を宣言から作る |
 | PWM 出力の channel を運べる別のピンを、どちらの core も持たない | その channel を別のピンに出してから `p.safety` に渡すと、gate が FORCE しないピンを駆動できる |
@@ -196,8 +197,8 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 |---|---|
 | rp1-proto `safety::tests`（M2a / M2b の模型、変異つき） | gate と Watcher の規則（docs/protocol.md §11・§12）。S1a は FORCE と RELEASE の各 store に readback を足した（模型は各 CTRL の readback を 1 step にする） |
 | rp1-hal `safety::tests`（`an_arm_is_offered_prepared_released_and_driven` ほか） | HAL の配線: 作る順と readback、語の対応、IDLE → settle → PREPARED、RUN の順、trip と code（同じ core の割り込みの報告が重なる場合を含む）、読み戻せない指令の戻り値、progress（2 つの読みの間の印、繰り上がり、thread）、ピン照合の記録、backstop、drop / forget、`SafeSlot`、`PrepareTooShort` |
-| rp1-hal `tests/ui_safety`・`tests/pass_safety`（rp1-build が生成したコード `tests/safety_generated.inc` に対して） | 別の channel・出力の抜け・足し・宣言したピンの `Pin`・利用者の `Outputs`・`&mut T` / `T` を返す API・safe なコードからの生成コード用の入口がコンパイルできること、`SafeSlot` を割り込みから使う例がコンパイルできないこと |
-| rp1-build `safety::tests` | 表の生成（EN 先頭、FUNCSEL、pad）、E7 の拒否、生成コード、宣言の無い時の 1 行、`safety_generated.inc` が最新であること |
+| rp1-hal `tests/ui_safety`・`tests/pass_safety`（rp1-build が生成したコード `tests/safety_generated.inc`・`safety_generated_four.inc` に対して） | 別の channel・出力の抜け・足し・宣言したピンの `Pin`・利用者の `Outputs`・`&mut T` / `T` を返す API・safe なコードからの生成コード用の入口がコンパイルできること、`SafeSlot` を割り込みから使う例・出力 4 本の宣言がコンパイルできないこと |
+| rp1-build `safety::tests` | 表の生成（EN 先頭、FUNCSEL、pad）、E7 の拒否（出力 5 本を含む）、生成コード、宣言の無い時の 1 行、生成した試験用のコードが最新であること |
 | rp1-rt `with_safety_the_state_goes_through_the_hook_after_the_details` | hook の位置（詳細の後、STATE の store を hook が持つ） |
 | `lab/safe-outputs/static_check.py`（CI の firmware 行） | handler・そこから呼ぶ関数・表・行の配置、常駐部の外への分岐、間接分岐 |
 | 実機 `lab/safe-outputs`（測定 2 と刺激） | §5 の UNKNOWN の値と各行の上限。**未実行** |
