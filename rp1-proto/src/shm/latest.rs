@@ -109,9 +109,9 @@ impl<T: Message> LatestTx<T> {
         // SAFETY: the face lies inside the region (`check_region`), starts 8-byte aligned and
         // is not the published one.
         unsafe {
-            let face = self.base.add(face(seq, size_of::<T>()));
+            let face = self.base.wrapping_add(face(seq, size_of::<T>()));
             copy_to_mapping(face, header.as_ptr().cast(), FACE_HEADER);
-            let data = face.add(FACE_HEADER);
+            let data = face.wrapping_add(FACE_HEADER);
             copy_to_mapping(data, ptr::from_ref(value).cast(), size_of::<T>());
             barrier();
             st(self.base, SEQ, seq);
@@ -232,9 +232,9 @@ impl<T: Message> LatestRx<T> {
         let mut header = [0u32; FACE_HEADER / 4];
         // SAFETY: the face lies inside the region (`check_region`) and starts 8-byte aligned.
         let value = unsafe {
-            let face = self.base.add(face(seq, size_of::<T>()));
+            let face = self.base.wrapping_add(face(seq, size_of::<T>()));
             copy_from_mapping(header.as_mut_ptr().cast(), face, FACE_HEADER);
-            read_value(face.add(FACE_HEADER))
+            read_value(face.wrapping_add(FACE_HEADER))
         };
         barrier();
         // Not `seq + 1` either: once that is committed, the writer may be reusing this face.

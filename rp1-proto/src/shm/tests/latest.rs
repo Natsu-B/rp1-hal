@@ -212,6 +212,37 @@ fn a_publication_needs_no_readback() {
     }
 }
 
+/// An I/O window is no Rust allocation: its base has no provenance, and every access goes to
+/// the bus. Under Miri, `add` on such a base is reported as undefined; `wrapping_add` is not.
+#[test]
+fn an_io_window_outside_rust_memory() {
+    const WINDOW: usize = 0x4000_0000;
+    for is_32_bit in [false, true] {
+        let len = latest_size(12);
+        let recorder = Rc::new(RefCell::new(Recorder {
+            memory: vec![0; len],
+            base: WINDOW,
+            is_32_bit,
+            events: Vec::new(),
+        }));
+        bus::run(&recorder, || {
+            let base = core::ptr::without_provenance_mut::<u8>(WINDOW);
+            let mut tx = unsafe { LatestTx::<[u32; 3]>::attach(base, len, 2) }.unwrap();
+            let mut rx = unsafe { LatestRx::<[u32; 3]>::attach(base, len, || 0) }.unwrap();
+            for n in 1..=3 {
+                tx.write(&[n; 3], stamp(n), n);
+                let snapshot = rx.read(|| 0).unwrap().unwrap();
+                assert_eq!((snapshot.value, snapshot.arm), ([n; 3], n));
+            }
+        });
+        let events = Recorder::take(&recorder);
+        assert!(events.iter().all(|e| match *e {
+            Load { offset, size } | Store { offset, size, .. } => offset + size <= len,
+            Barrier => true,
+        }));
+    }
+}
+
 /// RP1 loads of one read. Over the outbound window each is a PCIe round trip.
 #[test]
 fn rp1_load_count() {

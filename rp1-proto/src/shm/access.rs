@@ -1,4 +1,8 @@
 //! Volatile word access to a mapping and copies between a mapping and ordinary memory.
+//!
+//! A mapping may be I/O memory outside every Rust allocation, where `add` is undefined even
+//! when the address is valid. Offsets into it use `wrapping_add`; callers check them against
+//! the region length.
 use crate::Message;
 use core::{
     mem::{MaybeUninit, size_of},
@@ -9,38 +13,38 @@ use core::{
 pub(super) unsafe fn ld(base: *const u8, offset: usize) -> u32 {
     #[cfg(test)]
     {
-        super::tests::model::before_load(unsafe { base.add(offset) });
-        if let Some(value) = super::tests::bus::load(unsafe { base.add(offset) }, 4) {
+        super::tests::model::before_load(base.wrapping_add(offset));
+        if let Some(value) = super::tests::bus::load(base.wrapping_add(offset), 4) {
             return value as u32;
         }
     }
-    unsafe { ptr::read_volatile(base.add(offset).cast()) }
+    unsafe { ptr::read_volatile(base.wrapping_add(offset).cast()) }
 }
 #[inline(always)]
 pub(super) unsafe fn st(base: *mut u8, offset: usize, value: u32) {
     #[cfg(test)]
-    if super::tests::bus::store(unsafe { base.add(offset) }, 4, value.into()) {
+    if super::tests::bus::store(base.wrapping_add(offset), 4, value.into()) {
         return;
     }
-    unsafe { ptr::write_volatile(base.add(offset).cast(), value) }
+    unsafe { ptr::write_volatile(base.wrapping_add(offset).cast(), value) }
 }
 #[cfg(target_pointer_width = "64")]
 #[inline(always)]
 unsafe fn ld64(base: *const u8, offset: usize) -> u64 {
     #[cfg(test)]
-    if let Some(value) = super::tests::bus::load(unsafe { base.add(offset) }, 8) {
+    if let Some(value) = super::tests::bus::load(base.wrapping_add(offset), 8) {
         return value;
     }
-    unsafe { ptr::read_volatile(base.add(offset).cast()) }
+    unsafe { ptr::read_volatile(base.wrapping_add(offset).cast()) }
 }
 #[cfg(target_pointer_width = "64")]
 #[inline(always)]
 unsafe fn st64(base: *mut u8, offset: usize, value: u64) {
     #[cfg(test)]
-    if super::tests::bus::store(unsafe { base.add(offset) }, 8, value) {
+    if super::tests::bus::store(base.wrapping_add(offset), 8, value) {
         return;
     }
-    unsafe { ptr::write_volatile(base.add(offset).cast(), value) }
+    unsafe { ptr::write_volatile(base.wrapping_add(offset).cast(), value) }
 }
 
 /// Copy `bytes` bytes (padded up to 4/8) from a mapping into ordinary memory.
