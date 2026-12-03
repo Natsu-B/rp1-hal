@@ -627,7 +627,10 @@ fn an_output_store_that_does_not_read_back_trips() {
         let mut safe = armed();
         crate::test_mmio::set(DUTY0, 0);
         crate::test_mmio::with_read_mask(DUTY0, 0xff);
-        assert_eq!(safe.drive_local(|| DutyTicks::new(1_000)), Ok(()));
+        assert_eq!(
+            safe.drive_local(|| DutyTicks::new(1_000)),
+            Err(Refused::ReadBack(ReadBack { address: DUTY0 }))
+        );
         assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
         at(20_000);
         tick();
@@ -639,6 +642,45 @@ fn an_output_store_that_does_not_read_back_trips() {
                 code: TripCode::READ_BACK
             })
         );
+        core::mem::forget(safe);
+    });
+}
+
+/// `GPIO 12 PWM, GPIO 7 high-safe GPIO` released, driving; the thread beats as well.
+fn armed_two() -> Safe<(Motor, Lamp)> {
+    unsafe { io::init_monitor() };
+    tick_of(&TABLE_TWO);
+    let channels = pwm::start_for_test();
+    let setup = unsafe { Token::__new(&TABLE_TWO).__force() }.unwrap();
+    let motor = unsafe { setup.__pwm(channels.channel0, Config::from_ticks(PWM_TICKS)) }.unwrap();
+    let lamp: Lamp = unsafe { setup.__gpio() }.unwrap();
+    let mut safe = unsafe { setup.__finish((motor, lamp)) };
+    let thread = unsafe { ThreadBeat::__new() };
+    for t in 1..=4 {
+        at(t * 5_000);
+        thread.beat();
+        if safe.service() == Phase::Offered {
+            safe.arm_local();
+        }
+        tick_of(&TABLE_TWO);
+    }
+    assert_eq!(safe.service(), Phase::Armed);
+    safe
+}
+
+#[test]
+fn a_store_that_does_not_read_back_forces_and_is_returned_after_every_output() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    record(bench(0), || {
+        let mut safe = armed_two();
+        crate::test_mmio::set(DUTY0, 0);
+        crate::test_mmio::with_read_mask(DUTY0, 0xff);
+        let result = safe.drive_local(|| (DutyTicks::new(1_000), PinState::Low));
+        assert_eq!(result, Err(Refused::ReadBack(ReadBack { address: DUTY0 })));
+        assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
+        assert_eq!(crate::read(LAMP.ctrl() as usize), LAMP.safe_ctrl());
+        // The GPIO output after the failed PWM store took its command all the same.
+        assert_eq!(crate::read(RIO_OUT) & 1 << 7, 0);
         core::mem::forget(safe);
     });
 }

@@ -245,10 +245,21 @@ impl<R: Role> gate::Io for Hw<R> {
     }
 }
 
-/// The owner's role: its outputs, and the pins to force when an output does not read back.
+/// The owner's role: its outputs, the pins to force when an output does not read back, and the
+/// first such store, for the caller.
 pub(super) struct Owned<'a, T> {
-    pub(super) outputs: &'a mut T,
-    pub(super) table: &'static Table,
+    outputs: &'a mut T,
+    table: &'static Table,
+    pub(super) failed: Option<ReadBack>,
+}
+impl<'a, T> Owned<'a, T> {
+    pub(super) fn new(outputs: &'a mut T, table: &'static Table) -> Self {
+        Self {
+            outputs,
+            table,
+            failed: None,
+        }
+    }
 }
 impl<T> Role for Owned<'_, T> {}
 impl<T: Outputs> gate::Outputs for Hw<Owned<'_, T>> {
@@ -256,9 +267,10 @@ impl<T: Outputs> gate::Outputs for Hw<Owned<'_, T>> {
     const IDLE: T::Command = T::IDLE;
     fn apply(&mut self, command: T::Command) {
         // A store that does not read back is a fault of the outputs: trip.
-        if self.0.outputs.__apply(command).is_err() {
+        if let Err(error) = self.0.outputs.__apply(command) {
             let table = self.0.table;
             super::report(table, table.owner, super::TripCode::READ_BACK);
+            self.0.failed.get_or_insert(error);
         }
     }
     fn now(&mut self) -> u64 {
