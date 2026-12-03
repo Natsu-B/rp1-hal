@@ -2,13 +2,13 @@
 # Linux-side check for the real Raspberry Pi OS environment (stock kernel, NFS root, systemd).
 # Run as root on the target, e.g. from the serial console. Prints an inventory and runs the
 # examples/dual-core ping RPC check (linux-ping, 1000 round trips by default).
-# Ends with exactly one REALOS_CHECK_RESULT=PASS|FAIL line.
+# Ends with exactly one REALOS_CHECK_RESULT=PASS|FAIL line; the reasons are REALOS_FAIL lines.
 # Everything is also written to OUTDIR (default /var/log/rp1-realos/<boot id>).
 # Optional: PING (default linux-ping from PATH), ROUNDS (default 1000),
 # EXPECTED_ROOT_FSTYPE (default nfs; set to e.g. ext4 for an SD root).
-boot_id=$(cat /proc/sys/kernel/random/boot_id) || { echo "REALOS_CHECK_RESULT=FAIL boot_id"; exit 1; }
+boot_id=$(cat /proc/sys/kernel/random/boot_id) || { echo "REALOS_FAIL boot_id"; echo "REALOS_CHECK_RESULT=FAIL"; exit 1; }
 out=${OUTDIR:-/var/log/rp1-realos/$boot_id}
-mkdir -p "$out" || { echo "REALOS_CHECK_RESULT=FAIL out_dir"; exit 1; }
+mkdir -p "$out" || { echo "REALOS_FAIL out_dir"; echo "REALOS_CHECK_RESULT=FAIL"; exit 1; }
 ping=${PING:-linux-ping}
 rounds=${ROUNDS:-1000}
 FAILED=
@@ -111,6 +111,7 @@ echo REALOS_CHECK_END
 if [ -z "$FAILED" ]; then
     echo REALOS_CHECK_RESULT=PASS
 else
-    echo "REALOS_CHECK_RESULT=FAIL$FAILED"
+    # The reasons are the REALOS_FAIL lines above; the result line has one form.
+    echo REALOS_CHECK_RESULT=FAIL
     exit 1
 fi

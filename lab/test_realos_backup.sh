@@ -186,3 +186,14 @@ default_out=$(PATH="$test_dir/devbin:$PATH" bash "$here/realos/check-linux-devic
 explicit_out=$(OUTDIR=/somewhere/else PATH="$test_dir/devbin:$PATH" \
     bash "$here/realos/check-linux-devices.sh" bogus 2>/dev/null | sed -n 's/^DEVCHECK_END .* out=//p' || true)
 [[ $explicit_out == /somewhere/else ]]
+
+# The result line of check-realos.sh is exactly PASS or FAIL; reasons are REALOS_FAIL lines.
+printf '#!/bin/sh\nexit 1\n' > "$test_dir/devbin/mkdir"
+early=$(PATH="$test_dir/devbin:$PATH" sh "$here/realos/check-realos.sh" 2>&1 || true)
+grep -Fxq 'REALOS_FAIL out_dir' <<< "$early"
+grep -Fxq 'REALOS_CHECK_RESULT=FAIL' <<< "$early"
+# On this host there are no RP1 UIO nodes, so the run ends with failures.
+late=$(OUTDIR="$test_dir/realos-out" timeout 120 sh "$here/realos/check-realos.sh" 2>&1 || true)
+grep -Fxq 'REALOS_FAIL uio_rp1:link' <<< "$late"
+[[ $(grep -c '^REALOS_CHECK_RESULT=' <<< "$late") == 1 ]]
+grep -Fxq 'REALOS_CHECK_RESULT=FAIL' <<< "$late"
