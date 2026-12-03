@@ -168,8 +168,13 @@ GOOD = {
                         reason=4),
     "MONITOR_STALL": dict(arm=5, began=1000, ended=201000, fell=29000, state_at_resume=5, next_state=5, next_arm=5),
     "COLLIDE": dict(delay_us=1, arm=6, asked_at=1000, trip_at=1001, observed_from=990, observed_until=31010,
-                    samples=3000, max_gap_us=20, high_samples=10, last_high_at=1020, forced_m2=0, forced_m4=1,
+                    samples=3000, max_gap_us=8, high_samples=10, last_high_at=1020, forced_m2=0, forced_m4=1,
                     state=5, arm_after=6),
+    # The capture's gap limit: a 5 µs turn + a 3 µs backstop tick + W (1 µs) + 2 µs = 11 µs.
+    "SCHEDULE": dict(m_latency_max_cycles=400, m_span_max_cycles=900, m_anchor_over_us=1, m_anchor_under_us=0,
+                     b_latency_max_cycles=600, b_span_max_cycles=600, b_anchor_over_us=0, b_anchor_under_us=1),
+    "LOOP": dict(n=1000, min_cycles=400, max_cycles=1000),
+    "GAPS": dict(le1=10, le3=2000, le7=900, le15=20, le31=0, le63=0, le127=0, le255=0, more=0, max_us=9),
     "UNACKED": dict(arm=7, over_at=1500, fell=6000, en_high_now=0, began=1000, ended=201000, state=5,
                     state_arm=7, reason=3),
     "END": {},
@@ -212,6 +217,9 @@ def boot_lines(image="full", changes=None, **named):
         if kind == "M2":
             base = GOOD["M2" if key == "normal" else "M2_FAULT"]
             line = render(kind, values(kind, key, base))
+        elif kind in ("SCHEDULE", "GAPS"):
+            text_field = "window" if kind == "SCHEDULE" else "capture"
+            line = render(kind, values(kind, key, {**GOOD[kind], text_field: key}))
         elif kind == "RELEASE_STOP":
             line = release_stop(*key, **changes.get(kind, {}), **changes.get((kind, key), {}))
         elif kind in ("END_BEGIN", "END_RESULT"):
@@ -240,8 +248,8 @@ class Verify(unittest.TestCase):
         return verify.verify(text, image)[1]
 
     def test_every_firmware_line_has_a_format(self):
-        for kind in ["START", "PRE", "ARM", "M2", "OLD_DUTY", "OWNER_STALL", "MONITOR_STALL", "RELEASE_STOP",
-                     "COLLIDE", "UNACKED", "END", "END_BEGIN", "END_RESULT"]:
+        for kind in ["START", "PRE", "ARM", "M2", "SCHEDULE", "LOOP", "OLD_DUTY", "GAPS", "OWNER_STALL",
+                     "MONITOR_STALL", "RELEASE_STOP", "COLLIDE", "UNACKED", "END", "END_BEGIN", "END_RESULT"]:
             self.assertIn(kind, FORMATS)
 
     def test_the_verifiers_fields_are_the_firmwares(self):
@@ -321,9 +329,43 @@ class Verify(unittest.TestCase):
         # The last high outside the capture: the capture is not one.
         self.assertEqual(self.result(boot(changes={("COLLIDE", 7): {"last_high_at": 900}})), "FAIL")
 
+    def test_the_capture_gap_limit_is_this_boots_loop_tick_and_force(self):
+        # 1,000 cycles (5 µs) + 600 cycles (3 µs) + W 1 µs + 2 µs = 11 µs.
+        self.assertIn("capture_gap_us=11.0 ", verify.verify(boot())[0][0])
+        self.assertEqual(self.result(boot(changes={("COLLIDE", 3): {"max_gap_us": 11}})), "PASS")
+        self.assertEqual(self.result(boot(changes={("COLLIDE", 3): {"max_gap_us": 12}})), "UNDECIDED")
+        longer_turn = {("LOOP", None): {"max_cycles": 1200}, ("COLLIDE", 3): {"max_gap_us": 12}}
+        self.assertEqual(self.result(boot(changes=longer_turn)), "PASS")
+        longer_tick = {("SCHEDULE", "normal"): {"b_span_max_cycles": 800}, ("COLLIDE", 3): {"max_gap_us": 12}}
+        self.assertEqual(self.result(boot(changes=longer_tick)), "PASS")
+        # The fault window's span is reported, not used.
+        fault_tick = {("SCHEDULE", "fault"): {"b_span_max_cycles": 9000}, ("COLLIDE", 3): {"max_gap_us": 12}}
+        self.assertEqual(self.result(boot(changes=fault_tick)), "UNDECIDED")
+
+    def test_a_schedule_that_strayed_from_systick_leaves_m_undecided(self):
+        strayed = {("SCHEDULE", "normal"): {"m_anchor_over_us": 300}}
+        lines, result = verify.verify(boot(changes=strayed))
+        self.assertEqual(result, "UNDECIDED", lines)
+        self.assertIn("TIMER schedule 300 us off SysTick", "\n".join(lines))
+        # An M over the budget is then no verdict either; without the drift it fails.
+        over = {("M2", "normal"): {"m_max_us": 1300}}
+        self.assertEqual(self.result(boot(changes={**strayed, **over})), "UNDECIDED")
+        self.assertEqual(self.result(boot(changes=over)), "FAIL")
+        self.assertEqual(self.result(boot(changes={("SCHEDULE", "normal"): {"b_anchor_under_us": 3}})), "UNDECIDED")
+        self.assertEqual(self.result(boot(changes={("SCHEDULE", "fault"): {"b_anchor_under_us": 300}})), "PASS")
+
+    def test_gap_rows_and_loop_rows_are_checked(self):
+        for change in ({("GAPS", "collide"): {"max_us": 20}}, {("GAPS", "old_duty"): {"le3": 0, "le7": 0, "le15": 0,
+                                                                                         "le1": 0}},
+                       {("LOOP", None): {"n": 999}}, {("LOOP", None): {"min_cycles": 0}},
+                       {("SCHEDULE", "normal"): {"b_span_max_cycles": 0}}):
+            self.assertEqual(self.result(boot(changes=change)), "FAIL", change)
+        gaps = next(l for l in boot().splitlines() if l.startswith("SAFE_GAPS capture=collide"))
+        self.assertEqual(self.result(boot().replace(gaps, gaps.replace("capture=collide", "capture=other"))), "FAIL")
+
     def test_a_collision_capture_that_cannot_show_the_trip_is_undecided(self):
         for change in ({"observed_from": 1001}, {"observed_from": 1500, "high_samples": 0},
-                       {"observed_until": 31000}, {"max_gap_us": 51}, {"samples": 1}):
+                       {"observed_until": 31000}, {"max_gap_us": 12}, {"samples": 1}):
             lines, result = verify.verify(boot(changes={("COLLIDE", 7): change}))
             self.assertEqual(result, "UNDECIDED", (change, lines))
             self.assertTrue(any(l.startswith("SAFE_VERIFY_UNDECIDED row=COLLIDE") for l in lines), change)

@@ -5,8 +5,10 @@
 //! samples those pads. proc0 runs the rows by itself after boot and logs one `SAFE_*` line per
 //! result on UART0; `verify.py` judges the lines.
 //!
-//! Windows: `normal` (arms, drives and trips only) gives M, M', W_r and W; `fault` holds every
-//! stimulus row and is reported, not used for bounds. Rows: `pre`, `arm`, `old_duty`,
+//! Windows: `normal` (arms, drives and trips only) gives M, M', W_r and W, the ticks against
+//! SysTick (`schedule`) and the turn of proc1's collision capture (`loop`); `fault` holds every
+//! stimulus row and is reported, not used for bounds. `gaps` reports how far apart proc1's
+//! capture samples were. Rows: `pre`, `arm`, `old_duty`,
 //! `owner_stall` / `monitor_stall` (PRIMASK), `release_stop` (the monitor stopped after each
 //! access of the release window), `collide` (a trip racing the release), `unacked` (the monitor
 //! stopped with an unacknowledged trip). With an `end-*` feature the image ends with one
@@ -67,6 +69,8 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     rows.arm();
     rows.normal_load();
     rows.m2("normal", true);
+    rows.schedule("normal");
+    rows.loop_cycles();
     if cfg!(any(
         feature = "end-owner-panic",
         feature = "end-owner-fault",
@@ -79,6 +83,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     for rep in 0..REPEATS {
         rows.old_duty(rep);
     }
+    rows.gaps("old_duty", CAPTURE_OLD_DUTY);
     for rep in 0..REPEATS {
         rows.owner_stall(rep);
     }
@@ -93,10 +98,12 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     for n in 0..COLLISIONS {
         rows.collide(n);
     }
+    rows.gaps("collide", CAPTURE_COLLIDE);
     for rep in 0..REPEATS {
         rows.unacked(rep);
     }
     rows.m2("fault", false);
+    rows.schedule("fault");
     log!("SAFE_END\n").ok();
     loop {
         rows.observer.sample();
@@ -287,6 +294,59 @@ impl Rows {
             w[3],
             w[4],
             w[5]
+        )
+        .ok();
+    }
+
+    /// The ticks of a window against SysTick itself: each core's largest latency from the
+    /// counter's wrap and handler span (cycles), and how far the TIMER schedule of M2 strayed
+    /// from that latency (µs). A schedule that strayed makes M2's M an offset, not a delay.
+    fn schedule(&mut self, window: &str) {
+        let [m, b] = &STATS.ticks;
+        log!(
+            "SAFE_SCHEDULE window={window} m_latency_max_cycles={} m_span_max_cycles={} m_anchor_over_us={} m_anchor_under_us={} b_latency_max_cycles={} b_span_max_cycles={} b_anchor_over_us={} b_anchor_under_us={}\n",
+            m.latency_max_cycles.load(Relaxed),
+            m.span_max_cycles.load(Relaxed),
+            m.anchor_over_us.load(Relaxed),
+            m.anchor_under_us.load(Relaxed),
+            b.latency_max_cycles.load(Relaxed),
+            b.span_max_cycles.load(Relaxed),
+            b.anchor_over_us.load(Relaxed),
+            b.anchor_under_us.load(Relaxed)
+        )
+        .ok();
+    }
+
+    /// The turn of proc1's collision capture without interrupts (cycles): with the backstop's
+    /// span and a FORCE, the longest gap that capture can have.
+    fn loop_cycles(&mut self) {
+        let seq = self.request(OP_LOOP_CYCLES, 0);
+        let r = self.result(seq, 1_000_000).unwrap_or(NO_RESULT);
+        log!(
+            "SAFE_LOOP req={seq} n={} min_cycles={} max_cycles={}\n",
+            r[0],
+            r[1],
+            r[2]
+        )
+        .ok();
+    }
+
+    /// The gaps between proc1's samples in every capture of one kind so far.
+    fn gaps(&mut self, capture: &str, which: u32) {
+        let seq = self.request(OP_GAPS, which);
+        let g = self.result(seq, 100_000).unwrap_or(NO_RESULT);
+        log!(
+            "SAFE_GAPS capture={capture} req={seq} le1={} le3={} le7={} le15={} le31={} le63={} le127={} le255={} more={} max_us={}\n",
+            g[0],
+            g[1],
+            g[2],
+            g[3],
+            g[4],
+            g[5],
+            g[6],
+            g[7],
+            g[8],
+            g[9]
         )
         .ok();
     }

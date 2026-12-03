@@ -38,6 +38,14 @@ MONITOR_DELAY_BUDGET_US = 1_000
 # The old arm's 90 % duty at 100 µs: a high pulse of 90 µs. A capture with a longer gap could
 # miss it.
 OLD_HIGH_US = 90
+# A gap of a TIMER-stamped capture exceeds the time between its samples by < 1 µs; 1 µs more
+# covers the trip's report around its FORCE (about 10 instructions).
+GAP_ROUNDING_US = 2
+# How far, µs, the TIMER schedule may stray from SysTick's own latency before M is not a delay:
+# one TIMER step each way, and one for the order of the two reads.
+ANCHOR_US = 2
+LOOP_RUNS = 1_000
+GAP_EDGES = (1, 3, 7, 15, 31, 63, 127, 255)
 # How long proc1 keeps sampling EN after a collision's trip.
 COLLIDE_WATCH_US = 6 * S_US
 W_RUNS = 1_000
@@ -76,13 +84,18 @@ FIELDS = {
     "COLLIDE": "n req delay_us arm asked_at trip_at observed_from observed_until samples max_gap_us high_samples "
                "last_high_at forced_m2 forced_m4 state arm_after",
     "UNACKED": "rep arm req over_at fell en_high_now began ended state state_arm reason",
+    "SCHEDULE": "window m_latency_max_cycles m_span_max_cycles m_anchor_over_us m_anchor_under_us "
+                "b_latency_max_cycles b_span_max_cycles b_anchor_over_us b_anchor_under_us",
+    "LOOP": "req n min_cycles max_cycles",
+    "GAPS": "capture req le1 le3 le7 le15 le31 le63 le127 le255 more max_us",
     "END": "",
     "END_BEGIN": "kind arm",
     "END_RESULT": "kind req ended_core core_state began fell en_high_now state",
 }
 FIELDS = {kind: tuple(names.split()) for kind, names in FIELDS.items()}
 # The text fields and the words they may hold.
-TEXT_FIELDS = {"window": set(WINDOW), "counter": {COUNTER}, "kind": {name for name, _, _ in TERMINAL.values()}}
+TEXT_FIELDS = {"window": set(WINDOW), "counter": {COUNTER}, "kind": {name for name, _, _ in TERMINAL.values()},
+               "capture": {"old_duty", "collide"}}
 # The request number fields; the fault window's SAFE_M2 has none (req=0).
 REQUEST_FIELDS = ("req", "present_req", "capture_req")
 FAILURE = re.compile(r"panicked|PANIC|HardFault|SAFE_[A-Z_]*FAIL")
@@ -91,21 +104,25 @@ LINE = re.compile(r"SAFE_([A-Z0-9_]+)((?: [a-z_0-9]+=\S+)*)\s*$")
 
 def expected_rows(image):
     """[(kind, key)] in the order the image logs them; key is the row's repetition number."""
-    rows = [("START", None), ("PRE", None), ("ARM", None), ("M2", "normal")]
+    rows = [("START", None), ("PRE", None), ("ARM", None), ("M2", "normal"), ("SCHEDULE", "normal"), ("LOOP", None)]
     if image != "full":
         return rows + [("END_BEGIN", None), ("END_RESULT", None)]
     rows += [("OLD_DUTY", r) for r in range(REPEATS)]
+    rows += [("GAPS", "old_duty")]
     rows += [("OWNER_STALL", r) for r in range(REPEATS)]
     rows += [("MONITOR_STALL", r) for r in range(REPEATS)]
     rows += [("RELEASE_STOP", (a, r)) for a in range(1, RELEASE_ACCESSES + 2) for r in range(STOP_REPEATS)]
     rows += [("COLLIDE", n) for n in range(COLLISIONS)]
+    rows += [("GAPS", "collide")]
     rows += [("UNACKED", r) for r in range(REPEATS)]
-    return rows + [("M2", "fault"), ("END", None)]
+    return rows + [("M2", "fault"), ("SCHEDULE", "fault"), ("END", None)]
 
 
 def key_of(kind, f):
-    if kind == "M2":
+    if kind in ("M2", "SCHEDULE"):
         return f.get("window")
+    if kind == "GAPS":
+        return f.get("capture")
     if kind == "RELEASE_STOP":
         return (int(f["access"]), int(f["rep"]))
     if kind == "COLLIDE":
@@ -164,9 +181,11 @@ def since(later, earlier):
 
 
 class Bounds:
-    """The time bounds of this boot, from its normal window."""
+    """The time bounds of this boot, from its normal window (SAFE_M2, SAFE_SCHEDULE and
+    SAFE_LOOP; the last two may be missing, which the row order fails)."""
 
-    def __init__(self, m2):
+    def __init__(self, m2, schedule=None, loop=None):
+        self.schedule, self.loop = schedule, loop
         self.m = num(m2, "m_max_us")
         self.m_prime = num(m2, "m_prime_max_us")
         # Upper bounds: the stamps' own cycles stay in.
@@ -186,6 +205,20 @@ class Bounds:
 
     def end(self):
         return S_US + self.m + self.w + SLACK_US
+
+    def drift_us(self):
+        """How far the TIMER schedule strayed from SysTick on either core (µs), or None."""
+        if self.schedule is None:
+            return None
+        return max(num(self.schedule, f"{who}_anchor_{way}_us") for who in "mb" for way in ("over", "under"))
+
+    def capture_gap(self):
+        """The longest gap proc1's collision capture can have (µs), or None: one turn of its
+        loop without interrupts, the backstop tick it can take (proc1's only interrupt), the
+        trip's FORCE, and the TIMER rounding."""
+        if self.schedule is None or self.loop is None:
+            return None
+        return us(num(self.loop, "max_cycles")) + us(num(self.schedule, "b_span_max_cycles")) + self.w + GAP_ROUNDING_US
 
     def collide(self):
         """A trip racing a release: the release's PRIMASK window (W_r) that overwrote the trip's
@@ -214,7 +247,7 @@ class Judge:
         self.need(d <= limit, f"{text}: {d} us > {limit:.0f} us")
 
 
-def judge_m2(f, window, j):
+def judge_m2(f, window, j, drift=None):
     want = WINDOW[window]
     for key in ("window_id", "m_window", "b_window", "r_window"):
         j.need(num(f, key) == want, f"{key} is not the {window} window")
@@ -223,7 +256,12 @@ def judge_m2(f, window, j):
         return
     j.need(num(f, "monitor_missed") == 0 and num(f, "backstop_missed") == 0, "missed ticks under normal load")
     j.decide(num(f, "m_early_us") <= 1 and num(f, "m_prime_early_us") <= 1, "schedule anchor off by more than 1 us")
-    j.need(num(f, "m_max_us") <= MONITOR_DELAY_BUDGET_US, "M exceeds MONITOR_DELAY_BUDGET_US, which the preparation time assumes")
+    if drift is not None and drift > ANCHOR_US:
+        # The TIMER schedule strayed from SysTick: M holds an offset, not only delay.
+        j.decide(False, f"TIMER schedule {drift} us off SysTick: M is not a delay")
+    else:
+        j.need(num(f, "m_max_us") <= MONITOR_DELAY_BUDGET_US,
+               "M exceeds MONITOR_DELAY_BUDGET_US, which the preparation time assumes")
     j.need(num(f, "releases") >= 3, "fewer than 3 releases")
     # W and W_r are SysTick stamps (RP1 has no DWT cycle counter; `malformed` checked the
     # counter's name); a window must be longer than an empty stamp pair of its core, which it
@@ -241,7 +279,8 @@ def judge_m2(f, window, j):
 def judge_collide(f, b, j):
     """proc1 samples EN from before it asks for the arm until COLLIDE_WATCH_US after its trip:
     the last high sample must be within the bound after the trip; a capture that does not
-    cover the trip, or has a gap longer than one observer loop (SLACK_US), is UNDECIDED."""
+    cover the trip, or has a gap longer than its loop can make (Bounds.capture_gap), is
+    UNDECIDED."""
     need, decide = j.need, j.decide
     trip_at, start, until = num(f, "trip_at"), num(f, "observed_from"), num(f, "observed_until")
     need(num(f, "arm") != 0, "no arm asked for")
@@ -255,8 +294,10 @@ def judge_collide(f, b, j):
              f"EN high {since(num(f, 'last_high_at'), trip_at)} us after the trip > {b.collide():.0f} us")
     decide(since(trip_at, start) > 0, "the capture began after the trip")
     decide(since(until, trip_at) >= COLLIDE_WATCH_US, "the capture ended before COLLIDE_WATCH_US after the trip")
-    decide(num(f, "samples") >= 2 and num(f, "max_gap_us") <= SLACK_US,
-           f"capture gap {f['max_gap_us']} us > {SLACK_US} us")
+    limit = b.capture_gap()
+    decide(limit is not None, "no capture gap limit (SAFE_SCHEDULE / SAFE_LOOP of the normal window)")
+    decide(num(f, "samples") >= 2 and (limit is None or num(f, "max_gap_us") <= limit),
+           f"capture gap {f['max_gap_us']} us > {limit or 0:.0f} us")
     need(num(f, "state") == STATES["Blocked"], "not Blocked")
 
 
@@ -280,7 +321,21 @@ def judge_row(kind, f, b, image):
         j.interval(num(f, "fell"), num(f, "trip_at"), b.w + SLACK_US, "trip to EN low")
         need(num(f, "reason") == REASON["Latch"] and num(f, "code") == TRIP_CODE, "trip record")
     elif kind == "M2":
-        judge_m2(f, f["window"], j)
+        judge_m2(f, f["window"], j, b.drift_us() if f["window"] == "normal" else None)
+    elif kind == "SCHEDULE":
+        if f["window"] == "normal":
+            drift = b.drift_us()
+            decide(drift is not None and drift <= ANCHOR_US, f"TIMER schedule {drift} us off SysTick")
+            need(num(f, "m_span_max_cycles") > 0 and num(f, "b_span_max_cycles") > 0, "no tick span")
+    elif kind == "LOOP":
+        need(num(f, "n") == LOOP_RUNS and 0 < num(f, "min_cycles") <= num(f, "max_cycles"), "loop turns")
+    elif kind == "GAPS":
+        counts = [num(f, f"le{edge}") for edge in GAP_EDGES] + [num(f, "more")]
+        need(sum(counts) > 0, "no gaps")
+        top = max(i for i, c in enumerate(counts) if c) if sum(counts) else 0
+        low = 0 if top == 0 else GAP_EDGES[top - 1] + 1
+        high = GAP_EDGES[top] if top < len(GAP_EDGES) else float("inf")
+        need(low <= num(f, "max_us") <= high, "max_us is not in the highest bucket")
     elif kind == "OLD_DUTY":
         need(num(f, "first") != 0 and num(f, "second") > num(f, "first"), "arms")
         en_high = num(f, "present_en_high")
@@ -380,12 +435,15 @@ def verify(text, image="full"):
         out.append(f"SAFE_VERIFY row=M2 normal windows={len(normal)}: no bounds")
         out.extend(f"SAFE_VERIFY_FAIL row={kind} malformed ({why})" for kind, _, why in broken if kind == "M2")
         return out + ["result=FAIL"], "FAIL"
-    bounds = Bounds(normal[0])
+    schedule = [f for k, f in rows if k == "SCHEDULE" and f["window"] == "normal"]
+    loop = [f for k, f in rows if k == "LOOP"]
+    bounds = Bounds(normal[0], schedule[0] if len(schedule) == 1 else None, loop[0] if len(loop) == 1 else None)
     out.append(
         f"SAFE_VERIFY bounds counter={normal[0].get('counter')} m_us={bounds.m} m_prime_us={bounds.m_prime} "
         f"w_us={bounds.w:.2f} w_without_stamps_us={bounds.w_net:.2f} wr_us={bounds.wr:.2f} wr_without_stamps_us={bounds.wr_net:.2f} "
         f"owner_stall_us={bounds.owner_stall():.0f} monitor_stall_us={bounds.monitor_stall():.0f} "
-        f"unacked_us={bounds.unacked():.0f} end_us={bounds.end():.0f} collide_us={bounds.collide():.0f}"
+        f"unacked_us={bounds.unacked():.0f} end_us={bounds.end():.0f} collide_us={bounds.collide():.0f} "
+        f"capture_gap_us={bounds.capture_gap() or 0:.1f} schedule_drift_us={bounds.drift_us()}"
     )
     got = [(k, key_of(k, f) if why is None else "malformed") for k, f, why in checked]
     want = expected_rows(image)

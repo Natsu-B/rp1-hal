@@ -25,10 +25,11 @@ pub fn run(clocks: &rp1_hal::clocks::Clocks, p: rp1::Proc1Resources) -> ! {
         .gpio12(pwm.channel0, Config::from_ticks(PERIOD_TICKS))
         .unwrap();
     let mut served = MAILBOX.request.load(Relaxed) >> 8;
+    let mut gaps = [Gaps::default(), Gaps::default()];
     loop {
         step(&mut safe);
         if let Some((seq, op)) = next_request(&mut served) {
-            one_shot(&mut safe, seq, op);
+            one_shot(&mut safe, &mut gaps, seq, op);
         }
     }
 }
@@ -54,7 +55,7 @@ fn trip(safe: &Safe<Motor>) -> u32 {
     at
 }
 
-fn one_shot(safe: &mut Safe<Motor>, seq: u32, op: u32) {
+fn one_shot(safe: &mut Safe<Motor>, gaps: &mut [Gaps; 2], seq: u32, op: u32) {
     let arg = MAILBOX.arg.load(Relaxed);
     match op {
         OP_TRIP => publish(seq, &[trip(safe)]),
@@ -74,9 +75,17 @@ fn one_shot(safe: &mut Safe<Motor>, seq: u32, op: u32) {
             publish(seq, &result);
         }
         OP_PRESENT => publish(seq, &present(safe)),
-        OP_CAPTURE_NEXT => publish(seq, &capture_next(safe)),
-        OP_ARM_TRIP => publish(seq, &arm_then_trip(safe, arg)),
+        OP_CAPTURE_NEXT => {
+            let old_duty = &mut gaps[CAPTURE_OLD_DUTY as usize];
+            publish(seq, &capture_next(safe, old_duty));
+        }
+        OP_ARM_TRIP => {
+            let collide = &mut gaps[CAPTURE_COLLIDE as usize];
+            publish(seq, &arm_then_trip(safe, collide, arg));
+        }
         OP_UNACKED => publish(seq, &unacked(safe, seq)),
+        OP_LOOP_CYCLES => publish(seq, &loop_cycles(safe)),
+        OP_GAPS => publish(seq, &gaps[arg as usize & 1].words()),
         OP_PANIC => end_with_panic(),
         OP_FAULT => end_with_fault(),
         OP_WATCH_MONITOR_END => monitor_ended(safe, seq),
@@ -112,18 +121,26 @@ fn present(safe: &mut Safe<Motor>) -> [u32; 4] {
 /// The next release, captured by this core from before it asks: EN's rise and the PWM pad
 /// while EN is high, with the longest gap between samples (which decides what the capture can
 /// show).
-fn capture_next(safe: &mut Safe<Motor>) -> [u32; 6] {
+fn capture_next(safe: &mut Safe<Motor>, gaps: &mut Gaps) -> [u32; 6] {
     let o = &MAILBOX.observer;
     let rises = o.rose.load(Relaxed);
     o.clear_counts();
     let (mut arm, mut rose, mut samples, mut with_en) = (0, false, 0, 0);
+    let mut last = None;
+    let mut sample = |gaps: &mut Gaps| {
+        o.sample();
+        let at = o.last.load(Relaxed);
+        if let Some(before) = last.replace(at) {
+            gaps.add(at.wrapping_sub(before));
+        }
+    };
     let start = now_us();
     while since(start) < 3_000_000 {
-        o.sample();
+        sample(gaps);
         if !rose && o.rose.load(Relaxed) != rises {
             rose = true;
             o.clear_counts();
-            o.sample();
+            sample(gaps);
         }
         if rose && since(o.rose.load(Relaxed)) >= WATCH_US {
             samples = o.samples.load(Relaxed);
@@ -155,6 +172,7 @@ struct EnCapture {
     max_gap_us: u32,
     high_samples: u32,
     last_high_at: u32,
+    gaps: Gaps,
 }
 impl EnCapture {
     fn new() -> Self {
@@ -165,6 +183,7 @@ impl EnCapture {
             max_gap_us: 0,
             high_samples: 0,
             last_high_at: 0,
+            gaps: Gaps::default(),
         }
     }
     fn sample(&mut self) {
@@ -174,7 +193,9 @@ impl EnCapture {
         if self.samples == 0 {
             self.from = at;
         } else {
-            self.max_gap_us = self.max_gap_us.max(at.wrapping_sub(self.last));
+            let gap = at.wrapping_sub(self.last);
+            self.max_gap_us = self.max_gap_us.max(gap);
+            self.gaps.add(gap);
         }
         self.last = at;
         self.samples += 1;
@@ -185,15 +206,52 @@ impl EnCapture {
     }
 }
 
+/// One turn of a collision's capture: a sample of EN, then the gate's service.
+#[inline(always)]
+fn capture_turn(safe: &mut Safe<Motor>, en: &mut EnCapture) -> Phase {
+    en.sample();
+    safe.service()
+}
+
+/// `OP_LOOP_CYCLES`: a turn of the capture after a trip (the watch loop) without interrupts,
+/// the part of a gap that is this loop's own.
+fn loop_cycles(safe: &mut Safe<Motor>) -> [u32; 3] {
+    let mut en = EnCapture::new();
+    let (mut n, mut min, mut max) = (0, u32::MAX, 0);
+    let start = now_us();
+    for _ in 0..1_000 {
+        let mut turn = || {
+            if since(start) < COLLIDE_WATCH_US {
+                capture_turn(safe, &mut en);
+            }
+        };
+        // Opaque to the compiler: the turn stays where the capture runs it, out of ISRAM.
+        let cycles = time_turn(core::hint::black_box(&mut turn));
+        n += 1;
+        min = min.min(cycles);
+        max = max.max(cycles);
+    }
+    [n, min, max]
+}
+
+/// One timed turn. The stamps run from ISRAM wherever the turn's code is.
+#[rp1_rt::isram]
+fn time_turn(turn: &mut dyn FnMut()) -> u32 {
+    rp1_rt::interrupt::__primask_free(|| {
+        let began = lab::stamp();
+        turn();
+        lab::elapsed(began, lab::stamp())
+    })
+}
+
 /// `OP_ARM_TRIP`: ask, trip `delay_us` after asking, keep sampling for `COLLIDE_WATCH_US`.
-fn arm_then_trip(safe: &mut Safe<Motor>, delay_us: u32) -> [u32; 9] {
+fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32; 9] {
     let mut en = EnCapture::new();
     let start = now_us();
     let mut asked = None;
     let mut tripped = None;
     while since(start) < 3_000_000 {
-        en.sample();
-        let phase = safe.service();
+        let phase = capture_turn(safe, &mut en);
         match asked {
             None if phase == Phase::Offered => {
                 let arm = safe.state().arm;
@@ -202,6 +260,9 @@ fn arm_then_trip(safe: &mut Safe<Motor>, delay_us: u32) -> [u32; 9] {
             }
             Some((arm, at)) if since(at) >= delay_us => {
                 tripped = Some((arm, at, trip(safe)));
+                // Only gaps from the last sample before the trip on can hide a late EN high;
+                // the turn that asked is longer than the loop's own.
+                en.max_gap_us = 0;
                 break;
             }
             _ => {}
@@ -211,9 +272,9 @@ fn arm_then_trip(safe: &mut Safe<Motor>, delay_us: u32) -> [u32; 9] {
         return [0; 9];
     };
     while since(trip_at) < COLLIDE_WATCH_US {
-        en.sample();
-        safe.service();
+        capture_turn(safe, &mut en);
     }
+    gaps.merge(&en.gaps);
     [
         arm,
         asked_at,

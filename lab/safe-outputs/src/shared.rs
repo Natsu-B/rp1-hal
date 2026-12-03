@@ -71,6 +71,40 @@ pub const COLLIDE_WATCH_US: u32 = 30_000;
 /// While Armed: wait for proc0 to stop (`ready`, then `stimulus_at`), trip, then store EN's RUN
 /// word over the trip's FORCE: result `[over_at, fell, en_high_now]`.
 pub const OP_UNACKED: u32 = 10;
+/// 1,000 turns of the collision's capture loop, each timed under PRIMASK with this core's
+/// SysTick stamps: result `[n, min_cycles, max_cycles]`.
+pub const OP_LOOP_CYCLES: u32 = 11;
+/// The gaps between proc1's samples in the captures of `arg` (`CAPTURE_*`) so far: result
+/// [`Gaps::words`].
+pub const OP_GAPS: u32 = 12;
+pub const CAPTURE_OLD_DUTY: u32 = 0;
+pub const CAPTURE_COLLIDE: u32 = 1;
+
+/// How long the samples of a capture were apart: counts of gaps up to 1, 3, 7, ... 255 µs and
+/// above, and the longest.
+#[derive(Default)]
+pub struct Gaps {
+    counts: [u32; 9],
+    max: u32,
+}
+impl Gaps {
+    pub fn add(&mut self, gap_us: u32) {
+        let bucket = (31 - (gap_us | 1).leading_zeros()).min(8);
+        self.counts[bucket as usize] += 1;
+        self.max = self.max.max(gap_us);
+    }
+    pub fn merge(&mut self, other: &Gaps) {
+        for (count, more) in self.counts.iter_mut().zip(other.counts) {
+            *count += more;
+        }
+        self.max = self.max.max(other.max);
+    }
+    pub fn words(&self) -> [u32; 10] {
+        let mut words = [self.max; 10];
+        words[..9].copy_from_slice(&self.counts);
+        words
+    }
+}
 
 /// proc1's side of a request: the request to run, if a new one came.
 pub fn next_request(served: &mut u32) -> Option<(u32, u32)> {
