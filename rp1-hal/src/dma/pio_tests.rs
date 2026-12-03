@@ -877,6 +877,35 @@ fn cancel_until_applies_the_deadline_to_retirement_in_the_first_step() {
 }
 
 #[test]
+fn pio_cancel_caps_a_far_deadline_before_testing_retirement() {
+    use crate::test_mmio::{Trace, record};
+    use rp1_rt::interrupt::Binding;
+
+    let mut wait =
+        unsafe { WaitTimer::__bind(timer::Alarm::<0>::new(), Binding::<_, 26, 0>::new()) };
+    let mut outcomes = std::vec::Vec::new();
+    for tx in [false, true] {
+        let mut io = fake();
+        let mut ch = channel();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut held = false;
+        let mut transfer = ManuallyDrop::new(
+            ch.start_pio(&mut io, &mut lease, &mut held, 8, endpoint(!tx, 0), None)
+                .unwrap(),
+        );
+        record(Trace::default(), || {
+            let far = Deadline::at(Instant::from_ticks(u64::MAX));
+            outcomes.push(transfer.cancel_until_with(&mut io, &mut wait, far));
+        });
+        assert_eq!(disable_requests(&io), 1);
+        assert_eq!(transfer.poll(&mut io), Some(Err(Error::Cancelled)));
+        assert_eq!(transfer.return_endpoints(&mut io), Ok(()));
+    }
+    assert_eq!(outcomes, [Ok(()), Ok(())]);
+}
+
+#[test]
 fn a_cancel_that_crosses_its_deadline_stops_the_ack() {
     let mut io = fake();
     let held = with_ack(&mut io, false, |io, transfer| {

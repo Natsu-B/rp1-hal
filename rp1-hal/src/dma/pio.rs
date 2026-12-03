@@ -14,7 +14,7 @@ use crate::{
         Stopped, Tx, control_with, fifo_level, sm_reg, tx_empty, tx_full,
     },
     scmi::Registers,
-    timer::{self, Deadline, Timer, WaitTimer, read_instant},
+    timer::{self, Deadline, WaitTimer, read_instant},
 };
 use core::{marker::PhantomData, mem::ManuallyDrop};
 
@@ -845,9 +845,18 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     /// stopped, and the next call repeats it. `Wait` reports such a context. The claims stay held.
     /// `Quarantined` is permanent for the firmware epoch.
     pub fn cancel_until(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error> {
-        let limit = Deadline::after_ticks(Timer::new().now(), CLEANUP_US)?;
-        let end = Deadline::at(end.instant().min(limit.instant()));
-        let io = &mut Mmio;
+        self.cancel_until_with(&mut Mmio, wait, end)
+    }
+
+    #[inline(always)]
+    fn cancel_until_with(
+        &mut self,
+        io: &mut impl Registers,
+        wait: &mut WaitTimer,
+        end: Deadline,
+    ) -> Result<(), Error> {
+        let limit = Deadline::after_ticks(read_instant(io), CLEANUP_US)?;
+        let end = end.earlier(limit);
         if self.endpoint.is_tx() {
             return self.cancel_tx(io, || wait.thread_context(), end);
         }

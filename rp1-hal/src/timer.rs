@@ -68,6 +68,11 @@ impl Deadline {
         self.0
     }
 
+    /// Caps a deadline using the same absolute tick order as `check`.
+    pub(crate) fn earlier(self, limit: Self) -> Self {
+        Self::at(Instant::from_ticks(self.0.ticks().min(limit.0.ticks())))
+    }
+
     pub(crate) fn after_ticks(now: Instant, timeout: u32) -> Result<Self, Error> {
         if timeout == 0 {
             return Err(Error::Timeout);

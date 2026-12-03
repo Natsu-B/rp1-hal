@@ -388,7 +388,7 @@ fn stop_until(
         result => return result,
     }
     let limit = Deadline::after_ticks(entered, CLEANUP_US)?;
-    let end = Deadline::at(end.instant().min(limit.instant()));
+    let end = end.earlier(limit);
     // The timer bounds the stop recheck even if there is no DMA event. A deadline that passed
     // during the first request ends the wait at once and is rechecked like any other.
     let result = wait(end, &mut || match stop() {

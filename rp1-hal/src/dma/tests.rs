@@ -1099,3 +1099,34 @@ fn a_disable_without_terminal_status_quarantines_after_drop() {
     drop((src, dst));
     assert!(matches!(pool.leases(64), Err(Error::Busy)));
 }
+
+#[test]
+fn stop_until_caps_a_far_deadline_in_absolute_tick_order() {
+    use crate::test_mmio::{Trace, record, set};
+    use crate::timer::Instant;
+
+    let mut attempts = 0;
+    let end = Deadline::at(Instant::from_ticks(u64::MAX));
+    record(Trace::default(), || {
+        set(crate::TIMER_RAWL, 10);
+        assert_eq!(
+            stop_until(
+                |end, probe| {
+                    assert_eq!(end.instant().ticks(), 10 + u64::from(CLEANUP_US));
+                    Ok(probe().unwrap())
+                },
+                end,
+                || {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(Error::Recovering)
+                    } else {
+                        Ok(())
+                    }
+                }
+            ),
+            Ok(())
+        );
+    });
+    assert_eq!(attempts, 2);
+}
