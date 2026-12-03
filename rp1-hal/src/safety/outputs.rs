@@ -12,8 +12,9 @@ pub(super) mod sealed {
     pub trait Sealed {}
 }
 
-/// The outputs of one [`super::Safe`]: one declared output, a tuple of them in declaration
-/// order, or `()` for a declaration with EN only. Sealed: the gate's guarantees rest on what
+/// The outputs of one [`super::Safe`]: one declared output, a tuple of two to four of them in
+/// declaration order (rp1-build refuses a declaration with more), or `()` for a declaration
+/// with EN only. Sealed: the gate's guarantees rest on what
 /// each implementation writes (never IO_BANK0 or PADS, every store read back).
 pub trait Outputs: sealed::Sealed {
     type Command: Copy + PartialEq;
