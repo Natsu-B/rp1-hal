@@ -119,7 +119,8 @@ mod tests {
     #[test]
     fn a_competing_open_does_not_enable_the_vector() {
         use std::io::{Seek, SeekFrom};
-        let path = std::env::temp_dir().join(format!("rp1-listener-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rp1-listener");
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -150,7 +151,6 @@ mod tests {
             .open(&path)
             .unwrap();
         assert!(Listener::claim(reopened).is_ok());
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

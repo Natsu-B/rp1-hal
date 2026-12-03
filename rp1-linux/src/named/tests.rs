@@ -31,8 +31,8 @@ fn pair_names_and_kinds_are_checked_before_uio() {
 
 #[test]
 fn channel_owns_both_maps_and_releases_the_first_on_failure() {
-    let dir = std::env::temp_dir().join(format!("rp1-linux-pair-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     for name in ["ping-up", "ping-dn"] {
         fs::write(dir.join(name), []).unwrap();
     }
@@ -68,7 +68,6 @@ fn channel_owns_both_maps_and_releases_the_first_on_failure() {
     drop((tx, rx));
     drop(open_exclusive(&dir.join("ping-up")).unwrap());
     drop(open_exclusive(&dir.join("ping-dn")).unwrap());
-    fs::remove_dir_all(dir).unwrap();
 }
 
 struct Rig {

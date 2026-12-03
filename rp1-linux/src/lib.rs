@@ -1233,7 +1233,8 @@ mod tests {
     #[test]
     fn header_is_opened_read_only() {
         // A file with the header node's mode stands in for it.
-        let path = std::env::temp_dir().join(format!("rp1-header-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rp1-header");
         fs::write(&path, [7; LINK_PAGE]).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o440)).unwrap();
         let open = |access| Mapping::map(&path, LINK_PAGE, access).map(|map| (map.read(0), map));
@@ -1594,9 +1595,8 @@ mod tests {
 
     #[test]
     fn an_endpoint_has_one_owner() {
-        let dir = std::env::temp_dir().join(format!("rp1-linux-flock-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let (a, b) = (dir.join("a"), dir.join("b"));
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
         fs::write(&a, []).unwrap();
         fs::write(&b, []).unwrap();
         let held = open_exclusive(&a).unwrap();
@@ -1607,7 +1607,6 @@ mod tests {
         drop(held);
         let again = open_exclusive(&a).unwrap();
         drop((other, again));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

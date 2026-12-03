@@ -17,3 +17,4 @@ sha2 = "0.10"
 [dev-dependencies]
 # The unit tests exercise the lab entry points too.
 rp1-proto = { path = "../rp1-proto", features = ["test-hooks"] }
+tempfile = "3"
