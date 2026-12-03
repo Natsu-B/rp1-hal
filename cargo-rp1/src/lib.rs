@@ -273,15 +273,14 @@ pub fn check_dtb(elf: &[u8], base: &[u8], allow_boot_disable: bool) -> Result<Ve
     Ok(lines)
 }
 
-pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
-    let bytes = std::fs::read(path)?;
+pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
     if bytes.get(..7) != Some(&b"\x7fELF\x01\x01\x01"[..])
-        || short(&bytes, 16)? != 2
-        || short(&bytes, 18)? != 40
+        || short(bytes, 16)? != 2
+        || short(bytes, 18)? != 40
     {
         return Err("expected an ARM ELF32 little-endian executable".into());
     }
-    let file = object::File::parse(&*bytes)?;
+    let file = object::File::parse(bytes)?;
     let sec = file
         .section_by_name(".note.rp1")
         .ok_or("missing .note.rp1")?;
@@ -326,9 +325,9 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
             return Err(format!("{name} does not point to its table in .vectors").into());
         }
     }
-    let phoff = word(&bytes, 28)? as usize;
-    let phsize = short(&bytes, 42)? as usize;
-    let phnum = short(&bytes, 44)? as usize;
+    let phoff = word(bytes, 28)? as usize;
+    let phsize = short(bytes, 42)? as usize;
+    let phnum = short(bytes, 44)? as usize;
     if phsize != 32 || phnum == 0 {
         return Err("invalid program header table".into());
     }
@@ -339,18 +338,18 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
         let h = phoff
             .checked_add(i.checked_mul(phsize).ok_or("program header overflow")?)
             .ok_or("program header overflow")?;
-        let typ = word(&bytes, h)?;
+        let typ = word(bytes, h)?;
         if typ == 2 || typ == 3 {
             return Err("dynamic ELF is not supported".into());
         }
         if typ != 1 {
             continue;
         }
-        let offset = u64::from(word(&bytes, h + 4)?);
-        let va = u64::from(word(&bytes, h + 8)?);
-        let pa = u64::from(word(&bytes, h + 12)?);
-        let size = u64::from(word(&bytes, h + 16)?);
-        let mem = u64::from(word(&bytes, h + 20)?);
+        let offset = u64::from(word(bytes, h + 4)?);
+        let va = u64::from(word(bytes, h + 8)?);
+        let pa = u64::from(word(bytes, h + 12)?);
+        let size = u64::from(word(bytes, h + 16)?);
+        let mem = u64::from(word(bytes, h + 20)?);
         if mem == 0 {
             continue;
         }
@@ -383,7 +382,7 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     }
     let base = rp1_proto::SRAM_START;
     let max = (rp1_proto::IMAGE_END - base) as usize;
-    let image = rp1boot::Elf::parse(&bytes)?.image(base, max)?;
+    let image = rp1boot::Elf::parse(bytes)?.image(base, max)?;
     let image_end = u64::from(base) + image.len() as u64;
     // Startup zeroes .bss outside every PT_LOAD.
     let ebss = check_section_loads(&file, &loads)?;
@@ -417,8 +416,7 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     if overlay.data()?.get(..4) != Some(&[0xd0, 0x0d, 0xfe, 0xed]) {
         return Err("invalid embedded overlay".into());
     }
-    let (exclusive_instructions, resident) =
-        check_instructions(path, &file, objdump, image_end as u32)?;
+    let (exclusive_instructions, resident) = check_instructions(&file, objdump, image_end as u32)?;
     Ok(Report {
         image_bytes: image_end - 0x2000_0000,
         isram_bytes: isram,
@@ -547,10 +545,21 @@ fn check_section_loads(file: &object::File<'_>, loads: &[Load]) -> Result<u64> {
 }
 
 /// `objdump -d` of the image, as the call graph reads it.
-fn disassemble(path: &Path, objdump: &Path) -> Result<String> {
+fn disassemble(bytes: &[u8], objdump: &Path) -> Result<String> {
+    use std::io::Write as _;
+
+    // Objdump must open the same bytes we inspected even if a build replaces the input.
+    let mut snapshot = tempfile::NamedTempFile::new()?;
+    snapshot.write_all(bytes)?;
     let out = Command::new(objdump)
-        .args(["-d", "--no-show-raw-insn", "-M", "force-thumb"])
-        .arg(path)
+        .args([
+            "-d",
+            "--disassemble-zeroes",
+            "--no-show-raw-insn",
+            "-M",
+            "force-thumb",
+        ])
+        .arg(snapshot.path())
         .output()?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).to_string().into());
@@ -560,13 +569,15 @@ fn disassemble(path: &Path, objdump: &Path) -> Result<String> {
 
 /// Checks the instructions and reports exclusive instructions and resident calls.
 pub fn check_instructions(
-    path: &Path,
     file: &object::File<'_>,
     objdump: &Path,
     image_end: u32,
 ) -> Result<(usize, Option<Resident>)> {
+    let object::File::Elf32(elf) = file else {
+        return Err("expected an ELF32 executable".into());
+    };
     let functions = code_functions(file)?;
-    let text = function_lines(&disassemble(path, objdump)?, &functions);
+    let text = function_lines(&disassemble(elf.data(), objdump)?, &functions);
     check_vector_targets(file, &functions, &text)?;
     let read_literal = |address: u32| {
         // Only immutable bytes count as constants: a literal in .data/.shared/.bss has an
@@ -1079,7 +1090,8 @@ fn parse(text: &str) -> (Vec<Instruction>, Vec<usize>) {
         let Ok(address) = u32::from_str_radix(a.trim(), 16) else {
             continue;
         };
-        let mut p = rest.trim().splitn(2, char::is_whitespace);
+        let body = rest.split('@').next().unwrap().trim();
+        let mut p = body.splitn(2, char::is_whitespace);
         let op = p.next().unwrap_or("");
         if op.is_empty() || op.starts_with('.') || op == "undefined" {
             continue;
@@ -1087,14 +1099,7 @@ fn parse(text: &str) -> (Vec<Instruction>, Vec<usize>) {
         instructions.push(Instruction {
             address,
             op: op.split('.').next().unwrap().to_string(),
-            args: p
-                .next()
-                .unwrap_or("")
-                .split('@')
-                .next()
-                .unwrap()
-                .trim()
-                .to_string(),
+            args: p.next().unwrap_or("").trim().to_string(),
         });
     }
     (instructions, roots)

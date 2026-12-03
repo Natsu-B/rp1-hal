@@ -150,7 +150,6 @@ fn check(elf: &Path) -> cargo_rp1::Result<usize> {
     let bytes = fs::read(elf).unwrap();
     let file = object::File::parse(&*bytes).unwrap();
     cargo_rp1::check_instructions(
-        elf,
         &file,
         OsStr::new("arm-none-eabi-objdump").as_ref(),
         0x2000_b000,
@@ -159,7 +158,7 @@ fn check(elf: &Path) -> cargo_rp1::Result<usize> {
 }
 
 fn check_image(elf: &Path) -> cargo_rp1::Result<cargo_rp1::Report> {
-    cargo_rp1::check(elf, "arm-none-eabi-objdump".as_ref())
+    cargo_rp1::check(&fs::read(elf)?, "arm-none-eabi-objdump".as_ref())
 }
 
 fn put_word(bytes: &mut [u8], offset: usize, value: u32) {
@@ -657,4 +656,89 @@ fn platform_irqs_use_their_own_slots() {
         error.contains("proc0 platform vectors") && error.contains("IRQ53"),
         "{error}"
     );
+}
+
+#[test]
+fn a_vector_rejects_an_undefined_instruction_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let asm = format!(
+        "{}\n.thumb_set irq0, leaf\n",
+        LEAF.replace("movw ip, #0x9999", ".inst.w 0xffffffff")
+    );
+    let elf = link(dir.path(), &asm, [0; 4]);
+    let path = elf.as_os_str();
+    let dump = run(
+        "arm-none-eabi-objdump",
+        &["-d".as_ref(), "--no-show-raw-insn".as_ref(), path],
+    );
+    assert!(
+        String::from_utf8(dump)
+            .unwrap()
+            .contains("@ <UNDEFINED> instruction")
+    );
+    let error = check(&elf).unwrap_err().to_string();
+    assert!(error.contains("proc0 vector 16"), "{error}");
+}
+
+#[test]
+fn a_vector_accepts_zero_encoded_instructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let asm = format!(
+        "{}\n.thumb_set irq0, leaf\n",
+        LEAF.replace("movw ip, #0x9999", ".rept 8\n .inst.n 0x0000\n .endr")
+    );
+    assert_eq!(check(&link(dir.path(), &asm, [0; 4])).unwrap(), 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_bundle_uses_the_checked_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let elf = link(dir.path(), LEAF, [0; 4]);
+    let original = fs::read(&elf).unwrap();
+    let objdump = dir.path().join("objdump");
+    let kernel = dir.path().join("Image");
+    let mut image = vec![0; 5000];
+    image[56..60].copy_from_slice(b"ARM\x64");
+    fs::write(&kernel, image).unwrap();
+
+    for (replace_before_dump, script) in [
+        (
+            true,
+            "printf 'replaced' > fixture.elf\nexec arm-none-eabi-objdump \"$@\"",
+        ),
+        (
+            false,
+            "arm-none-eabi-objdump \"$@\" || exit $?\nprintf 'replaced' > fixture.elf",
+        ),
+    ] {
+        fs::write(&elf, &original).unwrap();
+        fs::write(&objdump, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&objdump, fs::Permissions::from_mode(0o700)).unwrap();
+        let out = dir.path().join(if replace_before_dump {
+            "before"
+        } else {
+            "after"
+        });
+        let result = Command::new(env!("CARGO_BIN_EXE_cargo-rp1"))
+            .args(["bundle", "fixture.elf", "--kernel", "Image", "--out"])
+            .arg(&out)
+            .current_dir(dir.path())
+            .env("RP1_OBJDUMP", &objdump)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(&elf).unwrap(), b"replaced");
+        assert_eq!(fs::read(out.join("rp1.elf")).unwrap(), original);
+        let bundle = fs::read(out.join(cargo_rp1::boot::BUNDLE)).unwrap();
+        use rp1_proto::bundle::{Bundle, FIRMWARE};
+        let bundle = Bundle::parse(&bundle).unwrap();
+        assert_eq!(bundle.data(&bundle.get(FIRMWARE).unwrap()), original);
+    }
 }

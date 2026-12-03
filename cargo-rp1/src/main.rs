@@ -23,15 +23,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let check = cargo_rp1::parse_check_args(&args[1..]).map_err(|e| format!("{e}\n{USAGE}"))?;
     let objdump = std::env::var_os("RP1_OBJDUMP").unwrap_or_else(|| "arm-none-eabi-objdump".into());
-    let report = cargo_rp1::check(&check.elf, Path::new(&objdump))?;
+    let firmware = std::fs::read(&check.elf)?;
+    let report = cargo_rp1::check(&firmware, Path::new(&objdump))?;
     check.require.check(&report)?;
     if let Some(base) = &check.dtb {
         // Same code as the loader (rp1boot): apply, resolve, disable, recheck.
-        for line in cargo_rp1::check_dtb(
-            &std::fs::read(&check.elf)?,
-            &std::fs::read(base)?,
-            check.allow_boot_disable,
-        )? {
+        for line in
+            cargo_rp1::check_dtb(&firmware, &std::fs::read(base)?, check.allow_boot_disable)?
+        {
             println!("{line}");
         }
     }
@@ -104,8 +103,8 @@ fn bundle(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>>
         out.ok_or("missing --out")?,
     );
     let objdump = std::env::var_os("RP1_OBJDUMP").unwrap_or_else(|| "arm-none-eabi-objdump".into());
-    cargo_rp1::check(&elf, Path::new(&objdump))?;
     let firmware = std::fs::read(&elf)?;
+    cargo_rp1::check(&firmware, Path::new(&objdump))?;
     let initramfs = initramfs.map(std::fs::read).transpose()?;
     let set = cargo_rp1::boot::assemble(&cargo_rp1::boot::Input {
         firmware: &firmware,
@@ -225,8 +224,9 @@ fn build(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> 
     let fragment = first.with_extension("isram.x");
     std::fs::write(&fragment, plan.fragment())?;
     let second = cargo_build(args, Some(&fragment))?;
-    cargo_rp1::isram::verify(&second, &plan)?;
-    let report = cargo_rp1::check(&second, Path::new(&objdump))?;
+    let firmware = std::fs::read(&second)?;
+    cargo_rp1::isram::verify(&firmware, &plan)?;
+    let report = cargo_rp1::check(&firmware, Path::new(&objdump))?;
     println!(
         "STATIC: {} built with automatic ISRAM placement (plan {}): image {}/49152 B, ISRAM {}/8192 B, DSRAM {}/8192 B with the declared stack",
         second.display(),
