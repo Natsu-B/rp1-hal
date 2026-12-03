@@ -159,13 +159,15 @@ prepare() {
     local f name dest
     prepare_modules
 
-    # fstab: the SD card is not this system's root.
+    # fstab: the SD card is not this system's root. Only its root and boot mounts (or any
+    # /dev/mmcblk device) go; a data disk by UUID or LABEL stays.
+    local sd_mount='^([[:space:]]*(/dev/mmcblk|(PARTUUID=|UUID=|LABEL=)[^[:space:]]+[[:space:]]+(/|/boot|/boot/firmware)[[:space:]]))'
     if (( planning )); then
         scope+=(etc/fstab)
         save etc/fstab
-    elif grep -qE '^[[:space:]]*(PARTUUID=|UUID=|LABEL=|/dev/mmcblk)' "$root/etc/fstab"; then
+    elif grep -qE "$sd_mount" "$root/etc/fstab"; then
         save etc/fstab
-        sed -i -E 's@^([[:space:]]*(PARTUUID=|UUID=|LABEL=|/dev/mmcblk))@#realos# \1@' "$root/etc/fstab"
+        sed -i -E "s@$sd_mount@#realos# \\1@" "$root/etc/fstab"
         echo "commented SD entries in etc/fstab"
     fi
 

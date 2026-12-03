@@ -51,7 +51,11 @@ for layout in traditional merged; do
     target=$ROOTFS/etc/systemd/system/default.target
     initramfs=$ROOTFS/etc/initramfs-tools-rp1nfs
     printf 'ID=fixture\n' > "$ROOTFS/etc/os-release"
-    printf 'PARTUUID=fixture / ext4 defaults 0 1\n' > "$fstab"
+    # Only the SD root and boot mounts are replaced; a data disk by UUID stays.
+    printf '%s\n' 'PARTUUID=fixture / ext4 defaults 0 1' \
+        'PARTUUID=fixture-1 /boot/firmware vfat defaults 0 2' \
+        'UUID=data /mnt/data ext4 defaults 0 2' \
+        'LABEL=usb	/media/usb ext4 nofail 0 2' > "$fstab"
     ln "$fstab" "$fstab.hardlink"
     ln -s /missing/original "$target"
     printf 'old index\n' > "$release/modules.dep"
@@ -92,6 +96,11 @@ PY
     [[ $(cat "$release/modules.softdep") == 'new index' ]]
     grep -Fxq 'new module' "$release/modules.dep"
     grep -q '^PARTUUID=' "$fstab.hardlink"
+    [[ $(grep -c '^#realos# ' "$fstab") == 2 ]]
+    grep -Fxq '#realos# PARTUUID=fixture / ext4 defaults 0 1' "$fstab"
+    grep -Fxq '#realos# PARTUUID=fixture-1 /boot/firmware vfat defaults 0 2' "$fstab"
+    grep -Fxq 'UUID=data /mnt/data ext4 defaults 0 2' "$fstab"
+    grep -Fxq $'LABEL=usb\t/media/usb ext4 nofail 0 2' "$fstab"
 
     rm "$TFTP_DIR/alias" "$TFTP_DIR/Å config" "$TFTP_DIR/hardlink"
     rmdir "$TFTP_DIR/empty"
