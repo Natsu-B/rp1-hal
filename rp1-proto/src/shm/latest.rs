@@ -84,6 +84,9 @@ impl<T: Message> LatestTx<T> {
     /// to an external processor, with volatile access and the ordering and commit semantics
     /// described above. Concurrent readers must run outside this Rust program.
     /// Ordinary Rust memory may be used only when conflicting accesses cannot run concurrently.
+    /// Every reader of the region uses the same `T` (same `Message::TYPE_ID`): the length check
+    /// alone accepts a `[u8; 9]` writer and a `u32` reader, whose faces then start at different
+    /// offsets.
     pub unsafe fn attach(base: *mut u8, len: usize, generation: u32) -> Result<Self, Error> {
         check_region::<T>(base, len)?;
         let seq = unsafe { ld(base, SEQ) };
@@ -175,6 +178,7 @@ impl<T: Message> LatestRx<T> {
     /// The region is not zeroed or reinitialized while this reader exists: a new writer session
     /// first ends the old readers and lets their reads finish (a reinitialized region can repeat
     /// a `seq` with another generation's value).
+    /// The writer uses the same `T` (same `Message::TYPE_ID`), see [`LatestTx::attach`].
     pub unsafe fn attach(
         base: *const u8,
         len: usize,
