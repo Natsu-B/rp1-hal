@@ -114,7 +114,7 @@ extern "C" fn scmi() {
         unsafe { __rp1_p0_PROC_MISC() };
         return;
     }
-    let request = [shmem(6), shmem(7), shmem(8)];
+    let request = if busy { declared(shmem) } else { [0; 3] };
     let delay = arm(seq);
     let tick = Timer::new().now().ticks();
     let (alarms, resets) = (ENTRIES_ALARM.load(Relaxed), ENTRIES53.load(Relaxed));
@@ -143,6 +143,21 @@ extern "C" fn scmi() {
     if !more {
         ACTIVE.store(false, Relaxed);
     }
+}
+
+/// The header and the first two arguments of the waiting request, as far as its LENGTH
+/// covers them. The rest may be a former response or words Linux is still writing.
+#[inline(always)]
+fn declared(shmem: impl Fn(usize) -> u32) -> [u32; 3] {
+    // LENGTH counts the header and the arguments, four bytes each.
+    let length = shmem(5) as usize;
+    let mut words = [0; 3];
+    for (i, word) in words.iter_mut().enumerate() {
+        if length >= 4 * (i + 1) {
+            *word = shmem(6 + i);
+        }
+    }
+    words
 }
 
 /// Arms the priority 2 alarm inside this IRQ57 entry. Returns the delay, 0 if it did not.

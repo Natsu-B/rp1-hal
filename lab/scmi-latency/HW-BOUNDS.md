@@ -13,7 +13,8 @@ collector and the analyser by SHA-256 before the first counted boot.
 - A record holds the entry number, the message header and two arguments, whether a request was
   waiting, the nested priority 2 alarms and IRQ53 entries, and the timer ticks outside the two
   cycle stamps. The fixture records the low entry tick and the elapsed 64-bit timer ticks,
-  saturated to the width of one record word.
+  saturated to the width of one record word. It reads the header and arguments only as far as
+  the request's LENGTH covers them, and records zeros for the rest.
   Spans with a nested entry go to a separate table, after the alarm's own span is removed. The
   exception entry and return of the alarm remain in them.
 - IRQ57 arms the priority 2 alarm 2 to 49 µs after its own entry, one step per entry, so the
