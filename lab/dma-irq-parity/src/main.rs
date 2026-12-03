@@ -715,6 +715,13 @@ fn reconfigure_fifo(sm: u8, entry: u8) {
     write(CTRL + 0xdc + 0x20 * usize::from(sm), u32::from(entry));
 }
 
+// Share single-SM setup to stay within the recovery image budget.
+#[inline(never)]
+fn reset_fifo(sm: u8, entry: u8) {
+    reset_sm(sm);
+    reconfigure_fifo(sm, entry);
+}
+
 fn same(lease: &Lease<'_>, expected: u8) -> bool {
     lease.as_slice().iter().all(|&value| value == expected)
 }
@@ -1043,8 +1050,7 @@ impl Rig<'_> {
                 dma(lease.set_len(CAPACITY))?;
                 lease.as_mut_slice().fill(CANARY);
                 set_len(&mut lease, len)?;
-                reset_sm(0);
-                reconfigure_fifo(0, entry);
+                reset_fifo(0, entry);
                 if tx {
                     for word in lease.as_mut_slice().chunks_exact_mut(4) {
                         word.copy_from_slice(&1u32.to_le_bytes());
@@ -1236,8 +1242,7 @@ impl Rig<'_> {
                 lease.as_mut_slice()[..4].copy_from_slice(&(len as u32).to_le_bytes());
             }
             scope(self.scmi, &mut || {
-                reset_sm(sm);
-                reconfigure_fifo(sm, entry);
+                reset_fifo(sm, entry);
                 if tx && len == 1 {
                     // Hold DREQ until the SM pulls a padding word.
                     let fifo = CTRL + 0x14 + 4 * usize::from(sm);
@@ -1386,8 +1391,7 @@ impl Rig<'_> {
             let mut dst = dma(self.pool.lease(0, 4))?;
             for _ in 0..RECOVERY {
                 scope(self.scmi, &mut || {
-                    reset_sm(0);
-                    reconfigure_fifo(0, entry);
+                    reset_fifo(0, entry);
                     let watch = observe::begin(1, 0, 0)?;
                     let mut t = dma(rx_channel.try_start_from_pio(rx, &mut dst))?;
                     let start = Timer::new().now();
@@ -1448,8 +1452,7 @@ impl Rig<'_> {
         let ack = dma(BusAddr::from_proc(dst.as_slice().as_ptr().addr()))?.0 as u32;
         for _ in 0..RECOVERY {
             scope(self.scmi, &mut || {
-                reset_sm(0);
-                reconfigure_fifo(0, entry);
+                reset_fifo(0, entry);
                 let before = observe::deliveries(0);
                 let mut t = dma(channel.try_start_from_pio(rx, &mut dst))?;
                 let mut bench = AckBench { t: &mut t };
@@ -1485,8 +1488,7 @@ impl Rig<'_> {
         let mut dst = dma(self.pool.lease(0, 4))?;
         for _ in 0..RECOVERY {
             scope(self.scmi, &mut || {
-                reset_sm(0);
-                reconfigure_fifo(0, entry);
+                reset_fifo(0, entry);
                 let watch = observe::begin(1, 0, 0)?;
                 dst.as_mut_slice().fill(CANARY);
                 let mut t = dma(channel.try_start_from_pio(rx, &mut dst))?;
@@ -1620,8 +1622,7 @@ impl Rig<'_> {
         let mut dst = dma(self.pool.lease(0, 4))?;
         for _ in 0..RECOVERY {
             scope(self.scmi, &mut || {
-                reset_sm(0);
-                reconfigure_fifo(0, entry);
+                reset_fifo(0, entry);
                 let watch = observe::begin(1, 0, 10)?;
                 dst.as_mut_slice().fill(CANARY);
                 let t = dma(channel.try_start_from_pio(rx, &mut dst))?;
