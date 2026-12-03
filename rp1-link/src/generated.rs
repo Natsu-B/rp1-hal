@@ -561,6 +561,8 @@ fn startup_request(
     }))
 }
 
+// Share the timer read across the fill and publication gates.
+#[inline(never)]
 fn check_initialization(live: bool, expired: impl FnOnce() -> bool) -> Result<(), StartupError> {
     if !live {
         // The commit gate gives a reset priority over this local error.
@@ -609,9 +611,9 @@ unsafe fn initialize_v3(
             digest,
             read(TIMER_RAWL),
             caps,
+            check_chunk,
         )
-    }
-    .map_err(|_| StartupError::Initialization)?;
+    }?;
     Ok((session.generation(), caps))
 }
 

@@ -5,7 +5,7 @@ use super::wake::Words;
 use crate::{
     Error, barrier,
     note::{ShmKind, ShmRegion},
-    wake::{self, BootEpoch, Session, SessionError},
+    wake::{self, BootEpoch, Session, SessionError, StartupError},
 };
 
 const MAGIC: [u8; 8] = *b"RP1SHM\0\0";
@@ -119,11 +119,14 @@ pub struct HeaderInitV2 {
 impl HeaderInitV2 {
     /// Reset both sets of wake words in every ring, then commit the even generation.
     /// Other initialization (including draining any payload writes) must finish first.
+    /// `check_window` checks link state and deadline at each publication boundary.
     ///
     /// # Safety
     /// The proc0 initializer owns both parts of each ring. `regions` is the complete
     /// validated v3 layout for this reservation. The header and link bases must map
     /// the writable DDR reservation and link page for all those regions.
+    // The firmware layout is fixed, so this lets block-only images omit the ring resets.
+    #[inline(always)]
     pub unsafe fn publish_v2(
         mut self,
         link: *mut u8,
@@ -131,9 +134,10 @@ impl HeaderInitV2 {
         note_sha256: &[u8; 32],
         uptime_us: u32,
         accepted_caps: u32,
-    ) -> Result<Session, SessionError> {
+        mut check_window: impl FnMut() -> Result<(), StartupError>,
+    ) -> Result<Session, StartupError> {
         if accepted_caps & !wake::KNOWN_CAPS != 0 {
-            return Err(SessionError::Unsupported);
+            return Err(StartupError::Unsupported);
         }
         let base = self.header.base;
         for region in regions {
@@ -148,6 +152,7 @@ impl HeaderInitV2 {
                 ),
                 ShmKind::Block { .. } => continue,
             };
+            check_window()?;
             // Credit is reserved even on overwrite rings, which never arm it.
             unsafe {
                 Words::rx(data, ctrl).reset();
@@ -155,6 +160,7 @@ impl HeaderInitV2 {
             }
         }
         let epoch = self.epoch.word();
+        check_window()?;
         self.header.write_fields(
             note_sha256,
             regions.len() as u32,
@@ -163,10 +169,11 @@ impl HeaderInitV2 {
             epoch,
             accepted_caps,
         );
+        check_window()?;
         let generation = self.header.publish();
         let _ = unsafe { ld(base, 12) };
         barrier();
-        Session::new(epoch, generation)
+        Session::new(epoch, generation).map_err(|_| StartupError::Initialization)
     }
 }
 

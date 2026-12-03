@@ -56,6 +56,8 @@ STATIC
   are build errors ([declaration](declaration-and-note.md#132-アラームと-systick-の割当)).
 - **Breaking. STATIC.** A dedicated `periodic = "ALARMn"` declaration requires the owning
   core's `#[interrupt(procN)] fn TIMER_n()` at link time.
+- **Breaking. STATIC.** `rp1_proto::shm::HeaderInitV2::publish_v2` takes a window and
+  deadline check callback and reports `StartupError`. Generated startup supplies the check.
 - **Breaking. STATIC.** `rp1_link::generated::StartupLayout` requires the
   NOTE's `required_caps` mask. The generated startup functions supply it and
   refuse requests that omit a required capability.

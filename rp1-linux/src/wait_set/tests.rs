@@ -660,7 +660,8 @@ fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
     // Startup clears indices and slots before the header commits the next scope.
     link.write(offset, 0);
     let scope =
-        unsafe { init.publish_v2(link.ptr(), &[region], &[0; 32], 0, LATCHED_WAKE) }.unwrap();
+        unsafe { init.publish_v2(link.ptr(), &[region], &[0; 32], 0, LATCHED_WAKE, || Ok(())) }
+            .unwrap();
     assert_eq!(scope.generation(), 2);
     let seq = region.ddr_offset as usize + CREDIT_SEQ;
     assert_eq!(

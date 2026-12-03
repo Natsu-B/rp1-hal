@@ -12,7 +12,7 @@ use crate::{
         access::{ld, st},
         wake::*,
     },
-    wake::{BootEpoch, LATCHED_WAKE, Request, Session, SessionError, mailbox},
+    wake::{BootEpoch, LATCHED_WAKE, Request, Session, SessionError, StartupError, mailbox},
 };
 
 #[test]
@@ -31,7 +31,7 @@ fn session_header_binds_note_epoch_generation_and_caps() {
         Some(Error::NotReady)
     );
     assert_eq!(
-        unsafe { init.publish_v2(link, &[], &hash, 7, LATCHED_WAKE) },
+        unsafe { init.publish_v2(link, &[], &hash, 7, LATCHED_WAKE, || Ok(())) },
         Ok(session)
     );
     let header = unsafe { Header::open_v2(base, &hash, session, LATCHED_WAKE) }.unwrap();
@@ -62,7 +62,7 @@ fn session_header_binds_note_epoch_generation_and_caps() {
 
     let epoch = BootEpoch::new(10).unwrap();
     let replacement = unsafe { HeaderInit::begin_v2(base, epoch) }.unwrap();
-    unsafe { replacement.publish_v2(link, &[], &hash, 0, LATCHED_WAKE) }.unwrap();
+    unsafe { replacement.publish_v2(link, &[], &hash, 0, LATCHED_WAKE, || Ok(())) }.unwrap();
     assert_eq!(unsafe { ld(base, 12) }, 2);
     assert_eq!(header.session(), Err(SessionError::Restarted));
 }
@@ -142,7 +142,8 @@ fn initialization_clears_retained_ring_tickets_and_scopes_generation_exhaustion(
         );
         let init = unsafe { HeaderInit::begin_v2(base, epoch) }.unwrap();
         assert_eq!(unsafe { ld(base, 12) }, 1);
-        let session = unsafe { init.publish_v2(link, &regions, &hash, 0, LATCHED_WAKE) }.unwrap();
+        let session =
+            unsafe { init.publish_v2(link, &regions, &hash, 0, LATCHED_WAKE, || Ok(())) }.unwrap();
         assert_eq!(session, Session::new(epoch.word(), 2).unwrap());
         let header = unsafe { Header::open_v2(base, &hash, session, LATCHED_WAKE) }.unwrap();
         assert_eq!(header.regions(), regions.len() as u32);
@@ -179,7 +180,7 @@ fn initialization_clears_retained_ring_tickets_and_scopes_generation_exhaustion(
 
         let init = unsafe { HeaderInit::begin_v2(base, epoch) }.unwrap();
         let replacement =
-            unsafe { init.publish_v2(link, &regions, &hash, 0, LATCHED_WAKE) }.unwrap();
+            unsafe { init.publish_v2(link, &regions, &hash, 0, LATCHED_WAKE, || Ok(())) }.unwrap();
         assert_eq!(replacement.generation(), 4);
         assert_eq!(header.session(), Err(SessionError::Restarted));
         assert_eq!(unsafe { ld(up.1, RX_WAIT) }, 0);
@@ -197,6 +198,86 @@ fn initialization_clears_retained_ring_tickets_and_scopes_generation_exhaustion(
         reopened.arm().unwrap();
         assert!(!reopened.pending().unwrap());
         assert_eq!(unsafe { ld(up.0, CREDIT_WAIT) }, 1);
+    }
+}
+
+#[test]
+fn startup_publication_stops_after_a_ring_readback_observes_window_loss() {
+    use super::bus::{self, Bus};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Window {
+        lose_at: usize,
+        lost: bool,
+        accesses_after_loss: usize,
+    }
+
+    impl Bus for Window {
+        fn load(&mut self, addr: usize, _: usize) -> u64 {
+            self.accesses_after_loss += usize::from(self.lost);
+            self.lost |= addr == self.lose_at;
+            0
+        }
+
+        fn store(&mut self, _: usize, _: usize, _: u64) {
+            self.accesses_after_loss += usize::from(self.lost);
+        }
+
+        fn barrier(&mut self) {}
+
+        fn is_32_bit(&self) -> bool {
+            true
+        }
+    }
+
+    let first = ShmRegion {
+        kind: ShmKind::RingToLinux,
+        core: 1,
+        notify_irq: true,
+        overwrite: false,
+        ddr_offset: 0x10000,
+        ddr_len: 0x10000,
+        sram_offset: 0x100,
+        sram_len: CONTROL_SIZE as u16,
+        elem_size: 4,
+        depth: 1,
+        type_id: 0,
+        name: "first",
+        type_name: "u32",
+    };
+    let regions = [
+        first,
+        ShmRegion {
+            ddr_offset: 0x20000,
+            sram_offset: 0x200,
+            name: "second",
+            ..first
+        },
+    ];
+    let mut ddr = mem::<0x30000>();
+    let mut sram = mem::<0x300>();
+    let base = ddr.0.as_mut_ptr();
+    let link = sram.0.as_mut_ptr();
+    for region in &regions {
+        let window = Rc::new(RefCell::new(Window {
+            lose_at: base.addr() + region.ddr_offset as usize + CREDIT_ACK,
+            lost: false,
+            accesses_after_loss: 0,
+        }));
+        let init = unsafe { HeaderInit::begin_v2(base, BootEpoch::new(2).unwrap()) }.unwrap();
+        let result = bus::run(&window, || unsafe {
+            init.publish_v2(link, &regions, &[0; 32], 0, LATCHED_WAKE, || {
+                if window.borrow().lost {
+                    Err(StartupError::Initialization)
+                } else {
+                    Ok(())
+                }
+            })
+        });
+        assert!(window.borrow().lost);
+        assert_eq!(window.borrow().accesses_after_loss, 0);
+        assert_eq!(result, Err(StartupError::Initialization));
+        assert_eq!(unsafe { ld(base, 12) }, 1);
     }
 }
 

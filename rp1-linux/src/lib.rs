@@ -1312,7 +1312,8 @@ mod tests {
         let map = anon(4096);
         let init =
             unsafe { shm::HeaderInit::begin_v2(map.ptr(), BootEpoch::new(2).unwrap()) }.unwrap();
-        let scope = unsafe { init.publish_v2(link.ptr(), &[], &[0; 32], 0, caps) }.unwrap();
+        let scope =
+            unsafe { init.publish_v2(link.ptr(), &[], &[0; 32], 0, caps, || Ok(())) }.unwrap();
         link.write(proto::link::SHM_GENERATION, scope.generation());
         let header = unsafe { shm::Header::open_v2(map.ptr(), &[0; 32], scope, caps) }.unwrap();
         let session = Rc::new(Session {
