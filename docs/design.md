@@ -229,7 +229,8 @@ RMW atomic のメソッドは持たない。
   （SYSCFG ページ + BAR2 末尾 16 KiB、`interrupts = <58 4>`）を足すと、Linux は起動し UIO が IRQ159（hwirq58）を取れる。
   - 往復（Linux が SCMI shmem に要求を書き PROC_EVENTS を立てる → M3 proc0 の SCMI サーバーが応答し HOST_EVENTS を立てる）:
     ビジーポーリング p50 66.2 / p99 66.9 µs、UIO の `poll`+`read` p50 71.1 / p99 88.8 / max 101.5 µs（各 2000 回）。
-    約 60 µs は M3 側の SCMI 処理で、IRQ 待ちの上乗せはポーリング比 p50 で約 +5 µs、p99 で約 +22 µs（分布の差、HW）。
+    どちらも往復値（要求の書き込み・転送・M3 の処理・応答の検出を含む）。UIO の上乗せはポーリング比 p50 で約 +5 µs、p99 で
+    約 +22 µs（分布の差、HW）。往復のうち約 60 µs が M3 の SCMI 処理という内訳は HYP（M3 内の開始・終了を測っていない）。
   - **注意（HW）**: 1 回の通知につき UIO の起床が 2 回起きる。HOST_EVENTS を消して `write(1)` で再度有効にした直後に、
     もう 1 回届く（原因は HYP: マスク中に保持された割り込みがアンマスクで再送される）。受け手は起床を「合図」として扱い、
     リングの状態で判断する（空振りを許す）。
@@ -400,7 +401,7 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
 | 2026-10-29 | PERSTn 後のエンドポイント再設定は PoC の transaction 契約ごと移す（`rp1_hal::cold::reconfig`）。各アクセスの前に READY・selector・PERSTn-low からの 5 ms 期限を確認し、書き込み後に失敗したら以後の PERSTn では書かない（Poisoned、冷起動でのみ回復）。PoC の「proc1 はリセット中」の確認は、proc1 が動く前提のため `EndpointService::new` の排他条件（selector/DBI/outbound window に他のコードが触れない）に置き換える。あわせて ELF 検査は pc 相対のリテラルを非書き込みセクションからだけ畳み込み、`cargo rp1 check --dtb` は最終 DTB を note と照合する。`clock.authority = "linux"` はビルドエラー | 外部レビュー（#1〜#4/#6/#7/#9/#10）。HW（2026-10-29）: 再設定 597 µs（旧 104〜110 µs、期限 5 ms 内）で Linux の rp1 が probe、SCMI・ttyAMA1・ドアベル・shm 一式が成立。故障注入はホスト試験（STATIC） |
 | 2026-10-28 | 束案は成立（HW: ≥32 MiB、約 2.9 MiB/s、配置は /chosen から読む、bootargs はトークン照合）。DTB に残りの BOOT_ORDER は無いので、失敗時の次の方法は set_reboot_order か EEPROM の BOOT_ORDER で決める（loader.md §3） | HW（2026-10-28） |
 | 2026-10-28 | PoC ローダーの遅さの主因は TFTP ではなくソフトウェアの gzip 展開（約 18 s）と SHA-256（約 15 s）。I2C 約 3.4 s。旧記録の「initramfs に 36 秒」は誤帰属（loader.md §0） | 実機ログ + コード |
-| 2026-10-28 | hwirq58 は rp1-mailbox が専有し UIO と共有できない（HW）。mailbox・SCMI・remoteproc を disabled にすれば UIO が取れ、IRQ 往復 p50 71 µs（うち M3 の SCMI 処理約 60 µs）、通知ごとに空振り 1 回（HW）。SCMI クロック（既定）と両立しないので v0.1 は mailbox/SCMI を残してポーリング（feat/v0.1-core の決定と同じ） | HW（2026-10-28） |
+| 2026-10-28 | hwirq58 は rp1-mailbox が専有し UIO と共有できない（HW）。mailbox・SCMI・remoteproc を disabled にすれば UIO が取れ、IRQ 往復 p50 71 µs（ポーリングは 66 µs。M3 の処理時間の内訳は HYP）、通知ごとに空振り 1 回（HW）。SCMI クロック（既定）と両立しないので v0.1 は mailbox/SCMI を残してポーリング（feat/v0.1-core の決定と同じ） | HW（2026-10-28） |
 | 2026-11-05 | proc1 → Linux の割り込みの vector を 57（PROC_MISC、源が未特定）から 29（TIMER アラーム 3）に変える。源は `TIMER.INTS` bit 3 で、`host_irq` が `TIMER.ALARM3` を所有し（他の所有は E3）INTE/INTF を立てないので常に 0。Linux の DT に hwirq 26..29 の利用者は無い。仕組み・往復の数値は 57 と同じ | HW（2026-11-05、cold boot 2 回）: INTF bit 3 で 1 回起床・bit 2 で 0 回、源を立てたままのパルスは 10 ms の見直しで全数回収、往復 p50 8.6〜9.7 µs、SCMI・rp1-mailbox・UART1 不変。STATIC: 標準 DTB + overlay |
 | 2026-11-04 | proc1 → Linux の割り込みは MSI-X vector 57（PROC_MISC、Linux のドライバ無し）の `MSIX_CFG.TEST` パルスを rp1 の子の generic-uio（`rp1:irq`、エッジ）で受ける。hwirq58・mailbox・SCMI は変えない。PROC_MISC の源（未特定。mailbox PROC_EVENTS ch0/ch3 は HW で否定）を制御できるまで不安定機能（宣言 `host_irq = true` + feature `unstable-host-irq`）とし、`HostIrq` の所有は 1 つ、受け手は上限付きの待ちで見直す。往復 p50 約 8.5 µs、p99 約 11 µs（ポーリングは p50 2.4 µs）。低遅延の通路はポーリング、待ち時間に CPU を使いたくない通路は IRQ | HW（2026-11-04、cold boot 2 回、各 2000 + 5000 回） |
 | 2026-10-29 | ローダー rp1boot v0.1: stable Rust（build-std なし）、DTB と overlay は純 Rust の `rp1-dt`（libfdt と同じ意味、`cargo rp1 check --dtb` と共用）、束は非圧縮 Image を入れてローダーで展開しない、EL2 で恒等写像のキャッシュを有効にしてから SHA-256。PCIe RC には触らず、RP1 の冷起動は Linux の最初の PERSTn 解除を最大 20 s 待つ。失敗は UART10 に理由を出して停止 | HW（2026-10-29、cold boot 2 回 + 負例 1 回）: 電源 → `~ #` 約 31 s（PoC 84〜87 s）、ローダー 1.1 s、dual-core・SCMI v2.0・ttyAMA1・ドアベル・SHM_PASS 成立。束の 1 bit 破損を拒否（loader.md §6） |
