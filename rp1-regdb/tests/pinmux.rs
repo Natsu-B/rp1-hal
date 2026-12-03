@@ -304,3 +304,21 @@ fn rejects_chip_selects_absent_from_each_spi_instance() {
         );
     }
 }
+
+#[test]
+fn a_misplaced_check_flag_cannot_write_outputs() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("generated.rs");
+    fs::write(&output, "// previous\n").unwrap();
+    let done = Command::new(env!("CARGO_BIN_EXE_rp1-regdb"))
+        .arg("generate-pinmux")
+        .arg(root().join("data/pinmux/bank0.toml"))
+        .args(["generated.rs", "--check"])
+        .current_dir(temp.path())
+        .output()
+        .unwrap();
+    assert!(!done.status.success());
+    assert!(String::from_utf8_lossy(&done.stderr).contains("usage:"));
+    assert_eq!(fs::read_to_string(&output).unwrap(), "// previous\n");
+    assert!(!temp.path().join("--check").exists());
+}
