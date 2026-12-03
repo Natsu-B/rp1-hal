@@ -169,21 +169,34 @@ impl Generator {
         (parent.hz().div_ceil(self.max_hz), self.div_max)
     }
 
-    /// There is at least one parent and every parent has a legal divider.
-    /// [`Server::new`] requires it of its table.
+    /// There is at least one parent, every parent has a legal divider, and every selector fits
+    /// AUXSRC and names one parent only. [`Server::new`] requires it of its table.
     pub const fn is_valid(&self) -> bool {
         if self.max_hz == 0 || self.parents.is_empty() {
             return false;
         }
         let mut i = 0;
         while i < self.parents.len() {
-            let (lo, hi) = self.dividers(self.parents[i].1);
-            if lo > hi {
+            let (aux, parent) = self.parents[i];
+            let (lo, hi) = self.dividers(parent);
+            if lo > hi || aux as u32 > AUXSRC_MASK >> AUXSRC_SHIFT || self.repeats(i) {
                 return false;
             }
             i += 1;
         }
         true
+    }
+
+    /// The selector of parent `i` also appears before it.
+    const fn repeats(&self, i: usize) -> bool {
+        let mut j = 0;
+        while j < i {
+            if self.parents[j].0 == self.parents[i].0 {
+                return true;
+            }
+            j += 1;
+        }
+        false
     }
 
     /// Best (AUXSRC, divider, achieved rate) for `rate` in direction `round`, comparing the

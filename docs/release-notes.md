@@ -532,7 +532,8 @@ STATIC unless marked HW.
   gone, so a register that changes after its read is not detected within that
   request. The next request to the same clock reports it. Responses to every other
   register state are unchanged.
-- `Server::new` checks that every generator's parent has a legal divider
+- `Server::new` checks that every generator's parent has a legal divider and that
+  every AUXSRC selector fits five bits and names one parent only
   (`Generator::is_valid`). `Generator::choose` panicked on such a table before and now
   relies on the check. The table of this crate is checked at build time.
 - **HW · 2026-12-01, diagnostic, not a counted run.** One cold boot of each image,

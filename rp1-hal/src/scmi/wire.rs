@@ -837,6 +837,30 @@ fn generator_validation_handles_no_parents() {
     );
 }
 
+/// AUXSRC is five bits: 31 is the last selector, and 64 would land on `CTRL.ENABLE`.
+#[test]
+fn generator_validation_bounds_the_selector() {
+    let with = |parents| Generator {
+        parents,
+        ..valid_generator()
+    };
+    assert!(with(&[(31, Source::Xosc)]).is_valid());
+    assert!(!with(&[(32, Source::Xosc)]).is_valid());
+    assert!(!with(&[(64, Source::Xosc)]).is_valid());
+}
+
+/// `choose` and `state` must map a selector to the same parent.
+#[test]
+fn generator_validation_rejects_a_repeated_selector() {
+    let with = |parents| Generator {
+        parents,
+        ..valid_generator()
+    };
+    assert!(with(&[(0, Source::Xosc), (1, Source::Xosc)]).is_valid());
+    assert!(!with(&[(0, Source::Xosc), (0, Source::Xosc)]).is_valid());
+    assert!(!with(&[(1, Source::Xosc), (2, Source::Xosc), (1, Source::Xosc)]).is_valid());
+}
+
 fn valid_generator() -> Generator {
     Generator {
         ctrl: CLOCKS,
