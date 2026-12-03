@@ -47,7 +47,6 @@ link_page = "16KiB"                       # 共有 SRAM の Linux 用ページ�
 
 [package.metadata.rp1.proc0]
 gpio = [13]                              # GPIO として使うピン
-timer = ["ALARM0"]                        # タイマーのアラーム
 wait_timer = "ALARM1"                     # proc0 の起動期限用
 i2c1 = { sda = 2, scl = 3 }               # インスタンス = { 信号 = ピン }。ピンは機能表で検査（§1.4 E2）
 uart2 = { tx = 4, rx = 5 }                # cts/rts は未対応（E4）
@@ -55,7 +54,7 @@ uart2 = { tx = 4, rx = 5 }                # cts/rts は未対応（E4）
 [package.metadata.rp1.proc1]
 gpio = [8, 22]                            # 8 = SPI0 のチップセレクト（GPIO で駆動）
 gpio_irq = [22]                          # IO_BANK0 のアプリ handler が処理
-timer = ["ALARM2"]
+timer = ["ALARM2"]                        # タイマーのアラーム
 periodic = "ALARM0"                       # 任意: 割り込みで回す周期の専用アラーム（"wait_timer" なら待ちのアラームに載せる）。§1.3.2
 systick = true                            # 任意: このコアの SysTick をアプリが使う（#[interrupt(proc1)] fn SysTick() が必要）
 adc = {}                                  # ピンの無いブロック
