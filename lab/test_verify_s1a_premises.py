@@ -300,7 +300,8 @@ class Verify(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "force-boot"):
                     V.verify(log)
 
-    def test_the_boundary_code_is_verify_v7s(self):
+    def test_the_capture_helpers_are_verify_v7s(self):
+        # booted_uart0 is not compared: verify-v7's also judges the V7 start markers.
         def function(path, name):
             tree = ast.parse(path.read_text())
             return next(ast.dump(node) for node in tree.body
@@ -308,7 +309,7 @@ class Verify(unittest.TestCase):
                         and (getattr(node, "name", None) == name
                              or any(getattr(t, "id", None) == name for t in getattr(node, "targets", []))))
         v7 = HERE / "i2c-target/verify-v7.py"
-        for name in ("booted_uart0", "clean", "jsonl", "ANSI"):
+        for name in ("clean", "jsonl", "ANSI"):
             self.assertEqual(function(HERE / "s1a-premises/verify.py", name), function(v7, name), name)
 
 
