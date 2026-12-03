@@ -26,6 +26,16 @@ pub struct Ticks {
     /// The largest amount, µs, by which a handler ran before its due time: the schedule's
     /// anchoring error (expected 0..1).
     pub early_max_us: AtomicU32,
+    /// The largest delay in SysTick cycles from the counter's wrap (the due time as SysTick
+    /// sees it) to the handler's first read: M or M' without the TIMER schedule.
+    pub latency_max_cycles: AtomicU32,
+    /// The largest span of a handler, cycles, from its first read to its last (this core's
+    /// interrupt hold-off by the tick).
+    pub span_max_cycles: AtomicU32,
+    /// How far, µs, the TIMER schedule's delay was above / below the SysTick latency: a
+    /// schedule that drifted from SysTick (expected 0..1 both).
+    pub anchor_over_us: AtomicU32,
+    pub anchor_under_us: AtomicU32,
 }
 impl Ticks {
     const fn new() -> Self {
@@ -35,6 +45,10 @@ impl Ticks {
             missed: AtomicU32::new(0),
             delay_max_us: AtomicU32::new(0),
             early_max_us: AtomicU32::new(0),
+            latency_max_cycles: AtomicU32::new(0),
+            span_max_cycles: AtomicU32::new(0),
+            anchor_over_us: AtomicU32::new(0),
+            anchor_under_us: AtomicU32::new(0),
         }
     }
 }
@@ -48,6 +62,11 @@ pub struct Releases {
     /// Releases whose PRIMASK window forced the pins (a report seen at m2 or m4).
     pub forced_m2: AtomicU32,
     pub forced_m4: AtomicU32,
+    /// The last release window: TIMER µs of its tick's entry and of its end, and the windows
+    /// so far (never restarted), for the owner to place its trips.
+    pub entry_us: AtomicU32,
+    pub end_us: AtomicU32,
+    pub windows: AtomicU32,
 }
 
 /// What the lab image reads. Each word has one writer: the lab's thread for `window`,
@@ -81,6 +100,9 @@ pub static STATS: Stats = Stats {
         max_cycles: AtomicU32::new(0),
         forced_m2: AtomicU32::new(0),
         forced_m4: AtomicU32::new(0),
+        entry_us: AtomicU32::new(0),
+        end_us: AtomicU32::new(0),
+        windows: AtomicU32::new(0),
     },
     stop_after: AtomicU32::new(0),
     stall_us: AtomicU32::new(0),
@@ -92,6 +114,11 @@ pub static STATS: Stats = Stats {
 /// This core's next due tick (TIMER µs), in its own DSRAM.
 #[rp1_rt::resident]
 static mut DUE: u64 = 0;
+/// The current tick's entry on this core: its SysTick stamp and TIMER µs.
+#[rp1_rt::resident]
+static mut ENTRY: (u32, u32) = (0, 0);
+/// SysTick cycles per µs: clk_sys, the only rate v0.1 accepts.
+const CYCLES_PER_US: u32 = 200;
 
 /// Before this core's SysTick starts with `period_us`: the schedule's anchor, read before the
 /// counter starts, so a delay is never under-counted.
@@ -137,16 +164,30 @@ pub fn stamp_pair_cost() -> (u32, u32) {
 /// At a tick's entry: `which` 0 = monitor, 1 = backstop.
 #[inline(always)]
 pub(super) fn on_tick(which: usize, period_us: u32) {
+    let entry = stamp();
     let now = super::io::now_us();
+    // The counter wrapped to RELOAD at the due time and counts down since.
+    let latency = (crate::read(SYST_RVR).wrapping_sub(entry)) & 0x00ff_ffff;
     let t = &STATS.ticks[which];
     fresh_window(
         &t.window,
-        &[&t.ticks, &t.missed, &t.delay_max_us, &t.early_max_us],
+        &[
+            &t.ticks,
+            &t.missed,
+            &t.delay_max_us,
+            &t.early_max_us,
+            &t.latency_max_cycles,
+            &t.span_max_cycles,
+            &t.anchor_over_us,
+            &t.anchor_under_us,
+        ],
     );
     let due = unsafe { &mut *core::ptr::addr_of_mut!(DUE) };
     let period = u64::from(period_us);
-    if now < *due {
-        raise(&t.early_max_us, (*due - now) as u32);
+    let delay = if now < *due {
+        let early = *due - now;
+        raise(&t.early_max_us, early as u32);
+        -(early as i64)
     } else {
         let mut late = now - *due;
         // The ticks that came due while this one waited ran as nothing: SysTick keeps one.
@@ -157,10 +198,26 @@ pub(super) fn on_tick(which: usize, period_us: u32) {
                 .store(t.missed.load(Relaxed).wrapping_add(1), Relaxed);
         }
         raise(&t.delay_max_us, late as u32);
-    }
+        late as i64
+    };
     *due += period;
+    raise(&t.latency_max_cycles, latency);
+    let anchor = delay - i64::from(latency / CYCLES_PER_US);
+    if anchor > 0 {
+        raise(&t.anchor_over_us, anchor as u32);
+    } else {
+        raise(&t.anchor_under_us, anchor.unsigned_abs() as u32);
+    }
+    unsafe { *core::ptr::addr_of_mut!(ENTRY) = (entry, now as u32) };
     t.ticks
         .store(t.ticks.load(Relaxed).wrapping_add(1), Relaxed);
+}
+
+/// At a tick's end: its span from [`on_tick`].
+#[inline(always)]
+pub(super) fn tick_end(which: usize) {
+    let (entry, _) = unsafe { *core::ptr::addr_of!(ENTRY) };
+    raise(&STATS.ticks[which].span_max_cycles, elapsed(entry, stamp()));
 }
 
 /// Restart `counts` when the lab's thread named a new window.
@@ -252,16 +309,21 @@ impl Release {
             Some(false) => r.forced_m2.store(r.forced_m2.load(Relaxed) + 1, Relaxed),
             None => {}
         }
-        if self.stalled {
-            return;
+        if !self.stalled {
+            let window = elapsed(began, stamp());
+            let count = r.count.load(Relaxed);
+            if count == 0 || window < r.min_cycles.load(Relaxed) {
+                r.min_cycles.store(window, Relaxed);
+            }
+            raise(&r.max_cycles, window);
+            r.count.store(count + 1, Relaxed);
         }
-        let window = elapsed(began, stamp());
-        let count = r.count.load(Relaxed);
-        if count == 0 || window < r.min_cycles.load(Relaxed) {
-            r.min_cycles.store(window, Relaxed);
-        }
-        raise(&r.max_cycles, window);
-        r.count.store(count + 1, Relaxed);
+        // After the window's last stamp: not part of W_r.
+        let (_, entry_us) = unsafe { *core::ptr::addr_of!(ENTRY) };
+        r.entry_us.store(entry_us, Relaxed);
+        r.end_us.store(crate::read(crate::TIMER_RAWL), Relaxed);
+        r.windows
+            .store(r.windows.load(Relaxed).wrapping_add(1), Relaxed);
     }
 }
 

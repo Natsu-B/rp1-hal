@@ -627,6 +627,8 @@ pub unsafe fn __monitor_tick(table: &'static Table) {
         &table.pins,
         now,
     );
+    #[cfg(feature = "test-hooks")]
+    lab::tick_end(0);
 }
 
 /// The backstop core's SysTick, from its generated handler.
@@ -640,6 +642,8 @@ pub unsafe fn __backstop_tick(table: &'static Table) {
     lab::on_tick(1, table.period_us);
     let backstop = unsafe { io::backstop() };
     backstop.tick(&mut Hw(()), &table.pins, table.stall_us(), io::now_us());
+    #[cfg(feature = "test-hooks")]
+    lab::tick_end(1);
 }
 
 /// Start the monitor on this core, from its generated resources, before `main`.

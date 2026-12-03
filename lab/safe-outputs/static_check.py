@@ -43,6 +43,7 @@ RESIDENT_DATA = (
     "::rp1::safety::OUTPUTS",
     "safety::lab::STATS",
     "safety::lab::DUE",
+    "safety::lab::ENTRY",
 )
 FIXED_FLOOR = "__rp1_fixed_scratch_floor"
 INSN = re.compile(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{4} ?){1,2}\s+(\S+)\s*(.*)$")
