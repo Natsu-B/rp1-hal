@@ -50,6 +50,12 @@ IMAGES = [
     Image("lab/irq-proof/Cargo.toml", "irq-proof"),
     Image("lab/ping-firmware/profiles/legacy.toml", "ping-firmware", features("legacy"), ()),
     Image(
+        "lab/ping-firmware/profiles/legacy.toml",
+        "ping-firmware",
+        features("legacy", "ping-test"),
+        (),
+    ),
+    Image(
         "lab/ping-firmware/profiles/poll.toml",
         "ping-firmware",
         features("ping-poll"),
@@ -163,6 +169,15 @@ def migrate_source(text):
     enable = text.find("        if !attempted && link_read(link::SHM_REQUEST) == 1 {")
     if 0 <= probe < enable:
         text = text[:probe] + text[enable:]
+        # `enable_on_request` waits for the startup doorbell itself; the v2 request word is gone.
+        text = text.replace(
+            "        if !attempted && link_read(link::SHM_REQUEST) == 1 {",
+            "        if !attempted {",
+        )
+        text = text.replace(
+            "(!probed && request == 2) || (!attempted && request == 1)", "!attempted"
+        )
+        text = text.replace("        let request = link_read(link::SHM_REQUEST);\n", "")
         text = text.replace("rp1::link::try_enable(&mut pcie)", ENABLE.format(pcie="pcie"))
         text = text.replace("fn main0(mut core: Proc0, p:", "fn main0(mut core: Proc0, mut p:")
     return text
@@ -265,7 +280,8 @@ def build(work, package, args):
     if code:
         sys.stderr.write(output)
         return parse_failure(output)
-    target = Path(os.environ.get("CARGO_TARGET_DIR", work / "target"))
+    # Cargo reads a relative target directory from its cwd, `work`; the ELF path must not.
+    target = work.resolve() / os.environ.get("CARGO_TARGET_DIR", "target")
     directory = args[args.index("--profile") + 1] if "--profile" in args else "release"
     elf = target / "thumbv7m-none-eabi" / directory / package
     code, output = cargo("rp1", "check", str(elf))
@@ -316,9 +332,6 @@ def main():
     parser.add_argument("--only", action="append", help="only images of these manifests")
     parser.add_argument("--json", type=Path, help="also write the numbers here")
     args = parser.parse_args()
-    missing = set(legacy_manifests(REPO)) ^ {image.manifest for image in IMAGES}
-    if missing:
-        sys.exit(f"IMAGES and the tracked legacy manifests differ: {sorted(missing)}")
     if args.only and not set(args.only) <= {image.manifest for image in IMAGES}:
         sys.exit("--only names no legacy manifest")
     args.work.mkdir(parents=True, exist_ok=True)
@@ -326,6 +339,10 @@ def main():
         sys.exit(f"{args.work} is not empty")
     # A clone, so the NOTE records a commit as in a normal build.
     subprocess.run(["git", "clone", "-q", "--shared", REPO, args.work], check=True)
+    # The clone is what is measured; local edits of the worktree do not count.
+    missing = set(legacy_manifests(args.work)) ^ {image.manifest for image in IMAGES}
+    if missing:
+        sys.exit(f"IMAGES and the tracked legacy manifests differ: {sorted(missing)}")
 
     print(HEADER, flush=True)
     results = []

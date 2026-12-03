@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """The trial edits and the parsing of legacy-sizes.py. Builds nothing."""
 import importlib.util
+import os
 from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).parents[1]
 spec = importlib.util.spec_from_file_location("legacy_sizes", REPO / "lab/legacy-sizes.py")
@@ -84,6 +90,70 @@ class Trials(unittest.TestCase):
                     migrated = tool.migrate_source(file.read_text())
                     self.assertNotIn("link::try_enable", migrated)
                     self.assertNotIn("__map_for_probe", migrated)
+
+
+class Trial(unittest.TestCase):
+    def test_a_relative_work_directory_gives_absolute_elf_paths(self):
+        calls = []
+
+        def fake_run(command, cwd=None, **_):
+            calls.append((command, cwd))
+            out = "STATIC: image 1/49152 B, ISRAM 2/8192 B, DSRAM 3/8192 B (" if "check" in command else ""
+            return subprocess.CompletedProcess(command, 0, out, "")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tool.subprocess, "run", fake_run):
+            old = os.getcwd()
+            os.chdir(tmp)
+            try:
+                for env in ({}, {"CARGO_TARGET_DIR": "out"}):
+                    calls.clear()
+                    with mock.patch.dict(os.environ, env):
+                        if not env:
+                            os.environ.pop("CARGO_TARGET_DIR", None)
+                        tool.build(Path("trial"), "fw", ())
+                    elfs = [c[0][-1] for c in calls if "check" in c[0] or "stack-paths" in c[0]]
+                    self.assertEqual(len(elfs), 2)
+                    for elf in elfs:
+                        self.assertTrue(Path(elf).is_absolute(), elf)
+                        self.assertIn(env.get("CARGO_TARGET_DIR", "target"), Path(elf).parts)
+            finally:
+                os.chdir(old)
+
+    def test_the_manifest_check_reads_the_clone_that_is_measured(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            with (
+                mock.patch.object(tool, "legacy_manifests", lambda repo: seen.append(Path(repo)) or []),
+                mock.patch.object(tool, "IMAGES", []),
+                mock.patch.object(tool.subprocess, "run", lambda *a, **k: work.mkdir(exist_ok=True)),
+                mock.patch.object(sys, "argv", ["legacy-sizes.py", "--work", str(work)]),
+                self.assertRaises(SystemExit),
+            ):
+                tool.main()
+        self.assertEqual(seen, [work])
+
+    def test_ci_legacy_builds_are_all_measured(self):
+        ci = (REPO / ".github/workflows/ci.yml").read_text()
+        wanted = set()
+        for line in ci.splitlines():
+            m = re.search(r"crate: ping-firmware,.*features: '?--features ([\w,-]+)'?,.*schema: '2'", line)
+            if m and "legacy" in m[1].split(","):
+                wanted.add(frozenset(m[1].split(",")))
+        self.assertIn(frozenset({"legacy", "ping-test"}), wanted)
+        measured = {
+            frozenset(i.args[1].split(","))
+            for i in tool.IMAGES
+            if i.manifest.endswith("profiles/legacy.toml")
+        }
+        self.assertEqual(wanted, measured)
+
+    def test_the_shm_firmware_trial_waits_for_the_v3_request_only(self):
+        text = (REPO / "lab/shm-firmware/src/main.rs").read_text()
+        migrated = tool.migrate_source(text)
+        self.assertIn("enable_on_request", migrated)
+        self.assertNotIn("SHM_REQUEST", migrated)
+        self.assertIn("if !attempted {", migrated)
 
 
 class Parsing(unittest.TestCase):
