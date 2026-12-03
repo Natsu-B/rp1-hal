@@ -882,6 +882,8 @@ mod tests {
             Some(Error::Invalid)
         );
         assert_eq!(crate::shm::ring_body_size(4, 4), Some(128 + 4 * 16));
+        // The rounded element plus the 8-byte slot header overflows on its own.
+        assert_eq!(crate::shm::ring_body_size(usize::MAX - 7, 1), None);
         let ok = region(16, 65536);
         assert_eq!(
             ShmRegion::parse(&ok).unwrap().storage(),

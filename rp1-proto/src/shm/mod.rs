@@ -71,7 +71,10 @@ pub const fn ring_body_size(elem: usize, depth: usize) -> Option<usize> {
     let Some(slot) = (elem as u64).checked_add(7) else {
         return None;
     };
-    let Some(slots) = (depth as u64).checked_mul(8 + (slot & !7)) else {
+    let Some(slot) = (slot & !7).checked_add(8) else {
+        return None;
+    };
+    let Some(slots) = (depth as u64).checked_mul(slot) else {
         return None;
     };
     let Some(total) = slots.checked_add(CONTROL_SIZE as u64) else {
