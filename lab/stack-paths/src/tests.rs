@@ -866,6 +866,40 @@ fn platform_share() {
 }
 
 #[test]
+fn irq57_and_a_nested_configurable_fault_exceed_the_historical_margin() {
+    let mut text = String::new();
+    for (i, bytes) in [584, 24, 24, 56].into_iter().enumerate() {
+        let address = 0x1000 + i * 0x10;
+        text += &format!(
+            "{address:x} <root{i}>:\n{address:x}: sub sp, #{bytes}\n{:x}: add sp, #{bytes}\n{:x}: bx lr\n",
+            address + 4,
+            address + 8
+        );
+    }
+    let p = Program::parse(&text);
+    let [h57, h53, hhard, hfault] =
+        [0x1000, 0x1010, 0x1020, 0x1030].map(|root| p.bound(root).unwrap().bytes);
+    let (pass, line) = verdict(
+        &Handlers {
+            h57,
+            h53,
+            hhard,
+            hfault,
+            hnmi: None,
+        },
+        Proc0Stack {
+            stack0: 2816,
+            margin: 768,
+        },
+        false,
+    );
+    assert!(
+        !pass && line.starts_with("stack_static=FAIL reason=margin s_plat=832 "),
+        "{line}"
+    );
+}
+
+#[test]
 fn s_plat_must_fit_the_margin() {
     let line =
         |diagnostic, margin, stack0| verdict(&HANDLERS, Proc0Stack { stack0, margin }, diagnostic);

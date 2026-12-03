@@ -362,12 +362,13 @@ on top:
 ```text
 need0  = T + Σ H_p + H57 + Hfault + H53 + Hhard + (|U| + 4) · F
 S_plat = H57 + Hfault + H53 + Hhard + 4 · F              (the platform's share)
-stack0 = user + roundup(S_plat, 256)                     (user: declared, default 2 KiB)
+stack0 = user + PLATFORM_STACK_MARGIN                  (user: declared, default 2 KiB)
 ```
 
 `Hfault` is the deepest of the MemManage, BusFault and UsageFault handlers, which share
-rp1-rt's configurable fault stub. `Hhard` is the bound of rp1-rt's HardFault path.
-An NMI handler other than the default one would add
+rp1-rt's configurable fault stub. A priority-1 fault can preempt normal priority-6 IRQ57.
+IRQ53 can preempt that fault before it masks interrupts, and HardFault can preempt IRQ53.
+`Hhard` is the bound of rp1-rt's HardFault path. An NMI handler other than the default one would add
 `Hnmi + F` on top; the platform enables no NMI source (HYP), so the default handler in the NMI
 slot is not counted. The platform bounds only `S_plat`; the user part `T + Σ H_p` has no bound
 here. rp1-build's `PLATFORM_STACK_MARGIN` (768 B) covers the largest `S_plat` in the table
@@ -444,12 +445,15 @@ STATIC (2026-12-02, release builds, rustc 1.99.1, bytes):
 | shm-firmware (default) | PASS | 160 | 24 | 24 | 56 | none | 408 |
 | dma-irq-parity (profile `dma-irq-lab`) | FAIL `sp-above-entry` | - | - | - | - | - | unknown |
 
+Applying the same formula to the 2026-12-01 handler depths gives 832 B for
+dual-core and ping-firmware (`link-wake`), above the 768 B margin (STATIC).
+
 dma-irq-parity is built for size: the compiler outlines function epilogues, which the tool does
 not follow. CI requires a bound of at most 768 B of every image with a size budget:
 
 ```sh
 python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/release/dual-core
-# stack bound dual-core PASS s_plat=568/768 (200 left)
+# stack bound dual-core proc0 PASS s_plat=568/768 (200 left)
 ```
 
 Host tests: `python3 lab/test_check_stack_bound.py`.
