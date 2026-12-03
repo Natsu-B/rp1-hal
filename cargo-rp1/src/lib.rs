@@ -607,9 +607,13 @@ fn check_scmi_wait_alarms(
     for (core, alarm) in alarms.into_iter().enumerate() {
         let owner = IrqOwner::Alarm(alarm);
         let (kind, _) = owner.ownership();
-        if !claims.contains(&[kind, core as u8 + 1, alarm, 0]) {
+        // Exactly one claim, by the waiting core: another core's claim would share the alarm.
+        let mut owners = claims
+            .iter()
+            .filter(|claim| claim[0] == kind && claim[2..] == [alarm, 0]);
+        if owners.next() != Some(&[kind, core as u8 + 1, alarm, 0]) || owners.next().is_some() {
             return Err(format!(
-                "proc{core} SCMI wait timer ALARM{alarm} is not owned by proc{core}"
+                "proc{core} SCMI wait timer ALARM{alarm} is not owned by proc{core} alone"
             )
             .into());
         }
@@ -1901,8 +1905,35 @@ mod tests {
         out
     }
 
-    /// Hand-edited NOTE and ELF combinations that no declaration produces: a relay line or bit
-    /// other than the implemented one, a critical SERVICES record, an IRQ57 that is not the
+    /// A descriptor with `claim` added to OWNERSHIP, its lengths and CRC made valid again.
+    fn add_claim(desc: &[u8], claim: [u8; 4]) -> Vec<u8> {
+        let mut out = desc[..32].to_vec();
+        let mut at = 32;
+        while at < desc.len() {
+            let kind = u16::from_le_bytes([desc[at], desc[at + 1]]);
+            let len = u32::from_le_bytes(desc[at + 4..at + 8].try_into().unwrap()) as usize;
+            let mut value = desc[at + 8..at + 8 + len].to_vec();
+            if kind == note::OWNERSHIP {
+                let count = u32::from_le_bytes(value[..4].try_into().unwrap()) + 1;
+                value[..4].copy_from_slice(&count.to_le_bytes());
+                value.extend(claim);
+            }
+            out.extend(&desc[at..at + 4]);
+            out.extend((value.len() as u32).to_le_bytes());
+            out.extend(&value);
+            out.resize(out.len().next_multiple_of(4), 0);
+            at += (8 + len + 3) & !3;
+        }
+        let total = out.len() as u32;
+        out[12..16].copy_from_slice(&total.to_le_bytes());
+        let crc = note::crc32(&out[32..]);
+        out[20..24].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Hand-edited NOTE and ELF combinations that no declaration produces: a wait alarm that
+    /// another core also owns, a relay line or bit other than the implemented one, a critical
+    /// SERVICES record, an IRQ57 that is not the
     /// relay itself when proc1 serves, and proc0's two platform slots on other handlers.
     #[test]
     fn scmi_checks_refuse_hand_edited_combinations() {
@@ -1968,7 +1999,22 @@ mod tests {
         check(&proc0, default, default, default, sram).unwrap();
         let relay_bit = |bit| edit_services(&proc1, |_, v| v[5] = bit);
         let critical = edit_services(&proc1, |flags, _| *flags = 1);
+        let alarm = note::ownership_kind::TIMER_ALARM;
+        let also = |claim| add_claim(&proc1, claim);
         let cases = [
+            // A wait alarm listed for its owner and also for another core.
+            (
+                "ALARM1 also proc1's",
+                check(&also([alarm, 2, 1, 0]), pcie, relay, server1, relay),
+            ),
+            (
+                "ALARM2 also proc0's",
+                check(&also([alarm, 1, 2, 0]), pcie, relay, server1, relay),
+            ),
+            (
+                "ALARM1 also both cores'",
+                check(&also([alarm, 3, 1, 0]), pcie, relay, server1, relay),
+            ),
             (
                 "relay bit 1",
                 check(&relay_bit(1), pcie, relay, server1, relay),
