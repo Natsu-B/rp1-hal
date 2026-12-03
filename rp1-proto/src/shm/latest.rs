@@ -211,6 +211,9 @@ impl<T: Message> LatestRx<T> {
     /// If the reader can run continuously across all three attempts, each full attempt takes at
     /// most one second, and commits are separated by at least four times the worst-case attempt
     /// duration, publishing cannot exhaust the retries.
+    /// Without that, `Busy` is possible with any writer period: a reader preempted between its
+    /// tries can overlap a different publication each time. A caller that needs a value keeps
+    /// the last snapshot or reads again.
     pub fn read(&mut self, mut now: impl FnMut() -> u64) -> Result<Option<Snapshot<T>>, ReadError> {
         for _ in 0..Self::TRIES {
             match self.try_read(&mut now) {
