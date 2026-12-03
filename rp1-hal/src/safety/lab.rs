@@ -124,8 +124,9 @@ static mut ENTRY: (u32, u32) = (0, 0);
 /// SysTick cycles per µs: clk_sys, the only rate v0.1 accepts.
 const CYCLES_PER_US: u32 = 200;
 
-/// Before this core's SysTick starts with `period_us`: the schedule's anchor, read before the
-/// counter starts, so a delay is never under-counted.
+/// Before this core's SysTick starts with `period_us`: the schedule's first anchor, read before
+/// the counter starts, so a delay is never under-counted. Each window anchors again at its
+/// first tick ([`on_tick`]).
 pub(super) fn start(period_us: u32) {
     let due = super::io::now_us() + u64::from(period_us);
     unsafe { *core::ptr::addr_of_mut!(DUE) = due };
@@ -173,7 +174,7 @@ pub(super) fn on_tick(which: usize, period_us: u32) {
     // The counter wrapped to RELOAD at the due time and counts down since.
     let latency = (crate::read(SYST_RVR).wrapping_sub(entry)) & 0x00ff_ffff;
     let t = &STATS.ticks[which];
-    fresh_window(
+    let fresh = fresh_window(
         &t.window,
         &[
             &t.ticks,
@@ -187,6 +188,13 @@ pub(super) fn on_tick(which: usize, period_us: u32) {
         ],
     );
     let due = unsafe { &mut *core::ptr::addr_of_mut!(DUE) };
+    if fresh {
+        // A window's schedule starts at its first tick's own wrap (TIMER now less the SysTick
+        // latency). The anchor of `start` is not enough: the monitor starts before
+        // `platform::prepare` moves clk_sys from XOSC (50 MHz) to 200 MHz, so its first
+        // periods are longer than S and leave a fixed offset (HW 2026-12-04: 123 µs on proc0).
+        *due = now - u64::from(latency / CYCLES_PER_US);
+    }
     let period = u64::from(period_us);
     let delay = if now < *due {
         let early = *due - now;
@@ -224,16 +232,18 @@ pub(super) fn tick_end(which: usize) {
     raise(&STATS.ticks[which].span_max_cycles, elapsed(entry, stamp()));
 }
 
-/// Restart `counts` when the lab's thread named a new window.
+/// Restart `counts` when the lab's thread named a new window; whether it did.
 #[inline(always)]
-fn fresh_window(window: &AtomicU32, counts: &[&AtomicU32]) {
+fn fresh_window(window: &AtomicU32, counts: &[&AtomicU32]) -> bool {
     let current = STATS.window.load(Relaxed);
-    if window.load(Relaxed) != current {
-        for count in counts {
-            count.store(0, Relaxed);
-        }
-        window.store(current, Relaxed);
+    if window.load(Relaxed) == current {
+        return false;
     }
+    for count in counts {
+        count.store(0, Relaxed);
+    }
+    window.store(current, Relaxed);
+    true
 }
 
 #[inline(always)]
