@@ -269,7 +269,7 @@ pub fn plan(path: &Path, objdump: &Path) -> Result<Plan> {
     }
     // Padding after a function is not one of its calls.
     let text = crate::function_lines(
-        &crate::disassemble(path, objdump)?,
+        &crate::disassemble(&bytes, objdump)?,
         &crate::code_functions(&file)?,
     );
     let graph = call_graph(&text);
@@ -277,9 +277,8 @@ pub fn plan(path: &Path, objdump: &Path) -> Result<Plan> {
 }
 
 /// After the second link: every planned function must now be in ISRAM.
-pub fn verify(path: &Path, plan: &Plan) -> Result<()> {
-    let bytes = std::fs::read(path)?;
-    let file = object::File::parse(&*bytes)?;
+pub fn verify(bytes: &[u8], plan: &Plan) -> Result<()> {
+    let file = object::File::parse(bytes)?;
     let placed: BTreeMap<String, u64> = file
         .symbols()
         .filter(|s| s.kind() == SymbolKind::Text)
