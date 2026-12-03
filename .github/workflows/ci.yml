@@ -151,6 +151,7 @@ jobs:
           - { package: scmi-relay, features: --features proc1-serves }
           - { package: irq-priority }
           - { package: s1a-premises }
+          - { package: pm-instrument }
           - { package: shm-firmware, name: default }
           - { package: shm-firmware, name: none, features: --no-default-features }
           - { package: shm-firmware, name: i2c, features: --no-default-features --features i2c }
