@@ -115,12 +115,15 @@ macro_rules! tuple_outputs {
     ($($t:ident $i:tt),+) => {
         impl<$($t: Outputs),+> sealed::Sealed for ($($t,)+) {}
         /// Several outputs under one gate, applied in order; they settle when the slowest does.
+        /// A store that does not read back does not stop the later outputs (IDLE still reaches
+        /// them); the first such store is the result.
         impl<$($t: Outputs),+> Outputs for ($($t,)+) {
             type Command = ($($t::Command,)+);
             const IDLE: Self::Command = ($($t::IDLE,)+);
             fn __apply(&mut self, command: Self::Command) -> Result<(), ReadBack> {
-                $(self.$i.__apply(command.$i)?;)+
-                Ok(())
+                let mut result = Ok(());
+                $(result = result.and(self.$i.__apply(command.$i));)+
+                result
             }
             fn __settle_us(&self) -> u32 {
                 let mut longest = 0;

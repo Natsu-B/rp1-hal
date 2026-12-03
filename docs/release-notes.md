@@ -14,7 +14,8 @@ STATIC
   core gets a `Reporter` (`trip(code)`, `state`, `last_trip`). The monitor runs on the monitor
   core's SysTick and the backstop on the other core's, both started before `main`; every
   terminal state of a core forces the outputs; a failed pin audit is recorded as
-  `Reason::PinAudit` with its pin and register. `Outputs` is sealed (PWM, GPIO, `()`, tuples).
+  `Reason::PinAudit` with its pin and register; a command whose store does not read back trips
+  and is returned as `Refused::ReadBack`. `Outputs` is sealed (PWM, GPIO, `()`, tuples).
   PIO outputs are refused until the PIO dead-man (S2). The rules are build errors (E7); both
   cores' `systick = true` is refused with the declaration; a declaration without the feature or
   the feature without a declaration stops the build with the fix. Images without the

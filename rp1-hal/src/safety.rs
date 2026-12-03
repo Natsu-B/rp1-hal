@@ -357,6 +357,10 @@ pub enum Refused {
     Stale,
     /// The arm this owner asked for ended in a trip.
     Tripped(Option<Reason>),
+    /// A store of the command did not read back: this core reported a trip
+    /// ([`TripCode::READ_BACK`]) and forced every declared pin. The other outputs took their
+    /// part of the command.
+    ReadBack(ReadBack),
 }
 
 /// Outputs that only the gate releases. There is no way back to `T` and no `&mut T`.
@@ -379,10 +383,7 @@ impl<T: Outputs> Safe<T> {
     /// `PREPARED` once the outputs settled.
     pub fn service(&mut self) -> Phase {
         self.beat();
-        let mut hw = Hw(Owned {
-            outputs: &mut self.outputs,
-            table: self.table,
-        });
+        let mut hw = Hw(Owned::new(&mut self.outputs, self.table));
         self.owner.service(&mut hw);
         self.phase()
     }
@@ -403,12 +404,11 @@ impl<T: Outputs> Safe<T> {
             generation: SESSION,
             arm: self.requested,
         };
-        let mut hw = Hw(Owned {
-            outputs: &mut self.outputs,
-            table: self.table,
-        });
-        match self.owner.drive(&mut hw, tag, f) {
-            Ok(()) => Ok(()),
+        let mut hw = Hw(Owned::new(&mut self.outputs, self.table));
+        let driven = self.owner.drive(&mut hw, tag, f);
+        let failed = hw.0.failed;
+        match driven {
+            Ok(()) => failed.map_or(Ok(()), |store| Err(Refused::ReadBack(store))),
             Err(gate::Refused::Stale) => Err(Refused::Stale),
             Err(gate::Refused::NotArmed) => Err(self.not_armed()),
         }
