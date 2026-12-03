@@ -16,7 +16,7 @@
 #
 # Optional: PING_HOST (required for eth:*), I2C_FIRST/I2C_LAST (short scan range, default
 # 0x08..0x0f), FULL_SCAN=1 (also scan the whole bus when the short scan took less than five
-# seconds), LABEL (default run), OUTDIR (default /var/log/rp1-device-check/<LABEL>-<boot id>).
+# seconds), LABEL (default run), OUTDIR (default /run/rp1-device-check/<LABEL>-<boot id>, a tmpfs: the NFS root must not carry the measurement).
 # Needs: i2c-tools, python3-spidev, usbutils, iputils-ping, and busybox with the devmem applet.
 set -uo pipefail
 (( $# )) || { echo "usage: ${0##*/} DEVICE..." >&2; exit 1; }
@@ -24,7 +24,7 @@ shopt -s extglob
 label=${LABEL:-run}
 boot_id=$(cat /proc/sys/kernel/random/boot_id) ||
     { echo "DEVCHECK_END result=FAIL reason=boot_id"; exit 1; }
-out=${OUTDIR:-/var/log/rp1-device-check/$label-$boot_id}
+out=${OUTDIR:-/run/rp1-device-check/$label-$boot_id}
 mkdir -p "$out" || { echo "DEVCHECK_END result=FAIL reason=out_dir"; exit 1; }
 echo "DEVCHECK_BEGIN label=$label boot_id=$boot_id out=$out"
 uname -r

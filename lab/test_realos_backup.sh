@@ -175,3 +175,14 @@ prepare
 [[ ! -e $BACKUP_DIR/tftp && -f $tty/autologin.conf ]]
 prepare --restore
 [[ ! -e $tty ]]
+
+# The device check records on tmpfs: files on an NFS root would count in its IRQ measurement.
+mkdir "$test_dir/devbin"
+printf '#!/bin/sh\necho "$@" >> "%s/mkdir.log"\n' "$test_dir" > "$test_dir/devbin/mkdir"
+chmod +x "$test_dir/devbin/mkdir"
+default_out=$(PATH="$test_dir/devbin:$PATH" bash "$here/realos/check-linux-devices.sh" bogus 2>/dev/null |
+    sed -n 's/^DEVCHECK_END .* out=//p' || true)
+[[ $default_out == /run/rp1-device-check/* ]] || { echo "device check out dir: $default_out" >&2; exit 1; }
+explicit_out=$(OUTDIR=/somewhere/else PATH="$test_dir/devbin:$PATH" \
+    bash "$here/realos/check-linux-devices.sh" bogus 2>/dev/null | sed -n 's/^DEVCHECK_END .* out=//p' || true)
+[[ $explicit_out == /somewhere/else ]]
