@@ -157,7 +157,7 @@ static void gpio_read(bool pull_down, bool scan) {
 static void handle(String line) {
   line.trim();
   if (observer_command(line)) return;
-  if (line == "version") Serial.println("firmware=cm5-control-trace version=0.8.1-rp1-hal-edge-observer");
+  if (line == "version") Serial.println("firmware=cm5-control-trace version=0.9.0-rp1-hal-pulse-observer");
   else if (line == "status") status();
   else if (line == "pinmap") {
     Serial.println("GPIO18 nRPIBOOT NMOS gate; GPIO19 power NMOS gate");

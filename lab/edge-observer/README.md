@@ -32,7 +32,7 @@ Mode 5 returns the configured SPI rate in Hz.
 
 ## ESP32 control and analysis
 
-Use firmware `0.8.1-rp1-hal-edge-observer` or later from `lab/esp32-i2c-peer`.
+Use firmware `0.9.0-rp1-hal-pulse-observer` or later from `lab/esp32-i2c-peer`.
 Hold the bench lock, verify the CM5 is powered and use an exclusive serial
 connection. Install PySerial and set `CM5_ESP32_PORT` to the control port,
 or pass `--port` before the serial subcommand.
@@ -49,8 +49,8 @@ The ESP32 protocol adds `obs_caps`, `obs_arm <nonce> <profile> <limit>`,
 `obs_status`, `obs_stop <nonce>`, `obs_read <nonce> <offset> <count>`,
 `obs_abort <nonce>` to discard a capture, and `obs_pins` to read pin state.
 
-A profile is one to three distinct pins from 34, 4, 27, 26, 32, 23, 33 or
-`spi0` (CS0 on 26 and SCLK on 33). The observer configures inputs without
+A profile is one to three distinct pins from 34, 4, 27, 26, 32, 23, 33,
+`spi0` (CS0 on 26 and SCLK on 33) or `pulse34`. The observer configures inputs without
 pulls and rejects `gpio_read` commands while capture is armed. Arm with a
 fresh, nonzero nonce after the lines settle. Stop after the stimulus ends and
 dump the capture before arming again. The observer expires at the next
@@ -60,6 +60,13 @@ The ring retains the last `limit` recorded edges. After 2049 serviced edges
 the firmware masks capture interrupts to bound CPU load. The reported
 `dropped` count is a lower bound and covers serviced records evicted from
 the ring. PCNT totals are reported after stop.
+
+`pulse34` feeds GPIO34 to two capture channels, rising edges only on the
+first and falling only on the second, so a pulse shorter than the interrupt
+latency keeps both edges as long as pulses are further apart than that
+latency. It expires after 900 s instead of 5 s, and its `edge` lines carry a
+fourth field: the ESP32's µs clock (low 32 bits) when the interrupt read the
+latch, which tells the capture counter's 53.7 s wraps apart.
 
 MCPWM latches the edge against an 80 MHz APB counter
 (12.5 ns nominal tick). Interrupt latency affects whether an edge is

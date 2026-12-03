@@ -18,6 +18,9 @@ namespace {
 
 constexpr uint32_t HZ = 80000000, CAPACITY = 2048, PAGE = 64;
 constexpr int64_t WINDOW_US = 5000000;
+// The pulse34 profile watches one whole lab run: GPIO34 feeds CAP0 (rising edges only) and
+// CAP1 (falling only), so a pulse shorter than the interrupt's latency keeps both edges.
+constexpr int64_t PULSE_WINDOW_US = 900000000;
 constexpr unsigned IRQ_SHIFT = MCPWM_CAP0_INT_ST_S;
 constexpr uint32_t IRQ_MASK = MCPWM_CAP0_INT_ST_M | MCPWM_CAP1_INT_ST_M | MCPWM_CAP2_INT_ST_M;
 constexpr unsigned CAP_FALLING = 1, CAP_RISING = 2;
@@ -27,7 +30,9 @@ constexpr uint16_t SPI_IDLE_TICKS = 800; // 10 µs at the undivided APB clock.
 constexpr uint8_t PINS[] = {34, 4, 27, 26, 32, 23, 33};
 
 struct Edge {
-  uint32_t tick;
+  // The capture timer wraps every 53.7 s; `us` (esp_timer, taken in the interrupt, µs after
+  // the edge) tells the wraps apart.
+  uint32_t tick, us;
   uint8_t pin, high;
 };
 
@@ -36,7 +41,7 @@ uint8_t pins[3];
 unsigned pin_count;
 uint32_t nonce, limit;
 volatile uint32_t seen;
-bool active, spi, expired, installed, spi_latched;
+bool active, spi, pulse, expired, installed, spi_latched;
 uint32_t spi_last;
 int64_t ends;
 int16_t counts[3];
@@ -47,6 +52,7 @@ unsigned rmt_count, rmt_records;
 
 void IRAM_ATTR collect_latches(uint32_t status) {
   uint32_t ticks[3];
+  const uint32_t now = uint32_t(esp_timer_get_time());
   const uint32_t polarity = MCPWM0.cap_status.val;
   for (unsigned channel = 0; channel < 3; ++channel) {
     if (status & (1u << (IRQ_SHIFT + channel))) ticks[channel] = MCPWM0.cap_chn[channel].val;
@@ -59,6 +65,7 @@ void IRAM_ATTR collect_latches(uint32_t status) {
     if (total > CAPACITY) return;
     Edge &edge = edges[total % CAPACITY];
     edge.tick = ticks[channel];
+    edge.us = now;
     edge.pin = pins[channel];
     edge.high = 1u ^ ((polarity >> channel) & 1u);
     seen = total + 1;
@@ -110,13 +117,20 @@ bool number(const char *&text, uint32_t &value) {
   return true;
 }
 
-bool profile(const char *&text, uint8_t *selected, unsigned &size, bool &is_spi) {
+bool profile(const char *&text, uint8_t *selected, unsigned &size, bool &is_spi, bool &is_pulse) {
   size = 0;
   is_spi = strncmp(text, "spi0 ", 5) == 0;
+  is_pulse = strncmp(text, "pulse34 ", 8) == 0;
   if (is_spi) {
     selected[size++] = 26; // CS0
     selected[size++] = 33; // SCLK
     text += 5;
+    return true;
+  }
+  if (is_pulse) {
+    selected[size++] = 34; // CAP0: rising
+    selected[size++] = 34; // CAP1: falling
+    text += 8;
     return true;
   }
   do {
@@ -193,7 +207,7 @@ void stop(bool timed_out) {
   expired = timed_out;
 }
 
-bool arm(uint32_t id, const uint8_t *selected, unsigned size, uint32_t depth, bool is_spi) {
+bool arm(uint32_t id, const uint8_t *selected, unsigned size, uint32_t depth, bool is_spi, bool is_pulse) {
   if (getApbFrequency() != HZ) return false;
   if (!installed) {
     periph_module_enable(PERIPH_PWM0_MODULE);
@@ -239,6 +253,7 @@ bool arm(uint32_t id, const uint8_t *selected, unsigned size, uint32_t depth, bo
   limit = depth;
   seen = saturated = spi_last = rmt_records = rmt_count = 0;
   spi = is_spi;
+  pulse = is_pulse;
   expired = spi_latched = false;
   MCPWM0.cap_timer_phase.val = 0;
   // Load phase zero by software sync, then count APB ticks without further syncs.
@@ -254,13 +269,14 @@ bool arm(uint32_t id, const uint8_t *selected, unsigned size, uint32_t depth, bo
     mcpwm_cap_chn_cfg_reg_t cfg{};
     cfg.capn_en = 1;
     cfg.capn_mode = is_spi && channel == 1 ? CAP_FALLING : CAP_FALLING | CAP_RISING;
+    if (is_pulse) cfg.capn_mode = channel == 0 ? CAP_RISING : CAP_FALLING;
     MCPWM0.cap_chn_cfg[channel].val = cfg.val;
     pcnt_counter_resume(pcnt_unit_t(channel));
   }
   MCPWM0.int_clr.val = IRQ_MASK;
   // SPI clocks can overwrite their latch. Use its final negative edge and RMT widths.
   MCPWM0.int_ena.val = (is_spi ? 1u : (1u << size) - 1) << IRQ_SHIFT;
-  ends = esp_timer_get_time() + WINDOW_US;
+  ends = esp_timer_get_time() + (is_pulse ? PULSE_WINDOW_US : WINDOW_US);
   active = true;
   return true;
 }
@@ -302,8 +318,9 @@ bool observer_command(const String &line) {
   if (!line.startsWith("obs_")) return false;
   const char *error = "observer_command";
   if (line == "obs_caps") {
-    Serial.printf("obs_caps version=1 hz=%u capacity=%u page=%u window_us=%lld pins=34,4,27,26,32,23,33 profile=spi0\n",
-                  HZ, CAPACITY, PAGE, WINDOW_US);
+    Serial.printf("obs_caps version=2 hz=%u capacity=%u page=%u window_us=%lld pulse_window_us=%lld "
+                  "pins=34,4,27,26,32,23,33 profile=spi0,pulse34\n",
+                  HZ, CAPACITY, PAGE, WINDOW_US, PULSE_WINDOW_US);
     error = nullptr;
   } else if (line == "obs_status") {
     status();
@@ -316,11 +333,11 @@ bool observer_command(const String &line) {
     uint32_t id, depth;
     uint8_t selected[3];
     unsigned size;
-    bool is_spi;
-    if (number(arg, id) && id && *arg++ == ' ' && profile(arg, selected, size, is_spi) &&
+    bool is_spi, is_pulse;
+    if (number(arg, id) && id && *arg++ == ' ' && profile(arg, selected, size, is_spi, is_pulse) &&
         number(arg, depth) && !*arg && depth && depth <= CAPACITY) {
       error = active ? "observer_busy" :
-              arm(id, selected, size, depth, is_spi) ? nullptr : "observer_hardware";
+              arm(id, selected, size, depth, is_spi, is_pulse) ? nullptr : "observer_hardware";
     } else {
       error = "observer_args";
     }
@@ -333,7 +350,7 @@ bool observer_command(const String &line) {
       stop(false);
       nonce = seen = saturated = 0;
       memset(counts, 0, sizeof(counts));
-      spi = expired = false;
+      spi = pulse = expired = false;
       error = nullptr;
     }
   } else if (line.startsWith("obs_stop ") || line.startsWith("obs_read ")) {
@@ -355,7 +372,8 @@ bool observer_command(const String &line) {
       const uint32_t first = seen - retained(seen) + offset;
       for (uint32_t i = 0; i < length; ++i) {
         const Edge &edge = edges[(first + i) % CAPACITY];
-        Serial.printf("edge %u %u %u\n", edge.tick, edge.pin, edge.high);
+        if (pulse) Serial.printf("edge %u %u %u %u\n", edge.tick, edge.pin, edge.high, edge.us);
+        else Serial.printf("edge %u %u %u\n", edge.tick, edge.pin, edge.high);
       }
       error = nullptr;
     } else {
