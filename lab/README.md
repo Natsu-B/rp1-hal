@@ -88,11 +88,12 @@ and check `p0 sram-profile`, `PROF_DONE` and `p1 shm cmd=9 ... errors=0` on UART
 HW 未検証: cold-boot the default tuple, run `lab/check-shm.sh`, and require `PROFILE skipped`, `SHM_PASS`, the peripheral replies
 and the normal verifier's pass. Also pair a profile client
 with a default firmware once and require a non-zero client exit for command 9. Cold-boot
-each focused image, run `shm-linux probe-only`, `shm-linux ping`, `shm-linux workload` (with
-matching `sram-profile`), and `shm-linux ping` again. Then send
-peripheral requests 1/0xadc/0x5b1 one at a time through link+0x28 (clear link+0x2c first).
-Require the usual reply and UART0 proof markers for enabled proofs; omitted proofs must
-clear the request and reply `0xffffffff`, both before and after SHM enable. Verify SCMI
+each focused image. Before any `shm-linux` command (SHM still disabled), send peripheral
+requests 1/0xadc/0x5b1 one at a time through link+0x28 (clear link+0x2c first). Then run
+`shm-linux probe-only`, `shm-linux ping`, `shm-linux workload` (with matching
+`sram-profile`), and `shm-linux ping` again, and send the same three requests once more.
+In both rounds, each request must clear link+0x28 and give the usual reply and UART0 proof
+markers for enabled proofs; omitted proofs must reply `0xffffffff`. Verify SCMI
 and Linux UART1 still probe, and the owned-node/pin reservations stay the same.
 
 Build with `bash lab/build-shm.sh` and `python3 lab/pack-shm.py`. Locations come from the
