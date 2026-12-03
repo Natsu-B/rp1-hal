@@ -219,3 +219,37 @@ fn deadline_intakes_the_final_count_before_classifying_late_completion() {
         }
     }
 }
+
+/// proc0 never publishes a result when its PERSTn detector is off, so Linux must not wait
+/// for one. Initializing can still become Up, and a link that is already Ready keeps running.
+#[test]
+fn startup_reports_a_detector_off_platform_without_waiting() {
+    let page = page();
+    let (listener, _peer) = listener();
+    let profile = profile();
+    crate::notify::fake_doorbell::hook(|| panic!("a refused platform rang the doorbell"));
+    page.write(status::PLAT_PCIE, status::PLAT_PCIE_DETECTOR_OFF | 1 << 8);
+    assert!(matches!(
+        startup(&profile, &page, &listener),
+        Err(Error::Startup(StartupError::Initialization))
+    ));
+    assert_eq!(page.read(link::SHM_REQUEST), 0);
+    crate::notify::fake_doorbell::clear_hook();
+    page.write(status::PLAT_PCIE, status::PLAT_PCIE_INITIALIZING);
+    assert!(matches!(
+        startup(&profile, &page, &listener),
+        Err(Error::Timeout)
+    ));
+
+    let page = self::page();
+    let ready_page = page.clone();
+    crate::notify::fake_doorbell::hook(move || {
+        ready_page.write(mailbox::SEQ, 1);
+        ready(&ready_page);
+    });
+    startup(&profile, &page, &listener).unwrap();
+    crate::notify::fake_doorbell::clear_hook();
+    page.write(status::PLAT_PCIE, status::PLAT_PCIE_DETECTOR_OFF | 1 << 8);
+    let (second, _peer) = self::listener();
+    assert_eq!(startup(&profile, &page, &second).unwrap().0.generation(), 2);
+}

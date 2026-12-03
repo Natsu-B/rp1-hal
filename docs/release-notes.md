@@ -224,6 +224,10 @@ STATIC
   RP1's writes were drained by an independent check) may call `unsafe BlockMap::reclaim`,
   which closes an open section and does nothing on an even sequence. `Error::Busy` now also
   covers this case.
+- **STATIC.** The v3 Linux startup wait returns `Error::Startup(Initialization)` at once when
+  `PLAT_PCIE` reads DetectorOff (or an undefined word) and no startup result is published,
+  instead of `Timeout` at the deadline: proc0 refuses startup in that state without
+  publishing a result. A link that already published Ready still attaches.
 
 
 ## Peripheral migration

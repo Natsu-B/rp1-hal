@@ -200,16 +200,26 @@ impl Profile {
         check_epoch(page, epoch)?;
         check_status_epoch(page, epoch)?;
         let pcie = page.read(proto::status::PLAT_PCIE);
-        if matches!(
-            page.read(link::SHM_STATUS),
-            link::SHM_WINDOW_LOST | u32::MAX
-        ) || pcie == u32::MAX
+        let status = page.read(link::SHM_STATUS);
+        if matches!(status, link::SHM_WINDOW_LOST | u32::MAX)
+            || pcie == u32::MAX
             || matches!(
                 proto::status::PcieState::from_word(pcie),
                 proto::status::PcieState::Lost { .. }
             )
         {
             return Err(Error::PeerDown(PeerDown::LinkDown));
+        }
+        // proc0 refuses startup without publishing a result unless the detector is up. Once a
+        // result is published the link is established, and a later DetectorOff (a spurious
+        // PERSTn storm) leaves it running.
+        if status == 0
+            && matches!(
+                proto::status::PcieState::from_word(pcie),
+                proto::status::PcieState::DetectorOff { .. } | proto::status::PcieState::Unknown(_)
+            )
+        {
+            return Err(Error::Startup(StartupError::Initialization));
         }
         crate::Peer::check_core(page, 0)?;
         if self.config.owner != 0 {
