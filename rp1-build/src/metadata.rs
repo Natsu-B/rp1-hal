@@ -46,6 +46,14 @@ impl Default for InputDeclaration {
         }
     }
 }
+/// A group name the generated udev rule can quote as is.
+pub(crate) fn valid_uio_group(group: &str) -> bool {
+    !group.is_empty()
+        && group
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LinkWakeProfile {
@@ -738,13 +746,7 @@ impl Declaration {
                 self.validate_region(&region, r.pair() == Some(Pair::Rpc))?;
             }
         }
-        if self.linux.uio_group.is_empty()
-            || !self
-                .linux
-                .uio_group
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        {
+        if !valid_uio_group(&self.linux.uio_group) {
             return Err("invalid UIO group".into());
         }
         Ok(())

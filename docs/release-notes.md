@@ -235,6 +235,8 @@ STATIC
   the one `rp1:irq` UIO node whose interrupts (direct, inherited `interrupt-parent` or
   `interrupts-extended`) name RP1 vector 29. A malformed RP1 interrupt specifier on any enabled
   node fails the check, since it cannot be checked for vector 29.
+- **Breaking. STATIC.** `rp1_build::overlay::udev_rules` returns `Result<String>` and refuses a
+  group name the declaration would refuse (empty, or anything but `a-z`, `0-9` and `_`).
 
 
 ## Peripheral migration

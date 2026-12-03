@@ -495,7 +495,10 @@ fn udev_node(rules: &str, name: &str) -> (Option<String>, Option<String>) {
 
 #[test]
 fn udev_modes() {
-    let rules = overlay::udev_rules("gpio");
+    let rules = overlay::udev_rules("gpio").unwrap();
+    for bad in ["", "gpio\"", "gpio\nSUBSYSTEM==\"uio\"", "Gpio"] {
+        assert!(overlay::udev_rules(bad).is_err(), "{bad:?}");
+    }
     assert_eq!(
         rules,
         "SUBSYSTEM==\"uio\", ATTR{name}==\"rp1:*\", GROUP=\"gpio\", MODE=\"0660\"\n\
