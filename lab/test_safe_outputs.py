@@ -167,7 +167,8 @@ GOOD = {
     "OWNER_STALL": dict(arm=4, done=1, began=1000, ended=201000, fell=30000, en_high_now=0, state=5, state_arm=4,
                         reason=4),
     "MONITOR_STALL": dict(arm=5, began=1000, ended=201000, fell=29000, state_at_resume=5, next_state=5, next_arm=5),
-    "COLLIDE": dict(delay_us=1, arm=6, asked_at=1000, trip_at=1001, late_en_high=0, forced_m2=0, forced_m4=1,
+    "COLLIDE": dict(delay_us=1, arm=6, asked_at=1000, trip_at=1001, observed_from=990, observed_until=31010,
+                    samples=3000, max_gap_us=20, high_samples=10, last_high_at=1020, forced_m2=0, forced_m4=1,
                     state=5, arm_after=6),
     "UNACKED": dict(arm=7, over_at=1500, fell=6000, en_high_now=0, began=1000, ended=201000, state=5,
                     state_arm=7, reason=3),
@@ -261,7 +262,7 @@ class Verify(unittest.TestCase):
             ({"MONITOR_STALL": {"next_state": 3}}, "MONITOR_STALL"),
             ({"MONITOR_STALL": {"fell": 31100}}, "MONITOR_STALL"),
             ({"RELEASE_STOP": {"state": 3}}, "RELEASE_STOP"),
-            ({"COLLIDE": {"late_en_high": 1}}, "COLLIDE"),
+            ({"COLLIDE": {"last_high_at": 1053}}, "COLLIDE"),
             ({"COLLIDE": {"trip_at": 1000, "delay_us": 5}}, "COLLIDE"),
             ({"UNACKED": {"fell": 6600}}, "UNACKED"),
             ({"UNACKED": {"over_at": 300000}}, "UNACKED"),
@@ -301,6 +302,26 @@ class Verify(unittest.TestCase):
         # The firmware names its counter; another one is refused.
         self.assertEqual(self.result(boot().replace("counter=systick_cvr", "counter=dwt", 1)), "FAIL")
         self.assertEqual(self.result(boot(changes={("M2", "fault"): {"r_window": 1}})), "FAIL")
+
+    def test_collide_judges_the_capture_with_this_boots_release_window(self):
+        # W_r + W + slack = 0.5 + 1 + 50 µs after the trip at 1001.
+        self.assertEqual(self.result(boot(changes={("COLLIDE", 7): {"last_high_at": 1052}})), "PASS")
+        lines, result = verify.verify(boot(changes={("COLLIDE", 7): {"last_high_at": 1053}}))
+        self.assertEqual(result, "FAIL")
+        self.assertIn("EN high 52 us after the trip > 52 us", "\n".join(lines))
+        # A high sample after the trip is judged even with gaps; no high sample has no time.
+        late_with_gap = {("COLLIDE", 7): {"last_high_at": 5000, "max_gap_us": 4000}}
+        self.assertEqual(self.result(boot(changes=late_with_gap)), "FAIL")
+        self.assertEqual(self.result(boot(changes={("COLLIDE", 7): {"high_samples": 0, "last_high_at": 9}})), "PASS")
+        # The last high outside the capture: the capture is not one.
+        self.assertEqual(self.result(boot(changes={("COLLIDE", 7): {"last_high_at": 900}})), "FAIL")
+
+    def test_a_collision_capture_that_cannot_show_the_trip_is_undecided(self):
+        for change in ({"observed_from": 1001}, {"observed_from": 1500, "high_samples": 0},
+                       {"observed_until": 31000}, {"max_gap_us": 51}, {"samples": 1}):
+            lines, result = verify.verify(boot(changes={("COLLIDE", 7): change}))
+            self.assertEqual(result, "UNDECIDED", (change, lines))
+            self.assertTrue(any(l.startswith("SAFE_VERIFY_UNDECIDED row=COLLIDE") for l in lines), change)
 
     def test_release_stop_judges_the_backstop_and_m4_cases(self):
         good = boot()

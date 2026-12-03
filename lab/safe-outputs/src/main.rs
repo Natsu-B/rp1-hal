@@ -144,7 +144,7 @@ impl Rows {
         self.seq
     }
     /// The result of request `seq`, published after the owner ran it to the end.
-    fn result(&self, seq: u32, limit_us: u32) -> Option<[u32; 8]> {
+    fn result(&self, seq: u32, limit_us: u32) -> Option<[u32; RESULT_WORDS]> {
         let mut result = None;
         self.watch(limit_us, |_| {
             result = result_of(seq);
@@ -250,9 +250,9 @@ impl Rows {
     fn m2(&mut self, window: &str, with_w: bool) {
         let (seq, w) = if with_w {
             let seq = self.request(OP_FORCE_CYCLES, 0);
-            (seq, self.result(seq, 1_000_000).unwrap_or([0; 8]))
+            (seq, self.result(seq, 1_000_000).unwrap_or(NO_RESULT))
         } else {
-            (0, [0; 8])
+            (0, NO_RESULT)
         };
         let [m, b] = &STATS.ticks;
         let r = &STATS.releases;
@@ -297,10 +297,10 @@ impl Rows {
     fn old_duty(&mut self, rep: u32) {
         let first = self.armed(ARM_DRIVE, owner::PERIOD_TICKS * 9 / 10);
         let present_req = self.request(OP_PRESENT, 0);
-        let present = self.result(present_req, 200_000).unwrap_or([0; 8]);
+        let present = self.result(present_req, 200_000).unwrap_or(NO_RESULT);
         let blocked = self.settle_blocked();
         let capture_req = self.request(OP_CAPTURE_NEXT, 0);
-        let capture = self.result(capture_req, 4_000_000).unwrap_or([0; 8]);
+        let capture = self.result(capture_req, 4_000_000).unwrap_or(NO_RESULT);
         log!(
             "SAFE_OLD_DUTY rep={rep} first={} present_req={present_req} present_samples={} present_en_high={} present_out={} present_gap_us={} blocked={blocked} capture_req={capture_req} second={} rose={} samples={} out_with_en={} gap_us={} rise_at={}\n",
             first.unwrap_or(0),
@@ -325,7 +325,7 @@ impl Rows {
         self.watch(20_000, |_| false);
         MAILBOX.mode.store(QUIET, Relaxed);
         let seq = self.request(OP_STALL, STALL_US);
-        let r = self.result(seq, STALL_US + 100_000).unwrap_or([0; 8]);
+        let r = self.result(seq, STALL_US + 100_000).unwrap_or(NO_RESULT);
         let s = self.state();
         log!(
             "SAFE_OWNER_STALL rep={rep} arm={} req={seq} done={} began={} ended={} fell={} en_high_now={} state={} state_arm={} reason={}\n",
@@ -406,28 +406,27 @@ impl Rows {
     }
 
     /// The owner asks for the next offer and trips 0..3S later, racing the preparation and the
-    /// release; the monitor counts the releases whose PRIMASK window forced (m2, m4).
+    /// release; the monitor counts the releases whose PRIMASK window forced (m2, m4). proc1
+    /// captures EN from before it asks until `COLLIDE_WATCH_US` after the trip: this core, the
+    /// monitor's, cannot sample inside a release window.
     fn collide(&mut self, n: u32) {
         let delay = 1 + (n * 7_919) % (3 * S);
         let r = &STATS.releases;
         let (m2, m4) = (r.forced_m2.load(Relaxed), r.forced_m4.load(Relaxed));
         let seq = self.request(OP_ARM_TRIP, delay);
-        let result = self.result(seq, 4_000_000).unwrap_or([0; 8]);
-        let trip_at = result[2];
-        // After the trip: EN must not be high later than the release window allows.
-        let mut late_high = 0u32;
-        let start = now_us();
-        while since(start) < 6 * S {
-            self.observer.sample();
-            if self.observer.en_high.load(Relaxed) != 0 && now_us().wrapping_sub(trip_at) > 1_000 {
-                late_high += 1;
-            }
-        }
+        let capture = self.result(seq, 4_000_000).unwrap_or(NO_RESULT);
         let s = self.state();
         log!(
-            "SAFE_COLLIDE n={n} req={seq} delay_us={delay} arm={} asked_at={} trip_at={trip_at} late_en_high={late_high} forced_m2={} forced_m4={} state={} arm_after={}\n",
-            result[0],
-            result[1],
+            "SAFE_COLLIDE n={n} req={seq} delay_us={delay} arm={} asked_at={} trip_at={} observed_from={} observed_until={} samples={} max_gap_us={} high_samples={} last_high_at={} forced_m2={} forced_m4={} state={} arm_after={}\n",
+            capture[0],
+            capture[1],
+            capture[2],
+            capture[3],
+            capture[4],
+            capture[5],
+            capture[6],
+            capture[7],
+            capture[8],
             r.forced_m2.load(Relaxed).wrapping_sub(m2),
             r.forced_m4.load(Relaxed).wrapping_sub(m4),
             s.state as u32,
@@ -446,7 +445,7 @@ impl Rows {
         self.watch(100_000, |_| MAILBOX.ready.load(Relaxed) == seq);
         MAILBOX.stimulus_at.store(now_us(), Relaxed);
         let (began, ended) = stall(STALL_US);
-        let r = self.result(seq, 200_000).unwrap_or([0; 8]);
+        let r = self.result(seq, 200_000).unwrap_or(NO_RESULT);
         self.wait_state(State::Blocked, 3 * S);
         let s = self.state();
         log!(

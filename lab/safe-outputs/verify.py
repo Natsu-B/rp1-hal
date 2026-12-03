@@ -35,6 +35,8 @@ MONITOR_DELAY_BUDGET_US = 1_000
 # The old arm's 90 % duty at 100 µs: a high pulse of 90 µs. A capture with a longer gap could
 # miss it.
 OLD_HIGH_US = 90
+# How long proc1 keeps sampling EN after a collision's trip.
+COLLIDE_WATCH_US = 6 * S_US
 W_RUNS = 1_000
 # The counter of W and W_r: each core's SysTick current value.
 COUNTER = "systick_cvr"
@@ -136,6 +138,12 @@ class Bounds:
     def end(self):
         return S_US + self.m + self.w + SLACK_US
 
+    def collide(self):
+        """A trip racing a release: the release's PRIMASK window (W_r) that overwrote the trip's
+        FORCE, plus the FORCE at its m4 (W); without a release, the trip's own FORCE (W)."""
+        return self.wr + self.w + SLACK_US
+
+
 
 class Judge:
     """Collects why a row fails, or why it cannot be decided."""
@@ -180,6 +188,28 @@ def judge_m2(f, window, j):
         j.need(num(f, f"w_{place}_n") == W_RUNS, f"W {place}: not {W_RUNS} runs")
         j.need(0 < num(f, f"w_{place}_min") <= num(f, f"w_{place}_max"), f"W {place}: not 0 < min <= max")
         j.need(num(f, f"w_{place}_min") > num(f, "w_stamp_max"), f"W {place}: not above the stamp pair")
+
+
+def judge_collide(f, b, j):
+    """proc1 samples EN from before it asks for the arm until COLLIDE_WATCH_US after its trip:
+    the last high sample must be within the bound after the trip; a capture that does not
+    cover the trip, or has a gap longer than one observer loop (SLACK_US), is UNDECIDED."""
+    need, decide = j.need, j.decide
+    trip_at, start, until = num(f, "trip_at"), num(f, "observed_from"), num(f, "observed_until")
+    need(num(f, "arm") != 0, "no arm asked for")
+    j.interval(trip_at, num(f, "asked_at"), num(f, "delay_us") + 3 * S_US, "ask to trip")
+    need(since(trip_at, num(f, "asked_at")) >= num(f, "delay_us"), "trip before its delay")
+    need(since(until, start) >= 0, "capture: negative interval")
+    if num(f, "high_samples"):
+        need(since(num(f, "last_high_at"), start) >= 0 and since(until, num(f, "last_high_at")) >= 0,
+             "last EN high outside the capture")
+        need(since(num(f, "last_high_at"), trip_at) <= b.collide(),
+             f"EN high {since(num(f, 'last_high_at'), trip_at)} us after the trip > {b.collide():.0f} us")
+    decide(since(trip_at, start) > 0, "the capture began after the trip")
+    decide(since(until, trip_at) >= COLLIDE_WATCH_US, "the capture ended before COLLIDE_WATCH_US after the trip")
+    decide(num(f, "samples") >= 2 and num(f, "max_gap_us") <= SLACK_US,
+           f"capture gap {f['max_gap_us']} us > {SLACK_US} us")
+    need(num(f, "state") == STATES["Blocked"], "not Blocked")
 
 
 def judge_row(kind, f, b, image):
@@ -250,11 +280,7 @@ def judge_row(kind, f, b, image):
                     # EN rose after the stall: m4 ends it within the release window.
                     j.interval(fell, ended, b.wr + SLACK_US, "EN low (m4)")
     elif kind == "COLLIDE":
-        need(num(f, "arm") != 0, "no arm asked for")
-        j.interval(num(f, "trip_at"), num(f, "asked_at"), num(f, "delay_us") + 3 * S_US, "ask to trip")
-        need(since(num(f, "trip_at"), num(f, "asked_at")) >= num(f, "delay_us"), "trip before its delay")
-        need(num(f, "late_en_high") == 0, "EN high after the trip")
-        need(num(f, "state") == STATES["Blocked"], "not Blocked")
+        judge_collide(f, b, j)
     elif kind == "UNACKED":
         need(num(f, "arm") != 0, "stimulus")
         began, ended, over, fell = num(f, "began"), num(f, "ended"), num(f, "over_at"), num(f, "fell")
@@ -307,7 +333,7 @@ def verify(text, image="full"):
         f"SAFE_VERIFY bounds counter={normal[0].get('counter')} m_us={bounds.m} m_prime_us={bounds.m_prime} "
         f"w_us={bounds.w:.2f} w_without_stamps_us={bounds.w_net:.2f} wr_us={bounds.wr:.2f} wr_without_stamps_us={bounds.wr_net:.2f} "
         f"owner_stall_us={bounds.owner_stall():.0f} monitor_stall_us={bounds.monitor_stall():.0f} "
-        f"unacked_us={bounds.unacked():.0f} end_us={bounds.end():.0f}"
+        f"unacked_us={bounds.unacked():.0f} end_us={bounds.end():.0f} collide_us={bounds.collide():.0f}"
     )
     try:
         got = [(k, key_of(k, f)) for k, f in rows]

@@ -23,11 +23,15 @@ pub struct Mailbox {
     pub ready: AtomicU32,
     /// TIMER µs (low word) when a core began its own stimulus (a stall, its end).
     pub stimulus_at: AtomicU32,
-    pub result: [AtomicU32; 8],
+    pub result: [AtomicU32; RESULT_WORDS],
     /// proc1's observer (it watches while proc0, the monitor core, is stopped).
     pub observer: Edges,
 }
 unsafe impl rp1_proto::SharedSafe for Mailbox {}
+/// The words of a request's result.
+pub const RESULT_WORDS: usize = 10;
+/// The result of a request that did not finish in time.
+pub const NO_RESULT: [u32; RESULT_WORDS] = [0; RESULT_WORDS];
 #[shared]
 pub static MAILBOX: Mailbox = Mailbox {
     mode: AtomicU32::new(QUIET),
@@ -37,7 +41,7 @@ pub static MAILBOX: Mailbox = Mailbox {
     done: AtomicU32::new(0),
     ready: AtomicU32::new(0),
     stimulus_at: AtomicU32::new(0),
-    result: [const { AtomicU32::new(0) }; 8],
+    result: [const { AtomicU32::new(0) }; RESULT_WORDS],
     observer: Edges::new(),
 };
 
@@ -58,8 +62,12 @@ pub const OP_PRESENT: u32 = 7;
 /// Capture from before asking for the next offer until 50 ms after EN rose (3 s at most):
 /// result `[arm, rose, samples, out_with_en, max_gap_us, rise_at]`.
 pub const OP_CAPTURE_NEXT: u32 = 8;
-/// Ask for the next offer and trip `arg` µs after asking: result `[arm, asked_at, trip_at]`.
+/// Ask for the next offer and trip `arg` µs after asking, sampling EN from before asking until
+/// `COLLIDE_WATCH_US` after the trip: result `[arm, asked_at, trip_at, observed_from,
+/// observed_until, samples, max_gap_us, high_samples, last_high_at]`.
 pub const OP_ARM_TRIP: u32 = 9;
+/// How long `OP_ARM_TRIP` samples EN after its trip: 6S.
+pub const COLLIDE_WATCH_US: u32 = 30_000;
 /// While Armed: wait for proc0 to stop (`ready`, then `stimulus_at`), trip, then store EN's RUN
 /// word over the trip's FORCE: result `[over_at, fell, en_high_now]`.
 pub const OP_UNACKED: u32 = 10;
@@ -80,7 +88,7 @@ pub fn publish(seq: u32, result: &[u32]) {
     MAILBOX.done.store(seq, Release);
 }
 /// proc0: the result of request `seq`, once it is done.
-pub fn result_of(seq: u32) -> Option<[u32; 8]> {
+pub fn result_of(seq: u32) -> Option<[u32; RESULT_WORDS]> {
     (MAILBOX.done.load(Acquire) == seq).then(|| MAILBOX.result.each_ref().map(|w| w.load(Relaxed)))
 }
 

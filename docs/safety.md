@@ -160,7 +160,7 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 | `Safe` の drop | trip（`DROPPED`） | **W**（drop から） | host（`a_dropped_safe_trips_and_…`） | — |
 | 監視 core の停止（trip なし） | `MON_BEAT` | **4S + 2S + 2M' + W** | model（B6、G4）+ host（backstop の試験）、H | owner 側の SysTick が動くこと |
 | 監視 core の停止、未承認の trip あり（release 直後を含む） | backstop | **S + M' + W** | model（B1）、H | 報告した core が生きていること |
-| trip と release の同時（EN が FORCE の後に一瞬上がる） | m4 | 正常時 **W_r**。監視 core が m2〜m4 で停止なら S + M' + W | model（B2・B5）、H | その間の duty は IDLE。EN だけを見る機器には µs のパルスが見えうる |
+| trip と release の同時（EN が FORCE の後に一瞬上がる） | m4 | 正常時 **W_r + W**（trip から。release の窓と、窓の中の m4 の FORCE）。監視 core が m2〜m4 で停止なら S + M' + W | model（B2・B5）、H | その間の duty は IDLE。EN だけを見る機器には µs のパルスが見えうる |
 | trip（`trip(code)`、`Reporter::trip(code)`） | 報告した文脈の FORCE | **W**（FORCE の始まりから）。arm は次の tick で Blocked、記録に code（同じ core の割り込みが報告に重なっても、記録の code は最後の報告のもの） | model（B1・B7）+ host（`a_trip_forces_and_the_next_tick_blocks_with_its_code`、`a_report_from_an_interrupt_inside_a_report_keeps_code_and_latch_together`）、H | — |
 | 出力の store が読み戻せない（DUTY・RIO OUT） | readback | **W**（readback から）+ 次の tick で Blocked。`drive_local` は `Refused::ReadBack` | host（`an_output_store_that_does_not_read_back_trips`、`a_store_that_does_not_read_back_forces_and_is_returned_after_every_output`） | 模型の外。`service()` の IDLE で起きた時は trip だけ（arm は Blocked になり、`Phase` で見える） |
 | 古い指令が release で出る | p1 / p3 | 出ない（release の前に IDLE が settle 済み） | model（B4）、settle = 2 PWM 周期は **H** | settle の値は S1b で測る |
