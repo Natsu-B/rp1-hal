@@ -316,6 +316,16 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     {
         return Err("initial vectors disagree with note".into());
     }
+    for (name, delta) in [("__vectors0", 0), ("__vectors1", 512)] {
+        let address = file
+            .symbols()
+            .find(|s| !s.is_undefined() && s.name() == Ok(name))
+            .ok_or_else(|| format!("missing {name}"))?
+            .address();
+        if address != vectors.address() + delta {
+            return Err(format!("{name} does not point to its table in .vectors").into());
+        }
+    }
     let phoff = word(&bytes, 28)? as usize;
     let phsize = short(&bytes, 42)? as usize;
     let phnum = short(&bytes, 44)? as usize;
@@ -375,16 +385,8 @@ pub fn check(path: &Path, objdump: &Path) -> Result<Report> {
     let max = (rp1_proto::IMAGE_END - base) as usize;
     let image = rp1boot::Elf::parse(&bytes)?.image(base, max)?;
     let image_end = u64::from(base) + image.len() as u64;
-    check_section_loads(&file, &loads)?;
-    // .bss is NOLOAD and outside every PT_LOAD; take the DSRAM high-water mark from the linker symbol.
-    let ebss = file
-        .symbols()
-        .find(|s| s.name() == Ok("__ebss"))
-        .ok_or("missing __ebss")?
-        .address();
-    if !within(ebss, 0, 0x1000_2000, 0x1000_4000) {
-        return Err("__ebss outside DSRAM".into());
-    }
+    // Startup zeroes .bss outside every PT_LOAD.
+    let ebss = check_section_loads(&file, &loads)?;
     dsram = dsram.max(ebss - 0x1000_2000);
     let mut stack_bytes = [0; 2];
     for (stack_bytes, name) in stack_bytes
@@ -444,14 +446,61 @@ struct Load {
 }
 
 /// The bytes inspected by the checker must be the bytes installed by rp1boot and startup.
-fn check_section_loads(file: &object::File<'_>, loads: &[Load]) -> Result<()> {
+fn check_section_loads(file: &object::File<'_>, loads: &[Load]) -> Result<u64> {
     use object::{SectionFlags, elf};
     let symbol = |name| {
         file.symbols()
-            .find(|s| s.name() == Ok(name))
+            .find(|s| !s.is_undefined() && s.name() == Ok(name))
             .map(|s| s.address())
             .ok_or_else(|| format!("missing {name}"))
     };
+    let mut copy_sources = BTreeMap::new();
+    let mut ebss = 0;
+    for (name, start, end, source, lo, hi) in [
+        (
+            ".isram",
+            "__sisram",
+            "__eisram",
+            Some("__siisram"),
+            0x1000_0000,
+            0x1000_2000,
+        ),
+        (
+            ".data",
+            "__sdata",
+            "__edata",
+            Some("__sidata"),
+            0x1000_2000,
+            0x1000_4000,
+        ),
+        (".bss", "__sbss", "__ebss", None, 0x1000_2000, 0x1000_4000),
+    ] {
+        let (start, end) = (symbol(start)?, symbol(end)?);
+        let mut sections = file.sections().filter(|s| s.name() == Ok(name));
+        let section = sections.next();
+        let size = section.as_ref().map_or(0, ObjectSection::size);
+        if sections.next().is_some()
+            || end.checked_sub(start) != Some(size)
+            || !within(start, size, lo, hi)
+            || (size != 0 && section.is_some_and(|s| s.address() != start))
+        {
+            return Err(format!("{name} does not match startup's range").into());
+        }
+        let source = source.map(symbol).transpose()?;
+        if !start.is_multiple_of(4)
+            || !size.is_multiple_of(4)
+            || source.is_some_and(|pa| !pa.is_multiple_of(4))
+        {
+            return Err(
+                format!("{name} startup range requires 4-byte alignment and length").into(),
+            );
+        }
+        if let Some(pa) = source {
+            copy_sources.insert(name, pa);
+        } else {
+            ebss = end;
+        }
+    }
     for section in file.sections().filter(|s| s.size() != 0) {
         let SectionFlags::Elf { sh_flags } = section.flags() else {
             continue;
@@ -467,14 +516,8 @@ fn check_section_loads(file: &object::File<'_>, loads: &[Load]) -> Result<()> {
         }
         let (va, size) = (section.address(), section.size());
         if matches!(name, ".bss" | ".link") {
-            let valid = if name == ".bss" {
-                within(va, size, 0x1000_2000, 0x1000_4000)
-                    && symbol("__sbss")? == va
-                    && symbol("__ebss")? == va + size
-            } else {
-                va == u64::from(rp1_proto::LINK_START) && size == rp1_proto::LINK_LEN as u64
-            };
-            if !valid
+            if (name == ".link"
+                && (va != u64::from(rp1_proto::LINK_START) || size != rp1_proto::LINK_LEN as u64))
                 || section.file_range().is_some()
                 || sh_flags & u64::from(elf::SHF_EXECINSTR) != 0
                 || loads
@@ -485,26 +528,7 @@ fn check_section_loads(file: &object::File<'_>, loads: &[Load]) -> Result<()> {
             }
             continue;
         }
-        let pa = match name {
-            ".isram" | ".data" => {
-                let (start, end, source, lo, hi) = if name == ".isram" {
-                    (
-                        "__sisram",
-                        "__eisram",
-                        "__siisram",
-                        0x1000_0000,
-                        0x1000_2000,
-                    )
-                } else {
-                    ("__sdata", "__edata", "__sidata", 0x1000_2000, 0x1000_4000)
-                };
-                if !within(va, size, lo, hi) || symbol(start)? != va || symbol(end)? != va + size {
-                    return Err(format!("{name} does not match startup's copy range").into());
-                }
-                symbol(source)?
-            }
-            _ => va,
-        };
+        let pa = copy_sources.get(name).copied().unwrap_or(va);
         let placed = section.file_range().is_some_and(|(offset, len)| {
             len == size
                 && loads.iter().any(|load| {
@@ -519,7 +543,7 @@ fn check_section_loads(file: &object::File<'_>, loads: &[Load]) -> Result<()> {
             return Err(format!("{name} does not match a file-backed PT_LOAD range").into());
         }
     }
-    Ok(())
+    Ok(ebss)
 }
 
 /// `objdump -d` of the image, as the call graph reads it.
@@ -667,7 +691,13 @@ fn check_platform_vectors(
             .symbols()
             .find(|s| s.name() == Ok(name))
             .map(|s| s.address() & !1);
-        *slot = vector != default && handler == Some(vector);
+        if vector != default && handler != Some(vector) {
+            return Err(format!(
+                "proc0 platform vectors: IRQ{irq} must use {name} or the default handler"
+            )
+            .into());
+        }
+        *slot = vector != default;
     }
     if installed[0] != installed[1] {
         return Err(format!(
@@ -1782,17 +1812,17 @@ mod tests {
                         check_irq_tables(&object::File::parse(bytes.as_slice()).unwrap(), &note);
                     let owned = (irq == 0 && gpio_irq)
                         || match core {
-                            0 => [19, 21, 26, 40, 50, 51, 53, 57].contains(&irq),
+                            0 => [19, 21, 26, 40, 50, 51].contains(&irq),
                             _ => [24, 27, 41, 43, 52].contains(&irq),
                         };
                     assert_eq!(result.is_ok(), owned, "proc{core} IRQ{irq}: {result:?}");
                     if let Err(error) = result {
-                        assert!(
-                            error
-                                .to_string()
-                                .contains(&format!("proc{core} defines a handler")),
-                            "{error}"
-                        );
+                        let expected = if core == 0 && matches!(irq, 53 | 57) {
+                            format!("proc0 platform vectors: IRQ{irq}")
+                        } else {
+                            format!("proc{core} defines a handler")
+                        };
+                        assert!(error.to_string().contains(&expected), "{error}");
                     }
                 }
             }

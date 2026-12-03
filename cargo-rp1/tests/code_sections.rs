@@ -538,3 +538,123 @@ tail:
     let error = plan().unwrap_err().to_string();
     assert!(error.contains("outside every function"), "{error}");
 }
+
+#[test]
+fn startup_ranges_match_empty_and_missing_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = link(dir.path(), LEAF, [0; 4]);
+    check_image(&elf).unwrap();
+    let original = fs::read(&elf).unwrap();
+    let file = object::File::parse(original.as_slice()).unwrap();
+    let headers = read_word(&original, 32) as usize;
+    for (name, end) in [
+        (".isram", "__eisram"),
+        (".data", "__edata"),
+        (".bss", "__ebss"),
+    ] {
+        let section = file.section_by_name(name).unwrap();
+        assert_eq!(section.size(), 0);
+        let offset = symbol_offset(&original, end) + 4;
+        for missing in [false, true] {
+            let mut bytes = original.clone();
+            put_word(&mut bytes, offset, read_word(&original, offset) + 4);
+            if missing {
+                put_word(&mut bytes, headers + section.index().0 * 40, 0);
+            }
+            fs::write(&elf, bytes).unwrap();
+            let error = check_image(&elf).unwrap_err().to_string();
+            assert!(error.contains(name) && error.contains("startup"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn startup_ranges_have_no_partial_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let asm = format!(
+        "{LEAF}
+    .section .isram.text.start,\"ax\",%progbits
+    .type start,%function
+    .thumb_func
+start:
+    bx lr
+    .size start, . - start
+    .section .data.fixture,\"aw\",%progbits
+    .word 1, 2
+    .section .bss.fixture,\"aw\",%nobits
+    .space 8
+"
+    );
+    let elf = link(dir.path(), &asm, [0; 4]);
+    check_image(&elf).unwrap();
+    let original = fs::read(&elf).unwrap();
+    let file = object::File::parse(original.as_slice()).unwrap();
+    let headers = read_word(&original, 32) as usize;
+    for (name, end) in [
+        (".isram", "__eisram"),
+        (".data", "__edata"),
+        (".bss", "__ebss"),
+    ] {
+        let section = file.section_by_name(name).unwrap();
+        let offset = symbol_offset(&original, end) + 4;
+        let mut bytes = original.clone();
+        let size = section.size() as u32 - 1;
+        put_word(&mut bytes, headers + section.index().0 * 40 + 20, size);
+        put_word(&mut bytes, offset, section.address() as u32 + size);
+        fs::write(&elf, bytes).unwrap();
+        let error = check_image(&elf).unwrap_err().to_string();
+        assert!(error.contains(name) && error.contains("4-byte"), "{error}");
+    }
+}
+
+#[test]
+fn startup_uses_the_checked_vector_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = link(dir.path(), LEAF, [0; 4]);
+    check_image(&elf).unwrap();
+    let original = fs::read(&elf).unwrap();
+    for (symbol, wrong) in [("__vectors0", 0x2000_0200), ("__vectors1", 0x2000_0000)] {
+        let offset = symbol_offset(&original, symbol) + 4;
+        let mut bytes = original.clone();
+        put_word(&mut bytes, offset, wrong);
+        fs::write(&elf, bytes).unwrap();
+        let error = check_image(&elf).unwrap_err().to_string();
+        assert!(error.contains(symbol), "{error}");
+    }
+}
+
+#[test]
+fn platform_irqs_use_their_own_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let leaf = |name: &str| LEAF.replace("leaf", name);
+    let asm = format!(
+        "{LEAF}{}{}",
+        leaf("__rp1_p0_PCIE_OUT"),
+        leaf("__rp1_p0_PROC_MISC")
+    );
+    let elf = link(dir.path(), &asm, [0; 4]);
+    let mut bytes = fs::read(&elf).unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    let (start, _) = file
+        .section_by_name(".vectors")
+        .unwrap()
+        .file_range()
+        .unwrap();
+    let slots = [53, 57].map(|irq| start as usize + (16 + irq) * 4);
+    let handlers = ["__rp1_p0_PCIE_OUT", "__rp1_p0_PROC_MISC"]
+        .map(|name| read_word(&bytes, symbol_offset(&bytes, name) + 4));
+    for (slot, handler) in slots.into_iter().zip(handlers) {
+        put_word(&mut bytes, slot, handler);
+    }
+    fs::write(&elf, &bytes).unwrap();
+    check_image(&elf).unwrap();
+    for (slot, handler) in slots.into_iter().zip(handlers.into_iter().rev()) {
+        put_word(&mut bytes, slot, handler);
+    }
+    fs::write(&elf, &bytes).unwrap();
+    let error = check_image(&elf).unwrap_err().to_string();
+    assert!(
+        error.contains("proc0 platform vectors") && error.contains("IRQ53"),
+        "{error}"
+    );
+}
