@@ -185,7 +185,11 @@ All 896 rows had no bad delivery and none on the opposite core. Delivery is the 
 bracket from the terminal status to the entry of the interrupt. Rows that hold IRQ40 back
 (`sram`, `fault` and `fault-reuse`) measure it from the end of the hold, so they are not
 comparable with earlier campaigns. On proc0 it holds with SCMI deferred. Retirement is the
-longest time from the first IRQ40 to the return of a wait at `opt-level = "z"`. It includes
+longest time from the first IRQ40 to the return of a wait at `opt-level = "z"`, over the
+single-channel rows only. The pair rows record no retirement time (the verifier requires 0
+there), so two channels finishing together are not measured. In the `cancel-tx` rows a trial
+can also end when `try_cancel` itself completes the stop, so those rows include the stop API's
+return. It includes
 up to 20 µs in which the fixture's handler lets its observer read the status, so it is no
 product time. Both it and the ACK bound are SysTick cycles at an assumed 200 MHz. The unused
 stack was at least 560 bytes on a proc1 owner (380 required) and 2,176 bytes on a proc0
