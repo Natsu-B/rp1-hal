@@ -60,7 +60,7 @@ owner の `p.safety` は宣言の順に出力 1 本につき 1 回の呼び出�
 - `drive_local(f)`: 自分が要求した arm で出力が release されている間だけ `f()` の指令を書く。`PERMIT` を `f` の前と後で読む（d1・d4）。
   拒否は `Refused::NotArmed`・`Stale`・`Tripped(Option<Reason>)`（自分の arm が trip で終わった）。
   `Refused::ReadBack(ReadBack)` は書いた指令の store が読み戻せなかった時: この core が trip（`READ_BACK`）を報告して全ピンを FORCE 済み。
-  tuple の残りの出力にも指令は書く（IDLE が全出力に届くように）。返すのは最初に読み戻せなかった store。
+  tuple では読み戻せなかった出力の直後に trip と FORCE、その後で残りの出力にも指令を書く（端子は FORCE 済みで、IDLE は全出力に届く）。返すのは最初に読み戻せなかった store。
 - `trip(code)`: この core の trip 報告（PRIMASK 内で code の語と latch を同じ報告番号で → DSB → FORCE）。次の監視 tick で Blocked、記録（`last_trip()`）に code が残る。
   同じ core の割り込みの報告は code と latch の間に入らない（入れば latch と code の番号が食い違い、code が記録から落ちる）。PRIMASK の区間は load 1 回と store 2 回（約 10 命令）。
   予約: `TripCode::DROPPED`（0xffff、`Safe` の drop）、`TripCode::READ_BACK`（0xfffe、出力の store が読み戻せなかった）。
@@ -162,7 +162,7 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 | 監視 core の停止、未承認の trip あり（release 直後を含む） | backstop | **S + M' + W** | model（B1）、H | 報告した core が生きていること |
 | trip と release の同時（EN が FORCE の後に一瞬上がる） | m4 | 正常時 **W_r + W**（trip から。release の窓と、窓の中の m4 の FORCE）。監視 core が m2〜m4 で停止なら S + M' + W | model（B2・B5）、H | その間の duty は IDLE。EN だけを見る機器には µs のパルスが見えうる |
 | trip（`trip(code)`、`Reporter::trip(code)`） | 報告した文脈の FORCE | **W**（FORCE の始まりから）。arm は次の tick で Blocked、記録に code（同じ core の割り込みが報告に重なっても、記録の code は最後の報告のもの） | model（B1・B7）+ host（`a_trip_forces_and_the_next_tick_blocks_with_its_code`、`a_report_from_an_interrupt_inside_a_report_keeps_code_and_latch_together`）、H | — |
-| 出力の store が読み戻せない（DUTY・RIO OUT） | readback | **W**（readback から）+ 次の tick で Blocked。`drive_local` は `Refused::ReadBack` | host（`an_output_store_that_does_not_read_back_trips`、`a_store_that_does_not_read_back_forces_and_is_returned_after_every_output`） | 模型の外。`service()` の IDLE で起きた時は trip だけ（arm は Blocked になり、`Phase` で見える） |
+| 出力の store が読み戻せない（DUTY・RIO OUT） | readback | **W**（readback から。tuple の残りの出力の store は FORCE の後）+ 次の tick で Blocked。`drive_local` は `Refused::ReadBack` | host（`an_output_store_that_does_not_read_back_trips`、`a_store_that_does_not_read_back_forces_before_the_later_outputs_and_is_returned`） | 模型の外。`service()` の IDLE で起きた時は trip だけ（arm は Blocked になり、`Phase` で見える） |
 | 古い指令が release で出る | p1 / p3 | 出ない（release の前に IDLE が settle 済み） | model（B4）、settle = 2 PWM 周期は **H** | settle の値は S1b で測る |
 | 別の arm の指令 | d2・d4 | 書かない | model（B3・B3b）+ host | — |
 | 1 回の誤書き込み（IO_BANK0 / PADS、表のピン） | ピン照合 | **S + M + W**。その間は誤った出力が出る | host（`the_pin_audit_*`）。H に依らない | 表のピンだけ。照合が通るのはレジスタの語で、端子のレベルではない（壊れた PAD が FORCE を受け付けなければ、Blocked は端子のレベルを決めない） |

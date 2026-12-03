@@ -23,6 +23,14 @@ pub trait Outputs: sealed::Sealed {
     /// Issue `command`, each store read back.
     #[doc(hidden)]
     fn __apply(&mut self, command: Self::Command) -> Result<(), ReadBack>;
+    /// Issue `command` output by output; `failed` runs for a store that does not read back
+    /// before any later output's store, so the caller can force the pins first.
+    #[doc(hidden)]
+    fn __apply_each(&mut self, command: Self::Command, failed: &mut impl FnMut(ReadBack)) {
+        if let Err(error) = self.__apply(command) {
+            failed(error);
+        }
+    }
     /// Upper bound, µs, from the readback of a command to its effect at the pins.
     #[doc(hidden)]
     fn __settle_us(&self) -> u32;
@@ -117,14 +125,19 @@ macro_rules! tuple_outputs {
         impl<$($t: Outputs),+> sealed::Sealed for ($($t,)+) {}
         /// Several outputs under one gate, applied in order; they settle when the slowest does.
         /// A store that does not read back does not stop the later outputs (IDLE still reaches
-        /// them); the first such store is the result.
+        /// them, behind the FORCE the caller issues first); the first such store is the result.
         impl<$($t: Outputs),+> Outputs for ($($t,)+) {
             type Command = ($($t::Command,)+);
             const IDLE: Self::Command = ($($t::IDLE,)+);
             fn __apply(&mut self, command: Self::Command) -> Result<(), ReadBack> {
-                let mut result = Ok(());
-                $(result = result.and(self.$i.__apply(command.$i));)+
-                result
+                let mut first = None;
+                self.__apply_each(command, &mut |error| {
+                    first.get_or_insert(error);
+                });
+                first.map_or(Ok(()), Err)
+            }
+            fn __apply_each(&mut self, command: Self::Command, failed: &mut impl FnMut(ReadBack)) {
+                $(self.$i.__apply_each(command.$i, failed);)+
             }
             fn __settle_us(&self) -> u32 {
                 let mut longest = 0;

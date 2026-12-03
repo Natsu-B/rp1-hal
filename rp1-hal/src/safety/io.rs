@@ -266,12 +266,19 @@ impl<T: Outputs> gate::Outputs for Hw<Owned<'_, T>> {
     type Command = T::Command;
     const IDLE: T::Command = T::IDLE;
     fn apply(&mut self, command: T::Command) {
-        // A store that does not read back is a fault of the outputs: trip.
-        if let Err(error) = self.0.outputs.__apply(command) {
-            let table = self.0.table;
-            super::report(table, table.owner, super::TripCode::READ_BACK);
-            self.0.failed.get_or_insert(error);
-        }
+        let Owned {
+            outputs,
+            table,
+            failed,
+        } = &mut self.0;
+        // A store that does not read back is a fault of the outputs: trip at once, so the pins
+        // are forced before the later outputs' stores.
+        outputs.__apply_each(command, &mut |error| {
+            if failed.is_none() {
+                super::report(table, table.owner, super::TripCode::READ_BACK);
+            }
+            failed.get_or_insert(error);
+        });
     }
     fn now(&mut self) -> u64 {
         now_us()

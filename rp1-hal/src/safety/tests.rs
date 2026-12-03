@@ -669,12 +669,14 @@ fn armed_two() -> Safe<(Motor, Lamp)> {
 }
 
 #[test]
-fn a_store_that_does_not_read_back_forces_and_is_returned_after_every_output() {
+fn a_store_that_does_not_read_back_forces_before_the_later_outputs_and_is_returned() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    record(bench(0), || {
+    let mut driven = 0;
+    let trace = record(bench(0), || {
         let mut safe = armed_two();
         crate::test_mmio::set(DUTY0, 0);
         crate::test_mmio::with_read_mask(DUTY0, 0xff);
+        driven = crate::test_mmio::writes_len();
         let result = safe.drive_local(|| (DutyTicks::new(1_000), PinState::Low));
         assert_eq!(result, Err(Refused::ReadBack(ReadBack { address: DUTY0 })));
         assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
@@ -683,6 +685,13 @@ fn a_store_that_does_not_read_back_forces_and_is_returned_after_every_output() {
         assert_eq!(crate::read(RIO_OUT) & 1 << 7, 0);
         core::mem::forget(safe);
     });
+    // In the order of the outputs: the PWM store, the FORCE, then the GPIO output's store.
+    let after = &trace.writes[driven..];
+    let position = |w: (usize, u32)| after.iter().position(|x| *x == w).unwrap();
+    let duty = position((DUTY0, 1_000));
+    let force = position((EN.ctrl() as usize, EN.safe_ctrl()));
+    let lamp = position((RIO_OUT + 0x3000, 1 << 7));
+    assert!(duty < force && force < lamp, "{after:x?}");
 }
 
 /// A trip from an interrupt of the same core between the thread's code and its latch: both
