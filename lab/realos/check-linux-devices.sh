@@ -16,7 +16,7 @@
 #
 # Optional: PING_HOST (required for eth:*), I2C_FIRST/I2C_LAST (short scan range, default
 # 0x08..0x0f), FULL_SCAN=1 (also scan the whole bus when the short scan took less than five
-# seconds), LABEL (default run), OUTDIR (default /run/rp1-device-check/<LABEL>-<boot id>, a tmpfs: the NFS root must not carry the measurement).
+# seconds), LABEL (default run), OUTDIR (default /run/rp1-device-check/<LABEL>-<boot id>, a tmpfs: the NFS root must not carry the measurement; copy it out before a reboot).
 # Needs: i2c-tools, python3-spidev, usbutils, iputils-ping, and busybox with the devmem applet.
 set -uo pipefail
 (( $# )) || { echo "usage: ${0##*/} DEVICE..." >&2; exit 1; }
