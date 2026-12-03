@@ -165,7 +165,13 @@ enum DeadlineEvent {
     Restart,
 }
 
-fn at_deadline(event: DeadlineEvent, drain_before_scan: bool) -> DeadlineResult {
+/// `published_before_drain`: whether the IRQ thread publishes the count before the final
+/// drain or only after it.
+fn at_deadline(
+    event: DeadlineEvent,
+    drain_before_scan: bool,
+    published_before_drain: bool,
+) -> DeadlineResult {
     let mut uio = Uio::default();
     uio.open();
     uio.enable();
@@ -183,19 +189,21 @@ fn at_deadline(event: DeadlineEvent, drain_before_scan: bool) -> DeadlineResult 
         DeadlineEvent::Idle => {}
     }
     assert!(!uio.readable());
-    uio.irq_thread();
+    if published_before_drain {
+        uio.irq_thread();
+    }
     if matches!(event, DeadlineEvent::Restart) {
         live = false;
     }
 
-    let mut drain = || {
+    let drain = |uio: &mut Uio| {
         let delivered = uio.read().is_some();
         if delivered {
             uio.enable();
         }
         delivered
     };
-    let delivered = drain_before_scan && drain();
+    let delivered = drain_before_scan && drain(&mut uio);
     // The final acquire scan is the only one after sleeping. The restart case
     // has both a visible commit and a readable fd; session loss takes precedence.
     let result = match (live, ready, delivered) {
@@ -204,8 +212,15 @@ fn at_deadline(event: DeadlineEvent, drain_before_scan: bool) -> DeadlineResult 
         (true, true, true) => DeadlineResult::Ready,
         (true, true, false) => DeadlineResult::NotifyLost,
     };
+    if !published_before_drain {
+        uio.irq_thread();
+        // The late count stays readable: the next wait takes it.
+        let late = matches!(event, DeadlineEvent::Irq | DeadlineEvent::Restart);
+        assert_eq!(uio.readable(), late);
+        return result;
+    }
     if !drain_before_scan {
-        drain();
+        drain(&mut uio);
     }
     assert!(!uio.readable());
     result
@@ -219,12 +234,26 @@ fn deadline_takes_a_delayed_irq_before_the_final_session_and_readiness_scan() {
         (DeadlineEvent::Idle, DeadlineResult::Timeout),
         (DeadlineEvent::Restart, DeadlineResult::PeerDown),
     ] {
-        assert_eq!(at_deadline(event, true), expected);
+        assert_eq!(at_deadline(event, true, true), expected);
     }
     assert_eq!(
-        at_deadline(DeadlineEvent::Irq, false),
+        at_deadline(DeadlineEvent::Irq, false, true),
         DeadlineResult::NotifyLost
     );
+}
+
+/// The handler ran but its thread publishes the count only after the final drain: at the
+/// deadline this is indistinguishable from a lost edge and reads as unobserved.
+#[test]
+fn a_count_published_after_the_final_drain_is_unobserved_at_the_deadline() {
+    for (event, expected) in [
+        (DeadlineEvent::Irq, DeadlineResult::NotifyLost),
+        (DeadlineEvent::LostEdge, DeadlineResult::NotifyLost),
+        (DeadlineEvent::Idle, DeadlineResult::Timeout),
+        (DeadlineEvent::Restart, DeadlineResult::PeerDown),
+    ] {
+        assert_eq!(at_deadline(event, true, false), expected);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
