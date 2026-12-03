@@ -1317,7 +1317,7 @@ fn propagate(
         .map(|(i, x)| (x.address, i))
         .collect();
     let mut states: Vec<Option<State>> = vec![None; instructions.len()];
-    // Strict mode only: unsigned upper bounds, and a comparison available to the next BHI.
+    // Strict mode only: unsigned upper bounds and the comparison that set the flags.
     let mut bounds_at = vec![[None; 16]; instructions.len()];
     let mut compares_at: Vec<Option<(usize, u32)>> = vec![None; instructions.len()];
     // Permissive mode only: registers that reached an instruction with two different constants.
@@ -1486,7 +1486,8 @@ fn propagate(
                     bounds.fill(None);
                 }
             }
-            if ins.args.contains('!') || ins.args.contains("],") {
+            let writeback = ins.args.contains('!') || ins.args.contains("],");
+            if writeback {
                 let base = ins.args.split('[').nth(1).unwrap_or(&ins.args);
                 match base.split([',', '!', ']']).next().and_then(reg) {
                     Some(r) if permissive => state[r] = None,
@@ -1514,6 +1515,7 @@ fn propagate(
             });
             let comparison = match (op, parts.as_slice()) {
                 ("cmp", [r, limit]) if !permissive && adjacent => reg(r).zip(immediate(limit)),
+                ("str" | "strb" | "strh" | "strd", _) if adjacent && !writeback => compares_at[i],
                 _ => None,
             };
             let mut fallthrough_bounds = if adjacent { bounds } else { [None; 16] };
@@ -1884,26 +1886,32 @@ mod tests {
 1000: movw r1, #0x2000
 1004: movt r1, #0x1000
 1008: cmp r2, #1
-100a: bhi 1024
-100c: ubfx r3, r0, #0, #4
-1010: {op}
-1014: .word {word:#x}
-1018: movt r1, #0x1000
-101c: b 1020
-101e: b 1020
-1020: ldrex r0, [r1]
-1024: bx lr"
+100a: str.w r0, [sp, #4]
+100e: bhi 1028
+1010: ubfx r3, r0, #0, #4
+1014: {op}
+1018: .word {word:#x}
+101c: movt r1, #0x1000
+1020: b 1024
+1022: b 1024
+1024: ldrex r0, [r1]
+1028: bx lr"
             );
-            let read = |addr| (addr == 0x1014).then_some(word);
-            let masked = text.replace("1008: cmp r2, #1\n100a: bhi 1024", "1008: and.w r2, r0, #1");
+            let read = |addr| (addr == 0x1018).then_some(word);
+            let masked = text.replace(
+                "1008: cmp r2, #1\n100a: str.w r0, [sp, #4]\n100e: bhi 1028",
+                "1008: and.w r2, r0, #1\n100c: str.w r0, [sp, #4]",
+            );
             assert_eq!(check_exclusives(&text, read).unwrap(), 1);
             assert_eq!(check_exclusives(&masked, read).unwrap(), 1);
 
-            let shared = text.replace("1018: movt r1, #0x1000", "1018: movt r1, #0x2000");
+            let shared = text.replace("101c: movt r1, #0x1000", "101c: movt r1, #0x2000");
             let changed_index = text.replace("ubfx r3, r0", "ubfx r2, r0");
-            for rejected in [&shared, &changed_index] {
+            let changed_flags = text.replace("str.w r0, [sp, #4]", "adds.w r0, r0, #1");
+            let writeback = text.replace("str.w r0, [sp, #4]", "str.w r0, [r2, #4]!");
+            for rejected in [&shared, &changed_index, &changed_flags, &writeback] {
                 let error = check_exclusives(rejected, read).unwrap_err().to_string();
-                assert!(error.contains("exclusive at 0x00001020"), "{error}");
+                assert!(error.contains("exclusive at 0x00001024"), "{error}");
             }
             assert!(check_exclusives(&text, |_| None).is_err());
         }
