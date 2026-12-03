@@ -134,16 +134,30 @@ fn hal_route(name: &str) -> Option<String> {
 }
 
 fn write_rust(output: &Path, text: &str) -> Result<()> {
-    fs::write(output, text)?;
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp = tempfile::tempdir_in(parent)?;
+    let staged = temp
+        .path()
+        .join(output.file_name().context("missing output filename")?);
+    fs::write(&staged, text)?;
     let status = Command::new("rustfmt")
         .args(["--edition", "2024"])
-        .arg(output)
+        .arg(&staged)
         .status()
         .context("running rustfmt on generated pin functions")?;
     ensure!(
         status.success(),
         "rustfmt failed for generated pin functions"
     );
+    match fs::metadata(output) {
+        Ok(previous) => fs::set_permissions(&staged, previous.permissions())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::rename(&staged, output)?;
     Ok(())
 }
 
