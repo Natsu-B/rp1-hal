@@ -389,7 +389,9 @@ measured. Each cell is the longest of 100 trials, except the RX Drop cells marke
 lost" and the TX Drop row, which ran once because that Drop does not return the claims.
 Values are in microseconds: the upper three rows from the 1 µs timer, the others from core
 cycles at the 199.6 per µs that both counters of the same intervals gave.
-"Full" is a cancel of 257 words with a full FIFO, and every one pulled 32 words.
+"Full" is a transfer of 257 words cancelled with a full FIFO. Every Full trial followed until
+the stop completed pulled 32 words. The TX Drop row is not one of them: its Drop runs at most
+one step and ended with the claims still held.
 The `matches!` column is `6a2b6cd` with the comparisons of the current step applied as a patch.
 
 | Path | `9b49cc8` polling | `819a722` polling | `819a722` IRQ | `6a2b6cd` polling | `6a2b6cd` IRQ | `6a2b6cd` IRQ + `matches!` |
@@ -411,9 +413,13 @@ shared SRAM to save ISRAM. At `opt-level = 3`, with the same placement, polling 
 so the `"z"` code accounts for about 100 µs of the 310. How much the placement adds was not
 measured (HYP): no image changed the placement alone.
 
-A single `try_cancel` of a full FIFO takes about twice as long as with one word per step, up
-to 17 µs, and a whole cancel takes fewer steps. Drop takes the same step, and gives a running
-ACK up to 20 µs, so a Drop of a request that never came now returns the claims. A loop of
+The first `try_cancel` on a full FIFO takes about twice as long as with one word per step, at
+most 17.2 µs observed, and a whole cancel takes fewer steps. That bound is for the first call
+only: a later call can also handle the request ACK, and later calls were not timed one by one.
+Drop takes the same step and then gives a running ACK up to 20 µs. It returns the claims only
+when that ACK reports DONE (or the step completes the stop). Otherwise the channel, the FIFO and
+the lease stay held until the firmware reloads. In the unloaded RX trials above, every Drop of a
+request that never came returned them (HW, `6a2b6cd`). A loop of
 `try_cancel` masks and reopens the request on every call.
 
 DMATX bit 30 followed the TX threshold with DREQ disabled. It read high on
