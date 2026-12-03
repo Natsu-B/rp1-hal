@@ -164,8 +164,12 @@ impl Program {
         if insn.op != "ldr" || dest != reg {
             return None;
         }
+        self.literal_word(insn.address, operand)
+    }
+
+    pub(super) fn literal_word(&self, address: u32, operand: &str) -> Option<u32> {
         let offset = operand.strip_prefix("[pc, ")?.strip_suffix(']')?;
-        let address = ((insn.address + 4) & !3).wrapping_add(immediate(offset)?);
+        let address = ((address + 4) & !3).wrapping_add(immediate(offset)?);
         let bytes = core::array::from_fn(|i| self.data.get(&(address + i as u32)).copied());
         let [Some(a), Some(b), Some(c), Some(d)] = bytes else {
             return None;
