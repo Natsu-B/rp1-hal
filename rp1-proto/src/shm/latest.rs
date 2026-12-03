@@ -172,6 +172,9 @@ impl<T: Message> LatestRx<T> {
     /// visible to an external processor, with volatile access and the ordering and commit
     /// semantics described above. A concurrent writer must run outside this Rust program.
     /// Ordinary Rust memory may be used only when conflicting accesses cannot run concurrently.
+    /// The region is not zeroed or reinitialized while this reader exists: a new writer session
+    /// first ends the old readers and lets their reads finish (a reinitialized region can repeat
+    /// a `seq` with another generation's value).
     pub unsafe fn attach(
         base: *const u8,
         len: usize,
