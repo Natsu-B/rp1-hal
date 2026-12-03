@@ -181,16 +181,23 @@ impl Sched {
     }
     /// Run `f` as side `me` under the scheduler.
     pub fn side<R>(self: &Arc<Self>, me: usize, f: impl FnOnce() -> R) -> R {
+        // Ends the turn also when `f` panics, so `drive` finishes and the scope reports it.
+        struct Done<'a>(&'a Sched, usize);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let Self(sched, me) = *self;
+                CURRENT.with(|c| *c.borrow_mut() = None);
+                sched.post(me);
+                let mut g = sched.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.done[me] = true;
+                g.running = None;
+                sched.cv.notify_all();
+            }
+        }
         CURRENT.with(|c| *c.borrow_mut() = Some((self.clone(), me)));
         self.park(me);
-        let r = f();
-        CURRENT.with(|c| *c.borrow_mut() = None);
-        self.post(me);
-        let mut g = self.state.lock().unwrap();
-        g.done[me] = true;
-        g.running = None;
-        self.cv.notify_all();
-        r
+        let _done = Done(self, me);
+        f()
     }
     /// Drive every side to completion; `choose(n)` picks one of `n` enabled steps. At most
     /// `preemptions` times a side is switched away from while it could still run (a bound
@@ -265,4 +272,25 @@ pub fn explore(mut run: impl FnMut(&mut dyn FnMut(usize) -> usize)) -> usize {
         }
         prefix = taken.into_iter().map(|(c, _)| c).collect();
     }
+}
+
+/// A side that panics still ends its turn, so the run fails instead of hanging.
+#[test]
+fn a_panicking_side_fails_the_run() {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut shadow, mut real) = (super::mem::<8>(), super::mem::<8>());
+        let path = Path::new(0, shadow.0.as_mut_ptr(), real.0.as_mut_ptr(), 8);
+        let sched = Sched::new(2, vec![path]);
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|s| {
+                s.spawn(|| sched.side(0, || panic!("side 0 fails")));
+                s.spawn(|| sched.side(1, || {}));
+                sched.drive(|_| 0, &mut Vec::new(), usize::MAX);
+            })
+        }));
+        let _ = done.send(run.is_err());
+    });
+    let failed = result.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(failed, Ok(true));
 }
