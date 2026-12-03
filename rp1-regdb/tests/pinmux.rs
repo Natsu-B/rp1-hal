@@ -290,3 +290,17 @@ fn linux_names_match_the_driver_source_when_provided() {
         }
     }
 }
+
+#[test]
+fn rejects_chip_selects_absent_from_each_spi_instance() {
+    for (spi, first_missing) in [(4, 1), (0, 4), (1, 3), (2, 2), (3, 2), (5, 2)] {
+        let mut invalid = bank();
+        let signal = format!("SPI{spi}_CSn[{first_missing}]");
+        invalid.pins[8].functions[8] = signal.clone();
+        let error = invalid.validate().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("GPIO8/a8: unknown signal {signal}")),
+            "{error}"
+        );
+    }
+}
