@@ -146,11 +146,53 @@ fn capture_next(safe: &mut Safe<Motor>) -> [u32; 6] {
     ]
 }
 
-fn arm_then_trip(safe: &mut Safe<Motor>, delay_us: u32) -> [u32; 3] {
+/// EN as this core samples it: from its first sample on, the longest gap between two samples
+/// and the last sample that saw EN high.
+struct EnCapture {
+    from: u32,
+    last: u32,
+    samples: u32,
+    max_gap_us: u32,
+    high_samples: u32,
+    last_high_at: u32,
+}
+impl EnCapture {
+    fn new() -> Self {
+        Self {
+            from: 0,
+            last: 0,
+            samples: 0,
+            max_gap_us: 0,
+            high_samples: 0,
+            last_high_at: 0,
+        }
+    }
+    fn sample(&mut self) {
+        let o = &MAILBOX.observer;
+        o.sample();
+        let at = o.last.load(Relaxed);
+        if self.samples == 0 {
+            self.from = at;
+        } else {
+            self.max_gap_us = self.max_gap_us.max(at.wrapping_sub(self.last));
+        }
+        self.last = at;
+        self.samples += 1;
+        if o.en_high.load(Relaxed) != 0 {
+            self.high_samples += 1;
+            self.last_high_at = at;
+        }
+    }
+}
+
+/// `OP_ARM_TRIP`: ask, trip `delay_us` after asking, keep sampling for `COLLIDE_WATCH_US`.
+fn arm_then_trip(safe: &mut Safe<Motor>, delay_us: u32) -> [u32; 9] {
+    let mut en = EnCapture::new();
     let start = now_us();
     let mut asked = None;
+    let mut tripped = None;
     while since(start) < 3_000_000 {
-        MAILBOX.observer.sample();
+        en.sample();
         let phase = safe.service();
         match asked {
             None if phase == Phase::Offered => {
@@ -158,11 +200,31 @@ fn arm_then_trip(safe: &mut Safe<Motor>, delay_us: u32) -> [u32; 3] {
                 safe.arm_local();
                 asked = Some((arm, now_us()));
             }
-            Some((arm, at)) if since(at) >= delay_us => return [arm, at, trip(safe)],
+            Some((arm, at)) if since(at) >= delay_us => {
+                tripped = Some((arm, at, trip(safe)));
+                break;
+            }
             _ => {}
         }
     }
-    [0, 0, 0]
+    let Some((arm, asked_at, trip_at)) = tripped else {
+        return [0; 9];
+    };
+    while since(trip_at) < COLLIDE_WATCH_US {
+        en.sample();
+        safe.service();
+    }
+    [
+        arm,
+        asked_at,
+        trip_at,
+        en.from,
+        en.last,
+        en.samples,
+        en.max_gap_us,
+        en.high_samples,
+        en.last_high_at,
+    ]
 }
 
 fn unacked(safe: &mut Safe<Motor>, seq: u32) -> [u32; 3] {
