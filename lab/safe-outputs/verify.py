@@ -71,6 +71,9 @@ STATES = {"Off": 0, "Idle": 1, "Preparing": 2, "Armed": 3, "Exhausted": 4, "Bloc
 REASON = {"Latch": 3, "Conditions": 4, "PinAudit": 6}
 CORE_STATE = {"Panicked": 4, "Fault": 5}
 RELEASE_ACCESSES = 11
+# proc1 stamps a sample with TIMER before it reads the pads: a rise is stamped at most 1 µs
+# before the TIMER word in which it happened.
+STAMP_BEFORE_LEVEL_US = 1
 REPEATS = 20
 STOP_REPEATS = 3
 # The collisions: AIMS calibration trips AIM_DELAY_US after asking, then SWEPT trips swept
@@ -105,7 +108,7 @@ FIELDS = {
                 "capture_req second rose samples out_with_en gap_us rise_at",
     "OWNER_STALL": "rep arm req done began ended fell en_high_now state state_arm reason",
     "MONITOR_STALL": "rep arm began ended fell state_at_resume next_state next_arm",
-    "RELEASE_STOP": "access rep settled stopped_at began ended en_rose rose fell en_high_now state arm",
+    "RELEASE_STOP": "access rep settled stopped_at en_run began ended en_rose rose fell en_high_now state arm",
     "COLLIDE": "n req delay_us aim_us lo_us hi_us seed offset_us arm asked_at trip_at observed_from observed_until "
                "samples max_gap_us high_samples last_high_at release_ran release_entry release_end forced_m2 forced_m4 "
                "state arm_after",
@@ -402,6 +405,17 @@ def judge_sweep(rows, j):
     return m2, m4, sweep
 
 
+def judge_release_order(rows, j):
+    """The stops as a whole: the release stores EN's RUN word at one fixed access (the gate's
+    order), so every stop from the first that reports it on reports it, and none before."""
+    stops = [f for k, f in rows if k == "RELEASE_STOP" and num(f, "access") <= RELEASE_ACCESSES]
+    after = [num(f, "access") for f in stops if num(f, "en_run")]
+    if after:
+        place = min(after)
+        disagree = sorted({num(f, "access") for f in stops if (num(f, "access") >= place) != bool(num(f, "en_run"))})
+        j.need(not disagree, f"EN's RUN word (access {place}) not reported in the order of the stops: accesses {disagree}")
+
+
 def judge_row(kind, f, b, image):
     """A Judge with the reasons the row fails or cannot be decided."""
     j = Judge()
@@ -476,13 +490,17 @@ def judge_row(kind, f, b, image):
             began, ended = num(f, "began"), num(f, "ended")
             fell, rose = num(f, "fell"), num(f, "rose")
             need(since(ended, began) >= STALL_US, "stall shorter than asked")
-            if num(f, "en_rose"):
-                if since(rose, began) < 0:
-                    # EN rose before the stall: the backstop ends it.
-                    j.interval(fell, began, b.monitor_stall(), "EN low (backstop)")
-                else:
-                    # EN rose after the stall: m4 ends it within the release window.
-                    j.interval(fell, ended, b.wr + SLACK_US, "EN low (m4)")
+            # What the monitor had stored when it stopped decides the bound, not where proc1's
+            # stamps fall around `began` (a rise from a RUN store just before the stall is
+            # stamped at it or a sample later).
+            if num(f, "en_run"):
+                # EN was released before the stall: only the backstop can end it.
+                need(num(f, "en_rose"), "EN's RUN word was stored but EN never rose")
+                j.interval(fell, began, b.monitor_stall(), "EN low (backstop)")
+            elif num(f, "en_rose"):
+                # Not stored before the stall: EN may rise only after it, and m4 ends it.
+                need(since(rose, ended) >= -STAMP_BEFORE_LEVEL_US, "EN rose during the stall before its RUN word")
+                j.interval(fell, ended, b.wr + SLACK_US, "EN low (m4)")
     elif kind == "COLLIDE":
         judge_collide(f, b, j)
     elif kind == "LINUX_READY":
@@ -584,6 +602,10 @@ def verify(text, image="full"):
         undecided["COLLIDE"] += [f"sweep: {why}" for why in j.undecided]
         extra["COLLIDE"] = (f" hits_m2={m2} hits_m4={m4} min_m4={MIN_M4_HITS} aim_us={sweep.aim} "
                             f"offsets_us={sweep.lo}..{sweep.hi} seed={sweep.seed}")
+    if image == "full" and seen["RELEASE_STOP"]:
+        j = Judge()
+        judge_release_order(rows, j)
+        failed["RELEASE_STOP"] += [f"order: {why}" for why in j.why]
     for kind in sorted({k for k, _ in want} | set(seen)):
         n, expected = seen[kind], sum(1 for k, _ in want if k == kind)
         row_ok = n == expected and not failed[kind]

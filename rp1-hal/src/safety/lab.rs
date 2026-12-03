@@ -85,6 +85,9 @@ pub struct Stats {
     pub stall_began: AtomicU32,
     pub stall_ended: AtomicU32,
     pub stopped_at: AtomicU32,
+    /// 1 if the stalled window had stored EN's RUN word before the stall. What the core did
+    /// decides which bound applies, not stamps a few µs apart.
+    pub stopped_after_run: AtomicU32,
 }
 unsafe impl rp1_proto::SharedSafe for Stats {}
 
@@ -109,6 +112,7 @@ pub static STATS: Stats = Stats {
     stall_began: AtomicU32::new(0),
     stall_ended: AtomicU32::new(0),
     stopped_at: AtomicU32::new(0),
+    stopped_after_run: AtomicU32::new(0),
 };
 
 /// This core's next due tick (TIMER µs), in its own DSRAM.
@@ -271,7 +275,7 @@ impl Release {
     /// After each access inside the window.
     #[inline(always)]
     pub(super) fn access(&mut self) {
-        if self.began.is_some() && count_access(&mut self.accesses) {
+        if self.began.is_some() && count_access(self) {
             self.stalled = true;
         }
     }
@@ -330,13 +334,16 @@ impl Release {
 /// One counted access of a release; the stall when it is the chosen one (then true). Out of
 /// line (one copy for the many accesses), resident with the monitor.
 #[rp1_rt::resident(isram)]
-fn count_access(accesses: &mut u32) -> bool {
-    *accesses += 1;
-    if STATS.stop_after.load(Relaxed) != *accesses {
+fn count_access(release: &mut Release) -> bool {
+    release.accesses += 1;
+    if STATS.stop_after.load(Relaxed) != release.accesses {
         return false;
     }
     STATS.stop_after.store(0, Relaxed);
-    stall(*accesses);
+    STATS
+        .stopped_after_run
+        .store(u32::from(release.run), Relaxed);
+    stall(release.accesses);
     true
 }
 

@@ -230,13 +230,18 @@ def render(kind, values):
     return re.sub(r"\{\}", lambda m: str(values[re.search(r"([a-z_0-9]+)=$", line[: m.start()]).group(1)]), line)
 
 
+# The release stores EN's RUN word at this access (latches 2, the output's store and readback).
+EN_RUN_AT = 5
+
+
 def release_stop(access, rep, **over):
-    v = dict(access=access, rep=rep, settled="true", stopped_at=access, began=1000, ended=201000, en_rose="false",
-             rose=0, fell=0, en_high_now=0, state=5, arm=7)
+    v = dict(access=access, rep=rep, settled="true", stopped_at=access, en_run=0, began=1000, ended=201000,
+             en_rose="false", rose=0, fell=0, en_high_now=0, state=5, arm=7)
     if access > verify.RELEASE_ACCESSES:
         v.update(stopped_at=0, state=3, en_high_now=1, en_rose="true", rose=500, fell=0)
-    elif access >= 4:
-        v.update(en_rose="true", rose=900, fell=29000)
+    elif access >= EN_RUN_AT:
+        # As on HW 2026-12-04: the rise is stamped at the stall's start, the backstop ends it.
+        v.update(en_run=1, en_rose="true", rose=1000, fell=22965)
     v.update(over)
     return render("RELEASE_STOP", v)
 
@@ -519,13 +524,40 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.result(late_m4), "FAIL")
         in_time = good.replace(release_stop(2, 0), release_stop(2, 0, en_rose="true", rose=201001, fell=201050))
         self.assertEqual(self.result(in_time), "PASS")
-        # EN rose before and the backstop forced it too late; TIMER wraps between.
+        # EN released before the stall and the backstop forced it too late; TIMER wraps between.
         wrap = good.replace(release_stop(5, 1), release_stop(5, 1, began=0xFFFF_FF00, ended=0x0003_0D40 - 0x100,
                                                              rose=0xFFFF_FE00, fell=30000))
         self.assertEqual(self.result(wrap), "FAIL")
         # m4: EN fell before the stall ended.
         early = good.replace(release_stop(2, 0), release_stop(2, 0, en_rose="true", rose=201001, fell=200000))
         self.assertIn("negative interval", "\n".join(verify.verify(early)[0]))
+
+    def test_release_stop_takes_the_bound_from_what_was_stored_before_the_stall(self):
+        good = boot()
+        bound = 4 * verify.S_US + 2 * verify.S_US
+        # RUN stored before the stall, its rise stamped up to a sample after the stall's start
+        # (HW 2026-12-04): the backstop's bound, whatever the stamps' order.
+        for rose in (999, 1000, 1007):
+            stamped = good.replace(release_stop(6, 1), release_stop(6, 1, rose=rose))
+            self.assertEqual(self.result(stamped), "PASS", rose)
+        late = good.replace(release_stop(6, 1), release_stop(6, 1, fell=1000 + bound + 100))
+        self.assertIn("EN low (backstop)", "\n".join(verify.verify(late)[0]))
+        unseen = good.replace(release_stop(6, 1), release_stop(6, 1, en_rose="false"))
+        self.assertIn("never rose", "\n".join(verify.verify(unseen)[0]))
+        # Not stored before the stall: a rise inside the stall is a FAIL even if m4 ends it in time.
+        during = good.replace(release_stop(3, 1), release_stop(3, 1, en_rose="true", rose=200998, fell=201008))
+        self.assertIn("EN rose during the stall", "\n".join(verify.verify(during)[0]))
+        edge = good.replace(release_stop(3, 1), release_stop(3, 1, en_rose="true", rose=200999, fell=201008))
+        self.assertEqual(self.result(edge), "PASS")
+        # The old rule's FAIL on HW: a stop after the RUN word whose rise is stamped after `began`.
+        self.assertEqual(self.result(good.replace(release_stop(5, 0), release_stop(5, 0, rose=1000, fell=22957))), "PASS")
+        # A report that contradicts the gate's fixed order (each row alone would pass).
+        released = dict(en_rose="true", rose=1000, fell=22965)
+        for name, (access, rep), over, why in (
+                ("before the RUN access", (3, 0), dict(en_run=1, **released), "(access 3) not reported in the order of the stops: accesses [3, 4]"),
+                ("not reported", (7, 2), dict(en_run=0, en_rose="false"), "accesses [7]")):
+            text = good.replace(release_stop(access, rep), release_stop(access, rep, **over))
+            self.assertIn(why, "\n".join(verify.verify(text)[0]), name)
 
     def test_every_row_number_comes_once_and_in_order(self):
         lines = boot_lines()

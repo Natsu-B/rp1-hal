@@ -483,6 +483,7 @@ impl Rows {
     fn release_stop(&mut self, access: u32, rep: u32) {
         STATS.stall_us.store(STALL_US, Relaxed);
         STATS.stopped_at.store(0, Relaxed);
+        STATS.stopped_after_run.store(0, Relaxed);
         STATS.stop_after.store(access, Relaxed);
         let rose_before = MAILBOX.observer.rose.load(Relaxed);
         self.mode(ARM_DRIVE, owner::PERIOD_TICKS / 2);
@@ -499,10 +500,11 @@ impl Rows {
         });
         let s = self.state();
         // Raw TIMER words (µs, low 32 bits): the verifier places EN's last rise and fall
-        // against the stall.
+        // against the stall; `en_run` says whether EN's RUN word was stored before it.
         log!(
-            "SAFE_RELEASE_STOP access={access} rep={rep} settled={settled} stopped_at={} began={} ended={} en_rose={} rose={} fell={} en_high_now={} state={} arm={}\n",
+            "SAFE_RELEASE_STOP access={access} rep={rep} settled={settled} stopped_at={} en_run={} began={} ended={} en_rose={} rose={} fell={} en_high_now={} state={} arm={}\n",
             STATS.stopped_at.load(Relaxed),
+            STATS.stopped_after_run.load(Relaxed),
             STATS.stall_began.load(Relaxed),
             STATS.stall_ended.load(Relaxed),
             MAILBOX.observer.rose.load(Relaxed) != rose_before,
