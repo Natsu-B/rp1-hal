@@ -644,9 +644,9 @@ fn in_tree_declarations_have_stable_notes() {
             "281b534098fdbd8c997fa60bedf99a558614b63e9e9f622dc002a73e8e5f21be",
         ),
         (
-            "lab/ping-firmware/profiles/legacy.toml",
+            "lab/ping-firmware/profiles/poll.toml",
             &[],
-            "6054be66d31834f9967c8790d78ff8764f3dc341c7f7a91fa30d14aff9236960",
+            "dace074fa2a88c8d13786ce25eff7073aa5e44a63acebbb53da89841196b056f",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
