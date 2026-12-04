@@ -111,13 +111,7 @@ pub fn call_graph(text: &str) -> BTreeMap<String, BTreeSet<String>> {
         let mut parts = rest.trim().splitn(2, char::is_whitespace);
         let op = parts.next().unwrap_or("");
         let args = parts.next().unwrap_or("");
-        let branch = (op.starts_with('b')
-            && !op.starts_with("bic")
-            && !op.starts_with("bf")
-            && !op.starts_with("bkpt"))
-            || op.starts_with("cbz")
-            || op.starts_with("cbnz");
-        if !branch {
+        if !crate::mnemonic::decode(op).is_direct_branch() {
             continue;
         }
         let Some(start) = args.find('<') else {

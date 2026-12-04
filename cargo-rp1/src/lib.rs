@@ -10,6 +10,8 @@ use std::{
 pub mod boot;
 pub mod budget;
 pub mod isram;
+mod mnemonic;
+use mnemonic::Mnemonic;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Debug)]
 pub struct Report {
@@ -1208,20 +1210,25 @@ fn parse(text: &str) -> (Vec<Instruction>, Vec<usize>) {
     }
     (instructions, roots)
 }
+/// The registers of a `{...}` list (`push`, `pop`, `ldm`, `stm`).
+fn register_list(args: &str) -> impl Iterator<Item = usize> + '_ {
+    args.split('{')
+        .nth(1)
+        .and_then(|l| l.split('}').next())
+        .into_iter()
+        .flat_map(|l| l.split(','))
+        .filter_map(reg)
+}
 /// Registers an instruction the propagation does not model may write. Only used in the
-/// permissive mode, whose result must never be relied on to prove safety.
+/// permissive mode, whose result must never be relied on to prove safety. `op` is the base
+/// mnemonic.
 fn written(op: &str, args: &str, parts: &[&str]) -> Vec<usize> {
     let no_dest = [
         "str", "stm", "push", "cmp", "cmn", "tst", "teq", "it", "dmb", "dsb", "isb", "nop", "cps",
         "sev", "wfe", "wfi", "clrex", "bkpt", "svc", "pld", "msr",
     ];
     if op.starts_with("ldm") || op == "pop" {
-        let list = args.split('{').nth(1).and_then(|l| l.split('}').next());
-        return list
-            .into_iter()
-            .flat_map(|l| l.split(','))
-            .filter_map(reg)
-            .collect();
+        return register_list(args).collect();
     }
     // (ldrex/strex never get here: the propagation models them.)
     if no_dest.iter().any(|p| op.starts_with(p)) {
@@ -1234,17 +1241,66 @@ fn written(op: &str, args: &str, parts: &[&str]) -> Vec<usize> {
     };
     parts.iter().take(n).filter_map(|p| reg(p)).collect()
 }
-fn table_width(op: &str) -> Option<u32> {
-    let (kind, condition) = op.split_at_checked(3)?;
-    if ![
-        "", "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt",
-        "gt", "le", "al",
-    ]
-    .contains(&condition)
-    {
-        return None;
+
+/// Where control goes after an instruction. A conditional instruction also falls through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    /// To the next instruction only. Calls return there.
+    Next,
+    /// A direct branch (`b`, `cbz`, `cbnz`) to the address objdump printed.
+    Branch(Option<u32>),
+    /// `tbb` (1-byte entries) or `tbh` (2-byte entries).
+    Table(u32),
+    /// Out of the function: `bx lr`, `pop {..., pc}`, `ldm sp!, {..., pc}`, `ldr pc, [sp], #4`
+    /// and `mov pc, lr`.
+    Return,
+    /// Any other write to the PC: a target computed at run time.
+    Computed,
+}
+
+fn flow(mnemonic: Mnemonic<'_>, args: &str, parts: &[&str]) -> Flow {
+    let first = parts.first().and_then(|p| reg(p));
+    let pops_pc = || register_list(args).any(|r| r == 15);
+    match mnemonic.base {
+        "b" => Flow::Branch(target(args)),
+        "cbz" | "cbnz" => Flow::Branch(parts.get(1).and_then(|a| target(a))),
+        "tbb" => Flow::Table(1),
+        "tbh" => Flow::Table(2),
+        "bl" | "blx" => Flow::Next,
+        "bx" if first == Some(14) => Flow::Return,
+        "bx" => Flow::Computed,
+        "pop" if pops_pc() => Flow::Return,
+        "ldm" | "ldmia" | "ldmfd" if pops_pc() && parts.first() == Some(&"sp!") => Flow::Return,
+        op if op.starts_with("ldm") && pops_pc() => Flow::Computed,
+        "ldr" if matches!(parts, ["pc", "[sp]", "#4"]) => Flow::Return,
+        "mov" if matches!(parts, ["pc", "lr"]) => Flow::Return,
+        // Stores and comparisons read their first operand.
+        op if op.starts_with("str") || matches!(op, "cmp" | "cmn" | "tst" | "teq") => Flow::Next,
+        _ if first == Some(15) => Flow::Computed,
+        _ => Flow::Next,
     }
-    match kind {
+}
+
+/// What the strict propagation knows on an edge between two adjacent instructions, besides the
+/// register values and bounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fact {
+    /// The flags were set by `cmp register, #limit`, so a following `bhi` bounds the register on
+    /// its fall-through edge.
+    Compared { register: usize, limit: u32 },
+    /// `register = base + 4 * index` with `index` in `first..=last`: a following
+    /// `mov pc, register` enters a table of 4-byte branches at `base` (the shape LLVM emits for a
+    /// Thumb-2 switch that does not use TBB/TBH).
+    BranchTable {
+        register: usize,
+        base: u32,
+        first: u32,
+        last: u32,
+    },
+}
+
+fn table_width(op: &str) -> Option<u32> {
+    match op {
         "tbb" => Some(1),
         "tbh" => Some(2),
         _ => None,
@@ -1300,10 +1356,43 @@ fn table_successors(
         .collect()
 }
 
+/// The entries of a branch table that `mov pc, register` enters, if the edge into the
+/// instruction carries [`Fact::BranchTable`] for that register.
+fn branch_table_successors(
+    parts: &[&str],
+    fact: Option<Fact>,
+    by_address: &BTreeMap<u32, usize>,
+) -> Option<Vec<usize>> {
+    let Some(Fact::BranchTable {
+        register,
+        base,
+        first,
+        last,
+    }) = fact
+    else {
+        return None;
+    };
+    match parts {
+        [pc, target] if reg(pc) == Some(15) && reg(target) == Some(register) => {}
+        _ => return None,
+    }
+    (first..=last)
+        .map(|index| {
+            by_address
+                .get(&base.checked_add(index.checked_mul(4)?)?)
+                .copied()
+        })
+        .collect()
+}
+
 /// Control-flow constant propagation over the disassembly. Calls `visit(address, after)` with
 /// the register state after each processed instruction. `permissive = false` is the fail-closed
-/// mode (an unknown instruction forgets every register); `permissive = true` forgets only the
-/// registers it may write, which finds more constants but proves nothing.
+/// mode (an unknown instruction forgets every register, and a jump whose targets cannot be
+/// decoded may reach any instruction of its function with nothing known); `permissive = true`
+/// forgets only the registers it may write, which finds more constants but proves nothing.
+///
+/// Computed jumps are assumed to stay inside their function or to enter another function at its
+/// entry, where nothing is known anyway: compilers emit them for switches and tail calls only.
 fn propagate(
     text: &str,
     read_word: impl Fn(u32) -> Option<u32>,
@@ -1316,10 +1405,16 @@ fn propagate(
         .enumerate()
         .map(|(i, x)| (x.address, i))
         .collect();
+    let function_of = |i: usize| {
+        let k = roots.partition_point(|&root| root <= i);
+        let start = k.checked_sub(1).map_or(0, |k| roots[k]);
+        start..roots.get(k).copied().unwrap_or(instructions.len())
+    };
     let mut states: Vec<Option<State>> = vec![None; instructions.len()];
-    // Strict mode only: unsigned upper bounds and the comparison that set the flags.
+    // Strict mode only: unsigned upper bounds, and what the edge from the previous instruction
+    // carries (`Fact`).
     let mut bounds_at = vec![[None; 16]; instructions.len()];
-    let mut compares_at: Vec<Option<(usize, u32)>> = vec![None; instructions.len()];
+    let mut facts_at: Vec<Option<Fact>> = vec![None; instructions.len()];
     // Permissive mode only: registers that reached an instruction with two different constants.
     let mut conflicts = vec![0u16; instructions.len()];
     let mut queue = VecDeque::new();
@@ -1338,10 +1433,22 @@ fn propagate(
             let mut bounds = bounds_at[i];
             let parts: Vec<_> = ins.args.split(',').map(str::trim).collect();
             let dest = parts.first().and_then(|s| reg(s));
-            let op = ins.op.as_str();
-            let mut successors = Vec::new();
-            let mut unresolved_table = false;
+            let mnemonic = mnemonic::decode(&ins.op);
+            let op = mnemonic.base;
+            let conditional = mnemonic.is_conditional();
+            // Whether a conditional instruction executes is not modelled: apart from a
+            // conditional branch, which writes no register, it counts as an unknown instruction.
+            let unknown_effect = conditional && op != "b";
             match op {
+                _ if unknown_effect && permissive => {
+                    for r in written(op, &ins.args, &parts) {
+                        state[r] = None;
+                    }
+                }
+                _ if unknown_effect => {
+                    state.fill(None);
+                    bounds.fill(None);
+                }
                 "mov" | "movs" | "movw" => {
                     if let Some(r) = dest {
                         bounds[r] = None;
@@ -1376,14 +1483,19 @@ fn propagate(
                             .and_then(|lo| Some((lo & 0xffff) | (immediate(parts.get(1)?)? << 16)));
                     }
                 }
-                "add" | "adds" | "sub" | "subs" => {
+                "add" | "adds" | "addw" | "sub" | "subs" | "subw" => {
                     if let Some(r) = dest {
                         bounds[r] = None;
                         state[r] = (|| {
                             let (base, offset) = if parts.len() == 2 {
                                 (state[r]?, immediate(parts[1])?)
                             } else {
-                                (state[reg(parts[1])?]?, immediate(parts.get(2)?)?)
+                                let base = match reg(parts[1])? {
+                                    // ADR: relative to the word-aligned PC.
+                                    15 => ins.address.checked_add(4)? & !3,
+                                    base => state[base]?,
+                                };
+                                (base, immediate(parts.get(2)?)?)
                             };
                             if op.starts_with("add") {
                                 base.checked_add(offset)
@@ -1396,8 +1508,8 @@ fn propagate(
                 "ldr" => {
                     if let Some(r) = dest {
                         bounds[r] = None;
-                        // Fold only PC-relative literal-pool loads. A load through any other register
-                        // reads memory whose run-time value the checker cannot know (review #2).
+                        // Fold only PC-relative literal-pool loads. A load through any other
+                        // register reads memory whose run-time value the checker cannot know.
                         state[r] = if pc_literal(&ins.args) {
                             bracket(&ins.args, &state, ins.address).and_then(&read_word)
                         } else {
@@ -1423,50 +1535,8 @@ fn propagate(
                         bounds[r] = None;
                     }
                 }
-                "b" => {
-                    if let Some(j) = target(&ins.args).and_then(|a| by_address.get(&a)).copied() {
-                        successors.push(j);
-                    }
-                }
-                op if !permissive && let Some(width) = table_width(op) => {
-                    if let Some(targets) =
-                        table_successors(ins, width, &state, &bounds, &by_address, &read_word)
-                    {
-                        successors = targets;
-                    } else {
-                        // Any decoded forward target within the entry width may be reached.
-                        unresolved_table = true;
-                        let pc = ins.address.saturating_add(4);
-                        let max = if width == 1 {
-                            u32::from(u8::MAX)
-                        } else {
-                            u32::from(u16::MAX)
-                        };
-                        successors.extend(
-                            by_address
-                                .range(pc..=pc.saturating_add(2 * max))
-                                .map(|(_, &j)| j),
-                        );
-                    }
-                }
-                "bx" | "tbb" | "tbh" => {}
-                op if op.starts_with('b')
-                    && !matches!(op, "bic" | "bics" | "bfi" | "bfc" | "bkpt") =>
-                {
-                    if let Some(j) = target(&ins.args).and_then(|a| by_address.get(&a)).copied() {
-                        successors.push(j);
-                    }
-                }
-                "cbz" | "cbnz" => {
-                    if let Some(j) = parts
-                        .get(1)
-                        .and_then(|a| target(a))
-                        .and_then(|a| by_address.get(&a))
-                        .copied()
-                    {
-                        successors.push(j);
-                    }
-                }
+                // Control flow only; see `flow` below.
+                "b" | "bx" | "cbz" | "cbnz" | "tbb" | "tbh" => {}
                 // The base of a store with writeback is forgotten below.
                 "cmp" | "cmn" | "tst" | "teq" | "str" | "strb" | "strh" | "strd" | "dmb"
                 | "dsb" | "isb" | "nop" | "cpsid" | "cpsie" | "sev" | "wfe" | "wfi" | "clrex" => {}
@@ -1498,11 +1568,54 @@ fn propagate(
                 }
             }
             visit(ins.address, &state);
-            let is_return =
-                matches!(op, "bx" | "tbb" | "tbh") || (op == "pop" && ins.args.contains("pc"));
+
+            let flow = flow(mnemonic, &ins.args, &parts);
+            let mut successors = Vec::new();
+            // Strict mode: targets that could not be decoded are entered with nothing known.
+            let mut unknown_targets = false;
+            match flow {
+                Flow::Branch(target) => {
+                    successors.extend(target.and_then(|a| by_address.get(&a)).copied());
+                }
+                Flow::Table(width) if !permissive => {
+                    if let Some(targets) =
+                        table_successors(ins, width, &state, &bounds, &by_address, &read_word)
+                    {
+                        successors = targets;
+                    } else {
+                        // Any decoded forward target within the entry width may be reached.
+                        unknown_targets = true;
+                        let pc = ins.address.saturating_add(4);
+                        let max = if width == 1 {
+                            u32::from(u8::MAX)
+                        } else {
+                            u32::from(u16::MAX)
+                        };
+                        successors.extend(
+                            by_address
+                                .range(pc..=pc.saturating_add(2 * max))
+                                .map(|(_, &j)| j),
+                        );
+                    }
+                }
+                Flow::Computed if !permissive => {
+                    if let Some(targets) = branch_table_successors(&parts, facts_at[i], &by_address)
+                    {
+                        successors = targets;
+                    } else {
+                        unknown_targets = true;
+                        successors.extend(function_of(i));
+                    }
+                }
+                _ => {}
+            }
+            let falls_through = match flow {
+                Flow::Next => true,
+                Flow::Branch(_) => conditional || matches!(op, "cbz" | "cbnz"),
+                Flow::Table(_) | Flow::Return | Flow::Computed => conditional,
+            };
             // Permissive: no fall-through into the next function (after a no-return call).
-            let fallthrough = (op != "b"
-                && !is_return
+            let fallthrough = (falls_through
                 && i + 1 < instructions.len()
                 && !(permissive && roots.binary_search(&(i + 1)).is_ok()))
             .then_some(i + 1);
@@ -1513,23 +1626,52 @@ fn propagate(
                         Some(2 | 4)
                     )
             });
-            let comparison = match (op, parts.as_slice()) {
-                ("cmp", [r, limit]) if !permissive && adjacent => reg(r).zip(immediate(limit)),
-                ("str" | "strb" | "strh" | "strd", _) if adjacent && !writeback => compares_at[i],
+            let fact = match (op, parts.as_slice()) {
+                _ if permissive || conditional || !adjacent => None,
+                ("cmp", [r, limit]) => reg(r)
+                    .zip(immediate(limit))
+                    .map(|(register, limit)| Fact::Compared { register, limit }),
+                // Stores keep the flags.
+                ("str" | "strb" | "strh" | "strd", _) if !writeback => {
+                    facts_at[i].filter(|f| matches!(f, Fact::Compared { .. }))
+                }
+                ("add", [target, base, index, "lsl #2"]) => (|| {
+                    let (register, index) = (reg(target)?, reg(index)?);
+                    if reg(base)? != register || index == register {
+                        return None;
+                    }
+                    // Values before this instruction.
+                    let (entry, entry_bounds) = (states[i]?, bounds_at[i]);
+                    let (first, last) = match entry[index] {
+                        Some(index) => (index, index),
+                        None => (
+                            0,
+                            entry_bounds[index].filter(|&l| l <= u32::from(u16::MAX))?,
+                        ),
+                    };
+                    Some(Fact::BranchTable {
+                        register,
+                        base: entry[register]?,
+                        first,
+                        last,
+                    })
+                })(),
                 _ => None,
             };
             let mut fallthrough_bounds = if adjacent { bounds } else { [None; 16] };
             if adjacent
-                && op == "bhi"
-                && let Some((r, limit)) = compares_at[i]
+                && op == "b"
+                && mnemonic.condition == Some("hi")
+                && let Some(Fact::Compared { register, limit }) = facts_at[i]
             {
-                fallthrough_bounds[r] = Some(bounds[r].map_or(limit, |old| old.min(limit)));
+                fallthrough_bounds[register] =
+                    Some(bounds[register].map_or(limit, |old| old.min(limit)));
             }
             // A register written with a constant here is no longer a merge conflict.
             let mask = (0..16)
                 .filter(|r| conflicts[i] & (1 << r) != 0 && state[*r].is_none())
                 .fold(0u16, |m, r| m | (1 << r));
-            let (branch_state, branch_bounds) = if unresolved_table {
+            let (branch_state, branch_bounds) = if unknown_targets {
                 ([None; 16], [None; 16])
             } else {
                 (state, bounds)
@@ -1537,11 +1679,10 @@ fn propagate(
             let edges = successors
                 .into_iter()
                 .map(|next| (next, branch_state, branch_bounds, None))
-                .chain(fallthrough.map(|next| (next, state, fallthrough_bounds, comparison)));
-            for (next, state, bounds, comparison) in edges {
-                let merged_comparison = if states[next].is_none() || compares_at[next] == comparison
-                {
-                    comparison
+                .chain(fallthrough.map(|next| (next, state, fallthrough_bounds, fact)));
+            for (next, state, bounds, fact) in edges {
+                let merged_fact = if states[next].is_none() || facts_at[next] == fact {
+                    fact
                 } else {
                     None
                 };
@@ -1585,12 +1726,12 @@ fn propagate(
                 if states[next] != Some(merged)
                     || conflicts[next] != merged_mask
                     || bounds_at[next] != merged_bounds
-                    || compares_at[next] != merged_comparison
+                    || facts_at[next] != merged_fact
                 {
                     states[next] = Some(merged);
                     conflicts[next] = merged_mask;
                     bounds_at[next] = merged_bounds;
-                    compares_at[next] = merged_comparison;
+                    facts_at[next] = merged_fact;
                     queue.push_back(next);
                 }
             }
@@ -1600,15 +1741,15 @@ fn propagate(
         }
         // For scratch discovery, seed unreached case code with the merged state of the function's
         // table jumps. The registers do not change across the jump.
-        let mut bounds: Vec<usize> = roots.clone();
-        bounds.insert(0, 0);
-        bounds.push(instructions.len());
-        for w in bounds.windows(2) {
+        let mut functions: Vec<usize> = roots.clone();
+        functions.insert(0, 0);
+        functions.push(instructions.len());
+        for w in functions.windows(2) {
             let range = w[0]..w[1];
             let mut table: Option<State> = None;
             for i in range.clone() {
-                if let (true, Some(s)) = (
-                    matches!(instructions[i].op.as_str(), "tbb" | "tbh"),
+                if let (Some(_), Some(s)) = (
+                    table_width(mnemonic::decode(&instructions[i].op).base),
                     states[i],
                 ) {
                     table = Some(match table {
@@ -1637,13 +1778,14 @@ pub fn check_exclusives(text: &str, read_word: impl Fn(u32) -> Option<u32>) -> R
     let (instructions, states) = propagate(text, read_word, false, |_, _| {});
     let mut count = 0;
     for (i, ins) in instructions.iter().enumerate() {
-        if ins.op.starts_with("ldrex") || ins.op.starts_with("strex") {
+        let op = mnemonic::decode(&ins.op).base;
+        if op.starts_with("ldrex") || op.starts_with("strex") {
             count += 1;
             let address = states[i].and_then(|s| bracket(&ins.args, &s, ins.address));
             if address.is_none_or(|a| {
                 !within(
                     u64::from(a),
-                    if ins.op.ends_with('d') { 8 } else { 4 },
+                    if op.ends_with('d') { 8 } else { 4 },
                     0x1000_2000,
                     0x1000_4000,
                 )
@@ -1818,6 +1960,123 @@ mod tests {
         assert!(check_exclusives(bypass, |_| Some(0x1000_2000)).is_err());
         let call = "1000: ldr r1, [pc, #12]\n1002: bl 2000\n1006: ldrex r0, [r1]\n100a: bx lr";
         assert!(check_exclusives(call, |_| Some(0x1000_2000)).is_err());
+    }
+
+    /// objdump appends the condition to the mnemonic (`bicne`, `blne`). Such an instruction
+    /// may or may not execute, so what it may write is unknown afterwards; it is not a branch.
+    #[test]
+    fn conditional_instructions_forget_what_they_may_write() {
+        let exclusive = |between: &str| {
+            let text = format!(
+                "00001000 <f>:\n1000: movw r1, #0x2000\n1004: movt r1, #0x1000\n\
+                 1008: {between}\n100c: ldrex r0, [r1]\n1010: bx lr\n"
+            );
+            check_exclusives(&text, |_| None)
+        };
+        assert_eq!(exclusive("nop").unwrap(), 1);
+        for op in [
+            "bicne r1, r1, #3",
+            "bicseq r1, r1, #3",
+            "bfieq r1, r2, #0, #4",
+            "bfcne.w r1, #0, #4",
+            "blne 2000",
+            "blxeq 2000",
+            "bxne r3",
+            "movne r1, #0",
+        ] {
+            let error = exclusive(op).unwrap_err().to_string();
+            assert!(error.contains("exclusive at 0x0000100c"), "{op}: {error}");
+        }
+
+        // The same before a bounded switch: the index may have changed.
+        let table = |between: &str| {
+            let text = format!(
+                "00001000 <f>:
+1000: movw r1, #0x2000
+1004: movt r1, #0x1000
+1008: cmp r2, #1
+100a: bhi 101c
+100c: {between}
+1010: tbb [pc, r2]
+1014: .word 0x00000302
+1018: b 101c
+101a: b 101c
+101c: ldrex r0, [r1]
+1020: bx lr"
+            );
+            check_exclusives(&text, |a| (a == 0x1014).then_some(0x0000_0302))
+        };
+        assert_eq!(table("nop").unwrap(), 1);
+        for op in ["bfine r2, r3, #4, #4", "blne 2000"] {
+            let error = table(op).unwrap_err().to_string();
+            assert!(error.contains("exclusive at 0x0000101c"), "{op}: {error}");
+        }
+    }
+
+    /// A return leaves the function. Any other write to the PC may land anywhere in it.
+    #[test]
+    fn computed_jumps_reach_their_whole_function() {
+        let exclusive = |jump: &str| {
+            let text = format!(
+                "00001000 <f>:\n1000: movw r1, #0x2000\n1004: movt r1, #0x1000\n\
+                 1008: ldrex r0, [r1]\n100c: cbz r0, 1012\n100e: {jump}\n1012: bx lr\n"
+            );
+            check_exclusives(&text, |_| None)
+        };
+        for ret in [
+            "bx lr",
+            "pop {r4, pc}",
+            "ldmia.w sp!, {r4, pc}",
+            "ldr.w pc, [sp], #4",
+            "mov pc, lr",
+        ] {
+            assert_eq!(exclusive(ret).unwrap(), 1, "{ret}");
+        }
+        for jump in [
+            "bx r3",
+            "mov pc, r3",
+            "add pc, r3",
+            "ldr.w pc, [r0, r3, lsl #2]",
+            "ldmia r0, {r4, pc}",
+        ] {
+            let error = exclusive(jump).unwrap_err().to_string();
+            assert!(error.contains("exclusive at 0x00001008"), "{jump}: {error}");
+        }
+    }
+
+    /// LLVM's Thumb-2 switch without TBB/TBH: `adr` of a table of `b.w`, the index scaled by
+    /// four, then `mov pc`. Every entry the index bound allows joins the proof.
+    #[test]
+    fn branch_tables_join_the_exclusive_address_proof() {
+        let text = "00001000 <f>:
+1000: movw r1, #0x2000
+1004: movt r1, #0x1000
+1008: cmp r5, #1
+100a: bhi 1020
+100c: addw r4, pc, #8
+1010: add.w r4, r4, r5, lsl #2
+1014: mov pc, r4
+1016: nop
+1018: b.w 102c
+101c: b.w 1028
+1020: movw r1, #0x2000
+1024: movt r1, #0x1000
+1028: ldrex r0, [r1]
+102c: bx lr";
+        assert_eq!(check_exclusives(text, |_| None).unwrap(), 1);
+
+        // Entry 1 enters the exclusive with the address set before the switch.
+        let shared = text.replace("1004: movt r1, #0x1000", "1004: movt r1, #0x2000");
+        let unbounded = text.replace("100a: bhi 1020", "100a: nop");
+        let scaled = text.replace("lsl #2", "lsl #1");
+        // A path that reaches the `mov pc` without the scaled index.
+        let entered = text.replace("1018: b.w 102c", "1018: b.w 1030") + "\n1030: b.w 1014";
+        for rejected in [&shared, &unbounded, &scaled, &entered] {
+            let error = check_exclusives(rejected, |_| None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("exclusive at 0x00001028"), "{error}");
+        }
     }
     #[test]
     fn jump_table_paths_join_the_exclusive_address_proof() {
