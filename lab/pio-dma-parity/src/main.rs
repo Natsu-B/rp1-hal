@@ -105,7 +105,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     );
     let program = pio.install(&echo.program).unwrap();
     #[cfg(not(feature = "quarantine"))]
-    log!("PIO_D_INIT clocks=1 pio=1 dma=1 echo=1\n").unwrap();
+    log!("PIO_D_INIT\n").unwrap();
     let mut ping = p
         .link
         .open()
@@ -113,11 +113,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
         .ping;
     #[cfg(feature = "quarantine")]
     {
-        log!(
-            "PIO_D_QUARANTINE_READY core=1 clk_hz={}\n",
-            clocks.sys().raw()
-        )
-        .unwrap();
+        log!("PIO_D_QUARANTINE_READY clk_hz={}\n", clocks.sys().raw()).unwrap();
         wait_for_trigger(&mut ping);
         let result = quarantine(sms.sm3, &program, &mut dma.ch7, &pool, lease, wait);
         log!(
@@ -130,11 +126,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     #[cfg(not(feature = "quarantine"))]
     {
         let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
-        log!(
-            "PIO_D_READY core=1 clk_hz={} divider=200:0 quantization_us=1 irq40=masked\n",
-            clocks.sys().raw()
-        )
-        .unwrap();
+        log!("PIO_D_READY clk_hz={}\n", clocks.sys().raw()).unwrap();
         for run in 1..=2 {
             wait_for_trigger(&mut ping);
             let start = tick();
@@ -653,6 +645,7 @@ fn run_sm<const SM: u8>(
     for inbound in [false, true] {
         for n in WORDS {
             let mut timings = [Range::new(); 3];
+            let mut count = 0;
             for i in 0..TRIALS {
                 let result = trial(
                     sm,
@@ -675,13 +668,15 @@ fn run_sm<const SM: u8>(
                 {
                     range.add(observation);
                 }
+                count += 1;
             }
-            log_fifo(run, SM, inbound, n, timings);
+            log_fifo(run, SM, inbound, n, count, timings);
         }
     }
     let mut min = usize::MAX;
     let (mut max, mut partials) = (0, 0);
     let mut stops = Range::new();
+    let mut count = 0;
     for i in 0..ABORTS_PER_SM {
         let (next, prefix, stop) = abort(
             sm,
@@ -698,8 +693,9 @@ fn run_sm<const SM: u8>(
         max = max.max(prefix);
         stops.add(stop);
         partials += u32::from((1..257).contains(&prefix));
+        count += 1;
     }
-    log_abort(run, SM, min, max, stops, partials);
+    log_abort(run, SM, count, min, max, stops, partials);
     let (token, _) = sm.uninit(rx.try_into_inner().ok().unwrap(), tx);
     Ok(token)
 }
@@ -728,9 +724,16 @@ fn trial_fail(
 }
 
 #[inline(never)]
-fn log_fifo(run: u32, sm: u8, inbound: bool, n: usize, [done, blocked, masked]: [Range; 3]) {
-    log!("PIO_D_FIFO run={run} sm={sm} rx={} words={n} count={TRIALS} total_words={} blocked_min={} blocked_max={} b_start={} b_stop={} b_max_start={} b_max_stop={} masked_min={} masked_max={} m_start={} m_stop={} m_max_start={} m_max_stop={} min={} max={} min_start={} min_stop={} start={} stop={} progress=0 content=0 guard=0 fdebug=0\n",
-        u8::from(inbound), n * TRIALS as usize,
+fn log_fifo(
+    run: u32,
+    sm: u8,
+    inbound: bool,
+    n: usize,
+    count: u32,
+    [done, blocked, masked]: [Range; 3],
+) {
+    log!("PIO_D_FIFO run={run} sm={sm} rx={} words={n} count={count} blocked_min={} blocked_max={} b_start={} b_stop={} b_max_start={} b_max_stop={} masked_min={} masked_max={} m_start={} m_stop={} m_max_start={} m_max_stop={} min={} max={} min_start={} min_stop={} start={} stop={}\n",
+        u8::from(inbound),
         blocked.min.lower(), blocked.max.upper(), blocked.min.start, blocked.min.stop,
         blocked.max.start, blocked.max.stop,
         masked.min.lower(), masked.max.upper(), masked.min.start, masked.min.stop,
@@ -740,8 +743,8 @@ fn log_fifo(run: u32, sm: u8, inbound: bool, n: usize, [done, blocked, masked]: 
 }
 
 #[inline(never)]
-fn log_abort(run: u32, sm: u8, min: usize, max: usize, stops: Range, partials: u32) {
-    log!("PIO_D_ABORT run={run} sm={sm} count={ABORTS_PER_SM} words=257 min={min} max={max} partials={partials} min_us={} max_us={} min_start={} min_stop={} start={} stop={} reuse={ABORTS_PER_SM} guard=0 fdebug=0\n",
+fn log_abort(run: u32, sm: u8, count: u32, min: usize, max: usize, stops: Range, partials: u32) {
+    log!("PIO_D_ABORT run={run} sm={sm} count={count} min={min} max={max} partials={partials} min_us={} max_us={} min_start={} min_stop={} start={} stop={}\n",
         stops.min.lower(), stops.max.upper(), stops.min.start, stops.min.stop,
         stops.max.start, stops.max.stop).unwrap();
 }
@@ -891,7 +894,7 @@ fn quarantine<const SM: u8>(
     drop(lease);
     let claimed = matches!(pool.lease(0, 36), Err(Error::Busy));
     let fifo_held = tx.try_into_inner().is_err();
-    log!("PIO_D_QUARANTINE sm={SM} active={} disabled={} masked={} terminal={terminal} start={start} stop={stop} observed={observed} level={fifo} fdebug={fdebug} decision={decision:?} retry={retry:?} held={} claimed={} fifo={}\n",
+    log!("PIO_D_QUARANTINE active={} disabled={} masked={} terminal={terminal} start={start} stop={stop} observed={observed} level={fifo} fdebug={fdebug} decision={decision:?} retry={retry:?} held={} claimed={} fifo={}\n",
         u8::from(active), u8::from(disabled), u8::from(masked), u8::from(quarantined), u8::from(claimed), u8::from(fifo_held)).unwrap();
     check(
         active

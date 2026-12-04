@@ -20,28 +20,27 @@ spec.loader.exec_module(tx_verifier)
 
 def fixture():
     transfer = [
-        "PIO_D_INIT clocks=1 pio=1 dma=1 echo=1",
-        "PIO_D_READY core=1 clk_hz=200000000 divider=200:0 quantization_us=1 irq40=masked",
+        "PIO_D_INIT",
+        "PIO_D_READY clk_hz=200000000",
     ]
     for run in (1, 2):
         for sm in range(4):
             for rx in (0, 1):
                 for n in (1, 7, 8, 9, 257):
                     transfer.append(
-                        f"PIO_D_FIFO run={run} sm={sm} rx={rx} words={n} count=100 total_words={100*n}"
+                        f"PIO_D_FIFO run={run} sm={sm} rx={rx} words={n} count=100"
                         " blocked_min=1000 blocked_max=1002 b_start=1 b_stop=1002 b_max_start=1 b_max_stop=1002"
                         " masked_min=1000 masked_max=1004 m_start=2 m_stop=1003 m_max_start=2 m_max_stop=1005"
                         " min=0 max=10000 min_start=1 min_stop=2 start=1 stop=10000"
-                        " progress=0 content=0 guard=0 fdebug=0"
                     )
             transfer.append(
-                f"PIO_D_ABORT run={run} sm={sm} count=25 words=257 min=0 max=257 partials=24"
-                " min_us=10 max_us=1000 min_start=1 min_stop=12 start=1 stop=1000 reuse=25 guard=0 fdebug=0"
+                f"PIO_D_ABORT run={run} sm={sm} count=25 min=0 max=257 partials=24"
+                " min_us=10 max_us=1000 min_start=1 min_stop=12 start=1 stop=1000"
             )
         transfer.append(f"PIO_D_END run={run} pass=1 start=0 end=20000000 stack_free=64 error=None")
     quarantine = [
-        "PIO_D_QUARANTINE_READY core=1 clk_hz=200000000",
-        "PIO_D_QUARANTINE sm=3 active=1 disabled=1 masked=1 terminal=2147483648 start=1 stop=1000 observed=1002 level=8 fdebug=0"
+        "PIO_D_QUARANTINE_READY clk_hz=200000000",
+        "PIO_D_QUARANTINE active=1 disabled=1 masked=1 terminal=2147483648 start=1 stop=1000 observed=1002 level=8 fdebug=0"
         " decision=Err(Quarantined(2147483648)) retry=Err(Recovering) held=1 claimed=1 fifo=1",
         "PIO_D_QUARANTINE_END pass=1 error=None",
     ]
@@ -65,11 +64,13 @@ class GateD(unittest.TestCase):
             ("max=10000", "max=10001"),
             ("b_max_start=1", "b_max_start=2"),
             ("min_us=10", "min_us=11"),
-            ("progress=0", "progress=1"),
-            ("content=0", "content=1"),
-            ("guard=0", "guard=1"),
+            ("count=25", "count=24"),
+            ("max=257", "max=258"),
+            ("partials=24", "partials=26"),
+            ("PIO_D_INIT", "PIO_D_INITIALIZED"),
+            ("clk_hz=200000000", "clk_hz=199999999"),
+            ("level=8", "level=7"),
             ("fdebug=0", "fdebug=1"),
-            ("reuse=25", "reuse=24"),
             ("held=1", "held=0"),
             ("observed=1002", "observed=1001"),
             ("PIO_D_QUARANTINE_END", "missing"),
@@ -93,8 +94,8 @@ class GateD(unittest.TestCase):
                             f" marker={0 if words == 257 else trial % 3} entry={0 if words == 257 else trial % 3}"
                             f" queued={1 if words == 257 else 1 + trial % 3}"
                             " start=1 stop=7 terminal=1073741824 prefix=1 en=128 status=0"
-                            " channel=7 capacity=16 reopens=1 pulls=0 quiet=100 empty=0 reuse_words=1"
-                            " sar=104 source=100 guard=0 fdebug=0 late=0 reuse=1"
+                            " channel=7 capacity=16 reopens=1 pulls=0 quiet=100 reuse_words=1"
+                            " sar=104 source=100"
                         )
                 for capacity in (8, 16):
                     for trial in range(50):
@@ -103,14 +104,14 @@ class GateD(unittest.TestCase):
                             f" entry={capacity} marker={capacity} queued={capacity}"
                             " channel=0 words=257 en=1 status=0 start=1 stop=213 terminal=1073741824"
                             " sar=104 source=100 reopens=1 pulls=24 quiet=100 reclaim_quiet=100"
-                            " empty=0 reuse_words=7 guard=0 fdebug=0 late=0 reuse=1"
+                            " reuse_words=7"
                         )
             for autopull in (0, 1):
                 disconnect.append(
-                    f"PIO_TX_RESTART run={run} sm=0 autopull={autopull} osr_checked={autopull}"
+                    f"PIO_TX_RESTART run={run} autopull={autopull}"
                     " start=1 stop=214 terminal=1073741824"
-                    " pulls=24 reopens=0 stale=29 entry=21 pc=21 empty=0 observed=1000"
-                    " echo=42 expected=42 refused=1 edges=0 guard=0 fdebug=0 reuse=1"
+                    " pulls=24 reopens=0 stale=29 entry=21 pc=21 observed=1000"
+                    " echo=42 expected=42"
                 )
             for kind, count in (("ref", 8), ("cal", 16), ("tx", 8)):
                 for up in (0, 1):
@@ -159,9 +160,9 @@ class GateD(unittest.TestCase):
                 ("prefix=1", "prefix=2"),
                 ("pulls=24", "pulls=0"),
                 ("reclaim_quiet=100", "reclaim_quiet=99"),
-                ("refused=1", "refused=0"),
                 ("echo=42", "echo=0"),
-                ("reuse=1", "reuse=0"),
+                ("observed=1000", "observed=999"),
+                ("quiet=100", "quiet=99"),
                 ("kind=tx up=0 trial=0 safe=1 level=0 pad=132 oe=32768 ctrl=0 edges=1048576",
                  "kind=tx up=0 trial=0 safe=1 level=0 pad=132 oe=32768 ctrl=0 edges=3145728"),
                 ("active=1 order=1", "active=1 order=0"),

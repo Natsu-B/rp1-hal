@@ -352,7 +352,7 @@ impl Fixture {
             reopens,
         } = proof;
         let autopull = u8::from(autopull);
-        log!("PIO_TX_RESTART run={run} sm=0 autopull={autopull} osr_checked={autopull} start={start} stop={stop} terminal={terminal} pulls={pulls} reopens={reopens} stale={stale} entry={entry} pc={pc} empty=0 observed={observed} echo={value} expected={expected} refused=1 edges=0 guard=0 fdebug=0 reuse=1\n").unwrap();
+        log!("PIO_TX_RESTART run={run} autopull={autopull} start={start} stop={stop} terminal={terminal} pulls={pulls} reopens={reopens} stale={stale} entry={entry} pc={pc} observed={observed} echo={value} expected={expected}\n").unwrap();
         Ok(token)
     }
 

@@ -408,7 +408,7 @@ impl Sample {
         } = proof;
         let tag = if full { "PIO_TX_FULL" } else { "PIO_TX_ABORT" };
         record(format_args!(
-            "{tag} run={run} seq={seq} sm={sm} channel={channel} capacity={capacity} words={n} trial={trial} start={start} stop={stop} terminal={terminal} prefix={prefix} marker={markers} en={enabled} status={status} dmac_data={data} sar={sar} source={source} entry={entry} reopens={reopens} pulls={pulls} queued={queued} quiet={quiet} empty=0 reclaim_quiet={reclaim_quiet} reuse_words={reuse_words} guard=0 fdebug=0 late=0 reuse=1"
+            "{tag} run={run} seq={seq} sm={sm} channel={channel} capacity={capacity} words={n} trial={trial} start={start} stop={stop} terminal={terminal} prefix={prefix} marker={markers} en={enabled} status={status} dmac_data={data} sar={sar} source={source} entry={entry} reopens={reopens} pulls={pulls} queued={queued} quiet={quiet} reclaim_quiet={reclaim_quiet} reuse_words={reuse_words}"
         ))
     }
 }

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Score the TX cancellation matrix and output-disconnect boots together."""
+"""Score the TX cancellation matrix and output-disconnect boots together.
+
+The firmware checks each stop's retained data, the reuse transfer, the guards and the FIFO debug
+flags itself and stops the run at the first failure, so a row exists only for a trial that
+passed them. The rows carry what the firmware read or measured.
+"""
 
 import sys
 from pathlib import Path
@@ -70,7 +75,7 @@ def verify(disconnect, matrix):
     matrix_ends = read_rows(matrix, True, sequence, aborts, full, restarts, pulses)
     assert sequence == {1: MATRIX_RECORDS, 2: MATRIX_RECORDS}, sequence
     print(f"PIO_TX_MATRIX_VERIFY run1={sequence[1]} run2={sequence[2]} checksum=fnv1a32")
-    stop_max = 0
+    stop_max = aborted = 0
     full_max = {8: 0, 16: 0}
     full_pulls = {8: [], 16: []}
     for run in (1, 2):
@@ -91,7 +96,8 @@ def verify(disconnect, matrix):
                     assert row["entry"] == row["marker"] and row["queued"] == row["marker"] + row["prefix"], row
                     assert row["reopens"] > 0 and row["pulls"] == 0, row
                     assert row["channel"] == 7 and row["capacity"] == 16 and row["reuse_words"] == 1, row
-                    check_reuse(row)
+                    assert row["quiet"] >= 100, row
+                    aborted += 1
                     if words == 257:
                         prefixes.append(row["prefix"])
             assert any(0 < prefix < 257 for prefix in prefixes), (run, sm, prefixes)
@@ -103,20 +109,15 @@ def verify(disconnect, matrix):
                     assert 0 < row["sar"] - row["source"] <= 257 * 4, row
                     assert row["entry"] == row["marker"] == capacity and row["pulls"] > 0, row
                     assert 0 <= row["queued"] <= capacity and row["reclaim_quiet"] >= 100, row
-                    assert row["reuse_words"] == 7, row
-                    check_reuse(row)
+                    assert row["reuse_words"] == 7 and row["quiet"] >= 100, row
                     full_pulls[capacity].append(row["pulls"])
         for autopull in (0, 1):
             row = restarts.pop((run, autopull))
             restart_stop = check_stop(row)
-            assert row["sm"] == 0 and row["pulls"] > 0 and 0 <= row["entry"] == row["pc"] < row["stale"] <= 31, row
-            assert row["osr_checked"] == autopull, row
-            assert row["refused"] == row["reuse"] == 1 and row["observed"] >= 1000, row
-            assert row["empty"] == row["edges"] == row["guard"] == row["fdebug"] == 0, row
-            assert row["echo"] == row["expected"], row
+            assert row["pulls"] > 0 and 0 <= row["entry"] == row["pc"] < row["stale"] <= 31, row
+            assert row["observed"] >= 1000 and row["echo"] == row["expected"], row
             print(f"PIO_TX_RESTART_VERIFY run={run} autopull={autopull} stop_us={restart_stop} "
-                  f"pulls={row['pulls']} observed_us={row['observed']} edges=0 "
-                  f"osr_checked={row['osr_checked']} reuse=1")
+                  f"pulls={row['pulls']} observed_us={row['observed']}")
         reference = [
             elapsed(row["rise_hi"], row["od_lo"]) - 1
             for row in (pulses.pop((run, "ref", 0, i)) for i in range(8))
@@ -150,11 +151,11 @@ def verify(disconnect, matrix):
                   f"od_bracket_max_us={max(brackets)} decay_upper_us={max(decay)} reference_lower_us={min(reference)} "
                   f"truncated_upper_us={max(widths, default=0)} pulls={min(pulls)}..{max(pulls)}")
     assert not (aborts or full or restarts or pulses), (aborts, full, restarts, pulses)
-    print(f"PIO_TX_VERIFY aborts=400 reopen_only=400 reuse=400 stop_max_us={stop_max}")
+    print(f"PIO_TX_VERIFY aborts={aborted} stop_max_us={stop_max}")
     for capacity, maximum in full_max.items():
         pulls = full_pulls[capacity]
-        print(f"PIO_TX_FULL_VERIFY capacity={capacity} aborts={len(pulls)} injected_pull={len(pulls)} "
-              f"reuse={len(pulls)} stop_max_us={maximum} pulls={min(pulls)}..{max(pulls)}")
+        print(f"PIO_TX_FULL_VERIFY capacity={capacity} aborts={len(pulls)} "
+              f"stop_max_us={maximum} pulls={min(pulls)}..{max(pulls)}")
 
 
 def check_stop(row):
@@ -162,11 +163,6 @@ def check_stop(row):
     assert stop <= 1000, row
     assert row["terminal"] & (DISABLED | DONE) and not row["terminal"] & ABORTED, row
     return stop
-
-
-def check_reuse(row):
-    assert row["quiet"] >= 100, row
-    assert row["empty"] == row["guard"] == row["fdebug"] == row["late"] == 0 and row["reuse"] == 1, row
 
 
 def check_pulse(row, up):

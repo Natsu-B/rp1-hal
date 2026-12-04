@@ -5,6 +5,11 @@ import re
 import sys
 from pathlib import Path
 
+# The firmware's TRIALS and ABORTS_PER_SM, and the length of an aborted transfer in words.
+TRIALS = 100
+ABORTS = 25
+ABORT_WORDS = 257
+
 
 def without_printk(output):
     # UART printk can interrupt a marker mid-field.
@@ -34,7 +39,7 @@ def measured_range(row, low, high, low_prefix, high_prefix):
 
 def read_records(output, markers):
     records = {}
-    for marker, body in re.findall(r"\bPIO_D_(\w+) ([^\n]*)", without_printk(output)):
+    for marker, body in re.findall(r"\bPIO_D_(\w+)([^\n]*)", without_printk(output)):
         if marker == "PLAT":
             continue
         assert marker in markers, (marker, body)
@@ -62,27 +67,29 @@ def verify(transfer, quarantine):
             assert row[field] == str(value), (key, field, row[field], value)
         return row
 
-    take(("INIT",), clocks=1, pio=1, dma=1, echo=1)
-    take(("READY",), core=1, clk_hz=200000000, divider="200:0", quantization_us=1, irq40="masked")
+    take(("INIT",))
+    take(("READY",), clk_hz=200000000)
     min_us = 10_000
     max_us = stop_max = 0
+    transfers = aborts = 0
     for run in (1, 2):
         end = take(("END", run), **{"pass": 1}, error="None")
         assert elapsed(int(end["start"]), int(end["end"])) < 30_000_000, end
         assert int(end["stack_free"]) > 0, end
         partials = 0
         for sm in range(4):
-            abort = take(("ABORT", run, sm), count=25, words=257, reuse=25, guard=0, fdebug=0)
-            assert 0 <= int(abort["min"]) <= int(abort["max"]) <= 257, abort
-            assert 0 <= int(abort["partials"]) <= 25, abort
+            abort = take(("ABORT", run, sm), count=ABORTS)
+            aborts += int(abort["count"])
+            assert 0 <= int(abort["min"]) <= int(abort["max"]) <= ABORT_WORDS, abort
+            assert 0 <= int(abort["partials"]) <= ABORTS, abort
             partials += int(abort["partials"])
             earliest, stop = measured_range(abort, "min_us", "max_us", "min_", "")
             assert 0 <= earliest <= stop <= 1_000, abort
             stop_max = max(stop_max, stop)
             for rx in (0, 1):
                 for words in (1, 7, 8, 9, 257):
-                    fifo = take(("FIFO", run, sm, rx, words), count=100, total_words=100 * words,
-                                progress=0, content=0, guard=0, fdebug=0)
+                    fifo = take(("FIFO", run, sm, rx, words), count=TRIALS)
+                    transfers += int(fifo["count"])
                     for key, prefix in (("blocked", "b"), ("masked", "m")):
                         low, high = measured_range(fifo, f"{key}_min", f"{key}_max",
                                                    f"{prefix}_", f"{prefix}_max_")
@@ -94,16 +101,16 @@ def verify(transfer, quarantine):
         assert partials > 0, ("no transfers stopped after a proper prefix", run)
     assert not records, records
     records = quarantine_records
-    take(("QUARANTINE_READY",), core=1, clk_hz=200000000)
-    lost = take(("QUARANTINE",), sm=3, active=1, disabled=1, masked=1, terminal=1 << 31,
+    take(("QUARANTINE_READY",), clk_hz=200000000)
+    lost = take(("QUARANTINE",), active=1, disabled=1, masked=1, terminal=1 << 31,
                 level=8, fdebug=0, decision="Err(Quarantined(2147483648))", retry="Err(Recovering)",
                 held=1, claimed=1, fifo=1)
     assert elapsed(int(lost["start"]), int(lost["stop"])) + 1 <= 1_000, lost
     assert elapsed(int(lost["start"]), int(lost["observed"])) - 1 >= 1_000, lost
     take(("QUARANTINE_END",), **{"pass": 1}, error="None")
     assert not records, records
-    print(f"PIO_D_VERIFY runs=2 transfers=8000 blocked=8000 masked=8000 aborts=200 "
-          f"reuse=200 quarantine=1 completion_us={min_us}..{max_us} stop_max_us={stop_max}")
+    print(f"PIO_D_VERIFY runs=2 transfers={transfers} aborts={aborts} "
+          f"completion_us={min_us}..{max_us} stop_max_us={stop_max}")
 
 
 if __name__ == "__main__":
