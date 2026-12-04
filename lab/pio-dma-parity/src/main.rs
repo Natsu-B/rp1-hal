@@ -894,7 +894,7 @@ fn quarantine<const SM: u8>(
     drop(lease);
     let claimed = matches!(pool.lease(0, 36), Err(Error::Busy));
     let fifo_held = tx.try_into_inner().is_err();
-    log!("PIO_D_QUARANTINE active={} disabled={} masked={} terminal={terminal} start={start} stop={stop} observed={observed} level={fifo} fdebug={fdebug} decision={decision:?} retry={retry:?} held={} claimed={} fifo={}\n",
+    log!("PIO_D_QUARANTINE sm={SM} active={} disabled={} masked={} terminal={terminal} start={start} stop={stop} observed={observed} level={fifo} fdebug={fdebug} decision={decision:?} retry={retry:?} held={} claimed={} fifo={}\n",
         u8::from(active), u8::from(disabled), u8::from(masked), u8::from(quarantined), u8::from(claimed), u8::from(fifo_held)).unwrap();
     check(
         active

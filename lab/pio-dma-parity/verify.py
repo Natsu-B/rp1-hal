@@ -102,7 +102,7 @@ def verify(transfer, quarantine):
     assert not records, records
     records = quarantine_records
     take(("QUARANTINE_READY",), clk_hz=200000000)
-    lost = take(("QUARANTINE",), active=1, disabled=1, masked=1, terminal=1 << 31,
+    lost = take(("QUARANTINE",), sm=3, active=1, disabled=1, masked=1, terminal=1 << 31,
                 level=8, fdebug=0, decision="Err(Quarantined(2147483648))", retry="Err(Recovering)",
                 held=1, claimed=1, fifo=1)
     assert elapsed(int(lost["start"]), int(lost["stop"])) + 1 <= 1_000, lost

@@ -40,7 +40,7 @@ def fixture():
         transfer.append(f"PIO_D_END run={run} pass=1 start=0 end=20000000 stack_free=64 error=None")
     quarantine = [
         "PIO_D_QUARANTINE_READY clk_hz=200000000",
-        "PIO_D_QUARANTINE active=1 disabled=1 masked=1 terminal=2147483648 start=1 stop=1000 observed=1002 level=8 fdebug=0"
+        "PIO_D_QUARANTINE sm=3 active=1 disabled=1 masked=1 terminal=2147483648 start=1 stop=1000 observed=1002 level=8 fdebug=0"
         " decision=Err(Quarantined(2147483648)) retry=Err(Recovering) held=1 claimed=1 fifo=1",
         "PIO_D_QUARANTINE_END pass=1 error=None",
     ]
@@ -72,6 +72,8 @@ class GateD(unittest.TestCase):
             ("level=8", "level=7"),
             ("fdebug=0", "fdebug=1"),
             ("held=1", "held=0"),
+            ("QUARANTINE sm=3", "QUARANTINE sm=2"),
+            ("QUARANTINE sm=3 ", "QUARANTINE "),
             ("observed=1002", "observed=1001"),
             ("PIO_D_QUARANTINE_END", "missing"),
         ):
