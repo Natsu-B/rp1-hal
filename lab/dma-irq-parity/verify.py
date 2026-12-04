@@ -103,7 +103,11 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
     stacks = {}
     times = {}
     cancels = {}
+    # Cancel rows in which no wait ended by IRQ40 happened: the stimulus is missing, which proves
+    # nothing either way. Counted and reported, never a failure.
     unproven = 0
+    # Runs whose longest request ACK reached the Drop bound. Each one fails the verification.
+    exceeded = []
     ready = 0
     for line in data.splitlines():
         if not line.startswith(PREFIXES):
@@ -228,12 +232,14 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
         )
         if run in times:
             high = times[run] * 1_000_000_000 // HZ
-            drop = "within" if high < DROP_ACK_US * 1_000 else "EXCEEDS"
-            unproven += drop != "within"
+            within = high < DROP_ACK_US * 1_000
+            if not within:
+                exceeded.append((run, high))
             print(
                 f"D_IRQ_ACK core={core} run={run} max_ns={high} "
-                f"{drop} the {DROP_ACK_US} us Drop bound"
+                f"{'within' if within else 'EXCEEDS'} the {DROP_ACK_US} us Drop bound"
             )
+    require(not exceeded, f"request ACK at or over the {DROP_ACK_US} us Drop bound (run, ns): {exceeded}")
     print(f"D_IRQ_RESULT core={core} suite={suite} pass=1 unproven={unproven}")
 
 

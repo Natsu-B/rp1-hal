@@ -188,11 +188,26 @@ class GateTests(unittest.TestCase):
         self.assertEqual(report, "D_IRQ_RESULT core=1 suite=recovery pass=1 unproven=0")
         missing = edit(none, "cancel", "async", wait=0, wake=0)
         self.assertTrue(self.check(missing, "recovery").endswith("unproven=2\n"))
-        slow = [line.replace("acks=100 max=800", "acks=100 max=4000") for line in none]
-        report = self.check(slow, "recovery")
-        self.assertIn("EXCEEDS the 20 us Drop bound", report)
-        self.assertTrue(report.endswith("unproven=2\n"))
         self.assertTrue(self.check(fixture("transfer")).endswith("unproven=0\n"))
+
+    def test_an_ack_at_or_over_the_drop_bound_fails(self):
+        # 200 MHz ticks: 3,999 are 19,995 ns, 4,000 are the 20 us bound itself.
+        lines = returns(fixture("recovery"), "wfe", irq=100)
+        report = self.check([line.replace("max=800", "max=3999") for line in lines], "recovery")
+        self.assertIn("max_ns=19995 within the 20 us Drop bound", report)
+        for ticks in (4000, 4001, 40000):
+            for runs in ("run=1 ", "run=2 ", "run="):
+                slow = [
+                    line.replace("max=800", f"max={ticks}") if line.startswith(f"D_IRQ_TIME core=1 {runs}") else line
+                    for line in lines
+                ]
+                with self.subTest(ticks=ticks, runs=runs), self.assertRaises(ValueError):
+                    self.check(slow, "recovery")
+        # A missing wait after a cancel does not hide an exceeded bound, and does not fail alone.
+        missing = edit(lines, "cancel", "async", wait=0, wake=0)
+        self.assertTrue(self.check(missing, "recovery").endswith("pass=1 unproven=2\n"))
+        with self.assertRaises(ValueError):
+            self.check([line.replace("max=800", "max=4000") for line in missing], "recovery")
 
     def test_times_are_required(self):
         lines = fixture("recovery")
