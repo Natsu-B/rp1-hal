@@ -1779,6 +1779,33 @@ mod tests {
     }
 
     #[test]
+    fn jump_table_edges_can_bypass_a_function_entry() {
+        let text = "00001000 <dispatch>:
+1000: cmp r2, #1
+1002: bhi 100c
+1004: tbh [pc, r2, lsl #1]
+1008: .word 0x00030002
+100c: bx lr
+100e: movw r0, #0x2000
+1012: movt r0, #0x1000
+1016: b.w 2008
+00002000 <logger>:
+2000: movw r0, #0x2000
+2004: movt r0, #0x1000
+2008: ldrex r1, [r0]
+200c: bx lr";
+        let read = |address| (address == 0x1008).then_some(0x0003_0002);
+        assert_eq!(check_exclusives(text, read).unwrap(), 1);
+
+        let unguarded = text.replace("1002: bhi 100c", "1002: nop");
+        let shared = text.replace("1012: movt r0, #0x1000", "1012: movt r0, #0x2000");
+        for rejected in [&unguarded, &shared] {
+            let error = check_exclusives(rejected, read).unwrap_err().to_string();
+            assert!(error.contains("exclusive at 0x00002008"), "{error}");
+        }
+    }
+
+    #[test]
     fn switch_index_bounds_survive_intervening_instructions() {
         for (op, word) in [
             ("tbb [pc, r2]", 0x0000_0502),
