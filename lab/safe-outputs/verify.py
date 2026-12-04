@@ -27,7 +27,7 @@ never PASS. The collisions' sweep is recomputed from their calibration rows.
 A bound is exercised by a row whose data could have broken it (EXERCISED: EN was high when the
 bound's interval began). A bound exercised by fewer rows than its minimum is UNPROVEN: named
 in `SAFE_VERIFY unproven=`, never claimed, and it does not turn a PASS into anything else
-(HW-BOUNDS §2). Prints one `SAFE_VERIFY` line per row kind and per bound, and
+(HW-BOUNDS.md §2.5). Prints one `SAFE_VERIFY` line per row kind and per bound, and
 `result=PASS|UNDECIDED|FAIL` last; exit 0 on PASS only.
 """
 import argparse
@@ -53,7 +53,7 @@ SCMI_FAILURE = re.compile(r"scmi.*(timed out|failed|error)|timeout waiting for a
 # After SAFE_SCMI_HOLD_END: the last stall's timeout (30 ms) and its line at 115200 Bd on a busy
 # console, with room.
 SCMI_TAIL_NS = 1_000_000_000
-# One sample of the observer loop, the TIMER read and the log path (µs). HW-BOUNDS §2.
+# One sample of the observer loop, the TIMER read and the log path (µs). HW-BOUNDS.md §1.
 SLACK_US = 50
 # rp1-hal's MONITOR_DELAY_BUDGET_US: the preparation time of the declaration assumes M below it.
 MONITOR_DELAY_BUDGET_US = 1_000

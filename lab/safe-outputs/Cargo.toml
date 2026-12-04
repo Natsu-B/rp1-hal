@@ -10,7 +10,7 @@ test = false
 bench = false
 
 [features]
-# One terminal stimulus per image, after the first arm (HW-BOUNDS: one boot each).
+# One terminal stimulus per image, after the first arm (HW-BOUNDS.md §0: one boot each).
 end-owner-panic = []
 end-owner-fault = []
 end-monitor-panic = []

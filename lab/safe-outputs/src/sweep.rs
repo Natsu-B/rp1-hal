@@ -1,12 +1,13 @@
-//! The trip delays of the collision rows (HW-BOUNDS §2): `AIMS` calibration trips well after
-//! the release place the release's tick against the ask; `SWEPT` trips then cover the stretch
+//! The trip delays of the collision rows (HW-BOUNDS.md §2.1): `AIMS` calibration trips well
+//! after the release place the release's tick against the ask; `SWEPT` trips then cover the stretch
 //! from one turn of the owner's capture loop before that tick's entry (a trip comes at the
 //! first turn after its delay) to the end of its release window.
 
 /// Calibration trips, 3S after asking: after the release, which comes 2S after the offer.
 pub const AIMS: u32 = 5;
 pub const AIM_DELAY_US: u32 = 15_000;
-/// Enough that the forecast hit rate (HW-BOUNDS §2) gives about twice the trips the row needs.
+/// Enough that the forecast hit rate (HW-BOUNDS.md §2.6) gives about twice the trips the row
+/// needs.
 pub const SWEPT: u32 = 150;
 /// Coprime to `SWEPT`: the order of the sweep visits every point once.
 const STRIDE: u32 = 17;

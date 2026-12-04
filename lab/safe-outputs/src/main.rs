@@ -1,4 +1,4 @@
-//! S1a lab: the safety outputs without a lease on the bench (`HW-BOUNDS.md` of the campaign).
+//! S1a lab: the safety outputs without a lease on the bench (`HW-BOUNDS.md`).
 //!
 //! The monitor runs on proc0's SysTick, the backstop on proc1's; proc1 owns `Safe` (GPIO13 EN,
 //! GPIO12 PWM). Both outputs loop back to GPIO22/23 through 1 kΩ; the core that is not stopped
@@ -63,7 +63,7 @@ const REPEATS: u32 = 20;
 const STOP_REPEATS: u32 = 3;
 /// The normal window's arms besides the first: plain ones, and as many released while proc1
 /// runs its collision capture, whose APB reads race the window as in the fault window's
-/// collisions. With the first arm, 41 windows give W_r (HW-BOUNDS §1).
+/// collisions. With the first arm, 41 windows give W_r (HW-BOUNDS.md §1).
 const NORMAL_ARMS: u32 = 20;
 const NORMAL_CONTENDED: u32 = 20;
 /// How long the monitor's ticks are timed before `platform::prepare` (at least four intervals
