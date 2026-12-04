@@ -10,7 +10,11 @@ RECOVERY = 100
 LIMIT = 50
 CASE_LIMIT = 30_000_000
 HZ = 200_000_000
-# Drop stops a request ACK that has not finished after this time.
+# Drop stops a request ACK that has not finished after this time. The D_IRQ_TIME rows held to
+# it time one path: the recovery image's RX0 probe, a PIO RX transfer on channel 0, from its
+# retirement step to IRQ40's read of the stopped ACK. The transfer image has no timing rows,
+# and the other ACKs (cancel, stop, fault, TX and two-channel rows) are only counted or fall
+# inside a retirement time, so the bound is not checked for them.
 DROP_ACK_US = 20
 
 # Stack that the worst interrupt nesting needs below any thread depth. Static upper bounds of the
@@ -115,7 +119,8 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
     # Cancel rows in which no wait ended by IRQ40 happened: the stimulus is missing, which proves
     # nothing either way. Counted and reported, never a failure.
     unproven = 0
-    # Runs whose longest request ACK reached the Drop bound. Each one fails the verification.
+    # Runs whose longest timed request ACK (the RX0 probe only) reached the Drop bound. Each one
+    # fails the verification.
     exceeded = []
     ready = 0
     for line in data.splitlines():

@@ -210,7 +210,11 @@ there), so two channels finishing together are not measured. In the `cancel-tx` 
 can also end when `try_cancel` itself completes the stop, so those rows include the stop API's
 return. It includes
 up to 20 µs in which the fixture's handler lets its observer read the status, so it is no
-product time. Both it and the ACK bound are SysTick cycles at an assumed 200 MHz. The unused
+product time. Both it and the ACK bound are SysTick cycles at an assumed 200 MHz. The ACK
+bound covers one path: the recovery image's RX0 probe, a PIO RX transfer on channel 0, timed
+from its retirement step to IRQ40's read of the stopped ACK, 100 trials per run. The verifier
+fails a run at Drop's 20 µs. The other ACKs (cancel, stop, fault, TX and two-channel rows) are
+only counted or fall inside a retirement time, so they are not held to 20 µs. The unused
 stack was at least 560 bytes on a proc1 owner (380 required) and 2,176 bytes on a proc0
 owner (1,020 required).
 
