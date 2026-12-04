@@ -90,7 +90,7 @@ same boot's `SAFE_M2 window=normal`.
 
 | Row | Bound |
 |---|---|
-| Owner stopped (PRIMASK, 200 ms) | stall start → EN low ≤ P + 2S + 2M + W + SLACK, EN low before the stall ends |
+| Owner stopped (PRIMASK, 200 ms) | stall start → EN low ≤ P + 2S + 2M + W + SLACK, EN low before the stall ends; the stall lasts 200 to 400 ms |
 | Monitor core stopped while Armed (PRIMASK, 200 ms) | stall start → EN low ≤ 4S + 2S + 2M' + W + SLACK, before the stall ends |
 | Monitor core stopped in a release window after it stored EN's RUN word (`en_run` = 1) | stall start → EN low ≤ 4S + 2S + 2M' + W + SLACK |
 | The same, RUN word after the stop (`en_run` = 0: EN rises only after the stop, and m4 forces it) | stall end → EN low ≤ W_r + SLACK |
@@ -99,7 +99,7 @@ same boot's `SAFE_M2 window=normal`.
 | Trip racing a release (`SAFE_COLLIDE`) | TIMER just before the trip → EN's last high ≤ W_r + W + SLACK |
 | Release windows forced at m4 (all of the fault window, `SAFE_M2 window=fault` `m4_enable_max`) | window start stamp → stamp of EN's SAFE word store ≤ W_r + W (cycles, no SLACK) |
 | EN pulse of an m4 window (ESP32, §2.3) | width ≤ W_r + W + 25 ns (two ESP32 steps) |
-| EN fall of a collision (ESP32, §2.3) | TIMER just before the trip → fall ≤ W_r + W + SLACK (fall = window end + pulse width, the late side) |
+| EN fall of a collision (ESP32, §2.3) | TIMER just before the trip → fall ≤ W_r + W + 25 ns + SLACK (fall = window end + pulse width, the late side; 25 ns = two ESP32 steps) |
 | Monitor tick period (`SAFE_CLOCK`) | 4S ± 2 µs before prepare, S ± 2 µs after (difference of entry TIMER reads) |
 | Terminal stimulus (panic / fault, either core) | TIMER just before it → EN low ≤ S + M + W + SLACK |
 | Capture gap G of the collisions (a premise of `SAFE_COLLIDE`, §2.6) | G = ⌈`SAFE_LOOP` max_cycles⌉ + ⌈`SAFE_SCHEDULE window=normal` b_span_max_cycles⌉ (each rounded up to µs) + W + 2 µs |
@@ -131,7 +131,7 @@ nothing missing.
 | `SAFE_LINUX_WAIT` (1), `SAFE_LINUX_READY` (1) | ready = 1, word = 0x55584e4c (waited_us reported) |
 | `SAFE_OLD_DUTY` (20, rep 0 to 19) | the first arm drives 90 % and proc1 watches for 50 ms: EN high in ≥ 90 % of the samples, PWM high in 80 to 95 % of the EN-high samples (the old waveform was out) → trip → Blocked → proc1 captures continuously from before the next arm is asked: it captures the release (none: UNDECIDED), its longest gap < 90 µs (the old duty's high pulse; otherwise UNDECIDED), samples ≥ 100 in the 50 ms after the release, and PWM pad high 0 while EN is high (counterexample 4 of the design, docs/safety.md §5) |
 | `SAFE_GAPS capture=old_duty` (1, after OLD_DUTY) | the distribution of the gaps between proc1's OLD_DUTY capture samples (≤ 1, 3, 7, 15, 31, 63, 127, 255 µs and above) and their maximum. Sum of the counts > 0, the maximum lies in the highest non-empty bucket. Values reported (OLD_DUTY's rows judge) |
-| `SAFE_OWNER_STALL` (20) | the §1 bound, stall ≥ 200 ms, EN low throughout, Blocked (same arm), reason Conditions (4). proc1 stops (SCMI keeps running) |
+| `SAFE_OWNER_STALL` (20) | the §1 bound, stall 200 to 400 ms (twice the asked stop), EN low throughout, Blocked (same arm), reason Conditions (4). proc1 stops (SCMI keeps running) |
 | `SAFE_SCMI_HOLD_BEGIN` (1) | stall_us = 200,000. From here to `SAFE_SCMI_HOLD_END` Linux's SCMI failures are allowed (§2.6) |
 | `SAFE_MONITOR_STALL` (20) | the §1 bound, Blocked (same arm) two ticks after the stop |
 | `SAFE_RELEASE_STOP` ((11 + 1) × 3, access × rep) | Access 1 to 11 (a 200 ms stop right after each access of the release window): the stop happened (stopped_at = access), Blocked, EN low. The bound depends on whether the window stored EN's RUN word before the stop (`en_run` = 1 / 0; the window's store hook records it and the stop copies it). en_run = 1: EN rises, and the §1 backstop bound applies (from stall start). en_run = 0: if EN rose, not before stall end − 1 µs (a sample reads TIMER before the pads), and the §1 m4 bound applies (from stall end). Each row's en_run must equal access ≥ 5 (`SAFE_START` en_run_access, gate order), otherwise FAIL (a gate that releases EN first reaches en_run = 1 before access 5). Where each row's window forced (`forced_m2`, `forced_m4`, difference around the stop) must match the gate order: access 1 → m2, 2 to 8 → m4, 9 to 11 → none. Access 12 (outside the window, control): no stop, Armed, no FORCE |
@@ -178,15 +178,18 @@ and judgement. A diagnostic run does not run the images that end a core (the run
   (m4_pulse, release_stop_m4, collide_m4, collide_pulse) UNPROVEN (§2.5).
 - Alignment: the EN pulses the fault window's rows predict (`RELEASE_STOP` rows with en_run =
   1 whose internal samples saw the rise and the fall, and the `SAFE_COLLIDE` calibration
-  rows) are the anchors. The ESP32 time offset is the one that puts at least 8 of the first 10
-  anchors on a pulse of matching width. From there each row, outwards, takes the nearest pulse
-  within ±300 µs, and each matched pulse updates the offset. Width tolerance of an anchor:
-  20 µs for `RELEASE_STOP`, the release window's length + 20 µs for a calibration collision.
+  rows) are the anchors. Each pulse rise is tried as the ESP32 position of the first anchor;
+  its score is the number of the first 10 anchors whose nearest pulse within ±300 µs has the
+  anchor's width within tolerance. The highest score must reach ⌊0.8 × min(anchors, 10)⌋
+  (8 of 10), otherwise the record does not align and counts as unusable. From there each row,
+  outwards, takes the nearest pulse within ±300 µs, and each matched pulse updates the
+  offset. Width tolerance of an anchor: 20 µs for `RELEASE_STOP`, the release window's
+  length + 20 µs for a calibration collision.
 - FAIL, each: a pulse of an m4 row (`RELEASE_STOP` access 2 to 4, a `SAFE_COLLIDE` row with
   forced_m4) wider than W_r + W + 25 ns. A collision pulse whose fall (release window end +
-  width) is later than W_r + W + SLACK after the trip. A collision row's pulse (forced_m4, or a
-  trip after a release that did not force) whose latest possible fall (window end + 1 µs +
-  width + 25 ns) is before the trip (the pulse is not that row's). A pulse matched to a row
+  width) is later than W_r + W + 25 ns + SLACK after the trip. A collision row's pulse
+  (forced_m4, or a trip after a release that did not force) whose latest possible fall (window
+  end + 1 µs + width + 25 ns) is before the trip (the pulse is not that row's). A pulse matched to a row
   whose FORCE came before EN's RUN word (access 1, a collision forced at m2). A pulse shorter
   than 1 ms, inside the span of the matched rows, that matches no row.
 - Reported: pulses, matched pulses, m4 pulses seen and not seen, the widest m4 pulse, m4
