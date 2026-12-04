@@ -132,7 +132,7 @@ FIELDS = {
     "MONITOR_STALL": "rep arm began ended fell state_at_resume next_state next_arm",
     "RELEASE_STOP": "access rep settled stopped_at en_run forced_m2 forced_m4 began ended en_rose rose fell en_high_now "
                     "state arm",
-    "COLLIDE": "n req delay_us aim_us lo_us hi_us seed offset_us arm asked_at trip_at observed_from observed_until "
+    "COLLIDE": "n req delay_us aim_us lo_us hi_us seed offset_us arm asked_at trip_at before_trip_at observed_from observed_until "
                "samples max_gap_us high_samples last_high_at release_ran release_entry release_end forced_m2 forced_m4 "
                "state arm_after",
     "UNACKED": "rep arm req over_at fell en_high_now began ended state state_arm reason",
@@ -350,6 +350,10 @@ def judge_collide(f, b, j):
         need(since(num(f, "release_end"), num(f, "release_entry")) >= 0, "release window: negative interval")
     need(since(trip_at, num(f, "asked_at")) >= num(f, "delay_us"), "trip before its delay")
     need(since(until, start) >= 0, "capture: negative interval")
+    before = num(f, "before_trip_at")
+    if since(trip_at, start) > 0:
+        need(since(before, start) >= 0 and since(trip_at, before) >= 0,
+             "the last sample before the trip outside the capture")
     if num(f, "high_samples"):
         need(since(num(f, "last_high_at"), start) >= 0 and since(until, num(f, "last_high_at")) >= 0,
              "last EN high outside the capture")
@@ -437,9 +441,11 @@ def forced_at(access):
     return "m4" if 2 <= access <= EN_RUN_ACCESS + 3 else None
 
 
-def en_high_at_trip(f):
-    """A collision row's capture saw EN high at or after its trip."""
-    return num(f, "high_samples") > 0 and since(num(f, "last_high_at"), num(f, "trip_at")) >= 0
+def en_high_when_tripped(f):
+    """A collision row's capture saw EN high at its last sample before the trip (or later). The
+    sampler is the core that trips: it has no sample from its trip's stamp to the end of its
+    FORCE, so an EN high that a racing release raised and m4 ended in between is the ESP32's."""
+    return num(f, "high_samples") > 0 and since(num(f, "last_high_at"), num(f, "before_trip_at")) >= 0
 
 
 # The bounds, the rows that exercise each (EN was high when the bound's interval began, so the
@@ -453,17 +459,18 @@ EXERCISED = {
     "monitor_stall": ("MONITOR_STALL", 5, lambda f: num(f, "arm") != 0 and since(num(f, "fell"), num(f, "began")) >= 0),
     "release_stop_backstop": ("RELEASE_STOP", 5, lambda f: num(f, "access") <= RELEASE_ACCESSES and num(f, "en_run")
                               and num(f, "en_rose")),
-    "release_stop_m4": ("RELEASE_STOP", 5, lambda f: num(f, "access") <= RELEASE_ACCESSES and not num(f, "en_run")
-                        and num(f, "en_rose")),
-    "collide": ("COLLIDE", 5, lambda f: en_high_at_trip(f)),
-    "collide_m4": ("COLLIDE", 5, lambda f: num(f, "forced_m4") and en_high_at_trip(f)),
+    "collide": ("COLLIDE", 5, en_high_when_tripped),
     "unacked": ("UNACKED", 5, lambda f: num(f, "arm") != 0),
     "end": ("END_RESULT", 1, lambda f: num(f, "ended_core") in (0, 1)),
     # The fault window's m4 windows, inside RP1 (SAFE_M2 window=fault forced_m4).
     "m4_window": ("M2", 5, None),
-    # The same windows' EN pulses as the ESP32 saw them, and the collisions whose EN the ESP32
-    # saw high at the trip (judge_pulses).
+    # The same windows' EN pulses as the ESP32 saw them (judge_pulses): all, those of the stops
+    # before EN's RUN store, those of the collisions that forced at m4, and every collision
+    # whose release came before its trip's report (EN high after the trip began). The m4 pulses
+    # last 0.4-2 us; proc1's samples are about 10 us apart, so only the ESP32 sees each one.
     "m4_pulse": ("ESP32", 5, None),
+    "release_stop_m4": ("ESP32", 5, None),
+    "collide_m4": ("ESP32", 5, None),
     "collide_pulse": ("ESP32", 5, None),
 }
 
@@ -1002,8 +1009,15 @@ def judge_pulses(rows, bounds, text):
     then row by row. Each m4 pulse must be no wider than W_r + W; a collision's pulse must end
     within W_r + W + SLACK of its trip, its rise taken at the end of the release window (it
     rose inside it); no pulse may come where a window forced before EN's RUN store, and no
-    short pulse may be one no row explains."""
-    none = {"m4_pulse": 0, "collide_pulse": 0}
+    short pulse may be one no row explains.
+
+    A collision whose window forced at m4 (`m4`) or ended before the trip's report landed
+    (`release`) had EN high after its trip began, whatever the stamps say: the window stored EN's
+    RUN word before its m4 reads, the report landed after the trip's stamp, and EN falls only at
+    the trip's FORCE (after its report) or at m4 (after the report was read). So a seen pulse of
+    such a row exercises the collision bound; its end, at most `release_end` + width, must not
+    come before the trip (else the pulse is not this row's)."""
+    none = {"m4_pulse": 0, "release_stop_m4": 0, "collide_m4": 0, "collide_pulse": 0}
     pulses, why = esp_pulses(text)
     if why:
         return [f"SAFE_VERIFY esp32 unusable: {why}"], [], none, why
@@ -1025,7 +1039,8 @@ def judge_pulses(rows, bounds, text):
         return [f"SAFE_VERIFY esp32 no alignment: {score(offset)} of {min(len(anchors), 10)} anchors"], [], none, "no alignment"
     limit_ns = (bounds.wr_cycles + bounds.w_cycles) * 1000 / CYCLES_PER_US + ESP_WIDTH_NS
     collide_ns = limit_ns + SLACK_US * 1000
-    used, failures, widths, unseen, collided = set(), [], [], 0, 0
+    used, failures, widths, unseen = set(), [], [], 0
+    seen = {"release_stop_m4": 0, "collide_m4": 0, "collide_pulse": 0}
     # Outwards from the first anchor, each match moving the offset: the clocks drift apart by
     # less than MATCH_NS between neighbouring rows.
     timed = sorted(((since(at, base) * 1000, kind, f) for at, kind, f in events), key=lambda e: e[0])
@@ -1052,11 +1067,16 @@ def judge_pulses(rows, bounds, text):
             widths.append(pulses[hit][1])
             if pulses[hit][1] > limit_ns:
                 failures.append(f"m4 pulse {pulses[hit][1]:.0f} ns > W_r + W {limit_ns:.0f} ns at {where}")
+            if "access" in f and not num(f, "en_run"):
+                seen["release_stop_m4"] += 1
         if hit is not None and kind in ("m4", "release") and "trip_at" in f:
             width = pulses[hit][1]
+            # release_end is read after the window's end; both stamps are whole µs.
             latest = since(num(f, "release_end"), num(f, "trip_at")) * 1000 + width
-            earliest = since(num(f, "release_entry"), num(f, "trip_at")) * 1000 + width
-            collided += earliest >= 0
+            if latest + 1000 + ESP_WIDTH_NS <= 0:
+                failures.append(f"EN fell {-latest:.0f} ns before the trip at {where}")
+            seen["collide_pulse"] += 1
+            seen["collide_m4"] += kind == "m4"
             if latest > collide_ns:
                 failures.append(f"EN fell up to {latest:.0f} ns after the trip > W_r + W + SLACK at {where}")
     first = min(at for at, _, _, _ in matched) - MATCH_NS
@@ -1065,8 +1085,9 @@ def judge_pulses(rows, bounds, text):
     failures += [f"EN pulse of {width:.0f} ns that no row explains" for _, width in stray[:5]]
     out = [f"SAFE_VERIFY esp32 pulses={len(pulses)} events={len(events)} matched={len(used)} m4_seen={len(widths)} "
            f"m4_unseen={unseen} m4_width_max_ns={max(widths, default=0):.0f} limit_ns={limit_ns:.0f} stray={len(stray)} "
-           f"collide_high_at_trip={collided}"]
-    return out, failures, {"m4_pulse": len(widths), "collide_pulse": collided}, None
+           f"release_stop_m4_seen={seen['release_stop_m4']} collide_m4_seen={seen['collide_m4']} "
+           f"collide_high_at_trip={seen['collide_pulse']}"]
+    return out, failures, {"m4_pulse": len(widths), **seen}, None
 
 
 def nearest(pulses, ns, within):

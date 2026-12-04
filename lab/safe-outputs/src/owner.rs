@@ -247,7 +247,7 @@ fn time_turn(turn: &mut dyn FnMut()) -> u32 {
 }
 
 /// `OP_ARM_TRIP`: ask, trip `delay_us` after asking, keep sampling for `COLLIDE_WATCH_US`.
-fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32; 12] {
+fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32; RESULT_WORDS] {
     let releases = &lab::STATS.releases;
     let windows = releases.windows.load(Relaxed);
     let mut en = EnCapture::new();
@@ -263,7 +263,9 @@ fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32
                 asked = Some((arm, now_us()));
             }
             Some((arm, at)) if since(at) >= delay_us => {
-                tripped = Some((arm, at, trip(safe)));
+                // The sample of this turn: whether EN was high when the trip began.
+                let before = en.last;
+                tripped = Some((arm, at, before, trip(safe)));
                 // Only gaps from the last sample before the trip on can hide a late EN high;
                 // the turn that asked is longer than the loop's own.
                 en.max_gap_us = 0;
@@ -272,8 +274,8 @@ fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32
             _ => {}
         }
     }
-    let Some((arm, asked_at, trip_at)) = tripped else {
-        return [0; 12];
+    let Some((arm, asked_at, before_trip_at, trip_at)) = tripped else {
+        return NO_RESULT;
     };
     // Until a sample is stamped COLLIDE_WATCH_US after the trip: the turn's sample comes before
     // its service, so a loop on the time after the turn ends a few µs short.
@@ -295,6 +297,7 @@ fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32
         arm,
         asked_at,
         trip_at,
+        before_trip_at,
         en.from,
         en.last,
         en.samples,

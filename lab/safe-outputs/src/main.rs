@@ -605,7 +605,7 @@ impl Rows {
             seed: 0,
         });
         log!(
-            "SAFE_COLLIDE n={n} req={seq} delay_us={delay} aim_us={} lo_us={} hi_us={} seed={} offset_us={offset} arm={} asked_at={} trip_at={} observed_from={} observed_until={} samples={} max_gap_us={} high_samples={} last_high_at={} release_ran={} release_entry={} release_end={} forced_m2={} forced_m4={} state={} arm_after={}\n",
+            "SAFE_COLLIDE n={n} req={seq} delay_us={delay} aim_us={} lo_us={} hi_us={} seed={} offset_us={offset} arm={} asked_at={} trip_at={} before_trip_at={} observed_from={} observed_until={} samples={} max_gap_us={} high_samples={} last_high_at={} release_ran={} release_entry={} release_end={} forced_m2={} forced_m4={} state={} arm_after={}\n",
             plan.aim,
             plan.lo,
             plan.hi,
@@ -622,6 +622,7 @@ impl Rows {
             capture[9],
             capture[10],
             capture[11],
+            capture[12],
             r.forced_m2.load(Relaxed).wrapping_sub(m2),
             r.forced_m4.load(Relaxed).wrapping_sub(m4),
             s.state as u32,

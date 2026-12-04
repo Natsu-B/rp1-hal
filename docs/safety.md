@@ -224,4 +224,13 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 | rp1-build `safety::tests` | 表の生成（EN 先頭、FUNCSEL、pad）、E7 の拒否（出力 5 本を含む）、生成コード、宣言の無い時の 1 行、生成した試験用のコードが最新であること |
 | rp1-rt `with_safety_the_state_goes_through_the_hook_after_the_details` | hook の位置（詳細の後、STATE の store を hook が持つ） |
 | `lab/safe-outputs/static_check.py`（CI の firmware 行） | handler・そこから呼ぶ関数・表・行の配置、常駐部の外への分岐、間接分岐 |
-| 実機 `lab/safe-outputs`（測定 2 と刺激）、`lab/safe-outputs-early`（prepare の前の arm） | §5 の UNKNOWN の値と各行の上限。全行の像の診断 1 boot が PASS（2026-12-04、RP1 の中の観測だけ。m4 の窓の EN のパルスは見えていない）。counted の boot、`safe-outputs-early`、prepare の前の tick の行、ESP32 での EN のパルスの観測は**未実行** |
+| 実機 `lab/safe-outputs`（測定 2 と刺激）、`lab/safe-outputs-early`（prepare の前の arm） | §5 の UNKNOWN の値と各行の上限。診断の boot（HW、2026-12-04）: 全行の像は 2 回 PASS（2 回目は ESP32 の記録つき。衝突と m4 の停止の上限は当時の数え方の誤りで UNPROVEN、下）、early の像は 1 回 FAIL（行の前提の誤り: 監視の最初の tick の前の `Off` を「Blocked(None) 以外」に数えた。`Off` では何も提示・release されない）。counted の boot は**未実行** |
+
+**trip と release の同時の上限をどう観測するか**: 競合する 2 者は RP1 の 2 つの core（trip する owner と、PRIMASK 内で release する監視）なので、その間 RP1 の中に
+EN を標本する core が無い。trip する core の標本は trip の直前の 1 つ（stamp の数 µs 前）と、自分の FORCE が終わった後のものだけで、標本の間隔は約 10 µs。
+m4 で終わる EN のパルス（HW で 0.4〜2 µs）はその間に収まり、RP1 の中からはほぼ見えない。そのため、競合の行（`collide_m4`、`collide_pulse`）と、
+m2〜m4 で監視を止めた release の m4 のパルス（`release_stop_m4`）は、EN（GPIO13）に繋いだ ESP32 の入力（12.5 ns）で数える。RP1 の中の標本で数えるのは、
+trip の直前の標本で EN が high だった行（`collide`、標本の分解能）だけ。ESP32 のパルスがその行の「trip の後まで high だった EN」と言える理由: m4 で FORCE した窓は、
+m2 では報告を見ず m4 で見たので、RUN の store は m4 の読みより前。EN が下がるのは trip の FORCE（報告の後）か m4 の FORCE（報告を読んだ後）で、報告は trip の stamp の後に着く。
+報告が m4 の後に着いた窓（`release`）でも、EN を下げるのは trip の FORCE。だから見えたパルスの終わりは trip の始まりより後で、上限 W_r + W + SLACK の対象になる。
+ESP32 の記録が使えない boot では、この 3 つは UNPROVEN で、PASS はこの上限について何も言わない。

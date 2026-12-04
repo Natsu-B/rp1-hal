@@ -29,7 +29,7 @@ pub struct Mailbox {
 }
 unsafe impl rp1_proto::SharedSafe for Mailbox {}
 /// The words of a request's result.
-pub const RESULT_WORDS: usize = 12;
+pub const RESULT_WORDS: usize = 13;
 /// The result of a request that did not finish in time.
 pub const NO_RESULT: [u32; RESULT_WORDS] = [0; RESULT_WORDS];
 #[shared]
@@ -63,9 +63,10 @@ pub const OP_PRESENT: u32 = 7;
 /// result `[arm, rose, samples, out_with_en, max_gap_us, rise_at]`.
 pub const OP_CAPTURE_NEXT: u32 = 8;
 /// Ask for the next offer and trip `arg` µs after asking, sampling EN from before asking until
-/// `COLLIDE_WATCH_US` after the trip: result `[arm, asked_at, trip_at, observed_from,
-/// observed_until, samples, max_gap_us (from the last sample before the trip on), high_samples,
-/// last_high_at, release_ran, release_entry, release_end]` (whether a release window ran, its tick's entry and its end, TIMER µs).
+/// `COLLIDE_WATCH_US` after the trip: result `[arm, asked_at, trip_at, before_trip_at (the last
+/// sample before the trip), observed_from, observed_until, samples, max_gap_us (from that sample
+/// on), high_samples, last_high_at, release_ran, release_entry, release_end]` (whether a release
+/// window ran, its tick's entry and its end, TIMER µs).
 pub const OP_ARM_TRIP: u32 = 9;
 /// `OP_ARM_TRIP` for the normal window: its capture's gaps are not the collisions'.
 pub const OP_ARM_CONTENDED: u32 = 13;
