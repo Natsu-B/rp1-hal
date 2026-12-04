@@ -4,10 +4,11 @@ address outside the write set.
 
 usage: static_check.py ELF [--objdump TOOL] [--nm TOOL]
 
-Disassembles the image (arm-none-eabi-objdump) and resolves the target of every store by a
-forward data flow over each function: constants (movw / movt, literal loads, adr, add / sub),
-the stack pointer and the slots of the function's own frame, and the pointer arguments that all
-direct callers pass. Each store is then judged by the function that holds it:
+Disassembles the image (arm-none-eabi-objdump) and resolves stores within the bounds of each
+ELF function symbol. A missing function size fails the check. The forward data flow tracks
+constants (movw / movt, literal loads, adr, add / sub), the stack pointer and frame slots,
+and the pointer arguments that all direct callers pass. Each store is then judged by the
+function that holds it:
 
 - `w::*` (the write set, README.md): exactly one store each, to its own row's address.
 - probe functions (every other function of this crate): only the stack, the crate's own
@@ -140,19 +141,28 @@ class NoElf:
         return None
 
 
-def functions(disassembly):
-    """name -> [(address, mnemonic, operands, comment)], data lines (`.word`) included."""
-    result, current = {}, None
+def functions(disassembly, sizes):
+    """Return bounded disassembly by function (including data lines) and any size failures."""
+    result, failures, current = {}, [], None
     for line in disassembly.splitlines():
         head = re.match(r"^([0-9a-f]{8}) <(.+)>:$", line)
         if head:
-            current = result.setdefault(head[2], [])
+            start, name = int(head[1], 16), head[2]
+            size = sizes.get((start, name), 0)
+            current = None
+            if size:
+                current = result.setdefault(name, [])
+                end = start + size
+            else:
+                failures.append(f"MISSING_FUNCTION_SIZE {start:08x} {name}")
             continue
         insn = re.match(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$", line)
         if insn and current is not None:
-            operands, _, comment = insn[3].partition("@")
-            current.append((int(insn[1], 16), insn[2], operands.strip(), comment.strip()))
-    return result
+            address = int(insn[1], 16)
+            if start <= address < end:
+                operands, _, comment = insn[3].partition("@")
+                current.append((address, insn[2], operands.strip(), comment.strip()))
+    return result, failures
 
 
 def split_operands(text):
@@ -454,7 +464,7 @@ def main():
             [args.objdump, "-d", "-C", "--no-show-raw-insn", args.elf], check=True, capture_output=True, text=True
         ).stdout
         nm = subprocess.run([args.nm, "-C", "-S", args.elf], check=True, capture_output=True, text=True).stdout
-    symbols, statics = {}, []
+    symbols, sizes, statics = {}, {}, []
     for line in nm.splitlines():
         f = line.split(None, 3)
         if len(f) == 3 and re.fullmatch(r"[0-9a-f]{8}", f[0]):
@@ -462,6 +472,7 @@ def main():
         elif len(f) == 4 and re.fullmatch(r"[0-9a-f]{8}", f[1]):
             addr, size, kind, name = int(f[0], 16), int(f[1], 16), f[2], f[3]
             symbols[name] = addr
+            sizes[addr, name] = size
             if kind in "dDbB" and name.startswith(CRATE) and not name.startswith(CRATE + "rp1::"):
                 statics.append((addr, addr + size, name[len(CRATE):]))
     vectors1 = symbols["__vectors1"]
@@ -483,7 +494,8 @@ def main():
     def static(address):
         return next((name for lo, hi, name in statics if lo <= address < hi), None)
 
-    funcs = {name: Function(name, insns) for name, insns in functions(dis).items() if insns}
+    disassembled, failures = functions(dis, sizes)
+    funcs = {name: Function(name, insns) for name, insns in disassembled.items() if insns}
 
     def own(name):
         return name.lstrip("<").startswith(CRATE) or name in ENTRIES
@@ -529,7 +541,7 @@ def main():
         if not changed:
             break
 
-    lines, failures, found = [], [], set()
+    lines, found = [], set()
     stores_of = {}
 
     def judge(k, s, f, target, note, where):

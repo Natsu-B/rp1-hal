@@ -407,16 +407,20 @@ DIS = """
 20000142:\tstr\tr1, [r0, #0]
 20000144:\tbx\tlr
 """
-NM = """20000200 T __vectors1
+NM = """20000100 0000000e t scmi_relay_probe::w::wa_set
+20000110 00000018 t scmi_relay_probe::main1
+20000140 00000006 t scmi_relay_probe::helper
+20000200 T __vectors1
+20000500 0000000e t rp1_hal::x
 20007000 00000008 d scmi_relay_probe::WORDS
 """
 
 
 class StaticCheck(unittest.TestCase):
-    def check(self, dis):
+    def check(self, dis, nm=NM):
         with tempfile.TemporaryDirectory() as d:
             Path(d, "dis").write_text(dis)
-            Path(d, "nm").write_text(NM)
+            Path(d, "nm").write_text(nm)
             r = subprocess.run([sys.executable, str(LAB / "static_check.py"), "-", "--disassembly", str(Path(d, "dis")),
                                 "--symbols", str(Path(d, "nm"))], capture_output=True, text=True)
         return r.returncode, r.stdout
@@ -428,6 +432,24 @@ class StaticCheck(unittest.TestCase):
         self.assertIn("PROBE_STATIC WORDS 0x20007004", out)
         self.assertNotIn("UNRESOLVED", out)
         self.assertEqual(out.count("FAIL ROW_WITHOUT_STORE"), 15)
+
+    def test_ignores_fill_but_refuses_unknown_stores_inside_the_symbol(self):
+        padded = DIS.replace(
+            "\n20000140 <", "\n20000128:\tbmi.n\t20000118 <scmi_relay_probe::main1+0x8>\n20000140 <",
+        )
+        self.assertEqual(self.check(padded), self.check(DIS))
+
+        bad = padded.replace("str\tr1, [r4, #4]", "str\tr1, [r3, #4]")
+        rc, out = self.check(bad)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL UNRESOLVED 2000011c main1: str r1, [r3, #4]", out)
+
+    def test_refuses_a_function_without_a_positive_symbol_size(self):
+        for size in ("", "00000000 "):
+            with self.subTest(size=size):
+                rc, out = self.check(DIS, NM.replace("00000018 ", size))
+                self.assertEqual(rc, 1)
+                self.assertIn("FAIL MISSING_FUNCTION_SIZE 20000110 scmi_relay_probe::main1", out)
 
     def test_refuses_a_register_store_in_a_probe_function(self):
         bad = DIS.replace("movt\tr4, #8192\t@ 0x2000", "movt\tr4, #16397\t@ 0x400d").replace(
