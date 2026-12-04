@@ -282,19 +282,6 @@ enum Op {
     /// LB2 end: ICER1, ICPR1, vector 73 back.
     DisarmLine57,
 }
-const OPS: [Op; 10] = [
-    Op::Begin,
-    Op::Nvic,
-    Op::ClearRead,
-    Op::ReadIspr0,
-    Op::Control,
-    Op::ArmLine1,
-    Op::DisarmLine1,
-    Op::ArmLine57,
-    Op::Pend57,
-    Op::DisarmLine57,
-];
-
 /// RESULT of the Arm ops.
 const ARM_OK: u32 = 0;
 const ARM_VTOR: u32 = 1;
@@ -327,9 +314,10 @@ fn vector_is_default(irq: u32, read: Access, original: unsafe extern "C" fn()) -
 }
 
 #[inline(never)]
-fn run_op(op: Op, arg: u32) -> u32 {
+fn run_op(op: u32) -> u32 {
+    // Dispatch on the wire opcode so the jump table has a local bounds check.
     match op {
-        Op::Begin => {
+        value if value == Op::Begin as u32 => {
             // One store per word, so that the static check resolves each address.
             STARTED.store(0, Relaxed);
             DONE.store(0, Relaxed);
@@ -346,7 +334,7 @@ fn run_op(op: Op, arg: u32) -> u32 {
             H57_UNEXPECTED.store(0, Relaxed);
             0
         }
-        Op::Nvic => {
+        value if value == Op::Nvic as u32 => {
             let reads = [
                 (Access::ReadIser0, ISER0),
                 (Access::ReadIser1, ISER1),
@@ -360,18 +348,18 @@ fn run_op(op: Op, arg: u32) -> u32 {
             }
             0
         }
-        Op::ClearRead => {
-            clear_line(arg);
+        value if value == Op::ClearRead as u32 => {
+            clear_line(ARG.load(Relaxed));
             read_ispr0()
         }
-        Op::ReadIspr0 => read_ispr0(),
-        Op::Control => {
-            clear_line(arg);
+        value if value == Op::ReadIspr0 as u32 => read_ispr0(),
+        value if value == Op::Control as u32 => {
+            clear_line(ARG.load(Relaxed));
             let start = now();
             while now().wrapping_sub(start) < CONTROL_US {}
             read_ispr0()
         }
-        Op::ArmLine1 => {
+        value if value == Op::ArmLine1 as u32 => {
             let check = vector_is_default(1, Access::ReadVector17, __rp1_p1_IO_BANK1);
             if check != ARM_OK {
                 return check;
@@ -384,7 +372,7 @@ fn run_op(op: Op, arg: u32) -> u32 {
             dsb_isb();
             ARM_OK
         }
-        Op::DisarmLine1 => {
+        value if value == Op::DisarmLine1 as u32 => {
             access(Access::Icer0, w::wn_icer0);
             dsb_isb();
             access(Access::Icpr0, w::wn_icpr0_line1);
@@ -394,7 +382,7 @@ fn run_op(op: Op, arg: u32) -> u32 {
             dsb_isb();
             0
         }
-        Op::ArmLine57 => {
+        value if value == Op::ArmLine57 as u32 => {
             let check = vector_is_default(57, Access::ReadVector73, __rp1_p1_PROC_MISC);
             if check != ARM_OK {
                 return check;
@@ -410,7 +398,7 @@ fn run_op(op: Op, arg: u32) -> u32 {
             dsb_isb();
             ARM_OK
         }
-        Op::Pend57 => {
+        value if value == Op::Pend57 as u32 => {
             let before = H57_ENTRIES.load(Acquire);
             ARMED.store(1, Release);
             access(Access::Ispr1, w::wc_ispr1);
@@ -424,7 +412,7 @@ fn run_op(op: Op, arg: u32) -> u32 {
             }
             1
         }
-        Op::DisarmLine57 => {
+        value if value == Op::DisarmLine57 as u32 => {
             access(Access::Icer1, w::wc_icer1);
             dsb_isb();
             access(Access::Icpr1, w::wc_icpr1);
@@ -434,6 +422,7 @@ fn run_op(op: Op, arg: u32) -> u32 {
             dsb_isb();
             0
         }
+        _ => u32::MAX,
     }
 }
 
@@ -451,10 +440,7 @@ fn main1(_core: Proc1, _p: rp1::Proc1Resources) -> ! {
             continue;
         }
         last = seq;
-        let result = match OPS.iter().find(|op| **op as u32 == request & 0xff) {
-            Some(op) => run_op(*op, ARG.load(Relaxed)),
-            None => u32::MAX,
-        };
+        let result = run_op(request & 0xff);
         RESULT.store(result, Relaxed);
         RESPONSE.store(seq, Release);
         rp1_rt::send_event();
