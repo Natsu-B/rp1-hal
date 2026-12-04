@@ -8,12 +8,12 @@
 //!   no `memcpy`/`memset` and no Rust reference into a mapping ever exists;
 //! - "reader-local" placement: each side only *writes* the peer's memory and only *reads*
 //!   its own. A ring is split into `data` (slots, `head`, `dropped`; local to the reader)
-//!   and `ctrl` (`tail`, `waiting`; local to the writer). Each endpoint keeps a private
+//!   and `ctrl` (`tail` and wake words; local to the writer). Each endpoint keeps a private
 //!   shadow of the index it owns and reads the remote copy only once, in `attach`;
 //! - no exclusive (LDREX/STREX) or RMW access; every shared word has a single writer.
 //!
 //! This module holds the layout constants; the mapping accessors are in `access`, the ring
-//! ends in `ring`, the sleep/notify handshake in `wait`, and the newest-value region
+//! ends in `ring`, the sleep/notify handshake in `wake`, and the newest-value region
 //! (feature `unstable-latest`) in `latest`.
 mod access;
 mod block;
@@ -23,19 +23,27 @@ mod latest;
 mod ring;
 #[cfg(test)]
 pub(crate) mod tests;
-mod wait;
 pub mod wake;
 
 pub use access::{copy_from_mapping, copy_to_mapping};
 pub use block::{Block, BlockReader, BlockWriter};
-pub use header::{Header, HeaderInit, HeaderInitV2, HeaderV2};
+pub use header::{Header, HeaderInit};
 #[cfg(any(test, feature = "unstable-latest"))]
 pub use latest::{
     LATEST_MAX, LATEST_READ_MAX, LatestRx, LatestTx, ReadError, Snapshot, latest_size,
     latest_stride,
 };
 pub use ring::{Overflow, RingRx, RingTx};
-pub use wait::{Progress, Wait, Waiter, wait_any_with};
+
+/// What a bounded drain left behind.
+#[must_use = "on `More` the ring is not armed: drain again (or raise the doorbell)"]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Progress {
+    /// Empty and armed: the next message makes the writer notify.
+    Idle,
+    /// The budget was used up. Messages may remain and the ring is NOT armed.
+    More,
+}
 
 /// DDR region header (one per reservation, at offset 0).
 pub const HEADER_SIZE: usize = 64;
@@ -53,12 +61,6 @@ pub const DROPPED: usize = 64;
 pub const TAIL: usize = 0;
 /// `ctrl`: times `tail` wrapped past `u32::MAX` (`overflow = overwrite`).
 pub const TAIL_HI: usize = 4;
-/// `ctrl`: the reader's sleep counter (protocol.md §2.3). Odd = asleep and wants a
-/// notification, even = awake. Only the reader writes it, adding 1 at every transition, so
-/// consecutive sleeps have different values and the writer notifies at most once per sleep.
-/// The counter wraps after 2^31 sleeps: a sleep may then reuse the odd value the writer
-/// notified last and get no notification; the reader's bounded re-check covers that.
-pub const WAITING: usize = 64;
 /// Slot word 1 bit: the writer is rewriting this slot (`overflow = overwrite`).
 const BUSY: u32 = 1 << 16;
 

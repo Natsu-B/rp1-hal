@@ -1,4 +1,4 @@
-//! Exhaustive interleaving model of the handshake (protocol.md §2.3) on the real code.
+//! Exhaustive interleaving model of the ticket handshake (protocol.md §10) on the real code.
 //!
 //! Each side's stores into the peer's memory are posted: the writer writes a private copy
 //! of `data` and the reader a private copy of `ctrl` (`shadow`); a store reaches the peer's
@@ -11,7 +11,7 @@
 //! reading back through its own window lands all of them (a non-posted read does not pass
 //! earlier posted writes). A depth-first search over these choices and over which side
 //! runs visits every schedule. The doorbell models the Linux -> RP1 notification: a level
-//! that a writer sets and the reader's handler clears.
+//! that a writer sets.
 extern crate std;
 use std::cell::RefCell;
 use std::sync::{Arc, Condvar, Mutex};
@@ -75,8 +75,6 @@ impl Path {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Sleep {
     No,
-    /// Until every other side has finished.
-    UntilDone,
     /// Until the doorbell is set (or every other side has finished).
     Doorbell,
 }
@@ -87,7 +85,7 @@ struct State {
     done: Vec<bool>,
     /// The address a parked side loads first when it runs.
     next_load: Vec<Option<usize>>,
-    /// The doorbell force (protocol P4): a level, set by `raise` and kept until `ack`.
+    /// The doorbell force (protocol P4): a level, set by `raise`.
     doorbell: bool,
 }
 impl State {
@@ -98,7 +96,6 @@ impl State {
         self.parked[t]
             && match self.sleep[t] {
                 Sleep::No => true,
-                Sleep::UntilDone => self.others_done(t),
                 Sleep::Doorbell => self.doorbell || self.others_done(t),
             }
     }
@@ -158,11 +155,6 @@ impl Sched {
         }
         g.parked[me] = false;
     }
-    /// Sleep (inside side `me`) until every other side has finished: a notification
-    /// would wake it, and none can come later.
-    pub fn sleep(&self, me: usize) {
-        self.park_as(me, Sleep::UntilDone, None);
-    }
     /// Sleep (inside side `me`) until the doorbell is set; `false` if every other side
     /// finished with the doorbell clear, so it can never be set again.
     pub fn wait_doorbell(&self, me: usize) -> bool {
@@ -173,11 +165,6 @@ impl Sched {
     pub fn raise(&self, me: usize) {
         self.park(me);
         self.state.lock().unwrap().doorbell = true;
-    }
-    /// Clear the doorbell (as side `me`, after a scheduling point like `raise`).
-    pub fn ack(&self, me: usize) {
-        self.park(me);
-        self.state.lock().unwrap().doorbell = false;
     }
     /// Run `f` as side `me` under the scheduler.
     pub fn side<R>(self: &Arc<Self>, me: usize, f: impl FnOnce() -> R) -> R {

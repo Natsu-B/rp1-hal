@@ -1,6 +1,6 @@
 //! The ring ends: attach, single and batch push/pop for reject and overwrite rings.
 use super::access::{aligned, copy_to_mapping, ld, read_value, st};
-use super::{BUSY, CONTROL_SIZE, DROPPED, HEAD, HEAD_HI, TAIL, TAIL_HI, WAITING, slot_size};
+use super::{BUSY, CONTROL_SIZE, DROPPED, HEAD, HEAD_HI, TAIL, TAIL_HI, slot_size};
 use crate::{Error, Message, barrier};
 use core::{
     marker::PhantomData,
@@ -56,8 +56,6 @@ pub struct RingTx<T> {
     dropped: u32,
     /// `dropped` changed since it was last stored remotely.
     dropped_dirty: bool,
-    /// The odd `waiting` value (reader sleep) already notified; 0 = none.
-    pub(super) woken: u32,
     _t: PhantomData<fn(T)>,
 }
 unsafe impl<T> Send for RingTx<T> {}
@@ -97,8 +95,6 @@ impl<T: Message> RingTx<T> {
             tail_seen: head.wrapping_sub(depth),
             dropped: unsafe { ld(data, DROPPED) },
             dropped_dirty: false,
-            // A reader already asleep when this writer attaches is notified on the next call.
-            woken: 0,
             _t: PhantomData,
         })
     }
@@ -320,8 +316,6 @@ pub struct RingRx<T> {
     tail_hi: u32,
     /// Last `head` read from the local `data`; reread only when the ring looks empty.
     head_seen: u32,
-    /// Shadow of the remote `waiting` sleep counter (odd = asleep).
-    pub(super) waiting: u32,
     _t: PhantomData<fn() -> T>,
 }
 unsafe impl<T> Send for RingRx<T> {}
@@ -338,44 +332,8 @@ impl<T: Message> RingRx<T> {
         depth: u32,
         overflow: Overflow,
     ) -> Result<Self, Error> {
-        unsafe { Self::attach_with_wait(data, data_len, ctrl, ctrl_len, depth, overflow, true) }
-    }
-    /// Attach without writing the legacy waiting counter. V3 ticket owners
-    /// retire or replace their arm separately under a validated session.
-    ///
-    /// # Safety
-    /// As [`Self::attach`].
-    pub unsafe fn attach_ticketed(
-        data: *const u8,
-        data_len: usize,
-        ctrl: *mut u8,
-        ctrl_len: usize,
-        depth: u32,
-        overflow: Overflow,
-    ) -> Result<Self, Error> {
-        unsafe { Self::attach_with_wait(data, data_len, ctrl, ctrl_len, depth, overflow, false) }
-    }
-    unsafe fn attach_with_wait(
-        data: *const u8,
-        data_len: usize,
-        ctrl: *mut u8,
-        ctrl_len: usize,
-        depth: u32,
-        overflow: Overflow,
-        legacy: bool,
-    ) -> Result<Self, Error> {
         check_ring::<T>(data, data_len, ctrl, ctrl_len, depth)?;
         let tail = unsafe { ld(ctrl, TAIL) };
-        // Resume the sleep counter; a previous reader that died asleep is marked awake, so the
-        // next sleep gets a value the writer has not notified yet.
-        let mut waiting = 0;
-        if legacy {
-            waiting = unsafe { ld(ctrl, WAITING) };
-            if waiting & 1 != 0 {
-                waiting = waiting.wrapping_add(1);
-                unsafe { st(ctrl, WAITING, waiting) };
-            }
-        }
         Ok(Self {
             data,
             ctrl,
@@ -384,7 +342,6 @@ impl<T: Message> RingRx<T> {
             tail,
             tail_hi: unsafe { ld(ctrl, TAIL_HI) },
             head_seen: tail,
-            waiting,
             _t: PhantomData,
         })
     }

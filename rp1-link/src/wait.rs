@@ -175,7 +175,7 @@ mod sealed {
     }
 }
 
-/// A strict channel or RPC server whose service returned idle.
+/// An IRQ channel or RPC server whose service returned idle.
 pub trait Waitable: sealed::Ready {}
 
 impl<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8> Waitable
@@ -220,7 +220,7 @@ fn service_ready<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8>(
     Ok(tx.ring.can_write() && (tx.notify.waiting_for_credit() || rx.available() != 0))
 }
 
-/// Wait for one of the strict services on this core. Run a bounded slice of
+/// Wait for one of the IRQ services on this core. Run a bounded slice of
 /// each service first and call only once they all return idle. Their tickets
 /// stay armed for the next slice, which observes and retires them. At the
 /// deadline any observed doorbell on this core counts as a wake. A custom

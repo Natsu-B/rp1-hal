@@ -1,34 +1,11 @@
-//! The DDR header and SeqLock blocks.
+//! SeqLock blocks.
 use super::mem;
 use crate::Error;
 use crate::shm::access::ld;
 use crate::shm::*;
 
 #[test]
-fn header_and_block() {
-    let mut h = mem::<64>();
-    let hp = h.0.as_mut_ptr();
-    let mut hdr = unsafe { HeaderInit::begin(hp, 0) };
-    hdr.write(&[5; 32], 3, 0);
-    assert_eq!(
-        unsafe { Header::open(hp, &[5; 32]) }.err(),
-        Some(Error::NotReady)
-    );
-    hdr.publish();
-    let l = unsafe { Header::open(hp, &[5; 32]) }.unwrap();
-    assert_eq!((l.generation(), l.regions()), (2, 3));
-    assert_eq!(
-        unsafe { Header::open(hp, &[6; 32]) }.err(),
-        Some(Error::Mismatch)
-    );
-    let again = unsafe { HeaderInit::begin(hp, 2) };
-    assert_eq!(l.check(), Err(Error::Reset));
-    again.publish();
-    assert_eq!(
-        unsafe { Header::open(hp, &[5; 32]) }.unwrap().generation(),
-        4
-    );
-
+fn read_and_write_block() {
     let mut b = mem::<{ 8 + 24 }>();
     let bp = b.0.as_mut_ptr();
     let mut w = unsafe { Block::<[u32; 5]>::attach(bp, 32) }.unwrap();

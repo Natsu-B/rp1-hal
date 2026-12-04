@@ -12,7 +12,7 @@ const UART3: &str = "&rp1_uart3 { status = \"okay\"; };";
 const GPIOMEM: &str =
     "/ { gpiomem { compatible = \"raspberrypi,gpiomem\"; reg = <0xc0 0x400d0000 0x30000>; }; };";
 
-/// Note v2 descriptor owning GPIO 8..11 and 22 and SPI0 (block 16).
+/// NOTE descriptor owning GPIO 8..11 and 22 and SPI0 (block 16).
 fn descriptor() -> Vec<u8> {
     let mut bytes = vec![0; 32];
     fn record(bytes: &mut Vec<u8>, kind: u16, v: &[u8]) {
@@ -44,8 +44,15 @@ fn descriptor() -> Vec<u8> {
     record(&mut bytes, note::OWNERSHIP, &own);
     record(&mut bytes, note::CLOCK, &[1, 0, 0, 0, 0]);
     record(&mut bytes, note::BOOT, &[0; 65]);
+    let area = note::ShmArea {
+        size: 0x10_0000,
+        handoff: rp1_proto::HANDOFF,
+        sram_end: rp1_proto::wake::mailbox::END as u16,
+        phys: rp1_proto::SHM_PHYS,
+    };
+    record(&mut bytes, note::SHM_AREA, &area.encode());
     bytes[..8].copy_from_slice(note::MAGIC);
-    bytes[8..12].copy_from_slice(&[2, 0, 32, 0]);
+    bytes[8..12].copy_from_slice(&[note::VERSION as u8, 0, 32, 0]);
     let len = bytes.len() as u32;
     bytes[12..16].copy_from_slice(&len.to_le_bytes());
     bytes[24] = 1;
@@ -85,6 +92,11 @@ fn merged(extra: &str, policy: &[(&str, &str)]) -> (Fdt, Vec<u8>) {
     let note = descriptor();
     let firmware = fdt.find("/rp1-firmware").unwrap();
     fdt.set_prop(firmware, "rp1,note", note.clone());
+    fdt.set_prop(
+        firmware,
+        "rp1,abi",
+        u32::from(note::VERSION).to_be_bytes().to_vec(),
+    );
     for (name, value) in policy {
         fdt.set_prop(firmware, name, format!("{value}\0").into_bytes());
     }

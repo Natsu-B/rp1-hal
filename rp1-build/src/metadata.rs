@@ -14,7 +14,6 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 struct InputDeclaration {
     schema: Option<u32>,
-    link_wake: Option<String>,
     startup_doorbell: Option<u8>,
     board: String,
     clock: Clock,
@@ -32,7 +31,6 @@ impl Default for InputDeclaration {
     fn default() -> Self {
         Self {
             schema: None,
-            link_wake: None,
             startup_doorbell: None,
             board: "rpi-cm5".into(),
             clock: Clock::default(),
@@ -56,21 +54,10 @@ pub(crate) fn valid_uio_group(group: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum LinkWakeProfile {
-    Irq,
-    Legacy,
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
-    DeliveryFixture,
-}
-
 /// Normalized firmware declaration.
 #[derive(Clone, Debug, Serialize)]
 pub struct Declaration {
     pub schema: u32,
-    pub link_wake: LinkWakeProfile,
     /// Force-only IO_BANK0 pin for proc0 startup and the peer owner kick.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_doorbell: Option<u8>,
@@ -94,15 +81,14 @@ pub struct Declaration {
     pub types: BTreeMap<String, TypeInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) dma_irq_fixture: Option<u8>,
-    /// Generate the lab probe `__map_for_probe` (`__configure_with_probe`).
+    /// The delivery fixture needs a host vector without starting shared memory.
     #[serde(skip)]
-    pub(crate) map_probe: bool,
+    pub(crate) delivery_fixture: bool,
 }
 impl Default for Declaration {
     fn default() -> Self {
         Self {
             schema: 3,
-            link_wake: LinkWakeProfile::Irq,
             startup_doorbell: None,
             board: "rpi-cm5".into(),
             clock: Clock::default(),
@@ -117,7 +103,7 @@ impl Default for Declaration {
             safety: None,
             types: BTreeMap::new(),
             dma_irq_fixture: None,
-            map_probe: false,
+            delivery_fixture: false,
         }
     }
 }
@@ -141,22 +127,10 @@ impl Declaration {
     fn from_input(input: InputDeclaration) -> Result<Self> {
         match input.schema {
             None | Some(3) => {}
-            Some(2) => return Err(
-                "E0: schema 2 was removed; omit schema or set schema = 3. For IRQ links add startup_doorbell and proc0.wait_timer; select link_wake = \"legacy\" only for an explicit legacy wire"
-                    .into(),
-            ),
             Some(_) => return Err("E0: omit schema or set schema = 3".into()),
         }
-        let link_wake = match input.link_wake.as_deref() {
-            None | Some("irq") => LinkWakeProfile::Irq,
-            Some("legacy") => LinkWakeProfile::Legacy,
-            Some(_) => {
-                return Err("E0: link_wake must be \"irq\" (the default) or \"legacy\"".into());
-            }
-        };
         Ok(Self {
             schema: 3,
-            link_wake,
             startup_doorbell: input.startup_doorbell,
             board: input.board,
             clock: input.clock,
@@ -171,17 +145,12 @@ impl Declaration {
             safety: input.safety,
             types: BTreeMap::new(),
             dma_irq_fixture: None,
-            map_probe: false,
+            delivery_fixture: false,
         })
     }
 
     pub(crate) fn has_link_wake(&self) -> bool {
-        match self.link_wake {
-            LinkWakeProfile::Irq => !self.shm.is_empty() || self.startup_doorbell.is_some(),
-            #[cfg(feature = "test-hooks")]
-            LinkWakeProfile::DeliveryFixture => true,
-            _ => false,
-        }
+        self.delivery_fixture || !self.shm.is_empty() || self.startup_doorbell.is_some()
     }
 
     pub(crate) fn wake_config(&self, shm: &ShmLayout<'_>) -> Option<rp1_proto::note::LinkWake> {
@@ -207,7 +176,7 @@ impl Declaration {
     }
 
     pub(crate) fn credit_wake(&self) -> bool {
-        matches!(self.link_wake, LinkWakeProfile::Irq)
+        !self.delivery_fixture
     }
 
     /// Warnings emitted by build.rs; also available to manifest inspection tools.
@@ -707,11 +676,15 @@ impl Declaration {
         if let Some(safety) = &self.safety {
             safety.table(self)?;
         }
-        if self.has_link_wake() && !(self.proc0.host_irq || self.proc1.host_irq) {
+        let vector_owner = self.proc0.host_irq || self.proc1.host_irq;
+        if vector_owner && !self.has_link_wake() {
+            return Err("host_irq requires a declared link".into());
+        }
+        if self.has_link_wake() && !vector_owner {
             return Err("IRQ link requires host_irq = true on its vector owner".into());
         }
         if self.startup_doorbell.is_some() {
-            if !matches!(self.link_wake, LinkWakeProfile::Irq) || self.proc0.wait_timer.is_none() {
+            if self.delivery_fixture || self.proc0.wait_timer.is_none() {
                 return Err("startup_doorbell requires the IRQ link and proc0.wait_timer".into());
             }
         } else if self.has_link_wake() && self.credit_wake() {

@@ -229,7 +229,7 @@ install -m 0755 "$LINUX_APP" "$WORK/clients/linux-app"
 sha256sum "$RP1_ELF" "$RP1BOOT_IMG" "$LINUX_APP"
 ```
 
-**STATIC.** From `$TEMPLATE`, check NOTE v3 IRQ wake, the declaration hash, ownership and
+**STATIC.** From `$TEMPLATE`, check the NOTE IRQ wake, the declaration hash, ownership and
 size limits in `budgets.toml`, and conflicts against the board tree. The following check applies
 the D0 overlay selected in the hardware run and `uart1-pi5`, which the NFS helper adds by default.
 Set `BOARD_REVISION_OVERLAY` to the overlay your boot firmware selects or leave it empty if

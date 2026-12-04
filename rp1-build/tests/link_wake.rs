@@ -36,53 +36,46 @@ fn artifacts_with(profile: &str, declaration: &str) -> rp1_build::Artifacts {
 }
 
 #[test]
-fn schemas_keep_v2_and_v3_note_layouts_distinct() {
-    for (profile, version, ty, start) in [
-        ("link_wake='legacy'", 2u16, note::ELF_TYPE, 0xc0),
-        (STARTUP, 3, note::ELF_TYPE_V3, 0x100),
-    ] {
-        let a = artifacts(profile);
-        let envelope = wire::elf_note(&a.note);
-        assert_eq!(note::u32_at(&envelope, 8).unwrap(), ty);
-        let parsed = Note::parse(note::descriptor(&envelope).unwrap()).unwrap();
-        assert_eq!(parsed.version(), version);
-        assert!(a.dts.contains(&format!("rp1,abi = <{version}>;")));
-        let region = ShmRegion::parse(parsed.get(note::SHM_REGION).unwrap().value).unwrap();
-        assert_eq!(region.sram_offset, start);
-        assert!(a.layout.contains(&format!(
-            "__rp1_status_clear_end = ORIGIN(LINK) + {start:#x};"
-        )));
-        assert_eq!(region.notify_irq, version == 3);
-        assert_eq!(region.sram_len, 128);
-        assert_eq!(region.ddr_offset, 65536);
-        let wake = parsed.get(note::LINK_WAKE);
-        if version == 3 {
-            let wake = wake.unwrap();
-            assert_eq!(wake.flags, 1);
-            assert_eq!(
-                wake.value,
-                [1, 0, 0xc0, 0, 64, 0, 1, 26, 7, 0, 0, 0, 15, 0, 0, 0]
-            );
-            let config = note::LinkWake::parse(wake.value).unwrap();
-            assert_eq!(
-                config.required_caps,
-                LATCHED_WAKE | STARTUP_WAKE | CREDIT_WAKE
-            );
-            assert_eq!(config.offered_caps, IRQ_STARTUP_CAPS | CREDIT_WAKE);
-        } else {
-            assert!(wake.is_none());
-        }
-        let mut mixed = envelope;
-        mixed[8] = if version == 3 { 2 } else { 3 };
-        assert_eq!(note::descriptor(&mixed).err(), Some(Error::Invalid));
-    }
+fn note_layout_reserves_the_wake_mailbox() {
+    let a = artifacts(STARTUP);
+    let envelope = wire::elf_note(&a.note);
+    assert_eq!(note::u32_at(&envelope, 8).unwrap(), note::ELF_TYPE);
+    let parsed = Note::parse(note::descriptor(&envelope).unwrap()).unwrap();
+    assert_eq!(parsed.version(), note::VERSION);
+    assert!(a.dts.contains("rp1,abi = <3>;"));
+    let region = ShmRegion::parse(parsed.get(note::SHM_REGION).unwrap().value).unwrap();
+    assert_eq!(region.sram_offset, 0x100);
+    assert!(
+        a.layout
+            .contains("__rp1_status_clear_end = ORIGIN(LINK) + 0x100;")
+    );
+    assert!(region.notify_irq);
+    assert_eq!(region.sram_len, 128);
+    assert_eq!(region.ddr_offset, 65536);
+    let wake = parsed.get(note::LINK_WAKE).unwrap();
+    assert_eq!(wake.flags, 1);
+    assert_eq!(
+        wake.value,
+        [1, 0, 0xc0, 0, 64, 0, 1, 26, 7, 0, 0, 0, 15, 0, 0, 0]
+    );
+    let config = note::LinkWake::parse(wake.value).unwrap();
+    assert_eq!(
+        config.required_caps,
+        LATCHED_WAKE | STARTUP_WAKE | CREDIT_WAKE
+    );
+    assert_eq!(config.offered_caps, IRQ_STARTUP_CAPS | CREDIT_WAKE);
+    let mut old = envelope;
+    old[8..12].copy_from_slice(&0x5250_3102u32.to_le_bytes());
+    assert_eq!(note::descriptor(&old).err(), Some(Error::Invalid));
+    old[24..26].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(note::descriptor(&old).err(), Some(Error::Invalid));
 }
 
 #[test]
-fn explicit_poll_keeps_v3_startup_without_credit() {
+fn explicit_poll_keeps_startup_without_credit() {
     let a = artifacts_with(STARTUP, &format!("{DECLARATION}notify = 'poll'\n"));
     let parsed = Note::parse(&a.note).unwrap();
-    assert_eq!(parsed.version(), note::LINK_WAKE_VERSION);
+    assert_eq!(parsed.version(), note::VERSION);
     let region = ShmRegion::parse(parsed.get(note::SHM_REGION).unwrap().value).unwrap();
     assert!(!region.notify_irq);
     let config = note::LinkWake::parse(parsed.get(note::LINK_WAKE).unwrap().value).unwrap();
@@ -97,7 +90,7 @@ fn reseal(bytes: &mut [u8]) {
 }
 
 #[test]
-fn malformed_v3_record_and_stale_layout_are_rejected() {
+fn malformed_wake_record_and_stale_layout_are_rejected() {
     let a = artifacts(STARTUP);
     let note = Note::parse(&a.note).unwrap();
     let offset = |kind| note.get(kind).unwrap().value.as_ptr() as usize - a.note.as_ptr() as usize;
@@ -140,14 +133,6 @@ fn malformed_v3_record_and_stale_layout_are_rejected() {
     reseal(&mut duplicate);
     assert_eq!(Note::parse(&duplicate).err(), Some(Error::Invalid));
 
-    let mut legacy = a.note.clone();
-    legacy[8] = 2;
-    assert_eq!(
-        Note::parse(&legacy).err(),
-        Some(Error::Mismatch),
-        "critical LINK_WAKE cannot enter a v2 descriptor"
-    );
-
     let mut changed = a.note.clone();
     changed[offset(note::SHM_AREA) + 12..offset(note::SHM_AREA) + 14]
         .copy_from_slice(&0xc0u16.to_le_bytes());
@@ -172,7 +157,7 @@ fn no_link_builds_and_reserves_status_without_wake() {
     )
     .unwrap();
     let note = Note::parse(&a.note).unwrap();
-    assert_eq!(note.version(), note::LINK_WAKE_VERSION);
+    assert_eq!(note.version(), note::VERSION);
     assert!(note.get(note::LINK_WAKE).is_none());
     assert!(note.get(note::SHM_REGION).is_none());
     let area = note.get(note::SHM_AREA).unwrap().value;
@@ -237,7 +222,7 @@ fn startup_and_data_doorbells_reserve_their_pins() {
 
 #[test]
 fn only_the_validated_startup_profile_is_available_in_manifests() {
-    let fixture = format!("link_wake='delivery-fixture'\n{DECLARATION}");
+    let fixture = format!("delivery_fixture=true\n{DECLARATION}");
     assert!(toml::from_str::<Declaration>(&fixture).is_err());
     let without_startup = format!("schema=3\n{DECLARATION}");
     let declaration: Declaration = toml::from_str(&without_startup).unwrap();

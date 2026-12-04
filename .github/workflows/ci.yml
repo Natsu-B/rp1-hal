@@ -194,10 +194,10 @@ jobs:
           cargo rp1 build --locked -p ${{ matrix.crate || matrix.package }} --target thumbv7m-none-eabi
           ${{ matrix.profile && format('--profile {0}', matrix.profile) || '--release' }} ${{ matrix.features }}
       - name: cargo rp1 check
-        run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.crate || matrix.package }} ${{ matrix.package == 'dual-core' && matrix.name != 'ping-poll' && matrix.name != 'baseline-poll' && '--require-link-irq' || '' }}
+        run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.crate || matrix.package }}
       - name: Check the link NOTE schema
         if: matrix.package == 'dual-core' || matrix.package == 'irq-proof' || matrix.package == 'shm-firmware'
-        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} --require-schema ${{ matrix.schema || '3' }}
+        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} --require-schema 3
       - name: Check the size budget
         if: matrix.budget
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.package }} --budget budgets.toml ${{ matrix.budget }}
@@ -207,9 +207,9 @@ jobs:
           python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/release/${{ matrix.package }}
           ${{ matrix.package == 'scmi-relay' && '--scmi-wrappers __scmi_relay_measure_irq57 __scmi_relay_measure_irq1' || '' }}
       - name: Require IRQ-default firmware NOTE
-        if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes' || matrix.name == 'link-wake' || matrix.gpio_priority || matrix.name == 'custom-doorbell-link' || matrix.name == 'baseline-irq')
+        if: matrix.package == 'dual-core' && matrix.name != 'ping-poll' && matrix.name != 'baseline-poll'
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} --require-link-wake
-      - name: Check v3 startup fill placement
+      - name: Check startup fill placement
         if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes' || matrix.name == 'link-wake')
         run: |
           arm-none-eabi-objdump -t -C target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} |
@@ -243,7 +243,7 @@ jobs:
       - name: Inspect the native PWM duty path
         if: matrix.package == 'pwm-loopback' && matrix.name == 'motor-api'
         run: python3 lab/check-pwm-native.py target/thumbv7m-none-eabi/release/pwm-loopback
-      - name: Parse the v3 firmware with the loader
+      - name: Parse the firmware with the loader
         if: matrix.package == 'link-wake-fixture' || matrix.package == 'peripherals' || (matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes'))
         run: RP1BOOT_TEST_ELF="$PWD/target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }}" cargo test --locked -p rp1boot real_firmware_image
 

@@ -1,9 +1,9 @@
 use crate::{
     Error, Firmware, Mapping, Message, Note, Result, RingRx, RingTx, ShmKind, ShmRegion,
     check_type, find_region,
+    link_wake::WakeSession,
     notify::{Doorbell, listener::poll_until},
     proto,
-    strict::StrictSession,
 };
 use rp1_proto::{
     note::{RPC, rpc_name},
@@ -36,35 +36,18 @@ impl Firmware {
     ) -> Result<(Channel<Tx, Rx>, u32, bool)> {
         let session = self.session()?;
         let (down, up) = pair::<Tx, Rx>(Note::parse(&self.note)?, name, rpc)?;
-        let legacy_space_notify =
-            !rpc && up.notify_irq && !up.overwrite && session.strict.is_none();
-        if !rpc
-            && up.notify_irq
-            && !up.overwrite
-            && !legacy_space_notify
-            && !crate::credit::enabled(&session)
-        {
+        if !rpc && up.notify_irq && !up.overwrite && !crate::credit::enabled(&session) {
             return Err(Error::Unsupported);
         }
         let up_map = map(&up)?;
         let down_map = map(&down)?;
 
-        let direct_rpc = rpc
-            && down.notify_irq
-            && up.notify_irq
-            && session
-                .strict
-                .as_ref()
-                .is_some_and(|strict| strict.rpc_reply_wake);
+        let direct_rpc = rpc && down.notify_irq && up.notify_irq && session.wake.rpc_reply_wake;
         if direct_rpc {
-            crate::strict::retire_rpc_wait(&session, up.sram_offset as usize)?;
+            crate::link_wake::retire_rpc_wait(&session, up.sram_offset as usize)?;
         }
-        let mut rx = self.attach_rx(up, up_map, session.clone(), rpc)?;
+        let rx = self.attach_rx(up, up_map, session.clone(), rpc)?;
         let tx = self.attach_tx(down, down_map, session, rpc, direct_rpc)?;
-        if legacy_space_notify {
-            rx.space_doorbell.clone_from(&tx.doorbell);
-            rx.notify_space()?;
-        }
         Ok((Channel { tx, rx }, down.depth, direct_rpc))
     }
 }
@@ -215,13 +198,10 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
     pub fn call_until(&mut self, request: &Req, end: Instant) -> Result<Rep> {
         if self.request_wake.is_some() {
             let session = self.rx.session.clone();
-            let strict = session
-                .strict
-                .as_ref()
-                .expect("direct RPC uses strict wake");
-            let _listener = strict.claim_listener()?;
+            let wake = &session.wake;
+            let _listener = wake.claim_listener()?;
             let index = self.publish(request, Some(end))?;
-            return self.wait_requested_reply(strict, index, end);
+            return self.wait_requested_reply(wake, index, end);
         }
         let index = self.publish(request, Some(end))?;
         self.wait_reply(index, end)
@@ -237,7 +217,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
         };
         check_deadline()?;
         self.rx.session.check()?;
-        self.rx.session.check_peer(self.rx.peer.core)?;
+        self.rx.session.check_peer(self.rx.core)?;
         let index = self.tx.inner.head();
         while self.rx.tail() != index {
             check_deadline()?;
@@ -263,11 +243,11 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
 
     fn wait_requested_reply(
         &mut self,
-        strict: &StrictSession,
+        wake: &WakeSession,
         index: u32,
         end: Instant,
     ) -> Result<Rep> {
-        self.check_requested_peer(strict)?;
+        self.check_requested_peer(wake)?;
         // A ready-first call leaves the reply ticket idle, so RP1 sends no IRQ.
         if Instant::now() < end
             && let Some(reply) = self.take_requested_reply(index)?
@@ -275,7 +255,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
             return Ok(reply);
         }
         let mut ticket = self.rx.ticket.take().ok_or(Error::Unsupported)?;
-        let result = self.wait_armed_reply(strict, &mut ticket, index, end);
+        let result = self.wait_armed_reply(wake, &mut ticket, index, end);
         let cancel = ticket.cancel();
         self.rx.ticket = Some(ticket);
         result.and_then(|reply| {
@@ -286,15 +266,15 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
 
     fn wait_armed_reply(
         &mut self,
-        strict: &StrictSession,
-        ticket: &mut crate::strict::Ticket<proto::wake::Session>,
+        wake: &WakeSession,
+        ticket: &mut crate::link_wake::Ticket<proto::wake::Session>,
         index: u32,
         end: Instant,
     ) -> Result<Rep> {
         // Unmask before asking for a pulse. The second force covers an arm
         // that landed after RP1 had already published the reply.
-        let notified = strict.listener.intake()?;
-        self.check_requested_window(strict)?;
+        let notified = wake.listener.intake()?;
+        self.check_requested_window(wake)?;
         // With no new IRQ count, use the peer states from the first scan
         // for a retained reply in the same window. Check again before arming.
         if !notified
@@ -317,7 +297,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
             self.tx.force_request(doorbell)?;
         }
         let mut pfd = [libc::pollfd {
-            fd: strict.listener.as_fd().as_raw_fd(),
+            fd: wake.listener.as_fd().as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         }];
@@ -328,8 +308,8 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
                 self.rx.stats.sleeps += 1;
                 poll_until(&mut pfd, Some(end))?;
             }
-            let woke = strict.listener.intake();
-            self.check_requested_peer(strict)?;
+            let woke = wake.listener.intake();
+            self.check_requested_peer(wake)?;
             let woke = woke?;
             let revents = pfd[0].revents;
             if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
@@ -353,22 +333,22 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
         }
     }
 
-    fn check_requested_peer(&self, strict: &StrictSession) -> Result<()> {
-        self.check_requested_window(strict)?;
+    fn check_requested_peer(&self, wake: &WakeSession) -> Result<()> {
+        self.check_requested_window(wake)?;
         self.check_requested_cores()
     }
 
-    fn check_requested_window(&self, strict: &StrictSession) -> Result<()> {
+    fn check_requested_window(&self, wake: &WakeSession) -> Result<()> {
         let session = &self.rx.session;
-        strict.check_rpc_link(&session.link)?;
+        wake.check_rpc_link(&session.link)?;
         session.check_header()
     }
 
     fn check_requested_cores(&self) -> Result<()> {
         let rx = &self.rx;
         rx.session.check_peer(0)?;
-        if rx.peer.core != 0 {
-            rx.session.check_peer(rx.peer.core)?;
+        if rx.core != 0 {
+            rx.session.check_peer(rx.core)?;
         }
         Ok(())
     }
@@ -390,16 +370,10 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
 
     fn wait_reply(&mut self, index: u32, end: Instant) -> Result<Rep> {
         loop {
-            match if self.rx.ticket.is_some() {
-                self.rx.wait_rpc(end)
+            if self.rx.ticket.is_some() {
+                self.rx.wait_rpc(end)?;
             } else {
-                self.rx.wait(end)
-            } {
-                Err(Error::Timeout) if self.rx.session.strict.is_none() => {
-                    self.rx.peer.check()?;
-                    return Err(Error::Timeout);
-                }
-                result => result?,
+                self.rx.wait(end)?;
             }
             let tail = self.rx.tail();
             let reply = if self.rx.ticket.is_some() {

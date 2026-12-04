@@ -74,11 +74,21 @@ fn armed(delivery: Delivery) -> Fake {
 }
 
 fn enable(f: &mut Fake, pinned: &mut bool) -> Result<u32, EnableError> {
-    publish(f, pinned, AREA, |f| {
-        for i in 0..FILL_WORDS {
-            perstn::Io::write(f, FILL + 4 * i, 0);
-        }
-        Ok(GENERATION)
+    map_window(f, pinned, AREA)?;
+    // As `Pcie::__map_startup_window`: the partially initialized window stays pinned.
+    *pinned = true;
+    for i in 0..FILL_WORDS {
+        perstn::Io::write(f, FILL + 4 * i, 0);
+    }
+    commit_startup(
+        f,
+        1,
+        Ok((GENERATION, rp1_proto::wake::LATCHED_WAKE)),
+        || false,
+    )
+    .map_err(|error| match error {
+        StartupEnableError::Window(error) => error,
+        error => panic!("unexpected commit error: {error:?}"),
     })
 }
 
@@ -167,11 +177,22 @@ fn enable_maps_fills_and_publishes_in_two_masked_sections() {
     let section_b = [
         Op::Mask,
         Op::Load(Word::State, UP),
+        Op::Read(PCIE_MONITOR2, MONITOR2_UP),
         Op::Read(PCIE_INTR, BRING_UP_LATCHES),
+        Op::Read(SHM_STATUS, 0),
         Op::Write(SHM_GENERATION, GENERATION),
+        Op::Write(word(mailbox::ACCEPTED_CAPS), rp1_proto::wake::LATCHED_WAKE),
+        Op::Write(word(mailbox::RESULT_SEQ), 1),
         Op::Barrier,
+        Op::Read(PCIE_MONITOR2, MONITOR2_UP),
+        Op::Read(PCIE_INTR, BRING_UP_LATCHES),
         Op::Write(SHM_STATUS, SHM_READY),
+        Op::Read(SHM_STATUS, SHM_READY),
+        Op::Barrier,
         Op::Unmask,
+        Op::Load(Word::State, UP),
+        Op::Read(PCIE_MONITOR2, MONITOR2_UP),
+        Op::Read(PCIE_INTR, BRING_UP_LATCHES),
     ];
     let expected: Vec<_> = section_a()
         .into_iter()
@@ -329,7 +350,7 @@ fn reset_during_the_zero_fill_is_window_lost() {
                     .push((At::Thread(down + 1), Event::Edge(Edge::Up)));
                 let mut pinned = false;
                 assert_eq!(enable(&mut f, &mut pinned), Err(EnableError::WindowLost));
-                assert!(!pinned, "Lost already refuses a later call");
+                assert!(pinned, "the partially initialized window stays pinned");
                 f.assert_lost_once();
                 assert_eq!(f.get(SHM_GENERATION), 0);
                 f.check_invariants();
@@ -340,18 +361,19 @@ fn reset_during_the_zero_fill_is_window_lost() {
 }
 
 /// M4: a reset that starts after section B's checks (lifecycle rule L1 does not cover it).
-/// `SHM_STATUS = 1` is published, and IRQ53 overwrites it right after `cpsie i`.
+/// `SHM_STATUS = 1` is published, IRQ53 overwrites it right after `cpsie i`, and the commit
+/// reports the window lost.
 #[test]
 fn reset_after_the_section_b_checks_is_reported_right_after_it() {
-    let generation_write = index_in_enable(Op::Write(SHM_GENERATION, GENERATION));
+    let ready_write = index_in_enable(Op::Write(SHM_STATUS, SHM_READY));
     for latch_on_assert in [true, false] {
         let mut f = armed(Delivery::Pulse);
         f.latch_on_assert = latch_on_assert;
         f.injections
-            .push((At::Thread(generation_write), Event::Edge(Edge::Down)));
+            .push((At::Thread(ready_write), Event::Edge(Edge::Down)));
         f.injections
-            .push((At::Thread(generation_write + 1), Event::Edge(Edge::Up)));
-        assert_eq!(enable(&mut f, &mut false), Ok(GENERATION));
+            .push((At::Thread(ready_write + 1), Event::Edge(Edge::Up)));
+        assert_eq!(enable(&mut f, &mut false), Err(EnableError::WindowLost));
         assert!(f.lost());
         assert_eq!(f.get(SHM_STATUS), link::SHM_WINDOW_LOST);
         let published = f
@@ -370,10 +392,15 @@ fn reset_after_the_section_b_checks_is_reported_right_after_it() {
             .filter(|(context, _)| *context == Context::Thread)
             .map(|(_, op)| *op)
             .collect();
-        assert_eq!(thread, [Op::Unmask]);
+        assert_eq!(
+            thread,
+            [Op::Read(SHM_STATUS, SHM_READY), Op::Barrier, Op::Unmask]
+        );
         let mmio = between
             .iter()
-            .filter(|(_, op)| matches!(op, Op::Read(..) | Op::Write(..)))
+            .filter(|(context, op)| {
+                *context == Context::Irq && matches!(op, Op::Read(..) | Op::Write(..))
+            })
             .count();
         assert_eq!(mmio, DETECTION_MMIO_BEFORE_LOST);
         f.check_invariants();
@@ -462,7 +489,7 @@ fn region0_translates_the_last_word_of_the_reservation() {
 }
 
 #[test]
-fn v3_commit_checks_deadline_and_flushes_result() {
+fn commit_checks_deadline_and_flushes_result() {
     let mut f = armed(Delivery::Pulse);
     let seq = mailbox::FIRST_REQUEST;
     let caps = rp1_proto::wake::IRQ_STARTUP_CAPS;
@@ -488,7 +515,7 @@ fn v3_commit_checks_deadline_and_flushes_result() {
 }
 
 #[test]
-fn v3_reset_wins_over_ready_and_explicit_error_at_each_commit_access() {
+fn reset_wins_over_ready_and_explicit_error_at_each_commit_access() {
     let seq = mailbox::FIRST_REQUEST;
     for (outcome, status) in [
         (

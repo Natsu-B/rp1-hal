@@ -1,5 +1,5 @@
 use crate::{
-    Error, Firmware, Mapping, PeerDown, Result, Session, SessionHeader,
+    Error, Firmware, Mapping, PeerDown, Result, Session,
     notify::{
         Doorbell,
         listener::{Listener, poll_until},
@@ -45,7 +45,7 @@ impl Profile {
             .ok_or(Error::InvalidDeadline)?;
         let listener = Rc::new(Listener::open()?);
         let (scope, caps) = self.startup(&fw.link, &listener, end, |pin| Doorbell::open(0, pin))?;
-        let session = Session::open(&fw.note, &fw.area, &fw.link, Some((scope, caps, listener)))?;
+        let session = Session::open(&fw.note, &fw.area, &fw.link, scope, caps, listener)?;
         session.check()?;
         session.check_link_generation()?;
         Ok(session)
@@ -175,10 +175,6 @@ impl Profile {
                 (Some(StartupError::Unsupported), seq) if seq == 0 || seq == request.seq => {
                     Error::Unsupported
                 }
-                // Reserved v3 status. Decode replies from earlier firmware.
-                (Some(StartupError::StaleRequest), seq) if seq == request.seq => {
-                    Error::PeerDown(PeerDown::Restarted)
-                }
                 (Some(error), seq) if seq == request.seq => Error::Startup(error),
                 _ => Error::from(proto::Error::Mismatch),
             };
@@ -223,9 +219,9 @@ impl Profile {
         {
             return Err(Error::Startup(StartupError::Initialization));
         }
-        crate::Peer::check_core(page, 0)?;
+        crate::check_core(page, 0)?;
         if self.config.owner != 0 {
-            crate::Peer::check_core(page, self.config.owner)?;
+            crate::check_core(page, self.config.owner)?;
         }
         Ok(())
     }
@@ -268,18 +264,18 @@ fn wait_startup<T>(
     }
 }
 
-impl StrictSession {
+impl WakeSession {
     pub(crate) fn new(
         listener: Rc<Listener>,
         link: &Rc<Mapping>,
         scope: wake::Session,
         caps: u32,
-    ) -> Result<StrictSession> {
+    ) -> Result<WakeSession> {
         let epoch = BootEpoch::new(scope.epoch())?;
         let live_link = link.clone();
         let live: Box<dyn Fn() -> _> = Box::new(move || ticket_epoch(&live_link, epoch));
         let mailbox = unsafe { Words::link(link.ptr()).waiter(epoch, live) }?;
-        Ok(StrictSession {
+        Ok(WakeSession {
             listener,
             busy: Cell::new(false),
             supervisor_down: Cell::new(false),
@@ -291,7 +287,7 @@ impl StrictSession {
     }
 }
 
-pub(crate) struct StrictSession {
+pub(crate) struct WakeSession {
     pub(crate) listener: Rc<Listener>,
     pub(crate) busy: Cell<bool>,
     pub(crate) supervisor_down: Cell<bool>,
@@ -301,7 +297,7 @@ pub(crate) struct StrictSession {
     pub(crate) credit_wake: bool,
 }
 
-impl StrictSession {
+impl WakeSession {
     pub(crate) fn claim_listener(&self) -> Result<impl Drop + '_> {
         if self.busy.replace(true) {
             return Err(Error::Busy);
@@ -440,9 +436,7 @@ pub(crate) fn ring_waiter(
 }
 
 fn ring_scope(session: &Session) -> Result<(wake::Session, Live<wake::Session>)> {
-    let SessionHeader::V3(header) = session.header else {
-        return Err(Error::Unsupported);
-    };
+    let header = session.header;
     Ok((header.session()?, Box::new(move || header.session())))
 }
 

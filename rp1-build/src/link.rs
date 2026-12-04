@@ -14,28 +14,18 @@ pub(crate) fn generate(
     note: &[u8],
     wake: Option<rp1_proto::note::LinkWake>,
 ) -> Result<String> {
-    let irq_link = wake.is_some();
-    let mut output = if !irq_link {
-        String::from(
-            "use ::rp1_hal::platform::Pcie;\n\
-             use ::rp1_link::{self as transport, EnableError, Message, OpenError};\n\
-             use ::rp1_link::generated::{self, ShmArea, ShmKind, ShmRegion};\n",
-        )
-    } else {
-        let mut imports = String::from("use ::rp1_link::generated::{ShmArea, ShmRegion};\n");
-        let startup = wake.is_some_and(|wake| wake.startup_doorbell.is_some());
-        if startup {
-            imports.push_str("use ::rp1_hal::platform::Pcie;\n");
-        }
-        if startup || !shm.regions.is_empty() {
-            imports.push_str("use ::rp1_link::generated;\n");
-        }
-        if !shm.regions.is_empty() {
-            imports.push_str("use ::rp1_link::{self as transport, Message, OpenError};\nuse ::rp1_link::generated::ShmKind;\n");
-        }
-        imports
-    };
-    let visibility = if irq_link { "pub " } else { "" };
+    let mut imports = String::from("use ::rp1_link::generated::{ShmArea, ShmRegion};\n");
+    let startup = wake.is_some_and(|wake| wake.startup_doorbell.is_some());
+    if startup {
+        imports.push_str("use ::rp1_hal::platform::Pcie;\n");
+    }
+    if startup || !shm.regions.is_empty() {
+        imports.push_str("use ::rp1_link::generated;\n");
+    }
+    if !shm.regions.is_empty() {
+        imports.push_str("use ::rp1_link::{self as transport, Message, OpenError};\nuse ::rp1_link::generated::ShmKind;\n");
+    }
+    let mut output = imports;
     let area = shm.area;
     let regions = shm
         .regions
@@ -46,74 +36,32 @@ pub(crate) fn generate(
     let digest: [u8; 32] = Sha256::digest(note).into();
     writeln!(
         output,
-        "{visibility}const AREA: ShmArea = ShmArea {{ size: {}, handoff: {:#x}, sram_end: {:#x}, phys: {:#x} }};\n\
-         {visibility}const DIGEST: [u8; 32] = {digest:?};\n\
-         {visibility}const REGIONS: [ShmRegion<'static>; {count}] = [",
+        "pub const AREA: ShmArea = ShmArea {{ size: {}, handoff: {:#x}, sram_end: {:#x}, phys: {:#x} }};\n\
+         pub const DIGEST: [u8; 32] = {digest:?};\n\
+         pub const REGIONS: [ShmRegion<'static>; {count}] = [",
         area.size, area.handoff, area.sram_end, area.phys
     )?;
     for region in &regions {
         write_region(&mut output, region)?;
     }
     output.push_str("];\n");
-    if !irq_link {
-        // Only these pairs and the digest need to occupy firmware memory.
+    if let Some(wake) = wake
+        && let Some(pin) = wake.startup_doorbell
+    {
+        let required_caps = wake.required_caps;
         writeln!(
             output,
-            "const SRAM_RANGES: [(u16, u16); {count}] = {{\n\
-         let mut ranges = [(0, 0); {count}];\n\
-         let mut i = 0;\n\
-         while i < {count} {{\n\
-             ranges[i] = (REGIONS[i].sram_offset, REGIONS[i].sram_len);\n\
-             i += 1;\n\
-         }}\n\
-         ranges\n}};"
-        )?;
-    }
-    if let Some(wake) = wake {
-        if let Some(pin) = wake.startup_doorbell {
-            let required_caps = wake.required_caps;
-            writeln!(
-                output,
-                "/// Wait for Linux to request startup, with a fresh timeout for the window transaction.\n\
+            "/// Wait for Linux to request startup, with a fresh timeout for the window transaction.\n\
                  pub fn enable_on_request(pcie: &mut Pcie, startup_doorbell: &mut super::proc0_irq::IO_BANK0, timeout: ::rp1_hal::timer::Duration) -> Result<u32, ::rp1_link::StartupEnableError> {{\n\
                      let layout = generated::StartupLayout {{ area: AREA, regions: &REGIONS, digest: &DIGEST, required_caps: {required_caps} }};\n\
-                     unsafe {{ generated::enable_v3_on_request(pcie, startup_doorbell, timeout, layout, || ::rp1_link::notify::__kick_startup_owner::<{pin}, {}>()) }}\n\
+                     unsafe {{ generated::enable_on_request(pcie, startup_doorbell, timeout, layout, || ::rp1_link::notify::__kick_startup_owner::<{pin}, {}>()) }}\n\
                  }}\n\
                  /// Wait for the startup doorbell and commit the link result by `end`.\n\
                  pub fn enable(pcie: &mut Pcie, startup_doorbell: &mut super::proc0_irq::IO_BANK0, context: &mut ::rp1_hal::timer::WaitContext<'_>, end: ::rp1_hal::timer::Deadline) -> Result<u32, ::rp1_link::StartupEnableError> {{\n\
                      let layout = generated::StartupLayout {{ area: AREA, regions: &REGIONS, digest: &DIGEST, required_caps: {required_caps} }};\n\
-                     unsafe {{ generated::enable_v3(pcie, startup_doorbell, context, end, layout, || ::rp1_link::notify::__kick_startup_owner::<{pin}, {}>()) }}\n\
+                     unsafe {{ generated::enable(pcie, startup_doorbell, context, end, layout, || ::rp1_link::notify::__kick_startup_owner::<{pin}, {}>()) }}\n\
                  }}",
-                wake.owner, wake.owner
-            )?;
-        }
-    } else {
-        output.push_str(
-            "/// Map and publish the declared reservation in response to Linux's request.\n\
-             pub fn try_enable(pcie: &mut Pcie) -> Result<u32, EnableError> {\n\
-                 unsafe { generated::try_enable(pcie, AREA, &SRAM_RANGES, &DIGEST) }\n\
-             }\n\
-             /// Wait for Linux's request and publish Ready. The alarm and its matching disabled\n\
-             /// NVIC line must be idle. Call in thread mode with IRQs enabled. The alarm\n\
-             /// rechecks requests from older clients every 10 ms until startup completes.\n\
-             pub fn enable<const N: u8, const IRQ: u8>(pcie: &mut Pcie, alarm: &mut ::rp1_hal::timer::Alarm<N>, line: &mut ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::AlarmIrq<N>, IRQ, 0>) -> Result<u32, EnableError> {\n\
-                 generated::enable(alarm, line, || try_enable(pcie))\n\
-             }\n",
-        );
-        // The lab's pre-publication window test exists only in the images whose build script
-        // asks for it, so no other firmware refers to rp1-link's probe mapping. Otherwise the
-        // item is configured out and the generated lines stay where they are.
-        let probe = if declaration.map_probe {
-            "#[doc(hidden)]"
-        } else {
-            "#[cfg(any())]"
-        };
-        writeln!(
-            output,
-            "{probe}\n\
-             pub fn __map_for_probe(pcie: &mut Pcie) -> Result<u32, EnableError> {{\n\
-                 unsafe {{ generated::map_probe(pcie, AREA) }}\n\
-             }}"
+            wake.owner, wake.owner
         )?;
     }
     for (index, r) in regions.iter().enumerate() {
@@ -135,13 +83,8 @@ pub(crate) fn generate(
     let aliases = aliases(&shm.endpoints)?;
     for (endpoint, alias) in shm.endpoints.iter().zip(&aliases) {
         let ty = match endpoint.pair {
-            Some(pair) => pair_type(
-                pair,
-                &regions[endpoint.first],
-                &regions[endpoint.first + 1],
-                irq_link,
-            ),
-            None => endpoint_type(&regions[endpoint.first], irq_link),
+            Some(pair) => pair_type(pair, &regions[endpoint.first], &regions[endpoint.first + 1]),
+            None => endpoint_type(&regions[endpoint.first]),
         };
         writeln!(output, "pub type {alias} = {ty};")?;
     }
@@ -157,7 +100,7 @@ pub(crate) fn generate(
                 .regions
                 .iter()
                 .any(|region| region.receives_doorbell(core, declaration.credit_wake()));
-            write_core(&mut output, core, &regions, &owned, irq, irq_link)?;
+            write_core(&mut output, core, &regions, &owned, irq)?;
         }
     }
     Ok(output)
@@ -193,21 +136,21 @@ fn write_region(output: &mut String, r: &ShmRegion<'_>) -> Result<()> {
 }
 
 /// The endpoint type of `r`, with its notifier: what the field of `ProcNLink` holds.
-fn endpoint_type(r: &ShmRegion<'_>, v3: bool) -> String {
+fn endpoint_type(r: &ShmRegion<'_>) -> String {
     let ty = type_path(r.type_name);
     let core = r.core - 1;
     match (r.kind, r.notify_irq) {
         (ShmKind::RingToLinux, false) => format!("transport::RingTx<{ty}>"),
         (ShmKind::RingToLinux, true) => {
-            format!("transport::RingTx<{ty}, {}>", tx_notifier(v3))
+            format!("transport::RingTx<{ty}, transport::notify::TicketIrq>")
         }
         (ShmKind::RingToRp1, false) => format!("transport::RingRx<{ty}>"),
-        (ShmKind::RingToRp1, true) => format!("transport::RingRx<{ty}, {}>", rx_notifier(core, v3)),
+        (ShmKind::RingToRp1, true) => format!("transport::RingRx<{ty}, super::WakeDoorbell{core}>"),
         (ShmKind::Block { .. }, _) => format!("transport::Block<{ty}>"),
     }
 }
 
-fn pair_type(pair: Pair, down: &ShmRegion<'_>, up: &ShmRegion<'_>, v3: bool) -> String {
+fn pair_type(pair: Pair, down: &ShmRegion<'_>, up: &ShmRegion<'_>) -> String {
     let (kind, first, second) = match pair {
         Pair::Channel => ("Channel", up, down),
         Pair::Rpc => ("Server", down, up),
@@ -216,37 +159,21 @@ fn pair_type(pair: Pair, down: &ShmRegion<'_>, up: &ShmRegion<'_>, v3: bool) -> 
     let peer = type_path(second.type_name);
     let mut args = format!("{ty}, {peer}");
     if up.notify_irq {
-        write!(args, ", {}", tx_notifier(v3)).unwrap();
+        args.push_str(", transport::notify::TicketIrq");
     } else if down.notify_irq {
         args.push_str(", transport::notify::Poll");
     }
     if down.notify_irq {
         let core = down.core - 1;
-        write!(args, ", {}", rx_notifier(core, v3)).unwrap();
+        write!(args, ", super::WakeDoorbell{core}").unwrap();
     }
     format!("transport::{kind}<{args}>")
 }
 
-fn tx_notifier(v3: bool) -> &'static str {
-    if v3 {
-        "transport::notify::TicketIrq"
-    } else {
-        "transport::notify::HostIrq"
-    }
-}
-
-fn rx_notifier(core: u8, v3: bool) -> String {
-    if v3 {
-        format!("super::WakeDoorbell{core}")
-    } else {
-        format!("super::Doorbell{core}")
-    }
-}
-
-fn attach_call(r: &ShmRegion<'_>, index: usize, v3: bool, rpc: bool, direct: bool) -> String {
-    match (r.kind, v3 && r.notify_irq) {
-        (ShmKind::RingToLinux, true) => format!("ring_tx_v3(REGIONS[{index}], {rpc})"),
-        (ShmKind::RingToRp1, true) => format!("ring_rx_v3(REGIONS[{index}], {rpc}, {direct})"),
+fn attach_call(r: &ShmRegion<'_>, index: usize, rpc: bool, direct: bool) -> String {
+    match (r.kind, r.notify_irq) {
+        (ShmKind::RingToLinux, true) => format!("irq_ring_tx(REGIONS[{index}], {rpc})"),
+        (ShmKind::RingToRp1, true) => format!("irq_ring_rx(REGIONS[{index}], {rpc}, {direct})"),
         (ShmKind::RingToLinux, false) => format!("ring_tx(REGIONS[{index}])"),
         (ShmKind::RingToRp1, false) => format!("ring_rx(REGIONS[{index}])"),
         (ShmKind::Block { .. }, _) => format!("block(REGIONS[{index}])"),
@@ -254,9 +181,8 @@ fn attach_call(r: &ShmRegion<'_>, index: usize, v3: bool, rpc: bool, direct: boo
 }
 
 /// Names the generated link module already uses, which an alias must not take.
-const RESERVED_ALIASES: [&str; 11] = [
+const RESERVED_ALIASES: [&str; 10] = [
     "Pcie",
-    "EnableError",
     "Message",
     "OpenError",
     "ShmArea",
@@ -308,7 +234,6 @@ fn write_core(
     regions: &[ShmRegion<'_>],
     endpoints: &[(&Endpoint<'_>, &String)],
     doorbell: bool,
-    v3: bool,
 ) -> Result<()> {
     writeln!(
         output,
@@ -337,48 +262,28 @@ fn write_core(
          pub(super) const fn new() -> Self {{ Self {{ _core: ::core::marker::PhantomData }} }}",
     )?;
     let irq_arg = doorbell.then(|| format!("irq: &mut super::proc{core}_irq::IO_BANK0"));
-    if v3 {
-        let (irq_arg, irq_prefix, enable) = match &irq_arg {
-            Some(arg) => (arg.as_str(), format!("{arg}, "), "irq.enable();"),
-            None => ("", String::new(), ""),
-        };
-        writeln!(
-            output,
-            "/// Sleep in thread mode until proc0 publishes the startup result.\n\
+    let (irq_arg, irq_prefix, enable) = match &irq_arg {
+        Some(arg) => (arg.as_str(), format!("{arg}, "), "irq.enable();"),
+        None => ("", String::new(), ""),
+    };
+    writeln!(
+        output,
+        "/// Sleep in thread mode until proc0 publishes the startup result.\n\
              pub fn open(self{comma}{irq_arg}) -> Result<Proc{core}Link, ::rp1_link::OpenUntilError> {{\n\
                  {enable}\n\
-                 generated::open_v3(self, Self::try_open)\n\
+                 generated::open(self, Self::try_open)\n\
              }}\n\
              /// Wait for the window using this core's one-shot deadline.\n\
              pub fn open_until(self, {irq_prefix}context: &mut ::rp1_hal::timer::WaitContext<'_>, end: ::rp1_hal::timer::Deadline) -> Result<Proc{core}Link, ::rp1_link::OpenUntilError> {{\n\
                  {enable}\n\
                  generated::open_until(self, context, end, Self::try_open)\n\
              }}",
-            comma = if doorbell { ", " } else { "" },
-        )?;
-    } else if let Some(irq_arg) = irq_arg {
-        writeln!(
-            output,
-            "/// Enable the doorbell and sleep in thread mode until proc0 publishes the window.\n\
-             /// A custom IO_BANK0 handler must acknowledge the doorbell and signal an event.\n\
-             pub fn open(self, {irq_arg}) -> Result<Proc{core}Link, OpenError<::core::convert::Infallible>> {{\n\
-                 irq.enable();\n\
-                 generated::open(self, Self::try_open)\n\
-             }}"
-        )?;
-    } else {
-        writeln!(
-            output,
-            "/// Sleep until proc0 publishes the window. The attached rings can be polled.\n\
-             pub fn open(self) -> Result<Proc{core}Link, OpenError<::core::convert::Infallible>> {{\n\
-                 generated::open(self, Self::try_open)\n\
-             }}"
-        )?;
-    }
+        comma = if doorbell { ", " } else { "" },
+    )?;
     writeln!(
         output,
         "/// The token can be retried while pending. A lost window requires an RP1 reload.\n\
-         /// A doorbell ring is armed when this returns: give it to its handler, then raise the doorbell once ([`transport::RingRx`]).\n\
+         /// A doorbell ring is armed when this returns: raise the doorbell once the thread can service it ([`transport::RingRx`]).\n\
          pub fn try_open(self) -> Result<Proc{core}Link, OpenError<Self>> {{\n\
          let attach = || Ok(Proc{core}Link {{"
     )?;
@@ -393,21 +298,15 @@ fn write_core(
                 };
                 let up = index + 1;
                 let rpc = pair == Pair::Rpc;
-                let tx = attach_call(&regions[up], up, v3, rpc, false);
-                let rx = attach_call(
-                    &regions[index],
-                    index,
-                    v3,
-                    rpc,
-                    rpc && regions[up].notify_irq,
-                );
+                let tx = attach_call(&regions[up], up, rpc, false);
+                let rx = attach_call(&regions[index], index, rpc, rpc && regions[up].notify_irq);
                 writeln!(
                     output,
                     "{field}: generated::{constructor}(unsafe {{ generated::{tx} }}?, unsafe {{ generated::{rx} }}?),"
                 )?;
             }
             None => {
-                let attach = attach_call(&regions[index], index, v3, false, false);
+                let attach = attach_call(&regions[index], index, false, false);
                 writeln!(output, "{field}: unsafe {{ generated::{attach} }}?,")?;
             }
         }

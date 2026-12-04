@@ -4,7 +4,7 @@ error[E0609]: no field `pio` on type `Proc0Resources`
 6 |     let _ = p.pio;
   |               ^^^ unknown field
   |
-  = note: available fields are: `pins`, `irq`, `host_irq`, `link`, `proc1`, `platform`
+  = note: available fields are: `pins`, `irq`, `wait_timer`, `link`, `proc1`, `platform`
 
 error[E0609]: no field `gpio22` on type `Proc1Pins`
   --> $CASE:14:20

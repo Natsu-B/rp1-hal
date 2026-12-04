@@ -224,10 +224,6 @@ pub fn run(args: &[String]) -> Result<()> {
 fn check_note(irq: bool) -> Result<()> {
     let bytes = std::fs::read("/sys/firmware/devicetree/base/rp1-firmware/rp1,note")?;
     let note = Note::parse(&bytes).map_err(Error::from)?;
-    if note.version() != rp1_proto::note::LINK_WAKE_VERSION {
-        return Err("expected NOTE v3".into());
-    }
-
     let link =
         Link::parse(note.get(LINK).ok_or("missing LINK record")?.value).map_err(Error::from)?;
     let regions = || {

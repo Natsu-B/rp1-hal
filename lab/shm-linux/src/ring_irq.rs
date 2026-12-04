@@ -12,7 +12,7 @@
 //!   command (never `RINGIRQ_PASS`). Throughput runs have no such requirement;
 //! - notified irq runs: `woken > 0` and at most 1 % of sleeps find data only at the deadline;
 //! - `suppressed-irq` (command 15 with an irq consumer, a short paced stream): no pulses, the
-//!   v3 deadline reports `NotifyLost` and leaves the data readable. The diagnostic uses a
+//!   deadline reports `NotifyLost` and leaves the data readable. The diagnostic uses a
 //!   10 ms deadline and retains the 50 ms elapsed limit, including Linux scheduling slack.
 use crate::{Control, READY, Result, request, response, sample};
 use rp1_linux::{Error, Firmware};

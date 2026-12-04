@@ -7,7 +7,7 @@
 //! cold boot.
 use crate::{
     generated,
-    notify::{Doorbell, Notify, Poll, Wake, sealed::Token},
+    notify::{Notify, Poll, Wake, sealed::Token},
 };
 use rp1_proto::{
     Error, Message, link,
@@ -120,23 +120,10 @@ impl<T: Message, N: Notify> RingTx<T, N> {
 
 /// Linux -> RP1 ring: the single reader, which Linux wakes through `W`.
 ///
-/// An endpoint with a [`Doorbell`](crate::notify::Doorbell) is armed when `try_open` returns
-/// it: Linux rings the doorbell for its first message. Messages that were there before are
-/// announced by one doorbell raised at open.
-///
-/// # Handing the endpoint to the doorbell handler
-///
-/// Both of those doorbells can come before the IO_BANK0 handler can reach the endpoint. A
-/// handler that runs then acks the doorbell and has nothing to drain: the first message is
-/// only late (the next one rings again), but the raise for messages already there is lost and
-/// the ring, not armed, stalls for good. So once the handler can reach the endpoint, raise the
-/// doorbell one more time (or enable the IO_BANK0 line only after the handoff):
-///
-/// ```ignore
-/// let rp1::link::Proc1Link { down, .. } = init.try_open()?;
-/// DOWN.put(down).ok().unwrap(); // the static Slot that the IO_BANK0 handler drains
-/// doorbell.raise(); // for what came before the handler could reach `down`
-/// ```
+/// An IRQ endpoint uses [`TicketDoorbell`](crate::notify::TicketDoorbell). The ISR
+/// acknowledges its force and wakes the thread that owns the endpoint. Scan once after
+/// attaching before waiting, so a force that arrived before attach has retained work.
+/// Drain again when the budget returns [`Progress::More`].
 pub struct RingRx<T, W = Poll> {
     pub(crate) ring: shm::RingRx<T>,
     pub(crate) wake: W,
@@ -150,7 +137,7 @@ impl<T: Message, W: Wake> RingRx<T, W> {
     }
     /// Take the oldest message, if any.
     ///
-    /// On strict IRQ rings, use thread mode. Publishing returned credit can
+    /// On IRQ rings, use thread mode. Publishing returned credit can
     /// perform a PCIe readback and must stay out of a control ISR.
     #[inline(always)]
     pub fn recv(&mut self) -> Result<Option<T>, Error> {
@@ -161,7 +148,7 @@ impl<T: Message, W: Wake> RingRx<T, W> {
         result
     }
     /// Take up to `out.len()` messages with one `tail` store. Returns how many.
-    /// The same strict IRQ context requirement as [`Self::recv`] applies.
+    /// The same IRQ context requirement as [`Self::recv`] applies.
     #[inline(always)]
     pub fn recv_into(&mut self, out: &mut [T]) -> Result<usize, Error> {
         self.wake.check(Token(()))?;
@@ -191,7 +178,7 @@ impl<T: Message, W: Wake> RingRx<T, W> {
     /// marked awake first and the ring armed and re-checked at the end: [`Progress::Idle`]
     /// means empty and armed. [`Progress::More`] means the budget ran out and the ring is not
     /// armed, so no doorbell comes for what remains: drain again, or raise the doorbell. On an
-    /// error the ring is not armed. The same strict IRQ context requirement as [`Self::recv`]
+    /// error the ring is not armed. The same IRQ context requirement as [`Self::recv`]
     /// applies.
     #[inline(always)]
     pub fn drain(&mut self, max: u32, mut f: impl FnMut(T)) -> Result<Progress, Error> {
@@ -224,21 +211,6 @@ impl<T: Message, W: Wake> RingRx<T, W> {
     }
 }
 
-impl<T: Message, const PIN: u8, const CORE: u8> RingRx<T, Doorbell<PIN, CORE>> {
-    /// Lab control only: [`Self::drain`] whose arm skips the readback that the protocol needs
-    /// (`rp1_proto::shm::RingRx::__drain_without_readback`).
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
-    pub fn __drain_without_readback(
-        &mut self,
-        max: u32,
-        f: impl FnMut(T),
-    ) -> Result<Progress, Error> {
-        window_ready()?;
-        self.ring.__drain_without_readback(max, f)
-    }
-}
-
 impl<T, const PIN: u8, const CORE: u8> RingRx<T, crate::notify::TicketDoorbell<PIN, CORE>> {
     /// Number of failed attempts to pulse the owned vector for credit.
     pub fn credit_pulse_failures(&self) -> u32 {
@@ -265,10 +237,10 @@ mod tests {
     extern crate std;
     use super::*;
     use crate::mmio::fake::{self, Access};
-    use crate::notify::{Doorbell, HostIrq};
+    use crate::notify::{TicketDoorbell, TicketIrq};
     use rp1_proto::{
         LINK_START,
-        shm::{Overflow, WAITING},
+        shm::{Overflow, wake::RX_WAIT},
     };
     use std::vec::Vec;
 
@@ -291,7 +263,7 @@ mod tests {
                 ctrl: Mem([0; 512]),
             }
         }
-        fn tx<N: Notify + crate::notify::sealed::Claim>(&mut self) -> RingTx<Word, N> {
+        fn tx<N: Notify>(&mut self, notify: N) -> RingTx<Word, N> {
             let ring = unsafe {
                 shm::RingTx::attach(
                     self.data.0.as_mut_ptr(),
@@ -302,7 +274,7 @@ mod tests {
                     Overflow::Reject,
                 )
             };
-            RingTx::new(ring.unwrap(), N::claim(Token(())))
+            RingTx::new(ring.unwrap(), notify)
         }
         /// A Linux writer of the ring that `rx` reads.
         fn linux_tx(&mut self) -> shm::RingTx<Word> {
@@ -318,7 +290,7 @@ mod tests {
             }
             .unwrap()
         }
-        fn rx<W: Wake + crate::notify::sealed::Claim>(&mut self) -> RingRx<Word, W> {
+        fn rx<W: Wake>(&mut self, wake: W) -> RingRx<Word, W> {
             let ring = unsafe {
                 shm::RingRx::attach(
                     self.data.0.as_ptr(),
@@ -329,17 +301,43 @@ mod tests {
                     Overflow::Reject,
                 )
             };
-            RingRx::open(ring.unwrap(), W::claim(Token(())))
+            RingRx::open(ring.unwrap(), wake)
+        }
+        fn irq_tx(&mut self) -> RingTx<Word, TicketIrq> {
+            let notify = unsafe {
+                TicketIrq::attach(self.data.0.as_mut_ptr(), self.ctrl.0.as_mut_ptr(), false)
+            }
+            .unwrap();
+            self.tx(notify)
+        }
+        fn irq_rx(&mut self) -> RingRx<Word, TicketDoorbell<27, 1>> {
+            let wake = unsafe {
+                TicketDoorbell::attach(
+                    self.data.0.as_mut_ptr(),
+                    self.ctrl.0.as_mut_ptr(),
+                    false,
+                    false,
+                )
+            }
+            .unwrap();
+            self.rx(wake)
         }
         fn waiting(&self) -> u32 {
-            u32::from_le_bytes(self.ctrl.0[WAITING..WAITING + 4].try_into().unwrap())
+            u32::from_le_bytes(self.ctrl.0[RX_WAIT..RX_WAIT + 4].try_into().unwrap())
         }
         fn set_waiting(&mut self, value: u32) {
-            self.ctrl.0[WAITING..WAITING + 4].copy_from_slice(&value.to_le_bytes());
+            self.ctrl.0[RX_WAIT..RX_WAIT + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
     fn ready() {
         fake::set(STATUS, link::SHM_READY);
+        fake::set(LINK_START as usize + link::SHM_GENERATION, 2);
+        fake::set(
+            LINK_START as usize + rp1_proto::wake::mailbox::BOOT_EPOCH,
+            2,
+        );
+        fake::alias(MSIX_SET, MSIX_SET - 0x800, true);
+        fake::alias(MSIX_SET + 0x400, MSIX_SET - 0x800, false);
         fake::take();
     }
     fn writes() -> Vec<(usize, u32)> {
@@ -353,25 +351,17 @@ mod tests {
     }
 
     #[test]
-    fn notifiers_take_no_room_in_an_endpoint() {
+    fn poll_notifier_takes_no_room_in_an_endpoint() {
         use core::mem::size_of;
         assert_eq!(size_of::<RingTx<Word>>(), size_of::<shm::RingTx<Word>>());
-        assert_eq!(
-            size_of::<RingTx<Word, HostIrq>>(),
-            size_of::<shm::RingTx<Word>>()
-        );
         assert_eq!(size_of::<RingRx<Word>>(), size_of::<shm::RingRx<Word>>());
-        assert_eq!(
-            size_of::<RingRx<Word, Doorbell<27, 1>>>(),
-            size_of::<shm::RingRx<Word>>()
-        );
     }
 
     #[test]
-    fn host_irq_ring_pulses_once_per_reader_sleep() {
+    fn irq_ring_pulses_once_per_reader_arm() {
         ready();
         let mut memory = Memory::new();
-        let mut tx = memory.tx::<HostIrq>();
+        let mut tx = memory.irq_tx();
         // Awake reader: no pulse.
         assert_eq!(tx.send(&[1; 4]), Ok(()));
         assert_eq!(writes(), []);
@@ -394,7 +384,7 @@ mod tests {
         ready();
         let mut memory = Memory::new();
         memory.set_waiting(1);
-        let mut tx = memory.tx::<Poll>();
+        let mut tx = memory.tx(Poll);
         assert_eq!(tx.send(&[1; 4]), Ok(()));
         assert_eq!(tx.send_slice(&[[2; 4]]), Ok(1));
         assert_eq!(tx.flush(), Ok(false));
@@ -406,7 +396,7 @@ mod tests {
         ready();
         let mut memory = Memory::new();
         memory.set_waiting(1);
-        let mut tx = memory.tx::<HostIrq>();
+        let mut tx = memory.irq_tx();
         assert_eq!(tx.push(&[1; 4]), Ok(()));
         assert_eq!(tx.push_slice(&[[2; 4]]), Ok(1));
         assert_eq!(tx.push_with(2, |k, v| *v = [k as u32; 4]), Ok(2));
@@ -423,8 +413,8 @@ mod tests {
             let mut memory = Memory::new();
             let mut linux = memory.linux_tx();
             linux.push(&[7; 4]).unwrap();
-            let mut rx = memory.rx::<Doorbell<26, 0>>();
-            let mut tx = memory.tx::<HostIrq>();
+            let mut rx = memory.irq_rx();
+            let mut tx = memory.irq_tx();
             memory.set_waiting(1);
             let before = (memory.data.0, memory.ctrl.0);
             fake::set(STATUS, status);
@@ -448,25 +438,23 @@ mod tests {
     fn an_empty_doorbell_ring_is_armed_at_open() {
         ready();
         let mut memory = Memory::new();
-        let rx = memory.rx::<Doorbell<26, 0>>();
+        let rx = memory.irq_rx();
         assert_eq!(memory.waiting() & 1, 1);
         assert_eq!(writes(), []);
         let mut linux = memory.linux_tx();
         linux.push(&[1; 4]).unwrap();
-        assert!(linux.reader_asleep());
+        assert_eq!(memory.waiting() & 1, 1);
         assert_eq!(rx.available(), 1);
     }
 
-    /// Messages sent before open rang no doorbell: open raises it once for them.
+    /// The first thread drain can see messages that arrived before the reader attached.
     #[test]
-    fn a_doorbell_ring_with_messages_raises_its_doorbell_at_open() {
+    fn the_first_drain_services_preexisting_messages() {
         ready();
         let mut memory = Memory::new();
         memory.linux_tx().push(&[1; 4]).unwrap();
-        let mut rx = memory.rx::<Doorbell<26, 0>>();
-        assert_eq!(writes(), [(0x400d_2108, 1 << 26)]);
-        assert_eq!(memory.waiting() & 1, 0);
-        // The handler's drain takes the message and arms.
+        let mut rx = memory.irq_rx();
+        assert_eq!(writes(), []);
         let mut got = Vec::new();
         assert_eq!(rx.drain(16, |v| got.push(v)), Ok(Progress::Idle));
         assert_eq!(got, [[1; 4]]);
@@ -478,8 +466,8 @@ mod tests {
         ready();
         let mut down = Memory::new();
         let mut up = Memory::new();
-        let mut server = crate::Server::new(up.tx::<Poll>(), down.rx::<Doorbell<27, 1>>());
-        let mut replies = up.rx::<Poll>();
+        let mut server = crate::Server::new(up.tx(Poll), down.irq_rx());
+        let mut replies = up.rx(Poll);
         assert_eq!(server.serve(1, |_| panic!("empty")), Ok(Progress::Idle));
         down.linux_tx().push_slice(&[[1; 4], [2; 4]]);
         assert_eq!(server.serve(0, |v| [v[0] + 10; 4]), Ok(Progress::More));
@@ -490,14 +478,14 @@ mod tests {
     }
 
     #[test]
-    fn full_poll_reply_ring_rearms_legacy_rpc_requests() {
+    fn full_poll_reply_ring_rearms_rpc_requests() {
         ready();
         let mut down = Memory::new();
         let mut up = Memory::new();
-        let tx = up.tx::<Poll>();
-        let mut server = crate::Server::new(tx, down.rx::<Doorbell<27, 1>>());
+        let tx = up.tx(Poll);
+        let mut server = crate::Server::new(tx, down.irq_rx());
         let mut requests = down.linux_tx();
-        let mut replies = up.rx::<Poll>();
+        let mut replies = up.rx(Poll);
         for value in 0..DEPTH {
             requests.push(&[value; 4]).unwrap();
         }
@@ -506,7 +494,7 @@ mod tests {
         assert_eq!(replies.recv(), Ok(Some([0; 4])));
 
         requests.push(&[DEPTH; 4]).unwrap();
-        assert!(requests.wake_needed());
+        assert_eq!(down.waiting() & 1, 1);
         assert_eq!(server.serve(1, |v| v), Ok(Progress::More));
     }
 
@@ -516,15 +504,15 @@ mod tests {
         let mut down = Memory::new();
         let mut up = Memory::new();
         down.linux_tx().push_slice(&[[1; 4], [2; 4]]);
-        let mut tx = up.tx::<Poll>();
+        let mut tx = up.tx(Poll);
         tx.send_slice(&[[0; 4]; DEPTH as usize]).unwrap();
-        let mut server = crate::Server::new(tx, down.rx::<Doorbell<27, 1>>());
+        let mut server = crate::Server::new(tx, down.irq_rx());
         assert_eq!(
             server.serve(2, |_| panic!("no reservation")),
             Ok(Progress::Idle)
         );
 
-        let mut replies = up.rx::<Poll>();
+        let mut replies = up.rx(Poll);
         assert_eq!(replies.recv(), Ok(Some([0; 4])));
         assert_eq!(
             server.serve(2, |v| {
@@ -549,7 +537,7 @@ mod tests {
     fn a_poll_reader_is_never_armed() {
         ready();
         let mut memory = Memory::new();
-        let mut rx = memory.rx::<Poll>();
+        let mut rx = memory.rx(Poll);
         let mut linux = memory.linux_tx();
         assert_eq!(rx.drain(1, |_| panic!("empty")), Ok(Progress::Idle));
         linux.push_slice(&[[1; 4], [2; 4], [3; 4]]);

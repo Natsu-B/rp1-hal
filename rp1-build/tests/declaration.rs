@@ -18,16 +18,27 @@ fn error(body: &str, expected: &[&str]) {
 
 #[test]
 fn only_current_schema_is_accepted() {
-    for body in ["", "schema = 3", "schema = 3\nlink_wake = 'legacy'"] {
+    for body in ["", "schema = 3"] {
         assert_eq!(toml::from_str::<Declaration>(body).unwrap().schema, 3);
     }
-    error("schema = 2", &["E0", "schema 2 was removed", "omit schema"]);
+    error("schema = 2", &["E0", "omit schema", "schema = 3"]);
     error("schema = 1", &["E0", "schema = 3"]);
+    error("link_wake = 'irq'", &["unknown field", "link_wake"]);
+}
+
+#[test]
+fn host_irq_belongs_to_a_link() {
     error(
-        "schema = 2\nlink_wake = 'experimental'",
-        &["schema 2 was removed"],
+        "[proc1]\nhost_irq = true",
+        &["host_irq requires a declared link"],
     );
-    error("link_wake = 'experimental'", &["link_wake must be", "irq"]);
+    error(
+        "startup_doorbell = 26\n[proc0]\nwait_timer = 'ALARM1'",
+        &["IRQ link requires host_irq = true"],
+    );
+    parse("startup_doorbell = 26\n[proc0]\nwait_timer = 'ALARM1'\n[proc1]\nhost_irq = true")
+        .validate()
+        .unwrap();
 }
 
 #[test]

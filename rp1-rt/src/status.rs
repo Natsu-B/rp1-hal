@@ -18,7 +18,7 @@ use rp1_proto::{
 ))]
 mod panic_handler;
 
-/// Compile-time check used by generated v3 resources.
+/// Compile-time check for firmware that declares a link.
 #[cfg(feature = "link-wake")]
 #[doc(hidden)]
 pub const __REQUIRES_LINK_WAKE: () = ();
@@ -67,7 +67,7 @@ pub(crate) fn start(core: u32) {
             unsafe extern "C" {
                 static __rp1_status_clear_end: u8;
             }
-            // Cargo feature unification can enable link-wake in a legacy layout.
+            // Use the declared boundary even when Cargo unifies runtime features.
             (&raw const __rp1_status_clear_end)
                 .addr()
                 .wrapping_sub(rp1_proto::LINK_START as usize)
@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_initialization_preserves_words_at_the_first_ring_offset() {
+    fn status_only_initialization_preserves_following_link_words() {
         let _page = PAGE_LOCK.lock().unwrap();
         word(s::END).store(17, Relaxed);
         field(1, s::LINE).store(99, Relaxed);
@@ -418,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn proc0_clears_the_experimental_mailbox_before_startup() {
+    fn proc0_clears_the_mailbox_before_startup() {
         use rp1_proto::wake::mailbox;
 
         let _page = PAGE_LOCK.lock().unwrap();

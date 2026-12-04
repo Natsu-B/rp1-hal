@@ -31,8 +31,15 @@ fn descriptor(entries: &[(u8, u16)]) -> Vec<u8> {
     record(&mut bytes, note::OWNERSHIP, &own);
     record(&mut bytes, note::CLOCK, &[1, 0, 0, 0, 0]);
     record(&mut bytes, note::BOOT, &[0; 65]);
+    let area = note::ShmArea {
+        size: 0x10_0000,
+        handoff: rp1_proto::HANDOFF,
+        sram_end: rp1_proto::wake::mailbox::END as u16,
+        phys: rp1_proto::SHM_PHYS,
+    };
+    record(&mut bytes, note::SHM_AREA, &area.encode());
     bytes[..8].copy_from_slice(note::MAGIC);
-    bytes[8..12].copy_from_slice(&[2, 0, 32, 0]);
+    bytes[8..12].copy_from_slice(&[note::VERSION as u8, 0, 32, 0]);
     let len = bytes.len() as u32;
     bytes[12..16].copy_from_slice(&len.to_le_bytes());
     bytes[24] = 1;
@@ -72,6 +79,12 @@ fn fixture(extra: &str) -> (Fdt, Vec<u8>) {
         (ownership_kind::BLOCK, 16),
     ]);
     set(&mut fdt, "/rp1-firmware", "rp1,note", note.clone());
+    set(
+        &mut fdt,
+        "/rp1-firmware",
+        "rp1,abi",
+        u32::from(note::VERSION).to_be_bytes().into(),
+    );
     (fdt, note)
 }
 fn set(fdt: &mut Fdt, path: &str, prop: &str, value: Vec<u8>) {
@@ -95,7 +108,7 @@ fn uart3() -> &'static str {
 }
 
 #[test]
-fn legacy_dtb_accepts_absent_or_matching_abi_cell() {
+fn final_dtb_requires_the_matching_note_abi() {
     let (mut fdt, note) = fixture("");
     let check_abi = |tree: &Fdt| {
         check::final_conflicts(tree, &note)
@@ -104,20 +117,23 @@ fn legacy_dtb_accepts_absent_or_matching_abi_cell() {
             .any(|conflict| conflict == "/rp1-firmware rp1,abi differs from the ELF note")
     };
     assert!(!check_abi(&fdt));
+    let node = fdt.find("/rp1-firmware").unwrap();
+    fdt.remove_prop(node, "rp1,abi");
+    assert!(check_abi(&fdt));
     set(
         &mut fdt,
         "/rp1-firmware",
         "rp1,abi",
         2u32.to_be_bytes().into(),
     );
-    assert!(!check_abi(&fdt));
+    assert!(check_abi(&fdt));
     set(
         &mut fdt,
         "/rp1-firmware",
         "rp1,abi",
         3u32.to_be_bytes().into(),
     );
-    assert!(check_abi(&fdt));
+    assert!(!check_abi(&fdt));
 }
 
 #[test]
@@ -1301,10 +1317,9 @@ fn owned_dma_consumers_are_disabled_and_rp1_dma_is_no_longer_protected() {
     assert!(disables(&resolve(&fdt, &note, policy).unwrap()).is_empty());
 }
 
-/// A v3 note with link wake (owner proc0, no startup doorbell).
+/// A note with link wake (owner proc0, no startup doorbell).
 fn link_wake_note() -> Vec<u8> {
     let mut bytes = descriptor(&[]);
-    bytes[8] = note::LINK_WAKE_VERSION as u8;
     let link = note::Link {
         cores: [
             note::LinkCore {
@@ -1320,16 +1335,8 @@ fn link_wake_note() -> Vec<u8> {
         owner: 0,
         startup_doorbell: None,
     };
-    // Link wake needs the shared-memory area that holds its mailbox.
-    let area = note::ShmArea {
-        size: 0x10_0000,
-        handoff: rp1_proto::HANDOFF,
-        sram_end: rp1_proto::wake::mailbox::END as u16,
-        phys: rp1_proto::SHM_PHYS,
-    };
     for (kind, value) in [
-        (note::SHM_AREA, &area.encode()[..]),
-        (note::LINK, &link.encode()),
+        (note::LINK, &link.encode()[..]),
         (note::LINK_WAKE, &wake.encode()),
     ] {
         bytes.extend(kind.to_le_bytes());

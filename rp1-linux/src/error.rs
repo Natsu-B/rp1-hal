@@ -25,18 +25,16 @@ pub enum Error {
     Unsupported,
     /// The boot NOTE declares no shared memory.
     NoSharedMemory,
-    /// The boot NOTE uses a different wire than the selected open method.
-    NoteVersion { found: u16, expected: u16 },
     /// RP1 rejected shared-memory startup for the current boot.
     Startup(StartupError),
-    /// Another owner holds the endpoint, all RPC slots have outstanding requests, or a
+    /// Another owner holds the listener or endpoint, all RPC slots have outstanding requests, or a
     /// writer=both block has a write section open ([`crate::BlockMap::begin_write`]).
     Busy,
     /// The firmware's note has no such endpoint (or, for status, no LINK record).
     Unknown,
     /// The current session lost its serving core or its connection.
     PeerDown(PeerDown),
-    /// BAR2 reads 0xffff_ffff: the PCIe link to RP1 is down. An attached v3
+    /// BAR2 reads 0xffff_ffff: the PCIe link to RP1 is down. An attached
     /// session reports this through `PeerDown(LinkDown)`.
     LinkDown,
     /// The firmware's status words are layout version `firmware`, not this crate's.
@@ -108,14 +106,6 @@ impl fmt::Display for Error {
             Self::Startup(reason) => write!(f, "RP1 startup failed ({reason:?})"),
             Self::Unsupported => write!(f, "unsupported link capability or wait mode"),
             Self::NoSharedMemory => write!(f, "firmware declares no shared memory"),
-            Self::NoteVersion { found, expected } => {
-                let action = if *found == rp1_proto::note::VERSION_V2 {
-                    "use Firmware::open_legacy() or rebuild for the schema 3 IRQ wire"
-                } else {
-                    "use Firmware::open()"
-                };
-                write!(f, "boot NOTE is v{found}, expected v{expected}; {action}")
-            }
             Self::Busy => write!(
                 f,
                 "the endpoint is held, all RPC slots are outstanding, or a shared block has a write section open"

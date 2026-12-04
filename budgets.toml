@@ -11,7 +11,7 @@
 
 [dual-core]
 package = "dual-core"
-declaration_sha256 = "379781f44b242e7f66f825b32d00f20502c04cb38c5549f18205757363dabf89"
+declaration_sha256 = "2c54c3e976d41d05d045a03ceaa29e55dbd54d063312e2189a9b80b2eeaf9385"
 image = 33144
 isram = 5016
 dsram = 3176
@@ -22,7 +22,7 @@ resident_reach = 11
 
 [peripherals]
 package = "peripherals"
-declaration_sha256 = "f503d6d618cec0f213e0bfc8dc01b364a7109e923c4aa167b4249b722b4a519d"
+declaration_sha256 = "2e4055377666b196b11e475de18319e0770bb88a8a597932954de79f1e830b3b"
 image = 36936
 isram = 6112
 dsram = 3280
@@ -34,7 +34,7 @@ resident_reach = 7
 # The planned servo product, with the parts that exist. Not an example yet.
 [servo-skeleton]
 package = "servo-skeleton"
-declaration_sha256 = "45b469a202cfd5bb6ae6b25e8be93e13d7c94c3ccf949c8cba453bbd8d0f002c"
+declaration_sha256 = "5f2446e8a9553602f0f02628a75fff68fb56fb025d9684151ffedc863672780b"
 image = 19848
 isram = 2432
 dsram = 3176
@@ -45,7 +45,7 @@ resident_reach = 8
 
 [servo-skeleton-outputs]
 package = "servo-skeleton"
-declaration_sha256 = "bf35e3809f5417d6d30796195f2c171247ec54ae6f111d361694b4897dd30d19"
+declaration_sha256 = "7a0bdac2c39aa5150db174791eb5e689cc19bbd6b7d785395c3e33cd6271b3c9"
 image = 25672
 isram = 3012
 dsram = 3248
@@ -57,7 +57,7 @@ resident_reach = 8
 # servo-skeleton-outputs with its PWM output behind the safety gate (EN on GPIO13), lease-less.
 [servo-skeleton-safety]
 package = "servo-skeleton"
-declaration_sha256 = "13cb931c2bf01f8459f57cb283502ade4e439acb7e407c471ff91b5e6b442996"
+declaration_sha256 = "7748d7b8b1daf646ff72ae89bdab641d14371946851028c374f5a25365d877d7"
 image = 29848
 isram = 5984
 dsram = 3344

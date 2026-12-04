@@ -4,7 +4,7 @@
 mod control;
 
 use rp1_linux::{Client, Firmware};
-use rp1_proto::note::{LINK_WAKE, LINK_WAKE_VERSION, LinkWake, Note, SHM_REGION, ShmRegion};
+use rp1_proto::note::{LINK_WAKE, LinkWake, Note, SHM_REGION, ShmRegion};
 use std::{
     fs::{self, OpenOptions},
     io::{BufWriter, Read, Write},
@@ -42,8 +42,8 @@ fn check_note() -> Result<()> {
     let note = Note::parse(&bytes).map_err(rp1_linux::Error::from)?;
     let wake = note.get(LINK_WAKE).ok_or("missing link startup record")?;
     let wake = LinkWake::parse(wake.value).map_err(rp1_linux::Error::from)?;
-    if note.version() != LINK_WAKE_VERSION || wake.startup_doorbell != Some(26) || wake.owner != 1 {
-        return Err("P-M needs the v3 request-driven link".into());
+    if wake.startup_doorbell != Some(26) || wake.owner != 1 {
+        return Err("P-M needs the request-driven link".into());
     }
     for name in ["ping-dn", "ping-up"] {
         let count = note

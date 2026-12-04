@@ -131,7 +131,7 @@ STATIC: proc0 uses `rp1::link::enable_on_request` for the NOTE 3 startup doorbel
 optional whole-window probe precedes that transaction. It polls a separate lab request
 at link+0x30, maps the declared reservation through the test hook, patterns and reads back
 every word, and publishes the result at link+0x24. A normal startup request can arrive
-without the lab probe. No client can open endpoints until the v3 header is ready.
+without the lab probe. No client can open endpoints until the header is ready.
 
 STATIC: the lab entry points that skip a protocol step (the ring checks without their
 readback, the probe mapping, the stop before park and the delivery fixture profile) exist only
@@ -258,8 +258,9 @@ doorbell and IRQ ping. The proc0-link image gives proc0 the vector for `down0` c
 and both outbound rings, with GPIO26 for the data doorbell. Both use GPIO25 for startup.
 The ISR acknowledges the force and records its vector. The thread drains data and
 publishes credit after that acknowledgement. It raises the doorbell again on `More`
-and once after attaching readers to service data queued at open. The NOTE 2 assertion
-that the **reply** ran with IPSR 16 was removed. The GPIO27 IRQ still reports IPSR 16.
+and once after attaching readers to service data queued at open. The earlier assertion
+that the **reply** ran with IPSR 16 was removed: replies now run in thread mode (IPSR 0).
+The GPIO27 IRQ still reports IPSR 16.
 
 TIMER_0 still records the 1 kHz test and interrupt-entry latency in the ISR.
 During `mix-irq`, TIMER_0 provides 2,000 ticks at 500 µs intervals. The thread publishes
@@ -285,9 +286,10 @@ requires all eight to drain without corruption. If a Linux → RP1 ring has pend
 and its tail holds still for 1 s, the client fails with `*_STALL`. The RP1 reader has no
 timed re-check.
 
-HW (2026-11-26, cold boot ×1): the previous NOTE 2 image passed transfer, budget,
-concurrent readers and kill checks with zero stalls. Both record-only controls recorded
-zero stalls. The NOTE 3 split and listener handoff have STATIC coverage pending hardware.
+HW (2026-11-26, cold boot ×1): the earlier image, which drained in the ISR, passed transfer,
+budget, concurrent readers and kill checks with zero stalls. Both record-only controls
+recorded zero stalls. The thread-mode split and listener handoff have STATIC coverage
+pending hardware.
 
 ## Interrupt sweep image (HW 2026-11-15)
 
@@ -582,10 +584,10 @@ Each run checks every message and prints one `RINGIRQ` line (`missing`, `corrupt
 Notified IRQ runs must be woken by interrupts
 (`woken > 0`, `late` at most 1 % of the sleeps); the designated `paced-irq` run must also have
 slept (`sleeps > 0`, `woken > 0`), else it is `INCONCLUSIVE` and no `RINGIRQ_PASS` is printed.
-In `suppressed-irq` (command 15), the v3 wait reports `NotifyLost` at the 10 ms test
+In `suppressed-irq` (command 15), the wait reports `NotifyLost` at the 10 ms test
 deadline and the data remains readable. Require `pulses=0`, `late > 0` and each wait
 within 50 ms, including Linux scheduling. `RINGIRQ_PASS` requires every run to pass.
-HW (2026-11-05, cold boot ×3) for the previous wire is recorded in docs/design.md §6.2.
+HW for this procedure is pending.
 
 ## Real Raspberry Pi OS environment (`realos/`)
 

@@ -1,6 +1,6 @@
 use crate::{
-    Error, Firmware, PeerDown, Result, RingRx, Session, Waitable, notify::listener::poll_until,
-    strict::StrictSession,
+    Error, Firmware, PeerDown, Result, RingRx, Session, Waitable, link_wake::WakeSession,
+    notify::listener::poll_until,
 };
 use rp1_proto::Message;
 use std::{
@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-/// Result of preparing or dispatching a strict wait.
+/// Result of preparing or dispatching an IRQ wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WaitState {
     /// All tickets are armed. Poll the fd until the original deadline.
@@ -18,7 +18,7 @@ pub enum WaitState {
     Ready(usize),
 }
 
-/// A v3 wait over one or more IRQ endpoints sharing an exclusive UIO listener.
+/// A wait over one or more IRQ endpoints sharing an exclusive UIO listener.
 ///
 /// For external polling, call [`prepare`](Self::prepare), poll `POLLIN` on
 /// [`as_fd`](Self::as_fd), and call [`dispatch`](Self::dispatch) after every poll
@@ -45,7 +45,7 @@ struct Armed {
 }
 
 impl Firmware {
-    /// Borrow one or more IRQ endpoints from this v3 session. At most one wait
+    /// Borrow one or more IRQ endpoints from this session. At most one wait
     /// may be armed at a time. Drop the set before receiving from its endpoints.
     pub fn wait_set<'a, 'endpoints>(
         &self,
@@ -55,17 +55,9 @@ impl Firmware {
     }
 
     /// Block until an endpoint is ready or the absolute deadline is reached.
-    /// On v3 IRQ, `NotifyLost` leaves the data available to receive.
+    /// `NotifyLost` leaves the data available to receive.
     pub fn wait_any(&self, endpoints: &mut [&mut dyn Waitable], end: Instant) -> Result<usize> {
-        if self.strict.is_some() {
-            self.wait_set(endpoints)?.wait(end)
-        } else {
-            self.wait_any_legacy(endpoints, Some(end))?;
-            endpoints
-                .iter()
-                .position(|ep| ep.available() != 0)
-                .ok_or(Error::Timeout)
-        }
+        self.wait_set(endpoints)?.wait(end)
     }
 }
 
@@ -106,10 +98,9 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         session: Rc<Session>,
         endpoints: &'a mut [&'endpoints mut dyn Waitable],
     ) -> Result<Self> {
-        session.strict.as_ref().ok_or(Error::Unsupported)?;
         if !endpoints
             .iter()
-            .all(|ep| ep.strict_endpoint(Rc::as_ptr(&session).cast()))
+            .all(|ep| ep.irq_endpoint(Rc::as_ptr(&session).cast()))
             || endpoints.is_empty()
         {
             return Err(Error::Unsupported);
@@ -129,16 +120,13 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         })
     }
 
-    fn strict(&self) -> &StrictSession {
-        self.session
-            .strict
-            .as_ref()
-            .expect("WaitSet requires a v3 session")
+    fn wake(&self) -> &WakeSession {
+        &self.session.wake
     }
 
     /// The borrowed link fd for level-triggered polling. Only dispatch consumes it.
     pub fn as_fd(&self) -> BorrowedFd<'_> {
-        self.strict().listener.as_fd()
+        self.wake().listener.as_fd()
     }
 
     /// Start a fresh wait. A ready return requires no external poll.
@@ -147,7 +135,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     }
 
     fn prepare_wait(&mut self, end: Option<Instant>, report_lost: bool) -> Result<WaitState> {
-        if self.strict().busy.replace(true) {
+        if self.wake().busy.replace(true) {
             return Err(Error::Busy);
         }
         self.armed = Some(Armed { end, report_lost });
@@ -194,7 +182,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
 
     fn arm_mailbox(&mut self) -> Result<()> {
         let link = &self.session.link;
-        self.strict().with_mailbox(link, |t| t.arm())?;
+        self.wake().with_mailbox(link, |t| t.arm())?;
         self.mailbox_armed = true;
         Ok(())
     }
@@ -212,7 +200,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     /// the link fd. If both are ready, handle the supervisor first. This invalidates
     /// the session without touching BAR2, which may already be inaccessible.
     pub fn dispatch_supervisor(&mut self) -> Result<WaitState> {
-        self.strict().supervisor_down.set(true);
+        self.wake().supervisor_down.set(true);
         self.cleanup_checked = false;
         self.finish(Err(Error::PeerDown(PeerDown::Supervisor)))
     }
@@ -274,8 +262,8 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     }
 
     fn intake(&self, revents: libc::c_short) -> Result<bool> {
-        self.strict().check_supervisor()?;
-        let listener = &self.strict().listener;
+        self.wake().check_supervisor()?;
+        let listener = &self.wake().listener;
         let result = listener.intake();
         if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 || result.is_err() {
             // A kernel error flag alone does not identify the RP1 session state.
@@ -287,15 +275,15 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     }
 
     fn check(&self) -> Result<()> {
-        let strict = self.strict();
-        strict.check_link(&self.session.link)?;
+        let wake = self.wake();
+        wake.check_link(&self.session.link)?;
         self.session.check_header()?;
         for core in 0..2 {
             if self.cores & (1 << core) != 0 {
                 match self.session.check_peer(core) {
                     Err(e @ Error::PeerDown(PeerDown::Terminal { .. })) => {
                         if self.mailbox_armed {
-                            strict.with_mailbox(&self.session.link, |t| t.acknowledge())?;
+                            wake.with_mailbox(&self.session.link, |t| t.acknowledge())?;
                         }
                         return Err(e);
                     }
@@ -342,7 +330,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         if self.armed.take().is_none() {
             return Ok(());
         }
-        self.strict().busy.set(false);
+        self.wake().busy.set(false);
         // An immediate ready result held the listener but did not arm anything.
         if !self.tickets_armed {
             self.cleanup_checked = false;
@@ -358,7 +346,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         }
         if mailbox_armed {
             let link = &self.session.link;
-            self.strict().with_mailbox(link, |t| t.cancel())?;
+            self.wake().with_mailbox(link, |t| t.cancel())?;
         }
         Ok(())
     }

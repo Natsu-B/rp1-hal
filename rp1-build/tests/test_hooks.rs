@@ -6,16 +6,9 @@ use std::path::Path;
 
 /// Each entry point and the source that defines it.
 const HOOKS: &[(&str, &str)] = &[
-    (
-        "rp1-proto/src/shm/wait.rs",
-        "fn __reader_asleep_without_readback",
-    ),
-    ("rp1-proto/src/shm/wait.rs", "fn __drain_without_readback"),
     ("rp1-proto/src/shm/wake.rs", "fn __arm_without_readback"),
-    ("rp1-link/src/ring.rs", "fn __drain_without_readback"),
     ("rp1-link/src/ring.rs", "fn __set_arm_readback"),
     ("rp1-link/src/lib.rs", "fn __flush_probe_window"),
-    ("rp1-link/src/generated.rs", "fn map_probe"),
     ("rp1-linux/src/lib.rs", "fn __send_without_readback"),
     ("rp1-linux/src/lib.rs", "fn __push_without_wake"),
     ("rp1-hal/src/platform/pcie.rs", "fn __map_shm_for_probe"),
@@ -47,17 +40,6 @@ fn every_hook_is_behind_test_hooks() {
             .any(|line| line.contains("feature = \"test-hooks\""));
         assert!(gated, "{file}: {item} is not behind the test-hooks feature");
     }
-    // The generated probe mapping is opted into by `__configure_with_probe` (behind
-    // rp1-build `test-hooks`); rp1-build's unit tests check both outputs.
-    let lib = fs::read_to_string(root().join("rp1-build/src/lib.rs")).unwrap();
-    let at = lib.find("pub fn __configure_with_probe").unwrap();
-    assert!(
-        lib[..at]
-            .lines()
-            .rev()
-            .take(4)
-            .any(|l| l == "#[cfg(feature = \"test-hooks\")]")
-    );
 }
 
 /// `test-hooks = [...]` or a named part such as `test-hooks-slot-timing = [...]`.

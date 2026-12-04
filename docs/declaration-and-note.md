@@ -164,8 +164,8 @@ schema 3 では `notify` は既定で両方向 `irq`。`notify = { dn = "irq", u
 | 周期のアラーム | `periodic = "ALARMn"`（コアごとに 1 本）/ `periodic = "wait_timer"` | アラーム単位（`timer` と同じ所有） | `"ALARMn"`: リソース `periodic: rp1_hal::timer::Alarm<n>` と IRQ（26..29）。`"wait_timer"`: 何も足さない |
 | SysTick | `systick = true` | コアごと（各コアに 1 個、所有の衝突は無い） | リソース `systick: rp1_hal::systick::SysTick<CORE>`、そのコアの `fn SysTick()` |
 | ピン | `gpio = [..]`、`gpio_irq = [..]` | ピン単位（funcsel、pad、SYS_RIO、イベント選択） | — |
-| RP1 → Linux 割り込み | `host_irq = true`（1 コアだけ） | MSI-X vector 29 の `MSIX_CFG.TEST`（`TIMER.ALARM3` も所有） | リソース `host_irq: rp1_link::notify::HostIrq`、そのコアの `notify = "irq"` rp1-to-linux 端点、overlay の `rp1:irq` UIO |
-| Linux → RP1 ドアベル | `doorbell = N`（コアごとに 1 本、N は 0..=27） | そのコアの `PROCn_INTF` の bit N とピン N（パッドは使わない） | リソース `doorbell: rp1::DoorbellK`（`rp1_link::notify::Doorbell<N, K>`）、そのコアの `IO_BANK0` 線、`notify = "irq"` linux-to-rp1 端点、note LINK のピン。`Pin` / `PinIrq` は作らない |
+| RP1 → Linux 割り込み | `host_irq = true`（1 コアだけ） | MSI-X vector 29 の `MSIX_CFG.TEST`（`TIMER.ALARM3` も所有） | リソース `host_irq: rp1_link::notify::VectorOwner`、そのコアの `notify = "irq"` rp1-to-linux 端点、overlay の `rp1:irq` UIO |
+| Linux → RP1 ドアベル | `doorbell = N`（コアごとに 1 本、N は 0..=27） | そのコアの `PROCn_INTF` の bit N とピン N（パッドは使わない） | リソース `doorbell: rp1::DoorbellK`（`rp1_link::notify::Doorbell<N, K>`。IRQ リングの受信は `WakeDoorbellK`）、そのコアの `IO_BANK0` 線、`notify = "irq"` linux-to-rp1 端点、note LINK のピン。`Pin` / `PinIrq` は作らない |
 | バンク | 自動 | ピンを 1 本でも持つと、そのバンクの電圧設定は読むだけ | — |
 | システム | `log`、`clock.authority = "rp1"` | RP1 全体（コアに属さない） | UART0 と GPIO 14/15 / クロック生成器 |
 | Linux | `linux.keep`（省略時はボード既定。書くと既定を置き換える） | インスタンスとピン | 宣言できない（E3/E4） |
@@ -418,8 +418,8 @@ pub mod rp1 {
 
 ## 2. `.note.rp1` の形式
 
-ELF の note（`SHT_NOTE`、非ロード）。namesz = 4、name = `"RP1\0"`、type は v2 が
-`0x52503102`、実験的 v3 が `0x52503103`。type と descriptor version を照合する。
+ELF の note（`SHT_NOTE`、非ロード）。namesz = 4、name = `"RP1\0"`、type は `0x52503103`。
+type と descriptor version を照合する。
 すべてリトルエンディアン。desc は 4 バイト境界。
 
 ### 2.1 ヘッダー（32 バイト）
@@ -427,7 +427,7 @@ ELF の note（`SHT_NOTE`、非ロード）。namesz = 4、name = `"RP1\0"`、ty
 | オフセット | 型 | 内容 |
 |---|---|---|
 | 0 | `[u8; 8]` | `"RP1NOTE\0"` |
-| 8 | `u16` | descriptor version（通常 2、実験的 link wake は 3） |
+| 8 | `u16` | descriptor version = 3 |
 | 10 | `u16` | ヘッダー長 = 32 |
 | 12 | `u32` | desc 全体の長さ |
 | 16 | `u32` | flags（予約、0） |
@@ -473,20 +473,18 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 | Linux 側 `rp1-linux` | overlay が載せたコピー（`/rp1-firmware` ノードの `rp1,note` プロパティ）の SHM_*、LINK、RPC、FIRMWARE | 型 ID 不一致・名前が無い → `Err` |
 | `cargo rp1 check --dtb` | OWNERSHIP、LOG、SHM_AREA/SHM_REGION、note 全体 | ローダーと同じコード（`rp1_dt::check::enforce`）で起動時の結果を予測して表示する（STATIC）。ローダーが停止する場合（保護ノード、`on_conflict = "refuse"`、DT の不備）は失敗。衝突によるノードの無効化は既定で失敗、`--allow-boot-disable` で警告。gpiomem 方針だけの無効化は表示だけ。予測が起動時と一致するのは、渡した DTB がファームの渡す DTB と同じときだけ（[build.md](build.md) §3）。衝突として数えるもの（§3.2 手順 3）: 有効なノードの `pinctrl-N` が `rp1_gpio` 配下のグループで RP1 所有ピンを設定、所有ブロックのノード（`rp1_uartN` 等）が有効・ラベルが無い、authority=rp1 なのに `rp1_clocks` が有効、`rp1-shm` 予約が SHM_AREA と違う・他の予約や `/memreserve/` と重なる、`rp1:<name>` の UIO が領域と違う、`/rp1-firmware rp1,note` が ELF の note と違う、有効な gpio-hog・`gpio(s)`/`*-gpio(s)` の利用者が `gpio-reserved-ranges` の線を使う |
 
-### 2.4 Link wake（NOTE v3）
+### 2.4 Link wake
 
 **STATIC.** `[package.metadata.rp1]` の schema は 3（省略可）。SHM が無い
-ファームは `LINK_WAKE` を持たない NOTE v3 を生成し、`host_irq`、
+ファームは `LINK_WAKE` を持たない NOTE を生成し、`host_irq`、
 `startup_doorbell`、`rp1-rt` の `link-wake` feature は不要。
-SHM リンクは既定で `link_wake = "irq"`、リングの `notify` も既定で `"irq"`。
+SHM のリングは `notify = "irq"` が既定。
 各リングをポーリングする場合は `notify = "poll"` を指定する。
-旧方式を使う試験は `link_wake = "legacy"` を明示して NOTE v2 / SHM header v1
-を生成する。schema 2 の移行例は [リリースノート](release-notes.md#irq-link-wake-by-default)。
 
 IRQ リンクは `LINK`、`SHM_AREA`、critical `LINK_WAKE`（type `0x0024`、flags 1）を
 持つ。vector owner の `host_irq = true`、`startup_doorbell`、proc0 の `wait_timer` と
 `rp1-rt` の `link-wake` feature を指定する。起動時の mailbox のゼロ化は宣言から生成される
-リンク設定で決まる（STATIC）。legacy wire は feature が有効でも mailbox と同じ位置の ring を保持する。
+リンク設定で決まる（STATIC）。
 ローダーは有効な `rp1:irq` が RP1 MSI-X vector 29 の edge であることを照合する。
 
 `gpio_irq` とリンクのドアベルは proc0 と vector owner のどちらでも `IO_BANK0` を
@@ -509,13 +507,13 @@ pending のときだけそのハンドラを呼ぶ。`custom_doorbell_handler = 
 | 12 | `u32` | offered caps |
 
 capability の bit 0 / 1 / 2 / 3 は `LATCHED_WAKE` / `STARTUP_WAKE` /
-`CREDIT_WAKE` / `RPC_REPLY_WAKE`。共有メモリを使う v3 は
+`CREDIT_WAKE` / `RPC_REPLY_WAKE`。共有メモリを使うファームは
 `startup_doorbell = 26` のように未使用ピンを宣言し、proc0 に `wait_timer` を割り当てる。
 startup pin は force 専用で、pad は操作しない。この profile は bit 0、1、3 を提供し、
-bit 0 と 1 を必須とする。credit を使うリングがある場合は bit 2 も提供し必須とする。v3 で `rp1-to-linux` の `notify = "irq"` を使う
+bit 0 と 1 を必須とする。credit を使うリングがある場合は bit 2 も提供し必須とする。`rp1-to-linux` の `notify = "irq"` を使う
 ring は vector owner が担当する。別コアの通知は owner への引渡しが要る。
 SRAM の宣言領域は `0x100` から。mailbox、DDR header v2、ticket の手順は
-[通信規約 §10](protocol.md#10-link-wakenote-v3) を参照。
+[通信規約 §10](protocol.md#10-link-wake) を参照。
 
 ## 3. Linux 用 DT overlay（`rp1-app.dtbo`）
 

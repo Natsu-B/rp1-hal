@@ -29,10 +29,10 @@ M3 側（`rp1-link`）と Linux 側（`rp1-linux`）の両方がそれを使う�
 | オフセット | 内容 | 書く側 |
 |---|---|---|
 | 0x00〜0x23 | 固定語: ハンドオフ（0x00〜0x0c）、予約（0x10 / 0x14）、`SHM_GENERATION` / `SHM_STATUS` / `SHM_REQUEST`（0x18 / 0x1c / 0x20） | ローダー / Linux / proc0 |
-| 0x24〜0x3f | lab と診断用（lab のファームとスクリプトが 0x24 / 0x28 / 0x2c を使う）。ライブラリは使わない | lab |
+| 0x24〜0x3f | lab と診断用（lab のファームとスクリプトが 0x24 / 0x28 / 0x2c / 0x30 を使う）。ライブラリは使わない | lab |
 | 0x40〜0xbf | ファームの状態語（§9） | rp1-rt |
-| 0xc0〜0xff | NOTE v3 の link wake mailbox（§10）。v2 では宣言領域に割り当て可 | §10 |
-| 0x100〜 | 宣言した領域の SRAM 部分（v2 は 0xc0 から、v3 は 0x100 から） | 端点 |
+| 0xc0〜0xff | link wake mailbox（§10） | §10 |
+| 0x100〜 | 宣言した領域の SRAM 部分 | 端点 |
 | 0x17c0〜0x18bf | SCMI shmem | Linux / proc0 |
 
 0x00〜0x3f は凍結する。新しい語は足さない。
@@ -53,13 +53,14 @@ M3 側（`rp1-link`）と Linux 側（`rp1-linux`）の両方がそれを使う�
 | オフセット | 型 | 内容 | 書く側 |
 |---|---|---|---|
 | 0 | `[u8; 8]` | `"RP1SHM\0\0"` | RP1 |
-| 8 | `u16` | 規約の版 = 1 | RP1 |
+| 8 | `u16` | 規約の版 = 2 | RP1 |
 | 10 | `u16` | ヘッダー長 = 64 | RP1 |
-| 12 | `u32` | 世代番号（§4）。奇数 = 初期化中、偶数 = 使用可 | RP1 |
+| 12 | `u32` | 世代番号（§10.3）。奇数 = 初期化中、偶数 = 使用可 | RP1 |
 | 16 | `[u8; 32]` | note の SHA-256（Linux 側が自分の読んだ note と照合） | RP1 |
 | 48 | `u32` | 領域数 | RP1 |
 | 52 | `u32` | RP1 の起動からの経過（µs、生存確認用。任意） | RP1 |
-| 56 | `u64` | 予約 0 | — |
+| 56 | `u32` | 起動 epoch | RP1 |
+| 60 | `u32` | 合意した capabilities | RP1 |
 
 各 `shm` の位置（DDR・link ページ内のオフセット）は note の SHM_REGION にあるので、ヘッダーには目録を置かない。
 
@@ -84,12 +85,11 @@ T   payload 8 バイト境界に 0 埋め
 |---|---|---|
 | `head` | 書き手（次に書くスロットの添字） | 読み手の手元 |
 | `tail` | 読み手（次に読むスロットの添字） | 書き手の手元 |
-| `waiting` | 読み手（眠りカウンタ。眠る前と起きた後に 1 ずつ足す。奇数 = 眠っている） | 書き手の手元 |
 | `dropped` | 書き手（満杯で捨てた数） | 読み手の手元（観測用） |
 | `head_hi`（`head` の +4） | 書き手（`overwrite` のみ。`head` が `u32::MAX` から 0 へ回った回数） | 読み手の手元 |
 | `tail_hi`（`tail` の +4） | 読み手（`overwrite` のみ。`tail` が回った回数） | 書き手の手元 |
 
-| 向き | スロットと `head`・`dropped` | `tail`・`waiting` |
+| 向き | スロットと `head`・`dropped` | `tail` と通知語 |
 |---|---|---|
 | RP1 → Linux | DDR 領域 | link ページ |
 | Linux → RP1 | link ページ（小さい。宣言の深さ × スロット長が link ページの予算に入ること） | DDR 領域 |
@@ -110,7 +110,7 @@ T   payload 8 バイト境界に 0 埋め
 2. スロット `head` に `seq`・payload を書く。`reject` の `len` は書き手の `attach` が全スロットに一度だけ書く（値は変わらないので、未読スロットに同じ値を書き直しても読み手に影響しない）。M3 → DDR の posted 書き込みは 1 語 約 0.54 µs（HW, 2026-10-29）なので 1 件あたり 1 語減らす。
 3. 書き込みの完了を確定する（M3: `dsb`。Linux: Device 属性の書き込みは発行順に出る）。
 4. `head += 1` を書く。
-5. 通知を使うときだけ（`notify = "irq"`）: `head` を同じ窓から読み戻して到達を確定し（`RingTx::wake_needed`）、その後 `waiting`（手元）が奇数で、まだ通知していない値なら通知し、その値を覚える（§3.1）。1 回の眠りに通知は 1 回まで。追いついている読み手（偶数）には通知しない。バッチ（`push_slice`）なら 1 回に 1 度呼べば足りる。Linux → RP1 では記憶を持たず、奇数なら毎回鳴らす（`RingTx::reader_asleep`、§3.2）。
+5. IRQ 通知は、同じ窓からの readback で公開を完了してから ticket を確認する（§10.2）。
 
 読み手（`pop`）:
 
@@ -136,29 +136,6 @@ T   payload 8 バイト境界に 0 埋め
   競合が続いたら `NotReady` を返し、呼び手が再試行する。
   STATIC: 1 回の読み出しで `head` を読む間、または payload をコピーする間に書き手が `2^32` 件進んで一巡しても、読み手は検出できない。
   `tail` が `2^32` 件の境界をまたぎ、`tail` を公開した後に `tail_hi` を公開する前に読み手が終了すると、再 attach 時に誤って `Lost` を返すことがある。
-- `tail` と `waiting` は通知の間引きのためにだけ使う。
-
-眠る（`wait`、`notify = "irq"` の RP1 → Linux のリング）:
-
-1. 空でなければ眠らない。
-2. `waiting` を次の奇数にして相手側へ書き、**同じ窓から読み戻して**到達を確定する（posted 書き込みは `dsb` だけでは相手のメモリに届いた保証がない）。
-3. **もう一度 `head` を読み**、空でなければ `waiting` を偶数に戻して戻る（通知の取りこぼし防止）。
-   書き手側の 5. と対になり、両方が「自分の書き込みの到達を確定してから相手の値を読む」ので、両者が古い値を見て眠り続ける組み合わせは起きない（STATIC/DOC: PCIe の非 posted 読み出しは同じ経路の先行 posted 書き込みを追い越さない）。
-   - 書き手が `waiting` を古い（偶数の）値で読んだなら、その読み出しは書き手の `head` の到達より後なので、読み手の 3. の再読は新しい `head` を見る。
-   - 読み手の 3. が古い `head` を見たなら、読み手の 2. の到達はその前なので、書き手の 5. は奇数を見て通知する。
-4. 通知を上限付きで待つ（Linux: `rp1:irq` UIO の `poll`、1 回 10 ms まで）。戻ったら `waiting` を偶数にし、1. へ（起床は合図。§3）。
-   書き手が 1 件ずつ速く書く場合は、arm の前に短くポーリングする（`RingRx::set_spin`）と、取り消される arm とその通知が減る。
-
-- 値を数で持つ理由: 0/1 の旗では、書き手は「通知済みの眠り」と「新しい眠り」を区別できず、眠っている間ずっと push のたびに通知するか、
-  通知を 1 回に絞ると、読み手が起きて（0）すぐまた眠った（1）ときに書き手が 0 を見逃して次の眠りを通知しない。数なら続く眠りの値は違う。
-- 一巡: 書き手が覚えるのは最後に通知した値だけ。通知のないまま 2^31 回眠ると、その値が再び現れ、その眠りは通知されない
-  （10 ms ごとの再確認だけなら約 248 日）。データは読み手の上限付き再確認で拾う（遅れは最大 10 ms）。通知が合図にすぎない理由の一つ。
-- 再起動: 読み手の attach は `waiting` を読み、奇数（前の読み手が眠ったまま終わった）なら偶数へ進める。書き手の attach は「通知済み」を
-  持たない状態から始めるので、眠っている読み手には次の呼び出しで通知する。
-- 再確認で取り消した眠り（3. で空でなかった）の奇数値を書き手がその前に読んでいれば、通知は出る。その起床は後で空振りになる（許容）。
-- 代償: 通知を使う push（またはバッチ）ごとに PCIe の読み出し往復 1 回（`head` の読み戻し）。この読み戻しで posted 書き込みも完了する。
-- HW（2026-11-05、cold boot 3 回）: 10^6 件で欠落・破損・見直しでの拾い 0。数値は design.md §6.2。
-
 ### 2.4 順序の根拠と未確認点
 
 - RP1 → Linux: M3 の posted 書き込み（スロット → head）は同じ outbound 窓を順に通る。PCIe は posted 書き込みの順序を保つ（DOC）。
@@ -172,12 +149,9 @@ T   payload 8 バイト境界に 0 埋め
 `<name>-dn` は Linux → RP1、`<name>-up` は RP1 → Linux。どちらも `reader-local` と
 `reject` を使う。Linux は up、dn の順に UIO をロックする。channel は両端点を `split` できる。
 
-IRQ の名前付き channel では、Linux が応答の `tail` を公開してから既存のドアベルを鳴らす。
-成功した読み取り 1 回（バッチなら 1 バッチ）につき BAR1 への posted 書き込み 1 回で、空読みと RPC では鳴らさない。
-再 open 時にも 1 回通知し、`tail` の公開直後に前の読み手が終了した場合を扱う。
-`Channel::respond` は返答の空きを処理予算にして、満杯なら要求を消費せず `Idle` を返す。
-両リングが IRQ の場合は、この通知で処理を再開できる。旧クライアントにはこの通知がないため、
-`lab/ping-firmware` の legacy 像は既存の 1 秒の心拍でもイベントを送る。応答待ち専用のアラームは使わない。
+IRQ の名前付き channel では、受信側が `tail` を公開して credit ticket を通知する
+（§10.6）。`Channel::respond` は返答の空きだけ要求を消費する。満杯で待機する書き手は
+credit の通知で処理を再開する。
 
 RPC は同じ深さの 2 本を使う。ファームの `Server::serve` は要求順に 1 件ずつ応答する。
 応答の publish に失敗したら drain を止め、以後 `Reset` を返す。Linux の `Client::call` は
@@ -190,121 +164,37 @@ RPC は同じ深さの 2 本を使う。ファームの `Server::serve` は要�
 
 ## 3. 通知
 
-| 向き | 方法 | 実測 |
-|---|---|---|
-| Linux → RP1 | BAR1 の `PROCn_INTF` force → 読み手の `IO_BANK0`（`Doorbell<PIN, CORE>`、§3.2） | HW（2026-11-26、cold boot 1 回） |
-| Linux → proc0 | mailbox（SYSCFG PROC_EVENTS）。ch0 は SCMI が使うので ch1 以降。端点の通知には使わない | 配送は HW。遅延は未測定 |
-| RP1 → Linux | `host_irq = true` のコア（1 つだけ）が MSI-X vector 29（TIMER アラーム 3）の TEST をパルス → `rp1:irq` UIO の IRQ（`rp1_link::notify::HostIrq`、design.md §6.2）。hwirq58 は rp1-mailbox/SCMI が専有したまま | design.md §6.2（往復 p50 約 8.6 µs、HW 2026-11-05） |
-| どちらでも | 通知なし（`notify = "poll"`）。受け手がポーリング | — |
+| 向き | 方法 |
+|---|---|
+| Linux → RP1 | BAR1 の `PROCn_INTF` force → 受け手のコアの `IO_BANK0`（§3.2） |
+| Linux → proc0 | mailbox（SYSCFG PROC_EVENTS）。ch0 は SCMI が使うので ch1 以降。端点の通知には使わない |
+| RP1 → Linux | vector owner（`host_irq = true` のコア、1 つだけ）が MSI-X vector 29（TIMER アラーム 3）の TEST をパルス → `rp1:irq` UIO（§3.1）。hwirq58 は rp1-mailbox/SCMI が専有したまま |
+| どちらでも | 通知なし（`notify = "poll"`）。受け手がポーリング |
 
-宣言は ring ごとに `notify = "irq"`。rp1-to-linux なら宣言した core が `host_irq = true` を、linux-to-rp1 なら `doorbell` を持つこと
-（rp1-build が検査）。RP1 の端点は通知手段を大きさ 0 の型引数（`Poll` / `HostIrq` / `Doorbell<PIN, CORE>`）で持つ。
-Linux の端点は note に従い `rp1:irq` または `rp1:doorbell` を共有で開く。
+`notify = "irq"` が既定。明示した `notify = "poll"` は通知を送らない。
+IRQ リングの待機と公開は RX・credit ticket（§10.2）で対応付ける。
 
 ### 3.1 RP1 → Linux
 
-- RP1 の `rp1_link::RingTx::send` / `send_slice` / `flush`（と `send_*_dma`、dma.md）は公開の後に §2.3 の書き手 5. を行い、
-  未通知の眠りがあればパルスする。`push` / `push_slice` / `push_with` は鳴らさない（まとめた後に `flush`）。
-- Linux の `rp1_linux::RingRx::recv(timeout)` / `recv_into(out, timeout)` / `wait(timeout)` は §2.3 の「眠る」を行う。
-  1 つの `RingRx` の待ちは自分の ring だけを arm する。複数を 1 スレッドで待つときは
-  `Firmware::wait_any` が全 ring を arm して再確認し、空なら 1 回眠る。
-  `rp1:irq` は共有で開くので、別々のプロセスが別々のリングを同時に待てる（HW 2026-11-26、`events0` と `tick0` の 2 プロセス）。
-- 割り込みは合図であってメッセージではない。
-  - 公開してから通知する。端点の `send*` / `flush` は `head` を同じ窓から読み戻してからパルスする。端点を通らないデータは
-    `HostIrq::pulse_after_sram_write`（barrier → パルス）で知らせる。barrier だけで足りるのは RP1 の SRAM（link ページ、共有 SRAM
-    上の領域）にあるデータだけで、Linux DDR にあるなら先に `rp1_link::flush_window`（同じ窓の読み戻し）で posted 書き込みを
-    完了させる。barrier は PCIe の posted 書き込みの到着を待たないので、DDR のデータより先に Linux が起きて古い値を読みうる（STATIC）。
-  - 失う・まとまる: Linux が vector を有効にする前（最初の `write(1)` の前）のパルスは消える。起床から次の `write(1)` までの
-    パルスは 1 回にまとまる（lazy disable）。vector 29 の本来の割り込み源（TIMER アラーム 3、`host_irq` が所有し誰も
-    立てない）が立っている間のパルスはエッジにならず届かない（design.md §6.2）。
-  - よって受け手は、起床のたびと、起床が無くても上限付きの待ち時間（10 ms）ごとに、待っているデータを見直す。
-    1 回のエッジを無期限に待たない。起床してもデータが無いこと（空振り）も許す。この向きは通知が失われても遅れるだけで止まらない。
-- UIO の IRQ（`uio_pdrv_genirq`）は割り込みのたびに無効化されるので、`read` の後に `write(1)` で再度有効にする（rp1-linux が行う）。
-- Raspberry Pi OS（2026-04-21 版）の bcm2712 系 DTB 8 個と overlay 363 個を調べた範囲では、
-  RP1 の MSI-X vector 26〜29 に利用者は無い（STATIC、2026-11-26）。overlay 6 個にあった 26・27 は
-  `interrupt-parent = <&gpio>` の GPIO 番号。
+vector owner が MSI-X vector 29 をパルスし、Linux の排他的な `rp1:irq` listener が
+受ける。TIMER ALARM3 のハードウェア要因は owner がマスクしてクリアし、同じ vector に
+混ざらないようにする。待機側は count を取り込んでから元の期限で再確認する（§10.4）。
+
+Raspberry Pi OS（2026-04-21 版）の bcm2712 系 DTB 8 個と overlay 363 個を調べた範囲では、
+RP1 の MSI-X vector 26〜29 に利用者は無い（STATIC、2026-11-26）。overlay 6 個にあった 26・27 は
+`interrupt-parent = <&gpio>` の GPIO 番号。
 
 ### 3.2 Linux → RP1
 
-Linux は note の LINK からピンとコアを取り、`rp1:doorbell`（BAR1 の IO_BANK0、16 KiB）の
-`PROCn_INTF` の SET 別名（`0x2108 + 0xc·n`）へ `1 << pin` を書く。端点ごとの UIO は
-`flock` で排他にする（2 つ目は `Err(Busy)`）。
+Linux は BAR1 の SET で対象コアの `PROCn_INTF` force を立てる。
+`IO_BANK0` の ISR が CLR と readback を済ませて SEV し、スレッドが端点を処理する。
+同じドアベルを使うリングをすべて確認する。予算を使い切った場合は残りの処理を
+続けるか、ドアベルを再度 force する。IRQ の受信と credit の公開はスレッドで行う。
 
-```
-Linux writer (send / send_slice; at open from W3)    RP1 reader (IO_BANK0 handler)
-  W1 store slots         (BAR2)                        R0 store INTF CLR                  doorbell.ack(), once
-  W2 barrier; store head (BAR2)                        R1 store waiting = even            (outbound window)
-  W3 barrier; load head  (BAR2); barrier               R2 pop: load head (SRAM); barrier; load slot;
-  W4 load waiting        (DDR, local)                         barrier; store tail (window)   ... up to max
-  W5 if odd: store INTF SET (BAR1)                     R3 store waiting = next odd        (outbound window)
-                                                       R4 barrier; load waiting (window); barrier
-                                                       R5 load head (SRAM); if not empty disarm and goto R2
-```
+## 4. セッション
 
-- 書き手（`rp1_linux::RingTx`）: `send` は push の後に、`send_slice` は 1 件以上書けたときに W3〜W5 を 1 回行う
-  （`rp1_proto::shm::RingTx::reader_asleep`）。RP1 → Linux と違い、通知済みの記憶を持たず、奇数なら毎回鳴らす。force はレベルなので、
-  立っている間の再通知は同じ force にまとまる。通知済みの値を覚えないので、カウンタが一巡しても通知できる。
-  費用は 1 件（またはバッチ）ごとに BAR2 の読み戻し 1 回と、読み手が眠っていれば BAR1 への posted 書き込み 1 回。
-- `Firmware::ring_tx` は IRQ 端点を開くと W3〜W5 を 1 回行う。前の書き手が公開と通知の間で終了しても、
-  次の書き手が送信せずに読み手を起こせる。
-- RP1 の `link.open(&mut irq.IO_BANK0)` は Ready まで WFE で待ち、生成ハンドラでドアベルを ack して
-  スレッドを起こす。全端点が `Idle` のときに WFE へ戻る。`try_open` は R3〜R5 を行う。
-  空なら arm したまま返し、データがあれば arm を解除してドアベルを立てる。
-  端点をハンドラで処理する場合は、次のように明示的に制御する。
-
-  ```rust
-  // IO_BANK0 handler body; `doorbell`, `down_a` and `down_b` come from the handler's statics.
-  doorbell.ack(); // R0: once, before every ring that shares this doorbell
-  let more = [down_a.drain(16, handle_a), down_b.drain(16, handle_b)];
-  if more.contains(&Ok(Progress::More)) {
-      doorbell.raise(); // a budget ran out and that ring is not armed: run the handler again
-  }
-  ```
-
-  `ack` を ring ごとに行うと、先に arm した ring への通知を次の `ack` が消しうる。
-  `drain` は最大 `max` 件（0 は 1 件）を処理し、空で arm できれば `Idle`、予算を使い切れば arm せず `More` を返す。
-  `More` なら書き手の通知を待たずに `raise()` するか、もう一度 drain する。
-- 端点をハンドラへ渡してから `doorbell.raise()` を 1 回呼ぶ（またはその後で `IO_BANK0` の線を有効にする）。
-  渡す前にハンドラが入ると、端点を処理せず `ack` する。開いた時点でデータがあった ring は arm していないため、そのまま止まる。
-- RP1 の端点は窓へ触る前に手元の `SHM_STATUS` を読み、Ready でなければ `Err(Reset)` を返す（STATIC）。
-  proc0 では判定の後に PERSTn が入る余地がある（`flush_window` と同じ）。
-
-前提。**以下の議論はこの 4 つが成り立つ場合に限る。**
-
-| # | 前提 | 分かっていること |
-|---|---|---|
-| P1 | 窓を通る読み出しは、同じ側が同じ窓へ先に出した書き込みが相手のメモリに届いてから戻る。(a) RP1 の outbound 窓 → DDR、(b) Linux の BAR2 → SRAM | PCIe のリンク上の順序規則は DOC。RP1 内部（AXI ↔ PCIe ブリッジ）と RC 側の経路は HYP。HW（2026-11-26）: (b) と (a) の両方を使う `DOWNIRQ` 10^6 件で停止 0。読み戻しを外した対照（lab の `controls`、記録のみ）も停止 0 で、反例が出ていないだけ |
-| P2 | Linux の UIO mapping は Device 属性で、store は書いた順に 1 つずつ出る | STATIC: `uio_mmap_physical` が `pgprot_noncached`、arm64 では `MT_DEVICE_nGnRnE`（6.12 のソース）。Raspberry Pi のカーネルで同じかは未確認 |
-| P3 | M3 は barrier をはさんだ store → load を書いた順に実行し、outbound 窓（M3 から見て Normal 属性の領域）でも入れ替わらない | HYP（§2.4 の未確認点。RP1 → Linux も同じ前提） |
-| P4 | `PROCn_INTF` の force は CLR 別名に書くまで残る（レベル） | HW（GPIO27 / GPIO26 のドアベル、2026-11-26 の `DOWNIRQ` / `DOWN0IRQ` と自己試験 `IRQ_P0_DBELL` / `IRQ_P1_DBELL`） |
-
-ホストの模型（`rp1-proto` の `shm::tests::notify`、STATIC）は P1 を仮定して、書き手 2 つ・ドアベル 1 本・読み手 1 つの全スケジュールを
-プリエンプション数の上限つきで調べる。`ack` を ring ごとにする・`More` を捨てる・開いた直後の通知を外す・どちらかの読み戻し
-（W3 または R4）を外す、のどれでも停止するスケジュールが見つかり、手順どおりなら見つからない。模型が示すのは「P1 の下で
-手順に抜けが無い」ことだけ。
-
-W3 と R4 の読み戻しにより、W4 が arm を見逃したときは R5 が公開済みの `head` を見る。
-逆に R5 が新しい `head` を見逃したときは W4 が arm を見て鳴らす。R0 で消した通知の `head` はすでに
-SRAM にあり、その後の drain が読む。R0 より後の force は次の `ack` まで残る。
-
-RP1 の読み手に時間での再確認は無い。ドアベルを取りこぼすと ring が止まりうるため、lab はメッセージが
-残ったまま `tail` が 1 s 動かなければ `<NAME>_STALL` で不合格にする。
-
-| 確認項目 | 強さ |
-|---|---|
-| `down1` 10^6 件、予算 1・バースト 128 での `More`、proc0 / GPIO26 の `down0` 10^4 件、書き手 50 回の強制終了後の送受信 | HW（2026-11-26、cold boot 1 回、欠落・破損・停止 0） |
-| 1 本のドアベルで 2 ring を drain、送信せずに開く場合の通知 | STATIC（ホスト試験と模型）。`DOWNIRQ_REOPEN` は実機未確認 |
-
-## 4. Legacy の世代番号（NOTE v2）
-
-1. 生成された `rp1::link::try_enable` で RP1 は世代番号を奇数にし、DDR 領域と link ページの割当範囲をゼロ化し、ヘッダーを書き、偶数（前の値 + 2）にする（STATIC）。
-2. Linux の `Firmware::open_legacy` はローダーの引き継ぎを note と照合する。`wait_ready` が SHM を要求し、
-   IRQ リングがあればそのドアベルでも要求を通知する。proc0 の `link::enable` はそのイベントで起きる。
-   旧クライアント向けに起動中だけ 10 ms のアラームを併用する。Linux はヘッダーの偶数の世代番号と
-   note の SHA-256 を検査してから端点を開けるようにする。
-3. Linux 側は読み取りの前後、書き込みの前に世代番号を見て、変わっていたら `Err(Reset)` を返す。書き込み済みのデータを取り消すことはできない。cold boot 以外の同時リセットからの回復は保証しない。
-4. Linux のプロセスが再起動しても、`tail` は共有メモリに残っているので続きから読める。最初から読み直す `reset` は v0.1 では持たない。
-5. v0.1 は cold boot のみ（PCIe リセットで outbound ATU が消える）。RP1 の再ロードは Linux の再起動を伴う。
+`Firmware::open` で NOTE とハンドオフを照合し、`wait_ready` で起動を要求する。
+session の識別子と初期化・失効の手順は §10.3 を参照。
 
 ## 5. block
 
@@ -440,15 +330,14 @@ rp1-linux は `rp1_linux::Error` を返す: 上の誤りは `Proto(..)`（`Lost(
   - `Monitor::open()` は `rp1:link` を読み取り専用・ロックなしで開く（HW、2026-11-18: 標準カーネルの実 OS と BusyBox 環境で UIO の読み取り専用 mmap を確認）。
 
 
-## 10. Link wake（NOTE v3）
+## 10. Link wake
 
 **STATIC.** IRQ リンクは既定で、ELF type `0x52503103`、NOTE descriptor version 3、
 DT `rp1,abi = <3>` を生成する。critical TLV `LINK_WAKE`（`0x24`、16 B）の
-byte layout は [宣言と NOTE §2.4](declaration-and-note.md#24-link-wakenote-v3)。
-Linux は `Firmware::open` で v3 を、`Firmware::open_legacy` で v2 を開く。
+byte layout は [宣言と NOTE §2.4](declaration-and-note.md#24-link-wake)。
 ファーム、ローダー、DT、クライアントを同じ ABI に揃える。
-SHM の無い NOTE v3 は `LINK_WAKE` を省略する。
-MSI-X vector 29 の owner は 1 コア。v3 の `rp1-to-linux` ring で `notify = "irq"`
+SHM の無い NOTE は `LINK_WAKE` を省略する。
+MSI-X vector 29 の owner は 1 コア。`rp1-to-linux` ring で `notify = "irq"`
 を宣言できるのは owner のコアだけ。別コアからこの vector を使うには owner への通知が必要になる。
 
 ### 10.1 Link SRAM mailbox
@@ -460,7 +349,7 @@ proc0 は PCIe の初期化前に mailbox を公開する。Linux は UIO を en
 caps を照合してから ticket を arm/readback する。request と opcode を BAR2 で commit/readback
 し、proc0 の startup force を設定して同じバンクで readback する。proc0 は force を
 CLR/readback して SEV し、request・PCIe・期限を再確認する。両側の通常の起動待ちは
-IRQ と絶対期限を使う。旧 wire の client は従来の再確認を使う。
+IRQ と絶対期限を使う。
 
 | Offset | Field | Writer | Commit |
 |---|---|---|---|
@@ -481,9 +370,6 @@ proc0 は現 boot と epoch が異なる要求を無視し、同じ期限で待�
 `REQUIRED_CAPS` を書き、barrier 後の `REQUEST_EPOCH` で置換を commit する。proc0 は
 現 epoch を acquire してから置換後のフィールドを読む。同じ boot の不正要求を拒否した結果は
 その boot に保持する。
-
-`SHM_STATUS` の `0x12`（`StaleRequest`）は初期の v3 との互換性のため予約する。
-Linux は要求の seq が一致する場合に再起動として扱う。
 
 `RESULT_SEQ` は応答した `REQUEST_SEQ` と同じ値を使う。Linux は `SHM_STATUS` の acquire 後、
 同じ boot epoch/request の結果を使う。要求を受け取る前に期限が切れた場合の `RESULT_SEQ`
@@ -536,7 +422,7 @@ arm/seq/ACK をゼロ化して各語を readback し、header を書き、最後
 
 ### 10.4 Linux のデータ待ち
 
-**STATIC · 2026-11-28.** v3 の Linux session は `rp1:irq` を排他 `flock` と
+**STATIC · 2026-11-28.** Linux session は `rp1:irq` を排他 `flock` と
 `O_NONBLOCK` で開き、初回に 4 byte の `write(1)` を行う。WaitSet は
 対象の RX ticket と link ticket を arm/readback し、世代・終端・全 RX の
 head を再確認してから元の絶対期限まで `ppoll` する。`RPC_REPLY_WAKE` 未合意時の

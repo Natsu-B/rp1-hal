@@ -20,27 +20,18 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (legacy, args) = match args.as_slice() {
-        [flag, rest @ ..] if flag == "--legacy" => (true, rest),
-        args => (false, args),
-    };
-    let open = if legacy {
-        Firmware::open_legacy
-    } else {
-        Firmware::open
-    };
     if args == ["--channel"] {
-        return channel_echo(open()?);
+        return channel_echo(Firmware::open()?);
     }
-    let rounds = match args {
+    let rounds = match args.as_slice() {
         [] => 1000,
         [rounds] => rounds.parse()?,
-        _ => return Err("usage: linux-ping [--legacy] [rounds | --channel]".into()),
+        _ => return Err("usage: linux-ping [rounds | --channel]".into()),
     };
     if rounds == 0 {
         return Err("rounds must be positive".into());
     }
-    let fw = open()?;
+    let fw = Firmware::open()?;
     fw.wait_ready(Duration::from_secs(10))?;
     let mut client = fw.client("ping")?;
     rtt(&mut client, rounds)?;

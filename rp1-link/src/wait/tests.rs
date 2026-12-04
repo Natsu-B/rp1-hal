@@ -75,8 +75,7 @@ impl Memory {
         unsafe {
             (
                 shm::RingTx::attach(data, 512, ctrl, 128, depth, shm::Overflow::Reject).unwrap(),
-                shm::RingRx::attach_ticketed(data, 512, ctrl, 128, depth, shm::Overflow::Reject)
-                    .unwrap(),
+                shm::RingRx::attach(data, 512, ctrl, 128, depth, shm::Overflow::Reject).unwrap(),
             )
         }
     }

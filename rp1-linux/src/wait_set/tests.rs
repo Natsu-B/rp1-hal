@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CoreState, Mapping, Peer, tests::anon};
+use crate::{CoreState, Mapping, tests::anon};
 use rp1_proto::{
     shm,
     wake::{self, LATCHED_WAKE, mailbox},
@@ -43,20 +43,16 @@ impl Rig {
         let inner =
             unsafe { shm::RingRx::attach(data.ptr(), len, ctrl, 128, 4, overflow) }.unwrap();
         let tx = unsafe { shm::RingTx::attach(data.ptr(), len, ctrl, 128, 4, overflow) }.unwrap();
-        let ticket =
-            crate::strict::ring_waiter(session, unsafe { shm::wake::Words::rx(data.ptr(), ctrl) })
-                .unwrap();
+        let ticket = crate::link_wake::ring_waiter(session, unsafe {
+            shm::wake::Words::rx(data.ptr(), ctrl)
+        })
+        .unwrap();
         let rx = RingRx {
             inner,
             ticket: Some(ticket),
-            irq: None,
-            space_doorbell: None,
             credit: None,
             ctrl_offset: offset,
-            peer: Peer {
-                link: session.link.clone(),
-                core: 1,
-            },
+            core: 1,
             spin: Duration::ZERO,
             stats: Default::default(),
             _map: data,
@@ -465,16 +461,15 @@ fn writable_credit_wait_distinguishes_delivery_from_deadline_and_reopens() {
         inner: unsafe { shm::RingTx::attach(base, len, ctrl_ptr, 128, 4, overflow) }.unwrap(),
         doorbell: None,
         publisher: None,
-        credit: Some(crate::strict::ring_waiter(&rig.session, words).unwrap()),
+        credit: Some(crate::link_wake::ring_waiter(&rig.session, words).unwrap()),
         poll: false,
         core: 1,
         stats: Default::default(),
         _map: ctrl.clone(),
         session: rig.session.clone(),
     };
-    let mut reader =
-        unsafe { shm::RingRx::attach_ticketed(base, len, ctrl_ptr, 128, 4, overflow) }.unwrap();
-    let publisher = crate::strict::ring_publisher(&rig.session, words).unwrap();
+    let mut reader = unsafe { shm::RingRx::attach(base, len, ctrl_ptr, 128, 4, overflow) }.unwrap();
+    let publisher = crate::link_wake::ring_publisher(&rig.session, words).unwrap();
     let mut tx = make_tx();
     assert_eq!(tx.send_slice(&[4, 5, 6, 7]).unwrap(), 4);
     assert!(matches!(
@@ -535,9 +530,8 @@ fn writable_credit_wait_distinguishes_delivery_from_deadline_and_reopens() {
     );
     assert_eq!(tx.free(), 0);
 
-    reader =
-        unsafe { shm::RingRx::attach_ticketed(base, len, ctrl_ptr, 128, 4, overflow) }.unwrap();
-    let publisher = crate::strict::ring_publisher(&rig.session, words).unwrap();
+    reader = unsafe { shm::RingRx::attach(base, len, ctrl_ptr, 128, 4, overflow) }.unwrap();
+    let publisher = crate::link_wake::ring_publisher(&rig.session, words).unwrap();
     BEFORE_POLL.with(|hook| {
         hook.replace(Some(credit_release(
             reader,
@@ -550,8 +544,7 @@ fn writable_credit_wait_distinguishes_delivery_from_deadline_and_reopens() {
     let error = tx.send_until(&9, Instant::now() + Duration::from_millis(10));
     assert!(matches!(error, Err(Error::NotifyLost)), "{error:?}");
     assert_eq!(tx.free(), 1);
-    let mut reader =
-        unsafe { shm::RingRx::attach_ticketed(base, len, ctrl_ptr, 128, 4, overflow) }.unwrap();
+    let mut reader = unsafe { shm::RingRx::attach(base, len, ctrl_ptr, 128, 4, overflow) }.unwrap();
     let mut remaining = [0; 4];
     assert_eq!(reader.pop_into(&mut remaining).unwrap(), 3);
     assert_eq!(&remaining[..3], &[6, 7, 8]);
@@ -590,7 +583,7 @@ fn supervisor_invalidates_an_armed_session_without_acknowledging_work() {
 
 #[test]
 fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
-    use crate::{SessionHeader, strict};
+    use crate::link_wake;
     use rp1_proto::note::{ShmKind, ShmRegion};
     use shm::wake::{CREDIT_ACK, CREDIT_SEQ, CREDIT_WAIT, Words};
     use wake::BootEpoch;
@@ -636,7 +629,7 @@ fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
         .unwrap(),
         doorbell: None,
         publisher: None,
-        credit: Some(strict::ring_waiter(&session, words).unwrap()),
+        credit: Some(link_wake::ring_waiter(&session, words).unwrap()),
         poll: false,
         core: 1,
         stats: Default::default(),
@@ -648,7 +641,7 @@ fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
     assert_eq!(previous_tx.send_slice(&[1, 2, 3, 4]).unwrap(), 4);
     let previous = previous_tx.credit.as_mut().unwrap();
     previous.arm().unwrap();
-    let mut publisher = strict::ring_publisher(&old, words).unwrap();
+    let mut publisher = link_wake::ring_publisher(&old, words).unwrap();
     assert!(publisher.publish(|| {}).unwrap());
     assert!(previous.acknowledge().unwrap());
     assert_eq!(previous_tx.free(), 0);
@@ -656,11 +649,11 @@ fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
     let next = BootEpoch::new(4).unwrap();
     link.write(mailbox::BOOT_EPOCH, next.word());
     link.write(rp1_proto::status::EPOCH, next.word());
-    let init = unsafe { shm::HeaderInit::begin_v2(header.ptr(), next) }.unwrap();
+    let init = unsafe { shm::HeaderInit::begin(header.ptr(), next) }.unwrap();
     // Startup clears indices and slots before the header commits the next scope.
     link.write(offset, 0);
     let scope =
-        unsafe { init.publish_v2(link.ptr(), &[region], &[0; 32], 0, LATCHED_WAKE, || Ok(())) }
+        unsafe { init.publish(link.ptr(), &[region], &[0; 32], 0, LATCHED_WAKE, || Ok(())) }
             .unwrap();
     assert_eq!(scope.generation(), 2);
     let seq = region.ddr_offset as usize + CREDIT_SEQ;
@@ -673,18 +666,9 @@ fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
         (0, 0, 0)
     );
     let new = Rc::new(Session {
-        header: SessionHeader::V3(
-            unsafe { shm::Header::open_v2(header.ptr(), &[0; 32], scope, LATCHED_WAKE) }.unwrap(),
-        ),
-        strict: Some(
-            strict::StrictSession::new(
-                old.strict.as_ref().unwrap().listener.clone(),
-                link,
-                scope,
-                LATCHED_WAKE,
-            )
+        header: unsafe { shm::Header::open(header.ptr(), &[0; 32], scope, LATCHED_WAKE) }.unwrap(),
+        wake: link_wake::WakeSession::new(old.wake.listener.clone(), link, scope, LATCHED_WAKE)
             .unwrap(),
-        ),
         _map: header.clone(),
         link: link.clone(),
     });
@@ -695,7 +679,7 @@ fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
     let arm = link.read(offset + CREDIT_WAIT);
     assert_eq!(arm, 1);
     let mut reader = unsafe {
-        shm::RingRx::<u32>::attach_ticketed(
+        shm::RingRx::<u32>::attach(
             link.ptr().add(offset),
             192,
             header.ptr().add(region.ddr_offset as usize),
@@ -706,7 +690,7 @@ fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
     }
     .unwrap();
     assert_eq!(reader.pop().unwrap(), Some(5));
-    let mut current = strict::ring_publisher(&new, words).unwrap();
+    let mut current = link_wake::ring_publisher(&new, words).unwrap();
     assert!(reader.publish_credit(&mut current).unwrap());
     let previous = previous_tx.credit.as_mut().unwrap();
     assert!(matches!(

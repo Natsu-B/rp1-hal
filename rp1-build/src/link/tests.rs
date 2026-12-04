@@ -8,16 +8,17 @@ use std::{fs, path::Path};
 fn fixture() -> Declaration {
     let mut d: Declaration = toml::from_str(
         r#"
-link_wake = 'legacy'
+startup_doorbell = 26
 [proc0]
-host_irq = true
+wait_timer = "ALARM1"
 [proc1]
+host_irq = true
 doorbell = 27
 
 [[shm]]
 name = "type"
 kind = "ring"
-core = "proc0"
+core = "proc1"
 direction = "rp1-to-linux"
 notify = "irq"
 overflow = "overwrite"
@@ -36,7 +37,7 @@ depth = 256
 [[shm]]
 name = "trace"
 kind = "block"
-core = "proc1"
+core = "proc0"
 type = "core::primitive::u32"
 writer = "linux"
 "#,
@@ -98,7 +99,7 @@ fn generated_resources_only_reference_their_link_features() {
         "pub type IO_BANK0 = ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::Bank0Irq, 0, 1, ::rp1_rt::interrupt::FixedDoorbell>;"
     ));
     assert!(full.contains("pub fn open(self, irq: &mut super::proc1_irq::IO_BANK0)"));
-    assert!(!full.contains("fn doorbell_proc0()"));
+    assert!(full.contains("fn doorbell_proc0()"));
     assert!(full.contains(r#"export_name = "__rp1_p1_IO_BANK0""#));
     assert_eq!(
         full.matches("impl sealed::Admitted for IO_BANK0").count(),
@@ -115,9 +116,9 @@ fn generated_resources_only_reference_their_link_features() {
     assert!(layout.contains("ASSERT(__rp1_p1_IO_BANK0_user != __rp1_default_irq"));
     d.proc1.custom_doorbell_handler = true;
     let custom = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
-    assert!(!custom.contains("fn doorbell_proc1()"));
+    assert!(custom.contains("fn doorbell_proc1()"));
     assert!(custom.contains(
-        "pub type IO_BANK0 = ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::Bank0Irq, 0, 1>;"
+        "pub type IO_BANK0 = ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::Bank0Irq, 0, 1, ::rp1_rt::interrupt::SharedDoorbell>;"
     ));
     assert_eq!(
         custom.matches("impl sealed::Admitted for IO_BANK0").count(),
@@ -128,16 +129,17 @@ fn generated_resources_only_reference_their_link_features() {
     d.proc1.gpio_irq.clear();
     d.proc1.gpio.clear();
 
-    d.shm.remove(0);
+    d.shm.remove(2);
     let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
     assert!(!source.contains("Proc0Link"));
     assert!(source.contains("pub link: link::Proc1LinkInit"));
-    assert!(source.contains("pub host_irq: ::rp1_link::notify::HostIrq"));
+    assert!(source.contains("pub host_irq: ::rp1_link::notify::VectorOwner"));
 
     d.shm.clear();
+    d.startup_doorbell = None;
+    d.proc1.host_irq = false;
     let irq_only = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
     assert!(!irq_only.contains("pub mod link"));
-    assert!(irq_only.contains("pub host_irq: ::rp1_link::notify::HostIrq"));
     // A doorbell exists without shm too: pre-Ready users answer it.
     assert!(irq_only.contains("pub type Doorbell1 = ::rp1_link::notify::Doorbell<27, 1>;"));
     assert!(irq_only.contains("pub doorbell: Doorbell1,"));
@@ -151,9 +153,8 @@ fn generated_resources_only_reference_their_link_features() {
 }
 
 #[test]
-fn generated_v3_doorbell_handler_links() {
+fn generated_doorbell_handler_links() {
     let mut d = fixture();
-    d.link_wake = crate::metadata::LinkWakeProfile::Irq;
     d.startup_doorbell = Some(26);
     // The downlink reader is the MSI-X publisher for credit.
     d.shm[1].overflow = Some("overwrite".into());
@@ -166,7 +167,7 @@ fn generated_v3_doorbell_handler_links() {
         r#"b"""#,
     );
     // The normal fixture uses custom handlers. This declaration must take the generated path.
-    // rp1-link's v3_doorbell_reads_its_bank_after_clear checks the callee with fake MMIO.
+    // rp1-link's doorbell_reads_its_bank_after_clear checks the callee with fake MMIO.
     assert!(generated.contains("Doorbell1::new() }.ack_and_signal()"));
     let dir = tempfile::tempdir().unwrap();
     let source = format!(
@@ -188,7 +189,6 @@ fn generated_bank0_dispatcher_handles_coincident_and_late_gpio() {
         core.gpio = vec![pin];
         core.gpio_irq = vec![pin];
     }
-    d.link_wake = crate::metadata::LinkWakeProfile::Irq;
     d.startup_doorbell = Some(26);
     d.shm[1].overflow = Some("overwrite".into());
     d.proc0.wait_timer = Some("ALARM1".into());
@@ -201,23 +201,31 @@ fn generated_bank0_dispatcher_handles_coincident_and_late_gpio() {
     }
     assert!(generated.contains("startup_doorbell: &mut super::proc0_irq::IO_BANK0"));
     assert!(generated.contains("fn enable_on_request(pcie: &mut Pcie"));
-    assert!(generated.contains("generated::enable_v3_on_request(pcie, startup_doorbell, timeout"));
+    assert!(generated.contains("generated::enable_on_request(pcie, startup_doorbell, timeout"));
     assert!(generated.contains("pub fn open(self, irq: &mut super::proc1_irq::IO_BANK0)"));
-    assert!(generated.contains("generated::open_v3(self, Self::try_open)"));
+    assert!(generated.contains("generated::open(self, Self::try_open)"));
     assert!(generated.contains("open_until(self, irq: &mut super::proc1_irq::IO_BANK0"));
 
     let (_, function) = generated.split_once("fn doorbell_proc1() {").unwrap();
     let (body, _) = function.split_once("\n}\n").unwrap();
     let body = body
         .replace("Doorbell1::new() }.ack_and_signal()", "ack_data() }")
+        .replace(
+            "::rp1_link::notify::__startup_owner_irq::<26>()",
+            "startup_kick()",
+        )
         .replace("::rp1_hal::gpio::__irq_pending", "gpio_pending");
+    // Proc1 owns the vector, so its dispatcher also services the startup kick first.
+    assert!(body.contains("unsafe { startup_kick() };"));
     let source = format!(
         r#"
 use std::sync::atomic::{{AtomicBool, AtomicU8, Ordering::Relaxed}};
 static DATA: AtomicBool = AtomicBool::new(true);
 static GPIO: AtomicBool = AtomicBool::new(true);
 static CALLS: AtomicU8 = AtomicU8::new(0);
+static KICKS: AtomicU8 = AtomicU8::new(0);
 
+unsafe fn startup_kick() {{ KICKS.fetch_add(1, Relaxed); }}
 unsafe fn ack_data() {{ DATA.store(false, Relaxed); }}
 unsafe fn gpio_pending<const CORE: u8>(mask: u32) -> bool {{
     assert_eq!((CORE, mask), (1, 1 << 22));
@@ -247,6 +255,7 @@ fn main() {{
     dispatch();
     assert!(!DATA.load(Relaxed));
     assert_eq!(CALLS.load(Relaxed), 2);
+    assert_eq!(KICKS.load(Relaxed), 3);
 }}
 "#
     );
@@ -259,21 +268,22 @@ fn every_region_has_an_alias_that_names_its_notifier() {
     let d = fixture();
     let (body, _) = fragment(&d);
     for alias in [
-        "pub type Type = transport::RingTx<crate::Word, transport::notify::HostIrq>;",
-        "pub type Down = transport::RingRx<crate::types::Word, super::Doorbell1>;",
+        "pub type Type = transport::RingTx<crate::Word, transport::notify::TicketIrq>;",
+        "pub type Down = transport::RingRx<crate::types::Word, super::WakeDoorbell1>;",
         "pub type Trace = transport::Block<::core::primitive::u32>;",
         "pub r#type: Type,",
         "pub down: Down,",
-        "r#type: unsafe { generated::ring_tx(REGIONS[0]) }?,",
-        "down: unsafe { generated::ring_rx(REGIONS[1]) }?,",
+        "r#type: unsafe { generated::irq_ring_tx(REGIONS[0], false) }?,",
+        "down: unsafe { generated::irq_ring_rx(REGIONS[1], false, false) }?,",
     ] {
         assert!(body.contains(alias), "{alias}\n{body}");
     }
     let mut poll = d.clone();
     for r in &mut poll.shm {
-        r.notify = None;
+        if r.kind == "ring" {
+            r.notify = Some(crate::metadata::Directional::Shared("poll".into()));
+        }
     }
-    poll.proc0.host_irq = false;
     let (body, _) = fragment(&poll);
     assert!(
         body.contains("pub type Type = transport::RingTx<crate::Word>;"),
@@ -329,7 +339,7 @@ fn fragment(d: &Declaration) -> (String, Vec<u8>) {
     let shm = d.shm_layout().unwrap();
     let note =
         wire::descriptor_with_layout("fixture", "0.1.0", d, [0x45; 32], [0x67; 20], &shm).unwrap();
-    (generate(d, &shm, &note, None).unwrap(), note)
+    (generate(d, &shm, &note, d.wake_config(&shm)).unwrap(), note)
 }
 
 fn write_case(dir: &Path, name: &str, source: String) -> std::path::PathBuf {
@@ -338,7 +348,10 @@ fn write_case(dir: &Path, name: &str, source: String) -> std::path::PathBuf {
         &path,
         format!(
             "type Word = [u32; 4];\nmod types {{ pub type Word = super::Word; }}\n\
-             type Doorbell1 = ::rp1_link::notify::Doorbell<27, 1>; \
+             type WakeDoorbell1 = ::rp1_link::notify::TicketDoorbell<27, 1>; \
+             #[allow(dead_code, non_camel_case_types)] mod proc0_irq {{ pub type IO_BANK0 = \
+             ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::Bank0Irq, 0, 0, \
+             ::rp1_rt::interrupt::FixedDoorbell>; }}\n\
              #[allow(dead_code, non_camel_case_types)] mod proc1_irq {{ pub type IO_BANK0 = \
              ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::Bank0Irq, 0, 1, \
              ::rp1_rt::interrupt::FixedDoorbell>; }}\n{source}"
@@ -410,7 +423,7 @@ notify = { dn = "irq", up = "poll" }
 
 fn named(body: &str) -> Declaration {
     let mut d: Declaration = toml::from_str(&format!(
-        "link_wake = 'legacy'\n[proc1]\ndoorbell = 27\n{body}"
+        "startup_doorbell = 26\n[proc0]\nwait_timer = 'ALARM1'\n[proc1]\nhost_irq = true\ndoorbell = 27\n{body}"
     ))
     .unwrap();
     d.types.extend([
@@ -487,8 +500,8 @@ fn named_endpoints_share_one_layout() {
     t.pass(write_case(out.path(), "pass", format!(
         "type Pong = u32;\nmod link {{\n{body}}}\n\
          fn main() {{\n\
-             let _: fn(link::Proc1Link) -> rp1_link::Server<Word, Pong, rp1_link::notify::Poll, Doorbell1> = |l| l.ping;\n\
-             let _: fn(link::Proc1Link) -> rp1_link::Channel<Pong, Word, rp1_link::notify::Poll, Doorbell1> = |l| l.events;\n\
+             let _: fn(link::Proc1Link) -> rp1_link::Server<Word, Pong, rp1_link::notify::Poll, WakeDoorbell1> = |l| l.ping;\n\
+             let _: fn(link::Proc1Link) -> rp1_link::Channel<Pong, Word, rp1_link::notify::Poll, WakeDoorbell1> = |l| l.events;\n\
          }}"
     )));
 }
@@ -772,7 +785,6 @@ fn managed_serial_vectors_reject_application_handlers() {
     let dir = tempfile::tempdir().unwrap();
     let d: Declaration = toml::from_str(
         r#"
-link_wake = 'legacy'
 [linux]
 keep = {}
 [proc0]

@@ -1,4 +1,4 @@
-//! Experimental link-wake ABI, shared by NOTE, link SRAM and the SHM header.
+//! Link-wake ABI, shared by NOTE, link SRAM and the SHM header.
 
 pub const ABI: u16 = 1;
 pub const LATCHED_WAKE: u32 = 1 << 0;
@@ -14,8 +14,6 @@ pub const IRQ_STARTUP_CAPS: u32 = IRQ_RPC_CAPS | STARTUP_WAKE;
 #[repr(u32)]
 pub enum StartupError {
     Unsupported = 0x11,
-    /// Reserved for compatibility with earlier v3 firmware.
-    StaleRequest = 0x12,
     InvalidRequest = 0x13,
     Timeout = 0x14,
     Initialization = 0x15,
@@ -25,7 +23,6 @@ impl StartupError {
     pub fn from_status(status: u32) -> Option<Self> {
         [
             Self::Unsupported,
-            Self::StaleRequest,
             Self::InvalidRequest,
             Self::Timeout,
             Self::Initialization,

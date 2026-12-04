@@ -156,7 +156,7 @@ impl core::fmt::Display for Error {
 }
 impl core::error::Error for Error {}
 
-/// Stable v2 ownership IDs; do not renumber.
+/// Stable ownership IDs; do not renumber.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u16)]
 pub enum BlockId {

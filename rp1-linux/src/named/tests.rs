@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     CoreState, LINK_PAGE, open_exclusive, shm,
-    tests::{anon, anon_with_file, firmware, irq_pair, named_note, new_session},
+    tests::{anon, anon_with_file, firmware, named_note, new_session},
 };
 use std::{fs, thread};
 
@@ -144,12 +144,8 @@ fn rpc_discards_late_replies_after_reopen_and_index_wrap() {
     assert!(matches!(old.call(&1, Duration::ZERO), Err(Error::Timeout)));
     drop(old);
     let mut client = rig.client();
-    let (irq, signal) = irq_pair();
-    client.rx.irq = Some(irq);
     thread::scope(|scope| {
-        let mut signal = &signal;
         scope.spawn(move || {
-            use std::io::Write;
             assert_eq!(requests.pop().unwrap(), Some(1));
             let end = Instant::now() + Duration::from_secs(1);
             let second = loop {
@@ -160,9 +156,7 @@ fn rpc_discards_late_replies_after_reopen_and_index_wrap() {
                 thread::yield_now();
             };
             replies.push(&1).unwrap();
-            signal.write_all(&1u32.to_ne_bytes()).unwrap();
             replies.push(&second).unwrap();
-            signal.write_all(&2u32.to_ne_bytes()).unwrap();
         });
         assert_eq!(client.call(&2, Duration::from_secs(1)).unwrap(), 2);
     });
@@ -453,8 +447,8 @@ mod direct {
             let direct = Direct::new();
             let mut client = direct.open().unwrap();
             let session = client.rx.session.clone();
-            let strict = session.strict.as_ref().unwrap();
-            client.check_requested_peer(strict).unwrap();
+            let wake = &session.wake;
+            client.check_requested_peer(wake).unwrap();
             assert_eq!(client.take_requested_reply(0).unwrap(), None);
 
             let (_, mut replies) = direct.rig.server();
@@ -468,7 +462,7 @@ mod direct {
             }
             let mut ticket = client.rx.ticket.take().unwrap();
             let end = Instant::now() + BUDGET;
-            let result = client.wait_armed_reply(strict, &mut ticket, 0, end);
+            let result = client.wait_armed_reply(wake, &mut ticket, 0, end);
             if notified {
                 assert!(matches!(
                     result,
@@ -493,8 +487,8 @@ mod direct {
         let direct = Direct::new();
         let mut client = direct.open().unwrap();
         let session = client.rx.session.clone();
-        let strict = session.strict.as_ref().unwrap();
-        client.check_requested_peer(strict).unwrap();
+        let wake = &session.wake;
+        client.check_requested_peer(wake).unwrap();
         assert_eq!(client.take_requested_reply(0).unwrap(), None);
 
         let (_, mut replies) = direct.rig.server();
@@ -503,7 +497,7 @@ mod direct {
         link.write(status::EPOCH, 4);
         let mut ticket = client.rx.ticket.take().unwrap();
         assert!(matches!(
-            client.wait_armed_reply(strict, &mut ticket, 0, Instant::now() + BUDGET),
+            client.wait_armed_reply(wake, &mut ticket, 0, Instant::now() + BUDGET),
             Err(Error::PeerDown(PeerDown::Restarted))
         ));
         assert_eq!(client.rx.tail(), 0);

@@ -3,136 +3,19 @@
 use crate::{
     Block, Channel, EnableError, Error, Message, OpenError, OpenUntilError, Overflow, RingRx,
     RingTx, Server, StartupEnableError,
-    notify::{Notify, Wake, sealed::Token},
+    notify::{Notify, Poll, Wake},
 };
 use rp1_hal::{
-    fugit::ExtU32,
     platform::{Pcie, PcieState},
-    timer::{Alarm, Deadline, Duration, Timer, WaitContext},
+    timer::{Deadline, Duration, Timer, WaitContext},
 };
 pub use rp1_proto::note::{ShmArea, ShmKind, ShmRegion, Writer};
 use rp1_proto::{
     LINK_START, SHM_WINDOW, barrier, link,
     shm::{self, HEADER_REGION_SIZE, HEADER_SIZE, HeaderInit},
 };
-pub use rp1_rt::interrupt::Line;
 
 const TIMER_RAWL: usize = 0x400a_c028;
-
-/// # Safety
-/// The area, SRAM ranges and digest must come from this firmware's validated declaration and
-/// descriptor. Only the proc0 request handler may activate the reservation.
-pub unsafe fn try_enable(
-    pcie: &mut Pcie,
-    area: ShmArea,
-    sram_ranges: &[(u16, u16)],
-    digest: &[u8; 32],
-) -> Result<u32, EnableError> {
-    let generation = enable_with(read_link(link::SHM_REQUEST), || unsafe {
-        pcie.__publish_shm(area.phys, area.size, || {
-            initialize(area.size, sram_ranges, digest)
-        })
-    })?;
-    rp1_rt::send_event();
-    Ok(generation)
-}
-
-/// Wait for Linux's doorbell or a startup-only timer event.
-pub fn enable<const N: u8, const IRQ: u8>(
-    alarm: &mut Alarm<N>,
-    line: &mut Line<IRQ>,
-    mut try_enable: impl FnMut() -> Result<u32, EnableError>,
-) -> Result<u32, EnableError> {
-    const { assert!(IRQ == N + 26, "use TIMER_N with ALARMN") };
-    assert!(
-        !line.is_enabled(),
-        "link startup needs an idle alarm and disabled IRQ"
-    );
-    let timer = Timer::new();
-    // A disabled NVIC line can latch a WFE event without taking over its handler.
-    let result = rp1_rt::interrupt::__with_events_on_pending(|| {
-        alarm.enable_interrupt();
-        let mut armed = false;
-        loop {
-            match try_enable() {
-                Err(EnableError::NotRequested) => {}
-                result => break result,
-            }
-            let state = rp1_hal::platform::pcie_state();
-            if state != PcieState::Up {
-                break Err(EnableError::Detector(state));
-            }
-            if !armed || alarm.try_expired() {
-                alarm.clear_interrupt();
-                barrier();
-                line.unpend();
-                armed = alarm.try_arm(timer.now_32() + 10.millis()).is_ok();
-                if !armed {
-                    continue;
-                }
-            }
-            rp1_rt::wait_for_event();
-        }
-    });
-    alarm.disable_interrupt();
-    alarm.cancel();
-    alarm.clear_interrupt();
-    barrier();
-    line.unpend();
-    result
-}
-
-/// Wait for proc0 to publish the shared-memory window, then attach the endpoints.
-/// Sleep while the window is pending. Return immediately on [`OpenError::Reset`] or
-/// [`OpenError::Attach`].
-pub fn open<I, T>(
-    mut init: I,
-    mut try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
-) -> Result<T, OpenError<core::convert::Infallible>> {
-    loop {
-        match try_open(init) {
-            Ok(endpoints) => return Ok(endpoints),
-            Err(OpenError::Reset) => return Err(OpenError::Reset),
-            Err(OpenError::Attach(error)) => return Err(OpenError::Attach(error)),
-            Err(OpenError::NotReady(token)) => {
-                init = token;
-                rp1_rt::wait_for_event();
-            }
-        }
-    }
-}
-
-fn enable_with(
-    request: u32,
-    publish: impl FnOnce() -> Result<u32, EnableError>,
-) -> Result<u32, EnableError> {
-    if request != 1 {
-        return Err(EnableError::NotRequested);
-    }
-    publish()
-}
-
-/// # Safety
-/// The area must come from this firmware's validated declaration. Only the proc0 request
-/// handler may map and probe the reservation.
-#[cfg(feature = "test-hooks")]
-pub unsafe fn map_probe(pcie: &mut Pcie, area: ShmArea) -> Result<u32, EnableError> {
-    probe_with(read_link(link::SHM_REQUEST), || {
-        unsafe { pcie.__map_shm_for_probe(area.phys, area.size) }?;
-        Ok(area.size)
-    })
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-fn probe_with(
-    request: u32,
-    map: impl FnOnce() -> Result<u32, EnableError>,
-) -> Result<u32, EnableError> {
-    if request != 2 {
-        return Err(EnableError::NotRequested);
-    }
-    map()
-}
 
 fn read_link(offset: usize) -> u32 {
     #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
@@ -150,34 +33,6 @@ fn read(address: usize) -> u32 {
 
 fn write(address: usize, value: u32) {
     unsafe { (address as *mut u32).write_volatile(value) }
-}
-
-fn initialize(size: u32, sram_ranges: &[(u16, u16)], digest: &[u8; 32]) -> u32 {
-    const BASE: usize = SHM_WINDOW as usize;
-    let previous = if read(BASE) == u32::from_le_bytes(*b"RP1S")
-        && read(BASE + 4) == u32::from_le_bytes(*b"HM\0\0")
-    {
-        read(BASE + 12)
-    } else {
-        0
-    };
-    // Section A mapped the reservation and this transaction exclusively owns initialization.
-    let mut header = unsafe { HeaderInit::begin(BASE as *mut u8, previous) };
-    // This is a Device aperture. The fill must use aligned volatile words.
-    for offset in (HEADER_SIZE..size as usize).step_by(4) {
-        write(BASE + offset, 0);
-    }
-    for &(start, len) in sram_ranges {
-        let start = LINK_START as usize + usize::from(start);
-        for offset in (0..usize::from(len)).step_by(4) {
-            write(start + offset, 0);
-        }
-    }
-    header.write(digest, sram_ranges.len() as u32, read(TIMER_RAWL));
-    unsafe { flush_mapped_window() };
-    let generation = header.publish();
-    unsafe { flush_mapped_window() };
-    generation
 }
 
 /// Read back through the outbound window before it has been published. Used by initialization
@@ -235,7 +90,7 @@ pub fn open_until<I, T>(
 }
 
 /// Wait for proc0 to publish the startup result, even if Linux starts late.
-pub fn open_v3<I, T>(
+pub fn open<I, T>(
     init: I,
     try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
 ) -> Result<T, OpenUntilError> {
@@ -289,16 +144,14 @@ pub(crate) fn read_status() -> u32 {
     read_link(link::SHM_STATUS)
 }
 
-/// Attach the RP1 -> Linux ring `r`, with a copy of its writer's notifier. Inlined, so
+/// Attach the RP1 -> Linux ring `r`, configured for polling. Inlined, so
 /// the region's constants fold into `try_open` instead of being stored in the image.
 ///
 /// # Safety
 /// Generated `try_open` only, once per region, while the window is Ready: the region comes
 /// from this firmware's validated declaration and its notifier's resource was made.
 #[inline(always)]
-pub unsafe fn ring_tx<T: Message, N: Notify + crate::notify::sealed::Claim>(
-    r: ShmRegion<'_>,
-) -> Result<RingTx<T, N>, Error> {
+pub unsafe fn ring_tx<T: Message>(r: ShmRegion<'_>) -> Result<RingTx<T>, Error> {
     let ring = unsafe {
         shm::RingTx::attach(
             ddr(r),
@@ -309,17 +162,15 @@ pub unsafe fn ring_tx<T: Message, N: Notify + crate::notify::sealed::Claim>(
             overflow(r),
         )
     }?;
-    Ok(RingTx::new(ring, N::claim(Token(()))))
+    Ok(RingTx::new(ring, Poll))
 }
 
-/// Attach the Linux -> RP1 ring `r` and make it notifiable ([`RingRx`]).
+/// Attach the Linux -> RP1 ring `r` configured for polling.
 ///
 /// # Safety
 /// As [`ring_tx`].
 #[inline(always)]
-pub unsafe fn ring_rx<T: Message, W: Wake + crate::notify::sealed::Claim>(
-    r: ShmRegion<'_>,
-) -> Result<RingRx<T, W>, Error> {
+pub unsafe fn ring_rx<T: Message>(r: ShmRegion<'_>) -> Result<RingRx<T>, Error> {
     let ring = unsafe {
         shm::RingRx::attach(
             sram(r),
@@ -330,7 +181,7 @@ pub unsafe fn ring_rx<T: Message, W: Wake + crate::notify::sealed::Claim>(
             overflow(r),
         )
     }?;
-    Ok(RingRx::open(ring, W::claim(Token(()))))
+    Ok(RingRx::open(ring, Poll))
 }
 
 /// Assemble the two attached rings of a channel.
@@ -404,7 +255,7 @@ pub struct StartupLayout<'a> {
 /// # Safety
 /// Generated proc0 startup only. The reservation and its caps come from the NOTE.
 /// `notify` must signal the generated vector owner on this boot.
-pub unsafe fn enable_v3<P: LinePriority>(
+pub unsafe fn enable<P: LinePriority>(
     pcie: &mut Pcie,
     irq: &mut Binding<Bank0Irq, 0, 0, P>,
     context: &mut WaitContext<'_>,
@@ -421,18 +272,18 @@ pub unsafe fn enable_v3<P: LinePriority>(
     }) {
         Ok(request) => request,
         Err(rp1_hal::timer::Error::Timeout) => {
-            return commit_v3(pcie, 0, Err(StartupError::Timeout), end, notify);
+            return commit_startup(pcie, 0, Err(StartupError::Timeout), end, notify);
         }
         Err(error) => return Err(StartupEnableError::Wait(error)),
     };
-    finish_v3(pcie, layout, boot, request, end, notify)
+    finish_startup(pcie, layout, boot, request, end, notify)
 }
 
 /// Wait by IRQ for Linux to request startup, then bound the window transaction.
 ///
 /// # Safety
-/// Same declaration and ownership requirements as [`enable_v3`].
-pub unsafe fn enable_v3_on_request<P: LinePriority>(
+/// Same declaration and ownership requirements as [`enable`].
+pub unsafe fn enable_on_request<P: LinePriority>(
     pcie: &mut Pcie,
     irq: &mut Binding<Bank0Irq, 0, 0, P>,
     timeout: Duration,
@@ -450,7 +301,7 @@ pub unsafe fn enable_v3_on_request<P: LinePriority>(
         rp1_rt::wait_for_event,
         || Deadline::after(timeout),
     )?;
-    finish_v3(pcie, layout, boot, request, end, notify)
+    finish_startup(pcie, layout, boot, request, end, notify)
 }
 
 fn startup_identity() -> Result<(BootEpoch, u32), EnableError> {
@@ -482,7 +333,7 @@ fn startup_on_request(
     }
 }
 
-fn finish_v3(
+fn finish_startup(
     pcie: &mut Pcie,
     layout: StartupLayout<'_>,
     boot: BootEpoch,
@@ -492,15 +343,15 @@ fn finish_v3(
 ) -> Result<u32, StartupEnableError> {
     let (seq, result) = match request {
         Ok((request, caps)) => (request.seq, unsafe {
-            initialize_v3(pcie, layout, boot, caps, end)
+            initialize(pcie, layout, boot, caps, end)
         }),
         Err(StartupEnableError::Rejected(error)) => (read_link(mailbox::REQUEST_SEQ), Err(error)),
         Err(error) => return Err(error),
     };
-    commit_v3(pcie, seq, result, end, notify)
+    commit_startup(pcie, seq, result, end, notify)
 }
 
-fn commit_v3(
+fn commit_startup(
     pcie: &mut Pcie,
     seq: u32,
     result: Result<(u32, u32), StartupError>,
@@ -574,7 +425,7 @@ fn check_initialization(live: bool, expired: impl FnOnce() -> bool) -> Result<()
     Ok(())
 }
 
-unsafe fn initialize_v3(
+unsafe fn initialize(
     pcie: &mut Pcie,
     StartupLayout {
         area,
@@ -593,7 +444,7 @@ unsafe fn initialize_v3(
         .map_err(|_| StartupError::Initialization)?;
     gate()?;
     let base = SHM_WINDOW as usize;
-    let header = unsafe { HeaderInit::begin_v2(base as *mut u8, boot) }
+    let header = unsafe { HeaderInit::begin(base as *mut u8, boot) }
         .map_err(|_| StartupError::Initialization)?;
     // IRQ53 stays unmasked during the fill. Its state bounds reset detection to
     // one chunk without reading PCIe registers between bursts of posted writes.
@@ -605,7 +456,7 @@ unsafe fn initialize_v3(
     unsafe { flush_mapped_window() };
     gate()?;
     let session = unsafe {
-        header.publish_v2(
+        header.publish(
             LINK_START as *mut u8,
             regions,
             digest,
@@ -683,9 +534,9 @@ fn credit_wake(r: ShmRegion<'_>, rpc: bool) -> bool {
 }
 
 /// # Safety
-/// As for [`ring_tx`]. Called only for the v3 IRQ owner's ring.
+/// As for [`ring_tx`]. Called only for the IRQ owner's ring.
 #[inline(always)]
-pub unsafe fn ring_tx_v3<T: Message>(
+pub unsafe fn irq_ring_tx<T: Message>(
     r: ShmRegion<'_>,
     rpc: bool,
 ) -> Result<RingTx<T, crate::notify::TicketIrq>, Error> {
@@ -704,9 +555,9 @@ pub unsafe fn ring_tx_v3<T: Message>(
 }
 
 /// # Safety
-/// As for [`ring_rx`]. The doorbell belongs to the declared v3 reader.
+/// As for [`ring_rx`]. The doorbell belongs to the declared IRQ reader.
 #[inline(always)]
-pub unsafe fn ring_rx_v3<T: Message, const PIN: u8, const CORE: u8>(
+pub unsafe fn irq_ring_rx<T: Message, const PIN: u8, const CORE: u8>(
     r: ShmRegion<'_>,
     rpc: bool,
     direct_irq_rpc: bool,
@@ -714,7 +565,7 @@ pub unsafe fn ring_rx_v3<T: Message, const PIN: u8, const CORE: u8>(
     let direct =
         direct_irq_rpc && read_link(mailbox::ACCEPTED_CAPS) & rp1_proto::wake::RPC_REPLY_WAKE != 0;
     let ring = unsafe {
-        shm::RingRx::attach_ticketed(
+        shm::RingRx::attach(
             sram(r),
             r.sram_len as usize,
             ddr(r),
@@ -732,32 +583,6 @@ pub unsafe fn ring_rx_v3<T: Message, const PIN: u8, const CORE: u8>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn enable_runs_only_for_request_1() {
-        for request in [0, 2, 3] {
-            assert_eq!(
-                enable_with(request, || panic!("publish without request 1")),
-                Err(EnableError::NotRequested)
-            );
-        }
-        assert_eq!(enable_with(1, || Ok(7)), Ok(7));
-        assert_eq!(
-            enable_with(1, || Err(EnableError::Pinned)),
-            Err(EnableError::Pinned)
-        );
-    }
-
-    #[test]
-    fn probe_maps_only_for_request_2() {
-        for request in [0, 1, 3] {
-            assert_eq!(
-                probe_with(request, || panic!("map without request 2")),
-                Err(EnableError::NotRequested)
-            );
-        }
-        assert_eq!(probe_with(2, || Ok(0x40_0000)), Ok(0x40_0000));
-    }
 
     #[test]
     fn pending_returns_the_token_and_ready_attaches_once() {
@@ -1100,7 +925,6 @@ mod startup_tests {
     fn proc1_distinguishes_rejection_from_an_invalid_layout() {
         for (status, expected) in [
             (0x11, StartupError::Unsupported),
-            (0x12, StartupError::StaleRequest),
             (0x13, StartupError::InvalidRequest),
             (0x14, StartupError::Timeout),
             (0x15, StartupError::Initialization),
@@ -1114,7 +938,7 @@ mod startup_tests {
             ));
         }
         assert!(matches!(
-            startup_open_error(Error::Invalid, || link::SHM_READY),
+            startup_open_error(Error::Invalid, || 0x12),
             OpenUntilError::Open(OpenError::Attach(Error::Invalid))
         ));
         assert!(matches!(

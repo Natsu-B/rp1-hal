@@ -87,7 +87,7 @@ fn region<'a>(note: &Note<'a>, name: &str) -> Result<ShmRegion<'a>> {
 
 fn attach_rx(link: &Window, data: &Window, r: ShmRegion<'_>) -> Result<shm::RingRx<u32>> {
     Ok(unsafe {
-        shm::RingRx::attach_ticketed(
+        shm::RingRx::attach(
             data.pointer,
             data.length,
             link.pointer.add(r.sram_offset as usize),

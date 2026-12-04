@@ -202,12 +202,7 @@ pub(crate) fn descriptor_with_layout(
         tlv(&mut out, RPC, false, &v);
     }
     out[..8].copy_from_slice(MAGIC);
-    let version = if matches!(d.link_wake, crate::metadata::LinkWakeProfile::Legacy) {
-        VERSION_V2
-    } else {
-        LINK_WAKE_VERSION
-    };
-    out[8..10].copy_from_slice(&version.to_le_bytes());
+    out[8..10].copy_from_slice(&VERSION.to_le_bytes());
     out[10..12].copy_from_slice(&32u16.to_le_bytes());
     let len = out.len() as u32;
     out[12..16].copy_from_slice(&len.to_le_bytes());
@@ -220,14 +215,7 @@ pub fn elf_note(desc: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     word(&mut out, 4);
     word(&mut out, desc.len() as u32);
-    word(
-        &mut out,
-        if u16_at(desc, 8) == Ok(LINK_WAKE_VERSION) {
-            ELF_TYPE_V3
-        } else {
-            ELF_TYPE
-        },
-    );
+    word(&mut out, ELF_TYPE);
     out.extend(b"RP1\0");
     out.extend(desc);
     while out.len() % 4 != 0 {

@@ -1,6 +1,6 @@
 # Link-wake delivery fixture
 
-**STATIC · 2026-11-27.** This image uses NOTE v3 with the delivery fixture and the single
+**STATIC · 2026-11-27.** This image uses the NOTE link wake with the delivery fixture and the single
 vector owner on proc1. Its build script selects the internal profile for
 testing terminal delivery and raw vector pulses. The build and ELF checks run in CI.
 
@@ -33,7 +33,7 @@ Start from a cold boot with old writers and posted accesses drained.
 
 ## Startup storage
 
-**STATIC.** V3 clears the exported header and region storage, including
+**STATIC.** Startup clears the exported header and region storage, including
 alignment padding, before publishing Ready. The ATU still maps the full
 reservation.
 

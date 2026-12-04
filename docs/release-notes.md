@@ -2,9 +2,26 @@
 
 STATIC
 
+- **Breaking. STATIC.** NOTE schema 3 is the only link wire. Rebuild firmware,
+  loader and Linux clients together.
+  - Declarations: the `link_wake` key is gone. `host_irq = true` now requires a
+    declared link.
+  - Linux: `Firmware::open_legacy`, `Error::NoteVersion` and `linux-ping --legacy`
+    were removed. Use `Firmware::open()`.
+  - `cargo rp1 check --require-link-irq` was removed. `--require-link-wake`
+    requires IRQ notification on every ring.
+  - `rp1_proto::note`: `ELF_TYPE` and `VERSION` replace `ELF_TYPE_V3`,
+    `LINK_WAKE_VERSION` and `VERSION_V2`. `wake::StartupError::StaleRequest` was
+    removed.
+  - Raw SHM callers use the session-bound `HeaderInit::begin`, `publish` and
+    `Header::open`, and `RingRx::attach` for every ring. The per-ring sleep counter
+    (`shm::wait`) was removed.
+  - Firmware: `rp1_link::notify::HostIrq`, the generated `try_enable` and
+    `EnableError::NotRequested` were removed. The vector owner is `VectorOwner`.
+
 - **Breaking. STATIC.** The V7 lab uses NOTE 3 `startup-probes` for the startup checks
   and the NOTE 3 `ping-test` image for delayed replies and terminal states. The NOTE 2
-  ping firmware profile and launcher are removed. The v3 polling comparison still uses
+  ping firmware profile and launcher are removed. The polling comparison still uses
   the `ping-poll` feature.
 
 - **Breaking. STATIC.** The DMA IRQ fixture images use NOTE 3 startup. Trigger
@@ -86,7 +103,7 @@ STATIC
   are build errors ([declaration](declaration-and-note.md#132-アラームと-systick-の割当)).
 - **Breaking. STATIC.** A dedicated `periodic = "ALARMn"` declaration requires the owning
   core's `#[interrupt(procN)] fn TIMER_n()` at link time.
-- **Breaking. STATIC.** `rp1_proto::shm::HeaderInitV2::publish_v2` takes a window and
+- **Breaking. STATIC.** `rp1_proto::shm::HeaderInit::publish` takes a window and
   deadline check callback and reports `StartupError`. Generated startup supplies the check.
 - **Breaking. STATIC.** `rp1_link::generated::StartupLayout` requires the
   NOTE's `required_caps` mask. The generated startup functions supply it and
@@ -303,7 +320,7 @@ STATIC
   RP1's writes were drained by an independent check) may call `unsafe BlockMap::reclaim`,
   which closes an open section and does nothing on an even sequence. `Error::Busy` now also
   covers this case.
-- **STATIC.** The v3 Linux startup wait returns `Error::Startup(Initialization)` at once when
+- **STATIC.** The Linux startup wait returns `Error::Startup(Initialization)` at once when
   `PLAT_PCIE` reads DetectorOff (or an undefined word) and no startup result is published,
   instead of `Timeout` at the deadline: proc0 refuses startup in that state without
   publishing a result. A link that already published Ready still attaches.
@@ -341,20 +358,14 @@ retains the owner, or explicitly handle recovery.
 `Pin::erase()` moves ownership to an `ErasedPin` of the same mode. A failed
 number match in `try_into_pin` returns that owner.
 
-## IRQ link wake by default
+## IRQ link wake
 
-**STATIC.** Schema 3 is the default and only manifest schema. Firmware with
-no SHM builds without link resources and emits NOTE v3 without `LINK_WAKE`.
-For SHM, `link_wake = "irq"` is the default and an omitted ring `notify` selects
-IRQ. Set `notify = "poll"` on individual rings for polling.
-
-To migrate, remove `schema = 2`. Remove `link_wake = "experimental"` or change it
-to `"irq"`. In the `rp1-rt` dependency, replace `experimental-link-wake` with
-`link-wake`. An IRQ link manifest changes as follows.
+**STATIC.** Firmware that declares no shared memory emits NOTE schema 3 without
+`LINK_WAKE`. Link rings default to IRQ. Use `notify = "poll"` on a polled ring.
+An IRQ link manifest declares the startup doorbell and proc0's wait timer:
 
 ```diff
  [package.metadata.rp1]
--schema = 2
 +startup_doorbell = 26
 
 +[package.metadata.rp1.proc0]
@@ -373,31 +384,27 @@ the data force and calls `ack_and_signal()`. The dispatcher owns the startup for
 Set the shared line to the GPIO handler's priority in 2–5 before starting the
 link. The linker requires `IO_BANK0` when the manifest declares `gpio_irq`.
 
-NOTE v3 uses ELF type `0x52503103` and DT `rp1,abi = <3>`. For IRQ links, the
-`LINK_WAKE` mailbox reserves link SRAM `0xc0..0xff` and the DDR header is v2.
-The explicit `link_wake = "legacy"` profile still emits NOTE v2 and SHM header v1
-for the existing lab clients and polling measurements. Use
-`Firmware::open_legacy()` on this wire. Its status block extends through `0xbf`
-and its DT ABI cell, when present, must be `<2>`.
+The NOTE uses ELF type `0x52503103` and DT `rp1,abi = <3>`. For IRQ links, the
+`LINK_WAKE` mailbox reserves link SRAM `0xc0..0xff` and the DDR header is version 2.
 
-**STATIC.** V3 startup requires `STARTUP_WAKE` and uses IRQ/WFE.
+**STATIC.** Startup requires `STARTUP_WAKE` and uses IRQ/WFE.
 `enable_on_request` starts the window initialization timeout when it receives
 Linux's request. `enable` also supports an absolute deadline for the whole
 startup. `RPC_REPLY_WAKE` allows IRQ RPC requests to encode a reply-wake flag as
 `seq = index ^ 0x80000000`. The full 32-bit ring index still wraps.
 The caller arms a reply ticket only if its local reply scan is empty.
-The earlier v3 profile uses the ticket fallback in protocol §10.4.
+When the peer offers no reply-wake capability, the client uses the ticket fallback in protocol §10.4.
 
-The v3 RTT profile runs back-to-back RPCs with the dual-core lab service
+The RTT profile runs back-to-back RPCs with the dual-core lab service
 loop in ISRAM. A call that blocks also pays for notification and kernel
 dispatch.
 
 **STATIC · 2026-11-27.** The Linux receiver and RPC client share one
-exclusive nonblocking UIO listener for v3. The listener is acquired at
+exclusive nonblocking UIO listener. The listener is acquired at
 `wait_ready`. A competing session returns `Busy`. Relative waits accept
 `None` to block indefinitely without a timer on IRQ rings. Explicit wait
 methods accept a monotonic absolute deadline.
-The legacy IRQ path keeps its 10 ms recheck. A WaitSet can take a
+A WaitSet can take a
 confirmed disconnect from an independent supervisor and invalidate the
 session with `PeerDown(Supervisor)`.
 
@@ -445,7 +452,7 @@ let index = {
 receive_ready(index, &mut first, &mut second)?;
 ```
 
-When v3 finds data at the deadline without an IRQ count, it increments
+When the wait finds data at the deadline without an IRQ count, it increments
 `late`. Explicit readiness waits can return `NotifyLost` and leave the
 data available. Relative readiness waits, receives and RPC accept it.
 `PeerDown` carries the terminal reason, a restart or verified link loss.
@@ -457,13 +464,11 @@ dropping the old session and quiescing its writers before reopening.
 produced no pulse. A finite wait checks terminal status at its deadline.
 A hung owner that publishes no terminal record can yield `Timeout`.
 Use `Monitor` heartbeats or an independent supervisor for bounded
-detection, especially during indefinite waits. The v3 dual-core owner
+detection, especially during indefinite waits. The dual-core owner
 checks local terminal records before sleeping.
 
-**STATIC.** v3 startup publishes one request and waits on the IRQ
-ticket until the deadline, with no periodic recheck. Only schema 2
-startup polls `SHM_STATUS` (every 1 ms). Only schema 2 named channels
-ring the reply-tail doorbell after every receive batch. A v3 IRQ reject
+**STATIC.** Startup publishes one request and waits on the IRQ
+ticket until the deadline, with no periodic recheck. An IRQ reject
 channel needs `CREDIT_WAKE` and notifies space only when the writer
 armed a credit; without it, opening the channel returns `Unsupported`.
 RPC reserves response slots and uses neither. The strict DMA publication

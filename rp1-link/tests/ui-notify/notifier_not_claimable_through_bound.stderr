@@ -5,12 +5,6 @@ error[E0599]: no associated function or constant named `claim` found for type pa
   |                 - associated function or constant `claim` not found for this type parameter
 4 |     N::claim()
   |        ^^^^^ associated function or constant not found in `N`
-  |
-  = help: items from traits can only be used if the type parameter is bounded by the trait
-help: the following trait defines an item `claim`, perhaps you need to restrict type parameter `N` with it:
-  |
-3 | fn claim_notify<N: Notify + notify::sealed::Claim>() -> N {
-  |                           +++++++++++++++++++++++
 
 error[E0599]: no associated function or constant named `claim` found for type parameter `W` in the current scope
  --> tests/ui-notify/notifier_not_claimable_through_bound.rs:7:8
@@ -19,9 +13,3 @@ error[E0599]: no associated function or constant named `claim` found for type pa
   |               - associated function or constant `claim` not found for this type parameter
 7 |     W::claim()
   |        ^^^^^ associated function or constant not found in `W`
-  |
-  = help: items from traits can only be used if the type parameter is bounded by the trait
-help: the following trait defines an item `claim`, perhaps you need to restrict type parameter `W` with it:
-  |
-6 | fn claim_wake<W: Wake + notify::sealed::Claim>() -> W {
-  |                       +++++++++++++++++++++++

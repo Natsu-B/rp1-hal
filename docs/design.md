@@ -22,7 +22,7 @@ crates/
   rp1-pac      regdb → Rust / SVD。Interrupt / irq.x を含む
   rp1-rt       1 イメージ・2 コアの起動。メモリ展開、#[entry] #[proc0] #[proc1] #[isram] #[shared]
   rp1-hal      ドライバ、embedded-hal、Clocks、Resets、multicore、sync（Shared / Spsc / SeqLock / ExacMutex）
-  rp1-proto    no_std。.note.rp1 v2、リング、ドアベル規約、wire 形式（M3 / ローダー / Linux 共通、ホストで試験）
+  rp1-proto    no_std。.note.rp1、リング、ドアベル規約、wire 形式（M3 / ローダー / Linux 共通、ホストで試験）
   rp1-link     M3 側の Linux 連携（チャネル、bulk、SCMI clock server）
   rp1-boot     no_std aarch64。RP1 の I2C bootstrap、ELF と note の検査、overlay の適用（libfdt）と衝突検査
   rp1-build    build.rs 用。metadata → 型・linker script・note・DT overlay の生成（ボード表を同梱）
@@ -146,7 +146,7 @@ proc0 が RP1 側の PCIe エンドポイントを立ち上げ、ホストが RC
 
 `cargo rp1 check --dtb <firmware の DTB>` で、宣言と Linux DT の衝突（Linux が使っているピン・周辺・IRQ）をデプロイ前に検出する。
 
-### 4.2 `.note.rp1` v2
+### 4.2 `.note.rp1`
 
 詳細な形式は [declaration-and-note.md](declaration-and-note.md) §2。
 
@@ -247,28 +247,24 @@ RMW atomic のメソッドは持たない。
   源を RP1 が握れる vector 29（TIMER アラーム 3、2026-11-05 に vector 57 から変更）を使い、proc1 が TEST を SET/CLR エイリアス（0x800/0xc00、Linux の rp1 ドライバと同じ）でパルスし、
   Linux は rp1 ノードの子の generic-uio（`rp1:irq`、`interrupts = <29 1>` 立ち上がりエッジ）で受ける。hwirq58・rp1-mailbox・SCMI
   には触れない（serial@34000 は probe、UART1 送受信も合格）。
-  - `host_irq = true` は 1 コアだけが宣言できる。生成された `HostIrq` は大きさ 0 で `Copy` なので、
-    同じコアの IRQ 端点に持たせられる。SET と CLR の間に同じコアの別のパルスが入るとエッジが 1 回消えるため、
-    2 回の書き込みを 1 つの critical section で囲む（STATIC）。優先度 0 の PERSTn（IRQ53）はこの区間にも入れるが、
-    `HostIrq` を使わない。SCMI（IRQ57、優先度 6）は保留される。proc0 の main と TIMER_0 ハンドラが同じ vector を使う `mix-irq` は late 0 %（HW 2026-11-26）。
-  - 端点を通らない SRAM のデータは `HostIrq::pulse_after_sram_write` で知らせる。DDR への posted 書き込みは
-    先に `rp1_link::flush_window` で完了させる（STATIC、protocol.md §3.1）。
+  - `host_irq = true` は 1 コアだけが宣言できる。生成された `VectorOwner` はそのコアのスレッドだけが持ち、
+    リンクの ticket を公開した後にパルスする（STATIC、protocol.md §10）。
   - **割り込み源（TIMER アラーム 3）**: vector 29 の源は `TIMER.INTS` bit 3 =（INTR & INTE）| INTF（DOC、RP2040 と同じ形）。
     `host_irq` が宣言上 `TIMER.ALARM3` を所有し（他のコアの `timer = ["ALARM3"]` は E3）、rp1-hal はその INTE/INTF を立てない
     ので源は 0 のまま（INTR は立っても INTE=0 なら出ない。HW: 実行中 INTR=0x3、INTE=0）。前に動いたファームが残した状態に
-    備え、`HostIrq::new` は INTE bit 3 を落とし（clear alias）、INTF bit 3 を落とし（clear alias）、INTR bit 3 を W1C する
+    備え、`VectorOwner` の生成時に INTE bit 3 を落とし（clear alias）、INTF bit 3 を落とし（clear alias）、INTR bit 3 を W1C する
     （STATIC: rp1-regdb `timer.toml` の INTE/INTF/INTR と atomic clear +0x3000、`device.toml` TIMER_3 = 29。INTF bit 3 は
     HW 2026-11-05 の devmem で 0x8 → 立つ・0 → 解除の plain RW。PAC の INTF writer は非公開。ARMED の W1C は unverified なので
     アラーム自体は disarm しない。INTE=0 なら発火しても INTR だけ）。Linux の DT に RP1 hwirq 26..29 の
     利用者は無い（STATIC、調査範囲は protocol.md §3.1）。HW（2026-11-05、cold boot 2 回）: Linux から `TIMER.INTF` bit 3 を
-    立てると `rp1:irq` が 1 回起床（bit 2 では 0 回）し源の特定を確認、立てたままの間は TEST パルスがエッジにならず 10 回とも
-    10 ms の見直しで返答を拾う（missed=10、失敗 0）、解除後は元通り。
+    立てると `rp1:irq` が 1 回起床（bit 2 では 0 回）し源の特定を確認、立てたままの間は TEST パルスがエッジにならない
+    （10 回とも起床なし）。解除後は元通り。
   - 旧 vector 57（PROC_MISC）を捨てた理由: 57 は Linux の rp1 ドライバの番号表で `RP1_INT_PROC_MISC`（DOC、dt-bindings rp1.h）
     だが源が特定できず（mailbox PROC_EVENTS ch0/ch3 は HW 2026-11-04 で否定）、源だけを止める方法も無かった（MSIX_CFG の
     ENABLE は TEST も止める）。往復の数値は vector 57 と 29 で差が無い（下）。
-  - 受け手の約束: 起床は合図。起床のたびと、起床が無くても上限付きの待ち（`rp1_linux::RECHECK` は 10 ms）ごとにデータを見直す。
-    Linux が vector を有効にする前（UIO の最初の `write(1)` の前）のパルスは失われる。UIO が無効の間（起床から `write(1)`
-    まで）の複数のパルスは 1 回にまとまる（lazy disable）。
+  - 受け手の約束: 起床は合図。起床のたびと元の期限でデータと ticket を見直し、期限で見つけたデータは
+    `NotifyLost` として報告する（protocol.md §10.4）。Linux が vector を有効にする前（UIO の最初の `write(1)` の前）の
+    パルスは失われる。UIO が無効の間（起床から `write(1)` まで）の複数のパルスは 1 回にまとまる（lazy disable）。
   - 往復（Linux が GPIO27 INTF ドアベル → proc1 が link+0x14 に返してパルス → `poll`+`read` で起床）: cold boot 2 回で
     2000 回 p50 8.5 / p99 10.3〜10.7 / max 14.5〜17.5 µs、5000 回 p50 7.8〜8.6 / p99 10.4〜10.9 / max 14.8〜16.8 µs。
     同じ起動のポーリングは p50 2.4 µs。空振り起床・重複は 0（UIO の計数は通知数と一致。SCMI の要求が無い間の測定）。
@@ -280,35 +276,11 @@ RMW atomic のメソッドは持たない。
     不具合ではなく、受け手の見直しで吸収される。
   - 注意: ノードをルートに置くと fw_devlink が rp1 ノードを供給元として待ち続け deferred になる（HW）。rp1 の子に置く。
     UIO の reg は PCIE_APBS の 16 KiB（16K ページのカーネルの最小単位）だが、マップは使わない。
-- **リングの割り込み通知（`notify = "irq"`、RP1 → Linux、HW 2026-11-05、cold boot 3 回、同じファームで 2 回以上）**:
-  宣言は rp1-to-linux の ring に `notify = "irq"`、その core に `host_irq = true`（rp1-build が検査）。RP1 は端点の `send` /
-  `send_slice` / `flush`（`head` の同じ窓の読み戻し → 読み手の眠りカウンタ → 未通知の眠りだけパルス）、Linux は端点の
-  `recv(timeout)` / `recv_into(out, timeout)`（arm → 読み戻し → 再確認 → 最長 10 ms 眠る）。手順と競合の議論は protocol.md §2.3。
-  端点の API による `ring-irq` の回帰は 10^6 件で欠落・破損 0（HW 2026-11-26、cold boot 1 回）。
-  10^6 件 × 各条件、欠落・破損 0、10 ms の見直しでデータを拾った回数（late）0:
-
-  | 条件（16 B メッセージ） | 受け手 | MB/s | 受け手 CPU | 割り込み / 件 |
-  |---|---|---:|---:|---:|
-  | バースト（32 件/バッチ、間隔なし） | ポーリング | 14.1 | 100 % | 0 |
-  | 〃 | irq | 13.7 | 36 % | 0.031（バッチごとに 1） |
-  | 間隔 100 µs（32 件/バッチ） | ポーリング | 3.75 | 100 % | 0 |
-  | 〃 | irq | 3.76 | 10–11 % | 0.031 |
-  | 〃 | irq + 20 µs スピン | 3.76 | 25 % | 0.031 |
-  | 1 件ずつ（間隔なし） | ポーリング | 7.43 | 100 % | 0 |
-  | 〃 | irq | 4.67 | 100 % | 0.0004（パルス 0.58） |
-  | 〃 | irq + 20 µs スピン | 4.89 | 100 % | 0.000002 |
-
-  - 1 件ずつ通知すると RP1 側で 1 件あたり約 1.1 µs（読み戻しの往復）増える。通知はバッチごとにする。
-  - 1 件ずつで受け手がすぐ arm すると、ほとんどの arm は再確認で取り消されるのに、RP1 はその奇数値を見てパルスする（パルス 0.58/件、
-    Linux の割り込みは 0.0004/件で、残りは UIO が無効の間にまとまるか、エッジにならない。内訳は未確認）。`RingRx::set_spin` で
-    arm の前に短くポーリングすると消える（既定 0）。
-  - SHM の回帰（各 10^6 件）・ドアベル・SCMI・UART1 送受信・I2C/ADC/SPI・vector 29 の probe は同じ起動で合格。
-  - 通知が壊れても 10 ms の再確認だけで全件届くので、lab の判定は通知ありの irq 実行に「割り込みで起きた」ことを課す
-    （`woken > 0`、`late` は眠りの 1 % 以下）。指定実行 `paced-irq` は必ず眠り（`sleeps > 0`、`woken > 0`）、一度も眠らなければ `INCONCLUSIVE` で `RINGIRQ_PASS` を出さない。通知を止めた実行（`suppressed-irq`、3200 件、1 ms 間隔）は再確認で回復すること
-    （パルス 0、`late > 0`、1 回の待ちは 10 ms + 40 ms 未満）を課す。HW（2026-11-05、cold boot 1 回）: 全実行 `check=ok`、
-    suppressed-irq は眠り 13 回のうち再確認で拾った 12 回、最長の待ち 10.07 ms。
-  - ホストのテスト: `wait_handshake_all_interleavings` は posted 書き込み（相手側のコピーへの着地が遅れる）をモデル化し、
-    push + `wake_needed` と `wait_with` の全インターリーブを列挙する。再確認・どちらかの読み戻しを外すと失敗する。
+- **リングの割り込み通知（`notify = "irq"`、STATIC）**: リングは既定で `notify = "irq"`。RP1 → Linux のリングは
+  vector owner のコアが担当する。送信側は公開を同じ窓の readback で完了してから RX ticket を確認し、arm された ticket
+  にだけ 1 回通知する。Linux の端点は排他の `rp1:irq` listener で眠り、元の期限で再確認する。手順と競合の議論は
+  protocol.md §10。スループットと CPU 使用率はこの手順で測り直していない。
+  - ホストのテスト: `rp1-proto` の ticket の模型が、posted 書き込みの遅れを含む publish と arm の全インターリーブを列挙する。
 - 未測定: M3 から見た Linux DDR の遅延・帯域。
 
 ## 7. BCM2712 third stage loader（`boot/rp1boot`）
@@ -368,7 +340,7 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
 
 ## 8. 進め方（最初の縦 1 本）
 
-1. 静的: `rp1-proto`（note v2）、`rp1-build`、`rp1-pac`、`rp1-rt`、`rp1-hal`（GPIO / UART / timer）、ELF 検査（§5.2）、`rp1boot`（SD / TFTP）。
+1. 静的: `rp1-proto`（NOTE）、`rp1-build`、`rp1-pac`、`rp1-rt`、`rp1-hal`（GPIO / UART / timer）、ELF 検査（§5.2）、`rp1boot`（SD / TFTP）。
 2. 実機: proc0 と proc1 が UART に出力し、`#[shared]` の `Spsc` で値を受け渡す。Linux は overlay を当てた DTB で起動し、UIO 経由でドアベルを往復させる。
    §6.2・§7 の未検証項目と、§3.4 の Linux 起動時の PCIe probe をここで確かめる。
 

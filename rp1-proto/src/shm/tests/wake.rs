@@ -24,23 +24,19 @@ fn session_header_binds_note_epoch_generation_and_caps() {
     let epoch = BootEpoch::new(8).unwrap();
     let hash = [5; 32];
     let session = Session::new(epoch.word(), 2).unwrap();
-    let init = unsafe { HeaderInit::begin_v2(base, epoch) }.unwrap();
+    let init = unsafe { HeaderInit::begin(base, epoch) }.unwrap();
     assert_eq!(unsafe { ld(base, 12) }, 1);
     assert_eq!(
-        unsafe { Header::open_v2(base, &hash, session, LATCHED_WAKE) }.err(),
+        unsafe { Header::open(base, &hash, session, LATCHED_WAKE) }.err(),
         Some(Error::NotReady)
     );
     assert_eq!(
-        unsafe { init.publish_v2(link, &[], &hash, 7, LATCHED_WAKE, || Ok(())) },
+        unsafe { init.publish(link, &[], &hash, 7, LATCHED_WAKE, || Ok(())) },
         Ok(session)
     );
-    let header = unsafe { Header::open_v2(base, &hash, session, LATCHED_WAKE) }.unwrap();
+    let header = unsafe { Header::open(base, &hash, session, LATCHED_WAKE) }.unwrap();
     assert_eq!(header.regions(), 0);
     assert_eq!(header.session(), Ok(session));
-    assert_eq!(
-        unsafe { Header::open(base, &hash) }.err(),
-        Some(Error::NotReady)
-    );
     for (digest, expected, caps) in [
         ([6; 32], session, LATCHED_WAKE),
         (
@@ -52,17 +48,17 @@ fn session_header_binds_note_epoch_generation_and_caps() {
         (hash, session, 0),
     ] {
         assert_eq!(
-            unsafe { Header::open_v2(base, &digest, expected, caps) }.err(),
+            unsafe { Header::open(base, &digest, expected, caps) }.err(),
             Some(Error::Mismatch)
         );
     }
-    let _replacement = unsafe { HeaderInit::begin_v2(base, epoch) }.unwrap();
+    let _replacement = unsafe { HeaderInit::begin(base, epoch) }.unwrap();
     assert_eq!(unsafe { ld(base, 12) }, 3);
     assert_eq!(header.session(), Err(SessionError::NotReady));
 
     let epoch = BootEpoch::new(10).unwrap();
-    let replacement = unsafe { HeaderInit::begin_v2(base, epoch) }.unwrap();
-    unsafe { replacement.publish_v2(link, &[], &hash, 0, LATCHED_WAKE, || Ok(())) }.unwrap();
+    let replacement = unsafe { HeaderInit::begin(base, epoch) }.unwrap();
+    unsafe { replacement.publish(link, &[], &hash, 0, LATCHED_WAKE, || Ok(())) }.unwrap();
     assert_eq!(unsafe { ld(base, 12) }, 2);
     assert_eq!(header.session(), Err(SessionError::Restarted));
 }
@@ -137,15 +133,15 @@ fn initialization_clears_retained_ring_tickets_and_scopes_generation_exhaustion(
         }
         let old_epoch = BootEpoch::new(epoch.word() - 2).unwrap();
         assert_eq!(
-            unsafe { HeaderInit::begin_v2(base, old_epoch) }.err(),
+            unsafe { HeaderInit::begin(base, old_epoch) }.err(),
             Some(SessionError::Exhausted)
         );
-        let init = unsafe { HeaderInit::begin_v2(base, epoch) }.unwrap();
+        let init = unsafe { HeaderInit::begin(base, epoch) }.unwrap();
         assert_eq!(unsafe { ld(base, 12) }, 1);
         let session =
-            unsafe { init.publish_v2(link, &regions, &hash, 0, LATCHED_WAKE, || Ok(())) }.unwrap();
+            unsafe { init.publish(link, &regions, &hash, 0, LATCHED_WAKE, || Ok(())) }.unwrap();
         assert_eq!(session, Session::new(epoch.word(), 2).unwrap());
-        let header = unsafe { Header::open_v2(base, &hash, session, LATCHED_WAKE) }.unwrap();
+        let header = unsafe { Header::open(base, &hash, session, LATCHED_WAKE) }.unwrap();
         assert_eq!(header.regions(), regions.len() as u32);
         assert_eq!(unsafe { ld(block, 0) }, 42);
         for (data, ctrl) in [up, down] {
@@ -178,9 +174,9 @@ fn initialization_clears_retained_ring_tickets_and_scopes_generation_exhaustion(
         assert!(old_publisher.publish(|| {}).unwrap());
         assert!(old_waiter.pending().unwrap());
 
-        let init = unsafe { HeaderInit::begin_v2(base, epoch) }.unwrap();
+        let init = unsafe { HeaderInit::begin(base, epoch) }.unwrap();
         let replacement =
-            unsafe { init.publish_v2(link, &regions, &hash, 0, LATCHED_WAKE, || Ok(())) }.unwrap();
+            unsafe { init.publish(link, &regions, &hash, 0, LATCHED_WAKE, || Ok(())) }.unwrap();
         assert_eq!(replacement.generation(), 4);
         assert_eq!(header.session(), Err(SessionError::Restarted));
         assert_eq!(unsafe { ld(up.1, RX_WAIT) }, 0);
@@ -192,8 +188,7 @@ fn initialization_clears_retained_ring_tickets_and_scopes_generation_exhaustion(
             old_publisher.publish(|| unreachable!("old window readback")),
             Err(SessionError::Restarted)
         );
-        let new_header =
-            unsafe { Header::open_v2(base, &hash, replacement, LATCHED_WAKE) }.unwrap();
+        let new_header = unsafe { Header::open(base, &hash, replacement, LATCHED_WAKE) }.unwrap();
         let mut reopened = unsafe { credit.waiter(replacement, || new_header.session()) }.unwrap();
         reopened.arm().unwrap();
         assert!(!reopened.pending().unwrap());
@@ -264,9 +259,9 @@ fn startup_publication_stops_after_a_ring_readback_observes_window_loss() {
             lost: false,
             accesses_after_loss: 0,
         }));
-        let init = unsafe { HeaderInit::begin_v2(base, BootEpoch::new(2).unwrap()) }.unwrap();
+        let init = unsafe { HeaderInit::begin(base, BootEpoch::new(2).unwrap()) }.unwrap();
         let result = bus::run(&window, || unsafe {
-            init.publish_v2(link, &regions, &[0; 32], 0, LATCHED_WAKE, || {
+            init.publish(link, &regions, &[0; 32], 0, LATCHED_WAKE, || {
                 if window.borrow().lost {
                     Err(StartupError::Initialization)
                 } else {
@@ -605,7 +600,7 @@ fn stalled(credit: bool, arm_flush: bool, publish_flush: bool) -> usize {
                     .unwrap();
                     let notify = if credit {
                         let mut rx = unsafe {
-                            RingRx::<u32>::attach_ticketed(
+                            RingRx::<u32>::attach(
                                 data as *const u8,
                                 DATA,
                                 ctrl as *mut u8,

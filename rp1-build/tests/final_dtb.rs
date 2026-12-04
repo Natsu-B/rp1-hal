@@ -63,6 +63,9 @@ fn host_irq_adds_an_rp1_child_uio_on_the_timer_alarm3_vector() {
     let d: Declaration = toml::from_str(
         r#"
 log = { sink = "uart0", baudrate = 115200 }
+startup_doorbell = 26
+[proc0]
+wait_timer = "ALARM1"
 [proc1]
 gpio = [27]
 host_irq = true
@@ -93,12 +96,17 @@ fn host_irq_owns_timer_alarm3() {
         ("proc0", "ALARM3", false),
         ("proc1", "ALARM2", true),
     ] {
-        let alarm_core = format!("[{owner}]\ntimer = [\"{alarm}\"]\n");
-        let text = if owner == "proc1" {
-            format!("{alarm_core}host_irq = true\n")
+        // host_irq belongs to a link, which needs the startup doorbell and proc0's wait timer.
+        let timer = format!("timer = [\"{alarm}\"]\n");
+        let (proc0, proc1) = if owner == "proc1" {
+            (String::new(), timer)
         } else {
-            format!("{alarm_core}[proc1]\nhost_irq = true\n")
+            (timer, String::new())
         };
+        let text = format!(
+            "startup_doorbell = 26\n[proc0]\nwait_timer = \"ALARM1\"\n{proc0}\
+             [proc1]\nhost_irq = true\n{proc1}"
+        );
         let d: Declaration =
             toml::from_str(&text).unwrap_or_else(|e| panic!("{owner} {alarm}: {e}"));
         let r = generate("test", "0.1.0", &d, [0; 32], [0; 20]);

@@ -14,7 +14,7 @@
 // outputs = [{ gpio = 12, kind = 'pwm', safe = 'low' }, { gpio = 7, kind = 'gpio', safe = 'high' }]
 
 pub mod rp1 {
-#[used] #[unsafe(link_section = ".note.rp1")] static NOTE: [u8;16] = [4, 0, 0, 0, 0, 0, 0, 0, 2, 49, 80, 82, 82, 80, 49, 0];
+#[used] #[unsafe(link_section = ".note.rp1")] static NOTE: [u8;16] = [4, 0, 0, 0, 0, 0, 0, 0, 3, 49, 80, 82, 82, 80, 49, 0];
 #[used] #[unsafe(link_section = ".rp1.dtbo")] static OVERLAY: [u8;b"".len()] = *b"";
 #[unsafe(export_name = "__rp1_p0_TIMER_1")]
 #[unsafe(link_section = ".isram.text.__rp1_p0_TIMER_1")]

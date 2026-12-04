@@ -1,20 +1,17 @@
 use crate::{
-    Doorbell, Error, Irq, Message, POLL, Result, RingTx, Session, WaitSet, WaitStats, Waitable,
+    Doorbell, Error, Message, POLL, Result, RingTx, Session, WaitSet, WaitStats, Waitable,
+    link_wake::{self, Ticket},
     remaining, sealed, shm,
-    strict::{self, Ticket},
 };
 use rp1_proto::wake;
 use std::{rc::Rc, time::Instant};
 
 pub(crate) fn enabled(session: &Session) -> bool {
-    session
-        .strict
-        .as_ref()
-        .is_some_and(|strict| strict.credit_wake)
+    session.wake.credit_wake
 }
 
 pub(crate) struct Publisher {
-    ticket: strict::Publisher,
+    ticket: link_wake::Publisher,
     doorbell: Doorbell,
 }
 
@@ -25,7 +22,7 @@ impl Publisher {
         doorbell: Doorbell,
     ) -> Result<Self> {
         Ok(Self {
-            ticket: strict::ring_publisher(session, words)?,
+            ticket: link_wake::ring_publisher(session, words)?,
             doorbell,
         })
     }
@@ -53,7 +50,7 @@ impl<T: Message> RingTx<T> {
     }
 
     /// Wait for a writable slot until the absolute monotonic deadline.
-    /// A strict reject ring sleeps on the link listener. An explicit poll ring
+    /// An IRQ reject ring sleeps on the link listener. An explicit poll ring
     /// checks at intervals. Overwrite rings always have space.
     pub fn wait_writable(&mut self, end: Instant) -> Result<()> {
         if self.credit.is_some() {
@@ -102,11 +99,7 @@ impl<T: Message> sealed::Waitable for RingTx<T> {
         self.session.check_peer(self.core)
     }
 
-    fn parts(&mut self) -> Option<(&mut dyn shm::Waiter, Option<&mut Irq>)> {
-        None
-    }
-
-    fn strict_endpoint(&self, session: *const ()) -> bool {
+    fn irq_endpoint(&self, session: *const ()) -> bool {
         self.credit.is_some() && Rc::as_ptr(&self.session).cast() == session
     }
 

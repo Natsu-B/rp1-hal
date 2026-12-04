@@ -133,7 +133,6 @@ impl Report {
 /// The conditions `cargo rp1 check` puts on the note.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Require {
-    pub link_irq: bool,
     pub link_wake: bool,
     pub schema: Option<u16>,
     /// Lowercase hex source commit.
@@ -142,10 +141,7 @@ pub struct Require {
 
 impl Require {
     pub fn check(&self, report: &Report) -> Result<()> {
-        if self.link_wake && report.note_version != note::LINK_WAKE_VERSION {
-            return Err("ELF NOTE must use schema 3 link wake".into());
-        }
-        if (self.link_irq || self.link_wake) && !report.link_irq {
+        if self.link_wake && !report.link_irq {
             return Err("ELF NOTE must declare IRQ notification for every link ring".into());
         }
         if let Some(schema) = self.schema
@@ -207,7 +203,6 @@ pub fn parse_check_args(args: &[std::ffi::OsString]) -> Result<CheckArgs> {
             }
             Some("--allow-boot-disable") if !allow_boot_disable => allow_boot_disable = true,
             Some("--require-link-wake") if !require.link_wake => require.link_wake = true,
-            Some("--require-link-irq") if !require.link_irq => require.link_irq = true,
             Some("--require-schema") if require.schema.is_none() => {
                 let schema = it.next().and_then(|schema| schema.to_str());
                 require.schema = Some(schema.ok_or("--require-schema needs a number")?.parse()?);
@@ -987,10 +982,7 @@ fn function_lines(text: &str, functions: &[Range<u64>]) -> String {
 
 /// Link page bytes from the first address a region may take to the end of the last one.
 fn link_page_bytes(note: &Note<'_>) -> Result<u64> {
-    let start = match note.version() {
-        note::LINK_WAKE_VERSION => rp1_proto::wake::mailbox::END,
-        _ => rp1_proto::status::END,
-    } as u64;
+    let start = rp1_proto::wake::mailbox::END as u64;
     let mut end = start;
     for record in note.records().filter_map(std::result::Result::ok) {
         if record.kind == note::SHM_REGION {
@@ -2537,7 +2529,7 @@ mod tests {
 
     #[test]
     fn irq_handlers_require_core_ownership_or_proc0_platform_irqs() {
-        let mut d: rp1_build::metadata::Declaration = toml::from_str("[linux]\nkeep={}\n[proc0]\ngpio=[22]\ngpio_irq=[22]\ntimer=['ALARM0']\nspi0={sck=11,mosi=10,miso=9}\nspi2={sck=3,mosi=2,miso=1}\ndma={}\npio={sms=[0]}\n[proc1]\ngpio=[27]\ngpio_irq=[27]\ntimer=['ALARM1']\nuart2={tx=4,rx=5}\nspi5={sck=15,mosi=14,miso=13}\nadc={}\npwm1={}\nhost_irq=true").unwrap();
+        let mut d: rp1_build::metadata::Declaration = toml::from_str("[linux]\nkeep={}\n[proc0]\ngpio=[22]\ngpio_irq=[22]\ntimer=['ALARM0']\nspi0={sck=11,mosi=10,miso=9}\nspi2={sck=3,mosi=2,miso=1}\ndma={}\npio={sms=[0]}\n[proc1]\ngpio=[27]\ngpio_irq=[27]\ntimer=['ALARM1']\nuart2={tx=4,rx=5}\nspi5={sck=15,mosi=14,miso=13}\nadc={}\npwm1={}").unwrap();
         d.validate().unwrap();
         for gpio_irq in [true, false] {
             if !gpio_irq {

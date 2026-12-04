@@ -1,4 +1,4 @@
-//! The exclusive v3 UIO listener. The device count carries no endpoint identity.
+//! The exclusive UIO listener. The device count carries no endpoint identity.
 use super::{File, dev_path, find_uio, uio};
 use crate::{Result, lock_exclusive};
 use std::{

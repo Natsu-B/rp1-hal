@@ -16,14 +16,14 @@ use std::{
 };
 mod credit;
 mod error;
+mod link_wake;
 mod named;
 mod notify;
 mod status;
-mod strict;
 mod wait_set;
 pub use error::{Error, PeerDown, Result};
 pub use named::{Channel, Client};
-use notify::{Doorbell, Irq};
+use notify::Doorbell;
 pub use status::{CoreState, CoreStatus, Health, Monitor, PcieState, ScmiState, ShmState, Status};
 pub use wait_set::{WaitSet, WaitState};
 
@@ -172,15 +172,10 @@ impl Drop for Mapping {
 
 /// One enabled shared memory: its header, checked against the note.
 struct Session {
-    header: SessionHeader,
-    strict: Option<strict::StrictSession>,
+    header: shm::Header,
+    wake: link_wake::WakeSession,
     _map: Rc<Mapping>,
     link: Rc<Mapping>,
-}
-enum SessionHeader {
-    V2(shm::Header),
-    // NOTE v3 uses SHM header v2.
-    V3(shm::HeaderV2),
 }
 impl Session {
     /// Map `rp1:header` and check it against the note and the link page.
@@ -188,7 +183,9 @@ impl Session {
         note: &[u8],
         area: &ShmArea,
         link: &Rc<Mapping>,
-        v3: Option<(proto::wake::Session, u32, Rc<notify::listener::Listener>)>,
+        scope: proto::wake::Session,
+        caps: u32,
+        listener: Rc<notify::listener::Listener>,
     ) -> Result<Self> {
         let map = Mapping::open(
             &format!("rp1:{}", uio::HEADER),
@@ -197,68 +194,46 @@ impl Session {
             HEADER_ACCESS,
         )?;
         let digest: [u8; 32] = Sha256::digest(note).into();
-        let (header, strict, generation, actual_regions) = if let Some((scope, caps, listener)) = v3
-        {
-            let header = unsafe { shm::Header::open_v2(map.ptr(), &digest, scope, caps) }?;
-            (
-                SessionHeader::V3(header),
-                Some(strict::StrictSession::new(listener, link, scope, caps)?),
-                scope.generation(),
-                header.regions(),
-            )
-        } else {
-            let header = unsafe { shm::Header::open(map.ptr(), &digest) }?;
-            (
-                SessionHeader::V2(header),
-                None,
-                header.generation(),
-                header.regions(),
-            )
-        };
+        let header = unsafe { shm::Header::open(map.ptr(), &digest, scope, caps) }?;
+        let wake = link_wake::WakeSession::new(listener, link, scope, caps)?;
         let regions = Note::parse(note)?
             .records()
             .filter_map(std::result::Result::ok)
             .filter(|r| r.kind == SHM_REGION)
             .count() as u32;
-        if generation != link.read(proto::link::SHM_GENERATION) || actual_regions != regions {
+        if scope.generation() != link.read(proto::link::SHM_GENERATION)
+            || header.regions() != regions
+        {
             return Err(proto::Error::Mismatch.into());
         }
         Ok(Self {
             header,
-            strict,
+            wake,
             _map: map,
             link: link.clone(),
         })
     }
     /// The shared memory is still the one this session opened.
     fn check(&self) -> Result<()> {
-        if let Some(strict) = &self.strict {
-            strict.check_link(&self.link)?;
-        }
+        self.wake.check_link(&self.link)?;
         self.check_header()
     }
     fn check_header(&self) -> Result<()> {
-        match self.header {
-            SessionHeader::V2(header) => Ok(header.check()?),
-            SessionHeader::V3(header) => Ok(header.session().map(|_| ())?),
-        }
+        Ok(self.header.session().map(|_| ())?)
     }
     fn check_peer(&self, core: u8) -> Result<()> {
-        match (Peer::check_core(&self.link, core), &self.strict) {
-            (Err(Error::LinkDown), Some(_)) => Err(Error::PeerDown(PeerDown::LinkDown)),
-            (Err(error @ Error::PeerDown(PeerDown::Terminal { .. })), Some(strict)) => {
-                strict.check_terminal_epoch(&self.link)?;
+        match check_core(&self.link, core) {
+            Err(Error::LinkDown) => Err(Error::PeerDown(PeerDown::LinkDown)),
+            Err(error @ Error::PeerDown(PeerDown::Terminal { .. })) => {
+                self.wake.check_terminal_epoch(&self.link)?;
                 Err(error)
             }
-            (result, _) => result,
+            result => result,
         }
     }
 
     fn generation(&self) -> Result<u32> {
-        match self.header {
-            SessionHeader::V2(header) => Ok(header.generation()),
-            SessionHeader::V3(header) => Ok(header.session()?.generation()),
-        }
+        Ok(self.header.session()?.generation())
     }
 
     fn check_link_generation(&self) -> Result<()> {
@@ -276,9 +251,9 @@ impl Session {
 
 /// The firmware the boot DT's note describes, reached through `rp1:link`.
 ///
-/// Each endpoint is owned by the holder of its UIO node's `flock`. A v3
+/// Each endpoint is owned by the holder of its UIO node's `flock`. A
 /// session acquires the exclusive IRQ listener at `wait_ready`. One process
-/// owns all v3 IRQ receivers. Endpoints keep their session alive after the
+/// owns the IRQ listener. Endpoints keep their session alive after the
 /// `Firmware` is dropped.
 pub struct Firmware {
     note: Vec<u8>,
@@ -286,30 +261,18 @@ pub struct Firmware {
     link: Rc<Mapping>,
     monitor: Monitor,
     session: RefCell<Option<Rc<Session>>>,
-    strict: Option<strict::Profile>,
+    profile: Option<link_wake::Profile>,
 }
 impl Firmware {
     /// Map `rp1:link` and check the loader's handoff against the boot DT's note. Does not
     /// enable shared memory and does not wait: [`Firmware::status`] works right away,
     /// endpoints after [`Firmware::wait_ready`].
     pub fn open() -> Result<Self> {
-        Self::open_version(proto::note::LINK_WAKE_VERSION)
-    }
-
-    /// Open a legacy NOTE v2 / SHM v1 installation with bounded periodic rechecks.
-    /// Use only with a matching legacy firmware, loader and DT.
-    pub fn open_legacy() -> Result<Self> {
-        Self::open_version(proto::note::VERSION_V2)
-    }
-
-    fn open_version(version: u16) -> Result<Self> {
         let note = fs::read(NOTE)?;
-        let parsed = Self::parse_version(&note, version)?;
-        let wake = (version == proto::note::LINK_WAKE_VERSION)
-            .then(|| parsed.get(proto::note::LINK_WAKE))
-            .flatten();
-        let strict = wake
-            .map(|record| strict::Profile::open(proto::note::LinkWake::parse(record.value)?))
+        let parsed = Note::parse(&note)?;
+        let profile = parsed
+            .get(proto::note::LINK_WAKE)
+            .map(|record| link_wake::Profile::open(proto::note::LinkWake::parse(record.value)?))
             .transpose()?;
         let area = ShmArea::parse(parsed.get(SHM_AREA).ok_or(proto::Error::Invalid)?.value)?;
         let link = Mapping::link(Access::Shared)?;
@@ -330,83 +293,23 @@ impl Firmware {
             area,
             link,
             session: RefCell::new(None),
-            strict,
+            profile,
         })
     }
-    fn parse_version(note: &[u8], version: u16) -> Result<Note<'_>> {
-        let parsed = Note::parse(note)?;
-        if parsed.version() != version {
-            return Err(Error::NoteVersion {
-                found: parsed.version(),
-                expected: version,
-            });
-        }
-        Ok(parsed)
-    }
-
     /// Ask RP1 to enable shared memory, wait up to `timeout` until it is ready, and return
     /// its generation (`Err(Timeout)` if it is not ready by then). Cheap once ready: later
-    /// calls check the existing session. A v3 restart requires a new `Firmware`
-    /// after its old writers have quiesced. The legacy wire can reattach on this handle.
+    /// calls check the existing session. A restart requires a new `Firmware`
+    /// after its old writers have quiesced.
     pub fn wait_ready(&self, timeout: Duration) -> Result<u32> {
-        if let Some(profile) = &self.strict {
-            if let Some(session) = self.session.borrow().as_ref() {
-                session.check()?;
-                return session.generation();
-            }
-            let session = profile.ready(self, timeout)?;
-            let generation = session.generation()?;
-            *self.session.borrow_mut() = Some(Rc::new(session));
-            return Ok(generation);
-        }
-        if let Some(session) = self.session.borrow().as_ref()
-            && session.check().is_ok()
-        {
+        if let Some(session) = self.session.borrow().as_ref() {
+            session.check()?;
             return session.generation();
         }
-        if proto::note::u16_at(&self.note, 8)? == proto::note::LINK_WAKE_VERSION {
-            // A current NOTE without LINK_WAKE describes firmware with no SHM endpoints.
-            return Err(Error::NoSharedMemory);
-        }
-        self.link.write(proto::link::SHM_REQUEST, 1);
-        if self.link.read(proto::link::SHM_STATUS) == 0 {
-            self.signal_enable_request();
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.link.read(proto::link::SHM_STATUS) {
-                proto::link::SHM_READY => break,
-                u32::MAX => return Err(Error::LinkDown),
-                _ if Instant::now() >= deadline => return Err(Error::Timeout),
-                _ => std::thread::sleep(Duration::from_millis(1)),
-            }
-        }
-        let session = Session::open(&self.note, &self.area, &self.link, None)?;
+        let profile = self.profile.as_ref().ok_or(Error::NoSharedMemory)?;
+        let session = profile.ready(self, timeout)?;
         let generation = session.generation()?;
         *self.session.borrow_mut() = Some(Rc::new(session));
         Ok(generation)
-    }
-    /// Ring each declared IRQ reader once. Its handler wakes proc0 even if the ring
-    /// belongs to proc1. A missing doorbell device still allows legacy startup.
-    fn signal_enable_request(&self) {
-        let Ok(note) = Note::parse(&self.note) else {
-            return;
-        };
-        let mut notify = [false; 2];
-        for record in note.records().filter_map(std::result::Result::ok) {
-            if record.kind == SHM_REGION
-                && let Ok(region) = ShmRegion::parse(record.value)
-                && region.kind == ShmKind::RingToRp1
-                && region.notify_irq
-            {
-                notify[usize::from(region.core - 1)] = true;
-            }
-        }
-        for (core, enabled) in notify.into_iter().enumerate() {
-            if enabled && let Ok(doorbell) = self.doorbell(core as u8) {
-                doorbell.ring();
-            }
-        }
     }
 
     /// The session [`Firmware::wait_ready`] opened; `Err(Proto(NotReady))` before.
@@ -461,13 +364,8 @@ impl Firmware {
         session: Rc<Session>,
         rpc: bool,
     ) -> Result<RingRx<T>> {
-        let attach = if r.notify_irq && session.strict.is_some() {
-            shm::RingRx::attach_ticketed
-        } else {
-            shm::RingRx::attach
-        };
         let inner = unsafe {
-            attach(
+            shm::RingRx::attach(
                 map.ptr(),
                 map.len,
                 session.link.ptr().add(r.sram_offset as usize),
@@ -480,15 +378,13 @@ impl Firmware {
         let ctrl = unsafe { session.link.ptr().add(offset) };
         let mut rx = RingRx {
             inner,
-            irq: (r.notify_irq && session.strict.is_none())
-                .then(Irq::open)
-                .transpose()?,
-            ticket: (r.notify_irq && session.strict.is_some())
+            ticket: (r.notify_irq)
                 .then(|| {
-                    strict::ring_waiter(&session, unsafe { shm::wake::Words::rx(map.ptr(), ctrl) })
+                    link_wake::ring_waiter(&session, unsafe {
+                        shm::wake::Words::rx(map.ptr(), ctrl)
+                    })
                 })
                 .transpose()?,
-            space_doorbell: None,
             credit: if shm::wake::uses_credit(r.notify_irq, r.overwrite, rpc)
                 && credit::enabled(&session)
             {
@@ -502,10 +398,7 @@ impl Firmware {
                 None
             },
             ctrl_offset: offset,
-            peer: Peer {
-                link: session.link.clone(),
-                core: r.core - 1,
-            },
+            core: r.core - 1,
             spin: Duration::ZERO,
             stats: WaitStats::default(),
             _map: map,
@@ -554,7 +447,7 @@ impl Firmware {
             credit: (shm::wake::uses_credit(r.notify_irq, r.overwrite, rpc)
                 && credit::enabled(&session))
             .then(|| {
-                strict::ring_waiter(&session, unsafe {
+                link_wake::ring_waiter(&session, unsafe {
                     shm::wake::Words::credit(data, map.ptr())
                 })
             })
@@ -562,9 +455,10 @@ impl Firmware {
             poll: !r.notify_irq,
             core: r.core - 1,
             stats: WaitStats::default(),
-            publisher: (doorbell.is_some() && session.strict.is_some())
+            publisher: doorbell
+                .is_some()
                 .then(|| {
-                    strict::RingPublisher::new(
+                    link_wake::RingPublisher::new(
                         &session,
                         unsafe { shm::wake::Words::rx(data, map.ptr()) },
                         offset,
@@ -589,7 +483,7 @@ impl Firmware {
                 if publisher.recover()? {
                     tx.doorbell
                         .as_ref()
-                        .expect("strict publisher owns a doorbell")
+                        .expect("IRQ publisher owns a doorbell")
                         .ring_flushed();
                 } else {
                     tx.wake()?;
@@ -625,61 +519,19 @@ impl Firmware {
         })
     }
     /// Sleep until one receiver has data or the relative timeout expires.
-    /// V3 IRQ receivers block on the shared listener without periodic checks.
-    /// Schema 2 rechecks on IRQ or at the legacy sleep bound. `None` waits
-    /// indefinitely in either profile.
+    /// IRQ receivers block on the session listener. `None` waits indefinitely.
     pub fn wait_any_for(
         &self,
         endpoints: &mut [&mut dyn Waitable],
         timeout: Option<Duration>,
     ) -> Result<bool> {
-        let end = deadline(timeout)?;
-        if self.strict.is_some() {
-            return match self.wait_set(endpoints)?.wait_inner(end, false) {
-                Ok(_) => Ok(true),
-                Err(Error::Timeout) => Ok(false),
-                Err(error) => Err(error),
-            };
-        }
-        self.wait_any_legacy(endpoints, end)
-    }
-
-    fn wait_any_legacy(
-        &self,
-        endpoints: &mut [&mut dyn Waitable],
-        deadline: Option<Instant>,
-    ) -> Result<bool> {
-        loop {
-            for endpoint in endpoints.iter() {
-                endpoint.check()?;
-            }
-            let (mut waiters, irqs): (Vec<_>, Vec<_>) = endpoints
-                .iter_mut()
-                .map(|e| e.parts().ok_or(Error::Unsupported))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .unzip();
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                return Ok(waiters.iter().any(|w| w.available() != 0));
-            }
-            let polled = irqs.iter().any(Option::is_none);
-            let mut irq = irqs.into_iter().flatten().next();
-            let bound = remaining(deadline, if polled { POLL } else { RECHECK });
-            let mut io = Ok(false);
-            let outcome = shm::wait_any_with(&mut waiters, || match &mut irq {
-                Some(irq) => {
-                    io = irq.wait(bound);
-                    matches!(io, Ok(true))
-                }
-                None => {
-                    std::thread::sleep(bound);
-                    false
-                }
-            });
-            io?;
-            if outcome == shm::Wait::Ready {
-                return Ok(true);
-            }
+        match self
+            .wait_set(endpoints)?
+            .wait_inner(deadline(timeout)?, false)
+        {
+            Ok(_) => Ok(true),
+            Err(Error::Timeout) => Ok(false),
+            Err(error) => Err(error),
         }
     }
     /// [`Monitor::status`] through this firmware's link mapping.
@@ -714,44 +566,29 @@ fn overflow(overwrite: bool) -> shm::Overflow {
     }
 }
 
-/// Longest single sleep of a wait on a `notify = "irq"` ring. A wake is a hint: an edge can be
-/// lost (before the UIO is first enabled, or while the vector's hardware source is held) or
-/// merged, so the ring is re-checked at least this often even without one (protocol.md §3).
-pub const RECHECK: Duration = Duration::from_millis(10);
 /// Longest single sleep of a wait on a `notify = "poll"` ring: its writer never notifies, so
 /// every sleep ends with a re-check.
 pub const POLL: Duration = Duration::from_millis(1);
 
-/// The core that serves an endpoint, seen through its status words.
-struct Peer {
-    link: Rc<Mapping>,
-    /// 0 = proc0.
-    core: u8,
-}
-impl Peer {
-    /// `Err(PeerDown)` once the core stopped, panicked or faulted (one link-page read while it
-    /// runs), `Err(LinkDown)` when its state reads all ones.
-    fn check(&self) -> Result<()> {
-        Self::check_core(&self.link, self.core)
+/// `Err(PeerDown)` once the core stopped, panicked or faulted (one link-page read while it
+/// runs), `Err(LinkDown)` when its state reads all ones.
+fn check_core(link: &Mapping, core: u8) -> Result<()> {
+    let block = proto::status::BLOCKS[core as usize];
+    let word = link.read(block + proto::status::STATE);
+    if word == u32::MAX {
+        return Err(Error::LinkDown);
     }
-    fn check_core(link: &Mapping, core: u8) -> Result<()> {
-        let block = proto::status::BLOCKS[core as usize];
-        let word = link.read(block + proto::status::STATE);
-        if word == u32::MAX {
-            return Err(Error::LinkDown);
-        }
-        let state = CoreState::from_word(word);
-        if !state.is_terminal() {
-            return Ok(());
-        }
-        // The core wrote the reason before the terminal state.
-        barrier();
-        Err(Error::PeerDown(PeerDown::Terminal {
-            core,
-            state,
-            reason: link.read(block + proto::status::REASON),
-        }))
+    let state = CoreState::from_word(word);
+    if !state.is_terminal() {
+        return Ok(());
     }
+    // The core wrote the reason before the terminal state.
+    barrier();
+    Err(Error::PeerDown(PeerDown::Terminal {
+        core,
+        state,
+        reason: link.read(block + proto::status::REASON),
+    }))
 }
 
 /// When a wait that may take `timeout` ends (`None`: never).
@@ -774,11 +611,11 @@ pub struct WaitStats {
     pub sleeps: u64,
     /// Sleeps ended by an interrupt.
     pub woken: u64,
-    /// Sleeps that ran to their bound ([`RECHECK`], [`POLL`] or the deadline) without one.
+    /// Sleeps that ran to their bound ([`POLL`] or the IRQ deadline) without one.
     pub rechecks: u64,
-    /// Data found at a v3 deadline without a count, or after a legacy or poll recheck.
+    /// Data found at an IRQ deadline without a count, or after a poll recheck.
     pub late: u64,
-    /// Final scans at the absolute deadline in v3.
+    /// Final scans at the absolute IRQ deadline.
     pub deadline_checks: u64,
 }
 
@@ -786,14 +623,10 @@ pub struct WaitStats {
 /// between messages; a `notify = "poll"` ring sleeps [`POLL`] at a time.
 pub struct RingRx<T> {
     inner: shm::RingRx<T>,
-    /// `notify = "irq"`: the interrupt its writer raises.
-    irq: Option<Irq>,
-    ticket: Option<strict::Ticket<proto::wake::Session>>,
-    /// Legacy named IRQ channel: wake after releasing reply slots.
-    space_doorbell: Option<Doorbell>,
+    ticket: Option<link_wake::Ticket<proto::wake::Session>>,
     credit: Option<credit::Publisher>,
     ctrl_offset: usize,
-    peer: Peer,
+    core: u8,
     spin: Duration,
     stats: WaitStats,
     _map: Rc<Mapping>,
@@ -841,30 +674,22 @@ impl<T: Message> RingRx<T> {
         }
     }
     /// [`RingRx::try_recv_into`] that keeps the messages read before a ring error.
-    /// If the v3 session expires during the read, the batch is invalid.
+    /// If the session expires during the read, the batch is invalid.
     pub fn try_recv_into_report(&mut self, out: &mut [T]) -> (usize, Option<Error>) {
         if let Err(e) = self.session.check() {
             return (0, Some(e));
         }
         let (n, error) = self.inner.pop_into_report(out);
-        let live = match self.session.check() {
-            Err(error) if self.session.strict.is_some() => return (0, Some(error)),
-            live => live,
-        };
-        let wake = if n != 0 && live.is_ok() {
-            self.notify_space()
-        } else {
-            Ok(())
-        };
-        (n, error.map(Error::from).or(live.err()).or(wake.err()))
+        if let Err(error) = self.session.check() {
+            return (0, Some(error));
+        }
+        let wake = if n != 0 { self.notify_space() } else { Ok(()) };
+        (n, error.map(Error::from).or(wake.err()))
     }
 
     fn notify_space(&mut self) -> Result<()> {
         if let Some(credit) = &mut self.credit {
             credit.publish(&self.inner)?;
-        } else if let Some(doorbell) = &self.space_doorbell {
-            barrier();
-            doorbell.ring();
         }
         Ok(())
     }
@@ -888,8 +713,8 @@ impl<T: Message> RingRx<T> {
     /// Wait until messages are available or `timeout` passes (`None`: no deadline), without
     /// taking any; returns whether some are.
     ///
-    /// V3 IRQ waits use the session listener with no spin or periodic recheck.
-    /// Legacy IRQ and explicit poll rings honor the configured spin and recheck bounds.
+    /// IRQ waits sleep on the session listener. Poll rings honor the configured spin and
+    /// recheck bounds.
     pub fn wait_for(&mut self, timeout: Option<Duration>) -> Result<bool> {
         self.wait_until(deadline(timeout)?)
     }
@@ -908,39 +733,18 @@ impl<T: Message> RingRx<T> {
         loop {
             self.session.check()?;
             if deadline.is_some_and(|d| Instant::now() >= d) {
-                if self.session.strict.is_some() {
-                    self.session.check_peer(self.peer.core)?;
-                }
+                self.session.check_peer(self.core)?;
                 return Ok(self.inner.available() != 0);
             }
-            self.peer.check()?;
-            let outcome = match &mut self.irq {
-                Some(irq) => {
-                    let bound = remaining(deadline, RECHECK);
-                    let mut io = Ok(false);
-                    let outcome = self.inner.wait_with(|| {
-                        io = irq.wait(bound);
-                        matches!(io, Ok(true))
-                    });
-                    io?;
-                    outcome
-                }
-                // Its writer never looks at the sleep counter: just sleep.
-                None if self.inner.available() != 0 => shm::Wait::Ready,
-                None => {
-                    std::thread::sleep(remaining(deadline, POLL));
-                    shm::Wait::Timeout
-                }
-            };
-            match outcome {
-                shm::Wait::Ready => return Ok(true),
-                shm::Wait::Woken => self.stats.woken += 1,
-                shm::Wait::Timeout => {
-                    self.stats.rechecks += 1;
-                    if self.inner.available() != 0 {
-                        self.stats.late += 1;
-                    }
-                }
+            check_core(&self.session.link, self.core)?;
+            // Its writer never notifies: just sleep.
+            if self.inner.available() != 0 {
+                return Ok(true);
+            }
+            std::thread::sleep(remaining(deadline, POLL));
+            self.stats.rechecks += 1;
+            if self.inner.available() != 0 {
+                self.stats.late += 1;
             }
             self.stats.sleeps += 1;
         }
@@ -964,11 +768,7 @@ impl<T: Message> RingRx<T> {
         }
         Ok(false)
     }
-    /// For legacy and declared-poll endpoints, poll for up to `spin` before sleeping
-    /// (default zero).
-    /// With a producer that publishes a message every few µs, arming right away is mostly
-    /// cancelled by the re-check, yet RP1 may still see the odd counter and pulse (one PCIe
-    /// round trip each way per arm); a short spin trades consumer CPU for fewer arms.
+    /// For declared poll endpoints, spin for up to `spin` before sleeping (default zero).
     pub fn set_spin(&mut self, spin: Duration) {
         self.spin = spin;
     }
@@ -978,14 +778,10 @@ impl<T: Message> RingRx<T> {
 }
 
 mod sealed {
-    use rp1_proto::shm::Waiter;
-
     pub trait Waitable {
         /// The session and the serving core are still up.
         fn check(&self) -> crate::Result<()>;
-        /// The ring's wait handle and, for an irq ring, its interrupt.
-        fn parts(&mut self) -> Option<(&mut dyn Waiter, Option<&mut crate::notify::Irq>)>;
-        fn strict_endpoint(&self, session: *const ()) -> bool;
+        fn irq_endpoint(&self, session: *const ()) -> bool;
         fn core(&self) -> u8;
         fn available(&self) -> u32;
         fn arm(&mut self) -> crate::Result<()>;
@@ -1001,16 +797,13 @@ impl<T: Message> Waitable for RingRx<T> {}
 impl<T: Message> sealed::Waitable for RingRx<T> {
     fn check(&self) -> Result<()> {
         self.session.check()?;
-        self.peer.check()
+        check_core(&self.session.link, self.core)
     }
-    fn parts(&mut self) -> Option<(&mut dyn shm::Waiter, Option<&mut Irq>)> {
-        Some((&mut self.inner, self.irq.as_mut()))
-    }
-    fn strict_endpoint(&self, session: *const ()) -> bool {
+    fn irq_endpoint(&self, session: *const ()) -> bool {
         self.ticket.is_some() && Rc::as_ptr(&self.session).cast() == session
     }
     fn core(&self) -> u8 {
-        self.peer.core
+        self.core
     }
     fn available(&self) -> u32 {
         self.inner.available()
@@ -1047,8 +840,8 @@ pub struct RingTx<T> {
     inner: shm::RingTx<T>,
     /// `notify = "irq"`: the reader's doorbell.
     doorbell: Option<Doorbell>,
-    publisher: Option<strict::RingPublisher>,
-    credit: Option<strict::Ticket<proto::wake::Session>>,
+    publisher: Option<link_wake::RingPublisher>,
+    credit: Option<link_wake::Ticket<proto::wake::Session>>,
     poll: bool,
     core: u8,
     stats: WaitStats,
@@ -1065,15 +858,14 @@ impl<T: Message> RingTx<T> {
 
     /// Complete the head through its own window before ringing a sleeping reader.
     fn wake(&mut self) -> Result<()> {
-        if let Some(doorbell) = &self.doorbell {
-            if let Some(publisher) = &mut self.publisher {
-                if publisher.publish(&self.session.link)? {
-                    doorbell.ring_flushed();
-                }
-            } else if self.inner.reader_asleep() {
-                doorbell.ring();
+        if let Some(publisher) = &mut self.publisher {
+            if publisher.publish(&self.session.link)? {
+                self.doorbell
+                    .as_ref()
+                    .expect("IRQ publisher owns a doorbell")
+                    .ring_flushed();
             }
-        } else if self.session.strict.is_some() {
+        } else {
             // A polling writer has no notification readback to drain its BAR2 stores.
             self.session.check_link_generation()?;
         }
@@ -1103,21 +895,20 @@ impl<T: Message> RingTx<T> {
     pub fn free(&self) -> u32 {
         self.inner.free()
     }
-    /// Lab control only: [`RingTx::send`] whose check of the reader skips the readback of
-    /// `head` that the protocol needs (`rp1_proto::shm::RingTx::__reader_asleep_without_readback`).
+    /// Lab control only: [`RingTx::send`] whose ticket check skips the readback of `head`
+    /// that the protocol needs before it reads the reader's arm.
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn __send_without_readback(&mut self, value: &T) -> Result<()> {
         self.session.check()?;
         self.inner.push(value)?;
-        if let Some(doorbell) = &self.doorbell {
-            if let Some(publisher) = &mut self.publisher {
-                if publisher.publish_without_head_readback()? {
-                    doorbell.ring_flushed();
-                }
-            } else if self.inner.__reader_asleep_without_readback() {
-                doorbell.ring();
-            }
+        if let Some(publisher) = &mut self.publisher
+            && publisher.publish_without_head_readback()?
+        {
+            self.doorbell
+                .as_ref()
+                .expect("IRQ publisher owns a doorbell")
+                .ring_flushed();
         }
         Ok(())
     }
@@ -1282,22 +1073,11 @@ mod tests {
         link: Rc<Mapping>,
         session: Rc<Session>,
         /// The other end of the irq ring's `rp1:irq` stand-in (`None` for a poll ring).
-        _irq: Option<File>,
+        _irq: UnixStream,
     }
     /// A published header and one depth-4 ring, irq or poll; both ends in this process.
     pub(crate) fn new_session() -> Rc<Session> {
-        let header = anon(4096);
-        let sha = [7u8; 32];
-        let mut init = unsafe { shm::HeaderInit::begin(header.ptr(), 0) };
-        init.write(&sha, 1, 0);
-        init.publish();
-        let link = anon(LINK_PAGE);
-        Rc::new(Session {
-            header: SessionHeader::V2(unsafe { shm::Header::open(header.ptr(), &sha) }.unwrap()),
-            strict: None,
-            _map: header,
-            link,
-        })
+        strict_session(proto::wake::LATCHED_WAKE).0
     }
 
     pub(crate) fn strict_session(caps: u32) -> (Rc<Session>, UnixStream) {
@@ -1315,16 +1095,13 @@ mod tests {
         link.write(proto::link::SHM_STATUS, proto::link::SHM_READY);
         let map = anon(4096);
         let init =
-            unsafe { shm::HeaderInit::begin_v2(map.ptr(), BootEpoch::new(2).unwrap()) }.unwrap();
-        let scope =
-            unsafe { init.publish_v2(link.ptr(), &[], &[0; 32], 0, caps, || Ok(())) }.unwrap();
+            unsafe { shm::HeaderInit::begin(map.ptr(), BootEpoch::new(2).unwrap()) }.unwrap();
+        let scope = unsafe { init.publish(link.ptr(), &[], &[0; 32], 0, caps, || Ok(())) }.unwrap();
         link.write(proto::link::SHM_GENERATION, scope.generation());
-        let header = unsafe { shm::Header::open_v2(map.ptr(), &[0; 32], scope, caps) }.unwrap();
+        let header = unsafe { shm::Header::open(map.ptr(), &[0; 32], scope, caps) }.unwrap();
         let session = Rc::new(Session {
-            header: SessionHeader::V3(header),
-            strict: Some(
-                strict::StrictSession::new(Rc::new(listener), &link, scope, caps).unwrap(),
-            ),
+            header,
+            wake: link_wake::WakeSession::new(Rc::new(listener), &link, scope, caps).unwrap(),
             _map: map,
             link,
         });
@@ -1332,7 +1109,7 @@ mod tests {
     }
 
     fn rig(irq: bool) -> Rig {
-        let session = new_session();
+        let (session, peer) = strict_session(proto::wake::LATCHED_WAKE);
         let header = session._map.clone();
         let link = session.link.clone();
         let data = anon(4096);
@@ -1342,23 +1119,16 @@ mod tests {
         let ow = shm::Overflow::Reject;
         let inner = unsafe { shm::RingRx::attach(data.ptr(), len, ctrl, 128, 4, ow) };
         let tx = unsafe { shm::RingTx::attach(data.ptr(), len, ctrl, 128, 4, ow) };
-        let (irq, peer) = if irq {
-            let (irq, peer) = irq_pair();
-            (Some(irq), Some(peer))
-        } else {
-            (None, None)
-        };
+        let ticket = irq.then(|| {
+            link_wake::ring_waiter(&session, unsafe { shm::wake::Words::rx(data.ptr(), ctrl) })
+                .unwrap()
+        });
         let rx = RingRx {
             inner: inner.unwrap(),
-            irq,
-            ticket: None,
-            space_doorbell: None,
+            ticket,
             credit: None,
             ctrl_offset: UP_SRAM,
-            peer: Peer {
-                link: link.clone(),
-                core: 1,
-            },
+            core: 1,
             spin: Duration::ZERO,
             stats: WaitStats::default(),
             _map: data,
@@ -1373,32 +1143,7 @@ mod tests {
             _irq: peer,
         }
     }
-    #[test]
-    fn releasing_channel_replies_rings_the_shared_doorbell() {
-        let mut rig = rig(false);
-        const PROC1_SET: usize = 0x2114;
-        let page = anon(0x4000);
-        rig.rx.space_doorbell = Some(Doorbell::new(page.clone(), 1, 27));
-        assert_eq!(rig.rx.try_recv().unwrap(), None);
-        assert_eq!(page.read(PROC1_SET), 0);
-        assert_eq!(rig.tx.push_slice(&[12, 34]), 2);
-        assert_eq!(rig.rx.try_recv().unwrap(), Some(12));
-        assert_eq!(page.read(PROC1_SET), 1 << 27);
-        page.write(PROC1_SET, 0);
-        let mut batch = [0; 2];
-        assert_eq!(rig.rx.try_recv_into(&mut batch).unwrap(), 1);
-        assert_eq!(batch[0], 34);
-        assert_eq!(page.read(PROC1_SET), 1 << 27);
-    }
 
-    /// An `Irq` on one end of a socket pair; writing 4 bytes to the other end is an event.
-    pub(crate) fn irq_pair() -> (Irq, File) {
-        let (a, b) = UnixStream::pair().unwrap();
-        (
-            Irq::from_file(File::from(OwnedFd::from(a))),
-            File::from(OwnedFd::from(b)),
-        )
-    }
     /// RP1's end of a depth-4 Linux -> RP1 ring on the rig's link page, and the ring's DDR
     /// side.
     fn down(r: &Rig) -> (shm::RingRx<u32>, Rc<Mapping>) {
@@ -1412,24 +1157,22 @@ mod tests {
     /// Linux's end of [`down`]'s ring, with proc1's doorbell 27 on `page` (`None`: a poll
     /// ring).
     fn writer(r: &Rig, ddr: &Rc<Mapping>, page: Option<&Rc<Mapping>>) -> RingTx<u32> {
-        let sram = unsafe { r.link.ptr().add(DOWN_SRAM) };
-        let len = shm::ring_body_size(4, 4).unwrap();
-        let ow = shm::Overflow::Reject;
-        let inner = unsafe { shm::RingTx::attach(sram, len, ddr.ptr(), 128, 4, ow) }.unwrap();
-        let doorbell = page.map(|page| Doorbell::new(page.clone(), 1, 27));
-        let mut tx = RingTx {
-            inner,
-            doorbell,
-            publisher: None,
-            credit: None,
-            poll: false,
-            core: 1,
-            stats: WaitStats::default(),
-            _map: ddr.clone(),
-            session: r.session.clone(),
+        let fw = firmware(
+            note(
+                [None, Some(27)],
+                &[("aux", 2, false), ("down", 2, page.is_some())],
+            ),
+            Some(r.session.clone()),
+        );
+        let region = fw.ring::<u32>("down", ShmKind::RingToRp1).unwrap();
+        let attach = || {
+            fw.attach_tx(region, ddr.clone(), r.session.clone(), false, false)
+                .unwrap()
         };
-        tx.wake().unwrap();
-        tx
+        match page {
+            Some(page) => notify::fake_doorbell::with_page(page.clone(), attach),
+            None => attach(),
+        }
     }
 
     /// A valid note with an SHM area, a LINK record (doorbells as given) and these regions,
@@ -1469,10 +1212,24 @@ mod tests {
             phys: proto::SHM_PHYS,
         };
         record(SHM_AREA, 1, &area.encode());
-        let cores = doorbells.map(|doorbell| LinkCore {
+        let mut cores = doorbells.map(|doorbell| LinkCore {
             doorbell,
             ..LinkCore::default()
         });
+        if !rings.is_empty() {
+            let owner = rings
+                .iter()
+                .find(|(name, _, irq)| *irq && name.ends_with("-up"))
+                .map_or(0, |(_, core, _)| core - 1);
+            cores[usize::from(owner)].host_irq_vector = Some(proto::irq::VECTOR as u8);
+            let wake = note::LinkWake {
+                owner,
+                startup_doorbell: None,
+                required_caps: proto::wake::LATCHED_WAKE,
+                offered_caps: proto::wake::LATCHED_WAKE,
+            };
+            record(note::LINK_WAKE, 1, &wake.encode());
+        }
         record(note::LINK, 0, &Link { cores }.encode());
         let body = shm::ring_body_size(4, depth as usize).unwrap() as u16;
         for (i, &(name, core, irq)) in rings.iter().enumerate() {
@@ -1498,7 +1255,7 @@ mod tests {
             );
         }
         let mut bytes = proto::note::MAGIC.to_vec();
-        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(note::VERSION.to_le_bytes());
         bytes.extend(32u16.to_le_bytes());
         bytes.extend(((32 + records.len()) as u32).to_le_bytes());
         bytes.extend(0u32.to_le_bytes());
@@ -1509,65 +1266,12 @@ mod tests {
         Note::parse(&bytes).expect("fixture note");
         bytes
     }
-    #[test]
-    fn legacy_note_requires_explicit_open_and_rejects_mixed_versions() {
-        use proto::note::{self, Link, LinkCore, LinkWake};
-        let legacy = self::note([None; 2], &[]);
-        let mut current = legacy.clone();
-        let link = Note::parse(&legacy).unwrap().get(note::LINK).unwrap().value;
-        let offset = link.as_ptr() as usize - legacy.as_ptr() as usize;
-        let route = Link {
-            cores: [
-                LinkCore {
-                    host_irq_vector: Some(proto::irq::VECTOR as u8),
-                    ..LinkCore::default()
-                },
-                LinkCore::default(),
-            ],
-        };
-        current[offset..offset + link.len()].copy_from_slice(&route.encode());
-        current.extend_from_slice(&[note::LINK_WAKE as u8, 0, 1, 0, 16, 0, 0, 0]);
-        current.extend_from_slice(
-            &LinkWake {
-                owner: 0,
-                startup_doorbell: None,
-                required_caps: proto::wake::LATCHED_WAKE,
-                offered_caps: proto::wake::LATCHED_WAKE,
-            }
-            .encode(),
-        );
-        let len = current.len() as u32;
-        let crc = note::crc32(&current[32..]);
-        current[8..10].copy_from_slice(&note::LINK_WAKE_VERSION.to_le_bytes());
-        current[12..16].copy_from_slice(&len.to_le_bytes());
-        current[20..24].copy_from_slice(&crc.to_le_bytes());
-
-        for (bytes, version) in [
-            (&legacy, note::VERSION_V2),
-            (&current, note::LINK_WAKE_VERSION),
-        ] {
-            for selection in [note::VERSION_V2, note::LINK_WAKE_VERSION] {
-                let result = Firmware::parse_version(bytes, selection);
-                if selection == version {
-                    assert_eq!(result.unwrap().version(), version);
-                } else {
-                    let error = result.err().unwrap();
-                    assert!(matches!(error, Error::NoteVersion { found, expected }
-                        if found == version && expected == selection));
-                    let message = error.to_string();
-                    assert!(message.contains(if version == note::VERSION_V2 {
-                        "Firmware::open_legacy() or rebuild for the schema 3 IRQ wire"
-                    } else {
-                        "Firmware::open()"
-                    }));
-                }
-            }
-        }
-    }
 
     /// A [`Firmware`] over `note` and an anonymous link page, with this session.
     pub(crate) fn firmware(note: Vec<u8>, session: Option<Rc<Session>>) -> Firmware {
-        let link = anon(LINK_PAGE);
+        let link = session
+            .as_ref()
+            .map_or_else(|| anon(LINK_PAGE), |session| session.link.clone());
         let area = ShmArea::parse(Note::parse(&note).unwrap().get(SHM_AREA).unwrap().value);
         Firmware {
             monitor: Monitor::new(link.clone(), &note).unwrap(),
@@ -1575,7 +1279,7 @@ mod tests {
             note,
             link,
             session: RefCell::new(session),
-            strict: None,
+            profile: None,
         }
     }
 
@@ -1616,9 +1320,7 @@ mod tests {
 
     #[test]
     fn wait_ready_reports_no_shared_memory_for_current_note() {
-        let mut current = note([None; 2], &[]);
-        current[8..10].copy_from_slice(&proto::note::LINK_WAKE_VERSION.to_le_bytes());
-        let fw = firmware(current, None);
+        let fw = firmware(note([None; 2], &[]), None);
         let error = fw.wait_ready(Duration::ZERO).unwrap_err();
         assert!(matches!(error, Error::NoSharedMemory));
         assert_eq!(error.to_string(), "firmware declares no shared memory");
@@ -1626,32 +1328,8 @@ mod tests {
     }
 
     #[test]
-    fn wait_ready_requests_and_times_out() {
-        let fw = firmware(note([None; 2], &[("x", 2, false)]), None);
-        assert!(matches!(
-            fw.ring_tx::<u32>("x"),
-            Err(Error::Proto(proto::Error::NotReady))
-        ));
-        let t = Instant::now();
-        let e = fw.wait_ready(Duration::from_millis(20)).unwrap_err();
-        assert!(matches!(e, Error::Timeout), "{e:?}");
-        assert!(t.elapsed() >= Duration::from_millis(20));
-        assert_eq!(fw.link.read(proto::link::SHM_REQUEST), 1);
-        // Status needs no shared memory.
-        assert!(matches!(
-            fw.status(),
-            Err(Error::Proto(proto::Error::NotReady))
-        ));
-        fw.link.write(proto::link::SHM_STATUS, u32::MAX);
-        assert!(matches!(
-            fw.wait_ready(Duration::from_secs(5)),
-            Err(Error::LinkDown)
-        ));
-    }
-
-    #[test]
     fn spin_stops_at_the_deadline() {
-        let mut r = rig(true);
+        let mut r = rig(false);
         r.rx.set_spin(Duration::from_secs(60));
         let t = Instant::now();
         assert!(!r.rx.wait_for(Some(Duration::from_millis(1))).unwrap());
@@ -1663,12 +1341,12 @@ mod tests {
 
     #[test]
     fn wait_checks_the_session_before_spinning() {
-        let mut r = rig(true);
+        let mut r = rig(false);
         r.rx.set_spin(Duration::from_secs(60));
         r.header.write(12, 1); // RP1 re-initializes the region
         let t = Instant::now();
         let e = r.rx.recv(None).unwrap_err();
-        assert!(matches!(e, Error::Proto(proto::Error::Reset)), "{e:?}");
+        assert!(matches!(e, Error::PeerDown(PeerDown::Restarted)), "{e:?}");
         assert!(t.elapsed() < Duration::from_secs(5));
     }
 
@@ -1680,16 +1358,18 @@ mod tests {
             let t = Instant::now();
             assert_eq!(r.rx.recv(Some(timeout)).unwrap(), None);
             let elapsed = t.elapsed();
-            // Each sleep ends by RECHECK; 40 ms is scheduling slack.
+            // Preserve the elapsed deadline bound for both notification modes.
             assert!(
-                elapsed >= timeout && elapsed < timeout + RECHECK + Duration::from_millis(40),
+                elapsed >= timeout && elapsed < timeout + Duration::from_millis(50),
                 "irq={irq} {elapsed:?}"
             );
             let s = r.rx.wait_stats();
-            assert!(
-                s.sleeps > 0 && s.rechecks == s.sleeps && s.late == 0,
-                "{s:?}"
-            );
+            assert!(s.sleeps > 0 && s.late == 0, "{s:?}");
+            if irq {
+                assert_eq!((s.rechecks, s.deadline_checks), (0, 1));
+            } else {
+                assert_eq!(s.rechecks, s.sleeps);
+            }
             r.tx.push(&5).unwrap();
             let mut out = [0; 4];
             assert_eq!(r.rx.recv_into(&mut out, Some(timeout)).unwrap(), 1);
@@ -1727,7 +1407,7 @@ mod tests {
         // Messages already there are still received.
         r.tx.push(&1).unwrap();
         assert_eq!(r.rx.recv(None).unwrap(), Some(1));
-        let fw = firmware(note([None; 2], &[]), None);
+        let fw = firmware(note([None; 2], &[]), Some(r.session.clone()));
         let e = fw.wait_any_for(&mut [&mut r.rx], None).unwrap_err();
         assert!(
             matches!(e, Error::PeerDown(PeerDown::Terminal { core: 1, .. })),
@@ -1735,7 +1415,10 @@ mod tests {
         );
         // BAR2 reads after the PCIe link went down.
         r.link.write(block + proto::status::STATE, u32::MAX);
-        assert!(matches!(r.rx.recv(None), Err(Error::LinkDown)));
+        assert!(matches!(
+            r.rx.recv(None),
+            Err(Error::PeerDown(PeerDown::LinkDown))
+        ));
     }
 
     /// proc1's `PROCn_INTF` SET alias in `rp1:doorbell`: the address the raw GPIO27 doorbell
@@ -1750,7 +1433,7 @@ mod tests {
     }
 
     #[test]
-    fn send_rings_the_doorbell_only_for_a_sleeping_reader() {
+    fn send_rings_once_for_an_armed_reader() {
         let r = rig(false);
         let page = anon(0x4000);
         let (mut rp1, ddr) = down(&r);
@@ -1760,21 +1443,21 @@ mod tests {
         tx.send(&1).unwrap();
         assert!(!rung(&page));
         assert_eq!(rp1.pop().unwrap(), Some(1));
-        // Asleep (odd): every send rings.
-        assert!(rp1.prepare_wait());
+        // An arm is notified once until the reader advances it.
+        ddr.write(shm::wake::RX_WAIT, 1);
         tx.send(&2).unwrap();
         assert!(rung(&page));
         assert_eq!(tx.send_slice(&[3, 4]).unwrap(), 2);
-        assert!(rung(&page));
+        assert!(!rung(&page));
         // Awake again: no ring.
-        rp1.finish_wait();
+        ddr.write(shm::wake::RX_WAIT, 2);
         tx.send(&5).unwrap();
         assert!(!rung(&page));
         // A poll ring never rings, also while its reader sleeps.
         let r = rig(false);
-        let (mut rp1, ddr) = down(&r);
+        let (_, ddr) = down(&r);
         let mut tx = writer(&r, &ddr, None);
-        assert!(rp1.prepare_wait());
+        ddr.write(shm::wake::RX_WAIT, 1);
         tx.send(&6).unwrap();
         assert!(!rung(&page));
     }
@@ -1790,12 +1473,12 @@ mod tests {
         assert_eq!(tx.free(), 3);
         assert_eq!(rp1.pop().unwrap(), Some(1));
         assert_eq!(tx.free(), 4);
-        // Without the readback a sleeping reader is still seen here (the readback matters
+        // Without the readback an armed reader is still seen here (the readback matters
         // only for ordering on the bus).
-        assert!(rp1.prepare_wait());
+        ddr.write(shm::wake::RX_WAIT, 1);
         tx.__send_without_readback(&2).unwrap();
         assert!(rung(&page));
-        rp1.finish_wait();
+        ddr.write(shm::wake::RX_WAIT, 2);
         tx.__send_without_readback(&3).unwrap();
         assert!(!rung(&page));
     }
@@ -1806,7 +1489,7 @@ mod tests {
         let page = anon(0x4000);
         let (mut rp1, ddr) = down(&r);
         // The reader sleeps; a previous writer published and ended before it rang.
-        assert!(rp1.prepare_wait());
+        ddr.write(shm::wake::RX_WAIT, 1);
         let mut inner = unsafe {
             shm::RingTx::<u32>::attach(
                 r.link.ptr().add(DOWN_SRAM),
@@ -1822,8 +1505,9 @@ mod tests {
         let _tx = writer(&r, &ddr, Some(&page));
         assert!(rung(&page));
         // Reader awake when the next writer opens: no ring.
-        assert_eq!(rp1.drain(4, |_| {}).unwrap(), shm::Progress::Idle);
-        rp1.finish_wait();
+        assert_eq!(rp1.pop().unwrap(), Some(1));
+        assert_eq!(rp1.pop().unwrap(), None);
+        ddr.write(shm::wake::RX_WAIT, 2);
         let _tx = writer(&r, &ddr, Some(&page));
         assert!(!rung(&page));
     }
@@ -1834,9 +1518,9 @@ mod tests {
     fn a_push_without_wake_is_rung_for_by_the_next_writer() {
         let r = rig(false);
         let page = anon(0x4000);
-        let (mut rp1, ddr) = down(&r);
+        let (_, ddr) = down(&r);
         let mut tx = writer(&r, &ddr, Some(&page));
-        assert!(rp1.prepare_wait());
+        ddr.write(shm::wake::RX_WAIT, 1);
         tx.__push_without_wake(&1).unwrap();
         assert!(!rung(&page));
         drop(tx);
@@ -1872,26 +1556,5 @@ mod tests {
         // A sole Linux writer reopens its own interrupted section.
         let mut own = block_map(Writer::Linux, 7);
         unsafe { own.begin_write() }.unwrap().commit();
-    }
-
-    #[test]
-    fn wait_any_returns_on_any_ring() {
-        let fw = firmware(note([None; 2], &[]), None);
-        for irq in [true, false] {
-            let mut a = rig(true);
-            let mut b = rig(irq);
-            let t = Instant::now();
-            let timeout = Some(Duration::from_millis(30));
-            assert!(
-                !fw.wait_any_for(&mut [&mut a.rx, &mut b.rx], timeout)
-                    .unwrap()
-            );
-            assert!(t.elapsed() >= Duration::from_millis(30));
-            b.tx.push(&9).unwrap();
-            assert!(fw.wait_any_for(&mut [&mut a.rx, &mut b.rx], None).unwrap());
-            assert_eq!(b.rx.try_recv().unwrap(), Some(9));
-            // Both rings were disarmed again: no notification is due.
-            assert!(!a.tx.wake_needed() && !b.tx.wake_needed());
-        }
     }
 }

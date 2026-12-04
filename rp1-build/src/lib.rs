@@ -143,17 +143,7 @@ pub fn configure_with_manifest(path: &Path, types: &[(&str, metadata::TypeInfo)]
 #[doc(hidden)]
 pub fn __configure_delivery_fixture(types: &[(&str, metadata::TypeInfo)]) -> Result<()> {
     configure_manifest(Path::new("Cargo.toml"), types, |declaration| {
-        declaration.link_wake = metadata::LinkWakeProfile::DeliveryFixture;
-    })
-}
-
-/// Configure a lab image that maps the link window before Ready through
-/// `rp1::link::__map_for_probe`. The firmware enables `rp1-link/test-hooks`.
-#[cfg(feature = "test-hooks")]
-#[doc(hidden)]
-pub fn __configure_with_probe(types: &[(&str, metadata::TypeInfo)]) -> Result<()> {
-    configure_manifest(Path::new("Cargo.toml"), types, |declaration| {
-        declaration.map_probe = true;
+        declaration.delivery_fixture = true;
     })
 }
 
@@ -510,7 +500,7 @@ fn resources(
     if irq_link {
         s.push_str("const _: () = ::rp1_rt::status::__REQUIRES_LINK_WAKE;\n");
     }
-    if irq_link || !shm.regions.is_empty() {
+    if irq_link {
         s.push_str("pub mod link {\n");
         s.push_str(&link::generate(d, shm, note, wake)?);
         s.push_str("}\n");
@@ -521,11 +511,10 @@ fn resources(
                 "/// proc{index}'s doorbell, which Linux rings (`doorbell = {pin}`).\n\
                  pub type Doorbell{index} = ::rp1_link::notify::Doorbell<{pin}, {index}>;\n"
             ));
-            if irq_link
-                && shm
-                    .regions
-                    .iter()
-                    .any(|r| r.receives_doorbell(index as u8, d.credit_wake()))
+            if shm
+                .regions
+                .iter()
+                .any(|r| r.receives_doorbell(index as u8, d.credit_wake()))
             {
                 writeln!(
                     s,
@@ -842,11 +831,7 @@ fn resources(
             s.push_str(&format!("pub {name}: {field_ty},\n"));
         }
         if c.host_irq {
-            if irq_link {
-                s.push_str("pub host_irq: ::rp1_link::notify::VectorOwner,\n");
-            } else {
-                s.push_str("pub host_irq: ::rp1_link::notify::HostIrq,\n");
-            }
+            s.push_str("pub host_irq: ::rp1_link::notify::VectorOwner,\n");
         }
         if c.doorbell.is_some() {
             s.push_str(&format!("pub doorbell: Doorbell{index},\n"));
@@ -946,11 +931,7 @@ fn resources(
             s.push_str(&format!("{name}: {init},\n"));
         }
         if c.host_irq {
-            if irq_link {
-                s.push_str("host_irq: unsafe { ::rp1_link::notify::VectorOwner::__new() },\n");
-            } else {
-                s.push_str("host_irq: unsafe { ::rp1_link::notify::HostIrq::new() },\n");
-            }
+            s.push_str("host_irq: unsafe { ::rp1_link::notify::VectorOwner::__new() },\n");
         }
         if c.doorbell.is_some() {
             s.push_str(&format!("doorbell: unsafe {{ Doorbell{index}::new() }},\n"));
@@ -1328,7 +1309,6 @@ mod tests {
             ("pwm1={}", Some(("PWM1", 41))),
             ("adc={}", Some(("ADC_FIFO", 52))),
             ("dma={}", None),
-            ("host_irq=true", None),
         ];
         for (declaration, expected) in cases {
             for core in 0..2 {
@@ -2005,27 +1985,6 @@ mod pwm_tests {
         assert!(source.contains(
             "#[cfg(feature = \"test-hooks\")]\n#[doc(hidden)]\npub fn __prepare_before_link("
         ));
-    }
-
-    /// The probe calls rp1-link's test-hooks mapping, so only an image that asks for it in its
-    /// build script gets it, whatever features other packages enable on rp1-build.
-    #[test]
-    fn only_a_probe_image_generates_the_probe_mapping() {
-        let mut d: metadata::Declaration = toml::from_str(
-            "link_wake='legacy'\n[proc1]\nhost_irq=true\n[[shm]]\nname='up'\nkind='ring'\n\
-             core='proc1'\ndirection='rp1-to-linux'\nmessage='u32'\ndepth=4\n",
-        )
-        .unwrap();
-        d.types
-            .insert("u32".into(), metadata::TypeInfo::of::<u32>());
-        let probe = |d: &metadata::Declaration| {
-            let source = resources(d, &[], &d.shm_layout().unwrap()).unwrap();
-            let at = source.find("pub fn __map_for_probe").unwrap();
-            source[..at].lines().last().unwrap().to_owned()
-        };
-        assert_eq!(probe(&d), "#[cfg(any())]");
-        d.map_probe = true;
-        assert_eq!(probe(&d), "#[doc(hidden)]");
     }
 
     #[test]

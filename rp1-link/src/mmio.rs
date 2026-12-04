@@ -41,7 +41,7 @@ pub(crate) mod fake {
 
     std::thread_local! {
         static WORDS: RefCell<BTreeMap<usize, u32>> = const { RefCell::new(BTreeMap::new()) };
-        // Only the v3 tests assert readback order. An alias mirrors writes into its bank.
+        // Only the link-wake tests assert readback order. An alias mirrors writes into its bank.
         static ALIASES: RefCell<BTreeMap<usize, (usize, bool)>> = const { RefCell::new(BTreeMap::new()) };
         static TRACE_READS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         static LOG: RefCell<Vec<Access>> = const { RefCell::new(Vec::new()) };

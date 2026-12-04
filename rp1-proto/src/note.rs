@@ -1,14 +1,10 @@
-//! ELF note descriptors v2 and v3, checked without allocation.
+//! The RP1 ELF note descriptor, checked without allocation.
 use crate::Error;
 
 pub const MAGIC: &[u8; 8] = b"RP1NOTE\0";
-pub const ELF_TYPE: u32 = 0x5250_3102;
-/// ELF note type for descriptor v3.
-pub const ELF_TYPE_V3: u32 = 0x5250_3103;
-/// Descriptor version for the legacy wire.
-pub const VERSION_V2: u16 = 2;
+pub const ELF_TYPE: u32 = 0x5250_3103;
 /// Descriptor version for current firmware.
-pub const LINK_WAKE_VERSION: u16 = 3;
+pub const VERSION: u16 = 3;
 pub const HEADER_LEN: usize = 32;
 pub const FIRMWARE: u16 = 1;
 pub const ENTRY: u16 = 2;
@@ -38,7 +34,7 @@ pub const SHM_REGION: u16 = 0x21;
 pub const LINK: u16 = 0x22;
 /// Non-critical record containing one logical RPC name.
 pub const RPC: u16 = 0x23;
-/// Critical v3 record containing the wake ABI, mailbox layout, routes and capabilities.
+/// Critical wake record containing the wake ABI, mailbox layout, routes and capabilities.
 pub const LINK_WAKE: u16 = 0x24;
 /// Non-critical record naming the cores of the platform services ([`Services`]).
 pub const SERVICES: u16 = 0x25;
@@ -103,15 +99,13 @@ pub struct Record<'a> {
 #[derive(Clone, Copy)]
 pub struct Note<'a> {
     bytes: &'a [u8],
-    version: u16,
 }
 
 impl<'a> Note<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        let version = u16_at(bytes, 8)?;
         if bytes.len() < HEADER_LEN
             || &bytes[..8] != MAGIC
-            || !matches!(version, VERSION_V2 | LINK_WAKE_VERSION)
+            || u16_at(bytes, 8)? != VERSION
             || u16_at(bytes, 10)? != 32
             || u32_at(bytes, 12)? as usize != bytes.len()
             || u32_at(bytes, 16)? != 0
@@ -121,12 +115,12 @@ impl<'a> Note<'a> {
         {
             return Err(Error::Invalid);
         }
-        let note = Self { bytes, version };
+        let note = Self { bytes };
         let mut seen = 0u32;
         for record in note.records() {
             let r = record?;
             validate_record(&r)?;
-            if version == LINK_WAKE_VERSION && r.kind == LINK_WAKE && r.flags != 1 {
+            if r.kind == LINK_WAKE && r.flags != 1 {
                 return Err(Error::Invalid);
             }
             let index = match r.kind {
@@ -138,8 +132,8 @@ impl<'a> Note<'a> {
                 BOOT => Some(5),
                 SHM_AREA => Some(6),
                 SHM_REGION => None,
-                LINK if version == LINK_WAKE_VERSION => Some(7),
-                LINK_WAKE if version == LINK_WAKE_VERSION => Some(8),
+                LINK => Some(7),
+                LINK_WAKE => Some(8),
                 SERVICES => Some(9),
                 SCMI_WAIT_ALARMS => Some(10),
                 _ if r.flags & 1 != 0 => return Err(Error::Mismatch),
@@ -157,9 +151,7 @@ impl<'a> Note<'a> {
             return Err(Error::Invalid);
         }
         note.validate_pio()?;
-        let wake_link = if let Some(record) = note.get(LINK_WAKE)
-            && version == LINK_WAKE_VERSION
-        {
+        let wake_link = if let Some(record) = note.get(LINK_WAKE) {
             let wake = LinkWake::parse(record.value)?;
             let link = Link::parse(note.get(LINK).ok_or(Error::Invalid)?.value)?;
             wake.check_routes(link)?;
@@ -177,7 +169,7 @@ impl<'a> Note<'a> {
             }
             Some((link, wake.offered_caps & crate::wake::CREDIT_WAKE != 0))
         } else {
-            if version == LINK_WAKE_VERSION && note.get(SHM_REGION).is_some() {
+            if note.get(SHM_REGION).is_some() {
                 return Err(Error::Invalid);
             }
             None
@@ -257,13 +249,13 @@ impl<'a> Note<'a> {
                     }
                 }
             }
-        } else if version == LINK_WAKE_VERSION || note.get(SHM_REGION).is_some() {
+        } else {
             return Err(Error::Invalid);
         }
         Ok(note)
     }
     pub fn version(&self) -> u16 {
-        self.version
+        VERSION
     }
     pub fn records(&self) -> Records<'a> {
         Records {
@@ -579,7 +571,7 @@ impl Link {
     }
 }
 
-/// Critical v3 record, 16 bytes, little-endian:
+/// Critical wake record, 16 bytes, little-endian:
 ///
 /// - 0: wake ABI (u16 = 1)
 /// - 2: link-page mailbox start (u16 = 0xc0)
@@ -759,8 +751,7 @@ impl<'a> Iterator for Records<'a> {
 }
 
 /// Extract the descriptor from ELF `.note.rp1`. The envelope has namesz 4, descsz,
-/// type [`ELF_TYPE`] (v2) or [`ELF_TYPE_V3`] (v3), name `RP1\0`, then the descriptor
-/// zero-padded to 4 bytes. The type must match the descriptor version.
+/// type [`ELF_TYPE`], name `RP1\0`, then the versioned descriptor zero-padded to 4 bytes.
 /// For descriptor validation, see [`Note::parse`].
 pub fn descriptor(section: &[u8]) -> Result<&[u8], Error> {
     if u32_at(section, 0)? != 4 || section.get(12..16) != Some(b"RP1\0") {
@@ -774,10 +765,7 @@ pub fn descriptor(section: &[u8]) -> Result<&[u8], Error> {
         return Err(Error::Invalid);
     }
     let desc = section.get(16..end).ok_or(Error::Invalid)?;
-    if !matches!(
-        (u32_at(section, 8)?, u16_at(desc, 8)?),
-        (ELF_TYPE, VERSION_V2) | (ELF_TYPE_V3, LINK_WAKE_VERSION)
-    ) {
+    if u32_at(section, 8)? != ELF_TYPE || u16_at(desc, 8)? != VERSION {
         return Err(Error::Invalid);
     }
     Ok(desc)

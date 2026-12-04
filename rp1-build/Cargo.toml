@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# Lab entry points: the delivery fixture profile and the generated `link::__map_for_probe`.
+# Lab entry points: the delivery fixture profile (`__configure_delivery_fixture`).
 # Products and examples never enable it (CI checks the manifests).
 test-hooks = []
 internal-dma-irq-fixture = []
@@ -24,7 +24,8 @@ object = { version = "0.36", features = ["read"] }
 static_assertions = "1"
 rp1-rt = { path = "../rp1-rt", features = ["link-wake"] }
 rp1-hal = { path = "../rp1-hal" }
-# The generated lab probe (with test-hooks) calls rp1-link's probe mapping.
-rp1-link = { path = "../rp1-link", features = ["test-hooks"] }
+rp1-link = { path = "../rp1-link" }
+# Linked generated link code takes critical sections on the host.
+critical-section = { version = "1", features = ["std"] }
 tempfile = "3"
 trybuild = "1"

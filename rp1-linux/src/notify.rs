@@ -1,76 +1,9 @@
 //! How a `notify = "irq"` endpoint and RP1 notify each other: the `rp1:irq` interrupt
-//! (RP1 -> Linux) and the `rp1:doorbell` force bit (Linux -> RP1). Both nodes are shared:
-//! v2 endpoints open individual handles; v3 uses one exclusive listener.
-use super::{Access, Mapping, Result, dev_path, find_uio, open_read_write};
+//! (RP1 -> Linux) and the `rp1:doorbell` force bit (Linux -> RP1). One session owns
+//! the IRQ listener for all its endpoints.
+use super::{Access, Mapping, Result, dev_path, find_uio};
 use rp1_proto::uio;
-use std::{fs::File, os::fd::AsRawFd, rc::Rc, time::Duration};
-
-/// The `rp1:irq` UIO node: the RP1 -> Linux interrupt (MSI-X vector `rp1_proto::irq::VECTOR`,
-/// raised by the core that declares `host_irq = true`). One line for every `notify = "irq"`
-/// ring: a wake for one ring is a spurious wake for another, and every open handle sees it.
-pub struct Irq {
-    file: File,
-}
-impl Irq {
-    /// Open `rp1:irq` and enable the interrupt (`uio_pdrv_genirq` starts it enabled, and masks
-    /// it again in its handler; pulses before the first enable are lost).
-    pub(crate) fn open() -> Result<Self> {
-        let dev = dev_path(&find_uio(&format!("rp1:{}", uio::IRQ))?)?;
-        let irq = Self {
-            file: open_read_write(&dev)?,
-        };
-        enable(&irq.file)?;
-        Ok(irq)
-    }
-    /// An `Irq` on any file, e.g. a socket standing in for the UIO node.
-    #[cfg(test)]
-    pub(crate) fn from_file(file: File) -> Self {
-        Self { file }
-    }
-    /// Sleep up to `timeout` (rounded up to whole ms) for an interrupt. Returns whether one
-    /// arrived; it is consumed and the line re-enabled before returning, so an edge from then
-    /// on wakes the next call (edges while masked merge into one pending wake). A signal
-    /// (`EINTR`) ends the wait early as a spurious wake (`Ok(false)`).
-    pub(crate) fn wait(&mut self, timeout: Duration) -> std::io::Result<bool> {
-        let mut pfd = libc::pollfd {
-            fd: self.file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
-        let r = unsafe { libc::poll(&mut pfd, 1, ms) };
-        if r < 0 {
-            let e = std::io::Error::last_os_error();
-            return if e.kind() == std::io::ErrorKind::Interrupted {
-                Ok(false)
-            } else {
-                Err(e)
-            };
-        }
-        if r == 0 {
-            return Ok(false);
-        }
-        let mut count = [0u8; 4];
-        let n = unsafe { libc::read(self.file.as_raw_fd(), count.as_mut_ptr().cast(), 4) };
-        if n < 0 {
-            let e = std::io::Error::last_os_error();
-            return if e.kind() == std::io::ErrorKind::Interrupted {
-                Ok(false)
-            } else {
-                Err(e)
-            };
-        }
-        if n != 4 {
-            // UIO reads are all-or-nothing; anything else is not a UIO event count.
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("rp1:irq read returned {n} bytes"),
-            ));
-        }
-        enable(&self.file)?;
-        Ok(true)
-    }
-}
+use std::{fs::File, os::fd::AsRawFd, rc::Rc};
 
 pub(crate) mod listener;
 
@@ -187,37 +120,7 @@ mod wake_model;
 mod tests {
     use super::*;
     use crate::tests::anon;
-    use std::io::{Read, Write};
-    use std::os::{fd::OwnedFd, unix::net::UnixStream};
 
-    #[test]
-    fn irq_wait_wakes_and_rejects_short_reads() {
-        let (a, b) = UnixStream::pair().unwrap();
-        let mut irq = Irq::from_file(File::from(OwnedFd::from(a)));
-        let mut peer = File::from(OwnedFd::from(b));
-        assert!(!irq.wait(Duration::from_millis(1)).unwrap());
-        peer.write_all(&5u32.to_ne_bytes()).unwrap();
-        assert!(irq.wait(Duration::from_secs(5)).unwrap());
-        peer.write_all(&[1, 2]).unwrap();
-        let e = irq.wait(Duration::from_secs(5)).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn zero_timeout_drains_an_already_readable_irq_and_reenables() {
-        let (a, mut peer) = UnixStream::pair().unwrap();
-        peer.set_nonblocking(true).unwrap();
-        let mut irq = Irq::from_file(File::from(OwnedFd::from(a)));
-        assert!(!irq.wait(Duration::ZERO).unwrap());
-        peer.write_all(&7u32.to_ne_bytes()).unwrap();
-        assert!(irq.wait(Duration::ZERO).unwrap());
-        let mut reenable = [0; 4];
-        peer.read_exact(&mut reenable).unwrap();
-        assert_eq!(u32::from_ne_bytes(reenable), 1);
-        assert!(!irq.wait(Duration::ZERO).unwrap());
-    }
-
-    /// The SET aliases of `PROC0_INTF` / `PROC1_INTF` (IO_BANK0 0x108 / 0x114, +0x2000).
     #[test]
     fn a_doorbell_sets_its_pin_in_its_cores_intf() {
         let page = anon(DOORBELL_LEN);

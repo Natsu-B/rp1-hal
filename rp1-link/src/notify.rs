@@ -1,39 +1,29 @@
 //! How the two sides tell each other that a ring has data. Each endpoint carries its notifier
-//! as a type parameter, chosen by the declaration (`notify = "poll"` or `"irq"`), and legacy
-//! notifiers are zero-sized. [`Poll`] compiles to nothing.
+//! as a type parameter, chosen by the declaration (`notify = "poll"` or `"irq"`). [`Poll`]
+//! compiles to nothing. IRQ endpoints use the ticketed link wake (protocol.md §10).
 //!
 //! | Direction | Notifier | Signal |
 //! |---|---|---|
-//! | RP1 -> Linux | [`HostIrq`] | one pulse of MSI-X vector `rp1_proto::irq::VECTOR` |
-//! | Linux -> RP1 | [`Doorbell`] | the `PROCn_INTF` force bit of a bank-0 pin |
+//! | RP1 -> Linux | [`TicketIrq`] | one pulse of MSI-X vector `rp1_proto::irq::VECTOR` |
+//! | Linux -> RP1 | [`TicketDoorbell`] | the `PROCn_INTF` force bit of a bank-0 pin |
 //!
-//! # RP1 -> Linux: [`HostIrq`]
+//! # RP1 -> Linux
 //!
 //! The interrupt leaves hwirq 58 (rp1-mailbox / SCMI) alone: it pulses the `MSIX_CFG.TEST` bit
-//! of the MSI-X vector no Linux driver uses. Linux receives it on the `rp1:irq` UIO node
-//! (`read()` / `poll()` on `/dev/uioN`, then `write(1)` to re-enable).
+//! of the MSI-X vector no Linux driver uses. Linux receives it on the `rp1:irq` UIO node.
 //!
-//! The core that declares `host_irq = true` owns it. TEST is ORed with the vector's own
-//! hardware source, TIMER alarm 3 (`TIMER.INTS` bit 3). `host_irq` owns `TIMER.ALARM3` (the
-//! declaration rejects any other owner), and nothing in rp1-hal unmasks or forces it.
-//! Firmware that ran earlier (or a previous image on this RP1) might have, so
-//! [`HostIrq::new`] takes the source over: it masks and un-forces alarm 3 and clears its raw
-//! flag, leaving TEST as the only thing that can raise the vector (HW 2026-11-05: forcing
-//! `TIMER.INTF` bit 3 raises the vector once and then swallows TEST pulses until released).
+//! The core that declares `host_irq = true` owns the vector ([`VectorOwner`]). TEST is ORed
+//! with the vector's own hardware source, TIMER alarm 3, which `host_irq` also owns. The owner
+//! masks and un-forces alarm 3 and clears its raw flag, leaving TEST as the only thing that can
+//! raise the vector (HW 2026-11-05: forcing `TIMER.INTF` bit 3 raises the vector once and then
+//! swallows TEST pulses until released).
 //!
-//! Delivery is a hint, not a message: Linux's receiver must re-check the data it waits for
-//! after every wake and after a bounded timeout. The vector is edge-triggered, so
-//! - a pulse while Linux has not enabled the vector (before the UIO's first `write(1)`) is lost;
-//! - pulses while the UIO is disabled (between a wake and the next `write(1)`) merge into one
-//!   pending wake (lazy disable);
-//! - an asserted TIMER alarm 3 interrupt would swallow pulses (above).
-//!
-//! # Linux -> RP1: [`Doorbell`]
+//! # Linux -> RP1
 //!
 //! Linux sets the force bit through the SET alias of `PROCn_INTF` and the bit stays set until
-//! the reader acknowledges it (a level, protocol.md §3). Linux sets it on every message that
-//! finds the reader asleep, so the reader's handler acks first, then drains every ring that
-//! shares the doorbell, and raises the doorbell itself when a drain ran out of budget
+//! the reader acknowledges it (a level, protocol.md §3). The reader's ISR acknowledges it and
+//! wakes the thread that owns the endpoints. The thread drains every ring that shares the
+//! doorbell and raises the doorbell itself when a drain ran out of budget
 //! ([`Progress::More`]).
 use crate::mmio::{self, read, write};
 use rp1_proto::{
@@ -78,10 +68,6 @@ pub(crate) mod sealed {
     /// outside code cannot call the methods, not even through a public `Notify` / `Wake` bound.
     pub struct Token(pub(crate) ());
 
-    pub trait Claim {
-        fn claim(_: Token) -> Self;
-    }
-
     pub trait Notify {
         #[inline(always)]
         fn check(&self, _: Token) -> Result<(), Error> {
@@ -90,7 +76,7 @@ pub(crate) mod sealed {
 
         /// Wake the reader of `ring` if it sleeps. Returns whether it notified.
         fn wake<T: Message>(&mut self, _: Token, ring: &mut shm::RingTx<T>) -> bool;
-        /// Reserve up to `max` slots. A strict writer arms credit before rechecking Full.
+        /// Reserve up to `max` slots. A ticketed writer arms credit before rechecking Full.
         #[inline(always)]
         fn reserve<T: Message>(
             &mut self,
@@ -147,9 +133,9 @@ pub(crate) mod sealed {
     }
 }
 
-/// How an RP1 writer tells Linux that data arrived: [`Poll`] or [`HostIrq`].
+/// How an RP1 writer tells Linux that data arrived: [`Poll`] or [`TicketIrq`].
 pub trait Notify: sealed::Notify {}
-/// How Linux wakes an RP1 reader: [`Poll`] or a [`Doorbell`].
+/// How Linux wakes an RP1 reader: [`Poll`] or [`TicketDoorbell`].
 pub trait Wake: sealed::Wake {}
 
 /// No notification: the peer polls. Costs nothing, and a `Poll` reader never arms its ring.
@@ -157,11 +143,6 @@ pub trait Wake: sealed::Wake {}
 pub struct Poll;
 
 impl Notify for Poll {}
-impl sealed::Claim for Poll {
-    fn claim(_: sealed::Token) -> Self {
-        Poll
-    }
-}
 impl sealed::Notify for Poll {
     #[inline(always)]
     fn wake<T: Message>(&mut self, _: sealed::Token, _: &mut shm::RingTx<T>) -> bool {
@@ -190,84 +171,7 @@ impl sealed::Wake for Poll {
     }
 }
 
-/// The right to raise the RP1 -> Linux interrupt. The generated resources give it to the core
-/// that declares `host_irq = true` (there is exactly one) and copy it into that core's
-/// `notify = "irq"` endpoints, which pulse it from `send*` / `flush`.
-///
-/// A pulse is two stores (set, then clear TEST) inside one critical section, so a handler on
-/// this core cannot interleave its own pulse: TEST set twice in a row would give Linux one edge
-/// for two wakes. The section masks user priorities only. The platform's priority 0 / 1 handlers
-/// (PERSTn, SCMI) never pulse and cannot reach a `HostIrq`, which lives in user code.
-#[derive(Clone, Copy)]
-pub struct HostIrq {
-    _private: core::marker::PhantomData<core::cell::Cell<()>>,
-}
-
-impl HostIrq {
-    /// Takes TIMER alarm 3 over as the vector's hardware source, so only TEST pulses raise it:
-    /// mask its interrupt (`INTE` bit 3), release a force (`INTF` bit 3), then clear a latched
-    /// raw flag (`INTR` bit 3). Masking first means a pending raw flag cannot re-raise the
-    /// source between the steps. The alarm itself is not disarmed (`ARMED` W1C is unverified):
-    /// with `INTE` bit 3 clear its firing only sets `INTR`, which does not reach `INTS`.
-    ///
-    /// # Safety
-    /// Generated resources only: the single owner of `MSIX_CFG(rp1_proto::irq::VECTOR).TEST`
-    /// and of `TIMER.ALARM3`.
-    pub unsafe fn new() -> Self {
-        write(TIMER_INTE + ATOMIC_CLR, ALARM_BIT);
-        write(TIMER_INTF + ATOMIC_CLR, ALARM_BIT);
-        write(TIMER_INTR, ALARM_BIT);
-        Self {
-            _private: core::marker::PhantomData,
-        }
-    }
-
-    /// Wake Linux about data that is not in an endpoint and lives in RP1 SRAM only (the link
-    /// page, shm regions in shared SRAM): a barrier orders the SRAM writes before the pulse.
-    /// Linux reads SRAM through the same RP1 bus, so nothing else is needed.
-    ///
-    /// For data in Linux DDR, first call [`crate::flush_window`] to drain posted writes.
-    #[inline(always)]
-    pub fn pulse_after_sram_write(self) {
-        rp1_proto::barrier();
-        self.pulse();
-    }
-
-    /// Out of line in shared SRAM (`cold` stops automatic ISRAM placement): one call per reader
-    /// sleep, and the critical section stays out of ISRAM callers.
-    #[rp1_rt::cold]
-    fn pulse(self) {
-        mmio::section(|| {
-            write(MSIX_CFG_SET, MSIX_CFG_TEST);
-            write(MSIX_CFG_CLR, MSIX_CFG_TEST);
-        });
-    }
-}
-
-impl Notify for HostIrq {}
-impl sealed::Claim for HostIrq {
-    fn claim(_: sealed::Token) -> Self {
-        Self {
-            _private: core::marker::PhantomData,
-        }
-    }
-}
-impl sealed::Notify for HostIrq {
-    /// [`shm::RingTx::wake_needed`] reads `head` back through the shm window (completing the
-    /// posted slot and `head` writes), then reads the reader's sleep counter from the link page:
-    /// it pulses only for a sleep not yet notified, so a reader that keeps up costs no
-    /// interrupts and a sleeping one gets one (protocol.md §2.3). One PCIe round trip per call.
-    #[inline(always)]
-    fn wake<T: Message>(&mut self, _: sealed::Token, ring: &mut shm::RingTx<T>) -> bool {
-        let asleep = ring.wake_needed();
-        if asleep {
-            self.pulse();
-        }
-        asleep
-    }
-}
-
-/// Single core-local owner of the experimental link-wake vector.
+/// Single core-local owner of the link-wake vector.
 #[doc(hidden)]
 pub struct VectorOwner {
     terminal_epochs: [u32; 2],
@@ -282,10 +186,12 @@ pub enum VectorError {
 
 impl VectorOwner {
     /// # Safety
-    /// Generated v3 resources only. Exactly one core owns ALARM3 and this TEST bit,
-    /// and no legacy HostIrq may be used with them.
+    /// Generated resources only: the single core that owns TIMER.ALARM3 and the MSI-X TEST bit.
     pub unsafe fn __new() -> Self {
-        unsafe { HostIrq::new() };
+        // Mask the timer source before clearing its force and raw flag.
+        write(TIMER_INTE + ATOMIC_CLR, ALARM_BIT);
+        write(TIMER_INTF + ATOMIC_CLR, ALARM_BIT);
+        write(TIMER_INTR, ALARM_BIT);
         write(MSIX_CFG_CLR, MSIX_CFG_TEST);
         Self {
             terminal_epochs: [0; 2],
@@ -314,7 +220,7 @@ impl VectorOwner {
         Self::pulse_owned()
     }
 
-    // Generated v3 ring publishers execute on this same core. The section
+    // Generated ring publishers execute on this same core. The section
     // serializes all TEST pulses, including calls from a local interrupt.
     #[rp1_rt::isram]
     fn pulse_owned() -> Result<(), VectorError> {
@@ -456,7 +362,7 @@ fn publish_terminal_ticket() {
 
 pub(crate) type LiveSession = fn() -> Result<Session, SessionError>;
 
-/// The v3 RX ticket publisher, called only by the generated vector owner's rings.
+/// The RX ticket publisher, called only by the generated vector owner's rings.
 #[doc(hidden)]
 pub struct TicketIrq {
     publisher: Publisher<Session, LiveSession>,
@@ -611,7 +517,7 @@ fn reserve_credit(
     Ok(free)
 }
 
-/// The v3 downlink reader pairs the existing force-level ISR with v3 RX tickets.
+/// The downlink reader pairs the force-level ISR with RX tickets.
 #[doc(hidden)]
 pub struct TicketDoorbell<const PIN: u8, const CORE: u8> {
     pub(crate) ticket: Option<Waiter<Session, LiveSession>>,
@@ -880,48 +786,6 @@ impl<const PIN: u8, const CORE: u8> Doorbell<PIN, CORE> {
     }
 }
 
-impl<const PIN: u8, const CORE: u8> Wake for Doorbell<PIN, CORE> {}
-impl<const PIN: u8, const CORE: u8> sealed::Claim for Doorbell<PIN, CORE> {
-    fn claim(_: sealed::Token) -> Self {
-        unsafe { Self::new() }
-    }
-}
-impl<const PIN: u8, const CORE: u8> sealed::Wake for Doorbell<PIN, CORE> {
-    /// Arm the ring. Messages that Linux sent before the arm are already there and rang no
-    /// doorbell, so raise it for them: the handler drains them and arms again.
-    fn opened<T: Message>(&mut self, _: sealed::Token, ring: &mut shm::RingRx<T>) {
-        if !ring.prepare_wait() {
-            self.raise();
-        }
-    }
-
-    #[rp1_rt::cold]
-    fn reserve_after_rearm<T: Message>(
-        &mut self,
-        token: sealed::Token,
-        ring: &mut shm::RingRx<T>,
-        reserve: impl FnOnce() -> Result<u32, Error>,
-    ) -> Result<u32, Error> {
-        self.check(token)?;
-        if ring.prepare_wait() {
-            Ok(0)
-        } else {
-            reserve()
-        }
-    }
-
-    #[inline(always)]
-    fn try_drain<T: Message>(
-        &mut self,
-        _: sealed::Token,
-        ring: &mut shm::RingRx<T>,
-        max: u32,
-        mut f: impl FnMut(T, Option<bool>) -> Result<(), Error>,
-    ) -> Result<Progress, Error> {
-        ring.try_drain(max, |value| f(value, None))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,27 +819,8 @@ mod tests {
         assert_eq!(ALARM_BIT, 1 << 3);
     }
 
-    /// Both stores of one pulse are inside one critical section, set before clear.
     #[test]
-    fn a_pulse_is_set_then_clear_in_one_section() {
-        use crate::mmio::fake::{self, Access};
-        fake::take();
-        let irq = <HostIrq as sealed::Claim>::claim(sealed::Token(()));
-        irq.pulse_after_sram_write();
-        assert_eq!(
-            fake::take(),
-            [
-                Access::Enter,
-                Access::Write(MSIX_CFG_SET, MSIX_CFG_TEST),
-                Access::Write(MSIX_CFG_CLR, MSIX_CFG_TEST),
-                Access::Leave,
-            ]
-        );
-        assert_eq!(MSIX_CFG, 0x4010_8008 + 4 * 29);
-    }
-
-    #[test]
-    fn v3_owner_confirms_the_pulse_and_preserves_terminal_for_retry() {
+    fn owner_confirms_the_pulse_and_preserves_terminal_for_retry() {
         use crate::mmio::fake::{self, Access::*};
         use rp1_proto::status::CoreState;
         use rp1_rt::status::Terminal;
@@ -1035,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_reply_retries_a_locally_failed_pulse_with_the_same_ticket() {
+    fn reply_retries_a_locally_failed_pulse_with_the_same_ticket() {
         use crate::mmio::fake;
         use rp1_proto::{LINK_START, link};
 
@@ -1078,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_rpc_services_preexisting_requests_and_only_armed_flagged_replies_pulse() {
+    fn rpc_services_preexisting_requests_and_only_armed_flagged_replies_pulse() {
         use crate::{
             RingRx, RingTx, Server,
             mmio::fake::{self, Access},
@@ -1158,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_empty_doorbell_with_a_consumed_ticket_rearms_without_ack() {
+    fn empty_doorbell_with_a_consumed_ticket_rearms_without_ack() {
         use crate::mmio::fake;
         use rp1_proto::{LINK_START, link};
 
@@ -1205,7 +1050,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_doorbell_reads_its_bank_after_clear() {
+    fn doorbell_reads_its_bank_after_clear() {
         use crate::mmio::fake::{self, Access::*};
         type Bell = Doorbell<27, 1>;
         fake::trace_reads();
@@ -1365,8 +1210,7 @@ mod credit_tests {
             let writer =
                 unsafe { shm::RingTx::attach(data, 512, ctrl, 128, 16, Overflow::Reject) }.unwrap();
             let reader =
-                unsafe { shm::RingRx::attach_ticketed(data, 512, ctrl, 128, 16, Overflow::Reject) }
-                    .unwrap();
+                unsafe { shm::RingRx::attach(data, 512, ctrl, 128, 16, Overflow::Reject) }.unwrap();
             (writer, reader, unsafe { Words::credit(data, ctrl) })
         }
     }

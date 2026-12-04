@@ -1,4 +1,4 @@
-//! v3 notification words. The waiter owns arm and ACK. The publisher owns seq.
+//! Link-wake notification words. The waiter owns arm and ACK. The publisher owns seq.
 
 use super::access::{ld, st};
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
 use core::marker::PhantomData;
 
 /// Offsets into a ring's data and control parts.
-pub const RX_WAIT: usize = 64; // ctrl, reused from v2
+pub const RX_WAIT: usize = 64; // ctrl
 pub const RX_SEQ: usize = 68; // data
 pub const RX_ACK: usize = 68; // ctrl
 pub const CREDIT_WAIT: usize = 72; // data
@@ -65,7 +65,7 @@ impl Words<Session> {
 
 impl Words<BootEpoch> {
     /// # Safety
-    /// `base` is the correctly aligned mapping of the link page with a v3 mailbox.
+    /// `base` is the correctly aligned mapping of the link page with a link-wake mailbox.
     pub unsafe fn link(base: *mut u8) -> Self {
         Self {
             arm: base.wrapping_add(mailbox::WAIT),
@@ -80,7 +80,7 @@ impl<S: Copy + Eq> Words<S> {
     /// # Safety
     /// The mappings stay valid, with exclusive local ownership of arm and ACK until this
     /// handle is released. Mapping reuse requires revoking old writers and draining posted
-    /// accesses before a new session is made visible. No v2 wait may write these words.
+    /// accesses before a new session is made visible.
     /// `live` must report the current boot or session, or an error if the link is unavailable.
     pub unsafe fn waiter<F>(self, scope: S, live: F) -> Result<Waiter<S, F>, SessionError>
     where

@@ -13,6 +13,7 @@
     reserved-memory {
         #address-cells = <2>; #size-cells = <1>; ranges;
         scratch@21000000 { reg = <0 0x21000000 0x1000>; };
+        rp1-shm@22000000 { reg = <0 0x22000000 0x100000>; no-map; };
     };
     other_gpio: other-gpio { gpio-controller; #gpio-cells = <3>; };
     soc-pinctrl { soc_pins: pins { pins = "gpio8", "gpio9"; }; };

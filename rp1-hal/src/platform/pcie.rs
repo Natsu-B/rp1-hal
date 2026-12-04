@@ -47,9 +47,6 @@ fn word(offset: usize) -> usize {
 /// Why the PCIe window transaction did not publish the reservation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnableError {
-    /// Linux has not supplied the expected request word.
-    /// Returned by rp1-link's generated `try_enable` and probe entries; this module never does.
-    NotRequested,
     /// The PERSTn detector is not `Up`: the host reset the endpoint, or a reset would not be
     /// seen. Nothing was written.
     Detector(PcieState),
@@ -88,46 +85,10 @@ struct Window {
 }
 
 impl Pcie {
-    /// Map region 0 and publish Ready after `initialize` returns the DDR generation.
-    /// The callback runs outside both PRIMASK sections.
-    ///
-    /// # Safety
-    /// Only generated/link code may call this, on proc0 after Linux requests SHM. The PA and
-    /// size must be the validated reservation from the firmware declaration. The callback
-    /// exclusively initializes it and completes its posted writes before returning.
-    #[doc(hidden)]
-    pub unsafe fn __publish_shm(
-        &mut self,
-        phys: u64,
-        size: u32,
-        initialize: impl FnOnce() -> u32,
-    ) -> Result<u32, EnableError> {
-        unsafe { self.__publish_shm_checked(phys, size, || Ok(initialize())) }
-    }
-
-    /// The v3 initialization can reject an exhausted generation before Ready.
-    ///
-    /// # Safety
-    /// As for [`Self::__publish_shm`].
-    #[doc(hidden)]
-    pub unsafe fn __publish_shm_checked(
-        &mut self,
-        phys: u64,
-        size: u32,
-        initialize: impl FnOnce() -> Result<u32, EnableError>,
-    ) -> Result<u32, EnableError> {
-        publish(
-            &mut Mmio,
-            &mut self.shm_pinned,
-            Window { phys, size },
-            |_| initialize(),
-        )
-    }
-
     /// Map once, leaving the reservation unpublished until the startup transaction commits.
     ///
     /// # Safety
-    /// As for [`Self::__publish_shm`]. Only generated v3 startup code may call this.
+    /// Only generated proc0 startup may call this, using the validated reservation.
     #[doc(hidden)]
     pub unsafe fn __map_startup_window(&mut self, phys: u64, size: u32) -> Result<(), EnableError> {
         map_window(&mut Mmio, &mut self.shm_pinned, Window { phys, size })?;
@@ -136,7 +97,7 @@ impl Pcie {
         Ok(())
     }
 
-    /// Commit the v3 startup result after checking the reset latch and the absolute deadline.
+    /// Commit the startup result after checking the reset latch and the absolute deadline.
     ///
     /// # Safety
     /// Only the generated proc0 startup owner may call this. On success the validated
@@ -176,28 +137,6 @@ trait Io {
     fn masked<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T;
     /// The PERSTn detector's own state on proc0.
     fn detector(&mut self) -> PcieState;
-}
-
-/// Section A, the fill, then section B (module documentation).
-fn publish<I: Io>(
-    io: &mut I,
-    pinned: &mut bool,
-    window: Window,
-    initialize: impl FnOnce(&mut I) -> Result<u32, EnableError>,
-) -> Result<u32, EnableError> {
-    map_window(io, pinned, window)?;
-    let generation = initialize(io)?;
-    // Section B. IRQ53 cannot run between these checks and the stores.
-    io.masked(|io| {
-        if io.detector() != PcieState::Up || io.read(PCIE_INTR) & PERSTN_EDGE != 0 {
-            return Err(EnableError::WindowLost);
-        }
-        io.write(SHM_GENERATION, generation);
-        io.barrier();
-        io.write(SHM_STATUS, SHM_READY);
-        *pinned = true;
-        Ok(generation)
-    })
 }
 
 /// Check on either core before touching the window or attempting a startup MSI-X pulse.

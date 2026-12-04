@@ -12,7 +12,7 @@ critical-section-single-core = []
 critical-section-primask = ["critical-section-single-core"]
 # `record_panic` also records the panic's file and line (larger image, see its docs).
 panic-location = []
-# Initialize the v3 mailbox and publish a local event after terminal commit.
+# Initialize the link-wake mailbox and publish a local event after terminal commit.
 link-wake = []
 # Lab entry points: `status::__record_stop_before_park` (with link-wake). Products and examples
 # never enable it (CI checks the manifests).

@@ -158,12 +158,6 @@ fn check_arguments() {
         assert!(c.allow_boot_disable);
     }
     assert!(
-        cargo_rp1::parse_check_args(&args(&["fw.elf", "--require-link-irq"]))
-            .unwrap()
-            .require
-            .link_irq
-    );
-    assert!(
         cargo_rp1::parse_check_args(&args(&["fw.elf", "--require-link-wake"]))
             .unwrap()
             .require
@@ -177,6 +171,7 @@ fn check_arguments() {
     );
     for bad in [
         &[][..],
+        &["fw.elf", "--require-link-irq"],
         &["fw.elf", "--require-schema"],
         &["fw.elf", "--require-schema", "three"],
         &["fw.elf", "--require-source", "819a722"],

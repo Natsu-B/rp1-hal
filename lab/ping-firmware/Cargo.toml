@@ -10,7 +10,7 @@ path = "src/main.rs"
 test = false
 bench = false
 
-# Without features: the v3 link plus the startup probes (SPI0, ADC, I2C1, .bss, ISRAM).
+# Without features: the IRQ link plus the startup probes (SPI0, ADC, I2C1, .bss, ISRAM).
 # build.rs picks the declaration in profiles/ from the features.
 [features]
 # Delayed replies and the proc1 panic request.

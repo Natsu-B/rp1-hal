@@ -141,8 +141,6 @@ fn invalid_mapping_and_odd_message_size() {
     let mut rx = unsafe { RingRx::<[u8; 3]>::attach(d, 160, c, 128, 2, Overflow::Reject) }.unwrap();
     tx.push(&[11, 22, 33]).unwrap();
     assert_eq!(rx.pop(), Ok(Some([11, 22, 33])));
-    let header = unsafe { HeaderInit::begin(d, u32::MAX) };
-    assert_eq!(header.generation(), 2);
 }
 
 /// The CPU generator: a batch across the end of the ring and the index wrap, a full ring that

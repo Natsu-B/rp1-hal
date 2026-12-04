@@ -132,7 +132,7 @@ impl<'a> Elf<'a> {
         }
         Err(format!("rp1.elf has no {name} section"))
     }
-    /// Parse the RP1 ELF note envelope and its v2 or v3 descriptor.
+    /// Parse the RP1 ELF note envelope and its descriptor.
     pub fn rp1_note(&self) -> Result<rp1_proto::note::Note<'a>> {
         use rp1_proto::note;
         let desc = note::descriptor(self.section(".note.rp1")?)

@@ -66,7 +66,7 @@ pub fn flush_window() {
     }
 }
 
-/// Drain posted writes through the window that the lab probe (`rp1::link::__map_for_probe`)
+/// Drain posted writes through the window that the lab probe
 /// mapped before Ready.
 ///
 /// # Safety

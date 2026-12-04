@@ -367,10 +367,16 @@ gpio=[22]
     );
     d.clock.authority = "rp1".into();
     d.validate().unwrap();
-    for (notify, ok) in [("poll", true), ("irq", false), ("doorbell", false)] {
+    for (notify, ok) in [("poll", true), ("irq", true), ("doorbell", false)] {
         let d: Declaration = toml::from_str(&format!(
             r#"
-link_wake = 'legacy'
+startup_doorbell = 25
+[proc0]
+wait_timer = "ALARM0"
+[proc1]
+host_irq = true
+doorbell = 27
+
 [[shm]]
 name="up"
 kind="ring"
@@ -389,46 +395,42 @@ notify="{notify}"
 /// doorbell on the reading core (Linux -> RP1); otherwise it is a build error naming the fix.
 #[test]
 fn notify_irq_requires_host_irq_or_doorbell_on_the_ring_core() {
-    let decl = |owner: &str, key: &str, core: &str, direction: &str| -> Declaration {
-        toml::from_str(&format!(
+    let decl = |vector, bell, ring, direction| -> Declaration {
+        let mut d: Declaration = toml::from_str(&format!(
             r#"
-link_wake = 'legacy'
-[{owner}]
-{key}
+startup_doorbell = 25
+[proc0]
+wait_timer = "ALARM0"
 [[shm]]
 name="events"
 kind="ring"
-core="{core}"
+core="proc{ring}"
 message="u32"
 direction="{direction}"
 depth=16
 notify="irq"
 "#
         ))
-        .unwrap()
+        .unwrap();
+        for (index, core) in [&mut d.proc0, &mut d.proc1].into_iter().enumerate() {
+            core.host_irq = index == vector;
+            core.doorbell = (index == bell).then_some(26 + index as u8);
+        }
+        d
     };
-    let host_irq = "host_irq = true";
-    decl("proc1", host_irq, "proc1", "rp1-to-linux")
-        .validate()
-        .unwrap();
-    decl("proc0", host_irq, "proc0", "rp1-to-linux")
-        .validate()
-        .unwrap();
-    let e = decl("proc0", host_irq, "proc1", "rp1-to-linux")
-        .validate()
-        .unwrap_err();
-    assert!(e.to_string().contains("proc1.host_irq = true"), "{e}");
-    decl("proc1", "doorbell = 27", "proc1", "linux-to-rp1")
-        .validate()
-        .unwrap();
-    decl("proc0", "doorbell = 26", "proc0", "linux-to-rp1")
-        .validate()
-        .unwrap();
-    for (owner, key) in [("proc1", host_irq), ("proc0", "doorbell = 27")] {
-        let e = decl(owner, key, "proc1", "linux-to-rp1")
-            .validate()
-            .unwrap_err();
-        assert!(e.to_string().contains("requires proc1.doorbell"), "{e}");
+    for direction in ["rp1-to-linux", "linux-to-rp1"] {
+        for core in [0, 1] {
+            decl(core, core, core, direction).validate().unwrap();
+            for (vector, bell) in [(1 - core, core), (core, 1 - core)] {
+                let error = decl(vector, bell, core, direction).validate().unwrap_err();
+                assert!(
+                    error.to_string().contains(&format!(
+                        "requires proc{core}.host_irq and proc{core}.doorbell"
+                    )),
+                    "{error}"
+                );
+            }
+        }
     }
 }
 #[test]
@@ -438,7 +440,13 @@ fn shm_names_of_builtin_uio_nodes_are_rejected() {
     let region = |name: &str| -> Declaration {
         let mut d: Declaration = toml::from_str(&format!(
             r#"
-link_wake = 'legacy'
+startup_doorbell = 25
+[proc0]
+wait_timer = "ALARM0"
+[proc1]
+host_irq = true
+doorbell = 27
+
 [[shm]]
 name="{name}"
 kind="ring"
@@ -531,7 +539,13 @@ fn udev_modes() {
 fn typed_regions_and_sram_budget() {
     let mut d: Declaration = toml::from_str(
         r#"
-link_wake = 'legacy'
+startup_doorbell = 25
+[proc0]
+wait_timer = "ALARM0"
+[proc1]
+host_irq = true
+doorbell = 27
+
 [[shm]]
 name="commands"
 kind="ring"
@@ -547,8 +561,8 @@ depth=16
     d.types.insert("u32".into(), TypeInfo::of::<u32>());
     let r = d.regions().unwrap();
     assert_eq!(r[0].sram_len, 384);
-    // 0x00..0xc0 are the fixed, lab and status words (rp1_proto::status).
-    assert_eq!(r[0].sram_offset, 0xc0);
+    // Fixed words, status and the startup mailbox precede declared regions.
+    assert_eq!(r[0].sram_offset, 0x100);
     assert_eq!(r[0].ddr_offset, 65536);
     let a = generate("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap();
     assert!(Note::parse(&a.note).is_ok());
@@ -568,8 +582,11 @@ depth=16
 }
 #[test]
 fn link_record_carries_host_irq_and_heartbeat() {
-    let d: Declaration =
-        toml::from_str("[proc0]\nheartbeat={period_ms=250}\n[proc1]\nhost_irq=true").unwrap();
+    let d: Declaration = toml::from_str(
+        "startup_doorbell=26\n[proc0]\nheartbeat={period_ms=250}\nwait_timer='ALARM1'\n\
+             [proc1]\nhost_irq=true",
+    )
+    .unwrap();
     d.validate().unwrap();
     let a = generate("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap();
     let note = Note::parse(&a.note).unwrap();
@@ -636,37 +653,37 @@ fn in_tree_declarations_have_stable_notes() {
         (
             "examples/dual-core/Cargo.toml",
             &[][..],
-            "b28a8ef7e4a771c2132b618f94b7d76fc58ababf38197385827b01b87246e05f",
+            "0ec02cb4393d126d6f2559aca98164a0a1fa63055dc51378940d81d6c0aa865f",
         ),
         (
             "lab/ping-firmware/profiles/default.toml",
             &[][..],
-            "281b534098fdbd8c997fa60bedf99a558614b63e9e9f622dc002a73e8e5f21be",
+            "0559cf6634118095aaa110845de1cb56dd47000066b16a041b9531ca393012f3",
         ),
         (
             "lab/ping-firmware/profiles/poll.toml",
             &[],
-            "dace074fa2a88c8d13786ce25eff7073aa5e44a63acebbb53da89841196b056f",
+            "eeb1635e0dc95ff3b9afa96d41a2f9ec9f9323a4869e3d5675ef8424fdcdfd0d",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &[],
-            "7922e1f59535b5954d5984999693b0d2f8eddb709d31abf893e33b49f1bd42b9",
+            "1e45aa3524670ab76cfe944f2b695fd7a4cb2508dde2b15dfcfc6b82ba3cfb0b",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &["i2c"],
-            "7922e1f59535b5954d5984999693b0d2f8eddb709d31abf893e33b49f1bd42b9",
+            "1e45aa3524670ab76cfe944f2b695fd7a4cb2508dde2b15dfcfc6b82ba3cfb0b",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &["spi", "proc1-wait"],
-            "e4daa8d3ea27e28651e5ef409c58cff6a41aef812ab2bcbdc02da3b10b739c90",
+            "4f89312a8a0c89f64e43f0a2f374d44807f86cfb3f58238e983c317fb9f0649e",
         ),
         (
             "lab/spi-parity/Cargo.toml",
             &[],
-            "a9f162bf5beb693ddb5cd36c86621792906a713fd15ffece91aa173216f2800b",
+            "49a8cdf0ef940be511e669ec3340e86b874b1d08ccecbb5a052eca6d1b840ba9",
         ),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -716,7 +733,13 @@ fn in_tree_declarations_have_stable_notes() {
 fn large_block_and_malformed_region() {
     let mut d: Declaration = toml::from_str(
         r#"
-link_wake = 'legacy'
+startup_doorbell = 25
+[proc0]
+wait_timer = "ALARM0"
+[proc1]
+host_irq = true
+doorbell = 27
+
 [[shm]]
 name="bulk"
 kind="block"
