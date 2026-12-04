@@ -250,6 +250,14 @@ impl<T, const PIN: u8, const CORE: u8> RingRx<T, crate::notify::TicketDoorbell<P
     pub fn retry_credit(&mut self) -> Result<bool, Error> {
         self.wake.retry_credit()
     }
+
+    /// Lab control only: with `readback == false`, later drains arm without the readback that
+    /// the protocol needs (`rp1_proto::shm::wake::Waiter::__arm_without_readback`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn __set_arm_readback(&mut self, readback: bool) {
+        self.wake.skip_arm_readback = !readback;
+    }
 }
 
 #[cfg(test)]

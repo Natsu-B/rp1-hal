@@ -474,6 +474,11 @@ impl RingPublisher {
         })?)
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn publish_without_head_readback(&mut self) -> Result<bool> {
+        Ok(self.publisher.publish(|| {})?)
+    }
+
     pub(crate) fn recover(&self) -> Result<bool> {
         Ok(self.publisher.needs_recovery_kick()?)
     }

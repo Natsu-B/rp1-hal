@@ -618,6 +618,8 @@ pub struct TicketDoorbell<const PIN: u8, const CORE: u8> {
     credit: Option<Publisher<Session, LiveSession>>,
     credit_pulse: Pulse,
     scope: Session,
+    #[cfg(feature = "test-hooks")]
+    pub(crate) skip_arm_readback: bool,
 }
 
 impl<const PIN: u8, const CORE: u8> TicketDoorbell<PIN, CORE> {
@@ -643,6 +645,8 @@ impl<const PIN: u8, const CORE: u8> TicketDoorbell<PIN, CORE> {
             credit,
             credit_pulse: Pulse::default(),
             scope,
+            #[cfg(feature = "test-hooks")]
+            skip_arm_readback: false,
         })
     }
 
@@ -750,7 +754,15 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for TicketDoorbell<PIN, CORE> {
                 ticket.cancel().map_err(reset)?;
             }
             if !ticket.is_armed() {
-                ticket.arm().map_err(reset)?;
+                #[cfg(feature = "test-hooks")]
+                let armed = if self.skip_arm_readback {
+                    ticket.__arm_without_readback()
+                } else {
+                    ticket.arm()
+                };
+                #[cfg(not(feature = "test-hooks"))]
+                let armed = ticket.arm();
+                armed.map_err(reset)?;
                 if ring.available() != 0 {
                     continue;
                 }

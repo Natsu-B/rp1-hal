@@ -148,6 +148,20 @@ impl<S: Copy + Eq, F: Fn() -> Result<S, SessionError>> Waiter<S, F> {
         Ok(())
     }
 
+    /// Lab control only: [`Self::arm`] without the readback of the arm store that the
+    /// protocol needs.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn __arm_without_readback(&mut self) -> Result<(), SessionError> {
+        check(self.scope, (self.live)())?;
+        let seq = load(self.words.seq);
+        self.arm = next_ticket(self.arm, seq, self.acked, LAST_TICKET);
+        barrier();
+        unsafe { st(self.words.arm, 0, self.arm.to_le()) };
+        self.armed = true;
+        Ok(())
+    }
+
     /// Whether this handle owns an active ticket.
     pub fn is_armed(&self) -> bool {
         self.armed

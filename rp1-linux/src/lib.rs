@@ -1110,10 +1110,14 @@ impl<T: Message> RingTx<T> {
     pub fn __send_without_readback(&mut self, value: &T) -> Result<()> {
         self.session.check()?;
         self.inner.push(value)?;
-        if let Some(doorbell) = &self.doorbell
-            && self.inner.__reader_asleep_without_readback()
-        {
-            doorbell.ring();
+        if let Some(doorbell) = &self.doorbell {
+            if let Some(publisher) = &mut self.publisher {
+                if publisher.publish_without_head_readback()? {
+                    doorbell.ring_flushed();
+                }
+            } else if self.inner.__reader_asleep_without_readback() {
+                doorbell.ring();
+            }
         }
         Ok(())
     }
