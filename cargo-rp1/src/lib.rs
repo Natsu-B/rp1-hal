@@ -1354,8 +1354,10 @@ fn table_successors(
 }
 
 /// The entries of a branch table that `mov pc, register` enters, if the edge into the
-/// instruction carries [`Fact::BranchTable`] for that register.
+/// instruction carries [`Fact::BranchTable`] for that register. Only MOV: `add pc, register`
+/// adds the PC itself and lands elsewhere.
 fn branch_table_successors(
+    op: &str,
     parts: &[&str],
     fact: Option<Fact>,
     by_address: &BTreeMap<u32, usize>,
@@ -1369,8 +1371,8 @@ fn branch_table_successors(
     else {
         return None;
     };
-    match parts {
-        [pc, target] if reg(pc) == Some(15) && reg(target) == Some(register) => {}
+    match (op, parts) {
+        ("mov", [pc, target]) if reg(pc) == Some(15) && reg(target) == Some(register) => {}
         _ => return None,
     }
     (first..=last)
@@ -1596,7 +1598,8 @@ fn propagate(
                     }
                 }
                 Flow::Computed if !permissive => {
-                    if let Some(targets) = branch_table_successors(&parts, facts_at[i], &by_address)
+                    if let Some(targets) =
+                        branch_table_successors(op, &parts, facts_at[i], &by_address)
                     {
                         successors = targets;
                     } else {
@@ -2066,9 +2069,11 @@ mod tests {
         let shared = text.replace("1004: movt r1, #0x1000", "1004: movt r1, #0x2000");
         let unbounded = text.replace("100a: bhi 1020", "100a: nop");
         let scaled = text.replace("lsl #2", "lsl #1");
+        // ADD adds the PC (0x1018) to the register: not the table's entries.
+        let added = text.replace("1014: mov pc, r4", "1014: add pc, r4");
         // A path that reaches the `mov pc` without the scaled index.
         let entered = text.replace("1018: b.w 102c", "1018: b.w 1030") + "\n1030: b.w 1014";
-        for rejected in [&shared, &unbounded, &scaled, &entered] {
+        for rejected in [&shared, &unbounded, &scaled, &added, &entered] {
             let error = check_exclusives(rejected, |_| None)
                 .unwrap_err()
                 .to_string();
