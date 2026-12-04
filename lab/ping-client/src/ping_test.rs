@@ -35,7 +35,7 @@ pub fn run(args: &[String]) -> Result<()> {
             );
         }
     };
-    let strict = mode == "wake";
+    let wake_probes = mode == "wake";
     let irq = match mode.as_str() {
         "irq" | "wake" => true,
         "poll" => false,
@@ -44,13 +44,9 @@ pub fn run(args: &[String]) -> Result<()> {
     if std::env::var_os("RP1_PING_MLOCK").as_deref() == Some("1".as_ref()) {
         rtt_trace::lock_memory()?;
     }
-    check_note(irq, strict)?;
+    check_note(irq)?;
     let opened = Instant::now();
-    let fw = if strict {
-        Firmware::open()
-    } else {
-        Firmware::open_legacy()
-    }?;
+    let fw = Firmware::open()?;
     if step == "status" {
         let status = fw.status()?;
         println!("PING_STATUS pcie={:?} shm={:?}", status.pcie, status.shm);
@@ -76,7 +72,7 @@ pub fn run(args: &[String]) -> Result<()> {
         println!("PING_READY mode={mode} generation={generation}");
         return Ok(());
     }
-    if strict {
+    if wake_probes {
         match (step.as_str(), nonce) {
             ("restart-full", Some(nonce)) => return restart::full(&fw, nonce, false),
             ("restart-seed", Some(nonce)) => return restart::full(&fw, nonce, true),
@@ -86,36 +82,36 @@ pub fn run(args: &[String]) -> Result<()> {
             _ => {}
         }
     }
-    if strict && matches!(step.as_str(), "idle" | "idle60") {
+    if wake_probes && matches!(step.as_str(), "idle" | "idle60") {
         return idle(&fw, if step == "idle" { 11 } else { 62 });
     }
-    if strict && step == "burst-idle" {
+    if wake_probes && step == "burst-idle" {
         return burst_idle(&fw);
     }
-    if strict && matches!(step.as_str(), "drop" | "proc0-panic") {
+    if wake_probes && matches!(step.as_str(), "drop" | "proc0-panic") {
         return dropped(&fw, step == "proc0-panic");
     }
-    if strict && step == "backpressure" {
+    if wake_probes && step == "backpressure" {
         return backpressure(&fw);
     }
-    if strict && step == "credit" {
+    if wake_probes && step == "credit" {
         return credit(&fw);
     }
-    if strict && step == "credit-edges" {
+    if wake_probes && step == "credit-edges" {
         return credit_edges(&fw);
     }
-    if strict && step == "credit-drop" {
+    if wake_probes && step == "credit-drop" {
         return credit_drop(&fw);
     }
-    if strict && step == "full-idle" {
+    if wake_probes && step == "full-idle" {
         return full_idle(&fw);
     }
-    if strict && step == "wait-api" {
+    if wake_probes && step == "wait-api" {
         return wait_client::run(fw);
     }
     let mut client = fw.client("ping")?;
     match step.as_str() {
-        "reopen" if strict => {
+        "reopen" if wake_probes => {
             let mut bytes = [0; 4];
             std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
             let nonce = u32::from_ne_bytes(bytes) & !commands::DELAY;
@@ -128,9 +124,9 @@ pub fn run(args: &[String]) -> Result<()> {
                 return Err(format!("reopened nonce took {elapsed_ns} ns").into());
             }
         }
-        "load" if strict => load::run(&mut client)?,
-        "rtt" if strict => strict_rtt(&mut client, 1_000)?,
-        "gpio-rtt" if strict => {
+        "load" if wake_probes => load::run(&mut client)?,
+        "rtt" if wake_probes => strict_rtt(&mut client, 1_000)?,
+        "gpio-rtt" if wake_probes => {
             let before = client.call(&commands::GPIO_IRQ_COUNT, CALL_TIMEOUT)?;
             strict_rtt(&mut client, 1_000)?;
             let after = client.call(&commands::GPIO_IRQ_COUNT, CALL_TIMEOUT)?;
@@ -140,7 +136,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 return Err("expected ten physical GPIO edges and no missed link wake".into());
             }
         }
-        "gpio-latency" | "gpio-coincident" if strict => {
+        "gpio-latency" | "gpio-coincident" if wake_probes => {
             let command = if step == "gpio-latency" {
                 commands::GPIO_LATENCY
             } else {
@@ -160,8 +156,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 client.wait_stats().deadline_checks
             );
         }
-        "rtt-10k" if strict => strict_rtt(&mut client, 10_000)?,
-        "reference" if !strict => strict_rtt(&mut client, 1_000)?,
+        "rtt-10k" if wake_probes => strict_rtt(&mut client, 10_000)?,
         "rtt" => rtt(&mut client, ROUNDS, &format!(" mode={mode}"))?,
         "late" => {
             let before = client.call(&commands::COUNT, CALL_TIMEOUT)?;
@@ -188,7 +183,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 "PING_LATE mode={mode} n={ROUNDS} injected={injected} timed_out={injected} replied={replied} wrong=0 failed=0"
             );
         }
-        "panic" | "stop" | "fault" if strict => {
+        "panic" | "stop" | "fault" if irq && (wake_probes || step == "panic") => {
             let (request, expected) = match step.as_str() {
                 "panic" => (commands::PANIC, CoreState::Panicked),
                 "fault" => (commands::FAULT, CoreState::Fault),
@@ -205,48 +200,32 @@ pub fn run(args: &[String]) -> Result<()> {
             else {
                 return Err(format!("expected proc1 terminal after {us} us: {result:?}").into());
             };
-            let stats = client.wait_stats();
-            println!(
-                "PING_PEER_DOWN core=1 state={state:?} reason={reason} elapsed_us={us} sleeps={} deadline_checks={}",
-                stats.sleeps, stats.deadline_checks
-            );
             if state != expected || us > 15_000 {
                 return Err(format!(
                     "expected {expected:?} within 15000 us, got {state:?} at {us} us"
                 )
                 .into());
             }
-        }
-        "panic" if irq => {
-            let start = Instant::now();
-            let result = client.call(&commands::PANIC, CALL_TIMEOUT);
-            let elapsed = start.elapsed();
-            if !matches!(
-                result,
-                Err(Error::PeerDown(PeerDown::Terminal {
-                    core: 1,
-                    state: CoreState::Panicked,
-                    ..
-                }))
-            ) || elapsed > Duration::from_millis(15)
-            {
-                return Err(format!("panic detection failed after {elapsed:?}: {result:?}").into());
+            if wake_probes {
+                let stats = client.wait_stats();
+                println!(
+                    "PING_PEER_DOWN core=1 state={state:?} reason={reason} elapsed_us={us} sleeps={} deadline_checks={}",
+                    stats.sleeps, stats.deadline_checks
+                );
+            } else {
+                println!("PING_PEER_DOWN core=1 state=Panicked elapsed_us={us}");
             }
-            println!(
-                "PING_PEER_DOWN core=1 state=Panicked elapsed_us={}",
-                elapsed.as_micros()
-            );
         }
         _ => return Err("invalid test step".into()),
     }
     Ok(())
 }
 
-fn check_note(irq: bool, strict: bool) -> Result<()> {
+fn check_note(irq: bool) -> Result<()> {
     let bytes = std::fs::read("/sys/firmware/devicetree/base/rp1-firmware/rp1,note")?;
     let note = Note::parse(&bytes).map_err(Error::from)?;
-    if (note.version() == rp1_proto::note::LINK_WAKE_VERSION) != strict {
-        return Err("NOTE version differs from the test mode".into());
+    if note.version() != rp1_proto::note::LINK_WAKE_VERSION {
+        return Err("expected NOTE v3".into());
     }
 
     let link =

@@ -30,7 +30,7 @@ echo "bundle of $(cat "$elf")" > "$2/rp1-bundle.img"
 STUB
 printf '#!/bin/sh\necho rustc\n' > bin/rustc
 chmod +x target/debug/cargo-rp1 bin/rustc
-for pkg in i2c-target i2c-parity peripherals dual-core startup-probes legacy; do
+for pkg in i2c-target i2c-parity peripherals dual-core startup-probes; do
     echo "elf $pkg" > "images/$pkg.elf"
 done
 echo loader > images/rp1boot.img
@@ -57,7 +57,7 @@ diag=$(run env MODE=diagnostic | tail -1)
 test -s "$diag/INPUTS.sha256"
 sleep 1.1
 reused=$(run env MODE=acceptance REUSE_PACKAGES="$diag" | tail -1)
-cmp "$diag/packages/legacy/SHA256SUMS" "$reused/packages/legacy/SHA256SUMS"
+cmp "$diag/packages/startup-probes/SHA256SUMS" "$reused/packages/startup-probes/SHA256SUMS"
 sleep 1.1
 
 # A hard-linked package file belongs to both campaigns, so each case restores its own change.

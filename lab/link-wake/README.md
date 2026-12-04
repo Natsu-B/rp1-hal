@@ -31,17 +31,11 @@ doorbell or terminal event. IRQ53 signals loss, and the fixture has no
 automatic transition back to Up or dedicated retry event.
 Start from a cold boot with old writers and posted accesses drained.
 
-A legacy executable needs the matching schema-2 boot set. With the
-`ping-client`, run
-`lab/ping/legacy-launch.sh ./ping-client --legacy irq ./old-client`. The launcher
-waits for Ready, releases its mappings and then executes the client.
-
 ## Startup storage
 
 **STATIC.** V3 clears the exported header and region storage, including
 alignment padding, before publishing Ready. The ATU still maps the full
-reservation. Schema-2 initialization and the legacy launcher retain the
-full clear. DDR store width remains a separate follow-up.
+reservation.
 
 **HW · 2026-11-29.** The default layout's DDR fill took 17.661 ms, about
 22.6 ms less than the matched full-reservation fill. Fill time scales with
@@ -64,8 +58,8 @@ by about 0.2 µs. The paired credit exemption removed the slow mode.
 [real-time client settings](../../examples/linux-ping/README.md#real-time-rpc-clients-on-cm5).
 `ping-client` locks its memory with `RP1_PING_MLOCK=1`. `lab/ping/rtt-observe.sh`
 records the scheduler, affinity, memory lock, and events observed around RTTs
-above 25 µs. Pass `wake rtt` for ABI v3 and `irq reference` for ABI v2. Set
-`RP1_RTT_RT=1` to run either probe under the real-time configuration after
+above 25 µs. Pass `wake rtt`. Set
+`RP1_RTT_RT=1` to run the probe under the real-time configuration after
 applying the boot and IRQ settings.
 
 For the 1 kHz control and image-load fixture, build `ping-firmware`

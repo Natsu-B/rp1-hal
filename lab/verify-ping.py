@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify one cold boot of the ping-firmware legacy ping test from raw UART captures."""
+"""Verify one cold boot of the ping-firmware IRQ or poll test from raw UART captures."""
 import argparse
 from pathlib import Path
 import re
@@ -52,9 +52,7 @@ def verify(uart0, uart10, mode, bundle, client_sha, previous_boot=None):
     boot_id = begin[1]
     if boot_id == previous_boot:
         raise ValueError("poll run reused the IRQ boot id")
-    wanted = {"rp1:link", "rp1:header", "rp1:ping-dn", "rp1:ping-up"}
-    if mode == "irq":
-        wanted |= {"rp1:irq", "rp1:doorbell"}
+    wanted = {"rp1:link", "rp1:header", "rp1:ping-dn", "rp1:ping-up", "rp1:irq", "rp1:doorbell"}
     if not wanted.issubset({m[1] for line in console[cursor:]
                             if (m := re.fullmatch(r"PING_UIO (\S+) /dev/uio\d+", line))}):
         raise ValueError("missing required UIO nodes")

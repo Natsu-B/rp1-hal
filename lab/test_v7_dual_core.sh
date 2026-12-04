@@ -20,9 +20,10 @@ gate=$scratch/v7-dual-core.sh
 test "$("$gate")" = 'ping 1000
 ping --channel
 status --health 2200'
-test "$("$gate" --legacy)" = 'ping --legacy 1000
-ping --legacy --channel
-status --health 2200'
+rc=0
+result=$("$gate" --unknown 2>/dev/null) || rc=$?
+test "$rc" = 2
+test -z "$result"
 
 rc=0
 result=$(PING_RC=1 "$gate") || rc=$?

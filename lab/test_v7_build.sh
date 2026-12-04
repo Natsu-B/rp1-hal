@@ -21,7 +21,7 @@ case "$1 ${2:-}" in
         while [[ $1 != -p ]]; do shift; done
         mkdir -p "$target/thumbv7m-none-eabi/release"
         # The content names the package and features, as two ELFs of one package would differ.
-        echo "$*" | sed "${SAME_IMAGE:+s/ --features.*//}" > "$target/thumbv7m-none-eabi/release/$2"
+        echo "${SAME_IMAGE:-$*}" > "$target/thumbv7m-none-eabi/release/$2"
         ;;
     'rp1 check') [[ -z ${FAIL_CHECK:-} || $3 != *"$FAIL_CHECK"* ]] ;;
     build*)
@@ -58,23 +58,21 @@ reject() {
 build=$lab/v7/build.sh package=$lab/v7/package.sh
 bash "$build" "$scratch/out" i2c-target >/dev/null
 grep -qx -- '-p ping-firmware --target thumbv7m-none-eabi --release' "$scratch/out/startup-probes.elf"
-grep -qx -- '-p ping-firmware .* --features legacy' "$scratch/out/legacy.elf"
 grep -qx -- '-p dual-core --target thumbv7m-none-eabi --release' "$scratch/out/dual-core.elf"
 test -f "$scratch/out/i2c-target.elf"
 head=$(git rev-parse HEAD)
-for label in dual-core startup-probes legacy peripherals i2c-target; do
+for label in dual-core startup-probes peripherals i2c-target; do
     grep -q -- "check $scratch/out/$label.elf --require-source $head" "$scratch/cargo.log"
 done
-grep -q -- 'legacy.elf .* --require-schema 2 --require-link-irq$' "$scratch/cargo.log"
 for label in dual-core startup-probes; do
     grep -q -- "$label.elf .* --require-schema 3 --require-link-wake" "$scratch/cargo.log"
 done
 bash "$package" "$scratch/out" "$scratch/sets" >/dev/null
-test "$(cat "$scratch/sets/"*/BUNDLE-ID | sort -u | wc -l)" = 4
+test "$(cat "$scratch/sets/"*/BUNDLE-ID | sort -u | wc -l)" = 3
 (cd "$scratch/sets" && sha256sum --strict --quiet -c INPUTS.sha256)
 
 # Failures leave no output behind.
-reject env FAIL_CHECK=legacy bash "$build" "$scratch/bad"
+reject env FAIL_CHECK=startup-probes bash "$build" "$scratch/bad"
 test ! -e "$scratch/bad"
 reject env SAME_IMAGE=1 bash "$build" "$scratch/bad"
 grep -q 'two labels hold the same image' "$scratch/reject.log"

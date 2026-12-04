@@ -49,7 +49,7 @@ prepare_package() {
     disk
     case "$pkg" in
         i2c-target|i2c-parity|peripherals) template=$templates/peripherals/boot;;
-        dual-core|startup-probes|legacy) template=$templates/dual-core/boot;;
+        dual-core|startup-probes) template=$templates/dual-core/boot;;
     esac
     dest=$campaign/packages/$pkg
     mkdir "$dest"
@@ -80,7 +80,7 @@ prepare_package() {
     awk 'NR == 1 { print substr($2, 1, 16) }' "$dest/boot/manifest.txt" > "$dest/BUNDLE-ID"
 }
 
-packages=(i2c-target i2c-parity peripherals dual-core startup-probes legacy)
+packages=(i2c-target i2c-parity peripherals dual-core startup-probes)
 if [[ -n ${REUSE_PACKAGES:-} ]]; then
     [[ "$mode" == acceptance && $(cat "$REUSE_PACKAGES/MODE") == diagnostic ]]
     cmp "$REUSE_PACKAGES/source.txt" "$campaign/source.txt"

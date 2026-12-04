@@ -149,18 +149,18 @@ run_peripherals() {
     python3 "$campaign/verify-v7.py" peripherals "$log" | tee "$log/verify.txt"
 }
 run_dual_core() {
-    local package=$2 note=$3 client_option=${4:+ $4}
+    local package=$2
     log=$campaign/$1
     start
     boot
-    identity "$(id_of "$package")" "$note"
+    identity "$(id_of "$package")"
     console 20 'if ! grep -qx rp1:link /sys/class/uio/uio*/name 2>/dev/null; then modprobe uio_pdrv_genirq of_id=generic-uio; fi && cat /sys/class/uio/uio*/name' uio
     console 20 "cd '$guest' && sha256sum linux-ping linux-status" client-hashes
     rg '^[0-9a-f]{64}  ' "$log/client-hashes.txt" > "$log/client-hashes.sha256"
     cmp "$campaign/CLIENTS.sha256" "$log/client-hashes.sha256"
     python3 "$campaign/verify-v7.py" wait-open "$log" | tee "$log/open-allowed.txt"
-    console 35 "timeout 30s '$guest/linux-ping'$client_option 1000" rpc
-    console 20 "timeout 15s '$guest/linux-ping'$client_option --channel" channel
+    console 35 "timeout 30s '$guest/linux-ping' 1000" rpc
+    console 20 "timeout 15s '$guest/linux-ping' --channel" channel
     console 15 "timeout 10s '$guest/linux-status' --health 2200" status
     kernel_clean
     stop
@@ -309,11 +309,9 @@ fi
 for package in dual-core startup-probes; do
     deploy "$package"
     for ordinal in "${ordinals[@]}"; do
-        run_dual_core "v7-$package-$ordinal" "$package" 3
+        run_dual_core "v7-$package-$ordinal" "$package"
     done
 done
-deploy legacy
-run_dual_core v7-legacy legacy 2 --legacy
 if [[ "$MODE" == acceptance ]]; then
     deploy i2c-parity
     run_parity

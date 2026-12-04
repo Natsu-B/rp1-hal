@@ -98,6 +98,7 @@ jobs:
           - { package: dual-core, budget: dual-core }
           # The lab images below build ping-firmware and keep the dual-core row names.
           - { package: dual-core, crate: ping-firmware, name: startup-probes }
+          - { package: dual-core, crate: ping-firmware, name: ping-test, features: --features ping-test }
           - { package: dual-core, crate: ping-firmware, name: link-wake, features: --features link-wake }
           - { package: dual-core, crate: ping-firmware, name: ping-control, features: --features ping-control }
           - { package: dual-core, crate: ping-firmware, name: ping-control-local, features: --features ping-control-local }
@@ -106,9 +107,7 @@ jobs:
           - { package: dual-core, crate: ping-firmware, name: gpio-link-p3, features: --features gpio-link-test, gpio_priority: '3' }
           - { package: dual-core, crate: ping-firmware, name: gpio-link-p4, features: --features gpio-link-test, gpio_priority: '4' }
           - { package: dual-core, crate: ping-firmware, name: custom-doorbell-link, features: --features custom-link-test }
-          - { package: dual-core, crate: ping-firmware, name: legacy, features: --features legacy, schema: '2' }
-          - { package: dual-core, crate: ping-firmware, name: legacy-ping-test, features: '--features legacy,ping-test', schema: '2' }
-          - { package: dual-core, crate: ping-firmware, name: ping-poll, features: --features ping-poll, schema: '2' }
+          - { package: dual-core, crate: ping-firmware, name: ping-poll, features: --features ping-poll }
           - { package: dual-core, crate: ping-firmware, name: baseline-irq, features: --features baseline-irq }
           - { package: dual-core, crate: ping-firmware, name: baseline-poll, features: --features baseline-poll }
           - { package: peripherals, budget: peripherals }

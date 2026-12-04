@@ -18,7 +18,7 @@ trap 'rc=$?; if ((rc)); then rm -r -- "$out"; fi' EXIT
 # Linux owns UART1 except in the peripherals image.
 fdtoverlay -i "$stock/bcm2712-rpi-cm5l-cm5io.dtb" -o "$out/board.dtb" "$stock/overlays/bcm2712d0.dtbo"
 fdtoverlay -i "$out/board.dtb" -o "$out/uart1-board.dtb" "$stock/overlays/uart1-pi5.dtbo"
-for label in dual-core startup-probes legacy peripherals; do
+for label in dual-core startup-probes peripherals; do
     uart1=1 board=$out/uart1-board.dtb
     if [[ $label == peripherals ]]; then
         uart1=0 board=$out/board.dtb

@@ -30,11 +30,11 @@ class Matrix(unittest.TestCase):
         text = CI.read_text()
         check(text)
         named = {(row["package"], row.get("name")): row for row in rows(text)}
-        self.assertEqual(named["dual-core", "legacy-ping-test"]["features"], "--features legacy,ping-test")
+        self.assertEqual(named["dma-irq-parity", "proc0-recovery"]["features"], "--features proc0,recovery")
 
     def test_an_unquoted_comma_fails(self):
-        text = CI.read_text().replace("'--features legacy,ping-test'", "--features legacy,ping-test")
-        with self.assertRaisesRegex(ValueError, "ping-test"):
+        text = CI.read_text().replace("'--features proc0,recovery'", "--features proc0,recovery")
+        with self.assertRaisesRegex(ValueError, "recovery"):
             check(text)
 
 

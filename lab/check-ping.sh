@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run on the initramfs console after cold booting a ping-firmware bundle.
-# Mode irq needs --features legacy,ping-test and mode poll needs --features ping-poll.
+# Mode irq needs --features ping-test and mode poll needs --features ping-poll.
 export PATH=/bin
 mode=$1 bundle=$2 client_sha=$3
 case "$mode" in irq|poll) ;; *) exit 2 ;; esac
@@ -32,10 +32,7 @@ run() (
 
     insmod /bin/uio.ko
     insmod /bin/uio_pdrv_genirq.ko of_id=generic-uio
-    required='rp1:link rp1:header rp1:ping-dn rp1:ping-up'
-    if [ "$mode" = irq ]; then
-        required="$required rp1:doorbell rp1:irq"
-    fi
+    required='rp1:link rp1:header rp1:ping-dn rp1:ping-up rp1:doorbell rp1:irq'
     seen=
     for node in /sys/class/uio/uio*; do
         name=$(cat "$node/name")

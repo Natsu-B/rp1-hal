@@ -15,13 +15,11 @@ bench = false
 [features]
 # Delayed replies and the proc1 panic request.
 ping-test = ["rp1-rt/test-hooks"]
-# Polling comparison without a doorbell.
+# Polled endpoints with IRQ startup.
 ping-poll = ["ping-test"]
 # V7 idle/wake probe, with an explicit polling comparison.
 baseline-irq = []
 baseline-poll = ["baseline-irq"]
-# Legacy wire used by the lab launcher.
-legacy = []
 # Link-wake probes.
 link-wake = ["ping-test"]
 # Link coexistence fixtures.

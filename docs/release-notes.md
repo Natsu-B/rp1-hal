@@ -2,6 +2,11 @@
 
 STATIC
 
+- **Breaking. STATIC.** The V7 lab uses NOTE 3 `startup-probes` for the startup checks
+  and the NOTE 3 `ping-test` image for delayed replies and terminal states. The NOTE 2
+  ping firmware profile and launcher are removed. The v3 polling comparison still uses
+  the `ping-poll` feature.
+
 - **Breaking. STATIC.** DMA declarations generate `rp1::DmaChannel<N>` and
   `rp1::DmaMode` for their owner core. The controller owns the IRQ binding.
 

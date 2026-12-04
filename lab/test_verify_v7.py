@@ -152,11 +152,9 @@ class V7Fixtures(unittest.TestCase):
     def test_each_image_passes_only_its_own_row(self):
         self.passes("dual-core", EXAMPLE)
         self.passes("startup-probes", PROBED)
-        self.passes("legacy", PROBED)
         self.rejects("dual-core", PROBED, "another image")
         self.rejects("dual-core", PROBES + EXAMPLE, "another image")
-        for fixture in ("startup-probes", "legacy"):
-            self.rejects(fixture, EXAMPLE, "found 0")
+        self.rejects("startup-probes", EXAMPLE, "found 0")
 
     def test_every_probe_is_required_once_and_in_order(self):
         for line in PROBES.splitlines(keepends=True):
@@ -194,8 +192,7 @@ class V7Fixtures(unittest.TestCase):
     def test_start_up_lines_precede_the_first_tick(self):
         tick = "proc0 tick 18\n"
         early = PLAT + tick + PROBES + LINK.replace(tick, "")
-        for fixture in ("startup-probes", "legacy"):
-            self.rejects(fixture, early, "a tick came before 'proc0 ready")
+        self.rejects("startup-probes", early, "a tick came before 'proc0 ready")
         *probes, last = PROBES.splitlines(keepends=True)
         self.rejects("startup-probes", PLAT + "".join(probes) + tick + last + LINK,
                      "a tick came before 'proc1 temp_mc")
@@ -337,13 +334,13 @@ class V7Fixtures(unittest.TestCase):
     def test_every_fixture_rejects_hard_fault(self):
         fault = "HardFault"
         self.peripherals_fail(CUT + [(CUT[-1][0], (fault + "\n").encode())], "fault marker")
-        for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED), ("legacy", PROBED)):
+        for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED)):
             self.rejects(fixture, uart0 + fault + "\n", "fault marker")
 
     def test_fault_detection_still_rejects_panicked_lines(self):
         message = "proc0 panicked at example.rs:42\n"
         self.peripherals_fail(CUT + [(CUT[-1][0], message.encode())], "fault marker")
-        for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED), ("legacy", PROBED)):
+        for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED)):
             self.rejects(fixture, uart0 + message, "fault marker")
 
     def test_probe_before_platform_init_counts_as_duplicate(self):

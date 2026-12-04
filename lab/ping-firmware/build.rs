@@ -2,40 +2,36 @@ use rp1_build::metadata::TypeInfo;
 use std::path::Path;
 
 fn main() {
-    let legacy = cfg!(any(feature = "legacy", feature = "ping-poll"));
-    let lab_startup_poll = cfg!(any(
-        feature = "ping-test",
-        feature = "baseline-irq",
-        feature = "gpio-link-test",
-        feature = "custom-link-test"
-    )) && !cfg!(feature = "legacy");
+    let poll = cfg!(feature = "ping-poll");
+    let probe = cfg!(feature = "ping-test") && !poll;
+    let gpio = cfg!(feature = "gpio-link-test");
+    let custom = cfg!(feature = "custom-link-test");
+    let baseline = cfg!(feature = "baseline-irq");
+    let managed_startup = !(probe || poll || baseline || gpio || custom);
     for (name, enabled) in [
-        ("irq_link", !legacy),
-        ("managed_startup", !lab_startup_poll),
-        ("irq_default", !legacy && !cfg!(feature = "ping-test")),
-        ("legacy_irq", legacy && !cfg!(feature = "ping-poll")),
+        ("managed_startup", managed_startup),
+        ("irq_default", !probe && !poll),
+        ("wake_probe", probe),
     ] {
         println!("cargo::rustc-check-cfg=cfg({name})");
         if enabled {
             println!("cargo::rustc-cfg={name}");
         }
     }
-    let gpio = cfg!(feature = "gpio-link-test");
-    let custom = cfg!(feature = "custom-link-test");
-    let probe = cfg!(feature = "ping-test");
-    let baseline = cfg!(feature = "baseline-irq");
     assert!(
-        !(gpio && custom)
-            && (!(gpio || custom) || !(legacy || probe))
-            && (!legacy || !cfg!(feature = "link-wake"))
-            && (!baseline || !(gpio || custom || legacy || probe)),
+        [gpio, custom, poll, probe, baseline]
+            .into_iter()
+            .filter(|&selected| selected)
+            .count()
+            <= 1
+            && !(poll && cfg!(feature = "link-wake")),
         "select one link profile"
     );
     let manifest = if gpio {
         "profiles/wake-gpio.toml"
     } else if custom {
         "profiles/wake-custom.toml"
-    } else if probe && !legacy {
+    } else if probe {
         assert!(
             !cfg!(all(
                 feature = "ping-control-local",
@@ -58,10 +54,8 @@ fn main() {
         } else {
             "profiles/wake.toml"
         }
-    } else if cfg!(feature = "ping-poll") {
+    } else if poll {
         "profiles/poll.toml"
-    } else if cfg!(feature = "legacy") {
-        "profiles/legacy.toml"
     } else if cfg!(feature = "baseline-poll") {
         "profiles/baseline-poll.toml"
     } else {

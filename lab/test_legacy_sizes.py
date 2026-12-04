@@ -25,7 +25,7 @@ class Trials(unittest.TestCase):
     def test_every_legacy_manifest_is_measured(self):
         measured = {image.manifest for image in tool.IMAGES}
         self.assertEqual(set(tool.legacy_manifests(REPO)), measured)
-        self.assertEqual(len(measured), 16)
+        self.assertEqual(len(measured), 14)
 
     def test_migrated_manifests_meet_the_v3_link_rules(self):
         for manifest in tool.legacy_manifests(REPO):
@@ -133,20 +133,12 @@ class Trial(unittest.TestCase):
                 tool.main()
         self.assertEqual(seen, [work])
 
-    def test_ci_legacy_builds_are_all_measured(self):
+    def test_ping_ci_expects_note_three(self):
         ci = (REPO / ".github/workflows/ci.yml").read_text()
-        wanted = set()
-        for line in ci.splitlines():
-            m = re.search(r"crate: ping-firmware,.*features: '?--features ([\w,-]+)'?,.*schema: '2'", line)
-            if m and "legacy" in m[1].split(","):
-                wanted.add(frozenset(m[1].split(",")))
-        self.assertIn(frozenset({"legacy", "ping-test"}), wanted)
-        measured = {
-            frozenset(i.args[1].split(","))
-            for i in tool.IMAGES
-            if i.manifest.endswith("profiles/legacy.toml")
-        }
-        self.assertEqual(wanted, measured)
+        ping = [line for line in ci.splitlines() if "crate: ping-firmware," in line]
+        self.assertTrue(any("name: ping-test," in line for line in ping))
+        self.assertTrue(any("name: ping-poll," in line for line in ping))
+        self.assertFalse(any(re.search(r"schema: ['\"]?2", line) for line in ping))
 
     def test_the_shm_firmware_trial_waits_for_the_v3_request_only(self):
         text = (REPO / "lab/shm-firmware/src/main.rs").read_text()
@@ -212,7 +204,7 @@ class Parsing(unittest.TestCase):
             self.assertEqual(len(cells), tool.HEADER.splitlines()[0].count("|") - 1)
 
     def test_another_image_is_no_migration_cost(self):
-        other = next(i for i in tool.IMAGES if i.package == "ping-firmware")
+        other = tool.Image("comparison.toml", "fw", v3_args=())
         small = {"image": 40000, "isram": 8000, "dsram": 4000, "stack": 564}
         large = dict(small, image=46856, isram=8100)
         cells = [c.strip() for c in tool.row(other, small, large).split("|")[1:-1]]

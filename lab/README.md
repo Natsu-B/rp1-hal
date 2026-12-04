@@ -640,11 +640,11 @@ button sequence brings it back.
 
 ### V7 dual-core gate
 
-STATIC: [`v7/build.sh`](v7/build.sh) builds four images from a clean checkout and pins each
+STATIC: [`v7/build.sh`](v7/build.sh) builds three images from a clean checkout and pins each
 ELF. `dual-core` and `peripherals` are the examples. `startup-probes` is `ping-firmware` without
-features and `legacy` is `ping-firmware` with `legacy`. It checks the source commit and schema
-in each NOTE and rejects two labels with one image. [`v7/package.sh`](v7/package.sh) bundles
-them and compares the packaged ELFs with the pinned ones.
+features. The builder checks the source commit and NOTE schema and rejects two labels with
+one image. [`v7/package.sh`](v7/package.sh) bundles them and compares the packaged ELFs with
+the pinned ones.
 
 ```sh
 bash lab/v7/build.sh "$IMAGES"
@@ -657,11 +657,10 @@ The verifier judges only the UART0 chunks the capture received after `force-boot
 after the power-on. The previous image keeps printing until the power cut, which can break
 off a line. A capture without that event or without a receive time for every byte fails.
 Stage `ping/v7-dual-core.sh`, `linux-ping` and `linux-status` from the same checkout
-in one guest directory. Run the gate with no arguments for the default v3 wire.
+in one guest directory. Run the gate with no arguments.
 It checks 1,000 RPCs, a channel nonce echo and both cores' status over 2.2 s.
-For the legacy row run the gate with `--legacy`.
 
-The startup-probes and legacy rows add the per-core `.bss` and `.data` checks, a two-byte
+The startup-probes row adds the per-core `.bss` and `.data` checks, a two-byte
 SPI0 read and an ADC0 temperature read through IRQ/WFE waits, I²C1 initialization on
 proc1 and an ISRAM call. The verifier requires each of these UART0 lines exactly once, in this
 order, before the link opens. The SPI bytes identify no device. The dual-core row rejects them.

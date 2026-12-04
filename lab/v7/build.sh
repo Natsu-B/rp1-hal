@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the V7 images from a clean checkout into a new directory and pin each ELF.
 # usage: build.sh OUT [extra firmware package]...
-# dual-core is the example. startup-probes and legacy are ping-firmware.
+# dual-core is the example. startup-probes is ping-firmware.
 set -Eeuo pipefail
 out=$(realpath -m -- "${1:?usage: build.sh OUT [extra firmware package]...}")
 shift
@@ -23,7 +23,6 @@ image() {
 }
 image dual-core dual-core '--require-schema 3 --require-link-wake --budget budgets.toml dual-core'
 image startup-probes ping-firmware '--require-schema 3 --require-link-wake'
-image legacy ping-firmware '--require-schema 2 --require-link-irq' --features legacy
 image peripherals peripherals '--require-schema 3 --budget budgets.toml peripherals'
 for package; do
     image "$package" "$package" ''

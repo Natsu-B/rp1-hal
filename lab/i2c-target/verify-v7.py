@@ -228,7 +228,7 @@ def verify_dual_core(log, probes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("fixture", choices=("peripherals", "dual-core", "startup-probes", "legacy", "wait-open"))
+    parser.add_argument("fixture", choices=("peripherals", "dual-core", "startup-probes", "wait-open"))
     parser.add_argument("log", type=Path)
     args = parser.parse_args()
     try:
