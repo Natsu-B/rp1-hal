@@ -1207,6 +1207,10 @@ fn parse(text: &str) -> (Vec<Instruction>, Vec<usize>) {
     }
     (instructions, roots)
 }
+/// The comma-separated operands, trimmed (a register list or bracket is split as well).
+fn operands(args: &str) -> Vec<&str> {
+    args.split(',').map(str::trim).collect()
+}
 /// The registers of a `{...}` list (`push`, `pop`, `ldm`, `stm`).
 fn register_list(args: &str) -> impl Iterator<Item = usize> + '_ {
     args.split('{')
@@ -1303,14 +1307,6 @@ enum Fact {
         first: u32,
         last: u32,
     },
-}
-
-fn table_width(op: &str) -> Option<u32> {
-    match op {
-        "tbb" => Some(1),
-        "tbh" => Some(2),
-        _ => None,
-    }
 }
 
 /// PC advances by twice the unsigned table entry, independent of the table's base register.
@@ -1439,7 +1435,7 @@ fn propagate(
             let ins = &instructions[i];
             let mut state = states[i].unwrap();
             let mut bounds = bounds_at[i];
-            let parts: Vec<_> = ins.args.split(',').map(str::trim).collect();
+            let parts = operands(&ins.args);
             let dest = parts.first().and_then(|s| reg(s));
             let mnemonic = mnemonic::decode(&ins.op);
             let op = mnemonic.base;
@@ -1749,8 +1745,9 @@ fn propagate(
         if !permissive {
             break;
         }
-        // For scratch discovery, seed unreached case code with the merged state of the function's
-        // table jumps. The registers do not change across the jump.
+        // This mode follows no table or computed jump. For scratch discovery, seed the
+        // function's unreached code (the switch cases) with the merged state of those jumps:
+        // the registers do not change across the jump.
         let mut functions: Vec<usize> = roots.clone();
         functions.insert(0, 0);
         functions.push(instructions.len());
@@ -1758,10 +1755,9 @@ fn propagate(
             let range = w[0]..w[1];
             let mut table: Option<State> = None;
             for i in range.clone() {
-                if let (Some(_), Some(s)) = (
-                    table_width(mnemonic::decode(&instructions[i].op).base),
-                    states[i],
-                ) {
+                let ins = &instructions[i];
+                let jump = flow(mnemonic::decode(&ins.op), &ins.args, &operands(&ins.args));
+                if let (Flow::Table(_) | Flow::Computed, Some(s)) = (jump, states[i]) {
                     table = Some(match table {
                         None => s,
                         Some(t) => core::array::from_fn(|r| if t[r] == s[r] { t[r] } else { None }),
@@ -2328,6 +2324,26 @@ mod tests {
         // which the register is unknown (here after a no-return call).
         let table = "00001000 <f>:\n1000: movw fp, #0xc000\n1004: movt fp, #0x2000\n1008: tbh [pc, r0, lsl #1]\n100c: .short 0x0002\n1010: sub.w r4, fp, #256\n1014: bx lr\n";
         assert!(check_raw_scratch(table, |_| None, gap.clone()).is_err());
+        // The same through LLVM's `mov pc` switch: its cases, and an address formed in a case.
+        let switch = "00001000 <f>:
+1000: movw fp, #0xc000
+1004: movt fp, #0x2000
+1008: addw r4, pc, #4
+100c: add.w r4, r4, r0, lsl #2
+1010: mov pc, r4
+1012: nop
+1014: b.w 101c
+1018: b.w 1024
+101c: sub.w r4, fp, #256
+1020: bx lr
+1024: movw r1, #0xbf00
+1028: movt r1, #0x2000
+102c: bx lr";
+        let e = check_raw_scratch(switch, |_| None, gap.clone()).unwrap_err();
+        assert!(e.to_string().contains("0x0000101c"), "{e}");
+        let in_case = switch.replace("101c: sub.w r4, fp, #256", "101c: nop");
+        let e = check_raw_scratch(&in_case, |_| None, gap.clone()).unwrap_err();
+        assert!(e.to_string().contains("0x00001028"), "{e}");
         let join = "00001000 <f>:\n1000: cbz r0, 100c\n1002: movw fp, #0xc000\n1006: movt fp, #0x2000\n100a: b 1010\n100c: bl 3000\n1010: sub.w r4, fp, #256\n1014: bx lr\n";
         assert!(check_raw_scratch(join, |_| None, gap.clone()).is_err());
         // Two different constants on two paths: the register is a conflict, not either value.
