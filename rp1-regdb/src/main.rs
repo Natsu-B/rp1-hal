@@ -20,16 +20,11 @@ fn run() -> Result<()> {
     let command = args.next().unwrap_or_else(|| "help".into());
     match command.as_str() {
         "generate-pinmux" => {
-            let mut remaining: Vec<_> = args.collect();
-            let check = remaining.first().is_some_and(|arg| arg == "--check");
-            if check {
-                remaining.remove(0);
-            }
-            if remaining.len() > 3 || remaining.iter().any(|arg| arg == "--check") {
-                bail!(
-                    "usage: rp1-regdb generate-pinmux [--check] [bank TOML] [rp1-pinmux Rust] [rp1-hal Rust]"
-                );
-            }
+            let (check, remaining) = check_and_paths(
+                args,
+                3,
+                "rp1-regdb generate-pinmux [--check] [bank TOML] [rp1-pinmux Rust] [rp1-hal Rust]",
+            )?;
             let root = Path::new(env!("CARGO_MANIFEST_DIR"));
             let path = |index: usize, default: &str| {
                 remaining
@@ -67,15 +62,11 @@ fn run() -> Result<()> {
             validate_database(&db)
         }
         "generate" => {
-            let check = args.next().is_some_and(|argument| argument == "--check");
-            if !check && args.len() > 2 {
-                bail!("usage: rp1-regdb generate [--check] [device TOML] [PAC source]");
-            }
-            let remaining = if check {
-                args.collect::<Vec<_>>()
-            } else {
-                env::args().skip(2).collect::<Vec<_>>()
-            };
+            let (check, remaining) = check_and_paths(
+                args,
+                2,
+                "rp1-regdb generate [--check] [device TOML] [PAC source]",
+            )?;
             let device = remaining
                 .first()
                 .map(PathBuf::from)
@@ -95,6 +86,23 @@ fn run() -> Result<()> {
         }
         _ => bail!("usage: rp1-regdb <validate|generate|generate-pinmux> ..."),
     }
+}
+
+/// `[--check] [path]...`: whether the first argument is `--check`, and at most `max` paths.
+fn check_and_paths(
+    args: impl Iterator<Item = String>,
+    max: usize,
+    usage: &str,
+) -> Result<(bool, Vec<String>)> {
+    let mut paths: Vec<_> = args.collect();
+    let check = paths.first().is_some_and(|arg| arg == "--check");
+    if check {
+        paths.remove(0);
+    }
+    if paths.len() > max || paths.iter().any(|arg| arg == "--check") {
+        bail!("usage: {usage}");
+    }
+    Ok((check, paths))
 }
 
 fn default_device() -> PathBuf {

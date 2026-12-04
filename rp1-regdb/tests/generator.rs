@@ -449,6 +449,34 @@ fn generate_check_includes_irq_x() {
     assert!(!stale.success());
 }
 
+/// A third path or a misplaced `--check` is a usage error, before anything is read or written.
+#[test]
+fn generate_rejects_extra_arguments() {
+    let (_directory, source) = generated();
+    let device = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/device.toml");
+    let before = fs::read(source.join("peripherals.rs")).unwrap();
+    for arguments in [
+        vec![device.as_os_str(), source.as_os_str(), "extra".as_ref()],
+        vec![
+            "--check".as_ref(),
+            device.as_os_str(),
+            source.as_os_str(),
+            "extra".as_ref(),
+        ],
+        vec![device.as_os_str(), source.as_os_str(), "--check".as_ref()],
+    ] {
+        let done = Command::new(env!("CARGO_BIN_EXE_rp1-regdb"))
+            .arg("generate")
+            .args(&arguments)
+            .output()
+            .unwrap();
+        assert!(!done.status.success(), "{arguments:?}");
+        let stderr = String::from_utf8_lossy(&done.stderr);
+        assert!(stderr.contains("usage: rp1-regdb generate"), "{stderr}");
+    }
+    assert_eq!(fs::read(source.join("peripherals.rs")).unwrap(), before);
+}
+
 #[test]
 fn linux_device_metadata_is_generated() {
     let (_directory, source) = generated();
