@@ -72,6 +72,8 @@ pub fn init(token: crate::rp1::Proc1Dma, clocks: &rp1_hal::clocks::Clocks) -> Op
 }
 
 /// Result as a log code: 0 = Ok, 1..=5 = Invalid, NotDmaVisible, Precondition, Timeout, Busy; a bus error is `0x8000_0000 | CH_INTSTATUS`.
+// Keep the Ok case in the dispatch so the error jump table has a bounds check.
+#[inline(never)]
 fn code(r: Result<(), Error>) -> u32 {
     match r {
         Ok(()) => 0,
