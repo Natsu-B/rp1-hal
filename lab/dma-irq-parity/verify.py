@@ -26,14 +26,23 @@ def nesting(*levels):
 
 # (owner, peer) static nesting bound, by owner core. Proc0 also runs SCMI and the PCIe reset
 # detector. A peer has no device handler of its own, only the default one at that priority.
+# stack_bound.py requires the linked images to give exactly these values.
 STACK_NESTING = {
     0: (nesting(SCMI, DEVICE, FAULT, PCIE, HARDFAULT), nesting(DEFAULT, FAULT, HARDFAULT)),
     1: (nesting(DEVICE, FAULT, HARDFAULT), nesting(SCMI, DEFAULT, FAULT, PCIE, HARDFAULT)),
 }
 
+# Floors: the static nesting bounds of earlier builds of this fixture, which its earlier
+# hardware runs were judged against. 1,020 and 964 bytes count the SCMI handler at 520 bytes
+# (the device handler at 64), 396 bytes is the proc1 owner's bound with the device handler at
+# 80 bytes. A build that links a smaller handler keeps that headroom instead of lowering the gate.
+EARLIER_NESTING = {0: (1020, 324), 1: (396, 964)}
 
-# The UART gate retains the existing headroom when a linked handler gets smaller.
-STACK_MARGIN = {0: (1020, 324), 1: (396, 964)}
+
+def stack_margin(core):
+    """(owner, peer) free bytes that each run must leave: the larger of the static nesting bound
+    and its floor."""
+    return tuple(map(max, STACK_NESTING[core], EARLIER_NESTING[core]))
 
 
 def fields(line):
@@ -121,8 +130,8 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
         elif line.startswith("D_IRQ_STACK "):
             run = int(row["run"])
             free = int(row["owner_free"]), int(row["peer_free"])
-            enough = all(have >= need for have, need in zip(free, STACK_MARGIN[core]))
-            require(run in rows and run not in stacks and enough, (line, STACK_MARGIN[core]))
+            enough = all(have >= need for have, need in zip(free, stack_margin(core)))
+            require(run in rows and run not in stacks and enough, (line, stack_margin(core)))
             stacks[run] = free
         elif line.startswith("D_IRQ_TIME "):
             run = int(row["run"])
@@ -227,7 +236,7 @@ def verify(data, core, suite, trials=TRIALS, recovery=RECOVERY):
             f"D_IRQ_VERIFY core={core} suite={suite} run={run} trials={executed} "
             f"notify={notifications} peer_pending={pending} peer_isr=0 max={maximum} "
             f"stack_free={stacks[run][0]},{stacks[run][1]} "
-            f"stack_margin={STACK_MARGIN[core][0]},{STACK_MARGIN[core][1]} "
+            f"stack_margin={stack_margin(core)[0]},{stack_margin(core)[1]} "
             f"retire_max_ns={retire * 1_000_000_000 // HZ}"
         )
         if run in times:

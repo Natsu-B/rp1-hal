@@ -166,8 +166,6 @@ class GateTests(unittest.TestCase):
 
     def test_stack_headroom_is_required_on_both_cores(self):
         lines = fixture("transfer")
-        self.assertEqual(GATE.STACK_NESTING, {0: (708, 324), 1: (388, 644)})
-        self.assertEqual(GATE.STACK_MARGIN, {0: (1020, 324), 1: (396, 964)})
         self.assertIn("stack_free=512,1024 stack_margin=396,964", self.check(lines))
         self.check([line.replace("=512 peer_free=1024", "=396 peer_free=964") for line in lines])
         for change in ("owner_free=395", "peer_free=963"):
@@ -177,6 +175,19 @@ class GateTests(unittest.TestCase):
                 self.check(bad)
         with self.assertRaises(ValueError):
             self.check([line for line in lines if not line.startswith("D_IRQ_STACK")])
+
+    def test_a_larger_static_nesting_bound_raises_the_requirement(self):
+        lines = fixture("transfer")
+        saved = GATE.STACK_NESTING
+        try:
+            for nesting in ((513, 0), (0, 1025)):
+                GATE.STACK_NESTING = {**saved, 1: nesting}
+                with self.subTest(nesting=nesting), self.assertRaises(ValueError):
+                    self.check(lines)
+            GATE.STACK_NESTING = {**saved, 1: (512, 1024)}
+            self.assertIn("stack_margin=512,1024", self.check(lines))
+        finally:
+            GATE.STACK_NESTING = saved
 
     def test_the_result_line_carries_what_is_unproven(self):
         lines = fixture("recovery")

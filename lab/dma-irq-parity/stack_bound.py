@@ -374,7 +374,7 @@ def main():
     parser.add_argument("--owner", type=int, choices=(0, 1), required=True)
     parser.add_argument("images", nargs="+")
     args = parser.parse_args()
-    from verify import STACK_MARGIN, STACK_NESTING
+    from verify import STACK_NESTING, stack_margin
 
     bounds = {core: {} for core in (0, 1)}
     for path in args.images:
@@ -387,7 +387,7 @@ def main():
         print(f"{path} cut: {' '.join(sorted(image.program.cuts))}")
     need = tuple(nesting(bounds[core].values()) for core in (args.owner, 1 - args.owner))
     expected = STACK_NESTING[args.owner]
-    margin = STACK_MARGIN[args.owner]
+    margin = stack_margin(args.owner)
     print(f"owner core{args.owner}: need owner={need[0]} peer={need[1]}, expected {expected}, UART margin {margin}")
     return need != expected or any(needed > free for needed, free in zip(need, margin))
 
