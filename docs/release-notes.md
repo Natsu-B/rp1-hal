@@ -635,7 +635,8 @@ STATIC (2026-11-28). See [Interrupt priorities](interrupts.md#優先度).
 
 ## SCMI serve path
 
-STATIC unless marked HW.
+STATIC unless marked HW. See [SCMI serving time and occupancy](interrupts.md#scmi-の処理時間と占有)
+for the relay measurements and control-loop placement.
 
 - **Breaking.** `ScmiStats`: three fields removed: `max_serve_all_us`,
   `serve_without_irq53_n` and `max_serve_without_irq53_us`. It keeps `requests`,

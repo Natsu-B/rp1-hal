@@ -261,8 +261,8 @@ UART0 ドライバを使う宣言では `log` を省く。SPI2 を使う宣言�
 
 ### 1.3.3 SCMI の担当コア
 
-STATIC（2026-12-02、ホスト試験。宣言で proc1 を選んだ像は実機で起動していない）。Linux の SCMI クロック要求を
-どのコアが処理するかを `services.scmi` で選ぶ。コアの役割は固定しない。
+STATIC。`services.scmi` で Linux の SCMI クロック要求を処理するコアを選ぶ。計数像での測定値と制御ループの
+配置・優先度の選び方は [SCMI の処理時間と占有](interrupts.md#scmi-の処理時間と占有) を参照。
 
 ```toml
 [package.metadata.rp1.services]

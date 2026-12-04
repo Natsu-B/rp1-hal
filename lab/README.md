@@ -551,11 +551,12 @@ legacy manifest is added or removed without its row.
 - [`gpio-link-scan`](gpio-link-scan/README.md) admits pins using weak pulls and drives bounded pulses on one pin at a time.
 - [`edge-observer`](edge-observer/README.md) generates GPIO, PWM0, ALARM1 and SPI0 stimuli for the ESP32 timestamp observer.
 
-## SCMI latency fixture (STATIC / HW 未検証)
+## SCMI latency fixture (STATIC / HW)
 
 [`scmi-latency`](scmi-latency/HW-BOUNDS.md) stamps the product's IRQ57 handler and a priority 2
 alarm on proc0 in clk_sys cycles, under three proc1 conditions, while Linux reads its clocks.
-It has not been run on hardware.
+See [SCMI serving time and occupancy](../docs/interrupts.md#scmi-の処理時間と占有) for the
+direct-server diagnostic and counted `scmi-relay` measurements.
 
 ## Relay line from proc0 to proc1 (STATIC / HW 未検証)
 
