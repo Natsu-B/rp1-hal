@@ -1216,22 +1216,31 @@ fn register_list(args: &str) -> impl Iterator<Item = usize> + '_ {
         .flat_map(|l| l.split(','))
         .filter_map(reg)
 }
-/// Registers an instruction the propagation does not model may write. Only used in the
-/// permissive mode, whose result must never be relied on to prove safety. `op` is the base
-/// mnemonic.
+/// The registers a call may change (AAPCS caller-saved, and LR).
+const CALL_CLOBBERED: [usize; 6] = [0, 1, 2, 3, 12, 14];
+/// Registers an instruction may write, for the permissive mode, whose result must never be
+/// relied on to prove safety: an unmodelled instruction, or a conditional one, which may or may
+/// not have run. `op` is the base mnemonic.
 fn written(op: &str, args: &str, parts: &[&str]) -> Vec<usize> {
     let no_dest = [
         "str", "stm", "push", "cmp", "cmn", "tst", "teq", "it", "dmb", "dsb", "isb", "nop", "cps",
         "sev", "wfe", "wfi", "clrex", "bkpt", "svc", "pld", "msr",
     ];
+    if matches!(op, "bl" | "blx") {
+        return CALL_CLOBBERED.to_vec();
+    }
     if op.starts_with("ldm") || op == "pop" {
         return register_list(args).collect();
     }
-    // (ldrex/strex never get here: the propagation models them.)
-    if no_dest.iter().any(|p| op.starts_with(p)) {
-        return Vec::new();
-    }
-    let n = if matches!(op, "ldrd" | "umull" | "smull" | "umlal" | "smlal") {
+    // Before the stores: STREX writes its status register, LDREXD two registers.
+    let n = if op.starts_with("strex") {
+        1
+    } else if no_dest.iter().any(|p| op.starts_with(p)) {
+        0
+    } else if matches!(
+        op,
+        "ldrd" | "ldrexd" | "umull" | "smull" | "umlal" | "smlal"
+    ) {
         2
     } else {
         1
@@ -1529,7 +1538,7 @@ fn propagate(
                     }
                 }
                 "bl" | "blx" => {
-                    for r in [0, 1, 2, 3, 12, 14] {
+                    for r in CALL_CLOBBERED {
                         state[r] = None;
                         bounds[r] = None;
                     }
@@ -1539,8 +1548,9 @@ fn propagate(
                 // The base of a store with writeback is forgotten below.
                 "cmp" | "cmn" | "tst" | "teq" | "str" | "strb" | "strh" | "strd" | "dmb"
                 | "dsb" | "isb" | "nop" | "cpsid" | "cpsie" | "sev" | "wfe" | "wfi" | "clrex" => {}
+                // The loaded value, or the store's status (LDREXD loads two registers).
                 op if op.starts_with("ldrex") || op.starts_with("strex") => {
-                    if let Some(r) = dest {
+                    for r in written(op, &ins.args, &parts) {
                         state[r] = None;
                         bounds[r] = None;
                     }
@@ -2236,6 +2246,21 @@ mod tests {
             assert!(exclusive(other).is_err(), "{other}");
         }
     }
+    /// LDREXD loads two registers; neither keeps the address it held.
+    #[test]
+    fn a_double_exclusive_load_writes_both_registers() {
+        let text = "00001000 <f>:
+1000: movw r2, #0x2000
+1004: movt r2, #0x1000
+1008: mov r1, r2
+100a: ldrexd r0, r1, [r2]
+100e: ldrex r3, [r1]
+1012: bx lr";
+        let error = check_exclusives(text, |_| None).unwrap_err().to_string();
+        assert!(error.contains("exclusive at 0x0000100e"), "{error}");
+        let first = text.replace("100e: ldrex r3, [r1]", "100e: ldrex r3, [r2]");
+        assert_eq!(check_exclusives(&first, |_| None).unwrap(), 2);
+    }
     /// Review 3 #1: a fixed SRAM scratch just below the link page, above the image end.
     #[test]
     fn raw_scratch_in_unallocated_sram_is_rejected() {
@@ -2282,6 +2307,20 @@ mod tests {
             );
             let text = format!(
                 "00001000 <f>:\n1000: movw r4, #0xbe00\n1004: movt r4, #0x2000\n1008: {clobber}\n100c: add r4, r4, #0x100\n"
+            );
+            check_raw_scratch(&text, |_| None, gap.clone()).unwrap();
+        }
+        // A conditional call may have run and clobbered what any call does; a STREX writes its
+        // status register.
+        for op in [
+            "it ne\n100a: blne 3000",
+            "it ne\n100a: blxne r3",
+            "it ne\n100a: strexne r0, r2, [r5]",
+            "nop\n100a: strex r0, r2, [r5]",
+        ] {
+            let text = format!(
+                "00001000 <f>:\n1000: movw r0, #0xbe00\n1004: movt r0, #0x2000\n1008: {op}\n\
+                 100e: add r0, r0, #0x100\n1012: bx lr\n"
             );
             check_raw_scratch(&text, |_| None, gap.clone()).unwrap();
         }
