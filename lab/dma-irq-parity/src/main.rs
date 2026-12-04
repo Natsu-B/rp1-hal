@@ -31,6 +31,7 @@ use rp1_rt::{Proc0, Proc1, entry};
 
 use observe::{Stimulus, observe_irq, read, tick, write};
 
+#[cfg(any(feature = "diagnostic", feature = "register-diagnostic"))]
 macro_rules! log {
     ($($arg:tt)*) => { write_log(format_args!($($arg)*)) };
 }
@@ -38,26 +39,42 @@ macro_rules! log {
 #[cfg(feature = "register-diagnostic")]
 mod register_diagnostic;
 
-/// A write that the UART does not take is dropped. The gate rejects the damaged output.
-fn write_log(args: core::fmt::Arguments<'_>) {
-    use core::fmt::Write;
+// The counted rows only need text and decimal words.
+#[inline(never)]
+fn write_text(text: &[u8]) -> Checked<()> {
+    const UART0: usize = 0x4003_0000;
+    for &byte in text {
+        check(
+            until(10_000, || read(UART0 + 0x18) & (1 << 5) == 0),
+            "UART busy",
+        )?;
+        write(UART0, u32::from(byte));
+    }
+    Ok(())
+}
 
-    struct Uart;
-    impl Write for Uart {
-        fn write_str(&mut self, text: &str) -> core::fmt::Result {
-            // The declaring core is the only UART0 writer during this campaign.
-            const UART0: usize = 0x4003_0000;
-            for byte in text.bytes() {
-                if !until(10_000, || read(UART0 + 0x18) & (1 << 5) == 0) {
-                    return Err(core::fmt::Error);
-                }
-                write(UART0, u32::from(byte));
-            }
-            Ok(())
+#[inline(never)]
+fn write_decimal(mut value: u32) -> Checked<()> {
+    let mut digits = [0; 10];
+    for i in (0..digits.len()).rev() {
+        digits[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return write_text(&digits[i..]);
         }
     }
+    unreachable!()
+}
 
-    let _ = Uart.write_fmt(args);
+#[cfg(any(feature = "diagnostic", feature = "register-diagnostic"))]
+fn write_log(args: core::fmt::Arguments<'_>) {
+    struct Uart;
+    impl core::fmt::Write for Uart {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            write_text(text.as_bytes()).map_err(|_| core::fmt::Error)
+        }
+    }
+    let _ = core::fmt::write(&mut Uart, args);
 }
 
 rp1_rt::bind!();
@@ -95,7 +112,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         .ok()
         .unwrap();
     p.proc1.launch(&mut core).ok().unwrap();
-    rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM0, &mut p.irq.TIMER_0)
+    rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, Duration::secs(10))
         .ok()
         .unwrap();
 
@@ -172,16 +189,7 @@ macro_rules! campaign {
         };
         let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
         observe::start_cycles();
-        log!(
-            "D_IRQ_READY core={} suite={} hz={} quantization_us=1\n",
-            OWNER,
-            if RECOVERY_SUITE {
-                "recovery"
-            } else {
-                "transfer"
-            },
-            $clocks.sys().raw()
-        );
+        let _ = log_ready($clocks.sys().raw());
         for run in 1..=2 {
             loop {
                 let mut triggered = false;
@@ -295,14 +303,13 @@ macro_rules! campaign {
                 ("peer_free", observe::peer_stack_free()),
             ];
             log_fields("STACK", run, &free);
-            log!(
-                "D_IRQ_END core={} run={run} rows={} start={start} end={} pass={} error={}\n",
-                OWNER,
-                rig.sequence,
-                tick(),
-                u8::from(result.is_ok()),
-                result.as_ref().err().copied().unwrap_or("none")
-            );
+            let fields = [
+                ("rows", rig.sequence),
+                ("start", start),
+                ("end", tick()),
+                ("pass", u32::from(result.is_ok())),
+            ];
+            let _ = log_end(run, &fields, result.as_ref().err().copied());
             tokens = result.unwrap_or_else(|_| park());
         }
         park()
@@ -336,13 +343,68 @@ enum Mode {
     Async,
 }
 
+fn log_heading(line: &str) -> Checked<()> {
+    write_text(b"D_IRQ_")?;
+    write_text(line.as_bytes())?;
+    write_text(b" core=")?;
+    write_decimal(u32::from(OWNER))
+}
+
 #[inline(never)]
-fn log_fields(line: &str, run: u32, fields: &[(&str, u32)]) {
-    log!("D_IRQ_{line} core={OWNER} run={run}");
-    for (name, value) in fields {
-        log!(" {name}={value}");
+fn log_columns(fields: &[(&str, u32)]) -> Checked<()> {
+    for &(name, value) in fields {
+        write_text(b" ")?;
+        write_text(name.as_bytes())?;
+        write_text(b"=")?;
+        write_decimal(value)?;
     }
-    log!("\n")
+    Ok(())
+}
+
+#[inline(never)]
+fn log_ready(hz: u32) -> Checked<()> {
+    log_heading("READY")?;
+    write_text(if RECOVERY_SUITE {
+        b" suite=recovery hz="
+    } else {
+        b" suite=transfer hz="
+    })?;
+    write_decimal(hz)?;
+    write_text(b" quantization_us=1\n")
+}
+
+#[inline(never)]
+fn log_end(run: u32, fields: &[(&str, u32)], error: Option<&str>) -> Checked<()> {
+    log_heading("END")?;
+    log_columns(&[("run", run)])?;
+    log_columns(fields)?;
+    write_text(b" error=")?;
+    write_text(error.unwrap_or("none").as_bytes())?;
+    write_text(b"\n")
+}
+
+fn report_fields(line: &str, run: u32, fields: &[(&str, u32)]) -> Checked<()> {
+    log_heading(line)?;
+    log_columns(&[("run", run)])?;
+    log_columns(fields)?;
+    write_text(b"\n")
+}
+
+fn log_fields(line: &str, run: u32, fields: &[(&str, u32)]) {
+    let _ = report_fields(line, run, fields);
+}
+
+#[inline(never)]
+fn log_row(label: &str, mode: &str, fields: &[u32], hash: u32) -> Checked<()> {
+    write_text(b"D_IRQ_ROW ")?;
+    write_text(label.as_bytes())?;
+    write_text(b" ")?;
+    write_text(mode.as_bytes())?;
+    for field in fields.iter().copied().chain([hash]) {
+        write_text(b" ")?;
+        write_decimal(field)?;
+    }
+    write_text(b"\n")
 }
 
 /// What one wait reports besides its result.
@@ -920,11 +982,7 @@ impl Rig<'_> {
             .fold(2_166_136_261u32, |hash, value| {
                 (hash ^ value).wrapping_mul(16_777_619)
             });
-        log!("D_IRQ_ROW {label} {mode}");
-        for field in fields {
-            log!(" {field}");
-        }
-        log!(" {hash}\n");
+        let _ = log_row(label, mode, &fields, hash);
         Ok(())
     }
 

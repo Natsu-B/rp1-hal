@@ -59,7 +59,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         .and_then(|prepared| prepared.start())
         .unwrap();
     p.proc1.launch(&mut core).unwrap();
-    rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM0, &mut p.irq.TIMER_0).unwrap();
+    rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, Duration::secs(10)).unwrap();
     #[cfg(feature = "proc0")]
     campaign!(p, &sys.clocks, Some(&sys.scmi), split, ch0);
     #[cfg(not(feature = "proc0"))]

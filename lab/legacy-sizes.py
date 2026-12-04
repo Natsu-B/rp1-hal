@@ -41,12 +41,7 @@ def shm_firmware(*names):
     return Image("lab/shm-firmware/Cargo.toml", "shm-firmware", args)
 
 
-SMALL = ("--profile", "dma-irq-lab")
 IMAGES = [
-    Image("lab/dma-irq-default/Cargo.toml", "dma-irq-default"),
-    Image("lab/dma-irq-default/proc0.toml", "dma-irq-default", features("proc0")),
-    Image("lab/dma-irq-parity/Cargo.toml", "dma-irq-parity", SMALL),
-    Image("lab/dma-irq-parity/proc0.toml", "dma-irq-parity", SMALL + features("proc0")),
     Image("lab/irq-proof/Cargo.toml", "irq-proof"),
     Image("lab/pio-dma-parity/Cargo.toml", "pio-dma-parity"),
     Image("lab/pio-dma-parity/Cargo.toml", "pio-dma-parity", features("tx-probe")),

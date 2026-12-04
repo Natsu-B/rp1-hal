@@ -3,18 +3,18 @@ name = "dma-irq-parity"
 version.workspace = true
 
 [package.metadata.rp1]
+startup_doorbell = 26
 schema = 3
-link_wake = "legacy"
 board = "rpi-cm5"
 clock = { authority = "rp1", clk_sys_hz = 200000000 }
 log = { sink = "uart0", baudrate = 115200 }
 stack = { proc0 = "5KiB", proc1 = "4KiB" }
 
 [package.metadata.rp1.proc0]
+host_irq = true
 pio = { sms = [0, 1, 2, 3] }
 dma = { pool = { slots = 2, bytes = 1040 } }
 wait_timer = "ALARM1"
-timer = ["ALARM0"]
 
 [[package.metadata.rp1.shm]]
 name = "ping"

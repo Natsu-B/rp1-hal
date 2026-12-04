@@ -7,6 +7,10 @@ STATIC
   ping firmware profile and launcher are removed. The v3 polling comparison still uses
   the `ping-poll` feature.
 
+- **Breaking. STATIC.** The DMA IRQ fixture images use NOTE 3 startup. Trigger
+  the idle and loaded phases with `linux-ping 1`. The transfer and recovery
+  matrices stay in separate images for each owner core.
+
 - **Breaking. STATIC.** DMA declarations generate `rp1::DmaChannel<N>` and
   `rp1::DmaMode` for their owner core. The controller owns the IRQ binding.
 
