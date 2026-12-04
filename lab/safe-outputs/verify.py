@@ -639,8 +639,8 @@ def requests(rows):
 
 
 # lab/safe-outputs-early: an owner on proc0 that asks for an arm before platform::prepare.
-EARLY_FIELDS = ("clk_hz before_us turns offered active not_blocked driven en_high armed_after to_armed_us "
-                "blocked_after_trip trip_us en_low state").split()
+EARLY_FIELDS = ("clk_hz before_us turns offered active off off_after off_us other blocked_at_end driven en_high "
+                "armed_after to_armed_us blocked_after_trip trip_us en_low state").split()
 # The monitor ticks every 4S before prepare: the turns must span at least ten of them.
 EARLY_BEFORE_US = 40 * S_US
 EARLY_TRIP_US = 100_000
@@ -648,7 +648,8 @@ EARLY_TRIP_US = 100_000
 
 def verify_early(text):
     """(report lines, result): one complete SAFE_EARLY line; before prepare no turn saw an offer,
-    an active monitor state, a state other than Blocked(None), an applied command or EN high;
+    an active monitor state, a phase other than Off (before the monitor's first tick, only at the
+    start) or Blocked(None), an applied command or EN high, and the last turn saw Blocked(None);
     after prepare the same owner armed (the refusal was the clock's) and its trip blocked with
     EN low."""
     rows = [f for kind, f in parse(text) if kind == "EARLY"]
@@ -662,8 +663,9 @@ def verify_early(text):
     j = Judge()
     j.need(n["clk_hz"] == CLK_HZ, "declaration")
     j.need(n["before_us"] >= EARLY_BEFORE_US and n["turns"] > 0, "too short a time before prepare")
-    for name in ("offered", "active", "not_blocked", "driven", "en_high"):
+    for name in ("offered", "active", "other", "off_after", "driven", "en_high"):
         j.need(n[name] == 0, f"before prepare: {name}={n[name]}")
+    j.need(n["blocked_at_end"] == 1, "before prepare: the monitor never blocked (no tick)")
     j.need(n["armed_after"] == 1, "no arm after prepare: the refusal does not show the clock")
     j.need(n["blocked_after_trip"] == 1 and n["trip_us"] <= EARLY_TRIP_US and n["en_low"] == 1, "trip after prepare")
     j.need(n["state"] == STATES["Blocked"], "state after the trip")

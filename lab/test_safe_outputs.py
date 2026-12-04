@@ -316,8 +316,11 @@ def boot(image="full", changes=None, **named):
 
 
 EARLY_SOURCE = LAB.parent / "safe-outputs-early" / "src" / "main.rs"
-EARLY_GOOD = dict(clk_hz=200000000, before_us=200000, turns=50000, offered=0, active=0, not_blocked=0, driven=0,
-                  en_high=0, armed_after=1, to_armed_us=1200000, blocked_after_trip=1, trip_us=5100, en_low=1, state=5)
+# As on HW 2026-12-04: Off until the monitor's first tick, Blocked(None) after it; Armed 3 ticks
+# after start.
+EARLY_GOOD = dict(clk_hz=200000000, before_us=200000, turns=13000, offered=0, active=0, off=1900, off_after=0,
+                  off_us=29000, other=0, blocked_at_end=1, driven=0, en_high=0, armed_after=1, to_armed_us=14400,
+                  blocked_after_trip=1, trip_us=5000, en_low=1, state=5)
 
 
 def early_line(**over):
@@ -338,10 +341,14 @@ class Early(unittest.TestCase):
         self.assertIn("SAFE_VERIFY unproven=none", lines)
 
     def test_anything_offered_or_driven_before_prepare_fails(self):
-        for name in ("offered", "active", "not_blocked", "driven", "en_high"):
+        for name in ("offered", "active", "other", "off_after", "driven", "en_high"):
             lines, result = verify.verify(early_line(**{name: 1}), "early")
             self.assertEqual(result, "FAIL", name)
             self.assertIn(f"before prepare: {name}=1", "\n".join(lines))
+        # A monitor that never ticked leaves Off to the end.
+        lines, result = verify.verify(early_line(off=13000, off_us=199990, blocked_at_end=0), "early")
+        self.assertEqual(result, "FAIL")
+        self.assertIn("the monitor never blocked", "\n".join(lines))
         # Without an arm after prepare the refusal could be anything's.
         self.assertEqual(verify.verify(early_line(armed_after=0), "early")[1], "FAIL")
         self.assertEqual(verify.verify(early_line(en_low=0), "early")[1], "FAIL")

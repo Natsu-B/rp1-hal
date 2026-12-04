@@ -4,7 +4,9 @@
 //!
 //! proc0 owns `Safe` (EN GPIO13, GPIO12 a RIO output); the monitor runs on proc1, launched
 //! before anything else. Before prepare proc0 services `Safe`, asks for an arm and tries to
-//! drive on every turn for `BEFORE_US`. After `start` the same owner must reach Armed, which
+//! drive on every turn for `BEFORE_US`. Until the monitor's first tick the phase is `Off`
+//! (`launch` returns when proc1 leaves reset, its SysTick starts later and ticks after 4S); from
+//! then on it must be `Blocked(None)`. After `start` the same owner must reach Armed, which
 //! shows that the refusal came from the clock; then it trips. One `SAFE_EARLY` line on UART0
 //! (the log needs prepare); `lab/safe-outputs/verify.py --image early` judges it.
 #![no_std]
@@ -20,7 +22,7 @@ rp1_rt::bind!();
 
 /// At least ten of the monitor's 4S ticks (S = progress_ms / 4 = 5 ms).
 const BEFORE_US: u32 = 200_000;
-/// An offer comes at least 1 s after the last; Linux's PCIe probe ends `start` first.
+/// No offer came before prepare, so the first one needs no 1 s gap: Armed takes a few ticks.
 const ARM_LIMIT_US: u32 = 3_000_000;
 /// How long the trip may take to reach EN: 2S + M with room.
 const TRIP_LIMIT_US: u32 = 100_000;
@@ -37,8 +39,16 @@ struct Before {
     offered: u32,
     /// Turns whose monitor state was Idle, Preparing or Armed.
     active: u32,
-    /// Turns that were not `Blocked(None)` (the clock check blocks with no record).
-    not_blocked: u32,
+    /// Turns that saw `Off`: the monitor had not ticked yet.
+    off: u32,
+    /// `Off` turns after a turn that saw another phase.
+    off_after: u32,
+    /// µs from the start to the last `Off` turn.
+    off_us: u32,
+    /// Turns that were neither `Off` nor `Blocked(None)` (the clock check blocks with no record).
+    other: u32,
+    /// Whether the last turn saw `Blocked(None)`.
+    blocked_at_end: bool,
     /// Commands applied (`drive_local` returned Ok).
     driven: u32,
     en_high: u32,
@@ -67,12 +77,16 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     let trip_us = since(tripped);
     let en_low = u32::from(!en_high());
     log!(
-        "SAFE_EARLY clk_hz={} before_us={BEFORE_US} turns={} offered={} active={} not_blocked={} driven={} en_high={} armed_after={} to_armed_us={to_armed_us} blocked_after_trip={} trip_us={trip_us} en_low={en_low} state={}\n",
+        "SAFE_EARLY clk_hz={} before_us={BEFORE_US} turns={} offered={} active={} off={} off_after={} off_us={} other={} blocked_at_end={} driven={} en_high={} armed_after={} to_armed_us={to_armed_us} blocked_after_trip={} trip_us={trip_us} en_low={en_low} state={}\n",
         sys.clocks.sys().raw(),
         before.turns,
         before.offered,
         before.active,
-        before.not_blocked,
+        before.off,
+        before.off_after,
+        before.off_us,
+        before.other,
+        u32::from(before.blocked_at_end),
         before.driven,
         before.en_high,
         u32::from(armed),
@@ -104,7 +118,14 @@ fn before_prepare(
             safe.state().state,
             State::Idle | State::Preparing | State::Armed
         ));
-        b.not_blocked += u32::from(phase != Phase::Blocked(None));
+        if phase == Phase::Off {
+            b.off += 1;
+            b.off_after += u32::from(b.turns > b.off);
+            b.off_us = since(start);
+        } else if phase != Phase::Blocked(None) {
+            b.other += 1;
+        }
+        b.blocked_at_end = phase == Phase::Blocked(None);
         b.en_high += u32::from(en_high());
     }
     b
