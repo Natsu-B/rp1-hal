@@ -1254,6 +1254,10 @@ fn written(op: &str, args: &str, parts: &[&str]) -> Vec<usize> {
 }
 
 /// Where control goes after an instruction. A conditional instruction also falls through.
+///
+/// The analysis models compiler-generated code in which an unresolved indirect transfer targets
+/// a function entry (entries are seeded unknown) and `bx lr` / pop-pc forms return to the
+/// caller; hand-written assembly that violates this is outside what the proof covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Flow {
     /// To the next instruction only. Calls return there.
