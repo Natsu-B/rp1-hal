@@ -1548,7 +1548,16 @@ fn propagate(
                 "b" | "bx" | "cbz" | "cbnz" | "tbb" | "tbh" => {}
                 // The base of a store with writeback is forgotten below.
                 "cmp" | "cmn" | "tst" | "teq" | "str" | "strb" | "strh" | "strd" | "dmb"
-                | "dsb" | "isb" | "nop" | "cpsid" | "cpsie" | "sev" | "wfe" | "wfi" | "clrex" => {}
+                | "dsb" | "isb" | "nop" | "yield" | "cpsid" | "cpsie" | "sev" | "wfe" | "wfi"
+                | "clrex" => {}
+                // Write only their destination. The logger reads IPSR and flips its turn word
+                // between the literal load of its counter and the exclusive increment.
+                "mrs" | "eor" | "eors" => {
+                    if let Some(r) = dest {
+                        state[r] = None;
+                        bounds[r] = None;
+                    }
+                }
                 // The loaded value, or the store's status (LDREXD loads two registers).
                 op if op.starts_with("ldrex") || op.starts_with("strex") => {
                     for r in written(op, &ins.args, &parts) {
@@ -2375,6 +2384,19 @@ mod tests {
         assert!(!pc_literal("r1, [r1, #4]"));
         assert!(pc_literal("r1, [pc, #12]"));
         assert!(pc_literal("r1, [pc]"));
+    }
+
+    /// MRS, EOR and YIELD between the literal load and the exclusive access keep the base.
+    #[test]
+    fn exclusive_base_survives_instructions_that_write_another_register() {
+        let text = "00001000 <f>:\n1000: ldr r4, [pc, #16]\n1002: mrs r0, IPSR\n1006: eor.w r1, r8, #1\n100a: yield\n100c: ldrex r0, [r4, #8]\n1010: bx lr\n1012: nop\n";
+        let table = |a| (a == 0x1014).then_some(0x1000_2018);
+        assert_eq!(check_exclusives(text, table).unwrap(), 1);
+        // The destination itself is forgotten.
+        for clobber in ["mrs r4, IPSR", "eor.w r4, r8, #1"] {
+            let text = text.replace("yield", clobber);
+            assert!(check_exclusives(&text, table).is_err(), "{clobber}");
+        }
     }
 
     #[test]
