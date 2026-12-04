@@ -331,7 +331,9 @@ const SESSION: u32 = 0;
 /// What the owner sees at [`Safe::service`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
-    /// The monitor has not offered an arm yet.
+    /// The monitor has not ticked yet (at most one SysTick period after it starts: 4S before
+    /// `platform::prepare`). Nothing is offered or released; the owner's `Safe` forced the pins
+    /// when it was created.
     Off,
     /// An arm is offered: [`Safe::arm_local`] asks for it.
     Offered,
@@ -343,7 +345,8 @@ pub enum Phase {
     Armed,
     /// Forced safe; why, if the record is complete. A new offer follows once every condition
     /// holds, at least 1 s after the last one. Before `platform::prepare` moves clk_sys to
-    /// 200 MHz this is `Blocked(None)`: no arm is offered while the SysTicks' period is not S.
+    /// 200 MHz this is `Blocked(None)` from the monitor's first tick on: no arm is offered while
+    /// the SysTicks' period is not S.
     Blocked(Option<Reason>),
     /// Every arm number of this boot was used: safe until RP1 is reloaded.
     Exhausted,

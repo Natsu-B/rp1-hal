@@ -56,7 +56,9 @@ owner の `p.safety` は宣言の順に出力 1 本につき 1 回の呼び出�
 
 - `service() -> Phase`: progress の印と準備（監視が arm を提示 → owner が IDLE → settle の後の呼び出しで `PREPARED`）。`Phase` は
   `Off`・`Offered`（`arm_local()` で求める）・`Requested`・`Preparing`・`Armed`・`Blocked(Option<Reason>)`・`Exhausted`。
-  `platform::prepare` が clk_sys を 200 MHz にするまでは `Blocked(None)` のまま提示が来ない（§3「prepare の前」）。`Safe` はその前に作ってよい。
+  監視の最初の tick の前は `Off`（監視の SysTick の 1 周期以内、prepare の前は 4S 以内）で、その後 `platform::prepare` が clk_sys を 200 MHz に
+  するまでは `Blocked(None)` のまま提示が来ない（§3「prepare の前」）。`Safe` はその前に作ってよい。`Off` でも何も提示・release されず、
+  `arm_local()` は何も書かず、`drive_local()` は `NotArmed` で、ピンは `Safe` を作った時の FORCE のまま（host 試験）。
 - `arm_local()`: いま提示されている arm を要求する（`LOCAL_ARM`）。trip の後は 1 s 以上後の次の提示を待つ。
 - `drive_local(f)`: 自分が要求した arm で出力が release されている間だけ `f()` の指令を書く。`PERMIT` を `f` の前と後で読む（d1・d4）。
   拒否は `Refused::NotArmed`・`Stale`・`Tripped(Option<Reason>)`（自分の arm が trip で終わった）。

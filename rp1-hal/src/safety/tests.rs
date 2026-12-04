@@ -455,6 +455,30 @@ fn no_arm_is_offered_or_released_before_clk_sys_is_final() {
 }
 
 #[test]
+fn an_owner_before_the_monitors_first_tick_sees_off_and_can_do_nothing() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let trace = record(bench_before_prepare(0), || {
+        unsafe { io::init_monitor() };
+        let mut safe = safe();
+        assert_eq!(safe.service(), Phase::Off);
+        safe.arm_local();
+        assert_eq!(load(Word::LocalArm), 0);
+        assert_eq!(
+            safe.drive_local(|| DutyTicks::new(1_000)),
+            Err(Refused::NotArmed)
+        );
+        at(20_000);
+        tick();
+        assert_eq!(safe.service(), Phase::Blocked(None));
+        core::mem::forget(safe);
+    });
+    assert!(!trace.writes.contains(&(EN.ctrl() as usize, EN.run_ctrl())));
+    // The creation forced EN before the owner could see any phase; the command never landed.
+    assert!(trace.writes.contains(&(EN.ctrl() as usize, EN.safe_ctrl())));
+    assert!(!trace.writes.contains(&(DUTY0, 1_000)));
+}
+
+#[test]
 fn an_arm_ends_when_clk_sys_leaves_its_final_clock() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let trace = record(bench(0), || {
