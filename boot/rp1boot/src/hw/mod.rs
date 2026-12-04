@@ -4,17 +4,17 @@ mod heap;
 mod rp1;
 mod uart;
 
-use alloc::{
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use rp1_dt::fdt::Fdt;
 use rp1_proto::{bundle, note};
 use rp1boot::{
     DTB_OUT, Elf, KERNEL_BASE, Ownership, Range, final_dtb, hex, kernel_header, overlap,
     verify_bundle,
 };
+
 use sha2::{Digest, Sha256};
 
 /// RP1 image window in shared SRAM (rp1-proto: image 48 KiB from 0x2000_0000).
