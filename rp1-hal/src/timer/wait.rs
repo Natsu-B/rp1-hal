@@ -359,6 +359,8 @@ impl AlarmEvent {
         self.0.store(generation, Ordering::Relaxed);
     }
 
+    // Keep the acknowledgment and generation store in one IRQ stack frame.
+    #[inline(always)]
     fn publish(&self) -> bool {
         let current = self.0.load(Ordering::Relaxed);
         if current == 0 || current & 1 != 0 {
