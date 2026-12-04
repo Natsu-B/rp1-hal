@@ -25,7 +25,7 @@ class Trials(unittest.TestCase):
     def test_every_legacy_manifest_is_measured(self):
         measured = {image.manifest for image in tool.IMAGES}
         self.assertEqual(set(tool.legacy_manifests(REPO)), measured)
-        self.assertEqual(len(measured), 3)
+        self.assertEqual(len(measured), 2)
 
     def test_migrated_manifests_meet_the_v3_link_rules(self):
         for manifest in tool.legacy_manifests(REPO):

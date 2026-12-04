@@ -396,6 +396,11 @@ forced TX request retirement. Gate D exercises split FIFO transfers.
 
 #### Gate D (HW, 2026-11-29)
 
+**STATIC.** For NOTE 3, run both idle and loaded phases on the default
+`pio-dma-parity` image. Cold-boot the `quarantine` feature image separately and
+send one ping after `PIO_D_QUARANTINE_READY`. Pass both UART0 captures to
+`verify.py TRANSFER_UART0 QUARANTINE_UART0`.
+
 Two cold boots on `ff7d9c8` exercised all four split FIFOs in both directions,
 idle and under Linux/SCMI/network load. The 16,000 exact transfers completed
 in 11–3,353 µs, with zero progress in 32,000 blocked or masked windows and
@@ -526,6 +531,12 @@ Each cancellation used 32 forced PULLs and proved stop and retirement
 within 138 µs.
 
 [TX acceptance checks](../lab/pio-dma-parity/verify-tx.py)
+
+**STATIC.** Cold-boot `tx-campaign` for disconnect and restart, and
+`tx-matrix` for the cancellation and reuse matrix. Trigger each image once
+idle and once loaded. Keep the same order on both boots. Pass their UART0
+captures to `verify-tx.py DISCONNECT_UART0 MATRIX_UART0`. The verifier applies
+the existing 30 s limit to the sum of each matched pair of phase durations.
 
 ## Cancellation and the abort register
 

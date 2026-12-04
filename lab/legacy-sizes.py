@@ -43,9 +43,6 @@ def shm_firmware(*names):
 
 IMAGES = [
     Image("lab/irq-proof/Cargo.toml", "irq-proof"),
-    Image("lab/pio-dma-parity/Cargo.toml", "pio-dma-parity"),
-    Image("lab/pio-dma-parity/Cargo.toml", "pio-dma-parity", features("tx-probe")),
-    Image("lab/pio-dma-parity/Cargo.toml", "pio-dma-parity", features("tx-campaign")),
     Image("lab/shm-firmware/Cargo.toml", "shm-firmware"),
     shm_firmware(),
     shm_firmware("i2c"),

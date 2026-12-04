@@ -76,6 +76,18 @@ fn run_sm<const SM: u8>(
 }
 
 #[inline(never)]
+fn probe_builder<'program, 'pio>(
+    program: &'program InstalledProgram<'pio>,
+    pin: PioPin<12>,
+    layout: Buffers,
+) -> PIOBuilder<'program, 'pio> {
+    PIOBuilder::from_installed_program(program)
+        .out_pins(12, 1)
+        .pins(Pins::new().output(pin, PadConfig::OUTPUT_DEFAULT, InitialOutput::HiZLow))
+        .buffers(layout)
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_layout<const SM: u8>(
     token: Sm<SM>,
@@ -88,15 +100,8 @@ fn run_layout<const SM: u8>(
     layout: Buffers,
     full: bool,
 ) -> Checked<Sm<SM>> {
-    let pins = Pins::new().output(
-        output.take().ok_or("TX probe pin held")?,
-        PadConfig::OUTPUT_DEFAULT,
-        InitialOutput::HiZLow,
-    );
-    let (mut sm, rx, mut tx) = PIOBuilder::from_installed_program(program)
-        .out_pins(12, 1)
-        .pins(pins)
-        .buffers(layout)
+    let pin = output.take().ok_or("TX probe pin held")?;
+    let (mut sm, rx, mut tx) = probe_builder(program, pin, layout)
         .build(token)
         .map_err(|_| "TX probe build")?;
     check(tx_disconnect::output_isolated(), "TX probe pad isolation")?;

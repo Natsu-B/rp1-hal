@@ -1,7 +1,15 @@
 //! Gate D: one-beat PIO DMA and graceful disable, with no pin stimuli.
 #![no_std]
 #![no_main]
-#![cfg_attr(any(feature = "tx-probe", feature = "tx-campaign"), allow(dead_code))]
+#![cfg_attr(
+    any(
+        feature = "quarantine",
+        feature = "tx-probe",
+        feature = "tx-campaign",
+        feature = "tx-matrix"
+    ),
+    allow(dead_code)
+)]
 
 #[path = "../../shm-firmware/src/stack_watermark.rs"]
 mod stack_watermark;
@@ -10,9 +18,9 @@ macro_rules! log {
     ($($arg:tt)*) => { write_log(format_args!($($arg)*)) };
 }
 
-#[cfg(feature = "tx-campaign")]
+#[cfg(any(feature = "tx-campaign", feature = "tx-matrix"))]
 mod tx_disconnect;
-#[cfg(feature = "tx-campaign")]
+#[cfg(feature = "tx-matrix")]
 mod tx_matrix;
 #[cfg(feature = "tx-probe")]
 mod tx_probe;
@@ -56,23 +64,27 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let stack = unsafe { stack_watermark::paint_core::<0>() };
     let mut sys = rp1::platform::prepare(&mut core, p.platform)
         .and_then(|prepared| prepared.start())
-        .unwrap();
+        .unwrap_or_else(|_| panic!("platform init failed"));
     log!("PIO_D_PLAT ok=1 stack_free={}\n", stack.free_bytes()).unwrap();
     p.proc1.launch(&mut core).unwrap();
-    rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM0, &mut p.irq.TIMER_0).unwrap();
+    rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, Duration::secs(10))
+        .unwrap_or_else(|_| panic!("link startup failed"));
     #[cfg(feature = "tx-campaign")]
     tx_disconnect::monitor();
     #[cfg(not(feature = "tx-campaign"))]
     park()
 }
 
-#[cfg(not(any(feature = "tx-probe", feature = "tx-campaign")))]
+#[cfg(not(any(feature = "tx-probe", feature = "tx-campaign", feature = "tx-matrix")))]
 #[entry(proc1)]
 fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let stack = unsafe { stack_watermark::paint() };
     let clocks = Clocks::wait_from_proc0(&core, Duration::millis(10)).unwrap();
     let (pio, sms) = p.pio.split_wait(&clocks).unwrap();
-    let mut dma = p.dma.init(&clocks).unwrap();
+    let mut dma = p
+        .dma
+        .init(&clocks)
+        .unwrap_or_else(|_| panic!("DMA init failed"));
     let pool = p.dma_pool;
     let wait = &mut { p.wait_timer };
     let mut lease = pool.lease(0, SLOT).unwrap();
@@ -92,132 +104,128 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
         ".wrap",
     );
     let program = pio.install(&echo.program).unwrap();
+    #[cfg(not(feature = "quarantine"))]
     log!("PIO_D_INIT clocks=1 pio=1 dma=1 echo=1\n").unwrap();
-    let mut ping = p.link.open().unwrap().ping;
-    let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
-    log!(
-        "PIO_D_READY core=1 clk_hz={} divider=200:0 quantization_us=1 irq40=masked\n",
-        clocks.sys().raw()
-    )
-    .unwrap();
-    for run in 1..=2 {
-        loop {
-            let mut triggered = false;
-            let _ = ping
-                .serve(1, |word| {
-                    triggered = true;
-                    word
-                })
-                .unwrap();
-            if triggered {
-                break;
-            }
-        }
-        let start = tick();
-        let result = (|| {
-            let (a, b, c, d) = tokens;
-            let a = run_sm(a, &program, run, &mut dma.ch0, &mut lease, wait)?;
-            let b = run_sm(b, &program, run, &mut dma.ch0, &mut lease, wait)?;
-            let c = run_sm(c, &program, run, &mut dma.ch0, &mut lease, wait)?;
-            let d = run_sm(d, &program, run, &mut dma.ch0, &mut lease, wait)?;
-            Ok::<_, &'static str>((a, b, c, d))
-        })();
-        let end = tick();
-        let pass = result.is_ok() && elapsed(start, end) < PHASE_LIMIT;
+    let mut ping = p
+        .link
+        .open()
+        .unwrap_or_else(|_| panic!("link attachment failed"))
+        .ping;
+    #[cfg(feature = "quarantine")]
+    {
         log!(
-            "PIO_D_END run={run} pass={} start={start} end={end} stack_free={} error={}\n",
-            u8::from(pass),
-            stack.free_bytes(),
-            result.as_ref().err().copied().unwrap_or("None")
+            "PIO_D_QUARANTINE_READY core=1 clk_hz={}\n",
+            clocks.sys().raw()
         )
         .unwrap();
-        if !pass {
-            park();
-        }
-        tokens = result.unwrap();
+        wait_for_trigger(&mut ping);
+        let result = quarantine(sms.sm3, &program, &mut dma.ch7, &pool, lease, wait);
+        log!(
+            "PIO_D_QUARANTINE_END pass={} error={}\n",
+            u8::from(result.is_ok()),
+            result.err().unwrap_or("None")
+        )
+        .unwrap();
     }
-    let (_, _, _, last) = tokens;
-    let result = quarantine(last, &program, &mut dma.ch7, &pool, lease, wait);
-    log!(
-        "PIO_D_QUARANTINE_END pass={} error={}\n",
-        u8::from(result.is_ok()),
-        result.err().unwrap_or("None")
-    )
-    .unwrap();
+    #[cfg(not(feature = "quarantine"))]
+    {
+        let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
+        log!(
+            "PIO_D_READY core=1 clk_hz={} divider=200:0 quantization_us=1 irq40=masked\n",
+            clocks.sys().raw()
+        )
+        .unwrap();
+        for run in 1..=2 {
+            wait_for_trigger(&mut ping);
+            let start = tick();
+            let result = (|| {
+                let (a, b, c, d) = tokens;
+                let a = run_sm(a, &program, run, &mut dma.ch0, &mut lease, wait)?;
+                let b = run_sm(b, &program, run, &mut dma.ch0, &mut lease, wait)?;
+                let c = run_sm(c, &program, run, &mut dma.ch0, &mut lease, wait)?;
+                let d = run_sm(d, &program, run, &mut dma.ch0, &mut lease, wait)?;
+                Ok::<_, &'static str>((a, b, c, d))
+            })();
+            let end = tick();
+            let pass = result.is_ok() && elapsed(start, end) < PHASE_LIMIT;
+            log!(
+                "PIO_D_END run={run} pass={} start={start} end={end} stack_free={} error={}\n",
+                u8::from(pass),
+                stack.free_bytes(),
+                result.as_ref().err().copied().unwrap_or("None")
+            )
+            .unwrap();
+            if !pass {
+                park();
+            }
+            tokens = result.unwrap_or_else(|_| park());
+        }
+    }
     park()
 }
 
-#[cfg(all(feature = "tx-probe", not(feature = "tx-campaign")))]
+#[cfg(feature = "tx-probe")]
 #[entry(proc1)]
 fn main_probe(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let clocks = Clocks::wait_from_proc0(&core, Duration::millis(10)).unwrap();
     let _pio = p.pio.split_wait(&clocks).unwrap();
     let _dma = p.dma.init(&clocks).unwrap();
     let mut lease = p.dma_pool.lease(0, SLOT).unwrap();
-    let mut ping = p.link.open().unwrap().ping;
+    let mut ping = p
+        .link
+        .open()
+        .unwrap_or_else(|_| panic!("link attachment failed"))
+        .ping;
     log!("PIO_TX_PROBE_READY\n").unwrap();
-    loop {
-        let mut triggered = false;
-        let _ = ping
-            .serve(1, |value| {
-                triggered = true;
-                value
-            })
-            .unwrap();
-        if triggered {
-            break;
-        }
-    }
+    wait_for_trigger(&mut ping);
     tx_probe::run(&mut lease);
     park()
 }
 
-#[cfg(feature = "tx-campaign")]
+#[cfg(any(feature = "tx-campaign", feature = "tx-matrix"))]
 #[entry(proc1)]
 fn main_tx(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let clocks = Clocks::wait_from_proc0(&core, Duration::millis(10)).unwrap();
     let (pio, sms) = p.pio.split_wait(&clocks).unwrap();
-    let mut dma = p.dma.init(&clocks).unwrap();
+    let mut dma = p
+        .dma
+        .init(&clocks)
+        .unwrap_or_else(|_| panic!("DMA init failed"));
     let mut lease = p.dma_pool.lease(0, SLOT).unwrap();
     let mut wait = p.wait_timer;
-    let mut ping = p.link.open().unwrap().ping;
+    let mut ping = p
+        .link
+        .open()
+        .unwrap_or_else(|_| panic!("link attachment failed"))
+        .ping;
     let mut fixture = tx_disconnect::Fixture::new(p.pins.gpio12, p.pins.gpio22);
     let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
     log!("PIO_TX_READY\n").unwrap();
     for run in 1..=2 {
-        loop {
-            let mut triggered = false;
-            let _ = ping
-                .serve(1, |value| {
-                    triggered = true;
-                    value
-                })
-                .unwrap();
-            if triggered {
-                break;
-            }
-        }
+        wait_for_trigger(&mut ping);
         let start = tick();
+        #[cfg(feature = "tx-campaign")]
         let result = (|| {
             let (a, b, c, d) = tokens;
             let a = fixture.run(a, &pio, &mut dma.ch0, &mut lease, &mut wait, run)?;
-            let (a, b, c, d) = tx_matrix::run(
-                (a, b, c, d),
-                &mut fixture,
-                &pio,
-                tx_matrix::Channels {
-                    deep: &mut dma.ch0,
-                    shallow: &mut dma.ch7,
-                    sequence: 0,
-                },
-                &mut lease,
-                &mut wait,
-                run,
-            )?;
             let a =
                 fixture.restart_after_cancel(a, &pio, &mut dma.ch0, &mut lease, &mut wait, run)?;
             Ok::<_, &'static str>((a, b, c, d))
         })();
+        #[cfg(feature = "tx-matrix")]
+        let result = tx_matrix::run(
+            tokens,
+            &mut fixture,
+            &pio,
+            tx_matrix::Channels {
+                deep: &mut dma.ch0,
+                shallow: &mut dma.ch7,
+                sequence: 0,
+            },
+            &mut lease,
+            &mut wait,
+            run,
+        );
         let end = tick();
         log!(
             "PIO_TX_END run={run} pass={} start={start} end={end} error={}\n",
@@ -228,6 +236,21 @@ fn main_tx(core: Proc1, p: rp1::Proc1Resources) -> ! {
         tokens = result.unwrap_or_else(|_| park());
     }
     park()
+}
+
+fn wait_for_trigger(ping: &mut rp1::link::Ping) {
+    loop {
+        let mut triggered = false;
+        let _ = ping
+            .serve(1, |word| {
+                triggered = true;
+                word
+            })
+            .unwrap_or_else(|_| panic!("phase trigger failed"));
+        if triggered {
+            return;
+        }
+    }
 }
 
 fn park() -> ! {
@@ -608,6 +631,15 @@ fn exchange(
 }
 
 #[inline(never)]
+fn echo_builder<'program, 'pio>(
+    program: &'program InstalledProgram<'pio>,
+) -> PIOBuilder<'program, 'pio> {
+    PIOBuilder::from_installed_program(program)
+        .clock_divisor_fixed_point(200, 0)
+        .mov_status(ECHO_STATUS)
+}
+
+#[inline(never)]
 fn run_sm<const SM: u8>(
     token: Sm<SM>,
     program: &InstalledProgram<'_>,
@@ -616,11 +648,7 @@ fn run_sm<const SM: u8>(
     lease: &mut Lease<'_>,
     wait: &mut WaitTimer,
 ) -> Checked<Sm<SM>> {
-    let (mut sm, rx, mut tx) = PIOBuilder::from_installed_program(program)
-        .clock_divisor_fixed_point(200, 0)
-        .mov_status(ECHO_STATUS)
-        .build(token)
-        .map_err(|_| "SM build")?;
+    let (mut sm, rx, mut tx) = echo_builder(program).build(token).map_err(|_| "SM build")?;
     let mut rx = rx.into_dma();
     for inbound in [false, true] {
         for n in WORDS {
@@ -814,9 +842,7 @@ fn quarantine<const SM: u8>(
     mut lease: Lease<'_>,
     wait: &mut WaitTimer,
 ) -> Checked<()> {
-    let (sm, _rx, mut tx) = PIOBuilder::from_installed_program(program)
-        .clock_divisor_fixed_point(200, 0)
-        .mov_status(ECHO_STATUS)
+    let (sm, _rx, mut tx) = echo_builder(program)
         .build(token)
         .map_err(|_| "quarantine SM build")?;
     // Keep an owned destination and lease through an abort with outstanding payload.

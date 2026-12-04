@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Score a single cold boot of the TX cancellation and output-disconnect fixture."""
+"""Score the TX cancellation matrix and output-disconnect boots together."""
 
 import sys
 from pathlib import Path
@@ -22,15 +22,16 @@ def matrix_checksum(payload):
     return str(checksum)
 
 
-def verify(output):
-    ends, aborts, full, restarts, pulses = {}, {}, {}, {}, {}
-    sequence = {1: 0, 2: 0}
+def read_rows(output, matrix_profile, sequence, aborts, full, restarts, pulses):
+    ends = {}
     for line in without_printk(output).splitlines():
         if line.startswith(("PIO_TX_CANCEL_FAIL ", "PIO_TX_PATH_FAIL ", "PIO_TX_ECHO_FAIL ", "PIO_S1_STOP_FAIL ")):
             raise ValueError(line)
         if not line.startswith(("PIO_TX_END ", "PIO_TX_ABORT ", "PIO_TX_FULL ", "PIO_TX_RESTART ", "PIO_S1 ")):
             continue
         matrix = line.startswith(("PIO_TX_ABORT ", "PIO_TX_FULL "))
+        if not line.startswith("PIO_TX_END "):
+            assert matrix == matrix_profile, line
         if matrix:
             line, _, checksum = line.rpartition(" sum=")
             assert matrix_checksum(line) == checksum, (line, checksum)
@@ -45,6 +46,7 @@ def verify(output):
             assert run == len(ends) + 1 and row.pop("seq") == sequence[run], (sequence, row)
             sequence[run] += 1
         if tag == "PIO_TX_END":
+            assert run == len(ends) + 1, row
             entries, key = ends, run
         elif tag == "PIO_TX_ABORT":
             entries, key = aborts, (run, row["sm"], row["words"], row["trial"])
@@ -57,14 +59,24 @@ def verify(output):
         assert key not in entries, key
         entries[key] = row
 
+    assert set(ends) == {1, 2}, ends
+    return ends
+
+
+def verify(disconnect, matrix):
+    aborts, full, restarts, pulses = {}, {}, {}, {}
+    sequence = {1: 0, 2: 0}
+    disconnect_ends = read_rows(disconnect, False, sequence, aborts, full, restarts, pulses)
+    matrix_ends = read_rows(matrix, True, sequence, aborts, full, restarts, pulses)
     assert sequence == {1: MATRIX_RECORDS, 2: MATRIX_RECORDS}, sequence
     print(f"PIO_TX_MATRIX_VERIFY run1={sequence[1]} run2={sequence[2]} checksum=fnv1a32")
     stop_max = 0
     full_max = {8: 0, 16: 0}
     full_pulls = {8: [], 16: []}
     for run in (1, 2):
-        end = ends.pop(run)
-        assert end["pass"] == 1 and elapsed(end["start"], end["end"]) < 30_000_000, end
+        ends = (disconnect_ends[run], matrix_ends[run])
+        assert all(end["pass"] == 1 for end in ends), ends
+        assert sum(elapsed(end["start"], end["end"]) for end in ends) < 30_000_000, ends
         for sm in range(4):
             prefixes = []
             for words in WORDS:
@@ -137,7 +149,7 @@ def verify(output):
                   f"calibration_limit_us={calibration_limit} limit_us={limit} "
                   f"od_bracket_max_us={max(brackets)} decay_upper_us={max(decay)} reference_lower_us={min(reference)} "
                   f"truncated_upper_us={max(widths, default=0)} pulls={min(pulls)}..{max(pulls)}")
-    assert not (ends or aborts or full or restarts or pulses), (ends, aborts, full, restarts, pulses)
+    assert not (aborts or full or restarts or pulses), (aborts, full, restarts, pulses)
     print(f"PIO_TX_VERIFY aborts=400 reopen_only=400 reuse=400 stop_max_us={stop_max}")
     for capacity, maximum in full_max.items():
         pulls = full_pulls[capacity]
@@ -168,4 +180,6 @@ def check_pulse(row, up):
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]).read_text(errors="replace"))
+    if len(sys.argv) != 3:
+        sys.exit("usage: verify-tx.py DISCONNECT_UART0 MATRIX_UART0")
+    verify(*(Path(name).read_text(errors="replace") for name in sys.argv[1:]))

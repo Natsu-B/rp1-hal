@@ -15,6 +15,11 @@ STATIC
   fixtures use the NOTE 3 ping trigger. The UART0 loopback report likewise uses
   the NOTE 3 session. Build the guest clients with the matching firmware.
 
+- **Breaking. STATIC.** PIO DMA parity runs its quarantine check on a separate
+  `quarantine` image. TX cancellation uses `tx-campaign` for disconnect and
+  restart and `tx-matrix` for the transfer matrix. Each verifier takes both
+  UART0 captures for its proof.
+
 - **Breaking. STATIC.** DMA declarations generate `rp1::DmaChannel<N>` and
   `rp1::DmaMode` for their owner core. The controller owns the IRQ binding.
 

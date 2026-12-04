@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify both Gate D phases and the lost-stop-proof test on one cold boot."""
+"""Verify the two Gate D phases and the separate quarantine boot."""
 
 import re
 import sys
@@ -32,12 +32,12 @@ def measured_range(row, low, high, low_prefix, high_prefix):
     return lower, upper
 
 
-def verify(output):
+def read_records(output, markers):
     records = {}
     for marker, body in re.findall(r"\bPIO_D_(\w+) ([^\n]*)", without_printk(output)):
         if marker == "PLAT":
             continue
-        assert marker not in ("TRIAL_FAIL", "DMA_ERROR"), body
+        assert marker in markers, (marker, body)
         row = dict(re.findall(r"(\w+)=([^\s]+)", body))
         key = (marker,)
         if marker in ("FIFO", "ABORT", "END"):
@@ -48,6 +48,13 @@ def verify(output):
             key += (int(row["rx"]), int(row["words"]))
         assert key not in records, key
         records[key] = row
+
+    return records
+
+
+def verify(transfer, quarantine):
+    records = read_records(transfer, {"INIT", "READY", "FIFO", "ABORT", "END"})
+    quarantine_records = read_records(quarantine, {"QUARANTINE_READY", "QUARANTINE", "QUARANTINE_END"})
 
     def take(key, **expected):
         row = records.pop(key)
@@ -85,6 +92,9 @@ def verify(output):
                     min_us = min(min_us, lower)
                     max_us = max(max_us, upper)
         assert partials > 0, ("no transfers stopped after a proper prefix", run)
+    assert not records, records
+    records = quarantine_records
+    take(("QUARANTINE_READY",), core=1, clk_hz=200000000)
     lost = take(("QUARANTINE",), sm=3, active=1, disabled=1, masked=1, terminal=1 << 31,
                 level=8, fdebug=0, decision="Err(Quarantined(2147483648))", retry="Err(Recovering)",
                 held=1, claimed=1, fifo=1)
@@ -97,4 +107,6 @@ def verify(output):
 
 
 if __name__ == "__main__":
-    verify(Path(sys.argv[1]).read_text(errors="replace"))
+    if len(sys.argv) != 3:
+        sys.exit("usage: verify.py TRANSFER_UART0 QUARANTINE_UART0")
+    verify(*(Path(name).read_text(errors="replace") for name in sys.argv[1:]))

@@ -139,9 +139,11 @@ jobs:
           - { package: pio-irq-parity }
           - { package: pio-irq-parity, name: proc0, features: --features proc0 }
           - { package: pio-dma-parity }
+          - { package: pio-dma-parity, name: quarantine, features: --features quarantine }
           - { package: pio-deadman }
           - { package: pio-dma-parity, name: tx-probe, features: --features tx-probe }
           - { package: pio-dma-parity, name: tx-campaign, features: --features tx-campaign }
+          - { package: pio-dma-parity, name: tx-matrix, features: --features tx-matrix }
           - { package: dma-parity }
           - { package: dma-irq-parity, name: proc0, profile: dma-irq-lab, features: --features proc0 }
           - { package: dma-irq-parity, name: proc1, profile: dma-irq-lab }
