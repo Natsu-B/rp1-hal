@@ -449,7 +449,18 @@ Applying the same formula to the 2026-12-01 handler depths gives 832 B for
 dual-core and ping-firmware (`link-wake`), above the 768 B margin (STATIC).
 
 dma-irq-parity is built for size: the compiler outlines function epilogues, which the tool does
-not follow. CI requires a bound of at most 768 B of every image with a size budget:
+not follow. The DMA gate checks interrupt nesting separately with
+`dma-irq-parity/stack_bound.py` (STATIC, `dma-irq-lab` transfer and recovery images).
+The linked SCMI IRQ57 path uses 208 B before its exception frame.
+
+| DMA owner | Nesting bound, owner / peer (B) | Minimum UART-reported unused stack, owner / peer (B) |
+|---|---:|---:|
+| proc0 | 708 / 324 | 1020 / 324 |
+| proc1 | 388 / 644 | 396 / 964 |
+
+The UART gate retains its existing floors when a linked handler gets smaller.
+
+CI requires a bound of at most 768 B of every image with a size budget:
 
 ```sh
 python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/release/dual-core

@@ -17,7 +17,7 @@ DROP_ACK_US = 20
 # linked handlers in bytes, from stack_bound.py. One level per priority, each with a 36-byte
 # exception frame.
 FRAME = 36
-SCMI, DEVICE, DEFAULT, FAULT, PCIE, HARDFAULT = 216, 72, 8, 120, 40, 88
+SCMI, DEVICE, DEFAULT, FAULT, PCIE, HARDFAULT = 208, 72, 8, 120, 40, 88
 
 
 def nesting(*levels):
