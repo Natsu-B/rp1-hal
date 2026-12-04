@@ -165,7 +165,7 @@ impl Safety {
             }
         }
         // Only proc0's IRQ57 server has been checked with the gate (host tests, the static check,
-        // the ISRAM fit, one diagnostic boot on the bench); proc1's server and relay have not.
+        // the ISRAM fit, the lab boots of docs/safety.md); proc1's server and relay have not.
         if d.scmi_core() != 0 {
             return Err(
                 "E7: [safety] with services.scmi core = \"proc1\" is not supported in this version; leave the SCMI server on proc0"

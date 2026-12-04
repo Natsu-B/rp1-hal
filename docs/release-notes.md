@@ -2,7 +2,8 @@
 
 STATIC
 
-- **STATIC. HW: not run.** Safety outputs without a lease (`docs/safety.md`). A product that
+- **STATIC; HW 2026-12-04 for the lab rows of `docs/safety.md` §7** (one counted campaign of six
+  cold boots, one per lab image; the earlier failed runs are listed there). Safety outputs without a lease (`docs/safety.md`). A product that
   declares `[package.metadata.rp1.safety]` (monitor core, owner core, `progress_ms`, the
   progress sources, the enable pin and the outputs with their safe levels and pads) and enables
   rp1-hal's `safety` feature gets `p.safety`. The declared pins belong to it: on the owner core

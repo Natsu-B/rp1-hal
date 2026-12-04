@@ -62,7 +62,7 @@ mod tests;
 use io::{Hw, Monitor, Owned, Word};
 
 /// The longest delay from the monitor's SysTick becoming due to its first instruction that the
-/// preparation time assumes (M of design §10). Not measured yet (H).
+/// preparation time assumes (M of design §10). An assumption (H); lab boots saw <= 2 us.
 pub const MONITOR_DELAY_BUDGET_US: u32 = 1_000;
 
 /// The outputs' rows of the table, a resident static of generated code.

@@ -93,7 +93,7 @@ host の workspace の build は package の間で feature が混ざるため）
 | `gpio_irq` のピンは不可 | FORCE / RELEASE は CTRL を語全体で書くので、CTRL の IRQ mask を消す |
 | どちらの core も `systick = true` 不可 | 両 core の SysTick を監視と backstop が使う |
 | `clock.clk_sys_hz` は 200 MHz（v0.1 が受け付ける唯一の値） | 両 SysTick の reload は 200 MHz の S。監視は clk_sys がこの時計でない間 arm を出さない（§3） |
-| `services.scmi` の `core = "proc1"` と一緒に宣言できない（この版） | gate と同居を調べた SCMI サーバーは proc0 の IRQ57 だけ（host 試験、静的検査、ISRAM の収まり、実機の診断 1 boot）。proc1 のサーバーと IRQ57 の中継は gate と一緒に試験した像が無い |
+| `services.scmi` の `core = "proc1"` と一緒に宣言できない（この版） | gate と同居を調べた SCMI サーバーは proc0 の IRQ57 だけ（host 試験、静的検査、ISRAM の収まり、実機の `lab/safe-outputs` の boot、§7）。proc1 のサーバーと IRQ57 の中継は gate と一緒に試験した像が無い |
 
 **pad は宣言から作る**（`drive = "2mA" | "4mA" | "8mA" | "12mA"`、`slew = "slow" | "fast"`、`pull = "none" | "down" | "up" | "keep"`）。
 既定: `gpio` は 4 mA・slow・pull-down（`PadConfig::OUTPUT_DEFAULT`）、`pwm` は 8 mA・fast・pull なし（PWM driver の値）。どちらも IE と Schmitt は有効。
@@ -135,7 +135,7 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 - **core の終わり**（`status::stop`・panic・fault）: 詳細 → `STATE` → DSB → FORCE（`gate::end`）。feature `safety` の rp1-rt が `finish` の中で生成した hook を呼ぶ。
 - **SCMI**（この版では proc0 の IRQ57 がサーバー。monitor でも owner でもよい）: SCMI の線は優先度 6 / 7、監視と backstop の SysTick は 2 なので、
   SCMI は gate を遅らせない。gate のどの経路も SCMI に依らない。
-- **SCMI を処理する core の終わり**（STATIC、コードから。実機は `lab/safe-outputs` の end-monitor 像の行）: `finish` が他の core と同じく FORCE する。
+- **SCMI を処理する core の終わり**（STATIC、コードから。HW 2026-12-04: `lab/safe-outputs` の end-monitor 像 2 つ、各 1 boot。終わった後の SCMI の読み 20 回がすべて応答）: `finish` が他の core と同じく FORCE する。
   **SCMI は止まらない**: panic・fault の park は BASEPRI を優先度 2 まで上げ、IRQ57 が動いていなければ fault の優先度に上げて処理を続ける
   （rp1-rt の `mask_for_park`）。その core の SysTick は止まり、もう一方の core が FORCE を保つ（backstop なら `MON_BEAT` が止まって毎回 FORCE、
   監視なら相手の `STATE` を見て Blocked）。`status::stop` は何も mask しないので、SCMI もその core の SysTick も動き続ける。
@@ -159,10 +159,10 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 ## 5. 保証表（lease なし）
 
 記号: P = progress_ms、S = P/4、M = 監視 SysTick の最大入場遅延、M' = backstop の同じ値、W = FORCE の表の時間（store と readback × 2 × ピン）、W_r = release の m2〜m4。
-M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。実機の診断 1 boot が PASS したが、判定に使う counted の boot は未実行なので数値を名乗らない）。
+M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。実機の値は boot ごとに測ってその boot の行の上限に使う。counted は像ごとに 1 boot だけなので、製品の上限としての数値は名乗らない）。
 
 根拠の印: **model** = host の模型（`rp1_proto::safety::tests`、全 interleaving、STATIC）、**host** = HAL の host 試験（`rp1_hal::safety::tests`、記録した MMIO、STATIC）、
-**H** = 前提 H の下でだけ成り立つ（下）、**HW** = 実機で測った（**まだどの行にも無い**: 診断 1 boot の PASS だけで、counted は未実行）、**UNKNOWN** = 値が無い。
+**H** = 前提 H の下でだけ成り立つ（下）、**HW** = 実機で測った（下の表の行はまだ HW に上げていない: counted は像ごとに 1 boot、§7）、**UNKNOWN** = 値が無い。
 
 **模型が扱うもの・扱わないもの**: 模型（M2a / M2b）は gate と Watcher の手順を語と 2 つのピン（EN・X）の単位で、全 interleaving と core の停止で調べる。
 扱わないもの: 時刻の値（G1〜G3 は時計なし、G4 は S/4 単位）、RT の詳細記録・例外入場・割り込み待ち、端子への到達（レジスタの語まで）、HAL の配線（host 試験が見る）、
@@ -194,7 +194,7 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 | 優先度 0 / 1 か PRIMASK の暴走で両 core の SysTick が飢餓、APB / PCIe の bus stall、両 core 停止 | なし | **上限なし** | model（B8: 2 core 停止は反例が出る） | dead-man（S2）か外部 watchdog |
 | 電源投入 → 監視の最初の tick、RP1 reset 中 | なし | pad は reset 時 OD = 1（DS 表 21、DOC）。レベルは pull / 外付け抵抗次第 | DOC | 最初の tick 以後は FORCE |
 | `p.safety` の前 | 監視の FORCE | 監視の開始から **4S + M** 以内の最初の tick から FORCE（clk_sys が XOSC の間の周期は 4S）。driver はピンを持たないので、`p.safety` が FORCE するまでピンを駆動できない | STATIC | — |
-| `platform::prepare` の前（clk_sys = XOSC） | 健康（clk_sys のレジスタ） | arm を出さない・release しない（周期 4S の間、§3「prepare の前」）。arm の途中で clk_sys が変われば次の tick（S + M）で Blocked（`Clock`） | host（`no_arm_is_offered_or_released_before_clk_sys_is_final`、`an_arm_ends_when_clk_sys_leaves_its_final_clock`）。実機の行（`lab/safe-outputs` の `SAFE_CLOCK`、`lab/safe-outputs-early`）は未実行 | この間の上限は 4S を使う（progress の行は P + 8S + 2M + W） |
+| `platform::prepare` の前（clk_sys = XOSC） | 健康（clk_sys のレジスタ） | arm を出さない・release しない（周期 4S の間、§3「prepare の前」）。arm の途中で clk_sys が変われば次の tick で Blocked（`Clock`。clk_sys が XOSC に戻った時、その tick は最大 4S + M 後） | host（`no_arm_is_offered_or_released_before_clk_sys_is_final`、`an_arm_ends_when_clk_sys_leaves_its_final_clock`）。実機の行（`lab/safe-outputs` の `SAFE_CLOCK`、`lab/safe-outputs-early`）は HW 2026-12-04（§7） | この間の上限は 4S を使う（progress の行は P + 8S + 2M + W） |
 | clk_sys / PLL / XOSC 停止 | なし | 上限なし | — | 最後の出力が続く見込み（I） |
 | 誤った duty・目標 | なし | 防げない | — | 利用者の上限検査 |
 | 監視と owner が同じ core | — | 「片コア停止」の行（owner と監視の停止）は名乗れない | — | build が警告 |
@@ -224,7 +224,7 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 | rp1-build `safety::tests` | 表の生成（EN 先頭、FUNCSEL、pad）、E7 の拒否（出力 5 本を含む）、生成コード、宣言の無い時の 1 行、生成した試験用のコードが最新であること |
 | rp1-rt `with_safety_the_state_goes_through_the_hook_after_the_details` | hook の位置（詳細の後、STATE の store を hook が持つ） |
 | `lab/safe-outputs/static_check.py`（CI の firmware 行） | handler・そこから呼ぶ関数・表・行の配置、常駐部の外への分岐、間接分岐 |
-| 実機 `lab/safe-outputs`（測定 2 と刺激）、`lab/safe-outputs-early`（prepare の前の arm） | §5 の UNKNOWN の値と各行の上限。診断の boot（HW、2026-12-04）: 全行の像は 2 回 PASS（2 回目は ESP32 の記録つき。衝突と m4 の停止の上限は当時の数え方の誤りで UNPROVEN、下）、early の像は 1 回 FAIL（行の前提の誤り: 監視の最初の tick の前の `Off` を「Blocked(None) 以外」に数えた。`Off` では何も提示・release されない）。counted の boot は**未実行** |
+| 実機 `lab/safe-outputs`（測定 2 と刺激）、`lab/safe-outputs-early`（prepare の前の arm） | §5 の UNKNOWN の値と各行の上限。HW、2026-12-04。診断の boot: 全行の像は最初の 1 回が FAIL（計測器の誤り）、その後 4 回 PASS（うち 1 回は衝突と m4 の停止の上限が当時の数え方の誤りで UNPROVEN、下）。early の像は 1 回 FAIL（行の前提の誤り: 監視の最初の tick の前の `Off` を「Blocked(None) 以外」に数えた。`Off` では何も提示・release されない）、その後 2 回 PASS。counted: 1 回目は 5 つの像が PASS した後、途中の復元 boot で runner が失敗して FAIL（6 つ目の像は boot せず）。2 回目は PASS（cold boot 6 回、像ごとに 1 回、UNPROVEN なし）。限界: counted は像ごとに 1 boot、前提 H と PWM の settle は H のまま |
 
 **trip と release の同時の上限をどう観測するか**: 競合する 2 者は RP1 の 2 つの core（trip する owner と、PRIMASK 内で release する監視）なので、その間 RP1 の中に
 EN を標本する core が無い。trip する core の標本は trip の直前の 1 つ（stamp の数 µs 前）と、自分の FORCE が終わった後のものだけで、標本の間隔は約 10 µs。
