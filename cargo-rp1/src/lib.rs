@@ -1105,6 +1105,7 @@ pub fn check_raw_scratch(
 
 struct Instruction {
     address: u32,
+    /// The mnemonic as objdump printed it (`bhi.n`); [`mnemonic::decode`] reads it.
     op: String,
     args: String,
     after_data: bool,
@@ -1200,7 +1201,7 @@ fn parse(text: &str) -> (Vec<Instruction>, Vec<usize>) {
         }
         instructions.push(Instruction {
             address,
-            op: op.split('.').next().unwrap().to_string(),
+            op: op.to_string(),
             args: p.next().unwrap_or("").trim().to_string(),
             after_data: std::mem::take(&mut after_data),
         });
