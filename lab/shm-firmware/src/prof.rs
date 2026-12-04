@@ -4,7 +4,6 @@
 //! the memory cost being measured. Results go to UART0 as `PROF <name> n=<n> cyc=<total>`.
 use super::rp1;
 use core::cell::UnsafeCell;
-use rp1_hal::log;
 use rp1_proto::shm::{Overflow, RingRx, RingTx};
 
 const SYST_CSR: *mut u32 = 0xe000_e010usize as _;

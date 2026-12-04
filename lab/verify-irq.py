@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
-"""Strict pass/fail for one boot of the interrupt proof image (`lab/irq-proof`, `lab/check-irq.sh`),
+"""Strict pass/fail for the proc1, proc0 and local-i2c boots of lab/irq-proof (lab/check-irq.sh),
 or with --sweep of the sweep image (`lab/irq-sweep`, `lab/check-sweep.sh`).
 
-Usage: verify-irq.py [--uart0 FILE] [--uart10 FILE] [--nonce HEX] [--proof-only]
+Usage: verify-irq.py --uart0 FILE --uart10 FILE --proc0-uart0 FILE --proc0-uart10 FILE
+                     --local-i2c-uart0 FILE --local-i2c-uart10 FILE
+                     [--nonce HEX] [--proc0-nonce HEX] [--local-i2c-nonce HEX] [--proof-only]
        verify-irq.py --sweep [--uart0 FILE] [--uart10 FILE] [--nonce HEX] [--json FILE]
        (files default to the environment variables IRQ_UART0 and IRQ_UART10)
 
 UART0 is the RP1 log, UART10 the bootloader banner and the Linux console; raw captures or
 captures with a prefix on each line both work. A capture may hold several boots:
 
-- UART0 is cut at each `IRQ_PROOF_BEGIN`; the boot checked is the last one, or the one whose
-  nonce is given with --nonce. Every marker line of that boot must carry its nonce, so a line
-  of another boot in the range is an error.
+- UART0 is cut at the profile's begin marker. The verifier checks the last boot or the
+  boot with the requested nonce. Its markers must carry its nonce.
 - UART10 is cut at each bootloader banner (`RPi: BOOTSYS`); the boot checked is the one where
   `check-irq.sh` printed the same nonce (`IRQ_NONCE=`), which it reads from the firmware.
 
 PASS needs every marker once, with the values of the contract below (not just present), no
-`IRQ_PROOF_FAIL`, `IRQ_PROOF_PASS` as the last marker, the USB-PD banner lines
-(`usb_pd_init status 3`, `max-current 3000`), and the doorbell run on the Linux side. The SHM
-regression and the notification proofs of the same boot (UART10_NOTIFY, in check-irq.sh's
-order; any `<NAME>_STALL` fails) are required too unless --proof-only is given. Findings that
+`IRQ_PROOF_FAIL`, the profile’s pass line as the last marker, the USB-PD banner lines
+(`usb_pd_init status 3`, `max-current 3000`), and the Linux checks for that profile. The SHM
+regression and each profile’s notification proofs in check-irq.sh order are required unless --proof-only
+is given. Any `<NAME>_STALL` fails. Findings that
 are not pass conditions (`IRQ_INTF_ONLY`, the record-only `CONTROL_J1` / `CONTROL_J2` lines)
 are printed as `INFO`.
 
@@ -77,25 +78,36 @@ INTF = {"pre_pending": 0, "post_pending": 0}
 DBELL = {"n": 1, "ipsr": 16, "pre_pending": 0, "post_pending": 0}
 CONTRACT = {
     "IRQ_PROOF_BEGIN": {"sweep": 0},
-    "IRQ_P0_TIMER0": {**TIMER, "ipsr": 42},
     "IRQ_P1_TIMER1": {**TIMER, "ipsr": 43},
     "IRQ_INTF_ONLY core=0": {**INTF, "pin": 22},
     "IRQ_P0_GPIO22": {"n": 100, "ipsr": 16, "pre_pending": 0, "post_pending": 0},
     "IRQ_P0_DBELL": {**DBELL, "pin": 26},
     "IRQ_P1_DBELL": {**DBELL, "pin": 27},
-    "IRQ_WRAP i2c1": {**WRAP, "ipsr": 24},
     "IRQ_WRAP spi0": {**WRAP, "ipsr": 35},
     "IRQ_CS": {"iters": at_least(100_000), "isr_n": at_least(1000), "torn": 0,
                "control_torn": at_least(1), "max_masked_us": at_most(MAX_MASKED_US)},
     "IRQ_LOG": {"main_lines": LOG_MAIN_LINES, "isr_dropped": at_least(1),
                 "drop_max_us": at_most(MAX_MASKED_US)},
     "IRQ_DEFAULT": {"irq": 28, "count": 1, "masked": 1, "pre_count": 0, "pre_pending": 0},
-    "IRQ_P1_GPIO27": {"ipsr": 16, "seen": at_least(1000)},
+    "IRQ_P1_GPIO27": {"ipsr": 16, "entries": at_least(1)},
+    "IRQ_P1_PING": {"ipsr": 0, "seen": at_least(1000)},
     "IRQ_XCORE": {"p0_seen_27": 0, "p1_seen_26": 0},
     "IRQ_UNHANDLED": {"p0": 0, "p1": 1},
     "IRQ_STACK": {"p0_free": at_least(MIN_STACK_FREE), "p1_free": at_least(MIN_STACK_FREE)},
     "IRQ_MASKED": {"p0_max_us": at_most(MAX_MASKED_US), "p1_max_us": at_most(MAX_MASKED_US)},
     "IRQ_PROOF_PASS": {},
+}
+PROC0_CONTRACT = {
+    "IRQ_PROC0_BEGIN": {},
+    "IRQ_P0_TIMER0": {**TIMER, "ipsr": 42},
+    "IRQ_P0_DBELL": {**DBELL, "pin": 26},
+    "IRQ_PROC0_STACK": {"p0_free": at_least(MIN_STACK_FREE), "p1_free": at_least(MIN_STACK_FREE)},
+    "IRQ_PROC0_PASS": {},
+}
+LOCAL_I2C_CONTRACT = {
+    "IRQ_LOCAL_I2C_BEGIN": {},
+    "IRQ_WRAP i2c1": {**WRAP, "ipsr": 24},
+    "IRQ_LOCAL_I2C_PASS": {},
 }
 # Lines that may repeat or be absent; they never decide by themselves.
 INFORMATIONAL = ("IRQ_LOG_MAIN", "IRQ_LOG_ISR", "IRQ_INTF_INTE")
@@ -142,17 +154,19 @@ def boots(lines, start):
     return [lines[a:b] for a, b in zip(at, at[1:] + [len(lines)])]
 
 
-def verify_uart0(text, nonce=None, regression=True):
+def verify_uart0(text, nonce=None, regression=True, *, profile="proc1"):
     """Returns (failures, info, nonce) for the selected boot of a UART0 capture. With
     `regression`, proc1's stack must also have been reported after each shm command."""
-    found = boots(text.splitlines(), r"\bIRQ_PROOF_BEGIN\b")
+    contract = {"proc1": CONTRACT, "proc0": PROC0_CONTRACT, "local-i2c": LOCAL_I2C_CONTRACT}[profile]
+    first, last = next(iter(contract)), next(reversed(contract))
+    found = boots(text.splitlines(), rf"\b{first}\b")
     if not found:
-        return ["UART0: no IRQ_PROOF_BEGIN"], [], None
+        return [f"UART0: no {first}"], [], None
     if nonce is None:
         boot = found[-1]
         nonce = parse(boot[0])[1].get("nonce")
         if nonce is None:
-            return ["UART0: IRQ_PROOF_BEGIN without a nonce"], [], None
+            return [f"UART0: {first} without a nonce"], [], None
     else:
         matching = [b for b in found if parse(b[0])[1].get("nonce") == nonce]
         if len(matching) != 1:
@@ -186,7 +200,7 @@ def verify_uart0(text, nonce=None, regression=True):
                 info.append(line[MARKER.search(line).start():].strip())
             continue
         order.append(key)
-        if key not in CONTRACT:
+        if key not in contract:
             failures.append(f"UART0 unknown marker: {line.strip()[:160]}")
         elif key in seen:
             failures.append(f"UART0 {key}: more than once")
@@ -195,7 +209,7 @@ def verify_uart0(text, nonce=None, regression=True):
             if name == "IRQ_INTF_ONLY":
                 info.append(line[MARKER.search(line).start():].strip())
 
-    for key, wanted in CONTRACT.items():
+    for key, wanted in contract.items():
         fields = seen.get(key)
         if fields is None:
             failures.append(f"UART0 {key}: missing")
@@ -205,10 +219,12 @@ def verify_uart0(text, nonce=None, regression=True):
             ok = value is not None and (want(value) if callable(want) else value == want)
             if not ok:
                 failures.append(f"UART0 {key}: {field}={fields.get(field)}")
-    if regression and commands < SHM_COMMANDS:
+    if regression and profile == "proc1" and commands < SHM_COMMANDS:
         failures.append(f"UART0 stack after shm commands: {commands} lines, not {SHM_COMMANDS}")
-    if order and order[-1] != "IRQ_PROOF_PASS" and "IRQ_PROOF_PASS" in order:
-        failures.append(f"UART0 {order[-1]}: after IRQ_PROOF_PASS")
+    if order and order[-1] != last and last in order:
+        failures.append(f"UART0 {order[-1]}: after {last}")
+    if profile != "proc1":
+        return failures, info, nonce
 
     main = [number(f.get("i", "")) for f in seen.get("IRQ_LOG_MAIN", [])]
     if main != list(range(LOG_MAIN_LINES)):
@@ -225,6 +241,7 @@ def verify_uart0(text, nonce=None, regression=True):
 
 # Linux console, in the order check-irq.sh prints them.
 UART10_PROOF = [
+    ("profile", r"\bIRQ_CHECK_PROFILE=proc1\b"),
     ("window probe", r"\bWINDOW_PASS bytes=\d+ all_words errors=0\b"),
     ("Ready", r"\bSHM_READY generation=\d+\b"),
     ("probe exit", r"\bSHM_PROBE_RC=0(?!\S)"),
@@ -237,14 +254,6 @@ UART10_NOTIFY = [
     ("(b) DOWNIRQ_PASS", r"\bDOWNIRQ_PASS\b"),
     ("(h) DOWNIRQ_MORE", r"\bDOWNIRQ_MORE raises=[1-9]\d* missing=0 corrupt=0 stalls=0\b"),
     ("(h) DOWNIRQ_MORE_PASS", r"\bDOWNIRQ_MORE_PASS\b"),
-    ("(c)(d) DOWN0IRQ", r"\bDOWN0IRQ ring=down0 n=10000 missing=0 corrupt=0 stalls=0 "),
-    ("(c)(d) DOWN0IRQ_PASS", r"\bDOWN0IRQ_PASS\b"),
-    ("(g) RINGIRQ0_PASS", r"\bRINGIRQ0_PASS\b"),
-    ("(g) SCMI still serving", r"\bRP1_STATUS .*\bpcie=Up scmi=Serving\(requests=[1-9]"),
-    ("(g) cores healthy", r"\bRP1_HEALTH Ok\b"),
-    ("(e) MIXIRQ", r"\bMIXIRQ .*\bmissing=0 corrupt=0 .*\blate_pct=(?:0\.\d+|1\.00)\b"),
-    ("(e) MIXIRQ_PASS", r"\bMIXIRQ_PASS\b"),
-    ("(f) IRQPAIR_PASS", r"\bIRQPAIR_PASS\b"),
     ("(i) 50 killed writers", r"\bDOWNIRQ_KILLS=50\b"),
     ("(i) DOWNIRQ after them", r"\bDOWNIRQ ring=down1 n=10000 missing=0 corrupt=0 stalls=0 "),
     ("(i) DOWNIRQ_KILL_PASS", r"\bDOWNIRQ_KILL_PASS\b"),
@@ -252,6 +261,31 @@ UART10_NOTIFY = [
     ("(i) DOWNIRQ_UNRUNG_PASS", r"\bDOWNIRQ_UNRUNG_PASS\b"),
     ("(i) reopen drained them", r"\bDOWNIRQ_REOPEN ring=down1 n=8 received=8 corrupt=0 \S+ errors=0 "),
     ("(i) DOWNIRQ_REOPEN_PASS", r"\bDOWNIRQ_REOPEN_PASS\b"),
+]
+UART10_LOCAL_I2C = [
+    ("profile", r"\bIRQ_CHECK_PROFILE=local-i2c\b"),
+    ("I2C1 disabled in Linux", r"\bI2C1_DT=\S+ status=disabled\b"),
+    ("script result", r"\bIRQ_CHECK_RESULT=PASS\b"),
+    ("terminal marker", r"\bIRQ_CHECK_END\b"),
+]
+UART10_PROC0_PROOF = [
+    ("profile", r"\bIRQ_CHECK_PROFILE=proc0\b"),
+    ("Ready", r"\bSHM_READY generation=\d+\b"),
+    ("Ready exit", r"\bSHM_READY_RC=0(?!\S)"),
+]
+UART10_PROC0_REGRESSION = [
+    ("(c)(d) DOWN0IRQ", r"\bDOWN0IRQ ring=down0 n=10000 missing=0 corrupt=0 stalls=0 "),
+    ("(c)(d) DOWN0IRQ_PASS", r"\bDOWN0IRQ_PASS\b"),
+    ("(g) RINGIRQ0_PASS", r"\bRINGIRQ0_PASS\b"),
+    ("(g) SCMI still serving", r"\bRP1_STATUS .*\bpcie=Up scmi=Serving\(requests=[1-9]"),
+    ("(g) cores healthy", r"\bRP1_HEALTH Ok\b"),
+    ("(e) MIXIRQ", r"\bMIXIRQ .*\bmissing=0 corrupt=0 .*\blate_pct=(?:0\.\d+|1\.00)\b"),
+    ("(e) MIXIRQ_PASS", r"\bMIXIRQ_PASS\b"),
+    ("(f) listener refused", r"\bIRQ_LISTENER_BUSY\b"),
+    ("(f) listener reopened", r"\bIRQ_LISTENER_READY generation=[1-9]\d*\b"),
+    ("(f) listener pass", r"\bIRQ_LISTENER_PASS generation=[1-9]\d*\b"),
+    ("script result", r"\bIRQ_CHECK_RESULT=PASS\b"),
+    ("terminal marker", r"\bIRQ_CHECK_END\b"),
 ]
 UART10_REGRESSION = [
     ("SHM_PASS", r"\bSHM_PASS\b"),
@@ -270,8 +304,8 @@ UART10_POWER = [
 ]
 UART10_FORBIDDEN = [r"\bCHECK_FAIL\b", r"\bIRQ_CHECK_RESULT=FAIL\b", r"Kernel panic", r"\bSError\b",
                     r"\b(?:SHM(?:_PROBE)?|PING_BEFORE|PING_AFTER)_RC=(?!0(?!\S))",
-                    r"\b(?:DOWNIRQ|DOWN0IRQ|RINGIRQ0|MIXIRQ|IRQPAIR)(?:_UNRUNG|_REOPEN)?_(?:STALL|FAIL)\b",
-                    r"\b(?:DOWNIRQ(?:_MORE|_KILL|_UNRUNG|_REOPEN)?|DOWN0IRQ|RINGIRQ0|MIXIRQ|IRQPAIR|LINUX_STATUS)_RC=(?!0(?!\S))"]
+                    r"\b(?:DOWNIRQ|DOWN0IRQ|RINGIRQ0|MIXIRQ|IRQ_LISTENER)(?:_UNRUNG|_REOPEN)?_(?:STALL|FAIL)\b",
+                    r"\b(?:DOWNIRQ(?:_MORE|_KILL|_UNRUNG|_REOPEN)?|DOWN0IRQ|RINGIRQ0|MIXIRQ|IRQ_LISTENER|LINUX_STATUS|SHM_READY)_RC=(?!0(?!\S))"]
 
 
 def verify_uart10(text, nonce, steps, final_check=None):
@@ -286,7 +320,7 @@ def verify_uart10(text, nonce, steps, final_check=None):
         return [f"UART10: {len(matching)} boots with IRQ_NONCE={nonce} after a bootloader banner"], []
     boot = "\n".join(matching[0])
     failures, info = [], []
-    for marker in ("IRQ_NONCE=", "IRQ_CHECK_RESULT=", "IRQ_CHECK_END"):
+    for marker in ("IRQ_NONCE=", "IRQ_CHECK_PROFILE=", "IRQ_CHECK_RESULT=", "IRQ_CHECK_END"):
         if len(re.findall(rf"\b{marker}", boot)) > 1:
             failures.append(f"UART10: multiple {marker} markers")
     for name, pattern in UART10_POWER:
@@ -304,6 +338,12 @@ def verify_uart10(text, nonce, steps, final_check=None):
         line = next((l for l in matching[0] if re.search(pattern, l)), None)
         if line is not None:
             failures.append(f"UART10 failure marker: {line.strip()[:160]}")
+    if any(name == "(f) listener pass" for name, _ in steps):
+        busy = re.findall(r"\bIRQ_LISTENER_BUSY\b", boot)
+        ready = re.findall(r"\bIRQ_LISTENER_READY generation=([1-9]\d*)\b", boot)
+        passed = re.findall(r"\bIRQ_LISTENER_PASS generation=([1-9]\d*)\b", boot)
+        if len(busy) != 1 or len(ready) != 1 or ready != passed:
+            failures.append("UART10 listener proof needs one refusal and matching reopen generation")
     if final_check:
         failures += verify_final_cores(boot, final_check, nonce)
     info.extend(re.findall(r"\bPING_RTT n=1000[^\n]*", boot))
@@ -555,6 +595,12 @@ def main(argv):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--uart0", default=os.environ.get("IRQ_UART0"))
     p.add_argument("--uart10", default=os.environ.get("IRQ_UART10"))
+    p.add_argument("--proc0-uart0")
+    p.add_argument("--proc0-uart10")
+    p.add_argument("--local-i2c-uart0")
+    p.add_argument("--local-i2c-uart10")
+    p.add_argument("--local-i2c-nonce", help="select the local I2C boot by nonce")
+    p.add_argument("--proc0-nonce", help="select the proc0 boot by nonce")
     p.add_argument("--nonce", help="check the boot with this nonce, not the last one")
     p.add_argument("--proof-only", action="store_true",
                    help="do not require the SHM regression of the same boot")
@@ -565,21 +611,33 @@ def main(argv):
         if not a.uart0:
             p.error("give --uart0 (or set IRQ_UART0)")
         return main_sweep(a)
-    if not a.uart0 or not a.uart10:
-        p.error("give --uart0 and --uart10 (or set IRQ_UART0 and IRQ_UART10)")
-    failures, info, nonce = verify_uart0(read_text(a.uart0), a.nonce, regression=not a.proof_only)
-    if nonce is not None and number("0x" + nonce) is not None:
-        steps = UART10_PROOF + ([] if a.proof_only else UART10_REGRESSION)
-        more, more_info = verify_uart10(read_text(a.uart10), nonce, steps)
-        failures += more
-        info += more_info
-    elif nonce is not None:
-        failures.append(f"nonce {nonce!r} is not hexadecimal")
+    captures = (
+        ("proc1", a.uart0, a.uart10, a.nonce, UART10_PROOF, UART10_REGRESSION),
+        ("proc0", a.proc0_uart0, a.proc0_uart10, a.proc0_nonce, UART10_PROC0_PROOF, UART10_PROC0_REGRESSION),
+        ("local-i2c", a.local_i2c_uart0, a.local_i2c_uart10, a.local_i2c_nonce, UART10_LOCAL_I2C, []),
+    )
+    if any(not uart0 or not uart10 for _, uart0, uart10, *_ in captures):
+        p.error("give both UART captures for each of proc1, proc0 and local-i2c")
+    failures, info, nonces = [], [], []
+    for profile, uart0, uart10, requested, proof, regression in captures:
+        f0, i0, nonce = verify_uart0(read_text(uart0), requested, regression=not a.proof_only, profile=profile)
+        failures.extend(f0)
+        info.extend(i0)
+        nonces.append(nonce)
+        if nonce is not None and number("0x" + nonce) is not None:
+            more, more_info = verify_uart10(read_text(uart10), nonce, proof + ([] if a.proof_only else regression))
+            failures.extend(more)
+            info.extend(more_info)
+        elif nonce is not None:
+            failures.append(f"UART0 nonce {nonce!r} is not hexadecimal")
+    observed = [nonce for nonce in nonces if nonce is not None]
+    if len(observed) != len(set(observed)):
+        failures.append("proc1, proc0 and local-i2c require distinct boot nonces")
     for line in info:
         print(f"INFO {line}")
     for line in failures:
         print(f"FAIL {line}")
-    print(f"IRQ_PROOF_VERDICT={'FAIL' if failures else 'PASS'} nonce={nonce}")
+    print(f"IRQ_PROOF_VERDICT={'FAIL' if failures else 'PASS'} proc1={nonces[0]} proc0={nonces[1]} local_i2c={nonces[2]}")
     return 1 if failures else 0
 
 

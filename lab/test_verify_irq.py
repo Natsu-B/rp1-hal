@@ -19,15 +19,12 @@ def uart0(nonce=NONCE):
         "PLAT_INIT ok=1 warm=0 ltssm_off=1 link_before_scmi=0 perstn_wait_us=1766406 link_wait_us=8204 "
         "monitor2=0x1b0000 clocks_programmed=1 sys_hz=200000000 uart_hz=50000000",
         "IRQ_PROOF_BEGIN sweep=0",
-        "p0 i2c1 init Ok(())",
         "p1 spi0 init true",
         "IRQ_P1_TIMER1 n=1000 ipsr=43 us=1000004 late_max_us=3 resync=0 pre_pending=0 post_pending=0",
-        "IRQ_P0_TIMER0 n=1000 ipsr=42 us=1000006 late_max_us=5 resync=0 pre_pending=0 post_pending=0",
         "IRQ_INTF_ONLY core=0 pin=22 pre_pending=0 ints=1 nvic=1 post_pending=0 need_inte=0",
         "IRQ_CS iters=412345 isr_n=1000 torn=0 control_torn=57 max_masked_us=2",
         "IRQ_P0_GPIO22 n=100 ipsr=16 pre_pending=0 post_pending=0",
         "IRQ_P0_DBELL pin=26 n=1 ipsr=16 pre_pending=0 post_pending=0",
-        "IRQ_WRAP i2c1 pre_pending=0 off_stat=1 off_pending=0 on_n=1 ipsr=24 post_pending=0",
     ]
     for i in range(v.LOG_MAIN_LINES):
         lines.append(f"IRQ_LOG_MAIN i={i}")
@@ -38,7 +35,8 @@ def uart0(nonce=NONCE):
         "IRQ_DEFAULT irq=28 count=1 masked=1 pre_count=0 pre_pending=0",
         "IRQ_P1_DBELL pin=27 n=1 ipsr=16 pre_pending=0 post_pending=0",
         "IRQ_WRAP spi0 pre_pending=0 off_stat=1 off_pending=0 on_n=1 ipsr=35 post_pending=0",
-        "IRQ_P1_GPIO27 ipsr=16 seen=1000",
+        "IRQ_P1_GPIO27 ipsr=16 entries=997",
+        "IRQ_P1_PING ipsr=0 seen=1000",
         "IRQ_XCORE p0_seen_27=0 p1_seen_26=0",
         "IRQ_UNHANDLED p0=0 p1=1",
         "IRQ_STACK p0_free=1320 p1_free=1104 p0_size=2048 p1_size=2048",
@@ -54,6 +52,23 @@ def uart0(nonce=NONCE):
         for l in lines)
 
 
+def local_uart0(nonce="1234abcd"):
+    return "".join(f"{line} nonce={nonce}\n" for line in [
+        "IRQ_LOCAL_I2C_BEGIN",
+        "IRQ_WRAP i2c1 pre_pending=0 off_stat=1 off_pending=0 on_n=1 ipsr=24 post_pending=0",
+        "IRQ_LOCAL_I2C_PASS",
+    ])
+
+
+def local_uart10(nonce="1234abcd"):
+    return (
+        "RPi: BOOTSYS\nusb_pd_init status 3\nmax-current 3000\n"
+        f"IRQ_CHECK_PROFILE=local-i2c\nIRQ_NONCE=0x{nonce}\n"
+        "I2C1_DT=/example/i2c@74000 status=disabled\n"
+        "IRQ_CHECK_RESULT=PASS\nIRQ_CHECK_END\n"
+    )
+
+
 # check-irq.sh's notification steps as shm-linux prints them (values invented).
 NOTIFY = """\
 DOWNIRQ ring=down1 n=1000000 missing=0 corrupt=0 stalls=0 max=16 burst=1 entries=412001 raises=0 stale=0 errors=0 seconds=4.100000 msgs_per_s=243902
@@ -63,27 +78,6 @@ DOWNIRQ ring=down1 n=100000 missing=0 corrupt=0 stalls=0 max=1 burst=128 entries
 DOWNIRQ_MORE raises=99000 missing=0 corrupt=0 stalls=0
 DOWNIRQ_MORE_PASS
 DOWNIRQ_MORE_RC=0
-DOWN0IRQ ring=down0 n=10000 missing=0 corrupt=0 stalls=0 max=16 burst=1 entries=9000 raises=0 stale=0 errors=0 seconds=0.100000 msgs_per_s=100000
-DOWN0IRQ_PASS
-DOWN0IRQ_RC=0
-RP1_STATUS epoch=2 shm=Ready shm_generation=2 pcie=Up scmi=Serving(requests=120)
-RINGIRQ0 name=burst-irq n=100000 missing=0 corrupt=0 stale=0 batch=32 gap_us=0 seconds=0.500000 sleeps=3 woken=3 late=0 check=ok
-RINGIRQ0 name=paced-irq n=100000 missing=0 corrupt=0 stale=0 batch=32 gap_us=100 seconds=0.400000 sleeps=3000 woken=2990 late=10 check=ok
-RINGIRQ0_PASS count=100000
-RINGIRQ0_RC=0
-RP1_STATUS epoch=2 shm=Ready shm_generation=2 pcie=Up scmi=Serving(requests=131)
-RP1_CORE core=0 state=Running reason=0 line=0 aux=0x0 beat=10 file=None
-RP1_CORE core=1 state=Running reason=0 line=0 aux=0x0 beat=10 file=None
-RP1_HEALTH Ok
-LINUX_STATUS_RC=0
-MIXIRQ events=100000 ticks=2000 ticks_sent=2000 ticks_full=0 tick_errors=0 tick_late_max_us=12 missing=0 corrupt=0 waits=2100 late=3 late_pct=0.14 seconds=1.100
-MIXIRQ_PASS
-MIXIRQ_RC=0
-PAIR_MEMBER ring=events0 n=100000 corrupt=0 stale=0 sleeps=900 woken=899 late=1
-PAIR_MEMBER ring=tick0 n=2000 corrupt=0 stale=0 sleeps=2000 woken=2000 late=0
-IRQPAIR events=100000 ticks=2000 ticks_sent=2000 ticks_full=0 missing=0 seconds=1.200
-IRQPAIR_PASS
-IRQPAIR_RC=0
 DOWNIRQ_KILLS=50
 DOWNIRQ ring=down1 n=10000 missing=0 corrupt=0 stalls=0 max=16 burst=1 entries=9000 raises=0 stale=3000 errors=0 seconds=0.050000 msgs_per_s=200000
 DOWNIRQ_PASS
@@ -100,6 +94,60 @@ CONTROL_J2 n=20000 stalls=1 late=0 received=20000 corrupt=0 seconds=4.000 (recor
 CONTROLS_RC=0
 """
 
+PROC0_NOTIFY = """\
+DOWN0IRQ ring=down0 n=10000 missing=0 corrupt=0 stalls=0 max=16 burst=1 entries=9000 raises=0 stale=0 errors=0 seconds=0.100000 msgs_per_s=100000
+DOWN0IRQ_PASS
+DOWN0IRQ_RC=0
+RP1_STATUS epoch=2 shm=Ready shm_generation=2 pcie=Up scmi=Serving(requests=120)
+RINGIRQ0 name=burst-irq n=100000 missing=0 corrupt=0 stale=0 batch=32 gap_us=0 seconds=0.500000 sleeps=3 woken=3 late=0 check=ok
+RINGIRQ0 name=paced-irq n=100000 missing=0 corrupt=0 stale=0 batch=32 gap_us=100 seconds=0.400000 sleeps=3000 woken=2990 late=10 check=ok
+RINGIRQ0_PASS count=100000
+RINGIRQ0_RC=0
+RP1_STATUS epoch=2 shm=Ready shm_generation=2 pcie=Up scmi=Serving(requests=131)
+RP1_CORE core=0 state=Running reason=0 line=0 aux=0x0 beat=10 file=None
+RP1_CORE core=1 state=Running reason=0 line=0 aux=0x0 beat=10 file=None
+RP1_HEALTH Ok
+LINUX_STATUS_RC=0
+MIXIRQ events=100000 ticks=2000 ticks_sent=2000 ticks_full=0 tick_errors=0 tick_late_max_us=12 missing=0 corrupt=0 waits=2100 late=3 late_pct=0.14 seconds=1.100
+MIXIRQ_PASS
+MIXIRQ_RC=0
+IRQ_LISTENER_BUSY
+IRQ_LISTENER_READY generation=2
+IRQ_LISTENER_PASS generation=2
+IRQ_LISTENER_RC=0
+"""
+
+
+def proc0_uart0(nonce=OTHER):
+    return "".join(f"{line} nonce={nonce}\r\n" for line in [
+        "IRQ_PROC0_BEGIN",
+        "IRQ_P0_TIMER0 n=1000 ipsr=42 us=1000006 late_max_us=5 resync=0 pre_pending=0 post_pending=0",
+        "IRQ_P0_DBELL pin=26 n=1 ipsr=16 pre_pending=0 post_pending=0",
+        "IRQ_PROC0_STACK p0_free=1320 p1_free=1104",
+        "IRQ_PROC0_PASS",
+    ])
+
+
+def proc0_uart10(nonce=OTHER):
+    banner = uart10(nonce).split("IRQ_CHECK_BEGIN", 1)[0]
+    return banner + f"""\
+IRQ_CHECK_BEGIN
+IRQ_CHECK_PROFILE=proc0
+IRQ_NONCE=0x{nonce.upper()}
+SHM_READY generation=2
+SHM_READY_RC=0
+{PROC0_NOTIFY}IRQ_CHECK_RESULT=PASS
+IRQ_CHECK_END
+"""
+
+
+def proc0_failures(u0, u10, regression=True):
+    f0, _, nonce = v.verify_uart0(u0, regression=regression, profile="proc0")
+    if nonce is None:
+        return f0
+    steps = v.UART10_PROC0_PROOF + (v.UART10_PROC0_REGRESSION if regression else [])
+    return f0 + v.verify_uart10(u10, nonce, steps)[0]
+
 
 def uart10(nonce=NONCE):
     return f"""
@@ -109,6 +157,7 @@ def uart10(nonce=NONCE):
  16.42 usb_max_current_enable default 0 max-current 3000
 [    0.000000] Linux version 6.12.75-v8-16k
 IRQ_CHECK_BEGIN
+IRQ_CHECK_PROFILE=proc1
 IRQ_NONCE=0x{nonce.upper()}
 WINDOW_PASS bytes=3145728 all_words errors=0
 SHM_READY generation=1
@@ -146,6 +195,7 @@ class VerifyIrq(unittest.TestCase):
 
     def test_passing_boot(self):
         self.assertEqual(failures(uart0()), [])
+        self.assertEqual(proc0_failures(proc0_uart0(), proc0_uart10()), [])
         # A capture with a timestamp before every line.
         stamped = "".join(f"2026-11-14T10:00:00+0900 {l}\n" for l in uart0().splitlines())
         self.assertEqual(failures(stamped), [])
@@ -162,13 +212,13 @@ class VerifyIrq(unittest.TestCase):
 
     def test_wrong_values(self):
         for old, new, needle in [
-            ("IRQ_P0_TIMER0 n=1000", "IRQ_P0_TIMER0 n=999", "IRQ_P0_TIMER0: n=999"),
             ("ipsr=43", "ipsr=42", "IRQ_P1_TIMER1: ipsr=42"),
             ("us=1000004", "us=1200000", "IRQ_P1_TIMER1: us=1200000"),
             ("IRQ_P0_GPIO22 n=100 ipsr=16 pre_pending=0", "IRQ_P0_GPIO22 n=100 ipsr=16 pre_pending=1",
              "IRQ_P0_GPIO22: pre_pending=1"),
-            ("off_stat=1 off_pending=0 on_n=1 ipsr=24", "off_stat=1 off_pending=1 on_n=1 ipsr=24",
-             "IRQ_WRAP i2c1: off_pending=1"),
+            ("IRQ_P1_GPIO27 ipsr=16", "IRQ_P1_GPIO27 ipsr=0", "IRQ_P1_GPIO27: ipsr=0"),
+            ("IRQ_P1_PING ipsr=0 seen=1000", "IRQ_P1_PING ipsr=16 seen=1000", "IRQ_P1_PING: ipsr=16"),
+            ("IRQ_P1_PING ipsr=0 seen=1000", "IRQ_P1_PING ipsr=0 seen=999", "IRQ_P1_PING: seen=999"),
             ("off_stat=1 off_pending=0 on_n=1 ipsr=35", "off_stat=0 off_pending=0 on_n=1 ipsr=35",
              "IRQ_WRAP spi0: off_stat=0"),
             ("torn=0", "torn=1", "IRQ_CS: torn=1"),
@@ -185,6 +235,24 @@ class VerifyIrq(unittest.TestCase):
         ]:
             with self.subTest(new=new):
                 self.assertFails(failures(changed(old, new)), needle)
+
+    def test_local_i2c_wrapper_and_boot_binding(self):
+        local = local_uart0(OTHER)
+        console = local_uart10(OTHER)
+        self.assertEqual(v.verify_uart0(local, profile="local-i2c")[0], [])
+        self.assertEqual(v.verify_uart10(console, OTHER, v.UART10_LOCAL_I2C)[0], [])
+        closed = local.replace("off_pending=0", "off_pending=1")
+        self.assertFails(v.verify_uart0(closed, profile="local-i2c")[0], "IRQ_WRAP i2c1: off_pending=1")
+        self.assertFails(v.verify_uart10(console, NONCE, v.UART10_LOCAL_I2C)[0], "IRQ_NONCE")
+        enabled = console.replace("status=disabled", "status=okay")
+        self.assertFails(v.verify_uart10(enabled, OTHER, v.UART10_LOCAL_I2C)[0], "I2C1 disabled")
+
+    def test_proc0_timer_bound_and_boot_binding(self):
+        low = proc0_uart0().replace("IRQ_P0_TIMER0 n=1000", "IRQ_P0_TIMER0 n=999")
+        self.assertFails(proc0_failures(low, proc0_uart10()), "IRQ_P0_TIMER0: n=999")
+        bad_stack = proc0_uart0().replace("p0_free=1320", "p0_free=511")
+        self.assertFails(proc0_failures(bad_stack, proc0_uart10()), "IRQ_PROC0_STACK: p0_free=511")
+        self.assertFails(proc0_failures(proc0_uart0(), proc0_uart10(NONCE)), "IRQ_NONCE")
 
     def test_log_lines(self):
         self.assertFails(failures(changed(f"IRQ_LOG_MAIN i=5 nonce={NONCE}\r\n", "")), "IRQ_LOG_MAIN")
@@ -271,8 +339,6 @@ class VerifyIrq(unittest.TestCase):
         # A stall fails the boot even with every pass line present (here before the pass line).
         stall = console("DOWNIRQ_PASS", "DOWNIRQ_STALL ring=down1 at=512 pending=3\nDOWNIRQ_PASS")
         self.assertFails(failures(uart0(), stall), "DOWNIRQ_STALL")
-        stall0 = console("DOWN0IRQ_PASS", "DOWN0IRQ_STALL ring=down0 at=10000 pending=1\nDOWN0IRQ_PASS")
-        self.assertFails(failures(uart0(), stall0), "DOWN0IRQ_STALL")
         # Without the opening notify the reader sleeps on the unrung messages.
         reopen = console("DOWNIRQ_REOPEN_PASS", "DOWNIRQ_REOPEN_STALL ring=down1 pending=8\nDOWNIRQ_REOPEN_PASS")
         self.assertFails(failures(uart0(), reopen), "DOWNIRQ_REOPEN_STALL")
@@ -282,11 +348,6 @@ class VerifyIrq(unittest.TestCase):
             ("DOWNIRQ ring=down1 n=1000000 missing=0 corrupt=0 stalls=0",
              "DOWNIRQ ring=down1 n=1000000 missing=1 corrupt=0 stalls=0", "(b) DOWNIRQ"),
             ("DOWNIRQ_MORE raises=99000", "DOWNIRQ_MORE raises=0", "(h) DOWNIRQ_MORE"),
-            ("DOWN0IRQ_PASS\n", "", "(c)(d) DOWN0IRQ_PASS"),
-            ("RINGIRQ0_PASS count=100000\n", "RINGIRQ0_FAIL runs=['paced-irq']\n", "RINGIRQ0_PASS"),
-            ("scmi=Serving(requests=131)", "scmi=Stalled", "(g) SCMI still serving"),
-            ("late_pct=0.14", "late_pct=1.50", "(e) MIXIRQ"),
-            ("IRQPAIR_PASS\n", "", "(f) IRQPAIR_PASS"),
             ("DOWNIRQ_KILLS=50", "DOWNIRQ_KILLS=12", "(i) 50 killed writers"),
             ("DOWNIRQ_KILL_PASS\n", "", "(i) DOWNIRQ_KILL_PASS"),
             # The reader took them before the reopen: the step proves nothing.
@@ -313,16 +374,41 @@ class VerifyIrq(unittest.TestCase):
         self.assertFails(failures(uart0(), bare), "(b) DOWNIRQ")
         self.assertEqual(failures(uart0(), bare.replace("SHM_PASS\nSHM_RC=0\n", ""), regression=False), [])
 
+    def test_proc0_notification_proofs(self):
+        for old, new, needle in [
+            ("DOWN0IRQ_PASS", "DOWN0IRQ_STALL ring=down0 pending=1\nDOWN0IRQ_PASS", "DOWN0IRQ_STALL"),
+            ("DOWN0IRQ_PASS\n", "", "(c)(d) DOWN0IRQ_PASS"),
+            ("RINGIRQ0_PASS count=100000\n", "RINGIRQ0_FAIL runs=['paced-irq']\n", "RINGIRQ0_PASS"),
+            ("scmi=Serving(requests=131)", "scmi=Stalled", "(g) SCMI still serving"),
+            ("late_pct=0.14", "late_pct=1.50", "(e) MIXIRQ"),
+            ("IRQ_LISTENER_BUSY\n", "", "(f) listener refused"),
+            ("IRQ_LISTENER_READY generation=2\n", "", "(f) listener reopened"),
+            ("IRQ_LISTENER_PASS generation=2\n", "", "(f) listener pass"),
+            ("IRQ_LISTENER_PASS generation=2\n", "IRQ_LISTENER_PASS generation=4\n",
+             "matching reopen generation"),
+        ]:
+            with self.subTest(new=new):
+                bad = changed(old, new, proc0_uart10())
+                self.assertFails(proc0_failures(proc0_uart0(), bad), needle)
+
+    def verify_cli(self, path, u0, u10):
+        captures = {"--uart0": u0, "--uart10": u10,
+                    "--proc0-uart0": proc0_uart0(), "--proc0-uart10": proc0_uart10(),
+                    "--local-i2c-uart0": local_uart0(), "--local-i2c-uart10": local_uart10()}
+        args = []
+        for flag, text in captures.items():
+            file = pathlib.Path(path, flag[2:])
+            file.write_bytes(text.encode())
+            args.extend((flag, str(file)))
+        return v.main(args)
+
     def test_terminal_control_sequences_are_removed(self):
         import tempfile
         # The console echo of a pasted command: bracketed paste on, the paste markers, colours.
         noisy = uart10().replace("DOWNIRQ_PASS", "\x1b[?2004h\x1b[200~DOWNIRQ_PASS\x1b[201~\x1b[0m", 1)
         noisy = noisy.replace("IRQ_CHECK_END", "\x1b[?2004lIRQ_CHECK_END\x1b[?2004h")
         with tempfile.TemporaryDirectory() as d:
-            u0, u10 = pathlib.Path(d, "uart0.raw"), pathlib.Path(d, "uart10.raw")
-            u0.write_bytes(uart0().encode())
-            u10.write_bytes(noisy.encode())
-            self.assertEqual(v.main(["--uart0", str(u0), "--uart10", str(u10)]), 0)
+            self.assertEqual(self.verify_cli(d, uart0(), noisy), 0)
         self.assertEqual(v.clean("a\x1b[?2004hb\x1b[200~c\x1b[201~d\x1b[1;32me\r"), "abcde")
 
     def test_contract_matches_the_firmware_source(self):
@@ -331,7 +417,7 @@ class VerifyIrq(unittest.TestCase):
         source = "".join(p.read_text() for p in sorted(
             pathlib.Path(__file__).with_name("irq-proof").glob("src/*.rs")))
         formats = re.findall(r'mark!\(\s*"([^"]+)"', source)
-        for key, wanted in v.CONTRACT.items():
+        for key, wanted in (v.CONTRACT | v.PROC0_CONTRACT | v.LOCAL_I2C_CONTRACT).items():
             name = key.split()[0]
             printed = [f for f in formats
                        if re.fullmatch(f.split()[0].replace("{}", r"\d"), name)]
@@ -342,12 +428,8 @@ class VerifyIrq(unittest.TestCase):
     def test_command_line(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
-            u0, u10 = pathlib.Path(d, "uart0.raw"), pathlib.Path(d, "uart10.raw")
-            u0.write_bytes(uart0().encode())
-            u10.write_bytes(uart10().encode())
-            self.assertEqual(v.main(["--uart0", str(u0), "--uart10", str(u10)]), 0)
-            u0.write_bytes(changed("torn=0", "torn=1").encode())
-            self.assertEqual(v.main(["--uart0", str(u0), "--uart10", str(u10)]), 1)
+            self.assertEqual(self.verify_cli(d, uart0(), uart10()), 0)
+            self.assertEqual(self.verify_cli(d, changed("torn=0", "torn=1"), uart10()), 1)
 
 
 BOOT = "5eed0001"

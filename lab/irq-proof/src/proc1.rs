@@ -1,8 +1,7 @@
 //! proc1's items: its alarm, the critical section and `log!` under a periodic handler, a line
 //! without a handler, SPI0 behind the wrapper, and its doorbell (GPIO27) served by a handler:
-//! the `ping` RPC and the `down1` ring.
+//! the IRQ acknowledges GPIO27 and releases the thread to service ping and down1.
 use crate::proof::{self, Entries, Wrapped, expect, mark, now, settle, ticker, wait};
-use crate::rings::Reader;
 use crate::rp1;
 use core::{
     mem::offset_of,
@@ -22,14 +21,10 @@ use rp1_rt::{
 };
 
 static ALARM: Slot<Option<Alarm<1>>, 1> = Slot::empty();
-static BELL: Slot<Option<rp1::Doorbell1>, 1> = Slot::empty();
-/// The `down1` ring, once main has opened it.
-pub static DOWN1: Slot<Option<Reader<27, 1>>, 1> = Slot::empty();
-pub static PING: Slot<Option<rp1::link::Ping>, 1> = Slot::empty();
 static WRAP: Entries = Entries::new();
 /// Handler entries with the doorbell set.
 static BELL_ENTRIES: Entries = Entries::new();
-/// Ping requests served in the doorbell handler.
+/// Ping requests served, with the IPSR of the last reply.
 static PINGS: Entries = Entries::new();
 
 /// What the alarm handler does besides ticking.
@@ -60,29 +55,29 @@ fn SPI0() {
     proof::rd(SPI0_BASE + offset_of!(RegisterBlock, isr)); // Order the mask write before returning.
     WRAP.enter(1);
 }
-/// Both endpoints share a force bit. Ack before draining either one.
+/// Ack the shared force bit before the thread drains either endpoint.
 #[interrupt(proc1)]
 fn IO_BANK0() {
-    let Some(bell) = BELL.with(|bell| *bell) else {
-        return;
-    };
-    bell.ack_and_signal();
-    BELL_ENTRIES.enter(1);
-    let mut more = false;
-    PING.with(|ping| {
-        let progress = ping.serve(8, |value| {
-            PINGS.enter(1);
-            value
-        });
-        more = match progress {
-            Ok(Progress::More) => true,
-            Ok(Progress::Idle) => false,
-            Err(_) => panic!("ping serve failed"),
-        };
-    });
-    DOWN1.with(|reader| more |= reader.drain());
-    if more {
-        bell.raise();
+    // The generated startup dispatcher can run before main owns its resources.
+    let bell = unsafe { rp1::Doorbell1::new() };
+    if bell.is_pending() {
+        bell.ack_and_signal();
+        BELL_ENTRIES.enter(1);
+    }
+}
+
+pub fn doorbell_entries() -> u32 {
+    BELL_ENTRIES.count()
+}
+
+pub fn serve_ping(ping: &mut rp1::link::Ping) -> bool {
+    match ping.serve(8, |value| {
+        PINGS.enter(1);
+        value
+    }) {
+        Ok(Progress::More) => true,
+        Ok(Progress::Idle) => false,
+        Err(_) => panic!("ping serve failed"),
     }
 }
 
@@ -97,7 +92,7 @@ pub struct Parts {
 }
 
 /// Runs the items that need no Linux, then leaves the doorbell handler armed.
-pub fn run(parts: Parts) {
+pub fn run(parts: Parts) -> rp1::proc1_irq::IO_BANK0 {
     let Parts {
         alarm1,
         alarm2,
@@ -112,7 +107,6 @@ pub fn run(parts: Parts) {
     log_test(&mut irq.TIMER_1);
     default_handler_test(alarm2, &mut irq.TIMER_2, idle);
 
-    BELL.put(doorbell).ok().unwrap();
     proof::doorbell_test(doorbell, &BELL_ENTRIES, &mut irq.IO_BANK0, idle);
 
     match spi {
@@ -137,7 +131,9 @@ pub fn run(parts: Parts) {
     }
 
     PINGS.reset();
+    BELL_ENTRIES.reset();
     irq.IO_BANK0.enable();
+    irq.IO_BANK0
 }
 
 // The pair a critical section must keep consistent: B is always !A. Two atomics so that the
@@ -323,13 +319,19 @@ impl Report {
     }
 }
 
-/// `IRQ_P1_GPIO27`, then proc1's figures to proc0. Main code never answers a doorbell in this
-/// image, so every reply Linux got came from the handler.
+/// Report the GPIO27 vector and the separately scored thread-mode ping replies.
 pub fn report(tx: &mut Producer<'_, u32, 8, Proc1, Proc0>, stack_free: u32) {
     REPORTED.store(true, Relaxed);
-    let ipsr = PINGS.ipsr();
-    mark!("IRQ_P1_GPIO27 ipsr={} seen={}", ipsr, PINGS.count());
-    expect(ipsr == 16, "p1_gpio27");
+    let irq_ipsr = BELL_ENTRIES.ipsr();
+    let reply_ipsr = PINGS.ipsr();
+    mark!(
+        "IRQ_P1_GPIO27 ipsr={} entries={}",
+        irq_ipsr,
+        BELL_ENTRIES.count()
+    );
+    mark!("IRQ_P1_PING ipsr={} seen={}", reply_ipsr, PINGS.count());
+    expect(irq_ipsr == 16 && BELL_ENTRIES.count() > 0, "p1_gpio27");
+    expect(reply_ipsr == 0 && PINGS.count() >= REPORT_PINGS, "p1_ping");
     let unhandled = interrupt::unhandled().map_or(0, |(_, count)| count);
     for word in [
         proof::fails(),
@@ -338,6 +340,7 @@ pub fn report(tx: &mut Producer<'_, u32, 8, Proc1, Proc0>, stack_free: u32) {
         stack_free,
         crate::cs_stats::max_us(),
     ] {
-        let _ = tx.push(word);
+        tx.push(word).unwrap();
     }
+    rp1_rt::send_event();
 }

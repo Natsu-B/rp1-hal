@@ -4,10 +4,11 @@ use embedded_hal::i2c::{I2c as _, Operation};
 use rp1_hal::{
     fugit::ExtU32,
     i2c::{Blocking, Error, Speed},
-    log,
     timer::{Timer, WaitTimer},
 };
 const PEER: u8 = 0x2d;
+// Both the pre-Ready probe and the active link service this mailbox.
+#[inline(never)]
 pub fn run(bus: Option<&mut rp1::I2c1>, request: u32, waiter: &mut WaitTimer) {
     let result = match bus {
         None => Err(Error::Precondition),

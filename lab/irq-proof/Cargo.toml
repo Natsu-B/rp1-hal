@@ -9,25 +9,26 @@ name = "irq-proof"
 test = false
 bench = false
 
+[features]
+proc0-link = []
+local-i2c = []
+
 [dependencies]
 rp1-hal = { path = "../../rp1-hal" }
 rp1-link = { path = "../../rp1-link", features = ["test-hooks"] }
 # No default critical section: src/cs_stats.rs supplies one that also times the masked interval.
-rp1-rt = { path = "../../rp1-rt", default-features = false, features = ["default-panic-handler", "test-hooks-slot-timing"] }
+rp1-rt = { path = "../../rp1-rt", default-features = false, features = ["default-panic-handler", "link-wake", "test-hooks-slot-timing"] }
 rp1-proto = { path = "../../rp1-proto" }
 critical-section = "1"
 embedded-hal = "1"
 
 [build-dependencies]
-rp1-build = { path = "../../rp1-build", features = ["test-hooks"] }
+rp1-build = { path = "../../rp1-build" }
 
-# The system part matches lab/shm-firmware (same owners for I2C1, SPI0, ADC, DMA, GPIO 8/22,
-# and the rings shm-linux uses), so its Linux-side regressions run on this image too.
-# Differences: proc0 takes GPIO22's interrupt and owns host_irq, proc1 takes ALARM2 (a line left
-# without a handler on purpose), both cores have a doorbell (proc0 GPIO26, proc1 GPIO27), and both stacks are the default size, which the
-# proof measures.
+# Proc1 owns IRQ credit for down1. The proc0-link profile has its own vector owner
+# and runs the TIMER_0 proof with the multi-ring campaign.
 [package.metadata.rp1]
-link_wake = "legacy"
+startup_doorbell = 25
 board = "rpi-cm5"
 clock = { authority = "rp1", clk_sys_hz = 200000000 }
 log = { sink = "uart0", baudrate = 115200 }
@@ -35,15 +36,15 @@ log = { sink = "uart0", baudrate = 115200 }
 [package.metadata.rp1.proc0]
 gpio = [22]
 gpio_irq = [22]
-timer = ["ALARM0"]
+wait_timer = "ALARM0"
 i2c1 = { sda = 2, scl = 3 }
-host_irq = true
 doorbell = 26
 custom_doorbell_handler = true
 
 [package.metadata.rp1.proc1]
 gpio = [8]
 timer = ["ALARM1", "ALARM2"]
+host_irq = true
 adc = {}
 spi0 = { sck = 11, mosi = 10, miso = 9 }
 dma = {}
@@ -59,6 +60,7 @@ message = "Sample"
 direction = "rp1-to-linux"
 depth = 256
 overflow = "reject"
+notify = "poll"
 
 [[package.metadata.rp1.shm]]
 name = "down"
@@ -68,6 +70,7 @@ message = "Sample"
 direction = "linux-to-rp1"
 depth = 128
 overflow = "reject"
+notify = "poll"
 
 [[package.metadata.rp1.shm]]
 name = "latest"
@@ -77,6 +80,7 @@ message = "Sample"
 direction = "rp1-to-linux"
 depth = 16
 overflow = "overwrite"
+notify = "poll"
 
 [[package.metadata.rp1.shm]]
 name = "control"
@@ -92,9 +96,6 @@ core = "proc1"
 type = "Bulk"
 writer = "both"
 
-# The notification proofs (lab/irq_message.rs messages). proc1's IO_BANK0 handler drains
-# `down1`; proc0's drains `down0`, its main streams `events0` and its TIMER_0 handler `tick0`.
-# proc0 takes its commands on `control0`.
 [[package.metadata.rp1.shm]]
 name = "down1"
 kind = "ring"
@@ -104,44 +105,6 @@ direction = "linux-to-rp1"
 depth = 128
 overflow = "reject"
 notify = "irq"
-
-[[package.metadata.rp1.shm]]
-name = "down0"
-kind = "ring"
-core = "proc0"
-message = "Sample"
-direction = "linux-to-rp1"
-depth = 64
-overflow = "reject"
-notify = "irq"
-
-[[package.metadata.rp1.shm]]
-name = "events0"
-kind = "ring"
-core = "proc0"
-message = "Sample"
-direction = "rp1-to-linux"
-depth = 256
-overflow = "reject"
-notify = "irq"
-
-[[package.metadata.rp1.shm]]
-name = "tick0"
-kind = "ring"
-core = "proc0"
-message = "Sample"
-direction = "rp1-to-linux"
-depth = 64
-overflow = "reject"
-notify = "irq"
-
-[[package.metadata.rp1.shm]]
-name = "control0"
-kind = "block"
-core = "proc0"
-type = "Control"
-writer = "both"
-
 
 [[package.metadata.rp1.shm]]
 name = "ping"

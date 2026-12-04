@@ -22,15 +22,15 @@ dma = ["proc1-wait"]
 [dependencies]
 rp1-hal = { path = "../../rp1-hal" }
 rp1-link = { path = "../../rp1-link", features = ["test-hooks"] }
-rp1-rt = { path = "../../rp1-rt" }
+rp1-rt = { path = "../../rp1-rt", features = ["link-wake"] }
 rp1-proto = { path = "../../rp1-proto" }
 embedded-hal = { version = "1", optional = true }
 
 [build-dependencies]
-rp1-build = { path = "../../rp1-build", features = ["test-hooks"] }
+rp1-build = { path = "../../rp1-build" }
 
 [package.metadata.rp1]
-link_wake = "legacy"
+startup_doorbell = 26
 board = "rpi-cm5"
 clock = { authority = "rp1", clk_sys_hz = 200000000 }
 # UART0 (GPIO 14/15) carries the RP1 log. Linux keeps UART1 (GPIO 0/1) by the board default.
@@ -39,13 +39,14 @@ stack = { proc1 = "6KiB" }
 
 [package.metadata.rp1.proc0]
 gpio = [22]
-# Only the I2C proof needs the wait ISR. The same alarm stays reserved in other profiles.
-wait_timer = { alarm = "ALARM0", feature = "i2c" }
+# Startup uses this wait timer. The I2C proof reuses it after startup.
+wait_timer = "ALARM0"
 i2c1 = { sda = 2, scl = 3 }
 
 [package.metadata.rp1.proc1]
 gpio = [8] # SPI0 chip select
 doorbell = 27
+custom_doorbell_handler = true
 # ADC, SPI and DMA proof profiles share this proc1 alarm. It enables generated ADC/SPI IRQs.
 wait_timer = { alarm = "ALARM1", feature = "proc1-wait" }
 adc = {}
@@ -61,6 +62,7 @@ message = "Sample"
 direction = "rp1-to-linux"
 depth = 256
 overflow = "reject"
+notify = "poll"
 
 [[package.metadata.rp1.shm]]
 name = "down"
@@ -70,6 +72,7 @@ message = "Sample"
 direction = "linux-to-rp1"
 depth = 128
 overflow = "reject"
+notify = "poll"
 
 [[package.metadata.rp1.shm]]
 name = "latest"
@@ -79,9 +82,9 @@ message = "Sample"
 direction = "rp1-to-linux"
 depth = 16
 overflow = "overwrite"
+notify = "poll"
 
-# RP1 -> Linux ring with interrupt notification (rp1_link RingTx with HostIrq,
-# rp1_linux::RingRx::recv); proc1 declares host_irq, as notify = "irq" requires.
+# Proc1 owns the vector and the credit doorbell for the IRQ notification ring.
 [[package.metadata.rp1.shm]]
 name = "events"
 kind = "ring"

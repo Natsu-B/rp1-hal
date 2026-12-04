@@ -32,6 +32,9 @@ opt-level = "z"
 [profile.release.package.pio-dma-parity]
 opt-level = "z"
 
+[profile.release.package.shm-firmware]
+opt-level = "z"
+
 [profile.dma-irq-lab]
 inherits = "release"
 opt-level = "z"

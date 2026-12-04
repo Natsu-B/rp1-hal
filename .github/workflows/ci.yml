@@ -158,6 +158,8 @@ jobs:
           - { package: i2c-target }
           - { package: adc-parity }
           - { package: irq-proof }
+          - { package: irq-proof, name: proc0, features: --features proc0-link }
+          - { package: irq-proof, name: local-i2c, features: --features local-i2c }
           - { package: link-wake-fixture, features: --features firmware }
           - { package: irq-sweep }
           - { package: scmi-starvation }
@@ -194,7 +196,7 @@ jobs:
       - name: cargo rp1 check
         run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.crate || matrix.package }} ${{ matrix.package == 'dual-core' && matrix.name != 'ping-poll' && matrix.name != 'baseline-poll' && '--require-link-irq' || '' }}
       - name: Check the link NOTE schema
-        if: matrix.package == 'dual-core'
+        if: matrix.package == 'dual-core' || matrix.package == 'irq-proof' || matrix.package == 'shm-firmware'
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} --require-schema ${{ matrix.schema || '3' }}
       - name: Check the size budget
         if: matrix.budget
@@ -253,7 +255,7 @@ jobs:
       - run: rustup target add aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p linux-ping -p linux-status
-      - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p ping-client
+      - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p ping-client -p shm-linux
 
   # Host fixture tests of the lab scripts; none of them touches hardware.
   lab:

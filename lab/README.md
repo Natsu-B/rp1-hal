@@ -9,8 +9,9 @@ Rates include API/loop overhead; M3 writes include a same-window read to drain P
 
 STATIC: the SRAM/DDR micro-profile (command 9) is opt-in. The default firmware and
 `shm-linux` omit it; `shm-linux` prints `PROFILE skipped`. Set `SHM_PROFILE=1` when using
-`lab/build-shm.sh` to enable `sram-profile` in both binaries, and pass `--profile` to
-`lab/verify-shm.py`. For direct builds, pass `--features sram-profile` to both packages. The default + `sram-profile` image currently does not fit (below).
+`lab/build-shm.sh` to build the focused firmware and matching `sram-profile` client.
+Use the focused procedure below for this pair. The full regression verifier requires
+the default image's peripheral proofs.
 The firmware also has `i2c`, `adc` and `spi` features, all enabled by default for
 `lab/check-shm.sh`. Use `--no-default-features` for SHM/ping/SCMI alone, or add
 `--features i2c` (or `adc`, `spi`, `sram-profile`, comma-separated) for a focused image.
@@ -116,7 +117,7 @@ M3 `0x81000000+x` translates through ATU region 0 to PCIe `0x1022000000+x`.
 
 The link-page first 64 bytes hold handoff magic/PA/size (offsets 0/4/8/12), reserved words
 (16/20), published generation/status (24/28), and Linux enable request (32).
-The allocator starts at `0xc0` after the lifecycle words and skips the SCMI region
+The allocator starts at `0x100` after the lifecycle words and startup mailbox and skips the SCMI region
 `0x17c0..0x18c0`.
 Linux loads `uio.ko`, then `uio_pdrv_genirq.ko of_id=generic-uio`, and runs `lab/check-shm.sh`.
 The checks run `shm-linux probe-only` (whole window before Ready, then publish), `shm-linux ping`,
@@ -126,10 +127,11 @@ polls for replies. The lab uses its existing 16-byte `Sample` for ping in both d
 MSI-X vector 29 serves `rp1:irq` when declared. Hwirq58 stays with SCMI's mailbox.
 The clients use uncached UIO mappings and aligned word accesses.
 
-STATIC: proc0 calls generated `rp1::link::try_enable(&mut pcie)` once when Linux requests
-publication. It requires the PERSTn detector to be `Up`. The lab uses the hidden
-`rp1::link::__map_for_probe` for its separate, pre-publication window test; rp1-build
-generates it only with its `test-hooks` feature.
+STATIC: proc0 uses `rp1::link::enable_on_request` for the NOTE 3 startup doorbell. The
+optional whole-window probe precedes that transaction. It polls a separate lab request
+at link+0x30, maps the declared reservation through the test hook, patterns and reads back
+every word, and publishes the result at link+0x24. A normal startup request can arrive
+without the lab probe. No client can open endpoints until the v3 header is ready.
 
 STATIC: the lab entry points that skip a protocol step (the ring checks without their
 readback, the probe mapping, the stop before park and the delivery fixture profile) exist only
@@ -196,15 +198,17 @@ open while it reads, because closing it shuts the PL011 down and drops received 
 
 ## Interrupt proof image
 
-`irq-proof` is a focused firmware that proves the interrupt path on hardware: handlers entered
-and left on both cores, the `+0x108` wrapper of the DesignWare blocks, the user interrupt
-section, the default handler and `log!` from a handler. HW (2026-11-26, `9a41f28`, cold boot ×1)
-covered both cores with the previous echo. STATIC: proc1 serves the named ping from `IO_BANK0`.
-The proof measures both stacks (proc0 2 KiB plus the 768 B platform margin, proc1 2 KiB).
+STATIC: `irq-proof` has three profiles. The default image carries the GPIO and doorbell
+self-tests, SPI0, the critical-section and ISR logging proofs, ping and down1. The
+`proc0-link` image carries TIMER_0 and the proc0-owned rings. The `local-i2c` image
+owns I2C1 without a link wait timer so the raw wrapper remains testable. The two link
+profiles measure the stack margins of both cores.
 
 Every marker line on UART0 ends with `nonce=<8 hex digits>`, a value made at boot; the firmware
-also stores it in the link page (+0x28) for Linux to print. Items that need no Linux run right
-after boot. The proof reports after proc1 has served 1000 pings.
+also stores it in the link page (+0x28) for Linux to print. Items that need no Linux run right after boot. The default proof reports after proc1
+has served 1,000 pings. The proc0-link proof reports `IRQ_PROC0_BEGIN`, the TIMER_0
+and GPIO26 results, both cores’ stack margins, and `IRQ_PROC0_PASS`. The local boot
+reports `IRQ_LOCAL_I2C_BEGIN`, `IRQ_WRAP i2c1` and `IRQ_LOCAL_I2C_PASS`.
 
 | Marker (UART0) | Shows | Decides |
 |---|---|---|
@@ -217,7 +221,8 @@ after boot. The proof reports after proc1 has served 1000 pings.
 | `IRQ_CS` | main updates a two-word pair in critical sections against a 10 kHz handler | `iters>=100000`, `isr_n>=1000`, `torn=0`, `control_torn>=1` (the same update unmasked must be caught), `max_masked_us<=100` |
 | `IRQ_LOG`, `IRQ_LOG_MAIN i=`, `IRQ_LOG_ISR k=` | a handler's `log!` is dropped without waiting while main writes | 20 main lines in order, `isr_dropped>=1`, `drop_max_us<=100`, as many `IRQ_LOG_ISR` lines as `isr_logged` |
 | `IRQ_DEFAULT` | a line enabled without a handler is masked by the default handler; the core goes on | `irq=28 count=1 masked=1 pre_count=0 pre_pending=0` |
-| `IRQ_P1_GPIO27` | proc1's handler served the first 1000 pings | `seen>=1000`, `ipsr=16`; `PING_RTT` records the latency on UART10 |
+| `IRQ_P1_GPIO27` | proc1 acknowledged the GPIO27 force in its ISR | `entries>=1`, `ipsr=16`; the force self-test above still requires exactly one entry |
+| `IRQ_P1_PING` | the thread served the first 1000 pings after IRQ acknowledgement | `seen>=1000`, `ipsr=0`; `PING_RTT` records Linux round-trip latency on UART10 |
 | `IRQ_XCORE` | no handler ran on the core it was not written for | both 0 |
 | `IRQ_UNHANDLED` | unhandled interrupts per core | `p0=0 p1=1` (the `IRQ_DEFAULT` one) |
 | `IRQ_STACK` | untouched bytes at the bottom of each stack (painted at entry) | both at least 512 |
@@ -227,43 +232,52 @@ after boot. The proof reports after proc1 has served 1000 pings.
 After the proof each `p1 shm cmd=` line carries `stack_free=`, which must stay at 512 or more.
 The lines whose number was only an estimate before the sweep are not raised here; `irq-sweep` (below) does that.
 
-Build a boot set with `FIRMWARE_PKG=irq-proof bash lab/build-rp1boot.sh` (the initramfs needs
-`shm-linux`, `linux-status` and the UIO modules, as for `check-shm.sh`). On the Linux console
-run `lab/check-irq.sh`. It prints `IRQ_NONCE=`, runs the cold-window probe, ping and workload,
-runs ping again, then records the notification proofs and `IRQ_CHECK_RESULT=` / `IRQ_CHECK_END`. Capture UART0 and UART10
-from power-on (the bootloader banner is part of the check). The host decides with
+Package three boot sets with `FIRMWARE_PKG=irq-proof bash lab/build-rp1boot.sh`, using
+the default, `FIRMWARE_FEATURES="--features proc0-link"` and
+`FIRMWARE_FEATURES="--features local-i2c"`. The two link sets need `shm-linux`,
+`linux-status` and the UIO modules. Capture both UARTs from power-on on each boot and
+run `lab/check-irq.sh proc1`, `lab/check-irq.sh proc0` and `lab/check-irq.sh local-i2c`
+on the matching image.
 
 ```sh
-python3 lab/verify-irq.py --uart0 UART0_CAPTURE --uart10 UART10_CAPTURE
+python3 lab/verify-irq.py --uart0 PROC1_UART0 --uart10 PROC1_UART10 \
+    --proc0-uart0 PROC0_UART0 --proc0-uart10 PROC0_UART10 \
+    --local-i2c-uart0 I2C_UART0 --local-i2c-uart10 I2C_UART10
 ```
 
-which checks one boot (the last, or `--nonce HEX`): the values above, the nonce on every
-marker line, the same nonce on the Linux console, `usb_pd_init status 3` and `max-current 3000`
-in that boot's banner, and the Linux-side results (`--proof-only` leaves the SHM regression
-and the notification proofs out). It prints `IRQ_PROOF_VERDICT=PASS|FAIL`. Host tests:
-`python3 lab/test_verify_irq.py`. Strip terminal control sequences (bracketed paste
-`ESC[?2004h` / `ESC[?2004l`, `ESC[200~` / `ESC[201~`, colours) and `\r` from a UART10 capture
-before matching lines with any other tool; `verify-irq.py` does it itself.
+The verifier checks the last boot of each profile by default. Use `--nonce`,
+`--proc0-nonce` and `--local-i2c-nonce` to select earlier boots. It requires distinct
+nonces, matching UART0 and UART10 evidence, and `usb_pd_init status 3` and
+`max-current 3000` from each boot’s banner. `--proof-only` omits the SHM and notification
+regressions on the two link boots. Host tests run with `python3 lab/test_verify_irq.py`.
 
 ### Notification proofs
 
-proc0 owns `host_irq` and doorbell GPIO26 (`down0`), proc1 owns GPIO27 (`down1` and `ping`). Each `IO_BANK0` handler acks before draining and raises again on `More`. The
-firmware raises once after handing each reader to its handler, which can then service data
-queued at open (docs/protocol.md §3.2).
+The default image gives proc1 the vector for `down1` credit, with GPIO27 for the data
+doorbell and IRQ ping. The proc0-link image gives proc0 the vector for `down0` credit
+and both outbound rings, with GPIO26 for the data doorbell. Both use GPIO25 for startup.
+The ISR acknowledges the force and records its vector. The thread drains data and
+publishes credit after that acknowledgement. It raises the doorbell again on `More`
+and once after attaching readers to service data queued at open. The NOTE 2 assertion
+that the **reply** ran with IPSR 16 was removed. The GPIO27 IRQ still reports IPSR 16.
 
-After the SHM and ping checks, `check-irq.sh` runs these `shm-linux` commands:
+TIMER_0 still records the 1 kHz test and interrupt-entry latency in the ISR.
+During `mix-irq`, TIMER_0 provides 2,000 ticks at 500 µs intervals. The thread publishes
+one `tick0` message per recorded tick while sending `events0`. The 1% late bound
+still measures Linux's wait for either ring (a successful wait reaching 10 ms
+is late).
 
-| Command | UART10 result |
-|---|---|
-| `down-irq 1000000` | `DOWNIRQ_PASS` |
-| `down-irq --max 1 --burst 128 100000` | `DOWNIRQ_MORE_PASS` with raises > 0 |
-| `down0-irq 10000` | `DOWN0IRQ_PASS` |
-| `host0-irq 100000` between status checks | `RINGIRQ0_PASS`, SCMI serving, `RP1_HEALTH Ok` |
-| `mix-irq 100000` (main's `events0` and TIMER_0's `tick0`) | `MIXIRQ_PASS`, late ≤ 1 % |
-| `irq-pair` (one process per ring) | two `PAIR_MEMBER` lines, `IRQPAIR_PASS` |
-| 50 killed `down-irq --stream-only` writers, then `down-irq 10000` | `DOWNIRQ_KILLS=50`, `DOWNIRQ_KILL_PASS` |
-| `down-irq --publish-only 8`, then `down-irq --open-only 8` | `DOWNIRQ_UNRUNG_PASS`, `DOWNIRQ_REOPEN_PASS` |
-| `controls` | `CONTROL_J1` / `CONTROL_J2` (readback omitted on the writer / reader, record only) |
+| Boot | Command | UART10 result |
+|---|---|---|
+| proc1 | `down-irq 1000000` | `DOWNIRQ_PASS` |
+| proc1 | `down-irq --max 1 --burst 128 100000` | `DOWNIRQ_MORE_PASS` with raises > 0 |
+| proc1 | 50 killed `down-irq --stream-only` writers, then `down-irq 10000` | `DOWNIRQ_KILLS=50`, `DOWNIRQ_KILL_PASS` |
+| proc1 | `down-irq --publish-only 8`, then `down-irq --open-only 8` | `DOWNIRQ_UNRUNG_PASS`, `DOWNIRQ_REOPEN_PASS` |
+| proc1 | `controls` | `CONTROL_J1` / `CONTROL_J2` (head or arm readback omitted, record only) |
+| proc0 | `down0-irq 10000` | `DOWN0IRQ_PASS` |
+| proc0 | `host0-irq 100000` between status checks | `RINGIRQ0_PASS`, SCMI serving, `RP1_HEALTH Ok` |
+| proc0 | `mix-irq 100000` (thread-published `events0` and timer-paced `tick0`) | `MIXIRQ_PASS`, late ≤ 1 % |
+| proc0 | `irq-listener` | `IRQ_LISTENER_BUSY` from the competing process, then `IRQ_LISTENER_READY` for the same generation after the first closes and `IRQ_LISTENER_PASS` |
 
 The kill loop checks delivery by the next writer. To isolate its open-time notification,
 `--publish-only` leaves eight messages unread for 1 s. `--open-only` sends nothing and
@@ -271,9 +285,9 @@ requires all eight to drain without corruption. If a Linux → RP1 ring has pend
 and its tail holds still for 1 s, the client fails with `*_STALL`. The RP1 reader has no
 timed re-check.
 
-HW (2026-11-26, cold boot ×1): the transfer, budget, concurrent readers and kill checks
-passed with zero stalls. Both controls recorded zero stalls. Open-only notification has
-host and model coverage (STATIC), with `DOWNIRQ_REOPEN` awaiting hardware.
+HW (2026-11-26, cold boot ×1): the previous NOTE 2 image passed transfer, budget,
+concurrent readers and kill checks with zero stalls. Both record-only controls recorded
+zero stalls. The NOTE 3 split and listener handoff have STATIC coverage pending hardware.
 
 ## Interrupt sweep image (HW 2026-11-15)
 
@@ -535,17 +549,6 @@ STATIC (2026-11-26, reference revision `9a41f28`, rustc 1.99.1, release `cargo r
 **STATIC · 2026-11-29.** With link-wake PR C rebased onto PIO DMA, the
 `pio-sm-parity` image has 32 B of shared SRAM headroom.
 
-### Cost of removing the legacy link (`legacy-sizes.py`, STATIC)
-
-`python3 lab/legacy-sizes.py --work DIR` builds every image whose manifest selects
-`link_wake = "legacy"` twice, as committed and with the least edits the v3 link needs, and
-prints image, ISRAM and DSRAM of both with the room left. It edits a clone in `DIR`, never this
-repository. An image that overflows or does not compile keeps that reason in the table. The
-trial images were only built. `irq-proof` still needs a port. `another image` rows compare existing builds with other features;
-only the `migrated` rows are the cost of the new link. It exits 1 as long as an image cannot be
-measured, so CI runs only its tests, `python3 lab/test_legacy_sizes.py`. These also fail when a
-legacy manifest is added or removed without its row.
-
 ## Bench GPIO fixtures
 
 - [`gpio-link-scan`](gpio-link-scan/README.md) admits pins using weak pulls and drives bounded pulses on one pin at a time.
@@ -578,10 +581,11 @@ single-message streams with a polling and an IRQ consumer (`RingRx::recv_into(ou
 Each run checks every message and prints one `RINGIRQ` line (`missing`, `corrupt`, `check=`).
 Notified IRQ runs must be woken by interrupts
 (`woken > 0`, `late` at most 1 % of the sleeps); the designated `paced-irq` run must also have
-slept (`sleeps > 0`, `woken > 0`), else it is `INCONCLUSIVE` and no `RINGIRQ_PASS` is printed. So a broken notification path fails although
-the 10 ms re-check still delivers the data; `suppressed-irq` (command 15, irq consumer) must
-recover through the re-check (`pulses=0`, `late > 0`, every wait under RECHECK + 40 ms).
-`RINGIRQ_PASS` only if every run passes, else `RINGIRQ_FAIL`. HW (2026-11-05, cold boot x3): docs/design.md §6.2.
+slept (`sleeps > 0`, `woken > 0`), else it is `INCONCLUSIVE` and no `RINGIRQ_PASS` is printed.
+In `suppressed-irq` (command 15), the v3 wait reports `NotifyLost` at the 10 ms test
+deadline and the data remains readable. Require `pulses=0`, `late > 0` and each wait
+within 50 ms, including Linux scheduling. `RINGIRQ_PASS` requires every run to pass.
+HW (2026-11-05, cold boot ×3) for the previous wire is recorded in docs/design.md §6.2.
 
 ## Real Raspberry Pi OS environment (`realos/`)
 

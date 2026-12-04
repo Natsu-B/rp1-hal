@@ -1,0 +1,11 @@
+[package]
+name = "irq-proof"
+version.workspace = true
+
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+[package.metadata.rp1.proc0]
+i2c1 = { sda = 2, scl = 3 }

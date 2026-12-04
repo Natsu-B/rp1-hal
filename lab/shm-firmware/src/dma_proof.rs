@@ -18,11 +18,8 @@
 use crate::rp1;
 use crate::rp1::Proc1DmaChannels as Dma;
 use core::cell::UnsafeCell;
+use rp1_hal::dma::{BusAddr, Error, Pool};
 use rp1_hal::timer::{Deadline, Duration, Timer, WaitTimer};
-use rp1_hal::{
-    dma::{BusAddr, Error, Pool},
-    log,
-};
 
 pub const WORDS: usize = 256;
 const TIMEOUT: rp1_hal::fugit::MicrosDurationU32 = rp1_hal::fugit::MicrosDurationU32::millis(100);
@@ -89,6 +86,12 @@ fn code(r: Result<(), Error>) -> u32 {
         Err(Error::Wait(_)) => 9,
         Err(_) => u32::MAX,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn report_ddr_error(field: &str, value: u32, error: Error) {
+    log!("DMA_DDR_ERR {field}={value} rc=0x{:x}\n", code(Err(error))).unwrap();
 }
 
 /// Boot SRAM -> SRAM proof on channel 0: every byte of the copy and the untouched tail.
@@ -289,12 +292,7 @@ pub fn ddr(
         match repeat(&mut dma.ch0, atu, bytes, 1000) {
             Ok(us) => out[slot] = us,
             Err(e) => {
-                log!(
-                    "DMA_DDR_ERR small bytes={} rc=0x{:x}\n",
-                    bytes,
-                    code(Err(e))
-                )
-                .unwrap();
+                report_ddr_error("small bytes", bytes, e);
                 return (1, out);
             }
         }
@@ -322,7 +320,7 @@ pub fn ddr(
                 0x1_0000,
             );
             if let Err(e) = r {
-                log!("DMA_DDR_ERR large slot={} rc=0x{:x}\n", slot, code(Err(e))).unwrap();
+                report_ddr_error("large slot", slot as u32, e);
                 return (1, out);
             }
         }
@@ -346,7 +344,7 @@ pub fn ddr(
         }
         out[3 + half] = now().wrapping_sub(t);
         if let Some(e) = failed {
-            log!("DMA_DDR_ERR half={} rc=0x{:x}\n", half, code(Err(e))).unwrap();
+            report_ddr_error("half", half as u32, e);
             return (1, out);
         }
     }

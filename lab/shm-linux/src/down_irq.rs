@@ -132,7 +132,7 @@ pub fn main(ring: &Ring, args: impl Iterator<Item = String>) -> Result<()> {
         1_000_000,
     )?;
     let (budget, burst) = (flags[0], flags[1].clamp(1, ring.depth));
-    let fw = Firmware::open_legacy()?;
+    let fw = Firmware::open()?;
     fw.wait_ready(READY)?;
     if mode == Mode::OpenOnly {
         return open_only(ring, &fw, count);
@@ -291,7 +291,7 @@ const CONTROL_TIME: Duration = Duration::from_secs(12);
 
 /// `controls`: (j1) and (j2), record only. Exit status 0 unless a run could not be made.
 pub fn controls() -> Result<()> {
-    let fw = Firmware::open_legacy()?;
+    let fw = Firmware::open()?;
     fw.wait_ready(READY)?;
     let mut tx = fw.ring_tx::<Message>(DOWN1.name)?;
     let mut ctrl = fw.block::<Control>(DOWN1.control)?;

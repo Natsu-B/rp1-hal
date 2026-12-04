@@ -4,6 +4,8 @@ mod down_irq;
 mod irq_common;
 #[path = "../../irq_message.rs"]
 mod irq_message;
+#[path = "../../shm-probe-words.rs"]
+mod probe_words;
 mod ring_irq;
 mod up_irq;
 use rp1_proto as proto;
@@ -136,24 +138,30 @@ fn probe_window() -> Result<()> {
         if unsafe { p.read_volatile() } != rp1_proto::link::MAGIC {
             return Err("probe needs loader handoff".into());
         }
-        if unsafe { p.add(7).read_volatile() } != 0 || unsafe { p.add(9).read_volatile() } != 0 {
+        let read = |offset| unsafe { p.add(offset / 4).read_volatile() };
+        if read(proto::link::SHM_STATUS) != 0
+            || read(proto::link::SHM_REQUEST) != 0
+            || read(probe_words::REQUEST) != 0
+            || read(probe_words::RESULT) != 0
+        {
             return Err("whole-window probe requires a fresh cold boot".into());
         }
-        // Lab-only pre-init protocol: request 2, result at link+36. All access is aligned UIO.
         unsafe {
-            p.add(8).write_volatile(2);
+            p.add(probe_words::REQUEST / 4)
+                .write_volatile(probe_words::PROBE);
         }
         rp1_proto::barrier();
         let start = Instant::now();
         loop {
-            match unsafe { p.add(9).read_volatile() } {
-                1 => {
-                    println!("WINDOW_PASS bytes={} all_words errors=0", unsafe {
-                        p.add(3).read_volatile()
-                    });
+            match read(probe_words::RESULT) {
+                probe_words::PASS => {
+                    println!(
+                        "WINDOW_PASS bytes={} all_words errors=0",
+                        read(proto::link::HANDOFF_SIZE)
+                    );
                     return Ok(());
                 }
-                2 => return Err("whole-window pattern mismatch".into()),
+                probe_words::FAIL => return Err("whole-window pattern mismatch".into()),
                 _ => {}
             }
             expired(start)?;
@@ -169,7 +177,12 @@ fn main() -> Result<()> {
     let command = std::env::args().nth(1);
     if command.as_deref() == Some("probe-only") {
         probe_window()?;
-        let generation = Firmware::open_legacy()?.wait_ready(READY)?;
+        let generation = Firmware::open()?.wait_ready(READY)?;
+        println!("SHM_READY generation={generation}");
+        return Ok(());
+    }
+    if command.as_deref() == Some("ready") {
+        let generation = Firmware::open()?.wait_ready(READY)?;
         println!("SHM_READY generation={generation}");
         return Ok(());
     }
@@ -189,8 +202,8 @@ fn main() -> Result<()> {
         Some("controls") => return down_irq::controls(),
         Some("host0-irq") => return up_irq::host0(std::env::args().skip(2)),
         Some("mix-irq") => return up_irq::mix(std::env::args().skip(2)),
-        Some("irq-pair") => return up_irq::pair(std::env::args().skip(2)),
-        Some("pair-member") => return up_irq::pair_member(std::env::args().skip(2)),
+        Some("irq-listener") => return up_irq::listener(),
+        Some("irq-listener-child") => return up_irq::listener_child(std::env::args().skip(2)),
         _ => {}
     }
     if std::env::args().nth(1).as_deref() == Some("ring-irq") {
@@ -208,7 +221,7 @@ fn main() -> Result<()> {
 
 fn ping() -> Result<()> {
     const ROUNDS: usize = 1000;
-    let fw = Firmware::open_legacy()?;
+    let fw = Firmware::open()?;
     fw.wait_ready(READY)?;
     let mut client = fw.client::<[u32; 4], [u32; 4]>("ping")?;
     let mut samples = [0; ROUNDS];
@@ -242,7 +255,7 @@ fn count_arg(index: usize) -> Result<u32> {
 }
 
 fn workload(count: u32) -> Result<()> {
-    let fw = Firmware::open_legacy()?;
+    let fw = Firmware::open()?;
     let generation = fw.wait_ready(READY)?;
     let mut up = fw.ring_rx::<[u32; 4]>("up")?;
     let mut down = fw.ring_tx::<[u32; 4]>("down")?;

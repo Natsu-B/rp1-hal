@@ -10,13 +10,13 @@ use embedded_hal::spi::{MODE_0, MODE_3, Operation, SpiBus, SpiDevice};
 use rp1_hal::{
     fugit::RateExtU32,
     gpio::Pin,
-    log,
     spi::{Blocking, Device, Error},
     timer::WaitTimer,
 };
 type Dev<'a> = Device<Blocking<'a, 0, rp1::Spi0Pins, 1>, 8>;
 pub type Parts = (rp1::Spi0, Pin<8>);
 
+#[inline(never)]
 pub fn prove(
     parts: &mut Option<Parts>,
     wait: &mut WaitTimer,
@@ -171,6 +171,7 @@ pub fn log_result(what: &str, result: &Result<(), Failure>) {
     .unwrap();
 }
 
+#[inline(never)]
 pub fn run(parts: &mut Option<Parts>, wait: &mut WaitTimer, request: u32) {
     let result = prove(parts, wait, "P1REQ").unwrap_or(Err(Failure(
         0,

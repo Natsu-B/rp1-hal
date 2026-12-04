@@ -32,6 +32,20 @@ class Matrix(unittest.TestCase):
         named = {(row["package"], row.get("name")): row for row in rows(text)}
         self.assertEqual(named["dma-irq-parity", "proc0-recovery"]["features"], "--features proc0,recovery")
 
+    def test_ping_ci_expects_note_three(self):
+        text = CI.read_text()
+        workflow = yaml.safe_load(text)
+        firmware = workflow["jobs"]["firmware"]
+        ping = [row for row in rows(text) if row.get("crate") == "ping-firmware"]
+        self.assertTrue({"ping-test", "ping-poll"} <= {row["name"] for row in ping})
+        self.assertTrue(all(row.get("schema", "3") == "3" for row in ping))
+        schema = next(step for step in firmware["steps"] if step.get("name") == "Check the link NOTE schema")
+        self.assertRegex(schema["run"], r"--require-schema .*3")
+
+    def test_the_check_prints_the_size_report(self):
+        source = (CI.parents[2] / "cargo-rp1/src/main.rs").read_text()
+        self.assertIn("STATIC: image {}/49152 B, ISRAM {}/8192 B, DSRAM {}/8192 B (", source)
+
     def test_an_unquoted_comma_fails(self):
         text = CI.read_text().replace("'--features proc0,recovery'", "--features proc0,recovery")
         with self.assertRaisesRegex(ValueError, "recovery"):

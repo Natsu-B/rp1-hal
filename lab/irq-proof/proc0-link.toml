@@ -1,0 +1,62 @@
+[package]
+name = "irq-proof"
+version.workspace = true
+
+[package.metadata.rp1]
+startup_doorbell = 25
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+[package.metadata.rp1.proc0]
+gpio = [22]
+i2c1 = { sda = 2, scl = 3 }
+timer = ["ALARM0"]
+wait_timer = "ALARM2"
+host_irq = true
+doorbell = 26
+custom_doorbell_handler = true
+
+# Keep Linux's peripheral reservations the same across the two proof boots.
+[package.metadata.rp1.proc1]
+gpio = [8]
+adc = {}
+spi0 = { sck = 11, mosi = 10, miso = 9 }
+dma = {}
+
+[[package.metadata.rp1.shm]]
+name = "down0"
+kind = "ring"
+core = "proc0"
+message = "Sample"
+direction = "linux-to-rp1"
+depth = 64
+overflow = "reject"
+notify = "irq"
+
+[[package.metadata.rp1.shm]]
+name = "events0"
+kind = "ring"
+core = "proc0"
+message = "Sample"
+direction = "rp1-to-linux"
+depth = 256
+overflow = "reject"
+notify = "irq"
+
+[[package.metadata.rp1.shm]]
+name = "tick0"
+kind = "ring"
+core = "proc0"
+message = "Sample"
+direction = "rp1-to-linux"
+depth = 64
+overflow = "reject"
+notify = "irq"
+
+[[package.metadata.rp1.shm]]
+name = "control0"
+kind = "block"
+core = "proc0"
+type = "Control"
+writer = "both"

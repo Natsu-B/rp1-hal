@@ -651,17 +651,17 @@ fn in_tree_declarations_have_stable_notes() {
         (
             "lab/shm-firmware/Cargo.toml",
             &[],
-            "013c7c1b2b368a1d9373a1eea67cc541d4d3bb2f6b20b7c3729f051c0b08e953",
+            "7922e1f59535b5954d5984999693b0d2f8eddb709d31abf893e33b49f1bd42b9",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &["i2c"],
-            "ac5f33336b47c29cb8160c59376afa369717d2f3b87c2ec704221e70bfaf3873",
+            "7922e1f59535b5954d5984999693b0d2f8eddb709d31abf893e33b49f1bd42b9",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &["spi", "proc1-wait"],
-            "e6873670e1ba80c09c2510f8c04df664264c3783b2b64ff4d41a85a7f747ed55",
+            "e4daa8d3ea27e28651e5ef409c58cff6a41aef812ab2bcbdc02da3b10b739c90",
         ),
         (
             "lab/spi-parity/Cargo.toml",

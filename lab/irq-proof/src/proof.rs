@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use rp1_hal::{fugit::TimerInstantU32, gpio::PinIrq, timer::Alarm};
 use rp1_link::notify::Doorbell;
-use rp1_rt::interrupt::{Line, Slot};
+use rp1_rt::interrupt::{Line, SharedDoorbell, Slot};
 
 static NONCE: AtomicU32 = AtomicU32::new(0);
 pub fn set_nonce(nonce: u32) {
@@ -259,7 +259,7 @@ pub fn timer_test<const N: u8, const IRQ: u8, const CORE: u8>(
 /// The NVIC line stays disabled: nothing enters a handler.
 pub fn intf_only<const N: u8, const CORE: u8>(
     pin: &mut PinIrq<N, CORE>,
-    line: &mut Line<0>,
+    line: &mut Line<0, SharedDoorbell>,
     idle: &mut dyn FnMut(),
 ) {
     const INTE_SET: usize = 0x400d_2104;
@@ -306,7 +306,7 @@ pub fn intf_only<const N: u8, const CORE: u8>(
 pub fn doorbell_test<const PIN: u8, const CORE: u8>(
     bell: Doorbell<PIN, CORE>,
     entries: &Entries,
-    line: &mut Line<0>,
+    line: &mut Line<0, SharedDoorbell>,
     idle: &mut dyn FnMut(),
 ) {
     entries.reset();

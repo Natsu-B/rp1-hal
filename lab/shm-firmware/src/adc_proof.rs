@@ -4,7 +4,6 @@
 use crate::rp1;
 use rp1_hal::{
     adc::{Blocking, Error, Input, TEMPERATURE},
-    log,
     timer::{Timer, WaitTimer},
 };
 const SAMPLES: u32 = 1000;
@@ -26,6 +25,7 @@ fn burst(adc: &mut Blocking<'_, 1>, read: ReadChannel) -> Result<(u16, u16, u32,
     Ok((min, max, sum, (timer.now_32() - start).ticks()))
 }
 
+#[inline(never)]
 pub fn prove(adc: &mut rp1::Adc, wait: &mut WaitTimer, tag: &str) -> Result<(), Error> {
     let mut adc = adc.blocking(wait);
     // Capture the first conversion after setup. AIN0–3 are passive characterization inputs
@@ -59,6 +59,7 @@ pub fn prove(adc: &mut rp1::Adc, wait: &mut WaitTimer, tag: &str) -> Result<(), 
     Ok(())
 }
 
+#[inline(never)]
 pub fn run(adc: Option<&mut rp1::Adc>, wait: &mut WaitTimer, request: u32) {
     let result = match adc {
         Some(adc) => prove(adc, wait, "P1REQ"),

@@ -10,12 +10,13 @@ base=${RP1_BASE_DTB:?set RP1_BASE_DTB to the base DTB}
 mkdir -p "$out/fw" "$out/dtb" "$out/loader"
 cd "$repo"
 profile_args=()
+firmware_args=()
 case ${SHM_PROFILE:-0} in
     0) ;;
-    1) profile_args=(--features sram-profile) ;;
+    1) profile_args=(--features sram-profile); firmware_args=(--no-default-features) ;;
     *) echo 'SHM_PROFILE must be 0 or 1' >&2; exit 1 ;;
 esac
-cargo build --offline -p shm-firmware --target thumbv7m-none-eabi --release ${profile_args[@]+"${profile_args[@]}"}
+cargo rp1 build --offline -p shm-firmware --target thumbv7m-none-eabi --release "${firmware_args[@]}" ${profile_args[@]+"${profile_args[@]}"}
 cargo build --offline -p shm-linux -p linux-ping -p ping-client -p linux-status --target aarch64-unknown-linux-musl --release ${profile_args[@]+"${profile_args[@]}"}
 cp target/thumbv7m-none-eabi/release/shm-firmware "$out/fw/RP1.elf"
 # The bss smoke test needs a real .bss in the image (review #10).

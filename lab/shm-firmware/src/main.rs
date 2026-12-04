@@ -1,12 +1,24 @@
 #![no_std]
 #![no_main]
+use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 #[cfg(feature = "spi")]
 use rp1_hal::fugit::RateExtU32;
-use rp1_hal::log;
 use rp1_link::{Block, OpenError, Progress, RingRx, RingTx, flush_window};
-use rp1_proto::{Error, link};
-use rp1_rt::{Proc0, Proc1, entry, shared, sync::Spsc};
+use rp1_proto::Error;
+use rp1_rt::{Proc0, Proc1, entry, interrupt, shared, sync::Spsc};
 rp1_rt::bind!();
+
+macro_rules! log {
+    ($($arg:tt)*) => {
+        crate::write_log(core::format_args!($($arg)*))
+    };
+}
+
+// Keep the fixture's format and logger paths out of the placement plan.
+#[rp1_rt::cold]
+fn write_log(args: core::fmt::Arguments<'_>) -> core::fmt::Result {
+    rp1::log::write(args)
+}
 #[cfg(feature = "adc")]
 mod adc_proof;
 #[cfg(feature = "dma")]
@@ -15,6 +27,8 @@ mod dma_proof;
 mod i2c_proof;
 #[cfg(feature = "sram-profile")]
 mod prof;
+#[path = "../../shm-probe.rs"]
+mod shm_probe;
 #[cfg(feature = "spi")]
 mod spi_proof;
 #[shared]
@@ -39,9 +53,6 @@ type Wide256 = [u32; 64];
 fn now() -> u32 {
     unsafe { (0x400a_c028 as *const u32).read_volatile() }
 }
-fn link_read(offset: usize) -> u32 {
-    unsafe { ((rp1_proto::LINK_START as usize + offset) as *const u32).read_volatile() }
-}
 fn reg(address: usize) -> u32 {
     unsafe { (address as *const u32).read_volatile() }
 }
@@ -65,7 +76,7 @@ fn proof_reply(request: u32, success: bool) {
 }
 
 #[entry(proc0)]
-fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
+fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let sys =
         match rp1::platform::prepare(&mut core, p.platform).and_then(|prepared| prepared.start()) {
             Ok(sys) => sys,
@@ -114,11 +125,11 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     #[cfg(feature = "i2c")]
     let mut wait_timer = p.wait_timer;
     let mut rx = VALUES.consumer(&mut core);
-    let mut attempted = false;
-    let mut probed = false;
     let mut pcie = sys.pcie;
-    loop {
-        // 0xadc and 0x5b1 are proc1's (it owns the ADC and SPI0); the rest are I2C requests.
+    let mut service = || {
+        if let Some(value) = rx.pop() {
+            log!("p0 received {}\n", value).unwrap();
+        }
         let request = proof_pending();
         if request != 0 && !proc1_request(request) {
             #[cfg(feature = "i2c")]
@@ -126,50 +137,31 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
             #[cfg(not(feature = "i2c"))]
             proof_reply(request, false);
         }
-        if let Some(v) = idle0(&mut rx, probed, attempted) {
-            log!("p0 received {}\n", v).unwrap();
-        }
-        if !probed && link_read(link::SHM_REQUEST) == 2 {
-            probed = true;
-            let size = rp1::link::__map_for_probe(&mut pcie).unwrap();
-            let words = size as usize / 4;
-            let pointer = rp1_proto::SHM_WINDOW as *mut u32;
-            let start = now();
-            for i in 0..words {
-                unsafe { pointer.add(i).write_volatile(i as u32 ^ 0xa596_c33c) };
-            }
-            // This probe mapped the reservation before Ready.
-            unsafe { rp1_link::__flush_probe_window() };
-            let mut errors = 0;
-            for i in 0..words {
-                if unsafe { pointer.add(i).read_volatile() } != (i as u32 ^ 0xa596_c33c) {
-                    errors += 1;
-                }
-            }
-            log!(
-                "WINDOW bytes={} words={} errors={} us={} first=0x81000000 last=0x{:x}\n",
-                size,
-                words,
-                errors,
-                now().wrapping_sub(start),
-                rp1_proto::SHM_WINDOW + size - 4
-            )
-            .unwrap();
-            unsafe {
-                ((rp1_proto::LINK_START + 36) as *mut u32).write_volatile(if errors == 0 {
-                    1
-                } else {
-                    2
-                });
-            }
-            rp1_proto::barrier();
-        }
-        if !attempted && link_read(link::SHM_REQUEST) == 1 {
-            attempted = true;
-            let enabled = rp1::link::try_enable(&mut pcie);
-            log!("p0 shm enable {:?}\n", enabled).unwrap();
-        }
+    };
+    shm_probe::before_startup(&mut pcie, rp1::link::AREA, &mut service, write_log);
+    let generation = rp1::link::enable_on_request(
+        &mut pcie,
+        &mut p.irq.IO_BANK0,
+        rp1_hal::timer::Duration::secs(10),
+    )
+    .unwrap_or_else(|_| {
+        let status = reg((rp1_proto::LINK_START as usize) + rp1_proto::link::SHM_STATUS);
+        let _ = log!("p0 shm enable Err status={status:#x}\n");
+        panic!("SHM startup failed");
+    });
+    log!("p0 shm enable Ok({generation})\n").unwrap();
+    loop {
+        service();
     }
+}
+
+static PING_ACKS: AtomicU32 = AtomicU32::new(0);
+
+#[interrupt(proc1)]
+fn IO_BANK0() {
+    // SAFETY: this handler acknowledges only the declared data doorbell.
+    unsafe { rp1::Doorbell1::new() }.ack_and_signal();
+    PING_ACKS.store(PING_ACKS.load(Relaxed).wrapping_add(1), Relaxed);
 }
 
 #[entry(proc1)]
@@ -239,7 +231,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
             Ok(endpoints) => break endpoints,
             Err(OpenError::NotReady(pending)) => init = pending,
             Err(OpenError::Reset) => panic!("SHM window lost"),
-            Err(OpenError::Attach(error)) => panic!("SHM attach: {error:?}"),
+            Err(OpenError::Attach(error)) => panic!("SHM attach: {error}"),
         }
         serve_proc1(
             #[cfg(feature = "adc")]
@@ -262,8 +254,10 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
     } = endpoints;
     let mut last = 0;
     let mut seen = 0;
+    let mut acked = PING_ACKS.load(Relaxed);
+    doorbell.raise();
     loop {
-        let sequence = wait_command(doorbell, &mut ping, &control, seen);
+        let sequence = wait_command(&mut ping, &control, seen, &mut acked);
         serve_proc1(
             #[cfg(feature = "adc")]
             adc.as_mut(),
@@ -468,25 +462,6 @@ fn serve_proc1(
         _ => {}
     }
 }
-/// proc0 idle loop, from ISRAM: returns as soon as anything needs the cold path (logging, lab
-/// request).
-#[rp1_rt::isram]
-fn idle0(
-    rx: &mut rp1_rt::sync::Consumer<'_, u32, 8, Proc1, Proc0>,
-    probed: bool,
-    attempted: bool,
-) -> Option<u32> {
-    loop {
-        let value = rx.pop();
-        let request = link_read(link::SHM_REQUEST);
-        if value.is_some() || (!probed && request == 2) || (!attempted && request == 1) || {
-            let request = proof_pending();
-            request != 0 && !proc1_request(request)
-        } {
-            return value;
-        }
-    }
-}
 const BATCH: usize = 32;
 /// Batched RP1→Linux stream: one `head` store per `send_slice`; the loop itself runs from ISRAM.
 #[rp1_rt::isram]
@@ -609,14 +584,15 @@ unsafe fn scan_write(pointer: *mut u32, count: usize, seed: u32) {
 /// Wait for ping, a control-block command, or a peripheral proof request.
 #[rp1_rt::isram]
 fn wait_command(
-    doorbell: rp1::Doorbell1,
     ping: &mut rp1::link::Ping,
     control: &Block<Control>,
     seen: u32,
+    acked: &mut u32,
 ) -> u32 {
     loop {
-        if doorbell.is_pending() {
-            doorbell.ack();
+        let entries = PING_ACKS.load(Relaxed);
+        if entries != *acked {
+            *acked = entries;
             service_ping(ping);
         }
         let sequence = control.sequence();

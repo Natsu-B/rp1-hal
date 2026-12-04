@@ -10,14 +10,12 @@
 //! - `paced-irq` is the designated notification run: it must record `sleeps > 0` and
 //!   `woken > 0`; a run whose consumer never sleeps is `INCONCLUSIVE`, which fails the whole
 //!   command (never `RINGIRQ_PASS`). Throughput runs have no such requirement;
-//! - notified irq runs: the sleeps are ended by interrupts, not by the 10 ms re-check
-//!   (`woken > 0`, `late` at most 1 % of the sleeps), so a broken notification path fails
-//!   even though the re-check alone would still deliver every message;
+//! - notified irq runs: `woken > 0` and at most 1 % of sleeps find data only at the deadline;
 //! - `suppressed-irq` (command 15 with an irq consumer, a short paced stream): no pulses, the
-//!   data is found by the re-check (`late > 0`), and no single wait exceeds
-//!   `RECHECK + 40 ms` (bounded recovery; 40 ms is scheduling slack).
+//!   v3 deadline reports `NotifyLost` and leaves the data readable. The diagnostic uses a
+//!   10 ms deadline and retains the 50 ms elapsed limit, including Linux scheduling slack.
 use crate::{Control, READY, Result, request, response, sample};
-use rp1_linux::{Firmware, RECHECK};
+use rp1_linux::{Error, Firmware};
 use std::time::{Duration, Instant};
 
 fn cpu_seconds() -> f64 {
@@ -33,7 +31,7 @@ struct Run {
     batch: u32,
     gap_us: u32,
     irq: bool,
-    /// `RingRx::set_spin` before arming (irq runs).
+    /// Application spin before arming (irq runs).
     spin_us: u64,
     /// Messages in this run (`None`: the `count` argument).
     count: Option<u32>,
@@ -42,11 +40,14 @@ struct Run {
     must_sleep: bool,
 }
 
-/// Suppressed-notification run: 100 batches 1 ms apart, each found by the re-check.
+/// Suppressed-notification run: 100 batches 1 ms apart.
 const SUPPRESSED_COUNT: u32 = 3200;
+/// Keep the measured late-notification threshold of the hardware procedure.
+const NOTIFY_DEADLINE: Duration = Duration::from_millis(10);
+const SUPPRESSED_LIMIT: Duration = Duration::from_millis(50);
 
 pub fn main(count: u32) -> Result<()> {
-    let fw = Firmware::open_legacy()?;
+    let fw = Firmware::open()?;
     fw.wait_ready(READY)?;
     let mut events = fw.ring_rx::<[u32; 4]>("events")?;
     let mut ctrl = fw.block::<Control>("control")?;
@@ -85,7 +86,6 @@ pub fn main(count: u32) -> Result<()> {
     for (k, run) in runs.iter().enumerate() {
         // Ids above the regression's (1..=13): proc1 ignores a repeated id.
         let id = 100 + k as u32;
-        events.set_spin(Duration::from_micros(run.spin_us));
         let stats0 = events.wait_stats();
         let cpu0 = cpu_seconds();
         let count = run.count.unwrap_or(count);
@@ -102,7 +102,15 @@ pub fn main(count: u32) -> Result<()> {
         while got < count {
             let n = if run.irq {
                 let t = Instant::now();
-                let n = events.recv_into(&mut buf, Some(Duration::from_secs(1)))?;
+                let spin_end = t + Duration::from_micros(run.spin_us);
+                while Instant::now() < spin_end && events.available() == 0 {
+                    std::hint::spin_loop();
+                }
+                let n = match events.wait(t + NOTIFY_DEADLINE) {
+                    Ok(()) | Err(Error::NotifyLost) => events.try_recv_into(&mut buf)?,
+                    Err(Error::Timeout) => 0,
+                    Err(error) => return Err(error.into()),
+                };
                 max_wait = max_wait.max(t.elapsed());
                 n
             } else {
@@ -145,7 +153,7 @@ pub fn main(count: u32) -> Result<()> {
             "FAIL(not-notified)"
         } else if run.command == 15
             && run.irq
-            && (pulses != 0 || late == 0 || max_wait > RECHECK + Duration::from_millis(40))
+            && (pulses != 0 || late == 0 || max_wait > SUPPRESSED_LIMIT)
         {
             "FAIL(recovery)"
         } else {
@@ -157,7 +165,7 @@ pub fn main(count: u32) -> Result<()> {
         println!(
             "RINGIRQ name={} n={got} missing={missing} corrupt={corrupt} batch={} gap_us={} spin_us={} \
              seconds={seconds:.6} MBps={:.3} cpu_s={cpu:.3} cpu_pct={:.1} rp1_us={} pulses={pulses} \
-             wakes_per_msg={:.6} sleeps={sleeps} woken={woken} rechecks={} late={late} \
+             wakes_per_msg={:.6} sleeps={sleeps} woken={woken} deadline_checks={} late={late} \
              max_wait_us={} empty_polls={polls_empty} check={check}",
             run.name,
             run.batch,
@@ -167,7 +175,7 @@ pub fn main(count: u32) -> Result<()> {
             100.0 * cpu / seconds,
             report[6],
             woken as f64 / count as f64,
-            s.rechecks - stats0.rechecks,
+            s.deadline_checks - stats0.deadline_checks,
             max_wait.as_micros(),
         );
         // Let a trailing pulse land before the next run's counters start.

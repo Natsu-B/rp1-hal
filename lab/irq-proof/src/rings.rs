@@ -1,36 +1,35 @@
-//! The notification proofs on shm rings: what the doorbell handlers do with the Linux -> RP1
-//! rings (`down1` on proc1, `down0` on proc0), what proc0 sends to Linux (`events0` from main,
-//! `tick0` from its TIMER_0 handler), and the commands that drive both from shm-linux.
-//!
-//! Every message is `lab/irq_message.rs`'s. The counters are ordinary statics of the core that
-//! serves the ring (its private DSRAM), and a command copies them into the control block.
+//! Thread-mode ring data, credit and timing after the doorbell or timer ISR records its entry.
 use crate::irq_message::{self, Message};
+#[cfg(feature = "proc0-link")]
 use crate::proof::now;
-use rp1_link::{RingRx, RingTx, notify::Doorbell};
+use rp1_link::{RingRx, notify::TicketDoorbell};
+#[cfg(feature = "proc0-link")]
+use rp1_link::{RingTx, notify::TicketIrq};
 use rp1_proto::shm::Progress;
-use rp1_rt::interrupt::Slot;
 
 /// Request word 1 of the control blocks (`control` for proc1, `control0` for proc0).
 pub mod command {
-    /// Reset the Linux -> RP1 ring's counters: budget per handler entry `count`, run generation
+    /// Reset the Linux -> RP1 ring's counters: budget per drain `count`, run generation
     /// `seed`. Both blocks.
     pub const DOWN_START: u32 = 20;
     /// The Linux -> RP1 ring's counters into words 8..14 ([`super::Tally::words`]). Both blocks.
     pub const DOWN_REPORT: u32 = 21;
     /// proc0: send `count` messages on `events0` from main, `seed` = generation, word 8 = batch,
     /// word 9 = gap between batches in µs. Answered when all are sent.
+    #[cfg(feature = "proc0-link")]
     pub const EVENTS: u32 = 22;
-    /// proc0: start sending `count` messages on `tick0` from the TIMER_0 handler, one every word
-    /// 8 µs, `seed` = generation. Answered at once.
+    /// proc0: start sending `count` messages on `tick0` after each TIMER_0 interrupt, one every word 8 µs, `seed` = generation. Answered at once.
+    #[cfg(feature = "proc0-link")]
     pub const TICKS: u32 = 23;
     /// proc0: the tick counters into words 8..11 ([`super::Ticks::words`]).
+    #[cfg(feature = "proc0-link")]
     pub const TICK_REPORT: u32 = 24;
-    /// [`DOWN_START`] for the control run (j2): the handler drains without the readback of its
+    /// [`DOWN_START`] for the control run (j2): the reader drains without the readback of its
     /// arm that the protocol needs. Both blocks.
     pub const DOWN_START_WITHOUT_READBACK: u32 = 25;
 }
 
-/// What the handler saw on a Linux -> RP1 ring since the last `DOWN_START`.
+/// What the reader saw on a Linux -> RP1 ring since the last `DOWN_START`.
 #[derive(Clone, Copy, Default)]
 pub struct Tally {
     /// Whole messages of this run, in order.
@@ -59,46 +58,34 @@ impl Tally {
     }
 }
 
-/// A Linux -> RP1 ring as its doorbell handler drains it.
+/// A Linux -> RP1 ring drained in thread mode.
 pub struct Reader<const PIN: u8, const CORE: u8> {
-    ring: RingRx<Message, Doorbell<PIN, CORE>>,
+    ring: RingRx<Message, TicketDoorbell<PIN, CORE>>,
     tally: Tally,
     /// The run's generation and the `seq` expected next.
     generation: u32,
     next: u32,
-    /// Messages per handler entry before it raises the doorbell again.
+    /// Messages per drain before it raises the doorbell again.
     budget: u32,
-    /// `false` only for the control run (j2).
-    readback: bool,
 }
 
 /// The budget until a `DOWN_START` gives another one.
 const DEFAULT_BUDGET: u32 = 16;
 
 impl<const PIN: u8, const CORE: u8> Reader<PIN, CORE> {
-    pub fn new(ring: RingRx<Message, Doorbell<PIN, CORE>>) -> Self {
+    pub fn new(ring: RingRx<Message, TicketDoorbell<PIN, CORE>>) -> Self {
         Self {
             ring,
             tally: Tally::default(),
             generation: 0,
             next: 0,
             budget: DEFAULT_BUDGET,
-            readback: true,
         }
     }
 
-    /// The handler's part, after it acknowledged `bell`: drain up to the budget and check every
-    /// message. When the budget runs out the ring is not armed, so raise the doorbell: the
-    /// handler runs again for the rest.
-    pub fn on_doorbell(&mut self, bell: Doorbell<PIN, CORE>) {
-        if self.drain() {
-            bell.raise();
-        }
-    }
-
-    /// Drain one budget after the ack, returning whether the handler needs another entry.
-    pub fn drain(&mut self) -> bool {
-        self.tally.entries += 1;
+    /// Drain one budget after the ISR ack. The caller raises the doorbell again on More.
+    pub fn drain(&mut self, entries: u32) -> bool {
+        self.tally.entries += entries;
         let (tally, generation, next) = (&mut self.tally, self.generation, &mut self.next);
         let check = |m: Message| {
             if !irq_message::is_whole(&m) {
@@ -113,12 +100,7 @@ impl<const PIN: u8, const CORE: u8> Reader<PIN, CORE> {
                 *next = m[0].wrapping_add(1);
             }
         };
-        let progress = if self.readback {
-            self.ring.drain(self.budget, check)
-        } else {
-            self.ring.__drain_without_readback(self.budget, check)
-        };
-        match progress {
+        match self.ring.drain(self.budget, check) {
             Ok(Progress::Idle) => false,
             Ok(Progress::More) => {
                 self.tally.raises += 1;
@@ -137,7 +119,7 @@ impl<const PIN: u8, const CORE: u8> Reader<PIN, CORE> {
         self.generation = generation;
         self.next = 0;
         self.budget = budget;
-        self.readback = readback;
+        self.ring.__set_arm_readback(readback);
     }
 
     pub fn tally(&self) -> Tally {
@@ -145,35 +127,25 @@ impl<const PIN: u8, const CORE: u8> Reader<PIN, CORE> {
     }
 }
 
-/// Serves `DOWN_START`, `DOWN_REPORT` and `DOWN_START_WITHOUT_READBACK` for the reader in
-/// `slot` (the handler's), answering in `request`. Returns `None` for any other command, else
-/// the errors: 1 while the reader is not open yet.
+/// Serves `DOWN_START`, `DOWN_REPORT` and `DOWN_START_WITHOUT_READBACK` for the reader, answering in `request`. Returns `None` for any other command.
 pub fn down_command<const PIN: u8, const CORE: u8>(
-    slot: &Slot<Option<Reader<PIN, CORE>>, CORE>,
+    reader: &mut Reader<PIN, CORE>,
     request: &mut [u32; 16],
 ) -> Option<u32> {
     let (command, count, seed) = (request[1], request[2], request[3]);
-    if !matches!(
-        command,
-        command::DOWN_START | command::DOWN_REPORT | command::DOWN_START_WITHOUT_READBACK
-    ) {
-        return None;
+    match command {
+        command::DOWN_START => reader.start(count, seed, true),
+        command::DOWN_START_WITHOUT_READBACK => reader.start(count, seed, false),
+        command::DOWN_REPORT => request[8..14].copy_from_slice(&reader.tally().words()),
+        _ => return None,
     }
-    let mut errors = 1;
-    slot.with(|reader| {
-        errors = 0;
-        match command {
-            command::DOWN_START => reader.start(count, seed, true),
-            command::DOWN_START_WITHOUT_READBACK => reader.start(count, seed, false),
-            _ => request[8..14].copy_from_slice(&reader.tally().words()),
-        }
-    });
-    Some(errors)
+    Some(0)
 }
 
-/// proc0's `tick0` writer, used by its TIMER_0 handler: one message per tick.
+/// proc0's `tick0` writer, one message per TIMER_0 entry, published in thread mode.
+#[cfg(feature = "proc0-link")]
 pub struct Ticks {
-    ring: RingTx<Message, rp1_link::notify::HostIrq>,
+    ring: RingTx<Message, TicketIrq>,
     generation: u32,
     /// Messages sent in this run; the next one's `seq`.
     sent: u32,
@@ -181,8 +153,9 @@ pub struct Ticks {
     full: u32,
     errors: u32,
 }
+#[cfg(feature = "proc0-link")]
 impl Ticks {
-    pub fn new(ring: RingTx<Message, rp1_link::notify::HostIrq>) -> Self {
+    pub fn new(ring: RingTx<Message, TicketIrq>) -> Self {
         Self {
             ring,
             generation: 0,
@@ -214,12 +187,14 @@ impl Ticks {
 
 /// `EVENTS`: `count` messages on `events0`, `batch` per `send_slice`, `gap_us` between batches.
 /// Returns the errors (a stream that took over 180 s counts as one).
+#[cfg(feature = "proc0-link")]
 pub fn send_events(
-    tx: &mut RingTx<Message, rp1_link::notify::HostIrq>,
+    tx: &mut RingTx<Message, TicketIrq>,
     count: u32,
     generation: u32,
     batch: u32,
     gap_us: u32,
+    mut service: impl FnMut(),
 ) -> u32 {
     const MAX_BATCH: usize = 32;
     let batch = (batch as usize).clamp(1, MAX_BATCH);
@@ -233,6 +208,7 @@ pub fn send_events(
         }
         let mut done = 0;
         while done < k {
+            service();
             match tx.send_slice(&buf[done..k]) {
                 Ok(n) => done += n,
                 Err(_) => return 1,
@@ -243,7 +219,9 @@ pub fn send_events(
         }
         seq += k as u32;
         let sent_at = now();
-        while now().wrapping_sub(sent_at) < gap_us {}
+        while now().wrapping_sub(sent_at) < gap_us {
+            service();
+        }
     }
     0
 }
