@@ -25,7 +25,7 @@ class Trials(unittest.TestCase):
     def test_every_legacy_manifest_is_measured(self):
         measured = {image.manifest for image in tool.IMAGES}
         self.assertEqual(set(tool.legacy_manifests(REPO)), measured)
-        self.assertEqual(len(measured), 10)
+        self.assertEqual(len(measured), 3)
 
     def test_migrated_manifests_meet_the_v3_link_rules(self):
         for manifest in tool.legacy_manifests(REPO):
@@ -55,7 +55,7 @@ class Trials(unittest.TestCase):
                 self.assertIsInstance(after["proc0"]["wait_timer"], str)
 
     def test_a_manifest_is_migrated_once(self):
-        text = (REPO / "lab/pio-sm-parity/Cargo.toml").read_text()
+        text = (REPO / "lab/shm-firmware/Cargo.toml").read_text()
         with self.assertRaises(ValueError):
             tool.migrate_manifest(tool.migrate_manifest(text))
 

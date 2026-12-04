@@ -1,7 +1,11 @@
 #[path = "../../shm-firmware/src/stack_watermark.rs"]
 mod stack_watermark;
 
-use rp1_hal::{log, pac, pio::PioPin, timer::Timer};
+use rp1_hal::{
+    log, pac,
+    pio::PioPin,
+    timer::{Duration, Timer},
+};
 use rp1_proto::board::{PIO_IRQ0, PIO_IRQ1};
 use rp1_rt::{Proc0, Proc1, entry, shared, sync::Spsc};
 
@@ -63,7 +67,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         .unwrap();
     log!("PIO_BOOT PLAT_INIT ok=1 {}\n", sys.report).unwrap();
     p.proc1.launch(&mut core).unwrap();
-    rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1).unwrap();
+    rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, Duration::secs(10)).unwrap();
     let mut completed = COMPLETED.consumer(&mut core);
     loop {
         if let Some(run) = completed.pop() {

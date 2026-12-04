@@ -3,15 +3,15 @@ name = "uart-parity"
 version = "0.1.0"
 
 [package.metadata.rp1]
-link_wake = "legacy"
+startup_doorbell = 26
 board = "rpi-cm5"
 clock = { authority = "rp1", clk_sys_hz = 200000000 }
 linux.keep = {}
 
 [package.metadata.rp1.proc0]
+host_irq = true
 uart0 = { tx = 14, rx = 15 }
 wait_timer = "ALARM1"
-timer = ["ALARM0"]
 
 [[package.metadata.rp1.shm]]
 name = "report"

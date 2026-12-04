@@ -46,12 +46,6 @@ IMAGES = [
     Image("lab/pio-dma-parity/Cargo.toml", "pio-dma-parity"),
     Image("lab/pio-dma-parity/Cargo.toml", "pio-dma-parity", features("tx-probe")),
     Image("lab/pio-dma-parity/Cargo.toml", "pio-dma-parity", features("tx-campaign")),
-    Image("lab/pio-irq-parity/Cargo.toml", "pio-irq-parity"),
-    Image("lab/pio-irq-parity/proc0.toml", "pio-irq-parity", features("proc0")),
-    Image("lab/pio-parity/Cargo.toml", "pio-parity"),
-    Image("lab/pio-parity/motion.toml", "pio-parity", features("motion")),
-    Image("lab/pio-parity/motion-pwm.toml", "pio-parity", features("motion-pwm")),
-    Image("lab/pio-sm-parity/Cargo.toml", "pio-sm-parity"),
     Image("lab/shm-firmware/Cargo.toml", "shm-firmware"),
     shm_firmware(),
     shm_firmware("i2c"),
@@ -59,7 +53,6 @@ IMAGES = [
     shm_firmware("spi"),
     shm_firmware("sram-profile"),
     shm_firmware("dma"),
-    Image("lab/uart-parity/instances/uart0.toml", "uart-parity", features("uart0")),
 ]
 
 

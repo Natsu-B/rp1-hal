@@ -15,7 +15,7 @@ use rp1_hal::{
     clocks::Clocks,
     gpio::{PadConfig, Pull},
     pio::{PIO, PIOExt, PioPin},
-    timer::Timer,
+    timer::{Duration, Timer},
 };
 use rp1_rt::{Proc0, Proc1, entry, shared, sync::Spsc};
 
@@ -38,7 +38,8 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         .unwrap();
     log!("PIO_B_BOOT ok=1 clk_hz={}\n", sys.clocks.sys().raw()).unwrap();
     p.proc1.launch(&mut core).unwrap();
-    rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1).unwrap();
+    rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, Duration::secs(10))
+        .unwrap_or_else(|_| panic!("link startup failed"));
     let mut completed = COMPLETED.consumer(&mut core);
     loop {
         if let Some(run) = completed.pop() {
@@ -70,7 +71,11 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
         gpio13: Some(input_only(p.pins.gpio13)),
     };
     let mut done = COMPLETED.producer(&mut core);
-    let mut ping = p.link.open().unwrap().ping;
+    let mut ping = p
+        .link
+        .open()
+        .unwrap_or_else(|_| panic!("link attachment failed"))
+        .ping;
     let mut run = 0u32;
     log!(
         "PIO_B_READY core=1 clk_hz={} safety={:#x}\n",
@@ -96,7 +101,11 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
                 check(&pio, &mut w, &timer)
             };
             let end = now(&timer);
-            log!("PIO_B_END run={run} result={result:?} start={start} end={end} safety={:#x} dma={:#x} stack_free={}\n",
+            let (prefix, error, suffix) = match result {
+                Ok(()) => ("Ok(())", "", ""),
+                Err(error) => ("Err(\"", error, "\")"),
+            };
+            log!("PIO_B_END run={run} result={prefix}{error}{suffix} start={start} end={end} safety={:#x} dma={:#x} stack_free={}\n",
                 pad_state(), dma_enables(), watermark.free_bytes()).unwrap();
             done.push(run).unwrap();
             rp1_rt::send_event();
@@ -122,21 +131,26 @@ fn check(pio: &PIO, bench: &mut wave::Bench, timer: &Timer) -> LabResult<()> {
 }
 
 fn input_only<const N: u8>(pin: PioPin<N>) -> PioPin<N> {
+    isolate_pin(N);
+    pin
+}
+
+#[inline(never)]
+fn isolate_pin(pin: u8) {
     const GPIO0_CTRL: usize = 0x400d_0004;
     const GPIO0_PAD: usize = 0x400f_0004;
     const RIO_OE_CLR: usize = 0x400e_3004;
     const PAD_INPUT_PULL_DOWN: u32 = 0xc6; // OD, IE, pull-down and Schmitt.
     const OEOVER_DISABLE: u32 = 2 << 14;
     const FUNCSEL_RIO: u32 = 5;
-    let ctrl = GPIO0_CTRL + usize::from(N) * 8;
-    let pad = GPIO0_PAD + usize::from(N) * 4;
+    let ctrl = GPIO0_CTRL + usize::from(pin) * 8;
+    let pad = GPIO0_PAD + usize::from(pin) * 4;
     // Isolate the pad before routing it to RIO so stale OE cannot drive the loopback.
     unsafe {
         (pad as *mut u32).write_volatile(PAD_INPUT_PULL_DOWN);
-        (RIO_OE_CLR as *mut u32).write_volatile(1 << N);
+        (RIO_OE_CLR as *mut u32).write_volatile(1 << pin);
         (ctrl as *mut u32).write_volatile(OEOVER_DISABLE | FUNCSEL_RIO);
     }
-    pin
 }
 
 #[inline(never)]
@@ -173,6 +187,7 @@ fn now(timer: &Timer) -> u32 {
 
 // Gate B emits through the platform-initialized UART0. Proc0 writes before
 // launching proc1 and after it hands the UART back with COMPLETED.
+#[inline(never)]
 fn write_log(args: core::fmt::Arguments<'_>) -> core::fmt::Result {
     struct Sink;
     impl core::fmt::Write for Sink {

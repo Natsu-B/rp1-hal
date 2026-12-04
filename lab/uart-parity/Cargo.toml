@@ -17,7 +17,7 @@ bench = false
 required-features = ["uart0-report"]
 
 [features]
-uart0 = ["dep:rp1-link"]
+uart0 = ["dep:rp1-link", "rp1-rt/link-wake"]
 uart0-report = ["dep:rp1-linux"]
 uart2 = []
 uart3 = []

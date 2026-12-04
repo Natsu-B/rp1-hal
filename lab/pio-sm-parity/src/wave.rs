@@ -603,6 +603,7 @@ impl Bench {
         Ok(())
     }
 
+    #[inline(never)]
     fn group(&mut self, pio: &PIO, timer: &Timer, four: bool) -> LabResult<()> {
         let p = pio
             .install(

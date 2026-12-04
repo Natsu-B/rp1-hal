@@ -11,6 +11,10 @@ STATIC
   the idle and loaded phases with `linux-ping 1`. The transfer and recovery
   matrices stay in separate images for each owner core.
 
+- **Breaking. STATIC.** The PIO ownership, motion, state-machine and IRQ parity
+  fixtures use the NOTE 3 ping trigger. The UART0 loopback report likewise uses
+  the NOTE 3 session. Build the guest clients with the matching firmware.
+
 - **Breaking. STATIC.** DMA declarations generate `rp1::DmaChannel<N>` and
   `rp1::DmaMode` for their owner core. The controller owns the IRQ binding.
 

@@ -18,7 +18,7 @@ use rp1_hal::{
         InitialOutput, Irq, PIO, PIOBuilder, PIOExt, Pins, PioPin, UninitStateMachine, WaitError,
         pio_asm,
     },
-    timer::{Deadline, Error, Instant, Timer, WaitTimer},
+    timer::{Deadline, Duration, Error, Instant, Timer, WaitTimer},
 };
 use rp1_proto::board::{PIO_IRQ0, PIO_IRQ1};
 use rp1_rt::{Proc0, Proc1, entry, shared};
@@ -175,7 +175,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         .unwrap();
     log!("PIO_C_BOOT {}\n", sys.report).unwrap();
     p.proc1.launch(&mut core).unwrap();
-    rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1).unwrap();
+    rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, Duration::secs(10)).unwrap();
     observe(p.pins.gpio12, p.pins.gpio23)
 }
 
@@ -623,7 +623,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         .unwrap();
     log!("PIO_C_BOOT {}\n", sys.report).unwrap();
     p.proc1.launch(&mut core).unwrap();
-    rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM1, &mut p.irq.TIMER_1).unwrap();
+    rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, Duration::secs(10)).unwrap();
     let mut ping = p.link.open().unwrap().ping;
     exercise(
         p.pio,

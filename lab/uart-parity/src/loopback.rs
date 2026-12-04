@@ -187,7 +187,7 @@ fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let report = run(&mut uart, &mut p.wait_timer, sys.clocks.uart().raw());
     #[cfg(feature = "uart0")]
     {
-        rp1::link::enable(&mut sys.pcie, &mut p.TIMER_ALARM0, &mut p.irq.TIMER_0).unwrap();
+        rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, 10.secs()).unwrap();
         p.link.open().unwrap().report.send(&report).unwrap();
     }
     #[cfg(not(feature = "uart0"))]

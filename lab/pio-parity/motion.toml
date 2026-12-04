@@ -4,14 +4,15 @@ version.workspace = true
 edition.workspace = true
 
 [package.metadata.rp1]
-link_wake = "legacy"
+startup_doorbell = 26
 board = "rpi-cm5"
 clock = { authority = "rp1", clk_sys_hz = 200000000 }
 log = { sink = "uart0", baudrate = 115200 }
 stack = { proc1 = "4KiB" }
 
 [package.metadata.rp1.proc0]
-timer = ["ALARM1"]
+host_irq = true
+wait_timer = "ALARM1"
 
 [package.metadata.rp1.proc1]
 pio = { sms = [0, 1, 2, 3], pins = [12, 13, 22, 23] }

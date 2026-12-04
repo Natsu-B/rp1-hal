@@ -1,6 +1,6 @@
 use super::{LIMIT_US, LabResult, dma_enables, now, reg};
 use rp1_hal::{
-    pio::{Buffers, PIO, PIOBuilder, Program, UninitStateMachine, pio_asm},
+    pio::{Buffers, InstalledProgram, PIO, PIOBuilder, Program, UninitStateMachine, pio_asm},
     timer::{Deadline, Duration, Timer},
 };
 
@@ -196,6 +196,14 @@ pub fn echo_example(
 }
 
 #[inline(never)]
+fn install_fifo(pio: &PIO, index: usize) -> LabResult<(InstalledProgram<'_>, u8, u8, Buffers)> {
+    let (program, capacity, mode) = configuration(index);
+    let installed = pio.install(&program).map_err(|_| "fifo install")?;
+    let park = installed.offset() + program.wrap.source;
+    Ok((installed, park, capacity, mode))
+}
+
+#[inline(never)]
 pub fn lifecycle<const N: u8>(
     pio: &PIO,
     slot: &mut Option<UninitStateMachine<N>>,
@@ -207,9 +215,7 @@ pub fn lifecycle<const N: u8>(
     let mut tx_join = 0;
     let mut rx_join = 0;
     for i in 0..100 {
-        let (program, capacity, mode) = configuration(i % 3);
-        let p = pio.install(&program).map_err(|_| "fifo install")?;
-        let park = p.offset() + program.wrap.source;
+        let (p, park, capacity, mode) = install_fifo(pio, i % 3)?;
         let (stopped, mut rx, mut tx) = PIOBuilder::from_installed_program(&p)
             .buffers(mode)
             .build(sm)
@@ -268,7 +274,13 @@ pub fn lifecycle<const N: u8>(
         }
     }
     *slot = Some(sm);
-    log!("PIO_B_FIFO sm={N} split={} tx={} rx={} tx_16={} rx_16={} start={start} end={} dreq={:#x}\n",
-        modes[0], modes[1], modes[2], tx_join, rx_join, now(timer), dma_enables()).unwrap();
+    report_lifecycle(N, modes, tx_join, rx_join, start, now(timer));
     Ok(())
+}
+
+#[inline(never)]
+fn report_lifecycle(sm: u8, modes: [u32; 3], tx_join: u32, rx_join: u32, start: u32, end: u32) {
+    let [split, tx, rx] = modes;
+    log!("PIO_B_FIFO sm={sm} split={split} tx={tx} rx={rx} tx_16={tx_join} rx_16={rx_join} start={start} end={end} dreq={:#x}\n",
+        dma_enables()).unwrap();
 }
