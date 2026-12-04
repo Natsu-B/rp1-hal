@@ -39,7 +39,10 @@ def measured_range(row, low, high, low_prefix, high_prefix):
 
 def read_records(output, markers):
     records = {}
-    for marker, body in re.findall(r"\bPIO_D_(\w+)([^\n]*)", without_printk(output)):
+    # INIT is the only marker without fields; every other one needs a space before them.
+    for bare, marker, body in re.findall(r"\bPIO_D_(?:(INIT)$|(\w+) ([^\n]*))", without_printk(output),
+                                         re.M):
+        marker = bare or marker
         if marker == "PLAT":
             continue
         assert marker in markers, (marker, body)

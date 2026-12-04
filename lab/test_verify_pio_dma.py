@@ -68,6 +68,8 @@ class GateD(unittest.TestCase):
             ("max=257", "max=258"),
             ("partials=24", "partials=26"),
             ("PIO_D_INIT", "PIO_D_INITIALIZED"),
+            ("PIO_D_READY clk", "PIO_D_READY! clk"),
+            ("PIO_D_QUARANTINE_READY clk", "PIO_D_QUARANTINE_READY:clk"),
             ("clk_hz=200000000", "clk_hz=199999999"),
             ("level=8", "level=7"),
             ("fdebug=0", "fdebug=1"),
