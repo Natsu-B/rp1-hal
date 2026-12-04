@@ -3,8 +3,9 @@
 //! Roots are the functions already in `.isram` (manual `#[isram]`) and the exception handlers
 //! of both vector tables. Everything statically reachable from a root by a direct branch is
 //! planned into the common ISRAM image, except:
-//! - boundaries: `#[cold]` functions (`.text.cold`) and panic / formatting paths. They stay in
-//!   shared SRAM and the search does not continue through them;
+//! - boundaries: `#[cold]` functions (`.text.cold`) and the panic / formatting machinery of
+//!   `core` ([`is_panic_or_fmt`]). They stay in shared SRAM and the search does not continue
+//!   through them;
 //! - pre-ISRAM code: everything the reset path runs before the per-core ISRAM copy exists
 //!   (`__rp1_reset*`, `__rp1_initialize` and their callees up to the core entry points);
 //! - merged functions: a symbol that shares its address with another one (LLVM merges
@@ -51,8 +52,10 @@ pub struct Plan {
     pub current_bytes: u64,
     /// Predicted bytes added by the plan (functions, alignment, thunk estimate).
     pub planned_bytes: u64,
-    /// Reachable functions left in shared SRAM because they are boundaries.
-    pub boundaries: BTreeSet<String>,
+    /// Reachable `#[cold]` functions, left in shared SRAM.
+    pub cold: BTreeSet<String>,
+    /// Reachable panic and formatting functions ([`is_panic_or_fmt`]), left in shared SRAM.
+    pub panic_fmt: BTreeSet<String>,
     /// Reachable functions left in shared SRAM because the reset path needs them first.
     pub pre_isram: BTreeSet<String>,
     /// Reachable functions left in shared SRAM because they are merged with another symbol.
@@ -73,13 +76,33 @@ impl Plan {
     }
 }
 
-/// Boundary by name: panics and formatting (large, cold, and pulling in `core::fmt`).
-pub fn is_boundary_name(name: &str) -> bool {
-    name.contains("panic")
-        || name.contains("3fmt")
-        || name.contains("_fail")
-        || name.contains("failed")
-        || name == "rust_begin_unwind"
+/// Panic and formatting code (large, cold, and pulling in `core::fmt`), by the demangled path
+/// of the symbol: `core::panicking`, the panic entry points elsewhere in `core`
+/// (`core::option::unwrap_failed`, `core::slice::index::slice_index_fail`,
+/// `core::cell::panic_already_borrowed`, ...), `core::fmt` with the implementations of its
+/// traits, and the panic handler. An image's own functions are never matched by their name, so a
+/// handler called `on_commutation_failed` is planned like any other.
+pub fn is_panic_or_fmt(symbol: &str) -> bool {
+    let Ok(demangled) = rustc_demangle::try_demangle(symbol) else {
+        return symbol == "rust_begin_unwind";
+    };
+    // The alternate form leaves out the crate hashes.
+    let path = format!("{demangled:#}");
+    let core_function = path
+        .strip_prefix("core::")
+        .and_then(|p| p.rsplit("::").next())
+        .is_some_and(|name| {
+            name.starts_with("panic") || name.ends_with("_fail") || name.ends_with("_failed")
+        });
+    path.starts_with("core::panicking::")
+        || core_function
+        || path.starts_with("core::fmt::")
+        || path.starts_with("<core::fmt::")
+        || path.contains(" as core::fmt::")
+        || matches!(
+            path.as_str(),
+            "rust_begin_unwind" | "__rustc::rust_begin_unwind"
+        )
 }
 
 fn strip_thunk(name: &str) -> &str {
@@ -168,8 +191,12 @@ pub fn plan_from(
         let Some(f) = functions.get(&n) else { continue };
         let in_isram = f.section == ".isram";
         if !in_isram {
-            if f.section == ".text.cold" || is_boundary_name(&n) {
-                plan.boundaries.insert(n);
+            if f.section == ".text.cold" {
+                plan.cold.insert(n);
+                continue;
+            }
+            if is_panic_or_fmt(&n) {
+                plan.panic_fmt.insert(n);
                 continue;
             }
             if pre.contains(&n) {
@@ -303,13 +330,14 @@ pub fn verify(bytes: &[u8], plan: &Plan) -> Result<()> {
 mod tests {
     use super::*;
 
+    const PANIC: &str = "_RNvNtCshyNPUZkqTc0_4core9panicking5panic";
     const DUMP: &str = "
 10000000 <hot>:
 10000000:\tpush\t{r7, lr}
 10000002:\tbl\t10000010 <__Thumbv7ABSLongThunk_helper>
 10000006:\tbne.w\t10000000 <hot+0x6>
 1000000a:\tbl\t10000020 <__Thumbv7ABSLongThunk_slow_cold>
-1000000e:\tb.w\t10000030 <__Thumbv7ABSLongThunk_core9panicking5panic>
+1000000e:\tb.w\t10000030 <__Thumbv7ABSLongThunk__RNvNtCshyNPUZkqTc0_4core9panicking5panic>
 
 20000400 <__rp1_reset0>:
 20000400:\tb.w\t20000500 <__rp1_initialize>
@@ -349,7 +377,7 @@ mod tests {
         let graph = call_graph(DUMP);
         assert_eq!(
             graph["hot"],
-            ["core9panicking5panic", "helper", "slow_cold"]
+            [PANIC, "helper", "slow_cold"]
                 .into_iter()
                 .map(String::from)
                 .collect()
@@ -361,7 +389,7 @@ mod tests {
             ("memcpy", f(0x2000_0600, 2, ".text")),
             ("memset", f(0x2000_0900, 2, ".text")),
             ("slow_cold", f(0x2000_0b00, 0x40, ".text.cold")),
-            ("core9panicking5panic", f(0x2000_0c00, 0x40, ".text")),
+            (PANIC, f(0x2000_0c00, 0x40, ".text")),
             ("__rp1_reset0", f(0x2000_0400, 4, ".boot")),
             ("__rp1_initialize", f(0x2000_0500, 8, ".text")),
             ("__rp1_proc0_main", f(0x2000_0700, 8, ".text")),
@@ -372,8 +400,8 @@ mod tests {
         let plan = plan_from(&functions, &graph, &BTreeSet::new(), 0x14);
         let names: Vec<_> = plan.functions.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["helper", "leaf"]);
-        assert!(plan.boundaries.contains("slow_cold"));
-        assert!(plan.boundaries.contains("core9panicking5panic"));
+        assert_eq!(plan.cold, BTreeSet::from(["slow_cold".to_string()]));
+        assert_eq!(plan.panic_fmt, BTreeSet::from([PANIC.to_string()]));
         // memcpy runs before ISRAM is populated, so it stays in shared SRAM.
         assert_eq!(
             plan.pre_isram.iter().collect::<Vec<_>>(),
@@ -385,6 +413,38 @@ mod tests {
             plan.fragment().lines().skip(1).collect::<Vec<_>>(),
             ["    *(.text.helper)", "    *(.text.leaf)"]
         );
+    }
+
+    /// Symbols as the pinned toolchain mangles them (v0), and the legacy form.
+    #[test]
+    fn panic_and_fmt_are_matched_by_path() {
+        for symbol in [
+            PANIC,
+            "_ZN4core9panicking5panic17h0123456789abcdefE",
+            "_RNvNtCshyNPUZkqTc0_4core6result13unwrap_failed",
+            "_RNvNtCshyNPUZkqTc0_4core6option13unwrap_failed",
+            "_RNvNtNtCshyNPUZkqTc0_4core5slice5index16slice_index_fail",
+            "_RNvNtNtCshyNPUZkqTc0_4core9panicking11panic_const23panic_const_div_by_zero",
+            "_RNvNtCshyNPUZkqTc0_4core3fmt5write",
+            "_RNvMsa_NtCshyNPUZkqTc0_4core3fmtNtB5_9Formatter3pad",
+            // An image's implementation of a `core::fmt` trait.
+            "_RNvXNvMs_NtCsl0fzMJuXOLJ_7rp1_hal7loggingNtB7_6Logger5writeNtB2_4SinkNtNtCshyNPUZkqTc0_4core3fmt5Write9write_str",
+            "_RNvCs5fGHjzWXRav_7___rustc17rust_begin_unwind",
+            "rust_begin_unwind",
+        ] {
+            assert!(is_panic_or_fmt(symbol), "{symbol}");
+        }
+        for symbol in [
+            // rp1_hal::spi::irq_wait::<..>::cancel_failed_flush
+            "_RNvMs3_NtNtCsl0fzMJuXOLJ_7rp1_hal3spi8irq_waitINtB5_8BlockingKh0_TINtNtB9_4gpio3PinKhb_EIB13_Kha_EIB13_Kh9_EEKBY_E19cancel_failed_flushCshwJxiXqP9Ob_11peripherals",
+            "_ZN5motor21overcurrent_fail_stop17h0123456789abcdefE",
+            "_ZN5motor14drive_failsafe17h0123456789abcdefE",
+            "_ZN5motor11panic_brake17h0123456789abcdefE",
+            "__aeabi_memcpy",
+            "helper",
+        ] {
+            assert!(!is_panic_or_fmt(symbol), "{symbol}");
+        }
     }
 
     /// A handler merged with another symbol is not planned: its input section may be named

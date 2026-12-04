@@ -132,8 +132,11 @@ fn print_plan(plan: &cargo_rp1::isram::Plan) {
     for (name, size) in &plan.functions {
         println!("  isram+ {size:5} {name}");
     }
-    for name in &plan.boundaries {
-        println!("  stays (cold/panic/fmt) {name}");
+    for name in &plan.cold {
+        println!("  stays (#[cold]) {name}");
+    }
+    for name in &plan.panic_fmt {
+        println!("  stays (panic/fmt) {name}");
     }
     for name in &plan.pre_isram {
         println!("  stays (runs before ISRAM is copied) {name}");
