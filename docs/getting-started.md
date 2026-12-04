@@ -1,12 +1,16 @@
 # Getting started
 
-**HW · 2026-11-27.** An earlier build of the IRQ template returned 1,000 matching `ping` replies
-and generated 1,000 Linux interrupts on a CM5 Lite with Raspberry Pi OS Lite arm64 (trixie) and
-stock Linux `6.12.75+rpt-rpi-2712` over TFTP/NFS. [Evidence runs](linux-compatibility.md#evidence-runs)
-**HW · 2026-11-27.** A separate TFTP/NFS replay of the pinned
-[example template](https://github.com/Natsu-B/rp1-hal-example) returned ten replies and ten
-interrupts, then booted the previous configuration. The backup and restore commands below
-were revised after that replay.
+**HW · 2026-12-04.** On one CM5 Lite boot of Raspberry Pi OS Lite arm64 (trixie) over
+TFTP/NFS, a single client started 15.311 seconds after `proc0: platform ready`. All 10 replies
+matched, the client exited 0 and the all-CPU `rp1:irq` count rose from 0 to 1.
+The run used template `1682519` and HAL `ca2c519`. Only the template README changed
+between `1682519` and the `e926e58` pin below. The run verified restoration of the TFTP
+and NFS files and ended without a boot of the restored set.
+
+The pinned template README records the three earlier failures with this HAL: the standalone
+initramfs tests stopped at `/init` with errors `-2` and `-13`, then the first
+TFTP/NFS client arrived after the old firmware startup deadline and reported
+`RP1 proc0 is Panicked (reason 0x0)`. [Template README](https://github.com/Natsu-B/rp1-hal-example/blob/e926e58331339b2258cc61204ddd8409990a7918/README.md)
 
 ## 1. Before you start
 
@@ -25,8 +29,8 @@ were revised after that replay.
   experiment. Get the stock DTB and overlays separately, from the target OS's kernel package.
 - Prefer a writable, disposable copy of the arm64 trixie root for NFS. Before copying, measure
   the original with `sudo du -shx` and check the destination with `df -h`.
-  Allow space for the full copy, the backups and builds. The replay root used 7 GiB. If space
-  is tight, use an existing lab root only if you can take it offline as described in step 4.
+  Allow space for the full copy, the backups and builds. If space is tight, use an existing
+  lab root only if you can take it offline as described in step 4.
   Prepare a spare, working SD card for step 5. You need sudo on the host for rootfs and boot
   staging, and Git read access to the template and its HAL dependency. If Cargo needs your Git
   credentials, set `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
@@ -44,13 +48,13 @@ sudo apt-get install git build-essential bc bison flex libssl-dev kmod xz-utils 
 Install `libelf-dev` if your kernel build asks for ELF development headers.
 For TFTP/NFS, also install `nfs-kernel-server` on the host that exports `ROOTFS`.
 Run host commands in Bash and keep the shell variables throughout. Stop a step on an error.
-Start in a clean `rp1-hal` checkout at the same revision as this guide. Keep its lab helpers
-available for backup and rollback. Use a separate worktree at the template's HAL pin for the builds.
+Start in a clean `rp1-hal` checkout. Use a separate worktree at the template's HAL pin
+for the builds and the lab helpers.
 If you need a checkout, run `git clone https://github.com/Natsu-B/rp1-hal` and enter it.
 
 ```bash
 HAL=$(pwd -P)
-HAL_REV=42ac95ff512004db358f55dcc5829d1edeea95f8
+HAL_REV=ca2c51916a71efb1be87fdf86f9dfe0df2d16efb
 WORK=$(mktemp -d "$(dirname "$HAL")/rp1-start.XXXXXX")
 HAL_PINNED="$WORK/hal"
 git -C "$HAL" worktree add --detach "$HAL_PINNED" "$HAL_REV"
@@ -194,21 +198,20 @@ loaded by modprobe when it is a module.
 ## 3. Build firmware and boot set inputs
 
 Keep `cargo-rp1`, the template firmware, the Linux client and `rp1boot` on the template's HAL pin.
-The first run needs no external peer. Linux wakes RP1 through the software doorbell.
-**STATIC.** The template generates schema 3 with IRQ notification. Proc1 sleeps between requests
-and Linux waits for replies on the UIO interrupt. The older NOTE v2 and SHM v1 pair uses the explicit
-`link_wake = "legacy"` declaration and `Firmware::open_legacy()` on Linux.
-If your manifest still has `schema = 2`, remove that line and follow the
-[IRQ link migration](release-notes.md#irq-link-wake-by-default) for SHM firmware.
-Firmware without SHM can omit the startup doorbell and host IRQ.
-The vector owner calls `pulse_terminals()` in its event loop to relay the
-other core's terminal status to Linux. A failed pulse can be retried on the
-next event.
+**STATIC.** The template generates NOTE schema 3 with IRQ notification. Proc0 calls
+`rp1::link::enable_on_request` and sleeps without a deadline until the first Linux
+shared-memory request on GPIO26. Its 10-second window setup and publication timeout starts
+when the request arrives.
+Proc1 calls `p.link.open(&mut p.irq.IO_BANK0)` and sleeps until proc0 publishes the startup
+result. On Linux, `Firmware::open()` opens the link and `wait_ready` requests shared memory
+with its own 10-second timeout. Each subsequent ping call has a one-second timeout. Linux
+uses the GPIO27 doorbell to wake proc1 and waits for replies on `rp1:irq`. Proc1's vector
+owner calls `pulse_terminals()` in its service loop to relay the other core's terminal status.
 
 ```bash
 TEMPLATE="$WORK/example"
 git clone https://github.com/Natsu-B/rp1-hal-example "$TEMPLATE"
-git -C "$TEMPLATE" checkout --detach a82387e839f031def6167f507012ca88e97c006b
+git -C "$TEMPLATE" checkout --detach e926e58331339b2258cc61204ddd8409990a7918
 cd "$TEMPLATE"
 cargo install --locked --git https://github.com/Natsu-B/rp1-hal \
   --rev "$HAL_REV" --root "$WORK/tools" cargo-rp1
@@ -216,19 +219,22 @@ export PATH="$WORK/tools/bin:$PATH"
 cargo rp1 build --locked -p firmware --target thumbv7m-none-eabi --release
 cargo build-linux
 bash scripts/build-rp1boot.sh "$WORK/loader"
-RP1_ELF="$TEMPLATE/target/thumbv7m-none-eabi/release/firmware"
+TEMPLATE_TARGET=$(cargo metadata --locked --no-deps --format-version 1 |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+RP1_ELF="$TEMPLATE_TARGET/thumbv7m-none-eabi/release/firmware"
 RP1BOOT_IMG="$WORK/loader/rp1boot.img"
-LINUX_APP="$TEMPLATE/target/aarch64-unknown-linux-musl/release/linux-app"
+LINUX_APP="$TEMPLATE_TARGET/aarch64-unknown-linux-musl/release/linux-app"
 mkdir "$WORK/clients"
 install -m 0755 "$LINUX_APP" "$WORK/clients/linux-app"
 sha256sum "$RP1_ELF" "$RP1BOOT_IMG" "$LINUX_APP"
 ```
 
-Check the ELF size and its ownership against the selected stock board tree. This host check uses
-the D0 board revision overlay that the tested boot firmware selects and the `uart1-pi5` overlay
-that the NFS helper always adds. Set `BOARD_REVISION_OVERLAY` empty if your board does
-not select a revision overlay. Include any additional overlays or use a matching
-firmware-merged base DTB. The loader checks the final tree again at boot.
+**STATIC.** From `$TEMPLATE`, check NOTE v3 IRQ wake, the declaration hash, ownership and
+size limits in `budgets.toml`, and conflicts against the board tree. The following check applies
+the D0 overlay selected in the hardware run and `uart1-pi5`, which the NFS helper adds by default.
+Set `BOARD_REVISION_OVERLAY` to the overlay your boot firmware selects or leave it empty if
+there is none. Include any additional overlays or use a matching firmware-merged base DTB.
+The loader checks the final tree again at boot.
 
 ```bash
 BOARD_REVISION_OVERLAY=overlays/bcm2712d0.dtbo
@@ -242,13 +248,36 @@ if [[ -n $BOARD_REVISION_OVERLAY ]]; then
 fi
 fdtoverlay -i "$BOARD_DTB" -o "$WORK/nfs-board.dtb" \
   "$STOCK_BOOT/overlays/uart1-pi5.dtbo"
-cargo rp1 check "$RP1_ELF" --dtb "$WORK/nfs-board.dtb" --require-link-wake
+cargo rp1 check "$RP1_ELF" --dtb "$WORK/nfs-board.dtb" \
+  --require-link-wake --budget budgets.toml firmware
 ```
 
-Both paths generate the loader, bundle and matching boot configuration described in
-[Loader](loader.md).
+The bundle commands generate the boot files described in [Loader](loader.md).
+
+### Standalone initramfs
+
+**HYP.** This path is unverified on hardware with the pinned pair. To package a standalone
+initramfs, include `linux-app`, an executable `/init` and any ELF interpreter and libraries
+needed by its programs. Provide SCMI and UIO for your kernel. If they are modules, load SCMI
+before UIO in `/init` and start a UART10 shell. Run this from `$TEMPLATE` with paths to
+the CM5 kernel and the prepared initramfs. The output directory must be new.
+
+```bash
+read -erp 'Path to the arm64 kernel Image or Image.gz: ' KERNEL
+read -erp 'Path to the standalone initramfs: ' INITRAMFS
+KERNEL="$KERNEL" INITRAMFS="$INITRAMFS" OUT_DIR="$WORK/standalone-bootset" \
+  bash scripts/bundle.sh
+```
+
+The script builds and checks the firmware against `budgets.toml`, builds the pinned loader
+and packages both with the kernel and initramfs. Its default cmdline is
+`console=ttyAMA10,115200 rdinit=/init uio_pdrv_genirq.of_id=generic-uio`.
+Stage the generated files alongside the matching stock DTB and `overlays/`.
 
 ## 4. Network boot with TFTP/NFS
+
+The hardware run used an existing RealOS root and an archived kernel and NFS initramfs.
+The steps below show how to prepare those inputs and stage a new boot set.
 
 On the isolated network, use a DHCP/TFTP service bound to the CM5 link and an NFSv3 server.
 Configure the DHCP lease and TFTP server address for that link. Use the directory where the
@@ -301,10 +330,10 @@ flags include `F` in `/proc/sys/fs/binfmt_misc/qemu-aarch64`.
 ```bash
 BACKUP_DIR="$WORK/before"
 sudo env ROOTFS="$ROOTFS" TFTP_DIR="$TFTP_DIR" BACKUP_DIR="$BACKUP_DIR" \
-  SCMI_MODULES="$SCMI_MODULES" CLIENT_BIN="$WORK/clients" bash "$HAL/lab/realos/prepare-rootfs.sh"
+  SCMI_MODULES="$SCMI_MODULES" CLIENT_BIN="$WORK/clients" bash "$HAL_PINNED/lab/realos/prepare-rootfs.sh"
 INITRAMFS="$WORK/initramfs-$KERNEL_RELEASE"
 sudo env ROOTFS="$ROOTFS" KERNEL_RELEASE="$KERNEL_RELEASE" OUT="$INITRAMFS" \
-  bash "$HAL/lab/realos/build-initramfs.sh"
+  bash "$HAL_PINNED/lab/realos/build-initramfs.sh"
 lsinitramfs "$INITRAMFS" | grep -F "lib/modules/$KERNEL_RELEASE/updates/rp1-hal/"
 ```
 
@@ -313,9 +342,8 @@ It loads SCMI before DHCP on `eth0`. Leave `ip=` out of the kernel cmdline so th
 does not start IP autoconfiguration before those drivers load. The template's `scripts/bundle.sh`
 defaults are for a small standalone initramfs.
 
-The NFS boot set helper builds `cargo-rp1` offline in `$HAL_PINNED/target`. Fetch its host dependencies
-first. The HAL, template and loader build outputs used about 0.6 GiB in the replay, besides
-the kernel source and build, initramfs and boot set. Check free space for `WORK`.
+The NFS boot set helper runs `cargo-rp1` offline from `$HAL_PINNED`. Fetch its host
+dependencies first and check free space for the builds and boot set.
 
 ```bash
 cargo fetch --locked --manifest-path "$HAL_PINNED/Cargo.toml" \
@@ -357,11 +385,12 @@ Check for `Boot mode: NETWORK` and DHCP/TFTP requests for the staged files, then
 
 ## 5. Manual SD boot
 
-**HW · 2026-11-17.** An earlier firmware build booted the stock 2712 kernel from SD, mounted ext4
-without a Linux initramfs and loaded SCMI from the SD root. [Evidence runs](linux-compatibility.md#evidence-runs)
-**HYP · 2026-11-27.** The manual SD replay is pending for this release.
-If your kernel needs an initramfs to find the SD root, use a matching local-root initramfs with
-`--initramfs`. That variant also needs a replay. Use the NFS rootfs helper only for step 4.
+**HYP.** Neither SD variant was run on hardware with the pinned pair. An earlier build
+booted the stock 2712 kernel from SD, mounted ext4 without an initramfs and loaded SCMI
+from the SD root (**HW · 2026-11-17**). [Evidence runs](linux-compatibility.md#evidence-runs)
+
+If your kernel needs an initramfs to find the SD root, pass a matching local-root initramfs
+with `--initramfs`. Use the NFS rootfs helper only for step 4.
 
 For the no-initramfs path, the MMC block, board SDHCI and ext4 drivers must show `=y`.
 
@@ -373,7 +402,8 @@ grep -E '^CONFIG_(MMC|MMC_BLOCK|MMC_SDHCI|MMC_SDHCI_PLTFM|MMC_SDHCI_BRCMSTB|EXT4
 The module list loads the clock provider from ext4 and makes the UIO nodes available at login.
 Keep the card's `fstab` and normal login. Staging replaces its `config.txt` and `cmdline.txt`.
 To keep extra `dtoverlay` or `dtparam` lines, pass them as `--config-extra` and run
-`cargo rp1 check --dtb` with the added settings applied to the board tree.
+`cargo rp1 check --dtb` with the added settings applied to the board tree. Run the commands
+below from `$TEMPLATE` so the check finds the template's `budgets.toml`.
 
 ```bash
 m="$ROOTFS/lib/modules/$KERNEL_RELEASE/updates/rp1-hal"
@@ -390,7 +420,8 @@ cmp "$STOCK_BOOT/$BOARD" "$SD_BOOT/$BOARD"
 if [[ -n $BOARD_REVISION_OVERLAY ]]; then
   cmp "$STOCK_BOOT/$BOARD_REVISION_OVERLAY" "$SD_BOOT/$BOARD_REVISION_OVERLAY"
 fi
-cargo rp1 check "$RP1_ELF" --dtb "$BOARD_DTB" --require-link-wake
+cargo rp1 check "$RP1_ELF" --dtb "$BOARD_DTB" \
+  --require-link-wake --budget budgets.toml firmware
 test ! -e "$WORK/sd-bootset"
 cargo rp1 bundle "$RP1_ELF" --kernel "$ROOTFS/boot/vmlinuz-$KERNEL_RELEASE" \
   --loader "$RP1BOOT_IMG" --cmdline "$SD_CMDLINE" \
@@ -416,12 +447,11 @@ sudo umount "$SD_BOOT" "$ROOTFS"
 
 ## 6. First run and troubleshooting
 
-On UART10 look for `bundle ok` with the ID in `cmdline.txt`, then
-`jumping to Linux at EL2`. On UART0 expect `proc0: platform ready`,
-`proc1: hello`, then `proc0: from proc1: 42` once the first Linux client enables
-shared memory. The manifest sets
-`log = { sink = "uart0", baudrate = 115200 }`. Proc0 calls
-`log!("proc0: platform ready {}\n", sys.report)` after successful platform init.
+**HW · TFTP/NFS.** On UART10 look for `bundle ok` with the ID in `cmdline.txt`, then
+`jumping to Linux at EL2`. On UART0 expect `proc0: platform ready` followed by
+startup diagnostic values, then `proc1: hello`. Once the first Linux client enables
+shared memory, proc0 can log the queued value as `proc0: from proc1: 42`. The manifest
+sets `log = { sink = "uart0", baudrate = 115200 }`.
 
 On the CM5 Linux console, run these commands as root (use sudo from a normal login).
 
@@ -429,7 +459,7 @@ On the CM5 Linux console, run these commands as root (use sudo from a normal log
 uname -r
 findmnt /
 dmesg | grep -Ei 'scmi_mailbox_transport|SCMI Protocol'
-ls -l /sys/bus/scmi_protocol/drivers/scmi-clocks/
+modprobe uio_pdrv_genirq of_id=generic-uio
 for d in /sys/class/uio/uio*; do
   [ -r "$d/name" ] || continue
   name=$(cat "$d/name")
@@ -441,17 +471,38 @@ printf 'linux-app exit=%s\n' "$?"
 grep -E '[[:space:]]rp1:irq$' /proc/interrupts
 ```
 
-Expect the release above and an NFSv3 root for step 4 or ext4 for step 5. Look for
-`Using scmi_mailbox_transport` and `SCMI Protocol v2.0 'Natsu-B:rp1-hal'` in dmesg.
-The `scmi-clocks` driver directory should contain a bound device. The six UIO names used
-by the client are `rp1:link`, `rp1:header`,
+The TFTP/NFS run showed the kernel release above, an NFS root,
+`Using scmi_mailbox_transport` and `SCMI Protocol v2.0 'Natsu-B:rp1-hal'` in the boot log.
+Check the mount options for `vers=3` on the NFS path and check for ext4 on the SD path.
+The six UIO names used by the client are `rp1:link`, `rp1:header`,
 `rp1:ping-dn` (requests), `rp1:ping-up` (replies), `rp1:doorbell` (Linux to RP1) and
 `rp1:irq` (RP1 to Linux). The account running the client needs read access to `rp1:header` and
 read/write access to the other five matching `/dev/uioN` nodes. Find them by name after each
 boot.
 
-Expect ten per-call timings, a `ping rtt n=10` summary and exit 0. The client checks that each
-reply equals the value it sent. The total across CPU columns for `rp1:irq` should rise during the run.
+Expect `ping 1:` through `ping 10:`, a `ping rtt n=10` summary and
+`linux-app exit=0`. The client checks that each reply equals the value it sent. Compare
+the total across CPU columns for `rp1:irq` before and after the run.
+
+**STATIC.** The default RP1 panic handler reports `Panicked` through the status page and
+parks the core. UART0 carries the template's explicit logs. The Linux client can report
+`RP1 proc0 is Panicked (reason 0x0)` while waiting for shared memory and report the terminal
+state of a core during RPC. Build `linux-status` from the pinned HAL to inspect the status
+directly, including while a client owns the shared-memory session.
+
+```bash
+(cd "$HAL_PINNED" &&
+  rustup target add aarch64-unknown-linux-musl &&
+  cargo build --locked --release --target aarch64-unknown-linux-musl -p linux-status)
+```
+
+Copy `$HAL_PINNED/target/aarch64-unknown-linux-musl/release/linux-status` to the CM5,
+substituting `CARGO_TARGET_DIR` for `$HAL_PINNED/target` if set, and run it as a user with
+read access to `rp1:link`. Look for an `RP1_CORE` line with `state=Panicked reason=0`.
+The default panic record has `line=0` and `file=""`. Enabling the `rp1-rt` feature
+`panic-location` in `firmware/Cargo.toml` and rebuilding records the line and up to the
+last 20 bytes of the filename in those fields. The reason remains zero. Recheck the ELF
+budget after changing firmware features.
 
 | Symptom | Check |
 |---|---|
@@ -460,9 +511,9 @@ reply equals the value it sent. The total across CPU columns for `rp1:irq` shoul
 | `invalid module format` or unknown symbol | Read dmesg and compare `uname -r`, module vermagic, package versions and the stock `Module.symvers`. Rebuild the modules and initramfs together after a kernel update. |
 | Clock probe defers before DHCP | Check for all four SCMI modules in the NFS initramfs and a usable RP1 mailbox driver. Verify `BOOT=nfs`, the interface name, the SCMI node and the absence of `ip=` in the cmdline. |
 | UIO names missing | Check `uio_pdrv_genirq.of_id=generic-uio` in `/proc/cmdline` and the `device/driver` links under `/sys/class/uio/uio*`. If the driver is an unloaded module, run `modprobe uio_pdrv_genirq of_id=generic-uio` as root and recheck the names. |
-| Permission denied | Match the sysfs names to the device nodes above. Run the first check as root. For regular use, grant the intended user or group read access to `rp1:header` and read/write access to the other five. Leave `rp1:header` at 0440: a client that gets EACCES there opens it for writing, so rebuild it against the current `rp1-linux`. After installing or changing the udev rules, run `udevadm control --reload` and then `udevadm trigger --action=add --subsystem-match=uio` as root. **HW · 2026-12-01** (one boot, uncounted): reload alone left the existing node modes unchanged; the trigger applied them. A client built before the read-only change failed with EACCES as a non-root group member under the new rules, and worked as root or under the old all-0660 rules. |
-| Waiting for shared memory times out | Check `proc0: platform ready` and panic output on UART0, and the `rp1:link` and `rp1:doorbell` UIO nodes. |
-| Ping times out or `rp1:irq` stays flat | Check `proc1: hello` and panic output on UART0. Verify that `rp1:doorbell` and `rp1:irq` are bound to `uio_pdrv_genirq`, GPIO27 is reserved and the ELF and Linux client come from the same pins. |
+| Permission denied | Match the sysfs names to the device nodes above. Run the first check as root. For regular use, grant the intended user or group read access to `rp1:header` and read/write access to the other five. The build's generated `70-rp1.rules` sets `rp1:header` to 0440 and the other RP1 nodes to 0660. After installing or changing the rules, run `udevadm control --reload` and `udevadm trigger --action=add --subsystem-match=uio` as root. |
+| Waiting for shared memory times out | Check `proc0: platform ready` on UART0, proc0's state in `linux-status`, and the `rp1:link` and `rp1:doorbell` UIO nodes. |
+| Ping times out or `rp1:irq` stays flat | Check `proc1: hello` on UART0 and both core states in `linux-status`. Verify that `rp1:doorbell` and `rp1:irq` are bound to `uio_pdrv_genirq`, GPIO27 is reserved and the ELF and Linux client come from the same pins. |
 | Linux console present, RP1 messages missing | Check the UART0 adapter on GPIO14 and ground at 115200. Linux and loader messages come from UART10. |
 
 To recover the previous NFS boot, take the test root offline as in step 4. Restore to
@@ -471,7 +522,7 @@ TFTP tree and the saved root paths. It removes files it added, such as a new `li
 
 ```bash
 sudo env ROOTFS="$ROOTFS" TFTP_DIR="$TFTP_DIR" BACKUP_DIR="$BACKUP_DIR" \
-  bash "$HAL/lab/realos/prepare-rootfs.sh" --restore
+  bash "$HAL_PINNED/lab/realos/prepare-rootfs.sh" --restore
 ```
 
 Boot the previous set using the reset procedure in step 4. Run the three identity commands
