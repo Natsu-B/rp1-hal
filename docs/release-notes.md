@@ -184,7 +184,7 @@ STATIC
   retains completion for deadline-bounded WFE waits and async wakers.
   **HW · 2026-11-29.** On both cores, pre-arming delivered long SRAM and
   PIO TX completions and channel W1C deasserted the IRQ line. Counted D-IRQ
-  passed on both cores, and again on **2026-12-01** with the API below.
+  passed on both cores, and again in the **2026-12-01** async-completion campaign.
   [What it proves and what it does not](dma.md#irq40-completion). A DMA declaration with a same-core wait timer
   generates IRQ waits and async completion by default. Set `irq = false`
   in the DMA declaration for a polling-only controller.

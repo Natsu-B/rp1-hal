@@ -238,6 +238,32 @@ core needs a wait timer for another driver. A core that declares
 from all DMA channels. Declare DMA on one core, which owns the controller
 and its IRQ. A declaration that enables DMA IRQ on both cores is rejected.
 
+### Linked footprint of the DMA mode API
+
+**STATIC.** CI firmware builds compared with `cbfd475` show the changes below
+in shared-SRAM image bytes. Removing the IRQ reference from wait calls and
+futures shortened the generated thread code. On both transfer images the PIO
+completion future's poll function shrank by 8 B. On both recovery images
+`.text` shrank by 140 B, including 4 B each from the PIO completion future's
+poll function and the fixture's `Trial::new`, `Trial::pio` and `Trial::sram`.
+On both default images the future's poll function shrank by 6 B and the
+fixture's `Rig::wait` by 4 B. Alignment rounds the image sizes below.
+
+| CI firmware | Before (B) | After (B) |
+|---|---:|---:|
+| dma-irq-parity proc0 | 45,328 | 45,248 |
+| dma-irq-parity proc1 | 45,400 | 45,320 |
+| dma-irq-parity proc0-recovery | 49,120 | 48,976 |
+| dma-irq-parity proc1-recovery | 49,128 | 49,000 |
+| dma-irq-default proc0 | 34,088 | 34,072 |
+| dma-irq-default proc1 | 34,240 | 34,224 |
+
+The four parity images retain 231 IRQ40 instructions for transfer and 251
+for recovery. All four have a linked IRQ40 stack bound of 72 B. Including
+the other handlers and exception frames, the owner and peer bounds are
+708/324 B for proc0 and 388/644 B for proc1. Both default images retain 134
+IRQ40 instructions and a linked IRQ40 stack bound of 56 B.
+
 ### v0.2 migration (STATIC · 2026-11-27)
 
 | Before | After |
