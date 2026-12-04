@@ -1,7 +1,7 @@
 use super::*;
 use pio_motion::{PwmTicks, pwm_capture};
 use rp1_hal::{
-    dma::{Channel, Irq as DmaIrq, Lease, PioRequests},
+    dma::Lease,
     fugit::RateExtU32,
     pio::{Buffers, PIOBuilder, PIOExt, Pins, Running, StateMachine},
     pwm::{Config, DutyTicks},
@@ -12,7 +12,7 @@ const BATCH: usize = 999;
 const SM_HZ: u32 = 20_000_000;
 const CYCLES_PER_US: u32 = SM_HZ / 1_000_000;
 
-type RxDma = Channel<0, PioRequests, 1>;
+type RxDma = rp1::DmaChannel<0>;
 
 pub fn run(p: rp1::Proc1Resources, clocks: &Clocks, stack: stack_watermark::Watermark) -> ! {
     let (pio, sms) = p.pio.split_wait(clocks).unwrap();
@@ -21,7 +21,7 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks, stack: stack_watermark::Wate
     park_pad(12);
     let mut output = Some(p.pins.gpio12);
     let mut channel = Some(p.pwm0.init(clocks).unwrap().channel0);
-    let mut dma = p.dma.init_pio(clocks).unwrap().ch0;
+    let mut dma = p.dma.init(clocks).unwrap().ch0;
     let mut lease = p.dma_pool.lease(0, BATCH * 4).unwrap();
     let installed = pio.install(&pwm_capture()).unwrap();
     let wait = &mut { p.wait_timer };
@@ -90,7 +90,7 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks, stack: stack_watermark::Wate
                 timeout(rx_fifo, wait, &sampler, run, case, duty)
             } else {
                 measure(
-                    rx_fifo, wait, &sampler, &p.dma_irq, &mut dma, &mut lease, run, case, hz, duty,
+                    rx_fifo, wait, &sampler, &mut dma, &mut lease, run, case, hz, duty,
                 )
             };
             let (ch, pin) = pwm.abort();
@@ -167,7 +167,6 @@ fn measure(
     fifo: Input<0>,
     wait: &mut WaitTimer,
     sampler: &StateMachine<'_, '_, 0, Running>,
-    irq: &DmaIrq<1>,
     dma: &mut RxDma,
     lease: &mut Lease<'_>,
     run: u32,
@@ -188,7 +187,7 @@ fn measure(
             let mut transfer = dma
                 .try_start_from_pio(&mut fifo, lease)
                 .map_err(|_| "pwm_dma_arm")?;
-            let waited = transfer.wait(irq, wait, deadline(1_003 * us));
+            let waited = transfer.wait(wait, deadline(1_003 * us));
             if waited.is_err() {
                 transfer
                     .cancel_until(wait, deadline(1_000))

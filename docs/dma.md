@@ -47,10 +47,11 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
 
 ## API
 
-- `p.dma.init(&clocks)` starts clk_dma at 100 MHz (DOC: datasheet ch. 9), releases reset,
-  soft-resets the DMAC and leaves all channels disabled with interrupts masked. The returned
-  channel set has one field per selected channel (`ch0` and `ch2` above). On failure,
-  `InitError::resources` returns the declaration's controller token for a retry.
+- **STATIC.** `p.dma.init(&clocks)` starts clk_dma at 100 MHz (DOC: datasheet ch. 9),
+  releases reset, soft-resets the DMAC, and disables all channels and their signals.
+  The returned set has one field per selected channel (`ch0` and `ch2` above).
+  `rp1::DmaChannel<N>` fixes the owner core, completion mode and PIO capability
+  from the declaration. On failure, `InitError::resources` returns the controller token.
 - **STATIC · 2026-11-27.** Safe copies borrow two equal-length leases from a fixed
   shared-SRAM pool. A lease selects a range of one slot. Safe admission excludes ISRAM,
   DSRAM, peripherals, stack and the outbound window.
@@ -59,8 +60,8 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   consumes the handle and returns the transfer outcome after quiescence and ACK. If
   the proof is pending, it returns the handle for retry. Inspect the outcome before
   using the destination. A cancelled transfer can write a prefix or the whole block.
-- `copy_polling(&mut src, &mut dst, duration)` and `Transfer::wait_polling(end)` explicitly
-  poll in thread mode. `wait_polling` uses
+- On a `Polling` channel, `copy_polling(&mut src, &mut dst, duration)` and
+  `Transfer::wait_polling(end)` explicitly poll in thread mode. `wait_polling` uses
   an absolute `Deadline`. Completion already visible at that deadline wins.
   An invalid deadline in `wait` or `wait_polling` reports `Wait(InvalidDeadline)`
   before observing or stopping the transfer. The same handle can wait again.
@@ -151,7 +152,7 @@ its `WaitTimer`, and an absolute deadline. The wait uses WFE until the ISR holds
 evidence and has a final probe for a completion that raced the alarm. Evidence
 latched before the wait is probed at once.
 
-`completed(&irq).await` is the async form of the same wait. For PIO it covers the
+`completed().await` is the async form of the same wait. For PIO it covers the
 payload, the request ACK and retirement. `Ok`, `Bus` and `Cancelled` are proven
 outcomes. Dropping the handle then returns the claims, and `try_reclaim` returns them
 with the same outcome. If the first stop observation proves payload DONE, cancellation
@@ -226,12 +227,12 @@ not show:
 - delivery under undeferred SCMI, or the effect of ISRAM placement,
 - a firmware panic after its last status check, `dma-irq-default` or the examples.
 
-**STATIC.** On either verified core, declaring DMA and `wait_timer` emits
-`dma_irq` and the IRQ-backed channel types by default. Use
-`transfer.wait(&p.dma_irq, &mut p.wait_timer, end)` for blocking completion
-or `transfer.completed(&p.dma_irq).await` for async completion.
-`wait_polling(end)` remains an explicit operation. Set `irq = false` in
-the DMA declaration for a polling-only controller, including when the
+**STATIC.** On either verified core, declaring DMA and `wait_timer` selects
+`Irq` channels by default. The generated controller owns the binding. Use
+`transfer.wait(&mut p.wait_timer, end)` for blocking completion or
+`transfer.completed().await` for async completion.
+Set `irq = false` in the DMA declaration to use `Polling` channels with
+`wait_polling(end)`, including when the
 core needs a wait timer for another driver. A core that declares
 `irq = true` must also declare its wait timer. IRQ40 combines signals
 from all DMA channels. Declare DMA on one core, which owns the controller
@@ -249,8 +250,8 @@ and its IRQ. A declaration that enables DMA IRQ on both cores is rejected.
 | Exhaustive matches on `dma::Error` | Include a fallback arm for the `#[non_exhaustive]` error type |
 | `Dma::free()` (removed in PR 1a) | `channels.try_free()` or `channels.free_until(&mut wait, end)` after assembling the declared set |
 
-With the declaration above and initialized clocks, a local SRAM copy uses the generated
-pool and retains the channel set for further operations.
+With an explicit polling declaration (`irq = false`) and initialized clocks, a local SRAM
+copy uses the generated pool and retains the channel set for further operations.
 
 ```rust
 use rp1_hal::timer::Duration;
@@ -265,7 +266,7 @@ assert_eq!(src.as_slice(), dst.as_slice());
 
 ### PIO FIFOs
 
-**STATIC.** Declare `dma` with a pool and `pio` on the same core. The generated `init_pio`
+**STATIC.** Declare `dma` with a pool and `pio` on the same core. The generated `init`
 method provides channels for SRAM copies and PIO transfers. Reserve RX with
 `rx.into_dma()` and TX with `tx.into_dma(sm)`, which takes the matching state
 machine (SM). Start the SM before handing it to the TX endpoint if the program
@@ -273,10 +274,10 @@ needs to consume the stream during DMA. The lease range must be 4-byte aligned
 and contain a whole number of 32-bit words.
 
 ```rust
-let mut dma = p.dma.init_pio(&clocks)?;
+let mut dma = p.dma.init(&clocks)?;
 let mut rx = rx.into_dma();
 let mut transfer = dma.ch0.try_start_from_pio(&mut rx, &mut dst)?;
-if transfer.wait_polling(end) == Err(Error::Timeout) {
+if transfer.wait(&mut p.wait_timer, end) == Err(Error::Timeout) {
     let _ = transfer.cancel_until(&mut p.wait_timer, cancel_end);
 }
 match transfer.try_reclaim() {

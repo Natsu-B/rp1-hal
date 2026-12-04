@@ -57,25 +57,25 @@ error[E0277]: IO_BANK0 has no application sources. Declare gpio_irq or set custo
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
     |
 help: the trait `__irq_proc1::sealed::Admitted` is not implemented for `__irq_proc1::IO_BANK0`
-   --> $GENERATED:357:1
+   --> $GENERATED:307:1
     |
-357 | pub enum IO_BANK0 {}
+307 | pub enum IO_BANK0 {}
     | ^^^^^^^^^^^^^^^^^
 help: the following other types implement trait `__irq_proc1::sealed::Admitted`
-   --> $GENERATED:419:1
+   --> $GENERATED:369:1
     |
-419 | impl sealed::Admitted for SysTick {}
+369 | impl sealed::Admitted for SysTick {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::SysTick`
-420 | impl sealed::Admitted for TIMER_0 {}
+370 | impl sealed::Admitted for TIMER_0 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::TIMER_0`
-421 | impl sealed::Admitted for PIO_0 {}
+371 | impl sealed::Admitted for PIO_0 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::PIO_0`
-422 | impl sealed::Admitted for PIO_1 {}
+372 | impl sealed::Admitted for PIO_1 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::PIO_1`
 note: required for `__irq_proc1::IO_BANK0` to implement `__irq_proc1::Bank0Declared`
-   --> $GENERATED:356:27
+   --> $GENERATED:306:27
     |
-356 | impl<T: sealed::Admitted> Bank0Declared for T {}
+306 | impl<T: sealed::Admitted> Bank0Declared for T {}
     |         ----------------  ^^^^^^^^^^^^^     ^
     |         |
     |         unsatisfied trait bound introduced here
@@ -93,25 +93,25 @@ error[E0277]: __irq_proc1::SPI5 is not declared for proc1. Add a supported sourc
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
     |
 help: the trait `__irq_proc1::sealed::Admitted` is not implemented for `__irq_proc1::SPI5`
-   --> $GENERATED:381:1
+   --> $GENERATED:331:1
     |
-381 | pub enum SPI5 {}
+331 | pub enum SPI5 {}
     | ^^^^^^^^^^^^^
 help: the following other types implement trait `__irq_proc1::sealed::Admitted`
-   --> $GENERATED:419:1
+   --> $GENERATED:369:1
     |
-419 | impl sealed::Admitted for SysTick {}
+369 | impl sealed::Admitted for SysTick {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::SysTick`
-420 | impl sealed::Admitted for TIMER_0 {}
+370 | impl sealed::Admitted for TIMER_0 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::TIMER_0`
-421 | impl sealed::Admitted for PIO_0 {}
+371 | impl sealed::Admitted for PIO_0 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::PIO_0`
-422 | impl sealed::Admitted for PIO_1 {}
+372 | impl sealed::Admitted for PIO_1 {}
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `__irq_proc1::PIO_1`
 note: required for `__irq_proc1::SPI5` to implement `__irq_proc1::Declared`
-   --> $GENERATED:353:27
+   --> $GENERATED:303:27
     |
-353 | impl<T: sealed::Admitted> Declared for T {}
+303 | impl<T: sealed::Admitted> Declared for T {}
     |         ----------------  ^^^^^^^^     ^
     |         |
     |         unsatisfied trait bound introduced here

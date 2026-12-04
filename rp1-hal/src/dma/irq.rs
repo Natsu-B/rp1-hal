@@ -177,15 +177,39 @@ impl Dispatch {
 static PROC0: Slot<Dispatch, 0> = Slot::new(Dispatch::new());
 static PROC1: Slot<Dispatch, 1> = Slot::new(Dispatch::new());
 
-/// Capability for the DMA controller's completion IRQ on its declaring core.
-pub struct Irq<const CORE: u8>(PhantomData<*mut ()>);
+impl<const CORE: u8, G: Gate> Irq<CORE, G> {
+    /// # Safety
+    /// Bind once on the DMA owner. Its IRQ40 vector must call the dispatcher
+    /// and the peer must leave IRQ40 disabled.
+    #[doc(hidden)]
+    pub unsafe fn __bind(
+        line: Binding<BlockIrq<{ rp1_proto::BlockId::Dma as u16 }>, IRQ, CORE>,
+    ) -> Self {
+        Line::<Self>::with(|state| state.line = Some(SlotLine::new(line)))
+            .expect("DMA IRQ must bind on its owning core");
+        Self(PhantomData)
+    }
 
-impl<const CORE: u8> Irq<CORE> {
+    /// # Safety
+    /// Call only from the installed IRQ40 handler on CORE.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn __on_interrupt() -> u16 {
+        Line::<Self>::on_interrupt()
+    }
+}
+
+// An initialized transfer names the same slot as the controller's owned binding.
+pub(super) struct Line<M: Mode>(PhantomData<M>);
+
+impl<M: Mode> Line<M> {
     #[inline(always)]
     fn with<R>(f: impl FnOnce(&mut Dispatch) -> R) -> Option<R> {
-        if CORE == 0 {
+        if !M::INTERRUPT {
+            None
+        } else if M::CORE == 0 {
             PROC0.__try_with_compact(f)
-        } else if CORE == 1 {
+        } else if M::CORE == 1 {
             PROC1.__try_with_compact(f)
         } else {
             None
@@ -195,18 +219,6 @@ impl<const CORE: u8> Irq<CORE> {
     #[inline(always)]
     fn channel<R>(n: u8, f: impl FnOnce(&mut Completion) -> R) -> Option<R> {
         Self::with(|state| f(&mut state.channels[n as usize]))
-    }
-
-    /// # Safety
-    /// Bind once on the DMA owner. Its IRQ40 vector must call the dispatcher
-    /// and the peer must leave IRQ40 disabled.
-    #[doc(hidden)]
-    pub unsafe fn __bind(
-        line: Binding<BlockIrq<{ rp1_proto::BlockId::Dma as u16 }>, IRQ, CORE>,
-    ) -> Self {
-        Self::with(|state| state.line = Some(SlotLine::new(line)))
-            .expect("DMA IRQ must bind on its owning core");
-        Self(PhantomData)
     }
 
     pub(super) fn start(io: &mut impl Registers) -> Result<(), Error> {
@@ -258,10 +270,8 @@ impl<const CORE: u8> Irq<CORE> {
         .unwrap_or(Err(status))
     }
 
-    /// # Safety
-    /// Call only from the installed IRQ40 handler on CORE.
-    #[doc(hidden)]
-    pub unsafe fn __on_interrupt() -> u16 {
+    #[inline(always)]
+    fn on_interrupt() -> u16 {
         dispatch_pending(Mmio.read(BASE + common::INTSTATUS) as u8, |n, pending| {
             let delivery = Self::with(|state| state.fire(&mut Mmio, n, pending))??;
             if delivery.changed {
@@ -291,7 +301,6 @@ impl<const CORE: u8> Irq<CORE> {
     /// Run `probe` after each new piece of ISR evidence, and once at the deadline.
     #[inline(never)]
     pub(super) fn wait(
-        &self,
         n: u8,
         wait: &mut timer::WaitContext<'_>,
         end: Deadline,
@@ -313,7 +322,7 @@ impl<const CORE: u8> Irq<CORE> {
             Err(error) => return Err(error.into()),
         };
         Self::admit()?;
-        let mut waiter = Waiter::<CORE>::new(n);
+        let mut waiter = Waiter::<M>::new(n);
         let mut probe = |final_probe| notice_probe(final_probe, || waiter.progress(), &mut *probe);
         if expired {
             probe(true).unwrap_or(Err(Error::Timeout))
@@ -324,11 +333,10 @@ impl<const CORE: u8> Irq<CORE> {
 
     /// Run `probe` after each new piece of ISR evidence until it reports an outcome.
     pub(super) async fn completed(
-        &self,
         n: u8,
         mut probe: impl FnMut() -> Option<Result<(), Error>>,
     ) -> Result<(), Error> {
-        let mut waiter = Waiter::<CORE>::new(n);
+        let mut waiter = Waiter::<M>::new(n);
         poll_fn(|cx| {
             Self::admit()?;
             waiter.poll(cx, &mut probe)
@@ -371,19 +379,24 @@ fn notice_probe<T>(
 }
 
 /// One wait on a channel, with the evidence it has already probed.
-struct Waiter<const CORE: u8> {
+struct Waiter<M: Mode> {
     n: u8,
     seen: Option<u32>,
+    _mode: PhantomData<fn() -> M>,
 }
 
-impl<const CORE: u8> Waiter<CORE> {
+impl<M: Mode> Waiter<M> {
     fn new(n: u8) -> Self {
-        Self { n, seen: None }
+        Self {
+            n,
+            seen: None,
+            _mode: PhantomData,
+        }
     }
 
     /// True once per delivery, so an unproven stop cannot keep a waiter ready.
     fn progress(&mut self) -> Result<bool, Error> {
-        let evidence = Irq::<CORE>::with(|state| {
+        let evidence = Line::<M>::with(|state| {
             if state.line_faulted {
                 return Err(unavailable());
             }
@@ -396,7 +409,7 @@ impl<const CORE: u8> Waiter<CORE> {
 
     fn set_waker(&self, mut waker: Option<Waker>) -> Result<(), Error> {
         // Waker clone and drop may invoke executor code. Keep them outside the slot.
-        Irq::<CORE>::channel(self.n, |channel| {
+        Line::<M>::channel(self.n, |channel| {
             core::mem::swap(&mut channel.waker, &mut waker);
         })
         .ok_or(Error::Busy)
@@ -418,7 +431,7 @@ impl<const CORE: u8> Waiter<CORE> {
     }
 }
 
-impl<const CORE: u8> Drop for Waiter<CORE> {
+impl<M: Mode> Drop for Waiter<M> {
     fn drop(&mut self) {
         let _ = self.set_waker(None);
     }

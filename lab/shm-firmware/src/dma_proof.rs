@@ -20,7 +20,7 @@ use crate::rp1::Proc1DmaChannels as Dma;
 use core::cell::UnsafeCell;
 use rp1_hal::timer::{Deadline, Duration, Timer, WaitTimer};
 use rp1_hal::{
-    dma::{BusAddr, Channel, Error, Pool},
+    dma::{BusAddr, Error, Pool},
     log,
 };
 
@@ -175,7 +175,7 @@ pub fn sram(dma: &mut Dma) -> Result<(), Error> {
 
 /// One block of `bytes` from SRC to `dst` on `ch`, `n` times; elapsed µs or the first error.
 fn repeat<const N: u8>(
-    ch: &mut Channel<N>,
+    ch: &mut rp1::DmaChannel<N>,
     dst: BusAddr,
     bytes: u32,
     n: u32,
@@ -190,7 +190,7 @@ fn repeat<const N: u8>(
 }
 
 fn raw_copy<const N: u8>(
-    channel: &mut Channel<N>,
+    channel: &mut rp1::DmaChannel<N>,
     src: BusAddr,
     dst: BusAddr,
     len: u32,

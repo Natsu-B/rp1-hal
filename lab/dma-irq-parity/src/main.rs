@@ -18,9 +18,7 @@ use core::{
     task::{Context, Poll},
 };
 use rp1_hal::{
-    dma::{
-        BusAddr, Channel, Error, Irq, Lease, PioFifo, PioRequests, PioTransfer, PioTx, Transfer,
-    },
+    dma::{BusAddr, Error, Lease, PioFifo, PioTransfer, PioTx, Transfer},
     pac::dw_axi_dmac::{
         BASE, ch, common,
         int::{self, TERMINAL},
@@ -66,7 +64,7 @@ rp1_rt::bind!();
 
 type PingWord = u32;
 type Checked<T> = Result<T, &'static str>;
-type Dma<const N: u8> = Channel<N, PioRequests, OWNER>;
+type Dma<const N: u8> = rp1::DmaChannel<N>;
 const OWNER: u8 = if cfg!(feature = "proc0") { 0 } else { 1 };
 const NORMAL: u32 = if cfg!(feature = "diagnostic") {
     16
@@ -128,7 +126,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
 macro_rules! campaign {
     ($clocks:expr, $scmi:expr, $p:ident, $stack:ident) => {{
         let (pio, sms) = split_pio!($p, $clocks);
-        let mut dma = $p.dma.init_pio($clocks).ok().unwrap();
+        let mut dma = $p.dma.init($clocks).ok().unwrap();
         let mut ping = $p.link.open().ok().unwrap().ping;
         let tx = rp1_hal::pio::pio_asm!(
             ".wrap_target",
@@ -166,7 +164,6 @@ macro_rules! campaign {
         let tx = pio.install(&tx.program).ok().unwrap();
         let rx = pio.install(&rx.program).ok().unwrap();
         let mut rig = Rig {
-            irq: $p.dma_irq,
             wait: $p.wait_timer,
             pool: $p.dma_pool,
             scmi: $scmi,
@@ -391,7 +388,7 @@ trait CopyTrial {
         &'t mut self,
         src: &'t mut Lease<'_>,
         dst: &'t mut Lease<'_>,
-    ) -> Result<Transfer<'t, OWNER>, Error>;
+    ) -> Result<Transfer<'t, rp1::DmaMode>, Error>;
 }
 
 impl<const N: u8> CopyTrial for Dma<N> {
@@ -399,7 +396,7 @@ impl<const N: u8> CopyTrial for Dma<N> {
         &'t mut self,
         src: &'t mut Lease<'_>,
         dst: &'t mut Lease<'_>,
-    ) -> Result<Transfer<'t, OWNER>, Error> {
+    ) -> Result<Transfer<'t, rp1::DmaMode>, Error> {
         self.try_start(src, dst)
     }
 }
@@ -410,7 +407,7 @@ trait PioTrial {
         &'t mut self,
         channel: u8,
         lease: &'t mut Lease<'_>,
-    ) -> Result<PioTransfer<'t, OWNER>, Error>;
+    ) -> Result<PioTransfer<'t, rp1::DmaMode>, Error>;
 }
 
 struct TxTrial<'c, 'program, 'pio, const SM: u8, I> {
@@ -424,7 +421,7 @@ impl<const SM: u8, I> PioTrial for TxTrial<'_, '_, '_, SM, I> {
         &'t mut self,
         channel: u8,
         lease: &'t mut Lease<'_>,
-    ) -> Result<PioTransfer<'t, OWNER>, Error> {
+    ) -> Result<PioTransfer<'t, rp1::DmaMode>, Error> {
         match channel {
             0 => self.deep.try_start_to_pio(lease, self.tx),
             _ => self.shallow.try_start_to_pio(lease, self.tx),
@@ -443,7 +440,7 @@ impl<const SM: u8, I> PioTrial for RxTrial<'_, SM, I> {
         &'t mut self,
         channel: u8,
         lease: &'t mut Lease<'_>,
-    ) -> Result<PioTransfer<'t, OWNER>, Error> {
+    ) -> Result<PioTransfer<'t, rp1::DmaMode>, Error> {
         match channel {
             0 => self.deep.try_start_from_pio(self.rx, lease),
             _ => self.shallow.try_start_from_pio(self.rx, lease),
@@ -452,7 +449,6 @@ impl<const SM: u8, I> PioTrial for RxTrial<'_, SM, I> {
 }
 
 struct Rig<'a> {
-    irq: Irq<OWNER>,
     wait: WaitTimer,
     pool: rp1_hal::dma::Pool<2>,
     scmi: Option<&'a Scmi<Proc0>>,
@@ -461,7 +457,6 @@ struct Rig<'a> {
 }
 
 struct Trial<'a> {
-    irq: &'a Irq<OWNER>,
     wait: &'a mut WaitTimer,
     end: Deadline,
     mode: Mode,
@@ -541,9 +536,8 @@ fn blocking(result: Result<(), Error>) -> (Result<(), Error>, Wait) {
 
 impl<'a> Trial<'a> {
     #[inline(never)]
-    fn new(irq: &'a Irq<OWNER>, wait: &'a mut WaitTimer, mode: Mode, stimulus: Stimulus) -> Self {
+    fn new(wait: &'a mut WaitTimer, mode: Mode, stimulus: Stimulus) -> Self {
         Self {
-            irq,
             wait,
             end: deadline(),
             mode,
@@ -552,19 +546,13 @@ impl<'a> Trial<'a> {
     }
 
     #[inline(never)]
-    fn sram(&mut self, mut t: Transfer<'_, OWNER>, channel: u8) -> Checked<Wait> {
+    fn sram(&mut self, mut t: Transfer<'_, rp1::DmaMode>, channel: u8) -> Checked<Wait> {
         let (result, waited) = match self.mode {
             Mode::Blocking => {
                 self.stimulus.handoff();
-                blocking(t.wait(self.irq, self.wait, self.end))
+                blocking(t.wait(self.wait, self.end))
             }
-            Mode::Async => async_wait(
-                self.wait,
-                self.end,
-                channel,
-                t.completed(self.irq),
-                self.stimulus,
-            ),
+            Mode::Async => async_wait(self.wait, self.end, channel, t.completed(), self.stimulus),
         };
         dma(result)?;
         returned(self.end, channel, None)?;
@@ -578,7 +566,7 @@ impl<'a> Trial<'a> {
     #[inline(never)]
     fn pio(
         &mut self,
-        mut t: PioTransfer<'_, OWNER>,
+        mut t: PioTransfer<'_, rp1::DmaMode>,
         channel: u8,
         dreq: usize,
         expected: Result<(), Error>,
@@ -587,15 +575,9 @@ impl<'a> Trial<'a> {
         let (result, waited) = match self.mode {
             Mode::Blocking => {
                 self.stimulus.handoff();
-                blocking(t.wait(self.irq, self.wait, self.end))
+                blocking(t.wait(self.wait, self.end))
             }
-            Mode::Async => async_wait(
-                self.wait,
-                self.end,
-                channel,
-                t.completed(self.irq),
-                self.stimulus,
-            ),
+            Mode::Async => async_wait(self.wait, self.end, channel, t.completed(), self.stimulus),
         };
         if result != expected {
             return dma(result).and(Err("PIO result"));
@@ -864,7 +846,7 @@ impl Counts {
 }
 
 struct AckBench<'a, 't> {
-    t: &'a mut PioTransfer<'t, OWNER>,
+    t: &'a mut PioTransfer<'t, rp1::DmaMode>,
 }
 
 impl score::Bench for AckBench<'_, '_> {
@@ -961,7 +943,7 @@ impl Rig<'_> {
         let capture = observation.collect()?;
         check(entries == 1 && capture.notices[0] == 1, "late copy repend")?;
         let start = tick();
-        dma(late.wait(&self.irq, &mut self.wait, deadline()))?;
+        dma(late.wait(&mut self.wait, deadline()))?;
         let waited = tick().wrapping_sub(start);
         check(
             late.try_reclaim().is_ok_and(|r| r.is_ok()),
@@ -980,7 +962,7 @@ impl Rig<'_> {
         let fault_live = read(BASE + common::CHEN) & 0x80;
         let fault_entry = observe::fault_chen() & 0x80;
         let mut good = dma(normal.try_start(&mut src, &mut dst))?;
-        dma(good.wait(&self.irq, &mut self.wait, deadline()))?;
+        dma(good.wait(&mut self.wait, deadline()))?;
         check(
             good.try_reclaim().is_ok_and(|r| r.is_ok()),
             "concurrent copy retire",
@@ -1025,8 +1007,7 @@ impl Rig<'_> {
                 let transfer = dma(bench.start(&mut src, &mut dst))?;
                 Stimulus::IrqAfterTerminal.handoff();
                 check_latched(channel)?;
-                Trial::new(&self.irq, &mut self.wait, mode, Stimulus::None)
-                    .sram(transfer, channel)?;
+                Trial::new(&mut self.wait, mode, Stimulus::None).sram(transfer, channel)?;
                 let capture = watch.collect()?;
                 check_late_result(&capture, channel, false, mode)?;
                 check(same(&dst, 0x56) && retired(channel), "late SRAM proof")?;
@@ -1062,7 +1043,7 @@ impl Rig<'_> {
                 let transfer = dma(bench.start(channel, &mut lease))?;
                 Stimulus::IrqAfterTerminal.handoff();
                 check_latched(channel)?;
-                Trial::new(&self.irq, &mut self.wait, mode, Stimulus::None).pio(
+                Trial::new(&mut self.wait, mode, Stimulus::None).pio(
                     transfer,
                     channel,
                     dreq(0, tx),
@@ -1152,8 +1133,8 @@ impl Rig<'_> {
                             capture.hold_irq();
                             let transfer = channel.start(&mut src, &mut dst);
                             let t = dma(transfer)?;
-                            let waited = Trial::new(&self.irq, &mut self.wait, mode, Stimulus::Irq)
-                                .sram(t, n as u8)?;
+                            let waited =
+                                Trial::new(&mut self.wait, mode, Stimulus::Irq).sram(t, n as u8)?;
                             counts.record(capture.collect()?, 1 << n, mode, Kind::Sram, waited);
                             check(retired(n as u8), "copy proof")
                         })?;
@@ -1252,7 +1233,7 @@ impl Rig<'_> {
                 }
                 let watch = observe::begin(1 << channel, 1 << sm, 10)?;
                 let transfer = dma(bench.start(channel, &mut lease))?;
-                let waited = Trial::new(&self.irq, &mut self.wait, mode, Stimulus::Pio).pio(
+                let waited = Trial::new(&mut self.wait, mode, Stimulus::Pio).pio(
                     transfer,
                     channel,
                     dreq(sm, tx),
@@ -1333,8 +1314,7 @@ impl Rig<'_> {
                     let mut t1 = dma(b.try_start_from_pio(&mut rx1, &mut dst1))?;
                     let end = deadline();
                     let waited = if mode == Mode::Async {
-                        let (f0, f1) =
-                            (pin!(t0.completed(&self.irq)), pin!(t1.completed(&self.irq)));
+                        let (f0, f1) = (pin!(t0.completed()), pin!(t1.completed()));
                         let tasks = &mut [Task::new(0, f0), Task::new(7, f1)];
                         let (result, waited) =
                             poll_woken(&mut self.wait, end, tasks, Stimulus::Pio);
@@ -1342,8 +1322,8 @@ impl Rig<'_> {
                         waited
                     } else {
                         Stimulus::Pio.handoff();
-                        dma(t0.wait(&self.irq, &mut self.wait, end))?;
-                        dma(t1.wait(&self.irq, &mut self.wait, end))?;
+                        dma(t0.wait(&mut self.wait, end))?;
+                        dma(t1.wait(&mut self.wait, end))?;
                         Wait::now(false)
                     };
                     returned(end, 0, Some(dreq(0, false)))?;
@@ -1398,10 +1378,10 @@ impl Rig<'_> {
                     let end =
                         Deadline::at(rp1_hal::timer::Instant::from_ticks(start.ticks() + 1_000));
                     let result = if mode == Mode::Async {
-                        let future = t.completed(&self.irq);
+                        let future = t.completed();
                         async_wait(&mut self.wait, end, 0, future, Stimulus::None).0
                     } else {
-                        t.wait(&self.irq, &mut self.wait, end)
+                        t.wait(&mut self.wait, end)
                     };
                     let elapsed = Timer::new().now().ticks().wrapping_sub(start.ticks()) as u32;
                     counts.min_timeout = counts.min_timeout.min(elapsed.saturating_sub(1));
@@ -1417,7 +1397,7 @@ impl Rig<'_> {
                         "timeout",
                     )?;
                     let watch = observe::begin(1, 1, 10)?;
-                    let waited = Trial::new(&self.irq, &mut self.wait, mode, Stimulus::Pio).pio(
+                    let waited = Trial::new(&mut self.wait, mode, Stimulus::Pio).pio(
                         t,
                         0,
                         dreq(0, false),
@@ -1461,7 +1441,7 @@ impl Rig<'_> {
                     acks += 1;
                     max = max.max(observe::cycles_between(start, stopped));
                 }
-                dma(t.wait(&self.irq, &mut self.wait, deadline()))?;
+                dma(t.wait(&mut self.wait, deadline()))?;
                 let reclaimed = t.try_reclaim().is_ok_and(|result| result.is_ok());
                 check(
                     reclaimed && retired(0) && dst.as_slice() == [1, 0, 0, 0],
@@ -1501,7 +1481,7 @@ impl Rig<'_> {
                 let mut waited = Wait::now(false);
                 if mode == Mode::Async && stopped == Err(Error::Recovering) {
                     // One request, then only IRQ40 may report the stop and the ACK.
-                    let future = t.completed(&self.irq);
+                    let future = t.completed();
                     (stopped, waited) = async_wait(&mut self.wait, end, 0, future, Stimulus::None);
                     check(stopped == Err(Error::Cancelled), "cancel await")?;
                 } else {
@@ -1517,7 +1497,7 @@ impl Rig<'_> {
 
                 let watch = observe::begin(1, 1, 10)?;
                 let t = dma(channel.try_start_from_pio(rx, &mut dst))?;
-                let waited = Trial::new(&self.irq, &mut self.wait, mode, Stimulus::Pio).pio(
+                let waited = Trial::new(&mut self.wait, mode, Stimulus::Pio).pio(
                     t,
                     0,
                     dreq(0, false),
@@ -1567,10 +1547,10 @@ impl Rig<'_> {
                     let pending = t.try_complete().is_none();
                     let before = observe::deliveries(0);
                     let (result, mut waited) = if mode == Mode::Async {
-                        let future = t.completed(&self.irq);
+                        let future = t.completed();
                         async_wait(&mut self.wait, end, 0, future, Stimulus::None)
                     } else {
-                        let result = t.wait(&self.irq, &mut self.wait, end);
+                        let result = t.wait(&mut self.wait, end);
                         (result, Wait::now(true))
                     };
                     let returned = Timer::new().now();
@@ -1626,7 +1606,7 @@ impl Rig<'_> {
                 let watch = observe::begin(1, 0, 10)?;
                 dst.as_mut_slice().fill(CANARY);
                 let t = dma(channel.try_start_from_pio(rx, &mut dst))?;
-                let waited = Trial::new(&self.irq, &mut self.wait, mode, Stimulus::Stop).pio(
+                let waited = Trial::new(&mut self.wait, mode, Stimulus::Stop).pio(
                     t,
                     0,
                     dreq(0, false),
@@ -1655,11 +1635,11 @@ impl Rig<'_> {
                 let mut t = dma(fault)?;
                 let end = deadline();
                 let (result, waited) = if mode == Mode::Async {
-                    let future = t.completed(&self.irq);
+                    let future = t.completed();
                     async_wait(&mut self.wait, end, 7, future, Stimulus::Irq)
                 } else {
                     Stimulus::Irq.handoff();
-                    blocking(t.wait(&self.irq, &mut self.wait, end))
+                    blocking(t.wait(&mut self.wait, end))
                 };
                 check(
                     matches!(result, Err(Error::Bus(bits)) if bits & int::SRC_DEC_ERR != 0),
@@ -1675,8 +1655,7 @@ impl Rig<'_> {
                 src.as_mut_slice().fill(0x53);
                 watch.hold_irq();
                 let t = dma(channel.try_start(&mut src, &mut dst))?;
-                let waited =
-                    Trial::new(&self.irq, &mut self.wait, mode, Stimulus::Irq).sram(t, 7)?;
+                let waited = Trial::new(&mut self.wait, mode, Stimulus::Irq).sram(t, 7)?;
                 reuse.record(watch.collect()?, 1 << 7, mode, Kind::Sram, waited);
                 check(retired(7) && same(&dst, 0x53), "reuse result")
             })?;

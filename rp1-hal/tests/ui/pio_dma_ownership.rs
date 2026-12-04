@@ -1,14 +1,14 @@
 use rp1_hal::{
-    dma::{Channel, Lease, PioFifo, PioRequests, PioTx},
+    dma::{Channel, Lease, PioFifo, PioRequests, PioTx, Polling},
     pio::{Running, Rx, StateMachine, Stopped, SyncStart, Tx},
 };
 
-fn wrong_direction(ch: &mut Channel<0, PioRequests>, data: &mut Lease<'_>, rx: &mut PioFifo<Rx<0>>) {
+fn wrong_direction(ch: &mut Channel<0, Polling<1, PioRequests>>, data: &mut Lease<'_>, rx: &mut PioFifo<Rx<0>>) {
     let _ = ch.try_start_to_pio(data, rx);
 }
 
 fn channel_borrow(
-    ch: &mut Channel<0, PioRequests>,
+    ch: &mut Channel<0, Polling<1, PioRequests>>,
     a: &mut Lease<'_>,
     b: &mut Lease<'_>,
     tx: &mut PioTx<'_, '_, 0>,
@@ -20,8 +20,8 @@ fn channel_borrow(
 }
 
 fn fifo_borrow(
-    a: &mut Channel<0, PioRequests>,
-    b: &mut Channel<1, PioRequests>,
+    a: &mut Channel<0, Polling<1, PioRequests>>,
+    b: &mut Channel<1, Polling<1, PioRequests>>,
     src: &mut Lease<'_>,
     other: &mut Lease<'_>,
     tx: &mut PioTx<'_, '_, 0>,
@@ -31,21 +31,21 @@ fn fifo_borrow(
     drop(transfer);
 }
 
-fn lease_during_transfer(ch: &mut Channel<0, PioRequests>, mut dst: Lease<'_>, mut rx: PioFifo<Rx<0>>) {
+fn lease_during_transfer(ch: &mut Channel<0, Polling<1, PioRequests>>, mut dst: Lease<'_>, mut rx: PioFifo<Rx<0>>) {
     let transfer = ch.try_start_from_pio(&mut rx, &mut dst).unwrap();
     let _ = dst.as_mut_slice();
     drop(dst);
     drop(transfer);
 }
 
-fn fifo_during_transfer(ch: &mut Channel<0, PioRequests>, mut src: Lease<'_>, mut tx: PioTx<'_, '_, 0>) {
+fn fifo_during_transfer(ch: &mut Channel<0, Polling<1, PioRequests>>, mut src: Lease<'_>, mut tx: PioTx<'_, '_, 0>) {
     let transfer = ch.try_start_to_pio(&mut src, &mut tx).unwrap();
     let _ = tx.try_cpu();
     drop(transfer);
 }
 
 fn sm_during_transfer(
-    ch: &mut Channel<0, PioRequests>,
+    ch: &mut Channel<0, Polling<1, PioRequests>>,
     mut dst: Lease<'_>,
     mut rx: PioFifo<Rx<0>>,
     tx: Tx<0>,
@@ -83,7 +83,7 @@ fn stop_after_tx_reservation(sm: StateMachine<'_, '_, 0, Running>, tx: Tx<0>) {
 }
 
 fn extract_during_tx(
-    ch: &mut Channel<0, PioRequests>,
+    ch: &mut Channel<0, Polling<1, PioRequests>>,
     src: &mut Lease<'_>,
     mut tx: PioTx<'_, '_, 0>,
 ) {

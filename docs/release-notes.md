@@ -2,6 +2,18 @@
 
 STATIC
 
+- **Breaking. STATIC.** DMA declarations generate `rp1::DmaChannel<N>` and
+  `rp1::DmaMode` for their owner core. The controller owns the IRQ binding.
+
+  | Before | After |
+  |---|---|
+  | `Channel<N, G, CORE>` | `rp1::DmaChannel<N>` (`Channel<N, M>` with a generated `Irq` or `Polling` mode) |
+  | `p.dma.init_pio(&clocks)` | `p.dma.init(&clocks)` issues PIO-capable channels when the same core declares PIO |
+  | `transfer.wait(&p.dma_irq, &mut wait, end)` | `transfer.wait(&mut wait, end)` |
+  | `transfer.completed(&p.dma_irq).await` | `transfer.completed().await` |
+  | `wait_polling` or `copy_polling` on an IRQ channel | Select `dma.irq = false` for polling completion |
+  | Application polls the TX FIFO for its first word | `transfer.prefill_polling(end)` |
+
 - **STATIC; HW 2026-12-04 for the lab rows of `docs/safety.md` §7** (one counted campaign of six
   cold boots, one per lab image; the earlier failed runs are listed there). Safety outputs without a lease (`docs/safety.md`). A product that
   declares `[package.metadata.rp1.safety]` (monitor core, owner core, `progress_ms`, the
@@ -176,7 +188,7 @@ STATIC
   [What it proves and what it does not](dma.md#irq40-completion). A DMA declaration with a same-core wait timer
   generates IRQ waits and async completion by default. Set `irq = false`
   in the DMA declaration for a polling-only controller.
-- **STATIC.** `transfer.completed(&irq).await` replaces `terminal_notification`
+- **STATIC.** `transfer.completed().await` replaces `terminal_notification`
   and the `try_complete` or `wait` that had to follow it. It returns the proven
   outcome, including the PIO request ACK. A fault or cancellation with an
   unproven stop stays pending until the channel reports again. `Recovering` means

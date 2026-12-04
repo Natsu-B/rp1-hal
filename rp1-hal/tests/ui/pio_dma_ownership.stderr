@@ -81,8 +81,8 @@ error[E0499]: cannot borrow `dst` as mutable more than once at a time
 error[E0505]: cannot move out of `dst` because it is borrowed
   --> tests/ui/pio_dma_ownership.rs:37:10
    |
-34 | fn lease_during_transfer(ch: &mut Channel<0, PioRequests>, mut dst: Lease<'_>, mut rx: PioFifo<Rx<0>>) {
-   |                                                            ------- binding `dst` declared here
+34 | fn lease_during_transfer(ch: &mut Channel<0, Polling<1, PioRequests>>, mut dst: Lease<'_>, mut rx: PioFifo<Rx<0>>) {
+   |                                                                        ------- binding `dst` declared here
 35 |     let transfer = ch.try_start_from_pio(&mut rx, &mut dst).unwrap();
    |                                                   -------- borrow of `dst` occurs here
 36 |     let _ = dst.as_mut_slice();

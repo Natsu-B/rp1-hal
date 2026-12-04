@@ -1,7 +1,7 @@
 use super::*;
 use pio_motion::{Encoder, EncoderError, direction, quadrature, step_dir, steps};
 use rp1_hal::{
-    dma::{Channel, Irq as DmaIrq, Lease, PioRequests, PioTransfer},
+    dma::{Lease, PioTransfer},
     pio::{
         Buffers, InitialOutput, PIO, PIOBuilder, PIOExt, Pins, Program, ShiftDirection, SyncStart,
         UninitStateMachine, pio_asm,
@@ -9,7 +9,7 @@ use rp1_hal::{
 };
 
 type Sm<const N: u8> = UninitStateMachine<N, FifoIrq>;
-type Dma<const N: u8> = Channel<N, PioRequests, 1>;
+type Dma<const N: u8> = rp1::DmaChannel<N>;
 const OUT: PadConfig = PadConfig::OUTPUT_DEFAULT;
 const GRAY_CASES: [(u32, bool); 4] = [(100, true), (100, false), (1000, true), (1000, false)];
 
@@ -36,7 +36,7 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks, stack: stack_watermark::Wate
         a: Some(park_pin(p.pins.gpio12)),
         b: Some(park_pin(p.pins.gpio13)),
     };
-    let mut dma = p.dma.init_pio(clocks).unwrap();
+    let mut dma = p.dma.init(clocks).unwrap();
     let mut lease0 = p.dma_pool.lease(0, 12).unwrap();
     let mut lease1 = p.dma_pool.lease(1, 4).unwrap();
     let mut ping = p.link.open().unwrap().ping;
@@ -68,13 +68,12 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks, stack: stack_watermark::Wate
             log!("PIO_E_CASE run={run} case=4\n");
             bench.encoder(&pio, wait, run, 4, 100, true, true)?;
             log!("PIO_E_CASE run={run} case=13\n");
-            bench.step(&pio, wait, &p.dma_irq, &mut dma.ch0, &mut lease0, run)?;
+            bench.step(&pio, wait, &mut dma.ch0, &mut lease0, run)?;
             lease0.set_len(4).map_err(|_| "sync_lease_resize")?;
             log!("PIO_E_CASE run={run} case=14\n");
             bench.sync(
                 &pio,
                 wait,
-                &p.dma_irq,
                 &mut dma.ch0,
                 &mut dma.ch7,
                 &mut lease0,
@@ -334,7 +333,6 @@ impl Bench {
         &mut self,
         pio: &PIO,
         wait: &mut WaitTimer,
-        irq: &DmaIrq<1>,
         dma: &mut Dma<0>,
         lease: &mut Lease<'_>,
         run: u32,
@@ -377,7 +375,7 @@ impl Bench {
             .try_start_to_pio(lease, &mut endpoint)
             .map_err(|_| "step_dma_arm")?;
         transfer
-            .wait(irq, wait, deadline(1_000))
+            .wait(wait, deadline(1_000))
             .map_err(|_| "step_dma_wait")?;
         let prefill = transfer.tx_fifo_level().unwrap();
         check(prefill == 3, "step_prefill")?;
@@ -448,7 +446,6 @@ impl Bench {
         &mut self,
         pio: &PIO,
         wait: &mut WaitTimer,
-        irq: &DmaIrq<1>,
         dma0: &mut Dma<0>,
         dma1: &mut Dma<7>,
         lease0: &mut Lease<'_>,
@@ -498,10 +495,8 @@ impl Bench {
         let mut tb = dma1
             .try_start_to_pio(lease1, &mut b)
             .map_err(|_| "sync_arm1")?;
-        ta.wait(irq, wait, deadline(1_000))
-            .map_err(|_| "sync_wait0")?;
-        tb.wait(irq, wait, deadline(1_000))
-            .map_err(|_| "sync_wait1")?;
+        ta.wait(wait, deadline(1_000)).map_err(|_| "sync_wait0")?;
+        tb.wait(wait, deadline(1_000)).map_err(|_| "sync_wait1")?;
         let (pa, pb) = (ta.tx_fifo_level().unwrap(), tb.tx_fifo_level().unwrap());
         check((pa, pb) == (1, 1), "sync_prefill")?;
         let start = now();

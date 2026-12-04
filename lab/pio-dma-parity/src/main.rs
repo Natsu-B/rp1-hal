@@ -19,7 +19,7 @@ mod tx_probe;
 
 use rp1_hal::{
     clocks::Clocks,
-    dma::{Channel, Error, Lease, PioFifo, PioRequests, PioTransfer},
+    dma::{Error, Lease, PioFifo, PioTransfer},
     pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, ch, common, int},
     pio::{
         InstalledProgram, Irq, MovStatus, PIOBuilder, PIOExt, Rx, StateMachine, Stopped, Tx,
@@ -32,7 +32,7 @@ use rp1_rt::{Proc0, Proc1, entry};
 rp1_rt::bind!();
 type PingWord = u32;
 type Checked<T> = Result<T, &'static str>;
-type Dma<const N: u8> = Channel<N, PioRequests>;
+type Dma<const N: u8> = rp1::DmaChannel<N>;
 type FifoIrq = Irq<1, 3>;
 type RxDma<const N: u8> = PioFifo<Rx<N, FifoIrq>>;
 type Sm<const N: u8> = UninitStateMachine<N, FifoIrq>;
@@ -72,7 +72,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let stack = unsafe { stack_watermark::paint() };
     let clocks = Clocks::wait_from_proc0(&core, Duration::millis(10)).unwrap();
     let (pio, sms) = p.pio.split_wait(&clocks).unwrap();
-    let mut dma = p.dma.init_pio(&clocks).unwrap();
+    let mut dma = p.dma.init(&clocks).unwrap();
     let pool = p.dma_pool;
     let wait = &mut { p.wait_timer };
     let mut lease = pool.lease(0, SLOT).unwrap();
@@ -152,7 +152,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
 fn main_probe(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let clocks = Clocks::wait_from_proc0(&core, Duration::millis(10)).unwrap();
     let _pio = p.pio.split_wait(&clocks).unwrap();
-    let _dma = p.dma.init_pio(&clocks).unwrap();
+    let _dma = p.dma.init(&clocks).unwrap();
     let mut lease = p.dma_pool.lease(0, SLOT).unwrap();
     let mut ping = p.link.open().unwrap().ping;
     log!("PIO_TX_PROBE_READY\n").unwrap();
@@ -177,7 +177,7 @@ fn main_probe(core: Proc1, p: rp1::Proc1Resources) -> ! {
 fn main_tx(core: Proc1, p: rp1::Proc1Resources) -> ! {
     let clocks = Clocks::wait_from_proc0(&core, Duration::millis(10)).unwrap();
     let (pio, sms) = p.pio.split_wait(&clocks).unwrap();
-    let mut dma = p.dma.init_pio(&clocks).unwrap();
+    let mut dma = p.dma.init(&clocks).unwrap();
     let mut lease = p.dma_pool.lease(0, SLOT).unwrap();
     let mut wait = p.wait_timer;
     let mut ping = p.link.open().unwrap().ping;
@@ -352,7 +352,7 @@ fn verify_memory(lease: &mut Lease<'_>, n: usize, seed: u32, partial: bool) -> C
 }
 
 #[inline(never)]
-fn reclaim(transfer: PioTransfer<'_>, expected: Result<(), Error>) -> Checked<()> {
+fn reclaim(transfer: PioTransfer<'_, rp1::DmaMode>, expected: Result<(), Error>) -> Checked<()> {
     match transfer.try_reclaim() {
         Ok(result) => check(result == expected, "transfer outcome"),
         Err(_transfer) => Err("transfer still quarantined"),
@@ -517,7 +517,7 @@ fn mask_after_blocked(sm: u8, address: usize, threshold: u32) -> Checked<(u32, S
 
 #[inline(never)]
 fn exchange(
-    mut transfer: PioTransfer<'_>,
+    mut transfer: PioTransfer<'_, rp1::DmaMode>,
     cpu: &mut dyn CpuFifo,
     sm: u8,
     inbound: bool,
@@ -757,7 +757,11 @@ fn abort<'a, 'b, const SM: u8>(
 }
 
 #[inline(never)]
-fn complete_reuse(mut transfer: PioTransfer<'_>, tx: &mut dyn CpuFifo, seed: u32) -> Checked<()> {
+fn complete_reuse(
+    mut transfer: PioTransfer<'_, rp1::DmaMode>,
+    tx: &mut dyn CpuFifo,
+    seed: u32,
+) -> Checked<()> {
     check(tx.write(word(seed, 0)), "reuse write")?;
     dma_error(
         transfer.wait_polling(deadline(COMPLETION)),
@@ -768,7 +772,7 @@ fn complete_reuse(mut transfer: PioTransfer<'_>, tx: &mut dyn CpuFifo, seed: u32
 
 #[inline(never)]
 fn cancel_probe(
-    mut transfer: PioTransfer<'_>,
+    mut transfer: PioTransfer<'_, rp1::DmaMode>,
     tx: &mut dyn CpuFifo,
     sm: u8,
     wait: &mut WaitTimer,

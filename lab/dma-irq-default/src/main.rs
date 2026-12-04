@@ -8,7 +8,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use rp1_hal::{
-    dma::{Channel, Error, Irq, Lease, PioFifo, PioRequests, PioTransfer},
+    dma::{Error, Lease, PioFifo, PioTransfer},
     pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, ch, common, int::TERMINAL},
     pio::{PIOBuilder, PIOExt, Rx},
     scmi::Scmi,
@@ -83,7 +83,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
 macro_rules! campaign {
     ($p:ident, $clocks:expr, $scmi:expr, $split:ident, $ch:ident) => {{
         let (pio, sms) = $p.pio.$split($clocks).ok().unwrap();
-        let mut dma = $p.dma.init_pio($clocks).unwrap();
+        let mut dma = $p.dma.init($clocks).unwrap();
         let mut ping = $p.link.open().unwrap().ping;
         let program = rp1_hal::pio::pio_asm!(
             "set x, 1",
@@ -101,7 +101,6 @@ macro_rules! campaign {
         let pool = $p.dma_pool;
         let mut lease = pool.lease(0, 16).unwrap();
         let mut rig = Rig {
-            irq: $p.dma_irq,
             timer: $p.wait_timer,
             entry: program.offset(),
         };
@@ -288,7 +287,6 @@ impl Case {
 }
 
 struct Rig {
-    irq: Irq<OWNER>,
     timer: WaitTimer,
     entry: u8,
 }
@@ -305,7 +303,7 @@ struct Sample {
 impl Rig {
     fn wait(
         &mut self,
-        t: &mut PioTransfer<'_, OWNER>,
+        t: &mut PioTransfer<'_, rp1::DmaMode>,
         wake: bool,
         release: bool,
     ) -> Checked<(Result<(), Error>, u32)> {
@@ -315,12 +313,12 @@ impl Rig {
                 EXCHANGE.command.store(1, Ordering::Release);
                 rp1_rt::send_event();
             }
-            let result = t.wait(&self.irq, &mut self.timer, end);
+            let result = t.wait(&mut self.timer, end);
             return Ok((result, tick()));
         }
         let waker = waker();
         let mut context = Context::from_waker(&waker);
-        let mut completed = pin!(t.completed(&self.irq));
+        let mut completed = pin!(t.completed());
         check(
             completed.as_mut().poll(&mut context).is_pending(),
             "waker-first-poll",
@@ -350,7 +348,7 @@ impl Rig {
     fn trial<I>(
         &mut self,
         case: Case,
-        channel: &mut Channel<CHANNEL, PioRequests, OWNER>,
+        channel: &mut rp1::DmaChannel<CHANNEL>,
         rx: &mut PioFifo<Rx<0, I>>,
         lease: &mut Lease<'_>,
     ) -> Checked<Sample> {
@@ -441,7 +439,7 @@ impl Rig {
     fn run<I>(
         &mut self,
         run: u32,
-        channel: &mut Channel<CHANNEL, PioRequests, OWNER>,
+        channel: &mut rp1::DmaChannel<CHANNEL>,
         rx: &mut PioFifo<Rx<0, I>>,
         lease: &mut Lease<'_>,
         scmi: Option<&Scmi<Proc0>>,

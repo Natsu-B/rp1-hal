@@ -585,7 +585,7 @@ fn generated_ownership_is_checked_by_rust() {
     assert!(
         !resources(&split, &[], &split.shm_layout().unwrap())
             .unwrap()
-            .contains("fn init_pio")
+            .contains("::rp1_hal::dma::PioRequests")
     );
     let generated = resources(&d, &[], &d.shm_layout().unwrap())
         .unwrap()
@@ -608,14 +608,14 @@ include!("resources.inc");
 #[rp1_rt::interrupt(proc1)]
 fn TIMER_0() {{}}
 fn channels(dma: rp1::Proc1DmaChannels) {{
-    let _: rp1_hal::dma::Channel<0> = dma.ch0;
-    let _: rp1_hal::dma::Channel<2> = dma.ch2;
+    let _: rp1::DmaChannel<0> = dma.ch0;
+    let _: rp1::DmaChannel<2> = dma.ch2;
 }}
 fn pio_dma<'a>(
-    dma: &'a mut rp1::Proc1DmaPioChannels,
+    dma: &'a mut rp1::Proc1DmaChannels,
     tx: &'a mut rp1_hal::dma::PioTx<'_, '_, 0>,
     source: &'a mut rp1_hal::dma::Lease<'_>,
-) -> Result<rp1_hal::dma::PioTransfer<'a>, rp1_hal::dma::Error> {{
+) -> Result<rp1_hal::dma::PioTransfer<'a, rp1::DmaMode>, rp1_hal::dma::Error> {{
     dma.ch0.try_start_to_pio(source, tx)
 }}
 fn free_subset(dma: rp1::Proc1DmaChannels) -> Result<rp1::Proc1Dma,

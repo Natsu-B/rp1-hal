@@ -95,7 +95,7 @@ SM cycles. This bound excludes the APB write and pad synchronisation.
 ## DMA FIFOs
 
 **STATIC.** Declare PIO and DMA with a pool on the same core and initialize DMA
-with `init_pio`. Reserve RX with `rx.into_dma()` for `try_start_from_pio`.
+with `init`. Reserve RX with `rx.into_dma()` for `try_start_from_pio`.
 For TX, use `tx.into_dma(sm)` to move the matching SM and arm with
 `try_start_to_pio`. This preserves whether the SM is stopped or running.
 Reclaim the transfer before using either reserved FIFO. TX `try_into_inner`
@@ -104,8 +104,9 @@ returns the FIFO and stopped SM together after retirement.
 **STATIC.** For a short command list that fits the stopped SM's FIFO, arm
 the DMA transfer, use its IRQ-backed `wait` to prefill, then call
 `transfer.start()` before reclamation. For longer transfers, use
-`tx_fifo_level()` after a bounded prefill interval, then start while DMA
-continues feeding the FIFO. `PioTransfer::sync_start(&mut [&mut a, &mut b])`
+`transfer.prefill_polling(end)` to wait for the first queued TX word, then
+start while DMA continues feeding the FIFO. Use `tx_fifo_level()` when a
+specific fill level matters. `PioTransfer::sync_start(&mut [&mut a, &mut b])`
 validates two to four DMA-owned TX SMs and enables them with one divider
 restart and enable write. An empty FIFO, stale clock, already running SM,
 stop or quarantine returns a specific `TxStartError`. Each transfer retains

@@ -1,7 +1,7 @@
 use super::{
-    Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, Irq, LATE, Lease, POLLING, RECHECKS,
-    RawTransfer, State, StopProbe, channel_base, check_wait_horizon, enabled, irq::Phase, observe,
-    program_block, request_stop, stop_until, terminal_status, wait_block,
+    Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, LATE, Lease, Line, Mode, RECHECKS,
+    RawTransfer, State, StopProbe, channel_base, check_wait_horizon, enabled, irq::Phase, mode,
+    observe, program_block, request_stop, stop_until, terminal_status, wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
@@ -242,6 +242,8 @@ impl PioRequests {
 
 // `()` serves SRAM-only channels. PioRequests retains the last DREQ until retirement.
 pub trait Gate {
+    fn fresh() -> Self;
+
     fn check(&self) -> Result<(), Error> {
         Ok(())
     }
@@ -255,9 +257,15 @@ pub trait Gate {
     }
 }
 
-impl Gate for () {}
+impl Gate for () {
+    fn fresh() -> Self {}
+}
 
 impl Gate for PioRequests {
+    fn fresh() -> Self {
+        Self::new()
+    }
+
     fn check(&self) -> Result<(), Error> {
         if self.endpoint.is_some() {
             return Err(Error::Recovering);
@@ -402,7 +410,7 @@ impl<const SM: u8, I> Fifo for Rx<SM, I> {
     }
 }
 
-impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
+impl<const N: u8, M: Mode<Gate = PioRequests>> Channel<N, M> {
     /// True when a dropped or forgotten PIO transfer left a claim held.
     /// Only the original transfer can retire it. A retained claim lasts until firmware reload.
     pub fn is_quarantined(&self) -> bool {
@@ -417,7 +425,7 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
         &'t mut self,
         src: &'t mut Lease<'_>,
         tx: &'t mut PioTx<'_, '_, SM, I>,
-    ) -> Result<PioTransfer<'t, CORE>, Error> {
+    ) -> Result<PioTransfer<'t, M>, Error> {
         self.start_tx(&mut Mmio, src, tx)
     }
 
@@ -426,7 +434,7 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
         io: &mut impl Registers,
         src: &'t mut Lease<'_>,
         tx: &'t mut PioTx<'_, '_, SM, I>,
-    ) -> Result<PioTransfer<'t, CORE>, Error> {
+    ) -> Result<PioTransfer<'t, M>, Error> {
         self.start_fifo(io, src, &mut tx.fifo, Some(&tx.machine))
     }
 
@@ -436,7 +444,7 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
         &'t mut self,
         rx: &'t mut PioFifo<Rx<SM, I>>,
         dst: &'t mut Lease<'_>,
-    ) -> Result<PioTransfer<'t, CORE>, Error> {
+    ) -> Result<PioTransfer<'t, M>, Error> {
         self.start_fifo(&mut Mmio, dst, rx, None)
     }
 
@@ -446,7 +454,7 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
         lease: &'t mut Lease<'_>,
         fifo: &'t mut PioFifo<F>,
         tx: Option<&'t Machine<'t, 't>>,
-    ) -> Result<PioTransfer<'t, CORE>, Error> {
+    ) -> Result<PioTransfer<'t, M>, Error> {
         let capacity = fifo.fifo.dma_capacity();
         self.start_pio(io, lease, &mut fifo.quarantined, capacity, F::ENDPOINT, tx)
     }
@@ -459,7 +467,7 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
         capacity: u8,
         endpoint: Endpoint,
         tx: Option<&'t Machine<'t, 't>>,
-    ) -> Result<PioTransfer<'t, CORE>, Error> {
+    ) -> Result<PioTransfer<'t, M>, Error> {
         if *quarantined || self.state != State::Idle {
             return Err(Error::Busy);
         }
@@ -474,7 +482,7 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
         let mut lease = lease.hand_to_engine();
         self.gate.endpoint = Some(endpoint);
         if let Err(error) =
-            program_block::<CORE, _>(io, N, &mut self.state, block, Phase::Payload, |_| Ok(()))
+            program_block::<M, _>(io, N, &mut self.state, block, Phase::Payload, |_| Ok(()))
         {
             self.gate.endpoint = None;
             lease.return_to_cpu();
@@ -500,9 +508,9 @@ impl<const N: u8, const CORE: u8> Channel<N, PioRequests, CORE> {
 
 /// A single block between a shared-SRAM lease and a PIO FIFO.
 #[must_use]
-pub struct PioTransfer<'t, const CORE: u8 = POLLING> {
+pub struct PioTransfer<'t, M: Mode> {
     // Drop must close the PIO gate before it can attempt the channel stop.
-    raw: ManuallyDrop<RawTransfer<'t, CORE>>,
+    raw: ManuallyDrop<RawTransfer<'t, M>>,
     gate: &'t mut PioRequests,
     lease: EngineClaim<'t>,
     fifo_held: &'t mut bool,
@@ -526,13 +534,31 @@ enum Retirement {
     Failed(Error),
 }
 
-impl<const CORE: u8> PioTransfer<'_, CORE> {
+impl<M: Mode> PioTransfer<'_, M> {
     /// Snapshot the TX FIFO's fill level while the DMA claim remains held.
     /// Returns `None` for RX transfers.
     pub fn tx_fifo_level(&self) -> Option<u8> {
         self.endpoint
             .is_tx()
             .then(|| fifo_level(crate::read, self.endpoint.sm, false, self.capacity))
+    }
+
+    /// Poll in thread mode for at least one queued TX word before starting the SM.
+    /// A timeout leaves the transfer running. This only observes FIFO occupancy.
+    /// Use `start` to check that the SM can run, or `wait` to prove DMA completion.
+    pub fn prefill_polling(&self, end: Deadline) -> Result<(), Error> {
+        rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
+        self.prefill_accepted(&mut Mmio, end)
+    }
+
+    fn prefill_accepted(&self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
+        if !self.endpoint.is_tx() {
+            return Err(Error::Invalid);
+        }
+        check_wait_horizon(end, read_instant(io))?;
+        wait_block(io, end, |io| {
+            (io.read(FSTAT) & tx_empty(self.endpoint.sm) == 0).then_some(Ok(()))
+        })
     }
 
     /// Start a stopped TX SM once at least one word is queued.
@@ -592,7 +618,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
         let (enabled, status) = if self.retirement == Retirement::Retired {
             (false, 0)
         } else {
-            (enabled(io, raw.n), terminal_status::<CORE>(io, raw.n))
+            (enabled(io, raw.n), terminal_status::<M>(io, raw.n))
         };
         if failed || status & (int::ALL_ERR | int::CH_ABORTED) != 0 {
             return Err(TxStartError::Quarantined);
@@ -637,7 +663,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
         let raw = &mut *self.raw;
         if self.retirement == Retirement::Payload && *raw.state != State::Idle {
-            let result = observe::<CORE>(io, raw.n, raw.state, &mut raw.terminal_status);
+            let result = observe::<M>(io, raw.n, raw.state, &mut raw.terminal_status);
             if let Some(result) = result {
                 raw.result.get_or_insert(result);
                 if let Err(error) = result {
@@ -682,7 +708,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
                 if self.endpoint.is_tx() && io.read(channel_base(raw.n) + ch::STATUS_H) != 0 {
                     return Err(Error::Recovering);
                 }
-                let late = terminal_status::<CORE>(io, raw.n) & LATE;
+                let late = terminal_status::<M>(io, raw.n) & LATE;
                 if late != 0 {
                     return Err(self.fail_ack(Error::Quarantined(late)));
                 }
@@ -693,7 +719,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
                 let mut block = endpoint.block(self.memory, 4)?;
                 block.src = self.memory;
                 block.dst = self.memory;
-                program_block::<CORE, _>(io, raw.n, raw.state, block, Phase::RequestAck, |io| {
+                program_block::<M, _>(io, raw.n, raw.state, block, Phase::RequestAck, |io| {
                     endpoint.request_ack(io);
                     endpoint.mask(io)
                 })
@@ -711,10 +737,10 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     fn settle_ack(&mut self, io: &mut impl Registers, stop: bool) -> Result<(), Error> {
         let raw = &mut *self.raw;
         let mut status = 0;
-        let observed = observe::<CORE>(io, raw.n, raw.state, &mut status);
+        let observed = observe::<M>(io, raw.n, raw.state, &mut status);
         let faulted = matches!(observed, Some(Err(Error::Bus(_))));
         if *raw.state == State::Active && (stop || faulted) {
-            let _ = request_stop::<CORE>(io, raw.n, raw.state, Error::Cancelled, &mut status);
+            let _ = request_stop::<M>(io, raw.n, raw.state, Error::Cancelled, &mut status);
         }
         match *raw.state {
             State::Idle if status & int::ALL_ERR != 0 => {}
@@ -938,18 +964,16 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     /// `Recovering` leaves them held while a fault or cancellation is not yet proven
     /// stopped, or if no interrupt can report that proof. TX completion covers the DMA request, while the SM can
     /// continue consuming words after this call.
-    pub fn wait(
-        &mut self,
-        irq: &Irq<CORE>,
-        wait: &mut WaitTimer,
-        end: Deadline,
-    ) -> Result<(), Error> {
+    pub fn wait(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error>
+    where
+        M: mode::Interrupt,
+    {
         let mut context = wait.thread_context()?;
-        Irq::<CORE>::admit()?;
+        Line::<M>::admit()?;
         if let Some(result) = self.probe_before_irq_wait(&mut Mmio, end) {
             return result;
         }
-        let result = irq.wait(self.raw.n, &mut context, end, &mut || self.step(&mut Mmio));
+        let result = Line::<M>::wait(self.raw.n, &mut context, end, &mut || self.step(&mut Mmio));
         self.at_deadline(result)
     }
 
@@ -977,15 +1001,18 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     /// leaves the await pending, so bound it with a timer. Dropping the future removes its
     /// waker and leaves the transfer running. Poll in unmasked thread mode with an IRQ-safe
     /// waker.
-    pub async fn completed(&mut self, irq: &Irq<CORE>) -> Result<(), Error> {
+    pub async fn completed(&mut self) -> Result<(), Error>
+    where
+        M: mode::Interrupt,
+    {
         // Admission precedes every device access, including the request ACK.
-        Irq::<CORE>::admit()?;
+        Line::<M>::admit()?;
         if !self.expects_irq()
             && let Some(result) = self.step(&mut Mmio)
         {
             return result;
         }
-        irq.completed(self.raw.n, || self.step(&mut Mmio)).await
+        Line::<M>::completed(self.raw.n, || self.step(&mut Mmio)).await
     }
 
     /// IRQ40 can still bring new evidence for the payload or the request ACK.
@@ -1015,7 +1042,10 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     /// Explicitly poll for completion against one absolute deadline in thread mode.
     /// The outcomes are those of [`Self::wait`]: a timeout leaves the transfer running and
     /// its claims held.
-    pub fn wait_polling(&mut self, end: Deadline) -> Result<(), Error> {
+    pub fn wait_polling(&mut self, end: Deadline) -> Result<(), Error>
+    where
+        M: mode::Polled,
+    {
         rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
         self.wait_accepted(&mut Mmio, end)
     }
@@ -1072,7 +1102,7 @@ impl<const CORE: u8> PioTransfer<'_, CORE> {
     }
 }
 
-impl<const CORE: u8> Drop for PioTransfer<'_, CORE> {
+impl<M: Mode> Drop for PioTransfer<'_, M> {
     fn drop(&mut self) {
         self.release_on_drop(&mut Mmio);
     }

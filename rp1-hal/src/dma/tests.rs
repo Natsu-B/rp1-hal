@@ -327,7 +327,7 @@ fn init_starts_clock_releases_reset_and_enables_controller() {
 fn single_block_programs_linux_compatible_fields() {
     let mut f = running();
     let mut state = State::Idle;
-    start_block::<POLLING>(
+    start_block::<Polling<1>>(
         &mut f,
         2,
         &mut state,
@@ -354,7 +354,7 @@ fn single_block_programs_linux_compatible_fields() {
     assert_eq!(reg(&f, c + ch::CFG_H), (2 << 20) | (1 << 3) | (1 << 4));
     assert_eq!(reg(&f, BASE + common::CHEN), (1 << 2) | (1 << 10));
     assert_eq!(
-        observe::<POLLING>(&mut f, 2, &mut state, &mut 0),
+        observe::<Polling<1>>(&mut f, 2, &mut state, &mut 0),
         Some(Ok(()))
     );
 }
@@ -368,7 +368,7 @@ fn stale_clock_is_a_precondition_error() {
     assert_eq!(clock_current(&mut f), Err(Error::Precondition));
 }
 
-fn channel<const N: u8>() -> Channel<N> {
+fn channel<const N: u8>() -> Channel<N, Polling<1>> {
     Channel {
         state: State::Idle,
         gate: (),
@@ -384,7 +384,7 @@ fn failed_admission_preserves_both_leases_and_does_not_enable() {
     let mut source = pool.lease(0, 64).unwrap();
     let mut destination = pool.lease(1, 4).unwrap();
     assert!(matches!(
-        start_leased::<POLLING>(
+        start_leased::<Polling<1>>(
             &mut io,
             2,
             &mut channel.state,
@@ -411,7 +411,7 @@ fn failed_admission_preserves_both_leases_and_does_not_enable() {
         (start, BusAddr((1 << 40) - 8), 16),
     ] {
         assert_eq!(
-            start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, len),
+            start_block::<Polling<1>>(&mut io, 2, &mut channel.state, src, dst, len),
             Err(Error::Invalid)
         );
     }
@@ -466,14 +466,14 @@ fn forgotten_transfer_keeps_slots_and_blocks_channel_until_current_generation_dr
     let mut channel = channel::<2>();
     let [mut src, mut dst, mut next_src, mut next_dst] = pool.leases(64).unwrap();
     let transfer =
-        start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut src, &mut dst).unwrap();
+        start_leased::<Polling<1>>(&mut io, 2, &mut channel.state, &mut src, &mut dst).unwrap();
     core::mem::forget(transfer);
     assert!(src.as_slice().is_empty());
     assert!(dst.as_mut_slice().is_empty());
     assert_eq!(dst.set_len(4), Err(Error::Busy));
     assert_eq!(channel.recover(&mut io), Err(Error::Recovering));
     assert!(matches!(
-        start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut next_src, &mut next_dst),
+        start_leased::<Polling<1>>(&mut io, 2, &mut channel.state, &mut next_src, &mut next_dst),
         Err(Error::Busy)
     ));
     assert!(!next_src.is_quarantined());
@@ -482,14 +482,14 @@ fn forgotten_transfer_keeps_slots_and_blocks_channel_until_current_generation_dr
     channel.recover(&mut io).unwrap();
     assert_eq!(io.read(channel_base(2) + ch::INTSTATUS), 0);
     assert!(matches!(
-        start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut src, &mut dst),
+        start_leased::<Polling<1>>(&mut io, 2, &mut channel.state, &mut src, &mut dst),
         Err(Error::Busy)
     ));
     drop((src, dst));
     assert!(matches!(pool.lease(0, 64), Err(Error::Busy)));
     assert!(matches!(pool.lease(1, 64), Err(Error::Busy)));
     let mut transfer =
-        start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut next_src, &mut next_dst)
+        start_leased::<Polling<1>>(&mut io, 2, &mut channel.state, &mut next_src, &mut next_dst)
             .unwrap();
     assert_eq!(transfer.raw.poll(&mut io), None);
     io.stop(2, int::DMA_TFR_DONE);
@@ -511,7 +511,7 @@ fn stuck_drop_is_bounded_and_quarantines_both_slots() {
     let mut channel = channel::<7>();
     let [mut src, mut dst] = pool.leases(4).unwrap();
     let mut transfer =
-        start_leased::<POLLING>(&mut io, 7, &mut channel.state, &mut src, &mut dst).unwrap();
+        start_leased::<Polling<1>>(&mut io, 7, &mut channel.state, &mut src, &mut dst).unwrap();
     let reads = io.reads;
     let writes = io.writes.len();
     transfer.release_on_drop(&mut io);
@@ -539,17 +539,18 @@ fn stale_or_late_status_requires_idle_and_ack_before_rearm() {
     io.regs.insert(isr, int::DMA_TFR_DONE);
     io.refuse_ack = true;
     assert_eq!(
-        start_block::<POLLING>(&mut io, 0, &mut channel.state, src, dst, 64),
+        start_block::<Polling<1>>(&mut io, 0, &mut channel.state, src, dst, 64),
         Err(Error::Busy)
     );
     assert!(!enabled(&mut io, 0));
     io.refuse_ack = false;
-    start_block::<POLLING>(&mut io, 0, &mut channel.state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 0, &mut channel.state, src, dst, 64).unwrap();
     assert_eq!(io.read(isr), 0);
-    request_stop::<POLLING>(&mut io, 0, &mut channel.state, Error::Cancelled, &mut 0).unwrap_err();
+    request_stop::<Polling<1>>(&mut io, 0, &mut channel.state, Error::Cancelled, &mut 0)
+        .unwrap_err();
     io.regs.insert(isr, int::DMA_TFR_DONE);
     assert_eq!(
-        observe::<POLLING>(&mut io, 0, &mut channel.state, &mut 0),
+        observe::<Polling<1>>(&mut io, 0, &mut channel.state, &mut 0),
         None
     );
     io.stop(0, int::CH_DISABLED);
@@ -557,9 +558,9 @@ fn stale_or_late_status_requires_idle_and_ack_before_rearm() {
     assert_eq!(channel.recover(&mut io), Err(Error::Recovering));
     io.refuse_ack = false;
     channel.recover(&mut io).unwrap();
-    start_block::<POLLING>(&mut io, 0, &mut channel.state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 0, &mut channel.state, src, dst, 64).unwrap();
     assert_eq!(
-        observe::<POLLING>(&mut io, 0, &mut channel.state, &mut 0),
+        observe::<Polling<1>>(&mut io, 0, &mut channel.state, &mut 0),
         None
     );
 }
@@ -571,25 +572,25 @@ fn a_fault_that_latches_before_the_status_clear_decides_the_outcome() {
     let mut state = State::Idle;
     let src = BusAddr(BusAddr::SRAM);
     let dst = BusAddr(src.0 + 128);
-    start_block::<POLLING>(&mut io, 2, &mut state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 2, &mut state, src, dst, 64).unwrap();
     io.stop(2, int::DMA_TFR_DONE);
     io.status_before_clear = [int::SRC_DEC_ERR].into();
     let mut status = 0;
     let both = int::DMA_TFR_DONE | int::SRC_DEC_ERR;
     assert_eq!(
-        observe::<POLLING>(&mut io, 2, &mut state, &mut status),
+        observe::<Polling<1>>(&mut io, 2, &mut state, &mut status),
         Some(Err(Error::Bus(both)))
     );
     assert_eq!((state, status), (State::Idle, both));
     assert_eq!(io.read(channel_base(2) + ch::INTSTATUS), 0);
 
-    start_block::<POLLING>(&mut io, 2, &mut state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 2, &mut state, src, dst, 64).unwrap();
     io.stop(2, int::DMA_TFR_DONE);
     io.status_before_clear = [int::CH_ABORTED].into();
     let mut status = 0;
     let quarantined = Error::Quarantined(int::DMA_TFR_DONE | int::CH_ABORTED);
     assert_eq!(
-        observe::<POLLING>(&mut io, 2, &mut state, &mut status),
+        observe::<Polling<1>>(&mut io, 2, &mut state, &mut status),
         Some(Err(quarantined))
     );
     assert_eq!(status, int::DMA_TFR_DONE | int::CH_ABORTED);
@@ -605,9 +606,9 @@ fn bits_cleared_by_a_failed_acknowledge_still_decide_the_outcome() {
     let mut channel = channel::<2>();
     let src = BusAddr(BusAddr::SRAM);
     let dst = BusAddr(src.0 + 128);
-    start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
     let mut transfer =
-        core::mem::ManuallyDrop::new(RawTransfer::<POLLING>::new(2, &mut channel.state));
+        core::mem::ManuallyDrop::new(RawTransfer::<Polling<1>>::new(2, &mut channel.state));
     io.stop(2, int::DMA_TFR_DONE);
     // A fault latches inside the first clear and the disable inside the second.
     io.status_before_clear = [int::SRC_DEC_ERR, int::CH_DISABLED].into();
@@ -621,10 +622,10 @@ fn bits_cleared_by_a_failed_acknowledge_still_decide_the_outcome() {
     assert_eq!(*transfer.state, State::Idle);
 
     // The next block starts without them.
-    start_block::<POLLING>(&mut io, 2, transfer.state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 2, transfer.state, src, dst, 64).unwrap();
     io.stop(2, int::DMA_TFR_DONE);
     assert_eq!(
-        observe::<POLLING>(&mut io, 2, transfer.state, &mut 0),
+        observe::<Polling<1>>(&mut io, 2, transfer.state, &mut 0),
         Some(Ok(()))
     );
 }
@@ -636,9 +637,9 @@ fn an_acknowledge_that_cannot_finish_quarantines_every_bit_seen() {
     let mut channel = channel::<2>();
     let src = BusAddr(BusAddr::SRAM);
     let dst = BusAddr(src.0 + 128);
-    start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
     let mut transfer =
-        core::mem::ManuallyDrop::new(RawTransfer::<POLLING>::new(2, &mut channel.state));
+        core::mem::ManuallyDrop::new(RawTransfer::<Polling<1>>::new(2, &mut channel.state));
     io.stop(2, int::DMA_TFR_DONE);
     // Every clear is raced, and the last one by a bit that stays.
     let late = [
@@ -654,7 +655,7 @@ fn an_acknowledge_that_cannot_finish_quarantines_every_bit_seen() {
     }
     assert_eq!(*transfer.state, State::Aborted);
     assert_eq!(
-        start_block::<POLLING>(&mut io, 2, transfer.state, src, dst, 64),
+        start_block::<Polling<1>>(&mut io, 2, transfer.state, src, dst, 64),
         Err(Error::Busy)
     );
 }
@@ -668,9 +669,9 @@ fn a_late_abort_replaces_every_stored_outcome() {
         io.stuck = true;
         io.refuse_stop = true;
         let mut channel = channel::<2>();
-        start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+        start_block::<Polling<1>>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
         let mut transfer =
-            core::mem::ManuallyDrop::new(RawTransfer::<POLLING>::new(2, &mut channel.state));
+            core::mem::ManuallyDrop::new(RawTransfer::<Polling<1>>::new(2, &mut channel.state));
         if fault == 0 {
             assert_eq!(
                 transfer.stop(&mut io, Error::Cancelled),
@@ -700,7 +701,7 @@ fn a_late_abort_keeps_the_leases_of_a_cancelled_copy() {
     let [mut src, mut dst] = pool.leases(64).unwrap();
     let mut channel = channel::<6>();
     let transfer =
-        start_leased::<POLLING>(&mut io, 6, &mut channel.state, &mut src, &mut dst).unwrap();
+        start_leased::<Polling<1>>(&mut io, 6, &mut channel.state, &mut src, &mut dst).unwrap();
     let mut transfer = core::mem::ManuallyDrop::new(transfer);
     assert_eq!(
         transfer.raw.stop(&mut io, Error::Cancelled),
@@ -729,7 +730,7 @@ fn a_start_does_not_erase_a_fault_that_latched_after_retirement() {
         let writes = io.writes.len();
         for _ in 0..2 {
             assert_eq!(
-                start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64),
+                start_block::<Polling<1>>(&mut io, 2, &mut channel.state, src, dst, 64),
                 Err(Error::Busy)
             );
         }
@@ -745,7 +746,7 @@ fn a_start_does_not_erase_a_fault_that_latched_after_retirement() {
     assert_eq!(channel.acknowledge_abort(&mut io), Ok(()));
     // A late terminal bit of a finished block is harmless.
     io.regs.insert(isr, int::CH_DISABLED);
-    start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
 }
 
 #[test]
@@ -755,14 +756,14 @@ fn abort_is_not_a_drain_even_with_chen_clear() {
     let mut channel = channel::<4>();
     let src = BusAddr(BusAddr::SRAM);
     let dst = BusAddr(src.0 + 128);
-    start_block::<POLLING>(&mut io, 4, &mut channel.state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 4, &mut channel.state, src, dst, 64).unwrap();
     io.stop(4, int::CH_ABORTED | int::CH_DISABLED);
     assert_eq!(
         channel.recover(&mut io),
         Err(Error::Quarantined(int::CH_ABORTED | int::CH_DISABLED))
     );
     assert_eq!(
-        start_block::<POLLING>(&mut io, 4, &mut channel.state, src, dst, 64),
+        start_block::<Polling<1>>(&mut io, 4, &mut channel.state, src, dst, 64),
         Err(Error::Busy)
     );
 }
@@ -788,11 +789,11 @@ fn a_bus_error_requests_stop_then_reports_the_original_fault() {
     let mut channel = channel::<3>();
     let src = BusAddr(BusAddr::SRAM);
     let dst = BusAddr(src.0 + 128);
-    start_block::<POLLING>(&mut io, 3, &mut channel.state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 3, &mut channel.state, src, dst, 64).unwrap();
     io.regs
         .insert(channel_base(3) + ch::INTSTATUS, int::SRC_SLV_ERR);
     let end = Deadline::after_ticks(read_instant(&mut io), 50).unwrap();
-    let mut transfer = RawTransfer::<POLLING>::new(3, &mut channel.state);
+    let mut transfer = RawTransfer::<Polling<1>>::new(3, &mut channel.state);
     assert_eq!(
         transfer.wait_accepted(&mut io, end),
         Err(Error::Bus(int::SRC_SLV_ERR))
@@ -808,7 +809,7 @@ fn an_invalid_polling_deadline_leaves_the_transfer_running() {
     let [mut src, mut dst] = pool.leases(64).unwrap();
     let mut channel = channel::<2>();
     let mut transfer = core::mem::ManuallyDrop::new(
-        start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut src, &mut dst).unwrap(),
+        start_leased::<Polling<1>>(&mut io, 2, &mut channel.state, &mut src, &mut dst).unwrap(),
     );
     let invalid = Deadline::at(timer::Instant::from_ticks(io.now + u64::from(u32::MAX)));
     let before = io.writes.len();
@@ -840,7 +841,7 @@ fn an_invalid_raw_irq_wait_deadline_cannot_consume_visible_done() {
     io.stuck = true;
     let n = 2;
     let mut state = State::Idle;
-    start_block::<0>(
+    start_block::<Irq<0>>(
         &mut io,
         n,
         &mut state,
@@ -849,7 +850,7 @@ fn an_invalid_raw_irq_wait_deadline_cannot_consume_visible_done() {
         32,
     )
     .unwrap();
-    let mut raw = ManuallyDrop::new(RawTransfer::<0>::new(n, &mut state));
+    let mut raw = ManuallyDrop::new(RawTransfer::<Irq<0>>::new(n, &mut state));
     io.stop(n, int::DMA_TFR_DONE);
     isr(&mut io, n).unwrap();
     assert!(!raw.expects_irq());
@@ -875,7 +876,7 @@ fn a_polling_timeout_keeps_the_copy_running_and_its_leases_claimed() {
         let [mut src, mut dst] = pool.leases(64).unwrap();
         let mut channel = channel::<2>();
         let transfer =
-            start_leased::<POLLING>(&mut io, 2, &mut channel.state, &mut src, &mut dst).unwrap();
+            start_leased::<Polling<1>>(&mut io, 2, &mut channel.state, &mut src, &mut dst).unwrap();
         let mut transfer = core::mem::ManuallyDrop::new(transfer);
         let before = io.writes.len();
         let end = Deadline::after_ticks(read_instant(&mut io), 10).unwrap();
@@ -913,9 +914,9 @@ fn a_completion_inside_the_timeout_stop_still_reports_the_timeout() {
     let mut channel = channel::<2>();
     let src = BusAddr(BusAddr::SRAM);
     let dst = BusAddr(src.0 + 128);
-    start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+    start_block::<Polling<1>>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
     let mut transfer =
-        core::mem::ManuallyDrop::new(RawTransfer::<POLLING>::new(2, &mut channel.state));
+        core::mem::ManuallyDrop::new(RawTransfer::<Polling<1>>::new(2, &mut channel.state));
     io.stop(2, int::DMA_TFR_DONE);
     assert_eq!(
         transfer.finish_error(&mut io, Error::Timeout),
@@ -937,10 +938,10 @@ fn an_operation_that_owns_its_transfer_stops_it_on_timeout() {
         let mut channel = channel::<2>();
         let src = BusAddr(BusAddr::SRAM);
         let dst = BusAddr(src.0 + 128);
-        start_block::<POLLING>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
+        start_block::<Polling<1>>(&mut io, 2, &mut channel.state, src, dst, 64).unwrap();
         let end = Deadline::after_ticks(read_instant(&mut io), 10).unwrap();
         let mut transfer =
-            core::mem::ManuallyDrop::new(RawTransfer::<POLLING>::new(2, &mut channel.state));
+            core::mem::ManuallyDrop::new(RawTransfer::<Polling<1>>::new(2, &mut channel.state));
         assert_eq!(transfer.wait_or_stop(&mut io, end), Err(expected));
         assert_eq!(*transfer.state, state);
         assert_eq!(transfer.result, Some(Err(Error::Timeout)));
@@ -981,10 +982,10 @@ fn controller_waits_for_every_issued_channel_even_if_one_transfer_was_forgotten(
     let pool = pool::fake_pool::<4>();
     let [mut s0, mut d0, mut s2, mut d2] = pool.leases(64).unwrap();
     core::mem::forget(
-        start_leased::<POLLING>(&mut io, 0, &mut ch0.state, &mut s0, &mut d0).unwrap(),
+        start_leased::<Polling<1>>(&mut io, 0, &mut ch0.state, &mut s0, &mut d0).unwrap(),
     );
     core::mem::forget(
-        start_leased::<POLLING>(&mut io, 2, &mut ch2.state, &mut s2, &mut d2).unwrap(),
+        start_leased::<Polling<1>>(&mut io, 2, &mut ch2.state, &mut s2, &mut d2).unwrap(),
     );
     let checked = ch0.recover(&mut io).and(ch2.recover(&mut io));
     assert_eq!(checked, Err(Error::Recovering));
@@ -1039,7 +1040,7 @@ fn cancellation_requires_even_a_late_disabled_status_before_reclaim() {
     let [mut src, mut dst] = pool.leases(64).unwrap();
     let mut channel = channel::<6>();
     let mut transfer =
-        start_leased::<POLLING>(&mut io, 6, &mut channel.state, &mut src, &mut dst).unwrap();
+        start_leased::<Polling<1>>(&mut io, 6, &mut channel.state, &mut src, &mut dst).unwrap();
     assert_eq!(
         transfer.raw.stop(&mut io, Error::Cancelled),
         Err(Error::Recovering)
@@ -1065,7 +1066,7 @@ fn an_idle_bus_fault_with_no_terminal_status_keeps_the_original_fault_and_claims
     let mut channel = channel::<3>();
     let end = Deadline::after_ticks(read_instant(&mut io), 50).unwrap();
     let mut transfer =
-        start_leased::<POLLING>(&mut io, 3, &mut channel.state, &mut src, &mut dst).unwrap();
+        start_leased::<Polling<1>>(&mut io, 3, &mut channel.state, &mut src, &mut dst).unwrap();
     io.stop(3, int::SRC_DEC_ERR);
     assert_eq!(
         transfer.raw.wait_accepted(&mut io, end),
@@ -1090,7 +1091,7 @@ fn a_disable_without_terminal_status_quarantines_after_drop() {
     let [mut src, mut dst] = pool.leases(64).unwrap();
     let mut channel = channel::<1>();
     let mut transfer =
-        start_leased::<POLLING>(&mut io, 1, &mut channel.state, &mut src, &mut dst).unwrap();
+        start_leased::<Polling<1>>(&mut io, 1, &mut channel.state, &mut src, &mut dst).unwrap();
     transfer.release_on_drop(&mut io);
     core::mem::forget(transfer);
     assert!(!enabled(&mut io, 1));

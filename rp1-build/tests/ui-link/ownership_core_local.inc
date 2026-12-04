@@ -20,9 +20,9 @@ core_local!(
     rp1::proc1_irq::TIMER_0,
     rp1::Doorbell1,
     rp1_link::notify::HostIrq,
-    rp1_hal::dma::Channel<0>,
+    rp1_hal::dma::Channel<0, rp1_hal::dma::Polling<1>>,
     rp1_hal::adc::Token,
-    rp1_hal::dma::Token,
+    rp1_hal::dma::Token<rp1_hal::dma::Polling<1>>,
     rp1_hal::i2c::Token<1>,
     rp1_hal::pwm::Token<0>,
     rp1_hal::pwm::Channel<0, 0>,
@@ -31,8 +31,9 @@ core_local!(
     rp1_hal::platform::Token,
     rp1::Proc0Pins,
     rp1::Proc0Irq,
-    rp1::Proc1DmaChannels,
 );
 assert_not_impl_any!(rp1::Proc0Resources: Send, Sync, SharedSafe, Message);
+assert_not_impl_any!(rp1::DmaChannel<0>: Send, Sync, SharedSafe, Message);
+assert_not_impl_any!(rp1::Proc1DmaChannels: Send, Sync, SharedSafe, Message);
 
 fn main() {}

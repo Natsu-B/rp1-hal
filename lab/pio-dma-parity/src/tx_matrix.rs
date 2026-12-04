@@ -25,7 +25,7 @@ impl Channels<'_> {
         full: bool,
         lease: &'t mut Lease<'_>,
         endpoint: &'t mut rp1_hal::dma::PioTx<'_, '_, SM, FifoIrq>,
-    ) -> Result<PioTransfer<'t>, Error> {
+    ) -> Result<PioTransfer<'t, rp1::DmaMode>, Error> {
         if full {
             self.deep.try_start_to_pio(lease, endpoint)
         } else {
@@ -213,7 +213,7 @@ impl Sample {
     #[inline(never)]
     fn stop(
         &self,
-        transfer: &mut PioTransfer<'_>,
+        transfer: &mut PioTransfer<'_, rp1::DmaMode>,
         wait: &mut WaitTimer,
         source: u32,
     ) -> Checked<Stop> {

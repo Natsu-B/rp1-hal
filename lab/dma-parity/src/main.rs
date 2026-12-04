@@ -8,7 +8,7 @@ mod status_nonce;
 use core::{cell::UnsafeCell, fmt};
 use rp1_hal::{
     clocks::Clocks,
-    dma::{BusAddr, Channel, Error, Lease, Pool, Transfer, width_log2},
+    dma::{BusAddr, Error, Lease, Pool, Transfer, width_log2},
     log,
     pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, ch, common, int},
     timer::{Deadline, Duration, Instant, Timer, WaitTimer},
@@ -146,7 +146,7 @@ trait Exercise {
     ) -> Result<(Result<(), Error>, CancelSample), Error>;
 }
 
-impl<const N: u8> Exercise for Channel<N> {
+impl<const N: u8> Exercise for rp1::DmaChannel<N> {
     fn copy(&mut self, (src, dst): &mut Pair<'_>) -> Result<(), Error> {
         self.copy_polling(src, dst, TIMEOUT)
     }
@@ -187,7 +187,7 @@ struct CancelSample {
 }
 
 fn timed_cancel<const N: u8>(
-    transfer: &mut Transfer<'_>,
+    transfer: &mut Transfer<'_, rp1::DmaMode>,
     wait: &mut WaitTimer,
 ) -> (Result<(), Error>, CancelSample) {
     let timer = Timer::new();
@@ -257,11 +257,11 @@ impl fmt::Display for Injection {
 }
 
 fn start_injected<'t, const N: u8>(
-    channel: &'t mut Channel<N>,
+    channel: &'t mut rp1::DmaChannel<N>,
     src: &'t mut Lease<'_>,
     dst: &'t mut Lease<'_>,
     nonce: u32,
-) -> Result<(Transfer<'t>, Injection), Error> {
+) -> Result<(Transfer<'t, rp1::DmaMode>, Injection), Error> {
     let source = BusAddr::from_proc(src.as_slice().as_ptr() as usize)?.0;
     let destination = BusAddr::from_proc(dst.as_slice().as_ptr() as usize)?.0;
     let bytes = src.as_slice().len() as u32;
@@ -343,7 +343,7 @@ impl fmt::Display for DropInjection {
 }
 
 fn drop_trial<'a, const N: u8>(
-    channel: &mut Channel<N>,
+    channel: &mut rp1::DmaChannel<N>,
     (mut src, mut dst): Pair<'a>,
     wait: &mut WaitTimer,
     nonce: u32,
@@ -405,7 +405,7 @@ fn drop_trial<'a, const N: u8>(
 }
 
 fn quarantine_cancel<const N: u8>(
-    channel: &mut Channel<N>,
+    channel: &mut rp1::DmaChannel<N>,
     (mut src, mut dst): Pair<'_>,
     pool: &Pool<2>,
     wait: &mut WaitTimer,
@@ -444,7 +444,7 @@ fn quarantine_cancel<const N: u8>(
     if good { Ok(()) } else { Err(Error::Invalid) }
 }
 
-fn inject_bus_error(channel: &mut Channel<6>, nonce: u32) -> Result<(), Error> {
+fn inject_bus_error(channel: &mut rp1::DmaChannel<6>, nonce: u32) -> Result<(), Error> {
     // A read from an unmapped RP1 bus address cannot write outside the dedicated destination.
     // SAFETY: the destination occupies a private shared-SRAM static retired for the epoch.
     let dst = BusAddr::from_proc((&raw mut FAULT_DESTINATION) as usize)?;

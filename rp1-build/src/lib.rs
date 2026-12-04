@@ -841,9 +841,6 @@ fn resources(
         if let Some(safety) = &safety {
             s.push_str(&safety.fields[index].0);
         }
-        if dma_irq {
-            writeln!(s, "pub dma_irq: ::rp1_hal::dma::Irq<{index}>,")?;
-        }
         if let Some(pool) = dma_pool {
             writeln!(s, "pub dma_pool: ::rp1_hal::dma::Pool<{}>,", pool.slots)?;
         }
@@ -941,15 +938,6 @@ fn resources(
         }
         if let Some(alarm) = wait_alarm.filter(|_| !scmi_start) {
             writeln!(s, "wait_timer: {},", bind_wait_timer(alarm))?;
-        }
-        if dma_irq {
-            let irq = board::DMA_IRQ;
-            let owner = board::IrqOwner::Instance(rp1_proto::BlockId::Dma).source_type();
-            writeln!(
-                s,
-                "dma_irq: unsafe {{ ::rp1_hal::dma::Irq::__bind(\n\
-                    ::rp1_rt::interrupt::Binding::<::rp1_rt::interrupt::{owner}, {irq}, {index}>::new()) }},"
-            )?;
         }
         if dma_pool.is_some() {
             // SAFETY in the generated code: only the owning core's once-per-epoch
@@ -1219,72 +1207,52 @@ fn dma_resource(
     irq: bool,
 ) -> Result<(String, String, Vec<u8>)> {
     let ty = format!("Proc{core}Dma");
-    let irq_core = irq.then_some(core);
-    dma_channels(source, core, channels, &ty, false, irq_core)?;
-    if pio {
-        dma_channels(source, core, channels, &ty, true, irq_core)?;
-    }
-    Ok((
-        ty.clone(),
-        format!("{ty}(unsafe {{ ::rp1_hal::dma::Token::new() }})"),
-        Vec::new(),
-    ))
-}
-
-fn dma_channels(
-    source: &mut String,
-    core: usize,
-    channels: &[u8],
-    ty: &str,
-    pio: bool,
-    irq_core: Option<usize>,
-) -> Result<()> {
-    let (suffix, init) = if pio {
-        ("PioChannels", "init_pio")
+    let mode = if irq { "Irq" } else { "Polling" };
+    let gate = if pio {
+        ", ::rp1_hal::dma::PioRequests"
     } else {
-        ("Channels", "init")
+        ""
     };
-    let initialized = format!("{ty}{suffix}");
+    let mode_init = if irq {
+        let line = board::DMA_IRQ;
+        let owner = board::IrqOwner::Instance(rp1_proto::BlockId::Dma).source_type();
+        format!(
+            "::rp1_hal::dma::Irq::__bind(\
+            ::rp1_rt::interrupt::Binding::<::rp1_rt::interrupt::{owner}, {line}, {core}>::new())"
+        )
+    } else {
+        "::rp1_hal::dma::Polling::__new()".into()
+    };
+    let initialized = format!("{ty}Channels");
     writeln!(
         source,
-        "/// Initialized channels issued by the proc{core} DMA declaration.\n\
+        "/// Completion and request capabilities for the DMA owner on proc{core}.\n\
+         pub type DmaMode = ::rp1_hal::dma::{mode}<{core}{gate}>;\n\
+         /// DMA channel owned by proc{core}.\n\
+         pub type DmaChannel<const N: u8> = ::rp1_hal::dma::Channel<N, DmaMode>;\n\
+         /// Initialized channels issued by the proc{core} DMA declaration.\n\
          #[non_exhaustive]\npub struct {initialized} {{"
     )?;
-    let requests = match (pio, irq_core.is_some()) {
-        (true, _) => ", ::rp1_hal::dma::PioRequests",
-        (false, true) => ", ()",
-        (false, false) => "",
-    };
-    let controller_type = irq_core.map(|core| format!("<{core}>")).unwrap_or_default();
-    let channel_core = irq_core.map(|core| format!(", {core}")).unwrap_or_default();
     for n in channels {
-        writeln!(
-            source,
-            "pub ch{n}: ::rp1_hal::dma::Channel<{n}{requests}{channel_core}>,"
-        )?;
+        writeln!(source, "pub ch{n}: DmaChannel<{n}>,")?;
     }
     writeln!(
         source,
-        "_controller: ::rp1_hal::dma::Dma{controller_type},\n}}"
+        "_controller: ::rp1_hal::dma::Dma<DmaMode>,\n}}\n\
+         /// Controller owned by `proc{core}.dma`.\n\
+         pub struct {ty}(::rp1_hal::dma::Token<DmaMode>);"
     )?;
-    if !pio {
-        writeln!(
-            source,
-            "/// Controller owned by `proc{core}.dma`.\npub struct {ty}(::rp1_hal::dma::Token{controller_type});"
-        )?;
-    }
     writeln!(
         source,
         "impl {ty} {{\n\
-            pub fn {init}(self, clocks: &::rp1_hal::clocks::Clocks) -> ::core::result::Result<\
+            pub fn init(self, clocks: &::rp1_hal::clocks::Clocks) -> ::core::result::Result<\
                 {initialized}, ::rp1_hal::InitError<Self, ::rp1_hal::dma::Error>> {{\n\
                 #[allow(unused_mut)]\n\
                 let mut controller = self.0.init(clocks).map_err(|e| e.map_parts(Self))?;\n\
                 Ok({initialized} {{"
     )?;
-    let issue_channel = if pio { "__pio_channel" } else { "channel" };
     for n in channels {
-        writeln!(source, "ch{n}: unsafe {{ controller.{issue_channel}() }},")?;
+        writeln!(source, "ch{n}: unsafe {{ controller.channel() }},")?;
     }
     writeln!(
         source,
@@ -1326,7 +1294,8 @@ fn dma_channels(
                      Err(error) => Err(::rp1_hal::FreeError::new(self, error)),\n\
                  }}\n}}\n}}"
     )?;
-    Ok(())
+    let init = format!("{ty}(unsafe {{ ::rp1_hal::dma::Token::new({mode_init}) }})");
+    Ok((ty, init, Vec::new()))
 }
 
 #[cfg(test)]
@@ -1661,9 +1630,11 @@ mod tests {
             decl.dma_irq_fixture = Some(core);
             assert_ne!(decl.declaration_hash().unwrap(), baseline);
             let source = resources(&decl, &[], &decl.shm_layout().unwrap()).unwrap();
-            assert!(source.contains(&format!("pub dma_irq: ::rp1_hal::dma::Irq<{core}>")));
+            assert!(source.contains(&format!("pub type DmaMode = ::rp1_hal::dma::Irq<{core}>;")));
+            assert!(source.contains("::rp1_hal::dma::Token::new(::rp1_hal::dma::Irq::__bind("));
+            assert!(!source.contains("pub dma_irq:"));
             assert!(source.contains(&format!("crate::observe_irq(|| unsafe {{ ::rp1_hal::dma::Irq::<{core}>::__on_interrupt() }});")));
-            assert!(source.contains(&format!("pub ch0: ::rp1_hal::dma::Channel<0, (), {core}>,")));
+            assert!(source.contains("pub ch0: DmaChannel<0>,"));
             assert!(source.contains(&format!("__rp1_p{core}_DMA")));
             assert!(!source.contains(&format!("__rp1_p{}_DMA", 1 - core)));
             assert!(!source.contains("impl sealed::Admitted for DMA"));
@@ -1712,7 +1683,9 @@ mod tests {
         for core in 0..2 {
             let input = format!("[proc{core}]\nwait_timer='ALARM1'\ndma={{}}");
             let source = declare(&input).unwrap();
-            assert!(source.contains(&format!("pub dma_irq: ::rp1_hal::dma::Irq<{core}>")));
+            assert!(source.contains(&format!("pub type DmaMode = ::rp1_hal::dma::Irq<{core}>;")));
+            assert!(source.contains("::rp1_hal::dma::Token::new(::rp1_hal::dma::Irq::__bind("));
+            assert!(!source.contains("pub dma_irq:"));
             assert!(source.contains(&format!("__rp1_p{core}_DMA")));
             assert!(!source.contains(&format!("__rp1_p{}_DMA", 1 - core)));
             assert!(!source.contains("DMA_IRQ_FIXTURE"));
@@ -1738,7 +1711,10 @@ mod tests {
                 let source = declare(&polling).unwrap();
                 assert!(!source.contains("pub dma_irq:"));
                 assert!(!source.contains(&format!("__rp1_p{core}_DMA")));
-                assert!(source.contains("pub ch0: ::rp1_hal::dma::Channel<0>,"));
+                assert!(source.contains(&format!(
+                    "pub type DmaMode = ::rp1_hal::dma::Polling<{core}>;"
+                )));
+                assert!(source.contains("pub ch0: DmaChannel<0>,"));
             }
             assert!(declare(&format!("[proc{core}]\ndma={{irq=true}}")).is_err());
         }

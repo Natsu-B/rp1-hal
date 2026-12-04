@@ -7,13 +7,14 @@ use crate::dma::{
     pool,
     tests::{DisableStatus, Fake, TxQueue, reg, running},
 };
+use crate::dma::{Irq, Polling};
 use crate::timer::{Deadline, Instant};
 use core::{
     mem::{ManuallyDrop, forget},
     task::Poll,
 };
 
-fn channel() -> Channel<0, PioRequests> {
+fn channel() -> Channel<0, Polling<1, PioRequests>> {
     Channel {
         state: State::Idle,
         gate: PioRequests::new(),
@@ -21,7 +22,7 @@ fn channel() -> Channel<0, PioRequests> {
     }
 }
 
-fn irq_channel<const N: u8>() -> Channel<N, PioRequests, 0> {
+fn irq_channel<const N: u8>() -> Channel<N, Irq<0, PioRequests>> {
     Channel {
         state: State::Idle,
         gate: PioRequests::new(),
@@ -92,7 +93,7 @@ fn external_abort_ack_requires_pio_request_retirement() {
         Err(Error::Quarantined(int::CH_ABORTED))
     );
 
-    let mut memory = Channel::<0, ()> {
+    let mut memory = Channel::<0, Polling<1>> {
         state: State::Aborted,
         gate: (),
         _local: PhantomData,
@@ -324,7 +325,7 @@ fn a_refused_request_latch_disarms_the_channel() {
     let mut state = State::Idle;
     let block = endpoint(true, 0).block(BusAddr(BusAddr::SRAM), 4).unwrap();
     assert_eq!(
-        program_block::<0, _>(&mut io, 5, &mut state, block, Phase::RequestAck, |_| {
+        program_block::<Irq<0>, _>(&mut io, 5, &mut state, block, Phase::RequestAck, |_| {
             Err(Error::Recovering)
         }),
         Err(Error::Busy)
@@ -497,13 +498,12 @@ fn an_unadmitted_await_starts_no_request_ack() {
     let mut transfer = ManuallyDrop::new(transfer);
     io.stop(4, int::DMA_TFR_DONE);
     assert_eq!(
-        observe::<0>(&mut io, 4, transfer.raw.state, &mut 0),
+        observe::<Irq<0>>(&mut io, 4, transfer.raw.state, &mut 0),
         Some(Ok(()))
     );
     transfer.raw.result = Some(Ok(()));
-    let irq = Irq::<0>::for_test();
     let trace = record(Trace::default(), || {
-        let mut future = pin!(transfer.completed(&irq));
+        let mut future = pin!(transfer.completed());
         assert!(matches!(
             future
                 .as_mut()
@@ -515,7 +515,7 @@ fn an_unadmitted_await_starts_no_request_ack() {
     // The same await advances the retirement once it is admitted.
     let trace = record(Trace::default(), || {
         admit(|| {
-            let mut future = pin!(transfer.completed(&irq));
+            let mut future = pin!(transfer.completed());
             let _ = future
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()));
@@ -565,11 +565,38 @@ fn disable_requests(io: &Fake) -> usize {
         .count()
 }
 
+#[test]
+fn prefill_observes_tx_without_retiring_or_stopping() {
+    for (tx, empty, expected) in [
+        (true, false, Ok(())),
+        (true, true, Err(Error::Timeout)),
+        (false, false, Err(Error::Invalid)),
+    ] {
+        let mut ch = channel();
+        let mut io = fake();
+        let pool = pool::fake_pool::<1>();
+        let mut lease = pool.lease(0, 36).unwrap();
+        let mut held = false;
+        let transfer = ch
+            .start_pio(&mut io, &mut lease, &mut held, 8, endpoint(!tx, 0), None)
+            .unwrap();
+        let transfer = ManuallyDrop::new(transfer);
+        io.fstat_override = Some(if empty { tx_empty(0) } else { 0 });
+        let end = Deadline::at(Instant::from_ticks(io.now + 3));
+        io.writes.clear();
+
+        assert_eq!(transfer.prefill_accepted(&mut io, end), expected);
+        assert!(io.writes.is_empty());
+        assert_eq!(*transfer.raw.state, State::Active);
+        assert!(*transfer.fifo_held);
+    }
+}
+
 /// An RX transfer whose payload is done and whose request ACK has not completed.
 fn with_ack(
     io: &mut Fake,
     tx: bool,
-    run: impl FnOnce(&mut Fake, &mut PioTransfer<'_>),
+    run: impl FnOnce(&mut Fake, &mut PioTransfer<'_, Polling<1, PioRequests>>),
 ) -> (bool, bool) {
     io.accept_pio_request = false;
     let mut ch = channel();
@@ -1608,7 +1635,7 @@ fn prefills_are_checked_before_any_group_member_is_enabled() {
         let (mut a, mut b) = (atx.into_dma(a), btx.into_dma(b));
         let (mut ch0, mut ch1) = (
             channel(),
-            Channel::<1, PioRequests> {
+            Channel::<1, Polling<1, PioRequests>> {
                 state: State::Idle,
                 gate: PioRequests::new(),
                 _local: PhantomData,
