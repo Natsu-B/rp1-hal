@@ -149,7 +149,7 @@ between its two accesses under test (`gap_x_insn` / `gap_y_insn`) and X's measur
 |---|---|---|---|---|---|
 | SA (t2, fault) | MP_SA barrier | marker = k; DSB; CTRL = FORCE | reads CTRL and marker back to back until CTRL = FORCE | saw FORCE with marker ≠ k | 1 (DSB) / 0 |
 | | MP_SA_CTL control | marker = k; CTRL = FORCE | same | same | 0 / 0 |
-| | MP_SA_SWAP detector | CTRL = FORCE; marker = k | same | same | 0 / 0 |
+| | MP_SA_SWAP gap-0 row | CTRL = FORCE; marker = k | same | same | 0 / 0 |
 | AS (m3 → m5, PADS → CTRL) | MP_AS barrier | PADS = 0x57; CTRL = RUN; LDR CTRL; marker = k | reads marker, CTRL and PADS back to back until marker = k | saw the marker with CTRL ≠ RUN or PADS ≠ 0x57 | 1 (readback) / 0 |
 | | MP_AS_CTL control | no readback | same | same | 0 / 0 |
 | | MP_AS_SWAP detector | marker = k; PADS; CTRL | same | same | 0 / 0 |
@@ -159,10 +159,10 @@ between its two accesses under test (`gap_x_insn` / `gap_y_insn`) and X's measur
 | | MP_AF_SWAP detector | marker = k; CTRL; PADS | same | same | 0 / 0 |
 | R (m4 against t1 to t4) | R barrier | marker = k; DSB; CTRL = FORCE; LDR CTRL | CTRL = RUN; LDR CTRL; DSB; LDR marker | final CTRL = RUN and marker ≠ k | 1 / 2 (readback, DSB) |
 | | R_CTL control | no DSB | no readback, no DSB | same | 0 / 0 |
-| | R_SWAP detector | as R | LDR marker; CTRL = RUN; LDR CTRL (adjacent) | same | 1 / 0 |
-| | R_SWAP_GAP information | as R | LDR marker; 64 turns; CTRL = RUN | same (checks the classification) | 1 / 3 |
-| | R_SWAP_G16 information | as R | LDR marker; 16 turns; CTRL = RUN | same (resolution) | 1 / 3 |
-| SA and AF resolution | MP_SA_SWAP_G16 / _G64 information | CTRL = FORCE; 16 / 64 turns; marker = k | as MP_SA | same | 3 / 0 |
+| | R_SWAP gap-0 row | as R | LDR marker; CTRL = RUN; LDR CTRL (adjacent) | same | 1 / 0 |
+| | R_SWAP_GAP detector | as R | LDR marker; 64 turns; CTRL = RUN | same (checks the classification) | 1 / 3 |
+| | R_SWAP_G16 detector | as R | LDR marker; 16 turns; CTRL = RUN | same (resolution) | 1 / 3 |
+| SA detectors, AF resolution | MP_SA_SWAP_G16 / _G64 detector | CTRL = FORCE; 16 / 64 turns; marker = k | as MP_SA | same | 3 / 0 |
 | | MP_AF_SWAP_G16 / _G64 information | marker = k; 16 / 64 turns; CTRL = FORCE; PADS | as MP_AF | same | 3 / 0 |
 | EV (released by an event) | EV barrier | marker = k; DSB; CTRL = FORCE; LDR CTRL; flag = k; DSB; SEV | reads flag, CTRL and marker back to back until flag = k (WFE between polls) | saw the flag with CTRL ≠ FORCE or marker ≠ k | 1 / 0 |
 | | EV_CTL control | no DSB, no readback (also before SEV) | same | same | 0 / 0 |
@@ -206,8 +206,10 @@ In this order:
 1. **FALSIFIED**: a barrier row with ≥ 1 violation (even when other rows are missing). P2 =
    **FAIL**. The row prints the violations' phase range and first trial. A stale trial set-up
    (`setup` ≥ 1, a break of MP_AS with readback and DSB) is also P2 = FAIL.
-2. **MISSING**: a barrier, control or detector row of the shape, or the phase line of a barrier
-   or control row, is absent.
+2. **MISSING**: one of the shape's records is absent: the `S1P_ORDER` line of its barrier,
+   control and detector rows (for SA and R both gapped rows and the gap-0 row), the barrier's
+   outcome line (`S1P_ORDER_MP`, for R `S1P_ORDER_R`), or the `S1P_PHASE` line of its barrier
+   or control row.
 3. **INVALID**: a barrier row with lost ≥ 1 or too little outcome coverage (MP / EV: fewer than
    1,000 trials in which Y saw the state without the later store at least once; R: fewer than
    100 of any of fo, fn, un (every combination of landing order and overlap), or a final CTRL
@@ -238,8 +240,11 @@ In this order:
 5. **PROVEN**: all of the above passed, and **the control row shows ≥ 1 violation**.
 6. **UNPROVEN**: the control row shows no violation.
 
-P2 = PASS only when all 10 (5 shapes × 2 directions) are PROVEN. FALSIFIED or a stale set-up:
-FAIL. Anything else: UNPROVEN.
+P2 = PASS only when all 10 (5 shapes × 2 directions) are PROVEN, every row of §4.2
+(information rows included) has its `S1P_ORDER` line in both directions, and
+`S1P_ORDER_END … completed=1` is present. FALSIFIED, a stale set-up or an R readback counted
+in `rb_other`: FAIL. Anything else: UNPROVEN. The boot's result also turns a P2 PASS into
+UNPROVEN when `S1P_END` is missing or a client row has no `S1P_REPLY`.
 
 ### 4.4 Pins (which row drives what, and why it is safe)
 
