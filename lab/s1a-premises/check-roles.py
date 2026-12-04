@@ -6,7 +6,7 @@ usage: check-roles.py ELF [--objdump-text FILE]
 Every `s1p_*` role must (1) start with the same prologue as `s1p_nop` up to and including stamp 0
 (`ldr r12, [r7]`), so the phase is measured at the same point in every role, (2) have exactly the
 body below between stamp 0 and stamp 1 (`ldr r10, [r7]`), so the accesses under test are the
-adjacent instructions the HW-BOUNDS gaps state, (3) sit in ISRAM (0x1000_0000..0x1000_2000), and
+adjacent instructions HW-BOUNDS.md §4.2 states, (3) sit in ISRAM (0x1000_0000..0x1000_2000), and
 (4) have the table branch, the four sled entries and stamp 0 at word-aligned addresses, so every
 fine step costs the same fetch (a branch to a 32-bit instruction at an odd halfword costs one more).
 Prints ROLES_OK or the first difference and exits 1.

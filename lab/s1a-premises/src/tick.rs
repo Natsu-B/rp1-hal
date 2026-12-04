@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use rp1_hal::{clocks::Clocks, fugit::ExtU32, log, systick::SysTick};
 use rp1_rt::interrupt::{Line, Priority, priority::encode};
 
-/// RATE: period and window (HW-BOUNDS.md P1-RATE).
+/// RATE: period and window (HW-BOUNDS.md §2, row RATE).
 pub const RATE_PERIOD_US: u32 = 1_000;
 pub const RATE_WINDOW_US: u32 = 1_000_000;
 /// The other rows tick every 100 µs (20,000 cycles at 200 MHz).
@@ -165,7 +165,7 @@ pub fn group<const C: u8, const IRQ: u8>(
 ) -> Group {
     let mut g = Group { rows: 0, passed: 0 };
     let clk_hz = clocks.sys().raw();
-    // Cycles of clk_sys per µs; the bounds of HW-BOUNDS.md assume 200.
+    // Cycles of clk_sys per µs; the bounds of HW-BOUNDS.md §2 assume 200.
     let per_us = clk_hz / 1_000_000;
     line.disable();
     line.unpend();

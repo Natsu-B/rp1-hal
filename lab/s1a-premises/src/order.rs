@@ -21,7 +21,7 @@ use rp1_rt::shared;
 
 /// FUNCSEL SYS_RIO, OEOVER disable: an input.
 pub const NEUTRAL: u32 = 5 | 2 << 14;
-/// The FORCE word of design §5.4: FUNCSEL, OUTOVER low, OEOVER enable.
+/// The gate's FORCE word (docs/protocol.md §12): FUNCSEL, OUTOVER low, OEOVER enable.
 pub const FORCE: u32 = 5 | 2 << 12 | 3 << 14;
 /// The RUN word: FUNCSEL only (RIO OE is 0, so an input).
 pub const RUN: u32 = 5;
@@ -42,7 +42,7 @@ pub const REPS: u32 = 192;
 pub const POLL_MAX: u32 = 1024;
 /// After both cores reported a trial, before the coordinator reads the final words.
 pub const SETTLE: u32 = 200;
-/// Phase coverage (HW-BOUNDS.md): every 1-cycle bin of `d - c0` in [-WINDOW, WINDOW] must be
+/// Phase coverage (HW-BOUNDS.md §4.3): every 1-cycle bin of `d - c0` in [-WINDOW, WINDOW] must be
 /// hit at least `PHASE_MIN` times; the histogram spans [-SPAN, SPAN].
 pub const WINDOW: i32 = 200;
 pub const SPAN: i32 = 320;

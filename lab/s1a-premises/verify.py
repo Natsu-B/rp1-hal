@@ -45,7 +45,7 @@ from pathlib import Path
 
 CLK_HZ = 200_000_000
 PER_US = CLK_HZ // 1_000_000
-# P1 bounds (HW-BOUNDS.md, section P1).
+# P1 bounds (HW-BOUNDS.md §2).
 RATE_PERIOD_US = 1_000
 RATE_WINDOW_US = 1_000_000
 RATE_WINDOW_SLACK_US = 100
@@ -76,7 +76,7 @@ PHASE_MIN = 16
 SHAPES = {
     # shape: (barrier, control, detectors in order of the gap, gap-0 row for the resolution)
     # AS, AF, EV: the gap-0 reversal is the detector. SA, R: the gapped reversal that fired with
-    # the smallest gap (CR2 as accepted by review a51); the gap-0 row is reported and gives the
+    # the smallest gap (HW-BOUNDS.md §4.3); the gap-0 row is reported and gives the
     # resolution N: the difference of the smallest x_cyc (SA, gap in X) or y_cyc (R, gap in Y).
     "SA": ("MP_SA", "MP_SA_CTL", ("MP_SA_SWAP_G16", "MP_SA_SWAP_G64"), "MP_SA_SWAP"),
     "AS": ("MP_AS", "MP_AS_CTL", ("MP_AS_SWAP",), None),
@@ -296,7 +296,7 @@ DMESG_FAULT = r"Kernel panic|Oops:|SError|scmi.*(failed|timed out)|Timeout waiti
 
 
 def judge_scmi(log, lines, report):
-    """The SCMI line (HW-BOUNDS section 3): with a trace of every row, the transfer line (a)-(f);
+    """The SCMI line (HW-BOUNDS.md §3): with a trace of every row, the transfer line (a)-(f);
     without, the original line (each client read < 30 ms). Returns (verdict, line, wall_over_30ms)."""
     try:
         before, _ = status(log / "status-before.txt")
@@ -406,7 +406,7 @@ def judge_p2(lines, report):
                                   report, row=name, dir=d)
     present = {key: f for key, f in rows.items() if f is not None}
     setup = sum(num(f, "setup") for f in present.values())
-    # A readback of R that is neither FORCE nor RUN: H2 / H4 broken (review a51, section 4.3).
+    # A readback of R that is neither FORCE nor RUN: H2 / H4 broken (HW-BOUNDS.md §4.2).
     rb_other = sum(num(f, "rb_other") for f in extras.values() if f is not None and "rb_other" in f)
     for (name, d), f in present.items():
         extra = extras[name, d] or {}
