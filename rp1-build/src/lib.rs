@@ -236,15 +236,9 @@ fn configure_manifest(
     )?;
     fs::write(out.join("rp1.rs"), resources(&d, &artifacts.note, &shm)?)?;
     println!("cargo:rustc-check-cfg=cfg(feature, values(\"test-hooks\"))");
+    // rp1-rt's link.x and rp1-pac's irq.x are compiled into rp1-build (`generate_with_layout`),
+    // so a change to either rebuilds rp1-build and reruns this script.
     println!("cargo:rerun-if-changed={}", path.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir.join("../../rp1-rt/link.x").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest_dir.join("../../rp1-pac/irq.x").display()
-    );
     println!("cargo:rerun-if-env-changed=RP1_DTC");
     // A new commit changes the provenance record even when Cargo.toml stays identical.
     for p in git_watch_paths(&manifest_dir) {
