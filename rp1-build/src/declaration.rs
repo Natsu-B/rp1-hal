@@ -607,15 +607,15 @@ impl Declaration {
         }
         // The host interrupt's MSI-X vector is TIMER alarm 3's: an unmasked alarm 3 would hold
         // the vector's source high and swallow the pulses (`rp1_proto::irq`).
-        const TIMER0_VECTOR: u32 = 26;
-        const HOST_ALARM: u32 = rp1_proto::irq::VECTOR - TIMER0_VECTOR;
+        let host_alarm = crate::board::alarm_of_irq(rp1_proto::irq::VECTOR)
+            .ok_or("the host interrupt vector is no TIMER alarm's line")?;
         for (owner, core) in [("proc0", &self.proc0), ("proc1", &self.proc1)] {
-            let alarm = format!("timer.ALARM{HOST_ALARM}");
+            let alarm = format!("timer.ALARM{host_alarm}");
             if core.host_irq
                 && let Some(previous) = blocks.insert(alarm, format!("{owner}.host_irq"))
             {
                 return Err(format!(
-                    "E3: TIMER.ALARM{HOST_ALARM} is declared by {previous} but {owner}.host_irq owns it \
+                    "E3: TIMER.ALARM{host_alarm} is declared by {previous} but {owner}.host_irq owns it \
                      (its interrupt is the host interrupt's MSI-X vector)"
                 )
                 .into());

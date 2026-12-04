@@ -288,6 +288,22 @@ pub fn irq_routes_for(core: usize) -> impl Iterator<Item = &'static VerifiedIrq>
     irq_routes().filter(move |line| line.supports_core(core))
 }
 
+/// The IRQ line of TIMER alarm `alarm` on `core`.
+pub fn alarm_irq(core: usize, alarm: u8) -> crate::Result<u8> {
+    irq_routes_for(core)
+        .find(|route| matches!(route.owner, IrqOwner::Alarm(n) if n == alarm))
+        .map(|route| route.irq)
+        .ok_or_else(|| format!("TIMER.ALARM{alarm} has no IRQ route on proc{core}").into())
+}
+
+/// The TIMER alarm whose interrupt is IRQ line `irq`, if any.
+pub fn alarm_of_irq(irq: u32) -> Option<u8> {
+    irq_routes().find_map(|route| match route.owner {
+        IrqOwner::Alarm(alarm) if u32::from(route.irq) == irq => Some(alarm),
+        _ => None,
+    })
+}
+
 impl VerifiedIrq {
     pub(crate) fn supports_core(&self, core: usize) -> bool {
         core < 2 && self.cores & (1 << core) != 0

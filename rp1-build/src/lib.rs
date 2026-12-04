@@ -880,16 +880,16 @@ fn resources(
         };
         // proc1's SCMI start bounds its waits with proc1's wait timer, before `main` has it.
         let scmi_start = index == 1 && d.scmi_core() == 1;
-        let bind_wait_timer = |alarm: u8| {
-            format!(
+        let bind_wait_timer = |alarm: u8| -> Result<String> {
+            Ok(format!(
                 "unsafe {{ ::rp1_hal::timer::WaitTimer::__bind::<{alarm}, {}, {index}>(\n\
                     ::rp1_hal::timer::Alarm::new(), ::rp1_rt::interrupt::Binding::new()) }}",
-                26 + alarm
-            )
+                board::alarm_irq(index, alarm)?
+            ))
         };
         let early_wait_timer = match wait_alarm {
             Some(alarm) if scmi_start => {
-                format!("let mut wait_timer = {};\n", bind_wait_timer(alarm))
+                format!("let mut wait_timer = {};\n", bind_wait_timer(alarm)?)
             }
             _ => String::new(),
         };
@@ -931,7 +931,7 @@ fn resources(
             s.push_str(&safety.fields[index].1);
         }
         if let Some(alarm) = wait_alarm.filter(|_| !scmi_start) {
-            writeln!(s, "wait_timer: {},", bind_wait_timer(alarm))?;
+            writeln!(s, "wait_timer: {},", bind_wait_timer(alarm)?)?;
         }
         if dma_pool.is_some() {
             // SAFETY in the generated code: only the owning core's once-per-epoch
@@ -1368,7 +1368,7 @@ mod tests {
                 );
                 assert!(source.contains(&format!(
                     "pub type TIMER_{alarm} = ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::AlarmIrq<{alarm}>, {}, {core}>;",
-                    26 + alarm
+                    board::alarm_irq(core, alarm).unwrap()
                 )));
                 assert_eq!(irq_fields(&source, 1 - core), "");
             }

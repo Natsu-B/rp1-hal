@@ -57,7 +57,7 @@ impl WaitTimer {
         _alarm: Alarm<N>,
         irq: Binding<AlarmIrq<N>, IRQ, CORE>,
     ) -> Self {
-        const { assert!(IRQ == 26 + N && N < 4 && CORE < 2) };
+        const { assert!(IRQ == rp1_pac::Interrupt::TIMER_0 as u8 + N && N < 4 && CORE < 2) };
         Self {
             alarm: N,
             clean: false,

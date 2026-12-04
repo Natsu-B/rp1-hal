@@ -734,10 +734,7 @@ fn check_scmi_wait_alarms(
             )
             .into());
         }
-        let irq = board::irq_routes_for(core)
-            .find(|route| matches!(route.owner, IrqOwner::Alarm(n) if n == alarm))
-            .ok_or("SCMI wait timer has no IRQ route")?
-            .irq;
+        let irq = board::alarm_irq(core, alarm)?;
         let vector = u64::from(word(vectors, core * 512 + (16 + usize::from(irq)) * 4)? & !1);
         let dispatcher = board::scmi_wait_dispatcher(core, alarm);
         let installed = vector != default
