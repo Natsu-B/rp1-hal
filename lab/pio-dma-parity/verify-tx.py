@@ -17,7 +17,15 @@ ABORTED = 1 << 31
 FALL = 1 << 20
 WORDS = (1, 7, 8, 9, 257)
 MATRIX_RECORDS = 600
-DECAY_LIMITS = (15, 6)
+# A disconnected pulse's decay: from the open-drain release until the pad reads its pull's level
+# (µs). Each run calibrates it with 16 pulses per pull and allows the calibration's maximum +
+# DECAY_MARGIN_US; an allowance above CALIBRATION_MAX_US fails the run.
+DECAY_MARGIN_US = 2
+CALIBRATION_MAX_US = 20
+# The allowance is capped per pull (index `up`: pull-down, pull-up). Observed + margin, not
+# derived from the pad: at most 13 µs with pull-down and 4 µs with pull-up on this fixture (HW,
+# 2026-11-29, 64 full split-FIFO stops during a high GPIO12 pulse; docs/dma.md), + 2 µs.
+DECAY_LIMITS = (13 + DECAY_MARGIN_US, 4 + DECAY_MARGIN_US)
 
 
 def matrix_checksum(payload):
@@ -126,8 +134,8 @@ def verify(disconnect, matrix):
         for up in (0, 1):
             calibration = [pulses.pop((run, "cal", up, i)) for i in range(16)]
             measured = [check_pulse(row, up) for row in calibration]
-            calibration_limit = max(measured) + 2
-            assert calibration_limit <= 20, (run, up, measured)
+            calibration_limit = max(measured) + DECAY_MARGIN_US
+            assert calibration_limit <= CALIBRATION_MAX_US, (run, up, measured)
             limit = min(calibration_limit, DECAY_LIMITS[up])
             brackets = [elapsed(row["od_lo"], row["od_hi"]) for row in calibration]
             widths, decay, pulls = [], [], []

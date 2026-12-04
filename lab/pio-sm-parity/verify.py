@@ -6,7 +6,9 @@ import re
 import sys
 
 
-# Delay from OE deassertion to the GPIO22 input threshold, including fixture uncertainty.
+# From OE deassertion until GPIO22's weak pull-down discharges the loopback below the input
+# threshold: the firmware's PINDIRS_DECAY_NS (src/wave.rs, which gives its source: observed +
+# margin). lab/test_verify_pio_sm.py keeps the two equal.
 PINDIRS_DECAY_NS = (7_000, 12_000)
 
 # (pulse count, divider INT:FRAC, cycles, drive ns, nominal period ns,

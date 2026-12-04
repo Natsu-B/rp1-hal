@@ -74,7 +74,11 @@ struct Case {
     sum_high_us: u32,
 }
 
-// Delay from OE deassertion to the GPIO22 input threshold, including fixture uncertainty.
+// From OE deassertion until GPIO22's weak pull-down discharges the loopback below the input
+// threshold. Observed + margin, not derived from the pad: 9.1 to 9.7 µs on this fixture (HW,
+// 2026-11-28, gate B and gate C counted boots, high 49.1 to 49.7 µs for a 40 µs drive), and
+// about 2 µs on either side. verify.py holds the same pair; lab/test_verify_pio_sm.py keeps them
+// equal.
 const PINDIRS_DECAY_NS: (u32, u32) = (7_000, 12_000);
 
 const CASES: [Case; 7] = [
