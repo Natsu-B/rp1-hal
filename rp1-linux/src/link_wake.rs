@@ -15,7 +15,7 @@ use std::{
     cell::{Cell, RefCell},
     os::fd::{AsFd, AsRawFd},
     rc::Rc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 type Live<S> = Box<dyn Fn() -> std::result::Result<S, SessionError>>;
@@ -39,10 +39,7 @@ impl Profile {
         })
     }
 
-    pub(crate) fn ready(&self, fw: &Firmware, timeout: Duration) -> Result<Session> {
-        let end = Instant::now()
-            .checked_add(timeout)
-            .ok_or(Error::InvalidDeadline)?;
+    pub(crate) fn ready(&self, fw: &Firmware, end: Instant) -> Result<Session> {
         let listener = Rc::new(Listener::open()?);
         let (scope, caps) = self.startup(&fw.link, &listener, end, |pin| Doorbell::open(0, pin))?;
         let session = Session::open(&fw.note, &fw.area, &fw.link, scope, caps, listener)?;

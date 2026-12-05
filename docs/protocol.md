@@ -310,11 +310,15 @@ WaitSet は対象の端点（RX のデータ、または credit の空き）の 
 
 | 呼び出し | 期限で条件が成り立たない | 期限で ready だが count が無い |
 |---|---|---|
-| `RingRx::wait` / `wait_until`、`Firmware::wait_any` / `wait_any_until`、`WaitSet::wait_until`、IRQ の `RingTx::wait_writable` / `wait_writable_until` | `Err(Timeout)` | arm した後の期限の走査なら `Err(NotifyLost)`（データ・空きは残る） |
+| `RingRx::wait` / `wait_until`、`Firmware::wait_any` / `wait_any_until`、`WaitSet::wait` / `wait_until`、IRQ の `RingTx::wait_writable` / `wait_writable_until` | `Err(Timeout)` | arm した後の期限の走査なら `Err(NotifyLost)`（データ・空きは残る） |
 | `RingTx::send_until` | `Err(Timeout)`。期限の時点で初めて空きが見えた場合も `Timeout` で、値は送らない | 同上 |
 | `RingRx::recv` / `recv_until`、`recv_into` / `recv_into_until` | `Err(Timeout)` | データを返す |
 | `Client::call` / `call_until` | `Err(Timeout)` | 返信を返す |
 | 明示 `poll` のリングの待ち | 同上 | count を使わないので `NotifyLost` は無い |
+| `Firmware::wait_ready` / `wait_ready_until` | `Err(Timeout)` | §4.1 |
+
+外部の poll ループは `WaitSet::prepare(end)` で準備し（すでに ready ならそこで返る）、`as_fd` を poll して `dispatch` を呼ぶ。
+`send_until` は、空きが無ければすぐ `Full` を返す `send` に期限を付けたもの（`send` は期限を取らない）。
 
 count が期限後に届く場合もある。進捗が見えない場合は `Timeout`。owner が終端を書かずに停止した
 場合も含む。有限時間での停止検知には `Monitor` の heartbeat または独立 supervisor を使う。
@@ -587,7 +591,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Proto(..)` | 上の `rp1_proto::Error`（`Lost` を除く） |
 | `Lost(n)` | overwrite リングで n 件が上書きされた。次の読み出しはその後から続く |
 | `Timeout` | 期限までに進捗が見えなかった。`send_until` では値は送られていない。締切を過ぎた `call` は要求を送らない |
-| `NotifyLost` | readiness 待ち（`wait`、`wait_any`、`WaitSet::wait_until`、IRQ の `wait_writable` / `send_until`。それぞれ `_until` 形も）で、arm 後の期限の走査でデータか空きが見えたが count が届いていない。データ・空きは残る。データを返す受信（`recv`・`recv_into`）と RPC は返さない。`wait_ready` でも起こる（§4.1） |
+| `NotifyLost` | readiness 待ち（`wait`、`wait_any`、`WaitSet::wait`、IRQ の `wait_writable` / `send_until`。それぞれ `_until` 形も）で、arm 後の期限の走査でデータか空きが見えたが count が届いていない。データ・空きは残る。データを返す受信（`recv`・`recv_into`）と RPC は返さない。`wait_ready` でも起こる（§4.1） |
 | `InvalidDeadline` | timeout を単調時計の期限として表せない |
 | `Unsupported` | ファームか端点がその待機・capability を持たない |
 | `NoSharedMemory` | NOTE が共有メモリを宣言していない |

@@ -12,7 +12,8 @@ STATIC
   | `rx.recv(Some(t))` returning `Ok(None)` at the deadline | `rx.recv(t)` / `rx.recv_until(end)` returning `Err(Timeout)` |
   | `rx.recv_into(out, Some(t))` returning `Ok(0)` | `rx.recv_into(out, t)` / `recv_into_until(out, end)`, `Err(Timeout)` |
   | `rx.wait_for(Some(t))` returning `Ok(false)` | `rx.wait(t)`, `Err(Timeout)` |
-  | `rx.wait(end)`, `channel.wait(end)`, `wait_set.wait(end)` | `wait_until(end)` |
+  | `rx.wait(end)`, `channel.wait(end)`, `wait_set.wait(end)` | `wait_until(end)` (`wait(t)` takes a `Duration`) |
+  | `fw.wait_ready(t)` | unchanged; `fw.wait_ready_until(end)` added |
   | `fw.wait_any(eps, end)` | `fw.wait_any_until(eps, end)` (`fw.wait_any(eps, t)` takes a `Duration`) |
   | `fw.wait_any_for(eps, Some(t))` returning `Ok(false)` | `fw.wait_any(eps, t)`, `Err(Timeout)`; data without its count is `Err(NotifyLost)` |
   | `tx.wait_writable(end)` | `tx.wait_writable_until(end)` (`wait_writable(t)` takes a `Duration`) |
@@ -435,9 +436,10 @@ dispatch.
 
 **STATIC · 2026-11-27.** The Linux receiver and RPC client share one
 exclusive nonblocking UIO listener. The listener is acquired at
-`wait_ready`. A competing session returns `Busy`. Relative waits accept
-`None` to block indefinitely without a timer on IRQ rings. Explicit wait
-methods accept a monotonic absolute deadline.
+`wait_ready`. A competing session returns `Busy`. At the time, relative
+waits accepted `None` to block indefinitely; that was removed later (see the
+timeout convention above). Explicit wait methods accept a monotonic absolute
+deadline.
 A WaitSet can take a
 confirmed disconnect from an independent supervisor and invalidate the
 session with `PeerDown(Supervisor)`.
@@ -454,9 +456,9 @@ if rx.wait(Some(budget))? {
 
 ```rust,ignore
 let end = Instant::now() + budget;
-rx.wait(end)?;
+rx.wait_until(end)?;
 consume(&mut rx)?;
-let index = fw.wait_any(&mut [&mut a, &mut b], end)?;
+let index = fw.wait_any_until(&mut [&mut a, &mut b], end)?;
 ```
 
 For a camera fd alongside the link, use level-triggered polling. Dispatch

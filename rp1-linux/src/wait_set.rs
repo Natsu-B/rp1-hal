@@ -144,7 +144,10 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         self.wake().listener.as_fd()
     }
 
-    /// Start a fresh wait. A ready return requires no external poll.
+    /// Set up a wait for an external poll loop: arm every endpoint and return `Ready` if one
+    /// is already ready (no poll needed), or `Armed`. Then poll [`WaitSet::as_fd`] and call
+    /// [`WaitSet::dispatch`] until it returns `Ready` or an error; `end` is the deadline the
+    /// dispatch checks. [`WaitSet::wait_until`] does all of this with ppoll.
     pub fn prepare(&mut self, end: Instant) -> Result<WaitState> {
         self.prepare_wait(Some(end), true)
     }
@@ -243,6 +246,11 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
             None if expired => Err(Error::Timeout),
             None => Ok(WaitState::Armed),
         }
+    }
+
+    /// [`WaitSet::wait_until`] `now + timeout`.
+    pub fn wait(&mut self, timeout: Duration) -> Result<usize> {
+        self.wait_until(crate::deadline(timeout)?)
     }
 
     /// Block with ppoll and retain the same deadline across spurious wakes and signals.

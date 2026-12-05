@@ -301,12 +301,17 @@ impl Firmware {
     /// calls check the existing session. A restart requires a new `Firmware`
     /// after its old writers have quiesced.
     pub fn wait_ready(&self, timeout: Duration) -> Result<u32> {
+        self.wait_ready_until(deadline(timeout)?)
+    }
+    /// [`Firmware::wait_ready`] with an absolute deadline, so one `end` can bound startup and
+    /// the waits after it.
+    pub fn wait_ready_until(&self, end: Instant) -> Result<u32> {
         if let Some(session) = self.session.borrow().as_ref() {
             session.check()?;
             return session.generation();
         }
         let profile = self.profile.as_ref().ok_or(Error::NoSharedMemory)?;
-        let session = profile.ready(self, timeout)?;
+        let session = profile.ready(self, end)?;
         let generation = session.generation()?;
         *self.session.borrow_mut() = Some(Rc::new(session));
         Ok(generation)

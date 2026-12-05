@@ -112,7 +112,8 @@ impl<Tx: Message, Rx: Message> Channel<Tx, Rx> {
         self.tx.wait_writable_until(end)
     }
 
-    /// Publish one message, waiting for space until an absolute deadline.
+    /// Publish one message, waiting for space until an absolute deadline: the bounded
+    /// companion of the immediate `send`, which returns `Full` at once.
     /// A slot first usable at the deadline returns a timeout and leaves the message unsent.
     pub fn send_until(&mut self, value: &Tx, end: Instant) -> Result<()> {
         self.tx.send_until(value, end)
