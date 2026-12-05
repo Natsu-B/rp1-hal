@@ -1,6 +1,6 @@
-//! Linux -> RP1 notification against lab/irq-proof: Linux sends, the doorbell handler of the
-//! ring's core drains (its budget per entry, raising the doorbell again on `More`) and checks
-//! every message.
+//! Linux -> RP1 notification against lab/irq-proof: Linux sends, and the doorbell handler of
+//! the ring's core acknowledges the force and wakes its thread. The thread drains (its budget
+//! per pass, raising the doorbell again on `More`) and checks every message.
 //!
 //! - `down-irq [--max N] [--burst N] [count]`: ring `down1`, proc1, doorbell GPIO27. Prints
 //!   `DOWNIRQ ...` and `DOWNIRQ_PASS`; with a budget below the burst (the handler must run out
@@ -17,9 +17,9 @@
 //! - `down0-irq [--max N] [--burst N] [count]`: ring `down0`, proc0, doorbell GPIO26, as above
 //!   with `DOWN0IRQ`.
 //! - `controls`: the two record-only control runs on `down1`, `CONTROL_J1` (this writer skips
-//!   the readback before it looks at the reader) and `CONTROL_J2` (the handler skips the
-//!   readback of its arm). A stall is expected to be possible there; each is counted and
-//!   recovered by the next send with the readback.
+//!   the readback before it looks at the reader) and `CONTROL_J2` (the reader's drain
+//!   publishes its credit, then skips the readback of its arm). A stall is expected to be
+//!   possible there; each is counted and recovered by the next send with the readback.
 //!
 //! A stall: the ring holds messages and the reader's `tail` has not moved for [`STALL`]
 //! (1 s). The reader has no timed re-check, so a lost doorbell stops it for good; a stall

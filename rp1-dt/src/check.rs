@@ -69,7 +69,7 @@ const PIO_BLOCK: u16 = rp1_proto::BlockId::Pio as u16;
 /// between the note's OWNERSHIP/SHM records and what Linux would see in `dtb`.
 /// An empty list means no conflict was found; a missing board-table label fails closed.
 pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
-    use rp1_proto::note::{self, Note, ShmArea, ShmRegion};
+    use rp1_proto::note::{self, Note, ShmRegion};
     let parsed = Note::parse(note).map_err(|e| format!("note: {e:?}"))?;
     let mut bad = Vec::new();
 
@@ -134,76 +134,70 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
     bad.extend(conflicts.nodes.into_values().flatten());
 
     // Shared-memory reservation: exactly the note's area, overlapping nothing else.
-    let area = parsed
-        .get(note::SHM_AREA)
-        .map(|r| ShmArea::parse(r.value))
-        .transpose()
-        .map_err(|e| format!("SHM_AREA: {e:?}"))?;
-    if let Some(area) = area {
-        let (start, end) = (area.phys, area.phys + u64::from(area.size));
-        let reserved = fdt
-            .find("/reserved-memory")
-            .ok_or("DTB has no /reserved-memory")?;
-        let mut own_node = false;
-        for &c in &fdt.nodes[reserved].children {
-            if !fdt.enabled(c) {
-                continue;
-            }
-            for (a, s) in fdt.reg(c)? {
-                if fdt.nodes[c].name.starts_with("rp1-shm@") {
-                    if (a, s) == (start, area.size.into()) && fdt.prop(c, "no-map").is_some() {
-                        own_node = true;
-                    } else {
-                        bad.push(format!(
-                            "{} is {a:#x}+{s:#x} (no-map {}), note wants {start:#x}+{:#x} no-map",
-                            fdt.path(c),
-                            fdt.prop(c, "no-map").is_some(),
-                            area.size
-                        ));
-                    }
-                } else if a < end && a.saturating_add(s) > start {
+    let area = parsed.shm_area();
+    let (start, end) = (area.phys, area.phys + u64::from(area.size));
+    let reserved = fdt
+        .find("/reserved-memory")
+        .ok_or("DTB has no /reserved-memory")?;
+    let mut own_node = false;
+    for &c in &fdt.nodes[reserved].children {
+        if !fdt.enabled(c) {
+            continue;
+        }
+        for (a, s) in fdt.reg(c)? {
+            if fdt.nodes[c].name.starts_with("rp1-shm@") {
+                if (a, s) == (start, area.size.into()) && fdt.prop(c, "no-map").is_some() {
+                    own_node = true;
+                } else {
                     bad.push(format!(
-                        "{} {a:#x}+{s:#x} overlaps the RP1 shared memory {start:#x}..{end:#x}",
-                        fdt.path(c)
+                        "{} is {a:#x}+{s:#x} (no-map {}), note wants {start:#x}+{:#x} no-map",
+                        fdt.path(c),
+                        fdt.prop(c, "no-map").is_some(),
+                        area.size
                     ));
                 }
+            } else if a < end && a.saturating_add(s) > start {
+                bad.push(format!(
+                    "{} {a:#x}+{s:#x} overlaps the RP1 shared memory {start:#x}..{end:#x}",
+                    fdt.path(c)
+                ));
             }
         }
-        if !own_node {
+    }
+    if !own_node {
+        bad.push(format!(
+            "no enabled no-map rp1-shm reservation at {start:#x}"
+        ));
+    }
+    for (a, s) in &fdt.memreserve {
+        if *a < end && a.saturating_add(*s) > start {
             bad.push(format!(
-                "no enabled no-map rp1-shm reservation at {start:#x}"
+                "/memreserve/ {a:#x}+{s:#x} overlaps the RP1 shared memory"
             ));
         }
-        for (a, s) in &fdt.memreserve {
-            if *a < end && a.saturating_add(*s) > start {
-                bad.push(format!(
-                    "/memreserve/ {a:#x}+{s:#x} overlaps the RP1 shared memory"
-                ));
-            }
-        }
-        // Every per-region UIO node must expose exactly its note region.
-        for r in parsed
-            .records()
-            .filter_map(core::result::Result::ok)
-            .filter(|r| r.kind == note::SHM_REGION)
-        {
-            let region = ShmRegion::parse(r.value).map_err(|e| format!("SHM_REGION: {e:?}"))?;
-            let name = region.name;
-            let want = (
-                start + u64::from(region.ddr_offset),
-                u64::from(region.ddr_len),
-            );
-            let found: Vec<_> = (0..fdt.nodes.len())
-                .filter(|n| {
-                    fdt.enabled(*n) && fdt.strings(*n, "linux,uio-name") == [format!("rp1:{name}")]
-                })
-                .collect();
-            if found.len() != 1 || fdt.reg(found[0])? != [want] {
-                bad.push(format!(
-                    "UIO rp1:{name} must be one enabled node with reg {:#x}+{:#x}",
-                    want.0, want.1
-                ));
-            }
+    }
+    // Every per-region UIO node must expose exactly its note region.
+    for r in parsed
+        .records()
+        .filter_map(core::result::Result::ok)
+        .filter(|r| r.kind == note::SHM_REGION)
+    {
+        let region = ShmRegion::parse(r.value).map_err(|e| format!("SHM_REGION: {e:?}"))?;
+        let name = region.name;
+        let want = (
+            start + u64::from(region.ddr_offset),
+            u64::from(region.ddr_len),
+        );
+        let found: Vec<_> = (0..fdt.nodes.len())
+            .filter(|n| {
+                fdt.enabled(*n) && fdt.strings(*n, "linux,uio-name") == [format!("rp1:{name}")]
+            })
+            .collect();
+        if found.len() != 1 || fdt.reg(found[0])? != [want] {
+            bad.push(format!(
+                "UIO rp1:{name} must be one enabled node with reg {:#x}+{:#x}",
+                want.0, want.1
+            ));
         }
     }
     Ok(bad)

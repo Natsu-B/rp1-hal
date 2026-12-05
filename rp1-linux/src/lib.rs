@@ -1,7 +1,7 @@
 //! Uncached UIO mappings. Only aligned volatile words ever touch Device memory.
 use rp1_proto::{
     self as proto, Message, barrier,
-    note::{LINK, Link, Note, SHM_AREA, SHM_REGION, ShmArea, ShmKind, ShmRegion, Writer},
+    note::{LINK, Link, Note, SHM_REGION, ShmArea, ShmKind, ShmRegion, Writer},
     shm, uio,
 };
 use sha2::{Digest, Sha256};
@@ -274,7 +274,7 @@ impl Firmware {
             .get(proto::note::LINK_WAKE)
             .map(|record| link_wake::Profile::open(proto::note::LinkWake::parse(record.value)?))
             .transpose()?;
-        let area = ShmArea::parse(parsed.get(SHM_AREA).ok_or(proto::Error::Invalid)?.value)?;
+        let area = parsed.shm_area();
         let link = Mapping::link(Access::Shared)?;
         let magic = link.read(proto::link::HANDOFF_MAGIC);
         if magic == u32::MAX {
@@ -997,6 +997,7 @@ impl<T: Message> BlockMap<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proto::note::SHM_AREA;
     use std::os::{
         fd::OwnedFd,
         unix::{fs::PermissionsExt, net::UnixStream},

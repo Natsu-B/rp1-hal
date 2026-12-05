@@ -345,7 +345,7 @@ mod direct {
 
     #[test]
     fn ready_first_burst_and_masked_replay() {
-        for legacy_pulse in [false, true] {
+        for extra_pulse in [false, true] {
             let direct = Direct::new();
             let mut client = direct.open().unwrap();
             direct.hook(move |link, _, vector, requests, replies| {
@@ -353,7 +353,7 @@ mod direct {
                 assert!(requested);
                 replies.push(&value).unwrap();
                 assert_eq!(link.read(UP + RX_WAIT) & 1, 0);
-                if legacy_pulse {
+                if extra_pulse {
                     vector.pulse();
                 }
             });
@@ -362,7 +362,7 @@ mod direct {
             }
             fake_doorbell::clear_hook();
             assert_eq!(client.wait_stats(), Default::default());
-            assert_eq!(direct.vector.borrow().pending, legacy_pulse);
+            assert_eq!(direct.vector.borrow().pending, extra_pulse);
 
             let channel = anon(4096);
             let mut region =
@@ -383,14 +383,14 @@ mod direct {
                 WaitState::Armed
             );
             direct.vector.borrow_mut().sync_enable();
-            if legacy_pulse {
+            if extra_pulse {
                 assert_eq!(wait.dispatch(libc::POLLIN).unwrap(), WaitState::Armed);
             }
             drop(wait);
-            assert_eq!(rx.wait_stats().woken, u64::from(legacy_pulse));
+            assert_eq!(rx.wait_stats().woken, u64::from(extra_pulse));
             assert_eq!(
                 direct.vector.borrow().deliveries,
-                if legacy_pulse { 2 } else { 0 }
+                if extra_pulse { 2 } else { 0 }
             );
             assert_eq!(rx.try_recv().unwrap(), None);
         }

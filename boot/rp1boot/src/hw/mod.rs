@@ -189,19 +189,13 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
             elf.entry()
         ));
     }
-    let area = parsed
-        .get(note::SHM_AREA)
-        .map(|r| note::ShmArea::parse(r.value))
-        .transpose()
-        .map_err(|_| "bad SHM_AREA")?;
+    let area = parsed.shm_area();
     log!(
-        "rp1.elf {} B: note v{} ok, entry={entry_pc:#x} sp={entry_sp:#x} shm={}",
+        "rp1.elf {} B: note v{} ok, entry={entry_pc:#x} sp={entry_sp:#x} shm={:#x}+{:#x}",
         fw.len(),
         parsed.version(),
-        area.map_or(String::from("none"), |a| format!(
-            "{:#x}+{:#x}",
-            a.phys, a.size
-        ))
+        area.phys,
+        area.size
     );
 
     // 4. Overlay last (after config.txt's), then resolve RP1 ownership against Linux: disable
@@ -281,9 +275,11 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
         Range::from_size("firmware DTB", dtb_addr as u64, dtb_len)?,
         Range::from_size("final DTB", DTB_OUT, out.len() as u64)?,
     ]);
-    if let Some(a) = area {
-        ranges.push(Range::from_size("rp1 shm", a.phys, u64::from(a.size))?);
-    }
+    ranges.push(Range::from_size(
+        "rp1 shm",
+        area.phys,
+        u64::from(area.size),
+    )?);
     let mut memory = Vec::new();
     for n in 0..fdt.nodes.len() {
         if fdt.enabled(n)
@@ -331,7 +327,7 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
     // 6. RP1: reset into the bootrom, load the image, handoff word, start (PoC sequence).
     let image = elf.image(rp1_proto::SRAM_START, RP1_IMAGE_MAX)?;
     let t = cpu::ms();
-    rp1::boot(&image, entry_pc, entry_sp, area.as_ref())?;
+    rp1::boot(&image, entry_pc, entry_sp, &area)?;
     log!(
         "RP1 started: {} B over I2C in {} ms",
         image.len(),

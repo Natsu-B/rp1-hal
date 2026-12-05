@@ -408,7 +408,7 @@ pub mod rp1 {
 `Proc0Resources` だけが `proc1: rp1_rt::Proc1Launcher` と、`clock.authority = "rp1"` のときの
 `platform: rp1_hal::platform::Token<C>`（`C` は SCMI の担当コア `rp1_rt::Proc0` / `rp1_rt::Proc1`、§1.3.3）を持つ。
 `services.scmi.core = "proc1"` のときだけ `Proc1Resources` に `scmi` が入る。宣言が空でも `ProcNIrq` と `irq` フィールドは生成する。
-`host_irq = true` のコアには `host_irq: rp1_link::notify::HostIrq` が、`doorbell = N` のコアには
+`host_irq = true` のコアには `host_irq: rp1_link::notify::VectorOwner` が、`doorbell = N` のコアには
 `doorbell: rp1::DoorbellK`（`rp1_link::notify::Doorbell<N, K>` の別名）と `p.irq.IO_BANK0` が入る。
 `p.link.try_open()` が作る端点の型は `notify` で決まる（protocol.md §3）。
 `platform` は生成される `rp1::platform::prepare(&mut core, p.platform)` に渡す。これがクロック・Linux 側ブロック・

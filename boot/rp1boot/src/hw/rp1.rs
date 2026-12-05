@@ -150,7 +150,7 @@ fn run_pin(high: bool) {
     );
 }
 
-pub fn boot(image: &[u8], entry: u32, stack: u32, area: Option<&ShmArea>) -> Result<()> {
+pub fn boot(image: &[u8], entry: u32, stack: u32, area: &ShmArea) -> Result<()> {
     setup_i2c();
     run_pin(false);
     cpu::delay_us(50_000);
@@ -187,22 +187,23 @@ pub fn boot(image: &[u8], entry: u32, stack: u32, area: Option<&ShmArea>) -> Res
         write_mem(rp1_proto::SRAM_START + (i * CHUNK) as u32, chunk)
             .map_err(|e| format!("RP1 image write at +{:#x}: {e}", i * CHUNK))?;
     }
-    if let Some(a) = area {
-        // Handoff words (rp1_proto::link): clear the first 64 bytes, then PA/size, magic last.
-        let base = a.handoff;
-        for off in (0..64).step_by(4) {
-            write32(base + off, 0)?;
-        }
-        write32(base + link::HANDOFF_PHYS_LOW as u32, a.phys as u32)?;
-        write32(base + link::HANDOFF_PHYS_HIGH as u32, (a.phys >> 32) as u32)?;
-        write32(base + link::HANDOFF_SIZE as u32, a.size)?;
-        write32(base + link::HANDOFF_MAGIC as u32, link::MAGIC)?;
-        log!(
-            "handoff at {base:#x}: shm phys={:#x} size={:#x}",
-            a.phys,
-            a.size
-        );
+    // Handoff words (rp1_proto::link): clear the first 64 bytes, then PA/size, magic last.
+    let base = area.handoff;
+    for off in (0..64).step_by(4) {
+        write32(base + off, 0)?;
     }
+    write32(base + link::HANDOFF_PHYS_LOW as u32, area.phys as u32)?;
+    write32(
+        base + link::HANDOFF_PHYS_HIGH as u32,
+        (area.phys >> 32) as u32,
+    )?;
+    write32(base + link::HANDOFF_SIZE as u32, area.size)?;
+    write32(base + link::HANDOFF_MAGIC as u32, link::MAGIC)?;
+    log!(
+        "handoff at {base:#x}: shm phys={:#x} size={:#x}",
+        area.phys,
+        area.size
+    );
     let entry = entry | 1;
     write32(SCRATCH_MAGIC, BOOT_MAGIC)?;
     write32(SCRATCH_ENTRY, entry ^ BOOT_MAGIC)?;

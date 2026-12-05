@@ -15,7 +15,7 @@ STATIC
     removed. `Note::parse` and `note::descriptor` return the new `Error::Missing(kind)`
     for an absent mandatory record and `Error::Unsupported` for another envelope type
     or descriptor version. A NOTE without `LINK_WAKE` whose `LINK` names a host
-    vector is refused.
+    vector is refused. `Note::shm_area` returns the required shared-memory area.
   - Raw SHM callers use the session-bound `HeaderInit::begin`, `publish` and
     `Header::open`, and `RingRx::attach` for every ring. The per-ring sleep counter
     (`shm::wait`) was removed.

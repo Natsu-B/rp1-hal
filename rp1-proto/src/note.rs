@@ -347,6 +347,12 @@ impl<'a> Note<'a> {
     pub fn as_bytes(&self) -> &'a [u8] {
         self.bytes
     }
+    /// The shared-memory area, which [`Note::parse`] requires and validates.
+    pub fn shm_area(&self) -> ShmArea {
+        self.get(SHM_AREA)
+            .and_then(|record| ShmArea::parse(record.value).ok())
+            .expect("Note::parse validated SHM_AREA")
+    }
 }
 
 fn take_string<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, Error> {

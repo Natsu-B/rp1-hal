@@ -691,7 +691,7 @@ fn dma_subset_claims_the_linux_provider_and_requires_consumer_opt_in() {
 }
 
 #[test]
-fn v3_overlay_requires_matching_abi_and_irq_route() {
+fn link_overlay_requires_matching_abi_and_irq_route() {
     let d: Declaration =
         toml::from_str("schema=3\nstartup_doorbell=26\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nhost_irq=true\ndoorbell=27")
             .unwrap();
