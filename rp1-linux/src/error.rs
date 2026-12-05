@@ -26,7 +26,9 @@ pub enum Error {
     Unsupported,
     /// The boot NOTE declares no shared memory.
     NoSharedMemory,
-    /// RP1 rejected shared-memory startup for the current boot.
+    /// RP1 rejected shared-memory startup for the current boot. During startup a committed
+    /// rejection wins over a core's later terminal state (`PeerDown(Terminal)`); a changed
+    /// boot epoch or a lost window still wins over the rejection.
     Startup(StartupError),
     /// Another owner holds the listener or endpoint, all RPC slots have outstanding requests, or a
     /// writer=both block has a write section open ([`crate::Block::begin_write`]).
@@ -45,7 +47,8 @@ pub enum Error {
 /// Why a peer is no longer usable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerDown {
-    /// A core published a terminal status in the current boot.
+    /// A core published a terminal status in the current boot. During startup, only when no
+    /// rejection of the request was committed ([`Error::Startup`]).
     Terminal {
         /// RP1 core index.
         core: u8,

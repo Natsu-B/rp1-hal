@@ -64,18 +64,18 @@ impl Profile {
         if self.epoch.get().is_some_and(|old| old != epoch) {
             return Err(Error::PeerDown(PeerDown::Restarted));
         }
-        self.check_startup_peer(page, epoch)?;
+        let request = Request {
+            epoch: epoch.word(),
+            seq: mailbox::FIRST_REQUEST,
+            required_caps: self.config.required_caps | REQUIRED,
+        };
+        self.startup_peer(page, epoch, request)?;
         self.epoch.set(Some(epoch));
         barrier();
         let offered = page.read(mailbox::OFFERED_CAPS);
         if offered != self.config.offered_caps || offered & REQUIRED != REQUIRED {
             return Err(Error::Unsupported);
         }
-        let request = Request {
-            epoch: epoch.word(),
-            seq: mailbox::FIRST_REQUEST,
-            required_caps: self.config.required_caps | REQUIRED,
-        };
         let result = || self.startup_result(page, epoch, request);
         if let Some(ready) = result()? {
             return Ok(ready);
@@ -154,7 +154,7 @@ impl Profile {
         epoch: BootEpoch,
         request: Request,
     ) -> Result<Option<(wake::Session, u32)>> {
-        self.check_startup_peer(page, epoch)?;
+        self.startup_peer(page, epoch, request)?;
         let status = page.read(link::SHM_STATUS);
         if status == 0 {
             return Ok(None);
@@ -163,19 +163,9 @@ impl Profile {
         let seq = page.read(mailbox::RESULT_SEQ);
         let caps = page.read(mailbox::ACCEPTED_CAPS);
         let generation = page.read(link::SHM_GENERATION);
-        self.check_startup_peer(page, epoch)?;
+        self.startup_peer(page, epoch, request)?;
         if status != link::SHM_READY {
-            let error = match (StartupError::from_status(status), seq) {
-                (Some(StartupError::Timeout), seq) if seq == 0 || seq == request.seq => {
-                    Error::Timeout
-                }
-                (Some(StartupError::Unsupported), seq) if seq == 0 || seq == request.seq => {
-                    Error::Unsupported
-                }
-                (Some(error), seq) if seq == request.seq => Error::Startup(error),
-                _ => Error::from(proto::Error::Mismatch),
-            };
-            return Err(error);
+            return Err(rejection(status, seq, request).unwrap_or(proto::Error::Mismatch.into()));
         }
         request
             .check_result(epoch.word(), seq, caps, self.config.offered_caps)
@@ -189,6 +179,23 @@ impl Profile {
         let scope = wake::Session::new(epoch.word(), generation)?;
         self.check_startup_peer(page, epoch)?;
         Ok(Some((scope, caps)))
+    }
+
+    /// [`Self::check_startup_peer`], except that a rejection of `request` that proc0
+    /// committed before a core stopped wins over the terminal state. The epoch and window
+    /// checks still come first.
+    fn startup_peer(&self, page: &Mapping, epoch: BootEpoch, request: Request) -> Result<()> {
+        let error = match self.check_startup_peer(page, epoch) {
+            Err(error @ Error::PeerDown(PeerDown::Terminal { .. })) => error,
+            other => return other,
+        };
+        barrier();
+        let status = page.read(link::SHM_STATUS);
+        let seq = page.read(mailbox::RESULT_SEQ);
+        barrier();
+        check_epoch(page, epoch)?;
+        check_status_epoch(page, epoch)?;
+        Err(rejection(status, seq, request).unwrap_or(error))
     }
 
     fn check_startup_peer(&self, page: &Mapping, epoch: BootEpoch) -> Result<()> {
@@ -225,6 +232,17 @@ impl Profile {
 }
 
 const REQUIRED: u32 = wake::LATCHED_WAKE | wake::STARTUP_WAKE;
+
+/// The error for a startup rejection `status` committed with `seq`, if it answers `request`.
+fn rejection(status: u32, seq: u32, request: Request) -> Option<Error> {
+    let ours = seq == request.seq;
+    match StartupError::from_status(status)? {
+        StartupError::Timeout if ours || seq == 0 => Some(Error::Timeout),
+        StartupError::Unsupported if ours || seq == 0 => Some(Error::Unsupported),
+        error if ours => Some(Error::Startup(error)),
+        _ => None,
+    }
+}
 
 fn wait_startup<T>(
     listener: &Listener,

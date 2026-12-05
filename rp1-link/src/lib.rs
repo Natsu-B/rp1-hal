@@ -47,7 +47,8 @@ pub enum OpenError<Init> {
 #[derive(Debug)]
 pub enum OpenUntilError {
     Open(OpenError<core::convert::Infallible>),
-    /// Proc0 entered a terminal state before publishing a startup result.
+    /// Proc0 entered a terminal state before publishing a startup result. A rejection proc0
+    /// committed before it stopped is reported as `Open(OpenError::Rejected(..))` instead.
     Proc0Down {
         state: rp1_proto::status::CoreState,
         reason: u32,

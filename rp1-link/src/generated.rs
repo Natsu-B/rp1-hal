@@ -118,6 +118,7 @@ pub fn open<I, T>(
         init,
         try_open,
         || rp1_rt::status::terminal(0).map(|terminal| (terminal.state, terminal.reason)),
+        read_status,
         rp1_rt::wait_for_event,
     )
 }
@@ -125,10 +126,15 @@ pub fn open<I, T>(
 /// The loop of [`open`]: one attempt, then the terminal check, then sleep. It returns the
 /// endpoints straight from `try_open`; wrapping them in further `Option`/`Result` layers kept
 /// several copies of the whole link struct in the caller's frame.
+///
+/// Proc0 may commit a rejection and then stop between the attempt and the terminal check.
+/// The status is read once more after a terminal state is seen, and a rejection found there
+/// wins over `Proc0Down`.
 fn open_sleeping<I, T>(
     mut init: I,
     mut try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
     mut terminal: impl FnMut() -> Option<(rp1_proto::status::CoreState, u32)>,
+    mut status: impl FnMut() -> u32,
     mut sleep: impl FnMut(),
 ) -> Result<T, OpenUntilError> {
     loop {
@@ -137,6 +143,10 @@ fn open_sleeping<I, T>(
             Err(error) => init = pending(error)?,
         }
         if let Some((state, reason)) = terminal() {
+            barrier();
+            if let Some(rejected) = StartupError::from_status(status()) {
+                return Err(OpenUntilError::Open(OpenError::Rejected(rejected)));
+            }
             return Err(OpenUntilError::Proc0Down { state, reason });
         }
         // WFE also consumes a retained event published after the probe.
@@ -747,6 +757,7 @@ mod startup_tests {
                 }
             },
             || None,
+            || 0,
             || wakes.set(wakes.get() + 1),
         )
         .unwrap();
@@ -765,6 +776,7 @@ mod startup_tests {
                 Err(OpenError::NotReady(token))
             },
             || Some((CoreState::Panicked, 7)),
+            || 0,
             || panic!("sleep after a terminal proc0"),
         );
         assert!(matches!(
@@ -780,9 +792,31 @@ mod startup_tests {
             (),
             |()| Ok(5),
             || -> Option<(CoreState, u32)> { panic!("terminal checked after an attach") },
+            || panic!("status read after an attach"),
             || panic!("sleep after an attach"),
         );
         assert_eq!(ready.unwrap(), 5);
+    }
+
+    /// Proc0 commits a rejection and stops after proc1's attempt read the pending status: the
+    /// rejection wins over `Proc0Down`.
+    #[test]
+    fn open_reports_a_rejection_committed_before_proc0_stopped() {
+        use rp1_proto::status::CoreState;
+
+        let result = open_sleeping(
+            (),
+            |token| -> Result<(), _> { Err(OpenError::NotReady(token)) },
+            || Some((CoreState::Panicked, 7)),
+            || StartupError::Timeout as u32,
+            || panic!("sleep after a terminal proc0"),
+        );
+        assert!(matches!(
+            result,
+            Err(OpenUntilError::Open(OpenError::Rejected(
+                StartupError::Timeout
+            )))
+        ));
     }
 
     #[test]

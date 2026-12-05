@@ -166,7 +166,7 @@ fn unadvertised_window_reports_restart_before_arming() {
     for word in [0, 3] {
         page.write(mailbox::BOOT_EPOCH, word);
         assert!(matches!(
-            startup(&profile(), &page, &listener),
+            startup(&self::profile(), &page, &listener),
             Err(Error::PeerDown(PeerDown::Restarted))
         ));
         assert_eq!(page.read(mailbox::WAIT), 0);
@@ -253,4 +253,39 @@ fn startup_reports_a_detector_off_platform_without_waiting() {
     page.write(status::PLAT_PCIE, status::PLAT_PCIE_DETECTOR_OFF | 1 << 8);
     let (second, _peer) = self::listener();
     assert_eq!(startup(&profile, &page, &second).unwrap().0.generation(), 2);
+}
+
+/// proc0 commits a rejection and then panics while Linux waits: the rejection wins over the
+/// terminal state. A terminal core with no rejection of this request stays `PeerDown`.
+#[test]
+fn a_committed_rejection_wins_over_a_later_terminal_state() {
+    let panic = |page: &Mapping| {
+        let block = status::BLOCKS[0];
+        page.write(block + status::REASON, 3);
+        page.write(block + status::STATE, status::CoreState::Panicked.word());
+    };
+    let page = page();
+    let (listener, _peer) = listener();
+    let profile = profile();
+    let at_force = page.clone();
+    crate::notify::fake_doorbell::hook(move || {
+        at_force.write(mailbox::RESULT_SEQ, mailbox::FIRST_REQUEST);
+        at_force.write(link::SHM_STATUS, StartupError::Initialization as u32);
+        panic(&at_force);
+    });
+    assert!(matches!(
+        startup(&profile, &page, &listener),
+        Err(Error::Startup(StartupError::Initialization))
+    ));
+    crate::notify::fake_doorbell::clear_hook();
+
+    let page = self::page();
+    let (listener, _peer) = self::listener();
+    let at_force = page.clone();
+    crate::notify::fake_doorbell::hook(move || panic(&at_force));
+    assert!(matches!(
+        startup(&self::profile(), &page, &listener),
+        Err(Error::PeerDown(PeerDown::Terminal { core: 0, .. }))
+    ));
+    crate::notify::fake_doorbell::clear_hook();
 }
