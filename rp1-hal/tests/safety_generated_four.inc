@@ -230,11 +230,11 @@ pwm0: unsafe { <::rp1_hal::pwm::Token<0>>::new() },
 } } }
 pub mod platform {
 /// Clocks, the blocks Linux owns, the log and a quiesced PCIe endpoint (`rp1_hal::platform`). proc0, once, before any driver; `start` on the result brings up the SCMI server and the link.
-pub fn prepare(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<::rp1_rt::Proc0>) -> ::core::result::Result<::rp1_hal::platform::Prepared<::rp1_rt::Proc0>, ::rp1_hal::platform::InitError> { token.prepare(core, |_| Ok(()), |_| {}) }
+pub fn prepare(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<::rp1_rt::Proc0>) -> ::core::result::Result<::rp1_hal::platform::Prepared<::rp1_rt::Proc0>, ::rp1_hal::platform::InitError> { token.prepare(core, |_| Ok(())) }
 /// [`prepare`] that runs `before_link` after the log, before the PCIe endpoint: lab only.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub fn __prepare_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<::rp1_rt::Proc0>, before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) -> ::core::result::Result<::rp1_hal::platform::Prepared<::rp1_rt::Proc0>, ::rp1_hal::platform::InitError> { token.prepare(core, |_| Ok(()), before_link) }
+pub fn __prepare_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<::rp1_rt::Proc0>, before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) -> ::core::result::Result<::rp1_hal::platform::Prepared<::rp1_rt::Proc0>, ::rp1_hal::platform::InitError> { token.__prepare_before_link(core, |_| Ok(()), before_link) }
 }
 /// The safety outputs of `[package.metadata.rp1.safety]` (`rp1_hal::safety`).
 pub mod safety {

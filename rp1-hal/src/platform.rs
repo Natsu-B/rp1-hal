@@ -244,12 +244,31 @@ impl<C: ServingCore> Token<C> {
     }
 
     /// Runs steps 0–5 of this module. `log` initializes the declared log (step 3).
-    /// `before_link` runs between the log and the endpoint, while Linux cannot reach RP1 yet;
-    /// only the lab's interrupt sweep needs it.
     ///
     /// Called by the generated `rp1::platform::prepare`; use that.
     #[doc(hidden)]
     pub fn prepare(
+        self,
+        core: &mut rp1_rt::Proc0,
+        log: impl FnOnce(&mut rp1_rt::Proc0) -> Result<(), Error>,
+    ) -> Result<Prepared<C>, InitError<C::NotReady>> {
+        self.prepare_with(core, log, |_| {})
+    }
+
+    /// [`Token::prepare`] that runs `before_link` right after the log step and before the
+    /// endpoint: the clocks and the log are up, and Linux cannot reach RP1 yet. Lab only.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn __prepare_before_link(
+        self,
+        core: &mut rp1_rt::Proc0,
+        log: impl FnOnce(&mut rp1_rt::Proc0) -> Result<(), Error>,
+        before_link: impl FnOnce(&Clocks),
+    ) -> Result<Prepared<C>, InitError<C::NotReady>> {
+        self.prepare_with(core, log, before_link)
+    }
+
+    fn prepare_with(
         self,
         core: &mut rp1_rt::Proc0,
         log: impl FnOnce(&mut rp1_rt::Proc0) -> Result<(), Error>,
@@ -443,10 +462,10 @@ fn prepare_steps<S: PrepareSteps, N>(
     let clocks_programmed = s.clocks().map_err(InitError::Clocks)?;
     let (clocks, linux_blocks) = s.authority().map_err(InitError::Authority)?;
     log(s).map_err(InitError::Log)?;
-    // Before the warm check on purpose: the lab's sweep keeps the position it had before
-    // `init` existed (after the log, before the endpoint), where its hardware results were
-    // taken. A warm start still fails prepare after it, so a sweep log of such a boot ends in
-    // `PLAT_INIT ok=0`, which lab/verify-irq.py rejects.
+    // The hook directly follows the log: the scmi-relay probe splits its stages between the
+    // log step, which holds `&mut Proc0` for the proc1 launch, and the hook, with no init step
+    // between them. A warm start still fails below, so a lab log of such a boot ends in
+    // `PLAT_INIT ok=0`.
     before_link(s, &clocks);
     let monitor2_at_start = s.monitor2();
     if monitor2_at_start & cold::LINK != 0 {

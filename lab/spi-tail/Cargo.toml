@@ -12,7 +12,7 @@ required-features = ["test-hooks"]
 
 [features]
 default = ["test-hooks"]
-test-hooks = []
+test-hooks = ["rp1-hal/test-hooks"]
 
 [dependencies]
 embedded-hal = "1"

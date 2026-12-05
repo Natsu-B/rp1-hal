@@ -1230,10 +1230,10 @@ fn launch_proc1(
     launcher.launch(core)
 }
 
-/// The platform bring-up: `Token::prepare` with the generated log step (`rp1::log::init`), as
-/// the generated `__prepare_before_link` calls it, then `Prepared::start`. The log step also
-/// holds `&mut Proc0`, which the launch needs; the hook after it does not (rp1-hal platform
-/// `prepare`: nothing runs between the two). The product code is inlined here and nowhere else
+/// The platform bring-up: `Token::__prepare_before_link` with the generated log step
+/// (`rp1::log::init`), as the generated `__prepare_before_link` calls it, then
+/// `Prepared::start`. The log step also holds `&mut Proc0`, which the launch needs; the hook
+/// after it does not (rp1-hal platform `prepare`: nothing runs between the two). The product code is inlined here and nowhere else
 /// in the probe's functions.
 #[inline(never)]
 fn platform_init(
@@ -1242,7 +1242,7 @@ fn platform_init(
     launcher: rp1_rt::Proc1Launcher,
 ) -> Result<platform::System, platform::InitError> {
     token
-        .prepare(
+        .__prepare_before_link(
             core,
             |core| {
                 rp1::log::init(core)?;
