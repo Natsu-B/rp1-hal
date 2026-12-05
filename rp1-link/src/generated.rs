@@ -95,20 +95,36 @@ pub fn open<I, T>(
     try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
 ) -> Result<T, OpenUntilError> {
     ThreadGuard::new().map_err(|error| OpenUntilError::Wait(error.into()))?;
-    let mut probe = startup_open_probe(init, try_open);
-    wait_for_startup(
-        || {
-            probe().or_else(|| {
-                rp1_rt::status::terminal(0).map(|terminal| {
-                    Err(OpenUntilError::Proc0Down {
-                        state: terminal.state,
-                        reason: terminal.reason,
-                    })
-                })
-            })
-        },
+    open_sleeping(
+        init,
+        try_open,
+        || rp1_rt::status::terminal(0).map(|terminal| (terminal.state, terminal.reason)),
         rp1_rt::wait_for_event,
     )
+}
+
+/// The loop of [`open`]: one attempt, then the terminal check, then sleep. It returns the
+/// endpoints straight from `try_open`; wrapping them in further `Option`/`Result` layers kept
+/// several copies of the whole link struct in the caller's frame.
+fn open_sleeping<I, T>(
+    mut init: I,
+    mut try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
+    mut terminal: impl FnMut() -> Option<(rp1_proto::status::CoreState, u32)>,
+    mut sleep: impl FnMut(),
+) -> Result<T, OpenUntilError> {
+    loop {
+        match try_open(init) {
+            Ok(endpoints) => return Ok(endpoints),
+            Err(OpenError::NotReady(token)) => init = token,
+            Err(OpenError::Reset) => return Err(OpenUntilError::Open(OpenError::Reset)),
+            Err(OpenError::Attach(error)) => return Err(startup_open_error(error, read_status)),
+        }
+        if let Some((state, reason)) = terminal() {
+            return Err(OpenUntilError::Proc0Down { state, reason });
+        }
+        // WFE also consumes a retained event published after the probe.
+        sleep();
+    }
 }
 
 fn startup_open_probe<I, T>(
@@ -708,18 +724,52 @@ mod startup_tests {
 
         let wakes = Cell::new(0);
         let token = &mut 42;
-        let attached = wait_for_startup(
-            startup_open_probe(token, |token| {
+        let attached = open_sleeping(
+            token,
+            |token| {
                 if wakes.get() == 3 {
                     Ok(token)
                 } else {
                     Err(OpenError::NotReady(token))
                 }
-            }),
+            },
+            || None,
             || wakes.set(wakes.get() + 1),
         )
         .unwrap();
         assert_eq!((*attached, wakes.get()), (42, 3));
+    }
+
+    #[test]
+    fn open_reports_proc0_down_only_after_a_pending_attempt() {
+        use rp1_proto::status::CoreState;
+
+        let mut attempts = 0;
+        let result = open_sleeping(
+            (),
+            |token| -> Result<(), _> {
+                attempts += 1;
+                Err(OpenError::NotReady(token))
+            },
+            || Some((CoreState::Panicked, 7)),
+            || panic!("sleep after a terminal proc0"),
+        );
+        assert!(matches!(
+            result,
+            Err(OpenUntilError::Proc0Down {
+                state: CoreState::Panicked,
+                reason: 7
+            })
+        ));
+        assert_eq!(attempts, 1);
+
+        let ready = open_sleeping(
+            (),
+            |()| Ok(5),
+            || -> Option<(CoreState, u32)> { panic!("terminal checked after an attach") },
+            || panic!("sleep after an attach"),
+        );
+        assert_eq!(ready.unwrap(), 5);
     }
 
     #[test]
