@@ -20,9 +20,12 @@ STATIC
   | `client.call(&req, Duration::ZERO)` to publish without waiting | `client.post(&req)`; a `call` past its deadline publishes nothing |
   | `recv(None)` (no deadline) | a finite timeout |
 
-- **Breaking. STATIC.** An overwrite ring's `pop` reads the slot at `tail` once. A slot taken
-  by a later lap is reported as `Err(Lost(1))` at once instead of after up to 1024 retries,
-  and a slot no writer produces is `Err(Corrupt)`; `NotReady` is no longer returned there.
+- **Breaking. STATIC.** An overwrite ring's `pop` reads the slot at `tail` once and does not
+  wait. A slot being overwritten by the next lap (ring full, `BUSY` or the next lap's `seq`)
+  is `Err(Lost(1))` at once instead of after up to 1024 retries; bulk loss is counted from a
+  `head` read after the slot. A header the writer cannot produce at the observed `head` is
+  `Err(Corrupt)` (wrong length: `Err(Invalid)`) and `tail` stays, so the same error repeats
+  until the slot changes; `NotReady` is no longer returned there.
 
 - **Breaking. STATIC.** `rp1_link::OpenError::Rejected(StartupError)` carries a startup
   rejection from the status word the open read; `OpenUntilError::Rejected` is replaced by
