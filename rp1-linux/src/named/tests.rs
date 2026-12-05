@@ -216,7 +216,7 @@ fn rpc_takes_the_reply_available_at_the_deadline() {
 
 mod direct {
     use super::*;
-    use crate::{PeerDown, WaitState, Waitable, notify::fake_doorbell, tests::strict_session};
+    use crate::{PeerDown, WaitState, Waitable, notify::fake_doorbell, tests::session_with_caps};
     use rp1_proto::{
         link,
         shm::wake::{RPC_WAIT_HEAD, RX_SEQ, RX_WAIT},
@@ -279,7 +279,7 @@ mod direct {
         }
 
         fn with_caps(caps: u32) -> Self {
-            let (session, peer) = strict_session(caps);
+            let (session, peer) = session_with_caps(caps);
             let rings = [("ping-dn", 2, true), ("ping-up", 2, true)];
             let fw = firmware(
                 named_note([None, Some(27)], &rings, &["ping"], 4),

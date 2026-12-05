@@ -1,7 +1,7 @@
 use crate::{
     Error, Message, RingRx, RingTx,
     notify::{
-        LiveSession, TicketDoorbell, TicketIrq, doorbell_events,
+        HostIrq, LiveSession, WakeDoorbell, doorbell_events,
         sealed::{Notify, Token},
     },
 };
@@ -48,7 +48,7 @@ impl WaitDriver for WaitContext<'_> {
     }
 }
 
-impl<T: Message> RingTx<T, TicketIrq> {
+impl<T: Message> RingTx<T, HostIrq> {
     /// Wait in thread mode for one writable slot, using the core's one-shot timer.
     pub fn wait_writable(
         &mut self,
@@ -99,7 +99,7 @@ impl<T: Message> RingTx<T, TicketIrq> {
     }
 }
 
-impl<T: Message, const PIN: u8, const CORE: u8> RingRx<T, TicketDoorbell<PIN, CORE>> {
+impl<T: Message, const PIN: u8, const CORE: u8> RingRx<T, WakeDoorbell<PIN, CORE>> {
     /// Wait in thread mode for a message using the core's one-shot timer.
     pub fn wait(&mut self, context: &mut WaitContext<'_>, end: Deadline) -> Result<(), WaitError> {
         self.wait_with(context, end)
@@ -179,12 +179,12 @@ mod sealed {
 pub trait Waitable: sealed::Ready {}
 
 impl<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8> Waitable
-    for crate::Channel<Tx, Rx, TicketIrq, TicketDoorbell<PIN, CORE>>
+    for crate::Channel<Tx, Rx, HostIrq, WakeDoorbell<PIN, CORE>>
 {
 }
 
 impl<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8> sealed::Ready
-    for crate::Channel<Tx, Rx, TicketIrq, TicketDoorbell<PIN, CORE>>
+    for crate::Channel<Tx, Rx, HostIrq, WakeDoorbell<PIN, CORE>>
 {
     fn ready(&self) -> Result<bool, Error> {
         service_ready(&self.tx, &self.rx)
@@ -192,12 +192,12 @@ impl<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8> sealed::Ready
 }
 
 impl<Req: Message, Rep: Message, const PIN: u8, const CORE: u8> Waitable
-    for crate::Server<Req, Rep, TicketIrq, TicketDoorbell<PIN, CORE>>
+    for crate::Server<Req, Rep, HostIrq, WakeDoorbell<PIN, CORE>>
 {
 }
 
 impl<Req: Message, Rep: Message, const PIN: u8, const CORE: u8> sealed::Ready
-    for crate::Server<Req, Rep, TicketIrq, TicketDoorbell<PIN, CORE>>
+    for crate::Server<Req, Rep, HostIrq, WakeDoorbell<PIN, CORE>>
 {
     fn ready(&self) -> Result<bool, Error> {
         if self.failed {
@@ -211,8 +211,8 @@ impl<Req: Message, Rep: Message, const PIN: u8, const CORE: u8> sealed::Ready
 }
 
 fn service_ready<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8>(
-    tx: &RingTx<Tx, TicketIrq>,
-    rx: &RingRx<Rx, TicketDoorbell<PIN, CORE>>,
+    tx: &RingTx<Tx, HostIrq>,
+    rx: &RingRx<Rx, WakeDoorbell<PIN, CORE>>,
 ) -> Result<bool, Error> {
     use crate::notify::sealed::Wake;
     tx.notify.check(Token(()))?;

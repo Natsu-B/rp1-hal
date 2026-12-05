@@ -472,7 +472,7 @@ offset 8.. T             8 バイト境界
 | writer | 書く手順 | 読む手順 |
 |---|---|---|
 | `rp1` / `linux` | 宣言した側だけが書く。seq を奇数に → T を書く → seq を偶数に（すべて posted、同じ経路なので順序が保たれる） | seq を読む → T をコピー → seq を読む。奇数か変化していたら `NotReady`（やり直す） |
-| `both` | 両側が同じ SeqLock の書き込み区間（`begin_write` → `commit`）を使う。相手を区間全体で排除するのは呼び手の責任で、そのため `begin_write` は `unsafe`。Linux は `BlockMap::write` を使えず（`Proto(Invalid)`）、`begin_write` を使う | 同左。`Block::raw` は SeqLock なしの読み出し（`BlockReader`）だけを渡す |
+| `both` | 両側が同じ SeqLock の書き込み区間（`begin_write` → `commit`）を使う。相手を区間全体で排除するのは呼び手の責任で、そのため `begin_write` は `unsafe`。Linux は `Block::write` を使えず（`Proto(Invalid)`）、`begin_write` を使う | 同左。`Block::raw` は SeqLock なしの読み出し（`BlockReader`）だけを渡す |
 
 - RP1 が `block` を読むのは PCIe の往復になり遅い（「遅くて大きいメモリ」）。大きなデータは RP1 が書き、Linux が読む向きを推奨する。
 - Linux 側は uncached（Device 属性）で mmap するので、`rp1-linux` は整列した volatile u32/u64 アクセスだけを使い、生の `&[u8]` を渡さない。
@@ -481,8 +481,8 @@ offset 8.. T             8 バイト境界
 `writer = "both"` の奇数の seq: seq は誰が区間を開いたかを記録しない。奇数は、相手が書いている最中、Linux の writer が
 commit 前に死んだ、RP1 が DMA の停止を証明できずに block を区間のまま残した（fence）、のどれでもありうる。
 
-- Linux の `BlockMap::begin_write` は seq が奇数なら、理由を問わず `Busy` を返す。
-- `unsafe BlockMap::reclaim` は残った区間を閉じる（seq を偶数に進める）だけで、値は直さない。値は途中まで書かれたままかもしれない。
+- Linux の `Block::begin_write` は seq が奇数なら、理由を問わず `Busy` を返す。
+- `unsafe Block::reclaim` は残った区間を閉じる（seq を偶数に進める）だけで、値は直さない。値は途中まで書かれたままかもしれない。
   呼ぶ前に呼び手が自分で確かめること: 区間を開いた者（CPU でも DMA でも）の書き込みがもう着かないこと、
   RP1 がこの呼び出しの間に区間を開かないこと。Linux の writer が死んだ場合は、その端点の唯一の所有者が終了していて、
   RP1 が区間を持っても fence してもいないことが要る。

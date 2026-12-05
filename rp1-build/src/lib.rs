@@ -518,7 +518,7 @@ fn resources(
             {
                 writeln!(
                     s,
-                    "pub type WakeDoorbell{index} = ::rp1_link::notify::TicketDoorbell<{pin}, {index}>;"
+                    "pub type WakeDoorbell{index} = ::rp1_link::notify::WakeDoorbell<{pin}, {index}>;"
                 )?;
             }
         }

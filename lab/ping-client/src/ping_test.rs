@@ -125,10 +125,10 @@ pub fn run(args: &[String]) -> Result<()> {
             }
         }
         "load" if wake_probes => load::run(&mut client)?,
-        "rtt" if wake_probes => strict_rtt(&mut client, 1_000)?,
+        "rtt" if wake_probes => wake_rtt(&mut client, 1_000)?,
         "gpio-rtt" if wake_probes => {
             let before = client.call(&commands::GPIO_IRQ_COUNT, CALL_TIMEOUT)?;
-            strict_rtt(&mut client, 1_000)?;
+            wake_rtt(&mut client, 1_000)?;
             let after = client.call(&commands::GPIO_IRQ_COUNT, CALL_TIMEOUT)?;
             let checks = client.wait_stats().deadline_checks;
             println!("GPIO_LINK before={before} after={after} deadline_checks={checks}");
@@ -156,7 +156,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 client.wait_stats().deadline_checks
             );
         }
-        "rtt-10k" if wake_probes => strict_rtt(&mut client, 10_000)?,
+        "rtt-10k" if wake_probes => wake_rtt(&mut client, 10_000)?,
         "rtt" => rtt(&mut client, ROUNDS, &format!(" mode={mode}"))?,
         "late" => {
             let before = client.call(&commands::COUNT, CALL_TIMEOUT)?;
@@ -244,7 +244,7 @@ fn check_note(irq: bool) -> Result<()> {
     Ok(())
 }
 
-fn strict_rtt(client: &mut Client<u32, u32>, rounds: u32) -> Result<()> {
+fn wake_rtt(client: &mut Client<u32, u32>, rounds: u32) -> Result<()> {
     let mut nanos = Vec::with_capacity(rounds as usize);
     let mut trace = rtt_trace::Trace::from_env(rounds)?;
     let mut failed = 0;

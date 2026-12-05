@@ -2,7 +2,7 @@
 //! `rings` module and the per-message check of lab/irq_message.rs.
 use crate::irq_message::{self, Message};
 use crate::{Control, Result, request_with, response};
-use rp1_linux::BlockMap;
+use rp1_linux::Block;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DOWN_START: u32 = 20;
@@ -35,7 +35,7 @@ impl Ids {
 
 /// One command to irq-proof and its answer (`response` fails on RP1-reported errors).
 pub fn command(
-    ctrl: &mut BlockMap<Control>,
+    ctrl: &mut Block<Control>,
     ids: &mut Ids,
     command: u32,
     count: u32,

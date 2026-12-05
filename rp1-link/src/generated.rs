@@ -555,7 +555,7 @@ fn credit_wake(r: ShmRegion<'_>, rpc: bool) -> bool {
 pub unsafe fn irq_ring_tx<T: Message>(
     r: ShmRegion<'_>,
     rpc: bool,
-) -> Result<RingTx<T, crate::notify::TicketIrq>, Error> {
+) -> Result<RingTx<T, crate::notify::HostIrq>, Error> {
     let ring = unsafe {
         shm::RingTx::attach(
             ddr(r),
@@ -566,7 +566,7 @@ pub unsafe fn irq_ring_tx<T: Message>(
             overflow(r),
         )
     }?;
-    let notify = unsafe { crate::notify::TicketIrq::attach(ddr(r), sram(r), credit_wake(r, rpc)) }?;
+    let notify = unsafe { crate::notify::HostIrq::attach(ddr(r), sram(r), credit_wake(r, rpc)) }?;
     Ok(RingTx::new(ring, notify))
 }
 
@@ -577,7 +577,7 @@ pub unsafe fn irq_ring_rx<T: Message, const PIN: u8, const CORE: u8>(
     r: ShmRegion<'_>,
     rpc: bool,
     direct_irq_rpc: bool,
-) -> Result<RingRx<T, crate::notify::TicketDoorbell<PIN, CORE>>, Error> {
+) -> Result<RingRx<T, crate::notify::WakeDoorbell<PIN, CORE>>, Error> {
     let direct =
         direct_irq_rpc && read_link(mailbox::ACCEPTED_CAPS) & rp1_proto::wake::RPC_REPLY_WAKE != 0;
     let ring = unsafe {
@@ -591,7 +591,7 @@ pub unsafe fn irq_ring_rx<T: Message, const PIN: u8, const CORE: u8>(
         )
     }?;
     let wake = unsafe {
-        crate::notify::TicketDoorbell::attach(sram(r), ddr(r), direct, credit_wake(r, rpc))
+        crate::notify::WakeDoorbell::attach(sram(r), ddr(r), direct, credit_wake(r, rpc))
     }?;
     Ok(RingRx::open(ring, wake))
 }

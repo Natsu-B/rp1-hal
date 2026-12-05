@@ -2,9 +2,9 @@
 use crate::irq_message::{self, Message};
 #[cfg(feature = "proc0-link")]
 use crate::proof::now;
-use rp1_link::{RingRx, notify::TicketDoorbell};
+use rp1_link::{RingRx, notify::WakeDoorbell};
 #[cfg(feature = "proc0-link")]
-use rp1_link::{RingTx, notify::TicketIrq};
+use rp1_link::{RingTx, notify::HostIrq};
 use rp1_proto::shm::Progress;
 
 /// Request word 1 of the control blocks (`control` for proc1, `control0` for proc0).
@@ -60,7 +60,7 @@ impl Tally {
 
 /// A Linux -> RP1 ring drained in thread mode.
 pub struct Reader<const PIN: u8, const CORE: u8> {
-    ring: RingRx<Message, TicketDoorbell<PIN, CORE>>,
+    ring: RingRx<Message, WakeDoorbell<PIN, CORE>>,
     tally: Tally,
     /// The run's generation and the `seq` expected next.
     generation: u32,
@@ -73,7 +73,7 @@ pub struct Reader<const PIN: u8, const CORE: u8> {
 const DEFAULT_BUDGET: u32 = 16;
 
 impl<const PIN: u8, const CORE: u8> Reader<PIN, CORE> {
-    pub fn new(ring: RingRx<Message, TicketDoorbell<PIN, CORE>>) -> Self {
+    pub fn new(ring: RingRx<Message, WakeDoorbell<PIN, CORE>>) -> Self {
         Self {
             ring,
             tally: Tally::default(),
@@ -145,7 +145,7 @@ pub fn down_command<const PIN: u8, const CORE: u8>(
 /// proc0's `tick0` writer, one message per TIMER_0 entry, published in thread mode.
 #[cfg(feature = "proc0-link")]
 pub struct Ticks {
-    ring: RingTx<Message, TicketIrq>,
+    ring: RingTx<Message, HostIrq>,
     generation: u32,
     /// Messages sent in this run; the next one's `seq`.
     sent: u32,
@@ -155,7 +155,7 @@ pub struct Ticks {
 }
 #[cfg(feature = "proc0-link")]
 impl Ticks {
-    pub fn new(ring: RingTx<Message, TicketIrq>) -> Self {
+    pub fn new(ring: RingTx<Message, HostIrq>) -> Self {
         Self {
             ring,
             generation: 0,
@@ -189,7 +189,7 @@ impl Ticks {
 /// Returns the errors (a stream that took over 180 s counts as one).
 #[cfg(feature = "proc0-link")]
 pub fn send_events(
-    tx: &mut RingTx<Message, TicketIrq>,
+    tx: &mut RingTx<Message, HostIrq>,
     count: u32,
     generation: u32,
     batch: u32,

@@ -503,7 +503,7 @@ impl Firmware {
         Doorbell::open(core.into(), pin)
     }
     /// The block `name`.
-    pub fn block<T: Message>(&self, name: &str) -> Result<BlockMap<T>> {
+    pub fn block<T: Message>(&self, name: &str) -> Result<Block<T>> {
         let session = self.session()?;
         let r = self.region::<T>(name)?;
         let ShmKind::Block { writer } = r.kind else {
@@ -511,7 +511,7 @@ impl Firmware {
         };
         let map = Self::map(&r)?;
         let inner = unsafe { shm::Block::attach(map.ptr(), map.len) }?;
-        Ok(BlockMap {
+        Ok(Block {
             inner,
             writer,
             _map: map,
@@ -922,13 +922,13 @@ impl<T: Message> RingTx<T> {
         Ok(())
     }
 }
-pub struct BlockMap<T> {
+pub struct Block<T> {
     inner: shm::Block<T>,
     writer: Writer,
     _map: Rc<Mapping>,
     session: Rc<Session>,
 }
-impl<T: Message> BlockMap<T> {
+impl<T: Message> Block<T> {
     pub fn read(&self) -> Result<T> {
         self.session.check()?;
         let r = self.inner.read()?;
@@ -1078,10 +1078,10 @@ mod tests {
     }
     /// A published header and one depth-4 ring, irq or poll; both ends in this process.
     pub(crate) fn new_session() -> Rc<Session> {
-        strict_session(proto::wake::LATCHED_WAKE).0
+        session_with_caps(proto::wake::LATCHED_WAKE).0
     }
 
-    pub(crate) fn strict_session(caps: u32) -> (Rc<Session>, UnixStream) {
+    pub(crate) fn session_with_caps(caps: u32) -> (Rc<Session>, UnixStream) {
         use proto::wake::{BootEpoch, mailbox};
 
         let (socket, peer) = UnixStream::pair().unwrap();
@@ -1110,7 +1110,7 @@ mod tests {
     }
 
     fn rig(irq: bool) -> Rig {
-        let (session, peer) = strict_session(proto::wake::LATCHED_WAKE);
+        let (session, peer) = session_with_caps(proto::wake::LATCHED_WAKE);
         let header = session._map.clone();
         let link = session.link.clone();
         let data = anon(4096);
@@ -1529,10 +1529,10 @@ mod tests {
         assert!(rung(&page));
     }
 
-    fn block_map(writer: Writer, seq: u32) -> BlockMap<u32> {
+    fn block_map(writer: Writer, seq: u32) -> Block<u32> {
         let map = anon(4096);
         map.write(0, seq);
-        BlockMap {
+        Block {
             inner: unsafe { shm::Block::attach(map.ptr(), map.len) }.unwrap(),
             writer,
             _map: map,

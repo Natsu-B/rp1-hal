@@ -29,7 +29,7 @@ pub enum Error {
     /// RP1 rejected shared-memory startup for the current boot.
     Startup(StartupError),
     /// Another owner holds the listener or endpoint, all RPC slots have outstanding requests, or a
-    /// writer=both block has a write section open ([`crate::BlockMap::begin_write`]).
+    /// writer=both block has a write section open ([`crate::Block::begin_write`]).
     Busy,
     /// The firmware's note has no such endpoint (or, for status, no LINK record).
     Unknown,

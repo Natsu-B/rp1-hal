@@ -89,7 +89,7 @@ fn ring_receive_wait_ready_first_and_arm_race() {
     let (data, ctrl) = down.parts();
     let mut rx = RingRx::open(
         ring,
-        unsafe { TicketDoorbell::<27, 1>::attach(data, ctrl, false, true) }.unwrap(),
+        unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, true) }.unwrap(),
     );
     peer.push(&11).unwrap();
     assert_eq!(
@@ -127,10 +127,7 @@ fn writer_wait_and_send_classify_deadline_and_loss() {
         let (mut ring, mut peer) = up.rings(1);
         ring.push(&3).unwrap();
         let (data, ctrl) = up.parts();
-        let mut tx = RingTx::new(
-            ring,
-            unsafe { TicketIrq::attach(data, ctrl, true) }.unwrap(),
-        );
+        let mut tx = RingTx::new(ring, unsafe { HostIrq::attach(data, ctrl, true) }.unwrap());
         let mut final_probe = driver(|step| {
             if step == 2 && publish {
                 assert_eq!(peer.pop(), Ok(Some(3)));
@@ -167,11 +164,11 @@ fn direct_server_timeout_after_full_is_distinct_from_lost_request_force() {
         let mut server = Server::new(
             RingTx::new(
                 tx,
-                unsafe { TicketIrq::attach(up_data, up_ctrl, false) }.unwrap(),
+                unsafe { HostIrq::attach(up_data, up_ctrl, false) }.unwrap(),
             ),
             RingRx::open(
                 rx,
-                unsafe { TicketDoorbell::<27, 1>::attach(down_data, down_ctrl, true, false) }
+                unsafe { WakeDoorbell::<27, 1>::attach(down_data, down_ctrl, true, false) }
                     .unwrap(),
             ),
         );
@@ -235,7 +232,7 @@ fn rx_wait_rejects_generation_change_before_rechecking() {
     let (data, ctrl) = down.parts();
     let mut rx = RingRx::open(
         ring,
-        unsafe { TicketDoorbell::<27, 1>::attach(data, ctrl, false, false) }.unwrap(),
+        unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, false) }.unwrap(),
     );
     assert_eq!(
         rx.wait_with(
@@ -253,7 +250,7 @@ fn rx_wait_rejects_generation_change_before_rechecking() {
 }
 
 #[test]
-fn full_poll_reply_ring_rearms_ticketed_rpc_requests() {
+fn full_poll_reply_ring_rearms_irq_rpc_requests() {
     set_session(2);
     let mut up = Memory::new();
     let mut down = Memory::new();
@@ -271,7 +268,7 @@ fn full_poll_reply_ring_rearms_ticketed_rpc_requests() {
         RingTx::new(tx, crate::notify::Poll),
         RingRx::open(
             rx,
-            unsafe { TicketDoorbell::<27, 1>::attach(data, ctrl, false, false) }.unwrap(),
+            unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, false) }.unwrap(),
         ),
     );
 
@@ -303,11 +300,11 @@ fn server_reserves_space_before_pop_and_caps_each_slice_at_eight() {
     let mut server = Server::new(
         RingTx::new(
             tx,
-            unsafe { TicketIrq::attach(up_data, up_ctrl, false) }.unwrap(),
+            unsafe { HostIrq::attach(up_data, up_ctrl, false) }.unwrap(),
         ),
         RingRx::open(
             rx,
-            unsafe { TicketDoorbell::<27, 1>::attach(down_data, down_ctrl, true, false) }.unwrap(),
+            unsafe { WakeDoorbell::<27, 1>::attach(down_data, down_ctrl, true, false) }.unwrap(),
         ),
     );
     for value in 0..16 {

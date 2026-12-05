@@ -2,6 +2,11 @@
 
 STATIC
 
+- **Breaking. STATIC.** Names that only told the two link wires apart are gone.
+  `rp1_link::notify::TicketIrq` is `HostIrq` and `TicketDoorbell` is `WakeDoorbell`
+  (the generated `rp1::WakeDoorbellK` aliases keep their names). The Linux block
+  handle `rp1_linux::BlockMap` is `Block`.
+
 - **Breaking. STATIC.** NOTE schema 3 is the only link wire. Rebuild firmware,
   loader and Linux clients together.
   - Declarations: the `link_wake` key is gone. `host_irq = true` now requires a
@@ -19,7 +24,7 @@ STATIC
   - Raw SHM callers use the session-bound `HeaderInit::begin`, `publish` and
     `Header::open`, and `RingRx::attach` for every ring. The per-ring sleep counter
     (`shm::wait`) was removed.
-  - Firmware: `rp1_link::notify::HostIrq`, the generated `try_enable` and
+  - Firmware: the NOTE 2 notifier `rp1_link::notify::HostIrq`, the generated `try_enable` and
     `EnableError::NotRequested` were removed. The vector owner is `VectorOwner`.
 
 - **Breaking. STATIC.** The V7 lab uses NOTE 3 `startup-probes` for the startup checks

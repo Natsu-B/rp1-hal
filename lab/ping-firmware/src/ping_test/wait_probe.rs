@@ -4,7 +4,7 @@ use ping_protocol::commands;
 use rp1_hal::timer::{self, Deadline, Timer, WaitContext};
 use rp1_link::{RingRx, RingTx, WaitError, Waitable};
 
-type Tx = RingTx<u32, rp1_link::notify::TicketIrq>;
+type Tx = RingTx<u32, rp1_link::notify::HostIrq>;
 type Rx = RingRx<u32, rp1::WakeDoorbell1>;
 
 #[rp1_rt::cold]

@@ -120,7 +120,7 @@ impl<T: Message, N: Notify> RingTx<T, N> {
 
 /// Linux -> RP1 ring: the single reader, which Linux wakes through `W`.
 ///
-/// An IRQ endpoint uses [`TicketDoorbell`](crate::notify::TicketDoorbell). The ISR
+/// An IRQ endpoint uses [`WakeDoorbell`](crate::notify::WakeDoorbell). The ISR
 /// acknowledges its force and wakes the thread that owns the endpoint. Scan once after
 /// attaching before waiting, so a force that arrived before attach has retained work.
 /// Drain again when the budget returns [`Progress::More`].
@@ -215,7 +215,7 @@ impl<T: Message, W: Wake> RingRx<T, W> {
     }
 }
 
-impl<T, const PIN: u8, const CORE: u8> RingRx<T, crate::notify::TicketDoorbell<PIN, CORE>> {
+impl<T, const PIN: u8, const CORE: u8> RingRx<T, crate::notify::WakeDoorbell<PIN, CORE>> {
     /// Number of failed attempts to pulse the owned vector for credit.
     pub fn credit_pulse_failures(&self) -> u32 {
         self.wake.credit_pulse_failures()
@@ -242,7 +242,7 @@ mod tests {
     extern crate std;
     use super::*;
     use crate::mmio::fake::{self, Access};
-    use crate::notify::{TicketDoorbell, TicketIrq};
+    use crate::notify::{HostIrq, WakeDoorbell};
     use rp1_proto::{
         LINK_START,
         shm::{
@@ -311,16 +311,16 @@ mod tests {
             };
             RingRx::open(ring.unwrap(), wake)
         }
-        fn irq_tx(&mut self) -> RingTx<Word, TicketIrq> {
+        fn irq_tx(&mut self) -> RingTx<Word, HostIrq> {
             let notify = unsafe {
-                TicketIrq::attach(self.data.0.as_mut_ptr(), self.ctrl.0.as_mut_ptr(), false)
+                HostIrq::attach(self.data.0.as_mut_ptr(), self.ctrl.0.as_mut_ptr(), false)
             }
             .unwrap();
             self.tx(notify)
         }
-        fn irq_rx(&mut self) -> RingRx<Word, TicketDoorbell<27, 1>> {
+        fn irq_rx(&mut self) -> RingRx<Word, WakeDoorbell<27, 1>> {
             let wake = unsafe {
-                TicketDoorbell::attach(
+                WakeDoorbell::attach(
                     self.data.0.as_mut_ptr(),
                     self.ctrl.0.as_mut_ptr(),
                     false,
@@ -476,7 +476,7 @@ mod tests {
         ready();
         let mut memory = Memory::new();
         let wake = unsafe {
-            TicketDoorbell::<27, 1>::attach(
+            WakeDoorbell::<27, 1>::attach(
                 memory.data.0.as_mut_ptr(),
                 memory.ctrl.0.as_mut_ptr(),
                 false,
@@ -509,7 +509,7 @@ mod tests {
         ready();
         let mut memory = Memory::new();
         let wake = unsafe {
-            TicketDoorbell::<27, 1>::attach(
+            WakeDoorbell::<27, 1>::attach(
                 memory.data.0.as_mut_ptr(),
                 memory.ctrl.0.as_mut_ptr(),
                 false,

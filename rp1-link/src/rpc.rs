@@ -70,7 +70,7 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
     }
 }
 
-impl<Req, Rep, W> Server<Req, Rep, crate::notify::TicketIrq, W> {
+impl<Req, Rep, W> Server<Req, Rep, crate::notify::HostIrq, W> {
     /// Number of failed attempts to pulse the owned host vector.
     pub fn pulse_failures(&self) -> u32 {
         self.tx.notify.pulse_failures()

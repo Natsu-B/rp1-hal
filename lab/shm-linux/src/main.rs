@@ -1,4 +1,4 @@
-use rp1_linux::{BlockMap, Error, Firmware};
+use rp1_linux::{Block, Error, Firmware};
 mod dma;
 mod down_irq;
 mod irq_common;
@@ -27,7 +27,7 @@ fn expired(start: Instant) -> Result<()> {
 }
 /// Open a write section on a writer=both block, explaining a section left open.
 fn open_section<'a, T: proto::Message>(
-    block: &'a mut BlockMap<T>,
+    block: &'a mut Block<T>,
     name: &str,
 ) -> Result<proto::shm::BlockWriter<'a, T>> {
     match unsafe { block.begin_write() } {
@@ -41,7 +41,7 @@ fn open_section<'a, T: proto::Message>(
     }
 }
 fn request(
-    ctrl: &mut BlockMap<Control>,
+    ctrl: &mut Block<Control>,
     id: u32,
     command: u32,
     count: u32,
@@ -51,7 +51,7 @@ fn request(
 }
 /// [`request`] with arguments in words 8.. (at most 8).
 fn request_with(
-    ctrl: &mut BlockMap<Control>,
+    ctrl: &mut Block<Control>,
     id: u32,
     command: u32,
     count: u32,
@@ -67,7 +67,7 @@ fn request_with(
     writer.commit();
     Ok(Instant::now())
 }
-fn response(ctrl: &BlockMap<Control>, id: u32, start: Instant) -> Result<Control> {
+fn response(ctrl: &Block<Control>, id: u32, start: Instant) -> Result<Control> {
     loop {
         match ctrl.read() {
             Ok(words) if words[0] == id && words[4] == 2 => {
@@ -82,7 +82,7 @@ fn response(ctrl: &BlockMap<Control>, id: u32, start: Instant) -> Result<Control
         expired(start)?;
     }
 }
-fn verify_bulk(bulk: &BlockMap<Bulk>, seed: u32) -> Result<()> {
+fn verify_bulk(bulk: &Block<Bulk>, seed: u32) -> Result<()> {
     bulk.read_with(|reader| {
         let mut words = [0; 1024];
         for at in (0..262144).step_by(words.len()) {

@@ -22,7 +22,7 @@
             assert_eq!(generated::ddr(region) as u32, rp1_proto::SHM_WINDOW + region.ddr_offset);
             assert_eq!(generated::sram(region) as u32, rp1_proto::LINK_START + u32::from(region.sram_offset));
         }
-        let _: fn(Proc1Link) -> transport::RingTx<crate::Word, transport::notify::TicketIrq> =
+        let _: fn(Proc1Link) -> transport::RingTx<crate::Word, transport::notify::HostIrq> =
             |link| link.r#type;
         let _: fn(Proc1Link) -> transport::RingRx<crate::types::Word, crate::WakeDoorbell1> =
             |link| link.down;

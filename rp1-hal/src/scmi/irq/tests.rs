@@ -363,7 +363,7 @@ fn late_request_is_pended_and_malformed_request_gets_protocol_error() {
     assert!(!f.pending);
 }
 
-// v3 S9/S11: model both level sampling rules and a pulse.
+// Model both level sampling rules and a pulse.
 #[test]
 fn delivery_variants_lose_no_requests_and_bound_spurious_entries() {
     for delivery in [Delivery::Pulse, Delivery::AtReturn, Delivery::Continuous] {

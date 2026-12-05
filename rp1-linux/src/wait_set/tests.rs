@@ -21,7 +21,7 @@ const OFFSETS: [usize; 2] = [0x100, 0x200];
 
 impl Rig {
     fn new() -> Self {
-        let (session, mut peer) = crate::tests::strict_session(LATCHED_WAKE);
+        let (session, mut peer) = crate::tests::session_with_caps(LATCHED_WAKE);
         let mut int = [0; 4];
         peer.read_exact(&mut int).unwrap();
         assert_eq!(u32::from_ne_bytes(int), 1);

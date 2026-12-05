@@ -1,11 +1,11 @@
 //! How the two sides tell each other that a ring has data. Each endpoint carries its notifier
 //! as a type parameter, chosen by the declaration (`notify = "poll"` or `"irq"`). [`Poll`]
-//! compiles to nothing. IRQ endpoints use the ticketed link wake (protocol.md §3.3).
+//! compiles to nothing. IRQ endpoints use link-wake tickets (protocol.md §3.3).
 //!
 //! | Direction | Notifier | Signal |
 //! |---|---|---|
-//! | RP1 -> Linux | [`TicketIrq`] | one pulse of MSI-X vector `rp1_proto::irq::VECTOR` |
-//! | Linux -> RP1 | [`TicketDoorbell`] | the `PROCn_INTF` force bit of a bank-0 pin |
+//! | RP1 -> Linux | [`HostIrq`] | one pulse of MSI-X vector `rp1_proto::irq::VECTOR` |
+//! | Linux -> RP1 | [`WakeDoorbell`] | the `PROCn_INTF` force bit of a bank-0 pin |
 //!
 //! # RP1 -> Linux
 //!
@@ -76,7 +76,7 @@ pub(crate) mod sealed {
 
         /// Wake the reader of `ring` if it sleeps. Returns whether it notified.
         fn wake<T: Message>(&mut self, _: Token, ring: &mut shm::RingTx<T>) -> bool;
-        /// Reserve up to `max` slots. A ticketed writer arms credit before rechecking Full.
+        /// Reserve up to `max` slots. An IRQ writer arms credit before rechecking Full.
         #[inline(always)]
         fn reserve<T: Message>(
             &mut self,
@@ -133,9 +133,9 @@ pub(crate) mod sealed {
     }
 }
 
-/// How an RP1 writer tells Linux that data arrived: [`Poll`] or [`TicketIrq`].
+/// How an RP1 writer tells Linux that data arrived: [`Poll`] or [`HostIrq`].
 pub trait Notify: sealed::Notify {}
-/// How Linux wakes an RP1 reader: [`Poll`] or [`TicketDoorbell`].
+/// How Linux wakes an RP1 reader: [`Poll`] or [`WakeDoorbell`].
 pub trait Wake: sealed::Wake {}
 
 /// No notification: the peer polls. Costs nothing, and a `Poll` reader never arms its ring.
@@ -364,7 +364,7 @@ pub(crate) type LiveSession = fn() -> Result<Session, SessionError>;
 
 /// The RX ticket publisher, called only by the generated vector owner's rings.
 #[doc(hidden)]
-pub struct TicketIrq {
+pub struct HostIrq {
     publisher: Publisher<Session, LiveSession>,
     pub(crate) credit: Option<Waiter<Session, LiveSession>>,
     data: *mut u8,
@@ -372,7 +372,7 @@ pub struct TicketIrq {
     pulse: Pulse,
 }
 
-impl TicketIrq {
+impl HostIrq {
     pub(crate) unsafe fn attach(data: *mut u8, ctrl: *mut u8, credit: bool) -> Result<Self, Error> {
         let live: LiveSession = crate::generated::wake_session;
         let scope = live().map_err(|_| Error::Reset)?;
@@ -441,8 +441,8 @@ impl Pulse {
     }
 }
 
-impl Notify for TicketIrq {}
-impl sealed::Notify for TicketIrq {
+impl Notify for HostIrq {}
+impl sealed::Notify for HostIrq {
     #[inline(always)]
     fn check(&self, _: sealed::Token) -> Result<(), Error> {
         self.publisher.check_live().map_err(|_| Error::Reset)
@@ -519,7 +519,7 @@ fn reserve_credit(
 
 /// The downlink reader pairs the force-level ISR with RX tickets.
 #[doc(hidden)]
-pub struct TicketDoorbell<const PIN: u8, const CORE: u8> {
+pub struct WakeDoorbell<const PIN: u8, const CORE: u8> {
     pub(crate) ticket: Option<Waiter<Session, LiveSession>>,
     credit: Option<Publisher<Session, LiveSession>>,
     credit_pulse: Pulse,
@@ -531,7 +531,7 @@ pub struct TicketDoorbell<const PIN: u8, const CORE: u8> {
     credited_tail: Option<u32>,
 }
 
-impl<const PIN: u8, const CORE: u8> TicketDoorbell<PIN, CORE> {
+impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
     pub(crate) unsafe fn attach(
         data: *mut u8,
         ctrl: *mut u8,
@@ -571,8 +571,8 @@ impl<const PIN: u8, const CORE: u8> TicketDoorbell<PIN, CORE> {
     }
 }
 
-impl<const PIN: u8, const CORE: u8> Wake for TicketDoorbell<PIN, CORE> {}
-impl<const PIN: u8, const CORE: u8> sealed::Wake for TicketDoorbell<PIN, CORE> {
+impl<const PIN: u8, const CORE: u8> Wake for WakeDoorbell<PIN, CORE> {}
+impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
     #[inline(always)]
     fn check(&self, _: sealed::Token) -> Result<(), Error> {
         match crate::generated::wake_session() {
@@ -958,7 +958,7 @@ mod tests {
         }
         .unwrap();
         let mut irq =
-            unsafe { TicketIrq::attach(data.as_mut_ptr().cast(), ctrl.as_mut_ptr().cast(), false) }
+            unsafe { HostIrq::attach(data.as_mut_ptr().cast(), ctrl.as_mut_ptr().cast(), false) }
                 .unwrap();
         ring.push(&9u32).unwrap();
         assert!(!sealed::Notify::wake(
@@ -1005,7 +1005,7 @@ mod tests {
         let mut replies = unsafe { shm::RingRx::attach(up, 512, up_ctrl, 128, 4, ov) }.unwrap();
         requests.push_request(&17u32, true).unwrap();
         let doorbell =
-            unsafe { TicketDoorbell::<27, 1>::attach(down, down_ctrl, true, false) }.unwrap();
+            unsafe { WakeDoorbell::<27, 1>::attach(down, down_ctrl, true, false) }.unwrap();
         let rx = RingRx::open(
             unsafe { shm::RingRx::<u32>::attach(down, 512, down_ctrl, 128, 4, ov) }.unwrap(),
             doorbell,
@@ -1013,7 +1013,7 @@ mod tests {
         assert!(!fake::take().contains(&Access::Write(0x400d_2114, 1 << 27)));
         let tx = RingTx::new(
             unsafe { shm::RingTx::<u32>::attach(up, 512, up_ctrl, 128, 4, ov) }.unwrap(),
-            unsafe { TicketIrq::attach(up, up_ctrl, false) }.unwrap(),
+            unsafe { HostIrq::attach(up, up_ctrl, false) }.unwrap(),
         );
         let mut server = Server::new(tx, rx);
         let pulses = || {
@@ -1077,7 +1077,7 @@ mod tests {
         }
         .unwrap();
         let mut bell = unsafe {
-            TicketDoorbell::<27, 1>::attach(
+            WakeDoorbell::<27, 1>::attach(
                 data.as_mut_ptr().cast(),
                 ctrl.as_mut_ptr().cast(),
                 false,
@@ -1309,11 +1309,11 @@ mod credit_tests {
         let up_ctrl = up.ctrl.as_mut_ptr().cast();
         let tx = RingTx::new(
             reply_writer,
-            unsafe { TicketIrq::attach(up_data, up_ctrl, true) }.unwrap(),
+            unsafe { HostIrq::attach(up_data, up_ctrl, true) }.unwrap(),
         );
         let rx = RingRx::open(
             request_reader,
-            unsafe { TicketDoorbell::<27, 1>::attach(down_data, down_ctrl, false, true) }.unwrap(),
+            unsafe { WakeDoorbell::<27, 1>::attach(down_data, down_ctrl, false, true) }.unwrap(),
         );
         let mut channel = Channel { tx, rx };
 

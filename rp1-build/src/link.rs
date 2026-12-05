@@ -142,7 +142,7 @@ fn endpoint_type(r: &ShmRegion<'_>) -> String {
     match (r.kind, r.notify_irq) {
         (ShmKind::RingToLinux, false) => format!("transport::RingTx<{ty}>"),
         (ShmKind::RingToLinux, true) => {
-            format!("transport::RingTx<{ty}, transport::notify::TicketIrq>")
+            format!("transport::RingTx<{ty}, transport::notify::HostIrq>")
         }
         (ShmKind::RingToRp1, false) => format!("transport::RingRx<{ty}>"),
         (ShmKind::RingToRp1, true) => format!("transport::RingRx<{ty}, super::WakeDoorbell{core}>"),
@@ -159,7 +159,7 @@ fn pair_type(pair: Pair, down: &ShmRegion<'_>, up: &ShmRegion<'_>) -> String {
     let peer = type_path(second.type_name);
     let mut args = format!("{ty}, {peer}");
     if up.notify_irq {
-        args.push_str(", transport::notify::TicketIrq");
+        args.push_str(", transport::notify::HostIrq");
     } else if down.notify_irq {
         args.push_str(", transport::notify::Poll");
     }

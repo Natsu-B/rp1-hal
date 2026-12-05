@@ -37,7 +37,7 @@ impl<Tx: Message, Rx: Message, N: Notify, W: Wake> Channel<Tx, Rx, N, W> {
 
     /// Reply to at most eight requests, bounded by `max` (zero counts as one).
     ///
-    /// Strict IRQ service arms credit when replies are full, or RX when requests
+    /// IRQ service arms credit when replies are full, or RX when requests
     /// are empty. Check all endpoints sharing the doorbell before sleeping.
     pub fn respond(
         &mut self,
@@ -60,7 +60,7 @@ impl<Tx: Message, Rx: Message, N: Notify, W: Wake> Channel<Tx, Rx, N, W> {
 }
 
 impl<Tx, Rx, N, const PIN: u8, const CORE: u8>
-    Channel<Tx, Rx, N, crate::notify::TicketDoorbell<PIN, CORE>>
+    Channel<Tx, Rx, N, crate::notify::WakeDoorbell<PIN, CORE>>
 {
     /// Number of failed attempts to pulse the owned vector for credit.
     pub fn credit_pulse_failures(&self) -> u32 {

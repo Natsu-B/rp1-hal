@@ -268,7 +268,7 @@ fn every_region_has_an_alias_that_names_its_notifier() {
     let d = fixture();
     let (body, _) = fragment(&d);
     for alias in [
-        "pub type Type = transport::RingTx<crate::Word, transport::notify::TicketIrq>;",
+        "pub type Type = transport::RingTx<crate::Word, transport::notify::HostIrq>;",
         "pub type Down = transport::RingRx<crate::types::Word, super::WakeDoorbell1>;",
         "pub type Trace = transport::Block<::core::primitive::u32>;",
         "pub r#type: Type,",
@@ -348,7 +348,7 @@ fn write_case(dir: &Path, name: &str, source: String) -> std::path::PathBuf {
         &path,
         format!(
             "type Word = [u32; 4];\nmod types {{ pub type Word = super::Word; }}\n\
-             type WakeDoorbell1 = ::rp1_link::notify::TicketDoorbell<27, 1>; \
+             type WakeDoorbell1 = ::rp1_link::notify::WakeDoorbell<27, 1>; \
              #[allow(dead_code, non_camel_case_types)] mod proc0_irq {{ pub type IO_BANK0 = \
              ::rp1_rt::interrupt::Binding<::rp1_rt::interrupt::Bank0Irq, 0, 0, \
              ::rp1_rt::interrupt::FixedDoorbell>; }}\n\

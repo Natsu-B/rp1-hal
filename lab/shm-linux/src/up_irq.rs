@@ -105,7 +105,7 @@ pub fn host0(args: impl Iterator<Item = String>) -> Result<()> {
 /// Starts the tick run, then the event stream (answered when it is sent): returns the event
 /// request's id and time.
 fn start_both(
-    ctrl: &mut rp1_linux::BlockMap<Control>,
+    ctrl: &mut rp1_linux::Block<Control>,
     ids: &mut Ids,
     count: u32,
     events: u32,
