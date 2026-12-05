@@ -262,8 +262,8 @@ RMW atomic のメソッドは持たない。
   - 旧 vector 57（PROC_MISC）を捨てた理由: 57 は Linux の rp1 ドライバの番号表で `RP1_INT_PROC_MISC`（DOC、dt-bindings rp1.h）
     だが源が特定できず（mailbox PROC_EVENTS ch0/ch3 は HW 2026-11-04 で否定）、源だけを止める方法も無かった（MSIX_CFG の
     ENABLE は TEST も止める）。往復の数値は vector 57 と 29 で差が無い（下）。
-  - 受け手の約束: 起床は合図。起床のたびと元の期限でデータと ticket を見直し、期限で見つけたデータは
-    `NotifyLost` として報告する（protocol.md §3.4）。Linux が vector を有効にする前（UIO の最初の `write(1)` の前）の
+  - 受け手の約束: 起床は合図。起床のたびと元の期限でデータと ticket を見直す。arm した後の期限の走査で count なしに見つけた
+    データは、絶対期限の readiness 待ちでは `NotifyLost`、相対期限の待ちと RPC ではそのまま返す（protocol.md §3.4）。Linux が vector を有効にする前（UIO の最初の `write(1)` の前）の
     パルスは失われる。UIO が無効の間（起床から `write(1)` まで）の複数のパルスは 1 回にまとまる（lazy disable）。
   - 往復（Linux が GPIO27 INTF ドアベル → proc1 が link+0x14 に返してパルス → `poll`+`read` で起床）: cold boot 2 回で
     2000 回 p50 8.5 / p99 10.3〜10.7 / max 14.5〜17.5 µs、5000 回 p50 7.8〜8.6 / p99 10.4〜10.9 / max 14.8〜16.8 µs。
@@ -327,8 +327,9 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
 
 - ビルド時に生成し、ローダーが当てる overlay（declaration-and-note.md §3）が `reserved-memory`（`no-map`、連続、1 MiB 単位）を 1 つ足す。物理アドレスはボード表の固定領域。
   既存の `rp1-ddr-scratch@21000000`（64 KiB、`no-map`）と同じやり方を一般化したもの（HW 実績あり）。
-- overlay が `shm` ごとに `generic-uio` ノードを足す（名前 `rp1:<name>`、領域 + 必要なら IRQ）。`/sys/class/uio/uioN/name` で探す。
-  標準カーネル（6.12.75-rpt-rpi-2712）は `CONFIG_UIO=m`、`CONFIG_UIO_PDRV_GENIRQ=m`（設定ファイルで確認、実機の動作は未確認）。
+- overlay が `shm` の領域ごとに `generic-uio` ノードを足す（名前 `rp1:<name>`、mapping だけ）。RP1 → Linux の割り込みは
+  別のノード `rp1:irq`（`host_irq = true` のときだけ、MSI-X vector 29）で受ける。`/sys/class/uio/uioN/name` で探す。
+  標準カーネル（6.12.75-rpt-rpi-2712）は `CONFIG_UIO=m`、`CONFIG_UIO_PDRV_GENIRQ=m`（設定ファイルで確認。実機での動作は下の HW の行）。
   アクセス権は udev ルールでグループ（例 `rp1`）に与え、root を不要にする。rp1-build が `70-rp1.rules`（次の 2 行）を書き出す:
 
   ```
@@ -364,13 +365,14 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
   read/write(1) まで使えた（旧エコーの IRQ 往復 2000 回 成功、この時点の起動一式のみ）。gid 1001 は EACCES。この時点では udev を通さず
   所有とモードを手で合わせた（initramfs に udev が無かった）。実機の udev での確認は上の 2026-12-01。
 - **mmap の属性**:
-  - `uncached`（既定）: UIO の物理メモリ mmap は arm64 では Device 属性になる（DOC: `uio_mmap_physical` が `pgprot_noncached`）。
+  - `uncached`（今のビルドが受け付ける唯一の `linux_map`）: UIO の物理メモリ mmap は arm64 では Device 属性になる（DOC: `uio_mmap_physical` が `pgprot_noncached`）。
     Device 属性ではアラインされていないアクセスと `DC ZVA` がフォルトするため、libc の `memcpy` / `memset` を直接使うと SIGBUS になりうる。
     `rp1-linux` は整列した volatile u32/u64 アクセスだけを使い、利用者に生の `&[u8]` を渡さない（STATIC）。
     実測（HW 2026-10-28、UIO で `rp1-ddr-scratch` 0x21000000 の 64 KiB）:
     64 bit 読み出し 893 MB/s、64 bit 書き込み 531 MB/s、32 bit 読み 1 回 約 129 ns。libc `memcpy` は整列済みなら成功
     （読み出し 1.9 GB/s）、非整列は読み書きとも SIGBUS、`memset` は SIGBUS。
-  - `cached`（試験的）: `no-map` を外した領域を `/dev/mem`（`O_SYNC` なし）で cacheable に mmap し、読む前・渡す前に `DC CIVAC` を
+  - `cached`: 今のビルドは拒否する（`linux_map = "cached"` はエラー）。以下は過去の実験と、将来 cacheable な経路を作る場合の仮説（HYP）。
+    `no-map` を外した領域を `/dev/mem`（`O_SYNC` なし）で cacheable に mmap し、読む前・渡す前に `DC CIVAC` を
     ユーザー空間から発行する（標準カーネルは `CONFIG_STRICT_DEVMEM` 無効なので RAM の mmap が可能。root が必要）。
     HW（2026-11-05）: 今の overlay の `rp1-shm`（`no-map`）を `/dev/mem`（`O_SYNC` なし）で mmap すると Device 属性になる
     （非整列 `ldr` が SIGBUS、64 bit 読み 705 MB/s ≒ UIO）。arm64 の `phys_mem_access_prot` は線形マップに無い pfn を
@@ -385,7 +387,8 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
 - v0.1 は cold boot のみ。PCIe リセットで outbound ATU が消える（HW、2026-09-29）。
 - kexec など、ローダーを通らない再起動は非対応（RP1 が古い物理アドレスへ書き続ける恐れがある）。
   通常の再起動では EEPROM のブートローダーが RP1 をリセットするので、書き込みは止まる。
-- Linux 側 uncached の速度は上記（HW）。M3 から DDR を読む遅延・帯域と、Linux 側 cached の速度は未測定。
+- Linux 側 uncached の速度は上記（HW、2026-10-28 の構成）。M3 から DDR の読み書きの遅延・帯域は §7.1 の HW（2026-10-29 の組）。
+  Linux 側 cached の速度は未測定。
 
 ## 8.1 v0.1 の範囲
 
@@ -420,7 +423,7 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
 | 2026-10-23 | 宣言は `[package.metadata.rp1]`、ローダーは `.note.rp1` を読む | 別ファイル不要、ビルド前に宣言が存在する |
 | 2026-10-23 | コア別の関数・static とグローバル変数の両コア到達はビルドエラー | 1 イメージの安全性 |
 | 2026-10-23 | ローダーは SD / TFTP を通常の起動の形のまま扱う | 素直な構成 |
-| 2026-10-23 | API 案の論点 1〜6 を了承。`log!` を v0.1 に入れ、UART0 専用。RP1 が UART0 を所有しない構成で `log!` を使えばエラー | ユーザー判断 |
+| 2026-10-23 | 最初の API 案を了承: コアごとの資源引数、proc1 の明示的な起動、型付きの共有データ、固定長のメッセージ、v0.1 の blocking / try API。`log!` を v0.1 に入れ、UART0 専用。RP1 が UART0 を所有しない構成で `log!` を使えばエラー | ユーザー判断 |
 | 2026-10-23 | Linux の DDR を共有メモリにし、`ring` / `channel` / `block` から選ぶ。block は外付け RAM（遅く大きいメモリ）を兼ねる | ユーザー要望・提案 |
 | 2026-10-23 | 「PCIe 初期化中に SRAM が不定」は記憶違いと確認。実機でも問題なし（§3.4） | ユーザー確認 + HW |
 | 2026-10-23 | Linux 用の DT 調整は rp1-build が overlay として生成し、ELF に入れてローダーが最後に当てる（libfdt）。ローダーは当てた後の DTB の衝突も検査 | ユーザー提案・指摘 |
