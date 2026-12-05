@@ -444,48 +444,62 @@ impl<T: Message> RingRx<T> {
     }
     /// `Ok(None)` when empty. `Err(Lost(n))` (overwrite only) reports skipped messages; the
     /// reader has already moved to the oldest surviving slot, so just call `pop` again.
+    /// `Err(Corrupt)`: the slot at `tail` holds a state no writer produces.
     #[cfg_attr(feature = "isram", rp1_macros::isram)]
     pub fn pop(&mut self) -> Result<Option<T>, Error> {
-        let len = size_of::<T>() as u32;
         match self.overflow {
             Overflow::Reject => Ok(self.pop_reject(false)?.map(|(value, _)| value)),
-            Overflow::Overwrite => {
-                for _ in 0..1024 {
-                    let available = self.available64();
-                    if available == 0 {
-                        return Ok(None);
-                    }
-                    let depth = u64::from(self.mask) + 1;
-                    if available > depth {
-                        // More than u32::MAX lost: report it in parts, the next pop continues.
-                        let lost = (available - depth).min(u32::MAX as u64) as u32;
-                        self.advance_tail(lost);
-                        return Err(Error::Lost(lost));
-                    }
-                    let slot = self.slot(self.tail);
-                    barrier();
-                    let (seq, word) = unsafe { (ld(slot, 0), ld(slot, 4)) };
-                    if word & BUSY != 0 || seq != self.tail {
-                        // Being (or already) overwritten by a newer lap; head catches up.
-                        core::hint::spin_loop();
-                        continue;
-                    }
-                    barrier();
-                    let value = unsafe { read_value::<T>(slot.wrapping_add(8)) };
-                    barrier();
-                    let (word2, seq2) = unsafe { (ld(slot, 4), ld(slot, 0)) };
-                    if word2 != word || seq2 != seq {
-                        continue;
-                    }
-                    if word != len {
-                        return Err(Error::Invalid);
-                    }
-                    self.consume();
-                    return Ok(Some(value));
-                }
-                Err(Error::NotReady)
-            }
+            Overflow::Overwrite => self.pop_overwrite(),
         }
+    }
+
+    /// One pass, no retry. The writer fills a slot (`BUSY`, payload, `seq`, length) before it
+    /// stores `head`, so once `head` passes `tail` the slot at `tail` is either complete with
+    /// `seq == tail` or taken by a later lap (`seq` a later lap of `tail`, or `BUSY`). A later
+    /// lap means the message at `tail` is gone: report it lost and move on, without waiting for
+    /// `head` to show the overwrite. Anything else cannot come from a writer.
+    #[inline(always)]
+    fn pop_overwrite(&mut self) -> Result<Option<T>, Error> {
+        let available = self.available64();
+        if available == 0 {
+            return Ok(None);
+        }
+        let depth = u64::from(self.mask) + 1;
+        if available > depth {
+            // More than u32::MAX lost: report it in parts, the next pop continues.
+            let lost = (available - depth).min(u32::MAX as u64) as u32;
+            self.advance_tail(lost);
+            return Err(Error::Lost(lost));
+        }
+        let slot = self.slot(self.tail);
+        barrier();
+        let (seq, word) = unsafe { (ld(slot, 0), ld(slot, 4)) };
+        let lap = seq.wrapping_sub(self.tail);
+        if lap & self.mask != 0 || (lap as i32) < 0 {
+            // Neither this lap nor a later one (a positive multiple of the depth ahead, at most
+            // 2^31 - 1 as for the indices' distance elsewhere).
+            return Err(Error::Corrupt);
+        }
+        let result = if word & BUSY == 0 && lap == 0 {
+            barrier();
+            let value = unsafe { read_value::<T>(slot.wrapping_add(8)) };
+            barrier();
+            let (word2, seq2) = unsafe { (ld(slot, 4), ld(slot, 0)) };
+            if (word2, seq2) != (word, seq) {
+                // Overwritten while it was read.
+                Err(Error::Lost(1))
+            } else if word != size_of::<T>() as u32 {
+                return Err(Error::Invalid);
+            } else {
+                Ok(Some(value))
+            }
+        } else {
+            // A later lap took the slot: `BUSY` at this lap, or its seq.
+            Err(Error::Lost(1))
+        };
+        // One call site: `consume` stays inline.
+        self.consume();
+        result
     }
     /// Complete the released slots through the control window, then publish credit
     /// for the writer's active ticket. Call once after a reject ring advances tail.

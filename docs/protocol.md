@@ -154,7 +154,11 @@ T   payload 8 バイト境界に 0 埋め
   新しい `head_hi` を見たなら `head` も新しい。ずれ得るのは「`head` だけ新しい」場合で、そのとき差は負になり、空（古い `head` と同じ扱い）とみなす。
   `Lost` の件数が `u32::MAX` を超える場合は分けて返す（合計は正確）。`reject` は書き手が `tail` で止まるので上位語を使わない（常に 0）。
   スロットの flags と seq を barrier を挟んでコピーの前後に読み、flags=0・seq=tail が両方一致した場合だけ返す。
-  一致しなければ（書き込み中か、追い越された）再試行し、1024 回続いたら `NotReady` を返す。呼び手が再試行する。`len` が型と違えば `Invalid`。
+  `pop` は 1 回で終わり、待たない。書き手は `BUSY`・payload・seq・長さを書いてから `head` を書くので、`head` が `tail` を越えた後の
+  `tail` のスロットは「完成していて seq=tail」か「後の周回に取られた（seq が tail の後の周回、または `BUSY`）」のどちらか。後の周回なら
+  `tail` の値は失われているので、`head` に表れるのを待たずに `Lost(1)` で 1 つ進める（合計は `head` が追い付いた後も正確）。
+  コピーの前後で flags・seq が変わった場合も同じ。それ以外の seq（前の周回、別のスロットの番号）は書き手が作らない状態で、
+  `Corrupt` を返し、`tail` は進めない。`len` が型と違えば `Invalid`。STATIC（ホスト試験）。
   STATIC: 1 回の読み出しで `head` を読む間、または payload をコピーする間に書き手が `2^32` 件進んで一巡しても、読み手は検出できない。
   `tail` が `2^32` 件の境界をまたぎ、`tail` を公開した後に `tail_hi` を公開する前に読み手が終了すると、再 attach 時に誤って `Lost` を返すことがある。
 
@@ -552,10 +556,10 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 |---|---|
 | `Full` | 書き手: reject リングが満杯。書き手は `dropped` に数える。データは書き手の手元に残る |
 | `Lost(n)` | 読み手: overwrite リングで n 件追い越された（エラーではなく通知。続けて読める） |
-| `Corrupt` | 読み手: スロットの `seq` が期待と違う（`reject`）、`head - tail` が深さを超えた（`reject`） |
+| `Corrupt` | 読み手: スロットの `seq` が期待と違う（`reject`。`overwrite` では後の周回でもない）、`head - tail` が深さを超えた（`reject`） |
 | `Invalid` | スロットの長さが型と違う、リングの種類に合わない呼び出し、NOTE・bundle の形が不正、Linux から書けない block への書き込み |
 | `Reset` | RP1 側（rp1-link）: shm の窓が失われた（PERSTn）、ticket 付き端点のセッション（boot epoch・世代）が変わった、またはその RPC `Server` が以前に返信の公開に失敗した |
-| `NotReady` | ヘッダーが未公開（世代が奇数か 0）、block の書き込み中、overwrite リングの読みが書き手と競合し続けた（1024 回）、セッションがまだ無い。いずれも再試行する |
+| `NotReady` | ヘッダーが未公開（世代が奇数か 0）、block の書き込み中、セッションがまだ無い。いずれも再試行する |
 | `Mismatch` | NOTE の SHA-256・型 ID・名前・世代・合意した caps が合わない |
 | `Missing(kind)` | NOTE に必須の record（kind）が無い |
 | `Unsupported` | この build が読まない NOTE の ELF type か descriptor version |
