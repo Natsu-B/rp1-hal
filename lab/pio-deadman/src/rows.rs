@@ -1,5 +1,5 @@
-//! The hardware rows of DESIGN §6.5. Each logs one `DEADMAN_<ROW>` result line with its raw
-//! extremes; `verify.py` applies HW-BOUNDS.md to them again.
+//! The hardware rows of the dead-man probe. Each logs one `DEADMAN_<ROW>` result line with its
+//! raw extremes; `verify.py` recomputes the bounds of `bench.rs` and applies them again.
 use crate::bench::{
     BOUND1, BOUND8, Bench, GATE_LATCH, GATE_PUSH, GATE_RESTORE, Result, SKEW, TOKEN, check, cycle,
     net_high, now_us, since, until_high, until_low,

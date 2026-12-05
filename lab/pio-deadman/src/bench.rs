@@ -1,5 +1,5 @@
 //! The fixture: the dead-man SM on GPIO13, a PIO sampler on GPIO23, proc1's SysTick, the raw
-//! pad and GPIO words of the planned FORCE and RELEASE, and the bounds of HW-BOUNDS.md.
+//! pad and GPIO words of the planned FORCE and RELEASE, and the bounds the rows are judged by.
 use rp1_hal::{
     clocks::Clocks,
     gpio::{PadConfig, Pull},
@@ -21,7 +21,7 @@ pub const TOKEN: u32 = match dead_man_token(TIMEOUT_US, CLK_SYS_HZ) {
 pub const BOUND1: u32 = dead_man_bound(TOKEN, 1) as u32;
 pub const BOUND8: u32 = dead_man_bound(TOKEN, 8) as u32;
 /// Coarse sanity gates on how far a CPU-timed latency may exceed the interpreter, decided before
-/// data (HW-BOUNDS.md). The excess itself is the reported result; a gate only catches a broken
+/// data. The excess itself is the reported result; a gate only catches a broken
 /// measurement. Each is 2 × (APB accesses × 50 + instructions × 7 + synchroniser stages +
 /// SysTick reads × 2) cycles over the measured interval, the poll counted twice (the fall may
 /// land just after a sample).
@@ -48,7 +48,7 @@ const RIO_SYNC_IN: usize = 0x400e_0008;
 const PAD_OD: u32 = 1 << 7;
 /// PADS_BANK0 DRIVE (5:4) and SLEWFAST (0).
 const PAD_DRIVE_SLEW: u32 = 3 << 4 | 1;
-/// The planned FORCE word of an EN pin (DESIGN §5.4): PIO function, OUTOVER low (2),
+/// The planned FORCE word of an EN pin driven by the dead-man: PIO function, OUTOVER low (2),
 /// OEOVER enable (3).
 const CTRL_FORCE: u32 = 7 | 2 << 12 | 3 << 14;
 

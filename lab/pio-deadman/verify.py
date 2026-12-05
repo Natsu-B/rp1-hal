@@ -8,8 +8,8 @@ UART0_LOG holds one boot from reset to DEADMAN_END. Each JSON file is the output
 stopped after its reply; an optional `window_s` key holds the runner's arm-to-stop time,
 which must stay below the observer's 5 s expiry. The bounds are recomputed here from the
 interpreter formulas, not taken from the log. A row without its data is UNPROVEN, which is not
-a pass. DEADMAN_EXCESS lines report each CPU-timed row's excess over the interpreter (HP1's
-measurement of the APB and synchroniser cost, not a gate); rows that do not pass get a
+a pass. DEADMAN_EXCESS lines report each CPU-timed row's excess over the interpreter (the
+measured APB and synchroniser cost, not a gate); rows that do not pass get a
 DEADMAN_DETAIL line; the last line is the single `DEADMAN_VERIFY result=PASS|FAIL ...` verdict. Missing or
 contradictory DWELL reports require independent review before accepting the measurement.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 CLK_SYS_HZ = 200_000_000
 TIMEOUT_US = 20
 TOKEN = (TIMEOUT_US * CLK_SYS_HZ // 1_000_000 - 48) // 3
-# Coarse sanity gates over the interpreter, from the structural count in HW-BOUNDS.md:
+# Coarse sanity gates over the interpreter, from the structural count in src/bench.rs:
 # 2 × (APB accesses × 50 + instructions × 7 + synchroniser stages + SysTick reads × 2).
 GATE_PUSH = 2 * (5 * 50 + 35 * 7 + 5 + 2 * 2)
 GATE_LATCH = 2 * (9 * 50 + 68 * 7 + 2 + 2 * 2)
@@ -334,7 +334,7 @@ def observer(dump, edges):
 
 
 def excesses(text):
-    """HP1's measured result, reported, not gated. For a CPU-timed row, `min`/`max` bound the
+    """The measured result, reported, not gated. For a CPU-timed row, `min`/`max` bound the
     overhead of every trial (SysTick span minus the SM's own time: APB, synchronisers, polling,
     not separable): min = shortest span − interpreter maximum, max = longest span − interpreter
     minimum. For DWELL, the sampler's width minus the interpreter's width."""

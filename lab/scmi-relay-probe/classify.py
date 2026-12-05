@@ -8,7 +8,7 @@ The first form prints `RELAY_NOTE` lines (why a letter is not OK) and one line
 `RELAY_PROBE a=... b1=... b2=... launch_us=... start_us=... b1_proc1=... b0_proc1_bit27=...`.
 It exits 1 when the boot is not complete (a, b1 and b2 are then ABORT): a missing end marker
 is never a pass. The second form reads the RELAY_PROBE lines of two cold boots and prints
-`RELAY_DECISION design=<A|A_UNDECIDED|B|PENDING_B2|NONE> ...` by the rule of HW-BOUNDS.md, and the
+`RELAY_DECISION design=<A|A_UNDECIDED|B|PENDING_B2|NONE> ...` by the rule in README.md (Outcome), and the
 `RELAY_LIMIT` line (no positive control for the MSI-X observation), which the first form prints too.
 """
 
@@ -28,7 +28,7 @@ LB2_REQUESTS = 120
 SATURATED = 0xFFFF
 BIT27 = 1 << 27
 LINE0, LINE1, LINE57 = 1 << 0, 1 << 1, 1 << 25
-# Compared between the two boots (HW-BOUNDS.md); timing fields are not.
+# Compared between the two boots (README.md, Outcome); timing fields are not.
 DECIDING = ["a", "b1", "b2", "b1_proc1", "b0_proc1_bit27"]
 # "SCMI max-rx-timeout: 30ms" is printed by every boot and is not an error.
 SCMI_ERROR = re.compile(r"scmi.*(timed out|error|fail)", re.I)
@@ -269,9 +269,9 @@ def line(out):
     return "RELAY_PROBE " + " ".join(f"{k}={out[k]}" for k in keys)
 
 
-# `a` values that neither show nor refute relay A (HW-BOUNDS.md): no B decision follows them.
+# `a` values that neither show nor refute relay A: no B decision follows them.
 A_NOT_SHOWN = ("UNPROVEN", "INCONSISTENT")
-# Printed with every boot and every decision (amendment §1, HW-BOUNDS.md).
+# Printed with every boot and every decision (README.md, Outcome).
 LIMIT = (
     "RELAY_LIMIT msix=INTSTATL positive_control=none: the INTSTATL address and meaning are checked "
     "statically only; the bank's PCIE_INTS = 0 is observed separately at every pulse"
@@ -279,7 +279,7 @@ LIMIT = (
 
 
 def decide(texts):
-    """RELAY_DECISION from the RELAY_PROBE lines of the campaign's boots (HW-BOUNDS.md)."""
+    """RELAY_DECISION from the RELAY_PROBE lines of the campaign's boots (README.md, Outcome)."""
     boots = []
     for text in texts:
         found = re.findall(r"^RELAY_PROBE .*$", text, re.M)

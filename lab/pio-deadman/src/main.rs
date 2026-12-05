@@ -1,4 +1,4 @@
-//! HP1 hardware probe of the PIO dead-man (DESIGN §6.5).
+//! Hardware probe of the PIO dead-man (`rp1_hal::pio::DeadMan`).
 //!
 //! Proc1 owns PIO: the dead-man SM on GPIO13 and a pulse sampler on GPIO23 (the bench joins
 //! them through 1 kΩ). Proc0 runs the platform and holds PRIMASK on request. Linux selects a
