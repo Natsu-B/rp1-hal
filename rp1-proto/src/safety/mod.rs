@@ -1,6 +1,8 @@
-//! Safety outputs: the rules shared by RP1 and Linux (v1.0 design §3.4, §5).
+//! Safety outputs: the rules shared by RP1 and Linux (docs/protocol.md §10–§11, docs/safety.md).
 //!
-//! Unstable: nothing places or wires these words yet, and they are not part of the frozen wire.
+//! Unstable. rp1-hal places the gate words and the watcher's `SAFE_STATE` / `TRIP_*` words in
+//! RP1-only shared SRAM and runs them; the Linux-fed `LEASE` word is not placed or wired yet.
+//! None of these words is part of the Linux wire.
 
 /// A rule that a host test switches off to show that the model catches its absence.
 #[cfg(test)]

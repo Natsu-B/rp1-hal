@@ -1,10 +1,10 @@
-//! The lease that keeps the safety outputs enabled (v1.0 design §3.4).
+//! The lease that keeps the safety outputs enabled (docs/protocol.md §10).
 //!
 //! Linux feeds one word, `LEASE = arm << 4 | feed`. The watcher, a periodic interrupt on RP1,
 //! offers each arm generation once, arms only on a word that names the offer, and trips when the
 //! feed stops. Each word has one writer: `LEASE` is Linux's (the holder of the lease lock), the
-//! others are the watcher's. Nothing places or wires these words yet; the host model in
-//! `safety::tests` checks the rules of this file.
+//! others are the watcher's. rp1-hal places the watcher's words in RP1-only shared SRAM; `LEASE`
+//! is not placed or wired yet. The host model in `safety::tests` checks the rules of this file.
 //!
 //! [`Watcher::tick`] runs once per period S on RP1, inlined (`#[inline(always)]`, with its helpers)
 //! into rp1-hal's resident monitor handler. [`Lease`] is the Linux side, in steps that
@@ -22,7 +22,7 @@ pub(crate) const fn next_feed(feed: u32) -> u32 {
     if feed >= FEED_MAX { 1 } else { feed + 1 }
 }
 
-/// The words of the lease. Their place in the link page is not fixed yet.
+/// The words of the lease. None of them has a place in the link page yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Word {
     /// Linux: [`LeaseWord`].

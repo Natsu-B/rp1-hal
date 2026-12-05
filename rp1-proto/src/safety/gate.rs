@@ -1,4 +1,4 @@
-//! The gate of the safety outputs (v1.0 design §5.3, §5.4): who forces the outputs safe, how the
+//! The gate of the safety outputs (docs/protocol.md §11): who forces the outputs safe, how the
 //! watcher releases them, how the owner prepares and drives, and the backstop of a core.
 //!
 //! - **FORCE** ([`force`]): anyone, at any time, without waiting. Whole-word stores from the pin
