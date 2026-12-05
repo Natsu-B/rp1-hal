@@ -240,13 +240,7 @@ GPIO の検査後に新しい要因が立つと、レベル線が次の割り込
 STATIC: proc0 の `link::enable_on_request` は Linux の起動用ドアベルを WFE で待ち、
 要求を受け取ってから共有窓の初期化期限を計る。Linux のユーザー空間から遅れて接続する
 構成では、proc1 の `open` と組み合わせる。起動全体に絶対期限が必要なら、起動用
-`IO_BANK0` と `WaitContext`、期限を `link::enable` に渡す。旧 wire の
-`link::enable(&mut pcie, &mut alarm, &mut irq.TIMER_N)` は
-proc0 で旧方式の SHM 要求を待つ。
-旧 wire では Linux の `wait_ready` が IRQ リングのドアベルを鳴らし、ドアベル割り込みが proc0 にもイベントを送る。
-同じ旧 wire でドアベルのない構成や旧クライアント向けに、10 ms ごとに未使用アラームで WFE から復帰する。
-NVIC 線は無効のまま、起動中だけ SEVONPEND を使い、アラームと pending を解除して返す。
-`try_enable` は独自の起動処理向けの非ブロッキング API。
+`IO_BANK0` と `WaitContext`、期限を `link::enable` に渡す。
 
 STATIC（2026-11-27）: 同期待機にはコアごとに `wait_timer` で専有アラームを確保する。
 `WaitTimer` が比較と NVIC 線を所有する。アラームの入れ替えでマスクするのはこの線だけ。
@@ -337,8 +331,8 @@ RAM 上で動く Linux から RP1 の PCIe コントローラを unbind した�
 窓を失ったとして `SHM_STATUS = SHM_WINDOW_LOST`、`PLAT_PCIE = Lost` を書いて線を止める。回復はしない
 （RP1 の再ロード）。`PCIE_INTS` が 0 の入場が 16 回続くと検出器を止める（`DetectorOff`）。状態は
 `platform::pcie_state()`（両コア）と `Pcie::lost_detail()`（proc0）で読める。
-`rp1::link::try_enable(&mut pcie)` は検出器が `Up` のときだけ公開し、検査と書き込みを PRIMASK の区間で行うので、
-公開と検出が入れ違わない（区間 B の検査の後に始まったリセットは、区間を抜けた直後に IRQ53 が書き換える。STATIC）。
+`rp1::link::enable_on_request` / `enable` は検出器が `Up` のときだけ公開し、最後の検査と `SHM_STATUS` の書き込みを
+IRQ53 を含めて PRIMASK で止めた区間で行うので、公開と検出が入れ違わない（区間 B の検査の後に始まったリセットは、区間を抜けた直後に IRQ53 が書き換える。STATIC）。
 
 **STATIC。** DMA と同じコアに wait_timer を宣言すると、既定でそのコアが IRQ40 を有効にする。
 IRQ40 は全 DMA チャネルの共通線で、DMA はコア 1 つが専有する。

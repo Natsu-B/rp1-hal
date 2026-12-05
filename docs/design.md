@@ -61,7 +61,7 @@ lab/           実験・診断（公開 API ではない）
 | ISRAM（コアごと） | ISR、ホットループ、実行時の PCIe 状態機械 | `#[isram]`（v0.1 は手で付ける、§3.3） |
 | DSRAM（コアごと） | スタック、既定の `.data` / `.bss`、`#[proc0]` / `#[proc1]` static、atomic、executor 状態 | 普通の static（§5 の検査を受ける） |
 | 共有 SRAM `0xff00..` | 予約 | linker ASSERT |
-| Linux DDR | Linux との共有メモリ（`ring` / `channel` / `rpc` / `block`）。block は「遅くて大きい」外付け RAM としても使う | 宣言 `[[package.metadata.rp1.shm]]`、`rp1::link` が生成する型付き端点。api-sketch §4.3（STATIC） |
+| Linux DDR | Linux との共有メモリ（`ring` / `channel` / `rpc` / `block`）。block は「遅くて大きい」外付け RAM としても使う | 宣言 `[[package.metadata.rp1.shm]]`、`rp1::link` が生成する型付き端点。[protocol.md](protocol.md) §2・§5（STATIC） |
 
 既定の `.data` / `.bss` を DSRAM に置く理由: 依存 crate が static の atomic で RMW をしても壊れない。
 大きなバッファは DSRAM に入らないので明示的に `#[shared]` にする。
@@ -304,12 +304,12 @@ VPU firmware（config.txt / cmdline.txt / overlay / initramfs を通常どおり
 
 ## 7.1 Linux 共有メモリの確保（`shm`）
 
-詳細は api-sketch §4.3。物理アドレスはビルド時にボード表の固定領域から決め、overlay の `reserved-memory`（no-map、連続）と
+物理アドレスはビルド時にボード表の固定領域から決め、overlay の `reserved-memory`（no-map、連続）と
 shm ごとの `generic-uio` ノードに焼き込む。ローダーはそのアドレスを共有 SRAM のハンドオフ語に書く。
-proc0 は生成された `rp1::link::try_enable` で予約領域をゼロ化する（STATIC）。
+proc0 は生成された `rp1::link::enable_on_request`（または `enable`）で宣言した領域をゼロ化する（STATIC、[protocol.md §4](protocol.md#4-セッション)）。
 
 STATIC（v0.1 実装）: rpi-cm5 は `0x2200_0000`、予約全体は 1..16 MiB。既存の scratch/openamp 予約を拡張しない。
-Linux の PCIe probe/PERSTn 完了後、UIO の link ページで初期化を要求し、proc0 が `rp1::link::try_enable(&mut pcie)` で ATU と領域を初期化する。
+Linux の PCIe probe/PERSTn 完了後、UIO の link ページで初期化を要求し、proc0 が `rp1::link::enable_on_request` で ATU と領域を初期化する。
 公開は PERSTn 検出器（IRQ53）が `Up` の間だけで、ATU の設定と `SHM_STATUS = 1` はそれぞれ割り込みを止めた区間で検査してから行う（STATIC、ホスト試験のみ）。
 具体的な API・ローダーの開発用パッチ・検証方法は [lab/README.md](../lab/README.md)。
 HW（2026-10-29、同じ組で cold boot 2 回）: 2 MiB 予約の全語を M3 窓から書いて読み戻し一致、ring は各向き 10^6 件で欠落・破損 0、
@@ -322,6 +322,70 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
 公開後のリセットは IRQ53 が検出して `SHM_STATUS = SHM_WINDOW_LOST` にする（STATIC。検出の経路は実機で起こしていない）。
 
 測ること（最初の縦 1 本で）: M3 からの DDR 読み出し遅延・帯域・書き込み帯域、Linux 側 uncached（UIO）と cached（/dev/mem + DC CIVAC）の読み書き速度、UIO の IRQ 待ち遅延。
+
+### 7.1.1 Linux 側の確保と mmap（DT とユーザープロセスだけ）
+
+- ビルド時に生成し、ローダーが当てる overlay（declaration-and-note.md §3）が `reserved-memory`（`no-map`、連続、1 MiB 単位）を 1 つ足す。物理アドレスはボード表の固定領域。
+  既存の `rp1-ddr-scratch@21000000`（64 KiB、`no-map`）と同じやり方を一般化したもの（HW 実績あり）。
+- overlay が `shm` ごとに `generic-uio` ノードを足す（名前 `rp1:<name>`、領域 + 必要なら IRQ）。`/sys/class/uio/uioN/name` で探す。
+  標準カーネル（6.12.75-rpt-rpi-2712）は `CONFIG_UIO=m`、`CONFIG_UIO_PDRV_GENIRQ=m`（設定ファイルで確認、実機の動作は未確認）。
+  アクセス権は udev ルールでグループ（例 `rp1`）に与え、root を不要にする。rp1-build が `70-rp1.rules`（次の 2 行）を書き出す:
+
+  ```
+  SUBSYSTEM=="uio", ATTR{name}=="rp1:*", GROUP="<uio_group>", MODE="0660"
+  SUBSYSTEM=="uio", ATTR{name}=="rp1:header", MODE="0440"
+  ```
+
+  Linux が読むだけのノードは 0440（`rp1_proto::uio::READ_ONLY`）。`rp1:timer` のノードはまだ無く、名前だけ予約してある
+  （`[[shm]]` の名前に `timer` は使えない）。予約前の DT には `timer` という領域があり得るので、ノードを作るまでは 0440 にしない。`rp1-linux` は `rp1:header` を読み取り専用で開く。
+  - STATIC（ホスト試験、同じモードの通常ファイルで代用）: 書き込みで開くと root 以外は EACCES。読み取り専用の mmap は
+    `mprotect` でも書けるようにならない（root でも EACCES）。書き込みで開く古いクライアントは新しいルールでは `rp1:header` を開けない。
+  - 守らないもの: root は 0440 のノードも書き込みで開ける（`/dev/mem` なども同じ）。グループの利用者は `rp1:link`・`rp1:doorbell`・
+    宣言した領域に今までどおり書ける。ルールは後から足したファイルで上書きでき、既にあるノードには再 trigger するまで効かない。
+    再 trigger で変わるのはノードのモードだけで、動いているクライアントが既に書き込みで開いた FD と共有マッピングはそのまま
+    書ける（権限は open と mmap の時にだけ検査される。DOC: Linux の通常の動作、HW 未確認）。稼働中に差し替えるときは、
+    古いクライアントを止めてからルールを適用（`--reload` と trigger）し、その後で新しいクライアントを起動する。
+  - HW（2026-12-01、カーネル 6.12.75+rpt-rpi-2712、systemd-udevd 257 の NFS ルート、起動 1 回、計数対象外。dual-core 例と、
+    この 2 行をグループ `rp1` で生成したルール）:
+    - 起動後のモード: `rp1:header` は 0440 root:rp1、ほかの `rp1:*` 7 ノード（`link`・`doorbell`・`ping-dn`・`ping-up`・
+      `channel-dn`・`channel-up`・`irq`）は 0660 root:rp1。
+    - グループ内の root 以外の利用者: `rp1:header` は読み取り専用で開けて mmap でき、書き込みで開くと EACCES（`O_WRONLY`・`O_RDWR` とも）。
+      読み取り専用の mmap を `mprotect` で書けるようにすると EACCES（root でも同じ）。ほかの 7 ノードは読み書きで開けた。
+    - グループ外の利用者: 8 ノードとも読み取り・書き込みのどちらも EACCES。クライアントは EACCES で終了コード 1。
+    - 新しいクライアント（`linux-ping` の RPC 1000 回 失敗 0、`--channel`、`linux-status` で Ready / Health Ok）は
+      グループ内の root 以外の利用者で動いた。
+    - 読み取り専用化の前にビルドしたクライアントは、新しいルールではグループ内の root 以外の利用者で EACCES（終了コード 1）。
+      root では動き、古いルール（全ノード 0660）ではグループ内の利用者でも動いた。互換性を壊す変更なので再ビルドが要る。
+      新しいクライアントは古いルールでも動いた。
+    - ルールの差し替え: `udevadm control --reload` だけでは既にあるノードのモードは変わらず、続けて
+      `udevadm trigger --action=add --subsystem-match=uio` を実行すると変わった（古いルールへ・新しいルールへの両方向）。
+
+  HW（2026-11-05、cold boot 1 回、全ノード 0660 だった版）: そのルールと同じ所有（root:1000、0660）にした `rp1:*` UIO を uid/gid 1000（補助グループ無し）が開き、mmap・IRQ の
+  read/write(1) まで使えた（旧エコーの IRQ 往復 2000 回 成功、この時点の起動一式のみ）。gid 1001 は EACCES。この時点では udev を通さず
+  所有とモードを手で合わせた（initramfs に udev が無かった）。実機の udev での確認は上の 2026-12-01。
+- **mmap の属性**:
+  - `uncached`（既定）: UIO の物理メモリ mmap は arm64 では Device 属性になる（DOC: `uio_mmap_physical` が `pgprot_noncached`）。
+    Device 属性ではアラインされていないアクセスと `DC ZVA` がフォルトするため、libc の `memcpy` / `memset` を直接使うと SIGBUS になりうる。
+    `rp1-linux` は整列した volatile u32/u64 アクセスだけを使い、利用者に生の `&[u8]` を渡さない（STATIC）。
+    実測（HW 2026-10-28、UIO で `rp1-ddr-scratch` 0x21000000 の 64 KiB）:
+    64 bit 読み出し 893 MB/s、64 bit 書き込み 531 MB/s、32 bit 読み 1 回 約 129 ns。libc `memcpy` は整列済みなら成功
+    （読み出し 1.9 GB/s）、非整列は読み書きとも SIGBUS、`memset` は SIGBUS。
+  - `cached`（試験的）: `no-map` を外した領域を `/dev/mem`（`O_SYNC` なし）で cacheable に mmap し、読む前・渡す前に `DC CIVAC` を
+    ユーザー空間から発行する（標準カーネルは `CONFIG_STRICT_DEVMEM` 無効なので RAM の mmap が可能。root が必要）。
+    HW（2026-11-05）: 今の overlay の `rp1-shm`（`no-map`）を `/dev/mem`（`O_SYNC` なし）で mmap すると Device 属性になる
+    （非整列 `ldr` が SIGBUS、64 bit 読み 705 MB/s ≒ UIO）。arm64 の `phys_mem_access_prot` は線形マップに無い pfn を
+    noncached にするため（DOC）。比較の通常 RAM は cacheable（7.1 GB/s、非整列可）。EL0 の `DC CIVAC` はどちらでも実行できる。
+    よって cached を使うには `no-map` を外した予約が要り、RP1 の書き込みと `DC CIVAC` の正しさは未試験。
+    RP1 からの PCIe 書き込みが CPU キャッシュとコヒーレントでない前提での保守。速さと正しさを測ってから採用を決める。
+- 順序: RP1 は payload → head を posted 書き込みし、同じ窓への読み出し 1 回で到達を確定してから通知する（protocol.md §2.4）。
+- 世代: 領域の先頭に magic と世代番号を置き、proc0 の起動処理が公開する（STATIC、protocol.md §4.2）。Linux 側は世代が一致するまで読まない。
+
+### 7.1.2 制約
+
+- v0.1 は cold boot のみ。PCIe リセットで outbound ATU が消える（HW、2026-09-29）。
+- kexec など、ローダーを通らない再起動は非対応（RP1 が古い物理アドレスへ書き続ける恐れがある）。
+  通常の再起動では EEPROM のブートローダーが RP1 をリセットするので、書き込みは止まる。
+- Linux 側 uncached の速度は上記（HW）。M3 から DDR を読む遅延・帯域と、Linux 側 cached の速度は未測定。
 
 ## 8.1 v0.1 の範囲
 
@@ -356,7 +420,7 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
 | 2026-10-23 | 宣言は `[package.metadata.rp1]`、ローダーは `.note.rp1` を読む | 別ファイル不要、ビルド前に宣言が存在する |
 | 2026-10-23 | コア別の関数・static とグローバル変数の両コア到達はビルドエラー | 1 イメージの安全性 |
 | 2026-10-23 | ローダーは SD / TFTP を通常の起動の形のまま扱う | 素直な構成 |
-| 2026-10-23 | api-sketch §8 の 1〜6 を了承。`log!` を v0.1 に入れ、UART0 専用。RP1 が UART0 を所有しない構成で `log!` を使えばエラー | ユーザー判断 |
+| 2026-10-23 | API 案の論点 1〜6 を了承。`log!` を v0.1 に入れ、UART0 専用。RP1 が UART0 を所有しない構成で `log!` を使えばエラー | ユーザー判断 |
 | 2026-10-23 | Linux の DDR を共有メモリにし、`ring` / `channel` / `block` から選ぶ。block は外付け RAM（遅く大きいメモリ）を兼ねる | ユーザー要望・提案 |
 | 2026-10-23 | 「PCIe 初期化中に SRAM が不定」は記憶違いと確認。実機でも問題なし（§3.4） | ユーザー確認 + HW |
 | 2026-10-23 | Linux 用の DT 調整は rp1-build が overlay として生成し、ELF に入れてローダーが最後に当てる（libfdt）。ローダーは当てた後の DTB の衝突も検査 | ユーザー提案・指摘 |
