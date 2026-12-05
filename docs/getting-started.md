@@ -8,9 +8,10 @@ At the end you have two UART logs (UART10 for the loader and Linux, UART0 for RP
 You need a CM5 Lite on an IO board, two 3.3 V serial adapters, an isolated Ethernet link (for
 TFTP/NFS) or a spare SD card, and a Debian/Ubuntu build host with sudo (§1).
 
-The commands pin the HAL at `ca2c519` and the template at `e926e58`, the pair the hardware run
-used (see [Evidence](#evidence)). Newer HAL and template revisions have not been run through
-this guide on hardware.
+The hardware run behind this guide used HAL `ca2c519` with template `1682519`, booted over
+TFTP/NFS (see [Evidence](#evidence)). The commands pin the template at `e926e58`, which differs
+from `1682519` only in its README. The manual SD route (§5) was not exercised by that run, and
+newer HAL and template revisions have not been run through this guide on hardware.
 
 ## 1. Before you start
 
