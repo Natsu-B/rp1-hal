@@ -112,7 +112,7 @@ impl<T: Message, N: Notify> RingTx<T, N> {
     pub fn head(&self) -> u32 {
         self.ring.head()
     }
-    /// Messages an overwrite ring dropped (0 for reject rings).
+    /// Pushes a reject ring refused with `Full` (always 0 for overwrite rings).
     pub fn dropped(&self) -> u32 {
         self.ring.dropped()
     }
