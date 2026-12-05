@@ -1,8 +1,13 @@
 # RP1 DMA driver
 
 `rp1_hal::dma` drives the RP1 DMA controller, a Synopsys DW AXI DMAC (1.02a-lp02, eight
-channels, one 128-bit AXI master). The v0.2 API does single-block memory-to-memory
-transfers. **HW** denotes measurement, **STATIC** code or tests, **DOC** the datasheet
+channels, one 128-bit AXI master). Each transfer is one contiguous block without linked
+lists: shared-SRAM copies between pool leases, transfers to and from PIO FIFOs
+([PIO FIFOs](#pio-fifos)), and caller-managed raw addresses (`unsafe start_raw`).
+Completion is signalled through IRQ40 on the owning core ([IRQ40 completion](#irq40-completion))
+or observed by explicit polling on a `Polling` channel. [API](#api) lists the calls and the
+outcome of each error; the later sections record how the driver was checked on hardware.
+**HW** denotes measurement, **STATIC** code or tests, **DOC** the datasheet
 or Linux source, and **HYP** a hypothesis.
 
 ## Ownership
