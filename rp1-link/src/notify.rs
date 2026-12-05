@@ -526,6 +526,9 @@ pub struct TicketDoorbell<const PIN: u8, const CORE: u8> {
     scope: Session,
     #[cfg(feature = "test-hooks")]
     pub(crate) skip_arm_readback: bool,
+    /// The tail a `CONTROL_J2` drain credited before its unflushed arm.
+    #[cfg(feature = "test-hooks")]
+    credited_tail: Option<u32>,
 }
 
 impl<const PIN: u8, const CORE: u8> TicketDoorbell<PIN, CORE> {
@@ -553,6 +556,8 @@ impl<const PIN: u8, const CORE: u8> TicketDoorbell<PIN, CORE> {
             scope,
             #[cfg(feature = "test-hooks")]
             skip_arm_readback: false,
+            #[cfg(feature = "test-hooks")]
+            credited_tail: None,
         })
     }
 
@@ -589,6 +594,12 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for TicketDoorbell<PIN, CORE> {
         _: sealed::Token,
         ring: &shm::RingRx<T>,
     ) -> Result<(), Error> {
+        // A `CONTROL_J2` drain credited this tail already. Another readback here would
+        // complete its unflushed arm.
+        #[cfg(feature = "test-hooks")]
+        if self.credited_tail.take() == Some(ring.tail()) {
+            return Ok(());
+        }
         if let Some(credit) = &mut self.credit {
             self.credit_pulse.pending |= ring.publish_credit(credit).map_err(|_| Error::Reset)?;
             self.credit_pulse.retry();
@@ -638,6 +649,11 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for TicketDoorbell<PIN, CORE> {
         };
         let reset = |_| Error::Reset;
         let mut budget = max.max(1);
+        #[cfg(feature = "test-hooks")]
+        let mut credited = {
+            self.credited_tail = None;
+            ring.tail()
+        };
         loop {
             if ring.available() != 0 {
                 if let Err(error) = pop_within(ring, &mut budget, &mut handle) {
@@ -657,16 +673,30 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for TicketDoorbell<PIN, CORE> {
                 // Re-arm and rescan so a subsequent publication can notify us.
                 ticket.cancel().map_err(reset)?;
             }
-            if !ticket.is_armed() {
-                #[cfg(feature = "test-hooks")]
-                let armed = if self.skip_arm_readback {
-                    ticket.__arm_without_readback()
+            #[cfg(feature = "test-hooks")]
+            if !ticket.is_armed() && self.skip_arm_readback {
+                // `CONTROL_J2`: credit the handled messages first, with their readback, then
+                // arm without one. Nothing after the arm in this call reads through the
+                // control window, so the arm stays posted.
+                let credit = if ring.tail() != credited {
+                    self.credit.as_mut()
                 } else {
-                    ticket.arm()
+                    None
                 };
-                #[cfg(not(feature = "test-hooks"))]
-                let armed = ticket.arm();
-                armed.map_err(reset)?;
+                let (signal, more) = ring
+                    .__credit_then_arm_without_readback(credit, ticket)
+                    .map_err(reset)?;
+                credited = ring.tail();
+                self.credited_tail = Some(credited);
+                self.credit_pulse.pending |= signal;
+                self.credit_pulse.retry();
+                if more {
+                    continue;
+                }
+                return Ok(Progress::Idle);
+            }
+            if !ticket.is_armed() {
+                ticket.arm().map_err(reset)?;
                 if ring.available() != 0 {
                     continue;
                 }

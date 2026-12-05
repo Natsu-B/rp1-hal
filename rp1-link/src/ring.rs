@@ -228,7 +228,8 @@ impl<T, const PIN: u8, const CORE: u8> RingRx<T, crate::notify::TicketDoorbell<P
     }
 
     /// Lab control only: with `readback == false`, later drains arm without the readback that
-    /// the protocol needs (`rp1_proto::shm::wake::Waiter::__arm_without_readback`).
+    /// the protocol needs. They publish credit first, so no later access in the drain completes
+    /// the arm (`rp1_proto::shm::RingRx::__credit_then_arm_without_readback`).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn __set_arm_readback(&mut self, readback: bool) {
@@ -498,6 +499,38 @@ mod tests {
         let word = |mem: &Mem, at: usize| u32::from_le_bytes(mem.0[at..at + 4].try_into().unwrap());
         assert_eq!(word(&memory.ctrl, shm::TAIL), 1);
         assert_eq!(word(&memory.ctrl, CREDIT_SEQ), 1);
+    }
+
+    /// The `CONTROL_J2` drain still credits what it handled and arms a fresh ticket, and only
+    /// the arm skips its readback (the order: rp1-proto's posted-store test).
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_drain_without_the_arm_readback_credits_and_arms() {
+        ready();
+        let mut memory = Memory::new();
+        let wake = unsafe {
+            TicketDoorbell::<27, 1>::attach(
+                memory.data.0.as_mut_ptr(),
+                memory.ctrl.0.as_mut_ptr(),
+                false,
+                true,
+            )
+        }
+        .unwrap();
+        let mut rx = memory.rx(wake);
+        rx.__set_arm_readback(false);
+        assert_eq!(rx.drain(4, |_| panic!("empty")), Ok(Progress::Idle));
+        let first = memory.waiting();
+        assert_eq!(first & 1, 1);
+        memory.linux_tx().push_slice(&[[1; 4], [2; 4]]);
+        memory.data.0[CREDIT_WAIT..CREDIT_WAIT + 4].copy_from_slice(&1u32.to_le_bytes());
+        let mut got = Vec::new();
+        assert_eq!(rx.drain(4, |v| got.push(v[0])), Ok(Progress::Idle));
+        assert_eq!(got, [1, 2]);
+        assert_eq!(memory.waiting() & 1, 1);
+        assert_ne!(memory.waiting(), first);
+        let word = |at: usize| u32::from_le_bytes(memory.ctrl.0[at..at + 4].try_into().unwrap());
+        assert_eq!((word(shm::TAIL), word(CREDIT_SEQ)), (2, 1));
     }
 
     /// Exactly `max` messages: all handled, `More` with no ticket armed. The next drain finds

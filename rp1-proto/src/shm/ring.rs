@@ -502,6 +502,31 @@ impl<T: Message> RingRx<T> {
         })
     }
 
+    /// Lab control only (`CONTROL_J2`): publish `credit` as [`Self::publish_credit`] does, then
+    /// arm `waiter` without the readback of the arm store
+    /// ([`Waiter::__arm_without_readback`](super::wake::Waiter::__arm_without_readback)), then
+    /// read `head`. No access after the arm store goes through the control window, so the arm
+    /// stays posted until the reader's next readback there. Returns whether the credit asks for
+    /// a signal and whether messages are readable.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn __credit_then_arm_without_readback<F, G>(
+        &self,
+        credit: Option<&mut super::wake::Publisher<crate::wake::Session, F>>,
+        waiter: &mut super::wake::Waiter<crate::wake::Session, G>,
+    ) -> Result<(bool, bool), crate::wake::SessionError>
+    where
+        F: Fn() -> Result<crate::wake::Session, crate::wake::SessionError>,
+        G: Fn() -> Result<crate::wake::Session, crate::wake::SessionError>,
+    {
+        let signal = match credit {
+            Some(credit) => self.publish_credit(credit)?,
+            None => false,
+        };
+        waiter.__arm_without_readback()?;
+        Ok((signal, self.available() != 0))
+    }
+
     /// Inspect the newest published reject-mode slot without releasing any slots.
     /// The index is returned even on error, so observers can count each slot once.
     #[allow(clippy::type_complexity)]

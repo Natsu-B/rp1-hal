@@ -698,3 +698,121 @@ fn credit_seq_readback_makes_the_ticket_visible_before_notification() {
     assert!(waiter.acknowledge_and_cancel().is_ok());
     assert_eq!(unsafe { ld(data as *const u8, CREDIT_ACK) }, 1);
 }
+
+/// `CONTROL_J2` omits only the readback of the arm. The reader's stores into the control
+/// window are posted until a load through that window lands them. The credit must land before
+/// the arm store, and nothing after the arm store may read through the control window, or the
+/// control would close the race it is meant to leave open.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn unflushed_arm_follows_the_credit_readback_and_stays_posted() {
+    use super::bus::{self, Bus};
+    use core::ops::Range;
+    use std::{cell::RefCell, rc::Rc, vec::Vec};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Access {
+        Load(bool, usize),
+        Store(bool, usize),
+    }
+    /// The reader's view is memory itself; `linux` is what Linux sees of the control window.
+    struct Posted {
+        data: Range<usize>,
+        ctrl: Range<usize>,
+        linux: Vec<u8>,
+        pending: Vec<(usize, Vec<u8>)>,
+        log: Vec<Access>,
+    }
+    impl Posted {
+        fn window(&self, addr: usize) -> (bool, usize) {
+            if self.ctrl.contains(&addr) {
+                (true, addr - self.ctrl.start)
+            } else {
+                assert!(self.data.contains(&addr), "{addr:#x} is outside the ring");
+                (false, addr - self.data.start)
+            }
+        }
+        fn linux_word(&self, offset: usize) -> u32 {
+            u32::from_le_bytes(self.linux[offset..offset + 4].try_into().unwrap())
+        }
+    }
+    impl Bus for Posted {
+        fn load(&mut self, addr: usize, size: usize) -> u64 {
+            let (ctrl, offset) = self.window(addr);
+            if ctrl {
+                for (at, bytes) in self.pending.drain(..) {
+                    self.linux[at..at + bytes.len()].copy_from_slice(&bytes);
+                }
+            }
+            self.log.push(Access::Load(ctrl, offset));
+            let mut word = [0; 8];
+            unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, word.as_mut_ptr(), size) };
+            u64::from_le_bytes(word)
+        }
+        fn store(&mut self, addr: usize, size: usize, value: u64) {
+            let (ctrl, offset) = self.window(addr);
+            let bytes = &value.to_le_bytes()[..size];
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, size) };
+            if ctrl {
+                self.pending.push((offset, bytes.to_vec()));
+            }
+            self.log.push(Access::Store(ctrl, offset));
+        }
+        fn barrier(&mut self) {}
+        fn is_32_bit(&self) -> bool {
+            true
+        }
+    }
+
+    const DATA: usize = CONTROL_SIZE + 16;
+    let mut data = mem::<DATA>();
+    let mut ctrl = mem::<CONTROL_SIZE>();
+    let (d, c) = (data.0.as_mut_ptr(), ctrl.0.as_mut_ptr());
+    let scope = Session::new(2, 2).unwrap();
+    let live = move || Ok(scope);
+    // Linux publishes one message and arms for credit, as a writer that found the ring full.
+    let mut tx =
+        unsafe { RingTx::<u32>::attach(d, DATA, c, CONTROL_SIZE, 1, Overflow::Reject) }.unwrap();
+    tx.push(&7).unwrap();
+    let mut credit_wait = unsafe { Words::credit(d, c).waiter(scope, live) }.unwrap();
+    credit_wait.arm().unwrap();
+    let credit_ticket = unsafe { ld(d, CREDIT_WAIT) };
+
+    let mut rx =
+        unsafe { RingRx::<u32>::attach(d, DATA, c, CONTROL_SIZE, 1, Overflow::Reject) }.unwrap();
+    let mut waiter = unsafe { Words::rx(d, c).waiter(scope, live) }.unwrap();
+    let mut credit = unsafe { Words::credit(d, c).publisher(scope, live) }.unwrap();
+    let posted = Rc::new(RefCell::new(Posted {
+        data: d as usize..d as usize + DATA,
+        ctrl: c as usize..c as usize + CONTROL_SIZE,
+        linux: ctrl.0.to_vec(),
+        pending: Vec::new(),
+        log: Vec::new(),
+    }));
+    let result = bus::run(&posted, || {
+        assert_eq!(rx.pop(), Ok(Some(7)));
+        rx.__credit_then_arm_without_readback(Some(&mut credit), &mut waiter)
+    });
+    assert_eq!(result, Ok((true, false)));
+
+    let posted = posted.borrow();
+    // Linux sees the released slot and the credit, but not the arm.
+    assert_eq!(posted.linux_word(TAIL), 1);
+    assert_eq!(posted.linux_word(CREDIT_SEQ), credit_ticket);
+    assert_eq!(unsafe { ld(c, RX_WAIT) } & 1, 1);
+    assert_eq!(posted.linux_word(RX_WAIT), 0);
+    // Order: credit seq store, its readback, the arm store, then the head check, and no load
+    // through the control window after the arm store.
+    let at = |access| posted.log.iter().position(|a| *a == access).unwrap();
+    let arm = at(Access::Store(true, RX_WAIT));
+    assert!(at(Access::Store(true, CREDIT_SEQ)) < at(Access::Load(true, CREDIT_SEQ)));
+    assert!(at(Access::Load(true, CREDIT_SEQ)) < arm);
+    assert!(posted.log[arm..].contains(&Access::Load(false, HEAD)));
+    assert!(
+        !posted.log[arm..]
+            .iter()
+            .any(|a| matches!(a, Access::Load(true, _))),
+        "{:?}",
+        posted.log
+    );
+}
