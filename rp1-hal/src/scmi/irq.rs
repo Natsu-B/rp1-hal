@@ -291,8 +291,8 @@ pub(crate) unsafe fn install<L: Line>(held: u32) {
 }
 
 /// [`install`] without clearing the channel, for a start in an epoch whose server already
-/// served: a request in flight stays where it is. Votes and counters start again at zero
-/// (a reload should keep them; not implemented).
+/// served: the channel and any request in flight stay where they are. Votes and counters start
+/// again at zero; a future seamless reload must preserve them (not implemented).
 ///
 /// # Safety
 /// As [`install`].
