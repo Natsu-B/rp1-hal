@@ -101,7 +101,10 @@ PROC0_CONTRACT = {
     "IRQ_PROC0_BEGIN": {},
     "IRQ_P0_TIMER0": {**TIMER, "ipsr": 42},
     "IRQ_P0_DBELL": {**DBELL, "pin": 26},
+    "IRQ_PROC0_XCORE": {"p0_wrong": 0, "p1_wrong": 0},
+    "IRQ_PROC0_UNHANDLED": {"p0": 0, "p1": 0},
     "IRQ_PROC0_STACK": {"p0_free": at_least(MIN_STACK_FREE), "p1_free": at_least(MIN_STACK_FREE)},
+    "IRQ_PROC0_MASKED": {"p0_max_us": at_most(MAX_MASKED_US), "p1_max_us": at_most(MAX_MASKED_US)},
     "IRQ_PROC0_PASS": {},
 }
 LOCAL_I2C_CONTRACT = {

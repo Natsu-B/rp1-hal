@@ -123,7 +123,10 @@ def proc0_uart0(nonce=OTHER):
         "IRQ_PROC0_BEGIN",
         "IRQ_P0_TIMER0 n=1000 ipsr=42 us=1000006 late_max_us=5 resync=0 pre_pending=0 post_pending=0",
         "IRQ_P0_DBELL pin=26 n=1 ipsr=16 pre_pending=0 post_pending=0",
+        "IRQ_PROC0_XCORE p0_wrong=0 p1_wrong=0",
+        "IRQ_PROC0_UNHANDLED p0=0 p1=0",
         "IRQ_PROC0_STACK p0_free=1320 p1_free=1104",
+        "IRQ_PROC0_MASKED p0_max_us=40 p1_max_us=2",
         "IRQ_PROC0_PASS",
     ])
 
@@ -252,6 +255,20 @@ class VerifyIrq(unittest.TestCase):
         self.assertFails(proc0_failures(low, proc0_uart10()), "IRQ_P0_TIMER0: n=999")
         bad_stack = proc0_uart0().replace("p0_free=1320", "p0_free=511")
         self.assertFails(proc0_failures(bad_stack, proc0_uart10()), "IRQ_PROC0_STACK: p0_free=511")
+        for old, new, needle in [
+            ("p0_wrong=0", "p0_wrong=1", "IRQ_PROC0_XCORE: p0_wrong=1"),
+            ("p1_wrong=0", "p1_wrong=2", "IRQ_PROC0_XCORE: p1_wrong=2"),
+            ("IRQ_PROC0_UNHANDLED p0=0", "IRQ_PROC0_UNHANDLED p0=1", "IRQ_PROC0_UNHANDLED: p0=1"),
+            ("p1=0 nonce", "p1=1 nonce", "IRQ_PROC0_UNHANDLED: p1=1"),
+            ("p0_max_us=40", "p0_max_us=101", "IRQ_PROC0_MASKED: p0_max_us=101"),
+            ("p1_max_us=2", "p1_max_us=150", "IRQ_PROC0_MASKED: p1_max_us=150"),
+        ]:
+            with self.subTest(new=new):
+                self.assertFails(proc0_failures(changed(old, new, proc0_uart0()), proc0_uart10()), needle)
+        for marker in ("IRQ_PROC0_XCORE", "IRQ_PROC0_UNHANDLED", "IRQ_PROC0_MASKED"):
+            with self.subTest(missing=marker):
+                without = "".join(l for l in proc0_uart0().splitlines(True) if marker not in l)
+                self.assertFails(proc0_failures(without, proc0_uart10()), f"{marker}: missing")
         self.assertFails(proc0_failures(proc0_uart0(), proc0_uart10(NONCE)), "IRQ_NONCE")
 
     def test_log_lines(self):
