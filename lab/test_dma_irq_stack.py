@@ -153,6 +153,27 @@ class StackBoundTests(unittest.TestCase):
         self.assertEqual(calls.depth(ROOT)[0], 8)
         self.assertEqual(calls.cuts, {"panic_fmt"})
 
+    def test_irq40_is_bound_on_the_owner_and_default_on_the_peer(self):
+        default, handler = 0x2000_0101, 0x2000_0401
+        symbols = {handler: ("__rp1_p1_DMA", 8), default: ("__rp1_default", 2)}
+
+        def vectors(owner_vector):
+            tables = [[default] * stack_bound.VECTORS for _ in (0, 1)]
+            tables[1][stack_bound.DMA] = owner_vector
+            return tables
+
+        self.assertIsNone(stack_bound.dma_binding(vectors(handler), symbols, 1))
+        # A missing owner vector, the handler on the wrong core, another handler.
+        self.assertIn("owner", stack_bound.dma_binding(vectors(default), symbols, 1))
+        self.assertIn("core0 (owner)", stack_bound.dma_binding(vectors(handler), symbols, 0))
+        both = vectors(handler)
+        both[0][stack_bound.DMA] = 0x2000_0601
+        with_p0 = {**symbols, 0x2000_0601: ("__rp1_p0_DMA", 8)}
+        self.assertIsNone(stack_bound.dma_binding(vectors(handler), with_p0, 1))
+        self.assertIn("core1 (peer)", stack_bound.dma_binding(both, with_p0, 0))
+        other = {**symbols, 0x2000_0501: ("__rp1_p1_SPI", 8)}
+        self.assertIn("owner", stack_bound.dma_binding(vectors(0x2000_0501), other, 1))
+
     @unittest.skipUnless(
         shutil.which("arm-none-eabi-as") and shutil.which(stack_bound.DISASSEMBLER),
         "needs arm-none-eabi binutils",

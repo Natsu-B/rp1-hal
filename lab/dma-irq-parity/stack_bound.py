@@ -10,6 +10,9 @@ address loaded from a literal pool in straight-line code. Unresolved targets are
 above the piece's entry.
 
     stack_bound.py --owner 0 IMAGE...    compare with STACK_NESTING in verify.py
+
+It first checks that IRQ40 is bound to the owner core's generated DMA handler and left to the
+default handler on the peer (the product checker does not know which core owns the fixture).
 """
 import argparse
 import bisect
@@ -25,6 +28,7 @@ HARDFAULT, FAULTS = 3, (4, 5, 6)
 VECTORS, CORE_VECTORS = 80, 512
 PANIC = re.compile(r"panic|unwrap_failed|expect_failed|slice\w*_fail|index_fail")
 HANDLER = re.compile(r"__rp1_p[01]_DMA$")
+DMA = 16 + 40
 WAKER_TABLE = re.compile(r"observe5waker6VTABLE$")
 OUTLINED = "OUTLINED_FUNCTION"
 REGISTERS = [f"r{n}" for n in range(10)] + ["sl", "fp", "ip", "sp", "lr", "pc"]
@@ -345,6 +349,7 @@ class Image:
             section = next(s for s in sections if s[1] == 1 and s[3] <= table < s[3] + s[5])
             waker_table = struct.unpack_from("<4I", data, section[4] + table - section[3])
         self.program = Program(listing, symbols, waker_table)
+        self.symbols = symbols
 
     def levels(self, core):
         """{level: (bytes, path)} of the handlers that can nest on this core."""
@@ -365,6 +370,20 @@ class Image:
         return levels
 
 
+def dma_binding(vectors, symbols, owner):
+    """Why the IRQ40 vectors are wrong, or None: the owner core's vector must be its generated
+    DMA handler and the peer's the default handler of its unused lines."""
+    for core in (0, 1):
+        table = vectors[core]
+        unused = max(table[16:], key=table.count)
+        name = symbols.get(table[DMA], ("?", 0))[0]
+        if core == owner and (table[DMA] == unused or name != f"__rp1_p{core}_DMA"):
+            return f"core{core} (owner) IRQ40 vector {table[DMA]:#x} <{name}> is not its DMA handler"
+        if core != owner and table[DMA] != unused:
+            return f"core{core} (peer) IRQ40 vector {table[DMA]:#x} <{name}> is not the default handler"
+    return None
+
+
 def nesting(levels):
     return sum(levels) + FRAME * len(levels)
 
@@ -379,6 +398,9 @@ def main():
     bounds = {core: {} for core in (0, 1)}
     for path in args.images:
         image = Image(path)
+        if error := dma_binding(image.vectors, image.symbols, args.owner):
+            print(f"{path}: {error}")
+            return 1
         for core in (0, 1):
             levels = image.levels(core)
             for level, (size, path_) in sorted(levels.items()):
