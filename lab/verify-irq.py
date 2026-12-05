@@ -20,7 +20,8 @@ PASS needs every marker once, with the values of the contract below (not just pr
 `IRQ_PROOF_FAIL`, the profile’s pass line as the last marker, the USB-PD banner lines
 (`usb_pd_init status 3`, `max-current 3000`), and the Linux checks for that profile. The SHM
 regression and each profile’s notification proofs in check-irq.sh order are required unless --proof-only
-is given. Any `<NAME>_STALL` fails. Findings that
+is given. Each workload row must report the counts, budget and burst check-irq.sh asks for, so
+a reduced run cannot pass. Any `<NAME>_STALL` fails. Findings that
 are not pass conditions (`IRQ_INTF_ONLY`, the record-only `CONTROL_J1` / `CONTROL_J2` lines)
 are printed as `INFO`.
 
@@ -52,6 +53,11 @@ MAX_MASKED_US = 100
 LOG_MAIN_LINES = 20
 # shm-linux's default suite: commands 1..8 and 10..13, each answered with a `p1 shm cmd=` line.
 SHM_COMMANDS = 12
+# The workloads check-irq.sh asks for. A row that reports less work is a failure.
+HOST0_COUNT = 100_000
+MIX_COUNT = 100_000
+MIX_TICKS = 2000  # up_irq.rs TICK_COUNT
+MORE_COUNT, MORE_MAX, MORE_BURST = 100_000, 1, 128
 
 MARKER = re.compile(r"\bIRQ_[A-Z0-9_]+\b")
 FIELD = re.compile(r"\b([a-z][a-z0-9_]*)=(\S+)")
@@ -255,7 +261,8 @@ UART10_PROOF = [
 UART10_NOTIFY = [
     ("(b) DOWNIRQ", r"\bDOWNIRQ ring=down1 n=1000000 missing=0 corrupt=0 stalls=0 "),
     ("(b) DOWNIRQ_PASS", r"\bDOWNIRQ_PASS\b"),
-    ("(h) DOWNIRQ_MORE", r"\bDOWNIRQ_MORE raises=[1-9]\d* missing=0 corrupt=0 stalls=0\b"),
+    ("(h) DOWNIRQ_MORE", rf"\bDOWNIRQ_MORE n={MORE_COUNT} max={MORE_MAX} burst={MORE_BURST} "
+                         r"raises=[1-9]\d* missing=0 corrupt=0 stalls=0\b"),
     ("(h) DOWNIRQ_MORE_PASS", r"\bDOWNIRQ_MORE_PASS\b"),
     ("(i) 50 killed writers", r"\bDOWNIRQ_KILLS=50\b"),
     ("(i) DOWNIRQ after them", r"\bDOWNIRQ ring=down1 n=10000 missing=0 corrupt=0 stalls=0 "),
@@ -279,10 +286,17 @@ UART10_PROC0_PROOF = [
 UART10_PROC0_REGRESSION = [
     ("(c)(d) DOWN0IRQ", r"\bDOWN0IRQ ring=down0 n=10000 missing=0 corrupt=0 stalls=0 "),
     ("(c)(d) DOWN0IRQ_PASS", r"\bDOWN0IRQ_PASS\b"),
-    ("(g) RINGIRQ0_PASS", r"\bRINGIRQ0_PASS\b"),
+    ("(g) RINGIRQ0 burst row", rf"\bRINGIRQ0 name=burst-irq n={HOST0_COUNT} missing=0 corrupt=0 "
+                               r"stale=\d+ batch=32 gap_us=0 .*\bcheck=ok\b"),
+    ("(g) RINGIRQ0 paced row", rf"\bRINGIRQ0 name=paced-irq n={HOST0_COUNT} missing=0 corrupt=0 "
+                               r"stale=\d+ batch=32 gap_us=100 .*\bsleeps=[1-9]\d* woken=[1-9]\d* "
+                               r"late=\d+ check=ok\b"),
+    ("(g) RINGIRQ0_PASS", rf"\bRINGIRQ0_PASS count={HOST0_COUNT}(?!\S)"),
     ("(g) SCMI still serving", r"\bRP1_STATUS .*\bpcie=Up scmi=Serving\(requests=[1-9]"),
     ("(g) cores healthy", r"\bRP1_HEALTH Ok\b"),
-    ("(e) MIXIRQ", r"\bMIXIRQ .*\bmissing=0 corrupt=0 .*\blate_pct=(?:0\.\d+|1\.00)\b"),
+    ("(e) MIXIRQ", rf"\bMIXIRQ events={MIX_COUNT} ticks=\d+ ticks_sent=[1-9]\d* ticks_full=\d+ "
+                   r"tick_errors=0 tick_late_max_us=\d+ missing=0 corrupt=0 waits=\d+ late=\d+ "
+                   r"late_pct=(?:0\.\d+|1\.00)\b"),
     ("(e) MIXIRQ_PASS", r"\bMIXIRQ_PASS\b"),
     ("(f) listener refused", r"\bIRQ_LISTENER_BUSY\b"),
     ("(f) listener reopened", r"\bIRQ_LISTENER_READY generation=[1-9]\d*\b"),
@@ -347,6 +361,7 @@ def verify_uart10(text, nonce, steps, final_check=None):
         passed = re.findall(r"\bIRQ_LISTENER_PASS generation=([1-9]\d*)\b", boot)
         if len(busy) != 1 or len(ready) != 1 or ready != passed:
             failures.append("UART10 listener proof needs one refusal and matching reopen generation")
+    failures += workload_failures(boot, {name for name, _ in steps})
     if final_check:
         failures += verify_final_cores(boot, final_check, nonce)
     info.extend(re.findall(r"\bPING_RTT n=1000[^\n]*", boot))
@@ -355,6 +370,29 @@ def verify_uart10(text, nonce, steps, final_check=None):
             line = re.search(rf"\b{name} .*", boot)
             info.append(line.group(0).strip() if line else f"{name}: not recorded")
     return failures, info
+
+
+def workload_failures(boot, steps):
+    """The sums the step patterns cannot check: each host0 run's late wakes against its sleeps
+    (shm-linux's 1 % bound), and that every tick of the mixed run was received or found the
+    ring full."""
+    failures = []
+    if "(g) RINGIRQ0 paced row" in steps:
+        for name in ("burst-irq", "paced-irq"):
+            m = re.search(rf"\bRINGIRQ0 name={name} .*\bsleeps=(\d+) woken=(\d+) late=(\d+)", boot)
+            if m is None:
+                continue
+            sleeps, woken, late = map(int, m.groups())
+            if sleeps and (woken == 0 or late * 100 > sleeps):
+                failures.append(f"UART10 (g) RINGIRQ0 {name}: woken={woken} late={late} for {sleeps} sleeps")
+    if "(e) MIXIRQ" in steps:
+        m = re.search(r"\bMIXIRQ events=\d+ ticks=(\d+) ticks_sent=(\d+) ticks_full=(\d+)", boot)
+        if m is not None:
+            received, sent, full = map(int, m.groups())
+            if received != sent or sent + full != MIX_TICKS:
+                failures.append(f"UART10 (e) MIXIRQ: ticks={received} ticks_sent={sent} "
+                                f"ticks_full={full}, not all {MIX_TICKS} ticks accounted")
+    return failures
 
 
 def verify_final_cores(boot, check, nonce):

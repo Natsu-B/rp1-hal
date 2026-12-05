@@ -4,7 +4,8 @@
 //!
 //! - `down-irq [--max N] [--burst N] [count]`: ring `down1`, proc1, doorbell GPIO27. Prints
 //!   `DOWNIRQ ...` and `DOWNIRQ_PASS`; with a budget below the burst (the handler must run out
-//!   of budget) also `DOWNIRQ_MORE raises=.. missing=..` and `DOWNIRQ_MORE_PASS` instead.
+//!   of budget) also `DOWNIRQ_MORE n=.. max=.. burst=.. raises=.. missing=..` and
+//!   `DOWNIRQ_MORE_PASS` instead.
 //! - `down-irq --stream-only [count]`: send only, no commands (killed by check-irq.sh at a
 //!   random moment; the next run must still go through).
 //! - `down-irq --publish-only N` then `down-irq --open-only N`: the first starts a run and
@@ -217,7 +218,8 @@ pub fn main(ring: &Ring, args: impl Iterator<Item = String>) -> Result<()> {
     let ok = missing == 0 && corrupt == 0 && stalls == 0 && errors == 0;
     if budget < burst {
         println!(
-            "{}_MORE raises={raises} missing={missing} corrupt={corrupt} stalls={stalls}",
+            "{}_MORE n={count} max={budget} burst={burst} raises={raises} missing={missing} \
+             corrupt={corrupt} stalls={stalls}",
             ring.label
         );
         if ok && raises > 0 {

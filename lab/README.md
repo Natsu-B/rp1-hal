@@ -273,13 +273,13 @@ is late).
 | Boot | Command | UART10 result |
 |---|---|---|
 | proc1 | `down-irq 1000000` | `DOWNIRQ_PASS` |
-| proc1 | `down-irq --max 1 --burst 128 100000` | `DOWNIRQ_MORE_PASS` with raises > 0 |
+| proc1 | `down-irq --max 1 --burst 128 100000` | `DOWNIRQ_MORE n=100000 max=1 burst=128` with raises > 0, `DOWNIRQ_MORE_PASS` |
 | proc1 | 50 killed `down-irq --stream-only` writers, then `down-irq 10000` | `DOWNIRQ_KILLS=50`, `DOWNIRQ_KILL_PASS` |
 | proc1 | `down-irq --publish-only 8`, then `down-irq --open-only 8` | `DOWNIRQ_UNRUNG_PASS`, `DOWNIRQ_REOPEN_PASS` |
 | proc1 | `controls` | `CONTROL_J1` / `CONTROL_J2` (head or arm readback omitted, record only) |
 | proc0 | `down0-irq 10000` | `DOWN0IRQ_PASS` |
-| proc0 | `host0-irq 100000` between status checks | `RINGIRQ0_PASS`, SCMI serving, `RP1_HEALTH Ok` |
-| proc0 | `mix-irq 100000` (thread-published `events0` and timer-paced `tick0`) | `MIXIRQ_PASS`, late ≤ 1 % |
+| proc0 | `host0-irq 100000` between status checks | both `RINGIRQ0` rows with `n=100000`, `check=ok` and at most 1 % late wakes (the paced row slept and was woken), `RINGIRQ0_PASS count=100000`, SCMI serving, `RP1_HEALTH Ok` |
+| proc0 | `mix-irq 100000` (thread-published `events0` and timer-paced `tick0`) | `MIXIRQ events=100000`, every tick received, `ticks_sent + ticks_full = 2000`, late ≤ 1 %, `MIXIRQ_PASS` |
 | proc0 | `irq-listener` | `IRQ_LISTENER_BUSY` from the competing process, then `IRQ_LISTENER_READY` for the same generation after the first closes and `IRQ_LISTENER_PASS` |
 
 The kill loop checks delivery by the next writer. To isolate its open-time notification,

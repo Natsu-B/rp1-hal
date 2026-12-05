@@ -75,7 +75,7 @@ DOWNIRQ ring=down1 n=1000000 missing=0 corrupt=0 stalls=0 max=16 burst=1 entries
 DOWNIRQ_PASS
 DOWNIRQ_RC=0
 DOWNIRQ ring=down1 n=100000 missing=0 corrupt=0 stalls=0 max=1 burst=128 entries=100020 raises=99000 stale=0 errors=0 seconds=2.000000 msgs_per_s=50000
-DOWNIRQ_MORE raises=99000 missing=0 corrupt=0 stalls=0
+DOWNIRQ_MORE n=100000 max=1 burst=128 raises=99000 missing=0 corrupt=0 stalls=0
 DOWNIRQ_MORE_PASS
 DOWNIRQ_MORE_RC=0
 DOWNIRQ_KILLS=50
@@ -364,7 +364,11 @@ class VerifyIrq(unittest.TestCase):
         for old, new, needle in [
             ("DOWNIRQ ring=down1 n=1000000 missing=0 corrupt=0 stalls=0",
              "DOWNIRQ ring=down1 n=1000000 missing=1 corrupt=0 stalls=0", "(b) DOWNIRQ"),
-            ("DOWNIRQ_MORE raises=99000", "DOWNIRQ_MORE raises=0", "(h) DOWNIRQ_MORE"),
+            ("raises=99000 missing", "raises=0 missing", "(h) DOWNIRQ_MORE"),
+            # A reduced budget-exhaustion workload.
+            ("DOWNIRQ_MORE n=100000", "DOWNIRQ_MORE n=1", "(h) DOWNIRQ_MORE"),
+            ("DOWNIRQ_MORE n=100000 max=1", "DOWNIRQ_MORE n=100000 max=16", "(h) DOWNIRQ_MORE"),
+            ("max=1 burst=128 raises", "max=1 burst=2 raises", "(h) DOWNIRQ_MORE"),
             ("DOWNIRQ_KILLS=50", "DOWNIRQ_KILLS=12", "(i) 50 killed writers"),
             ("DOWNIRQ_KILL_PASS\n", "", "(i) DOWNIRQ_KILL_PASS"),
             # The reader took them before the reopen: the step proves nothing.
@@ -398,6 +402,24 @@ class VerifyIrq(unittest.TestCase):
             ("RINGIRQ0_PASS count=100000\n", "RINGIRQ0_FAIL runs=['paced-irq']\n", "RINGIRQ0_PASS"),
             ("scmi=Serving(requests=131)", "scmi=Stalled", "(g) SCMI still serving"),
             ("late_pct=0.14", "late_pct=1.50", "(e) MIXIRQ"),
+            # A reduced workload: each row must report the work check-irq.sh asked for.
+            ("RINGIRQ0 name=burst-irq n=100000", "RINGIRQ0 name=burst-irq n=1", "(g) RINGIRQ0 burst row"),
+            ("RINGIRQ0 name=paced-irq n=100000", "RINGIRQ0 name=paced-irq n=1", "(g) RINGIRQ0 paced row"),
+            ("RINGIRQ0 name=burst-irq n=100000 missing=0 corrupt=0 stale=0 batch=32 gap_us=0 seconds=0.500000 sleeps=3 woken=3 late=0 check=ok\n",
+             "", "(g) RINGIRQ0 burst row"),
+            ("RINGIRQ0 name=paced-irq n=100000 missing=0 corrupt=0 stale=0 batch=32 gap_us=100 seconds=0.400000 sleeps=3000 woken=2990 late=10 check=ok\n",
+             "", "(g) RINGIRQ0 paced row"),
+            ("gap_us=100", "gap_us=0", "(g) RINGIRQ0 paced row"),
+            ("sleeps=3000 woken=2990", "sleeps=0 woken=0", "(g) RINGIRQ0 paced row"),
+            ("RINGIRQ0_PASS count=100000", "RINGIRQ0_PASS count=1", "(g) RINGIRQ0_PASS"),
+            # The 1 % wait bound, with the client's own verdict still printed as ok.
+            ("sleeps=3000 woken=2990 late=10", "sleeps=3000 woken=2990 late=31", "RINGIRQ0 paced-irq: woken=2990 late=31"),
+            ("sleeps=3 woken=3 late=0", "sleeps=3 woken=0 late=0", "RINGIRQ0 burst-irq: woken=0"),
+            ("MIXIRQ events=100000", "MIXIRQ events=1", "(e) MIXIRQ"),
+            ("ticks=2000 ticks_sent=2000 ticks_full=0", "ticks=1 ticks_sent=1 ticks_full=0", "not all 2000 ticks"),
+            ("ticks=2000 ticks_sent=2000 ticks_full=0", "ticks=1990 ticks_sent=2000 ticks_full=0", "not all 2000 ticks"),
+            ("ticks=2000 ticks_sent=2000 ticks_full=0", "ticks=1900 ticks_sent=1900 ticks_full=99", "not all 2000 ticks"),
+            ("ticks_sent=2000 ticks_full=0 tick_errors=0", "ticks_sent=2000 ticks_full=0 tick_errors=1", "(e) MIXIRQ"),
             ("IRQ_LISTENER_BUSY\n", "", "(f) listener refused"),
             ("IRQ_LISTENER_READY generation=2\n", "", "(f) listener reopened"),
             ("IRQ_LISTENER_PASS generation=2\n", "", "(f) listener pass"),
@@ -441,6 +463,18 @@ class VerifyIrq(unittest.TestCase):
             self.assertTrue(printed, f"{name} is not in the firmware")
             fields = {field for f in printed for field in re.findall(r"([a-z][a-z0-9_]*)=[{\d]", f)}
             self.assertLessEqual(set(wanted), fields, key)
+
+    def test_workloads_match_check_irq_and_shm_linux(self):
+        import re
+        here = pathlib.Path(__file__).parent
+        script = here.joinpath("check-irq.sh").read_text()
+        self.assertIn(f"step RINGIRQ0 180 host0-irq {v.HOST0_COUNT}\n", script)
+        self.assertIn(f"step MIXIRQ 120 mix-irq {v.MIX_COUNT}\n", script)
+        self.assertIn(f"step DOWNIRQ_MORE 120 down-irq --max {v.MORE_MAX} --burst {v.MORE_BURST} "
+                      f"{v.MORE_COUNT}\n", script)
+        up_irq = here.joinpath("shm-linux", "src", "up_irq.rs").read_text()
+        self.assertRegex(up_irq, rf"const TICK_COUNT: u32 = {v.MIX_TICKS};")
+        self.assertRegex(up_irq, r'\("burst-irq", 32, 0, false\), \("paced-irq", 32, 100, true\)')
 
     def test_command_line(self):
         import tempfile
