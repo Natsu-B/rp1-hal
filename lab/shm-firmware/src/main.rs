@@ -232,6 +232,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
             Err(OpenError::NotReady(pending)) => init = pending,
             Err(OpenError::Reset) => panic!("SHM window lost"),
             Err(OpenError::Attach(error)) => panic!("SHM attach: {error}"),
+            Err(OpenError::Rejected(error)) => panic!("SHM startup rejected: {error:?}"),
         }
         serve_proc1(
             #[cfg(feature = "adc")]

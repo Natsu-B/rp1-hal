@@ -36,7 +36,10 @@ pub enum OpenError<Init> {
     NotReady(Init),
     /// PERSTn took the window away. Reload RP1 to recover.
     Reset,
-    /// An invalid status or a failed endpoint attachment. The token is spent.
+    /// The startup owner committed this rejection, including its request deadline. The token
+    /// is spent.
+    Rejected(rp1_proto::wake::StartupError),
+    /// An unknown status or a failed endpoint attachment. The token is spent.
     Attach(Error),
 }
 
@@ -44,8 +47,6 @@ pub enum OpenError<Init> {
 #[derive(Debug)]
 pub enum OpenUntilError {
     Open(OpenError<core::convert::Infallible>),
-    /// The startup owner committed a rejection, including its request deadline.
-    Rejected(rp1_proto::wake::StartupError),
     /// Proc0 entered a terminal state before publishing a startup result.
     Proc0Down {
         state: rp1_proto::status::CoreState,

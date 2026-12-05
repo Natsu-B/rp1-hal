@@ -64,17 +64,36 @@ fn open_with<I, T>(
 ) -> Result<T, OpenError<I>> {
     match status() {
         0 => return Err(OpenError::NotReady(init)),
-        link::SHM_WINDOW_LOST => return Err(OpenError::Reset),
         link::SHM_READY => {}
-        _ => return Err(OpenError::Attach(Error::Invalid)),
+        other => return Err(status_error(other)),
     }
     barrier();
     let endpoints = attach().map_err(OpenError::Attach)?;
     match status() {
         link::SHM_READY => Ok(endpoints),
-        link::SHM_WINDOW_LOST => Err(OpenError::Reset),
-        _ => Err(OpenError::Attach(Error::Invalid)),
+        other => Err(status_error(other)),
     }
+}
+
+/// A status that is neither pending nor Ready, decoded from the word that was read.
+fn status_error<I>(status: u32) -> OpenError<I> {
+    if status == link::SHM_WINDOW_LOST {
+        return OpenError::Reset;
+    }
+    match StartupError::from_status(status) {
+        Some(rejected) => OpenError::Rejected(rejected),
+        None => OpenError::Attach(Error::Invalid),
+    }
+}
+
+/// The token back while the open is pending; otherwise the error, with the token spent.
+fn pending<I>(error: OpenError<I>) -> Result<I, OpenUntilError> {
+    Err(OpenUntilError::Open(match error {
+        OpenError::NotReady(init) => return Ok(init),
+        OpenError::Reset => OpenError::Reset,
+        OpenError::Rejected(rejected) => OpenError::Rejected(rejected),
+        OpenError::Attach(error) => OpenError::Attach(error),
+    }))
 }
 
 /// Use the core-local one-shot while waiting for proc0's retained startup result.
@@ -115,9 +134,7 @@ fn open_sleeping<I, T>(
     loop {
         match try_open(init) {
             Ok(endpoints) => return Ok(endpoints),
-            Err(OpenError::NotReady(token)) => init = token,
-            Err(OpenError::Reset) => return Err(OpenUntilError::Open(OpenError::Reset)),
-            Err(OpenError::Attach(error)) => return Err(startup_open_error(error, read_status)),
+            Err(error) => init = pending(error)?,
         }
         if let Some((state, reason)) = terminal() {
             return Err(OpenUntilError::Proc0Down { state, reason });
@@ -133,27 +150,15 @@ fn startup_open_probe<I, T>(
 ) -> impl FnMut() -> Option<Result<T, OpenUntilError>> {
     let mut init = Some(init);
     move || match try_open(init.take().unwrap()) {
-        Err(OpenError::NotReady(token)) => {
-            init = Some(token);
-            None
-        }
-        Err(OpenError::Reset) => Some(Err(OpenUntilError::Open(OpenError::Reset))),
-        Err(OpenError::Attach(error)) => Some(Err(startup_open_error(error, read_status))),
+        Err(error) => match pending(error) {
+            Ok(token) => {
+                init = Some(token);
+                None
+            }
+            Err(error) => Some(Err(error)),
+        },
         Ok(endpoints) => Some(Ok(endpoints)),
     }
-}
-
-fn startup_open_error(error: Error, status: impl FnOnce() -> u32) -> OpenUntilError {
-    if error == Error::Invalid {
-        let status = status();
-        if status == link::SHM_WINDOW_LOST {
-            return OpenUntilError::Open(OpenError::Reset);
-        }
-        if let Some(rejected) = StartupError::from_status(status) {
-            return OpenUntilError::Rejected(rejected);
-        }
-    }
-    OpenUntilError::Open(OpenError::Attach(error))
 }
 
 pub(crate) fn read_status() -> u32 {
@@ -283,16 +288,16 @@ pub unsafe fn enable<P: LinePriority>(
     // Do not discard a force that arrived while proc0 was in platform initialization.
     irq.enable();
     context.check_irq(irq).map_err(StartupEnableError::Wait)?;
-    let request = match context.wait_until(end, || {
+    let admission = match context.wait_until(end, || {
         startup_request(read_link, boot, offered, layout.required_caps)
     }) {
-        Ok(request) => request,
+        Ok(admission) => admission?,
         Err(rp1_hal::timer::Error::Timeout) => {
             return commit_startup(pcie, 0, Err(StartupError::Timeout), end, notify);
         }
         Err(error) => return Err(StartupEnableError::Wait(error)),
     };
-    finish_startup(pcie, layout, boot, request, end, notify)
+    finish_startup(pcie, layout, boot, admission, end, notify)
 }
 
 /// Wait by IRQ for Linux to request startup, then bound the window transaction.
@@ -312,12 +317,12 @@ pub unsafe fn enable_on_request<P: LinePriority>(
     guard
         .check_irq(irq)
         .map_err(|error| StartupEnableError::Wait(error.into()))?;
-    let (request, end) = startup_on_request(
+    let (admission, end) = startup_on_request(
         || startup_request(read_link, boot, offered, layout.required_caps),
         rp1_rt::wait_for_event,
         || Deadline::after(timeout),
     )?;
-    finish_startup(pcie, layout, boot, request, end, notify)
+    finish_startup(pcie, layout, boot, admission, end, notify)
 }
 
 fn startup_identity() -> Result<(BootEpoch, u32), EnableError> {
@@ -335,34 +340,40 @@ fn wait_for_startup<T>(mut probe: impl FnMut() -> Option<T>, mut sleep: impl FnM
     }
 }
 
-type StartupRequest = Result<(Request, u32), StartupEnableError>;
+/// The startup request read from the mailbox, as proc0 answers it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Admission {
+    /// Initialize with the caps both sides support.
+    Admitted { request: Request, caps: u32 },
+    /// Commit `error` as the result of the request with sequence `seq`.
+    Rejected { seq: u32, error: StartupError },
+}
+
+/// `None` while no request of this boot is posted; `Err` when the window cannot be used.
+type StartupRequest = Option<Result<Admission, StartupEnableError>>;
 
 fn startup_on_request(
-    probe: impl FnMut() -> Option<StartupRequest>,
+    probe: impl FnMut() -> StartupRequest,
     sleep: impl FnMut(),
     deadline: impl FnOnce() -> Result<Deadline, rp1_hal::timer::Error>,
-) -> Result<(StartupRequest, Deadline), StartupEnableError> {
-    let request = wait_for_startup(probe, sleep);
-    match request {
-        Err(error @ StartupEnableError::Window(_)) => Err(error),
-        _ => Ok((request, deadline().map_err(StartupEnableError::Wait)?)),
-    }
+) -> Result<(Admission, Deadline), StartupEnableError> {
+    let admission = wait_for_startup(probe, sleep)?;
+    Ok((admission, deadline().map_err(StartupEnableError::Wait)?))
 }
 
 fn finish_startup(
     pcie: &mut Pcie,
     layout: StartupLayout<'_>,
     boot: BootEpoch,
-    request: StartupRequest,
+    admission: Admission,
     end: Deadline,
     notify: impl FnOnce(),
 ) -> Result<u32, StartupEnableError> {
-    let (seq, result) = match request {
-        Ok((request, caps)) => (request.seq, unsafe {
+    let (seq, result) = match admission {
+        Admission::Admitted { request, caps } => (request.seq, unsafe {
             initialize(pcie, layout, boot, caps, end)
         }),
-        Err(StartupEnableError::Rejected(error)) => (read_link(mailbox::REQUEST_SEQ), Err(error)),
-        Err(error) => return Err(error),
+        Admission::Rejected { seq, error } => (seq, Err(error)),
     };
     commit_startup(pcie, seq, result, end, notify)
 }
@@ -386,7 +397,7 @@ fn startup_request(
     boot: BootEpoch,
     offered: u32,
     required: u32,
-) -> Option<Result<(Request, u32), StartupEnableError>> {
+) -> StartupRequest {
     match PcieState::from_word(read(rp1_proto::status::PLAT_PCIE)) {
         PcieState::Up => {}
         state => return Some(Err(EnableError::Detector(state).into())),
@@ -412,19 +423,14 @@ fn startup_request(
         seq: read(mailbox::REQUEST_SEQ),
         required_caps: read(mailbox::REQUIRED_CAPS),
     };
-    let result = request
-        .accept(opcode, boot.word(), offered)
-        .map_err(|error| {
-            StartupEnableError::Rejected(match error {
-                SessionError::Unsupported => StartupError::Unsupported,
-                _ => StartupError::InvalidRequest,
-            })
-        });
-    Some(result.and_then(|caps| {
-        if caps & required != required {
-            return Err(StartupEnableError::Rejected(StartupError::Unsupported));
-        }
-        Ok((request, caps))
+    let rejected = |error| Admission::Rejected {
+        seq: request.seq,
+        error,
+    };
+    Some(Ok(match request.accept(opcode, boot.word(), offered) {
+        Ok(caps) if caps & required == required => Admission::Admitted { request, caps },
+        Ok(_) | Err(SessionError::Unsupported) => rejected(StartupError::Unsupported),
+        Err(_) => rejected(StartupError::InvalidRequest),
     }))
 }
 
@@ -638,6 +644,10 @@ mod tests {
             open_with((), || 2, attach),
             Err(OpenError::Attach(Error::Invalid))
         ));
+        assert!(matches!(
+            open_with((), || 0x12, attach),
+            Err(OpenError::Attach(Error::Invalid))
+        ));
     }
 
     #[test]
@@ -714,7 +724,10 @@ mod startup_tests {
             || Ok(Deadline::at(Instant::from_ticks(now.get() + timeout))),
         )
         .unwrap();
-        assert_eq!(request.unwrap().0.seq, 1);
+        let Admission::Admitted { request, .. } = request else {
+            panic!("expected an admitted request");
+        };
+        assert_eq!(request.seq, 1);
         assert_eq!(end.instant().ticks(), request_at + timeout);
     }
 
@@ -796,25 +809,26 @@ mod startup_tests {
         let decide = |opcode, epoch, seq, caps| req(opcode, epoch, seq, caps, 0).unwrap();
         assert_eq!(
             decide(3, 2, 1, offered),
-            Ok((
-                Request {
+            Ok(Admission::Admitted {
+                request: Request {
                     epoch: 2,
                     seq: 1,
                     required_caps: offered
                 },
-                offered
-            ))
+                caps: offered
+            })
         );
+        // A rejection names the sequence of the request it refused.
         for (opcode, epoch, seq, caps, error) in [
             (1, 2, 1, offered, StartupError::Unsupported),
-            (2, 2, 1, offered, StartupError::Unsupported),
+            (2, 2, 5, offered, StartupError::Unsupported),
             (3, 2, 0, offered, StartupError::InvalidRequest),
-            (3, 2, 1, offered | 4, StartupError::Unsupported),
+            (3, 2, 7, offered | 4, StartupError::Unsupported),
             (3, 2, 1, offered & !2, StartupError::Unsupported),
         ] {
             assert_eq!(
                 decide(opcode, epoch, seq, caps),
-                Err(StartupEnableError::Rejected(error))
+                Ok(Admission::Rejected { seq, error })
             );
         }
         assert_eq!(
@@ -848,9 +862,15 @@ mod startup_tests {
         };
         assert_eq!(
             read_request(IRQ_STARTUP_CAPS),
-            Some(Err(StartupEnableError::Rejected(StartupError::Unsupported)))
+            Some(Ok(Admission::Rejected {
+                seq: mailbox::FIRST_REQUEST,
+                error: StartupError::Unsupported
+            }))
         );
-        assert!(matches!(read_request(REQUIRED | CREDIT_WAKE), Some(Ok(_))));
+        assert!(matches!(
+            read_request(REQUIRED | CREDIT_WAKE),
+            Some(Ok(Admission::Admitted { .. }))
+        ));
     }
 
     #[test]
@@ -875,14 +895,14 @@ mod startup_tests {
         assert_eq!(read_request(2), None);
         assert_eq!(
             read_request(4),
-            Some(Ok((
-                Request {
+            Some(Ok(Admission::Admitted {
+                request: Request {
                     epoch: 4,
                     seq: mailbox::FIRST_REQUEST,
                     required_caps: IRQ_STARTUP_CAPS,
                 },
-                IRQ_STARTUP_CAPS,
-            )))
+                caps: IRQ_STARTUP_CAPS,
+            }))
         );
     }
 
@@ -971,6 +991,8 @@ mod startup_tests {
         assert_eq!(sram[sram_end], 1);
     }
 
+    /// The rejection comes from the status word the open read, once: a later read does not
+    /// reclassify it, and an attachment that fails for another reason stays that failure.
     #[test]
     fn proc1_distinguishes_rejection_from_an_invalid_layout() {
         for (status, expected) in [
@@ -979,21 +1001,26 @@ mod startup_tests {
             (0x14, StartupError::Timeout),
             (0x15, StartupError::Initialization),
         ] {
-            let Err(OpenError::Attach(error)) = open_with((), || status, || Ok(())) else {
-                panic!("unexpected attachment result");
-            };
+            let mut reads = 0;
+            let result = open_with(
+                (),
+                || {
+                    reads += 1;
+                    status
+                },
+                || -> Result<(), Error> { panic!("attach after a rejection") },
+            );
+            assert!(matches!(result, Err(OpenError::Rejected(error)) if error == expected));
+            assert_eq!(reads, 1);
             assert!(matches!(
-                startup_open_error(error, || status),
-                OpenUntilError::Rejected(error) if error == expected
+                pending(result.unwrap_err()),
+                Err(OpenUntilError::Open(OpenError::Rejected(error))) if error == expected
             ));
         }
         assert!(matches!(
-            startup_open_error(Error::Invalid, || 0x12),
-            OpenUntilError::Open(OpenError::Attach(Error::Invalid))
+            open_with((), || link::SHM_READY, || Err::<(), _>(Error::Invalid)),
+            Err(OpenError::Attach(Error::Invalid))
         ));
-        assert!(matches!(
-            startup_open_error(Error::Invalid, || link::SHM_WINDOW_LOST),
-            OpenUntilError::Open(OpenError::Reset)
-        ));
+        assert!(matches!(pending(OpenError::NotReady(7)), Ok(7)));
     }
 }
