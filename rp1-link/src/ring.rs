@@ -520,6 +520,92 @@ mod tests {
         assert_ne!(memory.waiting(), armed);
     }
 
+    /// Two endpoints share proc1's incoming doorbell, as the irq-proof `ping` server and
+    /// `down1` do. The handler acknowledges the force once, before either scan. Linux publishes
+    /// on the second endpoint while the thread scans the first, and on the first endpoint
+    /// (already armed again) while the thread scans the second. A scan that returns
+    /// [`Progress::More`] raises the doorbell itself. Neither ring stalls.
+    #[test]
+    fn endpoints_sharing_one_doorbell_do_not_stall() {
+        use crate::notify::Doorbell;
+        use rp1_proto::shm::wake::Words;
+        ready();
+        const INTF: usize = 0x400d_0108 + 0xc;
+        fake::alias(INTF + 0x2000, INTF, true);
+        fake::alias(INTF + 0x3000, INTF, false);
+        let doorbell = unsafe { Doorbell::<27, 1>::new() };
+        let (mut requests, mut replies, mut down1) = (Memory::new(), Memory::new(), Memory::new());
+        let mut ping = crate::Server::new(replies.tx(Poll), requests.irq_rx());
+        let mut down1_rx = down1.irq_rx();
+        let mut reply_rx = replies.rx(Poll);
+        // Linux: commit the message, then ring the doorbell when the reader's ticket is armed.
+        let scope = crate::generated::wake_session().unwrap();
+        let linux = |memory: &mut Memory| {
+            let tx = memory.linux_tx();
+            let words =
+                unsafe { Words::rx(memory.data.0.as_mut_ptr(), memory.ctrl.0.as_mut_ptr()) };
+            let publisher = unsafe { words.publisher(scope, crate::generated::wake_session) };
+            (tx, publisher.unwrap())
+        };
+        let (mut ping_tx, mut ping_bell) = linux(&mut requests);
+        let (mut down1_tx, mut down1_bell) = linux(&mut down1);
+        let publish = |tx: &mut shm::RingTx<Word>, bell: &mut shm::wake::Publisher<_, _>, v| {
+            tx.push(&[v; 4]).unwrap();
+            if bell.publish(|| ()).unwrap() {
+                doorbell.raise();
+            }
+        };
+
+        // Both readers start armed. The ping scan takes up to 4 requests, the down1 scan 2.
+        assert_eq!(ping.serve(4, |_| panic!("empty")), Ok(Progress::Idle));
+        assert_eq!(down1_rx.drain(2, |_| panic!("empty")), Ok(Progress::Idle));
+        publish(&mut ping_tx, &mut ping_bell, 1);
+        assert!(doorbell.is_pending());
+
+        let (mut pings, mut down1_got) = (Vec::new(), Vec::new());
+        let mut rounds = 0;
+        while doorbell.is_pending() {
+            rounds += 1;
+            assert!(rounds <= 5, "the doorbell keeps ringing");
+            doorbell.ack_and_signal();
+            // Round 1: five down1 messages arrive during the ping scan. The down1 budget of 2
+            // leaves `More` in rounds 1 and 2, and in round 2 only the self-kick brings the
+            // thread back.
+            let more_ping = ping.serve(4, |request| {
+                pings.push(request[0]);
+                if request[0] == 1 {
+                    for v in [9, 10, 11, 12, 13] {
+                        publish(&mut down1_tx, &mut down1_bell, v);
+                    }
+                }
+                request
+            });
+            // Round 3: the ping reader is armed again when a request arrives during the
+            // down1 scan, and no scan returns `More`. Only the force left set by Linux
+            // brings the thread back for it.
+            let more_down1 = down1_rx.drain(2, |v| {
+                down1_got.push(v[0]);
+                if v[0] == 13 {
+                    publish(&mut ping_tx, &mut ping_bell, 3);
+                }
+            });
+            assert!(more_ping.is_ok() && more_down1.is_ok());
+            if more_ping == Ok(Progress::More) || more_down1 == Ok(Progress::More) {
+                doorbell.raise();
+            }
+        }
+        // Everything was served, both readers are armed again, and no force is left.
+        assert_eq!(rounds, 4);
+        assert_eq!(pings, [1, 3]);
+        assert_eq!(down1_got, [9, 10, 11, 12, 13]);
+        assert_eq!(reply_rx.recv(), Ok(Some([1; 4])));
+        assert_eq!(reply_rx.recv(), Ok(Some([3; 4])));
+        assert_eq!(reply_rx.recv(), Ok(None));
+        assert_eq!((requests.waiting() & 1, down1.waiting() & 1), (1, 1));
+        assert_eq!(ping_tx.free(), DEPTH);
+        assert_eq!(down1_tx.free(), DEPTH);
+    }
+
     #[test]
     fn server_replies_in_order_and_rearms() {
         ready();
