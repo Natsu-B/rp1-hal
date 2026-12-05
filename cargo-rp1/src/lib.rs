@@ -170,8 +170,24 @@ fn within(base: u64, len: u64, start: u64, end: u64) -> bool {
 }
 
 pub fn descriptor(bytes: &[u8]) -> Result<&[u8]> {
-    let desc = note::descriptor(bytes).map_err(|_| "invalid ELF note envelope/length/padding")?;
-    Note::parse(desc).map_err(|e| format!("invalid note: {e:?}"))?;
+    let desc = note::descriptor(bytes).map_err(|e| match e {
+        rp1_proto::Error::Unsupported => format!(
+            "unsupported RP1 note: ELF type {:#x}, descriptor version {}; this cargo-rp1 reads \
+             type {:#x}, version {}: rebuild the firmware with this tree",
+            note::u32_at(bytes, 8).unwrap_or_default(),
+            note::u16_at(bytes, 24).unwrap_or_default(),
+            note::ELF_TYPE,
+            note::VERSION,
+        ),
+        _ => "invalid ELF note envelope/length/padding".into(),
+    })?;
+    Note::parse(desc).map_err(|e| match e {
+        rp1_proto::Error::Missing(kind) => format!(
+            "invalid note: the mandatory {} record is missing",
+            u16::try_from(kind).map_or("unknown", note::record_name)
+        ),
+        e => format!("invalid note: {e:?}"),
+    })?;
     Ok(desc)
 }
 /// Arguments of `cargo rp1 check`.
@@ -2562,6 +2578,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn note_refusals_name_the_version_and_the_missing_record() {
+        let decl: rp1_build::metadata::Declaration = toml::from_str("[proc0]\ngpio=[22]").unwrap();
+        let desc = rp1_build::wire::descriptor("test", "0.1.0", &decl, [0; 32], [0; 20]).unwrap();
+        let mut old_type = rp1_build::wire::elf_note(&desc);
+        old_type[8..12].copy_from_slice(&0x5250_3102u32.to_le_bytes());
+        let error = descriptor(&old_type).unwrap_err().to_string();
+        assert!(
+            error.contains("ELF type 0x52503102, descriptor version 3"),
+            "{error}"
+        );
+        let mut old_version = rp1_build::wire::elf_note(&desc);
+        old_version[24..26].copy_from_slice(&2u16.to_le_bytes());
+        let error = descriptor(&old_version).unwrap_err().to_string();
+        assert!(
+            error.contains("ELF type 0x52503103, descriptor version 2"),
+            "{error}"
+        );
+
+        let area = Note::parse(&desc)
+            .unwrap()
+            .get(note::SHM_AREA)
+            .unwrap()
+            .value;
+        let start = area.as_ptr() as usize - desc.as_ptr() as usize - 8;
+        let mut without = desc.clone();
+        without.drain(start..start + 8 + area.len().next_multiple_of(4));
+        let len = without.len() as u32;
+        without[12..16].copy_from_slice(&len.to_le_bytes());
+        let crc = note::crc32(&without[32..]);
+        without[20..24].copy_from_slice(&crc.to_le_bytes());
+        let error = descriptor(&rp1_build::wire::elf_note(&without))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "invalid note: the mandatory SHM_AREA record is missing"
+        );
     }
 
     #[test]

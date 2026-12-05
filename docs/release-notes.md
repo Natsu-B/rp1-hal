@@ -12,7 +12,9 @@ STATIC
     requires IRQ notification on every ring.
   - `rp1_proto::note`: `ELF_TYPE` and `VERSION` replace `ELF_TYPE_V3`,
     `LINK_WAKE_VERSION` and `VERSION_V2`. `wake::StartupError::StaleRequest` was
-    removed.
+    removed. `Note::parse` and `note::descriptor` return the new `Error::Missing(kind)`
+    for an absent mandatory record and `Error::Unsupported` for another envelope type
+    or descriptor version.
   - Raw SHM callers use the session-bound `HeaderInit::begin`, `publish` and
     `Header::open`, and `RingRx::attach` for every ring. The per-ring sleep counter
     (`shm::wait`) was removed.

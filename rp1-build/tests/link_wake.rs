@@ -64,11 +64,40 @@ fn note_layout_reserves_the_wake_mailbox() {
         LATCHED_WAKE | STARTUP_WAKE | CREDIT_WAKE
     );
     assert_eq!(config.offered_caps, IRQ_STARTUP_CAPS | CREDIT_WAKE);
-    let mut old = envelope;
-    old[8..12].copy_from_slice(&0x5250_3102u32.to_le_bytes());
-    assert_eq!(note::descriptor(&old).err(), Some(Error::Invalid));
-    old[24..26].copy_from_slice(&2u16.to_le_bytes());
-    assert_eq!(note::descriptor(&old).err(), Some(Error::Invalid));
+}
+
+#[test]
+fn an_old_envelope_type_is_unsupported() {
+    let mut envelope = wire::elf_note(&artifacts(STARTUP).note);
+    envelope[8..12].copy_from_slice(&0x5250_3102u32.to_le_bytes());
+    assert_eq!(note::descriptor(&envelope).err(), Some(Error::Unsupported));
+}
+
+#[test]
+fn an_old_descriptor_version_is_unsupported() {
+    let a = artifacts(STARTUP);
+    let mut envelope = wire::elf_note(&a.note);
+    envelope[24..26].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(note::descriptor(&envelope).err(), Some(Error::Unsupported));
+    let mut descriptor = a.note;
+    descriptor[8..10].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(Note::parse(&descriptor).err(), Some(Error::Unsupported));
+}
+
+#[test]
+fn a_missing_shm_area_is_named() {
+    let a = artifacts(STARTUP);
+    let note = Note::parse(&a.note).unwrap();
+    let value = note.get(note::SHM_AREA).unwrap().value;
+    let start = value.as_ptr() as usize - a.note.as_ptr() as usize - 8;
+    let end = start + 8 + value.len().next_multiple_of(4);
+    let mut without = a.note.clone();
+    without.drain(start..end);
+    reseal(&mut without);
+    assert_eq!(
+        Note::parse(&without).err(),
+        Some(Error::Missing(note::SHM_AREA.into()))
+    );
 }
 
 #[test]

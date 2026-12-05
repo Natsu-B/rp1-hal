@@ -148,6 +148,11 @@ pub enum Error {
     Reset,
     NotReady,
     Mismatch,
+    /// A NOTE lacks the mandatory record of this `u16` kind. Widened to `Lost`'s payload: a
+    /// second payload shape makes every `Result<_, Error>` on the firmware hot paths larger.
+    Missing(u32),
+    /// A NOTE envelope type or descriptor version this build does not read.
+    Unsupported,
 }
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

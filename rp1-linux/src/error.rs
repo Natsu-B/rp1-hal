@@ -9,8 +9,9 @@ pub enum Error {
     /// A system call failed, or a UIO node or the note in the boot DT is missing or does not
     /// match the firmware.
     Io(io::Error),
-    /// The shared-memory protocol refused: `Full`, `Corrupt`, `Invalid`, `Reset`, `NotReady`
-    /// or `Mismatch` (never `Lost`, which is [`Error::Lost`]).
+    /// The shared-memory protocol or the note refused: `Full`, `Corrupt`, `Invalid`, `Reset`,
+    /// `NotReady`, `Mismatch`, `Missing` or `Unsupported` (never `Lost`, which is
+    /// [`Error::Lost`]).
     Proto(rp1_proto::Error),
     /// An overwrite ring dropped this many messages; the next read continues after them.
     Lost(u32),

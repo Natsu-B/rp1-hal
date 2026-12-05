@@ -41,6 +41,26 @@ pub const SERVICES: u16 = 0x25;
 /// Non-critical record with two alarm numbers (proc0, proc1) when proc1 serves SCMI.
 pub const SCMI_WAIT_ALARMS: u16 = 0x26;
 
+/// The name of a record kind, for diagnostics.
+pub fn record_name(kind: u16) -> &'static str {
+    match kind {
+        FIRMWARE => "FIRMWARE",
+        ENTRY => "ENTRY",
+        OWNERSHIP => "OWNERSHIP",
+        CLOCK => "CLOCK",
+        LOG => "LOG",
+        BOOT => "BOOT",
+        SHM_AREA => "SHM_AREA",
+        SHM_REGION => "SHM_REGION",
+        LINK => "LINK",
+        RPC => "RPC",
+        LINK_WAKE => "LINK_WAKE",
+        SERVICES => "SERVICES",
+        SCMI_WAIT_ALARMS => "SCMI_WAIT_ALARMS",
+        _ => "unknown",
+    }
+}
+
 pub fn scmi_wait_alarms(value: &[u8]) -> Result<[u8; 2], Error> {
     match value {
         [a @ 0..=3, b @ 0..=3] if a != b => Ok([*a, *b]),
@@ -102,11 +122,17 @@ pub struct Note<'a> {
 }
 
 impl<'a> Note<'a> {
+    /// Validate a descriptor. [`Error::Unsupported`] marks another descriptor version and
+    /// [`Error::Missing`] names an absent mandatory record. Other malformations are
+    /// [`Error::Invalid`], and records that contradict each other are [`Error::Mismatch`].
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        if bytes.len() < HEADER_LEN
-            || &bytes[..8] != MAGIC
-            || u16_at(bytes, 8)? != VERSION
-            || u16_at(bytes, 10)? != 32
+        if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
+            return Err(Error::Invalid);
+        }
+        if u16_at(bytes, 8)? != VERSION {
+            return Err(Error::Unsupported);
+        }
+        if u16_at(bytes, 10)? != 32
             || u32_at(bytes, 12)? as usize != bytes.len()
             || u32_at(bytes, 16)? != 0
             || u32_at(bytes, 24)? != 1
@@ -146,14 +172,24 @@ impl<'a> Note<'a> {
                 seen |= 1 << i;
             }
         }
-        // FIRMWARE, ENTRY, OWNERSHIP, CLOCK and BOOT are mandatory.
-        if seen & 0x2f != 0x2f {
-            return Err(Error::Invalid);
+        let mandatory = [
+            (0, FIRMWARE),
+            (1, ENTRY),
+            (2, OWNERSHIP),
+            (3, CLOCK),
+            (5, BOOT),
+            (6, SHM_AREA),
+        ];
+        if let Some((_, kind)) = mandatory
+            .into_iter()
+            .find(|(bit, _)| seen & (1 << bit) == 0)
+        {
+            return Err(Error::Missing(kind.into()));
         }
         note.validate_pio()?;
         let wake_link = if let Some(record) = note.get(LINK_WAKE) {
             let wake = LinkWake::parse(record.value)?;
-            let link = Link::parse(note.get(LINK).ok_or(Error::Invalid)?.value)?;
+            let link = Link::parse(note.get(LINK).ok_or(Error::Missing(LINK.into()))?.value)?;
             wake.check_routes(link)?;
             if let Some(pin) = wake.startup_doorbell {
                 let ownership = note.get(OWNERSHIP).ok_or(Error::Invalid)?.value;
@@ -174,83 +210,79 @@ impl<'a> Note<'a> {
             }
             None
         };
-        if let Some(area) = note.get(SHM_AREA) {
-            let area = ShmArea::parse(area.value)?;
-            let min = if wake_link.is_some() {
-                crate::wake::mailbox::END
-            } else {
-                crate::status::END
-            };
-            if usize::from(area.sram_end) < min {
+        let area = note.get(SHM_AREA).ok_or(Error::Missing(SHM_AREA.into()))?;
+        let area = ShmArea::parse(area.value)?;
+        let min = if wake_link.is_some() {
+            crate::wake::mailbox::END
+        } else {
+            crate::status::END
+        };
+        if usize::from(area.sram_end) < min {
+            return Err(Error::Invalid);
+        }
+        let mut count = 0;
+        for record in note
+            .records()
+            .filter_map(Result::ok)
+            .filter(|r| r.kind == SHM_REGION)
+        {
+            count += 1;
+            if count > 64 {
                 return Err(Error::Invalid);
             }
-            let mut count = 0;
-            for record in note
-                .records()
-                .filter_map(Result::ok)
-                .filter(|r| r.kind == SHM_REGION)
+            let r = ShmRegion::parse(record.value)?;
+            if let Some((link, credit)) = wake_link
+                && r.notify_irq
             {
-                count += 1;
-                if count > 64 {
-                    return Err(Error::Invalid);
-                }
-                let r = ShmRegion::parse(record.value)?;
-                if let Some((link, credit)) = wake_link
-                    && r.notify_irq
+                // ShmRegion::parse admits only core numbers 1 and 2.
+                let route = link.cores[usize::from(r.core) - 1];
+                let rpc = r
+                    .name
+                    .strip_suffix("-up")
+                    .or_else(|| r.name.strip_suffix("-dn"))
+                    .is_some_and(|name| {
+                        note.records()
+                            .filter_map(Result::ok)
+                            .any(|r| r.kind == RPC && rpc_name(r.value) == Ok(name))
+                    });
+                let credit = credit && crate::shm::wake::uses_credit(true, r.overwrite, rpc);
+                if ((credit || r.kind == ShmKind::RingToLinux) && route.host_irq_vector.is_none())
+                    || ((credit || r.kind == ShmKind::RingToRp1) && route.doorbell.is_none())
                 {
-                    // ShmRegion::parse admits only core numbers 1 and 2.
-                    let route = link.cores[usize::from(r.core) - 1];
-                    let rpc = r
-                        .name
-                        .strip_suffix("-up")
-                        .or_else(|| r.name.strip_suffix("-dn"))
-                        .is_some_and(|name| {
-                            note.records()
-                                .filter_map(Result::ok)
-                                .any(|r| r.kind == RPC && rpc_name(r.value) == Ok(name))
-                        });
-                    let credit = credit && crate::shm::wake::uses_credit(true, r.overwrite, rpc);
-                    if ((credit || r.kind == ShmKind::RingToLinux)
-                        && route.host_irq_vector.is_none())
-                        || ((credit || r.kind == ShmKind::RingToRp1) && route.doorbell.is_none())
-                    {
-                        return Err(Error::Mismatch);
-                    }
-                }
-                if (r.sram_len != 0 && usize::from(r.sram_offset) < min)
-                    || r.ddr_offset
-                        .checked_add(r.ddr_len)
-                        .is_none_or(|end| end > area.size)
-                    || u32::from(r.sram_offset) + u32::from(r.sram_len) > u32::from(area.sram_end)
-                {
-                    return Err(Error::Invalid);
-                }
-                for other in note
-                    .records()
-                    .filter_map(Result::ok)
-                    .filter(|o| o.kind == SHM_REGION)
-                {
-                    if other.value.as_ptr() == record.value.as_ptr() {
-                        break;
-                    }
-                    let o = ShmRegion::parse(other.value)?;
-                    let overlap =
-                        |a: u32, n: u32, b: u32, m: u32| n != 0 && m != 0 && a < b + m && b < a + n;
-                    if r.name == o.name
-                        || overlap(r.ddr_offset, r.ddr_len, o.ddr_offset, o.ddr_len)
-                        || overlap(
-                            r.sram_offset.into(),
-                            r.sram_len.into(),
-                            o.sram_offset.into(),
-                            o.sram_len.into(),
-                        )
-                    {
-                        return Err(Error::Invalid);
-                    }
+                    return Err(Error::Mismatch);
                 }
             }
-        } else {
-            return Err(Error::Invalid);
+            if (r.sram_len != 0 && usize::from(r.sram_offset) < min)
+                || r.ddr_offset
+                    .checked_add(r.ddr_len)
+                    .is_none_or(|end| end > area.size)
+                || u32::from(r.sram_offset) + u32::from(r.sram_len) > u32::from(area.sram_end)
+            {
+                return Err(Error::Invalid);
+            }
+            for other in note
+                .records()
+                .filter_map(Result::ok)
+                .filter(|o| o.kind == SHM_REGION)
+            {
+                if other.value.as_ptr() == record.value.as_ptr() {
+                    break;
+                }
+                let o = ShmRegion::parse(other.value)?;
+                let overlap =
+                    |a: u32, n: u32, b: u32, m: u32| n != 0 && m != 0 && a < b + m && b < a + n;
+                if r.name == o.name
+                    || overlap(r.ddr_offset, r.ddr_len, o.ddr_offset, o.ddr_len)
+                    || overlap(
+                        r.sram_offset.into(),
+                        r.sram_len.into(),
+                        o.sram_offset.into(),
+                        o.sram_len.into(),
+                    )
+                {
+                    return Err(Error::Invalid);
+                }
+            }
         }
         Ok(note)
     }
@@ -752,7 +784,8 @@ impl<'a> Iterator for Records<'a> {
 
 /// Extract the descriptor from ELF `.note.rp1`. The envelope has namesz 4, descsz,
 /// type [`ELF_TYPE`], name `RP1\0`, then the versioned descriptor zero-padded to 4 bytes.
-/// For descriptor validation, see [`Note::parse`].
+/// An RP1 envelope of another type, or a descriptor of another version, is
+/// [`Error::Unsupported`]. For descriptor validation, see [`Note::parse`].
 pub fn descriptor(section: &[u8]) -> Result<&[u8], Error> {
     if u32_at(section, 0)? != 4 || section.get(12..16) != Some(b"RP1\0") {
         return Err(Error::Invalid);
@@ -766,7 +799,7 @@ pub fn descriptor(section: &[u8]) -> Result<&[u8], Error> {
     }
     let desc = section.get(16..end).ok_or(Error::Invalid)?;
     if u32_at(section, 8)? != ELF_TYPE || u16_at(desc, 8)? != VERSION {
-        return Err(Error::Invalid);
+        return Err(Error::Unsupported);
     }
     Ok(desc)
 }
