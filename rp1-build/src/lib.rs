@@ -147,19 +147,6 @@ pub fn __configure_delivery_fixture(types: &[(&str, metadata::TypeInfo)]) -> Res
     })
 }
 
-/// Generate the lab-only IRQ40 route through the fixture crate’s observe_irq hook.
-#[cfg(feature = "internal-dma-irq-fixture")]
-#[doc(hidden)]
-pub fn __configure_dma_irq_fixture(
-    path: &Path,
-    core: u8,
-    types: &[(&str, metadata::TypeInfo)],
-) -> Result<()> {
-    configure_manifest(path, types, |declaration| {
-        declaration.dma_irq_fixture = Some(core);
-    })
-}
-
 fn configure_manifest(
     path: &Path,
     types: &[(&str, metadata::TypeInfo)],
@@ -475,21 +462,13 @@ fn resources(
     note: &[u8],
     shm: &metadata::ShmLayout<'_>,
 ) -> Result<String> {
-    let dma_fixture = driver_irq::dma_fixture(d)?;
-    let dma_owner = dma_fixture.or(driver_irq::dma_irq_owner(d)?);
+    let dma_owner = driver_irq::dma_irq_owner(d)?;
     let elf_note = wire::elf_note(note);
     let mut s = format!(
         "pub mod rp1 {{\n#[used] #[unsafe(link_section = \".note.rp1\")] static NOTE: [u8;{}] = {:?};\n#[used] #[unsafe(link_section = \".rp1.dtbo\")] static OVERLAY: [u8;include_bytes!(concat!(env!(\"OUT_DIR\"),\"/rp1-app.dtbo\")).len()] = *include_bytes!(concat!(env!(\"OUT_DIR\"),\"/rp1-app.dtbo\"));\n",
         elf_note.len(),
         elf_note
     );
-    if let Some(core) = dma_fixture {
-        let section = board::DMA_IRQ_FIXTURE_SECTION;
-        writeln!(
-            s,
-            "#[used] #[unsafe(link_section = {section:?})] static DMA_IRQ_FIXTURE: [u8; 1] = [{core}];"
-        )?;
-    }
     let safety = d
         .safety
         .as_ref()
@@ -621,17 +600,11 @@ fn resources(
         }
         let dma_irq = dma_owner == Some(index);
         if dma_irq {
-            let dispatch = format!("unsafe {{ ::rp1_hal::dma::Irq::<{index}>::__on_interrupt() }}");
-            let handler = if dma_fixture == Some(index) {
-                format!("crate::observe_irq(|| {dispatch});")
-            } else {
-                format!("{dispatch};")
-            };
             s.push_str(&format!(
                 "#[unsafe(export_name = \"__rp1_p{index}_DMA\")]\n\
                  #[unsafe(link_section = \".isram.text.__rp1_p{index}_DMA\")]\n\
                  unsafe extern \"C\" fn dma_wait_proc{index}() {{\n\
-                     {handler}\n\
+                     unsafe {{ ::rp1_hal::dma::Irq::<{index}>::__on_interrupt() }};\n\
                  }}\n"
             ));
         }
@@ -1596,38 +1569,6 @@ mod tests {
     }
 
     #[test]
-    fn dma_irq_fixture_is_exclusive_and_requires_a_wait_alarm() {
-        for core in 0..2 {
-            let input = format!("schema=3\n[proc{core}]\nwait_timer='ALARM1'\ndma={{}}");
-            let mut decl: metadata::Declaration = toml::from_str(&input).unwrap();
-            let baseline = decl.declaration_hash().unwrap();
-            decl.dma_irq_fixture = Some(core);
-            assert_ne!(decl.declaration_hash().unwrap(), baseline);
-            let source = resources(&decl, &[], &decl.shm_layout().unwrap()).unwrap();
-            assert!(source.contains(&format!("pub type DmaMode = ::rp1_hal::dma::Irq<{core}>;")));
-            assert!(source.contains("::rp1_hal::dma::Token::new(::rp1_hal::dma::Irq::__bind("));
-            assert!(!source.contains("pub dma_irq:"));
-            assert!(source.contains(&format!("crate::observe_irq(|| unsafe {{ ::rp1_hal::dma::Irq::<{core}>::__on_interrupt() }});")));
-            assert!(source.contains("pub ch0: DmaChannel<0>,"));
-            assert!(source.contains(&format!("__rp1_p{core}_DMA")));
-            assert!(!source.contains(&format!("__rp1_p{}_DMA", 1 - core)));
-            assert!(!source.contains("impl sealed::Admitted for DMA"));
-
-            decl.dma_irq_fixture = Some(1 - core);
-            assert!(resources(&decl, &[], &decl.shm_layout().unwrap()).is_err());
-
-            decl.dma_irq_fixture = Some(core);
-            let owner = if core == 0 {
-                &mut decl.proc0
-            } else {
-                &mut decl.proc1
-            };
-            owner.wait_timer = None;
-            assert!(resources(&decl, &[], &decl.shm_layout().unwrap()).is_err());
-        }
-    }
-
-    #[test]
     fn dma_irq_requires_one_owner_and_can_be_disabled() {
         let declare = |input: &str| -> Result<String> {
             let decl: metadata::Declaration = toml::from_str(input)?;
@@ -1662,8 +1603,6 @@ mod tests {
             assert!(!source.contains("pub dma_irq:"));
             assert!(source.contains(&format!("__rp1_p{core}_DMA")));
             assert!(!source.contains(&format!("__rp1_p{}_DMA", 1 - core)));
-            assert!(!source.contains("DMA_IRQ_FIXTURE"));
-            assert!(!source.contains("crate::observe_irq"));
             assert!(!source.contains("impl sealed::Admitted for DMA"));
             assert_eq!(irq_fields(&source, core), "");
             let peer_channel = [7, 0][core];

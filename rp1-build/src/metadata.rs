@@ -79,8 +79,6 @@ pub struct Declaration {
     pub safety: Option<crate::safety::Safety>,
     #[serde(skip)]
     pub types: BTreeMap<String, TypeInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) dma_irq_fixture: Option<u8>,
     /// The delivery fixture needs a host vector without starting shared memory.
     #[serde(skip)]
     pub(crate) delivery_fixture: bool,
@@ -102,7 +100,6 @@ impl Default for Declaration {
             services: Services::default(),
             safety: None,
             types: BTreeMap::new(),
-            dma_irq_fixture: None,
             delivery_fixture: false,
         }
     }
@@ -144,7 +141,6 @@ impl Declaration {
             services: input.services,
             safety: input.safety,
             types: BTreeMap::new(),
-            dma_irq_fixture: None,
             delivery_fixture: false,
         })
     }

@@ -16,7 +16,7 @@ rp1-proto = { path = "../../rp1-proto" }
 rp1-rt = { path = "../../rp1-rt", features = ["link-wake"] }
 
 [build-dependencies]
-rp1-build = { path = "../../rp1-build", features = ["internal-dma-irq-fixture"] }
+rp1-build = { path = "../../rp1-build" }
 
 [features]
 proc0 = []

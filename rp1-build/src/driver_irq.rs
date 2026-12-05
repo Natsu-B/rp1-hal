@@ -75,20 +75,6 @@ impl DriverIrq {
     }
 }
 
-pub(crate) fn dma_fixture(declaration: &metadata::Declaration) -> Result<Option<usize>> {
-    let Some(index) = declaration.dma_irq_fixture.map(usize::from) else {
-        return Ok(None);
-    };
-    let core = [&declaration.proc0, &declaration.proc1]
-        .get(index)
-        .copied()
-        .ok_or("DMA IRQ fixture requires proc0 or proc1")?;
-    if !core.instances.contains_key("dma") || core.wait_timer.is_none() {
-        return Err(format!("proc{index} DMA IRQ fixture requires DMA and a wait timer").into());
-    }
-    Ok(Some(index))
-}
-
 pub(crate) fn dma_irq_owner(declaration: &metadata::Declaration) -> Result<Option<usize>> {
     let mut owner = None;
     for (index, core) in [&declaration.proc0, &declaration.proc1]

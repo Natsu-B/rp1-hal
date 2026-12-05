@@ -109,8 +109,6 @@ pub fn scmi_wait_dispatcher(core: usize, alarm: u8) -> String {
     format!("__rp1_scmi_wait_p{core}_alarm{alarm}")
 }
 
-/// Non-loadable ELF marker for the observed IRQ handler in the DMA fixture.
-pub const DMA_IRQ_FIXTURE_SECTION: &str = ".rp1.dma-irq-fixture";
 pub const DMA_IRQ: u8 = rp1_pac::Interrupt::DMA as u8;
 
 /// An IRQ route and the resource required to own it.

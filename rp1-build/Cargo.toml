@@ -8,7 +8,6 @@ license.workspace = true
 # Lab entry points: the delivery fixture profile (`__configure_delivery_fixture`).
 # Products and examples never enable it (CI checks the manifests).
 test-hooks = []
-internal-dma-irq-fixture = []
 
 [dependencies]
 rp1-pac = { path = "../rp1-pac" }
