@@ -640,10 +640,8 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for TicketDoorbell<PIN, CORE> {
         let mut budget = max.max(1);
         loop {
             if ring.available() != 0 {
-                while budget != 0 {
-                    let Some(value) = ring.pop()? else { break };
-                    handle(value, None)?;
-                    budget -= 1;
+                if let Err(error) = pop_within(ring, &mut budget, &mut handle) {
+                    return Err(retire(ticket, error));
                 }
                 if ticket.is_armed() {
                     // The request was observed under this ticket. Complete the reply
@@ -676,6 +674,30 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for TicketDoorbell<PIN, CORE> {
             return Ok(Progress::Idle);
         }
     }
+}
+
+/// Retire the ticket of a drain that failed with `error`, so no writer signals a reader that
+/// returned an error. A dead session has no ticket left to retire. Out of line: the error path
+/// stays out of the ISRAM drain loops.
+#[rp1_rt::cold]
+fn retire(ticket: &mut Waiter<Session, LiveSession>, error: Error) -> Error {
+    let _ = ticket.cancel();
+    error
+}
+
+/// Pop and handle messages until the ring is empty or `budget` reaches zero.
+#[inline(always)]
+fn pop_within<T: Message>(
+    ring: &mut shm::RingRx<T>,
+    budget: &mut u32,
+    handle: &mut impl FnMut(T, Option<bool>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    while *budget != 0 {
+        let Some(value) = ring.pop()? else { break };
+        handle(value, None)?;
+        *budget -= 1;
+    }
+    Ok(())
 }
 
 #[rp1_rt::isram]

@@ -158,6 +158,9 @@ impl<T: Message, W: Wake> RingRx<T, W> {
         result
     }
 
+    /// Publish credit for the slots consumed since `before`, also after a failed call that
+    /// consumed a prefix. Crediting fails only when the session is gone, and then its
+    /// [`Error::Reset`] replaces the call's own error.
     #[inline(always)]
     fn publish_credit(&mut self, before: u32) -> Result<(), Error> {
         if self.ring.tail() != before {
@@ -174,12 +177,13 @@ impl<T: Message, W: Wake> RingRx<T, W> {
     pub fn available(&self) -> u32 {
         self.ring.available()
     }
-    /// Pass up to `max` messages to `f` (`max = 0` counts as 1). With a doorbell, the reader is
-    /// marked awake first and the ring armed and re-checked at the end: [`Progress::Idle`]
-    /// means empty and armed. [`Progress::More`] means the budget ran out and the ring is not
-    /// armed, so no doorbell comes for what remains: drain again, or raise the doorbell. On an
-    /// error the ring is not armed. The same IRQ context requirement as [`Self::recv`]
-    /// applies.
+    /// Pass up to `max` messages to `f` (`max = 0` counts as 1). With a doorbell, handled work
+    /// retires the receive ticket, and an empty ring is armed with a fresh ticket and checked
+    /// again: [`Progress::Idle`] means empty and armed. [`Progress::More`] means the budget ran
+    /// out with no ticket armed, so no doorbell comes for what remains: drain again, or raise
+    /// the doorbell. On an error the ticket is retired and the messages already handled are
+    /// credited; the error is the drain's own while the session is live. The same IRQ context
+    /// requirement as [`Self::recv`] applies.
     #[inline(always)]
     pub fn drain(&mut self, max: u32, mut f: impl FnMut(T)) -> Result<Progress, Error> {
         self.try_drain(max, |value| {
@@ -240,7 +244,10 @@ mod tests {
     use crate::notify::{TicketDoorbell, TicketIrq};
     use rp1_proto::{
         LINK_START,
-        shm::{Overflow, wake::RX_WAIT},
+        shm::{
+            CONTROL_SIZE, Overflow,
+            wake::{CREDIT_SEQ, CREDIT_WAIT, RX_WAIT},
+        },
     };
     use std::vec::Vec;
 
@@ -459,6 +466,58 @@ mod tests {
         assert_eq!(rx.drain(16, |v| got.push(v)), Ok(Progress::Idle));
         assert_eq!(got, [[1; 4]]);
         assert_eq!(memory.waiting() & 1, 1);
+    }
+
+    /// A corrupt slot after a good one: the good one is handled and credited, the error is
+    /// returned and the receive ticket is retired, so no writer signals a reader that failed.
+    #[test]
+    fn a_corrupt_slot_returns_the_error_with_the_ticket_retired() {
+        ready();
+        let mut memory = Memory::new();
+        let wake = unsafe {
+            TicketDoorbell::<27, 1>::attach(
+                memory.data.0.as_mut_ptr(),
+                memory.ctrl.0.as_mut_ptr(),
+                false,
+                true,
+            )
+        }
+        .unwrap();
+        let mut rx = memory.rx(wake);
+        assert_eq!(rx.drain(4, |_| panic!("empty")), Ok(Progress::Idle));
+        assert_eq!(memory.waiting() & 1, 1);
+        memory.linux_tx().push_slice(&[[1; 4], [2; 4]]);
+        // Linux waits for credit, and the second slot's sequence number is wrong.
+        memory.data.0[CREDIT_WAIT..CREDIT_WAIT + 4].copy_from_slice(&1u32.to_le_bytes());
+        let second = CONTROL_SIZE + shm::slot_size(core::mem::size_of::<Word>());
+        memory.data.0[second..second + 4].copy_from_slice(&7u32.to_le_bytes());
+        let mut got = Vec::new();
+        assert_eq!(rx.drain(4, |v| got.push(v)), Err(Error::Corrupt));
+        assert_eq!(got, [[1; 4]]);
+        assert_eq!(memory.waiting() & 1, 0);
+        let word = |mem: &Mem, at: usize| u32::from_le_bytes(mem.0[at..at + 4].try_into().unwrap());
+        assert_eq!(word(&memory.ctrl, shm::TAIL), 1);
+        assert_eq!(word(&memory.ctrl, CREDIT_SEQ), 1);
+    }
+
+    /// Exactly `max` messages: all handled, `More` with no ticket armed. The next drain finds
+    /// the ring empty and arms a fresh ticket.
+    #[test]
+    fn exact_budget_exhaustion_leaves_the_ticket_retired_until_the_next_drain() {
+        ready();
+        let mut memory = Memory::new();
+        let mut rx = memory.irq_rx();
+        assert_eq!(rx.drain(2, |_| panic!("empty")), Ok(Progress::Idle));
+        let armed = memory.waiting();
+        assert_eq!(armed & 1, 1);
+        memory.linux_tx().push_slice(&[[1; 4], [2; 4]]);
+        let mut got = Vec::new();
+        assert_eq!(rx.drain(2, |v| got.push(v[0])), Ok(Progress::More));
+        assert_eq!(got, [1, 2]);
+        assert_eq!(memory.waiting() & 1, 0);
+        assert_eq!(rx.drain(2, |_| panic!("empty")), Ok(Progress::Idle));
+        assert_eq!(memory.waiting() & 1, 1);
+        assert_ne!(memory.waiting(), armed);
     }
 
     #[test]
