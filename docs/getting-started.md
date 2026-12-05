@@ -1,16 +1,16 @@
 # Getting started
 
-**HW · 2026-12-04.** On one CM5 Lite boot of Raspberry Pi OS Lite arm64 (trixie) over
-TFTP/NFS, a single client started 15.311 seconds after `proc0: platform ready`. All 10 replies
-matched, the client exited 0 and the all-CPU `rp1:irq` count rose from 0 to 1.
-The run used template `1682519` and HAL `ca2c519`. Only the template README changed
-between `1682519` and the `e926e58` pin below. The run verified restoration of the TFTP
-and NFS files and ended without a boot of the restored set.
+This guide builds the minimal template firmware and its Linux client, boots them on a CM5 Lite
+with Raspberry Pi OS Lite arm64 (trixie) over TFTP/NFS or from SD, and runs one ping session.
+At the end you have two UART logs (UART10 for the loader and Linux, UART0 for RP1) and a
+`linux-app` run that prints 10 matching replies and `linux-app exit=0`.
 
-The pinned template README records the three earlier failures with this HAL: the standalone
-initramfs tests stopped at `/init` with errors `-2` and `-13`, then the first
-TFTP/NFS client arrived after the old firmware startup deadline and reported
-`RP1 proc0 is Panicked (reason 0x0)`. [Template README](https://github.com/Natsu-B/rp1-hal-example/blob/e926e58331339b2258cc61204ddd8409990a7918/README.md)
+You need a CM5 Lite on an IO board, two 3.3 V serial adapters, an isolated Ethernet link (for
+TFTP/NFS) or a spare SD card, and a Debian/Ubuntu build host with sudo (§1).
+
+The commands pin the HAL at `ca2c519` and the template at `e926e58`, the pair the hardware run
+used (see [Evidence](#evidence)). Newer HAL and template revisions have not been run through
+this guide on hardware.
 
 ## 1. Before you start
 
@@ -533,3 +533,14 @@ See the [peripheral examples](../examples/peripherals/README.md),
 [IRQ RPC and channel example](../examples/linux-ping/README.md) and
 [What Linux loses](linux-compatibility.md). Build and declaration details are in
 [Build](build.md), [Loader](loader.md) and [Declarations and notes](declaration-and-note.md).
+
+## Evidence
+
+**HW · 2026-12-04.** On one CM5 Lite boot of Raspberry Pi OS Lite arm64 (trixie) over
+TFTP/NFS, a single client started 15.311 seconds after `proc0: platform ready`. All 10 replies
+matched, the client exited 0 and the all-CPU `rp1:irq` count rose from 0 to 1.
+The run used template `1682519` and HAL `ca2c519`. Only the template README changed
+between `1682519` and the `e926e58` pin used above. The run verified restoration of the TFTP
+and NFS files and ended without a boot of the restored set.
+Earlier attempts with this HAL are recorded in the
+[pinned template README](https://github.com/Natsu-B/rp1-hal-example/blob/e926e58331339b2258cc61204ddd8409990a7918/README.md).
