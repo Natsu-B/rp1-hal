@@ -512,8 +512,8 @@ capability の bit 0 / 1 / 2 / 3 は `LATCHED_WAKE` / `STARTUP_WAKE` /
 startup pin は force 専用で、pad は操作しない。この profile は bit 0、1、3 を提供し、
 bit 0 と 1 を必須とする。credit を使うリングがある場合は bit 2 も提供し必須とする。`rp1-to-linux` の `notify = "irq"` を使う
 ring は vector owner が担当する。別コアの通知は owner への引渡しが要る。
-SRAM の宣言領域は `0x100` から。mailbox、DDR header v2、ticket の手順は
-[通信規約 §3.3・§4](protocol.md#4-セッション) を参照。
+SRAM の宣言領域は `0x100` から。ticket の手順は
+[通信規約 §3.3](protocol.md#33-ring-と-ticket)、mailbox と DDR header v2 は [通信規約 §4](protocol.md#4-セッション) を参照。
 
 ## 3. Linux 用 DT overlay（`rp1-app.dtbo`）
 
