@@ -27,7 +27,10 @@ rp1-build = { path = "../../rp1-build" }
 
 # Proc1 owns IRQ credit for down1. The proc0-link profile has its own vector owner
 # and runs the TIMER_0 proof with the multi-ring campaign.
+# proc1's main holds the seven v3 endpoints (down1 and ping carry doorbell tickets) and the
+# 512 B batch buffer of commands 10..13 on top: the 2 KiB default leaves less than 512 B.
 [package.metadata.rp1]
+stack = { proc1 = "3KiB" }
 startup_doorbell = 25
 board = "rpi-cm5"
 clock = { authority = "rp1", clk_sys_hz = 200000000 }

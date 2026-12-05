@@ -232,6 +232,8 @@ reports `IRQ_LOCAL_I2C_BEGIN`, `IRQ_WRAP i2c1` and `IRQ_LOCAL_I2C_PASS`.
 | `IRQ_PROOF_PASS` / `IRQ_PROOF_FAIL <item>` | verdict; a failed item also prints `IRQ_PROOF_FAIL <item>` at once | PASS is the last marker, no FAIL line |
 
 After the proof each `p1 shm cmd=` line carries `stack_free=`, which must stay at 512 or more.
+The default image declares a 3 KiB proc1 stack (`IRQ_STACK ... p1_size=3072`) for its endpoints
+and the batch buffer of commands 10..13.
 The lines whose number was only an estimate before the sweep are not raised here; `irq-sweep` (below) does that.
 
 Package three boot sets with `FIRMWARE_PKG=irq-proof bash lab/build-rp1boot.sh`, using

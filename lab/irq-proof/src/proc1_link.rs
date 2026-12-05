@@ -259,7 +259,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
         unsafe { control.write(&request) };
         flush_window();
         // The stack figure in the final lines is taken before these commands; this one tells
-        // whether the default stack also holds them.
+        // whether the declared stack also holds them.
         log!(
             "p1 shm cmd={} count={} errors={} us={} stack_free={}\n",
             command,
