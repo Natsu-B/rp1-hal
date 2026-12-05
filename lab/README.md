@@ -1,4 +1,59 @@
-# Linux shared-memory proof
+# lab
+
+Experiment and acceptance fixtures for rp1-hal. Nothing here is product code: the library
+crates do not depend on these packages. Each fixture is a firmware image (or a Linux client, host tool or script) together
+with the verifier that judges its UART or Linux output. Claims carry the evidence class used in
+the rest of the repository: **HW** (measured on a CM5), **STATIC** (code, build or host tests),
+**DOC** (datasheet or Linux source) and **HYP** (hypothesis). A fixture's `HW-BOUNDS.md`, where
+present, holds the bounds and procedure its verifier applies.
+
+## Fixtures
+
+| Directory | What it exercises | Notes |
+|---|---|---|
+| `adc-parity` | ADC FIFO delivery, deadlines, nonblocking start and sample, one-shot recovery on the internal sensor | `verify-adc-parity.py` |
+| `dma-parity` | All-channel single-block DMA, bounded cancellation and controller recovery | [docs/dma.md](../docs/dma.md) |
+| `dma-irq-default` | The generated DMA IRQ handler through an ordinary declaration | [docs/dma.md](../docs/dma.md) |
+| `dma-irq-parity` | Counted DMA completion delivery on one core with a read-only observer on the other | `dma-irq-parity/verify.py` |
+| `edge-observer` | Bounded GPIO, PWM0, timer alarm and SPI0 stimuli for an ESP32 observer | [README](edge-observer/README.md) |
+| `esp32-i2c-peer` | ESP32 firmware used as the I²C peer and GPIO reader on the bench | [README](esp32-i2c-peer/README.md) |
+| `fault-inject` | Fault injection with a Linux-side collector on the real OS boot set | [Fault injection](#pr-e-fault-injection-fault-inject) |
+| `gpio-link-scan` | One CM5 bank 0 pin at a time, observed by an input-only receiver | [README](gpio-link-scan/README.md) |
+| `i2c-parity` | I²C controller parity with an ESP32 peer or an open-drain bus with no target | [Serial instance fixtures](#serial-instance-fixtures) |
+| `i2c-target` | Two-core I²C2/I²C3 target on the open-drain bench bus | `i2c-target/HW-BOUNDS.md` |
+| `irq-priority` | Stamped control IRQs and proc0 device waits during a Linux clock sweep | `irq-priority/check-startup.py` |
+| `irq-proof` | Local interrupt routing and the IRQ rings | [Interrupt proof image](#interrupt-proof-image) |
+| `irq-sweep` | Which NVIC pending bit each block's interrupt output raises | [Interrupt sweep image](#interrupt-sweep-image-hw-2026-11-15) |
+| `link-wake` | Link-wake terminal delivery and raw vector pulses with the vector owner on proc1 | [README](link-wake/README.md) |
+| `motor-irq-baseline` | Timer and RPC latency baselines for motor control | `motor-irq-baseline/HW-BOUNDS.md`, [Motor baselines](#motor-baselines-m0-m5) |
+| `ping`, `ping-firmware`, `ping-client` | Startup probes, the ping RPC and delayed replies; `ping` holds the shared command words | [V7 dual-core gate](#v7-dual-core-gate) |
+| `pio-deadman` | PIO dead-man output with a pulse sampler on the GPIO13↔23 loopback | `pio-deadman/verify.py` |
+| `pio-dma-parity` | One-beat PIO DMA and graceful disable, without pin stimuli | `pio-dma-parity/verify.py`, `verify-tx.py` |
+| `pio-irq-parity` | PIO FIFO IRQ delivery and timing on the CM5 loopbacks | `pio-irq-parity/verify.py` |
+| `pio-parity` | PIO ownership and a motion-control program | `pio-parity/verify.py`, `verify-motion.py` |
+| `pio-sm-parity` | PIO state-machine edges sampled against the independent 1 MHz timer | `pio-sm-parity/verify.py` |
+| `pm-instrument` | TIMER and SysTick entry timing on both cores | [README](pm-instrument/README.md) |
+| `pwm-loopback` | PWM0 on the GPIO12→22 and GPIO13→23 loopbacks | [docs/pwm.md](../docs/pwm.md), `verify-pwm.py` |
+| `realos` | Boot sets for the stock Raspberry Pi OS kernel with an NFS root | [Real Raspberry Pi OS environment](#real-raspberry-pi-os-environment-realos) |
+| `s1a-premises` | Two hardware premises of the safety outputs: SysTick timing and APB store order | `s1a-premises/HW-BOUNDS.md` |
+| `safe-outputs` | The safety outputs without a lease on the bench | `safe-outputs/HW-BOUNDS.md`, [docs/safety.md](../docs/safety.md) |
+| `safe-outputs-early` | An arm requested before `platform::prepare` | [docs/safety.md](../docs/safety.md) |
+| `scmi-latency` | IRQ57 and a priority 2 alarm on proc0 while Linux uses SCMI | `scmi-latency/HW-BOUNDS.md` |
+| `scmi-relay` | SCMI served on proc1, relayed from proc0's IRQ57 | `scmi-relay/verify.py` |
+| `scmi-relay-probe` | Which interrupt line proc0 can use to hand an SCMI request to proc1 | [README](scmi-relay-probe/README.md) |
+| `scmi-starvation` | One SCMI load window triggered from Linux | `check-core-status.sh scmi` ([Static bound](#static-bound-stack-paths)) |
+| `servo-skeleton` | Size of a servo controller skeleton; CI measures it only | [Platform size](#platform-size-stack-paths---size-static) |
+| `shm-firmware`, `shm-linux` | Shared-memory rings and blocks, SCMI, peripherals and DMA through the link | [Linux shared-memory proof](#linux-shared-memory-proof-shm-firmware-shm-linux) |
+| `spi-parity`, `spi-tail` | SPI timing, loopback, GPIO chip select and flush timing | [Serial instance fixtures](#serial-instance-fixtures) |
+| `stack-paths` | Static stack bounds of the platform handlers and image size budgets | [Platform stack and size checks](#platform-stack-and-size-checks-stack-paths-plat-verify-static) |
+| `timer-parity` | IRQ-backed delay with and without a 1 kHz absolute alarm schedule | `verify-delay.py` |
+| `uart-parity` | UART IRQ parity with an external peer or PL011 internal loopback | [Serial instance fixtures](#serial-instance-fixtures) |
+| `v7` | Builds and packages the example images and the startup probes from a clean checkout | [V7 dual-core gate](#v7-dual-core-gate) |
+
+Host tests for the verifiers are the `test_*.py` and `test_*.sh` files in this directory. The
+sections below are the notes of the fixtures that have no README of their own.
+
+## Linux shared-memory proof (`shm-firmware`, `shm-linux`)
 
 STATIC: `shm-firmware` uses dual-core UART0 logging, SCMI, and a typed `ping` RPC on GPIO27.
 The workload uses reader-local rings, a 1 MiB block and a command block. `shm-linux` checks 1,000,000 messages
@@ -464,9 +519,6 @@ STATIC (2026-12-02, release builds, rustc 1.99.1, bytes):
 | scmi-starvation | PASS | 160 | 8 | 24 | 56 | none | 392 |
 | shm-firmware (default) | PASS | 160 | 24 | 24 | 56 | none | 408 |
 | dma-irq-parity (profile `dma-irq-lab`) | FAIL `sp-above-entry` | - | - | - | - | - | unknown |
-
-Applying the same formula to the 2026-12-01 handler depths gives 832 B for
-dual-core and ping-firmware (`link-wake`), above the 768 B margin (STATIC).
 
 dma-irq-parity is built for size: the compiler outlines function epilogues, which the tool does
 not follow. The DMA gate checks interrupt nesting separately with
