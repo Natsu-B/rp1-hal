@@ -337,7 +337,11 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
             return result;
         }
         let cleanup = self.cancel();
-        result.and_then(|value| cleanup.map(|()| value))
+        match result {
+            // Late data is still readiness: a failed cleanup outranks it, as it does `Ok`.
+            Err(Error::NotifyLost) => cleanup.and(result),
+            result => result.and_then(|value| cleanup.map(|()| value)),
+        }
     }
 
     /// Cancel this wait, leaving the listener enabled for the next wait.

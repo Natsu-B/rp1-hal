@@ -203,6 +203,65 @@ fn deadline_distinguishes_a_queued_hint_from_lost_delivery_and_terminal() {
     assert_eq!(session.link.read(mailbox::ACK), 0);
 }
 
+/// An endpoint whose cancel fails.
+struct FailCancel<'a>(&'a mut RingRx<u32>);
+impl Waitable for FailCancel<'_> {}
+impl crate::sealed::Waitable for FailCancel<'_> {
+    fn check(&self) -> Result<()> {
+        crate::sealed::Waitable::check(self.0)
+    }
+    fn irq_endpoint(&self, session: *const ()) -> bool {
+        self.0.irq_endpoint(session)
+    }
+    fn core(&self) -> u8 {
+        crate::sealed::Waitable::core(self.0)
+    }
+    fn available(&self) -> u32 {
+        crate::sealed::Waitable::available(self.0)
+    }
+    fn arm(&mut self) -> Result<()> {
+        self.0.arm()
+    }
+    fn acknowledge(&mut self) -> Result<()> {
+        self.0.acknowledge()
+    }
+    fn acknowledge_and_cancel(&mut self) -> Result<()> {
+        self.0.acknowledge_and_cancel()
+    }
+    fn cancel(&mut self) -> Result<()> {
+        crate::sealed::Waitable::cancel(self.0)?;
+        Err(Error::Unsupported)
+    }
+    fn stats(&mut self) -> &mut crate::WaitStats {
+        self.0.stats()
+    }
+}
+
+/// Late data without its count is `NotifyLost`, but a cleanup that fails outranks it, as it
+/// outranks a ready result.
+#[test]
+fn a_failed_cleanup_outranks_late_data() {
+    let Rig {
+        session,
+        peer: _peer,
+        mut rx,
+        mut tx,
+    } = Rig::new();
+    let map = rx[0]._map.clone();
+    let mut failing = FailCancel(&mut rx[0]);
+    let mut endpoints: [&mut dyn Waitable; 1] = [&mut failing];
+    let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+    let end = Instant::now() + Duration::from_millis(30);
+    assert_eq!(wait.prepare(end).unwrap(), WaitState::Armed);
+    tx[0].push(&9).unwrap();
+    map.write(shm::wake::RX_SEQ, 1);
+    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+    let result = wait.dispatch(0);
+    assert!(matches!(result, Err(Error::Unsupported)), "{result:?}");
+    drop(wait);
+    assert_eq!(rx[0].try_recv().unwrap(), Some(9));
+}
+
 #[test]
 fn drop_disarms_only_owned_tickets_and_a_restart_blocks_stale_cleanup() {
     let Rig {
