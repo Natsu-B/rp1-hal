@@ -1934,7 +1934,7 @@ mod tests {
         assert_eq!(probe(&mut m), Some((8, false)));
         let mut m = Model::new(1);
         assert_eq!(probe(&mut m), None);
-        // Review 6 #6: a shallower RX FIFO bounds the frames in flight.
+        // A shallower RX FIFO bounds the frames in flight.
         let mut m = Model::new(64);
         m.rx_depth = 16;
         assert_eq!(probe(&mut m), Some((16, true)));
@@ -2028,7 +2028,7 @@ mod tests {
         assert_eq!(Error::Overrun.kind(), ErrorKind::Overrun);
     }
 
-    /// Review 6 (Codex #1): clk_sys elsewhere (e.g. XOSC) or not decodable: `Precondition`
+    /// clk_sys elsewhere (e.g. XOSC) or not decodable: `Precondition`
     /// from the admission, before DR or any other register is touched.
     #[test]
     fn stale_sys_clock_fails_before_any_fifo_access() {
@@ -2143,7 +2143,7 @@ mod tests {
         )
     }
 
-    /// Review 7: a stale clk_sys or a configuration no instance takes fails before the reset
+    /// A stale clk_sys or a configuration no instance takes fails before the reset
     /// is released, without a register write and without routing the pins; the token and the
     /// pins come back and a retry with them succeeds.
     #[test]
@@ -2244,7 +2244,7 @@ mod tests {
         assert!(error.recover(|| true).is_ok());
     }
 
-    /// Review 8: init and reconfiguration use the strict check only. clk_sys drifted in a way
+    /// Init and reconfiguration use the strict check only. clk_sys drifted in a way
     /// only it sees (the fast check passes): init fails before the reset is released, without
     /// a register write or pin routing, and a reconfiguration writes nothing.
     #[test]
@@ -2330,7 +2330,7 @@ mod tests {
         assert_eq!(m.busy_left, 0);
     }
 
-    /// Codex review 10 #1: `Device::free` hands back the chip select in the state
+    /// `Device::free` hands back the chip select in the state
     /// `Device::new` takes (type-level: `new` writes registers, so it is not called here).
     #[test]
     fn freed_chip_select_makes_a_new_device() {
@@ -2468,7 +2468,7 @@ mod tests {
         (r, log)
     }
 
-    /// Review 6 (Codex #2): admission, CS low -> operations -> flush -> CS high, a flush before
+    /// Admission, CS low -> operations -> flush -> CS high, a flush before
     /// each delay. On an operation error, request stop and release CS, keeping the error.
     #[test]
     fn device_transaction_orders_cs_flush_and_delay() {
@@ -2546,7 +2546,7 @@ mod tests {
         assert_eq!(log, ["admit", "cs low", "flush", "cs high"]);
     }
 
-    /// Review 7: a stale clk_sys fails the transaction before CS is asserted: no CS edge, no
+    /// A stale clk_sys fails the transaction before CS is asserted: no CS edge, no
     /// operation, no flush, no register access.
     #[test]
     fn stale_clock_transaction_never_moves_cs() {

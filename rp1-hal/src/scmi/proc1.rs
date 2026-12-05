@@ -32,7 +32,7 @@
 //!
 //! A start in an epoch that already decided `Go` (only a reload of proc1 while Linux runs could
 //! do it; reload is not implemented) keeps the channel as it is but installs the server again
-//! with zero votes and counters and publishes Serving with zero requests (handover M4).
+//! with zero votes and counters and publishes Serving with zero requests.
 //!
 //! The generated code of the declaration calls the start before proc1's `main`
 //! (`Scmi::<Proc1>::__start` in `Proc1Resources::new`).
@@ -57,8 +57,7 @@ pub(crate) struct Proc1Line;
 impl Line for Proc1Line {
     const IRQ: usize = rp1_rt::pac::Interrupt::IO_BANK1 as usize;
     // Another core sets the force: if its clear never takes, every entry is a duplicate, and
-    // the line must still end in quarantine instead of holding proc1 at the SCMI priority
-    // (handover M5).
+    // the line must still end in quarantine instead of holding proc1 at the SCMI priority.
     const DUPLICATE_EXTENDS_STREAK: bool = true;
     fn state() -> *mut MaybeUninit<State> {
         &raw mut STATE
@@ -181,7 +180,7 @@ pub(crate) enum Start {
 
 /// proc1's start at `priority`. Returns once it reports the server armed, with the refusal it published,
 /// with [`ScmiNotReady::Platform`] once proc0 decided `Abort`, or with
-/// [`ScmiNotReady::Timeout`] when proc0 neither quiesced nor decided in time (handover M6).
+/// [`ScmiNotReady::Timeout`] when proc0 neither quiesced nor decided in time.
 pub(crate) fn start(
     io: &mut impl Proc1Io,
     clock: &mut impl HandshakeClock,

@@ -170,7 +170,7 @@ fn uart3_overlay_conflicts_with_spi0_gpio8_gpio9_and_is_marked() {
 
 #[test]
 fn generic_groups_select_rp1_pins_like_pins() {
-    // Review 12 (Codex #1, Claude L1): pinctrl-rp1 falls back to the generic binding, whose
+    // pinctrl-rp1 falls back to the generic binding, whose
     // `groups` names the one-pin groups gpio0..gpio53.
     let direct = "&rp1_gpio { grp: uart3-groups { function = \"uart3\"; groups = \"gpio8\", \"gpio9\"; }; }; \
         &rp1_uart3 { status = \"okay\"; pinctrl-0 = <&grp>; };";
@@ -238,7 +238,7 @@ fn generic_groups_select_rp1_pins_like_pins() {
 
 #[test]
 fn groups_muxing_an_rp1_instance_onto_linux_pins_conflict() {
-    // Review 12 (Claude L2): GPIO7 is not RP1's, but spi0 (RP1-owned) on it is SPI0 CS1, and
+    // GPIO7 is not RP1's, but spi0 (RP1-owned) on it is SPI0 CS1, and
     // the instance sees inputs selected on several pins ORed.
     let user = "/ { user { pinctrl-0 = <&grp>; }; };";
     for group in [
@@ -551,7 +551,7 @@ fn policy_defaults_explicit_values_and_invalid_values() {
 
 #[test]
 fn interrupt_users_of_rp1_owned_pins_are_disabled() {
-    // Review 11 L1: interrupts on rp1_gpio, direct, inherited and interrupts-extended.
+    // Interrupts on rp1_gpio, direct, inherited and interrupts-extended.
     let intc = "/ { other_intc: other-intc { interrupt-controller; #interrupt-cells = <1>; }; };";
     for (extra, path, why) in [
         (
@@ -607,7 +607,7 @@ fn interrupt_users_of_rp1_owned_pins_are_disabled() {
 
 #[test]
 fn interrupt_parent_is_found_as_linux_of_irq_find_parent_does() {
-    // Review 12 (Claude L4): without its own interrupt-parent, a node's parent is the nearest
+    // Without its own interrupt-parent, a node's parent is the nearest
     // ancestor with #interrupt-cells, or the target of the nearest interrupt-parent.
     let intc = "/ { other_intc: other-intc { interrupt-controller; #interrupt-cells = <1>; }; };";
     // (a) A child of rp1_gpio inherits rp1_gpio itself, not the bus's interrupt-parent.
@@ -651,7 +651,7 @@ fn interrupt_parent_is_found_as_linux_of_irq_find_parent_does() {
 
 #[test]
 fn console_on_an_rp1_owned_uart_refuses() {
-    // Review 11 L2: the overlay has already disabled the owned UART, so no node has a
+    // The overlay has already disabled the owned UART, so no node has a
     // conflict reason; the console would vanish without a marker.
     let owned = descriptor(&[
         (ownership_kind::PIN, 8),
@@ -693,7 +693,7 @@ fn malformed_rp1_data_returns_errors() {
 
 #[test]
 fn dt_defects_unrelated_to_rp1_do_not_stop_the_boot() {
-    // Review 11 M1: Linux ignores these, so the loader must not halt on them.
+    // Linux ignores these, so the loader must not halt on them.
     for extra in [
         "/ { user { gpios = [01]; }; };",
         "/ { user { gpios = <0xfffffffe 22 0>; }; };",
@@ -843,7 +843,7 @@ fn unresolvable_console_matters_only_when_something_would_be_disabled() {
             resolve(&fdt, &note, Policy::default()).unwrap(),
             "cannot tell whether a disable would remove the Linux console",
         );
-        // Review 12 (Claude L3): the gpiomem policy disable alone is not a reason to stop.
+        // The gpiomem policy disable alone is not a reason to stop.
         let gpiomem = "/ { gpiomem { compatible = \"raspberrypi,gpiomem\"; reg = <0xc0 0x400d0000 0x30000>; }; };";
         let (fdt, note) = fixture(&format!("{gpiomem} {chosen}"));
         let plan = resolve(&fdt, &note, Policy::default()).unwrap();

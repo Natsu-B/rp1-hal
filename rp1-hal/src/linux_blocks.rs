@@ -150,8 +150,7 @@ pub(crate) trait Hardware: Registers {
 /// PLL_SYS_SEC does not read back as programmed, and with [`crate::Error::Hardware`] before any
 /// block register is read or written if a released reset (other than ADC's, which has no DONE)
 /// does not report DONE within 10 ms: the block set-up (pads, USB, VBUS, [`IRQ_ENABLES`]) and
-/// the SCMI service that lets Linux probe these blocks must not run on a block still in reset
-/// (review 3 #6).
+/// the SCMI service that lets Linux probe these blocks must not run on a block still in reset.
 /// Idempotent: a running set-up is left as it is.
 pub(crate) fn bring_up(r: &mut impl Hardware, blocks: LinuxBlocks) -> Result<Report, crate::Error> {
     let sec = r.read(PLL_SYS_SEC);
@@ -526,7 +525,7 @@ mod tests {
         }
         let mut s = Stuck(f);
         // USBHOST0's DONE (bank 2 bit 0) never comes up: an error, and none of the block
-        // registers that need the reset released is read or written (review 3 #6).
+        // registers that need the reset released is read or written.
         assert_eq!(bring_up(&mut s, ALL), Err(crate::Error::Hardware));
         for a in block_registers() {
             assert!(!s.0.touched(a), "touched 0x{a:x} after a stuck DONE");

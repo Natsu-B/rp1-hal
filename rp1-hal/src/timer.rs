@@ -332,7 +332,7 @@ mod tests {
         }
     }
 
-    /// Review 6 #3: whatever the phase of the first read, the real time spent is at least
+    /// Whatever the phase of the first read, the real time spent is at least
     /// the request (`delay_ns(500)` used to return after ~0 µs when the counter stepped right
     /// after `start`).
     #[test]

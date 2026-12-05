@@ -1,4 +1,4 @@
-//! Review 3 #1: raw-address scratch must never overlap the image. The linker script names the
+//! Raw-address scratch must never overlap the image. The linker script names the
 //! fixed scratch floor and asserts the image ends below it; keep both tied to rp1-proto.
 
 const LINK_X: &str = include_str!("../link.x");

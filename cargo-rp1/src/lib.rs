@@ -609,7 +609,7 @@ pub fn check_instructions(
     check_vector_targets(file, &functions, &text)?;
     let read_literal = |address: u32| {
         // Only immutable bytes count as constants: a literal in .data/.shared/.bss has an
-        // initial value in the ELF but can be changed at run time (review #2).
+        // initial value in the ELF but can be changed at run time.
         for section in file.sections().filter(|s| literal_section(s)) {
             let start = section.address();
             if within(
@@ -625,7 +625,7 @@ pub fn check_instructions(
         None
     };
     // The linker reserves nothing between the image end and the fixed scratch floor (the link
-    // page): a raw pointer there lands on whatever the next build places there (review 3 #1).
+    // page): a raw pointer there lands on whatever the next build places there.
     check_raw_scratch(&text, read_literal, image_end..rp1_proto::IMAGE_END)?;
     let exclusives = check_exclusives(&text, read_literal)?;
     Ok((exclusives, resident(file, &text)?))
@@ -2279,7 +2279,7 @@ mod tests {
         let first = text.replace("100e: ldrex r3, [r1]", "100e: ldrex r3, [r2]");
         assert_eq!(check_exclusives(&first, |_| None).unwrap(), 2);
     }
-    /// Review 3 #1: a fixed SRAM scratch just below the link page, above the image end.
+    /// A fixed SRAM scratch just below the link page, above the image end.
     #[test]
     fn raw_scratch_in_unallocated_sram_is_rejected() {
         let gap = 0x2000_be20..0x2000_c000;
@@ -2376,7 +2376,7 @@ mod tests {
         // An image that fills the window leaves no gap.
         check_raw_scratch(movw, |_| None, 0x2000_c000..0x2000_c000).unwrap();
     }
-    /// Review #2: a literal points at mutable shared SRAM whose *initial* value is a DSRAM
+    /// A literal points at mutable shared SRAM whose *initial* value is a DSRAM
     /// address. The run-time value can differ, so the second load must be unknown.
     #[test]
     fn two_stage_load_through_mutable_memory_is_rejected() {

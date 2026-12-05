@@ -19,7 +19,7 @@ esac
 cargo rp1 build --offline -p shm-firmware --target thumbv7m-none-eabi --release "${firmware_args[@]}" ${profile_args[@]+"${profile_args[@]}"}
 cargo build --offline -p shm-linux -p linux-ping -p ping-client -p linux-status --target aarch64-unknown-linux-musl --release ${profile_args[@]+"${profile_args[@]}"}
 cp target/thumbv7m-none-eabi/release/shm-firmware "$out/fw/RP1.elf"
-# The bss smoke test needs a real .bss in the image (review #10).
+# The bss smoke test needs a real .bss in the image.
 arm-none-eabi-size -A "$out/fw/RP1.elf" | awk '$1==".bss" { found = $2 > 0 } END { exit !found }'
 cp target/aarch64-unknown-linux-musl/release/{shm-linux,linux-ping,ping-client,linux-status} "$out/"
 llvm-objcopy --dump-section .rp1.dtbo="$out/dtb/app.dtbo" "$out/fw/RP1.elf"

@@ -549,7 +549,7 @@ mod tests {
         );
     }
 
-    /// Review 6: PLL_SYS and CLK_UART on the admitted tuple (what `running_tuple_admitted`
+    /// PLL_SYS and CLK_UART on the admitted tuple (what `running_tuple_admitted`
     /// checks) while clk_sys runs from XOSC is not the 200 MHz `Clocks`.
     #[test]
     fn sys_on_xosc_with_the_admitted_pll_and_uart_is_stale() {
@@ -593,7 +593,7 @@ mod tests {
         t
     }
 
-    /// Review 7: SPI and I2C depend on clk_sys only. A clk_uart change does not reject them;
+    /// SPI and I2C depend on clk_sys only. A clk_uart change does not reject them;
     /// a clk_sys SEL or DIV change (or a PLL_SYS change under SEL = PLL_SYS) does. The fast
     /// check reads each register once and never a clk_uart one.
     #[test]
@@ -656,7 +656,7 @@ mod tests {
         assert!(sys_checks(&xosc_unlocked, XOSC_HZ).0);
     }
 
-    /// Review 8: what only the strict check (init, reconfiguration) reads. One register at a
+    /// What only the strict check (init, reconfiguration) reads. One register at a
     /// time: the fast check still passes, the strict one rejects.
     #[test]
     fn only_the_strict_check_sees_ctrl_pwr_and_frac() {

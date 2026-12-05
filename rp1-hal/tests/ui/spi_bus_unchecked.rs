@@ -1,4 +1,4 @@
-// Review 8: the unchecked `spi::Bus` operations cannot be called outside rp1-hal, neither
+// The unchecked `spi::Bus` operations cannot be called outside rp1-hal, neither
 // through a generic bound nor on the polling adapter, so the frame-size and clk_sys admission is not skipped.
 use rp1_hal::{gpio::Pin, spi::{Bus, Polling}};
 fn generic<B: Bus<u8>>(bus: &mut B, rx: &mut [u8], tx: &[u8]) {

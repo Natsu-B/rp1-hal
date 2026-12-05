@@ -124,7 +124,7 @@ fn rejects_mistakes_before_building() {
     d.proc0.gpio.push(14);
     assert!(d.validate().is_err());
     d.proc0.gpio.pop();
-    // The log owns UART0: no driver may also take it (review #6).
+    // The log owns UART0: no driver may also take it.
     d.proc0
         .instances
         .insert("uart0".into(), Instance::Uart(UartPins::default()));
@@ -291,7 +291,7 @@ fn spi_ownership_disables_linux_spi_and_keeps_its_reset() {
         .insert("spi0".into(), Instance::Spi(SpiPins::default()));
     assert!(d.validate().is_err(), "SPI0 claimed twice");
 }
-/// Review 6 #1: an unusable or out-of-range SPI/I2C number fails `validate` and `generate` as
+/// An unusable or out-of-range SPI/I2C number fails `validate` and `generate` as
 /// unsupported, never as another block's ownership ID (SPI16 = 16 + 16 would be I2C0's 32).
 #[test]
 fn unusable_bus_numbers_are_rejected_by_name() {
@@ -435,7 +435,7 @@ notify="irq"
 }
 #[test]
 fn shm_names_of_builtin_uio_nodes_are_rejected() {
-    // Review 4 #1: a region named like a built-in UIO node would add a second `rp1:<name>`
+    // A region named like a built-in UIO node would add a second `rp1:<name>`
     // node, and Linux-side init would fail on the duplicate.
     let region = |name: &str| -> Declaration {
         let mut d: Declaration = toml::from_str(&format!(
@@ -765,7 +765,7 @@ writer="both"
 /// The stock board DTB as the firmware hands it over: `bcm2712-rpi-cm5l-cm5io.dtb` (what the
 /// firmware loads for a CM5 Lite on the CM5 IO board), plus `overlays/bcm2712d0.dtbo` when
 /// `RP1_TEST_DTB_OVERLAY` names it. Skips (returns `None`) when `RP1_TEST_DTB` is unset.
-/// Review 3 #4 without a board DTB: every consumer whose assigned clock moves to SCMI also has
+/// Without a board DTB: every consumer whose assigned clock moves to SCMI also has
 /// its stock assigned parent (audio_out: clk-rp1 PLL_AUDIO) replaced by a null phandle.
 #[test]
 fn scmi_assigned_clocks_drop_the_clk_rp1_parent() {
@@ -956,7 +956,7 @@ fn overlay_applies_to_a_copy_of_the_stock_board_dtb() {
         out
     };
     const CLOCK_PROPS: [&str; 3] = ["clocks", "assigned-clocks", "assigned-clock-parents"];
-    // Review 3 #4: a consumer moved to SCMI (enabled or not; audio_out is off in the stock DT)
+    // A consumer moved to SCMI (enabled or not; audio_out is off in the stock DT)
     // keeps no reference to clk-rp1 in any clock property.
     let rp1_clk = m.phandle_of(label("rp1_clocks")).unwrap();
     let moved = rp1_build::overlay::BOARD_SCMI_CONSUMERS
@@ -1019,7 +1019,7 @@ fn overlay_applies_to_a_copy_of_the_stock_board_dtb() {
             .unwrap()
             .contains("__fixups__")
     );
-    // The stock board DT has no ownership/pinctrl/reservation conflict (review #3), and the
+    // The stock board DT has no ownership/pinctrl/reservation conflict, and the
     // loader's check (pins handed back + final conflicts) passes too.
     assert_eq!(
         rp1_build::overlay::final_conflicts(&fs::read(&merged).unwrap(), &a.note).unwrap(),
@@ -1058,7 +1058,7 @@ fn snapshot(paths: &[std::path::PathBuf]) -> Vec<(std::path::PathBuf, Vec<u8>)> 
 
 #[test]
 fn branch_commits_change_watched_git_paths() {
-    // REVIEW2 #6: on a branch a commit rewrites the ref, not HEAD.
+    // On a branch a commit rewrites the ref, not HEAD.
     if std::env::var_os("GIT_DIR").is_some() {
         // The code under test follows GIT_DIR (set by `git rebase -x`), not the temporary repo.
         eprintln!("skipped: GIT_DIR is set");

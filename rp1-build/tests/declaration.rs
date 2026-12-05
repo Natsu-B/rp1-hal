@@ -330,7 +330,7 @@ fn board_defaults_and_explicit_replacement() {
 
 #[test]
 fn optional_signals_and_linux_keep_are_validated() {
-    // Review 12 (Claude N1): RP1 has no flow-control driver, so CTS/RTS cannot be declared.
+    // RP1 has no flow-control driver, so CTS/RTS cannot be declared.
     for key in ["cts=6", "rts=7", "cts=7"] {
         error(
             &format!("[proc0]\nuart2={{tx=4,rx=5,{key}}}"),

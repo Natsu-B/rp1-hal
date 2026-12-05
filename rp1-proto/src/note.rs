@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn ring_size_overflow_is_rejected_not_wrapped() {
-        // REVIEW #14: 128 + 2^30 * 16 wraps to 128 in 32-bit usize arithmetic.
+        // 128 + 2^30 * 16 wraps to 128 in 32-bit usize arithmetic.
         assert_eq!(crate::shm::ring_body_size(4, 1 << 30), None);
         assert_eq!(
             ShmRegion::parse(&region(1 << 30, 65536)).err(),

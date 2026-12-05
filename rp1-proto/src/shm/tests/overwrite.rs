@@ -41,7 +41,7 @@ fn overwrite_ring_reports_lost_and_follows() {
 
 #[test]
 fn overwrite_stopped_reader_survives_full_index_lap() {
-    // REVIEW2 #4: a reader stopped at tail=0 while the writer runs 2^32 pushes.
+    // A reader stopped at tail=0 while the writer runs 2^32 pushes.
     let mut data = mem::<{ CONTROL_SIZE + 4 * 16 }>();
     let mut ctrl = mem::<CONTROL_SIZE>();
     let (d, c) = (data.0.as_mut_ptr(), ctrl.0.as_mut_ptr());

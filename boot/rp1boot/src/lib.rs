@@ -209,7 +209,7 @@ pub mod bsc {
 /// Bounded by progress: at most `poll` status reads without a new byte. A transfer that
 /// reports DONE with an empty FIFO before the buffer is full is a short read (error) rather
 /// than a reason to wait forever: a DONE status no longer changes, so the old
-/// "wait for RXD|DONE, drain RXD" loop could spin without progress (REVIEW2 #10).
+/// "wait for RXD|DONE, drain RXD" loop could spin without progress.
 pub fn i2c_receive(
     buf: &mut [u8],
     mut status: impl FnMut() -> u32,

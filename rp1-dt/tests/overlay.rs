@@ -156,7 +156,7 @@ fn later_fragments_can_target_added_nodes() {
 
 #[test]
 fn earlier_fragments_see_preserved_phandles_of_later_ones() {
-    // REVIEW4 #2: fragment@0 merges a reference to a node that fragment@1 redefines.
+    // fragment@0 merges a reference to a node that fragment@1 redefines.
     // The redefined node keeps the base phandle; the earlier reference must follow it.
     let tmp = tempfile::tempdir().unwrap();
     let base = dtc(
@@ -185,7 +185,7 @@ fn earlier_fragments_see_preserved_phandles_of_later_ones() {
 
 #[test]
 fn earlier_fragment_targets_a_node_a_later_fragment_redefines() {
-    // REVIEW5 #6 (i): fragment@0's `target = <&local>` names a node that only fragment@1
+    // fragment@0's `target = <&local>` names a node that only fragment@1
     // defines, redefining the base /device. The preserve pass rewrites the target to the
     // base phandle, so fragment@0 lands on the base node.
     let tmp = tempfile::tempdir().unwrap();
@@ -214,7 +214,7 @@ fn earlier_fragment_targets_a_node_a_later_fragment_redefines() {
 
 #[test]
 fn nested_child_keeps_its_base_phandle() {
-    // REVIEW5 #6 (ii): the overlay redefines a child below the target; the base phandle of
+    // The overlay redefines a child below the target; the base phandle of
     // /parent/child is kept and both the old and the new consumer point at it.
     let tmp = tempfile::tempdir().unwrap();
     let base = dtc(
@@ -264,7 +264,7 @@ fn fdtoverlay_fails(dir: &Path, base: &[u8], ov: &[u8]) -> bool {
 
 #[test]
 fn reserved_phandle_results_are_rejected_like_libfdt() {
-    // REVIEW2 #7: base max 0xfffffffe + overlay phandle 1 would give 0xffffffff.
+    // Base max 0xfffffffe + overlay phandle 1 would give 0xffffffff.
     let tmp = tempfile::tempdir().unwrap();
     let base = dtc(
         tmp.path(),

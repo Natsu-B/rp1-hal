@@ -1117,7 +1117,7 @@ mod tests {
         assert!(s.hw.writes.is_empty());
     }
 
-    /// Review 3 #3: RATE_SET honours the rounding flags and compares achieved output Hz.
+    /// RATE_SET honours the rounding flags and compares achieved output Hz.
     #[test]
     fn rate_set_rounding_direction() {
         let mut s = server();

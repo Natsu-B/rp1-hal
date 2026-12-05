@@ -457,7 +457,7 @@ pub const fn align(n: usize, a: usize) -> usize {
 
 /// HAL type of a canonical peripheral name (`UART1`, `I2C1`, `ADC`, `TIMER.ALARM0`), from the
 /// board instance table. Non-canonical spellings such as `TIMER.ALARM00` or `UART+1` would
-/// name the same block twice and are rejected (review 3 #5).
+/// name the same block twice and are rejected.
 pub fn peripheral_type(p: &str) -> Result<String> {
     if let Some(n) = p
         .strip_prefix("TIMER.ALARM")
@@ -657,7 +657,7 @@ impl Declaration {
             }
         }
         // The rpi-cm5 board DTB routes RP1 clocks through SCMI (clk-rp1 disabled); the overlay
-        // cannot hand them back to Linux, so nothing would answer its SCMI requests (review #7).
+        // cannot hand them back to Linux, so nothing would answer its SCMI requests.
         if self.clock.authority == "linux" {
             return Err(
                 "clock.authority = linux is unsupported on the v0.1 rpi-cm5 board; use rp1".into(),

@@ -1426,7 +1426,7 @@ mod tests {
     }
 
     const CLOCKS: crate::clocks::Clocks = crate::clocks::Clocks::for_test(200_000_000, 50_000_000);
-    /// Review 6: PLL_SYS / CLK_UART unchanged but clk_sys elsewhere fails before any
+    /// PLL_SYS / CLK_UART unchanged but clk_sys elsewhere fails before any
     /// controller access, and the handle stays usable.
     #[test]
     fn stale_sys_clock_fails_before_the_controller_is_touched() {
@@ -1511,7 +1511,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Review 7: a stale clk_sys or a speed impossible at it fails before the reset is
+    /// A stale clk_sys or a speed impossible at it fails before the reset is
     /// released, without a register write or pin routing; the returned token and pins retry.
     #[test]
     fn init_failure_leaves_reset_and_pinmux_untouched_and_retries() {
@@ -1636,7 +1636,7 @@ mod tests {
         assert_eq!(bus.polling().set_speed(Speed::Fast), Err(Error::Busy));
     }
 
-    /// Review 8: init and set_speed use the strict check only. clk_sys drifted in a way only
+    /// Init and set_speed use the strict check only. clk_sys drifted in a way only
     /// it sees (the fast check passes): init fails before the reset is released, without a
     /// register write or pin routing; set_speed writes nothing and keeps the handle usable.
     #[test]
@@ -1905,7 +1905,7 @@ mod tests {
         assert!(model.commands.is_empty());
     }
 
-    /// The 64-bit formula before review 7, kept as the reference.
+    /// The 64-bit form of the formula, kept as the reference.
     fn timing_wide(ic_clk_hz: u32, speed: Speed) -> Result<Counts, Error> {
         let (mode, high_ns, low_ns) = match speed {
             Speed::Standard => (1, 4_600, 5_400),
@@ -1974,7 +1974,7 @@ mod tests {
         // Too slow a clock for the I2C or DesignWare minimums.
         assert_eq!(timing(5_000_000, Speed::FastPlus), Err(Error::Invalid));
         assert_eq!(timing(1_000_000, Speed::Standard), Err(Error::Invalid));
-        // Review 7: whole MHz only (32-bit math). Review 8: the whole Result equals the 64-bit
+        // Whole MHz only (32-bit math). The whole Result equals the 64-bit
         // formula's for every whole-MHz u32 clock, so a new `Invalid` (or a new `Ok`) shows up.
         let speeds = [Speed::Standard, Speed::Fast, Speed::FastPlus];
         let mut ok = 0;

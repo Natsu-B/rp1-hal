@@ -7,7 +7,7 @@
 //! The wrappers replace the two vectors at run time, so the measured handlers are the product's.
 //! Failure rows: proc1 holds its server line for a number of ms with `Scmi::deferred` (beyond
 //! the budget, on purpose), or stops its thread; proc0 repeatedly sets the relay's force to
-//! observe quarantine under a repeated force (handover M5).
+//! observe quarantine under a repeated force.
 #![no_std]
 #![no_main]
 

@@ -1,4 +1,4 @@
-//! Review #3: `cargo rp1 check --dtb` must reject ownership conflicts in the final DTB.
+//! `cargo rp1 check --dtb` must reject ownership conflicts in the final DTB.
 use rp1_build::{
     generate,
     metadata::{Declaration, I2cPins, Instance, SpiPins},
@@ -638,7 +638,7 @@ fn board_dtb_check_names_the_file_and_fails_on_conflicts_only() {
 
 #[test]
 fn prediction_rejects_a_dtb_taken_after_rp1boot() {
-    // Review 11 L4: /sys/firmware/fdt from a previous boot has /rp1-firmware and the disables.
+    // /sys/firmware/fdt from a previous boot has /rp1-firmware and the disables.
     let tmp = tempfile::tempdir().unwrap();
     let source = BASE
         .replace("@EXTRA_RESERVED@", "")

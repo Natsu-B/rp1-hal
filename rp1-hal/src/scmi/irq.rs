@@ -292,7 +292,7 @@ pub(crate) unsafe fn install<L: Line>(held: u32) {
 
 /// [`install`] without clearing the channel, for a start in an epoch whose server already
 /// served: a request in flight stays where it is. Votes and counters start again at zero
-/// (handover M4: a reload must keep them; not implemented).
+/// (a reload should keep them; not implemented).
 ///
 /// # Safety
 /// As [`install`].

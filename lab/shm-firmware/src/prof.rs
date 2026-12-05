@@ -12,7 +12,7 @@ const SYST_CVR: *mut u32 = 0xe000_e018usize as _;
 /// Shared SRAM scratch for the scalar SRAM timings (one 4-word STM/LDM at most), allocated by
 /// the linker inside the image (`.shared`) so it can never overlap code, constants or another
 /// shared object. Only proc1 touches it, and only during command 9. A raw address above
-/// `__image_end` is not reserved by anything (review 3 #1: it overwrote the Logger), so there is
+/// `__image_end` is not reserved by anything (a scratch placed there once overwrote the Logger), so there is
 /// no SRAM ring variant: a ring needs 512 bytes the 48 KiB image cannot spare.
 #[repr(C, align(8))]
 struct SramScratch(UnsafeCell<[u32; 4]>);

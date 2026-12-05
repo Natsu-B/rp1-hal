@@ -80,7 +80,7 @@ class Verify(unittest.TestCase):
         self.assertTrue(v.verify(UART0, UART10, None))
 
     def test_review3_stall_fails(self):
-        # Review 3 #2: both UARTs stop inside command 9; boot markers were all present.
+        # Both UARTs stop inside command 9; boot markers were all present.
         uart10 = "[t] PING_BEFORE_RC=0\n[t] ISOLATED up_push_batch n=256 rp1_us=293\n"
         uart0 = "[t] PROF ring_data_ddr single push n=128 cyc=1 pop cyc=2\n"
         failures = v.verify(uart0, uart10, {"complete": False}, profile=True)
@@ -113,7 +113,7 @@ class Verify(unittest.TestCase):
         self.assertTrue(v.verify(UART0 + "[t] I2C_FAIL Bus(\"read\", Timeout)\n", UART10, DONE))
 
     def test_linux_nodes_of_owned_blocks_must_be_disabled(self):
-        # Review 6 #4: an enabled, status-less or missing node is a failure.
+        # An enabled, status-less or missing node is a failure.
         for block in ("ADC", "SPI"):
             line = next(l for l in UART10.splitlines() if f"{block}_DT=" in l)
             for bad in (line.replace("status=disabled", "status=okay"),

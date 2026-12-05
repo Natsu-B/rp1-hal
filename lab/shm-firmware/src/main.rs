@@ -34,7 +34,7 @@ mod spi_proof;
 #[shared]
 static VALUES: Spsc<u32, 8> = Spsc::new();
 /// Zero-initialised, so it lands in .bss. Each core zeroes its own DSRAM copy at startup;
-/// reading it before any write checks that (review #10), and the store keeps it non-constant.
+/// reading it before any write checks that, and the store keeps it non-constant.
 static BSS: [core::sync::atomic::AtomicU32; 4] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 4];
 fn bss_check(marker: u32) -> u32 {
