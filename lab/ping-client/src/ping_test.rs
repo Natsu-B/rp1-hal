@@ -159,23 +159,27 @@ pub fn run(args: &[String]) -> Result<()> {
         "rtt-10k" if wake_probes => wake_rtt(&mut client, 10_000)?,
         "rtt" => rtt(&mut client, ROUNDS, &format!(" mode={mode}"))?,
         "late" => {
+            // Delayed requests are posted without waiting; their late replies must be
+            // discarded by the echoes that follow.
             let before = client.call(&commands::COUNT, CALL_TIMEOUT)?;
-            let mut injected = 0;
+            let (mut injected, mut posted, mut echoed) = (0, 0, 0);
             for value in 0..ROUNDS {
                 if value % 100 == 0 {
-                    client.post(&(commands::DELAY | value))?;
                     injected += 1;
+                    client.post(&(commands::DELAY | value))?;
+                    posted += 1;
                 }
                 echo(&mut client, value)?;
+                echoed += 1;
             }
             let replied = client
                 .call(&commands::COUNT, CALL_TIMEOUT)?
                 .wrapping_sub(before);
-            if replied != injected {
-                return Err(format!("expected {injected} late replies, got {replied}").into());
+            if replied != posted {
+                return Err(format!("expected {posted} late replies, got {replied}").into());
             }
             println!(
-                "PING_LATE mode={mode} n={ROUNDS} injected={injected} timed_out={injected} replied={replied} wrong=0 failed=0"
+                "PING_LATE mode={mode} n={ROUNDS} injected={injected} posted={posted} echoed={echoed} replied={replied} wrong=0 failed=0"
             );
         }
         "panic" | "stop" | "fault" if irq && (wake_probes || step == "panic") => {

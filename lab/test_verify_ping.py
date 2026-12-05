@@ -31,7 +31,7 @@ def console(mode):
         + f"PING_READY mode={mode} generation=2 phase=before\n" + STATUS
         + f"PING_RTT mode={mode} n=5000 failed=0 p50_us=6 p99_us=12 max_us=700\n"
         + ("PING_IRQ before=8 after=91\n" if irq else "")
-        + f"PING_LATE mode={mode} n=5000 injected=50 timed_out=50 replied=50 wrong=0 failed=0\n"
+        + f"PING_LATE mode={mode} n=5000 injected=50 posted=50 echoed=5000 replied=50 wrong=0 failed=0\n"
         + f"PING_READY mode={mode} generation=2 phase=after\n" + STATUS
         + ("PING_PEER_DOWN core=1 state=Panicked elapsed_us=15000\n"
            + STATUS.replace("core=1 state=Running", "core=1 state=Panicked") if irq else "")

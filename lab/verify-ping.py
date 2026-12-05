@@ -69,7 +69,7 @@ def verify(uart0, uart10, mode, bundle, client_sha, previous_boot=None):
         counts = required(r"PING_IRQ before=(\d+) after=(\d+)")
         if int(counts[2]) <= int(counts[1]):
             raise ValueError("rp1:irq count did not increase")
-    required(rf"PING_LATE mode={mode} n=5000 injected=50 timed_out=50 replied=50 wrong=0 failed=0")
+    required(rf"PING_LATE mode={mode} n=5000 injected=50 posted=50 echoed=5000 replied=50 wrong=0 failed=0")
     if status("after") != generation:
         raise ValueError("Ready generation changed")
     if mode == "irq":
