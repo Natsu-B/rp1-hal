@@ -14,7 +14,8 @@ STATIC
     `LINK_WAKE_VERSION` and `VERSION_V2`. `wake::StartupError::StaleRequest` was
     removed. `Note::parse` and `note::descriptor` return the new `Error::Missing(kind)`
     for an absent mandatory record and `Error::Unsupported` for another envelope type
-    or descriptor version.
+    or descriptor version. A NOTE without `LINK_WAKE` whose `LINK` names a host
+    vector is refused.
   - Raw SHM callers use the session-bound `HeaderInit::begin`, `publish` and
     `Header::open`, and `RingRx::attach` for every ring. The per-ring sleep counter
     (`shm::wait`) was removed.

@@ -208,6 +208,16 @@ impl<'a> Note<'a> {
             if note.get(SHM_REGION).is_some() {
                 return Err(Error::Invalid);
             }
+            // Without link wake nothing binds a host vector. A status-only LINK keeps its
+            // heartbeat and doorbell metadata.
+            if let Some(link) = note.get(LINK)
+                && Link::parse(link.value)?
+                    .cores
+                    .iter()
+                    .any(|core| core.host_irq_vector.is_some())
+            {
+                return Err(Error::Mismatch);
+            }
             None
         };
         let area = note.get(SHM_AREA).ok_or(Error::Missing(SHM_AREA.into()))?;

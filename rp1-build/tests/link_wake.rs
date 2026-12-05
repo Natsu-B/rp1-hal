@@ -192,6 +192,25 @@ fn no_link_builds_and_reserves_status_without_wake() {
     let area = note.get(note::SHM_AREA).unwrap().value;
     let end = area.as_ptr() as usize - a.note.as_ptr() as usize + 12;
 
+    // A status-only LINK may carry heartbeat and doorbell metadata, but no host vector.
+    let link = note.get(note::LINK).unwrap().value;
+    let link = link.as_ptr() as usize - a.note.as_ptr() as usize;
+    for core in [4, 8] {
+        let mut status_only = a.note.clone();
+        status_only[link + core] = 27; // doorbell
+        status_only[link + core + 2..link + core + 4].copy_from_slice(&100u16.to_le_bytes());
+        reseal(&mut status_only);
+        let parsed = Note::parse(&status_only).unwrap();
+        let cores = note::Link::parse(parsed.get(note::LINK).unwrap().value)
+            .unwrap()
+            .cores;
+        assert_eq!(cores[core / 4 - 1].doorbell, Some(27));
+        assert_eq!(cores[core / 4 - 1].heartbeat_ms, Some(100));
+        status_only[link + core + 1] = rp1_proto::irq::VECTOR as u8;
+        reseal(&mut status_only);
+        assert_eq!(Note::parse(&status_only).err(), Some(Error::Mismatch));
+    }
+
     let mut truncated = a.note;
     truncated[end..end + 2].copy_from_slice(&((rp1_proto::status::END - 4) as u16).to_le_bytes());
     // SHM_AREA alone is valid. The no-link descriptor requires space for status overall.
