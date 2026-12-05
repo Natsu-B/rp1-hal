@@ -444,7 +444,8 @@ impl<T: Message> RingRx<T> {
     }
     /// `Ok(None)` when empty. `Err(Lost(n))` (overwrite only) reports skipped messages; the
     /// reader has already moved to the oldest surviving slot, so just call `pop` again.
-    /// `Err(Corrupt)`: the slot at `tail` holds a state no writer produces.
+    /// `Err(Corrupt)` / `Err(Invalid)`: the slot at `tail` holds a state no writer produces.
+    /// `tail` stays, so an immediate retry returns the same error while the ring stays ready.
     #[cfg_attr(feature = "isram", rp1_macros::isram)]
     pub fn pop(&mut self) -> Result<Option<T>, Error> {
         match self.overflow {
@@ -453,53 +454,66 @@ impl<T: Message> RingRx<T> {
         }
     }
 
-    /// One pass, no retry. The writer fills a slot (`BUSY`, payload, `seq`, length) before it
-    /// stores `head`, so once `head` passes `tail` the slot at `tail` is either complete with
-    /// `seq == tail` or taken by a later lap (`seq` a later lap of `tail`, or `BUSY`). A later
-    /// lap means the message at `tail` is gone: report it lost and move on, without waiting for
-    /// `head` to show the overwrite. Anything else cannot come from a writer.
+    /// One pass, no retry. The common case, a complete slot with `seq == tail` that does not
+    /// change during the copy, stays here; everything else goes to [`Self::reconcile`].
     #[inline(always)]
     fn pop_overwrite(&mut self) -> Result<Option<T>, Error> {
-        let available = self.available64();
-        if available == 0 {
+        let seen = self.available64();
+        if seen == 0 {
             return Ok(None);
-        }
-        let depth = u64::from(self.mask) + 1;
-        if available > depth {
-            // More than u32::MAX lost: report it in parts, the next pop continues.
-            let lost = (available - depth).min(u32::MAX as u64) as u32;
-            self.advance_tail(lost);
-            return Err(Error::Lost(lost));
         }
         let slot = self.slot(self.tail);
         barrier();
-        let (seq, word) = unsafe { (ld(slot, 0), ld(slot, 4)) };
-        let lap = seq.wrapping_sub(self.tail);
-        if lap & self.mask != 0 || (lap as i32) < 0 {
-            // Neither this lap nor a later one (a positive multiple of the depth ahead, at most
-            // 2^31 - 1 as for the indices' distance elsewhere).
-            return Err(Error::Corrupt);
+        let header = unsafe { (ld(slot, 0), ld(slot, 4)) };
+        if seen > u64::from(self.mask) + 1 || header != (self.tail, size_of::<T>() as u32) {
+            return self.reconcile(header, seen);
         }
-        let result = if word & BUSY == 0 && lap == 0 {
-            barrier();
-            let value = unsafe { read_value::<T>(slot.wrapping_add(8)) };
-            barrier();
-            let (word2, seq2) = unsafe { (ld(slot, 4), ld(slot, 0)) };
-            if (word2, seq2) != (word, seq) {
-                // Overwritten while it was read.
-                Err(Error::Lost(1))
-            } else if word != size_of::<T>() as u32 {
-                return Err(Error::Invalid);
-            } else {
-                Ok(Some(value))
-            }
-        } else {
-            // A later lap took the slot: `BUSY` at this lap, or its seq.
-            Err(Error::Lost(1))
-        };
-        // One call site: `consume` stays inline.
+        barrier();
+        let value = unsafe { read_value::<T>(slot.wrapping_add(8)) };
+        barrier();
+        let again = unsafe { (ld(slot, 0), ld(slot, 4)) };
+        if again != header {
+            return self.reconcile(again, seen);
+        }
         self.consume();
-        result
+        Ok(Some(value))
+    }
+
+    /// The uncommon overwrite cases, decided from one header sample `(seq, word)` and a fresh
+    /// `head` read after it, with a constant amount of work.
+    ///
+    /// The writer fills index `i` (`BUSY`, payload, `seq = i`, length) only after it published
+    /// `head = i` on the same path, so a header showing index `i` implies `head >= i` when read
+    /// after it. With at most `depth` messages behind the fresh `head`, the only index that can
+    /// take the slot at `tail` is `tail + depth`: `BUSY` with `seq == tail` (not yet stamped) or
+    /// `seq == tail + depth`. Then the message at `tail` is gone: `Lost(1)`. More than `depth`
+    /// behind is bulk loss, counted from the fresh `head` without reading the slot's sequence
+    /// word, which may have wrapped while the reader was preempted.
+    #[cfg_attr(feature = "isram", rp1_macros::cold)]
+    #[cfg_attr(not(feature = "isram"), inline(never))]
+    fn reconcile(&mut self, (seq, word): (u32, u32), seen: u64) -> Result<Option<T>, Error> {
+        barrier();
+        let now = self.available64();
+        let depth = self.mask + 1;
+        if now > u64::from(depth) {
+            // More than u32::MAX lost: report it in parts, the next pop continues.
+            let lost = (now - u64::from(depth)).min(u32::MAX as u64) as u32;
+            self.advance_tail(lost);
+            return Err(Error::Lost(lost));
+        }
+        if now < seen {
+            // A torn 64-bit `head` (only the low word new): empty for now, as in `available64`.
+            return Ok(None);
+        }
+        if word & !BUSY != size_of::<T>() as u32 {
+            return Err(Error::Invalid);
+        }
+        let lap = seq.wrapping_sub(self.tail);
+        if now == u64::from(depth) && (lap == depth || (lap == 0 && word & BUSY != 0)) {
+            self.consume();
+            return Err(Error::Lost(1));
+        }
+        Err(Error::Corrupt)
     }
     /// Complete the released slots through the control window, then publish credit
     /// for the writer's active ticket. Call once after a reject ring advances tail.
