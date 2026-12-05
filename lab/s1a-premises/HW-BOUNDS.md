@@ -101,7 +101,7 @@ cores Running. A counter at 65535 (saturated) is UNPROVEN.
 
 ### 4.1 The premise, exactly (from the model and the code)
 
-docs/protocol.md §12 states premise **H**: an APB readback completes the core's own stores,
+docs/protocol.md §11 states premise **H**: an APB readback completes the core's own stores,
 and the two cores' APB stores are seen in readback order; the whole m4 argument rests on it.
 The gate model (`rp1-proto/src/safety/tests/gate_model.rs`) assumes:
 
@@ -123,7 +123,7 @@ The gate model (`rp1-proto/src/safety/tests/gate_model.rs`) assumes:
   value (the model's `w.sram` / `w.regs`). When both cores write the same register, the value
   that landed last stays, and a readback returns it.
 
-The m4 argument (docs/protocol.md §12) rests on the forbidden outcome of the R shape that
+The m4 argument (docs/protocol.md §11) rests on the forbidden outcome of the R shape that
 combines these. Reporting core X: `STR LATCH (SRAM)`; `DSB`; `STR CTRL(EN) = FORCE`;
 `LDR CTRL(EN)`. Watching core Y: `STR CTRL(EN) = RUN`; `LDR CTRL(EN)`; `DSB`; `LDR LATCH`.
 **Forbidden: the CTRL(EN) that stays last is RUN, and Y's LATCH load returns the old value.** A
@@ -288,7 +288,7 @@ UNPROVEN when `S1P_END` is missing or a client row has no `S1P_REPLY`.
 - **FAIL** (a barrier violation, a stale set-up): redesign the gate's store order before S1a.
 - **UNPROVEN** (a control that never fires, or a shape INVALID / UNCOVERED / MISSING): not a
   pass. S1a may start only if it carries the premise as **H** (unproven on hardware) in every
-  guarantee row that rests on m4, keeps the pin audit (docs/protocol.md §12) as a mandatory
+  guarantee row that rests on m4, keeps the pin audit (docs/protocol.md §11) as a mandatory
   independent exit, and has the bus-structure argument written up and reviewed separately. The
   row stays open for a stronger measurement.
 - **PASS**: only when every shape is PROVEN in both directions (the control fires, the barrier

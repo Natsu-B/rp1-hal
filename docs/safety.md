@@ -111,7 +111,7 @@ FORCE   = ピンごとに CTRL 全体 (FUNCSEL | OUTOVER 2/3 | OEOVER 3) → そ
 RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。EN が最後
 ```
 
-コードは `rp1_proto::safety::gate` と `lease::Watcher`（host の模型が調べたもの、docs/protocol.md §11・§12）をそのまま動かす。HAL が足すのはハードウェアの側
+コードは `rp1_proto::safety::gate` と `lease::Watcher`（host の模型が調べたもの、docs/protocol.md §10・§11）をそのまま動かす。HAL が足すのはハードウェアの側
 （語の置き場所、MMIO、PRIMASK、時計、表、ピン照合）だけで、すべて `safety/io.rs` の 1 つの `gate::Io` 実装（`Hw`）を通る。
 
 - **作る順**（`p.safety`）: IO_BANK0 の reset 解除を読み戻して DONE を待つ → FORCE（各 store を readback）→ 全ピンの CTRL・PAD が SAFE の語か確かめる
@@ -199,7 +199,7 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 | 誤った duty・目標 | なし | 防げない | — | 利用者の上限検査 |
 | 監視と owner が同じ core | — | 「片コア停止」の行（owner と監視の停止）は名乗れない | — | build が警告 |
 
-**前提 H**（`docs/protocol.md` §12）: APB の readback でその core の store が完了する、2 core の APB store は readback の順に見える。
+**前提 H**（`docs/protocol.md` §11）: APB の readback でその core の store が完了する、2 core の APB store は readback の順に見える。
 m4（B5）・fault と release（B9）・release の窓（B2）・FORCE の readback の意味（B7）は行全体がこの下。B1・B6 は「報告が着く → FORCE が着く」と「readback の時点で FORCE が着いている」の部分がこの下。
 B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完了する」（DOC + HYP）の下。実機の S1P 探針は反例 0 だが位相の被覆が不完全で、H は HW に上がっていない。
 そのため安全出力の APB の store は DSB だけに頼らず、どれも同じレジスタの readback が続く（FORCE・RELEASE は各 CTRL・PAD、作る順の RESETS・RIO・PWM、出力の DUTY・UPDATE・RIO OUT。
@@ -218,7 +218,7 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 
 | 試験 | 壊すと落ちるもの |
 |---|---|
-| rp1-proto `safety::tests`（M2a / M2b の模型、変異つき） | gate と Watcher の規則（docs/protocol.md §11・§12）。HAL は FORCE と RELEASE の各 store に readback を足した（模型は各 CTRL の readback を 1 step にする） |
+| rp1-proto `safety::tests`（M2a / M2b の模型、変異つき） | gate と Watcher の規則（docs/protocol.md §10・§11）。HAL は FORCE と RELEASE の各 store に readback を足した（模型は各 CTRL の readback を 1 step にする） |
 | rp1-hal `safety::tests`（`an_arm_is_offered_prepared_released_and_driven` ほか） | HAL の配線: 作る順と readback、語の対応、IDLE → settle → PREPARED、RUN の順、trip と code（同じ core の割り込みの報告が重なる場合を含む）、読み戻せない指令の戻り値、progress（2 つの読みの間の印、繰り上がり、thread）、ピン照合の記録、backstop、drop / forget、`SafeSlot`、`PrepareTooShort` |
 | rp1-hal `tests/ui_safety`・`tests/pass_safety`（rp1-build が生成したコード `tests/safety_generated.inc`・`safety_generated_four.inc` に対して） | 別の channel・出力の抜け・足し・宣言したピンの `Pin`・利用者の `Outputs`・`&mut T` / `T` を返す API・safe なコードからの生成コード用の入口がコンパイルできること、`SafeSlot` を割り込みから使う例・出力 4 本の宣言がコンパイルできないこと |
 | rp1-build `safety::tests` | 表の生成（EN 先頭、FUNCSEL、pad）、E7 の拒否（出力 5 本を含む）、生成コード、宣言の無い時の 1 行、生成した試験用のコードが最新であること |

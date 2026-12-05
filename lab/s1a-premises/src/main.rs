@@ -3,7 +3,7 @@
 //! - **P1** (`tick`): the SysTick exception of A1 (`systick = true`) on both cores: the period,
 //!   priority 2 against priorities 0..7 and PRIMASK, `stop()`, a pending tick across a warm
 //!   restart of proc1.
-//! - **P2** (`order`): the store-order premise of the gate model (docs/protocol.md §12): litmus
+//! - **P2** (`order`): the store-order premise of the gate model (docs/protocol.md §11): litmus
 //!   rows on GPIO12's CTRL / PADS words and shared SRAM words, both directions, phase swept,
 //!   with controls (barrier omitted) and detector rows (program order swapped).
 //!

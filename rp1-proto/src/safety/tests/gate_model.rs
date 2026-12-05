@@ -1,7 +1,7 @@
 //! The gate model of design §11.4 (M2b): rows B1–B8 over the real code of `safety::gate` and
 //! `Watcher::tick`, on two cores with store buffers. The rows are split over instances
 //! (`Config::G1` … `Config::G4`); what each checks, and why its domain hides no violation of its
-//! rows, is in the acceptance text (docs/protocol.md §12).
+//! rows, is in the acceptance text (docs/protocol.md §11).
 //!
 //! - **Cores.** Core O (0) runs the owner's calls in its thread, the backstop in its SysTick and
 //!   (some instances) trip reports from another interrupt; the two interrupts do not nest.

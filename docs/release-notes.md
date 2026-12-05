@@ -396,7 +396,7 @@ Linux's request. `enable` also supports an absolute deadline for the whole
 startup. `RPC_REPLY_WAKE` allows IRQ RPC requests to encode a reply-wake flag as
 `seq = index ^ 0x80000000`. The full 32-bit ring index still wraps.
 The caller arms a reply ticket only if its local reply scan is empty.
-When the peer offers no reply-wake capability, the client uses the ticket fallback in protocol §10.4.
+When the peer offers no reply-wake capability, the client uses the ticket fallback in protocol §3.4.
 
 The RTT profile runs back-to-back RPCs with the dual-core lab service
 loop in ISRAM. A call that blocks also pays for notification and kernel

@@ -248,7 +248,7 @@ RMW atomic のメソッドは持たない。
   Linux は rp1 ノードの子の generic-uio（`rp1:irq`、`interrupts = <29 1>` 立ち上がりエッジ）で受ける。hwirq58・rp1-mailbox・SCMI
   には触れない（serial@34000 は probe、UART1 送受信も合格）。
   - `host_irq = true` は 1 コアだけが宣言できる。生成された `VectorOwner` はそのコアのスレッドだけが持ち、
-    リンクの ticket を公開した後にパルスする（STATIC、protocol.md §10）。
+    リンクの ticket を公開した後にパルスする（STATIC、protocol.md §3.3）。
   - **割り込み源（TIMER アラーム 3）**: vector 29 の源は `TIMER.INTS` bit 3 =（INTR & INTE）| INTF（DOC、RP2040 と同じ形）。
     `host_irq` が宣言上 `TIMER.ALARM3` を所有し（他のコアの `timer = ["ALARM3"]` は E3）、rp1-hal はその INTE/INTF を立てない
     ので源は 0 のまま（INTR は立っても INTE=0 なら出ない。HW: 実行中 INTR=0x3、INTE=0）。前に動いたファームが残した状態に
@@ -263,7 +263,7 @@ RMW atomic のメソッドは持たない。
     だが源が特定できず（mailbox PROC_EVENTS ch0/ch3 は HW 2026-11-04 で否定）、源だけを止める方法も無かった（MSIX_CFG の
     ENABLE は TEST も止める）。往復の数値は vector 57 と 29 で差が無い（下）。
   - 受け手の約束: 起床は合図。起床のたびと元の期限でデータと ticket を見直し、期限で見つけたデータは
-    `NotifyLost` として報告する（protocol.md §10.4）。Linux が vector を有効にする前（UIO の最初の `write(1)` の前）の
+    `NotifyLost` として報告する（protocol.md §3.4）。Linux が vector を有効にする前（UIO の最初の `write(1)` の前）の
     パルスは失われる。UIO が無効の間（起床から `write(1)` まで）の複数のパルスは 1 回にまとまる（lazy disable）。
   - 往復（Linux が GPIO27 INTF ドアベル → proc1 が link+0x14 に返してパルス → `poll`+`read` で起床）: cold boot 2 回で
     2000 回 p50 8.5 / p99 10.3〜10.7 / max 14.5〜17.5 µs、5000 回 p50 7.8〜8.6 / p99 10.4〜10.9 / max 14.8〜16.8 µs。
@@ -279,7 +279,7 @@ RMW atomic のメソッドは持たない。
 - **リングの割り込み通知（`notify = "irq"`、STATIC）**: リングは既定で `notify = "irq"`。RP1 → Linux のリングは
   vector owner のコアが担当する。送信側は公開を同じ窓の readback で完了してから RX ticket を確認し、arm された ticket
   にだけ 1 回通知する。Linux の端点は排他の `rp1:irq` listener で眠り、元の期限で再確認する。手順と競合の議論は
-  protocol.md §10。スループットと CPU 使用率はこの手順で測り直していない。
+  protocol.md §3。スループットと CPU 使用率はこの手順で測り直していない。
   - ホストのテスト: `rp1-proto` の ticket の模型が、posted 書き込みの遅れを含む publish と arm の全インターリーブを列挙する。
 - 未測定: M3 から見た Linux DDR の遅延・帯域。
 

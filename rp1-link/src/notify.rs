@@ -1,6 +1,6 @@
 //! How the two sides tell each other that a ring has data. Each endpoint carries its notifier
 //! as a type parameter, chosen by the declaration (`notify = "poll"` or `"irq"`). [`Poll`]
-//! compiles to nothing. IRQ endpoints use the ticketed link wake (protocol.md §10).
+//! compiles to nothing. IRQ endpoints use the ticketed link wake (protocol.md §3.3).
 //!
 //! | Direction | Notifier | Signal |
 //! |---|---|---|

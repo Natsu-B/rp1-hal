@@ -1,4 +1,4 @@
-//! P2: the store-order premise of the safety gate (docs/protocol.md §12, "前提"), as litmus rows
+//! P2: the store-order premise of the safety gate (docs/protocol.md §11, "前提"), as litmus rows
 //! on the two cores.
 //!
 //! A trial: proc0 (the coordinator) puts GPIO12's CTRL and PADS words at their neutral values,
@@ -21,7 +21,7 @@ use rp1_rt::shared;
 
 /// FUNCSEL SYS_RIO, OEOVER disable: an input.
 pub const NEUTRAL: u32 = 5 | 2 << 14;
-/// The gate's FORCE word (docs/protocol.md §12): FUNCSEL, OUTOVER low, OEOVER enable.
+/// The gate's FORCE word (docs/protocol.md §11): FUNCSEL, OUTOVER low, OEOVER enable.
 pub const FORCE: u32 = 5 | 2 << 12 | 3 << 14;
 /// The RUN word: FUNCSEL only (RIO OE is 0, so an input).
 pub const RUN: u32 = 5;

@@ -1,4 +1,4 @@
-//! Exhaustive interleaving model of the ticket handshake (protocol.md §10) on the real code.
+//! Exhaustive interleaving model of the ticket handshake (protocol.md §3.3) on the real code.
 //!
 //! Each side's stores into the peer's memory are posted: the writer writes a private copy
 //! of `data` and the reader a private copy of `ctrl` (`shadow`); a store reaches the peer's
