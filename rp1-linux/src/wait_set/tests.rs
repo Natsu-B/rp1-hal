@@ -71,7 +71,7 @@ fn expires_after_one_linux_block_without_periodic_checks() {
     let mut rig = Rig::new();
     let now = Instant::now();
     let end = now + Duration::from_millis(30);
-    assert!(matches!(rig.rx[0].wait(end), Err(Error::Timeout)));
+    assert!(matches!(rig.rx[0].wait_until(end), Err(Error::Timeout)));
     assert!(Instant::now() >= end);
     assert_eq!(
         rig.rx[0].wait_stats(),
@@ -247,7 +247,7 @@ fn drop_disarms_only_owned_tickets_and_a_restart_blocks_stale_cleanup() {
 fn preexisting_work_and_an_explicit_poll_endpoint() {
     let mut rig = Rig::new();
     rig.tx[0].push(&41).unwrap();
-    assert!(rig.rx[0].wait(Instant::now()).is_ok());
+    assert!(rig.rx[0].wait_until(Instant::now()).is_ok());
     assert_eq!(rig.rx[0].try_recv().unwrap(), Some(41));
     assert_eq!(rig.rx[0].wait_stats(), Default::default());
     assert_eq!(control(&rig.session.link, 0, shm::wake::RX_WAIT), 0);
@@ -262,7 +262,7 @@ fn preexisting_work_and_an_explicit_poll_endpoint() {
         Err(Error::Unsupported)
     ));
     rig.tx[1].push(&42).unwrap();
-    assert!(rig.rx[1].wait(Instant::now()).is_ok());
+    assert!(rig.rx[1].wait_until(Instant::now()).is_ok());
     assert_eq!(rig.rx[1].try_recv().unwrap(), Some(42));
 }
 
@@ -275,7 +275,7 @@ fn restart_scope_is_bound_to_both_boot_and_ddr_generation() {
     );
     rig.session.link.write(mailbox::BOOT_EPOCH, 4);
     assert!(matches!(
-        rig.rx[0].wait(Instant::now()),
+        rig.rx[0].wait_until(Instant::now()),
         Err(Error::PeerDown(PeerDown::Restarted))
     ));
     assert_eq!(control(&rig.session.link, 0, shm::wake::RX_WAIT), 0);
@@ -392,7 +392,7 @@ fn recv_and_rpc_return_data_at_the_deadline_without_a_count() {
         tx: [mut tx_a, mut tx_b],
     } = Rig::new();
     BEFORE_POLL.with(|hook| hook.replace(Some(Box::new(move || tx_a.push(&47).unwrap()))));
-    assert_eq!(a.recv(Some(Duration::from_millis(30))).unwrap(), Some(47));
+    assert_eq!(a.recv(Duration::from_millis(30)).unwrap(), 47);
     assert_eq!(a.wait_stats().late, 1);
 
     let data = anon(4096);
@@ -478,7 +478,7 @@ fn writable_credit_wait_distinguishes_delivery_from_deadline_and_reopens() {
     ));
 
     assert!(matches!(
-        tx.wait_writable(Instant::now() + Duration::from_millis(10)),
+        tx.wait_writable_until(Instant::now() + Duration::from_millis(10)),
         Err(Error::Timeout)
     ));
     let canceled = data.read(offset + CREDIT_WAIT);

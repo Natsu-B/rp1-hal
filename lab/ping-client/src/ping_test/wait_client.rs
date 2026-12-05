@@ -124,7 +124,7 @@ fn enqueue_rpc_without_force(
 }
 
 fn next(rx: &mut rp1_linux::RingRx<u32>) -> Result<u32> {
-    rx.wait(Instant::now() + CALL_TIMEOUT)?;
+    rx.wait_until(Instant::now() + CALL_TIMEOUT)?;
     rx.try_recv()?
         .ok_or_else(|| "missing wait probe reply".into())
 }

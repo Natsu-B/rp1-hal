@@ -4,7 +4,10 @@ use crate::{
     remaining, sealed, shm,
 };
 use rp1_proto::wake;
-use std::{rc::Rc, time::Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 pub(crate) fn enabled(session: &Session) -> bool {
     session.wake.credit_wake
@@ -49,14 +52,21 @@ impl<T: Message> RingTx<T> {
         self.credit.as_mut().ok_or(Error::Unsupported)
     }
 
+    /// [`RingTx::wait_writable_until`] `timeout` from now.
+    pub fn wait_writable(&mut self, timeout: Duration) -> Result<()> {
+        self.wait_writable_until(crate::deadline(timeout)?)
+    }
+
     /// Wait for a writable slot until the absolute monotonic deadline.
     /// An IRQ reject ring sleeps on the link listener. An explicit poll ring
     /// checks at intervals. Overwrite rings always have space.
-    pub fn wait_writable(&mut self, end: Instant) -> Result<()> {
+    pub fn wait_writable_until(&mut self, end: Instant) -> Result<()> {
         if self.credit.is_some() {
             let session = self.session.clone();
             let mut endpoints = [self as &mut dyn Waitable];
-            return WaitSet::new(session, &mut endpoints)?.wait(end).map(|_| ());
+            return WaitSet::new(session, &mut endpoints)?
+                .wait_until(end)
+                .map(|_| ());
         }
 
         loop {
@@ -79,7 +89,7 @@ impl<T: Message> RingTx<T> {
     /// If a wake is lost, the message is left with the caller.
     /// A slot first usable at the deadline returns a timeout and leaves the message unsent.
     pub fn send_until(&mut self, value: &T, end: Instant) -> Result<()> {
-        self.wait_writable(end)?;
+        self.wait_writable_until(end)?;
         if Instant::now() >= end {
             return Err(Error::Timeout);
         }

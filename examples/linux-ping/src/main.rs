@@ -49,9 +49,7 @@ fn channel_echo(fw: Firmware) -> Result<()> {
     // A previous timed-out run may have left a reply in the ring.
     while channel.try_recv()?.is_some() {}
     channel.send_until(&nonce, Instant::now() + CALL_TIMEOUT)?;
-    let reply = channel
-        .recv(Some(CALL_TIMEOUT))?
-        .ok_or("channel reply timed out")?;
+    let reply = channel.recv(CALL_TIMEOUT)?;
     if reply != nonce {
         return Err(format!("channel sent {nonce:#010x}, received {reply:#010x}").into());
     }

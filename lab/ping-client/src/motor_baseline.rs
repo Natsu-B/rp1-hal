@@ -245,7 +245,7 @@ fn channel_echo(tx: &mut RingTx<u32>, rx: &mut RingRx<u32>, value: u32) -> Sampl
     let end = start + CALL_TIMEOUT;
     let reply = tx
         .send_until(&value, end)
-        .and_then(|()| rx.wait(end))
+        .and_then(|()| rx.wait_until(end))
         .and_then(|()| rx.try_recv());
     let ns = start.elapsed().as_nanos();
     sample(value, before, rx.wait_stats(), ns, reply)

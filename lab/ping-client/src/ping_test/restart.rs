@@ -58,12 +58,12 @@ pub(super) fn reopen(fw: &Firmware, nonce: u32, started: Instant) -> Result<()> 
     assert_eq!(tx.free(), 0);
     assert_eq!(rx.available(), 8);
     for value in nonce..nonce + 16 {
-        rx.wait(Instant::now() + CALL_TIMEOUT)?;
+        rx.wait_until(Instant::now() + CALL_TIMEOUT)?;
         assert_eq!(rx.try_recv()?, Some(value));
     }
     assert_eq!(rx.try_recv()?, None);
     tx.send(&nonce.wrapping_add(16))?;
-    rx.wait(Instant::now() + CALL_TIMEOUT)?;
+    rx.wait_until(Instant::now() + CALL_TIMEOUT)?;
     assert_eq!(rx.try_recv()?, Some(nonce.wrapping_add(16)));
     let elapsed = started.elapsed();
     assert!(elapsed <= CALL_TIMEOUT);

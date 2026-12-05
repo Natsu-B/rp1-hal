@@ -163,12 +163,7 @@ pub fn run(args: &[String]) -> Result<()> {
             let mut injected = 0;
             for value in 0..ROUNDS {
                 if value % 100 == 0 {
-                    if !matches!(
-                        client.call(&(commands::DELAY | value), Duration::ZERO),
-                        Err(Error::Timeout)
-                    ) {
-                        return Err("delayed ping did not time out".into());
-                    }
+                    client.post(&(commands::DELAY | value))?;
                     injected += 1;
                 }
                 echo(&mut client, value)?;
@@ -329,7 +324,7 @@ fn idle(fw: &Firmware, seconds: u64) -> Result<()> {
     let now = Instant::now();
     println!("IDLE_BEGIN seconds={seconds} pid={}", std::process::id());
     let cpu_before = thread_cpu_ns()?;
-    let result = rx.wait(now + Duration::from_secs(seconds));
+    let result = rx.wait_until(now + Duration::from_secs(seconds));
     let cpu_ns = thread_cpu_ns()? - cpu_before;
     let wall_us = now.elapsed().as_micros();
     let irq_after = irq_count()?;
@@ -340,7 +335,7 @@ fn idle(fw: &Firmware, seconds: u64) -> Result<()> {
     println!("IDLE_WAIT wall_us={wall_us} result={result:?} wait_stats={stats:?}");
     let nonce = 0xc5b2_0001;
     tx.send(&nonce)?;
-    rx.wait(Instant::now() + CALL_TIMEOUT)?;
+    rx.wait_until(Instant::now() + CALL_TIMEOUT)?;
     assert_eq!(rx.try_recv()?, Some(nonce));
     echo(&mut client, commands::IDLE_END)?;
     println!("IDLE_NONCE value={nonce:#x} ok=1");
@@ -374,7 +369,7 @@ fn burst_idle(fw: &Firmware) -> Result<()> {
         let mut endpoints: [&mut dyn Waitable; 1] = [&mut rx];
         let mut wait = fw.wait_set(&mut endpoints)?;
         let start = Instant::now();
-        let result = wait.wait(start + Duration::from_millis(100));
+        let result = wait.wait_until(start + Duration::from_millis(100));
         let idle_us = start.elapsed().as_micros();
         drop(wait);
         let after = rx.wait_stats();
@@ -496,7 +491,7 @@ fn poll_armed(wait: &mut rp1_linux::WaitSet<'_, '_>, end: Instant) -> rp1_linux:
 
 fn fence(tx: &mut rp1_linux::RingTx<u32>, rx: &mut rp1_linux::RingRx<u32>) -> Result<()> {
     tx.send(&commands::SERVICE_FENCE)?;
-    rx.wait(Instant::now() + CALL_TIMEOUT)?;
+    rx.wait_until(Instant::now() + CALL_TIMEOUT)?;
     assert_eq!(rx.try_recv()?, Some(commands::SERVICE_FENCE));
     Ok(())
 }
@@ -514,7 +509,7 @@ fn full_idle(fw: &Firmware) -> Result<()> {
     echo(&mut ping, commands::IDLE_BEGIN)?;
     let irq = irq_count()?;
     assert!(matches!(
-        tx.wait_writable(Instant::now() + Duration::from_millis(10)),
+        tx.wait_writable_until(Instant::now() + Duration::from_millis(10)),
         Err(Error::Timeout)
     ));
     assert_eq!(tx.free(), 0);
@@ -531,7 +526,7 @@ fn full_idle(fw: &Firmware) -> Result<()> {
     );
     echo(&mut ping, commands::IDLE_END)?;
     for value in 0..16 {
-        rx.wait(Instant::now() + CALL_TIMEOUT)?;
+        rx.wait_until(Instant::now() + CALL_TIMEOUT)?;
         assert_eq!(rx.try_recv()?, Some(value));
     }
     println!("FULL_LINUX sleeps=1 woken=0 rechecks=0 deadline_checks=1 timer_retries=0");
@@ -585,7 +580,7 @@ fn credit_drop(fw: &Firmware) -> Result<()> {
     assert_eq!(tx.wait_stats().woken, 0);
     tx.send(&16)?;
     for value in 1..=16 {
-        rx.wait(Instant::now() + CALL_TIMEOUT)?;
+        rx.wait_until(Instant::now() + CALL_TIMEOUT)?;
         assert_eq!(rx.try_recv()?, Some(value));
     }
     println!(
@@ -645,7 +640,7 @@ fn credit(fw: &Firmware) -> Result<()> {
                 elapsed
             };
             for expected in expected {
-                rx.wait(Instant::now() + CALL_TIMEOUT)?;
+                rx.wait_until(Instant::now() + CALL_TIMEOUT)?;
                 assert_eq!(rx.try_recv()?, Some(expected));
             }
             assert_eq!(rx.try_recv()?, None);
@@ -766,8 +761,8 @@ fn credit_edges(fw: &Firmware) -> Result<()> {
             let ready = poll_armed(&mut wait, end)?;
             drop(wait);
             if edge == "near-clr" {
-                tx.wait_writable(end)?;
-                done.wait(end)?;
+                tx.wait_writable_until(end)?;
+                done.wait_until(end)?;
             } else {
                 assert_eq!(ready, WaitState::Ready(0));
             }
@@ -776,7 +771,7 @@ fn credit_edges(fw: &Firmware) -> Result<()> {
                 assert_eq!(done.try_recv()?, Some(commands::SERVICE_FENCE));
             }
             for value in (first + 1)..=(first + 15) {
-                rx.wait(Instant::now() + CALL_TIMEOUT)?;
+                rx.wait_until(Instant::now() + CALL_TIMEOUT)?;
                 assert_eq!(rx.try_recv()?, Some(value));
             }
             assert_eq!(rx.try_recv()?, None);
@@ -810,7 +805,7 @@ fn backpressure(fw: &Firmware) -> Result<()> {
         assert_eq!(rx.available(), 8);
         let released = Instant::now();
         for expected in begin..=begin + 8 {
-            rx.wait(released + Duration::from_millis(100))?;
+            rx.wait_until(released + Duration::from_millis(100))?;
             assert_eq!(rx.try_recv()?, Some(expected));
         }
         let resumed_ns = released.elapsed().as_nanos();

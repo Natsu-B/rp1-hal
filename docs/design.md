@@ -263,7 +263,7 @@ RMW atomic のメソッドは持たない。
     だが源が特定できず（mailbox PROC_EVENTS ch0/ch3 は HW 2026-11-04 で否定）、源だけを止める方法も無かった（MSIX_CFG の
     ENABLE は TEST も止める）。往復の数値は vector 57 と 29 で差が無い（下）。
   - 受け手の約束: 起床は合図。起床のたびと元の期限でデータと ticket を見直す。arm した後の期限の走査で count なしに見つけた
-    データは、絶対期限の readiness 待ちでは `NotifyLost`、相対期限の待ちと RPC ではそのまま返す（protocol.md §3.4）。Linux が vector を有効にする前（UIO の最初の `write(1)` の前）の
+    データは、readiness 待ち（`wait`・`wait_any`）では `NotifyLost`、受信（`recv`）と RPC ではそのまま返す（protocol.md §3.4）。Linux が vector を有効にする前（UIO の最初の `write(1)` の前）の
     パルスは失われる。UIO が無効の間（起床から `write(1)` まで）の複数のパルスは 1 回にまとまる（lazy disable）。
   - 往復（Linux が GPIO27 INTF ドアベル → proc1 が link+0x14 に返してパルス → `poll`+`read` で起床）: cold boot 2 回で
     2000 回 p50 8.5 / p99 10.3〜10.7 / max 14.5〜17.5 µs、5000 回 p50 7.8〜8.6 / p99 10.4〜10.9 / max 14.8〜16.8 µs。

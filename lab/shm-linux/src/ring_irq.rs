@@ -106,7 +106,7 @@ pub fn main(count: u32) -> Result<()> {
                 while Instant::now() < spin_end && events.available() == 0 {
                     std::hint::spin_loop();
                 }
-                let n = match events.wait(t + NOTIFY_DEADLINE) {
+                let n = match events.wait_until(t + NOTIFY_DEADLINE) {
                     Ok(()) | Err(Error::NotifyLost) => events.try_recv_into(&mut buf)?,
                     Err(Error::Timeout) => 0,
                     Err(error) => return Err(error.into()),

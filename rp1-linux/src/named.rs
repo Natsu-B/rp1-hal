@@ -102,9 +102,14 @@ impl<Tx: Message, Rx: Message> Channel<Tx, Rx> {
         self.tx.send(value)
     }
 
+    /// Wait for one writable slot until `timeout` from now.
+    pub fn wait_writable(&mut self, timeout: Duration) -> Result<()> {
+        self.tx.wait_writable(timeout)
+    }
+
     /// Wait for one writable slot until an absolute deadline.
-    pub fn wait_writable(&mut self, end: Instant) -> Result<()> {
-        self.tx.wait_writable(end)
+    pub fn wait_writable_until(&mut self, end: Instant) -> Result<()> {
+        self.tx.wait_writable_until(end)
     }
 
     /// Publish one message, waiting for space until an absolute deadline.
@@ -123,19 +128,34 @@ impl<Tx: Message, Rx: Message> Channel<Tx, Rx> {
         self.rx.try_recv()
     }
 
-    /// Take the oldest message, waiting up to `timeout` (`None` waits indefinitely).
-    pub fn recv(&mut self, timeout: Option<Duration>) -> Result<Option<Rx>> {
+    /// Take the oldest message, waiting up to `timeout` ([`RingRx::recv`]).
+    pub fn recv(&mut self, timeout: Duration) -> Result<Rx> {
         self.rx.recv(timeout)
     }
 
-    /// Wait for a reply or message until an absolute deadline.
-    pub fn wait(&mut self, end: Instant) -> Result<()> {
-        self.rx.wait(end)
+    /// Take the oldest message, waiting until an absolute deadline ([`RingRx::recv_until`]).
+    pub fn recv_until(&mut self, end: Instant) -> Result<Rx> {
+        self.rx.recv_until(end)
+    }
+
+    /// Wait for a message until `timeout` from now, without taking it.
+    pub fn wait(&mut self, timeout: Duration) -> Result<()> {
+        self.rx.wait(timeout)
+    }
+
+    /// Wait for a message until an absolute deadline, without taking it.
+    pub fn wait_until(&mut self, end: Instant) -> Result<()> {
+        self.rx.wait_until(end)
     }
 
     /// Receive a batch, waiting up to `timeout` for its first message.
-    pub fn recv_into(&mut self, out: &mut [Rx], timeout: Option<Duration>) -> Result<usize> {
+    pub fn recv_into(&mut self, out: &mut [Rx], timeout: Duration) -> Result<usize> {
         self.rx.recv_into(out, timeout)
+    }
+
+    /// Receive a batch, waiting until an absolute deadline for its first message.
+    pub fn recv_into_until(&mut self, out: &mut [Rx], end: Instant) -> Result<usize> {
+        self.rx.recv_into_until(out, end)
     }
 
     /// Set the receiver's spin interval before sleeping.
@@ -175,20 +195,18 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
         self.rx.wait_stats()
     }
 
-    /// Publish a request and wait for its reply. A zero timeout publishes once if there is
-    /// room, then returns [`Error::Timeout`] immediately.
+    /// [`Client::call_until`] `timeout` from now.
     ///
     /// A timeout leaves the request outstanding. Later calls discard its reply when it
     /// arrives. The peer may already have acted on the request.
     pub fn call(&mut self, request: &Req, timeout: Duration) -> Result<Rep> {
-        let end = Instant::now()
-            .checked_add(timeout)
-            .ok_or(Error::InvalidDeadline)?;
-        if timeout.is_zero() {
-            self.publish(request, None)?;
-            return Err(Error::Timeout);
-        }
-        self.call_until(request, end)
+        self.call_until(request, crate::deadline(timeout)?)
+    }
+
+    /// Publish a request without waiting for its reply, if there is room. Later calls discard
+    /// the reply when it arrives.
+    pub fn post(&mut self, request: &Req) -> Result<()> {
+        self.publish(request, None).map(|_| ())
     }
 
     /// Publish and await a reply under a single absolute deadline. If the reply
@@ -373,7 +391,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
             if self.rx.ticket.is_some() {
                 self.rx.wait_rpc(end)?;
             } else {
-                self.rx.wait(end)?;
+                self.rx.wait_until(end)?;
             }
             let tail = self.rx.tail();
             let reply = if self.rx.ticket.is_some() {

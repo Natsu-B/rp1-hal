@@ -141,7 +141,7 @@ fn rpc_discards_late_replies_after_reopen_and_index_wrap() {
     let rig = Rig::new(2, u32::MAX);
     let (mut requests, mut replies) = rig.server();
     let mut old = rig.client();
-    assert!(matches!(old.call(&1, Duration::ZERO), Err(Error::Timeout)));
+    old.post(&1).unwrap();
     drop(old);
     let mut client = rig.client();
     thread::scope(|scope| {
@@ -168,11 +168,13 @@ fn rpc_reports_capacity_timeout_and_peer_down() {
     let rig = Rig::new(1, 0);
     let (mut requests, mut replies) = rig.server();
     let mut client = rig.client();
+    // A call whose deadline has passed publishes nothing.
     assert!(matches!(
-        client.call(&7, Duration::ZERO),
+        client.call(&6, Duration::ZERO),
         Err(Error::Timeout)
     ));
-    assert!(matches!(client.call(&8, Duration::ZERO), Err(Error::Busy)));
+    client.post(&7).unwrap();
+    assert!(matches!(client.post(&8), Err(Error::Busy)));
     assert_eq!(requests.pop().unwrap(), Some(7));
     replies.push(&7).unwrap();
     assert!(matches!(
@@ -187,7 +189,7 @@ fn rpc_reports_capacity_timeout_and_peer_down() {
         CoreState::Panicked.word(),
     );
     assert!(matches!(
-        client.call(&9, Duration::ZERO),
+        client.post(&9),
         Err(Error::PeerDown(crate::PeerDown::Terminal {
             core: 1,
             state: CoreState::Panicked,
@@ -202,10 +204,7 @@ fn rpc_takes_the_reply_available_at_the_deadline() {
     let (mut requests, mut replies) = rig.server();
     let mut client = rig.client();
     for value in [7, 8] {
-        assert!(matches!(
-            client.call(&value, Duration::ZERO),
-            Err(Error::Timeout)
-        ));
+        client.post(&value).unwrap();
         assert_eq!(requests.pop().unwrap(), Some(value));
     }
     for value in [7, 8] {
@@ -562,14 +561,11 @@ mod direct {
     }
 
     #[test]
-    fn direct_client_discards_stale_flagged_and_zero_timeout_replies() {
+    fn direct_client_discards_stale_flagged_and_posted_replies() {
         let direct = Direct::new();
         let mut client = direct.open().unwrap();
         assert!(matches!(client.call(&7, BUDGET), Err(Error::Timeout)));
-        assert!(matches!(
-            client.call(&8, Duration::ZERO),
-            Err(Error::Timeout)
-        ));
+        client.post(&8).unwrap();
         direct.hook(|_, _, _, requests, replies| {
             for (item, wake) in [(7, true), (8, false), (9, true)] {
                 assert_eq!(requests.pop_request(), Ok(Some((item, wake))));
@@ -589,10 +585,7 @@ mod direct {
         assert!(client.tx.credit.is_none());
         assert!(client.rx.credit.is_none());
         for value in [1, 2, 3] {
-            assert!(matches!(
-                client.call(&value, Duration::ZERO),
-                Err(Error::Timeout)
-            ));
+            client.post(&value).unwrap();
         }
 
         let mut first = true;

@@ -2,6 +2,23 @@
 
 STATIC
 
+- **Breaking. STATIC.** rp1-linux waits follow one convention. A method ending in `_until`
+  takes an absolute `Instant`; the same name without `_until` takes a `Duration` and waits
+  until `now + timeout`. Both return `Err(Timeout)` when nothing happened by then, and no
+  wait is unbounded.
+
+  | Before | After |
+  |---|---|
+  | `rx.recv(Some(t))` returning `Ok(None)` at the deadline | `rx.recv(t)` / `rx.recv_until(end)` returning `Err(Timeout)` |
+  | `rx.recv_into(out, Some(t))` returning `Ok(0)` | `rx.recv_into(out, t)` / `recv_into_until(out, end)`, `Err(Timeout)` |
+  | `rx.wait_for(Some(t))` returning `Ok(false)` | `rx.wait(t)`, `Err(Timeout)` |
+  | `rx.wait(end)`, `channel.wait(end)`, `wait_set.wait(end)` | `wait_until(end)` |
+  | `fw.wait_any(eps, end)` | `fw.wait_any_until(eps, end)` (`fw.wait_any(eps, t)` takes a `Duration`) |
+  | `fw.wait_any_for(eps, Some(t))` returning `Ok(false)` | `fw.wait_any(eps, t)`, `Err(Timeout)`; data without its count is `Err(NotifyLost)` |
+  | `tx.wait_writable(end)` | `tx.wait_writable_until(end)` (`wait_writable(t)` takes a `Duration`) |
+  | `client.call(&req, Duration::ZERO)` to publish without waiting | `client.post(&req)`; a `call` past its deadline publishes nothing |
+  | `recv(None)` (no deadline) | a finite timeout |
+
 - **Breaking. STATIC.** Names that only told the two link wires apart are gone.
   `rp1_link::notify::TicketIrq` is `HostIrq` and `TicketDoorbell` is `WakeDoorbell`
   (the generated `rp1::WakeDoorbellK` aliases keep their names). The Linux block

@@ -518,22 +518,6 @@ impl Firmware {
             session,
         })
     }
-    /// Sleep until one receiver has data or the relative timeout expires.
-    /// IRQ receivers block on the session listener. `None` waits indefinitely.
-    pub fn wait_any_for(
-        &self,
-        endpoints: &mut [&mut dyn Waitable],
-        timeout: Option<Duration>,
-    ) -> Result<bool> {
-        match self
-            .wait_set(endpoints)?
-            .wait_inner(deadline(timeout)?, false)
-        {
-            Ok(_) => Ok(true),
-            Err(Error::Timeout) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
     /// [`Monitor::status`] through this firmware's link mapping.
     pub fn status(&self) -> Result<Status> {
         self.monitor.status()
@@ -591,11 +575,12 @@ fn check_core(link: &Mapping, core: u8) -> Result<()> {
     }))
 }
 
-/// When a wait that may take `timeout` ends (`None`: never).
-fn deadline(timeout: Option<Duration>) -> Result<Option<Instant>> {
-    timeout
-        .map(|t| Instant::now().checked_add(t).ok_or(Error::InvalidDeadline))
-        .transpose()
+/// When a wait that may take `timeout` ends: every wait with a `Duration` is the `_until` wait
+/// to this instant.
+pub(crate) fn deadline(timeout: Duration) -> Result<Instant> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or(Error::InvalidDeadline)
 }
 /// One sleep's bound: `longest`, or less when the deadline is closer.
 fn remaining(deadline: Option<Instant>, longest: Duration) -> Duration {
@@ -643,16 +628,19 @@ impl<T: Message> RingRx<T> {
         }
         Ok(value)
     }
-    /// The oldest message, waiting up to `timeout` for one (`None`: no deadline). `Ok(None)`
-    /// when the deadline passed first.
-    pub fn recv(&mut self, timeout: Option<Duration>) -> Result<Option<T>> {
-        let deadline = deadline(timeout)?;
+    /// [`RingRx::recv_until`] `timeout` from now.
+    pub fn recv(&mut self, timeout: Duration) -> Result<T> {
+        self.recv_until(deadline(timeout)?)
+    }
+    /// The oldest message, waiting until `end` for one; `Err(Timeout)` when there is none by
+    /// then. A message found at the deadline is returned even if its notification is late.
+    pub fn recv_until(&mut self, end: Instant) -> Result<T> {
         loop {
             if let Some(value) = self.try_recv()? {
-                return Ok(Some(value));
+                return Ok(value);
             }
-            if !self.wait_until(deadline)? {
-                return Ok(None);
+            if !self.ready_by(end)? {
+                return Err(Error::Timeout);
             }
         }
     }
@@ -662,14 +650,20 @@ impl<T: Message> RingRx<T> {
         let (n, error) = self.try_recv_into_report(out);
         error.map_or(Ok(n), Err)
     }
-    /// [`RingRx::try_recv_into`], waiting up to `timeout` for the first message (`None`: no
-    /// deadline). `Ok(0)` when the deadline passed first.
-    pub fn recv_into(&mut self, out: &mut [T], timeout: Option<Duration>) -> Result<usize> {
-        let deadline = deadline(timeout)?;
+    /// [`RingRx::recv_into_until`] `timeout` from now.
+    pub fn recv_into(&mut self, out: &mut [T], timeout: Duration) -> Result<usize> {
+        self.recv_into_until(out, deadline(timeout)?)
+    }
+    /// [`RingRx::try_recv_into`], waiting until `end` for the first message; `Err(Timeout)`
+    /// when there is none by then. An empty `out` returns `Ok(0)` at once.
+    pub fn recv_into_until(&mut self, out: &mut [T], end: Instant) -> Result<usize> {
         loop {
             let n = self.try_recv_into(out)?;
-            if n != 0 || out.is_empty() || !self.wait_until(deadline)? {
+            if n != 0 || out.is_empty() {
                 return Ok(n);
+            }
+            if !self.ready_by(end)? {
+                return Err(Error::Timeout);
             }
         }
     }
@@ -710,15 +704,13 @@ impl<T: Message> RingRx<T> {
     pub fn available(&self) -> u32 {
         self.inner.available()
     }
-    /// Wait until messages are available or `timeout` passes (`None`: no deadline), without
-    /// taking any; returns whether some are.
+    /// Whether messages are available by `deadline`, for the receiving calls: data found at the
+    /// deadline counts even without its notification.
     ///
     /// IRQ waits sleep on the session listener. Poll rings honor the configured spin and
     /// recheck bounds.
-    pub fn wait_for(&mut self, timeout: Option<Duration>) -> Result<bool> {
-        self.wait_until(deadline(timeout)?)
-    }
-    fn wait_until(&mut self, deadline: Option<Instant>) -> Result<bool> {
+    fn ready_by(&mut self, end: Instant) -> Result<bool> {
+        let deadline = Some(end);
         if self.ticket.is_some() {
             return match self.wait_irq(deadline, false) {
                 Ok(()) => Ok(true),
@@ -1328,15 +1320,21 @@ mod tests {
         assert_eq!(fw.link.read(proto::link::SHM_REQUEST), 0);
     }
 
+    /// A deadline the waits in these tests must never reach.
+    const LONG: Duration = Duration::from_secs(60);
+
     #[test]
     fn spin_stops_at_the_deadline() {
         let mut r = rig(false);
         r.rx.set_spin(Duration::from_secs(60));
         let t = Instant::now();
-        assert!(!r.rx.wait_for(Some(Duration::from_millis(1))).unwrap());
+        assert!(matches!(
+            r.rx.wait(Duration::from_millis(1)),
+            Err(Error::Timeout)
+        ));
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         // Zero timeout: no spin, no sleep.
-        assert!(!r.rx.wait_for(Some(Duration::ZERO)).unwrap());
+        assert!(matches!(r.rx.wait(Duration::ZERO), Err(Error::Timeout)));
         assert_eq!(r.rx.wait_stats().sleeps, 0);
     }
 
@@ -1346,7 +1344,7 @@ mod tests {
         r.rx.set_spin(Duration::from_secs(60));
         r.header.write(12, 1); // RP1 re-initializes the region
         let t = Instant::now();
-        let e = r.rx.recv(None).unwrap_err();
+        let e = r.rx.recv(LONG).unwrap_err();
         assert!(matches!(e, Error::PeerDown(PeerDown::Restarted)), "{e:?}");
         assert!(t.elapsed() < Duration::from_secs(5));
     }
@@ -1357,7 +1355,7 @@ mod tests {
             let mut r = rig(irq);
             let timeout = Duration::from_millis(30);
             let t = Instant::now();
-            assert_eq!(r.rx.recv(Some(timeout)).unwrap(), None);
+            assert!(matches!(r.rx.recv(timeout), Err(Error::Timeout)));
             let elapsed = t.elapsed();
             // Preserve the elapsed deadline bound for both notification modes.
             assert!(
@@ -1373,10 +1371,10 @@ mod tests {
             }
             r.tx.push(&5).unwrap();
             let mut out = [0; 4];
-            assert_eq!(r.rx.recv_into(&mut out, Some(timeout)).unwrap(), 1);
+            assert_eq!(r.rx.recv_into(&mut out, timeout).unwrap(), 1);
             assert_eq!(out[0], 5);
             // Zero timeout: no sleep.
-            assert_eq!(r.rx.recv(Some(Duration::ZERO)).unwrap(), None);
+            assert!(matches!(r.rx.recv(Duration::ZERO), Err(Error::Timeout)));
             assert_eq!(r.rx.wait_stats(), s);
         }
     }
@@ -1387,12 +1385,15 @@ mod tests {
         let block = proto::status::BLOCKS[1];
         r.link
             .write(block + proto::status::STATE, CoreState::Running.word());
-        assert_eq!(r.rx.recv(Some(Duration::from_millis(1))).unwrap(), None);
+        assert!(matches!(
+            r.rx.recv(Duration::from_millis(1)),
+            Err(Error::Timeout)
+        ));
         r.link.write(block + proto::status::REASON, 7);
         r.link
             .write(block + proto::status::STATE, CoreState::Panicked.word());
         let t = Instant::now();
-        let e = r.rx.recv(None).unwrap_err();
+        let e = r.rx.recv(LONG).unwrap_err();
         assert!(t.elapsed() < Duration::from_secs(5));
         assert!(
             matches!(
@@ -1407,9 +1408,9 @@ mod tests {
         );
         // Messages already there are still received.
         r.tx.push(&1).unwrap();
-        assert_eq!(r.rx.recv(None).unwrap(), Some(1));
+        assert_eq!(r.rx.recv(LONG).unwrap(), 1);
         let fw = firmware(note([None; 2], &[]), Some(r.session.clone()));
-        let e = fw.wait_any_for(&mut [&mut r.rx], None).unwrap_err();
+        let e = fw.wait_any(&mut [&mut r.rx], LONG).unwrap_err();
         assert!(
             matches!(e, Error::PeerDown(PeerDown::Terminal { core: 1, .. })),
             "{e:?}"
@@ -1417,7 +1418,7 @@ mod tests {
         // BAR2 reads after the PCIe link went down.
         r.link.write(block + proto::status::STATE, u32::MAX);
         assert!(matches!(
-            r.rx.recv(None),
+            r.rx.recv(LONG),
             Err(Error::PeerDown(PeerDown::LinkDown))
         ));
     }

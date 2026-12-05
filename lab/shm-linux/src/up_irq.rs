@@ -54,7 +54,7 @@ pub fn host0(args: impl Iterator<Item = String>) -> Result<()> {
         let mut checker = Checker::new(generation);
         let mut buf = [[0u32; 4]; 32];
         while checker.received + checker.corrupt < count && start.elapsed() < LIMIT {
-            match events.wait(Instant::now() + LATE_WAIT) {
+            match events.wait_until(Instant::now() + LATE_WAIT) {
                 Ok(()) | Err(Error::NotifyLost) => {}
                 Err(Error::Timeout) => continue,
                 Err(error) => return Err(error.into()),
@@ -144,8 +144,12 @@ pub fn mix(args: impl Iterator<Item = String>) -> Result<()> {
             break;
         }
         let t = Instant::now();
-        let ready =
-            fw.wait_any_for(&mut [&mut events, &mut ticks], Some(Duration::from_secs(1)))?;
+        // Data found at the deadline without its count is ready too.
+        let ready = match fw.wait_any(&mut [&mut events, &mut ticks], Duration::from_secs(1)) {
+            Ok(_) | Err(Error::NotifyLost) => true,
+            Err(Error::Timeout) => false,
+            Err(error) => return Err(error.into()),
+        };
         waits += 1;
         late += u32::from(ready && t.elapsed() >= LATE_WAIT);
     }

@@ -6,7 +6,7 @@ use rp1_proto::Message;
 use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd},
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Result of preparing or dispatching an IRQ wait.
@@ -54,23 +54,38 @@ impl Firmware {
         WaitSet::new(self.session()?, endpoints)
     }
 
-    /// Block until an endpoint is ready or the absolute deadline is reached.
-    /// `NotifyLost` leaves the data available to receive.
-    pub fn wait_any(&self, endpoints: &mut [&mut dyn Waitable], end: Instant) -> Result<usize> {
-        self.wait_set(endpoints)?.wait(end)
+    /// [`Firmware::wait_any_until`] `timeout` from now.
+    pub fn wait_any(
+        &self,
+        endpoints: &mut [&mut dyn Waitable],
+        timeout: Duration,
+    ) -> Result<usize> {
+        self.wait_any_until(endpoints, crate::deadline(timeout)?)
+    }
+
+    /// Block until an endpoint is ready or the absolute deadline is reached; the index of a
+    /// ready endpoint. `NotifyLost` leaves the data available to receive.
+    pub fn wait_any_until(
+        &self,
+        endpoints: &mut [&mut dyn Waitable],
+        end: Instant,
+    ) -> Result<usize> {
+        self.wait_set(endpoints)?.wait_until(end)
     }
 }
 
 impl<T: Message> RingRx<T> {
-    /// Wait for data until the absolute monotonic deadline. The default IRQ wait
-    /// blocks on the session listener. A declared poll ring uses periodic checks.
+    /// [`RingRx::wait_until`] `timeout` from now.
+    pub fn wait(&mut self, timeout: Duration) -> Result<()> {
+        self.wait_until(crate::deadline(timeout)?)
+    }
+
+    /// Wait for data until the absolute monotonic deadline, without taking any. The default
+    /// IRQ wait blocks on the session listener. A declared poll ring uses periodic checks.
     /// `NotifyLost` may reflect a late count and leaves the data in the ring.
-    pub fn wait(&mut self, end: Instant) -> Result<()> {
+    pub fn wait_until(&mut self, end: Instant) -> Result<()> {
         if self.ticket.is_none() {
-            return self
-                .wait_until(Some(end))?
-                .then_some(())
-                .ok_or(Error::Timeout);
+            return self.ready_by(end)?.then_some(()).ok_or(Error::Timeout);
         }
         self.wait_irq(Some(end), true)
     }
@@ -231,7 +246,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     }
 
     /// Block with ppoll and retain the same deadline across spurious wakes and signals.
-    pub fn wait(&mut self, end: Instant) -> Result<usize> {
+    pub fn wait_until(&mut self, end: Instant) -> Result<usize> {
         self.wait_inner(Some(end), true)
     }
 

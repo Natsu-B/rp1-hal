@@ -195,7 +195,8 @@ RP1 側の 1 回の処理は最大 8 件（`max` は 1..=8 に丸める）。ど
 
 Linux の `Client`:
 
-- `call(req, timeout)`: 正の timeout は送信と受信に共通の締切。ゼロなら空きがあるとき 1 件送って、返信を待たずに `Timeout` を返す。
+- `call(req, timeout)` / `call_until(req, end)`: 締切は送信と受信に共通。締切を過ぎていれば何も送らずに `Timeout`。
+  返信を待たずに 1 件送るのは `post(req)`（空きが無ければ `Busy`）。
 - `call_until(req, end)`: 絶対期限。期限時に返信が見えていれば、IRQ の count が届いていなくても返す（`NotifyLost` は返さない）。
 - 後続の call は期限切れの応答を回収して捨てる。期限切れの要求も処理されることがあるため、自動で再送しない。
   停止・panic・fault を観測すると `PeerDown` を返す。
@@ -291,18 +292,20 @@ WaitSet は対象の端点（RX のデータ、または credit の空き）の 
 
 期限時の扱いは待ち方で分かれる:
 
-| 呼び出し | 時間の引数 | 期限で条件が成り立たない | 期限で ready だが count が無い |
-|---|---|---|---|
-| `RingRx::wait`、`Firmware::wait_any`、`WaitSet::wait`、IRQ の `RingTx::wait_writable` | `Instant` | `Err(Timeout)` | arm した後の期限の走査なら `Err(NotifyLost)`（データ・空きは残る） |
-| `RingTx::send_until` | `Instant` | `Err(Timeout)`。期限の時点で初めて空きが見えた場合も `Timeout` で、値は送らない | 同上 |
-| `RingRx::recv` / `recv_into`、`wait_for`、`Firmware::wait_any_for` | `Option<Duration>`（`None` は無期限） | `Ok(None)` / `Ok(0)` / `Ok(false)` | データを返す（`Ok(true)`） |
-| `Client::call_until`、正の timeout の `Client::call` | `Instant` / `Duration` | `Err(Timeout)` | 返信を返す |
-| `Client::call` の timeout ゼロ | — | 1 件送って `Err(Timeout)`（§2.5） | — |
-| 明示 `poll` のリングの待ち | 同上 | 同上 | count を使わないので `NotifyLost` は無い |
+待ちは 1 つの決まりに従う。`_until` で終わる呼び出しは絶対期限 `end: Instant` を取り、同じ名前から `_until` を除いた呼び出しは
+`timeout: Duration` を取って `now + timeout` までの `_until` と同じに振る舞う（戻り値も同じ）。期限までに条件が成り立たなければ
+どちらも `Err(Timeout)`。期限の無い待ちは無い。
+
+| 呼び出し | 期限で条件が成り立たない | 期限で ready だが count が無い |
+|---|---|---|
+| `RingRx::wait` / `wait_until`、`Firmware::wait_any` / `wait_any_until`、`WaitSet::wait_until`、IRQ の `RingTx::wait_writable` / `wait_writable_until` | `Err(Timeout)` | arm した後の期限の走査なら `Err(NotifyLost)`（データ・空きは残る） |
+| `RingTx::send_until` | `Err(Timeout)`。期限の時点で初めて空きが見えた場合も `Timeout` で、値は送らない | 同上 |
+| `RingRx::recv` / `recv_until`、`recv_into` / `recv_into_until` | `Err(Timeout)` | データを返す |
+| `Client::call` / `call_until` | `Err(Timeout)` | 返信を返す |
+| 明示 `poll` のリングの待ち | 同上 | count を使わないので `NotifyLost` は無い |
 
 count が期限後に届く場合もある。進捗が見えない場合は `Timeout`。owner が終端を書かずに停止した
-場合も含む。相対待機の `None` はタイマーなしで待つ。有限時間での停止検知には
-`Monitor` の heartbeat または独立 supervisor を使う。
+場合も含む。有限時間での停止検知には `Monitor` の heartbeat または独立 supervisor を使う。
 既知の再起動は host の旧 session と writer を明示的に破棄する。
 boot epoch が数値として再出現する場合、この識別には運用側での失効と排出が必要になる。
 owner の panic/fault から期限より早く起床するには独立した supervisor が必要。
@@ -323,7 +326,7 @@ Full を観測したときだけ credit を arm し、readback の後に tail �
 | RP1 → Linux | Linux の BAR2 SRAM | RP1 の data doorbell |
 | Linux → RP1 | RP1 の outbound DDR | owner の MSI-X 29 |
 
-Linux は `RingTx::wait_writable(end)` または `send_until(&value, end)` で待つ。
+Linux は `RingTx::wait_writable_until(end)` または `send_until(&value, end)` で待つ。
 RX と credit は同じ listener と `WaitSet` を使う。RP1 の単独 wait は core-local
 `WaitContext` と絶対期限を借りる。明示 poll と overwrite ring、RPC の両リング（§2.5）は credit を使わない。
 
@@ -571,8 +574,8 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Io` | system call の失敗。UIO ノードや boot DT の NOTE が無い、ファームと合わない |
 | `Proto(..)` | 上の `rp1_proto::Error`（`Lost` を除く） |
 | `Lost(n)` | overwrite リングで n 件が上書きされた。次の読み出しはその後から続く |
-| `Timeout` | 期限までに進捗が見えなかった。`send_until` では値は送られていない。`call` の timeout ゼロでは要求を送った後に返る（§3.4） |
-| `NotifyLost` | 絶対期限の readiness 待ち（`wait`、`wait_any`、`WaitSet::wait`、IRQ の `wait_writable` / `send_until`）で、arm 後の期限の走査でデータか空きが見えたが count が届いていない。データ・空きは残る。RPC と相対期限の待ちは返さない。`wait_ready` でも起こる（§4.1） |
+| `Timeout` | 期限までに進捗が見えなかった。`send_until` では値は送られていない。締切を過ぎた `call` は要求を送らない |
+| `NotifyLost` | readiness 待ち（`wait`、`wait_any`、`WaitSet::wait_until`、IRQ の `wait_writable` / `send_until`。それぞれ `_until` 形も）で、arm 後の期限の走査でデータか空きが見えたが count が届いていない。データ・空きは残る。データを返す受信（`recv`・`recv_into`）と RPC は返さない。`wait_ready` でも起こる（§4.1） |
 | `InvalidDeadline` | timeout を単調時計の期限として表せない |
 | `Unsupported` | ファームか端点がその待機・capability を持たない |
 | `NoSharedMemory` | NOTE が共有メモリを宣言していない |
