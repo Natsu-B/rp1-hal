@@ -35,7 +35,7 @@ impl From<driver_irq::Error> for Error {
     fn from(error: driver_irq::Error) -> Self {
         match error {
             driver_irq::Error::Busy => Self::Busy,
-            driver_irq::Error::IrqUnavailable => Self::IrqUnavailable,
+            driver_irq::Error::IrqUnavailable => Self::Wait(timer::Error::IrqUnavailable),
         }
     }
 }
@@ -62,7 +62,7 @@ impl<I: Io> Source<I> for SpiSource {
             return Ok(false);
         }
         if io.read(IMR) != 0 {
-            return Err(Error::IrqUnavailable);
+            return Err(Error::Wait(timer::Error::IrqUnavailable));
         }
         self.mask = mask;
         enable_interrupt(io, mask);

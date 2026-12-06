@@ -39,13 +39,18 @@ fn now() -> u32 {
 /// A failed step: (rate, frame bits, what, code). Code = first bad index, or 0x100 + the
 /// driver `Error` discriminant. Printed with `Display` only: Debug formatting of the nested
 /// results costs too much of the 48 KiB shared SRAM image.
-pub struct Failure(u32, u8, &'static str, u32);
+/// hz, bits, step, and either a data index or the SPI error (logged as `0x100 + code`).
+pub struct Failure(u32, u8, &'static str, Result<u32, Error>);
 impl core::fmt::Display for Failure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let code = match self.3 {
+            Ok(data) => data,
+            Err(error) => 0x100 + code(error),
+        };
         write!(
             f,
             "{} hz={} bits={} code=0x{:x}",
-            self.2, self.0, self.1, self.3
+            self.2, self.0, self.1, code
         )
     }
 }
@@ -54,7 +59,26 @@ fn pattern(seed: u32, i: usize) -> u16 {
     ((i as u32 ^ seed).wrapping_mul(0x9e37_79b1) >> 13) as u16
 }
 fn fail(hz: u32, bits: u8, what: &'static str) -> impl FnOnce(Error) -> Failure {
-    move |e| Failure(hz, bits, what, 0x100 + e as u32)
+    move |e| Failure(hz, bits, what, Err(e))
+}
+
+/// The numeric code this lab logs for an SPI error: the variant order of the flattened
+/// error type, so log consumers keep their codes (a timer refusal keeps its old variant's
+/// number; `Masked` was folded into `WrongContext`).
+pub fn code(error: Error) -> u32 {
+    use rp1_hal::timer::Error as Timer;
+    match error {
+        Error::Timeout => 0,
+        Error::Invalid => 1,
+        Error::Precondition => 2,
+        Error::Overrun => 3,
+        Error::Busy => 4,
+        Error::Wait(Timer::InvalidDeadline) => 5,
+        Error::Wait(Timer::IrqUnavailable) => 7,
+        Error::Wait(Timer::AlarmUnavailable) => 8,
+        Error::ChipSelectFault => 9,
+        _ => 6,
+    }
 }
 
 /// `ROUNDS` CS-framed transfers of 32 frames of `bits` (in u16 words) at `hz`, checked, then
@@ -73,7 +97,7 @@ fn report(dev: &mut Dev<'_>, tag: &str, hz: u32, bits: u8) -> Result<(), Failure
             .map_err(fail(hz, bits, "transfer"))?;
         us += now().wrapping_sub(start);
         if let Some(i) = (0..32).find(|&i| rx[i] != tx[i] & mask) {
-            return Err(Failure(hz, bits, "data", i as u32));
+            return Err(Failure(hz, bits, "data", Ok(i as u32)));
         }
     }
     let frames = ROUNDS * 32;
@@ -106,7 +130,7 @@ fn exercise(dev: &mut Dev<'_>, tag: &str) -> Result<(), Failure> {
     bus.transfer(&mut ext, &[0xff; 16])
         .map_err(fail(0, 8, "external"))?;
     if ext != [0; 16] {
-        return Err(Failure(0, 8, "loopback off data", 0));
+        return Err(Failure(0, 8, "loopback off data", Ok(0)));
     }
     bus.set_loopback(true).map_err(fail(0, 8, "loopback"))?;
     // u8 words on the bus at 10 MHz.
@@ -116,7 +140,7 @@ fn exercise(dev: &mut Dev<'_>, tag: &str) -> Result<(), Failure> {
     let mut rx = [0u8; 48];
     bus.transfer(&mut rx, &tx).map_err(fail(0, 8, "u8"))?;
     if rx != tx {
-        return Err(Failure(0, 8, "u8 data", 0));
+        return Err(Failure(0, 8, "u8 data", Ok(0)));
     }
     let (depth, dfs32) = (bus.fifo_depth(), bus.has_32_bit_frames());
     for (want, mode) in [
@@ -140,7 +164,7 @@ fn exercise(dev: &mut Dev<'_>, tag: &str) -> Result<(), Failure> {
     dev.transfer_in_place(&mut buf)
         .map_err(fail(0, 16, "in_place"))?;
     if buf != copy {
-        return Err(Failure(0, 16, "in_place data", 0));
+        return Err(Failure(0, 16, "in_place data", Ok(0)));
     }
     let mut read = [0xa5a5u16; 8];
     dev.transaction(&mut [
@@ -150,7 +174,7 @@ fn exercise(dev: &mut Dev<'_>, tag: &str) -> Result<(), Failure> {
     ])
     .map_err(fail(0, 16, "transaction"))?;
     if read != [0; 8] {
-        return Err(Failure(0, 16, "transaction data", 0));
+        return Err(Failure(0, 16, "transaction data", Ok(0)));
     }
     log!(
         "SPI_{} depth={} dfs32={} loopback_off=zeros u8=ok in_place=ok transaction=ok PASS\n",
@@ -173,12 +197,8 @@ pub fn log_result(what: &str, result: &Result<(), Failure>) {
 
 #[inline(never)]
 pub fn run(parts: &mut Option<Parts>, wait: &mut WaitTimer, request: u32) {
-    let result = prove(parts, wait, "P1REQ").unwrap_or(Err(Failure(
-        0,
-        0,
-        "init",
-        0x100 + Error::Precondition as u32,
-    )));
+    let result =
+        prove(parts, wait, "P1REQ").unwrap_or(Err(Failure(0, 0, "init", Err(Error::Precondition))));
     log_result("request=0x5b1", &result);
     super::proof_reply(request, result.is_ok());
 }

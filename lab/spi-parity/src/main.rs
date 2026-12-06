@@ -523,11 +523,30 @@ fn run(core: &mut Proc0, mut p: rp1::Proc0Resources) -> Result<(), Error> {
     Ok(())
 }
 
+/// The numeric code this lab logs for an SPI error: the variant order of the flattened
+/// error type, so log consumers keep their codes (a timer refusal keeps its old variant's
+/// number; `Masked` was folded into `WrongContext`).
+pub fn code(error: Error) -> u32 {
+    use rp1_hal::timer::Error as Timer;
+    match error {
+        Error::Timeout => 0,
+        Error::Invalid => 1,
+        Error::Precondition => 2,
+        Error::Overrun => 3,
+        Error::Busy => 4,
+        Error::Wait(Timer::InvalidDeadline) => 5,
+        Error::Wait(Timer::IrqUnavailable) => 7,
+        Error::Wait(Timer::AlarmUnavailable) => 8,
+        Error::ChipSelectFault => 9,
+        _ => 6,
+    }
+}
+
 #[entry(proc0)]
 fn main(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     match run(&mut core, p) {
         Ok(()) => log!("SPI_PARITY_FIRMWARE_END result=PASS\n").unwrap(),
-        Err(e) => log!("SPI_PARITY_FAIL code={}\n", e as u32).unwrap(),
+        Err(e) => log!("SPI_PARITY_FAIL code={}\n", code(e)).unwrap(),
     }
     idle()
 }

@@ -206,7 +206,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
         };
         match &spi {
             Ok(_) => log!("p1 spi0 init Ok\n"),
-            Err(e) => log!("p1 spi0 init Err 0x{:x}\n", 0x100 + *e as u32),
+            Err(e) => log!("p1 spi0 init Err 0x{:x}\n", 0x100 + spi_proof::code(*e)),
         }
         .unwrap();
         spi.ok().map(|bus| (bus, p.pins.gpio8))

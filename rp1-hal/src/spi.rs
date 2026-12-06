@@ -63,14 +63,10 @@ pub enum Error {
     Overrun,
     /// The controller has not stopped.
     Busy,
-    /// The deadline exceeds the supported comparison horizon.
-    InvalidDeadline,
-    /// Synchronous operations require unmasked thread context.
-    WrongContext,
-    /// The managed device IRQ is unavailable.
-    IrqUnavailable,
-    /// The dedicated deadline alarm could not be retired.
-    AlarmUnavailable,
+    /// The wait could not run; see [`timer::Error`] for the remedy. `IrqUnavailable` also
+    /// means that the managed device IRQ is unavailable, or that raw SPI masks were enabled
+    /// when a managed wait armed.
+    Wait(timer::Error),
     /// The controller reported a multi-master/chip-select conflict.
     ChipSelectFault,
 }
@@ -78,10 +74,7 @@ impl From<timer::Error> for Error {
     fn from(error: timer::Error) -> Self {
         match error {
             timer::Error::Timeout => Self::Timeout,
-            timer::Error::InvalidDeadline => Self::InvalidDeadline,
-            timer::Error::IrqUnavailable => Self::IrqUnavailable,
-            timer::Error::AlarmUnavailable => Self::AlarmUnavailable,
-            timer::Error::WrongContext | timer::Error::Masked => Self::WrongContext,
+            error => Self::Wait(error),
         }
     }
 }
@@ -900,21 +893,6 @@ impl<const N: u8, P: CompletePins<N>, I> Spi<N, P, Controller, I> {
         })
     }
 
-    /// Explicitly poll for all frames under one absolute deadline.
-    pub fn transfer_polling<W: Word>(
-        &mut self,
-        read: &mut [W],
-        write: &[W],
-        end: Deadline,
-    ) -> Result<(), Error> {
-        self.polling().transfer_until(read, write, end)
-    }
-
-    /// Explicitly poll for physical wire idle under the supplied deadline.
-    pub fn flush_polling(&mut self, end: Deadline) -> Result<(), Error> {
-        self.polling().flush_until(end)
-    }
-
     /// Clears the overflow, underflow and multi-master interrupts. TXEI and RXFI follow the
     /// FIFO levels instead.
     pub fn clear_interrupt(&mut self) {
@@ -1265,6 +1243,8 @@ impl<const N: u8, P: CompletePins<N>, I> Polling<'_, N, P, I> {
         Ok(())
     }
 
+    /// Poll for all frames under one absolute deadline. An elapsed deadline returns
+    /// [`Error::Timeout`] before the first register write.
     pub fn transfer_until<W: Word>(
         &mut self,
         read: &mut [W],
@@ -1275,6 +1255,8 @@ impl<const N: u8, P: CompletePins<N>, I> Polling<'_, N, P, I> {
         self.exchange(ok, read, write)
     }
 
+    /// Poll for physical wire idle under the supplied deadline. An elapsed deadline returns
+    /// [`Error::Timeout`] before the first probe.
     pub fn flush_until(&mut self, end: Deadline) -> Result<(), Error> {
         self.check_flush(end)?;
         self.flush_admitted(end)
@@ -1342,7 +1324,7 @@ fn delay_end(now: Instant, end: Deadline, ns: u32) -> Result<Instant, Error> {
     let ticks = now
         .ticks()
         .checked_add(u64::from(ns.div_ceil(1000)) + 1)
-        .ok_or(Error::InvalidDeadline)?;
+        .ok_or(Error::Wait(timer::Error::InvalidDeadline))?;
     Ok(Instant::from_ticks(ticks))
 }
 
@@ -1882,7 +1864,10 @@ mod tests {
 
     #[test]
     fn expired_or_unreachable_poll_deadline_never_touches_fifo() {
-        for (delta, error) in [(0, Error::Timeout), (1u64 << 32, Error::InvalidDeadline)] {
+        for (delta, error) in [
+            (0, Error::Timeout),
+            (1u64 << 32, Error::Wait(timer::Error::InvalidDeadline)),
+        ] {
             let mut io = Model::new(4);
             let now = io.now().ticks();
             let end = Deadline::at(Instant::from_ticks(now + delta));
@@ -1891,6 +1876,12 @@ mod tests {
             assert_eq!(run_polling(&mut io, exchange, end), Err(error));
             assert!(io.writes.is_empty());
         }
+        let mut io = Model::new(4);
+        let end = Deadline::after_ticks(io.now(), 0).unwrap();
+        let mut received = [0; 8];
+        let exchange = Exchange::new(Rx::U8(&mut received), Tx::U8(&[0; 8]), 8, 4);
+        assert_eq!(run_polling(&mut io, exchange, end), Err(Error::Timeout));
+        assert!(io.writes.is_empty());
     }
 
     #[test]
