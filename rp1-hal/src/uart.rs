@@ -745,13 +745,19 @@ impl<const N: u8, const PIN: u8, I> Rx<N, PIN, I> {
     /// Pops one character or returns [`Try::WouldBlock`] if the FIFO is empty. A character
     /// received with an error is discarded and the error is returned.
     pub fn try_read_byte(&mut self) -> Result<Try<u8>, Error> {
-        if self.state.resetting {
-            return Err(Error::Busy);
-        }
-        Ok(match read_byte(&mut Mmio, base(N))? {
+        Ok(match self.receive()? {
             Some(byte) => Try::Ready(byte),
             None => Try::WouldBlock,
         })
+    }
+
+    /// One receive probe: `Busy` while resetting, else one FIFO pop. The polling read runs it
+    /// inside its admitted loop, so context and deadline refusals come first.
+    fn receive(&mut self) -> Result<Option<u8>, Error> {
+        if self.state.resetting {
+            return Err(Error::Busy);
+        }
+        read_byte(&mut Mmio, base(N))
     }
 
     /// Clears the receive interrupt bits selected by `mask`.
@@ -1101,10 +1107,7 @@ impl<const N: u8, const PIN: u8, I> Polling<'_, Rx<N, PIN, I>> {
         let Some(first) = bytes.first_mut() else {
             return Ok(0);
         };
-        if self.0.state.resetting {
-            return Err(Error::Busy);
-        }
-        *first = poll(end, || read_byte(&mut Mmio, base(N)).transpose())??;
+        *first = poll(end, || self.0.receive().transpose())??;
         Ok(1)
     }
 }
