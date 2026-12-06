@@ -356,7 +356,7 @@ outputs.
 `try_cancel` takes one step. `cancel_until` requests the stop even if the caller's
 deadline has elapsed. For both RX and TX, it returns success only if it can
 observe retirement and then sample time before the earlier of the caller's
-deadline and 999 µs after entry. A late proof leaves the handle available for
+deadline and `CANCEL_BOUND_US` (999 µs) after entry. A late proof leaves the handle available for
 reclaim.
 RX masks DREQ before disable. TX leaves the handshake available while
 disabling. If the TX FIFO is full, a step injects up to one FIFO capacity of
@@ -581,7 +581,7 @@ in the refreshed candidate.
 **STATIC.** `try_cancel` writes only the channel's enable write-enable bit to request
 disable and checks for a terminal state. `cancel_until`
 issues that request before checking thread context or deadline. In thread mode the
-recheck deadline is the earlier of the caller's deadline and 999 µs from entry.
+recheck deadline is the earlier of the caller's deadline and `CANCEL_BOUND_US` (999 µs) from entry.
 The timer alarm bounds the recheck when the initial checks miss the stop. Drop performs a fixed number of MMIO accesses.
 
 The `Transfer` handle itself carries the quarantined claims while it can retry. If

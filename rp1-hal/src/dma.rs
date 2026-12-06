@@ -60,7 +60,13 @@ pub use pio::{PioFifo, PioRequests, PioTransfer, PioTx, PioTxTransfer, TxDrain, 
 use pool::EngineClaim;
 pub use pool::{Lease, Pool};
 
-const CLEANUP_US: u32 = 999;
+/// The longest a cancellation may take to prove its stop, in timer ticks (µs) from entry:
+/// `cancel_until` uses the earlier of its deadline and this, and `try_cancel`, a fault stop and
+/// Drop of a PIO transfer use it for their one step. From the 1 ms real-time bound of a stop
+/// (`docs/dma.md`, a hardware acceptance criterion): a proof counts only if a timer read after
+/// it is below the entry read + 999 (`Deadline::check` is strict), so it came less than 999 µs
+/// after that read. The remaining microsecond covers the code before the entry read.
+pub const CANCEL_BOUND_US: u32 = 999;
 /// Device looks before a wait reports that no interrupt will follow. One settles a bit that
 /// latched during the last clear. The rest only bound the spin: no stall has been measured,
 /// and a permanent one fails for any count.
@@ -425,7 +431,7 @@ fn stop_until(
         Err(Error::Recovering) => {}
         result => return result,
     }
-    let limit = Deadline::after_ticks(entered, CLEANUP_US)?;
+    let limit = Deadline::after_ticks(entered, CANCEL_BOUND_US)?;
     let end = end.earlier(limit);
     // The timer bounds the stop recheck even if there is no DMA event. A deadline that passed
     // during the first request ends the wait at once and is rechecked like any other.
@@ -635,8 +641,8 @@ impl<M: Mode> Transfer<'_, M> {
 
     /// Request cancellation, then recheck in thread mode using the dedicated timer.
     ///
-    /// The recheck deadline is the earlier of `end` and 999 µs after entry. With IRQ40
-    /// masked, a stop missed by the initial checks may be reported only at the alarm.
+    /// The recheck deadline is the earlier of `end` and [`CANCEL_BOUND_US`] after entry. With
+    /// IRQ40 masked, a stop missed by the initial checks may be reported only at the alarm.
     pub fn cancel_until(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error> {
         self.raw.cancel_until(wait, end)
     }
@@ -859,8 +865,8 @@ impl<'a, M: Mode> RawTransfer<'a, M> {
     }
 
     /// Request cancellation, then wait in thread mode for a timer-backed recheck.
-    /// The recheck deadline is the earlier of `end` and 999 µs after entry. With IRQ40
-    /// masked, a stop missed by the initial checks may be reported only at the alarm.
+    /// The recheck deadline is the earlier of `end` and [`CANCEL_BOUND_US`] after entry. With
+    /// IRQ40 masked, a stop missed by the initial checks may be reported only at the alarm.
     #[inline(never)]
     pub fn cancel_until(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error> {
         __stop_until(wait, end, || self.try_cancel())

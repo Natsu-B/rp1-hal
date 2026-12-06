@@ -1,5 +1,5 @@
 use super::{
-    Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, LATE, Lease, Mode, Observed,
+    Block, BusAddr, CANCEL_BOUND_US, Channel, EngineClaim, Error, LATE, Lease, Mode, Observed,
     RawTransfer, State, StopProbe, channel_base, check_wait_horizon, enabled, irq::Phase, mode,
     observe, program_block, recheck, request_stop, stop_until, terminal_status, wait_block,
 };
@@ -18,11 +18,27 @@ use crate::{
 };
 use core::{marker::PhantomData, mem::ManuallyDrop};
 
-/// Drop's bound on a request ACK, which copies one SRAM word.
+/// Drop's bound on a running request ACK, which copies one SRAM word. Chosen, not derived: the
+/// one HW-timed ACK path took at most 11.4 µs (D-IRQ recovery images, HW 2026-12-01,
+/// `docs/dma.md`), so 20 µs leaves about 8 µs for preemption. Drop spins this long at most, in
+/// the dropping context.
 const DROP_ACK_US: u32 = 20;
+/// The SM's DREQ controls, after its own register block ([`sm_reg`]): DMATX and DMARX. Bit 31
+/// opens the request; the low bits are the FIFO level at which it asserts.
+const DMATX: usize = 0x18;
+const DMARX: usize = 0x1c;
 const DREQ_ENABLE: u32 = 1 << 31;
+/// DMA request ID of SM0's TX FIFO. Each SM has a TX, RX pair: SM `n` TX is `56 + 2n`, RX
+/// `57 + 2n` (the PIO `dmas` of the Linux RP1 device tree).
+const DREQ_SM0_TX: u32 = 56;
+/// `PULL noblock`: opcode `0b100` in bits 15:13, bit 7 set for PULL, Block (bit 5) clear.
 const PULL_NOBLOCK: u32 = 0x8080;
+/// `MOV OSR, NULL`: opcode `0b101`, destination OSR (`0b111`, bits 7:5), source NULL (`0b011`).
 const MOV_OSR_NULL: u32 = 0xa0e3;
+/// Thresholds that every fill level meets, so that an idle channel latches one request: the
+/// largest for TX (no FIFO, joined or not, holds 31 words), zero for RX.
+const TX_ANY_LEVEL: u32 = 31;
+const RX_ANY_LEVEL: u32 = 0;
 
 /// Why a DMA-owned TX state machine could not start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,8 +93,8 @@ impl Endpoint {
         sm_reg(
             self.sm,
             match self.direction {
-                Direction::ToPio => 0x18,
-                Direction::FromPio => 0x1c,
+                Direction::ToPio => DMATX,
+                Direction::FromPio => DMARX,
             },
         )
     }
@@ -95,8 +111,7 @@ impl Endpoint {
         let rx = matches!(self.direction, Direction::FromPio);
         let fifo_offset = usize::from(self.sm) * 4 + usize::from(rx) * 0x10;
         let fifo = BusAddr::from_proc(PIO::PTR.wrapping_add(fifo_offset).addr())?;
-        // Linux RP1 bindings assign consecutive TX/RX request IDs to each SM.
-        let request = 56 + u32::from(self.sm) * 2 + u32::from(rx);
+        let request = DREQ_SM0_TX + u32::from(self.sm) * 2 + u32::from(rx);
         let (src, dst, fixed, cfg_l, cfg_h) = match self.direction {
             Direction::ToPio => (
                 memory,
@@ -136,8 +151,8 @@ impl Endpoint {
     fn request_ack(self, io: &mut impl Registers) {
         // With the channel idle, latch a burst request at any FIFO level.
         let threshold = match self.direction {
-            Direction::ToPio => 31,
-            Direction::FromPio => 0,
+            Direction::ToPio => TX_ANY_LEVEL,
+            Direction::FromPio => RX_ANY_LEVEL,
         };
         io.write(self.control(), DREQ_ENABLE | threshold);
         let _ = io.read(self.control());
@@ -638,7 +653,8 @@ impl<'t, M: Mode> PioTransfer<'t, M> {
     }
 
     /// Request cancellation even when `end` has elapsed. TX polls while making FIFO space.
-    /// Success requires retirement before the earlier of `end` and 999 µs after entry.
+    /// Success requires retirement before the earlier of `end` and [`CANCEL_BOUND_US`] µs
+    /// after entry.
     /// `Recovering` at that deadline leaves all claims held. See [Self::try_cancel].
     /// A request ACK still running at the deadline, or when the thread context is refused, is
     /// stopped, and the next call repeats it. `Wait` reports such a context. The claims stay held.
@@ -1030,10 +1046,10 @@ impl<M: Mode> Retiring<'_, M> {
         }
     }
 
-    /// One cancel step under its own [`CLEANUP_US`] bound: what `try_cancel`, a fault and
+    /// One cancel step under its own [`CANCEL_BOUND_US`] bound: what `try_cancel`, a fault and
     /// Drop take. A running ACK is left running for the next step.
     fn cancel_once(&mut self, io: &mut impl Registers, reason: Error) -> Result<(), Error> {
-        let end = Deadline::after_ticks(read_instant(io), CLEANUP_US)?;
+        let end = Deadline::after_ticks(read_instant(io), CANCEL_BOUND_US)?;
         let result = self.cancel_step(io, reason, true);
         self.finish_cancel(io, end, result)
     }
@@ -1083,7 +1099,7 @@ impl<M: Mode> Retiring<'_, M> {
         wait: &mut WaitTimer,
         end: Deadline,
     ) -> Result<(), Error> {
-        let limit = Deadline::after_ticks(read_instant(io), CLEANUP_US)?;
+        let limit = Deadline::after_ticks(read_instant(io), CANCEL_BOUND_US)?;
         let end = end.earlier(limit);
         if self.endpoint.is_tx() {
             return self.cancel_tx(io, || wait.thread_context(), end);

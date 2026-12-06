@@ -1113,7 +1113,7 @@ fn stop_until_caps_a_far_deadline_in_absolute_tick_order() {
         assert_eq!(
             stop_until(
                 |end, probe| {
-                    assert_eq!(end.instant().ticks(), 10 + u64::from(CLEANUP_US));
+                    assert_eq!(end.instant().ticks(), 10 + u64::from(CANCEL_BOUND_US));
                     Ok(probe().unwrap())
                 },
                 end,
