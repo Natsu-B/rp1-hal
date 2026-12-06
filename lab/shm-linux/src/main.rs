@@ -82,20 +82,46 @@ fn response(ctrl: &Block<Control>, id: u32, start: Instant) -> Result<Control> {
         expired(start)?;
     }
 }
+/// The first bulk word that differs from the pattern RP1 wrote.
+#[derive(Debug)]
+struct PatternMismatch {
+    word: usize,
+    expected: u32,
+    actual: u32,
+}
+impl std::fmt::Display for PatternMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "bulk word {} holds {:#010x}, the pattern {:#010x}",
+            self.word, self.actual, self.expected
+        )
+    }
+}
+impl std::error::Error for PatternMismatch {}
+
 fn verify_bulk(bulk: &Block<Bulk>, seed: u32) -> Result<()> {
-    bulk.read_with(|reader| {
+    let mismatch = bulk.read_with(|reader| {
         let mut words = [0; 1024];
         for at in (0..262144).step_by(words.len()) {
             reader.read_words(at, &mut words)?;
-            for (i, v) in words.iter().enumerate() {
-                if *v != (at + i) as u32 ^ seed {
-                    return Err(shm::Error::Corrupt);
+            for (i, &actual) in words.iter().enumerate() {
+                let expected = (at + i) as u32 ^ seed;
+                if actual != expected {
+                    return Ok(Some(PatternMismatch {
+                        word: at + i,
+                        expected,
+                        actual,
+                    }));
                 }
             }
         }
-        Ok::<_, shm::Error>(())
+        Ok::<_, shm::Error>(None)
     })??;
-    Ok(())
+    match mismatch {
+        Some(mismatch) => Err(mismatch.into()),
+        None => Ok(()),
+    }
 }
 fn probe_window() -> Result<()> {
     use std::{
