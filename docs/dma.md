@@ -366,9 +366,13 @@ instructions temporarily disable autopull and side-set. After observing
 channel disable or completion, the driver masks DREQ and retires the latched
 request with a one-word SRAM self-copy. Reuse requires terminal proof for both
 operations. Reclaiming a cancelled or failed TX clears the TX FIFO and shift
-state and preserves the RX FIFO. `start_sm` and `sync_start` return
-`TxStartError::NeedsRestart` until `restart` restores its entry PC and initial outputs. A cancelled RX
-transfer may have written a prefix.
+state and preserves the RX FIFO. On the cancelled handle itself, `start_sm` and `sync_start`
+return `TxStartError::Stopping` (or `Quarantined` after a fault). The SM stays halted until it
+is restarted, so a halted SM is reused in this order: reclaim the transfer, take the SM and
+FIFO with `PioTx::try_into_inner`, call `restart` on the SM (entry PC, initial outputs,
+divider phase), reserve TX again with `tx.into_dma(sm)` and arm a new transfer. A start on a
+transfer whose SM still waits for that restart returns `TxStartError::NeedsRestart`. A
+cancelled RX transfer may have written a prefix.
 
 The ACK has two proofs. CHEN clear with a terminal status proves that its engine
 stopped. Only DONE proves that the request was consumed, and only that returns the
