@@ -2,6 +2,11 @@
 
 STATIC
 
+- **Breaking. STATIC.** The generated `rp1::platform::__prepare_before_link` is gone, so the
+  generated code has no lab variant and no `test-hooks` cfg (rp1-build no longer declares that
+  cfg for the firmware crate). A lab image calls rp1-hal's hook on its token:
+  `p.platform.__prepare_before_link(core, rp1::log::init, before_link)` (rp1-hal `test-hooks`).
+
 - **Breaking. STATIC.** `rp1_hal::dma::Irq::__on_interrupt()` returns `()`. The fired bitmap
   (payload channels in the low byte, request ACK channels in the high byte) is
   `Irq::__on_interrupt_observed() -> u16`, behind `test-hooks`, for the lab's IRQ40 observer;

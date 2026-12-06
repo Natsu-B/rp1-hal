@@ -772,7 +772,7 @@ fn resources_struct(
     Ok(s)
 }
 
-/// `rp1::platform`: `prepare`, and its lab variant with a hook before the PCIe endpoint.
+/// `rp1::platform`: `prepare`.
 fn platform_module(d: &metadata::Declaration) -> String {
     // Step 3 of the platform's prepare is the declared log, if there is one.
     let log = if d.log.is_some() {
@@ -798,13 +798,7 @@ fn platform_module(d: &metadata::Declaration) -> String {
          proc0, once, before any driver; {start}.\n\
          pub fn prepare(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<{core}>) \
          -> ::core::result::Result<::rp1_hal::platform::Prepared<{core}>, {error}> {{ \
-         token.prepare(core, {log}) }}\n\
-         /// [`prepare`] that runs `before_link` after the log, before the PCIe endpoint: lab only.\n\
-         #[cfg(feature = \"test-hooks\")]\n#[doc(hidden)]\n\
-         pub fn __prepare_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<{core}>, \
-         before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) \
-         -> ::core::result::Result<::rp1_hal::platform::Prepared<{core}>, {error}> {{ \
-         token.__prepare_before_link(core, {log}, before_link) }}\n}}\n"
+         token.prepare(core, {log}) }}\n}}\n"
     )
 }
 

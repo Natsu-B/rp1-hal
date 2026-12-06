@@ -411,7 +411,7 @@ fn pad_end(window: &str, before: &pads::Pads) {
 
 fn init(core: &mut Proc0, platform: rp1_hal::platform::Token) -> rp1_hal::platform::System {
     capture::init();
-    let sys = rp1::platform::__prepare_before_link(core, platform, |_| {
+    let sys = platform.__prepare_before_link(core, rp1::log::init, |_| {
         pad_start("bringup");
     })
     .and_then(|prepared| prepared.start())

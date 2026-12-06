@@ -3,11 +3,11 @@
 //! each block's interrupt output raise? Markers go to UART0; lab/verify-irq.py --sweep reads
 //! them. See sweep.rs.
 //!
-//! The sweep runs inside the platform's prepare (`__prepare_before_link`), before the PCIe endpoint is
-//! brought up. Until then the host has no link to RP1, so Linux, which the loader starts right
-//! after this image, cannot touch a register while a block is being raised. The cost is a later
-//! link: the sweep must end well before Linux releases PERSTn (about 2.5 s after this image
-//! starts), and takes about 0.7 s.
+//! The sweep runs inside the platform's prepare (rp1-hal's `Token::__prepare_before_link` with
+//! the generated log step), before the PCIe endpoint is brought up. Until then the host has no
+//! link to RP1, so Linux, which the loader starts right after this image, cannot touch a
+//! register while a block is being raised. The cost is a later link: the sweep must end well
+//! before Linux releases PERSTn (about 2.5 s after this image starts), and takes about 0.7 s.
 #![no_std]
 #![no_main]
 use rp1_hal::log;
@@ -40,33 +40,35 @@ fn hash(seeds: &[u32]) -> u32 {
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
-    let prepared = rp1::platform::__prepare_before_link(&mut core, p.platform, |clocks| {
-        log!(
-            "proc0 clocks sys_hz={} uart_hz={}\n",
-            clocks.sys().raw(),
-            clocks.uart().raw()
-        )
-        .unwrap();
-        // The drivers' `init` may wait 10 ms, too long for a sweep step, so both run here.
-        // PWM1 is left in reset if the fan pin selects a function: its line is then skipped.
-        // The I2C and SPI drivers are never initialised: their `init` would route pins.
-        let started = reg::now();
-        let pwm = blocks::FAN_PIN
-            .allows(blocks::FAN_PIN.funcsel())
-            .then(|| p.pwm1.init(clocks));
-        let adc = p.adc.init(clocks);
-        log!(
-            "p0 pwm1 init {:?} adc init {}\n",
-            pwm.as_ref().map(|r| r.is_ok()),
-            adc.is_ok()
-        )
-        .unwrap();
-        // Not guaranteed to differ between boots this early; `IRQ_SWEEP_BOOT` below adds a
-        // value that usually does (it includes the PERSTn and link waits), though a 32-bit
-        // hash is not guaranteed unique either.
-        NONCE.store(hash(&[started, reg::now()]), Relaxed);
-        sweep::run(sweep::TABLE);
-    });
+    let prepared = p
+        .platform
+        .__prepare_before_link(&mut core, rp1::log::init, |clocks| {
+            log!(
+                "proc0 clocks sys_hz={} uart_hz={}\n",
+                clocks.sys().raw(),
+                clocks.uart().raw()
+            )
+            .unwrap();
+            // The drivers' `init` may wait 10 ms, too long for a sweep step, so both run here.
+            // PWM1 is left in reset if the fan pin selects a function: its line is then skipped.
+            // The I2C and SPI drivers are never initialised: their `init` would route pins.
+            let started = reg::now();
+            let pwm = blocks::FAN_PIN
+                .allows(blocks::FAN_PIN.funcsel())
+                .then(|| p.pwm1.init(clocks));
+            let adc = p.adc.init(clocks);
+            log!(
+                "p0 pwm1 init {:?} adc init {}\n",
+                pwm.as_ref().map(|r| r.is_ok()),
+                adc.is_ok()
+            )
+            .unwrap();
+            // Not guaranteed to differ between boots this early; `IRQ_SWEEP_BOOT` below adds a
+            // value that usually does (it includes the PERSTn and link waits), though a 32-bit
+            // hash is not guaranteed unique either.
+            NONCE.store(hash(&[started, reg::now()]), Relaxed);
+            sweep::run(sweep::TABLE);
+        });
     let sys = match prepared.and_then(|prepared| prepared.start()) {
         Ok(sys) => sys,
         Err(e) => {

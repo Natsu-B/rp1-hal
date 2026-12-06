@@ -214,7 +214,6 @@ fn configure_manifest(
         overlay::udev_rules(&d.linux.uio_group)?,
     )?;
     fs::write(out.join("rp1.rs"), resources(&d, &artifacts.note, &shm)?)?;
-    println!("cargo:rustc-check-cfg=cfg(feature, values(\"test-hooks\"))");
     // rp1-rt's link.x and rp1-pac's irq.x are compiled into rp1-build (`generate_with_layout`),
     // so a change to either rebuilds rp1-build and reruns this script.
     println!("cargo:rerun-if-changed={}", path.display());
@@ -1131,12 +1130,12 @@ mod pwm_tests {
     }
 
     #[test]
-    fn the_generated_before_link_hook_requires_test_hooks() {
+    fn the_generated_platform_has_no_lab_hook() {
         let d: metadata::Declaration = toml::from_str("[proc0]\n").unwrap();
         let source = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
-        assert!(source.contains(
-            "#[cfg(feature = \"test-hooks\")]\n#[doc(hidden)]\npub fn __prepare_before_link("
-        ));
+        assert!(source.contains("pub fn prepare("));
+        assert!(!source.contains("before_link"));
+        assert!(!source.contains("test-hooks"));
     }
 
     #[test]
