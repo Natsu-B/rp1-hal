@@ -182,18 +182,18 @@ impl Profile {
                 {
                     Error::Unsupported
                 }
-                // As published in REQUIRED_CAPS by `publish_request`.
-                SessionError::Unsupported => Error::Protocol(Protocol::Acceptance {
+                // The mask `publish_request` writes for this profile, not read back.
+                SessionError::Unsupported => Error::Protocol(Protocol::InvalidAcceptance {
                     accepted: caps,
-                    requested: request.required_caps | (offered & wake::RPC_REPLY_WAKE),
+                    expected: request.required_caps | (offered & wake::RPC_REPLY_WAKE),
                 }),
                 error => Error::from(error),
             })?;
-        let requested = page.read(mailbox::REQUIRED_CAPS);
-        if caps != requested {
-            return Err(Error::Protocol(Protocol::Acceptance {
+        let required = page.read(mailbox::REQUIRED_CAPS);
+        if caps != required {
+            return Err(Error::Protocol(Protocol::AcceptanceMismatch {
                 accepted: caps,
-                requested,
+                required,
             }));
         }
         let scope = wake::Session::new(epoch.word(), generation)?;

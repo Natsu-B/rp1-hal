@@ -20,12 +20,11 @@ pub enum Error {
     /// The shared-memory header refused the session; the variant names the remedy. Never
     /// `OtherSession`, which is [`PeerDown::Restarted`].
     Header(HeaderError),
-    /// The shared-memory header lists `header` regions, the boot DT's note `note`: the running
-    /// firmware is not the one the boot DT describes. Boot them from the same build.
+    /// The shared-memory header lists `header` regions, the boot DT's note `note` (the header
+    /// matched the note's digest). The published header and the note disagree: compare the
+    /// header's region count with the note's `SHM_REGION` records and the firmware's
+    /// declaration.
     RegionCount { header: u32, note: u32 },
-    /// The note's LINK record declares no doorbell for this RP1 core (0 = proc0), but an
-    /// endpoint it serves needs one. The note contradicts itself: rebuild the firmware.
-    NoDoorbell { core: u8 },
     /// An overwrite ring dropped this many messages; the next read continues after them.
     Lost(u32),
     /// The deadline passed without observable progress. The peer may be silent or hung.
@@ -36,8 +35,11 @@ pub enum Error {
     /// The requested duration cannot be represented as a monotonic deadline.
     InvalidDeadline,
     /// The firmware or endpoint does not support this wait or capability. During startup:
-    /// RP1 rejected the capability request, or the configuration asks for one the firmware
-    /// does not offer.
+    /// RP1 rejected the capability request (`0x11`); the note's LINK_WAKE has no startup
+    /// doorbell or asks for capabilities Linux cannot use; the mailbox `OFFERED_CAPS` differs
+    /// from the note's or lacks the required ones; a retained request in the mailbox has
+    /// another opcode; or the request asks for a capability the firmware does not offer. An
+    /// acceptance that does not fit the request is [`Protocol::InvalidAcceptance`] instead.
     Unsupported,
     /// The boot NOTE declares no shared memory.
     NoSharedMemory,
@@ -63,8 +65,9 @@ pub enum Error {
     /// The status words are not valid now: RP1 has not written them yet, or it restarted
     /// during the read. Read again.
     NoStatus,
-    /// The note declares this endpoint with another message type or kind (a ring opened as a
-    /// block, a channel opened as an RPC client, another element type). Open it as declared.
+    /// The note declares this endpoint with another message type or kind (a block opened as a
+    /// ring, a ring to Linux opened as a ring to RP1, another element type). Open it as
+    /// declared. A channel opened as an RPC client, or an RPC as a channel, is [`Error::Unknown`].
     WrongEndpoint,
     /// The note declares the two rings of the channel or RPC `name` in a way that cannot form
     /// a pair; `reason` says how. The note contradicts itself: fix the declaration.
@@ -102,9 +105,13 @@ pub enum Protocol {
     Status { status: u32, seq: u32 },
     /// RP1 reported Ready with a result for request `seq`, not for `expected`.
     Sequence { seq: u32, expected: u32 },
-    /// RP1 reported Ready but accepted `accepted`, which is not the set `requested` that
-    /// Linux wrote to `REQUIRED_CAPS`, or exceeds what RP1 offers.
-    Acceptance { accepted: u32, requested: u32 },
+    /// RP1 reported Ready but accepted `accepted`, which misses a capability of `expected` or
+    /// has one RP1 does not offer. `expected` is derived from this profile (the mask Linux
+    /// writes to `REQUIRED_CAPS`), not read back: a retained request may hold another one.
+    InvalidAcceptance { accepted: u32, expected: u32 },
+    /// RP1 reported Ready and `accepted` fits this profile, but differs from `required`, the
+    /// `REQUIRED_CAPS` word read from the mailbox.
+    AcceptanceMismatch { accepted: u32, required: u32 },
 }
 
 /// Why a peer is no longer usable.
@@ -200,12 +207,6 @@ impl fmt::Display for Error {
                 f,
                 "the shared-memory header lists {header} regions, the boot DT's note {note}"
             ),
-            Self::NoDoorbell { core } => {
-                write!(
-                    f,
-                    "the note's LINK record declares no doorbell for proc{core}"
-                )
-            }
             Self::Lost(n) => write!(f, "{n} messages were overwritten"),
             Self::Timeout => write!(f, "timed out"),
             Self::NotifyLost => write!(f, "work was published without a wake before the deadline"),
@@ -255,12 +256,15 @@ impl fmt::Display for Error {
                 f,
                 "RP1 answered startup request {expected} with a result for request {seq}"
             ),
-            Self::Protocol(Protocol::Acceptance {
-                accepted,
-                requested,
-            }) => write!(
+            Self::Protocol(Protocol::InvalidAcceptance { accepted, expected }) => write!(
                 f,
-                "RP1 accepted capabilities {accepted:#x} for the requested {requested:#x}"
+                "RP1 accepted capabilities {accepted:#x}, which do not fit this profile's \
+                 request {expected:#x}"
+            ),
+            Self::Protocol(Protocol::AcceptanceMismatch { accepted, required }) => write!(
+                f,
+                "RP1 accepted capabilities {accepted:#x}, the mailbox REQUIRED_CAPS holds \
+                 {required:#x}"
             ),
         }
     }

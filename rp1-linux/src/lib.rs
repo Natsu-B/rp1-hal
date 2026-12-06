@@ -505,7 +505,11 @@ impl Firmware {
         let record = Note::parse(&self.note)?.get(LINK).ok_or(Error::Unknown)?;
         let pin = Link::parse(record.value)?.cores[core as usize]
             .doorbell
-            .ok_or(Error::NoDoorbell { core })?;
+            // Note::parse refuses an endpoint that needs this doorbell without it.
+            .ok_or(Error::Note(proto::note::Error::Conflict {
+                kind: SHM_REGION,
+                with: LINK,
+            }))?;
         Doorbell::open(core.into(), pin)
     }
     /// The block `name`.

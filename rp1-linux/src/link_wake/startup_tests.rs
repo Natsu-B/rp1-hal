@@ -344,9 +344,9 @@ fn each_startup_result_has_its_own_error() {
             FIRST,
             wake::LATCHED_WAKE,
             caps,
-            Protocol::Acceptance {
+            Protocol::InvalidAcceptance {
                 accepted: wake::LATCHED_WAKE,
-                requested: caps,
+                expected: caps,
             },
         ),
         (
@@ -354,9 +354,22 @@ fn each_startup_result_has_its_own_error() {
             FIRST,
             caps | wake::CREDIT_WAKE,
             caps,
-            Protocol::Acceptance {
+            Protocol::InvalidAcceptance {
                 accepted: caps | wake::CREDIT_WAKE,
-                requested: caps,
+                expected: caps,
+            },
+        ),
+        // A retained request whose stored mask (REQUIRED) differs from the one this profile
+        // derives (`caps`): an invalid acceptance names the derived mask, a valid one that
+        // differs from the stored word names the stored word.
+        (
+            link::SHM_READY,
+            FIRST,
+            wake::LATCHED_WAKE,
+            REQUIRED,
+            Protocol::InvalidAcceptance {
+                accepted: wake::LATCHED_WAKE,
+                expected: caps,
             },
         ),
         (
@@ -364,9 +377,9 @@ fn each_startup_result_has_its_own_error() {
             FIRST,
             caps,
             REQUIRED,
-            Protocol::Acceptance {
+            Protocol::AcceptanceMismatch {
                 accepted: caps,
-                requested: REQUIRED,
+                required: REQUIRED,
             },
         ),
     ] {
