@@ -114,6 +114,10 @@ fn at(now: u64) {
     crate::test_mmio::write(crate::TIMER_RAWL, now as u32);
 }
 fn tick_of(table: &'static Table) {
+    #[cfg(feature = "test-hooks")]
+    if probed::ON.get() {
+        return probed::tick(table);
+    }
     unsafe { __monitor_tick(table) };
 }
 fn tick() {
@@ -839,4 +843,83 @@ fn a_safe_moves_into_a_slot_of_its_core() {
 #[unsafe(no_mangle)]
 fn __rp1_safety_end(core: u32, state: u32) {
     unsafe { __end(&TABLE, core, state) };
+}
+
+/// The lab's seam (`test-hooks`): the probed tick does what the tick does, and the probe hears
+/// every gate access of it.
+#[cfg(feature = "test-hooks")]
+mod probed {
+    use super::*;
+    use std::{cell::Cell, cell::RefCell, thread_local};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Event {
+        Accessed,
+        Stored(u32, u32),
+        Masked,
+        Unmasking,
+    }
+    thread_local! {
+        pub(super) static ON: Cell<bool> = const { Cell::new(false) };
+        pub(super) static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+    struct Recorder;
+    impl probe::Probe for Recorder {
+        fn accessed(&mut self) {
+            EVENTS.with_borrow_mut(|e| e.push(Event::Accessed));
+        }
+        fn stored(&mut self, addr: u32, value: u32) {
+            EVENTS.with_borrow_mut(|e| e.push(Event::Stored(addr, value)));
+        }
+        fn masked(&mut self) {
+            EVENTS.with_borrow_mut(|e| e.push(Event::Masked));
+        }
+        fn unmasking(&mut self) {
+            EVENTS.with_borrow_mut(|e| e.push(Event::Unmasking));
+        }
+    }
+    pub(super) fn tick(table: &'static Table) {
+        unsafe { probe::monitor_tick(table, &mut Recorder) };
+    }
+
+    fn arm_and_drive(probed: bool) -> (Trace, Vec<Event>) {
+        ON.set(probed);
+        EVENTS.with_borrow_mut(Vec::clear);
+        let trace = record(bench(0), || {
+            let mut safe = armed();
+            assert_eq!(safe.drive_local(|| DutyTicks::new(1_000)), Ok(()));
+            core::mem::forget(safe);
+        });
+        ON.set(false);
+        (trace, EVENTS.with_borrow_mut(core::mem::take))
+    }
+
+    #[test]
+    fn the_probed_tick_is_the_tick_and_the_probe_hears_each_access() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (plain, none) = arm_and_drive(false);
+        assert!(none.is_empty());
+        let (traced, events) = arm_and_drive(true);
+        // The same register reads and writes, in the same order.
+        assert_eq!(plain.writes, traced.writes);
+        assert_eq!(plain.reads, traced.reads);
+        assert_eq!(plain.write_order, traced.write_order);
+        // One release: its window is masked once, and EN's RUN word is stored inside it,
+        // each store followed by its access.
+        let masked = events.iter().position(|e| *e == Event::Masked).unwrap();
+        let unmasking = events.iter().position(|e| *e == Event::Unmasking).unwrap();
+        assert!(masked < unmasking);
+        assert_eq!(events.iter().filter(|e| **e == Event::Masked).count(), 1);
+        assert_eq!(events.iter().filter(|e| **e == Event::Unmasking).count(), 1);
+        let run = Event::Stored(EN.ctrl(), EN.run_ctrl());
+        let at = events.iter().position(|e| *e == run).unwrap();
+        assert!(masked < at && at < unmasking);
+        assert_eq!(events[at + 1], Event::Accessed);
+        for (i, e) in events.iter().enumerate() {
+            if matches!(e, Event::Stored(..)) {
+                assert_eq!(events[i + 1], Event::Accessed);
+            }
+        }
+        assert!(events.iter().filter(|e| **e == Event::Accessed).count() > 5);
+    }
 }

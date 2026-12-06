@@ -1,7 +1,7 @@
 //! The monitor's period as TIMER sees it, before and after `platform::prepare` moves clk_sys
 //! from XOSC to 200 MHz. The thread runs on the monitor's core and reads each tick's entry
-//! stamp (`lab::last_tick`), so an interval is the handler's, not the thread's.
-use rp1_hal::safety::lab;
+//! stamp (`probe::last_tick`), so an interval is the handler's, not the thread's.
+use crate::probe;
 
 /// The intervals (µs) between consecutive monitor ticks of one stretch.
 #[derive(Clone, Copy)]
@@ -21,12 +21,12 @@ pub fn watch(us: u32, mut each: impl FnMut()) -> Intervals {
         min_us: u32::MAX,
         max_us: 0,
     };
-    let (mut count, mut entry) = lab::last_tick(0);
+    let (mut count, mut entry) = probe::last_tick(0);
     let mut seen = 0;
     let start = crate::shared::now_us();
     while crate::shared::since(start) < us {
         each();
-        let (now_count, now_entry) = lab::last_tick(0);
+        let (now_count, now_entry) = probe::last_tick(0);
         if now_count == count {
             continue;
         }

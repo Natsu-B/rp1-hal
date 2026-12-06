@@ -1,11 +1,11 @@
 //! proc1: the owner of the safety outputs. Its loop samples the loopback pads, services the
 //! gate, asks for offers and drives as proc0's mailbox says, and runs proc0's numbered
 //! requests to the end before publishing their results.
-use crate::{rp1, shared::*};
+use crate::{probe, rp1, shared::*};
 use core::sync::atomic::Ordering::{Relaxed, Release};
 use rp1_hal::{
     pwm::{Config, DutyTicks},
-    safety::{Phase, PwmOutput, Safe, lab},
+    safety::{Phase, PwmOutput, Safe},
 };
 
 /// The code of the owner's trips.
@@ -68,7 +68,7 @@ fn one_shot(safe: &mut Safe<Motor>, gaps: &mut [Gaps; 2], seq: u32, op: u32) {
                 force_cycles(force_in_shared_sram),
                 force_cycles(force_in_isram),
             );
-            let stamps = lab::stamp_pair_cost();
+            let stamps = probe::stamp_pair_cost();
             let result = [
                 sram.0, sram.1, sram.2, isram.0, isram.1, isram.2, stamps.0, stamps.1,
             ];
@@ -240,15 +240,15 @@ fn loop_cycles(safe: &mut Safe<Motor>) -> [u32; 3] {
 #[rp1_rt::isram]
 fn time_turn(turn: &mut dyn FnMut()) -> u32 {
     rp1_rt::interrupt::__primask_free(|| {
-        let began = lab::stamp();
+        let began = probe::stamp();
         turn();
-        lab::elapsed(began, lab::stamp())
+        probe::elapsed(began, probe::stamp())
     })
 }
 
 /// `OP_ARM_TRIP`: ask, trip `delay_us` after asking, keep sampling for `COLLIDE_WATCH_US`.
 fn arm_then_trip(safe: &mut Safe<Motor>, gaps: &mut Gaps, delay_us: u32) -> [u32; RESULT_WORDS] {
-    let releases = &lab::STATS.releases;
+    let releases = &probe::STATS.releases;
     let windows = releases.windows.load(Relaxed);
     let mut en = EnCapture::new();
     let start = now_us();
@@ -329,7 +329,7 @@ fn unacked(safe: &mut Safe<Motor>, seq: u32) -> [u32; 3] {
 }
 
 /// (count, min, max) cycles of 1,000 FORCEs, each under PRIMASK between two stamps of this
-/// core's SysTick (the backstop's, running; `lab::elapsed`), stamps included.
+/// core's SysTick (the backstop's, running; `probe::elapsed`), stamps included.
 fn force_cycles(force: fn()) -> (u32, u32, u32) {
     let (mut n, mut min, mut max) = (0, u32::MAX, 0);
     for _ in 0..1_000 {
@@ -345,19 +345,19 @@ fn force_cycles(force: fn()) -> (u32, u32, u32) {
 #[rp1_rt::isram]
 fn time_force(force: fn()) -> u32 {
     rp1_rt::interrupt::__primask_free(|| {
-        let began = lab::stamp();
+        let began = probe::stamp();
         force();
-        lab::elapsed(began, lab::stamp())
+        probe::elapsed(began, probe::stamp())
     })
 }
 
 #[inline(never)]
 fn force_in_shared_sram() {
-    unsafe { lab::force(&rp1::safety::TABLE) };
+    unsafe { probe::force(&rp1::safety::TABLE) };
 }
 #[rp1_rt::isram]
 fn force_in_isram() {
-    unsafe { lab::force(&rp1::safety::TABLE) };
+    unsafe { probe::force(&rp1::safety::TABLE) };
 }
 
 /// proc0 ends (panic or fault) after `ready`: watch EN fall, then log from this core.

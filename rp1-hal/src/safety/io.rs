@@ -1,8 +1,8 @@
 //! The hardware side of the gate: its words in shared SRAM, the pins' registers, PRIMASK, the
 //! clock, and the per-core state of the monitor and the backstop.
 //!
-//! Every access of the gate goes through [`Hw`]: one `gate::Io` implementation, which a
-//! [`Role`] extends (the monitor's health input, the owner's outputs, the lab's count).
+//! Every access of the gate goes through [`Hw`]: one `gate::Io` implementation, extended by the
+//! context it carries (the monitor's health input, the owner's outputs).
 use super::{Outputs, Table};
 use core::{
     mem::MaybeUninit,
@@ -176,36 +176,17 @@ fn gate_word(word: gate::Word) -> Result<Word, usize> {
     })
 }
 
-/// What a context adds to the gate's accesses. Nothing, except for the monitor.
-pub(super) trait Role {
-    /// After each access.
-    #[inline(always)]
-    fn accessed(&mut self) {}
-    /// After a register store.
-    #[inline(always)]
-    fn stored(&mut self, _addr: u32, _value: u32) {}
-    /// After PRIMASK was set.
-    #[inline(always)]
-    fn masked(&mut self) {}
-    /// Before PRIMASK is restored.
-    #[inline(always)]
-    fn unmasking(&mut self) {}
-}
-impl Role for () {}
-
 /// One context's access to the gate: every word, register, barrier and PRIMASK access of the
 /// gate's code on RP1 is one call here.
 pub(super) struct Hw<R = ()>(pub(super) R);
 
-impl<R: Role> gate::Io for Hw<R> {
+impl<R> gate::Io for Hw<R> {
     #[inline(always)]
     fn load(&mut self, word: gate::Word) -> u32 {
-        let value = match gate_word(word) {
+        match gate_word(word) {
             Ok(word) => load(word),
             Err(core) => load_atomic(rp1_rt::status::__state_word(core as u32)),
-        };
-        self.0.accessed();
-        value
+        }
     }
     #[inline(always)]
     fn store(&mut self, word: gate::Word, value: u32) {
@@ -213,34 +194,25 @@ impl<R: Role> gate::Io for Hw<R> {
             Ok(word) => store(word, value),
             Err(core) => store_atomic(rp1_rt::status::__state_word(core as u32), value),
         }
-        self.0.accessed();
     }
     #[inline(always)]
     fn write_reg(&mut self, addr: u32, value: u32) {
         crate::write_relaxed(addr as usize, value);
-        self.0.stored(addr, value);
-        self.0.accessed();
     }
     #[inline(always)]
     fn read_reg(&mut self, addr: u32) -> u32 {
-        let value = crate::read(addr as usize);
-        self.0.accessed();
-        value
+        crate::read(addr as usize)
     }
     #[inline(always)]
     fn dsb(&mut self) {
         rp1_proto::barrier();
-        self.0.accessed();
     }
     #[inline(always)]
     fn mask(&mut self) -> bool {
-        let was = primask::mask();
-        self.0.masked();
-        was
+        primask::mask()
     }
     #[inline(always)]
     fn unmask(&mut self, was: bool) {
-        self.0.unmasking();
         primask::unmask(was);
     }
 }
@@ -261,7 +233,6 @@ impl<'a, T> Owned<'a, T> {
         }
     }
 }
-impl<T> Role for Owned<'_, T> {}
 impl<T: Outputs> gate::Outputs for Hw<Owned<'_, T>> {
     type Command = T::Command;
     const IDLE: T::Command = T::IDLE;
@@ -320,15 +291,13 @@ pub(super) enum Unhealthy {
     Pin(super::PinMismatch),
 }
 
-/// The monitor's role: its health input, its record and, with `test-hooks`, the lab's count.
+/// The monitor's context: its health input and its record.
 pub(super) struct Monitor<'a> {
     table: &'static Table,
     /// The monitor was Armed when the tick began: the pins must read as released.
     armed: bool,
     progress: &'a mut [Seen; 2],
     unhealthy: Option<Unhealthy>,
-    #[cfg(feature = "test-hooks")]
-    release: super::lab::Release,
 }
 impl<'a> Monitor<'a> {
     #[inline(always)]
@@ -338,35 +307,7 @@ impl<'a> Monitor<'a> {
             armed,
             progress,
             unhealthy: None,
-            #[cfg(feature = "test-hooks")]
-            release: super::lab::Release::new(),
         }
-    }
-}
-impl Role for Monitor<'_> {
-    #[cfg(feature = "test-hooks")]
-    #[inline(always)]
-    fn accessed(&mut self) {
-        self.release.access();
-    }
-    #[cfg(feature = "test-hooks")]
-    #[inline(always)]
-    fn stored(&mut self, addr: u32, value: u32) {
-        let enable = self.table.pins.enable;
-        if addr == enable.ctrl() {
-            self.release.stored(value, enable);
-        }
-    }
-    // The monitor masks only in a release (m2..m4).
-    #[cfg(feature = "test-hooks")]
-    #[inline(always)]
-    fn masked(&mut self) {
-        self.release.begin();
-    }
-    #[cfg(feature = "test-hooks")]
-    #[inline(always)]
-    fn unmasking(&mut self) {
-        self.release.end();
     }
 }
 impl gate::MonitorIo for Hw<Monitor<'_>> {
@@ -601,8 +542,6 @@ pub(super) fn start_systick(period_us: u32) {
     if io_bank0_out_of_reset().is_err() {
         rp1_rt::status::stop(STOP_IO_BANK0_RESET);
     }
-    #[cfg(feature = "test-hooks")]
-    super::lab::start(period_us);
     let period = fugit::MicrosDurationU32::from_ticks(period_us);
     // rp1-build checks that S is a whole number of cycles within 24 bits.
     if crate::systick::start_at(crate::clocks::PLL_SYS_HZ, period).is_err() {

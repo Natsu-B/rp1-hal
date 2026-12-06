@@ -1,10 +1,11 @@
-//! Lab entry points that skip a protocol step exist only with a crate's `test-hooks` feature,
-//! and only lab manifests enable it. Products and examples cannot reach them.
+//! Lab entry points (ones that skip a protocol step, and the probes lab fixtures measure
+//! through) exist only with a crate's `test-hooks` feature, and only lab manifests enable it.
+//! Products and examples cannot reach them.
 
 use std::fs;
 use std::path::Path;
 
-/// Each entry point and the source that defines it.
+/// Each entry point (a function, or a module of them) and the source that defines it.
 const HOOKS: &[(&str, &str)] = &[
     ("rp1-proto/src/shm/wake.rs", "fn __arm_without_readback"),
     (
@@ -16,6 +17,7 @@ const HOOKS: &[(&str, &str)] = &[
     ("rp1-linux/src/lib.rs", "fn __send_without_readback"),
     ("rp1-linux/src/lib.rs", "fn __push_without_wake"),
     ("rp1-hal/src/platform/pcie.rs", "fn __map_shm_for_probe"),
+    ("rp1-hal/src/safety.rs", "mod probe"),
     ("rp1-rt/src/status.rs", "fn __record_stop_before_park"),
     ("rp1-build/src/lib.rs", "fn __configure_delivery_fixture"),
 ];
@@ -31,7 +33,9 @@ fn every_hook_is_behind_test_hooks() {
         let lines: Vec<_> = source.lines().collect();
         let at = lines
             .iter()
-            .position(|line| line.contains(&format!("{item}(")))
+            .position(|line| {
+                line.contains(&format!("{item}(")) || line.contains(&format!("{item};"))
+            })
             .unwrap_or_else(|| panic!("{item} not found in {file}"));
         // The cfg sits among the item's attributes, above its doc comment.
         let gated = lines[..at]

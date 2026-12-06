@@ -20,6 +20,7 @@
 #![no_main]
 
 mod owner;
+mod probe;
 mod shared;
 mod sweep;
 mod ticks;
@@ -28,11 +29,12 @@ use core::sync::atomic::{
     AtomicU32,
     Ordering::{Relaxed, Release},
 };
+use probe::STATS;
 use rp1_hal::{
     clocks::Clocks,
     fugit::MicrosDurationU32,
     log,
-    safety::{SafeState, State, lab::STATS},
+    safety::{SafeState, State},
 };
 use rp1_rt::{Proc0, Proc1, entry};
 use shared::*;
@@ -346,7 +348,7 @@ impl Rows {
         let [m, b] = &STATS.ticks;
         let r = &STATS.releases;
         // The monitor stamps W_r on this core, proc1 stamps W: each with its own pair cost.
-        let wr_stamp = rp1_hal::safety::lab::stamp_pair_cost();
+        let wr_stamp = probe::stamp_pair_cost();
         log!(
             "SAFE_M2 window={window} req={seq} counter=systick_cvr wr_stamp_min={} wr_stamp_max={} w_stamp_min={} w_stamp_max={} window_id={} m_window={} monitor_ticks={} monitor_missed={} m_max_us={} m_early_us={} b_window={} backstop_ticks={} backstop_missed={} m_prime_max_us={} m_prime_early_us={} r_window={} releases={} wr_min={} wr_max={} forced_m2={} m2_max={} forced_m4={} m4_max={} m4_enable_max={} w_sram_n={} w_sram_min={} w_sram_max={} w_isram_n={} w_isram_min={} w_isram_max={}\n",
             wr_stamp.0,

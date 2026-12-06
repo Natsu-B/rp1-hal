@@ -2,6 +2,20 @@
 
 STATIC
 
+- **Breaking. STATIC.** The safety monitor's lab instrumentation left rp1-hal. The tick and
+  release counters, the stall injector and the SysTick stamps of `rp1_hal::safety::lab` are in
+  `lab/safe-outputs`, which routes its generated SysTick handlers and starts through them.
+  rp1-hal keeps one doc-hidden seam behind `test-hooks`, and without it the monitor's gate
+  accesses carry no hooks. Products are unchanged.
+
+  | Before | After |
+  |---|---|
+  | `rp1_hal::safety::lab::{STATS, Stats, Ticks, Releases, stamp, elapsed, stamp_pair_cost, last_tick}` | lab/safe-outputs `probe` module |
+  | monitor ticks counted through cfg'd calls in `__monitor_tick` / `__backstop_tick` / `start_systick` | `rp1_hal::safety::probe::monitor_tick(table, &mut impl Probe)`; the lab wraps `__backstop_tick`, `__start_monitor`, `__start_backstop` |
+  | `rp1_hal::safety::lab::force` | `rp1_hal::safety::probe::force` |
+  | `rp1_hal::safety::lab::last_trip` | `Safe::last_trip` / `Reporter::last_trip` |
+  | — | `rp1_hal::safety::probe::{Probe, period_us, enable, now_us}` |
+
 - **Breaking. STATIC.** The build tools read declaration values into types. In rp1-build's
   `metadata`, the `[[shm]]` fields, `services.scmi.core` and `clock.authority` are enums that
   serialize to the same strings, so the declaration hash, the note and the images are

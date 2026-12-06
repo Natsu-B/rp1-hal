@@ -144,7 +144,7 @@ class StaticCheck(unittest.TestCase):
 
     def test_the_lab_places_its_force_measurements(self):
         nm = NM + ("10000180 00000010 t app::force_in_isram\n20002010 00000010 t app::force_in_shared_sram\n"
-                   "10000190 00000010 t app::owner::time_force\n100001a0 00000010 t rp1_hal::safety::lab::stamp_pair_cost\n")
+                   "10000190 00000010 t app::owner::time_force\n100001a0 00000010 t safe_outputs::probe::stamp_pair_cost\n")
         self.assertEqual(self.check("", nm=nm, lab=True), [])
         swapped = nm.replace("10000180 00000010 t app::force_in_isram", "20002020 00000010 t app::force_in_isram")
         errors = self.check("", nm=swapped, lab=True)

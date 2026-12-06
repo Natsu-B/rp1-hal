@@ -2,7 +2,7 @@
 include!("../safety_generated.inc");
 
 fn from_safe_code() {
-    rp1_hal::safety::lab::force(&rp1::safety::TABLE);
+    rp1_hal::safety::probe::force(&rp1::safety::TABLE);
 }
 
 fn main() {}

@@ -1,4 +1,7 @@
-//! Lab instrumentation of the safety outputs (`test-hooks`; products never enable it).
+//! The lab's instrumentation of the safety outputs' monitor and backstop, through rp1-hal's
+//! `test-hooks` seam (`rp1_hal::safety::probe`). The generated SysTick handlers and starts call
+//! [`monitor_tick`], [`backstop_tick`], [`start_monitor`] and [`start_backstop`] instead of
+//! rp1-hal's (build.rs).
 //!
 //! Two counters. TIMER (µs, independent of SysTick) times the entry of each tick against its
 //! schedule (M, M'). The short windows (a release's PRIMASK window W_r, a FORCE W) are cycle
@@ -9,9 +12,60 @@
 //! window the lab's thread names in [`Stats::window`] (normal load, fault injection): a tick
 //! that sees a new window starts its own counts again, so each word keeps one writer.
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use rp1_hal::safety::{
+    Table,
+    probe::{self, Probe},
+};
 
 const SYST_RVR: usize = 0xe000_e014;
 const SYST_CVR: usize = 0xe000_e018;
+const TIMER_RAWL: usize = 0x400a_c028;
+
+#[inline(always)]
+fn read(address: usize) -> u32 {
+    unsafe { (address as *const u32).read_volatile() }
+}
+
+/// The monitor's SysTick: [`on_tick`], the tick with its release window counted, [`tick_end`].
+///
+/// # Safety
+/// As `rp1_hal::safety::__monitor_tick`, from the generated handler.
+#[inline(always)]
+pub unsafe fn monitor_tick(table: &'static Table) {
+    on_tick(0, probe::period_us(table));
+    let mut release = Release::new(table);
+    unsafe { probe::monitor_tick(table, &mut release) };
+    tick_end(0);
+}
+
+/// The backstop's SysTick between [`on_tick`] and [`tick_end`].
+///
+/// # Safety
+/// As `rp1_hal::safety::__backstop_tick`, from the generated handler.
+#[inline(always)]
+pub unsafe fn backstop_tick(table: &'static Table) {
+    on_tick(1, probe::period_us(table));
+    unsafe { rp1_hal::safety::__backstop_tick(table) };
+    tick_end(1);
+}
+
+/// The monitor's start, after this core's schedule anchor ([`start`]).
+///
+/// # Safety
+/// As `rp1_hal::safety::__start_monitor`, from the generated resources.
+pub unsafe fn start_monitor(table: &'static Table) {
+    start(probe::period_us(table));
+    unsafe { rp1_hal::safety::__start_monitor(table) };
+}
+
+/// The backstop's start, after this core's schedule anchor ([`start`]).
+///
+/// # Safety
+/// As `rp1_hal::safety::__start_backstop`, from the generated resources.
+pub unsafe fn start_backstop(table: &'static Table, core: u8) {
+    start(probe::period_us(table));
+    unsafe { rp1_hal::safety::__start_backstop(table, core) };
+}
 
 /// One core's ticks in the current window.
 pub struct Ticks {
@@ -138,22 +192,22 @@ const CYCLES_PER_US: u32 = 200;
 /// Before this core's SysTick starts with `period_us`: the schedule's first anchor, read before
 /// the counter starts, so a delay is never under-counted. Each window anchors again at its
 /// first tick ([`on_tick`]).
-pub(super) fn start(period_us: u32) {
-    let due = super::io::now_us() + u64::from(period_us);
+fn start(period_us: u32) {
+    let due = probe::now_us() + u64::from(period_us);
     unsafe { *core::ptr::addr_of_mut!(DUE) = due };
 }
 
 /// This core's SysTick current value: a cycle stamp (it counts down).
 #[inline(always)]
 pub fn stamp() -> u32 {
-    crate::read(SYST_CVR)
+    read(SYST_CVR)
 }
 
 /// Cycles from stamp `earlier` to stamp `later`, less than one SysTick period apart: the counter
 /// counts down from RELOAD and wraps to it.
 #[inline(always)]
 pub fn elapsed(earlier: u32, later: u32) -> u32 {
-    let reload = crate::read(SYST_RVR) & 0x00ff_ffff;
+    let reload = read(SYST_RVR) & 0x00ff_ffff;
     if earlier >= later {
         earlier - later
     } else {
@@ -180,16 +234,16 @@ pub fn stamp_pair_cost() -> (u32, u32) {
 /// At a tick's entry: `which` 0 = monitor, 1 = backstop. Only the stamps are inline; the
 /// bookkeeping runs from resident SRAM, out of the handlers' ISRAM.
 #[inline(always)]
-pub(super) fn on_tick(which: usize, period_us: u32) {
+fn on_tick(which: usize, period_us: u32) {
     let entry = stamp();
-    let now = super::io::now_us();
+    let now = probe::now_us();
     record_tick(which, period_us, entry, now);
 }
 
 #[rp1_rt::resident]
 fn record_tick(which: usize, period_us: u32, entry: u32, now: u64) {
     // The counter wrapped to RELOAD at the due time and counts down since.
-    let latency = (crate::read(SYST_RVR).wrapping_sub(entry)) & 0x00ff_ffff;
+    let latency = (read(SYST_RVR).wrapping_sub(entry)) & 0x00ff_ffff;
     let t = &STATS.ticks[which];
     let fresh = fresh_window(
         &t.window,
@@ -257,7 +311,7 @@ pub fn last_tick(which: usize) -> (u32, u32) {
 
 /// At a tick's end: its span from [`on_tick`].
 #[inline(always)]
-pub(super) fn tick_end(which: usize) {
+fn tick_end(which: usize) {
     let (entry, _) = unsafe { *core::ptr::addr_of!(ENTRY) };
     raise(&STATS.ticks[which].span_max_cycles, elapsed(entry, stamp()));
 }
@@ -283,8 +337,9 @@ fn raise(max: &AtomicU32, value: u32) {
     }
 }
 
-/// The monitor's PRIMASK window of a release, counted in accesses.
-pub(super) struct Release {
+/// The monitor's PRIMASK window of a release, counted in accesses: the probe of one tick.
+struct Release {
+    table: &'static Table,
     began: Option<u32>,
     accesses: u32,
     /// A RUN word was stored in this window, and a SAFE word of EN after it or before it.
@@ -296,8 +351,9 @@ pub(super) struct Release {
     stalled: bool,
 }
 impl Release {
-    pub(super) const fn new() -> Self {
+    const fn new(table: &'static Table) -> Self {
         Self {
+            table,
             began: None,
             accesses: 0,
             run: false,
@@ -308,7 +364,7 @@ impl Release {
     }
     /// After `mask()`: the release's window begins (m2).
     #[inline(always)]
-    pub(super) fn begin(&mut self) {
+    fn begin(&mut self) {
         self.began = Some(stamp());
         self.accesses = 0;
         self.run = false;
@@ -317,15 +373,15 @@ impl Release {
     }
     /// After each access inside the window.
     #[inline(always)]
-    pub(super) fn access(&mut self) {
+    fn access(&mut self) {
         if self.began.is_some() && count_access(self) {
             self.stalled = true;
         }
     }
-    /// A register store inside the window: RUN words, or the FORCE of a failed check
+    /// A store of EN's CTRL inside the window: RUN words, or the FORCE of a failed check
     /// (m2 before any RUN word, m4 after them).
     #[inline(always)]
-    pub(super) fn stored(&mut self, value: u32, enable: rp1_proto::safety::gate::SafePin) {
+    fn enable_stored(&mut self, value: u32, enable: rp1_proto::safety::gate::SafePin) {
         if self.began.is_some() {
             if value == enable.safe_ctrl() {
                 if self.forced.is_none() && self.run {
@@ -340,11 +396,34 @@ impl Release {
     /// Before `unmask()`: the window ends (m4), stamped before its bookkeeping, which runs from
     /// resident SRAM. A window with an injected stall is no W_r.
     #[inline(always)]
-    pub(super) fn end(&mut self) {
+    fn end(&mut self) {
         let ended = stamp();
         if let Some(began) = self.began.take() {
             record_release(self, began, ended);
         }
+    }
+}
+
+impl Probe for Release {
+    #[inline(always)]
+    fn accessed(&mut self) {
+        self.access();
+    }
+    #[inline(always)]
+    fn stored(&mut self, addr: u32, value: u32) {
+        let enable = probe::enable(self.table);
+        if addr == enable.ctrl() {
+            self.enable_stored(value, enable);
+        }
+    }
+    // The monitor masks only in a release (m2..m4).
+    #[inline(always)]
+    fn masked(&mut self) {
+        self.begin();
+    }
+    #[inline(always)]
+    fn unmasking(&mut self) {
+        self.end();
     }
 }
 
@@ -395,7 +474,7 @@ fn record_release(release: &Release, began: u32, ended: u32) {
     // After the window's last stamp: not part of W_r.
     let (_, entry_us) = unsafe { *core::ptr::addr_of!(ENTRY) };
     r.entry_us.store(entry_us, Relaxed);
-    r.end_us.store(crate::read(crate::TIMER_RAWL), Relaxed);
+    r.end_us.store(read(TIMER_RAWL), Relaxed);
     r.windows
         .store(r.windows.load(Relaxed).wrapping_add(1), Relaxed);
 }
@@ -419,26 +498,19 @@ fn count_access(release: &mut Release) -> bool {
 /// The monitor core stops (PRIMASK is set) for `stall_us`, then goes on.
 #[inline(always)]
 fn stall(access: u32) {
-    let began = crate::read(crate::TIMER_RAWL);
+    let began = read(TIMER_RAWL);
     STATS.stall_began.store(began, Relaxed);
     STATS.stopped_at.store(access, Relaxed);
     let limit = STATS.stall_us.load(Relaxed);
-    while crate::read(crate::TIMER_RAWL).wrapping_sub(began) < limit {}
-    STATS
-        .stall_ended
-        .store(crate::read(crate::TIMER_RAWL), Relaxed);
+    while read(TIMER_RAWL).wrapping_sub(began) < limit {}
+    STATS.stall_ended.store(read(TIMER_RAWL), Relaxed);
 }
 
 /// FORCE from the calling context, for measuring W.
 ///
 /// # Safety
-/// The lab image only, with its generated table.
+/// This image only, with its generated table.
 #[inline(always)]
-pub unsafe fn force(table: &'static super::Table) {
-    rp1_proto::safety::gate::force(&mut super::io::Hw(()), &table.pins);
-}
-
-/// The monitor's record of the last trip.
-pub fn last_trip() -> Option<super::Trip> {
-    super::read_trip()
+pub unsafe fn force(table: &'static Table) {
+    unsafe { probe::force(table) };
 }

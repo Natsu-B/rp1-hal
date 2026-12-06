@@ -52,10 +52,10 @@ pub use lease::{Reason, SafeState, State};
 pub use outputs::{GpioOutput, Outputs, PwmOutput};
 
 mod io;
+mod outputs;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub mod lab;
-mod outputs;
+pub mod probe;
 #[cfg(test)]
 mod tests;
 
@@ -618,21 +618,29 @@ fn read_trip() -> Option<Trip> {
 #[doc(hidden)]
 #[inline(always)]
 pub unsafe fn __monitor_tick(table: &'static Table) {
-    #[cfg(feature = "test-hooks")]
-    lab::on_tick(0, table.period_us);
+    unsafe { monitor_tick(table, |hw| hw) }
+}
+
+/// The monitor's tick with its gate access `io`, which `with_io` makes from the monitor's own.
+///
+/// # Safety
+/// As [`__monitor_tick`].
+#[inline(always)]
+unsafe fn monitor_tick<H: gate::MonitorIo>(
+    table: &'static Table,
+    with_io: impl FnOnce(Hw<Monitor<'static>>) -> H,
+) {
     let state = unsafe { io::monitor() };
     let armed = state.watcher.state().state == State::Armed;
     let now = io::now_us();
-    let mut hw = Hw(Monitor::new(table, armed, &mut state.progress));
+    let mut io = with_io(Hw(Monitor::new(table, armed, &mut state.progress)));
     gate::monitor_tick(
         &mut state.watcher,
         &table.timing(),
-        &mut hw,
+        &mut io,
         &table.pins,
         now,
     );
-    #[cfg(feature = "test-hooks")]
-    lab::tick_end(0);
 }
 
 /// The backstop core's SysTick, from its generated handler.
@@ -642,12 +650,8 @@ pub unsafe fn __monitor_tick(table: &'static Table) {
 #[doc(hidden)]
 #[inline(always)]
 pub unsafe fn __backstop_tick(table: &'static Table) {
-    #[cfg(feature = "test-hooks")]
-    lab::on_tick(1, table.period_us);
     let backstop = unsafe { io::backstop() };
     backstop.tick(&mut Hw(()), &table.pins, table.stall_us(), io::now_us());
-    #[cfg(feature = "test-hooks")]
-    lab::tick_end(1);
 }
 
 /// Start the monitor on this core, from its generated resources, before `main`.
