@@ -1,19 +1,15 @@
-error[E0599]: no method named `polling` found for mutable reference `&mut I2c<2, (rp1_hal::gpio::Pin<12>, rp1_hal::gpio::Pin<13>), Target>` in the current scope
-  --> tests/ui/i2c_target_role.rs:10:9
+error[E0599]: no method named `transaction_until` found for struct `rp1_hal::i2c::Polling<'_, 2, (rp1_hal::gpio::Pin<12>, rp1_hal::gpio::Pin<13>), rp1_hal::i2c::NoIrq, Target>` in the current scope
+  --> tests/ui/i2c_target_role.rs:10:27
    |
-10 |     bus.polling();
-   |         ^^^^^^^ method not found in `&mut I2c<2, (rp1_hal::gpio::Pin<12>, rp1_hal::gpio::Pin<13>), Target>`
+10 |     let _ = bus.polling().transaction_until(address, &mut [], end);
+   |                           ^^^^^^^^^^^^^^^^^ method not found in `rp1_hal::i2c::Polling<'_, 2, (rp1_hal::gpio::Pin<12>, rp1_hal::gpio::Pin<13>), rp1_hal::i2c::NoIrq, Target>`
+   |
+   = note: the method was found for `rp1_hal::i2c::Polling<'_, N, P, I>`
 
-error[E0599]: no method named `next_event_polling_until` found for mutable reference `&mut I2c<2, (rp1_hal::gpio::Pin<12>, rp1_hal::gpio::Pin<13>)>` in the current scope
-  --> tests/ui/i2c_target_role.rs:14:9
+error[E0599]: no method named `next_event_until` found for struct `rp1_hal::i2c::Polling<'_, 2, (rp1_hal::gpio::Pin<12>, rp1_hal::gpio::Pin<13>)>` in the current scope
+  --> tests/ui/i2c_target_role.rs:14:27
    |
-14 |     bus.next_event_polling_until(end);
-   |         ^^^^^^^^^^^^^^^^^^^^^^^^
+14 |     let _ = bus.polling().next_event_until(end);
+   |                           ^^^^^^^^^^^^^^^^ method not found in `rp1_hal::i2c::Polling<'_, 2, (rp1_hal::gpio::Pin<12>, rp1_hal::gpio::Pin<13>)>`
    |
-help: there is a method `free_polling` with a similar name, but with different arguments
-  --> src/i2c.rs
-   |
-   | /     pub fn free_polling(
-   | |         mut self,
-   | |     ) -> Result<Parts<N, PinTuple<SDA, SCL>, I>, crate::FreeError<Self, Error>> {
-   | |_______________________________________________________________________________^
+   = note: the method was found for `rp1_hal::i2c::Polling<'_, N, P, I, Target>`

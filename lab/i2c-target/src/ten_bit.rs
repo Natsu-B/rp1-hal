@@ -96,17 +96,20 @@ where
                     sync.ready();
                     let quiet = Deadline::after(QUIET_US.micros()).unwrap();
                     assert_eq!(
-                        bus.next_event_polling_until(quiet),
+                        bus.polling().next_event_until(quiet),
                         Err(TargetError::Timeout)
                     );
                     sync.ready();
                     let end = Deadline::after(TRANSFER_US.micros()).unwrap();
-                    assert_eq!(bus.next_event_polling_until(end), Ok(Event::Start));
-                    assert_eq!(bus.next_event_polling_until(end), Ok(Event::TransferWrite));
+                    assert_eq!(bus.polling().next_event_until(end), Ok(Event::Start));
+                    assert_eq!(
+                        bus.polling().next_event_until(end),
+                        Ok(Event::TransferWrite)
+                    );
                     let mut received = [0];
                     assert_eq!(bus.read(&mut received), Ok(1));
                     assert_eq!(received, [PAYLOAD]);
-                    assert_eq!(bus.next_event_polling_until(end), Ok(Event::Stop));
+                    assert_eq!(bus.polling().next_event_until(end), Ok(Event::Stop));
                 }
                 bus.free_polling_until(Deadline::after(10_000.micros()).unwrap())
                     .map_err(|error| *error.error())

@@ -1,9 +1,9 @@
 //! DesignWare I²C controller and target (DOC: RP1 §3.5 and Linux i2c-designware).
 //!
 //! STATIC: declare I2C0–3 with a same-core wait timer for IRQ/WFE waits
-//! through [`I2c::blocking`] (controller) or [`I2c::next_event_until`] (target).
-//! [`I2c::polling`] selects controller polling. [`I2c::next_event_polling_until`]
-//! polls a target's event stream.
+//! through `blocking(&mut timer)`, and select explicit polling with `polling()`. Both
+//! adaptors exist for either role: `transaction_until` for the controller and
+//! `next_event_until` for the target.
 //!
 //! SCL counts are computed from `ic_clk` = clk_sys as reported by [`crate::clocks::Clocks`]
 //! (HW: 50 MHz on XOSC, 200 MHz on PLL_SYS); no shared clock or SCMI vote is changed.
@@ -221,8 +221,9 @@ pub type InitError<const N: u8, P, I = NoIrq> =
     crate::InitError<Parts<N, P, I>, Error, crate::Recovery<Parts<N, P, I>>>;
 
 /// Explicit polling access to the I²C controller.
-pub struct Polling<'a, const N: u8, P: CompletePins<N>, I = NoIrq> {
-    bus: &'a mut I2c<N, P, Controller, I>,
+/// The same adaptor polls target events when `R` is [`Target`].
+pub struct Polling<'a, const N: u8, P: CompletePins<N>, I = NoIrq, R = Controller> {
+    bus: &'a mut I2c<N, P, R, I>,
     config: WaitConfig,
 }
 

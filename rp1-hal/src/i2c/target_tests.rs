@@ -19,6 +19,7 @@ struct Model {
     missing_stop_filter: bool,
     foreign_activity: bool,
     stop_on_clear: bool,
+    instant: u64,
 }
 
 fn index(reg: usize) -> usize {
@@ -177,7 +178,7 @@ impl Io for Model {
         unreachable!()
     }
     fn instant(&mut self) -> Instant {
-        unreachable!()
+        Instant::from_ticks(self.instant)
     }
     fn sys_current(&mut self, _: &Clocks) -> bool {
         unreachable!()
@@ -702,6 +703,42 @@ fn target_unanswered_read_supplies_one_filler_and_reports_error() {
     assert_eq!(io.wire, [0xff, 0xff]);
     io.stop(true);
     expect(&mut target, &mut io, Event::Stop);
+}
+
+#[test]
+fn an_elapsed_deadline_steps_no_event_and_answers_no_read() {
+    let (mut target, mut io) = model(CONFIG);
+    assert!(io.start(0x2d, false, true, false));
+    expect(&mut target, &mut io, Event::Start);
+    expect(&mut target, &mut io, Event::TransferRead);
+    io.instant = 10;
+    let end = Deadline::after_ticks(Instant::from_ticks(10), 0).unwrap();
+    assert_eq!(
+        run_events(&mut target, &mut io, end, |_, _| panic!("waited")),
+        Err(TargetError::Timeout)
+    );
+    assert_eq!(io.controller_reads(), None);
+    assert!(io.wire.is_empty());
+}
+
+#[test]
+fn timer_refusals_are_wait_errors_not_bus_faults() {
+    assert_eq!(
+        TargetError::from(timer::Error::Masked),
+        TargetError::Wait(timer::Error::Masked)
+    );
+    assert_eq!(
+        TargetError::from(Error::from(timer::Error::WrongContext)),
+        TargetError::Wait(timer::Error::WrongContext)
+    );
+    assert_eq!(
+        TargetError::from(timer::Error::Timeout),
+        TargetError::Timeout
+    );
+    assert_eq!(
+        TargetError::from(Error::Fifo),
+        TargetError::Bus(Error::Fifo)
+    );
 }
 
 #[test]

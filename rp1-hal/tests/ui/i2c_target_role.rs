@@ -1,17 +1,17 @@
 use rp1_hal::{
     gpio::Pin,
-    i2c::{Controller, I2c, Target},
+    i2c::{Address7, Controller, I2c, Target},
     timer::Deadline,
 };
 
 type Pins = (Pin<12>, Pin<13>);
 
-fn target(bus: &mut I2c<2, Pins, Target>) {
-    bus.polling();
+fn target(bus: &mut I2c<2, Pins, Target>, address: Address7, end: Deadline) {
+    let _ = bus.polling().transaction_until(address, &mut [], end);
 }
 
 fn controller(bus: &mut I2c<2, Pins, Controller>, end: Deadline) {
-    bus.next_event_polling_until(end);
+    let _ = bus.polling().next_event_until(end);
 }
 
 fn main() {}

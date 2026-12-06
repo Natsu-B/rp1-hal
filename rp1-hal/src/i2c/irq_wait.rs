@@ -144,11 +144,12 @@ pub(super) fn wait_target<const N: u8, const CORE: u8>(
     }
 }
 
-/// Seven-bit embedded-hal transactions using the I2C IRQ, wait alarm and WFE.
-pub struct Blocking<'a, const N: u8, P: CompletePins<N>, const CORE: u8> {
-    bus: &'a mut I2c<N, P, Controller, Irq<N, CORE>>,
-    timer: &'a mut WaitTimer,
-    config: WaitConfig,
+/// Seven-bit embedded-hal transactions using the I2C IRQ, wait alarm and WFE. The same
+/// adaptor waits for target events when `R` is [`Target`].
+pub struct Blocking<'a, const N: u8, P: CompletePins<N>, const CORE: u8, R = Controller> {
+    pub(super) bus: &'a mut I2c<N, P, R, Irq<N, CORE>>,
+    pub(super) timer: &'a mut WaitTimer,
+    pub(super) config: WaitConfig,
 }
 
 impl<P: CompletePins<N>, const CORE: u8, const N: u8> I2c<N, P, Controller, Irq<N, CORE>> {

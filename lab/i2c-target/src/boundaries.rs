@@ -309,7 +309,7 @@ pub(super) fn target(
             }
             event(bus, Event::Stop);
             stops += 1;
-            assert!(bus.try_event() == Ok(None));
+            assert!(bus.try_event() == Ok(Try::WouldBlock));
             sync.meet();
         }
         log!(

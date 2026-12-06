@@ -179,8 +179,13 @@ Set `with_general_call(true)` to accept general-call writes, which begin with
 `Event::GeneralCall`.
 
 Only the target role exposes the event and FIFO methods. Use
-`try_next_event` for one probe, `next_event_polling_until` for bounded polling,
-or `next_event_until` with the managed IRQ and same-core wait timer. To
+`try_next_event` for one probe (`Ok(Try::WouldBlock)` when there is no event),
+`bus.polling().next_event_until(end)` for bounded polling, or
+`bus.blocking(&mut timer).next_event_until(end)` with the managed IRQ and
+same-core wait timer. A deadline that has already elapsed returns `Timeout`
+before the event stream is stepped, so no pending read is answered with filler.
+Timer refusals arrive as `TargetError::Wait(timer::Error)`; `TargetError::Bus`
+carries controller faults only. To
 switch roles, quiesce the bus, call `free_polling_until` (or free the
 controller), and initialize the returned parts with the new configuration.
 Keep the acquired `clk_sys` rate while the target is enabled.
@@ -209,7 +214,8 @@ fn serve(
 ) -> Result<(), TargetError> {
     let mut bytes = [0; 32];
     loop {
-        match bus.next_event_until(timer, deadline)? {
+        let event = bus.blocking(timer).next_event_until(deadline)?;
+        match event {
             Event::TransferWrite => {
                 let count = bus.read(&mut bytes)?;
                 receive(&bytes[..count]);

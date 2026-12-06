@@ -452,7 +452,7 @@ fn bench_fast_timing(instance: u8) {
 trait TargetBus {
     fn wait(&mut self, timer: &mut WaitTimer, end: Deadline) -> Result<Event, TargetError>;
     fn poll(&mut self, end: Deadline) -> Result<Event, TargetError>;
-    fn try_event(&mut self) -> Result<Option<Event>, TargetError>;
+    fn try_event(&mut self) -> Result<Try<Event>, TargetError>;
     fn read(&mut self, bytes: &mut [u8]) -> Result<usize, TargetError>;
     fn write(&mut self, bytes: &[u8]) -> Result<usize, TargetError>;
 }
@@ -461,14 +461,14 @@ impl<const N: u8, P: rp1_hal::i2c::CompletePins<N>, const CORE: u8> TargetBus
     for I2c<N, P, Target, Irq<N, CORE>>
 {
     fn wait(&mut self, timer: &mut WaitTimer, end: Deadline) -> Result<Event, TargetError> {
-        self.next_event_until(timer, end)
+        self.blocking(timer).next_event_until(end)
     }
 
     fn poll(&mut self, end: Deadline) -> Result<Event, TargetError> {
-        self.next_event_polling_until(end)
+        self.polling().next_event_until(end)
     }
 
-    fn try_event(&mut self) -> Result<Option<Event>, TargetError> {
+    fn try_event(&mut self) -> Result<Try<Event>, TargetError> {
         self.try_next_event()
     }
 

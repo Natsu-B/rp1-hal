@@ -30,9 +30,14 @@ pub const TARGET_FILLER: u8 = 0xff;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TargetError {
+    /// The operation's deadline passed.
     Timeout,
     /// A read request went unanswered. The target supplied a filler byte.
     ReadUnanswered,
+    /// The wait could not run; see [`timer::Error`] for the remedy. `IrqUnavailable` also
+    /// means that the managed device IRQ cannot be delivered.
+    Wait(timer::Error),
+    /// A controller fault or state error. Timer refusals are never reported here.
     Bus(Error),
 }
 
@@ -40,6 +45,7 @@ impl From<Error> for TargetError {
     fn from(error: Error) -> Self {
         match error {
             Error::Timeout => Self::Timeout,
+            Error::Wait(error) => Self::Wait(error),
             error => Self::Bus(error),
         }
     }
@@ -47,7 +53,10 @@ impl From<Error> for TargetError {
 
 impl From<timer::Error> for TargetError {
     fn from(error: timer::Error) -> Self {
-        Error::from(error).into()
+        match error {
+            timer::Error::Timeout => Self::Timeout,
+            error => Self::Wait(error),
+        }
     }
 }
 
@@ -430,23 +439,25 @@ where
 }
 
 impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Target, I> {
-    /// Check once for a target event without waiting.
+    /// Selects explicit polling for target events.
+    pub fn polling(&mut self) -> Polling<'_, N, P, I, Target> {
+        Polling {
+            bus: self,
+            config: WaitConfig::new(),
+        }
+    }
+
+    /// Check once for a target event without waiting; [`Try::WouldBlock`] when there is none.
     ///
     /// RX-full stretches SCL until the receive FIFO has space. A read request
     /// holds SCL until `write` supplies data. Advancing the event stream
     /// without answering a read writes one filler byte and reports `ReadUnanswered`.
-    pub fn try_next_event(&mut self) -> Result<Option<Event>, TargetError> {
+    pub fn try_next_event(&mut self) -> Result<Try<Event>, TargetError> {
         poll_context()?;
         self.state.ready()?;
-        self.role.step(&mut self.io())
-    }
-
-    /// Poll for a target event until an absolute deadline.
-    pub fn next_event_polling_until(&mut self, end: Deadline) -> Result<Event, TargetError> {
-        poll_context()?;
-        self.run_until(end, |_, _| {
-            core::hint::spin_loop();
-            Ok(())
+        Ok(match self.role.step(&mut self.io())? {
+            Some(event) => Try::Ready(event),
+            None => Try::WouldBlock,
         })
     }
 
@@ -476,29 +487,64 @@ impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Target, I> {
     fn run_until(
         &mut self,
         end: Deadline,
-        mut wait: impl FnMut(&mut Mmio, Deadline) -> Result<(), Error>,
+        wait: impl FnMut(&mut Mmio, Deadline) -> Result<(), Error>,
     ) -> Result<Event, TargetError> {
         self.state.ready()?;
         let mut io = self.io();
-        loop {
-            end.check(io.instant())?;
-            if let Some(event) = self.role.step(&mut io)? {
-                return Ok(event);
-            }
-            wait(&mut io, end)?;
+        run_events(&mut self.role, &mut io, end, wait)
+    }
+}
+
+/// The deadline is checked before every step: a step can answer a pending read with
+/// [`TARGET_FILLER`] and consume an event, so an elapsed deadline steps nothing.
+fn run_events<R: Io>(
+    role: &mut Target,
+    io: &mut R,
+    end: Deadline,
+    mut wait: impl FnMut(&mut R, Deadline) -> Result<(), Error>,
+) -> Result<Event, TargetError> {
+    loop {
+        end.check(io.instant())?;
+        if let Some(event) = role.step(io)? {
+            return Ok(event);
         }
+        wait(io, end)?;
+    }
+}
+
+impl<const N: u8, P: CompletePins<N>, I> Polling<'_, N, P, I, Target> {
+    /// Poll for a target event until an absolute deadline, in unmasked thread mode. An
+    /// elapsed deadline returns [`TargetError::Timeout`] before the first step.
+    pub fn next_event_until(&mut self, end: Deadline) -> Result<Event, TargetError> {
+        poll_context()?;
+        self.bus.run_until(end, |_, _| {
+            core::hint::spin_loop();
+            Ok(())
+        })
     }
 }
 
 impl<const N: u8, P: CompletePins<N>, const CORE: u8> I2c<N, P, Target, Irq<N, CORE>> {
-    /// Wait in unmasked thread mode using the managed I²C IRQ and wait timer.
-    pub fn next_event_until(
-        &mut self,
-        timer: &mut WaitTimer,
-        end: Deadline,
-    ) -> Result<Event, TargetError> {
-        timer.thread_context()?;
-        self.run_until(end, |io, end| {
+    /// Borrow the target for event waits using the managed I²C IRQ and wait timer.
+    pub fn blocking<'a>(
+        &'a mut self,
+        timer: &'a mut WaitTimer,
+    ) -> Blocking<'a, N, P, CORE, Target> {
+        Blocking {
+            bus: self,
+            timer,
+            config: WaitConfig::new(),
+        }
+    }
+}
+
+impl<const N: u8, P: CompletePins<N>, const CORE: u8> Blocking<'_, N, P, CORE, Target> {
+    /// Wait in unmasked thread mode using the managed I²C IRQ and wait timer. An elapsed
+    /// deadline returns [`TargetError::Timeout`] before the first step.
+    pub fn next_event_until(&mut self, end: Deadline) -> Result<Event, TargetError> {
+        self.timer.thread_context()?;
+        let timer = &mut *self.timer;
+        self.bus.run_until(end, |io, end| {
             irq_wait::wait_target::<N, CORE>(timer, io, EVENTS, end)
         })
     }
