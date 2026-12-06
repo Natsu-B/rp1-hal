@@ -187,7 +187,7 @@ impl<const CORE: u8> Blocking<'_, CORE> {
 
     /// Convert one sample with the configured timeout.
     pub fn read<C: Channel>(&mut self, _channel: C) -> Result<u16, Error> {
-        let end = Deadline::after(self.config.timeout_or(TIMEOUT))?;
+        let end = Deadline::after_nonzero(self.config.timeout_or(TIMEOUT))?;
         self.read_with(C::SELECT, Limit::Relative(end))
     }
 

@@ -26,15 +26,26 @@ const INTF: usize = 0x400a_c03c;
 const INTE_SET: usize = 0x400a_e038;
 const INTE_CLEAR: usize = 0x400a_f038;
 
+// u32-sized so a driver error that also carries a u32 (I²C `Abort`) keeps a register pair
+// layout: with a u8 payload next to a u32 one, results are returned through memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
+#[repr(u32)]
 pub enum Error {
+    /// The deadline passed. Retry with a later deadline.
     Timeout,
+    /// The deadline is beyond the alarm's horizon (`i32::MAX` µs from the call). Use a nearer
+    /// deadline.
     InvalidDeadline,
+    /// Called from a handler. Call from thread mode.
     WrongContext,
+    /// Interrupts are masked (PRIMASK, FAULTMASK or BASEPRI). Call with interrupts enabled.
     Masked,
+    /// The alarm line or the device IRQ is not declared for this core, or a declared line has
+    /// since been disabled. Declare it or re-enable it.
     IrqUnavailable,
-    /// The dedicated alarm could not be disarmed or acknowledged.
+    /// The dedicated alarm could not be disarmed or acknowledged this time. The next arm
+    /// retires it again, so a retry can succeed.
     AlarmUnavailable,
 }
 
@@ -56,8 +67,23 @@ impl Deadline {
     /// Builds a timeout from the current timer tick. The deadline is reached between
     /// `timeout - 1 µs` and `timeout` after the counter read. Use [`WaitTimer::delay`]
     /// when the duration is a lower bound.
+    ///
+    /// A zero `timeout` gives a deadline at the current instant, already elapsed. What an
+    /// operation does when entered with an elapsed deadline is stated on the operation: one
+    /// that has not started yet refuses with its timeout before touching the device, and a
+    /// wait for work already running makes one final probe.
     pub fn after(timeout: Duration) -> Result<Self, Error> {
         Self::after_ticks(Timer::new().now(), timeout.ticks())
+    }
+
+    /// [`Self::after`] for the drivers' configured timeouts (`WaitConfig`, default reads):
+    /// a zero timeout is refused with [`Error::Timeout`], so those calls never start work
+    /// with an elapsed deadline, including the ones that skip a second entry check.
+    pub(crate) fn after_nonzero(timeout: Duration) -> Result<Self, Error> {
+        if timeout.ticks() == 0 {
+            return Err(Error::Timeout);
+        }
+        Self::after(timeout)
     }
 
     /// Wraps an instant. The consuming operation checks its horizon.
@@ -75,9 +101,6 @@ impl Deadline {
     }
 
     pub(crate) fn after_ticks(now: Instant, timeout: u32) -> Result<Self, Error> {
-        if timeout == 0 {
-            return Err(Error::Timeout);
-        }
         if timeout > MAX_ARM {
             return Err(Error::InvalidDeadline);
         }
@@ -272,6 +295,9 @@ mod tests {
             Err(Error::Timeout),
         );
         assert!(Deadline::after_ticks(start, MAX_ARM).is_ok());
+        let elapsed = Deadline::after_ticks(start, 0).unwrap();
+        assert_eq!(elapsed.instant(), start);
+        assert_eq!(elapsed.check(start), Err(Error::Timeout));
         assert_eq!(
             Deadline::after_ticks(start, MAX_ARM + 1),
             Err(Error::InvalidDeadline),

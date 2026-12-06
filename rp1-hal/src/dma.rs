@@ -614,7 +614,7 @@ fn copy_leases<M: Mode>(
     timeout: Duration,
 ) -> Result<(), Error> {
     rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
-    let end = Deadline::after(timeout)?;
+    let end = Deadline::after_nonzero(timeout)?;
     clock_current(&mut Mmio)?;
     end.check(Timer::new().now())?;
     let mut transfer = start_leased::<M>(&mut Mmio, n, state, src, dst)?;

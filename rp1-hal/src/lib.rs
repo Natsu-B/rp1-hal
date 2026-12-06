@@ -249,12 +249,20 @@ fn free_error_debug_prints_only_the_error() {
     assert_eq!(std::format!("{failure:?}"), "Timeout");
 }
 
+/// Errors of the blocks without their own error type (PIO, clocks, Linux block bring-up,
+/// cold start, logging).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
+    /// The block did not respond within its bound. Retry, or recover the block.
     Timeout,
+    /// An argument is outside what the block supports. Change the argument.
     Invalid,
+    /// The state the call requires is not established (for example a clock the block needs
+    /// is not running as described). Establish it first.
     Precondition,
+    /// The hardware did not read back as programmed. The block is not usable as configured.
     Hardware,
+    /// A step another core or the boot stage publishes is not visible yet. Retry later.
     NotReady,
 }
 #[cfg(test)]

@@ -295,7 +295,7 @@ impl<I> Adc<I> {
 
     /// Explicit thread-only polling with the default 1 ms timeout.
     pub fn read_polling(&mut self, channel: impl Channel) -> Result<u16, Error> {
-        self.read_polling_until(channel, Deadline::after(TIMEOUT)?)
+        self.read_polling_until(channel, Deadline::after_nonzero(TIMEOUT)?)
     }
 
     /// Explicit polling under an absolute deadline. Handler and masked calls fail.

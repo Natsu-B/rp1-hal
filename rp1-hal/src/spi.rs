@@ -735,7 +735,8 @@ fn run_polling(io: &mut impl Io, transfer: Exchange<'_>, end: Deadline) -> Resul
 }
 
 fn default_deadline(config: WaitConfig) -> Result<Deadline, Error> {
-    Deadline::after(config.timeout_or(Duration::from_ticks(TIMEOUT_US))).map_err(Error::from)
+    Deadline::after_nonzero(config.timeout_or(Duration::from_ticks(TIMEOUT_US)))
+        .map_err(Error::from)
 }
 
 #[inline(never)]
