@@ -1015,10 +1015,8 @@ fn overlay_applies_to_a_copy_of_the_stock_board_dtb() {
         }
     }
     assert_eq!(m.cells(label("pcie2"), "brcm,tperst-clk-ms").unwrap(), [20]);
-    // No OpenAMP in the stock DT: the overlay leaves only an inert disabled stub.
-    let oa = m.find("/openamp-address-space").unwrap();
-    assert!(!m.enabled(oa) && m.prop(oa, "compatible").is_none());
-    assert!(m.nodes[oa].children.is_empty());
+    // The overlay adds nothing for the old PoC DT's OpenAMP node.
+    assert!(m.find("/openamp-address-space").is_none());
     let out = Command::new("dtc")
         .args(["-I", "dtb", "-O", "dts"])
         .arg(&overlay)

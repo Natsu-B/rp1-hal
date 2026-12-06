@@ -231,13 +231,6 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
     // rp1-mailbox keeps HOST_EVENTS (hwirq 58) and stays SCMI's transport; UIO cannot share that
     // IRQ (HW 2026-10-28: -EBUSY). RP1 -> Linux interrupts use MSI-X vector 29 instead
     // (`rp1_proto::irq`, opt-in `rp1:irq` above); otherwise Linux polls the link page.
-    // The PoC OpenAMP remoteproc (mailbox channels 1..3) has no label; the stock DTB has no
-    // such node, so this leaves an empty disabled
-    // `/openamp-address-space` there (inert: no compatible) and disables it in a PoC DT.
-    fragment(
-        "target-path = \"/\"",
-        "openamp-address-space { status = \"disabled\"; };",
-    );
     // design §6/§9: RP1 owns its clocks. Linux's clk-rp1 is disabled (otherwise
     // clk_disable_unused stops clocks of RP1-only blocks) and the stock DT gets the SCMI
     // transport rp1_hal::scmi serves: mailbox channel 0 + shmem in shared SRAM.
@@ -296,8 +289,11 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
     for label in BOARD_NEEDS_STOCK_FIRMWARE {
         fragment(&format!("target = <&{label}>"), "status = \"disabled\";");
     }
-    // PoC lab DT (PCIe handoff study, HW 2026-10-08): hold PERST 20 ms with the refclk
-    // running so the RP1 endpoint bring-up after PERSTn (rp1_hal::cold) is reliable.
+    // Linux holds PERST 20 ms with the refclk running before it releases RP1's endpoint, which
+    // rp1_hal::platform brings up after PERSTn. Kept for the endpoint's cold bring-up: two cold
+    // boots without the hold ended with RP1's BARs unassigned and the boots with it did not
+    // (HW 2026-10-08, earlier firmware, few boots, cause not isolated). Every rp1-hal boot has
+    // had the hold; whether this firmware needs it is untested.
     fragment("target = <&pcie2>", "brcm,tperst-clk-ms = <20>;");
     s.push_str("};\n");
     Ok(s)

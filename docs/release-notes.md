@@ -2,6 +2,11 @@
 
 STATIC
 
+- **Breaking. STATIC.** The overlay no longer adds `/openamp-address-space { status =
+  "disabled"; }`. Only the old PoC base DT has that node, and `cargo rp1 check` refuses such a
+  base; on the stock board DT the fragment only created an empty disabled node. Every image's
+  overlay changes by that fragment.
+
 - **Breaking. STATIC.** The generated `rp1::platform::__prepare_before_link` is gone, so the
   generated code has no lab variant and no `test-hooks` cfg (rp1-build no longer declares that
   cfg for the firmware crate). A lab image calls rp1-hal's hook on its token:

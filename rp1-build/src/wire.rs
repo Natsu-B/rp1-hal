@@ -113,7 +113,8 @@ pub(crate) fn descriptor_with_layout(
         word(&mut v, l.baudrate);
         tlv(&mut out, LOG, false, &v);
     }
-    // Loader/bundle construction is out of scope; zero hashes explicitly mean unbound.
+    // Reserved for binding the boot files (declaration-and-note.md §4): zero hashes mean
+    // unbound. No reader uses the kernel name; every note reader requires the record.
     v = vec![0; 64];
     string(&mut v, "linux_2712.img")?;
     tlv(&mut out, BOOT, true, &v);

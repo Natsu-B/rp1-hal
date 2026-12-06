@@ -500,7 +500,7 @@ fn reservation_overlap_is_rejected() {
 }
 
 #[test]
-fn present_openamp_is_disabled_and_board_hogs_stay() {
+fn board_hogs_stay() {
     let tmp = tempfile::tempdir().unwrap();
     let base = BASE
         .replace("@EXTRA_RESERVED@", "")
@@ -511,7 +511,6 @@ fn present_openamp_is_disabled_and_board_hogs_stay() {
     let merged = tmp.path().join("merged.dtb");
     overlay::apply(&base, &app, &merged).unwrap();
     let fdt = rp1_build::fdt::Fdt::parse(&fs::read(&merged).unwrap()).unwrap();
-    assert!(!fdt.enabled(fdt.find("/openamp-address-space").unwrap()));
     let hog = fdt
         .child(fdt.label("rp1_gpio").unwrap(), "micclk1_hog")
         .unwrap();
