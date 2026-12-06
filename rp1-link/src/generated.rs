@@ -330,9 +330,18 @@ pub unsafe fn enable_on_request<P: LinePriority>(
     let (admission, end) = startup_on_request(
         || startup_request(read_link, boot, offered, layout.required_caps),
         rp1_rt::wait_for_event,
-        || Deadline::after(timeout),
+        || startup_deadline(timeout),
     )?;
     finish_startup(pcie, layout, boot, admission, end, notify)
+}
+
+/// The transaction deadline once a request is posted. A zero `timeout` is refused here, before
+/// anything is committed to the mailbox or the peer is notified.
+fn startup_deadline(timeout: Duration) -> Result<Deadline, rp1_hal::timer::Error> {
+    if timeout.ticks() == 0 {
+        return Err(rp1_hal::timer::Error::Timeout);
+    }
+    Deadline::after(timeout)
 }
 
 fn startup_identity() -> Result<(BootEpoch, u32), EnableError> {
@@ -693,6 +702,38 @@ mod startup_tests {
     };
 
     const REQUIRED: u32 = LATCHED_WAKE | STARTUP_WAKE;
+
+    #[test]
+    fn a_zero_budget_refuses_a_posted_request_before_any_commit() {
+        let boot = BootEpoch::new(2).unwrap();
+        let offered = IRQ_STARTUP_CAPS;
+        let result = startup_on_request(
+            || {
+                startup_request(
+                    |offset| match offset {
+                        status::PLAT_PCIE => status::PLAT_PCIE_UP,
+                        link::SHM_STATUS => 0,
+                        link::SHM_REQUEST => 3,
+                        mailbox::REQUEST_EPOCH => boot.word(),
+                        mailbox::REQUEST_SEQ => 1,
+                        mailbox::REQUIRED_CAPS => offered,
+                        _ => unreachable!(),
+                    },
+                    boot,
+                    offered,
+                    REQUIRED,
+                )
+            },
+            || panic!("slept with a request posted"),
+            || startup_deadline(Duration::from_ticks(0)),
+        );
+        // `enable_on_request` returns this error before `finish_startup`, which is the only
+        // path that commits a result to the mailbox and notifies the peer.
+        assert_eq!(
+            result,
+            Err(StartupEnableError::Wait(rp1_hal::timer::Error::Timeout))
+        );
+    }
 
     #[test]
     fn late_request_gets_the_full_transaction_timeout() {
