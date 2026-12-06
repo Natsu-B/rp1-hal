@@ -3,7 +3,7 @@
 //! | Instance | Synchronous waits | Immediate |
 //! |---|---|---|
 //! | ADC with a generated IRQ capability | [`Adc::blocking`] (IRQ52 + alarm + WFE), or explicit polling | [`Adc::try_start`] / [`Adc::try_sample`] |
-//! | ADC without a same-core wait timer, or with `custom_adc_handler` | Explicit [`Adc::read_polling`] | [`Adc::try_start`] / [`Adc::try_sample`] |
+//! | ADC without a same-core wait timer, or with `custom_adc_handler` | Explicit [`Adc::polling`] | [`Adc::try_start`] / [`Adc::try_sample`] |
 //!
 //! The CS sequence follows the Linux RP1 ADC hwmon driver (STATIC). Each conversion
 //! uses the FIFO at threshold one with DMA and round-robin disabled. The functional
@@ -15,6 +15,7 @@
 //! internal temperature sensor. A board with verified routes can issue external
 //! [`Input`] tokens.
 use crate::{
+    Try,
     linux_blocks::Mmio,
     scmi::{Kind, RP1_CLOCKS, Registers, Round, id},
     timer::{self, Deadline, Duration, Timer},
@@ -108,16 +109,9 @@ pub enum Error {
     /// The operation did not complete by the deadline. See [`Adc::is_recovering`]
     /// for the state after cleanup was attempted.
     Timeout,
-    /// The deadline is outside the alarm's supported horizon.
-    InvalidDeadline,
-    /// A synchronous call was made outside thread mode.
-    WrongContext,
-    /// Interrupts are masked.
-    Masked,
-    /// The dedicated ADC interrupt is unavailable.
-    IrqUnavailable,
-    /// The wait alarm could not be disarmed or acknowledged.
-    AlarmUnavailable,
+    /// The wait could not run; see [`timer::Error`] for the remedy. `IrqUnavailable` also
+    /// means that the dedicated ADC interrupt is unavailable.
+    Wait(timer::Error),
     /// Another conversion owns the ADC.
     Busy,
     /// No conversion is pending for `try_sample`.
@@ -136,11 +130,7 @@ impl From<timer::Error> for Error {
     fn from(error: timer::Error) -> Self {
         match error {
             timer::Error::Timeout => Self::Timeout,
-            timer::Error::InvalidDeadline => Self::InvalidDeadline,
-            timer::Error::WrongContext => Self::WrongContext,
-            timer::Error::Masked => Self::Masked,
-            timer::Error::IrqUnavailable => Self::IrqUnavailable,
-            timer::Error::AlarmUnavailable => Self::AlarmUnavailable,
+            error => Self::Wait(error),
         }
     }
 }
@@ -267,9 +257,17 @@ impl<I> Adc<I> {
         self.state.start(&mut Mmio, C::SELECT)
     }
 
-    /// Try to take the pending result. `Ok(None)` means it is still converting.
-    pub fn try_sample(&mut self) -> Result<Option<u16>, Error> {
-        self.state.sample(&mut Mmio)
+    /// Try to take the pending result. [`Try::WouldBlock`] means it is still converting.
+    pub fn try_sample(&mut self) -> Result<Try<u16>, Error> {
+        Ok(match self.state.sample(&mut Mmio)? {
+            Some(sample) => Try::Ready(sample),
+            None => Try::WouldBlock,
+        })
+    }
+
+    /// Explicit polling access for conversions. Calls require unmasked thread mode.
+    pub fn polling(&mut self) -> Polling<'_, I> {
+        Polling(self)
     }
 
     /// Whether cleanup is pending. Use [`Self::try_cancel`] before starting again.
@@ -292,49 +290,58 @@ impl<I> Adc<I> {
         crate::write(CS, 0);
         Ok(self.parts)
     }
+}
 
-    /// Explicit thread-only polling with the default 1 ms timeout.
-    pub fn read_polling(&mut self, channel: impl Channel) -> Result<u16, Error> {
-        self.read_polling_until(channel, Deadline::after_nonzero(TIMEOUT)?)
-    }
+/// Explicit polling access to an [`Adc`], from [`Adc::polling`].
+pub struct Polling<'a, I>(&'a mut Adc<I>);
 
-    /// Explicit polling under an absolute deadline. Handler and masked calls fail.
-    pub fn read_polling_until<C: Channel>(
-        &mut self,
-        _channel: C,
-        end: Deadline,
-    ) -> Result<u16, Error> {
+impl<I> Polling<'_, I> {
+    /// Convert one sample by an absolute deadline, polling the FIFO. An elapsed deadline
+    /// returns [`Error::Timeout`] before a conversion starts. Handler and masked calls fail.
+    pub fn read_until<C: Channel>(&mut self, _channel: C, end: Deadline) -> Result<u16, Error> {
         ThreadGuard::new().map_err(timer::Error::from)?;
         let timer = Timer::new();
         let start = timer.now();
-        end.check(start)?;
-        let budget = (end.instant().ticks() - start.ticks()) as u32;
-        let start_lo = start.ticks() as u32;
-        // The admission check bounds the horizon to i32::MAX ticks.
-        let elapsed = || timer.now_32().ticks().wrapping_sub(start_lo) >= budget;
-        let mut io = Mmio;
-        self.state.prepare(&mut io)?;
-        if elapsed() {
-            return Err(Error::Timeout);
-        }
-        self.state.launch(&mut io, C::SELECT);
-        loop {
-            if let Some(sample) = self.state.sample(&mut io)? {
-                return Ok(sample);
-            }
-            if elapsed() {
-                if let Some(sample) = self.state.sample(&mut io)? {
-                    return Ok(sample);
-                }
-                let _ = self.state.cancel(&mut io);
-                return Err(Error::Timeout);
-            }
-        }
+        poll_read(&mut self.0.state, &mut Mmio, C::SELECT, start, end, || {
+            timer.now_32().ticks()
+        })
     }
 
-    /// Explicitly poll one temperature conversion, in millidegrees Celsius.
-    pub fn read_temperature_polling(&mut self) -> Result<i32, Error> {
-        self.read_polling(TEMPERATURE).map(temperature)
+    /// Poll one temperature conversion by an absolute deadline, in millidegrees Celsius.
+    pub fn read_temperature_until(&mut self, end: Deadline) -> Result<i32, Error> {
+        self.read_until(TEMPERATURE, end).map(temperature)
+    }
+}
+
+fn poll_read(
+    state: &mut State,
+    io: &mut impl Registers,
+    select: u8,
+    start: timer::Instant,
+    end: Deadline,
+    mut now_32: impl FnMut() -> u32,
+) -> Result<u16, Error> {
+    end.check(start)?;
+    let budget = (end.instant().ticks() - start.ticks()) as u32;
+    let start_lo = start.ticks() as u32;
+    // The admission check bounds the horizon to i32::MAX ticks.
+    let mut elapsed = || now_32().wrapping_sub(start_lo) >= budget;
+    state.prepare(io)?;
+    if elapsed() {
+        return Err(Error::Timeout);
+    }
+    state.launch(io, select);
+    loop {
+        if let Some(sample) = state.sample(io)? {
+            return Ok(sample);
+        }
+        if elapsed() {
+            if let Some(sample) = state.sample(io)? {
+                return Ok(sample);
+            }
+            let _ = state.cancel(io);
+            return Err(Error::Timeout);
+        }
     }
 }
 

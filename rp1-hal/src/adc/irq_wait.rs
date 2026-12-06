@@ -47,7 +47,7 @@ impl From<driver_irq::Error> for Error {
     fn from(error: driver_irq::Error) -> Self {
         match error {
             driver_irq::Error::Busy => Self::Busy,
-            driver_irq::Error::IrqUnavailable => Self::IrqUnavailable,
+            driver_irq::Error::IrqUnavailable => Self::Wait(timer::Error::IrqUnavailable),
         }
     }
 }
@@ -191,7 +191,8 @@ impl<const CORE: u8> Blocking<'_, CORE> {
         self.read_with(C::SELECT, Limit::Relative(end))
     }
 
-    /// Convert one sample by an absolute deadline. A timeout retires the IRQ
+    /// Convert one sample by an absolute deadline. An elapsed deadline returns
+    /// [`Error::Timeout`] before a conversion starts. A timeout retires the IRQ
     /// and attempts to discard the sample. Check [`Adc::is_recovering`] to see
     /// whether [`Adc::try_cancel`] still needs to run.
     pub fn read_until<C: Channel>(&mut self, _channel: C, end: Deadline) -> Result<u16, Error> {
@@ -224,6 +225,11 @@ impl<const CORE: u8> Blocking<'_, CORE> {
     /// Convert one temperature sample, in millidegrees Celsius.
     pub fn read_temperature(&mut self) -> Result<i32, Error> {
         self.read(TEMPERATURE).map(temperature)
+    }
+
+    /// Convert one temperature sample by an absolute deadline, in millidegrees Celsius.
+    pub fn read_temperature_until(&mut self, end: Deadline) -> Result<i32, Error> {
+        self.read_until(TEMPERATURE, end).map(temperature)
     }
 }
 

@@ -5,10 +5,11 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use rp1_hal::{
+    Try,
     adc::{Error, TEMPERATURE},
     log,
     pac::{self, generated::adc::RegisterBlock},
-    timer::{Deadline, Timer, WaitTimer},
+    timer::{self, Deadline, Duration, Timer, WaitTimer},
 };
 use rp1_rt::{Proc0, Proc1, entry, interrupt::Slot};
 
@@ -17,6 +18,8 @@ rp1_rt::bind!();
 const START_ONCE: u32 = 1 << 2;
 const THRESHOLD: u32 = 1;
 
+/// The polling reads' timeout, the 1 ms the removed `read_polling` default used.
+const POLL_TIMEOUT: Duration = Duration::from_ticks(1_000);
 static IRQ: AtomicU32 = AtomicU32::new(0);
 static STRAY: AtomicU32 = AtomicU32::new(0);
 static ALARM: AtomicU32 = AtomicU32::new(0);
@@ -138,8 +141,8 @@ fn nonblocking_samples(adc: &mut rp1::Adc) {
         adc.try_start(TEMPERATURE).unwrap();
         let raw = loop {
             match adc.try_sample() {
-                Ok(Some(raw)) => break raw,
-                Ok(None) => assert!(now().wrapping_sub(start) <= 1_000),
+                Ok(Try::Ready(raw)) => break raw,
+                Ok(Try::WouldBlock) => assert!(now().wrapping_sub(start) <= 1_000),
                 Err(error) => panic!("nonblocking sample error: {error:?}"),
             }
         };
@@ -254,11 +257,12 @@ fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     );
     assert_eq!(
         MASKED.try_with(|_| adc.blocking(wait).read(TEMPERATURE)),
-        Some(Err(Error::Masked))
+        Some(Err(Error::Wait(timer::Error::Masked)))
     );
+    let poll_end = Deadline::after(POLL_TIMEOUT).unwrap();
     assert_eq!(
-        MASKED.try_with(|_| adc.read_polling(TEMPERATURE)),
-        Some(Err(Error::Masked))
+        MASKED.try_with(|_| adc.polling().read_until(TEMPERATURE, poll_end)),
+        Some(Err(Error::Wait(timer::Error::Masked)))
     );
     assert!(registers().fcs().read().empty().bits());
     let Counts {
@@ -307,7 +311,10 @@ fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     for i in 0..100 {
         let counts = Counts::read();
         let start = now();
-        let raw = adc.read_polling(TEMPERATURE).unwrap();
+        let raw = adc
+            .polling()
+            .read_until(TEMPERATURE, Deadline::after(POLL_TIMEOUT).unwrap())
+            .unwrap();
         let elapsed = now().wrapping_sub(start);
         unsaturated(raw);
         let Counts {

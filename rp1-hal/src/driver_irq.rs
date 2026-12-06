@@ -250,14 +250,7 @@ pub(crate) fn wait_for<S: Source<I>, L: DeviceLine, const CORE: u8, I, T>(
     } else {
         check_before_transfer(slot)?;
     }
-    let end = match limit {
-        Limit::Absolute(end) => {
-            end.check(Timer::new().now())?;
-            end
-        }
-        // Relative calls already checked the deadline at their entry tick.
-        Limit::Relative(end) => end,
-    };
+    let end = admit(limit, || Timer::new().now())?;
     wait_source! {
         state: slot, io: io,
         alarm: (timer::WaitContext::wait_accepted, &mut context), deadline: end,
@@ -265,6 +258,20 @@ pub(crate) fn wait_for<S: Source<I>, L: DeviceLine, const CORE: u8, I, T>(
         now: Timer::new().now(), error: S::Error,
     }
 }
+/// An absolute deadline that has elapsed at entry is refused before the first probe, so no
+/// device work starts. Relative calls checked their deadline at their entry tick: their
+/// constructor refuses a zero timeout.
+#[inline(always)]
+fn admit(limit: Limit, now: impl FnOnce() -> timer::Instant) -> Result<Deadline, timer::Error> {
+    match limit {
+        Limit::Absolute(end) => {
+            end.check(now())?;
+            Ok(end)
+        }
+        Limit::Relative(end) => Ok(end),
+    }
+}
+
 pub(crate) fn probe_and_arm<I, T, E>(
     io: &mut I,
     mut probe: impl FnMut(&mut I) -> Option<Result<T, E>>,
@@ -518,6 +525,18 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn an_elapsed_absolute_deadline_is_refused_before_the_first_probe() {
+        let now = timer::Instant::from_ticks(7);
+        let elapsed = Deadline::after_ticks(now, 0).unwrap();
+        assert_eq!(
+            admit(Limit::Absolute(elapsed), || now),
+            Err(timer::Error::Timeout)
+        );
+        let later = Deadline::after_ticks(now, 1).unwrap();
+        assert_eq!(admit(Limit::Absolute(later), || now), Ok(later));
     }
 
     #[test]

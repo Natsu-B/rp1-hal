@@ -22,14 +22,18 @@ let raw = adc.read(TEMPERATURE)?;
 let mc = adc.read_temperature()?;
 ```
 
-Pass an absolute `Deadline` to `read_until`, or use `WaitConfig` to override
-the default 1 ms timeout. Both the IRQ and explicit polling entry points
-require unmasked thread mode. A caller without a wait alarm can use
-`adc.read_polling(TEMPERATURE)` or `adc.read_temperature_polling()`.
+Pass an absolute `Deadline` to `read_until` or `read_temperature_until`, or use
+`WaitConfig` to override the default 1 ms timeout of `read`. A deadline that has
+already elapsed returns `Timeout` before a conversion starts. Both the IRQ and
+explicit polling entry points require unmasked thread mode. A caller without a
+wait alarm uses the polling adaptor with the same method names:
+`adc.polling().read_until(TEMPERATURE, end)` or
+`adc.polling().read_temperature_until(end)`. Timer refusals other than the
+deadline itself arrive as `Error::Wait(timer::Error)`.
 
 For a nonblocking conversion, `adc.try_start(TEMPERATURE)` starts one
-conversion and `adc.try_sample()` returns `Ok(None)` until the result is
-ready. A pending conversion keeps its channel. External AIN0–3 require board-issued
+conversion and `adc.try_sample()` returns `Ok(Try::WouldBlock)` until the result
+is ready. A pending conversion keeps its channel. External AIN0–3 require board-issued
 `Input<N>` tokens. The CM5 declaration provides the internal sensor.
 
 ## Ownership

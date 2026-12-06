@@ -153,7 +153,10 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
     #[cfg(managed_startup)]
     let temperature = adc.blocking(&mut p.wait_timer).read_temperature().unwrap();
     #[cfg(not(managed_startup))]
-    let temperature = adc.read_temperature_polling().unwrap();
+    let temperature = adc
+        .polling()
+        .read_temperature_until(rp1_hal::timer::Deadline::after(1.millis()).unwrap())
+        .unwrap();
     log!("proc1 temp_mc={temperature}\n").unwrap();
     let _i2c = p.i2c1.init(&clocks, rp1_hal::i2c::Speed::Standard).unwrap();
     let mut tx = VALUES.producer(&mut core);

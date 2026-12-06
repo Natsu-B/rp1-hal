@@ -198,3 +198,23 @@ fn stuck_fifo_has_a_fixed_drain_budget_and_keeps_ownership() {
     assert_eq!(io.starts, 0);
     assert_eq!(state.idle(), Err(Error::Recovering));
 }
+
+#[test]
+fn polling_read_refuses_an_elapsed_deadline_before_preparing() {
+    let mut io = FakeAdc {
+        on_start: Some(9),
+        ..FakeAdc::default()
+    };
+    let mut state = State::Idle;
+    let start = timer::Instant::from_ticks(40);
+    let end = Deadline::after_ticks(start, 0).unwrap();
+    assert_eq!(
+        poll_read(&mut state, &mut io, 4, start, end, || 40),
+        Err(Error::Timeout)
+    );
+    assert_eq!(io.starts, 0);
+    assert!(matches!(state, State::Idle));
+    let end = Deadline::after_ticks(start, 5).unwrap();
+    assert_eq!(poll_read(&mut state, &mut io, 4, start, end, || 40), Ok(9));
+    assert_eq!(io.starts, 1);
+}
