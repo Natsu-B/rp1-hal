@@ -704,6 +704,86 @@ impl<M: Mode> Drop for Transfer<'_, M> {
     }
 }
 
+/// The completion step that the IRQ waits of [`RawTransfer`] and [`PioTransfer`] share. The two
+/// differ only in what one look at the device proves (`poll`) and in when IRQ40 can still bring
+/// evidence (`expects_irq`).
+trait Observed<M: Mode> {
+    fn channel(&self) -> u8;
+
+    /// Look at the device once. `None`: no proof yet.
+    fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>>;
+
+    /// IRQ40 can still bring new evidence.
+    fn expects_irq(&self) -> bool;
+
+    /// The probe a wait runs per piece of IRQ40 evidence: [`recheck`], placed by each type.
+    fn step(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>>;
+
+    /// Maps a wait's result once its deadline has passed.
+    fn at_deadline(&self, result: Result<(), Error>) -> Result<(), Error>;
+
+    /// Before a wait: with no IRQ to come, the device alone decides.
+    fn probe_before_irq_wait(
+        &mut self,
+        io: &mut impl Registers,
+        end: Deadline,
+    ) -> Option<Result<(), Error>> {
+        if self.expects_irq() {
+            return None;
+        }
+        if let Err(error) = check_wait_horizon(end, read_instant(io)) {
+            return Some(Err(error));
+        }
+        self.step(io)
+    }
+
+    /// `wait`: IRQ40 in thread mode until `end`.
+    fn wait_irq(&mut self, wait: &mut WaitTimer, end: Deadline) -> Result<(), Error>
+    where
+        M: mode::Interrupt,
+    {
+        let mut context = wait.thread_context()?;
+        Line::<M>::admit()?;
+        if let Some(result) = self.probe_before_irq_wait(&mut Mmio, end) {
+            return result;
+        }
+        let n = self.channel();
+        let result = Line::<M>::wait(n, &mut context, end, &mut || self.step(&mut Mmio));
+        self.at_deadline(result)
+    }
+
+    /// `completed`: the async form of [`Self::wait_irq`].
+    async fn await_irq(&mut self) -> Result<(), Error>
+    where
+        M: mode::Interrupt,
+    {
+        // Admission precedes every device access, including a PIO request ACK.
+        Line::<M>::admit()?;
+        if !self.expects_irq()
+            && let Some(result) = self.step(&mut Mmio)
+        {
+            return result;
+        }
+        let n = self.channel();
+        Line::<M>::completed(n, || self.step(&mut Mmio)).await
+    }
+}
+
+/// Poll once for an IRQ, or a bounded number of times if no IRQ can follow.
+#[inline(always)]
+fn recheck<M: Mode>(
+    transfer: &mut impl Observed<M>,
+    io: &mut impl Registers,
+) -> Option<Result<(), Error>> {
+    for _ in 0..RECHECKS {
+        let result = transfer.poll(io);
+        if result.is_some() || transfer.expects_irq() {
+            return result;
+        }
+    }
+    Some(Err(Error::Recovering))
+}
+
 /// A block with caller-managed DMA memory. A stop here proves local engine quiescence only.
 #[must_use]
 pub struct RawTransfer<'a, M: Mode> {
@@ -737,27 +817,7 @@ impl<'a, M: Mode> RawTransfer<'a, M> {
     where
         M: mode::Interrupt,
     {
-        let mut context = wait.thread_context()?;
-        Line::<M>::admit()?;
-        if let Some(result) = self.probe_before_irq_wait(&mut Mmio, end) {
-            return result;
-        }
-        let result = Line::<M>::wait(self.n, &mut context, end, &mut || self.step(&mut Mmio));
-        self.at_deadline(result)
-    }
-
-    fn probe_before_irq_wait(
-        &mut self,
-        io: &mut impl Registers,
-        end: Deadline,
-    ) -> Option<Result<(), Error>> {
-        if self.expects_irq() {
-            return None;
-        }
-        if let Err(error) = check_wait_horizon(end, read_instant(io)) {
-            return Some(Err(error));
-        }
-        self.step(io)
+        self.wait_irq(wait, end)
     }
 
     /// Await the proven outcome of this block. IRQ40 evidence alone never completes it.
@@ -767,67 +827,11 @@ impl<'a, M: Mode> RawTransfer<'a, M> {
     /// [`Self::try_complete`] or cancel. An engine that never reports leaves the await
     /// pending, so bound it with a timer. Dropping the future removes its waker and leaves
     /// the block running. Poll in unmasked thread mode with an IRQ-safe waker.
-    pub async fn completed(&mut self) -> Result<(), Error>
+    pub fn completed(&mut self) -> impl Future<Output = Result<(), Error>> + '_
     where
         M: mode::Interrupt,
     {
-        // Admission precedes every device access.
-        Line::<M>::admit()?;
-        if !self.expects_irq()
-            && let Some(result) = self.step(&mut Mmio)
-        {
-            return result;
-        }
-        Line::<M>::completed(self.n, || self.step(&mut Mmio)).await
-    }
-
-    /// IRQ40 can still bring new evidence for this block.
-    fn expects_irq(&self) -> bool {
-        matches!(*self.state, State::Active | State::Stopping) && !Line::<M>::signal_closed(self.n)
-    }
-
-    /// Poll once for an IRQ, or a bounded number of times if no IRQ can follow.
-    // The waits reach it through `dyn`, which automatic ISRAM placement cannot follow.
-    #[rp1_rt::isram]
-    fn step(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
-        for _ in 0..RECHECKS {
-            let result = self.poll(io);
-            if result.is_some() || self.expects_irq() {
-                return result;
-            }
-        }
-        Some(Err(Error::Recovering))
-    }
-
-    /// A deadline that passes during an unproven stop is not a plain timeout.
-    fn at_deadline(&self, result: Result<(), Error>) -> Result<(), Error> {
-        match result {
-            Err(Error::Timeout)
-                if *self.state == State::Stopping || matches!(self.result, Some(Err(_))) =>
-            {
-                Err(Error::Recovering)
-            }
-            result => result,
-        }
-    }
-
-    fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
-        let state = &mut *self.state;
-        if *state != State::Idle {
-            let result = observe::<M>(io, self.n, state, &mut self.terminal_status);
-            if let Some(Err(Error::Bus(status))) = result {
-                self.stop_on_bus_error(io, status);
-            }
-            if self.result.is_none() {
-                self.result = result;
-            }
-        }
-        match *self.state {
-            State::Idle => self.result,
-            // An abort voids whatever was recorded before it.
-            State::Aborted => Some(Err(Error::Quarantined(self.terminal_status))),
-            _ => None,
-        }
+        self.await_irq()
     }
 
     #[rp1_rt::cold]
@@ -911,6 +915,54 @@ impl<'a, M: Mode> RawTransfer<'a, M> {
         self.result.get_or_insert(Err(error));
         self.stop(io, error)?;
         Err(error)
+    }
+}
+
+impl<M: Mode> Observed<M> for RawTransfer<'_, M> {
+    fn channel(&self) -> u8 {
+        self.n
+    }
+
+    fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
+        let state = &mut *self.state;
+        if *state != State::Idle {
+            let result = observe::<M>(io, self.n, state, &mut self.terminal_status);
+            if let Some(Err(Error::Bus(status))) = result {
+                self.stop_on_bus_error(io, status);
+            }
+            if self.result.is_none() {
+                self.result = result;
+            }
+        }
+        match *self.state {
+            State::Idle => self.result,
+            // An abort voids whatever was recorded before it.
+            State::Aborted => Some(Err(Error::Quarantined(self.terminal_status))),
+            _ => None,
+        }
+    }
+
+    /// IRQ40 can still bring new evidence for this block.
+    fn expects_irq(&self) -> bool {
+        matches!(*self.state, State::Active | State::Stopping) && !Line::<M>::signal_closed(self.n)
+    }
+
+    // The waits reach it through `dyn`, which automatic ISRAM placement cannot follow.
+    #[rp1_rt::isram]
+    fn step(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
+        recheck(self, io)
+    }
+
+    /// A deadline that passes during an unproven stop is not a plain timeout.
+    fn at_deadline(&self, result: Result<(), Error>) -> Result<(), Error> {
+        match result {
+            Err(Error::Timeout)
+                if *self.state == State::Stopping || matches!(self.result, Some(Err(_))) =>
+            {
+                Err(Error::Recovering)
+            }
+            result => result,
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 use super::{
-    Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, LATE, Lease, Line, Mode, RECHECKS,
+    Block, BusAddr, CLEANUP_US, Channel, EngineClaim, Error, LATE, Lease, Mode, Observed,
     RawTransfer, State, StopProbe, channel_base, check_wait_horizon, enabled, irq::Phase, mode,
-    observe, program_block, request_stop, stop_until, terminal_status, wait_block,
+    observe, program_block, recheck, request_stop, stop_until, terminal_status, wait_block,
 };
 use crate::{
     linux_blocks::Mmio,
@@ -657,30 +657,6 @@ impl<M: Mode> PioTransfer<'_, M> {
         self.poll(&mut Mmio)
     }
 
-    // `poll`, `retire` and `settle_ack` run twice per transfer, after the payload and after its
-    // ACK. The waits reach them through `dyn`, which automatic ISRAM placement cannot follow.
-    #[rp1_rt::isram]
-    fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
-        let raw = &mut *self.raw;
-        if self.retirement == Retirement::Payload && *raw.state != State::Idle {
-            let result = observe::<M>(io, raw.n, raw.state, &mut raw.terminal_status);
-            if let Some(result) = result {
-                raw.result.get_or_insert(result);
-                if let Err(error) = result {
-                    self.stop_on_error(io, error);
-                }
-            }
-        }
-        match self.retire(io) {
-            Ok(()) => self.raw.result,
-            Err(Error::Recovering) => None,
-            Err(error) => {
-                self.halt_tx();
-                Some(Err(error))
-            }
-        }
-    }
-
     #[rp1_rt::cold]
     fn stop_on_error(&mut self, io: &mut impl Registers, error: Error) {
         self.halt_tx();
@@ -968,27 +944,7 @@ impl<M: Mode> PioTransfer<'_, M> {
     where
         M: mode::Interrupt,
     {
-        let mut context = wait.thread_context()?;
-        Line::<M>::admit()?;
-        if let Some(result) = self.probe_before_irq_wait(&mut Mmio, end) {
-            return result;
-        }
-        let result = Line::<M>::wait(self.raw.n, &mut context, end, &mut || self.step(&mut Mmio));
-        self.at_deadline(result)
-    }
-
-    fn probe_before_irq_wait(
-        &mut self,
-        io: &mut impl Registers,
-        end: Deadline,
-    ) -> Option<Result<(), Error>> {
-        if self.expects_irq() {
-            return None;
-        }
-        if let Err(error) = check_wait_horizon(end, read_instant(io)) {
-            return Some(Err(error));
-        }
-        self.step(io)
+        self.wait_irq(wait, end)
     }
 
     /// Await payload completion and request retirement, with the same proof as
@@ -1001,42 +957,11 @@ impl<M: Mode> PioTransfer<'_, M> {
     /// leaves the await pending, so bound it with a timer. Dropping the future removes its
     /// waker and leaves the transfer running. Poll in unmasked thread mode with an IRQ-safe
     /// waker.
-    pub async fn completed(&mut self) -> Result<(), Error>
+    pub fn completed(&mut self) -> impl Future<Output = Result<(), Error>> + '_
     where
         M: mode::Interrupt,
     {
-        // Admission precedes every device access, including the request ACK.
-        Line::<M>::admit()?;
-        if !self.expects_irq()
-            && let Some(result) = self.step(&mut Mmio)
-        {
-            return result;
-        }
-        Line::<M>::completed(self.raw.n, || self.step(&mut Mmio)).await
-    }
-
-    /// IRQ40 can still bring new evidence for the payload or the request ACK.
-    fn expects_irq(&self) -> bool {
-        self.raw.expects_irq() && !matches!(self.retirement, Retirement::Failed(_))
-    }
-
-    /// Poll once for an IRQ, or a bounded number of times if no IRQ can follow.
-    fn step(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
-        for _ in 0..RECHECKS {
-            let result = self.poll(io);
-            if result.is_some() || self.expects_irq() {
-                return result;
-            }
-        }
-        Some(Err(Error::Recovering))
-    }
-
-    /// A deadline that passes after the stop has begun is not a plain timeout.
-    fn at_deadline(&self, result: Result<(), Error>) -> Result<(), Error> {
-        match result {
-            Err(Error::Timeout) if self.tx_cancelled => Err(Error::Recovering),
-            result => self.raw.at_deadline(result),
-        }
+        self.await_irq()
     }
 
     /// Explicitly poll for completion against one absolute deadline in thread mode.
@@ -1098,6 +1023,53 @@ impl<M: Mode> PioTransfer<'_, M> {
                 || self.finish_ack(io).is_ok())
         {
             let _ = self.return_endpoints(io);
+        }
+    }
+}
+
+impl<M: Mode> Observed<M> for PioTransfer<'_, M> {
+    fn channel(&self) -> u8 {
+        self.raw.n
+    }
+
+    // `poll`, `retire` and `settle_ack` run twice per transfer, after the payload and after its
+    // ACK. The waits reach them through `dyn`, which automatic ISRAM placement cannot follow.
+    #[rp1_rt::isram]
+    fn poll(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
+        let raw = &mut *self.raw;
+        if self.retirement == Retirement::Payload && *raw.state != State::Idle {
+            let result = observe::<M>(io, raw.n, raw.state, &mut raw.terminal_status);
+            if let Some(result) = result {
+                raw.result.get_or_insert(result);
+                if let Err(error) = result {
+                    self.stop_on_error(io, error);
+                }
+            }
+        }
+        match self.retire(io) {
+            Ok(()) => self.raw.result,
+            Err(Error::Recovering) => None,
+            Err(error) => {
+                self.halt_tx();
+                Some(Err(error))
+            }
+        }
+    }
+
+    /// IRQ40 can still bring new evidence for the payload or the request ACK.
+    fn expects_irq(&self) -> bool {
+        self.raw.expects_irq() && !matches!(self.retirement, Retirement::Failed(_))
+    }
+
+    fn step(&mut self, io: &mut impl Registers) -> Option<Result<(), Error>> {
+        recheck(self, io)
+    }
+
+    /// A deadline that passes after the stop has begun is not a plain timeout.
+    fn at_deadline(&self, result: Result<(), Error>) -> Result<(), Error> {
+        match result {
+            Err(Error::Timeout) if self.tx_cancelled => Err(Error::Recovering),
+            result => self.raw.at_deadline(result),
         }
     }
 }
