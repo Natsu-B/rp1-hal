@@ -159,8 +159,6 @@ fn rejects_mistakes_before_building() {
     for name in ["TIMER.ALARM3", "UART4", "I2C1"] {
         rp1_build::metadata::peripheral_type(name).unwrap();
     }
-    d.clock.authority = "linux".into();
-    assert!(d.validate().is_err());
     assert!(toml::from_str::<Declaration>("typo=1").is_err());
 }
 #[test]
@@ -351,21 +349,17 @@ fn unusable_bus_numbers_are_rejected_by_name() {
 /// Review #7/#9: declarations v0.1 cannot deliver are build errors, not silent no-ops.
 #[test]
 fn rejects_unsupported_clock_authority_and_notify() {
-    let mut d: Declaration = toml::from_str(
-        r#"
-[clock]
-authority="linux"
-[proc0]
-gpio=[22]
-"#,
-    )
-    .unwrap();
-    assert!(d.log.is_none() && d.proc0.peripherals().is_empty());
+    // GPIO-only firmware cannot take authority=linux either: it is refused when read.
+    let linux = "[clock]\nauthority=\"linux\"\n[proc0]\ngpio=[22]\n";
+    let e = toml::from_str::<Declaration>(linux)
+        .unwrap_err()
+        .to_string();
     assert!(
-        d.validate().is_err(),
-        "GPIO-only firmware must not take authority=linux"
+        e.contains("clock.authority = \"linux\" is not supported"),
+        "{e}"
     );
-    d.clock.authority = "rp1".into();
+    let d: Declaration = toml::from_str(&linux.replace("linux", "rp1")).unwrap();
+    assert!(d.log.is_none() && d.proc0.peripherals().is_empty());
     d.validate().unwrap();
     for (notify, ok) in [("poll", true), ("irq", true), ("doorbell", false)] {
         let d: Declaration = toml::from_str(&format!(

@@ -218,17 +218,32 @@ pub struct Scmi {
 }
 /// The SCMI priority when the declaration does not name one.
 pub const DEFAULT_SCMI_PRIORITY: u8 = 6;
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Clock {
-    pub authority: String,
+    pub authority: ClockAuthority,
     pub clk_sys_hz: Option<u32>,
 }
-impl Default for Clock {
-    fn default() -> Self {
-        Self {
-            authority: "rp1".into(),
-            clk_sys_hz: None,
+/// `clock.authority`: who holds RP1's clocks. RP1 holds them and serves Linux's requests over
+/// SCMI. `"linux"` is refused when the declaration is read: the rpi-cm5 board DTB routes RP1's
+/// clocks through SCMI with clk-rp1 disabled, and the overlay cannot hand them back to Linux.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClockAuthority {
+    #[default]
+    Rp1,
+}
+impl<'de> Deserialize<'de> for ClockAuthority {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        match String::deserialize(d)?.as_str() {
+            "rp1" => Ok(Self::Rp1),
+            "linux" => Err(D::Error::custom(
+                "clock.authority = \"linux\" is not supported: the rpi-cm5 board DTB routes RP1's clocks through SCMI, which RP1 serves; use \"rp1\"",
+            )),
+            other => Err(D::Error::custom(format!(
+                "clock.authority must be \"rp1\", not {other:?}"
+            ))),
         }
     }
 }
@@ -613,12 +628,6 @@ impl Declaration {
             )
             .into());
         }
-        if self.clock.authority != "rp1" {
-            return Err(
-                "E5: services.scmi needs clock.authority = \"rp1\": the SCMI server answers for the clocks RP1 holds"
-                    .into(),
-            );
-        }
         if self.scmi_core() == 1 && self.proc0.wait_timer.is_none() {
             return Err(
                 "E5: services.scmi core = \"proc1\" needs proc0.wait_timer: proc0's start waits for proc1's server with it"
@@ -640,27 +649,11 @@ impl Declaration {
         if self.link_page != "16KiB" {
             return Err("v0.1 requires link_page = 16KiB".into());
         }
-        if !matches!(self.clock.authority.as_str(), "rp1" | "linux") {
-            return Err("invalid clock authority".into());
-        }
         self.validate_services()?;
-        if self.owned_instances().any(|i| i.kind == Kind::Pio) {
-            if self.clock.authority != "rp1" {
-                return Err("E4: PIO requires clock.authority = rp1".into());
-            }
-            if self.linux.gpiomem != crate::board::Gpiomem::Disable {
-                return Err("E4: PIO requires linux.gpiomem = disable".into());
-            }
-        }
-        // The rpi-cm5 board DTB routes RP1 clocks through SCMI (clk-rp1 disabled); the overlay
-        // cannot hand them back to Linux, so nothing would answer its SCMI requests.
-        if self.clock.authority == "linux" {
-            return Err(
-                "clock.authority = linux is unsupported on the v0.1 rpi-cm5 board; use rp1".into(),
-            );
-        }
-        if self.clock.authority == "linux" && self.clock.clk_sys_hz.is_some() {
-            return Err("clk_sys_hz requires clock.authority = rp1".into());
+        if self.owned_instances().any(|i| i.kind == Kind::Pio)
+            && self.linux.gpiomem != crate::board::Gpiomem::Disable
+        {
+            return Err("E4: PIO requires linux.gpiomem = disable".into());
         }
         if self.clock.clk_sys_hz.is_some_and(|h| h != 200_000_000) {
             return Err("v0.1 supports only 200 MHz clk_sys".into());

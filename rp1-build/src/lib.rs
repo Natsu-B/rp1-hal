@@ -821,13 +821,11 @@ fn resources(
         }
         if index == 0 {
             s.push_str("pub proc1: ::rp1_rt::Proc1Launcher,\n");
-            if d.clock.authority == "rp1" {
-                writeln!(
-                    s,
-                    "pub platform: ::rp1_hal::platform::Token<::rp1_rt::Proc{}>,",
-                    d.scmi_core()
-                )?;
-            }
+            writeln!(
+                s,
+                "pub platform: ::rp1_hal::platform::Token<::rp1_rt::Proc{}>,",
+                d.scmi_core()
+            )?;
         }
         let resource_init = if owner_kick {
             "let mut resources = Self"
@@ -914,12 +912,10 @@ fn resources(
         }
         if index == 0 {
             s.push_str("proc1: unsafe { ::rp1_rt::Proc1Launcher::new() },\n");
-            if d.clock.authority == "rp1" {
-                let [r0, r1, r2] = d.linux_resets();
-                // The only clk_sys rate v0.1 accepts, also when the declaration leaves it out.
-                let sys_hz = d.clock.clk_sys_hz.unwrap_or(200_000_000);
-                s.push_str(&format!("platform: unsafe {{ ::rp1_hal::platform::Token::new(::rp1_hal::linux_blocks::LinuxBlocks::new([{r0:#x}, {r1:#x}, {r2:#x}]), {sys_hz}, {}) }},\n", scmi_priority(d)));
-            }
+            let [r0, r1, r2] = d.linux_resets();
+            // The only clk_sys rate v0.1 accepts, also when the declaration leaves it out.
+            let sys_hz = d.clock.clk_sys_hz.unwrap_or(200_000_000);
+            s.push_str(&format!("platform: unsafe {{ ::rp1_hal::platform::Token::new(::rp1_hal::linux_blocks::LinuxBlocks::new([{r0:#x}, {r1:#x}, {r2:#x}]), {sys_hz}, {}) }},\n", scmi_priority(d)));
         }
         if scmi_start {
             // Last: the server starts once the other resources exist, before `main`, which
@@ -947,26 +943,24 @@ fn resources(
             s.push_str("} } }\n");
         }
     }
-    if d.clock.authority == "rp1" {
-        // Step 3 of the platform's prepare is the declared log, if there is one.
-        let log = if d.log.is_some() {
-            "super::log::init"
-        } else {
-            "|_| Ok(())"
-        };
-        let core = format!("::rp1_rt::Proc{}", d.scmi_core());
-        let error = if d.scmi_core() == 1 {
-            "::rp1_hal::platform::InitError<::rp1_hal::platform::ScmiNotReady>"
-        } else {
-            "::rp1_hal::platform::InitError"
-        };
-        let start = if d.scmi_core() == 1 {
-            "`start(launched, &mut p.wait_timer)` on the result waits for proc1's SCMI server and brings up the relay and the link"
-        } else {
-            "`start` on the result brings up the SCMI server and the link"
-        };
-        s.push_str(&format!("pub mod platform {{\n/// Clocks, the blocks Linux owns, the log and a quiesced PCIe endpoint (`rp1_hal::platform`). proc0, once, before any driver; {start}.\npub fn prepare(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<{core}>) -> ::core::result::Result<::rp1_hal::platform::Prepared<{core}>, {error}> {{ token.prepare(core, {log}) }}\n/// [`prepare`] that runs `before_link` after the log, before the PCIe endpoint: lab only.\n#[cfg(feature = \"test-hooks\")]\n#[doc(hidden)]\npub fn __prepare_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<{core}>, before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) -> ::core::result::Result<::rp1_hal::platform::Prepared<{core}>, {error}> {{ token.__prepare_before_link(core, {log}, before_link) }}\n}}\n"));
-    }
+    // Step 3 of the platform's prepare is the declared log, if there is one.
+    let log = if d.log.is_some() {
+        "super::log::init"
+    } else {
+        "|_| Ok(())"
+    };
+    let core = format!("::rp1_rt::Proc{}", d.scmi_core());
+    let error = if d.scmi_core() == 1 {
+        "::rp1_hal::platform::InitError<::rp1_hal::platform::ScmiNotReady>"
+    } else {
+        "::rp1_hal::platform::InitError"
+    };
+    let start = if d.scmi_core() == 1 {
+        "`start(launched, &mut p.wait_timer)` on the result waits for proc1's SCMI server and brings up the relay and the link"
+    } else {
+        "`start` on the result brings up the SCMI server and the link"
+    };
+    s.push_str(&format!("pub mod platform {{\n/// Clocks, the blocks Linux owns, the log and a quiesced PCIe endpoint (`rp1_hal::platform`). proc0, once, before any driver; {start}.\npub fn prepare(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<{core}>) -> ::core::result::Result<::rp1_hal::platform::Prepared<{core}>, {error}> {{ token.prepare(core, {log}) }}\n/// [`prepare`] that runs `before_link` after the log, before the PCIe endpoint: lab only.\n#[cfg(feature = \"test-hooks\")]\n#[doc(hidden)]\npub fn __prepare_before_link(core: &mut ::rp1_rt::Proc0, token: ::rp1_hal::platform::Token<{core}>, before_link: impl FnOnce(&::rp1_hal::clocks::Clocks)) -> ::core::result::Result<::rp1_hal::platform::Prepared<{core}>, {error}> {{ token.__prepare_before_link(core, {log}, before_link) }}\n}}\n"));
     match &safety {
         Some(safety) => s.push_str(&safety.module),
         None => s.push_str("::rp1_rt::__safety_undeclared!();\n"),

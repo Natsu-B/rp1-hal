@@ -95,24 +95,17 @@ pub(crate) fn descriptor_with_layout(
             short(&mut claims, id);
         }
     }
-    if d.clock.authority == "rp1" {
-        claims.extend([ownership_kind::CLOCK, 3]);
-        short(&mut claims, 0);
-    }
+    // RP1 holds its clocks (`clock.authority = "rp1"`).
+    claims.extend([ownership_kind::CLOCK, 3]);
+    short(&mut claims, 0);
     v.clear();
     word(&mut v, claims.len() as u32 / 4);
     v.extend(claims);
     tlv(&mut out, OWNERSHIP, true, &v);
     v.clear();
-    v.push(if d.clock.authority == "rp1" { 1 } else { 2 });
-    word(
-        &mut v,
-        if d.clock.authority == "rp1" {
-            200_000_000
-        } else {
-            0
-        },
-    );
+    // Authority 1 = RP1, at the only clk_sys rate v0.1 accepts.
+    v.push(1);
+    word(&mut v, 200_000_000);
     tlv(&mut out, CLOCK, true, &v);
     if let Some(l) = &d.log {
         v.clear();
@@ -133,20 +126,18 @@ pub(crate) fn descriptor_with_layout(
         cores: [core(&d.proc0), core(&d.proc1)],
     };
     tlv(&mut out, LINK, false, &link.encode());
-    if d.clock.authority == "rp1" {
-        let scmi_core = d.scmi_core() as u8;
-        let services = rp1_proto::note::Services {
-            scmi_core,
-            scmi_priority: d.scmi_priority(),
-            relay: (scmi_core == 1).then_some((rp1_proto::note::RelayLine::IoBank1, 0)),
-        };
-        tlv(
-            &mut out,
-            rp1_proto::note::SERVICES,
-            false,
-            &services.encode(),
-        );
-    }
+    let scmi_core = d.scmi_core() as u8;
+    let services = rp1_proto::note::Services {
+        scmi_core,
+        scmi_priority: d.scmi_priority(),
+        relay: (scmi_core == 1).then_some((rp1_proto::note::RelayLine::IoBank1, 0)),
+    };
+    tlv(
+        &mut out,
+        rp1_proto::note::SERVICES,
+        false,
+        &services.encode(),
+    );
     if d.scmi_core() == 1 {
         tlv(
             &mut out,

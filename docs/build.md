@@ -28,7 +28,7 @@
 |---|---|---|
 | `rp1.rs` | `Proc0Resources` / `Proc1Resources`、shm のハンドル型、note と overlay のバイト列（`#[link_section]` 付き static） | `rp1_rt::bind!()` が include する |
 | `rp1-layout.x` | 共有 SRAM（イメージ 48 KiB / link ページ 16 KiB / 予約）、ISRAM・DSRAM（共通イメージ、スタック）、`.note.rp1` と `.rp1.dtbo` を非ロードの節に置く指定、予算の `ASSERT` | `cargo:rustc-link-arg=-T…` |
-| `cargo:rustc-cfg` | `rp1_log`、`rp1_clock_authority_rp1` など | `log!` 等の条件分岐 |
+| `cargo:rustc-cfg` | `rp1_log` | `log!` 等の条件分岐 |
 | `cargo:rerun-if-changed` | Cargo.toml、ボード表 | 再生成の条件 |
 
 - 宣言のエラー（declaration-and-note.md §1.4）はここで止める。

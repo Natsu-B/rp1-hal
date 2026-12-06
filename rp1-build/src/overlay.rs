@@ -151,9 +151,7 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
     for i in d.owned_instances() {
         // The RP1 clock overlay already disables the stock PIO node.
         if i.kind == crate::board::Kind::Pio {
-            debug_assert!(
-                d.clock.authority == "rp1" && BOARD_NEEDS_STOCK_FIRMWARE.contains(&i.label)
-            );
+            debug_assert!(BOARD_NEEDS_STOCK_FIRMWARE.contains(&i.label));
             continue;
         }
         fragment(
@@ -240,26 +238,25 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
         "target-path = \"/\"",
         "openamp-address-space { status = \"disabled\"; };",
     );
-    if d.clock.authority == "rp1" {
-        // design §6/§9: RP1 owns its clocks. Linux's clk-rp1 is disabled (otherwise
-        // clk_disable_unused stops clocks of RP1-only blocks) and the stock DT gets the SCMI
-        // transport rp1_hal::scmi serves: mailbox channel 0 + shmem in shared SRAM.
-        let shmem = rp1_proto::LINK_START as usize - 0x2000_0000 + crate::metadata::SCMI_OFFSET;
-        fragment("target = <&rp1_clocks>", "status = \"disabled\";");
-        // The stock RP1 firmware client uses the same mailbox channel 0 (and the shmem@ff00
-        // page); rp1-hal does not implement that protocol.
-        fragment("target = <&rp1_firmware>", "status = \"disabled\";");
-        fragment("target = <&rp1_fw_shmem>", "status = \"disabled\";");
-        fragment(
-            "target = <&sram>",
-            &format!(
-                "rp1_scmi_shmem: scmi@{shmem:x} {{ compatible = \"arm,scmi-shmem\"; reg = <0x{shmem:x} 0x100>; }};"
-            ),
-        );
-        // /firmware is populated by Linux (of_platform_default_populate_init).
-        fragment(
-            "target-path = \"/\"",
-            r#"
+    // design §6/§9: RP1 owns its clocks. Linux's clk-rp1 is disabled (otherwise
+    // clk_disable_unused stops clocks of RP1-only blocks) and the stock DT gets the SCMI
+    // transport rp1_hal::scmi serves: mailbox channel 0 + shmem in shared SRAM.
+    let shmem = rp1_proto::LINK_START as usize - 0x2000_0000 + crate::metadata::SCMI_OFFSET;
+    fragment("target = <&rp1_clocks>", "status = \"disabled\";");
+    // The stock RP1 firmware client uses the same mailbox channel 0 (and the shmem@ff00
+    // page); rp1-hal does not implement that protocol.
+    fragment("target = <&rp1_firmware>", "status = \"disabled\";");
+    fragment("target = <&rp1_fw_shmem>", "status = \"disabled\";");
+    fragment(
+        "target = <&sram>",
+        &format!(
+            "rp1_scmi_shmem: scmi@{shmem:x} {{ compatible = \"arm,scmi-shmem\"; reg = <0x{shmem:x} 0x100>; }};"
+        ),
+    );
+    // /firmware is populated by Linux (of_platform_default_populate_init).
+    fragment(
+        "target-path = \"/\"",
+        r#"
         firmware {
             rp1_scmi: scmi { compatible = "arm,scmi"; mboxes = <&rp1_mbox 0>; shmem = <&rp1_scmi_shmem>;
                 #address-cells = <1>; #size-cells = <0>;
@@ -267,44 +264,41 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
             };
         };
     "#,
+    );
+    // Clock consumers: the SCMI table (rp1_hal::scmi) serves uart_apb (0) and uart (1),
+    // so every RP1 UART is switched (Linux may enable any of them, e.g. dtoverlay=uart1-pi5).
+    for uart in 0..=5 {
+        fragment(
+            &format!("target = <&rp1_uart{uart}>"),
+            "clocks = <&rp1_scmi_clocks 1>, <&rp1_scmi_clocks 0>; clock-names = \"uartclk\", \"apb_pclk\";",
         );
-        // Clock consumers: the SCMI table (rp1_hal::scmi) serves uart_apb (0) and uart (1),
-        // so every RP1 UART is switched (Linux may enable any of them, e.g. dtoverlay=uart1-pi5).
-        for uart in 0..=5 {
-            fragment(
-                &format!("target = <&rp1_uart{uart}>"),
-                "clocks = <&rp1_scmi_clocks 1>, <&rp1_scmi_clocks 0>; clock-names = \"uartclk\", \"apb_pclk\";",
-            );
-        }
-        // Every other RP1 clock consumer (rp1_hal::scmi serves the clocks of the blocks Linux
-        // owns; rp1_hal::linux_blocks releases their resets). A consumer the image declares is
-        // already disabled above; retargeting it too is harmless.
-        for (label, ids) in BOARD_SCMI_CONSUMERS {
-            let cells = ids
-                .iter()
-                .map(|i| format!("<&rp1_scmi_clocks {i}>"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            fragment(
-                &format!("target = <&{label}>"),
-                &format!("clocks = {cells};"),
-            );
-        }
-        for (label, id) in BOARD_SCMI_ASSIGNED {
-            fragment(
-                &format!("target = <&{label}>"),
-                &format!(
-                    "assigned-clocks = <&rp1_scmi_clocks {id}>; assigned-clock-parents = <0>;"
-                ),
-            )
-        }
-        for label in BOARD_NEEDS_STOCK_FIRMWARE {
-            fragment(&format!("target = <&{label}>"), "status = \"disabled\";");
-        }
-        // PoC lab DT (PCIe handoff study, HW 2026-10-08): hold PERST 20 ms with the refclk
-        // running so the RP1 endpoint bring-up after PERSTn (rp1_hal::cold) is reliable.
-        fragment("target = <&pcie2>", "brcm,tperst-clk-ms = <20>;");
     }
+    // Every other RP1 clock consumer (rp1_hal::scmi serves the clocks of the blocks Linux
+    // owns; rp1_hal::linux_blocks releases their resets). A consumer the image declares is
+    // already disabled above; retargeting it too is harmless.
+    for (label, ids) in BOARD_SCMI_CONSUMERS {
+        let cells = ids
+            .iter()
+            .map(|i| format!("<&rp1_scmi_clocks {i}>"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        fragment(
+            &format!("target = <&{label}>"),
+            &format!("clocks = {cells};"),
+        );
+    }
+    for (label, id) in BOARD_SCMI_ASSIGNED {
+        fragment(
+            &format!("target = <&{label}>"),
+            &format!("assigned-clocks = <&rp1_scmi_clocks {id}>; assigned-clock-parents = <0>;"),
+        )
+    }
+    for label in BOARD_NEEDS_STOCK_FIRMWARE {
+        fragment(&format!("target = <&{label}>"), "status = \"disabled\";");
+    }
+    // PoC lab DT (PCIe handoff study, HW 2026-10-08): hold PERST 20 ms with the refclk
+    // running so the RP1 endpoint bring-up after PERSTn (rp1_hal::cold) is reliable.
+    fragment("target = <&pcie2>", "brcm,tperst-clk-ms = <20>;");
     s.push_str("};\n");
     Ok(s)
 }

@@ -17,6 +17,31 @@ fn error(body: &str, expected: &[&str]) {
 }
 
 #[test]
+fn clock_authority_is_rp1() {
+    for body in ["", "clock={authority='rp1'}"] {
+        parse(body).validate().unwrap();
+    }
+    // Refused when the declaration is read, whatever else it declares.
+    for other in [
+        "",
+        "\n[proc1]\npio={sms=[0]}",
+        "\n[services]\nscmi={core='proc0'}",
+    ] {
+        error(
+            &format!("clock={{authority='linux'}}{other}"),
+            &[
+                "clock.authority = \"linux\" is not supported",
+                "use \"rp1\"",
+            ],
+        );
+    }
+    error(
+        "clock={authority='stock'}",
+        &["clock.authority must be \"rp1\", not \"stock\""],
+    );
+}
+
+#[test]
 fn only_current_schema_is_accepted() {
     for body in ["", "schema = 3"] {
         assert_eq!(toml::from_str::<Declaration>(body).unwrap().schema, 3);
@@ -650,10 +675,6 @@ fn pio_ownership_rejections() {
             "GPIO 12 is claimed by both",
         ),
         (
-            "clock={authority='linux'}\n[proc1]\npio={sms=[0]}",
-            "PIO requires clock.authority = rp1",
-        ),
-        (
             "[linux]\nkeep={pio={sms=[0]}}",
             "reserved by the stock profile",
         ),
@@ -694,15 +715,11 @@ fn scmi_serving_core_and_its_refusals() {
     parse("[services]\nplatform='proc0'").validate().unwrap();
     for (body, expected) in [
         (
-            "clock={authority='linux'}\n[services]\nscmi={core='proc0'}",
-            &["E5", "services.scmi needs clock.authority = \"rp1\""][..],
-        ),
-        (
             "[services]\nscmi={priority=5}",
             &[
                 "E0",
                 "services.scmi.priority must be 6 (the default) or 7, not 5",
-            ],
+            ][..],
         ),
         (
             "[services]\nscmi={priority=8}",
