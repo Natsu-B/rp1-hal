@@ -28,8 +28,10 @@ const DROP_ACK_US: u32 = 20;
 const DMATX: usize = 0x18;
 const DMARX: usize = 0x1c;
 const DREQ_ENABLE: u32 = 1 << 31;
-/// DMA request ID of SM0's TX FIFO. Each SM has a TX, RX pair: SM `n` TX is `56 + 2n`, RX
-/// `57 + 2n` (the PIO `dmas` of the Linux RP1 device tree).
+/// DMA peripheral (handshake) ID of SM0's TX FIFO. Each SM has a TX, RX pair: SM `n` TX is
+/// `56 + 2n`, RX `57 + 2n`. The Linux RP1 device tree lists the PIO `dmas` arguments as
+/// `0x138..=0x13f` in the same TX/RX order; the DMAC is programmed with their low byte,
+/// 56–63.
 const DREQ_SM0_TX: u32 = 56;
 /// `PULL noblock`: opcode `0b100` in bits 15:13, bit 7 set for PULL, Block (bit 5) clear.
 const PULL_NOBLOCK: u32 = 0x8080;
