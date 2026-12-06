@@ -5,7 +5,9 @@ Each handler is bounded by its deepest call path, where every stack decrease of 
 counts once and returns never count. That needs every path to an instruction, loops included, to
 have the same depth, which is checked. Tail calls and linker thunks are calls. Panic paths are
 cut: a panic fails the run. A register call must use the fixture's waker table or a Thumb
-address loaded from a literal pool in straight-line code. Unresolved targets are errors.
+address loaded from a literal pool in straight-line code. Unresolved targets are errors. A
+conditional register call (inside an IT block) counts its callee as if it were always taken: a
+call that returns leaves the depth unchanged on both paths. Other conditional calls are errors.
 `stack-paths` (lab/README.md) does not accept these images: their outlined epilogues raise SP
 above the piece's entry.
 
@@ -35,11 +37,27 @@ REGISTERS = [f"r{n}" for n in range(10)] + ["sl", "fp", "ip", "sp", "lr", "pc"]
 # A branch names its target last, after a register for cbz. Only mangled names hold no separator.
 TARGET = re.compile(r"(?:^|, )([0-9a-f]+) <[^ ,>]*>$")
 CONDITION = "eq|ne|cs|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le"
+# The condition of an IT block's "e" slots.
+INVERSE = dict(zip(CONDITION.split("|"), "ne eq cc cs pl mi vc vs ls hi lt ge le gt".split()))
 DISASSEMBLER = os.environ.get("RP1_OBJDUMP", "arm-none-eabi-objdump")
 
 
 class Unbounded(Exception):
     pass
+
+
+def it_slot(code, n):
+    """(index of the IT, condition) of the IT block that holds instruction n, or None."""
+    for back in range(1, 5):
+        if n - back < 0:
+            return None
+        _, op, args = code[n - back]
+        if re.fullmatch(r"it[te]{0,3}", op):
+            slots = "t" + op[2:]
+            if back > len(slots) or args not in INVERSE:
+                return None
+            return n - back, args if slots[back - 1] == "t" else INVERSE[args]
+    return None
 
 
 def register_count(args):
@@ -188,9 +206,10 @@ class Program:
         n = index[pc]
         _, op, args = code[n]
         following = code[n + 1][0] if n + 1 < len(code) else None
-        if re.fullmatch(rf"blx?(?:{CONDITION}|al)", op):
+        call = re.fullmatch(rf"blx?({CONDITION}|al)", op)
+        if call and not (op.startswith("blx") and args in REGISTERS and it_slot(code, n)):
             raise Unbounded(f"{function.name}: conditional call at {pc:#x}")
-        base = re.match(rf"(push|pop|bx|ldr|ldmia|add|sub)({CONDITION})$", op)
+        base = re.match(rf"(push|pop|bx|ldr|ldmia|add|sub|blx)({CONDITION})$", op)
         conditional = base and not (op in ("subs", "adds"))
         if conditional:
             op = base[1]
@@ -208,6 +227,7 @@ class Program:
         if op == "bx" and args != "lr":
             raise Unbounded(f"{function.name}: jump through a register at {pc:#x}")
         if op == "blx":
+            # literal_call accepts only unconditional calls; a conditional one must be the wake.
             indirect = self.literal_call(code, n)
             if indirect is None:
                 indirect = self.wake(function, code, n)
@@ -283,12 +303,16 @@ class Program:
         site = f"{function.name}: call through a register at {pc:#x}"
         if not HANDLER.match(function.name) or not self.waker_table:
             raise Unbounded(site)
+        call = it_slot(code, n) if code[n][1] != "blx" else None
         load = None
-        for _, op, args in reversed(code[:n]):
+        for back, (_, op, args) in enumerate(reversed(code[:n]), 1):
             if op.startswith(("b", "cb")) and not op.startswith(("bic", "bfi", "bfc")):
                 break
             if args.split(",")[0] == register:
-                load = re.match(rf"{register}, \[r\d+, #(4|8)\]$", args) if op == "ldr" else None
+                # Unconditional, or under the call's own condition in the call's IT block.
+                same_block = call is not None and op == f"ldr{call[1]}" and it_slot(code, n - back) == call
+                if op == "ldr" or same_block:
+                    load = re.match(rf"{register}, \[(?:r\d+|sl|fp|ip), #(4|8)\]$", args)
                 break
         if load is None:
             raise Unbounded(f"{site} is not a waker table slot")

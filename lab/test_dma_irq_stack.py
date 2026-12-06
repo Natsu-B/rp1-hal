@@ -80,8 +80,38 @@ class StackBoundTests(unittest.TestCase):
 
     def test_conditional_calls_inside_it_are_unbounded(self):
         for condition in ("eq", "al"):
-            for instruction in (f"bl{condition}\t20002000 <leaf>", f"blx{condition}\tr3"):
-                self.unbounded("conditional call", leaf(), framed(f"it\t{condition}", instruction))
+            self.unbounded("conditional call", leaf(), framed(f"it\t{condition}", f"bl{condition}\t20002000 <leaf>"))
+        # A conditional register call outside an IT block, or under IT AL.
+        self.unbounded("conditional call", leaf(), framed("blxeq\tr3"))
+        self.unbounded("conditional call", leaf(), framed("it\tal", "blxal\tr3"))
+        # Under IT, a register call that is not the waker site stays unresolved.
+        self.unbounded("through a register", leaf(), framed("it\teq", "blxeq\tr3"))
+
+    def test_a_conditional_wake_counts_its_callee(self):
+        def handler(*body):
+            return framed(*body, name="__rp1_p0_DMA")
+
+        site = ("cmp.w\tsl, #0", "ittt\tne", "ldrne.w\tr1, [sl, #4]", "movne\tr0, r2", "blxne\tr1")
+        program = Program("\n".join((leaf(), handler(*site))), {}, WAKER)
+        # The callee counts as if the call were always taken.
+        self.assertEqual(program.depth(ROOT)[0], 8 + 32)
+        self.assertEqual(len(program.wakes), 1)
+        reason = "through a register"
+        for bad in (
+            # The load under the other condition of the same block.
+            ("cmp.w\tsl, #0", "itte\tne", "movne\tr0, r2", "ldrne.w\tr1, [sl, #4]", "blxeq\tr1"),
+            # The load in an earlier IT block.
+            ("it\tne", "ldrne.w\tr1, [sl, #4]", "it\tne", "blxne\tr1"),
+            # A conditional load before an unconditional call.
+            ("it\tne", "ldrne.w\tr1, [sl, #4]", "blx\tr1"),
+            # Not a waker slot.
+            ("itt\tne", "ldrne.w\tr1, [sl, #0]", "blxne\tr1"),
+            ("itt\tne", "movne\tr1, sl", "blxne\tr1"),
+        ):
+            self.unbounded(reason, leaf(), handler(*bad), waker=WAKER)
+        # Only in the DMA handler, and only once.
+        self.unbounded(reason, leaf(), framed(*site), waker=WAKER)
+        self.unbounded(reason, leaf(), handler(*site, *site), waker=WAKER)
 
     def test_a_loop_must_restore_the_stack(self):
         self.assertEqual(depth(framed("bne.n\t20001002 <root+0x2>")), 8)
