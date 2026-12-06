@@ -6,11 +6,14 @@ STATIC
   `metadata`, the `[[shm]]` fields, `services.scmi.core` and `clock.authority` are enums that
   serialize to the same strings, so the declaration hash, the note and the images are
   unchanged. A value outside the allowed set, and `clock.authority = "linux"`, are refused
-  when the declaration is read, with the allowed values in the message.
+  when the declaration is read, with the allowed values in the message. The values are
+  strings only: a table such as `core = { proc0 = {} }` is refused.
 
   | Before | After |
   |---|---|
-  | `metadata::Shm::kind`, `core`, `direction`, `notify`, `overflow`, `placement`, `writer`, `linux_map`: `String` | `EndpointKind`, `CoreId`, `Direction`, `Notify`, `Overflow`, `Placement`, `BlockWriter`, `LinuxMap` |
+  | `metadata::Shm::kind: String`, `core: String` | `kind: EndpointKind`, `core: CoreId` |
+  | `metadata::Shm::direction`, `overflow`, `placement`, `writer`, `linux_map`: `Option<String>` | `Option<Direction>`, `Option<Overflow>`, `Option<Placement>`, `Option<BlockWriter>`, `Option<LinuxMap>` |
+  | `metadata::Shm::notify: Option<Directional<String>>` | `Option<Directional<Notify>>` |
   | `metadata::Scmi::core: Option<String>` | `Option<CoreId>` |
   | `metadata::Clock::authority: String` | `ClockAuthority` (`Rp1` only) |
   | `cargo_rp1::isram::{ISRAM_START, ISRAM_SIZE}` | `cargo_rp1::memory::{ISRAM, ISRAM_BYTES}` (also `DSRAM`, `IMAGE`, `within`) |
