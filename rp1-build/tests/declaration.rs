@@ -778,3 +778,70 @@ fn scmi_serving_core_and_its_refusals() {
         error(body, expected);
     }
 }
+
+/// Declaration values are strings. The manifest reader converts through `toml::Value`, where a
+/// single-key table such as `{ irq = {} }` would read as the unit variant; it is refused, at
+/// a scalar key and at each per-direction leaf, and an unknown string still names the
+/// allowed values.
+#[test]
+fn keyword_values_are_strings_in_the_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |rp1: &str| {
+        let path = dir.path().join("Cargo.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[package]\nname = \"fw\"\nversion = \"0.1.0\"\n\
+                 [package.metadata.rp1]\nstartup_doorbell = 25\n\
+                 [package.metadata.rp1.proc0]\nwait_timer = \"ALARM0\"\n\
+                 [package.metadata.rp1.proc1]\nhost_irq = true\ndoorbell = 27\n{rp1}"
+            ),
+        )
+        .unwrap();
+        rp1_build::declaration(&path)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    let rpc = |notify: &str| {
+        format!(
+            "[[package.metadata.rp1.shm]]\nname = \"ping\"\nkind = \"rpc\"\ncore = \"proc1\"\n\
+             message = \"u32\"\nreply = \"u32\"\ndepth = 4\nnotify = {notify}\n"
+        )
+    };
+    read("").unwrap();
+    read("[package.metadata.rp1.services]\nscmi = { core = \"proc0\" }\n").unwrap();
+    read(&rpc("{ dn = \"irq\", up = \"poll\" }")).unwrap();
+    for (rp1, expected) in [
+        (
+            "[package.metadata.rp1.services]\nscmi = { core = { proc0 = {} } }\n".to_string(),
+            "expected a string",
+        ),
+        (
+            "[package.metadata.rp1.services]\nscmi = { core = \"proc2\" }\n".to_string(),
+            "unknown variant `proc2`, expected `proc0` or `proc1`",
+        ),
+        (
+            rpc("{ irq = {} }"),
+            "unknown field `irq`, expected `dn` or `up`",
+        ),
+        (
+            rpc("\"irq\"").replace("kind = \"rpc\"", "kind = { rpc = {} }"),
+            "expected a string",
+        ),
+        (
+            rpc("{ dn = { irq = {} }, up = \"poll\" }"),
+            "expected a string",
+        ),
+        (
+            rpc("{ dn = \"irq\", up = { poll = {} } }"),
+            "expected a string",
+        ),
+        (
+            rpc("{ dn = \"doorbell\", up = \"poll\" }"),
+            "unknown variant `doorbell`, expected `poll` or `irq`",
+        ),
+    ] {
+        let e = read(&rp1).unwrap_err();
+        assert!(e.contains(expected), "{rp1}: {e}");
+    }
+}

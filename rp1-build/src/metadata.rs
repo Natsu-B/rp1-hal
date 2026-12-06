@@ -305,21 +305,56 @@ pub struct Shm {
     pub writer: Option<BlockWriter>,
     pub linux_map: Option<LinuxMap>,
 }
-/// `shm.kind`. A channel or RPC expands to two rings, `<name>-dn` and `<name>-up`.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum EndpointKind {
-    Ring,
-    Block,
-    Channel,
-    Rpc,
+/// Declares a declaration value that is one of a fixed set of strings. It is read from a TOML
+/// string only (serde's derive would also accept a single-key table such as `{ irq = {} }`), an
+/// unknown string is refused with serde's message naming the allowed values, and it is written
+/// back as the same string, so the declaration hash does not depend on the type.
+macro_rules! keyword {
+    ($(#[$meta:meta])* pub enum $name:ident { $($variant:ident = $text:literal,)+ }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum $name {
+            $($variant,)+
+        }
+        impl $name {
+            const NAMES: &'static [&'static str] = &[$($text),+];
+            /// The declaration's spelling.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)+
+                }
+            }
+        }
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                match String::deserialize(d)?.as_str() {
+                    $($text => Ok(Self::$variant),)+
+                    other => Err(serde::de::Error::unknown_variant(other, Self::NAMES)),
+                }
+            }
+        }
+    };
 }
-/// An RP1 core, as declarations name it (`"proc0"`, `"proc1"`).
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum CoreId {
-    Proc0,
-    Proc1,
+keyword! {
+    /// `shm.kind`. A channel or RPC expands to two rings, `<name>-dn` and `<name>-up`.
+    pub enum EndpointKind {
+        Ring = "ring",
+        Block = "block",
+        Channel = "channel",
+        Rpc = "rpc",
+    }
+}
+keyword! {
+    /// An RP1 core, as declarations name it (`"proc0"`, `"proc1"`).
+    pub enum CoreId {
+        Proc0 = "proc0",
+        Proc1 = "proc1",
+    }
 }
 impl CoreId {
     /// 0 for proc0, 1 for proc1.
@@ -332,44 +367,44 @@ impl CoreId {
 }
 impl std::fmt::Display for CoreId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "proc{}", self.index())
+        f.write_str(self.as_str())
     }
 }
-/// `shm.direction` of a ring.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum Direction {
-    Rp1ToLinux,
-    LinuxToRp1,
+keyword! {
+    /// `shm.direction` of a ring.
+    pub enum Direction {
+        Rp1ToLinux = "rp1-to-linux",
+        LinuxToRp1 = "linux-to-rp1",
+    }
 }
-/// `shm.notify` of a ring: whether the reader is woken by an interrupt or polls.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Notify {
-    Poll,
-    Irq,
+keyword! {
+    /// `shm.notify` of a ring: whether the reader is woken by an interrupt or polls.
+    pub enum Notify {
+        Poll = "poll",
+        Irq = "irq",
+    }
 }
-/// `shm.overflow` of a ring: what a push into a full ring does.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum Overflow {
-    Reject,
-    Overwrite,
+keyword! {
+    /// `shm.overflow` of a ring: what a push into a full ring does.
+    pub enum Overflow {
+        Reject = "reject",
+        Overwrite = "overwrite",
+    }
 }
-/// `shm.placement` of a ring. Rings live with their reader; placing them all in Linux memory
-/// is not implemented.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum Placement {
-    ReaderLocal,
+keyword! {
+    /// `shm.placement` of a ring. Rings live with their reader; placing them all in Linux
+    /// memory is not implemented.
+    pub enum Placement {
+        ReaderLocal = "reader-local",
+    }
 }
-/// `shm.writer` of a block.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum BlockWriter {
-    Rp1,
-    Linux,
-    Both,
+keyword! {
+    /// `shm.writer` of a block.
+    pub enum BlockWriter {
+        Rp1 = "rp1",
+        Linux = "linux",
+        Both = "both",
+    }
 }
 impl From<BlockWriter> for Writer {
     fn from(writer: BlockWriter) -> Self {
@@ -380,11 +415,11 @@ impl From<BlockWriter> for Writer {
         }
     }
 }
-/// `shm.linux_map`: how Linux maps the region. Cached mappings are not supported.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum LinuxMap {
-    Uncached,
+keyword! {
+    /// `shm.linux_map`: how Linux maps the region. Cached mappings are not supported.
+    pub enum LinuxMap {
+        Uncached = "uncached",
+    }
 }
 /// A setting shared by both directions, or set separately for each ring.
 #[derive(Clone, Debug, Serialize)]
