@@ -2,9 +2,10 @@
 
 STATIC
 
-- **Breaking. STATIC.** PIO DMA transfers are typed by direction. `try_start_to_pio` returns a
-  `PioTxTransfer`, `try_start_from_pio` a `PioTransfer`; the TX SM calls exist only on the
-  former, and `PioTransfer::from(tx)` drops them where one path handles both directions.
+- **Breaking. STATIC.** The TX SM controls of a PIO DMA transfer are typed. `try_start_to_pio`
+  returns a `PioTxTransfer`, which has them; `try_start_from_pio` returns a `PioTransfer`,
+  which does not. `PioTransfer` still holds either direction: `PioTransfer::from(tx)` drops
+  the TX controls where one path handles both.
 
   | Before | After |
   |---|---|
