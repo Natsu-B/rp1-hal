@@ -313,7 +313,7 @@ impl Rig {
                 EXCHANGE.command.store(1, Ordering::Release);
                 rp1_rt::send_event();
             }
-            let result = t.wait(&mut self.timer, end);
+            let result = t.blocking(&mut self.timer).wait_until(end);
             return Ok((result, tick()));
         }
         let waker = waker();
@@ -377,7 +377,8 @@ impl Rig {
             arm()?;
         } else if matches!(case, Case::Cancel) {
             let start = tick();
-            t.cancel_until(&mut self.timer, deadline())
+            t.blocking(&mut self.timer)
+                .cancel_until(deadline())
                 .map_err(|_| "cancel-stop")?;
             sample.stop = tick().wrapping_sub(start) + 1;
             retired()?;

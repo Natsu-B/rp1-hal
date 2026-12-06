@@ -148,7 +148,8 @@ trait Exercise {
 
 impl<const N: u8> Exercise for rp1::DmaChannel<N> {
     fn copy(&mut self, (src, dst): &mut Pair<'_>) -> Result<(), Error> {
-        self.copy_polling(src, dst, TIMEOUT)
+        self.polling()
+            .copy_until(src, dst, Deadline::after(TIMEOUT)?)
     }
 
     fn cancel(
@@ -198,7 +199,7 @@ fn timed_cancel<const N: u8>(
     let rechecked = first == Err(Error::Recovering);
     let decision = if rechecked {
         let end = Deadline::at(Instant::from_ticks(start + RECHECK_US));
-        transfer.cancel_until(wait, end)
+        transfer.blocking(wait).cancel_until(end)
     } else {
         first
     };
@@ -449,7 +450,7 @@ fn inject_bus_error(channel: &mut rp1::DmaChannel<6>, nonce: u32) -> Result<(), 
     // SAFETY: the destination occupies a private shared-SRAM static retired for the epoch.
     let dst = BusAddr::from_proc((&raw mut FAULT_DESTINATION) as usize)?;
     let mut transfer = unsafe { channel.start_raw(BusAddr(0xc0_6000_0000), dst, 16) }?;
-    let result = transfer.wait_polling(Deadline::after(STOP_LIMIT)?);
+    let result = transfer.polling().wait_until(Deadline::after(STOP_LIMIT)?);
     let latched = channel_read::<6>(ch::INTSTATUS);
     let (status, stopped) = match result {
         Err(Error::Bus(status)) => (status, 1),

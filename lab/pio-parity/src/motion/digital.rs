@@ -375,7 +375,8 @@ impl Bench {
             .try_start_to_pio(lease, &mut endpoint)
             .map_err(|_| "step_dma_arm")?;
         transfer
-            .wait(wait, deadline(1_000))
+            .blocking(wait)
+            .wait_until(deadline(1_000))
             .map_err(|_| "step_dma_wait")?;
         let prefill = transfer.tx_fifo_level();
         check(prefill == 3, "step_prefill")?;
@@ -495,8 +496,12 @@ impl Bench {
         let mut tb = dma1
             .try_start_to_pio(lease1, &mut b)
             .map_err(|_| "sync_arm1")?;
-        ta.wait(wait, deadline(1_000)).map_err(|_| "sync_wait0")?;
-        tb.wait(wait, deadline(1_000)).map_err(|_| "sync_wait1")?;
+        ta.blocking(wait)
+            .wait_until(deadline(1_000))
+            .map_err(|_| "sync_wait0")?;
+        tb.blocking(wait)
+            .wait_until(deadline(1_000))
+            .map_err(|_| "sync_wait1")?;
         let (pa, pb) = (ta.tx_fifo_level(), tb.tx_fifo_level());
         check((pa, pb) == (1, 1), "sync_prefill")?;
         let start = now();

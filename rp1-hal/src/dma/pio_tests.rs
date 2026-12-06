@@ -95,7 +95,11 @@ fn retained_pio_request_blocks_memory_dma() {
         Err(Error::Busy)
     ));
     assert_eq!(
-        channel.copy_polling(&mut src, &mut dst, crate::timer::Duration::millis(1)),
+        channel.polling().copy_until(
+            &mut src,
+            &mut dst,
+            crate::timer::Deadline::at(crate::timer::Instant::from_ticks(1))
+        ),
         Err(Error::Busy)
     );
     // A zero-length block makes the ungated path return before any MMIO.

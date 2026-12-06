@@ -118,7 +118,11 @@ pub fn sram(dma: &mut Dma) -> Result<(), Error> {
         }
         source.set_len(bytes)?;
         destination.set_len(bytes)?;
-        if let Err(error) = dma.ch0.copy_polling(&mut source, &mut destination, TIMEOUT) {
+        if let Err(error) =
+            dma.ch0
+                .polling()
+                .copy_until(&mut source, &mut destination, Deadline::after(TIMEOUT)?)
+        {
             log!(
                 "DMA_SRAM bytes={} rc=0x{:x} bad_bytes=0\nDMA_SRAM_FAIL\n",
                 bytes,
@@ -147,12 +151,16 @@ pub fn sram(dma: &mut Dma) -> Result<(), Error> {
         let t = now();
         for _ in 0..1000 {
             match slot {
-                0 => dma
-                    .ch0
-                    .copy_polling(&mut source, &mut destination, TIMEOUT)?,
-                1 => dma
-                    .ch2
-                    .copy_polling(&mut source, &mut destination, TIMEOUT)?,
+                0 => dma.ch0.polling().copy_until(
+                    &mut source,
+                    &mut destination,
+                    Deadline::after(TIMEOUT)?,
+                )?,
+                1 => dma.ch2.polling().copy_until(
+                    &mut source,
+                    &mut destination,
+                    Deadline::after(TIMEOUT)?,
+                )?,
                 _ => {
                     let s = source.as_slice().as_ptr().cast::<u32>();
                     let d = destination.as_mut_slice().as_mut_ptr().cast::<u32>();
@@ -187,7 +195,9 @@ fn repeat<const N: u8>(
     let t = now();
     for _ in 0..n {
         let end = Deadline::after(TIMEOUT)?;
-        unsafe { ch.start_raw(s, dst, bytes) }?.wait_polling(end)?;
+        unsafe { ch.start_raw(s, dst, bytes) }?
+            .polling()
+            .wait_until(end)?;
     }
     Ok(now().wrapping_sub(t))
 }
@@ -201,7 +211,9 @@ fn raw_copy<const N: u8>(
     let end = Deadline::after(TIMEOUT)?;
     // SAFETY: command 16 owns the SRAM sources and outbound reservation. It fences all
     // subsequent DMA commands on error. Successful readback is the experiment's remote check.
-    unsafe { channel.start_raw(src, dst, len) }?.wait_polling(end)
+    unsafe { channel.start_raw(src, dst, len) }?
+        .polling()
+        .wait_until(end)
 }
 
 /// Pre-generated SRAM-to-DDR copies on channel 1, with readback after each size.
@@ -465,8 +477,9 @@ fn abort(dma: &mut Dma, wait: &mut WaitTimer, data: *mut u32, atu: BusAddr) -> b
             let mut x = unsafe { dma.ch2.start_raw(src, dst, len) }?;
             // Explicit polling is used for this mid-transfer control's stimulus time.
             Timer::new().delay_polling(Duration::micros(delay))?;
-            x.cancel_until(wait, Deadline::after(Duration::micros(200))?)?;
-            Ok::<_, Error>(x.try_complete() == Some(Err(Error::Cancelled)))
+            x.blocking(wait)
+                .cancel_until(Deadline::after(Duration::micros(200))?)?;
+            Ok::<_, Error>(x.try_complete() == Err(Error::Cancelled))
         })();
         let how = match cancelled {
             Ok(true) => 1,

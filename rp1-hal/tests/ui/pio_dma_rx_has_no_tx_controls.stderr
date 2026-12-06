@@ -1,14 +1,10 @@
-error[E0599]: no method named `prefill_polling` found for struct `PioTransfer<'t, M>` in the current scope
-  --> tests/ui/pio_dma_rx_has_no_tx_controls.rs:15:22
+error[E0599]: no method named `prefill_until` found for struct `rp1_hal::dma::wait::Polling<'_, PioTransfer<'_, rp1_hal::dma::Polling<1, PioRequests>>>` in the current scope
+  --> tests/ui/pio_dma_rx_has_no_tx_controls.rs:15:32
    |
-15 |     let _ = transfer.prefill_polling(end);
-   |                      ^^^^^^^^^^^^^^^
+15 |     let _ = transfer.polling().prefill_until(end);
+   |                                ^^^^^^^^^^^^^ method not found in `rp1_hal::dma::wait::Polling<'_, PioTransfer<'_, rp1_hal::dma::Polling<1, PioRequests>>>`
    |
-help: there is a method `wait_polling` with a similar name
-   |
-15 -     let _ = transfer.prefill_polling(end);
-15 +     let _ = transfer.wait_polling(end);
-   |
+   = note: the method was found for `rp1_hal::dma::wait::Polling<'_, PioTxTransfer<'_, M>>`
 
 error[E0599]: no method named `start_sm` found for struct `PioTransfer<'t, M>` in the current scope
   --> tests/ui/pio_dma_rx_has_no_tx_controls.rs:16:22

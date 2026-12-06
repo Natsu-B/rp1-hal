@@ -18,6 +18,7 @@ use core::{
     task::{Context, Poll},
 };
 use rp1_hal::{
+    Try,
     dma::{BusAddr, Error, Lease, PioFifo, PioTransfer, PioTx, Transfer},
     pac::dw_axi_dmac::{
         BASE, ch, common,
@@ -615,7 +616,7 @@ impl<'a> Trial<'a> {
         let (result, waited) = match self.mode {
             Mode::Blocking => {
                 self.stimulus.handoff();
-                blocking(t.wait(self.wait, self.end))
+                blocking(t.blocking(self.wait).wait_until(self.end))
             }
             Mode::Async => async_wait(self.wait, self.end, channel, t.completed(), self.stimulus),
         };
@@ -640,7 +641,7 @@ impl<'a> Trial<'a> {
         let (result, waited) = match self.mode {
             Mode::Blocking => {
                 self.stimulus.handoff();
-                blocking(t.wait(self.wait, self.end))
+                blocking(t.blocking(self.wait).wait_until(self.end))
             }
             Mode::Async => async_wait(self.wait, self.end, channel, t.completed(), self.stimulus),
         };
@@ -1004,7 +1005,7 @@ impl Rig<'_> {
         let capture = observation.collect()?;
         check(entries == 1 && capture.notices[0] == 1, "late copy repend")?;
         let start = tick();
-        dma(late.wait(&mut self.wait, deadline()))?;
+        dma(late.blocking(&mut self.wait).wait_until(deadline()))?;
         let waited = tick().wrapping_sub(start);
         check(
             late.try_reclaim().is_ok_and(|r| r.is_ok()),
@@ -1023,21 +1024,21 @@ impl Rig<'_> {
         let fault_live = read(BASE + common::CHEN) & 0x80;
         let fault_entry = observe::fault_chen() & 0x80;
         let mut good = dma(normal.try_start(&mut src, &mut dst))?;
-        dma(good.wait(&mut self.wait, deadline()))?;
+        dma(good.blocking(&mut self.wait).wait_until(deadline()))?;
         check(
             good.try_reclaim().is_ok_and(|r| r.is_ok()),
             "concurrent copy retire",
         )?;
-        let mut result = None;
+        let mut result = Ok(Try::WouldBlock);
         check(
             until(500, || {
                 result = raw.try_complete();
-                result.is_some()
+                result != Ok(Try::WouldBlock)
             }),
             "concurrent fault retire",
         )?;
         check(
-            matches!(result, Some(Err(Error::Bus(bits))) if bits & int::SRC_DEC_ERR != 0),
+            matches!(result, Err(Error::Bus(bits)) if bits & int::SRC_DEC_ERR != 0),
             "concurrent fault status",
         )?;
         drop(raw);
@@ -1144,7 +1145,7 @@ impl Rig<'_> {
         let observation = observe::begin(1, 0, 0)?;
         let mut transfer = dma(channel.try_start_to_pio(&mut source, tx))?;
         check(read(BASE + common::CHEN) & 1 == 1, "held TX active")?;
-        let cancelled = transfer.cancel_until(&mut self.wait, deadline());
+        let cancelled = transfer.blocking(&mut self.wait).cancel_until(deadline());
         let terminal = transfer.terminal_status();
         if cancelled.is_ok() {
             check(
@@ -1383,8 +1384,8 @@ impl Rig<'_> {
                         waited
                     } else {
                         Stimulus::Pio.handoff();
-                        dma(t0.wait(&mut self.wait, end))?;
-                        dma(t1.wait(&mut self.wait, end))?;
+                        dma(t0.blocking(&mut self.wait).wait_until(end))?;
+                        dma(t1.blocking(&mut self.wait).wait_until(end))?;
                         Wait::now(false)
                     };
                     returned(end, 0, Some(dreq(0, false)))?;
@@ -1442,7 +1443,7 @@ impl Rig<'_> {
                         let future = t.completed();
                         async_wait(&mut self.wait, end, 0, future, Stimulus::None).0
                     } else {
-                        t.wait(&mut self.wait, end)
+                        t.blocking(&mut self.wait).wait_until(end)
                     };
                     let elapsed = Timer::new().now().ticks().wrapping_sub(start.ticks()) as u32;
                     counts.min_timeout = counts.min_timeout.min(elapsed.saturating_sub(1));
@@ -1502,7 +1503,7 @@ impl Rig<'_> {
                     acks += 1;
                     max = max.max(observe::cycles_between(start, stopped));
                 }
-                dma(t.wait(&mut self.wait, deadline()))?;
+                dma(t.blocking(&mut self.wait).wait_until(deadline()))?;
                 let reclaimed = t.try_reclaim().is_ok_and(|result| result.is_ok());
                 check(
                     reclaimed && retired(0) && dst.as_slice() == [1, 0, 0, 0],
@@ -1536,7 +1537,7 @@ impl Rig<'_> {
                 // The cancel's own recheck alarm is later than this limit.
                 let end = dma(Deadline::after(Duration::micros(WINDOW / 2)).map_err(Error::from))?;
                 let mut stopped = match mode {
-                    Mode::Blocking => t.cancel_until(&mut self.wait, deadline()),
+                    Mode::Blocking => t.blocking(&mut self.wait).cancel_until(deadline()),
                     Mode::Async => t.try_cancel(),
                 };
                 let mut waited = Wait::now(false);
@@ -1605,13 +1606,13 @@ impl Rig<'_> {
                     }
                     check(Timer::new().now() < limit.instant(), "TX stop")?;
                     let end = dma(Deadline::after(Duration::micros(40)).map_err(Error::from))?;
-                    let pending = t.try_complete().is_none();
+                    let pending = t.try_complete() == Ok(Try::WouldBlock);
                     let before = observe::deliveries(0);
                     let (result, mut waited) = if mode == Mode::Async {
                         let future = t.completed();
                         async_wait(&mut self.wait, end, 0, future, Stimulus::None)
                     } else {
-                        let result = t.wait(&mut self.wait, end);
+                        let result = t.blocking(&mut self.wait).wait_until(end);
                         (result, Wait::now(true))
                     };
                     let returned = Timer::new().now();
@@ -1700,7 +1701,7 @@ impl Rig<'_> {
                     async_wait(&mut self.wait, end, 7, future, Stimulus::Irq)
                 } else {
                     Stimulus::Irq.handoff();
-                    blocking(t.wait(&mut self.wait, end))
+                    blocking(t.blocking(&mut self.wait).wait_until(end))
                 };
                 check(
                     matches!(result, Err(Error::Bus(bits)) if bits & int::SRC_DEC_ERR != 0),

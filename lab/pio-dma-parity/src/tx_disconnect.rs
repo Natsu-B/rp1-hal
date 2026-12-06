@@ -427,7 +427,7 @@ impl Fixture {
                 check(preactive == 1, "pulse DMA in flight")?;
                 arm(up)?;
                 let before = tick();
-                let decision = transfer.cancel_until(wait, deadline(950));
+                let decision = transfer.blocking(wait).cancel_until(deadline(950));
                 let after = tick();
                 let trace = collect()?;
                 terminal = transfer.terminal_status();
@@ -496,7 +496,7 @@ fn cancel_restart(
     )?;
     let start = tick();
     dma_error(
-        transfer.cancel_until(wait, deadline(950)),
+        transfer.blocking(wait).cancel_until(deadline(950)),
         "restart DMA cancel",
     )?;
     let stop = tick();
@@ -558,7 +558,7 @@ fn restart_echo<'program, 'pio>(
         "restart reuse start",
     )?;
     dma_error(
-        transfer.wait_polling(deadline(COMPLETION)),
+        transfer.polling().wait_until(deadline(COMPLETION)),
         "restart reuse completion",
     )?;
     reclaim(transfer.into(), Ok(()))?;

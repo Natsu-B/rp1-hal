@@ -1,10 +1,10 @@
 error[E0308]: arguments to this method are incorrect
- --> tests/ui/dma_borrowed_copy.rs:4:21
+ --> tests/ui/dma_borrowed_copy.rs:4:31
   |
-4 |     let _ = channel.copy_polling(src, dst, Duration::millis(1));
-  |                     ^^^^^^^^^^^^ ---  --- expected `&mut Lease<'_>`, found `&mut [u8]`
-  |                                  |
-  |                                  expected `&mut Lease<'_>`, found `&mut [u8]`
+4 |     let _ = channel.polling().copy_until(src, dst, end);
+  |                               ^^^^^^^^^^ ---  --- expected `&mut Lease<'_>`, found `&mut [u8]`
+  |                                          |
+  |                                          expected `&mut Lease<'_>`, found `&mut [u8]`
   |
   = note: expected mutable reference `&mut Lease<'_>`
              found mutable reference `&mut [u8]`
@@ -13,5 +13,5 @@ error[E0308]: arguments to this method are incorrect
 note: method defined here
  --> src/dma.rs
   |
-  |     pub fn copy_polling(
-  |            ^^^^^^^^^^^^
+  |     pub fn copy_until(
+  |            ^^^^^^^^^^

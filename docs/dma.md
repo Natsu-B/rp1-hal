@@ -61,21 +61,30 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   shared-SRAM pool. A lease selects a range of one slot. Safe admission excludes ISRAM,
   DSRAM, peripherals, stack and the outbound window.
 - `try_start(&mut src, &mut dst)` borrows the channel and leases exclusively. An
-  admission error preserves both leases. `try_complete` observes once. `try_reclaim`
-  consumes the handle and returns the transfer outcome after quiescence and ACK. If
-  the proof is pending, it returns the handle for retry. Inspect the outcome before
+  admission error preserves both leases. `try_complete` observes once and returns
+  `Ok(Try::WouldBlock)` while no outcome is proven. `try_reclaim`
+  consumes the handle and returns `Ok(outcome)`, the transfer outcome
+  (`Result<(), Error>`), after quiescence and ACK. If
+  the proof is pending, it returns the handle in `Err` for retry. Inspect the outcome before
   using the destination. A cancelled transfer can write a prefix or the whole block.
-- On a `Polling` channel, `copy_polling(&mut src, &mut dst, duration)` and
-  `Transfer::wait_polling(end)` explicitly poll in thread mode. `wait_polling` uses
+- Waits go through two adaptors. `transfer.blocking(&mut wait_timer)` binds the wait
+  timer for `wait_until(end)` (IRQ channels only) and `cancel_until(end)` (either mode).
+  `transfer.polling()` gives `wait_until(end)` (`Polling` channels only), and on a
+  `PioTxTransfer` also `prefill_until(end)` (either mode). On a `Polling` channel,
+  `ch.polling().copy_until(&mut src, &mut dst, end)` and
+  `transfer.polling().wait_until(end)` explicitly poll in thread mode. All take
   an absolute `Deadline`. Completion already visible at that deadline wins.
-  An invalid deadline in `wait` or `wait_polling` reports `Wait(InvalidDeadline)`
+  An invalid deadline in either `wait_until` reports `Wait(InvalidDeadline)`
   before observing or stopping the transfer. The same handle can wait again.
-- `Timeout` means the same in `wait` and `wait_polling`, for SRAM, raw and PIO transfers.
+  A deadline that has already elapsed makes one final probe in `wait_until`, and
+  `cancel_until` still requests the stop and makes its final check. `copy_until` refuses
+  an elapsed deadline with `Timeout` before the block starts.
+- `Timeout` means the same in both `wait_until` forms, for SRAM, raw and PIO transfers.
   Nothing was stopped, the claims stay held, and the caller can wait again. If a fault
   or cancellation is waiting for its stop proof at the deadline, both return
   `Recovering` and keep the original error. Only `try_cancel`, `cancel_until`, a fault
-  or Drop request a stop. `copy_polling` never hands out its transfer, so it also
-  requests the stop on timeout.
+  or Drop request a stop. `copy_until` never hands out its transfer, so it also
+  requests the stop on a timeout after the start.
 - If a transfer is forgotten or dropped without a stop proof, both leases yield empty
   slices and reject new ranges and DMA admission. Dropping those leases preserves the
   claims. Use `is_quarantined` to inspect a lease after its borrow ends.
@@ -238,10 +247,10 @@ not show:
 
 **STATIC.** On either verified core, declaring DMA and `wait_timer` selects
 `Irq` channels by default. The generated controller owns the binding. Use
-`transfer.wait(&mut p.wait_timer, end)` for blocking completion or
+`transfer.blocking(&mut p.wait_timer).wait_until(end)` for blocking completion or
 `transfer.completed().await` for async completion.
 Set `irq = false` in the DMA declaration to use `Polling` channels with
-`wait_polling(end)`, including when the
+`transfer.polling().wait_until(end)`, including when the
 core needs a wait timer for another driver. A core that declares
 `irq = true` must also declare its wait timer. IRQ40 combines signals
 from all DMA channels. Declare DMA on one core, which owns the controller
@@ -277,10 +286,10 @@ IRQ40 instructions and a linked IRQ40 stack bound of 56 B.
 
 | Before | After |
 |---|---|
-| `ch.copy(&src, &mut dst, timeout)` | `ch.copy_polling(&mut src, &mut dst, duration)` with pool leases |
+| `ch.copy(&src, &mut dst, timeout)` | `ch.polling().copy_until(&mut src, &mut dst, end)` with pool leases (`copy_polling(.., duration)` before v0.3) |
 | Safe SRAM→DDR copies | Use `unsafe start_raw` with an independently managed remote mapping and drain proof |
 | `unsafe { ch.start(src, dst, len) }` | `try_start(&mut src, &mut dst)` for leases or `unsafe { ch.start_raw(src, dst, len) }` for caller-managed ranges |
-| `Transfer::poll`, `Transfer::wait` | `try_complete`, `wait_polling(end)` |
+| `Transfer::poll`, `Transfer::wait` | `try_complete`, `polling().wait_until(end)` |
 | `transfer.cancel()`, `dma::Stopped` and blocking Drop | `try_cancel` or timer-backed `cancel_until`. `try_reclaim` ends the borrow after a proven stop. Drop makes a bounded stop attempt. |
 | Exhaustive matches on `dma::Error` | Include a fallback arm for the `#[non_exhaustive]` error type |
 | `Dma::free()` (removed in PR 1a) | `channels.try_free()` or `channels.free_until(&mut wait, end)` after assembling the declared set |
@@ -289,13 +298,15 @@ With an explicit polling declaration (`irq = false`) and initialized clocks, a l
 copy uses the generated pool and retains the channel set for further operations.
 
 ```rust
-use rp1_hal::timer::Duration;
+use rp1_hal::timer::{Deadline, Duration};
 
 let mut dma = p.dma.init(&clocks)?;
 let pool = p.dma_pool;
 let [mut src, mut dst] = pool.leases(1024)?;
 src.as_mut_slice().fill(0x5a);
-dma.ch2.copy_polling(&mut src, &mut dst, Duration::millis(10))?;
+dma.ch2
+    .polling()
+    .copy_until(&mut src, &mut dst, Deadline::after(Duration::millis(10))?)?;
 assert_eq!(src.as_slice(), dst.as_slice());
 ```
 
@@ -312,8 +323,9 @@ and contain a whole number of 32-bit words.
 let mut dma = p.dma.init(&clocks)?;
 let mut rx = rx.into_dma();
 let mut transfer = dma.ch0.try_start_from_pio(&mut rx, &mut dst)?;
-if transfer.wait(&mut p.wait_timer, end) == Err(Error::Timeout) {
-    let _ = transfer.cancel_until(&mut p.wait_timer, cancel_end);
+let mut waits = transfer.blocking(&mut p.wait_timer);
+if waits.wait_until(end) == Err(Error::Timeout) {
+    let _ = waits.cancel_until(cancel_end);
 }
 match transfer.try_reclaim() {
     Ok(Ok(())) => consume(dst.as_slice()),
@@ -323,7 +335,7 @@ match transfer.try_reclaim() {
 ```
 
 The send path uses `try_start_to_pio(&mut src, &mut tx)` with a reserved TX FIFO. It returns a
-`PioTxTransfer`, which adds the TX SM controls (`prefill_polling`, `start_sm`,
+`PioTxTransfer`, which adds the TX SM controls (`polling().prefill_until`, `start_sm`,
 `sync_start`, `tx_fifo_level`, `tx_drain`) to the `PioTransfer` operations; an RX
 transfer is a plain `PioTransfer` and has no such calls. `PioTransfer::from(tx)` gives up the
 controls where one code path handles both directions. Like rp-hal's
@@ -386,7 +398,7 @@ cannot follow a call, so attributes fix what would otherwise depend on the plann
 Fault, stop and cancellation paths stay in shared SRAM. The lab reports the times of
 this placement and makes no claim against another one.
 
-`try_complete` returns `None` while proof is pending, including after a stop
+`try_complete` returns `Ok(Try::WouldBlock)` while proof is pending, including after a stop
 request. **STATIC.** After normal TX request retirement, `try_reclaim` can
 return the endpoints while the SM still consumes queued words. Verify waveform
 completion separately. Reclaiming a cancelled or failed TX clears the TX FIFO
@@ -403,7 +415,7 @@ A full TX FIFO usually needs repeated drain steps and stays quarantined on
 drop. Use `cancel_until` and reclaim explicitly when reuse is required.
 If the transfer was forgotten, call `PioTx::stop()` to halt the still-owned SM.
 
-`wait` and `wait_polling` both cover the payload and the request retirement
+Both `wait_until` forms cover the payload and the request retirement
 before `end`. `Timeout` in either phase does not halt the TX SM. Use
 `cancel_until` to halt it. A fault halts it, and an unproven stop then returns
 `Recovering`. A full TX FIFO can need several `cancel_until` drain steps.

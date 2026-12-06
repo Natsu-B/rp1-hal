@@ -867,6 +867,34 @@ fn an_invalid_raw_irq_wait_deadline_cannot_consume_visible_done() {
 }
 
 #[test]
+fn a_copy_refuses_an_elapsed_deadline_before_the_block_starts() {
+    let mut io = running();
+    let pool = pool::fake_pool::<2>();
+    let [mut src, mut dst] = pool.leases(64).unwrap();
+    let mut channel = channel::<2>();
+    let now = read_instant(&mut io);
+    for (end, error) in [
+        (
+            Deadline::after_ticks(now, 0).unwrap(),
+            timer::Error::Timeout,
+        ),
+        (
+            Deadline::at(timer::Instant::from_ticks(now.ticks() + (1 << 40))),
+            timer::Error::InvalidDeadline,
+        ),
+    ] {
+        let before = io.writes.len();
+        assert_eq!(
+            copy_accepted::<Polling<1>>(&mut io, 2, &mut channel.state, &mut src, &mut dst, end),
+            Err(error.into())
+        );
+        assert_eq!(&io.writes[before..], &[]);
+        assert_eq!(channel.state, State::Idle);
+        assert!(!src.is_quarantined() && !dst.is_quarantined());
+    }
+}
+
+#[test]
 fn a_polling_timeout_keeps_the_copy_running_and_its_leases_claimed() {
     for complete in [true, false] {
         let mut io = running();

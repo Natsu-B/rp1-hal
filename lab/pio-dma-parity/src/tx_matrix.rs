@@ -166,7 +166,7 @@ fn abort<'p, 'io, const SM: u8>(
     let mut endpoint = tx.into_dma(sm);
     let mut transfer = dma_error(dma.start(full, lease, &mut endpoint), "TX reuse start")?;
     dma_error(
-        transfer.wait_polling(deadline(COMPLETION)),
+        transfer.polling().wait_until(deadline(COMPLETION)),
         "TX reuse completion",
     )?;
     reclaim(transfer.into(), Ok(()))?;
@@ -267,7 +267,7 @@ impl Sample {
         )?;
         let end = deadline(950);
         let start = tick();
-        let result = transfer.cancel_until(wait, end);
+        let result = transfer.blocking(wait).cancel_until(end);
         let stop = tick();
         let terminal = transfer.terminal_status();
         let drain = transfer.tx_drain();

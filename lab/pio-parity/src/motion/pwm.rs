@@ -187,10 +187,11 @@ fn measure(
             let mut transfer = dma
                 .try_start_from_pio(&mut fifo, lease)
                 .map_err(|_| "pwm_dma_arm")?;
-            let waited = transfer.wait(wait, deadline(1_003 * us));
+            let waited = transfer.blocking(wait).wait_until(deadline(1_003 * us));
             if waited.is_err() {
                 transfer
-                    .cancel_until(wait, deadline(1_000))
+                    .blocking(wait)
+                    .cancel_until(deadline(1_000))
                     .map_err(|_| "pwm_dma_quarantine")?;
             }
             let outcome = transfer.try_reclaim().map_err(|_| "pwm_dma_reclaim")?;

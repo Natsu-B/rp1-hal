@@ -102,9 +102,9 @@ Reclaim the transfer before using either reserved FIFO. TX `try_into_inner`
 returns the FIFO and stopped SM together after retirement.
 
 **STATIC.** For a short command list that fits the stopped SM's FIFO, arm
-the DMA transfer, use its IRQ-backed `wait` to prefill, then call
+the DMA transfer, use its IRQ-backed `blocking(timer).wait_until` to prefill, then call
 `transfer.start_sm()` before reclamation. For longer transfers, use
-`transfer.prefill_polling(end)` to wait for the first queued TX word, then
+`transfer.polling().prefill_until(end)` to wait for the first queued TX word, then
 start while DMA continues feeding the FIFO. Use `tx_fifo_level()` when a
 specific fill level matters. `PioTxTransfer::sync_start(&mut [&mut a, &mut b])`
 validates two to four DMA-owned TX SMs and enables them with one divider
@@ -132,13 +132,13 @@ enable it.
 `Recovering` leaves the channel, lease and SM quarantined while proof is
 pending. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
 
-**STATIC · IRQ40.** `wait` of `PioTransfer` and `PioTxTransfer` uses the owning core's IRQ
+**STATIC · IRQ40.** `blocking(timer).wait_until` of `PioTransfer` and `PioTxTransfer` uses the owning core's IRQ
 capability and a dedicated wait timer. `completed` is its async
 form. Both cover payload completion and PIO request retirement. `Timeout`
 retains the transfer for another wait or cancellation. Reclamation still
 requires stop proof and request retirement.
 DMA with a same-core wait timer uses IRQ40 by default on its declaring core.
-Use `wait_polling` for explicit polling. [IRQ40 completion](dma.md#irq40-completion)
+Use `polling().wait_until` for explicit polling. [IRQ40 completion](dma.md#irq40-completion)
 
 **HW · 2026-11-29.** With GPIO12 driving a high pulse and GPIO22 observing,
 the default pull-down brought the input low within 13 µs of pad isolation.

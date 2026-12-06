@@ -595,7 +595,7 @@ fn exchange(
         )?;
         check(received == n, "TX contents or count")?;
     }
-    dma_error(transfer.wait_polling(end), "wait complete")?;
+    dma_error(transfer.polling().wait_until(end), "wait complete")?;
     let done = Sample {
         start,
         stop: tick(),
@@ -795,7 +795,7 @@ fn complete_reuse(
 ) -> Checked<()> {
     check(tx.write(word(seed, 0)), "reuse write")?;
     dma_error(
-        transfer.wait_polling(deadline(COMPLETION)),
+        transfer.polling().wait_until(deadline(COMPLETION)),
         "reused channel completion",
     )?;
     reclaim(transfer, Ok(()))
@@ -824,7 +824,7 @@ fn cancel_probe(
     until(|| level(sm, false) <= 4, WINDOW)?;
     let end = deadline(900);
     let start = tick();
-    dma_error(transfer.cancel_until(wait, end), "abort stop")?;
+    dma_error(transfer.blocking(wait).cancel_until(end), "abort stop")?;
     let sample = Sample {
         start,
         stop: tick(),
@@ -871,7 +871,7 @@ fn quarantine<const SM: u8>(
     )?;
     let end = deadline(900);
     let start = tick();
-    let decision = transfer.cancel_until(wait, end);
+    let decision = transfer.blocking(wait).cancel_until(end);
     let stop = tick();
     until(|| elapsed(start, tick()) > WINDOW, WINDOW + 2)?;
     let observed = tick();
