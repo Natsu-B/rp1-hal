@@ -2532,17 +2532,28 @@ mod tests {
         let mut old_type = rp1_build::wire::elf_note(&desc);
         old_type[8..12].copy_from_slice(&0x5250_3102u32.to_le_bytes());
         let error = descriptor(&old_type).unwrap_err().to_string();
-        assert!(
-            error.contains("ELF type 0x52503102, descriptor version 3"),
-            "{error}"
+        assert_eq!(
+            error,
+            "unsupported RP1 note: the ELF note has type 0x52503102, this reader reads \
+             0x52503103: rebuild the firmware with this tree"
         );
         let mut old_version = rp1_build::wire::elf_note(&desc);
         old_version[24..26].copy_from_slice(&2u16.to_le_bytes());
         let error = descriptor(&old_version).unwrap_err().to_string();
-        assert!(
-            error.contains("ELF type 0x52503103, descriptor version 2"),
-            "{error}"
+        assert_eq!(
+            error,
+            "unsupported RP1 note: the note descriptor has version 2, this reader reads 3: \
+             rebuild the firmware with this tree"
         );
+        // An unsupported type with an empty descriptor reports no version.
+        let mut empty = rp1_build::wire::elf_note(&[]);
+        empty[8..12].copy_from_slice(&0x5250_3102u32.to_le_bytes());
+        let error = descriptor(&empty).unwrap_err().to_string();
+        assert!(!error.contains("version"), "{error}");
+        let error = descriptor(&rp1_build::wire::elf_note(&desc[..8]))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "invalid RP1 note: the note header is malformed");
 
         let area = Note::parse(&desc)
             .unwrap()
