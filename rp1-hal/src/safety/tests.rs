@@ -911,10 +911,28 @@ mod probed {
         assert!(masked < unmasking);
         assert_eq!(events.iter().filter(|e| **e == Event::Masked).count(), 1);
         assert_eq!(events.iter().filter(|e| **e == Event::Unmasking).count(), 1);
-        let run = Event::Stored(EN.ctrl(), EN.run_ctrl());
-        let at = events.iter().position(|e| *e == run).unwrap();
-        assert!(masked < at && at < unmasking);
-        assert_eq!(events[at + 1], Event::Accessed);
+        // The whole window, as lab/safe-outputs counts it (RELEASE_ACCESSES = 11, EN's RUN
+        // store at access 5): each callback pinned, so a skipped one moves every later stop.
+        use Event::{Accessed as A, Masked as M, Stored, Unmasking as U};
+        let window = [
+            M,
+            A, // m2: latch 0
+            A, // latch 1
+            Stored(MOTOR.ctrl(), MOTOR.run_ctrl()),
+            A,
+            A, // its readback
+            Stored(EN.ctrl(), EN.run_ctrl()),
+            A,
+            A, // its readback
+            A, // m3: DSB
+            A, // m4: latch 0
+            A, // latch 1
+            A, // core 0 state
+            A, // core 1 state
+            U,
+        ];
+        assert_eq!(events[masked..=unmasking], window);
+        assert_eq!(window.iter().filter(|e| **e == A).count(), 11);
         for (i, e) in events.iter().enumerate() {
             if matches!(e, Event::Stored(..)) {
                 assert_eq!(events[i + 1], Event::Accessed);
