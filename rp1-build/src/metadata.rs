@@ -212,7 +212,7 @@ impl Services {
 #[serde(default, deny_unknown_fields)]
 pub struct Scmi {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub core: Option<String>,
+    pub core: Option<CoreId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<u8>,
 }
@@ -291,22 +291,103 @@ pub use crate::declaration::{
 #[serde(deny_unknown_fields)]
 pub struct Shm {
     pub name: String,
-    pub kind: String,
-    pub core: String,
+    pub kind: EndpointKind,
+    pub core: CoreId,
     pub message: Option<String>,
     pub reply: Option<String>,
     #[serde(rename = "type")]
     pub block_type: Option<String>,
-    pub direction: Option<String>,
+    pub direction: Option<Direction>,
     pub depth: Option<Directional<u32>>,
-    pub notify: Option<Directional<String>>,
-    pub overflow: Option<String>,
-    pub placement: Option<String>,
-    pub writer: Option<String>,
-    pub linux_map: Option<String>,
+    pub notify: Option<Directional<Notify>>,
+    pub overflow: Option<Overflow>,
+    pub placement: Option<Placement>,
+    pub writer: Option<BlockWriter>,
+    pub linux_map: Option<LinuxMap>,
+}
+/// `shm.kind`. A channel or RPC expands to two rings, `<name>-dn` and `<name>-up`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EndpointKind {
+    Ring,
+    Block,
+    Channel,
+    Rpc,
+}
+/// An RP1 core, as declarations name it (`"proc0"`, `"proc1"`).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CoreId {
+    Proc0,
+    Proc1,
+}
+impl CoreId {
+    /// 0 for proc0, 1 for proc1.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Proc0 => 0,
+            Self::Proc1 => 1,
+        }
+    }
+}
+impl std::fmt::Display for CoreId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "proc{}", self.index())
+    }
+}
+/// `shm.direction` of a ring.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Direction {
+    Rp1ToLinux,
+    LinuxToRp1,
+}
+/// `shm.notify` of a ring: whether the reader is woken by an interrupt or polls.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Notify {
+    Poll,
+    Irq,
+}
+/// `shm.overflow` of a ring: what a push into a full ring does.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Overflow {
+    Reject,
+    Overwrite,
+}
+/// `shm.placement` of a ring. Rings live with their reader; placing them all in Linux memory
+/// is not implemented.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Placement {
+    ReaderLocal,
+}
+/// `shm.writer` of a block.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockWriter {
+    Rp1,
+    Linux,
+    Both,
+}
+impl From<BlockWriter> for Writer {
+    fn from(writer: BlockWriter) -> Self {
+        match writer {
+            BlockWriter::Rp1 => Self::Rp1,
+            BlockWriter::Linux => Self::Linux,
+            BlockWriter::Both => Self::Both,
+        }
+    }
+}
+/// `shm.linux_map`: how Linux maps the region. Cached mappings are not supported.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LinuxMap {
+    Uncached,
 }
 /// A setting shared by both directions, or set separately for each ring.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum Directional<T> {
     Shared(T),
@@ -318,6 +399,21 @@ pub enum Directional<T> {
 pub struct Directions<T> {
     pub dn: T,
     pub up: T,
+}
+
+/// A table is the per-direction form; anything else is the one value for both rings, so an
+/// invalid value is reported with the error of `T` (which names the allowed values).
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Directional<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let value = toml::Value::deserialize(d)?;
+        if value.is_table() {
+            value.try_into().map(Self::PerDirection)
+        } else {
+            value.try_into().map(Self::Shared)
+        }
+        .map_err(D::Error::custom)
+    }
 }
 
 impl<T> Directional<T> {
@@ -347,10 +443,10 @@ const PAIR_NAME_MAX: usize = SHM_NAME_MAX - "-dn".len();
 
 impl Shm {
     fn pair(&self) -> Option<Pair> {
-        match self.kind.as_str() {
-            "channel" => Some(Pair::Channel),
-            "rpc" => Some(Pair::Rpc),
-            _ => None,
+        match self.kind {
+            EndpointKind::Channel => Some(Pair::Channel),
+            EndpointKind::Rpc => Some(Pair::Rpc),
+            EndpointKind::Ring | EndpointKind::Block => None,
         }
     }
 
@@ -386,13 +482,13 @@ impl Shm {
         let (dn, up) = depth.pair();
         let (dn_notify, up_notify) = self.notify.as_ref().map_or((None, None), |n| {
             let (dn, up) = n.pair();
-            (Some(dn.clone()), Some(up.clone()))
+            (Some(*dn), Some(*up))
         });
-        let ring = |suffix, direction: &str, message: &String, depth, notify: Option<String>| {
+        let ring = |suffix, direction, message: &String, depth, notify: Option<Notify>| {
             Cow::Owned(Shm {
                 name: format!("{}-{suffix}", self.name),
-                kind: "ring".into(),
-                direction: Some(direction.into()),
+                kind: EndpointKind::Ring,
+                direction: Some(direction),
                 message: Some(message.clone()),
                 reply: None,
                 depth: Some(Directional::Shared(depth)),
@@ -401,15 +497,15 @@ impl Shm {
             })
         };
         Ok(vec![
-            ring("dn", "linux-to-rp1", message, *dn, dn_notify),
-            ring("up", "rp1-to-linux", reply, *up, up_notify),
+            ring("dn", Direction::LinuxToRp1, message, *dn, dn_notify),
+            ring("up", Direction::Rp1ToLinux, reply, *up, up_notify),
         ])
     }
 
     fn uses_credit(&self, rpc: bool) -> bool {
         rp1_proto::shm::wake::uses_credit(
-            self.notify() == Some("irq"),
-            self.overflow.as_deref() == Some("overwrite"),
+            self.notify() == Some(Notify::Irq),
+            self.overflow == Some(Overflow::Overwrite),
             rpc,
         )
     }
@@ -418,11 +514,8 @@ impl Shm {
         self.depth.as_ref().and_then(Directional::shared).copied()
     }
 
-    fn notify(&self) -> Option<&str> {
-        self.notify
-            .as_ref()
-            .and_then(Directional::shared)
-            .map(String::as_str)
+    fn notify(&self) -> Option<Notify> {
+        self.notify.as_ref().and_then(Directional::shared).copied()
     }
 }
 
@@ -583,10 +676,11 @@ impl Declaration {
     }
     /// The core that serves SCMI: 0 (the default) or 1.
     pub fn scmi_core(&self) -> usize {
-        match self.services.scmi.as_ref().and_then(|s| s.core.as_deref()) {
-            Some("proc1") => 1,
-            _ => 0,
-        }
+        self.services
+            .scmi
+            .as_ref()
+            .and_then(|s| s.core)
+            .map_or(0, CoreId::index)
     }
     /// The priority of the SCMI line: 6 (the default) or 7.
     pub fn scmi_priority(&self) -> u8 {
@@ -612,14 +706,6 @@ impl Declaration {
         let Some(scmi) = &self.services.scmi else {
             return Ok(());
         };
-        if let Some(core) = scmi.core.as_deref()
-            && !matches!(core, "proc0" | "proc1")
-        {
-            return Err(format!(
-                "E0: services.scmi.core must be \"proc0\" or \"proc1\", not {core:?}"
-            )
-            .into());
-        }
         if let Some(priority) = scmi.priority
             && !matches!(priority, 6 | 7)
         {
@@ -706,12 +792,6 @@ impl Declaration {
                     format!("shm name {} is reserved for a built-in UIO node", r.name).into(),
                 );
             }
-            if !matches!(r.core.as_str(), "proc0" | "proc1") {
-                return Err("invalid shm core".into());
-            }
-            if r.linux_map.as_deref().is_some_and(|m| m != "uncached") {
-                return Err("cached mmap is not supported in v0.1".into());
-            }
             let regions = self.expand_regions(r)?;
             region_count += regions.len();
             if region_count > 64 {
@@ -730,8 +810,8 @@ impl Declaration {
         let mut regions = endpoint.expand()?;
         if self.has_link_wake() {
             for r in &mut regions {
-                if r.kind == "ring" && r.notify.is_none() {
-                    r.to_mut().notify = Some(Directional::Shared("irq".into()));
+                if r.kind == EndpointKind::Ring && r.notify.is_none() {
+                    r.to_mut().notify = Some(Directional::Shared(Notify::Irq));
                 }
             }
         }
@@ -739,15 +819,12 @@ impl Declaration {
     }
 
     fn validate_region(&self, r: &Shm, rpc: bool) -> Result<()> {
-        match r.kind.as_str() {
-            "ring" => {
+        match r.kind {
+            EndpointKind::Ring => {
                 if r.message.is_none()
                     || r.block_type.is_some()
                     || r.writer.is_some()
-                    || !matches!(
-                        r.direction.as_deref(),
-                        Some("rp1-to-linux" | "linux-to-rp1")
-                    )
+                    || r.direction.is_none()
                 {
                     return Err("ring requires message and direction; no type or writer".into());
                 }
@@ -757,24 +834,14 @@ impl Declaration {
                 {
                     return Err("ring depth must be a power of two <= 2^30".into());
                 }
-                if r.overflow
-                    .as_deref()
-                    .is_some_and(|s| !matches!(s, "reject" | "overwrite"))
-                {
-                    return Err("invalid overflow".into());
-                }
-                if r.placement.as_deref().is_some_and(|s| s != "reader-local") {
-                    return Err("placement=linux is unimplemented".into());
-                }
                 match r.notify() {
-                    None | Some("poll") => {}
+                    None | Some(Notify::Poll) => {}
                     // RP1 -> Linux: the producing core raises `rp1:irq`, so it must own the
                     // host interrupt. Linux -> RP1: Linux raises the owning core's doorbell.
-                    Some("irq") => {
-                        let owner = if r.core == "proc0" {
-                            &self.proc0
-                        } else {
-                            &self.proc1
+                    Some(Notify::Irq) => {
+                        let owner = match r.core {
+                            CoreId::Proc0 => &self.proc0,
+                            CoreId::Proc1 => &self.proc1,
                         };
                         let credit = self.credit_wake() && r.uses_credit(rpc);
                         if credit && (!owner.host_irq || owner.doorbell.is_none()) {
@@ -783,7 +850,7 @@ impl Declaration {
                                 r.name, r.core, r.core
                             ).into());
                         }
-                        if r.direction.as_deref() == Some("rp1-to-linux") && !owner.host_irq {
+                        if r.direction == Some(Direction::Rp1ToLinux) && !owner.host_irq {
                             return Err(format!(
                                 "notify=irq on ring {} requires {}.host_irq = true \
                                      (the producing core raises rp1:irq)",
@@ -791,9 +858,7 @@ impl Declaration {
                             )
                             .into());
                         }
-                        if r.direction.as_deref() == Some("linux-to-rp1")
-                            && owner.doorbell.is_none()
-                        {
+                        if r.direction == Some(Direction::LinuxToRp1) && owner.doorbell.is_none() {
                             return Err(format!(
                                 "notify=irq on ring {} requires {}.doorbell \
                                      (Linux raises the reading core's doorbell)",
@@ -802,10 +867,9 @@ impl Declaration {
                             .into());
                         }
                     }
-                    Some(_) => return Err("invalid notify (poll or irq)".into()),
                 }
             }
-            "block" => {
+            EndpointKind::Block => {
                 if r.block_type.is_none()
                     || r.message.is_some()
                     || r.direction.is_some()
@@ -813,14 +877,17 @@ impl Declaration {
                     || r.notify.is_some()
                     || r.overflow.is_some()
                     || r.placement.is_some()
-                    || !matches!(r.writer.as_deref(), Some("rp1" | "linux" | "both"))
+                    || r.writer.is_none()
                 {
                     return Err(
                         "block requires type and writer; ring-only fields are forbidden".into(),
                     );
                 }
             }
-            _ => return Err("shm kind must be ring, block, channel or rpc".into()),
+            // `expand` turned these into their two rings.
+            EndpointKind::Channel | EndpointKind::Rpc => {
+                unreachable!("channel and rpc are expanded into rings")
+            }
         }
         Ok(())
     }
@@ -854,21 +921,21 @@ impl Declaration {
                 let ty=*self.types.get(name).ok_or_else(||format!("type {name} missing: use configure_with_types and register TypeInfo::of::<T>() in build.rs"))?;
                 if ty.size == 0
                     || ty.size > rp1_proto::SHM_MAX as usize - 8
-                    || (r.kind == "ring" && ty.size > 65535)
+                    || (r.kind == EndpointKind::Ring && ty.size > 65535)
                 {
                     return Err("invalid message size (ring <= 65535, block < 16 MiB)".into());
                 }
                 let slot = 8usize
                     .checked_add(align(ty.size, 8))
                     .ok_or("slot overflow")?;
-                let (ddr_len, sram_len) = if r.kind == "block" {
+                let (ddr_len, sram_len) = if r.kind == EndpointKind::Block {
                     (slot, 0)
                 } else {
                     let body = (r.depth().unwrap() as usize)
                         .checked_mul(slot)
                         .and_then(|n| n.checked_add(128))
                         .ok_or("ring size overflow")?;
-                    if r.direction.as_deref() == Some("rp1-to-linux") {
+                    if r.direction == Some(Direction::Rp1ToLinux) {
                         (body, 128)
                     } else {
                         (128, body)
@@ -923,32 +990,26 @@ impl Declaration {
 impl Region<'_> {
     pub(crate) fn receives_doorbell(&self, core: u8, credit: bool) -> bool {
         self.core() == core + 1
-            && self.spec.notify() == Some("irq")
-            && (self.spec.direction.as_deref() == Some("linux-to-rp1")
+            && self.spec.notify() == Some(Notify::Irq)
+            && (self.spec.direction == Some(Direction::LinuxToRp1)
                 || (credit && self.spec.uses_credit(self.rpc)))
     }
 
     pub(crate) fn wire(&self) -> Result<ShmRegion<'_>> {
         let spec = &self.spec;
-        let kind = match (spec.direction.as_deref(), spec.writer.as_deref()) {
-            (Some("rp1-to-linux"), _) => ShmKind::RingToLinux,
-            (Some("linux-to-rp1"), _) => ShmKind::RingToRp1,
-            (_, Some("rp1")) => ShmKind::Block {
-                writer: Writer::Rp1,
+        let kind = match (spec.direction, spec.writer) {
+            (Some(Direction::Rp1ToLinux), _) => ShmKind::RingToLinux,
+            (Some(Direction::LinuxToRp1), _) => ShmKind::RingToRp1,
+            (None, Some(writer)) => ShmKind::Block {
+                writer: writer.into(),
             },
-            (_, Some("linux")) => ShmKind::Block {
-                writer: Writer::Linux,
-            },
-            (_, Some("both")) => ShmKind::Block {
-                writer: Writer::Both,
-            },
-            _ => return Err("invalid SHM direction or writer".into()),
+            (None, None) => return Err("invalid SHM direction or writer".into()),
         };
         Ok(ShmRegion {
             kind,
             core: self.core(),
-            notify_irq: spec.notify() == Some("irq"),
-            overwrite: spec.overflow.as_deref() == Some("overwrite"),
+            notify_irq: spec.notify() == Some(Notify::Irq),
+            overwrite: spec.overflow == Some(Overflow::Overwrite),
             ddr_offset: self.ddr_offset,
             ddr_len: self.ddr_len,
             sram_offset: self.sram_offset,
@@ -966,6 +1027,6 @@ impl Region<'_> {
     }
 
     pub(crate) fn core(&self) -> u8 {
-        if self.spec.core == "proc0" { 1 } else { 2 }
+        self.spec.core.index() as u8 + 1
     }
 }

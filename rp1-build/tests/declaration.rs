@@ -730,7 +730,7 @@ fn scmi_serving_core_and_its_refusals() {
         ),
         (
             "[services]\nscmi={core='proc2'}",
-            &["E0", "services.scmi.core must be \"proc0\" or \"proc1\""],
+            &["unknown variant `proc2`, expected `proc0` or `proc1`"],
         ),
         (
             "[services]\nscmi={core='proc1'}",

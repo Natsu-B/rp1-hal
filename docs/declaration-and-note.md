@@ -356,11 +356,11 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
 | E5 | 必須信号の欠落、`gpio_irq` が `gpio` に無い | `proc1.spi0 needs sck, mosi, miso` / `gpio_irq 27 is not in proc1.gpio` |
 | E6 | 環境変数 `RP1_BOARD_DTB` があり、その DTB（config.txt の overlay を当てたもの）で起動時に無効化・拒否が起きる | `RP1_BOARD_DTB <file>: rp1boot would disable 1 Linux node(s) ...`（gpiomem 方針だけなら警告） |
 | — | `log` があるのに UART0 が RP1 の所有になれない | `log sink uart0 requires UART0 to be owned by RP1` |
-| — | v0.1 の rpi-cm5 で `clock.authority = "linux"` | `clock.authority = linux is unsupported on the v0.1 rpi-cm5 board; use rp1` |
+| — | `clock.authority = "linux"`（宣言を読む時点で拒否。値は `"rp1"` だけ） | `clock.authority = "linux" is not supported: the rpi-cm5 board DTB routes RP1's clocks through SCMI, which RP1 serves; use "rp1"` |
 | — | ring の `notify = "irq"` で、宣言した core が `host_irq = true` を持たない（RP1 → Linux の割り込みは生産側のコアが鳴らす） | `notify=irq on ring events requires proc1.host_irq = true (the producing core raises rp1:irq)` |
 | — | linux-to-rp1 の ring の `notify = "irq"` で、宣言した core が `doorbell` を持たない（Linux は読み手のコアのドアベルを鳴らす） | `notify=irq on ring down requires proc1.doorbell (Linux raises the reading core's doorbell)` |
 | E1 | `doorbell` のピンを `gpio`・`gpio_irq`・もう一方のコアの `doorbell` にも書く | `GPIO 27 is claimed by both proc1.gpio and proc1.doorbell` |
-| — | ring の `notify` が `poll`・`irq` 以外 | `invalid notify (poll or irq)` |
+| E0 | shm の `kind`・`core`・`direction`・`notify`・`overflow`・`placement`・`writer`・`linux_map`、`services.scmi.core` が取れる値以外（宣言を読む時点で拒否） | ``unknown variant `doorbell`, expected `poll` or `irq` `` |
 | — | shm の名前が重複・形式違反、depth が 2 の冪でない、kind と項目が合わない | `shm 'ctl': 'direction' is only valid for kind = "ring"` |
 | — | Linux → RP1 のリングが共有 SRAM の予算を超える | `shm 'cmds': linux-to-rp1 ring needs 8.0 KiB of shared SRAM, 2.5 KiB left` |
 | — | 型が存在しない、`Message` を実装していない | rustc のエラー（生成コードがその型を参照するため） |

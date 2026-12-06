@@ -157,7 +157,7 @@ fn generated_doorbell_handler_links() {
     let mut d = fixture();
     d.startup_doorbell = Some(26);
     // The downlink reader is the MSI-X publisher for credit.
-    d.shm[1].overflow = Some("overwrite".into());
+    d.shm[1].overflow = Some(crate::metadata::Overflow::Overwrite);
     d.proc0.wait_timer = Some("ALARM1".into());
     d.validate().unwrap();
     let shm = d.shm_layout().unwrap();
@@ -190,7 +190,7 @@ fn generated_bank0_dispatcher_handles_coincident_and_late_gpio() {
         core.gpio_irq = vec![pin];
     }
     d.startup_doorbell = Some(26);
-    d.shm[1].overflow = Some("overwrite".into());
+    d.shm[1].overflow = Some(crate::metadata::Overflow::Overwrite);
     d.proc0.wait_timer = Some("ALARM1".into());
     d.validate().unwrap();
     let generated = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
@@ -280,8 +280,10 @@ fn every_region_has_an_alias_that_names_its_notifier() {
     }
     let mut poll = d.clone();
     for r in &mut poll.shm {
-        if r.kind == "ring" {
-            r.notify = Some(crate::metadata::Directional::Shared("poll".into()));
+        if r.kind == crate::metadata::EndpointKind::Ring {
+            r.notify = Some(crate::metadata::Directional::Shared(
+                crate::metadata::Notify::Poll,
+            ));
         }
     }
     let (body, _) = fragment(&poll);
@@ -516,8 +518,15 @@ fn named_endpoint_limits() {
     ]
     .into_iter()
     .chain(
-        ["direction", "overflow", "writer", "type", "placement"]
-            .map(|key| format!("{PING}{key} = \"extra\"\n")),
+        // Each with a value it may take on a ring or block.
+        [
+            ("direction", "linux-to-rp1"),
+            ("overflow", "reject"),
+            ("writer", "rp1"),
+            ("type", "Word"),
+            ("placement", "reader-local"),
+        ]
+        .map(|(key, value)| format!("{PING}{key} = \"{value}\"\n")),
     ) {
         assert!(named(&bad).validate().is_err(), "{bad}");
     }

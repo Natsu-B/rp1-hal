@@ -362,7 +362,7 @@ fn rejects_unsupported_clock_authority_and_notify() {
     assert!(d.log.is_none() && d.proc0.peripherals().is_empty());
     d.validate().unwrap();
     for (notify, ok) in [("poll", true), ("irq", true), ("doorbell", false)] {
-        let d: Declaration = toml::from_str(&format!(
+        let d = toml::from_str::<Declaration>(&format!(
             r#"
 startup_doorbell = 25
 [proc0]
@@ -381,8 +381,16 @@ depth=16
 notify="{notify}"
 "#
         ))
-        .unwrap();
-        assert_eq!(d.validate().is_ok(), ok, "notify={notify}");
+        .map_err(|e| e.to_string())
+        .and_then(|d| d.validate().map_err(|e| e.to_string()));
+        assert_eq!(d.is_ok(), ok, "notify={notify}: {d:?}");
+        if !ok {
+            let e = d.unwrap_err();
+            assert!(
+                e.contains("unknown variant `doorbell`, expected `poll` or `irq`"),
+                "{e}"
+            );
+        }
     }
 }
 /// `notify = "irq"` needs the host interrupt on the producing core (RP1 -> Linux) or a
@@ -571,8 +579,16 @@ depth=16
     assert_eq!((area.phys, area.size), (0x2200_0000, 0x10_0000));
     d.shm[0].depth = Some(rp1_build::metadata::Directional::Shared(4096));
     assert!(d.regions().is_err());
-    d.shm[0].placement = Some("linux".into());
-    assert!(d.validate().is_err());
+    // Placing rings in Linux memory is not implemented: refused when the declaration is read.
+    let linux_placement = "[[shm]]\nname='c'\nkind='ring'\ncore='proc1'\nmessage='u32'\n\
+                           direction='linux-to-rp1'\ndepth=16\nplacement='linux'";
+    let e = toml::from_str::<Declaration>(linux_placement)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("unknown variant `linux`, expected `reader-local`"),
+        "{e}"
+    );
 }
 #[test]
 fn link_record_carries_host_irq_and_heartbeat() {
