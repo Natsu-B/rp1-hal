@@ -1063,7 +1063,7 @@ pub fn check_raw_scratch(
     gap: Range<u32>,
 ) -> Result<()> {
     let mut found = None;
-    propagate(text, read_word, true, |address, state| {
+    scan_constants(&Program::new(text), read_word, |address, state| {
         if found.is_none()
             && let Some(v) = state.iter().flatten().find(|v| gap.contains(v))
         {
@@ -1202,9 +1202,10 @@ fn register_list(args: &str) -> impl Iterator<Item = usize> + '_ {
 }
 /// The registers a call may change (AAPCS caller-saved, and LR).
 const CALL_CLOBBERED: [usize; 6] = [0, 1, 2, 3, 12, 14];
-/// Registers an instruction may write, for the permissive mode, whose result must never be
-/// relied on to prove safety: an unmodelled instruction, or a conditional one, which may or may
-/// not have run. `op` is the base mnemonic.
+/// Registers an instruction writes, as far as its operands tell. It is the exact write set of the
+/// exclusive loads and stores; for an unmodelled or conditional instruction
+/// ([`Effect::Unmodelled`]) it is a guess that only [`scan_constants`], which proves nothing,
+/// relies on. `op` is the base mnemonic.
 fn written(op: &str, args: &str, parts: &[&str]) -> Vec<usize> {
     let no_dest = [
         "str", "stm", "push", "cmp", "cmn", "tst", "teq", "it", "dmb", "dsb", "isb", "nop", "cps",
@@ -1275,7 +1276,7 @@ fn flow(mnemonic: Mnemonic<'_>, args: &str, parts: &[&str]) -> Flow {
     }
 }
 
-/// What the strict propagation knows on an edge between two adjacent instructions, besides the
+/// What [`known_values`] knows on an edge between two adjacent instructions, besides the
 /// register values and bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fact {
@@ -1373,338 +1374,493 @@ fn branch_table_successors(
         .collect()
 }
 
-/// Control-flow constant propagation over the disassembly. Calls `visit(address, after)` with
-/// the register state after each processed instruction. `permissive = false` is the fail-closed
-/// mode (an unknown instruction forgets every register, and a jump whose targets cannot be
-/// decoded may reach any instruction of its function with nothing known); `permissive = true`
-/// forgets only the registers it may write, which finds more constants but proves nothing.
-///
-/// Computed jumps are assumed to stay inside their function or to enter another function at its
-/// entry, where nothing is known anyway: compilers emit them for switches and tail calls only.
-fn propagate(
-    text: &str,
-    read_word: impl Fn(u32) -> Option<u32>,
-    permissive: bool,
-    mut visit: impl FnMut(u32, &State),
-) -> (Vec<Instruction>, Vec<Option<State>>) {
-    let (instructions, roots) = parse(text);
-    let by_address: BTreeMap<_, _> = instructions
-        .iter()
-        .enumerate()
-        .map(|(i, x)| (x.address, i))
-        .collect();
-    let function_of = |i: usize| {
-        let k = roots.partition_point(|&root| root <= i);
-        let start = k.checked_sub(1).map_or(0, |k| roots[k]);
-        start..roots.get(k).copied().unwrap_or(instructions.len())
-    };
-    let mut states: Vec<Option<State>> = vec![None; instructions.len()];
-    // Strict mode only: unsigned upper bounds, and what the edge from the previous instruction
-    // carries (`Fact`).
-    let mut bounds_at = vec![[None; 16]; instructions.len()];
-    let mut facts_at: Vec<Option<Fact>> = vec![None; instructions.len()];
-    // Permissive mode only: registers that reached an instruction with two different constants.
-    let mut conflicts = vec![0u16; instructions.len()];
-    let mut queue = VecDeque::new();
-    for &i in roots
-        .iter()
-        .chain(std::iter::once(&0))
-        .filter(|i| **i < instructions.len())
-    {
-        states[i] = Some([None; 16]);
-        queue.push_back(i);
-    }
-    loop {
-        while let Some(i) = queue.pop_front() {
-            let ins = &instructions[i];
-            let mut state = states[i].unwrap();
-            let mut bounds = bounds_at[i];
-            let parts = operands(&ins.args);
-            let dest = parts.first().and_then(|s| reg(s));
-            let mnemonic = mnemonic::decode(&ins.op);
-            let op = mnemonic.base;
-            let conditional = mnemonic.is_conditional();
-            // Whether a conditional instruction executes is not modelled: apart from a
-            // conditional branch, which writes no register, it counts as an unknown instruction.
-            let unknown_effect = conditional && op != "b";
-            match op {
-                _ if unknown_effect && permissive => {
-                    for r in written(op, &ins.args, &parts) {
-                        state[r] = None;
-                    }
-                }
-                _ if unknown_effect => {
-                    state.fill(None);
-                    bounds.fill(None);
-                }
-                "mov" | "movs" | "movw" => {
-                    if let Some(r) = dest {
-                        bounds[r] = None;
-                        state[r] = match parts.as_slice() {
-                            [_, source] => immediate(source).or_else(|| state[reg(source)?]),
-                            // GNU objdump can print immediate shifts as a shifted MOV.
-                            [_, source, shift] if op != "movw" => (|| {
-                                let (op, amount) = shift.split_once(char::is_whitespace)?;
-                                immediate_shift(op, state[reg(source)?]?, amount)
-                            })(),
-                            _ => None,
-                        };
-                    }
-                }
-                "lsl" | "lsls" | "lsr" | "lsrs" | "asr" | "asrs" | "ror" | "rors" => {
-                    if let Some(r) = dest {
-                        bounds[r] = None;
-                        state[r] = match parts.as_slice() {
-                            [_, source, amount] => {
-                                reg(source).and_then(|s| state[s]).and_then(|value| {
-                                    immediate_shift(op.trim_end_matches('s'), value, amount)
-                                })
-                            }
-                            _ => None,
-                        };
-                    }
-                }
-                "movt" => {
-                    if let Some(r) = dest {
-                        bounds[r] = None;
-                        state[r] = state[r]
-                            .and_then(|lo| Some((lo & 0xffff) | (immediate(parts.get(1)?)? << 16)));
-                    }
-                }
-                "add" | "adds" | "addw" | "sub" | "subs" | "subw" => {
-                    if let Some(r) = dest {
-                        bounds[r] = None;
-                        state[r] = (|| {
-                            let (base, offset) = if parts.len() == 2 {
-                                (state[r]?, immediate(parts[1])?)
-                            } else {
-                                let base = match reg(parts[1])? {
-                                    // ADR: relative to the word-aligned PC.
-                                    15 => ins.address.checked_add(4)? & !3,
-                                    base => state[base]?,
-                                };
-                                (base, immediate(parts.get(2)?)?)
-                            };
-                            if op.starts_with("add") {
-                                base.checked_add(offset)
-                            } else {
-                                base.checked_sub(offset)
-                            }
-                        })();
-                    }
-                }
-                "ldr" => {
-                    if let Some(r) = dest {
-                        bounds[r] = None;
-                        // Fold only PC-relative literal-pool loads. A load through any other
-                        // register reads memory whose run-time value the checker cannot know.
-                        state[r] = if pc_literal(&ins.args) {
-                            bracket(&ins.args, &state, ins.address).and_then(&read_word)
-                        } else {
-                            None
-                        };
-                    }
-                }
-                "and" | "ands" | "ubfx" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" if !permissive => {
-                    if let Some(r) = dest {
-                        bounds[r] = match (op, parts.as_slice()) {
-                            ("and" | "ands", [_, mask] | [_, _, mask]) => immediate(mask),
-                            ("ubfx", [_, _, _, width]) => immediate(width)
-                                .filter(|n| (1..=32).contains(n))
-                                .map(|n| u32::MAX >> (32 - n)),
-                            _ => None,
-                        };
-                        state[r] = None;
-                    }
-                }
-                "bl" | "blx" => {
-                    for r in CALL_CLOBBERED {
-                        state[r] = None;
-                        bounds[r] = None;
-                    }
-                }
-                // Control flow only; see `flow` below.
-                "b" | "bx" | "cbz" | "cbnz" | "tbb" | "tbh" => {}
-                // The base of a store with writeback is forgotten below.
-                "cmp" | "cmn" | "tst" | "teq" | "str" | "strb" | "strh" | "strd" | "dmb"
-                | "dsb" | "isb" | "nop" | "yield" | "cpsid" | "cpsie" | "sev" | "wfe" | "wfi"
-                | "clrex" => {}
-                // Write only their destination. The logger reads IPSR and flips its turn word
-                // between the literal load of its counter and the exclusive increment.
-                "mrs" | "eor" | "eors" => {
-                    if let Some(r) = dest {
-                        state[r] = None;
-                        bounds[r] = None;
-                    }
-                }
-                // The loaded value, or the store's status (LDREXD loads two registers).
-                op if op.starts_with("ldrex") || op.starts_with("strex") => {
-                    for r in written(op, &ins.args, &parts) {
-                        state[r] = None;
-                        bounds[r] = None;
-                    }
-                }
-                _ if permissive => {
-                    for r in written(op, &ins.args, &parts) {
-                        state[r] = None;
-                    }
-                }
-                _ => {
-                    state.fill(None);
-                    bounds.fill(None);
-                }
-            }
-            let writeback = ins.args.contains('!') || ins.args.contains("],");
-            if writeback {
-                let base = ins.args.split('[').nth(1).unwrap_or(&ins.args);
-                match base.split([',', '!', ']']).next().and_then(reg) {
-                    Some(r) if permissive => state[r] = None,
-                    _ => {
-                        state.fill(None);
-                        bounds.fill(None);
-                    }
-                }
-            }
-            visit(ins.address, &state);
+/// The disassembly as both analyses read it.
+struct Program {
+    instructions: Vec<Instruction>,
+    /// The index of each function's first instruction, ascending.
+    roots: Vec<usize>,
+    by_address: BTreeMap<u32, usize>,
+}
 
-            let flow = flow(mnemonic, &ins.args, &parts);
-            let mut successors = Vec::new();
-            // Strict mode: targets that could not be decoded are entered with nothing known.
-            let mut unknown_targets = false;
-            match flow {
-                Flow::Branch(target) => {
-                    successors.extend(target.and_then(|a| by_address.get(&a)).copied());
-                }
-                Flow::Table(width) if !permissive => {
-                    if let Some(targets) =
-                        table_successors(ins, width, &state, &bounds, &by_address, &read_word)
-                    {
-                        successors = targets;
+impl Program {
+    fn new(text: &str) -> Self {
+        let (instructions, roots) = parse(text);
+        let by_address = instructions
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (x.address, i))
+            .collect();
+        Self {
+            instructions,
+            roots,
+            by_address,
+        }
+    }
+
+    /// Where an analysis starts with nothing known: every function entry and the first
+    /// instruction.
+    fn entries(&self) -> impl Iterator<Item = usize> + '_ {
+        self.roots
+            .iter()
+            .copied()
+            .chain(std::iter::once(0))
+            .filter(|&i| i < self.instructions.len())
+    }
+
+    fn is_entry(&self, i: usize) -> bool {
+        self.roots.binary_search(&i).is_ok()
+    }
+
+    /// The instructions of the function that contains instruction `i`.
+    fn function_of(&self, i: usize) -> Range<usize> {
+        let k = self.roots.partition_point(|&root| root <= i);
+        let start = k.checked_sub(1).map_or(0, |k| self.roots[k]);
+        start
+            ..self
+                .roots
+                .get(k)
+                .copied()
+                .unwrap_or(self.instructions.len())
+    }
+
+    /// Every function as a range of instructions, including the code before the first entry.
+    fn functions(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let bounds: Vec<usize> = std::iter::once(0)
+            .chain(self.roots.iter().copied())
+            .chain(std::iter::once(self.instructions.len()))
+            .collect();
+        (0..bounds.len() - 1).map(move |k| bounds[k]..bounds[k + 1])
+    }
+
+    /// The next instruction, if control can continue there after instruction `i`.
+    fn fallthrough(&self, i: usize, step: &Step<'_>) -> Option<usize> {
+        let conditional = step.mnemonic.is_conditional();
+        let falls_through = match step.flow {
+            Flow::Next => true,
+            Flow::Branch(_) => conditional || matches!(step.op(), "cbz" | "cbnz"),
+            Flow::Table(_) | Flow::Return | Flow::Computed => conditional,
+        };
+        (falls_through && i + 1 < self.instructions.len()).then_some(i + 1)
+    }
+
+    /// Whether instruction `j` directly follows instruction `i` in memory, with no data between.
+    fn adjacent(&self, i: usize, j: usize) -> bool {
+        !self.instructions[j].after_data
+            && matches!(
+                self.instructions[j]
+                    .address
+                    .checked_sub(self.instructions[i].address),
+                Some(2 | 4)
+            )
+    }
+}
+
+/// One instruction, decoded.
+struct Step<'a> {
+    ins: &'a Instruction,
+    mnemonic: Mnemonic<'a>,
+    /// The comma-separated operands.
+    parts: Vec<&'a str>,
+    flow: Flow,
+}
+
+impl<'a> Step<'a> {
+    fn new(ins: &'a Instruction) -> Self {
+        let mnemonic = mnemonic::decode(&ins.op);
+        let parts = operands(&ins.args);
+        let flow = flow(mnemonic, &ins.args, &parts);
+        Self {
+            ins,
+            mnemonic,
+            parts,
+            flow,
+        }
+    }
+
+    /// The base mnemonic.
+    fn op(&self) -> &'a str {
+        self.mnemonic.base
+    }
+
+    /// The first operand, if it is a register.
+    fn dest(&self) -> Option<usize> {
+        self.parts.first().and_then(|s| reg(s))
+    }
+
+    /// Whether the instruction writes its address base back (`[rN, #i]!`, `[rN], #i`).
+    fn writes_back(&self) -> bool {
+        self.ins.args.contains('!') || self.ins.args.contains("],")
+    }
+
+    /// The register written back, if it can be read.
+    fn writeback_base(&self) -> Option<usize> {
+        let base = self.ins.args.split('[').nth(1).unwrap_or(&self.ins.args);
+        base.split([',', '!', ']']).next().and_then(reg)
+    }
+}
+
+/// What [`transfer`] did with an instruction.
+enum Effect {
+    /// Wrote these registers; their values are in the state, and none of them has a bound.
+    Wrote(Vec<usize>),
+    /// Wrote `register` with a value that is not known, but is at most `bound` (`and` with an
+    /// immediate mask, `ubfx`, narrow loads).
+    Bounded { register: usize, bound: Option<u32> },
+    /// Not modelled, or conditional (it may not have run): may have written these registers.
+    /// The state is unchanged; each analysis decides what this means for it.
+    Unmodelled(Vec<usize>),
+}
+
+/// The register values after an instruction, for every instruction the analyses model. A
+/// write-back of the address base is not part of it ([`Step::writes_back`]).
+fn transfer(step: &Step<'_>, state: &mut State, read_word: &impl Fn(u32) -> Option<u32>) -> Effect {
+    let (ins, op, parts) = (step.ins, step.op(), step.parts.as_slice());
+    let dest = step.dest();
+    let wrote = |dest: Option<usize>| Effect::Wrote(dest.into_iter().collect());
+    // Whether a conditional instruction executes is not modelled: apart from a conditional
+    // branch, which writes no register, it counts as an unmodelled instruction.
+    if step.mnemonic.is_conditional() && op != "b" {
+        return Effect::Unmodelled(written(op, &ins.args, parts));
+    }
+    match op {
+        "mov" | "movs" | "movw" => {
+            if let Some(r) = dest {
+                state[r] = match parts {
+                    [_, source] => immediate(source).or_else(|| state[reg(source)?]),
+                    // GNU objdump can print immediate shifts as a shifted MOV.
+                    [_, source, shift] if op != "movw" => (|| {
+                        let (op, amount) = shift.split_once(char::is_whitespace)?;
+                        immediate_shift(op, state[reg(source)?]?, amount)
+                    })(),
+                    _ => None,
+                };
+            }
+            wrote(dest)
+        }
+        "lsl" | "lsls" | "lsr" | "lsrs" | "asr" | "asrs" | "ror" | "rors" => {
+            if let Some(r) = dest {
+                state[r] = match parts {
+                    [_, source, amount] => reg(source)
+                        .and_then(|s| state[s])
+                        .and_then(|value| immediate_shift(op.trim_end_matches('s'), value, amount)),
+                    _ => None,
+                };
+            }
+            wrote(dest)
+        }
+        "movt" => {
+            if let Some(r) = dest {
+                state[r] =
+                    state[r].and_then(|lo| Some((lo & 0xffff) | (immediate(parts.get(1)?)? << 16)));
+            }
+            wrote(dest)
+        }
+        "add" | "adds" | "addw" | "sub" | "subs" | "subw" => {
+            if let Some(r) = dest {
+                state[r] = (|| {
+                    let (base, offset) = if parts.len() == 2 {
+                        (state[r]?, immediate(parts[1])?)
                     } else {
-                        // Any decoded forward target within the entry width may be reached.
-                        unknown_targets = true;
-                        let pc = ins.address.saturating_add(4);
-                        let max = if width == 1 {
-                            u32::from(u8::MAX)
-                        } else {
-                            u32::from(u16::MAX)
+                        let base = match reg(parts[1])? {
+                            // ADR: relative to the word-aligned PC.
+                            15 => ins.address.checked_add(4)? & !3,
+                            base => state[base]?,
                         };
-                        successors.extend(
-                            by_address
-                                .range(pc..=pc.saturating_add(2 * max))
-                                .map(|(_, &j)| j),
-                        );
-                    }
-                }
-                Flow::Computed if !permissive => {
-                    if let Some(targets) =
-                        branch_table_successors(op, &parts, facts_at[i], &by_address)
-                    {
-                        successors = targets;
-                    } else {
-                        unknown_targets = true;
-                        successors.extend(function_of(i));
-                    }
-                }
-                _ => {}
-            }
-            let falls_through = match flow {
-                Flow::Next => true,
-                Flow::Branch(_) => conditional || matches!(op, "cbz" | "cbnz"),
-                Flow::Table(_) | Flow::Return | Flow::Computed => conditional,
-            };
-            // Permissive: no fall-through into the next function (after a no-return call).
-            let fallthrough = (falls_through
-                && i + 1 < instructions.len()
-                && !(permissive && roots.binary_search(&(i + 1)).is_ok()))
-            .then_some(i + 1);
-            let adjacent = fallthrough.is_some_and(|j| {
-                !instructions[j].after_data
-                    && matches!(
-                        instructions[j].address.checked_sub(ins.address),
-                        Some(2 | 4)
-                    )
-            });
-            let fact = match (op, parts.as_slice()) {
-                _ if permissive || conditional || !adjacent => None,
-                ("cmp", [r, limit]) => reg(r)
-                    .zip(immediate(limit))
-                    .map(|(register, limit)| Fact::Compared { register, limit }),
-                // Stores keep the flags.
-                ("str" | "strb" | "strh" | "strd", _) if !writeback => {
-                    facts_at[i].filter(|f| matches!(f, Fact::Compared { .. }))
-                }
-                ("add", [target, base, index, "lsl #2"]) => (|| {
-                    let (register, index) = (reg(target)?, reg(index)?);
-                    if reg(base)? != register || index == register {
-                        return None;
-                    }
-                    // Values before this instruction.
-                    let (entry, entry_bounds) = (states[i]?, bounds_at[i]);
-                    let (first, last) = match entry[index] {
-                        Some(index) => (index, index),
-                        None => (
-                            0,
-                            entry_bounds[index].filter(|&l| l <= u32::from(u16::MAX))?,
-                        ),
+                        (base, immediate(parts.get(2)?)?)
                     };
-                    Some(Fact::BranchTable {
-                        register,
-                        base: entry[register]?,
-                        first,
-                        last,
-                    })
-                })(),
-                _ => None,
-            };
-            let mut fallthrough_bounds = if adjacent { bounds } else { [None; 16] };
-            if adjacent
-                && op == "b"
-                && mnemonic.condition == Some("hi")
-                && let Some(Fact::Compared { register, limit }) = facts_at[i]
-            {
-                fallthrough_bounds[register] =
-                    Some(bounds[register].map_or(limit, |old| old.min(limit)));
+                    if op.starts_with("add") {
+                        base.checked_add(offset)
+                    } else {
+                        base.checked_sub(offset)
+                    }
+                })();
             }
-            // A register written with a constant here is no longer a merge conflict.
-            let mask = (0..16)
-                .filter(|r| conflicts[i] & (1 << r) != 0 && state[*r].is_none())
-                .fold(0u16, |m, r| m | (1 << r));
-            let (branch_state, branch_bounds) = if unknown_targets {
-                ([None; 16], [None; 16])
-            } else {
-                (state, bounds)
-            };
-            let edges = successors
-                .into_iter()
-                .map(|next| (next, branch_state, branch_bounds, None))
-                .chain(fallthrough.map(|next| (next, state, fallthrough_bounds, fact)));
-            for (next, state, bounds, fact) in edges {
-                let merged_fact = if states[next].is_none() || facts_at[next] == fact {
-                    fact
+            wrote(dest)
+        }
+        "ldr" => {
+            if let Some(r) = dest {
+                // Fold only PC-relative literal-pool loads. A load through any other register
+                // reads memory whose run-time value the checker cannot know.
+                state[r] = if pc_literal(&ins.args) {
+                    bracket(&ins.args, state, ins.address).and_then(read_word)
                 } else {
                     None
                 };
-                let merged_bounds = match states[next] {
-                    _ if permissive => [None; 16],
-                    None => bounds,
+            }
+            wrote(dest)
+        }
+        "and" | "ands" | "ubfx" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" => {
+            let Some(register) = dest else {
+                return wrote(None);
+            };
+            state[register] = None;
+            let bound = match (op, parts) {
+                ("and" | "ands", [_, mask] | [_, _, mask]) => immediate(mask),
+                ("ubfx", [_, _, _, width]) => immediate(width)
+                    .filter(|n| (1..=32).contains(n))
+                    .map(|n| u32::MAX >> (32 - n)),
+                _ => None,
+            };
+            Effect::Bounded { register, bound }
+        }
+        "bl" | "blx" => {
+            for r in CALL_CLOBBERED {
+                state[r] = None;
+            }
+            Effect::Wrote(CALL_CLOBBERED.to_vec())
+        }
+        // Control flow only; see `flow`.
+        "b" | "bx" | "cbz" | "cbnz" | "tbb" | "tbh" => wrote(None),
+        // The base of a store with writeback is not part of the transfer.
+        "cmp" | "cmn" | "tst" | "teq" | "str" | "strb" | "strh" | "strd" | "dmb" | "dsb"
+        | "isb" | "nop" | "yield" | "cpsid" | "cpsie" | "sev" | "wfe" | "wfi" | "clrex" => {
+            wrote(None)
+        }
+        // Write only their destination. The logger reads IPSR and flips its turn word between
+        // the literal load of its counter and the exclusive increment.
+        "mrs" | "eor" | "eors" => {
+            if let Some(r) = dest {
+                state[r] = None;
+            }
+            wrote(dest)
+        }
+        // The loaded value, or the store's status (LDREXD loads two registers).
+        op if op.starts_with("ldrex") || op.starts_with("strex") => {
+            let registers = written(op, &ins.args, parts);
+            for &r in &registers {
+                state[r] = None;
+            }
+            Effect::Wrote(registers)
+        }
+        _ => Effect::Unmodelled(written(op, &ins.args, parts)),
+    }
+}
+
+/// The fail-closed must-analysis behind [`check_exclusives`]: the register values known after
+/// each instruction on every path that reaches it, or `None` for an instruction no path
+/// reaches.
+///
+/// An unmodelled instruction and a base write-back forget every register. A jump whose targets
+/// cannot be decoded may reach any instruction of its function (a computed jump) or any
+/// instruction within its entry range (TBB/TBH), with nothing known. Next to the values it
+/// tracks unsigned upper bounds and what the edge from the previous instruction carries
+/// ([`Fact`]), which together resolve the switch tables the compiler emits.
+///
+/// Computed jumps are assumed to stay inside their function or to enter another function at its
+/// entry, where nothing is known anyway: compilers emit them for switches and tail calls only.
+fn known_values(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> Vec<Option<State>> {
+    let instructions = &program.instructions;
+    let mut states: Vec<Option<State>> = vec![None; instructions.len()];
+    let mut bounds_at = vec![[None; 16]; instructions.len()];
+    let mut facts_at: Vec<Option<Fact>> = vec![None; instructions.len()];
+    let mut queue = VecDeque::new();
+    for i in program.entries() {
+        states[i] = Some([None; 16]);
+        queue.push_back(i);
+    }
+    while let Some(i) = queue.pop_front() {
+        let step = Step::new(&instructions[i]);
+        let (ins, op, parts) = (step.ins, step.op(), step.parts.as_slice());
+        let mut state = states[i].unwrap();
+        let mut bounds = bounds_at[i];
+        match transfer(&step, &mut state, &read_word) {
+            Effect::Wrote(registers) => {
+                for r in registers {
+                    bounds[r] = None;
+                }
+            }
+            Effect::Bounded { register, bound } => bounds[register] = bound,
+            Effect::Unmodelled(_) => {
+                state.fill(None);
+                bounds.fill(None);
+            }
+        }
+        let writeback = step.writes_back();
+        if writeback {
+            state.fill(None);
+            bounds.fill(None);
+        }
+
+        let mut successors = Vec::new();
+        // Targets that could not be decoded are entered with nothing known.
+        let mut unknown_targets = false;
+        match step.flow {
+            Flow::Branch(target) => {
+                successors.extend(target.and_then(|a| program.by_address.get(&a)).copied());
+            }
+            Flow::Table(width) => {
+                if let Some(targets) =
+                    table_successors(ins, width, &state, &bounds, &program.by_address, &read_word)
+                {
+                    successors = targets;
+                } else {
+                    // Any decoded forward target within the entry width may be reached.
+                    unknown_targets = true;
+                    let pc = ins.address.saturating_add(4);
+                    let max = if width == 1 {
+                        u32::from(u8::MAX)
+                    } else {
+                        u32::from(u16::MAX)
+                    };
+                    successors.extend(
+                        program
+                            .by_address
+                            .range(pc..=pc.saturating_add(2 * max))
+                            .map(|(_, &j)| j),
+                    );
+                }
+            }
+            Flow::Computed => {
+                if let Some(targets) =
+                    branch_table_successors(op, parts, facts_at[i], &program.by_address)
+                {
+                    successors = targets;
+                } else {
+                    unknown_targets = true;
+                    successors.extend(program.function_of(i));
+                }
+            }
+            Flow::Next | Flow::Return => {}
+        }
+        let fallthrough = program.fallthrough(i, &step);
+        let adjacent = fallthrough.is_some_and(|j| program.adjacent(i, j));
+        let fact = match (op, parts) {
+            _ if step.mnemonic.is_conditional() || !adjacent => None,
+            ("cmp", [r, limit]) => reg(r)
+                .zip(immediate(limit))
+                .map(|(register, limit)| Fact::Compared { register, limit }),
+            // Stores keep the flags.
+            ("str" | "strb" | "strh" | "strd", _) if !writeback => {
+                facts_at[i].filter(|f| matches!(f, Fact::Compared { .. }))
+            }
+            ("add", [target, base, index, "lsl #2"]) => (|| {
+                let (register, index) = (reg(target)?, reg(index)?);
+                if reg(base)? != register || index == register {
+                    return None;
+                }
+                // Values before this instruction.
+                let (entry, entry_bounds) = (states[i]?, bounds_at[i]);
+                let (first, last) = match entry[index] {
+                    Some(index) => (index, index),
+                    None => (
+                        0,
+                        entry_bounds[index].filter(|&l| l <= u32::from(u16::MAX))?,
+                    ),
+                };
+                Some(Fact::BranchTable {
+                    register,
+                    base: entry[register]?,
+                    first,
+                    last,
+                })
+            })(),
+            _ => None,
+        };
+        let mut fallthrough_bounds = if adjacent { bounds } else { [None; 16] };
+        if adjacent
+            && op == "b"
+            && step.mnemonic.condition == Some("hi")
+            && let Some(Fact::Compared { register, limit }) = facts_at[i]
+        {
+            fallthrough_bounds[register] =
+                Some(bounds[register].map_or(limit, |old| old.min(limit)));
+        }
+        let (branch_state, branch_bounds) = if unknown_targets {
+            ([None; 16], [None; 16])
+        } else {
+            (state, bounds)
+        };
+        let edges = successors
+            .into_iter()
+            .map(|next| (next, branch_state, branch_bounds, None))
+            .chain(fallthrough.map(|next| (next, state, fallthrough_bounds, fact)));
+        for (next, state, bounds, fact) in edges {
+            let (merged, merged_bounds, merged_fact) = match states[next] {
+                None => (state, bounds, fact),
+                Some(old) => (
+                    // A value survives only if every path agrees.
+                    core::array::from_fn(|r| if old[r] == state[r] { old[r] } else { None }),
                     // Both paths must bound the index. Use the larger of their bounds.
-                    Some(old) => core::array::from_fn(|r| {
+                    core::array::from_fn(|r| {
                         bounds_at[next][r]
                             .or(old[r])
                             .zip(bounds[r].or(state[r]))
                             .map(|(a, b)| a.max(b))
                     }),
-                };
+                    if facts_at[next] == fact { fact } else { None },
+                ),
+            };
+            if states[next] != Some(merged)
+                || bounds_at[next] != merged_bounds
+                || facts_at[next] != merged_fact
+            {
+                states[next] = Some(merged);
+                bounds_at[next] = merged_bounds;
+                facts_at[next] = merged_fact;
+                queue.push_back(next);
+            }
+        }
+    }
+    states
+}
+
+/// The may-analysis behind [`check_raw_scratch`]: calls `visit(address, after)` with the
+/// register values after each instruction it reaches. It keeps a constant that some path
+/// computes, unless two paths compute different ones, so it finds more constants than
+/// [`known_values`] but proves nothing.
+///
+/// An unmodelled or conditional instruction forgets only the registers it may write. It
+/// follows no table or computed jump; instead, the code of a function that nothing else
+/// reaches (its switch cases) is entered with the merged state of the function's jumps, as
+/// the registers do not change across a jump. It does not fall through into the next
+/// function (after a call that does not return).
+fn scan_constants(
+    program: &Program,
+    read_word: impl Fn(u32) -> Option<u32>,
+    mut visit: impl FnMut(u32, &State),
+) {
+    let instructions = &program.instructions;
+    let mut states: Vec<Option<State>> = vec![None; instructions.len()];
+    // Registers that reached an instruction with two different constants.
+    let mut conflicts = vec![0u16; instructions.len()];
+    let mut queue = VecDeque::new();
+    for i in program.entries() {
+        states[i] = Some([None; 16]);
+        queue.push_back(i);
+    }
+    loop {
+        while let Some(i) = queue.pop_front() {
+            let step = Step::new(&instructions[i]);
+            let mut state = states[i].unwrap();
+            if let Effect::Unmodelled(registers) = transfer(&step, &mut state, &read_word) {
+                for r in registers {
+                    state[r] = None;
+                }
+            }
+            if step.writes_back() {
+                match step.writeback_base() {
+                    Some(r) => state[r] = None,
+                    None => state.fill(None),
+                }
+            }
+            visit(step.ins.address, &state);
+
+            let target = match step.flow {
+                Flow::Branch(target) => target.and_then(|a| program.by_address.get(&a)).copied(),
+                _ => None,
+            };
+            let fallthrough = program
+                .fallthrough(i, &step)
+                .filter(|&j| !program.is_entry(j));
+            // A register written with a constant here is no longer a merge conflict.
+            let mask = (0..16)
+                .filter(|r| conflicts[i] & (1 << r) != 0 && state[*r].is_none())
+                .fold(0u16, |m, r| m | (1 << r));
+            for next in target.into_iter().chain(fallthrough) {
                 let (merged, merged_mask) = match states[next] {
                     None => (state, mask),
-                    // Must analysis: a value survives only if every path agrees.
-                    Some(old) if !permissive => (
-                        core::array::from_fn(|r| if old[r] == state[r] { old[r] } else { None }),
-                        0,
-                    ),
-                    // May analysis: keep a constant that some path computes, unless two paths
-                    // compute different ones (then the register stays a conflict for good).
+                    // Keep a constant that some path computes, unless two paths compute
+                    // different ones (then the register stays a conflict for good).
                     Some(old) => {
                         let mut m = conflicts[next] | mask;
                         for r in 0..16 {
@@ -1722,32 +1878,18 @@ fn propagate(
                         (merged, m)
                     }
                 };
-                if states[next] != Some(merged)
-                    || conflicts[next] != merged_mask
-                    || bounds_at[next] != merged_bounds
-                    || facts_at[next] != merged_fact
-                {
+                if states[next] != Some(merged) || conflicts[next] != merged_mask {
                     states[next] = Some(merged);
                     conflicts[next] = merged_mask;
-                    bounds_at[next] = merged_bounds;
-                    facts_at[next] = merged_fact;
                     queue.push_back(next);
                 }
             }
         }
-        if !permissive {
-            break;
-        }
-        // This mode follows no table or computed jump. For scratch discovery, seed the
-        // function's unreached code (the switch cases) with the merged state of those jumps:
-        // the registers do not change across the jump.
-        let mut functions: Vec<usize> = roots.clone();
-        functions.insert(0, 0);
-        functions.push(instructions.len());
-        for w in functions.windows(2) {
-            let range = w[0]..w[1];
+        // Seed each function's unreached code with the merged state of its table and computed
+        // jumps.
+        for function in program.functions() {
             let mut table: Option<State> = None;
-            for i in range.clone() {
+            for i in function.clone() {
                 let ins = &instructions[i];
                 let jump = flow(mnemonic::decode(&ins.op), &ins.args, &operands(&ins.args));
                 if let (Flow::Table(_) | Flow::Computed, Some(s)) = (jump, states[i]) {
@@ -1758,7 +1900,7 @@ fn propagate(
                 }
             }
             if let Some(t) = table {
-                for i in range {
+                for i in function {
                     if states[i].is_none() {
                         states[i] = Some(t);
                         queue.push_back(i);
@@ -1770,13 +1912,14 @@ fn propagate(
             break;
         }
     }
-    (instructions, states)
 }
-/// Conservative control-flow constant propagation. Unknown exclusive targets fail closed.
+/// Every exclusive instruction must target private DSRAM by a value [`known_values`] proves.
+/// Unknown exclusive targets fail closed.
 pub fn check_exclusives(text: &str, read_word: impl Fn(u32) -> Option<u32>) -> Result<usize> {
-    let (instructions, states) = propagate(text, read_word, false, |_, _| {});
+    let program = Program::new(text);
+    let states = known_values(&program, read_word);
     let mut count = 0;
-    for (i, ins) in instructions.iter().enumerate() {
+    for (i, ins) in program.instructions.iter().enumerate() {
         let op = mnemonic::decode(&ins.op).base;
         if op.starts_with("ldrex") || op.starts_with("strex") {
             count += 1;
