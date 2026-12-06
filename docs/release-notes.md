@@ -2,6 +2,20 @@
 
 STATIC
 
+- **Breaking. STATIC.** The build tools read declaration values into types. In rp1-build's
+  `metadata`, the `[[shm]]` fields, `services.scmi.core` and `clock.authority` are enums that
+  serialize to the same strings, so the declaration hash, the note and the images are
+  unchanged. A value outside the allowed set, and `clock.authority = "linux"`, are refused
+  when the declaration is read, with the allowed values in the message.
+
+  | Before | After |
+  |---|---|
+  | `metadata::Shm::kind`, `core`, `direction`, `notify`, `overflow`, `placement`, `writer`, `linux_map`: `String` | `EndpointKind`, `CoreId`, `Direction`, `Notify`, `Overflow`, `Placement`, `BlockWriter`, `LinuxMap` |
+  | `metadata::Scmi::core: Option<String>` | `Option<CoreId>` |
+  | `metadata::Clock::authority: String` | `ClockAuthority` (`Rp1` only) |
+  | `cargo_rp1::isram::{ISRAM_START, ISRAM_SIZE}` | `cargo_rp1::memory::{ISRAM, ISRAM_BYTES}` (also `DSRAM`, `IMAGE`, `within`) |
+  | — | `rp1_proto::note::ShmRegion::{encoded_len, encode}` (the inverse of `parse`) |
+
 - **Breaking. STATIC.** rp1-linux reports an unreachable RP1 one way, and names a missing
   endpoint. A PCIe link that is down reads the same with or without a session and has the
   same remedy, so it is always `PeerDown(PeerDown::LinkDown)`. Firmware is unchanged.

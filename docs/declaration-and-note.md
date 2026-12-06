@@ -40,7 +40,7 @@ rp1_rt::bind!();          // include!(concat!(env!("OUT_DIR"), "/rp1.rs")) → m
 schema = 3                               # 省略時も 3
 startup_doorbell = 26                     # proc0 の起動 force 専用 GPIO
 board = "rpi-cm5"                         # ボード表（Linux に残すピン・ブロック、DT ラベル）。rp1-build に同梱
-clock = { authority = "rp1", clk_sys_hz = 200_000_000 }  # authority: "rp1" | "linux"
+clock = { authority = "rp1", clk_sys_hz = 200_000_000 }  # authority は "rp1" だけ（"linux" は拒否）
 log = { sink = "uart0", baudrate = 115_200 }             # = システム所有の uart0 { tx = 14, rx = 15 }。省略すると log! はコンパイルエラー
 stack = { proc1 = "6KiB" }                # ユーザー分のスタック（DSRAM）。省略時は各 2 KiB。proc0 には宣言の有無によらずプラットフォーム分 768 B が足される
 link_page = "16KiB"                       # 共有 SRAM の Linux 用ページ。"none" なら全リングが placement = "linux"（v0.1 未実装）
@@ -329,9 +329,8 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
 
 | 宣言・コード | エラー |
 |---|---|
-| `services.scmi` があり `clock.authority` が `"rp1"` でない | E5 |
 | `priority` が 6・7 以外 | E0 |
-| `core` が `"proc0"`・`"proc1"` 以外 | E0 |
+| `core` が `"proc0"`・`"proc1"` 以外 | E0（宣言を読む時点で拒否） |
 | `core = "proc1"` で `proc0.wait_timer` が無い | E5 |
 | `core = "proc1"` で `proc1.wait_timer` が無い | E5 |
 | `services.platform` が `"proc0"` 以外 | E4（`"proc1"`）/ E0 |
