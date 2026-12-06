@@ -38,9 +38,10 @@ pub fn verify_bundle<'a>(
     }
     let token = bundle::find_token(bootargs).map_err(|e| match e {
         bundle::Error::RepeatedToken => String::from("bootargs carry more than one rp1.bundle="),
-        _ => String::from(
+        bundle::Error::NoToken => String::from(
             "bootargs have no rp1.bundle= token: the generated cmdline.txt was not used",
         ),
+        e => format!("invalid rp1.bundle= token: {e}"),
     })?;
     let b = Bundle::parse(bytes).map_err(|e| match e {
         bundle::Error::NotBundle => String::from(
@@ -448,6 +449,11 @@ mod tests {
         assert!(e.contains("invalid rp1 bundle"), "{e}");
         let e = verify_bundle(&[0; 100], &args, sha).err().unwrap();
         assert!(e.contains("not an rp1 bundle"), "{e}");
+        let e = verify_bundle(&b[..31], &args, sha).err().unwrap();
+        assert!(
+            e.contains("invalid rp1 bundle") && e.contains("header"),
+            "{e}"
+        );
     }
 
     #[test]

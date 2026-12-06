@@ -61,16 +61,21 @@ pub fn record_name(kind: u16) -> &'static str {
     }
 }
 
-/// Why a note was refused. Records are named by their kind ([`record_name`]); every variant
-/// but [`Error::Unsupported`] means the note was not produced by rp1-build from a valid
-/// declaration (or was damaged after it), so the remedy is to rebuild the firmware.
+/// Why a note was refused. Records are named by their kind ([`record_name`]). Every variant
+/// but [`Error::OtherType`], [`Error::OtherVersion`], [`Error::UnknownCritical`] and
+/// [`Error::WakeAbi`] means the note was not produced by rp1-build from a valid declaration
+/// (or was damaged after it), so the remedy is to rebuild the firmware. Those four mean the
+/// firmware and the reader come from different trees: build both from the same tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     /// The ELF note envelope is malformed: name, sizes or padding.
     Envelope,
-    /// The envelope type or the descriptor version is not the one this build reads. Build the
-    /// firmware and the reader from the same tree.
-    Unsupported,
+    /// The ELF note envelope has type `found`, not [`ELF_TYPE`]. Build the firmware and the
+    /// reader from the same tree.
+    OtherType { found: u32 },
+    /// The descriptor has version `found`, not [`VERSION`]. Build the firmware and the reader
+    /// from the same tree.
+    OtherVersion { found: u16 },
     /// The descriptor header is wrong: magic, header or total length, reserved words or CRC.
     Header,
     /// The record framing breaks at this byte offset of the descriptor: a truncated record
@@ -80,21 +85,36 @@ pub enum Error {
     Record { kind: u16 },
     /// A record of this kind appears more often than allowed (once; `SHM_REGION` 64 times).
     Duplicate { kind: u16 },
-    /// The mandatory record of this kind is absent.
+    /// A record of this kind is absent although the note needs it: it is mandatory, or another
+    /// record depends on it (`LINK_WAKE` for `SHM_REGION`, `LINK` for `LINK_WAKE`).
     Missing { kind: u16 },
     /// A record of this kind is marked critical, and this build does not know it. Build the
     /// firmware and the reader from the same tree.
     UnknownCritical { kind: u16 },
-    /// A record of kind `kind` contradicts the record of kind `with`, or that record's
-    /// absence.
+    /// The `LINK_WAKE` record has wake ABI `found`, not the one this build reads. Build the
+    /// firmware and the reader from the same tree.
+    WakeAbi { found: u16 },
+    /// A record of kind `kind` contradicts the record of kind `with`.
     Conflict { kind: u16, with: u16 },
+    /// The `SHM_REGION` records at indices `first` and `second` (counted from 0 in note order)
+    /// overlap in DDR or in SRAM.
+    Overlap { first: usize, second: usize },
+    /// The `SHM_REGION` records at indices `first` and `second` have the same name.
+    SameName { first: usize, second: usize },
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Envelope => f.write_str("the ELF note envelope is malformed"),
-            Self::Unsupported => f.write_str("the note is of another type or version"),
+            Self::OtherType { found } => write!(
+                f,
+                "the ELF note has type {found:#x}, this reader reads {ELF_TYPE:#x}"
+            ),
+            Self::OtherVersion { found } => write!(
+                f,
+                "the note descriptor has version {found}, this reader reads {VERSION}"
+            ),
             Self::Header => f.write_str("the note header is malformed"),
             Self::Framing { offset } => write!(f, "the note record at byte {offset} is malformed"),
             Self::Record { kind } => write!(f, "the {} record is malformed", record_name(kind)),
@@ -108,12 +128,26 @@ impl fmt::Display for Error {
                     "the note has an unknown critical record of kind {kind:#x}"
                 )
             }
+            Self::WakeAbi { found } => write!(
+                f,
+                "the LINK_WAKE record has wake ABI {found}, this reader reads {}",
+                crate::wake::ABI
+            ),
             Self::Conflict { kind, with } => write!(
                 f,
                 "the {} record contradicts the {} record",
                 record_name(kind),
                 record_name(with)
             ),
+            Self::Overlap { first, second } => {
+                write!(f, "SHM_REGION records {first} and {second} overlap")
+            }
+            Self::SameName { first, second } => {
+                write!(
+                    f,
+                    "SHM_REGION records {first} and {second} have the same name"
+                )
+            }
         }
     }
 }
@@ -177,7 +211,7 @@ pub struct Note<'a> {
 }
 
 impl<'a> Note<'a> {
-    /// Validate a descriptor. [`Error::Unsupported`] marks another descriptor version; every
+    /// Validate a descriptor. [`Error::OtherVersion`] marks another descriptor version; every
     /// other error names the record or the byte offset that failed.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
@@ -185,8 +219,9 @@ impl<'a> Note<'a> {
         }
         // The header is 32 bytes long, so every field below is present.
         let word = |at| u32_at(bytes, at).unwrap_or_default();
-        if u16_at(bytes, 8) != Some(VERSION) {
-            return Err(Error::Unsupported);
+        let version = u16_at(bytes, 8).unwrap_or_default();
+        if version != VERSION {
+            return Err(Error::OtherVersion { found: version });
         }
         if u16_at(bytes, 10) != Some(32)
             || word(12) as usize != bytes.len()
@@ -268,10 +303,7 @@ impl<'a> Note<'a> {
             Some((link, wake.offered_caps & crate::wake::CREDIT_WAKE != 0))
         } else {
             if note.get(SHM_REGION).is_some() {
-                return Err(Error::Conflict {
-                    kind: SHM_REGION,
-                    with: LINK_WAKE,
-                });
+                return Err(Error::Missing { kind: LINK_WAKE });
             }
             // Without link wake nothing binds a host vector. A status-only LINK keeps its
             // heartbeat and doorbell metadata.
@@ -359,19 +391,21 @@ impl<'a> Note<'a> {
                     with: SHM_AREA,
                 });
             }
-            for other in note
+            let second = count - 1;
+            for (first, other) in note
                 .records()
                 .filter_map(Result::ok)
                 .filter(|o| o.kind == SHM_REGION)
+                .enumerate()
+                .take(second)
             {
-                if other.value.as_ptr() == record.value.as_ptr() {
-                    break;
-                }
                 let o = ShmRegion::parse(other.value)?;
+                if r.name == o.name {
+                    return Err(Error::SameName { first, second });
+                }
                 let overlap =
                     |a: u32, n: u32, b: u32, m: u32| n != 0 && m != 0 && a < b + m && b < a + n;
-                if r.name == o.name
-                    || overlap(r.ddr_offset, r.ddr_len, o.ddr_offset, o.ddr_len)
+                if overlap(r.ddr_offset, r.ddr_len, o.ddr_offset, o.ddr_len)
                     || overlap(
                         r.sram_offset.into(),
                         r.sram_len.into(),
@@ -379,10 +413,7 @@ impl<'a> Note<'a> {
                         o.sram_len.into(),
                     )
                 {
-                    return Err(Error::Conflict {
-                        kind: SHM_REGION,
-                        with: SHM_REGION,
-                    });
+                    return Err(Error::Overlap { first, second });
                 }
             }
         }
@@ -749,8 +780,12 @@ pub struct LinkWake {
 impl LinkWake {
     pub const LEN: usize = 16;
 
+    /// [`Error::WakeAbi`] for another wake ABI, [`Error::Record`] for any other refusal.
     pub fn parse(v: &[u8]) -> Result<Self, Error> {
-        Self::decode(v).ok_or(Error::Record { kind: LINK_WAKE })
+        match u16_at(v, 0) {
+            Some(found) if found != crate::wake::ABI => Err(Error::WakeAbi { found }),
+            _ => Self::decode(v).ok_or(Error::Record { kind: LINK_WAKE }),
+        }
     }
     fn decode(v: &[u8]) -> Option<Self> {
         use crate::wake::{self, mailbox};
@@ -914,8 +949,8 @@ impl<'a> Iterator for Records<'a> {
 
 /// Extract the descriptor from ELF `.note.rp1`. The envelope has namesz 4, descsz,
 /// type [`ELF_TYPE`], name `RP1\0`, then the versioned descriptor zero-padded to 4 bytes.
-/// An RP1 envelope of another type, or a descriptor of another version, is
-/// [`Error::Unsupported`]; a descriptor too short for its version is [`Error::Header`]. For
+/// An RP1 envelope of another type is [`Error::OtherType`]; a descriptor too short for its
+/// version is [`Error::Header`], one of another version [`Error::OtherVersion`]. For
 /// descriptor validation, see [`Note::parse`].
 pub fn descriptor(section: &[u8]) -> Result<&[u8], Error> {
     let desc = (|| {
@@ -930,8 +965,14 @@ pub fn descriptor(section: &[u8]) -> Result<&[u8], Error> {
         section.get(16..end)
     })()
     .ok_or(Error::Envelope)?;
-    if u32_at(section, 8) != Some(ELF_TYPE) || u16_at(desc, 8).ok_or(Error::Header)? != VERSION {
-        return Err(Error::Unsupported);
+    // The envelope check above read the name at 12..16, so the type word is present.
+    let found = u32_at(section, 8).ok_or(Error::Envelope)?;
+    if found != ELF_TYPE {
+        return Err(Error::OtherType { found });
+    }
+    let found = u16_at(desc, 8).ok_or(Error::Header)?;
+    if found != VERSION {
+        return Err(Error::OtherVersion { found });
     }
     Ok(desc)
 }

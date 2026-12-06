@@ -36,10 +36,14 @@ pub enum Error {
     /// The bytes do not start with [`MAGIC`]: this is not a bundle. Check that config.txt
     /// loads `rp1-bundle.img` as the initramfs.
     NotBundle,
+    /// The bytes start with [`MAGIC`] but end before the 32-byte header does: the bundle was
+    /// truncated. Copy `rp1-bundle.img` again.
+    Truncated,
     /// A bundle of another [`VERSION`]. Build the bundle and the loader from the same tree.
     Unsupported,
-    /// The header disagrees with the bytes: element count, header length, total length or
-    /// the reserved bytes. The file is truncated or damaged.
+    /// The header is inconsistent: an element count other than 2 or 3, a header length that
+    /// does not match it, a total length other than the bytes', or nonzero reserved bytes.
+    /// The file is truncated or damaged: copy `rp1-bundle.img` again.
     Header,
     /// The element at this index of the header is refused: an unknown or repeated kind,
     /// nonzero flags, an unaligned or overlapping start, an empty range or one past the end.
@@ -56,8 +60,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::NotBundle => f.write_str("not an rp1 bundle"),
+            Self::Truncated => f.write_str("the rp1 bundle ends inside its header"),
             Self::Unsupported => f.write_str("the bundle is of another version"),
-            Self::Header => f.write_str("the bundle header does not match its length"),
+            Self::Header => f.write_str("the bundle header is inconsistent"),
             Self::Entry { index } => write!(f, "bundle element {index} is malformed"),
             Self::Missing { kind } => write!(f, "the bundle has no element of kind {kind}"),
             Self::NoToken => f.write_str("the boot arguments carry no rp1.bundle= token"),
@@ -85,8 +90,11 @@ pub struct Bundle<'a> {
 impl<'a> Bundle<'a> {
     /// Check the header and element layout (not the element hashes).
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
+        if bytes.get(..MAGIC.len()) != Some(MAGIC) {
             return Err(Error::NotBundle);
+        }
+        if bytes.len() < HEADER_LEN {
+            return Err(Error::Truncated);
         }
         // The header is 32 bytes long, so every field below is present.
         let word = |at| u32_at(bytes, at).unwrap_or_default() as usize;
@@ -228,9 +236,9 @@ mod tests {
                 Error::Entry { index: 1 },
             ),
             (
-                &[(1, 4096, 5000), (2, 8192, 1)][..],
-                8193,
-                Error::Entry { index: 0 },
+                &[(1, 4096, 5000), (2, 8192, 2000)][..],
+                10192,
+                Error::Entry { index: 1 },
             ),
             (
                 &[(1, 4096, 100), (2, 8192, 2)][..],
@@ -242,6 +250,9 @@ mod tests {
             assert_eq!(Bundle::parse(&b[..total]).err(), Some(error), "{e:?}");
         }
         let b = bundle(&[(1, 4096, 100), (2, 8192, 1)], 8193);
+        assert_eq!(Bundle::parse(&b[..31]).err(), Some(Error::Truncated));
+        assert_eq!(Bundle::parse(&b[..8]).err(), Some(Error::Truncated));
+        assert_eq!(Bundle::parse(&b[..7]).err(), Some(Error::NotBundle));
         assert_eq!(
             Bundle::parse(&b[..8194]).err(),
             Some(Error::Header),

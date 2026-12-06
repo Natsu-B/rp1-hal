@@ -171,15 +171,10 @@ fn within(base: u64, len: u64, start: u64, end: u64) -> bool {
 
 pub fn descriptor(bytes: &[u8]) -> Result<&[u8]> {
     let desc = note::descriptor(bytes).map_err(|e| match e {
-        note::Error::Unsupported => format!(
-            "unsupported RP1 note: ELF type {:#x}, descriptor version {}; this cargo-rp1 reads \
-             type {:#x}, version {}: rebuild the firmware with this tree",
-            note::u32_at(bytes, 8).unwrap_or_default(),
-            note::u16_at(bytes, 24).unwrap_or_default(),
-            note::ELF_TYPE,
-            note::VERSION,
-        ),
-        _ => "invalid ELF note envelope/length/padding".into(),
+        note::Error::OtherType { .. } | note::Error::OtherVersion { .. } => {
+            format!("unsupported RP1 note: {e}: rebuild the firmware with this tree")
+        }
+        e => format!("invalid RP1 note: {e}"),
     })?;
     Note::parse(desc).map_err(|e| format!("invalid note: {e}"))?;
     Ok(desc)

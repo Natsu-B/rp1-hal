@@ -69,7 +69,10 @@ fn note_layout_reserves_the_wake_mailbox() {
 fn an_old_envelope_type_is_unsupported() {
     let mut envelope = wire::elf_note(&artifacts(STARTUP).note);
     envelope[8..12].copy_from_slice(&0x5250_3102u32.to_le_bytes());
-    assert_eq!(note::descriptor(&envelope).err(), Some(Error::Unsupported));
+    assert_eq!(
+        note::descriptor(&envelope).err(),
+        Some(Error::OtherType { found: 0x5250_3102 })
+    );
 }
 
 #[test]
@@ -77,10 +80,16 @@ fn an_old_descriptor_version_is_unsupported() {
     let a = artifacts(STARTUP);
     let mut envelope = wire::elf_note(&a.note);
     envelope[24..26].copy_from_slice(&2u16.to_le_bytes());
-    assert_eq!(note::descriptor(&envelope).err(), Some(Error::Unsupported));
+    assert_eq!(
+        note::descriptor(&envelope).err(),
+        Some(Error::OtherVersion { found: 2 })
+    );
     let mut descriptor = a.note;
     descriptor[8..10].copy_from_slice(&2u16.to_le_bytes());
-    assert_eq!(Note::parse(&descriptor).err(), Some(Error::Unsupported));
+    assert_eq!(
+        Note::parse(&descriptor).err(),
+        Some(Error::OtherVersion { found: 2 })
+    );
 }
 
 #[test]
@@ -138,7 +147,7 @@ fn malformed_wake_record_and_stale_layout_are_rejected() {
         // Unknown critical TLV (and missing LINK_WAKE).
         (wake - 8, 0x29, Error::UnknownCritical { kind: 0x29 }),
         (wake - 6, 0, record),                     // non-critical
-        (wake, 2, record),                         // unknown wake ABI
+        (wake, 2, Error::WakeAbi { found: 2 }),    // unknown wake ABI
         (wake + 2, 0x80, record),                  // mailbox overlaps status
         (wake + 4, 32, record),                    // mailbox truncated
         (wake + 6, 0, conflict(note::LINK)),       // wrong vector owner
@@ -169,6 +178,43 @@ fn malformed_wake_record_and_stale_layout_are_rejected() {
         Some(Error::Conflict {
             kind: note::SHM_REGION,
             with: note::LINK_WAKE
+        })
+    );
+
+    // An unknown non-critical kind in place of LINK_WAKE leaves the region without it.
+    let mut no_wake = a.note.clone();
+    no_wake[wake - 8] = 0x29;
+    no_wake[wake - 6] = 0;
+    reseal(&mut no_wake);
+    assert_eq!(
+        Note::parse(&no_wake).err(),
+        Some(Error::Missing {
+            kind: note::LINK_WAKE
+        })
+    );
+
+    // A second copy of the one region repeats its name; renamed, it still overlaps.
+    let len = note.get(note::SHM_REGION).unwrap().value.len();
+    let copy = &a.note[region - 8..region + len.next_multiple_of(4)];
+    let mut same_name = a.note.clone();
+    same_name.extend_from_slice(copy);
+    reseal(&mut same_name);
+    assert_eq!(
+        Note::parse(&same_name).err(),
+        Some(Error::SameName {
+            first: 0,
+            second: 1
+        })
+    );
+    let mut overlap = same_name.clone();
+    let renamed = a.note.len() + 8 + 45;
+    overlap[renamed] = overlap[renamed].wrapping_add(1);
+    reseal(&mut overlap);
+    assert_eq!(
+        Note::parse(&overlap).err(),
+        Some(Error::Overlap {
+            first: 0,
+            second: 1
         })
     );
 
