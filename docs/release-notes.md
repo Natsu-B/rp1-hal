@@ -2,6 +2,11 @@
 
 STATIC
 
+- **Breaking. STATIC.** `rp1_hal::dma::Irq::__on_interrupt()` returns `()`. The fired bitmap
+  (payload channels in the low byte, request ACK channels in the high byte) is
+  `Irq::__on_interrupt_observed() -> u16`, behind `test-hooks`, for the lab's IRQ40 observer;
+  only with it (and in host tests) does the dispatcher keep each channel's block phase.
+
 - **Breaking. STATIC.** The safety monitor's lab instrumentation left rp1-hal. The tick and
   release counters, the stall injector and the SysTick stamps of `rp1_hal::safety::lab` are in
   `lab/safe-outputs`, which routes its generated SysTick handlers and starts through them.

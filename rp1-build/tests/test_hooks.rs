@@ -17,6 +17,7 @@ const HOOKS: &[(&str, &str)] = &[
     ("rp1-linux/src/lib.rs", "fn __send_without_readback"),
     ("rp1-linux/src/lib.rs", "fn __push_without_wake"),
     ("rp1-hal/src/platform/pcie.rs", "fn __map_shm_for_probe"),
+    ("rp1-hal/src/dma/irq.rs", "fn __on_interrupt_observed"),
     ("rp1-hal/src/safety.rs", "mod probe"),
     ("rp1-rt/src/status.rs", "fn __record_stop_before_park"),
     ("rp1-build/src/lib.rs", "fn __configure_delivery_fixture"),

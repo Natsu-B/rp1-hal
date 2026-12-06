@@ -89,6 +89,7 @@ impl Fixture {
     }
 
     fn irq(&mut self) -> u16 {
+        let mut fired = 0;
         dispatch_pending(
             self.io.read(BASE + common::INTSTATUS) as u8,
             |n, pending| {
@@ -96,9 +97,11 @@ impl Fixture {
                 if let Some(waker) = delivery.waker {
                     waker.wake();
                 }
-                delivery.phase
+                fired |= fired_bit(n, delivery.phase?);
+                Some(())
             },
-        )
+        );
+        fired
     }
 }
 

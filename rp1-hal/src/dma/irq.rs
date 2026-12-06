@@ -12,6 +12,7 @@ use crate::driver_irq::{DeviceLine, SlotLine};
 
 const IRQ: u8 = crate::pac::Interrupt::DMA as u8;
 
+/// The block a channel runs: its payload, or the request ACK block that follows a PIO payload.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
     Payload,
@@ -19,6 +20,8 @@ pub(super) enum Phase {
 }
 
 struct Completion {
+    /// For the lab's fired bitmap ([`Irq::__on_interrupt_observed`]) and the host tests.
+    #[cfg(any(test, feature = "test-hooks"))]
     phase: Phase,
     signal_closed: bool,
     /// Terminal bits the ISR observed for the current block.
@@ -29,9 +32,10 @@ struct Completion {
 }
 
 impl Completion {
-    const fn new(phase: Phase) -> Self {
+    const fn new() -> Self {
         Self {
-            phase,
+            #[cfg(any(test, feature = "test-hooks"))]
+            phase: Phase::Payload,
             signal_closed: false,
             status: 0,
             evidence: 0,
@@ -45,6 +49,7 @@ impl Completion {
         if terminal == 0 {
             return None;
         }
+        #[cfg(any(test, feature = "test-hooks"))]
         let first = self.status == 0;
         let new_status = terminal & !self.status != 0;
         self.status |= terminal;
@@ -55,6 +60,7 @@ impl Completion {
         let changed = new_status || stuck;
         self.evidence = self.evidence.wrapping_add(u32::from(changed));
         Some(Delivery {
+            #[cfg(any(test, feature = "test-hooks"))]
             phase: first.then_some(self.phase),
             waker: if changed { self.waker.take() } else { None },
             changed,
@@ -87,6 +93,8 @@ impl Completion {
 }
 
 struct Delivery {
+    /// The block whose first terminal status this is.
+    #[cfg(any(test, feature = "test-hooks"))]
     phase: Option<Phase>,
     waker: Option<Waker>,
     changed: bool,
@@ -124,7 +132,7 @@ impl Dispatch {
         Self {
             line: None,
             line_faulted: false,
-            channels: [const { Completion::new(Phase::Payload) }; 8],
+            channels: [const { Completion::new() }; 8],
         }
     }
 
@@ -137,6 +145,7 @@ impl Dispatch {
         let channel = &mut self.channels[n as usize];
         if self.line_faulted {
             return Some(Delivery {
+                #[cfg(any(test, feature = "test-hooks"))]
                 phase: None,
                 waker: Some(channel.waker.take()?),
                 changed: false,
@@ -194,8 +203,26 @@ impl<const CORE: u8, G: Gate> Irq<CORE, G> {
     /// Call only from the installed IRQ40 handler on CORE.
     #[doc(hidden)]
     #[inline(always)]
-    pub unsafe fn __on_interrupt() -> u16 {
+    pub unsafe fn __on_interrupt() {
         Line::<Self>::on_interrupt()
+    }
+
+    /// [`Self::__on_interrupt`] that also returns which channels it delivered a block's first
+    /// terminal status for: payload blocks in the low byte, request ACK blocks in the high byte.
+    /// For the lab's IRQ40 observer.
+    ///
+    /// # Safety
+    /// As [`Self::__on_interrupt`].
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    #[inline(always)]
+    pub unsafe fn __on_interrupt_observed() -> u16 {
+        let mut fired = 0;
+        dispatch_pending(Mmio.read(BASE + common::INTSTATUS) as u8, |n, pending| {
+            fired |= fired_bit(n, Line::<Self>::deliver(n, pending)?.phase?);
+            Some(())
+        });
+        fired
     }
 }
 
@@ -241,7 +268,10 @@ impl<M: Mode> Line<M> {
                 return Err(Error::Busy);
             }
             channel.signal_closed = false;
-            channel.phase = phase;
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                channel.phase = phase;
+            }
             Ok(match phase {
                 Phase::Payload => channel.waker.take(),
                 Phase::RequestAck => None,
@@ -271,18 +301,24 @@ impl<M: Mode> Line<M> {
     }
 
     #[inline(always)]
-    fn on_interrupt() -> u16 {
+    fn on_interrupt() {
         dispatch_pending(Mmio.read(BASE + common::INTSTATUS) as u8, |n, pending| {
-            let delivery = Self::with(|state| state.fire(&mut Mmio, n, pending))??;
-            if delivery.changed {
-                // A fault can be followed by a disable event needed for the stop proof.
-                rp1_rt::send_event();
-            }
-            if let Some(waker) = delivery.waker {
-                waker.wake();
-            }
-            delivery.phase
-        })
+            Self::deliver(n, pending).map(|_| ())
+        });
+    }
+
+    /// Channel `n`'s terminal status, if any: its waker woken, an event sent for new evidence.
+    #[inline(always)]
+    fn deliver(n: u8, pending: &mut PendingChannels) -> Option<Delivery> {
+        let mut delivery = Self::with(|state| state.fire(&mut Mmio, n, pending))??;
+        if delivery.changed {
+            // A fault can be followed by a disable event needed for the stop proof.
+            rp1_rt::send_event();
+        }
+        if let Some(waker) = delivery.waker.take() {
+            waker.wake();
+        }
+        Some(delivery)
     }
 
     /// Waits need an unmasked thread and an enabled line.
@@ -349,21 +385,21 @@ fn unavailable() -> Error {
     timer::Error::from(rp1_rt::interrupt::ContextError::IrqUnavailable).into()
 }
 
-fn dispatch_pending(
-    status: u8,
-    mut fire: impl FnMut(u8, &mut PendingChannels) -> Option<Phase>,
-) -> u16 {
+/// `fire` for each pending channel, lowest first; `fire` may add channels to revisit.
+fn dispatch_pending(status: u8, mut fire: impl FnMut(u8, &mut PendingChannels) -> Option<()>) {
     let mut pending = PendingChannels::new(status);
-    let mut fired = 0;
     while pending.channels != 0 {
         let n = pending.channels.trailing_zeros() as u8;
         pending.channels &= !(1 << n);
-        if let Some(phase) = fire(n, &mut pending) {
-            // Each half is an eight-channel bitmap, payload low and request ACK high.
-            fired |= 1 << (n + 8 * phase as u8);
-        }
+        fire(n, &mut pending);
     }
-    fired
+}
+
+/// Channel `n`'s bit of a fired bitmap: two eight-channel halves, payload low and request ACK
+/// high.
+#[cfg(any(test, feature = "test-hooks"))]
+fn fired_bit(n: u8, phase: Phase) -> u16 {
+    1 << (n + 8 * phase as u8)
 }
 
 fn notice_probe<T>(

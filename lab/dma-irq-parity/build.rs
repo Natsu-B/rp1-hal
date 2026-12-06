@@ -9,18 +9,21 @@ fn main() {
     let types = [("PingWord", rp1_build::metadata::TypeInfo::of::<u32>())];
     rp1_build::configure_with_manifest(Path::new(manifest), &types).unwrap();
 
-    // Keep the generated IRQ40 binding and ISRAM placement. This fixture wraps the dispatcher's
-    // call site to time delivery and read the fired bitmap. Exactly one wrapped dispatcher
-    // means the owner core has its IRQ40 handler.
+    // Keep the generated IRQ40 binding and ISRAM placement. This fixture replaces the
+    // dispatcher's call with rp1-hal's observed dispatcher (`test-hooks`), wrapped to time
+    // delivery and read the fired bitmap. Exactly one replaced dispatcher means the owner core
+    // has its IRQ40 handler.
     let generated = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("rp1.rs");
     let source = fs::read_to_string(&generated).unwrap();
-    let dispatch = format!("unsafe {{ ::rp1_hal::dma::Irq::<{core}>::__on_interrupt() }}");
-    assert_eq!(source.matches(&format!("{dispatch};")).count(), 1);
+    let dispatch = format!("unsafe {{ ::rp1_hal::dma::Irq::<{core}>::__on_interrupt() }};");
+    assert_eq!(source.matches(&dispatch).count(), 1);
     fs::write(
         generated,
         source.replace(
-            &format!("{dispatch};"),
-            &format!("crate::observe_irq(|| {dispatch});"),
+            &dispatch,
+            &format!(
+                "crate::observe_irq(|| unsafe {{ ::rp1_hal::dma::Irq::<{core}>::__on_interrupt_observed() }});"
+            ),
         ),
     )
     .unwrap();
