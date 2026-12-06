@@ -53,13 +53,15 @@ run() (
         before=$(irq_count)
     fi
     busybox timeout -s KILL 60 /bin/ping-client --test "$mode" rtt
+    busybox timeout -s KILL 120 /bin/ping-client --test "$mode" late
     if [ "$mode" = irq ]; then
+        # The RTT replies arrive before the client sleeps, so only the delayed
+        # replies of the late step are certain to need a UIO wake.
         cat /proc/interrupts
         after=$(irq_count)
         echo "PING_IRQ before=$before after=$after"
         test "$after" -gt "$before"
     fi
-    busybox timeout -s KILL 120 /bin/ping-client --test "$mode" late
     ready after
     if [ "$mode" = irq ]; then
         busybox timeout -s KILL 5 /bin/ping-client --test irq panic

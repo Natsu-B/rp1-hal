@@ -65,11 +65,11 @@ def verify(uart0, uart10, mode, bundle, client_sha, previous_boot=None):
     rtt = required(rf"PING_RTT mode={mode} n=5000 failed=0 p50_us=(\d+) p99_us=(\d+) max_us=(\d+)")
     if not int(rtt[1]) <= int(rtt[2]) <= int(rtt[3]):
         raise ValueError("RTT percentiles are out of order")
+    required(rf"PING_LATE mode={mode} n=5000 injected=50 posted=50 echoed=5000 replied=50 wrong=0 failed=0")
     if mode == "irq":
         counts = required(r"PING_IRQ before=(\d+) after=(\d+)")
         if int(counts[2]) <= int(counts[1]):
             raise ValueError("rp1:irq count did not increase")
-    required(rf"PING_LATE mode={mode} n=5000 injected=50 posted=50 echoed=5000 replied=50 wrong=0 failed=0")
     if status("after") != generation:
         raise ValueError("Ready generation changed")
     if mode == "irq":
