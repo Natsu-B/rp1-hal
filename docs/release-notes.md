@@ -9,7 +9,7 @@ STATIC
   | Before | After |
   |---|---|
   | `transfer.start()` | `transfer.start_sm()` |
-  | `PioTransfer::sync_start(&mut [&mut a, &mut b])` | `PioTxTransfer::start_sms_together(&mut [&mut a, &mut b])` |
+  | `PioTransfer::sync_start(&mut [&mut a, &mut b])` | `PioTxTransfer::sync_start(&mut [&mut a, &mut b])` |
   | `transfer.tx_fifo_level()` returning `Option<u8>` | `u8` (TX only) |
   | `TxStartError::NotTx`, `prefill_polling` returning `Invalid` on RX | do not compile |
 

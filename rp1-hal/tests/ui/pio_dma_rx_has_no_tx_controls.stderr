@@ -22,8 +22,8 @@ error[E0599]: no method named `tx_fifo_level` found for struct `PioTransfer<'t, 
 17 |     let _ = transfer.tx_fifo_level();
    |                      ^^^^^^^^^^^^^ method not found in `PioTransfer<'_, rp1_hal::dma::Polling<1, PioRequests>>`
 
-error[E0599]: no associated function or constant named `start_sms_together` found for struct `PioTransfer<'t, M>` in the current scope
+error[E0599]: no associated function or constant named `sync_start` found for struct `PioTransfer<'t, M>` in the current scope
   --> tests/ui/pio_dma_rx_has_no_tx_controls.rs:18:26
    |
-18 |     let _ = PioTransfer::start_sms_together(&mut [&mut transfer]);
-   |                          ^^^^^^^^^^^^^^^^^^ associated function or constant not found in `PioTransfer<'_, _>`
+18 |     let _ = PioTransfer::sync_start(&mut [&mut transfer]);
+   |                          ^^^^^^^^^^ associated function or constant not found in `PioTransfer<'_, _>`

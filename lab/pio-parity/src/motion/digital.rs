@@ -500,8 +500,7 @@ impl Bench {
         let (pa, pb) = (ta.tx_fifo_level(), tb.tx_fifo_level());
         check((pa, pb) == (1, 1), "sync_prefill")?;
         let start = now();
-        PioTxTransfer::start_sms_together(&mut [&mut ta, &mut tb])
-            .map_err(|_| "start_sms_together")?;
+        PioTxTransfer::sync_start(&mut [&mut ta, &mut tb]).map_err(|_| "sync_start")?;
         let rise0 = edge(&mut crx, wait)?;
         let rise1 = edge(&mut drx, wait)?;
         let fall0 = edge(&mut crx, wait)?;

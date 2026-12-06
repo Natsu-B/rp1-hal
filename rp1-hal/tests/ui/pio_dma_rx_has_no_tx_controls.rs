@@ -15,7 +15,7 @@ fn rx_controls(
     let _ = transfer.prefill_polling(end);
     let _ = transfer.start_sm();
     let _ = transfer.tx_fifo_level();
-    let _ = PioTransfer::start_sms_together(&mut [&mut transfer]);
+    let _ = PioTransfer::sync_start(&mut [&mut transfer]);
 }
 
 fn main() {}

@@ -106,7 +106,7 @@ the DMA transfer, use its IRQ-backed `wait` to prefill, then call
 `transfer.start_sm()` before reclamation. For longer transfers, use
 `transfer.prefill_polling(end)` to wait for the first queued TX word, then
 start while DMA continues feeding the FIFO. Use `tx_fifo_level()` when a
-specific fill level matters. `PioTxTransfer::start_sms_together(&mut [&mut a, &mut b])`
+specific fill level matters. `PioTxTransfer::sync_start(&mut [&mut a, &mut b])`
 validates two to four DMA-owned TX SMs and enables them with one divider
 restart and enable write. An empty FIFO, stale clock, already running SM,
 stop or quarantine returns a specific `TxStartError`. Each transfer retains

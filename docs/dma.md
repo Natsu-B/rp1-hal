@@ -324,7 +324,7 @@ match transfer.try_reclaim() {
 
 The send path uses `try_start_to_pio(&mut src, &mut tx)` with a reserved TX FIFO. It returns a
 `PioTxTransfer`, which adds the TX SM controls (`prefill_polling`, `start_sm`,
-`start_sms_together`, `tx_fifo_level`, `tx_drain`) to the `PioTransfer` operations; an RX
+`sync_start`, `tx_fifo_level`, `tx_drain`) to the `PioTransfer` operations; an RX
 transfer is a plain `PioTransfer` and has no such calls. `PioTransfer::from(tx)` gives up the
 controls where one code path handles both directions. Like rp-hal's
 single-buffer DMA, the FIFO type determines direction and pacing. RP1 uses one
@@ -366,7 +366,7 @@ instructions temporarily disable autopull and side-set. After observing
 channel disable or completion, the driver masks DREQ and retires the latched
 request with a one-word SRAM self-copy. Reuse requires terminal proof for both
 operations. Reclaiming a cancelled or failed TX clears the TX FIFO and shift
-state and preserves the RX FIFO. `start_sm` and `start_sms_together` return
+state and preserves the RX FIFO. `start_sm` and `sync_start` return
 `TxStartError::NeedsRestart` until `restart` restores its entry PC and initial outputs. A cancelled RX
 transfer may have written a prefix.
 

@@ -1692,7 +1692,7 @@ fn prefills_are_checked_before_any_group_member_is_enabled() {
         io.fstat_override = Some(tx_empty(1));
         let before = io.writes.len();
         assert_eq!(
-            PioTxTransfer::start_sms_together_with(&mut io, &mut [&mut ta, &mut tb]),
+            PioTxTransfer::sync_start_with(&mut io, &mut [&mut ta, &mut tb]),
             Err(TxStartError::Empty)
         );
         assert_eq!(io.writes.len(), before);
@@ -1700,12 +1700,12 @@ fn prefills_are_checked_before_any_group_member_is_enabled() {
         let c1 = channel_base(1) + ch::INTSTATUS;
         io.regs.insert(c1, int::CH_ABORTED);
         assert_eq!(
-            PioTxTransfer::start_sms_together_with(&mut io, &mut [&mut ta, &mut tb]),
+            PioTxTransfer::sync_start_with(&mut io, &mut [&mut ta, &mut tb]),
             Err(TxStartError::Quarantined)
         );
         io.regs.insert(c1, int::CH_DISABLED);
         assert_eq!(
-            PioTxTransfer::start_sms_together_with(&mut io, &mut [&mut ta, &mut tb]),
+            PioTxTransfer::sync_start_with(&mut io, &mut [&mut ta, &mut tb]),
             Err(TxStartError::Stopping)
         );
         assert_eq!(io.writes.len(), before);
@@ -1716,7 +1716,7 @@ fn prefills_are_checked_before_any_group_member_is_enabled() {
         io.regs.insert(CTRL, 4);
         let before = io.writes.len();
         assert_eq!(
-            PioTxTransfer::start_sms_together_with(&mut io, &mut [&mut ta, &mut tb]),
+            PioTxTransfer::sync_start_with(&mut io, &mut [&mut ta, &mut tb]),
             Ok(())
         );
         assert_eq!(&io.writes[before..], &[(CTRL, 0x307)]);

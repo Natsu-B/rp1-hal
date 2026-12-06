@@ -768,11 +768,11 @@ impl<M: Mode> PioTxTransfer<'_, M> {
     /// Start the TX SMs of two to four prefilled transfers on one PIO block. The enable bits
     /// and divider restart bits are written together. If a transfer fails
     /// validation, no member starts.
-    pub fn start_sms_together(transfers: &mut [&mut Self]) -> Result<(), TxStartError> {
-        Self::start_sms_together_with(&mut Mmio, transfers)
+    pub fn sync_start(transfers: &mut [&mut Self]) -> Result<(), TxStartError> {
+        Self::sync_start_with(&mut Mmio, transfers)
     }
 
-    fn start_sms_together_with(
+    fn sync_start_with(
         io: &mut impl Registers,
         transfers: &mut [&mut Self],
     ) -> Result<(), TxStartError> {
