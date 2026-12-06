@@ -5,9 +5,12 @@ Each handler is bounded by its deepest call path, where every stack decrease of 
 counts once and returns never count. That needs every path to an instruction, loops included, to
 have the same depth, which is checked. Tail calls and linker thunks are calls. Panic paths are
 cut: a panic fails the run. A register call must use the fixture's waker table or a Thumb
-address loaded from a literal pool in straight-line code. Unresolved targets are errors. A
-conditional register call (inside an IT block) counts its callee as if it were always taken: a
-call that returns leaves the depth unchanged on both paths. Other conditional calls are errors.
+address loaded from a literal pool in straight-line code. Unresolved targets are errors. The
+waker call may be predicated: a register BLX in the last slot of its IT block, under that slot's
+condition, with its slot loaded under the same condition in the same block and only moves of
+other argument registers between; its callee counts as if the call were always taken (a call
+that returns leaves the depth unchanged on both paths). Other conditional calls, and any
+predicated instruction that moves SP, are errors.
 `stack-paths` (lab/README.md) does not accept these images: their outlined epilogues raise SP
 above the piece's entry.
 
@@ -47,7 +50,8 @@ class Unbounded(Exception):
 
 
 def it_slot(code, n):
-    """(index of the IT, condition) of the IT block that holds instruction n, or None."""
+    """(index of the IT, condition, last) of the IT block that holds instruction n, or None.
+    `last`: n is the block's final slot."""
     for back in range(1, 5):
         if n - back < 0:
             return None
@@ -56,8 +60,21 @@ def it_slot(code, n):
             slots = "t" + op[2:]
             if back > len(slots) or args not in INVERSE:
                 return None
-            return n - back, args if slots[back - 1] == "t" else INVERSE[args]
+            return n - back, args if slots[back - 1] == "t" else INVERSE[args], back == len(slots)
     return None
+
+
+def written(op, args):
+    """Registers one instruction may write (a superset: a store's source counts too)."""
+    regs = {args.split(",")[0].rstrip("!").strip()}
+    if re.match(r"(ldrd|ldrexd|[us]mull|[us]mlal)", op):
+        regs.add(args.split(",")[1].strip())
+    if re.match(r"(pop|ldm)", op) and "{" in args:
+        listed = re.search(r"\{(.*?)\}", args)[1]
+        for part in listed.split(","):
+            ends = [REGISTERS.index(name.strip()) for name in part.split("-")]
+            regs.update(REGISTERS[ends[0]:ends[-1] + 1])
+    return regs
 
 
 def register_count(args):
@@ -76,6 +93,8 @@ def immediate(args):
 
 def stack_change(op, args):
     """Bytes by which one instruction lowers SP. Negative if it raises SP."""
+    if re.match(r"(pop|ldm)", op) and "{" in args and re.search(r"\bsp\b", args.split("{", 1)[1]):
+        raise Unbounded(f"SP written: {op} {args}")
     if op == "push" or op == "stmdb" and args.startswith("sp!"):
         return 4 * register_count(args)
     if op == "pop" or op in ("ldm", "ldmia") and args.startswith("sp!"):
@@ -87,6 +106,8 @@ def stack_change(op, args):
     if after := re.search(r"\[sp\], #(-?\d+)", args):
         return -int(after[1])
     if re.match(r"sp(,|!|$)", args) and op not in ("cmp", "tst", "str", "stmia", "stm"):
+        raise Unbounded(f"SP written: {op} {args}")
+    if op.startswith("msr") and re.match(r"(msp|psp)\b", args, re.I):
         raise Unbounded(f"SP written: {op} {args}")
     return 0
 
@@ -143,8 +164,11 @@ class Program:
 
     def outlined_net(self, address):
         """By how much a call to this address leaves SP lower. Only an outlined piece may."""
-        start = self.entry(address)
-        if (target := self.thunk(self.code[start][1])) is not None:
+        start, seen = self.entry(address), set()
+        while (target := self.thunk(self.code[start][1])) is not None:
+            if start in seen:
+                raise Unbounded(f"thunk cycle through {self.code[start][0]}")
+            seen.add(start)
             start = self.entry(target)
         if not self.code[start][0].startswith(OUTLINED):
             return 0
@@ -206,12 +230,17 @@ class Program:
         n = index[pc]
         _, op, args = code[n]
         following = code[n + 1][0] if n + 1 < len(code) else None
+        slot = it_slot(code, n)
         call = re.fullmatch(rf"blx?({CONDITION}|al)", op)
-        if call and not (op.startswith("blx") and args in REGISTERS and it_slot(code, n)):
+        # Only a register BLX in the last slot of its IT block, under that slot's condition.
+        if call and not (
+            op.startswith("blx") and args in REGISTERS and slot and slot[1:] == (call[1], True)
+        ):
             raise Unbounded(f"{function.name}: conditional call at {pc:#x}")
         base = re.match(rf"(push|pop|bx|ldr|ldmia|add|sub|blx)({CONDITION})$", op)
-        conditional = base and not (op in ("subs", "adds"))
-        if conditional:
+        # Inside an IT block every instruction is conditional, whatever its listed name.
+        conditional = slot is not None or base and not (op in ("subs", "adds"))
+        if base and conditional:
             op = base[1]
         change = stack_change(op, args)
         function.frame += max(change, 0)
@@ -303,23 +332,52 @@ class Program:
         site = f"{function.name}: call through a register at {pc:#x}"
         if not HANDLER.match(function.name) or not self.waker_table:
             raise Unbounded(site)
-        call = it_slot(code, n) if code[n][1] != "blx" else None
-        load = None
-        for back, (_, op, args) in enumerate(reversed(code[:n]), 1):
-            if op.startswith(("b", "cb")) and not op.startswith(("bic", "bfi", "bfc")):
-                break
-            if args.split(",")[0] == register:
-                # Unconditional, or under the call's own condition in the call's IT block.
-                same_block = call is not None and op == f"ldr{call[1]}" and it_slot(code, n - back) == call
-                if op == "ldr" or same_block:
-                    load = re.match(rf"{register}, \[(?:r\d+|sl|fp|ip), #(4|8)\]$", args)
-                break
-        if load is None:
+        if code[n][1] == "blx":
+            at = self.unconditional_load(code, n, register)
+        else:
+            at = self.predicated_load(code, n, register)
+        load = at is not None and re.match(rf"{register}, \[(?:r\d+|sl|fp|ip), #(4|8)\]$", code[at][2])
+        if not load:
             raise Unbounded(f"{site} is not a waker table slot")
+        # Every way to the call passes the load: no branch or table enters after it.
+        for _, op, args in code:
+            if op in ("tbb", "tbh"):
+                raise Unbounded(f"{site}: a jump table may enter before it")
+            if re.match(rf"(b|b(?:{CONDITION})|cbn?z)$", op) and (found := TARGET.search(args)):
+                if code[at][0] < int(found[1], 16) <= pc:
+                    raise Unbounded(f"{site}: a branch enters between the load and the call")
         self.wakes.append(pc)
         if len(self.wakes) > 1:
             raise Unbounded(f"{site} is a second one")
         return self.waker_table[int(load[1]) // 4] & ~1
+
+    @staticmethod
+    def unconditional_load(code, n, register):
+        """Index of the load that last wrote `register` before the unconditional call n in
+        straight-line code (no branch between), or None if another instruction did."""
+        for at in range(n - 1, -1, -1):
+            _, op, args = code[at]
+            if op.startswith(("b", "cb", "it")) and not op.startswith(("bic", "bfi", "bfc")):
+                return None
+            if register in written(op, args):
+                return at if op == "ldr" and it_slot(code, at) is None else None
+        return None
+
+    @staticmethod
+    def predicated_load(code, n, register):
+        """Index of the load of `register` under the call's own condition in the call's IT
+        block, with only moves of other argument registers between them; else None."""
+        block, condition, _ = it_slot(code, n)
+        for at in range(n - 1, block, -1):
+            _, op, args = code[at]
+            if it_slot(code, at)[1] != condition:
+                return None
+            if op == f"ldr{condition}" and args.split(",")[0] == register:
+                return at
+            move = re.fullmatch(rf"(r[0-3]), (r\d+|sl|fp|ip)", args)
+            if op != f"mov{condition}" or not move or move[1] == register:
+                return None
+        return None
 
     def depth(self, address, below=()):
         """(bytes, path) of the deepest call path."""

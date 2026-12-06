@@ -81,9 +81,19 @@ class StackBoundTests(unittest.TestCase):
     def test_conditional_calls_inside_it_are_unbounded(self):
         for condition in ("eq", "al"):
             self.unbounded("conditional call", leaf(), framed(f"it\t{condition}", f"bl{condition}\t20002000 <leaf>"))
-        # A conditional register call outside an IT block, or under IT AL.
-        self.unbounded("conditional call", leaf(), framed("blxeq\tr3"))
-        self.unbounded("conditional call", leaf(), framed("it\tal", "blxal\tr3"))
+        for body in (
+            # Outside an IT block, or under IT AL.
+            ("blxeq\tr3",),
+            ("it\tal", "blxal\tr3"),
+            # The block ended before the call.
+            ("it\tne", "movne\tr0, r2", "blxne\tr3"),
+            # Not the block's last slot.
+            ("itt\tne", "blxne\tr3", "movne\tr0, r2"),
+            # A suffix other than the slot's condition.
+            ("itt\tne", "movne\tr0, r2", "blxeq\tr3"),
+            ("ite\tne", "movne\tr0, r2", "blxne\tr3"),
+        ):
+            self.unbounded("conditional call", leaf(), framed(*body))
         # Under IT, a register call that is not the waker site stays unresolved.
         self.unbounded("through a register", leaf(), framed("it\teq", "blxeq\tr3"))
 
@@ -92,18 +102,35 @@ class StackBoundTests(unittest.TestCase):
             return framed(*body, name="__rp1_p0_DMA")
 
         site = ("cmp.w\tsl, #0", "ittt\tne", "ldrne.w\tr1, [sl, #4]", "movne\tr0, r2", "blxne\tr1")
-        program = Program("\n".join((leaf(), handler(*site))), {}, WAKER)
-        # The callee counts as if the call were always taken.
-        self.assertEqual(program.depth(ROOT)[0], 8 + 32)
-        self.assertEqual(len(program.wakes), 1)
+        # The load and the call in the final else slots.
+        other = ("cmp.w\tsl, #0", "itee\tne", "movne\tr0, r2", "ldreq.w\tr1, [sl, #4]", "blxeq\tr1")
+        for good in (site, other):
+            program = Program("\n".join((leaf(), handler(*good))), {}, WAKER)
+            # The callee counts as if the call were always taken.
+            self.assertEqual(program.depth(ROOT)[0], 8 + 32)
+            self.assertEqual(len(program.wakes), 1)
         reason = "through a register"
         for bad in (
             # The load under the other condition of the same block.
             ("cmp.w\tsl, #0", "itte\tne", "movne\tr0, r2", "ldrne.w\tr1, [sl, #4]", "blxeq\tr1"),
+            # An else slot between the load and the call may change the flags.
+            ("itet\tne", "ldrne.w\tr1, [sl, #4]", "cmpeq\tr0, #0", "blxne\tr1"),
+            # The call register written again, by a second destination.
+            ("ittt\tne", "ldrne.w\tr1, [sl, #4]", "ldrdne\tr0, r1, [r3]", "blxne\tr1"),
+            # A move into the call register, or not of an argument register.
+            ("ittt\tne", "ldrne.w\tr1, [sl, #4]", "movne\tr1, r2", "blxne\tr1"),
+            ("ittt\tne", "ldrne.w\tr1, [sl, #4]", "movne\tr4, r2", "blxne\tr1"),
             # The load in an earlier IT block.
             ("it\tne", "ldrne.w\tr1, [sl, #4]", "it\tne", "blxne\tr1"),
+            # A load before the block: no reaching definition is shown for the call.
+            ("ldr.w\tr1, [sl, #4]", "it\tne", "blxne\tr1"),
             # A conditional load before an unconditional call.
             ("it\tne", "ldrne.w\tr1, [sl, #4]", "blx\tr1"),
+            # A predicated write between an unconditional load and its call.
+            ("ldr\tr1, [sl, #4]", "it\teq", "moveq\tr1, r5", "blx\tr1"),
+            # A branch into the sequence bypasses the load (the call is at root+0xc).
+            ("cbz\tr0, 2000100c <root+0xc>", *site),
+            ("cbz\tr0, 20001006 <root+0x6>", "ldr\tr2, [r4, #4]", "blx\tr2"),
             # Not a waker slot.
             ("itt\tne", "ldrne.w\tr1, [sl, #0]", "blxne\tr1"),
             ("itt\tne", "movne\tr1, sl", "blxne\tr1"),
@@ -112,6 +139,31 @@ class StackBoundTests(unittest.TestCase):
         # Only in the DMA handler, and only once.
         self.unbounded(reason, leaf(), framed(*site), waker=WAKER)
         self.unbounded(reason, leaf(), handler(*site, *site), waker=WAKER)
+
+    def test_a_conditional_call_through_thunks_must_not_move_the_stack(self):
+        # The waker slot leads through two linker thunks to an outlined piece that raises SP.
+        first = function(
+            "__Thumbv7ABSLongThunk_a", TARGET,
+            "movw\tip, #12288\t@ 0x3000", "movt\tip, #8192\t@ 0x2000", "bx\tip",
+        )
+        second = function(
+            "__Thumbv7ABSLongThunk_b", 0x2000_3000,
+            "movw\tip, #16385\t@ 0x4001", "movt\tip, #8192\t@ 0x2000", "bx\tip",
+        )
+        piece = function("OUTLINED_FUNCTION_0", 0x2000_4000, "add\tsp, #4", "bx\tlr")
+        site = ("ittt\tne", "ldrne.w\tr1, [sl, #4]", "movne\tr0, r2", "blxne\tr1")
+        handler = framed(*site, name="__rp1_p0_DMA")
+        self.unbounded("conditional stack", first, second, piece, handler, waker=WAKER)
+        self.assertEqual(Program("\n".join((first, second, piece)), {}).outlined_net(TARGET), -4)
+
+    def test_a_predicated_or_unmodelled_sp_write_is_unbounded(self):
+        # Both stores counted would balance; with r0 != 0 each round lowers SP by 4.
+        loop = ("cmp\tr0, #0", "ite\tne", "strne.w\tr4, [sp, #-4]!", "streq.w\tr4, [sp, #4]!",
+                "b.n\t20001002 <root+0x2>")
+        self.unbounded("conditional stack", framed(*loop))
+        self.unbounded("conditional stack", framed("it\tne", "ldrne.w\tr4, [sp], #4"))
+        for write in ("msr\tMSP, r0", "msr\tPSP, r0", "ldmia.w\tr0, {r4, sp}", "pop\t{r4, sp}"):
+            self.unbounded("SP written", framed(write))
 
     def test_a_loop_must_restore_the_stack(self):
         self.assertEqual(depth(framed("bne.n\t20001002 <root+0x2>")), 8)
