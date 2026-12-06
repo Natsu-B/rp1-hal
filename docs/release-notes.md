@@ -2,14 +2,17 @@
 
 STATIC
 
-- **Breaking. STATIC.** rp1-hal waits follow one convention. Non-blocking calls are
+- **Breaking. STATIC.** rp1-hal waits follow one convention. A non-blocking readiness step is
   `try_*` returning `Result<Try<T>, E>`. IRQ waits go through `x.blocking(&mut wait_timer)`
   and explicit polling through `x.polling()`, both with methods `*_until(end)` that take an
   absolute `Deadline`. By-value teardowns (`free_until`, `free_polling`,
   `free_polling_until`) keep their names and arguments. Errors keep a plain `Timeout` and
   carry every other timer refusal as `Wait(timer::Error)`. `Deadline::after(Duration::ZERO)`
   is now `Ok`: a deadline that has already elapsed. Work not yet started refuses it with
-  `Timeout` before touching the device; running DMA work makes one final probe.
+  `Timeout` before touching the device; running DMA work makes a final check
+  ([wait modes](wait-modes.md#explicit-polling) lists the per-operation entry rules and the
+  calls that keep their own result shapes). Older entries below show the spellings of their
+  own release; this table supersedes them.
 
   | Before | After |
   |---|---|
@@ -20,20 +23,23 @@ STATIC
   | `Adc::read_polling(ch)`, `read_polling_until(ch, end)`, `read_temperature_polling()` | `adc.polling().read_until(ch, end)`, `adc.polling().read_temperature_until(end)` |
   | `adc::Error::{InvalidDeadline, WrongContext, Masked, IrqUnavailable, AlarmUnavailable}` | `adc::Error::Wait(timer::Error)` |
   | SPI `transfer_polling(r, w, end)`, `flush_polling(end)` | `spi.polling().transfer_until(r, w, end)`, `flush_until(end)` |
-  | `spi::Error::{InvalidDeadline, WrongContext, IrqUnavailable, AlarmUnavailable}` (`Masked` folded into `WrongContext`) | `spi::Error::Wait(timer::Error)` |
+  | `spi::Error::{InvalidDeadline, WrongContext, IrqUnavailable, AlarmUnavailable}` (a masked call reported as `WrongContext`) | `spi::Error::Wait(timer::Error)`; a masked call is now `Wait(Masked)`, distinct from `Wait(WrongContext)` |
   | I²C `transaction_polling(addr, ops)`, `transaction_polling_until(addr, ops, end)` | `i2c.polling().transaction_until(addr, ops, end)` (or the `polling()` embedded-hal impl) |
-  | `i2c::Error::{InvalidDeadline, WrongContext, IrqUnavailable, AlarmUnavailable}` | `i2c::Error::Wait(timer::Error)` |
+  | `i2c::Error::{InvalidDeadline, WrongContext, IrqUnavailable, AlarmUnavailable}` (a masked call reported as `WrongContext`) | `i2c::Error::Wait(timer::Error)`; a masked call is now `Wait(Masked)`, distinct from `Wait(WrongContext)` |
   | I²C target `try_next_event()` → `Result<Option<Event>, _>` | `Result<Try<Event>, _>` |
   | I²C target `next_event_until(&mut timer, end)`, `next_event_polling_until(end)` | `target.blocking(&mut timer).next_event_until(end)`, `target.polling().next_event_until(end)` |
   | `TargetError::Bus(i2c::Error::…)` for timer refusals | `TargetError::Wait(timer::Error)` |
   | PWM `wait_reload_until(&mut timer, end)`, `wait_reload_polling_until(end)` | `channel.blocking(&mut timer).wait_reload_until(end)`, `channel.polling().wait_reload_until(end)` |
-  | `pwm::WaitError::Timer(..)`, `pio::WaitError::Timer(..)` | `Timeout` and `Wait(timer::Error)` |
+  | `pwm::WaitError::Timer(..)`, `pio::WaitError::Timer(..)` | `Timer(timer::Error::Timeout)` becomes the plain `Timeout`; every other timer refusal becomes `Wait(timer::Error)` |
+  | I²C target adaptor annotations `i2c::Blocking<'_, N, P, CORE>`, `i2c::Polling<'_, N, P, I>` | add the role: `i2c::Blocking<'_, N, P, CORE, Target>`, `i2c::Polling<'_, N, P, I, Target>` (`Controller` is the default) |
   | DMA `try_complete()` → `Option<Result<(), Error>>` | `Result<Try<()>, Error>` |
+  | `dma::Polling<CORE, G>` (completion mode) | `dma::Polled<CORE, G>`; `dma::Polling` and `dma::Blocking` are now the wait adaptors |
   | DMA `wait(&mut timer, end)`, `cancel_until(&mut timer, end)` | `t.blocking(&mut timer).wait_until(end)` (IRQ channels), `t.blocking(&mut timer).cancel_until(end)` (either mode) |
   | DMA `wait_polling(end)` | `t.polling().wait_until(end)` (polled channels) |
   | `Channel::copy_polling(src, dst, Duration)` | `ch.polling().copy_until(src, dst, end)` (polled channels) |
-  | `PioTxTransfer::prefill_polling(end)` | `t.polling().prefill_until(end)` (either mode) |
+  | `PioTxTransfer::prefill_polling(end)` on `&self` | `t.polling().prefill_until(end)` (either mode); needs `&mut t` |
   | `Deadline::after(Duration::ZERO)` → `Err(Timeout)` | `Ok` (already elapsed) |
+  | `timer::Error` with the default enum layout | `#[repr(u32)]`: 4-byte size and alignment, which changes the layout of driver errors that carry it |
 
 - **Breaking. STATIC.** The TX SM controls of a PIO DMA transfer are typed. `try_start_to_pio`
   returns a `PioTxTransfer`, which has them; `try_start_from_pio` returns a `PioTransfer`,
@@ -130,7 +136,7 @@ STATIC
   | `transfer.wait(&p.dma_irq, &mut wait, end)` | `transfer.wait(&mut wait, end)` |
   | `transfer.completed(&p.dma_irq).await` | `transfer.completed().await` |
   | `wait_polling` or `copy_polling` on an IRQ channel | Select `dma.irq = false` for polling completion |
-  | Application polls the TX FIFO for its first word | `transfer.prefill_polling(end)` |
+  | Application polls the TX FIFO for its first word | `transfer.prefill_polling(end)` (historical; now `transfer.polling().prefill_until(end)`, see the wait-convention entry above) |
 
 - **STATIC; HW 2026-12-04 for the lab rows of `docs/safety.md` §7** (one counted campaign of six
   cold boots, one per lab image; the earlier failed runs are listed there). Safety outputs without a lease (`docs/safety.md`). A product that
@@ -425,8 +431,8 @@ UART and I²C accept a baud rate or bus speed directly as well as a `Config`.
 | Before | After |
 | --- | --- |
 | `p.uart1.init(&clocks, 115_200.Hz())?` | `p.uart1.init(&clocks, 115_200.Hz())?` (with an owner-preserving error type) |
-| `tx.write_all(bytes)?` and `rx.read_byte()?` | `tx.polling().write_all(bytes)?` and `rx.try_read_byte()?` |
-| `if tx.try_write_byte(byte)` and `if tx.try_flush()` | `if tx.try_write_byte(byte)?` and `if tx.try_flush()?` (`Busy` after cancellation) |
+| `tx.write_all(bytes)?` and `rx.read_byte()?` | `tx.polling().write_all(bytes)?` and `rx.try_read_byte()?` (historical; `try_read_byte` now returns `Result<Try<u8>, _>`) |
+| `if tx.try_write_byte(byte)` and `if tx.try_flush()` | `if tx.try_write_byte(byte)?` and `if tx.try_flush()?` (`Busy` after cancellation). Historical: both now return `Result<Try<()>, _>`; see the wait-convention entry at the top |
 | `spi::Device::new(bus, cs)` | `spi::Device::new(bus.polling(), cs)` |
 | `p.i2c1.init(&clocks, Speed::Standard)?` and `bus.write(addr, bytes)?` | `p.i2c1.init(&clocks, Speed::Standard)?` and `bus.polling().write(addr, bytes)?` |
 | `spi::Parts<0, 11, 10, 9>` | `spi::Parts<0, rp1::Spi0Pins>` for a declared instance |
@@ -656,14 +662,15 @@ raw IRQ field. The temperature sensor is powered during setup.
 | Before | After |
 |---|---|
 | `adc.read(TEMPERATURE)?` | `adc.blocking(&mut p.wait_timer).read(TEMPERATURE)?` |
-| `adc.read_temperature()?` | `adc.blocking(&mut p.wait_timer).read_temperature()?`, or `adc.read_temperature_polling()?` for an explicit busy wait |
-| `adc.read(ain)?` | `adc.blocking(&mut p.wait_timer).read(&ain)?` using a typed board input, or `adc.read_polling(&ain)?` |
-| `let mut input = Input::<4>` and a completing `OneShot::read` | `adc.try_start(TEMPERATURE)?`, then `adc.try_sample()?` until it returns `Some` |
+| `adc.read_temperature()?` | `adc.blocking(&mut p.wait_timer).read_temperature()?`, or `adc.read_temperature_polling()?` for an explicit busy wait (historical; now `adc.polling().read_temperature_until(end)?`) |
+| `adc.read(ain)?` | `adc.blocking(&mut p.wait_timer).read(&ain)?` using a typed board input, or `adc.read_polling(&ain)?` (historical; now `adc.polling().read_until(&ain, end)?`) |
+| `let mut input = Input::<4>` and a completing `OneShot::read` | `adc.try_start(TEMPERATURE)?`, then `adc.try_sample()?` until it returns `Some` (historical; now until it returns `Try::Ready`) |
 | `adc.free()` | `adc.try_free()`, with ownership retained on error. If needed, use `adc.try_cancel()` until recovery succeeds. |
 | `token.init(clocks)?` converting to `adc::Error` | Preserve `adc::InitFailure` or its recovery owner in the caller's error. |
 
-The synchronous IRQ and explicit polling methods reject handler or
-masked calls. Use `try_start` and `try_sample` for immediate I/O.
+The spellings in this table are those of the 2026-11-28 release; the wait-convention entry
+at the top of this file gives the current ones. The synchronous IRQ and explicit polling
+methods reject handler or masked calls. Use `try_start` and `try_sample` for immediate I/O.
 
 ## PWM migration
 

@@ -55,27 +55,65 @@ SRAM. The measured default ELF uses 7,904 B of ISRAM.
 
 **STATIC.** Keep the normal path on IRQ and choose the polling column for
 an intentional polling build or call. The owner and deadline apply in
-either mode. Non-blocking calls are named `try_*` and return
-`Result<Try<T>, E>`, where `Try::WouldBlock` means "not yet" and `Err` a failure.
-Errors keep a plain `Timeout` for the operation's own deadline and carry every other
-timer refusal as `Wait(timer::Error)`.
+either mode. A non-blocking step that asks whether data or completion is ready is named
+`try_*` and returns `Result<Try<T>, E>`, where `Try::WouldBlock` means "not yet" and `Err`
+a failure. Errors keep a plain `Timeout` for the operation's own deadline and carry every
+other timer refusal as `Wait(timer::Error)`.
 
-`Deadline::after(Duration::ZERO)` is a deadline that has already elapsed. Work not
-yet started is refused with `Timeout` before any register write or probe (ADC,
-SPI, I²C, UART, I²C target events, PIO FIFO polling, PWM polling, DMA
-`copy_until`). Work already running (DMA `wait_until` and `cancel_until`, PIO DMA
-cancel) makes one final probe, and a cancellation still requests its stop.
+These calls keep their own result shapes:
+
+- Starts return the started transfer or an error: ADC `try_start`, SPI
+  `try_start_transfer`, I²C `try_start_transaction`, DMA `try_start`,
+  `try_start_to_pio` and `try_start_from_pio`.
+- One-step state changes return `Result<(), E>`: `try_cancel` on ADC, UART, SPI, I²C and
+  DMA (including the transfer handles), borrowed SPI/I²C/DMA `try_recover`, and PWM
+  `try_set_duty_ticks`.
+- Ownership access returns `Option<&mut _>`: DMA `PioFifo::try_cpu` and `PioTx::try_cpu`.
+- Consuming calls return the value or give `self` back: `try_reclaim`, `try_free`, the
+  consuming `try_recover` and `try_into_inner`.
+- PIO FIFO `Tx::write` returns `bool` and `Rx::read` returns `Option<u32>`. A FIFO word
+  has no failure besides "full" or "empty", so the simpler forms carry the same decision.
+- I²C target `read` and `write` are immediate buffered operations. They return a count
+  that may be short and follow the current transaction phase.
+
+The adaptors are not fully symmetric:
+
+- UART `read_exact_until` and `write_all_until` exist only on the blocking halves and the
+  full blocking adaptor. The polling adaptor has the partial `read_until` / `write_until`
+  and the embedded-io traits, which use the configured deadline.
+- SPI and I²C controllers have `cancel_until` only on the blocking adaptor. A polling
+  caller repeats the bounded `try_cancel` step.
+- ADC keeps the configured-deadline `Blocking::read` and `read_temperature` as inherent
+  methods. Elsewhere configured deadlines are only used by the embedded-hal and
+  embedded-io trait implementations; ADC has no such trait here.
+- A DMA `polling()` adaptor exists on an IRQ channel too, because each method carries its
+  own mode bound. On such a channel its completion and copy methods do not resolve, and
+  TX `prefill_until` is its only method.
+
+`Deadline::after(Duration::ZERO)` is a deadline that has already elapsed. Each operation
+first makes its own admission checks (thread context, owner and state, such as a reset in
+progress or a busy controller), and these refusals come before the deadline check. UART
+reads and writes of an empty slice return at once without a deadline check. Otherwise:
+
+- Work not yet started is refused with `Timeout` before any register write or probe (ADC,
+  SPI, I²C, UART, I²C target events, PIO FIFO polling, PWM polling, DMA `copy_until`).
+- DMA `wait_until` on a running transfer makes a final completion check. On an IRQ channel
+  this is the bounded `recheck`, which may read the channel several times.
+- DMA `cancel_until` and PIO DMA cancel still request the stop, then make a final stop check.
+- `prefill_until` makes one final FIFO-level probe.
 
 | Operation | IRQ/WFE path | Explicit polling |
 |---|---|---|
 | Timer delay | `p.wait_timer.delay(duration)` | `Timer::new().delay_polling(duration)` |
-| UART read, write, wire flush | `uart.blocking(&mut p.wait_timer)` | `uart.polling()` |
-| SPI controller, including a GPIO CS device | `spi::Device::new(bus.blocking(&mut p.wait_timer), cs)` | `spi::Device::new(bus.polling(), cs)` |
+| UART read, write, wire flush | `uart.blocking(&mut p.wait_timer)` | `uart.polling()` (no `read_exact_until` / `write_all_until`) |
+| SPI controller | `bus.blocking(&mut p.wait_timer)`, or `spi::Device::new(bus.blocking(&mut p.wait_timer), cs)` for a GPIO CS device | `bus.polling()`, or `spi::Device::new(bus.polling(), cs)` |
+| SPI / I²C controller cancellation | `bus.blocking(&mut p.wait_timer).cancel_until(end)` | `bus.try_cancel()`, an immediate step |
 | I²C controller transaction | `bus.blocking(&mut p.wait_timer)` | `bus.polling()` |
 | I²C target event | `target.blocking(&mut p.wait_timer).next_event_until(end)` | `target.polling().next_event_until(end)` |
 | ADC result | `adc.blocking(&mut p.wait_timer).read_until(channel, end)` | `adc.polling().read_until(channel, end)` |
 | DMA completion | `transfer.blocking(&mut p.wait_timer).wait_until(end)` or `transfer.completed().await` | Set `dma.irq = false` for `transfer.polling().wait_until(end)` |
-| DMA cancellation | `transfer.blocking(&mut p.wait_timer).cancel_until(end)` in either mode | `try_cancel()` for one step |
+| DMA cancellation | `transfer.blocking(&mut p.wait_timer).cancel_until(end)` in either mode | `transfer.try_cancel()`, an immediate stop request in either mode |
+| PIO TX DMA prefill | — | `transfer.polling().prefill_until(end)` in either mode |
 | PWM channel reload | `channel.blocking(&mut p.wait_timer).wait_reload_until(end)` | `channel.polling().wait_reload_until(end)` |
 | PIO FIFO | `fifo.blocking(&mut p.wait_timer)` | `fifo.polling()` |
 | Linux ring, RPC, channel | Omit `notify` in a schema 3 declaration. Arm endpoints before WFE. | Set `notify = "poll"` on each intended ring direction and actively service it on RP1. The Linux client reads the mode from the NOTE. |

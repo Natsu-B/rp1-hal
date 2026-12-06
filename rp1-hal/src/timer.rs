@@ -70,8 +70,9 @@ impl Deadline {
     ///
     /// A zero `timeout` gives a deadline at the current instant, already elapsed. What an
     /// operation does when entered with an elapsed deadline is stated on the operation: one
-    /// that has not started yet refuses with its timeout before touching the device, and a
-    /// wait for work already running makes one final probe.
+    /// that has not started yet refuses with its timeout before touching the device, after
+    /// its own context and state checks, and a wait for work already running makes a final
+    /// check.
     pub fn after(timeout: Duration) -> Result<Self, Error> {
         Self::after_ticks(Timer::new().now(), timeout.ticks())
     }

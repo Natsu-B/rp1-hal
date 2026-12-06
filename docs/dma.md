@@ -76,8 +76,9 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   an absolute `Deadline`. Completion already visible at that deadline wins.
   An invalid deadline in either `wait_until` reports `Wait(InvalidDeadline)`
   before observing or stopping the transfer. The same handle can wait again.
-  A deadline that has already elapsed makes one final probe in `wait_until`, and
-  `cancel_until` still requests the stop and makes its final check. `copy_until` refuses
+  A deadline that has already elapsed makes a final completion check in `wait_until` (on
+  an IRQ channel, the bounded recheck), and `cancel_until` still requests the stop and
+  makes its final stop check. `copy_until` refuses
   an elapsed deadline with `Timeout` before the block starts.
 - `Timeout` means the same in both `wait_until` forms, for SRAM, raw and PIO transfers.
   Nothing was stopped, the claims stay held, and the caller can wait again. If a fault

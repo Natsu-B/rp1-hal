@@ -1001,7 +1001,8 @@ impl<M: Mode> Blocking<'_, RawTransfer<'_, M>> {
 
     /// Wait for this channel's IRQ40 and check the existing stop proof.
     /// Timeout and invalid deadlines leave the raw transfer available for another wait
-    /// or cancellation. An elapsed `end` makes one final probe.
+    /// or cancellation. An elapsed `end` makes one final completion check: the bounded
+    /// IRQ recheck, which may read the channel several times.
     pub fn wait_until(&mut self, end: Deadline) -> Result<(), Error>
     where
         M: mode::Interrupt,
