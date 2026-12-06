@@ -5,7 +5,7 @@ M3 側（`rp1-link`）と Linux 側（`rp1-linux`）の両方がそれを使う�
 
 wire は 1 つだけ: ELF note type `0x52503103`、NOTE descriptor version 3（`rp1_proto::note::VERSION`）、
 DDR 領域ヘッダーの版 2（§1.3）、DT の `rp1,abi = <3>`。ファーム、ローダー、DT、Linux のクライアントは同じツリーからビルドしたものを組み合わせる。
-古い版の NOTE やヘッダーは読み手が拒否する（`note::Error::Unsupported` / `HeaderError::NotPublished`）。
+古い版の NOTE やヘッダーは読み手が拒否する（`note::Error::OtherType` / `OtherVersion`、`HeaderError::Incompatible`）。
 
 主張には根拠の強さを付ける: HW（実機で確認）、STATIC（コードと試験から）、DOC（データシートなど）、HYP（仮説）。
 
@@ -191,7 +191,9 @@ IRQ の名前付き channel では、受信側が `tail` を公開して credit 
 （§3.5）。満杯で待機する書き手は credit の通知で処理を再開する。
 
 RPC は同じ深さの 2 本を使う。ファームの `Server::serve` は要求順に 1 件ずつ応答する。
-応答の publish に失敗したら drain を止め、以後 `LinkLost` を返す（応答枠は要求を取る前に確保するので、失敗するのは窓を失ったときだけ）。Linux の `Client::call` は
+応答枠は要求を取る前に確保するが、応答の publish は窓とセッションを確かめるので、要求を消費した後に失敗しうる。
+失敗した呼び出しはその原因（`LinkLost` など）を返して drain を止める。要求と応答の添字が対応しなくなるので、
+応答せずに要求を消費した `Server` は使えなくなり、以後の `serve` と待機は `ReplyFailed` を返す（RP1 を読み込み直す）。Linux の `Client::call` は
 送信時の `dn.head` と受信時の `up.tail` を比較する。未回収数 `dn.head.wrapping_sub(up.tail)`
 を深さ以下に抑えるので、処理中の要求にも応答の空きがある。再 open では共有の添字を読む。
 
@@ -421,7 +423,8 @@ caps（`rp1_proto::wake`）: bit 0 `LATCHED_WAKE`、bit 1 `STARTUP_WAKE`、bit 2
 - 提供（`OFFERED_CAPS`、NOTE と同じ値）: bit 0・3、`startup_doorbell` があれば bit 1、credit を使うリングがあれば bit 2。
 - 要求（`REQUIRED_CAPS`）: Linux は NOTE の必須 caps と bit 0・1 に、提供されていれば bit 3 を足して書く。`REQUEST_SEQ` は 1。
 - 合意（`ACCEPTED_CAPS`）: proc0 は提供していない bit を含む要求を `Unsupported` で拒む。Linux は合意値が自分の書いた
-  `REQUIRED_CAPS` と等しいことを確かめる（違えば `Protocol`）。
+  `REQUIRED_CAPS` と等しいことを確かめる（違えば `Protocol(Acceptance { accepted, requested })`）。
+  Linux の要求が提供に無い bit を含むなら `Unsupported`、要求を満たさない合意や提供を超える合意は `Protocol(Acceptance)` で区別する。
 
 再 open: `SHM_STATUS` に同じ boot の結果が既に公開されていれば、Linux は新しい要求を書かずにそれを使う。
 同じ boot・同じ `REQUEST_SEQ` の要求が force の前に終了した launcher から残っていれば、書き直さずにドアベルだけを鳴らし直す。
@@ -444,7 +447,8 @@ proc0 は現 boot と epoch が異なる要求を無視し、同じ期限で待�
 | `0x13` InvalidRequest | 要求が不正 | `RESULT_SEQ` が要求と同じなら `Startup(InvalidRequest)` |
 | `0x14` Timeout | 期限までに要求が来なかった・初期化が終わらなかった | `RESULT_SEQ` が 0 か要求と同じなら `Timeout` |
 | `0x15` Initialization | 窓の初期化に失敗 | `RESULT_SEQ` が要求と同じなら `Startup(Initialization)` |
-| その他、または `RESULT_SEQ` が合わない | — | `Protocol` |
+| その他、または拒否の `RESULT_SEQ` が合わない | — | `Protocol(Status { status, seq })` |
+| `1` で `RESULT_SEQ` が要求と違う | — | `Protocol(Sequence { seq, expected })` |
 
 `0x12` は使わない。結果が出る前でも、`PLAT_PCIE` が DetectorOff か未定義なら `Startup(Initialization)`、
 Lost か BAR2 が全 1 なら `PeerDown(LinkDown)` を返す。
@@ -495,11 +499,11 @@ offset 8.. T             8 バイト境界
 | writer | 書く手順 | 読む手順 |
 |---|---|---|
 | `rp1` / `linux` | 宣言した側だけが書く。seq を奇数に → T を書く → seq を偶数に（すべて posted、同じ経路なので順序が保たれる） | seq を読む → T をコピー → seq を読む。奇数か変化していたら `Retry`（やり直す） |
-| `both` | 両側が同じ SeqLock の書き込み区間（`begin_write` → `commit`）を使う。相手を区間全体で排除するのは呼び手の責任で、そのため `begin_write` は `unsafe`。Linux は `Block::write` を使えず（`NotWritable`）、`begin_write` を使う | 同左。`Block::raw` は SeqLock なしの読み出し（`BlockReader`）だけを渡す |
+| `both` | 両側が同じ SeqLock の書き込み区間（`begin_write` → `commit`）を使う。相手を区間全体で排除するのは呼び手の責任で、そのため `begin_write` は `unsafe`。Linux は `Block::write` を使えず（`SharedBlock`）、`begin_write` を使う | 同左。`Block::raw` は SeqLock なしの読み出し（`BlockReader`）だけを渡す |
 
 - RP1 が `block` を読むのは PCIe の往復になり遅い（「遅くて大きいメモリ」）。大きなデータは RP1 が書き、Linux が読む向きを推奨する。
 - Linux 側は uncached（Device 属性）で mmap するので、`rp1-linux` は整列した volatile u32/u64 アクセスだけを使い、生の `&[u8]` を渡さない。
-- Linux から書けない block（`writer = "rp1"`）への `write` / `begin_write` は `NotWritable`。
+- Linux から書けない block（`writer = "rp1"`）への `write` / `begin_write` / `reclaim` は `ReadOnly`。
 
 `writer = "both"` の奇数の seq: seq は誰が区間を開いたかを記録しない。奇数は、相手が書いている最中、Linux の writer が
 commit 前に死んだ、RP1 が DMA の停止を証明できずに block を区間のまま残した（fence）、のどれでもありうる。
@@ -578,35 +582,73 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Full` | 書き手: reject リングが満杯。書き手は `dropped` に数える。データは書き手の手元に残る | 読み手が消費してから送り直すか、捨てる |
 | `Lost(n)` | 読み手: overwrite リングで n 件追い越された。`tail` はもう進んでいる | 欠けを記録して読み続ける |
 | `Retry` | block の読み出しが書き込み区間と重なり、値を返していない | 読み直す |
-| `Corrupt` | 読み手: スロットの `seq` か長さが書き手の作らない値（`overwrite` では `head` と合う後の周回でもない）、`head - tail` が深さを超えた（`reject`）。`tail` は進まないので、直るまで同じ誤りが続く | 端点の使用をやめる（相手が壊れているか、別の宣言でビルドされている） |
-| `LinkLost` | RP1 側（rp1-link）: shm の窓が失われた（PERSTn）、端点のセッションが窓とともに終わった、その RPC `Server` が窓の喪失で返信の公開に失敗した。latest: 全 1 を読んだ | 回復しない。RP1 を読み込み直す |
+| `Corrupt` | 読み手: スロットの `seq` か長さが書き手の作らない値（`overwrite` では `head` と合う後の周回でもない）、`head - tail` が深さを超えた（`reject`）。失敗したスロットは読まれないので、直るまで同じ誤りが続く。一括の呼び出しはその前の正しいスロットを消費済みのことがある | 端点の使用をやめる（相手が壊れているか、別の宣言でビルドされている） |
+| `LinkLost` | RP1 側（rp1-link）: shm の窓が失われた（PERSTn）か、端点のセッションの検証に失敗した（boot epoch か世代が変わった）。latest: 全 1 を読んだ | 回復しない。RP1 を読み込み直す |
 | `WrongMode` | リングの overflow モードに無い呼び出し（overwrite リングへの RPC 要求や `newest`） | 呼び手の誤り |
 | `Layout` | `attach` に渡したマッピングが端点に合わない（整列、長さ、深さ、要素の大きさ） | 宣言の領域どおりに attach する |
 | `OutOfBounds` | block の語の範囲が値を越える | 呼び手の誤り（`Block::<T>::WORDS` 以内） |
+| `ReplyFailed` | RPC `Server`: 以前の `serve` が要求を取ったが応答を公開できなかった（原因はその呼び出しが返した）。要求と応答の添字が対応しない | 回復しない。RP1 を読み込み直す |
 
-`rp1_proto::shm::HeaderError`（`Header::open`）: `Misaligned`、`NotPublished`（公開済みのヘッダーが無い）、
-`OtherFirmware`（NOTE の SHA-256 か合意した caps が違う）、`OtherSession`（世代か boot epoch が違う）。
+`rp1_proto::shm::HeaderError`（`Header::open`）:
 
-`rp1_proto::note::Error`（NOTE の解析。失敗した record の kind かバイト位置を持つ）: `Envelope`、`Unsupported`
-（別の ELF type か descriptor version。同じツリーからビルドし直す）、`Header`、`Framing { offset }`、`Record { kind }`、
-`Duplicate { kind }`、`Missing { kind }`、`UnknownCritical { kind }`、`Conflict { kind, with }`。
-`Unsupported` 以外は rp1-build が作らない NOTE で、ファームをビルドし直す。
+| エラー | 意味 | 対処 |
+|---|---|---|
+| `Misaligned` | ヘッダーのマッピングが 8 バイト境界に無い | 呼び手の誤り。ヘッダー領域を丸ごと map する |
+| `NotPublished` | 世代が 0 か奇数（未公開か公開し直している最中） | RP1 が窓を Ready にしてからやり直す |
+| `Incompatible` | 世代は公開済みだが magic、ヘッダー長、版が違う | ファームと読み手を同じツリーからビルドする |
+| `OtherFirmware` | NOTE の SHA-256 が違う | ファームとその NOTE を同じビルドから起動する |
+| `Capabilities` | 合意 caps が呼び手の値と違う、または呼び手の値に未知の bit がある | 要求・mailbox の結果・ヘッダーを比べて起動の交渉を調べる |
+| `OtherSession` | 世代か boot epoch がセッションと違う | 新しいセッションを開く |
 
-`rp1_proto::bundle::Error`（bundle と cmdline の token）: `NotBundle`、`Unsupported`、`Header`、`Entry { index }`、
-`Missing { kind }`、`NoToken`、`RepeatedToken`。
+`rp1_proto::note::Error`（NOTE の解析。失敗した record の kind かバイト位置を持つ）:
+
+| エラー | 意味 |
+|---|---|
+| `Envelope` | ELF note の枠（名前、長さ、padding）が不正 |
+| `OtherType { found }` | ELF note の type が `ELF_TYPE` でない |
+| `OtherVersion { found }` | descriptor の版が `VERSION` でない |
+| `Header` | descriptor のヘッダー（magic、長さ、予約語、CRC）が不正 |
+| `Framing { offset }` | そのバイト位置で record の枠が壊れている |
+| `Record { kind }` | その kind の record の値か flags が不正 |
+| `Duplicate { kind }` | その kind の record が多すぎる（1 回、`SHM_REGION` は 64 回まで） |
+| `Missing { kind }` | 必要な record が無い（必須の record、`SHM_REGION` に対する `LINK_WAKE`、`LINK_WAKE` に対する `LINK`） |
+| `UnknownCritical { kind }` | この読み手の知らない critical record |
+| `WakeAbi { found }` | `LINK_WAKE` の wake ABI がこの読み手のものでない |
+| `Conflict { kind, with }` | kind の record が with の record と矛盾する（mailbox と領域や area、経路と IRQ の割り当て、startup doorbell と所有権など） |
+| `Overlap { first, second }` | `SHM_REGION` の first 番目と second 番目（NOTE 内の順、0 から）が DDR か SRAM で重なる |
+| `SameName { first, second }` | `SHM_REGION` の first 番目と second 番目が同じ名前 |
+
+`OtherType`、`OtherVersion`、`UnknownCritical`、`WakeAbi` は、ファームと読み手のツリーが違う。両方を同じツリーからビルドする。
+それ以外は rp1-build が正しい宣言から作らない NOTE で、ファームをビルドし直す。
+
+`rp1_proto::bundle::Error`（bundle と cmdline の token）:
+
+| エラー | 意味 | 対処 |
+|---|---|---|
+| `NotBundle` | magic が無い | config.txt が `rp1-bundle.img` を initramfs として読むか確かめる |
+| `Truncated` | magic はあるが 32 バイトのヘッダーの途中で終わる | `rp1-bundle.img` をコピーし直す |
+| `Unsupported` | bundle の版が違う | bundle とローダーを同じツリーからビルドする |
+| `Header` | 要素数、ヘッダー長、全体長、予約バイトのどれかが合わない | コピーし直す（切り詰めか破損） |
+| `Entry { index }` | その要素が不正（kind、flags、整列、重なり、範囲） | ビルドし直すかコピーし直す |
+| `Missing { kind }` | 必須の要素（ファームかカーネル）が無い | ビルドし直す |
+| `NoToken` | 起動引数に `rp1.bundle=` が無い | 生成した cmdline.txt を使う |
+| `RepeatedToken` | `rp1.bundle=` が 2 回以上ある | 生成した cmdline.txt を使う |
 
 `rp1_linux::Error`:
 
 | エラー | 意味 |
 |---|---|
-| `Io` | system call の失敗。UIO ノードや boot DT の NOTE が無い、ファームと合わない |
+| `Io` | system call の失敗。UIO ノードや boot DT の NOTE が無い、UIO の属性がファームと合わない |
 | `Shm(..)` | 上の `rp1_proto::shm::Error`（`Lost` を除く） |
 | `Note(..)` | boot DT の NOTE が不正か別の版（`rp1_proto::note::Error`） |
+| `Header(..)` | 上の `rp1_proto::shm::HeaderError`（`OtherSession` を除く。それは `PeerDown(Restarted)`） |
+| `RegionCount { header, note }` | ヘッダーの領域数と NOTE の `SHM_REGION` 数が違う。動いているファームは boot DT の記述と別物。同じビルドから起動する |
+| `NoDoorbell { core }` | 端点がドアベルを必要とするのに、NOTE の LINK record がそのコアのドアベルを宣言していない。ファームをビルドし直す |
 | `Lost(n)` | overwrite リングで n 件が上書きされた。次の読み出しはその後から続く |
 | `Timeout` | 期限までに進捗が見えなかった。`send_until` では値は送られていない。締切を過ぎた `call` は要求を送らない |
 | `NotifyLost` | readiness 待ち（`wait`、`wait_any`、`WaitSet::wait`、IRQ の `wait_writable` / `send_until`。それぞれ `_until` 形も）で、arm 後の期限の走査でデータか空きが見えたが count が届いていない。データ・空きは残る。データを返す受信（`recv`・`recv_into`）と RPC は返さない。`wait_ready` でも起こる（§4.1） |
 | `InvalidDeadline` | timeout を単調時計の期限として表せない |
-| `Unsupported` | ファームか端点がその待機・capability を持たない |
+| `Unsupported` | ファームか端点がその待機・capability を持たない。起動では、RP1 が caps の要求を拒否した（`0x11`）か、構成が提供に無い caps を要求した |
 | `NoSharedMemory` | NOTE が共有メモリを宣言していない |
 | `Startup(StartupError)` | RP1 がこの boot の共有メモリ起動を拒否した（§4.1） |
 | `Busy` | listener か端点を別の所有者が持っている、RPC の枠がすべて未回収、`writer = "both"` の block の書き込み区間が開いている |
@@ -616,10 +658,11 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |
 | `NoSession` | `wait_ready` がまだセッションを開いていない |
 | `NoStatus` | 状態語がまだ有効でない（未起動か、読み出し中に再起動した）。読み直す |
-| `WrongEndpoint` | NOTE はその名前の端点を別の型・向き・種類で宣言している |
-| `NotWritable` | `writer = "rp1"` の block への書き込み、または `writer = "both"` の block への `write`（`begin_write` を使う） |
-| `GenerationsExhausted` | この boot では shm の世代をこれ以上進められない |
-| `Protocol` | RP1 の起動応答が手順の外（未知の `SHM_STATUS`、別の要求への結果、合意 caps の不一致、Ready なのに未公開のヘッダー） |
+| `WrongEndpoint` | NOTE はその名前の端点を別の型・種類で宣言している（block を ring として、channel を RPC として開いたなど）。宣言どおりに開く |
+| `InvalidPair { name, reason }` | NOTE の `<name>-dn` / `<name>-up` が対を成さない。`reason`（`PairFault`）: `MissingRing`、`Direction`、`Cores`、`RpcDepth`、`RpcOverwrite`。宣言を直す |
+| `ReadOnly` | `writer = "rp1"` の block への `write` / `begin_write` / `reclaim`。Linux は読むだけ |
+| `SharedBlock` | `writer = "both"` の block への `write`。`begin_write` を使う |
+| `Protocol(Protocol)` | RP1 の起動応答が手順の外（§4.1）: `Status { status, seq }`（未知の `SHM_STATUS`、別の要求への拒否）、`Sequence { seq, expected }`（Ready だが別の要求への結果）、`Acceptance { accepted, requested }`（合意 caps が要求と違う、または提供を超える）。ファームと rp1-linux を同じツリーからビルドする |
 
 ## 8. 決定
 
