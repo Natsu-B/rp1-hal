@@ -1,3 +1,4 @@
+use cargo_rp1::memory::{DSRAM_BYTES, IMAGE_BYTES, ISRAM_BYTES};
 use std::path::{Path, PathBuf};
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -22,7 +23,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(USAGE.into());
     }
     let check = cargo_rp1::parse_check_args(&args[1..]).map_err(|e| format!("{e}\n{USAGE}"))?;
-    let objdump = std::env::var_os("RP1_OBJDUMP").unwrap_or_else(|| "arm-none-eabi-objdump".into());
+    let objdump = objdump();
     let firmware = std::fs::read(&check.elf)?;
     let report = cargo_rp1::check(&firmware, Path::new(&objdump))?;
     check.require.check(&report)?;
@@ -35,7 +36,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "STATIC: image {}/49152 B, ISRAM {}/8192 B, DSRAM {}/8192 B ({} + declared stacks {:?}), link page {} B; {} exclusive instructions checked",
+        "STATIC: image {}/{IMAGE_BYTES} B, ISRAM {}/{ISRAM_BYTES} B, DSRAM {}/{DSRAM_BYTES} B ({} + declared stacks {:?}), link page {} B; {} exclusive instructions checked",
         report.image_bytes,
         report.isram_bytes,
         report.dsram_and_stack(),
@@ -100,7 +101,7 @@ fn bundle(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>>
         kernel.ok_or("missing --kernel")?,
         out.ok_or("missing --out")?,
     );
-    let objdump = std::env::var_os("RP1_OBJDUMP").unwrap_or_else(|| "arm-none-eabi-objdump".into());
+    let objdump = objdump();
     let firmware = std::fs::read(&elf)?;
     cargo_rp1::check(&firmware, Path::new(&objdump))?;
     let initramfs = initramfs.map(std::fs::read).transpose()?;
@@ -150,7 +151,7 @@ fn print_plan(plan: &cargo_rp1::isram::Plan) {
         plan.current_bytes,
         plan.planned_bytes,
         plan.total_bytes(),
-        cargo_rp1::isram::ISRAM_SIZE
+        cargo_rp1::memory::ISRAM_BYTES
     );
 }
 /// `cargo rp1 isram-plan`: print the automatic placement for a linked ELF.
@@ -214,11 +215,11 @@ fn build(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> 
     let first = cargo_build(args, None)?;
     let plan = cargo_rp1::isram::plan(&first, Path::new(&objdump))?;
     print_plan(&plan);
-    if plan.total_bytes() > cargo_rp1::isram::ISRAM_SIZE {
+    if plan.total_bytes() > cargo_rp1::memory::ISRAM_BYTES {
         return Err(format!(
             "ISRAM plan {} B exceeds {} B; mark large callees #[rp1_rt::cold] or drop #[isram] roots",
             plan.total_bytes(),
-            cargo_rp1::isram::ISRAM_SIZE
+            cargo_rp1::memory::ISRAM_BYTES
         )
         .into());
     }
@@ -229,7 +230,7 @@ fn build(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> 
     cargo_rp1::isram::verify(&firmware, &plan)?;
     let report = cargo_rp1::check(&firmware, Path::new(&objdump))?;
     println!(
-        "STATIC: {} built with automatic ISRAM placement (plan {}): image {}/49152 B, ISRAM {}/8192 B, DSRAM {}/8192 B with the declared stack",
+        "STATIC: {} built with automatic ISRAM placement (plan {}): image {}/{IMAGE_BYTES} B, ISRAM {}/{ISRAM_BYTES} B, DSRAM {}/{DSRAM_BYTES} B with the declared stack",
         second.display(),
         fragment.display(),
         report.image_bytes,

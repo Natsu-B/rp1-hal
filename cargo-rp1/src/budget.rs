@@ -29,19 +29,19 @@ impl Room {
 const ROOM: [Room; 4] = [
     Room {
         key: "image",
-        size: 49_152,
+        size: crate::memory::IMAGE_BYTES,
         floor: 8_192,
     },
     Room {
         key: "isram",
-        size: 8_192,
+        size: crate::memory::ISRAM_BYTES,
         floor: 1_024,
     },
     // Statics and the larger declared stack of one core. Not in the design: the floor is chosen
     // by analogy with ISRAM.
     Room {
         key: "dsram",
-        size: 8_192,
+        size: crate::memory::DSRAM_BYTES,
         floor: 1_024,
     },
     // Declared regions. The next wire is planned to place them at 0x200, below the SCMI shmem.

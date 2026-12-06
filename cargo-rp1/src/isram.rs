@@ -22,8 +22,6 @@ use std::{
     path::Path,
 };
 
-pub const ISRAM_START: u64 = 0x1000_0000;
-pub const ISRAM_SIZE: u64 = 8192;
 /// Estimated size of one long-branch thunk lld adds per ISRAM → shared SRAM callee.
 const THUNK_BYTES: u64 = 10;
 const THUNK_PREFIXES: [&str; 3] = [
@@ -311,7 +309,7 @@ pub fn verify(bytes: &[u8], plan: &Plan) -> Result<()> {
         .filter(|(n, _)| {
             !placed
                 .get(n)
-                .is_some_and(|a| (ISRAM_START..ISRAM_START + ISRAM_SIZE).contains(a))
+                .is_some_and(|a| crate::memory::ISRAM.contains(a))
         })
         .map(|(n, _)| n.as_str())
         .collect();

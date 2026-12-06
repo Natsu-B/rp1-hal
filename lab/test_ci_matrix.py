@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A comma in an unquoted flow mapping splits a value into another key, so a row loses it."""
 from pathlib import Path
+import re
 import unittest
 
 import yaml
@@ -43,8 +44,21 @@ class Matrix(unittest.TestCase):
         self.assertRegex(schema["run"], r"--require-schema .*3")
 
     def test_the_check_prints_the_size_report(self):
-        source = (CI.parents[2] / "cargo-rp1/src/main.rs").read_text()
-        self.assertIn("STATIC: image {}/49152 B, ISRAM {}/8192 B, DSRAM {}/8192 B (", source)
+        root = CI.parents[2]
+        source = (root / "cargo-rp1/src/main.rs").read_text()
+        self.assertIn(
+            "STATIC: image {}/{IMAGE_BYTES} B, ISRAM {}/{ISRAM_BYTES} B, DSRAM {}/{DSRAM_BYTES} B (",
+            source,
+        )
+        # The limits come from rp1-proto's memory map: 48 KiB image, 8 KiB ISRAM and DSRAM.
+        proto = (root / "rp1-proto/src/lib.rs").read_text()
+        value = lambda name: int(re.search(rf"pub const {name}: u32 = (0x[0-9a-f_]+|[0-9_]+);", proto)[1].replace("_", ""), 0)
+        self.assertEqual(value("IMAGE_END") - value("SRAM_START"), 49152)
+        self.assertEqual(value("LOCAL_LEN"), 8192)
+        memory = (root / "cargo-rp1/src/memory.rs").read_text()
+        self.assertIn("ISRAM_START as u64..(ISRAM_START + LOCAL_LEN) as u64", memory)
+        self.assertIn("DSRAM_START as u64..(DSRAM_START + LOCAL_LEN) as u64", memory)
+        self.assertIn("SRAM_START as u64..IMAGE_END as u64", memory)
 
     def test_an_unquoted_comma_fails(self):
         text = CI.read_text().replace("'--features proc0,recovery'", "--features proc0,recovery")

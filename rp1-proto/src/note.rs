@@ -978,6 +978,62 @@ pub fn descriptor(section: &[u8]) -> Result<&[u8], Error> {
     Ok(desc)
 }
 
+impl ShmRegion<'_> {
+    /// Bytes of the record value before the two strings.
+    pub const FIXED_LEN: usize = 44;
+
+    /// Bytes of the encoded record value.
+    pub fn encoded_len(&self) -> usize {
+        Self::FIXED_LEN + 2 + self.name.len() + self.type_name.len()
+    }
+
+    /// Writes the SHM_REGION record value into `out` (at least [`Self::encoded_len`] bytes)
+    /// and returns its length: the fixed part, then `name` and `type_name` with one length
+    /// byte each. `None` if `out` is too short or a string is longer than 255 bytes. The
+    /// encoding is not validated; [`Self::parse`] does that.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let (kind, direction, writer) = match self.kind {
+            ShmKind::RingToLinux => (1, 1, 0),
+            ShmKind::RingToRp1 => (1, 2, 0),
+            ShmKind::Block { writer } => (
+                3,
+                0,
+                match writer {
+                    Writer::Rp1 => 1,
+                    Writer::Linux => 2,
+                    Writer::Both => 3,
+                },
+            ),
+        };
+        let out = out.get_mut(..self.encoded_len())?;
+        let (fixed, strings) = out.split_at_mut(Self::FIXED_LEN);
+        fixed[..8].copy_from_slice(&[
+            kind,
+            direction,
+            self.core,
+            u8::from(self.notify_irq),
+            1,
+            writer,
+            if self.overwrite { 2 } else { 1 },
+            1,
+        ]);
+        fixed[8..12].copy_from_slice(&self.ddr_offset.to_le_bytes());
+        fixed[12..16].copy_from_slice(&self.ddr_len.to_le_bytes());
+        fixed[16..18].copy_from_slice(&self.sram_offset.to_le_bytes());
+        fixed[18..20].copy_from_slice(&self.sram_len.to_le_bytes());
+        fixed[20..24].copy_from_slice(&self.elem_size.to_le_bytes());
+        fixed[24..28].copy_from_slice(&self.depth.to_le_bytes());
+        fixed[28..36].copy_from_slice(&self.type_id.to_le_bytes());
+        fixed[36..44].fill(0);
+        let (name, type_name) = strings.split_at_mut(1 + self.name.len());
+        for (out, s) in [(name, self.name), (type_name, self.type_name)] {
+            out[0] = u8::try_from(s.len()).ok()?;
+            out[1..].copy_from_slice(s.as_bytes());
+        }
+        Some(out.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1112,5 +1168,36 @@ mod tests {
             ShmRegion::parse(&ok).unwrap().storage(),
             Some((128 + 16 * 16, 128))
         );
+    }
+
+    #[test]
+    fn shm_region_encodes_what_it_parses() {
+        let ring = region(16, 65536);
+        let parsed = ShmRegion::parse(&ring).unwrap();
+        let mut out = [0xaa; 64];
+        let n = parsed.encode(&mut out).unwrap();
+        assert_eq!((n, parsed.encoded_len()), (ring.len(), ring.len()));
+        assert_eq!(&out[..n], &ring[..]);
+        assert_eq!(parsed.encode(&mut out[..n - 1]), None);
+        let mut block = ring.clone();
+        block[..8].copy_from_slice(&[3, 0, 2, 0, 1, 3, 1, 1]);
+        block[16..20].fill(0);
+        block[24..28].fill(0);
+        block[28..36].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        let parsed = ShmRegion::parse(&block).unwrap();
+        assert_eq!(
+            parsed.kind,
+            ShmKind::Block {
+                writer: Writer::Both
+            }
+        );
+        let n = parsed.encode(&mut out).unwrap();
+        assert_eq!(&out[..n], &block[..]);
+        let long = "x".repeat(256);
+        let named = ShmRegion {
+            name: &long,
+            ..parsed
+        };
+        assert_eq!(named.encode(&mut [0; 400]), None);
     }
 }

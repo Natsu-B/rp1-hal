@@ -1,4 +1,4 @@
-use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
+use object::{Object, ObjectSection, ObjectSymbol, SymbolKind, read::elf::ProgramHeader as _};
 use rp1_build::board::{self, IrqOwner};
 use rp1_proto::note::{self, Note};
 use std::{
@@ -10,7 +10,9 @@ use std::{
 pub mod boot;
 pub mod budget;
 pub mod isram;
+pub mod memory;
 mod mnemonic;
+use memory::within;
 use mnemonic::Mnemonic;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Debug)]
@@ -162,12 +164,6 @@ impl Require {
 fn word(b: &[u8], p: usize) -> Result<u32> {
     note::u32_at(b, p).ok_or_else(|| "truncated ELF".into())
 }
-fn short(b: &[u8], p: usize) -> Result<u16> {
-    note::u16_at(b, p).ok_or_else(|| "truncated ELF".into())
-}
-fn within(base: u64, len: u64, start: u64, end: u64) -> bool {
-    base >= start && base.checked_add(len).is_some_and(|e| e <= end)
-}
 
 pub fn descriptor(bytes: &[u8]) -> Result<&[u8]> {
     let desc = note::descriptor(bytes).map_err(|e| match e {
@@ -276,13 +272,12 @@ pub fn check_dtb(elf: &[u8], base: &[u8], allow_boot_disable: bool) -> Result<Ve
 }
 
 pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
-    if bytes.get(..7) != Some(&b"\x7fELF\x01\x01\x01"[..])
-        || short(bytes, 16)? != 2
-        || short(bytes, 18)? != 40
-    {
-        return Err("expected an ARM ELF32 little-endian executable".into());
-    }
+    // The loader's own test of the ELF header.
+    let loaded = rp1boot::Elf::parse(bytes)?;
     let file = object::File::parse(bytes)?;
+    let object::File::Elf32(elf) = &file else {
+        return Err("expected an ELF32 executable".into());
+    };
     let sec = file
         .section_by_name(".note.rp1")
         .ok_or("missing .note.rp1")?;
@@ -303,8 +298,8 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
         .collect();
     let entry = note.get(note::ENTRY).ok_or("missing entry")?.value;
     if file.entry() != u64::from(word(entry, 0)?)
-        || word(entry, 4)? != 0x1000_4000
-        || word(entry, 8)? != 0x2000_0000
+        || u64::from(word(entry, 4)?) != memory::DSRAM.end
+        || u64::from(word(entry, 8)?) != memory::IMAGE.start
         || word(entry, 12)? != rp1_proto::SRAM_START
         || word(entry, 16)? != rp1_proto::IMAGE_END
     {
@@ -327,39 +322,35 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
             return Err(format!("{name} does not point to its table in .vectors").into());
         }
     }
-    let phoff = word(bytes, 28)? as usize;
-    let phsize = short(bytes, 42)? as usize;
-    let phnum = short(bytes, 44)? as usize;
-    if phsize != 32 || phnum == 0 {
+    let headers = elf.elf_program_headers();
+    if headers.is_empty() {
         return Err("invalid program header table".into());
     }
     let mut loads = Vec::new();
     let mut isram = 0;
     let mut dsram = 0;
-    for i in 0..phnum {
-        let h = phoff
-            .checked_add(i.checked_mul(phsize).ok_or("program header overflow")?)
-            .ok_or("program header overflow")?;
-        let typ = word(bytes, h)?;
-        if typ == 2 || typ == 3 {
-            return Err("dynamic ELF is not supported".into());
+    let e = elf.endian();
+    for header in headers {
+        match header.p_type(e) {
+            object::elf::PT_DYNAMIC | object::elf::PT_INTERP => {
+                return Err("dynamic ELF is not supported".into());
+            }
+            object::elf::PT_LOAD => {}
+            _ => continue,
         }
-        if typ != 1 {
-            continue;
-        }
-        let offset = u64::from(word(bytes, h + 4)?);
-        let va = u64::from(word(bytes, h + 8)?);
-        let pa = u64::from(word(bytes, h + 12)?);
-        let size = u64::from(word(bytes, h + 16)?);
-        let mem = u64::from(word(bytes, h + 20)?);
+        let offset = u64::from(header.p_offset(e));
+        let va = u64::from(header.p_vaddr(e));
+        let pa = u64::from(header.p_paddr(e));
+        let size = u64::from(header.p_filesz(e));
+        let mem = u64::from(header.p_memsz(e));
         if mem == 0 {
             continue;
         }
-        if within(va, mem, 0x1000_0000, 0x1000_2000) {
-            isram = isram.max(va + mem - 0x1000_0000);
-        } else if within(va, mem, 0x1000_2000, 0x1000_4000) {
-            dsram = dsram.max(va + mem - 0x1000_2000);
-        } else if !within(va, mem, 0x2000_0000, 0x2000_c000) {
+        if within(va, mem, memory::ISRAM) {
+            isram = isram.max(va + mem - memory::ISRAM.start);
+        } else if within(va, mem, memory::DSRAM) {
+            dsram = dsram.max(va + mem - memory::DSRAM.start);
+        } else if !within(va, mem, memory::IMAGE) {
             return Err(format!("load VMA 0x{va:x}+0x{mem:x} exceeds memory budget").into());
         }
         // The loader materializes every PT_LOAD at p_paddr for p_memsz bytes (zero-filling the tail)
@@ -382,13 +373,11 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
             mem,
         });
     }
-    let base = rp1_proto::SRAM_START;
-    let max = (rp1_proto::IMAGE_END - base) as usize;
-    let image = rp1boot::Elf::parse(bytes)?.image(base, max)?;
-    let image_end = u64::from(base) + image.len() as u64;
+    let image = loaded.image(memory::IMAGE.start as u32, memory::IMAGE_BYTES as usize)?;
+    let image_end = memory::IMAGE.start + image.len() as u64;
     // Startup zeroes .bss outside every PT_LOAD.
     let ebss = check_section_loads(&file, &loads)?;
-    dsram = dsram.max(ebss - 0x1000_2000);
+    dsram = dsram.max(ebss - memory::DSRAM.start);
     let mut stack_bytes = [0; 2];
     for (stack_bytes, name) in stack_bytes
         .iter_mut()
@@ -399,19 +388,19 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
             .find(|s| s.name() == Ok(name))
             .ok_or("missing stack budget symbol")?
             .address();
-        if stack == 0 || stack % 8 != 0 || dsram + stack > 8192 {
+        if stack == 0 || stack % 8 != 0 || dsram + stack > memory::DSRAM_BYTES {
             return Err("DSRAM + stack budget exceeded".into());
         }
         *stack_bytes = stack;
     }
     let services = check_irq_tables(&file, &note)?;
-    validate_regions(&note)?;
-    let mut rings = note
-        .records()
-        .filter_map(core::result::Result::ok)
-        .filter(|record| record.kind == note::SHM_REGION && record.value.first() == Some(&1))
+    // `Note::parse` validated every region: layout, storage, placement, names and overlaps.
+    let regions = shm_regions(&note)?;
+    let mut rings = regions
+        .iter()
+        .filter(|r| !matches!(r.kind, note::ShmKind::Block { .. }))
         .peekable();
-    let link_irq = rings.peek().is_some() && rings.all(|record| record.value.get(3) == Some(&1));
+    let link_irq = rings.peek().is_some() && rings.all(|r| r.notify_irq);
     let overlay = file
         .section_by_name(".rp1.dtbo")
         .ok_or("missing embedded overlay")?;
@@ -420,11 +409,11 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
     }
     let (exclusive_instructions, resident) = check_instructions(&file, objdump, image_end as u32)?;
     Ok(Report {
-        image_bytes: image_end - 0x2000_0000,
+        image_bytes: image_end - memory::IMAGE.start,
         isram_bytes: isram,
         dsram_bytes: dsram,
         stack_bytes,
-        link_page_bytes: link_page_bytes(&note)?,
+        link_page_bytes: link_page_bytes(&regions),
         exclusive_instructions,
         link_irq,
         note_version: note.version(),
@@ -471,24 +460,22 @@ fn check_section_loads(file: &object::File<'_>, loads: &[Load]) -> Result<u64> {
     };
     let mut copy_sources = BTreeMap::new();
     let mut ebss = 0;
-    for (name, start, end, source, lo, hi) in [
+    for (name, start, end, source, region) in [
         (
             ".isram",
             "__sisram",
             "__eisram",
             Some("__siisram"),
-            0x1000_0000,
-            0x1000_2000,
+            memory::ISRAM,
         ),
         (
             ".data",
             "__sdata",
             "__edata",
             Some("__sidata"),
-            0x1000_2000,
-            0x1000_4000,
+            memory::DSRAM,
         ),
-        (".bss", "__sbss", "__ebss", None, 0x1000_2000, 0x1000_4000),
+        (".bss", "__sbss", "__ebss", None, memory::DSRAM),
     ] {
         let (start, end) = (symbol(start)?, symbol(end)?);
         let mut sections = file.sections().filter(|s| s.name() == Ok(name));
@@ -496,7 +483,7 @@ fn check_section_loads(file: &object::File<'_>, loads: &[Load]) -> Result<u64> {
         let size = section.as_ref().map_or(0, ObjectSection::size);
         if sections.next().is_some()
             || end.checked_sub(start) != Some(size)
-            || !within(start, size, lo, hi)
+            || !within(start, size, region)
             || (size != 0 && section.is_some_and(|s| s.address() != start))
         {
             return Err(format!("{name} does not match startup's range").into());
@@ -548,7 +535,7 @@ fn check_section_loads(file: &object::File<'_>, loads: &[Load]) -> Result<u64> {
             len == size
                 && loads.iter().any(|load| {
                     va.checked_sub(load.va).is_some_and(|delta| {
-                        within(delta, size, 0, load.size)
+                        within(delta, size, 0..load.size)
                             && load.offset + delta == offset
                             && load.pa + delta == pa
                     })
@@ -604,8 +591,7 @@ pub fn check_instructions(
             if within(
                 u64::from(address),
                 4,
-                start,
-                start.checked_add(section.size())?,
+                start..start.checked_add(section.size())?,
             ) {
                 return note::u32_at(section.data().ok()?, (u64::from(address) - start) as usize);
             }
@@ -626,7 +612,7 @@ const VECTOR_SECTION_BYTES: usize = 512 + 80 * 4;
 fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<Option<note::Services>> {
     let vectors = file.section_by_name(".vectors").ok_or("missing vectors")?;
     let data = vectors.data()?;
-    if vectors.address() != 0x2000_0000 || data.len() != VECTOR_SECTION_BYTES {
+    if vectors.address() != memory::IMAGE.start || data.len() != VECTOR_SECTION_BYTES {
         return Err("expected two 80-word vector tables at 0x20000000 and 0x20000200".into());
     }
     let default = file
@@ -662,8 +648,7 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<Option<n
             let handler = word(data, core * 512 + (16 + irq) * 4)?;
             let address = u64::from(handler & !1);
             if handler & 1 == 0
-                || !(within(address, 2, 0x1000_0000, 0x1000_2000)
-                    || within(address, 2, 0x2000_0000, 0x2000_c000))
+                || !(within(address, 2, memory::ISRAM) || within(address, 2, memory::IMAGE))
             {
                 return Err(format!("proc{core} IRQ{irq} vector 0x{handler:08x} is not a Thumb handler in image SRAM or ISRAM").into());
             }
@@ -784,7 +769,7 @@ fn check_platform_vectors(
         .symbols()
         .find(|s| s.name() == Ok("__rp1_scmi_relay"))
         .map(|s| s.address() & !1);
-    if installed[1] && within(irq57, 2, 0x1000_0000, 0x1000_2000) != proc1_serves {
+    if installed[1] && within(irq57, 2, memory::ISRAM) != proc1_serves {
         return Err(format!(
             "proc0's IRQ57 is the SCMI {}, but the declaration names proc{} as the serving core",
             if proc1_serves { "server" } else { "relay" },
@@ -879,7 +864,7 @@ fn code_functions(file: &object::File<'_>) -> Result<Vec<Range<u64>>> {
             match symbol.kind() {
                 SymbolKind::Text if symbol.size() != 0 => {
                     let entry = symbol.address() & !1;
-                    if !within(entry, symbol.size(), start, section_end) {
+                    if !within(entry, symbol.size(), start..section_end) {
                         let symbol = symbol.name()?;
                         return Err(
                             format!("function {symbol} is outside executable {name}").into()
@@ -967,89 +952,24 @@ fn function_lines(text: &str, functions: &[Range<u64>]) -> String {
         .collect()
 }
 
-/// Link page bytes from the first address a region may take to the end of the last one.
-fn link_page_bytes(note: &Note<'_>) -> Result<u64> {
-    let start = rp1_proto::wake::mailbox::END as u64;
-    let mut end = start;
-    for record in note.records().filter_map(std::result::Result::ok) {
-        if record.kind == note::SHM_REGION {
-            let offset = u64::from(short(record.value, 16)?);
-            let len = u64::from(short(record.value, 18)?);
-            if len != 0 {
-                end = end.max(offset + len);
-            }
-        }
-    }
-    Ok(end - start)
+/// The SHM_REGION records of a parsed note.
+fn shm_regions<'a>(note: &Note<'a>) -> Result<Vec<note::ShmRegion<'a>>> {
+    note.records()
+        .filter_map(std::result::Result::ok)
+        .filter(|record| record.kind == note::SHM_REGION)
+        .map(|record| Ok(note::ShmRegion::parse(record.value)?))
+        .collect()
 }
 
-fn validate_regions(note: &Note<'_>) -> Result<()> {
-    let area = note.get(note::SHM_AREA).ok_or("missing SHM_AREA")?.value;
-    let ddr = u64::from(word(area, 0)?);
-    let sram = u64::from(short(area, 12)?);
-    if ddr == 0 || ddr % 65536 != 0 || word(area, 8)? != rp1_proto::HANDOFF {
-        return Err("invalid SHM_AREA".into());
-    }
-    let mut ddr_ranges = Vec::new();
-    let mut sram_ranges = Vec::new();
-    let mut names = std::collections::BTreeSet::new();
-    for r in note
-        .records()
-        .filter_map(std::result::Result::ok)
-        .filter(|r| r.kind == note::SHM_REGION)
-    {
-        let v = r.value;
-        let doff = u64::from(word(v, 8)?);
-        let dlen = u64::from(word(v, 12)?);
-        let soff = u64::from(short(v, 16)?);
-        let slen = u64::from(short(v, 18)?);
-        let elem = u64::from(word(v, 20)?);
-        let depth = u64::from(word(v, 24)?);
-        let body = 128 + depth * (8 + ((elem + 7) & !7));
-        if elem == 0
-            || (v[0] != 3 && elem > 65535)
-            || doff % 65536 != 0
-            || !within(doff, dlen, 65536, ddr)
-        {
-            return Err("SHM DDR layout is invalid".into());
-        }
-        if v[0] == 1
-            && ((v[1] == 1 && (body > dlen || slen < 128))
-                || (v[1] == 2 && (body > slen || dlen < 128)))
-        {
-            return Err("ring storage is too short".into());
-        }
-        if v[0] == 3 && 8 + ((elem + 7) & !7) > dlen {
-            return Err("block storage is too short".into());
-        }
-        if slen != 0
-            && (!within(soff, slen, rp1_proto::status::END as u64, sram)
-                || soff % 64 != 0
-                || (soff < 0x18c0 && soff + slen > 0x17c0))
-        {
-            return Err("SHM SRAM overlaps header, SCMI or reservation".into());
-        }
-        let name_len = v[44] as usize;
-        let name = &v[45..45 + name_len];
-        if !names.insert(name) {
-            return Err("duplicate SHM name".into());
-        }
-        for (start, end) in &ddr_ranges {
-            if doff < *end && doff + dlen > *start {
-                return Err("overlapping DDR regions".into());
-            }
-        }
-        ddr_ranges.push((doff, doff + dlen));
-        if slen != 0 {
-            for (start, end) in &sram_ranges {
-                if soff < *end && soff + slen > *start {
-                    return Err("overlapping SRAM regions".into());
-                }
-            }
-            sram_ranges.push((soff, soff + slen));
-        }
-    }
-    Ok(())
+/// Link page bytes from the first address a region may take to the end of the last one.
+fn link_page_bytes(regions: &[note::ShmRegion<'_>]) -> u64 {
+    let start = rp1_proto::wake::mailbox::END as u64;
+    regions
+        .iter()
+        .filter(|r| r.sram_len != 0)
+        .map(|r| u64::from(r.sram_offset) + u64::from(r.sram_len))
+        .fold(start, u64::max)
+        - start
 }
 
 /// Rejects code that computes a constant address in `gap`: shared SRAM the linker has not
@@ -1928,8 +1848,7 @@ pub fn check_exclusives(text: &str, read_word: impl Fn(u32) -> Option<u32>) -> R
                 !within(
                     u64::from(a),
                     if op.ends_with('d') { 8 } else { 4 },
-                    0x1000_2000,
-                    0x1000_4000,
+                    memory::DSRAM,
                 )
             }) {
                 return Err(format!("exclusive at 0x{:08x} ({}) cannot be proven to target private DSRAM; target={address:?}",ins.address,ins.op).into());
@@ -2065,7 +1984,7 @@ mod tests {
             declaration.types.insert("u32".into(), word);
             let artifacts =
                 rp1_build::generate("test", "0.1.0", &declaration, [0; 32], [0; 20]).unwrap();
-            link_page_bytes(&Note::parse(&artifacts.note).unwrap()).unwrap()
+            link_page_bytes(&shm_regions(&Note::parse(&artifacts.note).unwrap()).unwrap())
         };
         let down = |name: &str, depth: u32| {
             format!(

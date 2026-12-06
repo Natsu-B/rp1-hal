@@ -161,39 +161,9 @@ pub(crate) fn descriptor_with_layout(
     tlv(&mut out, SHM_AREA, true, &shm.area.encode());
     for region in &shm.regions {
         let r = region.wire()?;
-        let (kind, direction, writer) = match r.kind {
-            ShmKind::RingToLinux => (1, 1, 0),
-            ShmKind::RingToRp1 => (1, 2, 0),
-            ShmKind::Block { writer } => (
-                3,
-                0,
-                match writer {
-                    Writer::Rp1 => 1,
-                    Writer::Linux => 2,
-                    Writer::Both => 3,
-                },
-            ),
-        };
-        v = vec![
-            kind,
-            direction,
-            r.core,
-            u8::from(r.notify_irq),
-            1,
-            writer,
-            if r.overwrite { 2 } else { 1 },
-            1,
-        ];
-        word(&mut v, r.ddr_offset);
-        word(&mut v, r.ddr_len);
-        short(&mut v, r.sram_offset);
-        short(&mut v, r.sram_len);
-        word(&mut v, r.elem_size);
-        word(&mut v, r.depth);
-        v.extend(r.type_id.to_le_bytes());
-        v.extend(0u64.to_le_bytes());
-        string(&mut v, r.name)?;
-        string(&mut v, r.type_name)?;
+        v = vec![0; r.encoded_len()];
+        r.encode(&mut v)
+            .ok_or_else(|| format!("SHM `{}`: name or type name longer than 255 bytes", r.name))?;
         tlv(&mut out, SHM_REGION, true, &v);
     }
     for endpoint in shm.endpoints.iter().filter(|e| e.pair == Some(Pair::Rpc)) {
