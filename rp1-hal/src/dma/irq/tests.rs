@@ -306,7 +306,7 @@ fn deadline_observation_can_retire_a_racing_completion() {
         notice_probe(
             true,
             || Ok(false),
-            || observe::<Polling<1>>(&mut f.io, 0, &mut state, &mut status)
+            || observe::<Polled<1>>(&mut f.io, 0, &mut state, &mut status)
         ),
         Some(Ok(()))
     );

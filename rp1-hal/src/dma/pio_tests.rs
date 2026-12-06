@@ -7,7 +7,7 @@ use crate::dma::{
     pool,
     tests::{DisableStatus, Fake, TxQueue, reg, running},
 };
-use crate::dma::{Irq, Polling};
+use crate::dma::{Irq, Polled};
 use crate::timer::{Deadline, Instant};
 use core::{
     mem::{ManuallyDrop, forget},
@@ -48,7 +48,7 @@ impl<const N: u8, M: Mode<Gate = PioRequests>> Channel<N, M> {
     }
 }
 
-fn channel() -> Channel<0, Polling<1, PioRequests>> {
+fn channel() -> Channel<0, Polled<1, PioRequests>> {
     Channel {
         state: State::Idle,
         gate: PioRequests::new(),
@@ -131,7 +131,7 @@ fn external_abort_ack_requires_pio_request_retirement() {
         Err(Error::Quarantined(int::CH_ABORTED))
     );
 
-    let mut memory = Channel::<0, Polling<1>> {
+    let mut memory = Channel::<0, Polled<1>> {
         state: State::Aborted,
         gate: (),
         _local: PhantomData,
@@ -631,7 +631,7 @@ fn prefill_observes_tx_without_retiring_or_stopping() {
 fn with_ack(
     io: &mut Fake,
     tx: bool,
-    run: impl FnOnce(&mut Fake, &mut Retiring<'_, Polling<1, PioRequests>>),
+    run: impl FnOnce(&mut Fake, &mut Retiring<'_, Polled<1, PioRequests>>),
 ) -> (bool, bool) {
     io.accept_pio_request = false;
     let mut ch = channel();
@@ -1673,7 +1673,7 @@ fn prefills_are_checked_before_any_group_member_is_enabled() {
         let (mut a, mut b) = (atx.into_dma(a), btx.into_dma(b));
         let (mut ch0, mut ch1) = (
             channel(),
-            Channel::<1, Polling<1, PioRequests>> {
+            Channel::<1, Polled<1, PioRequests>> {
                 state: State::Idle,
                 gate: PioRequests::new(),
                 _local: PhantomData,

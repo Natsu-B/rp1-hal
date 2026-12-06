@@ -15,39 +15,39 @@ error[E0277]: the trait bound `rp1_hal::dma::Irq<0>: dma::mode::Polled` is not s
 12 |     let _ = transfer.polling().wait_until(end);
    |                                ^^^^^^^^^^ the trait `dma::mode::Polled` is not implemented for `rp1_hal::dma::Irq<0>`
    |
-help: the trait `dma::mode::Polled` is implemented for `rp1_hal::dma::Polling<CORE, G>`
+help: the trait `dma::mode::Polled` is implemented for `Polled<CORE, G>`
   --> src/dma.rs
    |
-   |     impl<const CORE: u8, G: Gate> Polled for Polling<CORE, G> {}
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-note: required by a bound in `dma::<impl rp1_hal::dma::wait::Polling<'_, RawTransfer<'_, M>>>::wait_until`
+   |     impl<const CORE: u8, G: Gate> Polled for super::Polled<CORE, G> {}
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `rp1_hal::dma::Polling::<'_, RawTransfer<'_, M>>::wait_until`
   --> src/dma.rs
    |
    |     pub fn wait_until(&mut self, end: Deadline) -> Result<(), Error>
    |            ---------- required by a bound in this associated function
    |     where
    |         M: mode::Polled,
-   |            ^^^^^^^^^^^^ required by this bound in `dma::<impl Polling<'_, RawTransfer<'_, M>>>::wait_until`
+   |            ^^^^^^^^^^^^ required by this bound in `Polling::<'_, RawTransfer<'_, M>>::wait_until`
 
-error[E0277]: the trait bound `rp1_hal::dma::Polling<0>: dma::mode::Interrupt` is not satisfied
+error[E0277]: the trait bound `Polled<0>: dma::mode::Interrupt` is not satisfied
   --> tests/ui/dma_irq_mode.rs:17:38
    |
 17 |     let _ = transfer.blocking(timer).wait_until(end);
-   |                                      ^^^^^^^^^^ the trait `dma::mode::Interrupt` is not implemented for `rp1_hal::dma::Polling<0>`
+   |                                      ^^^^^^^^^^ the trait `dma::mode::Interrupt` is not implemented for `Polled<0>`
    |
 help: the trait `dma::mode::Interrupt` is implemented for `rp1_hal::dma::Irq<CORE, G>`
   --> src/dma.rs
    |
    |     impl<const CORE: u8, G: Gate> Interrupt for Irq<CORE, G> {}
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-note: required by a bound in `dma::<impl rp1_hal::dma::wait::Blocking<'_, RawTransfer<'_, M>>>::wait_until`
+note: required by a bound in `rp1_hal::dma::Blocking::<'_, RawTransfer<'_, M>>::wait_until`
   --> src/dma.rs
    |
    |     pub fn wait_until(&mut self, end: Deadline) -> Result<(), Error>
    |            ---------- required by a bound in this associated function
    |     where
    |         M: mode::Interrupt,
-   |            ^^^^^^^^^^^^^^^ required by this bound in `dma::<impl Blocking<'_, RawTransfer<'_, M>>>::wait_until`
+   |            ^^^^^^^^^^^^^^^ required by this bound in `Blocking::<'_, RawTransfer<'_, M>>::wait_until`
 
 error[E0277]: the trait bound `rp1_hal::dma::Irq<0>: dma::mode::Polled` is not satisfied
   --> tests/ui/dma_irq_mode.rs:22:31
@@ -55,16 +55,16 @@ error[E0277]: the trait bound `rp1_hal::dma::Irq<0>: dma::mode::Polled` is not s
 22 |     let _ = channel.polling().copy_until(src, dst, end);
    |                               ^^^^^^^^^^ the trait `dma::mode::Polled` is not implemented for `rp1_hal::dma::Irq<0>`
    |
-help: the trait `dma::mode::Polled` is implemented for `rp1_hal::dma::Polling<CORE, G>`
+help: the trait `dma::mode::Polled` is implemented for `Polled<CORE, G>`
   --> src/dma.rs
    |
-   |     impl<const CORE: u8, G: Gate> Polled for Polling<CORE, G> {}
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-note: required by a bound in `dma::<impl rp1_hal::dma::wait::Polling<'_, rp1_hal::dma::Channel<N, M>>>::copy_until`
+   |     impl<const CORE: u8, G: Gate> Polled for super::Polled<CORE, G> {}
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `rp1_hal::dma::Polling::<'_, rp1_hal::dma::Channel<N, M>>::copy_until`
   --> src/dma.rs
    |
    |     pub fn copy_until(
    |            ---------- required by a bound in this associated function
 ...
    |         M: mode::Polled,
-   |            ^^^^^^^^^^^^ required by this bound in `dma::<impl Polling<'_, Channel<N, M>>>::copy_until`
+   |            ^^^^^^^^^^^^ required by this bound in `Polling::<'_, Channel<N, M>>::copy_until`

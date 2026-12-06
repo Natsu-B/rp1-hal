@@ -1155,7 +1155,7 @@ fn dma_resource(
     irq: bool,
 ) -> Result<(String, String, Vec<u8>)> {
     let ty = format!("Proc{core}Dma");
-    let mode = if irq { "Irq" } else { "Polling" };
+    let mode = if irq { "Irq" } else { "Polled" };
     let gate = if pio {
         ", ::rp1_hal::dma::PioRequests"
     } else {
@@ -1169,7 +1169,7 @@ fn dma_resource(
             ::rp1_rt::interrupt::Binding::<::rp1_rt::interrupt::{owner}, {line}, {core}>::new())"
         )
     } else {
-        "::rp1_hal::dma::Polling::__new()".into()
+        "::rp1_hal::dma::Polled::__new()".into()
     };
     let initialized = format!("{ty}Channels");
     writeln!(
@@ -1625,7 +1625,7 @@ mod tests {
                 assert!(!source.contains("pub dma_irq:"));
                 assert!(!source.contains(&format!("__rp1_p{core}_DMA")));
                 assert!(source.contains(&format!(
-                    "pub type DmaMode = ::rp1_hal::dma::Polling<{core}>;"
+                    "pub type DmaMode = ::rp1_hal::dma::Polled<{core}>;"
                 )));
                 assert!(source.contains("pub ch0: DmaChannel<0>,"));
             }

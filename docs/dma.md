@@ -5,7 +5,7 @@ channels, one 128-bit AXI master). Each transfer is one contiguous block without
 lists: shared-SRAM copies between pool leases, transfers to and from PIO FIFOs
 ([PIO FIFOs](#pio-fifos)), and caller-managed raw addresses (`unsafe start_raw`).
 Completion is signalled through IRQ40 on the owning core ([IRQ40 completion](#irq40-completion))
-or observed by explicit polling on a `Polling` channel. [API](#api) lists the calls and the
+or observed by explicit polling on a `Polled` channel. [API](#api) lists the calls and the
 outcome of each error; the later sections record how the driver was checked on hardware.
 **HW** denotes measurement, **STATIC** code or tests, **DOC** the datasheet
 or Linux source, and **HYP** a hypothesis.
@@ -69,8 +69,8 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   using the destination. A cancelled transfer can write a prefix or the whole block.
 - Waits go through two adaptors. `transfer.blocking(&mut wait_timer)` binds the wait
   timer for `wait_until(end)` (IRQ channels only) and `cancel_until(end)` (either mode).
-  `transfer.polling()` gives `wait_until(end)` (`Polling` channels only), and on a
-  `PioTxTransfer` also `prefill_until(end)` (either mode). On a `Polling` channel,
+  `transfer.polling()` gives `wait_until(end)` (`Polled` channels only), and on a
+  `PioTxTransfer` also `prefill_until(end)` (either mode). On a `Polled` channel,
   `ch.polling().copy_until(&mut src, &mut dst, end)` and
   `transfer.polling().wait_until(end)` explicitly poll in thread mode. All take
   an absolute `Deadline`. Completion already visible at that deadline wins.
@@ -249,7 +249,7 @@ not show:
 `Irq` channels by default. The generated controller owns the binding. Use
 `transfer.blocking(&mut p.wait_timer).wait_until(end)` for blocking completion or
 `transfer.completed().await` for async completion.
-Set `irq = false` in the DMA declaration to use `Polling` channels with
+Set `irq = false` in the DMA declaration to use `Polled` channels with
 `transfer.polling().wait_until(end)`, including when the
 core needs a wait timer for another driver. A core that declares
 `irq = true` must also declare its wait timer. IRQ40 combines signals

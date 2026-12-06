@@ -1,5 +1,5 @@
 use rp1_hal::{
-    dma::{Channel, Irq, Lease, Polling, RawTransfer},
+    dma::{Channel, Irq, Lease, Polled, RawTransfer},
     timer::{Deadline, WaitTimer},
 };
 
@@ -13,7 +13,7 @@ fn polling_irq(transfer: &mut RawTransfer<'_, Irq<0>>, end: Deadline) {
 }
 
 // An IRQ wait needs IRQ40 delivery.
-fn blocking_polled(transfer: &mut RawTransfer<'_, Polling<0>>, timer: &mut WaitTimer, end: Deadline) {
+fn blocking_polled(transfer: &mut RawTransfer<'_, Polled<0>>, timer: &mut WaitTimer, end: Deadline) {
     let _ = transfer.blocking(timer).wait_until(end);
 }
 

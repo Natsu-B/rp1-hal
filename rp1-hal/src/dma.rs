@@ -61,25 +61,24 @@ pub use pio::{PioFifo, PioRequests, PioTransfer, PioTx, PioTxTransfer, TxDrain, 
 use pool::EngineClaim;
 pub use pool::{Lease, Pool};
 
-/// Wait adaptors of channels and transfers.
+/// IRQ-backed waits and timer-bounded cancellation of a transfer, from
+/// `transfer.blocking(&mut timer)`, which binds the dedicated wait timer once.
 ///
-/// `x.blocking(&mut timer)` binds the dedicated wait timer once for IRQ40 waits and
-/// timer-bounded cancellation; `x.polling()` selects explicit polling. Both adaptors exist for
-/// every mode, and each method carries its own mode bound: `wait_until` needs an IRQ channel
-/// on [`wait::Blocking`] and a polled one on [`wait::Polling`], `cancel_until` and `prefill_until` work in
-/// either mode, and [`Channel::polling`]'s `copy_until` needs a polled channel.
-pub mod wait {
-    use crate::timer::WaitTimer;
-
-    /// IRQ-backed waits and timer-bounded cancellation, from `blocking(&mut timer)`.
-    pub struct Blocking<'a, T> {
-        pub(super) inner: &'a mut T,
-        pub(super) timer: &'a mut WaitTimer,
-    }
-
-    /// Explicitly polled operations, from `polling()`.
-    pub struct Polling<'a, T>(pub(super) &'a mut T);
+/// The adaptor exists in both completion modes; each method carries its own bound.
+/// `wait_until` needs an [`Irq`] channel. `cancel_until` works in either mode: the timer
+/// bounds the stop recheck, not the delivery of completion.
+pub struct Blocking<'a, T> {
+    transfer: &'a mut T,
+    timer: &'a mut WaitTimer,
 }
+
+/// Explicitly polled operations of a channel or transfer, from `x.polling()`.
+///
+/// The adaptor exists in both completion modes; each method carries its own bound.
+/// `wait_until` and [`Channel`]'s `copy_until` need a [`Polled`] channel, because IRQ40
+/// delivery owns completion on an [`Irq`] channel; on such a channel the adaptor still
+/// exists, and `PioTxTransfer`'s `prefill_until` is its only method.
+pub struct Polling<'a, T>(&'a mut T);
 
 /// Cap on a cancellation's deadline, in timer ticks (µs) after the entry sample; chosen below
 /// the 1 ms stop criterion of `docs/dma.md`, which stays a hardware acceptance check (nothing
@@ -101,9 +100,9 @@ pub struct Irq<const CORE: u8, G = ()>(core::marker::PhantomData<(*mut (), G)>);
 
 /// Explicitly polled completion on the core selected by the DMA declaration.
 #[derive(Debug)]
-pub struct Polling<const CORE: u8, G = ()>(core::marker::PhantomData<G>);
+pub struct Polled<const CORE: u8, G = ()>(core::marker::PhantomData<G>);
 
-impl<const CORE: u8, G> Polling<CORE, G> {
+impl<const CORE: u8, G> Polled<CORE, G> {
     #[doc(hidden)]
     pub const fn __new() -> Self {
         Self(core::marker::PhantomData)
@@ -115,13 +114,13 @@ mod mode {
 
     pub trait Sealed {}
     impl<const CORE: u8, G> Sealed for Irq<CORE, G> {}
-    impl<const CORE: u8, G> Sealed for Polling<CORE, G> {}
+    impl<const CORE: u8, G> Sealed for super::Polled<CORE, G> {}
 
     pub trait Interrupt: Mode {}
     impl<const CORE: u8, G: Gate> Interrupt for Irq<CORE, G> {}
 
     pub trait Polled: Mode {}
-    impl<const CORE: u8, G: Gate> Polled for Polling<CORE, G> {}
+    impl<const CORE: u8, G: Gate> Polled for super::Polled<CORE, G> {}
 }
 
 /// Completion mode and request capability selected by the DMA declaration.
@@ -138,7 +137,7 @@ impl<const CORE: u8, G: Gate> Mode for Irq<CORE, G> {
     const INTERRUPT: bool = true;
 }
 
-impl<const CORE: u8, G: Gate> Mode for Polling<CORE, G> {
+impl<const CORE: u8, G: Gate> Mode for Polled<CORE, G> {
     type Gate = G;
     const CORE: u8 = CORE;
     const INTERRUPT: bool = false;
@@ -519,8 +518,8 @@ impl<const N: u8, M: Mode> Channel<N, M> {
     }
 
     /// Select explicit polling for whole copies.
-    pub fn polling(&mut self) -> wait::Polling<'_, Self> {
-        wait::Polling(self)
+    pub fn polling(&mut self) -> Polling<'_, Self> {
+        Polling(self)
     }
 
     /// Start a single block with caller-managed bus addresses.
@@ -616,7 +615,7 @@ fn start_leased<'t, M: Mode>(
     })
 }
 
-impl<const N: u8, M: Mode> wait::Polling<'_, Channel<N, M>> {
+impl<const N: u8, M: Mode> Polling<'_, Channel<N, M>> {
     /// Copies equal-length pool leases using bounded polling in thread mode.
     /// An elapsed deadline returns `Timeout` before the block starts. A timeout after the start
     /// requests the stop. On an unconfirmed stop, both leases remain quarantined and yield
@@ -683,13 +682,16 @@ impl<M: Mode> Transfer<'_, M> {
     }
 
     /// Bind the dedicated wait timer for IRQ40 waits and timer-bounded cancellation.
-    pub fn blocking<'a>(&'a mut self, timer: &'a mut WaitTimer) -> wait::Blocking<'a, Self> {
-        wait::Blocking { inner: self, timer }
+    pub fn blocking<'a>(&'a mut self, timer: &'a mut WaitTimer) -> Blocking<'a, Self> {
+        Blocking {
+            transfer: self,
+            timer,
+        }
     }
 
     /// Select explicit polling for completion waits.
-    pub fn polling(&mut self) -> wait::Polling<'_, Self> {
-        wait::Polling(self)
+    pub fn polling(&mut self) -> Polling<'_, Self> {
+        Polling(self)
     }
 
     /// Request graceful disable and make one bounded stop check.
@@ -735,7 +737,7 @@ impl<M: Mode> Transfer<'_, M> {
     }
 }
 
-impl<M: Mode> wait::Blocking<'_, Transfer<'_, M>> {
+impl<M: Mode> Blocking<'_, Transfer<'_, M>> {
     /// Request cancellation, then recheck in thread mode using the dedicated timer.
     ///
     /// A stop seen by the first request succeeds at once. Otherwise the recheck runs until the
@@ -743,7 +745,7 @@ impl<M: Mode> wait::Blocking<'_, Transfer<'_, M>> {
     /// decides. An elapsed `end` still requests the stop and makes that final check. With IRQ40
     /// masked, a stop missed by the initial checks may be reported only at the alarm.
     pub fn cancel_until(&mut self, end: Deadline) -> Result<(), Error> {
-        self.inner.raw.cancel_until(self.timer, end)
+        self.transfer.raw.cancel_until(self.timer, end)
     }
 
     /// Wait for IRQ40 in thread mode until `end`.
@@ -756,13 +758,13 @@ impl<M: Mode> wait::Blocking<'_, Transfer<'_, M>> {
     where
         M: mode::Interrupt,
     {
-        self.inner.raw.wait_irq(self.timer, end)
+        self.transfer.raw.wait_irq(self.timer, end)
     }
 }
 
-impl<M: Mode> wait::Polling<'_, Transfer<'_, M>> {
+impl<M: Mode> Polling<'_, Transfer<'_, M>> {
     /// Explicitly poll against one absolute deadline in thread mode.
-    /// A timeout has the same meaning as in [`wait::Blocking::wait_until`]; an elapsed `end`
+    /// A timeout has the same meaning as in [`Blocking::wait_until`]; an elapsed `end`
     /// makes one final probe.
     pub fn wait_until(&mut self, end: Deadline) -> Result<(), Error>
     where
@@ -886,13 +888,16 @@ impl<'a, M: Mode> RawTransfer<'a, M> {
     }
 
     /// Bind the dedicated wait timer for IRQ40 waits and timer-bounded cancellation.
-    pub fn blocking<'b>(&'b mut self, timer: &'b mut WaitTimer) -> wait::Blocking<'b, Self> {
-        wait::Blocking { inner: self, timer }
+    pub fn blocking<'b>(&'b mut self, timer: &'b mut WaitTimer) -> Blocking<'b, Self> {
+        Blocking {
+            transfer: self,
+            timer,
+        }
     }
 
     /// Select explicit polling for completion waits.
-    pub fn polling(&mut self) -> wait::Polling<'_, Self> {
-        wait::Polling(self)
+    pub fn polling(&mut self) -> Polling<'_, Self> {
+        Polling(self)
     }
 
     /// Await the proven outcome of this block. IRQ40 evidence alone never completes it.
@@ -984,14 +989,14 @@ impl<'a, M: Mode> RawTransfer<'a, M> {
     }
 }
 
-impl<M: Mode> wait::Blocking<'_, RawTransfer<'_, M>> {
+impl<M: Mode> Blocking<'_, RawTransfer<'_, M>> {
     /// Request cancellation, then wait in thread mode for a timer-backed recheck.
     /// A stop seen by the first request succeeds at once. Otherwise the recheck runs until the
     /// earlier of `end` and 999 µs after entry, and at that deadline one final stop check
     /// decides. An elapsed `end` still requests the stop and makes that final check. With IRQ40
     /// masked, a stop missed by the initial checks may be reported only at the alarm.
     pub fn cancel_until(&mut self, end: Deadline) -> Result<(), Error> {
-        self.inner.cancel_until(self.timer, end)
+        self.transfer.cancel_until(self.timer, end)
     }
 
     /// Wait for this channel's IRQ40 and check the existing stop proof.
@@ -1001,13 +1006,13 @@ impl<M: Mode> wait::Blocking<'_, RawTransfer<'_, M>> {
     where
         M: mode::Interrupt,
     {
-        self.inner.wait_irq(self.timer, end)
+        self.transfer.wait_irq(self.timer, end)
     }
 }
 
-impl<M: Mode> wait::Polling<'_, RawTransfer<'_, M>> {
+impl<M: Mode> Polling<'_, RawTransfer<'_, M>> {
     /// Explicitly poll against one absolute deadline in thread mode.
-    /// A timeout leaves the block running, as in [`wait::Blocking::wait_until`]. A fault
+    /// A timeout leaves the block running, as in [`Blocking::wait_until`]. A fault
     /// requests the stop, and returns `Recovering` while that stop is unproven. An elapsed
     /// `end` makes one final probe.
     pub fn wait_until(&mut self, end: Deadline) -> Result<(), Error>

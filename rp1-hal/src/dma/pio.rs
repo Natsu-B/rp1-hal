@@ -1,7 +1,8 @@
 use super::{
-    Block, BusAddr, CANCEL_BOUND_US, Channel, EngineClaim, Error, LATE, Lease, Mode, Observed,
-    RawTransfer, State, StopProbe, channel_base, check_wait_horizon, enabled, irq::Phase, mode,
-    observe, program_block, recheck, request_stop, stop_until, terminal_status, wait, wait_block,
+    Block, Blocking, BusAddr, CANCEL_BOUND_US, Channel, EngineClaim, Error, LATE, Lease, Mode,
+    Observed, Polling, RawTransfer, State, StopProbe, channel_base, check_wait_horizon, enabled,
+    irq::Phase, mode, observe, program_block, recheck, request_stop, stop_until, terminal_status,
+    wait_block,
 };
 use crate::{
     Try,
@@ -623,7 +624,7 @@ enum Stage {
 ///
 /// A cancel step halts the TX SM, masks an RX request, requests the payload stop and, for a TX
 /// channel that is still enabled, makes room in a full FIFO. It then continues with step 3.
-/// [`Self::try_cancel`] takes one step. [`cancel_until`](wait::Blocking::cancel_until) repeats
+/// [`Self::try_cancel`] takes one step. [`cancel_until`](Blocking::cancel_until) repeats
 /// steps until its
 /// deadline. On an exit without proof (deadline, refused context) it requests disable of a
 /// running ACK. That stop may still be unproven on return, with the channel enabled. The
@@ -646,18 +647,21 @@ impl<'t, M: Mode> PioTransfer<'t, M> {
     }
 
     /// Bind the dedicated wait timer for IRQ40 waits and timer-bounded cancellation.
-    pub fn blocking<'a>(&'a mut self, timer: &'a mut WaitTimer) -> wait::Blocking<'a, Self> {
-        wait::Blocking { inner: self, timer }
+    pub fn blocking<'a>(&'a mut self, timer: &'a mut WaitTimer) -> Blocking<'a, Self> {
+        Blocking {
+            transfer: self,
+            timer,
+        }
     }
 
     /// Select explicit polling for completion waits.
-    pub fn polling(&mut self) -> wait::Polling<'_, Self> {
-        wait::Polling(self)
+    pub fn polling(&mut self) -> Polling<'_, Self> {
+        Polling(self)
     }
 
     /// Halt the TX SM and make one bounded step toward a graceful stop.
     /// `Recovering` leaves the claims held. Retry or use
-    /// [`blocking(timer).cancel_until`](wait::Blocking::cancel_until).
+    /// [`blocking(timer).cancel_until`](Blocking::cancel_until).
     /// Drop also takes one step. With a full TX FIFO, this usually leaves the
     /// claims quarantined until firmware reload.
     ///
@@ -704,7 +708,7 @@ impl<'t, M: Mode> PioTransfer<'t, M> {
     }
 }
 
-impl<M: Mode> wait::Blocking<'_, PioTransfer<'_, M>> {
+impl<M: Mode> Blocking<'_, PioTransfer<'_, M>> {
     /// Request cancellation even when `end` has elapsed. TX polls while making FIFO space.
     /// Success requires retirement proven by a timer read before the earlier of `end` and
     /// 999 µs after the entry sample; a later proof returns `Recovering`.
@@ -713,7 +717,7 @@ impl<M: Mode> wait::Blocking<'_, PioTransfer<'_, M>> {
     /// stopped, and the next call repeats it. `Wait` reports such a context. The claims stay held.
     /// `Quarantined` is permanent for the firmware epoch.
     pub fn cancel_until(&mut self, end: Deadline) -> Result<(), Error> {
-        self.inner
+        self.transfer
             .inner
             .cancel_until_with(&mut Mmio, self.timer, end)
     }
@@ -729,13 +733,13 @@ impl<M: Mode> wait::Blocking<'_, PioTransfer<'_, M>> {
     where
         M: mode::Interrupt,
     {
-        self.inner.inner.wait_irq(self.timer, end)
+        self.transfer.inner.wait_irq(self.timer, end)
     }
 }
 
-impl<M: Mode> wait::Polling<'_, PioTransfer<'_, M>> {
+impl<M: Mode> Polling<'_, PioTransfer<'_, M>> {
     /// Explicitly poll for completion against one absolute deadline in thread mode.
-    /// The outcomes are those of [`wait::Blocking::wait_until`]: a timeout leaves the transfer
+    /// The outcomes are those of [`Blocking::wait_until`]: a timeout leaves the transfer
     /// running and its claims held, and an elapsed `end` makes one final probe.
     pub fn wait_until(&mut self, end: Deadline) -> Result<(), Error>
     where
@@ -773,13 +777,16 @@ impl<M: Mode> PioTxTransfer<'_, M> {
     }
 
     /// Bind the dedicated wait timer for IRQ40 waits and timer-bounded cancellation.
-    pub fn blocking<'a>(&'a mut self, timer: &'a mut WaitTimer) -> wait::Blocking<'a, Self> {
-        wait::Blocking { inner: self, timer }
+    pub fn blocking<'a>(&'a mut self, timer: &'a mut WaitTimer) -> Blocking<'a, Self> {
+        Blocking {
+            transfer: self,
+            timer,
+        }
     }
 
     /// Select explicit polling for completion waits and prefill.
-    pub fn polling(&mut self) -> wait::Polling<'_, Self> {
-        wait::Polling(self)
+    pub fn polling(&mut self) -> Polling<'_, Self> {
+        Polling(self)
     }
 
     /// Start the stopped TX SM once at least one word is queued.
@@ -865,24 +872,27 @@ impl<M: Mode> PioTxTransfer<'_, M> {
     }
 }
 
-impl<M: Mode> wait::Blocking<'_, PioTxTransfer<'_, M>> {
-    /// See [`PioTransfer`]'s [`cancel_until`](wait::Blocking::cancel_until).
+impl<M: Mode> Blocking<'_, PioTxTransfer<'_, M>> {
+    /// See [`PioTransfer`]'s [`cancel_until`](Blocking::cancel_until).
     pub fn cancel_until(&mut self, end: Deadline) -> Result<(), Error> {
-        self.inner.transfer.blocking(self.timer).cancel_until(end)
+        self.transfer
+            .transfer
+            .blocking(self.timer)
+            .cancel_until(end)
     }
 
-    /// See [`PioTransfer`]'s [`wait_until`](wait::Blocking::wait_until). The SM can continue
+    /// See [`PioTransfer`]'s [`wait_until`](Blocking::wait_until). The SM can continue
     /// consuming words after this call.
     pub fn wait_until(&mut self, end: Deadline) -> Result<(), Error>
     where
         M: mode::Interrupt,
     {
-        self.inner.transfer.blocking(self.timer).wait_until(end)
+        self.transfer.transfer.blocking(self.timer).wait_until(end)
     }
 }
 
-impl<M: Mode> wait::Polling<'_, PioTxTransfer<'_, M>> {
-    /// See [`PioTransfer`]'s [`wait_until`](wait::Polling::wait_until).
+impl<M: Mode> Polling<'_, PioTxTransfer<'_, M>> {
+    /// See [`PioTransfer`]'s [`wait_until`](Polling::wait_until).
     pub fn wait_until(&mut self, end: Deadline) -> Result<(), Error>
     where
         M: mode::Polled,
@@ -892,8 +902,12 @@ impl<M: Mode> wait::Polling<'_, PioTxTransfer<'_, M>> {
 
     /// Poll in thread mode for at least one queued TX word before starting the SM, in either
     /// completion mode. A timeout leaves the transfer running; an elapsed `end` makes one
-    /// final probe. This only observes FIFO occupancy. Use [`PioTxTransfer::start_sm`] to check
-    /// that the SM can run, or a wait to prove DMA completion.
+    /// final probe. This only observes FIFO occupancy. Use [`PioTxTransfer::start_sm`] to
+    /// check that the SM can run, or a wait to prove DMA completion.
+    ///
+    /// It is reached through the exclusive polling adaptor that `wait_until` also uses, so it
+    /// needs `&mut` where the former `prefill_polling` took `&self`; the probe itself only
+    /// reads FSTAT.
     pub fn prefill_until(&mut self, end: Deadline) -> Result<(), Error> {
         rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
         self.0.transfer.inner.prefill_accepted(&mut Mmio, end)

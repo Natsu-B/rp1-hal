@@ -1,12 +1,12 @@
 use rp1_hal::{
-    dma::{Channel, Lease, PioFifo, PioRequests, PioTransfer, Polling},
+    dma::{Channel, Lease, PioFifo, PioRequests, PioTransfer, Polled},
     pio::Rx,
     timer::Deadline,
 };
 
 // An RX transfer has no TX SM to prefill, start or measure.
 fn rx_controls(
-    ch: &mut Channel<0, Polling<1, PioRequests>>,
+    ch: &mut Channel<0, Polled<1, PioRequests>>,
     rx: &mut PioFifo<Rx<0>>,
     dst: &mut Lease<'_>,
     end: Deadline,

@@ -125,7 +125,7 @@ STATIC
 
   | Before | After |
   |---|---|
-  | `Channel<N, G, CORE>` | `rp1::DmaChannel<N>` (`Channel<N, M>` with a generated `Irq` or `Polling` mode) |
+  | `Channel<N, G, CORE>` | `rp1::DmaChannel<N>` (`Channel<N, M>` with a generated `Irq` or `Polled` mode) |
   | `p.dma.init_pio(&clocks)` | `p.dma.init(&clocks)` issues PIO-capable channels when the same core declares PIO |
   | `transfer.wait(&p.dma_irq, &mut wait, end)` | `transfer.wait(&mut wait, end)` |
   | `transfer.completed(&p.dma_irq).await` | `transfer.completed().await` |
