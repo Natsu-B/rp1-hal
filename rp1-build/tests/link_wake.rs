@@ -282,9 +282,8 @@ fn no_link_builds_and_reserves_status_without_wake() {
         reseal(&mut status_only);
         assert_eq!(
             Note::parse(&status_only).err(),
-            Some(Error::Conflict {
-                kind: note::LINK,
-                with: note::LINK_WAKE
+            Some(Error::Missing {
+                kind: note::LINK_WAKE
             })
         );
     }

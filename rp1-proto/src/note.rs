@@ -86,7 +86,8 @@ pub enum Error {
     /// A record of this kind appears more often than allowed (once; `SHM_REGION` 64 times).
     Duplicate { kind: u16 },
     /// A record of this kind is absent although the note needs it: it is mandatory, or another
-    /// record depends on it (`LINK_WAKE` for `SHM_REGION`, `LINK` for `LINK_WAKE`).
+    /// record depends on it (`LINK_WAKE` for `SHM_REGION` or a LINK host vector, `LINK` for
+    /// `LINK_WAKE`).
     Missing { kind: u16 },
     /// A record of this kind is marked critical, and this build does not know it. Build the
     /// firmware and the reader from the same tree.
@@ -313,10 +314,7 @@ impl<'a> Note<'a> {
                     .iter()
                     .any(|core| core.host_irq_vector.is_some())
             {
-                return Err(Error::Conflict {
-                    kind: LINK,
-                    with: LINK_WAKE,
-                });
+                return Err(Error::Missing { kind: LINK_WAKE });
             }
             None
         };
@@ -780,10 +778,13 @@ pub struct LinkWake {
 impl LinkWake {
     pub const LEN: usize = 16;
 
-    /// [`Error::WakeAbi`] for another wake ABI, [`Error::Record`] for any other refusal.
+    /// [`Error::WakeAbi`] for a record of the right length with another wake ABI,
+    /// [`Error::Record`] for any other refusal.
     pub fn parse(v: &[u8]) -> Result<Self, Error> {
         match u16_at(v, 0) {
-            Some(found) if found != crate::wake::ABI => Err(Error::WakeAbi { found }),
+            Some(found) if v.len() == Self::LEN && found != crate::wake::ABI => {
+                Err(Error::WakeAbi { found })
+            }
             _ => Self::decode(v).ok_or(Error::Record { kind: LINK_WAKE }),
         }
     }
@@ -1044,6 +1045,27 @@ mod tests {
         v.extend([0; 16]);
         v.extend([2, b'u', b'p', 3, b'u', b'3', b'2']);
         v
+    }
+
+    #[test]
+    fn link_wake_checks_the_length_before_the_abi() {
+        let good = LinkWake {
+            required_caps: crate::wake::LATCHED_WAKE,
+            offered_caps: crate::wake::LATCHED_WAKE,
+            owner: 0,
+            startup_doorbell: None,
+        };
+        let mut v = good.encode();
+        assert_eq!(LinkWake::parse(&v), Ok(good));
+        v[0] = 2;
+        assert_eq!(LinkWake::parse(&v), Err(Error::WakeAbi { found: 2 }));
+        for len in [2, 4, LinkWake::LEN - 1] {
+            assert_eq!(
+                LinkWake::parse(&v[..len]),
+                Err(Error::Record { kind: LINK_WAKE }),
+                "{len} bytes"
+            );
+        }
     }
 
     #[test]
