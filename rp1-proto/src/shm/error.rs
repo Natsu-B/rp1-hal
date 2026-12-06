@@ -35,8 +35,9 @@ pub enum Error {
     OutOfBounds,
     /// An earlier `serve` of this RPC server took a request but could not publish its reply,
     /// so request and reply indices no longer pair. Taking a request without replying ends the
-    /// server: it refuses every later serve and wait. The cause was returned by that earlier
-    /// call; RP1 has to be reloaded to serve again.
+    /// server: every later `serve` returns this, and a wait whose scan reaches the server
+    /// returns it inside `WaitError::Link`. The cause was returned by that earlier call; RP1
+    /// has to be reloaded to serve again.
     ReplyFailed,
 }
 

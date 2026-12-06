@@ -193,7 +193,9 @@ IRQ の名前付き channel では、受信側が `tail` を公開して credit 
 RPC は同じ深さの 2 本を使う。ファームの `Server::serve` は要求順に 1 件ずつ応答する。
 応答枠は要求を取る前に確保するが、応答の publish は窓とセッションを確かめるので、要求を消費した後に失敗しうる。
 失敗した呼び出しはその原因（`LinkLost` など）を返して drain を止める。要求と応答の添字が対応しなくなるので、
-応答せずに要求を消費した `Server` は使えなくなり、以後の `serve` と待機は `ReplyFailed` を返す（RP1 を読み込み直す）。Linux の `Client::call` は
+応答せずに要求を消費した `Server` は使えなくなり、以後の `serve` は `ReplyFailed` を返す（RP1 を読み込み直す）。
+この `Server` を含む待機（`wait_any` など）は、タイマーの受付の後に走査がこの `Server` に達したとき `WaitError::Link(ReplyFailed)` を返す。
+期限切れやアラーム不可のタイマーエラー、先に走査した端点のエラーはそれより先に返る。Linux の `Client::call` は
 送信時の `dn.head` と受信時の `up.tail` を比較する。未回収数 `dn.head.wrapping_sub(up.tail)`
 を深さ以下に抑えるので、処理中の要求にも応答の空きがある。再 open では共有の添字を読む。
 
@@ -423,8 +425,10 @@ caps（`rp1_proto::wake`）: bit 0 `LATCHED_WAKE`、bit 1 `STARTUP_WAKE`、bit 2
 - 提供（`OFFERED_CAPS`、NOTE と同じ値）: bit 0・3、`startup_doorbell` があれば bit 1、credit を使うリングがあれば bit 2。
 - 要求（`REQUIRED_CAPS`）: Linux は NOTE の必須 caps と bit 0・1 に、提供されていれば bit 3 を足して書く。`REQUEST_SEQ` は 1。
 - 合意（`ACCEPTED_CAPS`）: proc0 は提供していない bit を含む要求を `Unsupported` で拒む。Linux は合意値が自分の書いた
-  `REQUIRED_CAPS` と等しいことを確かめる（違えば `Protocol(Acceptance { accepted, requested })`）。
-  Linux の要求が提供に無い bit を含むなら `Unsupported`、要求を満たさない合意や提供を超える合意は `Protocol(Acceptance)` で区別する。
+  `REQUIRED_CAPS` と等しいことを確かめる（違えば `Protocol(AcceptanceMismatch { accepted, required })`。`required` は mailbox から読んだ語）。
+  合意が要求を満たさないか提供を超えるなら `Protocol(InvalidAcceptance { accepted, expected })`。`expected` は profile から求めた
+  要求で、読み戻した値ではない（再 open で残った要求を使う場合、`REQUIRED_CAPS` の語と違うことがある）。Linux の要求が提供に無い bit を
+  含むなら `Unsupported`。
 
 再 open: `SHM_STATUS` に同じ boot の結果が既に公開されていれば、Linux は新しい要求を書かずにそれを使う。
 同じ boot・同じ `REQUEST_SEQ` の要求が force の前に終了した launcher から残っていれば、書き直さずにドアベルだけを鳴らし直す。
@@ -587,7 +591,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `WrongMode` | リングの overflow モードに無い呼び出し（overwrite リングへの RPC 要求や `newest`） | 呼び手の誤り |
 | `Layout` | `attach` に渡したマッピングが端点に合わない（整列、長さ、深さ、要素の大きさ） | 宣言の領域どおりに attach する |
 | `OutOfBounds` | block の語の範囲が値を越える | 呼び手の誤り（`Block::<T>::WORDS` 以内） |
-| `ReplyFailed` | RPC `Server`: 以前の `serve` が要求を取ったが応答を公開できなかった（原因はその呼び出しが返した）。要求と応答の添字が対応しない | 回復しない。RP1 を読み込み直す |
+| `ReplyFailed` | RPC `Server`: 以前の `serve` が要求を取ったが応答を公開できなかった（原因はその呼び出しが返した）。要求と応答の添字が対応しない。以後の `serve` が返す。待機では走査がこの `Server` に達したときに `WaitError::Link` に包んで返る（§2.5） | 回復しない。RP1 を読み込み直す |
 
 `rp1_proto::shm::HeaderError`（`Header::open`）:
 
@@ -611,10 +615,10 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Framing { offset }` | そのバイト位置で record の枠が壊れている |
 | `Record { kind }` | その kind の record の値か flags が不正 |
 | `Duplicate { kind }` | その kind の record が多すぎる（1 回、`SHM_REGION` は 64 回まで） |
-| `Missing { kind }` | 必要な record が無い（必須の record、`SHM_REGION` に対する `LINK_WAKE`、`LINK_WAKE` に対する `LINK`） |
+| `Missing { kind }` | 必要な record が無い（必須の record、`SHM_REGION` や LINK の host vector に対する `LINK_WAKE`、`LINK_WAKE` に対する `LINK`） |
 | `UnknownCritical { kind }` | この読み手の知らない critical record |
 | `WakeAbi { found }` | `LINK_WAKE` の wake ABI がこの読み手のものでない |
-| `Conflict { kind, with }` | kind の record が with の record と矛盾する（mailbox と領域や area、経路と IRQ の割り当て、startup doorbell と所有権など） |
+| `Conflict { kind, with }` | kind の record が with の record と矛盾する（mailbox と領域や area、経路と IRQ の割り当て、startup doorbell と所有権など）。IRQ で通知するリングや credit を使うリングのコアに LINK のドアベルか host vector が無ければ `Conflict { kind: SHM_REGION, with: LINK }` で、Linux はこの NOTE を開かない |
 | `Overlap { first, second }` | `SHM_REGION` の first 番目と second 番目（NOTE 内の順、0 から）が DDR か SRAM で重なる |
 | `SameName { first, second }` | `SHM_REGION` の first 番目と second 番目が同じ名前 |
 
@@ -642,13 +646,12 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Shm(..)` | 上の `rp1_proto::shm::Error`（`Lost` を除く） |
 | `Note(..)` | boot DT の NOTE が不正か別の版（`rp1_proto::note::Error`） |
 | `Header(..)` | 上の `rp1_proto::shm::HeaderError`（`OtherSession` を除く。それは `PeerDown(Restarted)`） |
-| `RegionCount { header, note }` | ヘッダーの領域数と NOTE の `SHM_REGION` 数が違う。動いているファームは boot DT の記述と別物。同じビルドから起動する |
-| `NoDoorbell { core }` | 端点がドアベルを必要とするのに、NOTE の LINK record がそのコアのドアベルを宣言していない。ファームをビルドし直す |
+| `RegionCount { header, note }` | ヘッダーの領域数と NOTE の `SHM_REGION` 数が違う（ヘッダーの digest は NOTE と一致した）。ヘッダーが公開した領域数を NOTE とファームの宣言と比べる |
 | `Lost(n)` | overwrite リングで n 件が上書きされた。次の読み出しはその後から続く |
 | `Timeout` | 期限までに進捗が見えなかった。`send_until` では値は送られていない。締切を過ぎた `call` は要求を送らない |
 | `NotifyLost` | readiness 待ち（`wait`、`wait_any`、`WaitSet::wait`、IRQ の `wait_writable` / `send_until`。それぞれ `_until` 形も）で、arm 後の期限の走査でデータか空きが見えたが count が届いていない。データ・空きは残る。データを返す受信（`recv`・`recv_into`）と RPC は返さない。`wait_ready` でも起こる（§4.1） |
 | `InvalidDeadline` | timeout を単調時計の期限として表せない |
-| `Unsupported` | ファームか端点がその待機・capability を持たない。起動では、RP1 が caps の要求を拒否した（`0x11`）か、構成が提供に無い caps を要求した |
+| `Unsupported` | ファームか端点がその待機・capability を持たない。起動では次のどれか: RP1 が caps の要求を拒否した（`0x11`）、NOTE の LINK_WAKE に startup doorbell が無いか Linux の使えない caps を要求する、mailbox の `OFFERED_CAPS` が NOTE と違うか必須の bit を欠く、mailbox に残った要求の opcode が違う、要求が提供に無い caps を含む。合意が要求に合わない場合は `Protocol(InvalidAcceptance)` |
 | `NoSharedMemory` | NOTE が共有メモリを宣言していない |
 | `Startup(StartupError)` | RP1 がこの boot の共有メモリ起動を拒否した（§4.1） |
 | `Busy` | listener か端点を別の所有者が持っている、RPC の枠がすべて未回収、`writer = "both"` の block の書き込み区間が開いている |
@@ -658,11 +661,11 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |
 | `NoSession` | `wait_ready` がまだセッションを開いていない |
 | `NoStatus` | 状態語がまだ有効でない（未起動か、読み出し中に再起動した）。読み直す |
-| `WrongEndpoint` | NOTE はその名前の端点を別の型・種類で宣言している（block を ring として、channel を RPC として開いたなど）。宣言どおりに開く |
+| `WrongEndpoint` | NOTE はその名前の端点を別の型・種類で宣言している（block を ring として開いた、Linux 向きのリングを RP1 向きとして開いた、要素の型が違うなど）。宣言どおりに開く。channel を RPC の client として、RPC を channel として開くと `Unknown` |
 | `InvalidPair { name, reason }` | NOTE の `<name>-dn` / `<name>-up` が対を成さない。`reason`（`PairFault`）: `MissingRing`、`Direction`、`Cores`、`RpcDepth`、`RpcOverwrite`。宣言を直す |
 | `ReadOnly` | `writer = "rp1"` の block への `write` / `begin_write` / `reclaim`。Linux は読むだけ |
 | `SharedBlock` | `writer = "both"` の block への `write`。`begin_write` を使う |
-| `Protocol(Protocol)` | RP1 の起動応答が手順の外（§4.1）: `Status { status, seq }`（未知の `SHM_STATUS`、別の要求への拒否）、`Sequence { seq, expected }`（Ready だが別の要求への結果）、`Acceptance { accepted, requested }`（合意 caps が要求と違う、または提供を超える）。ファームと rp1-linux を同じツリーからビルドする |
+| `Protocol(Protocol)` | RP1 の起動応答が手順の外（§4.1）: `Status { status, seq }`（未知の `SHM_STATUS`、別の要求への拒否）、`Sequence { seq, expected }`（Ready だが別の要求への結果）、`InvalidAcceptance { accepted, expected }`（合意が profile の要求を満たさないか提供を超える）、`AcceptanceMismatch { accepted, required }`（合意が mailbox の `REQUIRED_CAPS` の語と違う）。ファームと rp1-linux を同じツリーからビルドする |
 
 ## 8. 決定
 

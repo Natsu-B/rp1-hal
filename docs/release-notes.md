@@ -19,12 +19,13 @@ STATIC
   | `Invalid` from `BlockWriter::write_words`/`fill`, `BlockReader::read_word`/`read_words` | `shm::Error::OutOfBounds` |
   | `NotReady` from `Block::read`/`read_with` | `shm::Error::Retry` |
   | `Reset` from rp1-link endpoints (window lost or session no longer valid), `LatestTx`/`LatestRx::attach` | `shm::Error::LinkLost` |
-  | `Reset` from `Server::serve` and its wait after a failed reply | `shm::Error::ReplyFailed` (the failing call itself returns its cause) |
+  | `Reset` from `Server::serve` after a failed reply | `shm::Error::ReplyFailed` (the failing call itself returns its cause) |
+  | `WaitError::Link(Reset)` from a wait whose scan reaches a server after a failed reply | `WaitError::Link(ReplyFailed)`; timer errors and earlier endpoints' errors still come first |
   | `Header::open` → `Invalid` (misaligned) | `HeaderError::Misaligned` |
   | `Header::open` → `NotReady` | `HeaderError::NotPublished` (zero or odd generation) or `Incompatible` (magic, size, version) |
   | `Header::open` → `Mismatch` | `HeaderError::OtherFirmware` (digest), `Capabilities` (accepted caps) or `OtherSession` (generation, epoch) |
   | note `Invalid` | `note::Error::Envelope`, `Header`, `Framing { offset }`, `Record { kind }`, `Duplicate { kind }`, `WakeAbi { found }` (LINK_WAKE ABI), `Missing { kind: LINK_WAKE }` (regions without LINK_WAKE), `Conflict { kind, with }` (area or region against the mailbox or area), `Overlap { first, second }`, `SameName { first, second }` |
-  | note `Mismatch` | `note::Error::UnknownCritical { kind }`, `Record { kind }` (inside one record) or `Conflict { kind, with }` |
+  | note `Mismatch` | `note::Error::UnknownCritical { kind }`, `Record { kind }` (inside one record), `Missing { kind: LINK_WAKE }` (a LINK host vector without LINK_WAKE) or `Conflict { kind, with }` |
   | note `Missing(u32)` | `note::Error::Missing { kind: u16 }` |
   | note `Unsupported` | `note::Error::OtherType { found }` (envelope type) or `OtherVersion { found }` (descriptor version) |
   | `note::u16_at`, `u32_at` → `Result<_, Error>`; `ShmRegion::storage` → `Result` | `Option` |
@@ -43,10 +44,11 @@ STATIC
   | `Proto(Invalid)` from `Block::write` on a `writer = "both"` block | `Error::SharedBlock` |
   | `Proto(Mismatch)` for a startup status outside the protocol or a rejection of another request | `Error::Protocol(Protocol::Status { status, seq })` |
   | `Proto(Mismatch)` for a Ready result of another request | `Error::Protocol(Protocol::Sequence { seq, expected })` |
-  | `Proto(Mismatch)` for accepted caps other than `REQUIRED_CAPS`; `Unsupported` for accepted caps that miss a required or exceed an offered bit | `Error::Protocol(Protocol::Acceptance { accepted, requested })` |
+  | `Unsupported` for accepted caps that miss a required or exceed an offered bit | `Error::Protocol(Protocol::InvalidAcceptance { accepted, expected })` (`expected` from the profile) |
+  | `Proto(Mismatch)` for accepted caps other than the mailbox `REQUIRED_CAPS` | `Error::Protocol(Protocol::AcceptanceMismatch { accepted, required })` (`required` as read) |
   | `Proto(e)` from `Header::open` | `Error::Header(e)` (see the `HeaderError` rows); another generation or boot: `PeerDown(Restarted)` |
   | `Proto(Mismatch)` for a region count other than the note's | `Error::RegionCount { header, note }` |
-  | `Proto(Mismatch)` for a LINK record without the needed doorbell | `Error::NoDoorbell { core }` |
+  | `Proto(Mismatch)` for an IRQ or credit ring whose core has no LINK doorbell | `Error::Note(note::Error::Conflict { kind: SHM_REGION, with: LINK })`, refused when the note is parsed |
 
 - **Breaking. STATIC.** rp1-hal waits follow one convention. A non-blocking readiness step is
   `try_*` returning `Result<Try<T>, E>`. IRQ waits go through `x.blocking(&mut wait_timer)`

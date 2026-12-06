@@ -32,9 +32,11 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
     /// Readiness and notification follow [`RingRx::drain`]. A reply slot is reserved before its
     /// request is taken, but publishing the reply still checks the window and the session, so
     /// it can fail after the request was consumed. That call returns the failure; the server is
-    /// then unusable, because request and reply indices no longer pair, and every later serve
-    /// or wait returns [`Error::ReplyFailed`]. An idle server with a full reply ring also
-    /// rearms request notification.
+    /// then unusable, because request and reply indices no longer pair. Every later `serve`
+    /// returns [`Error::ReplyFailed`]. A wait that includes this server returns
+    /// `WaitError::Link(Error::ReplyFailed)` once its timer was admitted and the scan reaches
+    /// this server; an expired deadline, an unavailable alarm or an earlier endpoint's error is
+    /// returned first. An idle server with a full reply ring also rearms request notification.
     pub fn serve(
         &mut self,
         max: u32,
