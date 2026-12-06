@@ -1556,9 +1556,9 @@ fn transfer(step: &Step<'_>, state: &mut State, read_word: &impl Fn(u32) -> Opti
     }
 }
 
-/// The fail-closed must-analysis behind [`check_exclusives`]: the register values known after
-/// each instruction on every path that reaches it, or `None` for an instruction no path
-/// reaches.
+/// The fail-closed must-analysis behind [`check_exclusives`]: for each instruction, the register
+/// values known on entry to it (before it runs) on every path that reaches it, or `None` for an
+/// instruction no path reaches.
 ///
 /// An unmodelled instruction and a base write-back forget every register. A jump whose targets
 /// cannot be decoded may reach any instruction of its function (a computed jump) or any
@@ -1837,13 +1837,13 @@ fn scan_constants(
 /// Unknown exclusive targets fail closed.
 pub fn check_exclusives(text: &str, read_word: impl Fn(u32) -> Option<u32>) -> Result<usize> {
     let program = Program::new(text);
-    let states = known_values(&program, read_word);
+    let states_before = known_values(&program, read_word);
     let mut count = 0;
     for (i, ins) in program.instructions.iter().enumerate() {
         let op = mnemonic::decode(&ins.op).base;
         if op.starts_with("ldrex") || op.starts_with("strex") {
             count += 1;
-            let address = states[i].and_then(|s| bracket(&ins.args, &s, ins.address));
+            let address = states_before[i].and_then(|s| bracket(&ins.args, &s, ins.address));
             if address.is_none_or(|a| {
                 !within(
                     u64::from(a),
