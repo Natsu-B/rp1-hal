@@ -77,14 +77,10 @@ pub enum Error {
     ArbitrationLost,
     Timeout,
     Invalid,
-    /// The deadline exceeds the supported comparison horizon.
-    InvalidDeadline,
-    /// Synchronous I/O requires unmasked thread mode.
-    WrongContext,
-    /// The managed device or wait-timer IRQ cannot be delivered.
-    IrqUnavailable,
-    /// The dedicated wait alarm could not be retired.
-    AlarmUnavailable,
+    /// The wait could not run; see [`timer::Error`] for the remedy. `IrqUnavailable` also
+    /// means that the managed device IRQ cannot be delivered, or that raw controller masks
+    /// were enabled when a managed wait armed.
+    Wait(timer::Error),
     Precondition,
     Abort(u32),
     Fifo,
@@ -148,10 +144,7 @@ impl From<timer::Error> for Error {
     fn from(error: timer::Error) -> Self {
         match error {
             timer::Error::Timeout => Self::Timeout,
-            timer::Error::InvalidDeadline => Self::InvalidDeadline,
-            timer::Error::Masked | timer::Error::WrongContext => Self::WrongContext,
-            timer::Error::IrqUnavailable => Self::IrqUnavailable,
-            timer::Error::AlarmUnavailable => Self::AlarmUnavailable,
+            error => Self::Wait(error),
         }
     }
 }
@@ -760,27 +753,6 @@ impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Controller, I> {
         }
     }
 
-    /// Poll a transaction using a checked seven-bit address.
-    /// Use [`Self::polling`] for the embedded-hal transaction API.
-    pub fn transaction_polling(
-        &mut self,
-        address: Address7,
-        ops: &mut [Operation<'_>],
-    ) -> Result<(), Error> {
-        self.poll_default(address.0, ops, WaitConfig::new())
-    }
-
-    /// Explicitly poll until the supplied absolute deadline in unmasked thread mode.
-    pub fn transaction_polling_until(
-        &mut self,
-        address: Address7,
-        ops: &mut [Operation<'_>],
-        end: Deadline,
-    ) -> Result<(), Error> {
-        poll_context()?;
-        self.poll_transaction_with(&mut self.io(), address.0, ops, end)
-    }
-
     fn poll_default(
         &mut self,
         address: u8,
@@ -983,6 +955,20 @@ impl<const N: u8, P: CompletePins<N>, I> Polling<'_, N, P, I> {
     pub fn with_wait_config(mut self, config: WaitConfig) -> Self {
         self.config = config;
         self
+    }
+
+    /// Poll a transaction with a checked seven-bit address until the absolute deadline, in
+    /// unmasked thread mode. An elapsed deadline returns [`Error::Timeout`] before the first
+    /// register write.
+    pub fn transaction_until(
+        &mut self,
+        address: Address7,
+        ops: &mut [Operation<'_>],
+        end: Deadline,
+    ) -> Result<(), Error> {
+        poll_context()?;
+        self.bus
+            .poll_transaction_with(&mut self.bus.io(), address.0, ops, end)
     }
 
     /// Sets the bus speed in unmasked thread mode after confirming disable.
@@ -1426,6 +1412,19 @@ mod tests {
     }
 
     const CLOCKS: crate::clocks::Clocks = crate::clocks::Clocks::for_test(200_000_000, 50_000_000);
+    #[test]
+    fn an_elapsed_deadline_is_refused_before_the_controller_is_touched() {
+        let mut m = Model::new(2);
+        let mut bus = model_bus(&mut m);
+        m.writes = 0;
+        let end = Deadline::after_ticks(m.model_instant(), 0).unwrap();
+        assert_eq!(
+            bus.poll_transaction_with(&mut m, 0x2d, &mut [Operation::Write(&[1])], end),
+            Err(Error::Timeout)
+        );
+        assert!(bus.state.ready().is_ok() && m.writes == 0 && m.commands.is_empty());
+    }
+
     /// PLL_SYS / CLK_UART unchanged but clk_sys elsewhere fails before any
     /// controller access, and the handle stays usable.
     #[test]
@@ -1627,7 +1626,7 @@ mod tests {
         assert_eq!(run(&mut model, &mut bus, 0x2d, &mut []), Err(Error::Busy));
         assert_eq!(
             embedded_hal::i2c::I2c::transaction(&mut bus.polling(), 0x2d, &mut []),
-            Err(Error::WrongContext)
+            Err(Error::Wait(timer::Error::WrongContext))
         );
         assert_eq!(bus.polling().set_speed(Speed::Fast), Err(Error::Busy));
 

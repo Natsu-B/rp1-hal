@@ -34,7 +34,7 @@ impl From<driver_irq::Error> for Error {
     fn from(error: driver_irq::Error) -> Self {
         match error {
             driver_irq::Error::Busy => Self::Busy,
-            driver_irq::Error::IrqUnavailable => Self::IrqUnavailable,
+            driver_irq::Error::IrqUnavailable => Self::Wait(timer::Error::IrqUnavailable),
         }
     }
 }
@@ -63,7 +63,7 @@ impl<I: Io> Source<I> for I2cSource {
         if io.read(MASK) != 0 {
             // Silencing a stray level is safe on the exclusively managed line.
             mask_interrupts(io);
-            return Err(Error::IrqUnavailable);
+            return Err(Error::Wait(timer::Error::IrqUnavailable));
         }
         self.mask = mask | ERRORS;
         enable_interrupt(io, self.mask);
@@ -470,7 +470,10 @@ mod tests {
         assert_eq!(probe(&mut io, RX_FULL), Some(Err(Error::Fifo)));
 
         io.mask = ACTIVITY;
-        assert_eq!(source.arm(&mut io, RX_FULL), Err(Error::IrqUnavailable));
+        assert_eq!(
+            source.arm(&mut io, RX_FULL),
+            Err(Error::Wait(timer::Error::IrqUnavailable))
+        );
         assert_eq!(io.mask, 0);
     }
 }

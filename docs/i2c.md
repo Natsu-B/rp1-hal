@@ -107,8 +107,11 @@ see `docs/adc.md`, "Clocks on proc1"). STATIC: compile-checked in `lab/ping-firm
 
 STATIC (2026-11-28). Both synchronous adapters require unmasked thread
 mode. Each transaction uses one absolute deadline across every operation,
-with a 100 ms default. Use `with_wait_config`, `transaction_until`, or
-`transaction_polling_until` to supply a different budget. The IRQ handler
+with a 100 ms default. Use `with_wait_config` or `transaction_until` (on
+either adaptor: `bus.blocking(&mut timer)` or `bus.polling()`) to supply a
+different budget. A deadline that has already elapsed returns `Timeout`
+before the first register write. Timer refusals other than the deadline
+arrive as `Error::Wait(timer::Error)`. The IRQ handler
 masks qualified FIFO, STOP or error sources and signals the waiter. The
 calling thread owns the FIFO and buffers. Once STOP arrives, the adapter
 confirms the controller is disabled and master idle. A separate 1 ms
