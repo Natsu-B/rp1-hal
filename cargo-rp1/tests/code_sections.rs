@@ -428,6 +428,26 @@ start:
 }
 
 #[test]
+fn extended_program_header_numbering_is_rejected() {
+    // PN_XNUM moves the count to section 0's sh_info. The loader reads the literal e_phnum, so
+    // the checker must not see segments through the extended count.
+    let dir = tempfile::tempdir().unwrap();
+    let elf = link(dir.path(), LEAF, [0; 4]);
+    check_image(&elf).unwrap();
+    let mut bytes = fs::read(&elf).unwrap();
+    let phnum = u16::from_le_bytes(bytes[44..46].try_into().unwrap());
+    let shoff = read_word(&bytes, 32) as usize;
+    put_word(&mut bytes, shoff + 28, u32::from(phnum));
+    bytes[44..46].copy_from_slice(&object::elf::PN_XNUM.to_le_bytes());
+    // `object` still resolves every segment through section 0.
+    let file = object::read::elf::ElfFile32::<object::Endianness>::parse(&*bytes).unwrap();
+    assert_eq!(file.elf_program_headers().len(), usize::from(phnum));
+    fs::write(&elf, bytes).unwrap();
+    let error = check_image(&elf).unwrap_err().to_string();
+    assert!(error.contains("PN_XNUM"), "{error}");
+}
+
+#[test]
 fn a_budget_checks_the_firmware_note_identity() {
     let dir = tempfile::tempdir().unwrap();
     let elf = link(dir.path(), LEAF, [0; 4]);

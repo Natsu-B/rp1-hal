@@ -1,4 +1,7 @@
-use object::{Object, ObjectSection, ObjectSymbol, SymbolKind, read::elf::ProgramHeader as _};
+use object::{
+    Object, ObjectSection, ObjectSymbol, SymbolKind,
+    read::elf::{FileHeader as _, ProgramHeader as _},
+};
 use rp1_build::board::{self, IrqOwner};
 use rp1_proto::note::{self, Note};
 use std::{
@@ -278,6 +281,11 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
     let object::File::Elf32(elf) = &file else {
         return Err("expected an ELF32 executable".into());
     };
+    // The loader reads the literal e_phnum. With extended numbering the count is in section 0,
+    // where `object` finds segments the loader never installs.
+    if elf.elf_header().e_phnum(elf.endian()) == object::elf::PN_XNUM {
+        return Err("extended program header numbering (PN_XNUM) is not supported".into());
+    }
     let sec = file
         .section_by_name(".note.rp1")
         .ok_or("missing .note.rp1")?;
