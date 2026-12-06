@@ -3,6 +3,7 @@
 #![no_main]
 
 use rp1_hal::{
+    Try,
     fugit::{ExtU32, RateExtU32},
     pac::pl011::int,
     timer::{Deadline, Timer, WaitTimer},

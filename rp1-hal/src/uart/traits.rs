@@ -77,17 +77,10 @@ mod nonblocking {
     use super::*;
     use embedded_hal_nb::serial::{ErrorKind, ErrorType, Read, Write};
 
-    fn received(value: Result<Option<u8>, Error>) -> nb::Result<u8, Error> {
-        value
-            .map_err(nb::Error::Other)?
-            .ok_or(nb::Error::WouldBlock)
-    }
-
-    fn written(ready: Result<bool, Error>) -> nb::Result<(), Error> {
-        if ready.map_err(nb::Error::Other)? {
-            Ok(())
-        } else {
-            Err(nb::Error::WouldBlock)
+    fn ready<T>(value: Result<Try<T>, Error>) -> nb::Result<T, Error> {
+        match value.map_err(nb::Error::Other)? {
+            Try::Ready(value) => Ok(value),
+            Try::WouldBlock => Err(nb::Error::WouldBlock),
         }
     }
 
@@ -118,16 +111,16 @@ mod nonblocking {
 
     impl<const N: u8, const PIN: u8, I> Read<u8> for Rx<N, PIN, I> {
         fn read(&mut self) -> nb::Result<u8, Error> {
-            received(self.try_read_byte())
+            ready(self.try_read_byte())
         }
     }
 
     impl<const N: u8, const PIN: u8, I> Write<u8> for Tx<N, PIN, I> {
         fn write(&mut self, word: u8) -> nb::Result<(), Error> {
-            written(self.try_write_byte(word))
+            ready(self.try_write_byte(word))
         }
         fn flush(&mut self) -> nb::Result<(), Error> {
-            written(self.try_flush())
+            ready(self.try_flush())
         }
     }
 
@@ -137,7 +130,7 @@ mod nonblocking {
         Pin<RX>: RxPin<N>,
     {
         fn read(&mut self) -> nb::Result<u8, Error> {
-            received(self.try_read_byte())
+            ready(self.try_read_byte())
         }
     }
 
@@ -147,10 +140,10 @@ mod nonblocking {
         Pin<RX>: RxPin<N>,
     {
         fn write(&mut self, word: u8) -> nb::Result<(), Error> {
-            written(self.try_write_byte(word))
+            ready(self.try_write_byte(word))
         }
         fn flush(&mut self) -> nb::Result<(), Error> {
-            written(self.try_flush())
+            ready(self.try_flush())
         }
     }
 }

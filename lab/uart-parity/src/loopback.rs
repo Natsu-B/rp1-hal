@@ -108,7 +108,7 @@ fn run(uart: &mut Driver, timer: &mut WaitTimer, clock: u32) -> Report {
             .write_all_until(&data[..32], end)
             .unwrap();
         let first_blocked = (32..TX_SAMPLE)
-            .find(|&i| !uart.try_write_byte(data[i]).unwrap())
+            .find(|&i| uart.try_write_byte(data[i]).unwrap() == Try::WouldBlock)
             .expect("TX FIFO did not fill");
         let mut io = uart.blocking(timer);
         io.write_all_until(&data[first_blocked..], end).unwrap();

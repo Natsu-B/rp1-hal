@@ -33,7 +33,7 @@ impl From<driver_irq::Error> for Error {
     fn from(error: driver_irq::Error) -> Self {
         match error {
             driver_irq::Error::Busy => Self::Busy,
-            driver_irq::Error::IrqUnavailable => Self::IrqUnavailable,
+            driver_irq::Error::IrqUnavailable => Self::Wait(timer::Error::IrqUnavailable),
         }
     }
 }
@@ -68,7 +68,7 @@ impl<R: Registers> Source<R> for State {
             return Ok(false);
         }
         if io.read(self.base + IMSC) != 0 {
-            return Err(Error::IrqUnavailable);
+            return Err(Error::Wait(timer::Error::IrqUnavailable));
         }
         self.source = source;
         io.write(self.base + IMSC, source);
@@ -642,7 +642,7 @@ mod tests {
         let mut state = State::new(1);
         assert_eq!(
             state.arm(&mut io, RX_INTERRUPTS),
-            Err(Error::IrqUnavailable)
+            Err(Error::Wait(timer::Error::IrqUnavailable))
         );
         state.retire(&mut io);
         assert_eq!((io.mask, io.writes), (int::TX, 0));

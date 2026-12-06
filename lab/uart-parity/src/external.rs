@@ -85,7 +85,7 @@ impl Bench<'_> {
                 let empty = rx.try_read_byte();
                 let elapsed = timer.now_32().ticks().wrapping_sub(started.ticks());
                 samples.record(i, elapsed);
-                assert_eq!(empty, Ok(None));
+                assert_eq!(empty, Ok(Try::WouldBlock));
             }
 
             self.send(tx, &[command]);
@@ -135,14 +135,14 @@ impl Bench<'_> {
             let prefill_start = now();
             tx.blocking(self.wait).write_all(&data[..32]).unwrap();
             let filled = (32..TX_SAMPLE)
-                .find(|&i| !tx.try_write_byte(data[i]).unwrap())
+                .find(|&i| tx.try_write_byte(data[i]).unwrap() == Try::WouldBlock)
                 .unwrap();
 
             let started = timer.now_32();
             let full = tx.try_write_byte(data[filled]);
             let elapsed = timer.now_32().ticks().wrapping_sub(started.ticks());
             samples.record(i, elapsed);
-            assert_eq!(full, Ok(false));
+            assert_eq!(full, Ok(Try::WouldBlock));
 
             let before = counts();
             probe::arm(int::TX);
@@ -220,7 +220,7 @@ fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     };
 
     for _ in 0..32 {
-        if uart.try_read_byte() == Ok(None) {
+        if uart.try_read_byte() == Ok(Try::WouldBlock) {
             break;
         }
     }

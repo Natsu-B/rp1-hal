@@ -16,6 +16,7 @@
 //! | UART3 | HW, internal PL011 loopback with RX, RT and TX IRQs, deadline and re-arm |
 //! | UART4 | HW, internal PL011 loopback with RX, RT and TX IRQs, deadline and re-arm |
 use crate::{
+    Try,
     clocks::Clocks,
     gpio::{Alternate, Pin},
     linux_blocks::{Hardware, Mmio},
@@ -120,7 +121,8 @@ pub enum Error {
     Parity,
     /// No valid stop bit.
     Framing,
-    /// The reset, the transmitter or the peer kept the driver waiting too long.
+    /// The operation's deadline passed: the reset, the transmitter or the peer kept the
+    /// driver waiting too long.
     Timeout,
     /// The baud rate has no divisor at clk_uart.
     Invalid,
@@ -128,27 +130,17 @@ pub enum Error {
     Precondition,
     /// The transmitter has not drained, or reset has not been confirmed.
     Busy,
-    /// The absolute deadline is beyond the maximum comparator horizon.
-    InvalidDeadline,
-    /// A synchronous operation was called outside thread mode.
-    WrongContext,
-    /// Interrupts were masked at the synchronous call boundary.
-    Masked,
-    /// The UART line is unavailable, or raw UART masks are enabled when a managed wait arms.
-    IrqUnavailable,
-    /// The dedicated alarm could not be retired.
-    AlarmUnavailable,
+    /// The wait could not run; see [`timer::Error`] for the remedy. `IrqUnavailable` also
+    /// means that the UART line is unavailable, or that raw UART masks were enabled when a
+    /// managed wait armed.
+    Wait(timer::Error),
 }
 
 impl From<timer::Error> for Error {
     fn from(error: timer::Error) -> Self {
         match error {
             timer::Error::Timeout => Self::Timeout,
-            timer::Error::InvalidDeadline => Self::InvalidDeadline,
-            timer::Error::WrongContext => Self::WrongContext,
-            timer::Error::Masked => Self::Masked,
-            timer::Error::IrqUnavailable => Self::IrqUnavailable,
-            timer::Error::AlarmUnavailable => Self::AlarmUnavailable,
+            error => Self::Wait(error),
         }
     }
 }
@@ -174,7 +166,7 @@ impl embedded_io::Error for Error {
         match self {
             Self::Break | Self::Parity | Self::Framing | Self::Overrun => ErrorKind::InvalidData,
             Self::Timeout => ErrorKind::TimedOut,
-            Self::Invalid | Self::InvalidDeadline => ErrorKind::InvalidInput,
+            Self::Invalid | Self::Wait(timer::Error::InvalidDeadline) => ErrorKind::InvalidInput,
             _ => ErrorKind::Other,
         }
     }
@@ -682,27 +674,33 @@ impl<const N: u8, const PIN: u8, I> Tx<N, PIN, I> {
         Polling(self)
     }
 
-    /// Queues one byte if the FIFO has room. Returns [`Error::Busy`] after a stop request.
-    pub fn try_write_byte(&mut self, byte: u8) -> Result<bool, Error> {
+    /// Queues one byte if the FIFO has room, [`Try::WouldBlock`] if it is full.
+    /// Returns [`Error::Busy`] after a stop request.
+    pub fn try_write_byte(&mut self, byte: u8) -> Result<Try<()>, Error> {
         if self.state.resetting {
             return Err(Error::Busy);
         }
         let now = Timer::new().now_32().ticks();
         let flags = Mmio.read(base(N) + FR);
         if flags & FR_TXFF != 0 {
-            return Ok(false);
+            return Ok(Try::WouldBlock);
         }
         self.state.record_write(flags, 1, now);
         Mmio.write(base(N) + DR, u32::from(byte));
-        Ok(true)
+        Ok(Try::Ready(()))
     }
 
-    /// Whether all queued bytes have left the wire. Returns [`Error::Busy`] after a stop request.
-    pub fn try_flush(&mut self) -> Result<bool, Error> {
+    /// `Ready` once all queued bytes have left the wire, [`Try::WouldBlock`] before.
+    /// Returns [`Error::Busy`] after a stop request.
+    pub fn try_flush(&mut self) -> Result<Try<()>, Error> {
         if self.state.resetting {
             return Err(Error::Busy);
         }
-        Ok(Mmio.read(base(N) + FR) & FR_BUSY == 0)
+        Ok(if Mmio.read(base(N) + FR) & FR_BUSY == 0 {
+            Try::Ready(())
+        } else {
+            Try::WouldBlock
+        })
     }
 
     /// Clears the TX interrupt bit selected by `mask`.
@@ -744,13 +742,16 @@ impl<const N: u8, const PIN: u8, I> Rx<N, PIN, I> {
         Polling(self)
     }
 
-    /// Pops one character or returns `None` if the FIFO is empty. A character received
-    /// with an error is discarded and the error is returned.
-    pub fn try_read_byte(&mut self) -> Result<Option<u8>, Error> {
+    /// Pops one character or returns [`Try::WouldBlock`] if the FIFO is empty. A character
+    /// received with an error is discarded and the error is returned.
+    pub fn try_read_byte(&mut self) -> Result<Try<u8>, Error> {
         if self.state.resetting {
             return Err(Error::Busy);
         }
-        read_byte(&mut Mmio, base(N))
+        Ok(match read_byte(&mut Mmio, base(N))? {
+            Some(byte) => Try::Ready(byte),
+            None => Try::WouldBlock,
+        })
     }
 
     /// Clears the receive interrupt bits selected by `mask`.
@@ -856,17 +857,17 @@ where
     }
 
     /// See [`Tx::try_write_byte`].
-    pub fn try_write_byte(&mut self, byte: u8) -> Result<bool, Error> {
+    pub fn try_write_byte(&mut self, byte: u8) -> Result<Try<()>, Error> {
         self.halves.0.try_write_byte(byte)
     }
 
     /// See [`Rx::try_read_byte`].
-    pub fn try_read_byte(&mut self) -> Result<Option<u8>, Error> {
+    pub fn try_read_byte(&mut self) -> Result<Try<u8>, Error> {
         self.halves.1.try_read_byte()
     }
 
     /// See [`Tx::try_flush`].
-    pub fn try_flush(&mut self) -> Result<bool, Error> {
+    pub fn try_flush(&mut self) -> Result<Try<()>, Error> {
         self.halves.0.try_flush()
     }
 
@@ -1068,21 +1069,23 @@ fn poll_with<T, S>(
     }
 }
 
-impl<const N: u8, const PIN: u8, I> Tx<N, PIN, I> {
-    /// Poll for space, then queue up to one FIFO of bytes.
-    pub fn write_polling(&mut self, bytes: &[u8], end: Deadline) -> Result<usize, Error> {
+impl<const N: u8, const PIN: u8, I> Polling<'_, Tx<N, PIN, I>> {
+    /// Poll for space, then queue up to one FIFO of bytes. An elapsed deadline returns
+    /// [`Error::Timeout`] before the first FIFO access; a timeout queues no bytes.
+    pub fn write_until(&mut self, bytes: &[u8], end: Deadline) -> Result<usize, Error> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        if self.state.resetting {
+        if self.0.state.resetting {
             return Err(Error::Busy);
         }
-        poll(end, || self.state.enqueue(base(N), bytes))
+        poll(end, || self.0.state.enqueue(base(N), bytes))
     }
 
-    /// Poll for wire idle. A timeout leaves queued bytes on their way to the peer.
-    pub fn flush_polling(&mut self, end: Deadline) -> Result<(), Error> {
-        if self.state.resetting {
+    /// Poll for wire idle. An elapsed deadline returns [`Error::Timeout`] before the first
+    /// probe. A timeout leaves queued bytes on their way to the peer.
+    pub fn flush_until(&mut self, end: Deadline) -> Result<(), Error> {
+        if self.0.state.resetting {
             return Err(Error::Busy);
         }
         poll(end, || {
@@ -1091,33 +1094,37 @@ impl<const N: u8, const PIN: u8, I> Tx<N, PIN, I> {
     }
 }
 
-impl<const N: u8, const PIN: u8, I> Rx<N, PIN, I> {
-    /// Poll for one byte, retaining each byte's receive status until it is read.
-    pub fn read_polling(&mut self, bytes: &mut [u8], end: Deadline) -> Result<usize, Error> {
+impl<const N: u8, const PIN: u8, I> Polling<'_, Rx<N, PIN, I>> {
+    /// Poll for one byte, retaining each byte's receive status until it is read. An elapsed
+    /// deadline returns [`Error::Timeout`] before the first FIFO access.
+    pub fn read_until(&mut self, bytes: &mut [u8], end: Deadline) -> Result<usize, Error> {
         let Some(first) = bytes.first_mut() else {
             return Ok(0);
         };
-        *first = poll(end, || self.try_read_byte().transpose())??;
+        if self.0.state.resetting {
+            return Err(Error::Busy);
+        }
+        *first = poll(end, || read_byte(&mut Mmio, base(N)).transpose())??;
         Ok(1)
     }
 }
 
-impl<const N: u8, const TX: u8, const RX: u8, I> Uart<N, PinTuple<TX, RX>, I>
+impl<const N: u8, const TX: u8, const RX: u8, I> Polling<'_, Uart<N, PinTuple<TX, RX>, I>>
 where
     Pin<TX>: TxPin<N>,
     Pin<RX>: RxPin<N>,
 {
-    /// See [`Rx::read_polling`].
-    pub fn read_polling(&mut self, bytes: &mut [u8], end: Deadline) -> Result<usize, Error> {
-        self.halves.1.read_polling(bytes, end)
+    /// Polls on the receive half; see its `read_until`.
+    pub fn read_until(&mut self, bytes: &mut [u8], end: Deadline) -> Result<usize, Error> {
+        self.0.halves.1.polling().read_until(bytes, end)
     }
-    /// See [`Tx::write_polling`].
-    pub fn write_polling(&mut self, bytes: &[u8], end: Deadline) -> Result<usize, Error> {
-        self.halves.0.write_polling(bytes, end)
+    /// Polls on the transmit half; see its `write_until`.
+    pub fn write_until(&mut self, bytes: &[u8], end: Deadline) -> Result<usize, Error> {
+        self.0.halves.0.polling().write_until(bytes, end)
     }
-    /// See [`Tx::flush_polling`].
-    pub fn flush_polling(&mut self, end: Deadline) -> Result<(), Error> {
-        self.halves.0.flush_polling(end)
+    /// Polls on the transmit half; see its `flush_until`.
+    pub fn flush_until(&mut self, end: Deadline) -> Result<(), Error> {
+        self.0.halves.0.polling().flush_until(end)
     }
 }
 
@@ -1129,13 +1136,13 @@ impl<const N: u8, const PIN: u8, I> embedded_io::Write for Polling<'_, Tx<N, PIN
             return Ok(0);
         }
         let end = default_end(MicrosDurationU32::micros(self.0.state.bound_us))?;
-        self.0.write_polling(b, end)
+        self.write_until(b, end)
     }
 
     /// Waits for wire idle. Transmission continues on timeout.
     fn flush(&mut self) -> Result<(), Error> {
         let end = default_end(MicrosDurationU32::micros(self.0.state.bound_us))?;
-        self.0.flush_polling(end)
+        self.flush_until(end)
     }
 }
 
@@ -1146,7 +1153,7 @@ impl<const N: u8, const PIN: u8, I> embedded_io::Read for Polling<'_, Rx<N, PIN,
             return Ok(0);
         }
         let end = default_end(self.0.state.timeout)?;
-        self.0.read_polling(b, end)
+        self.read_until(b, end)
     }
 }
 impl<const N: u8, const TX: u8, const RX: u8, I> Polling<'_, Uart<N, PinTuple<TX, RX>, I>>
@@ -1492,7 +1499,11 @@ mod tests {
         for (now, end, expected) in [
             (0, 0, Err(Error::Timeout)),
             (0, 1, Err(Error::Timeout)),
-            (0, u64::from(u32::MAX), Err(Error::InvalidDeadline)),
+            (
+                0,
+                u64::from(u32::MAX),
+                Err(Error::Wait(timer::Error::InvalidDeadline)),
+            ),
             (u64::from(u32::MAX) - 2, u64::from(u32::MAX) + 2, Ok(42)),
             (u64::from(u32::MAX) + 1, 100, Err(Error::Timeout)),
         ] {
@@ -1514,6 +1525,17 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn zero_length_deadline_is_refused_before_the_first_probe() {
+        let start = timer::Instant::from_ticks(5);
+        let end = Deadline::after_ticks(start, 0).unwrap();
+        let probe = |_: &mut ()| -> Option<()> { panic!("probed an elapsed deadline") };
+        assert_eq!(
+            poll_with(end, &mut (), |_| start, probe),
+            Err(Error::Timeout)
+        );
     }
 
     /// The bound is time on the timer, not polls: the same wait ends after the same time

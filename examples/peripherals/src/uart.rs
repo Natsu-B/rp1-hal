@@ -23,7 +23,7 @@ pub fn run(
 
     // Discard startup bytes so the nonce starts at the READY boundary.
     for _ in 0..32 {
-        if matches!(uart.try_read_byte(), Ok(None)) {
+        if matches!(uart.try_read_byte(), Ok(rp1_hal::Try::WouldBlock)) {
             break;
         }
     }
