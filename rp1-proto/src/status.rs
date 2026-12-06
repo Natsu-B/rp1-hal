@@ -33,7 +33,7 @@ pub const fn abi_version(word: u32) -> Option<u16> {
     }
 }
 /// The platform's PCIe state: bits 0–7 one of the `PLAT_PCIE_*` states, bits 8–15 the
-/// `PLAT_PCIE_OFF_*` reason of `DETECTOR_OFF`, bits 16–31 PCIE_MONITOR2[31:16] when the
+/// `PLAT_PCIE_OFF_*` reason of `DETECTOR_OFF`, bits 16–31 PCIE_MONITOR2\[31:16\] when the
 /// detector saw `LOST`. proc0's platform init writes it until it arms IRQ53, IRQ53 after that.
 /// [`PcieState::from_word`] decodes it.
 pub const PLAT_PCIE: usize = 0x48;
@@ -91,7 +91,7 @@ pub enum PcieState {
     Initializing,
     /// The link is up and the detector is armed.
     Up,
-    /// The host reset the endpoint after init. `monitor2_hi` is PCIE_MONITOR2[31:16] at the
+    /// The host reset the endpoint after init. `monitor2_hi` is PCIE_MONITOR2\[31:16\] at the
     /// detection.
     Lost {
         monitor2_hi: u16,
