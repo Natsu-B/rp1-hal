@@ -4,7 +4,7 @@ use rp1_hal::{
     fugit::{ExtU32, RateExtU32},
     log,
     pwm::{Channel, Config, Irq, Running, Token, WaitError},
-    timer::{Deadline, Error, Timer, WaitTimer},
+    timer::{Deadline, Timer, WaitTimer},
 };
 use rp1_rt::{Proc0, Proc1, entry, shared};
 
@@ -120,7 +120,8 @@ fn exercise<const N: u8, const C: u8, const CORE: u8>(
     let mut running = channel.enable().unwrap();
     let timer_us = Timer::new();
     running
-        .wait_reload_until(timer, Deadline::after(3.millis()).unwrap())
+        .blocking(timer)
+        .wait_reload_until(Deadline::after(3.millis()).unwrap())
         .unwrap();
     let mut last = timer_us.now_32().ticks();
     let start = last;
@@ -129,7 +130,8 @@ fn exercise<const N: u8, const C: u8, const CORE: u8>(
     let (mut min, mut max) = (u32::MAX, 0);
     for _ in 0..SAMPLES {
         running
-            .wait_reload_until(timer, Deadline::after(3.millis()).unwrap())
+            .blocking(timer)
+            .wait_reload_until(Deadline::after(3.millis()).unwrap())
             .unwrap();
         let now = timer_us.now_32().ticks();
         let elapsed = now.wrapping_sub(last);
@@ -158,7 +160,8 @@ fn deadlines<const N: u8, const C: u8, const CORE: u8>(
     let clock = Timer::new();
     let counter = &ENTRIES[C as usize];
     running
-        .wait_reload_until(timer, Deadline::after(50.millis()).unwrap())
+        .blocking(timer)
+        .wait_reload_until(Deadline::after(50.millis()).unwrap())
         .unwrap();
     let before = counter.load(Relaxed);
     let stray = STRAYS.load(Relaxed);
@@ -166,22 +169,26 @@ fn deadlines<const N: u8, const C: u8, const CORE: u8>(
     for _ in 0..TIMEOUTS {
         let start = clock.now();
         assert_eq!(
-            running.wait_reload_until(timer, Deadline::at(start + 500.micros())),
-            Err(WaitError::Timer(Error::Timeout)),
+            running
+                .blocking(timer)
+                .wait_reload_until(Deadline::at(start + 500.micros())),
+            Err(WaitError::Timeout),
         );
         let elapsed = (clock.now() - start).ticks() as u32;
         min = min.min(elapsed);
         max = max.max(elapsed);
         assert_eq!(interrupt_mask::<N>(), 0);
         running
-            .wait_reload_until(timer, Deadline::after(50.millis()).unwrap())
+            .blocking(timer)
+            .wait_reload_until(Deadline::after(50.millis()).unwrap())
             .unwrap();
     }
     let entries = counter.load(Relaxed) - before;
     let strays = STRAYS.load(Relaxed) - stray;
     log!("PWM_RELOAD_TIMEOUT phase={phase} block={N} core={CORE} channel={C} n={TIMEOUTS} entries={entries} strays={strays} min={min} max={max} mask={}\n", interrupt_mask::<N>()).unwrap();
     running
-        .wait_reload_polling_until(Deadline::after(50.millis()).unwrap())
+        .polling()
+        .wait_reload_until(Deadline::after(50.millis()).unwrap())
         .unwrap();
     assert_eq!(counter.load(Relaxed) - before, entries);
 }

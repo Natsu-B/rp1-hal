@@ -14,7 +14,7 @@ use core::marker::PhantomData;
 use embedded_hal::pwm::{ErrorKind, ErrorType, SetDutyCycle};
 
 mod irq_wait;
-pub use irq_wait::{__on_interrupt, Irq, WaitError};
+pub use irq_wait::{__on_interrupt, Blocking, Irq, Polling, WaitError};
 
 const GLOBAL_CTRL: usize = 0;
 const FIFO_CTRL: usize = 4;

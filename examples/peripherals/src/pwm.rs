@@ -31,7 +31,7 @@ pub fn run(
         .map_err(|_| "PWM duty setup failed")?;
     let mut output = output.enable().map_err(|_| "PWM enable failed")?;
     let end = Deadline::after(3.millis()).map_err(|_| "PWM reload deadline failed")?;
-    if output.wait_reload_until(timer, end).is_err() {
+    if output.blocking(timer).wait_reload_until(end).is_err() {
         let (_, pin) = output.abort();
         let _input = pin.into_input();
         return Err("PWM reload failed");

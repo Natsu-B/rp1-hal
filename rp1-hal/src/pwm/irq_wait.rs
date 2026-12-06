@@ -26,13 +26,30 @@ pub enum WaitError {
     Clock(Error),
     /// A reload wait already owns the block's interrupt.
     Busy,
-    Timer(timer::Error),
+    /// No reload was seen by the deadline. The channel keeps running.
+    Timeout,
+    /// The wait could not run; see [`timer::Error`] for the remedy.
+    Wait(timer::Error),
 }
 
 impl From<timer::Error> for WaitError {
     fn from(error: timer::Error) -> Self {
-        Self::Timer(error)
+        match error {
+            timer::Error::Timeout => Self::Timeout,
+            error => Self::Wait(error),
+        }
     }
+}
+
+/// IRQ-backed reload waits on a running channel, from [`Channel::blocking`].
+pub struct Blocking<'a, const N: u8, const C: u8, const CORE: u8> {
+    channel: &'a mut Channel<N, C, Running, Irq<CORE>>,
+    timer: &'a mut WaitTimer,
+}
+
+/// Explicitly polled reload waits on a running channel, from [`Channel::polling`].
+pub struct Polling<'a, const N: u8, const C: u8, I> {
+    channel: &'a mut Channel<N, C, Running, I>,
 }
 
 impl From<driver_irq::Error> for WaitError {
@@ -153,21 +170,36 @@ pub unsafe fn __on_interrupt<const N: u8, const CORE: u8>() -> u32 {
 }
 
 impl<const N: u8, const C: u8, const CORE: u8> Channel<N, C, Running, Irq<CORE>> {
+    /// Borrow the channel for reload waits using the block's IRQ, the wait alarm and WFE.
+    pub fn blocking<'a>(&'a mut self, timer: &'a mut WaitTimer) -> Blocking<'a, N, C, CORE> {
+        Blocking {
+            channel: self,
+            timer,
+        }
+    }
+}
+
+impl<const N: u8, const C: u8, I> Channel<N, C, Running, I> {
+    /// Select explicit polling for reload waits.
+    pub fn polling(&mut self) -> Polling<'_, N, C, I> {
+        Polling { channel: self }
+    }
+}
+
+impl<const N: u8, const C: u8, const CORE: u8> Blocking<'_, N, C, CORE> {
     /// Wait in thread mode for this channel's next counter reload using IRQ/WFE.
     ///
     /// Clears an earlier reload after admission. Multiple reloads can coalesce
-    /// into a single latch. A timeout leaves the channel running.
-    pub fn wait_reload_until(
-        &mut self,
-        timer: &mut WaitTimer,
-        end: Deadline,
-    ) -> Result<(), WaitError> {
+    /// into a single latch. An elapsed deadline returns [`WaitError::Timeout`] before the
+    /// reload flag is cleared. A timeout leaves the channel running.
+    pub fn wait_reload_until(&mut self, end: Deadline) -> Result<(), WaitError> {
+        let (channel, timer) = (&mut *self.channel, &mut *self.timer);
         let intr = base(N) + INTR;
         let mask = RELOAD0 << C;
         let mut first = true;
         let probe = |io: &mut Mmio| {
             if core::mem::take(&mut first) {
-                if let Err(error) = self.check_clock() {
+                if let Err(error) = channel.check_clock() {
                     return Some(Err(WaitError::Clock(error)));
                 }
                 io.write(intr, mask);
@@ -184,28 +216,45 @@ impl<const N: u8, const C: u8, const CORE: u8> Channel<N, C, Running, Irq<CORE>>
     }
 }
 
-impl<const N: u8, const C: u8, I> Channel<N, C, Running, I> {
-    /// Explicitly poll for the next counter reload. A timeout leaves PWM running.
-    pub fn wait_reload_polling_until(&mut self, end: Deadline) -> Result<(), WaitError> {
+impl<const N: u8, const C: u8, I> Polling<'_, N, C, I> {
+    /// Explicitly poll for the next counter reload. An elapsed deadline returns
+    /// [`WaitError::Timeout`] before the reload flag is cleared. A timeout leaves PWM running.
+    pub fn wait_reload_until(&mut self, end: Deadline) -> Result<(), WaitError> {
         let _thread = ThreadGuard::new().map_err(timer::Error::from)?;
         let timer = Timer::new();
-        end.check(timer.now())?;
-        self.check_clock().map_err(WaitError::Clock)?;
-        let intr = base(N) + INTR;
-        let mask = RELOAD0 << C;
-        let mut io = Mmio;
-        io.write(intr, mask);
-        while timer.now() < end.instant() {
-            if io.read(intr) & mask != 0 {
-                return Ok(());
-            }
-            core::hint::spin_loop();
-        }
+        let check_clock = || self.channel.check_clock();
+        poll_reload(
+            &mut Mmio,
+            base(N) + INTR,
+            RELOAD0 << C,
+            end,
+            check_clock,
+            || timer.now(),
+        )
+    }
+}
+
+fn poll_reload(
+    io: &mut impl Registers,
+    intr: usize,
+    mask: u32,
+    end: Deadline,
+    check_clock: impl FnOnce() -> Result<(), Error>,
+    mut now: impl FnMut() -> timer::Instant,
+) -> Result<(), WaitError> {
+    end.check(now())?;
+    check_clock().map_err(WaitError::Clock)?;
+    io.write(intr, mask);
+    while now() < end.instant() {
         if io.read(intr) & mask != 0 {
-            Ok(())
-        } else {
-            Err(timer::Error::Timeout.into())
+            return Ok(());
         }
+        core::hint::spin_loop();
+    }
+    if io.read(intr) & mask != 0 {
+        Ok(())
+    } else {
+        Err(WaitError::Timeout)
     }
 }
 
@@ -231,6 +280,22 @@ mod tests {
                 _ => panic!("unexpected PWM write"),
             }
         }
+    }
+
+    #[test]
+    fn polling_refuses_an_elapsed_deadline_before_clearing_the_reload() {
+        let mut io = Pwm1 { raw: 0, enabled: 0 };
+        let now = timer::Instant::from_ticks(9);
+        let end = Deadline::after_ticks(now, 0).unwrap();
+        let clock = || -> Result<(), Error> { panic!("checked the clock") };
+        assert_eq!(
+            poll_reload(&mut io, base(1) + INTR, RELOAD0, end, clock, || now),
+            Err(WaitError::Timeout)
+        );
+        assert_eq!(
+            WaitError::from(timer::Error::Masked),
+            WaitError::Wait(timer::Error::Masked)
+        );
     }
 
     #[test]

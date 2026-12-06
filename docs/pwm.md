@@ -152,8 +152,11 @@ control and alternate waveform modes are outside this driver's current API.
 ## Reload wait
 
 **STATIC.** A same-core `wait_timer` gives PWM0 IRQ5 or PWM1 IRQ41 to the
-HAL. Call `output.wait_reload_until(&mut p.wait_timer, end)` on a running
-channel or output. The first probe clears that channel's old reload latch.
+HAL. Call `output.blocking(&mut p.wait_timer).wait_reload_until(end)` on a
+running channel or output. The first probe clears that channel's old reload
+latch; a deadline that has already elapsed returns `WaitError::Timeout` before
+that probe. Timer refusals other than the deadline arrive as
+`WaitError::Wait(timer::Error)`.
 The ISR masks the selected source and signals WFE. Thread mode observes
 the retained latch, and multiple reloads during a wait can coalesce.
 Timeout retires the interrupt enable and leaves the channel running.
@@ -167,8 +170,8 @@ load. Deadline retirement and re-arm passed. Higher rates, several running
 channels and the cycle in which a duty written after a reload takes effect
 are NOT RUN.
 
-Call `wait_reload_polling_until(end)` for explicit polling of the same
-latch. Set `custom_pwm0_handler = true` or `custom_pwm1_handler = true` to
+Call `output.polling().wait_reload_until(end)` for explicit polling of the
+same latch, with the same entry check. Set `custom_pwm0_handler = true` or `custom_pwm1_handler = true` to
 own the raw block vector. A custom interrupt and polling must use separate
 reload sources.
 
