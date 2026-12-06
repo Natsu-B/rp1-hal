@@ -218,7 +218,7 @@ up to 20 µs in which the fixture's handler lets its observer read the status, s
 product time. Both it and the ACK bound are SysTick cycles at an assumed 200 MHz. The ACK
 bound covers one path: the recovery image's RX0 probe, a PIO RX transfer on channel 0, timed
 from its retirement step to IRQ40's read of the stopped ACK, 100 trials per run. The verifier
-fails a run at Drop's 20 µs. The other ACKs (cancel, stop, fault, TX and two-channel rows) are
+fails a run at 20 µs, its own threshold, equal to Drop's ACK polling deadline. The other ACKs (cancel, stop, fault, TX and two-channel rows) are
 only counted or fall inside a retirement time, so they are not held to 20 µs. The unused
 stack was at least 560 bytes on a proc1 owner (380 required) and 2,176 bytes on a proc0
 owner (1,020 required).
@@ -356,7 +356,7 @@ outputs.
 `try_cancel` takes one step. `cancel_until` requests the stop even if the caller's
 deadline has elapsed. For both RX and TX, it returns success only if it can
 observe retirement and then sample time before the earlier of the caller's
-deadline and `CANCEL_BOUND_US` (999 µs) after entry. A late proof leaves the handle available for
+deadline and 999 µs after its entry sample. A late proof leaves the handle available for
 reclaim.
 RX masks DREQ before disable. TX leaves the handshake available while
 disabling. If the TX FIFO is full, a step injects up to one FIFO capacity of
@@ -394,8 +394,8 @@ of the halted SM. When proof is pending, `try_reclaim` returns the transfer for 
 bounded recheck. If the handle is dropped or forgotten with a claim outstanding,
 `Channel::is_quarantined()` reports a claim that will remain held until
 firmware reload. The lease, FIFO and TX SM stay reserved too. Dropping a
-transfer takes one cancellation step. It gives a running request ACK up to 20 µs and
-then stops it.
+transfer takes one cancellation step. It polls a running request ACK until a 20 µs deadline,
+makes one final probe and then requests the ACK's disable.
 Drop a handle in thread context. In an ISR the same step and the up to 20 µs spin run
 at the ISR's priority and delay everything below it. If the ISR cannot enter the
 channel's slot, for example above IRQ40, no proof can complete and the claim stays held.
@@ -493,7 +493,7 @@ measured (HYP): no image changed the placement alone.
 The first `try_cancel` on a full FIFO takes about twice as long as with one word per step, at
 most 17.2 µs observed, and a whole cancel takes fewer steps. That bound is for the first call
 only: a later call can also handle the request ACK, and later calls were not timed one by one.
-Drop takes the same step and then gives a running ACK up to 20 µs. It returns the claims only
+Drop takes the same step and then polls a running ACK until a 20 µs deadline. It returns the claims only
 when that ACK reports DONE (or the step completes the stop). Otherwise the channel, the FIFO and
 the lease stay held until the firmware reloads. In the unloaded RX trials above, every Drop of a
 request that never came returned them (HW, `6a2b6cd`). A loop of
@@ -584,9 +584,11 @@ in the refreshed candidate.
 
 **STATIC.** `try_cancel` writes only the channel's enable write-enable bit to request
 disable and checks for a terminal state. `cancel_until`
-issues that request before checking thread context or deadline. In thread mode the
-recheck deadline is the earlier of the caller's deadline and `CANCEL_BOUND_US` (999 µs) from entry.
-The timer alarm bounds the recheck when the initial checks miss the stop. Drop performs a fixed number of MMIO accesses.
+issues that request before checking thread context or deadline. A stop seen by
+that request succeeds at once. In thread mode the recheck then runs until the earlier of the
+caller's deadline and 999 µs from entry, and at that deadline one final stop check decides,
+without the timestamp check a PIO transfer makes after its proof. The timer alarm bounds the
+recheck when the initial checks miss the stop. Drop performs a fixed number of MMIO accesses.
 
 The `Transfer` handle itself carries the quarantined claims while it can retry. If
 the handle is dropped without proof or forgotten, the claims remain reserved for

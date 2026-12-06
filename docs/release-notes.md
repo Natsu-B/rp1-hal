@@ -13,9 +13,6 @@ STATIC
   | `transfer.tx_fifo_level()` returning `Option<u8>` | `u8` (TX only) |
   | `TxStartError::NotTx`, `prefill_polling` returning `Invalid` on RX | do not compile |
 
-- **STATIC.** `dma::CANCEL_BOUND_US` (999) names the cap that `cancel_until` applies to its
-  deadline; the value and the behaviour are unchanged.
-
 - **Breaking. STATIC.** rp1-linux waits follow one convention. A method ending in `_until`
   takes an absolute `Instant`; the same name without `_until` takes a `Duration` and waits
   until `now + timeout`. Both return `Err(Timeout)` when nothing happened by then, and no

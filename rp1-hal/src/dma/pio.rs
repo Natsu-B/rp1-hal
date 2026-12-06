@@ -18,10 +18,11 @@ use crate::{
 };
 use core::{marker::PhantomData, mem::ManuallyDrop};
 
-/// Drop's bound on a running request ACK, which copies one SRAM word. Chosen, not derived: the
-/// one HW-timed ACK path took at most 11.4 µs (D-IRQ recovery images, HW 2026-12-01,
-/// `docs/dma.md`), so 20 µs leaves about 8 µs for preemption. Drop spins this long at most, in
-/// the dropping context.
+/// Drop's polling deadline for a running request ACK (a one-word SRAM copy), after which one
+/// final probe runs and, without DONE, the ACK's disable is requested. Chosen, not derived. The
+/// one HW-timed ACK path, the RX0 probe of the D-IRQ recovery images, took at most 11.4 µs
+/// (HW 2026-12-01, `docs/dma.md`): observed margin for that path, not a preemption bound. The
+/// D-IRQ gate keeps its own 20 µs threshold.
 const DROP_ACK_US: u32 = 20;
 /// The SM's DREQ controls, after its own register block ([`sm_reg`]): DMATX and DMARX. Bit 31
 /// opens the request; the low bits are the FIFO level at which it asserts.
@@ -658,8 +659,8 @@ impl<'t, M: Mode> PioTransfer<'t, M> {
     }
 
     /// Request cancellation even when `end` has elapsed. TX polls while making FIFO space.
-    /// Success requires retirement before the earlier of `end` and [`CANCEL_BOUND_US`] µs
-    /// after entry.
+    /// Success requires retirement proven by a timer read before the earlier of `end` and
+    /// 999 µs after the entry sample; a later proof returns `Recovering`.
     /// `Recovering` at that deadline leaves all claims held. See [Self::try_cancel].
     /// A request ACK still running at the deadline, or when the thread context is refused, is
     /// stopped, and the next call repeats it. `Wait` reports such a context. The claims stay held.
