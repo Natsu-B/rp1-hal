@@ -712,6 +712,20 @@ fn admit(io: &mut impl Io, clocks: &Clocks) -> Result<(), Error> {
     }
 }
 
+/// The deadline step of the polling adaptor's admission (transfers, flush and `Device`
+/// transactions): an elapsed or out-of-horizon `end` is refused before `registers`, the first
+/// register access, and so before CS moves or the FIFO is touched.
+#[inline(always)]
+fn admit_polled(
+    end: Deadline,
+    now: Instant,
+    registers: impl FnOnce() -> Result<(), Error>,
+) -> Result<Deadline, Error> {
+    end.check(now)?;
+    registers()?;
+    Ok(end)
+}
+
 fn run_polling(io: &mut impl Io, transfer: Exchange<'_>, end: Deadline) -> Result<(), Error> {
     if transfer.len == 0 {
         return Ok(());
@@ -1265,8 +1279,10 @@ impl<const N: u8, P: CompletePins<N>, I> Polling<'_, N, P, I> {
     fn check_flush(&self, end: Deadline) -> Result<(), Error> {
         self.spi.check_state(u8::MAX)?;
         poll_context()?;
-        end.check(Timer::new().now())?;
-        admit(&mut self.spi.io(), &self.spi.clocks)
+        admit_polled(end, Timer::new().now(), || {
+            admit(&mut self.spi.io(), &self.spi.clocks)
+        })
+        .map(drop)
     }
 
     fn flush_admitted(&mut self, end: Deadline) -> Result<(), Error> {
@@ -1337,8 +1353,7 @@ impl<W: Word, const N: u8, P: CompletePins<N>, I> Bus<W> for Polling<'_, N, P, I
         self.spi.check_state(W::BITS)?;
         poll_context()?;
         let end = end.map_or_else(|| default_deadline(self.config), Ok)?;
-        end.check(Timer::new().now())?;
-        self.spi.check(W::BITS)?;
+        let end = admit_polled(end, Timer::new().now(), || self.spi.check(W::BITS))?;
         Ok(sealed::Admitted(end, PhantomData))
     }
 
@@ -1860,6 +1875,29 @@ mod tests {
         );
         drop(next);
         assert_eq!(rx, [3; 10]);
+    }
+
+    #[test]
+    fn polling_admission_refuses_the_deadline_before_any_register_access() {
+        let now = Instant::from_ticks(50);
+        for (end, error) in [
+            (Deadline::after_ticks(now, 0).unwrap(), Error::Timeout),
+            (
+                Deadline::at(Instant::from_ticks(now.ticks() + (1u64 << 32))),
+                Error::Wait(timer::Error::InvalidDeadline),
+            ),
+        ] {
+            assert_eq!(
+                admit_polled(end, now, || panic!("touched a register")),
+                Err(error)
+            );
+        }
+        let end = Deadline::after_ticks(now, 1).unwrap();
+        assert_eq!(admit_polled(end, now, || Ok(())), Ok(end));
+        assert_eq!(
+            admit_polled(end, now, || Err(Error::Precondition)),
+            Err(Error::Precondition)
+        );
     }
 
     #[test]

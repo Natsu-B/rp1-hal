@@ -250,13 +250,29 @@ pub(crate) fn wait_for<S: Source<I>, L: DeviceLine, const CORE: u8, I, T>(
     } else {
         check_before_transfer(slot)?;
     }
-    let end = admit(limit, || Timer::new().now())?;
-    wait_source! {
-        state: slot, io: io,
-        alarm: (timer::WaitContext::wait_accepted, &mut context), deadline: end,
-        sources: mask, probe: probe,
-        now: Timer::new().now(), error: S::Error,
-    }
+    admitted(
+        limit,
+        || Timer::new().now(),
+        |end| {
+            wait_source! {
+                state: slot, io: io,
+                alarm: (timer::WaitContext::wait_accepted, &mut context), deadline: end,
+                sources: mask, probe: probe,
+                now: Timer::new().now(), error: S::Error,
+            }
+        },
+    )
+}
+
+/// Runs `wait` (the probes and the source arm) only for an admitted deadline.
+#[inline(always)]
+fn admitted<T, E: From<timer::Error>>(
+    limit: Limit,
+    now: impl FnOnce() -> timer::Instant,
+    wait: impl FnOnce(Deadline) -> Result<T, E>,
+) -> Result<T, E> {
+    let end = admit(limit, now)?;
+    wait(end)
 }
 /// An absolute deadline that has elapsed at entry is refused before the first probe, so no
 /// device work starts. Relative calls checked their deadline at their entry tick: their
@@ -537,6 +553,22 @@ mod tests {
         );
         let later = Deadline::after_ticks(now, 1).unwrap();
         assert_eq!(admit(Limit::Absolute(later), || now), Ok(later));
+        // Neither the device probe nor the source arm runs for the refused deadline.
+        let refused: Result<(), timer::Error> = admitted(
+            Limit::Absolute(elapsed),
+            || now,
+            |_| {
+                probe_and_arm(
+                    &mut (),
+                    |_| -> Option<Result<(), timer::Error>> { panic!("probed the device") },
+                    |_| panic!("armed the source"),
+                )
+                .unwrap_or(Ok(()))
+            },
+        );
+        assert_eq!(refused, Err(timer::Error::Timeout));
+        let admitted_end = admitted(Limit::Absolute(later), || now, Ok::<_, timer::Error>);
+        assert_eq!(admitted_end, Ok(later));
     }
 
     #[test]

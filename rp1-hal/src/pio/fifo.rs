@@ -200,15 +200,17 @@ mod tests {
     fn polling_checks_disabled_before_expiry_and_probes_at_deadline() {
         let now = Cell::new(2);
         let tick = || Instant::from_ticks(now.get());
-        let end = Deadline::at(Instant::from_ticks(2));
+        // `Deadline::after(Duration::ZERO)` at the current tick.
+        let elapsed = Deadline::after_ticks(tick(), 0).unwrap();
         assert_eq!(
-            poll::<()>(8, end, tick, || panic!("probed an expired wait")),
+            poll::<()>(8, elapsed, tick, || panic!("probed an expired wait")),
             Err(WaitError::Timeout)
         );
         assert_eq!(
-            poll::<()>(0, end, tick, || panic!("probed a disabled FIFO")),
+            poll::<()>(0, elapsed, tick, || panic!("probed a disabled FIFO")),
             Err(WaitError::Disabled)
         );
+        let end = Deadline::at(Instant::from_ticks(2));
         now.set(1);
         let reads = Cell::new(0);
         let result = poll(8, end, tick, || {

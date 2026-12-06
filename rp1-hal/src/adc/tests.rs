@@ -201,8 +201,10 @@ fn stuck_fifo_has_a_fixed_drain_budget_and_keeps_ownership() {
 
 #[test]
 fn polling_read_refuses_an_elapsed_deadline_before_preparing() {
+    // Stale data in the FIFO: `prepare` would drain it, so the refusal must leave it unread.
     let mut io = FakeAdc {
         on_start: Some(9),
+        samples: [0x123].into(),
         ..FakeAdc::default()
     };
     let mut state = State::Idle;
@@ -212,9 +214,13 @@ fn polling_read_refuses_an_elapsed_deadline_before_preparing() {
         poll_read(&mut state, &mut io, 4, start, end, || 40),
         Err(Error::Timeout)
     );
-    assert_eq!(io.starts, 0);
+    assert_eq!((io.starts, io.fifo_reads, io.samples.len()), (0, 0, 1));
     assert!(matches!(state, State::Idle));
     let end = Deadline::after_ticks(start, 5).unwrap();
     assert_eq!(poll_read(&mut state, &mut io, 4, start, end, || 40), Ok(9));
     assert_eq!(io.starts, 1);
+    assert!(
+        io.samples.is_empty(),
+        "an admitted read drains the stale word"
+    );
 }
