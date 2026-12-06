@@ -165,6 +165,8 @@ fn probe(
     Ok(true)
 }
 
+/// A session that no longer validates (its boot epoch or generation changed) ends the endpoint
+/// as a lost window does.
 fn link_lost(_: SessionError) -> WaitError {
     WaitError::Link(Error::LinkLost)
 }
@@ -201,7 +203,7 @@ impl<Req: Message, Rep: Message, const PIN: u8, const CORE: u8> sealed::Ready
 {
     fn ready(&self) -> Result<bool, Error> {
         if self.failed {
-            return Err(Error::LinkLost);
+            return Err(Error::ReplyFailed);
         }
         if self.reply_requested && self.tx.notify.reply_wake_ready(&self.tx.ring)? {
             return Ok(true);

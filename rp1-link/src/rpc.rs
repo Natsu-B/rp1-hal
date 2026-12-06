@@ -30,16 +30,18 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
     /// Reply to at most eight requests in order, bounded by `max` (zero counts as one).
     ///
     /// Readiness and notification follow [`RingRx::drain`]. A reply slot is reserved before its
-    /// request is taken, so publishing a reply fails only when the window is gone; later calls
-    /// then return [`Error::LinkLost`], because request and reply indices no longer match.
-    /// An idle server with a full reply ring also rearms request notification.
+    /// request is taken, but publishing the reply still checks the window and the session, so
+    /// it can fail after the request was consumed. That call returns the failure; the server is
+    /// then unusable, because request and reply indices no longer pair, and every later serve
+    /// or wait returns [`Error::ReplyFailed`]. An idle server with a full reply ring also
+    /// rearms request notification.
     pub fn serve(
         &mut self,
         max: u32,
         mut handle: impl FnMut(Req) -> Rep,
     ) -> Result<Progress, Error> {
         if self.failed {
-            return Err(Error::LinkLost);
+            return Err(Error::ReplyFailed);
         }
         // Each unreclaimed request reserves a reply index. Verify space
         // before consuming even if a caller does not honor that invariant.

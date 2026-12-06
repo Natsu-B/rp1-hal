@@ -641,3 +641,23 @@ mod direct {
         assert_eq!(direct.page.read(DOORBELL), 1 << 27);
     }
 }
+
+#[test]
+fn an_invalid_pair_names_itself_and_the_fault() {
+    let fault = |rings: &[(&str, u8, bool)], rpcs: &[&str], rpc| {
+        let bytes = named_note([None; 2], rings, rpcs, 1);
+        match pair::<u32, u32>(Note::parse(&bytes).unwrap(), "ping", rpc) {
+            Err(Error::InvalidPair { name, reason }) if name == "ping" => reason,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        fault(&[("ping-dn", 2, false)], &[], false),
+        PairFault::MissingRing
+    );
+    assert_eq!(fault(&[], &["ping"], true), PairFault::MissingRing);
+    assert_eq!(
+        fault(&[("ping-dn", 1, false), ("ping-up", 2, false)], &[], false),
+        PairFault::Cores
+    );
+}

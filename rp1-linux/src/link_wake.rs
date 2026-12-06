@@ -1,5 +1,5 @@
 use crate::{
-    Error, Firmware, Mapping, PeerDown, Result, Session,
+    Error, Firmware, Mapping, PeerDown, Protocol, Result, Session,
     notify::{
         Doorbell,
         listener::{Listener, poll_until},
@@ -165,16 +165,36 @@ impl Profile {
         let generation = page.read(link::SHM_GENERATION);
         self.startup_peer(page, epoch, request)?;
         if status != link::SHM_READY {
-            return Err(rejection(status, seq, request).unwrap_or(Error::Protocol));
+            return Err(rejection(status, seq, request)
+                .unwrap_or(Error::Protocol(Protocol::Status { status, seq })));
         }
+        let offered = self.config.offered_caps;
         request
-            .check_result(epoch.word(), seq, caps, self.config.offered_caps)
+            .check_result(epoch.word(), seq, caps, offered)
             .map_err(|error| match error {
-                SessionError::NotReady => Error::Protocol,
+                SessionError::NotReady => Error::Protocol(Protocol::Sequence {
+                    seq,
+                    expected: request.seq,
+                }),
+                // The request itself asks for more than the firmware offers.
+                SessionError::Unsupported
+                    if request.required_caps & !(offered & wake::KNOWN_CAPS) != 0 =>
+                {
+                    Error::Unsupported
+                }
+                // As published in REQUIRED_CAPS by `publish_request`.
+                SessionError::Unsupported => Error::Protocol(Protocol::Acceptance {
+                    accepted: caps,
+                    requested: request.required_caps | (offered & wake::RPC_REPLY_WAKE),
+                }),
                 error => Error::from(error),
             })?;
-        if caps != page.read(mailbox::REQUIRED_CAPS) {
-            return Err(Error::Protocol);
+        let requested = page.read(mailbox::REQUIRED_CAPS);
+        if caps != requested {
+            return Err(Error::Protocol(Protocol::Acceptance {
+                accepted: caps,
+                requested,
+            }));
         }
         let scope = wake::Session::new(epoch.word(), generation)?;
         self.check_startup_peer(page, epoch)?;

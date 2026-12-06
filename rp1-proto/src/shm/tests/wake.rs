@@ -23,6 +23,10 @@ fn session_header_binds_note_epoch_generation_and_caps() {
     let epoch = BootEpoch::new(8).unwrap();
     let hash = [5; 32];
     let session = Session::new(epoch.word(), 2).unwrap();
+    assert_eq!(
+        unsafe { Header::open(base, &hash, session, LATCHED_WAKE) }.err(),
+        Some(HeaderError::NotPublished)
+    );
     let init = unsafe { HeaderInit::begin(base, epoch) }.unwrap();
     assert_eq!(unsafe { ld(base, 12) }, 1);
     assert_eq!(
@@ -50,12 +54,32 @@ fn session_header_binds_note_epoch_generation_and_caps() {
             LATCHED_WAKE,
             HeaderError::OtherSession,
         ),
-        (hash, session, 0, HeaderError::OtherFirmware),
+        (hash, session, 0, HeaderError::Capabilities),
+        (
+            hash,
+            session,
+            LATCHED_WAKE | 1 << 31,
+            HeaderError::Capabilities,
+        ),
     ] {
         assert_eq!(
             unsafe { Header::open(base, &digest, expected, caps) }.err(),
             Some(error)
         );
+    }
+    assert_eq!(
+        unsafe { Header::open(base.wrapping_add(4), &hash, session, LATCHED_WAKE) }.err(),
+        Some(HeaderError::Misaligned)
+    );
+    for (at, bad) in [(0, 0), (4, 0), (8, unsafe { ld(base, 8) } + 1)] {
+        let good = unsafe { ld(base, at) };
+        unsafe { st(base, at, bad) };
+        assert_eq!(
+            unsafe { Header::open(base, &hash, session, LATCHED_WAKE) }.err(),
+            Some(HeaderError::Incompatible),
+            "word {at}"
+        );
+        unsafe { st(base, at, good) };
     }
     let _replacement = unsafe { HeaderInit::begin(base, epoch) }.unwrap();
     assert_eq!(unsafe { ld(base, 12) }, 3);

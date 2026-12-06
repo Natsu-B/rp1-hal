@@ -15,7 +15,8 @@ fn read_and_write_block() {
     {
         let mut s = unsafe { w.begin_write() };
         s.fill(0, 5, |i| i as u32 * 10).unwrap();
-        assert!(s.write_words(4, &[1, 2]).is_err());
+        assert_eq!(s.write_words(4, &[1, 2]), Err(Error::OutOfBounds));
+        assert_eq!(s.fill(4, 2, |_| 0), Err(Error::OutOfBounds));
         assert_eq!(r.read(), Err(Error::Retry));
     }
     let mut out = [0; 3];
@@ -23,6 +24,10 @@ fn read_and_write_block() {
     assert_eq!(out, [20, 30, 40]);
     r.read_with(|x| x.read_words(1, &mut out)).unwrap().unwrap();
     assert_eq!(out, [10, 20, 30]);
+    assert_eq!(
+        r.read_with(|x| x.read_words(3, &mut out)),
+        Ok(Err(Error::OutOfBounds))
+    );
     assert_eq!(unsafe { ld(bp, 0) }, 4);
     let seen = r.sequence();
     assert_eq!(seen & 1, 0);

@@ -213,3 +213,39 @@ fn push_with_panic_publishes_nothing() {
     assert_eq!(tx.push_with(1, |_, v| *v = 4), 1);
     assert_eq!(unsafe { ld(d, DROPPED) }, 1);
 }
+
+/// A slot with a wrong sequence word, a wrong length word or both is `Corrupt` in reject and
+/// RPC reads, and the failing slot stays unread.
+#[test]
+fn invalid_slot_words_are_corrupt_and_leave_tail() {
+    for (bad_seq, bad_len) in [(true, false), (false, true), (true, true)] {
+        let mut data = mem::<160>();
+        let mut ctrl = mem::<128>();
+        let (d, c) = (data.0.as_mut_ptr(), ctrl.0.as_mut_ptr());
+        let mut tx = unsafe { RingTx::<u32>::attach(d, 160, c, 128, 2, Overflow::Reject) }.unwrap();
+        let mut rx = unsafe { RingRx::<u32>::attach(d, 160, c, 128, 2, Overflow::Reject) }.unwrap();
+        tx.push_request(&5, false).unwrap();
+        let slot = CONTROL_SIZE + (rx.tail() & 1) as usize * 16;
+        let (seq, len) = unsafe { (ld(d, slot), ld(d, slot + 4)) };
+        if bad_seq {
+            unsafe { st(d, slot, seq.wrapping_add(2)) };
+        }
+        if bad_len {
+            unsafe { st(d, slot + 4, len + 4) };
+        }
+        let tail = rx.tail();
+        assert_eq!(rx.pop(), Err(Error::Corrupt), "seq {bad_seq} len {bad_len}");
+        assert_eq!(
+            rx.pop_request(),
+            Err(Error::Corrupt),
+            "seq {bad_seq} len {bad_len}"
+        );
+        assert_eq!(rx.tail(), tail);
+        unsafe {
+            st(d, slot, seq);
+            st(d, slot + 4, len);
+        }
+        assert_eq!(rx.pop_request(), Ok(Some((5, false))));
+        assert_eq!(rx.tail(), tail.wrapping_add(1));
+    }
+}

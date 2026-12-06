@@ -21,7 +21,7 @@ mod named;
 mod notify;
 mod status;
 mod wait_set;
-pub use error::{Error, PeerDown, Result};
+pub use error::{Error, PairFault, PeerDown, Protocol, Result};
 pub use named::{Channel, Client};
 use notify::Doorbell;
 pub use status::{CoreState, CoreStatus, Health, Monitor, PcieState, ScmiState, ShmState, Status};
@@ -204,11 +204,12 @@ impl Session {
         if scope.generation() != link.read(proto::link::SHM_GENERATION) {
             return Err(Error::PeerDown(PeerDown::Restarted));
         }
-        if header.regions() != regions {
-            return Err(Error::setup(format!(
-                "the shared-memory header lists {} regions, the boot DT's note {regions}",
-                header.regions()
-            )));
+        let listed = header.regions();
+        if listed != regions {
+            return Err(Error::RegionCount {
+                header: listed,
+                note: regions,
+            });
         }
         Ok(Self {
             header,
@@ -504,11 +505,7 @@ impl Firmware {
         let record = Note::parse(&self.note)?.get(LINK).ok_or(Error::Unknown)?;
         let pin = Link::parse(record.value)?.cores[core as usize]
             .doorbell
-            .ok_or_else(|| {
-                Error::setup(format!(
-                    "the note's LINK record declares no doorbell for proc{core}"
-                ))
-            })?;
+            .ok_or(Error::NoDoorbell { core })?;
         Doorbell::open(core.into(), pin)
     }
     /// The block `name`.
@@ -944,8 +941,10 @@ impl<T: Message> Block<T> {
     }
     pub fn write(&mut self, value: &T) -> Result<()> {
         self.session.check()?;
-        if self.writer != Writer::Linux {
-            return Err(Error::NotWritable);
+        match self.writer {
+            Writer::Linux => {}
+            Writer::Rp1 => return Err(Error::ReadOnly),
+            Writer::Both => return Err(Error::SharedBlock),
         }
         unsafe {
             self.inner.write(value);
@@ -964,7 +963,7 @@ impl<T: Message> Block<T> {
     pub unsafe fn begin_write(&mut self) -> Result<shm::BlockWriter<'_, T>> {
         self.session.check()?;
         if self.writer == Writer::Rp1 {
-            return Err(Error::NotWritable);
+            return Err(Error::ReadOnly);
         }
         if self.writer == Writer::Both && self.inner.sequence() & 1 != 0 {
             return Err(Error::Busy);
@@ -985,7 +984,7 @@ impl<T: Message> Block<T> {
     pub unsafe fn reclaim(&mut self) -> Result<()> {
         self.session.check()?;
         if self.writer == Writer::Rp1 {
-            return Err(Error::NotWritable);
+            return Err(Error::ReadOnly);
         }
         if self.inner.sequence() & 1 == 0 {
             return Ok(());
@@ -1564,5 +1563,42 @@ mod tests {
         // A sole Linux writer reopens its own interrupted section.
         let mut own = block_map(Writer::Linux, 7);
         unsafe { own.begin_write() }.unwrap().commit();
+    }
+
+    #[test]
+    fn header_and_session_errors_keep_their_cause() {
+        use proto::{shm::HeaderError, wake::SessionError};
+        for e in [
+            HeaderError::Misaligned,
+            HeaderError::NotPublished,
+            HeaderError::Incompatible,
+            HeaderError::OtherFirmware,
+            HeaderError::Capabilities,
+        ] {
+            assert!(
+                matches!(Error::from(e), Error::Header(h) if h == e),
+                "{e:?}"
+            );
+        }
+        assert!(matches!(
+            Error::from(HeaderError::OtherSession),
+            Error::PeerDown(PeerDown::Restarted)
+        ));
+        assert!(matches!(
+            Error::from(SessionError::Exhausted),
+            Error::Startup(proto::wake::StartupError::Initialization)
+        ));
+    }
+
+    #[test]
+    fn write_authority_follows_the_declared_writer() {
+        let mut rp1 = block_map(Writer::Rp1, 6);
+        assert!(matches!(rp1.write(&1), Err(Error::ReadOnly)));
+        assert!(matches!(unsafe { rp1.begin_write() }, Err(Error::ReadOnly)));
+        assert!(matches!(unsafe { rp1.reclaim() }, Err(Error::ReadOnly)));
+        let mut both = block_map(Writer::Both, 6);
+        assert!(matches!(both.write(&1), Err(Error::SharedBlock)));
+        assert_eq!(both.inner.sequence(), 6);
+        block_map(Writer::Linux, 6).write(&1).unwrap();
     }
 }

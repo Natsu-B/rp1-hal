@@ -1,5 +1,5 @@
 use crate::{
-    Error, Firmware, Mapping, Message, Note, Result, RingRx, RingTx, ShmKind, ShmRegion,
+    Error, Firmware, Mapping, Message, Note, PairFault, Result, RingRx, RingTx, ShmKind, ShmRegion,
     check_type, find_region,
     link_wake::WakeSession,
     notify::{Doorbell, listener::poll_until},
@@ -73,17 +73,28 @@ fn pair<'a, Tx: Message, Rx: Message>(
     }
     let down = find_region(note, &format!("{name}-dn"));
     let up = find_region(note, &format!("{name}-up"));
+    let invalid = |reason| {
+        Err(Error::InvalidPair {
+            name: name.into(),
+            reason,
+        })
+    };
     let (down, up) = match (down, up) {
         (Some(down), Some(up)) => (down, up),
         (None, None) if !rpc => return Err(Error::Unknown),
-        _ => return Err(Error::WrongEndpoint),
+        _ => return invalid(PairFault::MissingRing),
     };
-    if down.kind != ShmKind::RingToRp1
-        || up.kind != ShmKind::RingToLinux
-        || down.core != up.core
-        || (rpc && (down.depth != up.depth || down.overwrite || up.overwrite))
-    {
-        return Err(Error::WrongEndpoint);
+    if down.kind != ShmKind::RingToRp1 || up.kind != ShmKind::RingToLinux {
+        return invalid(PairFault::Direction);
+    }
+    if down.core != up.core {
+        return invalid(PairFault::Cores);
+    }
+    if rpc && down.depth != up.depth {
+        return invalid(PairFault::RpcDepth);
+    }
+    if rpc && (down.overwrite || up.overwrite) {
+        return invalid(PairFault::RpcOverwrite);
     }
     check_type::<Tx>(&down)?;
     check_type::<Rx>(&up)?;

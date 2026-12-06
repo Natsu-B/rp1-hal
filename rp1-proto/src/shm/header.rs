@@ -161,12 +161,11 @@ impl Header {
             magic[..4].copy_from_slice(&ld(base, 0).to_le_bytes());
             magic[4..].copy_from_slice(&ld(base, 4).to_le_bytes());
         }
-        if generation & 1 != 0
-            || generation == 0
-            || magic != MAGIC
-            || unsafe { ld(base, 8) } != ((HEADER_SIZE as u32) << 16) | VERSION
-        {
+        if generation & 1 != 0 || generation == 0 {
             return Err(HeaderError::NotPublished);
+        }
+        if magic != MAGIC || unsafe { ld(base, 8) } != ((HEADER_SIZE as u32) << 16) | VERSION {
+            return Err(HeaderError::Incompatible);
         }
         for (i, w) in note_sha256.as_chunks::<4>().0.iter().enumerate() {
             if unsafe { ld(base, 16 + i * 4) }.to_le_bytes() != *w {
@@ -174,7 +173,7 @@ impl Header {
             }
         }
         if unsafe { ld(base, 60) } != accepted_caps || accepted_caps & !wake::KNOWN_CAPS != 0 {
-            return Err(HeaderError::OtherFirmware);
+            return Err(HeaderError::Capabilities);
         }
         if generation != session.generation() {
             return Err(HeaderError::OtherSession);

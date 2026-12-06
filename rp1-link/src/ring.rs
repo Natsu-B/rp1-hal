@@ -4,7 +4,8 @@
 //! page (one local load) and returns [`Error::LinkLost`] without any window access once PERSTn has
 //! taken the window away. This is best effort on proc0, whose PERSTn handler can preempt the
 //! call after the check (as with [`crate::flush_window`]); the mapping belongs to the current
-//! cold boot.
+//! cold boot. A notification step whose session no longer validates (its boot epoch or
+//! generation changed) also returns [`Error::LinkLost`]: the endpoint cannot continue either way.
 use crate::{
     generated,
     notify::{Notify, Poll, Wake, sealed::Token},
@@ -656,6 +657,30 @@ mod tests {
         assert_eq!(replies.recv(), Ok(Some([11; 4])));
         assert_eq!(replies.recv(), Ok(Some([12; 4])));
         assert_eq!(down.waiting() & 1, 1);
+    }
+
+    /// The reply fails on a changed session while the window still reads Ready. The request
+    /// was consumed without a reply, so the server refuses every later serve.
+    #[test]
+    fn a_failed_reply_ends_the_server() {
+        ready();
+        let mut down = Memory::new();
+        let mut up = Memory::new();
+        let mut server = crate::Server::new(up.irq_tx(), down.irq_rx());
+        let mut requests = down.linux_tx();
+        requests.push_slice(&[[1; 4], [2; 4]]);
+        let generation = LINK_START as usize + link::SHM_GENERATION;
+        let failed = server.serve(1, |v| {
+            fake::set(generation, 4);
+            v
+        });
+        assert_eq!(failed, Err(Error::LinkLost));
+        fake::set(generation, 2);
+        assert_eq!(
+            server.serve(1, |_| panic!("served after a failed reply")),
+            Err(Error::ReplyFailed)
+        );
+        assert_eq!(requests.free(), DEPTH - 1);
     }
 
     #[test]

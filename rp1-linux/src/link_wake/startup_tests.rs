@@ -289,3 +289,117 @@ fn a_committed_rejection_wins_over_a_later_terminal_state() {
     ));
     crate::notify::fake_doorbell::clear_hook();
 }
+
+/// Each result RP1 can publish before the doorbell maps to one error, carrying what RP1
+/// published when it is outside the protocol.
+#[test]
+fn each_startup_result_has_its_own_error() {
+    const FIRST: u32 = mailbox::FIRST_REQUEST;
+    let run = |profile: Profile, status: u32, seq: u32, accepted: u32, requested: u32| {
+        let page = page();
+        let (listener, _peer) = listener();
+        ready(&page);
+        page.write(link::SHM_STATUS, status);
+        page.write(mailbox::RESULT_SEQ, seq);
+        page.write(mailbox::ACCEPTED_CAPS, accepted);
+        page.write(mailbox::REQUIRED_CAPS, requested);
+        startup(&profile, &page, &listener)
+    };
+    let caps = wake::IRQ_STARTUP_CAPS;
+    let ok = run(profile(), link::SHM_READY, FIRST, caps, caps);
+    assert_eq!(ok.unwrap().1, caps);
+    for (status, seq, accepted, requested, expected) in [
+        (
+            0x77,
+            FIRST,
+            caps,
+            caps,
+            Protocol::Status {
+                status: 0x77,
+                seq: FIRST,
+            },
+        ),
+        (
+            StartupError::Initialization as u32,
+            FIRST + 1,
+            caps,
+            caps,
+            Protocol::Status {
+                status: StartupError::Initialization as u32,
+                seq: FIRST + 1,
+            },
+        ),
+        (
+            link::SHM_READY,
+            FIRST + 1,
+            caps,
+            caps,
+            Protocol::Sequence {
+                seq: FIRST + 1,
+                expected: FIRST,
+            },
+        ),
+        (
+            link::SHM_READY,
+            FIRST,
+            wake::LATCHED_WAKE,
+            caps,
+            Protocol::Acceptance {
+                accepted: wake::LATCHED_WAKE,
+                requested: caps,
+            },
+        ),
+        (
+            link::SHM_READY,
+            FIRST,
+            caps | wake::CREDIT_WAKE,
+            caps,
+            Protocol::Acceptance {
+                accepted: caps | wake::CREDIT_WAKE,
+                requested: caps,
+            },
+        ),
+        (
+            link::SHM_READY,
+            FIRST,
+            caps,
+            REQUIRED,
+            Protocol::Acceptance {
+                accepted: caps,
+                requested: REQUIRED,
+            },
+        ),
+    ] {
+        let result = run(profile(), status, seq, accepted, requested);
+        assert!(
+            matches!(result, Err(Error::Protocol(p)) if p == expected),
+            "{expected:?}: {result:?}"
+        );
+    }
+    for (status, check) in [
+        (
+            StartupError::Unsupported,
+            (|r| matches!(r, Err(Error::Unsupported))) as fn(&Result<_>) -> bool,
+        ),
+        (StartupError::Timeout, |r| matches!(r, Err(Error::Timeout))),
+        (StartupError::InvalidRequest, |r| {
+            matches!(r, Err(Error::Startup(StartupError::InvalidRequest)))
+        }),
+        (StartupError::Initialization, |r| {
+            matches!(r, Err(Error::Startup(StartupError::Initialization)))
+        }),
+    ] {
+        let result = run(profile(), status as u32, FIRST, 0, 0);
+        assert!(check(&result), "{status:?}: {result:?}");
+    }
+    // A request for a capability the firmware does not offer is this side's, not RP1's.
+    let greedy = Profile::open(LinkWake {
+        startup_doorbell: Some(26),
+        owner: 1,
+        required_caps: REQUIRED | wake::CREDIT_WAKE,
+        offered_caps: wake::IRQ_STARTUP_CAPS,
+    })
+    .unwrap();
+    let result = run(greedy, link::SHM_READY, FIRST, caps, caps);
+    assert!(matches!(result, Err(Error::Unsupported)), "{result:?}");
+}
