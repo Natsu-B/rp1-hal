@@ -73,7 +73,7 @@ impl From<driver_irq::Error> for WaitError {
     fn from(error: driver_irq::Error) -> Self {
         match error {
             driver_irq::Error::Busy => Self::Busy,
-            driver_irq::Error::IrqUnavailable => Self::Timer(crate::timer::Error::IrqUnavailable),
+            driver_irq::Error::IrqUnavailable => Self::Wait(crate::timer::Error::IrqUnavailable),
         }
     }
 }

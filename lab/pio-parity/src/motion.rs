@@ -3,7 +3,7 @@ use rp1_hal::{
     clocks::Clocks,
     gpio::PadConfig,
     pio::{Irq, PioPin, Rx, WaitError},
-    timer::{Deadline, Duration, Error as TimerError, Timer, WaitTimer},
+    timer::{Deadline, Duration, Timer, WaitTimer},
 };
 use rp1_rt::{Proc0, Proc1, entry};
 
@@ -101,7 +101,7 @@ fn rx<const N: u8>(input: &mut Input<N>, wait: &mut WaitTimer, end: Deadline) ->
         .blocking(wait)
         .read_until(end)
         .map_err(|error| match error {
-            WaitError::Timer(TimerError::Timeout) => "rx_timeout",
+            WaitError::Timeout => "rx_timeout",
             _ => "rx_wait",
         })?;
     check(!input.stalled(), "rx_bandwidth")?;
@@ -111,10 +111,7 @@ fn rx<const N: u8>(input: &mut Input<N>, wait: &mut WaitTimer, end: Deadline) ->
 #[cfg(not(feature = "motion-pwm"))]
 fn quiet<const N: u8>(input: &mut Input<N>, wait: &mut WaitTimer, us: u32) -> Checked<()> {
     let result = input.blocking(wait).read_until(deadline(us + 1));
-    check(
-        matches!(result, Err(WaitError::Timer(TimerError::Timeout))),
-        "extra_edge",
-    )?;
+    check(matches!(result, Err(WaitError::Timeout)), "extra_edge")?;
     check(!input.stalled(), "rx_bandwidth")
 }
 

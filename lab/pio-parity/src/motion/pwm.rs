@@ -271,7 +271,7 @@ fn timeout(
         u8::from(level_after),
     );
     let check = check(
-        matches!(result, Err(WaitError::Timer(TimerError::Timeout)))
+        matches!(result, Err(WaitError::Timeout))
             && level_before == (duty == 100)
             && level_after == level_before
             && (1_001..=1_049).contains(&elapsed)

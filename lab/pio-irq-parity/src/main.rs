@@ -18,7 +18,7 @@ use rp1_hal::{
         InitialOutput, Irq, PIO, PIOBuilder, PIOExt, Pins, PioPin, UninitStateMachine, WaitError,
         pio_asm,
     },
-    timer::{Deadline, Duration, Error, Instant, Timer, WaitTimer},
+    timer::{Deadline, Duration, Instant, Timer, WaitTimer},
 };
 use rp1_proto::board::{PIO_IRQ0, PIO_IRQ1};
 use rp1_rt::{Proc0, Proc1, entry, shared};
@@ -504,7 +504,7 @@ fn sample<const N: u8>(
                     elapsed.saturating_add(1),
                     [start.ticks() as u32, end.instant().ticks() as u32, finish],
                 );
-                if outcome != Err(WaitError::Timer(Error::Timeout))
+                if outcome != Err(WaitError::Timeout)
                     || (read(INTE[0]) | read(INTE[1])) != 0
                     || load(&ENTRIES[line]) != before
                     || load(&ENTRIES[1 - line]) != other

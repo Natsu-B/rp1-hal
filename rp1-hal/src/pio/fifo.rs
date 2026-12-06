@@ -47,12 +47,18 @@ pub enum WaitError {
     Disabled,
     /// Another operation is using the IRQ wait slot.
     Busy,
-    Timer(timer::Error),
+    /// The FIFO did not become ready by the deadline. Nothing was transferred.
+    Timeout,
+    /// The wait could not run; see [`timer::Error`] for the remedy.
+    Wait(timer::Error),
 }
 
 impl From<timer::Error> for WaitError {
     fn from(error: timer::Error) -> Self {
-        Self::Timer(error)
+        match error {
+            timer::Error::Timeout => Self::Timeout,
+            error => Self::Wait(error),
+        }
     }
 }
 
@@ -179,7 +185,7 @@ fn poll<T>(
             return Ok(value);
         }
         if now() >= end.instant() {
-            return probe().ok_or(timer::Error::Timeout.into());
+            return probe().ok_or(WaitError::Timeout);
         }
         core::hint::spin_loop();
     }
@@ -197,7 +203,7 @@ mod tests {
         let end = Deadline::at(Instant::from_ticks(2));
         assert_eq!(
             poll::<()>(8, end, tick, || panic!("probed an expired wait")),
-            Err(WaitError::Timer(timer::Error::Timeout))
+            Err(WaitError::Timeout)
         );
         assert_eq!(
             poll::<()>(0, end, tick, || panic!("probed a disabled FIFO")),
