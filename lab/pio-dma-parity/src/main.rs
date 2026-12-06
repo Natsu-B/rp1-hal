@@ -492,9 +492,9 @@ fn trial<'a, 'b, const SM: u8>(
         let mut tx = tx.into_dma(sm);
         let mut transfer = dma_error(dma.try_start_to_pio(lease, &mut tx), "start tx")?;
         let (config, blocked) = mask_after_blocked(SM, address, 7)?;
-        transfer.start().map_err(|_| "TX SM start")?;
+        transfer.start_sm().map_err(|_| "TX SM start")?;
         let samples = exchange(
-            transfer,
+            transfer.into(),
             rx.try_cpu().ok_or("RX held")?,
             SM,
             inbound,

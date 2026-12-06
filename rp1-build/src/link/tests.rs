@@ -628,7 +628,7 @@ fn pio_dma<'a>(
     dma: &'a mut rp1::Proc1DmaChannels,
     tx: &'a mut rp1_hal::dma::PioTx<'_, '_, 0>,
     source: &'a mut rp1_hal::dma::Lease<'_>,
-) -> Result<rp1_hal::dma::PioTransfer<'a, rp1::DmaMode>, rp1_hal::dma::Error> {{
+) -> Result<rp1_hal::dma::PioTxTransfer<'a, rp1::DmaMode>, rp1_hal::dma::Error> {{
     dma.ch0.try_start_to_pio(source, tx)
 }}
 fn free_subset(dma: rp1::Proc1DmaChannels) -> Result<rp1::Proc1Dma,

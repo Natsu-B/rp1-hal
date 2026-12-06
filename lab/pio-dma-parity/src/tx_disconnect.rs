@@ -442,7 +442,7 @@ impl Fixture {
                     .unwrap();
                     return Err("pulse DMA stop");
                 }
-                reclaim(transfer, Err(Error::Cancelled))?;
+                reclaim(transfer.into(), Err(Error::Cancelled))?;
                 let (sm, tx) = tx.try_into_inner().map_err(|_| "pulse DMA claim")?;
                 (sm, tx, trace, (before, after))
             }
@@ -512,7 +512,7 @@ fn cancel_restart(
     )?;
     check(pad_safe() && !input_high(), "restart GPIO22 input")?;
     write(CTRL22 + 0x2000, 1 << 28);
-    reclaim(transfer, Err(Error::Cancelled))?;
+    reclaim(transfer.into(), Err(Error::Cancelled))?;
     Ok(RestartStop {
         start,
         stop,
@@ -561,7 +561,7 @@ fn restart_echo<'program, 'pio>(
         transfer.wait_polling(deadline(COMPLETION)),
         "restart reuse completion",
     )?;
-    reclaim(transfer, Ok(()))?;
+    reclaim(transfer.into(), Ok(()))?;
     if until(|| rx.level() != 0, COMPLETION).is_err() {
         log!(
             "PIO_TX_ECHO_FAIL pc={} fdebug={}\n",

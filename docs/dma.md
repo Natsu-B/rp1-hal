@@ -152,7 +152,7 @@ A start is refused before its signal is armed if the channel still shows status,
 and before CHEN unless the signal enable reads back. It does not clear a fault or
 abort that latched after the last block retired. `try_recover` acknowledges a fault.
 
-`Transfer::wait` and `PioTransfer::wait` use the declaring core's IRQ capability,
+`Transfer::wait` and `PioTransfer::wait` (also on `PioTxTransfer`) use the declaring core's IRQ capability,
 its `WaitTimer`, and an absolute deadline. The wait uses WFE until the ISR holds new
 evidence and has a final probe for a completion that raced the alarm. Evidence
 latched before the wait is probed at once.
@@ -322,7 +322,11 @@ match transfer.try_reclaim() {
 }
 ```
 
-The send path uses `try_start_to_pio(&mut src, &mut tx)` with a reserved TX FIFO. Like rp-hal's
+The send path uses `try_start_to_pio(&mut src, &mut tx)` with a reserved TX FIFO. It returns a
+`PioTxTransfer`, which adds the TX SM controls (`prefill_polling`, `start_sm`,
+`start_sms_together`, `tx_fifo_level`, `tx_drain`) to the `PioTransfer` operations; an RX
+transfer is a plain `PioTransfer` and has no such calls. `PioTransfer::from(tx)` gives up the
+controls where one code path handles both directions. Like rp-hal's
 single-buffer DMA, the FIFO type determines direction and pacing. RP1 uses one
 fixed APB FIFO address, an incrementing SRAM address and one 32-bit beat per
 handshake. Request IDs are 56–63 with consecutive TX/RX pairs for SM0–SM3.
@@ -362,8 +366,8 @@ instructions temporarily disable autopull and side-set. After observing
 channel disable or completion, the driver masks DREQ and retires the latched
 request with a one-word SRAM self-copy. Reuse requires terminal proof for both
 operations. Reclaiming a cancelled or failed TX clears the TX FIFO and shift
-state and preserves the RX FIFO. `start` and `sync_start` return `Precondition`
-until `restart` restores its entry PC and initial outputs. A cancelled RX
+state and preserves the RX FIFO. `start_sm` and `start_sms_together` return
+`TxStartError::NeedsRestart` until `restart` restores its entry PC and initial outputs. A cancelled RX
 transfer may have written a prefix.
 
 The ACK has two proofs. CHEN clear with a terminal status proves that its engine

@@ -56,7 +56,7 @@ mod pio;
 mod pool;
 use irq::Phase;
 use pio::Gate;
-pub use pio::{PioFifo, PioRequests, PioTransfer, PioTx, TxDrain, TxStartError};
+pub use pio::{PioFifo, PioRequests, PioTransfer, PioTx, PioTxTransfer, TxDrain, TxStartError};
 use pool::EngineClaim;
 pub use pool::{Lease, Pool};
 

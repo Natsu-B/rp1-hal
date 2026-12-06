@@ -103,10 +103,10 @@ returns the FIFO and stopped SM together after retirement.
 
 **STATIC.** For a short command list that fits the stopped SM's FIFO, arm
 the DMA transfer, use its IRQ-backed `wait` to prefill, then call
-`transfer.start()` before reclamation. For longer transfers, use
+`transfer.start_sm()` before reclamation. For longer transfers, use
 `transfer.prefill_polling(end)` to wait for the first queued TX word, then
 start while DMA continues feeding the FIFO. Use `tx_fifo_level()` when a
-specific fill level matters. `PioTransfer::sync_start(&mut [&mut a, &mut b])`
+specific fill level matters. `PioTxTransfer::start_sms_together(&mut [&mut a, &mut b])`
 validates two to four DMA-owned TX SMs and enables them with one divider
 restart and enable write. An empty FIFO, stale clock, already running SM,
 stop or quarantine returns a specific `TxStartError`. Each transfer retains
@@ -132,8 +132,8 @@ enable it.
 `Recovering` leaves the channel, lease and SM quarantined while proof is
 pending. [PIO DMA ownership and deadlines](dma.md#pio-fifos)
 
-**STATIC · IRQ40.** `PioTransfer::wait` uses the owning core's IRQ
-capability and a dedicated wait timer. `PioTransfer::completed` is its async
+**STATIC · IRQ40.** `wait` of `PioTransfer` and `PioTxTransfer` uses the owning core's IRQ
+capability and a dedicated wait timer. `completed` is its async
 form. Both cover payload completion and PIO request retirement. `Timeout`
 retains the transfer for another wait or cancellation. Reclamation still
 requires stop proof and request retirement.

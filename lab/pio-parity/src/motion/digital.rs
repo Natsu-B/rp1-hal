@@ -1,7 +1,7 @@
 use super::*;
 use pio_motion::{Encoder, EncoderError, direction, quadrature, step_dir, steps};
 use rp1_hal::{
-    dma::{Lease, PioTransfer},
+    dma::{Lease, PioTxTransfer},
     pio::{
         Buffers, InitialOutput, PIO, PIOBuilder, PIOExt, Pins, Program, ShiftDirection, SyncStart,
         UninitStateMachine, pio_asm,
@@ -377,10 +377,10 @@ impl Bench {
         transfer
             .wait(wait, deadline(1_000))
             .map_err(|_| "step_dma_wait")?;
-        let prefill = transfer.tx_fifo_level().unwrap();
+        let prefill = transfer.tx_fifo_level();
         check(prefill == 3, "step_prefill")?;
         let start = now();
-        transfer.start().map_err(|_| "step_start")?;
+        transfer.start_sm().map_err(|_| "step_start")?;
         let mut dir_edges = [0; 3];
         let mut first = [0; 2];
         let mut last = [0; 2];
@@ -497,10 +497,11 @@ impl Bench {
             .map_err(|_| "sync_arm1")?;
         ta.wait(wait, deadline(1_000)).map_err(|_| "sync_wait0")?;
         tb.wait(wait, deadline(1_000)).map_err(|_| "sync_wait1")?;
-        let (pa, pb) = (ta.tx_fifo_level().unwrap(), tb.tx_fifo_level().unwrap());
+        let (pa, pb) = (ta.tx_fifo_level(), tb.tx_fifo_level());
         check((pa, pb) == (1, 1), "sync_prefill")?;
         let start = now();
-        PioTransfer::sync_start(&mut [&mut ta, &mut tb]).map_err(|_| "sync_start")?;
+        PioTxTransfer::start_sms_together(&mut [&mut ta, &mut tb])
+            .map_err(|_| "start_sms_together")?;
         let rise0 = edge(&mut crx, wait)?;
         let rise1 = edge(&mut drx, wait)?;
         let fall0 = edge(&mut crx, wait)?;

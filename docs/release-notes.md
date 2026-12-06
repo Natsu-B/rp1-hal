@@ -2,6 +2,17 @@
 
 STATIC
 
+- **Breaking. STATIC.** PIO DMA transfers are typed by direction. `try_start_to_pio` returns a
+  `PioTxTransfer`, `try_start_from_pio` a `PioTransfer`; the TX SM calls exist only on the
+  former, and `PioTransfer::from(tx)` drops them where one path handles both directions.
+
+  | Before | After |
+  |---|---|
+  | `transfer.start()` | `transfer.start_sm()` |
+  | `PioTransfer::sync_start(&mut [&mut a, &mut b])` | `PioTxTransfer::start_sms_together(&mut [&mut a, &mut b])` |
+  | `transfer.tx_fifo_level()` returning `Option<u8>` | `u8` (TX only) |
+  | `TxStartError::NotTx`, `prefill_polling` returning `Invalid` on RX | do not compile |
+
 - **Breaking. STATIC.** rp1-linux waits follow one convention. A method ending in `_until`
   takes an absolute `Instant`; the same name without `_until` takes a `Duration` and waits
   until `now + timeout`. Both return `Err(Timeout)` when nothing happened by then, and no

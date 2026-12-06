@@ -485,8 +485,11 @@ impl<const SM: u8, I> PioTrial for TxTrial<'_, '_, '_, SM, I> {
         lease: &'t mut Lease<'_>,
     ) -> Result<PioTransfer<'t, rp1::DmaMode>, Error> {
         match channel {
-            0 => self.deep.try_start_to_pio(lease, self.tx),
-            _ => self.shallow.try_start_to_pio(lease, self.tx),
+            0 => self.deep.try_start_to_pio(lease, self.tx).map(Into::into),
+            _ => self
+                .shallow
+                .try_start_to_pio(lease, self.tx)
+                .map(Into::into),
         }
     }
 }
@@ -1589,7 +1592,7 @@ impl Rig<'_> {
                 reset_sm(0);
                 let watch = observe::begin(1, 0, 0)?;
                 let mut t = dma(channel.try_start_to_pio(&mut src, tx))?;
-                check(until(200, || t.tx_fifo_level() == Some(8)), "TX fill")?;
+                check(until(200, || t.tx_fifo_level() == 8), "TX fill")?;
                 let limit = deadline();
                 let waited = loop {
                     match t.try_cancel() {

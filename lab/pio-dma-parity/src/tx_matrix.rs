@@ -1,6 +1,7 @@
 use super::*;
 use core::fmt;
 use rp1_hal::{
+    dma::PioTxTransfer,
     gpio::PadConfig,
     pio::{Buffers, InitialOutput, PIO, Pins, PioPin, pio_asm},
 };
@@ -25,7 +26,7 @@ impl Channels<'_> {
         full: bool,
         lease: &'t mut Lease<'_>,
         endpoint: &'t mut rp1_hal::dma::PioTx<'_, '_, SM, FifoIrq>,
-    ) -> Result<PioTransfer<'t, rp1::DmaMode>, Error> {
+    ) -> Result<PioTxTransfer<'t, rp1::DmaMode>, Error> {
         if full {
             self.deep.try_start_to_pio(lease, endpoint)
         } else {
@@ -157,7 +158,7 @@ fn abort<'p, 'io, const SM: u8>(
     let mut endpoint = tx.into_dma(sm);
     let mut transfer = dma_error(dma.start(full, lease, &mut endpoint), "TX abort start")?;
     let stop = sample.stop(&mut transfer, wait, source)?;
-    reclaim(transfer, Err(Error::Cancelled))?;
+    reclaim(transfer.into(), Err(Error::Cancelled))?;
     (sm, tx) = endpoint.try_into_inner().map_err(|_| "TX abort claim")?;
     let reuse = sample.prepare_reuse(lease)?;
     sm.restart();
@@ -168,7 +169,7 @@ fn abort<'p, 'io, const SM: u8>(
         transfer.wait_polling(deadline(COMPLETION)),
         "TX reuse completion",
     )?;
-    reclaim(transfer, Ok(()))?;
+    reclaim(transfer.into(), Ok(()))?;
     (sm, tx) = endpoint.try_into_inner().map_err(|_| "TX reuse claim")?;
     sample.verify_reuse(lease, reuse, stop, dma.sequence)?;
     dma.sequence += 1;
@@ -218,7 +219,7 @@ impl Sample {
     #[inline(never)]
     fn stop(
         &self,
-        transfer: &mut PioTransfer<'_, rp1::DmaMode>,
+        transfer: &mut PioTxTransfer<'_, rp1::DmaMode>,
         wait: &mut WaitTimer,
         source: u32,
     ) -> Checked<Stop> {
