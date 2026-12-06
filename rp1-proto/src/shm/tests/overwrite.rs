@@ -1,6 +1,6 @@
 //! Overwrite-mode rings: lost-message accounting across index laps.
 use super::mem;
-use crate::Error;
+use crate::shm::Error;
 use crate::shm::access::{ld, st};
 use crate::shm::*;
 extern crate std;
@@ -72,9 +72,9 @@ fn header(index: u32) -> usize {
 #[test]
 fn overwrite_malformed_header_is_stable() {
     let cases = [
-        (14, 10, BUSY | 9, Error::Invalid),
-        (14, 10, 9, Error::Invalid),
-        (14, 14, BUSY | 7, Error::Invalid),
+        (14, 10, BUSY | 9, Error::Corrupt),
+        (14, 10, 9, Error::Corrupt),
+        (14, 14, BUSY | 7, Error::Corrupt),
         (11, 14, 8, Error::Corrupt),
         (11, 14, BUSY | 8, Error::Corrupt),
         (11, 10, BUSY | 8, Error::Corrupt),
@@ -150,8 +150,8 @@ fn poke(base: *mut u8, offset: usize, value: u32) {
 fn overwrite_header_changed_during_copy() {
     let cases = [
         (11, 8, Err(Error::Corrupt), 10),
-        (10, 9, Err(Error::Invalid), 10),
-        (10, BUSY | 9, Err(Error::Invalid), 10),
+        (10, 9, Err(Error::Corrupt), 10),
+        (10, BUSY | 9, Err(Error::Corrupt), 10),
         (14, BUSY | 8, Err(Error::Lost(1)), 11),
         (14, 8, Err(Error::Lost(1)), 11),
     ];

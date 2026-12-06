@@ -14,7 +14,8 @@
 //! Elements start on [`ALIGN`] boundaries in ascending order without overlap. The bundle id is
 //! the SHA-256 of the header bytes (which carry every element's SHA-256); the generated
 //! cmdline.txt carries its first 8 bytes as the token `rp1.bundle=<16 hex digits>`.
-use crate::{Error, note::u32_at};
+use crate::note::u32_at;
+use core::fmt;
 
 pub const MAGIC: &[u8; 8] = b"RP1BNDL\0";
 pub const VERSION: u32 = 1;
@@ -28,6 +29,44 @@ pub const KERNEL: u32 = 2;
 /// Optional initramfs, handed to Linux in place via `/chosen/linux,initrd-*`.
 pub const INITRAMFS: u32 = 3;
 pub const TOKEN: &str = "rp1.bundle=";
+
+/// Why a bundle or its cmdline token was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// The bytes do not start with [`MAGIC`]: this is not a bundle. Check that config.txt
+    /// loads `rp1-bundle.img` as the initramfs.
+    NotBundle,
+    /// A bundle of another [`VERSION`]. Build the bundle and the loader from the same tree.
+    Unsupported,
+    /// The header disagrees with the bytes: element count, header length, total length or
+    /// the reserved bytes. The file is truncated or damaged.
+    Header,
+    /// The element at this index of the header is refused: an unknown or repeated kind,
+    /// nonzero flags, an unaligned or overlapping start, an empty range or one past the end.
+    Entry { index: usize },
+    /// The mandatory element of this kind ([`FIRMWARE`] or [`KERNEL`]) is absent.
+    Missing { kind: u32 },
+    /// The boot arguments carry no [`TOKEN`]: the generated cmdline.txt was not used.
+    NoToken,
+    /// The boot arguments carry [`TOKEN`] more than once.
+    RepeatedToken,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::NotBundle => f.write_str("not an rp1 bundle"),
+            Self::Unsupported => f.write_str("the bundle is of another version"),
+            Self::Header => f.write_str("the bundle header does not match its length"),
+            Self::Entry { index } => write!(f, "bundle element {index} is malformed"),
+            Self::Missing { kind } => write!(f, "the bundle has no element of kind {kind}"),
+            Self::NoToken => f.write_str("the boot arguments carry no rp1.bundle= token"),
+            Self::RepeatedToken => f.write_str("the boot arguments carry rp1.bundle= twice"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Entry {
@@ -46,48 +85,50 @@ pub struct Bundle<'a> {
 impl<'a> Bundle<'a> {
     /// Check the header and element layout (not the element hashes).
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC || u32_at(bytes, 8)? != VERSION {
-            return Err(Error::Invalid);
+        if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
+            return Err(Error::NotBundle);
         }
-        let count = u32_at(bytes, 16)? as usize;
-        let header_len = u32_at(bytes, 12)? as usize;
-        let total = u32_at(bytes, 20)? as usize;
+        // The header is 32 bytes long, so every field below is present.
+        let word = |at| u32_at(bytes, at).unwrap_or_default() as usize;
+        if word(8) != VERSION as usize {
+            return Err(Error::Unsupported);
+        }
+        let count = word(16);
+        let header_len = word(12);
+        let total = word(20);
         if !(2..=3).contains(&count)
             || header_len != HEADER_LEN + count * ENTRY_LEN
             || total != bytes.len()
             || bytes[24..32] != [0; 8]
             || header_len > total
         {
-            return Err(Error::Invalid);
+            return Err(Error::Header);
         }
         let b = Self { bytes, count };
         let mut end = header_len as u64;
         let mut seen = 0u32;
-        for e in b.entries() {
+        for (index, e) in b.entries().enumerate() {
             let start = u64::from(e.offset);
             if !(FIRMWARE..=INITRAMFS).contains(&e.kind)
                 || seen & (1 << e.kind) != 0
-                || u32_at(bytes, b.entry_at(e.kind)? + 4)? != 0
+                || word(HEADER_LEN + index * ENTRY_LEN + 4) != 0
                 || !e.offset.is_multiple_of(ALIGN)
                 || start < end
                 || e.len == 0
                 || start + u64::from(e.len) > total as u64
             {
-                return Err(Error::Invalid);
+                return Err(Error::Entry { index });
             }
             seen |= 1 << e.kind;
             end = start + u64::from(e.len);
         }
-        if seen & (1 << FIRMWARE | 1 << KERNEL) != (1 << FIRMWARE | 1 << KERNEL) {
-            return Err(Error::Invalid);
+        if let Some(kind) = [FIRMWARE, KERNEL]
+            .into_iter()
+            .find(|kind| seen & (1 << kind) == 0)
+        {
+            return Err(Error::Missing { kind });
         }
         Ok(b)
-    }
-    fn entry_at(&self, kind: u32) -> Result<usize, Error> {
-        (0..self.count)
-            .map(|i| HEADER_LEN + i * ENTRY_LEN)
-            .find(|at| u32_at(self.bytes, *at) == Ok(kind))
-            .ok_or(Error::Invalid)
     }
     pub fn entries(&self) -> impl Iterator<Item = Entry> + 'a {
         let bytes = self.bytes;
@@ -132,12 +173,12 @@ pub fn find_token(bootargs: &str) -> Result<&str, Error> {
     for arg in bootargs.split_ascii_whitespace() {
         if let Some(v) = arg.strip_prefix(TOKEN) {
             if found.is_some() {
-                return Err(Error::Mismatch);
+                return Err(Error::RepeatedToken);
             }
             found = Some(v);
         }
     }
-    found.ok_or(Error::Invalid)
+    found.ok_or(Error::NoToken)
 }
 
 #[cfg(test)]
@@ -170,18 +211,52 @@ mod tests {
         assert_eq!(p.data(&p.get(INITRAMFS).unwrap()).len(), 1);
         assert_eq!(p.header().len(), 32 + 3 * 48);
         // Missing kernel, duplicate kind, misaligned, overlapping, past the end, wrong length.
-        for (e, total) in [
-            (&[(1, 4096, 100), (3, 8192, 1)][..], 8193),
-            (&[(1, 4096, 100), (1, 8192, 1)][..], 8193),
-            (&[(1, 4096, 100), (2, 8200, 1)][..], 8201),
-            (&[(1, 4096, 5000), (2, 8192, 1)][..], 8193),
-            (&[(1, 4096, 100), (2, 8192, 2)][..], 8193),
+        for (e, total, error) in [
+            (
+                &[(1, 4096, 100), (3, 8192, 1)][..],
+                8193,
+                Error::Missing { kind: KERNEL },
+            ),
+            (
+                &[(1, 4096, 100), (1, 8192, 1)][..],
+                8193,
+                Error::Entry { index: 1 },
+            ),
+            (
+                &[(1, 4096, 100), (2, 8200, 1)][..],
+                8201,
+                Error::Entry { index: 1 },
+            ),
+            (
+                &[(1, 4096, 5000), (2, 8192, 1)][..],
+                8193,
+                Error::Entry { index: 0 },
+            ),
+            (
+                &[(1, 4096, 100), (2, 8192, 2)][..],
+                8193,
+                Error::Entry { index: 1 },
+            ),
         ] {
             let b = bundle(e, total);
-            assert!(Bundle::parse(&b[..total]).is_err(), "{e:?}");
+            assert_eq!(Bundle::parse(&b[..total]).err(), Some(error), "{e:?}");
         }
         let b = bundle(&[(1, 4096, 100), (2, 8192, 1)], 8193);
-        assert!(Bundle::parse(&b[..8194]).is_err(), "total_len must match");
+        assert_eq!(
+            Bundle::parse(&b[..8194]).err(),
+            Some(Error::Header),
+            "total_len must match"
+        );
+        let mut b = bundle(&[(1, 4096, 100), (2, 8192, 1)], 8193);
+        b[36] = 1;
+        assert_eq!(
+            Bundle::parse(&b[..8193]).err(),
+            Some(Error::Entry { index: 0 })
+        );
+        b[8] = 2;
+        assert_eq!(Bundle::parse(&b[..8193]).err(), Some(Error::Unsupported));
+        b[0] = 0;
+        assert_eq!(Bundle::parse(&b[..8193]).err(), Some(Error::NotBundle));
     }
 
     #[test]
@@ -191,10 +266,10 @@ mod tests {
         id[7] = 0x01;
         assert_eq!(&id_hex(&id), b"ab00000000000001");
         assert_eq!(find_token("a rp1.bundle=xyz b"), Ok("xyz"));
-        assert_eq!(find_token("rp1.bundles=1"), Err(Error::Invalid));
+        assert_eq!(find_token("rp1.bundles=1"), Err(Error::NoToken));
         assert_eq!(
             find_token("rp1.bundle=1 rp1.bundle=1"),
-            Err(Error::Mismatch)
+            Err(Error::RepeatedToken)
         );
     }
 }

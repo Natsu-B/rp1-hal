@@ -201,10 +201,14 @@ impl Session {
             .filter_map(std::result::Result::ok)
             .filter(|r| r.kind == SHM_REGION)
             .count() as u32;
-        if scope.generation() != link.read(proto::link::SHM_GENERATION)
-            || header.regions() != regions
-        {
-            return Err(proto::Error::Mismatch.into());
+        if scope.generation() != link.read(proto::link::SHM_GENERATION) {
+            return Err(Error::PeerDown(PeerDown::Restarted));
+        }
+        if header.regions() != regions {
+            return Err(Error::setup(format!(
+                "the shared-memory header lists {} regions, the boot DT's note {regions}",
+                header.regions()
+            )));
         }
         Ok(Self {
             header,
@@ -317,13 +321,9 @@ impl Firmware {
         Ok(generation)
     }
 
-    /// The session [`Firmware::wait_ready`] opened; `Err(Proto(NotReady))` before.
+    /// The session [`Firmware::wait_ready`] opened; `Err(NoSession)` before.
     fn session(&self) -> Result<Rc<Session>> {
-        let session = self
-            .session
-            .borrow()
-            .clone()
-            .ok_or(proto::Error::NotReady)?;
+        let session = self.session.borrow().clone().ok_or(Error::NoSession)?;
         session.check()?;
         Ok(session)
     }
@@ -342,7 +342,7 @@ impl Firmware {
         }
         let r = self.region::<T>(name)?;
         if r.kind != kind {
-            return Err(proto::Error::Mismatch.into());
+            return Err(Error::WrongEndpoint);
         }
         Ok(r)
     }
@@ -504,7 +504,11 @@ impl Firmware {
         let record = Note::parse(&self.note)?.get(LINK).ok_or(Error::Unknown)?;
         let pin = Link::parse(record.value)?.cores[core as usize]
             .doorbell
-            .ok_or(proto::Error::Mismatch)?;
+            .ok_or_else(|| {
+                Error::setup(format!(
+                    "the note's LINK record declares no doorbell for proc{core}"
+                ))
+            })?;
         Doorbell::open(core.into(), pin)
     }
     /// The block `name`.
@@ -512,7 +516,7 @@ impl Firmware {
         let session = self.session()?;
         let r = self.region::<T>(name)?;
         let ShmKind::Block { writer } = r.kind else {
-            return Err(proto::Error::Mismatch.into());
+            return Err(Error::WrongEndpoint);
         };
         let map = Self::map(&r)?;
         let inner = unsafe { shm::Block::attach(map.ptr(), map.len) }?;
@@ -542,7 +546,7 @@ fn find_region<'a>(note: Note<'a>, name: &str) -> Option<ShmRegion<'a>> {
 
 fn check_type<T: Message>(r: &ShmRegion<'_>) -> Result<()> {
     if r.type_id != T::TYPE_ID || r.elem_size as usize != std::mem::size_of::<T>() {
-        return Err(proto::Error::Mismatch.into());
+        return Err(Error::WrongEndpoint);
     }
     Ok(())
 }
@@ -868,7 +872,7 @@ impl<T: Message> RingTx<T> {
         }
         Ok(())
     }
-    /// Publish one message and wake the reader if it sleeps. `Err(Proto(Full))`: no room
+    /// Publish one message and wake the reader if it sleeps. `Err(Shm(Full))`: no room
     /// (counted in [`RingTx::dropped`]).
     pub fn send(&mut self, value: &T) -> Result<()> {
         self.session.check()?;
@@ -941,7 +945,7 @@ impl<T: Message> Block<T> {
     pub fn write(&mut self, value: &T) -> Result<()> {
         self.session.check()?;
         if self.writer != Writer::Linux {
-            return Err(proto::Error::Invalid.into());
+            return Err(Error::NotWritable);
         }
         unsafe {
             self.inner.write(value);
@@ -960,7 +964,7 @@ impl<T: Message> Block<T> {
     pub unsafe fn begin_write(&mut self) -> Result<shm::BlockWriter<'_, T>> {
         self.session.check()?;
         if self.writer == Writer::Rp1 {
-            return Err(proto::Error::Invalid.into());
+            return Err(Error::NotWritable);
         }
         if self.writer == Writer::Both && self.inner.sequence() & 1 != 0 {
             return Err(Error::Busy);
@@ -981,7 +985,7 @@ impl<T: Message> Block<T> {
     pub unsafe fn reclaim(&mut self) -> Result<()> {
         self.session.check()?;
         if self.writer == Writer::Rp1 {
-            return Err(proto::Error::Invalid.into());
+            return Err(Error::NotWritable);
         }
         if self.inner.sequence() & 1 == 0 {
             return Ok(());
@@ -1294,10 +1298,7 @@ mod tests {
         assert!(matches!(fw.ring_tx::<u32>("y"), Err(Error::Unknown)));
         // `x` passes the note and fails only for want of its UIO node on this host.
         assert!(matches!(fw.ring_tx::<u32>("x"), Err(Error::Io(_))));
-        assert!(matches!(
-            fw.ring_rx::<u32>("x"),
-            Err(Error::Proto(proto::Error::Mismatch))
-        ));
+        assert!(matches!(fw.ring_rx::<u32>("x"), Err(Error::WrongEndpoint)));
     }
 
     #[test]

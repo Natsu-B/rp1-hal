@@ -160,10 +160,10 @@ impl Require {
     }
 }
 fn word(b: &[u8], p: usize) -> Result<u32> {
-    note::u32_at(b, p).map_err(|_| "truncated ELF".into())
+    note::u32_at(b, p).ok_or_else(|| "truncated ELF".into())
 }
 fn short(b: &[u8], p: usize) -> Result<u16> {
-    note::u16_at(b, p).map_err(|_| "truncated ELF".into())
+    note::u16_at(b, p).ok_or_else(|| "truncated ELF".into())
 }
 fn within(base: u64, len: u64, start: u64, end: u64) -> bool {
     base >= start && base.checked_add(len).is_some_and(|e| e <= end)
@@ -171,7 +171,7 @@ fn within(base: u64, len: u64, start: u64, end: u64) -> bool {
 
 pub fn descriptor(bytes: &[u8]) -> Result<&[u8]> {
     let desc = note::descriptor(bytes).map_err(|e| match e {
-        rp1_proto::Error::Unsupported => format!(
+        note::Error::Unsupported => format!(
             "unsupported RP1 note: ELF type {:#x}, descriptor version {}; this cargo-rp1 reads \
              type {:#x}, version {}: rebuild the firmware with this tree",
             note::u32_at(bytes, 8).unwrap_or_default(),
@@ -181,13 +181,7 @@ pub fn descriptor(bytes: &[u8]) -> Result<&[u8]> {
         ),
         _ => "invalid ELF note envelope/length/padding".into(),
     })?;
-    Note::parse(desc).map_err(|e| match e {
-        rp1_proto::Error::Missing(kind) => format!(
-            "invalid note: the mandatory {} record is missing",
-            u16::try_from(kind).map_or("unknown", note::record_name)
-        ),
-        e => format!("invalid note: {e:?}"),
-    })?;
+    Note::parse(desc).map_err(|e| format!("invalid note: {e}"))?;
     Ok(desc)
 }
 /// Arguments of `cargo rp1 check`.
@@ -618,8 +612,7 @@ pub fn check_instructions(
                 start,
                 start.checked_add(section.size())?,
             ) {
-                return note::u32_at(section.data().ok()?, (u64::from(address) - start) as usize)
-                    .ok();
+                return note::u32_at(section.data().ok()?, (u64::from(address) - start) as usize);
             }
         }
         None

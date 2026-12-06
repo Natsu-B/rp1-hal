@@ -3,8 +3,8 @@
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 #[cfg(feature = "spi")]
 use rp1_hal::fugit::RateExtU32;
+use rp1_link::Error;
 use rp1_link::{Block, OpenError, Progress, RingRx, RingTx, flush_window};
-use rp1_proto::Error;
 use rp1_rt::{Proc0, Proc1, entry, interrupt, shared, sync::Spsc};
 rp1_rt::bind!();
 
@@ -230,7 +230,8 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
         match init.try_open() {
             Ok(endpoints) => break endpoints,
             Err(OpenError::NotReady(pending)) => init = pending,
-            Err(OpenError::Reset) => panic!("SHM window lost"),
+            Err(OpenError::LinkLost) => panic!("SHM window lost"),
+            Err(OpenError::UnknownStatus(status)) => panic!("SHM status {status:#x}"),
             Err(OpenError::Attach(error)) => panic!("SHM attach: {error}"),
             Err(OpenError::Rejected(error)) => panic!("SHM startup rejected: {error:?}"),
         }

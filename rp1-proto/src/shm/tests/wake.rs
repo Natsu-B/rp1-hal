@@ -5,10 +5,9 @@ use super::{
     model::{Path, Sched, explore},
 };
 use crate::{
-    Error,
     note::{ShmKind, ShmRegion, Writer},
     shm::{
-        CONTROL_SIZE, HEAD, Header, HeaderInit, Overflow, RingRx, RingTx, TAIL,
+        CONTROL_SIZE, HEAD, Header, HeaderError, HeaderInit, Overflow, RingRx, RingTx, TAIL,
         access::{ld, st},
         wake::*,
     },
@@ -28,7 +27,7 @@ fn session_header_binds_note_epoch_generation_and_caps() {
     assert_eq!(unsafe { ld(base, 12) }, 1);
     assert_eq!(
         unsafe { Header::open(base, &hash, session, LATCHED_WAKE) }.err(),
-        Some(Error::NotReady)
+        Some(HeaderError::NotPublished)
     );
     assert_eq!(
         unsafe { init.publish(link, &[], &hash, 7, LATCHED_WAKE, || Ok(())) },
@@ -37,19 +36,25 @@ fn session_header_binds_note_epoch_generation_and_caps() {
     let header = unsafe { Header::open(base, &hash, session, LATCHED_WAKE) }.unwrap();
     assert_eq!(header.regions(), 0);
     assert_eq!(header.session(), Ok(session));
-    for (digest, expected, caps) in [
-        ([6; 32], session, LATCHED_WAKE),
+    for (digest, expected, caps, error) in [
+        ([6; 32], session, LATCHED_WAKE, HeaderError::OtherFirmware),
         (
             hash,
             Session::new(epoch.word() + 2, 2).unwrap(),
             LATCHED_WAKE,
+            HeaderError::OtherSession,
         ),
-        (hash, Session::new(epoch.word(), 4).unwrap(), LATCHED_WAKE),
-        (hash, session, 0),
+        (
+            hash,
+            Session::new(epoch.word(), 4).unwrap(),
+            LATCHED_WAKE,
+            HeaderError::OtherSession,
+        ),
+        (hash, session, 0, HeaderError::OtherFirmware),
     ] {
         assert_eq!(
             unsafe { Header::open(base, &digest, expected, caps) }.err(),
-            Some(Error::Mismatch)
+            Some(error)
         );
     }
     let _replacement = unsafe { HeaderInit::begin(base, epoch) }.unwrap();

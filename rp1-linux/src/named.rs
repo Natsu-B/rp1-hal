@@ -66,7 +66,7 @@ fn pair<'a, Tx: Message, Rx: Message>(
         .filter_map(std::result::Result::ok)
         .filter(|r| r.kind == RPC)
     {
-        is_rpc |= rpc_name(record.value).map_err(|_| proto::Error::Mismatch)? == name;
+        is_rpc |= rpc_name(record.value)? == name;
     }
     if rpc != is_rpc {
         return Err(Error::Unknown);
@@ -76,14 +76,14 @@ fn pair<'a, Tx: Message, Rx: Message>(
     let (down, up) = match (down, up) {
         (Some(down), Some(up)) => (down, up),
         (None, None) if !rpc => return Err(Error::Unknown),
-        _ => return Err(proto::Error::Mismatch.into()),
+        _ => return Err(Error::WrongEndpoint),
     };
     if down.kind != ShmKind::RingToRp1
         || up.kind != ShmKind::RingToLinux
         || down.core != up.core
         || (rpc && (down.depth != up.depth || down.overwrite || up.overwrite))
     {
-        return Err(proto::Error::Mismatch.into());
+        return Err(Error::WrongEndpoint);
     }
     check_type::<Tx>(&down)?;
     check_type::<Rx>(&up)?;

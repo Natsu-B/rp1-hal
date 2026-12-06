@@ -66,7 +66,7 @@ impl<T: Message> RingTx<T, HostIrq> {
         self.notify.check(Token(())).map_err(WaitError::Link)?;
         if self.ring.writable() != 0 {
             if let Some(ticket) = &mut self.notify.credit {
-                ticket.acknowledge_and_cancel().map_err(reset)?;
+                ticket.acknowledge_and_cancel().map_err(link_lost)?;
             }
             return Ok(());
         }
@@ -131,7 +131,7 @@ fn wait(
         }
     });
     let cleanup = if prepared {
-        ticket.cancel().map_err(reset).map(|_| ())
+        ticket.cancel().map_err(link_lost).map(|_| ())
     } else {
         Ok(())
     };
@@ -145,28 +145,28 @@ fn probe(
     final_probe: bool,
     checked_events: u32,
 ) -> Result<bool, WaitError> {
-    ticket.check_live().map_err(reset)?;
+    ticket.check_live().map_err(link_lost)?;
     if !*prepared {
         if ready() {
-            ticket.acknowledge_and_cancel().map_err(reset)?;
+            ticket.acknowledge_and_cancel().map_err(link_lost)?;
             return Ok(true);
         }
-        ticket.arm().map_err(reset)?;
+        ticket.arm().map_err(link_lost)?;
         *prepared = true;
     }
     if !ready() {
         return Ok(false);
     }
     rp1_proto::barrier();
-    ticket.acknowledge_and_cancel().map_err(reset)?;
+    ticket.acknowledge_and_cancel().map_err(link_lost)?;
     if final_probe && doorbell_events() == checked_events {
         return Err(WaitError::NotifyLost);
     }
     Ok(true)
 }
 
-fn reset(_: SessionError) -> WaitError {
-    WaitError::Link(Error::Reset)
+fn link_lost(_: SessionError) -> WaitError {
+    WaitError::Link(Error::LinkLost)
 }
 
 mod sealed {
@@ -201,7 +201,7 @@ impl<Req: Message, Rep: Message, const PIN: u8, const CORE: u8> sealed::Ready
 {
     fn ready(&self) -> Result<bool, Error> {
         if self.failed {
-            return Err(Error::Reset);
+            return Err(Error::LinkLost);
         }
         if self.reply_requested && self.tx.notify.reply_wake_ready(&self.tx.ring)? {
             return Ok(true);

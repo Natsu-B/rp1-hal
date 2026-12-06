@@ -1,7 +1,8 @@
 //! SeqLock blocks: one value shared by a declared writer, read word by word.
+use super::Error;
 use super::access::{aligned, copy_to_mapping, ld, read_value, st};
 use super::block_size;
-use crate::{Error, Message, barrier};
+use crate::{Message, barrier};
 use core::{marker::PhantomData, mem::size_of, ptr};
 
 /// A SeqLock-protected block (protocol.md §5): `seq` u32, `flags` u32, then `T`.
@@ -20,7 +21,7 @@ impl<T: Message> Block<T> {
     /// stays valid and is accessed only through volatile operations.
     pub unsafe fn attach(base: *mut u8, len: usize) -> Result<Self, Error> {
         if !aligned(base) || len < block_size(size_of::<T>()) {
-            return Err(Error::Invalid);
+            return Err(Error::Layout);
         }
         Ok(Self {
             base,
@@ -56,7 +57,7 @@ impl<T: Message> Block<T> {
     pub fn sequence(&self) -> u32 {
         unsafe { ld(self.base, 0) }
     }
-    /// Reader: copy the whole value; `Err(NotReady)` if a write was in progress or overlapped.
+    /// Reader: copy the whole value; `Err(Retry)` if a write was in progress or overlapped.
     pub fn read(&self) -> Result<T, Error> {
         self.read_with(|r| unsafe { read_value::<T>(r.block.base.wrapping_add(8)) })
     }
@@ -64,13 +65,13 @@ impl<T: Message> Block<T> {
     pub fn read_with<R>(&self, f: impl FnOnce(&BlockReader<'_, T>) -> R) -> Result<R, Error> {
         let seq = unsafe { ld(self.base, 0) };
         if seq & 1 != 0 {
-            return Err(Error::NotReady);
+            return Err(Error::Retry);
         }
         barrier();
         let r = f(&BlockReader { block: self });
         barrier();
         if unsafe { ld(self.base, 0) } != seq {
-            return Err(Error::NotReady);
+            return Err(Error::Retry);
         }
         Ok(r)
     }
@@ -95,7 +96,7 @@ impl<T: Message> BlockWriter<'_, T> {
             .checked_add(words.len())
             .is_none_or(|end| end > Block::<T>::WORDS)
         {
-            return Err(Error::Invalid);
+            return Err(Error::OutOfBounds);
         }
         let d = self.data();
         for (i, w) in words.iter().enumerate() {
@@ -114,7 +115,7 @@ impl<T: Message> BlockWriter<'_, T> {
             .checked_add(count)
             .is_none_or(|end| end > Block::<T>::WORDS)
         {
-            return Err(Error::Invalid);
+            return Err(Error::OutOfBounds);
         }
         let d = self.data();
         for i in at..at + count {
@@ -146,7 +147,7 @@ pub struct BlockReader<'a, T> {
 impl<T: Message> BlockReader<'_, T> {
     pub fn read_word(&self, at: usize) -> Result<u32, Error> {
         if at >= Block::<T>::WORDS {
-            return Err(Error::Invalid);
+            return Err(Error::OutOfBounds);
         }
         Ok(unsafe { ld(self.block.base, 8 + at * 4) })
     }
@@ -156,7 +157,7 @@ impl<T: Message> BlockReader<'_, T> {
             .checked_add(out.len())
             .is_none_or(|end| end > Block::<T>::WORDS)
         {
-            return Err(Error::Invalid);
+            return Err(Error::OutOfBounds);
         }
         for (i, word) in out.iter_mut().enumerate() {
             *word = unsafe { ld(self.block.base, 8 + (at + i) * 4) };

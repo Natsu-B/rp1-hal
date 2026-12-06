@@ -165,16 +165,16 @@ impl Profile {
         let generation = page.read(link::SHM_GENERATION);
         self.startup_peer(page, epoch, request)?;
         if status != link::SHM_READY {
-            return Err(rejection(status, seq, request).unwrap_or(proto::Error::Mismatch.into()));
+            return Err(rejection(status, seq, request).unwrap_or(Error::Protocol));
         }
         request
             .check_result(epoch.word(), seq, caps, self.config.offered_caps)
             .map_err(|error| match error {
-                SessionError::NotReady => Error::from(proto::Error::Mismatch),
+                SessionError::NotReady => Error::Protocol,
                 error => Error::from(error),
             })?;
         if caps != page.read(mailbox::REQUIRED_CAPS) {
-            return Err(proto::Error::Mismatch.into());
+            return Err(Error::Protocol);
         }
         let scope = wake::Session::new(epoch.word(), generation)?;
         self.check_startup_peer(page, epoch)?;

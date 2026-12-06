@@ -23,8 +23,8 @@ pub use channel::Channel;
 pub use ring::{RingRx, RingTx};
 pub use rp1_hal::platform::{EnableError, StartupEnableError};
 pub use rp1_proto::{
-    Error, Message,
-    shm::{Block, BlockReader, BlockWriter, Overflow, Progress},
+    Message,
+    shm::{Block, BlockReader, BlockWriter, Error, Overflow, Progress},
 };
 pub use rpc::Server;
 pub use wait::{WaitError, Waitable, wait_any};
@@ -35,11 +35,14 @@ pub enum OpenError<Init> {
     /// Linux has yet to request publication or the reservation is still being initialized.
     NotReady(Init),
     /// PERSTn took the window away. Reload RP1 to recover.
-    Reset,
+    LinkLost,
     /// The startup owner committed this rejection, including its request deadline. The token
     /// is spent.
     Rejected(rp1_proto::wake::StartupError),
-    /// An unknown status or a failed endpoint attachment. The token is spent.
+    /// `SHM_STATUS` holds a value this build does not know: proc0 runs another build of the
+    /// link. The token is spent.
+    UnknownStatus(u32),
+    /// An endpoint did not attach (see [`Error`]). The token is spent.
     Attach(Error),
 }
 

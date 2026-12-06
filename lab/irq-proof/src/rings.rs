@@ -176,7 +176,7 @@ impl Ticks {
             .send(&irq_message::message(self.sent, self.generation))
         {
             Ok(()) => self.sent += 1,
-            Err(rp1_proto::Error::Full) => self.full += 1,
+            Err(rp1_link::Error::Full) => self.full += 1,
             Err(_) => self.errors += 1,
         }
     }

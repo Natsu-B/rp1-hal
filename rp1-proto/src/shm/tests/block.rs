@@ -1,6 +1,6 @@
 //! SeqLock blocks.
 use super::mem;
-use crate::Error;
+use crate::shm::Error;
 use crate::shm::access::ld;
 use crate::shm::*;
 
@@ -16,7 +16,7 @@ fn read_and_write_block() {
         let mut s = unsafe { w.begin_write() };
         s.fill(0, 5, |i| i as u32 * 10).unwrap();
         assert!(s.write_words(4, &[1, 2]).is_err());
-        assert_eq!(r.read(), Err(Error::NotReady));
+        assert_eq!(r.read(), Err(Error::Retry));
     }
     let mut out = [0; 3];
     r.read_with(|x| x.read_words(2, &mut out)).unwrap().unwrap();

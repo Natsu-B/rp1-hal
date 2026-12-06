@@ -17,6 +17,7 @@
 //! (feature `unstable-latest`) in `latest`.
 mod access;
 mod block;
+mod error;
 mod header;
 #[cfg(any(test, feature = "unstable-latest"))]
 mod latest;
@@ -27,6 +28,7 @@ pub mod wake;
 
 pub use access::{copy_from_mapping, copy_to_mapping};
 pub use block::{Block, BlockReader, BlockWriter};
+pub use error::{Error, HeaderError};
 pub use header::{Header, HeaderInit};
 #[cfg(any(test, feature = "unstable-latest"))]
 pub use latest::{

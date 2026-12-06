@@ -1,6 +1,6 @@
 //! The CPU ring paths: full, wrap, resume, batches, generated payloads, invalid attachments.
 use super::mem;
-use crate::Error;
+
 use crate::shm::access::{ld, st};
 use crate::shm::*;
 extern crate std;

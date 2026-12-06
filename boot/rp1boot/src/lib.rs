@@ -37,15 +37,16 @@ pub fn verify_bundle<'a>(
         ));
     }
     let token = bundle::find_token(bootargs).map_err(|e| match e {
-        rp1_proto::Error::Mismatch => String::from("bootargs carry more than one rp1.bundle="),
+        bundle::Error::RepeatedToken => String::from("bootargs carry more than one rp1.bundle="),
         _ => String::from(
             "bootargs have no rp1.bundle= token: the generated cmdline.txt was not used",
         ),
     })?;
-    let b = Bundle::parse(bytes).map_err(|_| {
-        String::from(
+    let b = Bundle::parse(bytes).map_err(|e| match e {
+        bundle::Error::NotBundle => String::from(
             "the initrd range is not an rp1 bundle: config.txt must load rp1-bundle.img as initramfs",
-        )
+        ),
+        e => format!("the initrd range holds an invalid rp1 bundle: {e}"),
     })?;
     let id = sha256(b.header());
     let want = bundle::id_hex(&id);
@@ -136,10 +137,8 @@ impl<'a> Elf<'a> {
     pub fn rp1_note(&self) -> Result<rp1_proto::note::Note<'a>> {
         use rp1_proto::note;
         let desc = note::descriptor(self.section(".note.rp1")?)
-            .map_err(|_| String::from("bad .note.rp1 envelope"))?;
-        note::Note::parse(desc).map_err(|e| {
-            format!("invalid .note.rp1 ({e}): CRC, version or an unknown critical record")
-        })
+            .map_err(|e| format!("bad .note.rp1: {e}"))?;
+        note::Note::parse(desc).map_err(|e| format!("invalid .note.rp1: {e}"))
     }
     /// The PT_LOAD segments laid out by physical address in `[base, base + max)`, zero-filled
     /// to `p_memsz`; overlapping segments are rejected. Returns the image from `base`.
@@ -446,6 +445,8 @@ mod tests {
         let e = verify_bundle(&bad, &args, sha).err().unwrap();
         assert!(e.contains("kernel") && e.contains("corrupted"), "{e}");
         let e = verify_bundle(&b[..100], &args, sha).err().unwrap();
+        assert!(e.contains("invalid rp1 bundle"), "{e}");
+        let e = verify_bundle(&[0; 100], &args, sha).err().unwrap();
         assert!(e.contains("not an rp1 bundle"), "{e}");
     }
 

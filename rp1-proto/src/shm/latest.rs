@@ -10,8 +10,9 @@
 //! reuse follows an intervening commit, and the time limit rules out a full sequence wrap.
 //! The host model checks the protocol under these assumptions. Ordering and access width
 //! on the actual mappings still need hardware verification.
+use super::Error;
 use super::access::{aligned, copy_from_mapping, copy_to_mapping, ld, read_value, st};
-use crate::{Error, Message, barrier};
+use crate::{Message, barrier};
 use core::{marker::PhantomData, mem::size_of, num::NonZeroU64, ptr, time::Duration};
 
 /// `seq`, the commit word. 0 = never written, all ones = no memory answered.
@@ -57,7 +58,7 @@ fn check_region<T>(base: *const u8, len: usize) -> Result<(), Error> {
     if aligned(base) && size != 0 && size <= LATEST_MAX && len >= latest_size(size) {
         Ok(())
     } else {
-        Err(Error::Invalid)
+        Err(Error::Layout)
     }
 }
 
@@ -74,7 +75,7 @@ impl<T: Message> LatestTx<T> {
     /// every publication of this handle carries it.
     ///
     /// Reading `seq` back through the writer's own window also makes the posted stores of a
-    /// writer that died land before the first store of this one. `Err(Reset)` if it reads all
+    /// writer that died land before the first store of this one. `Err(LinkLost)` if it reads all
     /// ones: the window is gone.
     ///
     /// # Safety
@@ -91,7 +92,7 @@ impl<T: Message> LatestTx<T> {
         check_region::<T>(base, len)?;
         let seq = unsafe { ld(base, SEQ) };
         if seq == ALL_ONES {
-            return Err(Error::Reset);
+            return Err(Error::LinkLost);
         }
         Ok(Self {
             base,
@@ -166,7 +167,7 @@ unsafe impl<T> Send for LatestRx<T> {}
 impl<T: Message> LatestRx<T> {
     const TRIES: u32 = 3;
 
-    /// `now` is the clock later reads use, see [`Self::read`]. `Err(Reset)` if `seq` reads all
+    /// `now` is the clock later reads use, see [`Self::read`]. `Err(LinkLost)` if `seq` reads all
     /// ones.
     ///
     /// # Safety
@@ -188,7 +189,7 @@ impl<T: Message> LatestRx<T> {
         let start = now();
         let seq = unsafe { ld(base, SEQ) };
         if seq == ALL_ONES {
-            return Err(Error::Reset);
+            return Err(Error::LinkLost);
         }
         // The value already there may be arbitrarily old, but any later one was published
         // after `start`: keep the observed `seq` as the last one seen.

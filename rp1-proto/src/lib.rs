@@ -139,28 +139,6 @@ unsafe impl<T: Message, const N: usize> Message for [T; N] {
     const TYPE_ID: u64 = T::TYPE_ID.wrapping_mul(0x100_0000_01b3) ^ N as u64;
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
-    Full,
-    Lost(u32),
-    Corrupt,
-    Invalid,
-    Reset,
-    NotReady,
-    Mismatch,
-    /// A NOTE lacks the mandatory record of this `u16` kind. Widened to `Lost`'s payload: a
-    /// second payload shape makes every `Result<_, Error>` on the firmware hot paths larger.
-    Missing(u32),
-    /// A NOTE envelope type or descriptor version this build does not read.
-    Unsupported,
-}
-impl core::fmt::Display for Error {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-impl core::error::Error for Error {}
-
 /// Stable ownership IDs; do not renumber.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u16)]

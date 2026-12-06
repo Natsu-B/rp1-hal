@@ -1,9 +1,10 @@
 //! The DDR region header: RP1 initializes and publishes it, Linux opens and checks it.
 use super::HEADER_SIZE;
+use super::HeaderError;
 use super::access::{aligned, ld, st};
 use super::wake::Words;
 use crate::{
-    Error, barrier,
+    barrier,
     note::{ShmKind, ShmRegion},
     wake::{self, BootEpoch, Session, SessionError, StartupError},
 };
@@ -139,6 +140,7 @@ pub struct Header {
 unsafe impl Send for Header {}
 impl Header {
     /// Open a published header and match the NOTE hash, committed session and capabilities.
+    /// [`HeaderError`] says which of them failed.
     ///
     /// # Safety
     /// The base stays a readable aligned 64-byte mapping. The caller verifies the
@@ -148,9 +150,9 @@ impl Header {
         note_sha256: &[u8; 32],
         session: Session,
         accepted_caps: u32,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, HeaderError> {
         if !aligned(base) {
-            return Err(Error::Invalid);
+            return Err(HeaderError::Misaligned);
         }
         let generation = unsafe { ld(base, 12) };
         barrier();
@@ -164,22 +166,22 @@ impl Header {
             || magic != MAGIC
             || unsafe { ld(base, 8) } != ((HEADER_SIZE as u32) << 16) | VERSION
         {
-            return Err(Error::NotReady);
+            return Err(HeaderError::NotPublished);
         }
         for (i, w) in note_sha256.as_chunks::<4>().0.iter().enumerate() {
             if unsafe { ld(base, 16 + i * 4) }.to_le_bytes() != *w {
-                return Err(Error::Mismatch);
+                return Err(HeaderError::OtherFirmware);
             }
         }
-        if generation != session.generation()
-            || unsafe { ld(base, 60) } != accepted_caps
-            || accepted_caps & !wake::KNOWN_CAPS != 0
-        {
-            return Err(Error::Mismatch);
+        if unsafe { ld(base, 60) } != accepted_caps || accepted_caps & !wake::KNOWN_CAPS != 0 {
+            return Err(HeaderError::OtherFirmware);
+        }
+        if generation != session.generation() {
+            return Err(HeaderError::OtherSession);
         }
         let header = Self { base, session };
         barrier();
-        header.session().map_err(|_| Error::Mismatch)?;
+        header.session().map_err(|_| HeaderError::OtherSession)?;
         Ok(header)
     }
 

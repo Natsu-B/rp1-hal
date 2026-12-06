@@ -4,8 +4,7 @@ use rp1_build::{
     wire,
 };
 use rp1_proto::{
-    Error,
-    note::{self, Note, ShmArea, ShmRegion},
+    note::{self, Error, Note, ShmArea, ShmRegion},
     wake::{CREDIT_WAKE, IRQ_STARTUP_CAPS, LATCHED_WAKE, STARTUP_WAKE, mailbox},
 };
 
@@ -96,7 +95,9 @@ fn a_missing_shm_area_is_named() {
     reseal(&mut without);
     assert_eq!(
         Note::parse(&without).err(),
-        Some(Error::Missing(note::SHM_AREA.into()))
+        Some(Error::Missing {
+            kind: note::SHM_AREA
+        })
     );
 }
 
@@ -126,25 +127,33 @@ fn malformed_wake_record_and_stale_layout_are_rejected() {
     let wake = offset(note::LINK_WAKE);
     let region = offset(note::SHM_REGION);
     let route = offset(note::LINK) + 9;
+    let record = Error::Record {
+        kind: note::LINK_WAKE,
+    };
+    let conflict = |with| Error::Conflict {
+        kind: note::LINK_WAKE,
+        with,
+    };
     for (at, byte, error) in [
-        (wake - 8, 0x29, Error::Mismatch), // unknown critical TLV and missing LINK_WAKE
-        (wake - 6, 0, Error::Invalid),     // non-critical
-        (wake, 2, Error::Invalid),         // unknown wake ABI
-        (wake + 2, 0x80, Error::Invalid),  // mailbox overlaps status
-        (wake + 4, 32, Error::Invalid),    // mailbox truncated
-        (wake + 6, 0, Error::Mismatch),    // wrong vector owner
-        (wake + 7, 27, Error::Mismatch),   // collides with the data force
-        (wake + 7, 25, Error::Mismatch),   // no claim for the new pin
-        (wake + 8, 0x17, Error::Mismatch), // required capability absent
-        (wake + 8, 0x80, Error::Mismatch), // unknown required capability
-        (wake + 12, 0, Error::Mismatch),   // promised capabilities absent
-        (route, 58, Error::Mismatch),      // wrong MSI-X vector
+        // Unknown critical TLV (and missing LINK_WAKE).
+        (wake - 8, 0x29, Error::UnknownCritical { kind: 0x29 }),
+        (wake - 6, 0, record),                     // non-critical
+        (wake, 2, record),                         // unknown wake ABI
+        (wake + 2, 0x80, record),                  // mailbox overlaps status
+        (wake + 4, 32, record),                    // mailbox truncated
+        (wake + 6, 0, conflict(note::LINK)),       // wrong vector owner
+        (wake + 7, 27, conflict(note::LINK)),      // collides with the data force
+        (wake + 7, 25, conflict(note::OWNERSHIP)), // no claim for the new pin
+        (wake + 8, 0x17, record),                  // required capability absent
+        (wake + 8, 0x80, record),                  // unknown required capability
+        (wake + 12, 0, record),                    // promised capabilities absent
+        (route, 58, conflict(note::LINK)),         // wrong MSI-X vector
     ] {
         let mut changed = a.note.clone();
         changed[at] = byte;
         assert_eq!(
             Note::parse(&changed).err(),
-            Some(Error::Invalid),
+            Some(Error::Header),
             "CRC at {at}"
         );
         reseal(&mut changed);
@@ -155,12 +164,23 @@ fn malformed_wake_record_and_stale_layout_are_rejected() {
     overlaps_mailbox[region + 16..region + 18]
         .copy_from_slice(&(mailbox::START as u16).to_le_bytes());
     reseal(&mut overlaps_mailbox);
-    assert_eq!(Note::parse(&overlaps_mailbox).err(), Some(Error::Invalid));
+    assert_eq!(
+        Note::parse(&overlaps_mailbox).err(),
+        Some(Error::Conflict {
+            kind: note::SHM_REGION,
+            with: note::LINK_WAKE
+        })
+    );
 
     let mut duplicate = a.note.clone();
     duplicate.extend_from_slice(&a.note[wake - 8..wake + note::LinkWake::LEN]);
     reseal(&mut duplicate);
-    assert_eq!(Note::parse(&duplicate).err(), Some(Error::Invalid));
+    assert_eq!(
+        Note::parse(&duplicate).err(),
+        Some(Error::Duplicate {
+            kind: note::LINK_WAKE
+        })
+    );
 
     let mut changed = a.note.clone();
     changed[offset(note::SHM_AREA) + 12..offset(note::SHM_AREA) + 14]
@@ -172,7 +192,13 @@ fn malformed_wake_record_and_stale_layout_are_rejected() {
         0x180
     );
     reseal(&mut changed);
-    assert_eq!(Note::parse(&changed).err(), Some(Error::Invalid));
+    assert_eq!(
+        Note::parse(&changed).err(),
+        Some(Error::Conflict {
+            kind: note::SHM_AREA,
+            with: note::LINK_WAKE
+        })
+    );
 }
 
 #[test]
@@ -208,7 +234,13 @@ fn no_link_builds_and_reserves_status_without_wake() {
         assert_eq!(cores[core / 4 - 1].heartbeat_ms, Some(100));
         status_only[link + core + 1] = rp1_proto::irq::VECTOR as u8;
         reseal(&mut status_only);
-        assert_eq!(Note::parse(&status_only).err(), Some(Error::Mismatch));
+        assert_eq!(
+            Note::parse(&status_only).err(),
+            Some(Error::Conflict {
+                kind: note::LINK,
+                with: note::LINK_WAKE
+            })
+        );
     }
 
     let mut truncated = a.note;
@@ -216,7 +248,12 @@ fn no_link_builds_and_reserves_status_without_wake() {
     // SHM_AREA alone is valid. The no-link descriptor requires space for status overall.
     ShmArea::parse(&truncated[end - 12..end - 12 + note::SHM_AREA_LEN]).unwrap();
     reseal(&mut truncated);
-    assert_eq!(Note::parse(&truncated).err(), Some(Error::Invalid));
+    assert_eq!(
+        Note::parse(&truncated).err(),
+        Some(Error::Record {
+            kind: note::SHM_AREA
+        })
+    );
 }
 
 #[test]

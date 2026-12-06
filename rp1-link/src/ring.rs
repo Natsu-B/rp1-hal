@@ -1,7 +1,7 @@
 //! Ring endpoints with their notification built in.
 //!
 //! Every call that would touch the shm window first reads the window status from the link
-//! page (one local load) and returns [`Error::Reset`] without any window access once PERSTn has
+//! page (one local load) and returns [`Error::LinkLost`] without any window access once PERSTn has
 //! taken the window away. This is best effort on proc0, whose PERSTn handler can preempt the
 //! call after the check (as with [`crate::flush_window`]); the mapping belongs to the current
 //! cold boot.
@@ -10,17 +10,17 @@ use crate::{
     notify::{Notify, Poll, Wake, sealed::Token},
 };
 use rp1_proto::{
-    Error, Message, link,
-    shm::{self, Progress},
+    Message, link,
+    shm::{self, Error, Progress},
 };
 
-/// Err(Reset) unless the window is Ready.
+/// Err(LinkLost) unless the window is Ready.
 #[inline(always)]
 pub(crate) fn window_ready() -> Result<(), Error> {
     if generated::read_status() == link::SHM_READY {
         Ok(())
     } else {
-        Err(Error::Reset)
+        Err(Error::LinkLost)
     }
 }
 
@@ -160,7 +160,7 @@ impl<T: Message, W: Wake> RingRx<T, W> {
 
     /// Publish credit for the slots consumed since `before`, also after a failed call that
     /// consumed a prefix. Crediting fails only when the session is gone, and then its
-    /// [`Error::Reset`] replaces the call's own error.
+    /// [`Error::LinkLost`] replaces the call's own error.
     #[inline(always)]
     fn publish_credit(&mut self, before: u32) -> Result<(), Error> {
         if self.ring.tail() != before {
@@ -427,15 +427,18 @@ mod tests {
             let before = (memory.data.0, memory.ctrl.0);
             fake::set(STATUS, status);
             fake::take();
-            assert_eq!(tx.send(&[1; 4]), Err(Error::Reset));
-            assert_eq!(tx.send_slice(&[[1; 4]]), Err(Error::Reset));
-            assert_eq!(tx.push(&[1; 4]), Err(Error::Reset));
-            assert_eq!(tx.push_slice(&[[1; 4]]), Err(Error::Reset));
-            assert_eq!(tx.push_with(1, |_, _| panic!("filled")), Err(Error::Reset));
-            assert_eq!(tx.flush(), Err(Error::Reset));
-            assert_eq!(rx.recv(), Err(Error::Reset));
-            assert_eq!(rx.recv_into(&mut [[0; 4]; 2]), Err(Error::Reset));
-            assert_eq!(rx.drain(4, |_| panic!("drained")), Err(Error::Reset));
+            assert_eq!(tx.send(&[1; 4]), Err(Error::LinkLost));
+            assert_eq!(tx.send_slice(&[[1; 4]]), Err(Error::LinkLost));
+            assert_eq!(tx.push(&[1; 4]), Err(Error::LinkLost));
+            assert_eq!(tx.push_slice(&[[1; 4]]), Err(Error::LinkLost));
+            assert_eq!(
+                tx.push_with(1, |_, _| panic!("filled")),
+                Err(Error::LinkLost)
+            );
+            assert_eq!(tx.flush(), Err(Error::LinkLost));
+            assert_eq!(rx.recv(), Err(Error::LinkLost));
+            assert_eq!(rx.recv_into(&mut [[0; 4]; 2]), Err(Error::LinkLost));
+            assert_eq!(rx.drain(4, |_| panic!("drained")), Err(Error::LinkLost));
             assert_eq!((memory.data.0, memory.ctrl.0), before);
             assert_eq!(fake::take(), []);
         }

@@ -25,7 +25,7 @@ fn pair_names_and_kinds_are_checked_before_uio() {
     }
     assert!(matches!(
         pair::<u32, u64>(note, "ping", true),
-        Err(Error::Proto(proto::Error::Mismatch))
+        Err(Error::WrongEndpoint)
     ));
 }
 

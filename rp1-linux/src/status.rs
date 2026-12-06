@@ -1,8 +1,8 @@
 //! The firmware's status words on the link page (`rp1_proto::status`), written by rp1-rt.
-use super::{Access, Error, Mapping, NOTE, Result};
+use super::{Access, Error, Mapping, NOTE, PeerDown, Result};
 pub use rp1_proto::status::{CoreState, PcieState, ScmiState};
 use rp1_proto::{
-    self as proto, barrier, link,
+    barrier, link,
     note::{LINK, Link, Note},
     status as s,
 };
@@ -80,7 +80,7 @@ impl Monitor {
 
     /// One read of the status words.
     ///
-    /// `Err(Proto(NotReady))` unless the ABI word matches and `EPOCH` is even and unchanged
+    /// `Err(NoStatus)` unless the ABI word matches and `EPOCH` is even and unchanged
     /// across the read (no firmware restart in between; never started looks the same).
     /// `Err(LinkDown)` when the ABI word reads all ones, `Err(Abi)` for a firmware with another
     /// version of this layout. The details of a
@@ -99,7 +99,7 @@ impl Monitor {
             return Err(Error::Abi { firmware });
         }
         if abi != s::ABI_VALUE || !epoch.is_multiple_of(2) {
-            return Err(proto::Error::NotReady.into());
+            return Err(Error::NoStatus);
         }
         let cores = [0, 1].map(|core| self.core(s::BLOCKS[core]));
         let shm = match read(link::SHM_STATUS) {
@@ -113,7 +113,7 @@ impl Monitor {
         let scmi = ScmiState::from_word(read(s::PLAT_SCMI));
         barrier();
         if read(s::EPOCH) != epoch {
-            return Err(proto::Error::NotReady.into());
+            return Err(Error::NoStatus);
         }
         Ok(Status {
             epoch,
@@ -157,7 +157,7 @@ impl Monitor {
     /// at its declared period is never reported stalled. A beat that is unchanged over a longer
     /// interval is read once more after `2 ×` that period: the 32-bit µs timer comes round to
     /// the same value every ~71.6 min. Without a declared heartbeat it returns after one read.
-    /// `Err(Reset)`: the firmware restarted in between.
+    /// `Err(PeerDown(Restarted))`: the firmware restarted in between.
     pub fn health(&self, window: Duration) -> Result<Health> {
         judge(
             self.heartbeat_ms,
@@ -187,7 +187,7 @@ fn judge(
         sleep(interval);
         let after = read()?;
         if after.epoch != before.epoch {
-            return Err(proto::Error::Reset.into());
+            return Err(Error::PeerDown(PeerDown::Restarted));
         }
         if let Some(down) = down(&after) {
             return Ok(down);
@@ -238,8 +238,7 @@ mod tests {
     #[test]
     fn status_needs_the_abi_and_an_even_epoch() {
         let m = monitor([None; 2]);
-        let not_ready =
-            |m: &Monitor| matches!(m.status(), Err(Error::Proto(proto::Error::NotReady)));
+        let not_ready = |m: &Monitor| matches!(m.status(), Err(Error::NoStatus));
         assert_eq!(m.status().unwrap().epoch, 6);
         m.link.write(s::EPOCH, 7);
         assert!(not_ready(&m));

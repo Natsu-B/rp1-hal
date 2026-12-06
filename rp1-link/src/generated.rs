@@ -78,11 +78,11 @@ fn open_with<I, T>(
 /// A status that is neither pending nor Ready, decoded from the word that was read.
 fn status_error<I>(status: u32) -> OpenError<I> {
     if status == link::SHM_WINDOW_LOST {
-        return OpenError::Reset;
+        return OpenError::LinkLost;
     }
     match StartupError::from_status(status) {
         Some(rejected) => OpenError::Rejected(rejected),
-        None => OpenError::Attach(Error::Invalid),
+        None => OpenError::UnknownStatus(status),
     }
 }
 
@@ -90,7 +90,8 @@ fn status_error<I>(status: u32) -> OpenError<I> {
 fn pending<I>(error: OpenError<I>) -> Result<I, OpenUntilError> {
     Err(OpenUntilError::Open(match error {
         OpenError::NotReady(init) => return Ok(init),
-        OpenError::Reset => OpenError::Reset,
+        OpenError::LinkLost => OpenError::LinkLost,
+        OpenError::UnknownStatus(status) => OpenError::UnknownStatus(status),
         OpenError::Rejected(rejected) => OpenError::Rejected(rejected),
         OpenError::Attach(error) => OpenError::Attach(error),
     }))
@@ -657,15 +658,15 @@ mod tests {
         let attach = || -> Result<(), Error> { panic!("attach without Ready") };
         assert!(matches!(
             open_with((), || link::SHM_WINDOW_LOST, attach),
-            Err(OpenError::Reset)
+            Err(OpenError::LinkLost)
         ));
         assert!(matches!(
             open_with((), || 2, attach),
-            Err(OpenError::Attach(Error::Invalid))
+            Err(OpenError::UnknownStatus(2))
         ));
         assert!(matches!(
             open_with((), || 0x12, attach),
-            Err(OpenError::Attach(Error::Invalid))
+            Err(OpenError::UnknownStatus(0x12))
         ));
     }
 
@@ -685,10 +686,10 @@ mod tests {
             || Ok(23),
         );
         assert_eq!(reads, 2);
-        assert!(matches!(result, Err(OpenError::Reset)));
+        assert!(matches!(result, Err(OpenError::LinkLost)));
         assert!(matches!(
-            open_with((), || link::SHM_READY, || Err::<(), _>(Error::Mismatch)),
-            Err(OpenError::Attach(Error::Mismatch))
+            open_with((), || link::SHM_READY, || Err::<(), _>(Error::Layout)),
+            Err(OpenError::Attach(Error::Layout))
         ));
     }
 }
@@ -1093,8 +1094,8 @@ mod startup_tests {
             ));
         }
         assert!(matches!(
-            open_with((), || link::SHM_READY, || Err::<(), _>(Error::Invalid)),
-            Err(OpenError::Attach(Error::Invalid))
+            open_with((), || link::SHM_READY, || Err::<(), _>(Error::Layout)),
+            Err(OpenError::Attach(Error::Layout))
         ));
         assert!(matches!(pending(OpenError::NotReady(7)), Ok(7)));
     }

@@ -8,7 +8,7 @@ mod irq_message;
 mod probe_words;
 mod ring_irq;
 mod up_irq;
-use rp1_proto as proto;
+use rp1_proto::{self as proto, shm};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// How long [`Firmware::wait_ready`] may take: RP1 enables shared memory on request.
 const READY: Duration = Duration::from_secs(10);
@@ -76,7 +76,7 @@ fn response(ctrl: &Block<Control>, id: u32, start: Instant) -> Result<Control> {
                 }
                 return Ok(words);
             }
-            Ok(_) | Err(Error::Proto(proto::Error::NotReady)) => {}
+            Ok(_) | Err(Error::Shm(shm::Error::Retry)) => {}
             Err(e) => return Err(e.into()),
         }
         expired(start)?;
@@ -89,11 +89,11 @@ fn verify_bulk(bulk: &Block<Bulk>, seed: u32) -> Result<()> {
             reader.read_words(at, &mut words)?;
             for (i, v) in words.iter().enumerate() {
                 if *v != (at + i) as u32 ^ seed {
-                    return Err(proto::Error::Corrupt);
+                    return Err(shm::Error::Corrupt);
                 }
             }
         }
-        Ok::<_, proto::Error>(())
+        Ok::<_, shm::Error>(())
     })??;
     Ok(())
 }
@@ -289,7 +289,7 @@ fn workload(count: u32) -> Result<()> {
     while sent < count {
         match down.send(&sample(sent)) {
             Ok(()) => sent += 1,
-            Err(Error::Proto(proto::Error::Full)) => {}
+            Err(Error::Shm(shm::Error::Full)) => {}
             Err(e) => return Err(e.into()),
         }
         expired(start)?;
@@ -354,7 +354,7 @@ fn workload(count: u32) -> Result<()> {
                 lost += k;
                 expected += k;
             }
-            Ok(None) | Err(Error::Proto(proto::Error::NotReady)) => {}
+            Ok(None) => {}
             Err(e) => return Err(e.into()),
         }
         expired(start)?;

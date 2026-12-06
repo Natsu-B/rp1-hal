@@ -253,7 +253,7 @@ fn scmi_core(file: &object::File<'_>) -> Result<u8, Box<dyn std::error::Error>> 
     let section = file
         .section_by_name(".note.rp1")
         .ok_or("missing .note.rp1")?;
-    let invalid = |e: rp1_proto::Error| format!("invalid NOTE: {e:?}");
+    let invalid = |e: rp1_proto::note::Error| format!("invalid NOTE: {e}");
     let note =
         note::Note::parse(note::descriptor(section.data()?).map_err(invalid)?).map_err(invalid)?;
     let services = note

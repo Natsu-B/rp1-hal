@@ -30,7 +30,7 @@ use crate::irq_common::{
 use crate::irq_message::{Message, message};
 use crate::{Control, READY, Result};
 use rp1_linux::{Error, Firmware, RingTx};
-use rp1_proto as proto;
+use rp1_proto::shm;
 use std::time::{Duration, Instant};
 
 /// One Linux -> RP1 ring of irq-proof.
@@ -146,7 +146,7 @@ pub fn main(ring: &Ring, args: impl Iterator<Item = String>) -> Result<()> {
         while seq < count {
             match tx.send(&message(seq, generation)) {
                 Ok(()) => seq += 1,
-                Err(Error::Proto(proto::Error::Full)) => {}
+                Err(Error::Shm(shm::Error::Full)) => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -172,7 +172,7 @@ pub fn main(ring: &Ring, args: impl Iterator<Item = String>) -> Result<()> {
             let sent = if burst == 1 {
                 match tx.send(&batch[0]) {
                     Ok(()) => 1,
-                    Err(Error::Proto(proto::Error::Full)) => 0,
+                    Err(Error::Shm(shm::Error::Full)) => 0,
                     Err(e) => return Err(e.into()),
                 }
             } else {

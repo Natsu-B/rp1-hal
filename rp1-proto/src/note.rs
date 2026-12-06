@@ -1,5 +1,5 @@
 //! The RP1 ELF note descriptor, checked without allocation.
-use crate::Error;
+use core::fmt;
 
 pub const MAGIC: &[u8; 8] = b"RP1NOTE\0";
 pub const ELF_TYPE: u32 = 0x5250_3103;
@@ -61,20 +61,79 @@ pub fn record_name(kind: u16) -> &'static str {
     }
 }
 
+/// Why a note was refused. Records are named by their kind ([`record_name`]); every variant
+/// but [`Error::Unsupported`] means the note was not produced by rp1-build from a valid
+/// declaration (or was damaged after it), so the remedy is to rebuild the firmware.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    /// The ELF note envelope is malformed: name, sizes or padding.
+    Envelope,
+    /// The envelope type or the descriptor version is not the one this build reads. Build the
+    /// firmware and the reader from the same tree.
+    Unsupported,
+    /// The descriptor header is wrong: magic, header or total length, reserved words or CRC.
+    Header,
+    /// The record framing breaks at this byte offset of the descriptor: a truncated record
+    /// header, a length past the end, nonzero padding or unknown flags.
+    Framing { offset: usize },
+    /// A record of this kind has a value or flags this reader refuses.
+    Record { kind: u16 },
+    /// A record of this kind appears more often than allowed (once; `SHM_REGION` 64 times).
+    Duplicate { kind: u16 },
+    /// The mandatory record of this kind is absent.
+    Missing { kind: u16 },
+    /// A record of this kind is marked critical, and this build does not know it. Build the
+    /// firmware and the reader from the same tree.
+    UnknownCritical { kind: u16 },
+    /// A record of kind `kind` contradicts the record of kind `with`, or that record's
+    /// absence.
+    Conflict { kind: u16, with: u16 },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Envelope => f.write_str("the ELF note envelope is malformed"),
+            Self::Unsupported => f.write_str("the note is of another type or version"),
+            Self::Header => f.write_str("the note header is malformed"),
+            Self::Framing { offset } => write!(f, "the note record at byte {offset} is malformed"),
+            Self::Record { kind } => write!(f, "the {} record is malformed", record_name(kind)),
+            Self::Duplicate { kind } => write!(f, "the {} record is repeated", record_name(kind)),
+            Self::Missing { kind } => {
+                write!(f, "the mandatory {} record is missing", record_name(kind))
+            }
+            Self::UnknownCritical { kind } => {
+                write!(
+                    f,
+                    "the note has an unknown critical record of kind {kind:#x}"
+                )
+            }
+            Self::Conflict { kind, with } => write!(
+                f,
+                "the {} record contradicts the {} record",
+                record_name(kind),
+                record_name(with)
+            ),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
 pub fn scmi_wait_alarms(value: &[u8]) -> Result<[u8; 2], Error> {
     match value {
         [a @ 0..=3, b @ 0..=3] if a != b => Ok([*a, *b]),
-        _ => Err(Error::Invalid),
+        _ => Err(Error::Record {
+            kind: SCMI_WAIT_ALARMS,
+        }),
     }
 }
 
 /// Decode the length-prefixed name in an RPC record.
 pub fn rpc_name(mut value: &[u8]) -> Result<&str, Error> {
-    let name = take_string(&mut value)?;
-    if !value.is_empty() || name.is_empty() {
-        return Err(Error::Invalid);
-    }
-    Ok(name)
+    take_string(&mut value)
+        .filter(|name| value.is_empty() && !name.is_empty())
+        .ok_or(Error::Record { kind: RPC })
 }
 
 pub const fn crc32(bytes: &[u8]) -> u32 {
@@ -92,20 +151,16 @@ pub const fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-pub fn u16_at(b: &[u8], at: usize) -> Result<u16, Error> {
-    Ok(u16::from_le_bytes(
-        b.get(at..at.checked_add(2).ok_or(Error::Invalid)?)
-            .ok_or(Error::Invalid)?
-            .try_into()
-            .unwrap(),
+/// The little-endian `u16` at `at`, `None` past the end.
+pub fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        b.get(at..at.checked_add(2)?)?.try_into().unwrap(),
     ))
 }
-pub fn u32_at(b: &[u8], at: usize) -> Result<u32, Error> {
-    Ok(u32::from_le_bytes(
-        b.get(at..at.checked_add(4).ok_or(Error::Invalid)?)
-            .ok_or(Error::Invalid)?
-            .try_into()
-            .unwrap(),
+/// The little-endian `u32` at `at`, `None` past the end.
+pub fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        b.get(at..at.checked_add(4)?)?.try_into().unwrap(),
     ))
 }
 
@@ -122,24 +177,25 @@ pub struct Note<'a> {
 }
 
 impl<'a> Note<'a> {
-    /// Validate a descriptor. [`Error::Unsupported`] marks another descriptor version and
-    /// [`Error::Missing`] names an absent mandatory record. Other malformations are
-    /// [`Error::Invalid`], and records that contradict each other are [`Error::Mismatch`].
+    /// Validate a descriptor. [`Error::Unsupported`] marks another descriptor version; every
+    /// other error names the record or the byte offset that failed.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         if bytes.len() < HEADER_LEN || &bytes[..8] != MAGIC {
-            return Err(Error::Invalid);
+            return Err(Error::Header);
         }
-        if u16_at(bytes, 8)? != VERSION {
+        // The header is 32 bytes long, so every field below is present.
+        let word = |at| u32_at(bytes, at).unwrap_or_default();
+        if u16_at(bytes, 8) != Some(VERSION) {
             return Err(Error::Unsupported);
         }
-        if u16_at(bytes, 10)? != 32
-            || u32_at(bytes, 12)? as usize != bytes.len()
-            || u32_at(bytes, 16)? != 0
-            || u32_at(bytes, 24)? != 1
-            || u32_at(bytes, 28)? != 0
-            || u32_at(bytes, 20)? != crc32(&bytes[32..])
+        if u16_at(bytes, 10) != Some(32)
+            || word(12) as usize != bytes.len()
+            || word(16) != 0
+            || word(24) != 1
+            || word(28) != 0
+            || word(20) != crc32(&bytes[32..])
         {
-            return Err(Error::Invalid);
+            return Err(Error::Header);
         }
         let note = Self { bytes };
         let mut seen = 0u32;
@@ -147,7 +203,7 @@ impl<'a> Note<'a> {
             let r = record?;
             validate_record(&r)?;
             if r.kind == LINK_WAKE && r.flags != 1 {
-                return Err(Error::Invalid);
+                return Err(Error::Record { kind: LINK_WAKE });
             }
             let index = match r.kind {
                 FIRMWARE => Some(0),
@@ -162,12 +218,12 @@ impl<'a> Note<'a> {
                 LINK_WAKE => Some(8),
                 SERVICES => Some(9),
                 SCMI_WAIT_ALARMS => Some(10),
-                _ if r.flags & 1 != 0 => return Err(Error::Mismatch),
+                _ if r.flags & 1 != 0 => return Err(Error::UnknownCritical { kind: r.kind }),
                 _ => None,
             };
             if let Some(i) = index {
                 if seen & (1 << i) != 0 {
-                    return Err(Error::Invalid);
+                    return Err(Error::Duplicate { kind: r.kind });
                 }
                 seen |= 1 << i;
             }
@@ -184,15 +240,18 @@ impl<'a> Note<'a> {
             .into_iter()
             .find(|(bit, _)| seen & (1 << bit) == 0)
         {
-            return Err(Error::Missing(kind.into()));
+            return Err(Error::Missing { kind });
         }
         note.validate_pio()?;
         let wake_link = if let Some(record) = note.get(LINK_WAKE) {
             let wake = LinkWake::parse(record.value)?;
-            let link = Link::parse(note.get(LINK).ok_or(Error::Missing(LINK.into()))?.value)?;
+            let link = Link::parse(note.get(LINK).ok_or(Error::Missing { kind: LINK })?.value)?;
             wake.check_routes(link)?;
             if let Some(pin) = wake.startup_doorbell {
-                let ownership = note.get(OWNERSHIP).ok_or(Error::Invalid)?.value;
+                let ownership = note
+                    .get(OWNERSHIP)
+                    .ok_or(Error::Missing { kind: OWNERSHIP })?
+                    .value;
                 let entries = ownership[4..].as_chunks::<4>().0;
                 let has_bank =
                     |core| entries.contains(&[ownership_kind::GPIO_IRQ_BANK, core, 0, 0]);
@@ -200,13 +259,19 @@ impl<'a> Note<'a> {
                     || !has_bank(1)
                     || (wake.owner == 1 && !has_bank(2))
                 {
-                    return Err(Error::Mismatch);
+                    return Err(Error::Conflict {
+                        kind: LINK_WAKE,
+                        with: OWNERSHIP,
+                    });
                 }
             }
             Some((link, wake.offered_caps & crate::wake::CREDIT_WAKE != 0))
         } else {
             if note.get(SHM_REGION).is_some() {
-                return Err(Error::Invalid);
+                return Err(Error::Conflict {
+                    kind: SHM_REGION,
+                    with: LINK_WAKE,
+                });
             }
             // Without link wake nothing binds a host vector. A status-only LINK keeps its
             // heartbeat and doorbell metadata.
@@ -216,11 +281,16 @@ impl<'a> Note<'a> {
                     .iter()
                     .any(|core| core.host_irq_vector.is_some())
             {
-                return Err(Error::Mismatch);
+                return Err(Error::Conflict {
+                    kind: LINK,
+                    with: LINK_WAKE,
+                });
             }
             None
         };
-        let area = note.get(SHM_AREA).ok_or(Error::Missing(SHM_AREA.into()))?;
+        let area = note
+            .get(SHM_AREA)
+            .ok_or(Error::Missing { kind: SHM_AREA })?;
         let area = ShmArea::parse(area.value)?;
         let min = if wake_link.is_some() {
             crate::wake::mailbox::END
@@ -228,7 +298,14 @@ impl<'a> Note<'a> {
             crate::status::END
         };
         if usize::from(area.sram_end) < min {
-            return Err(Error::Invalid);
+            return Err(if wake_link.is_some() {
+                Error::Conflict {
+                    kind: SHM_AREA,
+                    with: LINK_WAKE,
+                }
+            } else {
+                Error::Record { kind: SHM_AREA }
+            });
         }
         let mut count = 0;
         for record in note
@@ -238,7 +315,7 @@ impl<'a> Note<'a> {
         {
             count += 1;
             if count > 64 {
-                return Err(Error::Invalid);
+                return Err(Error::Duplicate { kind: SHM_REGION });
             }
             let r = ShmRegion::parse(record.value)?;
             if let Some((link, credit)) = wake_link
@@ -259,16 +336,28 @@ impl<'a> Note<'a> {
                 if ((credit || r.kind == ShmKind::RingToLinux) && route.host_irq_vector.is_none())
                     || ((credit || r.kind == ShmKind::RingToRp1) && route.doorbell.is_none())
                 {
-                    return Err(Error::Mismatch);
+                    return Err(Error::Conflict {
+                        kind: SHM_REGION,
+                        with: LINK,
+                    });
                 }
             }
-            if (r.sram_len != 0 && usize::from(r.sram_offset) < min)
-                || r.ddr_offset
-                    .checked_add(r.ddr_len)
-                    .is_none_or(|end| end > area.size)
+            // Regions exist only with LINK_WAKE (checked above), so `min` is the mailbox end.
+            if r.sram_len != 0 && usize::from(r.sram_offset) < min {
+                return Err(Error::Conflict {
+                    kind: SHM_REGION,
+                    with: LINK_WAKE,
+                });
+            }
+            if r.ddr_offset
+                .checked_add(r.ddr_len)
+                .is_none_or(|end| end > area.size)
                 || u32::from(r.sram_offset) + u32::from(r.sram_len) > u32::from(area.sram_end)
             {
-                return Err(Error::Invalid);
+                return Err(Error::Conflict {
+                    kind: SHM_REGION,
+                    with: SHM_AREA,
+                });
             }
             for other in note
                 .records()
@@ -290,7 +379,10 @@ impl<'a> Note<'a> {
                         o.sram_len.into(),
                     )
                 {
-                    return Err(Error::Invalid);
+                    return Err(Error::Conflict {
+                        kind: SHM_REGION,
+                        with: SHM_REGION,
+                    });
                 }
             }
         }
@@ -302,11 +394,16 @@ impl<'a> Note<'a> {
     pub fn records(&self) -> Records<'a> {
         Records {
             bytes: &self.bytes[32..],
+            offset: HEADER_LEN,
         }
     }
     fn validate_pio(&self) -> Result<(), Error> {
         use ownership_kind::{BLOCK, CLOCK as CLOCK_CLAIM, PIN};
-        let claims = self.get(OWNERSHIP).ok_or(Error::Invalid)?.value[4..]
+        const BAD: Error = Error::Record { kind: OWNERSHIP };
+        let claims = self
+            .get(OWNERSHIP)
+            .ok_or(Error::Missing { kind: OWNERSHIP })?
+            .value[4..]
             .as_chunks::<4>()
             .0;
         let mut pio = claims.iter().filter(|c| {
@@ -315,24 +412,28 @@ impl<'a> Note<'a> {
         let Some(owner) = pio.next() else {
             return Ok(());
         };
-        let clock = self.get(CLOCK).ok_or(Error::Invalid)?.value;
+        let clock = self.get(CLOCK).ok_or(Error::Missing { kind: CLOCK })?.value;
         if owner[1] == 3
             || pio.next().is_some()
-            || clock[0] != 1
-            || u32_at(clock, 1)? != 200_000_000
             || !claims
                 .iter()
                 .filter(|c| c[0] == CLOCK_CLAIM)
                 .eq([[CLOCK_CLAIM, 3, 0, 0]].iter())
         {
-            return Err(Error::Mismatch);
+            return Err(BAD);
+        }
+        if clock[0] != 1 || u32_at(clock, 1) != Some(200_000_000) {
+            return Err(Error::Conflict {
+                kind: OWNERSHIP,
+                with: CLOCK,
+            });
         }
         // GPIO ownership is exclusive within bank 0, including the shared UART0 log pins.
         let mut pins = 0u32;
         for c in claims.iter().filter(|c| c[0] == PIN) {
             let pin = u16::from_le_bytes([c[2], c[3]]);
             if pin >= 28 || pins & (1 << pin) != 0 {
-                return Err(Error::Mismatch);
+                return Err(BAD);
             }
             pins |= 1 << pin;
         }
@@ -355,32 +456,33 @@ impl<'a> Note<'a> {
     }
 }
 
-fn take_string<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, Error> {
-    let (&n, rest) = bytes.split_first().ok_or(Error::Invalid)?;
-    let s = rest.get(..n as usize).ok_or(Error::Invalid)?;
+fn take_string<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
+    let (&n, rest) = bytes.split_first()?;
+    let s = rest.get(..n as usize)?;
     *bytes = &rest[n as usize..];
-    core::str::from_utf8(s).map_err(|_| Error::Invalid)
+    core::str::from_utf8(s).ok()
 }
 fn validate_record(r: &Record<'_>) -> Result<(), Error> {
     let v = r.value;
+    let bad = Error::Record { kind: r.kind };
     if matches!(
         r.kind,
         FIRMWARE | ENTRY | OWNERSHIP | CLOCK | BOOT | SHM_AREA | SHM_REGION
     ) && r.flags != 1
         || matches!(r.kind, SERVICES | SCMI_WAIT_ALARMS) && r.flags != 0
     {
-        return Err(Error::Invalid);
+        return Err(bad);
     }
     let valid = match r.kind {
         FIRMWARE => {
             let mut b = v;
-            take_string(&mut b)?;
-            take_string(&mut b)?;
+            take_string(&mut b).ok_or(bad)?;
+            take_string(&mut b).ok_or(bad)?;
             b.len() == 52
         }
         ENTRY => v.len() == 20,
         OWNERSHIP => {
-            let n = u32_at(v, 0)? as usize;
+            let n = u32_at(v, 0).ok_or(bad)? as usize;
             n.checked_mul(4).and_then(|n| n.checked_add(4)) == Some(v.len())
                 && v[4..].as_chunks::<4>().0.iter().all(|c| {
                     (ownership_kind::PIN..=ownership_kind::GPIO_IRQ_BANK).contains(&c[0])
@@ -388,10 +490,10 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
                 })
         }
         CLOCK => v.len() == 5 && (1..=2).contains(&v[0]),
-        LOG => v.len() == 5 && v[0] == 1 && u32_at(v, 1)? != 0,
+        LOG => v.len() == 5 && v[0] == 1 && u32_at(v, 1) != Some(0),
         BOOT => {
-            let mut b = v.get(64..).ok_or(Error::Invalid)?;
-            take_string(&mut b)?;
+            let mut b = v.get(64..).ok_or(bad)?;
+            take_string(&mut b).ok_or(bad)?;
             b.is_empty()
         }
         SHM_AREA => ShmArea::parse(v).is_ok(),
@@ -400,7 +502,7 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         SCMI_WAIT_ALARMS => scmi_wait_alarms(v).is_ok(),
         _ => true,
     };
-    if valid { Ok(()) } else { Err(Error::Invalid) }
+    if valid { Ok(()) } else { Err(bad) }
 }
 
 /// SHM_AREA: the whole Linux DDR reservation (one per note).
@@ -418,6 +520,9 @@ pub struct ShmArea {
 pub const SHM_AREA_LEN: usize = 24;
 impl ShmArea {
     pub fn parse(v: &[u8]) -> Result<Self, Error> {
+        Self::decode(v).ok_or(Error::Record { kind: SHM_AREA })
+    }
+    fn decode(v: &[u8]) -> Option<Self> {
         let a = Self {
             size: u32_at(v, 0)?,
             handoff: u32_at(v, 8)?,
@@ -434,7 +539,7 @@ impl ShmArea {
             && a.phys == crate::SHM_PHYS
             && a.handoff == crate::HANDOFF
             && a.sram_end as usize <= crate::LINK_LEN;
-        if valid { Ok(a) } else { Err(Error::Invalid) }
+        valid.then_some(a)
     }
     pub fn encode(&self) -> [u8; SHM_AREA_LEN] {
         let mut v = [0; SHM_AREA_LEN];
@@ -484,7 +589,10 @@ pub struct ShmRegion<'a> {
 }
 impl<'a> ShmRegion<'a> {
     pub fn parse(v: &'a [u8]) -> Result<Self, Error> {
-        let mut b = v.get(44..).ok_or(Error::Invalid)?;
+        Self::decode(v).ok_or(Error::Record { kind: SHM_REGION })
+    }
+    fn decode(v: &'a [u8]) -> Option<Self> {
+        let mut b = v.get(44..)?;
         let name = take_string(&mut b)?;
         let type_name = take_string(&mut b)?;
         let depth = u32_at(v, 24)?;
@@ -495,7 +603,7 @@ impl<'a> ShmRegion<'a> {
             (3, 0, w @ 1..=3) => ShmKind::Block {
                 writer: [Writer::Rp1, Writer::Linux, Writer::Both][w as usize - 1],
             },
-            _ => return Err(Error::Invalid),
+            _ => return None,
         };
         let ring = !matches!(kind, ShmKind::Block { .. });
         let r = Self {
@@ -528,11 +636,11 @@ impl<'a> ShmRegion<'a> {
             && r.ddr_len.is_multiple_of(65536)
             && r.ddr_len != 0;
         if !valid {
-            return Err(Error::Invalid);
+            return None;
         }
         let (ddr, sram) = r.storage()?;
         let start = usize::from(r.sram_offset);
-        let end = start.checked_add(sram).ok_or(Error::Invalid)?;
+        let end = start.checked_add(sram)?;
         if ddr > r.ddr_len as usize
             || sram != usize::from(r.sram_len)
             || (r.ddr_offset as usize) < crate::shm::HEADER_REGION_SIZE
@@ -545,18 +653,15 @@ impl<'a> ShmRegion<'a> {
                     || end > crate::LINK_LEN
                     || (start < 0x18c0 && end > 0x17c0)))
         {
-            return Err(Error::Invalid);
+            return None;
         }
-        Ok(r)
+        Some(r)
     }
-    /// Bytes this region needs in DDR and in the link page; `Err(Invalid)` if a ring body
-    /// does not fit 32 bits (checked arithmetic, identical on RP1 and the host).
-    pub fn storage(&self) -> Result<(usize, usize), Error> {
-        let body = || {
-            crate::shm::ring_body_size(self.elem_size as usize, self.depth as usize)
-                .ok_or(Error::Invalid)
-        };
-        Ok(match self.kind {
+    /// Bytes this region needs in DDR and in the link page; `None` if a ring body does not
+    /// fit 32 bits (checked arithmetic, identical on RP1 and the host).
+    pub fn storage(&self) -> Option<(usize, usize)> {
+        let body = || crate::shm::ring_body_size(self.elem_size as usize, self.depth as usize);
+        Some(match self.kind {
             ShmKind::RingToLinux => (body()?, crate::shm::CONTROL_SIZE),
             ShmKind::RingToRp1 => (crate::shm::CONTROL_SIZE, body()?),
             ShmKind::Block { .. } => (crate::shm::block_size(self.elem_size as usize), 0),
@@ -584,25 +689,28 @@ pub struct LinkCore {
 pub const LINK_LEN: usize = 12;
 impl Link {
     pub fn parse(v: &[u8]) -> Result<Self, Error> {
+        Self::decode(v).ok_or(Error::Record { kind: LINK })
+    }
+    fn decode(v: &[u8]) -> Option<Self> {
         if v.len() != LINK_LEN
             || v[0] != 1
             || v[1] != 0
             || usize::from(u16_at(v, 2)?) != crate::status::EPOCH
         {
-            return Err(Error::Invalid);
+            return None;
         }
         let core = |b: &[u8]| {
-            Ok(LinkCore {
+            Some(LinkCore {
                 doorbell: match b[0] {
                     0xff => None,
                     pin @ 0..=27 => Some(pin),
-                    _ => return Err(Error::Invalid),
+                    _ => return None,
                 },
                 host_irq_vector: (b[1] != 0).then_some(b[1]),
                 heartbeat_ms: Some(u16::from_le_bytes([b[2], b[3]])).filter(|ms| *ms != 0),
             })
         };
-        Ok(Self {
+        Some(Self {
             cores: [core(&v[4..8])?, core(&v[8..12])?],
         })
     }
@@ -642,6 +750,9 @@ impl LinkWake {
     pub const LEN: usize = 16;
 
     pub fn parse(v: &[u8]) -> Result<Self, Error> {
+        Self::decode(v).ok_or(Error::Record { kind: LINK_WAKE })
+    }
+    fn decode(v: &[u8]) -> Option<Self> {
         use crate::wake::{self, mailbox};
         if v.len() != Self::LEN
             || u16_at(v, 0)? != wake::ABI
@@ -649,7 +760,7 @@ impl LinkWake {
             || usize::from(u16_at(v, 4)?) != mailbox::LEN
             || v[6] > 1
         {
-            return Err(Error::Invalid);
+            return None;
         }
         let config = Self {
             required_caps: u32_at(v, 8)?,
@@ -658,7 +769,7 @@ impl LinkWake {
             startup_doorbell: match v[7] {
                 0xff => None,
                 pin @ 0..=27 => Some(pin),
-                _ => return Err(Error::Invalid),
+                _ => return None,
             },
         };
         if config.required_caps & !config.offered_caps != 0
@@ -666,9 +777,9 @@ impl LinkWake {
             || config.offered_caps & wake::LATCHED_WAKE == 0
             || (config.offered_caps & wake::STARTUP_WAKE != 0) != config.startup_doorbell.is_some()
         {
-            return Err(Error::Mismatch);
+            return None;
         }
-        Ok(config)
+        Some(config)
     }
 
     pub fn encode(self) -> [u8; Self::LEN] {
@@ -692,7 +803,10 @@ impl LinkWake {
                     .startup_doorbell
                     .is_some_and(|pin| route.doorbell == Some(pin))
             {
-                return Err(Error::Mismatch);
+                return Err(Error::Conflict {
+                    kind: LINK_WAKE,
+                    with: LINK,
+                });
             }
         }
         Ok(())
@@ -730,14 +844,15 @@ impl Services {
     pub const LEN: usize = 8;
 
     pub fn parse(v: &[u8]) -> Result<Self, Error> {
+        const BAD: Error = Error::Record { kind: SERVICES };
         if v.len() != Self::LEN || v[0] != 1 || v[1] != 0 || v[6..] != [0, 0] {
-            return Err(Error::Invalid);
+            return Err(BAD);
         }
         let relay = match (v[4], v[5]) {
             (0, 0) => None,
             // The relay forces bit 0 only (rp1-hal `scmi::relay`).
             (1, 0) => Some((RelayLine::IoBank1, 0)),
-            _ => return Err(Error::Invalid),
+            _ => return Err(BAD),
         };
         let services = Self {
             scmi_core: v[2],
@@ -746,7 +861,7 @@ impl Services {
         };
         // proc1 serves exactly when there is a relay to it.
         if v[2] > 1 || !matches!(v[3], 6 | 7) || (v[2] == 1) != relay.is_some() {
-            return Err(Error::Invalid);
+            return Err(BAD);
         }
         Ok(services)
     }
@@ -762,6 +877,8 @@ impl Services {
 
 pub struct Records<'a> {
     bytes: &'a [u8],
+    /// Descriptor offset of `bytes`.
+    offset: usize,
 }
 impl<'a> Iterator for Records<'a> {
     type Item = Result<Record<'a>, Error>;
@@ -769,52 +886,51 @@ impl<'a> Iterator for Records<'a> {
         if self.bytes.is_empty() {
             return None;
         }
-        let result = (|| {
+        let record = (|| {
             let kind = u16_at(self.bytes, 0)?;
             let flags = u16_at(self.bytes, 2)?;
             if flags & !1 != 0 {
-                return Err(Error::Invalid);
+                return None;
             }
             let len = u32_at(self.bytes, 4)? as usize;
-            let end = 8usize.checked_add(len).ok_or(Error::Invalid)?;
-            let padded = end.checked_add(3).ok_or(Error::Invalid)? & !3;
-            let value = self.bytes.get(8..end).ok_or(Error::Invalid)?;
-            if self
-                .bytes
-                .get(end..padded)
-                .ok_or(Error::Invalid)?
-                .iter()
-                .any(|b| *b != 0)
-            {
-                return Err(Error::Invalid);
+            let end = 8usize.checked_add(len)?;
+            let padded = end.checked_add(3)? & !3;
+            let value = self.bytes.get(8..end)?;
+            if self.bytes.get(end..padded)?.iter().any(|b| *b != 0) {
+                return None;
             }
-            self.bytes = self.bytes.get(padded..).ok_or(Error::Invalid)?;
-            Ok(Record { kind, flags, value })
+            self.bytes = self.bytes.get(padded..)?;
+            self.offset += padded;
+            Some(Record { kind, flags, value })
         })();
-        if result.is_err() {
+        Some(record.ok_or_else(|| {
             self.bytes = &[];
-        }
-        Some(result)
+            Error::Framing {
+                offset: self.offset,
+            }
+        }))
     }
 }
 
 /// Extract the descriptor from ELF `.note.rp1`. The envelope has namesz 4, descsz,
 /// type [`ELF_TYPE`], name `RP1\0`, then the versioned descriptor zero-padded to 4 bytes.
 /// An RP1 envelope of another type, or a descriptor of another version, is
-/// [`Error::Unsupported`]. For descriptor validation, see [`Note::parse`].
+/// [`Error::Unsupported`]; a descriptor too short for its version is [`Error::Header`]. For
+/// descriptor validation, see [`Note::parse`].
 pub fn descriptor(section: &[u8]) -> Result<&[u8], Error> {
-    if u32_at(section, 0)? != 4 || section.get(12..16) != Some(b"RP1\0") {
-        return Err(Error::Invalid);
-    }
-    let end = 16usize
-        .checked_add(u32_at(section, 4)? as usize)
-        .ok_or(Error::Invalid)?;
-    let padded = end.checked_add(3).ok_or(Error::Invalid)? & !3;
-    if section.len() != padded || section[end.min(section.len())..].iter().any(|b| *b != 0) {
-        return Err(Error::Invalid);
-    }
-    let desc = section.get(16..end).ok_or(Error::Invalid)?;
-    if u32_at(section, 8)? != ELF_TYPE || u16_at(desc, 8)? != VERSION {
+    let desc = (|| {
+        if u32_at(section, 0)? != 4 || section.get(12..16) != Some(b"RP1\0") {
+            return None;
+        }
+        let end = 16usize.checked_add(u32_at(section, 4)? as usize)?;
+        let padded = end.checked_add(3)? & !3;
+        if section.len() != padded || section[end.min(section.len())..].iter().any(|b| *b != 0) {
+            return None;
+        }
+        section.get(16..end)
+    })()
+    .ok_or(Error::Envelope)?;
+    if u32_at(section, 8) != Some(ELF_TYPE) || u16_at(desc, 8).ok_or(Error::Header)? != VERSION {
         return Err(Error::Unsupported);
     }
     Ok(desc)
@@ -864,7 +980,14 @@ mod tests {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         for len in 1..8 {
             let b = [0; 8];
-            assert!(Records { bytes: &b[..len] }.next().unwrap().is_err());
+            let mut records = Records {
+                bytes: &b[..len],
+                offset: HEADER_LEN,
+            };
+            assert!(matches!(
+                records.next(),
+                Some(Err(Error::Framing { offset: HEADER_LEN }))
+            ));
         }
         assert!(Note::parse(&[0; 32]).is_err());
     }
@@ -903,11 +1026,11 @@ mod tests {
         assert_eq!(Link::parse(&v).unwrap().cores[0].doorbell, None);
         let mut bad = v;
         bad[2] = 0x50;
-        assert_eq!(Link::parse(&bad), Err(Error::Invalid));
+        assert_eq!(Link::parse(&bad), Err(Error::Record { kind: LINK }));
         let mut bad = v;
         bad[8] = 28;
-        assert_eq!(Link::parse(&bad), Err(Error::Invalid));
-        assert_eq!(Link::parse(&v[..11]), Err(Error::Invalid));
+        assert_eq!(Link::parse(&bad), Err(Error::Record { kind: LINK }));
+        assert_eq!(Link::parse(&v[..11]), Err(Error::Record { kind: LINK }));
     }
 
     #[test]
@@ -916,7 +1039,7 @@ mod tests {
         assert_eq!(crate::shm::ring_body_size(4, 1 << 30), None);
         assert_eq!(
             ShmRegion::parse(&region(1 << 30, 65536)).err(),
-            Some(Error::Invalid)
+            Some(Error::Record { kind: SHM_REGION })
         );
         assert_eq!(crate::shm::ring_body_size(4, 4), Some(128 + 4 * 16));
         // The rounded element plus the 8-byte slot header overflows on its own.
@@ -924,7 +1047,7 @@ mod tests {
         let ok = region(16, 65536);
         assert_eq!(
             ShmRegion::parse(&ok).unwrap().storage(),
-            Ok((128 + 16 * 16, 128))
+            Some((128 + 16 * 16, 128))
         );
     }
 }

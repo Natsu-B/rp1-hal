@@ -180,8 +180,8 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
     let desc = parsed.as_bytes();
     let entry = parsed.get(note::ENTRY).ok_or("note has no ENTRY")?.value;
     let (entry_pc, entry_sp) = (
-        note::u32_at(entry, 0).map_err(|_| "ENTRY truncated")?,
-        note::u32_at(entry, 4).map_err(|_| "ENTRY truncated")?,
+        note::u32_at(entry, 0).ok_or("ENTRY truncated")?,
+        note::u32_at(entry, 4).ok_or("ENTRY truncated")?,
     );
     if entry_pc != elf.entry() {
         return Err(format!(

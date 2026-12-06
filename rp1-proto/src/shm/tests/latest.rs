@@ -1,7 +1,7 @@
 //! `latest`: layout, the order of the accesses, and what a reader may accept.
 use super::bus::{self, Bus};
-use crate::Error;
 use crate::Message;
+use crate::shm::Error;
 use crate::shm::latest::*;
 use core::num::NonZeroU64;
 use core::time::Duration;
@@ -122,15 +122,15 @@ fn attach_checks_the_region() {
         tx
     };
     assert_eq!(check(base, len), None);
-    assert_eq!(check(base, len - 1), Some(Error::Invalid));
-    assert_eq!(check(unsafe { base.add(4) }, len), Some(Error::Invalid));
-    assert_eq!(check(core::ptr::null_mut(), len), Some(Error::Invalid));
+    assert_eq!(check(base, len - 1), Some(Error::Layout));
+    assert_eq!(check(unsafe { base.add(4) }, len), Some(Error::Layout));
+    assert_eq!(check(core::ptr::null_mut(), len), Some(Error::Layout));
     let empty = unsafe { LatestTx::<[u8; 0]>::attach(base, len, 2) };
-    assert_eq!(empty.err(), Some(Error::Invalid));
+    assert_eq!(empty.err(), Some(Error::Layout));
     let (mut memory, len) = region(LATEST_MAX + 1);
     let base = memory.as_mut_ptr().cast::<u8>();
     let large = unsafe { LatestTx::<[u8; LATEST_MAX + 1]>::attach(base, len, 2) };
-    assert_eq!(large.err(), Some(Error::Invalid));
+    assert_eq!(large.err(), Some(Error::Layout));
 }
 
 /// Publishes and reads twice; every access is aligned and stays in its own face.
@@ -604,9 +604,9 @@ fn all_ones_are_no_value() {
     assert_eq!(rx.read(|| 0), Err(ReadError::Down));
     unsafe {
         let tx = LatestTx::<u32>::attach(base, len, 2);
-        assert_eq!(tx.err(), Some(Error::Reset));
+        assert_eq!(tx.err(), Some(Error::LinkLost));
         let rx = LatestRx::<u32>::attach(base, len, || 0);
-        assert_eq!(rx.err(), Some(Error::Reset));
+        assert_eq!(rx.err(), Some(Error::LinkLost));
     }
 }
 

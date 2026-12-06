@@ -5,8 +5,8 @@ use rp1_hal::{
     fugit::{ExtU32, RateExtU32},
     log,
 };
+use rp1_link::Error;
 use rp1_link::{Block, RingRx, RingTx, flush_window};
-use rp1_proto::Error;
 use rp1_rt::{Proc0, Proc1, entry, shared, sync::Spsc};
 
 #[path = "../../shm-probe.rs"]

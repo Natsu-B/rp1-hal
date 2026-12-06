@@ -1,4 +1,6 @@
 //! The one error type of rp1-linux.
+use rp1_proto::note;
+use rp1_proto::shm::{self, HeaderError};
 use rp1_proto::status::{ABI_VERSION, CoreState};
 use rp1_proto::wake::{SessionError, StartupError};
 use std::{fmt, io};
@@ -9,10 +11,12 @@ pub enum Error {
     /// A system call failed, or a UIO node or the note in the boot DT is missing or does not
     /// match the firmware.
     Io(io::Error),
-    /// The shared-memory protocol or the note refused: `Full`, `Corrupt`, `Invalid`, `Reset`,
-    /// `NotReady`, `Mismatch`, `Missing` or `Unsupported` (never `Lost`, which is
-    /// [`Error::Lost`]).
-    Proto(rp1_proto::Error),
+    /// A ring or block call failed; the variant names the remedy. Never `Lost`, which is
+    /// [`Error::Lost`].
+    Shm(shm::Error),
+    /// The boot DT's note is malformed or of another version. Boot the firmware and its DT
+    /// from the same build.
+    Note(note::Error),
     /// An overwrite ring dropped this many messages; the next read continues after them.
     Lost(u32),
     /// The deadline passed without observable progress. The peer may be silent or hung.
@@ -42,6 +46,24 @@ pub enum Error {
     LinkDown,
     /// The firmware's status words are layout version `firmware`, not this crate's.
     Abi { firmware: u16 },
+    /// No session yet: call [`Firmware::wait_ready`](crate::Firmware::wait_ready) before
+    /// opening endpoints.
+    NoSession,
+    /// The status words are not valid now: RP1 has not written them yet, or it restarted
+    /// during the read. Read again.
+    NoStatus,
+    /// The note declares this endpoint with another message type, direction or kind (a ring
+    /// opened as a block, a channel whose two rings do not pair). Open it as declared.
+    WrongEndpoint,
+    /// The block is written by RP1 only (`writer = "rp1"`), or by both sides and so needs
+    /// [`Block::begin_write`](crate::Block::begin_write).
+    NotWritable,
+    /// The shared-memory generation counter cannot advance any more in this boot. Reboot.
+    GenerationsExhausted,
+    /// RP1 answered startup outside the protocol: an unknown `SHM_STATUS`, a result for
+    /// another request or with other capabilities, or a header that is not published although
+    /// the window is ready. Build the firmware and rp1-linux from the same tree.
+    Protocol,
 }
 
 /// Why a peer is no longer usable.
@@ -79,11 +101,31 @@ impl From<io::Error> for Error {
         Self::Io(e)
     }
 }
-impl From<rp1_proto::Error> for Error {
-    fn from(e: rp1_proto::Error) -> Self {
+impl From<shm::Error> for Error {
+    fn from(e: shm::Error) -> Self {
         match e {
-            rp1_proto::Error::Lost(n) => Self::Lost(n),
-            e => Self::Proto(e),
+            shm::Error::Lost(n) => Self::Lost(n),
+            e => Self::Shm(e),
+        }
+    }
+}
+
+impl From<note::Error> for Error {
+    fn from(e: note::Error) -> Self {
+        Self::Note(e)
+    }
+}
+
+impl From<HeaderError> for Error {
+    fn from(e: HeaderError) -> Self {
+        match e {
+            HeaderError::Misaligned => Self::setup("rp1:header is mapped misaligned"),
+            HeaderError::NotPublished => Self::Protocol,
+            HeaderError::OtherFirmware => Self::setup(
+                "the shared-memory header was published for another note: \
+                 the running firmware is not the one the boot DT describes",
+            ),
+            HeaderError::OtherSession => Self::PeerDown(PeerDown::Restarted),
         }
     }
 }
@@ -93,7 +135,7 @@ impl From<SessionError> for Error {
         match error {
             SessionError::Restarted | SessionError::NotReady => Self::PeerDown(PeerDown::Restarted),
             SessionError::Unsupported => Self::Unsupported,
-            SessionError::Exhausted => Self::Proto(rp1_proto::Error::Invalid),
+            SessionError::Exhausted => Self::GenerationsExhausted,
         }
     }
 }
@@ -102,7 +144,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "{e}"),
-            Self::Proto(e) => write!(f, "shared memory: {e}"),
+            Self::Shm(e) => write!(f, "shared memory: {e}"),
+            Self::Note(e) => write!(f, "boot DT note: {e}"),
             Self::Lost(n) => write!(f, "{n} messages were overwritten"),
             Self::Timeout => write!(f, "timed out"),
             Self::NotifyLost => write!(f, "work was published without a wake before the deadline"),
@@ -131,6 +174,20 @@ impl fmt::Display for Error {
                 "the firmware's status words are RL v{firmware}, this rp1-linux reads \
                  v{ABI_VERSION}: build the firmware and rp1-linux from the same tree"
             ),
+            Self::NoSession => write!(f, "no shared-memory session: call wait_ready first"),
+            Self::NoStatus => write!(f, "the RP1 status words are not valid yet"),
+            Self::WrongEndpoint => write!(
+                f,
+                "the note declares this endpoint with another type, direction or kind"
+            ),
+            Self::NotWritable => write!(f, "this side may not write the block that way"),
+            Self::GenerationsExhausted => {
+                write!(
+                    f,
+                    "the shared-memory generation cannot advance in this boot"
+                )
+            }
+            Self::Protocol => write!(f, "RP1 answered startup outside the protocol"),
         }
     }
 }
@@ -139,7 +196,8 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) => Some(e),
-            Self::Proto(e) => Some(e),
+            Self::Shm(e) => Some(e),
+            Self::Note(e) => Some(e),
             _ => None,
         }
     }

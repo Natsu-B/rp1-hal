@@ -533,7 +533,7 @@ fn writable_credit_wait_distinguishes_delivery_from_deadline_and_reopens() {
     assert_eq!(tx.send_slice(&[4, 5, 6, 7]).unwrap(), 4);
     assert!(matches!(
         tx.send(&8),
-        Err(Error::Proto(rp1_proto::Error::Full))
+        Err(Error::Shm(rp1_proto::shm::Error::Full))
     ));
 
     assert!(matches!(

@@ -27,10 +27,10 @@
 //! ([`Progress::More`]).
 use crate::mmio::{self, read, write};
 use rp1_proto::{
-    Error, Message,
+    Message,
     irq::VECTOR,
     shm::{
-        self, Progress,
+        self, Error, Progress,
         wake::{Publisher, Waiter, Words},
     },
     wake::{BootEpoch, Session, SessionError, mailbox},
@@ -375,13 +375,13 @@ pub struct HostIrq {
 impl HostIrq {
     pub(crate) unsafe fn attach(data: *mut u8, ctrl: *mut u8, credit: bool) -> Result<Self, Error> {
         let live: LiveSession = crate::generated::wake_session;
-        let scope = live().map_err(|_| Error::Reset)?;
+        let scope = live().map_err(|_| Error::LinkLost)?;
         let publisher =
-            unsafe { Words::rx(data, ctrl).publisher(scope, live) }.map_err(|_| Error::Reset)?;
+            unsafe { Words::rx(data, ctrl).publisher(scope, live) }.map_err(|_| Error::LinkLost)?;
         let credit = credit
             .then(|| unsafe { Words::credit(data, ctrl).waiter(scope, live) })
             .transpose()
-            .map_err(|_| Error::Reset)?;
+            .map_err(|_| Error::LinkLost)?;
         Ok(Self {
             publisher,
             credit,
@@ -399,7 +399,7 @@ impl HostIrq {
         &self,
         ring: &shm::RingTx<T>,
     ) -> Result<bool, Error> {
-        Ok(self.publisher.needs_commit().map_err(|_| Error::Reset)?
+        Ok(self.publisher.needs_commit().map_err(|_| Error::LinkLost)?
             && Self::requested_head(self.ctrl, ring))
     }
 
@@ -445,7 +445,7 @@ impl Notify for HostIrq {}
 impl sealed::Notify for HostIrq {
     #[inline(always)]
     fn check(&self, _: sealed::Token) -> Result<(), Error> {
-        self.publisher.check_live().map_err(|_| Error::Reset)
+        self.publisher.check_live().map_err(|_| Error::LinkLost)
     }
 
     fn wake<T: Message>(&mut self, _: sealed::Token, _: &mut shm::RingTx<T>) -> bool {
@@ -500,10 +500,10 @@ fn reserve_credit(
     mut free: u32,
     reread: impl FnOnce() -> u32,
 ) -> Result<u32, Error> {
-    let reset = |_| Error::Reset;
+    let lost = |_| Error::LinkLost;
     if free == 0 {
-        if !ticket.is_armed() || ticket.pending().map_err(reset)? {
-            ticket.arm().map_err(reset)?;
+        if !ticket.is_armed() || ticket.pending().map_err(lost)? {
+            ticket.arm().map_err(lost)?;
             free = reread();
         }
         if free == 0 {
@@ -511,7 +511,7 @@ fn reserve_credit(
         }
     }
     if ticket.is_armed() {
-        ticket.acknowledge_and_cancel().map_err(reset)?;
+        ticket.acknowledge_and_cancel().map_err(lost)?;
     }
     rp1_proto::barrier();
     Ok(free)
@@ -539,16 +539,16 @@ impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
         credit: bool,
     ) -> Result<Self, Error> {
         let live: LiveSession = crate::generated::wake_session;
-        let scope = live().map_err(|_| Error::Reset)?;
-        let reset = |_| Error::Reset;
+        let scope = live().map_err(|_| Error::LinkLost)?;
+        let lost = |_| Error::LinkLost;
         let ticket = (!direct)
             .then(|| unsafe { Words::rx(data, ctrl).waiter(scope, live) })
             .transpose()
-            .map_err(reset)?;
+            .map_err(lost)?;
         let credit = credit
             .then(|| unsafe { Words::credit(data, ctrl).publisher(scope, live) })
             .transpose()
-            .map_err(reset)?;
+            .map_err(lost)?;
         Ok(Self {
             ticket,
             credit,
@@ -577,7 +577,7 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
     fn check(&self, _: sealed::Token) -> Result<(), Error> {
         match crate::generated::wake_session() {
             Ok(current) if current == self.scope => Ok(()),
-            _ => Err(Error::Reset),
+            _ => Err(Error::LinkLost),
         }
     }
 
@@ -601,7 +601,8 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
             return Ok(());
         }
         if let Some(credit) = &mut self.credit {
-            self.credit_pulse.pending |= ring.publish_credit(credit).map_err(|_| Error::Reset)?;
+            self.credit_pulse.pending |=
+                ring.publish_credit(credit).map_err(|_| Error::LinkLost)?;
             self.credit_pulse.retry();
         }
         Ok(())
@@ -611,7 +612,7 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
         if let Some(ticket) = &mut self.ticket
             && ticket.is_armed()
         {
-            ticket.cancel().map_err(|_| Error::Reset)?;
+            ticket.cancel().map_err(|_| Error::LinkLost)?;
         }
         Ok(())
     }
@@ -626,9 +627,9 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
         let Some(ticket) = &mut self.ticket else {
             return Ok(0);
         };
-        let reset = |_| Error::Reset;
-        if !ticket.is_armed() || ticket.pending().map_err(reset)? {
-            ticket.arm().map_err(reset)?;
+        let lost = |_| Error::LinkLost;
+        if !ticket.is_armed() || ticket.pending().map_err(lost)? {
+            ticket.arm().map_err(lost)?;
         }
         if ring.available() != 0 {
             reserve()
@@ -647,7 +648,7 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
         let Some(ticket) = &mut self.ticket else {
             return drain_requests(ring, max, handle);
         };
-        let reset = |_| Error::Reset;
+        let lost = |_| Error::LinkLost;
         let mut budget = max.max(1);
         #[cfg(feature = "test-hooks")]
         let mut credited = {
@@ -662,16 +663,16 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
                 if ticket.is_armed() {
                     // The request was observed under this ticket. Complete the reply
                     // first so its pulse can overlap the downlink ACK and re-arm.
-                    ticket.acknowledge_and_cancel().map_err(reset)?;
+                    ticket.acknowledge_and_cancel().map_err(lost)?;
                 }
                 if budget == 0 {
                     return Ok(Progress::More);
                 }
             }
-            if ticket.is_armed() && ticket.pending().map_err(reset)? {
+            if ticket.is_armed() && ticket.pending().map_err(lost)? {
                 // A pulse with no observed work can still consume this ticket.
                 // Re-arm and rescan so a subsequent publication can notify us.
-                ticket.cancel().map_err(reset)?;
+                ticket.cancel().map_err(lost)?;
             }
             #[cfg(feature = "test-hooks")]
             if !ticket.is_armed() && self.skip_arm_readback {
@@ -685,7 +686,7 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
                 };
                 let (signal, more) = ring
                     .__credit_then_arm_without_readback(credit, ticket)
-                    .map_err(reset)?;
+                    .map_err(lost)?;
                 credited = ring.tail();
                 self.credited_tail = Some(credited);
                 self.credit_pulse.pending |= signal;
@@ -696,7 +697,7 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
                 return Ok(Progress::Idle);
             }
             if !ticket.is_armed() {
-                ticket.arm().map_err(reset)?;
+                ticket.arm().map_err(lost)?;
                 if ring.available() != 0 {
                     continue;
                 }
@@ -1375,9 +1376,9 @@ mod credit_tests {
         fake::set(link_base + link::SHM_GENERATION, 4);
         assert_eq!(
             channel.respond(8, |_| unreachable!("stale session")),
-            Err(Error::Reset)
+            Err(Error::LinkLost)
         );
-        assert_eq!(channel.send(&1), Err(Error::Reset));
+        assert_eq!(channel.send(&1), Err(Error::LinkLost));
         assert_eq!((up.data, up.ctrl, down.data, down.ctrl), old);
     }
 }

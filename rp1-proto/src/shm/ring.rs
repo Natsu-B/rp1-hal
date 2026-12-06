@@ -1,7 +1,8 @@
 //! The ring ends: attach, single and batch push/pop for reject and overwrite rings.
+use super::Error;
 use super::access::{aligned, copy_to_mapping, ld, read_value, st};
 use super::{BUSY, CONTROL_SIZE, DROPPED, HEAD, HEAD_HI, TAIL, TAIL_HI, slot_size};
-use crate::{Error, Message, barrier};
+use crate::{Message, barrier};
 use core::{
     marker::PhantomData,
     mem::{MaybeUninit, size_of},
@@ -39,7 +40,7 @@ fn check_ring<T>(
             .checked_mul(slot_size(size_of::<T>()))
             .and_then(|n| n.checked_add(CONTROL_SIZE))
             .is_some_and(|n| n <= data_len);
-    if ok { Ok(()) } else { Err(Error::Invalid) }
+    if ok { Ok(()) } else { Err(Error::Layout) }
 }
 
 /// Writer end of a ring. Writes `data` (remote), reads `ctrl` (local).
@@ -172,7 +173,7 @@ impl<T: Message> RingTx<T> {
     #[inline(always)]
     pub fn push_request(&mut self, value: &T, notify_reply: bool) -> Result<(), Error> {
         if self.overflow != Overflow::Reject {
-            return Err(Error::Invalid);
+            return Err(Error::WrongMode);
         }
         self.push_inner(value, if notify_reply { REPLY_WAKE } else { 0 })
     }
@@ -416,7 +417,7 @@ impl<T: Message> RingRx<T> {
             return Err(Error::Corrupt);
         }
         if word != size_of::<T>() as u32 {
-            return Err(Error::Invalid);
+            return Err(Error::Corrupt);
         }
         Ok((
             unsafe { read_value::<T>(slot.wrapping_add(8)) },
@@ -428,7 +429,7 @@ impl<T: Message> RingRx<T> {
     #[inline(always)]
     pub fn pop_request(&mut self) -> Result<Option<(T, bool)>, Error> {
         if self.overflow != Overflow::Reject {
-            return Err(Error::Invalid);
+            return Err(Error::WrongMode);
         }
         self.pop_reject(true)
     }
@@ -444,7 +445,7 @@ impl<T: Message> RingRx<T> {
     }
     /// `Ok(None)` when empty. `Err(Lost(n))` (overwrite only) reports skipped messages; the
     /// reader has already moved to the oldest surviving slot, so just call `pop` again.
-    /// `Err(Corrupt)` / `Err(Invalid)`: the slot at `tail` holds a state no writer produces.
+    /// `Err(Corrupt)`: the slot at `tail` holds a state no writer produces.
     /// `tail` stays, so an immediate retry returns the same error while the ring stays ready.
     #[cfg_attr(feature = "isram", rp1_macros::isram)]
     pub fn pop(&mut self) -> Result<Option<T>, Error> {
@@ -506,7 +507,7 @@ impl<T: Message> RingRx<T> {
             return Ok(None);
         }
         if word & !BUSY != size_of::<T>() as u32 {
-            return Err(Error::Invalid);
+            return Err(Error::Corrupt);
         }
         let lap = seq.wrapping_sub(self.tail);
         if now == u64::from(depth) && (lap == depth || (lap == 0 && word & BUSY != 0)) {
@@ -560,7 +561,7 @@ impl<T: Message> RingRx<T> {
     #[allow(clippy::type_complexity)]
     pub fn newest(&self) -> Result<Option<(u32, Result<T, Error>)>, Error> {
         if self.overflow != Overflow::Reject {
-            return Err(Error::Invalid);
+            return Err(Error::WrongMode);
         }
         let head = unsafe { ld(self.data, HEAD) };
         barrier();

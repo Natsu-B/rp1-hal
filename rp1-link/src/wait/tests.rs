@@ -213,10 +213,10 @@ fn wait_any_prefers_ready_on_entry_and_checks_stale_endpoints() {
         wait_any_with(&mut context, END, &mut [&mut a, &mut b]),
         Ok(1)
     );
-    a.0.set(Err(Error::Reset));
+    a.0.set(Err(Error::LinkLost));
     assert_eq!(
         wait_any_with(&mut context, END, &mut [&mut b, &mut a]),
-        Err(WaitError::Link(Error::Reset))
+        Err(WaitError::Link(Error::LinkLost))
     );
     assert_eq!(
         wait_any_with(&mut context, END, &mut []),
@@ -244,7 +244,7 @@ fn rx_wait_rejects_generation_change_before_rechecking() {
             }),
             END,
         ),
-        Err(WaitError::Link(Error::Reset)),
+        Err(WaitError::Link(Error::LinkLost)),
     );
     assert_eq!(down.ctrl[shm::wake::RX_WAIT / 4] & 1, 1);
 }
