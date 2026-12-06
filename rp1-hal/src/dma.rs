@@ -931,60 +931,66 @@ fn disarm(io: &mut impl Registers, c: usize) -> Error {
     Error::Busy
 }
 
-// Keep the early returns in both macros to preserve the SRAM-only image size.
-macro_rules! prepare_block {
-    ($io:ident, $n:ident, $state:ident, $c:ident, $src:expr, $dst:expr, $last:expr) => {
-        if *$state != State::Idle || enabled($io, $n) {
-            return Err(Error::Busy);
-        }
-        let $c = channel_base($n);
-        for (offset, v) in [
-            (ch::SAR, $src),
-            (ch::DAR, $dst),
-            (ch::BLOCK_TS, u64::from($last)),
-        ] {
-            $io.write_relaxed($c + offset, v as u32);
-            $io.write_relaxed($c + offset + 4, (v >> 32) as u32);
-        }
-    };
+/// Writes the addresses and the block size (`last` is the count minus one) of a free channel.
+/// Returns the channel's register base for [`enable_block`].
+#[inline(always)]
+fn write_block_addresses(io: &mut impl Registers, n: u8, src: u64, dst: u64, last: u32) -> usize {
+    let c = channel_base(n);
+    for (offset, v) in [
+        (ch::SAR, src),
+        (ch::DAR, dst),
+        (ch::BLOCK_TS, u64::from(last)),
+    ] {
+        io.write_relaxed(c + offset, v as u32);
+        io.write_relaxed(c + offset + 4, (v >> 32) as u32);
+    }
+    c
 }
 
-macro_rules! enable_block {
-    ($io:ident, $n:ident, $state:ident, $c:ident, $phase:expr $(, $before_enable:expr)?) => {{
-        // A fault or abort that latched after the last block retired is not stale. It stays
-        // and refuses the start below.
-        $io.write_relaxed($c + ch::INTCLEAR, !LATE);
-        $io.write_relaxed(
-            $c + ch::INTSTATUS_ENA,
-            int::TERMINAL | int::CH_SUSPENDED,
-        );
-        // Complete CPU stores to the source before arming the channel.
-        rp1_proto::barrier();
-        if $io.read($c + ch::INTSTATUS) != 0 {
-            return Err(Error::Busy);
-        }
-        // Signal only a clean channel. The ISR must not latch stale status for this block.
-        let signal = if M::INTERRUPT {
-            Line::<M>::prepare($n, $phase)?;
-            int::TERMINAL
-        } else {
-            0
-        };
-        $io.write_relaxed($c + ch::INTSIGNAL_ENA, signal);
-        // CH_INTSIGNAL_ENA is ignored once CHEN is set, so the device must hold it first.
-        if M::INTERRUPT && $io.read($c + ch::INTSIGNAL_ENA) & int::TERMINAL != signal {
-            return Err(disarm($io, $c));
-        }
-        $(if $before_enable.is_err() {
-            return Err(disarm($io, $c));
-        })?
-        *$state = State::Active;
-        $io.write(
-            BASE + common::CHEN,
-            (1 << $n) | (1 << ($n as u32 + common::CHEN_WE_SHIFT)),
-        );
-        Ok(())
-    }};
+/// Arms the status of a programmed channel, runs `before_enable` and sets CHEN. Nothing is
+/// enabled on an error.
+///
+/// Size (STATIC, `opt-level = "z"`): as a function rather than a macro, `start_block` is 16 B
+/// larger in ISRAM per instantiation (432 to 448 B in `dma-parity`).
+#[inline(always)]
+fn enable_block<M: Mode, R: Registers>(
+    io: &mut R,
+    n: u8,
+    state: &mut State,
+    c: usize,
+    phase: Phase,
+    before_enable: impl FnOnce(&mut R) -> Result<(), Error>,
+) -> Result<(), Error> {
+    // A fault or abort that latched after the last block retired is not stale. It stays
+    // and refuses the start below.
+    io.write_relaxed(c + ch::INTCLEAR, !LATE);
+    io.write_relaxed(c + ch::INTSTATUS_ENA, int::TERMINAL | int::CH_SUSPENDED);
+    // Complete CPU stores to the source before arming the channel.
+    rp1_proto::barrier();
+    if io.read(c + ch::INTSTATUS) != 0 {
+        return Err(Error::Busy);
+    }
+    // Signal only a clean channel. The ISR must not latch stale status for this block.
+    let signal = if M::INTERRUPT {
+        Line::<M>::prepare(n, phase)?;
+        int::TERMINAL
+    } else {
+        0
+    };
+    io.write_relaxed(c + ch::INTSIGNAL_ENA, signal);
+    // CH_INTSIGNAL_ENA is ignored once CHEN is set, so the device must hold it first.
+    if M::INTERRUPT && io.read(c + ch::INTSIGNAL_ENA) & int::TERMINAL != signal {
+        return Err(disarm(io, c));
+    }
+    if before_enable(io).is_err() {
+        return Err(disarm(io, c));
+    }
+    *state = State::Active;
+    io.write(
+        BASE + common::CHEN,
+        (1 << n) | (1 << (n as u32 + common::CHEN_WE_SHIFT)),
+    );
+    Ok(())
 }
 
 #[rp1_rt::isram]
@@ -1005,7 +1011,10 @@ fn start_block<M: Mode>(
     if src.0.abs_diff(dst.0) < u64::from(len) {
         return Err(Error::Invalid);
     }
-    prepare_block!(io, n, state, c, src.0, dst.0, (len >> w) - 1);
+    if *state != State::Idle || enabled(io, n) {
+        return Err(Error::Busy);
+    }
+    let c = write_block_addresses(io, n, src.0, dst.0, (len >> w) - 1);
     io.write_relaxed(
         c + ch::CTL_L,
         ctl_l::NONPOSTED_LAST_WRITE_EN
@@ -1029,7 +1038,7 @@ fn start_block<M: Mode>(
         c + ch::CFG_H,
         (u32::from(n) << cfg2::PRIORITY_SHIFT) | cfg2::HS_SEL_SRC | cfg2::HS_SEL_DST,
     );
-    enable_block!(io, n, state, c, Phase::Payload)
+    enable_block::<M, _>(io, n, state, c, Phase::Payload, |_| Ok(()))
 }
 
 struct Block {
@@ -1051,7 +1060,10 @@ fn program_block<M: Mode, R: Registers>(
     phase: Phase,
     before_enable: impl FnOnce(&mut R) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    prepare_block!(io, n, state, c, block.src.0, block.dst.0, block.count - 1);
+    if *state != State::Idle || enabled(io, n) {
+        return Err(Error::Busy);
+    }
+    let c = write_block_addresses(io, n, block.src.0, block.dst.0, block.count - 1);
     io.write_relaxed(
         c + ch::CTL_L,
         ctl_l::NONPOSTED_LAST_WRITE_EN
@@ -1065,7 +1077,7 @@ fn program_block<M: Mode, R: Registers>(
         c + ch::CFG_H,
         (u32::from(n) << cfg2::PRIORITY_SHIFT) | block.cfg_h,
     );
-    enable_block!(io, n, state, c, phase, before_enable(io))
+    enable_block::<M, _>(io, n, state, c, phase, before_enable)
 }
 
 #[rp1_rt::isram]
