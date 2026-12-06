@@ -655,12 +655,12 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `NoSharedMemory` | NOTE が共有メモリを宣言していない |
 | `Startup(StartupError)` | RP1 がこの boot の共有メモリ起動を拒否した（§4.1） |
 | `Busy` | listener か端点を別の所有者が持っている、RPC の枠がすべて未回収、`writer = "both"` の block の書き込み区間が開いている |
-| `NoSuchEndpoint` | NOTE がその名前・種類の端点を宣言していない（その名前の ring・block・channel・RPC が無い。channel 名が RPC のこともある）。`-` を含む ring 名は channel・RPC の片側で、単独では開けない。ファームが宣言する端点を開く |
-| `PeerDown(PeerDown)` | RP1 がもう使えない（セッションの有無を問わない）: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（boot epoch か世代が変わった）、`LinkDown`（BAR2 が `0xffff_ffff` を読む PCIe link down か、RP1 が窓の喪失 `SHM_WINDOW_LOST` を公開した。セッション前の `Firmware::open`・`Monitor::status`・起動でも同じ。再試行では戻らない。RP1 を再ロードする）、`Supervisor`（独立した supervisor が失効させた） |
+| `NoSuchEndpoint` | その名前で開ける端点が無い: その名前の ring・block が NOTE に無い、名前が `-` を含む（`<name>-dn` / `<name>-up` は channel・RPC の片側で、その端点からだけ開く）、channel・RPC を他方として宣言された名前で開いた（RPC を channel として、channel や未宣言の名前を RPC として）、channel の 2 本のリングがどちらも無い。存在する ring・block の種類・向き・型が違うときは `WrongEndpoint`。ファームが宣言する端点を開く |
+| `PeerDown(PeerDown)` | RP1 がもう使えない（セッションの有無を問わない）: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（boot epoch か世代が変わった）、`LinkDown`（BAR2 の読み出しが `0xffff_ffff`（PCIe link down。`Firmware::open`・`Monitor::status`・起動・セッション）、RP1 が窓の喪失 `SHM_WINDOW_LOST` を公開した（起動・セッション）、起動中に公開された `PLAT_PCIE` が `PcieState::Lost`。`Monitor::status` がこれを返すのは ABI 語が全 1 のときだけで、公開された `SHM_WINDOW_LOST` は `Ok(Status { shm: ShmState::WindowLost, .. })` として返す。再試行では戻らない。RP1 を再ロードする）、`Supervisor`（独立した supervisor が失効させた） |
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |
 | `NoSession` | `wait_ready` がまだセッションを開いていない |
 | `NoStatus` | 状態語がまだ有効でない（未起動か、読み出し中に再起動した）。読み直す |
-| `WrongEndpoint` | NOTE はその名前の端点を別の型・種類で宣言している（block を ring として開いた、Linux 向きのリングを RP1 向きとして開いた、要素の型が違うなど）。宣言どおりに開く。channel を RPC の client として、RPC を channel として開くと `NoSuchEndpoint` |
+| `WrongEndpoint` | その名前の ring・block はあるが、種類・向き・型が違う（block を ring として開いた、Linux 向きのリングを RP1 向きとして開いた、要素の型が違う、channel・RPC のリングの型が違うなど）。宣言どおりに開く。channel を RPC の client として、RPC を channel として開くと `NoSuchEndpoint` |
 | `InvalidPair { name, reason }` | NOTE の `<name>-dn` / `<name>-up` が対を成さない。`reason`（`PairFault`）: `MissingRing`、`Direction`、`Cores`、`RpcDepth`、`RpcOverwrite`。宣言を直す |
 | `ReadOnly` | `writer = "rp1"` の block への `write` / `begin_write` / `reclaim`。Linux は読むだけ |
 | `SharedBlock` | `writer = "both"` の block への `write`。`begin_write` を使う |

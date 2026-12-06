@@ -50,10 +50,13 @@ pub enum Error {
     /// Another owner holds the listener or endpoint, all RPC slots have outstanding requests, or a
     /// writer=both block has a write section open ([`crate::Block::begin_write`]).
     Busy,
-    /// The firmware's note declares no endpoint of this name and kind: no ring or block of
-    /// this name, no channel of this name (it may be an RPC), or no RPC of this name. Ring
-    /// names with `-` are the halves of a channel or RPC and open only through it. Open an
-    /// endpoint the firmware declares.
+    /// There is no endpoint to open under this name: the note declares no ring or block of
+    /// this name; the name has a `-` (the rings `<name>-dn`/`<name>-up` are the halves of a
+    /// channel or RPC and open only through it); or a channel or RPC is opened under a name
+    /// the note declares as the other one (an RPC opened as a channel, a channel or unknown
+    /// name opened as an RPC) or a channel neither of whose rings exists. A ring or block that
+    /// exists with another kind, direction or message type is [`Error::WrongEndpoint`]. Open
+    /// an endpoint the firmware declares.
     NoSuchEndpoint,
     /// RP1 cannot be used any more, with or without a session; the variant says why.
     PeerDown(PeerDown),
@@ -65,10 +68,10 @@ pub enum Error {
     /// The status words are not valid now: RP1 has not written them yet, or it restarted
     /// during the read. Read again.
     NoStatus,
-    /// The note declares this endpoint with another message type or kind (a block opened as a
-    /// ring, a ring to Linux opened as a ring to RP1, another element type). Open it as
-    /// declared. A channel opened as an RPC client, or an RPC as a channel, is
-    /// [`Error::NoSuchEndpoint`].
+    /// A ring or block of this name exists, declared with another kind, direction or message
+    /// type (a block opened as a ring, a ring to Linux opened as a ring to RP1, another element
+    /// type; for a channel or RPC, a ring with another message type). Open it as declared. A
+    /// channel opened as an RPC client, or an RPC as a channel, is [`Error::NoSuchEndpoint`].
     WrongEndpoint,
     /// The note declares the two rings of the channel or RPC `name` in a way that cannot form
     /// a pair; `reason` says how. The note contradicts itself: fix the declaration.
@@ -130,9 +133,14 @@ pub enum PeerDown {
     },
     /// The boot epoch or shared-memory generation changed.
     Restarted,
-    /// RP1 is unreachable: BAR2 reads `0xffff_ffff` (the PCIe link is down), or RP1 published
-    /// that it lost the shared-memory window (`SHM_WINDOW_LOST`). Reported before a session
-    /// exists as well. Does not recover by retrying: reload RP1.
+    /// RP1 is unreachable. Causes: a read through BAR2 returns `0xffff_ffff` (the PCIe link is
+    /// down; `Firmware::open`, [`Monitor::status`](crate::Monitor::status), startup and a
+    /// session); RP1 published that it lost the shared-memory window (`SHM_WINDOW_LOST`, seen
+    /// by startup and a session); or, during startup, the published PCIe state `PLAT_PCIE` is
+    /// [`PcieState::Lost`](rp1_proto::status::PcieState::Lost). `Monitor::status` itself
+    /// returns this only for an all-ones ABI word: it reports a published `SHM_WINDOW_LOST` as
+    /// `Ok(Status { shm: ShmState::WindowLost, .. })`. Does not recover by retrying: reload
+    /// RP1.
     LinkDown,
     /// An independent supervisor invalidated the current session.
     Supervisor,

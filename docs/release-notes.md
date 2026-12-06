@@ -26,7 +26,7 @@ STATIC
   | Before | After |
   |---|---|
   | `rp1_linux::Error::LinkDown` (BAR2 reads all ones: `Firmware::open`, `Monitor::status`, startup) | `Error::PeerDown(PeerDown::LinkDown)`, as from an attached session |
-  | `Error::Unknown` (no endpoint of that name and kind) | `Error::NoSuchEndpoint` |
+  | `Error::Unknown` (no endpoint under that name: no such ring or block, a `-` half, a channel/RPC name of the other kind, a channel without rings) | `Error::NoSuchEndpoint`; an existing ring or block of another kind, direction or type stays `Error::WrongEndpoint` |
   | `Error::Unknown` from `Monitor::open` / `Firmware::open` or a doorbell lookup when the note has no LINK record | `Error::Note(note::Error::Missing { kind: LINK })` |
 
 - **Breaking. STATIC.** `rp1_proto::Error` is split by what failed. Ring, block and
