@@ -620,8 +620,11 @@ enum Stage {
 /// A cancel step halts the TX SM, masks an RX request, requests the payload stop and, for a TX
 /// channel that is still enabled, makes room in a full FIFO. It then continues with step 3.
 /// [`Self::try_cancel`] takes one step. [`Self::cancel_until`] repeats steps until its
-/// deadline and stops a running ACK at every exit. Drop takes one step and then gives a
-/// running ACK a short bound before it stops it.
+/// deadline. On an exit without proof (deadline, refused context) it requests disable of a
+/// running ACK. That stop may still be unproven on return, with the channel enabled. The
+/// claims stay held until proof, and the next check repeats the ACK once it has observed a
+/// stop without DONE. Drop takes one step and then polls a running ACK for a short deadline
+/// before it requests the same disable.
 #[must_use]
 pub struct PioTransfer<'t, M: Mode> {
     inner: Retiring<'t, M>,
