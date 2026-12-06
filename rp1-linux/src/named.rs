@@ -58,7 +58,7 @@ fn pair<'a, Tx: Message, Rx: Message>(
     rpc: bool,
 ) -> Result<(ShmRegion<'a>, ShmRegion<'a>)> {
     if name.contains('-') {
-        return Err(Error::Unknown);
+        return Err(Error::NoSuchEndpoint);
     }
     let mut is_rpc = false;
     for record in note
@@ -69,7 +69,7 @@ fn pair<'a, Tx: Message, Rx: Message>(
         is_rpc |= rpc_name(record.value)? == name;
     }
     if rpc != is_rpc {
-        return Err(Error::Unknown);
+        return Err(Error::NoSuchEndpoint);
     }
     let down = find_region(note, &format!("{name}-dn"));
     let up = find_region(note, &format!("{name}-up"));
@@ -81,7 +81,7 @@ fn pair<'a, Tx: Message, Rx: Message>(
     };
     let (down, up) = match (down, up) {
         (Some(down), Some(up)) => (down, up),
-        (None, None) if !rpc => return Err(Error::Unknown),
+        (None, None) if !rpc => return Err(Error::NoSuchEndpoint),
         _ => return invalid(PairFault::MissingRing),
     };
     if down.kind != ShmKind::RingToRp1 || up.kind != ShmKind::RingToLinux {

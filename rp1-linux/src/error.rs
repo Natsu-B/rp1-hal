@@ -50,13 +50,13 @@ pub enum Error {
     /// Another owner holds the listener or endpoint, all RPC slots have outstanding requests, or a
     /// writer=both block has a write section open ([`crate::Block::begin_write`]).
     Busy,
-    /// The firmware's note has no such endpoint (or, for status, no LINK record).
-    Unknown,
-    /// The current session lost its serving core or its connection.
+    /// The firmware's note declares no endpoint of this name and kind: no ring or block of
+    /// this name, no channel of this name (it may be an RPC), or no RPC of this name. Ring
+    /// names with `-` are the halves of a channel or RPC and open only through it. Open an
+    /// endpoint the firmware declares.
+    NoSuchEndpoint,
+    /// RP1 cannot be used any more, with or without a session; the variant says why.
     PeerDown(PeerDown),
-    /// BAR2 reads 0xffff_ffff: the PCIe link to RP1 is down. An attached
-    /// session reports this through `PeerDown(LinkDown)`.
-    LinkDown,
     /// The firmware's status words are layout version `firmware`, not this crate's.
     Abi { firmware: u16 },
     /// No session yet: call [`Firmware::wait_ready`](crate::Firmware::wait_ready) before
@@ -67,7 +67,8 @@ pub enum Error {
     NoStatus,
     /// The note declares this endpoint with another message type or kind (a block opened as a
     /// ring, a ring to Linux opened as a ring to RP1, another element type). Open it as
-    /// declared. A channel opened as an RPC client, or an RPC as a channel, is [`Error::Unknown`].
+    /// declared. A channel opened as an RPC client, or an RPC as a channel, is
+    /// [`Error::NoSuchEndpoint`].
     WrongEndpoint,
     /// The note declares the two rings of the channel or RPC `name` in a way that cannot form
     /// a pair; `reason` says how. The note contradicts itself: fix the declaration.
@@ -129,7 +130,9 @@ pub enum PeerDown {
     },
     /// The boot epoch or shared-memory generation changed.
     Restarted,
-    /// The current session lost its PCIe window.
+    /// RP1 is unreachable: BAR2 reads `0xffff_ffff` (the PCIe link is down), or RP1 published
+    /// that it lost the shared-memory window (`SHM_WINDOW_LOST`). Reported before a session
+    /// exists as well. Does not recover by retrying: reload RP1.
     LinkDown,
     /// An independent supervisor invalidated the current session.
     Supervisor,
@@ -218,18 +221,22 @@ impl fmt::Display for Error {
                 f,
                 "the endpoint is held, all RPC slots are outstanding, or a shared block has a write section open"
             ),
-            Self::Unknown => write!(f, "the firmware's note has no such endpoint"),
+            Self::NoSuchEndpoint => write!(f, "the firmware's note declares no such endpoint"),
             Self::PeerDown(PeerDown::Terminal {
                 core,
                 state,
                 reason,
             }) => write!(f, "RP1 proc{core} is {state:?} (reason {reason:#x})"),
             Self::PeerDown(PeerDown::Restarted) => write!(f, "RP1 session restarted"),
-            Self::PeerDown(PeerDown::LinkDown) => write!(f, "RP1 session lost its PCIe link"),
+            Self::PeerDown(PeerDown::LinkDown) => {
+                write!(
+                    f,
+                    "RP1 is unreachable: PCIe link down or shared-memory window lost"
+                )
+            }
             Self::PeerDown(PeerDown::Supervisor) => {
                 write!(f, "supervisor reported RP1 unavailable")
             }
-            Self::LinkDown => write!(f, "BAR2 reads 0xffffffff: PCIe link down"),
             Self::Abi { firmware } => write!(
                 f,
                 "the firmware's status words are RL v{firmware}, this rp1-linux reads \

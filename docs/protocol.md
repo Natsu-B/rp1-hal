@@ -644,7 +644,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 |---|---|
 | `Io` | system call の失敗。UIO ノードや boot DT の NOTE が無い、UIO の属性がファームと合わない |
 | `Shm(..)` | 上の `rp1_proto::shm::Error`（`Lost` を除く） |
-| `Note(..)` | boot DT の NOTE が不正か別の版（`rp1_proto::note::Error`） |
+| `Note(..)` | boot DT の NOTE が不正か別の版（`rp1_proto::note::Error`）。status と doorbell に要る LINK record が無いと `Missing { kind: LINK }` |
 | `Header(..)` | 上の `rp1_proto::shm::HeaderError`（`OtherSession` を除く。それは `PeerDown(Restarted)`） |
 | `RegionCount { header, note }` | ヘッダーの領域数と NOTE の `SHM_REGION` 数が違う（ヘッダーの digest は NOTE と一致した）。ヘッダーが公開した領域数を NOTE とファームの宣言と比べる |
 | `Lost(n)` | overwrite リングで n 件が上書きされた。次の読み出しはその後から続く |
@@ -655,13 +655,12 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `NoSharedMemory` | NOTE が共有メモリを宣言していない |
 | `Startup(StartupError)` | RP1 がこの boot の共有メモリ起動を拒否した（§4.1） |
 | `Busy` | listener か端点を別の所有者が持っている、RPC の枠がすべて未回収、`writer = "both"` の block の書き込み区間が開いている |
-| `Unknown` | NOTE にその端点が無い（status では LINK record が無い） |
-| `PeerDown(PeerDown)` | セッションが使えなくなった: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（boot epoch か世代が変わった）、`LinkDown`（セッションの PCIe 窓が失われた）、`Supervisor`（独立した supervisor が失効させた） |
-| `LinkDown` | BAR2 が `0xffff_ffff` を読む。セッションを attach した後は `PeerDown(LinkDown)` として返る |
+| `NoSuchEndpoint` | NOTE がその名前・種類の端点を宣言していない（その名前の ring・block・channel・RPC が無い。channel 名が RPC のこともある）。`-` を含む ring 名は channel・RPC の片側で、単独では開けない。ファームが宣言する端点を開く |
+| `PeerDown(PeerDown)` | RP1 がもう使えない（セッションの有無を問わない）: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（boot epoch か世代が変わった）、`LinkDown`（BAR2 が `0xffff_ffff` を読む PCIe link down か、RP1 が窓の喪失 `SHM_WINDOW_LOST` を公開した。セッション前の `Firmware::open`・`Monitor::status`・起動でも同じ。再試行では戻らない。RP1 を再ロードする）、`Supervisor`（独立した supervisor が失効させた） |
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |
 | `NoSession` | `wait_ready` がまだセッションを開いていない |
 | `NoStatus` | 状態語がまだ有効でない（未起動か、読み出し中に再起動した）。読み直す |
-| `WrongEndpoint` | NOTE はその名前の端点を別の型・種類で宣言している（block を ring として開いた、Linux 向きのリングを RP1 向きとして開いた、要素の型が違うなど）。宣言どおりに開く。channel を RPC の client として、RPC を channel として開くと `Unknown` |
+| `WrongEndpoint` | NOTE はその名前の端点を別の型・種類で宣言している（block を ring として開いた、Linux 向きのリングを RP1 向きとして開いた、要素の型が違うなど）。宣言どおりに開く。channel を RPC の client として、RPC を channel として開くと `NoSuchEndpoint` |
 | `InvalidPair { name, reason }` | NOTE の `<name>-dn` / `<name>-up` が対を成さない。`reason`（`PairFault`）: `MissingRing`、`Direction`、`Cores`、`RpcDepth`、`RpcOverwrite`。宣言を直す |
 | `ReadOnly` | `writer = "rp1"` の block への `write` / `begin_write` / `reclaim`。Linux は読むだけ |
 | `SharedBlock` | `writer = "both"` の block への `write`。`begin_write` を使う |

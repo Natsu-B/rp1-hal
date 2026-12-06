@@ -228,7 +228,6 @@ impl Session {
     }
     fn check_peer(&self, core: u8) -> Result<()> {
         match check_core(&self.link, core) {
-            Err(Error::LinkDown) => Err(Error::PeerDown(PeerDown::LinkDown)),
             Err(error @ Error::PeerDown(PeerDown::Terminal { .. })) => {
                 self.wake.check_terminal_epoch(&self.link)?;
                 Err(error)
@@ -283,7 +282,7 @@ impl Firmware {
         let link = Mapping::link(Access::Shared)?;
         let magic = link.read(proto::link::HANDOFF_MAGIC);
         if magic == u32::MAX {
-            return Err(Error::LinkDown);
+            return Err(Error::PeerDown(PeerDown::LinkDown));
         }
         if magic != proto::link::MAGIC
             || link.read(proto::link::HANDOFF_PHYS_LOW) != area.phys as u32
@@ -330,7 +329,7 @@ impl Firmware {
     }
     /// The note's region `name`, checked against the message type.
     fn region<T: Message>(&self, name: &str) -> Result<ShmRegion<'_>> {
-        let r = find_region(Note::parse(&self.note)?, name).ok_or(Error::Unknown)?;
+        let r = find_region(Note::parse(&self.note)?, name).ok_or(Error::NoSuchEndpoint)?;
         check_type::<T>(&r)?;
         Ok(r)
     }
@@ -339,7 +338,7 @@ impl Firmware {
     /// endpoint opens them.
     fn ring<T: Message>(&self, name: &str, kind: ShmKind) -> Result<ShmRegion<'_>> {
         if name.contains('-') {
-            return Err(Error::Unknown);
+            return Err(Error::NoSuchEndpoint);
         }
         let r = self.region::<T>(name)?;
         if r.kind != kind {
@@ -502,7 +501,9 @@ impl Firmware {
     }
     /// The doorbell of `core` (0 = proc0) that the note's LINK record declares.
     fn doorbell(&self, core: u8) -> Result<Doorbell> {
-        let record = Note::parse(&self.note)?.get(LINK).ok_or(Error::Unknown)?;
+        let record = Note::parse(&self.note)?
+            .get(LINK)
+            .ok_or(Error::Note(proto::note::Error::Missing { kind: LINK }))?;
         let pin = Link::parse(record.value)?.cores[core as usize]
             .doorbell
             // Note::parse refuses an endpoint that needs this doorbell without it.
@@ -565,12 +566,12 @@ fn overflow(overwrite: bool) -> shm::Overflow {
 pub const POLL: Duration = Duration::from_millis(1);
 
 /// `Err(PeerDown)` once the core stopped, panicked or faulted (one link-page read while it
-/// runs), `Err(LinkDown)` when its state reads all ones.
+/// runs), `Err(PeerDown(LinkDown))` when its state reads all ones.
 fn check_core(link: &Mapping, core: u8) -> Result<()> {
     let block = proto::status::BLOCKS[core as usize];
     let word = link.read(block + proto::status::STATE);
     if word == u32::MAX {
-        return Err(Error::LinkDown);
+        return Err(Error::PeerDown(PeerDown::LinkDown));
     }
     let state = CoreState::from_word(word);
     if !state.is_terminal() {
@@ -1192,6 +1193,20 @@ mod tests {
         rpcs: &[&str],
         depth: u32,
     ) -> Vec<u8> {
+        build_note(Some(doorbells), rings, rpcs, depth)
+    }
+
+    /// A valid note without a LINK record (and so without shared memory).
+    pub(crate) fn note_without_link() -> Vec<u8> {
+        build_note(None, &[], &[], 4)
+    }
+
+    fn build_note(
+        doorbells: Option<[Option<u8>; 2]>,
+        rings: &[(&str, u8, bool)],
+        rpcs: &[&str],
+        depth: u32,
+    ) -> Vec<u8> {
         use proto::note::{self, Link, LinkCore};
         let mut records = Vec::new();
         let mut record = |kind: u16, flags: u16, value: &[u8]| {
@@ -1217,7 +1232,7 @@ mod tests {
             phys: proto::SHM_PHYS,
         };
         record(SHM_AREA, 1, &area.encode());
-        let mut cores = doorbells.map(|doorbell| LinkCore {
+        let mut cores = doorbells.unwrap_or_default().map(|doorbell| LinkCore {
             doorbell,
             ..LinkCore::default()
         });
@@ -1235,7 +1250,9 @@ mod tests {
             };
             record(note::LINK_WAKE, 1, &wake.encode());
         }
-        record(note::LINK, 0, &Link { cores }.encode());
+        if doorbells.is_some() {
+            record(note::LINK, 0, &Link { cores }.encode());
+        }
         let body = shm::ring_body_size(4, depth as usize).unwrap() as u16;
         for (i, &(name, core, irq)) in rings.iter().enumerate() {
             let up = name.ends_with("-up");
@@ -1296,9 +1313,15 @@ mod tests {
             Some(r.session.clone()),
         );
         // `x-dn` is in the note, yet only a channel or rpc may open it.
-        assert!(matches!(fw.ring_tx::<u32>("x-dn"), Err(Error::Unknown)));
-        assert!(matches!(fw.ring_rx::<u32>("x-dn"), Err(Error::Unknown)));
-        assert!(matches!(fw.ring_tx::<u32>("y"), Err(Error::Unknown)));
+        assert!(matches!(
+            fw.ring_tx::<u32>("x-dn"),
+            Err(Error::NoSuchEndpoint)
+        ));
+        assert!(matches!(
+            fw.ring_rx::<u32>("x-dn"),
+            Err(Error::NoSuchEndpoint)
+        ));
+        assert!(matches!(fw.ring_tx::<u32>("y"), Err(Error::NoSuchEndpoint)));
         // `x` passes the note and fails only for want of its UIO node on this host.
         assert!(matches!(fw.ring_tx::<u32>("x"), Err(Error::Io(_))));
         assert!(matches!(fw.ring_rx::<u32>("x"), Err(Error::WrongEndpoint)));

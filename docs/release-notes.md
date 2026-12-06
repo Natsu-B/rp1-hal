@@ -2,6 +2,16 @@
 
 STATIC
 
+- **Breaking. STATIC.** rp1-linux reports an unreachable RP1 one way, and names a missing
+  endpoint. A PCIe link that is down reads the same with or without a session and has the
+  same remedy, so it is always `PeerDown(PeerDown::LinkDown)`. Firmware is unchanged.
+
+  | Before | After |
+  |---|---|
+  | `rp1_linux::Error::LinkDown` (BAR2 reads all ones: `Firmware::open`, `Monitor::status`, startup) | `Error::PeerDown(PeerDown::LinkDown)`, as from an attached session |
+  | `Error::Unknown` (no endpoint of that name and kind) | `Error::NoSuchEndpoint` |
+  | `Error::Unknown` from `Monitor::open` / `Firmware::open` or a doorbell lookup when the note has no LINK record | `Error::Note(note::Error::Missing { kind: LINK })` |
+
 - **Breaking. STATIC.** `rp1_proto::Error` is split by what failed. Ring, block and
   newest-value calls return `rp1_proto::shm::Error` (re-exported as `rp1_link::Error`), whose
   variants each have one cause and one remedy; `Header::open` returns `shm::HeaderError`; the

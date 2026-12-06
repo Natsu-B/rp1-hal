@@ -20,7 +20,7 @@ fn pair_names_and_kinds_are_checked_before_uio() {
     ] {
         assert!(matches!(
             pair::<u32, u32>(note, name, rpc),
-            Err(Error::Unknown)
+            Err(Error::NoSuchEndpoint)
         ));
     }
     assert!(matches!(

@@ -71,7 +71,9 @@ impl Monitor {
     pub(crate) fn new(link: Rc<Mapping>, note: &[u8]) -> Result<Self> {
         // Without the record the words at 0x40.. are not status words, or are stale ones (the
         // loader does not clear them).
-        let record = Note::parse(note)?.get(LINK).ok_or(Error::Unknown)?;
+        let record = Note::parse(note)?
+            .get(LINK)
+            .ok_or(Error::Note(rp1_proto::note::Error::Missing { kind: LINK }))?;
         Ok(Self {
             link,
             heartbeat_ms: Link::parse(record.value)?.cores.map(|c| c.heartbeat_ms),
@@ -82,7 +84,7 @@ impl Monitor {
     ///
     /// `Err(NoStatus)` unless the ABI word matches and `EPOCH` is even and unchanged
     /// across the read (no firmware restart in between; never started looks the same).
-    /// `Err(LinkDown)` when the ABI word reads all ones, `Err(Abi)` for a firmware with another
+    /// `Err(PeerDown(LinkDown))` when the ABI word reads all ones, `Err(Abi)` for a firmware with another
     /// version of this layout. The details of a
     /// core are final when its state is terminal. The two cores, their beats, the shm words and
     /// the platform words are not one snapshot.
@@ -91,7 +93,7 @@ impl Monitor {
         let epoch = read(s::EPOCH);
         let abi = read(s::ABI);
         if abi == u32::MAX {
-            return Err(Error::LinkDown);
+            return Err(Error::PeerDown(PeerDown::LinkDown));
         }
         if let Some(firmware) = s::abi_version(abi)
             && firmware != s::ABI_VERSION
@@ -246,7 +248,23 @@ mod tests {
         m.link.write(s::ABI, 0);
         assert!(not_ready(&m));
         m.link.write(s::ABI, u32::MAX);
-        assert!(matches!(m.status(), Err(Error::LinkDown)));
+        assert!(matches!(
+            m.status(),
+            Err(Error::PeerDown(PeerDown::LinkDown))
+        ));
+    }
+
+    /// Without the LINK record the words at 0x40.. are not status words.
+    #[test]
+    fn a_note_without_link_has_no_status() {
+        let error = Monitor::new(anon(0x4000), &crate::tests::note_without_link()).err();
+        assert!(
+            matches!(
+                error,
+                Some(Error::Note(rp1_proto::note::Error::Missing { kind: LINK }))
+            ),
+            "{error:?}"
+        );
     }
 
     /// An RL v2 firmware (no platform words) is named as such, not reported as not ready.

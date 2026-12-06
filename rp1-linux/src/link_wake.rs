@@ -57,7 +57,7 @@ impl Profile {
     ) -> Result<(wake::Session, u32)> {
         let word = page.read(mailbox::BOOT_EPOCH);
         if word == u32::MAX {
-            return Err(Error::LinkDown);
+            return Err(Error::PeerDown(PeerDown::LinkDown));
         }
         // A warm reload can clear the mailbox while BAR2 is still mapped.
         let epoch = BootEpoch::new(word)?;
