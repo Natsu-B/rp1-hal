@@ -2,6 +2,39 @@
 
 STATIC
 
+- **Breaking. STATIC.** rp1-hal waits follow one convention. Non-blocking calls are
+  `try_*` returning `Result<Try<T>, E>`. IRQ waits go through `x.blocking(&mut wait_timer)`
+  and explicit polling through `x.polling()`, both with methods `*_until(end)` that take an
+  absolute `Deadline`. By-value teardowns (`free_until`, `free_polling`,
+  `free_polling_until`) keep their names and arguments. Errors keep a plain `Timeout` and
+  carry every other timer refusal as `Wait(timer::Error)`. `Deadline::after(Duration::ZERO)`
+  is now `Ok`: a deadline that has already elapsed. Work not yet started refuses it with
+  `Timeout` before touching the device; running DMA work makes one final probe.
+
+  | Before | After |
+  |---|---|
+  | UART `try_write_byte`, `try_flush` → `Result<bool, _>`; `try_read_byte` → `Result<Option<u8>, _>` | `Result<Try<()>, _>`, `Result<Try<u8>, _>` |
+  | UART `write_polling(bytes, end)`, `read_polling(bytes, end)`, `flush_polling(end)` | `uart.polling().write_until` / `read_until` / `flush_until` |
+  | `uart::Error::{InvalidDeadline, WrongContext, Masked, IrqUnavailable, AlarmUnavailable}` | `uart::Error::Wait(timer::Error)` |
+  | `Adc::try_sample()` → `Result<Option<u16>, _>` | `Result<Try<u16>, _>` |
+  | `Adc::read_polling(ch)`, `read_polling_until(ch, end)`, `read_temperature_polling()` | `adc.polling().read_until(ch, end)`, `adc.polling().read_temperature_until(end)` |
+  | `adc::Error::{InvalidDeadline, WrongContext, Masked, IrqUnavailable, AlarmUnavailable}` | `adc::Error::Wait(timer::Error)` |
+  | SPI `transfer_polling(r, w, end)`, `flush_polling(end)` | `spi.polling().transfer_until(r, w, end)`, `flush_until(end)` |
+  | `spi::Error::{InvalidDeadline, WrongContext, IrqUnavailable, AlarmUnavailable}` (`Masked` folded into `WrongContext`) | `spi::Error::Wait(timer::Error)` |
+  | I²C `transaction_polling(addr, ops)`, `transaction_polling_until(addr, ops, end)` | `i2c.polling().transaction_until(addr, ops, end)` (or the `polling()` embedded-hal impl) |
+  | `i2c::Error::{InvalidDeadline, WrongContext, IrqUnavailable, AlarmUnavailable}` | `i2c::Error::Wait(timer::Error)` |
+  | I²C target `try_next_event()` → `Result<Option<Event>, _>` | `Result<Try<Event>, _>` |
+  | I²C target `next_event_until(&mut timer, end)`, `next_event_polling_until(end)` | `target.blocking(&mut timer).next_event_until(end)`, `target.polling().next_event_until(end)` |
+  | `TargetError::Bus(i2c::Error::…)` for timer refusals | `TargetError::Wait(timer::Error)` |
+  | PWM `wait_reload_until(&mut timer, end)`, `wait_reload_polling_until(end)` | `channel.blocking(&mut timer).wait_reload_until(end)`, `channel.polling().wait_reload_until(end)` |
+  | `pwm::WaitError::Timer(..)`, `pio::WaitError::Timer(..)` | `Timeout` and `Wait(timer::Error)` |
+  | DMA `try_complete()` → `Option<Result<(), Error>>` | `Result<Try<()>, Error>` |
+  | DMA `wait(&mut timer, end)`, `cancel_until(&mut timer, end)` | `t.blocking(&mut timer).wait_until(end)` (IRQ channels), `t.blocking(&mut timer).cancel_until(end)` (either mode) |
+  | DMA `wait_polling(end)` | `t.polling().wait_until(end)` (polled channels) |
+  | `Channel::copy_polling(src, dst, Duration)` | `ch.polling().copy_until(src, dst, end)` (polled channels) |
+  | `PioTxTransfer::prefill_polling(end)` | `t.polling().prefill_until(end)` (either mode) |
+  | `Deadline::after(Duration::ZERO)` → `Err(Timeout)` | `Ok` (already elapsed) |
+
 - **Breaking. STATIC.** The TX SM controls of a PIO DMA transfer are typed. `try_start_to_pio`
   returns a `PioTxTransfer`, which has them; `try_start_from_pio` returns a `PioTransfer`,
   which does not. `PioTransfer` still holds either direction: `PioTransfer::from(tx)` drops

@@ -1,9 +1,9 @@
 # Wait modes on CM5
 
 **STATIC.** Use a same-core `wait_timer = "ALARMn"` to generate managed
-device bindings. Serial drivers, ADC and PIO FIFOs use
-`.blocking(&mut p.wait_timer)`. Running PWM channels use
-`.wait_reload_until(&mut p.wait_timer, end)`. The IRQ publishes progress,
+device bindings. Every driver binds the timer once with
+`.blocking(&mut p.wait_timer)` and waits with methods ending in `_until(end)`.
+Explicit polling uses `.polling()` with the same method names. The IRQ publishes progress,
 and the calling thread waits with WFE under a deadline. Choose polling explicitly. The generator leaves an application
 IRQ to the owner when its `custom_*_handler` flag is set.
 
@@ -55,7 +55,16 @@ SRAM. The measured default ELF uses 7,904 B of ISRAM.
 
 **STATIC.** Keep the normal path on IRQ and choose the polling column for
 an intentional polling build or call. The owner and deadline apply in
-either mode.
+either mode. Non-blocking calls are named `try_*` and return
+`Result<Try<T>, E>`, where `Try::WouldBlock` means "not yet" and `Err` a failure.
+Errors keep a plain `Timeout` for the operation's own deadline and carry every other
+timer refusal as `Wait(timer::Error)`.
+
+`Deadline::after(Duration::ZERO)` is a deadline that has already elapsed. Work not
+yet started is refused with `Timeout` before any register write or probe (ADC,
+SPI, I²C, UART, I²C target events, PIO FIFO polling, PWM polling, DMA
+`copy_until`). Work already running (DMA `wait_until` and `cancel_until`, PIO DMA
+cancel) makes one final probe, and a cancellation still requests its stop.
 
 | Operation | IRQ/WFE path | Explicit polling |
 |---|---|---|
@@ -63,10 +72,11 @@ either mode.
 | UART read, write, wire flush | `uart.blocking(&mut p.wait_timer)` | `uart.polling()` |
 | SPI controller, including a GPIO CS device | `spi::Device::new(bus.blocking(&mut p.wait_timer), cs)` | `spi::Device::new(bus.polling(), cs)` |
 | I²C controller transaction | `bus.blocking(&mut p.wait_timer)` | `bus.polling()` |
-| I²C target event | `target.next_event_until(&mut p.wait_timer, end)` | `target.next_event_polling_until(end)` |
-| ADC result | `adc.blocking(&mut p.wait_timer).read(channel)` | `adc.read_polling(channel)` |
-| DMA completion | `transfer.wait(&mut p.wait_timer, end)` or `transfer.completed().await` | Set `dma.irq = false` for `transfer.wait_polling(end)` |
-| PWM channel reload | `channel.wait_reload_until(&mut p.wait_timer, end)` | `channel.wait_reload_polling_until(end)` |
+| I²C target event | `target.blocking(&mut p.wait_timer).next_event_until(end)` | `target.polling().next_event_until(end)` |
+| ADC result | `adc.blocking(&mut p.wait_timer).read_until(channel, end)` | `adc.polling().read_until(channel, end)` |
+| DMA completion | `transfer.blocking(&mut p.wait_timer).wait_until(end)` or `transfer.completed().await` | Set `dma.irq = false` for `transfer.polling().wait_until(end)` |
+| DMA cancellation | `transfer.blocking(&mut p.wait_timer).cancel_until(end)` in either mode | `try_cancel()` for one step |
+| PWM channel reload | `channel.blocking(&mut p.wait_timer).wait_reload_until(end)` | `channel.polling().wait_reload_until(end)` |
 | PIO FIFO | `fifo.blocking(&mut p.wait_timer)` | `fifo.polling()` |
 | Linux ring, RPC, channel | Omit `notify` in a schema 3 declaration. Arm endpoints before WFE. | Set `notify = "poll"` on each intended ring direction and actively service it on RP1. The Linux client reads the mode from the NOTE. |
 
