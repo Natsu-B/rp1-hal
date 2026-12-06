@@ -76,6 +76,12 @@ impl Logger {
     /// counted in [`dropped`], and `Ok` is returned.
     /// Interrupts stay enabled, so the other core may wait while a holder is preempted, and a
     /// handler that gets the lock transmits inside the handler.
+    ///
+    /// Main code waits without a deadline. A core that stops, panics or faults inside a message
+    /// never releases its claim, so main code that logs on the other core then waits for the
+    /// rest of the firmware epoch; its handlers keep dropping. Log from the end of a core
+    /// (panic or fault handling) only if the other core's main code may stop logging. A
+    /// deadline would drop messages behind a holder that is only preempted.
     pub fn write(&self, args: fmt::Arguments<'_>) -> fmt::Result {
         if self.ready.load(Ordering::Acquire) == 0 {
             return Err(fmt::Error);
