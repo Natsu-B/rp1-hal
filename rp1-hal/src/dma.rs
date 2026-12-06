@@ -645,19 +645,22 @@ fn copy_leases<M: Mode>(
     end: Deadline,
 ) -> Result<(), Error> {
     rp1_rt::interrupt::ThreadGuard::new().map_err(timer::Error::from)?;
-    copy_accepted::<M>(&mut Mmio, n, state, src, dst, end)
+    copy_accepted::<M, _>(&mut Mmio, n, state, src, dst, end, clock_current)
 }
 
-/// An elapsed or out-of-horizon deadline is refused before the block starts.
-fn copy_accepted<M: Mode>(
-    io: &mut impl Registers,
+/// An elapsed or out-of-horizon deadline is refused before the clock check, and checked again
+/// just before the block starts.
+fn copy_accepted<M: Mode, R: Registers>(
+    io: &mut R,
     n: u8,
     state: &mut State,
     src: &mut Lease<'_>,
     dst: &mut Lease<'_>,
     end: Deadline,
+    clock: impl FnOnce(&mut R) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    clock_current(io)?;
+    end.check(read_instant(io))?;
+    clock(io)?;
     end.check(read_instant(io))?;
     let mut transfer = start_leased::<M>(io, n, state, src, dst)?;
     transfer.raw.wait_or_stop(io, end)
@@ -963,7 +966,7 @@ impl<'a, M: Mode> RawTransfer<'a, M> {
         }
     }
 
-    /// The copy admitted a relative timeout before starting the block.
+    /// The copy checked its absolute deadline before starting the block.
     /// A timeout requests the stop because the caller never gets this handle.
     fn wait_or_stop(&mut self, io: &mut impl Registers, end: Deadline) -> Result<(), Error> {
         match self.wait_until(io, end) {

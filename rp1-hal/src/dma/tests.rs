@@ -867,7 +867,7 @@ fn an_invalid_raw_irq_wait_deadline_cannot_consume_visible_done() {
 }
 
 #[test]
-fn a_copy_refuses_an_elapsed_deadline_before_the_block_starts() {
+fn a_copy_refuses_an_elapsed_deadline_before_the_clock_check_and_the_start() {
     let mut io = running();
     let pool = pool::fake_pool::<2>();
     let [mut src, mut dst] = pool.leases(64).unwrap();
@@ -885,7 +885,15 @@ fn a_copy_refuses_an_elapsed_deadline_before_the_block_starts() {
     ] {
         let before = io.writes.len();
         assert_eq!(
-            copy_accepted::<Polling<1>>(&mut io, 2, &mut channel.state, &mut src, &mut dst, end),
+            copy_accepted::<Polling<1>, _>(
+                &mut io,
+                2,
+                &mut channel.state,
+                &mut src,
+                &mut dst,
+                end,
+                |_| panic!("checked the clock")
+            ),
             Err(error.into())
         );
         assert_eq!(&io.writes[before..], &[]);
