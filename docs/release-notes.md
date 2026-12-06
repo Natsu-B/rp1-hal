@@ -2,6 +2,43 @@
 
 STATIC
 
+- **Breaking. STATIC.** `rp1_proto::Error` is split by what failed. Ring, block and
+  newest-value calls return `rp1_proto::shm::Error` (re-exported as `rp1_link::Error`), whose
+  variants each have one cause and one remedy; `Header::open` returns `shm::HeaderError`; the
+  note parser returns `note::Error`, which names the record kind or byte offset that failed;
+  the bundle parser and `find_token` return `bundle::Error`. `Display` of each is a sentence.
+  The wire format and every register and memory access are unchanged.
+
+  | Before | After |
+  |---|---|
+  | `rp1_proto::Error` | `rp1_proto::shm::Error` (rings, blocks, latest); `shm::HeaderError`; `note::Error`; `bundle::Error` |
+  | `Full`, `Lost(n)` | unchanged (`shm::Error`) |
+  | `Corrupt`; `Invalid` for a slot length that is not the type's | `shm::Error::Corrupt` for both |
+  | `Invalid` from `RingTx`/`RingRx`/`Block`/`LatestTx`/`LatestRx::attach` | `shm::Error::Layout` |
+  | `Invalid` from `push_request`, `pop_request`, `newest` on an overwrite ring | `shm::Error::WrongMode` |
+  | `Invalid` from `BlockWriter::write_words`/`fill`, `BlockReader::read_word`/`read_words` | `shm::Error::OutOfBounds` |
+  | `NotReady` from `Block::read`/`read_with` | `shm::Error::Retry` |
+  | `Reset` from rp1-link endpoints, `Server::serve` after a failed reply, `LatestTx`/`LatestRx::attach` | `shm::Error::LinkLost` |
+  | `Header::open` → `Invalid`, `NotReady`, `Mismatch` | `HeaderError::Misaligned`, `NotPublished`, `OtherFirmware` (digest, caps) or `OtherSession` (generation, epoch) |
+  | note `Invalid` | `note::Error::Envelope`, `Header`, `Framing { offset }`, `Record { kind }`, `Duplicate { kind }` |
+  | note `Mismatch` | `note::Error::UnknownCritical { kind }`, `Record { kind }` (inside one record) or `Conflict { kind, with }` |
+  | note `Missing(u32)` | `note::Error::Missing { kind: u16 }` |
+  | note `Unsupported` | `note::Error::Unsupported` |
+  | `note::u16_at`, `u32_at` → `Result<_, Error>`; `ShmRegion::storage` → `Result` | `Option` |
+  | bundle `Invalid` | `bundle::Error::NotBundle`, `Unsupported`, `Header`, `Entry { index }`, `Missing { kind }`; `find_token`: `NoToken` |
+  | `find_token` `Mismatch` | `bundle::Error::RepeatedToken` |
+  | `rp1_link::OpenError::Reset` | `OpenError::LinkLost` |
+  | `OpenError::Attach(Invalid)` for an unknown `SHM_STATUS` | `OpenError::UnknownStatus(status)` |
+  | `rp1_linux::Error::Proto(e)` | `Error::Shm(e)` for ring and block calls, `Error::Note(e)` for the boot DT's note |
+  | `Proto(NotReady)` before `wait_ready` | `Error::NoSession` |
+  | `Proto(NotReady)` from `Monitor::status` | `Error::NoStatus` |
+  | `Proto(Reset)` from `Monitor::health` | `Error::PeerDown(PeerDown::Restarted)` |
+  | `Proto(Mismatch)` for an endpoint of another type, direction or kind | `Error::WrongEndpoint` |
+  | `Proto(Invalid)` from `Block::write`, `begin_write`, `reclaim` | `Error::NotWritable` |
+  | `Proto(Invalid)` for an exhausted generation | `Error::GenerationsExhausted` |
+  | `Proto(Mismatch)` for a startup result outside the protocol | `Error::Protocol` |
+  | `Proto(Mismatch)` for a header of another note, region count or LINK doorbell | `Error::Io` (`InvalidData`, with the reason); another generation: `PeerDown(Restarted)` |
+
 - **Breaking. STATIC.** rp1-hal waits follow one convention. A non-blocking readiness step is
   `try_*` returning `Result<Try<T>, E>`. IRQ waits go through `x.blocking(&mut wait_timer)`
   and explicit polling through `x.polling()`, both with methods `*_until(end)` that take an
@@ -75,7 +112,7 @@ STATIC
   wait. A slot being overwritten by the next lap (ring full, `BUSY` or the next lap's `seq`)
   is `Err(Lost(1))` at once instead of after up to 1024 retries; bulk loss is counted from a
   `head` read after the slot. A header the writer cannot produce at the observed `head` is
-  `Err(Corrupt)` (wrong length: `Err(Invalid)`) and `tail` stays, so the same error repeats
+  `Err(Corrupt)` (wrong length: then `Err(Invalid)`, now also `Corrupt`) and `tail` stays, so the same error repeats
   until the slot changes; `NotReady` is no longer returned there.
 
 - **Breaking. STATIC.** `rp1_link::OpenError::Rejected(StartupError)` carries a startup

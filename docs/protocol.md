@@ -5,7 +5,7 @@ M3 側（`rp1-link`）と Linux 側（`rp1-linux`）の両方がそれを使う�
 
 wire は 1 つだけ: ELF note type `0x52503103`、NOTE descriptor version 3（`rp1_proto::note::VERSION`）、
 DDR 領域ヘッダーの版 2（§1.3）、DT の `rp1,abi = <3>`。ファーム、ローダー、DT、Linux のクライアントは同じツリーからビルドしたものを組み合わせる。
-古い版の NOTE やヘッダーは読み手が拒否する（`Unsupported` / `NotReady`）。
+古い版の NOTE やヘッダーは読み手が拒否する（`note::Error::Unsupported` / `HeaderError::NotPublished`）。
 
 主張には根拠の強さを付ける: HW（実機で確認）、STATIC（コードと試験から）、DOC（データシートなど）、HYP（仮説）。
 
@@ -128,7 +128,7 @@ T   payload 8 バイト境界に 0 埋め
 読み手（`pop`）:
 
 1. `head`（手元）を読む。`tail == head` なら空 → `None`。実装は前回読んだ `head` を持ち、それで空に見えるときだけ読み直す（読み直した後に barrier）。
-2. barrier 後にスロット `tail` を読み、`seq == tail`（違えば `Corrupt`）と `len == size_of::<T>()`（違えば `Invalid`）を確かめ、
+2. barrier 後にスロット `tail` を読み、`seq == tail`（違えば `Corrupt`）と `len == size_of::<T>()`（違えば `Corrupt`）を確かめ、
    payload を普通のメモリへコピーする。失敗したスロットは消費しない。
 3. barrier 後に `tail += 1` を相手側へ書く（posted）。
 
@@ -158,13 +158,13 @@ T   payload 8 バイト境界に 0 埋め
   - 読み直した `head` で `head-tail > depth` なら、スロットの seq を見ずに上と同じ一括の `Lost` にする（読み手が長く止まっていた間に
     seq の 32 bit が意味を失っている場合も、件数は新しい `head` から数える）。
   - 読み直した 64 bit の `head` が最初より小さい（上位語と下位語のずれ）なら、上と同じく空とみなし、何も消費しない。
-  - `len`（flags を除いた長さ）が型と違えば `Invalid`。
+  - `len`（flags を除いた長さ）が型と違えば `Corrupt`。
   - 書き手は index `i` のスロットを、同じ経路で `head = i` を公開した後に書き始める（§2.4 の posted 書き込みの順序）。
     よって残りが `depth` 以下のとき `tail` のスロットを取れるのは index `tail+depth` だけで、それは `head-tail == depth` のときに限る。
     そのときヘッダーが「`BUSY` で seq=tail」（まだ seq を書いていない）か「seq=tail+depth」なら `tail` の値は失われているので、
     `head` に表れるのを待たずに `Lost(1)` で 1 つ進める（合計は `head` が追い付いた後も正確。下の制限を除く）。
   - それ以外（前の周回、別のスロットの番号、`head` から見てまだ始まり得ない周回や `BUSY`）は書き手が作らない状態で `Corrupt`。
-  `Lost` は回復できる通知で、`tail` は進んでいる。`Corrupt`・`Invalid` は `tail` を進めないので、スロットが直らない限り
+  `Lost` は回復できる通知で、`tail` は進んでいる。`Corrupt` は `tail` を進めないので、スロットが直らない限り
   次の呼び出しも同じ誤りを返し、その間リングは ready のまま見える（呼び手は誤りとして扱う）。STATIC（ホスト試験）。
   STATIC: 1 回の読み出しで `head` を読む間、または payload をコピーする間に書き手が `2^32` 件進んで一巡しても、読み手は検出できない。
   `head` が `2^32` の境界をまたぐときにも検出できない場合がある: 書き手が新しい下位語を公開してから `head_hi` を公開するまでの間に読むと、
@@ -191,7 +191,7 @@ IRQ の名前付き channel では、受信側が `tail` を公開して credit 
 （§3.5）。満杯で待機する書き手は credit の通知で処理を再開する。
 
 RPC は同じ深さの 2 本を使う。ファームの `Server::serve` は要求順に 1 件ずつ応答する。
-応答の publish に失敗したら drain を止め、以後 `Reset` を返す。Linux の `Client::call` は
+応答の publish に失敗したら drain を止め、以後 `LinkLost` を返す（応答枠は要求を取る前に確保するので、失敗するのは窓を失ったときだけ）。Linux の `Client::call` は
 送信時の `dn.head` と受信時の `up.tail` を比較する。未回収数 `dn.head.wrapping_sub(up.tail)`
 を深さ以下に抑えるので、処理中の要求にも応答の空きがある。再 open では共有の添字を読む。
 
@@ -421,7 +421,7 @@ caps（`rp1_proto::wake`）: bit 0 `LATCHED_WAKE`、bit 1 `STARTUP_WAKE`、bit 2
 - 提供（`OFFERED_CAPS`、NOTE と同じ値）: bit 0・3、`startup_doorbell` があれば bit 1、credit を使うリングがあれば bit 2。
 - 要求（`REQUIRED_CAPS`）: Linux は NOTE の必須 caps と bit 0・1 に、提供されていれば bit 3 を足して書く。`REQUEST_SEQ` は 1。
 - 合意（`ACCEPTED_CAPS`）: proc0 は提供していない bit を含む要求を `Unsupported` で拒む。Linux は合意値が自分の書いた
-  `REQUIRED_CAPS` と等しいことを確かめる（違えば `Proto(Mismatch)`）。
+  `REQUIRED_CAPS` と等しいことを確かめる（違えば `Protocol`）。
 
 再 open: `SHM_STATUS` に同じ boot の結果が既に公開されていれば、Linux は新しい要求を書かずにそれを使う。
 同じ boot・同じ `REQUEST_SEQ` の要求が force の前に終了した launcher から残っていれば、書き直さずにドアベルだけを鳴らし直す。
@@ -444,7 +444,7 @@ proc0 は現 boot と epoch が異なる要求を無視し、同じ期限で待�
 | `0x13` InvalidRequest | 要求が不正 | `RESULT_SEQ` が要求と同じなら `Startup(InvalidRequest)` |
 | `0x14` Timeout | 期限までに要求が来なかった・初期化が終わらなかった | `RESULT_SEQ` が 0 か要求と同じなら `Timeout` |
 | `0x15` Initialization | 窓の初期化に失敗 | `RESULT_SEQ` が要求と同じなら `Startup(Initialization)` |
-| その他、または `RESULT_SEQ` が合わない | — | `Proto(Mismatch)` |
+| その他、または `RESULT_SEQ` が合わない | — | `Protocol` |
 
 `0x12` は使わない。結果が出る前でも、`PLAT_PCIE` が DetectorOff か未定義なら `Startup(Initialization)`、
 Lost か BAR2 が全 1 なら `PeerDown(LinkDown)` を返す。
@@ -473,7 +473,7 @@ proc0 は新世代の直前の奇数を書いて readback する。その間に�
 arm/seq/ACK をゼロ化して各語を readback し、header を書き、最後に偶数世代を commit/readback
 する。Linux は Ready の status、NOTE digest、boot epoch、偶数世代、accepted caps を照合する。
 奇数世代、別の世代、別の boot epoch は既存の ring handle を失効させる。Linux ではこれが `PeerDown(Restarted)`、
-窓の喪失は `PeerDown(LinkDown)`。RP1 側（rp1-link の端点）では、どちらも `Reset` として返る。
+窓の喪失は `PeerDown(LinkDown)`。RP1 側（rp1-link の端点）では、どちらも `LinkLost` として返る。
 
 ### 4.3 実機での受け入れ
 
@@ -494,12 +494,12 @@ offset 8.. T             8 バイト境界
 
 | writer | 書く手順 | 読む手順 |
 |---|---|---|
-| `rp1` / `linux` | 宣言した側だけが書く。seq を奇数に → T を書く → seq を偶数に（すべて posted、同じ経路なので順序が保たれる） | seq を読む → T をコピー → seq を読む。奇数か変化していたら `NotReady`（やり直す） |
-| `both` | 両側が同じ SeqLock の書き込み区間（`begin_write` → `commit`）を使う。相手を区間全体で排除するのは呼び手の責任で、そのため `begin_write` は `unsafe`。Linux は `Block::write` を使えず（`Proto(Invalid)`）、`begin_write` を使う | 同左。`Block::raw` は SeqLock なしの読み出し（`BlockReader`）だけを渡す |
+| `rp1` / `linux` | 宣言した側だけが書く。seq を奇数に → T を書く → seq を偶数に（すべて posted、同じ経路なので順序が保たれる） | seq を読む → T をコピー → seq を読む。奇数か変化していたら `Retry`（やり直す） |
+| `both` | 両側が同じ SeqLock の書き込み区間（`begin_write` → `commit`）を使う。相手を区間全体で排除するのは呼び手の責任で、そのため `begin_write` は `unsafe`。Linux は `Block::write` を使えず（`NotWritable`）、`begin_write` を使う | 同左。`Block::raw` は SeqLock なしの読み出し（`BlockReader`）だけを渡す |
 
 - RP1 が `block` を読むのは PCIe の往復になり遅い（「遅くて大きいメモリ」）。大きなデータは RP1 が書き、Linux が読む向きを推奨する。
 - Linux 側は uncached（Device 属性）で mmap するので、`rp1-linux` は整列した volatile u32/u64 アクセスだけを使い、生の `&[u8]` を渡さない。
-- Linux から書けない block（`writer = "rp1"`）への `write` / `begin_write` は `Proto(Invalid)`。
+- Linux から書けない block（`writer = "rp1"`）への `write` / `begin_write` は `NotWritable`。
 
 `writer = "both"` の奇数の seq: seq は誰が区間を開いたかを記録しない。奇数は、相手が書いている最中、Linux の writer が
 commit 前に死んだ、RP1 が DMA の停止を証明できずに block を区間のまま残した（fence）、のどれでもありうる。
@@ -569,26 +569,39 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 
 ## 7. エラー
 
-`rp1_proto::Error`（両側で共通）:
+エラーは型ごとに分かれ、各 variant の意味と対処は 1 つ。
 
-| エラー | 意味 |
-|---|---|
-| `Full` | 書き手: reject リングが満杯。書き手は `dropped` に数える。データは書き手の手元に残る |
-| `Lost(n)` | 読み手: overwrite リングで n 件追い越された（エラーではなく通知。`tail` は進んでいて、続けて読める） |
-| `Corrupt` | 読み手: スロットの `seq` が期待と違う（`reject`。`overwrite` では `head` と合う後の周回でもない）、`head - tail` が深さを超えた（`reject`）。`tail` は進まないので、直るまで同じ誤りが続く（`Invalid` も同じ） |
-| `Invalid` | スロットの長さが型と違う、リングの種類に合わない呼び出し、NOTE・bundle の形が不正、Linux から書けない block への書き込み |
-| `Reset` | RP1 側（rp1-link）: shm の窓が失われた（PERSTn）、ticket 付き端点のセッション（boot epoch・世代）が変わった、またはその RPC `Server` が以前に返信の公開に失敗した |
-| `NotReady` | ヘッダーが未公開（世代が奇数か 0）、block の書き込み中、セッションがまだ無い。いずれも再試行する |
-| `Mismatch` | NOTE の SHA-256・型 ID・名前・世代・合意した caps が合わない |
-| `Missing(kind)` | NOTE に必須の record（kind）が無い |
-| `Unsupported` | この build が読まない NOTE の ELF type か descriptor version |
+`rp1_proto::shm::Error`（リング・block・latest。両側で共通。rp1-link は `rp1_link::Error` として再公開）:
+
+| エラー | 意味 | 対処 |
+|---|---|---|
+| `Full` | 書き手: reject リングが満杯。書き手は `dropped` に数える。データは書き手の手元に残る | 読み手が消費してから送り直すか、捨てる |
+| `Lost(n)` | 読み手: overwrite リングで n 件追い越された。`tail` はもう進んでいる | 欠けを記録して読み続ける |
+| `Retry` | block の読み出しが書き込み区間と重なり、値を返していない | 読み直す |
+| `Corrupt` | 読み手: スロットの `seq` か長さが書き手の作らない値（`overwrite` では `head` と合う後の周回でもない）、`head - tail` が深さを超えた（`reject`）。`tail` は進まないので、直るまで同じ誤りが続く | 端点の使用をやめる（相手が壊れているか、別の宣言でビルドされている） |
+| `LinkLost` | RP1 側（rp1-link）: shm の窓が失われた（PERSTn）、端点のセッションが窓とともに終わった、その RPC `Server` が窓の喪失で返信の公開に失敗した。latest: 全 1 を読んだ | 回復しない。RP1 を読み込み直す |
+| `WrongMode` | リングの overflow モードに無い呼び出し（overwrite リングへの RPC 要求や `newest`） | 呼び手の誤り |
+| `Layout` | `attach` に渡したマッピングが端点に合わない（整列、長さ、深さ、要素の大きさ） | 宣言の領域どおりに attach する |
+| `OutOfBounds` | block の語の範囲が値を越える | 呼び手の誤り（`Block::<T>::WORDS` 以内） |
+
+`rp1_proto::shm::HeaderError`（`Header::open`）: `Misaligned`、`NotPublished`（公開済みのヘッダーが無い）、
+`OtherFirmware`（NOTE の SHA-256 か合意した caps が違う）、`OtherSession`（世代か boot epoch が違う）。
+
+`rp1_proto::note::Error`（NOTE の解析。失敗した record の kind かバイト位置を持つ）: `Envelope`、`Unsupported`
+（別の ELF type か descriptor version。同じツリーからビルドし直す）、`Header`、`Framing { offset }`、`Record { kind }`、
+`Duplicate { kind }`、`Missing { kind }`、`UnknownCritical { kind }`、`Conflict { kind, with }`。
+`Unsupported` 以外は rp1-build が作らない NOTE で、ファームをビルドし直す。
+
+`rp1_proto::bundle::Error`（bundle と cmdline の token）: `NotBundle`、`Unsupported`、`Header`、`Entry { index }`、
+`Missing { kind }`、`NoToken`、`RepeatedToken`。
 
 `rp1_linux::Error`:
 
 | エラー | 意味 |
 |---|---|
 | `Io` | system call の失敗。UIO ノードや boot DT の NOTE が無い、ファームと合わない |
-| `Proto(..)` | 上の `rp1_proto::Error`（`Lost` を除く） |
+| `Shm(..)` | 上の `rp1_proto::shm::Error`（`Lost` を除く） |
+| `Note(..)` | boot DT の NOTE が不正か別の版（`rp1_proto::note::Error`） |
 | `Lost(n)` | overwrite リングで n 件が上書きされた。次の読み出しはその後から続く |
 | `Timeout` | 期限までに進捗が見えなかった。`send_until` では値は送られていない。締切を過ぎた `call` は要求を送らない |
 | `NotifyLost` | readiness 待ち（`wait`、`wait_any`、`WaitSet::wait`、IRQ の `wait_writable` / `send_until`。それぞれ `_until` 形も）で、arm 後の期限の走査でデータか空きが見えたが count が届いていない。データ・空きは残る。データを返す受信（`recv`・`recv_into`）と RPC は返さない。`wait_ready` でも起こる（§4.1） |
@@ -601,6 +614,12 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `PeerDown(PeerDown)` | セッションが使えなくなった: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（boot epoch か世代が変わった）、`LinkDown`（セッションの PCIe 窓が失われた）、`Supervisor`（独立した supervisor が失効させた） |
 | `LinkDown` | BAR2 が `0xffff_ffff` を読む。セッションを attach した後は `PeerDown(LinkDown)` として返る |
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |
+| `NoSession` | `wait_ready` がまだセッションを開いていない |
+| `NoStatus` | 状態語がまだ有効でない（未起動か、読み出し中に再起動した）。読み直す |
+| `WrongEndpoint` | NOTE はその名前の端点を別の型・向き・種類で宣言している |
+| `NotWritable` | `writer = "rp1"` の block への書き込み、または `writer = "both"` の block への `write`（`begin_write` を使う） |
+| `GenerationsExhausted` | この boot では shm の世代をこれ以上進められない |
+| `Protocol` | RP1 の起動応答が手順の外（未知の `SHM_STATUS`、別の要求への結果、合意 caps の不一致、Ready なのに未公開のヘッダー） |
 
 ## 8. 決定
 
@@ -640,7 +659,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
   7,648 B（STATIC）。lab の大きい構成は 48 KiB に入らなくなる。余裕のあるファームだけ
   rp1-rt の feature `panic-location` で有効にする（`examples/dual-core`）。
 - Linux（`rp1_linux::Monitor`、`Firmware::status` / `health`）:
-  - `status()`: `ABI` が一致し `EPOCH` が偶数で前後同じときだけ返す（それ以外は `NotReady`。一度も起動していない場合も同じ）。
+  - `status()`: `ABI` が一致し `EPOCH` が偶数で前後同じときだけ返す（それ以外は `NoStatus`。一度も起動していない場合も同じ）。
     `"RL"` で版が違う `ABI`（版 2 のファームなど）は、両方の版を書いたエラー。`PLAT_PCIE` / `PLAT_SCMI` は rp1-proto の
     `PcieState::from_word` / `ScmiState::from_word`（rp1-hal と共用）で解釈し、`linux-status` は `pcie=Up scmi=Serving(requests=N)` の形で出す。
     `STATE` が終端のときに限り、barrier の後に読んだ詳細は確定した値。実行中の詳細は返さない。2 つのコア・`BEAT`・`SHM_*` が同じ時点の値である保証は無い。
