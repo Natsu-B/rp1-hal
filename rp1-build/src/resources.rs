@@ -52,8 +52,10 @@ struct CoreContext<'a> {
     startup_pin: Option<u8>,
     /// proc1 kicks proc0's startup wait from its IO_BANK0 handler.
     owner_kick: bool,
-    /// The generated IO_BANK0 handler exists (doorbell or startup doorbell).
-    doorbell: bool,
+    /// rp1-build generates this core's IO_BANK0 handler: a data doorbell (not a custom
+    /// handler) or the startup doorbell is served on it. Not the application doorbell pin
+    /// (`c.doorbell`).
+    generates_bank0_handler: bool,
     /// The application's IO_BANK0 handler is called from the generated one.
     user_bank0: bool,
     wait_alarm: Option<u8>,
@@ -98,7 +100,7 @@ impl<'a> CoreContext<'a> {
             has_link,
             startup_pin,
             owner_kick: index == 1 && startup_pin.is_some(),
-            doorbell: data_bell || startup_pin.is_some(),
+            generates_bank0_handler: data_bell || startup_pin.is_some(),
             user_bank0: c.custom_doorbell_handler || !c.gpio_irq.is_empty(),
             wait_alarm: wait_alarm(c)?,
             scmi_start: index == 1 && d.scmi_core() == 1,
@@ -222,7 +224,7 @@ fn doorbell_types(
 /// application's handler when one of its sources is pending.
 fn bank0_handler(core: &CoreContext<'_>) -> Result<String> {
     let mut s = String::new();
-    if !core.doorbell {
+    if !core.generates_bank0_handler {
         return Ok(s);
     }
     let CoreContext { index, c, .. } = *core;
@@ -504,7 +506,7 @@ fn irq_admission_module(
     let undeclared = format!(
         "{{Self}} is not declared for proc{index}. Add a supported source to [package.metadata.rp1.proc{index}]"
     );
-    let bank0_error = if core.doorbell {
+    let bank0_error = if core.generates_bank0_handler {
         "IO_BANK0 has no application sources. Declare gpio_irq or set custom_doorbell_handler = true"
     } else {
         &undeclared
@@ -530,7 +532,7 @@ fn irq_admission_module(
         s.push_str("impl sealed::Admitted for SysTick {}\n");
     }
     for line in lines {
-        if !core.doorbell || line.irq != 0 || core.user_bank0 {
+        if !core.generates_bank0_handler || line.irq != 0 || core.user_bank0 {
             writeln!(s, "impl sealed::Admitted for {} {{}}", line.name)?;
         }
     }
@@ -555,7 +557,7 @@ fn irq_bindings_module(
             name, irq, owner, ..
         } = line;
         let source = owner.source_type();
-        let priority = match (core.doorbell && *irq == 0, core.user_bank0) {
+        let priority = match (core.generates_bank0_handler && *irq == 0, core.user_bank0) {
             (true, true) => ", ::rp1_rt::interrupt::SharedDoorbell",
             (true, false) => ", ::rp1_rt::interrupt::FixedDoorbell",
             (false, _) => "",
