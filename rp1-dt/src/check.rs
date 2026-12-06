@@ -86,6 +86,18 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
         bad.push("/rp1-firmware rp1,abi differs from the ELF note".into());
     }
 
+    // The retired PoC base DT's OpenAMP remoteproc drives RP1 over its own mailbox channels;
+    // the overlay does not disable it, so a DT that still enables it is refused.
+    if let Some(n) = fdt
+        .find("/openamp-address-space")
+        .filter(|&n| fdt.enabled(n))
+    {
+        bad.push(format!(
+            "{} is enabled: the PoC OpenAMP remoteproc would drive RP1 next to this firmware",
+            fdt.path(n)
+        ));
+    }
+
     if parsed.get(note::LINK_WAKE).is_some() {
         let uio: Vec<usize> = (0..fdt.nodes.len())
             .filter(|&n| fdt.enabled(n) && fdt.strings(n, "linux,uio-name") == ["rp1:irq"])

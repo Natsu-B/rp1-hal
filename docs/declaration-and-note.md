@@ -470,7 +470,7 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 |---|---|---|
 | ローダー | ENTRY、SHM_AREA（ハンドオフ）、OWNERSHIP（当てた後の DTB の検査、§3.2）。overlay 本体は `.rp1.dtbo` | 知らない critical レコード・CRC 不一致・DTB の印（§3.2）と不一致 → RP1 を起動せず停止（ログに理由） |
 | Linux 側 `rp1-linux` | overlay が載せたコピー（`/rp1-firmware` ノードの `rp1,note` プロパティ）の SHM_*、LINK、RPC、FIRMWARE | 型 ID 不一致・名前が無い → `Err` |
-| `cargo rp1 check --dtb` | OWNERSHIP、LOG、SHM_AREA/SHM_REGION、note 全体 | ローダーと同じコード（`rp1_dt::check::enforce`）で起動時の結果を予測して表示する（STATIC）。ローダーが停止する場合（保護ノード、`on_conflict = "refuse"`、DT の不備）は失敗。衝突によるノードの無効化は既定で失敗、`--allow-boot-disable` で警告。gpiomem 方針だけの無効化は表示だけ。予測が起動時と一致するのは、渡した DTB がファームの渡す DTB と同じときだけ（[build.md](build.md) §3）。衝突として数えるもの（§3.2 手順 3）: 有効なノードの `pinctrl-N` が `rp1_gpio` 配下のグループで RP1 所有ピンを設定、所有ブロックのノード（`rp1_uartN` 等）が有効・ラベルが無い、authority=rp1 なのに `rp1_clocks` が有効、`rp1-shm` 予約が SHM_AREA と違う・他の予約や `/memreserve/` と重なる、`rp1:<name>` の UIO が領域と違う、`/rp1-firmware rp1,note` が ELF の note と違う、有効な gpio-hog・`gpio(s)`/`*-gpio(s)` の利用者が `gpio-reserved-ranges` の線を使う |
+| `cargo rp1 check --dtb` | OWNERSHIP、LOG、SHM_AREA/SHM_REGION、note 全体 | ローダーと同じコード（`rp1_dt::check::enforce`）で起動時の結果を予測して表示する（STATIC）。ローダーが停止する場合（保護ノード、`on_conflict = "refuse"`、DT の不備）は失敗。衝突によるノードの無効化は既定で失敗、`--allow-boot-disable` で警告。gpiomem 方針だけの無効化は表示だけ。予測が起動時と一致するのは、渡した DTB がファームの渡す DTB と同じときだけ（[build.md](build.md) §3）。衝突として数えるもの（§3.2 手順 3）: 有効なノードの `pinctrl-N` が `rp1_gpio` 配下のグループで RP1 所有ピンを設定、所有ブロックのノード（`rp1_uartN` 等）が有効・ラベルが無い、authority=rp1 なのに `rp1_clocks` が有効、`rp1-shm` 予約が SHM_AREA と違う・他の予約や `/memreserve/` と重なる、`rp1:<name>` の UIO が領域と違う、`/rp1-firmware rp1,note` が ELF の note と違う、有効な gpio-hog・`gpio(s)`/`*-gpio(s)` の利用者が `gpio-reserved-ranges` の線を使う、`/openamp-address-space`（旧 PoC の基準 DT の OpenAMP remoteproc）が有効 |
 
 ### 2.4 Link wake
 
@@ -576,7 +576,8 @@ overlay は ELF の `.rp1.dtbo` セクション（非ロード）に入れ、ロ
    - `"refuse"`: 理由が 1 件でもあれば停止する（gpiomem 方針だけの無効化は refuse でも行う）。
    - どちらでも、次のときは無効化せずに停止する: 保護ノード（ボード表の Linux 必須ブロック、rp1_gpio、rp1 バス、`pcie*`、
      `/reserved-memory` 配下、overlay 自身の rp1-* ノード、`/chosen/stdout-path` の先とそれぞれの祖先）に理由がある、
-     コンソール（`stdout-path`）が RP1 所有のブロックを指している、gpiomem 方針以外の無効化候補があるのに `stdout-path` を解決できない。
+     コンソール（`stdout-path`）が RP1 所有のブロックを指している、gpiomem 方針以外の無効化候補があるのに `stdout-path` を解決できない、
+     `/openamp-address-space` が有効（旧 PoC の基準 DT の OpenAMP remoteproc が RP1 を動かす。overlay はこれを無効化しない）。
    - 停止のときは理由ごとに `RP1BOOT_LINUX_REFUSED why=<理由>` を出し、`FAIL: ... RP1 not started` で止まる（RP1 も Linux も
      起動しない）。DT の不備・不明な方針値・再検査の失敗（エラー）も同じ形で止まる。
    - 無効化の後、元の DTB と比べた検査（予約が減っていない、所有ブロックが disabled、shm の予約）をもう一度行い、残れば停止する。

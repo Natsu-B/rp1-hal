@@ -603,6 +603,33 @@ fn prediction_refusals_fail_even_when_disables_are_allowed() {
 }
 
 #[test]
+fn prediction_refuses_an_enabled_poc_openamp_node() {
+    // Otherwise clean board DT plus the retired PoC base DT's OpenAMP bus.
+    let p = predict(
+        &declaration(),
+        "",
+        r#"/ { openamp-address-space { compatible = "simple-bus"; }; };"#,
+    );
+    assert!(
+        matches!(&p.plan, rp1_dt::check::Plan::Refuse(why)
+            if why.len() == 1 && why[0].starts_with("/openamp-address-space is enabled")),
+        "{p:?}"
+    );
+    let e = p.verdict(true).unwrap_err();
+    assert!(e.contains("/openamp-address-space"), "{e}");
+
+    // A disabled node passes, as does the stock DT without one.
+    for extra_root in [
+        r#"/ { openamp-address-space { status = "disabled"; }; };"#,
+        "",
+    ] {
+        let p = predict(&declaration(), "", extra_root);
+        assert_eq!(p.plan, rp1_dt::check::Plan::Disable(Vec::new()), "{p:?}");
+        assert_eq!(p.verdict(false), Ok(()));
+    }
+}
+
+#[test]
 fn board_dtb_check_names_the_file_and_fails_on_conflicts_only() {
     let tmp = tempfile::tempdir().unwrap();
     let d = declaration();

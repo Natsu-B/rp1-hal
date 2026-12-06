@@ -3,9 +3,10 @@
 STATIC
 
 - **Breaking. STATIC.** The overlay no longer adds `/openamp-address-space { status =
-  "disabled"; }`. Only the old PoC base DT has that node, and `cargo rp1 check` refuses such a
-  base; on the stock board DT the fragment only created an empty disabled node. Every image's
-  overlay changes by that fragment.
+  "disabled"; }`; on the stock board DT the fragment only created an empty disabled node. Every
+  image's overlay changes by that fragment. Only the old PoC base DT has that node, enabled:
+  the final-DTB check (`cargo rp1 check --dtb`, `RP1_BOARD_DTB` and rp1boot) now refuses an
+  enabled `/openamp-address-space` instead of disabling it.
 
 - **Breaking. STATIC.** The generated `rp1::platform::__prepare_before_link` is gone, so the
   generated code has no lab variant and no `test-hooks` cfg (rp1-build no longer declares that
