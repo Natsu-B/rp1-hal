@@ -993,7 +993,7 @@ impl<const N: u8, P: CompletePins<N>, I> embedded_hal::i2c::I2c for Polling<'_, 
 }
 
 fn default_deadline(config: WaitConfig) -> Result<Deadline, Error> {
-    Ok(Deadline::after_nonzero(
+    Ok(Deadline::after_configured_timeout(
         config.timeout_or(Duration::from_ticks(TIMEOUT_US)),
     )?)
 }

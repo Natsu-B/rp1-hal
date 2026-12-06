@@ -1049,7 +1049,7 @@ impl<T> embedded_io::ErrorType for Polling<'_, T> {
 // a bounded final probe can still win at the end of the operation.
 fn default_end(timeout: MicrosDurationU32) -> Result<Deadline, Error> {
     ThreadGuard::new()?;
-    Ok(Deadline::after_nonzero(timeout)?)
+    Ok(Deadline::after_configured_timeout(timeout)?)
 }
 
 fn poll<T>(end: Deadline, mut probe: impl FnMut() -> Option<T>) -> Result<T, Error> {

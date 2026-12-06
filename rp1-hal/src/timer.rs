@@ -77,9 +77,9 @@ impl Deadline {
     }
 
     /// [`Self::after`] for the drivers' configured timeouts (`WaitConfig`, default reads):
-    /// a zero timeout is refused with [`Error::Timeout`], so those calls never start work
-    /// with an elapsed deadline, including the ones that skip a second entry check.
-    pub(crate) fn after_nonzero(timeout: Duration) -> Result<Self, Error> {
+    /// rejects a zero timeout with [`Error::Timeout`]. A positive timeout can still elapse
+    /// before the first device probe; the operation's own entry check handles that.
+    pub(crate) fn after_configured_timeout(timeout: Duration) -> Result<Self, Error> {
         if timeout.ticks() == 0 {
             return Err(Error::Timeout);
         }
@@ -298,6 +298,11 @@ mod tests {
         let elapsed = Deadline::after_ticks(start, 0).unwrap();
         assert_eq!(elapsed.instant(), start);
         assert_eq!(elapsed.check(start), Err(Error::Timeout));
+        // A configured timeout of zero is refused without reading the timer.
+        assert_eq!(
+            Deadline::after_configured_timeout(Duration::from_ticks(0)),
+            Err(Error::Timeout),
+        );
         assert_eq!(
             Deadline::after_ticks(start, MAX_ARM + 1),
             Err(Error::InvalidDeadline),
