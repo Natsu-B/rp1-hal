@@ -11,7 +11,7 @@ it keep the records as they were written, including measurements of earlier driv
 | Channel W1C deasserts the IRQ40 completion line | HW | 2026-11-29 | [IRQ40 arming](#irq40-arming-before-chen) |
 | Counted D-IRQ passed on proc0 and proc1, idle and under Linux/SCMI/network load (version before `completed`) | HW | 2026-11-29 | [D-IRQ](#irq40-delivery-campaigns-d-irq) |
 | IRQ40 delivery is at most 9 µs (transfer image) and 17 µs (recovery image) across 896 rows, none on the opposite core | HW | 2026-12-01 | [D-IRQ](#irq40-delivery-campaigns-d-irq) |
-| Retirement after the first IRQ40 takes 49–53 µs at `opt-level = "z"`, including up to 20 µs of fixture observation | HW | 2026-12-01 | [D-IRQ](#irq40-delivery-campaigns-d-irq) |
+| The longest time from the first IRQ40 to a wait's return, over the single-channel rows only, was 49–51 µs (transfer image) and 51–53 µs (recovery image) at `opt-level = "z"`. These are fixture maxima: they include up to 20 µs in which the fixture's handler lets its observer read the status, and in `cancel-tx` rows the return of `try_cancel` itself, counted in SysTick cycles at an assumed 200 MHz. Pair rows were not measured; this is not a product retirement bound | HW | 2026-12-01 | [D-IRQ](#irq40-delivery-campaigns-d-irq) |
 | The recovery image's RX0 request ACK takes 10.1–11.4 µs | HW | 2026-12-01 | [D-IRQ](#irq40-delivery-campaigns-d-irq) |
 | Unused stack was at least 560 B on a proc1 owner and 2,176 B on a proc0 owner | HW | 2026-12-01 | [D-IRQ](#irq40-delivery-campaigns-d-irq) |
 | 24 unproven results: three cancel rows per recovery run never had a wait ended by IRQ40 | HW | 2026-12-01 | [D-IRQ](#irq40-delivery-campaigns-d-irq) |
@@ -23,6 +23,7 @@ it keep the records as they were written, including measurements of earlier driv
 | Graceful disable waits for the destination to accept prefetched words | DOC / HYP for RP1 | — | [Gate D](#gate-d-hw-2026-11-29) |
 | With TX full, masking DREQ leaves CHEN set; reopening DREQ completes graceful disable within 24 µs; forced abort clears CHEN with CH_ABORTED | HW | 2026-11-29 | [Gate D](#gate-d-hw-2026-11-29) |
 | `cancel_until` of a full PIO TX FIFO takes 60–90 µs (`6a2b6cd`), down from 135–143 µs; first `try_cancel` at most 17.2 µs | HW | 2026-12-01 | [Cancellation timing](#pio-tx-cancellation-timing) |
+| In unloaded RX trials, every Drop of a request that never came returned the claims (`6a2b6cd`) | HW | 2026-12-01 | [Cancellation timing](#pio-tx-cancellation-timing) |
 | How much ISRAM versus shared-SRAM placement adds to the stop path | HYP (not measured) | 2026-12-01 | [Cancellation timing](#pio-tx-cancellation-timing) |
 | DMATX bit 30 follows the TX threshold with DREQ disabled and does not prove a retained request | HW | 2026-11-29 | [Shallow channel](#pio-tx-handshake-and-shallow-channel-cancels) |
 | 800 joined-FIFO cancels on all four SMs retired within 31 µs and reused channel and SM | HW | 2026-11-29 | [Shallow channel](#pio-tx-handshake-and-shallow-channel-cancels) |
@@ -206,6 +207,12 @@ current step uses `matches!`. Before it pulled several words per step, the same 
 shared SRAM to save ISRAM. At `opt-level = 3`, with the same placement, polling took 209 µs,
 so the `"z"` code accounts for about 100 µs of the 310. How much the placement adds was not
 measured (HYP): no image changed the placement alone.
+
+The first `try_cancel` on a full FIFO takes about twice as long as with one word per step, at
+most 17.2 µs observed, and a whole cancel takes fewer steps. That bound is for the first call
+only: a later call can also handle the request ACK, and later calls were not timed one by one.
+In the unloaded RX trials above, every Drop of a request that never came returned the claims
+(HW, `6a2b6cd`).
 
 ## PIO TX handshake and shallow-channel cancels
 

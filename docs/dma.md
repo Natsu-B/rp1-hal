@@ -122,7 +122,8 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
   i.e. one beat more than the FIFO (DOC: `dw-axi-dmac-platform.c`); this driver does not copy
   that. `HS_SEL_SRC/DST = 1` (software) where Linux leaves 0; for memory-to-memory with DMAC
   flow control no handshake is used either way (HW: both copy correctly). Single-block contiguous mode
-  (no LLI) is not what Linux uses; it works on RP1 (HW below).
+  (no LLI) is not what Linux uses; it works on RP1
+  ([HW, 2026-11-05](evidence/dma.md#hw-results-2026-11-05-lab-shm-firmware---no-default-features---features-dma-clk_sys-200-mhz)).
 - Linked lists remain deferred.
 
 ### IRQ40 completion
@@ -349,14 +350,13 @@ at most 30 register reads and 20 writes, and interrupts stay enabled.
 
 [Evidence: cancellation timing](evidence/dma.md#pio-tx-cancellation-timing).
 
-The first `try_cancel` on a full FIFO takes about twice as long as with one word per step, at
-most 17.2 µs observed, and a whole cancel takes fewer steps. That bound is for the first call
-only: a later call can also handle the request ACK, and later calls were not timed one by one.
-Drop takes the same step and then polls a running ACK until a 20 µs deadline. It returns the claims only
-when that ACK reports DONE (or the step completes the stop). Otherwise the channel, the FIFO and
-the lease stay held until the firmware reloads. In the unloaded RX trials of the timing evidence,
-every Drop of a request that never came returned them (HW, `6a2b6cd`). A loop of
-`try_cancel` masks and reopens the request on every call.
+Because a step pulls up to one FIFO capacity, one `try_cancel` call does more work than with one
+word per step, and a whole cancel takes fewer steps. Drop takes the same step and then polls a
+running ACK until a 20 µs deadline. It returns the claims only when that ACK reports DONE (or the
+step completes the stop). Otherwise the channel, the FIFO and the lease stay held until the
+firmware reloads. A loop of `try_cancel` masks and reopens the request on every call.
+The measured times of the first call and of Drop are in the
+[timing evidence](evidence/dma.md#pio-tx-cancellation-timing).
 
 [Evidence: shallow-channel cancels](evidence/dma.md#pio-tx-handshake-and-shallow-channel-cancels).
 
