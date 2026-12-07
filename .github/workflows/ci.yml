@@ -263,7 +263,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: .github/apt-install.sh binutils-arm-none-eabi jq python3-serial python3-yaml rsync
+      # lab/test_*.py import the shared helpers in lab/labverify; a fixture's own tests sit next to it.
       - name: python tests
-        run: for t in lab/test_*.py; do echo "== $t"; python3 "$t"; done
+        run: for t in lab/test_*.py lab/*/test_*.py; do echo "== $t"; python3 "$t"; done
       - name: shell tests
         run: for t in lab/test_*.sh; do echo "== $t"; bash "$t"; done
