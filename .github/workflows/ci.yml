@@ -86,7 +86,7 @@ jobs:
       - run: cargo test --locked -p rp1-hal --features safety
       - run: cargo test --locked -p rp1-rt --features safety
 
-  # The firmware configurations of lab/README.md's size tables. `cargo rp1 build` fails when
+  # The firmware configurations of the lab size tables (lab/stack-paths, lab/shm-firmware). `cargo rp1 build` fails when
   # an image exceeds the 49,152 B shared SRAM image or the 8,192 B ISRAM budget. Rows with a
   # `budget` also stay within their table in budgets.toml.
   firmware:

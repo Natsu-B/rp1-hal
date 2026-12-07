@@ -1,4 +1,4 @@
-# Relay line from proc0 to proc1 (R2-0, STATIC / HW 未検証)
+# Relay line from proc0 to proc1 (R2-0)
 
 This image decides which interrupt line proc0 can use to hand an SCMI request to proc1:
 
@@ -9,7 +9,8 @@ This image decides which interrupt line proc0 can use to hand an SCMI request to
 
 It follows the R2-0 probe specification with its amendment (the MSI-X observation is RP1's own
 `INTSTATL`, the link stages run only after clean pre-link stages, load is a measured SCMI
-request count, and the two boots compare named fields). It has not been run on hardware.
+request count, and the two boots compare named fields). HW (2026-12-07, two boots):
+`RELAY_DECISION design=A`.
 
 The image declares no doorbell, GPIO interrupt or custom handler on either core, so bank-0 bit 27
 and lines 0 and 1 of both cores are unused by it. proc0 serves SCMI in every stage, as in every
