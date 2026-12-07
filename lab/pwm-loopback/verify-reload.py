@@ -5,31 +5,41 @@ import re
 import sys
 from pathlib import Path
 
+# Hardware procedures copy this file on its own, so it does not import lab/labverify.
+PHASES = (1, 2)
+BLOCKS = 2
+CHANNELS = 4
+# Rows per (phase, block, channel): wrap-interrupt periods and timeout waits.
+COUNTS = (("PERIOD", 1_000), ("TIMEOUT", 100))
+
 
 def verify(data, pwm0_core):
     rows = {}
     for kind, body in re.findall(r"^PWM_RELOAD_(PERIOD|TIMEOUT) (.*)$", data, re.M):
         row = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", body)}
         key = (kind, row["phase"], row["block"], row["channel"])
-        assert key not in rows, key
+        assert key not in rows, f"duplicate row {key}"
         rows[key] = row
-    assert re.findall(r"^PWM_RELOAD_READY phase=(\d)$", data, re.M) == ["1", "2"]
-    assert re.findall(r"^PWM_RELOAD_END phase=(\d)$", data, re.M) == ["1", "2"]
-    for phase in (1, 2):
-        for block in range(2):
-            for channel in range(4):
-                for kind, count in (("PERIOD", 1_000), ("TIMEOUT", 100)):
+    for marker in ("READY", "END"):
+        found = re.findall(rf"^PWM_RELOAD_{marker} phase=(\d)$", data, re.M)
+        assert found == [str(phase) for phase in PHASES], f"PWM_RELOAD_{marker} phases {found}"
+    for phase in PHASES:
+        for block in range(BLOCKS):
+            for channel in range(CHANNELS):
+                for kind, count in COUNTS:
                     row = rows.pop((kind, phase, block, channel))
-                    assert row["core"] == pwm0_core ^ block, row
-                    assert row["n"] == row["entries"] == count, row
-                    assert row["strays"] == row["mask"] == 0, row
+                    assert row["core"] == pwm0_core ^ block, f"handler core: {row}"
+                    assert row["n"] == row["entries"] == count, f"{kind} count: {row}"
+                    assert row["strays"] == row["mask"] == 0, f"stray interrupts or mask left set: {row}"
                     if kind == "PERIOD":
-                        assert 950 <= row["min"] <= row["max"] <= 1_050, row
-                        assert 990_000 <= row["total"] <= 1_010_000, row
+                        assert 950 <= row["min"] <= row["max"] <= 1_050, f"period: {row}"
+                        assert 990_000 <= row["total"] <= 1_010_000, f"total of 1,000 periods: {row}"
                     else:
-                        assert 500 <= row["min"] <= row["max"] <= 600, row
-    assert not rows, rows
-    print(f"PWM_RELOAD_VERIFY pwm0_core={pwm0_core} reloads=16000 timeouts=1600")
+                        assert 500 <= row["min"] <= row["max"] <= 600, f"timeout: {row}"
+    assert not rows, f"unexpected rows {rows}"
+    slots = len(PHASES) * BLOCKS * CHANNELS
+    (_, periods), (_, timeouts) = COUNTS
+    print(f"PWM_RELOAD_VERIFY pwm0_core={pwm0_core} reloads={slots * periods} timeouts={slots * timeouts}")
 
 
 if __name__ == "__main__":
