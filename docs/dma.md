@@ -6,7 +6,8 @@ lists: shared-SRAM copies between pool leases, transfers to and from PIO FIFOs
 ([PIO FIFOs](#pio-fifos)), and caller-managed raw addresses (`unsafe start_raw`).
 Completion is signalled through IRQ40 on the owning core ([IRQ40 completion](#irq40-completion))
 or observed by explicit polling on a `Polled` channel. [API](#api) lists the calls and the
-outcome of each error; the later sections record how the driver was checked on hardware.
+outcome of each error. The hardware and static campaigns behind the claims, one line per claim
+with its evidence class, are in [DMA evidence](evidence/dma.md).
 **HW** denotes measurement, **STATIC** code or tests, **DOC** the datasheet
 or Linux source, and **HYP** a hypothesis.
 
@@ -126,15 +127,7 @@ dma = { channels = [0, 2], pool = { slots = 2, bytes = 1024 } }
 
 ### IRQ40 completion
 
-**HW · 2026-11-29, one cold boot per core.** The previous D-IRQ campaign
-missed long PIO TX completions because the HAL armed the channel after setting
-CHEN. Direct writes on both cores confirmed that CH_INTSIGNAL_ENA and
-CH_INTSTATUS_ENA hold their previous values with CHEN set. The writes set
-neither SLVIF_WRONCHEN_ERR (bit 19) nor another channel or common error in
-the probe. CH_INTSIGNAL_ENA reads reserved bits as `0x07c08004`. Pre-enable
-arming delivered IRQ40 for 257-word PIO TX and SRAM copies on both cores.
-Channel W1C deasserted the completion line. A PIO TX deliberately left
-uncleared on the first ISR entry re-pended once and stopped after W1C.
+[Evidence: IRQ40 arming](evidence/dma.md#irq40-arming-before-chen).
 
 **STATIC.** The IRQ40 path configures terminal and error signals before
 CHEN and leaves those enables in place for the block. The ISR saves the
@@ -193,58 +186,7 @@ Some stops cannot be proven at all. The caller's own timer then ends the wait:
   The claims stay held. The next `cancel_until` or `try_complete` forces and masks one
   request and repeats the ACK. Only its DONE returns the claims.
 
-**HW · 2026-11-29.** Counted D-IRQ passed on proc0 and proc1 in separate
-images, with two cold boots per core and both idle and Linux/SCMI/network
-load on each boot.
-
-**STATIC.** That campaign ran before `completed` and before a start checked
-for stale status. Its cancel, fault and two-channel rows used the waker only.
-The current fixture has those rows for WFE as well, samples each channel before reclaim,
-and adds a row in which the peer disables a waiting channel. It is built as a
-transfer image and a recovery image. Each run reports how often an await after a cancel
-really waited, the time from IRQ40 to the return of each wait, the time of a request
-ACK, and the unused stack of both cores. The verifier requires a static bound of the
-worst interrupt nesting on each stack and counts what it could not prove in its result.
-
-**HW · 2026-12-01.** Counted D-IRQ passed on `6a2b6cd` with two cold boots of each of the
-four images (transfer and recovery, proc0 and proc1). Each boot ran idle and under Linux CPU,
-network and SCMI load, in opposite orders. Idle means only that the runner started no load.
-
-| Image | Rows per run | Delivery | Retirement | ACK upper bound |
-|---|---|---:|---:|---:|
-| transfer | 96 rows of 1,000 trials | at most 9 µs | 49 to 51 µs | – |
-| recovery | 2 pair rows of 1,000 trials, 14 rows of 100 | at most 17 µs | 51 to 53 µs | 10.1 to 11.4 µs |
-
-All 896 rows had no bad delivery and none on the opposite core. Delivery is the 1 µs timer
-bracket from the terminal status to the entry of the interrupt. Rows that hold IRQ40 back
-(`sram`, `fault` and `fault-reuse`) measure it from the end of the hold, so they are not
-comparable with earlier campaigns. On proc0 it holds with SCMI deferred. Retirement is the
-longest time from the first IRQ40 to the return of a wait at `opt-level = "z"`, over the
-single-channel rows only. The pair rows record no retirement time (the verifier requires 0
-there), so two channels finishing together are not measured. In the `cancel-tx` rows a trial
-can also end when `try_cancel` itself completes the stop, so those rows include the stop API's
-return. It includes
-up to 20 µs in which the fixture's handler lets its observer read the status, so it is no
-product time. Both it and the ACK bound are SysTick cycles at an assumed 200 MHz. The ACK
-bound covers one path: the recovery image's RX0 probe, a PIO RX transfer on channel 0, timed
-from its retirement step to IRQ40's read of the stopped ACK, 100 trials per run. The verifier
-fails a run at 20 µs, its own threshold, equal to Drop's ACK polling deadline. The other ACKs (cancel, stop, fault, TX and two-channel rows) are
-only counted or fall inside a retirement time, so they are not held to 20 µs. The unused
-stack was at least 560 bytes on a proc1 owner (380 required) and 2,176 bytes on a proc0
-owner (1,020 required).
-
-The campaign counted 24 unproven results. In each of its 8 recovery runs, three cancel rows
-(`cancel` async, `cancel-tx` WFE and async) never had a wait that IRQ40 ended. It also does
-not show:
-
-- a stopped ACK that is repeated, ends with DONE and consumes its request once (HYP),
-- `Quarantined`, a PIO payload or ACK fault, a failed signal readback, a TX `STATUS_H` stall,
-  a late abort, or status that a clear cannot remove,
-- `cancel_until` of a TX transfer, the deadline side of `cancel_until`, or an ACK stopped
-  after a refused thread context,
-- a Drop that reaches its 20 µs, or the margin of the eight rechecks,
-- delivery under undeferred SCMI, or the effect of ISRAM placement,
-- a firmware panic after its last status check, `dma-irq-default` or the examples.
+[Evidence: D-IRQ campaigns](evidence/dma.md#irq40-delivery-campaigns-d-irq) records what the counted runs showed and did not show.
 
 **STATIC.** On either verified core, declaring DMA and `wait_timer` selects
 `Irq` channels by default. The generated controller owns the binding. Use
@@ -256,32 +198,6 @@ core needs a wait timer for another driver. A core that declares
 `irq = true` must also declare its wait timer. IRQ40 combines signals
 from all DMA channels. Declare DMA on one core, which owns the controller
 and its IRQ. A declaration that enables DMA IRQ on both cores is rejected.
-
-### Linked footprint of the DMA mode API
-
-**STATIC.** CI firmware builds compared with `cbfd475` show the changes below
-in shared-SRAM image bytes. Removing the IRQ reference from wait calls and
-futures shortened the generated thread code. On both transfer images the PIO
-completion future's poll function shrank by 8 B. On both recovery images
-`.text` shrank by 140 B, including 4 B each from the PIO completion future's
-poll function and the fixture's `Trial::new`, `Trial::pio` and `Trial::sram`.
-On both default images the future's poll function shrank by 6 B and the
-fixture's `Rig::wait` by 4 B. Alignment rounds the image sizes below.
-
-| CI firmware | Before (B) | After (B) |
-|---|---:|---:|
-| dma-irq-parity proc0 | 45,328 | 45,248 |
-| dma-irq-parity proc1 | 45,400 | 45,320 |
-| dma-irq-parity proc0-recovery | 49,120 | 48,976 |
-| dma-irq-parity proc1-recovery | 49,128 | 49,000 |
-| dma-irq-default proc0 | 34,088 | 34,072 |
-| dma-irq-default proc1 | 34,240 | 34,224 |
-
-The four parity images retain 231 IRQ40 instructions for transfer and 251
-for recovery. All four have a linked IRQ40 stack bound of 72 B. Including
-the other handlers and exception frames, the owner and peer bounds are
-708/324 B for proc0 and 388/644 B for proc1. Both default images retain 134
-IRQ40 instructions and a linked IRQ40 stack bound of 56 B.
 
 ### v0.2 migration (STATIC · 2026-11-27)
 
@@ -424,112 +340,25 @@ before `end`. `Timeout` in either phase does not halt the TX SM. Use
 The register model checks thresholds 15 for the joined TX FIFO and 31 for
 forced TX request retirement. Gate D exercises split FIFO transfers.
 
-#### Gate D (HW, 2026-11-29)
-
-**STATIC.** For NOTE 3, run both idle and loaded phases on the default
-`pio-dma-parity` image. Cold-boot the `quarantine` feature image separately and
-send one ping after `PIO_D_QUARANTINE_READY`. Pass both UART0 captures to
-`verify.py TRANSFER_UART0 QUARANTINE_UART0`.
-
-Two cold boots on `ff7d9c8` exercised all four split FIFOs in both directions,
-idle and under Linux/SCMI/network load. The 16,000 exact transfers completed
-in 11–3,353 µs, with zero progress in 32,000 blocked or masked windows and
-zero content, guard or FDEBUG errors. All 400 RX aborts retired and reused
-the channel within the test bounds, with stop proof by 28 µs. The two
-stalled TX probes retained quarantine. The boot-1 load overlap was verified
-by re-parsing its intact raw capture. [Gate D checks](../lab/pio-dma-parity/verify.py)
-
-**HW · 2026-11-29 · rebased `839bf7e`.** Two further cold boots passed the
-same split-FIFO matrix idle and loaded. All 16,000 transfers were exact in
-11–3,353 µs. All 400 RX aborts retired and reused the channel, with stop
-proof by 27 µs. Both stalled TX probes retained quarantine. The frozen
-verifiers accepted both raw captures and load overlaps during the run.
-[Gate D checks](../lab/pio-dma-parity/verify.py)
-
-**HW · 2026-11-29.** The unassisted one-word TX cancel on `c055d99` returned
-`Recovering`. CHEN stayed set with no terminal status. The echo TX FIFO was
-empty, its RX FIFO was full (`rxf=8`), and DMATX read `0x40000000` after DREQ
-was masked. In the presuspend probe on `cb9ebd2`, the one-word block reported
-DONE without CH_SUSPENDED, so the intended suspend stimulus was unproven.
-
-**DOC / HYP for RP1.** The DesignWare databook describes graceful disable as
-waiting for the destination to accept prefetched words. The earlier echo
-used `push noblock` and FDEBUG was clear.
-[DesignWare databook §2.15.4](https://picture.iczhiku.com/resource/eetop/wyKEEOUFJDggQnvB.pdf#page=91)
-
-**HW · 2026-11-29 · TX register probe.** With the SM halted, the TX FIFO full
-and RX empty, the source address advanced before any destination credit.
-Masking DREQ left CHEN set after 1 ms, even after injected pulls emptied TX.
-Reopening DREQ let graceful disable complete within a 24 µs observation.
-Suspension also stayed pending with TX full and reached CH_SUSPENDED after
-injected pulls, with the SM's enable bit and PC unchanged. A forced abort
-cleared CHEN with CH_ABORTED. CH_STATUS read zero even during the blocked
-prefetch, so the probe lacked an independent AXI drain witness for abort.
+[Evidence: Gate D and the TX stop probes](evidence/dma.md#pio-fifos-gate-d-and-the-tx-stop-probes).
 
 A cancelled TX also delivers the words its channel has already read. One step of the stop
 pulls at most one FIFO capacity (8 words, or 16 when joined) while the SM is halted, and
 ends early at an empty FIFO or a stopped channel. **STATIC.** A step of an 8-word FIFO makes
 at most 30 register reads and 20 writes, and interrupts stay enabled.
 
-**HW · 2026-12-01, uncounted boots, one per image.** One probe ran on proc1 with each HAL
-version, without load. The probe crate was built with `opt-level = "z"` and the other crates
-with the workspace's `"s"`; generic HAL code is compiled at the probe crate's level. Nothing
-ran on proc0, and apart from the `opt-level = 3` run below, no user crate at `"s"` or `3` was
-measured. Each cell is the longest of 100 trials, except the RX Drop cells marked "claims
-lost" and the TX Drop row, which ran once because that Drop does not return the claims.
-Values are in microseconds: the upper three rows from the 1 µs timer, the others from core
-cycles at the 199.6 per µs that both counters of the same intervals gave.
-"Full" is a transfer of 257 words cancelled with a full FIFO. Every Full trial followed until
-the stop completed pulled 32 words. The TX Drop row is not one of them: its Drop runs at most
-one step and ended with the claims still held.
-The `matches!` column is `6a2b6cd` with the comparisons of the current step applied as a patch.
-
-| Path | `9b49cc8` polling | `819a722` polling | `819a722` IRQ | `6a2b6cd` polling | `6a2b6cd` IRQ | `6a2b6cd` IRQ + `matches!` |
-|---|---:|---:|---:|---:|---:|---:|
-| Full, `cancel_until`, 8-word FIFO | 135 | 156 | 171 | 80 | 90 | 78 |
-| Full, `cancel_until`, 16-word FIFO | 136 | 156 | 171 | 60 | 68 | 61 |
-| Full, `try_cancel` loop, 8-word FIFO | 205 | 260 | 277 | 84 | 93 | 86 |
-| Full, first `try_cancel` | 7.6 | 8.0 | 8.6 | 16.4 | 17.2 | 15.9 |
-| TX `cancel_until`, 4 words in the FIFO | 15 | 18 | 22 | 16 | 21 | 19 |
-| RX `cancel_until`, no request | 22 | 28 | 35 | 22 | 29 | 28 |
-| RX Drop, no request | 11, claims lost | 15, claims lost | 20, claims lost | 23 | 29 | 28 |
-| Full, TX Drop (once, claims lost) | – | – | – | 21 | 22 | 21 |
-
-`9b49cc8` is the version of the 2026-11-29 campaign, which measured 137 to 143 µs. `819a722`
-precedes `completed`, and `6a2b6cd` is the version of the counted run. The
-current step uses `matches!`. Before it pulled several words per step, the same code took
-310 µs (polling) and 330 µs (IRQ). In that version the stop path had moved from ISRAM to
-shared SRAM to save ISRAM. At `opt-level = 3`, with the same placement, polling took 209 µs,
-so the `"z"` code accounts for about 100 µs of the 310. How much the placement adds was not
-measured (HYP): no image changed the placement alone.
+[Evidence: cancellation timing](evidence/dma.md#pio-tx-cancellation-timing).
 
 The first `try_cancel` on a full FIFO takes about twice as long as with one word per step, at
 most 17.2 µs observed, and a whole cancel takes fewer steps. That bound is for the first call
 only: a later call can also handle the request ACK, and later calls were not timed one by one.
 Drop takes the same step and then polls a running ACK until a 20 µs deadline. It returns the claims only
 when that ACK reports DONE (or the step completes the stop). Otherwise the channel, the FIFO and
-the lease stay held until the firmware reloads. In the unloaded RX trials above, every Drop of a
-request that never came returned them (HW, `6a2b6cd`). A loop of
+the lease stay held until the firmware reloads. In the unloaded RX trials of the timing evidence,
+every Drop of a request that never came returned them (HW, `6a2b6cd`). A loop of
 `try_cancel` masks and reopens the request on every call.
 
-DMATX bit 30 followed the TX threshold with DREQ disabled. It read high on
-an empty FIFO and dropped on refill before any DMA acknowledgement. Bit 31
-controls the gate. A high bit 30 does not prove that a request is retained
-in the handshake FSM or that the DMAC can forward an outstanding write.
-
-**HW · 2026-11-29 · shallow channel.** The counted run passed 800 joined-FIFO
-cancels across all four SMs with 1, 7, 8, 9 and 257 words, idle and loaded
-over two cold boots. Each reopened DREQ once, needed no forced PULLs, proved
-retirement within 31 µs and reused both the channel and SM exactly. The
-retained prefixes were 1, 7, 8, 9 and 16 words respectively. All tail guards
-held, FDEBUG stayed clear and no late FIFO writes were seen.
-
-**HW · UNEXPLAINED.** Across the final attempts, 1,248 shallow cancels
-produced passing rows and one failed the drain-path check. The failing
-loaded trial passed stop proof and the stop-time bound. Its drain counters
-and exact stop time were unavailable, and it exited before the FIFO quiet,
-reuse, guard and FDEBUG checks. A later attempt repeated the same path
-check with counter logging and passed it.
+[Evidence: shallow-channel cancels](evidence/dma.md#pio-tx-handshake-and-shallow-channel-cancels).
 
 **STATIC.** A DREQ reopen alone is the common observed path. If payload
 stop proves first, no drain reopen is needed. While stop is pending, the
@@ -539,34 +368,7 @@ cancellation. A future failure
 needs the drain counters and stop/FIFO state, followed by the same quiet,
 reuse, guard and FDEBUG checks once retirement is proven.
 
-**HW · 2026-11-29 · deep channel, injected PULL, output disconnect.**
-All 64 full split-FIFO stops during a high GPIO12 pulse proved retirement
-within 217 µs. The measured decay was at most 13 µs with pull-down and
-4 µs with pull-up, against caps of 15 µs and 6 µs respectively.
-
-**HW · 2026-11-29 · deep channel, full-FIFO stop and reuse.** Two cold
-boots ran 800 split-FIFO and 800 TX-joined cancels on all four SMs, idle
-and loaded. Each in-flight 257-word transfer started cancellation with a full
-FIFO, reopened DREQ and issued 32 forced PULLs, at that version one per step.
-Stop and request retirement took at most 143 µs. FIFO levels stayed unchanged for 100 µs after stop
-and stayed empty for 100 µs after reclaim. The same channel and SM reused
-exactly seven words with intact guards and clear FDEBUG.
-
-**HW · 2026-11-29 · restart after TX cancel.** In all four phases, SM0
-refused to start at a stale PC with either manual pull or 32-bit autopull.
-Reclaim emptied the TX FIFO and preserved RX. The autopull case read back
-a zero OSR with autopull restored. After restart at the entry PC, GPIO22
-recorded zero edges for 1 ms and the first new DMA word echoed exactly.
-Each cancellation used 32 forced PULLs and proved stop and retirement
-within 138 µs.
-
-[TX acceptance checks](../lab/pio-dma-parity/verify-tx.py)
-
-**STATIC.** Cold-boot `tx-campaign` for disconnect and restart, and
-`tx-matrix` for the cancellation and reuse matrix. Trigger each image once
-idle and once loaded. Keep the same order on both boots. Pass their UART0
-captures to `verify-tx.py DISCONNECT_UART0 MATRIX_UART0`. The verifier applies
-the existing 30 s limit to the sum of each matched pair of phase durations.
+[Evidence: deep-channel cancels and restart](evidence/dma.md#pio-tx-deep-channel-cancels-output-disconnect-and-restart).
 
 ## Cancellation and the abort register
 
@@ -587,13 +389,7 @@ on RP1 does not request an abort (that path was never exercised on HW).
 graceful disable and error handling. The channel-enable register descriptions explicitly
 allow an abnormal abort to leave AXI operations outstanding.
 
-**HW · 2026-11-27 · v0.2 candidate `8eba065`.** Boot P ran 100 mid-transfer,
-disable-only SRAM cancellations across all eight channels. Every attempt stopped on
-the first `try_cancel` (maximum 6 µs) and left a proper prefix, intact guards and no
-later destination changes. The stop logic required EN clear plus `CH_DISABLED` or
-`DMA_TFR_DONE` and W1C readback. Each attempt interrupted the block before it wrote the
-whole payload. Terminal-bit identity and full decision/Drop timing are instrumented
-in the refreshed candidate.
+[Evidence: SRAM cancellation](evidence/dma.md#sram-cancellation-v02-candidate).
 
 **STATIC.** `try_cancel` writes only the channel's enable write-enable bit to request
 disable and checks for a terminal state. `cancel_until`
@@ -647,46 +443,6 @@ processor `0x4040_0000` map to bus `0xC0_4020_0000` and are not translated (reje
   DW AXI DMAC integration. This supports the field interpretation, not RP1's internal wiring.
 - Even after graceful disable establishes local engine quiescence, accepted outbound writes
   can remain in flight. A CPU barrier orders CPU accesses and cannot drain the DMA's PCIe writes.
-
-## HW results (2026-11-05, lab `shm-firmware --no-default-features --features dma`, clk_sys 200 MHz)
-
-Correctness: SRAM→SRAM copies of 4, 12, 16, 64, 1000 and 1024 bytes exact, untouched tail
-intact; SRAM→Linux DDR: 2 × 512 one-KiB copies (one half through the ATU window, one through the
-direct-mapped space) into a canary-filled 1 MiB block, every word verified by Linux and by an
-RP1 read-back over PCIe (0 bad, no canary left).
-
-Throughput and latency (RP1 timer, 1 µs; per block = setup + transfer + completion poll):
-
-| Measurement | v1 before the perf commit (1 boot) | v1 (relaxed setup + ISRAM, cold boots) |
-|---|---:|---:|
-| SRAM→SRAM 1 KiB block, ch0 / ch2 | 21.9 / 22.3 µs | 15.0 / 14.6 µs (68 MB/s; CPU word copy 84.4 µs) |
-| SRAM→DDR 16 B block | 14.8 µs | 5.0 µs |
-| SRAM→DDR 512 B block | 16.4 µs | 7.1 µs (72 MB/s) |
-| SRAM→DDR 1 KiB blocks, ATU / direct | 46.2 / 46.2 MB/s | 86.4 / 86.4 MB/s |
-| SRAM→DDR 64 KiB blocks, ATU / direct | 203 / 203 MB/s | 210 / 210 MB/s |
-| CPU posted writes to DDR (same data, word stores) | 8.54 MB/s | 8.54 MB/s |
-
-(MB = 10^6 bytes; the right column is from two cold boots, which agree within 1 %.) The ATU window and the direct-mapped space perform the
-same. Fixed per-block cost is about 5 µs (16 B block), so DMA beats CPU posted writes
-(0.54 µs per word) from about 10 words (40 B) per block upward.
-
-### Previous driver cancellation proof and burst-length change
-
-**HW · 2026-11-05 · three cold boots.** The previous driver used suspend followed
-by disable. Lab step in command 16 (channel 2, byte-wide 4094 B SRAM→DDR block through the ATU window,
-full block 272 µs): cancelled at 68 / 136 / 204 µs, every time stopped by suspend + disable
-(`CH_SUSPENDED` seen, no abort needed) about 7 µs after the request; `CHEN` bit clear on
-return; the destination held a prefix (≈1070 / 2110 / 3150 bytes) followed by the untouched
-canary, guard bytes intact, no change during a further 2 × 272 µs; the same channel then copied
-the full block exactly. A separate step wrote only `CH_ABORT`/`CH_ABORT_WE` for channel 2 to
-0x01C mid-transfer: the enable bit cleared within 1 µs with `CH_INTSTATUS = 0x8000_0000`
-(`CH_ABORTED`), and the channel copied the full block afterwards. This confirms the 8-channel
-abort layout on HW (two cold boots with the probe).
-
-With ARLEN/AWLEN = `beats - 1` (8 / 4 beats instead of Linux's 9 / 5) SRAM→SRAM 1 KiB blocks
-take 16.9 µs (ch0) and 18.3 µs (ch2) instead of 15.0 / 14.6 µs; SRAM→DDR numbers are unchanged
-(16 B 5.0 µs, 512 B 7.0 µs, 1 KiB blocks 86 MB/s, 64 KiB blocks 210 MB/s). The slowdown is
-attributed to the shorter bursts (HYP: not isolated from the other changes of that commit).
 
 ## Other peripheral handshakes (HYP)
 
