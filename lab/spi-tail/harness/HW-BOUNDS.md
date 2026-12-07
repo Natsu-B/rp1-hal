@@ -67,8 +67,9 @@ The firmware and verifier read this window from this file.
   raw UART and console transcripts, firmware payload digests, source
   hashes, distinct boot IDs, and transport, Linux and recovery evidence.
 - Keep the shared hardware lock through recovery. Snapshot the TFTP tree
-  and prove identical SHA-256 inventories before changing it. Restore
-  REALOS 9db702c598ec0518, match the original TFTP inventory, require
+  and prove identical SHA-256 inventories before changing it. Restore the
+  saved baseline boot set (REALOS bundle 9db702c598ec0518), match the
+  original TFTP inventory, require
   REALOS_CHECK_RESULT=PASS, and verify both controls released.
 - Limit Cargo to two jobs under the shared build lock, use a task target
   directory and remove it afterward. Stop new work below 1.5 GiB.
