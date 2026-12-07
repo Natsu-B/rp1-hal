@@ -12,8 +12,8 @@ stack_bound = labverify.load(Path(__file__).parent / "dma-irq-parity" / "stack_b
 Program, Unbounded = stack_bound.Program, stack_bound.Unbounded
 
 ROOT, TARGET = 0x2000_1000, 0x2000_2000
-# A wake slot that holds the target.
-WAKER = (0, TARGET | 1, 0, 0)
+# One waker vtable whose wake slot holds the target.
+WAKER = [(0, TARGET | 1, 0, 0)]
 
 
 def function(name, start, *instructions):
@@ -32,12 +32,12 @@ def framed(*body, name="root"):
     return function(name, ROOT, "push\t{r7, lr}", *body, "pop\t{r7, pc}")
 
 
-def depth(*functions, waker=None):
+def depth(*functions, waker=()):
     return Program("\n".join(functions), {}, waker).depth(ROOT)[0]
 
 
 class StackBoundTests(unittest.TestCase):
-    def unbounded(self, reason, *functions, waker=None):
+    def unbounded(self, reason, *functions, waker=()):
         with self.subTest(functions), self.assertRaisesRegex(Unbounded, reason):
             depth(*functions, waker=waker)
 
@@ -139,6 +139,59 @@ class StackBoundTests(unittest.TestCase):
         # Only in the DMA handler, and only once.
         self.unbounded(reason, leaf(), framed(*site), waker=WAKER)
         self.unbounded(reason, leaf(), handler(*site, *site), waker=WAKER)
+
+    def test_the_waker_call_counts_the_deepest_waker_vtable(self):
+        site = ("ittt\tne", "ldrne.w\tr1, [sl, #4]", "movne\tr0, r2", "blxne\tr1")
+        handler = framed(*site, name="__rp1_p0_DMA")
+        shallow = function("shallow", 0x2000_3000, "push\t{r7, lr}", "pop\t{r7, pc}")
+        tables = [(0, 0x2000_3001, 0, 0), (0, TARGET | 1, 0, 0)]
+        # The base register may hold either vtable: the deeper wake (32) counts, in either order.
+        for order in (tables, tables[::-1]):
+            program = Program("\n".join((leaf(), shallow, handler)), {}, order)
+            self.assertEqual(program.depth(ROOT)[0], 8 + 32)
+            self.assertEqual(sorted(program.function(ROOT).calls), [TARGET, 0x2000_3000])
+        # Without the deeper table only the shallow wake counts; without any table, no target.
+        self.assertEqual(Program("\n".join((leaf(), shallow, handler)), {}, tables[:1]).depth(ROOT)[0], 8 + 8)
+        self.unbounded("through a register", leaf(), handler, waker=[])
+        # A slot that is not a function entry.
+        self.unbounded("interior", leaf(), handler, waker=[(0, TARGET + 3, 0, 0)])
+        # Slots whose callees leave SP differently.
+        piece = function("OUTLINED_FUNCTION_0", 0x2000_4000, "add\tsp, #4", "bx\tlr")
+        plain = framed("ldr\tr2, [r4, #4]", "blx\tr2", name="__rp1_p0_DMA")
+        self.unbounded("leaves SP at", leaf(), piece, plain, waker=[(0, TARGET | 1, 0, 0), (0, 0x2000_4001, 0, 0)])
+
+    def test_waker_vtables_are_four_code_addresses_in_initialized_data(self):
+        code = (".text", stack_bound.PROGBITS, stack_bound.ALLOC | stack_bound.EXEC, 0x2000_0000, 0x100, b"")
+
+        def data(name, address, *words, kind=stack_bound.PROGBITS, flags=stack_bound.ALLOC):
+            contents = b"".join(w.to_bytes(4, "little") for w in words)
+            return (name, kind, flags, address, len(contents), contents)
+
+        vtable = (0x2000_0011, 0x2000_0021, 0x2000_0021, 0x2000_0031)
+        found = stack_bound.waker_tables([code, data(".rodata", 0x2000_1000, 7, *vtable, 0x2000_0040)])
+        self.assertEqual(found, [(0x2000_1004, vtable)])
+        # Five code addresses in a row hold two candidate tables; each counts.
+        found = stack_bound.waker_tables([code, data(".data", 0x1000_2000, *vtable, 0x2000_0041)])
+        self.assertEqual([address for address, _ in found], [0x1000_2000, 0x1000_2004])
+        for words in (
+            # An even word, a word outside code, three in a row.
+            (0x2000_0011, 0x2000_0020, 0x2000_0021, 0x2000_0031),
+            (0x2000_0011, 0x2000_0201, 0x2000_0021, 0x2000_0031),
+            (0x2000_0011, 0x2000_0021, 0x2000_0031, 0),
+        ):
+            self.assertEqual(stack_bound.waker_tables([code, data(".rodata", 0x2000_1000, *words)]), [])
+        # Not the vectors, not code, not uninitialized data.
+        self.assertEqual(stack_bound.waker_tables([code, data(".vectors", 0x2000_1000, *vtable)]), [])
+        self.assertEqual(stack_bound.waker_tables(
+            [code, data(".isram", 0x1000_0000, *vtable, flags=stack_bound.ALLOC | stack_bound.EXEC)]), [])
+        self.assertEqual(stack_bound.waker_tables([code, data(".bss", 0x1000_2000, *vtable, kind=8)]), [])
+        # A section that starts off a word boundary is read from its first aligned word.
+        found = stack_bound.waker_tables([code, data(".rodata", 0x2000_1002, 0, *vtable)])
+        self.assertEqual(found, [])
+        shifted = (0).to_bytes(2, "little") + b"".join(w.to_bytes(4, "little") for w in vtable)
+        found = stack_bound.waker_tables([code, (".rodata", stack_bound.PROGBITS, stack_bound.ALLOC, 0x2000_1002,
+                                                 len(shifted), shifted)])
+        self.assertEqual(found, [(0x2000_1004, vtable)])
 
     def test_a_conditional_call_through_thunks_must_not_move_the_stack(self):
         # The waker slot leads through two linker thunks to an outlined piece that raises SP.

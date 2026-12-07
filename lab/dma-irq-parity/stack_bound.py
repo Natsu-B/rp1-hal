@@ -4,9 +4,18 @@
 Each handler is bounded by its deepest call path, where every stack decrease of a function
 counts once and returns never count. That needs every path to an instruction, loops included, to
 have the same depth, which is checked. Tail calls and linker thunks are calls. Panic paths are
-cut: a panic fails the run. A register call must use the fixture's waker table or a Thumb
-address loaded from a literal pool in straight-line code. Unresolved targets are errors. The
-waker call may be predicated: a register BLX in the last slot of its IT block, under that slot's
+cut: a panic fails the run. A register call must be the DMA handler's waker call or a Thumb
+address loaded from a literal pool in straight-line code. Unresolved targets are errors.
+
+The waker call is a register call in the DMA handler whose target is loaded from offset 4
+(`wake`) or 8 (`wake_by_ref`) of a base register: the `RawWakerVTable` of the waker the
+handler took from its slot. Which vtable that is depends on what the application registered,
+not on the handler, so the call may reach that slot of any waker vtable in the image: every
+16-byte object of four Thumb code addresses in the image's initialized data sections other
+than the vectors (a `RawWakerVTable` is four function pointers, built as a constant). The call
+counts the deepest of them, and it is an error when there is none. That the base register holds
+a waker's vtable is taken from the shape of the call, not proven. The waker call may be
+predicated: a register BLX in the last slot of its IT block, under that slot's
 condition, with its slot loaded under the same condition in the same block and only moves of
 other argument registers between; its callee counts as if the call were always taken (a call
 that returns leaves the depth unchanged on both paths). Other conditional calls, and any
@@ -34,7 +43,6 @@ VECTORS, CORE_VECTORS = 80, 512
 PANIC = re.compile(r"panic|unwrap_failed|expect_failed|slice\w*_fail|index_fail")
 HANDLER = re.compile(r"__rp1_p[01]_DMA$")
 DMA = 16 + 40
-WAKER_TABLE = re.compile(r"observe5waker6VTABLE$")
 OUTLINED = "OUTLINED_FUNCTION"
 REGISTERS = [f"r{n}" for n in range(10)] + ["sl", "fp", "ip", "sp", "lr", "pc"]
 # A branch names its target last, after a register for cbz. Only mangled names hold no separator.
@@ -118,10 +126,11 @@ class Function:
 
 
 class Program:
-    """Functions of one disassembly. `symbols` maps an address to (name, size)."""
+    """Functions of one disassembly. `symbols` maps an address to (name, size); `waker_tables`
+    holds each waker vtable of the image as its four words."""
 
-    def __init__(self, listing, symbols, waker_table=None):
-        self.symbols, self.waker_table = symbols, waker_table
+    def __init__(self, listing, symbols, waker_tables=()):
+        self.symbols, self.waker_tables = symbols, list(waker_tables)
         self.code, start = {}, None
         for line in listing.splitlines():
             if header := re.match(r"([0-9a-f]+) <(.*)>:$", line):
@@ -257,11 +266,13 @@ class Program:
             raise Unbounded(f"{function.name}: jump through a register at {pc:#x}")
         if op == "blx":
             # literal_call accepts only unconditional calls; a conditional one must be the wake.
-            indirect = self.literal_call(code, n)
-            if indirect is None:
-                indirect = self.wake(function, code, n)
-            function.calls.append(indirect)
-            change += self.outlined_net(indirect)
+            literal = self.literal_call(code, n)
+            targets = [literal] if literal is not None else self.wake(function, code, n)
+            function.calls.extend(targets)
+            nets = {self.outlined_net(target) for target in targets}
+            if len(nets) > 1:
+                raise Unbounded(f"{function.name}: the call at {pc:#x} leaves SP at {sorted(nets)}")
+            change += nets.pop()
         if op in ("tbb", "tbh"):
             return [("table", None, 0)]
         if leaves:
@@ -327,10 +338,11 @@ class Program:
         return None
 
     def wake(self, function, code, n):
-        """The target of the DMA handler's one call through a register: a waker table slot."""
+        """The targets of the DMA handler's one call through a register: that slot of every
+        waker vtable."""
         pc, _, register = code[n]
         site = f"{function.name}: call through a register at {pc:#x}"
-        if not HANDLER.match(function.name) or not self.waker_table:
+        if not HANDLER.match(function.name) or not self.waker_tables:
             raise Unbounded(site)
         if code[n][1] == "blx":
             at = self.unconditional_load(code, n, register)
@@ -349,7 +361,8 @@ class Program:
         self.wakes.append(pc)
         if len(self.wakes) > 1:
             raise Unbounded(f"{site} is a second one")
-        return self.waker_table[int(load[1]) // 4] & ~1
+        slot = int(load[1]) // 4
+        return sorted({table[slot] & ~1 for table in self.waker_tables})
 
     @staticmethod
     def unconditional_load(code, n, register):
@@ -406,15 +419,13 @@ class Image:
             begin = sections[table][4] + at
             return data[begin:data.index(b"\0", begin)].decode()
 
-        symbols, tables = {}, []
+        symbols = {}
         for _, kind, _, _, at, length, link, _, _, entry in sections:
             for symbol in range(at, at + length, entry) if kind == 2 else ():
                 name, value, extent, info = struct.unpack_from("<IIIB", data, symbol)
                 label = text(link, name)
                 if info & 15 == 2:
                     symbols[value & ~1] = (label, extent)
-                elif WAKER_TABLE.search(label):
-                    tables.append(value)
         at, length = next(s[4:6] for s in sections if text(names, s[0]) == ".vectors")
         if length < CORE_VECTORS + 4 * VECTORS:
             raise Unbounded(f"{path}: no vectors of both cores")
@@ -426,11 +437,11 @@ class Image:
             [DISASSEMBLER, "-d", "--no-show-raw-insn", path],
             check=True, capture_output=True, text=True,
         ).stdout
-        waker_table = None
-        for table in tables:
-            section = next(s for s in sections if s[1] == 1 and s[3] <= table < s[3] + s[5])
-            waker_table = struct.unpack_from("<4I", data, section[4] + table - section[3])
-        self.program = Program(listing, symbols, waker_table)
+        self.waker_tables = waker_tables([
+            (text(names, s[0]), s[1], s[2], s[3], s[5], data[s[4]:s[4] + s[5]] if s[1] == PROGBITS else b"")
+            for s in sections
+        ])
+        self.program = Program(listing, symbols, [words for _, words in self.waker_tables])
         self.symbols = symbols
 
     def levels(self, core):
@@ -450,6 +461,31 @@ class Image:
             if vectors[slot] != unused:
                 levels[name] = depth(vectors[slot])
         return levels
+
+
+PROGBITS, ALLOC, EXEC = 1, 2, 4
+
+
+def waker_tables(sections):
+    """[(address, four words)] of every 4-aligned 16 bytes in an initialized data section (not
+    the vectors) whose words are Thumb addresses in an executable section. `sections`:
+    [(name, type, flags, address, size, contents)]."""
+    code = [(address, address + size) for _, _, flags, address, size, _ in sections
+            if flags & ALLOC and flags & EXEC]
+
+    def thumb(word):
+        return word & 1 and any(lo <= word & ~1 < hi for lo, hi in code)
+
+    found = []
+    for name, kind, flags, address, size, contents in sections:
+        if kind != PROGBITS or not flags & ALLOC or flags & EXEC or name == ".vectors":
+            continue
+        start = -address % 4
+        words = struct.unpack_from(f"<{(size - start) // 4}I", contents, start)
+        for n in range(len(words) - 3):
+            if all(thumb(word) for word in words[n:n + 4]):
+                found.append((address + start + 4 * n, words[n:n + 4]))
+    return found
 
 
 def dma_binding(vectors, symbols, owner):
@@ -489,6 +525,7 @@ def main():
                 print(f"{path} core{core} {level}={size} {' > '.join(path_)}")
                 bounds[core][level] = max(bounds[core].get(level, 0), size)
         print(f"{path} cut: {' '.join(sorted(image.program.cuts))}")
+        print(f"{path} waker vtables: {' '.join(f'{address:#x}' for address, _ in image.waker_tables)}")
     need = tuple(nesting(bounds[core].values()) for core in (args.owner, 1 - args.owner))
     expected = STACK_NESTING[args.owner]
     margin = stack_margin(args.owner)
