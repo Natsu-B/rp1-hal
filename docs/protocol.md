@@ -290,7 +290,8 @@ ticket を介さない通知と注意点:
 - 終端状態の中継: vector owner は起動後と、眠る前の各イベントで `TerminalRelay::relay`（または
   `VectorOwner::pulse_terminals`）を呼ぶ。新しい終端（panic・fault・stop）を見つけたら mailbox の ticket を公開し、
   Linux の arm がなくても vector をパルスする。パルスに失敗した終端は次の呼び出しで再び対象になる。`TerminalRelay` は
-  owner を包み、失敗を `failures` に数え、最初の失敗だけ呼び出し側の closure（ログなど）に渡す。
+  owner を包み、失敗を `failures` に数え、最初の失敗だけ呼び出し側の closure（ログなど）に渡す。owner を直接使う
+  ループ（`ready` / `pulse`）は `owner_mut` で取り出す。使い方は `examples/dual-core/src/main.rs` の `serve`。
 
 ### 3.4 Linux のデータ待ち
 

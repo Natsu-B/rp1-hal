@@ -18,8 +18,10 @@ STATIC
   }
   ```
 
-  `VectorOwner` is unchanged. The lab library's `ping_firmware::relay_terminals` is removed;
-  its images use `TerminalRelay`.
+  `owner_mut()` reaches the wrapped owner for loops that also call `ready()` or `pulse()`.
+  `VectorOwner` and its methods are now in the API documentation (its layout is unchanged; only
+  the generated-only `__new` stays hidden). The lab library's `ping_firmware::relay_terminals`
+  is removed; its images use `TerminalRelay`.
 
 - **Breaking. STATIC.** The ping and PIO DMA lab images are selected by package or binary
   instead of Cargo features. Each ping image is its own package in `lab/ping-firmware/<image>/`

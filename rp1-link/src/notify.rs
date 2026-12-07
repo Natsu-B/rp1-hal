@@ -171,8 +171,7 @@ impl sealed::Wake for Poll {
     }
 }
 
-/// Single core-local owner of the link-wake vector.
-#[doc(hidden)]
+#[doc = include_str!("notify/vector_owner.md")]
 pub struct VectorOwner {
     terminal_epochs: [u32; 2],
     _local: core::marker::PhantomData<core::cell::Cell<()>>,
@@ -185,6 +184,7 @@ pub enum VectorError {
 }
 
 impl VectorOwner {
+    #[doc(hidden)]
     /// # Safety
     /// Generated resources only: the single core that owns TIMER.ALARM3 and the MSI-X TEST bit.
     pub unsafe fn __new() -> Self {
