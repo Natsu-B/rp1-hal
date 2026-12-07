@@ -1,11 +1,85 @@
-use super::*;
+//! PIO TX matrix image: cancellation and channel reuse across transfer sizes and FIFO layouts
+//! on two DMA channels. The pad stays isolated; each trial reads the delivered words back
+//! through the PIO output latch (PADOUT). Proc0 parks.
+#![no_std]
+#![no_main]
+
 use core::fmt;
+use pio_dma_parity::{tx_disconnect::Fixture, *};
 use rp1_hal::{
-    dma::PioTxTransfer,
+    clocks::Clocks,
+    dma::{Error, Lease, PioTxTransfer},
     gpio::PadConfig,
-    pio::{Buffers, InitialOutput, PIO, Pins, PioPin, pio_asm},
+    pac::dw_axi_dmac::{BASE, CHANNEL_BASE, CHANNEL_STRIDE, ch, common, int},
+    pio::{
+        Buffers, InitialOutput, InstalledProgram, PIO, PIOBuilder, PIOExt, Pins, PioPin,
+        StateMachine, Stopped, Tx, pio_asm,
+    },
+    timer::{Duration, Timer, WaitTimer},
 };
-use tx_disconnect::Fixture;
+use rp1_rt::{Proc0, Proc1, entry};
+
+rp1_rt::bind!();
+type PingWord = u32;
+
+#[entry(proc0)]
+fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
+    let stack = unsafe { stack_watermark::paint_core::<0>() };
+    let mut sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap_or_else(|_| panic!("platform init failed"));
+    log!("PIO_D_PLAT ok=1 stack_free={}\n", stack.free_bytes()).unwrap();
+    p.proc1.launch(&mut core).unwrap();
+    rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, Duration::secs(10))
+        .unwrap_or_else(|_| panic!("link startup failed"));
+    park()
+}
+
+#[entry(proc1)]
+fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
+    let clocks = Clocks::wait_from_proc0(&core, Duration::millis(10)).unwrap();
+    let (pio, sms) = p.pio.split_wait(&clocks).unwrap();
+    let mut dma = p
+        .dma
+        .init(&clocks)
+        .unwrap_or_else(|_| panic!("DMA init failed"));
+    let mut lease = p.dma_pool.lease(0, SLOT).unwrap();
+    let mut wait = p.wait_timer;
+    let mut ping = p
+        .link
+        .open()
+        .unwrap_or_else(|_| panic!("link attachment failed"))
+        .ping;
+    let mut fixture = tx_disconnect::Fixture::new(p.pins.gpio12, p.pins.gpio22);
+    let mut tokens = (sms.sm0, sms.sm1, sms.sm2, sms.sm3);
+    log!("PIO_TX_READY\n").unwrap();
+    for run in 1..=2 {
+        wait_for_trigger(&mut ping);
+        let start = tick();
+        let result = run_matrix(
+            tokens,
+            &mut fixture,
+            &pio,
+            Channels {
+                deep: &mut dma.ch0,
+                shallow: &mut dma.ch7,
+                sequence: 0,
+            },
+            &mut lease,
+            &mut wait,
+            run,
+        );
+        let end = tick();
+        log!(
+            "PIO_TX_END run={run} pass={} start={start} end={end} error={}\n",
+            u8::from(result.is_ok() && elapsed(start, end) < PHASE_LIMIT),
+            result.as_ref().err().copied().unwrap_or("None"),
+        )
+        .unwrap();
+        tokens = result.unwrap_or_else(|_| park());
+    }
+    park()
+}
 
 type Tokens = (Sm<0>, Sm<1>, Sm<2>, Sm<3>);
 const TRIALS_PER_SIZE: u32 = 10;
@@ -13,7 +87,7 @@ const TRIALS_PER_LAYOUT: u32 = 50;
 const PADOUT: usize = 0xf000_0040;
 const QUIET_US: u32 = 100;
 
-pub(super) struct Channels<'a> {
+struct Channels<'a> {
     pub deep: &'a mut Dma<0>,
     pub shallow: &'a mut Dma<7>,
     pub sequence: u32,
@@ -35,7 +109,7 @@ impl Channels<'_> {
     }
 }
 
-pub(super) fn run(
+fn run_matrix(
     (a, b, c, d): Tokens,
     fixture: &mut Fixture,
     pio: &PIO,

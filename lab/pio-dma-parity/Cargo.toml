@@ -4,8 +4,37 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# One image per binary; `src/lib.rs` holds what they share.
+[lib]
+test = false
+doctest = false
+bench = false
+
 [[bin]]
-name = "pio-dma-parity"
+name = "transfer"
+test = false
+bench = false
+
+[[bin]]
+name = "quarantine"
+test = false
+bench = false
+
+[[bin]]
+name = "tx-probe"
+path = "src/bin/tx_probe.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "tx-campaign"
+path = "src/bin/tx_campaign.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "tx-matrix"
+path = "src/bin/tx_matrix.rs"
 test = false
 bench = false
 
@@ -17,12 +46,6 @@ rp1-rt = { path = "../../rp1-rt", features = ["link-wake"] }
 
 [build-dependencies]
 rp1-build = { path = "../../rp1-build" }
-
-[features]
-quarantine = []
-tx-probe = []
-tx-campaign = []
-tx-matrix = []
 
 [package.metadata.rp1]
 startup_doorbell = 26

@@ -1,8 +1,11 @@
-use super::*;
+use crate::*;
 use core::sync::atomic::{AtomicU32, Ordering};
 use rp1_hal::{
+    dma::{Error, Lease},
     gpio::{PadConfig, Pull},
-    pio::{InitialOutput, PIO, Pins, PioPin, pio_asm},
+    pac::dw_axi_dmac::{BASE, ch, common, int},
+    pio::{InitialOutput, PIO, PIOBuilder, Pins, PioPin, StateMachine, Stopped, Tx, pio_asm},
+    timer::WaitTimer,
 };
 use rp1_rt::shared;
 
@@ -43,11 +46,11 @@ fn pad_safe() -> bool {
     read(PAD22) & 0xcc == 0xc0 && read(CTRL22) & (3 << 14) == OE_DISABLED
 }
 
-pub(super) fn output_isolated() -> bool {
+pub fn output_isolated() -> bool {
     read(PAD12) & OD != 0 && read(CTRL12) & (3 << 14) == OE_DISABLED
 }
 
-pub(super) fn monitor() -> ! {
+pub fn monitor() -> ! {
     loop {
         let up = loop {
             match MONITOR.request.load(Ordering::Acquire) {
@@ -131,13 +134,13 @@ fn collect() -> Checked<[u32; 8]> {
     Ok(trace)
 }
 
-pub(super) struct Fixture {
-    pub(super) output: Option<PioPin<12>>,
+pub struct Fixture {
+    pub output: Option<PioPin<12>>,
     input: Option<PioPin<22>>,
 }
 
 impl Fixture {
-    pub(super) fn new(output: PioPin<12>, input: PioPin<22>) -> Self {
+    pub fn new(output: PioPin<12>, input: PioPin<22>) -> Self {
         write(PAD22, 0xc0);
         write(0x400e_3004, 1 << 22);
         write(CTRL22, OE_DISABLED | 5);
@@ -147,7 +150,7 @@ impl Fixture {
         }
     }
 
-    pub(super) fn run(
+    pub fn run(
         &mut self,
         mut token: Sm<0>,
         pio: &PIO,
@@ -183,7 +186,7 @@ impl Fixture {
         Ok(token)
     }
 
-    pub(super) fn restart_after_cancel(
+    pub fn restart_after_cancel(
         &mut self,
         token: Sm<0>,
         pio: &PIO,

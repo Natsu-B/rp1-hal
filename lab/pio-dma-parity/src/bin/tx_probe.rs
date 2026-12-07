@@ -1,5 +1,50 @@
-use super::*;
-use rp1_hal::pac::dw_axi_dmac::{cfg2, ctl_h, ctl_l};
+//! PIO TX probe image: raw register traces of a PIO TX DMA channel around suspend, abort and
+//! DREQ masking. No pin stimuli.
+#![no_std]
+#![no_main]
+
+use pio_dma_parity::*;
+use rp1_hal::{
+    clocks::Clocks,
+    dma::Lease,
+    pac::dw_axi_dmac::{BASE, cfg2, ch, common, ctl_h, ctl_l, int},
+    pio::PIOExt,
+    timer::Duration,
+};
+use rp1_rt::{Proc0, Proc1, entry};
+
+rp1_rt::bind!();
+type PingWord = u32;
+
+#[entry(proc0)]
+fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
+    let stack = unsafe { stack_watermark::paint_core::<0>() };
+    let mut sys = rp1::platform::prepare(&mut core, p.platform)
+        .and_then(|prepared| prepared.start())
+        .unwrap_or_else(|_| panic!("platform init failed"));
+    log!("PIO_D_PLAT ok=1 stack_free={}\n", stack.free_bytes()).unwrap();
+    p.proc1.launch(&mut core).unwrap();
+    rp1::link::enable_on_request(&mut sys.pcie, &mut p.irq.IO_BANK0, Duration::secs(10))
+        .unwrap_or_else(|_| panic!("link startup failed"));
+    park()
+}
+
+#[entry(proc1)]
+fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
+    let clocks = Clocks::wait_from_proc0(&core, Duration::millis(10)).unwrap();
+    let _pio = p.pio.split_wait(&clocks).unwrap();
+    let _dma = p.dma.init(&clocks).unwrap();
+    let mut lease = p.dma_pool.lease(0, SLOT).unwrap();
+    let mut ping = p
+        .link
+        .open()
+        .unwrap_or_else(|_| panic!("link attachment failed"))
+        .ping;
+    log!("PIO_TX_PROBE_READY\n").unwrap();
+    wait_for_trigger(&mut ping);
+    run(&mut lease);
+    park()
+}
 
 const PIO: usize = 0xf000_0000;
 const FIFO: usize = PIO + 0x14;
@@ -122,7 +167,7 @@ fn ack(src: u32) {
     assert!(read(dma_reg::<0>(ch::INTSTATUS)) & int::DMA_TFR_DONE != 0);
 }
 
-pub(super) fn run(lease: &mut Lease<'_>) {
+fn run(lease: &mut Lease<'_>) {
     let data = lease.as_mut_slice();
     data.fill(0x68);
     let src = data.as_ptr() as u32;

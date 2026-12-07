@@ -138,12 +138,12 @@ jobs:
           - { package: pio-sm-parity }
           - { package: pio-irq-parity }
           - { package: pio-irq-parity, name: proc0, features: --features proc0 }
-          - { package: pio-dma-parity }
-          - { package: pio-dma-parity, name: quarantine, features: --features quarantine }
+          - { package: pio-dma-parity, name: transfer, bin: transfer }
+          - { package: pio-dma-parity, name: quarantine, bin: quarantine }
           - { package: pio-deadman }
-          - { package: pio-dma-parity, name: tx-probe, features: --features tx-probe }
-          - { package: pio-dma-parity, name: tx-campaign, features: --features tx-campaign }
-          - { package: pio-dma-parity, name: tx-matrix, features: --features tx-matrix }
+          - { package: pio-dma-parity, name: tx-probe, bin: tx-probe }
+          - { package: pio-dma-parity, name: tx-campaign, bin: tx-campaign }
+          - { package: pio-dma-parity, name: tx-matrix, bin: tx-matrix }
           - { package: dma-parity }
           - { package: dma-irq-parity, name: proc0, profile: dma-irq-lab, features: --features proc0 }
           - { package: dma-irq-parity, name: proc1, profile: dma-irq-lab }
@@ -191,13 +191,13 @@ jobs:
           RP1_GPIO_LINK_PRIORITY: ${{ matrix.gpio_priority || '2' }}
           RP1_BASELINE_ALARM: ${{ matrix.alarm || '1:1' }}
         run: >-
-          cargo rp1 build --locked -p ${{ matrix.crate || matrix.package }} --target thumbv7m-none-eabi
+          cargo rp1 build --locked -p ${{ matrix.crate || matrix.package }} ${{ matrix.bin && format('--bin {0}', matrix.bin) || '' }} --target thumbv7m-none-eabi
           ${{ matrix.profile && format('--profile {0}', matrix.profile) || '--release' }} ${{ matrix.features }}
       - name: cargo rp1 check
-        run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.crate || matrix.package }}
+        run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.bin || matrix.crate || matrix.package }}
       - name: Check the link NOTE schema
         if: matrix.package == 'dual-core' || matrix.package == 'irq-proof' || matrix.package == 'shm-firmware'
-        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} --require-schema 3
+        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.crate || matrix.package }} --require-schema 3
       - name: Check the size budget
         if: matrix.budget
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.package }} --budget budgets.toml ${{ matrix.budget }}
@@ -208,11 +208,11 @@ jobs:
           ${{ matrix.package == 'scmi-relay' && '--scmi-wrappers __scmi_relay_measure_irq57 __scmi_relay_measure_irq1' || '' }}
       - name: Require IRQ-default firmware NOTE
         if: matrix.package == 'dual-core' && matrix.name != 'ping-poll' && matrix.name != 'baseline-poll'
-        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} --require-link-wake
+        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.crate || matrix.package }} --require-link-wake
       - name: Check startup fill placement
         if: matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes' || matrix.name == 'link-wake')
         run: |
-          arm-none-eabi-objdump -t -C target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }} |
+          arm-none-eabi-objdump -t -C target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.crate || matrix.package }} |
             awk '$3 == "F" && $4 == ".isram" && $6 == "rp1_link::generated::zero_words" { print; found = 1 }
                  END { if (!found) { print "Missing startup zero_words function in .isram" > "/dev/stderr"; exit 1 } }'
       - name: Check shared SPI flush placement
@@ -245,7 +245,7 @@ jobs:
         run: python3 lab/check-pwm-native.py target/thumbv7m-none-eabi/release/pwm-loopback
       - name: Parse the firmware with the loader
         if: matrix.package == 'link-wake-fixture' || matrix.package == 'peripherals' || (matrix.package == 'dual-core' && (!matrix.name || matrix.name == 'startup-probes'))
-        run: RP1BOOT_TEST_ELF="$PWD/target/thumbv7m-none-eabi/release/${{ matrix.crate || matrix.package }}" cargo test --locked -p rp1boot real_firmware_image
+        run: RP1BOOT_TEST_ELF="$PWD/target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.crate || matrix.package }}" cargo test --locked -p rp1boot real_firmware_image
 
   linux-clients:
     runs-on: ubuntu-latest

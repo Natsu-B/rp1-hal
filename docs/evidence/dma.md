@@ -134,8 +134,8 @@ IRQ40 instructions and a linked IRQ40 stack bound of 56 B.
 
 ### Gate D (HW, 2026-11-29)
 
-**STATIC.** For NOTE 3, run both idle and loaded phases on the default
-`pio-dma-parity` image. Cold-boot the `quarantine` feature image separately and
+**STATIC.** For NOTE 3, run both idle and loaded phases on the `transfer`
+binary of `pio-dma-parity`. Cold-boot the `quarantine` binary separately and
 send one ping after `PIO_D_QUARANTINE_READY`. Pass both UART0 captures to
 `verify.py TRANSFER_UART0 QUARANTINE_UART0`.
 
@@ -260,7 +260,7 @@ within 138 µs.
 
 [TX acceptance checks](../../lab/pio-dma-parity/verify-tx.py)
 
-**STATIC.** Cold-boot `tx-campaign` for disconnect and restart, and
+**STATIC.** Cold-boot the `tx-campaign` binary for disconnect and restart, and
 `tx-matrix` for the cancellation and reuse matrix. Trigger each image once
 idle and once loaded. Keep the same order on both boots. Pass their UART0
 captures to `verify-tx.py DISCONNECT_UART0 MATRIX_UART0`. The verifier applies
