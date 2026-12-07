@@ -6,14 +6,11 @@ from pathlib import Path
 import re
 import sys
 
+from labverify import require
+
 TRIALS = 1000
 RATES = (1000000, 100000)
 MASK = (1 << 32) - 1
-
-
-def require(ok, reason):
-    if not ok:
-        raise ValueError(reason)
 
 
 def verify_phase(records, phase, spi_irq):
