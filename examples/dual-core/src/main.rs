@@ -6,7 +6,10 @@
 mod heartbeat;
 
 use rp1_hal::{fugit::ExtU32, log};
-use rp1_link::{Progress, notify::VectorOwner};
+use rp1_link::{
+    Progress,
+    notify::{TerminalRelay, VectorOwner},
+};
 use rp1_rt::{Proc0, Proc1, entry, isram, shared, sync::Spsc};
 
 rp1_rt::bind!();
@@ -49,27 +52,19 @@ fn main1(mut core: Proc1, mut p: rp1::Proc1Resources) -> ! {
 
 // Keep the hot path of the service loop in ISRAM.
 #[isram]
-fn serve(link: rp1::link::Proc1Link, mut host_irq: VectorOwner) -> ! {
+fn serve(link: rp1::link::Proc1Link, host_irq: VectorOwner) -> ! {
     let (mut ping, mut channel) = (link.ping, link.channel);
-    let mut pulse_error_logged = false;
+    let mut terminals = TerminalRelay::new(host_irq);
     loop {
         let rpc = ping.serve(8, |value| value).unwrap();
         let echo = channel.respond(8, |nonce| nonce).unwrap();
-        relay_terminals(&mut host_irq, &mut pulse_error_logged);
+        // Tell Linux when a core stops. The next wakeup retries a failed pulse.
+        terminals.relay(|error| {
+            let _ = log!("terminal IRQ failed: {error:?}\n");
+        });
         // Both endpoints share the doorbell. Check both before sleeping.
         if rpc == Progress::Idle && echo == Progress::Idle {
             rp1_rt::wait_for_event();
         }
-    }
-}
-
-/// Tell Linux when the other core stops. The next event retries a failed pulse.
-#[rp1_rt::cold]
-fn relay_terminals(host_irq: &mut VectorOwner, logged: &mut bool) {
-    if let Err(error) = host_irq.pulse_terminals()
-        && !*logged
-    {
-        *logged = true;
-        let _ = log!("terminal IRQ failed: {error:?}\n");
     }
 }

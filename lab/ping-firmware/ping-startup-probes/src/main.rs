@@ -5,13 +5,15 @@
 #![no_main]
 use ping_firmware::{
     VALUES, heartbeat, heartbeat::Heartbeat, increment, probe_spi0, proc0_ready, proc1_ready,
-    relay_terminals,
 };
 use rp1_hal::{
     fugit::{ExtU32, RateExtU32},
     log,
 };
-use rp1_link::{Progress, notify::VectorOwner};
+use rp1_link::{
+    Progress,
+    notify::{TerminalRelay, VectorOwner},
+};
 use rp1_rt::{Proc0, Proc1, entry, interrupt, isram};
 
 rp1_rt::bind!();
@@ -82,17 +84,19 @@ fn main1(mut core: Proc1, mut p: rp1::Proc1Resources) -> ! {
 }
 
 #[isram]
-fn run(link: rp1::link::Proc1Link, mut owner: VectorOwner) -> ! {
+fn run(link: rp1::link::Proc1Link, owner: VectorOwner) -> ! {
     let mut ping = link.ping;
     let mut channel = link.channel;
-    let mut pulse_error_logged = false;
+    let mut terminals = TerminalRelay::new(owner);
     loop {
         let rpc = ping.serve(8, |value| value).expect("ping serve failed");
         let echo = channel
             .respond(8, |value| value)
             .expect("channel serve failed");
         // Relay the other core's terminal status. The next event retries a failed pulse.
-        relay_terminals(&mut owner, &mut pulse_error_logged);
+        terminals.relay(|error| {
+            let _ = log!("terminal IRQ failed: {error:?}\n");
+        });
         // Both endpoints share the doorbell. Arm both before sleeping.
         if rpc == Progress::Idle && echo == Progress::Idle {
             rp1_rt::wait_for_event();

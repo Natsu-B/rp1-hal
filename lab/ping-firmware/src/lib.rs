@@ -97,15 +97,3 @@ pub fn probe_spi0(frequency: u32, spi: impl rp1_hal::spi::Bus<u8>, cs: Pin<8>) {
 pub fn increment(value: u32) -> u32 {
     value.wrapping_add(1)
 }
-
-/// Relay the other core's terminal status to Linux. The next event retries a failed pulse;
-/// only the first failure is logged.
-#[rp1_rt::cold]
-pub fn relay_terminals(owner: &mut rp1_link::notify::VectorOwner, logged: &mut bool) {
-    if let Err(error) = owner.pulse_terminals()
-        && !*logged
-    {
-        *logged = true;
-        let _ = log!("terminal IRQ failed: {error:?}\n");
-    }
-}
