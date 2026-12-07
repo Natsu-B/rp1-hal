@@ -213,6 +213,11 @@ jobs:
           arm-none-eabi-objdump -t -C target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} |
             awk '$3 == "F" && $4 == ".isram" && $6 == "rp1_link::generated::zero_words" { print; found = 1 }
                  END { if (!found) { print "Missing startup zero_words function in .isram" > "/dev/stderr"; exit 1 } }'
+      - name: Check the unchanged terminal relay stays in ISRAM
+        if: >-
+          matrix.package == 'dual-core' || matrix.package == 'ping-startup-probes' || matrix.package == 'ping-gpio-link' ||
+          matrix.package == 'ping-custom-link' || matrix.package == 'ping-baseline-irq' || matrix.package == 'ping-baseline-poll'
+        run: python3 lab/check-terminal-relay.py target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }}
       - name: Check shared SPI flush placement
         if: matrix.package == 'spi-tail'
         run: |
