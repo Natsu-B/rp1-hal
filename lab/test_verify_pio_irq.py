@@ -124,7 +124,7 @@ class GateC(unittest.TestCase):
             with self.subTest(name):
                 bad = mutate(good)
                 self.assertNotEqual(bad, good)
-                with self.assertRaisesRegex((ValueError, KeyError), re.escape(REJECTED_BY[name])):
+                with self.assertRaisesRegex((AssertionError, KeyError), re.escape(REJECTED_BY[name])):
                     run(bad)
 
 

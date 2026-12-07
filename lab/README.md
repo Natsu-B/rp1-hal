@@ -71,10 +71,12 @@ which must be rejected with that check's message.
 
 `labverify/` holds the helpers the verifiers share (`require`, `elapsed32`, `clean`,
 `strip_printk`, `fields`) and `load`, which imports a script with a hyphen in its name and its
-sibling modules. The host tests use it; `pio-sm-parity/verify.py`, `pio-irq-parity/verify.py`
-and `verify-spi-attribution.py` import it. Hardware procedures copy some verifiers on their own
-into a campaign directory, where the package is not available, so those keep their own copies of
-the helpers: `dma-irq-parity/verify.py`, `pio-dma-parity/verify*.py`, `i2c-target/verify*.py`,
+sibling modules. The host tests use it, and so do the two verifiers that procedures run only in
+place: `pio-sm-parity/verify.py` and `verify-spi-attribution.py`. Hardware procedures copy other
+verifiers on their own into a campaign directory, where the package is not available, so those
+deliberately keep their own copies of the helpers: `dma-irq-parity/verify.py`,
+`pio-dma-parity/verify*.py`, `pio-irq-parity/verify.py`, `i2c-target/verify*.py`,
 `pwm-loopback/verify-reload.py`, `safe-outputs/verify.py`, `s1a-premises/verify.py`,
 `scmi-relay/verify.py`, `spi-tail/harness/verify*.py`, `verify-v7-baselines.py` and the other
-top-level `verify-*.py`.
+top-level `verify-*.py`. `test_copied_verifiers.py` loads each copied script from a directory
+that holds only what a procedure copies with it.

@@ -5,8 +5,8 @@ import re
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # lab/, for labverify
-from labverify import elapsed32, require  # noqa: E402
+# Hardware procedures copy this file on its own into a campaign directory, so it does not import
+# lab/labverify; lab/test_copied_verifiers.py loads it from a directory that holds nothing else.
 
 RUNS = (1, 2)
 SMS = 4
@@ -15,6 +15,16 @@ TRIALS = 1_000
 TIMEOUTS = 100
 # The PIO IRQ lines 50 and 51 as bits of the second NVIC word.
 LINES = (1 << (50 - 32), 1 << (51 - 32))
+
+
+def elapsed32(start, stop):
+    """Microseconds from `start` to `stop` on the 32-bit timer, across one wrap."""
+    return (stop - start) % (1 << 32)
+
+
+def require(condition, message):
+    # An assert, as before the helpers were named, so the accepted language stays the same.
+    assert condition, message
 
 
 def verify(data):

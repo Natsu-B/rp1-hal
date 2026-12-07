@@ -1,9 +1,10 @@
 """Helpers shared by the lab verifiers and their host tests.
 
-Import it from a script in `lab/` directly; a verifier one directory below adds `lab/` to
-`sys.path` first (see `lab/pio-sm-parity/verify.py`). A verifier that a hardware procedure copies
-on its own into a campaign directory cannot import this package and keeps its own copies; the
-index in `lab/README.md` names the verifiers that use it.
+It serves the host tests and the verifiers that procedures only run in place in the tree:
+`pio-sm-parity/verify.py` (which adds `lab/` to `sys.path` first) and `verify-spi-attribution.py`.
+A verifier that a hardware procedure copies on its own into a campaign directory deliberately does
+not import it, because the package is not copied with it; those keep their own helpers, and
+`lab/test_copied_verifiers.py` loads each of them from a directory that holds only the copy.
 """
 
 import contextlib

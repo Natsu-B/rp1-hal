@@ -5,7 +5,8 @@ import re
 import sys
 from pathlib import Path
 
-# Hardware procedures copy this file on its own, so it does not import lab/labverify.
+# Hardware procedures copy this file on its own, so it does not import lab/labverify
+# (lab/test_copied_verifiers.py).
 PHASES = (1, 2)
 BLOCKS = 2
 CHANNELS = 4
