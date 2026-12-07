@@ -101,7 +101,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
 fn no_progress(sm: u8) -> Checked<Sample> {
     let progress = read(dma_reg::<0>(ch::STATUS));
     let mask = 0xff << (sm * 8);
-    let fifo = read(FLEVEL) & mask;
+    let fifo = read(regs::pio_flevel()) & mask;
     let start = tick();
     Timer::new()
         .delay_polling(Duration::micros(WINDOW + 1))
@@ -110,7 +110,7 @@ fn no_progress(sm: u8) -> Checked<Sample> {
     check(elapsed(start, stop) > WINDOW, "off time")?;
     check(
         read(dma_reg::<0>(ch::STATUS)) == progress
-            && read(FLEVEL) & mask == fifo
+            && read(regs::pio_flevel()) & mask == fifo
             && read(BASE + common::CHEN) & 1 != 0
             && read(dma_reg::<0>(ch::INTSTATUS)) & (int::DMA_TFR_DONE | int::ALL_ERR) == 0,
         "off progress",
@@ -198,7 +198,7 @@ fn trial<'a, 'b, const SM: u8>(
     inbound: bool,
 ) -> Checked<(Machine<'a, 'b, SM>, Tx<SM, FifoIrq>, Trial)> {
     prepare(lease, n, seed, inbound)?;
-    let address = ctrl(SM, inbound);
+    let address = regs::pio_dreq_ctrl(SM, inbound);
     let (sm, tx, blocked, (done, masked)) = if inbound {
         check(level(SM, true) == 0, "blocked RX FIFO")?;
         let transfer = dma_error(dma.try_start_from_pio(rx, lease), "start rx")?;
@@ -340,7 +340,10 @@ fn exchange(
         level(sm, false) == 0 && level(sm, true) == 0,
         "late FIFO data",
     )?;
-    check(read(FDEBUG) & (0x0101_0101 << sm) == 0, "FDEBUG")?;
+    check(
+        read(regs::pio_fdebug()) & (0x0101_0101 << sm) == 0,
+        "FDEBUG",
+    )?;
     Ok((done, masked))
 }
 
@@ -428,10 +431,10 @@ fn trial_fail(
         u8::from(inbound),
         level(sm, false),
         level(sm, true),
-        read(FDEBUG),
+        read(regs::pio_fdebug()),
         read(dma_reg::<0>(ch::STATUS)),
         read(dma_reg::<0>(ch::INTSTATUS)),
-        read(ctrl(sm, inbound))
+        read(regs::pio_dreq_ctrl(sm, inbound))
     );
     stage
 }
@@ -477,7 +480,10 @@ fn abort<'a, 'b, const SM: u8>(
     let running = sm.start().map_err(|_| "abort SM start")?;
     let transfer = dma_error(dma.try_start_from_pio(rx, lease), "abort start")?;
     let stop = cancel_probe(transfer, tx, SM, wait, seed, trial)?;
-    check(read(ctrl(SM, true)) & DREQ_EN == 0, "abort DREQ retired")?;
+    check(
+        read(regs::pio_dreq_ctrl(SM, true)) & DREQ_EN == 0,
+        "abort DREQ retired",
+    )?;
     let prefix = verify_memory(lease, 257, seed, true)?;
     // Give pending FIFO work an opportunity to surface before checking the stopped buffer again.
     Timer::new()
@@ -487,7 +493,10 @@ fn abort<'a, 'b, const SM: u8>(
         verify_memory(lease, 257, seed, true)? == prefix,
         "late writes after abort",
     )?;
-    check(read(FDEBUG) & (0x0101_0101 << SM) == 0, "abort FDEBUG")?;
+    check(
+        read(regs::pio_fdebug()) & (0x0101_0101 << SM) == 0,
+        "abort FDEBUG",
+    )?;
     let mut sm = running.stop();
     sm.clear_fifos(rx.try_cpu().ok_or("abort RX held")?, tx);
     sm.restart();

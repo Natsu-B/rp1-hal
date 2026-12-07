@@ -14,6 +14,7 @@ test = false
 bench = false
 
 [dependencies]
+lab-support = { path = "../support" }
 rp1-hal = { path = "../../rp1-hal" }
 rp1-rt = { path = "../../rp1-rt" }
 rp1-proto = { path = "../../rp1-proto" }

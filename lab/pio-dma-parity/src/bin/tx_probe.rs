@@ -87,9 +87,9 @@ impl Trace {
             progress: read(dma_reg::<0>(ch::STATUS)),
             data: read(dma_reg::<0>(ch::STATUS + 4)),
             pio: read(PIO),
-            dreq: read(ctrl(0, false)),
-            level: read(FLEVEL),
-            debug: read(FDEBUG),
+            dreq: read(regs::pio_dreq_ctrl(0, false)),
+            level: read(regs::pio_flevel()),
+            debug: read(regs::pio_fdebug()),
             pc: read(PC),
             end: tick(),
         }
@@ -157,9 +157,9 @@ fn idle() -> bool {
 
 fn ack(src: u32) {
     assert!(idle());
-    write(ctrl(0, false), DREQ_EN | 31);
-    let _ = read(ctrl(0, false));
-    write(ctrl(0, false), 0);
+    write(regs::pio_dreq_ctrl(0, false), DREQ_EN | 31);
+    let _ = read(regs::pio_dreq_ctrl(0, false));
+    write(regs::pio_dreq_ctrl(0, false), 0);
     channel(src, src, 1);
     let start = tick();
     while !idle() && elapsed(start, tick()) < WINDOW {}
@@ -173,28 +173,28 @@ fn run(lease: &mut Lease<'_>) {
     let src = data.as_ptr() as u32;
     write(PIO, 0);
     write(SHIFTCTRL, 0);
-    write(ctrl(0, false), 0);
+    write(regs::pio_dreq_ctrl(0, false), 0);
 
     Trace::read(tick()).print(0, "masked-empty");
-    write(ctrl(0, false), 1 << 30);
+    write(regs::pio_dreq_ctrl(0, false), 1 << 30);
     Trace::read(tick()).print(0, "write-bit30");
     fill();
-    write(ctrl(0, false), TX_REQUEST);
+    write(regs::pio_dreq_ctrl(0, false), TX_REQUEST);
     Trace::read(tick()).print(0, "enabled-full");
     pull();
     Trace::read(tick()).print(0, "enabled-spare");
     fill();
     Trace::read(tick()).print(0, "enabled-refill");
-    write(ctrl(0, false), 0);
+    write(regs::pio_dreq_ctrl(0, false), 0);
     Trace::read(tick()).print(0, "masked-latched");
     ack(src);
     Trace::read(tick()).print(0, "masked-acked");
 
     for case in 1..=3 {
         fill();
-        write(FDEBUG, u32::MAX);
+        write(regs::pio_fdebug(), u32::MAX);
         channel(src, rp1_hal::pac::PIO::PTR.addr() as u32, 257);
-        write(ctrl(0, false), TX_REQUEST);
+        write(regs::pio_dreq_ctrl(0, false), TX_REQUEST);
         hold(tick());
         Trace::read(tick()).print(case, "active-full");
         log!(
@@ -208,7 +208,7 @@ fn run(lease: &mut Lease<'_>) {
         .unwrap();
         match case {
             1 => {
-                write(ctrl(0, false), 0);
+                write(regs::pio_dreq_ctrl(0, false), 0);
                 let start = tick();
                 write(CHEN, EN_WE);
                 hold(start);
@@ -217,7 +217,7 @@ fn run(lease: &mut Lease<'_>) {
                 pump(idle);
                 Trace::read(start).print(case, "disable-masked-pull");
                 let start = tick();
-                write(ctrl(0, false), TX_REQUEST);
+                write(regs::pio_dreq_ctrl(0, false), TX_REQUEST);
                 pump(idle);
                 Trace::read(start).print(case, "disable-enabled-pull");
             }
@@ -230,14 +230,14 @@ fn run(lease: &mut Lease<'_>) {
                 pump(|| read(dma_reg::<0>(ch::INTSTATUS)) & int::CH_SUSPENDED != 0);
                 Trace::read(start).print(case, "suspend-enabled-pull");
                 let start = tick();
-                write(ctrl(0, false), 0);
+                write(regs::pio_dreq_ctrl(0, false), 0);
                 write(CHEN, EN_WE);
                 hold(start);
                 Trace::read(start).print(case, "suspend-disable");
                 write(CHEN, SUSP_WE);
             }
             _ => {
-                write(ctrl(0, false), 0);
+                write(regs::pio_dreq_ctrl(0, false), 0);
                 let start = tick();
                 write(ABORT, EN_WE | EN);
                 hold(start);

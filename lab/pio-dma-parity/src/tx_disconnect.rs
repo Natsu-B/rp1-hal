@@ -88,7 +88,7 @@ fn capture(up: bool) -> [u32; 8] {
             isolated.get_or_insert((prior, tick()));
             if read(CTRL12) & (3 << 14) == OE_DISABLED
                 && read(PIO_CTRL) & 1 == 0
-                && read(ctrl(0, false)) & DREQ_EN != 0
+                && read(regs::pio_dreq_ctrl(0, false)) & DREQ_EN != 0
                 && read(BASE + common::CHEN) & 1 != 0
             {
                 witness = 1;
@@ -282,7 +282,7 @@ impl Fixture {
             .map_err(|_| "restart build")?;
         let entry = sm.instruction_address();
         let stale = entry + stale_offset;
-        let instr = ctrl(0, false) - 8;
+        let instr = regs::pio_dreq_ctrl(0, false) - 8;
         write(instr, u32::from(stale));
         check(
             sm.instruction_address() == stale,
@@ -310,7 +310,7 @@ impl Fixture {
         check(rx.is_empty(), "restart extra RX")?;
         if autopull {
             check(
-                read(ctrl(0, false) - 16) & (1 << 17) != 0,
+                read(regs::pio_dreq_ctrl(0, false) - 16) & (1 << 17) != 0,
                 "restart autopull restore",
             )?;
             // Read the reclaimed OSR before restarting the program.
@@ -568,8 +568,8 @@ fn restart_echo<'program, 'pio>(
     if until(|| rx.level() != 0, COMPLETION).is_err() {
         log!(
             "PIO_TX_ECHO_FAIL pc={} fdebug={}\n",
-            read(ctrl(0, false) - 12),
-            read(FDEBUG),
+            read(regs::pio_dreq_ctrl(0, false) - 12),
+            read(regs::pio_fdebug()),
         )
         .unwrap();
         return Err("restart missing echo");
@@ -580,7 +580,10 @@ fn restart_echo<'program, 'pio>(
         value == expected && rx.read().is_none(),
         "restart reuse data",
     )?;
-    check(read(FDEBUG) & 0x0101_0101 == 0, "restart FDEBUG")?;
+    check(
+        read(regs::pio_fdebug()) & 0x0101_0101 == 0,
+        "restart FDEBUG",
+    )?;
     verify_memory(lease, 1, seed, false)?;
     let (sm, tx) = endpoint
         .try_into_inner()

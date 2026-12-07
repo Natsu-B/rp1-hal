@@ -9,7 +9,8 @@
 mod observe;
 mod score;
 #[allow(dead_code)]
-#[path = "../../shm-firmware/src/stack_watermark.rs"]
+// Included rather than linked from lab-support: the crate boundary changes the measured code.
+#[path = "../../support/src/stack_watermark.rs"]
 mod stack_watermark;
 
 use core::{

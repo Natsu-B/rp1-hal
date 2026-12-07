@@ -287,7 +287,7 @@ struct Reuse {
 
 impl Sample {
     fn instr(&self) -> usize {
-        ctrl(self.sm, false) - 8
+        regs::pio_dreq_ctrl(self.sm, false) - 8
     }
 
     #[inline(never)]
@@ -307,7 +307,7 @@ impl Sample {
             full,
             seed,
         } = *self;
-        let address = ctrl(sm, false);
+        let address = regs::pio_dreq_ctrl(sm, false);
         let instr = self.instr();
         let initial = read(address);
         write(address, 0);
@@ -423,7 +423,7 @@ impl Sample {
             0
         };
         check(
-            read(FDEBUG) & (0x0101_0101 << self.sm) == 0,
+            read(regs::pio_fdebug()) & (0x0101_0101 << self.sm) == 0,
             "TX abort FDEBUG",
         )?;
         verify_memory(lease, self.n, self.seed, false)?;
@@ -461,7 +461,10 @@ impl Sample {
             check(read_word(self.instr()) == word(seed, i), "TX reuse content")?;
         }
         check(tx_level(sm) == 0, "TX reuse extra data")?;
-        check(read(FDEBUG) & (0x0101_0101 << sm) == 0, "TX reuse FDEBUG")?;
+        check(
+            read(regs::pio_fdebug()) & (0x0101_0101 << sm) == 0,
+            "TX reuse FDEBUG",
+        )?;
         verify_memory(lease, reuse_words, seed, false)?;
 
         let Stop {
@@ -490,11 +493,11 @@ impl Sample {
 
 #[inline(never)]
 fn record(args: fmt::Arguments<'_>) -> Checked<()> {
-    let mut uart = Uart(Some(0x811c_9dc5));
+    let mut uart = uart0::Uart(Some(0x811c_9dc5));
     fmt::write(&mut uart, args).map_err(|_| "TX row UART")?;
     log!(" sum={}\n", uart.0.unwrap()).map_err(|_| "TX checksum UART")?;
     // Leave a gap after the last stop bit for the USB serial receiver.
-    until(|| read(UART + 0x18) & (1 << 3) == 0, 10_000)?;
+    until(|| read(uart0::FLAGS) & uart0::BUSY == 0, 10_000)?;
     Timer::new()
         .delay_polling(Duration::micros(2_000))
         .map_err(|_| "TX UART pacing timer")
@@ -512,7 +515,7 @@ fn quiet_level(sm: u8, expected: u32) -> Checked<u32> {
 }
 
 fn tx_level(sm: u8) -> u32 {
-    if (read(FLEVEL + 4) >> (sm * 8)) & 1 != 0 {
+    if (read(regs::pio_flevel2()) >> (sm * 8)) & 1 != 0 {
         16
     } else {
         level(sm, false)

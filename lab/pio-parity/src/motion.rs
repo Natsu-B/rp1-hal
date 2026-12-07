@@ -11,7 +11,8 @@ use rp1_rt::{Proc0, Proc1, entry};
 mod digital;
 #[cfg(feature = "motion-pwm")]
 mod pwm;
-#[path = "../../shm-firmware/src/stack_watermark.rs"]
+// Included rather than linked from lab-support: the crate boundary changes the measured code.
+#[path = "../../support/src/stack_watermark.rs"]
 mod stack_watermark;
 
 type Checked<T> = Result<T, &'static str>;

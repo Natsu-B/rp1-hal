@@ -101,7 +101,7 @@ fn quarantine<const SM: u8>(
         .delay_polling(Duration::micros(WINDOW + 1))
         .map_err(|_| "quarantine prefetch timer")?;
     let active = read(BASE + common::CHEN) & (1 << 7) != 0;
-    write(ctrl(SM, false), 0);
+    write(regs::pio_dreq_ctrl(SM, false), 0);
     write(BASE + common::CHEN_H, (1 << 7) | (1 << 15));
     until(
         || read(dma_reg::<7>(ch::INTSTATUS)) & int::CH_ABORTED != 0,
@@ -119,10 +119,10 @@ fn quarantine<const SM: u8>(
     };
     drop(transfer);
     let disabled = read(BASE + common::CHEN) & (1 << 7) == 0;
-    let masked = read(ctrl(SM, false)) & DREQ_EN == 0;
+    let masked = read(regs::pio_dreq_ctrl(SM, false)) & DREQ_EN == 0;
     let terminal = read(dma_reg::<7>(ch::INTSTATUS));
     let fifo = level(SM, false);
-    let fdebug = read(FDEBUG) & (0x0101_0101 << SM);
+    let fdebug = read(regs::pio_fdebug()) & (0x0101_0101 << SM);
     let quarantined = tx.is_quarantined()
         && tx.try_cpu().is_none()
         && lease.is_quarantined()

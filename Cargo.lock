@@ -221,6 +221,7 @@ dependencies = [
 name = "dma-parity"
 version = "0.1.0"
 dependencies = [
+ "lab-support",
  "rp1-build",
  "rp1-hal",
  "rp1-rt",
@@ -491,6 +492,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lab-support"
+version = "0.1.0"
+dependencies = [
+ "rp1-hal",
+ "rp1-proto",
+ "rp1-rt",
+]
+
+[[package]]
 name = "lalrpop"
 version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -595,6 +605,7 @@ name = "motor-irq-baseline"
 version = "0.1.0"
 dependencies = [
  "embedded-hal 1.0.0",
+ "lab-support",
  "rp1-build",
  "rp1-hal",
  "rp1-link",
@@ -909,6 +920,7 @@ dependencies = [
 name = "pio-dma-parity"
 version = "0.1.0"
 dependencies = [
+ "lab-support",
  "rp1-build",
  "rp1-hal",
  "rp1-link",
@@ -1037,6 +1049,7 @@ name = "pwm-loopback"
 version = "0.1.0"
 dependencies = [
  "embedded-hal 1.0.0",
+ "lab-support",
  "rp1-build",
  "rp1-hal",
  "rp1-proto",
@@ -1310,6 +1323,7 @@ dependencies = [
 name = "scmi-latency"
 version = "0.1.0"
 dependencies = [
+ "lab-support",
  "rp1-build",
  "rp1-hal",
  "rp1-proto",
@@ -1340,6 +1354,7 @@ dependencies = [
 name = "scmi-starvation"
 version = "0.1.0"
 dependencies = [
+ "lab-support",
  "rp1-build",
  "rp1-hal",
  "rp1-proto",
@@ -1612,6 +1627,7 @@ name = "timer-parity"
 version = "0.1.0"
 dependencies = [
  "embedded-hal 1.0.0",
+ "lab-support",
  "rp1-build",
  "rp1-hal",
  "rp1-rt",

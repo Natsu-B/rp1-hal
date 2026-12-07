@@ -16,6 +16,7 @@ reload-test = []
 reload-swapped = ["reload-test"]
 
 [dependencies]
+lab-support = { path = "../support" }
 embedded-hal = "1"
 rp1-hal = { path = "../../rp1-hal" }
 rp1-rt = { path = "../../rp1-rt" }

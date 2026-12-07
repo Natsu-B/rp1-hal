@@ -1,5 +1,5 @@
 //! Stack high-water mark of this core's main stack, which its handlers share: paint the unused
-//! words at entry, scan later (the method of lab/shm-firmware's stack_watermark, for either core).
+//! words at entry, scan later (the method of lab/support's stack_watermark, for either core).
 const PAINT: u32 = 0xd3ad_beef;
 const TOP: usize = 0x1000_4000;
 

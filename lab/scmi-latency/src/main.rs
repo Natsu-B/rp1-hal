@@ -9,8 +9,7 @@ mod cycles;
 mod peer;
 mod shared;
 
-#[path = "../../status-nonce.rs"]
-mod status_nonce;
+use lab_support::status_nonce;
 #[path = "../../platform-vectors.rs"]
 mod vectors;
 

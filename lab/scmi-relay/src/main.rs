@@ -15,7 +15,8 @@ mod cycles;
 mod irq57_window;
 mod stats;
 
-#[path = "../../status-nonce.rs"]
+// Included rather than linked from lab-support: the crate boundary changes the image.
+#[path = "../../support/src/status_nonce.rs"]
 mod status_nonce;
 
 use core::sync::atomic::{

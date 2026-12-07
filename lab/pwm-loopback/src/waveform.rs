@@ -1,7 +1,6 @@
 #[cfg(feature = "motor-api")]
 mod motor;
-#[path = "../../status-nonce.rs"]
-mod status_nonce;
+use lab_support::status_nonce;
 
 #[cfg(not(feature = "motor-api"))]
 use embedded_hal::{delay::DelayNs, digital::InputPin, pwm::SetDutyCycle};

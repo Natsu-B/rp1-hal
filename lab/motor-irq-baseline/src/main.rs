@@ -3,8 +3,7 @@
 
 #[path = "../../irq-proof/src/stack.rs"]
 mod stack;
-#[path = "../../status-nonce.rs"]
-mod status_nonce;
+use lab_support::status_nonce;
 #[path = "../trace.rs"]
 mod trace;
 

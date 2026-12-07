@@ -7,7 +7,8 @@ macro_rules! log {
 }
 
 mod fifo;
-#[path = "../../shm-firmware/src/stack_watermark.rs"]
+// Included rather than linked from lab-support: the crate boundary changes the measured code.
+#[path = "../../support/src/stack_watermark.rs"]
 mod stack_watermark;
 mod wave;
 
