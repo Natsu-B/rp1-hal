@@ -60,14 +60,21 @@ def verify(path):
     require(len(runs) == 2, f"expected idle and loaded runs, found {len(runs)} BEGIN rows")
 
     for i, rows in enumerate(runs, 1):
+        def lines(kind):
+            require(kind in rows, f"run {i}: no {kind} row: {kind!r}")
+            return rows[kind]
+
         def entries(kind):
-            return [f for _, f in rows.get(kind, [])]
+            return [f for _, f in lines(kind)]
 
         def value(row, key):
             return int(row[key], 0)
 
-        def check(condition, what, row=None):
-            require(condition, f"run {i}: {what}" + (f": {row}" if row is not None else ""))
+        def check(condition, what, row=None, probe=None):
+            # `probe` is the tuple the verifier printed before its checks were named; procedures that
+            # replay mutations against this verifier match its repr in stderr.
+            require(condition, f"run {i}: {what}" + (f": {row}" if row is not None else "")
+                    + (f" {probe!r}" if probe is not None else ""))
 
         check(len(entries("BEGIN")) == len(entries("END")) == len(entries("STACK")) == 1,
               "one BEGIN, END and STACK row each")
@@ -87,7 +94,7 @@ def verify(path):
                   "FDEBUG latched/retired", row)
         order = [kind for _, kind in sorted(
             (line, kind) for kind in ("FDEBUG_CLEAR", "FDEBUG", "FDEBUG_END")
-            for line, _ in rows.get(kind, [])
+            for line, _ in lines(kind)
         )]
         check(order == ["FDEBUG_CLEAR", "FDEBUG", "FDEBUG_CLEAR", "FDEBUG", "FDEBUG_END"],
               f"FDEBUG row order {order}")
@@ -111,7 +118,7 @@ def verify(path):
         for name, (pulses, divider, cycles, drive, period, lower, upper) in CASES.items():
             for ch in range(CHANNELS[name]):
                 wave, = [r for r in entries("WAVE") if r["case"] == name and value(r, "channel") == ch]
-                check(value(wave, "edges") == 2 * pulses, f"{name} channel {ch} edges", wave)
+                check(value(wave, "edges") == 2 * pulses, f"{name} channel {ch} edges", wave, (name, ch, wave))
                 check(wave["clkdiv"] == divider and value(wave, "cycles") == cycles,
                       f"{name} divider or cycles", wave)
                 check(value(wave, "quantum_ns") == 100, f"{name} quantum", wave)
@@ -119,24 +126,26 @@ def verify(path):
                 decay_lo, decay_hi = PINDIRS_DECAY_NS if name == "pindirs" else (-1000, 1000)
                 high_min, high_max = value(wave, "high_min_ns"), value(wave, "high_max_ns")
                 check(drive + decay_lo <= high_min <= high_max <= drive + decay_hi,
-                      f"{name} high time {high_min}..{high_max} ns", wave)
+                      f"{name} high time {high_min}..{high_max} ns", wave, (name, high_min, high_max))
                 period_min, period_max = value(wave, "period_min_ns"), value(wave, "period_max_ns")
                 check(period - 1000 <= period_min <= period_max <= period + 1000,
-                      f"{name} period {period_min}..{period_max} ns", wave)
+                      f"{name} period {period_min}..{period_max} ns", wave, (name, period_min, period_max))
                 windows = [r for r in entries("WINDOW") if r["case"] == name and value(r, "channel") == ch]
-                check(len(windows) == WINDOWS[name], f"{name} channel {ch}: {WINDOWS[name]} WINDOW rows")
+                check(len(windows) == WINDOWS[name], f"{name} channel {ch}: {WINDOWS[name]} WINDOW rows",
+                      probe=(name, ch, windows))
                 for j, row in enumerate(windows):
                     check(value(row, "i") == j and value(row, "intervals") == 1000,
                           f"{name} window index or interval count", row)
                     lo = elapsed32(value(row, "first_hi"), value(row, "last_lo")) - 1
                     hi = elapsed32(value(row, "first_lo"), value(row, "last_hi")) + 1
-                    check(lower <= lo <= hi <= upper, f"{name} window {lo}..{hi} us", row)
+                    check(lower <= lo <= hi <= upper, f"{name} window {lo}..{hi} us", row, (name, ch, row))
                     check((lo, hi) == (value(row, "sum_lo"), value(row, "sum_hi")),
                           f"{name} window summary differs from its endpoints", row)
                     if name in ("int", "frac"):
-                        check(lo <= period <= hi, f"{name} window {lo}..{hi} excludes {period}", row)
+                        check(lo <= period <= hi, f"{name} window {lo}..{hi} excludes {period}", row, (name, lo, hi))
                         samples = elapsed32(value(wave, "first"), value(wave, "last"))
-                        check(abs(samples - period * 10) <= 1, f"{name} span {samples} samples", wave)
+                        check(abs(samples - period * 10) <= 1, f"{name} span {samples} samples", wave,
+                              (name, samples))
             if name != "phase":
                 finish, = [r for r in entries("WAVE_END") if r["case"] == name]
                 check(value(finish, "pass") == 1 and value(finish, "elapsed") < 30_000_000,

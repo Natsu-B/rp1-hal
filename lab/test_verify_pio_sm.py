@@ -96,6 +96,7 @@ MUTATIONS = {
     "END DMA": lambda t: replace_once(t, "safety=0xf dma=0x0 stack_free", "safety=0xf dma=0x1 stack_free"),
     "stack": lambda t: replace_once(t, "free=2040", "free=0"),
     "missing STACK": lambda t: drop_first(t, "PIO_B_STACK"),
+    "duplicate STACK": lambda t: re.sub(r"^(PIO_B_STACK [^\n]*\n)", r"\1\1", t, count=1, flags=re.M),
     "FDEBUG clear": lambda t: replace_once(t, "FDEBUG_CLEAR value=0x200", "FDEBUG_CLEAR value=0x0"),
     "FDEBUG latched": lambda t: replace_once(t, "latched=0x1010301", "latched=0x1010300"),
     "FDEBUG order": lambda t: replace_once(
@@ -153,7 +154,8 @@ REJECTED_BY = {
     "END duration": "END duration",
     "END DMA": "END safety or DMA",
     "stack": "stack headroom",
-    "missing STACK": "one BEGIN, END and STACK",
+    "missing STACK": "run 1: no STACK row",
+    "duplicate STACK": "run 1: one BEGIN, END and STACK row each",
     "FDEBUG clear": "both FDEBUG clears",
     "FDEBUG latched": "FDEBUG latched/retired",
     "FDEBUG order": "FDEBUG row order",
