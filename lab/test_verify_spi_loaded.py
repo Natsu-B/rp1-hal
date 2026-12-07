@@ -76,7 +76,30 @@ def boot():
     }
 
 
-def run(files):
+def proc1_boot():
+    """A boot with the SPI tail fixture on proc1 (`--core 1`): proc0 serves SCMI, so the window
+    counts no IRQ57 entry on this core and the observer reports how long proc1 masked interrupts."""
+    rows = ["LOAD_CORE core=1", "LOAD_BEGIN mode=default entries=10 requests=20 duplicates=0 spurious=0",
+            "LOAD_OBSERVER mask_us=100",
+            "ATTR_PLATFORM irq=53 entries=0 worst_us=0", "ATTR_PLATFORM irq=57 entries=0 worst_us=0"]
+    for irq in (21, 24, 27):
+        rows += [f"ATTR_IRQ irq={irq} priority=4 enabled=0", f"ATTR_IRQ irq={irq} priority=4 enabled=1"]
+    for instance in verify.INSTANCES:
+        rows.append(f"TAIL_REG instance={instance} sys=200000000 baud=200 hz=1000000 depth=64 ctrlr0=0x800")
+        rows.append(f"LOAD_LAUNCH instance={instance} lo={LO} hi={HI} min={LO + 10} max={HI - 10} outside=0")
+        rows.append(f"LOAD_RESULT instance={instance} hist=0,8950,50{',0' * 15} max_residual=2 failed=0 "
+                    "irq57=0 deferred_entries=0 pending=0 scope_max=0")
+    rows.append("LOAD_END mode=default entries=10 requests=20 duplicates=0 spurious=0 gap_us=3000")
+    rows += [f"PAD_STATE window=campaign {part} {PAD}" for part in ("part=before", "part=after")]
+    rows += ["PAD_GATE window=campaign equal=1", "SPI25_FINISHED"]
+    files = boot()
+    for name in ("deferred.payload", "deferred-trace.txt"):
+        del files[name]
+    files["default.payload"] = "\n".join(rows) + "\n"
+    return files
+
+
+def run(files, core=None):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d, "boot1")
         root.mkdir()
@@ -84,7 +107,7 @@ def run(files):
             (root / name).write_text(text)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            good = verify.check(root)
+            good = verify.check(root, core)
         return good, out.getvalue()
 
 
@@ -173,6 +196,22 @@ REJECTED_BY = {
     "phase exit": "BOOT_GATE_FAIL boot=boot1",
 }
 
+# The same, for a proc1 boot run with `--core 1`.
+PROC1_MUTATIONS = {
+    "reported core": edit("default.payload", "LOAD_CORE core=1", "LOAD_CORE core=0"),
+    "IRQ57 entries on the tail core": edit("default.payload", "LOAD_END mode=default entries=10",
+                                           "LOAD_END mode=default entries=11"),
+    "masked longer than 160 us": edit("default.payload", "mask_us=100", "mask_us=161"),
+    "ISR stamp on the non-owner path": edit("default.payload", "LOAD_END", "ATTR_ISR trial=58 irq=57 entered=1 "
+                                            "exited=2\nLOAD_END"),
+}
+PROC1_REJECTED_BY = {
+    "reported core": "PAYLOAD_FAIL boot=boot1 mode=default AssertionError",
+    "IRQ57 entries on the tail core": "PAYLOAD_FAIL boot=boot1 mode=default AssertionError ({'mode': 'default'",
+    "masked longer than 160 us": "PAYLOAD_FAIL boot=boot1 mode=default AssertionError",
+    "ISR stamp on the non-owner path": "WITNESS_FAIL",
+}
+
 
 class VerifyLoaded(unittest.TestCase):
     def test_accepts_the_fixture(self):
@@ -181,6 +220,24 @@ class VerifyLoaded(unittest.TestCase):
         self.assertNotIn("FAIL", out)
         self.assertEqual(out.count(" PASS\n"), 4, out)
         self.assertIn("SCMI_REPLY boot=boot1 mode=default n=100 max_us=40", out)
+
+    def test_accepts_a_proc1_boot(self):
+        good, out = run(proc1_boot(), core=1)
+        self.assertTrue(good, out)
+        self.assertNotIn("FAIL", out)
+        self.assertEqual(out.count(" PASS\n"), 2, out)
+        self.assertIn("SCMI_WINDOW boot=boot1 mode=default irq57=0 requests=0", out)
+
+    def test_rejects_each_kind_of_bad_proc1_boot(self):
+        self.assertEqual(set(PROC1_MUTATIONS), set(PROC1_REJECTED_BY))
+        files = proc1_boot()
+        for name, mutate in PROC1_MUTATIONS.items():
+            with self.subTest(name):
+                bad = mutate(files)
+                self.assertNotEqual(bad, files)
+                good, out = run(bad, core=1)
+                self.assertFalse(good, out)
+                self.assertIn(PROC1_REJECTED_BY[name], out)
 
     def test_rejects_each_kind_of_bad_boot(self):
         self.assertEqual(set(MUTATIONS), set(REJECTED_BY))
