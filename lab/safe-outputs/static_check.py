@@ -8,11 +8,19 @@ terminal hook `__rp1_safety_end`), every function reached through direct branche
 
 - lies in the resident part (`#[rp1_rt::resident]`: resident ISRAM or resident text); the two
   SysTick handlers in the resident ISRAM;
-- has no indirect branch (`blx rN`, `bx rN` other than `bx lr`, a load or move to pc): every
-  callee is then one of the reached functions. A conditional branch or call (`b<c>`, and `bl<c>`,
-  `blx<c>`, `bx<c>`, `ldr<c> pc` in an IT block) counts as its unconditional form. A linker's
-  long-branch thunk (`movw`/`movt` of one address into ip, `bx ip`, from the resident ISRAM to
-  resident text) is a direct branch to that address;
+- has no indirect branch: `blx rN`, `bx rN` other than `bx lr`, an instruction that computes or
+  loads pc (`mov pc`, `add pc`, `ldr pc`, `ldm` with pc), and a direct branch whose target
+  cannot be read. A table branch (`tbb`, `tbh`) is resolved through the table the listing shows
+  after it (`.word`/`.short`/`.byte` up to the next instruction): every entry must land on an
+  instruction of the same function. The index is taken to be within that table, as the compiler
+  laid it out (it guards an enum discriminant by its type, without a bounds check). The one other way to write pc that is accepted is a
+  return through the stack: a `pop`/`ldmia sp!` (or `ldr pc, [sp], #4`) whose registers are,
+  with pc for lr, those of a `push`/`stmdb sp!` (or `str lr, [sp, #-4]!`) of lr in the same
+  function. Every callee is then one of the reached functions. A conditional instruction (a
+  `b<c>`, or any of these in an IT block) counts as its unconditional form. A direct branch or
+  call that leaves the function must land in a reached function: a target in no sized symbol is
+  an error. A linker's long-branch thunk (`movw`/`movt` of one address into ip, `bx ip`, from
+  the resident ISRAM to resident text) is a direct branch to that address;
 - addresses data only in the resident statics (the gate's words, the table, its rows, each core's
   monitor and backstop state, the lab's counters), the link page and above, or registers. An
   address is a `movw`/`movt` (or `mov`/`movt`) pair or a literal word.
@@ -129,13 +137,77 @@ def direct(mnemonic, operands):
     return base in ("b", "bl", "blx") and not REG.match(operands)
 
 
+# Register list order of `push`/`pop` (objdump's names for r9 to r12 included).
+REGISTER_NAMES = {**{f"r{n}": n for n in range(13)}, "sb": 9, "sl": 10, "fp": 11, "ip": 12,
+                  "sp": 13, "lr": 14, "pc": 15}
+
+
+def register_list(operands):
+    """The registers of a `{...}` list (ranges expanded), or None if there is none."""
+    m = re.search(r"\{(.*?)\}", operands)
+    if not m:
+        return None
+    regs = set()
+    for part in m.group(1).split(","):
+        ends = [REGISTER_NAMES[name.strip()] for name in part.split("-")]
+        regs.update(range(ends[0], ends[-1] + 1))
+    return frozenset(regs)
+
+
+def saved_lr(mnemonic, operands):
+    """The registers a push of lr onto the stack saves, or None for any other instruction."""
+    base = unconditional(mnemonic)
+    if base == "push" or base == "stmdb" and operands.startswith("sp!"):
+        regs = register_list(operands)
+        return regs if regs and REGISTER_NAMES["lr"] in regs else None
+    if base == "str" and re.fullmatch(r"lr, \[sp, #-4\]!", operands):
+        return frozenset({REGISTER_NAMES["lr"]})
+    return None
+
+
+def stack_return(mnemonic, operands):
+    """The registers a return through the stack restores (pc counted as lr), or None if the
+    instruction does not pop pc."""
+    base = unconditional(mnemonic)
+    if base == "pop" or base in ("ldm", "ldmia") and operands.startswith("sp!"):
+        regs = register_list(operands)
+        if regs and REGISTER_NAMES["pc"] in regs:
+            return regs - {REGISTER_NAMES["pc"]} | {REGISTER_NAMES["lr"]}
+    if base == "ldr" and re.fullmatch(r"pc, \[sp\], #4", operands):
+        return frozenset({REGISTER_NAMES["lr"]})
+    return None
+
+
 def indirect(mnemonic, operands):
+    """A branch to an address the code computes: through a register, a table, or a write of pc
+    other than a return through the stack (`stack_return`, checked against the pushes)."""
     base = unconditional(mnemonic)
     if base in ("blx", "bx") and REG.match(operands):
         return not (base == "bx" and operands.startswith("lr"))
-    if base in ("ldr", "mov") and re.match(r"pc\b", operands):
-        return True
-    return False
+    if stack_return(mnemonic, operands) is not None:
+        return False
+    if base in ("ldm", "ldmia", "ldmdb", "ldmfd", "ldmea", "pop"):
+        regs = register_list(operands)
+        return bool(regs) and REGISTER_NAMES["pc"] in regs
+    return bool(re.match(r"pc\b", operands)) and base not in ("cmp", "cmn", "tst", "teq", "str", "strd", "push")
+
+
+def table_targets(body, n):
+    """The targets of the table branch `body[n]`, from the data the listing shows after it, or
+    None if there is none."""
+    at, mnemonic, _ = body[n]
+    data = b""
+    for _, m, operands in body[n + 1:]:
+        if not m.startswith("."):
+            break
+        size = {".word": 4, ".short": 2, ".byte": 1}.get(m)
+        if size is None:
+            return None
+        data += b"".join(int(v, 16).to_bytes(size, "little") for v in re.findall(r"0x[0-9a-f]+", operands))
+    width = 1 if unconditional(mnemonic) == "tbb" else 2
+    if not data or len(data) % width:
+        return None
+    return [at + 4 + 2 * int.from_bytes(data[i:i + width], "little") for i in range(0, len(data), width)]
 
 
 class Image:
@@ -231,13 +303,28 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
                 callee = image.function_at(target)
                 if callee:
                     todo.append(callee[:2])
+                else:
+                    errors.append(f"{start:#x}: {name} jumps to {target:#x}, which is in no sized function")
             continue
-        for at, mnemonic, operands in body:
+        pushes = {regs for _, m, o in body if (regs := saved_lr(m, o)) is not None}
+        starts = {at for at, m, _ in body if not m.startswith(".")}
+        for n, (at, mnemonic, operands) in enumerate(body):
+            if unconditional(mnemonic) in ("tbb", "tbh"):
+                targets = table_targets(body, n)
+                if targets is None:
+                    errors.append(f"{at:#x}: table branch {mnemonic} without a readable table")
+                for target in targets or ():
+                    if target not in starts:
+                        errors.append(f"{at:#x}: table branch {mnemonic} to {target:#x}, not an instruction of the function")
             if indirect(mnemonic, operands):
                 errors.append(f"{at:#x}: indirect branch {mnemonic} {operands}")
+            restored = stack_return(mnemonic, operands)
+            if restored is not None and restored not in pushes:
+                errors.append(f"{at:#x}: {mnemonic} {operands} pops pc without a push of lr with these registers")
             if direct(mnemonic, operands):
                 m = TARGET.search(operands)
                 if not m:
+                    errors.append(f"{at:#x}: branch without a readable target {mnemonic} {operands}")
                     continue
                 target = int(m.group(1), 16)
                 if start <= target < end:
@@ -247,6 +334,8 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
                 callee = image.function_at(target)
                 if callee:
                     todo.append(callee[:2])
+                else:
+                    errors.append(f"{at:#x}: {mnemonic} to {target:#x}, which is in no sized function")
         for at, address in addresses(body):
             if not image.allowed_data(address):
                 errors.append(

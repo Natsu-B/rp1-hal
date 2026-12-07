@@ -111,6 +111,56 @@ class StaticCheck(unittest.TestCase):
         text = dis((0x10000010, "it\teq"), (0x10000012, "bxeq\tlr"), (0x10000014, "cbz\tr0, 10000020 <x>"))
         self.assertEqual(self.check(text), [])
 
+    def test_a_computed_write_of_pc_fails(self):
+        for body in (
+            [(0x10000010, "tbb\t[pc, r0]")],
+            [(0x10000010, "it\tne"), (0x10000012, "tbhne\t[pc, r0, lsl #1]")],
+            [(0x10000010, "it\tne"), (0x10000012, "addne\tpc, r0")],
+            [(0x10000010, "it\tne"), (0x10000012, "ldmiane.w\tr0!, {r1, pc}")],
+            [(0x10000010, "ldmdb\tr4, {r4, pc}")],
+            # A pop of pc that no push of lr saved: a jump to the address pushed from r0.
+            [(0x10000010, "push\t{r0}"), (0x10000012, "it\tne"), (0x10000014, "popne\t{pc}")],
+            [(0x10000010, "push\t{r4, lr}"), (0x10000012, "pop\t{r4, r5, pc}")],
+            [(0x10000010, "ldr.w\tpc, [sp], #4")],
+            # A direct branch whose target cannot be read.
+            [(0x10000010, "bl\t<app::f>")],
+        ):
+            errors = self.check(dis(*body))
+            self.assertTrue(any(f"{body[-1][0]:#x}:" in e for e in errors), (body, errors))
+        # A table branch lands on instructions of its function, from the table after it.
+        table = [(0x10000010, "tbh\t[pc, r3, lsl #1]"), (0x10000014, ".word\t0x00040002"),
+                 (0x10000018, "nop"), (0x1000001c, "bx\tlr")]
+        self.assertEqual(self.check(dis(*table)), [])
+        outside = table[:1] + [(0x10000014, ".word\t0x01000002")] + table[2:]
+        errors = self.check(dis(*outside))
+        self.assertTrue(any("table branch tbh to 0x10000214" in e for e in errors), errors)
+        between = table[:1] + [(0x10000014, ".word\t0x00030002")] + table[2:]
+        errors = self.check(dis(*between))
+        self.assertTrue(any("to 0x1000001a, not an instruction" in e for e in errors), errors)
+
+    def test_a_return_through_the_stack_passes(self):
+        for body in (
+            [(0x10000010, "push\t{r4, r5, r7, lr}"), (0x10000012, "it\tne"), (0x10000014, "popne\t{r4, r5, r7, pc}"),
+             (0x10000016, "pop\t{r4, r5, r7, pc}")],
+            [(0x10000010, "stmdb\tsp!, {r4, r5, r6, r7, r8, r9, sl, fp, lr}"),
+             (0x10000014, "ldmia.w\tsp!, {r4-r9, sl, fp, pc}")],
+            [(0x10000010, "str.w\tlr, [sp, #-4]!"), (0x10000014, "it\teq"), (0x10000016, "ldreq.w\tpc, [sp], #4")],
+        ):
+            self.assertEqual(self.check(dis(*body)), [], body)
+
+    def test_a_branch_into_no_sized_function_fails(self):
+        # A resident landing point without a symbol, whose next edge leaves the resident part.
+        landing = (0x20001020, "bl\t20002000 <app::not_resident>")
+        errors = self.check(dis((0x10000010, "bne.w\t20001020 <resident_target>"), landing))
+        self.assertTrue(any("0x10000010: bne.w to 0x20001020, which is in no sized function" in e for e in errors),
+                        errors)
+        nm = NM.replace("10000160 T __rp1_resident_isram_end", "10000190 T __rp1_resident_isram_end")
+        nm += "10000180 0000000a t __Thumbv7ABSLongThunk_resident_target\n"
+        thunk = dis((0x10000010, "bl\t10000180 <__Thumbv7ABSLongThunk_resident_target>"),
+                    (0x10000180, "movw\tip, #4129"), (0x10000184, "movt\tip, #8192"), (0x10000188, "bx\tip"), landing)
+        errors = self.check(thunk, nm=nm)
+        self.assertTrue(any("jumps to 0x20001020, which is in no sized function" in e for e in errors), errors)
+
     def test_a_long_branch_thunk_is_a_call_to_its_target(self):
         nm = NM.replace("10000160 T __rp1_resident_isram_end", "10000190 T __rp1_resident_isram_end")
         nm += "10000180 0000000a t __Thumbv7ABSLongThunk_resident_helper\n"
