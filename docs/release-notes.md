@@ -2,6 +2,31 @@
 
 STATIC
 
+- **Breaking. STATIC.** The ping and PIO DMA lab images are selected by package or binary
+  instead of Cargo features. Each ping image is its own package in `lab/ping-firmware/<image>/`
+  over the `ping-firmware` library, with its declaration in its own manifest and a NOTE named
+  after the package; the PIO DMA images are binaries of `pio-dma-parity`. The ELF takes the
+  package or binary name. `RP1_GPIO_LINK_PRIORITY` still selects the GPIO link priority.
+
+  | Before (`cargo rp1 build ...`, ELF) | After (`cargo rp1 build ...`, ELF) |
+  |---|---|
+  | `-p ping-firmware`, `ping-firmware` | `-p ping-startup-probes`, `ping-startup-probes` |
+  | `-p ping-firmware --features ping-test`, `ping-firmware` | `-p ping-wake`, `ping-wake` |
+  | `-p ping-firmware --features link-wake`, `ping-firmware` | `-p ping-wake`, `ping-wake` |
+  | `-p ping-firmware --features ping-control`, `ping-firmware` | `-p ping-control`, `ping-control` |
+  | `-p ping-firmware --features ping-control-local`, `ping-firmware` | `-p ping-control-local`, `ping-control-local` |
+  | `-p ping-firmware --features ping-wait-api`, `ping-firmware` | `-p ping-wait-api`, `ping-wait-api` |
+  | `-p ping-firmware --features gpio-link-test`, `ping-firmware` | `-p ping-gpio-link`, `ping-gpio-link` |
+  | `-p ping-firmware --features custom-link-test`, `ping-firmware` | `-p ping-custom-link`, `ping-custom-link` |
+  | `-p ping-firmware --features ping-poll`, `ping-firmware` | `-p ping-poll`, `ping-poll` |
+  | `-p ping-firmware --features baseline-irq`, `ping-firmware` | `-p ping-baseline-irq`, `ping-baseline-irq` |
+  | `-p ping-firmware --features baseline-poll`, `ping-firmware` | `-p ping-baseline-poll`, `ping-baseline-poll` |
+  | `-p pio-dma-parity`, `pio-dma-parity` | `-p pio-dma-parity --bin transfer`, `transfer` |
+  | `-p pio-dma-parity --features quarantine`, `pio-dma-parity` | `-p pio-dma-parity --bin quarantine`, `quarantine` |
+  | `-p pio-dma-parity --features tx-probe`, `pio-dma-parity` | `-p pio-dma-parity --bin tx-probe`, `tx-probe` |
+  | `-p pio-dma-parity --features tx-campaign`, `pio-dma-parity` | `-p pio-dma-parity --bin tx-campaign`, `tx-campaign` |
+  | `-p pio-dma-parity --features tx-matrix`, `pio-dma-parity` | `-p pio-dma-parity --bin tx-matrix`, `tx-matrix` |
+
 - **Breaking. STATIC.** The overlay no longer adds `/openamp-address-space { status =
   "disabled"; }`; on the stock board DT the fragment only created an empty disabled node. Every
   image's overlay changes by that fragment. Only the old PoC base DT has that node, enabled:
