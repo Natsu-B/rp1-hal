@@ -8,7 +8,7 @@ import tempfile
 import time
 import unittest
 
-VERIFIER = Path(__file__).parent / "i2c-target/verify-v7.py"
+VERIFIER = Path(__file__).parent / "v7/verify.py"
 # The previous image's ticks, received before the power cut.
 PREVIOUS = b"proc0 tick 30\nproc0 tick 31\n"
 # What the power cut leaves of the next tick line.

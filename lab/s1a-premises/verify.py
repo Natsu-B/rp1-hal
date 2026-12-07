@@ -8,7 +8,7 @@ capture), the Linux console outputs `status-before.txt`, `status-after.txt`, `ro
 `row-2.txt`, `row-3.txt`, `row-4.txt`, `row-255.txt` (command.py) and `dmesg.txt`.
 
 Only the UART0 bytes received after the boot's one force-boot end event are judged (the
-chunks after it, kept whole), exactly as lab/i2c-target/verify-v7.py does; a capture without
+chunks after it, kept whole), exactly as lab/v7/verify.py does; a capture without
 that event, with a failed force-boot or with a byte that has no receive time fails.
 
 Three verdicts, each PASS, FAIL or UNPROVEN, then `S1P_P2_FOR_S1A <meaning>` and one line
@@ -90,7 +90,7 @@ DIRS = ("01", "10")
 CLIENT_ROWS = (1, 2, 3, 4)
 
 
-# As the runner's console_log.py prints uart0.clean (copied from lab/i2c-target/verify-v7.py).
+# As the runner's console_log.py prints uart0.clean (copied from lab/v7/verify.py).
 ANSI = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]")
 
 

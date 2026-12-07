@@ -12,7 +12,7 @@ STOCK_BOOT=... ROOTFS=... INITRAMFS=... NFS_ROOT=... bash lab/v7/package.sh "$IM
 ```
 
 Boot each image on its own from the standard NFS root and pass the capture to
-`i2c-target/verify-v7.py` with the image's label. A pass of one label says nothing about another.
+`verify.py` with the image's label. A pass of one label says nothing about another.
 The verifier judges only the UART0 chunks the capture received after `force-boot` returned,
 after the power-on. The previous image keeps printing until the power cut, which can break
 off a line. A capture without that event or without a receive time for every byte fails.
@@ -34,7 +34,7 @@ proc1 temp_mc=<n>
 ```
 
 Every row requires `proc0 received 42` after the link startup and a first heartbeat tick of at
-least 10. The start-up lines come before that tick. `verify-v7.py wait-open LOG` holds the first
+least 10. The start-up lines come before that tick. `verify.py wait-open LOG` holds the first
 client until 11 s after the capture received `PLAT_INIT`. The verifier reads the send time from
 the capture and requires 10 s. In the probe images the value also passed the
 I²C1 initialization and the ISRAM call. The link fixtures and their

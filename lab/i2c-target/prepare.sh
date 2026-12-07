@@ -27,7 +27,8 @@ test "$(cat "$images/SOURCE")" = "$(git rev-parse HEAD)"
 (cd "$images/clients" && sha256sum --strict -c ../CLIENTS.sha256)
 mkdir "$campaign"
 trap 'printf "%s\n" "$campaign"' EXIT
-cp "$procedure"/{run.sh,verify.py,verify-v7.py,HW-BOUNDS.md} "$campaign/"
+cp "$procedure"/{run.sh,verify.py,HW-BOUNDS.md} "$campaign/"
+cp "$repo/lab/v7/verify.py" "$campaign/verify-v7.py"
 cp "$reference/scripts/console_log.py" "$repo/lab/verify-i2c-parity.py" \
     "$repo/examples/peripherals/uart1-peer.py" "$campaign/"
 cp "$reference/restore-realos"/reference-{full,tuple}.sha256 "$campaign/"

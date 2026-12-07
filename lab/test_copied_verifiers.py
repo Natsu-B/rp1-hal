@@ -21,9 +21,9 @@ COPIES = [
     [("s1a-premises/verify.py", "verify.py"), ("s1a-premises/command.py", "command.py")],
     [("spi-tail/harness/verify.py", "verify.py"), ("verify-irq.py", "verify_irq.py")],
     [("dma-irq-parity/verify.py", "verify.py"), ("dma-irq-parity/stack_bound.py", "stack_bound.py")],
-] + [[(path, Path(path).name)] for path in (
+    [("v7/verify.py", "verify-v7.py")],
+] +[[(path, Path(path).name)] for path in (
     "edge-observer/observe.py",
-    "i2c-target/verify-v7.py",
     "i2c-target/verify.py",
     "irq-priority/clock-load.py",
     "pio-irq-parity/verify.py",

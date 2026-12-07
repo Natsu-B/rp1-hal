@@ -10,7 +10,7 @@ client replies' `completed` / `flagged` are not verdicts.
 
 `verify.py` reads only the chunks received **after the boot's force-boot `esp_command_end`
 event** (one event, rc 0), each chunk whole. The code is the same as `booted_uart0` of
-`lab/i2c-target/verify-v7.py`, and a fixture test checks by AST that they agree. No such
+`lab/v7/verify.py`, and a fixture test checks by AST that they agree. No such
 event, two or more, rc ≠ 0, or a byte without a receive time: FAIL. Lines of the previous
 image are never judged.
 

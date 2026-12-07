@@ -5,9 +5,10 @@ lab=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 scratch=$(mktemp -d)
 trap 'chmod -R u+w "$scratch"; rm -rf "$scratch"' EXIT
 cd "$scratch"
-mkdir -p repo/lab repo/examples/peripherals root/logs target/debug bin images/clients \
+mkdir -p repo/lab/v7 repo/examples/peripherals root/logs target/debug bin images/clients \
     reference/{scripts,restore-realos,inputs} templates/{peripherals,dual-core}/boot broker
 cp -r "$lab/i2c-target" repo/lab/
+cp "$lab/v7/verify.py" repo/lab/v7/
 touch repo/lab/verify-i2c-parity.py repo/examples/peripherals/uart1-peer.py reference/scripts/console_log.py \
     reference/restore-realos/reference-{full,tuple}.sha256 broker/{phase.sh,capture.py,rpc.py,sh.py,stamp.py} wiring
 for template in templates/*/boot; do

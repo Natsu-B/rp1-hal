@@ -300,15 +300,15 @@ class Verify(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "force-boot"):
                     V.verify(log)
 
-    def test_the_capture_helpers_are_verify_v7s(self):
-        # booted_uart0 is not compared: verify-v7's also judges the V7 start markers.
+    def test_the_capture_helpers_are_the_v7_verifiers(self):
+        # booted_uart0 is not compared: lab/v7/verify.py's also judges the V7 start markers.
         def function(path, name):
             tree = ast.parse(path.read_text())
             return next(ast.dump(node) for node in tree.body
                         if isinstance(node, (ast.FunctionDef, ast.Assign))
                         and (getattr(node, "name", None) == name
                              or any(getattr(t, "id", None) == name for t in getattr(node, "targets", []))))
-        v7 = HERE / "i2c-target/verify-v7.py"
+        v7 = HERE / "v7/verify.py"
         for name in ("clean", "jsonl", "ANSI"):
             self.assertEqual(function(HERE / "s1a-premises/verify.py", name), function(v7, name), name)
 
