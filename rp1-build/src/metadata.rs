@@ -19,7 +19,7 @@ struct InputDeclaration {
     clock: Clock,
     log: Option<Log>,
     stack: Stack,
-    link_page: String,
+    link_page: LinkPage,
     proc0: BTreeMap<String, toml::Value>,
     proc1: BTreeMap<String, toml::Value>,
     shm: Vec<Shm>,
@@ -36,7 +36,7 @@ impl Default for InputDeclaration {
             clock: Clock::default(),
             log: None,
             stack: Stack::default(),
-            link_page: "16KiB".into(),
+            link_page: LinkPage::Kib16,
             proc0: BTreeMap::new(),
             proc1: BTreeMap::new(),
             shm: Vec::new(),
@@ -65,7 +65,7 @@ pub struct Declaration {
     pub clock: Clock,
     pub log: Option<Log>,
     pub stack: Stack,
-    pub link_page: String,
+    pub link_page: LinkPage,
     pub proc0: Core,
     pub proc1: Core,
     pub shm: Vec<Shm>,
@@ -92,7 +92,7 @@ impl Default for Declaration {
             clock: Clock::default(),
             log: None,
             stack: Stack::default(),
-            link_page: "16KiB".into(),
+            link_page: LinkPage::Kib16,
             proc0: Core::default(),
             proc1: Core::default(),
             shm: Vec::new(),
@@ -256,8 +256,64 @@ pub struct Log {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Stack {
-    pub proc0: String,
-    pub proc1: String,
+    pub proc0: StackSize,
+    pub proc1: StackSize,
+}
+/// `stack.procN`: the user stack in bytes, written as a byte count (`"2048"`) or in KiB
+/// (`"4KiB"`). Read from a string only and written back as the same string, so the
+/// declaration hash keeps the declared spelling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackSize {
+    text: String,
+    bytes: usize,
+}
+impl StackSize {
+    /// The size of this spelling, or None.
+    pub fn parse(text: &str) -> Option<Self> {
+        let bytes = match text.strip_suffix("KiB") {
+            Some(kib) => digits(kib)?.checked_mul(1024)?,
+            None => digits(text)?,
+        };
+        Some(Self {
+            text: text.into(),
+            bytes,
+        })
+    }
+    /// The declared size in bytes.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    /// The declaration's spelling.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+fn digits(text: &str) -> Option<usize> {
+    text.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| text.parse().ok())
+        .flatten()
+}
+impl Serialize for StackSize {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.text)
+    }
+}
+impl<'de> Deserialize<'de> for StackSize {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::parse(&text).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid stack size {text:?}, expected bytes such as \"2048\" or KiB such as \"4KiB\""
+            ))
+        })
+    }
+}
+keyword! {
+    /// `link_page`: the size of the link page. v0.1 has the one size.
+    pub enum LinkPage {
+        Kib16 = "16KiB",
+    }
 }
 /// Default stack of each core for the user's code, in bytes. A declared `stack.proc0` or
 /// `stack.proc1` replaces it.
@@ -275,9 +331,13 @@ const _: () =
 
 impl Default for Stack {
     fn default() -> Self {
+        let size = StackSize {
+            text: DEFAULT_STACK.to_string(),
+            bytes: DEFAULT_STACK,
+        };
         Self {
-            proc0: DEFAULT_STACK.to_string(),
-            proc1: DEFAULT_STACK.to_string(),
+            proc0: size.clone(),
+            proc1: size,
         }
     }
 }
@@ -325,14 +385,19 @@ macro_rules! keyword {
                 }
             }
         }
-        impl Serialize for $name {
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+        impl serde::Serialize for $name {
             fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
                 s.serialize_str(self.as_str())
             }
         }
-        impl<'de> Deserialize<'de> for $name {
+        impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-                match String::deserialize(d)?.as_str() {
+                match <String as serde::Deserialize>::deserialize(d)?.as_str() {
                     $($text => Ok(Self::$variant),)+
                     other => Err(serde::de::Error::unknown_variant(other, Self::NAMES)),
                 }
@@ -340,6 +405,7 @@ macro_rules! keyword {
         }
     };
 }
+pub(crate) use keyword;
 keyword! {
     /// `shm.kind`. A channel or RPC expands to two rings, `<name>-dn` and `<name>-up`.
     pub enum EndpointKind {
@@ -365,9 +431,47 @@ impl CoreId {
         }
     }
 }
-impl std::fmt::Display for CoreId {
+/// A TIMER alarm, as declarations name it (`"ALARM0"` to `"ALARM3"`). Read from a string only
+/// and written back as the same string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Alarm(u8);
+impl Alarm {
+    const NAMES: &'static [&'static str] = &["ALARM0", "ALARM1", "ALARM2", "ALARM3"];
+
+    /// The alarm of this name, or None.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .position(|n| *n == name)
+            .map(|n| Self(n as u8))
+    }
+    /// The alarm's number, 0 to 3.
+    pub fn number(self) -> u8 {
+        self.0
+    }
+    /// The declaration's spelling.
+    pub fn as_str(self) -> &'static str {
+        Self::NAMES[usize::from(self.0)]
+    }
+    /// The HAL token type of the alarm.
+    pub fn hal_type(self) -> String {
+        format!("::rp1_hal::timer::Alarm<{}>", self.0)
+    }
+}
+impl std::fmt::Display for Alarm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+impl Serialize for Alarm {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+impl<'de> Deserialize<'de> for Alarm {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        Self::from_name(&name).ok_or_else(|| serde::de::Error::unknown_variant(&name, Self::NAMES))
     }
 }
 keyword! {
@@ -598,16 +702,9 @@ pub const fn align(n: usize, a: usize) -> usize {
 /// board instance table. Non-canonical spellings such as `TIMER.ALARM00` or `UART+1` would
 /// name the same block twice and are rejected.
 pub fn peripheral_type(p: &str) -> Result<String> {
-    if let Some(n) = p
-        .strip_prefix("TIMER.ALARM")
-        .and_then(|s| s.parse::<u8>().ok())
-        .filter(|n| *n < 4 && p == format!("TIMER.ALARM{n}"))
-    {
-        return Ok(format!("::rp1_hal::timer::Alarm<{n}>"));
-    }
-    let name = p.to_ascii_lowercase();
-    match crate::board::find_instance(&name).filter(|_| p == name.to_ascii_uppercase()) {
-        Some(i) => Ok(match i.kind {
+    Ok(match peripheral(p)? {
+        Peripheral::Alarm(alarm) => alarm.hal_type(),
+        Peripheral::Instance(i) => match i.kind {
             Kind::Uart => format!("::rp1_hal::uart::Token<{}>", i.number),
             Kind::I2c => format!("::rp1_hal::i2c::Token<{}>", i.number),
             Kind::Spi => format!("::rp1_hal::spi::Token<{}>", i.number),
@@ -615,41 +712,35 @@ pub fn peripheral_type(p: &str) -> Result<String> {
             Kind::Pwm => format!("::rp1_hal::pwm::Token<{}>", i.number),
             Kind::Dma => "::rp1_hal::dma::Token".into(),
             Kind::Pio => "PioParts".into(),
-        }),
+        },
+    })
+}
+/// OWNERSHIP kind and id of a canonical peripheral name: an alarm's number, or the board
+/// instance's block.
+pub fn peripheral_id(p: &str) -> Result<(u8, u16)> {
+    Ok(match peripheral(p)? {
+        Peripheral::Alarm(alarm) => (ownership_kind::TIMER_ALARM, u16::from(alarm.number())),
+        Peripheral::Instance(i) => (ownership_kind::BLOCK, i.block as u16),
+    })
+}
+enum Peripheral {
+    Alarm(Alarm),
+    Instance(&'static BoardInstance),
+}
+/// The alarm or board instance of a canonical peripheral name.
+fn peripheral(p: &str) -> Result<Peripheral> {
+    if let Some(alarm) = p.strip_prefix("TIMER.").and_then(Alarm::from_name) {
+        return Ok(Peripheral::Alarm(alarm));
+    }
+    let name = p.to_ascii_lowercase();
+    let canonical = p == name.to_ascii_uppercase();
+    match crate::board::find_instance(&name).filter(|_| canonical) {
+        Some(i) => Ok(Peripheral::Instance(i)),
         None => Err(crate::board::undeclarable(&name)
-            .filter(|_| p == name.to_ascii_uppercase())
+            .filter(|_| canonical)
             .unwrap_or_else(|| format!("unknown or unsupported peripheral '{p}'"))
             .into()),
     }
-}
-pub fn peripheral_id(p: &str) -> Result<(u8, u16)> {
-    peripheral_type(p)?;
-    Ok(if let Some(n) = p.strip_prefix("UART") {
-        (ownership_kind::BLOCK, n.parse()?)
-    } else if let Some(n) = p.strip_prefix("I2C") {
-        (ownership_kind::BLOCK, 32 + n.parse::<u16>()?)
-    } else if let Some(n) = p.strip_prefix("SPI") {
-        (
-            ownership_kind::BLOCK,
-            rp1_proto::BlockId::Spi0 as u16 + n.parse::<u16>()?,
-        )
-    } else if let Some(n) = p.strip_prefix("PWM") {
-        (
-            ownership_kind::BLOCK,
-            rp1_proto::BlockId::Pwm0 as u16 + n.parse::<u16>()?,
-        )
-    } else if p == "ADC" {
-        (ownership_kind::BLOCK, rp1_proto::BlockId::Adc as u16)
-    } else if p == "DMA" {
-        (ownership_kind::BLOCK, rp1_proto::BlockId::Dma as u16)
-    } else if p == "PIO" {
-        (ownership_kind::BLOCK, rp1_proto::BlockId::Pio as u16)
-    } else {
-        (
-            ownership_kind::TIMER_ALARM,
-            p.strip_prefix("TIMER.ALARM").unwrap().parse()?,
-        )
-    })
 }
 /// rpi-cm5: RESETS bits (bank 0, 1, 2) of the RP1 blocks Linux owns unless the image declares
 /// them (rp1_hal::linux_blocks::ALLOWED): ADC, AUDIO_OUT, DMA, DMA_TICK, ETH_IP, I2C0..6,
@@ -673,18 +764,12 @@ impl Declaration {
     /// The whole stack of `core`: the declared (or default) user stack, plus
     /// [`Self::stack_margin`].
     pub fn stack_size(&self, core: usize) -> Result<usize> {
-        let s = if core == 0 {
+        let user = if core == 0 {
             &self.stack.proc0
         } else {
             &self.stack.proc1
-        };
-        let user = if let Some(s) = s.strip_suffix("KiB") {
-            s.parse::<usize>()?
-                .checked_mul(1024)
-                .ok_or("stack overflow")?
-        } else {
-            s.parse()?
-        };
+        }
+        .bytes();
         let margin = self.stack_margin(core);
         let n = user.checked_add(margin).ok_or("stack overflow")?;
         if user == 0 || n > 8192 || user % 8 != 0 {
@@ -766,9 +851,6 @@ impl Declaration {
     pub fn validate(&self) -> Result<()> {
         if self.board != "rpi-cm5" || self.schema != 3 {
             return Err("unsupported schema or board".into());
-        }
-        if self.link_page != "16KiB" {
-            return Err("v0.1 requires link_page = 16KiB".into());
         }
         self.validate_services()?;
         if self.owned_instances().any(|i| i.kind == Kind::Pio)

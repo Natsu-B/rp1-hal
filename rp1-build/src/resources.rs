@@ -102,7 +102,7 @@ impl<'a> CoreContext<'a> {
             owner_kick: index == 1 && startup_pin.is_some(),
             generates_bank0_handler: data_bell || startup_pin.is_some(),
             user_bank0: c.custom_doorbell_handler || !c.gpio_irq.is_empty(),
-            wait_alarm: wait_alarm(c)?,
+            wait_alarm: wait_alarm(c),
             scmi_start: index == 1 && d.scmi_core() == 1,
             managed,
             dma_irq: dma_owner == Some(index),
@@ -482,10 +482,12 @@ fn irq_lines(core: &CoreContext<'_>) -> Vec<&'static board::VerifiedIrq> {
             board::IrqOwner::GpioBank0 => {
                 !c.gpio_irq.is_empty() || c.doorbell.is_some() || core.startup_pin.is_some()
             }
-            board::IrqOwner::Alarm(alarm) => {
-                let alarm = format!("ALARM{alarm}");
-                c.timer.contains(&alarm) || c.periodic_alarm() == Some(&alarm)
-            }
+            board::IrqOwner::Alarm(alarm) => c
+                .timer
+                .iter()
+                .copied()
+                .chain(c.periodic_alarm())
+                .any(|declared| declared.number() == alarm),
             // By block, not name: the ADC's line is ADC_FIFO.
             board::IrqOwner::Instance(_) => c.instances.keys().any(|key| {
                 metadata::peripheral_id(&key.to_ascii_uppercase()).ok()
@@ -616,7 +618,7 @@ fn timers(core: &CoreContext<'_>) -> Result<Vec<Field>> {
     let CoreContext { index, c, .. } = *core;
     let mut fields = Vec::new();
     for alarm in &c.timer {
-        let ty = metadata::peripheral_type(&format!("TIMER.{alarm}"))?;
+        let ty = alarm.hal_type();
         fields.push(Field::new(
             format!("pub TIMER_{alarm}: {ty},\n"),
             format!("TIMER_{alarm}: unsafe {{ <{ty}>::new() }},\n"),
@@ -637,7 +639,7 @@ fn timers(core: &CoreContext<'_>) -> Result<Vec<Field>> {
         });
     }
     if let Some(alarm) = c.periodic_alarm() {
-        let ty = metadata::peripheral_type(&format!("TIMER.{alarm}"))?;
+        let ty = alarm.hal_type();
         fields.push(Field::new(
             format!("pub periodic: {ty},\n"),
             format!("periodic: unsafe {{ <{ty}>::new() }},\n"),

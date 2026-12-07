@@ -41,7 +41,7 @@ struct Metadata {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConditionalWaitTimer {
-    alarm: String,
+    alarm: metadata::Alarm,
     feature: String,
 }
 
@@ -80,12 +80,16 @@ fn load_declaration(
         let Some(wait_timer) = core.get_mut("wait_timer").filter(|value| value.is_table()) else {
             continue;
         };
-        let ConditionalWaitTimer { alarm, feature } = wait_timer.clone().try_into()?;
+        let ConditionalWaitTimer { alarm, feature } = wait_timer
+            .clone()
+            .try_into()
+            .map_err(|e| format!("E0: {owner}.wait_timer: {e}"))?;
         if !m.features.contains_key(&feature) {
             return Err(
                 format!("E0: {owner}.wait_timer: unknown Cargo feature '{feature}'").into(),
             );
         }
+        let alarm = alarm.as_str().to_string();
         if feature_enabled(&feature) {
             *wait_timer = toml::Value::String(alarm);
         } else {
@@ -325,7 +329,7 @@ fn custom_irq_assertions(d: &metadata::Declaration) -> Result<String> {
             ));
         }
         if let Some(alarm) = c.periodic_alarm() {
-            let n = alarm.strip_prefix("ALARM").unwrap();
+            let n = alarm.number();
             writeln!(
                 checks,
                 "ASSERT(__rp1_p{core}_TIMER_{n} != __rp1_default_irq, \"proc{core}.periodic needs #[interrupt(proc{core})] fn TIMER_{n}()\");"
@@ -443,17 +447,13 @@ __rp1_p1_IO_BANK1 = __rp1_scmi_proc1_server;
     Ok(vectors)
 }
 
-fn wait_alarm(core: &metadata::Core) -> Result<Option<u8>> {
-    Ok(core
-        .wait_timer
-        .as_deref()
-        .map(|alarm| alarm.strip_prefix("ALARM").unwrap().parse::<u8>())
-        .transpose()?)
+fn wait_alarm(core: &metadata::Core) -> Option<u8> {
+    core.wait_timer.map(metadata::Alarm::number)
 }
 
 fn scmi_wait_alarms(d: &metadata::Declaration) -> Result<[u8; 2]> {
     let alarm = |core: &metadata::Core| -> Result<u8> {
-        wait_alarm(core)?.ok_or_else(|| "missing SCMI wait timer".into())
+        wait_alarm(core).ok_or_else(|| "missing SCMI wait timer".into())
     };
     Ok([alarm(&d.proc0)?, alarm(&d.proc1)?])
 }
@@ -563,11 +563,18 @@ mod tests {
             "[proc0]\nwait_timer='ALARM2'\ntimer=['ALARM2']",
             "[proc0]\nwait_timer='ALARM2'\n[proc1]\ntimer=['ALARM2']",
             "[proc0]\nwait_timer='ALARM3'\n[proc1]\nhost_irq=true",
-            "[proc0]\nwait_timer='ALARM02'",
         ] {
             let d: metadata::Declaration = toml::from_str(declaration).unwrap();
             assert!(d.validate().is_err(), "{declaration}");
         }
+        // A non-canonical alarm name is refused when the declaration is read.
+        let e = toml::from_str::<metadata::Declaration>("[proc0]\nwait_timer='ALARM02'")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("E0: proc0.wait_timer: unknown variant `ALARM02`"),
+            "{e}"
+        );
     }
 
     /// The alarm and SysTick assignment of design §4.6: every row is a build error.
@@ -603,11 +610,23 @@ mod tests {
             ),
             (
                 "[proc0]\nperiodic='ALARM4'",
-                "unknown or unsupported peripheral 'TIMER.ALARM4'",
+                "E0: proc0.periodic: unknown variant `ALARM4`, expected one of `wait_timer`, `ALARM0`, `ALARM1`, `ALARM2`, `ALARM3`",
             ),
             (
                 "[proc0]\nperiodic='alarm1'",
-                "unknown or unsupported peripheral 'TIMER.alarm1'",
+                "E0: proc0.periodic: unknown variant `alarm1`",
+            ),
+            (
+                "[proc0]\nperiodic={ ALARM1 = {} }",
+                "E0: proc0.periodic: invalid type: map, expected a string",
+            ),
+            (
+                "[proc1]\ntimer=['ALARM1', 'ALARM9']",
+                "E0: proc1.timer: unknown variant `ALARM9`, expected one of `ALARM0`, `ALARM1`, `ALARM2`, `ALARM3`",
+            ),
+            (
+                "[proc1]\nwait_timer=2",
+                "E0: proc1.wait_timer: invalid type: integer `2`, expected a string",
             ),
             ("[proc0]\nperiodic=1", "E0: proc0.periodic"),
             ("[proc0]\nsystick='yes'", "E0: proc0.systick"),

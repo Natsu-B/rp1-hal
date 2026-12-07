@@ -158,7 +158,7 @@ fn generated_doorbell_handler_links() {
     d.startup_doorbell = Some(26);
     // The downlink reader is the MSI-X publisher for credit.
     d.shm[1].overflow = Some(crate::metadata::Overflow::Overwrite);
-    d.proc0.wait_timer = Some("ALARM1".into());
+    d.proc0.wait_timer = crate::metadata::Alarm::from_name("ALARM1");
     d.validate().unwrap();
     let shm = d.shm_layout().unwrap();
     let note = wire::descriptor_with_layout("wake", "0.1.0", &d, [0; 32], [0; 20], &shm).unwrap();
@@ -191,7 +191,7 @@ fn generated_bank0_dispatcher_handles_coincident_and_late_gpio() {
     }
     d.startup_doorbell = Some(26);
     d.shm[1].overflow = Some(crate::metadata::Overflow::Overwrite);
-    d.proc0.wait_timer = Some("ALARM1".into());
+    d.proc0.wait_timer = crate::metadata::Alarm::from_name("ALARM1");
     d.validate().unwrap();
     let generated = resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
     for core in 0..2 {
@@ -583,7 +583,7 @@ fn generated_ownership_is_checked_by_rust() {
     d.proc0.gpio = vec![22];
     d.proc0.gpio_irq = vec![22];
     d.proc1.gpio = vec![13];
-    d.proc1.timer = vec!["ALARM0".into()];
+    d.proc1.timer = vec![crate::metadata::Alarm::from_name("ALARM0").unwrap()];
     d.proc1.systick = true;
     d.proc1.instances.insert(
         "pio".into(),

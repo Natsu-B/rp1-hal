@@ -21,7 +21,7 @@
 use crate::{
     Result,
     declaration::{Core, Instance},
-    metadata::Declaration,
+    metadata::{CoreId, Declaration, keyword},
 };
 use rp1_pinmux::{PwmSignal, Signal};
 use serde::{Deserialize, Serialize};
@@ -30,8 +30,8 @@ use std::fmt::Write as _;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Safety {
-    pub monitor: String,
-    pub owner: String,
+    pub monitor: CoreId,
+    pub owner: CoreId,
     pub progress_ms: u32,
     /// The progress sources: the context of `Safe::service` ("loop" or "isr"), optionally
     /// "thread" (`ThreadBeat`). Default `["loop"]`.
@@ -49,19 +49,56 @@ pub struct Safety {
 #[serde(deny_unknown_fields)]
 pub struct SafetyPin {
     pub gpio: u8,
-    /// What drives the pin when released: "gpio" (RIO) or "pwm".
-    pub kind: String,
-    /// The level FORCE drives: "low" or "high".
-    pub safe: String,
-    /// "2mA", "4mA", "8mA" or "12mA".
+    pub kind: PinKind,
+    pub safe: SafeLevel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub drive: Option<String>,
-    /// "slow" or "fast".
+    pub drive: Option<Drive>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slew: Option<String>,
-    /// "none", "down", "up" or "keep".
+    pub slew: Option<Slew>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pull: Option<String>,
+    pub pull: Option<Pull>,
+}
+
+keyword! {
+    /// What drives a safety pin when released: RIO or PWM. `"pio"` is read and then refused
+    /// (PIO outputs come with the PIO dead-man).
+    pub enum PinKind {
+        Gpio = "gpio",
+        Pwm = "pwm",
+        Pio = "pio",
+    }
+}
+keyword! {
+    /// The level FORCE drives.
+    pub enum SafeLevel {
+        Low = "low",
+        High = "high",
+    }
+}
+keyword! {
+    /// A safety pin's pad drive strength.
+    pub enum Drive {
+        Ma2 = "2mA",
+        Ma4 = "4mA",
+        Ma8 = "8mA",
+        Ma12 = "12mA",
+    }
+}
+keyword! {
+    /// A safety pin's pad slew rate.
+    pub enum Slew {
+        Slow = "slow",
+        Fast = "fast",
+    }
+}
+keyword! {
+    /// A safety pin's pad pull.
+    pub enum Pull {
+        Off = "none",
+        Down = "down",
+        Up = "up",
+        Keep = "keep",
+    }
 }
 
 /// The SysTick counts at most 2^24 cycles of the 200 MHz clk_sys: S ≤ 83,886 µs.
@@ -89,20 +126,12 @@ pub(crate) struct TablePin {
     pub pwm: Option<(u8, u8)>,
 }
 
-fn core_index(name: &str, key: &str) -> Result<usize> {
-    match name {
-        "proc0" => Ok(0),
-        "proc1" => Ok(1),
-        _ => Err(format!("E0: safety.{key} must be \"proc0\" or \"proc1\"").into()),
-    }
-}
-
 impl Safety {
-    pub(crate) fn monitor_core(&self) -> Result<usize> {
-        core_index(&self.monitor, "monitor")
+    pub(crate) fn monitor_core(&self) -> usize {
+        self.monitor.index()
     }
-    pub(crate) fn owner_core(&self) -> Result<usize> {
-        core_index(&self.owner, "owner")
+    pub(crate) fn owner_core(&self) -> usize {
+        self.owner.index()
     }
     /// S, the period of the monitor and the backstop: P / 4.
     pub(crate) fn period_us(&self) -> u32 {
@@ -134,8 +163,7 @@ impl Safety {
 
     /// The rules of the declaration and the table rows, EN first.
     pub(crate) fn table(&self, d: &Declaration) -> Result<Vec<TablePin>> {
-        let owner = self.owner_core()?;
-        self.monitor_core()?;
+        let owner = self.owner_core();
         if !(MIN_PROGRESS_MS..=MAX_PROGRESS_MS).contains(&self.progress_ms) {
             return Err(format!(
                 "E7: safety.progress_ms must be {MIN_PROGRESS_MS}..={MAX_PROGRESS_MS} (the monitor period is progress_ms / 4 on the 24-bit SysTick)"
@@ -151,7 +179,7 @@ impl Safety {
             )
             .into());
         }
-        if self.enable.kind != "gpio" {
+        if self.enable.kind != PinKind::Gpio {
             return Err(
                 "E7: safety.enable must be kind = \"gpio\": the gate drives EN through RIO".into(),
             );
@@ -206,11 +234,7 @@ impl Safety {
     }
 
     fn row(&self, d: &Declaration, core: &Core, pin: &SafetyPin, name: &str) -> Result<TablePin> {
-        let safe_high = match pin.safe.as_str() {
-            "low" => false,
-            "high" => true,
-            _ => return Err(format!("E0: {name}.safe must be \"low\" or \"high\"").into()),
-        };
+        let safe_high = pin.safe == SafeLevel::High;
         let gpio = pin.gpio;
         if [&d.proc0, &d.proc1]
             .iter()
@@ -228,31 +252,28 @@ impl Safety {
             )
             .into())
         };
-        let (funcsel, pwm) = match pin.kind.as_str() {
-            "gpio" if core.gpio.contains(&gpio) => (FUNCSEL_RIO, None),
-            "pwm" => match pwm_route(core, gpio) {
+        let (funcsel, pwm) = match pin.kind {
+            PinKind::Gpio if core.gpio.contains(&gpio) => (FUNCSEL_RIO, None),
+            PinKind::Pwm => match pwm_route(core, gpio) {
                 Some((funcsel, block, channel)) => {
                     self.check_single_route(d, gpio, block, channel, name)?;
                     (funcsel, Some((block, channel)))
                 }
                 None => return not_owned(),
             },
-            "gpio" => return not_owned(),
-            "pio" => {
+            PinKind::Gpio => return not_owned(),
+            PinKind::Pio => {
                 return Err(format!(
                     "E7: {name}: kind = \"pio\" is not supported yet; PIO outputs come with the PIO dead-man (S2)"
                 )
                 .into());
-            }
-            _ => {
-                return Err(format!("E0: {name}.kind must be \"gpio\" or \"pwm\"").into());
             }
         };
         Ok(TablePin {
             gpio,
             funcsel,
             safe_high,
-            pad: pad(pin, name)?,
+            pad: pad(pin),
             pwm,
         })
     }
@@ -297,48 +318,31 @@ impl Safety {
 }
 
 /// The PADS_BANK0 word of a declared pin (FORCE stores it with OD = 0).
-fn pad(pin: &SafetyPin, name: &str) -> Result<u8> {
-    let pwm = pin.kind == "pwm";
+fn pad(pin: &SafetyPin) -> u8 {
+    let pwm = pin.kind == PinKind::Pwm;
     let drive = match pin
         .drive
-        .as_deref()
-        .unwrap_or(if pwm { "8mA" } else { "4mA" })
+        .unwrap_or(if pwm { Drive::Ma8 } else { Drive::Ma4 })
     {
-        "2mA" => 0,
-        "4mA" => 1,
-        "8mA" => 2,
-        "12mA" => 3,
-        _ => {
-            return Err(
-                format!("E0: {name}.drive must be \"2mA\", \"4mA\", \"8mA\" or \"12mA\"").into(),
-            );
-        }
+        Drive::Ma2 => 0,
+        Drive::Ma4 => 1,
+        Drive::Ma8 => 2,
+        Drive::Ma12 => 3,
     };
     let slew = match pin
         .slew
-        .as_deref()
-        .unwrap_or(if pwm { "fast" } else { "slow" })
+        .unwrap_or(if pwm { Slew::Fast } else { Slew::Slow })
     {
-        "slow" => 0,
-        "fast" => 1,
-        _ => return Err(format!("E0: {name}.slew must be \"slow\" or \"fast\"").into()),
+        Slew::Slow => 0,
+        Slew::Fast => 1,
     };
-    let pull = match pin
-        .pull
-        .as_deref()
-        .unwrap_or(if pwm { "none" } else { "down" })
-    {
-        "none" => 0,
-        "down" => 1,
-        "up" => 2,
-        "keep" => 3,
-        _ => {
-            return Err(
-                format!("E0: {name}.pull must be \"none\", \"down\", \"up\" or \"keep\"").into(),
-            );
-        }
+    let pull = match pin.pull.unwrap_or(if pwm { Pull::Off } else { Pull::Down }) {
+        Pull::Off => 0,
+        Pull::Down => 1,
+        Pull::Up => 2,
+        Pull::Keep => 3,
     };
-    Ok(PAD_IE | drive << 4 | pull << 2 | PAD_SCHMITT | slew)
+    PAD_IE | drive << 4 | pull << 2 | PAD_SCHMITT | slew
 }
 
 fn pwm_signal(channel: u8) -> PwmSignal {
@@ -380,8 +384,8 @@ pub(crate) struct Generated {
 
 pub(crate) fn generate(safety: &Safety, d: &Declaration) -> Result<Generated> {
     let rows = safety.table(d)?;
-    let monitor = safety.monitor_core()?;
-    let owner = safety.owner_core()?;
+    let monitor = safety.monitor_core();
+    let owner = safety.owner_core();
     let thread = safety.thread_progress()?;
     let backstop = 1 - monitor;
     let row = |p: &TablePin| {
@@ -676,7 +680,7 @@ mod tests {
             (
                 OWNER,
                 with("'proc1'\nprogress", "'proc2'\nprogress"),
-                "E0: safety.owner",
+                "unknown variant `proc2`, expected `proc0` or `proc1`",
             ),
             (
                 OWNER,
@@ -718,27 +722,37 @@ mod tests {
             (
                 OWNER,
                 with("safe = 'high'", "safe = 'on'"),
-                "E0: safety.outputs[1].safe",
+                "unknown variant `on`, expected `low` or `high`",
+            ),
+            (
+                OWNER,
+                with("monitor = 'proc0'", "monitor = 'core0'"),
+                "unknown variant `core0`, expected `proc0` or `proc1`",
+            ),
+            (
+                OWNER,
+                with("safe = 'high'", "safe = { high = {} }"),
+                "expected a string",
             ),
             (
                 OWNER,
                 with("kind = 'pwm'", "kind = 'dac'"),
-                "E0: safety.outputs[0].kind",
+                "unknown variant `dac`, expected one of `gpio`, `pwm`, `pio`",
             ),
             (
                 OWNER,
                 with("drive = '12mA'", "drive = '16mA'"),
-                "E0: safety.outputs[1].drive",
+                "unknown variant `16mA`, expected one of `2mA`, `4mA`, `8mA`, `12mA`",
             ),
             (
                 OWNER,
                 with("pull = 'none'", "pull = 'weak'"),
-                "E0: safety.outputs[1].pull",
+                "unknown variant `weak`, expected one of `none`, `down`, `up`, `keep`",
             ),
             (
                 OWNER,
                 with("pull = 'none'", "slew = 'medium'"),
-                "E0: safety.outputs[1].slew",
+                "unknown variant `medium`, expected `slow` or `fast`",
             ),
             // PIO outputs wait for the PIO dead-man (S2).
             (

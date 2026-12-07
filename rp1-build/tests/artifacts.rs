@@ -130,7 +130,9 @@ fn rejects_mistakes_before_building() {
         .insert("uart0".into(), Instance::Uart(UartPins::default()));
     assert!(d.validate().is_err());
     d.proc0.instances.remove("uart0");
-    d.proc1.timer.push("ALARM0".into());
+    d.proc1
+        .timer
+        .push(rp1_build::metadata::Alarm::from_name("ALARM0").unwrap());
     assert!(d.validate().is_err());
     d.proc1.timer.pop();
     d.proc1.gpio_irq.push(26);
@@ -144,10 +146,11 @@ fn rejects_mistakes_before_building() {
         assert!(generate("test", "0.1.0", &d, [0; 32], [0; 20]).is_err());
         d.proc0.instances.remove(alias);
     }
-    for alias in ["ALARM00", "ALARM+0"] {
-        d.proc0.timer.push(alias.into());
-        assert!(d.validate().is_err(), "{alias}");
-        d.proc0.timer.pop();
+    for alias in ["ALARM00", "ALARM+0", "ALARM4", "alarm0"] {
+        assert!(
+            rp1_build::metadata::Alarm::from_name(alias).is_none(),
+            "{alias}"
+        );
     }
     // Non-canonical names are rejected even without a clash.
     for alias in ["TIMER.ALARM03", "UART05", "UART+5", "I2C01"] {

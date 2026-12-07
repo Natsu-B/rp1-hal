@@ -23,11 +23,13 @@ pub(crate) enum Kind {
     Pio,
 }
 
-/// One declarable instance: key, family, instance number, Linux DT label and RESETS bit.
+/// One declarable instance: key, family, instance number, block (its OWNERSHIP id), Linux DT
+/// label and RESETS bit.
 pub(crate) struct BoardInstance {
     pub name: &'static str,
     pub kind: Kind,
     pub number: u8,
+    pub block: BlockId,
     pub label: &'static str,
     pub reset_bank: usize,
     pub reset_mask: u32,
@@ -36,6 +38,7 @@ const fn instance(
     name: &'static str,
     kind: Kind,
     number: u8,
+    block: BlockId,
     label: &'static str,
     reset_bank: usize,
     reset_bit: u32,
@@ -44,6 +47,7 @@ const fn instance(
         name,
         kind,
         number,
+        block,
         label,
         reset_bank,
         reset_mask: 1 << reset_bit,
@@ -54,27 +58,27 @@ const fn instance(
 /// Parsing, peripheral tokens, Linux-node disabling and `linux_resets` all derive from it;
 /// held SCMI clocks follow the reset masks via `LinuxBlocks::held_clocks` (ADC, PWM and DMA).
 pub(crate) const INSTANCES: &[BoardInstance] = &[
-    instance("uart0", Kind::Uart, 0, "rp1_uart0", 1, 26),
-    instance("uart1", Kind::Uart, 1, "rp1_uart1", 1, 27),
-    instance("uart2", Kind::Uart, 2, "rp1_uart2", 1, 28),
-    instance("uart3", Kind::Uart, 3, "rp1_uart3", 1, 29),
-    instance("uart4", Kind::Uart, 4, "rp1_uart4", 1, 30),
-    instance("i2c0", Kind::I2c, 0, "rp1_i2c0", 0, 7),
-    instance("i2c1", Kind::I2c, 1, "rp1_i2c1", 0, 8),
-    instance("i2c2", Kind::I2c, 2, "rp1_i2c2", 0, 9),
-    instance("i2c3", Kind::I2c, 3, "rp1_i2c3", 0, 10),
-    instance("spi0", Kind::Spi, 0, "rp1_spi0", 1, 10),
-    instance("spi1", Kind::Spi, 1, "rp1_spi1", 1, 11),
-    instance("spi2", Kind::Spi, 2, "rp1_spi2", 1, 12),
-    instance("spi3", Kind::Spi, 3, "rp1_spi3", 1, 13),
-    instance("spi5", Kind::Spi, 5, "rp1_spi5", 1, 15),
-    instance("adc", Kind::Adc, 0, "rp1_adc", 0, 0),
-    instance("pwm0", Kind::Pwm, 0, "rp1_pwm0", 1, 4),
-    instance("pwm1", Kind::Pwm, 1, "rp1_pwm1", 1, 5),
+    instance("uart0", Kind::Uart, 0, BlockId::Uart0, "rp1_uart0", 1, 26),
+    instance("uart1", Kind::Uart, 1, BlockId::Uart1, "rp1_uart1", 1, 27),
+    instance("uart2", Kind::Uart, 2, BlockId::Uart2, "rp1_uart2", 1, 28),
+    instance("uart3", Kind::Uart, 3, BlockId::Uart3, "rp1_uart3", 1, 29),
+    instance("uart4", Kind::Uart, 4, BlockId::Uart4, "rp1_uart4", 1, 30),
+    instance("i2c0", Kind::I2c, 0, BlockId::I2c0, "rp1_i2c0", 0, 7),
+    instance("i2c1", Kind::I2c, 1, BlockId::I2c1, "rp1_i2c1", 0, 8),
+    instance("i2c2", Kind::I2c, 2, BlockId::I2c2, "rp1_i2c2", 0, 9),
+    instance("i2c3", Kind::I2c, 3, BlockId::I2c3, "rp1_i2c3", 0, 10),
+    instance("spi0", Kind::Spi, 0, BlockId::Spi0, "rp1_spi0", 1, 10),
+    instance("spi1", Kind::Spi, 1, BlockId::Spi1, "rp1_spi1", 1, 11),
+    instance("spi2", Kind::Spi, 2, BlockId::Spi2, "rp1_spi2", 1, 12),
+    instance("spi3", Kind::Spi, 3, BlockId::Spi3, "rp1_spi3", 1, 13),
+    instance("spi5", Kind::Spi, 5, BlockId::Spi5, "rp1_spi5", 1, 15),
+    instance("adc", Kind::Adc, 0, BlockId::Adc, "rp1_adc", 0, 0),
+    instance("pwm0", Kind::Pwm, 0, BlockId::Pwm0, "rp1_pwm0", 1, 4),
+    instance("pwm1", Kind::Pwm, 1, BlockId::Pwm1, "rp1_pwm1", 1, 5),
     // RESETS CTRL0 bit 3 (inferred from the bit order, rp1_hal::linux_blocks::ALLOWED).
-    instance("dma", Kind::Dma, 0, "rp1_dma", 0, 3),
+    instance("dma", Kind::Dma, 0, BlockId::Dma, "rp1_dma", 0, 3),
     // PIO_APBS stays outside BOARD_LINUX_RESETS. Only the PIO owner controls reset.
-    instance("pio", Kind::Pio, 0, "rp1_pio", 0, 27),
+    instance("pio", Kind::Pio, 0, BlockId::Pio, "rp1_pio", 0, 27),
 ];
 
 /// The declaration resource that grants an IRQ line.

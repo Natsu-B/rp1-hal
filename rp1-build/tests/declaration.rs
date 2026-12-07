@@ -840,8 +840,33 @@ fn keyword_values_are_strings_in_the_manifest() {
             rpc("{ dn = \"doorbell\", up = \"poll\" }"),
             "unknown variant `doorbell`, expected `poll` or `irq`",
         ),
+        (
+            "[package.metadata.rp1.proc1.wait_timer]\nalarm = \"ALARM7\"\nfeature = \"x\"\n"
+                .to_string(),
+            "E0: proc1.wait_timer: unknown variant `ALARM7`, expected one of `ALARM0`, `ALARM1`, `ALARM2`, `ALARM3`",
+        ),
+        (
+            "[package.metadata.rp1.stack]\nproc1 = \"4 KiB\"\n".to_string(),
+            "invalid stack size \"4 KiB\", expected bytes such as \"2048\" or KiB such as \"4KiB\"",
+        ),
+        (
+            "[package.metadata.rp1.stack]\nproc1 = \"+4096\"\n".to_string(),
+            "invalid stack size \"+4096\"",
+        ),
+        (
+            "[package.metadata.rp1.stack]\nproc1 = 4096\n".to_string(),
+            "expected a string",
+        ),
     ] {
         let e = read(&rp1).unwrap_err();
         assert!(e.contains(expected), "{rp1}: {e}");
     }
+    read("[package.metadata.rp1.stack]\nproc1 = \"4KiB\"\n").unwrap();
+    let e = toml::from_str::<rp1_build::metadata::Declaration>("link_page = \"none\"")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("unknown variant `none`, expected `16KiB`"),
+        "{e}"
+    );
 }
