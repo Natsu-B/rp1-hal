@@ -11,7 +11,7 @@ build or host tests), **DOC** (datasheet or Linux source) and **HYP** (hypothesi
 ## Index
 
 Firmware is built with `cargo rp1 build -p <package> --target thumbv7m-none-eabi --release`
-plus the features named. Verifier and host-test paths are relative to `lab/`. **Evidence** cites
+plus the features or `--bin` named. Verifier and host-test paths are relative to `lab/`. **Evidence** cites
 the latest record of a hardware result in this repository, with its date, scope and whether it
 was counted against frozen bounds or a diagnostic. "Recorded outside the repository" means the
 runs are kept in the run notes only, so this index claims no verdict for them.
@@ -33,9 +33,9 @@ runs are kept in the run notes only, so this index claims no verdict for them.
 | `irq-sweep` | Which NVIC pending bit each block's interrupt output raises | default | `verify-irq.py --sweep` | `test_verify_irq.py` | HW 2026-11-15, two boots: all 9 lines routed ([README](irq-sweep/README.md)) |
 | `link-wake` | Link-wake terminal delivery and raw vector pulses with the vector owner on proc1 | `--features firmware` | see [README](link-wake/README.md) | — | HW 2026-11-29 ([README](link-wake/README.md)) |
 | `motor-irq-baseline` | Timer and RPC latency baselines for motor control | default | `verify-v7-baselines.py` | `test_verify_v7_baselines.py` | HW 2026-11-30, counted rows within their bounds ([README](motor-irq-baseline/README.md)) |
-| `ping`, `ping-firmware`, `ping-client` | Startup probes, the ping RPC and delayed replies; `ping` holds the shared command words | `ping-firmware` without features is the V7 `startup-probes` image; its features select a link fixture | `i2c-target/verify-v7.py`, `verify-ping.py` | `test_verify_v7.py`, `test_verify_ping.py` | recorded outside the repository; [V7 gate procedure](v7/README.md) |
+| `ping`, `ping-firmware`, `ping-client` | Startup probes, the ping RPC and delayed replies; `ping` holds the shared command words | one package per image in `ping-firmware/<image>` (`-p ping-startup-probes` is the V7 `startup-probes` image; `ping-wake`, `ping-control`, `ping-control-local`, `ping-wait-api`, `ping-gpio-link`, `ping-custom-link`, `ping-poll`, `ping-baseline-irq`, `ping-baseline-poll`) | `i2c-target/verify-v7.py`, `verify-ping.py` | `test_verify_v7.py`, `test_verify_ping.py` | recorded outside the repository; [V7 gate procedure](v7/README.md) |
 | `pio-deadman` | PIO dead-man output with a pulse sampler on the GPIO13↔23 loopback | default | `pio-deadman/verify.py` | `test_verify_deadman.py`, `test_deadman_rows.sh` | recorded outside the repository |
-| `pio-dma-parity` | One-beat PIO DMA and graceful disable, without pin stimuli | default, `quarantine`, `tx-probe`, `tx-campaign`, `tx-matrix` | `pio-dma-parity/verify.py`, `pio-dma-parity/verify-tx.py` | `test_verify_pio_dma.py` | HW 2026-11-29, Gate D and TX matrices, two cold boots each ([Gate D](../docs/evidence/dma.md#gate-d-hw-2026-11-29)) |
+| `pio-dma-parity` | One-beat PIO DMA and graceful disable: `transfer` (both directions on SM0–3, cancellation and reuse) and `quarantine` (abort with payload outstanding) without pin stimuli; `tx-probe` (raw register trace around suspend and abort); `tx-campaign` (GPIO12 driven by TX DMA, watched on GPIO22 by proc0, through disconnect and restart); `tx-matrix` (cancel and reuse across sizes and FIFO layouts, pad isolated, read back through the PIO output latch) | `--bin transfer`, `quarantine`, `tx-probe`, `tx-campaign`, `tx-matrix` | `pio-dma-parity/verify.py`, `pio-dma-parity/verify-tx.py` | `test_verify_pio_dma.py` | HW 2026-11-29, Gate D and TX matrices, two cold boots each ([Gate D](../docs/evidence/dma.md#gate-d-hw-2026-11-29)) |
 | `pio-irq-parity` | PIO FIFO IRQ delivery and timing on the CM5 loopbacks (Gate C) | default, `proc0` | `pio-irq-parity/verify.py` | `test_verify_pio_irq.py` | HW 2026-11-28, Gate C on proc1, two cold boots idle and loaded; HW 2026-11-30 diagnostic for both owners ([PIO](../docs/pio.md)) |
 | `pio-parity` | PIO ownership (Gate A) and a motion-control program (Gate E) | default, `motion`, `motion-pwm` | `pio-parity/verify.py`, `pio-parity/verify-motion.py` | `test_verify_pio_gate_a.py`, `test_verify_pio_motion.py` | motion: HW 2026-11-30, idle and loaded captures ([motion-control examples](../docs/pio.md#motion-control-examples)); Gate A recorded outside the repository |
 | `pio-sm-parity` | PIO state-machine edges sampled against the independent 1 MHz timer (Gate B) | default | `pio-sm-parity/verify.py` | `test_verify_pio_sm.py` | recorded outside the repository |
@@ -68,6 +68,11 @@ when evidence is missing rather than wrong. The host tests are the `test_*.py` a
 files in this directory and in a fixture's own directory; CI runs all of them. A verifier's host
 test feeds it an invented capture that passes, then one mutation per kind of check, each of
 which must be rejected with that check's message.
+
+`support/` (`lab-support`) holds the firmware helpers several images share: the stack watermark,
+the PCIe status nonce, bounded polling, the checksummed UART0 writer and the PIO/DMA debug register
+addresses. Images whose code would change through the crate boundary include its source files
+instead.
 
 `labverify/` holds the helpers the verifiers share (`require`, `elapsed32`, `clean`,
 `strip_printk`, `fields`) and `load`, which imports a script with a hyphen in its name and its
