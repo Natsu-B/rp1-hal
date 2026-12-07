@@ -9,9 +9,10 @@ terminal hook `__rp1_safety_end`), every function reached through direct branche
 - lies in the resident part (`#[rp1_rt::resident]`: resident ISRAM or resident text); the two
   SysTick handlers in the resident ISRAM;
 - has no indirect branch (`blx rN`, `bx rN` other than `bx lr`, a load or move to pc): every
-  callee is then one of the reached functions. A linker's long-branch thunk (`movw`/`movt` of
-  one address into ip, `bx ip`, from the resident ISRAM to resident text) is a direct branch to
-  that address;
+  callee is then one of the reached functions. A conditional branch or call (`b<c>`, and `bl<c>`,
+  `blx<c>`, `bx<c>`, `ldr<c> pc` in an IT block) counts as its unconditional form. A linker's
+  long-branch thunk (`movw`/`movt` of one address into ip, `bx ip`, from the resident ISRAM to
+  resident text) is a direct branch to that address;
 - addresses data only in the resident statics (the gate's words, the table, its rows, each core's
   monitor and backstop state, the lab's counters), the link page and above, or registers. An
   address is a `movw`/`movt` (or `mov`/`movt`) pair or a literal word.
@@ -49,7 +50,10 @@ RESIDENT_DATA = (
 )
 FIXED_FLOOR = "__rp1_fixed_scratch_floor"
 INSN = re.compile(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{4} ?){1,2}\s+(\S+)\s*(.*)$")
-DIRECT = re.compile(r"^(bl|blx|b|b[a-z]{2}|cbn?z)(\.[nw])?$")
+CONDITION = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)"
+# A branch mnemonic: its unconditional form, an optional condition (`blne` in an IT block, `bne.w`)
+# and an optional width.
+BRANCH = re.compile(rf"^(blx|bl|bx|b|cbn?z)({CONDITION})?(\.[nw])?$")
 TARGET = re.compile(r"(?:^|[\s,])([0-9a-f]{6,8})\b")
 REG = re.compile(r"^(r\d+|sb|sl|fp|ip|lr|sp)\b")
 # lld's Thumb range-extension thunk, named after its target.
@@ -108,8 +112,25 @@ def thunk_target(body):
     return loaded[0][1] & ~1
 
 
+def unconditional(mnemonic):
+    """The mnemonic without its condition and width (`blxne` -> `blx`, `ldrne.w` -> `ldr`)."""
+    m = BRANCH.match(mnemonic)
+    if m:
+        return m.group(1)
+    return re.sub(rf"{CONDITION}$", "", mnemonic.split(".")[0])
+
+
+def direct(mnemonic, operands):
+    """A branch or call to an address (with or without a condition); `cbz`/`cbnz` name a
+    register first, `bx` and `blx rN` none."""
+    base = unconditional(mnemonic) if BRANCH.match(mnemonic) else None
+    if base in ("cbz", "cbnz"):
+        return True
+    return base in ("b", "bl", "blx") and not REG.match(operands)
+
+
 def indirect(mnemonic, operands):
-    base = mnemonic.split(".")[0]
+    base = unconditional(mnemonic)
     if base in ("blx", "bx") and REG.match(operands):
         return not (base == "bx" and operands.startswith("lr"))
     if base in ("ldr", "mov") and re.match(r"pc\b", operands):
@@ -214,7 +235,7 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
         for at, mnemonic, operands in body:
             if indirect(mnemonic, operands):
                 errors.append(f"{at:#x}: indirect branch {mnemonic} {operands}")
-            if DIRECT.match(mnemonic):
+            if direct(mnemonic, operands):
                 m = TARGET.search(operands)
                 if not m:
                     continue

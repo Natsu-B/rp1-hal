@@ -90,6 +90,27 @@ class StaticCheck(unittest.TestCase):
         errors = self.check(dis((0x10000010, "bl\t10000140 <count_access>"), (0x10000144, "blx\tr0")))
         self.assertTrue(any("0x10000144: indirect branch" in e for e in errors), errors)
 
+    def test_a_conditional_call_counts_as_the_call(self):
+        # In an IT block: the call leaves the resident part, and its callee is reached.
+        for insn in ("blne\t20002000 <app::not_resident>", "blls\t20002000 <app::not_resident>",
+                     "blxeq\t20002000 <app::not_resident>", "blt\t20002000 <app::not_resident>"):
+            errors = self.check(dis((0x1000000e, "it\tne"), (0x10000010, insn)))
+            self.assertTrue(any(f"0x10000010: {insn.split()[0]} leaves the resident part" in e for e in errors),
+                            (insn, errors))
+            self.assertTrue(any("app::not_resident at 0x20002000 is reached" in e for e in errors), insn)
+        for insn in ("blxne\tr3", "bxhi\tr2", "ldrne.w\tpc, [r0]", "movlt\tpc, r1"):
+            errors = self.check(dis((0x1000000e, "it\tne"), (0x10000010, insn)))
+            self.assertTrue(any("0x10000010: indirect branch" in e for e in errors), (insn, errors))
+        # A conditional call into the resident part is followed: the helper's own call is checked.
+        text = dis((0x1000000e, "it\tne"), (0x10000010, "blne\t20001000 <resident_helper>"),
+                   (0x20001004, "bl\t20002000 <app::not_resident>"))
+        self.assertTrue(any("0x20001004: bl leaves the resident part" in e for e in self.check(text)))
+        _, _, reached = sc.check(NM, dis((0x10000010, "blne\t10000140 <count_access>")), SECTIONS, GOOD_TABLE)
+        self.assertEqual(reached, 3)  # both SysTick handlers and count_access
+        # Neither a conditional return nor a compare-and-branch is an indirect branch.
+        text = dis((0x10000010, "it\teq"), (0x10000012, "bxeq\tlr"), (0x10000014, "cbz\tr0, 10000020 <x>"))
+        self.assertEqual(self.check(text), [])
+
     def test_a_long_branch_thunk_is_a_call_to_its_target(self):
         nm = NM.replace("10000160 T __rp1_resident_isram_end", "10000190 T __rp1_resident_isram_end")
         nm += "10000180 0000000a t __Thumbv7ABSLongThunk_resident_helper\n"
