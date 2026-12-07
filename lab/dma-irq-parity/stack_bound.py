@@ -13,9 +13,20 @@ handler took from its slot. Which vtable that is depends on what the application
 not on the handler, so the call may reach that slot of any waker vtable in the image: every
 16-byte object of four Thumb code addresses in the image's initialized data sections other
 than the vectors (a `RawWakerVTable` is four function pointers, built as a constant). The call
-counts the deepest of them, and it is an error when there is none. That the base register holds
-a waker's vtable is taken from the shape of the call, not proven. The waker call may be
-predicated: a register BLX in the last slot of its IT block, under that slot's
+counts the deepest of them, and it is an error when there is none.
+
+Two premises are taken, not proven, so the bound holds for images that meet them:
+- that the base register holds a waker's vtable, from the shape of the call;
+- that every vtable a registered waker can carry is such a constant in the scanned sections. A
+  table built at run time (in `.bss`, or written into initialized data after startup) is not
+  seen, and a deeper callback reached through it would be missed while another table supplies
+  candidates.
+The dma-irq-parity fixture meets both: it registers only wakers from `observe::waker`, whose
+`clone` returns the one `static VTABLE: RawWakerVTable` (lab/dma-irq-parity/src/observe.rs),
+and the scan finds exactly that table in each image. Another image needs its waker registration
+checked the same way, or this call refused.
+
+The waker call may be predicated: a register BLX in the last slot of its IT block, under that slot's
 condition, with its slot loaded under the same condition in the same block and only moves of
 other argument registers between; its callee counts as if the call were always taken (a call
 that returns leaves the depth unchanged on both paths). Other conditional calls, and any
@@ -481,6 +492,8 @@ def waker_tables(sections):
         if kind != PROGBITS or not flags & ALLOC or flags & EXEC or name == ".vectors":
             continue
         start = -address % 4
+        if size - start < 16:
+            continue
         words = struct.unpack_from(f"<{(size - start) // 4}I", contents, start)
         for n in range(len(words) - 3):
             if all(thumb(word) for word in words[n:n + 4]):

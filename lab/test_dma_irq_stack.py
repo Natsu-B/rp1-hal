@@ -192,6 +192,12 @@ class StackBoundTests(unittest.TestCase):
         found = stack_bound.waker_tables([code, (".rodata", stack_bound.PROGBITS, stack_bound.ALLOC, 0x2000_1002,
                                                  len(shifted), shifted)])
         self.assertEqual(found, [(0x2000_1004, vtable)])
+        # Sections too short for a table once aligned: one byte, and 17 bytes from 0x2000_1001.
+        three = b"".join(w.to_bytes(4, "little") for w in vtable[:3])
+        for address, contents in ((0x2000_1001, b"\x01"), (0x2000_1000, b"\x01"),
+                                  (0x2000_1001, bytes(3) + three + bytes(2))):
+            section = (".rodata", stack_bound.PROGBITS, stack_bound.ALLOC, address, len(contents), contents)
+            self.assertEqual(stack_bound.waker_tables([code, section]), [], (address, contents))
 
     def test_a_conditional_call_through_thunks_must_not_move_the_stack(self):
         # The waker slot leads through two linker thunks to an outlined piece that raises SP.
