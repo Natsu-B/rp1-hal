@@ -57,7 +57,7 @@ reject() {
 }
 build=$lab/v7/build.sh package=$lab/v7/package.sh
 bash "$build" "$scratch/out" i2c-target >/dev/null
-grep -qx -- '-p ping-firmware --target thumbv7m-none-eabi --release' "$scratch/out/startup-probes.elf"
+grep -qx -- '-p ping-startup-probes --target thumbv7m-none-eabi --release' "$scratch/out/startup-probes.elf"
 grep -qx -- '-p dual-core --target thumbv7m-none-eabi --release' "$scratch/out/dual-core.elf"
 test -f "$scratch/out/i2c-target.elf"
 head=$(git rev-parse HEAD)

@@ -62,6 +62,6 @@ above 25 µs. Pass `wake rtt`. Set
 `RP1_RTT_RT=1` to run the probe under the real-time configuration after
 applying the boot and IRQ settings.
 
-For the 1 kHz control and image-load fixture, build `ping-firmware`
-with `ping-control` (proc0) or `ping-control-local` (proc1). The plain
-`link-wake` build uses its one-second heartbeat on proc0.
+For the 1 kHz control and image-load fixture, build the `ping-control`
+(proc0) or `ping-control-local` (proc1) image. The plain `ping-wake`
+image uses its one-second heartbeat on proc0.

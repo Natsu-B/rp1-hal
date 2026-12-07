@@ -1,8 +1,7 @@
-use crate::rp1;
+//! The idle/wake baseline probe: time asleep between a PREPARE nonce and its WAKE nonce.
 use ping_protocol::baseline_nonce as nonce;
 use rp1_hal::{
     fugit::ExtU32,
-    log,
     timer::{Timer, WaitTimer},
 };
 

@@ -7,7 +7,7 @@ import unittest
 import yaml
 
 CI = Path(__file__).parents[1] / ".github/workflows/ci.yml"
-KEYS = {"package", "crate", "bin", "name", "features", "profile", "alarm", "gpio_priority", "schema", "budget", "stack"}
+KEYS = {"package", "bin", "name", "features", "profile", "alarm", "gpio_priority", "schema", "budget", "stack"}
 
 
 def rows(text):
@@ -37,8 +37,8 @@ class Matrix(unittest.TestCase):
         text = CI.read_text()
         workflow = yaml.safe_load(text)
         firmware = workflow["jobs"]["firmware"]
-        ping = [row for row in rows(text) if row.get("crate") == "ping-firmware"]
-        self.assertTrue({"ping-test", "ping-poll"} <= {row["name"] for row in ping})
+        ping = [row for row in rows(text) if row["package"].startswith("ping-")]
+        self.assertTrue({"ping-wake", "ping-poll"} <= {row["package"] for row in ping})
         self.assertTrue(all(row.get("schema", "3") == "3" for row in ping))
         schema = next(step for step in firmware["steps"] if step.get("name") == "Check the link NOTE schema")
         self.assertRegex(schema["run"], r"--require-schema .*3")

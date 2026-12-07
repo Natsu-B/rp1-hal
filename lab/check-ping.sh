@@ -1,6 +1,6 @@
 #!/bin/sh
-# Run on the initramfs console after cold booting a ping-firmware bundle.
-# Mode irq needs --features ping-test and mode poll needs --features ping-poll.
+# Run on the initramfs console after cold booting a ping lab bundle.
+# Mode irq needs the ping-wake image and mode poll needs ping-poll.
 export PATH=/bin
 mode=$1 bundle=$2 client_sha=$3
 case "$mode" in irq|poll) ;; *) exit 2 ;; esac

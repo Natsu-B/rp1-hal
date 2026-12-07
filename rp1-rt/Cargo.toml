@@ -18,7 +18,7 @@ link-wake = []
 # never enable it (CI checks the manifests).
 test-hooks = []
 # Lab IRQ proof: the outermost Slot mask also calls a firmware-provided timing hook. Separate
-# because the calls grow every Slot user (a ping-test image no longer fits ISRAM with them).
+# because the calls grow every Slot user (the ping-wake image no longer fits ISRAM with them).
 test-hooks-slot-timing = ["test-hooks"]
 # Set by rp1-hal's `safety`: a core's terminal state (stop, panic, fault) also forces the safety
 # outputs, through the hook that the declaration's generated code defines.

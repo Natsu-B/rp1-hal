@@ -1,20 +1,64 @@
+//! The wake probe of `ping-wake`, `ping-control`, `ping-control-local` and `ping-wait-api`:
+//! proc1 serves the link with the link-wake vector and sleeps when every endpoint is idle.
+//!
+//! Requests on `ping`: delayed replies and their count, a panic or fault on proc1, a panic on
+//! proc0, a terminal stop, and an idle window that reports the time asleep (`RP1_IDLE`). The
+//! `dropped` channel echoes values, takes the proc0 panic request and the fences. An image adds
+//! commands through [`Extension`].
+use core::sync::atomic::{AtomicBool, Ordering};
 use ping_protocol::commands;
+use rp1_hal::timer::WaitContext;
+use rp1_link::{
+    Progress,
+    notify::{HostIrq, VectorOwner, WakeDoorbell},
+};
 
-#[cfg(any(feature = "ping-control", feature = "ping-control-local"))]
-pub mod control;
+pub use crate::poll::pause;
 
-#[cfg(feature = "ping-wait-api")]
-mod wait_probe;
+/// The endpoints of the wake declarations: proc1 serves them on doorbell 27.
+pub type Ping = rp1_link::Server<u32, u32, HostIrq, WakeDoorbell<27, 1>>;
+pub type Channel = rp1_link::Channel<u32, u32, HostIrq, WakeDoorbell<27, 1>>;
 
-pub struct Probe {
-    delayed: u32,
-    #[cfg(wake_probe)]
-    pub host_irq: rp1_link::notify::VectorOwner,
-    #[cfg(wake_probe)]
-    idle: Option<Idle>,
+/// The generated `Proc1Link` of a wake declaration: its three endpoints.
+pub trait Link {
+    fn into_parts(self) -> (Ping, Channel, Channel);
 }
 
-#[cfg(wake_probe)]
+/// What an image adds to the service loop of [`run`].
+pub trait Extension {
+    /// Answer a `ping` request that the probe does not know. Checked first.
+    fn reply(&mut self, _value: u32) -> Option<u32> {
+        None
+    }
+    /// Once per pass of the service loop, after `ping`.
+    fn service(&mut self) {}
+    /// Whether a value on `dropped` is a wait command for [`Extension::run_wait`].
+    fn is_wait(&self, _value: u32) -> bool {
+        false
+    }
+    /// Run a wait command after its acknowledgement was sent on `dropped`.
+    fn run_wait(
+        &mut self,
+        _command: u32,
+        _ping: &mut Ping,
+        _channel: &mut Option<Channel>,
+        _reply: &mut rp1_link::RingTx<u32, HostIrq>,
+        _context: &mut WaitContext<'_>,
+    ) {
+    }
+}
+
+/// The plain wake probe.
+pub struct Plain;
+impl Extension for Plain {}
+
+pub struct Probe<E> {
+    delayed: u32,
+    pub host_irq: VectorOwner,
+    idle: Option<Idle>,
+    extension: E,
+}
+
 struct Idle {
     started: u32,
     slept: u32,
@@ -25,54 +69,37 @@ struct Idle {
     timer_retries: u32,
 }
 
-#[cfg(wake_probe)]
-use {
-    crate::rp1,
-    core::sync::atomic::{AtomicBool, Ordering},
-    rp1_hal::{
-        platform::Pcie,
-        timer::{Deadline, WaitTimer},
-    },
-    rp1_link::notify::VectorOwner,
-};
-#[cfg(wake_probe)]
 struct PanicFlag(AtomicBool);
 // Proc1 stores and proc0 loads; neither uses an exclusive access to shared SRAM.
-#[cfg(wake_probe)]
 unsafe impl rp1_proto::SharedSafe for PanicFlag {}
-#[cfg(wake_probe)]
 #[rp1_rt::shared]
 static PROC0_PANIC: PanicFlag = PanicFlag(AtomicBool::new(false));
 
-#[cfg(wake_probe)]
+/// Proc0's part: panic when proc1 relays the proc0 panic request.
 pub fn service_proc0() {
     if PROC0_PANIC.0.load(Ordering::Acquire) {
         panic!("ping test proc0");
     }
-    #[cfg(feature = "ping-control")]
-    control::service();
 }
 
 // Keep terminal scans and UART formatting out of the ISRAM service loop.
-#[cfg(wake_probe)]
 #[rp1_rt::cold]
-fn stop(probe: &mut Probe) -> ! {
+fn stop<E>(probe: &mut Probe<E>) -> ! {
     rp1_rt::status::__record_stop_before_park(1);
     probe.host_irq.pulse_terminals().expect("stop wake failed");
     rp1_rt::status::stop(1);
 }
 
-#[cfg(wake_probe)]
 #[rp1_rt::cold]
 fn report_idle(idle: Idle) {
-    let _ = rp1_hal::log!(
+    let _ = log!(
         "RP1_IDLE wall_us={} wfe_us={} returns={} longest_us={}\n",
         now().wrapping_sub(idle.started),
         idle.slept,
         idle.returns,
         idle.longest
     );
-    let _ = rp1_hal::log!(
+    let _ = log!(
         "RP1_FULL_SERVICE scans={} wfe_returns={} timer_retries={}\n",
         idle.scans,
         idle.returns,
@@ -80,7 +107,6 @@ fn report_idle(idle: Idle) {
     );
 }
 
-#[cfg(wake_probe)]
 fn proc0_terminal() -> bool {
     use rp1_proto::{LINK_START, status};
     let address = LINK_START as usize + status::BLOCKS[0] + status::STATE;
@@ -88,40 +114,31 @@ fn proc0_terminal() -> bool {
     status::CoreState::from_word(state).is_terminal()
 }
 
-#[cfg(wake_probe)]
 #[rp1_rt::cold]
-fn service_terminals(probe: &mut Probe) {
+fn service_terminals<E>(probe: &mut Probe<E>) {
     let _ = probe.host_irq.pulse_terminals();
 }
 
-#[cfg(wake_probe)]
 #[rp1_rt::cold]
 fn report_channel_error(error: rp1_link::Error) {
-    let _ = rp1_hal::log!("channel stopped: {error}\n");
+    let _ = log!("channel stopped: {error}\n");
 }
 
-#[cfg(wake_probe)]
 #[rp1_rt::cold]
 fn report_pulse_failure(failures: u32) {
-    let _ = rp1_hal::log!("PING_PULSE_FAILURES count={}\n", failures);
+    let _ = log!("PING_PULSE_FAILURES count={}\n", failures);
 }
 
-impl Probe {
-    #[cfg(not(wake_probe))]
-    pub fn new() -> Self {
-        Self { delayed: 0 }
-    }
-
-    #[cfg(wake_probe)]
-    pub fn new(host_irq: rp1_link::notify::VectorOwner) -> Self {
+impl<E: Extension> Probe<E> {
+    pub fn new(host_irq: VectorOwner, extension: E) -> Self {
         Self {
             delayed: 0,
             host_irq,
             idle: None,
+            extension,
         }
     }
 
-    #[cfg(wake_probe)]
     pub fn sleep(&mut self) {
         if let Some(idle) = &mut self.idle {
             let before = now();
@@ -136,23 +153,22 @@ impl Probe {
     }
 
     pub fn reply(&mut self, value: u32) -> u32 {
+        if let Some(reply) = self.extension.reply(value) {
+            return reply;
+        }
         match value {
-            #[cfg(wake_probe)]
             commands::STOP => stop(self),
-            #[cfg(wake_probe)]
             commands::FAULT => {
                 pause();
                 // A local configurable UsageFault in proc1 thread mode.
                 unsafe { core::arch::asm!("udf #0", options(nomem, nostack, noreturn)) }
             }
-            #[cfg(wake_probe)]
             commands::PROC0_PANIC => {
                 PROC0_PANIC.0.store(true, Ordering::Release);
                 rp1_rt::send_event();
                 // Leave the request without a reply so Linux observes terminal delivery.
                 value
             }
-            #[cfg(wake_probe)]
             commands::IDLE_BEGIN => {
                 self.idle = Some(Idle {
                     started: now(),
@@ -165,16 +181,10 @@ impl Probe {
                 });
                 value
             }
-            #[cfg(wake_probe)]
             commands::IDLE_END => {
                 if let Some(idle) = self.idle.take() {
                     report_idle(idle);
                 }
-                value
-            }
-            #[cfg(any(feature = "ping-control", feature = "ping-control-local"))]
-            commands::CONTROL_NO_IPC | commands::CONTROL_IPC => {
-                control::request(value);
                 value
             }
             commands::COUNT => self.delayed,
@@ -192,18 +202,8 @@ impl Probe {
     }
 }
 
-#[rp1_rt::cold]
-fn pause() {
-    let timer = rp1_hal::timer::Timer::new();
-    let start = timer.now_32().ticks();
-    while timer.now_32().ticks().wrapping_sub(start) < 2_000 {
-        core::hint::spin_loop();
-    }
-}
-
-#[cfg(wake_probe)]
 fn wait_alarm_compare() -> u32 {
-    // ALARM2 belongs to proc1's one-shot wait context in both lab profiles.
+    // ALARM2 belongs to proc1's one-shot wait context in the wake declarations.
     use rp1_hal::pac::{TIMER, generated::timer::RegisterBlock};
     unsafe { &*TIMER::PTR.cast::<RegisterBlock>() }
         .alarm(2)
@@ -211,60 +211,29 @@ fn wait_alarm_compare() -> u32 {
         .bits()
 }
 
-#[cfg(wake_probe)]
 fn now() -> u32 {
     rp1_hal::timer::Timer::new().now_32().ticks()
 }
 
-#[cfg(wake_probe)]
-pub fn enable_startup(
-    pcie: &mut Pcie,
-    mut irq: rp1::proc0_irq::IO_BANK0,
-    mut timer: WaitTimer,
-    end: Deadline,
-) {
-    let mut context = timer.thread_context().unwrap();
-    if rp1::link::enable(pcie, &mut irq, &mut context, end).is_err() {
-        park_after_startup_error();
-    }
-}
-
-#[cfg(wake_probe)]
-pub fn open_and_run(
-    link: rp1::link::Proc1LinkInit,
-    mut irq: rp1::proc1_irq::IO_BANK0,
-    mut timer: WaitTimer,
-    end: Deadline,
-    owner: VectorOwner,
-) -> ! {
-    let mut context = timer.thread_context().unwrap();
-    match link.open_until(&mut irq, &mut context, end) {
-        Ok(link) => run_wake(link, owner, &mut context),
-        Err(_) => park_after_startup_error(),
-    }
-}
-
-#[cfg(wake_probe)]
-fn park_after_startup_error() -> ! {
-    // Leave the committed startup diagnosis visible to Linux.
+/// Leave the committed startup diagnosis visible to Linux.
+pub fn park_after_startup_error() -> ! {
     loop {
         rp1_rt::wait_for_event();
     }
 }
 
-#[cfg(wake_probe)]
+/// Serve the attached endpoints on proc1 until a terminal request.
 #[rp1_rt::isram]
-fn run_wake(
-    link: rp1::link::Proc1Link,
+pub fn run<L: Link, E: Extension>(
+    link: L,
     owner: VectorOwner,
-    _context: &mut rp1_hal::timer::WaitContext<'_>,
+    context: &mut WaitContext<'_>,
+    extension: E,
 ) -> ! {
-    use rp1_link::Progress;
-
-    let mut ping = link.ping;
-    let mut channel = Some(link.channel);
-    let (mut dropped_tx, mut dropped_rx) = link.dropped.split();
-    let mut probe = Probe::new(owner);
+    let (mut ping, channel, dropped) = link.into_parts();
+    let mut channel = Some(channel);
+    let (mut dropped_tx, mut dropped_rx) = dropped.split();
+    let mut probe = Probe::new(owner, extension);
     let mut pulse_failures = 0;
     let mut credit_failures = 0;
     loop {
@@ -280,8 +249,7 @@ fn run_wake(
         if proc0_terminal() {
             service_terminals(&mut probe);
         }
-        #[cfg(feature = "ping-control-local")]
-        control::service();
+        probe.extension.service();
         let mut service_fence = None;
         let drop_progress = dropped_rx
             .drain(8, |value| match value {
@@ -289,26 +257,18 @@ fn run_wake(
                     probe.reply(value);
                 }
                 commands::SERVICE_FENCE => service_fence = Some(value),
-                #[cfg(feature = "ping-wait-api")]
-                commands::WAIT_RPC
-                | commands::WAIT_RX
-                | commands::WAIT_TX
-                | commands::WAIT_TX_DROP => service_fence = Some(value),
+                value if probe.extension.is_wait(value) => service_fence = Some(value),
                 _ => {
                     dropped_tx.push(&value).expect("drop probe reply");
                     rp1_link::flush_window();
                 }
             })
             .expect("drop probe drain");
-        #[cfg(feature = "ping-wait-api")]
-        if let Some(command) = service_fence.filter(|command| {
-            matches!(
-                *command,
-                commands::WAIT_RPC | commands::WAIT_RX | commands::WAIT_TX | commands::WAIT_TX_DROP
-            )
-        }) {
+        if let Some(command) = service_fence.filter(|command| probe.extension.is_wait(*command)) {
             dropped_tx.send(&command).expect("wait probe command");
-            wait_probe::run(command, &mut ping, &mut channel, &mut dropped_tx, _context);
+            probe
+                .extension
+                .run_wait(command, &mut ping, &mut channel, &mut dropped_tx, context);
             continue;
         }
         let mut more = progress == Progress::More || drop_progress == Progress::More;

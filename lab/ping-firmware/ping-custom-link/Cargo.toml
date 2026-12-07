@@ -1,6 +1,23 @@
 [package]
-name = "dual-core"
+name = "ping-custom-link"
 version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ping-custom-link"
+test = false
+bench = false
+
+[dependencies]
+embedded-hal = "1"
+ping-firmware = { path = ".." }
+rp1-hal = { path = "../../../rp1-hal" }
+rp1-link = { path = "../../../rp1-link" }
+rp1-rt = { path = "../../../rp1-rt", features = ["panic-location", "link-wake"] }
+
+[build-dependencies]
+rp1-build = { path = "../../../rp1-build" }
 
 [package.metadata.rp1]
 startup_doorbell = 26
@@ -12,15 +29,15 @@ log = { sink = "uart0", baudrate = 115200 }
 gpio = [8, 22] # 8 = SPI0 chip select driven as GPIO
 timer = ["ALARM0"]
 wait_timer = "ALARM1"
+doorbell = 24
+custom_doorbell_handler = true
 heartbeat = { period_ms = 1000 } # TIMER_0 beats once per tick
 spi0 = { sck = 11, mosi = 10, miso = 9 }
 
 [package.metadata.rp1.proc1]
-gpio = [13, 23]
-gpio_irq = [23]
-custom_i2c1_handler = true
 wait_timer = "ALARM2"
 doorbell = 27
+custom_doorbell_handler = true
 host_irq = true
 adc = {}
 i2c1 = { sda = 2, scl = 3 }

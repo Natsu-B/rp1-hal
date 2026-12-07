@@ -1,8 +1,8 @@
 # V7 gate: example images and startup probes
 
 STATIC: [`v7/build.sh`](build.sh) builds three images from a clean checkout and pins each
-ELF. `dual-core` and `peripherals` are the examples. `startup-probes` is `ping-firmware` without
-features. The builder checks the source commit and NOTE schema and rejects two labels with
+ELF. `dual-core` and `peripherals` are the examples. `startup-probes` is the
+`ping-startup-probes` image. The builder checks the source commit and NOTE schema and rejects two labels with
 one image. [`v7/package.sh`](package.sh) bundles them and compares the packaged ELFs with
 the pinned ones.
 
@@ -37,7 +37,7 @@ Every row requires `proc0 received 42` after the link startup and a first heartb
 least 10. The start-up lines come before that tick. `verify-v7.py wait-open LOG` holds the first
 client until 11 s after the capture received `PLAT_INIT`. The verifier reads the send time from
 the capture and requires 10 s. In the probe images the value also passed the
-I²C1 initialization and the ISRAM call. The link fixtures, their features and
+I²C1 initialization and the ISRAM call. The link fixtures and their
 declarations are in [`ping-firmware`](../ping-firmware). [`ping-client`](../ping-client)
 runs their Linux side and the motor baselines. Both take the command words from
 [`ping`](../ping).

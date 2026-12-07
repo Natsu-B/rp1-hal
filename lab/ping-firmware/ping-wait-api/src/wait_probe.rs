@@ -8,7 +8,7 @@ type Tx = RingTx<u32, rp1_link::notify::HostIrq>;
 type Rx = RingRx<u32, rp1::WakeDoorbell1>;
 
 #[rp1_rt::cold]
-pub fn run(
+fn run(
     command: u32,
     ping: &mut rp1::link::Ping,
     channel: &mut Option<rp1::link::Channel>,
@@ -59,4 +59,26 @@ fn channel_wait(
         );
     }
     tx.send_until(&commands::WAIT_NONCE, context, end)
+}
+
+/// The `WAIT_*` commands on `dropped`.
+pub struct Waits;
+impl ping_firmware::wake::Extension for Waits {
+    fn is_wait(&self, value: u32) -> bool {
+        matches!(
+            value,
+            commands::WAIT_RPC | commands::WAIT_RX | commands::WAIT_TX | commands::WAIT_TX_DROP
+        )
+    }
+
+    fn run_wait(
+        &mut self,
+        command: u32,
+        ping: &mut rp1::link::Ping,
+        channel: &mut Option<rp1::link::Channel>,
+        reply: &mut Tx,
+        context: &mut WaitContext<'_>,
+    ) {
+        run(command, ping, channel, reply, context);
+    }
 }

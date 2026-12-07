@@ -1,22 +1,18 @@
-use crate::rp1;
+//! Proc0's one-second heartbeat on ALARM0. The image binds `TIMER_0` to [`on_alarm`].
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use rp1_hal::{
     fugit::{ExtU32, TimerInstantU32},
-    log,
     timer::{Alarm, Timer},
 };
-use rp1_rt::{
-    interrupt,
-    interrupt::{AlarmIrq, Binding, Slot},
-};
+use rp1_rt::interrupt::{AlarmIrq, Binding, Slot};
 
 // Proc0 installs the alarm before enabling the IRQ. Only the handler writes TICKS.
 static ALARM0: Slot<Option<Alarm<0>>, 0> = Slot::empty();
 static TICKS: AtomicU32 = AtomicU32::new(0);
 
-#[interrupt(proc0)]
-fn TIMER_0() {
+/// The body of proc0's `TIMER_0` handler.
+pub fn on_alarm() {
     ALARM0.with(|alarm| {
         alarm.clear_interrupt();
         alarm.try_arm(next_tick()).unwrap();

@@ -666,14 +666,14 @@ fn in_tree_declarations_have_stable_notes() {
             "0ec02cb4393d126d6f2559aca98164a0a1fa63055dc51378940d81d6c0aa865f",
         ),
         (
-            "lab/ping-firmware/profiles/default.toml",
+            "lab/ping-firmware/ping-startup-probes/Cargo.toml",
             &[][..],
-            "0559cf6634118095aaa110845de1cb56dd47000066b16a041b9531ca393012f3",
+            "54ee9b3a8e05d54aaaca9fdfe7beb997f9112513d9c3f9290384cd2dd440d6ba",
         ),
         (
-            "lab/ping-firmware/profiles/poll.toml",
+            "lab/ping-firmware/ping-poll/Cargo.toml",
             &[],
-            "eeb1635e0dc95ff3b9afa96d41a2f9ec9f9323a4869e3d5675ef8424fdcdfd0d",
+            "3700df97d9bb4c03ba296fb797b44bbef57ac8c1289bdc0a545667c57dbd2969",
         ),
         (
             "lab/shm-firmware/Cargo.toml",

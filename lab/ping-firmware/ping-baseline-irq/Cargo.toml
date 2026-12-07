@@ -1,7 +1,23 @@
 [package]
-# The NOTE carries this name. Keeping it keeps the recorded NOTE digest.
-name = "dual-core"
+name = "ping-baseline-irq"
 version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ping-baseline-irq"
+test = false
+bench = false
+
+[dependencies]
+embedded-hal = "1"
+ping-firmware = { path = ".." }
+rp1-hal = { path = "../../../rp1-hal" }
+rp1-link = { path = "../../../rp1-link" }
+rp1-rt = { path = "../../../rp1-rt", features = ["panic-location", "link-wake"] }
+
+[build-dependencies]
+rp1-build = { path = "../../../rp1-build" }
 
 [package.metadata.rp1]
 startup_doorbell = 26

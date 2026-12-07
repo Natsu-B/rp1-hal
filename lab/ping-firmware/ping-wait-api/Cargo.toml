@@ -1,6 +1,24 @@
 [package]
-name = "dual-core"
+name = "ping-wait-api"
 version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ping-wait-api"
+test = false
+bench = false
+
+[dependencies]
+embedded-hal = "1"
+ping-firmware = { path = ".." }
+ping-protocol = { path = "../../ping" }
+rp1-hal = { path = "../../../rp1-hal" }
+rp1-link = { path = "../../../rp1-link" }
+rp1-rt = { path = "../../../rp1-rt", features = ["panic-location", "link-wake"] }
+
+[build-dependencies]
+rp1-build = { path = "../../../rp1-build" }
 
 [package.metadata.rp1]
 startup_doorbell = 26
@@ -10,12 +28,11 @@ log = { sink = "uart0", baudrate = 115200 }
 
 [package.metadata.rp1.proc0]
 gpio = [8, 22] # 8 = SPI0 chip select driven as GPIO
-timer = ["ALARM0"]
 wait_timer = "ALARM1"
-heartbeat = { period_ms = 1000 } # TIMER_0 beats once per tick
 spi0 = { sck = 11, mosi = 10, miso = 9 }
 
 [package.metadata.rp1.proc1]
+timer = ["ALARM0"]
 wait_timer = "ALARM2"
 doorbell = 27
 host_irq = true

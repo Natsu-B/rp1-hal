@@ -44,7 +44,7 @@ for the test conditions and supported roles.
 
 ## Managed startup probes
 
-**STATIC.** The default `lab/ping-firmware` image uses managed SPI0
+**STATIC.** The `ping-startup-probes` image of `lab/ping-firmware` uses managed SPI0
 on proc0 and ADC0 on proc1. A build with both bindings first planned 10,206 B of ISRAM
 against an 8,192 B budget. SPI FIFO service and wire-idle waiting retain
 ISRAM placement. The shared SPI probes eliminate repeated status decoding,

@@ -725,6 +725,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
+name = "ping-baseline-irq"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
+name = "ping-baseline-poll"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
 name = "ping-client"
 version = "0.1.0"
 dependencies = [
@@ -735,12 +759,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "ping-control"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "ping-protocol",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
+name = "ping-control-local"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "ping-protocol",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
+name = "ping-custom-link"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
 name = "ping-firmware"
 version = "0.1.0"
 dependencies = [
  "embedded-hal 1.0.0",
  "ping-protocol",
- "rp1-build",
  "rp1-hal",
  "rp1-link",
  "rp1-proto",
@@ -748,8 +809,70 @@ dependencies = [
 ]
 
 [[package]]
+name = "ping-gpio-link"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "ping-protocol",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
+name = "ping-poll"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
 name = "ping-protocol"
 version = "0.1.0"
+
+[[package]]
+name = "ping-startup-probes"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
+name = "ping-wait-api"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "ping-protocol",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
+
+[[package]]
+name = "ping-wake"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-rt",
+]
 
 [[package]]
 name = "pio"
