@@ -207,7 +207,7 @@ Proc1 calls `p.link.open(&mut p.irq.IO_BANK0)` and sleeps until proc0 publishes 
 result. On Linux, `Firmware::open()` opens the link and `wait_ready` requests shared memory
 with its own 10-second timeout. Each subsequent ping call has a one-second timeout. Linux
 uses the GPIO27 doorbell to wake proc1 and waits for replies on `rp1:irq`. Proc1's vector
-owner calls `TerminalRelay::relay()` in its service loop to relay the other core's terminal status.
+owner calls `pulse_terminals()` in its service loop to relay the other core's terminal status.
 
 ```bash
 TEMPLATE="$WORK/example"
