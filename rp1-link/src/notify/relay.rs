@@ -44,11 +44,13 @@ impl TerminalRelay {
     /// failures ([`failures`](Self::failures)). A failed pulse leaves its terminal eligible for
     /// the next call. `first_failure` runs on the first failure of this relay, and never again.
     /// Requires live PCIe (the platform started and the link enabled); without it the pulse
-    /// fails and is counted. The call is out of line and outside ISRAM.
-    #[rp1_rt::cold]
+    /// fails and is counted. When nothing new was published, the call only reads the status
+    /// blocks, in ISRAM with an `#[isram]` caller (`cargo rp1 build`); pulsing and failure
+    /// counting run out of line, outside ISRAM.
     pub fn relay(&mut self, first_failure: impl FnOnce(VectorError)) {
-        let result = self.owner.pulse_terminals();
-        self.count(result, first_failure);
+        if let Err(error) = self.owner.pulse_terminals() {
+            self.count(error, first_failure);
+        }
     }
 
     /// Failed [`relay`](Self::relay) calls so far, saturating.
@@ -62,17 +64,12 @@ impl TerminalRelay {
         &mut self.owner
     }
 
-    fn count(
-        &mut self,
-        result: Result<bool, VectorError>,
-        first_failure: impl FnOnce(VectorError),
-    ) {
-        if let Err(error) = result {
-            let first = self.failures == 0;
-            self.failures = self.failures.saturating_add(1);
-            if first {
-                first_failure(error);
-            }
+    #[rp1_rt::cold]
+    fn count(&mut self, error: VectorError, first_failure: impl FnOnce(VectorError)) {
+        let first = self.failures == 0;
+        self.failures = self.failures.saturating_add(1);
+        if first {
+            first_failure(error);
         }
     }
 }
@@ -89,9 +86,17 @@ mod tests {
         use crate::mmio::fake;
         fake::alias(MSIX_CFG_CLR, MSIX_CFG, false);
         let mut terminals = TerminalRelay::new(unsafe { VectorOwner::__new() });
+        // Reads are traced too: an unchanged relay makes no MMIO access at all.
+        fake::trace_reads();
+        fake::take();
+        let mut reported = Vec::new();
+
+        // Nothing published yet: no ticket, no pulse.
+        terminals.relay(|error| reported.push(error));
+        assert!(fake::take().is_empty());
+
         // proc1 panicked in boot epoch 2 (committed, even).
         rp1_rt::status::__host_record(1, 2, CoreState::Panicked, 0);
-        let mut reported = Vec::new();
 
         // TEST never rises: both attempts fail, only the first is reported.
         terminals.relay(|error| reported.push(error));
@@ -114,8 +119,16 @@ mod tests {
         assert_eq!(terminals.failures(), 2);
         assert_eq!(reported, [VectorError::TestStuck]);
 
+        // A later terminal of the other core is relayed again.
+        rp1_rt::status::__host_record(0, 2, CoreState::Fault, 0);
+        fake::alias(MSIX_CFG_SET, MSIX_CFG, true);
+        terminals.relay(|_| panic!("reported after the first failure"));
+        assert!(fake::take().contains(&fake::Access::Write(MSIX_CFG_SET, MSIX_CFG_TEST)));
+        assert_eq!(terminals.owner_mut().terminal_epochs, [2, 2]);
+        assert_eq!(terminals.failures(), 2);
+
         terminals.failures = u32::MAX;
-        terminals.count(Err(VectorError::SourceHigh), |_| panic!("reported twice"));
+        terminals.count(VectorError::SourceHigh, |_| panic!("reported twice"));
         assert_eq!(terminals.failures(), u32::MAX);
     }
 }

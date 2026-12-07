@@ -2,6 +2,14 @@
 
 STATIC
 
+- **STATIC.** Fix: the link IRQ round trip regressed when the terminal relay moved out of
+  ISRAM. Measured: with the whole relay fetched from shared SRAM, every second IRQ ping took
+  about 3 µs longer (p50 15.4 µs instead of 12.85 µs). `VectorOwner::pulse_terminals` and
+  `TerminalRelay::relay` now run with their caller (ISRAM in an `#[isram]` service loop) while
+  nothing new was published, which is every ordinary iteration. Publishing, pulsing and failure
+  counting stay out of line in shared SRAM. The API and the relay semantics are unchanged; an
+  image that relays from an ISRAM loop carries `rp1_rt::status::terminal` (98 B) in ISRAM.
+
 - **STATIC.** `rp1_link::notify::TerminalRelay` wraps the generated `host_irq` resource
   (`VectorOwner`). Its `relay(first_failure)` relays the cores' terminal states like
   `VectorOwner::pulse_terminals`, counts failures (`failures()`) and calls `first_failure` only
