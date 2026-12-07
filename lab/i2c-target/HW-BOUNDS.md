@@ -110,6 +110,7 @@ Freeze the bounds and SHA-256 all inputs before each run, including the
 non-counted diagnostic. Validate the parser on the diagnostic UART before
 freezing the counted campaign. Keep runner and parsers fixed during each run.
 Hold the hardware lock across backup, all boots and restoration. Require the
-saved REALOS bytes to match by SHA-256 before and after, boot bundle
-`9db702c598ec0518` with its v2 note, and require `REALOS_CHECK_RESULT=PASS`. Preserve failed
+saved REALOS bytes to match by SHA-256 before and after. The restore boots that saved baseline
+boot set (bundle `9db702c598ec0518`, `run.sh`'s restore step), whose older firmware carries a v2
+note rather than the target's v3 note; require `REALOS_CHECK_RESULT=PASS`. Preserve failed
 evidence and campaign exit status. There is no retry-to-pass rule.
