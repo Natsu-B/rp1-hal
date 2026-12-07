@@ -24,7 +24,8 @@ DECAY_MARGIN_US = 2
 CALIBRATION_MAX_US = 20
 # The allowance is capped per pull (index `up`: pull-down, pull-up). Observed + margin, not
 # derived from the pad: at most 13 µs with pull-down and 4 µs with pull-up on this fixture (HW,
-# 2026-11-29, 64 full split-FIFO stops during a high GPIO12 pulse; docs/dma.md), + 2 µs.
+# 2026-11-29, 64 full split-FIFO stops during a high GPIO12 pulse; docs/evidence/dma.md, "PIO TX
+# deep-channel cancels, output disconnect and restart"), + 2 µs.
 DECAY_LIMITS = (13 + DECAY_MARGIN_US, 4 + DECAY_MARGIN_US)
 
 
