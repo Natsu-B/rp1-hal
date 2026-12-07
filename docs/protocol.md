@@ -287,9 +287,10 @@ ticket を介さない通知と注意点:
   （zero-timeout の `call` も force する）。
 - RPC の再 open: 返信リングは 1 つの client が専有する。open は抜けた client が残した返信の arm を取り消し（`arm + 1`）、
   未処理の要求が残っていればドアベルを force する。ticket 付きリングの再 open では、残った仕事があれば recovery kick を送る（手順 5）。
-- 終端状態の中継: vector owner は起動後と、眠る前の各イベントで `VectorOwner::pulse_terminals` を呼ぶ。新しい終端
-  （panic・fault・stop）を見つけたら mailbox の ticket を公開し、Linux の arm がなくても vector をパルスする。
-  パルスに失敗した終端は次の呼び出しで再び対象になる。
+- 終端状態の中継: vector owner は起動後と、眠る前の各イベントで `TerminalRelay::relay`（または
+  `VectorOwner::pulse_terminals`）を呼ぶ。新しい終端（panic・fault・stop）を見つけたら mailbox の ticket を公開し、
+  Linux の arm がなくても vector をパルスする。パルスに失敗した終端は次の呼び出しで再び対象になる。`TerminalRelay` は
+  owner を包み、失敗を `failures` に数え、最初の失敗だけ呼び出し側の closure（ログなど）に渡す。
 
 ### 3.4 Linux のデータ待ち
 

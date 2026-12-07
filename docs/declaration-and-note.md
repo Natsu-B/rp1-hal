@@ -410,6 +410,8 @@ pub mod rp1 {
 `services.scmi.core = "proc1"` のときだけ `Proc1Resources` に `scmi` が入る。宣言が空でも `ProcNIrq` と `irq` フィールドは生成する。
 `host_irq = true` のコアには `host_irq: rp1_link::notify::VectorOwner` が、`doorbell = N` のコアには
 `doorbell: rp1::DoorbellK`（`rp1_link::notify::Doorbell<N, K>` の別名）と `p.irq.IO_BANK0` が入る。
+`host_irq` を持つコアは `rp1_link::notify::TerminalRelay::new(host_irq)` を作り、service loop の眠る前に
+`relay(|error| ..)` を呼んで、もう一方のコアの終端状態を Linux に中継する（protocol.md §3）。
 `p.link.try_open()` が作る端点の型は `notify` で決まる（protocol.md §3）。
 `platform` は生成される `rp1::platform::prepare(&mut core, p.platform)` に渡す。これがクロック・Linux 側ブロック・
 宣言した log を立ち上げて PCIe エンドポイントを止めた状態（quiesce）にし、`Prepared<C>` を返す。続く `Prepared::start()`

@@ -2,6 +2,25 @@
 
 STATIC
 
+- **STATIC.** `rp1_link::notify::TerminalRelay` wraps the generated `host_irq` resource
+  (`VectorOwner`). Its `relay(first_failure)` relays the cores' terminal states like
+  `VectorOwner::pulse_terminals`, counts failures (`failures()`) and calls `first_failure` only
+  on the first one. It replaces the hand-written `pulse_error_logged` flag and cold helper in
+  the vector owner's service loop:
+
+  ```rust
+  let mut terminals = TerminalRelay::new(host_irq);
+  loop {
+      // ...
+      terminals.relay(|error| {
+          let _ = log!("terminal IRQ failed: {error:?}\n");
+      });
+  }
+  ```
+
+  `VectorOwner` is unchanged. The lab library's `ping_firmware::relay_terminals` is removed;
+  its images use `TerminalRelay`.
+
 - **Breaking. STATIC.** The ping and PIO DMA lab images are selected by package or binary
   instead of Cargo features. Each ping image is its own package in `lab/ping-firmware/<image>/`
   over the `ping-firmware` library, with its declaration in its own manifest and a NOTE named

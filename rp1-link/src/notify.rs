@@ -1382,3 +1382,6 @@ mod credit_tests {
         assert_eq!((up.data, up.ctrl, down.data, down.ctrl), old);
     }
 }
+
+mod relay;
+pub use relay::TerminalRelay;
