@@ -80,9 +80,8 @@ impl TerminalRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notify::{MSIX_CFG, MSIX_CFG_CLR, MSIX_CFG_SET};
+    use crate::notify::{MSIX_CFG, MSIX_CFG_CLR, MSIX_CFG_SET, MSIX_CFG_TEST};
     use rp1_proto::status::CoreState;
-    use rp1_rt::status::Terminal;
     use std::vec::Vec;
 
     #[test]
@@ -90,32 +89,28 @@ mod tests {
         use crate::mmio::fake;
         fake::alias(MSIX_CFG_CLR, MSIX_CFG, false);
         let mut terminals = TerminalRelay::new(unsafe { VectorOwner::__new() });
-        let terminal = |core| {
-            (core == 1).then_some(Terminal {
-                epoch: 1,
-                state: CoreState::Panicked,
-                reason: 0,
-            })
-        };
+        // proc1 panicked in boot epoch 2 (committed, even).
+        rp1_rt::status::__host_record(1, 2, CoreState::Panicked, 0);
         let mut reported = Vec::new();
-        let relay = |terminals: &mut TerminalRelay, reported: &mut Vec<VectorError>| {
-            let result = terminals.owner.pulse_observed_terminals(terminal);
-            terminals.count(result, |error| reported.push(error));
-        };
 
-        // TEST never rises: every attempt fails.
-        relay(&mut terminals, &mut reported);
-        relay(&mut terminals, &mut reported);
+        // TEST never rises: both attempts fail, only the first is reported.
+        terminals.relay(|error| reported.push(error));
+        terminals.relay(|error| reported.push(error));
         assert_eq!(reported, [VectorError::TestStuck]);
         assert_eq!(terminals.failures(), 2);
 
-        // The terminal stayed eligible; the next successful pulse relays it.
+        // The terminal stayed eligible: the retry pulses and relays it.
         fake::alias(MSIX_CFG_SET, MSIX_CFG, true);
-        relay(&mut terminals, &mut reported);
-        assert_eq!(terminals.owner.terminal_epochs, [0, 1]);
-        // Nothing new to relay: no pulse, so no failure even with TEST stuck.
+        fake::take();
+        terminals.relay(|_| panic!("reported after the first failure"));
+        assert!(fake::take().contains(&fake::Access::Write(MSIX_CFG_SET, MSIX_CFG_TEST)));
+        assert_eq!(terminals.owner_mut().terminal_epochs, [0, 2]);
+        assert_eq!(terminals.failures(), 2);
+
+        // Settled: nothing new, no pulse and no failure even with TEST stuck again.
         fake::alias(MSIX_CFG_SET, MSIX_CFG, false);
-        relay(&mut terminals, &mut reported);
+        terminals.relay(|_| panic!("reported after the first failure"));
+        assert!(fake::take().is_empty());
         assert_eq!(terminals.failures(), 2);
         assert_eq!(reported, [VectorError::TestStuck]);
 

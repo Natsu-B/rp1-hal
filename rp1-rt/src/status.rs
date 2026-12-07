@@ -305,6 +305,17 @@ fn terminal_event(core: u32) {
     crate::send_event();
 }
 
+/// Host builds only: store a committed record (`epoch`, `state`, `reason`) of `core` in the host
+/// status page that [`terminal`] reads, for host tests of other crates. The RP1 target has no
+/// such function.
+#[cfg(not(all(target_arch = "arm", target_os = "none")))]
+#[doc(hidden)]
+pub fn __host_record(core: u8, epoch: u32, state: CoreState, reason: u32) {
+    word(s::EPOCH).store(epoch, Relaxed);
+    field(u32::from(core), s::STATE).store(state.word(), Relaxed);
+    field(u32::from(core), s::REASON).store(reason, Relaxed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
