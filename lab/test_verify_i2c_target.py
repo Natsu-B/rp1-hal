@@ -84,6 +84,14 @@ def edit_row(prefix, old, new):
     return mutate
 
 
+def chain(*mutations):
+    def mutate(text):
+        for one in mutations:
+            text = one(text)
+        return text
+    return mutate
+
+
 ROW = "TARGET_ROW phase=0 ctrl=2 khz=100 irq=1 kind="
 BOUNDARY = "TARGET_BOUNDARY phase=0 ctrl=2 gc=0 pair="
 # Each mutation breaks one kind of check; REJECTED_BY names the message it must cause.
@@ -97,9 +105,12 @@ MUTATIONS = {
     "row timeouts": edit_row(ROW + "4", "timeout_n=100", "timeout_n=0"),
     "timeout bound": edit_row(ROW + "4", "timeout_max=12", "timeout_max=51"),
     "service count": edit_row(ROW + "1", "service_n=10000", "service_n=9999"),
-    "service bound": edit_row(ROW + "1", "service_max=40 ", "service_max=1000 "),
+    # The thread-only maximum moves with the combined one, so only the bound itself is broken.
+    "service bound": chain(edit_row(ROW + "1", "service_max=40 ", "service_max=1000 "),
+                           edit_row(ROW + "1", "service_thread_max=70", "service_thread_max=1000")),
     "RX IRQ missing": edit_row(ROW + "0", "rx_n=10000 rx_max=20", "rx_n=0 rx_max=20"),
-    "RX bound": edit_row(ROW + "0", "rx_max=20", "rx_max=51"),
+    "RX bound": chain(edit_row(ROW + "0", "rx_max=20", "rx_max=51"),
+                      edit_row(ROW + "0", "rx_thread_max=50", "rx_thread_max=51")),
     "RX without IRQ": edit_row("TARGET_ROW phase=0 ctrl=2 khz=100 irq=0 kind=0", "rx_n=0", "rx_n=1"),
     "thread below combined": edit_row(ROW + "0", "rx_thread_max=50", "rx_thread_max=19"),
     "controller 3 thread differs": edit_row("TARGET_ROW phase=0 ctrl=3 khz=100 irq=1 kind=0",
