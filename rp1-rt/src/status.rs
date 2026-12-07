@@ -153,6 +153,14 @@ pub struct Terminal {
 /// Scan before waiting for events, including when the vector owner starts late.
 #[doc(hidden)]
 pub fn terminal(core: u8) -> Option<Terminal> {
+    terminal_inline(core)
+}
+
+/// [`terminal`], always inlined: the vector owner's per-iteration check stays in its caller's
+/// ISRAM loop, while other callers keep the shared out-of-line copy.
+#[doc(hidden)]
+#[inline(always)]
+pub fn terminal_inline(core: u8) -> Option<Terminal> {
     let epoch = word(s::EPOCH).load(Relaxed);
     if epoch == 0 || epoch & 1 != 0 || core > 1 {
         return None;

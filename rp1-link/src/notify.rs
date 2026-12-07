@@ -243,12 +243,15 @@ impl VectorOwner {
     /// pulse leaves the terminal eligible for the next call. Requires live PCIe.
     ///
     /// When nothing new was published, the call only reads the two status blocks and returns
-    /// `Ok(false)`. `cargo rp1 build` places that path with an `#[isram]` caller in ISRAM;
-    /// publishing and pulsing a new terminal run out of line, outside ISRAM.
+    /// `Ok(false)`. That check is always inlined, so it runs where its caller runs: in ISRAM
+    /// from an `#[isram]` service loop, with or without `cargo rp1 build`'s automatic plan. A
+    /// service loop calls this on every iteration, and a relay fetched from shared SRAM made
+    /// the link IRQ round trip slower. When a terminal is new, the cold `pulse_new_terminals`
+    /// publishes the ticket and calls the ISRAM pulse routine.
+    #[inline(always)]
     pub fn pulse_terminals(&mut self) -> Result<bool, VectorError> {
-        // Service loops call this on every iteration, so this check stays in ISRAM.
-        // Measured: +3 µs on every second ping when fetched from shared SRAM.
-        if self.observed_epochs(rp1_rt::status::terminal) == self.terminal_epochs {
+        // Inline: an out-of-line check would leave the caller's ISRAM.
+        if self.observed_epochs(rp1_rt::status::terminal_inline) == self.terminal_epochs {
             return Ok(false);
         }
         self.pulse_new_terminals()
@@ -279,6 +282,7 @@ impl VectorOwner {
         Ok(true)
     }
 
+    #[inline(always)]
     fn observed_epochs(
         &self,
         read_terminal: impl Fn(u8) -> Option<rp1_rt::status::Terminal>,

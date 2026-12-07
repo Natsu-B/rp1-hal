@@ -45,8 +45,10 @@ impl TerminalRelay {
     /// the next call. `first_failure` runs on the first failure of this relay, and never again.
     /// Requires live PCIe (the platform started and the link enabled); without it the pulse
     /// fails and is counted. When nothing new was published, the call only reads the status
-    /// blocks, in ISRAM with an `#[isram]` caller (`cargo rp1 build`); pulsing and failure
-    /// counting run out of line, outside ISRAM.
+    /// blocks and is inlined into its caller (ISRAM for an `#[isram]` loop). A new terminal goes
+    /// through `pulse_terminals`'s cold path, which publishes the ticket and calls the ISRAM
+    /// pulse routine; failure counting is cold.
+    #[inline(always)]
     pub fn relay(&mut self, first_failure: impl FnOnce(VectorError)) {
         if let Err(error) = self.owner.pulse_terminals() {
             self.count(error, first_failure);
