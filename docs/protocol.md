@@ -291,8 +291,9 @@ ticket を介さない通知と注意点:
   `VectorOwner::pulse_terminals`）を呼ぶ。新しい終端（panic・fault・stop）を見つけたら mailbox の ticket を公開し、
   Linux の arm がなくても vector をパルスする。パルスに失敗した終端は次の呼び出しで再び対象になる。`TerminalRelay` は
   owner を包み、失敗を `failures` に数え、最初の失敗だけ呼び出し側の closure（ログなど）に渡す。新しい終端がない呼び出しは
-  2 つの status block を読むだけで、呼び出し元と同じ場所（`#[isram]` ループなら ISRAM）で走る。公開・パルス・失敗の計数は
-  ISRAM 外の cold 関数で行う。owner を直接使うループ（`ready` / `pulse`）は
+  2 つの status block を読むだけで、常に呼び出し元へインライン展開されるので呼び出し元と同じ場所（`#[isram]` ループなら
+  自動配置の有無によらず ISRAM）で走る。新しい終端があると cold 関数が ticket を公開し、ISRAM にあるパルス処理を呼ぶ。
+  失敗の計数も cold 関数で行う。`lab/check-terminal-relay.py` が CI で ELF を検査する。owner を直接使うループ（`ready` / `pulse`）は
   `owner_mut` で取り出す。使い方は `examples/dual-core/src/main.rs` の `serve`。
 
 ### 3.4 Linux のデータ待ち
