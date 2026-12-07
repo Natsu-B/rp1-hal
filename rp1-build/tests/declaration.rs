@@ -854,6 +854,10 @@ fn keyword_values_are_strings_in_the_manifest() {
             "invalid stack size \"+4096\"",
         ),
         (
+            "[package.metadata.rp1.stack]\nproc1 = \"+4KiB\"\n".to_string(),
+            "invalid stack size \"+4KiB\"",
+        ),
+        (
             "[package.metadata.rp1.stack]\nproc1 = 4096\n".to_string(),
             "expected a string",
         ),

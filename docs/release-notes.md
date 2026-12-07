@@ -64,7 +64,9 @@ STATIC
   allowed ones in the message (``unknown variant `ALARM9`, expected one of `ALARM0`,
   `ALARM1`, `ALARM2`, `ALARM3` ``); before, an unknown alarm failed later as an unknown
   peripheral, and a bad `[safety]` keyword or stack size at validation. `link_page` other than
-  `"16KiB"` is refused when read instead of by `validate`. Values are strings only. Block
+  `"16KiB"` is refused when read instead of by `validate`. Values are strings only. A stack
+  size is digits, optionally followed by `KiB`: a leading `+` (`"+4096"`, `"+4KiB"`), which
+  the integer parser used to accept, is now refused; write `"4096"` or `"4KiB"`. Block
   ownership ids come from the board instance table instead of the name's prefix; the ids are
   unchanged.
 
@@ -72,7 +74,7 @@ STATIC
   |---|---|
   | `metadata::Core::timer: Vec<String>`, `wait_timer: Option<String>` | `Vec<Alarm>`, `Option<Alarm>` (`Alarm::{from_name, number, as_str, hal_type}`) |
   | `metadata::Periodic::Alarm(String)` | `Periodic::Alarm(Alarm)`; `Core::periodic_alarm() -> Option<Alarm>` |
-  | `metadata::Stack::{proc0, proc1}: String` | `StackSize` (`parse`, `bytes`, `as_str`) |
+  | `metadata::Stack::{proc0, proc1}: String` | `StackSize` (`parse`, `bytes`, `as_str`); digits or digits + `KiB`, no leading `+` |
   | `metadata::Declaration::link_page: String` | `LinkPage` (`Kib16` only) |
   | `safety::Safety::{monitor, owner}: String` | `CoreId` |
   | `safety::SafetyPin::{kind, safe}: String`, `drive`, `slew`, `pull`: `Option<String>` | `PinKind`, `SafeLevel`, `Option<Drive>`, `Option<Slew>`, `Option<Pull>` |
