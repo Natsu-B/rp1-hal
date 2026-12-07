@@ -359,7 +359,8 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
 | — | ring の `notify = "irq"` で、宣言した core が `host_irq = true` を持たない（RP1 → Linux の割り込みは生産側のコアが鳴らす） | `notify=irq on ring events requires proc1.host_irq = true (the producing core raises rp1:irq)` |
 | — | linux-to-rp1 の ring の `notify = "irq"` で、宣言した core が `doorbell` を持たない（Linux は読み手のコアのドアベルを鳴らす） | `notify=irq on ring down requires proc1.doorbell (Linux raises the reading core's doorbell)` |
 | E1 | `doorbell` のピンを `gpio`・`gpio_irq`・もう一方のコアの `doorbell` にも書く | `GPIO 27 is claimed by both proc1.gpio and proc1.doorbell` |
-| E0 | shm の `kind`・`core`・`direction`・`notify`・`overflow`・`placement`・`writer`・`linux_map`、`services.scmi.core` が取れる値以外（宣言を読む時点で拒否） | ``unknown variant `doorbell`, expected `poll` or `irq` `` |
+| E0 | shm の `kind`・`core`・`direction`・`notify`・`overflow`・`placement`・`writer`・`linux_map`、`services.scmi.core`、`timer`・`wait_timer`・`periodic` のアラーム名、`link_page`、`safety` の `monitor`・`owner`・`kind`・`safe`・`drive`・`slew`・`pull` が取れる値以外（宣言を読む時点で拒否。値は文字列だけ） | ``unknown variant `doorbell`, expected `poll` or `irq` `` / ``proc1.timer: unknown variant `ALARM9`, expected one of `ALARM0`, `ALARM1`, `ALARM2`, `ALARM3` `` |
+| E0 | `stack.proc0` / `stack.proc1` がバイト数（`"2048"`）か KiB（`"4KiB"`）の文字列でない（宣言を読む時点で拒否） | `invalid stack size "4 KiB", expected bytes such as "2048" or KiB such as "4KiB"` |
 | — | shm の名前が重複・形式違反、depth が 2 の冪でない、kind と項目が合わない | `shm 'ctl': 'direction' is only valid for kind = "ring"` |
 | — | Linux → RP1 のリングが共有 SRAM の予算を超える | `shm 'cmds': linux-to-rp1 ring needs 8.0 KiB of shared SRAM, 2.5 KiB left` |
 | — | 型が存在しない、`Message` を実装していない | rustc のエラー（生成コードがその型を参照するため） |

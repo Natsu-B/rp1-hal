@@ -57,6 +57,26 @@ STATIC
   | `rp1_hal::safety::lab::last_trip` | `Safe::last_trip` / `Reporter::last_trip` |
   | — | `rp1_hal::safety::probe::{Probe, period_us, enable, now_us}` |
 
+- **Breaking. STATIC.** The rest of the declaration values are typed the same way: the
+  alarms, the `[safety]` keywords, `stack` and `link_page`. Each serializes to the string it
+  was read from, so the declaration hash, the note and the images are unchanged. A value
+  outside the allowed set is refused when the declaration is read, with the value and the
+  allowed ones in the message (``unknown variant `ALARM9`, expected one of `ALARM0`,
+  `ALARM1`, `ALARM2`, `ALARM3` ``); before, an unknown alarm failed later as an unknown
+  peripheral, and a bad `[safety]` keyword or stack size at validation. `link_page` other than
+  `"16KiB"` is refused when read instead of by `validate`. Values are strings only. Block
+  ownership ids come from the board instance table instead of the name's prefix; the ids are
+  unchanged.
+
+  | Before | After |
+  |---|---|
+  | `metadata::Core::timer: Vec<String>`, `wait_timer: Option<String>` | `Vec<Alarm>`, `Option<Alarm>` (`Alarm::{from_name, number, as_str, hal_type}`) |
+  | `metadata::Periodic::Alarm(String)` | `Periodic::Alarm(Alarm)`; `Core::periodic_alarm() -> Option<Alarm>` |
+  | `metadata::Stack::{proc0, proc1}: String` | `StackSize` (`parse`, `bytes`, `as_str`) |
+  | `metadata::Declaration::link_page: String` | `LinkPage` (`Kib16` only) |
+  | `safety::Safety::{monitor, owner}: String` | `CoreId` |
+  | `safety::SafetyPin::{kind, safe}: String`, `drive`, `slew`, `pull`: `Option<String>` | `PinKind`, `SafeLevel`, `Option<Drive>`, `Option<Slew>`, `Option<Pull>` |
+
 - **Breaking. STATIC.** The build tools read declaration values into types. In rp1-build's
   `metadata`, the `[[shm]]` fields, `services.scmi.core` and `clock.authority` are enums that
   serialize to the same strings, so the declaration hash, the note and the images are
