@@ -78,6 +78,16 @@ def replace_once(text, old, new):
     return text.replace(old, new, 1)
 
 
+def without_rxunder(text):
+    """Run 1 with SM1's RX underflow absent from both clears; the latched, retired and reset rows
+    follow the clear, so only the check that the clear holds exactly that bit fails."""
+    first, rest = text.split("PIO_B_BEGIN run=2", 1)
+    first = first.replace("FDEBUG_CLEAR value=0x200", "FDEBUG_CLEAR value=0x0")
+    first = first.replace("latched=0x1010301 retired=0x1010301", "latched=0x1010101 retired=0x1010101")
+    first = replace_once(first, "target_reset=0x200", "target_reset=0x0")
+    return first + "PIO_B_BEGIN run=2" + rest
+
+
 def drop_first(text, prefix):
     lines = text.splitlines(keepends=True)
     index = next(i for i, line in enumerate(lines) if line.startswith(prefix))
@@ -103,6 +113,8 @@ MUTATIONS = {
         t, "PIO_B_FDEBUG_CLEAR value=0x200\nPIO_B_FDEBUG latched=0x1010301 retired=0x1010301\n",
         "PIO_B_FDEBUG latched=0x1010301 retired=0x1010301\nPIO_B_FDEBUG_CLEAR value=0x200\n"),
     "FDEBUG_END neighbor": lambda t: replace_once(t, "neighbor_reset=0x0", "neighbor_reset=0x200"),
+    "FDEBUG clear without SM1 RXUNDER": without_rxunder,
+    "FDEBUG_END target": lambda t: replace_once(t, "target_reset=0x200", "target_reset=0x0"),
     "echo": lambda t: replace_once(t, "word=21", "word=20"),
     "FIFO count": lambda t: replace_once(t, "split=34 tx=33", "split=33 tx=34"),
     "FIFO join": lambda t: replace_once(t, "tx_16=33", "tx_16=32"),
@@ -160,6 +172,8 @@ REJECTED_BY = {
     "FDEBUG latched": "FDEBUG latched/retired",
     "FDEBUG order": "FDEBUG row order",
     "FDEBUG_END neighbor": "neighbor_reset",
+    "FDEBUG clear without SM1 RXUNDER": "run 1: cleared FDEBUG holds only SM1 RXUNDER",
+    "FDEBUG_END target": "run 1: FDEBUG_END target_reset",
     "echo": "ECHO word",
     "FIFO count": "FIFO lifecycle counts",
     "FIFO join": "FIFO lifecycle counts",
