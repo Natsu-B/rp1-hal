@@ -3,13 +3,13 @@
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).parent / "dma-irq-parity"))
-import stack_bound
-from stack_bound import Program, Unbounded
+import labverify
+
+stack_bound = labverify.load(Path(__file__).parent / "dma-irq-parity" / "stack_bound.py")
+Program, Unbounded = stack_bound.Program, stack_bound.Unbounded
 
 ROOT, TARGET = 0x2000_1000, 0x2000_2000
 # A wake slot that holds the target.

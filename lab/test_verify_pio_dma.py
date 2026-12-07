@@ -1,21 +1,13 @@
 import contextlib
-import importlib.util
 import io
 from pathlib import Path
-import sys
 import unittest
 
 
-spec = importlib.util.spec_from_file_location(
-    "verify_pio_dma", Path(__file__).parent / "pio-dma-parity" / "verify.py"
-)
-verifier = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(verifier)
+import labverify
 
-sys.path.insert(0, str(Path(__file__).parent / "pio-dma-parity"))
-spec = importlib.util.spec_from_file_location("verify_tx", Path(sys.path[0]) / "verify-tx.py")
-tx_verifier = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tx_verifier)
+verifier = labverify.load(Path(__file__).parent / "pio-dma-parity" / "verify.py", "verify_pio_dma")
+tx_verifier = labverify.load(Path(__file__).parent / "pio-dma-parity" / "verify-tx.py")
 
 
 def fixture():

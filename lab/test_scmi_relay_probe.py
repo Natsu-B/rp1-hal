@@ -10,9 +10,10 @@ import unittest
 from pathlib import Path
 
 LAB = Path(__file__).parent / "scmi-relay-probe"
-sys.path.insert(0, str(LAB))
-import classify as c  # noqa: E402
-import static_check as s  # noqa: E402
+import labverify
+
+c = labverify.load(LAB / "classify.py")
+s = labverify.load(LAB / "static_check.py")
 
 NONCE = "1a2b3c4d"
 BANKS = (

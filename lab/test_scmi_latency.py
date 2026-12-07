@@ -11,9 +11,10 @@ from pathlib import Path
 from unittest import mock
 
 LAB = Path(__file__).parent / "scmi-latency"
-sys.path.insert(0, str(LAB))
-import analyse as a  # noqa: E402
-import collect  # noqa: E402
+import labverify
+
+collect = labverify.load(LAB / "collect.py")
+a = collect.analyse  # the module collect.py reads its layout from
 
 NONCE = "1a2b3c4d"
 STAMP = 8
