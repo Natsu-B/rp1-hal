@@ -18,14 +18,19 @@ for boot in map(Path, sys.argv[1:]):
     ]
     for instance in (2, 5):
         rows = [row for row in records if int(row["instance"]) == instance]
-        assert sorted(int(row["offset"]) for row in rows) == list(PHASES)
+        offsets = sorted(int(row["offset"]) for row in rows)
+        assert offsets == list(PHASES), f"{boot.name} SPI{instance}: launch offsets {offsets}"
         for row in rows:
-            assert int(row["n"]) == TRIALS
-            assert len(ints(row, "cycles")) == BINS and sum(ints(row, "cycles")) == TRIALS
-            assert len(ints(row, "phase")) == len(PHASES) and sum(ints(row, "phase")) == TRIALS
-            assert 0 <= int(row["late"]) <= int(row["compared"]) <= TRIALS
+            assert int(row["n"]) == TRIALS, f"{boot.name} SPI{instance}: trials {row}"
+            assert len(ints(row, "cycles")) == BINS and sum(ints(row, "cycles")) == TRIALS, \
+                f"{boot.name} SPI{instance}: cycle bins {row}"
+            assert len(ints(row, "phase")) == len(PHASES) and sum(ints(row, "phase")) == TRIALS, \
+                f"{boot.name} SPI{instance}: BUSY phase bins {row}"
+            assert 0 <= int(row["late"]) <= int(row["compared"]) <= TRIALS, \
+                f"{boot.name} SPI{instance}: late or compared count {row}"
         launch = [sum(bucket) for bucket in zip(*(ints(row, "launch") for row in rows), strict=True)]
-        assert len(launch) == len(PHASES) and sum(launch) == TRIALS * len(PHASES)
+        assert len(launch) == len(PHASES) and sum(launch) == TRIALS * len(PHASES), \
+            f"{boot.name} SPI{instance}: launch phase bins {launch}"
         phase = [sum(bucket) for bucket in zip(*(ints(row, "phase") for row in rows), strict=True)]
         cycles = [sum(bucket) for bucket in zip(*(ints(row, "cycles") for row in rows), strict=True)]
         earliest = min(int(row["min"]) for row in rows)
