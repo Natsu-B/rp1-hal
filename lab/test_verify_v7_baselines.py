@@ -53,11 +53,11 @@ def pwm_capture():
     return captures
 
 
-def link_capture(mode):
-    """(console, samples, uart) of a passing link run."""
+def link_capture(mode, rtt=None):
+    """(console, samples, uart) of a passing link run, or of one with the given RPC round trips."""
     value = int(RUN, 16) & 0xffffff
     woken = 1 if mode == "irq" else 0
-    rtt = [10_000 + seq % 100 for seq in range(5000)]
+    rtt = rtt or [10_000 + seq % 100 for seq in range(5000)]
     lines = [f"MOTOR_LINK_START run={RUN} mode={mode}", "MOTOR_LINK_READY generation=1"]
     lines += [f"MOTOR_LINK_SAMPLE endpoint=rpc seq={seq} tx={value + seq:08x} rx={value + seq:08x} "
               f"ns={rtt[seq]} woken={woken}" for seq in range(5000)]
@@ -122,6 +122,20 @@ def slow_timebase(obs):
         edge[0] = (origin + (edge[0] - origin) % U32 * 81 // 80) % U32
 
 
+def late_deadline(capture):
+    """Deadline 7 entered 51 us late, all its stamps moving with it: the summary, the marker and
+    its observed edge agree, so only the 50 us lateness bound is broken."""
+    shift = FIRST + 7 * 1000 + 51 - (FIRST + 7 * 1000 + 7 % 5)
+    uart, raw, obs = capture
+    raw = bytearray(raw)
+    offset = 32 + 24 * 7
+    stamps = struct.unpack_from("<5I", raw, offset)
+    struct.pack_into("<5I", raw, offset, *((stamp + shift) % U32 for stamp in stamps))
+    obs = copy.deepcopy(obs)
+    obs["edges"][7][0] = (obs["edges"][7][0] + shift * 80) % U32
+    return uart.replace("late_max_us=4", "late_max_us=51", 1), bytes(raw), obs
+
+
 def drop_edge(obs):
     del obs["edges"][500]
     obs["state"]["count"] -= 1
@@ -137,7 +151,7 @@ ALARM_MUTATIONS = {
     "truncated trace": lambda c: (c[0], c[1][:-24], c[2]),
     "stack sentinel": text_edit(0, "stack_free=512", "stack_free=0"),
     "run length": text_edit(0, "elapsed_us=99999100", "elapsed_us=120000001"),
-    "late deadline": raw_record(7, 0, FIRST + 7 * 1000 + 51),
+    "late deadline": late_deadline,
     "timestamps out of order": raw_record(7, 2, FIRST + 7 * 1000 + 7 % 5),
     "mask state": raw_record(7, 5, 0x41 << 9),
     "summary differs from the trace": text_edit(0, "late_max_us=4", "late_max_us=5"),
@@ -222,6 +236,11 @@ LINK_MUTATIONS = {
     "malformed end": text_edit(1, "extra=0", "extra=1"),
     "run length": lambda c: tuple(part.replace("elapsed_ms=3000", "elapsed_ms=60000") for part in c),
     "RTT summary": text_edit(0, "p50_ns=10049", "p50_ns=10050"),
+    # Consistent captures whose raw samples and summary cross one IRQ round-trip limit each.
+    "IRQ p99 above 100 us": lambda c: link_capture(
+        "irq", [100_001 + seq % 100 if seq >= 4949 else 10_000 + seq % 100 for seq in range(5000)]),
+    "IRQ maximum above 1 ms": lambda c: link_capture(
+        "irq", [1_000_001 if seq == 0 else 10_000 + seq % 100 for seq in range(5000)]),
 }
 LINK_REJECTED_BY = {
     "missing start": "MOTOR_LINK_START: expected one line, got 0",
@@ -236,6 +255,8 @@ LINK_REJECTED_BY = {
     "malformed end": "malformed raw end",
     "run length": "run length",
     "RTT summary": "RTT summary disagrees with raw samples",
+    "IRQ p99 above 100 us": "IRQ RTT bounds",
+    "IRQ maximum above 1 ms": "IRQ RTT bounds",
 }
 
 
