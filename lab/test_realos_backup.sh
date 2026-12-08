@@ -189,19 +189,43 @@ uio_fixture() { # uio_fixture <dir>: a minimal root with account files
     printf 'root:x:0:0:root:/root:/bin/sh\npi:x:1000:1000::/nonexistent:/bin/sh\n' > "$ROOTFS/etc/passwd"
     printf 'SYS_GID_MIN 100\nSYS_GID_MAX 999\n' > "$ROOTFS/etc/login.defs"
     chmod 0640 "$ROOTFS/etc/gshadow"
-    touch -d '2020-01-02 03:04:05' "$ROOTFS"/etc/{group,gshadow}
-    stat -c '%n %a %u %g %Y %s' "$ROOTFS"/etc/{group,gshadow} > "$1/accounts.before"
-    sha256sum "$ROOTFS"/etc/{group,gshadow} >> "$1/accounts.before"
+    touch -d '2020-01-02 03:04:05.123456789' "$ROOTFS"/etc/{group,gshadow}
 }
-accounts() { stat -c '%n %a %u %g %Y %s' "$ROOTFS"/etc/{group,gshadow}; sha256sum "$ROOTFS"/etc/{group,gshadow}; }
+accounts() { # stat to the nanosecond and sha256 of the account files and the rules (absent ones listed)
+    local f
+    for f in etc/group etc/gshadow etc/.group.rp1-new etc/.gshadow.rp1-new etc/udev/rules.d/70-rp1.rules; do
+        if [[ -e $ROOTFS/$f ]]; then
+            stat -c '%n %a %u %g %y %s' "$ROOTFS/$f"
+            sha256sum < "$ROOTFS/$f"
+        else
+            echo "absent $f"
+        fi
+    done
+    [[ -e $ROOTFS/etc/udev ]] && echo "etc/udev present" || echo "etc/udev absent"
+}
+untouched() { # nothing was written: no backup, no rules, same account files
+    [[ ! -e $BACKUP_DIR ]]
+    diff "$1" <(accounts)
+}
 rules=$test_dir/70-rp1.rules
 printf '%s\n' 'SUBSYSTEM=="uio", ATTR{name}=="rp1:*", GROUP="rp1", MODE="0660"' \
     'SUBSYSTEM=="uio", ATTR{name}=="rp1:header", MODE="0440"' > "$rules"
+rules_named() { # rules_named <group>: a rules file for another group
+    sed "s/GROUP=\"rp1\"/GROUP=\"$1\"/" "$rules" > "$test_dir/rules-$1"
+    printf '%s\n' "$test_dir/rules-$1"
+}
+
 uio_fixture "$test_dir/uio"
+before=$test_dir/uio/accounts.before
+accounts > "$before"
+# Refusals before any write.
 reject env UIO_USER=pi bash "$here/realos/prepare-rootfs.sh"
 printf 'SUBSYSTEM=="uio", MODE="0660"\n' > "$test_dir/nogroup.rules"
 reject env UIO_RULES="$test_dir/nogroup.rules" bash "$here/realos/prepare-rootfs.sh"
-[[ ! -e $BACKUP_DIR ]]
+reject env UIO_RULES="$(rules_named Bad-Name)" bash "$here/realos/prepare-rootfs.sh"
+grep -q 'invalid group name' "$test_dir/error.log"
+untouched "$before"
+
 UIO_RULES=$rules UIO_USER=pi prepare > "$test_dir/uio.log"
 cmp "$rules" "$ROOTFS/etc/udev/rules.d/70-rp1.rules"
 [[ $(stat -c %a "$ROOTFS/etc/udev/rules.d/70-rp1.rules") == 644 ]]
@@ -210,26 +234,88 @@ grep -Fxq 'rp1:x:999:pi' "$ROOTFS/etc/group"
 grep -Fxq 'rp1:!::pi' "$ROOTFS/etc/gshadow"
 grep -Fxq 'gpio:x:997:pi' "$ROOTFS/etc/group"
 [[ $(stat -c %a "$ROOTFS/etc/gshadow") == 640 && ! -e $ROOTFS/etc/group.orig-realos ]]
-cp "$ROOTFS/etc/group" "$test_dir/group.prepared"
-# A retry with the same options changes nothing and keeps the backup.
+[[ ! -e $ROOTFS/etc/.group.rp1-new && ! -e $ROOTFS/etc/.gshadow.rp1-new ]]
+accounts > "$test_dir/uio/accounts.prepared"
+# A retry with the same options leaves the account files alone (the rules file is installed
+# again like every installed file); other options need --restore first.
 UIO_RULES=$rules UIO_USER=pi prepare > "$test_dir/uio-retry.log"
-cmp "$ROOTFS/etc/group" "$test_dir/group.prepared"
+diff <(grep -v 70-rp1 "$test_dir/uio/accounts.prepared") <(accounts | grep -v 70-rp1)
 grep -q 'group rp1 exists' "$test_dir/uio-retry.log"
-reject prepare
-grep -q 'root paths changed' "$test_dir/error.log"
+for change in "UIO_RULES=$rules UIO_USER=root" "UIO_RULES=$rules" "UIO_RULES=$(rules_named other)" ""; do
+    reject env $change bash "$here/realos/prepare-rootfs.sh"
+    grep -q 'root paths or settings changed' "$test_dir/error.log"
+done
+diff <(grep -v 70-rp1 "$test_dir/uio/accounts.prepared") <(accounts | grep -v 70-rp1)
+# Guest-style edits after preparation: an account change, a same-second mtime change.
+printf 'guest:x:1001:\n' >> "$ROOTFS/etc/group"
+touch -d '2020-01-02 03:04:05.5' "$ROOTFS/etc/gshadow"
 prepare --restore
-[[ ! -e $ROOTFS/etc/udev ]]
-diff "$test_dir/uio/accounts.before" <(accounts)
+diff "$before" <(accounts)
 
-# A user the root does not have is reported, not created; an existing group keeps its ID.
+# A run stopped between the two renames: etc/group published, etc/gshadow still staged.
+UIO_RULES=$rules UIO_USER=pi prepare > /dev/null
+cp -a "$ROOTFS/etc/gshadow" "$ROOTFS/etc/.gshadow.rp1-new"
+cp -a "$BACKUP_DIR/root/etc/gshadow" "$ROOTFS/etc/gshadow"
+prepare --restore
+diff "$before" <(accounts)
+
+# Absent gshadow stays absent and is recorded: one created later is removed on restore.
+# A rules file that existed is restored.
+export BACKUP_DIR=$test_dir/uio/backup-2
+rm "$ROOTFS/etc/gshadow"
+mkdir -p "$ROOTFS/etc/udev/rules.d"
+printf 'prior rules\n' > "$ROOTFS/etc/udev/rules.d/70-rp1.rules"
+accounts > "$before"
+UIO_RULES=$rules UIO_USER=pi prepare > /dev/null
+[[ ! -e $ROOTFS/etc/gshadow ]] && grep -Fxq 'rp1:x:999:pi' "$ROOTFS/etc/group"
+printf 'guest:!::\n' > "$ROOTFS/etc/gshadow"
+prepare --restore
+diff "$before" <(accounts)
+[[ $(cat "$ROOTFS/etc/udev/rules.d/70-rp1.rules") == 'prior rules' ]]
+
+# Account files that are links or unusable are refused before any write.
+uio_fixture "$test_dir/uio-bad"
+for case in gshadow-link passwd-link defs-link malformed duplicate; do
+    cp -a "$ROOTFS/etc" "$test_dir/uio-bad/etc.saved"
+    case $case in
+        gshadow-link) mv "$ROOTFS/etc/gshadow" "$test_dir/uio-bad/gshadow"; ln -s "$test_dir/uio-bad/gshadow" "$ROOTFS/etc/gshadow" ;;
+        passwd-link) rm "$ROOTFS/etc/passwd"; ln -s /etc/passwd "$ROOTFS/etc/passwd" ;;
+        defs-link) rm "$ROOTFS/etc/login.defs"; ln -s /etc/login.defs "$ROOTFS/etc/login.defs" ;;
+        malformed) printf 'rp1:!:\n' >> "$ROOTFS/etc/gshadow" ;;
+        duplicate) printf 'rp1:x:5:\nrp1:x:6:\n' >> "$ROOTFS/etc/group" ;;
+    esac
+    accounts > "$test_dir/uio-bad/before"
+    reject env UIO_RULES="$rules" UIO_USER=pi bash "$here/realos/prepare-rootfs.sh"
+    untouched "$test_dir/uio-bad/before"
+    rm -rf "$ROOTFS/etc"; mv "$test_dir/uio-bad/etc.saved" "$ROOTFS/etc"
+done
+
+# GID policy: no SYS_GID_MAX means GID_MIN - 1; the default floor is 101.
+uio_fixture "$test_dir/uio-gid"
+printf 'GID_MIN 500\n' > "$ROOTFS/etc/login.defs"
+printf 'top:x:499:\n' >> "$ROOTFS/etc/group"
+UIO_RULES=$rules prepare > /dev/null
+grep -Fxq 'rp1:x:498:' "$ROOTFS/etc/group"
+prepare --restore
+export BACKUP_DIR=$test_dir/uio-gid/backup-2
+printf 'GID_MIN 103\n' > "$ROOTFS/etc/login.defs"
+printf 'a:x:101:\nb:x:102:\n' >> "$ROOTFS/etc/group"
+accounts > "$test_dir/uio-gid/before"
+reject env UIO_RULES="$rules" bash "$here/realos/prepare-rootfs.sh"
+grep -q 'no free system group ID in 101..102' "$test_dir/error.log"
+untouched "$test_dir/uio-gid/before"
+
+# A user the root does not have is reported, not created; an existing group keeps its ID, and
+# its missing gshadow row starts from its final member list. A name rp1-build allows starting
+# with a digit is accepted.
 uio_fixture "$test_dir/uio-existing"
-printf 'rp1:x:500:\n' >> "$ROOTFS/etc/group"
+printf '1abc:x:500:pi\n' >> "$ROOTFS/etc/group"
 touch -d '2020-01-02 03:04:05' "$ROOTFS/etc/group"
 accounts > "$test_dir/uio-existing/accounts.before"
-UIO_RULES=$rules UIO_USER=ghost prepare > "$test_dir/uio-ghost.log"
-grep -Fq 'on the target, as root: usermod -aG rp1 ghost' "$test_dir/uio-ghost.log"
-grep -Fxq 'rp1:x:500:' "$ROOTFS/etc/group"
-grep -Fxq 'rp1:!::' "$ROOTFS/etc/gshadow"
+UIO_RULES=$(rules_named 1abc) UIO_USER=ghost prepare > "$test_dir/uio-ghost.log"
+grep -Fq 'on the target, as root: usermod -aG 1abc ghost' "$test_dir/uio-ghost.log"
+grep -Fxq '1abc:x:500:pi' "$ROOTFS/etc/group"
+grep -Fxq '1abc:!::pi' "$ROOTFS/etc/gshadow"
 if grep -q ghost "$ROOTFS/etc/group" "$ROOTFS/etc/gshadow" "$ROOTFS/etc/passwd"; then exit 1; fi
 prepare --restore
 diff "$test_dir/uio-existing/accounts.before" <(accounts)

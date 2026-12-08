@@ -15,7 +15,8 @@
 #           install it as etc/udev/rules.d/70-rp1.rules and add the group it names to etc/group
 #           (and etc/gshadow) unless present. UIO_USER (with UIO_RULES): add this user of the
 #           root's etc/passwd to that group; for a user the root does not have, print the command.
-#           Off by default: the root console logs in as root, which needs no rules.
+#           Off by default: the root console logs in as root, which needs no rules. The backup
+#           records the rules digest, group and user; change them only after --restore.
 set -euo pipefail
 root=$(realpath -e -- "${ROOTFS:?set ROOTFS to the root file system copy}")
 if [[ $root -ef / ]]; then
@@ -80,15 +81,26 @@ fi
 for f in "${modules[@]}" "${clients[@]}"; do
     [[ -f $f ]] || { echo "not a file: $f" >&2; exit 1; }
 done
+settings=()
 uio_rules=${UIO_RULES:-}
 uio_user=${UIO_USER:-}
 uio_group=
 if [[ -n $uio_rules ]]; then
     [[ -f $uio_rules ]] || { echo "UIO_RULES is not a file: $uio_rules" >&2; exit 1; }
-    # rp1-build quotes the declaration's uio_group as GROUP="<[a-z0-9_]+>" on one line.
-    uio_group=$(sed -n 's/.*GROUP="\([a-z0-9_]*\)".*/\1/p' "$uio_rules" | sort -u)
-    [[ $uio_group =~ ^[a-z0-9_]+$ ]] || { echo "UIO_RULES names no single group" >&2; exit 1; }
-    [[ -f $root/etc/group && ! -L $root/etc/group ]] || { echo "etc/group must be a regular file" >&2; exit 1; }
+    # rp1-build quotes the declaration's uio_group as GROUP="<name>"; rootfs-group.py checks the name.
+    uio_group=$(sed -n 's/.*GROUP="\([^"]*\)".*/\1/p' "$uio_rules" | sort -u)
+    [[ -n $uio_group && $uio_group != *$'\n'* ]] || { echo "UIO_RULES names no single group" >&2; exit 1; }
+    rules_dest=$root/etc/udev/rules.d/70-rp1.rules
+    for d in "$root/etc/udev" "$root/etc/udev/rules.d"; do
+        [[ ! -L $d && ( ! -e $d || -d $d ) ]] || { echo "${d#"$root"/} must be a directory, not a link" >&2; exit 1; }
+    done
+    [[ ! -L $rules_dest && ( ! -e $rules_dest || -f $rules_dest ) ]] ||
+        { echo "etc/udev/rules.d/70-rp1.rules must be a regular file" >&2; exit 1; }
+    # Validate the account files, group name, ID range and user before anything is written.
+    python3 "$here/rootfs-group.py" check "$root" "$uio_group" ${uio_user:+"$uio_user"} > /dev/null
+    rules_sha256=$(sha256sum < "$uio_rules")
+    settings+=("--setting=uio_rules_sha256=${rules_sha256%% *}" "--setting=uio_group=$uio_group"
+        "--setting=uio_user=$uio_user")
 elif [[ -n $uio_user ]]; then
     echo "UIO_USER needs UIO_RULES" >&2
     exit 1
@@ -245,16 +257,17 @@ clk-scmi"
 }
 
 prepare_group() { # the group of the UIO rules, and UIO_USER in it, in etc/group and etc/gshadow
+    # gshadow is saved even when absent, and so are the staging names of rootfs-group.py:
+    # --restore also covers a run stopped between its two renames.
     if (( planning )); then
-        scope+=(etc/group)
-        if [[ -f $root/etc/gshadow ]]; then scope+=(etc/gshadow); fi
+        scope+=(etc/group etc/gshadow etc/.group.rp1-new etc/.gshadow.rp1-new)
         return
     fi
-    python3 "$here/rootfs-group.py" "$root" "$uio_group" ${uio_user:+"$uio_user"}
+    python3 "$here/rootfs-group.py" apply "$root" "$uio_group" ${uio_user:+"$uio_user"}
 }
 
 prepare
-python3 "$here/rootfs-backup.py" save "$root" "$tftp" "$backup" "$conf" "${scope[@]}"
+python3 "$here/rootfs-backup.py" save "$root" "$tftp" "$backup" "$conf" "${settings[@]}" "${scope[@]}"
 planning=0
 prepare
 echo "prepare-rootfs done ($release)"

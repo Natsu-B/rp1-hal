@@ -33,11 +33,20 @@ it waits for `eth0`.
   `TFTP_DIR` to restore and verify them. Use a disposable copy to discard unrelated
   writes made by the running target.
 - STATIC: `UIO_RULES` takes the `70-rp1.rules` that `cargo rp1 build` names. The helper installs it
-  as `etc/udev/rules.d/70-rp1.rules` and adds the group it names to `etc/group` and `etc/gshadow`
-  (the highest free system ID, as `groupadd -r`) unless the group exists. `UIO_USER` adds that
-  user to the group if the root's `etc/passwd` has it; otherwise it prints the `usermod` command
-  for the target. Both files are saved like the other managed paths, so `--restore` removes the
-  rules and the group again. It is off by default because the root console logs in as root.
+  as `etc/udev/rules.d/70-rp1.rules` and adds the group it names to `etc/group` and, if the root
+  has one, `etc/gshadow` (the highest free ID of `SYS_GID_MIN`..`SYS_GID_MAX` of the root's
+  `etc/login.defs`, defaults 101 and `GID_MIN - 1`, as `groupadd -r`) unless the group exists.
+  `UIO_USER` adds that user to the group if the root's `etc/passwd` has it; otherwise it prints
+  the `usermod` command for the target. The group name, the account files (regular files, never
+  links), the ID range and the user are checked before anything is written. The backup records
+  the rules digest, group and user; a retry with other values is refused until `--restore`.
+  It is off by default because the root console logs in as root.
+- `--restore` with `UIO_RULES` overwrites exactly `etc/group`, `etc/gshadow`,
+  `etc/udev/rules.d/70-rp1.rules` and the staging names `etc/.group.rp1-new` and
+  `etc/.gshadow.rp1-new` with their saved state: a file that existed is restored (content, mode,
+  owner, extended attributes, modification time to the nanosecond), one that did not exist is
+  removed. Changes the target made to these paths after preparation are lost. Other account
+  files such as `etc/passwd` or `etc/group-` are not saved and stay as they are.
 - STATIC (host tests only; not run on hardware): `build-standalone-initramfs.sh` writes a gzip
   newc archive with owner 0:0, sorted names and a fixed time, so the same inputs give the same
   bytes. Its `/init` loads `rp1-mailbox`, `scmi-core`, `scmi-module`, `scmi_transport_mailbox`,

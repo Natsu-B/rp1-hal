@@ -67,7 +67,9 @@ def sync(src, dst, paths=None, verify=False):
     command = ["rsync", "-aHAX", "--numeric-ids", "--checksum", "--delete", "--force"]
     names = None
     if paths is not None:
-        command += ["-r", "--relative", "--no-implied-dirs", "--from0", "--files-from=-"]
+        # Root paths: compare and restore modification times to the nanosecond.
+        command += ["-r", "--relative", "--no-implied-dirs", "--from0", "--files-from=-",
+                    "--modify-window=-1"]
         names = b"".join(os.fsencode(name) + b"\0" for name in paths)
     if verify:
         command += ["--dry-run", "--itemize-changes"]
@@ -94,13 +96,18 @@ def verify_backup(backup, identity):
 
 
 def save(root, tftp, backup, identity, new_tree, paths):
+    settings = sorted(p.removeprefix("--setting=") for p in paths if p.startswith("--setting="))
+    paths = [p for p in paths if not p.startswith("--setting=")]
     tree = physical(root, new_tree)
     files = {physical(root, name) for name in paths}
     plan = {"files": sorted(files), "new_tree": tree}
+    if settings:
+        # Options whose effect the paths alone do not show (UIO rules digest, group, user).
+        plan["settings"] = settings
     if backup.exists():
         manifest = verify_backup(backup, identity)
         if manifest["plan"] != plan:
-            raise ValueError("root paths changed; restore this backup before starting a new one")
+            raise ValueError("root paths or settings changed; restore this backup before starting a new one")
         return
 
     paths = {Path(name) for name in files}
