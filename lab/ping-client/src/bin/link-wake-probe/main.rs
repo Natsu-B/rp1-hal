@@ -92,8 +92,8 @@ fn run(plan: Plan) -> Result<()> {
     let link = LinkWords::open()?;
     let monitor = Monitor::open()?;
     let start = interrupts::read()?;
-    let irq = IrqEvents::open()?;
-    let at_open = irq.count_until(Instant::now() + plan.wait)?;
+    let mut irq = IrqEvents::open()?;
+    let at_open = irq.count_until(Instant::now() + plan.wait)?.events;
     println!(
         "LINK_WAKE_OPEN cmd0={} cmd1={} vector={} irq={at_open} {}",
         link.read(COMMAND[0])?,
@@ -107,7 +107,7 @@ fn run(plan: Plan) -> Result<()> {
         link.write(COMMAND[index], command)?;
         let readback = link.read(COMMAND[index])?;
         Force::open(core, FORCE_PIN + core)?.ring();
-        let count = irq.count_until(Instant::now() + plan.wait)?;
+        let count = irq.count_until(Instant::now() + plan.wait)?.events;
         total += count;
         println!(
             "LINK_WAKE_CMD core={core} command={command} readback={readback} irq={count} vector={} {}",
