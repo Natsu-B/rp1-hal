@@ -153,7 +153,11 @@ T   payload 8 バイト境界に 0 埋め
   書き手は `head` が 0 に回ったとき、`head` の後に barrier を挟んで `head_hi` を書く。読み手は `head_hi` → barrier → `head` の順に読むので、
   新しい `head_hi` を見たなら `head` も新しい。ずれ得るのは「`head` だけ新しい」場合で、そのとき差は負になり、空（古い `head` と同じ扱い）とみなす。
   `Lost` の件数が `u32::MAX` を超える場合は分けて返す（合計は正確）。`reject` は書き手が `tail` で止まるので上位語を使わない（常に 0）。
-  スロットの flags と seq を barrier を挟んでコピーの前後に読み、flags=0・seq=tail・len が両方一致した場合だけ返す。
+  コピーの前に seq と flags を読み、コピーの後は flags → barrier → seq の順に読み直して、flags=0・seq=tail・len が両方一致した場合だけ返す。
+  読み直しの順序に意味がある: 書き手の最後の store は flags を 0 に戻す store で、その前に payload と seq を書く。
+  コピーが新しい payload を 1 語でも見たなら、読み直しの flags は `BUSY` か、0 なら次に読む seq はもう新しい。
+  seq を先に読むと、その後に書き手が seq と flags を書き終えた場合に、古い seq と 0 の flags の組み合わせで混ざった payload を受理してしまう
+  （ホスト試験 `overwrite_pop_never_returns_a_torn_payload` が書き手の store と読み手の load のすべての交互順を確かめる。STATIC）。
   `pop` は 1 回で終わり、待たない（1 回の仕事量は一定）。それ以外の場合は、見たヘッダーの後に barrier を挟んで `head` を読み直し、その値で決める:
   - 読み直した `head` で `head-tail > depth` なら、スロットの seq を見ずに上と同じ一括の `Lost` にする（読み手が長く止まっていた間に
     seq の 32 bit が意味を失っている場合も、件数は新しい `head` から数える）。

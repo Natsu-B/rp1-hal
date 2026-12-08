@@ -34,6 +34,17 @@ STATIC
   `Budget::hot` (`hot_exits::Limits`). Across the CI firmware rows (STATIC, 2026-12-09) no row
   changes its result and none needs a new limit.
 
+- **STATIC.** Fix: an overwrite ring's reader could return a payload that mixed two messages.
+  After the copy it read the slot's `seq` and then its length word. A writer that lapped the
+  reader during the copy could store its new `seq` and the plain length between those two loads,
+  so the old `seq` and the new length matched the first sample. The reader now reads the length
+  word, then `seq`, with a barrier between: the writer stores `seq` before it clears `BUSY`, so a
+  copy that saw new payload sees `BUSY` or the new `seq` (`Lost(1)`). A host test runs every
+  interleaving of the writer's stores with one `pop`, for 32- and 64-bit copies on either side.
+  Overwrite rings are read on Linux (`rp1_linux::RingRx`), so Linux clients that read them must
+  be rebuilt. The hardware gates pass unchanged with the fix (HW · 2026-12-09); none of them
+  reads an overwrite ring while the writer laps it, so the fix itself rests on the host test.
+
 - **STATIC.** Fix: rp1-linux's mapped word accessors checked `offset + 4 <= len`, which wraps
   for the largest aligned offsets in a release build and let them reach the pointer arithmetic.
   They now check `offset <= len - 4`; only that assertion changed.

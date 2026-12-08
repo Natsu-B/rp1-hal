@@ -471,8 +471,15 @@ impl<T: Message> RingRx<T> {
         }
         barrier();
         let value = unsafe { read_value::<T>(slot.wrapping_add(8)) };
+        // Re-read the length word, then `seq`. A writer that reaches this slot stores
+        // `BUSY | len` before its payload and `seq` before the plain length, with barriers
+        // between, so a copy that saw any new payload sees `BUSY` here, or the plain length and
+        // then the new `seq`. Read in the other order, `seq` can still be old while the length
+        // already is the new one.
         barrier();
-        let again = unsafe { (ld(slot, 0), ld(slot, 4)) };
+        let word = unsafe { ld(slot, 4) };
+        barrier();
+        let again = (unsafe { ld(slot, 0) }, word);
         if again != header {
             return self.reconcile(again, seen);
         }

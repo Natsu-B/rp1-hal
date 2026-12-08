@@ -315,3 +315,171 @@ fn overwrite_torn_head_reads_as_empty() {
     assert_eq!(rx.pop(), Ok(None));
     assert_eq!(rx.available(), 0);
 }
+
+/// Records the stores of a writer instead of performing them; loads read memory.
+struct Recorder {
+    base: usize,
+    stores: vec::Vec<(usize, usize, u64)>,
+    is_32_bit: bool,
+}
+impl Bus for Recorder {
+    fn load(&mut self, addr: usize, size: usize) -> u64 {
+        unsafe { raw_load(addr, size) }
+    }
+    fn store(&mut self, addr: usize, size: usize, value: u64) {
+        self.stores.push((addr - self.base, size, value));
+    }
+    fn barrier(&mut self) {}
+    fn is_32_bit(&self) -> bool {
+        self.is_32_bit
+    }
+}
+
+/// Applies the first `cut[j]` of `stores` (in order) just before the reader's `j`th load.
+struct Interleave {
+    base: usize,
+    stores: vec::Vec<(usize, usize, u64)>,
+    cut: vec::Vec<usize>,
+    loads: usize,
+    done: usize,
+    is_32_bit: bool,
+}
+impl Interleave {
+    fn apply(&mut self, upto: usize) {
+        while self.done < upto.min(self.stores.len()) {
+            let (offset, size, value) = self.stores[self.done];
+            unsafe { raw_store(self.base + offset, size, value) };
+            self.done += 1;
+        }
+    }
+}
+impl Bus for Interleave {
+    fn load(&mut self, addr: usize, size: usize) -> u64 {
+        let upto = self.cut.get(self.loads).copied().unwrap_or(self.done);
+        self.apply(upto);
+        self.loads += 1;
+        unsafe { raw_load(addr, size) }
+    }
+    fn store(&mut self, addr: usize, size: usize, value: u64) {
+        unsafe { raw_store(addr, size, value) }
+    }
+    fn barrier(&mut self) {}
+    fn is_32_bit(&self) -> bool {
+        self.is_32_bit
+    }
+}
+unsafe fn raw_load(addr: usize, size: usize) -> u64 {
+    unsafe {
+        match size {
+            4 => u64::from(core::ptr::read_volatile(addr as *const u32)),
+            _ => core::ptr::read_volatile(addr as *const u64),
+        }
+    }
+}
+unsafe fn raw_store(addr: usize, size: usize, value: u64) {
+    unsafe {
+        match size {
+            4 => core::ptr::write_volatile(addr as *mut u32, value as u32),
+            _ => core::ptr::write_volatile(addr as *mut u64, value),
+        }
+    }
+}
+
+type Pair = [u64; 2];
+const PAIR_SLOT: usize = 8 + 16;
+const PAIR_LEN: usize = CONTROL_SIZE + 4 * PAIR_SLOT;
+
+/// A full depth-4 ring of `Pair`s (`[i, i + 100]` for index `i`) with `head = 14`, `tail = 10`:
+/// the next push (index 14) takes the slot of index 10.
+fn full_pair_ring(d: *mut u8, c: *mut u8) -> (RingTx<Pair>, RingRx<Pair>) {
+    let mut tx =
+        unsafe { RingTx::<Pair>::attach(d, PAIR_LEN, c, 128, 4, Overflow::Overwrite) }.unwrap();
+    let mut rx =
+        unsafe { RingRx::<Pair>::attach(d, PAIR_LEN, c, 128, 4, Overflow::Overwrite) }.unwrap();
+    for i in 0..14u64 {
+        tx.push(&[i, i + 100]).unwrap();
+    }
+    while rx.tail() != 10 {
+        let _ = rx.pop();
+    }
+    (tx, rx)
+}
+
+/// Every split `cut` of `stores` over `loads` loads, as the non-decreasing counts of stores
+/// done before each load.
+fn every_cut(
+    stores: usize,
+    loads: usize,
+    cut: &mut vec::Vec<usize>,
+    each: &mut dyn FnMut(&[usize]),
+) {
+    if cut.len() == loads {
+        return each(cut);
+    }
+    let from = cut.last().copied().unwrap_or(0);
+    for n in from..=stores {
+        cut.push(n);
+        every_cut(stores, loads, cut, each);
+        cut.pop();
+    }
+}
+
+/// The writer laps a reader that is reading the oldest slot of a full overwrite ring: every
+/// interleaving of the writer's stores for index 14 (as `push` makes them, in its order) with
+/// the loads of one `pop` at `tail = 10`. The reader returns message 10 whole or reports it
+/// lost; it never returns a payload that mixes two messages, and never `Corrupt`. Both copy
+/// widths, for each side.
+#[test]
+fn overwrite_pop_never_returns_a_torn_payload() {
+    for writer_32_bit in [false, true] {
+        for reader_32_bit in [false, true] {
+            let mut data = mem::<PAIR_LEN>();
+            let mut ctrl = mem::<CONTROL_SIZE>();
+            let (d, c) = (data.0.as_mut_ptr(), ctrl.0.as_mut_ptr());
+            let (mut tx, _) = full_pair_ring(d, c);
+            let (data0, ctrl0) = (data.0, ctrl.0);
+            let recorder = Rc::new(RefCell::new(Recorder {
+                base: d as usize,
+                stores: vec::Vec::new(),
+                is_32_bit: writer_32_bit,
+            }));
+            bus::run(&recorder, || tx.push(&[14, 114])).unwrap();
+            let stores = recorder.borrow().stores.clone();
+            // Each run starts from the same memory; the reader resumes at the shared `tail`.
+            let mut pop = |cut: vec::Vec<usize>| {
+                data.0 = data0;
+                ctrl.0 = ctrl0;
+                let mut rx =
+                    unsafe { RingRx::<Pair>::attach(d, PAIR_LEN, c, 128, 4, Overflow::Overwrite) }
+                        .unwrap();
+                let bus = Rc::new(RefCell::new(Interleave {
+                    base: d as usize,
+                    stores: stores.clone(),
+                    cut,
+                    loads: 0,
+                    done: 0,
+                    is_32_bit: reader_32_bit,
+                }));
+                let got = bus::run(&bus, || rx.pop());
+                let loads = bus.borrow().loads;
+                (got, rx.tail(), loads)
+            };
+            // The loads of an undisturbed pop.
+            let (got, _, loads) = pop(vec::Vec::new());
+            assert_eq!(got, Ok(Some([10, 110])));
+            let mut runs = 0;
+            every_cut(stores.len(), loads, &mut vec::Vec::new(), &mut |cut| {
+                let (got, tail, _) = pop(cut.to_vec());
+                let whole = got == Ok(Some([10, 110]));
+                let lost = got == Err(Error::Lost(1)) && tail == 11;
+                assert!(
+                    whole || lost,
+                    "{got:?} tail {tail}: writer 32-bit {writer_32_bit}, reader 32-bit \
+                     {reader_32_bit}, stores done before each load {cut:?}"
+                );
+                runs += 1;
+            });
+            assert!(runs > 1000, "{runs}");
+        }
+    }
+}
