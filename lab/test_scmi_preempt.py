@@ -904,35 +904,89 @@ class Layout(unittest.TestCase):
 
 
 class Static(unittest.TestCase):
-    LISTING = """
-10000100 <wrap>:
-10000100: b580         push {r7, lr}
-10000102: f5ad 7d00    sub.w sp, sp, #512
-10000106: f000 f801    bl 1000010c <__Thumbv7ABSLongThunk_handler>
-1000010a: bd80         pop {r7, pc}
+    WRAP = "_RNv12scmi_preempt9wrapped57"
+    CAL = "_RNv12scmi_preempt9calibrate"
+    EMPTY = "_RNv12scmi_preempt10empty_sram"
 
-1000010c <__Thumbv7ABSLongThunk_handler>:
-1000010c: f240 5c01    movw ip, #1281
-10000110: f2c2 0c00    movt ip, #8192
-10000114: 4760         bx ip
-"""
+    def listing(self, thunk_a="movw\tip, #3097\nmovt\tip, #8192\nbx\tip", thunk_b="movw\tip, #4591\nmovt\tip, #8192\nbx\tip",
+                between=True, frame_late=""):
+        def caller(name, start, thunk):
+            reads = ["movw\tr4, #57368", "movt\tr4, #57344", "ldr\tr5, [r4, #0]"]
+            call = [f"bl\t{start + 0x40:x} <{thunk}>"]
+            after = ["ldr\tr0, [r4, #0]"] if between else []
+            lines = ["push\t{r4, r5, r7, lr}", *reads, *call, *after, "pop\t{r4, r5, r7, pc}"]
+            return f"{start:08x} <{name}>:\n" + "".join(f"{start + 2 * i:x}:\t0000 \t{t}\n" for i, t in enumerate(lines))
 
-    def test_listing(self):
-        listing = static.functions(self.LISTING)
-        self.assertEqual(static.calls(listing["wrap"]), ["__Thumbv7ABSLongThunk_handler"])
-        self.assertEqual(static.frame(listing["wrap"]), 8 + 512)
-        self.assertEqual([t for _, t in listing["__Thumbv7ABSLongThunk_handler"]],
-                         ["movw ip, #1281", "movt ip, #8192", "bx ip"])
+        def thunk(name, start, text):
+            lines = text.splitlines() if text else []
+            return f"{start:08x} <{name}>:\n" + "".join(f"{start + 4 * i:x}:\t0000 0000 \t{t}\n" for i, t in enumerate(lines))
+
+        def plain(name, start, extra=""):
+            lines = ["push\t{r4, r5, r6, r7, lr}", "sub\tsp, #100", "mov\tr0, r1", *([extra] if extra else []),
+                     *["nop"] * 8, *([frame_late] if frame_late else []), "pop\t{r4, r5, r6, r7, pc}"]
+            return f"{start:08x} <{name}>:\n" + "".join(f"{start + 2 * i:x}:\t0000 \t{t}\n" for i, t in enumerate(lines))
+
+        text = (caller(self.WRAP, 0x10000100, "__Thumbv7ABSLongThunk___rp1_p0_PROC_MISC")
+                + thunk("__Thumbv7ABSLongThunk___rp1_p0_PROC_MISC", 0x10000140, thunk_a)
+                + caller(self.CAL, 0x10000200, f"__Thumbv7ABSLongThunk_{self.EMPTY}")
+                + thunk(f"__Thumbv7ABSLongThunk_{self.EMPTY}", 0x10000240, thunk_b)
+                + plain("main0", 0x10000300) + plain("batch", 0x10000400))
+        return static.functions(text)
+
+    def sym(self):
+        return {"scmi_preempt::wrapped57": (0x10000100, ".isram", 0x40, self.WRAP),
+                "scmi_preempt::calibrate": (0x10000200, ".isram", 0x40, self.CAL),
+                "__rp1_p0_PROC_MISC": (0x20000C18, ".text.cold", 0x5D6, "__rp1_p0_PROC_MISC"),
+                "scmi_preempt::empty_sram": (0x200011EE, ".text.cold", 2, self.EMPTY),
+                "scmi_preempt::main0": (0x10000300, ".text", 0x40, "main0"),
+                "scmi_preempt::batch": (0x10000400, ".text", 0x40, "batch")}
+
+    def test_call_paths_pass(self):
+        self.assertEqual(static.check_call_paths(self.sym(), self.listing()), [])
+
+    def test_missing_thunk_body(self):
+        failures = static.check_call_paths(self.sym(), self.listing(thunk_a="", thunk_b=""))
+        self.assertEqual(len(failures), 2, failures)
+        self.assertIn("is not a movw/movt/bx ip veneer", failures[0])
+
+    def test_unequal_thunks(self):
+        failures = static.check_call_paths(self.sym(), self.listing(thunk_b="movw\tip, #4591\nmovt\tip, #8192\nnop\nbx\tip"))
+        self.assertTrue(any("is not a movw/movt/bx ip veneer" in f for f in failures), failures)
+
+    def test_thunk_destination(self):
+        failures = static.check_call_paths(self.sym(), self.listing(thunk_a="movw\tip, #3099\nmovt\tip, #8192\nbx\tip"))
+        self.assertTrue(any("goes to 0x20000c1b" in f for f in failures), failures)
+
+    def test_bl_not_between_reads(self):
+        failures = static.check_call_paths(self.sym(), self.listing(between=False))
+        self.assertTrue(any("not between two SysTick reads" in f for f in failures), failures)
+
+    BOUNDS = {"wrapped57": 192, "counted53": 8, "sample": 168, "timer0": 168}
+    STATIC = {"h57": 160, "h53": 8, "hhard": 24, "hfault": 56, "margin": 768, "stack0": 2816}
+
+    def test_stack_pass(self):
+        failures, line = static.check_stack(self.sym(), self.listing(), self.BOUNDS, self.STATIC)
+        self.assertEqual(failures, [])
+        self.assertIn("scope=sampling-chain", line)
+        self.assertIn("thread_frames=240", line)
+
+    def test_stack_growth_outside_prologue(self):
+        failures, _ = static.check_stack(self.sym(), self.listing(frame_late="sub.w\tsp, sp, #3000"), self.BOUNDS, self.STATIC)
+        self.assertTrue(any("outside a constant prologue" in f for f in failures), failures)
+
+    def test_platform_margin_overflow(self):
+        failures, _ = static.check_stack(self.sym(), self.listing(), dict(self.BOUNDS, wrapped57=600), self.STATIC)
+        self.assertTrue(any("> margin 768" in f for f in failures), failures)
+
+    def test_sampling_chain_overflow(self):
+        failures, _ = static.check_stack(self.sym(), self.listing(), dict(self.BOUNDS, sample=2400), self.STATIC)
+        self.assertTrue(any("sampling chain" in f and "> stack0 2816" in f for f in failures), failures)
 
     def test_stack_paths_failure(self):
         with self.assertRaisesRegex(RuntimeError, "stack-paths"):
             static.stack_paths(["sh", "-c", "echo unresolved-indirect-call; exit 1", "x"], "elf", ["root"])
-
-    def test_stack_paths_output(self):
-        text = "stack root=a vector=extra bytes=192\nstack_static=PASS s_plat=392 h57=160 margin=768 stack0=2816"
-        bounds, fields = static.stack_paths(["sh", "-c", f"printf '{text}\\n'", "x"], "elf", ["a"])
-        self.assertEqual(bounds, {"a": 192})
-        self.assertEqual(fields["margin"], 768)
+        with self.assertRaisesRegex(RuntimeError, "stack-paths"):
+            static.stack_paths(["/nonexistent/stack-paths"], "elf", ["root"])
 
 
 if __name__ == "__main__":
