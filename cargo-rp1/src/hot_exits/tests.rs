@@ -67,11 +67,26 @@ fn mapping(text: &str) -> Mapping {
 }
 
 fn run(text: &str, handlers: &[u32], words: &[(u32, u32)]) -> Result<HotExits> {
+    analyse_with(text, handlers, 0..0, words)
+}
+
+/// `run` with a declared shared-SRAM region (`__scold..__ecold`).
+fn run_declared(text: &str, handlers: &[u32], declared: Range<u32>) -> Result<HotExits> {
+    analyse_with(text, handlers, declared, &[])
+}
+
+fn analyse_with(
+    text: &str,
+    handlers: &[u32],
+    declared: Range<u32>,
+    words: &[(u32, u32)],
+) -> Result<HotExits> {
     let text = format!("{text}{OUTSIDE}");
     analyse(
         &Program::new(&text),
         &functions(&text),
         ISRAM,
+        declared,
         &handlers
             .iter()
             .map(|&h| (h, format!("vector at 0x{h:08x}")))
@@ -220,8 +235,7 @@ fn a_handler_call_on_every_entry_is_hot() {
     assert_eq!(exits.direct[0].context, Context::Handler);
     assert_eq!(
         exits.direct[0].line(),
-        "handler -> cold_hot (call at 0x10000402; every entry of the handler, if a loop with an \
-         exit takes it)"
+        "handler -> cold_hot (call at 0x10000402; every entry of the handler that returns)"
     );
     assert!(run(text, &[], &[]).unwrap().direct.is_empty());
 }
@@ -351,14 +365,16 @@ fn undecodable_control_flow_is_refused() {
     assert!(error.contains("thunk target not proven"), "{error}");
 }
 
-/// A handler call is on every entry only when no end of the handler (a return, a trap, a call
-/// that cannot return) and no loop that cannot finish is reachable without it.
+/// A handler call is on every entry that returns when it dominates every return. A path that
+/// skips it and ends abnormally (a call that cannot return, a trap, a loop without an exit) is no
+/// entry that returns and does not hide it; a path that skips it and returns does.
 #[test]
-fn a_handler_call_skipped_by_an_ending_path_is_not_hot() {
+fn a_handler_call_skipped_only_by_abnormal_ends_is_hot() {
     for skip in [
         "10000c0a:\tbl\t20000030 <panic>",
         "10000c0a:\tudf\t#0",
         "10000c0a:\tb.n\t10000c0a <handler+0xa>",
+        "10000c0a:\tbx\tlr",
     ] {
         let text = format!(
             "
@@ -371,7 +387,11 @@ fn a_handler_call_skipped_by_an_ending_path_is_not_hot() {
 "
         );
         let exits = run(&text, &[0x1000_0c00], &[]).unwrap();
-        assert!(exits.direct.is_empty(), "{skip}: {exits:?}");
+        if skip.ends_with("bx\tlr") {
+            assert!(exits.direct.is_empty(), "{skip}: {exits:?}");
+        } else {
+            assert_eq!(direct(&exits), [("handler", "cold_hot", None)], "{skip}");
+        }
     }
 }
 
@@ -402,9 +422,9 @@ fn a_handler_call_before_a_trap_or_after_a_retry_loop_is_hot() {
 }
 
 /// An ISRAM callee that can trap before its call: the call runs on every invocation that
-/// returns (every completed loop iteration) but not on every handler entry.
+/// returns, so on every completed loop iteration and on every handler entry that returns.
 #[test]
-fn a_callee_that_can_stop_before_its_call_is_not_hot_in_a_handler() {
+fn a_callee_that_can_stop_before_its_call_is_hot() {
     let callee = "
 10000e00 <checked>:
 10000e00:\tcbz\tr0, 10000e08 <checked+0x8>
@@ -420,11 +440,9 @@ fn a_callee_that_can_stop_before_its_call_is_not_hot_in_a_handler() {
 10000e46:\tpop\t{{r7, pc}}
 "
     );
-    assert!(
-        run(&handler, &[0x1000_0e40], &[])
-            .unwrap()
-            .direct
-            .is_empty()
+    assert_eq!(
+        direct(&run(&handler, &[0x1000_0e40], &[]).unwrap()),
+        [("handler", "cold_hot", Some("checked"))]
     );
     let looping = format!(
         "{callee}
@@ -494,6 +512,7 @@ fn an_open_table_byte_that_changes_the_result_is_refused() {
         &Program::new(&text),
         &functions(&text),
         ISRAM,
+        0..0,
         &BTreeMap::new(),
         &Mapping::new(),
         |a| table.iter().find(|(w, _)| *w == a).map(|(_, v)| *v),
@@ -608,16 +627,12 @@ fn tail_call_cycles_between_isram_functions_are_refused() {
 ";
     let error = run(text, &[], &[]).unwrap_err().to_string();
     assert!(
-        error.contains(
-            "direct tail calls form a cycle between ISRAM functions: ping -> pong -> ping"
-        ),
+        error.contains("ping: calls form a cycle through ISRAM: ping -> pong -> ping"),
         "{error}"
     );
 }
 
-/// Recursion through calls that run every time: a summary per function would cache an
-/// incomplete list for the function entered second, so it is refused, whichever handler comes
-/// first.
+/// Recursion through calls that run every time is refused, whichever handler comes first.
 #[test]
 fn recursion_through_every_time_calls_is_refused() {
     let functions = "
@@ -652,10 +667,8 @@ fn recursion_through_every_time_calls_is_refused() {
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains(&format!(
-                "recursive calls between ISRAM functions on every invocation: {a} -> {b} -> {a}"
-            )),
-            "{error}"
+            error.contains("first: calls form a cycle through ISRAM: first -> second -> first"),
+            "{a} {b}: {error}"
         );
     }
 }
@@ -696,4 +709,154 @@ fn names_are_demangled_without_hashes() {
         "safe_outputs::probe::record_tick"
     );
     assert_eq!(demangle("__rp1_p0_SysTick"), "__rp1_p0_SysTick");
+}
+
+/// A handler is judged by its normal returns only: a bounds check that can panic or trap
+/// before the call, or an ISRAM helper with such a branch, does not hide the call.
+#[test]
+fn an_abnormal_end_before_a_handler_call_does_not_hide_it() {
+    let checked = "
+10000400 <handler>:
+10000400:\tpush\t{r7, lr}
+10000402:\tcmp\tr0, #4
+10000404:\tbcs.n\t1000040c <handler+0xc>
+10000406:\tbl\t20000010 <cold_hot>
+1000040a:\tpop\t{r7, pc}
+1000040c:\tbl\t20000030 <panic>
+";
+    let trapping = checked.replace("bl\t20000030 <panic>", "udf\t#254");
+    let helper = "
+10000400 <handler>:
+10000400:\tpush\t{r7, lr}
+10000402:\tbl\t10000500 <helper>
+10000406:\tbl\t20000010 <cold_hot>
+1000040a:\tpop\t{r7, pc}
+
+10000500 <helper>:
+10000500:\tcmp\tr0, #4
+10000502:\tbcs.n\t10000506 <helper+0x6>
+10000504:\tbx\tlr
+10000506:\tbl\t20000030 <panic>
+";
+    for text in [checked, &trapping, helper] {
+        let exits = run(text, &[0x1000_0400], &[]).unwrap();
+        assert_eq!(direct(&exits), [("handler", "cold_hot", None)], "{text}");
+        assert_eq!(exits.direct[0].context, Context::Handler);
+    }
+}
+
+/// An indirect call on every handler entry is a hot indirect call.
+#[test]
+fn an_indirect_call_on_every_handler_entry_is_counted() {
+    let text = "
+10000400 <handler>:
+10000400:\tpush\t{r7, lr}
+10000402:\tldr\tr3, [r0, #0]
+10000404:\tblx\tr3
+10000406:\tpop\t{r7, pc}
+";
+    let exits = run(text, &[0x1000_0400], &[]).unwrap();
+    assert!(exits.direct.is_empty());
+    assert_eq!(exits.indirect.len(), 1);
+    assert_eq!(exits.indirect[0].context, Context::Handler);
+}
+
+/// A service loop that waits for a flag and then calls: the wait's back edge shares the loop
+/// head, so not every completed iteration runs the call, but every iteration that gets past
+/// the wait does. It is reported in its own tier, like the same loop with its own wait head
+/// is in the first; a second latch that bypasses the call after the wait is neither.
+#[test]
+fn a_call_after_a_wait_on_the_same_head_is_the_second_tier() {
+    let shared = "
+10000000 <service>:
+10000000:\tldr\tr0, [r4, #0]
+10000002:\tcmp\tr0, #0
+10000004:\tbeq.n\t10000000 <service>
+10000006:\tbl\t20000010 <cold_hot>
+1000000a:\tb.n\t10000000 <service>
+";
+    let exits = run(shared, &[], &[]).unwrap();
+    assert!(exits.direct.is_empty() && exits.indirect.is_empty());
+    assert_eq!(exits.after_wait.len(), 1);
+    assert_eq!(exits.after_wait[0].callee.as_deref(), Some("cold_hot"));
+    assert_eq!(exits.after_wait[0].context, Context::AfterWait(0x1000_0000));
+    assert_eq!(
+        exits.after_wait[0].line(),
+        "service -> cold_hot (call at 0x10000006; every iteration of the loop at 0x10000000 \
+         that gets past the back edges before the call)"
+    );
+    let separate = "
+10000000 <service>:
+10000000:\tnop
+10000002:\tldr\tr0, [r4, #0]
+10000004:\tcmp\tr0, #0
+10000006:\tbeq.n\t10000002 <service+0x2>
+10000008:\tbl\t20000010 <cold_hot>
+1000000c:\tb.n\t10000000 <service>
+";
+    let exits = run(separate, &[], &[]).unwrap();
+    assert_eq!(direct(&exits), [("service", "cold_hot", None)]);
+    assert!(exits.after_wait.is_empty());
+}
+
+/// A vector handler outside ISRAM is counted, unless it is in the declared shared-SRAM region
+/// (`#[interrupt(.., sram)]`, `#[resident]`, `#[cold]`) or cannot return; those are listed as
+/// not counted.
+#[test]
+fn handlers_outside_isram_are_reported() {
+    let text = "
+10000000 <unused>:
+10000000:\tbx\tlr
+";
+    let counted = |exits: &HotExits| exits.counted_handlers().count();
+    let exits = run(text, &[0x2000_0010], &[]).unwrap();
+    assert_eq!(counted(&exits), 1);
+    assert_eq!(exits.handlers[0].function, "cold_hot");
+    assert_eq!(
+        exits.kinds()[3].1,
+        ["cold_hot at 0x20000010 (vector at 0x20000010)"]
+    );
+    let exits = run_declared(text, &[0x2000_0010], 0x2000_0000..0x2000_0020).unwrap();
+    assert_eq!(counted(&exits), 0);
+    assert_eq!(
+        exits.handlers[0].line(),
+        "declared shared-SRAM handler, not counted: cold_hot at 0x20000010 (vector at 0x20000010)"
+    );
+    let exits = run(text, &[0x2000_0030], &[]).unwrap();
+    assert_eq!(counted(&exits), 0);
+    assert_eq!(exits.handlers[0].kind, HandlerKind::NoReturn);
+}
+
+/// Recursion through an ISRAM function is refused, conditional or not, also when it passes
+/// through shared SRAM: each level is a turn of a loop that no function's own graph contains.
+#[test]
+fn recursion_through_isram_is_refused() {
+    let conditional = "
+10000000 <walk>:
+10000000:\tpush\t{r4, lr}
+10000002:\tbl\t20000010 <cold_hot>
+10000006:\tcbz\tr0, 1000000c <walk+0xc>
+10000008:\tbl\t10000000 <walk>
+1000000c:\tpop\t{r4, pc}
+";
+    let error = run(conditional, &[], &[]).unwrap_err().to_string();
+    assert!(
+        error.contains("walk: calls form a cycle through ISRAM: walk -> walk"),
+        "{error}"
+    );
+    let through_shared = "
+10000000 <f>:
+10000000:\tldr\tr0, [r0, #0]
+10000002:\tb.w\t20000100 <g>
+
+20000100 <g>:
+20000100:\tcbz\tr0, 20000106 <g+0x6>
+20000102:\tb.w\t10000000 <f>
+20000106:\tbx\tlr
+";
+    let error = run(through_shared, &[], &[]).unwrap_err().to_string();
+    assert!(
+        error.contains("f: calls form a cycle through ISRAM: f -> g -> f"),
+        "{error}"
+    );
 }

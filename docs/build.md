@@ -81,8 +81,8 @@
 | `cargo rp1 check --budget <budgets.toml> <name>` | 共有 SRAM 像・ISRAM・DSRAM（静的 + 宣言した stack の大きい方）・宣言領域の link ページが `[<name>]` の `image` / `isram` / `dsram` / `link_page` を超えるか、NOTE の所有ブロックが `owns` と違うと失敗する。NOTE の FIRMWARE にある package 名と宣言ハッシュは `package` と `declaration_sha256` に一致する必要がある。表が無い名前も失敗。上限そのものも、像 8,192 B・ISRAM 1,024 B・DSRAM 1,024 B の空きと、次の wire で予定する配置（0x200 から SCMI の 0x17c0 まで、5,568 B）を割る値は書けない。床は決めで測定値ではない（像と ISRAM は設計の線を全像に広げたもの、DSRAM は ISRAM からの類推）。stack の使用量は見ない（STATIC） |
 | `cargo rp1 check --require-schema <n> --require-source <commit>` | NOTE の版と source commit（40 桁）が違う像を拒否する（STATIC） |
 | `cargo rp1 check`（常時） | 常駐部（`#[rp1_rt::resident]`、link.x の `__rp1_resident_text`〜`__rp1_resident_text_end`）の関数数と、そこから常駐でない関数への直接呼び出し（呼び出し元と呼び出し先の組）の数を表示し、0 でなければ組を列挙して警告する。`--budget` の行に `resident_calls`（記録した基準値）があれば数をそれと並べて表示し、超えたら警告する。どちらも失敗にはしない。呼び出しグラフは自動 ISRAM 配置と同じ直接分岐の解析で、間接呼び出しは数えない（STATIC） |
-| `cargo rp1 check`（常時）: hot exits | ISRAM の関数内のループの完了した毎回の反復、または ISRAM のハンドラの毎回の進入で必ず実行され、ISRAM の外へ出る呼び出し（hot exit）を数えて表示する。規則・失敗にする場合・上限は [hot exit の検査](#hot-exit-の検査)（STATIC） |
-| `cargo rp1 check --hot-exits <n>` | hot exit が `n` 個を超える像を拒否する（[hot exit の上限](#hot-exit-の上限)、STATIC） |
+| `cargo rp1 check`（常時）: hot exits | ISRAM の関数内のループの完了した毎回の反復、または ISRAM のハンドラの戻る毎回の進入で必ず実行され、ISRAM の外へ出る呼び出し（hot exit）と、同じ位置の間接呼び出し、待ちの後の hot exit（第 2 階層）、ISRAM の外にあるベクタハンドラを数えて表示する。規則・失敗にする場合・上限は [hot exit の検査](#hot-exit-の検査)（STATIC） |
+| `cargo rp1 check --hot-exits <n>` ほか | `--hot-exits` `--hot-indirect` `--hot-after-wait` `--handlers-outside-isram` のどれかを渡すと、それぞれの数が上限を超える像を拒否する。渡さなかった種類の上限は 0（[hot exit の上限](#hot-exit-の上限)、STATIC） |
 | `cargo rp1 deploy --tftp <dir>` / `--sd <mount>` | 起動一式を置く。上書き前に退避し、SHA-256 を表示する |
 | `cargo rp1 run` | deploy → 再起動のフック（利用者が設定するコマンド。例: `cm5ctl.py force-boot`）→ UART の表示（`log!` の UART0 と Linux コンソール） |
 | `cargo rp1 size` | ③ の予算表だけを表示 |
@@ -115,44 +115,70 @@ gpiomem を、予測どおり rp1boot が無効化した。
 ### hot exit の検査
 
 `cargo rp1 check` は常に hot exit を数える（STATIC）。
-hot exit は、ISRAM の関数内の自然ループの完了した毎回の反復、または ISRAM に置かれたベクタハンドラの毎回の進入で必ず実行され、
+hot exit は、ISRAM の関数内の自然ループの完了した毎回の反復、または ISRAM に置かれたベクタハンドラの戻る毎回の進入で必ず実行され、
 ISRAM の外へ出る呼び出しである。
 直接呼び出し・末尾呼び出し・long-branch thunk 経由の呼び出しを含む。
 この検査の目的は、ホットな経路から共有 SRAM への意図しない呼び出しを見つけることである。
 
-表示は `STATIC: <n> hot exits …, <m> indirect calls …` の 1 行。
-0 でなければ、hot exit を 1 件ずつ（ISRAM 関数 -> 呼び出し先、呼び出し位置、ループ先頭またはハンドラ）列挙する。
+数えるものは 4 種類。
 
-判定は ISRAM の各関数の制御フローグラフによる。
+| 種類 | 上限のキー / オプション | 中身 |
+|---|---|---|
+| hot exit | `hot_exits` / `--hot-exits` | 下のループの規則・ハンドラの規則で毎回実行される、ISRAM の外への直接呼び出し |
+| hot な間接呼び出し | `hot_indirect` / `--hot-indirect` | 同じ位置の間接呼び出し（`blx rN`、`bx rN`）。呼び出し先が分からないので、何を呼んでも数える |
+| 待ちの後の hot exit（第 2 階層） | `hot_after_wait` / `--hot-after-wait` | [待ちの規則](#待ちの規則第-2-階層)で毎回実行される、ISRAM の外への呼び出し（直接・間接とも） |
+| ISRAM の外のハンドラ | `handlers_outside_isram` / `--handlers-outside-isram` | ISRAM の外にあり、宣言された共有 SRAM の領域にもないベクタハンドラ |
+
+表示は `STATIC: <n> hot exits …, <m> hot indirect calls …, <k> hot exits after a wait …, <h> vector handlers outside ISRAM …; <d> vector handlers in the declared shared-SRAM region (not counted)` の 1 行。
+続けて、数えたものを 1 件ずつ（ISRAM 関数 -> 呼び出し先、呼び出し位置、ループ先頭またはハンドラ。ハンドラは関数とベクタ）列挙し、
+宣言された共有 SRAM のハンドラも `declared shared-SRAM handler:` として列挙する。
+
+判定は ISRAM の各関数の制御フローグラフによる。同じ先頭への後退辺は 1 つのループにまとめる。
 
 #### ループの規則
 
 - 条件実行でない呼び出しが、ループのすべての latch（後退辺の元）を支配すれば hot exit になる。
 - latch に達する前にループを出る最後の反復は含まない。
 
-#### ハンドラの規則と仮定
+#### ハンドラの規則
 
-- 仮定: 終わりのあるループは終わりを通って抜ける。
-- この仮定のもとで、入口からその呼び出しを通らずに次のどれにも到達できなければ、その呼び出しは hot exit になる。
-  - ハンドラの終わり（戻り・末尾呼び出し・トラップ・戻らない可能性のある呼び出し）
-  - 終わりに到達できないループ
-- 抜けられるループ（たとえば再読み出しのループ）は抜けるとみなす。
-- ビットが立たないままの状態待ちは、実行時に呼び出しを飛ばす。
-  したがってこれは、その仮定のもとでのコードへの要求であって、保証ではない。
+- 条件実行でない呼び出しが、ハンドラのすべての戻り（戻り命令と、戻りうるコードへの末尾呼び出し）を支配すれば hot exit になる。
+  戻る進入はどれもその呼び出しを実行する。
+- 異常な終わり（トラップ、戻らない呼び出し、抜けられないループ）で終わる経路は戻る進入ではないので、呼び出しを隠さない。
+  たとえば呼び出しの前に境界検査の panic 分岐があっても、その呼び出しは hot exit になる。
+- 戻れないハンドラ（戻りが 1 つもない）は、代わりに止まる場所（トラップと戻らない呼び出し）をすべて支配する呼び出しを数える。
+  抜けられないループだけで終わるハンドラには止まる場所が無く、何も数えない。
+
+#### 待ちの規則（第 2 階層）
+
+- 待ちのループが外側のループと同じ先頭を持つと（フラグを待ってから呼ぶサービスループ）、呼び出しは待ちの latch を支配しないので、
+  ループの規則では hot exit にならない。
+- 条件実行でない呼び出しが、ループの latch のいくつかを支配し、残りの latch のどれにも支配されれば、待ちの後の hot exit として数える。
+  残りの latch の後退辺は呼び出しより前で取られる（待ち・再読み出し）ので、待ちを抜けた反復はどれもその呼び出しを実行する。
+- 待ちのループが別の先頭を持つ同じ形は、ループの規則で hot exit になる。どちらになるかはコード配置で決まるので、両方を上限に掛ける。
+- 呼び出しの後の判断で別の経路が後退する形（`if !x { continue }` で呼び出しを迂回する latch。その latch は呼び出しを支配せず、呼び出しにも支配されない）は、
+  どちらの階層にも入らない。
 
 #### ISRAM の関数を呼ぶ場合（引き継ぎ）
 
 - ISRAM の関数を呼ぶ箇所は、その関数が毎回実行する外への呼び出しを引き継ぐ。深さは問わない。
-- ループから呼ぶ場合は、その関数のすべての戻りを支配する呼び出しを引き継ぐ。
-- ハンドラから呼ぶ場合は、ハンドラと同じ意味で毎回実行する呼び出しを引き継ぐ。
-- ISRAM の関数は、トラップ、戻らない可能性のある呼び出し、戻りに到達できないループのどれかに到達できるとき、戻らない可能性があるとみなす。
+- 毎回とは、その関数のすべての戻りを支配すること（戻れない関数では、止まる場所をすべて支配すること）。ループからでもハンドラからでも同じ。
 - ISRAM の外の関数は、戻らないことを命令列から証明したとき（panic など）だけ戻らないとみなす。
+
+#### ISRAM の外のハンドラ
+
+- ベクタハンドラが ISRAM の外にあると、そのハンドラは進入のたびに共有 SRAM から実行される。ISRAM の関数ではないので、上の規則の対象にならない。
+- 宣言された共有 SRAM の領域（`__scold..__ecold`。`#[interrupt(.., sram)]`、`#[rp1_rt::resident]`、`#[rp1_rt::cold]` がコードを置く所）にあるハンドラは、
+  ソースで共有 SRAM に置くと宣言したものとして、数えずに列挙する。
+  既定の像では、PERSTn 検出（IRQ53、`#[resident]`）、proc0 が提供する SCMI サーバー（IRQ57、`#[resident]`）、未使用ベクタの既定ハンドラ（`#[cold]`）がこれに当たる。
+- それ以外の、ISRAM の外のハンドラ（リンカスクリプトの割り当てや `export_name` で `.text` の関数をベクタに置いたもの）を数える。
 
 #### 見ないもの
 
+- 共有 SRAM への **データ** アクセス。検査するのは呼び出しだけで、ホットな経路が共有 SRAM の `.rodata` の表・リテラル・`static` を読み書きしても数えない。
 - 条件が実行時に常に真になる呼び出し。
 - 共有 SRAM にあるループ。
-- 間接呼び出し（`blx rN`、`bx rN`）の呼び出し先。呼び出し先が分からないので、hot exit とは別に数える。上限は掛けない。
+- 間接呼び出しを通じた再帰。
 
 #### 分岐表（`TBB` / `TBH`）の読み方と限界
 
@@ -178,16 +204,19 @@ ISRAM の外へ出る呼び出しである。
 - 命令の途中への分岐
 - データへ流れ込むコード
 - ISRAM の関数の先頭以外への呼び出し・分岐・ベクタ（共有 SRAM のコードからのものを含む）
-- ISRAM の関数間の末尾呼び出しの循環
-- 毎回実行される呼び出しを通じた再帰
+- ISRAM の関数を通る再帰: 直接呼び出しと末尾呼び出しの循環で、ISRAM の関数を 1 つでも含むもの。条件付きの再帰も、共有 SRAM の関数を挟む循環も含む。
+  各段は、どの関数のグラフにも無いループの 1 周なので、解析しない。
 
 #### hot exit の上限
 
-- `--hot-exits <n>`: hot exit が `n` 個を超える像を拒否し、その像の hot exit をすべて列挙する（STATIC）。
-- `--budget` の行の `hot_exits`: 上限として数を並べて表示し、超えたら失敗する。`resident_calls` と違い、警告ではない（STATIC）。
-- `hot_exits` が無い行は表示だけで、判定しない（STATIC）。
-- CI は全行で `--hot-exits 0` を渡す。
-  例外は、意図して SysTick から計測を呼ぶ lab の safe-outputs 行で、`2` を渡す（STATIC）。
+- `--hot-exits <n>`、`--hot-indirect <n>`、`--hot-after-wait <n>`、`--handlers-outside-isram <n>`:
+  どれか 1 つでも渡すと検査を有効にし、数が上限を超える種類があれば、その種類をすべて列挙して像を拒否する。
+  渡さなかった種類の上限は 0（STATIC）。
+- `--budget` の行の `hot_exits`、`hot_indirect`、`hot_after_wait`、`handlers_outside_isram`: 同じ規則の上限。
+  どれか 1 つでもあれば 4 種類とも数を並べて表示し、超えたら失敗する。`resident_calls` と違い、警告ではない（STATIC）。
+  `hot_exits = 0` だけの行は、4 種類とも 0 を求める。
+- どのキーも無い行は表示だけで、判定しない（STATIC）。
+- CI は全行で `--hot-exits` を渡す（既定 0）。0 でない上限を持つ行は、`.github/workflows/ci.yml` の行ごとの値とその注記を参照。
 
 ## 4. Linux 側のアプリ
 

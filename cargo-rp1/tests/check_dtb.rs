@@ -170,17 +170,37 @@ fn check_arguments() {
         Some(("b.toml".into(), "fw".into()))
     );
     assert_eq!(
-        cargo_rp1::parse_check_args(&args(&["fw.elf", "--hot-exits", "2"]))
-            .unwrap()
-            .require
-            .hot_exits,
-        Some(2)
+        cargo_rp1::parse_check_args(&args(&[
+            "fw.elf",
+            "--hot-exits",
+            "2",
+            "--hot-indirect",
+            "1",
+            "--hot-after-wait",
+            "3",
+            "--handlers-outside-isram",
+            "4"
+        ]))
+        .unwrap()
+        .require
+        .hot,
+        cargo_rp1::hot_exits::Limits([Some(2), Some(1), Some(3), Some(4)])
     );
     for bad in [
         &[][..],
         &["fw.elf", "--hot-exits"],
         &["fw.elf", "--hot-exits", "-1"],
         &["fw.elf", "--hot-exits", "1", "--hot-exits", "2"],
+        &["fw.elf", "--hot-indirect"],
+        &["fw.elf", "--hot-after-wait", "x"],
+        &[
+            "fw.elf",
+            "--handlers-outside-isram",
+            "1",
+            "--handlers-outside-isram",
+            "1",
+        ],
+        &["fw.elf", "--hot-exit", "1"],
         &["fw.elf", "--require-link-irq"],
         &["fw.elf", "--require-schema"],
         &["fw.elf", "--require-schema", "three"],

@@ -5,7 +5,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|s| s == "rp1") {
         args.remove(0);
     }
-    const USAGE: &str = "usage: cargo rp1 check <firmware.elf> [--dtb <base.dtb> [--allow-boot-disable]] [--require-link-wake] [--require-schema <n>] [--require-source <commit>] [--hot-exits <n>] [--budget <budgets.toml> <name>]\n       \
+    const USAGE: &str = "usage: cargo rp1 check <firmware.elf> [--dtb <base.dtb> [--allow-boot-disable]] [--require-link-wake] [--require-schema <n>] [--require-source <commit>] [--hot-exits <n>] [--hot-indirect <n>] [--hot-after-wait <n>] [--handlers-outside-isram <n>] [--budget <budgets.toml> <name>]\n       \
         cargo rp1 bundle <firmware.elf> --kernel <Image[.gz]> [--initramfs <file>] \
         [--loader <rp1boot.img>] [--cmdline <args>] [--config-extra <line>]... --out <dir>\n       \
         cargo rp1 isram-plan <firmware.elf> [--out <plan.x>]\n       \
@@ -66,13 +66,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let hot = &report.hot_exits;
-    println!(
-        "STATIC: {} hot exits (calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or every entry of an ISRAM handler, assuming a loop with an exit takes it), {} indirect calls in those positions (callee unknown, not bounded)",
-        hot.direct.len(),
-        hot.indirect.len()
-    );
-    for exit in &hot.direct {
-        println!("  {}", exit.line());
+    let kinds = hot.kinds();
+    let what = cargo_rp1::hot_exits::Limits::WHAT;
+    let counts: Vec<String> = (0..4)
+        .map(|i| format!("{} {}", kinds[i].0, what[i]))
+        .collect();
+    println!("STATIC: {}", counts.join(", "));
+    for line in kinds.iter().flat_map(|(_, lines)| lines) {
+        println!("  {line}");
+    }
+    for handler in hot
+        .handlers
+        .iter()
+        .filter(|h| h.kind != cargo_rp1::hot_exits::HandlerKind::Counted)
+    {
+        println!("  {}", handler.line());
     }
     if let Some((file, name)) = &check.budget {
         println!(

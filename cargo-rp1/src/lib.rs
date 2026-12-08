@@ -45,7 +45,8 @@ pub struct Report {
     /// `services`), checked against the vector tables. `None` for a note without the record.
     pub services: Option<note::Services>,
     /// Calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or
-    /// every entry of an ISRAM handler, assuming a loop with an exit takes it ([`hot_exits`]).
+    /// every entry of an ISRAM handler that returns, and the vector handlers outside ISRAM
+    /// ([`hot_exits`]).
     pub hot_exits: hot_exits::HotExits,
 }
 
@@ -146,8 +147,9 @@ pub struct Require {
     pub schema: Option<u16>,
     /// Lowercase hex source commit.
     pub source: Option<String>,
-    /// The most hot exits the image may have (`--hot-exits`).
-    pub hot_exits: Option<u64>,
+    /// The most hot exits of each kind the image may have (`--hot-exits`, `--hot-indirect`,
+    /// `--hot-after-wait`, `--handlers-outside-isram`).
+    pub hot: hot_exits::Limits,
 }
 
 impl Require {
@@ -161,20 +163,20 @@ impl Require {
             let found = report.note_version;
             return Err(format!("ELF NOTE uses schema {found}, expected {schema}").into());
         }
-        let hot = report.hot_exits.direct.len() as u64;
-        if let Some(max) = self.hot_exits
-            && hot > max
-        {
-            return Err(format!(
-                "{hot} hot exits (calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or every entry of an ISRAM handler, assuming a loop with an exit takes it), above the allowed {max}:{}",
-                report
-                    .hot_exits
-                    .direct
-                    .iter()
-                    .map(|exit| format!("\n  {}", exit.line()))
-                    .collect::<String>()
-            )
-            .into());
+        let kinds = report.hot_exits.kinds();
+        let over: Vec<String> = self
+            .hot
+            .counts(&report.hot_exits)
+            .into_iter()
+            .filter(|&(_, count, max)| count as u64 > max)
+            .map(|(i, count, max)| {
+                let what = hot_exits::Limits::WHAT[i];
+                let lines: String = kinds[i].1.iter().map(|l| format!("\n  {l}")).collect();
+                format!("{count} {what}, above the allowed {max}:{lines}")
+            })
+            .collect();
+        if !over.is_empty() {
+            return Err(over.join("\n").into());
         }
         let source: String = report.source.iter().map(|b| format!("{b:02x}")).collect();
         match &self.source {
@@ -232,9 +234,13 @@ pub fn parse_check_args(args: &[std::ffi::OsString]) -> Result<CheckArgs> {
                 let schema = it.next().and_then(|schema| schema.to_str());
                 require.schema = Some(schema.ok_or("--require-schema needs a number")?.parse()?);
             }
-            Some("--hot-exits") if require.hot_exits.is_none() => {
+            Some(option)
+                if hot_exits::Limits::option(option)
+                    .is_some_and(|i| require.hot.0[i].is_none()) =>
+            {
+                let i = hot_exits::Limits::option(option).unwrap();
                 let max = it.next().and_then(|max| max.to_str());
-                require.hot_exits = Some(max.ok_or("--hot-exits needs a number")?.parse()?);
+                require.hot.0[i] = Some(max.ok_or(format!("{option} needs a number"))?.parse()?);
             }
             Some("--require-source") if require.source.is_none() => {
                 let source = it.next().and_then(|source| source.to_str());
@@ -643,6 +649,7 @@ pub fn check_instructions(
         &program,
         &function_symbols(file)?,
         isram_range(file)?,
+        declared_shared_range(file),
         &vector_entries(file)?,
         &mapping_symbols(file),
         read_literal,
@@ -679,6 +686,21 @@ fn isram_range(file: &object::File<'_>) -> Result<Range<u32>> {
         )?)
     };
     Ok(symbol("__sisram")?..symbol("__eisram")?)
+}
+
+/// `__scold..__ecold`: the code that `#[interrupt(.., sram)]`, `#[resident]` and `#[cold]` place
+/// in shared SRAM; empty when the image does not have the symbols.
+fn declared_shared_range(file: &object::File<'_>) -> Range<u32> {
+    let symbol = |name: &str| {
+        let s = file
+            .symbols()
+            .find(|s| !s.is_undefined() && s.name() == Ok(name))?;
+        u32::try_from(s.address()).ok()
+    };
+    match (symbol("__scold"), symbol("__ecold")) {
+        (Some(start), Some(end)) => start..end,
+        _ => 0..0,
+    }
 }
 
 /// The handler entries of both vector tables (the initial SP and the reset entry excluded),
@@ -2193,7 +2215,7 @@ mod tests {
             context: hot_exits::Context::Loop(0x1000_0000),
         });
         let hot = |max| Require {
-            hot_exits: Some(max),
+            hot: hot_exits::Limits([Some(max), None, None, None]),
             ..Require::default()
         };
         assert!(hot(1).check(&report).is_ok());

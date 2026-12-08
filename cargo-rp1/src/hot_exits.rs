@@ -1,6 +1,5 @@
 //! Hot exits: calls that leave ISRAM on every completed iteration of a loop in an ISRAM
-//! function, or on every entry of an interrupt handler in ISRAM, assuming a loop with an exit
-//! takes it.
+//! function, or on every entry of an interrupt handler in ISRAM that returns.
 //!
 //! The automatic ISRAM plan ([`crate::isram`]) leaves `#[cold]`, `#[resident]`, panic and
 //! formatting code and pre-ISRAM code in shared SRAM. A direct call from an ISRAM loop to such a
@@ -10,30 +9,42 @@
 //! every iteration of their service loops.
 //!
 //! Each function in `.isram` gets a control-flow graph of its own instructions, with its
-//! dominators and natural loops. A call site is hot when it is unconditional and
+//! dominators and natural loops (the back edges to one head form one loop). A call site that
+//! is unconditional is hot when
 //! - it dominates every back-edge source (latch) of a natural loop of its function that
 //!   contains it: every completed iteration runs it (a last iteration that leaves the loop
 //!   before its latch may not); or
-//! - its function is a vector handler and every entry runs it, assuming a loop with an exit
-//!   takes it: no end of the handler (a return or tail call, a trap, a call that may not
-//!   return) and no loop from which no end can be reached is reachable from the entry without
-//!   passing the call. A loop that can exit, such as a retry loop, is taken to exit; a status
-//!   poll that never sees its bit would skip the call at run time, so this is a requirement of
-//!   the code under that assumption, not a guarantee.
+//! - its function is a vector handler and it dominates every return of the handler (a return,
+//!   or a tail call to code that may return): every entry that returns runs it. Paths that end
+//!   abnormally (a trap, a call that cannot return, a loop without an exit) are not entries that
+//!   return and do not hide a call. A handler that cannot return at all is judged by the
+//!   instructions where it stops (traps and calls that cannot return) instead.
+//!
+//! A call site is in the second tier, hot after a wait, when it is unconditional and, for a
+//! natural loop that contains it, dominates some latches and is dominated by all the others: the
+//! back edges it does not dominate are taken before it is reached, as a wait for a flag that
+//! shares the loop head is. Every iteration that gets past them runs it. A latch that is neither
+//! (a second path around the loop after the decision, `if !x { continue }`) puts the call in
+//! neither tier.
 //!
 //! A call or tail call to another ISRAM function brings along that function's calls that run
-//! every time, through any depth: from a loop, the calls that dominate every return of the
-//! callee (a completed iteration returned from it); from a handler, the calls that every
-//! invocation runs in the handler's sense. An ISRAM callee may not return when it can reach a
-//! trap, a call that may not return or a loop from which no return can be reached; a call to
-//! it is then an end of the caller. A call outside ISRAM may not return only when the
-//! analysis below proves that it cannot. A hot call leaves ISRAM when its target, after a
-//! long-branch thunk, is outside ISRAM. An indirect call (`blx rN`, `bx rN`) is counted
-//! separately: its target is not known. Like the other instruction checks, the analysis takes
-//! `bx rN` for a jump out of the function (a tail call), as compilers emit it, and a function
-//! as entered at its first instruction only. Loops formed by tail calls between ISRAM functions
-//! are refused, not analysed, and so is recursion through calls that run every time, which a
-//! summary per function cannot express.
+//! on every invocation in the same sense (dominating every return of the callee, or every place
+//! where it stops when it cannot return), through any depth. A call to an ISRAM callee that
+//! cannot return is an end of the caller's path. A call outside ISRAM may not return only when
+//! the analysis below proves that it cannot. A hot call leaves ISRAM when its target, after a
+//! long-branch thunk, is outside ISRAM. An indirect call (`blx rN`, `bx rN`) in a hot position
+//! is counted apart: its target is not known, so it is counted whatever it calls. Like the other
+//! instruction checks, the analysis takes `bx rN` for a jump out of the function (a tail call),
+//! as compilers emit it, and a function as entered at its first instruction only.
+//!
+//! Vector handlers outside ISRAM are listed: such a handler runs from shared SRAM on every
+//! entry. It is counted unless it is in the declared shared-SRAM region (`__scold..__ecold`,
+//! where `#[interrupt(.., sram)]`, `#[resident]` and `#[cold]` put code) or proven not to
+//! return (it parks the core and is entered once); those are listed as not counted.
+//!
+//! Recursion that passes through an ISRAM function (direct calls and tail calls, through
+//! shared-SRAM functions as well) is refused, not analysed: each level is a turn of a loop that
+//! no function's own graph contains. Recursion through indirect calls is not seen.
 //!
 //! A call to a function that cannot return ends its path. Which functions cannot return is the
 //! least fixed point over every function of the image: a function may return when one of its
@@ -53,15 +64,15 @@
 //! after `.balign`, or the byte in a shared-SRAM function, which is not compared both ways)
 //! that happens to decode as an entry adds a path that does not exist, and an added path can
 //! hide a hot exit. The check is a lint against accidental calls to shared SRAM on hot paths,
-//! not a proof against adversarial layouts.
+//! not a proof against adversarial layouts. It sees calls only: loads and stores to shared
+//! SRAM (tables, literals, statics) on hot paths are not counted.
 //!
 //! The analysis refuses rather than guesses: an ISRAM function whose control flow it cannot
 //! decode (a table it cannot read, another write to the PC, irreducible control flow, a branch
 //! into the middle of an instruction, code running into data, a call or vector into ISRAM that
-//! is not the start of a sized function, from ISRAM or from shared-SRAM code, a tail-call
-//! cycle, recursion through calls that run every time) is an error that names it. A call
-//! behind a condition that is always true at run time, and a loop that is itself in shared
-//! SRAM, are outside what it sees.
+//! is not the start of a sized function, from ISRAM or from shared-SRAM code, recursion through
+//! ISRAM) is an error that names it. A call behind a condition that is always true at run time,
+//! and a loop that is itself in shared SRAM, are outside what it sees.
 use crate::{Flow, Program, Result, Step, flow_analysis, reg};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -80,8 +91,11 @@ pub struct Function {
 pub enum Context {
     /// Every completed iteration of the loop with this head address.
     Loop(u32),
-    /// Every entry of the handler.
+    /// Every entry of the handler that returns.
     Handler,
+    /// The second tier: every iteration of the loop with this head address that gets past the
+    /// back edges taken before the call (a wait that shares the loop head).
+    AfterWait(u32),
 }
 
 /// One call that leaves ISRAM from a hot position.
@@ -116,9 +130,11 @@ impl HotExit {
             Context::Loop(head) => {
                 format!("every completed iteration of the loop at 0x{head:08x}")
             }
-            Context::Handler => {
-                "every entry of the handler, if a loop with an exit takes it".to_string()
-            }
+            Context::Handler => "every entry of the handler that returns".to_string(),
+            Context::AfterWait(head) => format!(
+                "every iteration of the loop at 0x{head:08x} that gets past the back edges \
+                 before the call"
+            ),
         };
         format!(
             "{} -> {callee} (call at 0x{:08x}{via}; {context})",
@@ -136,13 +152,130 @@ pub fn demangle(symbol: &str) -> String {
     }
 }
 
-/// The hot calls of an image, each (function, via, site) once.
+/// A vector handler outside ISRAM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutsideHandler {
+    /// The function at the handler's address, or the address.
+    pub function: String,
+    pub address: u32,
+    /// The first vector that holds it.
+    pub vector: String,
+    pub kind: HandlerKind,
+}
+
+/// Whether a handler outside ISRAM is counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandlerKind {
+    /// Counted: it may return, and nothing declares it in shared SRAM.
+    Counted,
+    /// In the declared shared-SRAM region (`#[interrupt(.., sram)]`, `#[resident]`, `#[cold]`).
+    Declared,
+    /// Proven not to return (a handler that parks the core): it is entered once.
+    NoReturn,
+}
+
+impl OutsideHandler {
+    /// `function at 0x... (vector)`, demangled, after what the kind means when it is not
+    /// counted.
+    pub fn line(&self) -> String {
+        let kind = match self.kind {
+            HandlerKind::Counted => "",
+            HandlerKind::Declared => "declared shared-SRAM handler, not counted: ",
+            HandlerKind::NoReturn => "handler that cannot return, not counted: ",
+        };
+        format!(
+            "{kind}{} at 0x{:08x} ({})",
+            demangle(&self.function),
+            self.address,
+            self.vector
+        )
+    }
+}
+
+/// The hot calls of an image, each (function, via, site) once, and its vector handlers
+/// outside ISRAM.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct HotExits {
-    /// Direct calls, tail calls and calls through a long-branch thunk to code outside ISRAM.
+    /// Direct calls, tail calls and calls through a long-branch thunk to code outside ISRAM,
+    /// on every completed loop iteration or every handler entry that returns.
     pub direct: Vec<HotExit>,
-    /// Indirect calls and tail calls, whose callee is not known.
+    /// Indirect calls and tail calls in the same positions, whose callee is not known.
     pub indirect: Vec<HotExit>,
+    /// The second tier: calls leaving ISRAM, direct or indirect, on every loop iteration that
+    /// gets past a wait sharing the loop head ([`Context::AfterWait`]).
+    pub after_wait: Vec<HotExit>,
+    /// Vector handlers outside ISRAM, counted or not ([`HandlerKind`]).
+    pub handlers: Vec<OutsideHandler>,
+}
+
+impl HotExits {
+    /// The counted kinds, in the order of [`Limits::KEYS`]: their count and one line each.
+    pub fn kinds(&self) -> [(usize, Vec<String>); 4] {
+        let lines = |exits: &[HotExit]| exits.iter().map(HotExit::line).collect();
+        [
+            (self.direct.len(), lines(&self.direct)),
+            (self.indirect.len(), lines(&self.indirect)),
+            (self.after_wait.len(), lines(&self.after_wait)),
+            (
+                self.counted_handlers().count(),
+                self.counted_handlers().map(OutsideHandler::line).collect(),
+            ),
+        ]
+    }
+
+    /// The vector handlers outside ISRAM that are counted.
+    pub fn counted_handlers(&self) -> impl Iterator<Item = &OutsideHandler> {
+        self.handlers
+            .iter()
+            .filter(|h| h.kind == HandlerKind::Counted)
+    }
+}
+
+/// The most of each counted kind of [`HotExits`] an image may have. Once one limit is given, a
+/// kind without one may have none; with no limit given nothing is checked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits(pub [Option<u64>; 4]);
+
+impl Limits {
+    /// The budget keys; the `cargo rp1 check` options are the same words with `-`
+    /// (`--hot-exits`, ...).
+    pub const KEYS: [&'static str; 4] = [
+        "hot_exits",
+        "hot_indirect",
+        "hot_after_wait",
+        "handlers_outside_isram",
+    ];
+    /// What each kind counts, for messages.
+    pub const WHAT: [&'static str; 4] = [
+        "hot exits (calls that leave ISRAM on every completed iteration of a loop in an ISRAM \
+         function or every entry of an ISRAM handler that returns)",
+        "hot indirect calls (indirect calls in those positions, callee unknown)",
+        "hot exits after a wait (calls that leave ISRAM on every iteration of an ISRAM loop \
+         that gets past a wait sharing the loop head)",
+        "vector handlers outside ISRAM (that may return and are not in the declared \
+         shared-SRAM region)",
+    ];
+
+    /// The kind that a `cargo rp1 check` option limits.
+    pub fn option(option: &str) -> Option<usize> {
+        let key = option.strip_prefix("--")?.replace('-', "_");
+        Self::KEYS.iter().position(|k| *k == key)
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.iter().any(Option::is_some)
+    }
+
+    /// Each kind's (index, count, limit) when the limits are set.
+    pub fn counts(&self, hot: &HotExits) -> Vec<(usize, usize, u64)> {
+        if !self.is_set() {
+            return Vec::new();
+        }
+        let kinds = hot.kinds();
+        (0..4)
+            .map(|i| (i, kinds[i].0, self.0[i].unwrap_or(0)))
+            .collect()
+    }
 }
 
 /// The mapping symbols of the image: at each address, whether data (`$d`) or code (`$t`, `$a`)
@@ -497,8 +630,9 @@ struct Cfg {
     succ: Vec<Vec<usize>>,
     /// Reachable instructions that leave the function to its caller.
     exits: Vec<usize>,
-    /// Reachable `udf`.
-    traps: Vec<usize>,
+    /// Reachable instructions where an invocation stops without returning: traps and calls or
+    /// tail calls that cannot return.
+    stops: Vec<usize>,
     /// Reachable calls and tail calls.
     sites: Vec<Site>,
     address: Vec<u32>,
@@ -517,7 +651,7 @@ impl Cfg {
         let mut cfg = Cfg {
             succ: vec![Vec::new(); n],
             exits: Vec::new(),
-            traps: Vec::new(),
+            stops: Vec::new(),
             sites: Vec::new(),
             address: decoded.address.clone(),
             idom: Vec::new(),
@@ -532,6 +666,8 @@ impl Cfg {
             let (mut succ, exit) = decoded.successors(k, returns)?;
             if exit {
                 cfg.exits.push(k);
+            } else if succ.is_empty() {
+                cfg.stops.push(k);
             }
             match decoded.insns[k] {
                 Insn::Call {
@@ -551,7 +687,6 @@ impl Cfg {
                     conditional: falls,
                     tail: true,
                 }),
-                Insn::Trap { .. } => cfg.traps.push(k),
                 _ => {}
             }
             succ.sort_unstable();
@@ -560,7 +695,7 @@ impl Cfg {
             cfg.succ[k] = succ;
         }
         cfg.exits.sort_unstable();
-        cfg.traps.sort_unstable();
+        cfg.stops.sort_unstable();
         cfg.sites.sort_by_key(|s| s.at);
         cfg.dominators();
         cfg.find_loops()?;
@@ -708,9 +843,16 @@ impl Cfg {
         pred
     }
 
-    /// Whether `k` runs on every invocation that returns to the caller.
+    /// Whether `k` runs on every invocation that returns to the caller: it dominates every
+    /// return. Paths that end abnormally do not count. When the function cannot return, every
+    /// invocation that stops (at a trap or a call that cannot return) runs it instead.
     fn every_invocation(&self, k: usize) -> bool {
-        !self.exits.is_empty() && self.exits.iter().all(|&e| self.dominates(k, e))
+        let ends = if self.exits.is_empty() {
+            &self.stops
+        } else {
+            &self.exits
+        };
+        !ends.is_empty() && ends.iter().all(|&e| self.dominates(k, e))
     }
 
     /// The loop, if any, on whose every completed iteration `k` runs: `k` dominates every
@@ -723,41 +865,21 @@ impl Cfg {
             })
             .map(|(&h, _)| self.address[h])
     }
-}
 
-/// Where an invocation of a function can end, as [`Image::ends`] finds it.
-struct Ends {
-    /// The invocation may end at this instruction: a return or tail call to the caller, a
-    /// trap, or a call or tail call that may not return.
-    end: Vec<bool>,
-    /// The invocation may end here without returning to its caller.
-    stop: Vec<bool>,
-    /// Some path from this instruction reaches an end: a loop without one never finishes.
-    finish: Vec<bool>,
-}
-
-impl Ends {
-    /// Whether every invocation runs `k`: no end, and no loop that cannot finish, is reachable
-    /// from the entry without passing `k`.
-    fn unavoidable(&self, cfg: &Cfg, k: usize) -> bool {
-        let mut seen = vec![false; cfg.succ.len()];
-        let mut todo = vec![0];
-        while let Some(n) = todo.pop() {
-            if n == k || std::mem::replace(&mut seen[n], true) {
-                continue;
-            }
-            if self.end[n] || !self.finish[n] {
-                return false;
-            }
-            todo.extend(&cfg.succ[n]);
-        }
-        true
-    }
-
-    /// Whether some invocation may not return: it can reach a trap, a call that may not return
-    /// or a loop that cannot finish.
-    fn diverges(&self, cfg: &Cfg) -> bool {
-        (0..cfg.succ.len()).any(|n| cfg.reachable(n) && (self.stop[n] || !self.finish[n]))
+    /// The loop, if any, on whose every iteration that gets past its wait `k` runs: `k`
+    /// dominates some of its latches and every other latch dominates `k` (its back edge is
+    /// taken before `k` is reached). Checked after [`Cfg::hot_loop`].
+    fn after_wait(&self, k: usize) -> Option<u32> {
+        self.loops
+            .iter()
+            .find(|(_, (latches, body))| {
+                body.contains(&k)
+                    && latches.iter().any(|&l| self.dominates(k, l))
+                    && latches
+                        .iter()
+                        .all(|&l| self.dominates(k, l) || self.dominates(l, k))
+            })
+            .map(|(&h, _)| self.address[h])
     }
 }
 
@@ -769,16 +891,8 @@ enum Callee {
     Indirect,
 }
 
-/// In which sense a call runs every time: on every invocation that returns (a completed loop
-/// iteration returns from its calls), or on every invocation (a handler entry).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Every {
-    Returning,
-    Invocation,
-}
-
-/// The calls leaving ISRAM that an ISRAM function makes every time: (site, callee), `None` for
-/// an indirect call.
+/// The calls leaving ISRAM that an ISRAM function makes on every invocation: (site, callee),
+/// `None` for an indirect call.
 type Calls = Vec<(u32, Option<String>)>;
 
 /// What a function contributes to the result, compared across the readings of its open table
@@ -788,7 +902,6 @@ struct Summary {
     sites: Vec<SiteSummary>,
     loops: bool,
     returns: bool,
-    diverges: bool,
 }
 
 /// A site as the result sees it.
@@ -800,8 +913,31 @@ struct SiteSummary {
     tail: bool,
     /// The loop on whose every completed iteration it runs.
     hot_loop: Option<u32>,
-    every_returning: bool,
+    /// The loop on whose every iteration past its wait it runs.
+    after_wait: Option<u32>,
     every_invocation: bool,
+}
+
+impl Summary {
+    fn new(cfg: &Cfg, returns: bool) -> Self {
+        Self {
+            sites: cfg
+                .sites
+                .iter()
+                .map(|s| SiteSummary {
+                    address: s.address,
+                    target: s.target,
+                    conditional: s.conditional,
+                    tail: s.tail,
+                    hot_loop: cfg.hot_loop(s.at),
+                    after_wait: cfg.after_wait(s.at),
+                    every_invocation: cfg.every_invocation(s.at),
+                })
+                .collect(),
+            loops: !cfg.loops.is_empty(),
+            returns,
+        }
+    }
 }
 
 struct Image<'a> {
@@ -812,19 +948,9 @@ struct Image<'a> {
     thunks: BTreeMap<u32, u32>,
     /// A name for every function entry.
     names: BTreeMap<u32, &'a str>,
-    /// Entries of the decoded functions, and of those that may return.
-    decoded: BTreeSet<u32>,
-    returning: BTreeSet<u32>,
 }
 
 impl Image<'_> {
-    fn returns(&self, target: Target) -> bool {
-        match target {
-            Target::Indirect => true,
-            Target::Address(a) => !self.decoded.contains(&a) || self.returning.contains(&a),
-        }
-    }
-
     fn resolve(&self, name: &str, site: &Site) -> Result<Callee> {
         let Target::Address(mut address) = site.target else {
             return Ok(Callee::Indirect);
@@ -855,185 +981,85 @@ impl Image<'_> {
             .map_or_else(|| format!("0x{address:08x}"), |n| n.to_string())
     }
 
-    /// Where an invocation of `cfg` can end; `diverges` memoises the ISRAM callees.
-    fn ends(
-        &self,
-        name: &str,
-        cfg: &Cfg,
-        diverges: &mut BTreeMap<u32, Option<bool>>,
-    ) -> Result<Ends> {
-        let n = cfg.succ.len();
-        let mut stop = vec![false; n];
-        for &t in &cfg.traps {
-            stop[t] = true;
-        }
-        for k in (0..n).filter(|&k| cfg.reachable(k)) {
-            stop[k] |= cfg.succ[k].is_empty() && !cfg.exits.contains(&k);
-        }
-        for site in &cfg.sites {
-            let callee_diverges = match self.resolve(name, site)? {
-                Callee::Isram(g) => self.diverges(g, diverges)?,
-                _ => false,
-            };
-            stop[site.at] |= !self.returns(site.target) || callee_diverges;
-        }
-        let mut end = stop.clone();
-        for &e in &cfg.exits {
-            end[e] = true;
-        }
-        let pred = cfg.predecessors();
-        let mut finish = vec![false; n];
-        let mut todo: Vec<usize> = (0..n).filter(|&k| end[k] && cfg.reachable(k)).collect();
-        while let Some(k) = todo.pop() {
-            if !std::mem::replace(&mut finish[k], true) {
-                todo.extend(&pred[k]);
-            }
-        }
-        Ok(Ends { end, stop, finish })
-    }
-
-    /// Whether some invocation of the ISRAM function at `address` may not return. Recursion
-    /// may not.
-    fn diverges(&self, address: u32, memo: &mut BTreeMap<u32, Option<bool>>) -> Result<bool> {
-        match memo.get(&address) {
-            Some(Some(done)) => return Ok(*done),
-            Some(None) => return Ok(true),
-            None => {}
-        }
-        memo.insert(address, None);
-        let (name, cfg) = &self.cfgs[&address];
-        let diverges = self.ends(name, cfg, memo)?.diverges(cfg);
-        memo.insert(address, Some(diverges));
-        Ok(diverges)
-    }
-
-    fn summary(
-        &self,
-        name: &str,
-        cfg: &Cfg,
-        returns: bool,
-        diverges: &mut BTreeMap<u32, Option<bool>>,
-    ) -> Result<Summary> {
-        let ends = self.ends(name, cfg, diverges)?;
-        Ok(Summary {
-            sites: cfg
-                .sites
-                .iter()
-                .map(|s| SiteSummary {
-                    address: s.address,
-                    target: s.target,
-                    conditional: s.conditional,
-                    tail: s.tail,
-                    hot_loop: cfg.hot_loop(s.at),
-                    every_returning: cfg.every_invocation(s.at),
-                    every_invocation: ends.unavoidable(cfg, s.at),
-                })
-                .collect(),
-            loops: !cfg.loops.is_empty(),
-            returns,
-            diverges: ends.diverges(cfg),
-        })
-    }
-
-    /// The calls leaving ISRAM that the ISRAM function at `address` makes every time, in the
-    /// sense of `every`. `path` holds the functions whose calls are being collected: reaching
-    /// one of them again is recursion through calls that run every time, which a summary per
-    /// function cannot express, and is refused.
-    fn every(
-        &self,
-        address: u32,
-        every: Every,
-        memo: &mut BTreeMap<(u32, Every), Calls>,
-        path: &mut Vec<u32>,
-        diverges: &mut BTreeMap<u32, Option<bool>>,
-    ) -> Result<Calls> {
-        if let Some(done) = memo.get(&(address, every)) {
+    /// The calls leaving ISRAM that the ISRAM function at `address` makes on every invocation
+    /// ([`Cfg::every_invocation`]), through its ISRAM callees. Recursion is refused before
+    /// ([`Image::refuse_cycles`]), so the descent ends.
+    fn every(&self, address: u32, memo: &mut BTreeMap<u32, Calls>) -> Result<Calls> {
+        if let Some(done) = memo.get(&address) {
             return Ok(done.clone());
         }
-        if let Some(from) = path.iter().position(|&f| f == address) {
-            let cycle: Vec<String> = path[from..]
-                .iter()
-                .chain([&address])
-                .map(|f| demangle(self.cfgs[f].0))
-                .collect();
-            return Err(refuse(
-                self.cfgs[&address].0,
-                format!(
-                    "recursive calls between ISRAM functions on every invocation: {}",
-                    cycle.join(" -> ")
-                ),
-            ));
-        }
-        path.push(address);
         let (name, cfg) = &self.cfgs[&address];
-        let ends = self.ends(name, cfg, diverges)?;
         let mut out = Vec::new();
         for site in &cfg.sites {
-            let runs = match every {
-                Every::Returning => cfg.every_invocation(site.at),
-                Every::Invocation => ends.unavoidable(cfg, site.at),
-            };
-            if site.conditional || !runs {
+            if site.conditional || !cfg.every_invocation(site.at) {
                 continue;
             }
             match self.resolve(name, site)? {
                 Callee::Outside(a) => out.push((site.address, Some(self.name(a)))),
                 Callee::Indirect => out.push((site.address, None)),
-                Callee::Isram(g) => out.extend(self.every(g, every, memo, path, diverges)?),
+                Callee::Isram(g) => out.extend(self.every(g, memo)?),
             }
         }
-        path.pop();
-        memo.insert((address, every), out.clone());
+        memo.insert(address, out.clone());
         Ok(out)
     }
 
-    /// Refuses a cycle of direct tail calls between ISRAM functions: each turn of it is a loop
-    /// that no function's own graph contains.
-    fn refuse_tail_cycles(&self) -> Result<()> {
-        let mut edges: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    /// Refuses recursion through an ISRAM function: a cycle of direct calls and tail calls
+    /// (`decoded` gives those of the shared-SRAM functions) that passes through one. Each turn
+    /// of it is a loop that no function's own graph contains.
+    fn refuse_cycles(&self, decoded: &BTreeMap<u32, Decoded>) -> Result<()> {
+        let through_thunk = |a: u32| self.thunks.get(&a).copied().unwrap_or(a);
+        let mut edges: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         for (&address, (name, cfg)) in &self.cfgs {
-            for site in cfg.sites.iter().filter(|s| s.tail) {
-                if let Callee::Isram(g) = self.resolve(name, site)? {
-                    edges.entry(address).or_default().push(g);
+            for site in &cfg.sites {
+                if let Callee::Isram(g) | Callee::Outside(g) = self.resolve(name, site)? {
+                    edges.entry(address).or_default().insert(g);
                 }
             }
         }
-        // 1 on the DFS path, 2 done.
-        let mut color: BTreeMap<u32, u8> = BTreeMap::new();
-        for &root in edges.keys() {
-            if color.contains_key(&root) {
-                continue;
+        for (&address, d) in decoded.iter().filter(|(a, _)| !self.isram.contains(*a)) {
+            for insn in &d.insns {
+                if let Insn::Call {
+                    target: Target::Address(target),
+                    ..
+                }
+                | Insn::Tail {
+                    target: Target::Address(target),
+                    ..
+                } = *insn
+                {
+                    edges
+                        .entry(address)
+                        .or_default()
+                        .insert(through_thunk(target));
+                }
             }
-            let mut path = vec![(root, 0usize)];
-            color.insert(root, 1);
-            while let Some(&mut (f, ref mut next)) = path.last_mut() {
-                let Some(&g) = edges.get(&f).and_then(|e| e.get(*next)) else {
-                    color.insert(f, 2);
-                    path.pop();
-                    continue;
-                };
-                *next += 1;
-                match color.get(&g) {
-                    None => {
-                        color.insert(g, 1);
-                        path.push((g, 0));
-                    }
-                    Some(1) => {
-                        let from = path.iter().position(|&(h, _)| h == g).unwrap();
-                        let cycle: Vec<String> = path[from..]
-                            .iter()
-                            .chain([&(g, 0)])
-                            .map(|&(h, _)| demangle(self.cfgs[&h].0))
-                            .collect();
+        }
+        for (&start, (name, _)) in &self.cfgs {
+            // Breadth first from `start`'s callees back to `start`; `from` records the path.
+            let mut from: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut todo = std::collections::VecDeque::from([start]);
+            while let Some(f) = todo.pop_front() {
+                for &g in edges.get(&f).into_iter().flatten() {
+                    if g == start {
+                        // `f` back to `start`, which has no entry in `from`.
+                        let mut cycle = vec![f];
+                        while let Some(&p) = from.get(cycle.last().unwrap()) {
+                            cycle.push(p);
+                        }
+                        cycle.reverse();
+                        cycle.push(start);
+                        let cycle: Vec<String> =
+                            cycle.iter().map(|&f| demangle(&self.name(f))).collect();
                         return Err(refuse(
-                            self.cfgs[&g].0,
-                            format!(
-                                "direct tail calls form a cycle between ISRAM functions: {}",
-                                cycle.join(" -> ")
-                            ),
+                            name,
+                            format!("calls form a cycle through ISRAM: {}", cycle.join(" -> ")),
                         ));
                     }
-                    Some(_) => {}
+                    if g != start && !from.contains_key(&g) {
+                        from.insert(g, f);
+                        todo.push_back(g);
+                    }
                 }
             }
         }
@@ -1050,12 +1076,14 @@ fn refuse(name: &str, why: String) -> Box<dyn std::error::Error> {
 }
 
 /// The hot exits of the ISRAM functions among `functions` (every function symbol of the
-/// image with a size). `handlers` are the vector table entries with a description each;
-/// `mapping` the mapping symbols; `read_word` reads immutable image words (switch tables).
+/// image with a size). `declared` is the declared shared-SRAM region (`__scold..__ecold`);
+/// `handlers` are the vector table entries with a description each; `mapping` the mapping
+/// symbols; `read_word` reads immutable image words (switch tables).
 pub(crate) fn analyse(
     program: &Program,
     functions: &[Function],
     isram: Range<u32>,
+    declared: Range<u32>,
     handlers: &BTreeMap<u32, String>,
     mapping: &Mapping,
     read_word: impl Fn(u32) -> Option<u32>,
@@ -1111,8 +1139,6 @@ pub(crate) fn analyse(
         cfgs: BTreeMap::new(),
         thunks: BTreeMap::new(),
         names,
-        decoded: decoded.keys().copied().collect(),
-        returning: returning.clone(),
     };
     // The other readings of functions with open table bytes: (graph, may return).
     let mut readings: BTreeMap<u32, Vec<(Cfg, bool)>> = BTreeMap::new();
@@ -1221,29 +1247,29 @@ pub(crate) fn analyse(
         }
     }
     // Open table bytes must not change the result.
-    let mut diverges = BTreeMap::new();
     for (address, others) in &readings {
         let (name, cfg) = &image.cfgs[address];
-        let first = image.summary(name, cfg, returning.contains(address), &mut diverges)?;
-        for (other, returns) in others {
-            if image.summary(name, other, *returns, &mut diverges)? != first {
-                let open = &decoded[address].open;
-                let tables: Vec<String> = open
-                    .iter()
-                    .map(|&(k, _)| format!("0x{:08x}", decoded[address].address[k]))
-                    .collect();
-                return Err(refuse(
-                    name,
-                    format!(
-                        "the last byte of the TBB table at {} may be an entry or alignment \
-                         padding, and the result depends on which",
-                        tables.join(", ")
-                    ),
-                ));
-            }
+        let first = Summary::new(cfg, returning.contains(address));
+        if others
+            .iter()
+            .any(|(other, returns)| Summary::new(other, *returns) != first)
+        {
+            let open = &decoded[address].open;
+            let tables: Vec<String> = open
+                .iter()
+                .map(|&(k, _)| format!("0x{:08x}", decoded[address].address[k]))
+                .collect();
+            return Err(refuse(
+                name,
+                format!(
+                    "the last byte of the TBB table at {} may be an entry or alignment \
+                     padding, and the result depends on which",
+                    tables.join(", ")
+                ),
+            ));
         }
     }
-    image.refuse_tail_cycles()?;
+    image.refuse_cycles(&decoded)?;
     let mut memo = BTreeMap::new();
     let mut found: BTreeMap<(String, Option<String>, u32), HotExit> = BTreeMap::new();
     for (&address, (name, cfg)) in &image.cfgs {
@@ -1251,14 +1277,15 @@ pub(crate) fn analyse(
         if cfg.loops.is_empty() && !handler {
             continue;
         }
-        let ends = image.ends(name, cfg, &mut diverges)?;
         for site in cfg.sites.iter().filter(|s| !s.conditional) {
-            let (context, every) = match cfg.hot_loop(site.at) {
-                Some(head) => (Context::Loop(head), Every::Returning),
-                None if handler && ends.unavoidable(cfg, site.at) => {
-                    (Context::Handler, Every::Invocation)
-                }
-                None => continue,
+            let context = if let Some(head) = cfg.hot_loop(site.at) {
+                Context::Loop(head)
+            } else if handler && cfg.every_invocation(site.at) {
+                Context::Handler
+            } else if let Some(head) = cfg.after_wait(site.at) {
+                Context::AfterWait(head)
+            } else {
+                continue;
             };
             let calls: Vec<(Option<String>, u32, Option<String>)> =
                 match image.resolve(name, site)? {
@@ -1267,27 +1294,58 @@ pub(crate) fn analyse(
                     Callee::Isram(g) => {
                         let via = image.cfgs[&g].0.to_string();
                         image
-                            .every(g, every, &mut memo, &mut Vec::new(), &mut diverges)?
+                            .every(g, &mut memo)?
                             .into_iter()
                             .map(|(s, c)| (Some(via.clone()), s, c))
                             .collect()
                     }
                 };
             for (via, site, callee) in calls {
-                found
-                    .entry((name.to_string(), via.clone(), site))
-                    .or_insert(HotExit {
-                        function: name.to_string(),
-                        via,
-                        site,
-                        callee,
-                        context,
-                    });
+                let exit = HotExit {
+                    function: name.to_string(),
+                    via: via.clone(),
+                    site,
+                    callee,
+                    context,
+                };
+                // One entry per (function, via, site); the first tier wins over the second.
+                let entry = found
+                    .entry((name.to_string(), via, site))
+                    .or_insert(exit.clone());
+                if matches!(entry.context, Context::AfterWait(_))
+                    && !matches!(context, Context::AfterWait(_))
+                {
+                    *entry = exit;
+                }
             }
         }
     }
-    let (indirect, direct) = found.into_values().partition(|e| e.callee.is_none());
-    Ok(HotExits { direct, indirect })
+    let (after_wait, first): (Vec<_>, Vec<_>) = found
+        .into_values()
+        .partition(|e| matches!(e.context, Context::AfterWait(_)));
+    let (indirect, direct) = first.into_iter().partition(|e| e.callee.is_none());
+    let handlers = handlers
+        .iter()
+        .filter(|(a, _)| !isram.contains(*a))
+        .map(|(&address, vector)| OutsideHandler {
+            function: image.name(address),
+            address,
+            vector: vector.clone(),
+            kind: if declared.contains(&address) {
+                HandlerKind::Declared
+            } else if !returns(Target::Address(address)) {
+                HandlerKind::NoReturn
+            } else {
+                HandlerKind::Counted
+            },
+        })
+        .collect();
+    Ok(HotExits {
+        direct,
+        indirect,
+        after_wait,
+        handlers,
+    })
 }
 
 #[cfg(test)]

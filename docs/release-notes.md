@@ -2,6 +2,34 @@
 
 STATIC
 
+- **STATIC.** `cargo rp1 check`'s hot exits had false negatives; they are closed, and the
+  check counts four kinds ([rules](build.md#hot-exit-の検査)).
+  - A handler call is hot when it dominates every return of the handler. Paths that end
+    abnormally (a panic, a trap, a loop without an exit) no longer hide it: before, one bounds
+    check before the call, or an ISRAM helper that could panic, kept it from being counted.
+  - Indirect calls in hot positions are a limit of their own (`hot_indirect`,
+    `--hot-indirect`), not only a printed count.
+  - A call after a wait that shares the loop head with the service loop (wait for a flag,
+    then call) is counted in a second tier (`hot_after_wait`, `--hot-after-wait`); the same
+    loop with its own wait head was already a hot exit.
+  - Vector handlers outside ISRAM are listed and counted (`handlers_outside_isram`,
+    `--handlers-outside-isram`), except those in the declared shared-SRAM region
+    (`#[interrupt(.., sram)]`, `#[resident]`, `#[cold]`: the PERSTn detector, proc0's SCMI
+    server, the unhandled-IRQ handler) and those that cannot return (the core park handler),
+    which are listed as not counted.
+  - Recursion through an ISRAM function, conditional or through shared-SRAM functions, is
+    refused like tail-call cycles were.
+  - The check covers calls only, not loads and stores to shared SRAM.
+
+  **Breaking:** giving any of the four limits (`hot_exits` in a budget row, `--hot-exits` on
+  the command line) holds the kinds without a limit at 0, so a row with only `hot_exits = 0`
+  now also requires no hot indirect call, no call after a wait and no counted handler outside
+  ISRAM. `Require::hot_exits` became `Require::hot` and `Budget::hot_exits` became
+  `Budget::hot` (`hot_exits::Limits`). Across the CI firmware rows (STATIC, 2026-12-09) no row
+  changes its result and none needs a new limit; the stricter rules see 83 more handler call
+  positions and 7 waits before a call, all into ISRAM functions whose every-invocation calls
+  stay in ISRAM.
+
 - **STATIC.** Fix: rp1-linux's mapped word accessors checked `offset + 4 <= len`, which wraps
   for the largest aligned offsets in a release build and let them reach the pointer arithmetic.
   They now check `offset <= len - 4`; only that assertion changed.

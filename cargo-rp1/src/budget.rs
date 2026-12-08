@@ -69,10 +69,11 @@ pub struct Budget {
     /// `resident_calls`: the count differs between images (7 to 20 over the CI images), so one
     /// gate for every image does not exist.
     pub resident_reach: Option<u64>,
-    /// The most hot exits the image may have (`hot_exits`): calls that leave ISRAM on every
-    /// iteration of an ISRAM loop or every entry of an ISRAM handler. Unlike the resident
-    /// counts it is a limit: a higher count fails.
-    pub hot_exits: Option<u64>,
+    /// The most hot exits of each kind the image may have (`hot_exits`, `hot_indirect`,
+    /// `hot_after_wait`, `handlers_outside_isram`; [`crate::hot_exits::Limits`]). Unlike the
+    /// resident counts they are limits: a higher count fails. Once one is given, a kind without
+    /// a key may have none.
+    pub hot: crate::hot_exits::Limits,
 }
 
 impl Budget {
@@ -103,9 +104,9 @@ impl Budget {
                 "owns",
                 "resident_calls",
                 "resident_reach",
-                "hot_exits",
             ]
             .contains(&k.as_str())
+                && !crate::hot_exits::Limits::KEYS.contains(&k.as_str())
                 && !ROOM.iter().any(|room| room.key == *k)
         }) {
             return Err(format!("{name}: unknown size budget {key}").into());
@@ -145,6 +146,10 @@ impl Budget {
                 }
             }
         };
+        let mut hot = crate::hot_exits::Limits::default();
+        for (limit, key) in hot.0.iter_mut().zip(crate::hot_exits::Limits::KEYS) {
+            *limit = count(key)?;
+        }
         Ok(Self {
             package: package.to_owned(),
             declaration_sha256: declaration_sha256.to_owned(),
@@ -152,7 +157,7 @@ impl Budget {
             blocks: owns.iter().map(block).collect::<Result<_>>()?,
             resident_calls: count("resident_calls")?,
             resident_reach: count("resident_reach")?,
-            hot_exits: count("hot_exits")?,
+            hot,
         })
     }
 
@@ -193,16 +198,17 @@ impl Budget {
                 None => over.push(format!("{what} {used} B exceeds its {limit} B size budget")),
             }
         }
-        if let Some(max) = self.hot_exits {
-            let hot = report.hot_exits.direct.len() as u64;
-            if hot > max {
-                over.push(format!("hot_exits {hot} exceeds its limit {max}"));
+        let hot = self.hot.counts(&report.hot_exits);
+        for &(i, count, max) in &hot {
+            if count as u64 > max {
+                let key = crate::hot_exits::Limits::KEYS[i];
+                over.push(format!("{key} {count} exceeds its limit {max}"));
             }
         }
         if over.is_empty() {
-            if let Some(max) = self.hot_exits {
-                let hot = report.hot_exits.direct.len();
-                line += &format!(" hot_exits {hot} (limit {max})");
+            for (i, count, max) in hot {
+                let key = crate::hot_exits::Limits::KEYS[i];
+                line += &format!(" {key} {count} (limit {max})");
             }
             if let (Some(baseline), Some(resident)) = (self.resident_calls, &report.resident) {
                 let calls = resident.calls_out.len() as u64;
@@ -417,14 +423,23 @@ mod tests {
                         context: crate::hot_exits::Context::Loop(0),
                     })
                     .collect(),
-                indirect: Vec::new(),
+                ..Default::default()
             },
             ..report([1, 1, 1, 1])
         };
         let budget = parse(&format!("{LIMITS}{OWNS}\nhot_exits=1")).unwrap();
-        assert_eq!(budget.hot_exits, Some(1));
+        assert_eq!(
+            budget.hot,
+            crate::hot_exits::Limits([Some(1), None, None, None])
+        );
         let line = budget.check(&with_hot(1)).unwrap();
-        assert!(line.ends_with(" hot_exits 1 (limit 1)"), "{line}");
+        assert!(
+            line.ends_with(
+                " hot_exits 1 (limit 1) hot_indirect 0 (limit 0) hot_after_wait 0 (limit 0) \
+                 handlers_outside_isram 0 (limit 0)"
+            ),
+            "{line}"
+        );
         let error = budget.check(&with_hot(2)).unwrap_err().to_string();
         assert_eq!(error, "hot_exits 2 exceeds its limit 1");
         let mut over = with_hot(2);
@@ -455,7 +470,7 @@ mod tests {
                 blocks: [0].into(),
                 resident_calls: None,
                 resident_reach: None,
-                hot_exits: None,
+                hot: Default::default(),
             }
         );
         let whole = format!("{LIMITS}{OWNS}");

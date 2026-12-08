@@ -193,10 +193,13 @@ jobs:
           cargo rp1 build --locked -p ${{ matrix.package }} ${{ matrix.bin && format('--bin {0}', matrix.bin) || '' }} --target thumbv7m-none-eabi
           ${{ matrix.profile && format('--profile {0}', matrix.profile) || '--release' }} ${{ matrix.features }}
       # Hot exits: calls that leave ISRAM on every completed iteration of a loop in an ISRAM
-      # function or every entry of an ISRAM handler (assuming a loop with an exit takes it).
-      # None is allowed but in two lab images that leave on purpose (`hot_exits`): the
-      # safe-outputs probe, whose SysTick handlers call into shared SRAM on every tick, and the
-      # SCMI preemption fixture, whose calibration loop calls an empty function in shared SRAM.
+      # function or every entry of an ISRAM handler that returns. `--hot-exits` also holds the
+      # other kinds at 0: indirect calls in those positions, calls after a wait that shares the
+      # loop head, and vector handlers outside ISRAM that may return and are not declared in
+      # shared SRAM. No direct hot exit is allowed but in two lab images that leave on purpose
+      # (`hot_exits`): the safe-outputs probe, whose SysTick handlers call into shared SRAM on
+      # every tick, and the SCMI preemption fixture, whose calibration loop calls an empty
+      # function in shared SRAM.
       - name: cargo rp1 check
         run: >-
           cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.bin || matrix.package }}
