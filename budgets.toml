@@ -78,8 +78,8 @@ hot_exits = 0
 [ring-lap]
 package = "ring-lap"
 declaration_sha256 = "84fe805c85b0f85daf43edf5de923847408e1a1628125dfbf6ac455f3a4f8a4b"
-image = 20208
-isram = 2084
+image = 20224
+isram = 2100
 dsram = 3168
 link_page = 384
 owns = ["UART0"]

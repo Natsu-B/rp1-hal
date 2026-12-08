@@ -6,8 +6,8 @@
 //! ```
 //!
 //! Opens the link, waits until it is Ready and calls `try_recv` for SECONDS (default 60), with a
-//! random pause of 0 to 31 µs after each call so that copies start at varying points of the
-//! writer's schedule. Each result counts as a whole message, a corrupt one (its words name two
+//! random pause of 0 to 7 µs after each call so that copies start at varying points of the
+//! writer's sends (a few µs each) while the reader stays close behind the writer. Each result counts as a whole message, a corrupt one (its words name two
 //! sequence numbers), `Lost(n)`, empty or another error (which ends the run); see
 //! [`tally::Tally`]. Prints the firmware status before and after, then `RING_LAP …`. Exits
 //! non-zero unless every message was whole, in order and accounted for.
@@ -72,7 +72,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
                 break;
             }
         }
-        pause(Duration::from_micros(random.next() % 32));
+        pause(Duration::from_micros(random.next() % 8));
     }
     let reader = env!("CARGO_BIN_NAME");
     println!(

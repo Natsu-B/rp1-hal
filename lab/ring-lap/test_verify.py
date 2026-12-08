@@ -77,9 +77,13 @@ class Verdict(unittest.TestCase):
 
     def test_the_race_must_be_exercised(self):
         self.fails(output(seconds=59), "ran 59 s")
-        self.fails(output(messages=9_999), "9999 whole messages")
+        self.fails(output(messages=59_999), "59999 whole messages")
         self.fails(output(lost1=99), "99 Lost(1) results")
-        self.fails(output(lost=0, lost_events=0, lost1=100), "writer span 400000 not above 400000")
+        self.fails(output(lost_events=59_999), "59999 Lost results, want at least 60000")
+        self.fails(output(messages=400_000, lost=100_000), "0.200 of the writer span lost, want at least 0.25")
+        self.passes(output(messages=300_000, lost=100_000))
+        # Losses outside the span (before the first or after the last whole message) do not count.
+        self.fails(output(lost=700_000, span=500_000, accounted=500_000), "0.200 of the writer span lost")
 
     def test_the_reader_and_the_image(self):
         self.fails(output(reader="ring-lap-control"), "reader ring-lap-control, expected ring-lap")

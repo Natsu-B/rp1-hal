@@ -18,13 +18,15 @@ PASS (`RING_LAP_VERDICT result=PASS`) needs all of:
   numbers), none out of order, no gap that the reported losses do not explain, no other error,
   and whole messages plus the losses reported between them equal to the writer's span.
 - Lapping and sample size: a run of at least MIN_SECONDS with at least MIN_MESSAGES whole
-  messages, at least MIN_LOST1 `Lost(1)` results, and a writer span above the messages read (the
-  writer outran the reader). These minima are set before any hardware run. A `Lost(1)` is either
-  the writer taking the reader's slot between the reader's check of the head and its last read
-  of the slot, or a catch-up when the head is depth + 1 = 3 ahead, which skips the oldest
-  message (on entry without copying a payload). The reader gets the same `Lost(1)` for both and
-  cannot count them apart. So the minima do not show that any copy was interrupted, nor that a
-  taking fell between the final two loads, the window the re-read fix closes.
+  messages, at least MIN_LOST_EVENTS `Lost` results of which at least MIN_LOST1 are `Lost(1)`,
+  and at least MIN_LAPPED of the writer's span lost (accounted minus whole messages, over the
+  span). These minima are set before any hardware run of the bursty writer; the README gives
+  the reasoning. A `Lost(n)` is either the writer taking the reader's slot between the reader's
+  check of the head and its last read of the slot, or a catch-up when the head is more than
+  depth (2) ahead, which skips the oldest messages (on entry without copying a payload). The
+  reader gets the same `Lost(n)` for both and cannot count them apart. So the minima do not show
+  that any copy was interrupted, nor that a taking fell between the final two loads, the window
+  the re-read fix closes.
 
 `control.txt`, if present, is reported on its own line and never makes the verdict pass. Its
 capture is checked first (status, ready line, `reader=ring-lap-control`, every count a number):
@@ -44,8 +46,10 @@ import labverify  # noqa: E402
 v7 = labverify.load(LAB / "v7/verify.py", "v7_verify")
 
 MIN_SECONDS = 60
-MIN_MESSAGES = 10_000
+MIN_MESSAGES = 60_000
+MIN_LOST_EVENTS = 60_000
 MIN_LOST1 = 100
+MIN_LAPPED = 0.25
 COUNTS = ("pops", "messages", "empty", "lost_events", "lost1", "lost", "corrupt", "backwards", "unaccounted",
           "errors", "writer_span", "accounted", "seconds")
 
@@ -86,10 +90,13 @@ def exercised(c, name):
                       Short)
     labverify.require(c["messages"] >= MIN_MESSAGES,
                       f"{name}: {c['messages']} whole messages, want at least {MIN_MESSAGES}", Short)
+    labverify.require(c["lost_events"] >= MIN_LOST_EVENTS,
+                      f"{name}: {c['lost_events']} Lost results, want at least {MIN_LOST_EVENTS}", Short)
     labverify.require(c["lost1"] >= MIN_LOST1, f"{name}: {c['lost1']} Lost(1) results, want at least {MIN_LOST1}",
                       Short)
-    labverify.require(c["writer_span"] > c["messages"],
-                      f"{name}: writer span {c['writer_span']} not above {c['messages']} messages read", Short)
+    lapped = (c["accounted"] - c["messages"]) / max(c["writer_span"], 1)
+    labverify.require(lapped >= MIN_LAPPED,
+                      f"{name}: {lapped:.3f} of the writer span lost, want at least {MIN_LAPPED}", Short)
 
 
 def in_order(c, name):
