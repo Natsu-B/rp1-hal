@@ -4,7 +4,10 @@
 //! consecutive reads is a pass. Each stamp is a boundary: the sampler reads an entry word right
 //! before and right after it, the product's published SCMI word (request count in the high half,
 //! rewritten by every IRQ57 entry) plus the lab's IRQ53 entry count. When the two reads agree, no
-//! interrupt ran across the stamp and the counts at the stamp are exact (a certified boundary).
+//! counted entry ran across the stamp and the counts at the stamp are exact (a certified boundary).
+//! An IRQ57 entry that serves no request (a duplicate or spurious event) rewrites the same value
+//! and is not seen here; this relies on `analyse.py` rejecting every batch in which the server's
+//! duplicate or spurious count moved.
 //! A stamp whose two reads differ is no boundary: an entry ran across it, and the interval goes
 //! on to the next certified stamp, spanning several passes (the record says how many). An
 //! interval is recorded if and only if the entry word moved between its two certified
