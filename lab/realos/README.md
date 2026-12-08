@@ -17,6 +17,7 @@ it waits for `eth0`.
 | SCMI modules | `build-scmi-modules.sh` (`KSRC`, `KHEADERS`, `OUT`) | user (cross gcc-14) |
 | Root file system | `prepare-rootfs.sh` (`ROOTFS`, `SCMI_MODULES`, `BACKUP_DIR`, optional `CLIENT_BIN`, `TFTP_DIR`, `UIO_RULES` and `UIO_USER`) | root |
 | initramfs | `build-initramfs.sh` (`ROOTFS`, `OUT`): the root file system's initramfs-tools in a chroot, `MODULES=list`, `BOOT=nfs`, xz. Requires `unmkinitramfs` on the host | root |
+| Standalone initramfs | `build-standalone-initramfs.sh` (`ROOTFS`, `CLIENT_BIN`, `OUT`): busybox, its libraries (read with `readelf`), the RP1 mailbox, SCMI and UIO modules and an `/init` that loads them and starts a console shell; no NFS root | user |
 | Boot set | `build-bootset.sh` (`ROOTFS`, `RP1_ELF`, `RP1BOOT_IMG`, `INITRAMFS`, `NFS_ROOT`, `OUT`). Requires `lsinitramfs` and a new output directory with an existing parent | user |
 | Target check | `check-realos.sh`, installed as `rp1-realos-check` | root on the target |
 | Device check | `check-linux-devices.sh`, installed as `rp1-device-check` | root on the target |
@@ -37,6 +38,16 @@ it waits for `eth0`.
   user to the group if the root's `etc/passwd` has it; otherwise it prints the `usermod` command
   for the target. Both files are saved like the other managed paths, so `--restore` removes the
   rules and the group again. It is off by default because the root console logs in as root.
+- STATIC (host tests only; not run on hardware): `build-standalone-initramfs.sh` writes a gzip
+  newc archive with owner 0:0, sorted names and a fixed time, so the same inputs give the same
+  bytes. Its `/init` loads `rp1-mailbox`, `scmi-core`, `scmi-module`, `scmi_transport_mailbox`,
+  `clk-scmi`, `uio` and `uio_pdrv_genirq of_id=generic-uio` with `insmod`, each after the
+  dependencies `modules.dep` lists, leaves out modules in `modules.builtin`, and decompresses
+  `.ko.xz`, `.ko.zst` and `.ko.gz` on the host. It prints `RP1_INITRAMFS_START`,
+  `RP1_INITRAMFS_INSMOD_FAIL <module>` per failure, `RP1_INITRAMFS_MODULES ok` (or the failed
+  names) and `RP1_INITRAMFS_SHELL`, then runs `/bin/sh` on the console. Clients go where
+  `prepare-rootfs.sh` puts them. Use `bundle.sh`'s default command line
+  (`rdinit=/init uio_pdrv_genirq.of_id=generic-uio`).
 - Before replacing `OUT`, `build-initramfs.sh` runs the unpacked `/bin/sh` in a chroot
   and checks for executable entry points and the required NFS and module files.
   `build-bootset.sh` checks the archive's module release against the selected kernel.
