@@ -670,8 +670,10 @@ budget after changing firmware features.
 To recover the previous NFS boot, take the test root offline as in step 4. Restore to
 the same directories. The helper checks the backup first, then verifies the restored
 TFTP tree and the saved root paths. It removes files it added, such as a new `linux-app`.
-It restores the content, modes, owners and times of the saved paths. It does not restore the
-modification times of their parent directories (**HW · 2026-12-08**, on a copy of the root).
+It restores the content, modes, owners and times of the saved paths. Last, it restores the
+modification times of the directories that held them before preparation; directories it
+created are removed (**STATIC**, host tests). The 2026-12-08 runs below predate this and left
+those directory times changed.
 With `UIO_RULES` it also returns exactly `etc/group`, `etc/gshadow`,
 `etc/udev/rules.d/70-rp1.rules` and the helper's staging names `etc/.group.rp1-new` and
 `etc/.gshadow.rp1-new` to their saved state: a file that existed (a previous rules file
