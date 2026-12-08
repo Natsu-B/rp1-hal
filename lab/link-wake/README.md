@@ -45,19 +45,37 @@ state stayed 1. The stop's terminal pulse was not observed, so "proc1's delibera
 publish and pulse" is still HYP, as are the rest of the paragraph above (proc0 terminals,
 panic and fault, PCIe down, IRQ53).
 
-**STATIC (Linux 6.12 source).** Why that run could not see the stop pulse: `uio_pdrv_genirq`
-disables the interrupt in its handler and enables it again only when user space writes 1 to
-`/dev/uioN`. While it is disabled, the kernel's flow handlers mark a new interrupt pending
-without counting it in `/proc/interrupts`, and replay it on enable. That run's probe never
-opened `rp1:irq`, so after the test pulse the vector stayed disabled. rp1-linux's own wait
-path (`notify::listener`) writes 1 when it opens the node and after every count it reads.
-`ping-client`'s `link-wake-probe` does the same through `rp1_linux::fixture::IrqEvents`, and
-`verify.py` judges the stop pulse as its own required check (`stop_pulse`).
+**STATIC (Raspberry Pi Linux 6.12.75 source).** What the a186 count can and cannot say.
+- The RP1 driver (`drivers/mfd/rp1.c`) installs `handle_level_irq` on each child interrupt,
+  `rp1:irq` included. Setting the edge type only changes RP1's MSI-X configuration, not that
+  flow handler.
+- `handle_level_irq` (`kernel/irq/chip.c`) masks and acks on entry. If the interrupt is
+  disabled, it sets `IRQS_PENDING` and returns before the interrupt is counted for
+  `/proc/interrupts`.
+- `uio_pdrv_genirq` disables the interrupt in its handler. It enables it again when user space
+  writes a nonzero value to `/dev/uioN`.
+- Enabling makes a retained pending interrupt eligible for delivery. Whether the kernel resends
+  one it recorded as pending is conditional (`kernel/irq/resend.c`).
+- Opening `/dev/uioN` baselines the new file's event count (`drivers/uio/uio.c`). An event the
+  kernel published before the open is therefore never reported to that file.
+
+That run's probe never opened `rp1:irq`, and nothing else did. The flat count after the stop is
+consistent with the interrupt being left disabled after the test pulse; it does not show
+whether the stop pulsed. rp1-linux's own wait path (`notify::listener`) writes 1 when it opens
+the node and after every count it reads, and `rp1_linux::fixture::IrqEvents` does the same.
+
+`ping-client`'s `link-wake-probe` holds `rp1:irq` for the whole run. Before each command it
+counts a quiet window as stale activity. It sends `sequence << 8 | command` and reports, per
+command, its own UIO count, the kernel's `rp1:irq` delta, a count left ready at the deadline and
+proc1's completion word. `verify.py` passes the stop pulse (`stop_pulse`) only on the stop's own
+row: one interrupt read, one counted by the kernel, and a completion that says
+`pulse_terminals` returned `Ok(true)`. Stale activity, a count in flight or a missing completion
+make it inconclusive. Totals never stand in for a row.
 
 ```sh
 link-wake-probe 1:4 1:1          # on the CM5, as root; output to probe.txt
 linux-status > status-end.txt
-python3 lab/link-wake/verify.py <log directory>
+python3 lab/link-wake/verify.py <log directory> --bundle <rp1.bundle ID of the deployed set>
 ```
 
 ## Startup storage
