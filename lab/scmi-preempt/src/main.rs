@@ -1,11 +1,18 @@
 //! How long proc0's SCMI server (IRQ57, priority 6) holds off lower-priority code.
 //!
-//! A sampler in ISRAM reads proc0's SysTick in a tight loop and records every gap longer than
-//! [`THRESHOLD`] cycles, with the SCMI header the server has just answered. It runs as proc0's
-//! thread (`THREAD`), inside a priority 7 handler (`HANDLER`), or as the thread while a lab
-//! wrapper replaces vector 57 at run time and stamps the product's handler (`WRAPPED`). The
-//! product's handler is unchanged in every mode. `collect.py` drives the batches from Linux and
-//! drains the records, `analyse.py` reports them.
+//! A sampler in ISRAM reads proc0's SysTick in a tight loop. The interval between two
+//! consecutive reads is a pass; a pass of at least [`THRESHOLD`] cycles is a gap and gets a
+//! record. Every interval of a batch, from the first stamp to the last, is classified, so no
+//! interrupt can fall between two intervals: the record push and the command poll lie inside the
+//! next interval, whose class says so, and each class keeps its own histogram of quiet passes as
+//! its baseline. A record holds the product's request count and the IRQ53 count over its
+//! interval, so an interval with two IRQ57 entries or with an IRQ53 is visible.
+//!
+//! The sampler runs as proc0's thread (`THREAD`), inside a priority 7 handler (`HANDLER`), or as
+//! the thread while a lab wrapper replaces vector 57 at run time and stamps a call to the
+//! product's handler (`WRAPPED`). In the first two modes vector 57 is the product's handler.
+//! Vector 53 is wrapped in every mode, only to count its entries. `collect.py` drives the batches
+//! from Linux and `analyse.py` reports them.
 #![no_std]
 #![no_main]
 
@@ -22,11 +29,16 @@ rp1_rt::bind!();
 unsafe extern "C" {
     /// The product's IRQ57 handler (the SCMI server), resident in shared SRAM.
     fn __rp1_p0_PROC_MISC();
+    /// The product's IRQ53 handler (PERSTn).
+    fn __rp1_p0_PCIE_OUT();
 }
 
 /// Host command word and the address of [`SHARED`], in the lab words of the link page.
 const COMMAND: *mut u32 = (rp1_proto::LINK_START + 0x28) as *mut u32;
 const DESCRIPTOR: *mut u32 = (rp1_proto::LINK_START + 0x2c) as *mut u32;
+/// The SCMI server's published state: `Serving` carries the request count in the high half.
+const PLAT_SCMI: *const u32 =
+    (rp1_proto::LINK_START + rp1_proto::status::PLAT_SCMI as u32) as *const u32;
 const RUN: u32 = 0x5350_0100;
 const STOP: u32 = 0x5350_0200;
 const FINISH: u32 = 0x5350_0300;
@@ -36,14 +48,23 @@ const THREAD: u32 = 0;
 const HANDLER: u32 = 1;
 const WRAPPED: u32 = 2;
 
-/// A pass longer than this many cycles is a gap. One pass takes a few cycles.
-const THRESHOLD: u32 = 64;
+/// A pass of at least this many cycles is a gap. A quiet pass, also one holding a record push
+/// or a poll, is far shorter; the shortest IRQ57 is far longer (HW 2026-12-08: 681 cycles).
+const THRESHOLD: u32 = 256;
 /// Passes between two reads of the command word, which is in shared SRAM.
 const POLL_PASSES: u32 = 4096;
 const CALIBRATIONS: u32 = 256;
+/// Interval classes: what besides the loop lies between the two stamps of a pass.
+const AFTER_RECORD: usize = 1;
+const AFTER_POLL: usize = 2;
+const CLASSES: usize = 4;
+/// Quiet passes are counted in bins of two cycles below the threshold.
+const BIN_SHIFT: u32 = 1;
+const BINS: usize = (THRESHOLD >> BIN_SHIFT) as usize;
 
 const SHMEM: usize = rp1_hal::scmi::SHMEM;
-/// SCMI shared memory words: LENGTH, message header, first payload word.
+/// SCMI shared memory words: channel status (bit 0 FREE), LENGTH, message header, payload.
+const SHMEM_STATUS: usize = 1;
 const SHMEM_LENGTH: usize = 5;
 const SHMEM_HEADER: usize = 6;
 const SHMEM_PAYLOAD: usize = 7;
@@ -53,14 +74,21 @@ const SYSTICK_RVR: *mut u32 = 0xe000_e014 as *mut u32;
 const SYSTICK_CVR: *mut u32 = 0xe000_e018 as *mut u32;
 const MASK: u32 = 0xff_ffff;
 const VTOR: *const u32 = 0xe000_ed08 as *const u32;
+const IRQ53: usize = 53;
 const IRQ57: usize = 57;
+const TIMER_0_IRQ: usize = 26;
 
-// Proc0's DSRAM. The wrapper writes them, the sampler reads them after a gap.
+// Proc0's DSRAM. The wrappers write them, the sampler reads them after a gap.
 static WRAP_ENTRIES: AtomicU32 = AtomicU32::new(0);
-static WRAP_BODY: AtomicU32 = AtomicU32::new(0);
+static WRAP_SPAN: AtomicU32 = AtomicU32::new(0);
 static WRAP_HEADER: AtomicU32 = AtomicU32::new(0);
-static WRAP_ARG: AtomicU32 = AtomicU32::new(0);
+static WRAP_ARG0: AtomicU32 = AtomicU32::new(0);
+static WRAP_ARG1: AtomicU32 = AtomicU32::new(0);
+static ENTRIES53: AtomicU32 = AtomicU32::new(0);
 static HANDLER_RAN: AtomicBool = AtomicBool::new(false);
+/// Quiet-pass histograms of the running batch, one per interval class. Only the sampler
+/// writes them; the thread copies them to shared SRAM after the batch.
+static mut HISTOGRAM: [[u32; BINS]; CLASSES] = [[0; BINS]; CLASSES];
 
 /// The fixture owns proc0's SysTick: free-running on clk_sys, without its exception.
 fn systick_init() {
@@ -82,12 +110,28 @@ fn shmem(word: usize) -> u32 {
     unsafe { ((SHMEM + 4 * word) as *const u32).read_volatile() }
 }
 
+/// The product's request count as IRQ57 last published it (saturates at 0xffff).
+#[inline(always)]
+fn requests() -> u32 {
+    (unsafe { PLAT_SCMI.read_volatile() }) >> 16
+}
+
 #[inline(always)]
 fn command() -> u32 {
     unsafe { COMMAND.read_volatile() }
 }
 
-/// The record ring and header words in shared SRAM. Linux reads them through the BAR.
+#[inline(always)]
+fn mask() {
+    unsafe { core::arch::asm!("cpsid i", options(nomem, nostack, preserves_flags)) };
+}
+
+#[inline(always)]
+fn unmask() {
+    unsafe { core::arch::asm!("cpsie i", options(nomem, nostack, preserves_flags)) };
+}
+
+/// The record ring, histograms and header words in shared SRAM. Linux reads them through the BAR.
 mod shared {
     use super::*;
 
@@ -97,26 +141,37 @@ mod shared {
         pub const HEADER_WORDS: usize = 2;
         pub const CAPACITY: usize = 3;
         pub const RECORD_WORDS: usize = 4;
+        /// RUNNING once the sampler has taken its first stamp.
         pub const STATE: usize = 5;
         pub const MODE: usize = 6;
         pub const BATCH: usize = 7;
         pub const THRESHOLD: usize = 8;
         pub const POLLS: usize = 9;
-        pub const PASS_MIN: usize = 10;
-        pub const PASS_MAX: usize = 11;
-        pub const GAPS: usize = 12;
-        pub const REQUESTS_BEFORE: usize = 13;
-        pub const REQUESTS_AFTER: usize = 14;
-        pub const SPURIOUS_BEFORE: usize = 15;
-        pub const SPURIOUS_AFTER: usize = 16;
-        pub const DUPLICATES_BEFORE: usize = 17;
-        pub const DUPLICATES_AFTER: usize = 18;
-        pub const WRAP_ENTRIES: usize = 19;
-        pub const STAMP_MIN: usize = 20;
-        pub const STAMP_MAX: usize = 21;
-        pub const MS_CYCLES: usize = 22;
-        pub const LENGTH_US: usize = 23;
-        pub const POLL_PASSES: usize = 24;
+        pub const NONCE: usize = 10;
+        pub const GAPS: usize = 11;
+        /// The product's request count at the first and the last stamp, read with interrupts
+        /// masked next to the stamp.
+        pub const REQUESTS_FIRST: usize = 12;
+        pub const REQUESTS_LAST: usize = 13;
+        /// `ScmiStats` before and after the batch (a wider window than the stamps).
+        pub const REQUESTS_BEFORE: usize = 14;
+        pub const REQUESTS_AFTER: usize = 15;
+        pub const SPURIOUS_BEFORE: usize = 16;
+        pub const SPURIOUS_AFTER: usize = 17;
+        pub const DUPLICATES_BEFORE: usize = 18;
+        pub const DUPLICATES_AFTER: usize = 19;
+        /// Wrapper entries and IRQ53 entries between the first and the last stamp.
+        pub const WRAP_ENTRIES: usize = 20;
+        pub const ENTRIES53: usize = 21;
+        /// The wrapper's stamp pair around a call to an empty function in shared SRAM.
+        pub const STAMP_MIN: usize = 22;
+        pub const STAMP_MAX: usize = 23;
+        pub const MS_CYCLES: usize = 24;
+        pub const LENGTH_US: usize = 25;
+        pub const POLL_PASSES: usize = 26;
+        pub const CLASSES: usize = 27;
+        pub const BINS: usize = 28;
+        pub const BIN_SHIFT: usize = 29;
         pub const COUNT: usize = 32;
     }
 
@@ -124,11 +179,12 @@ mod shared {
     pub const STOPPED: u32 = 2;
     pub const DONE: u32 = 3;
     const MAGIC: u32 = u32::from_le_bytes(*b"SPRE");
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
     pub const RECORDS: usize = 256;
-    /// gap, end cycle, header and status after the gap, wrapper body, wrapper entries since the
-    /// previous record, wrapper header, wrapper first argument.
-    pub const RECORD_WORDS: usize = 8;
+    /// gap, end stamp, info (class | stable << 2 | requests << 8 | IRQ53 << 16), header and
+    /// response status after the gap, wrapped call span, wrapper entries in the interval,
+    /// the wrapper's request header and first two arguments.
+    pub const RECORD_WORDS: usize = 10;
 
     /// One writer (the sampler), drained by Linux between batches. Plain loads and stores only.
     #[repr(C)]
@@ -176,12 +232,14 @@ mod shared {
     #[repr(C)]
     pub struct Shared {
         header: [AtomicU32; word::COUNT],
+        pub histogram: [[AtomicU32; BINS]; CLASSES],
         pub ring: Ring,
     }
 
     #[unsafe(link_section = ".shared")]
     pub static SHARED: Shared = Shared {
         header: [const { AtomicU32::new(0) }; word::COUNT],
+        histogram: [const { [const { AtomicU32::new(0) }; BINS] }; CLASSES],
         ring: Ring::new(),
     };
 
@@ -194,6 +252,9 @@ mod shared {
                 (word::RECORD_WORDS, RECORD_WORDS as u32),
                 (word::THRESHOLD, THRESHOLD),
                 (word::POLL_PASSES, POLL_PASSES),
+                (word::CLASSES, CLASSES as u32),
+                (word::BINS, BINS as u32),
+                (word::BIN_SHIFT, BIN_SHIFT),
             ] {
                 self.set(index, value);
             }
@@ -216,84 +277,150 @@ mod shared {
 
 use shared::{SHARED, word};
 
-/// The sampler: SysTick in a tight loop until the host writes STOP. ISRAM, core registers and
-/// DSRAM only, except after a gap and at a command poll, which both restart the interval.
+/// The sampler. ISRAM, core registers and DSRAM only, except in a gap's record path and the
+/// command poll, which both lie inside the next interval and set its class.
 #[rp1_rt::isram]
 fn sample() {
-    let (mut pass_min, mut pass_max, mut polls, mut gaps) = (u32::MAX, 0, 0u32, 0u32);
+    let histogram = (&raw mut HISTOGRAM).cast::<u32>();
+    let (mut polls, mut gaps) = (0u32, 0u32);
     let mut wraps = WRAP_ENTRIES.load(Relaxed);
+    let mut entries53 = ENTRIES53.load(Relaxed);
+    let (wraps_first, entries53_first) = (wraps, entries53);
+    mask();
+    let mut seen = requests();
     let mut previous = cycle();
-    loop {
+    unmask();
+    SHARED.set(word::REQUESTS_FIRST, seen);
+    // The acknowledgement and the stores above lie in the first interval.
+    SHARED.set_release(word::STATE, shared::RUNNING);
+    let mut class = AFTER_RECORD;
+    let mut stop = false;
+    while !stop {
         for _ in 0..POLL_PASSES {
             let now = cycle();
             let pass = now.wrapping_sub(previous) & MASK;
             previous = now;
-            if pass > THRESHOLD {
-                // The server has answered: its header and status stay until Linux's next request.
-                let entries = WRAP_ENTRIES.load(Relaxed);
-                SHARED.ring.push([
-                    pass,
-                    now,
-                    shmem(SHMEM_HEADER),
-                    shmem(SHMEM_PAYLOAD),
-                    WRAP_BODY.load(Relaxed),
-                    entries.wrapping_sub(wraps),
-                    WRAP_HEADER.load(Relaxed),
-                    WRAP_ARG.load(Relaxed),
-                ]);
-                wraps = entries;
-                gaps = gaps.wrapping_add(1);
-                previous = cycle();
+            if pass < THRESHOLD {
+                // A quiet pass of this class: its baseline.
+                unsafe {
+                    let bin = histogram.add(class * BINS + (pass >> BIN_SHIFT) as usize);
+                    bin.write(bin.read() + 1);
+                }
+                class = 0;
             } else {
-                pass_min = pass_min.min(pass);
-                pass_max = pass_max.max(pass);
+                record(pass, now, class, &mut seen, &mut entries53, &mut wraps);
+                gaps = gaps.wrapping_add(1);
+                class = AFTER_RECORD;
             }
         }
         polls = polls.wrapping_add(1);
-        if command() == STOP {
-            break;
-        }
-        previous = cycle();
+        stop = command() == STOP;
+        class |= AFTER_POLL;
     }
-    SHARED.set(word::PASS_MIN, pass_min);
-    SHARED.set(word::PASS_MAX, pass_max);
+    // The last interval ends at a stamp taken with interrupts masked, next to the last read of
+    // the request count, so no IRQ57 falls outside the intervals.
+    mask();
+    let now = cycle();
+    let pass = now.wrapping_sub(previous) & MASK;
+    if pass >= THRESHOLD {
+        record(pass, now, class, &mut seen, &mut entries53, &mut wraps);
+        gaps = gaps.wrapping_add(1);
+    } else {
+        seen = requests();
+        entries53 = ENTRIES53.load(Relaxed);
+        wraps = WRAP_ENTRIES.load(Relaxed);
+    }
+    unmask();
+    SHARED.set(word::REQUESTS_LAST, seen);
+    SHARED.set(word::ENTRIES53, entries53.wrapping_sub(entries53_first));
+    SHARED.set(word::WRAP_ENTRIES, wraps.wrapping_sub(wraps_first));
     SHARED.set(word::POLLS, polls);
     SHARED.set(word::GAPS, gaps);
 }
 
-/// Vector 57 in `WRAPPED` mode: the product's handler between two SysTick stamps.
+/// The record of the gap that ended at `now`. The header and response status count only when
+/// the channel is FREE before and after and the header reads the same twice (`stable`): Linux
+/// clears FREE before it writes the next request.
+#[inline(always)]
+fn record(pass: u32, now: u32, class: usize, seen: &mut u32, entries53: &mut u32, wraps: &mut u32) {
+    let requests = requests();
+    let irq53 = ENTRIES53.load(Relaxed);
+    let wrapped = WRAP_ENTRIES.load(Relaxed);
+    let free = shmem(SHMEM_STATUS);
+    let header = shmem(SHMEM_HEADER);
+    let status = shmem(SHMEM_PAYLOAD);
+    let again = shmem(SHMEM_HEADER);
+    let free_again = shmem(SHMEM_STATUS);
+    let stable = header == again && free & free_again & 1 != 0;
+    let info = class as u32
+        | u32::from(stable) << 2
+        | requests.wrapping_sub(*seen).min(0xff) << 8
+        | irq53.wrapping_sub(*entries53).min(0xff) << 16;
+    SHARED.ring.push([
+        pass,
+        now,
+        info,
+        header,
+        status,
+        WRAP_SPAN.load(Relaxed),
+        wrapped.wrapping_sub(*wraps),
+        WRAP_HEADER.load(Relaxed),
+        WRAP_ARG0.load(Relaxed),
+        WRAP_ARG1.load(Relaxed),
+    ]);
+    *seen = requests;
+    *entries53 = irq53;
+    *wraps = wrapped;
+}
+
+/// Vector 57 in `WRAPPED` mode: the request as it arrived, then a call to the product's handler
+/// between two SysTick stamps. The call reaches shared SRAM through the same linker veneer form
+/// as [`calibrate`]'s call to [`empty_sram`].
 #[rp1_rt::isram]
 extern "C" fn wrapped57() {
     let header = shmem(SHMEM_HEADER);
     // LENGTH counts the header and the arguments, four bytes each.
-    let arg = if shmem(SHMEM_LENGTH) >= 8 {
-        shmem(SHMEM_PAYLOAD)
-    } else {
-        u32::MAX
+    let length = shmem(SHMEM_LENGTH);
+    let arg = |i: u32| {
+        if length >= 4 * (i + 2) {
+            shmem(SHMEM_PAYLOAD + i as usize)
+        } else {
+            u32::MAX
+        }
     };
+    let (arg0, arg1) = (arg(0), arg(1));
     let enter = cycle();
     // The product's handler, called as its vector would be.
     unsafe { __rp1_p0_PROC_MISC() };
     let exit = cycle();
-    WRAP_BODY.store(exit.wrapping_sub(enter) & MASK, Relaxed);
+    WRAP_SPAN.store(exit.wrapping_sub(enter) & MASK, Relaxed);
     WRAP_HEADER.store(header, Relaxed);
-    WRAP_ARG.store(arg, Relaxed);
+    WRAP_ARG0.store(arg0, Relaxed);
+    WRAP_ARG1.store(arg1, Relaxed);
     WRAP_ENTRIES.store(WRAP_ENTRIES.load(Relaxed).wrapping_add(1), Relaxed);
 }
 
+/// Vector 53 in every mode: counts the entry and runs the product's handler.
 #[rp1_rt::isram]
-extern "C" fn empty() {
+extern "C" fn counted53() {
+    ENTRIES53.store(ENTRIES53.load(Relaxed).wrapping_add(1), Relaxed);
+    unsafe { __rp1_p0_PCIE_OUT() };
+}
+
+/// The calibration callee: in shared SRAM like the product's handler.
+#[rp1_rt::cold]
+extern "C" fn empty_sram() {
     unsafe { core::arch::asm!("", options(nomem, nostack, preserves_flags)) };
 }
 
-/// The wrapper's stamp pair around an empty function.
+/// The wrapper's stamp pair around a call to [`empty_sram`].
 #[rp1_rt::isram]
 fn calibrate() {
     let (mut min, mut max) = (u32::MAX, 0);
     for _ in 0..CALIBRATIONS {
         let cost = rp1_rt::interrupt::__primask_free(|| {
             let enter = cycle();
-            unsafe { (empty as unsafe extern "C" fn())() };
+            empty_sram();
             cycle().wrapping_sub(enter) & MASK
         });
         min = min.min(cost);
@@ -303,23 +430,23 @@ fn calibrate() {
     SHARED.set(word::STAMP_MAX, max);
 }
 
-fn product57() -> usize {
-    __rp1_p0_PROC_MISC as *const () as usize
+fn vector(irq: usize) -> *mut usize {
+    unsafe { (VTOR.read_volatile() as *mut usize).add(16 + irq) }
 }
 
-fn wrapper57() -> usize {
-    wrapped57 as *const () as usize
-}
-
-/// Replaces vector 57 after checking that it holds `from`.
-fn swap57(from: usize, to: usize) {
+/// Replaces vector `irq` after checking that it holds `from`.
+fn swap(irq: usize, from: usize, to: usize) {
     // Only the lab writes the table, with proc0 interrupts briefly masked.
     rp1_rt::interrupt::__primask_free(|| unsafe {
-        let vector = (VTOR.read_volatile() as *mut usize).add(16 + IRQ57);
+        let vector = vector(irq);
         assert_eq!(vector.read_volatile(), from);
         vector.write_volatile(to);
         core::arch::asm!("dsb", "isb", options(nostack, preserves_flags));
     });
+}
+
+fn address(f: unsafe extern "C" fn()) -> usize {
+    f as *const () as usize
 }
 
 /// SysTick cycles in 1000 µs of the 1 MHz timer, with interrupts masked.
@@ -353,16 +480,19 @@ fn batch(
     SHARED.set(word::MODE, mode);
     SHARED.set(word::BATCH, sequence);
     SHARED.ring.reset_lost();
+    // In place: a zero array as a value would take its size on the stack.
+    let histogram = (&raw mut HISTOGRAM).cast::<u32>();
+    for i in 0..CLASSES * BINS {
+        unsafe { histogram.add(i).write_volatile(0) };
+    }
     let before = scmi();
     SHARED.set(word::REQUESTS_BEFORE, before.requests);
     SHARED.set(word::SPURIOUS_BEFORE, before.spurious57);
     SHARED.set(word::DUPLICATES_BEFORE, before.duplicates);
-    WRAP_ENTRIES.store(0, Relaxed);
     if mode == WRAPPED {
-        swap57(product57(), wrapper57());
+        swap(IRQ57, address(__rp1_p0_PROC_MISC), address(wrapped57));
     }
     let start = Timer::new().now().ticks();
-    SHARED.set_release(word::STATE, shared::RUNNING);
     if mode == HANDLER {
         HANDLER_RAN.store(false, Relaxed);
         // Proc0's thread runs below every priority, so the handler takes the batch.
@@ -378,24 +508,30 @@ fn batch(
     }
     let length = Timer::new().now().ticks() - start;
     if mode == WRAPPED {
-        swap57(wrapper57(), product57());
+        swap(IRQ57, address(wrapped57), address(__rp1_p0_PROC_MISC));
     }
     let after = scmi();
     SHARED.set(word::REQUESTS_AFTER, after.requests);
     SHARED.set(word::SPURIOUS_AFTER, after.spurious57);
     SHARED.set(word::DUPLICATES_AFTER, after.duplicates);
-    SHARED.set(word::WRAP_ENTRIES, WRAP_ENTRIES.load(Relaxed));
     SHARED.set(word::LENGTH_US, u32::try_from(length).unwrap_or(u32::MAX));
+    let histogram = (&raw const HISTOGRAM).cast::<u32>();
+    for (i, word) in SHARED.histogram.iter().flatten().enumerate() {
+        word.store(unsafe { histogram.add(i).read_volatile() }, Relaxed);
+    }
     SHARED.set(word::MS_CYCLES, ms_cycles());
     log!(
-        "SCMI_PREEMPT_BATCH seq={sequence} mode={mode} gaps={} lost={} requests={} spurious57={} wraps={} pass_min={} pass_max={} ms_cycles={} length_us={length}\n",
+        "SCMI_PREEMPT_BATCH nonce={:08x} seq={sequence} mode={mode} gaps={} lost={} requests={} spurious57={} duplicates={} irq53={} wraps={} ms_cycles={} length_us={length}\n",
+        SHARED.get(word::NONCE),
         SHARED.get(word::GAPS),
         SHARED.ring.lost(),
-        after.requests.wrapping_sub(before.requests),
+        SHARED
+            .get(word::REQUESTS_LAST)
+            .wrapping_sub(SHARED.get(word::REQUESTS_FIRST)),
         after.spurious57.wrapping_sub(before.spurious57),
-        WRAP_ENTRIES.load(Relaxed),
-        SHARED.get(word::PASS_MIN),
-        SHARED.get(word::PASS_MAX),
+        after.duplicates.wrapping_sub(before.duplicates),
+        SHARED.get(word::ENTRIES53),
+        SHARED.get(word::WRAP_ENTRIES),
         SHARED.get(word::MS_CYCLES),
     )
     .unwrap();
@@ -414,12 +550,14 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     systick_init();
     SHARED.describe();
     let nonce = status_nonce::publish(&sys.report);
+    SHARED.set(word::NONCE, nonce);
     unsafe {
         COMMAND.write_volatile(0);
         DESCRIPTOR.write_volatile(&raw const SHARED as u32);
     }
     rp1_proto::barrier();
     calibrate();
+    swap(IRQ53, address(__rp1_p0_PCIE_OUT), address(counted53));
     let mut line = p.irq.TIMER_0;
     line.set_priority(Priority::new(7).unwrap());
     line.enable();
@@ -431,7 +569,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         SHARED.get(word::STAMP_MIN),
         SHARED.get(word::STAMP_MAX),
         priority(IRQ57),
-        priority(26),
+        priority(TIMER_0_IRQ),
     )
     .unwrap();
     let stats = || sys.scmi.stats();
