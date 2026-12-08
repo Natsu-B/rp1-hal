@@ -8,5 +8,6 @@ license.workspace = true
 [dependencies]
 libc = "0.2"
 ping-protocol = { path = "../ping" }
-rp1-linux = { path = "../../rp1-linux" }
+# `test-hooks`: link-wake-probe drives the delivery fixture through `rp1_linux::fixture`.
+rp1-linux = { path = "../../rp1-linux", features = ["test-hooks"] }
 rp1-proto = { path = "../../rp1-proto" }
