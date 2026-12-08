@@ -9,7 +9,8 @@
 # that resident code reaches through any number of direct calls; a higher count prints a warning
 # and does not fail. `hot_exits` is the most calls leaving ISRAM on every completed iteration of
 # a loop in an ISRAM function or every entry of an ISRAM handler, assuming a loop with an exit
-# takes it (`cargo rp1 check`'s hot exits); a higher count fails.
+# takes it (`cargo rp1 check`'s hot exits, rules in docs/build.md "hot exit の検査"); a higher
+# count fails.
 
 [dual-core]
 package = "dual-core"

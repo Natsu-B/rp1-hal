@@ -27,7 +27,8 @@ STATIC
   hot exit (ISRAM function -> callee, call site, loop head or handler), and counts indirect
   calls in those positions separately, without a bound. A `hot_exits` key in a `budgets.toml`
   row is a limit: a higher count fails (unlike `resident_calls`, which only warns); a row
-  without the key is not gated. `--hot-exits <n>` sets the limit on the command line. The
+  without the key is not gated. `--hot-exits <n>` sets the limit on the command line
+  ([rules](build.md#hot-exit-の検査)). The
   analysis refuses rather than guesses: an ISRAM function whose control flow it cannot decode
   (including a switch table without a proven bound or a recorded extent, a call or vector into
   ISRAM that is not a function's start, also from shared-SRAM code, tail calls that form a

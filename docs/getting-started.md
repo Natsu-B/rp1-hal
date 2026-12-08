@@ -237,7 +237,7 @@ sha256sum "$RP1_ELF" "$RP1BOOT_IMG" "$LINUX_APP"
 ```
 
 **STATIC.** From `$TEMPLATE`, check the NOTE IRQ wake, the declaration hash, ownership, the
-size, hot-exit and resident-call limits in `budgets.toml`, and conflicts against the board tree.
+size, [hot-exit](build.md#hot-exit-の検査) and resident-call limits in `budgets.toml`, and conflicts against the board tree.
 The check also warns about the five direct calls from resident code that the limits allow. The following check applies
 the D0 overlay selected in the hardware run and `uart1-pi5`, which the NFS helper adds by default.
 Set `BOARD_REVISION_OVERLAY` to the overlay your boot firmware selects or leave it empty if

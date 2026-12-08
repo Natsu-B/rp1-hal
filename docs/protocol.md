@@ -300,7 +300,7 @@ ticket を介さない通知と注意点:
   ISRAM の外も cold 関数も呼ばずにループへ戻る（または `wfe` に達する）経路が少なくとも 1 本あることを確かめる。
   等しい側のすべての経路を調べるのではないので、別の経路にある ISRAM の外への呼び出しは見ない。
   `cargo rp1 check --hot-exits 0` は、ISRAM の関数内のループの完了した毎回の反復で ISRAM の外へ出る呼び出しが
-  無いことを確かめる（条件付きの呼び出しは数えない）。owner を直接使うループ（`ready` / `pulse`）は
+  無いことを確かめる（条件付きの呼び出しは数えない。規則は [build.md](build.md#hot-exit-の検査)）。owner を直接使うループ（`ready` / `pulse`）は
   `owner_mut` で取り出す。使い方は `examples/dual-core/src/main.rs` の `serve`。
 
 ### 3.4 Linux のデータ待ち
