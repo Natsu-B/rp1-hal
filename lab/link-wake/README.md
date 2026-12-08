@@ -48,6 +48,8 @@ on the MSI-X CPU remains a Linux-side source of startup delay on both profiles.
 **HW · 2026-11-29.** Back-to-back, 1,000 RPCs per boot on the dual-core
 link-wake lab profile, three cold boots per build. Candidate p50 increased
 by about 0.2 µs. The paired credit exemption removed the slow mode.
+[Link RPC round-trip evidence](../../docs/evidence/link-rtt.md) explains the steps in
+these distributions: a reply that misses the client's first look is taken about 3.1 µs later.
 
 | Build | p50 range (µs) | Worst p99 (µs) | Worst max (µs) | Over 16 µs per boot |
 |---|---:|---:|---:|---:|

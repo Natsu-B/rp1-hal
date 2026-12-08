@@ -375,6 +375,8 @@ ticket を確認して返信を取得する。期限時には count がなくて
 期限切れの後や shared vector 上では、遅れて届いた count が次の待機をデータなしで一度だけ起こす場合がある。
 通知できる owner は終端状態も同じ vector で伝える。Linux は起床時と期限時に検証する。
 
+往復時間の内訳と、返信を取得する位置による約 3.1 µs の段差は [Link RPC round-trip evidence](evidence/link-rtt.md) にまとめている。
+
 要求の force は次の要求の BAR2 readback で返信 tail の公開を完了してから行う。期限後に届いた返信は次の呼出しで
 順に回収し、期限切れの request を再送しない。
 
