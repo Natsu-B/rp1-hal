@@ -182,7 +182,11 @@ struct Rp1Executable {
     out_dir: Option<PathBuf>,
 }
 /// The RP1 executables in cargo's JSON messages, one message per line.
-fn rp1_executables(messages: &str) -> Result<Vec<Rp1Executable>, Box<dyn std::error::Error>> {
+/// `dirs` are the build's target and build directories (see `cargo_dirs`).
+fn rp1_executables(
+    messages: &str,
+    dirs: &[PathBuf],
+) -> Result<Vec<Rp1Executable>, Box<dyn std::error::Error>> {
     let mut elves = Vec::new();
     let mut out_dirs: std::collections::HashMap<String, Vec<PathBuf>> = Default::default();
     for line in messages.lines() {
@@ -208,20 +212,27 @@ fn rp1_executables(messages: &str) -> Result<Vec<Rp1Executable>, Box<dyn std::er
     Ok(elves
         .into_iter()
         .map(|(elf, package)| Rp1Executable {
+            out_dir: package.and_then(|p| target_out_dir(&elf, dirs, out_dirs.get(&p)?)),
             elf,
-            out_dir: package.and_then(|p| target_out_dir(out_dirs.get(&p)?)),
         })
         .collect())
 }
 /// The build-script `OUT_DIR` of the RP1 unit among a package's units. A package can also be
 /// built for the host (for example as a build dependency) with the same package id; Cargo puts
-/// target units under a `thumbv7m-none-eabi` directory of the target or build directory and
-/// host units outside it. `None` unless exactly one candidate is under such a directory.
-fn target_out_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
-    let mut target = candidates.iter().filter(|dir| {
-        dir.components()
-            .any(|c| c.as_os_str() == "thumbv7m-none-eabi")
-    });
+/// target units under `<target or build directory>/thumbv7m-none-eabi/` and host units outside
+/// it. The directories are the executable's own (`<target>/thumbv7m-none-eabi/<profile>/<elf>`)
+/// and `dirs`. `None` unless exactly one candidate lies under one of them.
+fn target_out_dir(elf: &Path, dirs: &[PathBuf], candidates: &[PathBuf]) -> Option<PathBuf> {
+    const TRIPLE: &str = "thumbv7m-none-eabi";
+    let mut prefixes: Vec<PathBuf> = dirs.iter().map(|d| d.join(TRIPLE)).collect();
+    if let Some(dir) = elf.parent().and_then(Path::parent)
+        && dir.file_name().is_some_and(|n| n == TRIPLE)
+    {
+        prefixes.push(dir.to_path_buf());
+    }
+    let mut target = candidates
+        .iter()
+        .filter(|dir| prefixes.iter().any(|p| dir.starts_with(p)));
     match (target.next(), target.next()) {
         (Some(one), None) => Some(one.clone()),
         _ => None,
@@ -239,6 +250,32 @@ fn udev_rules_line(out_dir: &Path) -> Option<String> {
         Some(group) => format!("udev rules for group {group}: {}", path.display()),
         None => format!("udev rules: {}", path.display()),
     })
+}
+/// The target and build directories of the build that `args` describe, from `cargo metadata`
+/// with the same manifest and configuration arguments. Empty if cargo cannot say.
+fn cargo_dirs(args: &[std::ffi::OsString]) -> Vec<PathBuf> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut cmd = std::process::Command::new(cargo);
+    cmd.args(["metadata", "--format-version", "1", "--no-deps"]);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let text = a.to_string_lossy();
+        if text == "--manifest-path" || text == "--config" {
+            cmd.arg(a).args(it.next());
+        } else if text.starts_with("--manifest-path=") || text.starts_with("--config=") {
+            cmd.arg(a);
+        }
+    }
+    let Ok(out) = cmd.stderr(std::process::Stdio::null()).output() else {
+        return Vec::new();
+    };
+    let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return Vec::new();
+    };
+    ["target_directory", "build_directory"]
+        .iter()
+        .filter_map(|key| metadata[key].as_str().map(PathBuf::from))
+        .collect()
 }
 /// Run `cargo build` and return the RP1 executable it produced (exactly one).
 fn cargo_build(
@@ -258,7 +295,7 @@ fn cargo_build(
     if !out.status.success() {
         return Err("cargo build failed".into());
     }
-    let elves = rp1_executables(&String::from_utf8(out.stdout)?)?;
+    let elves = rp1_executables(&String::from_utf8(out.stdout)?, &cargo_dirs(args))?;
     let mut elves = elves.into_iter();
     match (elves.next(), elves.next()) {
         (Some(one), None) => Ok(one),
@@ -318,13 +355,13 @@ warning: not a message
 {"reason":"build-finished","success":true}
 "#;
         assert_eq!(
-            rp1_executables(messages).unwrap(),
+            rp1_executables(messages, &[]).unwrap(),
             [Rp1Executable {
                 elf: PathBuf::from(r#"/w/a "b" \c/thumbv7m-none-eabi/release/fé"#),
                 out_dir: None,
             }]
         );
-        assert!(rp1_executables("{\"executable\":").is_err());
+        assert!(rp1_executables("{\"executable\":", &[]).is_err());
     }
 
     #[test]
@@ -336,7 +373,7 @@ warning: not a message
 {"reason":"compiler-artifact","package_id":"path+file:///w/firmware#0.1.0","executable":"/w/t/thumbv7m-none-eabi/release/firmware","fresh":true}
 "#;
         assert_eq!(
-            rp1_executables(messages).unwrap(),
+            rp1_executables(messages, &[]).unwrap(),
             [Rp1Executable {
                 elf: PathBuf::from("/w/t/thumbv7m-none-eabi/release/firmware"),
                 out_dir: Some(PathBuf::from(
@@ -349,27 +386,44 @@ warning: not a message
     #[test]
     fn the_out_dir_of_the_target_unit_is_chosen() {
         // One package id, built for the host (build dependency) and for RP1, in both orders.
-        let host = r#"{"reason":"build-script-executed","package_id":"path+file:///w/fw#0.1.0","out_dir":"/w/t/release/build/fw-2/out"}"#;
-        let target = r#"{"reason":"build-script-executed","package_id":"path+file:///w/fw#0.1.0","out_dir":"/w/b/thumbv7m-none-eabi/release/build/fw-1/out"}"#;
-        let exe = r#"{"reason":"compiler-artifact","package_id":"path+file:///w/fw#0.1.0","executable":"/w/t/thumbv7m-none-eabi/release/fw","fresh":true}"#;
+        // The target directory itself lies below a directory named like the triple.
+        let message = |dir: &str| {
+            format!(
+                r#"{{"reason":"build-script-executed","package_id":"path+file:///w/fw#0.1.0","out_dir":"{dir}"}}"#
+            )
+        };
+        let host = message("/w/thumbv7m-none-eabi/t/release/build/fw-2/out");
+        let target = message("/w/thumbv7m-none-eabi/t/thumbv7m-none-eabi/release/build/fw-1/out");
+        let exe = r#"{"reason":"compiler-artifact","package_id":"path+file:///w/fw#0.1.0","executable":"/w/thumbv7m-none-eabi/t/thumbv7m-none-eabi/release/fw","fresh":true}"#;
         for messages in [
             format!("{host}\n{target}\n{exe}\n"),
             format!("{target}\n{host}\n{exe}\n"),
         ] {
             assert_eq!(
-                rp1_executables(&messages).unwrap()[0].out_dir,
+                rp1_executables(&messages, &[]).unwrap()[0].out_dir,
                 Some(PathBuf::from(
-                    "/w/b/thumbv7m-none-eabi/release/build/fw-1/out"
+                    "/w/thumbv7m-none-eabi/t/thumbv7m-none-eabi/release/build/fw-1/out"
                 ))
             );
         }
+        // A separate build directory counts when cargo names it; otherwise there is no line.
+        let built = message("/w/b/thumbv7m-none-eabi/release/build/fw-1/out");
+        let host_b = message("/w/b/release/build/fw-2/out");
+        let messages = format!("{host_b}\n{built}\n{exe}\n");
+        assert_eq!(rp1_executables(&messages, &[]).unwrap()[0].out_dir, None);
+        assert_eq!(
+            rp1_executables(&messages, &[PathBuf::from("/w/b")]).unwrap()[0].out_dir,
+            Some(PathBuf::from(
+                "/w/b/thumbv7m-none-eabi/release/build/fw-1/out"
+            ))
+        );
         // Two target candidates, or only a host one: no line rather than a guess.
         let other = target.replace("fw-1", "fw-3");
         for messages in [
             format!("{target}\n{other}\n{exe}\n"),
             format!("{host}\n{exe}\n"),
         ] {
-            assert_eq!(rp1_executables(&messages).unwrap()[0].out_dir, None);
+            assert_eq!(rp1_executables(&messages, &[]).unwrap()[0].out_dir, None);
         }
     }
 
