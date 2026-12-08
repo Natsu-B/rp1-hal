@@ -4,7 +4,7 @@ A diagnostic. It reports how long proc0's SCMI server (IRQ57, priority 6, reside
 holds off lower-priority code for one SCMI message from Linux, per message, clock and direction.
 It has no bounds, only sanity checks. HW, 2026-12-08: the current layout (3) ran on two cold
 boots of a CM5 Lite, both `result=OK` with no exclusion; one message held off the thread for
-5.355–9.770 µs at p50 depending on the message. The results, method and what was not measured
+5.350–9.765 µs at p50 depending on the message. The results, method and what was not measured
 are in [SCMI preemption evidence](../../docs/evidence/scmi-preempt.md).
 
 ## What is measured
@@ -14,7 +14,9 @@ are in [SCMI preemption evidence](../../docs/evidence/scmi-preempt.md).
 - Each stamp is a boundary: right before and right after it the sampler reads an entry word, the
   product's published SCMI word (request count in the high half; IRQ57 rewrites it on every
   entry) plus a lab count of IRQ53 entries. When both reads agree the boundary is certified: no
-  interrupt ran across the stamp, and the counts at the stamp are exact.
+  counted entry ran across the stamp, and the counts at the stamp are exact. An IRQ57 entry that
+  finds a duplicate or no event rewrites the same word unseen, so `analyse.py` rejects every
+  batch whose duplicate or spurious count (`ScmiStats`) moved.
 - A stamp whose two reads differ is no boundary: an interrupt ran across it. The interval does
   not end there but runs on to the next certified stamp, so it spans k ≥ 2 passes, and the record
   says k and how many command polls lie inside. Its entry count is exact and its duration is
@@ -55,10 +57,10 @@ the IRQ53 counter adds one increment to the PCIe doorbell handler.
 
 Sampling cadence: one quiet pass of the sample's class for k = 1, k passes for a spanned
 interval. The common path of a pass is 27 instructions (four entry-word loads, two of them from
-shared SRAM, the SysTick load and a histogram increment; STATIC). HW 2026-12-08: steady 48
-cycles (240 ns), after a poll 80 (400 ns), after a record push 320–352. The
-`SCMI_PREEMPT_BASELINE` lines report the measured length per class, and `baseline_n` on each row
-how many of its samples used each baseline. The cadence is not an error bound: the checks
+shared SRAM, the SysTick load and a histogram increment; STATIC). HW 2026-12-08: steady 49
+cycles (245 ns), after a poll 80–83 (400–415 ns), after a record push 320–355. The histograms
+count passes in 4-cycle bins; the `SCMI_PREEMPT_BASELINE` lines report each class by its bins'
+lower edges, and `baseline_n` on each row how many of its samples used each baseline. The cadence is not an error bound: the checks
 certify that every entry is accounted for and attributed, while time that an interrupted pass
 spends beyond its quiet length stays in the sample.
 
@@ -108,12 +110,22 @@ measuring), each stage's outcome, the restore outcome and whether the fixture fi
 
 ## Report
 
-- `SCMI_PREEMPT_BASELINE mode= class=`: the quiet-pass distribution (min, p50, p99, max, overflow).
+- `SCMI_PREEMPT_BASELINE mode= class=`: the quiet-pass distribution (min, p50, p99, max, overflow,
+  as bins' lower edges) and `used_cyc`, the quiet length subtracted for that class.
+- `SCMI_PREEMPT_PASS_CHECK mode= class=steady`: the steady pass derived from the mode's batches:
+  their measured length (LENGTH_US at MS_CYCLES per ms) less the recorded intervals and the other
+  classes' passes (at their bins' lower edges; `derived_low_cyc` puts them at the upper edges),
+  over the number of steady passes. When every steady pass is in one bin and the derived range
+  lies inside it (`inside_bin=1`) the derived mean is subtracted (`used=derived`); otherwise, or
+  when a batch has lost records, no LENGTH_US or an overflowing pass (`derived=none`), the bin's
+  lower edge is (`used=bin_edge`). The other classes always use their bin's lower edge, up to
+  `bin_cyc - 1` cycles short.
 - `SCMI_PREEMPT_ROW mode= kind= clock= dir= status= spans= n=`: held off = raw interval − the
-  sum of the quiet p50s of the passes it spans (its first pass's class, then `steady`, and
+  sum of the quiet lengths (`used_cyc`) of the passes it spans (its first pass's class, then `steady`, and
   `after-poll` for a pass after a poll inside), as min/p50/p99/max in ns; the raw interval in
-  cycles; `baseline_cyc` (the composition, e.g. `after-record:348+steady:48`, `steady:48x2`),
-  `baseline_n` (samples per composition, e.g. `2@after-poll:80,906@steady:48`) and the summed
+  cycles; `baseline_cyc` (the composition, e.g. `after-record:348+steady:49.003`,
+  `steady:49.003x2`), `baseline_n` (samples per composition, e.g.
+  `2@after-poll:80,906@steady:49.003`) and the summed
   spread; how it was attributed (`firmware+trace`; `wrapper+trace` for a `wrapped` sample whose header read was not stable; `firmware` for `boot`); where the clock
   came from (`wrapper`, `trace-payload`, or `none` for `boot`). Rows are split by `spans`: quote
   `spans=1`, whose cadence is one pass of its class; `spans>=2` rows (k passes) are there for

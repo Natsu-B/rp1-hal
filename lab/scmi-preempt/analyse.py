@@ -22,8 +22,11 @@ classes it spans. Its identity (clock, direction) is the wrapper's capture of th
 information) and the trace's request payload otherwise, where a payload that is not the
 stimulus's request leaves the sample unattributed; outside `wrapped` mode the firmware's own
 stable header must also match the command, or the sample is unattributed. Held off = raw
-interval - the sum of the median quiet passes of the passes it spans (its first pass's class,
-then steady passes and the pass after any poll inside). The sampling cadence is one quiet pass
+interval - the sum of the quiet lengths of the passes it spans (its first pass's class, then
+steady passes and the pass after any poll inside). A class's quiet length is the lower edge of
+the histogram bin holding its median, except for steady passes when the mean derived from the
+batch lengths lies inside that bin (`SCMI_PREEMPT_PASS_CHECK`, see `Baselines`); a bin edge can
+be up to one bin width short. The sampling cadence is one quiet pass
 of the class, which differs per class (`SCMI_PREEMPT_BASELINE`; `baseline_n=` counts a row's
 samples per baseline composition), and k passes for a spanned interval, so rows are split by k
 (`spans=`): quote spans=1; spans>=2 samples serve completeness. The checks certify the
@@ -167,13 +170,47 @@ def hist_quantile(counts, q, width):
 
 class Baselines:
     """Quiet-pass histograms per mode and class, pooled over the batches of that mode, with the
-    passes of LIMIT cycles or more (overflow) and the longest of them."""
+    passes of LIMIT cycles or more (overflow) and the longest of them.
+
+    A histogram bin is `width` cycles wide and gives only its lower edge. For the steady class
+    the mean pass length is also derived from each mode's batches: their measured length
+    (LENGTH_US at MS_CYCLES per ms), less the recorded intervals and the other classes' passes
+    (at their bins' lower edges, or `width - 1` cycles above them for the lower bound), over the
+    number of steady passes. A batch with lost records, LENGTH_US 0 or an overflowing pass leaves
+    the mode without a derived mean."""
 
     def __init__(self):
         self.counts, self.overflow, self.longest = {}, {}, {}
         self.width, self.limit = 4, 1024
+        # Per mode: [cycles, recorded cycles, other passes at lower edges, other passes,
+        #            steady passes], or None once a batch cannot be accounted.
+        self.accounts = {}
 
-    def add(self, mode, header, histogram):
+    def account(self, mode, header, histogram, records, lost):
+        classes, bins, width = header[CLASSES], header[BINS], 1 << header[BIN_SHIFT]
+        acc = self.accounts.setdefault(mode, [0, 0, 0, 0, 0])
+        overflow = any(header[OVERFLOW + c] for c in range(classes))
+        if acc is None or lost or not header[LENGTH_US] or overflow:
+            self.accounts[mode] = None
+            return
+        counts = [histogram[c * bins:(c + 1) * bins] for c in range(classes)]
+        acc[0] += header[LENGTH_US] * header[MS_CYCLES] / 1000
+        acc[1] += sum(r[GAP] for r in records)
+        acc[2] += sum(i * width * n for c in range(1, classes) for i, n in enumerate(counts[c]))
+        acc[3] += sum(sum(counts[c]) for c in range(1, classes))
+        acc[4] += sum(counts[0])
+
+    def derived(self, mode):
+        """(mean, lower bound) of the steady pass in cycles, or None."""
+        acc = self.accounts.get(mode)
+        if not acc or not acc[4]:
+            return None
+        cycles, recorded, others, n_others, steady = acc
+        mean = (cycles - recorded - others) / steady
+        return mean, mean - (self.width - 1) * n_others / steady
+
+    def add(self, mode, header, histogram, records=(), lost=0):
+        self.account(mode, header, histogram, records, lost)
         classes, bins = header[CLASSES], header[BINS]
         for c in range(classes):
             pooled = self.counts.setdefault((mode, c), [0] * bins)
@@ -193,8 +230,17 @@ class Baselines:
             return None
         q = lambda p: hist_quantile(counts + [overflow], p, self.width)
         longest = self.longest.get((mode, c), 0)
-        return {"n": sum(counts) + overflow, "min": q(0), "p50": q(0.5), "p99": q(0.99),
-                "max": longest if overflow else q(1.0), "overflow": overflow}
+        out = {"n": sum(counts) + overflow, "min": q(0), "p50": q(0.5), "p99": q(0.99),
+               "max": longest if overflow else q(1.0), "overflow": overflow}
+        out["value"], out["derived"] = out["p50"], None
+        if c == 0 and (derived := self.derived(mode)) is not None:
+            mean, low = derived
+            # Usable when every steady pass is in one bin and the derived range lies inside it.
+            inside = out["min"] == out["max"] == out["p50"] and out["p50"] <= low <= mean < out["p50"] + self.width
+            out["derived"] = (mean, low, inside)
+            if inside:
+                out["value"] = mean
+        return out
 
 
 class Tally:
@@ -319,16 +365,23 @@ def baseline(baselines, mode, r):
     found = [(c, n, baselines.get(mode, c)) for c, n in parts]
     if any(b is None for _, _, b in found):
         return None
-    return {"cycles": sum(n * b["p50"] for _, n, b in found),
+    return {"cycles": sum(n * b["value"] for _, n, b in found),
             "spread": sum(n * (b["max"] - b["min"]) for _, n, b in found),
-            "text": "+".join(f"{CLASS_NAMES[c]}:{b['p50']}" + (f"x{n}" if n > 1 else "") for c, n, b in found),
+            "text": "+".join(f"{CLASS_NAMES[c]}:{cycles_text(b['value'])}" + (f"x{n}" if n > 1 else "")
+                             for c, n, b in found),
             "k": k}
+
+
+def cycles_text(value):
+    """A cycle count: an integer as is, a derived mean to three decimals."""
+    return str(value) if isinstance(value, int) else f"{value:.3f}"
 
 
 def checked_sample(tally, name, i, r, base, stamp=None):
     """Held off (and the wrapped span) of a sample; a negative value is a sanity failure."""
     held = r[GAP] - base["cycles"]
-    ok = tally.need(held > 0, f"{name}: group {i}: held off {held} cycles (raw {r[GAP]} - baseline {base['cycles']})")
+    ok = tally.need(held > 0, f"{name}: group {i}: held off {cycles_text(held)} cycles (raw {r[GAP]} - baseline "
+                    f"{cycles_text(base['cycles'])})")
     if stamp is not None:
         span = r[SPAN] - stamp
         ok &= tally.need(0 < span <= held, f"{name}: group {i}: calibrated span {span} cycles (raw {r[SPAN]} - stamp "
@@ -575,7 +628,7 @@ def report(batches, meta, uart=None):
     targets = check_manifest(meta, tally)
     baselines = Baselines()
     for batch in batches:
-        baselines.add(batch["mode"], batch["header"], batch["histogram"])
+        baselines.add(batch["mode"], batch["header"], batch["histogram"], batch["records"], batch["lost"])
     trace_id = trace_identity(meta, batches, tally)
     for batch in batches:
         if batch["mode"] == "boot":
@@ -599,7 +652,13 @@ def report(batches, meta, uart=None):
                                      f"entry, the shortest IRQ57 interval {shortest}")
             print(f"SCMI_PREEMPT_BASELINE mode={mode} class={label} passes={b['n']} min_cyc={b['min']} "
                   f"p50_cyc={b['p50']} p99_cyc={b['p99']} max_cyc={b['max']} overflow={b['overflow']} "
-                  f"bin_cyc={baselines.width} limit_cyc={baselines.limit}")
+                  f"bin_cyc={baselines.width} limit_cyc={baselines.limit} used_cyc={cycles_text(b['value'])}")
+            if c == 0:
+                derived = b["derived"]
+                print(f"SCMI_PREEMPT_PASS_CHECK mode={mode} class={label} bin_cyc={b['p50']}..{b['p50'] + baselines.width - 1} "
+                      + (f"derived_mean_cyc={derived[0]:.4f} derived_low_cyc={derived[1]:.4f} "
+                         f"inside_bin={int(derived[2])} used={'derived' if derived[2] else 'bin_edge'}"
+                         if derived else "derived=none used=bin_edge"))
     rows = {}
     for s in samples:
         rows.setdefault((s["mode"], s["kind"], s["clock"], s["dir"], s["status"], s["base"]["k"]), []).append(s)

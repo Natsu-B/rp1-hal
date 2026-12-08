@@ -548,6 +548,62 @@ class Report(unittest.TestCase):
         row = next(labverify.fields(l) for l in out.splitlines() if l.startswith("SCMI_PREEMPT_ROW mode=thread kind=RATE_GET clock=sys"))
         self.assertEqual(row["held_ns_max"], str(1000 * 5))
 
+    # The steady pass derived from the batch lengths.
+    def lengths(self, batches, mode, mean):
+        """Sets LENGTH_US of `mode`'s batches so that their steady passes average `mean` cycles."""
+        for b in batches:
+            if b["mode"] != mode:
+                continue
+            h, hist = b["header"], b["histogram"]
+            others = sum(i * 4 * n for c in range(1, 4) for i, n in enumerate(hist[c * 256:(c + 1) * 256]))
+            cycles = mean * sum(hist[:256]) + others + sum(r[a.GAP] for r in b["records"])
+            h[a.LENGTH_US] = round(cycles * 1000 / h[a.MS_CYCLES])
+
+    def pass_check(self, out, mode):
+        return labverify.fields(next(l for l in out.splitlines()
+                                     if l.startswith(f"SCMI_PREEMPT_PASS_CHECK mode={mode} ")))
+
+    def rate_get_sys(self, out):
+        return next(labverify.fields(l) for l in out.splitlines()
+                    if l.startswith("SCMI_PREEMPT_ROW mode=thread kind=RATE_GET clock=sys"))
+
+    def test_derived_steady_pass_is_subtracted(self):
+        # Every steady pass is in the bin 28..31; the batch lengths say they take 29 cycles.
+        out = self.mutate(lambda batches: self.lengths(batches, "thread", STEADY + 1), "result=OK", status=0)
+        check = self.pass_check(out, "thread")
+        self.assertEqual((check["bin_cyc"], check["inside_bin"], check["used"]), ("28..31", "1", "derived"))
+        self.assertAlmostEqual(float(check["derived_mean_cyc"]), STEADY + 1, places=2)
+        row = self.rate_get_sys(out)
+        self.assertEqual(row["baseline_cyc"], f"steady:{STEADY + 1}.000")
+        # Raw interval STEADY + 1000: one cycle (5 ns) less than with the bin's lower edge.
+        self.assertEqual(row["held_ns_max"], str(999 * 5))
+        self.assertIn("used_cyc=29.000", out)
+
+    def test_derived_steady_pass_outside_the_bin_is_not_used(self):
+        out = self.mutate(lambda batches: self.lengths(batches, "thread", STEADY + 5), "result=OK", status=0)
+        check = self.pass_check(out, "thread")
+        self.assertEqual((check["inside_bin"], check["used"]), ("0", "bin_edge"))
+        self.assertEqual(self.rate_get_sys(out)["held_ns_max"], str(1000 * 5))
+
+    def test_no_derivation_without_batch_lengths(self):
+        # The fixtures' batches carry no LENGTH_US.
+        status, out = run_report(self.meta, self.batches, uart(self.batches))
+        self.assertEqual(status, 0, out[-3000:])
+        self.assertIn("SCMI_PREEMPT_PASS_CHECK mode=thread class=steady bin_cyc=28..31 derived=none used=bin_edge", out)
+        # One mode's batch with lost records leaves that mode without a derived pass.
+        def lost(batches):
+            self.lengths(batches, "thread", STEADY + 1)
+            find(batches)["lost"] = 1
+        self.assertEqual(a.Baselines.derived(self.baselines_of(lost), "thread"), None)
+
+    def baselines_of(self, change):
+        batches = copy.deepcopy(self.batches)
+        change(batches)
+        baselines = a.Baselines()
+        for b in batches:
+            baselines.add(b["mode"], b["header"], b["histogram"], b["records"], b["lost"])
+        return baselines
+
     def test_unexplained_long_pass(self):
         """A quiet pass (no entry) longer than the shortest IRQ57 interval of its mode."""
         def change(batches):
