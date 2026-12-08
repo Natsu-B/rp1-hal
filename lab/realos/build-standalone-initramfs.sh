@@ -7,7 +7,10 @@
 # /init loads rp1-mailbox, scmi-core, scmi-module, scmi_transport_mailbox, clk-scmi, uio and
 # uio_pdrv_genirq (of_id=generic-uio) with insmod, after the dependencies modules.dep lists.
 # Modules listed in modules.builtin are left out; .ko.xz, .ko.zst and .ko.gz are decompressed
-# on the host. Shared libraries are found with readelf, never by running target programs.
+# on the host by their magic bytes. Shared libraries are found with readelf, never by running
+# target programs: DT_RUNPATH, then the root's etc/ld.so.conf, then the default directories.
+# DT_RPATH and libraries only reachable through ld.so.conf outside the default directories
+# are refused (the image has no ld.so.cache).
 # It prints RP1_INITRAMFS_START, RP1_INITRAMFS_INSMOD_FAIL <module> for each failed module,
 # RP1_INITRAMFS_MODULES ok (or the failed names) and RP1_INITRAMFS_SHELL on the console.
 #
@@ -33,17 +36,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 exec {root_lock}<"$root"
 flock -n "$root_lock"
 shopt -s nullglob
-release=${KERNEL_RELEASE:-}
-if [[ -z $release ]]; then
-    prepared=("$root"/lib/modules/*/updates/rp1-hal/)
-    if (( ${#prepared[@]} != 1 )); then
-        echo "expected one prepared kernel release in ROOTFS; set KERNEL_RELEASE" >&2
-        exit 1
-    fi
-    release=${prepared[0]%/updates/rp1-hal/}
-    release=${release##*/}
-fi
-[[ -n $release && $release != */* ]] || { echo "invalid kernel release" >&2; exit 1; }
 clients=("${CLIENT_BIN:?set CLIENT_BIN to the directory of the client programs}"/*)
 (( ${#clients[@]} )) || { echo "CLIENT_BIN $CLIENT_BIN has no files" >&2; exit 1; }
 for f in "${clients[@]}"; do
@@ -54,7 +46,8 @@ command -v "${READELF:-readelf}" >/dev/null || { echo "readelf is required" >&2;
 # Stage beside OUT so the final rename can replace it atomically.
 tmp=$(mktemp -- "${out}.XXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
-python3 "$here/standalone-initramfs.py" "$root" "$release" "/${BUSYBOX:-bin/busybox}" "$tmp" "${clients[@]}"
+# The release is found and checked inside the root (standalone-initramfs.py).
+python3 "$here/standalone-initramfs.py" "$root" "${KERNEL_RELEASE:-}" "/${BUSYBOX:-bin/busybox}" "$tmp" "${clients[@]}"
 chmod 0644 -- "$tmp"
 mv -fT -- "$tmp" "$out"
 ls -l -- "$out"

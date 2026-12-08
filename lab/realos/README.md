@@ -52,7 +52,13 @@ it waits for `eth0`.
   bytes. Its `/init` loads `rp1-mailbox`, `scmi-core`, `scmi-module`, `scmi_transport_mailbox`,
   `clk-scmi`, `uio` and `uio_pdrv_genirq of_id=generic-uio` with `insmod`, each after the
   dependencies `modules.dep` lists, leaves out modules in `modules.builtin`, and decompresses
-  `.ko.xz`, `.ko.zst` and `.ko.gz` on the host. It prints `RP1_INITRAMFS_START`,
+  `.ko.xz`, `.ko.zst` and `.ko.gz` on the host (chosen by magic bytes). The release and every
+  `modules.dep` path must be canonical and stay inside the root's module directory; paths in
+  `/init` are shell literals. Libraries come from the needing object's `DT_RUNPATH`, then the
+  root's `etc/ld.so.conf` directories, then the loader's default directories, and keep their
+  paths in the image. The image has no `ld.so.cache`, so a library that only an `ld.so.conf`
+  directory outside the defaults provides is refused, as are `DT_RPATH` and anything that is
+  not a little-endian ELF64 AArch64 file. It prints `RP1_INITRAMFS_START`,
   `RP1_INITRAMFS_INSMOD_FAIL <module>` per failure, `RP1_INITRAMFS_MODULES ok` (or the failed
   names) and `RP1_INITRAMFS_SHELL`, then runs `/bin/sh` on the console. Clients go where
   `prepare-rootfs.sh` puts them. Use `bundle.sh`'s default command line

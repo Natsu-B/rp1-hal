@@ -9,6 +9,7 @@ check that a static client pulls in nothing.
 import gzip
 import os
 from pathlib import Path
+import shlex
 import shutil
 import struct
 import subprocess
@@ -20,11 +21,11 @@ SCRIPT = HERE / "realos/build-standalone-initramfs.sh"
 AARCH64, X86_64 = 183, 62
 
 
-def elf(machine=AARCH64, interp=None, needed=(), runpath=None):
+def elf(machine=AARCH64, interp=None, needed=(), runpath=None, rpath=None):
     """A little-endian ELF64 executable whose only content is what readelf -hld shows."""
     strtab = b"\0"
     offsets = []
-    for name in [*needed, *([runpath] if runpath else [])]:
+    for name in [*needed, *([runpath] if runpath else []), *([rpath] if rpath else [])]:
         offsets.append(len(strtab))
         strtab += name.encode() + b"\0"
     phnum = 3 if interp else 2
@@ -36,7 +37,9 @@ def elf(machine=AARCH64, interp=None, needed=(), runpath=None):
     for off in offsets[: len(needed)]:
         dyn += struct.pack("<qQ", 1, off)  # DT_NEEDED
     if runpath:
-        dyn += struct.pack("<qQ", 29, offsets[-1])  # DT_RUNPATH
+        dyn += struct.pack("<qQ", 29, offsets[len(needed)])  # DT_RUNPATH
+    if rpath:
+        dyn += struct.pack("<qQ", 15, offsets[-1])  # DT_RPATH
     dyn += struct.pack("<qQ", 5, str_off) + struct.pack("<qQ", 10, len(strtab))
     dyn += struct.pack("<qQ", 0, 0)
     size = dyn_off + len(dyn)
@@ -49,6 +52,16 @@ def elf(machine=AARCH64, interp=None, needed=(), runpath=None):
     ph += struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn), len(dyn), 8)
     body = ehdr + ph + interp_bytes + strtab
     return body + bytes(dyn_off - len(body)) + dyn
+
+
+def elf32():
+    """A little-endian ELF32 AArch64-machine header: the wrong class."""
+    return b"\x7fELF" + bytes([1, 1, 1, 0]) + bytes(8) + struct.pack(
+        "<HHIIIIIHHHHHH", 2, AARCH64, 1, 0, 0, 0, 0, 52, 32, 0, 40, 0, 0)
+
+
+def module(name):
+    return elf() + f"module {name}\n".encode()
 
 
 def cpio_entries(data):
@@ -105,7 +118,7 @@ def fixture(work, compression="xz"):
         ("kernel/drivers/unused/unused.ko", []),
     ]:
         name = Path(path).name.split(".ko")[0]
-        plain = f"module {name}\n".encode()
+        plain = module(name)
         if path.endswith(".ko"):
             write(modules / path, plain)
         else:
@@ -182,7 +195,7 @@ def main():
             "updates/rp1-hal/scmi-module.ko", "updates/rp1-hal/scmi_transport_mailbox.ko",
             "updates/rp1-hal/clk-scmi.ko", "kernel/drivers/uio/uio.ko",
             "kernel/drivers/uio/uio_pdrv_genirq.ko"]], loads
-        assert entries[(base + "kernel/drivers/uio/uio.ko").lstrip("/")][5] == b"module uio\n"
+        assert entries[(base + "kernel/drivers/uio/uio.ko").lstrip("/")][5] == module("uio")
         assert not any("unused" in name for name in entries)
         assert "insmod /lib/modules/6.12-fixture/kernel/drivers/uio/uio_pdrv_genirq.ko of_id=generic-uio ||" in init
         for marker in ["RP1_INITRAMFS_START", "RP1_INITRAMFS_INSMOD_FAIL", "RP1_INITRAMFS_MODULES", "RP1_INITRAMFS_SHELL"]:
@@ -215,7 +228,7 @@ def main():
             entries = cpio_entries(gzip.decompress(out.read_bytes()))
             init = entries["init"][5].decode()
             assert "uio.ko " not in init and "# uio is built into the kernel" in init
-            assert entries["lib/modules/6.12-fixture/kernel/drivers/uio/uio_pdrv_genirq.ko"][5] == b"module uio_pdrv_genirq\n"
+            assert entries["lib/modules/6.12-fixture/kernel/drivers/uio/uio_pdrv_genirq.ko"][5] == module("uio_pdrv_genirq")
 
     # Refusals: output inside the root, a missing module, a missing library, a wrong architecture.
     with tempfile.TemporaryDirectory() as tmp:
@@ -232,7 +245,7 @@ def main():
         other.rmdir()
         write(clients / "x86", elf(X86_64), 0o755)
         r = run({**env, "OUT": str(work / "x")}, check=False)
-        assert r.returncode and "not an AArch64 ELF" in r.stderr, r.stderr
+        assert r.returncode and "not a little-endian ELF64 AArch64 file" in r.stderr, r.stderr
         (clients / "x86").unlink()
         (root / "usr/lib/aarch64-linux-gnu/libresolv.so.2").unlink()
         r = run({**env, "OUT": str(work / "x")}, check=False)
@@ -243,8 +256,128 @@ def main():
         r = run({**env, "OUT": str(work / "x")}, check=False)
         assert r.returncode and "module clk-scmi is neither" in r.stderr, r.stderr
         assert not (work / "x").exists() and not list(work.glob("x.*"))
+
+    refusals()
+    library_search()
+    module_paths()
     print("standalone initramfs tests passed" + ("" if os.environ.get("RP1_TEST_LINUX_CLIENT") else
                                                  " (no RP1_TEST_LINUX_CLIENT: real client not checked)"))
+
+
+def refused(env, message):
+    Path(env["OUT"]).unlink(missing_ok=True)
+    r = run(env, check=False)
+    assert r.returncode and message in r.stderr, (message, r.stderr)
+    assert not Path(env["OUT"]).exists()
+
+
+def entries_of(env):
+    run(env)
+    return cpio_entries(gzip.decompress(Path(env["OUT"]).read_bytes()))
+
+
+def refusals():
+    """Class, RPATH, release, SOURCE_DATE_EPOCH; a multibyte name in the archive."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        root, clients, _ = fixture(work)
+        (clients / "helper").unlink()
+        env = {"ROOTFS": str(root), "CLIENT_BIN": str(clients), "OUT": str(work / "x")}
+        write(clients / "elf32", elf32(), 0o755)
+        refused(env, "is not a little-endian ELF64 AArch64 file")
+        (clients / "elf32").unlink()
+        write(clients / "rpath", elf(needed=["libc.so.6"], rpath="/usr/lib"), 0o755)
+        refused(env, "has DT_RPATH")
+        (clients / "rpath").unlink()
+        write(root / "usr/lib/aarch64-linux-gnu/librpath.so.1", elf(rpath="/opt"), 0o755)
+        write(clients / "uses-rpath", elf(needed=["librpath.so.1"]), 0o755)
+        refused(env, "librpath.so.1 has DT_RPATH")
+        (clients / "uses-rpath").unlink()
+        refused({**env, "KERNEL_RELEASE": "../6.12-fixture"}, "invalid kernel release")
+        for epoch in ["-1", str(1 << 32), "x"]:
+            refused({**env, "SOURCE_DATE_EPOCH": epoch}, "SOURCE_DATE_EPOCH must be an integer")
+        name = "linux-\u00e4\u6f22"
+        write(clients / name, elf(), 0o755)
+        entries = entries_of({**env, "SOURCE_DATE_EPOCH": str((1 << 32) - 1)})
+        assert f"usr/local/bin/{name}" in entries
+        assert {e[1] for e in entries.values()} == {(1 << 32) - 1}
+        if shutil.which("cpio"):
+            listed = subprocess.run(["cpio", "-it", "--quiet"], input=gzip.decompress(Path(env["OUT"]).read_bytes()),
+                                    capture_output=True, check=True).stdout.decode().split("\n")
+            assert f"usr/local/bin/{name}" in listed, listed
+
+
+def library_search():
+    """DT_RUNPATH, then ld.so.conf (with include), then the default directories."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        root, clients, _ = fixture(work)
+        (clients / "helper").unlink()
+        env = {"ROOTFS": str(root), "CLIENT_BIN": str(clients), "OUT": str(work / "x")}
+        write(root / "etc/ld.so.conf", b"include /etc/ld.so.conf.d/*.conf\n")
+        write(root / "etc/ld.so.conf.d/aarch64.conf", b"# multiarch\n/usr/lib/aarch64-linux-gnu\n")
+        write(root / "etc/ld.so.conf.d/00-local.conf", b"/usr/local/lib\n")
+        # Competing candidates in default directories: the first default directory wins.
+        write(root / "usr/lib/libdup.so.1", elf(), 0o755)
+        write(root / "usr/lib/aarch64-linux-gnu/libdup.so.1", elf(needed=["libc.so.6"]), 0o755)
+        write(clients / "dup", elf(needed=["libdup.so.1"]), 0o755)
+        entries = entries_of(env)
+        assert "usr/lib/aarch64-linux-gnu/libdup.so.1" in entries and "usr/lib/libdup.so.1" not in entries
+        # A library only in an ld.so.conf directory outside the defaults is refused.
+        write(root / "usr/local/lib/libconf.so.1", elf(), 0o755)
+        write(clients / "conf", elf(needed=["libconf.so.1"]), 0o755)
+        refused(env, "needs libconf.so.1 from /usr/local/lib, a directory of etc/ld.so.conf")
+        (clients / "conf").unlink()
+        # ld.so.conf directories come before the defaults, in include order: a competing copy in
+        # the first one (00-local.conf) is refused too.
+        write(root / "usr/local/lib/libdup.so.1", elf(), 0o755)
+        refused(env, "needs libdup.so.1 from /usr/local/lib")
+        # DT_RUNPATH comes first and reaches the image the same way; a wrong-class copy is skipped.
+        write(root / "opt/x/libdup.so.1", elf32(), 0o755)
+        write(root / "opt/y/libdup.so.1", elf(), 0o755)
+        write(clients / "dup", elf(needed=["libdup.so.1"], runpath="/opt/x:/opt/y"), 0o755)
+        entries = entries_of(env)
+        assert "opt/y/libdup.so.1" in entries and "opt/x/libdup.so.1" not in entries
+        assert "usr/lib/aarch64-linux-gnu/libdup.so.1" not in entries
+
+
+def module_paths():
+    """Absolute merged-/usr links, canonical modules.dep paths, quoting, names, magic bytes."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        root, clients, modules = fixture(work)
+        (clients / "helper").unlink()
+        # Absolute links resolve inside the root, never on the host.
+        (root / "lib").unlink()
+        (root / "lib").symlink_to("/usr/lib")
+        env = {"ROOTFS": str(root), "CLIENT_BIN": str(clients), "OUT": str(work / "x")}
+        dep = (modules / "modules.dep").read_text()
+        # Hyphenated driver spelling, a misnamed compressed file, a plain file named .ko.xz,
+        # and a dependency whose path needs shell quoting.
+        xz = subprocess.run(["xz", "-c"], input=module("uio"), capture_output=True, check=True).stdout
+        write(modules / "kernel/drivers/uio/uio.ko", xz)
+        write(modules / "kernel/drivers/uio/uio-pdrv-genirq.ko.xz", module("uio-pdrv-genirq"))
+        write(modules / "kernel/odd/dep$(x)'q.ko", module("odd"))
+        dep = dep.replace("kernel/drivers/uio/uio_pdrv_genirq.ko.xz: kernel/drivers/uio/uio.ko.xz",
+                          "kernel/drivers/uio/uio-pdrv-genirq.ko.xz: kernel/drivers/uio/uio.ko kernel/odd/dep$(x)'q.ko")
+        dep = dep.replace("kernel/drivers/uio/uio.ko.xz:", "kernel/drivers/uio/uio.ko:")
+        (modules / "modules.dep").write_text(dep)
+        entries = entries_of(env)
+        init = entries["init"][5].decode()
+        base = "/lib/modules/6.12-fixture/"
+        assert f"insmod {base}kernel/drivers/uio/uio-pdrv-genirq.ko of_id=generic-uio ||" in init, init
+        assert f"insmod {shlex.quote(base + "kernel/odd/dep$(x)'q.ko")} ||" in init, init
+        subprocess.run(["sh", "-n"], input=init.encode(), check=True)
+        assert entries["lib/modules/6.12-fixture/kernel/drivers/uio/uio.ko"][5] == module("uio")
+        assert entries["lib/modules/6.12-fixture/kernel/drivers/uio/uio-pdrv-genirq.ko"][5] == module("uio-pdrv-genirq")
+        # Non-canonical or escaping modules.dep paths are refused.
+        for bad in ["../../../etc/evil.ko", "kernel//evil.ko", "/kernel/evil.ko", "kernel/./evil.ko"]:
+            (modules / "modules.dep").write_text(dep + f"{bad}:\n")
+            refused(env, "modules.dep entry is not a canonical relative path")
+        # A module that is not ELF after decompression is refused.
+        (modules / "modules.dep").write_text(dep)
+        write(modules / "kernel/drivers/uio/uio.ko", b"not a module\n")
+        refused(env, "is not an ELF file after decompression")
 
 
 if __name__ == "__main__":
