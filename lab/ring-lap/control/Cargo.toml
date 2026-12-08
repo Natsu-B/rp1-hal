@@ -1,8 +1,9 @@
 # Sensitivity control for lab/ring-lap, not part of the workspace: `ring-lap`'s reader built
 # against rp1-linux and rp1-proto at 9910f651, the last commit before the overwrite reader
 # re-read the slot's length word before its sequence (b165294f). Between the two commits
-# rp1-proto/src/shm/ring.rs is the only change to either crate, so this binary differs from
-# `ring-lap` in that read order only. Build it with `--manifest-path`; see lab/ring-lap/README.md.
+# rp1-proto/src/shm/ring.rs is the only change to either crate, so the receive path differs from
+# `ring-lap`'s in that read order only (ping-client also enables rp1-linux's test-hooks, outside
+# that path). Build it with `--manifest-path`; see lab/ring-lap/README.md.
 [package]
 name = "ring-lap-control"
 version = "0.0.0"

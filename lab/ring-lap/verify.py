@@ -16,18 +16,22 @@ PASS (`RING_LAP_VERDICT result=PASS`) needs all of:
   Ready after.
 - Correctness, from `lap.txt` (`reader=ring-lap`): no corrupt message (words naming two sequence
   numbers), none out of order, no gap that the reported losses do not explain, no other error,
-  and whole messages plus reported losses equal to the writer's span.
-- Exercise: a run of at least MIN_SECONDS with at least MIN_MESSAGES whole messages, at least
-  MIN_LOST1 `Lost(1)` results, and a writer span above the messages read (the writer outran the
-  reader). A `Lost(1)` is the reader finding that the writer took its slot between its check of
-  the ring's head and its last read of the slot. It does not show that any of those takings fell
-  between the final two loads, the window the re-read fix closes; nothing the reader can see
-  shows that. These minima are set before any hardware run.
+  and whole messages plus the losses reported between them equal to the writer's span.
+- Lapping and sample size: a run of at least MIN_SECONDS with at least MIN_MESSAGES whole
+  messages, at least MIN_LOST1 `Lost(1)` results, and a writer span above the messages read (the
+  writer outran the reader). These minima are set before any hardware run. A `Lost(1)` is either
+  the writer taking the reader's slot between the reader's check of the head and its last read
+  of the slot, or a catch-up when the head is depth + 1 = 3 ahead, which skips the oldest
+  message (on entry without copying a payload). The reader gets the same `Lost(1)` for both and
+  cannot count them apart. So the minima do not show that any copy was interrupted, nor that a
+  taking fell between the final two loads, the window the re-read fix closes.
 
-`control.txt`, if present, is reported on its own line and never makes the verdict pass:
-`RING_LAP_CONTROL result=REPRODUCED` (the pre-fix reader returned a corrupt message),
-`NOT_REPRODUCED` (exercised as above, no corrupt message: the race was not reproduced on this
-hardware, which proves nothing about the fix), `NOT_EXERCISED` or `INVALID`.
+`control.txt`, if present, is reported on its own line and never makes the verdict pass. Its
+capture is checked first (status, ready line, `reader=ring-lap-control`, every count a number):
+`INVALID` otherwise. Then `REPRODUCED` (the pre-fix reader returned a corrupt message); for a
+control without one, its order and accounting must hold as for `lap.txt` (`INVALID` otherwise),
+then `NOT_EXERCISED` when the minima above are not met, else `NOT_REPRODUCED`: the race was not
+reproduced on this hardware, which proves nothing about the fix.
 """
 import argparse
 from pathlib import Path
@@ -73,13 +77,27 @@ def reader(path, name):
     return counts, s["result"]
 
 
+class Short(ValueError):
+    """A run that held but did not reach the lapping and sample minima."""
+
+
 def exercised(c, name):
-    labverify.require(c["seconds"] >= MIN_SECONDS, f"{name}: ran {c['seconds']} s, want at least {MIN_SECONDS}")
+    labverify.require(c["seconds"] >= MIN_SECONDS, f"{name}: ran {c['seconds']} s, want at least {MIN_SECONDS}",
+                      Short)
     labverify.require(c["messages"] >= MIN_MESSAGES,
-                      f"{name}: {c['messages']} whole messages, want at least {MIN_MESSAGES}")
-    labverify.require(c["lost1"] >= MIN_LOST1, f"{name}: {c['lost1']} Lost(1) results, want at least {MIN_LOST1}")
+                      f"{name}: {c['messages']} whole messages, want at least {MIN_MESSAGES}", Short)
+    labverify.require(c["lost1"] >= MIN_LOST1, f"{name}: {c['lost1']} Lost(1) results, want at least {MIN_LOST1}",
+                      Short)
     labverify.require(c["writer_span"] > c["messages"],
-                      f"{name}: writer span {c['writer_span']} not above {c['messages']} messages read")
+                      f"{name}: writer span {c['writer_span']} not above {c['messages']} messages read", Short)
+
+
+def in_order(c, name):
+    """No message out of order or unaccounted for, no error, and the accounting closes."""
+    for key in ("backwards", "unaccounted", "errors"):
+        labverify.require(c[key] == 0, f"{name}: {key}={c[key]}")
+    labverify.require(c["accounted"] == c["writer_span"],
+                      f"{name}: {c['accounted']} messages and losses for a writer span of {c['writer_span']}")
 
 
 def verify(log, bundle):
@@ -88,10 +106,8 @@ def verify(log, bundle):
     labverify.require(len(lines) == 1 and lines[0].startswith("PLAT_INIT ok=1 "),
                       f"uart0: expected only the PLAT_INIT ok=1 line, got {lines[:3]}")
     c, result = reader(log / "lap.txt", "ring-lap")
-    for key in ("corrupt", "backwards", "unaccounted", "errors"):
-        labverify.require(c[key] == 0, f"lap.txt: {key}={c[key]}")
-    labverify.require(c["accounted"] == c["writer_span"],
-                      f"lap.txt: {c['accounted']} messages and losses for a writer span of {c['writer_span']}")
+    labverify.require(c["corrupt"] == 0, f"lap.txt: corrupt={c['corrupt']}")
+    in_order(c, "lap.txt")
     labverify.require(result == "PASS", f"lap.txt: the reader reported {result}")
     exercised(c, "lap.txt")
     return " ".join(f"{key}={c[key]}" for key in COUNTS)
@@ -107,12 +123,12 @@ def control(log):
         detail = " ".join(f"{key}={c[key]}" for key in COUNTS)
         if c["corrupt"] > 0:
             return f"RING_LAP_CONTROL result=REPRODUCED {detail}"
-        labverify.require(c["errors"] == 0, f"control.txt: errors={c['errors']}")
+        in_order(c, "control.txt")
         exercised(c, "control.txt")
-    except ValueError as error:
+    except Short as error:
         return f"RING_LAP_CONTROL result=NOT_EXERCISED reason={error}"
-    except (KeyError, OSError) as error:
-        return f"RING_LAP_CONTROL result=INVALID reason={error!r}"
+    except (KeyError, OSError, ValueError) as error:
+        return f"RING_LAP_CONTROL result=INVALID reason={error}"
     return f"RING_LAP_CONTROL result=NOT_REPRODUCED {detail}"
 
 

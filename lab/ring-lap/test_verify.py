@@ -97,9 +97,27 @@ class Verdict(unittest.TestCase):
         self.assertIn("RING_LAP_CONTROL result=NOT_REPRODUCED ", out)
         out = self.passes(output(), control=output("ring-lap-control", lost1=5))
         self.assertIn("RING_LAP_CONTROL result=NOT_EXERCISED reason=control.txt: 5 Lost(1) results", out)
-        out = self.passes(output(), control=output("ring-lap"))
-        self.assertIn("RING_LAP_CONTROL result=NOT_EXERCISED reason=control.txt: reader ring-lap", out)
-        # A failing fixed reader stays a failure whatever the control shows.
+        out = self.passes(output(), control=output("ring-lap-control", seconds=30))
+        self.assertIn("RING_LAP_CONTROL result=NOT_EXERCISED reason=control.txt: ran 30 s", out)
+
+    def test_an_unsound_control_capture_is_invalid(self):
+        def control(text, reason):
+            out = self.passes(output(), control=text)
+            self.assertIn(f"RING_LAP_CONTROL result=INVALID reason={reason}", out)
+
+        control(output("ring-lap"), "control.txt: reader ring-lap, expected ring-lap-control")
+        control(output("ring-lap-control", unaccounted=1), "control.txt: unaccounted=1")
+        control(output("ring-lap-control", backwards=2), "control.txt: backwards=2")
+        control(output("ring-lap-control", errors=1), "control.txt: errors=1")
+        control(output("ring-lap-control", accounted=7, result="PASS"),
+                "control.txt: 7 messages and losses for a writer span of 1100000")
+        control(output("ring-lap-control").replace("messages=400000", "messages=4e5"), "invalid literal")
+        control(output("ring-lap-control").replace("lost1=", "lostone="), "'lost1'")
+        control(output("ring-lap-control").replace(BEFORE, ""), "control.txt: expected one RING_LAP_STATUS phase=before line")
+        # A short run with these failures is invalid, not merely "not exercised".
+        control(output("ring-lap-control", unaccounted=1, seconds=30), "control.txt: unaccounted=1")
+
+    def test_a_failing_fixed_reader_fails_whatever_the_control_shows(self):
         out = self.fails(output(corrupt=1), "corrupt=1", control=output("ring-lap-control", corrupt=1))
         self.assertIn("RING_LAP_CONTROL result=REPRODUCED", out)
 
@@ -108,7 +126,11 @@ def objdump(*lines):
     return "".join(f"  {0x1000 + 4 * i:x}:      \t{line}\n" for i, line in enumerate(lines))
 
 
-COPY_END = ("cmp x12, #0xf8", "b.lo 0x2000")
+COPY_END = ("cmp\tx12, #0xf8", "b.lo\t0x1000 <main+0x10>")
+FIXED = ("dsb\tsy", "ldr\tw3, [x9, #0x84]", "dsb\tsy", "ldr\tw2, [x9, #0x80]", "cmp\tw2, w8", "b.ne\t0x3000",
+         "cmp\tw3, #0x100", "b.ne\t0x3000")
+BEFORE_FIX = ("dsb\tsy", "ldr\tw2, [x9, #0x80]", "ldr\tw3, [x9, #0x84]", "cmp\tw2, w8", "b.ne\t0x3000",
+              "cmp\tw3, #0x100", "b.ne\t0x3000")
 
 
 class RereadOrder(unittest.TestCase):
@@ -116,24 +138,35 @@ class RereadOrder(unittest.TestCase):
         return order.count(order.instructions(objdump(*lines)), 256)
 
     def test_fixed_order(self):
-        self.assertEqual(self.count(*COPY_END, "dsb\tsy", "ldr\tw3, [x9, #0x84]", "dsb\tsy", "ldr\tw2, [x9, #0x80]",
-                                    "cmp\tw2, w8", "b.ne\t0x3000", "cmp\tw3, #0x100", "b.ne\t0x3000"), (1, 0))
+        self.assertEqual(self.count(*COPY_END, *FIXED), (1, 0))
 
     def test_order_before_the_fix(self):
-        self.assertEqual(self.count(*COPY_END, "dsb\tsy", "ldr\tw2, [x9, #0x80]", "ldr\tw3, [x9, #0x84]",
-                                    "cmp\tw2, w8", "b.ne\t0x3000", "cmp\tw3, #0x100", "b.ne\t0x3000"), (0, 1))
+        self.assertEqual(self.count(*COPY_END, *BEFORE_FIX), (0, 1))
         # Offset 0 has no immediate.
-        self.assertEqual(self.count("dsb\tsy", "ldr\tw2, [x9]", "ldr\tw3, [x9, #0x4]", "cmp\tw3, #0x100",
-                                    "nop", "nop"), (0, 1))
+        self.assertEqual(self.count(*COPY_END, "dsb\tsy", "ldr\tw2, [x9]", "ldr\tw3, [x9, #0x4]",
+                                    "cmp\tw3, #0x100", "nop", "nop"), (0, 1))
+
+    def test_the_length_compare_must_use_the_loaded_register(self):
+        self.assertEqual(self.count(*COPY_END, *(x.replace("cmp\tw3, #0x100", "cmp\tw5, #0x100") for x in FIXED)),
+                         (0, 0))
+        self.assertEqual(self.count(*COPY_END, *(x.replace("cmp\tw3, #0x100", "cmp\tw2, #0x100")
+                                                 for x in BEFORE_FIX)), (0, 0))
+
+    def test_only_at_the_exit_of_a_copy_loop(self):
+        # No branch before the barrier, or a forward one.
+        self.assertEqual(self.count("nop", *FIXED), (0, 0))
+        self.assertEqual(self.count("b.lo\t0x9000", *BEFORE_FIX), (0, 0))
 
     def test_other_loads_do_not_count(self):
-        # Another length, another base register, or the header read before the copy (no dsb).
-        self.assertEqual(self.count("dsb\tsy", "ldr\tw3, [x9, #0x84]", "dsb\tsy", "ldr\tw2, [x9, #0x80]",
-                                    "cmp\tw3, #0x40", "nop", "nop", "nop"), (0, 0))
-        self.assertEqual(self.count("dsb\tsy", "ldr\tw3, [x9, #0x84]", "dsb\tsy", "ldr\tw2, [x8, #0x80]",
-                                    "cmp\tw3, #0x100", "nop", "nop", "nop"), (0, 0))
-        self.assertEqual(self.count("ldr\tw2, [x9, #0x80]", "ldr\tw3, [x9, #0x84]", "cmp\tw3, #0x100",
-                                    "nop", "nop", "nop"), (0, 0))
+        # Another length, another base register, or no barrier before the loads.
+        self.assertEqual(self.count(*COPY_END, *(x.replace("#0x100", "#0x40") for x in FIXED)), (0, 0))
+        self.assertEqual(self.count(*COPY_END, *(x.replace("[x9, #0x80]", "[x8, #0x80]") for x in FIXED)), (0, 0))
+        self.assertEqual(self.count(*COPY_END, *BEFORE_FIX[1:]), (0, 0))
+
+    def test_objdump_lines(self):
+        text = ("/path/ring-lap:\tfile format elf64-littleaarch64\n\n"
+                "  225850:      \tb.lo\t0x225840 <main+0x2234>\n  225854:      \tdsb\tsy\n")
+        self.assertEqual(order.instructions(text), [(0x225850, "b.lo 0x225840 <main+0x2234>"), (0x225854, "dsb sy")])
 
 
 if __name__ == "__main__":

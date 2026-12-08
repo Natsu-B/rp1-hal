@@ -1,7 +1,8 @@
 //! The writer of the `lap` ring: proc1 sends self-checking messages into a depth-2 overwrite
 //! ring, in bursts and with pauses of 0 to 127 µs, so that a reader on Linux is lapped often
 //! and at varying points of its copy. SysTick preempts the writer every 13 µs and holds it for
-//! 0 to about 5 µs, stretching a send at varying points between its stores.
+//! up to 255 spin iterations, at most about 7.7 µs, stretching a send at varying points between
+//! its stores.
 //!
 //! The message format is `payload.rs` of `ping-client`'s `ring-lap`, which reads the ring; see
 //! `lab/ring-lap/README.md`.
@@ -49,12 +50,15 @@ fn main1(core: Proc1, mut p: rp1::Proc1Resources) -> ! {
 /// The state of SysTick's generator (proc1 only, plain loads and stores).
 static STALL: AtomicU32 = AtomicU32::new(1);
 
-/// Holds proc1 for 0 to 1,023 spin iterations, about 0 to 5 µs.
+/// Holds proc1 for 0 to 255 iterations of `subs; yield; bne`: 4 to 6 cycles each on the
+/// Cortex-M3 (the taken branch refills the pipeline), so at most 1,020 to 1,530 cycles, 5.1 to
+/// 7.7 µs at 200 MHz. With entry and return the handler ends well within the 13 µs period, so
+/// no tick pends while it runs.
 #[interrupt(proc1)]
 fn SysTick() {
     let state = next(STALL.load(Relaxed));
     STALL.store(state, Relaxed);
-    for _ in 0..state >> 22 {
+    for _ in 0..state >> 24 {
         core::hint::spin_loop();
     }
 }

@@ -19,7 +19,8 @@ pub struct Tally {
     pub lost: u64,
     /// Messages whose words name two sequence numbers.
     pub corrupt: u64,
-    /// Whole messages whose sequence number is not above the previous one.
+    /// Whole messages whose sequence number is not ahead of the previous one (by less than 2^31,
+    /// so the step from `u32::MAX` to 0 is ahead).
     pub backwards: u64,
     /// Whole messages whose sequence number is not the previous one plus one plus the losses
     /// reported since.
@@ -29,10 +30,13 @@ pub struct Tally {
     /// Sequence numbers of the first and the last whole message.
     pub first: Option<u32>,
     pub last: Option<u32>,
-    /// Losses reported after the first whole message.
-    lost_after_first: u64,
-    /// Losses reported since the last whole message, or `None` after a corrupt message, whose
-    /// sequence number is unknown, until the next whole one.
+    /// Messages the writer sent from the first whole message to the last one, both included.
+    span: u64,
+    /// Losses reported between two whole messages: those before the first whole message or after
+    /// the last one fall outside [`Self::writer_span`].
+    bracketed: u64,
+    /// Losses reported since the last whole message, or `None` before the first whole message
+    /// and after a corrupt one, whose sequence number is unknown, until the next whole one.
     pending: Option<u64>,
     /// The first corrupt messages: `(word 0's sequence, index, that word's sequence)`.
     pub shown: Vec<(u32, usize, u32)>,
@@ -54,18 +58,19 @@ impl Tally {
         };
         self.messages += 1;
         let Some(last) = self.last else {
-            (self.first, self.last, self.pending) = (Some(seq), Some(seq), Some(0));
+            (self.first, self.last, self.span, self.pending) = (Some(seq), Some(seq), 1, Some(0));
             return;
         };
-        if seq <= last {
+        let step = seq.wrapping_sub(last);
+        if step == 0 || step > i32::MAX as u32 {
             self.backwards += 1;
             return;
         }
-        if let Some(pending) = self.pending
-            && u64::from(seq - last) != pending + 1
-        {
-            self.unaccounted += 1;
+        if let Some(pending) = self.pending {
+            self.unaccounted += u64::from(u64::from(step) != pending + 1);
+            self.bracketed += pending;
         }
+        self.span += u64::from(step);
         (self.last, self.pending) = (Some(seq), Some(0));
     }
 
@@ -74,10 +79,7 @@ impl Tally {
         self.lost_events += 1;
         self.lost1 += u64::from(n == 1);
         self.lost += u64::from(n);
-        if self.first.is_some() {
-            self.lost_after_first += u64::from(n);
-            self.pending = self.pending.map(|p| p + u64::from(n));
-        }
+        self.pending = self.pending.map(|p| p + u64::from(n));
     }
 
     pub fn empty(&mut self) {
@@ -92,16 +94,13 @@ impl Tally {
 
     /// Messages the writer sent from the first whole message read to the last one.
     pub fn writer_span(&self) -> u64 {
-        match (self.first, self.last) {
-            (Some(first), Some(last)) => u64::from(last - first) + 1,
-            _ => 0,
-        }
+        self.span
     }
 
-    /// Whole messages read plus losses reported over the same span: equal to
+    /// Whole messages read plus the losses reported between them: equal to
     /// [`Self::writer_span`] when every message is accounted for once (no corrupt message).
     pub fn accounted(&self) -> u64 {
-        self.messages + self.lost_after_first
+        self.messages + self.bracketed
     }
 
     pub fn passed(&self) -> bool {
@@ -191,6 +190,26 @@ mod tests {
         .to_string();
         assert!(line.starts_with("RING_LAP reader=ping-client seconds=1 pops=7 messages=3 "));
         assert!(line.ends_with("first_seq=100 last_seq=106 writer_span=7 accounted=7 result=PASS"));
+    }
+
+    #[test]
+    fn losses_after_the_last_message_are_outside_the_span() {
+        let mut t = Tally::default();
+        t.message(&whole(100));
+        t.lost(1); // then the deadline
+        assert_eq!((t.lost, t.writer_span(), t.accounted()), (1, 1, 1));
+        assert!(t.passed());
+    }
+
+    #[test]
+    fn the_sequence_number_may_wrap() {
+        let mut t = Tally::default();
+        t.message(&whole(u32::MAX - 1));
+        t.lost(2);
+        t.message(&whole(1));
+        assert_eq!((t.backwards, t.unaccounted), (0, 0));
+        assert_eq!((t.writer_span(), t.accounted()), (4, 4));
+        assert!(t.passed());
     }
 
     #[test]
