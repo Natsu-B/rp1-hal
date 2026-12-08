@@ -6,26 +6,35 @@ STATIC
   (`rp1_proto::shm::wake::{Waiter, Publisher}`) is a direct call. rp1-link passed
   `generated::wake_session` as a `fn` pointer, which `cargo rp1 build`'s automatic ISRAM
   placement cannot follow, so the check ran from ISRAM only in images where an ISRAM function
-  also called it directly (the examples and the ping images), and from shared SRAM on every
-  arm, pending, cancel, publish and credit step in the others. It now passes a zero-sized type,
-  and the placement puts `wake_session` in ISRAM with its ISRAM callers in every image.
-  `Waiter` and `Publisher` take any `rp1_proto::shm::wake::Live<S>`; every
-  `Fn() -> Result<S, SessionError>` is one, so existing callers compile unchanged.
+  also called it directly (dual-core, servo-skeleton and the ping images that use the link), and
+  from shared SRAM on every arm, pending, cancel, publish and credit step in the others. It now
+  passes a zero-sized type, and the placement puts `wake_session` in ISRAM wherever ISRAM code
+  reaches it. Across the CI firmware rows it moved from shared SRAM to ISRAM in the eight images
+  where it was only called through the pointer (pm-instrument and the seven shm-firmware rows,
+  64 to 68 bytes of ISRAM each), was already in ISRAM in fourteen (dual-core, the three
+  servo-skeleton rows and eleven ping rows), and stays in shared SRAM in the two irq-proof rows,
+  where no ISRAM code calls it; the other rows do not contain it. `Waiter` and `Publisher` take
+  any `rp1_proto::shm::wake::Live<S>`; every `Fn() -> Result<S, SessionError>` is one, so
+  existing callers compile unchanged.
 
-- **STATIC.** `cargo rp1 check` reports hot exits: calls that leave ISRAM on every iteration of
-  a loop in ISRAM, or on every entry of a vector handler in ISRAM, directly, as a tail call or
-  through a long-branch thunk, including the calls an ISRAM callee makes on every invocation.
-  It prints their count and one line per hot exit (ISRAM function -> callee, call site, loop
-  head or handler), and counts indirect calls in those positions separately, without a bound.
-  A `hot_exits` key in a `budgets.toml` row is a limit: a higher count fails (unlike
-  `resident_calls`, which only warns); a row without the key is not gated. `--hot-exits <n>`
-  sets the limit on the command line. The analysis refuses rather than guesses: an ISRAM
-  function whose control flow it cannot decode is an error that names it. The product rows of
-  `budgets.toml` record `hot_exits = 0`, and CI passes `--hot-exits 0` for every firmware row
-  except the safe-outputs lab rows, whose SysTick handlers call their `#[resident]` probe on
-  every tick (2). It finds both earlier regressions of this kind, the terminal relay and the
-  ping baseline probe, in their images before the fixes, and replaces
-  `lab/check-terminal-relay.py`.
+- **STATIC.** `cargo rp1 check` reports hot exits: calls that leave ISRAM on every completed
+  iteration of a loop in an ISRAM function (the call dominates every latch of the loop), or on
+  every entry of a vector handler in ISRAM (no end of the handler and no loop that cannot
+  finish is reachable without it), directly, as a tail call or through a long-branch thunk,
+  including the calls an ISRAM callee makes every time. It prints their count and one line per
+  hot exit (ISRAM function -> callee, call site, loop head or handler), and counts indirect
+  calls in those positions separately, without a bound. A `hot_exits` key in a `budgets.toml`
+  row is a limit: a higher count fails (unlike `resident_calls`, which only warns); a row
+  without the key is not gated. `--hot-exits <n>` sets the limit on the command line. The
+  analysis refuses rather than guesses: an ISRAM function whose control flow it cannot decode
+  (including a switch table without a proven bound or a recorded extent, a call or vector into
+  ISRAM that is not a function's start, and tail calls that form a cycle) is an error that
+  names it. The product rows of `budgets.toml` record `hot_exits = 0`, and CI passes
+  `--hot-exits 0` for every firmware row except the safe-outputs lab rows, whose SysTick
+  handlers call their `#[resident]` probe on every tick (2). It finds both earlier regressions
+  of this kind, the terminal relay and the ping baseline probe, in their images before the
+  fixes. `lab/check-terminal-relay.py` still checks the relay's loops in CI: it also rejects
+  a call out of ISRAM on the relay's ordinary path that does not run on every iteration.
 
 - **STATIC.** Fix: the link IRQ round trip regressed when the terminal relay moved out of
   ISRAM. HW 2026-12-08, ping-baseline-irq: p50/p99 12.83/13.28 µs with this change, 15.44/16.28 µs
