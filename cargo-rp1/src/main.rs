@@ -184,7 +184,7 @@ struct Rp1Executable {
 /// The RP1 executables in cargo's JSON messages, one message per line.
 fn rp1_executables(messages: &str) -> Result<Vec<Rp1Executable>, Box<dyn std::error::Error>> {
     let mut elves = Vec::new();
-    let mut out_dirs = std::collections::HashMap::new();
+    let mut out_dirs: std::collections::HashMap<String, Vec<PathBuf>> = Default::default();
     for line in messages.lines() {
         // Cargo's messages are JSON objects; anything else on stdout is not from cargo.
         if !line.starts_with('{') {
@@ -195,7 +195,10 @@ fn rp1_executables(messages: &str) -> Result<Vec<Rp1Executable>, Box<dyn std::er
         if message["reason"] == "build-script-executed"
             && let (Some(package), Some(dir)) = (package.clone(), message["out_dir"].as_str())
         {
-            out_dirs.insert(package, PathBuf::from(dir));
+            out_dirs
+                .entry(package)
+                .or_default()
+                .push(PathBuf::from(dir));
         } else if let Some(path) = message["executable"].as_str()
             && path.contains("thumbv7m-none-eabi")
         {
@@ -206,9 +209,23 @@ fn rp1_executables(messages: &str) -> Result<Vec<Rp1Executable>, Box<dyn std::er
         .into_iter()
         .map(|(elf, package)| Rp1Executable {
             elf,
-            out_dir: package.and_then(|p| out_dirs.get(&p).cloned()),
+            out_dir: package.and_then(|p| target_out_dir(out_dirs.get(&p)?)),
         })
         .collect())
+}
+/// The build-script `OUT_DIR` of the RP1 unit among a package's units. A package can also be
+/// built for the host (for example as a build dependency) with the same package id; Cargo puts
+/// target units under a `thumbv7m-none-eabi` directory of the target or build directory and
+/// host units outside it. `None` unless exactly one candidate is under such a directory.
+fn target_out_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
+    let mut target = candidates.iter().filter(|dir| {
+        dir.components()
+            .any(|c| c.as_os_str() == "thumbv7m-none-eabi")
+    });
+    match (target.next(), target.next()) {
+        (Some(one), None) => Some(one.clone()),
+        _ => None,
+    }
 }
 /// The line naming the udev rules that rp1-build generated for the firmware's UIO nodes, if any.
 fn udev_rules_line(out_dir: &Path) -> Option<String> {
@@ -327,6 +344,33 @@ warning: not a message
                 )),
             }]
         );
+    }
+
+    #[test]
+    fn the_out_dir_of_the_target_unit_is_chosen() {
+        // One package id, built for the host (build dependency) and for RP1, in both orders.
+        let host = r#"{"reason":"build-script-executed","package_id":"path+file:///w/fw#0.1.0","out_dir":"/w/t/release/build/fw-2/out"}"#;
+        let target = r#"{"reason":"build-script-executed","package_id":"path+file:///w/fw#0.1.0","out_dir":"/w/b/thumbv7m-none-eabi/release/build/fw-1/out"}"#;
+        let exe = r#"{"reason":"compiler-artifact","package_id":"path+file:///w/fw#0.1.0","executable":"/w/t/thumbv7m-none-eabi/release/fw","fresh":true}"#;
+        for messages in [
+            format!("{host}\n{target}\n{exe}\n"),
+            format!("{target}\n{host}\n{exe}\n"),
+        ] {
+            assert_eq!(
+                rp1_executables(&messages).unwrap()[0].out_dir,
+                Some(PathBuf::from(
+                    "/w/b/thumbv7m-none-eabi/release/build/fw-1/out"
+                ))
+            );
+        }
+        // Two target candidates, or only a host one: no line rather than a guess.
+        let other = target.replace("fw-1", "fw-3");
+        for messages in [
+            format!("{target}\n{other}\n{exe}\n"),
+            format!("{host}\n{exe}\n"),
+        ] {
+            assert_eq!(rp1_executables(&messages).unwrap()[0].out_dir, None);
+        }
     }
 
     #[test]
