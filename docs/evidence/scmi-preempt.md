@@ -15,15 +15,19 @@ measured directly).
 | Within one message and clock, min to max spanned at most 30 ns, in rows of 261–1,023 samples per boot and mode | HW | 2026-12-08 |
 | While Linux discovered its clocks at boot, single messages held off proc0 for 3.320–8.900 µs | HW | 2026-12-08 |
 | The handler's own span, calibrated for the stamp cost, was 5.100–9.520 µs at p50; 0.690–0.710 µs of the wrapped interval lay outside it | HW | 2026-12-08 |
-| Resolution is one 48-cycle sampler pass, 240 ns | HW | 2026-12-08 |
-| Every IRQ57 entry in every measured window was a sample: no exclusion, both boots `result=OK` | HW | 2026-12-08 |
+| The sampling cadence is one quiet pass of the sample's class: 48 cycles (240 ns) steady, 80 cycles (400 ns) after a command poll. It is not an error bound on the held-off time | HW | 2026-12-08 |
+| The p50s are unchanged when the samples with an after-poll baseline (8–12 per boot) are left out | HW | 2026-12-08 |
+| Every IRQ57 entry in every measured window was accounted for and attributed to its command: no exclusion, both boots `result=OK` | HW | 2026-12-08 |
 | The traced request payload of one wrapped-mode RATE_GET per boot showed a response value, not the request | HW; cause HYP | 2026-12-08 |
 | Generator CONFIG_SET on demand, proc1 busy in shared SRAM, entry latency of a priority-7 handler made pending during IRQ57, other kernels and drivers, messages not triggered | not measured | — |
 
 **HW · 2026-12-08, two cold boots, CM5 Lite, lab image `scmi-preempt` at `3fcf40e`, Linux
 6.12.75+rpt-rpi-2712.** Both boots ended `result=OK`. Every exclusion category was 0 and every
 planned target reached its count. Boot 1 holds two runs of the fixture: a short set, then the
-full set. Where the boots differ, the tables give the range.
+full set. Where the boots differ, the tables give the range. The analyser was later tightened: any
+rejected batch now blocks OK, the trace's command channel and end header are checked, and
+direct modes need the firmware's own header. Rerun on the saved data, it gives the same rows
+and the same verdicts.
 
 ## What it means
 
@@ -145,8 +149,21 @@ boot 1 and 62 on boot 2. All of them were samples. Held off at k = 1, in µs.
 
 ## Resolution and error sources
 
-- **Resolution.** One steady pass, 48 cycles = 240 ns at k = 1. Within a row, min to max is far
-  narrower than that, at most 30 ns. A k = 2 sample has a resolution of two passes.
+- **Sampling cadence.** At k = 1, a sample's cadence is one quiet pass of its class: 48 cycles
+  (240 ns) for a steady pass, 80 cycles (400 ns) for the pass after a command poll. A k = 2
+  sample spans two passes. Within a row, min to max is at most 30 ns.
+- **After-poll samples.** Almost every k = 1 sample has a steady baseline. With an after-poll
+  baseline there were:
+  - boot 1: 6 thread, 0 handler and 6 wrapped samples;
+  - boot 2: 2 thread, 4 handler and 2 wrapped samples.
+
+  Leaving them out changes no p50 in the result table. The thread RATE_SET maximum of 9.785 µs
+  on boot 1 is one of them.
+- **What `result=OK` certifies.** Every entry was accounted for and attributed to its command.
+  It is not an error bound on the subtraction of the baseline. If an interrupt made the pass it
+  lands in slower beyond its quiet length, for example by stalling a shared-SRAM read, that time
+  stays in the sample. The narrow rows suggest it is small, but it is not measured separately
+  (HYP).
 - **The cycle rate.** Cycles convert to time at 200 MHz. The fixture checks that 1 ms of the
   1 µs timer is 200,000 ± 200 SysTick cycles.
 - **What held off includes.** The whole cost of the IRQ57 entry as the interrupted code sees it:
