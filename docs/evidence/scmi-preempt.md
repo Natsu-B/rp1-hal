@@ -10,12 +10,13 @@ measured directly).
 
 | Claim | Class | Date |
 |---|---|---|
-| One clock request from Linux held off proc0's thread for 5.355–9.770 µs at p50, depending on the message and clock (RATE_GET 5.355–6.385, CONFIG_SET 6.090, RATE_SET 9.770) | HW | 2026-12-08 |
+| One clock request from Linux held off proc0's thread for 5.350–9.765 µs at p50, depending on the message and clock (RATE_GET 5.350–6.380, CONFIG_SET 6.085, RATE_SET 9.765) | HW | 2026-12-08 |
 | A priority-7 handler that was already running was held off by the same amounts as the thread, to within 5 ns | HW | 2026-12-08 |
-| Within one message and clock, min to max spanned at most 30 ns, in rows of 261–1,023 samples per boot and mode | HW | 2026-12-08 |
-| While Linux discovered its clocks at boot, single messages held off proc0 for 3.320–8.900 µs | HW | 2026-12-08 |
-| The handler's own span, calibrated for the stamp cost, was 5.100–9.520 µs at p50; 0.690–0.710 µs of the wrapped interval lay outside it | HW | 2026-12-08 |
-| The sampling cadence is one quiet pass of the sample's class: 48 cycles (240 ns) steady, 80 cycles (400 ns) after a command poll. It is not an error bound on the held-off time | HW | 2026-12-08 |
+| Within one message and clock, min to max spanned at most 35 ns, in rows of 261–1,023 samples per boot and mode | HW | 2026-12-08 |
+| While Linux discovered its clocks at boot, single messages held off proc0 for 3.315–8.895 µs | HW | 2026-12-08 |
+| The handler's own span, calibrated for the stamp cost, was 5.100–9.520 µs at p50; 0.685–0.705 µs of the wrapped interval lay outside it | HW | 2026-12-08 |
+| A steady quiet pass takes 49.00 cycles (245 ns), derived from the batch lengths; the pass after a command poll takes 80–83 cycles, which the 4-cycle histogram bins cannot separate | HW | 2026-12-08 |
+| The sampling cadence is one quiet pass of the sample's class. It is not an error bound on the held-off time | HW | 2026-12-08 |
 | The p50s are unchanged when the samples with an after-poll baseline (8–12 per boot) are left out | HW | 2026-12-08 |
 | Every IRQ57 entry in every measured window was accounted for and attributed to its command: no exclusion, both boots `result=OK` | HW | 2026-12-08 |
 | The traced request payload of one wrapped-mode RATE_GET per boot showed a response value, not the request | HW; cause HYP | 2026-12-08 |
@@ -26,8 +27,10 @@ measured directly).
 planned target reached its count. Boot 1 holds two runs of the fixture: a short set, then the
 full set. Where the boots differ, the tables give the range. The analyser was later tightened: any
 rejected batch now blocks OK, the trace's command channel and end header are checked, and
-direct modes need the firmware's own header. Rerun on the saved data, it gives the same rows
-and the same verdicts.
+direct modes need the firmware's own header. It now subtracts the steady pass derived from the
+batch lengths (49.00 cycles) instead of its histogram bin's lower edge (48). Rerun on the saved
+data, it gives the same verdicts, and every held-off value is 5 ns lower per steady pass a sample
+spans. The tables below are from that rerun.
 
 ## What it means
 
@@ -41,18 +44,22 @@ not cover back-to-back requests.
 ## Method
 
 **The sampler.** A loop in ISRAM reads proc0's SysTick, which runs free on clk_sys at 200 MHz.
-The time between two reads is a pass. A quiet pass takes 48 cycles. A pass that an interrupt
-lands in is longer by the interrupt's whole cost: exception entry, the handler, and return.
+The time between two reads is a pass. A steady quiet pass takes 49 cycles (see Baselines). A
+pass that an interrupt lands in is longer by the interrupt's whole cost: exception entry, the
+handler, and return.
 
 **Boundaries.** Right before and right after each stamp, the sampler reads an entry word. This
 is the product's published SCMI word, which IRQ57 rewrites on every entry, plus a lab count of
-IRQ53 entries. If both reads agree, no interrupt ran across the stamp, and the stamp is a
-certified boundary. An interval between two certified boundaries has an exact count of entries.
+IRQ53 entries. If both reads agree, no counted entry ran across the stamp, and the stamp is a
+certified boundary. An IRQ57 entry that finds a duplicate or no event rewrites the same word, so
+it would go unseen; the analyser rejects every batch in which the server's duplicate or spurious
+count moved (none on either boot). An interval between two certified boundaries has an exact
+count of entries.
 
 **Spans.** If an entry runs across a stamp, the two reads differ. That stamp is not a
 boundary, and the interval runs on to the next certified stamp. Such an interval spans k
 passes, and the record holds k. The result tables use k = 1 only. In these runs 15–22 % of the
-stimulus samples had k = 2, and none had k ≥ 3. Their medians were 5–10 ns below the k = 1
+stimulus samples had k = 2, and none had k ≥ 3. Their medians were 10–15 ns below the k = 1
 medians.
 
 **Baselines.** An interval is recorded only if the entry word moved across it. Every other
@@ -62,10 +69,19 @@ pass, whatever its length, counts in a histogram of its class:
 - the pass after a record push;
 - the pass after the command poll that runs every 4,096 passes.
 
-Held off = raw interval − the median quiet pass of each pass it spans. At k = 1 that is the
-steady 48 cycles, or 80 for a pass after a poll. Both classes were single-valued on both boots
-(48 and 80 cycles, spread 0). The pass after a record push varied from 320 to 352 cycles, but
-no k = 1 sample started with one. No quiet pass reached the 1,024-cycle limit.
+Held off = raw interval − the quiet length of each pass it spans. The histograms count passes
+in 4-cycle bins and give only a bin's lower edge. On both boots every steady pass fell in the
+bin 48–51 and every pass after a poll in the bin 80–83 (spread 0).
+
+- **Steady passes: 49 cycles.** The analyser derives their mean from each mode's batches: the
+  batch length (LENGTH_US at the measured cycles per ms), less the recorded intervals and the
+  other classes' passes, over the number of steady passes. All eight estimates (four modes, two
+  boots) were 48.995–49.004 cycles, inside the bin, and it subtracts that mean. Taking the bin's
+  lower edge instead made every value 5 ns too high per steady pass.
+- **The pass after a poll: 80–83 cycles.** This method cannot separate it, so the analyser
+  subtracts 80. The few samples that span such a pass may be up to 15 ns too high.
+- The pass after a record push varied from 320 to 355 cycles (bins 320–352), but no k = 1
+  sample started with one. No quiet pass reached the 1,024-cycle limit.
 
 **Modes.** Proc1 waits in WFE in all modes. Each batch runs in one mode:
 
@@ -103,13 +119,13 @@ below). n is samples per boot and mode.
 
 | Message | Clock | n | Thread | Priority-7 handler | Wrapped | Calibrated handler span | Outside span |
 |---|---|---:|---|---|---|---|---|
-| RATE_GET | eth | 973–1,015 | 5.355 (5.340–5.365) | 5.355 (5.340–5.365) | 5.795 (5.780–5.805) | 5.100–5.105 (5.095–5.110) | 0.690 (0.685–0.695) |
-| RATE_GET | i2s | 499–540 | 5.355 (5.340–5.365) | 5.355 (5.340–5.365) | 5.795 (5.780–5.805) | 5.100–5.105 (5.095–5.110) | 0.690 (0.685–0.695) |
-| RATE_GET | uart | 842–908 | 5.625 (5.610–5.635) | 5.625 (5.610–5.635) | 6.065 (6.050–6.080) | 5.375 (5.365–5.380) | 0.690 (0.685–0.700) |
-| RATE_GET | sys | 962–1,023 | 6.385 (6.370–6.395) | 6.385 (6.370–6.395) | 6.825 (6.810–6.835) | 6.130 (6.125–6.140) | 0.690 (0.685–0.700) |
-| CONFIG_SET on | uart | 862–900 | 6.090 (6.075–6.100) | 6.090 (6.075–6.100) | 6.550 (6.535–6.560) | 5.835–5.840 (5.830–5.845) | 0.710 (0.705–0.715) |
-| CONFIG_SET off | uart | 856–905 | 6.090 (6.075–6.100) | 6.090 (6.075–6.100) | 6.550 (6.535–6.560) | 5.835 (5.830–5.845) | 0.710 (0.705–0.715) |
-| RATE_SET | i2s | 261–281 | 9.770 (9.755–9.785) | 9.770 (9.755–9.780) | 10.230 (10.215–10.240) | 9.515–9.520 (9.510–9.525) | 0.710 (0.705–0.715) |
+| RATE_GET | eth | 973–1,015 | 5.350 (5.335–5.360) | 5.350 (5.335–5.360) | 5.790 (5.775–5.805) | 5.100–5.105 (5.095–5.110) | 0.685 (0.680–0.695) |
+| RATE_GET | i2s | 499–540 | 5.350 (5.335–5.360) | 5.350 (5.335–5.360) | 5.790 (5.775–5.800) | 5.100–5.105 (5.095–5.110) | 0.685 (0.680–0.690) |
+| RATE_GET | uart | 842–908 | 5.620 (5.605–5.635) | 5.620 (5.605–5.630) | 6.060 (6.045–6.080) | 5.375 (5.365–5.380) | 0.685 (0.680–0.700) |
+| RATE_GET | sys | 962–1,023 | 6.380 (6.365–6.390) | 6.380 (6.365–6.395) | 6.820 (6.805–6.835) | 6.130 (6.125–6.140) | 0.685 (0.680–0.700) |
+| CONFIG_SET on | uart | 862–900 | 6.085 (6.070–6.095) | 6.085 (6.070–6.095) | 6.545 (6.530–6.555) | 5.835–5.840 (5.830–5.845) | 0.705 (0.700–0.710) |
+| CONFIG_SET off | uart | 856–905 | 6.085 (6.070–6.100) | 6.085 (6.070–6.095) | 6.545 (6.530–6.555) | 5.835 (5.830–5.845) | 0.705 (0.700–0.710) |
+| RATE_SET | i2s | 261–281 | 9.765 (9.750–9.785) | 9.765 (9.750–9.775) | 10.225 (10.210–10.235) | 9.515–9.520 (9.510–9.525) | 0.705 (0.700–0.710) |
 
 - uart is a fixed clock. The server records the CONFIG_SET as a vote and writes nothing to the
   clock (STATIC).
@@ -126,39 +142,39 @@ boot 1 and 62 on boot 2. All of them were samples. Held off at k = 1, in µs.
 
 | Message | n (boot 1 / 2) | p50 | min–max |
 |---|---|---|---|
-| BASE_VERSION, BASE_ATTRIBUTES | 1 / 1 each | 3.355–3.360 | 3.355–3.360 |
-| BASE_DISCOVER_VENDOR | 1 / 1 | 4.005 | 4.005 |
-| BASE_DISCOVER_SUB_VENDOR | 1 / 0 | 4.105 | 4.105 |
-| BASE_DISCOVER_IMPL_VERSION | 1 / 1 | 3.320 | 3.320 |
-| BASE_DISCOVER_LIST_PROTOCOLS | 1 / 1 | 3.440–3.445 | 3.440–3.445 |
-| BASE_DISCOVER_AGENT | 1 / 2 | 5.815–5.820 | 5.815–6.250 |
-| VERSION (clock protocol) | 1 / 1 | 3.385–3.390 | 3.385–3.390 |
-| ATTRIBUTES (clock protocol) | 1 / 1 | 3.355–3.360 | 3.355–3.360 |
-| MESSAGE_ATTRIBUTES (clock protocol), status 0xffffffff | 1 / 2 | 3.320–3.325 | 3.320–3.325 |
-| CLOCK_ATTRIBUTES | 11 / 11 | 7.860–7.865 | 7.190–8.900 |
-| RATE_DESCRIBE | 11 / 7 | 7.135 | 5.480–7.810 |
-| RATE_GET | 15 / 15 | 5.355 | 5.185–6.475 |
-| CONFIG_SET | 3 / 9 | 6.520–6.525 | 6.325–6.855 |
+| BASE_VERSION, BASE_ATTRIBUTES | 1 / 1 each | 3.350–3.355 | 3.350–3.355 |
+| BASE_DISCOVER_VENDOR | 1 / 1 | 4.000 | 4.000 |
+| BASE_DISCOVER_SUB_VENDOR | 1 / 0 | 4.100 | 4.100 |
+| BASE_DISCOVER_IMPL_VERSION | 1 / 1 | 3.315 | 3.315 |
+| BASE_DISCOVER_LIST_PROTOCOLS | 1 / 1 | 3.435–3.440 | 3.435–3.440 |
+| BASE_DISCOVER_AGENT | 1 / 2 | 5.810–5.815 | 5.810–6.245 |
+| VERSION (clock protocol) | 1 / 1 | 3.380–3.385 | 3.380–3.385 |
+| ATTRIBUTES (clock protocol) | 1 / 1 | 3.350–3.355 | 3.350–3.355 |
+| MESSAGE_ATTRIBUTES (clock protocol), status 0xffffffff | 1 / 2 | 3.315–3.320 | 3.315–3.320 |
+| CLOCK_ATTRIBUTES | 11 / 11 | 7.855–7.860 | 7.185–8.895 |
+| RATE_DESCRIBE | 11 / 7 | 7.130 | 5.475–7.805 |
+| RATE_GET | 15 / 15 | 5.350 | 5.180–6.470 |
+| CONFIG_SET | 3 / 9 | 6.515–6.520 | 6.320–6.850 |
 
 - Boot rows pool different clocks and requests, so they spread wider than the stimulus rows.
 - The boot batch carries no clock ID: only the firmware's header attributes it.
 - The remaining entries of each boot had k = 2 and are not in the table. On boot 2 this
-  includes the only BASE_DISCOVER_SUB_VENDOR, at 4.100 µs.
+  includes the only BASE_DISCOVER_SUB_VENDOR, at 4.090 µs.
 - Requests before the fixture's first stamp were counted, not measured. There were none on
   either boot.
 
 ## Resolution and error sources
 
-- **Sampling cadence.** At k = 1, a sample's cadence is one quiet pass of its class: 48 cycles
-  (240 ns) for a steady pass, 80 cycles (400 ns) for the pass after a command poll. A k = 2
-  sample spans two passes. Within a row, min to max is at most 30 ns.
+- **Sampling cadence.** At k = 1, a sample's cadence is one quiet pass of its class: 49 cycles
+  (245 ns) for a steady pass, 80–83 cycles (400–415 ns) for the pass after a command poll. A
+  k = 2 sample spans two passes. Within a row, min to max is at most 35 ns.
 - **After-poll samples.** Almost every k = 1 sample has a steady baseline. With an after-poll
   baseline there were:
   - boot 1: 6 thread, 0 handler and 6 wrapped samples;
   - boot 2: 2 thread, 4 handler and 2 wrapped samples.
 
   Leaving them out changes no p50 in the result table. The thread RATE_SET maximum of 9.785 µs
-  on boot 1 is one of them.
+  on boot 1 is one of them. Their baseline, 80 cycles, may be up to 3 cycles (15 ns) short.
 - **What `result=OK` certifies.** Every entry was accounted for and attributed to its command.
   It is not an error bound on the subtraction of the baseline. If an interrupt made the pass it
   lands in slower beyond its quiet length, for example by stalling a shared-SRAM read, that time
@@ -174,8 +190,10 @@ boot 1 and 62 on boot 2. All of them were samples. Held off at k = 1, in µs.
   It is measured with proc1 in WFE, so there is no contention from the other core.
 - **The stamp cost.** The calibration measured 33 cycles, the same at start on both boots.
   It is subtracted only from the wrapped span.
-- **The baseline is a median.** The classes the k = 1 samples used were single-valued (spread 0).
-  So taking the median adds no error here.
+- **The baseline's resolution.** The histogram bins are 4 cycles wide. For steady passes the
+  derived mean replaces the bin's edge; its eight estimates agree within 0.01 cycle. The window
+  length it uses is taken as exact; the spread of the estimates bounds that error. For the pass
+  after a poll the bin's lower edge stays, with up to 3 cycles (15 ns) of systematic error.
 
 ## Informational categories
 
