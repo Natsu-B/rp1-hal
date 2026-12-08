@@ -8,9 +8,10 @@ The verdict covers the booted image and its sample telemetry only. Pin observati
 level, PWM edges) belong to the run record, not to this verdict.
 
 LOG holds `continuous/` (the runner's UART0 and UART10 captures with the force-boot events, as
-for `v7/verify.py`) and `samples.txt` (the output of `ping-client`'s `servo-samples` bin). ID is
-the bundle ID of the deployed boot set (`rp1.bundle=` in its cmdline.txt, from the runner's
-deploy record).
+for `v7/verify.py`) and `samples.txt` (the output of `ping-client`'s `servo-samples` bin).
+ID is `rp1.bundle=` of the cmdline.txt staged to TFTP, read right after the deploy (the
+runner keeps it as `expected-bundle.txt` in the row directory and passes
+`--bundle "$(cat expected-bundle.txt)"`).
 
 - Image: UART10 after the force-boot names exactly one checked bundle, ID. This is what tells
   the three variants apart; their telemetry can be identical.

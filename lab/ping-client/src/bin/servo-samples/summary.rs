@@ -127,7 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn a186_safety_shape() {
+    fn first_run_safety_shape() {
         // HW 2026-12-08, servo-skeleton --features safety: first steps 995 then 1000.
         let samples = run(28_205_970, &[995, 1000, 1000], -1, 1);
         let summary = Summary::new(&samples, 4, 0, 0);

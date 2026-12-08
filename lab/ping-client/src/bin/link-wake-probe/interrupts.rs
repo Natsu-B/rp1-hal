@@ -32,14 +32,14 @@ pub fn parse(text: &str, name: &str) -> Option<u64> {
 mod tests {
     use super::parse;
 
-    // HW 2026-12-08: the a186 scratch probe added the hardware IRQ number (29) to this count.
-    const A186: &str = "           CPU0       CPU1       CPU2       CPU3\n\
+    // HW 2026-12-08: the first run's scratch probe added the hardware IRQ number (29) to this count.
+    const FIRST_RUN: &str = "           CPU0       CPU1       CPU2       CPU3\n\
         127:          1          0          0          0  rp1_irq_chip  29 Edge      rp1:irq\n";
 
     #[test]
     fn counts_only_the_cpu_columns() {
-        assert_eq!(parse(A186, "rp1:irq"), Some(1));
-        assert_eq!(parse(A186, "rp1:other"), None);
+        assert_eq!(parse(FIRST_RUN, "rp1:irq"), Some(1));
+        assert_eq!(parse(FIRST_RUN, "rp1:other"), None);
         assert_eq!(parse("CPU0\n127: x chip rp1:irq\n", "rp1:irq"), None);
     }
 }

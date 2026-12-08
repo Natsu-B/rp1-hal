@@ -4,10 +4,11 @@
 usage: verify.py LOG --bundle ID
 
 LOG holds `continuous/` (the runner's UART0 and UART10 captures with the force-boot and console
-events, as for `v7/verify.py`) and these client outputs. ID is the bundle ID of the deployed boot
-set (`rp1.bundle=` in its cmdline.txt, from the runner's deploy record); UART10 after the
-force-boot must name exactly that one checked bundle, since `ping-baseline-irq` prints the same
-lines and serves the same clients.
+events, as for `v7/verify.py`) and these client outputs.
+ID is `rp1.bundle=` of the cmdline.txt staged to TFTP, read right after the deploy (the
+runner keeps it as `expected-bundle.txt` in the row directory and passes
+`--bundle "$(cat expected-bundle.txt)"`). UART10 after the force-boot must name exactly that one checked bundle, since
+`ping-baseline-irq` prints the same lines and serves the same clients.
 
 | File | Command |
 |---|---|
@@ -15,14 +16,16 @@ lines and serves the same clients.
 | `rtt.txt` | `ping-client --test irq rtt` |
 | `linux-ping.txt` | `linux-ping 10` |
 | `channel.txt` | `linux-ping --channel` |
-| `irq-before.txt`, `irq-end.txt` | the `rp1:irq` line of `/proc/interrupts` before the first client and at the end |
+| `irq-before.txt` | the `rp1:irq` line of `/proc/interrupts` before the first client |
+| `irq-end.txt` | the same line captured right after the last client (`channel.txt`), before `status-after.txt` |
 | `status-after.txt` | `linux-status` after the clients |
 
 UART0 must hold the startup lines of the shared ping firmware in order (`v7/verify.py`'s
 startup-probes check: PLAT_INIT, both cores ready with `private=7`, the SPI0 and temperature
 probes, `proc0 received 42`, the first tick no earlier than 10 s), and no `terminal IRQ failed`.
-After the first client command was sent (the first `console_sendraw` event naming
-`ping-client`), UART0 must show the 1 Hz heartbeat: at least HEARTBEATS one-second steps
+After the first client command was sent (the first `console_sendraw` event whose command runs
+`ping-client`, optionally under `timeout`; a command that only names it, such as a
+`sha256sum`, does not count), UART0 must show the 1 Hz heartbeat: at least HEARTBEATS one-second steps
 (1 s ± 0.1 s by receive time, tick numbers consecutive), counted from the second tick after
 the send; the first one follows the link opening at once.
 This image has no stop command, so its TerminalRelay and the custom GPIO24 hook are not
@@ -54,11 +57,20 @@ HEARTBEATS = 5
 STEP_S = (0.9, 1.1)
 
 
-def heartbeat(log):
-    sent = [e["mono"] for e in labverify.jsonl(log / "continuous/events.jsonl")
-            if e.get("kind") == "console_sendraw" and "ping-client" in e.get("text", "")]
+# A console command that runs ping-client: its first word, or the first after `timeout DURATION`.
+RUNS_CLIENT = re.compile(r"\s*(?:timeout\s+(?:-\S+\s+)*\S+\s+)?'?(?:\S*/)?ping-client'?(?:\s|;|$)")
+
+
+def client_start(events):
+    """Monotonic seconds of the first console command that runs ping-client."""
+    sent = [e["mono"] for e in events
+            if e.get("kind") == "console_sendraw" and RUNS_CLIENT.match(e.get("text", ""))]
     labverify.require(sent, "events.jsonl: no ping-client command sent")
-    opened = round(min(sent) * 1e9)
+    return min(sent)
+
+
+def heartbeat(log):
+    opened = round(client_start(labverify.jsonl(log / "continuous/events.jsonl")) * 1e9)
     ticks = [(at, int(m[1])) for at, line in labverify.timed_lines(log, "uart0", 0)
              if at > opened for m in [re.fullmatch(r"proc0 tick (\d+)", line)] if m]
     beats = ticks[1:]

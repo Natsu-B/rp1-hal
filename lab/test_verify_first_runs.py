@@ -27,7 +27,7 @@ PLAT = ("PLAT_INIT ok=1 warm=0 ltssm_off=1 link_before_scmi=0 perstn_wait_us=316
         "intr_at_arm=0x6d\n")
 
 
-# Bundle IDs of the a186 boot sets.
+# Bundle IDs of the 2026-12-08 boot sets.
 BASE, SAFETY, CUSTOM_ID, LINK_WAKE_ID = ("996be83c81690920", "fde9cfb26525c5d0", "327ae9f60f001541",
                                          "2352fe2e07aef18c")
 BOOT_S, SENT_S = 27.0, 64.8  # force-boot returned; the first ping-client command was sent
@@ -106,7 +106,7 @@ class Servo(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn(reason, out)
 
-    def test_a186_rows(self):
+    def test_first_run_rows(self):
         self.passes("base", samples())
         self.passes("outputs", samples(dt_min=995, span=998_995), booted="77f41b71c6cb2a84")
         self.passes("safety", SAFETY_SAMPLES, booted=SAFETY)
@@ -177,11 +177,25 @@ class CustomLink(unittest.TestCase):
                 (log / name).write_text(text)
             return run(CUSTOM, log, "--bundle", CUSTOM_ID)
 
-    def test_a186_passes(self):
+    def test_first_run_passes(self):
         code, out = self.verdict()
         self.assertEqual(code, 0, out)
         self.assertIn("PING_CUSTOM_LINK_VERDICT result=PASS bundle=327ae9f60f001541 heartbeat_steps=12 "
                       "rtt_p50_us=12 rtt_p99_us=13 rp1_irq=0->1", out)
+
+    def test_the_client_start_is_the_command_that_runs_it(self):
+        sys.path.insert(0, str(LAB))
+        import labverify
+        verifier = labverify.load(CUSTOM, "custom_link_verify")
+        send = lambda mono, text: {"kind": "console_sendraw", "mono": mono, "text": text}
+        events = [send(1, "cd '/guest' && sha256sum ping-client linux-ping linux-status"),
+                  send(2, "grep -E 'ping-client' /proc/self/cmdline"),
+                  send(3, "timeout 25s '/guest/ping-client' --test irq ready; echo ping-client exit=$?"),
+                  send(4, "/guest/ping-client --test irq rtt")]
+        self.assertEqual(verifier.client_start(events), 3)
+        self.assertEqual(verifier.client_start([send(5, "ping-client --test irq ready")]), 5)
+        with self.assertRaisesRegex(ValueError, "no ping-client command"):
+            verifier.client_start(events[:2] + [send(6, "'/guest/ping-client-old' ready")])
 
     def test_failures(self):
         replaced = lambda old, new: [(at, new if line == old else line) for at, line in CUSTOM_LINES]
@@ -268,7 +282,7 @@ class LinkWake(unittest.TestCase):
         self.assertIn("LINK_WAKE_RESULT=PASS", out)
         self.assertEqual(out.count("result=PASS"), 8, out)
 
-    def test_a186_shape_fails_only_the_stop_pulse(self):
+    def test_the_first_run_shape_fails_only_the_stop_pulse(self):
         # The stop's row reads nothing and the kernel counts nothing; the firmware says it pulsed.
         code, out = self.verdict(probe(rows=(TEST_ROW, row(2, 1, irq=0, proc1="Stopped", reason=1))))
         self.assertEqual(code, 1, out)

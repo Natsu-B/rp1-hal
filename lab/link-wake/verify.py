@@ -5,8 +5,10 @@ usage: verify.py LOG --bundle ID
 
 LOG holds `continuous/` (the runner's UART0 and UART10 captures with the force-boot events, as
 for `v7/verify.py`), `probe.txt` (`link-wake-probe 1:4 1:1`: proc1's test pulse, then proc1's
-stop) and `status-end.txt` (`linux-status` after the probe). ID is the bundle ID of the deployed
-boot set (`rp1.bundle=` in its cmdline.txt, from the runner's deploy record).
+stop) and `status-end.txt` (`linux-status` after the probe).
+ID is `rp1.bundle=` of the cmdline.txt staged to TFTP, read right after the deploy (the
+runner keeps it as `expected-bundle.txt` in the row directory and passes
+`--bundle "$(cat expected-bundle.txt)"`).
 
 Each check prints `LINK_WAKE_CHECK name=<check> result=PASS|FAIL|INCONCLUSIVE`; all are
 required:
