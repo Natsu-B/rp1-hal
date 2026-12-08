@@ -112,6 +112,7 @@ jobs:
           - { package: servo-skeleton, budget: servo-skeleton }
           - { package: servo-skeleton, name: outputs, features: --features outputs, budget: servo-skeleton-outputs }
           - { package: servo-skeleton, name: safety, features: --features safety, budget: servo-skeleton-safety }
+          - { package: ring-lap, budget: ring-lap }
           - { package: safe-outputs, hot_exits: '2' }
           - { package: safe-outputs, name: end-owner-panic, features: --features end-owner-panic, hot_exits: '2' }
           - { package: safe-outputs, name: end-owner-fault, features: --features end-owner-fault, hot_exits: '2' }
@@ -274,6 +275,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p linux-ping -p linux-status
       - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p ping-client -p shm-linux
+      # lab/ring-lap: ping-client's `ring-lap` reader and its control, the same file built against
+      # rp1-proto before the overwrite re-read fix. Each must re-read in its own order.
+      - run: cargo build --locked --release --target aarch64-unknown-linux-musl --manifest-path lab/ring-lap/control/Cargo.toml
+      - run: rustup component add llvm-tools
+      - name: Check the ring-lap readers' re-read order
+        run: |
+          export OBJDUMP="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
+          python3 lab/ring-lap/reread_order.py target/aarch64-unknown-linux-musl/release/ring-lap 256 word-then-seq
+          python3 lab/ring-lap/reread_order.py lab/ring-lap/control/target/aarch64-unknown-linux-musl/release/ring-lap-control 256 seq-then-word
 
   # Host fixture tests of the lab scripts; none of them touches hardware.
   lab:

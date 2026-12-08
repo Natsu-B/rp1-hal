@@ -73,3 +73,16 @@ owns = ["UART0", "PWM0", "PIO"]
 resident_calls = 5
 resident_reach = 8
 hot_exits = 0
+
+# The overwrite-ring lap fixture (lab/ring-lap).
+[ring-lap]
+package = "ring-lap"
+declaration_sha256 = "84fe805c85b0f85daf43edf5de923847408e1a1628125dfbf6ac455f3a4f8a4b"
+image = 20208
+isram = 2084
+dsram = 3168
+link_page = 384
+owns = ["UART0"]
+resident_calls = 5
+resident_reach = 8
+hot_exits = 0
