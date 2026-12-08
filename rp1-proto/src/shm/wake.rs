@@ -23,6 +23,14 @@ pub const fn uses_credit(irq: bool, overwrite: bool, reserved_rpc: bool) -> bool
     irq && !overwrite && !reserved_rpc
 }
 
+/// The check a [`Waiter`] or [`Publisher`] runs before each step: the current boot or session,
+/// or an error if the link is unavailable. Every `Fn() -> Result<S, SessionError>` is one. A
+/// zero-sized type that implements it calls its check directly, where a `fn` pointer would
+/// call it indirectly, out of sight of a call-graph placement.
+pub trait Live<S> {
+    fn live(&self) -> Result<S, SessionError>;
+}
+
 #[derive(Clone, Copy)]
 pub struct Words<S> {
     arm: *mut u8,
@@ -84,9 +92,9 @@ impl<S: Copy + Eq> Words<S> {
     /// `live` must report the current boot or session, or an error if the link is unavailable.
     pub unsafe fn waiter<F>(self, scope: S, live: F) -> Result<Waiter<S, F>, SessionError>
     where
-        F: Fn() -> Result<S, SessionError>,
+        F: Live<S>,
     {
-        check(scope, live())?;
+        check(scope, live.live())?;
         Ok(Waiter {
             words: self,
             scope,
@@ -101,9 +109,9 @@ impl<S: Copy + Eq> Words<S> {
     /// As for [`Self::waiter`], with exclusive local ownership of seq.
     pub unsafe fn publisher<F>(self, scope: S, live: F) -> Result<Publisher<S, F>, SessionError>
     where
-        F: Fn() -> Result<S, SessionError>,
+        F: Live<S>,
     {
-        check(scope, live())?;
+        check(scope, live.live())?;
         Ok(Publisher {
             words: self,
             scope,
@@ -131,16 +139,16 @@ pub struct Waiter<S, F> {
     armed: bool,
 }
 
-impl<S: Copy + Eq, F: Fn() -> Result<S, SessionError>> Waiter<S, F> {
+impl<S: Copy + Eq, F: Live<S>> Waiter<S, F> {
     /// Verify the handle still belongs to the current session.
     pub fn check_live(&self) -> Result<(), SessionError> {
-        check(self.scope, (self.live)())
+        check(self.scope, self.live.live())
     }
 
     /// Arm a fresh ticket and flush it. Reopen advances even if the previous owner
     /// left an odd arm behind. The caller then acquires and rechecks its ready condition.
     pub fn arm(&mut self) -> Result<(), SessionError> {
-        check(self.scope, (self.live)())?;
+        check(self.scope, self.live.live())?;
         let seq = load(self.words.seq);
         self.arm = next_ticket(self.arm, seq, self.acked, LAST_TICKET);
         commit(self.words.arm, self.arm);
@@ -153,7 +161,7 @@ impl<S: Copy + Eq, F: Fn() -> Result<S, SessionError>> Waiter<S, F> {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn __arm_without_readback(&mut self) -> Result<(), SessionError> {
-        check(self.scope, (self.live)())?;
+        check(self.scope, self.live.live())?;
         let seq = load(self.words.seq);
         self.arm = next_ticket(self.arm, seq, self.acked, LAST_TICKET);
         barrier();
@@ -170,7 +178,7 @@ impl<S: Copy + Eq, F: Fn() -> Result<S, SessionError>> Waiter<S, F> {
     /// Acquire pending work for the current ticket. The caller rechecks all readiness
     /// conditions after re-enabling a shared vector, including when there is no pending seq.
     pub fn pending(&self) -> Result<bool, SessionError> {
-        check(self.scope, (self.live)())?;
+        check(self.scope, self.live.live())?;
         Ok(self.armed && self.acked != self.arm && load(self.words.seq) == self.arm)
     }
 
@@ -202,7 +210,7 @@ impl<S: Copy + Eq, F: Fn() -> Result<S, SessionError>> Waiter<S, F> {
 
     /// Cancel the current ticket. A newly reopened or already canceled waiter is idle.
     pub fn cancel(&mut self) -> Result<bool, SessionError> {
-        check(self.scope, (self.live)())?;
+        check(self.scope, self.live.live())?;
         if !self.armed {
             return Ok(false);
         }
@@ -237,10 +245,10 @@ pub struct Publisher<S, F> {
     seq: u32,
 }
 
-impl<S: Copy + Eq, F: Fn() -> Result<S, SessionError>> Publisher<S, F> {
+impl<S: Copy + Eq, F: Live<S>> Publisher<S, F> {
     /// Verify the handle still belongs to the current session.
     pub fn check_live(&self) -> Result<(), SessionError> {
-        check(self.scope, (self.live)())
+        check(self.scope, self.live.live())
     }
 
     /// Complete the previous data, tail or terminal commit with a readback through its
@@ -267,7 +275,7 @@ impl<S: Copy + Eq, F: Fn() -> Result<S, SessionError>> Publisher<S, F> {
         read_commit: impl FnOnce(),
         ready: Option<impl FnOnce() -> bool>,
     ) -> Result<bool, SessionError> {
-        check(self.scope, (self.live)())?;
+        check(self.scope, self.live.live())?;
         barrier();
         read_commit();
         barrier();
@@ -295,7 +303,7 @@ impl<S: Copy + Eq, F: Fn() -> Result<S, SessionError>> Publisher<S, F> {
     /// If work is still ready and the committed ticket is still armed and unacknowledged,
     /// issue one recovery kick. Check this once per takeover, before normal publication.
     pub fn needs_recovery_kick(&self) -> Result<bool, SessionError> {
-        check(self.scope, (self.live)())?;
+        check(self.scope, self.live.live())?;
         let arm = load(self.words.arm);
         Ok(arm & 1 != 0 && self.seq == arm && load(self.words.ack) != arm)
     }
@@ -321,4 +329,11 @@ fn commit(word: *mut u8, value: u32) {
     barrier();
     unsafe { st(word, 0, value.to_le()) };
     let _ = load(word);
+}
+
+// Last in the module: an impl block before the others would renumber their symbol names.
+impl<S, F: Fn() -> Result<S, SessionError>> Live<S> for F {
+    fn live(&self) -> Result<S, SessionError> {
+        self()
+    }
 }

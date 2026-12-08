@@ -523,7 +523,7 @@ impl<T: Message> RingRx<T> {
         publisher: &mut super::wake::Publisher<crate::wake::Session, F>,
     ) -> Result<bool, crate::wake::SessionError>
     where
-        F: Fn() -> Result<crate::wake::Session, crate::wake::SessionError>,
+        F: super::wake::Live<crate::wake::Session>,
     {
         debug_assert_eq!(self.overflow, Overflow::Reject);
         publisher.publish(|| {
@@ -545,8 +545,8 @@ impl<T: Message> RingRx<T> {
         waiter: &mut super::wake::Waiter<crate::wake::Session, G>,
     ) -> Result<(bool, bool), crate::wake::SessionError>
     where
-        F: Fn() -> Result<crate::wake::Session, crate::wake::SessionError>,
-        G: Fn() -> Result<crate::wake::Session, crate::wake::SessionError>,
+        F: super::wake::Live<crate::wake::Session>,
+        G: super::wake::Live<crate::wake::Session>,
     {
         let signal = match credit {
             Some(credit) => self.publish_credit(credit)?,

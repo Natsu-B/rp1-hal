@@ -31,7 +31,7 @@ use rp1_proto::{
     irq::VECTOR,
     shm::{
         self, Error, Progress,
-        wake::{Publisher, Waiter, Words},
+        wake::{Live, Publisher, Waiter, Words},
     },
     wake::{BootEpoch, Session, SessionError, mailbox},
 };
@@ -386,7 +386,18 @@ fn publish_terminal_ticket() {
     }
 }
 
-pub(crate) type LiveSession = fn() -> Result<Session, SessionError>;
+/// The session check of the link's waiters and publishers. A direct call of
+/// `generated::wake_session`, so that the automatic ISRAM plan places it with its callers; a
+/// `fn` pointer would hide it from the call graph.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveSession;
+
+impl Live<Session> for LiveSession {
+    #[inline(always)]
+    fn live(&self) -> Result<Session, SessionError> {
+        crate::generated::wake_session()
+    }
+}
 
 /// The RX ticket publisher, called only by the generated vector owner's rings.
 #[doc(hidden)]
@@ -400,8 +411,8 @@ pub struct HostIrq {
 
 impl HostIrq {
     pub(crate) unsafe fn attach(data: *mut u8, ctrl: *mut u8, credit: bool) -> Result<Self, Error> {
-        let live: LiveSession = crate::generated::wake_session;
-        let scope = live().map_err(|_| Error::LinkLost)?;
+        let live = LiveSession;
+        let scope = live.live().map_err(|_| Error::LinkLost)?;
         let publisher =
             unsafe { Words::rx(data, ctrl).publisher(scope, live) }.map_err(|_| Error::LinkLost)?;
         let credit = credit
@@ -564,8 +575,8 @@ impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
         direct: bool,
         credit: bool,
     ) -> Result<Self, Error> {
-        let live: LiveSession = crate::generated::wake_session;
-        let scope = live().map_err(|_| Error::LinkLost)?;
+        let live = LiveSession;
+        let scope = live.live().map_err(|_| Error::LinkLost)?;
         let lost = |_| Error::LinkLost;
         let ticket = (!direct)
             .then(|| unsafe { Words::rx(data, ctrl).waiter(scope, live) })
@@ -1296,10 +1307,14 @@ mod credit_tests {
 
     #[test]
     fn writer_reservation_rechecks_after_publishing_its_arm() {
-        let live: LiveSession = || Session::new(4, 2);
+        let link_base = LINK_START as usize;
+        fake::set(link_base + link::SHM_STATUS, link::SHM_READY);
+        fake::set(link_base + link::SHM_GENERATION, 2);
+        fake::set(link_base + mailbox::BOOT_EPOCH, 4);
+        let live = LiveSession;
         let mut mem = RingMemory::wrapping();
         let (_, _, words) = mem.ends();
-        let mut ticket = unsafe { words.waiter(live().unwrap(), live) }.unwrap();
+        let mut ticket = unsafe { words.waiter(live.live().unwrap(), live) }.unwrap();
         assert_eq!(
             reserve_credit(&mut ticket, 0, || {
                 assert_eq!(mem.data[shm::wake::CREDIT_WAIT / 4] & 1, 1);
@@ -1319,8 +1334,8 @@ mod credit_tests {
         fake::set(link_base + mailbox::BOOT_EPOCH, 4);
         fake::alias(MSIX_CFG_SET, MSIX_CFG, true);
         fake::alias(MSIX_CFG_CLR, MSIX_CFG, false);
-        let live: LiveSession = crate::generated::wake_session;
-        let scope = live().unwrap();
+        let live = LiveSession;
+        let scope = live.live().unwrap();
 
         let mut up = RingMemory::wrapping();
         let (mut reply_writer, mut replies, reply_words) = up.ends();

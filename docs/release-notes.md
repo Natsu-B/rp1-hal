@@ -2,6 +2,16 @@
 
 STATIC
 
+- **STATIC.** The session check of the link's waiters and publishers
+  (`rp1_proto::shm::wake::{Waiter, Publisher}`) is a direct call. rp1-link passed
+  `generated::wake_session` as a `fn` pointer, which `cargo rp1 build`'s automatic ISRAM
+  placement cannot follow, so the check ran from ISRAM only in images where an ISRAM function
+  also called it directly (the examples and the ping images), and from shared SRAM on every
+  arm, pending, cancel, publish and credit step in the others. It now passes a zero-sized type,
+  and the placement puts `wake_session` in ISRAM with its ISRAM callers in every image.
+  `Waiter` and `Publisher` take any `rp1_proto::shm::wake::Live<S>`; every
+  `Fn() -> Result<S, SessionError>` is one, so existing callers compile unchanged.
+
 - **STATIC.** `cargo rp1 check` reports hot exits: calls that leave ISRAM on every iteration of
   a loop in ISRAM, or on every entry of a vector handler in ISRAM, directly, as a tail call or
   through a long-branch thunk, including the calls an ISRAM callee makes on every invocation.

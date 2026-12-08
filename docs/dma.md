@@ -169,7 +169,8 @@ preserves the successful transfer outcome. If the stop request comes first, the 
 reports `Cancelled` after retirement. For TX, cancellation stops the SM in either case,
 and remaining FIFO words may be discarded at reclaim. See the [reclaim conditions](#pio-fifos).
 Poll in unmasked thread mode using an IRQ-safe waker. Any other context is refused before the device is touched. Dropping the
-future removes its waker and leaves the transfer running.
+future removes its waker and leaves the transfer running. The DMA interrupt calls a registered waker's wake function indirectly,
+through its vtable, so `cargo rp1 build`'s automatic ISRAM placement does not place that function in ISRAM (STATIC).
 
 Both forms check the device once per new piece of evidence from the ISR. If no
 further interrupt can follow and the proof is still missing, they recheck eight

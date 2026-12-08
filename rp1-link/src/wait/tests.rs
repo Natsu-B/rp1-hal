@@ -258,10 +258,8 @@ fn full_poll_reply_ring_rearms_irq_rpc_requests() {
     let (mut requests, rx) = down.rings(1);
     let (data, ctrl) = down.parts();
     let mut publisher = unsafe {
-        shm::wake::Words::rx(data, ctrl).publisher(
-            crate::generated::wake_session().unwrap(),
-            crate::generated::wake_session,
-        )
+        shm::wake::Words::rx(data, ctrl)
+            .publisher(crate::generated::wake_session().unwrap(), LiveSession)
     }
     .unwrap();
     let mut server = Server::new(
@@ -353,8 +351,7 @@ fn ring_probe_rechecks_ready_after_committing_the_arm() {
     let mut down = Memory::new();
     let (data, ctrl) = down.parts();
     let words = unsafe { shm::wake::Words::rx(data, ctrl) };
-    let mut ticket =
-        unsafe { words.waiter(scope, crate::generated::wake_session as LiveSession) }.unwrap();
+    let mut ticket = unsafe { words.waiter(scope, LiveSession) }.unwrap();
     let calls = Cell::new(0);
     let ready = || {
         calls.set(calls.get() + 1);
