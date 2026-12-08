@@ -54,11 +54,18 @@ impl Probe {
         }
     }
 
-    #[rp1_rt::cold]
+    /// Log a finished measurement. The service loop calls this every iteration: the check is
+    /// inlined, so it runs where the loop runs (ISRAM in an `#[isram]` loop), and only a
+    /// result goes to the cold log.
+    #[inline(always)]
     pub fn report(&mut self) {
-        if let Some((endpoint, value, slept)) = self.result.take() {
-            log!("MOTOR_LINK_RP1_IDLE endpoint={endpoint} nonce={value:08x} wfe_us={slept}\n")
-                .unwrap();
+        if let Some(result) = self.result.take() {
+            Self::log(result);
         }
+    }
+
+    #[rp1_rt::cold]
+    fn log((endpoint, value, slept): (&'static str, u32, u32)) {
+        log!("MOTOR_LINK_RP1_IDLE endpoint={endpoint} nonce={value:08x} wfe_us={slept}\n").unwrap();
     }
 }

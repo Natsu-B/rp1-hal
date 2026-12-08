@@ -89,6 +89,7 @@ BASE = """\
 """
 
 THUNK = "__Thumbv7ABSLongThunk__RNvNtCscOkPX5vGxq1_6rp1_rt6status8terminal"
+REPORT = "__Thumbv7ABSLongThunk__RNvMNtCsgRDBmaaEI5h_13ping_firmware8baselineNtB2_5Probe6report"
 
 
 class CheckTerminalRelay(unittest.TestCase):
@@ -112,6 +113,8 @@ class CheckTerminalRelay(unittest.TestCase):
              "NtB3_13TerminalRelay5countNCNvCs8Ry9sqhiEWE_17ping_baseline_irq3runs0_0EB1b_>", "equal edge"),
             # The status reader left ISRAM.
             ("10000b0e:\teors\tr1, r3", f"10000b0e:\tbl\t10001500 <{THUNK}>", "hot code"),
+            # The baseline probe's per-iteration check left ISRAM.
+            ("10000b0e:\teors\tr1, r3", f"10000b0e:\tbl\t10001500 <{REPORT}>", "hot code"),
         ]:
             with self.subTest(after=after), self.assertRaisesRegex(ValueError, error):
                 self.assertIn(before, HEAD)

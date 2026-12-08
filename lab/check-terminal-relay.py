@@ -12,6 +12,9 @@ service loop, which then compares the two terminal epochs and calls the cold
   reaches a `wfe` or a branch back to the loop without calling `pulse_new_terminals`,
   `TerminalRelay::count` or any code outside ISRAM (a long-branch thunk or a non-ISRAM address).
 
+The ping baseline probe's per-iteration `Probe::report` is checked the same way as the relay's
+hot code: the loop may call only its cold log, not the check itself, outside ISRAM.
+
     check-terminal-relay.py ELF
 """
 import re
@@ -19,7 +22,8 @@ import subprocess
 import sys
 
 COLD = ("19pulse_new_terminals", "13TerminalRelay5count")
-HOT = ("6rp1_rt6status8terminal", "15observed_epochs", "15pulse_terminals", "13TerminalRelay5relay")
+HOT = ("6rp1_rt6status8terminal", "15observed_epochs", "15pulse_terminals", "13TerminalRelay5relay",
+       "5Probe6report")
 COND = re.compile(r"b(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)|cbn?z")
 CALL = re.compile(r"blx?(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)?")
 
@@ -55,7 +59,7 @@ def check(assembly):
         index = {address: i for i, (address, *_) in enumerate(body)}
         for address, op, _, sym, _ in body:
             if CALL.fullmatch(op) and sym and any(h in sym for h in HOT) and leaves_isram(functions, sym):
-                raise ValueError(f"{name} calls the relay's hot code outside ISRAM at {address:x}: {sym}")
+                raise ValueError(f"{name} calls hot code outside ISRAM at {address:x}: {sym}")
 
         def first_call(address):
             for _, op, _, sym, _ in body[index[address]:]:
