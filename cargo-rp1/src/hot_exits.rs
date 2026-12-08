@@ -1,5 +1,6 @@
 //! Hot exits: calls that leave ISRAM on every completed iteration of a loop in an ISRAM
-//! function, or on every entry of an interrupt handler in ISRAM.
+//! function, or on every entry of an interrupt handler in ISRAM, assuming a loop with an exit
+//! takes it.
 //!
 //! The automatic ISRAM plan ([`crate::isram`]) leaves `#[cold]`, `#[resident]`, panic and
 //! formatting code and pre-ISRAM code in shared SRAM. A direct call from an ISRAM loop to such a
@@ -13,10 +14,12 @@
 //! - it dominates every back-edge source (latch) of a natural loop of its function that
 //!   contains it: every completed iteration runs it (a last iteration that leaves the loop
 //!   before its latch may not); or
-//! - its function is a vector handler and every entry runs it: no end of the handler (a return
-//!   or tail call, a trap, a call that may not return) and no loop from which no end can be
-//!   reached is reachable from the entry without passing the call. A loop that can exit, such
-//!   as a retry loop, is taken to exit.
+//! - its function is a vector handler and every entry runs it, assuming a loop with an exit
+//!   takes it: no end of the handler (a return or tail call, a trap, a call that may not
+//!   return) and no loop from which no end can be reached is reachable from the entry without
+//!   passing the call. A loop that can exit, such as a retry loop, is taken to exit; a status
+//!   poll that never sees its bit would skip the call at run time, so this is a requirement of
+//!   the code under that assumption, not a guarantee.
 //!
 //! A call or tail call to another ISRAM function brings along that function's calls that run
 //! every time, through any depth: from a loop, the calls that dominate every return of the
@@ -29,7 +32,8 @@
 //! separately: its target is not known. Like the other instruction checks, the analysis takes
 //! `bx rN` for a jump out of the function (a tail call), as compilers emit it, and a function
 //! as entered at its first instruction only. Loops formed by tail calls between ISRAM functions
-//! are refused, not analysed.
+//! are refused, not analysed, and so is recursion through calls that run every time, which a
+//! summary per function cannot express.
 //!
 //! A call to a function that cannot return ends its path. Which functions cannot return is the
 //! least fixed point over every function of the image: a function may return when one of its
@@ -41,13 +45,21 @@
 //! its extent is the assembler's data mapping symbol (`$d`) after the instruction up to the
 //! next mapping symbol, and every entry must target an instruction of the function. The last
 //! byte of a TBB table may be an entry or the alignment byte after an odd number of entries;
-//! when it targets an instruction, the function is analysed both ways and refused unless the
-//! result is the same.
+//! when it targets an instruction, an ISRAM function is analysed both ways and refused unless
+//! the result is the same.
+//!
+//! This is the remaining limit of the table rule: a `$d` extent records where data starts and
+//! ends, not how many entries the table has. Padding inside the extent (more than one byte
+//! after `.balign`, or the byte in a shared-SRAM function, which is not compared both ways)
+//! that happens to decode as an entry adds a path that does not exist, and an added path can
+//! hide a hot exit. The check is a lint against accidental calls to shared SRAM on hot paths,
+//! not a proof against adversarial layouts.
 //!
 //! The analysis refuses rather than guesses: an ISRAM function whose control flow it cannot
 //! decode (a table it cannot read, another write to the PC, irreducible control flow, a branch
 //! into the middle of an instruction, code running into data, a call or vector into ISRAM that
-//! is not the start of a sized function, a tail-call cycle) is an error that names it. A call
+//! is not the start of a sized function, from ISRAM or from shared-SRAM code, a tail-call
+//! cycle, recursion through calls that run every time) is an error that names it. A call
 //! behind a condition that is always true at run time, and a loop that is itself in shared
 //! SRAM, are outside what it sees.
 use crate::{Flow, Program, Result, Step, flow_analysis, reg};
@@ -104,7 +116,9 @@ impl HotExit {
             Context::Loop(head) => {
                 format!("every completed iteration of the loop at 0x{head:08x}")
             }
-            Context::Handler => "every entry of the handler".to_string(),
+            Context::Handler => {
+                "every entry of the handler, if a loop with an exit takes it".to_string()
+            }
         };
         format!(
             "{} -> {callee} (call at 0x{:08x}{via}; {context})",
@@ -922,21 +936,35 @@ impl Image<'_> {
     }
 
     /// The calls leaving ISRAM that the ISRAM function at `address` makes every time, in the
-    /// sense of `every`.
+    /// sense of `every`. `path` holds the functions whose calls are being collected: reaching
+    /// one of them again is recursion through calls that run every time, which a summary per
+    /// function cannot express, and is refused.
     fn every(
         &self,
         address: u32,
         every: Every,
-        memo: &mut BTreeMap<(u32, Every), Option<Calls>>,
+        memo: &mut BTreeMap<(u32, Every), Calls>,
+        path: &mut Vec<u32>,
         diverges: &mut BTreeMap<u32, Option<bool>>,
     ) -> Result<Calls> {
-        match memo.get(&(address, every)) {
-            Some(Some(done)) => return Ok(done.clone()),
-            // Recursion: the outer invocation collects the calls.
-            Some(None) => return Ok(Vec::new()),
-            None => {}
+        if let Some(done) = memo.get(&(address, every)) {
+            return Ok(done.clone());
         }
-        memo.insert((address, every), None);
+        if let Some(from) = path.iter().position(|&f| f == address) {
+            let cycle: Vec<String> = path[from..]
+                .iter()
+                .chain([&address])
+                .map(|f| demangle(self.cfgs[f].0))
+                .collect();
+            return Err(refuse(
+                self.cfgs[&address].0,
+                format!(
+                    "recursive calls between ISRAM functions on every invocation: {}",
+                    cycle.join(" -> ")
+                ),
+            ));
+        }
+        path.push(address);
         let (name, cfg) = &self.cfgs[&address];
         let ends = self.ends(name, cfg, diverges)?;
         let mut out = Vec::new();
@@ -951,10 +979,11 @@ impl Image<'_> {
             match self.resolve(name, site)? {
                 Callee::Outside(a) => out.push((site.address, Some(self.name(a)))),
                 Callee::Indirect => out.push((site.address, None)),
-                Callee::Isram(g) => out.extend(self.every(g, every, memo, diverges)?),
+                Callee::Isram(g) => out.extend(self.every(g, every, memo, path, diverges)?),
             }
         }
-        memo.insert((address, every), Some(out.clone()));
+        path.pop();
+        memo.insert((address, every), out.clone());
         Ok(out)
     }
 
@@ -1146,6 +1175,51 @@ pub(crate) fn analyse(
             image.resolve(name, site)?;
         }
     }
+    // Direct calls and branches from shared-SRAM code into ISRAM, a long-branch thunk's
+    // included: the same rule.
+    for (&address, d) in decoded.iter().filter(|(a, _)| !isram.contains(*a)) {
+        for (k, insn) in d.insns.iter().enumerate() {
+            let (Insn::Call {
+                target: Target::Address(target),
+                ..
+            }
+            | Insn::Tail {
+                target: Target::Address(target),
+                ..
+            }) = *insn
+            else {
+                continue;
+            };
+            if isram.contains(&target)
+                && !image.cfgs.contains_key(&target)
+                && !image.thunks.contains_key(&target)
+            {
+                return Err(format!(
+                    "cannot decode the control flow of ISRAM: {} at 0x{:08x} in shared-SRAM \
+                     function {} to 0x{target:08x} in ISRAM, which is not the start of a sized \
+                     function",
+                    if matches!(insn, Insn::Tail { .. }) {
+                        "branch"
+                    } else {
+                        "call"
+                    },
+                    d.address[k],
+                    demangle(image.names[&address])
+                )
+                .into());
+            }
+        }
+    }
+    for (&thunk, &target) in &image.thunks {
+        if isram.contains(&target) && !image.cfgs.contains_key(&target) {
+            return Err(refuse(
+                image.names[&thunk],
+                format!(
+                    "thunk to 0x{target:08x} in ISRAM, which is not the start of a sized function"
+                ),
+            ));
+        }
+    }
     // Open table bytes must not change the result.
     let mut diverges = BTreeMap::new();
     for (address, others) in &readings {
@@ -1193,7 +1267,7 @@ pub(crate) fn analyse(
                     Callee::Isram(g) => {
                         let via = image.cfgs[&g].0.to_string();
                         image
-                            .every(g, every, &mut memo, &mut diverges)?
+                            .every(g, every, &mut memo, &mut Vec::new(), &mut diverges)?
                             .into_iter()
                             .map(|(s, c)| (Some(via.clone()), s, c))
                             .collect()

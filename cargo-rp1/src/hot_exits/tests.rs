@@ -218,6 +218,11 @@ fn a_handler_call_on_every_entry_is_hot() {
     let exits = run(text, &[0x1000_0400], &[]).unwrap();
     assert_eq!(direct(&exits), [("handler", "cold_hot", None)]);
     assert_eq!(exits.direct[0].context, Context::Handler);
+    assert_eq!(
+        exits.direct[0].line(),
+        "handler -> cold_hot (call at 0x10000402; every entry of the handler, if a loop with an \
+         exit takes it)"
+    );
     assert!(run(text, &[], &[]).unwrap().direct.is_empty());
 }
 
@@ -608,6 +613,80 @@ fn tail_call_cycles_between_isram_functions_are_refused() {
         ),
         "{error}"
     );
+}
+
+/// Recursion through calls that run every time: a summary per function would cache an
+/// incomplete list for the function entered second, so it is refused, whichever handler comes
+/// first.
+#[test]
+fn recursion_through_every_time_calls_is_refused() {
+    let functions = "
+10001500 <first>:
+10001500:\tpush\t{r7, lr}
+10001502:\tbl\t20000000 <slow>
+10001506:\tbl\t10001540 <second>
+1000150a:\tpop\t{r7, pc}
+
+10001540 <second>:
+10001540:\tpush\t{r7, lr}
+10001542:\tbl\t10001500 <first>
+10001546:\tpop\t{r7, pc}
+";
+    for (a, b) in [("first", "second"), ("second", "first")] {
+        let text = format!(
+            "{functions}
+10001580 <enter_{a}>:
+10001580:\tpush\t{{r7, lr}}
+10001582:\tbl\t{} <{a}>
+10001586:\tpop\t{{r7, pc}}
+
+100015c0 <enter_{b}>:
+100015c0:\tpush\t{{r7, lr}}
+100015c2:\tbl\t{} <{b}>
+100015c6:\tpop\t{{r7, pc}}
+",
+            if a == "first" { "10001500" } else { "10001540" },
+            if b == "first" { "10001500" } else { "10001540" },
+        );
+        let error = run(&text, &[0x1000_1580, 0x1000_15c0], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!(
+                "recursive calls between ISRAM functions on every invocation: {a} -> {b} -> {a}"
+            )),
+            "{error}"
+        );
+    }
+}
+
+/// Shared-SRAM code that calls or branches into the middle of an ISRAM function, directly or
+/// through a long-branch thunk, is refused.
+#[test]
+fn shared_sram_transfers_into_an_isram_function_body_are_refused() {
+    let isram = "
+10001600 <body>:
+10001600:\tbl\t20000000 <slow>
+10001604:\tb.n\t10001600 <body>
+";
+    for (caller, how) in [
+        (
+            "20000100 <dispatch>:\n20000100:\tbl\t10001604 <body+0x4>\n20000104:\tbx\tlr\n",
+            "call at 0x20000100 in shared-SRAM function dispatch to 0x10001604",
+        ),
+        (
+            "20000100 <__Thumbv7ABSLongThunk_body>:\n20000100:\tmovw\tip, #5637\n20000104:\tmovt\tip, #4096\n20000108:\tbx\tip\n",
+            "branch at 0x20000108 in shared-SRAM function __Thumbv7ABSLongThunk_body to 0x10001604",
+        ),
+    ] {
+        let text = format!("{isram}\n{caller}");
+        let error = run(&text, &[], &[]).unwrap_err().to_string();
+        assert!(error.contains(how), "{error}");
+    }
+    let entry = format!(
+        "{isram}\n20000100 <dispatch>:\n20000100:\tbl\t10001600 <body>\n20000104:\tbx\tlr\n"
+    );
+    assert!(run(&entry, &[], &[]).is_ok());
 }
 
 #[test]

@@ -45,7 +45,7 @@ pub struct Report {
     /// `services`), checked against the vector tables. `None` for a note without the record.
     pub services: Option<note::Services>,
     /// Calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or
-    /// every entry of an ISRAM handler ([`hot_exits`]).
+    /// every entry of an ISRAM handler, assuming a loop with an exit takes it ([`hot_exits`]).
     pub hot_exits: hot_exits::HotExits,
 }
 
@@ -166,7 +166,7 @@ impl Require {
             && hot > max
         {
             return Err(format!(
-                "{hot} hot exits (calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or every entry of an ISRAM handler), above the allowed {max}:{}",
+                "{hot} hot exits (calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or every entry of an ISRAM handler, assuming a loop with an exit takes it), above the allowed {max}:{}",
                 report
                     .hot_exits
                     .direct

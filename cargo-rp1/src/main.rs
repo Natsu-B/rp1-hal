@@ -67,7 +67,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let hot = &report.hot_exits;
     println!(
-        "STATIC: {} hot exits (calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or every entry of an ISRAM handler), {} indirect calls in those positions (callee unknown, not bounded)",
+        "STATIC: {} hot exits (calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or every entry of an ISRAM handler, assuming a loop with an exit takes it), {} indirect calls in those positions (callee unknown, not bounded)",
         hot.direct.len(),
         hot.indirect.len()
     );
