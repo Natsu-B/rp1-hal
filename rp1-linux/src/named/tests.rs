@@ -640,6 +640,293 @@ mod direct {
         fake_doorbell::clear_hook();
         assert_eq!(direct.page.read(DOORBELL), 1 << 27);
     }
+
+    /// The PCIe accesses of a direct RPC, traced around the request doorbell.
+    mod scan {
+        use super::*;
+        use crate::tests::trace::{self, Op};
+        use rp1_proto::wake::mailbox;
+        use std::cell::Cell;
+
+        /// Reads after the request doorbell in the order the client makes them while no
+        /// reply is present: the four liveness reads, the window again after the intake,
+        /// then the cores again before arming. The client looks for the reply after the
+        /// fourth, the sixth and the eighth.
+        const AFTER_DOORBELL: [&str; 8] = [
+            "R SHM_STATUS",
+            "R EPOCH",
+            "R core0 STATE",
+            "R core1 STATE",
+            "R SHM_STATUS",
+            "R EPOCH",
+            "R core0 STATE",
+            "R core1 STATE",
+        ];
+
+        /// `link` and `page`: the bases of the link page and the doorbell page.
+        fn name((link, page): (usize, usize), (base, op, offset): trace::Access) -> String {
+            let op = match op {
+                Op::Read => "R",
+                Op::Write => "W",
+            };
+            let what = if base == page {
+                match offset {
+                    DOORBELL => "doorbell".into(),
+                    o if o == DOORBELL - 0x2000 => "doorbell readback".into(),
+                    o => format!("page {o:#x}"),
+                }
+            } else if base == link {
+                let block = |core: usize, field| status::BLOCKS[core] + field;
+                match offset {
+                    link::SHM_STATUS => "SHM_STATUS".into(),
+                    link::SHM_GENERATION => "SHM_GENERATION".into(),
+                    status::EPOCH => "EPOCH".into(),
+                    status::ABI => "ABI".into(),
+                    mailbox::BOOT_EPOCH => "BOOT_EPOCH".into(),
+                    o if o == UP + RPC_WAIT_HEAD => "RPC_WAIT_HEAD".into(),
+                    o if o == block(0, status::STATE) => "core0 STATE".into(),
+                    o if o == block(1, status::STATE) => "core1 STATE".into(),
+                    o if o == block(0, status::REASON) => "core0 REASON".into(),
+                    o if o == block(1, status::REASON) => "core1 REASON".into(),
+                    o => format!("link {o:#x}"),
+                }
+            } else {
+                format!("{base:#x}+{offset:#x}")
+            };
+            format!("{op} {what}")
+        }
+
+        /// One `call` traced from its start; `peer` acts as RP1 at each request force.
+        fn traced_call(
+            direct: &Direct,
+            client: &mut Client<u32, u32>,
+            hook: Option<trace::Hook>,
+        ) -> (Result<u32>, Vec<String>) {
+            // A down peer invalidates the session.
+            let bases = (direct.link().ptr() as usize, direct.page.ptr() as usize);
+            trace::start(hook);
+            let result = client.call(&7, BUDGET);
+            let log = trace::stop();
+            fake_doorbell::clear_hook();
+            let log = log.into_iter().map(|access| name(bases, access)).collect();
+            (result, log)
+        }
+
+        /// The link-page reads after the first request doorbell.
+        fn reads_after_doorbell(log: &[String]) -> Vec<&str> {
+            let doorbell = log.iter().position(|a| a == "R doorbell readback").unwrap();
+            log[doorbell + 1..].iter().map(String::as_str).collect()
+        }
+
+        /// A ready reply is taken only at a look, after every liveness read before it.
+        #[test]
+        fn a_ready_reply_waits_for_the_liveness_reads_before_the_next_look() {
+            // (reads before the reply is published, reads the call makes in all)
+            for (published_after, made) in [
+                (0, 4),
+                (1, 4),
+                (2, 4),
+                (3, 4),
+                (4, 4),
+                (5, 6),
+                (6, 6),
+                (7, 8),
+                (8, 8),
+            ] {
+                let direct = Direct::new();
+                let mut client = direct.open().unwrap();
+                let (mut requests, replies) = direct.rig.server();
+                let replies = Rc::new(RefCell::new(replies));
+                // Counts the client's reads from the force on; publishes after the given one.
+                let reads = Rc::new(Cell::new(None));
+                let publish = {
+                    let (reads, replies) = (reads.clone(), replies.clone());
+                    move || {
+                        if reads.get() == Some(published_after) {
+                            replies.borrow_mut().push(&7).unwrap();
+                        }
+                    }
+                };
+                fake_doorbell::hook({
+                    let (reads, publish) = (reads.clone(), publish.clone());
+                    move || {
+                        assert_eq!(requests.pop_request(), Ok(Some((7, true))));
+                        reads.set(Some(0));
+                        publish();
+                    }
+                });
+                let hook = Box::new(move |(_, op, _): trace::Access| {
+                    if let (Op::Read, Some(n)) = (op, reads.get()) {
+                        reads.set(Some(n + 1));
+                        publish();
+                    }
+                });
+                let (result, log) = traced_call(&direct, &mut client, Some(hook));
+                assert_eq!(result.unwrap(), 7, "published after {published_after}");
+                assert_eq!(
+                    reads_after_doorbell(&log),
+                    AFTER_DOORBELL[..made],
+                    "published after {published_after}"
+                );
+                assert_eq!(client.wait_stats(), Default::default());
+                assert_eq!(client.rx.tail(), 1);
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Down {
+            Core0,
+            Core1,
+            WindowLost,
+            Epoch,
+            Header,
+        }
+
+        /// What the call returns and reads when `down` happens right after the request
+        /// doorbell, with no reply and with the matching reply already published. A down
+        /// peer takes precedence over a ready reply: the call fails before any sleep, with
+        /// the same error and reads, and leaves the reply in the ring (its TAIL in link SRAM
+        /// unchanged).
+        #[test]
+        fn a_down_peer_ends_the_call_before_any_sleep_even_with_a_ready_reply() {
+            use Down::*;
+            let publish = [
+                "R BOOT_EPOCH",
+                "R ABI",
+                "R EPOCH",
+                "R SHM_STATUS",
+                "R core1 STATE",
+                "R SHM_GENERATION",
+                "W doorbell",
+                "R doorbell readback",
+            ];
+            for ((down, error, after), ready) in [
+                (
+                    Core0,
+                    "PeerDown(Terminal { core: 0, state: Panicked, reason: 5 })",
+                    &[
+                        "R SHM_STATUS",
+                        "R EPOCH",
+                        "R core0 STATE",
+                        "R core0 REASON",
+                        "R ABI",
+                        "R EPOCH",
+                    ][..],
+                ),
+                (
+                    Core1,
+                    "PeerDown(Terminal { core: 1, state: Panicked, reason: 5 })",
+                    &[
+                        "R SHM_STATUS",
+                        "R EPOCH",
+                        "R core0 STATE",
+                        "R core1 STATE",
+                        "R core1 REASON",
+                        "R ABI",
+                        "R EPOCH",
+                    ][..],
+                ),
+                (WindowLost, "PeerDown(LinkDown)", &["R SHM_STATUS"][..]),
+                (
+                    Epoch,
+                    "PeerDown(Restarted)",
+                    &["R SHM_STATUS", "R EPOCH"][..],
+                ),
+                (
+                    Header,
+                    "PeerDown(Restarted)",
+                    &["R SHM_STATUS", "R EPOCH"][..],
+                ),
+            ]
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+            {
+                let direct = Direct::new();
+                let mut client = direct.open().unwrap();
+                let (mut requests, mut replies) = direct.rig.server();
+                let (link, rx) = (direct.link(), direct.link());
+                let header = direct.rig.fw.session().unwrap()._map.clone();
+                fake_doorbell::hook(move || {
+                    let link = &link;
+                    assert_eq!(requests.pop_request(), Ok(Some((7, true))));
+                    if ready {
+                        replies.push(&7).unwrap();
+                    }
+                    let panic = |core: usize| {
+                        let block = status::BLOCKS[core];
+                        link.write(block + status::REASON, 5);
+                        link.write(block + status::STATE, CoreState::Panicked.word());
+                    };
+                    match down {
+                        Core0 => panic(0),
+                        Core1 => panic(1),
+                        WindowLost => link.write(link::SHM_STATUS, link::SHM_WINDOW_LOST),
+                        Epoch => link.write(status::EPOCH, 4),
+                        // A new session generation in the DDR header.
+                        Header => header.write(12, header.read(12).wrapping_add(2)),
+                    }
+                });
+                let (result, log) = traced_call(&direct, &mut client, None);
+                let case = format!("{down:?} ready={ready}");
+                assert_eq!(format!("{:?}", result.unwrap_err()), error, "{case}");
+                assert_eq!(log[..publish.len()], publish, "{case}");
+                assert_eq!(log[publish.len()..], *after, "{case}");
+                assert_eq!(client.wait_stats(), Default::default(), "{case}");
+                assert_eq!(rx.read(UP + RX_WAIT) & 1, 0, "{case}");
+                assert_eq!(client.rx.tail(), 0, "{case}");
+                assert_eq!(rx.read(UP + shm::TAIL), 0, "{case}");
+                assert_eq!(direct.rig.up.read(shm::HEAD), u32::from(ready), "{case}");
+            }
+        }
+
+        /// A reply that needs the IRQ: every check before the arm.
+        #[test]
+        fn the_arm_path_keeps_every_check() {
+            let direct = Direct::new();
+            let mut client = direct.open().unwrap();
+            let mut deferred = None;
+            direct.hook(move |link, up, irq, requests, replies| {
+                let ticket = link.read(UP + RX_WAIT);
+                if ticket & 1 == 0 {
+                    deferred = Some(requests.pop_request().unwrap().unwrap().0);
+                    return;
+                }
+                replies.push(&deferred.take().unwrap()).unwrap();
+                up.write(RX_SEQ, ticket);
+                irq.pulse();
+            });
+            let (result, log) = traced_call(&direct, &mut client, None);
+            assert_eq!(result.unwrap(), 7);
+            assert_eq!(
+                log,
+                [
+                    "R BOOT_EPOCH",
+                    "R ABI",
+                    "R EPOCH",
+                    "R SHM_STATUS",
+                    "R core1 STATE",
+                    "R SHM_GENERATION",
+                    "W doorbell",
+                    "R doorbell readback",
+                ]
+                .into_iter()
+                .chain(AFTER_DOORBELL)
+                .chain([
+                    "W RPC_WAIT_HEAD",
+                    "R SHM_GENERATION",
+                    "W doorbell",
+                    "R doorbell readback",
+                    "R SHM_STATUS",
+                    "R EPOCH",
+                    "R core0 STATE",
+                    "R core1 STATE",
+                ])
+                .collect::<Vec<_>>()
+            );
+            let stats = client.wait_stats();
+            assert_eq!((stats.sleeps, stats.woken), (1, 1));
+        }
+    }
 }
 
 #[test]

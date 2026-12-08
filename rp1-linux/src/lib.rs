@@ -92,12 +92,17 @@ impl Mapping {
     }
     fn read(&self, offset: usize) -> u32 {
         assert!(offset.is_multiple_of(4) && offset + 4 <= self.len);
-        unsafe { self.ptr().add(offset).cast::<u32>().read_volatile() }
+        let word = unsafe { self.ptr().add(offset).cast::<u32>().read_volatile() };
+        #[cfg(test)]
+        tests::trace::access(self, tests::trace::Op::Read, offset);
+        word
     }
     fn write(&self, offset: usize, value: u32) {
         assert!(offset.is_multiple_of(4) && offset + 4 <= self.len);
         unsafe { self.ptr().add(offset).cast::<u32>().write_volatile(value) };
         barrier();
+        #[cfg(test)]
+        tests::trace::access(self, tests::trace::Op::Write, offset);
     }
 }
 /// Bytes of the `rp1:link` mapping.
@@ -1007,6 +1012,66 @@ mod tests {
         fd::OwnedFd,
         unix::{fs::PermissionsExt, net::UnixStream},
     };
+
+    /// Records the `Mapping` accesses (link page, doorbell page) of the current thread:
+    /// the PCIe accesses of a call. DDR rings and the header are read through raw pointers
+    /// and are not recorded.
+    pub(crate) mod trace {
+        use super::Mapping;
+        use std::cell::RefCell;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Op {
+            Read,
+            Write,
+        }
+
+        /// One access: the mapping's base address, the operation and the offset.
+        pub(crate) type Access = (usize, Op, usize);
+        /// Runs after each recorded access; its own accesses are not recorded.
+        pub(crate) type Hook = Box<dyn FnMut(Access)>;
+
+        struct Trace {
+            log: Vec<Access>,
+            hook: Option<Hook>,
+        }
+
+        thread_local! {
+            static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+        }
+
+        pub(crate) fn start(hook: Option<Hook>) {
+            let trace = Trace {
+                log: Vec::new(),
+                hook,
+            };
+            TRACE.with(|slot| assert!(slot.replace(Some(trace)).is_none()));
+        }
+
+        pub(crate) fn stop() -> Vec<Access> {
+            TRACE.with(|slot| slot.take().expect("trace started").log)
+        }
+
+        /// Run `f` without recording its accesses (a fake peer acting between two accesses).
+        pub(crate) fn paused<T>(f: impl FnOnce() -> T) -> T {
+            let trace = TRACE.with(RefCell::take);
+            let result = f();
+            TRACE.with(|slot| assert!(slot.replace(trace).is_none()));
+            result
+        }
+
+        pub(crate) fn access(map: &Mapping, op: Op, offset: usize) {
+            let access = (map.ptr() as usize, op, offset);
+            let Some(mut trace) = TRACE.with(RefCell::take) else {
+                return;
+            };
+            trace.log.push(access);
+            if let Some(hook) = trace.hook.as_mut() {
+                hook(access);
+            }
+            TRACE.with(|slot| assert!(slot.replace(Some(trace)).is_none()));
+        }
+    }
 
     /// Anonymous memory standing in for a UIO mapping.
     pub(crate) fn anon(len: usize) -> Rc<Mapping> {

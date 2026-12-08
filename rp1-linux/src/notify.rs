@@ -107,7 +107,8 @@ pub(crate) mod fake_doorbell {
     pub(super) fn on_force() {
         FORCE.with(|slot| {
             if let Some(force) = slot.borrow_mut().as_mut() {
-                force();
+                // RP1's accesses are not the caller's.
+                crate::tests::trace::paused(force);
             }
         });
     }
