@@ -176,6 +176,64 @@ prepare
 prepare --restore
 [[ ! -e $tty ]]
 
+# UIO rules: the generated rules file and its group go into the root; --restore takes both out.
+uio_fixture() { # uio_fixture <dir>: a minimal root with account files
+    export ROOTFS=$1/root BACKUP_DIR=$1/backup SCMI_MODULES=$1/modules
+    unset CLIENT_BIN
+    mkdir -p "$ROOTFS"/{etc/initramfs-tools,lib/modules/6.12-fixture} "$SCMI_MODULES"
+    printf 'ID=fixture\n' > "$ROOTFS/etc/os-release"
+    printf '/dev/root / nfs defaults 0 0\n' > "$ROOTFS/etc/fstab"
+    printf 'new module\n' > "$SCMI_MODULES/scmi-core.ko"
+    printf 'root:x:0:\nshadow:x:42:\ngpio:x:997:pi\npi:x:1000:\n' > "$ROOTFS/etc/group"
+    printf 'root:*::\nshadow:*::\ngpio:!::pi\npi:!::\n' > "$ROOTFS/etc/gshadow"
+    printf 'root:x:0:0:root:/root:/bin/sh\npi:x:1000:1000::/nonexistent:/bin/sh\n' > "$ROOTFS/etc/passwd"
+    printf 'SYS_GID_MIN 100\nSYS_GID_MAX 999\n' > "$ROOTFS/etc/login.defs"
+    chmod 0640 "$ROOTFS/etc/gshadow"
+    touch -d '2020-01-02 03:04:05' "$ROOTFS"/etc/{group,gshadow}
+    stat -c '%n %a %u %g %Y %s' "$ROOTFS"/etc/{group,gshadow} > "$1/accounts.before"
+    sha256sum "$ROOTFS"/etc/{group,gshadow} >> "$1/accounts.before"
+}
+accounts() { stat -c '%n %a %u %g %Y %s' "$ROOTFS"/etc/{group,gshadow}; sha256sum "$ROOTFS"/etc/{group,gshadow}; }
+rules=$test_dir/70-rp1.rules
+printf '%s\n' 'SUBSYSTEM=="uio", ATTR{name}=="rp1:*", GROUP="rp1", MODE="0660"' \
+    'SUBSYSTEM=="uio", ATTR{name}=="rp1:header", MODE="0440"' > "$rules"
+uio_fixture "$test_dir/uio"
+reject env UIO_USER=pi bash "$here/realos/prepare-rootfs.sh"
+printf 'SUBSYSTEM=="uio", MODE="0660"\n' > "$test_dir/nogroup.rules"
+reject env UIO_RULES="$test_dir/nogroup.rules" bash "$here/realos/prepare-rootfs.sh"
+[[ ! -e $BACKUP_DIR ]]
+UIO_RULES=$rules UIO_USER=pi prepare > "$test_dir/uio.log"
+cmp "$rules" "$ROOTFS/etc/udev/rules.d/70-rp1.rules"
+[[ $(stat -c %a "$ROOTFS/etc/udev/rules.d/70-rp1.rules") == 644 ]]
+# groupadd -r: the highest free ID of the system range (997 is taken by gpio).
+grep -Fxq 'rp1:x:999:pi' "$ROOTFS/etc/group"
+grep -Fxq 'rp1:!::pi' "$ROOTFS/etc/gshadow"
+grep -Fxq 'gpio:x:997:pi' "$ROOTFS/etc/group"
+[[ $(stat -c %a "$ROOTFS/etc/gshadow") == 640 && ! -e $ROOTFS/etc/group.orig-realos ]]
+cp "$ROOTFS/etc/group" "$test_dir/group.prepared"
+# A retry with the same options changes nothing and keeps the backup.
+UIO_RULES=$rules UIO_USER=pi prepare > "$test_dir/uio-retry.log"
+cmp "$ROOTFS/etc/group" "$test_dir/group.prepared"
+grep -q 'group rp1 exists' "$test_dir/uio-retry.log"
+reject prepare
+grep -q 'root paths changed' "$test_dir/error.log"
+prepare --restore
+[[ ! -e $ROOTFS/etc/udev ]]
+diff "$test_dir/uio/accounts.before" <(accounts)
+
+# A user the root does not have is reported, not created; an existing group keeps its ID.
+uio_fixture "$test_dir/uio-existing"
+printf 'rp1:x:500:\n' >> "$ROOTFS/etc/group"
+touch -d '2020-01-02 03:04:05' "$ROOTFS/etc/group"
+accounts > "$test_dir/uio-existing/accounts.before"
+UIO_RULES=$rules UIO_USER=ghost prepare > "$test_dir/uio-ghost.log"
+grep -Fq 'on the target, as root: usermod -aG rp1 ghost' "$test_dir/uio-ghost.log"
+grep -Fxq 'rp1:x:500:' "$ROOTFS/etc/group"
+grep -Fxq 'rp1:!::' "$ROOTFS/etc/gshadow"
+if grep -q ghost "$ROOTFS/etc/group" "$ROOTFS/etc/gshadow" "$ROOTFS/etc/passwd"; then exit 1; fi
+prepare --restore
+diff "$test_dir/uio-existing/accounts.before" <(accounts)
+
 # The device check records on tmpfs: files on an NFS root would count in its IRQ measurement.
 mkdir "$test_dir/devbin"
 printf '#!/bin/sh\necho "$@" >> "%s/mkdir.log"\n' "$test_dir" > "$test_dir/devbin/mkdir"

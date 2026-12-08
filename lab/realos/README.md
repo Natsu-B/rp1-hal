@@ -15,7 +15,7 @@ it waits for `eth0`.
 | Step | Script | Runs as |
 |---|---|---|
 | SCMI modules | `build-scmi-modules.sh` (`KSRC`, `KHEADERS`, `OUT`) | user (cross gcc-14) |
-| Root file system | `prepare-rootfs.sh` (`ROOTFS`, `SCMI_MODULES`, `BACKUP_DIR`, optional `CLIENT_BIN` and `TFTP_DIR`) | root |
+| Root file system | `prepare-rootfs.sh` (`ROOTFS`, `SCMI_MODULES`, `BACKUP_DIR`, optional `CLIENT_BIN`, `TFTP_DIR`, `UIO_RULES` and `UIO_USER`) | root |
 | initramfs | `build-initramfs.sh` (`ROOTFS`, `OUT`): the root file system's initramfs-tools in a chroot, `MODULES=list`, `BOOT=nfs`, xz. Requires `unmkinitramfs` on the host | root |
 | Boot set | `build-bootset.sh` (`ROOTFS`, `RP1_ELF`, `RP1BOOT_IMG`, `INITRAMFS`, `NFS_ROOT`, `OUT`). Requires `lsinitramfs` and a new output directory with an existing parent | user |
 | Target check | `check-realos.sh`, installed as `rp1-realos-check` | root on the target |
@@ -31,6 +31,12 @@ it waits for `eth0`.
   Run `prepare-rootfs.sh --restore` with the same `ROOTFS`, `BACKUP_DIR` and optional
   `TFTP_DIR` to restore and verify them. Use a disposable copy to discard unrelated
   writes made by the running target.
+- STATIC: `UIO_RULES` takes the `70-rp1.rules` that `cargo rp1 build` names. The helper installs it
+  as `etc/udev/rules.d/70-rp1.rules` and adds the group it names to `etc/group` and `etc/gshadow`
+  (the highest free system ID, as `groupadd -r`) unless the group exists. `UIO_USER` adds that
+  user to the group if the root's `etc/passwd` has it; otherwise it prints the `usermod` command
+  for the target. Both files are saved like the other managed paths, so `--restore` removes the
+  rules and the group again. It is off by default because the root console logs in as root.
 - Before replacing `OUT`, `build-initramfs.sh` runs the unpacked `/bin/sh` in a chroot
   and checks for executable entry points and the required NFS and module files.
   `build-bootset.sh` checks the archive's module release against the selected kernel.

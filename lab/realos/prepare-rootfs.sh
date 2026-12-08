@@ -11,6 +11,11 @@
 # Optional: TFTP_DIR (save the whole TFTP tree), CONSOLE_TTY (default ttyAMA10),
 #           NET_IF (default eth0), CLIENT_BIN (directory of Linux-side rp1-hal programs).
 #           linux-status goes to usr/local/libexec/rp1-lab, other clients to usr/local/bin.
+#           UIO_RULES (the firmware build's generated 70-rp1.rules, printed by `cargo rp1 build`):
+#           install it as etc/udev/rules.d/70-rp1.rules and add the group it names to etc/group
+#           (and etc/gshadow) unless present. UIO_USER (with UIO_RULES): add this user of the
+#           root's etc/passwd to that group; for a user the root does not have, print the command.
+#           Off by default: the root console logs in as root, which needs no rules.
 set -euo pipefail
 root=$(realpath -e -- "${ROOTFS:?set ROOTFS to the root file system copy}")
 if [[ $root -ef / ]]; then
@@ -75,6 +80,19 @@ fi
 for f in "${modules[@]}" "${clients[@]}"; do
     [[ -f $f ]] || { echo "not a file: $f" >&2; exit 1; }
 done
+uio_rules=${UIO_RULES:-}
+uio_user=${UIO_USER:-}
+uio_group=
+if [[ -n $uio_rules ]]; then
+    [[ -f $uio_rules ]] || { echo "UIO_RULES is not a file: $uio_rules" >&2; exit 1; }
+    # rp1-build quotes the declaration's uio_group as GROUP="<[a-z0-9_]+>" on one line.
+    uio_group=$(sed -n 's/.*GROUP="\([a-z0-9_]*\)".*/\1/p' "$uio_rules" | sort -u)
+    [[ $uio_group =~ ^[a-z0-9_]+$ ]] || { echo "UIO_RULES names no single group" >&2; exit 1; }
+    [[ -f $root/etc/group && ! -L $root/etc/group ]] || { echo "etc/group must be a regular file" >&2; exit 1; }
+elif [[ -n $uio_user ]]; then
+    echo "UIO_USER needs UIO_RULES" >&2
+    exit 1
+fi
 
 # Discover depmod's output names in scratch space before changing ROOTFS.
 # The next pass builds the actual indexes against the newly installed modules.
@@ -220,6 +238,19 @@ clk-scmi"
         esac
         install_file "$f" "$dest" 0755
     done
+    if [[ -n $uio_rules ]]; then
+        install_file "$uio_rules" etc/udev/rules.d/70-rp1.rules 0644
+        prepare_group
+    fi
+}
+
+prepare_group() { # the group of the UIO rules, and UIO_USER in it, in etc/group and etc/gshadow
+    if (( planning )); then
+        scope+=(etc/group)
+        if [[ -f $root/etc/gshadow ]]; then scope+=(etc/gshadow); fi
+        return
+    fi
+    python3 "$here/rootfs-group.py" "$root" "$uio_group" ${uio_user:+"$uio_user"}
 }
 
 prepare
