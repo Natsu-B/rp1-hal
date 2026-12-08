@@ -8,7 +8,7 @@ At the end you have two UART logs (UART10 for the loader and Linux, UART0 for RP
 You need a CM5 Lite on an IO board, two 3.3 V serial adapters, an isolated Ethernet link (for
 TFTP/NFS) or a spare SD card, and a Debian/Ubuntu build host with sudo (§1).
 
-The commands pin template `333e82c` and HAL `24a428e`, the pair behind the hardware run in
+The commands pin template `beaef84` and HAL `ee7a50b`, the pair behind the hardware run in
 [Evidence](#evidence). That run booted over TFTP/NFS. The manual SD route (§5) and the
 standalone initramfs were not exercised.
 
@@ -54,7 +54,7 @@ If you need a checkout, run `git clone https://github.com/Natsu-B/rp1-hal` and e
 
 ```bash
 HAL=$(pwd -P)
-HAL_REV=24a428eb0ca1b09ae86e05091dc35951d23bf4c7
+HAL_REV=ee7a50bace8346622e3e1bcfce74cf38690e5c05
 WORK=$(mktemp -d "$(dirname "$HAL")/rp1-start.XXXXXX")
 HAL_PINNED="$WORK/hal"
 git -C "$HAL" worktree add --detach "$HAL_PINNED" "$HAL_REV"
@@ -218,7 +218,7 @@ the `cargo install` command is optional there.
 ```bash
 TEMPLATE="$WORK/example"
 git clone https://github.com/Natsu-B/rp1-hal-example "$TEMPLATE"
-git -C "$TEMPLATE" checkout --detach 333e82cf4fb238d94ed881a6c68348709aaf4315
+git -C "$TEMPLATE" checkout --detach beaef8433a7e7ed962a9177886300077fc418e8c
 cd "$TEMPLATE"
 cargo install --locked --git https://github.com/Natsu-B/rp1-hal \
   --rev "$HAL_REV" --root "$WORK/tools" cargo-rp1
@@ -236,8 +236,9 @@ install -m 0755 "$LINUX_APP" "$WORK/clients/linux-app"
 sha256sum "$RP1_ELF" "$RP1BOOT_IMG" "$LINUX_APP"
 ```
 
-**STATIC.** From `$TEMPLATE`, check the NOTE IRQ wake, the declaration hash, ownership and
-size limits in `budgets.toml`, and conflicts against the board tree. The following check applies
+**STATIC.** From `$TEMPLATE`, check the NOTE IRQ wake, the declaration hash, ownership, the
+size, hot-exit and resident-call limits in `budgets.toml`, and conflicts against the board tree.
+The check also warns about the five direct calls from resident code that the limits allow. The following check applies
 the D0 overlay selected in the hardware run and `uart1-pi5`, which the NFS helper adds by default.
 Set `BOARD_REVISION_OVERLAY` to the overlay your boot firmware selects or leave it empty if
 there is none. Include any additional overlays or use a matching firmware-merged base DTB.
@@ -545,7 +546,7 @@ See the [peripheral examples](../examples/peripherals/README.md),
 ## Evidence
 
 **HW · 2026-12-08.** One CM5 Lite boot of Raspberry Pi OS Lite arm64 (trixie) over TFTP/NFS,
-with template `333e82c` and HAL `24a428e`. Steps 1–3 and the boot set and staging commands of
+with template `beaef84` and HAL `ee7a50b`. Steps 1–3 and the boot set and staging commands of
 step 4 ran as written, with the step 3 build commands in the template's `nix develop` shell.
 The four SCMI modules built in step 2 were byte-identical to the modules already installed in
 the root. The rootfs and initramfs helpers were not rerun. The boot set used an archived NFS
@@ -562,5 +563,5 @@ The previous boot set was restored from a copy of the TFTP tree, and the client 
 from the root. A boot of the restored set showed a new boot ID with the original root and
 command line. Not exercised: step 5, the standalone initramfs, `prepare-rootfs.sh --restore`,
 `linux-status` on the target and UIO access by a non-root user. Earlier runs of this guide used
-template `a45681e` with HAL `85854b6` (**HW · 2026-12-07**) and template `1682519` with HAL
-`ca2c519` (**HW · 2026-12-04**).
+template `333e82c` with HAL `24a428e` (**HW · 2026-12-08**), template `a45681e` with HAL
+`85854b6` (**HW · 2026-12-07**) and template `1682519` with HAL `ca2c519` (**HW · 2026-12-04**).
