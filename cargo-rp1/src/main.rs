@@ -5,7 +5,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().is_some_and(|s| s == "rp1") {
         args.remove(0);
     }
-    const USAGE: &str = "usage: cargo rp1 check <firmware.elf> [--dtb <base.dtb> [--allow-boot-disable]] [--require-link-wake] [--require-schema <n>] [--require-source <commit>] [--budget <budgets.toml> <name>]\n       \
+    const USAGE: &str = "usage: cargo rp1 check <firmware.elf> [--dtb <base.dtb> [--allow-boot-disable]] [--require-link-wake] [--require-schema <n>] [--require-source <commit>] [--hot-exits <n>] [--budget <budgets.toml> <name>]\n       \
         cargo rp1 bundle <firmware.elf> --kernel <Image[.gz]> [--initramfs <file>] \
         [--loader <rp1boot.img>] [--cmdline <args>] [--config-extra <line>]... --out <dir>\n       \
         cargo rp1 isram-plan <firmware.elf> [--out <plan.x>]\n       \
@@ -64,6 +64,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  {caller} -> {callee}");
             }
         }
+    }
+    let hot = &report.hot_exits;
+    println!(
+        "STATIC: {} hot exits (calls that leave ISRAM on every iteration of an ISRAM loop or every entry of an ISRAM handler), {} indirect calls in those positions (callee unknown, not bounded)",
+        hot.direct.len(),
+        hot.indirect.len()
+    );
+    for exit in &hot.direct {
+        println!("  {}", exit.line());
     }
     if let Some((file, name)) = &check.budget {
         println!(

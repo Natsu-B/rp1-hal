@@ -69,6 +69,10 @@ pub struct Budget {
     /// `resident_calls`: the count differs between images (7 to 20 over the CI images), so one
     /// gate for every image does not exist.
     pub resident_reach: Option<u64>,
+    /// The most hot exits the image may have (`hot_exits`): calls that leave ISRAM on every
+    /// iteration of an ISRAM loop or every entry of an ISRAM handler. Unlike the resident
+    /// counts it is a limit: a higher count fails.
+    pub hot_exits: Option<u64>,
 }
 
 impl Budget {
@@ -99,6 +103,7 @@ impl Budget {
                 "owns",
                 "resident_calls",
                 "resident_reach",
+                "hot_exits",
             ]
             .contains(&k.as_str())
                 && !ROOM.iter().any(|room| room.key == *k)
@@ -147,6 +152,7 @@ impl Budget {
             blocks: owns.iter().map(block).collect::<Result<_>>()?,
             resident_calls: count("resident_calls")?,
             resident_reach: count("resident_reach")?,
+            hot_exits: count("hot_exits")?,
         })
     }
 
@@ -187,7 +193,17 @@ impl Budget {
                 None => over.push(format!("{what} {used} B exceeds its {limit} B size budget")),
             }
         }
+        if let Some(max) = self.hot_exits {
+            let hot = report.hot_exits.direct.len() as u64;
+            if hot > max {
+                over.push(format!("hot_exits {hot} exceeds its limit {max}"));
+            }
+        }
         if over.is_empty() {
+            if let Some(max) = self.hot_exits {
+                let hot = report.hot_exits.direct.len();
+                line += &format!(" hot_exits {hot} (limit {max})");
+            }
             if let (Some(baseline), Some(resident)) = (self.resident_calls, &report.resident) {
                 let calls = resident.calls_out.len() as u64;
                 line += &format!(" resident_calls {calls} (baseline {baseline})");
@@ -234,6 +250,7 @@ mod tests {
             blocks: [0, 48, 66].into(),
             resident: None,
             services: None,
+            hot_exits: Default::default(),
         }
     }
     const LIMITS: &str = "image=1256\nisram=356\ndsram=3072\nlink_page=512\n";
@@ -385,6 +402,48 @@ mod tests {
         assert!(!line.contains("resident"), "{line}");
     }
 
+    /// `hot_exits` is a limit: the count is printed next to it and a higher count fails, with
+    /// the other limits still reported. Without the key nothing is checked.
+    #[test]
+    fn hot_exits_above_the_limit_fail() {
+        let with_hot = |n: u32| Report {
+            hot_exits: crate::hot_exits::HotExits {
+                direct: (0..n)
+                    .map(|site| crate::hot_exits::HotExit {
+                        function: "serve".into(),
+                        via: None,
+                        site,
+                        callee: Some("relay".into()),
+                        context: crate::hot_exits::Context::Loop(0),
+                    })
+                    .collect(),
+                indirect: Vec::new(),
+            },
+            ..report([1, 1, 1, 1])
+        };
+        let budget = parse(&format!("{LIMITS}{OWNS}\nhot_exits=1")).unwrap();
+        assert_eq!(budget.hot_exits, Some(1));
+        let line = budget.check(&with_hot(1)).unwrap();
+        assert!(line.ends_with(" hot_exits 1 (limit 1)"), "{line}");
+        let error = budget.check(&with_hot(2)).unwrap_err().to_string();
+        assert_eq!(error, "hot_exits 2 exceeds its limit 1");
+        let mut over = with_hot(2);
+        over.image_bytes = 2000;
+        let error = budget.check(&over).unwrap_err().to_string();
+        assert!(
+            error.contains("image 2000 B") && error.contains("hot_exits 2"),
+            "{error}"
+        );
+        let line = parse(&format!("{LIMITS}{OWNS}"))
+            .unwrap()
+            .check(&with_hot(5))
+            .unwrap();
+        assert!(!line.contains("hot_exits"), "{line}");
+        for bad in ["hot_exits=-1", "hot_exits='0'"] {
+            assert!(parse(&format!("{LIMITS}{OWNS}\n{bad}")).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn a_budget_names_every_limit() {
         assert_eq!(
@@ -396,6 +455,7 @@ mod tests {
                 blocks: [0].into(),
                 resident_calls: None,
                 resident_reach: None,
+                hot_exits: None,
             }
         );
         let whole = format!("{LIMITS}{OWNS}");

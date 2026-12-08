@@ -154,7 +154,7 @@ fn check(elf: &Path) -> cargo_rp1::Result<usize> {
         OsStr::new("arm-none-eabi-objdump").as_ref(),
         0x2000_b000,
     )
-    .map(|(exclusives, _)| exclusives)
+    .map(|(exclusives, _, _)| exclusives)
 }
 
 fn check_image(elf: &Path) -> cargo_rp1::Result<cargo_rp1::Report> {

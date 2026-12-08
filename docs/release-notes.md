@@ -2,6 +2,21 @@
 
 STATIC
 
+- **STATIC.** `cargo rp1 check` reports hot exits: calls that leave ISRAM on every iteration of
+  a loop in ISRAM, or on every entry of a vector handler in ISRAM, directly, as a tail call or
+  through a long-branch thunk, including the calls an ISRAM callee makes on every invocation.
+  It prints their count and one line per hot exit (ISRAM function -> callee, call site, loop
+  head or handler), and counts indirect calls in those positions separately, without a bound.
+  A `hot_exits` key in a `budgets.toml` row is a limit: a higher count fails (unlike
+  `resident_calls`, which only warns); a row without the key is not gated. `--hot-exits <n>`
+  sets the limit on the command line. The analysis refuses rather than guesses: an ISRAM
+  function whose control flow it cannot decode is an error that names it. The product rows of
+  `budgets.toml` record `hot_exits = 0`, and CI passes `--hot-exits 0` for every firmware row
+  except the safe-outputs lab rows, whose SysTick handlers call their `#[resident]` probe on
+  every tick (2). It finds both earlier regressions of this kind, the terminal relay and the
+  ping baseline probe, in their images before the fixes, and replaces
+  `lab/check-terminal-relay.py`.
+
 - **STATIC.** Fix: the link IRQ round trip regressed when the terminal relay moved out of
   ISRAM. HW 2026-12-08, ping-baseline-irq: p50/p99 12.83/13.28 µs with this change, 15.44/16.28 µs
   before it; the slow image alternated sample by sample between two modes, 12.85 and 15.96 µs.

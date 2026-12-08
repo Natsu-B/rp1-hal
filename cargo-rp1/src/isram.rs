@@ -24,7 +24,7 @@ use std::{
 
 /// Estimated size of one long-branch thunk lld adds per ISRAM → shared SRAM callee.
 const THUNK_BYTES: u64 = 10;
-const THUNK_PREFIXES: [&str; 3] = [
+pub(crate) const THUNK_PREFIXES: [&str; 3] = [
     "__Thumbv7ABSLongThunk_",
     "__ThumbV7PILongThunk_",
     "__ThumbV7ABSLongThunk_",

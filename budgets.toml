@@ -7,7 +7,8 @@
 # `resident_calls` records the direct calls from resident code to code that is not resident, as
 # `cargo rp1 check` counted them, and `resident_reach` the functions that are not resident and
 # that resident code reaches through any number of direct calls; a higher count prints a warning
-# and does not fail.
+# and does not fail. `hot_exits` is the most calls leaving ISRAM on every iteration of an ISRAM
+# loop or every entry of an ISRAM handler (`cargo rp1 check`'s hot exits); a higher count fails.
 
 [dual-core]
 package = "dual-core"
@@ -19,6 +20,7 @@ link_page = 1024
 owns = ["UART0"]
 resident_calls = 5
 resident_reach = 11
+hot_exits = 0
 
 [peripherals]
 package = "peripherals"
@@ -30,6 +32,7 @@ link_page = 256
 owns = ["UART0", "UART1", "SPI0", "I2C1", "PWM0", "ADC"]
 resident_calls = 4
 resident_reach = 7
+hot_exits = 0
 
 # The planned servo product, with the parts that exist. Not an example yet.
 [servo-skeleton]
@@ -42,6 +45,7 @@ link_page = 384
 owns = ["UART0"]
 resident_calls = 5
 resident_reach = 8
+hot_exits = 0
 
 [servo-skeleton-outputs]
 package = "servo-skeleton"
@@ -53,6 +57,7 @@ link_page = 384
 owns = ["UART0", "PWM0", "PIO"]
 resident_calls = 5
 resident_reach = 8
+hot_exits = 0
 
 # servo-skeleton-outputs with its PWM output behind the safety gate (EN on GPIO13), lease-less.
 [servo-skeleton-safety]
@@ -65,3 +70,4 @@ link_page = 384
 owns = ["UART0", "PWM0", "PIO"]
 resident_calls = 5
 resident_reach = 8
+hot_exits = 0

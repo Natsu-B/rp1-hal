@@ -112,11 +112,11 @@ jobs:
           - { package: servo-skeleton, budget: servo-skeleton }
           - { package: servo-skeleton, name: outputs, features: --features outputs, budget: servo-skeleton-outputs }
           - { package: servo-skeleton, name: safety, features: --features safety, budget: servo-skeleton-safety }
-          - { package: safe-outputs }
-          - { package: safe-outputs, name: end-owner-panic, features: --features end-owner-panic }
-          - { package: safe-outputs, name: end-owner-fault, features: --features end-owner-fault }
-          - { package: safe-outputs, name: end-monitor-panic, features: --features end-monitor-panic }
-          - { package: safe-outputs, name: end-monitor-fault, features: --features end-monitor-fault }
+          - { package: safe-outputs, hot_exits: '2' }
+          - { package: safe-outputs, name: end-owner-panic, features: --features end-owner-panic, hot_exits: '2' }
+          - { package: safe-outputs, name: end-owner-fault, features: --features end-owner-fault, hot_exits: '2' }
+          - { package: safe-outputs, name: end-monitor-panic, features: --features end-monitor-panic, hot_exits: '2' }
+          - { package: safe-outputs, name: end-monitor-fault, features: --features end-monitor-fault, hot_exits: '2' }
           - { package: safe-outputs-early }
           - { package: edge-observer }
           - { package: gpio-link-scan }
@@ -191,8 +191,13 @@ jobs:
         run: >-
           cargo rp1 build --locked -p ${{ matrix.package }} ${{ matrix.bin && format('--bin {0}', matrix.bin) || '' }} --target thumbv7m-none-eabi
           ${{ matrix.profile && format('--profile {0}', matrix.profile) || '--release' }} ${{ matrix.features }}
+      # Hot exits: calls that leave ISRAM on every iteration of an ISRAM loop or every entry of an
+      # ISRAM handler. None is allowed but the safe-outputs lab probe, which its SysTick handlers
+      # call from shared SRAM on every tick on purpose (`hot_exits`).
       - name: cargo rp1 check
-        run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.bin || matrix.package }}
+        run: >-
+          cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.bin || matrix.package }}
+          --hot-exits ${{ matrix.hot_exits || '0' }}
       - name: Check the link NOTE schema
         if: matrix.package == 'dual-core' || startsWith(matrix.package, 'ping-') || matrix.package == 'irq-proof' || matrix.package == 'shm-firmware'
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} --require-schema 3
@@ -213,11 +218,16 @@ jobs:
           arm-none-eabi-objdump -t -C target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} |
             awk '$3 == "F" && $4 == ".isram" && $6 == "rp1_link::generated::zero_words" { print; found = 1 }
                  END { if (!found) { print "Missing startup zero_words function in .isram" > "/dev/stderr"; exit 1 } }'
-      - name: Check the unchanged terminal relay stays in ISRAM
+      # The relay's epoch check runs in the ISRAM loop; `cargo rp1 check --hot-exits 0` above
+      # keeps the rest of the relay off the loop's every-iteration path.
+      - name: Check the terminal relay's epoch check is in ISRAM
         if: >-
           matrix.package == 'dual-core' || matrix.package == 'ping-startup-probes' || matrix.package == 'ping-gpio-link' ||
           matrix.package == 'ping-custom-link' || matrix.package == 'ping-baseline-irq' || matrix.package == 'ping-baseline-poll'
-        run: python3 lab/check-terminal-relay.py target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }}
+        run: |
+          arm-none-eabi-objdump -d --no-show-raw-insn -j .isram target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} |
+            awk '$2 ~ /^blx?(\.w)?$/ && /pulse_new_terminals/ { found = 1 }
+                 END { if (!found) { print "No ISRAM function calls pulse_new_terminals: the epoch check is not in ISRAM" > "/dev/stderr"; exit 1 } }'
       - name: Check shared SPI flush placement
         if: matrix.package == 'spi-tail'
         run: |

@@ -12,6 +12,7 @@ use std::{
 };
 pub mod boot;
 pub mod budget;
+pub mod hot_exits;
 pub mod isram;
 pub mod memory;
 mod mnemonic;
@@ -43,6 +44,9 @@ pub struct Report {
     /// The cores of the platform services, from the NOTE's SERVICES record (the declaration's
     /// `services`), checked against the vector tables. `None` for a note without the record.
     pub services: Option<note::Services>,
+    /// Calls that leave ISRAM on every iteration of an ISRAM loop or every entry of an ISRAM
+    /// handler ([`hot_exits`]).
+    pub hot_exits: hot_exits::HotExits,
 }
 
 /// The resident functions (`#[rp1_rt::resident]`) of an image, their direct calls to functions
@@ -142,6 +146,8 @@ pub struct Require {
     pub schema: Option<u16>,
     /// Lowercase hex source commit.
     pub source: Option<String>,
+    /// The most hot exits the image may have (`--hot-exits`).
+    pub hot_exits: Option<u64>,
 }
 
 impl Require {
@@ -154,6 +160,21 @@ impl Require {
         {
             let found = report.note_version;
             return Err(format!("ELF NOTE uses schema {found}, expected {schema}").into());
+        }
+        let hot = report.hot_exits.direct.len() as u64;
+        if let Some(max) = self.hot_exits
+            && hot > max
+        {
+            return Err(format!(
+                "{hot} hot exits (calls that leave ISRAM on every iteration of an ISRAM loop or every entry of an ISRAM handler), above the allowed {max}:{}",
+                report
+                    .hot_exits
+                    .direct
+                    .iter()
+                    .map(|exit| format!("\n  {}", exit.line()))
+                    .collect::<String>()
+            )
+            .into());
         }
         let source: String = report.source.iter().map(|b| format!("{b:02x}")).collect();
         match &self.source {
@@ -210,6 +231,10 @@ pub fn parse_check_args(args: &[std::ffi::OsString]) -> Result<CheckArgs> {
             Some("--require-schema") if require.schema.is_none() => {
                 let schema = it.next().and_then(|schema| schema.to_str());
                 require.schema = Some(schema.ok_or("--require-schema needs a number")?.parse()?);
+            }
+            Some("--hot-exits") if require.hot_exits.is_none() => {
+                let max = it.next().and_then(|max| max.to_str());
+                require.hot_exits = Some(max.ok_or("--hot-exits needs a number")?.parse()?);
             }
             Some("--require-source") if require.source.is_none() => {
                 let source = it.next().and_then(|source| source.to_str());
@@ -415,7 +440,8 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
     if overlay.data()?.get(..4) != Some(&[0xd0, 0x0d, 0xfe, 0xed]) {
         return Err("invalid embedded overlay".into());
     }
-    let (exclusive_instructions, resident) = check_instructions(&file, objdump, image_end as u32)?;
+    let (exclusive_instructions, resident, hot_exits) =
+        check_instructions(&file, objdump, image_end as u32)?;
     Ok(Report {
         image_bytes: image_end - memory::IMAGE.start,
         isram_bytes: isram,
@@ -431,6 +457,7 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
         blocks,
         resident,
         services,
+        hot_exits,
     })
 }
 
@@ -579,12 +606,12 @@ fn disassemble(bytes: &[u8], objdump: &Path) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
-/// Checks the instructions and reports exclusive instructions and resident calls.
+/// Checks the instructions and reports exclusive instructions, resident calls and hot exits.
 pub fn check_instructions(
     file: &object::File<'_>,
     objdump: &Path,
     image_end: u32,
-) -> Result<(usize, Option<Resident>)> {
+) -> Result<(usize, Option<Resident>, hot_exits::HotExits)> {
     let object::File::Elf32(elf) = file else {
         return Err("expected an ELF32 executable".into());
     };
@@ -609,8 +636,64 @@ pub fn check_instructions(
     // The linker reserves nothing between the image end and the fixed scratch floor (the link
     // page): a raw pointer there lands on whatever the next build places there.
     check_raw_scratch(&text, read_literal, image_end..rp1_proto::IMAGE_END)?;
-    let exclusives = check_exclusives(&text, read_literal)?;
-    Ok((exclusives, resident(file, &text)?))
+    let program = Program::new(&text);
+    let flows = flow_analysis(&program, read_literal);
+    let exclusives = exclusives(&program, &flows.states)?;
+    let hot = hot_exits::analyse(
+        &program,
+        &function_symbols(file)?,
+        isram_range(file)?,
+        &vector_entries(file)?,
+        read_literal,
+    )?;
+    Ok((exclusives, resident(file, &text)?, hot))
+}
+
+/// Every function symbol with an extent.
+fn function_symbols(file: &object::File<'_>) -> Result<Vec<hot_exits::Function>> {
+    let mut functions = Vec::new();
+    for s in file.symbols() {
+        if s.kind() == SymbolKind::Text && s.size() != 0 {
+            let start = u32::try_from(s.address() & !1)?;
+            let end = start
+                .checked_add(u32::try_from(s.size())?)
+                .ok_or("function end overflow")?;
+            functions.push(hot_exits::Function {
+                name: s.name()?.to_string(),
+                range: start..end,
+            });
+        }
+    }
+    Ok(functions)
+}
+
+/// `__sisram..__eisram`.
+fn isram_range(file: &object::File<'_>) -> Result<Range<u32>> {
+    let symbol = |name: &str| -> Result<u32> {
+        let s = file
+            .symbols()
+            .find(|s| !s.is_undefined() && s.name() == Ok(name));
+        Ok(u32::try_from(
+            s.ok_or_else(|| format!("missing {name}"))?.address(),
+        )?)
+    };
+    Ok(symbol("__sisram")?..symbol("__eisram")?)
+}
+
+/// The handler entries of both vector tables (the initial SP and the reset entry excluded).
+fn vector_entries(file: &object::File<'_>) -> Result<BTreeSet<u32>> {
+    let vectors = file.section_by_name(".vectors").ok_or("missing vectors")?;
+    let data = vectors.data()?;
+    let mut entries = BTreeSet::new();
+    for core in 0..2 {
+        for vector in 2..80 {
+            let handler = word(data, core * 512 + vector * 4)?;
+            if handler != 0 {
+                entries.insert(handler & !1);
+            }
+        }
+    }
+    Ok(entries)
 }
 
 const VECTOR_SECTION_BYTES: usize = 512 + 80 * 4;
@@ -1010,6 +1093,7 @@ pub fn check_raw_scratch(
     }
 }
 
+#[derive(Clone)]
 struct Instruction {
     address: u32,
     /// The mnemonic as objdump printed it (`bhi.n`); [`mnemonic::decode`] reads it.
@@ -1325,6 +1409,21 @@ impl Program {
         }
     }
 
+    /// The instructions `range` alone, as one function that starts at its first instruction.
+    fn part(&self, range: Range<usize>) -> Self {
+        let instructions = self.instructions[range].to_vec();
+        let by_address = instructions
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (x.address, i))
+            .collect();
+        Self {
+            instructions,
+            roots: vec![0],
+            by_address,
+        }
+    }
+
     /// Where an analysis starts with nothing known: every function entry and the first
     /// instruction.
     fn entries(&self) -> impl Iterator<Item = usize> + '_ {
@@ -1577,8 +1676,23 @@ fn transfer(step: &Step<'_>, state: &mut State, read_word: &impl Fn(u32) -> Opti
 /// Computed jumps are assumed to stay inside their function or to enter another function at its
 /// entry, where nothing is known anyway: compilers emit them for switches and tail calls only.
 fn known_values(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> Vec<Option<State>> {
+    flow_analysis(program, read_word).states
+}
+
+/// What [`flow_analysis`] proves.
+struct Flows {
+    /// [`known_values`].
+    states: Vec<Option<State>>,
+    /// The targets of every table branch and computed jump whose targets the analysis decoded,
+    /// by instruction index. A jump that is missing could go anywhere.
+    jumps: BTreeMap<usize, Vec<usize>>,
+}
+
+/// [`known_values`] and the jump targets it resolves on the way.
+fn flow_analysis(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> Flows {
     let instructions = &program.instructions;
     let mut states: Vec<Option<State>> = vec![None; instructions.len()];
+    let mut jumps = BTreeMap::new();
     let mut bounds_at = vec![[None; 16]; instructions.len()];
     let mut facts_at: Vec<Option<Fact>> = vec![None; instructions.len()];
     let mut queue = VecDeque::new();
@@ -1620,8 +1734,10 @@ fn known_values(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> Ve
                 if let Some(targets) =
                     table_successors(ins, width, &state, &bounds, &program.by_address, &read_word)
                 {
+                    jumps.insert(i, targets.clone());
                     successors = targets;
                 } else {
+                    jumps.remove(&i);
                     // Any decoded forward target within the entry width may be reached.
                     unknown_targets = true;
                     let pc = ins.address.saturating_add(4);
@@ -1642,8 +1758,10 @@ fn known_values(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> Ve
                 if let Some(targets) =
                     branch_table_successors(op, parts, facts_at[i], &program.by_address)
                 {
+                    jumps.insert(i, targets.clone());
                     successors = targets;
                 } else {
+                    jumps.remove(&i);
                     unknown_targets = true;
                     successors.extend(program.function_of(i));
                 }
@@ -1729,7 +1847,7 @@ fn known_values(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> Ve
             }
         }
     }
-    states
+    Flows { states, jumps }
 }
 
 /// The may-analysis behind [`check_raw_scratch`]: calls `visit(address, after)` with the
@@ -1845,7 +1963,11 @@ fn scan_constants(
 /// Unknown exclusive targets fail closed.
 pub fn check_exclusives(text: &str, read_word: impl Fn(u32) -> Option<u32>) -> Result<usize> {
     let program = Program::new(text);
-    let states_before = known_values(&program, read_word);
+    exclusives(&program, &known_values(&program, read_word))
+}
+
+/// [`check_exclusives`] from the parts.
+fn exclusives(program: &Program, states_before: &[Option<State>]) -> Result<usize> {
     let mut count = 0;
     for (i, ins) in program.instructions.iter().enumerate() {
         let op = mnemonic::decode(&ins.op).base;
@@ -1971,6 +2093,7 @@ mod tests {
             blocks: BTreeSet::new(),
             resident: None,
             services: None,
+            hot_exits: Default::default(),
         };
         let require = |schema, source: &str| Require {
             schema: Some(schema),
@@ -1980,6 +2103,26 @@ mod tests {
         assert!(require(3, "ab").check(&report).is_ok());
         assert!(require(2, "ab").check(&report).is_err());
         assert!(require(3, "ac").check(&report).is_err());
+        // `--hot-exits`: the most hot exits the image may have; the error lists them.
+        let mut report = report;
+        report.hot_exits.direct.push(hot_exits::HotExit {
+            function: "serve".into(),
+            via: None,
+            site: 0x1000_0010,
+            callee: Some("relay".into()),
+            context: hot_exits::Context::Loop(0x1000_0000),
+        });
+        let hot = |max| Require {
+            hot_exits: Some(max),
+            ..Require::default()
+        };
+        assert!(hot(1).check(&report).is_ok());
+        let error = hot(0).check(&report).unwrap_err().to_string();
+        assert!(
+            error.starts_with("1 hot exits")
+                && error.ends_with("above the allowed 0:\n  serve -> relay (call at 0x10000010; every iteration of the loop at 0x10000000)"),
+            "{error}"
+        );
     }
     #[test]
     fn link_page_bytes_reach_the_last_region() {

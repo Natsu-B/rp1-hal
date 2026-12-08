@@ -169,8 +169,18 @@ fn check_arguments() {
             .budget,
         Some(("b.toml".into(), "fw".into()))
     );
+    assert_eq!(
+        cargo_rp1::parse_check_args(&args(&["fw.elf", "--hot-exits", "2"]))
+            .unwrap()
+            .require
+            .hot_exits,
+        Some(2)
+    );
     for bad in [
         &[][..],
+        &["fw.elf", "--hot-exits"],
+        &["fw.elf", "--hot-exits", "-1"],
+        &["fw.elf", "--hot-exits", "1", "--hot-exits", "2"],
         &["fw.elf", "--require-link-irq"],
         &["fw.elf", "--require-schema"],
         &["fw.elf", "--require-schema", "three"],
