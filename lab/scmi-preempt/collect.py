@@ -168,6 +168,10 @@ def transfers(text):
                 problems.append(f"end of transfer id {m[4]} without a begin")
             else:
                 t["status"] = int(m[5])
+                end = (int(m[1], 16), int(m[2], 16), int(m[3], 16))
+                if end != (t["pt"], t["msg"], t["seq"]) and t["problem"] is None:
+                    t["problem"] = (f"end of transfer id {m[4]} has pt={end[0]:02x} msg={end[1]:02x} seq={end[2]:04x}, "
+                                    f"its begin pt={t['pt']:02x} msg={t['msg']:02x} seq={t['seq']:04x}")
     for t in pending:
         problems.append(f"begin pt={t['pt']:02x} msg={t['msg']:02x} seq={t['seq']:04x} without a command")
     for t in out:
@@ -176,9 +180,17 @@ def transfers(text):
     return out, problems
 
 
-def ours(commands, instance):
-    """The commands of the RP1 SCMI instance; one of unknown instance counts as ours."""
-    return [t for t in commands if t["instance"] in (instance, None) or t["problem"]]
+def ours(commands, instance, channel):
+    """The commands of the RP1 SCMI instance; one of unknown instance counts as ours. A command of
+    that instance on another channel is ours with a problem: nothing on it can be paired."""
+    out = []
+    for t in commands:
+        if t["instance"] not in (instance, None) and not t["problem"]:
+            continue
+        if t["instance"] == instance and t["ch"] != channel and not t["problem"]:
+            t = {**t, "problem": f"channel {t['ch']:#x} of the RP1 instance, not {channel:#x}"}
+        out.append(t)
+    return out
 
 
 def trace_loss(text, overruns):
@@ -444,7 +456,7 @@ class Manifest:
                 raise RuntimeError("OUT belongs to another boot or a finished run")
         else:
             out.mkdir(parents=True, exist_ok=True)
-            self.data = {"nonce": nonce, "runs": [], "finished": False, "instance": None}
+            self.data = {"nonce": nonce, "runs": [], "finished": False, "instance": None, "channel": None}
 
     def save(self):
         tmp = self.path.with_suffix(".tmp")
@@ -464,7 +476,7 @@ class Campaign:
         self.fixture, self.trace, self.stimuli, self.args = fixture, trace, stimuli, args
         self.manifest = Manifest(args.out, fixture.nonce)
         self.file = None
-        self.instance = None
+        self.instance = self.channel = None
 
     def save_batch(self, name, mode, stimulus, clock, actions, stopped, linux, problems, loss):
         header, histogram, records, lost = stopped
@@ -481,19 +493,22 @@ class Campaign:
               f"trace_loss={loss or '-'}", flush=True)
 
     def identify(self):
-        """The RP1 SCMI instance: the one that carries a RATE_GET of RP1's sys clock."""
+        """The RP1 SCMI instance and its command channel: the ones that carry a RATE_GET of RP1's
+        sys clock."""
         self.trace.begin()
         self.stimuli.rate_get("sys")
         commands, _, _ = self.trace.end()
-        ids = {t["instance"] for t in commands if (t["pt"], t["msg"]) == (CLOCK_PROTOCOL, RATE_GET)
+        ids = {(t["instance"], t["ch"]) for t in commands if (t["pt"], t["msg"]) == (CLOCK_PROTOCOL, RATE_GET)
                and t["instance"] is not None}
         if len(ids) != 1:
-            raise RuntimeError(f"cannot identify the RP1 SCMI instance: {ids}")
-        instance = ids.pop()
-        known = self.manifest.data.get("instance")
-        if known is not None and known != instance:
-            raise RuntimeError(f"RP1 SCMI instance {instance}, earlier runs {known}")
-        self.manifest.data["instance"] = self.instance = instance
+            raise RuntimeError(f"cannot identify the RP1 SCMI instance and channel: {ids}")
+        instance, channel = ids.pop()
+        for key, value in (("instance", instance), ("channel", channel)):
+            known = self.manifest.data.get(key)
+            if known is not None and known != value:
+                raise RuntimeError(f"RP1 SCMI {key} {value}, earlier runs {known}")
+        self.manifest.data.update(instance=instance, channel=channel)
+        self.instance, self.channel = instance, channel
 
     def batch(self, mode, stimulus, clock, action):
         limit = self.fixture.capacity - SLACK
@@ -509,7 +524,7 @@ class Campaign:
             # Every action returned, so its commands completed; the sampler stops after them.
             stopped = self.fixture.stop()
             commands, problems, loss = self.trace.end()
-            linux = ours(commands, self.instance)
+            linux = ours(commands, self.instance, self.channel)
             self.save_batch(f"batch-{stopped[0][W_BATCH]:04}", mode, stimulus, clock, actions, stopped, linux,
                             problems, loss)
         return linux

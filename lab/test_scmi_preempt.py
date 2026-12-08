@@ -272,11 +272,68 @@ class Report(unittest.TestCase):
             find(batches, "wrapped")["records"][2][a.EVIDENCE] += 1 << 16
         self.mutate(change, "unattributed=1", status=3)
 
-    def test_direct_evidence_advance_is_attributed_by_trace(self):
+    def test_direct_needs_firmware_header(self):
+        """Direct mode: an interval whose header read is not evidence is tied to the command by
+        the trace alone, so it is not published."""
         def change(batches):
             find(batches)["records"][2][a.EVIDENCE] += 1 << 16
-        out = self.mutate(change, "result=OK", status=0)
-        self.assertIn("attributed=firmware+trace+trace", out)
+        out = self.mutate(change, "unattributed=1", status=3)
+        self.assertNotIn("attributed=firmware+trace+trace", out)
+
+    def test_direct_needs_stable_header(self):
+        def change(batches):
+            find(batches)["records"][2][a.INFO] &= ~a.STABLE
+        self.mutate(change, "unattributed=1", status=3)
+
+    # An empty batch that is rejected still prevents OK (a183 finding 2).
+    @staticmethod
+    def empty_batch(batches):
+        first = a.count(batches[-1]["header"][a.REQUESTS_LAST])
+        header, hist, records, _ = make_batch(len(batches), "thread", [], first)
+        batch = {"name": f"batch-{len(batches):04}", "mode": "thread", "stimulus": "rate-get", "clock": "sys",
+                 "actions": 0, "header": header, "histogram": hist, "records": records, "lost": 0, "linux": [],
+                 "trace_problems": [], "trace_loss": None}
+        batches.append(batch)
+        return batch
+
+    def test_empty_batch_is_harmless(self):
+        self.mutate(self.empty_batch, "rejected_batches=0", status=0)
+
+    def test_empty_batch_irq53_rejected(self):
+        out = self.mutate(lambda batches: self.empty_batch(batches)["header"].__setitem__(a.ENTRIES53, 1),
+                          "rejected_batches=1", status=3)
+        self.assertIn("rejected_batch=0", out)
+        self.assertIn("SCMI_PREEMPT_MISSING 1 rejected batches", out)
+
+    def test_empty_batch_orphan_trace_rejected(self):
+        def change(batches):
+            self.empty_batch(batches)["trace_problems"] = ["end of transfer id 99 without a begin"]
+        out = self.mutate(change, "rejected_batches=1", status=3)
+        self.assertIn("trace_unpaired=0", out)
+
+    # The command channel (a183 finding 3).
+    def test_foreign_channel(self):
+        def change(batches):
+            find(batches)["linux"][4]["ch"] = 0x13
+        self.mutate(change, "trace_unpaired=55", status=3, meta_change=lambda meta: meta.__setitem__("channel", 0x14))
+
+    def test_two_channels_without_manifest(self):
+        def change(batches):
+            find(batches)["linux"][4]["ch"] = 0x13
+        self.mutate(change, "the RP1 SCMI instance and channel are not known", status=1)
+
+    def test_channel_from_manifest(self):
+        out = self.mutate(lambda batches: None, "result=OK", status=0,
+                          meta_change=lambda meta: meta.__setitem__("channel", 0x14))
+        self.assertIn("SCMI_PREEMPT_TRACE instance=0 channel=0x14 source=manifest", out)
+
+    def test_channel_inferred(self):
+        out = self.mutate(lambda batches: None, "result=OK", status=0)
+        self.assertIn("SCMI_PREEMPT_TRACE instance=0 channel=0x14 source=inferred", out)
+
+    def test_manifest_channel_differs(self):
+        self.mutate(lambda batches: None, "trace_unpaired=", status=3,
+                    meta_change=lambda meta: meta.__setitem__("channel", 0x13))
 
     def test_entry_in_acknowledgement_edge(self):
         def change(batches):
@@ -611,13 +668,29 @@ class Trace(unittest.TestCase):
         return f"  p-1 [001] ..... 1.0: scmi_xfer_begin: pt=14 msg_id={msg:02X} seq={seq:04X} transfer_id={tid:X} poll=0\n"
 
     @staticmethod
-    def cmnd(seq, payload_hex, instance=0, msg=6):
-        return (f"  p-1 [002] ..... 1.0: scmi_msg_dump: id={instance} ch=14 pt=14 t=CMND msg_id={msg:02X} seq={seq:04X} "
+    def cmnd(seq, payload_hex, instance=0, msg=6, ch=0x14):
+        return (f"  p-1 [002] ..... 1.0: scmi_msg_dump: id={instance} ch={ch:x} pt=14 t=CMND msg_id={msg:02X} seq={seq:04X} "
                 f"s=0 pyld={payload_hex}\n")
 
     @staticmethod
     def end(seq, tid, s=0, msg=6):
         return f"  p-1 [001] ..... 1.0: scmi_xfer_end: pt=14 msg_id={msg:02X} seq={seq:04X} transfer_id={tid:X} s={s}\n"
+
+    def test_foreign_channel_on_our_instance(self):
+        text = (self.HEAD + self.begin(1, 0x10) + self.cmnd(1, "02000000") + self.end(1, 0x10)
+                + self.begin(2, 0x11) + self.cmnd(2, "02000000", ch=0x13) + self.end(2, 0x11))
+        commands, problems = collect.transfers(text)
+        self.assertEqual(problems, [])
+        mine = collect.ours(commands, 0, 0x14)
+        self.assertEqual([t["problem"] is None for t in mine], [True, False])
+        self.assertIn("channel 0x13", mine[1]["problem"])
+
+    def test_end_header_differs(self):
+        """The right transfer id, but the END names another message and sequence."""
+        text = self.HEAD + self.begin(1, 0x10) + self.cmnd(1, "02000000") + self.end(3, 0x10, msg=7)
+        commands, problems = collect.transfers(text)
+        self.assertEqual(problems, [])
+        self.assertIn("end of transfer id 10 has pt=14 msg=07 seq=0003", commands[0]["problem"])
 
     def test_send_order(self):
         """BEGIN 1, BEGIN 2, but 2 sends first: the commands come in CMND order."""
@@ -633,13 +706,13 @@ class Trace(unittest.TestCase):
         text = (self.HEAD + self.begin(5, 0x10) + self.begin(5, 0x20) + self.cmnd(5, "02000000", instance=0)
                 + self.cmnd(5, "02000000", instance=1) + self.end(5, 0x10) + self.end(5, 0x20))
         commands, _ = collect.transfers(text)
-        mine = collect.ours(commands, 0)
+        mine = collect.ours(commands, 0, 0x14)
         self.assertTrue(mine and all(t["problem"] for t in mine))
 
     def test_other_instance_dropped(self):
         text = self.HEAD + self.begin(5, 0x20) + self.cmnd(5, "02000000", instance=1) + self.end(5, 0x20)
         commands, problems = collect.transfers(text)
-        self.assertEqual(collect.ours(commands, 0), [])
+        self.assertEqual(collect.ours(commands, 0, 0x14), [])
         self.assertEqual(problems, [])
 
     def test_orphans(self):

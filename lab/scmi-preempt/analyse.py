@@ -20,17 +20,22 @@ end events belong together, with a successful response, and with quiet-pass base
 classes it spans. Its identity (clock, direction) is the wrapper's capture of the request in
 `wrapped` mode (a trace payload that disagrees is counted as trace_payload_mismatch, for
 information) and the trace's request payload otherwise, where a payload that is not the
-stimulus's request leaves the sample unattributed. Held off = raw interval - the sum of the median quiet passes of the passes it spans
-(its first pass's class, then steady passes and the pass after any poll inside); the resolution
-is k passes, so rows are split by k (`spans=`): quote spans=1; spans>=2 samples serve
-completeness. In `wrapped` mode the
+stimulus's request leaves the sample unattributed; outside `wrapped` mode the firmware's own
+stable header must also match the command, or the sample is unattributed. Held off = raw
+interval - the sum of the median quiet passes of the passes it spans (its first pass's class,
+then steady passes and the pass after any poll inside). The sampling cadence is one quiet pass
+of the class, which differs per class (`SCMI_PREEMPT_BASELINE`; `baseline_n=` counts a row's
+samples per baseline composition), and k passes for a spanned interval, so rows are split by k
+(`spans=`): quote spans=1; spans>=2 samples serve completeness. The checks certify the
+accounting and the attribution of every entry, not an error bound on the subtraction: extra
+time in an interrupted pass stays in its sample. In `wrapped` mode the
 calibrated span = raw span - the stamp cost (an empty shared-SRAM call between two stamps) and
 outside = held off - calibrated span. Rows print each of these inputs. The firmware's SCMI header
 counts as evidence only when no IRQ57 ran between the end stamp and its read; `wrapped` samples
 need it for the wrapper's span.
 
-Exit status: 0 OK: no sanity check failed, every IRQ57 entry of every measured window is a
-sample (boot included), every planned stage finished and its targets have the planned number of
+Exit status: 0 OK: no sanity check failed, no batch was rejected (even one without entries),
+every IRQ57 entry of every measured window is a sample (boot included), every planned stage finished and its targets have the planned number of
 samples, the i2s rate was restored, the fixture finished and the UART log matches. 1: a sanity
 check failed. 3 INCOMPLETE: anything else; the rows are still printed, with the counts of every
 exclusion category on the REPORT line.
@@ -201,6 +206,8 @@ class Tally:
         self.boot_errors = 0
         # Informational: the trace's request payload disagreed with the wrapper's capture.
         self.payload_mismatch = 0
+        # Batches rejected as a whole, counted apart from their entries: an empty one counts too.
+        self.rejected_batches = 0
 
     def exclude(self, category, n=1):
         self.categories[category] += n
@@ -355,8 +362,9 @@ def describe_args(name, arg0, arg1):
     return name, None, "-"
 
 
-def check_batch(batch, nonce, baselines, tally, samples):
-    """Pairs records with the trace and appends the samples."""
+def check_batch(batch, nonce, baselines, tally, samples, trace_id=None):
+    """Pairs records with the trace and appends the samples. trace_id: the RP1 SCMI instance and
+    command channel the collector identified."""
     name, mode, h = batch["name"], batch["mode"], batch["header"]
     need = lambda ok, text: tally.need(ok, f"{name}: {text}")
     requests, _, rejected = check_header(batch, nonce, tally)
@@ -365,10 +373,14 @@ def check_batch(batch, nonce, baselines, tally, samples):
     grouped = groups(batch, tally)
     if rejected:
         tally.exclude("rejected_batch", requests)
+        tally.rejected_batches += 1
         print(f"SCMI_PREEMPT_REJECTED {name} {rejected}")
         return
     unpaired = batch.get("trace_problems") or [t["problem"] for t in linux if t.get("problem")]
+    unpaired += [f"command on instance {t.get('instance')} channel {t.get('ch')}" for t in linux
+                 if not t.get("problem") and (t.get("instance"), t.get("ch")) != trace_id]
     if unpaired:
+        tally.rejected_batches += 1
         # Without a clean send order no command can be tied to an interval.
         tally.exclude("trace_unpaired", requests)
         print(f"SCMI_PREEMPT_REJECTED {name} trace events that do not pair: {unpaired[:3]}")
@@ -420,6 +432,10 @@ def check_batch(batch, nonce, baselines, tally, samples):
             if traced != identity:
                 tally.payload_mismatch += 1
         else:
+            if not (own and r[INFO] & STABLE):
+                # Only the trace would tie this interval to the command: not published.
+                tally.exclude("unattributed")
+                continue
             identity = traced
             if identity != expected:
                 # Only the trace names the clock here, and its payload is not this stimulus's
@@ -439,7 +455,7 @@ def check_batch(batch, nonce, baselines, tally, samples):
         samples.append({
             "mode": mode, "kind": message, "clock": clock, "dir": direction, "gap": r[GAP],
             "base": base, "span": r[SPAN] if mode == "wrapped" else None, "stamp": h[STAMP_MIN],
-            "by": "firmware+trace" if own and r[INFO] & STABLE else "trace", "status": "ok",
+            "by": "firmware+trace" if own and r[INFO] & STABLE else "wrapper+trace", "status": "ok",
         })
 
 
@@ -452,6 +468,7 @@ def check_boot(batch, nonce, baselines, tally, samples):
           f"window={requests} after_window={h[REQUESTS_AFTER] - count(h[REQUESTS_LAST])}")
     if rejected:
         tally.exclude("rejected_batch", requests)
+        tally.rejected_batches += 1
         print(f"SCMI_PREEMPT_REJECTED boot {rejected}")
         return
     for i, (group, n) in enumerate(grouped):
@@ -479,6 +496,20 @@ def check_boot(batch, nonce, baselines, tally, samples):
         samples.append({"mode": "boot", "kind": kind(pt, msg), "clock": "-", "dir": "-", "gap": r[GAP],
                         "base": base, "span": None, "stamp": 0, "by": "firmware",
                         "status": "ok" if r[STATUS] == 0 else f"{r[STATUS]:#x}"})
+
+
+def trace_identity(meta, batches, tally):
+    """(instance, channel) of the RP1 SCMI commands. Runs before the collector recorded the
+    channel take the one channel their commands on the instance used."""
+    instance, channel, source = meta.get("instance"), meta.get("channel"), "manifest"
+    if channel is None:
+        seen = {t.get("ch") for b in batches for t in (b.get("linux") or [])
+                if t.get("instance") == instance and not t.get("problem")}
+        channel, source = (seen.pop(), "inferred") if len(seen) == 1 else (None, "unknown")
+    tally.need(instance is not None and channel is not None,
+               f"the RP1 SCMI instance and channel are not known: {instance}, {channel}")
+    print(f"SCMI_PREEMPT_TRACE instance={instance} channel={channel if channel is None else hex(channel)} source={source}")
+    return instance, channel
 
 
 def check_uart(text, meta, batches, tally):
@@ -545,11 +576,12 @@ def report(batches, meta, uart=None):
     baselines = Baselines()
     for batch in batches:
         baselines.add(batch["mode"], batch["header"], batch["histogram"])
+    trace_id = trace_identity(meta, batches, tally)
     for batch in batches:
         if batch["mode"] == "boot":
             check_boot(batch, nonce, baselines, tally, samples)
         else:
-            check_batch(batch, nonce, baselines, tally, samples)
+            check_batch(batch, nonce, baselines, tally, samples, trace_id)
     if uart is None:
         tally.missing.append("no UART log")
     else:
@@ -576,11 +608,12 @@ def report(batches, meta, uart=None):
         held = [s["gap"] - s["base"]["cycles"] for s in group]
         spread = sorted({s["base"]["spread"] for s in group})
         used = ",".join(sorted({s["base"]["text"] for s in group}))
+        uses = ",".join(f"{sum(s['base']['text'] == t for s in group)}@{t}" for t in sorted({s["base"]["text"] for s in group}))
         lo, p50, p99, hi = summary(held)
         text = (f"SCMI_PREEMPT_ROW mode={mode} kind={message} clock={clock} dir={direction} status={status} spans={k} n={len(group)} "
                 f"held_ns_min={ns(lo)} held_ns_p50={ns(p50)} held_ns_p99={ns(p99)} held_ns_max={ns(hi)} "
                 f"raw_cyc_min={min(raw)} raw_cyc_p50={percentile(raw, 0.5)} raw_cyc_max={max(raw)} "
-                f"baseline_cyc={used} baseline_spread_cyc={spread[-1]} attributed={'+'.join(sorted({s['by'] for s in group}))}")
+                f"baseline_cyc={used} baseline_n={uses} baseline_spread_cyc={spread[-1]} attributed={'+'.join(sorted({s['by'] for s in group}))}")
         text += " clock_source=" + {"boot": "none", "wrapped": "wrapper"}.get(mode, "trace-payload")
         if mode == "wrapped":
             span = [s["span"] for s in group]
@@ -597,6 +630,8 @@ def report(batches, meta, uart=None):
         n = sum(len(group) for row, group in rows.items() if row[:5] == key)
         if n < target["n"]:
             tally.missing.append(f"{'/'.join(key[:4])} n={n} want={target['n']}")
+    if tally.rejected_batches:
+        tally.missing.append(f"{tally.rejected_batches} rejected batches")
     excluded = sum(tally.categories.values())
     if excluded:
         tally.missing.append("excluded IRQ57 entries: " + " ".join(f"{k}={v}" for k, v in tally.categories.items() if v))
@@ -607,6 +642,7 @@ def report(batches, meta, uart=None):
     result, status = ("SANITY_FAIL", 1) if tally.problems else ("INCOMPLETE", 3) if tally.missing else ("OK", 0)
     print(f"SCMI_PREEMPT_REPORT result={result} batches={len(batches)} rows={len(rows)} samples={len(samples)} "
           + " ".join(f"{k}={v}" for k, v in tally.categories.items())
+          + f" rejected_batches={tally.rejected_batches}"
           + f" boot_error_status={tally.boot_errors} trace_payload_mismatch={tally.payload_mismatch} problems={len(tally.problems)} missing={len(tally.missing)} scope=diagnostic")
     return status
 

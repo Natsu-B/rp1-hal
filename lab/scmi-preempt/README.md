@@ -53,11 +53,14 @@ are in [SCMI preemption evidence](../../docs/evidence/scmi-preempt.md).
 The product crates have no measurement code. The `thread` and `handler` modes add nothing to IRQ57;
 the IRQ53 counter adds one increment to the PCIe doorbell handler.
 
-Resolution: one quiet pass of the class for k = 1, k passes for a spanned interval. The common
-path of a pass is 27 instructions (four entry-word loads, two of them from shared SRAM, the
-SysTick load and a histogram increment; STATIC). HW 2026-12-08: steady 48 cycles (240 ns), after
-a record push 320–352, after a poll 80. The `SCMI_PREEMPT_BASELINE` lines report the measured
-length per class.
+Sampling cadence: one quiet pass of the sample's class for k = 1, k passes for a spanned
+interval. The common path of a pass is 27 instructions (four entry-word loads, two of them from
+shared SRAM, the SysTick load and a histogram increment; STATIC). HW 2026-12-08: steady 48
+cycles (240 ns), after a poll 80 (400 ns), after a record push 320–352. The
+`SCMI_PREEMPT_BASELINE` lines report the measured length per class, and `baseline_n` on each row
+how many of its samples used each baseline. The cadence is not an error bound: the checks
+certify that every entry is accounted for and attributed, while time that an interrupted pass
+spends beyond its quiet length stays in the sample.
 
 ## Stimuli (Linux, user space and DT overlays only)
 
@@ -109,27 +112,34 @@ measuring), each stage's outcome, the restore outcome and whether the fixture fi
 - `SCMI_PREEMPT_ROW mode= kind= clock= dir= status= spans= n=`: held off = raw interval − the
   sum of the quiet p50s of the passes it spans (its first pass's class, then `steady`, and
   `after-poll` for a pass after a poll inside), as min/p50/p99/max in ns; the raw interval in
-  cycles; `baseline_cyc` (the composition, e.g. `after-record:348+steady:48`, `steady:48x2`) and
-  the summed spread; how it was attributed (`firmware+trace`, or `trace` when the firmware's
-  header was not evidence); where the clock came from (`wrapper`, `trace-payload`, or `none` for
-  `boot`). Rows are split by `spans`: quote `spans=1`, whose resolution is one pass; `spans>=2`
-  rows (resolution k passes) are there for completeness. `wrapped` adds `stamp_cyc`, the raw span, the calibrated span (raw − stamp) and the
+  cycles; `baseline_cyc` (the composition, e.g. `after-record:348+steady:48`, `steady:48x2`),
+  `baseline_n` (samples per composition, e.g. `2@after-poll:80,906@steady:48`) and the summed
+  spread; how it was attributed (`firmware+trace`; `wrapper+trace` for a `wrapped` sample whose header read was not stable; `firmware` for `boot`); where the clock
+  came from (`wrapper`, `trace-payload`, or `none` for `boot`). Rows are split by `spans`: quote
+  `spans=1`, whose cadence is one pass of its class; `spans>=2` rows (k passes) are there for
+  completeness. `wrapped` adds `stamp_cyc`, the raw span, the calibrated span (raw − stamp) and the
   time outside it (held off − calibrated span), so every subtraction can be redone from the line.
 - `SCMI_PREEMPT_BOOT`: requests before the boot window, in it and after it.
+- `SCMI_PREEMPT_TRACE instance= channel= source=`: the RP1 SCMI instance and command channel
+  Linux's commands must be on (from the manifest; runs that predate the recorded channel use
+  the one channel their commands on the instance used, `source=inferred`).
 - `SCMI_PREEMPT_REPORT result=OK|SANITY_FAIL|INCOMPLETE` (exit 0, 1, 3) with the count of IRQ57
-  entries in every exclusion category.
+  entries in every exclusion category and the number of rejected batches.
 
 A sample is one record with both boundaries certified and exactly one IRQ57 entry, not an edge,
-paired in send order (the order of Linux's CMND trace events on the RP1 SCMI instance, which the
-collector identifies first) with one of Linux's commands whose begin, command and end events
-belong together, with a successful response and baselines for the classes it spans. Its clock
+paired in send order (the order of Linux's CMND trace events on the RP1 SCMI instance and command
+channel, which the collector identifies first) with one of Linux's commands whose begin, command
+and end events belong together (the end's protocol, message and sequence as well as its transfer
+id), with a successful response and baselines for the classes it spans. Outside `wrapped` mode the
+firmware's own stable header must match the command's protocol, message and token; a match by
+the trace alone is `unattributed`. Its clock
 and direction are the wrapper's capture of the request in `wrapped` mode (captured before the
 handler ran; a trace payload that disagrees is counted as `trace_payload_mismatch`, for
 information — HW 2026-12: once in over 13,000 commands a RATE_GET's traced payload held the
 response) and the trace's request payload otherwise, where a payload that is not the stimulus's
 request leaves the sample `unattributed`.
 
-OK needs all of: no sanity failure; every IRQ57 entry of every window a sample (boot included;
+OK needs all of: no sanity failure; no rejected batch, even one without entries; every IRQ57 entry of every window a sample (boot included;
 at boot an error response is still a sample, shown with its status: HW 2026-12, two
 MESSAGE_ATTRIBUTES per boot answer status 0xffffffff, counted as `boot_error_status`); every planned stage done with its targets at the requested count; the i2s rate
 restored; the fixture finished; the UART log's READY, END and every BATCH line matching.
@@ -138,7 +148,8 @@ entries in one interval), `ambiguous` (records joined by an uncertified boundary
 writes none since it spans such stamps, so it is expected to be 0), `edge`,
 `unattributed` (no firmware evidence where it is needed, or a direct-mode payload that is not the
 stimulus's request), `error`, `no_baseline`,
-`trace_unpaired` (trace events that do not pair; the whole batch), `rejected_batch` (IRQ53,
+`trace_unpaired` (trace events that do not pair, or a command on another channel of the RP1
+instance; the whole batch), `rejected_batch` (IRQ53,
 duplicate or spurious entries, or entries outside the window), `outside_window`, `irq53`. A quiet
 pass at least as long as the mode's shortest sample is reported as an unexplained long pass.
 
