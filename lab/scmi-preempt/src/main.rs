@@ -5,9 +5,10 @@
 //! before and right after it, the product's published SCMI word (request count in the high half,
 //! rewritten by every IRQ57 entry) plus the lab's IRQ53 entry count. When the two reads agree, no
 //! interrupt ran across the stamp and the counts at the stamp are exact (a certified boundary).
-//! A pass gets a record if and only if the entry word moved anywhere from the read before its
-//! first stamp to the read after its second; every other pass, whatever its length, counts in its
-//! class's histogram. Whether an interval is recorded therefore never depends on its duration:
+//! A stamp whose two reads differ is no boundary: an entry ran across it, and the interval goes
+//! on to the next certified stamp, spanning several passes (the record says how many). An
+//! interval is recorded if and only if the entry word moved between its two certified
+//! boundaries; every other pass, whatever its length, counts in its class's histogram. Whether an interval is recorded therefore never depends on its duration:
 //! a pass that holds a record push is a quiet pass of the after-record class, measured like any
 //! other. Every entry lies inside recorded boundaries, and the entries of an interval between
 //! two certified boundaries are exact. The command poll also lies inside the next interval and
@@ -126,9 +127,18 @@ fn shmem(word: usize) -> u32 {
 /// The entry word of a boundary: the product's published SCMI word (`Serving` with the request
 /// count, saturating at 0xffff, in the high half; IRQ57 rewrites it on every entry) plus the lab's
 /// IRQ53 entry count, which only the low half carries while it stays below the state bits' room.
+/// This order (published word first) is the one for the read after a stamp.
 #[inline(always)]
 fn entries() -> u32 {
     (unsafe { PLAT_SCMI.read_volatile() }).wrapping_add(ENTRIES53.load(Relaxed))
+}
+
+/// The entry word for the read before a stamp: the published word last, so that its two reads
+/// around a stamp lie as close to it as the order allows (IRQ53 is rare).
+#[inline(always)]
+fn entries_before() -> u32 {
+    let entries53 = ENTRIES53.load(Relaxed);
+    (unsafe { PLAT_SCMI.read_volatile() }).wrapping_add(entries53)
 }
 
 #[inline(always)]
@@ -201,7 +211,8 @@ mod shared {
     const MAGIC: u32 = u32::from_le_bytes(*b"SPRE");
     const VERSION: u32 = 3;
     pub const RECORDS: usize = 256;
-    /// interval, end stamp, info (class | STABLE | EDGE), the entry word before and after the
+    /// interval, end stamp, info (first pass's class | STABLE | EDGE | passes spanned << 8 |
+    /// polls inside after the first pass << 16), the entry word before and after the
     /// start stamp and before and after the end stamp, the entry word after the evidence reads, SCMI header and response status, wrapped call span, the wrapper's request
     /// header and first two arguments. The evidence belongs to the interval's last IRQ57 entry
     /// when the end boundary is certified and the word after the evidence equals it.
@@ -322,25 +333,28 @@ fn sample() {
     record(
         pass,
         previous,
-        EDGE,
+        EDGE | 1 << 8,
         [first, first, acknowledged, acknowledged],
     );
     gaps = gaps.wrapping_add(1);
-    let (mut last_before, mut last_after) = (acknowledged, acknowledged);
-    // The class of the running interval is the histogram it counts in.
+    // The entry word at the last certified boundary, where the open interval starts, and how
+    // many passes and polls the open interval holds.
+    let mut last = acknowledged;
+    let (mut span, mut polls_inside) = (1u32, 0u32);
+    // The class of the open interval's first pass is the histogram it counts in.
     let class_of = |bins: *mut u32| ((bins as usize - histogram as usize) / (4 * BINS)) as u32;
     let mut bins = unsafe { histogram.add(AFTER_RECORD as usize * BINS) };
     let mut stop = false;
     while !stop {
         for _ in 0..POLL_PASSES {
-            let before = entries();
+            let before = entries_before();
             let now = cycle();
             let after = entries();
             let pass = now.wrapping_sub(previous) & MASK;
-            previous = now;
-            if after == last_before {
-                // No entry anywhere around this pass (so before, after and last_before are one
-                // value): a quiet pass of its class, whatever its length.
+            if after == last {
+                // No entry anywhere around this pass (so before, after and last are one value):
+                // a quiet pass of its class, whatever its length.
+                previous = now;
                 let bin = (pass >> BIN_SHIFT) as usize;
                 if bin < BINS {
                     unsafe {
@@ -351,37 +365,42 @@ fn sample() {
                     overflow(class_of(bins), pass);
                 }
                 bins = steady;
+            } else if before != after {
+                // An entry across this stamp: not a boundary. The interval goes on to the next
+                // stamp, which closes it if it is certified.
+                span += 1;
             } else {
-                record(
-                    pass,
-                    now,
-                    class_of(bins),
-                    [last_before, last_after, before, after],
-                );
+                // A certified boundary after entries: the interval since the last certified
+                // boundary, `span` passes long, with an exact entry count.
+                previous = now;
+                let info = class_of(bins) | span.min(0xff) << 8 | polls_inside.min(0xff) << 16;
+                record(pass, now, info, [last, last, before, after]);
                 gaps = gaps.wrapping_add(1);
                 bins = unsafe { histogram.add(AFTER_RECORD as usize * BINS) };
-                (last_before, last_after) = (before, after);
+                last = after;
+                (span, polls_inside) = (1, 0);
             }
         }
         polls = polls.wrapping_add(1);
         stop = command() == STOP;
-        bins = unsafe { histogram.add((class_of(bins) | AFTER_POLL) as usize * BINS) };
+        if span > 1 {
+            // The open interval's next pass holds this poll.
+            polls_inside += 1;
+        } else {
+            bins = unsafe { histogram.add((class_of(bins) | AFTER_POLL) as usize * BINS) };
+        }
     }
     // The last interval, holding the poll that saw STOP, ends at a masked boundary. An edge.
     mask();
-    let last = entries();
+    let end = entries();
     let now = cycle();
     let wraps = WRAP_ENTRIES.load(Relaxed);
     unmask();
     let pass = now.wrapping_sub(previous) & MASK;
-    record(
-        pass,
-        now,
-        class_of(bins) | EDGE,
-        [last_before, last_after, last, last],
-    );
+    let info = class_of(bins) | EDGE | span.min(0xff) << 8 | polls_inside.min(0xff) << 16;
+    record(pass, now, info, [last, last, end, end]);
     gaps = gaps.wrapping_add(1);
-    SHARED.set(word::REQUESTS_LAST, last);
+    SHARED.set(word::REQUESTS_LAST, end);
     SHARED.set(word::WRAP_ENTRIES, wraps.wrapping_sub(wraps_first));
     SHARED.set(word::POLLS, polls);
     SHARED.set(word::GAPS, gaps);
@@ -404,7 +423,7 @@ fn overflow(class: u32, pass: u32) {
 /// after and the header reads the same twice: Linux clears FREE before it writes the next
 /// request. The published word read after them says whether an IRQ57 ran since the end stamp.
 #[inline(always)]
-fn record(pass: u32, now: u32, class: u32, boundaries: [u32; 4]) {
+fn record(pass: u32, now: u32, info: u32, boundaries: [u32; 4]) {
     let free = shmem(SHMEM_STATUS);
     let header = shmem(SHMEM_HEADER);
     let status = shmem(SHMEM_PAYLOAD);
@@ -420,7 +439,7 @@ fn record(pass: u32, now: u32, class: u32, boundaries: [u32; 4]) {
     SHARED.ring.push([
         pass,
         now,
-        class | if stable { STABLE } else { 0 },
+        info | if stable { STABLE } else { 0 },
         start_before,
         start_after,
         end_before,

@@ -66,7 +66,7 @@ def make_batch(sequence, mode, messages, first):
         h = header_word(message, token, protocol)
         args = (words + [0xFFFF_FFFF] * 2)[:2]
         end = (stamp + gap) & a.MASK24
-        records.append([gap, end, 0 | a.STABLE, word(n), word(n), word(n + 1), word(n + 1), word(n + 1), h, status,
+        records.append([gap, end, 1 << 8 | a.STABLE, word(n), word(n), word(n + 1), word(n + 1), word(n + 1), h, status,
                         body(name) + STAMP if wrapped else 0, h if wrapped else 0,
                         args[0] if wrapped else 0, args[1] if wrapped else 0])
         stamp, n = end, n + 1
@@ -204,7 +204,8 @@ class Report(unittest.TestCase):
         self.assertEqual(r["held_ns_min"], str(round((1000 + STAMP + 60) * 5)))
         self.assertEqual(r["span_ns_min"], str(1000 * 5))
         self.assertEqual(r["outside_span_ns_min"], str((STAMP + 60) * 5))
-        self.assertEqual(r["clock_source"], "trace-payload")
+        self.assertEqual(r["clock_source"], "wrapper")
+        self.assertEqual(rows["thread", "RATE_GET", "sys", "-"]["clock_source"], "trace-payload")
         self.assertEqual(r["baseline_spread_cyc"], "0")
         self.assertEqual(rows["thread", "RATE_GET", "sys", "-"]["held_ns_p50"], str(1000 * 5))
         self.assertEqual(rows["handler", "CONFIG_SET", "uart", "on"]["n"], "110")
@@ -377,9 +378,31 @@ class Report(unittest.TestCase):
         self.mutate(lambda batches: find(batches)["linux"].pop(), "Linux traced 54 commands")
 
     def test_foreign_clock(self):
+        """Direct mode: only the trace names the clock, and it is not the stimulus's."""
         def change(batches):
             find(batches)["linux"][7]["payload"] = payload("RATE_GET", a.CLOCK_IDS["eth"])
-        self.mutate(change, "first difference at 7")
+        out = self.mutate(change, "unattributed=1", status=3)
+        self.assertNotIn("clock=eth", out)
+
+    def test_foreign_kind(self):
+        def change(batches):
+            find(batches)["linux"][7]["msg"] = 7
+        self.mutate(change, "kinds are not 55 x")
+
+    def test_payload_race_wrapped(self):
+        """a179 boot 2: a RATE_GET's traced CMND payload held the rate just set (6,250,000);
+        the wrapper's certified capture says clock 11. The capture counts."""
+        def change(batches):
+            b = find(batches, "wrapped", "rate-set")
+            b["linux"][1]["payload"] = "105e5f00"
+        out = self.mutate(change, "trace_payload_mismatch=1", status=0)
+        self.assertNotIn("id6250000", out)
+
+    def test_payload_race_direct(self):
+        def change(batches):
+            find(batches, "thread", "rate-set")["linux"][1]["payload"] = "105e5f00"
+        out = self.mutate(change, "unattributed=1", status=3)
+        self.assertNotIn("id6250000", out)
 
     def test_trace_problem_rejects_pairing(self):
         def change(batches):
@@ -398,7 +421,58 @@ class Report(unittest.TestCase):
     def test_wrapper_direction(self):
         def change(batches):
             find(batches, "wrapped", "config")["records"][1][a.WRAP_ARG1] = 0
-        self.mutate(change, "group 1: wrapper arguments")
+        self.mutate(change, "group 1: the wrapper captured ('CONFIG_SET', 'uart', 'off')")
+
+    # Round 4: an uncertified stamp is no boundary; the interval spans k passes.
+    @staticmethod
+    def span(batch, index, k, polls=0, entries=1, irq=None):
+        """Makes record `index` span k passes (a179: the entry ran across a skipped stamp) and
+        hold `entries` entries; its gap grows by the extra passes."""
+        r = batch["records"][index]
+        r[a.INFO] = (r[a.INFO] & 0xFF) | k << 8 | polls << 16
+        r[a.GAP] += (k - 1 - polls) * STEADY + polls * AFTER_POLL
+        r[a.END] = (r[a.END] + (k - 1 - polls) * STEADY + polls * AFTER_POLL) & a.MASK24
+        return r
+
+    def test_a179_entry_before_skipped_stamp(self):
+        """a179 case A: IRQ between the before-read and the stamp; old format: a 1,120-1,260
+        cycle record with an uncertified end, then a push pass. Now one record over 2 passes."""
+        out = self.mutate(lambda batches: self.span(find(batches), 1, 2), "result=OK", status=0)
+        rows = [labverify.fields(l) for l in out.splitlines() if l.startswith("SCMI_PREEMPT_ROW mode=thread kind=RATE_GET clock=sys")]
+        by_k = {r["spans"]: r for r in rows}
+        self.assertEqual(sorted(by_k), ["1", "2"])
+        self.assertEqual(by_k["2"]["n"], "1")
+        self.assertEqual(by_k["2"]["held_ns_p50"], by_k["1"]["held_ns_p50"])
+        self.assertEqual(by_k["2"]["baseline_cyc"], f"steady:{STEADY}x2")
+        self.assertEqual(by_k["2"]["raw_cyc_min"], str(2 * STEADY + 1000))
+
+    def test_a179_entry_after_stamp(self):
+        """a179 case B: IRQ between the stamp and the after-read (old format: a ~50-cycle record
+        and a long one). Now the same 2-pass record; its first pass after a record push."""
+        def change(batches):
+            r = self.span(find(batches), 2, 2)
+            r[a.INFO] |= a.AFTER_RECORD
+            r[a.GAP] += AFTER_RECORD - STEADY
+        out = self.mutate(change, "result=OK", status=0)
+        self.assertIn(f"baseline_cyc=after-record:{AFTER_RECORD}+steady:{STEADY}", out)
+
+    def test_span_with_poll(self):
+        out = self.mutate(lambda batches: self.span(find(batches), 1, 3, polls=1), "result=OK", status=0)
+        self.assertIn("spans=3 n=1", out)
+        self.assertIn(f"baseline_cyc=steady:{STEADY}x2+after-poll:{AFTER_POLL}", out)
+
+    def test_span_k3(self):
+        out = self.mutate(lambda batches: self.span(find(batches), 1, 3), "result=OK", status=0)
+        self.assertIn(f"baseline_cyc=steady:{STEADY}x3", out)
+
+    def test_two_entries_in_a_span(self):
+        def change(batches):
+            b = find(batches)
+            r1, r2 = b["records"][1], b["records"][2]
+            r1[a.END_BEFORE] = r1[a.END_AFTER] = r1[a.EVIDENCE] = r2[a.END_AFTER]
+            drop(b, 2)
+            self.span(b, 1, 2)
+        self.mutate(change, "merged=2", status=3)
 
     def test_wrapper_header(self):
         self.mutate(lambda batches: find(batches, "wrapped")["records"][2].__setitem__(a.WRAP_HEADER, 0),
@@ -849,10 +923,16 @@ class Overlay(unittest.TestCase):
         world.running = False
         world.kernel = ["boot line"]
         s = self.stimuli(world)
-        world.kernel += ["OF: ERROR: memory leak, expected refcount 1 instead of 2", "reg-fixed-voltage scmi-preempt-rate: probe of scmi-preempt-rate failed with error -12"]
+        world.kernel += [
+            "OF: ERROR: memory leak, expected refcount 1 instead of 2",
+            # a179, 6.12: the line the first pattern missed.
+            "reg-fixed-voltage scmi-preempt-rate: probe with driver reg-fixed-voltage failed with error -12",
+            "reg-fixed-voltage scmi-preempt-rate: probe of scmi-preempt-rate failed with error -12",
+            "reg-fixed-voltage other-node: probe with driver reg-fixed-voltage failed with error -12",
+        ]
         with contextlib.redirect_stdout(io.StringIO()):
             outcome = s.restore()
-        self.assertEqual(outcome["kernel"], {"of_leak": 1, "probe_fail": 1})
+        self.assertEqual(outcome["kernel"], {"of_leak": 1, "probe_fail": 2})
 
 
 class Layout(unittest.TestCase):

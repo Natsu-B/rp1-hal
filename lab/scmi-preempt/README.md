@@ -15,11 +15,18 @@ yet run.
   product's published SCMI word (request count in the high half; IRQ57 rewrites it on every
   entry) plus a lab count of IRQ53 entries. When both reads agree the boundary is certified: no
   interrupt ran across the stamp, and the counts at the stamp are exact.
-- A pass is recorded if and only if the entry word moved anywhere around it. Every other pass,
-  whatever its length, is a quiet pass and counts in the histogram of its class (4-cycle bins up
-  to 1,024 cycles, then an overflow count and the longest). So recording never depends on a
-  duration: a pass that holds a record push is an ordinary quiet pass of the `after-record` class,
-  and the push cannot cause another record.
+- A stamp whose two reads differ is no boundary: an interrupt ran across it. The interval does
+  not end there but runs on to the next certified stamp, so it spans k ≥ 2 passes, and the record
+  says k and how many command polls lie inside. Its entry count is exact and its duration is
+  measured between the same two certified stamps. (HW 2026-12, previous layout: about 28 % of
+  entries arrived inside the boundary reads; the reads of the published word now sit right next
+  to the stamp, which narrows that window without anything depending on it.)
+- An interval is recorded if and only if the entry word moved between its two boundaries. Every
+  other pass, whatever its length, is a quiet pass and counts in the histogram of its class
+  (4-cycle bins up to 1,024 cycles, then an overflow count and the longest). So recording never
+  depends on a duration: a pass that holds a record push is an ordinary quiet pass of the
+  `after-record` class, and the push cannot cause another record. The push follows the record's
+  closing stamp, so it lies in the next interval, never in the one it records.
 - Classes say what besides the loop lies between the two stamps: `steady`, `after-record` (a
   record push), `after-poll` (the command poll every 4,096 passes), both. Each class's quiet
   passes are its baseline.
@@ -45,10 +52,11 @@ yet run.
 The product crates have no measurement code. The `thread` and `handler` modes add nothing to IRQ57;
 the IRQ53 counter adds one increment to the PCIe doorbell handler.
 
-Resolution (STATIC): one quiet pass of the class. The common path of a pass is 29 instructions
-(four entry-word loads, two of them from shared SRAM, the SysTick load and a histogram increment);
-the second layout's took 28 cycles on hardware with fewer loads, the first's 7–20 cycles without
-a histogram. The `SCMI_PREEMPT_BASELINE` lines report the measured length per class.
+Resolution (STATIC): one quiet pass of the class for k = 1, k passes for a spanned interval. The
+common path of a pass is 27 instructions (four entry-word loads, two of them from shared SRAM, the
+SysTick load and a histogram increment); the third layout's 29 took 48 cycles on hardware (steady;
+after a record push 324–348, after a poll 72). The `SCMI_PREEMPT_BASELINE` lines report the
+measured length per class.
 
 ## Stimuli (Linux, user space and DT overlays only)
 
@@ -65,7 +73,8 @@ a histogram. The `SCMI_PREEMPT_BASELINE` lines report the measured length per cl
   must leave the live device tree. The rate before the first cycle is restored and read back at
   the end; that needs `rate-<hz>.dtbo` for it. `rate-50000000.dts` is that file for the rate seen
   on hardware (HW 2026-12: 50 MHz); any other initial rate is refused before measuring. Kernel log
-  lines matching `OF: ERROR: memory leak` or `probe of scmi-preempt-rate` are printed and counted.
+  lines matching `OF: ERROR: memory leak` or a failed probe of `scmi-preempt-rate` (`...: probe with
+  driver <driver> failed`, or the older `probe of scmi-preempt-rate failed`) are printed and counted.
 
 A generator CONFIG_SET (a CTRL write) has no clean on-demand trigger with the stock drivers; the
 `boot` batch shows the ones Linux sends while it starts, without their clock ID.
@@ -85,7 +94,9 @@ A generator CONFIG_SET (a CTRL write) has no clean on-demand trigger with the st
      each): successful commands to collect per mode and target (each clock, each CONFIG_SET
      direction). The same number is the reporting minimum.
    - `--modes`, `--clock` (repeatable; default `sys` and `eth`), `--pace-us` (default 300),
-     `--max-actions`, `--max-batches`.
+     `--max-actions` (per batch, not a total: each mode, stimulus and clock runs its own batches;
+     the overlay cycles of `rate-set` in all are set by `--rate-set-per-kind` per mode, plus one
+     restore), `--max-batches` (per stage).
 4. On the host: `analyse.py <dir> --uart <UART0 log>`.
 
 `<dir>/run.json` is the manifest: each run's planned stages and targets (written before
@@ -94,11 +105,14 @@ measuring), each stage's outcome, the restore outcome and whether the fixture fi
 ## Report
 
 - `SCMI_PREEMPT_BASELINE mode= class=`: the quiet-pass distribution (min, p50, p99, max, overflow).
-- `SCMI_PREEMPT_ROW mode= kind= clock= dir= status= n=`: held off = raw interval − its class's
-  quiet p50, as min/p50/p99/max in ns; the raw interval in cycles; `baseline_cyc` (the class
-  medians used) and their spread; how it was attributed (`firmware+trace`, or `trace` when the
-  firmware's header was not evidence); where the clock came from (`trace-payload`, or `none` for
-  `boot`). `wrapped` adds `stamp_cyc`, the raw span, the calibrated span (raw − stamp) and the
+- `SCMI_PREEMPT_ROW mode= kind= clock= dir= status= spans= n=`: held off = raw interval − the
+  sum of the quiet p50s of the passes it spans (its first pass's class, then `steady`, and
+  `after-poll` for a pass after a poll inside), as min/p50/p99/max in ns; the raw interval in
+  cycles; `baseline_cyc` (the composition, e.g. `after-record:348+steady:48`, `steady:48x2`) and
+  the summed spread; how it was attributed (`firmware+trace`, or `trace` when the firmware's
+  header was not evidence); where the clock came from (`wrapper`, `trace-payload`, or `none` for
+  `boot`). Rows are split by `spans`: quote `spans=1`, whose resolution is one pass; `spans>=2`
+  rows (resolution k passes) are there for completeness. `wrapped` adds `stamp_cyc`, the raw span, the calibrated span (raw − stamp) and the
   time outside it (held off − calibrated span), so every subtraction can be redone from the line.
 - `SCMI_PREEMPT_BOOT`: requests before the boot window, in it and after it.
 - `SCMI_PREEMPT_REPORT result=OK|SANITY_FAIL|INCOMPLETE` (exit 0, 1, 3) with the count of IRQ57
@@ -107,15 +121,22 @@ measuring), each stage's outcome, the restore outcome and whether the fixture fi
 A sample is one record with both boundaries certified and exactly one IRQ57 entry, not an edge,
 paired in send order (the order of Linux's CMND trace events on the RP1 SCMI instance, which the
 collector identifies first) with one of Linux's commands whose begin, command and end events
-belong together, with a successful response and a baseline for its class.
+belong together, with a successful response and baselines for the classes it spans. Its clock
+and direction are the wrapper's capture of the request in `wrapped` mode (captured before the
+handler ran; a trace payload that disagrees is counted as `trace_payload_mismatch`, for
+information — HW 2026-12: once in over 13,000 commands a RATE_GET's traced payload held the
+response) and the trace's request payload otherwise, where a payload that is not the stimulus's
+request leaves the sample `unattributed`.
 
 OK needs all of: no sanity failure; every IRQ57 entry of every window a sample (boot included;
-at boot an error response such as BASE_DISCOVER_AGENT's NOT_SUPPORTED is still a sample, shown
-with its status); every planned stage done with its targets at the requested count; the i2s rate
+at boot an error response is still a sample, shown with its status: HW 2026-12, two
+MESSAGE_ATTRIBUTES per boot answer status 0xffffffff, counted as `boot_error_status`); every planned stage done with its targets at the requested count; the i2s rate
 restored; the fixture finished; the UART log's READY, END and every BATCH line matching.
 Otherwise INCOMPLETE, with the rows still printed. Exclusion categories: `merged` (two or more
-entries in one interval), `ambiguous` (intervals joined by an uncertified boundary), `edge`,
-`unattributed` (no firmware evidence where it is needed), `error`, `no_baseline`,
+entries in one interval), `ambiguous` (records joined by an uncertified boundary; the firmware
+writes none since it spans such stamps, so it is expected to be 0), `edge`,
+`unattributed` (no firmware evidence where it is needed, or a direct-mode payload that is not the
+stimulus's request), `error`, `no_baseline`,
 `trace_unpaired` (trace events that do not pair; the whole batch), `rejected_batch` (IRQ53,
 duplicate or spurious entries, or entries outside the window), `outside_window`, `irq53`. A quiet
 pass at least as long as the mode's shortest sample is reported as an unexplained long pass.
@@ -124,9 +145,9 @@ Sanity checks (SANITY_FAIL): layout and nonce; edges first and last, holding the
 and last entry word; consecutive records' boundaries agree; a record whose entry word did not
 move (the firmware never records one); record groups hold the window's request count; no record
 lost; no trace loss (`LOST EVENTS`, entries in buffer ≠ written, per-CPU overrun); Linux's
-commands are the stimulus's sequence and as many as the requests; a firmware header that is
-evidence has the command's protocol, message and token and its status agrees; the wrapper's
-header and arguments match the request payload; wrapper entries = requests; no negative held-off
+commands are the stimulus's message sequence and as many as the requests; a firmware header that
+is evidence has the command's protocol, message and token and its status agrees; the wrapper's
+header matches the command and its captured arguments are the stimulus's request; wrapper entries = requests; no negative held-off
 time or calibrated span beyond it; 1 ms = 200,000 ± 200 cycles; batch sequences 0, 1, 2, … from
 the boot batch; one READY with the nonce and priorities 6 and 7.
 

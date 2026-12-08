@@ -5,16 +5,25 @@ A diagnostic: it prints numbers and applies sanity checks only.
 
 Boundaries. Every stamp of the sampler has an entry word read right before and right after it
 (the product's published SCMI word, request count in the high half, plus the lab's IRQ53 count);
-when the two agree the boundary is certified and the counts at the stamp are exact. The firmware
-records an interval if and only if the entry word moved around it; every other pass, whatever
-its length, is a quiet pass in its class's histogram (the baseline). Records joined by an
-uncertified boundary form one group whose total is exact but whose split is not (`ambiguous`).
+when the two agree the boundary is certified and the counts at the stamp are exact. A stamp whose
+reads differ is no boundary: the firmware extends the interval to the next certified stamp and
+records how many passes it spans (k). It records an interval if and only if the entry word moved
+between its boundaries; every other pass, whatever its length, is a quiet pass in its class's
+histogram (the baseline). Records joined by an uncertified boundary would form one group whose
+total is exact but whose split is not (`ambiguous`); the firmware no longer writes such records
+except at a batch edge.
 
 Samples. A sample is a single record, both boundaries certified, exactly one IRQ57 entry,
 not a batch edge (the RUNNING acknowledgement or the STOP poll), paired one-to-one, in send
 order, with one of Linux's traced commands on the RP1 SCMI instance, whose begin, command and
-end events belong together, with a successful response, and with a quiet-pass baseline of its
-own class. Held off = raw interval - the median quiet pass of that class; in `wrapped` mode the
+end events belong together, with a successful response, and with quiet-pass baselines for the
+classes it spans. Its identity (clock, direction) is the wrapper's capture of the request in
+`wrapped` mode (a trace payload that disagrees is counted as trace_payload_mismatch, for
+information) and the trace's request payload otherwise, where a payload that is not the
+stimulus's request leaves the sample unattributed. Held off = raw interval - the sum of the median quiet passes of the passes it spans
+(its first pass's class, then steady passes and the pass after any poll inside); the resolution
+is k passes, so rows are split by k (`spans=`): quote spans=1; spans>=2 samples serve
+completeness. In `wrapped` mode the
 calibrated span = raw span - the stamp cost (an empty shared-SRAM call between two stamps) and
 outside = held off - calibrated span. Rows print each of these inputs. The firmware's SCMI header
 counts as evidence only when no IRQ57 ran between the end stamp and its read; `wrapped` samples
@@ -190,6 +199,8 @@ class Tally:
         self.problems, self.missing = [], []
         self.categories = dict.fromkeys(CATEGORIES, 0)
         self.boot_errors = 0
+        # Informational: the trace's request payload disagreed with the wrapper's capture.
+        self.payload_mismatch = 0
 
     def exclude(self, category, n=1):
         self.categories[category] += n
@@ -284,10 +295,33 @@ def groups(batch, tally):
     return result
 
 
+def spans(r):
+    """(passes the interval spans, polls inside it after its first pass)."""
+    return max(1, (r[INFO] >> 8) & 0xFF), (r[INFO] >> 16) & 0xFF
+
+
+def baseline(baselines, mode, r):
+    """The quiet time of the passes an interval spans: its first pass's class, then steady
+    passes and the passes after a poll inside it. None if a class has no baseline."""
+    k, polls = spans(r)
+    parts = {}
+    for c, n in ((r[INFO] & 3, 1), (0, k - 1 - polls), (AFTER_POLL, polls)):
+        if n > 0:
+            parts[c] = parts.get(c, 0) + n
+    parts = list(parts.items())
+    found = [(c, n, baselines.get(mode, c)) for c, n in parts]
+    if any(b is None for _, _, b in found):
+        return None
+    return {"cycles": sum(n * b["p50"] for _, n, b in found),
+            "spread": sum(n * (b["max"] - b["min"]) for _, n, b in found),
+            "text": "+".join(f"{CLASS_NAMES[c]}:{b['p50']}" + (f"x{n}" if n > 1 else "") for c, n, b in found),
+            "k": k}
+
+
 def checked_sample(tally, name, i, r, base, stamp=None):
     """Held off (and the wrapped span) of a sample; a negative value is a sanity failure."""
-    held = r[GAP] - base["p50"]
-    ok = tally.need(held > 0, f"{name}: group {i}: held off {held} cycles (raw {r[GAP]} - baseline {base['p50']})")
+    held = r[GAP] - base["cycles"]
+    ok = tally.need(held > 0, f"{name}: group {i}: held off {held} cycles (raw {r[GAP]} - baseline {base['cycles']})")
     if stamp is not None:
         span = r[SPAN] - stamp
         ok &= tally.need(0 < span <= held, f"{name}: group {i}: calibrated span {span} cycles (raw {r[SPAN]} - stamp "
@@ -304,6 +338,21 @@ def interval(group, n):
     if n > 1:
         return "merged", None
     return "sample", group[0]
+
+
+def clock_name(word):
+    return CLOCK_NAMES[word] if word < len(CLOCK_NAMES) else f"id{word}"
+
+
+def describe_args(name, arg0, arg1):
+    """(kind, clock, direction) from the wrapper's capture of the first two request words."""
+    if name in ("RATE_GET", "CLOCK_ATTRIBUTES", "RATE_DESCRIBE"):
+        return name, clock_name(arg0), "-"
+    if name == "CONFIG_SET":
+        return name, clock_name(arg0), "on" if arg1 & 1 else "off"
+    if name == "RATE_SET":
+        return name, clock_name(arg1), "-"
+    return name, None, "-"
 
 
 def check_batch(batch, nonce, baselines, tally, samples):
@@ -325,11 +374,14 @@ def check_batch(batch, nonce, baselines, tally, samples):
         print(f"SCMI_PREEMPT_REJECTED {name} trace events that do not pair: {unpaired[:3]}")
         return
     need(len(linux) == requests, f"Linux traced {len(linux)} commands, the window served {requests}")
+    # The message kinds come from the begin events' headers; the clock and direction from the
+    # request payload, which the trace can show wrongly (a179: one RATE_GET's dump held the
+    # response), so they are checked per sample below.
     pattern = PATTERNS.get(batch["stimulus"]) or [("RATE_GET", batch["clock"], "-")]
-    got = [describe(t) for t in linux]
     want = pattern * batch["actions"]
-    first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
-    need(got == want, f"Linux sent {len(got)} commands that are not {batch['actions']} x {pattern}"
+    got = [kind(t["pt"], t["msg"]) for t in linux]
+    first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b[0]), None)
+    need(got == [w[0] for w in want], f"Linux sent {len(got)} commands whose kinds are not {batch['actions']} x {pattern}"
          + (f" (first difference at {first})" if first is not None else ""))
     position = 0
     for i, (group, n) in enumerate(grouped):
@@ -337,6 +389,7 @@ def check_batch(batch, nonce, baselines, tally, samples):
             position += count(group[-1][END_BEFORE]) - count(group[0][START_AFTER])
             continue
         paired = linux[position:position + n]
+        expected = want[position] if position < len(want) else None
         position += n
         if len(paired) != n:
             break
@@ -353,29 +406,40 @@ def check_batch(batch, nonce, baselines, tally, samples):
             need((pt, msg, token) == (t["pt"], t["msg"], t["seq"] & 0x3FF),
                  f"group {i}: header {kind(pt, msg)} token {token}, trace {kind(t['pt'], t['msg'])} seq {t['seq']}")
             need((r[STATUS] == 0) == (t["status"] == 0), f"group {i}: response status {r[STATUS]:#x}, Linux {t['status']}")
+        traced = describe(t)
         if mode == "wrapped":
             if not own:
                 tally.exclude("unattributed")
                 continue
             pt, msg, token = decode(r[WRAP_HEADER])
             need((pt, msg, token) == (t["pt"], t["msg"], t["seq"] & 0x3FF), f"group {i}: wrapper header differs from the trace")
-            expected = payload_words(t["payload"] or "")[:2]
-            need([r[WRAP_ARG0], r[WRAP_ARG1]][:len(expected)] == expected,
-                 f"group {i}: wrapper arguments {r[WRAP_ARG0]:#x} {r[WRAP_ARG1]:#x}, trace payload {expected}")
+            # The wrapper captured the request before the handler ran: that identity counts.
+            identity = describe_args(kind(pt, msg), r[WRAP_ARG0], r[WRAP_ARG1])
+            if not need(identity == expected, f"group {i}: the wrapper captured {identity}, the stimulus sends {expected}"):
+                continue
+            if traced != identity:
+                tally.payload_mismatch += 1
+        else:
+            identity = traced
+            if identity != expected:
+                # Only the trace names the clock here, and its payload is not this stimulus's
+                # request: the sample cannot be attributed.
+                tally.exclude("unattributed")
+                continue
         if t["status"] != 0:
             tally.exclude("error")
             continue
-        base = baselines.get(mode, r[INFO] & 3)
+        base = baseline(baselines, mode, r)
         if base is None:
             tally.exclude("no_baseline")
             continue
         if not checked_sample(tally, name, i, r, base, h[STAMP_MIN] if mode == "wrapped" else None):
             continue
-        message, clock, direction = describe(t)
+        message, clock, direction = identity
         samples.append({
-            "mode": mode, "kind": message, "clock": clock or "?", "dir": direction, "gap": r[GAP],
+            "mode": mode, "kind": message, "clock": clock, "dir": direction, "gap": r[GAP],
             "base": base, "span": r[SPAN] if mode == "wrapped" else None, "stamp": h[STAMP_MIN],
-            "by": "firmware+trace" if own and r[INFO] & STABLE else "trace", "status": "ok", "class": r[INFO] & 3,
+            "by": "firmware+trace" if own and r[INFO] & STABLE else "trace", "status": "ok",
         })
 
 
@@ -400,19 +464,20 @@ def check_boot(batch, nonce, baselines, tally, samples):
         if not (evidence(r) and r[INFO] & STABLE):
             tally.exclude("unattributed")
             continue
-        base = baselines.get("boot", r[INFO] & 3)
+        base = baseline(baselines, "boot", r)
         if base is None:
             tally.exclude("no_baseline")
             continue
         if not checked_sample(tally, "boot", i, r, base):
             continue
         pt, msg, _ = decode(r[HEADER])
-        # Linux probes optional messages at boot (BASE_DISCOVER_AGENT answers NOT_SUPPORTED):
-        # timed and attributed like any other, shown with their status, not an exclusion.
+        # Linux probes optional messages at boot (HW 2026-12: two MESSAGE_ATTRIBUTES per boot
+        # answer 0xffffffff, NOT_SUPPORTED): timed and attributed like any other, shown with
+        # their status, not an exclusion.
         if r[STATUS] != 0:
             tally.boot_errors += 1
         samples.append({"mode": "boot", "kind": kind(pt, msg), "clock": "-", "dir": "-", "gap": r[GAP],
-                        "base": base, "span": None, "stamp": 0, "by": "firmware", "class": r[INFO] & 3,
+                        "base": base, "span": None, "stamp": 0, "by": "firmware",
                         "status": "ok" if r[STATUS] == 0 else f"{r[STATUS]:#x}"})
 
 
@@ -505,18 +570,18 @@ def report(batches, meta, uart=None):
                   f"bin_cyc={baselines.width} limit_cyc={baselines.limit}")
     rows = {}
     for s in samples:
-        rows.setdefault((s["mode"], s["kind"], s["clock"], s["dir"], s["status"]), []).append(s)
-    for (mode, message, clock, direction, status), group in sorted(rows.items()):
+        rows.setdefault((s["mode"], s["kind"], s["clock"], s["dir"], s["status"], s["base"]["k"]), []).append(s)
+    for (mode, message, clock, direction, status, k), group in sorted(rows.items()):
         raw = [s["gap"] for s in group]
-        held = [s["gap"] - s["base"]["p50"] for s in group]
-        spread = sorted({s["base"]["max"] - s["base"]["min"] for s in group})
-        used = ",".join(f"{CLASS_NAMES[c]}:{p}" for c, p in sorted({(s["class"], s["base"]["p50"]) for s in group}))
+        held = [s["gap"] - s["base"]["cycles"] for s in group]
+        spread = sorted({s["base"]["spread"] for s in group})
+        used = ",".join(sorted({s["base"]["text"] for s in group}))
         lo, p50, p99, hi = summary(held)
-        text = (f"SCMI_PREEMPT_ROW mode={mode} kind={message} clock={clock} dir={direction} status={status} n={len(group)} "
+        text = (f"SCMI_PREEMPT_ROW mode={mode} kind={message} clock={clock} dir={direction} status={status} spans={k} n={len(group)} "
                 f"held_ns_min={ns(lo)} held_ns_p50={ns(p50)} held_ns_p99={ns(p99)} held_ns_max={ns(hi)} "
                 f"raw_cyc_min={min(raw)} raw_cyc_p50={percentile(raw, 0.5)} raw_cyc_max={max(raw)} "
                 f"baseline_cyc={used} baseline_spread_cyc={spread[-1]} attributed={'+'.join(sorted({s['by'] for s in group}))}")
-        text += " clock_source=none" if mode == "boot" else f" clock_source={'trace-payload' if clock != '?' else 'none'}"
+        text += " clock_source=" + {"boot": "none", "wrapped": "wrapper"}.get(mode, "trace-payload")
         if mode == "wrapped":
             span = [s["span"] for s in group]
             adjusted = [s["span"] - s["stamp"] for s in group]
@@ -529,7 +594,7 @@ def report(batches, meta, uart=None):
         print(text)
     for target in targets:
         key = (target["mode"], target["kind"], target["clock"], target["dir"], "ok")
-        n = len(rows.get(key, []))
+        n = sum(len(group) for row, group in rows.items() if row[:5] == key)
         if n < target["n"]:
             tally.missing.append(f"{'/'.join(key[:4])} n={n} want={target['n']}")
     excluded = sum(tally.categories.values())
@@ -542,7 +607,7 @@ def report(batches, meta, uart=None):
     result, status = ("SANITY_FAIL", 1) if tally.problems else ("INCOMPLETE", 3) if tally.missing else ("OK", 0)
     print(f"SCMI_PREEMPT_REPORT result={result} batches={len(batches)} rows={len(rows)} samples={len(samples)} "
           + " ".join(f"{k}={v}" for k, v in tally.categories.items())
-          + f" boot_error_status={tally.boot_errors} problems={len(tally.problems)} missing={len(tally.missing)} scope=diagnostic")
+          + f" boot_error_status={tally.boot_errors} trace_payload_mismatch={tally.payload_mismatch} problems={len(tally.problems)} missing={len(tally.missing)} scope=diagnostic")
     return status
 
 
