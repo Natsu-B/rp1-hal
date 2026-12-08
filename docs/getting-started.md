@@ -8,9 +8,14 @@ At the end you have two UART logs (UART10 for the loader and Linux, UART0 for RP
 You need a CM5 Lite on an IO board, two 3.3 V serial adapters, an isolated Ethernet link (for
 TFTP/NFS) or a spare SD card, and a Debian/Ubuntu build host with sudo (§1).
 
-The commands pin template `beaef84` and HAL `ee7a50b`, the pair behind the hardware runs in
-[Evidence](#evidence). Those runs booted over TFTP/NFS and with a standalone initramfs over
-TFTP. The manual SD route (§5) was not exercised.
+The commands pin template `f4c4ed9` and HAL `2d1e74d`. The hardware runs in
+[Evidence](#evidence) used template `beaef84` with HAL `ee7a50b` and, for the helpers,
+template `67d2b79` (crates at `ee7a50b`) with `cargo-rp1` and the lab helpers at `57b096e`.
+**STATIC.** `2d1e74d` has the same HAL crate sources as `ee7a50b` and the same helper and
+`cargo-rp1` code as `57b096e`. The re-pinned template image has the same sizes and the same
+instructions apart from call addresses, but it is not byte-identical, because crate hashes
+change with the revision. Those runs booted over TFTP/NFS and with a standalone initramfs
+over TFTP. The manual SD route (§5) was not exercised.
 
 ## 1. Before you start
 
@@ -56,7 +61,7 @@ If you need a checkout, run `git clone https://github.com/Natsu-B/rp1-hal` and e
 
 ```bash
 HAL=$(pwd -P)
-HAL_REV=ee7a50bace8346622e3e1bcfce74cf38690e5c05
+HAL_REV=2d1e74da2610dffd27687187cc5ef89dc2b63bd5
 WORK=$(mktemp -d "$(dirname "$HAL")/rp1-start.XXXXXX")
 HAL_PINNED="$WORK/hal"
 git -C "$HAL" worktree add --detach "$HAL_PINNED" "$HAL_REV"
@@ -215,12 +220,15 @@ failed pulse on the next call.
 
 With Nix, you can run the build commands below in the template's `nix develop` shell, which
 CI also uses. It already provides the toolchain and `cargo-rp1` at the template's HAL pin, so
-the `cargo install` command is optional there.
+the `cargo install` command is optional there. With template `f4c4ed9` that `cargo-rp1` prints
+the `udev rules for group` line below (**STATIC**, run on the build host, not in a hardware
+run). With a template pinned before that line existed, run the `cargo install` command too;
+otherwise `UIO_RULES` stays empty and `test -f` fails.
 
 ```bash
 TEMPLATE="$WORK/example"
 git clone https://github.com/Natsu-B/rp1-hal-example "$TEMPLATE"
-git -C "$TEMPLATE" checkout --detach beaef8433a7e7ed962a9177886300077fc418e8c
+git -C "$TEMPLATE" checkout --detach f4c4ed9f50b166ccd0b2b148dca30a1bc7b76fa7
 cd "$TEMPLATE"
 cargo install --locked --git https://github.com/Natsu-B/rp1-hal \
   --rev "$HAL_REV" --root "$WORK/tools" cargo-rp1
@@ -267,8 +275,10 @@ cargo rp1 check "$RP1_ELF" --dtb "$WORK/nfs-board.dtb" \
 
 `cargo rp1 build` ends with a line `udev rules for group rp1: <path>`. It names the udev
 rules that the firmware build generated for the declaration's `uio_group` (default `rp1`).
-`UIO_RULES` keeps that path for step 4 and step 6. **STATIC** (host tests; the line was not
-part of a hardware run).
+`UIO_RULES` keeps that path for step 4 and step 6. **HW · 2026-12-08** (`cargo-rp1` at
+`57b096e` from the `cargo install` command). The line named
+`…/thumbv7m-none-eabi/release/build/firmware/<hash>/out/70-rp1.rules`. The rootfs helper
+installed that file unchanged, and it applied at boot.
 
 The bundle commands generate the boot files described in [Loader](loader.md).
 
@@ -303,12 +313,18 @@ and packages both with the kernel and initramfs. Its default cmdline is
 Stage the generated files alongside the matching stock DTB and `overlays/`. The §4 stock-file
 `rsync` command stages them.
 
-**STATIC** (host tests on a synthetic root; not yet run on hardware). The helper writes the
-same archive for the same inputs and lists each module it loads. It refuses programs that need
-`DT_RPATH` or a library found only through `ld.so.conf` outside the loader's default
-directories, because the image has no `ld.so.cache`.
+**HW · 2026-12-08** (helper at `57b096e`). The helper ran as a regular user on the lab root,
+which an earlier `prepare-rootfs.sh` run had prepared, and wrote the same archive twice.
+Booted over TFTP without an NFS root, UART10 showed `bundle ok`,
+`Run /init as init process`, `RP1_INITRAMFS_START`, both SCMI lines,
+`RP1_INITRAMFS_MODULES ok` and `RP1_INITRAMFS_SHELL` in that order. The check block below
+showed only `proc`, `sysfs` and `devtmpfs`, both SCMI lines, the six `rp1:*` names, 10
+matching replies with `linux-app exit=0` and one more `rp1:irq` interrupt.
+**STATIC** (host tests on a synthetic root). It refuses programs that need `DT_RPATH` or a
+library found only through `ld.so.conf` outside the loader's default directories, because
+the image has no `ld.so.cache`.
 
-**HYP.** On UART10 the `/init` prints `RP1_INITRAMFS_START`, then `RP1_INITRAMFS_MODULES ok`
+On UART10 the `/init` prints `RP1_INITRAMFS_START`, then `RP1_INITRAMFS_MODULES ok`
 (or the modules that failed, each also as `RP1_INITRAMFS_INSMOD_FAIL <module>`) and
 `RP1_INITRAMFS_SHELL` before the shell prompt. The image has busybox only, the modules are
 already loaded, and step 6's full-root commands (`findmnt`, `modprobe`) do not apply. Check it
@@ -333,7 +349,7 @@ both SCMI lines, the six `rp1:*` names of step 6, 10 matching replies with
 console output, not kernel messages: check them in the UART10 log.
 
 **HW · 2026-12-08.** Before this helper existed, one initramfs assembled by hand booted with
-the pinned pair over TFTP without an NFS root. It held busybox as `/init` with its libraries,
+template `beaef84` and HAL `ee7a50b` over TFTP without an NFS root. It held busybox as `/init` with its libraries,
 the distro `.ko.xz` modules decompressed and loaded with `insmod` in the order above (`of_id`
 passed to `uio_pdrv_genirq`), `linux-app` and `linux-status`. UART10 showed `bundle ok`,
 `Run /init as init process` and both SCMI lines. `linux-app 10` returned 10 matching replies
@@ -393,11 +409,15 @@ group they name to the root's `etc/group` (and `etc/gshadow` if the root has one
 missing. It checks the account files and the group ID range before it writes anything, and
 the backup records the rules, group and user, so a later run with other values needs
 `--restore` first. To let an
-existing account of the root use the RP1 nodes, also pass `UIO_USER=<user>`; for an account
-the root does not have, the helper prints the `usermod` command to run on the CM5. Leave
-both out to keep root-only access. **STATIC** (host tests; not yet run on hardware).
-**HW · 2026-12-08.** The rootfs and initramfs helpers ran as written on an offline copy of
-a prepared root, not on the exported root itself.
+existing account of the root use the RP1 nodes, set `UIO_USER` to its name before the block
+below (leave it empty for none); for an account the root does not have, the helper prints the
+`usermod` command to run on the CM5. Leave `UIO_RULES` empty as well to keep root-only access.
+**HW · 2026-12-08** (helpers at `57b096e`). With `UIO_RULES` and `UIO_USER=pi` on the
+exported lab root, taken offline, the helper added `rp1:x:984:pi` (`rp1:!::pi` in
+`etc/gshadow`, still 0640 root:shadow) and the rules. After an NFS boot the RP1 nodes were
+`root rp1` (`rp1:header` 0440, the others 0660) with no command on the CM5, and `pi` ran
+`linux-status` and `linux-app 10`. **STATIC** (host tests): a run without `UIO_USER`, and
+`UIO_USER` naming an account the root does not have.
 
 The [initramfs helper](../lab/realos/build-initramfs.sh) runs the offline root's own
 `mkinitramfs` in a chroot. On x86, verify the `qemu-aarch64` binfmt entry is enabled and its
@@ -405,9 +425,10 @@ flags include `F` in `/proc/sys/fs/binfmt_misc/qemu-aarch64`.
 
 ```bash
 BACKUP_DIR="$WORK/before"
+UIO_USER=${UIO_USER:-}
 sudo env ROOTFS="$ROOTFS" TFTP_DIR="$TFTP_DIR" BACKUP_DIR="$BACKUP_DIR" \
   SCMI_MODULES="$SCMI_MODULES" CLIENT_BIN="$WORK/clients" UIO_RULES="$UIO_RULES" \
-  bash "$HAL_PINNED/lab/realos/prepare-rootfs.sh"
+  UIO_USER="$UIO_USER" bash "$HAL_PINNED/lab/realos/prepare-rootfs.sh"
 INITRAMFS="$WORK/initramfs-$KERNEL_RELEASE"
 sudo env ROOTFS="$ROOTFS" KERNEL_RELEASE="$KERNEL_RELEASE" OUT="$INITRAMFS" \
   bash "$HAL_PINNED/lab/realos/build-initramfs.sh"
@@ -573,7 +594,8 @@ SUBSYSTEM=="uio", ATTR{name}=="rp1:header", MODE="0440"
 
 If the rootfs helper ran with `UIO_RULES` in step 4, the rules and the group are already in
 the root and apply from boot. Add the user to the group if the helper did not, then log in
-again. **HYP** (not yet run on hardware with the helper). Otherwise, for example on the SD
+again. **HW · 2026-12-08** (with `UIO_USER`; `runuser -u pi` had the group after boot without
+any command on the CM5). Otherwise, for example on the SD
 root, copy `$UIO_RULES` to the CM5. As root on the CM5, replace `<user>` and run:
 
 ```sh
@@ -653,7 +675,10 @@ With `UIO_RULES` it also returns exactly `etc/group`, `etc/gshadow`,
 `etc/.gshadow.rp1-new` to their saved state: a file that existed (a previous rules file
 included) comes back, and one that did not is removed. That removes the group it added.
 Changes the CM5 made to these paths after preparation are lost; other account files such as
-`etc/passwd` stay as they are (**STATIC**, host tests).
+`etc/passwd` stay as they are. **HW · 2026-12-08** (on the exported lab root, offline): after
+`--restore` the account files (`passwd`, `shadow`, `group`, `gshadow`, `subuid`, `subgid`, their
+`-` copies and `.pwd.lock`) matched a listing taken before preparation to the nanosecond, and
+the rules file and `rp1` group were gone. Only parent directory times differed.
 `--restore` covers only the paths the helper manages and the TFTP tree. Files the booted CM5
 writes itself, such as the account recovery copies `etc/group-` and `etc/gshadow-`, lock
 files, shell history and network state, are not restored. If the root must return exactly to
@@ -706,9 +731,19 @@ booted over TFTP without an NFS root. `linux-app 10` there also returned 10 matc
 replies. `prepare-rootfs.sh --restore` restored the TFTP tree and the saved root paths of
 the copy, and the restored set booted again.
 
-Not exercised: step 5, `linux-status` during a client session or after a panic, and the
-rootfs helpers on the exported root itself. The `cargo rp1 build` rules line, the rootfs
-helper's `UIO_RULES`/`UIO_USER` options and the standalone initramfs helper came after these
-runs and have host tests only (**STATIC**). Earlier runs of this guide used
+**HW · 2026-12-08** (template `67d2b79`, whose crates are pinned to HAL `ee7a50b`, built with
+`cargo-rp1` and the lab helpers at `57b096e`). `cargo rp1 build` printed the rules line. With
+the CM5 running the standalone image, the rootfs helper ran on the exported root with
+`UIO_RULES` and `UIO_USER=pi` and added `rp1:x:984:pi`. After an NFS boot the RP1 nodes were
+already `root rp1` with `rp1:header` 0440, and `pi` ran `linux-status` (exit 0) and
+`linux-app 10` (10 matching replies, exit 0) without any command on the CM5. `--restore`,
+run offline again, left the account files byte- and time-identical to a listing taken
+before; only parent directory times differed. The standalone initramfs helper's image, built
+from the root an earlier `prepare-rootfs.sh` run had prepared, booted over TFTP without an
+NFS root, printed its markers in order, and `linux-app 10` returned 10 matching replies.
+
+Not exercised: step 5, `linux-status` during a client session or after a panic, the
+pinned template `f4c4ed9` on hardware, and the helpers' refusals (host tests only,
+**STATIC**). Earlier runs of this guide used
 template `333e82c` with HAL `24a428e` (**HW · 2026-12-08**), template `a45681e` with HAL
 `85854b6` (**HW · 2026-12-07**) and template `1682519` with HAL `ca2c519` (**HW · 2026-12-04**).
