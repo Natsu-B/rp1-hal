@@ -10,9 +10,9 @@ TFTP/NFS) or a spare SD card, and a Debian/Ubuntu build host with sudo (§1).
 
 The commands pin template `f4c4ed9` and HAL `2d1e74d`. The hardware runs in
 [Evidence](#evidence) used template `beaef84` with HAL `ee7a50b` and, for the helpers,
-template `67d2b79` (crates at `ee7a50b`) with `cargo-rp1` and the lab helpers at `57b096e`.
-**STATIC.** `2d1e74d` has the same HAL crate sources as `ee7a50b` and the same helper and
-`cargo-rp1` code as `57b096e`. The re-pinned template image has the same sizes and the same
+template `67d2b79` (crates at `ee7a50b`) with `cargo-rp1` and the lab helpers at `2d1e74d`.
+**STATIC.** `2d1e74d` has the same HAL crate sources as `ee7a50b`; the helper runs used the
+`cargo-rp1` and helper files of `2d1e74d` from a commit made before a rebase. The re-pinned template image has the same sizes and the same
 instructions apart from call addresses, but it is not byte-identical, because crate hashes
 change with the revision. Those runs booted over TFTP/NFS and with a standalone initramfs
 over TFTP. The manual SD route (§5) was not exercised.
@@ -276,7 +276,7 @@ cargo rp1 check "$RP1_ELF" --dtb "$WORK/nfs-board.dtb" \
 `cargo rp1 build` ends with a line `udev rules for group rp1: <path>`. It names the udev
 rules that the firmware build generated for the declaration's `uio_group` (default `rp1`).
 `UIO_RULES` keeps that path for step 4 and step 6. **HW · 2026-12-08** (`cargo-rp1` at
-`57b096e` from the `cargo install` command). The line named
+`2d1e74d` from the `cargo install` command). The line named
 `…/thumbv7m-none-eabi/release/build/firmware/<hash>/out/70-rp1.rules`. The rootfs helper
 installed that file unchanged, and it applied at boot.
 
@@ -313,7 +313,7 @@ and packages both with the kernel and initramfs. Its default cmdline is
 Stage the generated files alongside the matching stock DTB and `overlays/`. The §4 stock-file
 `rsync` command stages them.
 
-**HW · 2026-12-08** (helper at `57b096e`). The helper ran as a regular user on the lab root,
+**HW · 2026-12-08** (helper at `2d1e74d`). The helper ran as a regular user on the lab root,
 which an earlier `prepare-rootfs.sh` run had prepared, and wrote the same archive twice.
 Booted over TFTP without an NFS root, UART10 showed `bundle ok`,
 `Run /init as init process`, `RP1_INITRAMFS_START`, both SCMI lines,
@@ -412,7 +412,7 @@ the backup records the rules, group and user, so a later run with other values n
 existing account of the root use the RP1 nodes, set `UIO_USER` to its name before the block
 below (leave it empty for none); for an account the root does not have, the helper prints the
 `usermod` command to run on the CM5. Leave `UIO_RULES` empty as well to keep root-only access.
-**HW · 2026-12-08** (helpers at `57b096e`). With `UIO_RULES` and `UIO_USER=pi` on the
+**HW · 2026-12-08** (helpers at `2d1e74d`). With `UIO_RULES` and `UIO_USER=pi` on the
 exported lab root, taken offline, the helper added `rp1:x:984:pi` (`rp1:!::pi` in
 `etc/gshadow`, still 0640 root:shadow) and the rules. After an NFS boot the RP1 nodes were
 `root rp1` (`rp1:header` 0440, the others 0660) with no command on the CM5, and `pi` ran
@@ -732,7 +732,7 @@ replies. `prepare-rootfs.sh --restore` restored the TFTP tree and the saved root
 the copy, and the restored set booted again.
 
 **HW · 2026-12-08** (template `67d2b79`, whose crates are pinned to HAL `ee7a50b`, built with
-`cargo-rp1` and the lab helpers at `57b096e`). `cargo rp1 build` printed the rules line. With
+`cargo-rp1` and the lab helpers at `2d1e74d`). `cargo rp1 build` printed the rules line. With
 the CM5 running the standalone image, the rootfs helper ran on the exported root with
 `UIO_RULES` and `UIO_USER=pi` and added `rp1:x:984:pi`. After an NFS boot the RP1 nodes were
 already `root rp1` with `rp1:header` 0440, and `pi` ran `linux-status` (exit 0) and
