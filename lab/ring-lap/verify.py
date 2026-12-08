@@ -34,6 +34,9 @@ capture is checked first (status, ready line, `reader=ring-lap-control`, every c
 control without one, its order and accounting must hold as for `lap.txt` (`INVALID` otherwise),
 then `NOT_EXERCISED` when the minima above are not met, else `NOT_REPRODUCED`: the race was not
 reproduced on this hardware, which proves nothing about the fix.
+
+Both lines carry each reader's `max_pause_us` (its pause setting). The minima are the same for
+every setting.
 """
 import argparse
 from pathlib import Path
@@ -51,7 +54,7 @@ MIN_LOST_EVENTS = 60_000
 MIN_LOST1 = 100
 MIN_LAPPED = 0.25
 COUNTS = ("pops", "messages", "empty", "lost_events", "lost1", "lost", "corrupt", "backwards", "unaccounted",
-          "errors", "writer_span", "accounted", "seconds")
+          "errors", "writer_span", "accounted", "seconds", "max_pause_us")
 
 
 def marker(path, prefix):

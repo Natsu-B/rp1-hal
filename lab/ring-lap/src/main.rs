@@ -1,9 +1,9 @@
 //! The writer of the `lap` ring: proc1 sends self-checking messages into a depth-2 overwrite
 //! ring in bursts of 2 to 16 back-to-back sends, each burst followed by a pause of 0 to 63 µs.
-//! A burst laps a reader on Linux, whose copy of one message takes far longer than a send; the
-//! pauses, about as long as that copy, let the reader finish copies and make a burst start at
-//! varying points of one. SysTick preempts the writer every 7 µs and holds it for up to 127 spin
-//! iterations, at most about 3.8 µs, stretching a send at varying points between its stores.
+//! The reader on Linux is lapped when its own pauses let a burst get more than the depth ahead;
+//! the writer's pauses let it catch up again, so that it is lapped from varying positions.
+//! SysTick preempts the writer every 7 µs and holds it for up to 127 spin iterations, at most
+//! about 3.8 µs, stretching a send at varying points between its stores.
 //!
 //! The message format is `payload.rs` of `ping-client`'s `ring-lap`, which reads the ring; see
 //! `lab/ring-lap/README.md`.

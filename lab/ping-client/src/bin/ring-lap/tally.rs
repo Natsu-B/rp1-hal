@@ -117,6 +117,7 @@ impl Tally {
 pub struct Summary<'a> {
     pub reader: &'a str,
     pub seconds: u64,
+    pub max_pause_us: u64,
     pub tally: &'a Tally,
 }
 
@@ -126,11 +127,12 @@ impl fmt::Display for Summary<'_> {
         let seq = |s: Option<u32>| s.map_or("-".to_string(), |s| s.to_string());
         write!(
             f,
-            "RING_LAP reader={} seconds={} pops={} messages={} empty={} lost_events={} lost1={} lost={} \
+            "RING_LAP reader={} seconds={} max_pause_us={} pops={} messages={} empty={} lost_events={} lost1={} lost={} \
              corrupt={} backwards={} unaccounted={} errors={} first_seq={} last_seq={} writer_span={} \
              accounted={} result={}",
             self.reader,
             self.seconds,
+            self.max_pause_us,
             t.pops,
             t.messages,
             t.empty,
@@ -185,10 +187,13 @@ mod tests {
         let line = Summary {
             reader: "ping-client",
             seconds: 1,
+            max_pause_us: 32,
             tally: &t,
         }
         .to_string();
-        assert!(line.starts_with("RING_LAP reader=ping-client seconds=1 pops=7 messages=3 "));
+        assert!(line.starts_with(
+            "RING_LAP reader=ping-client seconds=1 max_pause_us=32 pops=7 messages=3 "
+        ));
         assert!(line.ends_with("first_seq=100 last_seq=106 writer_span=7 accounted=7 result=PASS"));
     }
 
@@ -226,6 +231,7 @@ mod tests {
         let text = Summary {
             reader: "r",
             seconds: 1,
+            max_pause_us: 32,
             tally: &t,
         }
         .to_string();

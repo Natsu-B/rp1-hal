@@ -19,8 +19,8 @@ BEFORE = "RING_LAP_STATUS phase=before shm=NotEnabled pcie=Up scmi=Serving(reque
 AFTER = "RING_LAP_STATUS phase=after shm=Ready pcie=Up scmi=Serving(requests=56) proc0=Running proc1=Running\n"
 
 
-def output(reader="ring-lap", seconds=60, messages=400_000, lost_events=90_000, lost1=60_000, lost=700_000,
-           corrupt=0, backwards=0, unaccounted=0, errors=0, span=None, accounted=None, result=None, after=AFTER):
+def output(reader="ring-lap", seconds=60, max_pause_us=32, messages=400_000, lost_events=90_000, lost1=60_000,
+           lost=700_000, corrupt=0, backwards=0, unaccounted=0, errors=0, span=None, accounted=None, result=None, after=AFTER):
     span = messages + lost if span is None else span
     accounted = messages + lost if accounted is None else accounted
     if result is None:
@@ -29,7 +29,7 @@ def output(reader="ring-lap", seconds=60, messages=400_000, lost_events=90_000, 
     pops = messages + lost_events + corrupt + 5
     return (f"timeout 90s '/guest/{reader}' {seconds}; echo {reader} exit=$?\n" + BEFORE
             + "RING_LAP_READY generation=2\n"
-            f"RING_LAP reader={reader} seconds={seconds} pops={pops} messages={messages} empty=5 "
+            f"RING_LAP reader={reader} seconds={seconds} max_pause_us={max_pause_us} pops={pops} messages={messages} empty=5 "
             f"lost_events={lost_events} lost1={lost1} lost={lost} corrupt={corrupt} backwards={backwards} "
             f"unaccounted={unaccounted} errors={errors} first_seq=12 last_seq={12 + span - 1} writer_span={span} "
             f"accounted={accounted} result={result}\n" + after)
@@ -67,6 +67,10 @@ class Verdict(unittest.TestCase):
     def test_a_lapped_reader_with_whole_messages_passes(self):
         out = self.passes(output())
         self.assertNotIn("RING_LAP_CONTROL", out)
+        out = self.passes(output(max_pause_us=48), control=output("ring-lap-control", max_pause_us=24))
+        self.assertIn(" seconds=60 max_pause_us=48\n", out)
+        self.assertIn("RING_LAP_CONTROL result=NOT_REPRODUCED ", out)
+        self.assertIn(" seconds=60 max_pause_us=24", out)
 
     def test_any_corrupt_message_fails(self):
         self.fails(output(corrupt=1), "corrupt=1")
