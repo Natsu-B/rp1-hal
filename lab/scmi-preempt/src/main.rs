@@ -1,12 +1,19 @@
 //! How long proc0's SCMI server (IRQ57, priority 6) holds off lower-priority code.
 //!
 //! A sampler in ISRAM reads proc0's SysTick in a tight loop. The interval between two
-//! consecutive reads is a pass; a pass of at least [`THRESHOLD`] cycles is a gap and gets a
-//! record. Every interval of a batch, from the first stamp to the last, is classified, so no
-//! interrupt can fall between two intervals: the record push and the command poll lie inside the
-//! next interval, whose class says so, and each class keeps its own histogram of quiet passes as
-//! its baseline. A record holds the product's request count and the IRQ53 count over its
-//! interval, so an interval with two IRQ57 entries or with an IRQ53 is visible.
+//! consecutive reads is a pass. Each stamp is a boundary: the sampler reads an entry word right
+//! before and right after it, the product's published SCMI word (request count in the high half,
+//! rewritten by every IRQ57 entry) plus the lab's IRQ53 entry count. When the two reads agree, no
+//! interrupt ran across the stamp and the counts at the stamp are exact (a certified boundary).
+//! A pass gets a record if and only if the entry word moved anywhere from the read before its
+//! first stamp to the read after its second; every other pass, whatever its length, counts in its
+//! class's histogram. Whether an interval is recorded therefore never depends on its duration:
+//! a pass that holds a record push is a quiet pass of the after-record class, measured like any
+//! other. Every entry lies inside recorded boundaries, and the entries of an interval between
+//! two certified boundaries are exact. The command poll also lies inside the next interval and
+//! sets its class. The first interval (holding the RUNNING acknowledgement) and the last (holding
+//! the poll that saw STOP) are edges: always recorded, flagged, and never timed against a
+//! baseline.
 //!
 //! The sampler runs as proc0's thread (`THREAD`), inside a priority 7 handler (`HANDLER`), or as
 //! the thread while a lab wrapper replaces vector 57 at run time and stamps a call to the
@@ -48,19 +55,22 @@ const THREAD: u32 = 0;
 const HANDLER: u32 = 1;
 const WRAPPED: u32 = 2;
 
-/// A pass of at least this many cycles is a gap. A quiet pass, also one holding a record push
-/// or a poll, is far shorter; the shortest IRQ57 is far longer (HW 2026-12-08: 681 cycles).
-const THRESHOLD: u32 = 256;
 /// Passes between two reads of the command word, which is in shared SRAM.
 const POLL_PASSES: u32 = 4096;
 const CALIBRATIONS: u32 = 256;
 /// Interval classes: what besides the loop lies between the two stamps of a pass.
-const AFTER_RECORD: usize = 1;
-const AFTER_POLL: usize = 2;
+const AFTER_RECORD: u32 = 1;
+const AFTER_POLL: u32 = 2;
 const CLASSES: usize = 4;
-/// Quiet passes are counted in bins of two cycles below the threshold.
-const BIN_SHIFT: u32 = 1;
-const BINS: usize = (THRESHOLD >> BIN_SHIFT) as usize;
+/// Record flags next to the class: the SCMI header was stable, the interval is a batch edge.
+const STABLE: u32 = 4;
+const EDGE: u32 = 8;
+/// Quiet passes are counted in bins of four cycles up to [`LIMIT`]; a longer one counts in its
+/// class's overflow word and its longest length is kept. A record push takes about 300 cycles
+/// (HW 2026-12-08: 292 with the round-2 record), the shortest IRQ57 interval about 700.
+const BIN_SHIFT: u32 = 2;
+const BINS: usize = 256;
+const LIMIT: u32 = (BINS as u32) << BIN_SHIFT;
 
 const SHMEM: usize = rp1_hal::scmi::SHMEM;
 /// SCMI shared memory words: channel status (bit 0 FREE), LENGTH, message header, payload.
@@ -89,6 +99,9 @@ static HANDLER_RAN: AtomicBool = AtomicBool::new(false);
 /// Quiet-pass histograms of the running batch, one per interval class. Only the sampler
 /// writes them; the thread copies them to shared SRAM after the batch.
 static mut HISTOGRAM: [[u32; BINS]; CLASSES] = [[0; BINS]; CLASSES];
+/// Quiet passes of [`LIMIT`] cycles or more per class, and the longest of them.
+static mut OVERFLOW: [u32; CLASSES] = [0; CLASSES];
+static mut LONGEST: [u32; CLASSES] = [0; CLASSES];
 
 /// The fixture owns proc0's SysTick: free-running on clk_sys, without its exception.
 fn systick_init() {
@@ -110,10 +123,12 @@ fn shmem(word: usize) -> u32 {
     unsafe { ((SHMEM + 4 * word) as *const u32).read_volatile() }
 }
 
-/// The product's request count as IRQ57 last published it (saturates at 0xffff).
+/// The entry word of a boundary: the product's published SCMI word (`Serving` with the request
+/// count, saturating at 0xffff, in the high half; IRQ57 rewrites it on every entry) plus the lab's
+/// IRQ53 entry count, which only the low half carries while it stays below the state bits' room.
 #[inline(always)]
-fn requests() -> u32 {
-    (unsafe { PLAT_SCMI.read_volatile() }) >> 16
+fn entries() -> u32 {
+    (unsafe { PLAT_SCMI.read_volatile() }).wrapping_add(ENTRIES53.load(Relaxed))
 }
 
 #[inline(always)]
@@ -145,12 +160,13 @@ mod shared {
         pub const STATE: usize = 5;
         pub const MODE: usize = 6;
         pub const BATCH: usize = 7;
-        pub const THRESHOLD: usize = 8;
+        /// Quiet passes of this many cycles or more count in the overflow words.
+        pub const LIMIT: usize = 8;
         pub const POLLS: usize = 9;
         pub const NONCE: usize = 10;
         pub const GAPS: usize = 11;
-        /// The product's request count at the first and the last stamp, read with interrupts
-        /// masked next to the stamp.
+        /// The entry word (request count in the high half, plus IRQ53 entries) at the first and
+        /// the last stamp, read with interrupts masked next to the stamp.
         pub const REQUESTS_FIRST: usize = 12;
         pub const REQUESTS_LAST: usize = 13;
         /// `ScmiStats` before and after the batch (a wider window than the stamps).
@@ -160,7 +176,8 @@ mod shared {
         pub const SPURIOUS_AFTER: usize = 17;
         pub const DUPLICATES_BEFORE: usize = 18;
         pub const DUPLICATES_AFTER: usize = 19;
-        /// Wrapper entries and IRQ53 entries between the first and the last stamp.
+        /// Wrapper entries between the first and the last stamp (exact: read with interrupts
+        /// masked next to both stamps), and IRQ53 entries over the whole batch.
         pub const WRAP_ENTRIES: usize = 20;
         pub const ENTRIES53: usize = 21;
         /// The wrapper's stamp pair around a call to an empty function in shared SRAM.
@@ -172,19 +189,23 @@ mod shared {
         pub const CLASSES: usize = 27;
         pub const BINS: usize = 28;
         pub const BIN_SHIFT: usize = 29;
-        pub const COUNT: usize = 32;
+        /// Per class: quiet passes of LIMIT cycles or more, then the longest of them.
+        pub const OVERFLOW: usize = 32;
+        pub const LONGEST: usize = 36;
+        pub const COUNT: usize = 40;
     }
 
     pub const RUNNING: u32 = 1;
     pub const STOPPED: u32 = 2;
     pub const DONE: u32 = 3;
     const MAGIC: u32 = u32::from_le_bytes(*b"SPRE");
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     pub const RECORDS: usize = 256;
-    /// gap, end stamp, info (class | stable << 2 | requests << 8 | IRQ53 << 16), header and
-    /// response status after the gap, wrapped call span, wrapper entries in the interval,
-    /// the wrapper's request header and first two arguments.
-    pub const RECORD_WORDS: usize = 10;
+    /// interval, end stamp, info (class | STABLE | EDGE), the entry word before and after the
+    /// start stamp and before and after the end stamp, the entry word after the evidence reads, SCMI header and response status, wrapped call span, the wrapper's request
+    /// header and first two arguments. The evidence belongs to the interval's last IRQ57 entry
+    /// when the end boundary is certified and the word after the evidence equals it.
+    pub const RECORD_WORDS: usize = 14;
 
     /// One writer (the sampler), drained by Linux between batches. Plain loads and stores only.
     #[repr(C)]
@@ -250,7 +271,7 @@ mod shared {
                 (word::HEADER_WORDS, word::COUNT as u32),
                 (word::CAPACITY, RECORDS as u32),
                 (word::RECORD_WORDS, RECORD_WORDS as u32),
-                (word::THRESHOLD, THRESHOLD),
+                (word::LIMIT, LIMIT),
                 (word::POLL_PASSES, POLL_PASSES),
                 (word::CLASSES, CLASSES as u32),
                 (word::BINS, BINS as u32),
@@ -277,100 +298,141 @@ mod shared {
 
 use shared::{SHARED, word};
 
-/// The sampler. ISRAM, core registers and DSRAM only, except in a gap's record path and the
-/// command poll, which both lie inside the next interval and set its class.
+/// The sampler. ISRAM, core registers and DSRAM only, except the published word, a record push
+/// and the command poll; the last two lie inside the next interval and set its class.
 #[rp1_rt::isram]
 fn sample() {
     let histogram = (&raw mut HISTOGRAM).cast::<u32>();
+    let steady = histogram;
     let (mut polls, mut gaps) = (0u32, 0u32);
-    let mut wraps = WRAP_ENTRIES.load(Relaxed);
-    let mut entries53 = ENTRIES53.load(Relaxed);
-    let (wraps_first, entries53_first) = (wraps, entries53);
+    // The first boundary, with interrupts masked: its reads and its stamp are one point.
     mask();
-    let mut seen = requests();
+    let first = entries();
+    let wraps_first = WRAP_ENTRIES.load(Relaxed);
+    let start = cycle();
+    unmask();
+    SHARED.set(word::REQUESTS_FIRST, first);
+    SHARED.set_release(word::STATE, shared::RUNNING);
+    // The acknowledgement interval ends at a second masked boundary. It is an edge.
+    mask();
+    let acknowledged = entries();
     let mut previous = cycle();
     unmask();
-    SHARED.set(word::REQUESTS_FIRST, seen);
-    // The acknowledgement and the stores above lie in the first interval.
-    SHARED.set_release(word::STATE, shared::RUNNING);
-    let mut class = AFTER_RECORD;
+    let pass = previous.wrapping_sub(start) & MASK;
+    record(
+        pass,
+        previous,
+        EDGE,
+        [first, first, acknowledged, acknowledged],
+    );
+    gaps = gaps.wrapping_add(1);
+    let (mut last_before, mut last_after) = (acknowledged, acknowledged);
+    // The class of the running interval is the histogram it counts in.
+    let class_of = |bins: *mut u32| ((bins as usize - histogram as usize) / (4 * BINS)) as u32;
+    let mut bins = unsafe { histogram.add(AFTER_RECORD as usize * BINS) };
     let mut stop = false;
     while !stop {
         for _ in 0..POLL_PASSES {
+            let before = entries();
             let now = cycle();
+            let after = entries();
             let pass = now.wrapping_sub(previous) & MASK;
             previous = now;
-            if pass < THRESHOLD {
-                // A quiet pass of this class: its baseline.
-                unsafe {
-                    let bin = histogram.add(class * BINS + (pass >> BIN_SHIFT) as usize);
-                    bin.write(bin.read() + 1);
+            if after == last_before {
+                // No entry anywhere around this pass (so before, after and last_before are one
+                // value): a quiet pass of its class, whatever its length.
+                let bin = (pass >> BIN_SHIFT) as usize;
+                if bin < BINS {
+                    unsafe {
+                        let bin = bins.add(bin);
+                        bin.write(bin.read() + 1);
+                    }
+                } else {
+                    overflow(class_of(bins), pass);
                 }
-                class = 0;
+                bins = steady;
             } else {
-                record(pass, now, class, &mut seen, &mut entries53, &mut wraps);
+                record(
+                    pass,
+                    now,
+                    class_of(bins),
+                    [last_before, last_after, before, after],
+                );
                 gaps = gaps.wrapping_add(1);
-                class = AFTER_RECORD;
+                bins = unsafe { histogram.add(AFTER_RECORD as usize * BINS) };
+                (last_before, last_after) = (before, after);
             }
         }
         polls = polls.wrapping_add(1);
         stop = command() == STOP;
-        class |= AFTER_POLL;
+        bins = unsafe { histogram.add((class_of(bins) | AFTER_POLL) as usize * BINS) };
     }
-    // The last interval ends at a stamp taken with interrupts masked, next to the last read of
-    // the request count, so no IRQ57 falls outside the intervals.
+    // The last interval, holding the poll that saw STOP, ends at a masked boundary. An edge.
     mask();
+    let last = entries();
     let now = cycle();
-    let pass = now.wrapping_sub(previous) & MASK;
-    if pass >= THRESHOLD {
-        record(pass, now, class, &mut seen, &mut entries53, &mut wraps);
-        gaps = gaps.wrapping_add(1);
-    } else {
-        seen = requests();
-        entries53 = ENTRIES53.load(Relaxed);
-        wraps = WRAP_ENTRIES.load(Relaxed);
-    }
+    let wraps = WRAP_ENTRIES.load(Relaxed);
     unmask();
-    SHARED.set(word::REQUESTS_LAST, seen);
-    SHARED.set(word::ENTRIES53, entries53.wrapping_sub(entries53_first));
+    let pass = now.wrapping_sub(previous) & MASK;
+    record(
+        pass,
+        now,
+        class_of(bins) | EDGE,
+        [last_before, last_after, last, last],
+    );
+    gaps = gaps.wrapping_add(1);
+    SHARED.set(word::REQUESTS_LAST, last);
     SHARED.set(word::WRAP_ENTRIES, wraps.wrapping_sub(wraps_first));
     SHARED.set(word::POLLS, polls);
     SHARED.set(word::GAPS, gaps);
 }
 
-/// The record of the gap that ended at `now`. The header and response status count only when
-/// the channel is FREE before and after and the header reads the same twice (`stable`): Linux
-/// clears FREE before it writes the next request.
+/// A quiet pass of [`LIMIT`] cycles or more: no entry, yet long. Out of the common path.
+#[rp1_rt::isram]
+fn overflow(class: u32, pass: u32) {
+    let class = class as usize;
+    unsafe {
+        let count = (&raw mut OVERFLOW).cast::<u32>().add(class);
+        count.write(count.read() + 1);
+        let longest = (&raw mut LONGEST).cast::<u32>().add(class);
+        longest.write(longest.read().max(pass));
+    }
+}
+
+/// The record of the interval that ended at `now`, with the published word around its two
+/// stamps. The header and response status are `STABLE` when the channel is FREE before and
+/// after and the header reads the same twice: Linux clears FREE before it writes the next
+/// request. The published word read after them says whether an IRQ57 ran since the end stamp.
 #[inline(always)]
-fn record(pass: u32, now: u32, class: usize, seen: &mut u32, entries53: &mut u32, wraps: &mut u32) {
-    let requests = requests();
-    let irq53 = ENTRIES53.load(Relaxed);
-    let wrapped = WRAP_ENTRIES.load(Relaxed);
+fn record(pass: u32, now: u32, class: u32, boundaries: [u32; 4]) {
     let free = shmem(SHMEM_STATUS);
     let header = shmem(SHMEM_HEADER);
     let status = shmem(SHMEM_PAYLOAD);
     let again = shmem(SHMEM_HEADER);
     let free_again = shmem(SHMEM_STATUS);
+    let span = WRAP_SPAN.load(Relaxed);
+    let wrap_header = WRAP_HEADER.load(Relaxed);
+    let arg0 = WRAP_ARG0.load(Relaxed);
+    let arg1 = WRAP_ARG1.load(Relaxed);
+    let evidence = entries();
     let stable = header == again && free & free_again & 1 != 0;
-    let info = class as u32
-        | u32::from(stable) << 2
-        | requests.wrapping_sub(*seen).min(0xff) << 8
-        | irq53.wrapping_sub(*entries53).min(0xff) << 16;
+    let [start_before, start_after, end_before, end_after] = boundaries;
     SHARED.ring.push([
         pass,
         now,
-        info,
+        class | if stable { STABLE } else { 0 },
+        start_before,
+        start_after,
+        end_before,
+        end_after,
+        evidence,
         header,
         status,
-        WRAP_SPAN.load(Relaxed),
-        wrapped.wrapping_sub(*wraps),
-        WRAP_HEADER.load(Relaxed),
-        WRAP_ARG0.load(Relaxed),
-        WRAP_ARG1.load(Relaxed),
+        span,
+        wrap_header,
+        arg0,
+        arg1,
     ]);
-    *seen = requests;
-    *entries53 = irq53;
-    *wraps = wrapped;
 }
 
 /// Vector 57 in `WRAPPED` mode: the request as it arrived, then a call to the product's handler
@@ -485,6 +547,13 @@ fn batch(
     for i in 0..CLASSES * BINS {
         unsafe { histogram.add(i).write_volatile(0) };
     }
+    for i in 0..CLASSES {
+        unsafe {
+            (&raw mut OVERFLOW).cast::<u32>().add(i).write_volatile(0);
+            (&raw mut LONGEST).cast::<u32>().add(i).write_volatile(0);
+        }
+    }
+    let entries53 = ENTRIES53.load(Relaxed);
     let before = scmi();
     SHARED.set(word::REQUESTS_BEFORE, before.requests);
     SHARED.set(word::SPURIOUS_BEFORE, before.spurious57);
@@ -511,6 +580,11 @@ fn batch(
         swap(IRQ57, address(wrapped57), address(__rp1_p0_PROC_MISC));
     }
     let after = scmi();
+    // IRQ53 entries over the whole batch, a wider window than the stamps.
+    SHARED.set(
+        word::ENTRIES53,
+        ENTRIES53.load(Relaxed).wrapping_sub(entries53),
+    );
     SHARED.set(word::REQUESTS_AFTER, after.requests);
     SHARED.set(word::SPURIOUS_AFTER, after.spurious57);
     SHARED.set(word::DUPLICATES_AFTER, after.duplicates);
@@ -519,15 +593,25 @@ fn batch(
     for (i, word) in SHARED.histogram.iter().flatten().enumerate() {
         word.store(unsafe { histogram.add(i).read_volatile() }, Relaxed);
     }
+    for i in 0..CLASSES {
+        unsafe {
+            SHARED.set(
+                word::OVERFLOW + i,
+                (&raw const OVERFLOW).cast::<u32>().add(i).read_volatile(),
+            );
+            SHARED.set(
+                word::LONGEST + i,
+                (&raw const LONGEST).cast::<u32>().add(i).read_volatile(),
+            );
+        }
+    }
     SHARED.set(word::MS_CYCLES, ms_cycles());
     log!(
         "SCMI_PREEMPT_BATCH nonce={:08x} seq={sequence} mode={mode} gaps={} lost={} requests={} spurious57={} duplicates={} irq53={} wraps={} ms_cycles={} length_us={length}\n",
         SHARED.get(word::NONCE),
         SHARED.get(word::GAPS),
         SHARED.ring.lost(),
-        SHARED
-            .get(word::REQUESTS_LAST)
-            .wrapping_sub(SHARED.get(word::REQUESTS_FIRST)),
+        (SHARED.get(word::REQUESTS_LAST) >> 16).wrapping_sub(SHARED.get(word::REQUESTS_FIRST) >> 16),
         after.spurious57.wrapping_sub(before.spurious57),
         after.duplicates.wrapping_sub(before.duplicates),
         SHARED.get(word::ENTRIES53),
@@ -565,7 +649,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     log!("PLAT_INIT ok=1 {}\n", sys.report).unwrap();
     let priority = |irq: usize| unsafe { (0xe000_e400 as *const u8).add(irq).read_volatile() } >> 5;
     log!(
-        "SCMI_PREEMPT_READY nonce={nonce:08x} threshold={THRESHOLD} stamp_min={} stamp_max={} irq57_priority={} handler_priority={}\n",
+        "SCMI_PREEMPT_READY nonce={nonce:08x} limit={LIMIT} stamp_min={} stamp_max={} irq57_priority={} handler_priority={}\n",
         SHARED.get(word::STAMP_MIN),
         SHARED.get(word::STAMP_MAX),
         priority(IRQ57),

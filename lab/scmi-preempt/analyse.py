@@ -1,18 +1,32 @@
 #!/usr/bin/env python3
 """Report how long IRQ57 held off proc0's sampler, per mode and SCMI message.
 
-A diagnostic: it prints numbers and applies sanity checks only. A sample is one interval of the
-sampler that held exactly one IRQ57 entry (the product's request count rose by one) and no IRQ53,
-paired one-to-one, in order, with one of Linux's traced transfers; the trace gives its message,
-clock and direction (from the request payload) and its result. An interval with more entries is
-reported as merged and is not a sample. Held off = the interval minus the median quiet pass of
-its own class (what else lay between the two stamps: nothing, a record push, a command poll).
+A diagnostic: it prints numbers and applies sanity checks only.
 
-Exit status: 0 OK (every check holds and every requested target has its requested number of
-successful samples); 1 a sanity check failed; 3 INCOMPLETE (a target is short, or the boot
-batch is partial).
+Boundaries. Every stamp of the sampler has an entry word read right before and right after it
+(the product's published SCMI word, request count in the high half, plus the lab's IRQ53 count);
+when the two agree the boundary is certified and the counts at the stamp are exact. The firmware
+records an interval if and only if the entry word moved around it; every other pass, whatever
+its length, is a quiet pass in its class's histogram (the baseline). Records joined by an
+uncertified boundary form one group whose total is exact but whose split is not (`ambiguous`).
 
-Usage: analyse.py RUN_DIR [--uart UART0_LOG]
+Samples. A sample is a single record, both boundaries certified, exactly one IRQ57 entry,
+not a batch edge (the RUNNING acknowledgement or the STOP poll), paired one-to-one, in send
+order, with one of Linux's traced commands on the RP1 SCMI instance, whose begin, command and
+end events belong together, with a successful response, and with a quiet-pass baseline of its
+own class. Held off = raw interval - the median quiet pass of that class; in `wrapped` mode the
+calibrated span = raw span - the stamp cost (an empty shared-SRAM call between two stamps) and
+outside = held off - calibrated span. Rows print each of these inputs. The firmware's SCMI header
+counts as evidence only when no IRQ57 ran between the end stamp and its read; `wrapped` samples
+need it for the wrapper's span.
+
+Exit status: 0 OK: no sanity check failed, every IRQ57 entry of every measured window is a
+sample (boot included), every planned stage finished and its targets have the planned number of
+samples, the i2s rate was restored, the fixture finished and the UART log matches. 1: a sanity
+check failed. 3 INCOMPLETE: anything else; the rows are still printed, with the counts of every
+exclusion category on the REPORT line.
+
+Usage: analyse.py RUN_DIR --uart UART0_LOG
 """
 
 import argparse
@@ -23,20 +37,26 @@ import sys
 from pathlib import Path
 
 # Header words, as in src/main.rs.
-(MAGIC, VERSION, HEADER_WORDS, CAPACITY, RECORD_WORDS, STATE, MODE, BATCH, THRESHOLD, POLLS, NONCE, GAPS,
+(MAGIC, VERSION, HEADER_WORDS, CAPACITY, RECORD_WORDS, STATE, MODE, BATCH, LIMIT, POLLS, NONCE, GAPS,
  REQUESTS_FIRST, REQUESTS_LAST, REQUESTS_BEFORE, REQUESTS_AFTER, SPURIOUS_BEFORE, SPURIOUS_AFTER,
  DUPLICATES_BEFORE, DUPLICATES_AFTER, WRAP_ENTRIES, ENTRIES53, STAMP_MIN, STAMP_MAX, MS_CYCLES, LENGTH_US,
  POLL_PASSES, CLASSES, BINS, BIN_SHIFT) = range(30)
-LAYOUT = (int.from_bytes(b"SPRE", "little"), 2)
+LAYOUT = (int.from_bytes(b"SPRE", "little"), 3)
 # Record words.
-GAP, END, INFO, HEADER, STATUS, SPAN, WRAPS, WRAP_HEADER, WRAP_ARG0, WRAP_ARG1 = range(10)
-AFTER_RECORD, AFTER_POLL = 1, 2
+OVERFLOW, LONGEST = 32, 36
+(GAP, END, INFO, START_BEFORE, START_AFTER, END_BEFORE, END_AFTER, EVIDENCE, HEADER, STATUS, SPAN,
+ WRAP_HEADER, WRAP_ARG0, WRAP_ARG1) = range(14)
+AFTER_RECORD, AFTER_POLL, STABLE, EDGE = 1, 2, 4, 8
 CLASS_NAMES = {0: "steady", 1: "after-record", 2: "after-poll", 3: "after-record+poll"}
+# Exclusion categories, in REPORT order.
+CATEGORIES = ("merged", "ambiguous", "edge", "unattributed", "error", "no_baseline", "trace_unpaired",
+              "rejected_batch", "outside_window", "irq53")
 
 CYCLES_PER_US = 200
 NS_PER_CYCLE = 1000 / CYCLES_PER_US
 MS_TOLERANCE = 200  # cycles in 1 ms: 0.1 %
 REQUESTS_SATURATED = 0xFFFF
+MASK24 = 0xFF_FFFF
 MODES = {0: "thread", 1: "handler", 2: "wrapped"}
 CLOCK, BASE = 0x14, 0x10
 MESSAGES = {
@@ -70,6 +90,16 @@ def clean(data):
 def fields(text):
     """The `key=value` pairs of a marker line."""
     return dict(re.findall(r"(\w+)=(\S+)", text))
+
+
+def count(word):
+    """The request count of an entry word."""
+    return word >> 16
+
+
+def entries53(start, end):
+    """IRQ53 entries between two entry words (the low half)."""
+    return (end - start) & 0xFFFF
 
 
 def decode(header):
@@ -122,11 +152,12 @@ def hist_quantile(counts, q, width):
 
 
 class Baselines:
-    """Quiet-pass histograms per mode and class, pooled over the batches of that mode."""
+    """Quiet-pass histograms per mode and class, pooled over the batches of that mode, with the
+    passes of LIMIT cycles or more (overflow) and the longest of them."""
 
     def __init__(self):
-        self.counts = {}
-        self.width, self.threshold = 2, 256
+        self.counts, self.overflow, self.longest = {}, {}, {}
+        self.width, self.limit = 4, 1024
 
     def add(self, mode, header, histogram):
         classes, bins = header[CLASSES], header[BINS]
@@ -134,173 +165,304 @@ class Baselines:
             pooled = self.counts.setdefault((mode, c), [0] * bins)
             for i, n in enumerate(histogram[c * bins:(c + 1) * bins]):
                 pooled[i] += n
+            self.overflow[mode, c] = self.overflow.get((mode, c), 0) + header[OVERFLOW + c]
+            self.longest[mode, c] = max(self.longest.get((mode, c), 0), header[LONGEST + c])
         self.width = 1 << header[BIN_SHIFT]
-        self.threshold = header[THRESHOLD]
+        self.limit = header[LIMIT]
 
     def get(self, mode, c):
+        """The class's quiet-pass distribution, or None if it has no pass below LIMIT or its
+        median is not below LIMIT."""
         counts = self.counts.get((mode, c))
-        if not counts or not sum(counts):
+        overflow = self.overflow.get((mode, c), 0)
+        if not counts or not sum(counts) or sum(counts) <= overflow:
             return None
-        q = lambda p: hist_quantile(counts, p, self.width)
-        return {"n": sum(counts), "min": q(0), "p50": q(0.5), "p99": q(0.99), "max": q(1.0)}
+        q = lambda p: hist_quantile(counts + [overflow], p, self.width)
+        longest = self.longest.get((mode, c), 0)
+        return {"n": sum(counts) + overflow, "min": q(0), "p50": q(0.5), "p99": q(0.99),
+                "max": longest if overflow else q(1.0), "overflow": overflow}
 
 
-def check_header(batch, nonce, problems):
-    h, name = batch["header"], batch["name"]
+class Tally:
+    """Sanity problems, exclusion categories and missing items of the whole report."""
 
-    def need(ok, text):
+    def __init__(self):
+        self.problems, self.missing = [], []
+        self.categories = dict.fromkeys(CATEGORIES, 0)
+        self.boot_errors = 0
+
+    def exclude(self, category, n=1):
+        self.categories[category] += n
+
+    def need(self, ok, text):
         if not ok:
-            problems.append(f"{name}: {text}")
+            self.problems.append(text)
+        return ok
 
+
+def certified(r, end):
+    return r[END_BEFORE] == r[END_AFTER] if end else r[START_BEFORE] == r[START_AFTER]
+
+
+def evidence(r):
+    """The firmware's header, status and wrapper data belong to the record's last IRQ57 entry."""
+    return certified(r, True) and r[EVIDENCE] == r[END_AFTER]
+
+
+def check_header(batch, nonce, tally):
+    """Header checks; returns (in-window requests, rejected reason or None)."""
+    h, name = batch["header"], batch["name"]
+    need = lambda ok, text: tally.need(ok, f"{name}: {text}")
     need(tuple(h[:2]) == LAYOUT, "unexpected layout")
     need(h[NONCE] == nonce, f"nonce {h[NONCE]:08x}, run {nonce:08x}")
     boot = batch["mode"] == "boot"
     need(MODES.get(h[MODE]) == batch["mode"] or boot and h[MODE] == 0, f"header mode {h[MODE]}")
     need(h[GAPS] == len(batch["records"]) + batch["lost"], f"gaps={h[GAPS]} records={len(batch['records'])} lost={batch['lost']}")
     need(abs(h[MS_CYCLES] - 1000 * CYCLES_PER_US) <= MS_TOLERANCE, f"ms_cycles={h[MS_CYCLES]}")
-    need(h[REQUESTS_LAST] != REQUESTS_SATURATED, "the product's request count saturated")
-    need(h[ENTRIES53] == 0, f"{h[ENTRIES53]} IRQ53 entries")
-    duplicates = (h[DUPLICATES_AFTER] - h[DUPLICATES_BEFORE]) & U32
-    spurious = (h[SPURIOUS_AFTER] - h[SPURIOUS_BEFORE]) & U32
-    need(duplicates == 0 and spurious == 0, f"{duplicates} duplicate and {spurious} spurious IRQ57 entries")
-    requests = (h[REQUESTS_LAST] - h[REQUESTS_FIRST]) & 0xFFFF
-    if not boot:
-        need((h[REQUESTS_AFTER] - h[REQUESTS_BEFORE]) & U32 == requests,
-             f"requests {(h[REQUESTS_AFTER] - h[REQUESTS_BEFORE]) & U32} around the batch, {requests} sampled")
+    need(count(h[REQUESTS_LAST]) != REQUESTS_SATURATED, "the product's request count saturated")
+    need(batch["lost"] == 0, f"lost={batch['lost']}")
+    requests = (count(h[REQUESTS_LAST]) - count(h[REQUESTS_FIRST])) & 0xFFFF
+    outside = ((count(h[REQUESTS_FIRST]) - h[REQUESTS_BEFORE]) + (h[REQUESTS_AFTER] - count(h[REQUESTS_LAST])))
+    need(outside >= 0, f"request counts out of order: before {h[REQUESTS_BEFORE]}, window "
+         f"{count(h[REQUESTS_FIRST])}..{count(h[REQUESTS_LAST])}, after {h[REQUESTS_AFTER]}")
     if batch["mode"] == "wrapped":
         need(h[WRAP_ENTRIES] == requests, f"wrapper_entries={h[WRAP_ENTRIES]} requests={requests}")
-    return requests
+    duplicates = (h[DUPLICATES_AFTER] - h[DUPLICATES_BEFORE]) & U32
+    spurious = (h[SPURIOUS_AFTER] - h[SPURIOUS_BEFORE]) & U32
+    reason = None
+    if h[ENTRIES53]:
+        reason = f"{h[ENTRIES53]} IRQ53 entries"
+    elif duplicates or spurious:
+        reason = f"{duplicates} duplicate and {spurious} spurious IRQ57 entries"
+    if not boot and outside > 0:
+        tally.exclude("outside_window", outside)
+        reason = reason or f"{outside} IRQ57 entries outside the window"
+    return requests, outside, reason
 
 
-def intervals(batch, problems):
-    """(record, requests in its interval, 'sample'|'merged') for each record; checks the sum."""
-    name, out, total = batch["name"], [], 0
-    previous = None
-    for i, r in enumerate(batch["records"]):
-        info = r[INFO]
-        n, irq53 = (info >> 8) & 0xFF, (info >> 16) & 0xFF
-        if irq53:
-            problems.append(f"{name}: record {i}: {irq53} IRQ53 entries")
-        if n == 0:
-            # The count of an IRQ57 that came right after the previous record's stamp, before its
-            # count was read, went to that record: both intervals hold two entries together.
-            if previous is not None and previous[1] >= 2 and info & AFTER_RECORD:
-                out[-1] = (previous[0], previous[1], "merged")
-                out.append((r, 0, "merged"))
-            else:
-                problems.append(f"{name}: record {i}: a gap without an IRQ57 entry")
-                out.append((r, 0, "unexplained"))
+def groups(batch, tally):
+    """Records joined by uncertified boundaries: [(records, entries)], checked against the chain."""
+    name, records, h = batch["name"], batch["records"], batch["header"]
+    need = lambda ok, text: tally.need(ok, f"{name}: {text}")
+    if not records:
+        need(False, "no records (a batch has two edges)")
+        return []
+    need(records[0][INFO] & EDGE and records[-1][INFO] & EDGE and not any(r[INFO] & EDGE for r in records[1:-1]),
+         "edges are not the first and the last record")
+    need(records[0][START_BEFORE] == h[REQUESTS_FIRST] and records[-1][END_AFTER] == h[REQUESTS_LAST],
+         "the edges do not hold the batch's first and last published word")
+    out, current = [], [records[0]]
+    for i in range(1, len(records)):
+        r, q = records[i - 1], records[i]
+        adjacent = (q[END] - q[GAP]) & MASK24 == r[END]
+        if adjacent:
+            need((q[START_BEFORE], q[START_AFTER]) == (r[END_BEFORE], r[END_AFTER]),
+                 f"record {i}: start boundary differs from record {i - 1}'s end")
         else:
-            out.append((r, n, "sample" if n == 1 else "merged"))
-        if batch["mode"] == "wrapped" and r[WRAPS] != n:
-            problems.append(f"{name}: record {i}: {r[WRAPS]} wrapper entries, {n} requests")
-        elif batch["mode"] != "wrapped" and r[WRAPS]:
-            problems.append(f"{name}: record {i}: wrapper entries in mode {batch['mode']}")
-        total += n
-        previous = out[-1]
-    return out, total
+            need(r[END_BEFORE] == r[END_AFTER] == q[START_BEFORE] == q[START_AFTER],
+                 f"record {i}: the published word moved between records {i - 1} and {i}")
+        if adjacent and not certified(r, True):
+            current.append(q)
+        else:
+            out.append(current)
+            current = [q]
+    out.append(current)
+    result = []
+    for g in out:
+        entries = count(g[-1][END_BEFORE]) - count(g[0][START_AFTER])
+        need(entries >= 0, "the request count went back in a record group")
+        if not g[0][INFO] & EDGE and len(g) == 1 and g[0][START_BEFORE] == g[0][END_AFTER]:
+            need(False, f"record {records.index(g[0])}: recorded although the entry word did not move "
+                 "(the firmware records only intervals with entries)")
+        if any(entries53(r[START_BEFORE], r[END_AFTER]) for r in g):
+            tally.exclude("irq53", max(entries, 0))
+            entries = -1  # rejected below
+        result.append((g, entries))
+    total = sum(count(g[-1][END_BEFORE]) - count(g[0][START_AFTER]) for g, _ in result)
+    requests = (count(h[REQUESTS_LAST]) - count(h[REQUESTS_FIRST])) & 0xFFFF
+    need(total == requests, f"record groups hold {total} requests, the window {requests}")
+    return result
 
 
-def check_batch(batch, nonce, baselines, problems, samples, merged):
+def checked_sample(tally, name, i, r, base, stamp=None):
+    """Held off (and the wrapped span) of a sample; a negative value is a sanity failure."""
+    held = r[GAP] - base["p50"]
+    ok = tally.need(held > 0, f"{name}: group {i}: held off {held} cycles (raw {r[GAP]} - baseline {base['p50']})")
+    if stamp is not None:
+        span = r[SPAN] - stamp
+        ok &= tally.need(0 < span <= held, f"{name}: group {i}: calibrated span {span} cycles (raw {r[SPAN]} - stamp "
+                         f"{stamp}) outside 0..held off {held}")
+    return ok
+
+
+def interval(group, n):
+    """('sample', record) or (category, None) of a record group with n IRQ57 entries."""
+    if any(r[INFO] & EDGE for r in group):
+        return "edge", None
+    if len(group) > 1:
+        return "ambiguous", None
+    if n > 1:
+        return "merged", None
+    return "sample", group[0]
+
+
+def check_batch(batch, nonce, baselines, tally, samples):
     """Pairs records with the trace and appends the samples."""
     name, mode, h = batch["name"], batch["mode"], batch["header"]
-    requests = check_header(batch, nonce, problems)
-    need = lambda ok, text: ok or problems.append(f"{name}: {text}")
-    need(batch["lost"] == 0, f"lost={batch['lost']}")
+    need = lambda ok, text: tally.need(ok, f"{name}: {text}")
+    requests, _, rejected = check_header(batch, nonce, tally)
     need(not batch["trace_loss"], f"trace incomplete: {batch['trace_loss']}")
-    rows, total = intervals(batch, problems)
-    need(total == requests, f"records hold {total} requests, the batch {requests}")
     linux = batch["linux"]
-    need(len(linux) == requests, f"Linux traced {len(linux)} transfers, the batch served {requests}")
-    need(all(t["status"] is not None for t in linux), "a traced transfer has no end")
+    grouped = groups(batch, tally)
+    if rejected:
+        tally.exclude("rejected_batch", requests)
+        print(f"SCMI_PREEMPT_REJECTED {name} {rejected}")
+        return
+    unpaired = batch.get("trace_problems") or [t["problem"] for t in linux if t.get("problem")]
+    if unpaired:
+        # Without a clean send order no command can be tied to an interval.
+        tally.exclude("trace_unpaired", requests)
+        print(f"SCMI_PREEMPT_REJECTED {name} trace events that do not pair: {unpaired[:3]}")
+        return
+    need(len(linux) == requests, f"Linux traced {len(linux)} commands, the window served {requests}")
     pattern = PATTERNS.get(batch["stimulus"]) or [("RATE_GET", batch["clock"], "-")]
     got = [describe(t) for t in linux]
     want = pattern * batch["actions"]
-    need(got == want, f"Linux sent {len(got)} transfers that are not {batch['actions']} x {pattern}"
-         + (f" (first difference at {next(i for i, (a, b) in enumerate(zip(got, want)) if a != b)})"
-            if any(a != b for a, b in zip(got, want)) else ""))
+    first = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), None)
+    need(got == want, f"Linux sent {len(got)} commands that are not {batch['actions']} x {pattern}"
+         + (f" (first difference at {first})" if first is not None else ""))
     position = 0
-    for i, (r, n, verdict) in enumerate(rows):
+    for i, (group, n) in enumerate(grouped):
+        if n < 0:  # an IRQ53 in the group: excluded, its commands skipped
+            position += count(group[-1][END_BEFORE]) - count(group[0][START_AFTER])
+            continue
         paired = linux[position:position + n]
         position += n
         if len(paired) != n:
             break
-        info = r[INFO]
-        stable = bool(info & 4)
-        if n == 1:
-            t = paired[0]
-            if stable:
-                pt, msg, token = decode(r[HEADER])
-                need((pt, msg, token) == (t["pt"], t["msg"], t["seq"] & 0x3FF),
-                     f"record {i}: header {kind(pt, msg)} token {token}, trace {kind(t['pt'], t['msg'])} seq {t['seq']}")
-                need((r[STATUS] == 0) == (t["status"] == 0),
-                     f"record {i}: response status {r[STATUS]:#x}, Linux {t['status']}")
-            if mode == "wrapped":
-                pt, msg, token = decode(r[WRAP_HEADER])
-                need((pt, msg, token) == (t["pt"], t["msg"], t["seq"] & 0x3FF), f"record {i}: wrapper header differs from the trace")
-                expected = payload_words(t["payload"] or "")[:2]
-                need([r[WRAP_ARG0], r[WRAP_ARG1]][:len(expected)] == expected,
-                     f"record {i}: wrapper arguments {r[WRAP_ARG0]:#x} {r[WRAP_ARG1]:#x}, trace payload {expected}")
-        if verdict != "sample":
-            merged[mode] = merged.get(mode, 0) + 1
+        verdict, r = interval(group, n)
+        if n == 0:
             continue
-        message, clock, direction = describe(paired[0])
-        base = baselines.get(mode, info & 3)
+        if verdict != "sample":
+            tally.exclude(verdict, n)
+            continue
+        t = paired[0]
+        own = evidence(r)
+        if own and r[INFO] & STABLE:
+            pt, msg, token = decode(r[HEADER])
+            need((pt, msg, token) == (t["pt"], t["msg"], t["seq"] & 0x3FF),
+                 f"group {i}: header {kind(pt, msg)} token {token}, trace {kind(t['pt'], t['msg'])} seq {t['seq']}")
+            need((r[STATUS] == 0) == (t["status"] == 0), f"group {i}: response status {r[STATUS]:#x}, Linux {t['status']}")
+        if mode == "wrapped":
+            if not own:
+                tally.exclude("unattributed")
+                continue
+            pt, msg, token = decode(r[WRAP_HEADER])
+            need((pt, msg, token) == (t["pt"], t["msg"], t["seq"] & 0x3FF), f"group {i}: wrapper header differs from the trace")
+            expected = payload_words(t["payload"] or "")[:2]
+            need([r[WRAP_ARG0], r[WRAP_ARG1]][:len(expected)] == expected,
+                 f"group {i}: wrapper arguments {r[WRAP_ARG0]:#x} {r[WRAP_ARG1]:#x}, trace payload {expected}")
+        if t["status"] != 0:
+            tally.exclude("error")
+            continue
+        base = baselines.get(mode, r[INFO] & 3)
+        if base is None:
+            tally.exclude("no_baseline")
+            continue
+        if not checked_sample(tally, name, i, r, base, h[STAMP_MIN] if mode == "wrapped" else None):
+            continue
+        message, clock, direction = describe(t)
         samples.append({
             "mode": mode, "kind": message, "clock": clock or "?", "dir": direction, "gap": r[GAP],
-            "class": info & 3, "base": base, "span": r[SPAN] if mode == "wrapped" else None,
-            "stamp": h[STAMP_MIN], "ok": paired[0]["status"] == 0, "by": "firmware+trace" if stable else "trace",
+            "base": base, "span": r[SPAN] if mode == "wrapped" else None, "stamp": h[STAMP_MIN],
+            "by": "firmware+trace" if own and r[INFO] & STABLE else "trace", "status": "ok", "class": r[INFO] & 3,
         })
 
 
-def check_boot(batch, nonce, baselines, problems, samples, partial):
-    """The boot batch has no trace: a sample needs a stable firmware header."""
-    requests = check_header(batch, nonce, problems)
-    rows, total = intervals(batch, problems)
-    if batch["lost"]:
-        partial.append(f"boot lost={batch['lost']}")
-    elif total != requests:
-        problems.append(f"boot: records hold {total} requests, the batch {requests}")
-    unattributed = 0
-    for r, n, verdict in rows:
-        if verdict != "sample":
+def check_boot(batch, nonce, baselines, tally, samples):
+    """The boot batch has no trace: a sample needs the firmware's own evidence."""
+    h = batch["header"]
+    requests, _, rejected = check_header(batch, nonce, tally)
+    grouped = groups(batch, tally)
+    print(f"SCMI_PREEMPT_BOOT coverage_from=first_stamp_after_ready requests_before={count(h[REQUESTS_FIRST])} "
+          f"window={requests} after_window={h[REQUESTS_AFTER] - count(h[REQUESTS_LAST])}")
+    if rejected:
+        tally.exclude("rejected_batch", requests)
+        print(f"SCMI_PREEMPT_REJECTED boot {rejected}")
+        return
+    for i, (group, n) in enumerate(grouped):
+        verdict, r = interval(group, n)
+        if n <= 0:
             continue
-        if not r[INFO] & 4:
-            unattributed += 1
+        if verdict != "sample":
+            tally.exclude(verdict, n)
+            continue
+        if not (evidence(r) and r[INFO] & STABLE):
+            tally.exclude("unattributed")
+            continue
+        base = baselines.get("boot", r[INFO] & 3)
+        if base is None:
+            tally.exclude("no_baseline")
+            continue
+        if not checked_sample(tally, "boot", i, r, base):
             continue
         pt, msg, _ = decode(r[HEADER])
+        # Linux probes optional messages at boot (BASE_DISCOVER_AGENT answers NOT_SUPPORTED):
+        # timed and attributed like any other, shown with their status, not an exclusion.
+        if r[STATUS] != 0:
+            tally.boot_errors += 1
         samples.append({"mode": "boot", "kind": kind(pt, msg), "clock": "-", "dir": "-", "gap": r[GAP],
-                        "class": r[INFO] & 3, "base": baselines.get("boot", r[INFO] & 3), "span": None, "stamp": 0,
-                        "ok": r[STATUS] == 0, "by": "firmware"})
-    merged = sum(1 for _, _, v in rows if v == "merged")
-    if unattributed or merged:
-        partial.append(f"boot unattributed={unattributed} merged={merged}")
+                        "base": base, "span": None, "stamp": 0, "by": "firmware", "class": r[INFO] & 3,
+                        "status": "ok" if r[STATUS] == 0 else f"{r[STATUS]:#x}"})
 
 
-def check_uart(text, meta, batches, problems):
+def check_uart(text, meta, batches, tally):
     lines = text.splitlines()
     pick = lambda prefix: [fields(l) for l in lines if l.startswith(prefix)]
     ready, end, logged = pick("SCMI_PREEMPT_READY "), pick("SCMI_PREEMPT_END "), pick("SCMI_PREEMPT_BATCH ")
     nonce = f"{meta['nonce']:08x}"
     if len(ready) != 1 or ready[0].get("nonce") != nonce:
-        problems.append(f"uart: READY lines {[r.get('nonce') for r in ready]}, run nonce {nonce}")
+        tally.problems.append(f"uart: READY lines {[r.get('nonce') for r in ready]}, run nonce {nonce}")
     elif (ready[0].get("irq57_priority"), ready[0].get("handler_priority")) != ("6", "7"):
-        problems.append(f"uart: priorities {ready[0].get('irq57_priority')}/{ready[0].get('handler_priority')}")
-    if meta.get("finished"):
-        if len(end) != 1 or end[0].get("nonce") != nonce or end[0].get("batches") != str(len(batches)):
-            problems.append(f"uart: END {end}, run nonce {nonce} and {len(batches)} batches")
+        tally.problems.append(f"uart: priorities {ready[0].get('irq57_priority')}/{ready[0].get('handler_priority')}")
+    if len(end) != 1 or end[0].get("nonce") != nonce or end[0].get("batches") != str(len(batches)):
+        (tally.problems if end else tally.missing).append(f"uart: END {end}, run nonce {nonce} and {len(batches)} batches")
     by_seq = {l.get("seq"): l for l in logged if l.get("nonce") == nonce}
     for batch in batches:
         h = batch["header"]
         line = by_seq.get(str(h[BATCH]))
         want = {"mode": str(h[MODE]), "gaps": str(h[GAPS]), "lost": str(batch["lost"]),
-                "requests": str((h[REQUESTS_LAST] - h[REQUESTS_FIRST]) & 0xFFFF), "irq53": str(h[ENTRIES53])}
+                "requests": str((count(h[REQUESTS_LAST]) - count(h[REQUESTS_FIRST])) & 0xFFFF), "irq53": str(h[ENTRIES53])}
         if line is None or any(line.get(k) != v for k, v in want.items()):
-            problems.append(f"uart: batch {h[BATCH]} logged {line}, saved {want}")
+            tally.problems.append(f"uart: batch {h[BATCH]} logged {line}, saved {want}")
     if len(by_seq) != len(batches):
-        problems.append(f"uart: {len(by_seq)} BATCH lines of this nonce, saved {len(batches)}")
+        tally.problems.append(f"uart: {len(by_seq)} BATCH lines of this nonce, saved {len(batches)}")
     if "panicked" in text or "PANIC" in text:
-        problems.append("uart: panic")
+        tally.problems.append("uart: panic")
+
+
+def check_manifest(meta, tally):
+    """Stages, cleanup and completion as the collector recorded them; returns the planned targets."""
+    targets = []
+    if not meta.get("finished"):
+        tally.missing.append("the campaign is not finished (no FINISH sent)")
+    for i, run in enumerate(meta.get("runs", [])):
+        if run.get("outcome") != "ok":
+            tally.missing.append(f"run {i}: outcome {run.get('outcome')} {run.get('error', '')}".rstrip())
+        for stage in run.get("stages", []):
+            label = f"run {i} stage {stage['mode']}/{stage['stimulus']}/{stage['clock']}"
+            if stage.get("state") != "done":
+                tally.missing.append(f"{label}: {stage.get('state')} {stage.get('error', '')}".rstrip())
+            targets += [dict(t, mode=stage["mode"]) for t in stage["targets"]]
+        if run.get("needs_restore"):
+            restore = run.get("restore")
+            if not restore or not restore.get("ok"):
+                tally.missing.append(f"run {i}: i2s rate not restored: {restore}")
+            else:
+                print(f"SCMI_PREEMPT_RESTORE run={i} initial={restore['initial']} restored={restore['restored']} "
+                      f"cycles={restore['cycles']} "
+                      + " ".join(f"{k}={v}" for k, v in sorted(restore.get("kernel", {}).items())))
+    return targets
 
 
 def ns(cycles):
@@ -309,96 +471,92 @@ def ns(cycles):
 
 def report(batches, meta, uart=None):
     """Prints the report and returns the exit status."""
-    problems, partial, samples, merged = [], [], [], {}
+    tally, samples = Tally(), []
     nonce = meta["nonce"]
     sequences = [b["header"][BATCH] for b in batches]
-    if sequences != sorted(set(sequences)) or not batches or batches[0]["mode"] != "boot":
-        problems.append(f"batch sequence {sequences[:5]}... not increasing from the boot batch")
+    tally.need(sequences == list(range(len(batches))) and batches and batches[0]["mode"] == "boot",
+               f"batch sequence {sequences[:8]}... is not 0, 1, 2, ... from the boot batch")
+    targets = check_manifest(meta, tally)
     baselines = Baselines()
     for batch in batches:
         baselines.add(batch["mode"], batch["header"], batch["histogram"])
     for batch in batches:
         if batch["mode"] == "boot":
-            check_boot(batch, nonce, baselines, problems, samples, partial)
+            check_boot(batch, nonce, baselines, tally, samples)
         else:
-            check_batch(batch, nonce, baselines, problems, samples, merged)
-    if uart is not None:
-        check_uart(clean(uart), meta, batches, problems)
-    for run in meta["runs"]:
-        rate = run.get("rate_set")
-        if rate is not None:
-            if rate["restored"] != rate["initial"]:
-                problems.append(f"i2s rate {rate['restored']} after the run, {rate['initial']} before")
-            print(f"SCMI_PREEMPT_KERNEL_LOG cycles={rate['cycles']} "
-                  + " ".join(f"{k}={v}" for k, v in sorted(rate["kernel"].items())))
+            check_batch(batch, nonce, baselines, tally, samples)
+    if uart is None:
+        tally.missing.append("no UART log")
+    else:
+        check_uart(clean(uart), meta, batches, tally)
     for mode in ("boot", *MODES.values()):
+        shortest = min((s["gap"] for s in samples if s["mode"] == mode), default=None)
         for c, label in CLASS_NAMES.items():
             b = baselines.get(mode, c)
             if b is None:
+                if baselines.counts.get((mode, c)) and sum(baselines.counts[mode, c]) + baselines.overflow.get((mode, c), 0):
+                    print(f"SCMI_PREEMPT_BASELINE mode={mode} class={label} unusable overflow={baselines.overflow.get((mode, c), 0)}")
                 continue
-            if b["max"] >= baselines.threshold * 3 // 4:
-                problems.append(f"baseline {mode}/{label}: quiet passes up to {b['max']} cycles, threshold {baselines.threshold}")
+            if shortest is not None and b["max"] >= shortest:
+                tally.missing.append(f"unexplained long pass: {mode}/{label} quiet pass of {b['max']} cycles without an "
+                                     f"entry, the shortest IRQ57 interval {shortest}")
             print(f"SCMI_PREEMPT_BASELINE mode={mode} class={label} passes={b['n']} min_cyc={b['min']} "
-                  f"p50_cyc={b['p50']} p99_cyc={b['p99']} max_cyc={b['max']} bin_cyc={baselines.width}")
-    groups, excluded = {}, {"error": 0, "no_baseline": 0}
+                  f"p50_cyc={b['p50']} p99_cyc={b['p99']} max_cyc={b['max']} overflow={b['overflow']} "
+                  f"bin_cyc={baselines.width} limit_cyc={baselines.limit}")
+    rows = {}
     for s in samples:
-        if not s["ok"]:
-            excluded["error"] += 1
-            continue
-        if s["base"] is None:
-            excluded["no_baseline"] += 1
-            continue
-        groups.setdefault((s["mode"], s["kind"], s["clock"], s["dir"]), []).append(s)
-    for (mode, message, clock, direction), rows in sorted(groups.items()):
-        raw = [s["gap"] for s in rows]
-        held = [s["gap"] - s["base"]["p50"] for s in rows]
+        rows.setdefault((s["mode"], s["kind"], s["clock"], s["dir"], s["status"]), []).append(s)
+    for (mode, message, clock, direction, status), group in sorted(rows.items()):
+        raw = [s["gap"] for s in group]
+        held = [s["gap"] - s["base"]["p50"] for s in group]
+        spread = sorted({s["base"]["max"] - s["base"]["min"] for s in group})
+        used = ",".join(f"{CLASS_NAMES[c]}:{p}" for c, p in sorted({(s["class"], s["base"]["p50"]) for s in group}))
         lo, p50, p99, hi = summary(held)
-        text = (f"SCMI_PREEMPT_ROW mode={mode} kind={message} clock={clock} dir={direction} n={len(rows)} "
+        text = (f"SCMI_PREEMPT_ROW mode={mode} kind={message} clock={clock} dir={direction} status={status} n={len(group)} "
                 f"held_ns_min={ns(lo)} held_ns_p50={ns(p50)} held_ns_p99={ns(p99)} held_ns_max={ns(hi)} "
                 f"raw_cyc_min={min(raw)} raw_cyc_p50={percentile(raw, 0.5)} raw_cyc_max={max(raw)} "
-                f"attributed={'+'.join(sorted({s['by'] for s in rows}))}")
-        if mode == "boot":
-            text += " clock_source=none" + (f" validity=partial({'; '.join(partial)})" if partial else "")
-        else:
-            text += f" clock_source={'trace-payload' if clock != '?' else 'none'}"
+                f"baseline_cyc={used} baseline_spread_cyc={spread[-1]} attributed={'+'.join(sorted({s['by'] for s in group}))}")
+        text += " clock_source=none" if mode == "boot" else f" clock_source={'trace-payload' if clock != '?' else 'none'}"
         if mode == "wrapped":
-            span = [s["span"] for s in rows]
-            adjusted = [s["span"] - s["stamp"] for s in rows]
+            span = [s["span"] for s in group]
+            adjusted = [s["span"] - s["stamp"] for s in group]
             outside = [h - a for h, a in zip(held, adjusted)]
             a = summary(adjusted)
-            text += (f" span_raw_ns_min={ns(min(span))} span_raw_ns_p50={ns(percentile(span, 0.5))} span_raw_ns_max={ns(max(span))}"
+            text += (f" stamp_cyc={group[0]['stamp']} span_raw_ns_min={ns(min(span))} span_raw_ns_p50={ns(percentile(span, 0.5))} span_raw_ns_max={ns(max(span))}"
                      f" span_ns_min={ns(a[0])} span_ns_p50={ns(a[1])} span_ns_p99={ns(a[2])} span_ns_max={ns(a[3])}"
                      f" outside_span_ns_min={ns(min(outside))} outside_span_ns_p50={ns(percentile(outside, 0.5))}"
                      f" outside_span_ns_max={ns(max(outside))}")
         print(text)
-    missing = []
-    for target in meta["targets"]:
-        key = (target["mode"], target["kind"], target["clock"], target["dir"])
-        n = len(groups.get(key, []))
+    for target in targets:
+        key = (target["mode"], target["kind"], target["clock"], target["dir"], "ok")
+        n = len(rows.get(key, []))
         if n < target["n"]:
-            missing.append(f"{'/'.join(key)} n={n} want={target['n']}")
-    missing += partial
-    for problem in problems:
+            tally.missing.append(f"{'/'.join(key[:4])} n={n} want={target['n']}")
+    excluded = sum(tally.categories.values())
+    if excluded:
+        tally.missing.append("excluded IRQ57 entries: " + " ".join(f"{k}={v}" for k, v in tally.categories.items() if v))
+    for problem in tally.problems:
         print(f"SCMI_PREEMPT_SANITY_FAIL {problem}")
-    for item in missing:
+    for item in tally.missing:
         print(f"SCMI_PREEMPT_MISSING {item}")
-    result, status = ("SANITY_FAIL", 1) if problems else ("INCOMPLETE", 3) if missing else ("OK", 0)
-    print(f"SCMI_PREEMPT_REPORT result={result} batches={len(batches)} rows={len(groups)} samples={sum(map(len, groups.values()))} "
-          f"merged={sum(merged.values())} error_responses={excluded['error']} no_baseline={excluded['no_baseline']} "
-          f"problems={len(problems)} missing={len(missing)} scope=diagnostic")
+    result, status = ("SANITY_FAIL", 1) if tally.problems else ("INCOMPLETE", 3) if tally.missing else ("OK", 0)
+    print(f"SCMI_PREEMPT_REPORT result={result} batches={len(batches)} rows={len(rows)} samples={len(samples)} "
+          + " ".join(f"{k}={v}" for k, v in tally.categories.items())
+          + f" boot_error_status={tally.boot_errors} problems={len(tally.problems)} missing={len(tally.missing)} scope=diagnostic")
     return status
 
 
 def load(directory):
     meta = json.loads((directory / "run.json").read_text())
-    batches = [json.loads(line) for line in (directory / "batches.jsonl").read_text().splitlines() if line]
+    path = directory / "batches.jsonl"
+    batches = [json.loads(line) for line in path.read_text().splitlines() if line] if path.exists() else []
     return meta, batches
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("run", type=Path, help="the directory collect.py wrote")
-    parser.add_argument("--uart", type=Path, help="UART0 capture of the same boot")
+    parser.add_argument("--uart", type=Path, help="UART0 capture of the same boot (required for OK)")
     args = parser.parse_args()
     meta, batches = load(args.run)
     uart = args.uart.read_bytes() if args.uart else None

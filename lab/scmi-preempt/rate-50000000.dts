@@ -1,0 +1,20 @@
+/dts-v1/;
+/plugin/;
+/* A node without hardware. The platform bus sets its assigned rate, so Linux sends RATE_SET for
+   i2s (SCMI clock 11), whose consumers are disabled. collect.py applies and removes it.
+   50 MHz: only to restore the rate i2s had before the first cycle (HW 2026-12). */
+/ {
+	fragment@0 {
+		target-path = "/";
+		__overlay__ {
+			scmi-preempt-rate {
+				compatible = "regulator-fixed";
+				regulator-name = "scmi-preempt-rate";
+				regulator-min-microvolt = <1000000>;
+				regulator-max-microvolt = <1000000>;
+				assigned-clocks = <&rp1_scmi_clocks 11>;
+				assigned-clock-rates = <50000000>;
+			};
+		};
+	};
+};

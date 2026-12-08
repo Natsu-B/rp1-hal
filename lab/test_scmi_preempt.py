@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Host tests of scmi-preempt/analyse.py and collect.py with invented records in the recorded format."""
+"""Host tests of scmi-preempt/analyse.py, collect.py and static_check.py with invented records in
+the recorded format, a fake firmware/Linux world for whole collector runs and invented listings."""
 import contextlib
 import copy
 import io
 import json
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -17,27 +19,32 @@ static = labverify.load(LAB / "static_check.py")
 
 NONCE = 0x1A2B3C4D
 WANT = 100
+SERVING = 2
 MODE = {"boot": 0, "thread": 0, "handler": 1, "wrapped": 2}
 MSG = {"RATE_SET": 5, "RATE_GET": 6, "CONFIG_SET": 7}
-PATTERN = {"rate-get": None, "config": a.PATTERNS["config"], "rate-set": a.PATTERNS["rate-set"]}
-STEADY, AFTER_RECORD, AFTER_POLL = 12, 80, 30  # quiet pass cycles per class
+STEADY, AFTER_RECORD, AFTER_POLL = 28, 300, 52  # quiet pass cycles per class (multiples of the bin)
 STAMP = 30
+QUIET = 100  # cycles of quiet passes between two records
+
+
+def word(n):
+    return n << 16 | SERVING
 
 
 def header_word(message, token, protocol=0x14):
     return token << 18 | protocol << 10 | message
 
 
-def payload(kind, clock, direction):
-    words = {"RATE_SET": [0, clock, 25_000_000, 0], "RATE_GET": [clock], "CONFIG_SET": [clock, int(direction == "on")]}[kind]
+def payload(kind, clock, direction="-", rate=25_000_000):
+    words = {"RATE_SET": [0, clock, rate, 0], "RATE_GET": [clock], "CONFIG_SET": [clock, int(direction == "on")]}[kind]
     return "".join(w.to_bytes(4, "little").hex() for w in words)
 
 
 def histogram():
-    h = [0] * (4 * 128)
-    h[0 * 128 + STEADY // 2] = 1_000_000
-    h[1 * 128 + AFTER_RECORD // 2] = 1_000
-    h[2 * 128 + AFTER_POLL // 2] = 50
+    h = [0] * (4 * 256)
+    h[0 * 256 + STEADY // 4] = 1_000_000
+    h[1 * 256 + AFTER_RECORD // 4] = 1_000
+    h[2 * 256 + AFTER_POLL // 4] = 50
     return h
 
 
@@ -45,84 +52,100 @@ def body(kind):
     return {"RATE_SET": 1900, "RATE_GET": 1000, "CONFIG_SET": 1150}.get(kind, 700)
 
 
+def make_batch(sequence, mode, messages, first):
+    """Header, histogram and records of a clean batch: two edges and one record per message, each
+    with certified boundaries and the firmware's evidence. `messages`: (protocol, message id,
+    token, payload words, status, kind name). Returns them and the count after the batch."""
+    wrapped = mode == "wrapped"
+    stamp, n = 1000, first
+    records = [[40, stamp + 40, a.EDGE, word(n), word(n), word(n), word(n), word(n), 0, 0, 0, 0, 0, 0]]
+    stamp += 40
+    for protocol, message, token, words, status, name in messages:
+        stamp += QUIET
+        gap = STEADY + body(name) + (STAMP + 60 if wrapped else 0)
+        h = header_word(message, token, protocol)
+        args = (words + [0xFFFF_FFFF] * 2)[:2]
+        end = (stamp + gap) & a.MASK24
+        records.append([gap, end, 0 | a.STABLE, word(n), word(n), word(n + 1), word(n + 1), word(n + 1), h, status,
+                        body(name) + STAMP if wrapped else 0, h if wrapped else 0,
+                        args[0] if wrapped else 0, args[1] if wrapped else 0])
+        stamp, n = end, n + 1
+    stamp += QUIET
+    records.append([25, (stamp + 25) & a.MASK24, a.AFTER_POLL | a.EDGE, word(n), word(n), word(n), word(n), word(n),
+                    0, 0, 0, 0, 0, 0])
+    header = [0] * 40
+    header[:5] = [a.LAYOUT[0], a.LAYOUT[1], 40, 256, 14]
+    header[a.MODE], header[a.BATCH], header[a.LIMIT], header[a.NONCE] = MODE[mode], sequence, 1024, NONCE
+    header[a.GAPS] = len(records)
+    header[a.REQUESTS_FIRST], header[a.REQUESTS_LAST] = word(first), word(n)
+    header[a.REQUESTS_BEFORE], header[a.REQUESTS_AFTER] = first, n
+    header[a.WRAP_ENTRIES] = n - first if wrapped else 0
+    header[a.STAMP_MIN], header[a.STAMP_MAX] = STAMP, STAMP + 2
+    header[a.MS_CYCLES] = 200_010
+    header[a.CLASSES], header[a.BINS], header[a.BIN_SHIFT] = 4, 256, 2
+    return header, histogram(), records, n
+
+
+def command(kind, clock, token, direction="-", rate=25_000_000, status=0):
+    return {"pt": 0x14, "msg": MSG[kind], "seq": token, "tid": f"{token:x}", "payload": payload(kind, clock, direction, rate),
+            "status": status, "instance": 0, "ch": 0x14, "problem": None}
+
+
 class Campaign:
     def __init__(self):
-        self.sequence, self.token, self.requests = 0, 0, 100
-
-    def header(self, mode, records, requests):
-        h = [0] * 32
-        h[:5] = [a.LAYOUT[0], a.LAYOUT[1], 32, 256, 10]
-        h[a.MODE], h[a.BATCH], h[a.THRESHOLD], h[a.NONCE] = MODE[mode], self.sequence, 256, NONCE
-        h[a.GAPS] = records
-        h[a.REQUESTS_FIRST], h[a.REQUESTS_LAST] = self.requests, self.requests + requests
-        h[a.REQUESTS_BEFORE], h[a.REQUESTS_AFTER] = self.requests, self.requests + requests
-        h[a.WRAP_ENTRIES] = requests if mode == "wrapped" else 0
-        h[a.STAMP_MIN], h[a.STAMP_MAX] = STAMP, STAMP + 2
-        h[a.MS_CYCLES] = 200_010
-        h[a.CLASSES], h[a.BINS], h[a.BIN_SHIFT] = 4, 128, 1
-        self.requests += requests
-        return h
-
-    def record(self, mode, kind_name, message, protocol, words, stable=True, cls=0):
-        token = self.token % 1024
-        self.token += 1
-        h = header_word(message, token, protocol)
-        wrapped = mode == "wrapped"
-        span = body(kind_name) + STAMP
-        gap = {0: STEADY, 1: AFTER_RECORD, 2: AFTER_POLL}[cls] + body(kind_name) + (STAMP + 60 if wrapped else 0)
-        args = (words + [0xFFFF_FFFF] * 2)[:2]
-        return [gap, 1234, cls | int(stable) << 2 | 1 << 8, h, 0, span if wrapped else 0, int(wrapped),
-                h if wrapped else 0, args[0] if wrapped else 0, args[1] if wrapped else 0], token
+        self.sequence, self.token, self.count = 0, 0, 100
 
     def batch(self, mode, stimulus, clock, actions):
         self.sequence += 1
-        pattern = PATTERN[stimulus] or [("RATE_GET", clock, "-")]
-        records, linux = [], []
+        pattern = a.PATTERNS.get(stimulus) or [("RATE_GET", clock, "-")]
+        messages, linux = [], []
         for _ in range(actions):
             for kind_name, clk, direction in pattern:
-                p = payload(kind_name, a.CLOCK_IDS[clk], direction)
-                r, token = self.record(mode, kind_name, MSG[kind_name], 0x14, a.payload_words(p))
-                records.append(r)
-                linux.append({"pt": 0x14, "msg": MSG[kind_name], "seq": token, "payload": p, "status": 0})
+                self.token += 1
+                t = command(kind_name, a.CLOCK_IDS[clk], self.token, direction)
+                linux.append(t)
+                messages.append((0x14, MSG[kind_name], self.token, a.payload_words(t["payload"]), 0, kind_name))
+        header, hist, records, self.count = make_batch(self.sequence, mode, messages, self.count)
         return {"name": f"batch-{self.sequence:04}", "mode": mode, "stimulus": stimulus, "clock": clock,
-                "actions": actions, "header": self.header(mode, len(records), len(records)), "histogram": histogram(),
-                "records": records, "lost": 0, "linux": linux, "trace_loss": None}
+                "actions": actions, "header": header, "histogram": hist, "records": records, "lost": 0,
+                "linux": linux, "trace_problems": [], "trace_loss": None}
 
     def boot(self):
-        records = []
+        messages = []
         for protocol, message in [(0x10, 0), (0x10, 1), (0x14, 0), (0x14, 3), (0x14, 3), (0x14, 4), (0x14, 7)]:
-            r, _ = self.record("boot", a.kind(protocol, message), message, protocol, [])
-            records.append(r)
-        return {"name": "boot", "mode": "boot", "stimulus": "boot", "clock": "-", "actions": 0,
-                "header": self.header("boot", len(records), len(records)), "histogram": histogram(),
-                "records": records, "lost": 0, "linux": None, "trace_loss": None}
+            self.token += 1
+            messages.append((protocol, message, self.token, [], 0, a.kind(protocol, message)))
+        header, hist, records, self.count = make_batch(0, "boot", messages, self.count)
+        return {"name": "boot", "mode": "boot", "stimulus": "boot", "clock": "-", "actions": 0, "header": header,
+                "histogram": hist, "records": records, "lost": 0, "linux": None, "trace_problems": None,
+                "trace_loss": None}
 
 
 def campaign():
     c = Campaign()
     batches = [c.boot()]
-    targets = []
+    stages = []
     for mode in ("thread", "handler", "wrapped"):
         for stimulus, clock, actions in (("rate-get", "sys", 110), ("config", "uart", 110), ("rate-set", "i2s", 110)):
             for half in (actions // 2, actions - actions // 2):
                 batches.append(c.batch(mode, stimulus, clock, half))
-            for kind_name, clk, direction in collect.targets(stimulus, clock):
-                targets.append({"mode": mode, "stimulus": stimulus, "kind": kind_name, "clock": clk, "dir": direction,
-                                "n": WANT})
-    meta = {"nonce": NONCE, "finished": True, "targets": targets,
-            "runs": [{"modes": ["thread", "handler", "wrapped"], "stimuli": ["rate-get", "config", "rate-set"],
-                      "rate_set": {"initial": 50_000_000, "restored": 50_000_000, "cycles": 166,
-                                   "kernel": {"of_leak": 1, "probe_fail": 1}, "kernel_lines": []}}]}
+            stages.append({"mode": mode, "stimulus": stimulus, "clock": clock, "state": "done",
+                           "targets": [{"stimulus": stimulus, "kind": k, "clock": cl, "dir": d, "n": WANT}
+                                       for k, cl, d in collect.targets(stimulus, clock)]})
+    meta = {"nonce": NONCE, "finished": True, "instance": 0,
+            "runs": [{"stages": stages, "outcome": "ok", "needs_restore": True,
+                      "restore": {"initial": 50_000_000, "restored": 50_000_000, "cycles": 166, "ok": True,
+                                  "kernel": {"of_leak": 1, "probe_fail": 1}, "kernel_lines": []}}]}
     return meta, batches
 
 
 def uart(batches, end=True, nonce=NONCE):
-    lines = [f"SCMI_PREEMPT_READY nonce={nonce:08x} threshold=256 stamp_min=30 stamp_max=32 irq57_priority=6 handler_priority=7"]
+    lines = [f"SCMI_PREEMPT_READY nonce={nonce:08x} limit=1024 stamp_min=30 stamp_max=32 irq57_priority=6 handler_priority=7"]
     for b in batches:
         h = b["header"]
         lines.append(f"SCMI_PREEMPT_BATCH nonce={nonce:08x} seq={h[a.BATCH]} mode={h[a.MODE]} gaps={h[a.GAPS]} "
-                     f"lost={b['lost']} requests={(h[a.REQUESTS_LAST] - h[a.REQUESTS_FIRST]) & 0xFFFF} spurious57=0 "
-                     f"duplicates=0 irq53={h[a.ENTRIES53]} wraps={h[a.WRAP_ENTRIES]} ms_cycles=200010 length_us=1")
+                     f"lost={b['lost']} requests={(a.count(h[a.REQUESTS_LAST]) - a.count(h[a.REQUESTS_FIRST])) & 0xFFFF} "
+                     f"spurious57=0 duplicates=0 irq53={h[a.ENTRIES53]} wraps={h[a.WRAP_ENTRIES]} ms_cycles=200010 length_us=1")
     if end:
         lines.append(f"SCMI_PREEMPT_END nonce={nonce:08x} batches={len(batches)}")
     return ("\x1b[0m" + "\r\n".join(lines) + "\r\n").encode()
@@ -139,13 +162,39 @@ def find(batches, mode="thread", stimulus="rate-get"):
     return next(b for b in batches if b["mode"] == mode and b["stimulus"] == stimulus)
 
 
+def report_fields(out):
+    return labverify.fields(next(l for l in out.splitlines() if l.startswith("SCMI_PREEMPT_REPORT ")))
+
+
+def drop(batch, index):
+    """Removes record `index` (keeps the header's gap count)."""
+    del batch["records"][index]
+    batch["header"][a.GAPS] -= 1
+
+
+def adjacent(batch, i):
+    """Makes record i start at record i-1's end stamp."""
+    r, q = batch["records"][i - 1], batch["records"][i]
+    q[a.END] = (r[a.END] + q[a.GAP]) & a.MASK24
+
+
 class Report(unittest.TestCase):
     def setUp(self):
         self.meta, self.batches = campaign()
 
+    def mutate(self, change, expect, status=1, uart_bytes=uart, meta_change=None):
+        batches, meta = copy.deepcopy(self.batches), copy.deepcopy(self.meta)
+        change(batches)
+        if meta_change:
+            meta_change(meta)
+        got, out = run_report(meta, batches, uart_bytes(batches) if uart_bytes else None)
+        self.assertEqual(got, status, out[-3000:])
+        self.assertIn(expect, out)
+        return out
+
     def test_pass(self):
         status, out = run_report(self.meta, self.batches, uart(self.batches))
-        self.assertEqual(status, 0, out)
+        self.assertEqual(status, 0, out[-3000:])
         self.assertIn("SCMI_PREEMPT_REPORT result=OK", out)
         rows = {(f["mode"], f["kind"], f["clock"], f["dir"]): f for f in
                 (labverify.fields(l) for l in out.splitlines() if l.startswith("SCMI_PREEMPT_ROW "))}
@@ -156,13 +205,19 @@ class Report(unittest.TestCase):
         self.assertEqual(r["span_ns_min"], str(1000 * 5))
         self.assertEqual(r["outside_span_ns_min"], str((STAMP + 60) * 5))
         self.assertEqual(r["clock_source"], "trace-payload")
+        self.assertEqual(r["baseline_spread_cyc"], "0")
         self.assertEqual(rows["thread", "RATE_GET", "sys", "-"]["held_ns_p50"], str(1000 * 5))
         self.assertEqual(rows["handler", "CONFIG_SET", "uart", "on"]["n"], "110")
         self.assertEqual(rows["handler", "CONFIG_SET", "uart", "off"]["n"], "110")
         self.assertEqual(rows["thread", "RATE_GET", "i2s", "-"]["n"], "220")
         self.assertEqual(rows["boot", "CLOCK_ATTRIBUTES", "-", "-"]["clock_source"], "none")
-        self.assertIn("SCMI_PREEMPT_BASELINE mode=thread class=steady passes=6000000 min_cyc=12 p50_cyc=12", out)
-        self.assertIn("SCMI_PREEMPT_KERNEL_LOG cycles=166 of_leak=1 probe_fail=1", out)
+        self.assertIn("SCMI_PREEMPT_BOOT coverage_from=first_stamp_after_ready requests_before=100 window=7", out)
+        self.assertIn("SCMI_PREEMPT_BASELINE mode=thread class=steady passes=6000000 min_cyc=28 p50_cyc=28", out)
+        self.assertEqual(r["baseline_cyc"], "steady:28")
+        self.assertEqual(r["stamp_cyc"], str(STAMP))
+        self.assertIn("SCMI_PREEMPT_RESTORE run=0 initial=50000000 restored=50000000 cycles=166 of_leak=1 probe_fail=1", out)
+        f = report_fields(out)
+        self.assertTrue(all(f[k] == "0" for k in a.CATEGORIES), f)
 
     def test_load_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -170,52 +225,97 @@ class Report(unittest.TestCase):
             (d / "run.json").write_text(json.dumps(self.meta))
             (d / "batches.jsonl").write_text("".join(json.dumps(b) + "\n" for b in self.batches))
             meta, batches = a.load(d)
-        self.assertEqual(run_report(meta, batches)[0], 0)
+        self.assertEqual(run_report(meta, batches, uart(batches))[0], 0)
 
-    def mutate(self, change, expect, status=1, uart_bytes=None, meta_change=None):
-        batches, meta = copy.deepcopy(self.batches), copy.deepcopy(self.meta)
-        change(batches)
-        if meta_change:
-            meta_change(meta)
-        got, out = run_report(meta, batches, uart_bytes(batches) if uart_bytes else None)
-        self.assertEqual(got, status, out)
-        self.assertIn(expect, out)
-        return out
-
-    # Finding 1: every IRQ57 entry in one interval; merged intervals are not samples.
-    def test_gap_without_irq57(self):
+    # Finding 1: boundaries, edges and the window.
+    def test_interleaving_2_1(self):
+        """A after record 1's start, B across its end stamp, C before record 2's end: the counts
+        would read 2, 1 after the stamp; the uncertified boundary joins both into one group."""
         def change(batches):
             b = find(batches)
-            b["records"][3][a.INFO] &= ~0xFF00
-        self.mutate(change, "record 3: a gap without an IRQ57 entry")
+            r1, r2 = b["records"][1], b["records"][2]
+            n = a.count(r1[a.START_AFTER])
+            r1[a.END_BEFORE], r1[a.END_AFTER] = word(n + 1), word(n + 2)
+            r2[a.START_BEFORE], r2[a.START_AFTER] = word(n + 1), word(n + 2)
+            r2[a.END_BEFORE] = r2[a.END_AFTER] = r2[a.EVIDENCE] = word(n + 3)
+            adjacent(b, 2)
+            drop(b, 3)
+        out = self.mutate(change, "ambiguous=3", status=3)
+        self.assertNotIn("SANITY_FAIL", out)
 
-    def test_merged_interval(self):
+    def test_interleaving_2_0(self):
         def change(batches):
             b = find(batches)
-            b["records"][3][a.INFO] += 1 << 8
-            del b["records"][4]
-            b["header"][a.GAPS] -= 1
-        self.mutate(change, "merged=1", status=0)
+            r1, r2 = b["records"][1], b["records"][2]
+            n = a.count(r1[a.START_AFTER])
+            r1[a.END_BEFORE], r1[a.END_AFTER] = word(n + 1), word(n + 2)
+            r2[a.START_BEFORE], r2[a.START_AFTER] = word(n + 1), word(n + 2)
+            adjacent(b, 2)
+        self.mutate(change, "ambiguous=2", status=3)
 
-    def test_carried_count(self):
-        """An IRQ57 right after a record's stamp: 2 then 0 requests, both merged, no failure."""
+    def test_boundary_chain_checked(self):
         def change(batches):
             b = find(batches)
-            b["records"][3][a.INFO] += 1 << 8
-            b["records"][4][a.INFO] = (b["records"][4][a.INFO] & ~0xFF03) | a.AFTER_RECORD
-        self.mutate(change, "merged=2", status=0)
+            b["records"][2][a.START_AFTER] += 1 << 16
+        self.mutate(change, "record 2: the published word moved between records 1 and 2")
+
+    def test_boot_header_advance(self):
+        """An IRQ57 after the end stamp but before the header read: the header is the next one."""
+        def change(batches):
+            r = batches[0]["records"][2]
+            r[a.EVIDENCE] += 1 << 16
+        self.mutate(change, "unattributed=1", status=3)
+
+    def test_wrapped_evidence_advance(self):
+        def change(batches):
+            find(batches, "wrapped")["records"][2][a.EVIDENCE] += 1 << 16
+        self.mutate(change, "unattributed=1", status=3)
+
+    def test_direct_evidence_advance_is_attributed_by_trace(self):
+        def change(batches):
+            find(batches)["records"][2][a.EVIDENCE] += 1 << 16
+        out = self.mutate(change, "result=OK", status=0)
+        self.assertIn("attributed=firmware+trace+trace", out)
+
+    def test_entry_in_acknowledgement_edge(self):
+        def change(batches):
+            b = find(batches)
+            n = a.count(b["records"][0][a.END_AFTER])
+            b["records"][0][a.END_BEFORE] = b["records"][0][a.END_AFTER] = b["records"][0][a.EVIDENCE] = word(n + 1)
+            drop(b, 1)
+        self.mutate(change, "edge=1", status=3)
+
+    def test_entry_in_stop_edge(self):
+        def change(batches):
+            b = find(batches)
+            last = b["records"][-1]
+            n = a.count(last[a.START_AFTER])
+            drop(b, len(b["records"]) - 2)
+            last[a.START_BEFORE] = last[a.START_AFTER] = word(n - 1)
+        self.mutate(change, "edge=1", status=3)
+
+    def test_edges_required(self):
+        def change(batches):
+            find(batches)["records"][0][a.INFO] &= ~a.EDGE
+        self.mutate(change, "edges are not the first and the last record")
+
+    def test_outside_window(self):
+        def change(batches):
+            find(batches)["header"][a.REQUESTS_AFTER] += 1
+        out = self.mutate(change, "outside_window=1", status=3)
+        self.assertIn("rejected_batch=55", out)
 
     def test_requests_sum(self):
-        self.mutate(lambda batches: find(batches)["header"].__setitem__(a.REQUESTS_LAST, find(batches)["header"][a.REQUESTS_LAST] + 1),
-                    "records hold 55 requests, the batch 56")
-
-    def test_requests_around_batch(self):
-        self.mutate(lambda batches: find(batches)["header"].__setitem__(a.REQUESTS_AFTER, 0), "around the batch")
+        def change(batches):
+            h = find(batches)["header"]
+            h[a.REQUESTS_LAST] += 1 << 16
+            h[a.REQUESTS_AFTER] += 1
+        self.mutate(change, "the edges do not hold the batch's first and last published word")
 
     def test_saturated(self):
         def change(batches):
             h = find(batches)["header"]
-            h[a.REQUESTS_FIRST], h[a.REQUESTS_LAST] = 0xFFFF - 55, 0xFFFF
+            h[a.REQUESTS_LAST] = word(0xFFFF)
         self.mutate(change, "request count saturated")
 
     def test_lost(self):
@@ -225,156 +325,203 @@ class Report(unittest.TestCase):
             b["header"][a.GAPS] += 1
         self.mutate(change, "lost=1")
 
-    # Finding 2: one-to-one pairing with the trace, stable headers, IRQ53.
+    # Finding 2: anything but a certified, attributed, baselined sample is INCOMPLETE.
+    def test_merged_with_surplus(self):
+        def change(batches):
+            b = find(batches)
+            r1, r2 = b["records"][1], b["records"][2]
+            r1[a.END_BEFORE] = r1[a.END_AFTER] = r1[a.EVIDENCE] = r2[a.END_AFTER]
+            drop(b, 2)
+        self.mutate(change, "merged=2", status=3)
+
+    def test_error_with_surplus(self):
+        def change(batches):
+            b = find(batches)
+            b["linux"][4]["status"] = -110
+            b["records"][5][a.STATUS] = 0xFFFF_FFFD
+        self.mutate(change, "error=1", status=3)
+
+    def test_no_baseline_with_surplus(self):
+        self.mutate(lambda batches: find(batches)["records"][1].__setitem__(a.INFO, a.STABLE | 3), "no_baseline=1", status=3)
+
+    def test_boot_no_baseline(self):
+        def change(batches):
+            batches[0]["histogram"] = [0] * (4 * 256)
+        self.mutate(change, "no_baseline=7", status=3)
+
+    def test_boot_error_status_is_a_row(self):
+        def change(batches):
+            batches[0]["records"][-2][a.STATUS] = 0xFFFF_FFFF
+        out = self.mutate(change, "boot_error_status=1", status=0)
+        self.assertIn("status=0xffffffff", out)
+
+    def test_irq53_rejects_batch(self):
+        out = self.mutate(lambda batches: find(batches)["header"].__setitem__(a.ENTRIES53, 1), "rejected_batch=55", status=3)
+        self.assertIn("1 IRQ53 entries", out)
+
+    def test_duplicates_reject_batch(self):
+        self.mutate(lambda batches: find(batches)["header"].__setitem__(a.DUPLICATES_AFTER, 1), "rejected_batch=55", status=3)
+
+    def test_spurious_reject_batch(self):
+        self.mutate(lambda batches: find(batches)["header"].__setitem__(a.SPURIOUS_AFTER, 2), "0 duplicate and 2 spurious", status=3)
+
+    # Pairing with the trace.
     def test_header_mismatch(self):
-        """The review's case: a CONFIG_SET record turned into RATE_GET with token and counts unchanged."""
+        """A CONFIG_SET record turned into RATE_GET with token and counts unchanged."""
         def change(batches):
-            r = find(batches, stimulus="config")["records"][0]
+            r = find(batches, stimulus="config")["records"][1]
             r[a.HEADER] = (r[a.HEADER] & ~0xFF) | 6
-        self.mutate(change, "record 0: header RATE_GET")
-
-    def test_unstable_header_is_attributed_by_trace(self):
-        def change(batches):
-            r = find(batches, stimulus="config")["records"][0]
-            r[a.HEADER] = 0xDEAD
-            r[a.INFO] &= ~4
-        out = self.mutate(change, "result=OK", status=0)
-        self.assertIn("attributed=firmware+trace+trace", out)
-
-    def test_irq53_in_record(self):
-        self.mutate(lambda batches: find(batches)["records"][2].__setitem__(a.INFO, find(batches)["records"][2][a.INFO] | 1 << 16),
-                    "record 2: 1 IRQ53 entries")
-
-    def test_irq53_in_batch(self):
-        self.mutate(lambda batches: find(batches)["header"].__setitem__(a.ENTRIES53, 1), "1 IRQ53 entries")
+        self.mutate(change, "group 1: header RATE_GET")
 
     def test_linux_count(self):
-        self.mutate(lambda batches: find(batches)["linux"].pop(), "Linux traced 54 transfers")
+        self.mutate(lambda batches: find(batches)["linux"].pop(), "Linux traced 54 commands")
 
-    def test_unfinished_transfer(self):
-        self.mutate(lambda batches: find(batches)["linux"][5].update(status=None), "a traced transfer has no end")
-
-    def test_foreign_transfer(self):
+    def test_foreign_clock(self):
         def change(batches):
-            t = find(batches)["linux"][7]
-            t["payload"] = payload("RATE_GET", a.CLOCK_IDS["eth"], "-")
+            find(batches)["linux"][7]["payload"] = payload("RATE_GET", a.CLOCK_IDS["eth"])
         self.mutate(change, "first difference at 7")
 
-    # Finding 3: wrapped records against the request payload.
+    def test_trace_problem_rejects_pairing(self):
+        def change(batches):
+            find(batches)["linux"][3]["problem"] = "ambiguous begin"
+        self.mutate(change, "trace_unpaired=55", status=3)
+
+    def test_trace_events_without_command(self):
+        def change(batches):
+            find(batches)["trace_problems"] = ["begin pt=14 msg=06 seq=0001 without a command"]
+        self.mutate(change, "trace_unpaired=55", status=3)
+
+    def test_trace_loss(self):
+        self.mutate(lambda batches: find(batches).update(trace_loss="LOST EVENTS marker"), "trace incomplete: LOST EVENTS")
+
+    # Wrapped records against the request payload.
     def test_wrapper_direction(self):
         def change(batches):
-            r = find(batches, "wrapped", "config")["records"][0]
-            r[a.WRAP_ARG1] = 0
-        self.mutate(change, "record 0: wrapper arguments")
+            find(batches, "wrapped", "config")["records"][1][a.WRAP_ARG1] = 0
+        self.mutate(change, "group 1: wrapper arguments")
 
     def test_wrapper_header(self):
-        self.mutate(lambda batches: find(batches, "wrapped")["records"][1].__setitem__(a.WRAP_HEADER, 0),
-                    "record 1: wrapper header differs")
-
-    def test_wrapper_entries(self):
-        self.mutate(lambda batches: find(batches, "wrapped")["records"][1].__setitem__(a.WRAPS, 2),
-                    "record 1: 2 wrapper entries, 1 requests")
+        self.mutate(lambda batches: find(batches, "wrapped")["records"][2].__setitem__(a.WRAP_HEADER, 0),
+                    "group 2: wrapper header differs")
 
     def test_wrapper_total(self):
         self.mutate(lambda batches: find(batches, "wrapped")["header"].__setitem__(a.WRAP_ENTRIES, 1), "wrapper_entries=1")
 
-    def test_wrapper_in_thread_mode(self):
-        self.mutate(lambda batches: find(batches)["records"][0].__setitem__(a.WRAPS, 1), "wrapper entries in mode thread")
-
-    # Finding 4: per-class baselines.
+    # Baselines.
     def test_class_baseline(self):
         def change(batches):
-            r = find(batches)["records"][0]
+            r = find(batches)["records"][1]
             r[a.INFO] |= a.AFTER_RECORD
             r[a.GAP] += AFTER_RECORD - STEADY
         out = self.mutate(change, "result=OK", status=0)
         row = next(labverify.fields(l) for l in out.splitlines() if l.startswith("SCMI_PREEMPT_ROW mode=thread kind=RATE_GET clock=sys"))
         self.assertEqual(row["held_ns_max"], str(1000 * 5))
 
-    def test_no_baseline(self):
+    def test_unexplained_long_pass(self):
+        """A quiet pass (no entry) longer than the shortest IRQ57 interval of its mode."""
         def change(batches):
-            find(batches)["records"][0][a.INFO] |= 3
-        self.mutate(change, "no_baseline=1", status=0)
+            h = find(batches)["header"]
+            h[a.OVERFLOW + 0], h[a.LONGEST + 0] = 1, 1500
+        out = self.mutate(change, "unexplained long pass: thread/steady quiet pass of 1500 cycles", status=3)
+        self.assertIn("overflow=1", out)
 
-    def test_baseline_near_threshold(self):
+    def test_overflowing_median_is_no_baseline(self):
         def change(batches):
-            find(batches)["histogram"][2 * 128 + 100] = 1
-        self.mutate(change, "baseline thread/after-poll: quiet passes up to 200")
+            for b in batches:
+                if b["mode"] == "thread":
+                    b["histogram"][1 * 256 + AFTER_RECORD // 4] = 0
+                    b["header"][a.OVERFLOW + 1], b["header"][a.LONGEST + 1] = 1000, 1100
+            find(batches)["records"][1][a.INFO] |= a.AFTER_RECORD
+        self.mutate(change, "no_baseline=1", status=3)
+
+    def test_negative_held_off(self):
+        def change(batches):
+            find(batches)["records"][1][a.GAP] = STEADY - 4
+        self.mutate(change, "held off -4 cycles (raw 24 - baseline 28)")
+
+    def test_negative_outside_span(self):
+        """a176: a wrapped sample whose span exceeds its interval (outside span -3.795 us)."""
+        def change(batches):
+            r = find(batches, "wrapped")["records"][1]
+            r[a.SPAN] = r[a.GAP] + 500
+        self.mutate(change, "calibrated span")
+
+    def test_record_chain_of_a176(self):
+        """a176's defect in this format: after-record passes of 292 cycles recorded although no
+        entry happened, until the ring was full; records lost. The firmware no longer decides by
+        duration, so such records cannot come from it; the analyser names them."""
+        def change(batches):
+            b = find(batches)
+            r = b["records"][1]
+            chain, end = [], r[a.END]
+            for _ in range(5):
+                end = (end + 292) & a.MASK24
+                chain.append([292, end, a.AFTER_RECORD, r[a.END_AFTER], r[a.END_AFTER], r[a.END_AFTER], r[a.END_AFTER],
+                              r[a.END_AFTER], r[a.HEADER], 0, 0, 0, 0, 0])
+            b["records"][2:2] = chain
+            b["lost"] = 3
+            b["header"][a.GAPS] += 5 + 3
+        out = self.mutate(change, "record 2: recorded although the entry word did not move")
+        self.assertIn("lost=3", out)
+        self.assertIn("merged=0", out)
 
     def test_clock_rate(self):
         self.mutate(lambda batches: find(batches)["header"].__setitem__(a.MS_CYCLES, 190_000), "ms_cycles=190000")
 
-    # Finding 5: accounting and failed responses.
-    def test_duplicates(self):
-        self.mutate(lambda batches: find(batches)["header"].__setitem__(a.DUPLICATES_AFTER, 1), "1 duplicate and 0 spurious")
-
-    def test_spurious(self):
-        self.mutate(lambda batches: find(batches)["header"].__setitem__(a.SPURIOUS_AFTER, 2), "0 duplicate and 2 spurious")
-
-    def test_error_response_not_coverage(self):
+    # Finding 4: manifest, sequence and completion.
+    def test_sequence_gap(self):
         def change(batches):
-            for b in batches:
-                if b["mode"] == "thread" and b["stimulus"] == "rate-set":
-                    for i, t in enumerate(b["linux"]):
-                        if t["msg"] == 5:
-                            t["status"] = -22
-                            b["records"][i][a.STATUS] = 0xFFFF_FFFE
-        out = self.mutate(change, "SCMI_PREEMPT_MISSING thread/RATE_SET/i2s/- n=0 want=100", status=3)
-        self.assertIn("error_responses=110", out)
+            batches.remove(find(batches, "handler", "config"))
+        self.mutate(change, "is not 0, 1, 2, ...")
 
-    def test_status_mismatch(self):
-        self.mutate(lambda batches: find(batches)["records"][0].__setitem__(a.STATUS, 1), "record 0: response status 0x1")
+    def test_unfinished(self):
+        self.mutate(lambda batches: None, "the campaign is not finished", status=3,
+                    uart_bytes=lambda b: uart(b, end=False), meta_change=lambda m: m.update(finished=False))
 
-    def test_boot_lost_is_partial(self):
-        def change(batches):
-            batches[0]["lost"] = 2
-            batches[0]["header"][a.GAPS] += 2
-        out = self.mutate(change, "SCMI_PREEMPT_MISSING boot lost=2", status=3)
-        self.assertIn("validity=partial(boot lost=2)", out)
+    def test_no_uart(self):
+        self.mutate(lambda batches: None, "no UART log", status=3, uart_bytes=None)
 
-    def test_boot_unattributed_is_partial(self):
-        self.mutate(lambda batches: batches[0]["records"][1].__setitem__(a.INFO, 1 << 8),
-                    "SCMI_PREEMPT_MISSING boot unattributed=1 merged=0", status=3)
+    def test_failed_stage(self):
+        def meta_change(m):
+            m["runs"][0]["stages"][-1].update(state="failed", error="RuntimeError: i2s has a consumer")
+            m["runs"][0].update(outcome="failed")
+        self.mutate(lambda batches: None, "stage wrapped/rate-set/i2s: failed RuntimeError: i2s has a consumer",
+                    status=3, meta_change=meta_change)
 
-    # Finding 6: trace loss, identity of the evidence, coverage rule.
-    def test_trace_loss(self):
-        self.mutate(lambda batches: find(batches).update(trace_loss="LOST EVENTS marker"), "trace incomplete: LOST EVENTS")
+    def test_open_stage(self):
+        self.mutate(lambda batches: None, "stage thread/config/uart: running", status=3,
+                    meta_change=lambda m: m["runs"][0]["stages"][1].update(state="running"))
 
-    def test_nonce(self):
-        self.mutate(lambda batches: find(batches)["header"].__setitem__(a.NONCE, 7), "nonce 00000007")
+    def test_restore_missing(self):
+        self.mutate(lambda batches: None, "i2s rate not restored: None", status=3,
+                    meta_change=lambda m: m["runs"][0].update(restore=None))
 
-    def test_sequence(self):
-        def change(batches):
-            batches[2]["header"][a.BATCH] = 1
-        self.mutate(change, "not increasing")
+    def test_restore_failed(self):
+        self.mutate(lambda batches: None, "i2s rate not restored", status=3,
+                    meta_change=lambda m: m["runs"][0]["restore"].update(ok=False, restored=25_000_000))
 
-    def test_coverage(self):
-        self.mutate(lambda batches: batches.remove(find(batches, "handler", "rate-set")),
-                    "SCMI_PREEMPT_MISSING handler/RATE_SET/i2s/- n=55 want=100", status=3)
+    def test_coverage_short(self):
+        def meta_change(m):
+            for stage in m["runs"][0]["stages"]:
+                for t in stage["targets"]:
+                    t["n"] = 111
+        self.mutate(lambda batches: None, "SCMI_PREEMPT_MISSING thread/RATE_GET/sys/- n=110 want=111", status=3,
+                    meta_change=meta_change)
 
-    def test_uart_ok(self):
-        self.mutate(lambda batches: None, "result=OK", status=0, uart_bytes=uart)
-
+    # Finding 6 evidence: UART.
     def test_uart_ready_nonce(self):
         self.mutate(lambda batches: None, "uart: READY lines", uart_bytes=lambda b: uart(b, nonce=5))
 
     def test_uart_end_missing(self):
-        self.mutate(lambda batches: None, "uart: END []", uart_bytes=lambda b: uart(b, end=False))
-
-    def test_uart_end_not_needed_when_unfinished(self):
-        self.mutate(lambda batches: None, "result=OK", status=0, uart_bytes=lambda b: uart(b, end=False),
-                    meta_change=lambda m: m.update(finished=False))
+        self.mutate(lambda batches: None, "uart: END []", status=3, uart_bytes=lambda b: uart(b, end=False))
 
     def test_uart_batch_fields(self):
         def bad(batches):
-            text = uart(batches).decode().replace(f"seq=3 mode=0", "seq=3 mode=2")
-            return text.encode()
+            return uart(batches).decode().replace("seq=3 mode=0", "seq=3 mode=2").encode()
         self.mutate(lambda batches: None, "uart: batch 3 logged", uart_bytes=bad)
 
-    # Finding 8: the i2s rate is restored.
-    def test_rate_restored(self):
-        self.mutate(lambda batches: None, "i2s rate 25000000 after the run, 50000000 before",
-                    meta_change=lambda m: m["runs"][0]["rate_set"].update(restored=25_000_000))
+    def test_nonce(self):
+        self.mutate(lambda batches: find(batches)["header"].__setitem__(a.NONCE, 7), "nonce 00000007")
 
     def test_percentile(self):
         self.assertEqual(a.summary(list(range(1, 1001))), (1, 500, 990, 1000))
@@ -382,77 +529,365 @@ class Report(unittest.TestCase):
         self.assertEqual(a.hist_quantile([0, 3, 0, 1], 1.0, 2), 6)
 
 
-class Collector(unittest.TestCase):
-    TRACE = (
-        "# tracer: nop\n"
-        "#\n"
-        "# entries-in-buffer/entries-written: 6/6   #P:4\n"
-        "   python3-812 [001] ..... 120.000001: scmi_xfer_begin: pt=14 msg_id=07 seq=0001 transfer_id=10001 poll=0\n"
-        "   python3-812 [001] ..... 120.000002: scmi_msg_dump: id=0 ch=10 pt=14 t=CMND msg_id=07 seq=0001 s=0 pyld=0100000001000000\n"
-        "   python3-812 [001] ..... 120.000009: scmi_msg_dump: id=0 ch=10 pt=14 t=RESP msg_id=07 seq=0001 s=0 pyld=\n"
-        "   python3-812 [001] ..... 120.000010: scmi_xfer_end: pt=14 msg_id=07 seq=0001 transfer_id=10001 s=0\n"
-        "   python3-812 [001] ..... 120.000101: scmi_xfer_begin: pt=14 msg_id=06 seq=0002 transfer_id=10002 poll=0\n"
-        "   python3-812 [001] ..... 120.000102: scmi_msg_dump: id=0 ch=10 pt=14 t=CMND msg_id=06 seq=0002 s=0 pyld=01000000\n"
-    )
+class Trace(unittest.TestCase):
+    HEAD = "# tracer: nop\n#\n# entries-in-buffer/entries-written: 9/9   #P:4\n"
 
-    def test_transfers(self):
-        got = collect.transfers(self.TRACE)
-        self.assertEqual(got, [
-            {"pt": 0x14, "msg": 7, "seq": 1, "payload": "0100000001000000", "status": 0},
-            {"pt": 0x14, "msg": 6, "seq": 2, "payload": "01000000", "status": None},
-        ])
-        self.assertEqual(collect.describe(got[0]), ("CONFIG_SET", 1, "on"))
-        self.assertEqual(a.describe(got[0]), ("CONFIG_SET", "uart", "on"))
-        self.assertEqual(collect.successful(got, ("CONFIG_SET", "uart", "on")), 1)
-        self.assertEqual(collect.successful(got, ("RATE_GET", "uart", "-")), 0)  # no end yet
+    @staticmethod
+    def begin(seq, tid, msg=6):
+        return f"  p-1 [001] ..... 1.0: scmi_xfer_begin: pt=14 msg_id={msg:02X} seq={seq:04X} transfer_id={tid:X} poll=0\n"
+
+    @staticmethod
+    def cmnd(seq, payload_hex, instance=0, msg=6):
+        return (f"  p-1 [002] ..... 1.0: scmi_msg_dump: id={instance} ch=14 pt=14 t=CMND msg_id={msg:02X} seq={seq:04X} "
+                f"s=0 pyld={payload_hex}\n")
+
+    @staticmethod
+    def end(seq, tid, s=0, msg=6):
+        return f"  p-1 [001] ..... 1.0: scmi_xfer_end: pt=14 msg_id={msg:02X} seq={seq:04X} transfer_id={tid:X} s={s}\n"
+
+    def test_send_order(self):
+        """BEGIN 1, BEGIN 2, but 2 sends first: the commands come in CMND order."""
+        text = (self.HEAD + self.begin(1, 0x10) + self.begin(2, 0x11) + self.cmnd(2, "02000000") + self.cmnd(1, "05000000")
+                + self.end(2, 0x11) + self.end(1, 0x10))
+        commands, problems = collect.transfers(text)
+        self.assertEqual([t["seq"] for t in commands], [2, 1])
+        self.assertEqual([a.describe(t)[1] for t in commands], ["sys", "eth"])
+        self.assertEqual(problems, [])
+        self.assertTrue(all(t["problem"] is None and t["status"] == 0 for t in commands))
+
+    def test_two_instances_equal_token(self):
+        text = (self.HEAD + self.begin(5, 0x10) + self.begin(5, 0x20) + self.cmnd(5, "02000000", instance=0)
+                + self.cmnd(5, "02000000", instance=1) + self.end(5, 0x10) + self.end(5, 0x20))
+        commands, _ = collect.transfers(text)
+        mine = collect.ours(commands, 0)
+        self.assertTrue(mine and all(t["problem"] for t in mine))
+
+    def test_other_instance_dropped(self):
+        text = self.HEAD + self.begin(5, 0x20) + self.cmnd(5, "02000000", instance=1) + self.end(5, 0x20)
+        commands, problems = collect.transfers(text)
+        self.assertEqual(collect.ours(commands, 0), [])
+        self.assertEqual(problems, [])
+
+    def test_orphans(self):
+        text = self.HEAD + self.begin(1, 0x10) + self.end(9, 0x99) + self.begin(2, 0x11) + self.cmnd(2, "02000000")
+        commands, problems = collect.transfers(text)
+        self.assertEqual([t["problem"] for t in commands], ["no end"])
+        self.assertEqual(len(problems), 2)  # end without begin, begin without command
 
     def test_trace_loss(self):
-        self.assertIsNone(collect.trace_loss(self.TRACE, [0, 0]))
-        self.assertEqual(collect.trace_loss(self.TRACE + "CPU:1 [LOST EVENTS]\n", [0]), "LOST EVENTS marker")
-        self.assertEqual(collect.trace_loss(self.TRACE + "CPU:1 [LOST 12 EVENTS]\n", [0]), "LOST EVENTS marker")
-        self.assertIn("6/9", collect.trace_loss(self.TRACE.replace("6/6", "6/9"), [0]))
-        self.assertIn("overrun", collect.trace_loss(self.TRACE, [0, 3]))
+        self.assertIsNone(collect.trace_loss(self.HEAD, [0, 0]))
+        self.assertEqual(collect.trace_loss(self.HEAD + "CPU:1 [LOST EVENTS]\n", [0]), "LOST EVENTS marker")
+        self.assertEqual(collect.trace_loss(self.HEAD + "CPU:1 [LOST 12 EVENTS]\n", [0]), "LOST EVENTS marker")
+        self.assertIn("9/12", collect.trace_loss(self.HEAD.replace("9/9", "9/12"), [0]))
+        self.assertIn("overrun", collect.trace_loss(self.HEAD, [0, 3]))
         self.assertIn("no entries", collect.trace_loss("# tracer: nop\n", [0]))
 
-    def test_targets(self):
-        self.assertEqual(collect.targets("config", "uart"), [("CONFIG_SET", "uart", "on"), ("CONFIG_SET", "uart", "off")])
-        self.assertEqual(collect.targets("rate-get", "eth"), [("RATE_GET", "eth", "-")])
-        self.assertEqual(collect.targets("rate-set", "i2s"), [("RATE_SET", "i2s", "-")])
 
+class World:
+    """RP1's fixture and Linux's SCMI side, enough for whole collector runs."""
+
+    def __init__(self):
+        self.count, self.token, self.sequence, self.state = 100, 0, 0, collect.RUNNING
+        self.running, self.tracing, self.served, self.trace = True, False, [], []
+        self.rate, self.bound_ok, self.live_node, self.bound_now = 50_000_000, True, False, False
+        self.counts, self.users, self.dtbos, self.kernel = {}, [], {50_000_000, *collect.RATES}, []
+        self.batches = []
+        for protocol, message in [(0x10, 0), (0x14, 3), (0x14, 7)]:
+            self.token += 1
+            self.served.append((protocol, message, self.token, [], 0, a.kind(protocol, message)))
+
+    def serve(self, kind_name, clock, direction="-", rate=0):
+        self.token += 1
+        t = command(kind_name, a.CLOCK_IDS[clock], self.token, direction, rate)
+        if self.tracing:
+            self.trace.append(t)
+        if self.running:
+            self.served.append((0x14, MSG[kind_name], self.token, a.payload_words(t["payload"]), 0, kind_name))
+        else:
+            self.count += 1
+
+
+class FakeFixture:
+    nonce, capacity = NONCE, 256
+
+    def __init__(self, world):
+        self.world = world
+
+    def word(self, index):
+        return {collect.W_STATE: self.world.state, collect.W_BATCH: self.world.sequence}[index]
+
+    def pending(self):
+        return 0
+
+    def start(self, mode):
+        w = self.world
+        w.sequence += 1
+        w.state, w.running, w.mode, w.served = collect.RUNNING, True, mode, []
+
+    def stop(self):
+        w = self.world
+        mode = "boot" if w.sequence == 0 else {0: "thread", 1: "handler", 2: "wrapped"}[w.mode]
+        header, hist, records, w.count = make_batch(w.sequence, mode, w.served, w.count)
+        w.state, w.running, w.served = collect.STOPPED, False, []
+        return header, hist, records, 0
+
+    def finish(self):
+        self.world.state = collect.DONE
+
+
+class FakeTrace:
+    def __init__(self, world):
+        self.world = world
+
+    def begin(self):
+        self.world.tracing, self.world.trace = True, []
+
+    def end(self):
+        self.world.tracing = False
+        return [dict(t) for t in self.world.trace], [], None
+
+
+class FakeSystem:
+    def __init__(self, world):
+        self.w = world
+
+    def clk_rate(self, clock):
+        self.w.serve("RATE_GET", clock)
+        return self.w.rate if clock == "i2s" else 200_000_000
+
+    def clk_counts(self, clock):
+        return self.w.counts.get(clock, (0, 0))
+
+    def tty_users(self, path):
+        return self.w.users
+
+    def open_close(self, path):
+        for kind_name, clock, direction in a.PATTERNS["config"]:
+            self.w.serve(kind_name, clock, direction)
+
+    def dtbo(self, hz):
+        return str(hz).encode() if hz in self.w.dtbos else None
+
+    def overlay_apply(self, data):
+        hz = int(data)
+        self.w.serve("RATE_SET", "i2s", rate=hz)
+        self.w.serve("RATE_GET", "i2s")
+        self.w.rate, self.w.live_node, self.w.bound_now = hz, True, self.w.bound_ok
+        return "applied"
+
+    def overlay_remove(self):
+        self.w.live_node, self.w.bound_now = False, False
+
+    def bound(self):
+        return self.w.bound_now
+
+    def live(self):
+        return self.w.live_node
+
+    def kmsg(self):
+        return list(enumerate(self.w.kernel))
+
+
+def args(out, **overrides):
+    base = collect.parse([str(0x1F00400000), str(out), "--dtbo", "unused", "--per-kind", "4",
+                          "--rate-set-per-kind", "3", "--pace-us", "0", "--max-actions", "3", "--max-batches", "4"])
+    base.uart = "/dev/ttyAMA1"
+    for k, v in overrides.items():
+        setattr(base, k, v)
+    return base
+
+
+class Collector(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self.tmp.name) / "run"
+        self.world = World()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def collect(self, **overrides):
+        w = self.world
+        c = collect.Campaign(FakeFixture(w), FakeTrace(w), collect.Stimuli(FakeSystem(w), "/dev/ttyAMA1"),
+                             args(self.out, **overrides))
+        with contextlib.redirect_stdout(io.StringIO()):
+            c.run()
+
+    def analyse(self, end=None):
+        meta, batches = a.load(self.out)
+        finished = meta["finished"] if end is None else end
+        return run_report(meta, batches, uart(batches, end=finished))
+
+    def test_split_success(self):
+        self.collect(stimuli=["rate-get"], clock=["sys"], no_finish=True)
+        status, out = self.analyse()
+        self.assertEqual(status, 3, out[-2000:])
+        self.assertIn("the campaign is not finished", out)
+        self.collect(stimuli=["config", "rate-set"])
+        status, out = self.analyse()
+        self.assertEqual(status, 0, out[-3000:])
+        meta = json.loads((self.out / "run.json").read_text())
+        self.assertEqual(len(meta["runs"]), 2)
+        self.assertEqual(meta["runs"][1]["restore"]["restored"], 50_000_000)
+        self.assertEqual(self.world.rate, 50_000_000)
+        self.assertEqual(self.world.state, collect.DONE)
+
+    def test_failed_preflight(self):
+        self.collect(stimuli=["rate-get"], clock=["sys"], no_finish=True)
+        self.world.users = ["812"]
+        with self.assertRaisesRegex(RuntimeError, "users"):
+            self.collect(stimuli=["config"])
+        meta = json.loads((self.out / "run.json").read_text())
+        self.assertEqual(meta["runs"][1]["outcome"], "failed")
+        self.assertEqual(meta["runs"][1]["stages"][0]["state"], "failed")
+        status, out = self.analyse(end=False)
+        self.assertEqual(status, 3)
+        self.assertIn("stage thread/config/uart: failed RuntimeError", out)
+
+    def test_failed_restore_after_valid_data(self):
+        real = FakeSystem.overlay_apply
+
+        def apply(system, data):
+            if int(data) == 50_000_000:
+                raise OSError("configfs refused the overlay")
+            return real(system, data)
+        FakeSystem.overlay_apply = apply
+        try:
+            with self.assertRaisesRegex(RuntimeError, "i2s rate not restored"):
+                self.collect(stimuli=["rate-set"])
+        finally:
+            FakeSystem.overlay_apply = real
+        meta = json.loads((self.out / "run.json").read_text())
+        run = meta["runs"][0]
+        self.assertEqual([s["state"] for s in run["stages"]], ["done"] * 3)
+        self.assertFalse(run["restore"]["ok"])
+        self.assertIn("configfs refused", run["restore"]["error"])
+        status, out = self.analyse(end=False)
+        self.assertEqual(status, 3)
+        self.assertIn("i2s rate not restored", out)
+
+    def test_append_after_missing_batch(self):
+        self.collect(stimuli=["rate-get"], clock=["sys"], no_finish=True)
+        self.world.sequence += 1  # a batch that OUT does not hold
+        with self.assertRaisesRegex(RuntimeError, "a batch is missing"):
+            self.collect(stimuli=["config"])
+
+    def test_other_boot_refused(self):
+        self.collect(stimuli=["rate-get"], clock=["sys"], no_finish=True)
+        FakeFixture.nonce = 5
+        try:
+            with self.assertRaisesRegex(RuntimeError, "another boot"):
+                self.collect(stimuli=["config"])
+        finally:
+            FakeFixture.nonce = NONCE
+
+    def test_planned_targets_before_measuring(self):
+        self.world.counts["i2s"] = (1, 1)
+        with self.assertRaisesRegex(RuntimeError, "consumer"):
+            self.collect(stimuli=["rate-get", "rate-set"], clock=["sys"])
+        meta = json.loads((self.out / "run.json").read_text())
+        states = [(s["mode"], s["stimulus"], s["state"]) for s in meta["runs"][0]["stages"]]
+        self.assertIn(("thread", "rate-set", "failed"), states)
+        self.assertIn(("wrapped", "rate-set", "planned"), states)
+
+
+class Overlay(unittest.TestCase):
+    def stimuli(self, world):
+        s = collect.Stimuli(FakeSystem(world))
+        with contextlib.redirect_stdout(io.StringIO()):
+            s.rate_set_begin()
+        return s
+
+    def test_restore_from_50_mhz(self):
+        world = World()
+        world.running = False
+        s = self.stimuli(world)
+        s.rate_set()
+        s.rate_set()
+        self.assertEqual(world.rate, 6_250_000)  # 25 MHz, then one of the others
+        with contextlib.redirect_stdout(io.StringIO()):
+            outcome = s.restore()
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(world.rate, 50_000_000)
+        self.assertFalse(world.live_node)
+
+    def test_unsupported_initial_rate(self):
+        world = World()
+        world.rate = 33_000_000
+        with self.assertRaisesRegex(RuntimeError, "rate-33000000.dtbo"):
+            self.stimuli(world)
+
+    def test_binding_timeout_with_matching_rate(self):
+        world = World()
+        world.running, world.bound_ok = False, False
+        s = self.stimuli(world)
+        saved = collect.BIND_TIMEOUT
+        collect.BIND_TIMEOUT = 0.01
+        try:
+            with self.assertRaisesRegex(RuntimeError, "did not bind"):
+                s.rate_set()
+        finally:
+            collect.BIND_TIMEOUT = saved
+        self.assertEqual(world.rate, 25_000_000)  # the rate matched; the cycle failed anyway
+        self.assertFalse(world.live_node)
+
+    def test_node_left_in_live_tree(self):
+        world = World()
+        world.running = False
+        s = self.stimuli(world)
+        s.system.overlay_remove = lambda: None
+        saved = collect.REMOVE_TIMEOUT
+        collect.REMOVE_TIMEOUT = 0.01
+        try:
+            with self.assertRaisesRegex(RuntimeError, "still in the live device tree"):
+                s.rate_set()
+        finally:
+            collect.REMOVE_TIMEOUT = saved
+
+    def test_kernel_log_counts(self):
+        world = World()
+        world.running = False
+        world.kernel = ["boot line"]
+        s = self.stimuli(world)
+        world.kernel += ["OF: ERROR: memory leak, expected refcount 1 instead of 2", "reg-fixed-voltage scmi-preempt-rate: probe of scmi-preempt-rate failed with error -12"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            outcome = s.restore()
+        self.assertEqual(outcome["kernel"], {"of_leak": 1, "probe_fail": 1})
+
+
+class Layout(unittest.TestCase):
     def window(self):
         base = 0x100
         words = [0] * (0x1_0000 // 4)
         words[collect.DESCRIPTOR // 4] = collect.SRAM_BASE + 4 * base
-        words[base:base + 5] = [collect.MAGIC, collect.VERSION, 32, 4, 10]
-        words[base + collect.W_CLASSES], words[base + collect.W_BINS] = 4, 128
+        words[base:base + 5] = [collect.MAGIC, collect.VERSION, 40, 4, 14]
+        words[base + collect.W_CLASSES], words[base + collect.W_BINS] = 4, 256
         words[base + collect.W_NONCE] = NONCE
-        return words, base + 32 + 4 * 128
+        return words, base + 40 + 4 * 256
 
     def test_drain_wraps(self):
         words, ring = self.window()
         fixture = collect.Fixture(words)
         self.assertEqual(fixture.nonce, NONCE)
-        # Head 0x1_0000_0001 wrapped to 1, tail 0xFFFF_FFFE: three records in slots 2, 3, 0.
         words[ring], words[ring + 1] = 1, 0xFFFF_FFFE
         for n, slot in enumerate((2, 3, 0)):
-            words[ring + 3 + slot * 10] = 100 + n
+            words[ring + 3 + slot * 14] = 100 + n
         self.assertEqual(fixture.pending(), 3)
         self.assertEqual([r[0] for r in fixture.drain()], [100, 101, 102])
         self.assertEqual(words[ring + 1], 1)
 
     def test_layout_refused(self):
         words, _ = self.window()
-        words[0x101] = 1
+        words[0x101] = 2
         with self.assertRaises(RuntimeError):
             collect.Fixture(words)
 
     def test_layout_matches_firmware(self):
-        """The header and record word indices are the ones src/main.rs declares."""
         source = (LAB / "src/main.rs").read_text()
-        for name in ("STATE", "MODE", "BATCH", "THRESHOLD", "POLLS", "NONCE", "GAPS", "REQUESTS_FIRST",
+        for name in ("STATE", "MODE", "BATCH", "LIMIT", "POLLS", "NONCE", "GAPS", "REQUESTS_FIRST",
                      "REQUESTS_LAST", "REQUESTS_BEFORE", "REQUESTS_AFTER", "SPURIOUS_BEFORE", "SPURIOUS_AFTER",
                      "DUPLICATES_BEFORE", "DUPLICATES_AFTER", "WRAP_ENTRIES", "ENTRIES53", "STAMP_MIN", "STAMP_MAX",
-                     "MS_CYCLES", "LENGTH_US", "POLL_PASSES", "CLASSES", "BINS", "BIN_SHIFT"):
+                     "MS_CYCLES", "LENGTH_US", "POLL_PASSES", "CLASSES", "BINS", "BIN_SHIFT", "OVERFLOW", "LONGEST"):
             self.assertIn(f"pub const {name}: usize = {getattr(a, name)};", source)
         for name in ("STATE", "MODE", "BATCH", "NONCE", "CLASSES", "BINS"):
             self.assertEqual(getattr(collect, f"W_{name}"), getattr(a, name))
@@ -460,8 +895,12 @@ class Collector(unittest.TestCase):
         self.assertIn(f"const VERSION: u32 = {a.LAYOUT[1]};", source)
         self.assertEqual(collect.VERSION, a.LAYOUT[1])
         self.assertIn(f"pub const RECORD_WORDS: usize = {a.WRAP_ARG1 + 1};", source)
+        for name in ("AFTER_RECORD", "AFTER_POLL", "STABLE", "EDGE"):
+            self.assertIn(f"const {name}: u32 = {getattr(a, name)};", source)
         self.assertEqual(collect.CLOCK_IDS, a.CLOCK_IDS)
-
+        self.assertTrue((LAB / "rate-50000000.dts").is_file())
+        for hz in collect.RESTORABLE:
+            self.assertIn(f"<{hz}>", (LAB / f"rate-{hz}.dts").read_text())
 
 
 class Static(unittest.TestCase):
