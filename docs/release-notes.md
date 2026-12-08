@@ -19,8 +19,10 @@ STATIC
 
 - **STATIC.** `cargo rp1 check` reports hot exits: calls that leave ISRAM on every completed
   iteration of a loop in an ISRAM function (the call dominates every latch of the loop), or on
-  every entry of a vector handler in ISRAM (no end of the handler and no loop that cannot
-  finish is reachable without it), directly, as a tail call or through a long-branch thunk,
+  every entry of a vector handler in ISRAM, assuming a loop with an exit takes it (no end of
+  the handler and no loop that cannot finish is reachable without it; a status poll that never
+  sees its bit would skip the call at run time), directly, as a tail call or through a
+  long-branch thunk,
   including the calls an ISRAM callee makes every time. It prints their count and one line per
   hot exit (ISRAM function -> callee, call site, loop head or handler), and counts indirect
   calls in those positions separately, without a bound. A `hot_exits` key in a `budgets.toml`
@@ -28,13 +30,19 @@ STATIC
   without the key is not gated. `--hot-exits <n>` sets the limit on the command line. The
   analysis refuses rather than guesses: an ISRAM function whose control flow it cannot decode
   (including a switch table without a proven bound or a recorded extent, a call or vector into
-  ISRAM that is not a function's start, and tail calls that form a cycle) is an error that
-  names it. The product rows of `budgets.toml` record `hot_exits = 0`, and CI passes
+  ISRAM that is not a function's start, also from shared-SRAM code, tail calls that form a
+  cycle, and recursion through calls that run every time) is an error that names it. It is a
+  lint against accidental calls to shared SRAM on hot paths, not a proof: a switch table
+  without a proven index bound is read from its data mapping extent, and padding inside that
+  extent that decodes as an entry can add a path. The product rows of `budgets.toml` record `hot_exits = 0`, and CI passes
   `--hot-exits 0` for every firmware row except the safe-outputs lab rows, whose SysTick
   handlers call their `#[resident]` probe on every tick (2). It finds both earlier regressions
   of this kind, the terminal relay and the ping baseline probe, in their images before the
-  fixes. `lab/check-terminal-relay.py` still checks the relay's loops in CI: it also rejects
-  a call out of ISRAM on the relay's ordinary path that does not run on every iteration.
+  fixes. `lab/check-terminal-relay.py` still checks the relay's loops in CI: the loop must
+  not call the named hot relay code (`status::terminal`, `observed_epochs`, `pulse_terminals`,
+  `TerminalRelay::relay`, `Probe::report`) outside ISRAM, and for each branch that guards
+  `pulse_new_terminals`, some path from the epoch-equal edge must reach the loop again or a
+  `wfe` without a call out of ISRAM. It does not reject a call out of ISRAM on another path.
 
 - **STATIC.** Fix: the link IRQ round trip regressed when the terminal relay moved out of
   ISRAM. HW 2026-12-08, ping-baseline-irq: p50/p99 12.83/13.28 µs with this change, 15.44/16.28 µs
