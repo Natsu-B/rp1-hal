@@ -194,9 +194,10 @@ jobs:
           ${{ matrix.profile && format('--profile {0}', matrix.profile) || '--release' }} ${{ matrix.features }}
       # Hot exits: calls that leave ISRAM on every completed iteration of a loop in an ISRAM
       # function or every entry of an ISRAM handler that returns. `--hot-exits` also holds the
-      # other kinds at 0: indirect calls in those positions, calls after a wait that shares the
-      # loop head, and vector handlers outside ISRAM that may return and are not declared in
-      # shared SRAM. No direct hot exit is allowed but in two lab images that leave on purpose
+      # other kinds at 0: indirect calls in those positions, candidates (calls on every
+      # iteration through a loop's back edge whose other back edges wait or come first), and
+      # vector handlers outside ISRAM that are neither declared in shared SRAM nor park
+      # handlers. No direct hot exit is allowed but in two lab images that leave on purpose
       # (`hot_exits`): the safe-outputs probe, whose SysTick handlers call into shared SRAM on
       # every tick, and the SCMI preemption fixture, whose calibration loop calls an empty
       # function in shared SRAM.

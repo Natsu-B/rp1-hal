@@ -70,7 +70,7 @@ pub struct Budget {
     /// gate for every image does not exist.
     pub resident_reach: Option<u64>,
     /// The most hot exits of each kind the image may have (`hot_exits`, `hot_indirect`,
-    /// `hot_after_wait`, `handlers_outside_isram`; [`crate::hot_exits::Limits`]). Unlike the
+    /// `hot_candidates`, `handlers_outside_isram`; [`crate::hot_exits::Limits`]). Unlike the
     /// resident counts they are limits: a higher count fails. Once one is given, a kind without
     /// a key may have none.
     pub hot: crate::hot_exits::Limits,
@@ -435,7 +435,7 @@ mod tests {
         let line = budget.check(&with_hot(1)).unwrap();
         assert!(
             line.ends_with(
-                " hot_exits 1 (limit 1) hot_indirect 0 (limit 0) hot_after_wait 0 (limit 0) \
+                " hot_exits 1 (limit 1) hot_indirect 0 (limit 0) hot_candidates 0 (limit 0) \
                  handlers_outside_isram 0 (limit 0)"
             ),
             "{line}"
@@ -454,6 +454,32 @@ mod tests {
             .check(&with_hot(5))
             .unwrap();
         assert!(!line.contains("hot_exits"), "{line}");
+        // An indirect call: a row with `hot_exits = 0` alone rejects it, an explicit
+        // `hot_indirect` accepts it.
+        let with_indirect = Report {
+            hot_exits: crate::hot_exits::HotExits {
+                indirect: vec![crate::hot_exits::HotExit {
+                    function: "handler".into(),
+                    via: None,
+                    site: 0,
+                    callee: None,
+                    context: crate::hot_exits::Context::Handler,
+                }],
+                ..Default::default()
+            },
+            ..report([1, 1, 1, 1])
+        };
+        let error = parse(&format!("{LIMITS}{OWNS}\nhot_exits=0"))
+            .unwrap()
+            .check(&with_indirect)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "hot_indirect 1 exceeds its limit 0");
+        let line = parse(&format!("{LIMITS}{OWNS}\nhot_exits=0\nhot_indirect=1"))
+            .unwrap()
+            .check(&with_indirect)
+            .unwrap();
+        assert!(line.contains(" hot_indirect 1 (limit 1)"), "{line}");
         for bad in ["hot_exits=-1", "hot_exits='0'"] {
             assert!(parse(&format!("{LIMITS}{OWNS}\n{bad}")).is_err(), "{bad}");
         }

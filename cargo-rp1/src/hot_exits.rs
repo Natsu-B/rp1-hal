@@ -17,15 +17,22 @@
 //! - its function is a vector handler and it dominates every return of the handler (a return,
 //!   or a tail call to code that may return): every entry that returns runs it. Paths that end
 //!   abnormally (a trap, a call that cannot return, a loop without an exit) are not entries that
-//!   return and do not hide a call. A handler that cannot return at all is judged by the
-//!   instructions where it stops (traps and calls that cannot return) instead.
+//!   return and do not hide a call. A handler that cannot return at all is judged by where it
+//!   stops instead: a call is hot when it dominates every trap and call that cannot return, the
+//!   conditional ones included (they stop on their taken edge), and the head of every loop from
+//!   which no stop can be reached (a park loop).
 //!
-//! A call site is in the second tier, hot after a wait, when it is unconditional and, for a
-//! natural loop that contains it, dominates some latches and is dominated by all the others: the
-//! back edges it does not dominate are taken before it is reached, as a wait for a flag that
-//! shares the loop head is. Every iteration that gets past them runs it. A latch that is neither
-//! (a second path around the loop after the decision, `if !x { continue }`) puts the call in
-//! neither tier.
+//! A conditional tail call runs only on its taken edge, which ends the invocation: it is hot
+//! when that edge is the only end, as `it ne; bxne r3; udf` is when the null callback traps.
+//! A fall-through that can return as well is a bypass.
+//!
+//! A call site is a candidate when it is unconditional and, for a natural loop that contains it,
+//! dominates a latch, and every other latch either dominates it (its back edge is taken before
+//! the call is reached) or ends a retry arm (a chain of `wfe`, `wfi`, `nop`, `yield` and branches
+//! from a branch that dominates the call). Every iteration through the latch it dominates runs
+//! it. The graph cannot tell a wait for an event from a counter or a filter, so candidates are
+//! counted apart from hot exits. A latch whose arm does work (`if !x { n += 1; continue }`)
+//! puts the call in neither kind.
 //!
 //! A call or tail call to another ISRAM function brings along that function's calls that run
 //! on every invocation in the same sense (dominating every return of the callee, or every place
@@ -39,12 +46,14 @@
 //!
 //! Vector handlers outside ISRAM are listed: such a handler runs from shared SRAM on every
 //! entry. It is counted unless it is in the declared shared-SRAM region (`__scold..__ecold`,
-//! where `#[interrupt(.., sram)]`, `#[resident]` and `#[cold]` put code) or proven not to
-//! return (it parks the core and is entered once); those are listed as not counted.
+//! where `#[interrupt(.., sram)]`, `#[resident]` and `#[cold]` put code) or a park handler
+//! ([`HandlerKind::Park`]: it only sets up a frame and waits in a loop); those are listed as not
+//! counted.
 //!
-//! Recursion that passes through an ISRAM function (direct calls and tail calls, through
-//! shared-SRAM functions as well) is refused, not analysed: each level is a turn of a loop that
-//! no function's own graph contains. Recursion through indirect calls is not seen.
+//! Recursion that passes through an ISRAM function (direct calls and tail calls the entries
+//! reach, through shared-SRAM functions as well) is refused, not analysed: each level is a turn
+//! of a loop that no function's own graph contains. Recursion through indirect calls is not
+//! seen.
 //!
 //! A call to a function that cannot return ends its path. Which functions cannot return is the
 //! least fixed point over every function of the image: a function may return when one of its
@@ -93,9 +102,11 @@ pub enum Context {
     Loop(u32),
     /// Every entry of the handler that returns.
     Handler,
-    /// The second tier: every iteration of the loop with this head address that gets past the
-    /// back edges taken before the call (a wait that shares the loop head).
-    AfterWait(u32),
+    /// Every entry of a handler that cannot return, on every path to where it stops.
+    HandlerStops,
+    /// A candidate: every iteration of the loop with head `head` that takes the back edge from
+    /// `latch`, in a loop whose other back edges are taken before the call or only wait.
+    Candidate { head: u32, latch: u32 },
 }
 
 /// One call that leaves ISRAM from a hot position.
@@ -131,9 +142,12 @@ impl HotExit {
                 format!("every completed iteration of the loop at 0x{head:08x}")
             }
             Context::Handler => "every entry of the handler that returns".to_string(),
-            Context::AfterWait(head) => format!(
-                "every iteration of the loop at 0x{head:08x} that gets past the back edges \
-                 before the call"
+            Context::HandlerStops => "every entry of the handler, on every path to where it \
+                                      stops: it cannot return"
+                .to_string(),
+            Context::Candidate { head, latch } => format!(
+                "candidate: every iteration of the loop at 0x{head:08x} through the back edge \
+                 at 0x{latch:08x}, whose other back edges are taken before the call or only wait"
             ),
         };
         format!(
@@ -166,12 +180,14 @@ pub struct OutsideHandler {
 /// Whether a handler outside ISRAM is counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandlerKind {
-    /// Counted: it may return, and nothing declares it in shared SRAM.
+    /// Counted: neither declared nor a park handler.
     Counted,
     /// In the declared shared-SRAM region (`#[interrupt(.., sram)]`, `#[resident]`, `#[cold]`).
     Declared,
-    /// Proven not to return (a handler that parks the core): it is entered once.
-    NoReturn,
+    /// A park handler: its reachable instructions only set up a frame (`push`, register `mov`)
+    /// and wait in a loop (`wfe`, `wfi`, `nop`, `yield`, unconditional branches inside it), as
+    /// rp1-rt's `__rp1_default` does. It is entered once and never leaves.
+    Park,
 }
 
 impl OutsideHandler {
@@ -181,7 +197,7 @@ impl OutsideHandler {
         let kind = match self.kind {
             HandlerKind::Counted => "",
             HandlerKind::Declared => "declared shared-SRAM handler, not counted: ",
-            HandlerKind::NoReturn => "handler that cannot return, not counted: ",
+            HandlerKind::Park => "park handler, not counted: ",
         };
         format!(
             "{kind}{} at 0x{:08x} ({})",
@@ -201,9 +217,9 @@ pub struct HotExits {
     pub direct: Vec<HotExit>,
     /// Indirect calls and tail calls in the same positions, whose callee is not known.
     pub indirect: Vec<HotExit>,
-    /// The second tier: calls leaving ISRAM, direct or indirect, on every loop iteration that
-    /// gets past a wait sharing the loop head ([`Context::AfterWait`]).
-    pub after_wait: Vec<HotExit>,
+    /// Candidates: calls leaving ISRAM, direct or indirect, on every loop iteration through
+    /// some back edges ([`Context::Candidate`]).
+    pub candidates: Vec<HotExit>,
     /// Vector handlers outside ISRAM, counted or not ([`HandlerKind`]).
     pub handlers: Vec<OutsideHandler>,
 }
@@ -215,7 +231,7 @@ impl HotExits {
         [
             (self.direct.len(), lines(&self.direct)),
             (self.indirect.len(), lines(&self.indirect)),
-            (self.after_wait.len(), lines(&self.after_wait)),
+            (self.candidates.len(), lines(&self.candidates)),
             (
                 self.counted_handlers().count(),
                 self.counted_handlers().map(OutsideHandler::line).collect(),
@@ -242,7 +258,7 @@ impl Limits {
     pub const KEYS: [&'static str; 4] = [
         "hot_exits",
         "hot_indirect",
-        "hot_after_wait",
+        "hot_candidates",
         "handlers_outside_isram",
     ];
     /// What each kind counts, for messages.
@@ -250,10 +266,10 @@ impl Limits {
         "hot exits (calls that leave ISRAM on every completed iteration of a loop in an ISRAM \
          function or every entry of an ISRAM handler that returns)",
         "hot indirect calls (indirect calls in those positions, callee unknown)",
-        "hot exits after a wait (calls that leave ISRAM on every iteration of an ISRAM loop \
-         that gets past a wait sharing the loop head)",
-        "vector handlers outside ISRAM (that may return and are not in the declared \
-         shared-SRAM region)",
+        "hot exit candidates (calls that leave ISRAM on every iteration of an ISRAM loop through \
+         a back edge, whose other back edges are taken before the call or only wait)",
+        "vector handlers outside ISRAM (neither in the declared shared-SRAM region nor park \
+         handlers)",
     ];
 
     /// The kind that a `cargo rp1 check` option limits.
@@ -318,11 +334,39 @@ enum Insn {
     Undecoded(String),
 }
 
+/// What an instruction does besides control flow, for the wait and park rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quiet {
+    /// `wfe`, `wfi`, `nop`, `yield`, or an unconditional branch inside the function.
+    Wait,
+    /// `push`, or `mov` between registers: frame setup.
+    Frame,
+    Other,
+}
+
+impl Insn {
+    /// The target of a direct call or tail call.
+    fn direct_target(&self) -> Option<u32> {
+        match *self {
+            Insn::Call {
+                target: Target::Address(a),
+                ..
+            }
+            | Insn::Tail {
+                target: Target::Address(a),
+                ..
+            } => Some(a),
+            _ => None,
+        }
+    }
+}
+
 /// A function's instructions, decoded on their own: its first instruction is its only entry.
 #[derive(Clone)]
 struct Decoded {
     address: Vec<u32>,
     insns: Vec<Insn>,
+    quiet: Vec<Quiet>,
     /// Whether the next instruction follows without data between.
     adjacent: Vec<bool>,
     /// TBB tables whose last byte targets an instruction but may be the alignment byte after
@@ -351,6 +395,7 @@ impl Decoded {
         let flows = flow_analysis(&part, read_word);
         let n = part.instructions.len();
         let mut insns = Vec::with_capacity(n);
+        let mut quiet = Vec::with_capacity(n);
         let mut open = Vec::new();
         for (k, ins) in part.instructions.iter().enumerate() {
             let step = Step::new(ins);
@@ -429,6 +474,14 @@ impl Decoded {
                     }
                 }
             };
+            quiet.push(match step.op() {
+                _ if conditional => Quiet::Other,
+                "wfe" | "wfi" | "nop" | "yield" => Quiet::Wait,
+                "b" if matches!(insn, Insn::Jump { falls: false, .. }) => Quiet::Wait,
+                "push" => Quiet::Frame,
+                "mov" if step.parts.iter().all(|p| reg(p).is_some()) => Quiet::Frame,
+                _ => Quiet::Other,
+            });
             insns.push(insn);
         }
         // A function that is straight-line code ending in `bx rN` (a long-branch thunk:
@@ -464,6 +517,7 @@ impl Decoded {
         Some(Self {
             address,
             insns,
+            quiet,
             adjacent,
             open,
         })
@@ -526,6 +580,46 @@ impl Decoded {
             Insn::Return { falls } => (maybe(*falls)?, true),
             Insn::Trap { falls } => (maybe(*falls)?, false),
             Insn::Undecoded(e) => return Err(e.clone()),
+        })
+    }
+
+    /// The instructions the entry reaches; an instruction the analysis cannot decode ends its
+    /// path.
+    fn reachable(&self, returns: &dyn Fn(Target) -> bool) -> Vec<usize> {
+        let mut seen = vec![false; self.insns.len()];
+        let mut todo = vec![0];
+        let mut out = Vec::new();
+        while let Some(k) = todo.pop() {
+            if std::mem::replace(&mut seen[k], true) {
+                continue;
+            }
+            out.push(k);
+            if let Ok((s, _)) = self.successors(k, returns) {
+                todo.extend(s);
+            }
+        }
+        out
+    }
+
+    /// The direct call and tail call targets of every instruction.
+    fn calls(&self) -> impl Iterator<Item = u32> + '_ {
+        self.insns.iter().filter_map(Insn::direct_target)
+    }
+
+    /// The direct call and tail call targets of the instructions the entry reaches.
+    fn reachable_calls(&self, returns: &dyn Fn(Target) -> bool) -> Vec<u32> {
+        self.reachable(returns)
+            .into_iter()
+            .filter_map(|k| self.insns[k].direct_target())
+            .collect()
+    }
+
+    /// Whether the function is a park handler ([`HandlerKind::Park`]): every instruction the
+    /// entry reaches sets up a frame or waits, and it neither returns nor stops.
+    fn parks(&self, returns: &dyn Fn(Target) -> bool) -> bool {
+        self.reachable(returns).into_iter().all(|k| {
+            self.quiet[k] != Quiet::Other
+                && matches!(self.successors(k, returns), Ok((s, false)) if !s.is_empty())
         })
     }
 
@@ -630,14 +724,21 @@ struct Cfg {
     succ: Vec<Vec<usize>>,
     /// Reachable instructions that leave the function to its caller.
     exits: Vec<usize>,
-    /// Reachable instructions where an invocation stops without returning: traps and calls or
-    /// tail calls that cannot return.
+    /// Reachable instructions where an invocation may stop without returning: traps and calls
+    /// or tail calls that cannot return, and the conditional ones, which stop on their taken
+    /// edge.
     stops: Vec<usize>,
+    /// What [`Cfg::every_invocation`] judges a call against: the returns, or, when the
+    /// function cannot return, the stops and the heads of loops from which no stop can be
+    /// reached.
+    ends: Vec<usize>,
     /// Reachable calls and tail calls.
     sites: Vec<Site>,
     address: Vec<u32>,
+    quiet: Vec<Quiet>,
     /// Immediate dominator of each reachable instruction (the entry is its own).
     idom: Vec<Option<usize>>,
+    pred: Vec<Vec<usize>>,
     /// Loop head → latches and body.
     loops: BTreeMap<usize, (Vec<usize>, BTreeSet<usize>)>,
 }
@@ -652,9 +753,12 @@ impl Cfg {
             succ: vec![Vec::new(); n],
             exits: Vec::new(),
             stops: Vec::new(),
+            ends: Vec::new(),
             sites: Vec::new(),
             address: decoded.address.clone(),
+            quiet: decoded.quiet.clone(),
             idom: Vec::new(),
+            pred: Vec::new(),
             loops: BTreeMap::new(),
         };
         let mut seen = vec![false; n];
@@ -664,9 +768,18 @@ impl Cfg {
                 continue;
             }
             let (mut succ, exit) = decoded.successors(k, returns)?;
+            let stops_when_taken = match decoded.insns[k] {
+                Insn::Trap { falls } => falls,
+                Insn::Call {
+                    target,
+                    conditional,
+                } => conditional && !returns(target),
+                Insn::Tail { target, falls } => falls && !returns(target),
+                _ => false,
+            };
             if exit {
                 cfg.exits.push(k);
-            } else if succ.is_empty() {
+            } else if succ.is_empty() || stops_when_taken {
                 cfg.stops.push(k);
             }
             match decoded.insns[k] {
@@ -698,7 +811,25 @@ impl Cfg {
         cfg.stops.sort_unstable();
         cfg.sites.sort_by_key(|s| s.at);
         cfg.dominators();
+        cfg.pred = cfg.predecessors();
         cfg.find_loops()?;
+        cfg.ends = if cfg.exits.is_empty() {
+            // Loops from which no stop can be reached never end; an entry that reaches one
+            // passes its head.
+            let mut finish = vec![false; n];
+            let mut todo = cfg.stops.clone();
+            while let Some(k) = todo.pop() {
+                if !std::mem::replace(&mut finish[k], true) {
+                    todo.extend(&cfg.pred[k]);
+                }
+            }
+            let closed = cfg.loops.keys().filter(|&&h| !finish[h]);
+            let mut ends: Vec<usize> = cfg.stops.iter().chain(closed).copied().collect();
+            ends.sort_unstable();
+            ends
+        } else {
+            cfg.exits.clone()
+        };
         Ok(cfg)
     }
 
@@ -811,7 +942,7 @@ impl Cfg {
                 stack.pop();
             }
         }
-        let pred = self.predecessors();
+        let pred = &self.pred;
         let mut loops: BTreeMap<usize, (Vec<usize>, BTreeSet<usize>)> = BTreeMap::new();
         for u in (0..n).filter(|&k| self.reachable(k)) {
             for &h in &self.succ[u] {
@@ -843,16 +974,16 @@ impl Cfg {
         pred
     }
 
-    /// Whether `k` runs on every invocation that returns to the caller: it dominates every
-    /// return. Paths that end abnormally do not count. When the function cannot return, every
-    /// invocation that stops (at a trap or a call that cannot return) runs it instead.
-    fn every_invocation(&self, k: usize) -> bool {
-        let ends = if self.exits.is_empty() {
-            &self.stops
-        } else {
-            &self.exits
-        };
-        !ends.is_empty() && ends.iter().all(|&e| self.dominates(k, e))
+    /// Whether `site` runs on every invocation that returns to the caller: it dominates every
+    /// return. Paths that end abnormally do not count. When the function cannot return, it
+    /// must run on every path to where an invocation stops instead ([`Cfg::ends`]). A
+    /// conditional tail call runs only on its taken edge, which ends the invocation: it runs
+    /// every time when that edge is the only end.
+    fn every_invocation(&self, site: &Site) -> bool {
+        if site.conditional {
+            return site.tail && self.ends == [site.at];
+        }
+        !self.ends.is_empty() && self.ends.iter().all(|&e| self.dominates(site.at, e))
     }
 
     /// The loop, if any, on whose every completed iteration `k` runs: `k` dominates every
@@ -866,20 +997,35 @@ impl Cfg {
             .map(|(&h, _)| self.address[h])
     }
 
-    /// The loop, if any, on whose every iteration that gets past its wait `k` runs: `k`
-    /// dominates some of its latches and every other latch dominates `k` (its back edge is
-    /// taken before `k` is reached). Checked after [`Cfg::hot_loop`].
-    fn after_wait(&self, k: usize) -> Option<u32> {
-        self.loops
-            .iter()
-            .find(|(_, (latches, body))| {
-                body.contains(&k)
-                    && latches.iter().any(|&l| self.dominates(k, l))
-                    && latches
-                        .iter()
-                        .all(|&l| self.dominates(k, l) || self.dominates(l, k))
-            })
-            .map(|(&h, _)| self.address[h])
+    /// A candidate loop of `k`: (head, latch) of a loop where `k` dominates a latch and every
+    /// other latch either dominates `k` (its back edge is taken before `k` is reached) or ends
+    /// a retry arm ([`Cfg::retry_arm`]). Every iteration through that latch runs `k`; whether
+    /// the other back edges wait for an event or count is not known. Checked after
+    /// [`Cfg::hot_loop`].
+    fn candidate(&self, k: usize) -> Option<(u32, u32)> {
+        self.loops.iter().find_map(|(&h, (latches, body))| {
+            let through = latches.iter().find(|&&l| self.dominates(k, l))?;
+            let others_wait = latches
+                .iter()
+                .all(|&l| self.dominates(k, l) || self.dominates(l, k) || self.retry_arm(l, k));
+            (body.contains(&k) && others_wait).then(|| (self.address[h], self.address[*through]))
+        })
+    }
+
+    /// Whether latch `l` ends a retry arm before `k`: a chain of instructions that only wait
+    /// ([`Quiet::Wait`]), each with one predecessor, from a branch that dominates `k`.
+    fn retry_arm(&self, l: usize, k: usize) -> bool {
+        let mut n = l;
+        loop {
+            if self.quiet[n] != Quiet::Wait {
+                return false;
+            }
+            match self.pred[n].as_slice() {
+                [p] if self.dominates(*p, k) => return true,
+                [p] if *p != l => n = *p,
+                _ => return false,
+            }
+        }
     }
 }
 
@@ -913,8 +1059,8 @@ struct SiteSummary {
     tail: bool,
     /// The loop on whose every completed iteration it runs.
     hot_loop: Option<u32>,
-    /// The loop on whose every iteration past its wait it runs.
-    after_wait: Option<u32>,
+    /// The candidate loop and latch.
+    candidate: Option<(u32, u32)>,
     every_invocation: bool,
 }
 
@@ -930,8 +1076,8 @@ impl Summary {
                     conditional: s.conditional,
                     tail: s.tail,
                     hot_loop: cfg.hot_loop(s.at),
-                    after_wait: cfg.after_wait(s.at),
-                    every_invocation: cfg.every_invocation(s.at),
+                    candidate: cfg.candidate(s.at),
+                    every_invocation: cfg.every_invocation(s),
                 })
                 .collect(),
             loops: !cfg.loops.is_empty(),
@@ -991,7 +1137,7 @@ impl Image<'_> {
         let (name, cfg) = &self.cfgs[&address];
         let mut out = Vec::new();
         for site in &cfg.sites {
-            if site.conditional || !cfg.every_invocation(site.at) {
+            if !cfg.every_invocation(site) {
                 continue;
             }
             match self.resolve(name, site)? {
@@ -1004,36 +1150,27 @@ impl Image<'_> {
         Ok(out)
     }
 
-    /// Refuses recursion through an ISRAM function: a cycle of direct calls and tail calls
-    /// (`decoded` gives those of the shared-SRAM functions) that passes through one. Each turn
-    /// of it is a loop that no function's own graph contains.
-    fn refuse_cycles(&self, decoded: &BTreeMap<u32, Decoded>) -> Result<()> {
+    /// Refuses recursion through an ISRAM function: a cycle of direct calls and tail calls that
+    /// passes through one. Each turn of it is a loop that no function's own graph contains.
+    /// The calls of every function are those its entry reaches, in any reading of its open
+    /// table bytes (`readings`; every instruction when there are too many readings to try).
+    fn refuse_cycles(
+        &self,
+        decoded: &BTreeMap<u32, Decoded>,
+        readings: &BTreeMap<u32, Option<Vec<Decoded>>>,
+        returns: &dyn Fn(Target) -> bool,
+    ) -> Result<()> {
         let through_thunk = |a: u32| self.thunks.get(&a).copied().unwrap_or(a);
         let mut edges: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        for (&address, (name, cfg)) in &self.cfgs {
-            for site in &cfg.sites {
-                if let Callee::Isram(g) | Callee::Outside(g) = self.resolve(name, site)? {
-                    edges.entry(address).or_default().insert(g);
-                }
-            }
-        }
-        for (&address, d) in decoded.iter().filter(|(a, _)| !self.isram.contains(*a)) {
-            for insn in &d.insns {
-                if let Insn::Call {
-                    target: Target::Address(target),
-                    ..
-                }
-                | Insn::Tail {
-                    target: Target::Address(target),
-                    ..
-                } = *insn
-                {
-                    edges
-                        .entry(address)
-                        .or_default()
-                        .insert(through_thunk(target));
-                }
-            }
+        for (&address, d) in decoded {
+            let targets: Vec<u32> = match &readings[&address] {
+                Some(readings) => readings
+                    .iter()
+                    .flat_map(|d| d.reachable_calls(returns))
+                    .collect(),
+                None => d.calls().collect(),
+            };
+            edges.insert(address, targets.into_iter().map(through_thunk).collect());
         }
         for (&start, (name, _)) in &self.cfgs {
             // Breadth first from `start`'s callees back to `start`; `from` records the path.
@@ -1269,7 +1406,7 @@ pub(crate) fn analyse(
             ));
         }
     }
-    image.refuse_cycles(&decoded)?;
+    image.refuse_cycles(&decoded, &variants, &returns)?;
     let mut memo = BTreeMap::new();
     let mut found: BTreeMap<(String, Option<String>, u32), HotExit> = BTreeMap::new();
     for (&address, (name, cfg)) in &image.cfgs {
@@ -1277,13 +1414,21 @@ pub(crate) fn analyse(
         if cfg.loops.is_empty() && !handler {
             continue;
         }
-        for site in cfg.sites.iter().filter(|s| !s.conditional) {
-            let context = if let Some(head) = cfg.hot_loop(site.at) {
+        for site in &cfg.sites {
+            let hot_loop = (!site.conditional).then(|| cfg.hot_loop(site.at)).flatten();
+            let candidate = (!site.conditional)
+                .then(|| cfg.candidate(site.at))
+                .flatten();
+            let context = if let Some(head) = hot_loop {
                 Context::Loop(head)
-            } else if handler && cfg.every_invocation(site.at) {
-                Context::Handler
-            } else if let Some(head) = cfg.after_wait(site.at) {
-                Context::AfterWait(head)
+            } else if handler && cfg.every_invocation(site) {
+                if cfg.exits.is_empty() {
+                    Context::HandlerStops
+                } else {
+                    Context::Handler
+                }
+            } else if let Some((head, latch)) = candidate {
+                Context::Candidate { head, latch }
             } else {
                 continue;
             };
@@ -1308,21 +1453,21 @@ pub(crate) fn analyse(
                     callee,
                     context,
                 };
-                // One entry per (function, via, site); the first tier wins over the second.
+                // One entry per (function, via, site); a hot exit wins over a candidate.
                 let entry = found
                     .entry((name.to_string(), via, site))
                     .or_insert(exit.clone());
-                if matches!(entry.context, Context::AfterWait(_))
-                    && !matches!(context, Context::AfterWait(_))
+                if matches!(entry.context, Context::Candidate { .. })
+                    && !matches!(context, Context::Candidate { .. })
                 {
                     *entry = exit;
                 }
             }
         }
     }
-    let (after_wait, first): (Vec<_>, Vec<_>) = found
+    let (candidates, first): (Vec<_>, Vec<_>) = found
         .into_values()
-        .partition(|e| matches!(e.context, Context::AfterWait(_)));
+        .partition(|e| matches!(e.context, Context::Candidate { .. }));
     let (indirect, direct) = first.into_iter().partition(|e| e.callee.is_none());
     let handlers = handlers
         .iter()
@@ -1333,8 +1478,8 @@ pub(crate) fn analyse(
             vector: vector.clone(),
             kind: if declared.contains(&address) {
                 HandlerKind::Declared
-            } else if !returns(Target::Address(address)) {
-                HandlerKind::NoReturn
+            } else if decoded.get(&address).is_some_and(|d| d.parks(&returns)) {
+                HandlerKind::Park
             } else {
                 HandlerKind::Counted
             },
@@ -1343,7 +1488,7 @@ pub(crate) fn analyse(
     Ok(HotExits {
         direct,
         indirect,
-        after_wait,
+        candidates,
         handlers,
     })
 }

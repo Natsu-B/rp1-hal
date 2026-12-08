@@ -176,7 +176,7 @@ fn check_arguments() {
             "2",
             "--hot-indirect",
             "1",
-            "--hot-after-wait",
+            "--hot-candidates",
             "3",
             "--handlers-outside-isram",
             "4"
@@ -192,7 +192,7 @@ fn check_arguments() {
         &["fw.elf", "--hot-exits", "-1"],
         &["fw.elf", "--hot-exits", "1", "--hot-exits", "2"],
         &["fw.elf", "--hot-indirect"],
-        &["fw.elf", "--hot-after-wait", "x"],
+        &["fw.elf", "--hot-candidates", "x"],
         &[
             "fw.elf",
             "--handlers-outside-isram",

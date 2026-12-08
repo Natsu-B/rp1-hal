@@ -148,7 +148,7 @@ pub struct Require {
     /// Lowercase hex source commit.
     pub source: Option<String>,
     /// The most hot exits of each kind the image may have (`--hot-exits`, `--hot-indirect`,
-    /// `--hot-after-wait`, `--handlers-outside-isram`).
+    /// `--hot-candidates`, `--handlers-outside-isram`).
     pub hot: hot_exits::Limits,
 }
 
@@ -2225,6 +2225,36 @@ mod tests {
                 && error.ends_with("above the allowed 0:\n  serve -> relay (call at 0x10000010; every completed iteration of the loop at 0x10000000)"),
             "{error}"
         );
+        // An indirect call on every handler entry, through the command line: `--hot-exits 0`
+        // alone holds indirect calls at 0; an explicit allowance accepts it.
+        report.hot_exits.direct.clear();
+        report.hot_exits.indirect.push(hot_exits::HotExit {
+            function: "handler".into(),
+            via: None,
+            site: 0x1000_0404,
+            callee: None,
+            context: hot_exits::Context::Handler,
+        });
+        let options = |args: &[&str]| {
+            let args: Vec<std::ffi::OsString> =
+                ["fw.elf"].iter().chain(args).map(Into::into).collect();
+            parse_check_args(&args).unwrap().require
+        };
+        let error = options(&["--hot-exits", "0"])
+            .check(&report)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("1 hot indirect calls")
+                && error.ends_with("handler -> (indirect) (call at 0x10000404; every entry of the handler that returns)"),
+            "{error}"
+        );
+        assert!(
+            options(&["--hot-exits", "0", "--hot-indirect", "1"])
+                .check(&report)
+                .is_ok()
+        );
+        assert!(options(&[]).check(&report).is_ok());
     }
     #[test]
     fn link_page_bytes_reach_the_last_region() {

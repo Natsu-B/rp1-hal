@@ -147,7 +147,11 @@ fn a_call_that_one_latch_bypasses_is_not_hot() {
 10000008:\tadds\tr0, #1
 1000000a:\tb.n\t10000000 <two_latches>
 ";
-    assert!(run(text, &[], &[]).unwrap().direct.is_empty());
+    let exits = run(text, &[], &[]).unwrap();
+    assert!(
+        exits.direct.is_empty() && exits.candidates.is_empty(),
+        "{exits:?}"
+    );
 }
 
 /// Through a long-branch thunk the callee is the thunk's target.
@@ -395,8 +399,9 @@ fn a_handler_call_skipped_only_by_abnormal_ends_is_hot() {
     }
 }
 
-/// A handler that always calls and then traps runs the call on every entry. A loop that can
-/// exit, such as a retry loop before the call, does not stop it.
+/// A handler that always calls and then traps runs the call on every entry (it cannot return,
+/// so the call is judged by where it stops). A loop that can exit, such as a retry loop before
+/// the call, does not stop it.
 #[test]
 fn a_handler_call_before_a_trap_or_after_a_retry_loop_is_hot() {
     let trap = "
@@ -406,7 +411,7 @@ fn a_handler_call_before_a_trap_or_after_a_retry_loop_is_hot() {
 ";
     let exits = run(trap, &[0x1000_0d00], &[]).unwrap();
     assert_eq!(direct(&exits), [("trapping", "cold_hot", None)]);
-    assert_eq!(exits.direct[0].context, Context::Handler);
+    assert_eq!(exits.direct[0].context, Context::HandlerStops);
     let retry = "
 10000d00 <retrying>:
 10000d00:\tldr\tr1, [r0, #0]
@@ -761,12 +766,12 @@ fn an_indirect_call_on_every_handler_entry_is_counted() {
     assert_eq!(exits.indirect[0].context, Context::Handler);
 }
 
-/// A service loop that waits for a flag and then calls: the wait's back edge shares the loop
-/// head, so not every completed iteration runs the call, but every iteration that gets past
-/// the wait does. It is reported in its own tier, like the same loop with its own wait head
-/// is in the first; a second latch that bypasses the call after the wait is neither.
+/// A loop whose back edges other than those the call dominates are taken before the call, or
+/// only wait, runs the call on every iteration through the back edges it dominates. The graph
+/// cannot tell a wait for an event from a counter, so these are candidates, counted apart.
+/// The same loop with its own wait head is a hot exit; a bypass that does work is neither.
 #[test]
-fn a_call_after_a_wait_on_the_same_head_is_the_second_tier() {
+fn calls_on_every_iteration_through_a_back_edge_are_candidates() {
     let shared = "
 10000000 <service>:
 10000000:\tldr\tr0, [r4, #0]
@@ -777,13 +782,63 @@ fn a_call_after_a_wait_on_the_same_head_is_the_second_tier() {
 ";
     let exits = run(shared, &[], &[]).unwrap();
     assert!(exits.direct.is_empty() && exits.indirect.is_empty());
-    assert_eq!(exits.after_wait.len(), 1);
-    assert_eq!(exits.after_wait[0].callee.as_deref(), Some("cold_hot"));
-    assert_eq!(exits.after_wait[0].context, Context::AfterWait(0x1000_0000));
+    assert_eq!(exits.candidates.len(), 1);
+    assert_eq!(exits.candidates[0].callee.as_deref(), Some("cold_hot"));
     assert_eq!(
-        exits.after_wait[0].line(),
-        "service -> cold_hot (call at 0x10000006; every iteration of the loop at 0x10000000 \
-         that gets past the back edges before the call)"
+        exits.candidates[0].context,
+        Context::Candidate {
+            head: 0x1000_0000,
+            latch: 0x1000_000a
+        }
+    );
+    assert_eq!(
+        exits.candidates[0].line(),
+        "service -> cold_hot (call at 0x10000006; candidate: every iteration of the loop at \
+         0x10000000 through the back edge at 0x1000000a, whose other back edges are taken \
+         before the call or only wait)"
+    );
+    // The retry arm after the readiness branch: `wfe` and the branch back.
+    let split = "
+10000000 <service>:
+10000000:\tldr\tr0, [r4, #0]
+10000002:\tcbnz\tr0, 10000008 <service+0x8>
+10000004:\twfe
+10000006:\tb.n\t10000000 <service>
+10000008:\tbl\t20000010 <cold_hot>
+1000000c:\tb.n\t10000000 <service>
+";
+    let exits = run(split, &[], &[]).unwrap();
+    assert!(exits.direct.is_empty());
+    assert_eq!(
+        exits
+            .candidates
+            .iter()
+            .map(|e| e.context)
+            .collect::<Vec<_>>(),
+        [Context::Candidate {
+            head: 0x1000_0000,
+            latch: 0x1000_000c
+        }]
+    );
+    // A counter: the call runs once per 255 turns of the inner back edge, and is a candidate
+    // all the same.
+    let counter = "
+10000000 <periodic>:
+10000000:\tsubs\tr4, #1
+10000002:\tbne.n\t10000000 <periodic>
+10000004:\tmovs\tr4, #255
+10000006:\tbl\t20000010 <cold_hot>
+1000000a:\tb.n\t10000000 <periodic>
+";
+    let exits = run(counter, &[], &[]).unwrap();
+    assert!(exits.direct.is_empty());
+    assert_eq!(exits.candidates.len(), 1);
+    // A retry arm that does work is a bypass.
+    let working = split.replace("10000004:\twfe", "10000004:\tadds\tr5, #1");
+    let exits = run(&working, &[], &[]).unwrap();
+    assert!(
+        exits.direct.is_empty() && exits.candidates.is_empty(),
+        "{exits:?}"
     );
     let separate = "
 10000000 <service>:
@@ -796,7 +851,93 @@ fn a_call_after_a_wait_on_the_same_head_is_the_second_tier() {
 ";
     let exits = run(separate, &[], &[]).unwrap();
     assert_eq!(direct(&exits), [("service", "cold_hot", None)]);
-    assert!(exits.after_wait.is_empty());
+    assert!(exits.candidates.is_empty());
+}
+
+/// A handler that cannot return is judged by where it stops: a trap, a call that cannot
+/// return, the taken edge of a conditional trap, or a loop that never ends. A call before a
+/// park loop runs on every entry; a conditional trap before a call means it does not.
+#[test]
+fn a_handler_that_cannot_return_is_judged_by_where_it_stops() {
+    let park = "
+10000400 <handler>:
+10000400:\tpush\t{r7, lr}
+10000402:\tbl\t20000010 <cold_hot>
+10000406:\twfe
+10000408:\tb.n\t10000406 <handler+0x6>
+";
+    let exits = run(park, &[0x1000_0400], &[]).unwrap();
+    assert_eq!(direct(&exits), [("handler", "cold_hot", None)]);
+    assert_eq!(exits.direct[0].context, Context::HandlerStops);
+    assert_eq!(
+        exits.direct[0].line(),
+        "handler -> cold_hot (call at 0x10000402; every entry of the handler, on every path to \
+         where it stops: it cannot return)"
+    );
+    let trap_first = "
+10000400 <handler>:
+10000400:\tcmp\tr0, #0
+10000402:\tit\teq
+10000404:\tudfeq\t#0
+10000406:\tbl\t20000010 <cold_hot>
+1000040a:\tudf\t#1
+";
+    let exits = run(trap_first, &[0x1000_0400], &[]).unwrap();
+    assert!(exits.direct.is_empty(), "{exits:?}");
+    // The park loop reached without the call.
+    let skipped = "
+10000400 <handler>:
+10000400:\tcbz\tr0, 10000406 <handler+0x6>
+10000402:\tbl\t20000010 <cold_hot>
+10000406:\twfe
+10000408:\tb.n\t10000406 <handler+0x6>
+";
+    assert!(run(skipped, &[0x1000_0400], &[]).unwrap().direct.is_empty());
+}
+
+/// A conditional tail call that is the only way to return runs on every entry that returns;
+/// a fall-through that can return as well is a bypass.
+#[test]
+fn a_conditional_tail_that_is_the_only_return_is_hot() {
+    let indirect = "
+10000400 <handler>:
+10000400:\tldr\tr3, [r0, #0]
+10000402:\tcmp\tr3, #0
+10000404:\tit\tne
+10000406:\tbxne\tr3
+10000408:\tudf\t#0
+";
+    let exits = run(indirect, &[0x1000_0400], &[]).unwrap();
+    assert_eq!(exits.indirect.len(), 1, "{exits:?}");
+    assert_eq!(exits.indirect[0].site, 0x1000_0406);
+    assert_eq!(exits.indirect[0].context, Context::Handler);
+    let bypass = indirect.replace("10000408:\tudf\t#0", "10000408:\tbx\tlr");
+    let exits = run(&bypass, &[0x1000_0400], &[]).unwrap();
+    assert!(exits.indirect.is_empty(), "{exits:?}");
+    let veneer = "
+10000400 <handler>:
+10000400:\tcmp\tr0, #0
+10000402:\tbne.w\t10000410 <__Thumbv7ABSLongThunk_cold_hot>
+10000406:\tudf\t#0
+
+10000410 <__Thumbv7ABSLongThunk_cold_hot>:
+10000410:\tmovw\tip, #17\t@ 0x11
+10000414:\tmovt\tip, #8192\t@ 0x2000
+10000418:\tbx\tip
+";
+    let exits = run(veneer, &[0x1000_0400], &[]).unwrap();
+    assert_eq!(direct(&exits), [("handler", "cold_hot", None)]);
+    // The same through an ISRAM callee, from a loop.
+    let callee = format!(
+        "{}
+10000500 <spin>:
+10000500:\tbl\t10000400 <handler>
+10000504:\tb.n\t10000500 <spin>
+",
+        veneer
+    );
+    let exits = run(&callee, &[], &[]).unwrap();
+    assert_eq!(direct(&exits), [("spin", "cold_hot", Some("handler"))]);
 }
 
 /// A vector handler outside ISRAM is counted, unless it is in the declared shared-SRAM region
@@ -822,9 +963,34 @@ fn handlers_outside_isram_are_reported() {
         exits.handlers[0].line(),
         "declared shared-SRAM handler, not counted: cold_hot at 0x20000010 (vector at 0x20000010)"
     );
+    // `panic` (`b.n` to itself) parks: only waits and branches.
     let exits = run(text, &[0x2000_0030], &[]).unwrap();
     assert_eq!(counted(&exits), 0);
-    assert_eq!(exits.handlers[0].kind, HandlerKind::NoReturn);
+    assert_eq!(exits.handlers[0].kind, HandlerKind::Park);
+    // rp1-rt's park handler as compiled: frame setup, then `wfe` in a loop.
+    let parks = "
+20000100 <__rp1_default>:
+20000100:\tpush\t{r7, lr}
+20000102:\tmov\tr7, sp
+20000104:\twfe
+20000106:\tb.n\t20000104 <__rp1_default+0x4>
+";
+    let exits = run(&format!("{text}{parks}"), &[0x2000_0100], &[]).unwrap();
+    assert_eq!(counted(&exits), 0);
+    assert_eq!(
+        exits.handlers[0].line(),
+        "park handler, not counted: __rp1_default at 0x20000100 (vector at 0x20000100)"
+    );
+    // A handler that never returns but serves events from shared SRAM is counted.
+    let serves = "
+20000100 <serve>:
+20000100:\twfe
+20000102:\tbl\t20000000 <slow>
+20000106:\tb.n\t20000100 <serve>
+";
+    let exits = run(&format!("{text}{serves}"), &[0x2000_0100], &[]).unwrap();
+    assert_eq!(counted(&exits), 1);
+    assert_eq!(exits.handlers[0].kind, HandlerKind::Counted);
 }
 
 /// Recursion through an ISRAM function is refused, conditional or not, also when it passes
@@ -859,4 +1025,10 @@ fn recursion_through_isram_is_refused() {
         error.contains("f: calls form a cycle through ISRAM: f -> g -> f"),
         "{error}"
     );
+    // The call back is dead code in `g`: no cycle.
+    let dead = through_shared.replace(
+        "20000100:\tcbz\tr0, 20000106 <g+0x6>",
+        "20000100:\tb.n\t20000106 <g+0x6>",
+    );
+    assert!(run(&dead, &[], &[]).is_ok());
 }

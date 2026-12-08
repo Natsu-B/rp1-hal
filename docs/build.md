@@ -81,8 +81,8 @@
 | `cargo rp1 check --budget <budgets.toml> <name>` | 共有 SRAM 像・ISRAM・DSRAM（静的 + 宣言した stack の大きい方）・宣言領域の link ページが `[<name>]` の `image` / `isram` / `dsram` / `link_page` を超えるか、NOTE の所有ブロックが `owns` と違うと失敗する。NOTE の FIRMWARE にある package 名と宣言ハッシュは `package` と `declaration_sha256` に一致する必要がある。表が無い名前も失敗。上限そのものも、像 8,192 B・ISRAM 1,024 B・DSRAM 1,024 B の空きと、次の wire で予定する配置（0x200 から SCMI の 0x17c0 まで、5,568 B）を割る値は書けない。床は決めで測定値ではない（像と ISRAM は設計の線を全像に広げたもの、DSRAM は ISRAM からの類推）。stack の使用量は見ない（STATIC） |
 | `cargo rp1 check --require-schema <n> --require-source <commit>` | NOTE の版と source commit（40 桁）が違う像を拒否する（STATIC） |
 | `cargo rp1 check`（常時） | 常駐部（`#[rp1_rt::resident]`、link.x の `__rp1_resident_text`〜`__rp1_resident_text_end`）の関数数と、そこから常駐でない関数への直接呼び出し（呼び出し元と呼び出し先の組）の数を表示し、0 でなければ組を列挙して警告する。`--budget` の行に `resident_calls`（記録した基準値）があれば数をそれと並べて表示し、超えたら警告する。どちらも失敗にはしない。呼び出しグラフは自動 ISRAM 配置と同じ直接分岐の解析で、間接呼び出しは数えない（STATIC） |
-| `cargo rp1 check`（常時）: hot exits | ISRAM の関数内のループの完了した毎回の反復、または ISRAM のハンドラの戻る毎回の進入で必ず実行され、ISRAM の外へ出る呼び出し（hot exit）と、同じ位置の間接呼び出し、待ちの後の hot exit（第 2 階層）、ISRAM の外にあるベクタハンドラを数えて表示する。規則・失敗にする場合・上限は [hot exit の検査](#hot-exit-の検査)（STATIC） |
-| `cargo rp1 check --hot-exits <n>` ほか | `--hot-exits` `--hot-indirect` `--hot-after-wait` `--handlers-outside-isram` のどれかを渡すと、それぞれの数が上限を超える像を拒否する。渡さなかった種類の上限は 0（[hot exit の上限](#hot-exit-の上限)、STATIC） |
+| `cargo rp1 check`（常時）: hot exits | ISRAM の関数内のループの完了した毎回の反復、または ISRAM のハンドラの戻る毎回の進入で必ず実行され、ISRAM の外へ出る呼び出し（hot exit）と、同じ位置の間接呼び出し、hot exit の候補、ISRAM の外にあるベクタハンドラを数えて表示する。規則・失敗にする場合・上限は [hot exit の検査](#hot-exit-の検査)（STATIC） |
+| `cargo rp1 check --hot-exits <n>` ほか | `--hot-exits` `--hot-indirect` `--hot-candidates` `--handlers-outside-isram` のどれかを渡すと、それぞれの数が上限を超える像を拒否する。渡さなかった種類の上限は 0（[hot exit の上限](#hot-exit-の上限)、STATIC） |
 | `cargo rp1 deploy --tftp <dir>` / `--sd <mount>` | 起動一式を置く。上書き前に退避し、SHA-256 を表示する |
 | `cargo rp1 run` | deploy → 再起動のフック（利用者が設定するコマンド。例: `cm5ctl.py force-boot`）→ UART の表示（`log!` の UART0 と Linux コンソール） |
 | `cargo rp1 size` | ③ の予算表だけを表示 |
@@ -126,12 +126,22 @@ ISRAM の外へ出る呼び出しである。
 |---|---|---|
 | hot exit | `hot_exits` / `--hot-exits` | 下のループの規則・ハンドラの規則で毎回実行される、ISRAM の外への直接呼び出し |
 | hot な間接呼び出し | `hot_indirect` / `--hot-indirect` | 同じ位置の間接呼び出し（`blx rN`、`bx rN`）。呼び出し先が分からないので、何を呼んでも数える |
-| 待ちの後の hot exit（第 2 階層） | `hot_after_wait` / `--hot-after-wait` | [待ちの規則](#待ちの規則第-2-階層)で毎回実行される、ISRAM の外への呼び出し（直接・間接とも） |
-| ISRAM の外のハンドラ | `handlers_outside_isram` / `--handlers-outside-isram` | ISRAM の外にあり、宣言された共有 SRAM の領域にもないベクタハンドラ |
+| hot exit の候補 | `hot_candidates` / `--hot-candidates` | [候補の規則](#候補の規則)で、ある後退辺を通る毎回の反復で実行される、ISRAM の外への呼び出し（直接・間接とも） |
+| ISRAM の外のハンドラ | `handlers_outside_isram` / `--handlers-outside-isram` | ISRAM の外にあり、宣言された共有 SRAM の領域になく、park ハンドラでもないベクタハンドラ |
 
-表示は `STATIC: <n> hot exits …, <m> hot indirect calls …, <k> hot exits after a wait …, <h> vector handlers outside ISRAM …; <d> vector handlers in the declared shared-SRAM region (not counted)` の 1 行。
-続けて、数えたものを 1 件ずつ（ISRAM 関数 -> 呼び出し先、呼び出し位置、ループ先頭またはハンドラ。ハンドラは関数とベクタ）列挙し、
-宣言された共有 SRAM のハンドラも `declared shared-SRAM handler:` として列挙する。
+表示は、4 種類の数を並べた 1 行、数えたものを 1 件ずつ（ISRAM 関数 -> 呼び出し先、呼び出し位置、ループ先頭またはハンドラ。ハンドラは関数とベクタ）、
+数えないハンドラ（宣言された共有 SRAM のハンドラと park ハンドラ）を 1 件ずつ、の順。例（lab の safe-outputs。アドレスは省略）:
+
+```text
+STATIC: 2 hot exits (calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or every entry of an ISRAM handler that returns), 0 hot indirect calls (indirect calls in those positions, callee unknown), 0 hot exit candidates (calls that leave ISRAM on every iteration of an ISRAM loop through a back edge, whose other back edges are taken before the call or only wait), 0 vector handlers outside ISRAM (neither in the declared shared-SRAM region nor park handlers)
+  __rp1_p0_SysTick -> safe_outputs::probe::record_tick (call at 0x…; every entry of the handler that returns)
+  __rp1_p1_SysTick -> safe_outputs::probe::record_tick (call at 0x…; every entry of the handler that returns)
+  declared shared-SRAM handler, not counted: __rp1_p0_PCIE_OUT at 0x… (vector 69 of proc0)
+  declared shared-SRAM handler, not counted: __rp1_p0_PROC_MISC at 0x… (vector 73 of proc0)
+  declared shared-SRAM handler, not counted: __rp1_default_irq at 0x… (vector 16 of proc0)
+```
+
+park ハンドラは `park handler, not counted: <関数> at 0x… (vector …)` と表示する。
 
 判定は ISRAM の各関数の制御フローグラフによる。同じ先頭への後退辺は 1 つのループにまとめる。
 
@@ -146,18 +156,27 @@ ISRAM の外へ出る呼び出しである。
   戻る進入はどれもその呼び出しを実行する。
 - 異常な終わり（トラップ、戻らない呼び出し、抜けられないループ）で終わる経路は戻る進入ではないので、呼び出しを隠さない。
   たとえば呼び出しの前に境界検査の panic 分岐があっても、その呼び出しは hot exit になる。
-- 戻れないハンドラ（戻りが 1 つもない）は、代わりに止まる場所（トラップと戻らない呼び出し）をすべて支配する呼び出しを数える。
-  抜けられないループだけで終わるハンドラには止まる場所が無く、何も数えない。
+- 戻れないハンドラ（戻りが 1 つもない）は、代わりに止まる経路で判定する。次のすべてを支配する呼び出しを hot exit として数え、
+  「every entry of the handler, on every path to where it stops: it cannot return」と表示する。
+  - トラップと戻らない呼び出し。条件付きのもの（`udfeq`、条件付きの panic 呼び出し）も含む。条件が成り立つ辺で止まるからである。
+  - 止まる場所に到達できないループ（park のループ）の先頭。
+- 条件付きの末尾呼び出し（`bxne r3`、veneer への条件分岐）は、分岐する辺でだけ実行され、その辺で呼び出し元へ戻る。
+  その辺がハンドラの唯一の戻りなら（たとえば `it ne; bxne r3; udf`: コールバックが null ならトラップ）、hot exit（間接なら hot な間接呼び出し）になる。
+  条件が成り立たない側からも戻れるなら、それは迂回であり、数えない。
 
-#### 待ちの規則（第 2 階層）
+#### 候補の規則
 
 - 待ちのループが外側のループと同じ先頭を持つと（フラグを待ってから呼ぶサービスループ）、呼び出しは待ちの latch を支配しないので、
   ループの規則では hot exit にならない。
-- 条件実行でない呼び出しが、ループの latch のいくつかを支配し、残りの latch のどれにも支配されれば、待ちの後の hot exit として数える。
-  残りの latch の後退辺は呼び出しより前で取られる（待ち・再読み出し）ので、待ちを抜けた反復はどれもその呼び出しを実行する。
+- 条件実行でない呼び出しが、ループの latch の 1 つを支配し、残りの latch がそれぞれ次のどちらかなら、hot exit の候補として数える。
+  - 呼び出しを支配する（その後退辺は呼び出しより前で取られる）。
+  - 再試行の枝の終わり: 呼び出しを支配する分岐から、待つだけの命令（`wfe`、`wfi`、`nop`、`yield`、関数内への無条件分岐）が、それぞれ前に 1 命令だけを持って続く。
+    例: `ldr; cbnz serve; wfe; b head; serve: bl cold; b head`。
+- 支配する latch を通る反復はどれもその呼び出しを実行する。ただし、グラフからは、残りの後退辺が事象を待つのか、数を数えるのか、仕事を選り分けるのかは分からない。
+  たとえば `subs r4, #1; bne head; movs r4, #255; bl cold; b head` は 255 回に 1 回しか呼ばないが、同じく候補になる。
+  そのため候補は hot exit と別に数え、表示も「candidate: every iteration of the loop at … through the back edge at …」とする。
 - 待ちのループが別の先頭を持つ同じ形は、ループの規則で hot exit になる。どちらになるかはコード配置で決まるので、両方を上限に掛ける。
-- 呼び出しの後の判断で別の経路が後退する形（`if !x { continue }` で呼び出しを迂回する latch。その latch は呼び出しを支配せず、呼び出しにも支配されない）は、
-  どちらの階層にも入らない。
+- 仕事をする枝が後退する形（`if !x { n += 1; continue }` で呼び出しを迂回する latch）は、hot exit にも候補にもならない。
 
 #### ISRAM の関数を呼ぶ場合（引き継ぎ）
 
@@ -171,7 +190,12 @@ ISRAM の外へ出る呼び出しである。
 - 宣言された共有 SRAM の領域（`__scold..__ecold`。`#[interrupt(.., sram)]`、`#[rp1_rt::resident]`、`#[rp1_rt::cold]` がコードを置く所）にあるハンドラは、
   ソースで共有 SRAM に置くと宣言したものとして、数えずに列挙する。
   既定の像では、PERSTn 検出（IRQ53、`#[resident]`）、proc0 が提供する SCMI サーバー（IRQ57、`#[resident]`）、未使用ベクタの既定ハンドラ（`#[cold]`）がこれに当たる。
-- それ以外の、ISRAM の外のハンドラ（リンカスクリプトの割り当てや `export_name` で `.text` の関数をベクタに置いたもの）を数える。
+- park ハンドラも数えずに列挙する（`park handler, not counted:`）。park ハンドラとは、入口から到達できる命令がすべて次のどれかで、
+  戻りも止まる場所も無い関数である: フレームの準備（`push`、レジスタ間の `mov`）、待つだけの命令（`wfe`、`wfi`、`nop`、`yield`）、関数内への無条件分岐。
+  条件実行の命令、呼び出し、その他の読み書きを含むものは park ハンドラではない。
+  rp1-rt の `__rp1_default`（`push {r7, lr}; mov r7, sp; wfe; b <wfe>`）がこれに当たる。進入は 1 度で、出ていかない。
+- それ以外の、ISRAM の外のハンドラ（リンカスクリプトの割り当てや `export_name` で `.text` の関数をベクタに置いたもの）を、戻るかどうかによらず数える。
+  たとえば `wfe; bl service; b <wfe>` のように戻らずに事象を処理し続けるハンドラも数える。
 
 #### 見ないもの
 
@@ -206,13 +230,15 @@ ISRAM の外へ出る呼び出しである。
 - ISRAM の関数の先頭以外への呼び出し・分岐・ベクタ（共有 SRAM のコードからのものを含む）
 - ISRAM の関数を通る再帰: 直接呼び出しと末尾呼び出しの循環で、ISRAM の関数を 1 つでも含むもの。条件付きの再帰も、共有 SRAM の関数を挟む循環も含む。
   各段は、どの関数のグラフにも無いループの 1 周なので、解析しない。
+  呼び出しは、各関数の入口から到達できる命令のものだけを辿る（分岐表の最後のバイトの読み方が 2 通りあれば両方。読み方が多すぎる共有 SRAM の関数はすべての命令）。
+  到達できない呼び出しは循環を作らない。
 
 #### hot exit の上限
 
-- `--hot-exits <n>`、`--hot-indirect <n>`、`--hot-after-wait <n>`、`--handlers-outside-isram <n>`:
+- `--hot-exits <n>`、`--hot-indirect <n>`、`--hot-candidates <n>`、`--handlers-outside-isram <n>`:
   どれか 1 つでも渡すと検査を有効にし、数が上限を超える種類があれば、その種類をすべて列挙して像を拒否する。
   渡さなかった種類の上限は 0（STATIC）。
-- `--budget` の行の `hot_exits`、`hot_indirect`、`hot_after_wait`、`handlers_outside_isram`: 同じ規則の上限。
+- `--budget` の行の `hot_exits`、`hot_indirect`、`hot_candidates`、`handlers_outside_isram`: 同じ規則の上限。
   どれか 1 つでもあれば 4 種類とも数を並べて表示し、超えたら失敗する。`resident_calls` と違い、警告ではない（STATIC）。
   `hot_exits = 0` だけの行は、4 種類とも 0 を求める。
 - どのキーも無い行は表示だけで、判定しない（STATIC）。
