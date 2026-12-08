@@ -61,11 +61,11 @@ class Matrix(unittest.TestCase):
         self.assertIn("DSRAM_START as u64..(DSRAM_START + LOCAL_LEN) as u64", memory)
         self.assertIn("SRAM_START as u64..IMAGE_END as u64", memory)
 
-    def test_only_the_safe_outputs_probe_may_leave_isram_on_every_tick(self):
+    def test_only_two_lab_images_may_leave_isram_on_every_tick(self):
         text = CI.read_text()
         allowed = {(row["package"], row.get("name")): row["hot_exits"] for row in rows(text) if "hot_exits" in row}
-        self.assertEqual(set(allowed.values()), {"2"})
-        self.assertEqual({package for package, _ in allowed}, {"safe-outputs"})
+        self.assertEqual({package: value for (package, _), value in allowed.items()},
+                         {"safe-outputs": "2", "scmi-preempt": "1"})
         steps = yaml.safe_load(text)["jobs"]["firmware"]["steps"]
         check = next(step for step in steps if step.get("name") == "cargo rp1 check")
         self.assertIn("--hot-exits ${{ matrix.hot_exits || '0' }}", check["run"])
