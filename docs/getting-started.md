@@ -8,9 +8,9 @@ At the end you have two UART logs (UART10 for the loader and Linux, UART0 for RP
 You need a CM5 Lite on an IO board, two 3.3 V serial adapters, an isolated Ethernet link (for
 TFTP/NFS) or a spare SD card, and a Debian/Ubuntu build host with sudo (§1).
 
-The commands pin template `beaef84` and HAL `ee7a50b`, the pair behind the hardware run in
-[Evidence](#evidence). That run booted over TFTP/NFS. The manual SD route (§5) and the
-standalone initramfs were not exercised.
+The commands pin template `beaef84` and HAL `ee7a50b`, the pair behind the hardware runs in
+[Evidence](#evidence). Those runs booted over TFTP/NFS and with a standalone initramfs over
+TFTP. The manual SD route (§5) was not exercised.
 
 ## 1. Before you start
 
@@ -31,6 +31,8 @@ standalone initramfs were not exercised.
   the original with `sudo du -shx` and check the destination with `df -h`.
   Allow space for the full copy, the backups and builds. If space is tight, use an existing
   lab root only if you can take it offline as described in step 4.
+  Use a real copy, not a hard-link copy (`cp -al`). A system booted from either tree writes
+  through the shared inodes (**HW · 2026-12-08**).
   Prepare a spare, working SD card for step 5. You need sudo on the host for rootfs and boot
   staging, and Git read access to the template and its HAL dependency. If Cargo needs your Git
   credentials, set `CARGO_NET_GIT_FETCH_WITH_CLI=true`.
@@ -264,11 +266,13 @@ The bundle commands generate the boot files described in [Loader](loader.md).
 
 ### Standalone initramfs
 
-**HYP.** This path is unverified on hardware with the pinned pair. To package a standalone
-initramfs, include `linux-app`, an executable `/init` and any ELF interpreter and libraries
-needed by its programs. Provide SCMI and UIO for your kernel. If they are modules, load SCMI
-before UIO in `/init` and start a UART10 shell. Run this from `$TEMPLATE` with paths to
-the CM5 kernel and the prepared initramfs. The output directory must be new.
+To package a standalone initramfs, include `linux-app`, an executable `/init` and any ELF
+interpreter and libraries needed by its programs. Provide SCMI and UIO for your kernel. If
+they are modules, load them in `/init` in the order `rp1-mailbox`, `scmi-core`, `scmi-module`,
+`scmi_transport_mailbox`, `clk-scmi`, `uio`, `uio_pdrv_genirq`. Pass `of_id=generic-uio` to
+`uio_pdrv_genirq` when you load it with `insmod`. Then start a UART10 shell. Run this from
+`$TEMPLATE` with paths to the CM5 kernel and the prepared initramfs. The output directory
+must be new.
 
 ```bash
 read -erp 'Path to the arm64 kernel Image or Image.gz: ' KERNEL
@@ -280,7 +284,17 @@ KERNEL="$KERNEL" INITRAMFS="$INITRAMFS" OUT_DIR="$WORK/standalone-bootset" \
 The script builds and checks the firmware against `budgets.toml`, builds the pinned loader
 and packages both with the kernel and initramfs. Its default cmdline is
 `console=ttyAMA10,115200 rdinit=/init uio_pdrv_genirq.of_id=generic-uio`.
-Stage the generated files alongside the matching stock DTB and `overlays/`.
+Stage the generated files alongside the matching stock DTB and `overlays/`. The §4 stock-file
+`rsync` command stages them.
+
+**HW · 2026-12-08.** One boot with the pinned pair over TFTP without an NFS root. The
+initramfs was packaged by hand as described above. No helper builds it. Its `/init` was the
+prepared root's busybox with its libraries. It decompressed the distro `.ko.xz` modules and
+loaded them with `insmod` in the order above. It also contained `linux-app` and
+`linux-status`. The `bundle.sh` command above packaged it as written. UART10 showed
+`bundle ok`, `Run /init as init process` and both SCMI lines. `linux-app 10` returned 10
+matching replies and exited 0. Whether busybox `insmod` needs the decompression or the
+explicit `of_id` was not tested.
 
 ## 4. Network boot with TFTP/NFS
 
@@ -331,6 +345,8 @@ Keep a backup so you can boot the previous set. The [rootfs helper](../lab/realo
 saves the TFTP tree and the root paths it manages before changing the root. It verifies
 and reuses that backup on retries. Keep `WORK` outside both trees and use a new one for
 each experiment. Root preparation configures NFS, UIO and root autologin on UART10.
+**HW · 2026-12-08.** The rootfs and initramfs helpers ran as written on an offline copy of
+a prepared root, not on the exported root itself.
 
 The [initramfs helper](../lab/realos/build-initramfs.sh) runs the offline root's own
 `mkinitramfs` in a chroot. On x86, verify the `qemu-aarch64` binfmt entry is enabled and its
@@ -397,6 +413,12 @@ Check for `Boot mode: NETWORK` and DHCP/TFTP requests for the staged files, then
 **HYP.** Neither SD variant was run on hardware with the pinned pair. An earlier build
 booted the stock 2712 kernel from SD, mounted ext4 without an initramfs and loaded SCMI
 from the SD root (**HW · 2026-11-17**). [Evidence runs](linux-compatibility.md#evidence-runs)
+
+**STATIC.** Run this step in the shell of steps 1 and 3. It uses `$PARTUUID` and `$SD_BOOT`
+from "SD only", and `$LINUX_APP`, `$RP1_ELF`, `$RP1BOOT_IMG`, `$BOARD_DTB` and
+`$BOARD_REVISION_OVERLAY` from step 3. If you ran step 3 in `nix develop` without
+`cargo install`, `cargo rp1` is on `PATH` only inside that shell. The restore block below
+assumes the partitions are mounted again at the same `$SD_BOOT` and `$ROOTFS` paths.
 
 If your kernel needs an initramfs to find the SD root, pass a matching local-root initramfs
 with `--initramfs`. Use the NFS rootfs helper only for step 4.
@@ -489,6 +511,38 @@ The six UIO names used by the client are `rp1:link`, `rp1:header`,
 read/write access to the other five matching `/dev/uioN` nodes. Find them by name after each
 boot.
 
+To run the client as a regular user, install the udev rules the firmware build generates.
+They are in the firmware crate's build output directory. On the build host, locate them:
+
+```bash
+find "$TEMPLATE_TARGET/thumbv7m-none-eabi/release/build" -path '*/out/70-rp1.rules'
+```
+
+If several are listed, use the newest. The rules name the declaration's `uio_group`, which
+defaults to `rp1`:
+
+```text
+SUBSYSTEM=="uio", ATTR{name}=="rp1:*", GROUP="rp1", MODE="0660"
+SUBSYSTEM=="uio", ATTR{name}=="rp1:header", MODE="0440"
+```
+
+Copy the file to the CM5. The group must exist and the user must be in it. As root on the
+CM5, replace `<user>` and run:
+
+```sh
+groupadd rp1
+usermod -aG rp1 <user>
+install -m 0644 70-rp1.rules /etc/udev/rules.d/70-rp1.rules
+udevadm control --reload
+udevadm trigger --action=add --subsystem-match=uio
+udevadm settle
+```
+
+The new group applies from the user's next login. **HW · 2026-12-08.** Without the rules the
+nodes were `crw------- root root` and a regular user got `Permission denied`. After these
+commands the nodes were owned by group `rp1`, `rp1:header` was `cr--r-----` and the others
+`crw-rw----`. The same user then ran `linux-app 10` with 10 matching replies and exit 0.
+
 Expect `ping 1:` through `ping 10:`, a `ping rtt n=10` summary and
 `linux-app exit=0`. The client checks that each reply equals the value it sent. Compare
 the total across CPU columns for `rp1:irq` before and after the run.
@@ -505,9 +559,25 @@ directly, including while a client owns the shared-memory session.
   cargo build --locked --release --target aarch64-unknown-linux-musl -p linux-status)
 ```
 
-Copy `$HAL_PINNED/target/aarch64-unknown-linux-musl/release/linux-status` to the CM5,
-substituting `CARGO_TARGET_DIR` for `$HAL_PINNED/target` if set, and run it as a user with
-read access to `rp1:link`. Look for an `RP1_CORE` line with `state=Panicked reason=0`.
+Install `$HAL_PINNED/target/aarch64-unknown-linux-musl/release/linux-status` on the CM5 as
+`/usr/local/libexec/rp1-lab/linux-status`, substituting `CARGO_TARGET_DIR` for
+`$HAL_PINNED/target` if set. The rootfs helper installs it there when `CLIENT_BIN` contains
+it. Run it as root or as a user with read access to `rp1:link`.
+
+**HW · 2026-12-08.** Before any client opened the link, it printed this and exited 0. The
+request count varies.
+
+```text
+RP1_STATUS epoch=2 shm=NotEnabled shm_generation=0 pcie=Up scmi=Serving(requests=56)
+RP1_CORE core=0 state=Running reason=0 line=0 aux=0x0 beat=0 file=""
+RP1_CORE core=1 state=Running reason=0 line=0 aux=0x0 beat=0 file=""
+```
+
+After a client had run, the first line read `shm=Ready shm_generation=2` and both cores were
+still `Running`. A user in the `rp1` group got the same output as root. Runs during a client
+session and after a panic were not tested.
+
+After a panic, look for an `RP1_CORE` line with `state=Panicked reason=0`.
 The default panic record has `line=0` and `file=""`. Enabling the `rp1-rt` feature
 `panic-location` in `firmware/Cargo.toml` and rebuilding records the line and up to the
 last 20 bytes of the filename in those fields. The reason remains zero. Recheck the ELF
@@ -520,7 +590,7 @@ budget after changing firmware features.
 | `invalid module format` or unknown symbol | Read dmesg and compare `uname -r`, module vermagic, package versions and the stock `Module.symvers`. Rebuild the modules and initramfs together after a kernel update. |
 | Clock probe defers before DHCP | Check for all four SCMI modules in the NFS initramfs and a usable RP1 mailbox driver. Verify `BOOT=nfs`, the interface name, the SCMI node and the absence of `ip=` in the cmdline. |
 | UIO names missing | Check `uio_pdrv_genirq.of_id=generic-uio` in `/proc/cmdline` and the `device/driver` links under `/sys/class/uio/uio*`. If the driver is an unloaded module, run `modprobe uio_pdrv_genirq of_id=generic-uio` as root and recheck the names. |
-| Permission denied | Match the sysfs names to the device nodes above. Run the first check as root. For regular use, grant the intended user or group read access to `rp1:header` and read/write access to the other five. The build's generated `70-rp1.rules` sets `rp1:header` to 0440 and the other RP1 nodes to 0660. After installing or changing the rules, run `udevadm control --reload` and `udevadm trigger --action=add --subsystem-match=uio` as root. |
+| Permission denied | Match the sysfs names to the device nodes above. Run the first check as root. For regular use, install the build's generated `70-rp1.rules` and add the user to its group (default `rp1`) as described above. The rules set `rp1:header` to 0440 and the other RP1 nodes to 0660. After installing or changing the rules, run `udevadm control --reload` and `udevadm trigger --action=add --subsystem-match=uio` as root. |
 | Waiting for shared memory times out | Check `proc0: platform ready` on UART0, proc0's state in `linux-status`, and the `rp1:link` and `rp1:doorbell` UIO nodes. |
 | Ping times out or `rp1:irq` stays flat | Check `proc1: hello` on UART0 and both core states in `linux-status`. Verify that `rp1:doorbell` and `rp1:irq` are bound to `uio_pdrv_genirq`, GPIO27 is reserved and the ELF and Linux client come from the same pins. |
 | Linux console present, RP1 messages missing | Check the UART0 adapter on GPIO14 and ground at 115200. Linux and loader messages come from UART10. |
@@ -528,6 +598,8 @@ budget after changing firmware features.
 To recover the previous NFS boot, take the test root offline as in step 4. Restore to
 the same directories. The helper checks the backup first, then verifies the restored
 TFTP tree and the saved root paths. It removes files it added, such as a new `linux-app`.
+It restores the content, modes, owners and times of the saved paths. It does not restore the
+modification times of their parent directories (**HW · 2026-12-08**, on a copy of the root).
 
 ```bash
 sudo env ROOTFS="$ROOTFS" TFTP_DIR="$TFTP_DIR" BACKUP_DIR="$BACKUP_DIR" \
@@ -561,7 +633,20 @@ after `proc0: platform ready`. All 10 replies matched, the client exited 0 and t
 
 The previous boot set was restored from a copy of the TFTP tree, and the client was removed
 from the root. A boot of the restored set showed a new boot ID with the original root and
-command line. Not exercised: step 5, the standalone initramfs, `prepare-rootfs.sh --restore`,
-`linux-status` on the target and UIO access by a non-root user. Earlier runs of this guide used
+command line.
+
+**HW · 2026-12-08** (same pair). A second run ran the rootfs helper and then the initramfs
+helper on an offline hard-link copy of the prepared root. It booted the new NFS initramfs
+over TFTP/NFS. `linux-status` on the target reported `pcie=Up`, `scmi=Serving` and both
+cores `Running`, as root and as a non-root user. Without the generated `70-rp1.rules` that
+user got `Permission denied`. With the rules installed, the `rp1` group created and the user
+added to it, the user ran `linux-app 10` with 10 matching replies and exit 0. A standalone
+busybox initramfs, packaged by hand as in step 3 and bundled with `scripts/bundle.sh`,
+booted over TFTP without an NFS root. `linux-app 10` there also returned 10 matching
+replies. `prepare-rootfs.sh --restore` restored the TFTP tree and the saved root paths of
+the copy, and the restored set booted again.
+
+Not exercised: step 5, `linux-status` during a client session or after a panic, and the
+rootfs helpers on the exported root itself. Earlier runs of this guide used
 template `333e82c` with HAL `24a428e` (**HW · 2026-12-08**), template `a45681e` with HAL
 `85854b6` (**HW · 2026-12-07**) and template `1682519` with HAL `ca2c519` (**HW · 2026-12-04**).
