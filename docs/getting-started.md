@@ -654,6 +654,10 @@ With `UIO_RULES` it also returns exactly `etc/group`, `etc/gshadow`,
 included) comes back, and one that did not is removed. That removes the group it added.
 Changes the CM5 made to these paths after preparation are lost; other account files such as
 `etc/passwd` stay as they are (**STATIC**, host tests).
+`--restore` covers only the paths the helper manages and the TFTP tree. Files the booted CM5
+writes itself, such as the account recovery copies `etc/group-` and `etc/gshadow-`, lock
+files, shell history and network state, are not restored. If the root must return exactly to
+its earlier state, snapshot or copy it before booting it.
 
 ```bash
 sudo env ROOTFS="$ROOTFS" TFTP_DIR="$TFTP_DIR" BACKUP_DIR="$BACKUP_DIR" \
