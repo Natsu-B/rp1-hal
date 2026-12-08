@@ -37,15 +37,26 @@ doorbell or terminal event. IRQ53 signals loss, and the fixture has no
 automatic transition back to Up or dedicated retry event.
 Start from a cold boot with old writers and posted accesses drained.
 
-**HW · 2026-12-08, one cold boot at `a84e610`.** The cold-boot procedure (store the command
-word, ring the core's force) works. At boot the vector state was 1 and UART0 stayed silent.
-Command 4 on proc1 raised one `rp1:irq` interrupt and left the vector state 1. Command 1 on
-proc1 left it `Stopped` with reason 1, while proc0 kept running and serving SCMI and the vector
-state stayed 1. The stop's terminal pulse was not observed, so "proc1's deliberate stop can
-publish and pulse" is still HYP, as are the rest of the paragraph above (proc0 terminals,
-panic and fault, PCIe down, IRQ53).
+**HW · 2026-12-09, one cold boot at `d259ae5`.** The cold-boot procedure (store the command
+word, ring the core's force) works, and proc1's deliberate stop publishes and pulses.
+`link-wake-probe 1:4 1:1` with `verify.py`, all eight checks PASS:
+- At open, the vector state was 1, both cores ran and no interrupt was pending. UART0 stayed silent.
+- Command 4 on proc1 (sequence 1): one interrupt read through UIO and one counted by the kernel,
+  and the completion word reported the test pulse sent (outcome 2). The vector state stayed 1.
+- Command 1 on proc1 (sequence 2): no stale activity in the quiet window before it, then one
+  interrupt read through UIO and one counted by the kernel in its own window. Its completion
+  word reported that `pulse_terminals` returned `Ok(true)` (outcome 1). Proc1 was `Stopped`
+  with reason 1, while proc0 kept running and serving SCMI and the vector state stayed 1.
+- The kernel's `rp1:irq` count rose by 2 over the run, matching the probe.
 
-**STATIC (Raspberry Pi Linux 6.12.75 source).** What the a186 count can and cannot say.
+The first run (HW · 2026-12-08 at `a84e610`, before the probe existed) saw the same states, but
+not the stop's interrupt: its scratch probe never opened `rp1:irq` (see below).
+
+Still HYP: proc0 terminals, panic and fault, PCIe down and IRQ53 (the rest of the paragraph
+above).
+
+**STATIC (Raspberry Pi Linux 6.12.75 source).** What a count that never enables `rp1:irq` can
+and cannot say.
 - The RP1 driver (`drivers/mfd/rp1.c`) installs `handle_level_irq` on each child interrupt,
   `rp1:irq` included. Setting the edge type only changes RP1's MSI-X configuration, not that
   flow handler.
@@ -59,8 +70,8 @@ panic and fault, PCIe down, IRQ53).
 - Opening `/dev/uioN` baselines the new file's event count (`drivers/uio/uio.c`). An event the
   kernel published before the open is therefore never reported to that file.
 
-That run's probe never opened `rp1:irq`, and nothing else did. The flat count after the stop is
-consistent with the interrupt being left disabled after the test pulse; it does not show
+The 2026-12-08 run's scratch probe never opened `rp1:irq`, and nothing else did. Its flat count
+after the stop is consistent with the interrupt being left disabled after the test pulse; it does not show
 whether the stop pulsed. rp1-linux's own wait path (`notify::listener`) writes 1 when it opens
 the node and after every count it reads, and `rp1_linux::fixture::IrqEvents` does the same.
 
@@ -75,8 +86,11 @@ make it inconclusive. Totals never stand in for a row.
 ```sh
 link-wake-probe 1:4 1:1          # on the CM5, as root; output to probe.txt
 linux-status > status-end.txt
-python3 lab/link-wake/verify.py <log directory> --bundle <rp1.bundle ID of the deployed set>
+python3 lab/link-wake/verify.py <log directory> --bundle "$(cat <log directory>/expected-bundle.txt)"
 ```
+
+The runner writes `expected-bundle.txt` at deploy time from `rp1.bundle=` in the cmdline.txt
+it staged to TFTP.
 
 ## Startup storage
 

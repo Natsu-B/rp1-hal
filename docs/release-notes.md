@@ -2,6 +2,22 @@
 
 STATIC
 
+- **STATIC.** Fix: rp1-linux's mapped word accessors checked `offset + 4 <= len`, which wraps
+  for the largest aligned offsets in a release build and let them reach the pointer arithmetic.
+  They now check `offset <= len - 4`; only that assertion changed.
+
+- **HW · 2026-12-09.** New lab clients and verifiers for three images that had no hardware
+  verdict. `lab/ping-client` gains `servo-samples` (reads servo-skeleton's `samples` ring and
+  prints one summary line, with a per-sample duty/position check) and `link-wake-probe`
+  (commands the link-wake delivery fixture and attributes each `rp1:irq` interrupt to one
+  command, with stale-activity, in-flight and firmware completion checks). Both use the new
+  `rp1_linux::fixture` module (link words, a core's doorbell force, the `rp1:irq` count), behind
+  `test-hooks`. The link-wake fixture now writes a completion word at link + 0x34.
+  `lab/servo-skeleton/verify.py`, `lab/link-wake/verify.py` and
+  `lab/ping-firmware/ping-custom-link/verify.py` judge a cold boot and match the booted bundle ID
+  against the deployed set's. One cold boot per image at `d259ae5` passed all three
+  ([lab index](../lab/README.md#index)), including proc1's stop pulse on the link-wake fixture.
+
 - **STATIC.** The session check of the link's waiters and publishers
   (`rp1_proto::shm::wake::{Waiter, Publisher}`) is a direct call. rp1-link passed
   `generated::wake_session` as a `fn` pointer, which `cargo rp1 build`'s automatic ISRAM
