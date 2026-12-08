@@ -30,6 +30,8 @@ COPIES = [
     "pwm-loopback/verify-reload.py",
     "safe-outputs/verify.py",
     "scmi-latency/analyse.py",
+    "scmi-preempt/analyse.py",
+    "scmi-preempt/collect.py",
     "scmi-relay/trace.py",
     "scmi-relay/verify.py",
     "spi-tail/harness/verify-loaded.py",

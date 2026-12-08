@@ -1,0 +1,28 @@
+[package]
+name = "scmi-preempt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "scmi-preempt"
+test = false
+bench = false
+
+[dependencies]
+lab-support = { path = "../support" }
+rp1-hal = { path = "../../rp1-hal" }
+rp1-rt = { path = "../../rp1-rt" }
+rp1-proto = { path = "../../rp1-proto" }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }
+
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+# TIMER_0 is the priority 7 line the handler mode pends from software. The alarm is never armed.
+[package.metadata.rp1.proc0]
+timer = ["ALARM0"]

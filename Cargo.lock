@@ -1331,6 +1331,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "scmi-preempt"
+version = "0.1.0"
+dependencies = [
+ "lab-support",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-proto",
+ "rp1-rt",
+]
+
+[[package]]
 name = "scmi-relay"
 version = "0.1.0"
 dependencies = [
