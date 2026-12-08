@@ -16,6 +16,9 @@ use std::{
 };
 mod credit;
 mod error;
+/// Link words, a core's doorbell force and the `rp1:irq` count for lab fixtures.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod fixture;
 mod link_wake;
 mod named;
 mod notify;
