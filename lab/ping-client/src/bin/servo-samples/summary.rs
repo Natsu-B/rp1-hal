@@ -20,6 +20,10 @@ pub struct Summary {
     pub positions: BTreeSet<i32>,
     pub duties: BTreeSet<u32>,
     pub overruns: Option<(u32, u32)>,
+    /// Samples whose duty is not the magnitude of their position (the outputs' relation while
+    /// the position is within the PWM cycle), and the first such (position, duty) pair.
+    pub duty_mismatches: usize,
+    pub first_mismatch: Option<(i32, u32)>,
 }
 
 impl Summary {
@@ -28,6 +32,11 @@ impl Summary {
             .windows(2)
             .map(|pair| pair[1][0].wrapping_sub(pair[0][0]))
             .collect();
+        let mut mismatches = samples
+            .iter()
+            .map(|s| (s[1] as i32, s[2]))
+            .filter(|(position, duty)| position.unsigned_abs() != *duty);
+        let first_mismatch = mismatches.next();
         Self {
             n: samples.len(),
             wanted,
@@ -45,6 +54,8 @@ impl Summary {
                 .first()
                 .zip(samples.last())
                 .map(|(a, b)| (a[3], b[3])),
+            duty_mismatches: first_mismatch.map_or(0, |_| 1 + mismatches.count()),
+            first_mismatch,
         }
     }
 
@@ -80,7 +91,7 @@ impl fmt::Display for Summary {
             f,
             "SERVO_SAMPLES n={} wanted={} lost={} errors={} dt_min={} dt_max={} span={} \
              positions={} positions_distinct={} duties={} duties_distinct={} overruns_first={} \
-             overruns_last={} result={}",
+             overruns_last={} duty_mismatches={} first_mismatch={} result={}",
             self.n,
             self.wanted,
             self.lost,
@@ -94,6 +105,8 @@ impl fmt::Display for Summary {
             self.duties.len(),
             or_dash(self.overruns.map(|o| o.0)),
             or_dash(self.overruns.map(|o| o.1)),
+            self.duty_mismatches,
+            or_dash(self.first_mismatch.map(|(p, d)| format!("{p}/{d}"))),
             if self.passed() { "PASS" } else { "FAIL" },
         )
     }
@@ -122,8 +135,21 @@ mod tests {
             summary.to_string(),
             "SERVO_SAMPLES n=4 wanted=4 lost=0 errors=0 dt_min=995 dt_max=1000 span=2995 \
              positions=-1 positions_distinct=1 duties=1 duties_distinct=1 overruns_first=0 \
-             overruns_last=0 result=PASS"
+             overruns_last=0 duty_mismatches=0 first_mismatch=- result=PASS"
         );
+    }
+
+    #[test]
+    fn duty_is_checked_per_sample() {
+        // The same value sets as (0, 0), (1, 1), but every pair breaks the relation.
+        let samples = [[0, 0, 1, 0], [1000, 1, 0, 0]];
+        let summary = Summary::new(&samples, 2, 0, 0);
+        assert_eq!(
+            (summary.duty_mismatches, summary.first_mismatch),
+            (2, Some((0, 1)))
+        );
+        let samples = [[0, 0, 0, 0], [1000, 1, 1, 0], [2000, -1i32 as u32, 1, 0]];
+        assert_eq!(Summary::new(&samples, 3, 0, 0).duty_mismatches, 0);
     }
 
     #[test]

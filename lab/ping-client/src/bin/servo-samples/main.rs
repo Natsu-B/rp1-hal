@@ -5,7 +5,8 @@
 //! ```
 //!
 //! Opens the link, waits until it is Ready and reads COUNT samples (default 1,000) within
-//! TIMEOUT_MS (default 5,000). Prints the firmware status before and after, then
+//! TIMEOUT_MS (default 5,000). Each sample's duty is compared with the magnitude of its
+//! position. Prints the firmware status before and after, then
 //! `SERVO_SAMPLES …` (see [`summary::Summary`]). Exits non-zero when the ring reported a loss
 //! or an error, or fewer than COUNT samples arrived. `lab/servo-skeleton/verify.py` judges the
 //! values.
