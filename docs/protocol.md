@@ -293,7 +293,10 @@ ticket を介さない通知と注意点:
   owner を包み、失敗を `failures` に数え、最初の失敗だけ呼び出し側の closure（ログなど）に渡す。新しい終端がない呼び出しは
   2 つの status block を読むだけで、常に呼び出し元へインライン展開されるので呼び出し元と同じ場所（`#[isram]` ループなら
   自動配置の有無によらず ISRAM）で走る。新しい終端があると cold 関数が ticket を公開し、ISRAM にあるパルス処理を呼ぶ。
-  失敗の計数も cold 関数で行う。CI は `cargo rp1 check --hot-exits 0`（ISRAM ループの毎回の反復で ISRAM の外へ出る呼び出しが無いこと）と、エポック比較が ISRAM の関数にあることを ELF で検査する。owner を直接使うループ（`ready` / `pulse`）は
+  失敗の計数も cold 関数で行う。CI は ELF を 2 つの方法で検査する。`lab/check-terminal-relay.py` は、エポック比較が
+  ISRAM の関数にあり、そこから relay の hot なコードを ISRAM の外へ呼ばず、エポックが等しい辺から ISRAM の外を呼ばずに
+  ループへ戻る（または `wfe` に達する）ことを確かめる。`cargo rp1 check --hot-exits 0` は、ISRAM の関数内のループの
+  完了した毎回の反復で ISRAM の外へ出る呼び出しが無いことを確かめる。owner を直接使うループ（`ready` / `pulse`）は
   `owner_mut` で取り出す。使い方は `examples/dual-core/src/main.rs` の `serve`。
 
 ### 3.4 Linux のデータ待ち

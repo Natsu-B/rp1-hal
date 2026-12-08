@@ -219,16 +219,11 @@ jobs:
           arm-none-eabi-objdump -t -C target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} |
             awk '$3 == "F" && $4 == ".isram" && $6 == "rp1_link::generated::zero_words" { print; found = 1 }
                  END { if (!found) { print "Missing startup zero_words function in .isram" > "/dev/stderr"; exit 1 } }'
-      # The relay's epoch check runs in the ISRAM loop; `cargo rp1 check --hot-exits 0` above
-      # keeps the rest of the relay off the loop's every-iteration path.
-      - name: Check the terminal relay's epoch check is in ISRAM
+      - name: Check the unchanged terminal relay stays in ISRAM
         if: >-
           matrix.package == 'dual-core' || matrix.package == 'ping-startup-probes' || matrix.package == 'ping-gpio-link' ||
           matrix.package == 'ping-custom-link' || matrix.package == 'ping-baseline-irq' || matrix.package == 'ping-baseline-poll'
-        run: |
-          arm-none-eabi-objdump -d --no-show-raw-insn -j .isram target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} |
-            awk '$2 ~ /^blx?(\.w)?$/ && /pulse_new_terminals/ { found = 1 }
-                 END { if (!found) { print "No ISRAM function calls pulse_new_terminals: the epoch check is not in ISRAM" > "/dev/stderr"; exit 1 } }'
+        run: python3 lab/check-terminal-relay.py target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }}
       - name: Check shared SPI flush placement
         if: matrix.package == 'spi-tail'
         run: |
