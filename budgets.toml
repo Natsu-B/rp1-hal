@@ -7,8 +7,9 @@
 # `resident_calls` records the direct calls from resident code to code that is not resident, as
 # `cargo rp1 check` counted them, and `resident_reach` the functions that are not resident and
 # that resident code reaches through any number of direct calls; a higher count prints a warning
-# and does not fail. `hot_exits` is the most calls leaving ISRAM on every iteration of an ISRAM
-# loop or every entry of an ISRAM handler (`cargo rp1 check`'s hot exits); a higher count fails.
+# and does not fail. `hot_exits` is the most calls leaving ISRAM on every completed iteration of
+# a loop in an ISRAM function or every entry of an ISRAM handler (`cargo rp1 check`'s hot
+# exits); a higher count fails.
 
 [dual-core]
 package = "dual-core"

@@ -44,8 +44,8 @@ pub struct Report {
     /// The cores of the platform services, from the NOTE's SERVICES record (the declaration's
     /// `services`), checked against the vector tables. `None` for a note without the record.
     pub services: Option<note::Services>,
-    /// Calls that leave ISRAM on every iteration of an ISRAM loop or every entry of an ISRAM
-    /// handler ([`hot_exits`]).
+    /// Calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or
+    /// every entry of an ISRAM handler ([`hot_exits`]).
     pub hot_exits: hot_exits::HotExits,
 }
 
@@ -166,7 +166,7 @@ impl Require {
             && hot > max
         {
             return Err(format!(
-                "{hot} hot exits (calls that leave ISRAM on every iteration of an ISRAM loop or every entry of an ISRAM handler), above the allowed {max}:{}",
+                "{hot} hot exits (calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or every entry of an ISRAM handler), above the allowed {max}:{}",
                 report
                     .hot_exits
                     .direct
@@ -644,6 +644,7 @@ pub fn check_instructions(
         &function_symbols(file)?,
         isram_range(file)?,
         &vector_entries(file)?,
+        &mapping_symbols(file),
         read_literal,
     )?;
     Ok((exclusives, resident(file, &text)?, hot))
@@ -680,20 +681,38 @@ fn isram_range(file: &object::File<'_>) -> Result<Range<u32>> {
     Ok(symbol("__sisram")?..symbol("__eisram")?)
 }
 
-/// The handler entries of both vector tables (the initial SP and the reset entry excluded).
-fn vector_entries(file: &object::File<'_>) -> Result<BTreeSet<u32>> {
+/// The handler entries of both vector tables (the initial SP and the reset entry excluded),
+/// each with the first vector that holds it.
+fn vector_entries(file: &object::File<'_>) -> Result<BTreeMap<u32, String>> {
     let vectors = file.section_by_name(".vectors").ok_or("missing vectors")?;
     let data = vectors.data()?;
-    let mut entries = BTreeSet::new();
+    let mut entries = BTreeMap::new();
     for core in 0..2 {
         for vector in 2..80 {
             let handler = word(data, core * 512 + vector * 4)?;
             if handler != 0 {
-                entries.insert(handler & !1);
+                entries
+                    .entry(handler & !1)
+                    .or_insert_with(|| format!("vector {vector} of proc{core}"));
             }
         }
     }
     Ok(entries)
+}
+
+/// The ARM mapping symbols: at each address, whether data (`$d`) or code (`$t`, `$a`) starts.
+fn mapping_symbols(file: &object::File<'_>) -> hot_exits::Mapping {
+    file.symbols()
+        .filter_map(|s| {
+            let name = s.name().ok()?;
+            let data = match name.split('.').next()? {
+                "$d" => true,
+                "$t" | "$a" => false,
+                _ => return None,
+            };
+            Some((u32::try_from(s.address()).ok()? & !1, data))
+        })
+        .collect()
 }
 
 const VECTOR_SECTION_BYTES: usize = 512 + 80 * 4;
@@ -1292,9 +1311,10 @@ fn flow(mnemonic: Mnemonic<'_>, args: &str, parts: &[&str]) -> Flow {
 /// register values and bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fact {
-    /// The flags were set by `cmp register, #limit`, so a following `bhi` bounds the register on
-    /// its fall-through edge.
-    Compared { register: usize, limit: u32 },
+    /// The flags were set by `cmp register, #limit`, and `registers` (a bit mask) still hold the
+    /// compared value (`mov` copies it). A following `bhi` bounds them on its fall-through edge;
+    /// a `movhi` of an immediate into one of them bounds it by the larger of the two.
+    Compared { registers: u16, limit: u32 },
     /// `register = base + 4 * index` with `index` in `first..=last`: a following
     /// `mov pc, register` enters a table of 4-byte branches at `base` (the shape LLVM emits for a
     /// Thumb-2 switch that does not use TBB/TBH).
@@ -1705,16 +1725,34 @@ fn flow_analysis(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> F
         let (ins, op, parts) = (step.ins, step.op(), step.parts.as_slice());
         let mut state = states[i].unwrap();
         let mut bounds = bounds_at[i];
-        match transfer(&step, &mut state, &read_word) {
-            Effect::Wrote(registers) => {
-                for r in registers {
-                    bounds[r] = None;
-                }
+        // `movhi rd, #imm` after `cmp rd, #limit`: rd is `imm`, or at most `limit` where the
+        // condition does not hold (the clamp LLVM emits before a switch).
+        let clamp = match (op, parts, facts_at[i]) {
+            ("mov", [dest, value], Some(Fact::Compared { registers, limit }))
+                if step.mnemonic.condition == Some("hi") =>
+            {
+                reg(dest)
+                    .zip(immediate(value))
+                    .filter(|&(d, _)| registers & 1 << d != 0)
+                    .map(|(d, value)| (d, limit.max(value)))
             }
-            Effect::Bounded { register, bound } => bounds[register] = bound,
-            Effect::Unmodelled(_) => {
-                state.fill(None);
-                bounds.fill(None);
+            _ => None,
+        };
+        if let Some((register, bound)) = clamp {
+            state[register] = None;
+            bounds[register] = Some(bound);
+        } else {
+            match transfer(&step, &mut state, &read_word) {
+                Effect::Wrote(registers) => {
+                    for r in registers {
+                        bounds[r] = None;
+                    }
+                }
+                Effect::Bounded { register, bound } => bounds[register] = bound,
+                Effect::Unmodelled(_) => {
+                    state.fill(None);
+                    bounds.fill(None);
+                }
             }
         }
         let writeback = step.writes_back();
@@ -1770,15 +1808,55 @@ fn flow_analysis(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> F
         }
         let fallthrough = program.fallthrough(i, &step);
         let adjacent = fallthrough.is_some_and(|j| program.adjacent(i, j));
+        let compared = |registers: fn(u16) -> u16| match facts_at[i] {
+            Some(Fact::Compared {
+                registers: r,
+                limit,
+            }) if registers(r) != 0 => Some(Fact::Compared {
+                registers: registers(r),
+                limit,
+            }),
+            _ => None,
+        };
         let fact = match (op, parts) {
-            _ if step.mnemonic.is_conditional() || !adjacent => None,
-            ("cmp", [r, limit]) => reg(r)
-                .zip(immediate(limit))
-                .map(|(register, limit)| Fact::Compared { register, limit }),
-            // Stores keep the flags.
-            ("str" | "strb" | "strh" | "strd", _) if !writeback => {
-                facts_at[i].filter(|f| matches!(f, Fact::Compared { .. }))
+            _ if !adjacent => None,
+            // The clamp writes only its register, keeps the flags, and the bound is in `bounds`.
+            _ if clamp.is_some() => {
+                let register = clamp.unwrap().0;
+                facts_at[i].and_then(|fact| match fact {
+                    Fact::Compared { registers, limit } if registers & !(1 << register) != 0 => {
+                        Some(Fact::Compared {
+                            registers: registers & !(1 << register),
+                            limit,
+                        })
+                    }
+                    _ => None,
+                })
             }
+            _ if step.mnemonic.is_conditional() => None,
+            ("cmp", [r, limit]) => {
+                reg(r)
+                    .zip(immediate(limit))
+                    .map(|(register, limit)| Fact::Compared {
+                        registers: 1 << register,
+                        limit,
+                    })
+            }
+            // Stores and IT keep the flags and the registers.
+            ("str" | "strb" | "strh" | "strd", _) if !writeback => compared(|r| r),
+            ("it", _) => compared(|r| r),
+            // A register copy keeps the flags; the destination holds the value if the source does.
+            ("mov", [dest, source]) => match (reg(dest), reg(source), facts_at[i]) {
+                (Some(d), Some(s), Some(Fact::Compared { registers, limit })) => {
+                    let registers = if registers & 1 << s != 0 {
+                        registers | 1 << d
+                    } else {
+                        registers & !(1 << d)
+                    };
+                    (registers != 0).then_some(Fact::Compared { registers, limit })
+                }
+                _ => None,
+            },
             ("add", [target, base, index, "lsl #2"]) => (|| {
                 let (register, index) = (reg(target)?, reg(index)?);
                 if reg(base)? != register || index == register {
@@ -1806,10 +1884,12 @@ fn flow_analysis(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> F
         if adjacent
             && op == "b"
             && step.mnemonic.condition == Some("hi")
-            && let Some(Fact::Compared { register, limit }) = facts_at[i]
+            && let Some(Fact::Compared { registers, limit }) = facts_at[i]
         {
-            fallthrough_bounds[register] =
-                Some(bounds[register].map_or(limit, |old| old.min(limit)));
+            for register in (0..16).filter(|r| registers & 1 << r != 0) {
+                fallthrough_bounds[register] =
+                    Some(bounds[register].map_or(limit, |old| old.min(limit)));
+            }
         }
         let (branch_state, branch_bounds) = if unknown_targets {
             ([None; 16], [None; 16])
@@ -2120,7 +2200,7 @@ mod tests {
         let error = hot(0).check(&report).unwrap_err().to_string();
         assert!(
             error.starts_with("1 hot exits")
-                && error.ends_with("above the allowed 0:\n  serve -> relay (call at 0x10000010; every iteration of the loop at 0x10000000)"),
+                && error.ends_with("above the allowed 0:\n  serve -> relay (call at 0x10000010; every completed iteration of the loop at 0x10000000)"),
             "{error}"
         );
     }

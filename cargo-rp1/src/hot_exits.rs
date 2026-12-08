@@ -1,5 +1,5 @@
-//! Hot exits: calls that leave ISRAM on every iteration of a loop in ISRAM, or on every entry of
-//! an interrupt handler in ISRAM.
+//! Hot exits: calls that leave ISRAM on every completed iteration of a loop in an ISRAM
+//! function, or on every entry of an interrupt handler in ISRAM.
 //!
 //! The automatic ISRAM plan ([`crate::isram`]) leaves `#[cold]`, `#[resident]`, panic and
 //! formatting code and pre-ISRAM code in shared SRAM. A direct call from an ISRAM loop to such a
@@ -10,31 +10,46 @@
 //!
 //! Each function in `.isram` gets a control-flow graph of its own instructions, with its
 //! dominators and natural loops. A call site is hot when it is unconditional and
-//! - it dominates every back-edge source (latch) of a loop that contains it: every complete
-//!   iteration runs it; or
-//! - its function is a vector handler and it dominates every exit of the handler: every entry
-//!   runs it.
+//! - it dominates every back-edge source (latch) of a natural loop of its function that
+//!   contains it: every completed iteration runs it (a last iteration that leaves the loop
+//!   before its latch may not); or
+//! - its function is a vector handler and every entry runs it: no end of the handler (a return
+//!   or tail call, a trap, a call that may not return) and no loop from which no end can be
+//!   reached is reachable from the entry without passing the call. A loop that can exit, such
+//!   as a retry loop, is taken to exit.
 //!
 //! A call or tail call to another ISRAM function brings along that function's calls that run
-//! on every invocation (they dominate every exit), through any depth. A hot call leaves ISRAM
-//! when its target, after a long-branch thunk, is outside ISRAM. An indirect call (`blx rN`,
-//! `bx rN`) is counted separately: its target is not known. Like the other instruction checks,
-//! the analysis takes `bx rN` for a jump out of the function (a tail call), as compilers emit
-//! it, and a function as entered at its first instruction only.
+//! every time, through any depth: from a loop, the calls that dominate every return of the
+//! callee (a completed iteration returned from it); from a handler, the calls that every
+//! invocation runs in the handler's sense. An ISRAM callee may not return when it can reach a
+//! trap, a call that may not return or a loop from which no return can be reached; a call to
+//! it is then an end of the caller. A call outside ISRAM may not return only when the
+//! analysis below proves that it cannot. A hot call leaves ISRAM when its target, after a
+//! long-branch thunk, is outside ISRAM. An indirect call (`blx rN`, `bx rN`) is counted
+//! separately: its target is not known. Like the other instruction checks, the analysis takes
+//! `bx rN` for a jump out of the function (a tail call), as compilers emit it, and a function
+//! as entered at its first instruction only. Loops formed by tail calls between ISRAM functions
+//! are refused, not analysed.
 //!
 //! A call to a function that cannot return ends its path. Which functions cannot return is the
 //! least fixed point over every function of the image: a function may return when one of its
 //! returns or tail calls is reachable through calls that may return, or when the analysis
 //! cannot decode it. Panics end in such functions without a trap after the call, and their
-//! fall-through would otherwise add paths that do not exist.
+//! fall-through would otherwise add paths that do not exist. A conditional `udf` falls through.
 //!
-//! A `TBB`/`TBH` table is read with the index bound the register analysis proves; without one,
-//! from the layout the compiler emits (`layout_table`). The analysis refuses rather than
-//! guesses: an ISRAM function whose control flow it cannot decode (a table it cannot read,
-//! another write to the PC, irreducible control flow, a branch into the middle of an
-//! instruction, code running into data) is an error that names the function. A call behind a
-//! condition that is always true at run time, and a loop that is itself in shared SRAM, are
-//! outside what it sees.
+//! A `TBB`/`TBH` table is read with the index bound the register analysis proves. Without one,
+//! its extent is the assembler's data mapping symbol (`$d`) after the instruction up to the
+//! next mapping symbol, and every entry must target an instruction of the function. The last
+//! byte of a TBB table may be an entry or the alignment byte after an odd number of entries;
+//! when it targets an instruction, the function is analysed both ways and refused unless the
+//! result is the same.
+//!
+//! The analysis refuses rather than guesses: an ISRAM function whose control flow it cannot
+//! decode (a table it cannot read, another write to the PC, irreducible control flow, a branch
+//! into the middle of an instruction, code running into data, a call or vector into ISRAM that
+//! is not the start of a sized function, a tail-call cycle) is an error that names it. A call
+//! behind a condition that is always true at run time, and a loop that is itself in shared
+//! SRAM, are outside what it sees.
 use crate::{Flow, Program, Result, Step, flow_analysis, reg};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -51,7 +66,7 @@ pub struct Function {
 /// Where a hot call runs every time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Context {
-    /// Every iteration of the loop with this head address.
+    /// Every completed iteration of the loop with this head address.
     Loop(u32),
     /// Every entry of the handler.
     Handler,
@@ -86,7 +101,9 @@ impl HotExit {
             .map(|via| format!(" in {}", demangle(via)))
             .unwrap_or_default();
         let context = match self.context {
-            Context::Loop(head) => format!("every iteration of the loop at 0x{head:08x}"),
+            Context::Loop(head) => {
+                format!("every completed iteration of the loop at 0x{head:08x}")
+            }
             Context::Handler => "every entry of the handler".to_string(),
         };
         format!(
@@ -114,6 +131,10 @@ pub struct HotExits {
     pub indirect: Vec<HotExit>,
 }
 
+/// The mapping symbols of the image: at each address, whether data (`$d`) or code (`$t`, `$a`)
+/// follows.
+pub(crate) type Mapping = BTreeMap<u32, bool>;
+
 /// Where a call or tail call goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
@@ -123,6 +144,7 @@ enum Target {
 
 /// One instruction, by what it does to control flow. Indices are into the function's own
 /// instructions.
+#[derive(Clone)]
 enum Insn {
     Next,
     Call {
@@ -141,24 +163,34 @@ enum Insn {
     Return {
         falls: bool,
     },
-    /// `udf`.
-    Trap,
+    /// `udf`; `falls` when it has a condition.
+    Trap {
+        falls: bool,
+    },
     /// What the analysis cannot decode: an error once it is reached.
     Undecoded(String),
 }
 
 /// A function's instructions, decoded on their own: its first instruction is its only entry.
+#[derive(Clone)]
 struct Decoded {
     address: Vec<u32>,
     insns: Vec<Insn>,
     /// Whether the next instruction follows without data between.
     adjacent: Vec<bool>,
+    /// TBB tables whose last byte targets an instruction but may be the alignment byte after
+    /// an odd number of entries: (the `tbb`, that target).
+    open: Vec<(usize, usize)>,
 }
+
+/// The most tables with an open last byte in one function: each doubles the graphs to compare.
+const MAX_OPEN_TABLES: usize = 6;
 
 impl Decoded {
     fn new(
         program: &Program,
         function: &Function,
+        mapping: &Mapping,
         read_word: &impl Fn(u32) -> Option<u32>,
     ) -> Option<Self> {
         let indices: Vec<usize> = program
@@ -172,6 +204,7 @@ impl Decoded {
         let flows = flow_analysis(&part, read_word);
         let n = part.instructions.len();
         let mut insns = Vec::with_capacity(n);
+        let mut open = Vec::new();
         for (k, ins) in part.instructions.iter().enumerate() {
             let step = Step::new(ins);
             let conditional = step.mnemonic.is_conditional();
@@ -192,7 +225,7 @@ impl Decoded {
                     .ok_or_else(|| at("branch into the middle of an instruction"))
             };
             let insn = match step.flow {
-                _ if step.op() == "udf" => Insn::Trap,
+                _ if step.op() == "udf" => Insn::Trap { falls: conditional },
                 Flow::Next if matches!(step.op(), "bl" | "blx") => {
                     let target = if step.parts.first().and_then(|p| reg(p)).is_some() {
                         Some(Target::Indirect)
@@ -224,13 +257,18 @@ impl Decoded {
                     to: flows.jumps[&k].clone(),
                     falls: conditional,
                 },
-                Flow::Table(width) => match layout_table(ins, width, &part, function, read_word) {
-                    Some(to) => Insn::Jump {
-                        to,
-                        falls: conditional,
-                    },
-                    None => Insn::Undecoded(at("table branch that cannot be decoded")),
-                },
+                Flow::Table(width) => {
+                    match table_by_extent(ins, width, &part, function, mapping, read_word) {
+                        Ok((to, last)) => {
+                            open.extend(last.map(|t| (k, t)));
+                            Insn::Jump {
+                                to,
+                                falls: conditional,
+                            }
+                        }
+                        Err(why) => Insn::Undecoded(at(&format!("table branch {why}"))),
+                    }
+                }
                 Flow::Return => Insn::Return { falls: conditional },
                 Flow::Computed => {
                     // `bx rN`: an indirect tail call, or a thunk's jump (below). Any other write
@@ -280,7 +318,29 @@ impl Decoded {
             address,
             insns,
             adjacent,
+            open,
         })
+    }
+
+    /// The function once for each reading of its open table bytes (entry or padding), or
+    /// `None` when it has more than [`MAX_OPEN_TABLES`] of them.
+    fn variants(&self) -> Option<Vec<Decoded>> {
+        if self.open.len() > MAX_OPEN_TABLES {
+            return None;
+        }
+        let variants = (0..1u32 << self.open.len()).map(|mask| {
+            let mut variant = self.clone();
+            variant.open.clear();
+            for (bit, &(k, target)) in self.open.iter().enumerate() {
+                if mask >> bit & 1 == 1
+                    && let Insn::Jump { to, .. } = &mut variant.insns[k]
+                {
+                    to.push(target);
+                }
+            }
+            variant
+        });
+        Some(variants.collect())
     }
 
     /// The successors of instruction `k` and whether it leaves the function to its caller (a
@@ -317,7 +377,7 @@ impl Decoded {
             }
             Insn::Tail { target, falls } => (maybe(*falls)?, returns(*target)),
             Insn::Return { falls } => (maybe(*falls)?, true),
-            Insn::Trap => (Vec::new(), false),
+            Insn::Trap { falls } => (maybe(*falls)?, false),
             Insn::Undecoded(e) => return Err(e.clone()),
         })
     }
@@ -340,53 +400,73 @@ impl Decoded {
 }
 
 /// The targets of an inline `tbb [pc, rN]` / `tbh [pc, rN, lsl #1]` table whose index has no
-/// proven bound, from the layout the compiler emits: the table follows the instruction and the
-/// case code follows the table, and every target is forward of the table. So the entries run
-/// from the table start up to the lowest target read so far; an entry that points back into the
-/// table is the alignment byte after the last one. `None` when a target is not an instruction
-/// of the function or the table cannot be read.
-fn layout_table(
+/// proven bound, from the table's extent as the assembler records it: a data mapping symbol
+/// (`$d`) right after the instruction, up to the next mapping symbol. Every entry must target
+/// an instruction of the function after the table. A TBB table of an odd number of entries is
+/// followed by one alignment byte inside the extent, so the last byte of a TBB table is either
+/// an entry or that padding: when it targets an instruction, it is returned apart, as an open
+/// question for the caller.
+fn table_by_extent(
     ins: &crate::Instruction,
     width: u32,
     part: &Program,
     function: &Function,
+    mapping: &Mapping,
     read_word: &impl Fn(u32) -> Option<u32>,
-) -> Option<Vec<usize>> {
+) -> std::result::Result<(Vec<usize>, Option<usize>), String> {
+    let shape = "with an operand other than [pc, rN] or [pc, rN, lsl #1]".to_string();
     let mut args = ins
         .args
-        .strip_prefix('[')?
-        .strip_suffix(']')?
+        .strip_prefix('[')
+        .and_then(|a| a.strip_suffix(']'))
+        .ok_or_else(|| shape.clone())?
         .split(',')
         .map(str::trim);
-    if reg(args.next()?)? != 15 {
-        return None;
+    if args.next().and_then(reg) != Some(15) || args.next().and_then(reg).is_none() {
+        return Err(shape);
     }
-    reg(args.next()?)?;
     match (width, args.next(), args.next()) {
         (1, None, None) | (2, Some("lsl #1"), None) => {}
-        _ => return None,
+        _ => return Err(shape),
     }
-    let base = ins.address.checked_add(4)?;
-    let mut end = function.range.end;
+    let start = ins.address + 4;
+    if mapping.get(&start) != Some(&true) {
+        return Err("without a proven index bound or a data mapping symbol at its table".into());
+    }
+    let end = mapping
+        .range(start + 1..)
+        .next()
+        .map_or(function.range.end, |(&a, _)| a)
+        .min(function.range.end);
+    let length = end - start;
+    if length == 0 || !length.is_multiple_of(2) {
+        return Err(format!("with a table of {length} bytes"));
+    }
+    let mask = if width == 1 { 0xff } else { 0xffff };
     let mut targets = Vec::new();
-    for index in 0.. {
-        let entry = base.checked_add(width * index)?;
-        if entry >= end {
-            break;
-        }
-        let word = read_word(entry & !3)?;
-        let mask = if width == 1 { 0xff } else { 0xffff };
-        if width == 2 && entry % 2 != 0 {
-            return None;
-        }
-        let target = base.checked_add(2 * ((word >> (8 * (entry % 4))) & mask))?;
-        if target < entry + width {
-            break;
-        }
-        targets.push(*part.by_address.get(&target)?);
-        end = end.min(target);
+    for entry in (start..end).step_by(width as usize) {
+        let word = read_word(entry & !3).ok_or("whose table cannot be read")?;
+        let target = start + 2 * ((word >> (8 * (entry % 4))) & mask);
+        let index = part.by_address.get(&target).filter(|_| target >= end);
+        targets.push((entry, index.copied()));
     }
-    (!targets.is_empty()).then_some(targets)
+    let (&(last_entry, last), entries) = targets.split_last().unwrap();
+    let mut to = Vec::new();
+    for &(entry, index) in entries {
+        to.push(index.ok_or_else(|| {
+            format!("with an entry at 0x{entry:08x} that is no instruction of the function")
+        })?);
+    }
+    match (width, last) {
+        (2, Some(index)) => {
+            to.push(index);
+            Ok((to, None))
+        }
+        (1, last) if !to.is_empty() => Ok((to, last)),
+        _ => Err(format!(
+            "with an entry at 0x{last_entry:08x} that is no instruction of the function"
+        )),
+    }
 }
 
 struct Site {
@@ -395,6 +475,7 @@ struct Site {
     target: Target,
     /// The call may not run when its instruction is reached (condition code).
     conditional: bool,
+    tail: bool,
 }
 
 /// The control-flow graph of one ISRAM function, over its reachable instructions.
@@ -402,6 +483,8 @@ struct Cfg {
     succ: Vec<Vec<usize>>,
     /// Reachable instructions that leave the function to its caller.
     exits: Vec<usize>,
+    /// Reachable `udf`.
+    traps: Vec<usize>,
     /// Reachable calls and tail calls.
     sites: Vec<Site>,
     address: Vec<u32>,
@@ -420,6 +503,7 @@ impl Cfg {
         let mut cfg = Cfg {
             succ: vec![Vec::new(); n],
             exits: Vec::new(),
+            traps: Vec::new(),
             sites: Vec::new(),
             address: decoded.address.clone(),
             idom: Vec::new(),
@@ -444,13 +528,16 @@ impl Cfg {
                     address: decoded.address[k],
                     target,
                     conditional,
+                    tail: false,
                 }),
                 Insn::Tail { target, falls } => cfg.sites.push(Site {
                     at: k,
                     address: decoded.address[k],
                     target,
                     conditional: falls,
+                    tail: true,
                 }),
+                Insn::Trap { .. } => cfg.traps.push(k),
                 _ => {}
             }
             succ.sort_unstable();
@@ -459,6 +546,7 @@ impl Cfg {
             cfg.succ[k] = succ;
         }
         cfg.exits.sort_unstable();
+        cfg.traps.sort_unstable();
         cfg.sites.sort_by_key(|s| s.at);
         cfg.dominators();
         cfg.find_loops()?;
@@ -574,12 +662,7 @@ impl Cfg {
                 stack.pop();
             }
         }
-        let mut pred = vec![Vec::new(); n];
-        for k in (0..n).filter(|&k| self.reachable(k)) {
-            for &s in &self.succ[k] {
-                pred[s].push(k);
-            }
-        }
+        let pred = self.predecessors();
         let mut loops: BTreeMap<usize, (Vec<usize>, BTreeSet<usize>)> = BTreeMap::new();
         for u in (0..n).filter(|&k| self.reachable(k)) {
             for &h in &self.succ[u] {
@@ -601,20 +684,66 @@ impl Cfg {
         Ok(())
     }
 
+    fn predecessors(&self) -> Vec<Vec<usize>> {
+        let mut pred = vec![Vec::new(); self.succ.len()];
+        for k in (0..self.succ.len()).filter(|&k| self.reachable(k)) {
+            for &s in &self.succ[k] {
+                pred[s].push(k);
+            }
+        }
+        pred
+    }
+
     /// Whether `k` runs on every invocation that returns to the caller.
     fn every_invocation(&self, k: usize) -> bool {
         !self.exits.is_empty() && self.exits.iter().all(|&e| self.dominates(k, e))
     }
 
-    /// The first context in which the instruction `k` runs every time, if any.
-    fn hot_context(&self, k: usize, handler: bool) -> Option<Context> {
-        let in_loop = self.loops.iter().find(|(_, (latches, body))| {
-            body.contains(&k) && latches.iter().all(|&l| self.dominates(k, l))
-        });
-        match in_loop {
-            Some((&h, _)) => Some(Context::Loop(self.address[h])),
-            None => (handler && self.every_invocation(k)).then_some(Context::Handler),
+    /// The loop, if any, on whose every completed iteration `k` runs: `k` dominates every
+    /// latch.
+    fn hot_loop(&self, k: usize) -> Option<u32> {
+        self.loops
+            .iter()
+            .find(|(_, (latches, body))| {
+                body.contains(&k) && latches.iter().all(|&l| self.dominates(k, l))
+            })
+            .map(|(&h, _)| self.address[h])
+    }
+}
+
+/// Where an invocation of a function can end, as [`Image::ends`] finds it.
+struct Ends {
+    /// The invocation may end at this instruction: a return or tail call to the caller, a
+    /// trap, or a call or tail call that may not return.
+    end: Vec<bool>,
+    /// The invocation may end here without returning to its caller.
+    stop: Vec<bool>,
+    /// Some path from this instruction reaches an end: a loop without one never finishes.
+    finish: Vec<bool>,
+}
+
+impl Ends {
+    /// Whether every invocation runs `k`: no end, and no loop that cannot finish, is reachable
+    /// from the entry without passing `k`.
+    fn unavoidable(&self, cfg: &Cfg, k: usize) -> bool {
+        let mut seen = vec![false; cfg.succ.len()];
+        let mut todo = vec![0];
+        while let Some(n) = todo.pop() {
+            if n == k || std::mem::replace(&mut seen[n], true) {
+                continue;
+            }
+            if self.end[n] || !self.finish[n] {
+                return false;
+            }
+            todo.extend(&cfg.succ[n]);
         }
+        true
+    }
+
+    /// Whether some invocation may not return: it can reach a trap, a call that may not return
+    /// or a loop that cannot finish.
+    fn diverges(&self, cfg: &Cfg) -> bool {
+        (0..cfg.succ.len()).any(|n| cfg.reachable(n) && (self.stop[n] || !self.finish[n]))
     }
 }
 
@@ -626,9 +755,40 @@ enum Callee {
     Indirect,
 }
 
-/// The calls leaving ISRAM that an ISRAM function makes on every invocation: (site, callee),
-/// `None` for an indirect call.
-type Every = Vec<(u32, Option<String>)>;
+/// In which sense a call runs every time: on every invocation that returns (a completed loop
+/// iteration returns from its calls), or on every invocation (a handler entry).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Every {
+    Returning,
+    Invocation,
+}
+
+/// The calls leaving ISRAM that an ISRAM function makes every time: (site, callee), `None` for
+/// an indirect call.
+type Calls = Vec<(u32, Option<String>)>;
+
+/// What a function contributes to the result, compared across the readings of its open table
+/// bytes.
+#[derive(PartialEq)]
+struct Summary {
+    sites: Vec<SiteSummary>,
+    loops: bool,
+    returns: bool,
+    diverges: bool,
+}
+
+/// A site as the result sees it.
+#[derive(PartialEq)]
+struct SiteSummary {
+    address: u32,
+    target: Target,
+    conditional: bool,
+    tail: bool,
+    /// The loop on whose every completed iteration it runs.
+    hot_loop: Option<u32>,
+    every_returning: bool,
+    every_invocation: bool,
+}
 
 struct Image<'a> {
     isram: Range<u32>,
@@ -638,9 +798,19 @@ struct Image<'a> {
     thunks: BTreeMap<u32, u32>,
     /// A name for every function entry.
     names: BTreeMap<u32, &'a str>,
+    /// Entries of the decoded functions, and of those that may return.
+    decoded: BTreeSet<u32>,
+    returning: BTreeSet<u32>,
 }
 
 impl Image<'_> {
+    fn returns(&self, target: Target) -> bool {
+        match target {
+            Target::Indirect => true,
+            Target::Address(a) => !self.decoded.contains(&a) || self.returning.contains(&a),
+        }
+    }
+
     fn resolve(&self, name: &str, site: &Site) -> Result<Callee> {
         let Target::Address(mut address) = site.target else {
             return Ok(Callee::Indirect);
@@ -656,7 +826,9 @@ impl Image<'_> {
             Err(refuse(
                 name,
                 format!(
-                    "call at 0x{:08x} to 0x{address:08x} in ISRAM, which is not a function entry",
+                    "{} at 0x{:08x} to 0x{address:08x} in ISRAM, which is not the start of a \
+                     sized function",
+                    if site.tail { "branch" } else { "call" },
                     site.address
                 ),
             ))
@@ -669,28 +841,174 @@ impl Image<'_> {
             .map_or_else(|| format!("0x{address:08x}"), |n| n.to_string())
     }
 
-    fn every(&self, address: u32, memo: &mut BTreeMap<u32, Option<Every>>) -> Result<Every> {
+    /// Where an invocation of `cfg` can end; `diverges` memoises the ISRAM callees.
+    fn ends(
+        &self,
+        name: &str,
+        cfg: &Cfg,
+        diverges: &mut BTreeMap<u32, Option<bool>>,
+    ) -> Result<Ends> {
+        let n = cfg.succ.len();
+        let mut stop = vec![false; n];
+        for &t in &cfg.traps {
+            stop[t] = true;
+        }
+        for k in (0..n).filter(|&k| cfg.reachable(k)) {
+            stop[k] |= cfg.succ[k].is_empty() && !cfg.exits.contains(&k);
+        }
+        for site in &cfg.sites {
+            let callee_diverges = match self.resolve(name, site)? {
+                Callee::Isram(g) => self.diverges(g, diverges)?,
+                _ => false,
+            };
+            stop[site.at] |= !self.returns(site.target) || callee_diverges;
+        }
+        let mut end = stop.clone();
+        for &e in &cfg.exits {
+            end[e] = true;
+        }
+        let pred = cfg.predecessors();
+        let mut finish = vec![false; n];
+        let mut todo: Vec<usize> = (0..n).filter(|&k| end[k] && cfg.reachable(k)).collect();
+        while let Some(k) = todo.pop() {
+            if !std::mem::replace(&mut finish[k], true) {
+                todo.extend(&pred[k]);
+            }
+        }
+        Ok(Ends { end, stop, finish })
+    }
+
+    /// Whether some invocation of the ISRAM function at `address` may not return. Recursion
+    /// may not.
+    fn diverges(&self, address: u32, memo: &mut BTreeMap<u32, Option<bool>>) -> Result<bool> {
         match memo.get(&address) {
+            Some(Some(done)) => return Ok(*done),
+            Some(None) => return Ok(true),
+            None => {}
+        }
+        memo.insert(address, None);
+        let (name, cfg) = &self.cfgs[&address];
+        let diverges = self.ends(name, cfg, memo)?.diverges(cfg);
+        memo.insert(address, Some(diverges));
+        Ok(diverges)
+    }
+
+    fn summary(
+        &self,
+        name: &str,
+        cfg: &Cfg,
+        returns: bool,
+        diverges: &mut BTreeMap<u32, Option<bool>>,
+    ) -> Result<Summary> {
+        let ends = self.ends(name, cfg, diverges)?;
+        Ok(Summary {
+            sites: cfg
+                .sites
+                .iter()
+                .map(|s| SiteSummary {
+                    address: s.address,
+                    target: s.target,
+                    conditional: s.conditional,
+                    tail: s.tail,
+                    hot_loop: cfg.hot_loop(s.at),
+                    every_returning: cfg.every_invocation(s.at),
+                    every_invocation: ends.unavoidable(cfg, s.at),
+                })
+                .collect(),
+            loops: !cfg.loops.is_empty(),
+            returns,
+            diverges: ends.diverges(cfg),
+        })
+    }
+
+    /// The calls leaving ISRAM that the ISRAM function at `address` makes every time, in the
+    /// sense of `every`.
+    fn every(
+        &self,
+        address: u32,
+        every: Every,
+        memo: &mut BTreeMap<(u32, Every), Option<Calls>>,
+        diverges: &mut BTreeMap<u32, Option<bool>>,
+    ) -> Result<Calls> {
+        match memo.get(&(address, every)) {
             Some(Some(done)) => return Ok(done.clone()),
             // Recursion: the outer invocation collects the calls.
             Some(None) => return Ok(Vec::new()),
             None => {}
         }
-        memo.insert(address, None);
+        memo.insert((address, every), None);
         let (name, cfg) = &self.cfgs[&address];
+        let ends = self.ends(name, cfg, diverges)?;
         let mut out = Vec::new();
         for site in &cfg.sites {
-            if site.conditional || !cfg.every_invocation(site.at) {
+            let runs = match every {
+                Every::Returning => cfg.every_invocation(site.at),
+                Every::Invocation => ends.unavoidable(cfg, site.at),
+            };
+            if site.conditional || !runs {
                 continue;
             }
             match self.resolve(name, site)? {
                 Callee::Outside(a) => out.push((site.address, Some(self.name(a)))),
                 Callee::Indirect => out.push((site.address, None)),
-                Callee::Isram(g) => out.extend(self.every(g, memo)?),
+                Callee::Isram(g) => out.extend(self.every(g, every, memo, diverges)?),
             }
         }
-        memo.insert(address, Some(out.clone()));
+        memo.insert((address, every), Some(out.clone()));
         Ok(out)
+    }
+
+    /// Refuses a cycle of direct tail calls between ISRAM functions: each turn of it is a loop
+    /// that no function's own graph contains.
+    fn refuse_tail_cycles(&self) -> Result<()> {
+        let mut edges: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (&address, (name, cfg)) in &self.cfgs {
+            for site in cfg.sites.iter().filter(|s| s.tail) {
+                if let Callee::Isram(g) = self.resolve(name, site)? {
+                    edges.entry(address).or_default().push(g);
+                }
+            }
+        }
+        // 1 on the DFS path, 2 done.
+        let mut color: BTreeMap<u32, u8> = BTreeMap::new();
+        for &root in edges.keys() {
+            if color.contains_key(&root) {
+                continue;
+            }
+            let mut path = vec![(root, 0usize)];
+            color.insert(root, 1);
+            while let Some(&mut (f, ref mut next)) = path.last_mut() {
+                let Some(&g) = edges.get(&f).and_then(|e| e.get(*next)) else {
+                    color.insert(f, 2);
+                    path.pop();
+                    continue;
+                };
+                *next += 1;
+                match color.get(&g) {
+                    None => {
+                        color.insert(g, 1);
+                        path.push((g, 0));
+                    }
+                    Some(1) => {
+                        let from = path.iter().position(|&(h, _)| h == g).unwrap();
+                        let cycle: Vec<String> = path[from..]
+                            .iter()
+                            .chain([&(g, 0)])
+                            .map(|&(h, _)| demangle(self.cfgs[&h].0))
+                            .collect();
+                        return Err(refuse(
+                            self.cfgs[&g].0,
+                            format!(
+                                "direct tail calls form a cycle between ISRAM functions: {}",
+                                cycle.join(" -> ")
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -703,13 +1021,14 @@ fn refuse(name: &str, why: String) -> Box<dyn std::error::Error> {
 }
 
 /// The hot exits of the ISRAM functions among `functions` (every function symbol of the
-/// image). `handlers` are the vector table entries; `read_word` reads immutable image words
-/// (switch tables).
+/// image with a size). `handlers` are the vector table entries with a description each;
+/// `mapping` the mapping symbols; `read_word` reads immutable image words (switch tables).
 pub(crate) fn analyse(
     program: &Program,
     functions: &[Function],
     isram: Range<u32>,
-    handlers: &BTreeSet<u32>,
+    handlers: &BTreeMap<u32, String>,
+    mapping: &Mapping,
     read_word: impl Fn(u32) -> Option<u32>,
 ) -> Result<HotExits> {
     // Merged symbols: the smallest name, so the output is stable.
@@ -724,19 +1043,27 @@ pub(crate) fn analyse(
     }
     let decoded: BTreeMap<u32, Decoded> = extents
         .iter()
-        .filter_map(|(&a, f)| Some((a, Decoded::new(program, f, &read_word)?)))
+        .filter_map(|(&a, f)| Some((a, Decoded::new(program, f, mapping, &read_word)?)))
         .collect();
+    let variants: BTreeMap<u32, Option<Vec<Decoded>>> =
+        decoded.iter().map(|(&a, d)| (a, d.variants())).collect();
     // Functions that may return: the least fixed point, so a function outside it cannot return
-    // (panics, `-> !` loops). A call to it does not continue at the next instruction.
+    // (panics, `-> !` loops). A call to it does not continue at the next instruction. A
+    // function with open table bytes may return when one of its readings may.
     let mut returning = BTreeSet::new();
+    let returns_with = |returning: &BTreeSet<u32>, target: Target| match target {
+        Target::Indirect => true,
+        Target::Address(a) => !decoded.contains_key(&a) || returning.contains(&a),
+    };
     loop {
-        let may_return = |target: Target| match target {
-            Target::Indirect => true,
-            Target::Address(a) => !decoded.contains_key(&a) || returning.contains(&a),
-        };
-        let more: Vec<u32> = decoded
+        let may_return = |target: Target| returns_with(&returning, target);
+        let more: Vec<u32> = variants
             .iter()
-            .filter(|(a, d)| !returning.contains(*a) && d.may_return(&may_return))
+            .filter(|(a, v)| {
+                !returning.contains(*a)
+                    && v.as_ref()
+                        .is_none_or(|v| v.iter().any(|d| d.may_return(&may_return)))
+            })
             .map(|(&a, _)| a)
             .collect();
         if more.is_empty() {
@@ -744,10 +1071,7 @@ pub(crate) fn analyse(
         }
         returning.extend(more);
     }
-    let returns = |target: Target| match target {
-        Target::Indirect => true,
-        Target::Address(a) => !decoded.contains_key(&a) || returning.contains(&a),
-    };
+    let returns = |target: Target| returns_with(&returning, target);
     let is_thunk = |name: &str| {
         crate::isram::THUNK_PREFIXES
             .iter()
@@ -758,12 +1082,31 @@ pub(crate) fn analyse(
         cfgs: BTreeMap::new(),
         thunks: BTreeMap::new(),
         names,
+        decoded: decoded.keys().copied().collect(),
+        returning: returning.clone(),
     };
+    // The other readings of functions with open table bytes: (graph, may return).
+    let mut readings: BTreeMap<u32, Vec<(Cfg, bool)>> = BTreeMap::new();
     for (&address, f) in extents.iter().filter(|(a, _)| isram.contains(*a)) {
-        let d = decoded
+        let readings_of = variants
             .get(&address)
-            .ok_or_else(|| refuse(&f.name, "no decoded instructions".into()))?;
-        let cfg = Cfg::new(d, &returns).map_err(|why| refuse(&f.name, why))?;
+            .ok_or_else(|| refuse(&f.name, "no decoded instructions".into()))?
+            .as_ref()
+            .ok_or_else(|| {
+                refuse(
+                    &f.name,
+                    format!(
+                        "more than {MAX_OPEN_TABLES} TBB tables whose last byte may be an \
+                         entry or alignment padding"
+                    ),
+                )
+            })?;
+        let mut cfgs = readings_of
+            .iter()
+            .map(|d| Ok((Cfg::new(d, &returns)?, d.may_return(&returns))))
+            .collect::<std::result::Result<Vec<_>, String>>()
+            .map_err(|why| refuse(&f.name, why))?;
+        let (cfg, _) = cfgs.remove(0);
         if is_thunk(&f.name) {
             // `movw ip, #lo; movt ip, #hi; bx ip`: one tail call to a proven address.
             let target = match cfg.sites.as_slice() {
@@ -779,18 +1122,69 @@ pub(crate) fn analyse(
             image.thunks.insert(address, target);
         } else {
             image.cfgs.insert(address, (f.name.as_str(), cfg));
+            if !cfgs.is_empty() {
+                readings.insert(address, cfgs);
+            }
         }
     }
+    // Every ISRAM entry the code or a vector reaches must be a function's start.
+    for (&address, why) in handlers {
+        if isram.contains(&address) && !image.cfgs.contains_key(&address) {
+            return Err(format!(
+                "cannot decode the control flow of ISRAM: {why} enters ISRAM at \
+                 0x{address:08x}, which is not the start of a sized function"
+            )
+            .into());
+        }
+    }
+    for (name, cfg) in image.cfgs.values().map(|(n, c)| (*n, c)).chain(
+        readings
+            .iter()
+            .flat_map(|(a, r)| r.iter().map(|(c, _)| (image.cfgs[a].0, c))),
+    ) {
+        for site in &cfg.sites {
+            image.resolve(name, site)?;
+        }
+    }
+    // Open table bytes must not change the result.
+    let mut diverges = BTreeMap::new();
+    for (address, others) in &readings {
+        let (name, cfg) = &image.cfgs[address];
+        let first = image.summary(name, cfg, returning.contains(address), &mut diverges)?;
+        for (other, returns) in others {
+            if image.summary(name, other, *returns, &mut diverges)? != first {
+                let open = &decoded[address].open;
+                let tables: Vec<String> = open
+                    .iter()
+                    .map(|&(k, _)| format!("0x{:08x}", decoded[address].address[k]))
+                    .collect();
+                return Err(refuse(
+                    name,
+                    format!(
+                        "the last byte of the TBB table at {} may be an entry or alignment \
+                         padding, and the result depends on which",
+                        tables.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
+    image.refuse_tail_cycles()?;
     let mut memo = BTreeMap::new();
     let mut found: BTreeMap<(String, Option<String>, u32), HotExit> = BTreeMap::new();
     for (&address, (name, cfg)) in &image.cfgs {
-        let handler = handlers.contains(&address);
+        let handler = handlers.contains_key(&address);
         if cfg.loops.is_empty() && !handler {
             continue;
         }
+        let ends = image.ends(name, cfg, &mut diverges)?;
         for site in cfg.sites.iter().filter(|s| !s.conditional) {
-            let Some(context) = cfg.hot_context(site.at, handler) else {
-                continue;
+            let (context, every) = match cfg.hot_loop(site.at) {
+                Some(head) => (Context::Loop(head), Every::Returning),
+                None if handler && ends.unavoidable(cfg, site.at) => {
+                    (Context::Handler, Every::Invocation)
+                }
+                None => continue,
             };
             let calls: Vec<(Option<String>, u32, Option<String>)> =
                 match image.resolve(name, site)? {
@@ -799,7 +1193,7 @@ pub(crate) fn analyse(
                     Callee::Isram(g) => {
                         let via = image.cfgs[&g].0.to_string();
                         image
-                            .every(g, &mut memo)?
+                            .every(g, every, &mut memo, &mut diverges)?
                             .into_iter()
                             .map(|(s, c)| (Some(via.clone()), s, c))
                             .collect()

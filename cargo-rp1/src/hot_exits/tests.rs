@@ -45,13 +45,38 @@ fn functions(text: &str) -> Vec<Function> {
         .collect()
 }
 
+/// The mapping symbols an assembler emits for a fixture: `$d` where data lines start, `$t`
+/// where instructions follow them.
+fn mapping(text: &str) -> Mapping {
+    let mut mapping = Mapping::new();
+    let mut data = false;
+    for line in text.lines() {
+        let Some((address, rest)) = line.trim().split_once(":\t") else {
+            continue;
+        };
+        let Ok(address) = u32::from_str_radix(address, 16) else {
+            continue;
+        };
+        let is_data = rest.starts_with('.');
+        if is_data != data {
+            mapping.insert(address, is_data);
+            data = is_data;
+        }
+    }
+    mapping
+}
+
 fn run(text: &str, handlers: &[u32], words: &[(u32, u32)]) -> Result<HotExits> {
     let text = format!("{text}{OUTSIDE}");
     analyse(
         &Program::new(&text),
         &functions(&text),
         ISRAM,
-        &handlers.iter().copied().collect(),
+        &handlers
+            .iter()
+            .map(|&h| (h, format!("vector at 0x{h:08x}")))
+            .collect(),
+        &mapping(&text),
         |a| words.iter().find(|(w, _)| *w == a).map(|(_, v)| *v),
     )
 }
@@ -92,7 +117,7 @@ fn only_a_call_on_every_iteration_is_hot() {
     assert!(exits.indirect.is_empty());
     assert_eq!(
         exits.direct[0].line(),
-        "spin -> cold_hot (call at 0x10000008; every iteration of the loop at 0x10000006)"
+        "spin -> cold_hot (call at 0x10000008; every completed iteration of the loop at 0x10000006)"
     );
 }
 
@@ -174,7 +199,7 @@ fn calls_of_nested_isram_callees_are_attributed_to_the_loop() {
     assert_eq!(direct(&exits), [("nest_loop", "slow", Some("outer"))]);
     assert_eq!(
         exits.direct[0].line(),
-        "nest_loop -> slow (call at 0x1000031a in outer; every iteration of the loop at 0x10000300)"
+        "nest_loop -> slow (call at 0x1000031a in outer; every completed iteration of the loop at 0x10000300)"
     );
 }
 
@@ -319,6 +344,270 @@ fn undecodable_control_flow_is_refused() {
 ";
     let error = run(thunk, &[], &[]).unwrap_err().to_string();
     assert!(error.contains("thunk target not proven"), "{error}");
+}
+
+/// A handler call is on every entry only when no end of the handler (a return, a trap, a call
+/// that cannot return) and no loop that cannot finish is reachable without it.
+#[test]
+fn a_handler_call_skipped_by_an_ending_path_is_not_hot() {
+    for skip in [
+        "10000c0a:\tbl\t20000030 <panic>",
+        "10000c0a:\tudf\t#0",
+        "10000c0a:\tb.n\t10000c0a <handler+0xa>",
+    ] {
+        let text = format!(
+            "
+10000c00 <handler>:
+10000c00:\tcbz\tr0, 10000c0a <handler+0xa>
+10000c02:\tbl\t20000010 <cold_hot>
+10000c06:\tbx\tlr
+10000c08:\tnop
+{skip}
+"
+        );
+        let exits = run(&text, &[0x1000_0c00], &[]).unwrap();
+        assert!(exits.direct.is_empty(), "{skip}: {exits:?}");
+    }
+}
+
+/// A handler that always calls and then traps runs the call on every entry. A loop that can
+/// exit, such as a retry loop before the call, does not stop it.
+#[test]
+fn a_handler_call_before_a_trap_or_after_a_retry_loop_is_hot() {
+    let trap = "
+10000d00 <trapping>:
+10000d00:\tbl\t20000010 <cold_hot>
+10000d04:\tudf\t#0
+";
+    let exits = run(trap, &[0x1000_0d00], &[]).unwrap();
+    assert_eq!(direct(&exits), [("trapping", "cold_hot", None)]);
+    assert_eq!(exits.direct[0].context, Context::Handler);
+    let retry = "
+10000d00 <retrying>:
+10000d00:\tldr\tr1, [r0, #0]
+10000d02:\tldr\tr2, [r0, #0]
+10000d04:\tcmp\tr1, r2
+10000d06:\tbne.n\t10000d00 <retrying>
+10000d08:\tbl\t20000010 <cold_hot>
+10000d0c:\tbx\tlr
+";
+    let exits = run(retry, &[0x1000_0d00], &[]).unwrap();
+    assert_eq!(direct(&exits), [("retrying", "cold_hot", None)]);
+    assert_eq!(exits.direct[0].context, Context::Handler);
+}
+
+/// An ISRAM callee that can trap before its call: the call runs on every invocation that
+/// returns (every completed loop iteration) but not on every handler entry.
+#[test]
+fn a_callee_that_can_stop_before_its_call_is_not_hot_in_a_handler() {
+    let callee = "
+10000e00 <checked>:
+10000e00:\tcbz\tr0, 10000e08 <checked+0x8>
+10000e02:\tbl\t20000010 <cold_hot>
+10000e06:\tbx\tlr
+10000e08:\tudf\t#0
+";
+    let handler = format!(
+        "{callee}
+10000e40 <handler>:
+10000e40:\tpush\t{{r7, lr}}
+10000e42:\tbl\t10000e00 <checked>
+10000e46:\tpop\t{{r7, pc}}
+"
+    );
+    assert!(
+        run(&handler, &[0x1000_0e40], &[])
+            .unwrap()
+            .direct
+            .is_empty()
+    );
+    let looping = format!(
+        "{callee}
+10000e40 <spin>:
+10000e40:\tbl\t10000e00 <checked>
+10000e44:\tb.n\t10000e40 <spin>
+"
+    );
+    assert_eq!(
+        direct(&run(&looping, &[], &[]).unwrap()),
+        [("spin", "cold_hot", Some("checked"))]
+    );
+}
+
+/// `udfeq` traps only when its condition holds: the callee still returns, and the call after
+/// it is on every iteration.
+#[test]
+fn a_conditional_trap_falls_through() {
+    let text = "
+10000f00 <maybe_trap>:
+10000f00:\tit\teq
+10000f02:\tudfeq\t#0
+10000f04:\tbx\tlr
+
+10000f40 <spin>:
+10000f40:\tbl\t10000f00 <maybe_trap>
+10000f44:\tbl\t20000010 <cold_hot>
+10000f48:\tb.n\t10000f40 <spin>
+";
+    assert_eq!(
+        direct(&run(text, &[], &[]).unwrap()),
+        [("spin", "cold_hot", None)]
+    );
+}
+
+/// A TBB table's last byte may be an entry or the alignment byte after an odd number of
+/// entries. With no proven index bound the analysis refuses when the two readings disagree; a
+/// bound (`cmp; bhi`, or the clamp `cmp; mov; it hi; movhi`) decides it.
+#[test]
+fn an_open_table_byte_that_changes_the_result_is_refused() {
+    // Entry 0x01 to the case that makes the call, and a byte 0x02 that, as an entry, targets
+    // a case that skips it.
+    let open = "
+10001100 <one_case>:
+10001100:\tldrb\tr1, [r0, #0]
+10001102:\tnop
+10001104:\ttbb\t[pc, r1]
+10001108:\t.short\t0x0201
+1000110a:\tb.n\t10001110 <one_case+0x10>
+1000110c:\tb.n\t10001114 <one_case+0x14>
+1000110e:\tnop
+10001110:\tbl\t20000010 <cold_hot>
+10001114:\tb.n\t10001100 <one_case>
+";
+    let table = [(0x1000_1108, 0x0000_0201)];
+    let error = run(open, &[], &table).unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "one_case: the last byte of the TBB table at 0x10001104 may be an entry or \
+             alignment padding, and the result depends on which"
+        ),
+        "{error}"
+    );
+    // Without a data mapping symbol at the table, its extent is unknown.
+    let text = format!("{open}{OUTSIDE}");
+    let error = analyse(
+        &Program::new(&text),
+        &functions(&text),
+        ISRAM,
+        &BTreeMap::new(),
+        &Mapping::new(),
+        |a| table.iter().find(|(w, _)| *w == a).map(|(_, v)| *v),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("table branch without a proven index bound or a data mapping symbol"),
+        "{error}"
+    );
+    let bounded = "
+10001100 <one_case>:
+10001100:\tldrb\tr1, [r0, #0]
+10001102:\tcmp\tr1, #0
+10001104:\tbhi.n\t10001112 <one_case+0x12>
+10001106:\ttbb\t[pc, r1]
+1000110a:\t.short\t0x0201
+1000110c:\tb.n\t10001112 <one_case+0x12>
+1000110e:\tb.n\t10001116 <one_case+0x16>
+10001110:\tnop
+10001112:\tbl\t20000010 <cold_hot>
+10001116:\tb.n\t10001100 <one_case>
+";
+    assert_eq!(
+        direct(&run(bounded, &[], &[(0x1000_1108, 0x0201_0000)]).unwrap()),
+        [("one_case", "cold_hot", None)]
+    );
+    let clamped = "
+10001100 <one_case>:
+10001100:\tldrb\tr1, [r0, #0]
+10001102:\tcmp\tr1, #0
+10001104:\tmov\tr2, r1
+10001106:\tit\thi
+10001108:\tmovhi\tr2, #0
+1000110a:\ttbb\t[pc, r2]
+1000110e:\t.short\t0x0201
+10001110:\tb.n\t10001116 <one_case+0x16>
+10001112:\tb.n\t1000111a <one_case+0x1a>
+10001114:\tnop
+10001116:\tbl\t20000010 <cold_hot>
+1000111a:\tb.n\t10001100 <one_case>
+";
+    let table = [(0x1000_110c, 0x0201_0000)];
+    assert_eq!(
+        direct(&run(clamped, &[], &table).unwrap()),
+        [("one_case", "cold_hot", None)]
+    );
+    // The clamp proves nothing when the clamped register is not the compared one.
+    let unrelated = clamped.replace("10001104:\tmov\tr2, r1", "10001104:\tmov\tr2, r3");
+    assert!(run(&unrelated, &[], &table).is_err());
+}
+
+/// When both readings of an open byte give the same result, the table is decoded.
+#[test]
+fn an_open_table_byte_that_changes_nothing_is_accepted() {
+    let text = "
+10001200 <two_cases>:
+10001200:\tldrb\tr1, [r0, #0]
+10001202:\tnop
+10001204:\ttbb\t[pc, r1]
+10001208:\t.short\t0x0302
+1000120a:\tnop
+1000120c:\tb.n\t1000120e <two_cases+0xe>
+1000120e:\tbl\t20000010 <cold_hot>
+10001212:\tb.n\t10001200 <two_cases>
+";
+    let table = [(0x1000_1208, 0x0000_0302)];
+    assert_eq!(
+        direct(&run(text, &[], &table).unwrap()),
+        [("two_cases", "cold_hot", None)]
+    );
+}
+
+/// A vector or a call into ISRAM must land on the start of a sized function, even where no
+/// loop or handler would look at the call.
+#[test]
+fn entries_that_are_no_function_start_are_refused() {
+    let text = "
+10001300 <plain>:
+10001300:\tcbz\tr0, 10001306 <plain+0x6>
+10001302:\tbl\t10001312 <plain+0x12>
+10001306:\tbx\tlr
+";
+    let error = run(text, &[], &[]).unwrap_err().to_string();
+    assert!(
+        error.contains("plain: call at 0x10001302 to 0x10001312 in ISRAM, which is not the start"),
+        "{error}"
+    );
+    let error = run(
+        "\n10001300 <plain>:\n10001300:\tbx\tlr\n",
+        &[0x1000_1302],
+        &[],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("vector at 0x10001302 enters ISRAM at 0x10001302"),
+        "{error}"
+    );
+}
+
+/// Two ISRAM functions that tail-call each other loop through no function's own graph: refused.
+#[test]
+fn tail_call_cycles_between_isram_functions_are_refused() {
+    let text = "
+10001400 <ping>:
+10001400:\tbl\t20000000 <slow>
+10001404:\tb.w\t10001440 <pong>
+
+10001440 <pong>:
+10001440:\tb.w\t10001400 <ping>
+";
+    let error = run(text, &[], &[]).unwrap_err().to_string();
+    assert!(
+        error.contains(
+            "direct tail calls form a cycle between ISRAM functions: ping -> pong -> ping"
+        ),
+        "{error}"
+    );
 }
 
 #[test]
