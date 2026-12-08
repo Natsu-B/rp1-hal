@@ -56,7 +56,11 @@ LOST = re.compile(r"\[LOST(?: \d+)? EVENTS\]")
 ENTRIES = re.compile(r"^# entries-in-buffer/entries-written: (\d+)/(\d+)", re.M)
 # PL011 of RP1 UART1 in /proc/tty/driver/ttyAMA (the BAR address of 0x40034000).
 UART1_MMIO = "mmio:0x1F00034000"
-KERNEL_PATTERNS = {"of_leak": "OF: ERROR: memory leak", "probe_fail": "probe of " + RATE_NODE}
+# Kernel log lines of the overlay cycles: OF refcount errors, and a failed probe of the node
+# (6.12: "reg-fixed-voltage scmi-preempt-rate: probe with driver reg-fixed-voltage failed with
+# error -12"; older kernels: "probe of scmi-preempt-rate failed with error").
+KERNEL_PATTERNS = {"of_leak": re.compile(r"OF: ERROR: memory leak"),
+                   "probe_fail": re.compile(RATE_NODE + r": probe with driver \S+ failed|probe of " + RATE_NODE + " failed")}
 CLOCK_IDS = {name: i for i, name in enumerate(
     ["uart_apb", "uart", "sys", "slow_sys", "dma", "eth", "eth_tsu", "adc", "pwm0", "pwm1", "audio_out", "i2s"])}
 
@@ -394,8 +398,8 @@ class Stimuli:
             except Exception:
                 pass
         lines = [text for seq, text in self.system.kmsg() if seq > self.kernel_from]
-        outcome["kernel"] = {key: sum(p in line for line in lines) for key, p in KERNEL_PATTERNS.items()}
-        outcome["kernel_lines"] = [line for line in lines if any(p in line for p in KERNEL_PATTERNS.values())]
+        outcome["kernel"] = {key: sum(bool(p.search(line)) for line in lines) for key, p in KERNEL_PATTERNS.items()}
+        outcome["kernel_lines"] = [line for line in lines if any(p.search(line) for p in KERNEL_PATTERNS.values())]
         for line in outcome["kernel_lines"]:
             print(f"SCMI_PREEMPT_KERNEL_LOG {line}", flush=True)
         return outcome
@@ -620,8 +624,11 @@ def parse(argv=None):
     parser.add_argument("--rate-set-per-kind", type=int, default=300,
                         help="the same for RATE_SET; each one is an overlay apply/remove cycle")
     parser.add_argument("--pace-us", type=int, default=300, help="sleep after each action")
-    parser.add_argument("--max-actions", type=int, default=400, help="actions per batch at most")
-    parser.add_argument("--max-batches", type=int, default=40, help="batches per stage at most")
+    parser.add_argument("--max-actions", type=int, default=400,
+                        help="actions per batch at most (not a total: every mode and stimulus runs its own "
+                             "batches; RATE_SET overlay cycles in all are about --rate-set-per-kind per mode, "
+                             "capped at --max-actions x --max-batches per mode, plus one restore)")
+    parser.add_argument("--max-batches", type=int, default=40, help="batches per stage (mode, stimulus, clock) at most")
     parser.add_argument("--no-finish", action="store_true", help="leave the fixture running for a later run")
     args = parser.parse_args(argv)
     args.clock = args.clock or ["sys", "eth"]
