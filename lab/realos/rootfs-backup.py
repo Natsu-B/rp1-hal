@@ -118,9 +118,13 @@ def save(root, tftp, backup, identity, new_tree, paths):
     existing = inventory(root, scope)
     parents = {parent for name in scope for parent in Path(name).parents}
     missing_parents = sorted(p.as_posix() for p in parents if not present(root / p))
+    # Directories that hold managed paths change their mtime when the helper adds, replaces or
+    # removes an entry. Record those that exist (not the root itself) to the nanosecond.
+    dir_mtimes = {p.as_posix(): os.stat(root / p, follow_symlinks=False).st_mtime_ns
+                  for p in sorted(parents) if p != Path(".") and present(root / p)}
     manifest = {
         "targets": identity, "plan": plan, "scope": scope, "present": existing,
-        "missing_parents": missing_parents, "sha256": {},
+        "missing_parents": missing_parents, "dir_mtimes": dir_mtimes, "sha256": {},
     }
     stage = Path(tempfile.mkdtemp(prefix=backup.name + ".", dir=backup.parent))
     try:
@@ -166,9 +170,18 @@ def restore(root, tftp, backup, identity):
         path = root / name
         if path.is_dir() and not any(path.iterdir()):
             path.rmdir()
+    # Last, after every file operation: the saved parent directory mtimes. A backup from before
+    # this record has no "dir_mtimes"; its directories keep their current mtimes.
+    dir_mtimes = manifest.get("dir_mtimes", {})
+    for name, mtime in dir_mtimes.items():
+        path = root / name
+        os.utime(path, ns=(os.stat(path, follow_symlinks=False).st_atime_ns, mtime), follow_symlinks=False)
     if inventory(root, scope) != existing or tree_hash(root, existing) != manifest["sha256"]["root"]:
         raise ValueError("restored root checksum mismatch")
     sync(backup / "root", root, existing, verify=True)
+    for name, mtime in dir_mtimes.items():
+        if os.stat(root / name, follow_symlinks=False).st_mtime_ns != mtime:
+            raise ValueError(f"restored directory time mismatch: {name}")
 
     if tftp is not None:
         sync(backup / "tftp", tftp)

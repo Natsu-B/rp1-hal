@@ -54,7 +54,10 @@ it waits for `eth0`.
   booting it. `ROOTFS` must contain `etc/os-release` and must not be `/`; `TFTP_DIR` must not be
   `/` or lie in `/etc`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/boot`, `/var/lib`, `/home` or `/root`
   of the host. Saved root paths and the TFTP tree are restored and verified with nanosecond
-  modification times.
+  modification times. The backup also records the modification times of the pre-existing
+  directories that hold managed paths; `--restore` sets them back after all file operations and
+  verifies them. Directories the helper created are removed. A backup written before this
+  record existed is still accepted; its directories keep their current times.
 - STATIC (host tests only; not run on hardware): `build-standalone-initramfs.sh` writes a gzip
   newc archive with owner 0:0, sorted names and a fixed time, so the same inputs give the same
   bytes. Its `/init` loads `rp1-mailbox`, `scmi-core`, `scmi-module`, `scmi_transport_mailbox`,

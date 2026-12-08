@@ -320,6 +320,40 @@ if grep -q ghost "$ROOTFS/etc/group" "$ROOTFS/etc/gshadow" "$ROOTFS/etc/passwd";
 prepare --restore
 diff "$test_dir/uio-existing/accounts.before" <(accounts)
 
+# Pre-existing directories that hold managed paths get their mtimes back, to the nanosecond;
+# directories the helper created are removed as before.
+uio_fixture "$test_dir/uio-dirs"
+mkdir -p "$ROOTFS/etc/udev/rules.d" "$ROOTFS/etc/modprobe.d"
+printf 'keyboard\n' > "$ROOTFS/etc/udev/rules.d/99-keyboard.rules"
+dirs=(etc etc/udev/rules.d etc/modprobe.d lib/modules/6.12-fixture)
+touch -d '2021-02-03 04:05:06.123456789' "${dirs[@]/#/$ROOTFS/}"
+dir_times() { local d; for d in "${dirs[@]}"; do stat -c "$d %y" "$ROOTFS/$d"; done; }
+dir_times > "$test_dir/uio-dirs/before"
+UIO_RULES=$rules prepare > /dev/null
+[[ -f $ROOTFS/etc/udev/rules.d/70-rp1.rules && -f $ROOTFS/etc/modprobe.d/rp1-hal.conf ]]
+# The test is meaningful: preparation changed them.
+[[ $(stat -c %y "$ROOTFS/etc/udev/rules.d") != *'.123456789 '* ]]
+[[ $(stat -c %y "$ROOTFS/etc/modprobe.d") != *'.123456789 '* ]]
+prepare --restore
+diff "$test_dir/uio-dirs/before" <(dir_times)
+[[ ! -e $ROOTFS/etc/udev/rules.d/70-rp1.rules && ! -e $ROOTFS/etc/modprobe.d/rp1-hal.conf ]]
+[[ ! -e $ROOTFS/etc/systemd ]]
+# A backup written before directory times were recorded is still accepted; its directories
+# keep their current times.
+UIO_RULES=$rules prepare > /dev/null
+python3 - "$BACKUP_DIR" <<'PY'
+import hashlib, json, pathlib, sys
+backup = pathlib.Path(sys.argv[1])
+manifest = json.loads((backup / "manifest.json").read_text())
+del manifest["dir_mtimes"]
+data = (json.dumps(manifest, indent=2) + "\n").encode()
+(backup / "manifest.json").write_bytes(data)
+(backup / "manifest.sha256").write_text(hashlib.sha256(data).hexdigest() + "\n")
+PY
+prepare --restore
+[[ ! -e $ROOTFS/etc/udev/rules.d/70-rp1.rules ]]
+[[ $(stat -c %y "$ROOTFS/etc/udev/rules.d") != *'.123456789 '* ]]
+
 # Entry points refuse an empty root, a root without etc/os-release (here: the current
 # directory) and a TFTP tree that is a host system directory, before any backup.
 mkdir "$test_dir/cwd"
