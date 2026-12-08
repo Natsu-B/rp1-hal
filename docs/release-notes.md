@@ -1028,3 +1028,8 @@ for the relay measurements and control-loop placement.
   RATE_SET stimulus was i2s only, so the worst single-parent rate is unmeasured.
   The SRAM boot image had no overlap in the 400-cycle bin with the peer in WFE.
   With the peer busy in SRAM the former p99 target of 1,900 is not met (2,170).
+- **HW · 2026-12-08, two cold boots, lab `scmi-preempt`, diagnostic.** One clock
+  request from Linux holds off proc0's thread, and a running priority-7 handler, for
+  5.355–9.770 µs at p50, depending on the message (RATE_GET 5.355–6.385, CONFIG_SET
+  6.090, RATE_SET 9.770), with proc1 in WFE. Messages at clock discovery took 3.320–8.900
+  µs. No firmware API changed. See [SCMI preemption evidence](evidence/scmi-preempt.md).

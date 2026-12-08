@@ -2,10 +2,10 @@
 
 A diagnostic. It reports how long proc0's SCMI server (IRQ57, priority 6, resident in shared SRAM)
 holds off lower-priority code for one SCMI message from Linux, per message, clock and direction.
-It has no bounds, only sanity checks. HW, 2026-12: the first layout ran on a CM5 (held off
-5.4–9.8 µs at p50 depending on the message); the second exposed a sampler defect (a record push
-was longer than the detection threshold) and is replaced. The current layout (3) is STATIC: not
-yet run.
+It has no bounds, only sanity checks. HW, 2026-12-08: the current layout (3) ran on two cold
+boots of a CM5 Lite, both `result=OK` with no exclusion; one message held off the thread for
+5.355–9.770 µs at p50 depending on the message. The results, method and what was not measured
+are in [SCMI preemption evidence](../../docs/evidence/scmi-preempt.md).
 
 ## What is measured
 
@@ -18,9 +18,10 @@ yet run.
 - A stamp whose two reads differ is no boundary: an interrupt ran across it. The interval does
   not end there but runs on to the next certified stamp, so it spans k ≥ 2 passes, and the record
   says k and how many command polls lie inside. Its entry count is exact and its duration is
-  measured between the same two certified stamps. (HW 2026-12, previous layout: about 28 % of
-  entries arrived inside the boundary reads; the reads of the published word now sit right next
-  to the stamp, which narrows that window without anything depending on it.)
+  measured between the same two certified stamps. The reads of the published word sit right
+  next to the stamp, which narrows that window without anything depending on it. (HW
+  2026-12-08: 15–22 % of the stimulus samples had k = 2, none more; 27–29 % of the entries fell
+  in the window with the previous read order.)
 - An interval is recorded if and only if the entry word moved between its two boundaries. Every
   other pass, whatever its length, is a quiet pass and counts in the histogram of its class
   (4-cycle bins up to 1,024 cycles, then an overflow count and the longest). So recording never
@@ -52,11 +53,11 @@ yet run.
 The product crates have no measurement code. The `thread` and `handler` modes add nothing to IRQ57;
 the IRQ53 counter adds one increment to the PCIe doorbell handler.
 
-Resolution (STATIC): one quiet pass of the class for k = 1, k passes for a spanned interval. The
-common path of a pass is 27 instructions (four entry-word loads, two of them from shared SRAM, the
-SysTick load and a histogram increment); the third layout's 29 took 48 cycles on hardware (steady;
-after a record push 324–348, after a poll 72). The `SCMI_PREEMPT_BASELINE` lines report the
-measured length per class.
+Resolution: one quiet pass of the class for k = 1, k passes for a spanned interval. The common
+path of a pass is 27 instructions (four entry-word loads, two of them from shared SRAM, the
+SysTick load and a histogram increment; STATIC). HW 2026-12-08: steady 48 cycles (240 ns), after
+a record push 320–352, after a poll 80. The `SCMI_PREEMPT_BASELINE` lines report the measured
+length per class.
 
 ## Stimuli (Linux, user space and DT overlays only)
 
