@@ -31,6 +31,29 @@ doorbell or terminal event. IRQ53 signals loss, and the fixture has no
 automatic transition back to Up or dedicated retry event.
 Start from a cold boot with old writers and posted accesses drained.
 
+**HW · 2026-12-08, one cold boot at `a84e610`.** The cold-boot procedure (store the command
+word, ring the core's force) works. At boot the vector state was 1 and UART0 stayed silent.
+Command 4 on proc1 raised one `rp1:irq` interrupt and left the vector state 1. Command 1 on
+proc1 left it `Stopped` with reason 1, while proc0 kept running and serving SCMI and the vector
+state stayed 1. The stop's terminal pulse was not observed, so "proc1's deliberate stop can
+publish and pulse" is still HYP, as are the rest of the paragraph above (proc0 terminals,
+panic and fault, PCIe down, IRQ53).
+
+**STATIC (Linux 6.12 source).** Why that run could not see the stop pulse: `uio_pdrv_genirq`
+disables the interrupt in its handler and enables it again only when user space writes 1 to
+`/dev/uioN`. While it is disabled, the kernel's flow handlers mark a new interrupt pending
+without counting it in `/proc/interrupts`, and replay it on enable. That run's probe never
+opened `rp1:irq`, so after the test pulse the vector stayed disabled. rp1-linux's own wait
+path (`notify::listener`) writes 1 when it opens the node and after every count it reads.
+`ping-client`'s `link-wake-probe` does the same through `rp1_linux::fixture::IrqEvents`, and
+`verify.py` judges the stop pulse as its own required check (`stop_pulse`).
+
+```sh
+link-wake-probe 1:4 1:1          # on the CM5, as root; output to probe.txt
+linux-status > status-end.txt
+python3 lab/link-wake/verify.py <log directory>
+```
+
 ## Startup storage
 
 **STATIC.** Startup clears the exported header and region storage, including

@@ -1,5 +1,6 @@
 //! Size skeleton of a servo controller: platform start, a telemetry ring, a 1 kHz schedule and
-//! one log line. The `outputs` feature adds the PWM and encoder drivers. CI only measures it.
+//! one log line. The `outputs` feature adds the PWM and encoder drivers. CI measures its size;
+//! `ping-client`'s `servo-samples` reads the ring and `verify.py` judges a boot.
 #![no_std]
 #![no_main]
 
