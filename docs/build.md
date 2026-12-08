@@ -28,6 +28,7 @@
 |---|---|---|
 | `rp1.rs` | `Proc0Resources` / `Proc1Resources`、shm のハンドル型、note と overlay のバイト列（`#[link_section]` 付き static） | `rp1_rt::bind!()` が include する |
 | `rp1-layout.x` | 共有 SRAM（イメージ 48 KiB / link ページ 16 KiB / 予約）、ISRAM・DSRAM（共通イメージ、スタック）、`.note.rp1` と `.rp1.dtbo` を非ロードの節に置く指定、予算の `ASSERT` | `cargo:rustc-link-arg=-T…` |
+| `70-rp1.rules` | UIO ノードの udev ルール（宣言の `uio_group` に `rp1:*` を 0660、`rp1:header` を 0440） | `cargo rp1 build` が最後に `udev rules for group <group>: <パス>` の 1 行で場所を示す。`lab/realos/prepare-rootfs.sh` の `UIO_RULES` に渡せる |
 | `cargo:rustc-cfg` | `rp1_log` | `log!` 等の条件分岐 |
 | `cargo:rerun-if-changed` | Cargo.toml、ボード表 | 再生成の条件 |
 

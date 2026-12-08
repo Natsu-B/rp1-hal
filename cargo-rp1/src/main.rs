@@ -175,28 +175,59 @@ fn isram_plan(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Err
     }
     Ok(())
 }
+/// An RP1 executable from cargo's JSON messages and the `OUT_DIR` of its package's build script.
+#[derive(Debug, PartialEq)]
+struct Rp1Executable {
+    elf: PathBuf,
+    out_dir: Option<PathBuf>,
+}
 /// The RP1 executables in cargo's JSON messages, one message per line.
-fn rp1_executables(messages: &str) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+fn rp1_executables(messages: &str) -> Result<Vec<Rp1Executable>, Box<dyn std::error::Error>> {
     let mut elves = Vec::new();
+    let mut out_dirs = std::collections::HashMap::new();
     for line in messages.lines() {
         // Cargo's messages are JSON objects; anything else on stdout is not from cargo.
         if !line.starts_with('{') {
             continue;
         }
         let message: serde_json::Value = serde_json::from_str(line)?;
-        if let Some(path) = message["executable"].as_str()
+        let package = message["package_id"].as_str().map(str::to_owned);
+        if message["reason"] == "build-script-executed"
+            && let (Some(package), Some(dir)) = (package.clone(), message["out_dir"].as_str())
+        {
+            out_dirs.insert(package, PathBuf::from(dir));
+        } else if let Some(path) = message["executable"].as_str()
             && path.contains("thumbv7m-none-eabi")
         {
-            elves.push(PathBuf::from(path));
+            elves.push((PathBuf::from(path), package));
         }
     }
-    Ok(elves)
+    Ok(elves
+        .into_iter()
+        .map(|(elf, package)| Rp1Executable {
+            elf,
+            out_dir: package.and_then(|p| out_dirs.get(&p).cloned()),
+        })
+        .collect())
+}
+/// The line naming the udev rules that rp1-build generated for the firmware's UIO nodes, if any.
+fn udev_rules_line(out_dir: &Path) -> Option<String> {
+    let path = out_dir.join("70-rp1.rules");
+    let rules = std::fs::read_to_string(&path).ok()?;
+    let group = rules
+        .split("GROUP=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next());
+    Some(match group {
+        Some(group) => format!("udev rules for group {group}: {}", path.display()),
+        None => format!("udev rules: {}", path.display()),
+    })
 }
 /// Run `cargo build` and return the RP1 executable it produced (exactly one).
 fn cargo_build(
     args: &[std::ffi::OsString],
     plan: Option<&Path>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+) -> Result<Rp1Executable, Box<dyn std::error::Error>> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = std::process::Command::new(cargo);
     cmd.arg("build")
@@ -211,17 +242,18 @@ fn cargo_build(
         return Err("cargo build failed".into());
     }
     let elves = rp1_executables(&String::from_utf8(out.stdout)?)?;
-    match elves.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => Err("no thumbv7m-none-eabi executable built (pass --target thumbv7m-none-eabi -p <firmware>)".into()),
-        _ => Err("more than one RP1 executable; select one with -p".into()),
+    let mut elves = elves.into_iter();
+    match (elves.next(), elves.next()) {
+        (Some(one), None) => Ok(one),
+        (None, _) => Err("no thumbv7m-none-eabi executable built (pass --target thumbv7m-none-eabi -p <firmware>)".into()),
+        (Some(_), Some(_)) => Err("more than one RP1 executable; select one with -p".into()),
     }
 }
 /// `cargo rp1 build`: first link, plan from its call graph, second link with the plan, then
 /// check that every planned function landed in ISRAM and the budgets hold.
 fn build(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let objdump = objdump();
-    let first = cargo_build(args, None)?;
+    let first = cargo_build(args, None)?.elf;
     let plan = cargo_rp1::isram::plan(&first, Path::new(&objdump))?;
     print_plan(&plan);
     if plan.total_bytes() > cargo_rp1::memory::ISRAM_BYTES {
@@ -234,7 +266,8 @@ fn build(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> 
     }
     let fragment = first.with_extension("isram.x");
     std::fs::write(&fragment, plan.fragment())?;
-    let second = cargo_build(args, Some(&fragment))?;
+    let built = cargo_build(args, Some(&fragment))?;
+    let second = built.elf;
     let firmware = std::fs::read(&second)?;
     cargo_rp1::isram::verify(&firmware, &plan)?;
     let report = cargo_rp1::check(&firmware, Path::new(&objdump))?;
@@ -246,6 +279,9 @@ fn build(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> 
         report.isram_bytes,
         report.dsram_and_stack()
     );
+    if let Some(line) = built.out_dir.as_deref().and_then(udev_rules_line) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -266,10 +302,45 @@ warning: not a message
 "#;
         assert_eq!(
             rp1_executables(messages).unwrap(),
-            [PathBuf::from(
-                r#"/w/a "b" \c/thumbv7m-none-eabi/release/fé"#
-            )]
+            [Rp1Executable {
+                elf: PathBuf::from(r#"/w/a "b" \c/thumbv7m-none-eabi/release/fé"#),
+                out_dir: None,
+            }]
         );
         assert!(rp1_executables("{\"executable\":").is_err());
+    }
+
+    #[test]
+    fn executables_carry_the_out_dir_of_their_package() {
+        // The firmware's build script ran (or was replayed as fresh) for the same package; a
+        // dependency's build script has its own package id.
+        let messages = r#"{"reason":"build-script-executed","package_id":"path+file:///w/rp1-build#0.1.0","out_dir":"/w/t/release/build/rp1-build-2/out"}
+{"reason":"build-script-executed","package_id":"path+file:///w/firmware#0.1.0","out_dir":"/w/t/thumbv7m-none-eabi/release/build/firmware-1/out"}
+{"reason":"compiler-artifact","package_id":"path+file:///w/firmware#0.1.0","executable":"/w/t/thumbv7m-none-eabi/release/firmware","fresh":true}
+"#;
+        assert_eq!(
+            rp1_executables(messages).unwrap(),
+            [Rp1Executable {
+                elf: PathBuf::from("/w/t/thumbv7m-none-eabi/release/firmware"),
+                out_dir: Some(PathBuf::from(
+                    "/w/t/thumbv7m-none-eabi/release/build/firmware-1/out"
+                )),
+            }]
+        );
+    }
+
+    #[test]
+    fn udev_rules_line_names_the_generated_file_and_group() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(udev_rules_line(dir.path()), None);
+        let rules = rp1_build::overlay::udev_rules("motor_io").unwrap();
+        std::fs::write(dir.path().join("70-rp1.rules"), rules).unwrap();
+        assert_eq!(
+            udev_rules_line(dir.path()).unwrap(),
+            format!(
+                "udev rules for group motor_io: {}",
+                dir.path().join("70-rp1.rules").display()
+            )
+        );
     }
 }
