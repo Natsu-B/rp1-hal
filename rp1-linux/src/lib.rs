@@ -94,19 +94,23 @@ impl Mapping {
         self.base.as_ptr()
     }
     fn read(&self, offset: usize) -> u32 {
-        assert!(offset.is_multiple_of(4) && offset + 4 <= self.len);
+        assert!(word_fits(offset, self.len));
         let word = unsafe { self.ptr().add(offset).cast::<u32>().read_volatile() };
         #[cfg(test)]
         tests::trace::access(self, tests::trace::Op::Read, offset);
         word
     }
     fn write(&self, offset: usize, value: u32) {
-        assert!(offset.is_multiple_of(4) && offset + 4 <= self.len);
+        assert!(word_fits(offset, self.len));
         unsafe { self.ptr().add(offset).cast::<u32>().write_volatile(value) };
         barrier();
         #[cfg(test)]
         tests::trace::access(self, tests::trace::Op::Write, offset);
     }
+}
+/// An aligned 32-bit word at `offset` lies inside `len` bytes. No overflow for any offset.
+pub(crate) const fn word_fits(offset: usize, len: usize) -> bool {
+    offset.is_multiple_of(4) && len >= 4 && offset <= len - 4
 }
 /// Bytes of the `rp1:link` mapping.
 const LINK_PAGE: usize = 0x4000;
@@ -1098,6 +1102,21 @@ mod tests {
             len,
             _file: file,
         })
+    }
+    #[test]
+    fn words_fit_without_overflow() {
+        assert!(word_fits(LINK_PAGE - 4, LINK_PAGE));
+        assert!(!word_fits(LINK_PAGE, LINK_PAGE));
+        assert!(!word_fits(LINK_PAGE - 2, LINK_PAGE));
+        // The largest aligned offset: `offset + 4` would wrap to 0.
+        assert!(!word_fits(usize::MAX - 3, LINK_PAGE));
+        assert!(word_fits(0, 4));
+        assert!(!word_fits(0, 3));
+    }
+    #[test]
+    #[should_panic]
+    fn a_mapping_rejects_the_largest_aligned_offset() {
+        anon(LINK_PAGE).read(usize::MAX - 3);
     }
     #[test]
     fn header_is_opened_read_only() {

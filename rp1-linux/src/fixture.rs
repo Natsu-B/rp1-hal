@@ -7,6 +7,7 @@ use crate::{
         Doorbell,
         listener::{Listener, poll_until},
     },
+    word_fits,
 };
 use std::{
     os::fd::{AsFd, AsRawFd},
@@ -36,7 +37,7 @@ impl LinkWords {
 
 /// An aligned word inside the link page.
 fn check_word(offset: usize) -> Result<()> {
-    if offset.is_multiple_of(4) && offset + 4 <= LINK_PAGE {
+    if word_fits(offset, LINK_PAGE) {
         Ok(())
     } else {
         Err(Error::setup(format!(
@@ -106,5 +107,6 @@ mod tests {
         assert!(check_word(LINK_PAGE - 4).is_ok());
         assert!(check_word(0x2e).is_err());
         assert!(check_word(LINK_PAGE).is_err());
+        assert!(check_word(usize::MAX - 3).is_err());
     }
 }
