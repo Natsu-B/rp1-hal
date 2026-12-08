@@ -42,8 +42,10 @@ STATIC
   copy that saw new payload sees `BUSY` or the new `seq` (`Lost(1)`). A host test runs every
   interleaving of the writer's stores with one `pop`, for 32- and 64-bit copies on either side.
   Overwrite rings are read on Linux (`rp1_linux::RingRx`), so Linux clients that read them must
-  be rebuilt. The hardware gates pass unchanged with the fix (HW · 2026-12-09); none of them
-  reads an overwrite ring while the writer laps it, so the fix itself rests on the host test.
+  be rebuilt. The hardware gates pass unchanged with the fix (HW · 2026-12-09). `lab/ring-lap`
+  read an overwrite ring while its writer lapped the reader and got no torn message
+  (HW · 2026-12-09), but the reader before the fix did not tear there either, so the fix still
+  rests on the host test.
 
 - **STATIC.** Fix: rp1-linux's mapped word accessors checked `offset + 4 <= len`, which wraps
   for the largest aligned offsets in a release build and let them reach the pointer arithmetic.

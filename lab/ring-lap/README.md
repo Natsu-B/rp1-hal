@@ -1,13 +1,24 @@
 # ring-lap: an overwrite ring read on Linux while the writer laps the reader
 
-**STATIC · not passed on hardware.** Everything below is design, estimates, build output and host
-tests, except the measurements marked HW.
-
 The overwrite ring's reader copies a slot and then reads its header again. Before b165294f it
 re-read `seq` and then the length word; a writer that stored the new `seq` and the plain length
 between those two loads left a copy that mixed two messages and was accepted. The host test
 `overwrite_pop_never_returns_a_torn_payload` (rp1-proto) runs every interleaving; this fixture
 reads a real ring on Linux while proc1 laps it.
+
+## Result (HW · 2026-12-09)
+
+**What passed:** the fixed reader returned only whole, in-order, fully accounted messages
+while the writer lapped it heavily. `RING_LAP_VERDICT result=PASS` at the default pause (32 µs,
+60 s): 1,320,981 whole messages, 1,083,365 `Lost` results, 46 % of the writer's span lost. It ran
+five times, at pauses of 24, 32 and 48 µs, for 60 s and 300 s, and read 20.6 million whole messages
+around 10.4 million `Lost` results. None was corrupt, backwards or unaccounted for.
+
+**What it does not show:** that the fix is needed or that it works on this hardware. The
+control, the reader before the fix, read 18.3 million whole messages around 8.3 million `Lost`
+results in three runs (`RING_LAP_CONTROL result=NOT_REPRODUCED`), and none was torn. The race the
+fix closes did not happen here, so the hardware run does not demonstrate the fix; the fix rests
+on the host interleaving test.
 
 ## What runs
 
@@ -25,8 +36,8 @@ reads a real ring on Linux while proc1 laps it.
 - **Reader** (`ping-client`'s `ring-lap [SECONDS [MAX_PAUSE_US]]`, defaults 60 and 32): calls
   `try_recv` for SECONDS with a random busy pause after each call, uniform from 0 to MAX_PAUSE_US
   in steps of 1 ns. It spins on the monotonic clock: a sleep would round the pause up to the
-  scheduler's granularity. `max_pause_us=` is in its `RING_LAP` line. Each result is a whole message, a corrupt one,
-  `Lost(n)`, empty, or another error (which ends the run). Whole messages must come in order, and
+  scheduler's granularity. `max_pause_us=` is in its `RING_LAP` line. Each result is a whole
+  message, a corrupt one, `Lost(n)`, empty, or another error (which ends the run). Whole messages must come in order, and
   each gap must equal the losses reported since the previous message. Prints `RING_LAP …` and exits
   non-zero unless all of that held.
 - **Control** (`control/`, not in the workspace): the same reader source built against
@@ -51,62 +62,30 @@ How the old reader tears, worked out from the stores and loads (STATIC reasoning
   exactly at the depth behind the writer, with the writer mid-send in its slot, when it copies;
   the SysTick holds stretch a send so that its `seq` store comes at varying times.
 
-### Measured (HW · 2026-12-09, two cold boots)
+Two earlier loads lapped the reader too little (HW · 2026-12-09). The first writer ran at about
+8,400 messages/s because the SysTick hold took nearly all of proc1; 0.4 % of its messages were
+lost to laps. The bursty writer (this one) runs at 40,500 messages/s, but a reader pausing 0 to
+7 µs kept up with it: 10 `Lost` results in 60 s, which failed the minima. From those two runs
+(STATIC arithmetic on the counts) a reader call costs about 7.4 µs and a send about 20 to 21 µs,
+so the reader is lapped only when a call plus its pause takes longer than a send: the reader's
+pause decides the lapping, hence MAX_PAUSE_US.
 
-| run | writer | reader pause | reader calls/s | empty | whole msg/s | Lost events/s |
-|---|---|---|---|---|---|---|
-| 28e6c9a3 | half the sends paused 0–127 µs; SysTick hold up to 1,023 iterations every 13 µs | 0–31 µs | 43,500 | 81 % | 8,340 | 37 |
-| 56391cf9 | bursts of 2–16, pauses 0–63 µs; hold up to 127 every 7 µs | 0–7 µs | 90,100 | 55 % | 40,470 | 0.2 |
-| 56391cf9, 300 s | as above | 0–7 µs | 89,000 | — | 40,480 | 0.3 |
+### Measured per setting (HW · 2026-12-09)
 
-Neither load lapped the reader enough: the first lost 0.4 % of the writer's messages, the
-second about 0.001 %, and the second failed the minima (10 `Lost` results in 60 s, 99 in 300 s).
-Both controls returned no corrupt message: 3.0 million whole messages with the first load,
-12.6 million with the second.
+The writer ran at 40,500 messages/s in every run. Lapped share is (accounted − messages) /
+writer_span.
 
-### Derived from those two runs (STATIC arithmetic on HW counts)
+| MAX_PAUSE_US | runs (fixed reader, control) | whole msg/s | `Lost` results/s | lapped share | empty calls |
+|---|---|---|---|---|---|
+| 24 | 60 s and 300 s; 300 s | 34,800–35,100 | 5,400–5,700 | 0.13–0.14 | 20–21 % |
+| 32 (default) | 60 s and 300 s; 60 s and 300 s | 21,200–22,000 | 18,100–18,800 | 0.46–0.48 | 9–10 % |
+| 48 | 60 s; — | 6,900 | 26,600 | 0.83 | 2 % |
 
-- **Reader call:** 60 s minus the pauses (calls × mean pause) is the time spent in calls. With
-  two runs, two equations in the cost of an empty call and of a call that returned a message or
-  `Lost` give about 7.4 µs and 7.9 µs. The copy itself costs about 0.5 µs; most of a call is
-  fixed cost.
-- **Writer send:** 40,470 messages/s is 24.7 µs per message. A burst averages 9 sends and a pause
-  31.5 µs plus a timer wake-up time w (unknown, not measured): 9 × send + 31.5 + w = 222 µs, so a
-  send takes 21.2 µs less w/9, about 20 to 21 µs for w up to 10 µs. That is about three times
-  the instruction count's estimate (5.7 µs, 7.7 µs with SysTick); the stores to shared memory are
-  presumably slower than counted (HYP).
-- So the reader is about three times as fast as the writer within a burst. It is lapped only
-  when its call plus its pause takes longer than a send, so the reader's pause decides it.
-
-### The pause setting (estimates from a model; not measured)
-
-`model.py` is a small event model of the ring: the head and slot per send, and the reader's head
-read, header check and re-read at fixed points of a 7.4 µs call (the points are guesses). It
-reproduces the second run: about 90,000 calls/s, about half empty and almost no `Lost` at a
-pause of 0 to 8 µs. For sends of 18 and 21 µs and a pause uniform from 0 to MAX_PAUSE_US it
-gives:
-
-| MAX_PAUSE_US | whole msg/s | Lost events/s | span lost | Lost on entry (catch-up) | Lost at header check | Lost at re-read |
-|---|---|---|---|---|---|---|
-| 16 | 38–39k | 2–7k | 4–15 % | 0–1 % | 80–87 % | 13–20 % |
-| 24 | 20–29k | 12–25k | 29–56 % | 7–31 % | 66–87 % | 3–6 % |
-| **32 (default)** | 10–14k | 24–31k | 64–79 % | 41–61 % | 38–58 % | 1–2 % |
-| 48 | 3–4k | 27–28k | 89–92 % | 72–80 % | 20–27 % | 0.5 % |
-
-- At 16 µs the mean call plus pause (15.4 µs) is below a send, and the reader is mostly level
-  with the writer. Around 24 to 32 µs it is about one send long: the reader keeps falling to
-  the depth behind and catching up, which is the state the race needs. Above that it is mostly
-  more than the depth behind and loses messages on entry without copying.
-- "Lost at re-read" is the copy that the writer overtook, the closest the reader comes to the
-  tear window. The model puts it at 350 to 900 per second from 16 to 32 µs.
-- The reader cannot tell these sources apart: all are the same `Err(Lost(n))`, and the columns
-  exist only in the model.
-- The default, 32 µs, meets the minima below with a wide margin across the send times above;
-  24 µs is nearer the most re-read losses but meets the 25 % span share only narrowly if sends
-  are slower than 21 µs.
-
-The writer's pauses stay as they were: the measured send time depends on them, and the model
-with pauses of 0 to 15 µs only moves the same curve towards smaller reader pauses.
+- 24 µs does not meet the 25 % share: the fixed reader's verdict would fail and the control
+  would be `NOT_EXERCISED`.
+- 32 µs meets every minimum: the share by about 0.2, the counts many times over.
+- 48 µs is lapped hardest; a quarter of its `Lost` results skip more than one message.
+- The fixed reader and the control gave the same rates at each setting.
 
 ## Build
 
@@ -127,7 +106,7 @@ into `lab/ring-lap/control/target`.
 
 One cold boot of the image's boot set (RealOS path, as for `servo-skeleton`). In the Linux shell:
 `ring-lap 60 > lap.txt`, then optionally `ring-lap-control 60 > control.txt` in the same boot (a
-second reader in one boot works, HW 2026-12-09). The second argument sets MAX_PAUSE_US, for
+second reader in one boot works, HW · 2026-12-09). The second argument sets MAX_PAUSE_US, for
 example `ring-lap 60 24`, so one boot can try several settings without a rebuild; the verifier
 reads `lap.txt` and `control.txt` only. Keep the runner's UART capture (`continuous/`)
 next to them, then:
@@ -156,11 +135,9 @@ Expect in the second reader of a boot:
   messages, at least 60,000 `Lost` results of which at least 100 are `Lost(1)`, and at least 25 %
   of the writer's span lost (losses between whole messages over the span).
 
-The minima were set before the bursty writer first ran on hardware and have not changed since;
-that run failed them (10 `Lost` results). They ask for 1,000 whole messages and 1,000 `Lost`
-results per second, and a 25 % lapped share, far above the first run's 0.4 %. The model above
-puts the default setting about ten times above the counts and well above the share. They are
-not to be changed after a run.
+The minima were set before the bursty writer first ran on hardware and have not changed since:
+1,000 whole messages and 1,000 `Lost` results per second, and a 25 % lapped share, far above the
+first load's 0.4 %. The second load failed them; the default setting met them (table above).
 
 What it does not show:
 
@@ -189,5 +166,4 @@ test does not. The other results are `NOT_EXERCISED` and `INVALID`.
 ## Host tests
 
 `test_verify.py` (verifier and `reread_order.py`, made-up outputs); the reader's counting and
-message format in `cargo test -p ping-client --bin ring-lap`. `python3 lab/ring-lap/model.py
-[MAX_PAUSE_US …]` prints the model's table.
+message format in `cargo test -p ping-client --bin ring-lap`.
