@@ -47,6 +47,14 @@ it waits for `eth0`.
   owner, extended attributes, modification time to the nanosecond), one that did not exist is
   removed. Changes the target made to these paths after preparation are lost. Other account
   files such as `etc/passwd` or `etc/group-` are not saved and stay as they are.
+- `--restore` covers only the paths the helper manages (above and the other prepared files) and,
+  with `TFTP_DIR`, the TFTP tree. Files the booted target writes itself (account recovery copies
+  such as `etc/group-` and `etc/gshadow-`, lock files, shell history, network state) are not
+  restored. For a root that must return exactly to its earlier state, snapshot or copy it before
+  booting it. `ROOTFS` must contain `etc/os-release` and must not be `/`; `TFTP_DIR` must not be
+  `/` or lie in `/etc`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/boot`, `/var/lib`, `/home` or `/root`
+  of the host. Saved root paths and the TFTP tree are restored and verified with nanosecond
+  modification times.
 - STATIC (host tests only; not run on hardware): `build-standalone-initramfs.sh` writes a gzip
   newc archive with owner 0:0, sorted names and a fixed time, so the same inputs give the same
   bytes. Its `/init` loads `rp1-mailbox`, `scmi-core`, `scmi-module`, `scmi_transport_mailbox`,

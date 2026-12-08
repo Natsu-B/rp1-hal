@@ -64,12 +64,12 @@ def tree_hash(root, paths):
 
 
 def sync(src, dst, paths=None, verify=False):
-    command = ["rsync", "-aHAX", "--numeric-ids", "--checksum", "--delete", "--force"]
+    # Compare and restore modification times to the nanosecond.
+    command = ["rsync", "-aHAX", "--numeric-ids", "--checksum", "--delete", "--force",
+               "--modify-window=-1"]
     names = None
     if paths is not None:
-        # Root paths: compare and restore modification times to the nanosecond.
-        command += ["-r", "--relative", "--no-implied-dirs", "--from0", "--files-from=-",
-                    "--modify-window=-1"]
+        command += ["-r", "--relative", "--no-implied-dirs", "--from0", "--files-from=-"]
         names = b"".join(os.fsencode(name) + b"\0" for name in paths)
     if verify:
         command += ["--dry-run", "--itemize-changes"]
@@ -177,8 +177,28 @@ def restore(root, tftp, backup, identity):
         sync(backup / "tftp", tftp, verify=True)
 
 
+# Host directories that are never a TFTP tree: a full-tree backup and restore would mirror them.
+SYSTEM_DIRS = ["/etc", "/usr", "/bin", "/sbin", "/boot", "/var/lib", "/home", "/root"]
+
+
+def system_dir(path):
+    """True if `path` (resolved) is the host's / or is or lies under a live system directory."""
+    if path == Path("/"):
+        return True
+    top = path.parts[1]
+    return top.startswith("lib") or any(path == Path(d) or Path(d) in path.parents for d in SYSTEM_DIRS)
+
+
 def main(action, root, tftp, backup, *args):
-    root, tftp = Path(root).resolve(), Path(tftp).resolve() if tftp else None
+    # The same guard as prepare-rootfs.sh, after resolving: an offline root, not the running one.
+    if not root:
+        raise ValueError("ROOTFS is empty")
+    root, tftp = Path(root).resolve(strict=True), Path(tftp).resolve(strict=True) if tftp else None
+    if os.path.samefile(root, "/") or not os.path.lexists(root / "etc/os-release"):
+        raise ValueError(f"{root} is not an offline root file system (the running /, or no etc/os-release)")
+    if tftp is not None and system_dir(tftp):
+        raise ValueError(f"TFTP_DIR {tftp} is / or a host system directory "
+                         f"({', '.join(SYSTEM_DIRS)}, /lib*)")
     # Resolve the parent, but leave the final backup name intact.
     backup_path = Path(backup)
     backup = backup_path.parent.resolve() / backup_path.name

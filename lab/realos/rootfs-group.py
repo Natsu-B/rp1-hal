@@ -160,7 +160,12 @@ def stage(etc, name, lines):
 def main(action, root, group, user=None):
     if action not in ("check", "apply"):
         raise ValueError(__doc__.strip().splitlines()[2])
-    root = Path(root)
+    # The same guard as prepare-rootfs.sh: an offline root file system, never the running one.
+    if not root:
+        raise ValueError("the root argument is empty")
+    root = Path(root).resolve(strict=True)
+    if os.path.samefile(root, "/") or not os.path.lexists(root / "etc/os-release"):
+        raise ValueError(f"{root} is not an offline root file system (the running /, or no etc/os-release)")
     changes, notes = plan(root, group, user)
     for note in notes:
         print(note)

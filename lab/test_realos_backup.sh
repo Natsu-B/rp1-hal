@@ -320,6 +320,27 @@ if grep -q ghost "$ROOTFS/etc/group" "$ROOTFS/etc/gshadow" "$ROOTFS/etc/passwd";
 prepare --restore
 diff "$test_dir/uio-existing/accounts.before" <(accounts)
 
+# Entry points refuse an empty root, a root without etc/os-release (here: the current
+# directory) and a TFTP tree that is a host system directory, before any backup.
+mkdir "$test_dir/cwd"
+for root_arg in "" .; do
+    reject bash -c 'cd "$1" && python3 "$2/realos/rootfs-group.py" check "$3" rp1' _ "$test_dir/cwd" "$here" "$root_arg"
+    grep -Eq 'root argument is empty|not an offline root' "$test_dir/error.log"
+    reject bash -c 'cd "$1" && python3 "$2/realos/rootfs-backup.py" validate "$3" "" "$1/backup"' _ "$test_dir/cwd" "$here" "$root_arg"
+    grep -Eq 'ROOTFS is empty|not an offline root' "$test_dir/error.log"
+done
+reject python3 "$here/realos/rootfs-group.py" apply "$test_dir/cwd" rp1
+uio_fixture "$test_dir/uio-tftp"
+for tftp in /etc /var/lib; do
+    reject env TFTP_DIR="$tftp" bash "$here/realos/prepare-rootfs.sh"
+    grep -q 'is / or a host system directory' "$test_dir/error.log"
+    reject env TFTP_DIR="$tftp" bash "$here/realos/prepare-rootfs.sh" --restore
+    grep -q 'is / or a host system directory' "$test_dir/error.log"
+done
+reject bash -c 'cd / && TFTP_DIR=usr/share bash "$1/realos/prepare-rootfs.sh"' _ "$here"
+grep -q 'is / or a host system directory' "$test_dir/error.log"
+[[ ! -e $BACKUP_DIR && ! -e $ROOTFS/etc/systemd ]]
+
 # The device check records on tmpfs: files on an NFS root would count in its IRQ measurement.
 mkdir "$test_dir/devbin"
 printf '#!/bin/sh\necho "$@" >> "%s/mkdir.log"\n' "$test_dir" > "$test_dir/devbin/mkdir"
