@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Verify one cold boot of a servo-skeleton image from its UART0 capture and `servo-samples`.
+"""Verify the telemetry of one cold boot of a servo-skeleton image: its UART0 and UART10
+captures and `servo-samples`.
 
-usage: verify.py {base,outputs,safety} LOG
+usage: verify.py {base,outputs,safety} LOG --bundle ID
 
-LOG holds `continuous/` (the runner's UART0 capture with the force-boot events, as for
-`v7/verify.py`) and `samples.txt` (the output of `ping-client`'s `servo-samples` bin).
+The verdict covers the booted image and its sample telemetry only. Pin observations (the EN
+level, PWM edges) belong to the run record, not to this verdict.
+
+LOG holds `continuous/` (the runner's UART0 and UART10 captures with the force-boot events, as
+for `v7/verify.py`) and `samples.txt` (the output of `ping-client`'s `servo-samples` bin). ID is
+the bundle ID of the deployed boot set (`rp1.bundle=` in its cmdline.txt, from the runner's
+deploy record).
+
+- Image: UART10 after the force-boot names exactly one checked bundle, ID. This is what tells
+  the three variants apart; their telemetry can be identical.
 
 - UART0 after the force-boot: the one line `PLAT_INIT ok=1 …` (the image logs nothing else).
 - Samples: as many as asked, no loss or error, no overrun, every step of the sample time within
@@ -12,8 +21,8 @@ LOG holds `continuous/` (the runner's UART0 capture with the force-boot events, 
   1 kHz schedule (`tick += 1.millis()`, 1 MHz timer) and counts overruns; it states no jitter
   bound, so STEP_BOUND is this verifier's (HW 2026-12-08: steps 995-1000 ticks).
 - Position and duty for the variant: `base` and `outputs` 0 and 0 (no setpoint, no encoder
-  edge); `safety` a position in -1..=1 from the EN edge on the encoder's B input and
-  duty = |position|.
+  edge); `safety` a position in -1..=1 from the EN edge on the encoder's B input and, on every
+  sample, duty = |position| (`duty_mismatches=0`).
 - Status before and after the reader: PCIe Up, SCMI serving, both cores Running; shared memory
   Ready after.
 """
@@ -53,7 +62,8 @@ def check_status(f, phase):
                       f"{phase}: cores {f['proc0']} {f['proc1']}")
 
 
-def verify(variant, log):
+def verify(variant, log, bundle):
+    labverify.check_bundle(log, bundle)
     lines = [line for line in v7.booted_uart0(log) if line.strip()]
     labverify.require(len(lines) == 1 and lines[0].startswith("PLAT_INIT ok=1 "),
                       f"uart0: expected only the PLAT_INIT ok=1 line, got {lines[:3]}")
@@ -76,15 +86,18 @@ def verify(variant, log):
     labverify.require(abs(mean - PERIOD) <= MEAN_BOUND, f"samples: mean step {mean:.3f} ticks")
     positions, duties = values(s["positions"]), values(s["duties"])
     if variant == "safety":
-        labverify.require(positions <= {-1, 0, 1} and duties == {abs(p) for p in positions},
+        labverify.require(positions <= {-1, 0, 1} and duties <= {0, 1},
                           f"samples: positions {sorted(positions)} duties {sorted(duties)}")
+        labverify.require(s["duty_mismatches"] == "0",
+                          f"samples: {s['duty_mismatches']} samples with duty != |position|, "
+                          f"first {s['first_mismatch']}")
     else:
         labverify.require(positions == {0} and duties == {0},
                           f"samples: positions {sorted(positions)} duties {sorted(duties)}, want 0 and 0")
     after = marker(path, "SERVO_STATUS phase=after ")
     check_status(after, "after")
     labverify.require(after["shm"] == "Ready", f"after: shared memory {after['shm']}")
-    return (f"n={n} dt_min={low} dt_max={high} mean_step={mean:.3f} "
+    return (f"bundle={bundle} n={n} dt_min={low} dt_max={high} mean_step={mean:.3f} "
             f"positions={s['positions']} duties={s['duties']}")
 
 
@@ -92,13 +105,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("variant", choices=VARIANTS)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--bundle", required=True, help="bundle ID of the deployed boot set")
     args = parser.parse_args()
     try:
-        detail = verify(args.variant, args.log)
+        detail = verify(args.variant, args.log, args.bundle)
     except (KeyError, OSError, ValueError) as error:
-        print(f"SERVO_VERDICT variant={args.variant} result=FAIL reason={error}")
+        print(f"SERVO_TELEMETRY_VERDICT variant={args.variant} result=FAIL reason={error}")
         return 1
-    print(f"SERVO_VERDICT variant={args.variant} result=PASS {detail}")
+    print(f"SERVO_TELEMETRY_VERDICT variant={args.variant} result=PASS {detail}")
     return 0
 
 

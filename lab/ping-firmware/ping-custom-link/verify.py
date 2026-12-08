@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Verify one cold boot of `ping-custom-link` from its UART0 capture and the client outputs.
 
-usage: verify.py LOG
+usage: verify.py LOG --bundle ID
 
-LOG holds `continuous/` (the runner's UART0 capture with the force-boot events, as for
-`v7/verify.py`) and these client outputs:
+LOG holds `continuous/` (the runner's UART0 and UART10 captures with the force-boot and console
+events, as for `v7/verify.py`) and these client outputs. ID is the bundle ID of the deployed boot
+set (`rp1.bundle=` in its cmdline.txt, from the runner's deploy record); UART10 after the
+force-boot must name exactly that one checked bundle, since `ping-baseline-irq` prints the same
+lines and serves the same clients.
 
 | File | Command |
 |---|---|
@@ -18,6 +21,10 @@ LOG holds `continuous/` (the runner's UART0 capture with the force-boot events, 
 UART0 must hold the startup lines of the shared ping firmware in order (`v7/verify.py`'s
 startup-probes check: PLAT_INIT, both cores ready with `private=7`, the SPI0 and temperature
 probes, `proc0 received 42`, the first tick no earlier than 10 s), and no `terminal IRQ failed`.
+After the first client command was sent (the first `console_sendraw` event naming
+`ping-client`), UART0 must show the 1 Hz heartbeat: at least HEARTBEATS one-second steps
+(1 s ± 0.1 s by receive time, tick numbers consecutive), counted from the second tick after
+the send; the first one follows the link opening at once.
 This image has no stop command, so its TerminalRelay and the custom GPIO24 hook are not
 exercised here.
 """
@@ -43,6 +50,26 @@ CLIENTS = (
 )
 
 
+HEARTBEATS = 5
+STEP_S = (0.9, 1.1)
+
+
+def heartbeat(log):
+    sent = [e["mono"] for e in labverify.jsonl(log / "continuous/events.jsonl")
+            if e.get("kind") == "console_sendraw" and "ping-client" in e.get("text", "")]
+    labverify.require(sent, "events.jsonl: no ping-client command sent")
+    opened = round(min(sent) * 1e9)
+    ticks = [(at, int(m[1])) for at, line in labverify.timed_lines(log, "uart0", 0)
+             if at > opened for m in [re.fullmatch(r"proc0 tick (\d+)", line)] if m]
+    beats = ticks[1:]
+    steps = [(b[0] - a[0]) / 1e9 for a, b in zip(beats, beats[1:])]
+    labverify.require(len(steps) >= HEARTBEATS, f"uart0: {len(steps)} heartbeat steps after the client opened, want {HEARTBEATS}")
+    labverify.require(all(b[1] == a[1] + 1 for a, b in zip(beats, beats[1:])), "uart0: tick numbers not consecutive")
+    labverify.require(all(STEP_S[0] <= step <= STEP_S[1] for step in steps),
+                      f"uart0: heartbeat steps {min(steps):.3f}..{max(steps):.3f} s")
+    return len(steps)
+
+
 def irq_count(path):
     """Sum of the per-CPU columns of the `rp1:irq` line (four CPUs on CM5)."""
     hits = [line.split() for line in path.read_text(errors="replace").splitlines()
@@ -51,8 +78,10 @@ def irq_count(path):
     return sum(int(field) for field in hits[0][1:5])
 
 
-def verify(log):
+def verify(log, bundle):
+    labverify.check_bundle(log, bundle)
     v7.verify_uart0(log, probes=True)
+    beats = heartbeat(log)
     labverify.require(not any("terminal IRQ failed" in line for line in v7.booted_uart0(log)),
                       "uart0: terminal IRQ failed")
     for name, patterns in CLIENTS:
@@ -61,15 +90,16 @@ def verify(log):
     labverify.require(after > before, f"rp1:irq did not increase ({before} -> {after})")
     rtt = labverify.fields(next(line for line in (log / "rtt.txt").read_text().splitlines()
                                 if line.startswith("PING_RTT ")))
-    return f"rtt_p50_us={rtt['p50_us']} rtt_p99_us={rtt['p99_us']} rp1_irq={before}->{after}"
+    return f"bundle={bundle} heartbeat_steps={beats} rtt_p50_us={rtt['p50_us']} rtt_p99_us={rtt['p99_us']} rp1_irq={before}->{after}"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--bundle", required=True, help="bundle ID of the deployed boot set")
     args = parser.parse_args()
     try:
-        detail = verify(args.log)
+        detail = verify(args.log, args.bundle)
     except (KeyError, OSError, StopIteration, ValueError) as error:
         print(f"PING_CUSTOM_LINK_VERDICT result=FAIL reason={error}")
         return 1
