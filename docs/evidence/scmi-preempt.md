@@ -21,7 +21,7 @@ measured directly).
 | The traced request payload of one wrapped-mode RATE_GET per boot showed a response value, not the request | HW; cause HYP | 2026-12-08 |
 | Generator CONFIG_SET on demand, proc1 busy in shared SRAM, entry latency of a priority-7 handler made pending during IRQ57, other kernels and drivers, messages not triggered | not measured | — |
 
-**HW · 2026-12-08, two cold boots, CM5 Lite, lab image `scmi-preempt` at `3fcf40e`, Linux
+**HW · 2026-12-08, two cold boots, CM5 Lite, lab image `scmi-preempt` as of `b773716`, Linux
 6.12.75+rpt-rpi-2712.** Both boots ended `result=OK`. Every exclusion category was 0 and every
 planned target reached its count. Boot 1 holds two runs of the fixture: a short set, then the
 full set. Where the boots differ, the tables give the range. The analyser was later tightened: any
