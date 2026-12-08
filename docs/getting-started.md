@@ -8,7 +8,7 @@ At the end you have two UART logs (UART10 for the loader and Linux, UART0 for RP
 You need a CM5 Lite on an IO board, two 3.3 V serial adapters, an isolated Ethernet link (for
 TFTP/NFS) or a spare SD card, and a Debian/Ubuntu build host with sudo (§1).
 
-The commands pin template `a45681e` and HAL `85854b6`, the pair behind the hardware run in
+The commands pin template `333e82c` and HAL `24a428e`, the pair behind the hardware run in
 [Evidence](#evidence). That run booted over TFTP/NFS. The manual SD route (§5) and the
 standalone initramfs were not exercised.
 
@@ -54,7 +54,7 @@ If you need a checkout, run `git clone https://github.com/Natsu-B/rp1-hal` and e
 
 ```bash
 HAL=$(pwd -P)
-HAL_REV=85854b6b2e42af7bd038a64ac6256374b53e99f2
+HAL_REV=24a428eb0ca1b09ae86e05091dc35951d23bf4c7
 WORK=$(mktemp -d "$(dirname "$HAL")/rp1-start.XXXXXX")
 HAL_PINNED="$WORK/hal"
 git -C "$HAL" worktree add --detach "$HAL_PINNED" "$HAL_REV"
@@ -211,10 +211,14 @@ and calls `relay` once per iteration to pass newly published terminal states to 
 template logs the first failed pulse to UART0. The relay counts later failures and retries a
 failed pulse on the next call.
 
+With Nix, you can run the build commands below in the template's `nix develop` shell, which
+CI also uses. It already provides the toolchain and `cargo-rp1` at the template's HAL pin, so
+the `cargo install` command is optional there.
+
 ```bash
 TEMPLATE="$WORK/example"
 git clone https://github.com/Natsu-B/rp1-hal-example "$TEMPLATE"
-git -C "$TEMPLATE" checkout --detach a45681e41c8195779f1e9163e3890f2783d26cfb
+git -C "$TEMPLATE" checkout --detach 333e82cf4fb238d94ed881a6c68348709aaf4315
 cd "$TEMPLATE"
 cargo install --locked --git https://github.com/Natsu-B/rp1-hal \
   --rev "$HAL_REV" --root "$WORK/tools" cargo-rp1
@@ -540,21 +544,23 @@ See the [peripheral examples](../examples/peripherals/README.md),
 
 ## Evidence
 
-**HW · 2026-12-07.** One CM5 Lite boot of Raspberry Pi OS Lite arm64 (trixie) over TFTP/NFS,
-with template `a45681e` and HAL `85854b6`. Steps 1–3 and the boot set and staging commands of
-step 4 ran as written. The four SCMI modules built in step 2 were byte-identical to the modules
-already installed in the root. The rootfs and initramfs helpers were not rerun. The boot set
-used an archived NFS initramfs of the prepared root.
+**HW · 2026-12-08.** One CM5 Lite boot of Raspberry Pi OS Lite arm64 (trixie) over TFTP/NFS,
+with template `333e82c` and HAL `24a428e`. Steps 1–3 and the boot set and staging commands of
+step 4 ran as written, with the step 3 build commands in the template's `nix develop` shell.
+The four SCMI modules built in step 2 were byte-identical to the modules already installed in
+the root. The rootfs and initramfs helpers were not rerun. The boot set used an archived NFS
+initramfs of the prepared root.
 
 UART10 showed `bundle ok` with the staged ID, `note v3 ok` and `jumping to Linux at EL2`.
 UART0 showed `proc0: platform ready`, `proc1: hello` and, when the client started,
 `proc0: from proc1: 42`. The step 6 commands, run as root, showed the kernel release, an NFS
-root with `vers=3`, both SCMI lines and the six UIO names. A single client started 19 seconds
+root with `vers=3`, both SCMI lines and the six UIO names. A single client started 20 seconds
 after `proc0: platform ready`. All 10 replies matched, the client exited 0 and the all-CPU
 `rp1:irq` count rose from 0 to 1. UART0 showed no panic or fault line.
 
 The previous boot set was restored from a copy of the TFTP tree, and the client was removed
 from the root. A boot of the restored set showed a new boot ID with the original root and
 command line. Not exercised: step 5, the standalone initramfs, `prepare-rootfs.sh --restore`,
-`linux-status` on the target and UIO access by a non-root user. An earlier run of this guide
-(**HW · 2026-12-04**) used template `1682519` with HAL `ca2c519`.
+`linux-status` on the target and UIO access by a non-root user. Earlier runs of this guide used
+template `a45681e` with HAL `85854b6` (**HW · 2026-12-07**) and template `1682519` with HAL
+`ca2c519` (**HW · 2026-12-04**).
