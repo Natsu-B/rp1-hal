@@ -304,17 +304,40 @@ Stage the generated files alongside the matching stock DTB and `overlays/`. The 
 `rsync` command stages them.
 
 **STATIC** (host tests on a synthetic root; not yet run on hardware). The helper writes the
-same archive for the same inputs and lists each module it loads. **HYP.** On UART10 the
-`/init` prints `RP1_INITRAMFS_START`, then `RP1_INITRAMFS_MODULES ok` (or the modules that
-failed, each also as `RP1_INITRAMFS_INSMOD_FAIL <module>`) and `RP1_INITRAMFS_SHELL` before
-the shell prompt. Run the step 6 commands there; `findmnt /` shows `rootfs`.
+same archive for the same inputs and lists each module it loads. It refuses programs that need
+`DT_RPATH` or a library found only through `ld.so.conf` outside the loader's default
+directories, because the image has no `ld.so.cache`.
 
-**HW · 2026-12-08.** An initramfs packaged by hand with the same content booted with the
-pinned pair over TFTP without an NFS root: busybox `/init` with its libraries, the distro
-`.ko.xz` modules decompressed and loaded with `insmod` in the order above (`of_id` passed to
-`uio_pdrv_genirq`), `linux-app` and `linux-status`. UART10 showed `bundle ok`,
+**HYP.** On UART10 the `/init` prints `RP1_INITRAMFS_START`, then `RP1_INITRAMFS_MODULES ok`
+(or the modules that failed, each also as `RP1_INITRAMFS_INSMOD_FAIL <module>`) and
+`RP1_INITRAMFS_SHELL` before the shell prompt. The image has busybox only, the modules are
+already loaded, and step 6's full-root commands (`findmnt`, `modprobe`) do not apply. Check it
+from that shell instead:
+
+```sh
+grep -v '^rootfs ' /proc/mounts
+dmesg | grep -E 'scmi_mailbox_transport|SCMI Protocol'
+for d in /sys/class/uio/uio*; do
+  name=$(cat "$d/name")
+  case "$name" in rp1:*) printf '%s ' "$name"; ls -l "/dev/${d##*/}" ;; esac
+done
+grep -E '[[:space:]]rp1:irq$' /proc/interrupts
+/usr/local/bin/linux-app 10
+printf 'linux-app exit=%s\n' "$?"
+grep -E '[[:space:]]rp1:irq$' /proc/interrupts
+```
+
+Expect only `proc`, `sysfs` and `devtmpfs` besides the root, no `RP1_INITRAMFS_INSMOD_FAIL`,
+both SCMI lines, the six `rp1:*` names of step 6, 10 matching replies with
+`linux-app exit=0`, and one more `rp1:irq` interrupt. The `RP1_INITRAMFS_*` markers are
+console output, not kernel messages: check them in the UART10 log.
+
+**HW · 2026-12-08.** Before this helper existed, one initramfs assembled by hand booted with
+the pinned pair over TFTP without an NFS root. It held busybox as `/init` with its libraries,
+the distro `.ko.xz` modules decompressed and loaded with `insmod` in the order above (`of_id`
+passed to `uio_pdrv_genirq`), `linux-app` and `linux-status`. UART10 showed `bundle ok`,
 `Run /init as init process` and both SCMI lines. `linux-app 10` returned 10 matching replies
-and exited 0. That run did not use the helper.
+and exited 0. This result belongs to that hand-assembled image, not to the helper.
 
 ## 4. Network boot with TFTP/NFS
 
@@ -366,7 +389,10 @@ saves the TFTP tree and the root paths it manages before changing the root. It v
 and reuses that backup on retries. Keep `WORK` outside both trees and use a new one for
 each experiment. Root preparation configures NFS, UIO and root autologin on UART10. With `UIO_RULES` it
 also installs the firmware build's udev rules as `/etc/udev/rules.d/70-rp1.rules` and adds the
-group they name to the root's `etc/group` and `etc/gshadow` if it is missing. To let an
+group they name to the root's `etc/group` (and `etc/gshadow` if the root has one) if it is
+missing. It checks the account files and the group ID range before it writes anything, and
+the backup records the rules, group and user, so a later run with other values needs
+`--restore` first. To let an
 existing account of the root use the RP1 nodes, also pass `UIO_USER=<user>`; for an account
 the root does not have, the helper prints the `usermod` command to run on the CM5. Leave
 both out to keep root-only access. **STATIC** (host tests; not yet run on hardware).
@@ -622,9 +648,12 @@ the same directories. The helper checks the backup first, then verifies the rest
 TFTP tree and the saved root paths. It removes files it added, such as a new `linux-app`.
 It restores the content, modes, owners and times of the saved paths. It does not restore the
 modification times of their parent directories (**HW · 2026-12-08**, on a copy of the root).
-With `UIO_RULES` it also removes the installed rules and returns `etc/group` and
-`etc/gshadow` to their saved content, which removes the group it added. Account changes
-made on the CM5 after preparation are undone with them (**STATIC**, host tests).
+With `UIO_RULES` it also returns exactly `etc/group`, `etc/gshadow`,
+`etc/udev/rules.d/70-rp1.rules` and the helper's staging names `etc/.group.rp1-new` and
+`etc/.gshadow.rp1-new` to their saved state: a file that existed (a previous rules file
+included) comes back, and one that did not is removed. That removes the group it added.
+Changes the CM5 made to these paths after preparation are lost; other account files such as
+`etc/passwd` stay as they are (**STATIC**, host tests).
 
 ```bash
 sudo env ROOTFS="$ROOTFS" TFTP_DIR="$TFTP_DIR" BACKUP_DIR="$BACKUP_DIR" \
@@ -660,13 +689,15 @@ The previous boot set was restored from a copy of the TFTP tree, and the client 
 from the root. A boot of the restored set showed a new boot ID with the original root and
 command line.
 
-**HW · 2026-12-08** (same pair). A second run ran the rootfs helper and then the initramfs
-helper on an offline hard-link copy of the prepared root. It booted the new NFS initramfs
+**HW · 2026-12-08** (same pair). A second run ran the rootfs helper (without the later
+`UIO_RULES` option) and then the initramfs helper on an offline hard-link copy of the prepared
+root. It booted the new NFS initramfs
 over TFTP/NFS. `linux-status` on the target reported `pcie=Up`, `scmi=Serving` and both
 cores `Running`, as root and as a non-root user. Without the generated `70-rp1.rules` that
 user got `Permission denied`. With the rules installed, the `rp1` group created and the user
-added to it, the user ran `linux-app 10` with 10 matching replies and exit 0. A standalone
-busybox initramfs, packaged by hand as in step 3 and bundled with `scripts/bundle.sh`,
+added to it by hand on the CM5, the user ran `linux-app 10` with 10 matching replies and exit 0. A standalone
+busybox initramfs, assembled by hand before the standalone helper existed and bundled with
+`scripts/bundle.sh`,
 booted over TFTP without an NFS root. `linux-app 10` there also returned 10 matching
 replies. `prepare-rootfs.sh --restore` restored the TFTP tree and the saved root paths of
 the copy, and the restored set booted again.
