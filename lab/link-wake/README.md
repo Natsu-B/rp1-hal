@@ -20,6 +20,12 @@ terminal command through the existing status block.
 | `0x24` | proc0 command |
 | `0x28` | proc1 command |
 | `0x2c` | Vector state (0 starting, 1 low and ready, 2 a source check or pulse failed) |
+| `0x34` | proc1 completion: the command word's bits 8..32, then what proc1 did in bits 0..8 |
+
+A command word holds the command in bits 0..8; the host may put a sequence number above it.
+Proc1 writes its completion word after the pulse attempt (and, for a stop, before it parks):
+1 `pulse_terminals` returned `Ok(true)`, 2 command 4's test pulse returned `Ok`, 3 nothing to
+pulse, 4 a check or pulse failed, 5 PCIe was not up.
 
 Commands 1, 2 and 3 select stop, panic and UsageFault. Command 4 asks proc1
 for a test pulse without a terminal transition. Proc1 scans terminal SRAM
