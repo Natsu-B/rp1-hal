@@ -175,13 +175,14 @@ ISRAM の外へ出る呼び出しである。
 - その他の PC への書き込み
 - 既約でない制御フロー
 - 命令の途中への分岐
+- データへ流れ込むコード
 - ISRAM の関数の先頭以外への呼び出し・分岐・ベクタ（共有 SRAM のコードからのものを含む）
 - ISRAM の関数間の末尾呼び出しの循環
 - 毎回実行される呼び出しを通じた再帰
 
 #### hot exit の上限
 
-- `--hot-exits <n>`: hot exit が `n` 個を超える像を拒否し、超えた hot exit を列挙する（STATIC）。
+- `--hot-exits <n>`: hot exit が `n` 個を超える像を拒否し、その像の hot exit をすべて列挙する（STATIC）。
 - `--budget` の行の `hot_exits`: 上限として数を並べて表示し、超えたら失敗する。`resident_calls` と違い、警告ではない（STATIC）。
 - `hot_exits` が無い行は表示だけで、判定しない（STATIC）。
 - CI は全行で `--hot-exits 0` を渡す。
