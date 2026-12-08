@@ -3,9 +3,9 @@
 STATIC
 
 - **STATIC.** Fix: the link IRQ round trip regressed when the terminal relay moved out of
-  ISRAM. In an earlier ping-baseline-irq experiment (HW), the pooled p50 was 15.41 µs with the
-  relay fetched from shared SRAM and 12.83 µs with it inlined; the slow image alternated between
-  two modes, 12.85 and 15.96 µs. The round trip of this change is not yet measured.
+  ISRAM. HW 2026-12-08, ping-baseline-irq: p50/p99 12.83/13.28 µs with this change, 15.44/16.28 µs
+  before it; the slow image alternated sample by sample between two modes, 12.85 and 15.96 µs.
+  The dual-core example's `PING_RTT` p99 went from 16 µs to 13 µs in every boot.
   `VectorOwner::pulse_terminals`, `TerminalRelay::relay` and their status read are now always
   inlined, so while nothing new was published, which is every ordinary iteration, the
   check runs where its caller runs: in ISRAM in an `#[isram]` service loop, with or without
