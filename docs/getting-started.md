@@ -8,8 +8,9 @@ At the end you have two UART logs (UART10 for the loader and Linux, UART0 for RP
 You need a CM5 Lite on an IO board, two 3.3 V serial adapters, an isolated Ethernet link (for
 TFTP/NFS) or a spare SD card, and a Debian/Ubuntu build host with sudo (§1).
 
-The commands pin template `f4c4ed9` and HAL `2d1e74d`. The hardware runs in
-[Evidence](#evidence) used template `beaef84` with HAL `ee7a50b` and, for the helpers,
+The commands pin template `f4c4ed9` and HAL `2d1e74d`, the pair behind the latest hardware
+run in [Evidence](#evidence) (**HW · 2026-12-08**). Earlier runs used template `beaef84` with
+HAL `ee7a50b` and, for the helpers,
 template `67d2b79` (crates at `ee7a50b`) with `cargo-rp1` and the lab helpers at `2d1e74d`.
 **STATIC.** `2d1e74d` has the same HAL crate sources as `ee7a50b`; the helper runs used the
 `cargo-rp1` and helper files of `2d1e74d` from a commit made before a rebase. The re-pinned template image has the same sizes and the same
@@ -221,8 +222,8 @@ failed pulse on the next call.
 With Nix, you can run the build commands below in the template's `nix develop` shell, which
 CI also uses. It already provides the toolchain and `cargo-rp1` at the template's HAL pin, so
 the `cargo install` command is optional there. With template `f4c4ed9` that `cargo-rp1` prints
-the `udev rules for group` line below (**STATIC**, run on the build host, not in a hardware
-run). With a template pinned before that line existed, run the `cargo install` command too;
+the `udev rules for group` line below (**HW · 2026-12-08**, without the `cargo install`
+command). With a template pinned before that line existed, run the `cargo install` command too;
 otherwise `UIO_RULES` stays empty and `test -f` fails.
 
 ```bash
@@ -276,7 +277,8 @@ cargo rp1 check "$RP1_ELF" --dtb "$WORK/nfs-board.dtb" \
 `cargo rp1 build` ends with a line `udev rules for group rp1: <path>`. It names the udev
 rules that the firmware build generated for the declaration's `uio_group` (default `rp1`).
 `UIO_RULES` keeps that path for step 4 and step 6. **HW · 2026-12-08** (`cargo-rp1` at
-`2d1e74d` from the `cargo install` command). The line named
+`2d1e74d`, from the `cargo install` command and from the `nix develop` shell of template
+`f4c4ed9`). The line named
 `…/thumbv7m-none-eabi/release/build/firmware/<hash>/out/70-rp1.rules`. The rootfs helper
 installed that file unchanged, and it applied at boot.
 
@@ -742,8 +744,16 @@ before; only parent directory times differed. The standalone initramfs helper's 
 from the root an earlier `prepare-rootfs.sh` run had prepared, booted over TFTP without an
 NFS root, printed its markers in order, and `linux-app 10` returned 10 matching replies.
 
-Not exercised: step 5, `linux-status` during a client session or after a panic, the
-pinned template `f4c4ed9` on hardware, and the helpers' refusals (host tests only,
-**STATIC**). Earlier runs of this guide used
+**HW · 2026-12-08** (template `f4c4ed9`, HAL `2d1e74d`, as written; Nix route without
+`cargo install`). `cargo rp1 build` printed the rules line. The rootfs helper ran with
+`UIO_RULES` and `UIO_USER=pi` on the exported root, taken offline, and added `rp1:x:984:pi`.
+After an NFS boot, UART10 showed `bundle ok` and `jumping to Linux at EL2`, and UART0 showed
+`proc0: platform ready`, `proc1: hello` and `proc0: from proc1: 42`. The RP1 nodes were
+`root rp1`. `pi` ran `linux-status` (exit 0) and `linux-app 10` (10 matching replies, exit 0,
+one more `rp1:irq` interrupt). `--restore` left the account files identical apart from the
+modification time of the `etc/udev/rules.d` directory.
+
+Not exercised: step 5, `linux-status` during a client session or after a panic, and
+the helpers' refusals (host tests only, **STATIC**). Earlier runs of this guide used
 template `333e82c` with HAL `24a428e` (**HW · 2026-12-08**), template `a45681e` with HAL
 `85854b6` (**HW · 2026-12-07**) and template `1682519` with HAL `ca2c519` (**HW · 2026-12-04**).
