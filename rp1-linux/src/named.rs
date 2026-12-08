@@ -286,7 +286,12 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
         }
         let mut ticket = self.rx.ticket.take().ok_or(Error::Unsupported)?;
         let result = self.wait_armed_reply(wake, &mut ticket, index, end);
-        let cancel = ticket.cancel();
+        // A reply taken before the arm was checked against the header right after the pop.
+        let cancel = if ticket.is_armed() {
+            ticket.cancel().map(drop)
+        } else {
+            Ok(())
+        };
         self.rx.ticket = Some(ticket);
         result.and_then(|reply| {
             cancel?;
