@@ -15,8 +15,8 @@
 [dual-core]
 package = "dual-core"
 declaration_sha256 = "2c54c3e976d41d05d045a03ceaa29e55dbd54d063312e2189a9b80b2eeaf9385"
-image = 33144
-isram = 5016
+image = 33072
+isram = 4808
 dsram = 3176
 link_page = 1024
 owns = ["UART0"]
