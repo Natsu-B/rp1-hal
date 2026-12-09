@@ -10,6 +10,21 @@ use std::{
     time::Duration,
 };
 
+thread_local! {
+    /// How far this thread's deadline clock is ahead of `Instant::now()`.
+    static CLOCK_AHEAD: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// The deadline clock of `WaitSet` in tests: real time, plus what [`advance_clock`] added.
+pub(super) fn now() -> Instant {
+    Instant::now() + CLOCK_AHEAD.with(std::cell::Cell::get)
+}
+
+/// Move this thread's deadline clock forward by `by`: a deadline passes without a sleep.
+fn advance_clock(by: Duration) {
+    CLOCK_AHEAD.with(|ahead| ahead.set(ahead.get() + by));
+}
+
 struct Rig {
     session: Rc<Session>,
     peer: UnixStream,
@@ -1140,12 +1155,13 @@ fn a_deadline_crossed_while_arming_takes_the_final_scan() {
         } = Rig::new();
         let data = rx._map.clone();
         let link = session.link.clone();
-        let end = Instant::now() + Duration::from_millis(30);
+        // Far enough that no scheduling delay reaches it; the hook moves the clock past it.
+        let end = now() + Duration::from_secs(3600);
         let mut writer = peer.try_clone().unwrap();
         let mut wrapped = ArmPastDeadline {
             rx: &mut rx,
             after_arm: Some(Box::new(move || {
-                std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                advance_clock(end.saturating_duration_since(now()));
                 if case == Quiet {
                     return;
                 }

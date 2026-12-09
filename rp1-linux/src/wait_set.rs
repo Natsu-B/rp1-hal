@@ -174,7 +174,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
             self.check()?;
             return Ok(WaitState::Ready(index));
         }
-        if end.is_some_and(|end| Instant::now() >= end) {
+        if end.is_some_and(|end| now() >= end) {
             return self
                 .scan(false)?
                 .map(WaitState::Ready)
@@ -210,7 +210,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     /// where the wait reports it), and nothing as `Timeout`, never `Armed`. A scan that starts
     /// before the deadline is an ordinary one, even if it ends after it.
     fn armed_scan(&mut self, armed: Armed) -> Result<WaitState> {
-        if armed.end.is_some_and(|end| Instant::now() >= end) {
+        if armed.end.is_some_and(|end| now() >= end) {
             return self.dispatch_inner(0, armed);
         }
         Ok(self.scan(false)?.map_or(WaitState::Armed, WaitState::Ready))
@@ -245,7 +245,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
 
     fn dispatch_inner(&mut self, revents: libc::c_short, armed: Armed) -> Result<WaitState> {
         let woke = self.intake(revents)?;
-        let expired = armed.end.is_some_and(|end| Instant::now() >= end);
+        let expired = armed.end.is_some_and(|end| now() >= end);
         if woke || expired {
             for ep in self.endpoints.iter_mut() {
                 let stats = ep.stats();
@@ -434,6 +434,15 @@ impl Drop for WaitSet<'_, '_> {
         let _ = self.cancel();
     }
 }
+
+/// The clock of the deadline checks. Tests move it forward instead of sleeping.
+#[cfg(not(test))]
+fn now() -> Instant {
+    Instant::now()
+}
+
+#[cfg(test)]
+use tests::now;
 
 #[cfg(test)]
 mod tests;
