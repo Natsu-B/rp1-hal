@@ -2,6 +2,13 @@
 
 STATIC
 
+- **STATIC.** Fix: on Linux, an IRQ RPC `call` without `RPC_REPLY_WAKE` published the request
+  and rang RP1 before it found that another wait (an external `WaitSet`) held the session's
+  listener, and then returned `Busy`: RP1 ran a request reported as not sent, and a retry ran
+  it twice. Both IRQ paths now claim the listener before publishing, so a live call returns
+  `Busy` and sends nothing; an expired call still returns `Timeout` first. Host test; not
+  produced on hardware.
+
 - **STATIC.** Fix: on Linux, a direct IRQ RPC `call` that found the link down or RP1
   restarted while its reply ticket was armed still cancelled the ticket, writing and reading
   back BAR2 after the disconnect was known. A call that ends in `PeerDown(LinkDown)`,

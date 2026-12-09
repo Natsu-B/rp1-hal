@@ -308,6 +308,13 @@ mod direct {
         }
 
         fn open(&self) -> Result<Client<u32, u32>> {
+            let (client, direct) = self.open_any()?;
+            assert!(direct);
+            Ok(client)
+        }
+
+        /// The client, and whether it is direct (`RPC_REPLY_WAKE` negotiated).
+        fn open_any(&self) -> Result<(Client<u32, u32>, bool)> {
             let (Channel { tx, rx }, depth, direct) =
                 fake_doorbell::with_page(self.page.clone(), || {
                     self.rig.fw.open_pair("ping", true, |region| {
@@ -318,8 +325,7 @@ mod direct {
                         })
                     })
                 })?;
-            assert!(direct);
-            Client::new(tx, rx, depth, direct)
+            Ok((Client::new(tx, rx, depth, direct)?, direct))
         }
 
         fn hook(
@@ -461,6 +467,49 @@ mod direct {
             head,
             "published a request"
         );
+    }
+
+    /// A live call on either IRQ path, direct or with an RX ticket (`RPC_REPLY_WAKE` not
+    /// negotiated), returns `Busy` while another wait holds the listener, and publishes nothing:
+    /// a request reported as `Busy` must not reach RP1, or a retry would run it twice.
+    #[test]
+    fn a_held_listener_makes_a_live_call_busy_before_it_publishes() {
+        use rp1_proto::wake::RPC_REPLY_WAKE;
+        for caps in [IRQ_RPC_CAPS, IRQ_RPC_CAPS & !RPC_REPLY_WAKE] {
+            let direct = Direct::with_caps(caps);
+            let (mut client, is_direct) = direct.open_any().unwrap();
+            assert_eq!(is_direct, caps & RPC_REPLY_WAKE != 0);
+            // RP1 waits for requests (an RX ticket for the request writer to publish) and
+            // answers whatever reaches it.
+            direct.rig.down.write(RX_WAIT, 1);
+            direct.hook(|_, _, _, requests, replies| {
+                while let Some((value, _)) = requests.pop_request().unwrap() {
+                    replies.push(&value).unwrap();
+                }
+            });
+            let session = direct.rig.fw.session().unwrap();
+            let head = direct.link().read(DOWN + shm::HEAD);
+            {
+                // An external `WaitSet::prepare` on another endpoint of the session holds it.
+                let _held = session.wake.claim_listener().unwrap();
+                let result = client.call(&7, BUDGET);
+                assert!(matches!(result, Err(Error::Busy)), "{caps:#x}: {result:?}");
+                assert_eq!(
+                    direct.link().read(DOWN + shm::HEAD),
+                    head,
+                    "{caps:#x}: published a request reported as Busy"
+                );
+                assert!(matches!(
+                    client.call_until(&7, Instant::now()),
+                    Err(Error::Timeout)
+                ));
+                assert_eq!(direct.link().read(DOWN + shm::HEAD), head);
+            }
+            // Once the listener is free the retry runs the request once.
+            assert_eq!(client.call(&8, BUDGET).unwrap(), 8, "{caps:#x}");
+            fake_doorbell::clear_hook();
+            assert_eq!(client.rx.tail(), head.wrapping_add(1));
+        }
     }
 
     #[test]

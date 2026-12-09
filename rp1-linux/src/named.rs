@@ -227,20 +227,33 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
     /// is present at the deadline, return it even if the IRQ count is delayed.
     /// After a deadline or on a shared vector, one late count may wake the
     /// next wait once with no data.
+    ///
+    /// On IRQ rings the reply wait needs the session's listener: while another wait holds it
+    /// (an external [`WaitSet`](crate::WaitSet)), a live call returns `Busy` and publishes
+    /// nothing, so a retry cannot run the request twice.
     pub fn call_until(&mut self, request: &Req, end: Instant) -> Result<Rep> {
-        if self.request_wake.is_some() {
-            let session = self.rx.session.clone();
-            let wake = &session.wake;
-            // An expired call is a timeout, whoever holds the listener. A claimed listener
-            // leaves the check to `publish`, so the live path reads the clock no extra time.
-            let _listener = match wake.claim_listener() {
+        let session = self.rx.session.clone();
+        let wake = &session.wake;
+        // Claim the listener before publishing: a request that reached RP1 must not be
+        // reported as `Busy`. An expired call is a timeout, whoever holds the listener. A
+        // claimed listener leaves the check to `publish`, so the live path reads the clock no
+        // extra time.
+        let irq = self.request_wake.is_some() || self.rx.ticket.is_some();
+        let listener = if irq {
+            Some(match wake.claim_listener() {
                 Err(Error::Busy) if Instant::now() >= end => return Err(Error::Timeout),
                 listener => listener?,
-            };
-            let index = self.publish(request, Some(end))?;
+            })
+        } else {
+            None
+        };
+        let index = self.publish(request, Some(end))?;
+        if self.request_wake.is_some() {
             return self.wait_requested_reply(wake, index, end);
         }
-        let index = self.publish(request, Some(end))?;
+        // The RX-ticket wait claims the listener itself. The session is confined to this
+        // thread, so no other wait can take it in between.
+        drop(listener);
         self.wait_reply(index, end)
     }
 

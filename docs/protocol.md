@@ -220,6 +220,9 @@ Linux の `Client`:
 
 - `call(req, timeout)` / `call_until(req, end)`: 締切は送信と受信に共通。締切を過ぎていれば何も送らずに `Timeout`
   （listener を他の待機が持っていても `Busy` より先）。
+  IRQ の call（`RPC_REPLY_WAKE` の直接 RPC と、未合意時の RX ticket の待ちの両方）は、listener を他の待機
+  （外部の `WaitSet` など）が持っていれば、要求を送らずに `Busy` を返す。送った要求を `Busy` と報告すると、
+  RP1 はその要求を実行し、呼び手の再試行で同じ要求が 2 回実行されるため（STATIC、ホスト試験）。
   返信を待たずに 1 件送るのは `post(req)`（空きが無ければ `Busy`）。
 - `call_until(req, end)`: 絶対期限。期限時に返信が見えていれば、IRQ の count が届いていなくても返す（`NotifyLost` は返さない）。
 - 後続の call は期限切れの応答を回収して捨てる。期限切れの要求も処理されることがあるため、自動で再送しない。
