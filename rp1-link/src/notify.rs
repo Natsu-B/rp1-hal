@@ -89,6 +89,14 @@ pub(crate) mod sealed {
         /// [`Lost`] if the session no longer validates.
         fn wake<T: Message>(&mut self, _: Token, ring: &mut shm::RingTx<T>) -> Result<bool, Lost>;
 
+        /// [`Self::wake`] for a serving loop's reply: a lost session only skips the wake. The
+        /// loop checks the session again before it takes another request and returns
+        /// [`Error::LinkLost`] there, so a reply does not carry the result.
+        #[inline(always)]
+        fn wake_reply<T: Message>(&mut self, token: Token, ring: &mut shm::RingTx<T>) {
+            let _ = self.wake(token, ring);
+        }
+
         /// `sent`, after waking the reader of `ring`, unless the wake finds the session gone.
         /// One call for the send paths, so that each send site only returns its result.
         #[inline(always)]
@@ -514,6 +522,8 @@ impl sealed::Notify for HostIrq {
         self.publisher.check_live().map_err(|_| Error::LinkLost)
     }
 
+    // Not inlined: a reply site that ignores the result (`wake_reply`) is then one call.
+    #[inline(never)]
     fn wake<T: Message>(
         &mut self,
         _: sealed::Token,

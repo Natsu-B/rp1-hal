@@ -37,6 +37,9 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
     /// `WaitError::Link(Error::ReplyFailed)` once its timer was admitted and the scan reaches
     /// this server; an expired deadline, an unavailable alarm or an earlier endpoint's error is
     /// returned first. An idle server with a full reply ring also rearms request notification.
+    /// A session lost only at a reply's wake does not fail that reply: it stays published
+    /// without a pulse, and the next session check (this call's rearm, or the next `serve`)
+    /// returns [`Error::LinkLost`].
     pub fn serve(
         &mut self,
         max: u32,

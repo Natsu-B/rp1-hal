@@ -47,9 +47,14 @@ impl<T: Message, N: Notify> RingTx<T, N> {
     /// already be published and the reader may see it, so delivery is unknown.
     #[inline(always)]
     pub fn send(&mut self, value: &T) -> Result<(), Error> {
-        self.send_reply(value, None)
+        self.notify.check(Token(()))?;
+        let sent = self.ring.push(value);
+        self.notify.wake_after(Token(()), &mut self.ring, sent)
     }
 
+    /// A serving loop's reply (`Server::serve`, `Channel::respond`): [`Self::send`] unless the
+    /// host asked for the wake (`requested_wake`), and a session lost at the wake is not
+    /// returned here. The loop checks the session again before it takes another request.
     #[inline(always)]
     pub(crate) fn send_reply(
         &mut self,
@@ -59,7 +64,7 @@ impl<T: Message, N: Notify> RingTx<T, N> {
         self.notify.check(Token(()))?;
         let sent = self.ring.push(value);
         if requested_wake.is_none() {
-            return self.notify.wake_after(Token(()), &mut self.ring, sent);
+            self.notify.wake_reply(Token(()), &mut self.ring);
         }
         sent
     }
@@ -821,6 +826,51 @@ mod tests {
             Err(Error::ReplyFailed)
         );
         assert_eq!(requests.free(), DEPTH - 1);
+    }
+
+    /// A serving loop's reply does not return a session lost at its wake: the reply is
+    /// published without a pulse, and the loop's next session check returns `LinkLost`
+    /// before another request is taken.
+    #[test]
+    fn a_session_lost_at_a_reply_wake_reaches_the_next_call() {
+        for channel in [false, true] {
+            ready();
+            let mut down = Memory::new();
+            let mut up = Memory::new();
+            up.set_waiting(1);
+            let mut requests = down.linux_tx();
+            requests.push_slice(&[[1; 4], [2; 4]]);
+            let lose = |v| {
+                fake::set_after_reads(STATUS, 1, link::SHM_WINDOW_LOST);
+                v
+            };
+            let (first, second) = if channel {
+                let mut channel = crate::generated::channel(up.irq_tx(), down.irq_rx());
+                fake::take();
+                let first = channel.respond(1, lose);
+                (
+                    first,
+                    channel.respond(1, |_| panic!("served after the loss")),
+                )
+            } else {
+                let mut server = crate::Server::new(up.irq_tx(), down.irq_rx());
+                fake::take();
+                let first = server.serve(1, lose);
+                (first, server.serve(1, |_| panic!("served after the loss")))
+            };
+            // The call that published the reply finds the loss at its own later check (the
+            // request ring's rearm), or the next call does at entry.
+            let lost = Err(Error::LinkLost);
+            assert!(
+                first == lost || (first.is_ok() && second == lost),
+                "channel {channel}: {first:?}, then {second:?}"
+            );
+            assert_eq!(writes(), [], "channel {channel} pulsed");
+            assert_eq!(requests.free(), DEPTH - 1, "channel {channel}");
+            // The reply was published before the wake; read it back with the window restored.
+            fake::set(STATUS, link::SHM_READY);
+            assert_eq!(up.rx(Poll).recv(), Ok(Some([1; 4])), "channel {channel}");
+        }
     }
 
     #[test]
