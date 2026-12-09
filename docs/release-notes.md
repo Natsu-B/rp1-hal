@@ -2,6 +2,14 @@
 
 STATIC
 
+- **STATIC.** Fix: on Linux, a direct IRQ RPC `call` that found the link down or RP1
+  restarted while its reply ticket was armed still cancelled the ticket, writing and reading
+  back BAR2 after the disconnect was known. A call that ends in `PeerDown(LinkDown)`,
+  `PeerDown(Restarted)` or `PeerDown(Supervisor)` now leaves the ticket alone (the next open
+  retires the arm), and a call that ends in another error checks the window before it cancels;
+  it still returns its own error. A reply or a timeout cancels as before. Host tests; not
+  produced on hardware.
+
 - **STATIC; HW · 2026-12-09 for the gates, the round trip and the Linux re-arm.** Fix: an IRQ
   receive wait could sleep to its deadline with data waiting. A publication whose data the waiter did not see (RP1's `send_slice(&[])` or `flush()` on an
   empty ring, or an overwrite `head` read mid-wrap) spent the waiter's ticket, and the next

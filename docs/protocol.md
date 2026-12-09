@@ -399,6 +399,11 @@ arm より先に返信を公開した場合にもこの確認を起こす。Linu
 ticket を確認して返信を取得する。期限時には count がなくても返信を取得できる。
 期限切れの後や shared vector 上では、遅れて届いた count が次の待機をデータなしで一度だけ起こす場合がある。
 通知できる owner は終端状態も同じ vector で伝える。Linux は起床時と期限時に検証する。
+arm した reply ticket の取消し（`arm + 1`）は BAR2 への書き込みなので、窓が生きているときだけ行う。
+返信か `Timeout` で終わる呼出しは、直前の窓・ヘッダー・コアの確認の後なのでそのまま取り消す。その確認で
+切断・再起動（`PeerDown(LinkDown)`・`Restarted`・`Supervisor`）が分かったら取り消さない（BAR2 が無いか、
+その語は次の boot のもの）。残った arm は次の open が取り消す（§3.3 の再 open）。それ以外の誤り（壊れた返信など）で
+終わる呼出しは、先に窓を確かめ、失われていれば取り消さずにその誤りを返す（STATIC、ホスト試験）。
 
 往復時間の内訳と、返信を取得する位置による約 3.1 µs の段差は [Link RPC round-trip evidence](evidence/link-rtt.md) にまとめている。
 

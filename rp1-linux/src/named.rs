@@ -1,6 +1,6 @@
 use crate::{
-    Error, Firmware, Mapping, Message, Note, PairFault, Result, RingRx, RingTx, ShmKind, ShmRegion,
-    check_type, find_region,
+    Error, Firmware, Mapping, Message, Note, PairFault, PeerDown, Result, RingRx, RingTx, ShmKind,
+    ShmRegion, check_type, find_region,
     link_wake::WakeSession,
     notify::{Doorbell, listener::poll_until},
     proto,
@@ -295,7 +295,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
         let result = self.wait_armed_reply(wake, &mut ticket, index, end);
         // A reply taken before the arm was checked against the header right after the pop.
         let cancel = if ticket.is_armed() {
-            ticket.cancel().map(drop)
+            self.cancel_checked(wake, &mut ticket, &result)
         } else {
             Ok(())
         };
@@ -304,6 +304,35 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
             cancel?;
             Ok(reply)
         })
+    }
+
+    /// Cancel the armed reply ticket after `result`, touching BAR2 only on a live window.
+    /// A reply or a timeout comes right after the wait's checks of window, header and cores.
+    /// A disconnect or restart found by those checks skips the cancel: BAR2 may be gone, or
+    /// the word may belong to the next boot, and a reopen retires the arm. Any other error
+    /// checks the window first, and leaves the ticket alone if it is gone; the call still
+    /// returns its own error.
+    fn cancel_checked(
+        &self,
+        wake: &WakeSession,
+        ticket: &mut crate::link_wake::Ticket<proto::wake::Session>,
+        result: &Result<Rep>,
+    ) -> Result<()> {
+        match result {
+            Ok(_) | Err(Error::Timeout) => {}
+            Err(Error::PeerDown(
+                PeerDown::LinkDown | PeerDown::Restarted | PeerDown::Supervisor,
+            )) => {
+                return Ok(());
+            }
+            Err(_) => {
+                if self.check_requested_window(wake).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        ticket.cancel()?;
+        Ok(())
     }
 
     fn wait_armed_reply(

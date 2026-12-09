@@ -632,6 +632,43 @@ mod direct {
         assert_eq!(client.rx.tail(), 5);
     }
 
+    /// A disconnect or restart confirmed while the reply ticket is armed ends the call without
+    /// cancelling the ticket: BAR2 may be gone, or its words may belong to the next boot. A
+    /// reopen retires the arm.
+    #[test]
+    fn a_confirmed_disconnect_leaves_the_armed_reply_ticket_alone() {
+        for (window_lost, error) in [(true, "PeerDown(LinkDown)"), (false, "PeerDown(Restarted)")] {
+            let direct = Direct::new();
+            let mut client = direct.open().unwrap();
+            let armed = Rc::new(std::cell::Cell::new(0));
+            let seen = armed.clone();
+            direct.hook(move |link, _, _, requests, _| {
+                let ticket = link.read(UP + RX_WAIT);
+                if ticket & 1 == 0 {
+                    assert_eq!(requests.pop_request(), Ok(Some((7, true))));
+                    return;
+                }
+                seen.set(ticket);
+                if window_lost {
+                    link.write(link::SHM_STATUS, link::SHM_WINDOW_LOST);
+                } else {
+                    link.write(status::EPOCH, 4);
+                }
+            });
+            // The session check of `Firmware::session` fails after the call.
+            let link = direct.link();
+            let result = client.call(&7, BUDGET);
+            fake_doorbell::clear_hook();
+            assert_eq!(format!("{:?}", result.unwrap_err()), error);
+            assert_eq!(armed.get() & 1, 1);
+            assert_eq!(
+                link.read(UP + RX_WAIT),
+                armed.get(),
+                "cancelled the ticket after {error}"
+            );
+        }
+    }
+
     #[test]
     fn direct_client_reopen_forces_pending_request_after_validating_generation() {
         let direct = Direct::new();
@@ -948,6 +985,52 @@ mod direct {
             );
             let stats = client.wait_stats();
             assert_eq!((stats.sleeps, stats.woken), (1, 1));
+        }
+
+        /// An armed call that fails on its own (here a corrupt reply) checks the window again
+        /// before it cancels the ticket. The window is lost after the wake's checks passed:
+        /// the call returns its own error and leaves the ticket alone.
+        #[test]
+        fn a_failed_armed_call_checks_the_window_before_cancelling() {
+            let direct = Direct::new();
+            let mut client = direct.open().unwrap();
+            let armed = Rc::new(Cell::new(0));
+            let seen = armed.clone();
+            let up_data = direct.rig.up.clone();
+            direct.hook(move |link, up, irq, requests, replies| {
+                let ticket = link.read(UP + RX_WAIT);
+                if ticket & 1 == 0 {
+                    assert_eq!(requests.pop_request(), Ok(Some((7, true))));
+                    return;
+                }
+                seen.set(ticket);
+                replies.push(&7).unwrap();
+                // A sequence number no writer produces for index 0.
+                up_data.write(shm::CONTROL_SIZE, 5);
+                up.write(RX_SEQ, ticket);
+                irq.pulse();
+            });
+            // The window goes at the core check after the wake (the only one after the
+            // second doorbell).
+            let (link, page) = (direct.link(), direct.page.ptr() as usize);
+            let core1 = status::BLOCKS[1] + status::STATE;
+            let mut doorbells = 0;
+            let hook = Box::new(move |(base, op, offset): trace::Access| {
+                if (base, op, offset) == (page, Op::Write, DOORBELL) {
+                    doorbells += 1;
+                }
+                if doorbells == 2 && (op, offset) == (Op::Read, core1) && base != page {
+                    link.write(link::SHM_STATUS, link::SHM_WINDOW_LOST);
+                }
+            });
+            let rx = direct.link();
+            let (result, _) = traced_call(&direct, &mut client, Some(hook));
+            assert!(
+                matches!(result, Err(Error::Shm(shm::Error::Corrupt))),
+                "{result:?}"
+            );
+            assert_eq!(armed.get() & 1, 1);
+            assert_eq!(rx.read(UP + RX_WAIT), armed.get());
         }
     }
 }
