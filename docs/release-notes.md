@@ -53,9 +53,11 @@ STATIC
   too small. A reader a full lap behind could then return a message of the next lap as an
   old index, and later return it again at its real index. The reader (RP1's
   `rp1_proto::shm::RingRx` and Linux's `RingRx`) now reads `head_hi` again after `head` and
-  samples once more if it changed. Reading both words between the writer's two stores is
-  still undetectable without a wire change (protocol.md §2.3). Host test over every
-  interleaving; not produced on hardware.
+  samples once more if it changed. A sample whose low-word read sees the wrapped `head` while
+  its second `head_hi` read still precedes the writer's `head_hi` store is still undetectable
+  without a wire change; a reader a full lap behind can then still deliver a message twice
+  (protocol.md §2.3). Host test over every interleaving of two pushes across the wrap with
+  every load of one `pop`, retries included, from logical tail 0; not produced on hardware.
 
 - **STATIC; HW · 2026-12-09 for the gates, the round trip and the Linux re-arm.** Fix: an IRQ
   receive wait could sleep to its deadline with data waiting. A publication whose data the waiter did not see (RP1's `send_slice(&[])` or `flush()` on an

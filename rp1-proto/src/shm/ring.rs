@@ -389,10 +389,11 @@ impl<T: Message> RingRx<T> {
     }
     /// The 64-bit `head`, if `head_hi` is the same before and after the low word. `head_hi`
     /// is read first: it is stored after `head`, so a new `head_hi` implies a new `head`. The
-    /// second `head_hi` rejects an old `head_hi` paired with a `head` from after the wrap. The
-    /// remaining torn sample, both loads between the writer's `head` and `head_hi` stores, is a
-    /// `head` 2^32 too small and reads as "nothing yet" (like a stale `head`) unless the reader
-    /// is a full lap behind (protocol.md §2.3).
+    /// second `head_hi` rejects an old `head_hi` paired with a `head` from after the wrap, when
+    /// it reads the writer's new `head_hi`. The remaining torn sample, a low-word read that sees
+    /// the wrapped `head` and a second `head_hi` read that comes before the writer's `head_hi`
+    /// store, is a `head` 2^32 too small. It reads as "nothing yet" (like a stale `head`) unless
+    /// the reader is a full lap behind, when it can alias a later lap (protocol.md §2.3).
     #[inline(always)]
     fn head64(&self) -> Option<u64> {
         let hi = unsafe { ld(self.data, HEAD_HI) };
