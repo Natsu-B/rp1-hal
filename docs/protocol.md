@@ -206,7 +206,8 @@ IRQ の名前付き channel では、受信側が `tail` を公開して credit 
 
 RPC は同じ深さの 2 本を使う。ファームの `Server::serve` は要求順に 1 件ずつ応答する。
 応答枠は要求を取る前に確保するが、応答の publish は窓とセッションを確かめるので、要求を消費した後に失敗しうる。
-また、応答を publish した後の通常の通知でセッションの喪失が分かることもある（応答は公開済みで、パルスは出ない）。
+また、応答の push の後の通常の通知でセッションの喪失が分かることもある（パルスは出ない。応答の store が失われた窓へ向かった
+かもしれないので、届いたかは分からない）。
 どちらでも、その呼び出しは原因（`LinkLost` など）を返して drain を止め、以後の要求を取らない。
 この `Server` は使えなくなり、以後の `serve` は `ReplyFailed` を返す（RP1 を読み込み直し、端点を開き直す）。
 直接 RPC の要求が求めた通知は drain の後に送る。そこでセッションの喪失が分かったときは `LinkLost` を返してパルスを出さず、
@@ -549,10 +550,13 @@ RP1 側の端点がいつ確かめるか（STATIC）: 各呼び出しは入口�
 戻らないので、その書き込みは届かないだけで、次のセッションの領域には届かない。その喪失を報告するのは次のとおり:
 
 - `drain`（doorbell の ticket か credit がある端点）: batch の後の ACK・arm・credit の公開がセッションを確かめるので、
-  同じ呼び出しが `LinkLost` を返す。callback に渡した message は、喪失の前に Linux が書いた手元 SRAM の値。
+  同じ呼び出しが `LinkLost` を返す。例外は credit のない ring（IRQ の overwrite RX など）で batch が `max` を使い切ったとき:
+  ACK・arm の段を通らずに `Ok(Progress::More)` を返し、喪失は次の呼び出しが返す。
+  callback に渡した message は、喪失の前に Linux が書いた手元 SRAM の値。
 - `drain`（`Poll` で credit なし、または ticket のない直接要求）と `push` / `push_slice` / `push_with`: 入口の後には
-  確かめないので、その呼び出しは書いた件数を返す。喪失は次の呼び出し（`flush` や `send` の通知を含む）が `LinkLost` で返す。
-  返る件数は「書き込みを出した」件数で、届いたことは示さない（喪失がなくても posted 書き込みは同じ）。
+  確かめないので、その呼び出しは成功を返す（`drain` は `Progress`、`push` は `()`、`push_slice` / `push_with` は書いた件数）。
+  喪失は次の呼び出し（`flush` や `send` の通知を含む）が `LinkLost` で返す。
+  返る件数や `Progress` は書き込みを出したことを示すだけで、届いたことは示さない（喪失がなくても posted 書き込みは同じ）。
 
 ### 4.3 実機での受け入れ
 

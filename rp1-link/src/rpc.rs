@@ -40,17 +40,20 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
     /// Reply to at most eight requests in order, bounded by `max` (zero counts as one).
     /// Readiness and notification follow [`RingRx::drain`]. A reply slot is reserved before its
     /// request is taken, but publishing the reply still checks the window and the session, so it
-    /// can fail after the request was consumed, or the reply is published and its wake finds the
-    /// session lost (it stays published without a pulse). Either ends the batch: no further
+    /// can fail after the request was consumed, or the reply's wake finds the session lost
+    /// (nothing is pulsed, and the reply's delivery is unknown: its stores may have gone to the
+    /// lost window). Either ends the batch: no further
     /// request is taken, the call returns the cause ([`Error::LinkLost`] for a lost session), and
     /// every later `serve` returns [`Error::ReplyFailed`]; reload RP1 and open fresh endpoints. A
     /// wait that includes this server returns `WaitError::Link(Error::ReplyFailed)` once its
     /// timer was admitted and the scan reaches this server; an expired deadline, an unavailable
     /// alarm or an earlier endpoint's error is returned first. The wake a direct request asked
     /// for runs after the drain; a session lost there returns [`Error::LinkLost`] with nothing
-    /// pulsed and latches nothing, so later calls also return `LinkLost`. An idle server with a
-    /// full reply ring also rearms request notification.
-    /// the drain; a session lost there also returns [`Error::LinkLost`], with nothing pulsed.
+    /// pulsed and latches nothing, so later calls also return `LinkLost`. When Linux has not
+    /// armed (`RX_WAIT` even) there is nothing to send and that wake does not check the session
+    /// (no check on the ISRAM serve path); a session lost after the reply's push is then
+    /// returned by the next call. An idle server with a full reply ring also rearms request
+    /// notification.
     pub fn serve(
         &mut self,
         max: u32,

@@ -39,8 +39,9 @@ impl<Tx: Message, Rx: Message, N: Notify, W: Wake> Channel<Tx, Rx, N, W> {
     ///
     /// IRQ service arms credit when replies are full, or RX when requests
     /// are empty. Check all endpoints sharing the doorbell before sleeping. A session lost at
-    /// a reply's wake ends the batch: the reply stays published without a pulse, no further
-    /// request is taken, and the call returns [`Error::LinkLost`].
+    /// a reply's wake ends the batch: nothing is pulsed, the reply's delivery is unknown (its
+    /// stores may have gone to the lost window), no further request is taken, and the call
+    /// returns [`Error::LinkLost`].
     pub fn respond(
         &mut self,
         max: u32,

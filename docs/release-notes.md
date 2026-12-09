@@ -87,8 +87,9 @@ STATIC
   They now return `LinkLost`, as the ring module documents. For `send` and `send_slice` the
   error comes after the push: the message or batch may already be published and seen by the
   reader, so delivery is unknown. A serving loop's reply (`Server::serve`,
-  `Channel::respond`) that finds the session gone at its wake ends the batch: the reply stays
-  published without a pulse, no further request is taken, and the call returns `LinkLost`.
+  `Channel::respond`) that finds the session gone at its wake ends the batch: nothing is
+  pulsed, the reply's delivery is unknown (its stores may have gone to the lost window), no
+  further request is taken, and the call returns `LinkLost`.
   `Server` now panics on an overwrite reply ring (an `rpc` declaration has none), which lets
   its reply wake read only the low `tail` word. A lost session and an overwrite reply ring
   were not produced on hardware: `LinkLost`, the batch stop and the panic rest on host tests.
@@ -97,6 +98,26 @@ STATIC
   request asked for found the session gone, so a loop could sleep without seeing the loss,
   and a pulse that had failed earlier was still retried. It now returns `LinkLost` and pulses
   nothing (host test; not produced on hardware).
+
+- **STATIC.** Fix: RP1's `wait_any` kept a reply credit ticket that Linux had spent on a credit
+  for space RP1 had not seen (the reply ring filled again first). Linux's next credit then sent
+  no doorbell, so the wait slept to its final scan and returned `NotifyLost` with space free.
+  Like the receive ticket, an armed credit ticket found spent is now re-armed and the service
+  looked at again. Both checks also run on `wait_any`'s first probe, not only after a new
+  doorbell event or at the deadline: a drain that took the data before the wait may have left
+  a ticket spent whose doorbell was counted already. Host test reproduces the credit case; not
+  produced on hardware.
+
+- **STATIC.** Behavior change in the generated `open` / `open_until`: an IRQ receive
+  endpoint's first arm now checks the window and session and the arm's readback, and a lost
+  window there fails the open before the next endpoint attaches. That loss, and any other
+  `LinkLost` an endpoint sees while attaching, is returned as `OpenError::LinkLost`, as from
+  the open's own status checks; `OpenError::Attach` no longer carries `LinkLost`. Before, the
+  first arm's failure was ignored and the open went on to the remaining endpoints. Host tests.
+
+- **STATIC.** Fix: on Linux, an IRQ send or credit publication whose BAR2 sequence readback
+  came back all ones returned `PeerDown(Restarted)`. Like every other all-ones BAR2 read it
+  now returns `PeerDown(LinkDown)` (the link page decides). Host test.
 
 - **STATIC.** Fix: on Linux, a direct IRQ RPC `call` whose deadline had already passed
   returned `Busy` while another wait held the session's listener. It now returns `Timeout`

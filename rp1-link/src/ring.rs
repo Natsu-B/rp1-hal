@@ -226,8 +226,9 @@ impl<T: Message, W: Wake> RingRx<T, W> {
     /// The window and session are checked on entry, not between messages; `f` gets messages
     /// from local SRAM, and `tail` stores can reach a window lost since the check. With a
     /// doorbell ticket or credit, the acknowledgement, arm or credit after the batch
-    /// revalidates, so this call returns [`Error::LinkLost`]. A `Poll` ring without credit
-    /// leaves the loss to the next call.
+    /// revalidates, so this call returns [`Error::LinkLost`], except for a ring without credit
+    /// whose batch used up `max`: it returns [`Progress::More`] without that step, and the next
+    /// call reports the loss. A `Poll` ring without credit leaves the loss to the next call.
     #[inline(always)]
     pub fn drain(&mut self, max: u32, mut f: impl FnMut(T)) -> Result<Progress, Error> {
         self.try_drain(max, |value| {
@@ -878,9 +879,9 @@ mod tests {
         assert_eq!(requests.free(), DEPTH - 1);
     }
 
-    /// A session lost at a reply's wake ends the batch: the reply stays published without a
-    /// pulse, the call returns `LinkLost`, and no further request is taken, whatever the budget
-    /// or the request ring's notification.
+    /// A session lost at a reply's wake ends the batch: nothing is pulsed, the call returns
+    /// `LinkLost`, and no further request is taken, whatever the budget or the request ring's
+    /// notification.
     #[test]
     fn a_session_lost_at_a_reply_wake_ends_the_batch() {
         for (channel, budget, irq_rx) in [false, true]
