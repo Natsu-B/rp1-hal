@@ -148,8 +148,10 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     /// is already ready (no poll needed), or `Armed`. Then poll [`WaitSet::as_fd`] and call
     /// [`WaitSet::dispatch`] until it returns `Ready` or an error; `end` is the deadline the
     /// dispatch checks. [`WaitSet::wait_until`] does all of this with ppoll. If arming takes
-    /// the wait past `end`, `prepare` returns what a dispatch at the deadline does (`Timeout`,
-    /// `NotifyLost` or `Ready`), never `Armed`.
+    /// the wait past `end`, so that the scan after arming starts at or after `end`, `prepare`
+    /// returns what a dispatch at the deadline does (`Timeout`, `NotifyLost` or `Ready`), not
+    /// `Armed`. A scan that starts before `end` and ends after it can still return `Armed`;
+    /// polling with the same `end` then makes the next dispatch the deadline's final scan.
     pub fn prepare(&mut self, end: Instant) -> Result<WaitState> {
         self.prepare_wait(Some(end), true)
     }
@@ -205,7 +207,8 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     /// The scan after arming. Arming can take the wait past its deadline: a scan that starts
     /// at or after it is the deadline's final scan, as in `dispatch`. It takes a queued count,
     /// looks for a spent ticket, reports data found without a count as late (`NotifyLost`
-    /// where the wait reports it), and nothing as `Timeout`, never `Armed`.
+    /// where the wait reports it), and nothing as `Timeout`, never `Armed`. A scan that starts
+    /// before the deadline is an ordinary one, even if it ends after it.
     fn armed_scan(&mut self, armed: Armed) -> Result<WaitState> {
         if armed.end.is_some_and(|end| Instant::now() >= end) {
             return self.dispatch_inner(0, armed);

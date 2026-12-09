@@ -343,7 +343,9 @@ WaitSet は対象の端点（RX のデータ、または credit の空き）の 
 断は `PeerDown`。count がなく ready を発見した場合は `late` を加算する。
 最初の走査が期限前でも、arm の途中で期限を過ぎることがある。arm の後の走査が期限以後に始まるなら、それを期限の
 最後の走査として扱う: count を取り込み、使われた ticket を検査し、count なしで見えたデータは下の表のとおり
-（`NotifyLost` など）、何も無ければ `Timeout`。`prepare` は期限後に `Armed` を返さない（STATIC、ホスト試験）。
+（`NotifyLost` など）、何も無ければ `Timeout`。期限以後に始まった arm 後の走査は `Armed` を返さない（STATIC、ホスト試験）。
+期限の前に始まった走査が期限をまたいで終わった場合は `Armed` を返しうる。そのときも元の期限で poll すれば、次の `dispatch` が
+期限の最後の走査を行う（外部の poll ループは `Armed` を期限後にも受け取りうる）。
 
 期限時の扱いは待ち方で分かれる:
 
