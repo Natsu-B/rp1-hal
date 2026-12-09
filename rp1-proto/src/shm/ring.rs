@@ -374,18 +374,33 @@ impl<T: Message> RingRx<T> {
             Overflow::Overwrite => self.available64().min(u32::MAX as u64) as u32,
         }
     }
-    /// Overwrite mode: `head - tail` over 64-bit logical indices. `head_hi` is read first: it
-    /// is stored after `head`, so a new `head_hi` implies a new `head`, and the only torn
-    /// result is a `head` 2^32 too small, which reads as "nothing yet" (like a stale `head`).
+    /// Overwrite mode: `head - tail` over 64-bit logical indices, or 0 for a torn `head`.
     fn available64(&self) -> u64 {
-        let hi = unsafe { ld(self.data, HEAD_HI) };
-        barrier();
-        let lo = unsafe { ld(self.data, HEAD) };
-        let head = (u64::from(hi) << 32) | u64::from(lo);
+        // A changed `head_hi`: `head` wrapped between the loads. Sample once more; a writer
+        // stores `head_hi` once per 2^32 pushes, so the second sample is coherent unless the
+        // writer laps the index during it (protocol.md §2.3).
+        let Some(head) = self.head64().or_else(|| self.head64()) else {
+            return 0;
+        };
         let tail = (u64::from(self.tail_hi) << 32) | u64::from(self.tail);
         let diff = head.wrapping_sub(tail);
         // A negative distance (torn or stale `head`) is "empty for now".
         if diff > u64::MAX / 2 { 0 } else { diff }
+    }
+    /// The 64-bit `head`, if `head_hi` is the same before and after the low word. `head_hi`
+    /// is read first: it is stored after `head`, so a new `head_hi` implies a new `head`. The
+    /// second `head_hi` rejects an old `head_hi` paired with a `head` from after the wrap. The
+    /// remaining torn sample, both loads between the writer's `head` and `head_hi` stores, is a
+    /// `head` 2^32 too small and reads as "nothing yet" (like a stale `head`) unless the reader
+    /// is a full lap behind (protocol.md §2.3).
+    #[inline(always)]
+    fn head64(&self) -> Option<u64> {
+        let hi = unsafe { ld(self.data, HEAD_HI) };
+        barrier();
+        let lo = unsafe { ld(self.data, HEAD) };
+        barrier();
+        let again = unsafe { ld(self.data, HEAD_HI) };
+        (again == hi).then_some((u64::from(hi) << 32) | u64::from(lo))
     }
     /// Advance and store `tail` by `n` (one remote store, two on a 2^32 wrap).
     fn advance_tail(&mut self, n: u32) {

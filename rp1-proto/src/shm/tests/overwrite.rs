@@ -486,3 +486,81 @@ fn overwrite_pop_never_returns_a_torn_payload() {
         }
     }
 }
+
+const WRAP_LEN: usize = CONTROL_SIZE + 2 * 16;
+
+/// A depth-two ring whose writer stores `head`, then `head_hi`, on the 2^32 index wrap, read by
+/// a reader stopped a full lap behind (logical tail 0, `head` at `2^32 - 1`): every interleaving
+/// of the writer's next two pushes (indices `2^32 - 1` and `2^32`) with one `pop`'s loads. A
+/// `head_hi` sampled before the wrap and a `head` sampled after both pushes give a distance of
+/// one, and the slot of index `2^32` carries the low sequence number 0 of index 0. The pop
+/// never returns that message as index 0, and draining the ring afterwards delivers each
+/// message once, with every index accounted for.
+#[test]
+fn overwrite_pop_across_the_head_wrap_returns_no_later_lap() {
+    let mut data = mem::<WRAP_LEN>();
+    let mut ctrl = mem::<CONTROL_SIZE>();
+    let (d, c) = (data.0.as_mut_ptr(), ctrl.0.as_mut_ptr());
+    unsafe { st(d, HEAD, u32::MAX - 1) };
+    let mut tx =
+        unsafe { RingTx::<u64>::attach(d, WRAP_LEN, c, 128, 2, Overflow::Overwrite) }.unwrap();
+    // Index 2^32 - 2.
+    tx.push(&1).unwrap();
+    let (data0, ctrl0) = (data.0, ctrl.0);
+    let recorder = Rc::new(RefCell::new(Recorder {
+        base: d as usize,
+        stores: vec::Vec::new(),
+        is_32_bit: false,
+    }));
+    bus::run(&recorder, || {
+        tx.push(&2).unwrap();
+        tx.push(&3).unwrap();
+    });
+    let stores = recorder.borrow().stores.clone();
+    let mut pop = |cut: vec::Vec<usize>| {
+        data.0 = data0;
+        ctrl.0 = ctrl0;
+        let mut rx =
+            unsafe { RingRx::<u64>::attach(d, WRAP_LEN, c, 128, 2, Overflow::Overwrite) }.unwrap();
+        let bus = Rc::new(RefCell::new(Interleave {
+            base: d as usize,
+            stores: stores.clone(),
+            cut,
+            loads: 0,
+            done: 0,
+            is_32_bit: false,
+        }));
+        let first = bus::run(&bus, || rx.pop());
+        let loads = bus.borrow().loads;
+        // The writer finishes; the reader drains.
+        bus.borrow_mut().apply(stores.len());
+        let (mut lost, mut delivered) = (0u64, vec::Vec::new());
+        let mut take = |got| match got {
+            Ok(Some(value)) => delivered.push(value),
+            Err(Error::Lost(n)) => lost += u64::from(n),
+            Ok(None) => {}
+            other => panic!("{other:?}"),
+        };
+        take(first);
+        loop {
+            match rx.pop() {
+                Ok(None) => break,
+                got => take(got),
+            }
+        }
+        (first, lost, delivered, loads)
+    };
+    let (_, _, _, loads) = pop(vec::Vec::new());
+    let mut runs = 0;
+    every_cut(stores.len(), loads, &mut vec::Vec::new(), &mut |cut| {
+        let (first, lost, delivered, _) = pop(cut.to_vec());
+        assert!(
+            !matches!(first, Ok(Some(_))),
+            "{first:?}: stores done before each load {cut:?}"
+        );
+        assert_eq!(delivered, [2, 3], "stores done before each load {cut:?}");
+        assert_eq!(lost, (1 << 32) - 1, "stores done before each load {cut:?}");
+        runs += 1;
+    });
+    assert!(runs > 100, "{runs}");
+}

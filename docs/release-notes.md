@@ -48,6 +48,15 @@ STATIC
   ISRAM, `ping-baseline-irq` and `dual-core` about 350 B and 300 B. The ISRAM drain and serving
   loops keep their instructions; only the call on the unreachable direct branch changes target.
 
+- **STATIC.** Fix: an overwrite ring's reader that read `head_hi` before the writer wrapped
+  `head` past `2^32` and `head` after both of the writer's stores built a 64-bit `head` a lap
+  too small. A reader a full lap behind could then return a message of the next lap as an
+  old index, and later return it again at its real index. The reader (RP1's
+  `rp1_proto::shm::RingRx` and Linux's `RingRx`) now reads `head_hi` again after `head` and
+  samples once more if it changed. Reading both words between the writer's two stores is
+  still undetectable without a wire change (protocol.md §2.3). Host test over every
+  interleaving; not produced on hardware.
+
 - **STATIC; HW · 2026-12-09 for the gates, the round trip and the Linux re-arm.** Fix: an IRQ
   receive wait could sleep to its deadline with data waiting. A publication whose data the waiter did not see (RP1's `send_slice(&[])` or `flush()` on an
   empty ring, or an overwrite `head` read mid-wrap) spent the waiter's ticket, and the next
