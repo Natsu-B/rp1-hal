@@ -52,8 +52,8 @@ word, ring the core's force) works, and proc1's deliberate stop publishes and pu
 The first run (HW · 2026-12-08 at `a84e610`, before the probe existed) saw the same states, but
 not the stop's interrupt: its scratch probe never opened `rp1:irq` (see below).
 
-Still HYP: proc0 terminals (planned below), proc1 panic and fault, PCIe down and IRQ53 (the rest
-of the paragraph above).
+Proc0's stop, panic and fault were run as their own plans (HW · 2026-12-09, below). Still HYP:
+proc1 panic and fault, PCIe down and IRQ53 (the rest of the paragraph above).
 
 **STATIC (Raspberry Pi Linux 6.12.75 source).** What a count that never enables `rp1:irq` can
 and cannot say.
@@ -92,7 +92,7 @@ python3 lab/link-wake/verify.py <log directory> --bundle "$(cat <log directory>/
 The runner writes `expected-bundle.txt` at deploy time from `rp1.bundle=` in the cmdline.txt
 it staged to TFTP.
 
-### proc0 terminals (STATIC · not run on hardware yet)
+### proc0 terminals
 
 The fixture's proc0 also takes commands 1, 2 and 3 (stop, panic, UsageFault). A parked proc0
 keeps serving SCMI, so these do not stop the clock provider. A core reaches one terminal state
@@ -123,6 +123,23 @@ python3 lab/link-wake/verify.py <log directory> --bundle "$(cat <log directory>/
 ```
 
 `LINK_WAKE_RESULT=PASS` (exit 0) is the expected end marker of each.
+
+**HW · 2026-12-09, one cold boot per plan, same image.** All three plans gave
+`LINK_WAKE_RESULT=PASS` with all eight checks passing, on the first attempt:
+
+| Plan | proc0 in `status-end.txt` | `rp1:irq` over the run |
+| --- | --- | --- |
+| `proc0-stop` | `state=Stopped reason=1` | 0 → 2 |
+| `proc0-panic` | `state=Panicked reason=0` | 0 → 2 |
+| `proc0-fault` | `state=Fault reason=6` | 0 → 2 |
+
+In each, the command's own row read `irq=1 late=0 kernel=1 stale=0` with the vector state 1,
+proc1's completion word stayed sequence 1's test pulse (`completion_seq=1 outcome=2`), proc1
+stayed `Running` with reason 0, UART0 stayed silent, and `status-end.txt` was exactly the three
+lines with `pcie=Up scmi=Serving(…)`. A normal cold boot recovered each.
+
+Not checked: answered SCMI requests after the terminal (the rows read only the status page's
+word; `lab/fault-inject` counts them), and PCIe down (PERSTn) with any terminal, which was not run.
 
 ## Startup storage
 
