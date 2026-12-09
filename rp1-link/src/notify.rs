@@ -135,6 +135,9 @@ pub(crate) mod sealed {
 
         /// Pulse for an armed, flagged reply unless the reader has already consumed it. Nothing
         /// is pulsed when the session no longer validates ([`Woke::Lost`]).
+        /// A reader that has not armed (`RX_WAIT` even) gets `Quiet` without a session check:
+        /// that check would sit on the common path of every serving loop in ISRAM. A loss after
+        /// the reply's push is then reported by the next call.
         fn wake_requested<T: Message>(&mut self, _: Token, _: &shm::RingTx<T>) -> Woke {
             Woke::Quiet
         }

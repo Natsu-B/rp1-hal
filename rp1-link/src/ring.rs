@@ -104,6 +104,10 @@ impl<T: Message, N: Notify> RingTx<T, N> {
     }
     /// Write up to `count` messages in place, `fill(k, slot)` for the k-th; see the
     /// [callback contract](shm::RingTx::push_with). Does not wake the reader.
+    ///
+    /// The window and session are checked once, on entry, not between messages: slot and
+    /// `head` stores can reach a window lost since then. The count says how many were written,
+    /// not delivered; the next call (a [`Self::flush`] included) reports such a loss.
     #[inline(always)]
     pub fn push_with(
         &mut self,
@@ -218,6 +222,12 @@ impl<T: Message, W: Wake> RingRx<T, W> {
     /// the doorbell. On an error the ticket is retired and the messages already handled are
     /// credited; the error is the drain's own while the session is live. The same IRQ context
     /// requirement as [`Self::recv`] applies.
+    ///
+    /// The window and session are checked on entry, not between messages; `f` gets messages
+    /// from local SRAM, and `tail` stores can reach a window lost since the check. With a
+    /// doorbell ticket or credit, the acknowledgement, arm or credit after the batch
+    /// revalidates, so this call returns [`Error::LinkLost`]. A `Poll` ring without credit
+    /// leaves the loss to the next call.
     #[inline(always)]
     pub fn drain(&mut self, max: u32, mut f: impl FnMut(T)) -> Result<Progress, Error> {
         self.try_drain(max, |value| {

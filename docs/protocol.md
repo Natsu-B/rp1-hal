@@ -201,6 +201,8 @@ RPC は同じ深さの 2 本を使う。ファームの `Server::serve` は要�
 この `Server` は使えなくなり、以後の `serve` は `ReplyFailed` を返す（RP1 を読み込み直し、端点を開き直す）。
 直接 RPC の要求が求めた通知は drain の後に送る。そこでセッションの喪失が分かったときは `LinkLost` を返してパルスを出さず、
 `Server` に失敗を記録しないので、以後の呼び出しも `LinkLost` を返す。
+Linux がまだ arm していない（`RX_WAIT` が偶数）ときは送るものがなく、セッションも確かめない（ISRAM の serve 経路に
+確認を置かないため）。応答の push の後に失われたセッションは、次の呼び出しが `LinkLost` で返す。
 この `Server` を含む待機（`wait_any` など）は、タイマーの受付の後に走査がこの `Server` に達したとき `WaitError::Link(ReplyFailed)` を返す。
 期限切れやアラーム不可のタイマーエラー、先に走査した端点のエラーはそれより先に返る。Linux の `Client::call` は
 送信時の `dn.head` と受信時の `up.tail` を比較する。未回収数 `dn.head.wrapping_sub(up.tail)`
@@ -530,6 +532,17 @@ arm/seq/ACK をゼロ化して各語を readback し、header を書き、最後
 する。Linux は Ready の status、NOTE digest、boot epoch、偶数世代、accepted caps を照合する。
 奇数世代、別の世代、別の boot epoch は既存の ring handle を失効させる。Linux ではこれが `PeerDown(Restarted)`、
 窓の喪失は `PeerDown(LinkDown)`。RP1 側（rp1-link の端点）では、どちらも `LinkLost` として返る。
+
+RP1 側の端点がいつ確かめるか（STATIC）: 各呼び出しは入口で窓とセッションを 1 回確かめる。batch の途中
+（`RingRx::drain` の callback の合間、`RingTx::push_with` の `fill` の合間、`push_slice`）では確かめない。
+そのため、入口の確認の後に失われた窓へ、slot・`head`・`tail` の書き込みが向かうことがある。窓は同じ cold boot の間は
+戻らないので、その書き込みは届かないだけで、次のセッションの領域には届かない。その喪失を報告するのは次のとおり:
+
+- `drain`（doorbell の ticket か credit がある端点）: batch の後の ACK・arm・credit の公開がセッションを確かめるので、
+  同じ呼び出しが `LinkLost` を返す。callback に渡した message は、喪失の前に Linux が書いた手元 SRAM の値。
+- `drain`（`Poll` で credit なし、または ticket のない直接要求）と `push` / `push_slice` / `push_with`: 入口の後には
+  確かめないので、その呼び出しは書いた件数を返す。喪失は次の呼び出し（`flush` や `send` の通知を含む）が `LinkLost` で返す。
+  返る件数は「書き込みを出した」件数で、届いたことは示さない（喪失がなくても posted 書き込みは同じ）。
 
 ### 4.3 実機での受け入れ
 
