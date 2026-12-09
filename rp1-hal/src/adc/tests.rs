@@ -33,6 +33,20 @@ fn conversions_follow_linux() {
     assert_eq!(millivolts_to_millicelsius(0), 437_227);
 }
 
+/// The 32-bit conversion against the `i64` law it replaced, for every millivolt up to 3 kV (the
+/// final subtraction first overflows above that, in both forms alike).
+#[test]
+fn the_32_bit_conversion_equals_the_64_bit_law() {
+    let law = |mv: u32| {
+        let num = (mv as i64 - 706) * 1_000_000;
+        let half = if num < 0 { -1721 / 2 } else { 1721 / 2 };
+        27_000 - ((num + half) / 1721) as i32
+    };
+    for mv in 0..=3_000_000 {
+        assert_eq!(millivolts_to_millicelsius(mv), law(mv), "mv {mv}");
+    }
+}
+
 pub(super) struct FakeAdc {
     pub cs: u32,
     pub inte: u32,

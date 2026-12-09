@@ -471,10 +471,20 @@ pub const fn raw_to_millivolts(raw: u16, vref_mv: u32) -> u32 {
 
 /// Temperature-sensor voltage to millidegrees Celsius: T = 27 − (V − 0.706) / 0.001721
 /// (Linux rp1-adc, DOC; the same sensor law as the RP2040). Rounded to nearest.
+///
+/// The quotient is formed in 32 bits, so the image carries no 64-bit division: with
+/// `|mv - 706| = q * 1721 + r`, `(|mv - 706| * 10^6 + 860) / 1721 = q * 10^6 + (r * 10^6 + 860) /
+/// 1721`, and the second term fits a `u32`. The result equals the `i64` form for every `mv`,
+/// including its truncation to `i32`.
 pub const fn millivolts_to_millicelsius(mv: u32) -> i32 {
-    let num = (mv as i64 - 706) * 1_000_000;
-    let half = if num < 0 { -1721 / 2 } else { 1721 / 2 };
-    27_000 - ((num + half) / 1721) as i32
+    let below = mv < 706;
+    let offset = if below { 706 - mv } else { mv - 706 };
+    let (q, r) = (offset / 1721, offset % 1721);
+    let scaled = q
+        .wrapping_mul(1_000_000)
+        .wrapping_add((r * 1_000_000 + 1721 / 2) / 1721);
+    let degrees = if below { scaled.wrapping_neg() } else { scaled } as i32;
+    27_000 - degrees
 }
 
 #[cfg(test)]
