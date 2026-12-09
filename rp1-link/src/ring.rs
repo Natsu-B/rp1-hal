@@ -56,7 +56,7 @@ impl<T: Message, N: Notify> RingTx<T, N> {
         self.notify.check(Token(()))?;
         let sent = self.ring.push(value);
         if requested_wake.is_none() {
-            self.notify.wake(Token(()), &mut self.ring);
+            return self.notify.wake_after(Token(()), &mut self.ring, sent);
         }
         sent
     }
@@ -68,7 +68,7 @@ impl<T: Message, N: Notify> RingTx<T, N> {
         self.notify.check(Token(()))?;
         let sent = self.ring.push_slice(values);
         if !values.is_empty() {
-            self.notify.wake(Token(()), &mut self.ring);
+            self.notify.wake(Token(()), &mut self.ring)?;
         }
         Ok(sent)
     }
@@ -104,7 +104,7 @@ impl<T: Message, N: Notify> RingTx<T, N> {
         if self.ring.all_consumed() {
             return Ok(false);
         }
-        Ok(self.notify.wake(Token(()), &mut self.ring))
+        Ok(self.notify.wake(Token(()), &mut self.ring)?)
     }
     /// Free slots as last seen (a local load).
     pub fn free(&self) -> u32 {
@@ -403,6 +403,30 @@ mod tests {
         assert_eq!(tx.flush(), Ok(false));
         assert_eq!(writes(), []);
         assert_eq!(memory.data.0[RX_SEQ..RX_SEQ + 4], [0; 4]);
+    }
+
+    /// PERSTn takes the window after a call's entry check: its notification step sees the
+    /// session gone and the call returns `LinkLost`.
+    #[test]
+    fn a_window_lost_at_the_notification_is_link_lost() {
+        for call in 0..3 {
+            ready();
+            let mut memory = Memory::new();
+            memory.set_waiting(1);
+            let mut tx = memory.irq_tx();
+            if call == 2 {
+                assert_eq!(tx.push(&[1; 4]), Ok(()));
+            }
+            // The entry check reads the status once; the publisher's check reads it next.
+            fake::set_after_reads(STATUS, 1, link::SHM_WINDOW_LOST);
+            let result = match call {
+                0 => tx.send(&[1; 4]),
+                1 => tx.send_slice(&[[1; 4]]).map(drop),
+                _ => tx.flush().map(drop),
+            };
+            assert_eq!(result, Err(Error::LinkLost), "call {call}");
+            assert_eq!(writes(), [], "call {call} pulsed");
+        }
     }
 
     #[test]

@@ -1,18 +1,18 @@
 error[E0061]: this method takes 2 arguments but 1 argument was supplied
- --> tests/ui-notify/notifier_not_usable_on_raw_rings.rs:5:12
+ --> tests/ui-notify/notifier_not_usable_on_raw_rings.rs:5:20
   |
-5 |     notify.wake(ring)
-  |            ^^^^ ---- argument #1 of type `notify::sealed::Token` is missing
+5 |     let _ = notify.wake(ring);
+  |                    ^^^^ ---- argument #1 of type `notify::sealed::Token` is missing
   |
 note: method defined here
  --> src/notify.rs
   |
-  |         fn wake<T: Message>(&mut self, _: Token, ring: &mut shm::RingTx<T>) -> bool;
+  |         fn wake<T: Message>(&mut self, _: Token, ring: &mut shm::RingTx<T>) -> Result<bool, Lost>;
   |            ^^^^
 help: provide the argument
   |
-5 |     notify.wake(/* Token */, ring)
-  |                 ++++++++++++
+5 |     let _ = notify.wake(/* Token */, ring);
+  |                         ++++++++++++
 
 error[E0061]: this method takes 2 arguments but 1 argument was supplied
  --> tests/ui-notify/notifier_not_usable_on_raw_rings.rs:8:10

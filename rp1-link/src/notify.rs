@@ -68,14 +68,39 @@ pub(crate) mod sealed {
     /// outside code cannot call the methods, not even through a public `Notify` / `Wake` bound.
     pub struct Token(pub(crate) ());
 
+    /// [`Error::LinkLost`] from a notification step. Empty, so that its `Result` returns in a
+    /// register: callers on the send paths run from ISRAM.
+    pub struct Lost;
+
+    impl From<Lost> for Error {
+        #[inline(always)]
+        fn from(_: Lost) -> Self {
+            Error::LinkLost
+        }
+    }
+
     pub trait Notify {
         #[inline(always)]
         fn check(&self, _: Token) -> Result<(), Error> {
             crate::ring::window_ready()
         }
 
-        /// Wake the reader of `ring` if it sleeps. Returns whether it notified.
-        fn wake<T: Message>(&mut self, _: Token, ring: &mut shm::RingTx<T>) -> bool;
+        /// Wake the reader of `ring` if it sleeps. Returns whether it notified, or
+        /// [`Lost`] if the session no longer validates.
+        fn wake<T: Message>(&mut self, _: Token, ring: &mut shm::RingTx<T>) -> Result<bool, Lost>;
+
+        /// `sent`, after waking the reader of `ring`, unless the wake finds the session gone.
+        /// One call for the send paths, so that each send site only returns its result.
+        #[inline(always)]
+        fn wake_after<T: Message>(
+            &mut self,
+            token: Token,
+            ring: &mut shm::RingTx<T>,
+            sent: Result<(), Error>,
+        ) -> Result<(), Error> {
+            self.wake(token, ring)?;
+            sent
+        }
         /// Reserve up to `max` slots. An IRQ writer arms credit before rechecking Full.
         #[inline(always)]
         fn reserve<T: Message>(
@@ -145,8 +170,12 @@ pub struct Poll;
 impl Notify for Poll {}
 impl sealed::Notify for Poll {
     #[inline(always)]
-    fn wake<T: Message>(&mut self, _: sealed::Token, _: &mut shm::RingTx<T>) -> bool {
-        false
+    fn wake<T: Message>(
+        &mut self,
+        _: sealed::Token,
+        _: &mut shm::RingTx<T>,
+    ) -> Result<bool, sealed::Lost> {
+        Ok(false)
     }
 }
 impl Wake for Poll {}
@@ -485,14 +514,30 @@ impl sealed::Notify for HostIrq {
         self.publisher.check_live().map_err(|_| Error::LinkLost)
     }
 
-    fn wake<T: Message>(&mut self, _: sealed::Token, _: &mut shm::RingTx<T>) -> bool {
-        match self.publisher.publish(|| {
-            let _ = unsafe { self.data.cast::<u32>().read_volatile() };
-        }) {
-            Ok(fresh) => self.pulse.pending |= fresh,
-            Err(_) => return false,
-        }
-        self.retry()
+    fn wake<T: Message>(
+        &mut self,
+        _: sealed::Token,
+        _: &mut shm::RingTx<T>,
+    ) -> Result<bool, sealed::Lost> {
+        let fresh = self
+            .publisher
+            .publish(|| {
+                let _ = unsafe { self.data.cast::<u32>().read_volatile() };
+            })
+            .map_err(|_| sealed::Lost)?;
+        self.pulse.pending |= fresh;
+        Ok(self.retry())
+    }
+
+    #[inline(never)]
+    fn wake_after<T: Message>(
+        &mut self,
+        token: sealed::Token,
+        ring: &mut shm::RingTx<T>,
+        sent: Result<(), Error>,
+    ) -> Result<(), Error> {
+        sealed::Notify::wake(self, token, ring)?;
+        sent
     }
 
     #[inline(always)]
@@ -999,15 +1044,17 @@ mod tests {
             unsafe { HostIrq::attach(data.as_mut_ptr().cast(), ctrl.as_mut_ptr().cast(), false) }
                 .unwrap();
         ring.push(&9u32).unwrap();
-        assert!(!sealed::Notify::wake(
-            &mut irq,
-            sealed::Token(()),
-            &mut ring
-        ));
+        assert_eq!(
+            sealed::Notify::wake(&mut irq, sealed::Token(()), &mut ring).ok(),
+            Some(false)
+        );
         assert_eq!(data[shm::wake::RX_SEQ / 4], 1);
         assert_eq!(irq.pulse_failures(), 1);
         fake::set(TIMER_INTS, 0);
-        assert!(sealed::Notify::wake(&mut irq, sealed::Token(()), &mut ring));
+        assert_eq!(
+            sealed::Notify::wake(&mut irq, sealed::Token(()), &mut ring).ok(),
+            Some(true)
+        );
         assert!(!irq.retry());
         assert_eq!(irq.pulse_failures(), 1);
     }

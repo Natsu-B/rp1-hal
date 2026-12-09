@@ -11,6 +11,10 @@ STATIC
   RP1's `RingTx::send_slice(&[])`, and `flush()` on a ring whose reader took every message,
   no longer publish a ticket or pulse.
 
+- **STATIC.** Fix: RP1's IRQ `send`, `send_slice` and `flush` returned success when the
+  notification step found the session gone (PERSTn took the window after the entry check).
+  They now return `LinkLost`, as the ring module documents.
+
 - **STATIC.** `cargo rp1 check`'s hot exits had false negatives; they are closed, and the
   check counts four kinds ([rules](build.md#hot-exit-の検査)).
   - A handler call is hot when it dominates every return of the handler. Paths that end

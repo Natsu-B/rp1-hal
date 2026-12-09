@@ -44,6 +44,8 @@ pub(crate) mod fake {
         // Only the link-wake tests assert readback order. An alias mirrors writes into its bank.
         static ALIASES: RefCell<BTreeMap<usize, (usize, bool)>> = const { RefCell::new(BTreeMap::new()) };
         static TRACE_READS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        // Reads left before a word changes: (address, reads, new value).
+        static AFTER: RefCell<Vec<(usize, u32, u32)>> = const { RefCell::new(Vec::new()) };
         static LOG: RefCell<Vec<Access>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -53,7 +55,20 @@ pub(crate) mod fake {
                 LOG.with(|log| log.borrow_mut().push(Access::Read(address)));
             }
         });
-        WORDS.with(|w| w.borrow().get(&address).copied().unwrap_or(0))
+        let value = WORDS.with(|w| w.borrow().get(&address).copied().unwrap_or(0));
+        AFTER.with(|after| {
+            after.borrow_mut().retain_mut(|(at, reads, new)| {
+                if *at != address {
+                    return true;
+                }
+                *reads -= 1;
+                if *reads == 0 {
+                    set(address, *new);
+                }
+                *reads != 0
+            })
+        });
+        value
     }
     pub(crate) fn write(address: usize, value: u32) {
         LOG.with(|l| l.borrow_mut().push(Access::Write(address, value)));
@@ -76,6 +91,10 @@ pub(crate) mod fake {
     /// Make `read(address)` return `value`.
     pub(crate) fn set(address: usize, value: u32) {
         WORDS.with(|w| w.borrow_mut().insert(address, value));
+    }
+    /// Make `read(address)` return `value` after `reads` more reads.
+    pub(crate) fn set_after_reads(address: usize, reads: u32, value: u32) {
+        AFTER.with(|after| after.borrow_mut().push((address, reads, value)));
     }
     pub(crate) fn trace_reads() {
         TRACE_READS.with(|trace| trace.set(true));
