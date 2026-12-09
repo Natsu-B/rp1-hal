@@ -2,9 +2,8 @@
 
 STATIC
 
-- **STATIC; HW · 2026-12-09 for the gates and the round trip.** Fix: an IRQ receive wait
-  could sleep to its deadline with data waiting. A
-  publication whose data the waiter did not see (RP1's `send_slice(&[])` or `flush()` on an
+- **STATIC; HW · 2026-12-09 for the gates, the round trip and the Linux re-arm.** Fix: an IRQ
+  receive wait could sleep to its deadline with data waiting. A publication whose data the waiter did not see (RP1's `send_slice(&[])` or `flush()` on an
   empty ring, or an overwrite `head` read mid-wrap) spent the waiter's ticket, and the next
   publication sent no pulse. Linux's `WaitSet` (and so every IRQ `wait`/`recv`) and RP1's
   `RingRx::wait` / `RingTx::wait_writable` now arm a fresh ticket when an endpoint looks empty
@@ -20,8 +19,11 @@ STATIC
   with a message left, which also retries a pulse that failed earlier.
   With this fix and the two below, the hardware gates (wake, GPIO link, baselines, ping, SHM)
   pass unchanged, and the link IRQ round trip of the baseline-irq and wake rows shows no shift
-  from main (HW · 2026-12-09). A spent ticket without visible data was not produced on
-  hardware; the re-arm rests on the host tests.
+  from main (HW · 2026-12-09). The Linux-side re-arm was observed on hardware with an empty
+  wake forced by a lab hook (`lab/ticket-rearm`, HW · 2026-12-09): the fixed reader returned in
+  about 20 ms in 100 of 100 rounds, and the reader before the fix slept to its 1 s deadline in
+  100 of 100. A spent ticket produced by product code (including the overwrite `head` read
+  mid-wrap) and RP1's `wait()` re-arm were not produced on hardware and rest on the host tests.
 
 - **STATIC.** Fix: RP1's IRQ `send`, `send_slice` and `flush` returned success when the
   notification step found the session gone (PERSTn took the window after the entry check).
