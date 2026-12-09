@@ -156,6 +156,21 @@ impl<S: Copy + Eq, F: Live<S>> Waiter<S, F> {
         Ok(())
     }
 
+    /// [`Self::arm`] for an endpoint's first arm, which checks the arm store's readback: a
+    /// window lost after the session check reads all ones there, outside the ticket encoding,
+    /// and that is reported as a lost session with the waiter left unarmed. Later arms leave
+    /// that to the caller's next session check, which keeps them as short as before.
+    pub fn arm_checked(&mut self) -> Result<(), SessionError> {
+        check(self.scope, self.live.live())?;
+        let seq = load(self.words.seq);
+        self.arm = next_ticket(self.arm, seq, self.acked, LAST_TICKET);
+        if commit(self.words.arm, self.arm) != self.arm {
+            return Err(SessionError::Restarted);
+        }
+        self.armed = true;
+        Ok(())
+    }
+
     /// Lab control only: [`Self::arm`] without the readback of the arm store that the
     /// protocol needs.
     #[cfg(feature = "test-hooks")]
