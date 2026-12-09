@@ -120,8 +120,13 @@ pub(crate) mod sealed {
         }
 
         /// Pulse for an armed, flagged reply unless the reader has already consumed it.
-        fn wake_requested<T: Message>(&mut self, _: Token, _: &shm::RingTx<T>) -> bool {
-            false
+        /// [`Lost`] if the session no longer validates; nothing is pulsed then.
+        fn wake_requested<T: Message>(
+            &mut self,
+            _: Token,
+            _: &shm::RingTx<T>,
+        ) -> Result<bool, Lost> {
+            Ok(false)
         }
     }
 
@@ -560,20 +565,25 @@ impl sealed::Notify for HostIrq {
     }
 
     #[inline(always)]
-    fn wake_requested<T: Message>(&mut self, _: sealed::Token, ring: &shm::RingTx<T>) -> bool {
+    fn wake_requested<T: Message>(
+        &mut self,
+        _: sealed::Token,
+        ring: &shm::RingTx<T>,
+    ) -> Result<bool, sealed::Lost> {
         if Self::load_ctrl(self.ctrl, shm::wake::RX_WAIT) & 1 == 0 {
-            return false;
+            return Ok(false);
         }
-        let fresh = self.publisher.publish_if(
-            || {
-                let _ = unsafe { self.data.cast::<u32>().read_volatile() };
-            },
-            || Self::requested_head(self.ctrl, ring),
-        );
-        if let Ok(fresh) = fresh {
-            self.pulse.pending |= fresh;
-        }
-        self.retry()
+        let fresh = self
+            .publisher
+            .publish_if(
+                || {
+                    let _ = unsafe { self.data.cast::<u32>().read_volatile() };
+                },
+                || Self::requested_head(self.ctrl, ring),
+            )
+            .map_err(|_| sealed::Lost)?;
+        self.pulse.pending |= fresh;
+        Ok(self.retry())
     }
 }
 
@@ -1137,6 +1147,91 @@ mod tests {
         arm(2, 5);
         assert_eq!(server.serve(4, |n| n), Ok(Progress::Idle));
         assert_eq!(pulses(), 0, "an unflagged request cannot send an IRQ");
+        assert_eq!(replies.pop(), Ok(Some(23)));
+    }
+
+    /// A direct RPC reply whose requested wake finds the session lost: `serve` returns
+    /// `LinkLost` instead of `Idle`, and a pulse that failed earlier is not retried.
+    #[test]
+    fn a_requested_reply_wake_on_a_lost_session_is_link_lost() {
+        use crate::{
+            RingRx, RingTx, Server,
+            mmio::fake::{self, Access},
+        };
+        use rp1_proto::{
+            LINK_START, link,
+            shm::wake::{RPC_WAIT_HEAD, RX_SEQ, RX_WAIT},
+        };
+
+        let window = LINK_START as usize;
+        let status = window + link::SHM_STATUS;
+        fake::set(status, link::SHM_READY);
+        fake::set(window + link::SHM_GENERATION, 2);
+        fake::set(window + mailbox::BOOT_EPOCH, 2);
+        fake::alias(MSIX_CFG_SET, MSIX_CFG, true);
+        fake::alias(MSIX_CFG_CLR, MSIX_CFG, false);
+        let (mut down, mut down_ctrl) = ([0u64; 64], [0u64; 16]);
+        let (mut up, mut up_ctrl) = ([0u64; 64], [0u64; 16]);
+        let (down, down_ctrl, up, up_ctrl): (*mut u8, *mut u8, *mut u8, *mut u8) = (
+            down.as_mut_ptr().cast(),
+            down_ctrl.as_mut_ptr().cast(),
+            up.as_mut_ptr().cast(),
+            up_ctrl.as_mut_ptr().cast(),
+        );
+        let ov = shm::Overflow::Reject;
+        let mut requests =
+            unsafe { shm::RingTx::attach(down, 512, down_ctrl, 128, 4, ov) }.unwrap();
+        let mut replies = unsafe { shm::RingRx::attach(up, 512, up_ctrl, 128, 4, ov) }.unwrap();
+        let doorbell =
+            unsafe { WakeDoorbell::<27, 1>::attach(down, down_ctrl, true, false) }.unwrap();
+        let rx = RingRx::open(
+            unsafe { shm::RingRx::<u32>::attach(down, 512, down_ctrl, 128, 4, ov) }.unwrap(),
+            doorbell,
+        );
+        let tx = RingTx::new(
+            unsafe { shm::RingTx::<u32>::attach(up, 512, up_ctrl, 128, 4, ov) }.unwrap(),
+            unsafe { HostIrq::attach(up, up_ctrl, false) }.unwrap(),
+        );
+        let mut server = Server::new(tx, rx);
+        let arm = |head, ticket| unsafe {
+            up_ctrl
+                .add(RPC_WAIT_HEAD)
+                .cast::<u32>()
+                .write_volatile(head);
+            up_ctrl.add(RX_WAIT).cast::<u32>().write_volatile(ticket);
+        };
+        let pulses = || {
+            fake::take()
+                .into_iter()
+                .filter(|access| *access == Access::Write(MSIX_CFG_SET, MSIX_CFG_TEST))
+                .count()
+        };
+
+        // The first reply's pulse fails locally and stays pending.
+        requests.push_request(&17u32, true).unwrap();
+        arm(1, 1);
+        fake::set(TIMER_INTS, ALARM_BIT);
+        assert_eq!(server.serve(2, |n| n), Ok(Progress::Idle));
+        fake::set(TIMER_INTS, 0);
+        assert_eq!(pulses(), 0);
+        assert_eq!(server.pulse_failures(), 1);
+        assert_eq!(replies.pop(), Ok(Some(17)));
+
+        // The session is lost after the second reply's push, before its wake validates.
+        requests.push_request(&23u32, true).unwrap();
+        arm(2, 3);
+        let served = server.serve(2, |n| {
+            fake::set_after_reads(status, 1, link::SHM_WINDOW_LOST);
+            n
+        });
+        assert_eq!(served, Err(Error::LinkLost));
+        assert_eq!(
+            pulses(),
+            0,
+            "the failed validation retried the pending pulse"
+        );
+        assert_eq!(unsafe { up.add(RX_SEQ).cast::<u32>().read_volatile() }, 1);
+        fake::set(status, link::SHM_READY);
         assert_eq!(replies.pop(), Ok(Some(23)));
     }
 

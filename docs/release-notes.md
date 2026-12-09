@@ -28,6 +28,11 @@ STATIC
   `Server` now panics on an overwrite reply ring (an `rpc` declaration has none), which lets
   its reply wake read only the low `tail` word.
 
+- **STATIC.** Fix: RP1's `Server::serve` returned `Idle` when the reply wake that a direct
+  request asked for found the session gone, so a loop could sleep without seeing the loss,
+  and a pulse that had failed earlier was still retried. It now returns `LinkLost` and pulses
+  nothing.
+
 - **STATIC.** Fix: on Linux, a direct IRQ RPC `call` whose deadline had already passed
   returned `Busy` while another wait held the session's listener. It now returns `Timeout`
   first, sending nothing; protocol.md no longer says that a zero-timeout `call` forces the

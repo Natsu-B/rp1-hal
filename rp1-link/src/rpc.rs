@@ -46,7 +46,8 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
     /// returned first. An idle server with a full reply ring also rearms request notification.
     /// A session lost at a reply's wake ends the batch: the reply stays published without a
     /// pulse, no further request is taken, and the call returns [`Error::LinkLost`] (later
-    /// calls return `ReplyFailed`, as above).
+    /// calls return `ReplyFailed`, as above). The wake a direct request asked for runs after
+    /// the drain; a session lost there also returns [`Error::LinkLost`], with nothing pulsed.
     pub fn serve(
         &mut self,
         max: u32,
@@ -79,7 +80,7 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
         // The host can arm after the reply. Its second force runs this check
         // even if there are no requests left to drain.
         if self.reply_requested {
-            self.tx.notify.wake_requested(Token(()), &self.tx.ring);
+            self.tx.notify.wake_requested(Token(()), &self.tx.ring)?;
         }
         Ok(progress)
     }
