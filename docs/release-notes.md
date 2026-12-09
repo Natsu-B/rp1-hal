@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** Fix: the lab fixture `IrqEvents::count_until` reported a poll that returned
+  `POLLERR`, `POLLHUP` or `POLLNVAL` without `POLLIN` as a quiet vector
+  (`ready_at_deadline: false`). It now returns an error. Host test.
+
 - **STATIC.** Fix: on Linux, a `WaitSet` whose deadline passed while it armed its tickets
   took the scan after arming as an ordinary one: data published meanwhile came back `Ready`
   without the final scan's count intake, spent-ticket check and `NotifyLost`, and an empty

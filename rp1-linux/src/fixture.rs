@@ -89,6 +89,7 @@ impl IrqEvents {
     /// disables it in its handler; while it is disabled the kernel neither counts nor delivers
     /// a new interrupt, so a reader that never enables it sees one interrupt at most. Several
     /// interrupts between two reads count once. The deadline is checked before every read.
+    /// A poll that reports an error flag (`POLLERR`, `POLLHUP`, `POLLNVAL`) is an error.
     pub fn count_until(&mut self, end: Instant) -> Result<Count> {
         let mut count = Count::default();
         loop {
@@ -104,7 +105,8 @@ impl IrqEvents {
         }
     }
 
-    /// Waits until a count is ready to read or `end`; true if one is ready.
+    /// Waits until a count is ready to read or `end`; true if one is ready, an error if the
+    /// poll reports an error flag.
     fn readable(&self, end: Option<Instant>) -> Result<bool> {
         let mut fds = [libc::pollfd {
             fd: self.0.as_fd().as_raw_fd(),
@@ -112,7 +114,12 @@ impl IrqEvents {
             revents: 0,
         }];
         poll_until(&mut fds, end)?;
-        Ok(fds[0].revents & libc::POLLIN != 0)
+        let revents = fds[0].revents;
+        // A failed poll is not a quiet vector, even when no count was read.
+        if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(Error::setup(format!("rp1:irq poll flags {revents:#x}")));
+        }
+        Ok(revents & libc::POLLIN != 0)
     }
 }
 
@@ -127,5 +134,21 @@ mod tests {
         assert!(check_word(0x2e).is_err());
         assert!(check_word(LINK_PAGE).is_err());
         assert!(check_word(usize::MAX - 3).is_err());
+    }
+
+    /// A poll at the deadline that reports an error flag without `POLLIN` is a failure, not a
+    /// quiet vector.
+    #[test]
+    fn a_failed_poll_at_the_deadline_is_an_error() {
+        use std::{fs::File, os::fd::OwnedFd};
+        // The write end of a pipe whose reader has gone polls as `POLLERR` only.
+        let (reader, writer) = std::io::pipe().unwrap();
+        let mut events = IrqEvents(Listener::enable(File::from(OwnedFd::from(writer))).unwrap());
+        drop(reader);
+        let result = events.count_until(Instant::now());
+        let Err(Error::Io(error)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
     }
 }
