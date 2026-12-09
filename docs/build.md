@@ -138,7 +138,7 @@ gpiomem を、予測どおり rp1boot が無効化した。
 - 通ると 1 行で、大きさは `<キー> <使用>/<上限> B (<残り> left)`、hot exit は `<キー> <数> (limit <上限>)`、基準値は
   `resident_calls <数> (baseline <基準値>)` の形で並ぶ。基準値を超えた数は、その後の `warning:` の行で示す。例は
   [Getting started](getting-started.md#3-build-firmware-and-boot-set-inputs) の予算の行。
-- 失敗すると、合わない項目をすべて `; ` でつないだ 1 つのエラーにする（例: `image 25600 B exceeds its 25512 B size budget`、
+- 失敗すると、合わない項目をすべて `; ` でつないだ 1 つのエラーにする（例: `image 25900 B exceeds its 25816 B size budget`、
   `hot_indirect 1 exceeds its limit 0`、`NOTE owns blocks …, expected …`）。基準値の表示はしない。
 
 ### hot exit の検査
