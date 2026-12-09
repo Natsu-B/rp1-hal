@@ -299,7 +299,11 @@ impl<S: Copy + Eq, F: Live<S>> Publisher<S, F> {
         {
             return Ok(false);
         }
-        commit(self.words.seq, arm);
+        // The window can be lost after the session check: a readback through it reads all
+        // ones, outside the ticket encoding. Nothing was published then.
+        if commit(self.words.seq, arm) != arm {
+            return Err(SessionError::Restarted);
+        }
         self.seq = arm;
         Ok(true)
     }
@@ -338,10 +342,11 @@ fn load(word: *const u8) -> u32 {
     value
 }
 
-fn commit(word: *mut u8, value: u32) {
+/// Store `value` and read it back through the same window; returns the readback.
+fn commit(word: *mut u8, value: u32) -> u32 {
     barrier();
     unsafe { st(word, 0, value.to_le()) };
-    let _ = load(word);
+    load(word)
 }
 
 // Last in the module: an impl block before the others would renumber their symbol names.

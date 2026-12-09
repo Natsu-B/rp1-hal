@@ -845,3 +845,52 @@ fn unflushed_arm_follows_the_credit_readback_and_stays_posted() {
         posted.log
     );
 }
+
+/// PERSTn after the publisher's session check: the seq readback through the lost window reads
+/// all ones, a value outside the ticket encoding. The publisher must report the loss instead of
+/// asking for a pulse.
+#[test]
+fn a_seq_readback_through_a_lost_window_is_not_a_publication() {
+    use super::bus::{self, Bus};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct LoseAtSeq {
+        seq: usize,
+        lost: bool,
+    }
+
+    impl Bus for LoseAtSeq {
+        fn load(&mut self, addr: usize, _: usize) -> u64 {
+            if self.lost {
+                return u32::MAX.into();
+            }
+            unsafe { (addr as *const u32).read_volatile() }.into()
+        }
+
+        fn store(&mut self, addr: usize, _: usize, value: u64) {
+            unsafe { (addr as *mut u32).write_volatile(value as u32) };
+            self.lost |= addr == self.seq;
+        }
+
+        fn barrier(&mut self) {}
+
+        fn is_32_bit(&self) -> bool {
+            true
+        }
+    }
+
+    let mut data = mem::<CONTROL_SIZE>();
+    let mut ctrl = mem::<CONTROL_SIZE>();
+    let (data, ctrl) = (data.0.as_mut_ptr(), ctrl.0.as_mut_ptr());
+    let live = || Session::new(2, 2);
+    let mut waiter = unsafe { Words::rx(data, ctrl).waiter(live().unwrap(), live) }.unwrap();
+    waiter.arm().unwrap();
+    let mut publisher = unsafe { Words::rx(data, ctrl).publisher(live().unwrap(), live) }.unwrap();
+    let bus = Rc::new(RefCell::new(LoseAtSeq {
+        seq: data.addr() + RX_SEQ,
+        lost: false,
+    }));
+    let result = bus::run(&bus, || publisher.publish(|| {}));
+    assert!(bus.borrow().lost);
+    assert_eq!(result, Err(SessionError::Restarted));
+}
