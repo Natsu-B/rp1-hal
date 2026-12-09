@@ -109,15 +109,18 @@ STATIC
   produced on hardware.
 
 - **STATIC.** Behavior change in the generated `open` / `open_until`: an IRQ receive
-  endpoint's first arm now checks the window and session and the arm's readback, and a lost
-  window there fails the open before the next endpoint attaches. That loss, and any other
-  `LinkLost` an endpoint sees while attaching, is returned as `OpenError::LinkLost`, as from
-  the open's own status checks; `OpenError::Attach` no longer carries `LinkLost`. Before, the
-  first arm's failure was ignored and the open went on to the remaining endpoints. Host tests.
+  endpoint's first arm already failed the open when its session check found the window lost;
+  it now also checks the arm's readback, and a mismatch fails the open before the next
+  endpoint attaches (before, it was ignored). That loss, and any other `LinkLost` an endpoint
+  sees while attaching, is returned as `OpenError::LinkLost` (for `open` and `open_until`,
+  inside `OpenUntilError::Open`), as from the open's own status checks; `OpenError::Attach`
+  no longer carries `LinkLost`. Host tests.
 
 - **STATIC.** Fix: on Linux, an IRQ send or credit publication whose BAR2 sequence readback
-  came back all ones returned `PeerDown(Restarted)`. Like every other all-ones BAR2 read it
-  now returns `PeerDown(LinkDown)` (the link page decides). Host test.
+  came back all ones returned `PeerDown(Restarted)`. A failed publisher check or readback is
+  now classified by a following `SHM_STATUS` sample: all ones or `SHM_WINDOW_LOST` gives
+  `PeerDown(LinkDown)`, anything else `PeerDown(Restarted)`, so a readable status after an
+  all-ones readback still reports `Restarted`. Host test.
 
 - **STATIC.** Fix: on Linux, a direct IRQ RPC `call` whose deadline had already passed
   returned `Busy` while another wait held the session's listener. It now returns `Timeout`

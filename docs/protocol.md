@@ -296,7 +296,8 @@ Linux は BAR1 の SET で対象コアの `PROCn_INTF` force を立てる。
    通知側は seq を commit してから pulse するので、使われた seq は count・イベントより先に見えうるが後には
    ならない。そこでこの確認（使われた ticket の検査）は、条件が ready でない走査のうち、新しい起床
    （Linux は IRQ count、RP1 はドアベルのイベント。RP1 では arm 直後の最初の probe でもありうる）を
-   伴うものと、期限の最後の走査だけで行う。眠る前の走査や、データの見える走査ではこの検査をしない
+   伴うものと、期限の最後の走査だけで行う。RP1 の `wait_any` は加えて最初の probe で必ず行う（呼び出しの前の
+   drain や `respond` が arm した ticket は、その count が入口の前に記録済みのことがある）。眠る前の走査や、データの見える走査ではこの検査をしない
    （ACK は従来どおり seq を読む）。データを見ずに ticket が使われ、その通知が失われた場合、待機側が
    それを知るのは期限（最後の走査・`NotifyLost`）であって、それより早くはない。
    Linux の RPC は ready を確認して即座に解除するとき、同じ BAR2 制御窓に ACK → arm
@@ -542,21 +543,28 @@ proc0 は新世代の直前の奇数を書いて readback する。その間に�
 arm/seq/ACK をゼロ化して各語を readback し、header を書き、最後に偶数世代を commit/readback
 する。Linux は Ready の status、NOTE digest、boot epoch、偶数世代、accepted caps を照合する。
 奇数世代、別の世代、別の boot epoch は既存の ring handle を失効させる。Linux ではこれが `PeerDown(Restarted)`、
-窓の喪失は `PeerDown(LinkDown)`。RP1 側（rp1-link の端点）では、どちらも `LinkLost` として返る。
+窓の喪失は `PeerDown(LinkDown)`。Linux の publisher（送信と credit）の確認か seq の readback が失敗したときは、続けて読む
+`SHM_STATUS` で分ける: 全ビット 1 か `SHM_WINDOW_LOST` なら `LinkDown`、そうでなければ `Restarted`（readback が全ビット 1 でも、
+その後の status が読めれば `Restarted`）。RP1 側（rp1-link の端点）では、どちらも `LinkLost` として返る。
 
 RP1 側の端点がいつ確かめるか（STATIC）: 各呼び出しは入口で窓とセッションを 1 回確かめる。batch の途中
 （`RingRx::drain` の callback の合間、`RingTx::push_with` の `fill` の合間、`push_slice`）では確かめない。
 そのため、入口の確認の後に失われた窓へ、slot・`head`・`tail` の書き込みが向かうことがある。窓は同じ cold boot の間は
 戻らないので、その書き込みは届かないだけで、次のセッションの領域には届かない。その喪失を報告するのは次のとおり:
 
-- `drain`（doorbell の ticket か credit がある端点）: batch の後の ACK・arm・credit の公開がセッションを確かめるので、
-  同じ呼び出しが `LinkLost` を返す。例外は credit のない ring（IRQ の overwrite RX など）で batch が `max` を使い切ったとき:
-  ACK・arm の段を通らずに `Ok(Progress::More)` を返し、喪失は次の呼び出しが返す。
+- `drain` / `respond` / `serve`（doorbell の ticket か credit がある端点）: 同じ呼び出しが喪失を返すかは、batch の後に
+  走る段で決まる。credit の公開（`tail` が進んだとき。readback も確かめる）、入口で arm されていた ticket の ACK と取消し、
+  空になった ring での新しい arm は、どれも先にセッションを確かめるので、その前に失われた窓は `LinkLost` で返る。
+  どの段も走らないのは、credit のない ring（IRQ の overwrite RX など）で入口の ticket が取消し済みのまま batch が `max` を
+  使い切ったとき: `Ok(Progress::More)` を返す。また、セッションを確かめた後の arm（RX の arm、`respond` / `serve` の
+  応答 credit の arm）は store を readback しないので、確認と readback の間に失われた窓では `Ok(Progress::Idle)` を返す。
+  どちらの場合も、喪失は次の呼び出しか、続く待機（`wait_any` など）の走査が `LinkLost` で返す。
   callback に渡した message は、喪失の前に Linux が書いた手元 SRAM の値。
 - `drain`（`Poll` で credit なし、または ticket のない直接要求）と `push` / `push_slice` / `push_with`: 入口の後には
-  確かめないので、その呼び出しは成功を返す（`drain` は `Progress`、`push` は `()`、`push_slice` / `push_with` は書いた件数）。
-  喪失は次の呼び出し（`flush` や `send` の通知を含む）が `LinkLost` で返す。
-  返る件数や `Progress` は書き込みを出したことを示すだけで、届いたことは示さない（喪失がなくても posted 書き込みは同じ）。
+  確かめないので、その呼び出しは喪失のないときと同じ結果を返す（`drain` は `Progress`、`push` は `()` か `Full` などの
+  ring のエラー、`push_slice` / `push_with` は書いた件数）。喪失は次の呼び出し（`flush` や `send` の通知を含む）が
+  `LinkLost` で返す。`Progress` は書き込みを示さない（空の ring の `drain` は `tail` を書かずに `Idle` を返す）。返る件数も
+  書き込みを出したことを示すだけで、届いたことは示さない（喪失がなくても posted 書き込みは同じ）。
 
 ### 4.3 実機での受け入れ
 

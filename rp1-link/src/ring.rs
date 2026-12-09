@@ -224,11 +224,17 @@ impl<T: Message, W: Wake> RingRx<T, W> {
     /// requirement as [`Self::recv`] applies.
     ///
     /// The window and session are checked on entry, not between messages; `f` gets messages
-    /// from local SRAM, and `tail` stores can reach a window lost since the check. With a
-    /// doorbell ticket or credit, the acknowledgement, arm or credit after the batch
-    /// revalidates, so this call returns [`Error::LinkLost`], except for a ring without credit
-    /// whose batch used up `max`: it returns [`Progress::More`] without that step, and the next
-    /// call reports the loss. A `Poll` ring without credit leaves the loss to the next call.
+    /// from local SRAM, and `tail` stores can reach a window lost since the check. Whether this
+    /// call reports such a loss depends on which step runs after the batch. A credit
+    /// publication (when `tail` moved; its readback is checked), the acknowledgement and cancel
+    /// of a ticket armed on entry, and a new arm on an empty ring each check the session first,
+    /// so a loss before that step returns [`Error::LinkLost`]. None runs on a ring without
+    /// credit whose ticket was retired on entry and whose batch used up `max`: that returns
+    /// [`Progress::More`]. An arm made after its session check (here, or by `respond`/`serve`
+    /// for reply credit) is not read back, so a loss between the check and the arm's
+    /// readback still returns [`Progress::Idle`]. In both cases the next call, or the next
+    /// scan of a wait, reports the loss. A `Poll` ring without credit leaves the loss to the
+    /// next call.
     #[inline(always)]
     pub fn drain(&mut self, max: u32, mut f: impl FnMut(T)) -> Result<Progress, Error> {
         self.try_drain(max, |value| {

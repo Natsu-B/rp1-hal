@@ -158,8 +158,9 @@ impl<S: Copy + Eq, F: Live<S>> Waiter<S, F> {
 
     /// [`Self::arm`] for an endpoint's first arm, which checks the arm store's readback: a
     /// window lost after the session check reads all ones there, outside the ticket encoding,
-    /// and that is reported as a lost session with the waiter left unarmed. Later arms leave
-    /// that to the caller's next session check, which keeps them as short as before.
+    /// and that is reported as a lost session. A waiter that was unarmed on entry then stays
+    /// unarmed; one that was armed keeps `is_armed()` with its local arm advanced. Later arms
+    /// leave that to the caller's next session check, which keeps them as short as before.
     pub fn arm_checked(&mut self) -> Result<(), SessionError> {
         check(self.scope, self.live.live())?;
         let seq = load(self.words.seq);
