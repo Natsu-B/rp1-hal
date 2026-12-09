@@ -900,3 +900,88 @@ fn a_ticket_spent_before_a_split_overwrite_head_is_replaced() {
     drop(wait);
     assert_eq!(rx.try_recv().unwrap(), Some(5));
 }
+
+/// Records the endpoint operations a wait performs: each one touches the shared windows.
+struct Counting<'a> {
+    rx: &'a mut RingRx<u32>,
+    ops: Vec<&'static str>,
+}
+impl Waitable for Counting<'_> {}
+impl crate::sealed::Waitable for Counting<'_> {
+    fn check(&self) -> Result<()> {
+        crate::sealed::Waitable::check(self.rx)
+    }
+    fn irq_endpoint(&self, session: *const ()) -> bool {
+        self.rx.irq_endpoint(session)
+    }
+    fn core(&self) -> u8 {
+        crate::sealed::Waitable::core(self.rx)
+    }
+    fn available(&self) -> u32 {
+        crate::sealed::Waitable::available(self.rx)
+    }
+    fn arm(&mut self) -> Result<()> {
+        self.ops.push("arm");
+        self.rx.arm()
+    }
+    fn acknowledge(&mut self) -> Result<()> {
+        self.ops.push("acknowledge");
+        self.rx.acknowledge()
+    }
+    fn acknowledge_and_cancel(&mut self) -> Result<()> {
+        self.ops.push("acknowledge_and_cancel");
+        self.rx.acknowledge_and_cancel()
+    }
+    fn cancel(&mut self) -> Result<()> {
+        self.ops.push("cancel");
+        crate::sealed::Waitable::cancel(self.rx)
+    }
+    fn rearm_if_spent(&mut self) -> Result<bool> {
+        self.ops.push("rearm_if_spent");
+        self.rx.rearm_if_spent()
+    }
+    fn stats(&mut self) -> &mut crate::WaitStats {
+        self.rx.stats()
+    }
+}
+
+/// The ticket operations of an IRQ wait, so that a check on the normal path cannot creep in:
+/// arming and the scans before the sleep never look for a spent ticket, and a count with data
+/// only acknowledges. Only a count that finds the endpoint empty looks, once.
+#[test]
+fn a_normal_wait_only_arms_and_acknowledges() {
+    let Rig {
+        session,
+        mut peer,
+        mut rx,
+        mut tx,
+    } = Rig::new();
+    let data = rx[0]._map.clone();
+    let mut counting = Counting {
+        rx: &mut rx[0],
+        ops: Vec::new(),
+    };
+    let end = Instant::now() + Duration::from_millis(200);
+    {
+        let mut endpoints: [&mut dyn Waitable; 1] = [&mut counting];
+        let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+        assert_eq!(wait.prepare(end).unwrap(), WaitState::Armed);
+        tx[0].push(&5).unwrap();
+        assert!(publish(&session.link, &data, 0, &mut peer));
+        assert_eq!(wait.dispatch(libc::POLLIN).unwrap(), WaitState::Ready(0));
+    }
+    assert_eq!(counting.ops, ["arm", "acknowledge", "cancel"]);
+
+    // A count with nothing to take: the one place that looks for a spent ticket.
+    counting.ops.clear();
+    assert_eq!(counting.rx.try_recv().unwrap(), Some(5));
+    {
+        let mut endpoints: [&mut dyn Waitable; 1] = [&mut counting];
+        let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+        assert_eq!(wait.prepare(end).unwrap(), WaitState::Armed);
+        peer.write_all(&1u32.to_ne_bytes()).unwrap();
+        assert_eq!(wait.dispatch(libc::POLLIN).unwrap(), WaitState::Armed);
+        wait.cancel().unwrap();
+    }
+    assert_eq!(counting.ops, ["arm", "rearm_if_spent", "cancel"]);
+}

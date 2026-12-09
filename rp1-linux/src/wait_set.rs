@@ -169,7 +169,10 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
             return Ok(WaitState::Ready(index));
         }
         if end.is_some_and(|end| Instant::now() >= end) {
-            return self.scan()?.map(WaitState::Ready).ok_or(Error::Timeout);
+            return self
+                .scan(false)?
+                .map(WaitState::Ready)
+                .ok_or(Error::Timeout);
         }
         self.session.check_header()?;
         #[cfg(test)]
@@ -186,13 +189,13 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         if self.rpc {
             // A solicited reply can arrive while we arm its receive ticket and
             // verify liveness. A ready reply needs no terminal mailbox arm.
-            if let Some(index) = self.scan()? {
+            if let Some(index) = self.scan(false)? {
                 return Ok(WaitState::Ready(index));
             }
             self.cleanup_checked = false;
             self.arm_mailbox()?;
         }
-        match self.scan()? {
+        match self.scan(false)? {
             Some(index) => Ok(WaitState::Ready(index)),
             None => Ok(WaitState::Armed),
         }
@@ -235,7 +238,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
                 stats.deadline_checks += u64::from(expired);
             }
         }
-        match self.scan()? {
+        match self.scan(woke)? {
             Some(index) if expired && !woke => {
                 self.endpoints[index].stats().late += 1;
                 if armed.report_lost {
@@ -319,13 +322,15 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         Ok(())
     }
 
-    fn scan(&mut self) -> Result<Option<usize>> {
+    /// `woke`: this scan follows an IRQ count. Only then can a ticket armed by this wait have
+    /// been spent: the publisher commits seq before the pulse that queues the count.
+    fn scan(&mut self, woke: bool) -> Result<Option<usize>> {
         self.check()?;
         self.cleanup_checked = true;
         let mut ready = None;
         for (index, ep) in self.endpoints.iter_mut().enumerate() {
             let mut available = ep.available() != 0;
-            if !available && self.tickets_armed && ep.rearm_if_spent()? {
+            if !available && woke && self.tickets_armed && ep.rearm_if_spent()? {
                 // A publication whose data this scan did not see (an empty batch, or an
                 // overwrite `head` read mid-wrap) spent the ticket. Look again under the new one.
                 available = ep.available() != 0;
