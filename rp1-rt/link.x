@@ -38,7 +38,6 @@ SECTIONS {
   .text : ALIGN(4) { *(.text .text.*); . = ALIGN(4); } > SRAM :code
   /* Not executable: `cargo rp1 check` decodes executable sections and refuses data in them. */
   .rodata : ALIGN(4) { *(.rodata .rodata.*); . = ALIGN(4); } > SRAM :code
-  .ARM.exidx : { *(.ARM.exidx*); } > SRAM :code
   .data : ALIGN(8) {
     __sdata = .; *(.data .data.*); *(.sdata .sdata.*); *(.got .got.*);
     . = ALIGN(4); __edata = .;
@@ -51,7 +50,8 @@ SECTIONS {
   .link ORIGIN(LINK) (NOLOAD) : { __link_start = .; . += LENGTH(LINK); __link_end = .; } > LINK :NONE
   .note.rp1 0 (INFO) : { KEEP(*(.note.rp1)); } :NONE
   .rp1.dtbo 0 (INFO) : { KEEP(*(.rp1.dtbo)); } :NONE
-  /DISCARD/ : { *(.ARM.extab*); *(.eh_frame*); }
+  /* Unwind tables: the firmware aborts on panic and nothing reads them. */
+  /DISCARD/ : { *(.ARM.exidx*); *(.ARM.extab*); *(.eh_frame*); }
 }
 ASSERT(__vectors0_end - __vectors0 == 320, "vector table 0 is not 320 bytes")
 ASSERT(SIZEOF(.vectors) == 832, "vector section is not 832 bytes")
