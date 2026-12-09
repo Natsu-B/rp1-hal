@@ -208,6 +208,19 @@ impl<S: Copy + Eq, F: Live<S>> Waiter<S, F> {
         Ok(())
     }
 
+    /// After a scan that found the endpoint not ready: if the publisher already spent the
+    /// current ticket (a pulse with no data seen), arm a fresh one, so that the next
+    /// publication notifies again. The caller then rechecks its ready condition. Returns
+    /// whether it re-armed.
+    pub fn rearm_if_spent(&mut self) -> Result<bool, SessionError> {
+        if !self.pending()? {
+            return Ok(false);
+        }
+        self.cancel_inner();
+        self.arm()?;
+        Ok(true)
+    }
+
     /// Cancel the current ticket. A newly reopened or already canceled waiter is idle.
     pub fn cancel(&mut self) -> Result<bool, SessionError> {
         check(self.scope, self.live.live())?;

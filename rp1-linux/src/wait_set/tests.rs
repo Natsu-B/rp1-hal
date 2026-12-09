@@ -232,6 +232,9 @@ impl crate::sealed::Waitable for FailCancel<'_> {
         crate::sealed::Waitable::cancel(self.0)?;
         Err(Error::Unsupported)
     }
+    fn rearm_if_spent(&mut self) -> Result<bool> {
+        self.0.rearm_if_spent()
+    }
     fn stats(&mut self) -> &mut crate::WaitStats {
         self.0.stats()
     }
@@ -805,4 +808,43 @@ fn window_loss_seen_by_the_mailbox_arm_is_link_down() {
             "{status:#x}: {result:?}"
         );
     }
+}
+
+/// RP1's `Publisher::publish` for endpoint `index`: commit the odd arm as seq unless it is
+/// already there, and pulse.
+fn publish(link: &Mapping, data: &Mapping, index: usize, peer: &mut UnixStream) -> bool {
+    let arm = control(link, index, shm::wake::RX_WAIT);
+    if arm & 1 == 0 || data.read(shm::wake::RX_SEQ) == arm {
+        return false;
+    }
+    data.write(shm::wake::RX_SEQ, arm);
+    peer.write_all(&1u32.to_ne_bytes()).unwrap();
+    true
+}
+
+#[test]
+fn a_publication_without_data_does_not_spend_the_ticket() {
+    let Rig {
+        session,
+        mut peer,
+        mut rx,
+        mut tx,
+    } = Rig::new();
+    let data = rx[0]._map.clone();
+    let mut endpoints: [&mut dyn Waitable; 1] = [&mut rx[0]];
+    let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+    let end = Instant::now() + Duration::from_millis(200);
+    assert_eq!(wait.prepare(end).unwrap(), WaitState::Armed);
+    // RP1's `send_slice(&[])` or `flush()` on an empty ring, or an overwrite reader that saw
+    // the wrapped `head` before `head_hi`: the ticket's seq is out with no data seen.
+    assert!(publish(&session.link, &data, 0, &mut peer));
+    assert_eq!(wait.dispatch(libc::POLLIN).unwrap(), WaitState::Armed);
+    tx[0].push(&5).unwrap();
+    assert!(
+        publish(&session.link, &data, 0, &mut peer),
+        "the waiter kept a spent ticket"
+    );
+    assert_eq!(wait.dispatch(libc::POLLIN).unwrap(), WaitState::Ready(0));
+    drop(wait);
+    assert_eq!(rx[0].try_recv().unwrap(), Some(5));
 }

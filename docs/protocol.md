@@ -270,6 +270,9 @@ Linux は BAR1 の SET で対象コアの `PROCn_INTF` force を立てる。
 3. 待機側は現在の arm と一致する seq を観測したときだけ ACK できる。同じアドレスを
    readback する。取消しは `arm + 1` を commit/readback する。現在の arm 以外の seq/ACK
    は効力を持たない。待機側は shared vector の起床ごとに全条件を再確認する。
+   条件が ready でないのに seq が現在の arm に等しい（データを見ずに ticket が使われた: 空のバッチや
+   `flush`、wrap 途中の overwrite の head）なら、次の奇数を arm し直して条件をもう一度確認してから眠る。
+   そうしないと、通知側は次の commit でも同じ seq を見て pulse しない（STATIC、ホスト試験）。
    Linux の RPC は ready を確認して即座に解除するとき、同じ BAR2 制御窓に ACK → arm
    の順で公開し、最後の arm の readback で両方を完了できる。
 4. arm は `0xffff_fffd` から `1` へ回り、現在の seq と直近の ACK に等しい候補を飛ばす。

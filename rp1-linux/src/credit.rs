@@ -140,6 +140,10 @@ impl<T: Message> sealed::Waitable for RingTx<T> {
         Ok(())
     }
 
+    fn rearm_if_spent(&mut self) -> Result<bool> {
+        Ok(self.credit_ticket()?.rearm_if_spent()?)
+    }
+
     fn stats(&mut self) -> &mut WaitStats {
         &mut self.stats
     }

@@ -322,7 +322,13 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         self.cleanup_checked = true;
         let mut ready = None;
         for (index, ep) in self.endpoints.iter_mut().enumerate() {
-            if ep.available() != 0 {
+            let mut available = ep.available() != 0;
+            if !available && self.tickets_armed && ep.rearm_if_spent()? {
+                // A publication whose data this scan did not see (an empty batch, or an
+                // overwrite `head` read mid-wrap) spent the ticket. Look again under the new one.
+                available = ep.available() != 0;
+            }
+            if available {
                 rp1_proto::barrier();
                 ready.get_or_insert(index);
                 // ACK only a ticket with an observed, sticky readiness condition.

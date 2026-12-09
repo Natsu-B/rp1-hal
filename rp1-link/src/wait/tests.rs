@@ -366,3 +366,46 @@ fn ring_probe_rechecks_ready_after_committing_the_arm() {
     assert_eq!(calls.get(), 2);
     assert_eq!(down.ctrl[shm::wake::RX_WAIT / 4], 2);
 }
+
+/// Linux's `Publisher::publish` for the RX words at `data`/`ctrl`: commit the odd arm as seq
+/// unless it is already there, and ring the doorbell.
+fn publish(data: *mut u8, ctrl: *mut u8) -> bool {
+    let word = |base: *mut u8, offset| unsafe { base.add(offset).cast::<u32>() };
+    let arm = unsafe { word(ctrl, shm::wake::RX_WAIT).read_volatile() };
+    let seq = word(data, shm::wake::RX_SEQ);
+    if arm & 1 == 0 || unsafe { seq.read_volatile() } == arm {
+        return false;
+    }
+    unsafe { seq.write_volatile(arm) };
+    ring_bell();
+    true
+}
+
+#[test]
+fn ring_receive_wait_rearms_a_ticket_spent_without_data() {
+    set_session(2);
+    let mut down = Memory::new();
+    let (mut peer, ring) = down.rings(4);
+    let (data, ctrl) = down.parts();
+    let mut rx = RingRx::open(
+        ring,
+        unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, true) }.unwrap(),
+    );
+    let mut published = [false; 2];
+    let result = rx.wait_with(
+        &mut driver(|step| match step {
+            // A publication whose data the waiter does not see: an overwrite `head` read
+            // mid-wrap, or a doorbell for nothing new.
+            1 => published[0] = publish(data, ctrl),
+            2 => {
+                peer.push(&13).unwrap();
+                published[1] = publish(data, ctrl);
+            }
+            _ => {}
+        }),
+        END,
+    );
+    assert_eq!(published, [true, true], "the waiter kept a spent ticket");
+    assert_eq!(result, Ok(()));
+    assert_eq!(rx.recv(), Ok(Some(13)));
+}

@@ -803,6 +803,8 @@ mod sealed {
         fn acknowledge(&mut self) -> crate::Result<()>;
         fn acknowledge_and_cancel(&mut self) -> crate::Result<()>;
         fn cancel(&mut self) -> crate::Result<()>;
+        /// [`rp1_proto::shm::wake::Waiter::rearm_if_spent`] on the endpoint's ticket.
+        fn rearm_if_spent(&mut self) -> crate::Result<bool>;
         fn stats(&mut self) -> &mut crate::WaitStats;
     }
 }
@@ -843,6 +845,13 @@ impl<T: Message> sealed::Waitable for RingRx<T> {
     fn cancel(&mut self) -> Result<()> {
         self.ticket.as_mut().ok_or(Error::Unsupported)?.cancel()?;
         Ok(())
+    }
+    fn rearm_if_spent(&mut self) -> Result<bool> {
+        Ok(self
+            .ticket
+            .as_mut()
+            .ok_or(Error::Unsupported)?
+            .rearm_if_spent()?)
     }
     fn stats(&mut self) -> &mut WaitStats {
         &mut self.stats

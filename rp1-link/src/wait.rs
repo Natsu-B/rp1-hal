@@ -154,7 +154,9 @@ fn probe(
         ticket.arm().map_err(link_lost)?;
         *prepared = true;
     }
-    if !ready() {
+    // A publication whose data this probe did not see spent the ticket: look again under a
+    // fresh one, so that the next publication rings the doorbell.
+    if !ready() && !(ticket.rearm_if_spent().map_err(link_lost)? && ready()) {
         return Ok(false);
     }
     rp1_proto::barrier();

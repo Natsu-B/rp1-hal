@@ -2,6 +2,13 @@
 
 STATIC
 
+- **STATIC.** Fix: an IRQ receive wait could sleep to its deadline with data waiting. A
+  publication whose data the waiter did not see (RP1's `send_slice(&[])` or `flush()` on an
+  empty ring, or an overwrite `head` read mid-wrap) spent the waiter's ticket, and the next
+  publication sent no pulse. Linux's `WaitSet` (and so every IRQ `wait`/`recv`) and RP1's
+  `RingRx::wait` / `RingTx::wait_writable` now arm a fresh ticket when an endpoint looks empty
+  under a spent one, and look again. Host tests reproduce it on both sides.
+
 - **STATIC.** `cargo rp1 check`'s hot exits had false negatives; they are closed, and the
   check counts four kinds ([rules](build.md#hot-exit-の検査)).
   - A handler call is hot when it dominates every return of the handler. Paths that end
