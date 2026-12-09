@@ -13,6 +13,7 @@ const HOOKS: &[(&str, &str)] = &[
         "fn __credit_then_arm_without_readback<F, G>",
     ),
     ("rp1-link/src/ring.rs", "fn __set_arm_readback"),
+    ("rp1-link/src/ring.rs", "fn __wake_even_if_consumed"),
     ("rp1-link/src/lib.rs", "fn __flush_probe_window"),
     ("rp1-linux/src/lib.rs", "fn __send_without_readback"),
     ("rp1-linux/src/lib.rs", "fn __push_without_wake"),

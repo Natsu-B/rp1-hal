@@ -123,6 +123,15 @@ impl<T: Message, N: Notify> RingTx<T, N> {
         }
         self.notify.wake(Token(()), &mut self.ring).result()
     }
+    /// Lab control only: [`Self::flush`] without its consumed-ring check, as `flush` was before
+    /// it skipped a ring the reader had emptied. On an empty ring this spends a waiting reader's
+    /// ticket without visible data (`lab/ticket-rearm`). Returns whether it pulsed.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn __wake_even_if_consumed(&mut self) -> Result<bool, Error> {
+        self.notify.check(Token(()))?;
+        self.notify.wake(Token(()), &mut self.ring).result()
+    }
     /// Free slots as last seen (a local load).
     pub fn free(&self) -> u32 {
         self.ring.free()
@@ -462,6 +471,27 @@ mod tests {
         assert_eq!(tx.flush(), Ok(false));
         assert_eq!(writes(), []);
         assert_eq!(memory.data.0[RX_SEQ..RX_SEQ + 4], [0; 4]);
+    }
+
+    /// The lab hook spends the ticket on an empty ring, as `flush` did before the fix; a later
+    /// send finds no armed ticket and does not pulse.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn the_lab_wake_spends_a_ticket_on_an_empty_ring() {
+        ready();
+        let mut memory = Memory::new();
+        memory.set_waiting(1);
+        let mut tx = memory.irq_tx();
+        assert_eq!(tx.__wake_even_if_consumed(), Ok(true));
+        assert_eq!(memory.data.0[RX_SEQ..RX_SEQ + 4], 1u32.to_le_bytes());
+        assert!(writes().contains(&(MSIX_SET, 2)), "no pulse");
+        // Spent: nothing to publish until the reader arms again.
+        assert_eq!(tx.__wake_even_if_consumed(), Ok(false));
+        assert_eq!(tx.send(&[1; 4]), Ok(()));
+        assert!(
+            !writes().contains(&(MSIX_SET, 2)),
+            "pulsed without an armed ticket"
+        );
     }
 
     /// An overwrite reader stopped a full 2^32 index lap behind has `tail` equal to `head` in
