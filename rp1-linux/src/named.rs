@@ -229,13 +229,14 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
     /// next wait once with no data.
     pub fn call_until(&mut self, request: &Req, end: Instant) -> Result<Rep> {
         if self.request_wake.is_some() {
-            // An expired call is a timeout, whoever holds the listener.
-            if Instant::now() >= end {
-                return Err(Error::Timeout);
-            }
             let session = self.rx.session.clone();
             let wake = &session.wake;
-            let _listener = wake.claim_listener()?;
+            // An expired call is a timeout, whoever holds the listener. A claimed listener
+            // leaves the check to `publish`, so the live path reads the clock no extra time.
+            let _listener = match wake.claim_listener() {
+                Err(Error::Busy) if Instant::now() >= end => return Err(Error::Timeout),
+                listener => listener?,
+            };
             let index = self.publish(request, Some(end))?;
             return self.wait_requested_reply(wake, index, end);
         }
