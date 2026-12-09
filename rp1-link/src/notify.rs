@@ -542,17 +542,6 @@ impl sealed::Notify for HostIrq {
         Ok(self.retry())
     }
 
-    #[inline(never)]
-    fn wake_after<T: Message>(
-        &mut self,
-        token: sealed::Token,
-        ring: &mut shm::RingTx<T>,
-        sent: Result<(), Error>,
-    ) -> Result<(), Error> {
-        sealed::Notify::wake(self, token, ring)?;
-        sent
-    }
-
     #[inline(always)]
     fn reserve<T: Message>(
         &mut self,
