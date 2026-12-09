@@ -62,12 +62,14 @@ impl<T: Message, N: Notify> RingTx<T, N> {
     }
     /// Publish a batch with one `head` store and at most one wake. Returns how many were
     /// written. It wakes also when the ring was full, so a caller retrying the rest of a batch
-    /// keeps a reader that went to sleep meanwhile informed.
+    /// keeps a reader that went to sleep meanwhile informed. An empty batch does not wake.
     #[inline(always)]
     pub fn send_slice(&mut self, values: &[T]) -> Result<usize, Error> {
         self.notify.check(Token(()))?;
         let sent = self.ring.push_slice(values);
-        self.notify.wake(Token(()), &mut self.ring);
+        if !values.is_empty() {
+            self.notify.wake(Token(()), &mut self.ring);
+        }
         Ok(sent)
     }
     /// Publish one message without waking the reader (a caller batching by hand); follow with
@@ -94,11 +96,14 @@ impl<T: Message, N: Notify> RingTx<T, N> {
         self.notify.check(Token(()))?;
         Ok(self.ring.push_with(count, fill))
     }
-    /// Wake the reader if it sleeps and was not woken for this sleep yet. Returns whether it
-    /// did (always `false` for a `Poll` ring).
+    /// Wake the reader if it sleeps, was not woken for this sleep yet and has a message left
+    /// to take. Returns whether it did (always `false` for a `Poll` ring).
     #[inline(always)]
     pub fn flush(&mut self) -> Result<bool, Error> {
         self.notify.check(Token(()))?;
+        if self.ring.all_consumed() {
+            return Ok(false);
+        }
         Ok(self.notify.wake(Token(()), &mut self.ring))
     }
     /// Free slots as last seen (a local load).
@@ -248,7 +253,7 @@ mod tests {
         LINK_START,
         shm::{
             CONTROL_SIZE, Overflow,
-            wake::{CREDIT_SEQ, CREDIT_WAIT, RX_WAIT},
+            wake::{CREDIT_SEQ, CREDIT_WAIT, RX_SEQ, RX_WAIT},
         },
     };
     use std::vec::Vec;
@@ -386,6 +391,18 @@ mod tests {
         // Same sleep: already notified.
         assert_eq!(tx.flush(), Ok(false));
         assert_eq!(tx.head(), 3);
+    }
+
+    #[test]
+    fn nothing_to_take_publishes_no_ticket() {
+        ready();
+        let mut memory = Memory::new();
+        memory.set_waiting(1);
+        let mut tx = memory.irq_tx();
+        assert_eq!(tx.send_slice(&[]), Ok(0));
+        assert_eq!(tx.flush(), Ok(false));
+        assert_eq!(writes(), []);
+        assert_eq!(memory.data.0[RX_SEQ..RX_SEQ + 4], [0; 4]);
     }
 
     #[test]

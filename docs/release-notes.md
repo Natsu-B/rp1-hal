@@ -8,6 +8,8 @@ STATIC
   publication sent no pulse. Linux's `WaitSet` (and so every IRQ `wait`/`recv`) and RP1's
   `RingRx::wait` / `RingTx::wait_writable` now arm a fresh ticket when an endpoint looks empty
   under a spent one, and look again. Host tests reproduce it on both sides.
+  RP1's `RingTx::send_slice(&[])`, and `flush()` on a ring whose reader took every message,
+  no longer publish a ticket or pulse.
 
 - **STATIC.** `cargo rp1 check`'s hot exits had false negatives; they are closed, and the
   check counts four kinds ([rules](build.md#hot-exit-の検査)).
