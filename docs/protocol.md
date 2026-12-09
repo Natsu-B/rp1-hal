@@ -274,9 +274,12 @@ Linux は BAR1 の SET で対象コアの `PROCn_INTF` force を立てる。
    条件が ready でないのに seq が現在の arm に等しい（データを見ずに ticket が使われた: 空のバッチや
    `flush`、wrap 途中の overwrite の head）なら、次の奇数を arm し直して条件をもう一度確認してから眠る。
    そうしないと、通知側は次の commit でも同じ seq を見て pulse しない（STATIC、ホスト試験）。
-   通知側は seq を commit してから pulse するので、この確認は arm 後に新しい起床（Linux は IRQ count、
-   RP1 はドアベルのイベント）があって条件が ready でない走査だけで行う。arm 直後の走査や、データの
-   見える走査では seq を読まない。
+   通知側は seq を commit してから pulse するので、使われた seq は count・イベントより先に見えうるが後には
+   ならない。そこでこの確認（使われた ticket の検査）は、条件が ready でない走査のうち、新しい起床
+   （Linux は IRQ count、RP1 はドアベルのイベント。RP1 では arm 直後の最初の probe でもありうる）を
+   伴うものと、期限の最後の走査だけで行う。眠る前の走査や、データの見える走査ではこの検査をしない
+   （ACK は従来どおり seq を読む）。データを見ずに ticket が使われ、その通知が失われた場合、待機側が
+   それを知るのは期限（最後の走査・`NotifyLost`）であって、それより早くはない。
    Linux の RPC は ready を確認して即座に解除するとき、同じ BAR2 制御窓に ACK → arm
    の順で公開し、最後の arm の readback で両方を完了できる。
 4. arm は `0xffff_fffd` から `1` へ回り、現在の seq と直近の ACK に等しい候補を飛ばす。
@@ -323,7 +326,8 @@ WaitSet は対象の端点（RX のデータ、または credit の空き）の 
 最初の走査で条件が既に成り立っていれば、count を待たずに ready を返す。
 `RPC_REPLY_WAKE` 未合意時の IRQ RPC は RX ticket を arm して再走査し、返信がなければ mailbox ticket を arm して
 再確認してから待つ。
-4 byte の count を受けたら `write(1)` を完了してから再走査する。空振りでは同じ ticket と期限を使う。
+4 byte の count を受けたら `write(1)` を完了してから再走査する。空振りでは同じ期限を使う。ticket は
+同じものを使うが、使われた ticket（上記の手順 3）は新しい ticket に置き換える。
 取消し時はその WaitSet の ticket を解除する。
 
 期限時も最初に未読 count を取り込む。可視の終端、世代の無効化、確認した PCIe

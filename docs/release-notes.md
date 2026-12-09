@@ -8,9 +8,11 @@ STATIC
   publication sent no pulse. Linux's `WaitSet` (and so every IRQ `wait`/`recv`) and RP1's
   `RingRx::wait` / `RingTx::wait_writable` now arm a fresh ticket when an endpoint looks empty
   under a spent one, and look again. Host tests reproduce it on both sides. Only a scan after
-  a new wake (an IRQ count on Linux, a doorbell event on RP1) that finds the endpoint empty
-  looks at the ticket, so a wait that arms, sleeps and wakes to data does no extra access
-  (host tests pin the ticket operations and the link-page reads).
+  a new wake (an IRQ count on Linux, a doorbell event on RP1) or the final scan at the deadline
+  looks at the ticket when it finds the endpoint empty, so a wait that arms, sleeps and wakes
+  to data does no extra access (host tests pin the ticket operations and the link-page reads).
+  If the notification of a ticket spent without visible data is lost, the waiter learns at its
+  deadline (the final scan, or `NotifyLost`), not earlier.
   RP1's `RingTx::flush()` no longer publishes a ticket or pulses when the reader has taken
   every message (on an overwrite ring both index words must match, so a reader a full index
   lap behind is still woken). `send_slice(&[])` now acts as `flush`: it still wakes a reader

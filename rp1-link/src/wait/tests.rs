@@ -367,6 +367,37 @@ fn ring_probe_rechecks_ready_after_committing_the_arm() {
     assert_eq!(down.ctrl[shm::wake::RX_WAIT / 4], 2);
 }
 
+/// The final probe looks for a spent ticket even without a doorbell event: a spend whose
+/// doorbell has not been recorded yet, with its data hidden from the first look (an overwrite
+/// `head` read mid-wrap), is found by the look under the replacement ticket, as late data.
+#[test]
+fn final_probe_rechecks_under_a_ticket_spent_without_an_event() {
+    set_session(2);
+    let scope = crate::generated::wake_session().unwrap();
+    let mut down = Memory::new();
+    let (data, ctrl) = down.parts();
+    let words = unsafe { shm::wake::Words::rx(data, ctrl) };
+    let mut ticket = unsafe { words.waiter(scope, LiveSession) }.unwrap();
+    ticket.arm().unwrap();
+    // The spend: Linux committed the arm as seq, with no doorbell event recorded yet.
+    unsafe {
+        let arm = ctrl.add(shm::wake::RX_WAIT).cast::<u32>().read_volatile();
+        data.add(shm::wake::RX_SEQ)
+            .cast::<u32>()
+            .write_volatile(arm);
+    }
+    let calls = Cell::new(0);
+    let ready = || {
+        calls.set(calls.get() + 1);
+        calls.get() == 2
+    };
+    assert_eq!(
+        probe(&mut ticket, &ready, &mut true, true, doorbell_events()),
+        Err(WaitError::NotifyLost)
+    );
+    assert_eq!(calls.get(), 2);
+}
+
 /// Linux's `Publisher::publish` for the RX words at `data`/`ctrl`: commit the odd arm as seq
 /// unless it is already there, and ring the doorbell.
 fn publish(data: *mut u8, ctrl: *mut u8) -> bool {
@@ -410,9 +441,10 @@ fn ring_receive_wait_rearms_a_ticket_spent_without_data() {
     assert_eq!(rx.recv(), Ok(Some(13)));
 }
 
-/// The MMIO accesses of a receive wait that sleeps once and wakes to data, so that a check on
-/// the normal path cannot creep in: no probe looks for a spent ticket unless a doorbell came
-/// and found nothing.
+/// The MMIO accesses of a receive wait whose first probe finds the ring empty and arms, and
+/// whose second probe (the fake driver runs no WFE; the peer pushes and rings in between)
+/// finds the data, so that a check on the normal path cannot creep in: neither probe looks
+/// for a spent ticket.
 #[test]
 fn a_normal_receive_wait_pins_its_accesses() {
     set_session(2);

@@ -163,9 +163,11 @@ fn probe(
     }
     // A publication whose data this probe did not see spent the ticket: look again under a
     // fresh one, so that the next publication rings the doorbell. The publisher commits seq
-    // before it rings, so only a probe after a new doorbell event can find the ticket spent.
+    // before it rings, so the spend can be visible before its doorbell event is recorded but
+    // not after. The check runs on a probe that sees a new event (which can be the first probe
+    // after the arm) and on the final probe; a lost doorbell leaves the spend to the final probe.
     if !ready()
-        && !(doorbell_events() != checked_events
+        && !((final_probe || doorbell_events() != checked_events)
             && ticket.rearm_if_spent().map_err(link_lost)?
             && ready())
     {
