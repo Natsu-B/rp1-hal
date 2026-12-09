@@ -74,12 +74,15 @@ impl<T: Message> RingTx<T, HostIrq> {
         wait(context, end, ticket, || self.ring.free() != 0)
     }
 
-    /// Send one message, waiting only until the given deadline for space. Either error leaves
+    /// Send one message, waiting only until the given deadline for space. Two outcomes leave
     /// the message unsent:
     /// - [`WaitError::NotifyLost`]: the deadline's last look after arming found space but no
     ///   credit doorbell had arrived for it;
-    /// - a timer timeout: no space by the deadline, or space with its doorbell but only at the
-    ///   deadline.
+    /// - [`WaitError::Timer`] with [`timer::Error::Timeout`]: no space by the deadline, or space
+    ///   with its doorbell but only at the deadline.
+    ///
+    /// A send stage that fails with `WaitError::Link(Error::LinkLost)` may already have
+    /// published the message, as [`RingTx::send`] describes; delivery is unknown.
     pub fn send_until(
         &mut self,
         value: &T,

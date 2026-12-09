@@ -42,6 +42,9 @@ impl<T: Message, N: Notify> RingTx<T, N> {
     }
 
     /// Publish one message and wake the reader if it sleeps.
+    ///
+    /// [`Error::LinkLost`] from the notification step comes after the push: the message may
+    /// already be published and the reader may see it, so delivery is unknown.
     #[inline(always)]
     pub fn send(&mut self, value: &T) -> Result<(), Error> {
         self.send_reply(value, None)
@@ -66,6 +69,9 @@ impl<T: Message, N: Notify> RingTx<T, N> {
     /// retrying the rest of a batch keeps a reader that went to sleep meanwhile informed. An
     /// empty batch acts as [`Self::flush`]: it wakes only a reader with a message left to take,
     /// which also retries a pulse that failed earlier.
+    ///
+    /// [`Error::LinkLost`] from the notification step comes after the push: the batch may
+    /// already be published and the reader may see it, so delivery is unknown.
     #[inline(always)]
     pub fn send_slice(&mut self, values: &[T]) -> Result<usize, Error> {
         self.notify.check(Token(()))?;
@@ -483,6 +489,8 @@ mod tests {
                 _ => tx.flush().map(drop),
             };
             assert_eq!(result, Err(Error::LinkLost), "call {call}");
+            // The push completed before the loss was seen: delivery is unknown.
+            assert_eq!(tx.head(), 1, "call {call}");
             assert_eq!(writes(), [], "call {call} pulsed");
         }
     }

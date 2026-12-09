@@ -15,7 +15,9 @@ STATIC
 
 - **STATIC.** Fix: RP1's IRQ `send`, `send_slice` and `flush` returned success when the
   notification step found the session gone (PERSTn took the window after the entry check).
-  They now return `LinkLost`, as the ring module documents.
+  They now return `LinkLost`, as the ring module documents. For `send` and `send_slice` the
+  error comes after the push: the message or batch may already be published and seen by the
+  reader, so delivery is unknown.
 
 - **STATIC.** Fix: on Linux, a direct IRQ RPC `call` whose deadline had already passed
   returned `Busy` while another wait held the session's listener. It now returns `Timeout`
