@@ -408,10 +408,14 @@ fn on_startup_kick<const PIN: u8>(deliver: impl FnOnce()) {
 
 #[rp1_rt::cold]
 fn deliver_startup() {
+    #[cfg(not(test))]
     deliver_startup_from(
         rp1_proto::LINK_START as *mut u8,
         rp1_hal::platform::__startup_window_live,
     );
+    // Host tests: the link page of the running test, and a live window.
+    #[cfg(test)]
+    startup_tests::LINK_PAGE.with(|page| deliver_startup_from(page.get(), || true));
 }
 
 fn deliver_startup_from(link: *mut u8, window_live: impl Fn() -> bool) {
@@ -1496,6 +1500,12 @@ mod startup_tests {
     use crate::mmio::fake::{self, Access};
     use rp1_proto::{link, status};
 
+    std::thread_local! {
+        /// The link page `deliver_startup` scans in a host test.
+        pub(super) static LINK_PAGE: core::cell::Cell<*mut u8> =
+            const { core::cell::Cell::new(core::ptr::null_mut()) };
+    }
+
     #[test]
     fn proc1_recovers_a_kick_that_arrived_before_its_vector_was_enabled() {
         type Kick = Doorbell<26, 1>;
@@ -1520,10 +1530,13 @@ mod startup_tests {
                 Access::Read(Kick::INTF),
             ]
         );
-        // A pending-vector reset can drop the first kick. The owner's initial
-        // scan still delivers the retained result once.
-        deliver_startup_from(base, || true);
-        assert_eq!(page[mailbox::SEQ / 4], 1);
+        // A pending-vector reset can drop the first kick: the force is gone. The owner's
+        // entry scan still delivers the retained result once.
+        fake::set(Kick::INTF, 0);
+        fake::take();
+        LINK_PAGE.with(|page| page.set(base));
+        unsafe { __startup_owner_enter() };
+        assert_eq!(page[mailbox::SEQ / 4], 1, "the owner entry did not scan");
         assert_eq!(
             fake::take()
                 .iter()
@@ -1531,6 +1544,8 @@ mod startup_tests {
                 .count(),
             1
         );
+        // A late kick for the same result finds it delivered and pulses nothing.
+        fake::set(Kick::INTF, 1 << 26);
         on_startup_kick::<26>(|| deliver_startup_from(base, || true));
         let accesses = fake::take();
         assert_eq!(

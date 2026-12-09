@@ -82,7 +82,7 @@ impl Memory {
 }
 
 #[test]
-fn ring_receive_wait_ready_first_and_arm_race() {
+fn ring_receive_wait_ready_first_then_data_published_between_probes() {
     set_session(2);
     let mut down = Memory::new();
     let (mut peer, ring) = down.rings(4);
