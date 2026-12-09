@@ -221,13 +221,13 @@ class CustomLink(unittest.TestCase):
 
 
 def row(seq, command, irq=1, kernel=None, stale=0, stale_late=0, late=0, outcome=None, completion=None,
-        proc1="Running", reason=0):
+        proc1="Running", reason=0, core=1, proc0="Running", proc0_reason=0):
     word = seq << 8 | command
-    return (f"LINK_WAKE_CMD seq={seq} core=1 command={command} word={word:#x} readback={word:#x} "
+    return (f"LINK_WAKE_CMD seq={seq} core={core} command={command} word={word:#x} readback={word:#x} "
             f"stale={stale} stale_late={stale_late} irq={irq} late={late} "
             f"kernel={irq + stale if kernel is None else kernel} vector=1 "
             f"completion_seq={seq if completion is None else completion} "
-            f"outcome={outcome or (2 if command == 4 else 1)} proc0=Running proc0_reason=0 "
+            f"outcome={outcome or (2 if command == 4 else 1)} proc0={proc0} proc0_reason={proc0_reason} "
             f"proc1={proc1} proc1_reason={reason}\n")
 
 
@@ -258,13 +258,13 @@ STATUS_END = ("RP1_STATUS epoch=2 shm=NotEnabled shm_generation=0 pcie=Up scmi=S
 
 
 class LinkWake(unittest.TestCase):
-    def verdict(self, text, uart0="", status=STATUS_END, booted=LINK_WAKE_ID):
+    def verdict(self, text, uart0="", status=STATUS_END, booted=LINK_WAKE_ID, plan=None):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp)
             capture(log, "proc0 tick 39\nproc0 tick 40\n", uart0, bundle=booted)
             (log / "probe.txt").write_text(text)
             (log / "status-end.txt").write_text(status)
-            return run(LINK_WAKE, log, "--bundle", LINK_WAKE_ID)
+            return run(LINK_WAKE, log, "--bundle", LINK_WAKE_ID, *(["--plan", plan] if plan else []))
 
     def check(self, out, name):
         return next(line for line in out.splitlines() if line.startswith(f"LINK_WAKE_CHECK name={name} "))
@@ -345,6 +345,92 @@ class LinkWake(unittest.TestCase):
                 code, out = self.verdict(**{"text": probe(), **change})
                 self.assertEqual(code, 1, out)
                 self.assertIn("result=FAIL", self.check(out, name))
+
+
+# proc0's terminal commands, one cold boot each: (plan, command, state, reason). Proc1 delivers
+# the terminal from its scan, so its completion word stays sequence 1's test pulse.
+PROC0_PLANS = (("proc0-stop", 1, "Stopped", 1), ("proc0-panic", 2, "Panicked", 0),
+               ("proc0-fault", 3, "Fault", 6))
+
+
+def proc0_row(command, state, reason, **kw):
+    return row(2, command, core=0, proc0=state, proc0_reason=reason, completion=1, outcome=2, **kw)
+
+
+def proc0_status(state, reason):
+    return ("RP1_STATUS epoch=2 shm=NotEnabled shm_generation=0 pcie=Up scmi=Serving(requests=60)\n"
+            f'RP1_CORE core=0 state={state} reason={reason} line=0 aux=0x0 beat=0 file=""\n'
+            'RP1_CORE core=1 state=Running reason=0 line=0 aux=0x0 beat=0 file=""\n')
+
+
+class LinkWakeProc0(LinkWake):
+    """The proc0 plans (not yet run on hardware): verdicts on made-up probe outputs."""
+
+    def plan_verdict(self, plan, command, state, reason, rows=None, status=None, **kw):
+        rows = rows or (TEST_ROW, proc0_row(command, state, reason))
+        return self.verdict(probe(rows=rows), status=status or proc0_status(state, reason), plan=plan, **kw)
+
+    def test_each_plan_passes(self):
+        for plan, command, state, reason in PROC0_PLANS:
+            with self.subTest(plan):
+                code, out = self.plan_verdict(plan, command, state, reason)
+                self.assertEqual(code, 0, out)
+                self.assertIn("LINK_WAKE_RESULT=PASS", out)
+                self.assertEqual(out.count("result=PASS"), 8, out)
+                self.assertIn("name=terminal_state ", out)
+                self.assertIn("name=terminal_pulse ", out)
+
+    def test_a_plan_judges_only_its_own_command(self):
+        # The proc1-stop capture under a proc0 plan, and a proc0 capture under the default plan.
+        code, out = self.verdict(probe(), plan="proc0-stop")
+        self.assertEqual(code, 1, out)
+        self.assertIn("result=FAIL", self.check(out, "transcript"))
+        code, out = self.verdict(probe(rows=(TEST_ROW, proc0_row(1, "Stopped", 1))),
+                                 status=proc0_status("Stopped", 1))
+        self.assertEqual(code, 1, out)
+        self.assertIn("result=FAIL", self.check(out, "transcript"))
+        # Another plan's terminal state.
+        code, out = self.plan_verdict("proc0-fault", 3, "Panicked", 0)
+        self.assertIn("want Fault reason 6", self.check(out, "terminal_state"))
+        code, out = self.plan_verdict("proc0-fault", 3, "Fault", 3)
+        self.assertIn("want Fault reason 6", self.check(out, "terminal_state"))
+
+    def test_the_terminal_pulse_needs_its_own_row(self):
+        plan, command, state, reason = PROC0_PLANS[1]
+        cases = {
+            "0 interrupts read and 0 counted": dict(irq=0),
+            "2 interrupts read and 2 counted": dict(irq=2),
+            "1 interrupts read and 0 counted": dict(kernel=0),
+        }
+        for why, change in cases.items():
+            with self.subTest(why):
+                code, out = self.plan_verdict(plan, command, state, reason,
+                                              rows=(TEST_ROW, proc0_row(command, state, reason, **change)))
+                self.assertEqual(code, 1, out)
+                self.assertIn(why, self.check(out, "terminal_pulse"))
+        # Proc1 ran a command it was not sent: its completion word moved.
+        moved = row(2, command, core=0, proc0=state, proc0_reason=reason, completion=2, outcome=1)
+        code, out = self.plan_verdict(plan, command, state, reason, rows=(TEST_ROW, moved))
+        self.assertIn("want sequence 1's test pulse", self.check(out, "terminal_pulse"))
+        for change, why in ((dict(stale=1, kernel=1), "stale activity before seq 2"),
+                            (dict(late=1), "in flight")):
+            code, out = self.plan_verdict(plan, command, state, reason,
+                                          rows=(TEST_ROW, proc0_row(command, state, reason, **change)))
+            self.assertEqual(code, 2, out)
+            self.assertIn(why, self.check(out, "terminal_pulse"))
+
+    def test_the_end_status(self):
+        plan, command, state, reason = PROC0_PLANS[0]
+        for status in (proc0_status("Stopped", 1).replace("scmi=Serving(requests=60)", "scmi=Quarantined"),
+                       proc0_status("Running", 0),
+                       proc0_status("Stopped", 1).replace("core=1 state=Running", "core=1 state=Panicked")):
+            code, out = self.plan_verdict(plan, command, state, reason, status=status)
+            self.assertEqual(code, 1, out)
+            self.assertIn("result=FAIL", self.check(out, "terminal_state"))
+        # proc1 must keep running in the row itself.
+        code, out = self.plan_verdict(plan, command, state, reason,
+                                      rows=(TEST_ROW, proc0_row(command, state, reason, proc1="Stopped")))
+        self.assertIn("proc1 Stopped", self.check(out, "terminal_state"))
 
 
 if __name__ == "__main__":

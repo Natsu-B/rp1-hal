@@ -52,8 +52,8 @@ word, ring the core's force) works, and proc1's deliberate stop publishes and pu
 The first run (HW · 2026-12-08 at `a84e610`, before the probe existed) saw the same states, but
 not the stop's interrupt: its scratch probe never opened `rp1:irq` (see below).
 
-Still HYP: proc0 terminals, panic and fault, PCIe down and IRQ53 (the rest of the paragraph
-above).
+Still HYP: proc0 terminals (planned below), proc1 panic and fault, PCIe down and IRQ53 (the rest
+of the paragraph above).
 
 **STATIC (Raspberry Pi Linux 6.12.75 source).** What a count that never enables `rp1:irq` can
 and cannot say.
@@ -91,6 +91,38 @@ python3 lab/link-wake/verify.py <log directory> --bundle "$(cat <log directory>/
 
 The runner writes `expected-bundle.txt` at deploy time from `rp1.bundle=` in the cmdline.txt
 it staged to TFTP.
+
+### proc0 terminals (STATIC · not run on hardware yet)
+
+The fixture's proc0 also takes commands 1, 2 and 3 (stop, panic, UsageFault). A parked proc0
+keeps serving SCMI, so these do not stop the clock provider. A core reaches one terminal state
+per boot, so each is its own cold boot, with proc1's test pulse first as on the default plan.
+Proc1 delivers proc0's terminal from its terminal scan, not from a command: it writes no
+completion word, which stays sequence 1's test pulse. The plans and their minima, fixed before
+any run (`verify.py --plan`):
+
+| Plan | Probe | proc0 after the command | Terminal pulse (the command's own row) |
+| --- | --- | --- | --- |
+| `proc0-stop` | `link-wake-probe 1:4 0:1` | Stopped, reason 1 | one interrupt read, one counted by the kernel |
+| `proc0-panic` | `link-wake-probe 1:4 0:2` | Panicked, reason 0 | the same |
+| `proc0-fault` | `link-wake-probe 1:4 0:3` | Fault, reason 6 (UsageFault) | the same |
+
+In each, proc1 stays Running with the vector state 1, and `status-end.txt` is exactly the
+`RP1_STATUS` line with `pcie=Up scmi=Serving(requests>0)` and both `RP1_CORE` lines in those
+states. Stale activity or a count in flight makes the pulse check inconclusive, as on the default
+plan. `scmi=Serving` is the status page's word; these rows do not count answered SCMI requests
+after the terminal (`lab/fault-inject` does).
+
+Per plan, after a cold boot of the same image:
+
+```sh
+link-wake-probe 1:4 0:N > probe.txt          # N = 1, 2 or 3; on the CM5, as root
+linux-status > status-end.txt
+python3 lab/link-wake/verify.py <log directory> --bundle "$(cat <log directory>/expected-bundle.txt)" \
+  --plan proc0-stop                          # proc0-panic for N = 2, proc0-fault for N = 3
+```
+
+`LINK_WAKE_RESULT=PASS` (exit 0) is the expected end marker of each.
 
 ## Startup storage
 
