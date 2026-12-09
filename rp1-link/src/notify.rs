@@ -56,8 +56,8 @@ const TIMER_INTE: usize = TIMER_BASE + 0x38;
 /// devmem) writing 0x8 forced bit 3 and writing 0 released it, i.e. plain RW. The atomic clear
 /// alias clears bit 3 without touching the other alarms' bits under plain-RW semantics.
 const TIMER_INTF: usize = TIMER_BASE + 0x3c;
-const TIMER_INTS: usize = TIMER_BASE + 0x40;
-const ALARM_BIT: u32 = 1 << (VECTOR - TIMER0_VECTOR);
+pub(crate) const TIMER_INTS: usize = TIMER_BASE + 0x40;
+pub(crate) const ALARM_BIT: u32 = 1 << (VECTOR - TIMER0_VECTOR);
 
 /// The notifier traits' methods: only endpoints call them, and only generated code makes the
 /// notifiers that endpoints carry.

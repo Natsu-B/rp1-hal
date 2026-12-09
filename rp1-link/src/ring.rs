@@ -64,12 +64,13 @@ impl<T: Message, N: Notify> RingTx<T, N> {
     /// an overwrite ring publishes message by message, so a reader can see part of the batch
     /// first. Returns how many were written. It wakes also when the ring was full, so a caller
     /// retrying the rest of a batch keeps a reader that went to sleep meanwhile informed. An
-    /// empty batch does not wake.
+    /// empty batch acts as [`Self::flush`]: it wakes only a reader with a message left to take,
+    /// which also retries a pulse that failed earlier.
     #[inline(always)]
     pub fn send_slice(&mut self, values: &[T]) -> Result<usize, Error> {
         self.notify.check(Token(()))?;
         let sent = self.ring.push_slice(values);
-        if !values.is_empty() {
+        if !values.is_empty() || !self.ring.all_consumed() {
             self.notify.wake(Token(()), &mut self.ring)?;
         }
         Ok(sent)
@@ -434,6 +435,31 @@ mod tests {
         memory.set_waiting(3);
         fake::take();
         assert_eq!(tx.flush(), Ok(false));
+        assert_eq!(writes(), []);
+    }
+
+    /// A send whose pulse failed locally leaves the pulse pending; an empty batch retries it
+    /// while the reader has the message left, without publishing a new ticket.
+    #[test]
+    fn an_empty_batch_retries_a_failed_pulse() {
+        use crate::notify::{ALARM_BIT, TIMER_INTS};
+        ready();
+        let mut memory = Memory::new();
+        memory.set_waiting(1);
+        let mut tx = memory.irq_tx();
+        fake::set(TIMER_INTS, ALARM_BIT);
+        assert_eq!(tx.send(&[1; 4]), Ok(()));
+        assert_eq!(memory.data.0[RX_SEQ..RX_SEQ + 4], 1u32.to_le_bytes());
+        fake::set(TIMER_INTS, 0);
+        fake::take();
+        assert_eq!(tx.send_slice(&[]), Ok(0));
+        assert!(
+            writes().contains(&(MSIX_SET, 2)),
+            "the pending pulse was dropped"
+        );
+        assert_eq!(memory.data.0[RX_SEQ..RX_SEQ + 4], 1u32.to_le_bytes());
+        // Delivered: a second empty batch has nothing to retry.
+        assert_eq!(tx.send_slice(&[]), Ok(0));
         assert_eq!(writes(), []);
     }
 
