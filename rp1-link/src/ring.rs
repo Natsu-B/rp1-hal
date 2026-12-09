@@ -281,6 +281,9 @@ mod tests {
             }
         }
         fn tx<N: Notify>(&mut self, notify: N) -> RingTx<Word, N> {
+            self.tx_with(notify, Overflow::Reject)
+        }
+        fn tx_with<N: Notify>(&mut self, notify: N, overflow: Overflow) -> RingTx<Word, N> {
             let ring = unsafe {
                 shm::RingTx::attach(
                     self.data.0.as_mut_ptr(),
@@ -288,7 +291,7 @@ mod tests {
                     self.ctrl.0.as_ptr(),
                     512,
                     DEPTH,
-                    Overflow::Reject,
+                    overflow,
                 )
             };
             RingTx::new(ring.unwrap(), notify)
@@ -321,11 +324,17 @@ mod tests {
             RingRx::open(ring.unwrap(), wake)
         }
         fn irq_tx(&mut self) -> RingTx<Word, HostIrq> {
+            self.irq_tx_with(Overflow::Reject)
+        }
+        fn irq_tx_with(&mut self, overflow: Overflow) -> RingTx<Word, HostIrq> {
             let notify = unsafe {
                 HostIrq::attach(self.data.0.as_mut_ptr(), self.ctrl.0.as_mut_ptr(), false)
             }
             .unwrap();
-            self.tx(notify)
+            self.tx_with(notify, overflow)
+        }
+        fn set(mem: &mut Mem, offset: usize, value: u32) {
+            mem.0[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         fn irq_rx(&mut self) -> RingRx<Word, WakeDoorbell<27, 1>> {
             let wake = unsafe {
@@ -406,6 +415,26 @@ mod tests {
         assert_eq!(tx.flush(), Ok(false));
         assert_eq!(writes(), []);
         assert_eq!(memory.data.0[RX_SEQ..RX_SEQ + 4], [0; 4]);
+    }
+
+    /// An overwrite reader stopped a full 2^32 index lap behind has `tail` equal to `head` in
+    /// the low word only: `flush` still wakes it.
+    #[test]
+    fn flush_wakes_an_overwrite_reader_a_full_lap_behind() {
+        ready();
+        let mut memory = Memory::new();
+        // The writer wrapped once (`head_hi:head = 1:0`); the reader is at `0:0`.
+        Memory::set(&mut memory.data, shm::HEAD_HI, 1);
+        memory.set_waiting(1);
+        let mut tx = memory.irq_tx_with(Overflow::Overwrite);
+        assert_eq!(tx.flush(), Ok(true));
+        assert_eq!(memory.data.0[RX_SEQ..RX_SEQ + 4], 1u32.to_le_bytes());
+        // Caught up in both words: nothing to wake for.
+        Memory::set(&mut memory.ctrl, shm::TAIL_HI, 1);
+        memory.set_waiting(3);
+        fake::take();
+        assert_eq!(tx.flush(), Ok(false));
+        assert_eq!(writes(), []);
     }
 
     /// PERSTn takes the window after a call's entry check: its notification step sees the

@@ -8,8 +8,9 @@ STATIC
   publication sent no pulse. Linux's `WaitSet` (and so every IRQ `wait`/`recv`) and RP1's
   `RingRx::wait` / `RingTx::wait_writable` now arm a fresh ticket when an endpoint looks empty
   under a spent one, and look again. Host tests reproduce it on both sides.
-  RP1's `RingTx::send_slice(&[])`, and `flush()` on a ring whose reader took every message,
-  no longer publish a ticket or pulse.
+  RP1's `RingTx::send_slice(&[])`, and `flush()` on a ring whose reader took every message
+  (on an overwrite ring both index words must match, so a reader a full index lap behind is
+  still woken), no longer publish a ticket or pulse.
 
 - **STATIC.** Fix: RP1's IRQ `send`, `send_slice` and `flush` returned success when the
   notification step found the session gone (PERSTn took the window after the entry check).

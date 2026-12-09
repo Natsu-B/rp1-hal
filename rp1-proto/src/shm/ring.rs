@@ -115,10 +115,14 @@ impl<T: Message> RingTx<T> {
         self.overflow == Overflow::Overwrite || self.free() != 0
     }
 
-    /// Whether the reader has consumed all published messages.
+    /// Whether the reader has consumed all published messages. An overwrite reader can fall
+    /// a full 2^32 behind, so overwrite mode compares `tail_hi` with `head_hi` as well.
     #[inline(always)]
     pub fn all_consumed(&self) -> bool {
-        unsafe { ld(self.ctrl, TAIL) == self.head }
+        unsafe {
+            ld(self.ctrl, TAIL) == self.head
+                && (self.overflow == Overflow::Reject || ld(self.ctrl, TAIL_HI) == self.head_hi)
+        }
     }
     /// Slots this writer can publish now (all slots for overwrite).
     /// Reject mode refreshes the cached tail only when necessary.

@@ -261,11 +261,14 @@ fn overwrite_stopped_reader_survives_full_index_lap() {
         tx.push(&i).unwrap();
     }
     assert_eq!(unsafe { (ld(d, HEAD), ld(d, HEAD_HI)) }, (0, 1));
+    // `tail` matches `head` in the low word only: the reader is a full lap behind.
+    assert!(!tx.all_consumed());
     assert_eq!(rx.available(), u32::MAX);
     assert_eq!(rx.pop(), Err(Error::Lost(u32::MAX - 3)));
     let got: vec::Vec<_> = core::iter::from_fn(|| rx.pop().unwrap()).collect();
     assert_eq!(got, [0, 1, 2, 3]);
     assert_eq!(unsafe { (ld(c, TAIL), ld(c, TAIL_HI)) }, (0, 1));
+    assert!(tx.all_consumed());
     // The reader's lap survives a restart through the shared `tail_hi`.
     tx.push(&4).unwrap();
     let mut again =
