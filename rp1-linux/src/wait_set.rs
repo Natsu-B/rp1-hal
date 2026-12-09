@@ -147,7 +147,9 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     /// Set up a wait for an external poll loop: arm every endpoint and return `Ready` if one
     /// is already ready (no poll needed), or `Armed`. Then poll [`WaitSet::as_fd`] and call
     /// [`WaitSet::dispatch`] until it returns `Ready` or an error; `end` is the deadline the
-    /// dispatch checks. [`WaitSet::wait_until`] does all of this with ppoll.
+    /// dispatch checks. [`WaitSet::wait_until`] does all of this with ppoll. If arming takes
+    /// the wait past `end`, `prepare` returns what a dispatch at the deadline does (`Timeout`,
+    /// `NotifyLost` or `Ready`), never `Armed`.
     pub fn prepare(&mut self, end: Instant) -> Result<WaitState> {
         self.prepare_wait(Some(end), true)
     }
@@ -156,12 +158,14 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         if self.wake().busy.replace(true) {
             return Err(Error::Busy);
         }
-        self.armed = Some(Armed { end, report_lost });
-        let result = self.prepare_inner(end);
+        let armed = Armed { end, report_lost };
+        self.armed = Some(armed);
+        let result = self.prepare_inner(armed);
         self.finish(result)
     }
 
-    fn prepare_inner(&mut self, end: Option<Instant>) -> Result<WaitState> {
+    fn prepare_inner(&mut self, armed: Armed) -> Result<WaitState> {
+        let end = armed.end;
         self.intake(0)?;
         // The local DDR head may already hold the reply.
         if let Some(index) = self.endpoints.iter().position(|ep| ep.available() != 0) {
@@ -189,16 +193,24 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         if self.rpc {
             // A solicited reply can arrive while we arm its receive ticket and
             // verify liveness. A ready reply needs no terminal mailbox arm.
-            if let Some(index) = self.scan(false)? {
-                return Ok(WaitState::Ready(index));
+            if let ready @ WaitState::Ready(_) = self.armed_scan(armed)? {
+                return Ok(ready);
             }
             self.cleanup_checked = false;
             self.arm_mailbox()?;
         }
-        match self.scan(false)? {
-            Some(index) => Ok(WaitState::Ready(index)),
-            None => Ok(WaitState::Armed),
+        self.armed_scan(armed)
+    }
+
+    /// The scan after arming. Arming can take the wait past its deadline: a scan that starts
+    /// at or after it is the deadline's final scan, as in `dispatch`. It takes a queued count,
+    /// looks for a spent ticket, reports data found without a count as late (`NotifyLost`
+    /// where the wait reports it), and nothing as `Timeout`, never `Armed`.
+    fn armed_scan(&mut self, armed: Armed) -> Result<WaitState> {
+        if armed.end.is_some_and(|end| Instant::now() >= end) {
+            return self.dispatch_inner(0, armed);
         }
+        Ok(self.scan(false)?.map_or(WaitState::Armed, WaitState::Ready))
     }
 
     fn arm_mailbox(&mut self) -> Result<()> {

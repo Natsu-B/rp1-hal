@@ -2,6 +2,14 @@
 
 STATIC
 
+- **STATIC.** Fix: on Linux, a `WaitSet` whose deadline passed while it armed its tickets
+  took the scan after arming as an ordinary one: data published meanwhile came back `Ready`
+  without the final scan's count intake, spent-ticket check and `NotifyLost`, and an empty
+  scan returned `Armed` after the deadline. A scan after arming that starts at or after the
+  deadline is now the final scan, as in `dispatch` (`Timeout`, `NotifyLost`, or `Ready` with a
+  count; an RPC wait returns the reply). This costs one clock read per scan after arming.
+  Host test; not produced on hardware.
+
 - **STATIC.** Fix: on Linux, an IRQ RPC `call` without `RPC_REPLY_WAKE` published the request
   and rang RP1 before it found that another wait (an external `WaitSet`) held the session's
   listener, and then returned `Busy`: RP1 ran a request reported as not sent, and a retry ran

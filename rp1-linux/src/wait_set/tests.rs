@@ -1067,3 +1067,126 @@ fn the_final_scan_rechecks_under_a_spent_ticket_without_a_count() {
     }
     assert_eq!(rx.try_recv().unwrap(), Some(5));
 }
+
+/// Runs `after_arm` once, right after the endpoint's ticket is armed: arming took the wait past
+/// its deadline, and RP1 acts before the scan that follows.
+struct ArmPastDeadline<'a> {
+    rx: &'a mut RingRx<u32>,
+    after_arm: Option<Box<dyn FnOnce()>>,
+}
+impl Waitable for ArmPastDeadline<'_> {}
+impl crate::sealed::Waitable for ArmPastDeadline<'_> {
+    fn check(&self) -> Result<()> {
+        crate::sealed::Waitable::check(self.rx)
+    }
+    fn irq_endpoint(&self, session: *const ()) -> bool {
+        self.rx.irq_endpoint(session)
+    }
+    fn core(&self) -> u8 {
+        crate::sealed::Waitable::core(self.rx)
+    }
+    fn available(&self) -> u32 {
+        crate::sealed::Waitable::available(self.rx)
+    }
+    fn arm(&mut self) -> Result<()> {
+        self.rx.arm()?;
+        if let Some(after_arm) = self.after_arm.take() {
+            after_arm();
+        }
+        Ok(())
+    }
+    fn acknowledge(&mut self) -> Result<()> {
+        self.rx.acknowledge()
+    }
+    fn acknowledge_and_cancel(&mut self) -> Result<()> {
+        self.rx.acknowledge_and_cancel()
+    }
+    fn cancel(&mut self) -> Result<()> {
+        crate::sealed::Waitable::cancel(self.rx)
+    }
+    fn rearm_if_spent(&mut self) -> Result<bool> {
+        self.rx.rearm_if_spent()
+    }
+    fn stats(&mut self) -> &mut crate::WaitStats {
+        self.rx.stats()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterArm {
+    /// RP1 publishes data and the ticket; the count is not readable yet.
+    Data,
+    /// The same, with the count queued.
+    Counted,
+    /// Nothing happens.
+    Quiet,
+}
+
+/// The empty first scan passes the deadline check, and arming takes the wait past the
+/// deadline. The scan after arming is then the deadline's final scan: it takes a queued count,
+/// reports data without one as `NotifyLost` and nothing as `Timeout`, never `Armed`.
+#[test]
+fn a_deadline_crossed_while_arming_takes_the_final_scan() {
+    use AfterArm::*;
+    for (rpc, case) in [false, true]
+        .into_iter()
+        .flat_map(|rpc| [(rpc, Data), (rpc, Counted), (rpc, Quiet)])
+    {
+        let Rig {
+            session,
+            mut peer,
+            rx: [mut rx, _],
+            tx: [mut tx, _],
+        } = Rig::new();
+        let data = rx._map.clone();
+        let link = session.link.clone();
+        let end = Instant::now() + Duration::from_millis(30);
+        let mut writer = peer.try_clone().unwrap();
+        let mut wrapped = ArmPastDeadline {
+            rx: &mut rx,
+            after_arm: Some(Box::new(move || {
+                std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                if case == Quiet {
+                    return;
+                }
+                tx.push(&5).unwrap();
+                let arm = control(&link, 0, shm::wake::RX_WAIT);
+                assert_eq!(arm & 1, 1);
+                data.write(shm::wake::RX_SEQ, arm);
+                // Without a count, the pulse has not produced a readable one yet.
+                if case == Counted {
+                    writer.write_all(&1u32.to_ne_bytes()).unwrap();
+                }
+            })),
+        };
+        let result = {
+            let mut endpoints: [&mut dyn Waitable; 1] = [&mut wrapped];
+            let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+            wait.rpc = rpc;
+            wait.prepare_wait(Some(end), !rpc)
+        };
+        let label = format!("rpc {rpc} {case:?}: {result:?}");
+        match case {
+            // An RPC reply found at the deadline is returned, as by dispatch.
+            Data if rpc => assert!(matches!(result, Ok(WaitState::Ready(0))), "{label}"),
+            Data => assert!(matches!(result, Err(Error::NotifyLost)), "{label}"),
+            Counted => assert!(matches!(result, Ok(WaitState::Ready(0))), "{label}"),
+            Quiet => assert!(matches!(result, Err(Error::Timeout)), "{label}"),
+        }
+        let stats = rx.wait_stats();
+        assert_eq!(stats.deadline_checks, 1, "{label}");
+        assert_eq!(stats.late, u64::from(case == Data), "{label}");
+        assert_eq!(stats.woken, u64::from(case == Counted), "{label}");
+        // The count was taken: the listener was enabled again.
+        if case == Counted {
+            let mut command = [0; 4];
+            peer.read_exact(&mut command).unwrap();
+            assert_eq!(u32::from_ne_bytes(command), 1);
+        }
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            (case != Quiet).then_some(5),
+            "{label}"
+        );
+    }
+}
