@@ -113,6 +113,7 @@ jobs:
           - { package: servo-skeleton, name: outputs, features: --features outputs, budget: servo-skeleton-outputs }
           - { package: servo-skeleton, name: safety, features: --features safety, budget: servo-skeleton-safety }
           - { package: ring-lap, budget: ring-lap }
+          - { package: ticket-rearm, budget: ticket-rearm }
           - { package: safe-outputs, hot_exits: '2' }
           - { package: safe-outputs, name: end-owner-panic, features: --features end-owner-panic, hot_exits: '2' }
           - { package: safe-outputs, name: end-owner-fault, features: --features end-owner-fault, hot_exits: '2' }
@@ -284,6 +285,8 @@ jobs:
           export OBJDUMP="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
           python3 lab/ring-lap/reread_order.py target/aarch64-unknown-linux-musl/release/ring-lap 256 word-then-seq
           python3 lab/ring-lap/reread_order.py lab/ring-lap/control/target/aarch64-unknown-linux-musl/release/ring-lap-control 256 seq-then-word
+      # lab/ticket-rearm: ping-client's `ticket-rearm` reader built against rp1-linux before the re-arm fix.
+      - run: cargo build --locked --release --target aarch64-unknown-linux-musl --manifest-path lab/ticket-rearm/control/Cargo.toml
 
   # Host fixture tests of the lab scripts; none of them touches hardware.
   lab:

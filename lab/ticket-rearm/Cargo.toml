@@ -1,0 +1,59 @@
+[package]
+name = "ticket-rearm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ticket-rearm"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+rp1-hal = { path = "../../rp1-hal" }
+rp1-rt = { path = "../../rp1-rt", features = ["link-wake"] }
+# `__wake_even_if_consumed`: the empty publication that spends the reader's ticket.
+rp1-link = { path = "../../rp1-link", features = ["test-hooks"] }
+rp1-proto = { path = "../../rp1-proto" }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }
+
+[package.metadata.rp1]
+startup_doorbell = 26
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+[package.metadata.rp1.proc0]
+wait_timer = "ALARM0"
+
+# The publisher: polls `go`, spends the reader's ticket with an empty wake, then sends.
+[package.metadata.rp1.proc1]
+wait_timer = "ALARM2"
+host_irq = true
+# The reader's credit doorbell of the reject `up` ring.
+doorbell = 27
+
+# Linux -> RP1: one round request, `[round, delay_ms, 0, 0]`.
+[[package.metadata.rp1.shm]]
+name = "go"
+kind = "ring"
+core = "proc1"
+direction = "linux-to-rp1"
+message = "Rearm"
+depth = 4
+overflow = "reject"
+notify = "poll"
+
+# RP1 -> Linux: the round's data message, then its report. Linux waits on it with a deadline.
+[[package.metadata.rp1.shm]]
+name = "up"
+kind = "ring"
+core = "proc1"
+direction = "rp1-to-linux"
+message = "Rearm"
+depth = 4
+overflow = "reject"
+notify = "irq"

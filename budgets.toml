@@ -86,3 +86,16 @@ owns = ["UART0"]
 resident_calls = 5
 resident_reach = 8
 hot_exits = 0
+
+# The spent-ticket re-arm fixture (lab/ticket-rearm).
+[ticket-rearm]
+package = "ticket-rearm"
+declaration_sha256 = "975400d4ba626a78cae79db77fa9ebc78c5d1883c7de01d130d755fc49dfde26"
+image = 20584
+isram = 2188
+dsram = 3160
+link_page = 640
+owns = ["UART0"]
+resident_calls = 5
+resident_reach = 8
+hot_exits = 0

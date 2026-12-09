@@ -1645,6 +1645,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ticket-rearm"
+version = "0.1.0"
+dependencies = [
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-proto",
+ "rp1-rt",
+]
+
+[[package]]
 name = "timer-parity"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,29 @@
+# Sensitivity control for lab/ticket-rearm, not part of the workspace: `ticket-rearm`'s reader
+# built against rp1-linux at 8b50c957, the last main commit before a receive wait re-armed a
+# ticket spent without visible data (3119e2fa and its follow-ups 11d4c12b, 51a80af1). The other
+# rp1-linux changes in between (an expired direct RPC call times out first, and when it reads the
+# clock) are outside the receive path. Build it with `--manifest-path`; see
+# lab/ticket-rearm/README.md.
+[package]
+name = "ticket-rearm-control"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "ticket-rearm-control"
+path = "../../ping-client/src/bin/ticket-rearm/main.rs"
+test = false
+bench = false
+
+[dependencies]
+rp1-linux = { git = "https://github.com/Natsu-B/rp1-hal.git", rev = "8b50c957388507650a826b993bd34449c9953c3c" }
+
+# The workspace's release profile, so the two readers are compiled alike.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
