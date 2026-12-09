@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
     CoreState, LINK_PAGE, open_exclusive, shm,
-    tests::{anon, anon_with_file, firmware, named_note, new_session},
+    tests::{anon, anon_with_file, firmware, named_note, new_session, trace},
 };
-use std::{fs, thread};
+use rp1_proto::link;
+use std::fs;
 
 const RINGS: &[(&str, u8, bool)] = &[("ping-dn", 2, false), ("ping-up", 2, false)];
 
@@ -144,22 +145,25 @@ fn rpc_discards_late_replies_after_reopen_and_index_wrap() {
     old.post(&1).unwrap();
     drop(old);
     let mut client = rig.client();
-    thread::scope(|scope| {
-        scope.spawn(move || {
-            assert_eq!(requests.pop().unwrap(), Some(1));
-            let end = Instant::now() + Duration::from_secs(1);
-            let second = loop {
-                if let Some(value) = requests.pop().unwrap() {
-                    break value;
-                }
-                assert!(Instant::now() < end);
-                thread::yield_now();
-            };
-            replies.push(&1).unwrap();
-            replies.push(&second).unwrap();
-        });
-        assert_eq!(client.call(&2, Duration::from_secs(1)).unwrap(), 2);
+    // RP1 serves both requests at the read that completes the second request's head (the
+    // poll writer's BAR2 generation read), in the caller's thread: the late reply to the old
+    // client's request lands before the new one.
+    let generation = rig.fw.session().unwrap().link.ptr() as usize;
+    let mut served = false;
+    let serve = Box::new(move |(base, op, offset): trace::Access| {
+        if served || (base, op, offset) != (generation, trace::Op::Read, link::SHM_GENERATION) {
+            return;
+        }
+        served = true;
+        assert_eq!(requests.pop().unwrap(), Some(1));
+        let second = requests.pop().unwrap().unwrap();
+        replies.push(&1).unwrap();
+        replies.push(&second).unwrap();
     });
+    trace::start(Some(serve));
+    let result = client.call(&2, Duration::from_secs(1));
+    trace::stop();
+    assert_eq!(result.unwrap(), 2);
     assert_eq!(client.rx.tail(), 1);
 }
 
