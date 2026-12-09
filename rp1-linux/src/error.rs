@@ -149,6 +149,16 @@ pub enum PeerDown {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    /// The result has already identified that the session is gone: the link is down, RP1
+    /// restarted or a supervisor invalidated it. Cleanup after such a result must not touch
+    /// BAR2: it may be inaccessible, or its words may belong to the next boot.
+    pub(crate) fn session_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::PeerDown(PeerDown::LinkDown | PeerDown::Restarted | PeerDown::Supervisor)
+        )
+    }
+
     /// [`Error::Io`] for a UIO node or note that is not what the firmware describes.
     pub(crate) fn setup(message: impl Into<String>) -> Self {
         Self::Io(io::Error::new(io::ErrorKind::InvalidData, message.into()))

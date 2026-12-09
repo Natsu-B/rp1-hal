@@ -97,9 +97,13 @@ impl Profile {
             Self::publish_request(page, request, offered, &doorbell)?;
             wait_startup(listener, end, result)
         })();
-        let cleanup = ticket
-            .acknowledge_and_cancel()
-            .map_err(|e| ticket_error(page, e));
+        // A result that identified the session as gone leaves the ticket alone.
+        let cleanup = match &ready {
+            Err(error) if error.session_lost() => Ok(()),
+            _ => ticket
+                .acknowledge_and_cancel()
+                .map_err(|e| ticket_error(page, e)),
+        };
         ready.and_then(|ready| {
             cleanup?;
             Ok(ready)

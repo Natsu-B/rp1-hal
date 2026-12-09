@@ -1,6 +1,6 @@
 use crate::{
-    Error, Firmware, Mapping, Message, Note, PairFault, PeerDown, Result, RingRx, RingTx, ShmKind,
-    ShmRegion, check_type, find_region,
+    Error, Firmware, Mapping, Message, Note, PairFault, Result, RingRx, RingTx, ShmKind, ShmRegion,
+    check_type, find_region,
     link_wake::WakeSession,
     notify::{Doorbell, listener::poll_until},
     proto,
@@ -333,11 +333,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
     ) -> Result<()> {
         match result {
             Ok(_) | Err(Error::Timeout) => {}
-            Err(Error::PeerDown(
-                PeerDown::LinkDown | PeerDown::Restarted | PeerDown::Supervisor,
-            )) => {
-                return Ok(());
-            }
+            Err(error) if error.session_lost() => return Ok(()),
             Err(_) => {
                 if self.check_requested_window(wake).is_err() {
                     return Ok(());

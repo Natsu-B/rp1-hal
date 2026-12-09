@@ -1190,3 +1190,48 @@ fn a_deadline_crossed_while_arming_takes_the_final_scan() {
         );
     }
 }
+
+/// A wait that finds the serving core's status block unreadable (all ones: the link is down)
+/// ends with `LinkDown` and leaves its tickets alone: no cancel is written after the disconnect
+/// is known. External waits, fallback IRQ RPC and IRQ receive all end through this path.
+#[test]
+fn a_link_lost_at_dispatch_leaves_the_tickets_alone() {
+    let Rig {
+        session,
+        peer: _peer,
+        mut rx,
+        ..
+    } = Rig::new();
+    let mut endpoints: [&mut dyn Waitable; 1] = [&mut rx[0]];
+    let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+    assert_eq!(
+        wait.prepare(Instant::now() + Duration::from_secs(1))
+            .unwrap(),
+        WaitState::Armed
+    );
+    let block = rp1_proto::status::BLOCKS[1];
+    session
+        .link
+        .write(block + rp1_proto::status::STATE, u32::MAX);
+    let result = wait.dispatch(0);
+    assert!(
+        matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))),
+        "{result:?}"
+    );
+    drop(wait);
+    assert_eq!(
+        control(&session.link, 0, shm::wake::RX_WAIT),
+        1,
+        "cancelled"
+    );
+    assert_eq!(session.link.read(mailbox::WAIT), 1, "cancelled the mailbox");
+    // The listener is free for the next wait, which reports the same loss.
+    let mut endpoints: [&mut dyn Waitable; 1] = [&mut rx[0]];
+    let result = WaitSet::new(session.clone(), &mut endpoints)
+        .unwrap()
+        .prepare(Instant::now() + Duration::from_secs(1));
+    assert!(
+        matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))),
+        "{result:?}"
+    );
+}

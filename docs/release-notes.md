@@ -2,6 +2,15 @@
 
 STATIC
 
+- **STATIC.** Fix: on Linux, a `WaitSet` (and so every IRQ `wait`/`recv`, the fallback IRQ
+  RPC and IRQ channel receive) and the startup wait cancelled their tickets after a result
+  that had already found the link down: a serving core's status block read as all ones
+  passed the session check that guards the cancel, so `RX_WAIT` or the mailbox `WAIT` was
+  written and read back after the disconnect was known. A wait that ends in
+  `PeerDown(LinkDown)`, `PeerDown(Restarted)` or `PeerDown(Supervisor)` now releases the
+  listener without touching its tickets, the same rule as the direct RPC; the next open
+  retires the arms. Host tests; not produced on hardware.
+
 - **STATIC.** Fix: the lab fixture `IrqEvents::count_until` reported a poll that returned
   `POLLERR`, `POLLHUP` or `POLLNVAL` without `POLLIN` as a quiet vector
   (`ready_at_deadline: false`). It now returns an error. Host test.

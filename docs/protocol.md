@@ -334,7 +334,10 @@ WaitSet は対象の端点（RX のデータ、または credit の空き）の 
 再確認してから待つ。
 4 byte の count を受けたら `write(1)` を完了してから再走査する。空振りでは同じ期限を使う。ticket は
 同じものを使うが、使われた ticket（上記の手順 3）は新しい ticket に置き換える。
-取消し時はその WaitSet の ticket を解除する。
+取消し時はその WaitSet の ticket を解除する。ただし待ちの結果が切断・再起動・supervisor による失効
+（`PeerDown(LinkDown)`・`Restarted`・`Supervisor`。コアの status block が全 1 に読めた場合を含む）なら、BAR2 に書かず
+（取消しも ACK もせず）listener だけを返す。BAR2 が無いか、その語は次の boot のものなので。残った arm は次の open が取り消す。
+起動待ちの mailbox ticket と直接 RPC の reply ticket（§3.6）も同じ規則に従う（STATIC、ホスト試験）。
 
 期限時も最初に未読 count を取り込む。可視の終端、世代の無効化、確認した PCIe
 断は `PeerDown`。count がなく ready を発見した場合は `late` を加算する。

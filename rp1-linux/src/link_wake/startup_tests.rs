@@ -416,3 +416,24 @@ fn each_startup_result_has_its_own_error() {
     let result = run(greedy, link::SHM_READY, FIRST, caps, caps);
     assert!(matches!(result, Err(Error::Unsupported)), "{result:?}");
 }
+
+/// A startup wait that finds the owner's status block unreadable (all ones: the link is down)
+/// leaves the mailbox ticket alone: no ACK or cancel is written after the disconnect is known.
+#[test]
+fn a_link_lost_during_startup_leaves_the_mailbox_ticket_alone() {
+    let page = page();
+    let (listener, _peer) = listener();
+    let profile = profile();
+    let at_force = page.clone();
+    crate::notify::fake_doorbell::hook(move || {
+        at_force.write(status::BLOCKS[0] + status::STATE, u32::MAX);
+    });
+    let result = startup(&profile, &page, &listener);
+    crate::notify::fake_doorbell::clear_hook();
+    assert!(
+        matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))),
+        "{result:?}"
+    );
+    assert_eq!(page.read(mailbox::WAIT), 1, "cancelled after LinkDown");
+    assert_eq!(page.read(mailbox::ACK), 0);
+}

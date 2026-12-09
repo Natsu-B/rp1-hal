@@ -373,12 +373,30 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
             self.cleanup_checked = false;
             return result;
         }
-        let cleanup = self.cancel();
+        let cleanup = match &result {
+            Err(error) if error.session_lost() => {
+                self.abandon();
+                Ok(())
+            }
+            _ => self.cancel(),
+        };
         match result {
             // Late data is still readiness: a failed cleanup outranks it, as it does `Ok`.
             Err(Error::NotifyLost) => cleanup.and(result),
             result => result.and_then(|value| cleanup.map(|()| value)),
         }
+    }
+
+    /// End this wait after a result that identified the session as gone, without the ticket
+    /// writes of [`Self::cancel`]: BAR2 may be inaccessible, or its words may belong to the next
+    /// boot. A reopen retires the arms that stay behind.
+    fn abandon(&mut self) {
+        if self.armed.take().is_some() {
+            self.wake().busy.set(false);
+        }
+        self.tickets_armed = false;
+        self.mailbox_armed = false;
+        self.cleanup_checked = false;
     }
 
     /// Cancel this wait, leaving the listener enabled for the next wait.
