@@ -87,8 +87,10 @@ impl<T: Message> RingTx<T> {
 
     /// Publish one message, waiting for space until the original deadline: the bounded
     /// companion of the immediate `send`, which returns `Full` at once (so `send` takes no
-    /// `Duration`). If a wake is lost, the message is left with the caller.
-    /// A slot first usable at the deadline returns a timeout and leaves the message unsent.
+    /// `Duration`). Either error leaves the message unsent, with the caller:
+    /// - `NotifyLost` (IRQ rings): the deadline's scan after arming found space but no wake
+    ///   had arrived for it;
+    /// - `Timeout`: no space by the deadline, or space with its wake but only at the deadline.
     pub fn send_until(&mut self, value: &T, end: Instant) -> Result<()> {
         self.wait_writable_until(end)?;
         if Instant::now() >= end {

@@ -170,7 +170,8 @@ impl<Tx: Message, Rx: Message> Channel<Tx, Rx> {
         self.rx.recv_into_until(out, end)
     }
 
-    /// Set the receiver's spin interval before sleeping.
+    /// Set the receiver's spin before sleeping. It applies to a declared poll ring only; an IRQ
+    /// receive sleeps on the session listener (see [`RingRx::set_spin`]).
     pub fn set_spin(&mut self, spin: Duration) {
         self.rx.set_spin(spin);
     }

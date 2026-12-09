@@ -60,9 +60,11 @@ impl<T: Message, N: Notify> RingTx<T, N> {
         }
         sent
     }
-    /// Publish a batch with one `head` store and at most one wake. Returns how many were
-    /// written. It wakes also when the ring was full, so a caller retrying the rest of a batch
-    /// keeps a reader that went to sleep meanwhile informed. An empty batch does not wake.
+    /// Publish a batch and wake at most once. A reject ring stores `head` once for the batch;
+    /// an overwrite ring publishes message by message, so a reader can see part of the batch
+    /// first. Returns how many were written. It wakes also when the ring was full, so a caller
+    /// retrying the rest of a batch keeps a reader that went to sleep meanwhile informed. An
+    /// empty batch does not wake.
     #[inline(always)]
     pub fn send_slice(&mut self, values: &[T]) -> Result<usize, Error> {
         self.notify.check(Token(()))?;
@@ -79,7 +81,8 @@ impl<T: Message, N: Notify> RingTx<T, N> {
         self.notify.check(Token(()))?;
         self.ring.push(value)
     }
-    /// [`Self::push`] for a batch: one `head` store. Returns how many were written.
+    /// [`Self::push`] for a batch: one `head` store on a reject ring, one per message on an
+    /// overwrite ring. Returns how many were written.
     #[inline(always)]
     pub fn push_slice(&mut self, values: &[T]) -> Result<usize, Error> {
         self.notify.check(Token(()))?;

@@ -335,7 +335,7 @@ WaitSet は対象の端点（RX のデータ、または credit の空き）の 
 | 呼び出し | 期限で条件が成り立たない | 期限で ready だが count が無い |
 |---|---|---|
 | `RingRx::wait` / `wait_until`、`Firmware::wait_any` / `wait_any_until`、`WaitSet::wait` / `wait_until`、IRQ の `RingTx::wait_writable` / `wait_writable_until` | `Err(Timeout)` | arm した後の期限の走査なら `Err(NotifyLost)`（データ・空きは残る） |
-| `RingTx::send_until` | `Err(Timeout)`。期限の時点で初めて空きが見えた場合も `Timeout` で、値は送らない | 同上 |
+| `RingTx::send_until` | `Err(Timeout)`。空きの通知が届いたが期限を過ぎていた場合も `Timeout` で、値は送らない | arm した後の期限の走査で空きが見えたなら `Err(NotifyLost)`。値は送らない（RP1 の `send_until` も同じ） |
 | `RingRx::recv` / `recv_until`、`recv_into` / `recv_into_until` | `Err(Timeout)` | データを返す |
 | `Client::call` / `call_until` | `Err(Timeout)` | 返信を返す |
 | 明示 `poll` のリングの待ち | 同上 | count を使わないので `NotifyLost` は無い |

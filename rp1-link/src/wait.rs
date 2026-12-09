@@ -74,8 +74,12 @@ impl<T: Message> RingTx<T, HostIrq> {
         wait(context, end, ticket, || self.ring.free() != 0)
     }
 
-    /// Send one message, waiting only until the given deadline for space.
-    /// A slot first usable at the deadline returns a timeout and leaves the message unsent.
+    /// Send one message, waiting only until the given deadline for space. Either error leaves
+    /// the message unsent:
+    /// - [`WaitError::NotifyLost`]: the deadline's last look after arming found space but no
+    ///   credit doorbell had arrived for it;
+    /// - a timer timeout: no space by the deadline, or space with its doorbell but only at the
+    ///   deadline.
     pub fn send_until(
         &mut self,
         value: &T,
