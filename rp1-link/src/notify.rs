@@ -74,9 +74,9 @@ pub(crate) mod sealed {
     #[repr(u32)]
     pub enum Woke {
         Lost = 0,
-        /// Nothing was pulsed.
+        /// No local pulse was confirmed: none was due, or it failed and stays pending.
         Quiet = 1,
-        /// The reader was pulsed.
+        /// A local pulse completed.
         Pulsed = 2,
     }
 
@@ -536,7 +536,7 @@ impl sealed::Notify for HostIrq {
         self.publisher.check_live().map_err(|_| Error::LinkLost)
     }
 
-    // Not inlined: a reply site that ignores the result (`wake_reply`) is then one call.
+    // Not inlined: each send site, `wake_reply` included, is then one call and a result test.
     #[inline(never)]
     fn wake<T: Message>(&mut self, _: sealed::Token, _: &mut shm::RingTx<T>) -> sealed::Woke {
         let Ok(fresh) = self.publisher.publish(|| {

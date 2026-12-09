@@ -38,18 +38,18 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
     }
 
     /// Reply to at most eight requests in order, bounded by `max` (zero counts as one).
-    ///
     /// Readiness and notification follow [`RingRx::drain`]. A reply slot is reserved before its
-    /// request is taken, but publishing the reply still checks the window and the session, so
-    /// it can fail after the request was consumed. That call returns the failure; the server is
-    /// then unusable, because request and reply indices no longer pair. Every later `serve`
-    /// returns [`Error::ReplyFailed`]. A wait that includes this server returns
-    /// `WaitError::Link(Error::ReplyFailed)` once its timer was admitted and the scan reaches
-    /// this server; an expired deadline, an unavailable alarm or an earlier endpoint's error is
-    /// returned first. An idle server with a full reply ring also rearms request notification.
-    /// A session lost at a reply's wake ends the batch: the reply stays published without a
-    /// pulse, no further request is taken, and the call returns [`Error::LinkLost`] (later
-    /// calls return `ReplyFailed`, as above). The wake a direct request asked for runs after
+    /// request is taken, but publishing the reply still checks the window and the session, so it
+    /// can fail after the request was consumed, or the reply is published and its wake finds the
+    /// session lost (it stays published without a pulse). Either ends the batch: no further
+    /// request is taken, the call returns the cause ([`Error::LinkLost`] for a lost session), and
+    /// every later `serve` returns [`Error::ReplyFailed`]; reload RP1 and open fresh endpoints. A
+    /// wait that includes this server returns `WaitError::Link(Error::ReplyFailed)` once its
+    /// timer was admitted and the scan reaches this server; an expired deadline, an unavailable
+    /// alarm or an earlier endpoint's error is returned first. The wake a direct request asked
+    /// for runs after the drain; a session lost there returns [`Error::LinkLost`] with nothing
+    /// pulsed and latches nothing, so later calls also return `LinkLost`. An idle server with a
+    /// full reply ring also rearms request notification.
     /// the drain; a session lost there also returns [`Error::LinkLost`], with nothing pulsed.
     pub fn serve(
         &mut self,

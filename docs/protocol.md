@@ -196,8 +196,11 @@ IRQ の名前付き channel では、受信側が `tail` を公開して credit 
 
 RPC は同じ深さの 2 本を使う。ファームの `Server::serve` は要求順に 1 件ずつ応答する。
 応答枠は要求を取る前に確保するが、応答の publish は窓とセッションを確かめるので、要求を消費した後に失敗しうる。
-失敗した呼び出しはその原因（`LinkLost` など）を返して drain を止める。要求と応答の添字が対応しなくなるので、
-応答せずに要求を消費した `Server` は使えなくなり、以後の `serve` は `ReplyFailed` を返す（RP1 を読み込み直す）。
+また、応答を publish した後の通常の通知でセッションの喪失が分かることもある（応答は公開済みで、パルスは出ない）。
+どちらでも、その呼び出しは原因（`LinkLost` など）を返して drain を止め、以後の要求を取らない。
+この `Server` は使えなくなり、以後の `serve` は `ReplyFailed` を返す（RP1 を読み込み直し、端点を開き直す）。
+直接 RPC の要求が求めた通知は drain の後に送る。そこでセッションの喪失が分かったときは `LinkLost` を返してパルスを出さず、
+`Server` に失敗を記録しないので、以後の呼び出しも `LinkLost` を返す。
 この `Server` を含む待機（`wait_any` など）は、タイマーの受付の後に走査がこの `Server` に達したとき `WaitError::Link(ReplyFailed)` を返す。
 期限切れやアラーム不可のタイマーエラー、先に走査した端点のエラーはそれより先に返る。Linux の `Client::call` は
 送信時の `dn.head` と受信時の `up.tail` を比較する。未回収数 `dn.head.wrapping_sub(up.tail)`
@@ -620,7 +623,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `WrongMode` | リングの overflow モードに無い呼び出し（overwrite リングへの RPC 要求や `newest`） | 呼び手の誤り |
 | `Layout` | `attach` に渡したマッピングが端点に合わない（整列、長さ、深さ、要素の大きさ） | 宣言の領域どおりに attach する |
 | `OutOfBounds` | block の語の範囲が値を越える | 呼び手の誤り（`Block::<T>::WORDS` 以内） |
-| `ReplyFailed` | RPC `Server`: 以前の `serve` が要求を取ったが応答を公開できなかった（原因はその呼び出しが返した）。要求と応答の添字が対応しない。以後の `serve` が返す。待機では走査がこの `Server` に達したときに `WaitError::Link` に包んで返る（§2.5） | 回復しない。RP1 を読み込み直す |
+| `ReplyFailed` | RPC `Server`: 以前の `serve` が要求を取った後、応答を公開できなかった（要求と応答の添字が対応しない）か、公開した応答の通常の通知でセッションの喪失が分かった。原因はその呼び出しが返した。以後の `serve` が返す。待機では走査がこの `Server` に達したときに `WaitError::Link` に包んで返る（§2.5）。drain 後の直接 RPC の通知での喪失は記録されず、以後も `LinkLost` が返る | 回復しない。RP1 を読み込み直し、端点を開き直す |
 
 `rp1_proto::shm::HeaderError`（`Header::open`）:
 

@@ -33,11 +33,11 @@ pub enum Error {
     /// A word range ends past the block's value. A caller bug: stay within
     /// `Block::<T>::WORDS`.
     OutOfBounds,
-    /// An earlier `serve` of this RPC server took a request but could not publish its reply,
-    /// so request and reply indices no longer pair. Taking a request without replying ends the
-    /// server: every later `serve` returns this, and a wait whose scan reaches the server
-    /// returns it inside `WaitError::Link`. The cause was returned by that earlier call; RP1
-    /// has to be reloaded to serve again.
+    /// An earlier `serve` of this RPC server took a request and its reply failed: the reply was
+    /// not published (request and reply indices no longer pair), or it was published and its wake
+    /// found the session lost. That call returned the cause; every later `serve` returns this, as
+    /// does a wait whose scan reaches the server (in `WaitError::Link`). A loss at the post-drain
+    /// direct wake latches nothing (later calls return `LinkLost`). Reload RP1, reopen endpoints.
     ReplyFailed,
 }
 
