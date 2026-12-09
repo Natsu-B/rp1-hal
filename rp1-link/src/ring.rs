@@ -874,6 +874,15 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "an RPC reply ring must reject when full")]
+    fn a_server_refuses_an_overwrite_reply_ring() {
+        ready();
+        let mut down = Memory::new();
+        let mut up = Memory::new();
+        let _ = crate::Server::new(up.irq_tx_with(Overflow::Overwrite), down.irq_rx());
+    }
+
+    #[test]
     fn full_poll_reply_ring_rearms_rpc_requests() {
         ready();
         let mut down = Memory::new();

@@ -26,7 +26,8 @@ STATIC
   `Channel::respond`) keeps the wake that ignores the result: the reply is published without
   a pulse, and the loop's next session check (the same call's rearm, or the next
   `serve`/`respond`) returns `LinkLost` before another request is taken; the loop does not
-  carry a result per reply.
+  carry a result per reply. `Server` now panics on an overwrite reply ring (an `rpc`
+  declaration has none), which lets its reply wake read only the low `tail` word.
 
 - **STATIC.** Fix: on Linux, a direct IRQ RPC `call` whose deadline had already passed
   returned `Busy` while another wait held the session's listener. It now returns `Timeout`

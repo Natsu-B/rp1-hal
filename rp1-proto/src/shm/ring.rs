@@ -110,6 +110,12 @@ impl<T: Message> RingTx<T> {
         (self.mask + 1).saturating_sub(self.head.wrapping_sub(tail))
     }
 
+    /// What a push into a full ring does.
+    #[inline(always)]
+    pub fn overflow(&self) -> Overflow {
+        self.overflow
+    }
+
     /// Whether a push can proceed now.
     pub fn can_write(&self) -> bool {
         self.overflow == Overflow::Overwrite || self.free() != 0
@@ -119,10 +125,15 @@ impl<T: Message> RingTx<T> {
     /// a full 2^32 behind, so overwrite mode compares `tail_hi` with `head_hi` as well.
     #[inline(always)]
     pub fn all_consumed(&self) -> bool {
-        unsafe {
-            ld(self.ctrl, TAIL) == self.head
-                && (self.overflow == Overflow::Reject || ld(self.ctrl, TAIL_HI) == self.head_hi)
-        }
+        self.tail_at_head()
+            && (self.overflow == Overflow::Reject
+                || unsafe { ld(self.ctrl, TAIL_HI) } == self.head_hi)
+    }
+    /// Whether the reader's low `tail` word equals `head`: [`Self::all_consumed`] for a reject
+    /// ring, which cannot fall a full lap behind.
+    #[inline(always)]
+    pub fn tail_at_head(&self) -> bool {
+        unsafe { ld(self.ctrl, TAIL) == self.head }
     }
     /// Slots this writer can publish now (all slots for overwrite).
     /// Reject mode refreshes the cached tail only when necessary.

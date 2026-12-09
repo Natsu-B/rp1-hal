@@ -18,7 +18,14 @@ pub struct Server<Req, Rep, N = Poll, W = Poll> {
 }
 
 impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
+    /// # Panics
+    /// If the reply ring overwrites when full. An `rpc` declaration takes no `overflow`, so
+    /// its reply ring rejects; the reply wake relies on that (see `HostIrq::requested_head`).
     pub(crate) fn new(tx: RingTx<Rep, N>, rx: RingRx<Req, W>) -> Self {
+        assert!(
+            tx.ring.overflow() == rp1_proto::shm::Overflow::Reject,
+            "an RPC reply ring must reject when full"
+        );
         Self {
             tx,
             rx,

@@ -477,8 +477,11 @@ impl HostIrq {
             && Self::requested_head(self.ctrl, ring))
     }
 
+    /// The reader asked for a wake at the current head and has not taken that reply yet. Only
+    /// an RPC reply ring asks, and `Server::new` admits only a reject ring, which cannot fall a
+    /// full lap behind: the low `tail` word decides.
     fn requested_head<T: Message>(ctrl: *const u8, ring: &shm::RingTx<T>) -> bool {
-        Self::load_ctrl(ctrl, shm::wake::RPC_WAIT_HEAD) == ring.head() && !ring.all_consumed()
+        Self::load_ctrl(ctrl, shm::wake::RPC_WAIT_HEAD) == ring.head() && !ring.tail_at_head()
     }
 
     fn load_ctrl(ctrl: *const u8, offset: usize) -> u32 {
