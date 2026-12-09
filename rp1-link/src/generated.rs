@@ -225,6 +225,10 @@ pub fn channel<Tx: Message, Rx: Message, N: Notify, W: Wake>(
 }
 
 /// Assemble the two attached rings of an RPC.
+///
+/// # Panics
+/// If `tx` overwrites when full: an RPC reply ring must reject (an `rpc` declaration takes
+/// no `overflow`).
 pub fn server<Req: Message, Rep: Message, N: Notify, W: Wake>(
     tx: RingTx<Rep, N>,
     rx: RingRx<Req, W>,
