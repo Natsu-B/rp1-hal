@@ -68,7 +68,11 @@ fn open_with<I, T>(
         other => return Err(status_error(other)),
     }
     barrier();
-    let endpoints = attach().map_err(OpenError::Attach)?;
+    // An endpoint's own session check can see PERSTn before the status read below does.
+    let endpoints = attach().map_err(|error| match error {
+        Error::LinkLost => OpenError::LinkLost,
+        error => OpenError::Attach(error),
+    })?;
     match status() {
         link::SHM_READY => Ok(endpoints),
         other => Err(status_error(other)),
@@ -725,6 +729,14 @@ mod tests {
         assert!(matches!(
             open_with((), || link::SHM_READY, || Err::<(), _>(Error::Layout)),
             Err(OpenError::Attach(Error::Layout))
+        ));
+    }
+
+    #[test]
+    fn a_loss_seen_by_an_endpoint_is_the_window_loss_variant() {
+        assert!(matches!(
+            open_with((), || link::SHM_READY, || Err::<(), _>(Error::LinkLost)),
+            Err(OpenError::LinkLost)
         ));
     }
 }

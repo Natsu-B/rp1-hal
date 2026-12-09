@@ -34,7 +34,8 @@ pub use wait::{WaitError, Waitable, wait_any};
 pub enum OpenError<Init> {
     /// Linux has yet to request publication or the reservation is still being initialized.
     NotReady(Init),
-    /// PERSTn took the window away. Reload RP1 to recover.
+    /// PERSTn took the window away, seen by the status check or by an endpoint while it
+    /// attached. Reload RP1 to recover.
     LinkLost,
     /// The startup owner committed this rejection, including its request deadline. The token
     /// is spent.
@@ -42,7 +43,8 @@ pub enum OpenError<Init> {
     /// `SHM_STATUS` holds a value this build does not know: proc0 runs another build of the
     /// link. The token is spent.
     UnknownStatus(u32),
-    /// An endpoint did not attach (see [`Error`]). The token is spent.
+    /// An endpoint did not attach (see [`Error`]; never [`Error::LinkLost`], which is
+    /// [`Self::LinkLost`]). The token is spent.
     Attach(Error),
 }
 
