@@ -34,7 +34,9 @@
 
 - 宣言のエラー（declaration-and-note.md §1.4）はここで止める。
 - overlay は rp1-build が FDT を直接書き出す（`dtc` に依存しない）。外部参照は `__fixups__`、内部参照は `__local_fixups__` に入れる。
-- 生成物はすべて決定的（同じ宣言・同じボード表なら同じバイト列）。note の FIRMWARE レコードのソースハッシュは git から取り、取れなければ 0。
+- 生成物はすべて決定的（同じ宣言・同じボード表・同じ commit なら同じバイト列）。note の FIRMWARE レコードのソースハッシュは git の HEAD から取り、取れなければ 0。
+  そのため commit が違うとコードが同じでも像は違う: note の commit（20 B）と CRC、`.rp1.dtbo` が持つ note の写し、link コードが出す像では `.rodata` の note の SHA-256（32 B）。
+  2 つの commit の像を比べるときはこれらのバイトを除く。
 
 ### ② コンパイルとリンク
 

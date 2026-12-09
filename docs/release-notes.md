@@ -2,7 +2,8 @@
 
 STATIC
 
-- **STATIC.** Fix: an IRQ receive wait could sleep to its deadline with data waiting. A
+- **STATIC; HW · 2026-12-09 for the gates and the round trip.** Fix: an IRQ receive wait
+  could sleep to its deadline with data waiting. A
   publication whose data the waiter did not see (RP1's `send_slice(&[])` or `flush()` on an
   empty ring, or an overwrite `head` read mid-wrap) spent the waiter's ticket, and the next
   publication sent no pulse. Linux's `WaitSet` (and so every IRQ `wait`/`recv`) and RP1's
@@ -17,6 +18,10 @@ STATIC
   every message (on an overwrite ring both index words must match, so a reader a full index
   lap behind is still woken). `send_slice(&[])` now acts as `flush`: it still wakes a reader
   with a message left, which also retries a pulse that failed earlier.
+  With this fix and the two below, the hardware gates (wake, GPIO link, baselines, ping, SHM)
+  pass unchanged, and the link IRQ round trip of the baseline-irq and wake rows shows no shift
+  from main (HW · 2026-12-09). A spent ticket without visible data was not produced on
+  hardware; the re-arm rests on the host tests.
 
 - **STATIC.** Fix: RP1's IRQ `send`, `send_slice` and `flush` returned success when the
   notification step found the session gone (PERSTn took the window after the entry check).
@@ -26,12 +31,13 @@ STATIC
   `Channel::respond`) that finds the session gone at its wake ends the batch: the reply stays
   published without a pulse, no further request is taken, and the call returns `LinkLost`.
   `Server` now panics on an overwrite reply ring (an `rpc` declaration has none), which lets
-  its reply wake read only the low `tail` word.
+  its reply wake read only the low `tail` word. A lost session and an overwrite reply ring
+  were not produced on hardware: `LinkLost`, the batch stop and the panic rest on host tests.
 
 - **STATIC.** Fix: RP1's `Server::serve` returned `Idle` when the reply wake that a direct
   request asked for found the session gone, so a loop could sleep without seeing the loss,
   and a pulse that had failed earlier was still retried. It now returns `LinkLost` and pulses
-  nothing.
+  nothing (host test; not produced on hardware).
 
 - **STATIC.** Fix: on Linux, a direct IRQ RPC `call` whose deadline had already passed
   returned `Busy` while another wait held the session's listener. It now returns `Timeout`
