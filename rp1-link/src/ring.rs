@@ -162,10 +162,12 @@ pub struct RingRx<T, W = Poll> {
 }
 
 impl<T: Message, W: Wake> RingRx<T, W> {
-    /// Attach the endpoint to a ring just attached and make it notifiable.
-    pub(crate) fn open(mut ring: shm::RingRx<T>, mut wake: W) -> Self {
-        wake.opened(Token(()), &mut ring);
-        Self { ring, wake }
+    /// Attach the endpoint to a ring just attached and make it notifiable. Fails with
+    /// [`Error::LinkLost`] when its initial arm finds the session gone, so that a generated
+    /// open stops before it attaches the next endpoint.
+    pub(crate) fn open(mut ring: shm::RingRx<T>, mut wake: W) -> Result<Self, Error> {
+        wake.opened(Token(()), &mut ring)?;
+        Ok(Self { ring, wake })
     }
     /// Take the oldest message, if any.
     ///
@@ -350,7 +352,7 @@ mod tests {
                     Overflow::Reject,
                 )
             };
-            RingRx::open(ring.unwrap(), wake)
+            RingRx::open(ring.unwrap(), wake).unwrap()
         }
         fn irq_tx(&mut self) -> RingTx<Word, HostIrq> {
             self.irq_tx_with(Overflow::Reject)

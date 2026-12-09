@@ -90,7 +90,8 @@ fn ring_receive_wait_ready_first_and_arm_race() {
     let mut rx = RingRx::open(
         ring,
         unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, true) }.unwrap(),
-    );
+    )
+    .unwrap();
     peer.push(&11).unwrap();
     assert_eq!(
         rx.wait_with(&mut driver(|step| assert_eq!(step, 0)), END),
@@ -170,7 +171,8 @@ fn direct_server_timeout_after_full_is_distinct_from_lost_request_force() {
                 rx,
                 unsafe { WakeDoorbell::<27, 1>::attach(down_data, down_ctrl, true, false) }
                     .unwrap(),
-            ),
+            )
+            .unwrap(),
         );
         requests.push_request(&11, false).unwrap();
         assert_eq!(server.serve(8, |n| n), Ok(crate::Progress::More));
@@ -233,7 +235,8 @@ fn rx_wait_rejects_generation_change_before_rechecking() {
     let mut rx = RingRx::open(
         ring,
         unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, false) }.unwrap(),
-    );
+    )
+    .unwrap();
     assert_eq!(
         rx.wait_with(
             &mut driver(|step| {
@@ -267,7 +270,8 @@ fn full_poll_reply_ring_rearms_irq_rpc_requests() {
         RingRx::open(
             rx,
             unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, false) }.unwrap(),
-        ),
+        )
+        .unwrap(),
     );
 
     requests.push(&23).unwrap();
@@ -303,7 +307,8 @@ fn server_reserves_space_before_pop_and_caps_each_slice_at_eight() {
         RingRx::open(
             rx,
             unsafe { WakeDoorbell::<27, 1>::attach(down_data, down_ctrl, true, false) }.unwrap(),
-        ),
+        )
+        .unwrap(),
     );
     for value in 0..16 {
         requests.push_request(&value, false).unwrap();
@@ -421,7 +426,8 @@ fn ring_receive_wait_rearms_a_ticket_spent_without_data() {
     let mut rx = RingRx::open(
         ring,
         unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, true) }.unwrap(),
-    );
+    )
+    .unwrap();
     let mut published = [false; 2];
     let result = rx.wait_with(
         &mut driver(|step| match step {
@@ -454,7 +460,8 @@ fn a_normal_receive_wait_pins_its_accesses() {
     let mut rx = RingRx::open(
         ring,
         unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, true) }.unwrap(),
-    );
+    )
+    .unwrap();
     fake::trace_reads();
     fake::take();
     let mut waited = std::vec::Vec::new();
@@ -481,4 +488,20 @@ fn a_normal_receive_wait_pins_its_accesses() {
         fake::Access::Read(base + link::SHM_GENERATION),
     ];
     assert_eq!(waited, check.repeat(5));
+}
+
+/// PERSTn lands after the notifier attached and before its initial arm: the open must report
+/// the loss, so that a generated initializer stops before it attaches the next endpoint.
+#[test]
+fn an_initial_arm_that_observes_window_loss_fails_the_open() {
+    set_session(2);
+    let mut down = Memory::new();
+    let (_peer, ring) = down.rings(4);
+    let (data, ctrl) = down.parts();
+    let wake = unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, true) }.unwrap();
+    fake::set(
+        LINK_START as usize + link::SHM_STATUS,
+        link::SHM_WINDOW_LOST,
+    );
+    assert!(matches!(RingRx::open(ring, wake), Err(Error::LinkLost)));
 }

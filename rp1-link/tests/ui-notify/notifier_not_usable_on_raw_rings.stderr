@@ -23,12 +23,33 @@ error[E0061]: this method takes 2 arguments but 1 argument was supplied
 note: method defined here
  --> src/notify.rs
   |
-  |         fn opened<T: Message>(&mut self, _: Token, ring: &mut shm::RingRx<T>);
+  |         fn opened<T: Message>(&mut self, _: Token, ring: &mut shm::RingRx<T>) -> Result<(), Error>;
   |            ^^^^^^
 help: provide the argument
   |
 8 |     wake.opened(/* Token */, ring)
   |                 ++++++++++++
+
+error[E0308]: mismatched types
+ --> tests/ui-notify/notifier_not_usable_on_raw_rings.rs:8:5
+  |
+8 |     wake.opened(ring)
+  |     ^^^^^^^^^^^^^^^^^ expected `()`, found `Result<(), Error>`
+  |
+  = note: expected unit type `()`
+                  found enum `Result<(), rp1_link::Error>`
+help: consider using a semicolon here
+  |
+8 |     wake.opened(ring);
+  |                      +
+help: try adding a return type
+  |
+7 | fn opened<W: Wake, T: Message>(wake: W, ring: &mut shm::RingRx<T>) -> Result<(), rp1_link::Error> {
+  |                                                                    ++++++++++++++++++++++++++++++
+help: consider using `Result::expect` to unwrap the `Result<(), rp1_link::Error>` value, panicking if the value is a `Result::Err`
+  |
+8 |     wake.opened(ring).expect("REASON")
+  |                      +++++++++++++++++
 
 error[E0061]: this method takes 4 arguments but 3 arguments were supplied
   --> tests/ui-notify/notifier_not_usable_on_raw_rings.rs:11:18

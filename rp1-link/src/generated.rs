@@ -213,7 +213,7 @@ pub unsafe fn ring_rx<T: Message>(r: ShmRegion<'_>) -> Result<RingRx<T>, Error> 
             overflow(r),
         )
     }?;
-    Ok(RingRx::open(ring, Poll))
+    RingRx::open(ring, Poll)
 }
 
 /// Assemble the two attached rings of a channel.
@@ -623,7 +623,7 @@ pub unsafe fn irq_ring_rx<T: Message, const PIN: u8, const CORE: u8>(
     let wake = unsafe {
         crate::notify::WakeDoorbell::attach(sram(r), ddr(r), direct, credit_wake(r, rpc))
     }?;
-    Ok(RingRx::open(ring, wake))
+    RingRx::open(ring, wake)
 }
 
 #[cfg(test)]

@@ -146,8 +146,9 @@ pub(crate) mod sealed {
             crate::ring::window_ready()
         }
 
-        /// Make the ring just attached notifiable: the first message wakes this reader.
-        fn opened<T: Message>(&mut self, _: Token, ring: &mut shm::RingRx<T>);
+        /// Make the ring just attached notifiable: the first message wakes this reader. A
+        /// session lost by then fails the open with [`Error::LinkLost`].
+        fn opened<T: Message>(&mut self, _: Token, ring: &mut shm::RingRx<T>) -> Result<(), Error>;
         fn publish_credit<T: Message>(
             &mut self,
             _: Token,
@@ -212,7 +213,13 @@ impl sealed::Notify for Poll {
 impl Wake for Poll {}
 impl sealed::Wake for Poll {
     #[inline(always)]
-    fn opened<T: Message>(&mut self, _: sealed::Token, _: &mut shm::RingRx<T>) {}
+    fn opened<T: Message>(
+        &mut self,
+        _: sealed::Token,
+        _: &mut shm::RingRx<T>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
     #[inline(always)]
     fn try_drain<T: Message>(
         &mut self,
@@ -688,12 +695,17 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
         }
     }
 
-    fn opened<T: Message>(&mut self, _: sealed::Token, _: &mut shm::RingRx<T>) {
+    fn opened<T: Message>(
+        &mut self,
+        _: sealed::Token,
+        _: &mut shm::RingRx<T>,
+    ) -> Result<(), Error> {
         // The first thread slice scans queued work, including a publication
         // that preceded open. The force ISR only wakes the thread.
         if let Some(ticket) = &mut self.ticket {
-            let _ = ticket.arm();
+            ticket.arm().map_err(|_| Error::LinkLost)?;
         }
+        Ok(())
     }
 
     fn publish_credit<T: Message>(
@@ -1182,7 +1194,8 @@ mod tests {
         let rx = RingRx::open(
             unsafe { shm::RingRx::<u32>::attach(down, 512, down_ctrl, 128, 4, ov) }.unwrap(),
             doorbell,
-        );
+        )
+        .unwrap();
         assert!(!fake::take().contains(&Access::Write(0x400d_2114, 1 << 27)));
         let tx = RingTx::new(
             unsafe { shm::RingTx::<u32>::attach(up, 512, up_ctrl, 128, 4, ov) }.unwrap(),
@@ -1249,7 +1262,8 @@ mod tests {
         let mut rx = RingRx::open(
             unsafe { shm::RingRx::<u32>::attach(data, 512, ctrl, 128, 4, ov) }.unwrap(),
             doorbell,
-        );
+        )
+        .unwrap();
         let mut seen = std::vec::Vec::new();
         assert_eq!(rx.drain(1, |n| seen.push(n)), Ok(Progress::More));
         assert_eq!(rx.drain(4, |n| seen.push(n)), Ok(Progress::Idle));
@@ -1294,7 +1308,8 @@ mod tests {
         let rx = RingRx::open(
             unsafe { shm::RingRx::<u32>::attach(down, 512, down_ctrl, 128, 4, ov) }.unwrap(),
             doorbell,
-        );
+        )
+        .unwrap();
         let tx = RingTx::new(
             unsafe { shm::RingTx::<u32>::attach(up, 512, up_ctrl, 128, 4, ov) }.unwrap(),
             unsafe { HostIrq::attach(up, up_ctrl, false) }.unwrap(),
@@ -1373,7 +1388,7 @@ mod tests {
             )
         }
         .unwrap();
-        sealed::Wake::opened(&mut bell, sealed::Token(()), &mut ring);
+        sealed::Wake::opened(&mut bell, sealed::Token(()), &mut ring).unwrap();
         unsafe {
             data.as_mut_ptr()
                 .cast::<u32>()
@@ -1606,7 +1621,8 @@ mod credit_tests {
         let rx = RingRx::open(
             request_reader,
             unsafe { WakeDoorbell::<27, 1>::attach(down_data, down_ctrl, false, true) }.unwrap(),
-        );
+        )
+        .unwrap();
         let mut channel = Channel { tx, rx };
 
         assert_eq!(
