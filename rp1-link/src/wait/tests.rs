@@ -490,6 +490,58 @@ fn a_normal_receive_wait_pins_its_accesses() {
     assert_eq!(waited, check.repeat(5));
 }
 
+/// Linux publishes request A and stalls before it samples the RX arm. `respond` takes A and
+/// arms ticket T on the now-empty ring; Linux then commits seq = T and rings for A, which is
+/// already handled. `wait_any` must not keep the spent T: request B finds seq == T and would
+/// send no doorbell. Both orders: the doorbell for A lands before `wait_any` (its event is
+/// consumed by the time the wait starts) or during it.
+#[test]
+fn wait_any_rearms_a_service_ticket_spent_without_data() {
+    for before_entry in [true, false] {
+        set_session(2);
+        let mut up = Memory::new();
+        let mut down = Memory::new();
+        let (tx, mut replies) = up.rings(4);
+        let (mut requests, rx) = down.rings(4);
+        let (up_data, up_ctrl) = up.parts();
+        let (down_data, down_ctrl) = down.parts();
+        let mut channel = crate::Channel {
+            tx: RingTx::new(
+                tx,
+                unsafe { HostIrq::attach(up_data, up_ctrl, false) }.unwrap(),
+            ),
+            rx: RingRx::open(
+                rx,
+                unsafe { WakeDoorbell::<27, 1>::attach(down_data, down_ctrl, false, true) }
+                    .unwrap(),
+            )
+            .unwrap(),
+        };
+        requests.push(&11).unwrap();
+        // Handles A, then arms T on the empty ring and rescans.
+        assert_eq!(channel.respond(8, |n: u32| n), Ok(crate::Progress::Idle));
+        assert_eq!(replies.pop(), Ok(Some(11)));
+        assert_eq!(down.ctrl[shm::wake::RX_WAIT / 4] & 1, 1, "no ticket armed");
+        let mut published = [!before_entry || publish(down_data, down_ctrl), false];
+        let mut context = driver(|step| match step {
+            0 if !before_entry => published[0] = publish(down_data, down_ctrl),
+            1 => {
+                requests.push(&12).unwrap();
+                published[1] = publish(down_data, down_ctrl);
+            }
+            _ => {}
+        });
+        let mut endpoints = [&mut channel as &mut dyn Waitable];
+        let result = wait_any_with(&mut context, END, &mut endpoints);
+        assert_eq!(
+            published,
+            [true, true],
+            "before_entry={before_entry}: the service kept a spent ticket"
+        );
+        assert_eq!(result, Ok(0));
+    }
+}
+
 /// PERSTn lands after the notifier attached and before its initial arm: the open must report
 /// the loss, so that a generated initializer stops before it attaches the next endpoint.
 #[test]

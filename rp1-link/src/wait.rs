@@ -190,6 +190,12 @@ fn link_lost(_: SessionError) -> WaitError {
 mod sealed {
     pub trait Ready {
         fn ready(&self) -> Result<bool, crate::Error>;
+        /// After `ready` returned false: re-arm a receive ticket that a publication without
+        /// visible data spent (see `WakeDoorbell::rearm_if_spent`), and if it did, whether the
+        /// endpoint is ready now.
+        fn ready_after_rearm(&mut self) -> Result<bool, crate::Error> {
+            Ok(false)
+        }
     }
 }
 
@@ -206,6 +212,11 @@ impl<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8> sealed::Ready
 {
     fn ready(&self) -> Result<bool, Error> {
         service_ready(&self.tx, &self.rx)
+    }
+
+    #[rp1_rt::cold]
+    fn ready_after_rearm(&mut self) -> Result<bool, Error> {
+        Ok(self.rx.wake.rearm_if_spent()? && sealed::Ready::ready(self)?)
     }
 }
 
@@ -225,6 +236,11 @@ impl<Req: Message, Rep: Message, const PIN: u8, const CORE: u8> sealed::Ready
             return Ok(true);
         }
         service_ready(&self.tx, &self.rx)
+    }
+
+    #[rp1_rt::cold]
+    fn ready_after_rearm(&mut self) -> Result<bool, Error> {
+        Ok(self.rx.wake.rearm_if_spent()? && sealed::Ready::ready(self)?)
     }
 }
 
@@ -264,9 +280,18 @@ fn wait_any_with(
     context
         .run(end, |final_probe| {
             let current_events = doorbell_events();
+            // A publication whose data a drain or this scan did not see can spend a service's
+            // ticket: before this wait (the drain that armed it took the data, and its doorbell
+            // was counted already), or during it. As in the single-ring wait, an endpoint found
+            // not ready is re-armed and looked at again on the first probe, on a probe after a
+            // new doorbell event, and on the final probe; other probes do not pay for it.
+            let check_spent = !entered || final_probe || current_events != scanned_events;
             let mut ready = None;
-            for (i, endpoint) in endpoints.iter().enumerate() {
-                match endpoint.ready() {
+            for (i, endpoint) in endpoints.iter_mut().enumerate() {
+                let found = endpoint
+                    .ready()
+                    .and_then(|found| Ok(found || (check_spent && endpoint.ready_after_rearm()?)));
+                match found {
                     Ok(true) => {
                         ready.get_or_insert(i);
                     }

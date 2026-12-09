@@ -679,6 +679,20 @@ impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
         self.credit_pulse.failures
     }
 
+    /// For a wait over services that found this endpoint not ready: a publication whose data
+    /// the scan did not see may have spent the armed ticket. Arm a fresh one then, as the
+    /// single-ring wait does, so that the next publication rings again. Returns whether it
+    /// re-armed.
+    #[rp1_rt::cold]
+    pub(crate) fn rearm_if_spent(&mut self) -> Result<bool, Error> {
+        match &mut self.ticket {
+            Some(ticket) if ticket.is_armed() => {
+                ticket.rearm_if_spent().map_err(|_| Error::LinkLost)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub(crate) fn retry_credit(&mut self) -> Result<bool, Error> {
         sealed::Wake::check(self, sealed::Token(()))?;
         Ok(self.credit_pulse.retry() == sealed::Woke::Pulsed)
