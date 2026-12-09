@@ -1,6 +1,6 @@
 # ticket-rearm: a Linux wait whose ticket is spent without visible data
 
-**STATIC · 2026-12-09. Not run on hardware yet.**
+**HW · 2026-12-09, one cold boot.** PASS, and the control reproduced the bug (below).
 
 An IRQ receive wait on Linux publishes a ticket and sleeps; RP1 spends the ticket when it pulses.
 Before the re-arm fix (rp1-link 3119e2fa, rp1-linux 11d4c12b and 51a80af1), a publication whose
@@ -11,6 +11,26 @@ halves: RP1's `flush` and `send_slice(&[])` no longer wake for a fully consumed 
 arms a fresh ticket when a scan after a wake finds the ring empty under a spent one. Host tests
 cover both. This fixture produces the spent ticket on hardware and shows whether the Linux half
 works there.
+
+## Result (HW · 2026-12-09)
+
+**What passed:** in every one of 100 rounds the fixed reader's ticket was spent by an empty wake
+(`empty_pulsed=1`, on proc1's first attempt), the reader re-armed, and the data's wake pulsed it
+(`data_pulsed=1`). Every round printed `sleeps=2 woken=2 rechecks=0 late=0 deadline_checks=0`,
+and the data came 20.079 to 20.141 ms after the round's start, against the 20 ms delay.
+`TICKET_REARM_VERDICT result=PASS`.
+
+The control (the same reader against rp1-linux at 8b50c957, in the same boot) slept to its
+deadline in all 100 rounds: 1000.603 to 1001.049 ms, `woken=1 late=1 deadline_checks=1` and
+`data_pulsed=0` in each, so the data's wake found no armed ticket.
+`TICKET_REARM_CONTROL result=REPRODUCED slept_to_deadline=100`. In 25 of its rounds proc1's
+first empty wake found no ticket yet and the second, 50 µs later, pulsed (`attempts=2`); those
+rounds are otherwise the same. So on this hardware the re-arm is what wakes the fixed reader.
+
+**What it does not show:** a spent ticket arising from product code. The spend is forced by a
+`test-hooks` lab hook, and after the RP1 half of the fix `flush` and `send_slice(&[])` no longer
+publish for a consumed ring; that half rests on the host tests. Nor does it show the overwrite
+mid-wrap form of the spend.
 
 ## What runs
 
@@ -28,7 +48,7 @@ works there.
   at 8b50c957, the last main commit before the re-arm. The other rp1-linux changes between the two
   (an expired direct RPC call times out first; when it reads the clock) are outside the receive path.
 
-Expected, from the code (HYP until the run): the fixed reader is woken by the empty wake, finds
+Expected, from the code (written before the run, which matched it): the fixed reader is woken by the empty wake, finds
 the ring empty under a spent ticket, re-arms and is woken again by the data's pulse about 20 ms
 after the round started. The control sleeps on after the empty wake; the data's wake finds no
 armed ticket and does not pulse, and the control finds the data in its final scan at the 1 s
