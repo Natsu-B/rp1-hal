@@ -425,7 +425,7 @@ impl Firmware {
             && let Some(credit) = &mut rx.credit
         {
             // An exclusive reopen may inherit a tail whose notification did not finish.
-            credit.reopen(&rx.inner)?;
+            credit.reopen(&rx.inner, &rx.session.link)?;
         }
         Ok(rx)
     }
@@ -706,7 +706,7 @@ impl<T: Message> RingRx<T> {
 
     fn notify_space(&mut self) -> Result<()> {
         if let Some(credit) = &mut self.credit {
-            credit.publish(&self.inner)?;
+            credit.publish(&self.inner, &self.session.link)?;
         }
         Ok(())
     }
@@ -1464,6 +1464,29 @@ mod tests {
         // Zero timeout: no spin, no sleep.
         assert!(matches!(r.rx.wait(Duration::ZERO), Err(Error::Timeout)));
         assert_eq!(r.rx.wait_stats().sleeps, 0);
+    }
+
+    /// A publisher can only say Restarted, also when its BAR2 sequence readback came back all
+    /// ones; the link page tells a lost link apart, as for every other BAR2 read.
+    #[test]
+    fn a_publisher_failure_on_a_lost_link_is_link_down() {
+        let r = rig(false);
+        let ddr = anon(4096);
+        let words = || unsafe { shm::wake::Words::rx(ddr.ptr(), r.link.ptr().add(DOWN_SRAM)) };
+        let mut waiter = link_wake::ring_waiter(&r.session, words()).unwrap();
+        waiter.arm().unwrap();
+        let publisher = || link_wake::RingPublisher::new(&r.session, words(), DOWN_SRAM).unwrap();
+        let (mut restarted, mut lost) = (publisher(), publisher());
+        r.header.write(12, 1); // RP1 re-initializes the region
+        assert!(matches!(
+            restarted.publish(&r.link),
+            Err(Error::PeerDown(PeerDown::Restarted))
+        ));
+        r.link.write(proto::link::SHM_STATUS, u32::MAX);
+        assert!(matches!(
+            lost.publish(&r.link),
+            Err(Error::PeerDown(PeerDown::LinkDown))
+        ));
     }
 
     #[test]

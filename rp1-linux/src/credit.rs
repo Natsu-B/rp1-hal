@@ -1,5 +1,5 @@
 use crate::{
-    Doorbell, Error, Message, POLL, Result, RingTx, Session, WaitSet, WaitStats, Waitable,
+    Doorbell, Error, Mapping, Message, POLL, Result, RingTx, Session, WaitSet, WaitStats, Waitable,
     link_wake::{self, Ticket},
     remaining, sealed, shm,
 };
@@ -30,19 +30,30 @@ impl Publisher {
         })
     }
 
-    pub(crate) fn publish<T: Message>(&mut self, ring: &shm::RingRx<T>) -> Result<()> {
-        if ring.publish_credit(&mut self.ticket)? {
+    pub(crate) fn publish<T: Message>(
+        &mut self,
+        ring: &shm::RingRx<T>,
+        link: &Mapping,
+    ) -> Result<()> {
+        if ring
+            .publish_credit(&mut self.ticket)
+            .map_err(|e| link_wake::ticket_error(link, e))?
+        {
             self.doorbell.ring_flushed();
         }
         Ok(())
     }
 
-    pub(crate) fn reopen<T: Message>(&mut self, ring: &shm::RingRx<T>) -> Result<()> {
+    pub(crate) fn reopen<T: Message>(
+        &mut self,
+        ring: &shm::RingRx<T>,
+        link: &Mapping,
+    ) -> Result<()> {
         if self.ticket.needs_recovery_kick()? {
             self.doorbell.ring_flushed();
             Ok(())
         } else {
-            self.publish(ring)
+            self.publish(ring, link)
         }
     }
 }

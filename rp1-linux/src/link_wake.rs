@@ -414,9 +414,10 @@ fn ticket_epoch(
     BootEpoch::new(link.read(mailbox::BOOT_EPOCH))
 }
 
-/// `ticket_epoch` can only say Restarted; the link page tells a lost window apart, so the
+/// `ticket_epoch` can only say Restarted, and neither can a publisher whose sequence
+/// readback through BAR2 came back all ones; the link page tells a lost window apart, so the
 /// diagnosis does not depend on which check read first.
-fn ticket_error(link: &Mapping, error: SessionError) -> Error {
+pub(crate) fn ticket_error(link: &Mapping, error: SessionError) -> Error {
     if matches!(
         link.read(proto::link::SHM_STATUS),
         proto::link::SHM_WINDOW_LOST | u32::MAX
@@ -502,9 +503,11 @@ impl RingPublisher {
     }
 
     pub(crate) fn publish(&mut self, link: &Mapping) -> Result<bool> {
-        Ok(self.publisher.publish(|| {
-            let _ = link.read(self.commit);
-        })?)
+        self.publisher
+            .publish(|| {
+                let _ = link.read(self.commit);
+            })
+            .map_err(|e| ticket_error(link, e))
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
