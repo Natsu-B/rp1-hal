@@ -550,10 +550,21 @@ fn overwrite_pop_across_the_head_wrap_returns_no_later_lap() {
         }
         (first, lost, delivered, loads)
     };
-    let (_, _, _, loads) = pop(vec::Vec::new());
-    let mut runs = 0;
-    every_cut(stores.len(), loads, &mut vec::Vec::new(), &mut |cut| {
-        let (first, lost, delivered, _) = pop(cut.to_vec());
+    // An undisturbed `pop` loads the head (three words), the slot header (two) and the head
+    // again in `reconcile` (three). A head sample that sees `head_hi` change is taken once more
+    // (three more), in either place: the longest `pop` makes fourteen loads. Every cut covers
+    // all of them, so the writer can also move during the longer paths.
+    const MAX_LOADS: usize = 3 + 3 + 2 + 3 + 3;
+    let (_, _, _, undisturbed) = pop(vec::Vec::new());
+    assert_eq!(undisturbed, 8);
+    let (mut runs, mut longer) = (0, 0);
+    every_cut(stores.len(), MAX_LOADS, &mut vec::Vec::new(), &mut |cut| {
+        let (first, lost, delivered, loads) = pop(cut.to_vec());
+        assert!(
+            loads <= MAX_LOADS,
+            "{loads} loads: stores done before each load {cut:?}"
+        );
+        longer += usize::from(loads > undisturbed);
         assert!(
             !matches!(first, Ok(Some(_))),
             "{first:?}: stores done before each load {cut:?}"
@@ -563,4 +574,5 @@ fn overwrite_pop_across_the_head_wrap_returns_no_later_lap() {
         runs += 1;
     });
     assert!(runs > 100, "{runs}");
+    assert!(longer > 0, "no run took a longer path");
 }
