@@ -412,6 +412,39 @@ mod tests {
         assert_eq!(tx.head(), 3);
     }
 
+    /// The MMIO accesses of a send that wakes a sleeping reader, so that a check on the send
+    /// path cannot creep in. Ring words are memory here and not traced.
+    #[test]
+    fn a_waking_send_pins_its_accesses() {
+        ready();
+        let mut memory = Memory::new();
+        memory.set_waiting(1);
+        let mut tx = memory.irq_tx();
+        fake::trace_reads();
+        fake::take();
+        assert_eq!(tx.send(&[1; 4]), Ok(()));
+        let link = |offset| Access::Read(LINK_START as usize + offset);
+        let check = [
+            link(link::SHM_STATUS),
+            link(rp1_proto::wake::mailbox::BOOT_EPOCH),
+            link(link::SHM_GENERATION),
+        ];
+        let cfg = MSIX_SET - 0x800;
+        let mut expected = [check, check].concat();
+        // The entry check, the publisher's check, then one TEST pulse.
+        expected.extend([
+            Access::Enter,
+            Access::Read(crate::notify::TIMER_INTS),
+            Access::Read(cfg),
+            Access::Write(MSIX_SET, 2),
+            Access::Read(cfg),
+            Access::Write(cfg + 0xc00, 2),
+            Access::Read(cfg),
+            Access::Leave,
+        ]);
+        assert_eq!(fake::take(), expected);
+    }
+
     #[test]
     fn nothing_to_take_publishes_no_ticket() {
         ready();
