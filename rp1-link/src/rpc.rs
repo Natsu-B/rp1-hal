@@ -1,6 +1,9 @@
 use crate::{
     Error, Message, Progress, RingRx, RingTx,
-    notify::{Notify, Poll, Wake, sealed::Token},
+    notify::{
+        Notify, Poll, Wake,
+        sealed::{Token, Woke},
+    },
 };
 
 /// The firmware endpoint of a named request/reply pair.
@@ -79,8 +82,10 @@ impl<Req: Message, Rep: Message, N: Notify, W: Wake> Server<Req, Rep, N, W> {
         };
         // The host can arm after the reply. Its second force runs this check
         // even if there are no requests left to drain.
-        if self.reply_requested {
-            self.tx.notify.wake_requested(Token(()), &self.tx.ring)?;
+        if self.reply_requested
+            && self.tx.notify.wake_requested(Token(()), &self.tx.ring) == Woke::Lost
+        {
+            return Err(Error::LinkLost);
         }
         Ok(progress)
     }

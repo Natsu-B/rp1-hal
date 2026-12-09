@@ -68,14 +68,27 @@ pub(crate) mod sealed {
     /// outside code cannot call the methods, not even through a public `Notify` / `Wake` bound.
     pub struct Token(pub(crate) ());
 
-    /// [`Error::LinkLost`] from a notification step. Empty, so that its `Result` returns in a
-    /// register: callers on the send paths run from ISRAM.
-    pub struct Lost;
+    /// The outcome of a notification step. `Lost` (the session no longer validates) is zero,
+    /// so a caller on an ISRAM send path tests it with one compare-and-branch.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[repr(u32)]
+    pub enum Woke {
+        Lost = 0,
+        /// Nothing was pulsed.
+        Quiet = 1,
+        /// The reader was pulsed.
+        Pulsed = 2,
+    }
 
-    impl From<Lost> for Error {
+    impl Woke {
+        /// Whether the reader was pulsed, or [`Error::LinkLost`].
         #[inline(always)]
-        fn from(_: Lost) -> Self {
-            Error::LinkLost
+        pub(crate) fn result(self) -> Result<bool, Error> {
+            match self {
+                Self::Lost => Err(Error::LinkLost),
+                Self::Quiet => Ok(false),
+                Self::Pulsed => Ok(true),
+            }
         }
     }
 
@@ -85,15 +98,14 @@ pub(crate) mod sealed {
             crate::ring::window_ready()
         }
 
-        /// Wake the reader of `ring` if it sleeps. Returns whether it notified, or
-        /// [`Lost`] if the session no longer validates.
-        fn wake<T: Message>(&mut self, _: Token, ring: &mut shm::RingTx<T>) -> Result<bool, Lost>;
+        /// Wake the reader of `ring` if it sleeps.
+        fn wake<T: Message>(&mut self, _: Token, ring: &mut shm::RingTx<T>) -> Woke;
 
         /// [`Self::wake`] for a serving loop's reply: `false` if the session was lost, so the
         /// loop stops before it takes another request. Whether a wake was sent is not needed.
         #[inline(always)]
         fn wake_reply<T: Message>(&mut self, token: Token, ring: &mut shm::RingTx<T>) -> bool {
-            self.wake(token, ring).is_ok()
+            self.wake(token, ring) != Woke::Lost
         }
 
         /// `sent`, after waking the reader of `ring`, unless the wake finds the session gone.
@@ -105,7 +117,9 @@ pub(crate) mod sealed {
             ring: &mut shm::RingTx<T>,
             sent: Result<(), Error>,
         ) -> Result<(), Error> {
-            self.wake(token, ring)?;
+            if self.wake(token, ring) == Woke::Lost {
+                return Err(Error::LinkLost);
+            }
             sent
         }
         /// Reserve up to `max` slots. An IRQ writer arms credit before rechecking Full.
@@ -119,14 +133,10 @@ pub(crate) mod sealed {
             Ok(ring.writable().min(max))
         }
 
-        /// Pulse for an armed, flagged reply unless the reader has already consumed it.
-        /// [`Lost`] if the session no longer validates; nothing is pulsed then.
-        fn wake_requested<T: Message>(
-            &mut self,
-            _: Token,
-            _: &shm::RingTx<T>,
-        ) -> Result<bool, Lost> {
-            Ok(false)
+        /// Pulse for an armed, flagged reply unless the reader has already consumed it. Nothing
+        /// is pulsed when the session no longer validates ([`Woke::Lost`]).
+        fn wake_requested<T: Message>(&mut self, _: Token, _: &shm::RingTx<T>) -> Woke {
+            Woke::Quiet
         }
     }
 
@@ -182,12 +192,8 @@ pub struct Poll;
 impl Notify for Poll {}
 impl sealed::Notify for Poll {
     #[inline(always)]
-    fn wake<T: Message>(
-        &mut self,
-        _: sealed::Token,
-        _: &mut shm::RingTx<T>,
-    ) -> Result<bool, sealed::Lost> {
-        Ok(false)
+    fn wake<T: Message>(&mut self, _: sealed::Token, _: &mut shm::RingTx<T>) -> sealed::Woke {
+        sealed::Woke::Quiet
     }
 }
 impl Wake for Poll {}
@@ -493,7 +499,7 @@ impl HostIrq {
     }
 
     pub(crate) fn retry(&mut self) -> bool {
-        self.pulse.retry()
+        self.pulse.retry() == sealed::Woke::Pulsed
     }
 
     pub(crate) fn pulse_failures(&self) -> u32 {
@@ -508,17 +514,18 @@ struct Pulse {
 }
 
 impl Pulse {
+    /// Pulse if one is pending. `Woke` rather than `bool`, so that a wake can end in this call.
     #[rp1_rt::isram]
-    fn retry(&mut self) -> bool {
+    fn retry(&mut self) -> sealed::Woke {
         if !self.pending {
-            return false;
+            return sealed::Woke::Quiet;
         }
         if VectorOwner::pulse_owned().is_err() {
             self.failures = self.failures.saturating_add(1);
-            return false;
+            return sealed::Woke::Quiet;
         }
         self.pending = false;
-        true
+        sealed::Woke::Pulsed
     }
 }
 
@@ -531,19 +538,14 @@ impl sealed::Notify for HostIrq {
 
     // Not inlined: a reply site that ignores the result (`wake_reply`) is then one call.
     #[inline(never)]
-    fn wake<T: Message>(
-        &mut self,
-        _: sealed::Token,
-        _: &mut shm::RingTx<T>,
-    ) -> Result<bool, sealed::Lost> {
-        let fresh = self
-            .publisher
-            .publish(|| {
-                let _ = unsafe { self.data.cast::<u32>().read_volatile() };
-            })
-            .map_err(|_| sealed::Lost)?;
+    fn wake<T: Message>(&mut self, _: sealed::Token, _: &mut shm::RingTx<T>) -> sealed::Woke {
+        let Ok(fresh) = self.publisher.publish(|| {
+            let _ = unsafe { self.data.cast::<u32>().read_volatile() };
+        }) else {
+            return sealed::Woke::Lost;
+        };
         self.pulse.pending |= fresh;
-        Ok(self.retry())
+        self.pulse.retry()
     }
 
     #[inline(always)]
@@ -569,21 +571,20 @@ impl sealed::Notify for HostIrq {
         &mut self,
         _: sealed::Token,
         ring: &shm::RingTx<T>,
-    ) -> Result<bool, sealed::Lost> {
+    ) -> sealed::Woke {
         if Self::load_ctrl(self.ctrl, shm::wake::RX_WAIT) & 1 == 0 {
-            return Ok(false);
+            return sealed::Woke::Quiet;
         }
-        let fresh = self
-            .publisher
-            .publish_if(
-                || {
-                    let _ = unsafe { self.data.cast::<u32>().read_volatile() };
-                },
-                || Self::requested_head(self.ctrl, ring),
-            )
-            .map_err(|_| sealed::Lost)?;
+        let Ok(fresh) = self.publisher.publish_if(
+            || {
+                let _ = unsafe { self.data.cast::<u32>().read_volatile() };
+            },
+            || Self::requested_head(self.ctrl, ring),
+        ) else {
+            return sealed::Woke::Lost;
+        };
         self.pulse.pending |= fresh;
-        Ok(self.retry())
+        self.pulse.retry()
     }
 }
 
@@ -660,7 +661,7 @@ impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
 
     pub(crate) fn retry_credit(&mut self) -> Result<bool, Error> {
         sealed::Wake::check(self, sealed::Token(()))?;
-        Ok(self.credit_pulse.retry())
+        Ok(self.credit_pulse.retry() == sealed::Woke::Pulsed)
     }
 }
 
@@ -1056,15 +1057,15 @@ mod tests {
                 .unwrap();
         ring.push(&9u32).unwrap();
         assert_eq!(
-            sealed::Notify::wake(&mut irq, sealed::Token(()), &mut ring).ok(),
-            Some(false)
+            sealed::Notify::wake(&mut irq, sealed::Token(()), &mut ring),
+            sealed::Woke::Quiet
         );
         assert_eq!(data[shm::wake::RX_SEQ / 4], 1);
         assert_eq!(irq.pulse_failures(), 1);
         fake::set(TIMER_INTS, 0);
         assert_eq!(
-            sealed::Notify::wake(&mut irq, sealed::Token(()), &mut ring).ok(),
-            Some(true)
+            sealed::Notify::wake(&mut irq, sealed::Token(()), &mut ring),
+            sealed::Woke::Pulsed
         );
         assert!(!irq.retry());
         assert_eq!(irq.pulse_failures(), 1);

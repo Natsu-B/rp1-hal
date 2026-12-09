@@ -84,7 +84,7 @@ impl<T: Message, N: Notify> RingTx<T, N> {
         self.notify.check(Token(()))?;
         let sent = self.ring.push_slice(values);
         if !values.is_empty() || !self.ring.all_consumed() {
-            self.notify.wake(Token(()), &mut self.ring)?;
+            self.notify.wake(Token(()), &mut self.ring).result()?;
         }
         Ok(sent)
     }
@@ -121,7 +121,7 @@ impl<T: Message, N: Notify> RingTx<T, N> {
         if self.ring.all_consumed() {
             return Ok(false);
         }
-        Ok(self.notify.wake(Token(()), &mut self.ring)?)
+        self.notify.wake(Token(()), &mut self.ring).result()
     }
     /// Free slots as last seen (a local load).
     pub fn free(&self) -> u32 {
