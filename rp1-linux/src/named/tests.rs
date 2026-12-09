@@ -441,6 +441,29 @@ mod direct {
     }
 
     #[test]
+    fn an_expired_call_times_out_even_while_the_listener_is_held() {
+        let direct = Direct::new();
+        let mut client = direct.open().unwrap();
+        let session = direct.rig.fw.session().unwrap();
+        // An external `WaitSet::prepare` on another endpoint of the session holds it.
+        let _held = session.wake.claim_listener().unwrap();
+        let head = direct.link().read(DOWN + shm::HEAD);
+        assert!(matches!(
+            client.call_until(&7, Instant::now()),
+            Err(Error::Timeout)
+        ));
+        assert!(matches!(
+            client.call(&7, Duration::ZERO),
+            Err(Error::Timeout)
+        ));
+        assert_eq!(
+            direct.link().read(DOWN + shm::HEAD),
+            head,
+            "published a request"
+        );
+    }
+
+    #[test]
     fn late_ready_reply_keeps_the_first_peer_scan_unless_a_count_arrived() {
         for notified in [false, true] {
             let direct = Direct::new();

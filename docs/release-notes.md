@@ -15,6 +15,11 @@ STATIC
   notification step found the session gone (PERSTn took the window after the entry check).
   They now return `LinkLost`, as the ring module documents.
 
+- **STATIC.** Fix: on Linux, a direct IRQ RPC `call` whose deadline had already passed
+  returned `Busy` while another wait held the session's listener. It now returns `Timeout`
+  first, sending nothing; protocol.md no longer says that a zero-timeout `call` forces the
+  doorbell (use `post`).
+
 - **STATIC.** `cargo rp1 check`'s hot exits had false negatives; they are closed, and the
   check counts four kinds ([rules](build.md#hot-exit-の検査)).
   - A handler call is hot when it dominates every return of the handler. Paths that end

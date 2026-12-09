@@ -215,7 +215,8 @@ RP1 側の 1 回の処理は最大 8 件（`max` は 1..=8 に丸める）。ど
 
 Linux の `Client`:
 
-- `call(req, timeout)` / `call_until(req, end)`: 締切は送信と受信に共通。締切を過ぎていれば何も送らずに `Timeout`。
+- `call(req, timeout)` / `call_until(req, end)`: 締切は送信と受信に共通。締切を過ぎていれば何も送らずに `Timeout`
+  （listener を他の待機が持っていても `Busy` より先）。
   返信を待たずに 1 件送るのは `post(req)`（空きが無ければ `Busy`）。
 - `call_until(req, end)`: 絶対期限。期限時に返信が見えていれば、IRQ の count が届いていなくても返す（`NotifyLost` は返さない）。
 - 後続の call は期限切れの応答を回収して捨てる。期限切れの要求も処理されることがあるため、自動で再送しない。
@@ -290,8 +291,8 @@ ticket を介さない通知と注意点:
 
 - ticket の seq を commit しても配送の証明にはならない。RP1 の pulse が失敗したら通知は保留され、
   `Server::retry_notification` / `Channel::retry_credit`（vector owner から）で再送できる（失敗数は `pulse_failures` などで読める）。
-- RPC の要求（`RPC_REPLY_WAKE` 合意時）: Linux は要求を書くたびに RP1 のドアベルを force する。RX ticket は使わない
-  （zero-timeout の `call` も force する）。
+- RPC の要求（`RPC_REPLY_WAKE` 合意時）: Linux は要求を書くたびに RP1 のドアベルを force する。RX ticket は使わない。
+  締切を過ぎた `call`（zero-timeout を含む）は要求を書かず force もしない（§2.5）。待たずに要求を送るのは `post`。
 - RPC の再 open: 返信リングは 1 つの client が専有する。open は抜けた client が残した返信の arm を取り消し（`arm + 1`）、
   未処理の要求が残っていればドアベルを force する。ticket 付きリングの再 open では、残った仕事があれば recovery kick を送る（手順 5）。
 - 終端状態の中継: vector owner は起動後と、眠る前の各イベントで `TerminalRelay::relay`（または
