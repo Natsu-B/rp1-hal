@@ -105,8 +105,38 @@ pub fn open_until<I, T>(
     try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
 ) -> Result<T, OpenUntilError> {
     context
-        .wait_until(end, startup_open_probe(init, try_open))
+        .wait_until(
+            end,
+            startup_open_probe(init, try_open, proc0_terminal, read_status),
+        )
         .map_err(OpenUntilError::Wait)?
+}
+
+fn proc0_terminal() -> Option<(rp1_proto::status::CoreState, u32)> {
+    rp1_rt::status::terminal(0).map(|terminal| (terminal.state, terminal.reason))
+}
+
+/// After an attempt that found the startup pending: `Ok(false)` to keep waiting, `Ok(true)` to
+/// attempt again now (proc0 published Ready before it stopped), or the error that ends the
+/// open. Proc0 may commit a startup result and then stop between the attempt and the terminal
+/// check, so the status is read once more after a terminal state is seen: Ready or a rejection
+/// found there wins over `Proc0Down`.
+fn after_pending(
+    terminal: impl FnOnce() -> Option<(rp1_proto::status::CoreState, u32)>,
+    status: impl FnOnce() -> u32,
+) -> Result<bool, OpenUntilError> {
+    let Some((state, reason)) = terminal() else {
+        return Ok(false);
+    };
+    barrier();
+    let word = status();
+    if word == link::SHM_READY {
+        return Ok(true);
+    }
+    if let Some(rejected) = StartupError::from_status(word) {
+        return Err(OpenUntilError::Open(OpenError::Rejected(rejected)));
+    }
+    Err(OpenUntilError::Proc0Down { state, reason })
 }
 
 /// Wait for proc0 to publish the startup result, even if Linux starts late.
@@ -118,19 +148,15 @@ pub fn open<I, T>(
     open_sleeping(
         init,
         try_open,
-        || rp1_rt::status::terminal(0).map(|terminal| (terminal.state, terminal.reason)),
+        proc0_terminal,
         read_status,
         rp1_rt::wait_for_event,
     )
 }
 
-/// The loop of [`open`]: one attempt, then the terminal check, then sleep. It returns the
-/// endpoints straight from `try_open`; wrapping them in further `Option`/`Result` layers kept
-/// several copies of the whole link struct in the caller's frame.
-///
-/// Proc0 may commit a rejection and then stop between the attempt and the terminal check.
-/// The status is read once more after a terminal state is seen, and a rejection found there
-/// wins over `Proc0Down`.
+/// The loop of [`open`]: one attempt, then the terminal check ([`after_pending`]), then
+/// sleep. It returns the endpoints straight from `try_open`; wrapping them in further
+/// `Option`/`Result` layers kept several copies of the whole link struct in the caller's frame.
 fn open_sleeping<I, T>(
     mut init: I,
     mut try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
@@ -143,32 +169,37 @@ fn open_sleeping<I, T>(
             Ok(endpoints) => return Ok(endpoints),
             Err(error) => init = pending(error)?,
         }
-        if let Some((state, reason)) = terminal() {
-            barrier();
-            if let Some(rejected) = StartupError::from_status(status()) {
-                return Err(OpenUntilError::Open(OpenError::Rejected(rejected)));
-            }
-            return Err(OpenUntilError::Proc0Down { state, reason });
+        if after_pending(&mut terminal, &mut status)? {
+            continue;
         }
         // WFE also consumes a retained event published after the probe.
         sleep();
     }
 }
 
+/// One probe of [`open_until`]: an attempt and, while it is pending, the same terminal check
+/// as [`open`]'s.
 fn startup_open_probe<I, T>(
     init: I,
     mut try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
+    mut terminal: impl FnMut() -> Option<(rp1_proto::status::CoreState, u32)>,
+    mut status: impl FnMut() -> u32,
 ) -> impl FnMut() -> Option<Result<T, OpenUntilError>> {
     let mut init = Some(init);
-    move || match try_open(init.take().unwrap()) {
-        Err(error) => match pending(error) {
-            Ok(token) => {
-                init = Some(token);
-                None
-            }
-            Err(error) => Some(Err(error)),
-        },
-        Ok(endpoints) => Some(Ok(endpoints)),
+    move || loop {
+        let token = match try_open(init.take().unwrap()) {
+            Ok(endpoints) => return Some(Ok(endpoints)),
+            Err(error) => match pending(error) {
+                Ok(token) => token,
+                Err(error) => return Some(Err(error)),
+            },
+        };
+        init = Some(token);
+        match after_pending(&mut terminal, &mut status) {
+            Ok(true) => continue,
+            Ok(false) => return None,
+            Err(error) => return Some(Err(error)),
+        }
     }
 }
 
@@ -863,6 +894,86 @@ mod startup_tests {
                 StartupError::Timeout
             )))
         ));
+    }
+
+    /// The bounded open stops at a terminal proc0 as the unbounded one does, instead of
+    /// waiting to its deadline; a rejection or Ready found by the reread wins.
+    #[test]
+    fn the_bounded_open_reports_a_terminal_proc0() {
+        use rp1_proto::status::CoreState;
+
+        let mut probe = startup_open_probe(
+            (),
+            |token| -> Result<(), _> { Err(OpenError::NotReady(token)) },
+            || Some((CoreState::Fault, 3)),
+            || 0,
+        );
+        assert!(matches!(
+            probe(),
+            Some(Err(OpenUntilError::Proc0Down {
+                state: CoreState::Fault,
+                reason: 3
+            }))
+        ));
+        let mut probe = startup_open_probe(
+            (),
+            |token| -> Result<(), _> { Err(OpenError::NotReady(token)) },
+            || Some((CoreState::Fault, 3)),
+            || StartupError::Timeout as u32,
+        );
+        assert!(matches!(
+            probe(),
+            Some(Err(OpenUntilError::Open(OpenError::Rejected(
+                StartupError::Timeout
+            ))))
+        ));
+        let mut attempts = 0;
+        let mut probe = startup_open_probe(
+            (),
+            |token| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(OpenError::NotReady(token))
+                } else {
+                    Ok(4)
+                }
+            },
+            || Some((CoreState::Stopped, 1)),
+            || link::SHM_READY,
+        );
+        assert!(matches!(probe(), Some(Ok(4))));
+        let mut probe = startup_open_probe(
+            (),
+            |token| -> Result<(), _> { Err(OpenError::NotReady(token)) },
+            || None,
+            || panic!("status read without a terminal proc0"),
+        );
+        assert!(probe().is_none());
+    }
+
+    /// Proc0 publishes Ready between proc1's pending attempt and its terminal check (and then
+    /// stops): the reread sees Ready, so the open attaches instead of reporting `Proc0Down`.
+    #[test]
+    fn open_attaches_when_the_reread_after_a_terminal_sees_ready() {
+        use rp1_proto::status::CoreState;
+
+        let mut attempts = 0;
+        let result = open_sleeping(
+            (),
+            |token| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(OpenError::NotReady(token))
+                } else {
+                    Ok(9)
+                }
+            },
+            || Some((CoreState::Stopped, 1)),
+            || link::SHM_READY,
+            || panic!("sleep with Ready published"),
+        );
+        assert_eq!(result.unwrap(), 9);
+        assert_eq!(attempts, 2);
     }
 
     #[test]
