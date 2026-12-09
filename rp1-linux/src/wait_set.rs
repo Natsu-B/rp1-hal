@@ -211,8 +211,8 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     /// Take a queued count, re-enable and scan every condition. Pass the link fd's
     /// poll flags, or zero if only another fd or the deadline fired. After `Armed`,
     /// poll again with the original deadline and keep calling `dispatch` on this wait; do not
-    /// call `prepare` again. A dispatch that finds an endpoint empty under a spent ticket
-    /// replaces that ticket itself.
+    /// call `prepare` again. A dispatch that takes a count, or runs at the deadline, and finds
+    /// an endpoint empty under a spent ticket replaces that ticket itself and keeps the deadline.
     pub fn dispatch(&mut self, revents: libc::c_short) -> Result<WaitState> {
         let armed = self.armed.ok_or(Error::Unsupported)?;
         let result = self.dispatch_inner(revents, armed);
@@ -238,7 +238,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
                 stats.deadline_checks += u64::from(expired);
             }
         }
-        match self.scan(woke)? {
+        match self.scan(woke || expired)? {
             Some(index) if expired && !woke => {
                 self.endpoints[index].stats().late += 1;
                 if armed.report_lost {
@@ -322,15 +322,19 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         Ok(())
     }
 
-    /// `woke`: this scan follows an IRQ count. Only then can a ticket armed by this wait have
-    /// been spent: the publisher commits seq before the pulse that queues the count.
-    fn scan(&mut self, woke: bool) -> Result<Option<usize>> {
+    /// `spent_check`: look for a ticket spent without visible data on an empty endpoint. The
+    /// publisher commits seq before the pulse that queues the count, so the spend can be visible
+    /// before its count arrives but not after: checking on the scan that takes a count, and on
+    /// the final scan at the deadline, finds every spend whose count reaches this wait. The
+    /// scans before the sleep skip the check. A count that is lost leaves the spend to the
+    /// final scan.
+    fn scan(&mut self, spent_check: bool) -> Result<Option<usize>> {
         self.check()?;
         self.cleanup_checked = true;
         let mut ready = None;
         for (index, ep) in self.endpoints.iter_mut().enumerate() {
             let mut available = ep.available() != 0;
-            if !available && woke && self.tickets_armed && ep.rearm_if_spent()? {
+            if !available && spent_check && self.tickets_armed && ep.rearm_if_spent()? {
                 // A publication whose data this scan did not see (an empty batch, or an
                 // overwrite `head` read mid-wrap) spent the ticket. Look again under the new one.
                 available = ep.available() != 0;

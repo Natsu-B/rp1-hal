@@ -985,3 +985,85 @@ fn a_normal_wait_only_arms_and_acknowledges() {
     }
     assert_eq!(counting.ops, ["arm", "rearm_if_spent", "cancel"]);
 }
+
+/// Completes the writer's `head_hi` when the scan looks for a spent ticket: the writer finishes
+/// a wrapping push between the scan's first look and its look under the replacement ticket.
+struct FinishWrap<'a> {
+    rx: &'a mut RingRx<u32>,
+    data: Rc<Mapping>,
+}
+impl Waitable for FinishWrap<'_> {}
+impl crate::sealed::Waitable for FinishWrap<'_> {
+    fn check(&self) -> Result<()> {
+        crate::sealed::Waitable::check(self.rx)
+    }
+    fn irq_endpoint(&self, session: *const ()) -> bool {
+        self.rx.irq_endpoint(session)
+    }
+    fn core(&self) -> u8 {
+        crate::sealed::Waitable::core(self.rx)
+    }
+    fn available(&self) -> u32 {
+        crate::sealed::Waitable::available(self.rx)
+    }
+    fn arm(&mut self) -> Result<()> {
+        self.rx.arm()
+    }
+    fn acknowledge(&mut self) -> Result<()> {
+        self.rx.acknowledge()
+    }
+    fn acknowledge_and_cancel(&mut self) -> Result<()> {
+        self.rx.acknowledge_and_cancel()
+    }
+    fn cancel(&mut self) -> Result<()> {
+        crate::sealed::Waitable::cancel(self.rx)
+    }
+    fn rearm_if_spent(&mut self) -> Result<bool> {
+        self.data.write(shm::HEAD_HI, 1);
+        self.rx.rearm_if_spent()
+    }
+    fn stats(&mut self) -> &mut crate::WaitStats {
+        self.rx.stats()
+    }
+}
+
+/// At the deadline with no count queued yet, the final scan still looks for a spent ticket:
+/// the publication of the previous message spent it, and the scan read the wrapped `head`
+/// before `head_hi`. The look under the replacement ticket finds the message as late data.
+#[test]
+fn the_final_scan_rechecks_under_a_spent_ticket_without_a_count() {
+    let Rig {
+        session,
+        peer: _peer,
+        ..
+    } = Rig::new();
+    let offset = 0x300;
+    let data = anon(4096);
+    data.write(shm::HEAD, u32::MAX);
+    session.link.write(offset + shm::TAIL, u32::MAX);
+    let (mut rx, mut tx) =
+        Rig::endpoint_on(&session, offset, shm::Overflow::Overwrite, data.clone());
+    let ctrl = unsafe { session.link.ptr().add(offset) };
+    let mut publisher = crate::link_wake::ring_publisher(&session, unsafe {
+        shm::wake::Words::rx(data.ptr(), ctrl)
+    })
+    .unwrap();
+    let mut finish = FinishWrap {
+        rx: &mut rx,
+        data: data.clone(),
+    };
+    {
+        let mut endpoints: [&mut dyn Waitable; 1] = [&mut finish];
+        let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+        let end = Instant::now() + Duration::from_millis(30);
+        assert_eq!(wait.prepare(end).unwrap(), WaitState::Armed);
+        // The spend's pulse has not produced a count by the deadline.
+        assert!(publisher.publish(|| ()).unwrap());
+        tx.push(&5).unwrap();
+        data.write(shm::HEAD_HI, 0);
+        std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        let result = wait.dispatch(0);
+        assert!(matches!(result, Err(Error::NotifyLost)), "{result:?}");
+    }
+    assert_eq!(rx.try_recv().unwrap(), Some(5));
+}
