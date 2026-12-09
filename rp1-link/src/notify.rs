@@ -506,6 +506,19 @@ impl HostIrq {
         self.credit.as_ref().is_some_and(Waiter::is_armed)
     }
 
+    /// For a wait over services that found this writer not ready: a credit publication for
+    /// space the scan did not see may have spent the armed credit ticket. Arm a fresh one then,
+    /// so that the next credit rings again. Returns whether it re-armed.
+    #[rp1_rt::cold]
+    pub(crate) fn rearm_credit_if_spent(&mut self) -> Result<bool, Error> {
+        match &mut self.credit {
+            Some(ticket) if ticket.is_armed() => {
+                ticket.rearm_if_spent().map_err(|_| Error::LinkLost)
+            }
+            _ => Ok(false),
+        }
+    }
+
     pub(crate) fn reply_wake_ready<T: Message>(
         &self,
         ring: &shm::RingTx<T>,

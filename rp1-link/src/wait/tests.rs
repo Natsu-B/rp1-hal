@@ -542,6 +542,69 @@ fn wait_any_rearms_a_service_ticket_spent_without_data() {
     }
 }
 
+/// Linux's `publish` of reply credit for the TX words at `data`/`ctrl`: commit the odd credit
+/// arm as seq unless it is already there, and ring the doorbell.
+fn publish_credit(data: *mut u8, ctrl: *mut u8) -> bool {
+    let word = |base: *mut u8, offset| unsafe { base.add(offset).cast::<u32>() };
+    let arm = unsafe { word(data, shm::wake::CREDIT_WAIT).read_volatile() };
+    let seq = word(ctrl, shm::wake::CREDIT_SEQ);
+    if arm & 1 == 0 || unsafe { seq.read_volatile() } == arm {
+        return false;
+    }
+    unsafe { seq.write_volatile(arm) };
+    ring_bell();
+    true
+}
+
+/// The reply ring is full, so `respond` arms credit ticket T. Linux commits a credit it took
+/// for an earlier pop to T and rings, while the ring is still full. `wait_any` must not keep
+/// the spent T: Linux's next pop finds seq == T and would send no doorbell.
+#[test]
+fn wait_any_rearms_a_reply_credit_ticket_spent_without_space() {
+    set_session(2);
+    let mut up = Memory::new();
+    let mut down = Memory::new();
+    let (tx, mut replies) = up.rings(4);
+    let (mut requests, rx) = down.rings(8);
+    let (up_data, up_ctrl) = up.parts();
+    let (down_data, down_ctrl) = down.parts();
+    let mut channel = crate::Channel {
+        tx: RingTx::new(
+            tx,
+            unsafe { HostIrq::attach(up_data, up_ctrl, true) }.unwrap(),
+        ),
+        rx: RingRx::open(
+            rx,
+            unsafe { WakeDoorbell::<27, 1>::attach(down_data, down_ctrl, false, true) }.unwrap(),
+        )
+        .unwrap(),
+    };
+    for n in 0..5 {
+        requests.push(&n).unwrap();
+    }
+    // Four replies fill the reply ring with a request left over; the next call arms credit.
+    assert_eq!(channel.respond(8, |n: u32| n), Ok(crate::Progress::More));
+    assert_eq!(channel.respond(8, |n: u32| n), Ok(crate::Progress::Idle));
+    assert_eq!(
+        up.data[shm::wake::CREDIT_WAIT / 4] & 1,
+        1,
+        "no credit ticket armed"
+    );
+    // An earlier credit, committed to T while the ring is still full.
+    assert!(publish_credit(up_data, up_ctrl));
+    let mut published = false;
+    let mut context = driver(|step| {
+        if step == 1 {
+            assert_eq!(replies.pop(), Ok(Some(0)));
+            published = publish_credit(up_data, up_ctrl);
+        }
+    });
+    let mut endpoints = [&mut channel as &mut dyn Waitable];
+    let result = wait_any_with(&mut context, END, &mut endpoints);
+    assert!(published, "the service kept a spent credit ticket");
+    assert_eq!(result, Ok(0));
+}
+
 /// PERSTn lands after the notifier attached and before its initial arm: the open must report
 /// the loss, so that a generated initializer stops before it attaches the next endpoint.
 #[test]

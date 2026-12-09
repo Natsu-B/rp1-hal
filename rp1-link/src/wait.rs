@@ -191,8 +191,9 @@ mod sealed {
     pub trait Ready {
         fn ready(&self) -> Result<bool, crate::Error>;
         /// After `ready` returned false: re-arm a receive ticket that a publication without
-        /// visible data spent (see `WakeDoorbell::rearm_if_spent`), and if it did, whether the
-        /// endpoint is ready now.
+        /// visible data spent, and a reply credit ticket that a credit for space not seen
+        /// spent (see `WakeDoorbell::rearm_if_spent`, `HostIrq::rearm_credit_if_spent`), and if
+        /// either was re-armed, whether the endpoint is ready now.
         fn ready_after_rearm(&mut self) -> Result<bool, crate::Error> {
             Ok(false)
         }
@@ -216,7 +217,9 @@ impl<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8> sealed::Ready
 
     #[rp1_rt::cold]
     fn ready_after_rearm(&mut self) -> Result<bool, Error> {
-        Ok(self.rx.wake.rearm_if_spent()? && sealed::Ready::ready(self)?)
+        let rx = self.rx.wake.rearm_if_spent()?;
+        let credit = self.tx.notify.rearm_credit_if_spent()?;
+        Ok((rx || credit) && sealed::Ready::ready(self)?)
     }
 }
 
@@ -240,7 +243,9 @@ impl<Req: Message, Rep: Message, const PIN: u8, const CORE: u8> sealed::Ready
 
     #[rp1_rt::cold]
     fn ready_after_rearm(&mut self) -> Result<bool, Error> {
-        Ok(self.rx.wake.rearm_if_spent()? && sealed::Ready::ready(self)?)
+        let rx = self.rx.wake.rearm_if_spent()?;
+        let credit = self.tx.notify.rearm_credit_if_spent()?;
+        Ok((rx || credit) && sealed::Ready::ready(self)?)
     }
 }
 
@@ -280,9 +285,9 @@ fn wait_any_with(
     context
         .run(end, |final_probe| {
             let current_events = doorbell_events();
-            // A publication whose data a drain or this scan did not see can spend a service's
-            // ticket: before this wait (the drain that armed it took the data, and its doorbell
-            // was counted already), or during it. As in the single-ring wait, an endpoint found
+            // A publication whose data (or, for reply credit, space) a drain or this scan did
+            // not see can spend a service's receive or credit ticket: before this wait (the
+            // doorbell was counted already), or during it. As in the single-ring wait, an endpoint found
             // not ready is re-armed and looked at again on the first probe, on a probe after a
             // new doorbell event, and on the final probe; other probes do not pay for it.
             let check_spent = !entered || final_probe || current_events != scanned_events;
