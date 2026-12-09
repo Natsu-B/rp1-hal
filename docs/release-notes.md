@@ -40,9 +40,11 @@ STATIC
 
 - **STATIC.** ISRAM: a plain drain of an IRQ ring (`RingRx::drain`, `Channel::respond`,
   `Channel::drain`) no longer places a copy of the direct-request drain in ISRAM for each
-  handler. Only an RPC request ring is attached direct, so that path never runs for a plain
-  drain; its copy now sits with the cold code in shared SRAM and keeps the same behaviour (host
-  test). The wake rows (`ping-wake`, `ping-control`, `ping-wait-api`) take about 780 B less
+  handler. Of the generated endpoints only an RPC request ring is attached direct, and its
+  `Server` drains it in ISRAM, so that path never runs for a plain drain of a generated
+  endpoint; its copy now sits with the cold code in shared SRAM and keeps the same behaviour
+  (host test). A ring attached direct by hand (`generated::irq_ring_rx`) and drained as a plain
+  ring runs that loop in shared SRAM. The wake rows (`ping-wake`, `ping-control`, `ping-wait-api`) take about 780 B less
   ISRAM, `ping-baseline-irq` and `dual-core` about 350 B and 300 B. The ISRAM drain and serving
   loops keep their instructions; only the call on the unreachable direct branch changes target.
 
