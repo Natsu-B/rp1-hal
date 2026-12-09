@@ -48,14 +48,21 @@ fn channel_wait(
         rx.wait(context, end)?;
         // The same live endpoint must also recognize the retained value on entry.
         rx.wait(context, end)?;
-        assert_eq!(rx.recv(), Ok(Some(commands::WAIT_NONCE)));
+        // `assert!` rather than `assert_eq!`: the same check without the Debug formatting of
+        // its operands, which this image has no shared SRAM left for.
+        let received = rx.recv();
+        assert!(
+            received == Ok(Some(commands::WAIT_NONCE)),
+            "wait probe: no retained value"
+        );
         return Ok(());
     }
     if command == commands::WAIT_TX {
         tx.wait_writable(context, end)?;
-        assert_eq!(
-            tx.send_until(&commands::WAIT_NONCE, context, Deadline::at(start)),
-            Err(WaitError::Timer(timer::Error::Timeout))
+        let expired = tx.send_until(&commands::WAIT_NONCE, context, Deadline::at(start));
+        assert!(
+            expired == Err(WaitError::Timer(timer::Error::Timeout)),
+            "wait probe: an expired send did not time out"
         );
     }
     tx.send_until(&commands::WAIT_NONCE, context, end)
