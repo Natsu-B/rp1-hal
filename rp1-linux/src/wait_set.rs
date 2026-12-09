@@ -207,7 +207,9 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
 
     /// Take a queued count, re-enable and scan every condition. Pass the link fd's
     /// poll flags, or zero if only another fd or the deadline fired. After `Armed`,
-    /// poll again with the same deadline without rearming.
+    /// poll again with the original deadline and keep calling `dispatch` on this wait; do not
+    /// call `prepare` again. A dispatch that finds an endpoint empty under a spent ticket
+    /// replaces that ticket itself.
     pub fn dispatch(&mut self, revents: libc::c_short) -> Result<WaitState> {
         let armed = self.armed.ok_or(Error::Unsupported)?;
         let result = self.dispatch_inner(revents, armed);

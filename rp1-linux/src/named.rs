@@ -210,8 +210,9 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
 
     /// [`Client::call_until`] `timeout` from now.
     ///
-    /// A timeout leaves the request outstanding. Later calls discard its reply when it
-    /// arrives. The peer may already have acted on the request.
+    /// A timeout after the request was published leaves it outstanding. Later calls discard
+    /// its reply when it arrives. The peer may already have acted on the request. A call whose
+    /// deadline has already passed publishes nothing.
     pub fn call(&mut self, request: &Req, timeout: Duration) -> Result<Rep> {
         self.call_until(request, crate::deadline(timeout)?)
     }
