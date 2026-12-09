@@ -162,8 +162,13 @@ fn probe(
         *prepared = true;
     }
     // A publication whose data this probe did not see spent the ticket: look again under a
-    // fresh one, so that the next publication rings the doorbell.
-    if !ready() && !(ticket.rearm_if_spent().map_err(link_lost)? && ready()) {
+    // fresh one, so that the next publication rings the doorbell. The publisher commits seq
+    // before it rings, so only a probe after a new doorbell event can find the ticket spent.
+    if !ready()
+        && !(doorbell_events() != checked_events
+            && ticket.rearm_if_spent().map_err(link_lost)?
+            && ready())
+    {
         return Ok(false);
     }
     rp1_proto::barrier();

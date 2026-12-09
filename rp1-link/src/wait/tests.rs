@@ -409,3 +409,44 @@ fn ring_receive_wait_rearms_a_ticket_spent_without_data() {
     assert_eq!(result, Ok(()));
     assert_eq!(rx.recv(), Ok(Some(13)));
 }
+
+/// The MMIO accesses of a receive wait that sleeps once and wakes to data, so that a check on
+/// the normal path cannot creep in: no probe looks for a spent ticket unless a doorbell came
+/// and found nothing.
+#[test]
+fn a_normal_receive_wait_pins_its_accesses() {
+    set_session(2);
+    let mut down = Memory::new();
+    let (mut peer, ring) = down.rings(4);
+    let (data, ctrl) = down.parts();
+    let mut rx = RingRx::open(
+        ring,
+        unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, false, true) }.unwrap(),
+    );
+    fake::trace_reads();
+    fake::take();
+    let mut waited = std::vec::Vec::new();
+    let result = rx.wait_with(
+        &mut driver(|step| {
+            if step == 1 {
+                waited.extend(fake::take());
+                peer.push(&13).unwrap();
+                assert!(publish(data, ctrl));
+                fake::take();
+            }
+        }),
+        END,
+    );
+    waited.extend(fake::take());
+    assert_eq!(result, Ok(()));
+    // Five session checks of the link page (status, boot epoch, generation): the empty probe
+    // and its arm, then the ready probe and its acknowledge and cancel. Ring words are memory
+    // here and not traced.
+    let base = LINK_START as usize;
+    let check = [
+        fake::Access::Read(base + link::SHM_STATUS),
+        fake::Access::Read(base + mailbox::BOOT_EPOCH),
+        fake::Access::Read(base + link::SHM_GENERATION),
+    ];
+    assert_eq!(waited, check.repeat(5));
+}
