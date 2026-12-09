@@ -177,6 +177,19 @@ pub(crate) mod sealed {
             max: u32,
             f: impl FnMut(T, Option<bool>) -> Result<(), Error>,
         ) -> Result<Progress, Error>;
+
+        /// [`Self::try_drain`] for a ring that no `rpc` serves, whose handler ignores the
+        /// request flag. Only an RPC request ring is attached direct.
+        #[inline(always)]
+        fn try_drain_plain<T: Message>(
+            &mut self,
+            token: Token,
+            ring: &mut shm::RingRx<T>,
+            max: u32,
+            f: impl FnMut(T, Option<bool>) -> Result<(), Error>,
+        ) -> Result<Progress, Error> {
+            self.try_drain(token, ring, max, f)
+        }
     }
 }
 
@@ -737,10 +750,44 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
         _: sealed::Token,
         ring: &mut shm::RingRx<T>,
         max: u32,
-        mut handle: impl FnMut(T, Option<bool>) -> Result<(), Error>,
+        handle: impl FnMut(T, Option<bool>) -> Result<(), Error>,
+    ) -> Result<Progress, Error> {
+        self.drain_armed::<_, _, false>(ring, max, handle)
+    }
+
+    // A plain drain never meets a direct ring: its unarmed path stays out of ISRAM, so that
+    // each plain handler does not carry an ISRAM copy of `drain_requests`.
+    fn try_drain_plain<T: Message>(
+        &mut self,
+        _: sealed::Token,
+        ring: &mut shm::RingRx<T>,
+        max: u32,
+        handle: impl FnMut(T, Option<bool>) -> Result<(), Error>,
+    ) -> Result<Progress, Error> {
+        self.drain_armed::<_, _, true>(ring, max, handle)
+    }
+}
+
+impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
+    /// The ticketed drain. A ring attached direct has no ticket: [`drain_requests`], out of
+    /// ISRAM for a `PLAIN` drain.
+    #[inline(always)]
+    fn drain_armed<
+        T: Message,
+        F: FnMut(T, Option<bool>) -> Result<(), Error>,
+        const PLAIN: bool,
+    >(
+        &mut self,
+        ring: &mut shm::RingRx<T>,
+        max: u32,
+        mut handle: F,
     ) -> Result<Progress, Error> {
         let Some(ticket) = &mut self.ticket else {
-            return drain_requests(ring, max, handle);
+            return if PLAIN {
+                drain_unarmed(ring, max, handle)
+            } else {
+                drain_requests(ring, max, handle)
+            };
         };
         let lost = |_| Error::LinkLost;
         let mut budget = max.max(1);
@@ -833,6 +880,28 @@ fn drain_requests<T: Message>(
 ) -> Result<Progress, Error> {
     // The host forces after each head commit. The ISR clears the level
     // and sets an event, including when it races this drain.
+    for _ in 0..max.max(1) {
+        let Some((value, notify)) = ring.pop_request()? else {
+            return Ok(Progress::Idle);
+        };
+        handle(value, Some(notify))?;
+    }
+    Ok(Progress::More)
+}
+
+/// [`drain_requests`] for a plain drain, which no generated ring reaches. Not a call to it: that
+/// would place a copy per handler in ISRAM. Placed like `#[rp1_rt::cold]` code but without the
+/// `#[cold]` hint, which would make the compiler lay the ISRAM drain loops out anew.
+#[inline(never)]
+#[cfg_attr(
+    all(target_arch = "arm", target_os = "none"),
+    unsafe(link_section = ".text.rp1_cold")
+)]
+fn drain_unarmed<T: Message>(
+    ring: &mut shm::RingRx<T>,
+    max: u32,
+    mut handle: impl FnMut(T, Option<bool>) -> Result<(), Error>,
+) -> Result<Progress, Error> {
     for _ in 0..max.max(1) {
         let Some((value, notify)) = ring.pop_request()? else {
             return Ok(Progress::Idle);
@@ -1149,6 +1218,35 @@ mod tests {
         assert_eq!(server.serve(4, |n| n), Ok(Progress::Idle));
         assert_eq!(pulses(), 0, "an unflagged request cannot send an IRQ");
         assert_eq!(replies.pop(), Ok(Some(23)));
+    }
+
+    /// A plain drain of a ring attached direct, which no generated endpoint makes: the
+    /// out-of-ISRAM copy drains like `drain_requests`, budget and order included.
+    #[test]
+    fn a_plain_drain_of_a_direct_ring_drains_like_a_request_drain() {
+        use crate::{RingRx, mmio::fake};
+        use rp1_proto::{LINK_START, link};
+
+        let window = LINK_START as usize;
+        fake::set(window + link::SHM_STATUS, link::SHM_READY);
+        fake::set(window + link::SHM_GENERATION, 2);
+        fake::set(window + mailbox::BOOT_EPOCH, 2);
+        let (mut data, mut ctrl) = ([0u64; 64], [0u64; 16]);
+        let (data, ctrl): (*mut u8, *mut u8) = (data.as_mut_ptr().cast(), ctrl.as_mut_ptr().cast());
+        let ov = shm::Overflow::Reject;
+        let mut requests = unsafe { shm::RingTx::attach(data, 512, ctrl, 128, 4, ov) }.unwrap();
+        requests.push_request(&17u32, true).unwrap();
+        requests.push_request(&23u32, false).unwrap();
+        let doorbell = unsafe { WakeDoorbell::<27, 1>::attach(data, ctrl, true, false) }.unwrap();
+        let mut rx = RingRx::open(
+            unsafe { shm::RingRx::<u32>::attach(data, 512, ctrl, 128, 4, ov) }.unwrap(),
+            doorbell,
+        );
+        let mut seen = std::vec::Vec::new();
+        assert_eq!(rx.drain(1, |n| seen.push(n)), Ok(Progress::More));
+        assert_eq!(rx.drain(4, |n| seen.push(n)), Ok(Progress::Idle));
+        assert_eq!(seen, [17, 23]);
+        assert_eq!(requests.free(), 4);
     }
 
     /// A direct RPC reply whose requested wake finds the session lost: `serve` returns

@@ -230,7 +230,13 @@ impl<T: Message, W: Wake> RingRx<T, W> {
         max: u32,
         mut f: impl FnMut(T) -> Result<(), Error>,
     ) -> Result<Progress, Error> {
-        self.try_drain_requests(max, |value, _| f(value))
+        self.wake.check(Token(()))?;
+        let tail = self.ring.tail();
+        let result = self
+            .wake
+            .try_drain_plain(Token(()), &mut self.ring, max, |value, _| f(value));
+        self.publish_credit(tail)?;
+        result
     }
 
     #[inline(always)]

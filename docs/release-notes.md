@@ -38,6 +38,14 @@ STATIC
   it still returns its own error. A reply or a timeout cancels as before. Host tests; not
   produced on hardware.
 
+- **STATIC.** ISRAM: a plain drain of an IRQ ring (`RingRx::drain`, `Channel::respond`,
+  `Channel::drain`) no longer places a copy of the direct-request drain in ISRAM for each
+  handler. Only an RPC request ring is attached direct, so that path never runs for a plain
+  drain; its copy now sits with the cold code in shared SRAM and keeps the same behaviour (host
+  test). The wake rows (`ping-wake`, `ping-control`, `ping-wait-api`) take about 780 B less
+  ISRAM, `ping-baseline-irq` and `dual-core` about 350 B and 300 B. The ISRAM drain and serving
+  loops keep their instructions; only the call on the unreachable direct branch changes target.
+
 - **STATIC; HW · 2026-12-09 for the gates, the round trip and the Linux re-arm.** Fix: an IRQ
   receive wait could sleep to its deadline with data waiting. A publication whose data the waiter did not see (RP1's `send_slice(&[])` or `flush()` on an
   empty ring, or an overwrite `head` read mid-wrap) spent the waiter's ticket, and the next
