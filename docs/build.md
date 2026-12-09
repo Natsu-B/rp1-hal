@@ -80,7 +80,7 @@
 | コマンド | すること |
 |---|---|
 | `cargo rp1 check --dtb <file> [--allow-boot-disable]` | 実際の DTB（ファームが渡す DTB に config.txt の overlay を当てたもの）に overlay を当て、ローダーと同じコード（`rp1_dt::check::enforce`）で起動時に無効化されるノードを予測して表示する。衝突による無効化は既定で失敗（`--allow-boot-disable` で警告）、ローダーが停止する場合（保護ノード・`on_conflict = "refuse"`）は常に失敗。gpiomem 方針だけの無効化は表示のみ。環境変数 `RP1_BOARD_DTB` を与えるとビルド（build.rs）も同じ予測で止まる（STATIC） |
-| `cargo rp1 check --budget <budgets.toml> <name>` | 共有 SRAM 像・ISRAM・DSRAM（静的 + 宣言した stack の大きい方）・宣言領域の link ページが `[<name>]` の `image` / `isram` / `dsram` / `link_page` を超えるか、NOTE の所有ブロックが `owns` と違うと失敗する。NOTE の FIRMWARE にある package 名と宣言ハッシュは `package` と `declaration_sha256` に一致する必要がある。表が無い名前も失敗。上限そのものも、像 8,192 B・ISRAM 1,024 B・DSRAM 1,024 B の空きと、次の wire で予定する配置（0x200 から SCMI の 0x17c0 まで、5,568 B）を割る値は書けない。床は決めで測定値ではない（像と ISRAM は設計の線を全像に広げたもの、DSRAM は ISRAM からの類推）。stack の使用量は見ない（STATIC） |
+| `cargo rp1 check --budget <budgets.toml> <name>` | 像を `budgets.toml` の `[<name>]` の行と比べ、大きさ・NOTE・hot exit の上限を超えれば失敗する。キー・上限の読み方・失敗時の表示は [予算の検査](#予算の検査)（STATIC） |
 | `cargo rp1 check --require-schema <n> --require-source <commit>` | NOTE の版と source commit（40 桁）が違う像を拒否する（STATIC） |
 | `cargo rp1 check`（常時） | 常駐部（`#[rp1_rt::resident]`、link.x の `__rp1_resident_text`〜`__rp1_resident_text_end`）の関数数と、そこから常駐でない関数への直接呼び出し（呼び出し元と呼び出し先の組）の数を表示し、0 でなければ組を列挙して警告する。`--budget` の行に `resident_calls`（記録した基準値）があれば数をそれと並べて表示し、超えたら警告する。どちらも失敗にはしない。呼び出しグラフは自動 ISRAM 配置と同じ直接分岐の解析で、間接呼び出しは数えない（STATIC） |
 | `cargo rp1 check`（常時）: hot exits | ISRAM の関数内のループの完了した毎回の反復、または ISRAM のハンドラの戻る毎回の進入で必ず実行され、ISRAM の外へ出る呼び出し（hot exit）と、同じ位置の間接呼び出し、hot exit の候補、ISRAM の外にあるベクタハンドラを数えて表示する。規則・失敗にする場合・上限は [hot exit の検査](#hot-exit-の検査)（STATIC） |
@@ -113,6 +113,33 @@ gpiomem を、予測どおり rp1boot が無効化した。
 
 設定（再起動のフック、シリアルポート、TFTP の置き場所）はワークスペースの `.cargo/rp1.toml` に置く（利用者の環境ごとの値で、
 ファームの宣言とは分ける）。
+
+### 予算の検査
+
+`cargo rp1 check --budget <budgets.toml> <name>` は、像を `budgets.toml` の `[<name>]` の行と比べる。行のキー（STATIC）:
+
+| キー | 内容 | 合わないとき |
+|---|---|---|
+| `package`、`declaration_sha256` | 必須。NOTE の FIRMWARE にある package 名と宣言ハッシュ（64 桁の小文字 16 進）。一致する必要がある | 失敗 |
+| `owns` | 必須。NOTE の所有ブロックの一覧（ブロック名） | 違えば失敗 |
+| `image`、`isram`、`dsram`、`link_page` | 必須。共有 SRAM 像・ISRAM・DSRAM（静的 + 宣言した stack の大きい方）・宣言領域の link ページの上限（B） | 超えれば失敗 |
+| `hot_exits`、`hot_indirect`、`hot_candidates`、`handlers_outside_isram` | 省略できる。hot exit の 4 種類の上限。どれか 1 つでもあれば 4 種類とも判定し、無いキーの上限は 0（`hot_exits = 0` だけの行は 4 種類とも 0 を求める）。どれも無ければ判定しない。規則は [hot exit の上限](#hot-exit-の上限) | 超えれば失敗 |
+| `resident_calls`、`resident_reach` | 省略できる。記録した基準値。常駐部から常駐でない関数への直接呼び出しの数と、常駐部から届く常駐でない関数の数 | 超えれば警告だけ |
+
+上限の読み方:
+
+- 表が無い名前、知らないキー、整数でない値は失敗する。
+- 上限そのものも、像 8,192 B・ISRAM 1,024 B・DSRAM 1,024 B の空きと、次の wire で予定する配置（0x200 から SCMI の 0x17c0 まで、5,568 B）を割る値は書けない。
+  床は決めで測定値ではない（像と ISRAM は設計の線を全像に広げたもの、DSRAM は ISRAM からの類推）。
+- stack の使用量は見ない。
+
+表示:
+
+- 通ると 1 行で、大きさは `<キー> <使用>/<上限> B (<残り> left)`、hot exit は `<キー> <数> (limit <上限>)`、基準値は
+  `resident_calls <数> (baseline <基準値>)` の形で並ぶ。基準値を超えた数は、その後の `warning:` の行で示す。例は
+  [Getting started](getting-started.md#3-build-firmware-and-boot-set-inputs) の予算の行。
+- 失敗すると、合わない項目をすべて `; ` でつないだ 1 つのエラーにする（例: `image 25600 B exceeds its 25512 B size budget`、
+  `hot_indirect 1 exceeds its limit 0`、`NOTE owns blocks …, expected …`）。基準値の表示はしない。
 
 ### hot exit の検査
 
