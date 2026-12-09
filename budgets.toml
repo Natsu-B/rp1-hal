@@ -27,7 +27,7 @@ hot_exits = 0
 [peripherals]
 package = "peripherals"
 declaration_sha256 = "2e4055377666b196b11e475de18319e0770bb88a8a597932954de79f1e830b3b"
-image = 36936
+image = 34816
 isram = 6112
 dsram = 3280
 link_page = 256
@@ -40,7 +40,7 @@ hot_exits = 0
 [servo-skeleton]
 package = "servo-skeleton"
 declaration_sha256 = "5f2446e8a9553602f0f02628a75fff68fb56fb025d9684151ffedc863672780b"
-image = 19848
+image = 19136
 isram = 2432
 dsram = 3176
 link_page = 384
@@ -52,7 +52,7 @@ hot_exits = 0
 [servo-skeleton-outputs]
 package = "servo-skeleton"
 declaration_sha256 = "7a0bdac2c39aa5150db174791eb5e689cc19bbd6b7d785395c3e33cd6271b3c9"
-image = 25672
+image = 25400
 isram = 3012
 dsram = 3248
 link_page = 384
@@ -78,7 +78,7 @@ hot_exits = 0
 [ring-lap]
 package = "ring-lap"
 declaration_sha256 = "84fe805c85b0f85daf43edf5de923847408e1a1628125dfbf6ac455f3a4f8a4b"
-image = 20224
+image = 20160
 isram = 2100
 dsram = 3168
 link_page = 384
