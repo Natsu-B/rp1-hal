@@ -36,10 +36,17 @@ impl Rig {
     }
 
     fn endpoint(session: &Rc<Session>, offset: usize) -> (RingRx<u32>, shm::RingTx<u32>) {
-        let data = anon(4096);
+        Self::endpoint_on(session, offset, shm::Overflow::Reject, anon(4096))
+    }
+
+    fn endpoint_on(
+        session: &Rc<Session>,
+        offset: usize,
+        overflow: shm::Overflow,
+        data: Rc<Mapping>,
+    ) -> (RingRx<u32>, shm::RingTx<u32>) {
         let ctrl = unsafe { session.link.ptr().add(offset) };
         let len = shm::ring_body_size(4, 4).unwrap();
-        let overflow = shm::Overflow::Reject;
         let inner =
             unsafe { shm::RingRx::attach(data.ptr(), len, ctrl, 128, 4, overflow) }.unwrap();
         let tx = unsafe { shm::RingTx::attach(data.ptr(), len, ctrl, 128, 4, overflow) }.unwrap();
@@ -847,4 +854,49 @@ fn a_publication_without_data_does_not_spend_the_ticket() {
     assert_eq!(wait.dispatch(libc::POLLIN).unwrap(), WaitState::Ready(0));
     drop(wait);
     assert_eq!(rx[0].try_recv().unwrap(), Some(5));
+}
+
+/// a204's original sequence: an overwrite writer's previous publication spends the ticket, and
+/// the next scan reads the wrapped `head` before its `head_hi` and sees no data. The scan
+/// replaces the ticket, so the wrapping publication notifies the waiter.
+#[test]
+fn a_ticket_spent_before_a_split_overwrite_head_is_replaced() {
+    let Rig {
+        session, mut peer, ..
+    } = Rig::new();
+    let offset = 0x300;
+    let data = anon(4096);
+    // Writer and reader at `0:u32::MAX`: empty, one push before the `head` wrap.
+    data.write(shm::HEAD, u32::MAX);
+    session.link.write(offset + shm::TAIL, u32::MAX);
+    let (mut rx, mut tx) =
+        Rig::endpoint_on(&session, offset, shm::Overflow::Overwrite, data.clone());
+    let ctrl = unsafe { session.link.ptr().add(offset) };
+    let mut publisher = crate::link_wake::ring_publisher(&session, unsafe {
+        shm::wake::Words::rx(data.ptr(), ctrl)
+    })
+    .unwrap();
+    let mut publish = |peer: &mut UnixStream| {
+        let fresh = publisher.publish(|| ()).unwrap();
+        if fresh {
+            peer.write_all(&1u32.to_ne_bytes()).unwrap();
+        }
+        fresh
+    };
+    let mut endpoints: [&mut dyn Waitable; 1] = [&mut rx];
+    let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+    let end = Instant::now() + Duration::from_millis(200);
+    assert_eq!(wait.prepare(end).unwrap(), WaitState::Armed);
+    // A publication for messages already taken spends the ticket.
+    assert!(publish(&mut peer));
+    // The next push wraps `head`; the scan runs before `head_hi` is stored.
+    tx.push(&5).unwrap();
+    data.write(shm::HEAD_HI, 0);
+    assert_eq!(data.read(shm::HEAD), 0);
+    assert_eq!(wait.dispatch(libc::POLLIN).unwrap(), WaitState::Armed);
+    data.write(shm::HEAD_HI, 1);
+    assert!(publish(&mut peer), "the waiter kept a spent ticket");
+    assert_eq!(wait.dispatch(libc::POLLIN).unwrap(), WaitState::Ready(0));
+    drop(wait);
+    assert_eq!(rx.try_recv().unwrap(), Some(5));
 }
