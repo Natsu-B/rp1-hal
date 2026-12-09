@@ -38,10 +38,9 @@ impl<Tx: Message, Rx: Message, N: Notify, W: Wake> Channel<Tx, Rx, N, W> {
     /// Reply to at most eight requests, bounded by `max` (zero counts as one).
     ///
     /// IRQ service arms credit when replies are full, or RX when requests
-    /// are empty. Check all endpoints sharing the doorbell before sleeping. A session lost
-    /// only at a reply's wake does not fail that reply: it stays published without a pulse, and
-    /// the next session check (this call's rearm, or the next `respond`) returns
-    /// [`Error::LinkLost`].
+    /// are empty. Check all endpoints sharing the doorbell before sleeping. A session lost at
+    /// a reply's wake ends the batch: the reply stays published without a pulse, no further
+    /// request is taken, and the call returns [`Error::LinkLost`].
     pub fn respond(
         &mut self,
         max: u32,

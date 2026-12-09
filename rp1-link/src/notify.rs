@@ -89,12 +89,11 @@ pub(crate) mod sealed {
         /// [`Lost`] if the session no longer validates.
         fn wake<T: Message>(&mut self, _: Token, ring: &mut shm::RingTx<T>) -> Result<bool, Lost>;
 
-        /// [`Self::wake`] for a serving loop's reply: a lost session only skips the wake. The
-        /// loop checks the session again before it takes another request and returns
-        /// [`Error::LinkLost`] there, so a reply does not carry the result.
+        /// [`Self::wake`] for a serving loop's reply: `false` if the session was lost, so the
+        /// loop stops before it takes another request. Whether a wake was sent is not needed.
         #[inline(always)]
-        fn wake_reply<T: Message>(&mut self, token: Token, ring: &mut shm::RingTx<T>) {
-            let _ = self.wake(token, ring);
+        fn wake_reply<T: Message>(&mut self, token: Token, ring: &mut shm::RingTx<T>) -> bool {
+            self.wake(token, ring).is_ok()
         }
 
         /// `sent`, after waking the reader of `ring`, unless the wake finds the session gone.

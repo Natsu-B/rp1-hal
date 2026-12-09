@@ -23,11 +23,10 @@ STATIC
   They now return `LinkLost`, as the ring module documents. For `send` and `send_slice` the
   error comes after the push: the message or batch may already be published and seen by the
   reader, so delivery is unknown. A serving loop's reply (`Server::serve`,
-  `Channel::respond`) keeps the wake that ignores the result: the reply is published without
-  a pulse, and the loop's next session check (the same call's rearm, or the next
-  `serve`/`respond`) returns `LinkLost` before another request is taken; the loop does not
-  carry a result per reply. `Server` now panics on an overwrite reply ring (an `rpc`
-  declaration has none), which lets its reply wake read only the low `tail` word.
+  `Channel::respond`) that finds the session gone at its wake ends the batch: the reply stays
+  published without a pulse, no further request is taken, and the call returns `LinkLost`.
+  `Server` now panics on an overwrite reply ring (an `rpc` declaration has none), which lets
+  its reply wake read only the low `tail` word.
 
 - **STATIC.** Fix: on Linux, a direct IRQ RPC `call` whose deadline had already passed
   returned `Busy` while another wait held the session's listener. It now returns `Timeout`
