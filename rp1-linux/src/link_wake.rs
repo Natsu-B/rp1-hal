@@ -86,7 +86,9 @@ impl Profile {
         let doorbell = doorbell(self.pin)?;
         let live = || ticket_epoch(page, epoch);
         let mut ticket = unsafe { Words::link(page.ptr()).waiter(epoch, live) }?;
-        ticket.arm().map_err(|e| ticket_error(page, e))?;
+        ticket
+            .arm()
+            .map_err(|e| classify_wake_session_error(page, e))?;
         let ready = (|| {
             if let Some(ready) = result()? {
                 return Ok(ready);
@@ -102,7 +104,7 @@ impl Profile {
             Err(error) if error.session_lost() => Ok(()),
             _ => ticket
                 .acknowledge_and_cancel()
-                .map_err(|e| ticket_error(page, e)),
+                .map_err(|e| classify_wake_session_error(page, e)),
         };
         ready.and_then(|ready| {
             cleanup?;
@@ -354,7 +356,7 @@ impl WakeSession {
         link: &Mapping,
         op: impl FnOnce(&mut Ticket<BootEpoch>) -> std::result::Result<T, SessionError>,
     ) -> Result<T> {
-        op(&mut self.mailbox.borrow_mut()).map_err(|e| ticket_error(link, e))
+        op(&mut self.mailbox.borrow_mut()).map_err(|e| classify_wake_session_error(link, e))
     }
 
     pub(crate) fn check_supervisor(&self) -> Result<()> {
@@ -414,10 +416,13 @@ fn ticket_epoch(
     BootEpoch::new(link.read(mailbox::BOOT_EPOCH))
 }
 
-/// `ticket_epoch` can only say Restarted, and neither can a publisher whose sequence
-/// readback through BAR2 came back all ones; the link page tells a lost window apart, so the
-/// diagnosis does not depend on which check read first.
-pub(crate) fn ticket_error(link: &Mapping, error: SessionError) -> Error {
+/// Classify a failed session check or seq readback of a wake ticket: the startup and
+/// terminal mailbox tickets, and the data and credit publishers. The ticket can only report
+/// that it could no longer validate its session (`ticket_epoch` returns `Restarted`, and so
+/// does a seq readback of all ones). A following `SHM_STATUS` read decides: all ones or
+/// `SHM_WINDOW_LOST` is `LinkDown`, anything else keeps `Restarted`. The result therefore
+/// does not depend on which word read first (protocol.md §4.2).
+pub(crate) fn classify_wake_session_error(link: &Mapping, error: SessionError) -> Error {
     if matches!(
         link.read(proto::link::SHM_STATUS),
         proto::link::SHM_WINDOW_LOST | u32::MAX
@@ -507,7 +512,7 @@ impl RingPublisher {
             .publish(|| {
                 let _ = link.read(self.commit);
             })
-            .map_err(|e| ticket_error(link, e))
+            .map_err(|e| classify_wake_session_error(link, e))
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

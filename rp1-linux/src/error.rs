@@ -131,12 +131,17 @@ pub enum PeerDown {
         /// The firmware stop, panic or fault reason.
         reason: u32,
     },
-    /// The boot epoch or shared-memory generation changed.
+    /// The operation could no longer validate its session or wake ticket, and its diagnostic
+    /// read did not establish [`PeerDown::LinkDown`]. An RP1 reboot is one cause: the boot
+    /// epoch or the shared-memory generation changed. A failed session check or seq readback
+    /// of a publisher (send or credit) is also `Restarted` unless the `SHM_STATUS` read that
+    /// follows it shows a lost window (protocol.md §4.2).
     Restarted,
-    /// RP1 is unreachable. Causes: a read through BAR2 returns `0xffff_ffff` (the PCIe link is
-    /// down; `Firmware::open`, [`Monitor::status`](crate::Monitor::status), startup and a
-    /// session); RP1 published that it lost the shared-memory window (`SHM_WINDOW_LOST`, seen
-    /// by startup and a session); or, during startup, the published PCIe state `PLAT_PCIE` is
+    /// RP1 is unreachable, as established by the operation's diagnostic read. Causes: that
+    /// read through BAR2 returns `0xffff_ffff` (the PCIe link is down; `Firmware::open`,
+    /// [`Monitor::status`](crate::Monitor::status), startup and a session); RP1 published that
+    /// it lost the shared-memory window (`SHM_WINDOW_LOST`, seen by startup and a session); or,
+    /// during startup, the published PCIe state `PLAT_PCIE` is
     /// [`PcieState::Lost`](rp1_proto::status::PcieState::Lost). `Monitor::status` itself
     /// returns this only for an all-ones ABI word: it reports a published `SHM_WINDOW_LOST` as
     /// `Ok(Status { shm: ShmState::WindowLost, .. })`. Does not recover by retrying: reload

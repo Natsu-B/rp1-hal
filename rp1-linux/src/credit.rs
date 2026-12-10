@@ -37,7 +37,7 @@ impl Publisher {
     ) -> Result<()> {
         if ring
             .publish_credit(&mut self.ticket)
-            .map_err(|e| link_wake::ticket_error(link, e))?
+            .map_err(|e| link_wake::classify_wake_session_error(link, e))?
         {
             self.doorbell.ring_flushed();
         }
