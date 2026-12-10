@@ -245,6 +245,7 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 | rp1-hal `tests/ui_safety`・`tests/pass_safety`（rp1-build が生成したコード `tests/safety_generated.inc`・`safety_generated_four.inc` に対して） | 別の channel・出力の抜け・足し・宣言したピンの `Pin`・利用者の `Outputs`・`&mut T` / `T` を返す API・safe なコードからの生成コード用の入口がコンパイルできること、`SafeSlot` を割り込みから使う例・出力 4 本の宣言がコンパイルできないこと |
 | rp1-build `safety::tests` | 表の生成（EN 先頭、FUNCSEL、pad）、E7 の拒否（出力 5 本を含む）、生成コード、宣言の無い時の 1 行、生成した試験用のコードが最新であること |
 | rp1-rt `with_safety_the_state_goes_through_the_hook_after_the_details` | hook の位置（詳細の後、STATE の store を hook が持つ） |
+| cargo-rp1 `safety_path::tests`、NOTE の読みの試験（`lib.rs`）、`lab/safe-outputs/test_static_check_agreement.py` | `cargo rp1 check` / `build` の常駐の規則（§4）: SysTick ベクタからの直接の分岐と thunk の辿り方、常駐部の外の行き先での失敗、SAFETY_OUTPUTS レコードの無い像の拒否、lab の検査との一致 |
 | `lab/safe-outputs/static_check.py`（CI の firmware 行） | handler・そこから呼ぶ関数・表・行の配置、常駐部の外への分岐、間接分岐 |
 | 実機 `lab/safe-outputs`（測定 2 と刺激）、`lab/safe-outputs-early`（prepare の前の arm） | §5 の UNKNOWN の値と各行の上限。HW、2026-12-04。診断の boot: 全行の像は最初の 1 回が FAIL（計測器の誤り）、その後 4 回 PASS（うち 1 回は衝突と m4 の停止の上限が当時の数え方の誤りで UNPROVEN、下）。early の像は 1 回 FAIL（行の前提の誤り: 監視の最初の tick の前の `Off` を「Blocked(None) 以外」に数えた。`Off` では何も提示・release されない）、その後 2 回 PASS。counted: 1 回目は 5 つの像が PASS した後、途中の復元 boot で runner が失敗して FAIL（6 つ目の像は boot せず）。2 回目は PASS（cold boot 6 回、像ごとに 1 回、UNPROVEN なし）。限界: counted は像ごとに 1 boot、前提 H と PWM の settle は H のまま |
 

@@ -178,9 +178,10 @@ channels of PWM0 and PWM1 delivered reloads, idle and under Linux load, with
 the pads detached. Each 1,000 waits took 1,000 handler entries, with no stray
 entry. Each channel ran alone at 1 kHz.
 Consecutive returns were 999–1,000 µs apart when idle and 987–1,013 µs under
-load. Deadline retirement and re-arm passed. Higher rates, several running
-channels and the cycle in which a duty written after a reload takes effect
-are NOT RUN.
+load. Deadline retirement and re-arm passed. Reload waits at higher rates, with several
+running channels, and the cycle in which a duty written after a reload takes effect are NOT
+RUN. Without reload waits, `lab/servo-observe` ran PWM0 at 20 kHz with two channels and saw a
+duty write show its new width in the next period (HW · 2026-12-10, above).
 
 Call `output.polling().wait_reload_until(end)` for explicit polling of the
 same latch, with the same entry check. Set `custom_pwm0_handler = true` or `custom_pwm1_handler = true` to

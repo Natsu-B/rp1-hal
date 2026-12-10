@@ -35,7 +35,7 @@ and [managed binding rules](../rp1-build/src/driver_irq.rs).
 | PIO0 FIFO | IRQ50/51 (PIO_0/PIO_1) on the owning core. PIO TX/RX DMA completion uses IRQ40. | STATIC. HW · pending, FIFO delivery and deadline re-arm on both cores. |
 | ALARM0 / ALARM1 / ALARM2 / ALARM3 | IRQ26 / 27 / 28 / 29 on the owning core. IRQ/WFE with `WaitTimer`. ALARM3 is reserved with `host_irq`. | STATIC. HW · alarm and delay fixtures. |
 | GPIO bank 0 | Raw per-pin source with NVIC IRQ0 on either core. Immediate GPIO reads and writes. | STATIC. HW · external edges and separate doorbell force. |
-| PWM0 / PWM1 | IRQ5 / IRQ41 on the owning core for channel reload. Configuration and duty writes return without a wait. When a duty write reaches the waveform is HW 未検証. | STATIC. HW · internal reloads at 1 kHz, one channel at a time, and PWM0 wire loopback. |
+| PWM0 / PWM1 | IRQ5 / IRQ41 on the owning core for channel reload. Configuration and duty writes return without a wait. The latency from a duty write to the waveform is HW 未検証; at 20 kHz a write resolvable inside one period showed its new width in the next period (HW · 2026-12-10, `lab/servo-observe`, [PWM](pwm.md)). | STATIC. HW · internal reloads at 1 kHz, one channel at a time, and PWM0 wire loopback. |
 | Linux SHM ring, channel and RPC | Every ring direction defaults to IRQ. RP1 waits with WFE and Linux sleeps on UIO. A shared block is accessed by explicit reads and writes. | STATIC. HW · request-driven startup, IRQ RPC and channel echo. |
 
 See [UART and GPIO routes](interrupts.md), [SPI](spi.md#hardware-proof),

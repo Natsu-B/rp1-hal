@@ -213,7 +213,7 @@ RMW atomic のメソッドは持たない。
 上の 2 つの実測は条件が違う（RTOS の tick、通知方式）ので直接は比べられない。仕組みの上では rp1-proto が遅くなる理由は無い。
 注意点:
 
-- **UIO の IRQ 待ちの遅延は未測定。** カーネルの割り込み → ユーザープロセス起床で数十 us 級と見込む（HYP）。低遅延が要る通路はポーリングを使う。
+- **UIO の IRQ 待ち**: 当初は数十 µs 級と見込んでいた（HYP）。直接の IRQ RPC の往復は p50 12.80–12.98 µs、p99 13.24–13.28 µs（HW、2026-12-08、[Link RPC round-trip evidence](evidence/link-rtt.md)）で、Linux の起床を含む。既定は IRQ で、ポーリングは明示の選択肢。
 - **キャッシュ**: UIO の物理メモリ mmap は非キャッシュになるので、Linux DDR の bulk を CPU で大量に読むと遅い。
   必要なら cacheable に mmap し、ユーザー空間から DC CIVAC で保守する（arm64 Linux は EL0 からの DC 命令を許可、DOC）。測定して決める。
 - 多重化、流量制御、名前解決、標準ツール（rpmsg_char、tty）は自前で用意する必要がある。

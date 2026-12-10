@@ -658,10 +658,12 @@ RP1_CORE core=1 state=Running reason=0 line=0 aux=0x0 beat=0 file=""
 ```
 
 After a client had run, the first line read `shm=Ready shm_generation=2` and both cores were
-still `Running`. A user in the `rp1` group got the same output as root. Runs during a client
-session and after a panic were not tested.
+still `Running`. A user in the `rp1` group got the same output as root. A run during a client
+session was not tested with the template.
 
-After a panic, look for an `RP1_CORE` line with `state=Panicked reason=0`.
+After a panic, look for an `RP1_CORE` line with `state=Panicked reason=0`. **HW · 2026-12-09**
+(`lab/link-wake`, plan `proc0-panic`, not the template): after proc0 panicked, `linux-status`
+printed `RP1_CORE core=0 state=Panicked reason=0` with proc1 still `Running`.
 The default panic record has `line=0` and `file=""`. Enabling the `rp1-rt` feature
 `panic-location` in `firmware/Cargo.toml` and rebuilding records the line and up to the
 last 20 bytes of the filename in those fields. The reason remains zero. Recheck the ELF
@@ -835,7 +837,7 @@ line, exit 0) and `linux-app 10` (10 matching replies, exit 0, one more `rp1:irq
 `linux-status` afterwards showed `shm=Ready shm_generation=2`. `--restore` left the account
 files identical.
 
-Not exercised: step 5, `linux-status` during a client session or after a panic, and
+Not exercised: step 5, `linux-status` during a client session or after a panic of the template, and
 the helpers' refusals (host tests only, **STATIC**). Earlier runs of this guide used
 template `333e82c` with HAL `24a428e` (**HW · 2026-12-08**), template `a45681e` with HAL
 `85854b6` (**HW · 2026-12-07**) and template `1682519` with HAL `ca2c519` (**HW · 2026-12-04**).
