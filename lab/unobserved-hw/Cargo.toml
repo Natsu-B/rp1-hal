@@ -1,0 +1,81 @@
+[package]
+name = "unobserved-hw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unobserved-hw"
+path = "src/main.rs"
+test = false
+bench = false
+
+# Product API only: the spends come from Linux (`rp1-linux` test-hooks), so the same source
+# also builds against the commits before each fix (`build-control.sh`).
+[dependencies]
+rp1-hal = { path = "../../rp1-hal" }
+rp1-rt = { path = "../../rp1-rt", features = ["link-wake"] }
+rp1-link = { path = "../../rp1-link" }
+rp1-proto = { path = "../../rp1-proto" }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }
+
+[package.metadata.rp1]
+startup_doorbell = 26
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+[package.metadata.rp1.proc0]
+wait_timer = "ALARM0"
+
+# The waiter: polls `go`, then waits on `dn` (scenario 1) or `ch` (scenarios 2 and 3).
+[package.metadata.rp1.proc1]
+wait_timer = "ALARM2"
+host_irq = true
+# Linux's doorbell for `dn`, `ch-dn` and the credit of `ch-up`.
+doorbell = 27
+
+# Linux -> RP1: one round request, `[scenario, round, deadline_ms, 0]`.
+[[package.metadata.rp1.shm]]
+name = "go"
+kind = "ring"
+core = "proc1"
+direction = "linux-to-rp1"
+message = "Round"
+depth = 4
+overflow = "reject"
+notify = "poll"
+
+# RP1 -> Linux: one report per round, `[REPORT, round, outcome, elapsed_us]`.
+[[package.metadata.rp1.shm]]
+name = "report"
+kind = "ring"
+core = "proc1"
+direction = "rp1-to-linux"
+message = "Round"
+depth = 4
+overflow = "reject"
+notify = "poll"
+
+# Scenario 1: `RingRx::wait` on this ring.
+[[package.metadata.rp1.shm]]
+name = "dn"
+kind = "ring"
+core = "proc1"
+direction = "linux-to-rp1"
+message = "Round"
+depth = 4
+overflow = "reject"
+notify = "irq"
+
+# Scenarios 2 and 3: `Channel::respond` and `wait_any` on this channel (`ch-dn` requests,
+# `ch-up` replies with credit).
+[[package.metadata.rp1.shm]]
+name = "ch"
+kind = "channel"
+core = "proc1"
+message = "Round"
+reply = "Round"
+depth = 4

@@ -116,6 +116,7 @@ jobs:
           - { package: servo-skeleton, name: safety, features: --features safety, budget: servo-skeleton-safety }
           - { package: ring-lap, budget: ring-lap }
           - { package: ticket-rearm, budget: ticket-rearm }
+          - { package: unobserved-hw, budget: unobserved-hw }
           - { package: safe-outputs, hot_exits: '2' }
           - { package: safe-outputs, name: end-owner-panic, features: --features end-owner-panic, hot_exits: '2' }
           - { package: safe-outputs, name: end-owner-fault, features: --features end-owner-fault, hot_exits: '2' }

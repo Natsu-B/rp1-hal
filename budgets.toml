@@ -99,3 +99,14 @@ owns = ["UART0"]
 resident_calls = 5
 resident_reach = 8
 hot_exits = 0
+
+# The RP1 spent-ticket re-arm fixture (lab/unobserved-hw).
+[unobserved-hw]
+package = "unobserved-hw"
+declaration_sha256 = "f32f5b85a0bdd919cda5fe9b38834d310bdddcc62499f721b0072ac372b54946"
+image = 26488
+isram = 2576
+dsram = 3160
+link_page = 1280
+owns = ["UART0"]
+hot_exits = 0
