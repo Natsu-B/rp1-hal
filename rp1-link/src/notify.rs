@@ -511,12 +511,7 @@ impl HostIrq {
     /// so that the next credit rings again. Returns whether it re-armed.
     #[rp1_rt::cold]
     pub(crate) fn rearm_credit_if_spent(&mut self) -> Result<bool, Error> {
-        match &mut self.credit {
-            Some(ticket) if ticket.is_armed() => {
-                ticket.rearm_if_spent().map_err(|_| Error::LinkLost)
-            }
-            _ => Ok(false),
-        }
+        rearm_armed_if_spent(&mut self.credit)
     }
 
     pub(crate) fn reply_wake_ready<T: Message>(
@@ -665,6 +660,17 @@ pub struct WakeDoorbell<const PIN: u8, const CORE: u8> {
     credited_tail: Option<u32>,
 }
 
+/// The step shared by [`HostIrq::rearm_credit_if_spent`] and
+/// [`WakeDoorbell::rearm_receive_if_spent`]: an endpoint without that ticket, or whose ticket
+/// is not armed, has nothing to re-arm.
+#[inline(always)]
+fn rearm_armed_if_spent(ticket: &mut Option<Waiter<Session, LiveSession>>) -> Result<bool, Error> {
+    match ticket {
+        Some(ticket) if ticket.is_armed() => ticket.rearm_if_spent().map_err(|_| Error::LinkLost),
+        _ => Ok(false),
+    }
+}
+
 impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
     pub(crate) unsafe fn attach(
         data: *mut u8,
@@ -700,17 +706,12 @@ impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
     }
 
     /// For a wait over services that found this endpoint not ready: a publication whose data
-    /// the scan did not see may have spent the armed ticket. Arm a fresh one then, as the
-    /// single-ring wait does, so that the next publication rings again. Returns whether it
+    /// the scan did not see may have spent the armed receive ticket. Arm a fresh one then, as
+    /// the single-ring wait does, so that the next publication rings again. Returns whether it
     /// re-armed.
     #[rp1_rt::cold]
-    pub(crate) fn rearm_if_spent(&mut self) -> Result<bool, Error> {
-        match &mut self.ticket {
-            Some(ticket) if ticket.is_armed() => {
-                ticket.rearm_if_spent().map_err(|_| Error::LinkLost)
-            }
-            _ => Ok(false),
-        }
+    pub(crate) fn rearm_receive_if_spent(&mut self) -> Result<bool, Error> {
+        rearm_armed_if_spent(&mut self.ticket)
     }
 
     pub(crate) fn retry_credit(&mut self) -> Result<bool, Error> {

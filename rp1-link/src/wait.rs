@@ -190,11 +190,11 @@ fn link_lost(_: SessionError) -> WaitError {
 mod sealed {
     pub trait Ready {
         fn ready(&self) -> Result<bool, crate::Error>;
-        /// After `ready` returned false: re-arm a receive ticket that a publication without
-        /// visible data spent, and a reply credit ticket that a credit for space not seen
-        /// spent (see `WakeDoorbell::rearm_if_spent`, `HostIrq::rearm_credit_if_spent`), and if
-        /// either was re-armed, whether the endpoint is ready now.
-        fn ready_after_rearm(&mut self) -> Result<bool, crate::Error> {
+        /// After `ready` returned false: re-arm the receive and reply credit tickets that a
+        /// publication spent without the scan seeing its data or space (see
+        /// `rearm_spent_tickets`), and if either was re-armed, whether the endpoint's own
+        /// `ready` holds now. An endpoint without tickets has nothing to re-arm.
+        fn rearm_spent_and_recheck(&mut self) -> Result<bool, crate::Error> {
             Ok(false)
         }
     }
@@ -216,10 +216,8 @@ impl<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8> sealed::Ready
     }
 
     #[rp1_rt::cold]
-    fn ready_after_rearm(&mut self) -> Result<bool, Error> {
-        let rx = self.rx.wake.rearm_if_spent()?;
-        let credit = self.tx.notify.rearm_credit_if_spent()?;
-        Ok((rx || credit) && sealed::Ready::ready(self)?)
+    fn rearm_spent_and_recheck(&mut self) -> Result<bool, Error> {
+        Ok(rearm_spent_tickets(&mut self.tx, &mut self.rx)? && sealed::Ready::ready(self)?)
     }
 }
 
@@ -242,11 +240,21 @@ impl<Req: Message, Rep: Message, const PIN: u8, const CORE: u8> sealed::Ready
     }
 
     #[rp1_rt::cold]
-    fn ready_after_rearm(&mut self) -> Result<bool, Error> {
-        let rx = self.rx.wake.rearm_if_spent()?;
-        let credit = self.tx.notify.rearm_credit_if_spent()?;
-        Ok((rx || credit) && sealed::Ready::ready(self)?)
+    fn rearm_spent_and_recheck(&mut self) -> Result<bool, Error> {
+        Ok(rearm_spent_tickets(&mut self.tx, &mut self.rx)? && sealed::Ready::ready(self)?)
     }
+}
+
+/// Re-arm a spent receive ticket, then a spent reply credit ticket: both are checked, in
+/// that order. Returns whether either was re-armed.
+#[inline(always)]
+fn rearm_spent_tickets<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8>(
+    tx: &mut RingTx<Tx, HostIrq>,
+    rx: &mut RingRx<Rx, WakeDoorbell<PIN, CORE>>,
+) -> Result<bool, Error> {
+    let receive = rx.wake.rearm_receive_if_spent()?;
+    let credit = tx.notify.rearm_credit_if_spent()?;
+    Ok(receive || credit)
 }
 
 fn service_ready<Tx: Message, Rx: Message, const PIN: u8, const CORE: u8>(
@@ -293,9 +301,10 @@ fn wait_any_with(
             let check_spent = !entered || final_probe || current_events != scanned_events;
             let mut ready = None;
             for (i, endpoint) in endpoints.iter_mut().enumerate() {
-                let found = endpoint
-                    .ready()
-                    .and_then(|found| Ok(found || (check_spent && endpoint.ready_after_rearm()?)));
+                let found = match endpoint.ready() {
+                    Ok(false) if check_spent => endpoint.rearm_spent_and_recheck(),
+                    found => found,
+                };
                 match found {
                     Ok(true) => {
                         ready.get_or_insert(i);
