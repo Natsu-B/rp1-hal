@@ -116,9 +116,30 @@ fn unsaturated(sample: u16) {
     assert!((1..=4094).contains(&sample));
 }
 
-fn irq_samples(adc: &mut rp1::Adc, wait: &mut WaitTimer) -> Result<(), Error> {
+/// UART0's flag register; BUSY (bit 3) stays set until the last bit of the transmit FIFO left.
+const UART0_FR: usize = 0x4003_0018;
+
+/// Wait (10 ms at most) until UART0 has sent the log lines before it.
+fn uart_idle() {
+    let start = now();
+    // SAFETY: a read of UART0's flag register; the logger only writes the data register.
+    while unsafe { (UART0_FR as *const u32).read_volatile() } & (1 << 3) != 0 {
+        if now().wrapping_sub(start) > 10_000 {
+            break;
+        }
+    }
+}
+
+/// 100 IRQ reads. `idle`: each read starts after UART0 sent the previous log line
+/// (`ADC_IRQ_SAMPLE`, judged); without it the read overlaps that line's transmission
+/// (`ADC_IRQ_CONTROL`, the earlier form of the loop, reported).
+fn irq_samples(adc: &mut rp1::Adc, wait: &mut WaitTimer, idle: bool) -> Result<(), Error> {
     let mut adc = adc.blocking(wait);
+    let label = if idle { "SAMPLE" } else { "CONTROL" };
     for i in 0..100 {
+        if idle {
+            uart_idle();
+        }
         let counts = Counts::read();
         let start = now();
         let raw = adc.read(TEMPERATURE)?;
@@ -129,7 +150,7 @@ fn irq_samples(adc: &mut rp1::Adc, wait: &mut WaitTimer) -> Result<(), Error> {
             alarm,
             dropped,
         } = counts.since();
-        log!("ADC_IRQ_SAMPLE i={i} raw={raw} us={elapsed} irq={irq} stray={stray} alarm={alarm} dropped={dropped}\n").unwrap();
+        log!("ADC_IRQ_{label} i={i} raw={raw} us={elapsed} irq={irq} stray={stray} alarm={alarm} dropped={dropped}\n").unwrap();
     }
     Ok(())
 }
@@ -245,7 +266,8 @@ fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let mut adc = p.adc.init(&sys.clocks).unwrap();
     let wait = &mut p.wait_timer;
     log!("ADC_PARITY_READY\n").unwrap();
-    irq_samples(&mut adc, wait).unwrap();
+    irq_samples(&mut adc, wait, false).unwrap();
+    irq_samples(&mut adc, wait, true).unwrap();
     nonblocking_samples(&mut adc);
     faults(&mut adc, wait).unwrap();
 

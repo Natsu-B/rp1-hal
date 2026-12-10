@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Verify the ADC one-shot measurements and exact marker order in the UART capture."""
+"""Verify the ADC one-shot measurements and exact marker order in the UART capture.
+
+The IRQ reads run twice: `ADC_IRQ_CONTROL` (each read overlaps the transmission of the previous
+log line) and `ADC_IRQ_SAMPLE` (each read starts after UART0 went idle). Only the second pass is
+judged (the spread rule among them); the control pass is reported, so that one boot shows
+whether the log's transmission moves the read time (a hypothesis, not yet shown on hardware).
+"""
 
 import argparse
 from pathlib import Path
@@ -36,6 +42,9 @@ def verify(text, irq_slack_us=IRQ_SLACK_US):
     irq = r"irq=1 stray=0 alarm=0 dropped=0"
     none = r"irq=0 stray=0 alarm=0 dropped=0"
     read("ADC_PARITY_READY")
+    # The control pass (reads that overlap the previous line's transmission) is reported, not
+    # judged by the spread rule; the judged pass starts each read after UART0 went idle.
+    control = [sample(rf"ADC_IRQ_CONTROL i={i} @ {irq}", 32) for i in range(100)]
     samples = [sample(rf"ADC_IRQ_SAMPLE i={i} @ {irq}", 32) for i in range(100)]
     nonblocking = [sample(rf"ADC_NB_SAMPLE i={i} @", 10) for i in range(100)]
     read(rf"ADC_NB_END trials=100 {none}")
@@ -59,6 +68,7 @@ def verify(text, irq_slack_us=IRQ_SLACK_US):
     require(next(records, None) is None, "unexpected ADC marker after completion")
 
     raws, times = zip(*samples)
+    control_times = [us for _, us in control]
     nb_times = [us for _, us in nonblocking]
     require(max(times) - min(times) <= 3, f"IRQ sample spread {max(times) - min(times)} µs exceeds 3")
     irq_min = min(*times, *recovery_times)
@@ -73,6 +83,9 @@ def verify(text, irq_slack_us=IRQ_SLACK_US):
             f"stray_retire_us={stray} poll_us_range={poll_min}..{poll_max} recovery_us_range="
             f"{min(recovery_times)}..{max(recovery_times)} irq_poll_delta_us={delta} "
             f"irq_slack_us={irq_slack_us} overrun=1 cancel=1 result=PASS\n"
+            f"PARITY_ADC_IRQ_CONTROL trials=100 us_range={min(control_times)}..{max(control_times)} "
+            f"spread_us={max(control_times) - min(control_times)} first_us={control_times[0]} "
+            f"judged_first_us={times[0]} (reported, not judged)\n"
             f"PARITY_ADC_NB_END trials=100 "
             f"us_range={min(nb_times)}..{max(nb_times)} result=PASS")
 

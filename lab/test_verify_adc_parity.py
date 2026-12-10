@@ -12,6 +12,7 @@ NONE = "irq=0 stray=0 alarm=0 dropped=0"
 
 def transcript():
     rows = ["ADC_PARITY_READY"]
+    rows += [f"ADC_IRQ_CONTROL i={i} raw=777 us={15 if i == 0 else 19} {IRQ}" for i in range(100)]
     rows += [f"ADC_IRQ_SAMPLE i={i} raw=777 us=19 {IRQ}" for i in range(100)]
     rows += [f"ADC_NB_SAMPLE i={i} raw=777 us=8" for i in range(100)]
     rows += [f"ADC_NB_END trials=100 {NONE}"]
@@ -44,9 +45,17 @@ class VerifyAdc(unittest.TestCase):
             with self.subTest(replacement=replacement), self.assertRaises(ValueError):
                 verify(transcript().replace(original, replacement, 1))
 
+    def test_control_pass_is_reported_not_judged(self):
+        result = verify(transcript())
+        self.assertIn("PARITY_ADC_IRQ_CONTROL trials=100 us_range=15..19 spread_us=4 first_us=15", result)
+        with self.assertRaisesRegex(ValueError, "ADC_IRQ_CONTROL i=3"):
+            verify(transcript().replace("ADC_IRQ_CONTROL i=3 ", "ADC_IRQ_CONTROL i=4 ", 1))
+
     def test_spread_and_relative_limit(self):
         with self.assertRaisesRegex(ValueError, "spread"):
-            verify(transcript().replace("us=19", "us=23", 1))
+            verify(transcript().replace("ADC_IRQ_SAMPLE i=0 raw=777 us=19", "ADC_IRQ_SAMPLE i=0 raw=777 us=15", 1))
+        with self.assertRaisesRegex(ValueError, "spread"):
+            verify(transcript().replace("ADC_IRQ_SAMPLE i=5 raw=777 us=19", "ADC_IRQ_SAMPLE i=5 raw=777 us=23", 1))
         with self.assertRaisesRegex(ValueError, "below polling min"):
             verify(transcript().replace("us=20", "us=6", 1))
         with self.assertRaisesRegex(ValueError, "exceeds polling max"):

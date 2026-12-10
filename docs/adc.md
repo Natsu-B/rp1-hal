@@ -110,8 +110,14 @@ fixture measured 26–27 µs for 100 internal temperature reads, 6–7 µs
 for the embedded-hal 0.2 `OneShot` (since removed), 7–8 µs for explicit
 polling and 1,012–1,013 µs for a 1 ms timeout with the completion
 suppressed. These measure calls from entry through return. The fixture now
-measures `try_start` and `try_sample` in place of `OneShot` (`ADC_NB_*`),
-not yet on hardware.
+measures `try_start` and `try_sample` in place of `OneShot` (`ADC_NB_*`).
+**HW · 2026-12-06** (two diagnostic boots): the fixture with `ADC_NB_*` ran to its end, and both
+boots FAILED `verify-adc-parity.py` on the IRQ spread rule (≤ 3 µs): the first IRQ read took
+15 µs and the other 99 took 18–19 µs. The fixture now runs the IRQ reads twice, a control pass
+as before and a judged pass whose reads each start after UART0 went idle (STATIC, not run):
+the hypothesis is that the earlier reads overlapped the transmission of the previous log line.
+The control pass comes first, so its first read is also the first after TS_EN: a judged pass
+that stays at 18–19 µs points to that first conversion instead (the other hypothesis).
 
 Historical polling measurements, HW (2026-10-29, cold boot ×3, lab `shm-firmware` declaring `ADC` on proc0):
 
