@@ -1,0 +1,18 @@
+# Host harness for wire compatibility between this tree and a pinned earlier tree. It is its
+# own workspace so that `run.sh` can copy it into a worktree of the pinned commit and build it
+# against that tree's crates (see run.sh).
+[package]
+name = "wire-compat"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+rp1-proto = { path = "../../rp1-proto" }
+rp1-build = { path = "../../rp1-build" }
+rp1-dt = { path = "../../rp1-dt" }
+sha2 = "0.10"
+toml = "0.8"

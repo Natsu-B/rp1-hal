@@ -276,6 +276,18 @@ jobs:
         if: matrix.package == 'link-wake-fixture' || matrix.package == 'peripherals' || matrix.package == 'dual-core' || matrix.package == 'ping-startup-probes'
         run: RP1BOOT_TEST_ELF="$PWD/target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }}" cargo test --locked -p rp1boot real_firmware_image
 
+  # Wire-3 compatibility against a pinned commit, in both directions: the pinned tree's
+  # parsers read this tree's artifacts and the reverse, plus the checked-in fixtures. Full
+  # history so that the pinned commit is present for the detached worktree.
+  wire-compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: rustup show active-toolchain
+      - run: tools/wire-compat/run.sh check 2178cacc0f3dc413c8390a5d8f1948c03c5a605e
+
   linux-clients:
     runs-on: ubuntu-latest
     steps:
