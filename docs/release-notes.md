@@ -11,8 +11,13 @@ STATIC
   register call or a wrapper does not show its callee). Both the check of an image and of a
   listing refuse an IT block whose instructions are printed without a condition (`bkpt`, which
   runs whatever the condition, is accepted and not modelled), a `bl` or `blx` whose target is
-  inside a function rather than at its entry, and an exclusive-looking mnemonic that is not one
-  of the eight exclusives. `dbg` is decoded with its condition. Host tests; no hardware run.
+  not a function entry, and an exclusive-looking mnemonic that is not one of the eight
+  exclusives. In an image, a call target inside a loaded section must be a decoded instruction
+  at the start of a function symbol with a size, as a vector must (not the middle of a function
+  or of an instruction, data, alignment fill, or a local label); the analysis enters it with
+  nothing known. A target outside the image is not followed. A listing alone has no symbols:
+  there a target must be an instruction with a heading, and one missing from the listing is
+  not checked. `dbg` is decoded with its condition. Host tests; no hardware run.
 
 - **STATIC.** Fix: an end of a core while Armed (`status::stop`, panic, fault) forces the
   pins itself, and the monitor's next tick recorded that as `Reason::PinAudit` on the first

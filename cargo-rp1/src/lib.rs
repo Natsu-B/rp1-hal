@@ -684,7 +684,16 @@ pub fn check_instructions(
     // page): a raw pointer there lands on whatever the next build places there.
     check_raw_scratch(&text, read_literal, image_end..rp1_proto::IMAGE_END)?;
     let program = Program::new(&text);
-    let exclusives = prove_exclusives(&program, &mapping_symbols(file), read_literal)?;
+    let loaded = loaded_ranges(file)?;
+    let exclusives = prove_exclusives(
+        program.clone(),
+        &Entries::Image {
+            functions: &functions,
+            loaded: &loaded,
+        },
+        &mapping_symbols(file),
+        read_literal,
+    )?;
     let hot = hot_exits::analyse(
         &program,
         &function_symbols(file)?,
@@ -1086,10 +1095,12 @@ fn check_vector_targets(
             if handler == 0 && matches!(vector, 7..=10 | 13) {
                 continue;
             }
-            let entry = handler & !1;
             if handler & 1 == 0
-                || !decoded.contains(&entry)
-                || !functions.iter().any(|f| f.start == u64::from(entry))
+                || !is_function_entry(
+                    functions,
+                    |address| decoded.contains(&address),
+                    handler & !1,
+                )
             {
                 return Err(format!(
                     "proc{core} vector {vector} (0x{handler:08x}) is not the entry of a function with a decoded Thumb instruction"
@@ -1099,6 +1110,34 @@ fn check_vector_targets(
         }
     }
     Ok(())
+}
+
+/// `address` holds a decoded instruction and starts a function symbol with an extent: where a
+/// vector or a direct call may enter code.
+fn is_function_entry(
+    functions: &[Range<u64>],
+    decoded: impl Fn(u32) -> bool,
+    address: u32,
+) -> bool {
+    decoded(address) && functions.iter().any(|f| f.start == u64::from(address))
+}
+
+/// The address ranges of the image's allocated sections.
+fn loaded_ranges(file: &object::File<'_>) -> Result<Vec<Range<u64>>> {
+    use object::{SectionFlags, elf};
+    let mut loaded = Vec::new();
+    for section in file.sections() {
+        if let SectionFlags::Elf { sh_flags } = section.flags()
+            && sh_flags & u64::from(elf::SHF_ALLOC) != 0
+        {
+            let start = section.address();
+            let end = start
+                .checked_add(section.size())
+                .ok_or("section end overflow")?;
+            loaded.push(start..end);
+        }
+    }
+    Ok(loaded)
 }
 
 /// Alignment fill: lld's trap pattern, or the assembler's zeros and NOPs.
@@ -1533,10 +1572,14 @@ fn branch_table_successors(
 }
 
 /// The disassembly as both analyses read it.
+#[derive(Clone)]
 struct Program {
     instructions: Vec<Instruction>,
     /// The index of each function's first instruction, ascending.
     roots: Vec<usize>,
+    /// Further instructions an analysis starts at with nothing known: the targets of direct
+    /// calls ([`call_targets`]).
+    seeds: Vec<usize>,
     by_address: BTreeMap<u32, usize>,
 }
 
@@ -1551,6 +1594,7 @@ impl Program {
         Self {
             instructions,
             roots,
+            seeds: Vec::new(),
             by_address,
         }
     }
@@ -1566,6 +1610,7 @@ impl Program {
         Self {
             instructions,
             roots: vec![0],
+            seeds: Vec::new(),
             by_address,
         }
     }
@@ -1575,6 +1620,7 @@ impl Program {
     fn entries(&self) -> impl Iterator<Item = usize> + '_ {
         self.roots
             .iter()
+            .chain(&self.seeds)
             .copied()
             .chain(std::iter::once(0))
             .filter(|&i| i < self.instructions.len())
@@ -2236,25 +2282,43 @@ fn check_exclusives_mapped(
     mapping: &hot_exits::Mapping,
     read_word: impl Fn(u32) -> Option<u32>,
 ) -> Result<usize> {
-    prove_exclusives(&Program::new(text), mapping, read_word)
+    prove_exclusives(Program::new(text), &Entries::Headings, mapping, read_word)
+}
+
+/// What a direct call may enter.
+enum Entries<'a> {
+    /// A listing alone: an instruction with a heading. A target that is not in the listing is
+    /// taken to be outside the code checked. Headings include local labels, so this is weaker
+    /// than [`Entries::Image`].
+    Headings,
+    /// An image: a target inside one of its loaded sections must be a decoded instruction at
+    /// the start of a function symbol with an extent, as a vector must
+    /// ([`is_function_entry`]). A target outside them is not code of the image.
+    Image {
+        functions: &'a [Range<u64>],
+        loaded: &'a [Range<u64>],
+    },
 }
 
 /// The exclusive check of both [`check_exclusives`] and [`check_instructions`]: the listing
 /// must fit the analysis's model, then every exclusive must be proven private.
 fn prove_exclusives(
-    program: &Program,
+    mut program: Program,
+    entries: &Entries<'_>,
     mapping: &hot_exits::Mapping,
     read_word: impl Fn(u32) -> Option<u32>,
 ) -> Result<usize> {
-    it_slots_are_predicated(program)?;
-    calls_enter_functions(program)?;
-    exclusives(program, &known_values(program, mapping, read_word))
+    it_slots_are_predicated(&program)?;
+    program.seeds = call_targets(&program, entries)?;
+    exclusives(&program, &known_values(&program, mapping, read_word))
 }
 
-/// A call names the entry of a function. The analysis enters a function only at its entry, with
-/// nothing known; a call into the middle of one would reach those instructions on a path the
-/// analysis does not follow. A target outside the listing is not analysed.
-fn calls_enter_functions(program: &Program) -> Result<()> {
+/// The instructions direct calls enter, which the analysis also enters with nothing known. A
+/// call must name the entry of a function ([`Entries`]): anywhere else it would run bytes on a
+/// path the analysis does not follow (the middle of a function, of an instruction, data or
+/// alignment fill).
+fn call_targets(program: &Program, entries: &Entries<'_>) -> Result<Vec<usize>> {
+    let mut seeds = Vec::new();
     for ins in &program.instructions {
         if !matches!(mnemonic::decode(&ins.op).base, "bl" | "blx") {
             continue;
@@ -2262,17 +2326,43 @@ fn calls_enter_functions(program: &Program) -> Result<()> {
         let Some(target) = target(&ins.args) else {
             continue;
         };
-        if let Some(&j) = program.by_address.get(&target)
-            && !program.is_entry(j)
-        {
-            return Err(format!(
-                "call at 0x{:08x} ({} {}) enters 0x{target:08x}, which is not a function entry",
-                ins.address, ins.op, ins.args
-            )
-            .into());
+        let decoded = program.by_address.get(&target).copied();
+        let entry = match entries {
+            Entries::Headings => match decoded {
+                Some(j) if program.is_entry(j) => Some(j),
+                Some(_) => None,
+                None => continue,
+            },
+            Entries::Image { functions, loaded } => {
+                if !loaded
+                    .iter()
+                    .any(|range| range.contains(&u64::from(target)))
+                {
+                    continue;
+                }
+                decoded.filter(|_| {
+                    is_function_entry(
+                        functions,
+                        |address| program.by_address.contains_key(&address),
+                        target,
+                    )
+                })
+            }
+        };
+        match entry {
+            Some(j) => seeds.push(j),
+            None => {
+                return Err(format!(
+                    "call at 0x{:08x} ({} {}) enters 0x{target:08x}, which is not a function entry",
+                    ins.address, ins.op, ins.args
+                )
+                .into());
+            }
         }
     }
-    Ok(())
+    seeds.sort_unstable();
+    seeds.dedup();
+    Ok(seeds)
 }
 
 /// Every instruction in an IT block must be printed with its condition: the analysis reads

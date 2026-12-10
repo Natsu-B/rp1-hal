@@ -517,6 +517,63 @@ fn the_image_check_refuses_an_it_slot_without_a_condition() {
     assert!(error.contains("IT block at"), "{error}");
 }
 
+/// `callee` proves its exclusive on its own path; `caller` makes CALL.
+const CALLS: &str = "
+    .section .text.calls,\"ax\",%progbits
+    .balign 4
+    .type callee,%function
+    .thumb_func
+callee:
+    movw r5, #0x20d8
+    movt r5, #0x1000
+    ldrex r0, [r5]
+    b.n 1f
+    nop
+    .balign 4
+2:
+    .word 0xe8551f00
+1:
+inner:
+    bx lr
+    .size callee, . - callee
+3:
+    .short 0xd4d4
+    .balign 4, 0xd4
+    .type caller,%function
+    .thumb_func
+caller:
+    CALL
+    bx lr
+    .size caller, . - caller
+";
+
+/// A direct call in an image enters a decoded instruction at the start of a function symbol,
+/// or code outside the image; anything else runs bytes on a path the proof does not follow.
+#[test]
+fn a_call_in_an_image_enters_a_function_entry() {
+    let checked = |call: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let asm = format!("{LEAF}{}", CALLS.replace("CALL", call));
+        check(&link(dir.path(), &asm, [0; 4]))
+    };
+    assert_eq!(checked("bl callee").unwrap(), 1);
+    // `bl` 1 MiB ahead, past every section of the image.
+    assert_eq!(checked(".inst.w 0xf100f800").unwrap(), 1);
+    for (target, place) in [
+        // A local label: objdump prints a heading there, but no function starts at it.
+        ("inner", "a local label"),
+        ("callee+2", "the second halfword of movw"),
+        ("2b", "data inside a function"),
+        ("3b", "alignment fill"),
+    ] {
+        let error = checked(&format!("bl {target}")).unwrap_err().to_string();
+        assert!(
+            error.contains("which is not a function entry"),
+            "{place}: {error}"
+        );
+    }
+}
+
 #[test]
 fn alignment_fill_is_not_a_call() {
     // lld fills with 0xd4d4, which reads as `bmi` to 84 bytes before it.
