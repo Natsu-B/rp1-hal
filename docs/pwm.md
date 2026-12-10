@@ -252,7 +252,7 @@ STATIC: the loopback firmware reports GPIO22 pull-up, GPIO22 pull-down and GPIO2
 default pull-down before enabling PWM. Run `python3 lab/verify-pwm.py --uart0 CAPTURE`
 to check the three readbacks against the boot nonce and verify the waveform sequence.
 
-**HYP · 2026-11-27.** Build the same package with `--features motor-api` for the M6 campaign.
+Build the same package with `--features motor-api` for the M6 campaign (HW · 2026-12-10, below).
 ALARM1 schedules 100,000 native updates at 1 ms intervals across five duty plateaus
 in the order 25%, 100%, 50%, 0%, 75%. It then alternates 25% and 75% at 1,001 µs
 intervals to sweep through a 1,000 µs PWM period.
@@ -264,6 +264,18 @@ sweep needs 1,000 or more complete cycles at 990–1010 µs, at least 400 high t
 in each of 250 ±10 µs and 750 ±10 µs, and zero outside these bands.
 The verifier also checks 100 rejected configurations, 100 rejected native compares,
 and a 2 µs latency bound with a 1 µs timer quantization allowance.
+
+**HW · 2026-12-10** (`lab/pwm-loopback` `--features motor-api` at main `99247dfc`, one cold
+boot, `lab/verify-motor-api.py`: PASS). ALARM1 scheduled 100,000 updates with 0 missed,
+0 errors and 0 failed arms. Cycles in the 25 %, 50 % and 75 % plateaus took 999–1001 µs with
+highs of 249–251, 499–501 and 749–751 µs. The 0 % and 100 % windows each had 212,401 samples,
+0 at the wrong level and a largest gap of 3 µs. The sweep had 1,050 cycles (526 at 25 %, 524
+at 75 %), 0 outside the bands. 100 rejected configurations and 100 rejected native compares
+left the output unchanged (no register change). The longest update call measured 1 µs (upper
+bound 2 µs) against the 2 µs bound. The RANGE+1 convention check spanned 10,004,000 µs over
+200,000 cycles. These are levels and periods sampled by RP1 through the loopbacks: they do not
+give the latency from a duty write to the waveform (still **HW 未検証**), and they cover PWM0
+alone at a 1 ms period with the channels this image drives.
 
 With ALARM1 off, the fixture counts 200,000 cycles at RANGE=2,500. The RP1
 [datasheet](https://datasheets.raspberrypi.com/rp1/rp1-peripherals.pdf) §3.8 describes

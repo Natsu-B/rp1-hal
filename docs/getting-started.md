@@ -658,8 +658,9 @@ RP1_CORE core=1 state=Running reason=0 line=0 aux=0x0 beat=0 file=""
 ```
 
 After a client had run, the first line read `shm=Ready shm_generation=2` and both cores were
-still `Running`. A user in the `rp1` group got the same output as root. A run during a client
-session was not tested with the template.
+still `Running`. A user in the `rp1` group got the same output as root. During a client
+session it printed `shm=Ready shm_generation=2` with both cores `Running` (HW · 2026-12-10,
+below).
 
 After a panic, look for an `RP1_CORE` line with `state=Panicked reason=0`. **HW · 2026-12-09**
 (`lab/link-wake`, plan `proc0-panic`, not the template): after proc0 panicked, `linux-status`
@@ -837,7 +838,17 @@ line, exit 0) and `linux-app 10` (10 matching replies, exit 0, one more `rp1:irq
 `linux-status` afterwards showed `shm=Ready shm_generation=2`. `--restore` left the account
 files identical.
 
-Not exercised: step 5, `linux-status` during a client session or after a panic of the template, and
+**HW · 2026-12-10** (the same pins and route, rebuilt to byte-identical firmware and
+`linux-app`; NFS boot of the stock `6.12.75+rpt-rpi-2712` kernel, `SMP PREEMPT`, not a
+real-time kernel). As `pi`, `linux-status` ran three times about a second apart while
+`linux-app 1000000` was running. Each printed `shm=Ready shm_generation=2 pcie=Up
+scmi=Serving(requests=56)` with both cores `Running`, exit 0, and so did a run after the
+session. The client completed all 1,000,000 pings (exit 0; min 12.314 µs, p50 13.166 µs, p99
+13.574 µs, max 472.315 µs). The single 472 µs maximum cannot be attributed: NFS root and
+console traffic ran in the same 13 s. This shows no failed reply and no status error during
+the session, not that `linux-status` has no effect on latency.
+
+Not exercised: step 5, `linux-status` after a panic of the template, and
 the helpers' refusals (host tests only, **STATIC**). Earlier runs of this guide used
 template `333e82c` with HAL `24a428e` (**HW · 2026-12-08**), template `a45681e` with HAL
 `85854b6` (**HW · 2026-12-07**) and template `1682519` with HAL `ca2c519` (**HW · 2026-12-04**).
