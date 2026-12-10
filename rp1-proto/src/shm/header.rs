@@ -10,7 +10,7 @@ use crate::{
 };
 
 const MAGIC: [u8; 8] = *b"RP1SHM\0\0";
-const VERSION: u32 = 2;
+const VERSION: u32 = crate::wire::SHM_HEADER_VERSION;
 
 /// Unpublished header. Only [`Self::publish`] commits its even generation.
 pub struct HeaderInit {

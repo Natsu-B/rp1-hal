@@ -1,6 +1,6 @@
 //! Link-wake ABI, shared by NOTE, link SRAM and the SHM header.
 
-pub const ABI: u16 = 1;
+pub const ABI: u16 = crate::wire::LINK_WAKE_ABI;
 pub const LATCHED_WAKE: u32 = 1 << 0;
 pub const STARTUP_WAKE: u32 = 1 << 1;
 pub const CREDIT_WAKE: u32 = 1 << 2;

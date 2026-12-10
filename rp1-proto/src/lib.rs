@@ -8,6 +8,7 @@ pub mod safety;
 pub mod shm;
 pub mod status;
 pub mod wake;
+pub mod wire;
 pub use rp1_macros::Message;
 
 pub const SRAM_START: u32 = 0x2000_0000;

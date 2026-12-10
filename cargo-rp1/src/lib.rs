@@ -1174,7 +1174,7 @@ fn shm_regions<'a>(note: &Note<'a>) -> Result<Vec<note::ShmRegion<'a>>> {
 
 /// Link page bytes from the first address a region may take to the end of the last one.
 fn link_page_bytes(regions: &[note::ShmRegion<'_>]) -> u64 {
-    let start = rp1_proto::wake::mailbox::END as u64;
+    let start = rp1_proto::wire::LINK_PAGE_BASE as u64;
     regions
         .iter()
         .filter(|r| r.sram_len != 0)

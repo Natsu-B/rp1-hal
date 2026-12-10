@@ -17,7 +17,7 @@ pub const fn next_epoch(old: u32, abi: bool) -> u32 {
 /// `ABI_VALUE` once proc0 has initialized the words of this layout.
 pub const ABI: usize = 0x44;
 /// v3 added `PLAT_PCIE` and `PLAT_SCMI`.
-pub const ABI_VERSION: u16 = 3;
+pub const ABI_VERSION: u16 = crate::wire::STATUS_ABI_VERSION;
 pub const ABI_VALUE: u32 = abi_value(ABI_VERSION);
 const ABI_TAG: u16 = u16::from_le_bytes(*b"RL");
 /// The `ABI` word of `version` of this layout: `"RL"`, then the version as `u16` LE.

@@ -2,9 +2,9 @@
 use core::fmt;
 
 pub const MAGIC: &[u8; 8] = b"RP1NOTE\0";
-pub const ELF_TYPE: u32 = 0x5250_3103;
+pub const ELF_TYPE: u32 = crate::wire::NOTE_ELF_TYPE;
 /// Descriptor version for current firmware.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = crate::wire::NOTE_VERSION;
 pub const HEADER_LEN: usize = 32;
 pub const FIRMWARE: u16 = 1;
 pub const ENTRY: u16 = 2;
@@ -330,9 +330,9 @@ impl<'a> Note<'a> {
             .ok_or(Error::Missing { kind: SHM_AREA })?;
         let area = ShmArea::parse(area.value)?;
         let min = if wake_link.is_some() {
-            crate::wake::mailbox::END
+            crate::wire::REGION_START_WAKE
         } else {
-            crate::status::END
+            crate::wire::REGION_START_STATUS_ONLY
         };
         if usize::from(area.sram_end) < min {
             return Err(if wake_link.is_some() {
@@ -696,7 +696,7 @@ impl<'a> ShmRegion<'a> {
                 .checked_add(r.ddr_len)
                 .is_none_or(|e| e > crate::SHM_MAX)
             || (sram != 0
-                && (start < crate::status::END
+                && (start < crate::wire::REGION_START_STATUS_ONLY
                     || !start.is_multiple_of(64)
                     || end > crate::LINK_LEN
                     || (start < 0x18c0 && end > 0x17c0)))

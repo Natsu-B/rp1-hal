@@ -693,7 +693,7 @@ pub(crate) struct Endpoint<'a> {
 }
 
 pub const SCMI_OFFSET: usize = 0x17c0; // Existing scmi_linux.dtb shmem at SRAM + 0xd7c0.
-pub const SRAM_ALLOC_START: usize = rp1_proto::status::END;
+pub const SRAM_ALLOC_START: usize = rp1_proto::wire::REGION_START_STATUS_ONLY;
 pub const fn align(n: usize, a: usize) -> usize {
     (n + a - 1) & !(a - 1)
 }
@@ -1020,7 +1020,7 @@ impl Declaration {
     pub(crate) fn shm_layout(&self) -> Result<ShmLayout<'_>> {
         let mut ddr = rp1_proto::shm::HEADER_REGION_SIZE;
         let sram_start = if self.has_link_wake() {
-            rp1_proto::wake::mailbox::END
+            rp1_proto::wire::REGION_START_WAKE
         } else {
             SRAM_ALLOC_START
         };
