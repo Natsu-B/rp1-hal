@@ -1,0 +1,41 @@
+[package]
+name = "log-end"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# One variant per image; without a feature proc1 stops in thread mode inside its message.
+[features]
+# A proc1 SysTick handler panics while it preempts the holder.
+handler-panic = []
+# The holder's `Display` impl faults (UsageFault, `udf`).
+display-fault = []
+
+[[bin]]
+name = "log-end"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+# `logging::__in_log`: proc0's witness that its main code is inside the contested log call.
+rp1-hal = { path = "../../rp1-hal", features = ["test-hooks"] }
+rp1-rt = { path = "../../rp1-rt" }
+rp1-proto = { path = "../../rp1-proto" }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }
+
+# No link: Linux reads the status words read-only (`linux-status`).
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+# The survivor. SysTick beats and watches for its main code inside the log call.
+[package.metadata.rp1.proc0]
+systick = true
+
+# The holder. SysTick panics in the `handler-panic` variant.
+[package.metadata.rp1.proc1]
+systick = true

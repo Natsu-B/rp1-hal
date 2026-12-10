@@ -26,6 +26,14 @@ pub fn dropped() -> u32 {
     DROPPED.load(Ordering::Relaxed)
 }
 
+/// Whether this core's code is inside [`Logger::write`] (holding or taking the lock), for a
+/// lab witness read from a handler of this core (`lab/log-end`).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn __in_log() -> bool {
+    IN_LOG.load(Ordering::Relaxed)
+}
+
 /// Single-writer-per-word Peterson lock: all accesses compile to loads/stores, never RMW.
 #[repr(C)]
 pub struct Logger {

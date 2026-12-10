@@ -120,6 +120,9 @@ jobs:
           - { package: ring-lap, budget: ring-lap }
           - { package: ticket-rearm, budget: ticket-rearm }
           - { package: unobserved-hw, budget: unobserved-hw }
+          - { package: log-end }
+          - { package: log-end, name: handler-panic, features: --features handler-panic }
+          - { package: log-end, name: display-fault, features: --features display-fault }
           - { package: safe-outputs, hot_exits: '2' }
           - { package: safe-outputs, name: end-owner-panic, features: --features end-owner-panic, hot_exits: '2' }
           - { package: safe-outputs, name: end-owner-fault, features: --features end-owner-fault, hot_exits: '2' }

@@ -22,6 +22,7 @@ const HOOKS: &[(&str, &str)] = &[
     ("rp1-hal/src/platform.rs", "fn __prepare_before_link"),
     ("rp1-hal/src/dma/irq.rs", "fn __on_interrupt_observed"),
     ("rp1-hal/src/safety.rs", "mod probe"),
+    ("rp1-hal/src/logging.rs", "fn __in_log"),
     ("rp1-rt/src/status.rs", "fn __record_stop_before_park"),
     ("rp1-build/src/lib.rs", "fn __configure_delivery_fixture"),
 ];
