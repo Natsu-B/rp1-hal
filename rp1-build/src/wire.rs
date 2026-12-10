@@ -149,7 +149,7 @@ pub(crate) fn descriptor_with_layout(
     }
     tlv(
         &mut out,
-        rp1_proto::note::SAFETY,
+        rp1_proto::note::SAFETY_OUTPUTS,
         false,
         &[u8::from(d.safety.is_some())],
     );

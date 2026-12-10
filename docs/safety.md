@@ -153,7 +153,7 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 
 監視と backstop の handler は `#[rp1_rt::resident(isram)]`、表と出力の行は名前つきの `#[rp1_rt::resident(shared)]` static（`TABLE`、`OUTPUTS`）、
 語は `#[resident(shared)]`、各 core の状態は `#[resident]`（DSRAM）。gate・Watcher の関数は `#[inline(always)]` で handler に入る。
-`cargo rp1 check` と `cargo rp1 build`（最後の link の後）が、NOTE の SAFETY レコードが安全出力を宣言する像すべてで調べる（STATIC）:
+`cargo rp1 check` と `cargo rp1 build`（最後の link の後）が、NOTE の SAFETY_OUTPUTS レコードが安全出力を宣言する像すべてで調べる（STATIC）:
 2 つの SysTick ベクタが入れる監視と backstop の handler が全体として常駐 ISRAM にあり、そこと単独の関数として残った core 終了の hook（`__rp1_safety_end`）から
 直接の分岐（番地で辿る。thunk は本体を確かめる）で届く関数の全体が常駐部にあること。無ければ失敗する。
 いま常駐部の外にある関数も ISRAM などから正しく実行されるが、常駐部の外にあることは再読み込みの設計（C-1）の前提を破る。

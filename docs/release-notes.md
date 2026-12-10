@@ -10,12 +10,14 @@ STATIC
   cannot be read this way keeps that fallback. Assumption: the index stays within the table
   as the compiler lays it out (docs/build.md). Host tests; no hardware run.
 
-- **STATIC.** Breaking: rp1-build writes a non-critical NOTE record SAFETY (0x27, one byte:
-  1 when the declaration has safety outputs, else 0) into every image; NOTE version stays 3
-  and readers that do not know the record skip it. `cargo rp1 check` and `cargo rp1 build`
+- **STATIC.** Breaking: rp1-build writes a non-critical NOTE record SAFETY_OUTPUTS (0x27, one
+  byte: 1 when the declaration has safety outputs, else 0) into every image; NOTE version stays
+  3 and readers that do not know the record skip it. `cargo rp1 check` and `cargo rp1 build`
   reject an image without the record (built by an older rp1-build) and ask for a rebuild, so
-  use cargo-rp1 and rp1-build from the same rp1-hal revision. The loaded image does not change
-  (`.note.rp1` is not loaded).
+  use cargo-rp1 and rp1-build from the same rp1-hal revision. Images with a link embed the
+  NOTE's SHA-256 for the startup check, so their loaded constants change (as with any NOTE
+  change); images without a link are unchanged outside `.note.rp1`. The record is not the
+  design's planned lease record (0x31).
 
 - **STATIC.** `cargo rp1 check` and `cargo rp1 build` (after the final link) fail an image
   whose NOTE declares safety outputs when the resident path of its two SysTick handlers is

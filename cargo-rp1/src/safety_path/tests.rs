@@ -167,6 +167,47 @@ fn a_thunk_is_checked_and_followed() {
     assert!(e.contains("is not a movw/movt/bx ip thunk"), "{e}");
 }
 
+/// A thunk is entered at its start only, and a sized symbol over the same bytes is refused: it
+/// would hide the thunk's jump from the walk.
+#[test]
+fn a_thunk_hidden_or_entered_inside_is_refused() {
+    let mut f = roots();
+    f.push(function(
+        0x1000_0200,
+        0x1000_020c,
+        "__Thumbv7ABSLongThunk_gate",
+    ));
+    f.push(function(0x2000_0100, 0x2000_0110, "gate"));
+    f.push(function(0x2000_0200, 0x2000_0210, "tail"));
+    let thunk = "10000200 <__Thumbv7ABSLongThunk_gate>:
+10000200:\tmovw\tip, #257\t@ 0x101
+10000204:\tmovt\tip, #8192\t@ 0x2000
+10000208:\tbx\tip
+";
+    let text = format!(
+        "{}{thunk}",
+        ROOTS.replace(
+            "bl\t20000100 <gate>",
+            "bl\t10000200 <__Thumbv7ABSLongThunk_gate>"
+        )
+    );
+    // A competing symbol that sorts first at the same address.
+    let mut hidden = f.clone();
+    hidden.push(function(0x1000_0200, 0x1000_020c, "_RNvCs_alias"));
+    let e = error(&image(&hidden, &text));
+    assert!(
+        e.contains("0x10000000: bl to 0x10000200, where thunk __Thumbv7ABSLongThunk_gate overlaps _RNvCs_alias"),
+        "{e}"
+    );
+    // A branch into the middle of the thunk.
+    let inside = text.replace("bl\t10000200 <", "bl\t10000204 <");
+    let e = error(&image(&f, &inside));
+    assert!(
+        e.contains("0x10000204, inside thunk __Thumbv7ABSLongThunk_gate"),
+        "{e}"
+    );
+}
+
 #[test]
 fn the_terminal_hook_is_a_root_when_it_is_a_function() {
     let mut f = roots();

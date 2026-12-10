@@ -1,5 +1,5 @@
 //! The resident path of the safety outputs (design §3.9 C-1): in an image whose NOTE declares
-//! safety outputs (SAFETY record), the monitor's and the backstop's SysTick handlers, the
+//! safety outputs (SAFETY_OUTPUTS record), the monitor's and the backstop's SysTick handlers, the
 //! terminal hook `__rp1_safety_end` when it is a function of its own, and every function they
 //! reach by direct branches lie in the resident part.
 //!
@@ -63,11 +63,33 @@ pub fn walk(image: &Image<'_>) -> Walk {
     let mut functions = image.functions.clone();
     functions.sort();
     functions.dedup();
-    // The first function containing an address, in (start, end, name) order.
-    let function_at = |address: u32| {
-        functions
+    let thunk = |f: &Function| THUNK_PREFIXES.iter().any(|p| f.name.starts_with(p));
+    // The function a branch to `address` enters: the first containing it, in (start, end, name)
+    // order. A linker thunk is entered only at its start, and a thunk that shares bytes with
+    // another sized symbol is refused rather than walked under either name.
+    let function_at = |address: u32| -> std::result::Result<&Function, String> {
+        let mut containing = functions
             .iter()
-            .find(|f| f.start <= address && address < f.end)
+            .filter(|f| f.start <= address && address < f.end);
+        let first = containing
+            .clone()
+            .next()
+            .ok_or_else(|| format!("0x{address:08x}, which is in no sized function"))?;
+        if let Some(t) = containing.clone().find(|f| thunk(f)) {
+            if let Some(other) = containing.find(|f| *f != t) {
+                return Err(format!(
+                    "0x{address:08x}, where thunk {} overlaps {}",
+                    t.name, other.name
+                ));
+            }
+            if address != t.start {
+                return Err(format!(
+                    "0x{address:08x}, inside thunk {} (at 0x{:08x})",
+                    t.name, t.start
+                ));
+            }
+        }
+        Ok(first)
     };
     let named = |name: &str| functions.iter().find(|f| f.name == name);
     let ranges = [image.resident_isram.clone(), image.resident_text.clone()];
@@ -134,18 +156,17 @@ pub fn walk(image: &Image<'_>) -> Walk {
         let (start, end) = (f.start, f.end);
         walk.reached.insert(start, f.clone());
         let code = body(&f);
-        if THUNK_PREFIXES.iter().any(|p| f.name.starts_with(p)) {
+        if thunk(&f) {
             match thunk_target(&code) {
                 None => walk.errors.push(format!(
                     "{} at 0x{start:08x} is not a movw/movt/bx ip thunk",
                     f.name
                 )),
                 Some(target) => match function_at(target) {
-                    Some(callee) => enqueue(start, callee, &mut queue),
-                    None => walk.errors.push(format!(
-                        "0x{start:08x}: {} jumps to 0x{target:08x}, which is in no sized function",
-                        f.name
-                    )),
+                    Ok(callee) => enqueue(start, callee, &mut queue),
+                    Err(e) => walk
+                        .errors
+                        .push(format!("0x{start:08x}: {} jumps to {e}", f.name)),
                 },
             }
             continue;
@@ -164,10 +185,8 @@ pub fn walk(image: &Image<'_>) -> Walk {
                 continue;
             }
             match function_at(target) {
-                Some(callee) => enqueue(start, callee, &mut queue),
-                None => walk.errors.push(format!(
-                    "0x{at:08x}: {op} to 0x{target:08x}, which is in no sized function"
-                )),
+                Ok(callee) => enqueue(start, callee, &mut queue),
+                Err(e) => walk.errors.push(format!("0x{at:08x}: {op} to {e}")),
             }
         }
     }
@@ -196,7 +215,7 @@ pub fn walk(image: &Image<'_>) -> Walk {
     walk
 }
 
-/// The check `cargo rp1 check` applies: `declared` is the NOTE's SAFETY record. Returns how many
+/// The check `cargo rp1 check` applies: `declared` is the NOTE's SAFETY_OUTPUTS record. Returns how many
 /// functions the walk reached (`None` without safety outputs).
 pub fn check(declared: bool, image: Option<&Image<'_>>) -> Result<Option<usize>> {
     let names = |image: &Image<'_>| image.functions.iter().any(|f| f.name == TERMINAL_HOOK);

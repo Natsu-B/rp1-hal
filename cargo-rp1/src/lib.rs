@@ -497,14 +497,14 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
     })
 }
 
-/// Whether the NOTE declares safety outputs (its SAFETY record, which rp1-build writes into
+/// Whether the NOTE declares safety outputs (its SAFETY_OUTPUTS record, which rp1-build writes into
 /// every image). A NOTE without the record comes from an older rp1-build.
 fn declared_safety(note: &Note<'_>) -> Result<bool> {
-    let record = note.get(note::SAFETY).ok_or(
-        "the NOTE has no SAFETY record: the image was built by an rp1-build older than this \
+    let record = note.get(note::SAFETY_OUTPUTS).ok_or(
+        "the NOTE has no SAFETY_OUTPUTS record: the image was built by an rp1-build older than this \
          cargo-rp1; rebuild it with the rp1-build of the same rp1-hal revision",
     )?;
-    note::safety(record.value).map_err(|e| format!("note parse: {e:?}").into())
+    note::safety_outputs(record.value).map_err(|e| format!("note parse: {e:?}").into())
 }
 
 /// `services scmi=proc1 declared_priority=6 relay=io_bank1.0`: the serving core, the priority
@@ -3394,7 +3394,7 @@ mod tests {
         out
     }
 
-    /// rp1-build writes one SAFETY record into every NOTE; a reader that does not know the kind
+    /// rp1-build writes one SAFETY_OUTPUTS record into every NOTE; a reader that does not know the kind
     /// skips it, and cargo-rp1 refuses a missing, repeated or malformed one.
     #[test]
     fn the_safety_record() {
@@ -3407,7 +3407,7 @@ mod tests {
         assert!(!declared_safety(&Note::parse(&plain).unwrap()).unwrap());
         let with = |value: Vec<u8>| {
             rewrite_records(&plain, |kind, flags, v| {
-                let value = if kind == note::SAFETY {
+                let value = if kind == note::SAFETY_OUTPUTS {
                     value.clone()
                 } else {
                     v.to_vec()
@@ -3419,7 +3419,11 @@ mod tests {
         // A reader that does not know the kind: a non-critical unknown record is skipped.
         let unknown = rewrite_records(&plain, |kind, flags, v| {
             vec![(
-                if kind == note::SAFETY { 0x7e } else { kind },
+                if kind == note::SAFETY_OUTPUTS {
+                    0x7e
+                } else {
+                    kind
+                },
                 flags,
                 v.to_vec(),
             )]
@@ -3427,12 +3431,12 @@ mod tests {
         let parsed = Note::parse(&unknown).unwrap();
         let error = declared_safety(&parsed).unwrap_err().to_string();
         assert!(
-            error.contains("no SAFETY record") && error.contains("rebuild"),
+            error.contains("no SAFETY_OUTPUTS record") && error.contains("rebuild"),
             "{error}"
         );
         // Without the record (an older rp1-build).
         let missing = rewrite_records(&plain, |kind, flags, v| {
-            if kind == note::SAFETY {
+            if kind == note::SAFETY_OUTPUTS {
                 vec![]
             } else {
                 vec![(kind, flags, v.to_vec())]
@@ -3441,30 +3445,40 @@ mod tests {
         assert!(declared_safety(&Note::parse(&missing).unwrap()).is_err());
         // Repeated, wrong length, value above 1, critical.
         let twice = rewrite_records(&plain, |kind, flags, v| {
-            let n = if kind == note::SAFETY { 2 } else { 1 };
+            let n = if kind == note::SAFETY_OUTPUTS { 2 } else { 1 };
             vec![(kind, flags, v.to_vec()); n]
         });
         assert_eq!(
             Note::parse(&twice).err(),
-            Some(note::Error::Duplicate { kind: note::SAFETY })
+            Some(note::Error::Duplicate {
+                kind: note::SAFETY_OUTPUTS
+            })
         );
         for bad in [vec![], vec![0, 0], vec![2]] {
             assert_eq!(
                 Note::parse(&with(bad.clone())).err(),
-                Some(note::Error::Record { kind: note::SAFETY }),
+                Some(note::Error::Record {
+                    kind: note::SAFETY_OUTPUTS
+                }),
                 "{bad:?}"
             );
         }
         let critical = rewrite_records(&plain, |kind, flags, v| {
             vec![(
                 kind,
-                if kind == note::SAFETY { 1 } else { flags },
+                if kind == note::SAFETY_OUTPUTS {
+                    1
+                } else {
+                    flags
+                },
                 v.to_vec(),
             )]
         });
         assert_eq!(
             Note::parse(&critical).err(),
-            Some(note::Error::Record { kind: note::SAFETY })
+            Some(note::Error::Record {
+                kind: note::SAFETY_OUTPUTS
+            })
         );
     }
 
