@@ -120,22 +120,30 @@ fn proc0_terminal() -> Option<(rp1_proto::status::CoreState, u32)> {
     rp1_rt::status::terminal(0).map(|terminal| (terminal.state, terminal.reason))
 }
 
-/// After an attempt that found the startup pending: `Ok(false)` to keep waiting, `Ok(true)` to
-/// attempt again now (proc0 published Ready before it stopped), or the error that ends the
-/// open. Proc0 may commit a startup result and then stop between the attempt and the terminal
-/// check, so the status is read once more after a terminal state is seen: Ready or a rejection
-/// found there wins over `Proc0Down`.
+/// What an open does after an attempt that found the startup pending.
+enum PendingOpen {
+    /// Proc0 is running: wait for its next event.
+    WaitForEvent,
+    /// Proc0 published Ready before it stopped: attempt again now.
+    RetryNow,
+}
+
+/// After an attempt that found the startup pending: how to continue, or the error that ends
+/// the open.
 fn after_pending(
     terminal: impl FnOnce() -> Option<(rp1_proto::status::CoreState, u32)>,
     status: impl FnOnce() -> u32,
-) -> Result<bool, OpenUntilError> {
+) -> Result<PendingOpen, OpenUntilError> {
     let Some((state, reason)) = terminal() else {
-        return Ok(false);
+        return Ok(PendingOpen::WaitForEvent);
     };
+    // Proc0 may commit a startup result and then stop between the attempt and the terminal
+    // check, so the status is read once more after a terminal state is seen: Ready or a
+    // rejection found there wins over `Proc0Down`.
     barrier();
     let word = status();
     if word == link::SHM_READY {
-        return Ok(true);
+        return Ok(PendingOpen::RetryNow);
     }
     if let Some(rejected) = StartupError::from_status(word) {
         return Err(OpenUntilError::Open(OpenError::Rejected(rejected)));
@@ -159,8 +167,8 @@ pub fn open<I, T>(
 }
 
 /// The loop of [`open`]: one attempt, then the terminal check ([`after_pending`]), then
-/// sleep. It returns the endpoints straight from `try_open`; wrapping them in further
-/// `Option`/`Result` layers kept several copies of the whole link struct in the caller's frame.
+/// sleep. Return the endpoints directly to avoid extra copies of the link struct on the
+/// caller's stack.
 fn open_sleeping<I, T>(
     mut init: I,
     mut try_open: impl FnMut(I) -> Result<T, OpenError<I>>,
@@ -173,11 +181,11 @@ fn open_sleeping<I, T>(
             Ok(endpoints) => return Ok(endpoints),
             Err(error) => init = pending(error)?,
         }
-        if after_pending(&mut terminal, &mut status)? {
-            continue;
+        match after_pending(&mut terminal, &mut status)? {
+            PendingOpen::RetryNow => continue,
+            // WFE also consumes a retained event published after the probe.
+            PendingOpen::WaitForEvent => sleep(),
         }
-        // WFE also consumes a retained event published after the probe.
-        sleep();
     }
 }
 
@@ -200,8 +208,8 @@ fn startup_open_probe<I, T>(
         };
         init = Some(token);
         match after_pending(&mut terminal, &mut status) {
-            Ok(true) => continue,
-            Ok(false) => return None,
+            Ok(PendingOpen::RetryNow) => continue,
+            Ok(PendingOpen::WaitForEvent) => return None,
             Err(error) => return Some(Err(error)),
         }
     }
