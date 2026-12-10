@@ -73,7 +73,8 @@ and first low sample from the stimulus time:
   UNDECIDED: the forced high is not told from the PWM's); bound S + M + W + SLACK; CTRL FORCEd
   safe; record Blocked, PinAudit, GPIO12, CTRL.
 - end: drop: as trip without the high phase, code DROPPED (0xffff). stop: bound W + SLACK from
-  the owner's last TIMER read before `status::stop`, proc1 Stopped with 0x5b, the arm Blocked.
+  the owner's last TIMER read before `status::stop`, proc1 Stopped with 0x5b, the arm Blocked,
+  the record Conditions with no pin and no code.
 - final: both pins on the gate's safe-low words (CTRL OUTOVER = 2, OEOVER = 3; PAD as released,
   OD clear), the gate Blocked, GPIO22 and GPIO23 low in every sample of 10 ms with no gap above
   GAP_US.
@@ -822,6 +823,10 @@ def end_row(rec, clean, safe):
             fail(f"{where}: proc1 {rec['stop_state']} reason {rec['stop_reason']}, want Some(Stopped) {TRIP_CODE}")
         if rec["blocked"] != "1" or rec["trip_arm"] != rec["arm"]:
             fail(f"{where}: the monitor did not block the arm")
+        # A core's end is recorded as Conditions; the ended core is its status word.
+        if (rec["reason"], rec["pin"], rec["register"], rec["code"]) != ("Conditions", "none", "none", "none"):
+            fail(f"{where}: record reason={rec['reason']} pin={rec['pin']} register={rec['register']} "
+                 f"code={rec['code']}, want Conditions without pin or code")
     return latency, rec.int("pwm_low_us") if rec.flag("pwm_low") else None, attribution(rec)
 
 

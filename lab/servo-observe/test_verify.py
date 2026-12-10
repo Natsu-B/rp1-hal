@@ -252,7 +252,7 @@ def audit(rep, arm, **kw):
 
 def end(kind, arm):
     stop = " stop_state=Some(Stopped) stop_reason=91" if kind == "stop" else ""
-    rec = record(arm, code="65535") if kind == "drop" else record(arm, reason="Terminal", core="none", code="none")
+    rec = record(arm, code="65535") if kind == "drop" else record(arm, reason="Conditions", core="none", code="none")
     return (f"SOBS_END kind={kind} " + ARMED.format(arm=arm) + " ready=1 issued=1 acked=1 owner_armed=1 rise_seen=0 "
             f"rise_to_call_us=0 owner_tick=0 " + WATCH.format(high=1, low=3, pwm=4, to=1003) + stop + " " + rec + "\n"
             + cleanup("end", 0))
@@ -386,6 +386,13 @@ class Trips(unittest.TestCase):
         self.assertEqual(self.result(bad, "end")[0], "FAIL")
         bad = trips("stop").replace("stop_reason=91", "stop_reason=0")
         self.assertEqual(self.result(bad, "end", "trips-stop")[0], "FAIL")
+        # The stop row's record: Conditions with no pin; the earlier PinAudit on EN fails.
+        self.assertEqual(self.result(trips("stop"), "end", "trips-stop")[0], "PASS")
+        for old, new in (("reason=Conditions", "reason=PinAudit"),
+                         ("pin=none register=none\nSOBS_CLEANUP row=end", "pin=13 register=Ctrl\nSOBS_CLEANUP row=end")):
+            got = self.result(trips("stop").replace(old, new), "end", "trips-stop")
+            self.assertEqual(got[0], "FAIL", (new, got))
+            self.assertIn("want Conditions", got[1])
 
     def test_final_state(self):
         self.assertEqual(self.result(trips(end_line=END_TRIPS.replace("ctrl12=0x0000e000", "ctrl12=0x00000000")), "final")[0], "FAIL")

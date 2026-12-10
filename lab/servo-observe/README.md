@@ -107,7 +107,7 @@ with TIMER (1 µs). Every row:
 | trip ×20 | the owner waits for a GPIO22 rising edge and calls `trip(0x5b)` within the high phase | EN fell after a witnessed high, its first low sample ≤ W + SLACK after the call's TIMER read; Blocked with Latch and code 0x5b from core 1 |
 | audit ×20 | proc0 writes GPIO12's CTRL once with OUTOVER = 3 (output high) and OEOVER = 3 and reads it back | the forced high told from the PWM's (below), EN's first low sample ≤ S + M + W + SLACK after the write, CTRL rewritten to the safe word, Blocked with PinAudit on GPIO12, register CTRL |
 | end, drop (`trips`) | the owner drops its `Safe` | as trip, with the code 0xffff (DROPPED) |
-| end, stop (`trips-stop`) | the owner calls `status::stop(0x5b)` | EN's first low sample ≤ W + SLACK after the owner's last TIMER read; proc1 Stopped with 0x5b; the arm Blocked |
+| end, stop (`trips-stop`) | the owner calls `status::stop(0x5b)` | EN's first low sample ≤ W + SLACK after the owner's last TIMER read; proc1 Stopped with 0x5b; the arm Blocked with Conditions, no pin and no code |
 | final | — | both pins on the safe-low words, the gate Blocked, GPIO22 and GPIO23 low in every sample of 10 ms |
 
 For every stimulus row: EN must have been seen high before it fell; a sampling gap that
@@ -187,8 +187,13 @@ S1b, is not implemented).
   the monitor recorded PinAudit, GPIO12, CTRL. The values cluster, so these rows sampled one
   position of the write within the monitor's 1 ms tick, not the worst case.
 - The `end-stop` record below was the same in this run.
-- In the `end-stop` image the monitor's record after the owner's `status::stop` is
-  `PinAudit`, GPIO13, CTRL, not the core's end: proc1's status word shows Stopped with 0x5b. The
-  owner's end FORCEs the pins while the gate is still Armed, and the monitor's next tick finds
-  the safe words where it expects the RUN words before it acts on the stopped core. The
-  verifier does not judge the record's reason for this row.
+- In that run's `end-stop` image the monitor's record after the owner's `status::stop` was
+  `PinAudit`, GPIO13, CTRL, not the core's end: proc1's status word showed Stopped with 0x5b.
+  The owner's end FORCEs the pins while the gate is still Armed, and that monitor's next tick
+  found the safe words where it expected the RUN words. The monitor now accepts a pin's safe
+  CTRL word while a core it sampled is not Running, so the verifier requires `Conditions` with
+  no pin and no code for this row; that run's record would now FAIL.
+- A one-tick race remains (docs/safety.md): if the monitor read proc1's state as Running just
+  before the owner's end and FORCE, that tick records `PinAudit` on a clean stop. The record
+  cannot tell this from a foreign write, so the verifier judges it FAIL, not UNDECIDED; it
+  should be rare, and a repeat of the row tells it from a real fault.
