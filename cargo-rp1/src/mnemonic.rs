@@ -30,8 +30,8 @@ const BASES: &[&str] = &[
     "pli", "pop", "push", "stm", "stmdb", "stmea", "stmfd", "stmia", "str", "strb", "strbt",
     "strd", "strex", "strexb", "strexd", "strexh", "strh", "strht", "strt", //
     // System.
-    "bkpt", "clrex", "cpsid", "cpsie", "dmb", "dsb", "isb", "mrs", "msr", "nop", "sev", "svc",
-    "udf", "wfe", "wfi", "yield",
+    "bkpt", "clrex", "cpsid", "cpsie", "dbg", "dmb", "dsb", "isb", "mrs", "msr", "nop", "sev",
+    "svc", "udf", "wfe", "wfi", "yield",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

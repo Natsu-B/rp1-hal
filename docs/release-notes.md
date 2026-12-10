@@ -3,14 +3,16 @@
 STATIC
 
 - **STATIC.** The exclusive-instruction check of `cargo rp1 check` models `it` (writes no
-  register), `clz` (writes its destination) and conditional instructions without write-back
-  (forget only what their unconditional form writes; before, any of these forgot every
+  register), `clz` (writes its destination) and modelled conditional instructions without
+  write-back (forget only what their unconditional form writes; before, any of these forgot every
   register). Unmodelled instructions and write-back still forget every register. The check no
   longer assumes that a callee keeps r4–r11 and sp: after every `bl` or `blx`, run or not,
   nothing is known (machine outliner helpers at opt-level "z" write r5 and r6, and a veneer, a
-  register call or a wrapper does not show its callee). It refuses an IT block whose
-  instructions are printed without a condition and an exclusive-looking mnemonic that is not one
-  of the eight exclusives. Host tests; no hardware run.
+  register call or a wrapper does not show its callee). Both the check of an image and of a
+  listing refuse an IT block whose instructions are printed without a condition (`bkpt`, which
+  runs whatever the condition, is accepted and not modelled), a `bl` or `blx` whose target is
+  inside a function rather than at its entry, and an exclusive-looking mnemonic that is not one
+  of the eight exclusives. `dbg` is decoded with its condition. Host tests; no hardware run.
 
 - **STATIC.** Fix: an end of a core while Armed (`status::stop`, panic, fault) forces the
   pins itself, and the monitor's next tick recorded that as `Reason::PinAudit` on the first

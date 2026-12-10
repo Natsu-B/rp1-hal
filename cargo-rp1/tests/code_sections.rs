@@ -473,6 +473,50 @@ fn a_budget_checks_the_firmware_note_identity() {
     assert!(error.to_string().contains("NOTE declaration SHA-256"));
 }
 
+/// The predicated move makes r5 private only when it runs.
+const PREDICATED: &str = "
+    .section .text.predicated,\"ax\",%progbits
+    .global predicated
+    .type predicated,%function
+    .thumb_func
+predicated:
+    movw r6, #0x20d8
+    movt r6, #0x1000
+    ldr r5, [r0]
+    cmp r0, #0
+    it ne
+    movne r5, r6
+    ldrex r1, [r5]
+    bx lr
+    .size predicated, . - predicated
+";
+
+/// The check of an image refuses a listing that prints an IT slot without its condition, as
+/// the text check does: read as unconditional, the move would prove the exclusive.
+#[test]
+fn the_image_check_refuses_an_it_slot_without_a_condition() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let elf = link(dir.path(), &format!("{LEAF}{PREDICATED}"), DIGEST);
+    let error = check(&elf).unwrap_err().to_string();
+    assert!(error.contains("exclusive at"), "{error}");
+    // A disassembler that drops the condition of the IT slot.
+    let objdump = dir.path().join("objdump");
+    fs::write(
+        &objdump,
+        "#!/bin/sh\narm-none-eabi-objdump \"$@\" | sed 's/\\tmovne\\t/\\tmov\\t/'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&objdump, fs::Permissions::from_mode(0o755)).unwrap();
+    let bytes = fs::read(&elf).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    let error = cargo_rp1::check_instructions(&file, &objdump, 0x2000_b000, false)
+        .map(|(exclusives, _, _)| exclusives)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("IT block at"), "{error}");
+}
+
 #[test]
 fn alignment_fill_is_not_a_call() {
     // lld fills with 0xd4d4, which reads as `bmi` to 84 bytes before it.

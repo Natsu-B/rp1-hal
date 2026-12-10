@@ -684,8 +684,7 @@ pub fn check_instructions(
     // page): a raw pointer there lands on whatever the next build places there.
     check_raw_scratch(&text, read_literal, image_end..rp1_proto::IMAGE_END)?;
     let program = Program::new(&text);
-    let flows = flow_analysis(&program, &mapping_symbols(file), read_literal);
-    let exclusives = exclusives(&program, &flows.states)?;
+    let exclusives = prove_exclusives(&program, &mapping_symbols(file), read_literal)?;
     let hot = hot_exits::analyse(
         &program,
         &function_symbols(file)?,
@@ -1686,7 +1685,8 @@ enum Effect {
     /// A call (`bl`, `blx`), run or not. Nothing tells what the callee writes: an outlined helper
     /// (opt-level "z"), a veneer, a register target or a wrapper that branches on may write any
     /// register, callee-saved ones and sp included. The state is unchanged; the proof forgets
-    /// every value and bound, [`scan_constants`], which proves nothing, assumes AAPCS.
+    /// every value and bound. [`scan_constants`] assumes AAPCS: a heuristic that can miss as
+    /// well as over-report, and never supplies the exclusive proof.
     Call,
 }
 
@@ -2236,15 +2236,51 @@ fn check_exclusives_mapped(
     mapping: &hot_exits::Mapping,
     read_word: impl Fn(u32) -> Option<u32>,
 ) -> Result<usize> {
-    let program = Program::new(text);
-    it_slots_are_predicated(&program)?;
-    exclusives(&program, &known_values(&program, mapping, read_word))
+    prove_exclusives(&Program::new(text), mapping, read_word)
+}
+
+/// The exclusive check of both [`check_exclusives`] and [`check_instructions`]: the listing
+/// must fit the analysis's model, then every exclusive must be proven private.
+fn prove_exclusives(
+    program: &Program,
+    mapping: &hot_exits::Mapping,
+    read_word: impl Fn(u32) -> Option<u32>,
+) -> Result<usize> {
+    it_slots_are_predicated(program)?;
+    calls_enter_functions(program)?;
+    exclusives(program, &known_values(program, mapping, read_word))
+}
+
+/// A call names the entry of a function. The analysis enters a function only at its entry, with
+/// nothing known; a call into the middle of one would reach those instructions on a path the
+/// analysis does not follow. A target outside the listing is not analysed.
+fn calls_enter_functions(program: &Program) -> Result<()> {
+    for ins in &program.instructions {
+        if !matches!(mnemonic::decode(&ins.op).base, "bl" | "blx") {
+            continue;
+        }
+        let Some(target) = target(&ins.args) else {
+            continue;
+        };
+        if let Some(&j) = program.by_address.get(&target)
+            && !program.is_entry(j)
+        {
+            return Err(format!(
+                "call at 0x{:08x} ({} {}) enters 0x{target:08x}, which is not a function entry",
+                ins.address, ins.op, ins.args
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Every instruction in an IT block must be printed with its condition: the analysis reads
-/// whether an instruction may be skipped from its suffix alone. GNU objdump prints it; a
-/// listing that does not (another disassembler, or an IT block it lost track of) is refused
-/// rather than read as unconditional.
+/// whether an instruction may be skipped from its suffix alone. GNU objdump prints it on every
+/// instruction that the IT block makes conditional; `bkpt`, which runs whatever the condition,
+/// it prints without one, and the analysis does not model it. Any other slot without a
+/// condition (another disassembler, or an IT block it lost track of) is refused rather than read
+/// as unconditional.
 fn it_slots_are_predicated(program: &Program) -> Result<()> {
     let instructions = &program.instructions;
     for (i, ins) in instructions.iter().enumerate() {
@@ -2255,7 +2291,9 @@ fn it_slots_are_predicated(program: &Program) -> Result<()> {
         // `it` guards one instruction, each further `t` or `e` one more.
         for slot in i + 1..i + op.len() {
             match instructions.get(slot) {
-                Some(next) if mnemonic::decode(&next.op).is_conditional() => {}
+                Some(next)
+                    if mnemonic::decode(&next.op).is_conditional()
+                        || mnemonic::decode(&next.op).base == "bkpt" => {}
                 next => {
                     return Err(format!(
                         "IT block at 0x{:08x} ({} {}): {} is not printed with a condition",
@@ -2936,6 +2974,101 @@ mod tests {
                 .to_string();
             assert!(error.contains("IT block at 0x00001008"), "{error}");
         }
+    }
+
+    /// A call into the middle of a function reaches its instructions on a path the analysis
+    /// does not follow: refused. A call to an entry, or to code outside the listing, is not.
+    #[test]
+    fn a_call_into_a_function_is_refused() {
+        let text = "00001000 <f>:
+1000: movw r5, #0x20d8
+1004: movt r5, #0x1000
+1008: ldrex r0, [r5, #4]
+100c: bx lr
+00002000 <g>:
+2000: bl 1000 <f>
+2004: bl 3000 <elsewhere>
+2008: bx lr";
+        assert_eq!(check_exclusives(text, |_| None).unwrap(), 1);
+        for interior in ["bl 1008 <f+0x8>", "blx 1008 <f+0x8>", "bl 1008"] {
+            let error = check_exclusives(&text.replace("bl 1000 <f>", interior), |_| None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("call at 0x00002000"), "{interior}: {error}");
+        }
+    }
+
+    /// A call forgets bounds as well as values: an index bound set before the call no longer
+    /// bounds the switch after it, which then reaches the exclusive without the address.
+    #[test]
+    fn a_call_forgets_the_bound_of_a_switch_index() {
+        let text = "00001000 <f>:
+1000: cmp r5, #1
+1002: bhi 1024
+1004: bl 2000 <helper>
+1008: movw r1, #0x2000
+100c: movt r1, #0x1000
+1010: addw r4, pc, #8
+1014: add.w r4, r4, r5, lsl #2
+1018: mov pc, r4
+101a: nop
+101c: b.w 1030
+1020: b.w 102c
+1024: movw r1, #0x2000
+1028: movt r1, #0x1000
+102c: ldrex r0, [r1]
+1030: bx lr
+00002000 <helper>:
+2000: bx lr";
+        // Without the call the bound holds and both entries are proven.
+        let no_call = text.replace("1004: bl 2000 <helper>", "1004: nop.w");
+        assert_eq!(check_exclusives(&no_call, |_| None).unwrap(), 1);
+        let error = check_exclusives(text, |_| None).unwrap_err().to_string();
+        assert!(error.contains("exclusive at 0x0000102c"), "{error}");
+    }
+
+    /// Only the IT family is read as IT; another `it*` spelling is not modelled and forgets
+    /// every register.
+    #[test]
+    fn only_the_it_family_writes_nothing() {
+        let text = "00001000 <f>:
+1000: movw r5, #0x20d8
+1004: movt r5, #0x1000
+1008: it ne
+100a: movne r0, #1
+100c: ldrex r2, [r5, #4]
+1010: bx lr";
+        assert_eq!(check_exclusives(text, |_| None).unwrap(), 1);
+        let unfamiliar = text.replace("1008: it ne\n100a: movne r0, #1", "1008: itx ne");
+        let error = check_exclusives(&unfamiliar, |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exclusive at 0x0000100c"), "{error}");
+    }
+
+    /// `bkpt` runs whatever the IT condition and GNU objdump prints it without one: an IT slot
+    /// that holds it is accepted, and it is not modelled. `dbg` takes a condition.
+    #[test]
+    fn the_unconditional_it_slot_spellings() {
+        let text = "00001000 <f>:
+1000: movw r5, #0x20d8
+1004: movt r5, #0x1000
+1008: itt ne
+100a: movne r0, #1
+100c: dbgne #0
+1010: ldrex r2, [r5, #4]
+1014: bx lr";
+        assert_eq!(mnemonic::decode("dbgne").condition, Some("ne"));
+        // `dbg` is not modelled: it forgets every register.
+        let error = check_exclusives(text, |_| None).unwrap_err().to_string();
+        assert!(error.contains("exclusive at 0x00001010"), "{error}");
+        let bkpt = text.replace("100c: dbgne #0", "100c: bkpt 0x0000");
+        let error = check_exclusives(&bkpt, |_| None).unwrap_err().to_string();
+        assert!(error.contains("exclusive at 0x00001010"), "{error}");
+        let error = check_exclusives(&text.replace("dbgne", "dbg"), |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("IT block at 0x00001008"), "{error}");
     }
 
     /// An exclusive-looking mnemonic that is not one of the eight exclusives is refused, not
