@@ -99,9 +99,9 @@ impl Profile {
             Self::publish_request(page, request, offered, &doorbell)?;
             wait_startup(listener, end, result)
         })();
-        // A result that identified the session as gone leaves the ticket alone.
+        // A result that invalidates the session leaves the ticket alone (protocol.md §3.4).
         let cleanup = match &ready {
-            Err(error) if error.session_lost() => Ok(()),
+            Err(error) if error.invalidates_session() => Ok(()),
             _ => ticket
                 .acknowledge_and_cancel()
                 .map_err(|e| classify_wake_session_error(page, e)),

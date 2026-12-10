@@ -377,8 +377,8 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
             return result;
         }
         let cleanup = match &result {
-            Err(error) if error.session_lost() => {
-                self.abandon();
+            Err(error) if error.invalidates_session() => {
+                self.release_after_session_loss();
                 Ok(())
             }
             _ => self.cancel(),
@@ -390,10 +390,11 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
         }
     }
 
-    /// End this wait after a result that identified the session as gone, without the ticket
-    /// writes of [`Self::cancel`]: BAR2 may be inaccessible, or its words may belong to the next
-    /// boot. A reopen retires the arms that stay behind.
-    fn abandon(&mut self) {
+    /// End this wait after a result that invalidates the session: release the listener and
+    /// forget the arms on the host only, without the ticket writes of [`Self::cancel`]. BAR2
+    /// may be inaccessible, or its words may belong to the next boot. A reopen retires the arms
+    /// that stay behind (protocol.md §3.4).
+    fn release_after_session_loss(&mut self) {
         if self.armed.take().is_some() {
             self.wake().busy.set(false);
         }

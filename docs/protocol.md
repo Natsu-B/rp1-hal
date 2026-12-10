@@ -350,10 +350,14 @@ WaitSet は対象の端点（RX のデータ、または credit の空き）の 
 再確認してから待つ。
 4 byte の count を受けたら `write(1)` を完了してから再走査する。空振りでは同じ期限を使う。ticket は
 同じものを使うが、使われた ticket（上記の手順 3）は新しい ticket に置き換える。
-取消し時はその WaitSet の ticket を解除する。ただし待ちの結果が切断・再起動・supervisor による失効
-（`PeerDown(LinkDown)`・`Restarted`・`Supervisor`。コアの status block が全 1 に読めた場合を含む）なら、BAR2 に書かず
-（取消しも ACK もせず）listener だけを返す。BAR2 が無いか、その語は次の boot のものなので。残った arm は次の open が取り消す。
-起動待ちの mailbox ticket と直接 RPC の reply ticket（§3.6）も同じ規則に従う（STATIC、ホスト試験）。
+取消し時はその WaitSet の ticket を解除する。
+
+**セッション喪失後の待ちの終え方**（STATIC、ホスト試験）: 待ちの結果がセッションを失効させるもの（切断・再起動・supervisor
+による失効。`PeerDown(LinkDown)`・`Restarted`・`Supervisor`。コアの status block が全 1 に読めた場合を含む）なら、待ちは
+ticket に書かずに終わる（取消しも ACK もしない）。BAR2 が無いか、その語は次の boot のものなので。listener などホストの
+状態だけを返し、残った arm は次の open が取り消す（§3.3 の再 open）。まだ有効なセッションでのコアの終端
+（`PeerDown(Terminal)`）はこれに当たらず、通常どおり取り消す。この規則は WaitSet、起動待ちの mailbox ticket、
+直接 RPC の reply ticket（§3.6）に共通。
 
 期限時も最初に未読 count を取り込む。可視の終端、世代の無効化、確認した PCIe
 断は `PeerDown`。count がなく ready を発見した場合は `late` を加算する。
@@ -427,10 +431,10 @@ ticket を確認して返信を取得する。期限時には count がなくて
 期限切れの後や shared vector 上では、遅れて届いた count が次の待機をデータなしで一度だけ起こす場合がある。
 通知できる owner は終端状態も同じ vector で伝える。Linux は起床時と期限時に検証する。
 arm した reply ticket の取消し（`arm + 1`）は BAR2 への書き込みなので、窓が生きているときだけ行う。
-返信か `Timeout` で終わる呼出しは、直前の窓・ヘッダー・コアの確認の後なのでそのまま取り消す。その確認で
-切断・再起動（`PeerDown(LinkDown)`・`Restarted`・`Supervisor`）が分かったら取り消さない（BAR2 が無いか、
-その語は次の boot のもの）。残った arm は次の open が取り消す（§3.3 の再 open）。それ以外の誤り（壊れた返信など）で
-終わる呼出しは、先に窓を確かめ、失われていれば取り消さずにその誤りを返す（STATIC、ホスト試験）。
+返信か `Timeout` で終わる呼出しは、直前に窓・ヘッダー・コアを確かめているのでそのまま取り消す。その確認で
+セッションの失効が分かった呼出しは、§3.4 の「セッション喪失後の待ちの終え方」に従って取り消さない。それ以外の
+誤り（壊れた返信など）はその確認を伴わないので、先に窓を確かめ直し、失われていれば取り消さずにその誤りを返す
+（STATIC、ホスト試験）。
 
 往復時間の内訳と、返信を取得する位置による約 3.1 µs の段差は [Link RPC round-trip evidence](evidence/link-rtt.md) にまとめている。
 

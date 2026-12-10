@@ -308,7 +308,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
         let result = self.wait_armed_reply(wake, &mut ticket, index, end);
         // A reply taken before the arm was checked against the header right after the pop.
         let cancel = if ticket.is_armed() {
-            self.cancel_checked(wake, &mut ticket, &result)
+            self.cancel_reply_ticket_after_wait(wake, &mut ticket, &result)
         } else {
             Ok(())
         };
@@ -319,13 +319,13 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
         })
     }
 
-    /// Cancel the armed reply ticket after `result`, touching BAR2 only on a live window.
-    /// A reply or a timeout comes right after the wait's checks of window, header and cores.
-    /// A disconnect or restart found by those checks skips the cancel: BAR2 may be gone, or
-    /// the word may belong to the next boot, and a reopen retires the arm. Any other error
-    /// checks the window first, and leaves the ticket alone if it is gone; the call still
-    /// returns its own error.
-    fn cancel_checked(
+    /// Cancel the armed reply ticket after the wait ended with `result`, touching BAR2 only on
+    /// a live window. A reply or a timeout comes right after the wait's checks of window,
+    /// header and cores, so the cancel follows directly. A result that invalidates the session
+    /// skips the cancel, as every wait does after session loss (protocol.md §3.4). Any other
+    /// error checks the window first, and leaves the ticket alone if it is gone; the call
+    /// still returns its own error.
+    fn cancel_reply_ticket_after_wait(
         &self,
         wake: &WakeSession,
         ticket: &mut crate::link_wake::Ticket<proto::wake::Session>,
@@ -333,7 +333,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
     ) -> Result<()> {
         match result {
             Ok(_) | Err(Error::Timeout) => {}
-            Err(error) if error.session_lost() => return Ok(()),
+            Err(error) if error.invalidates_session() => return Ok(()),
             Err(_) => {
                 if self.check_requested_window(wake).is_err() {
                     return Ok(());
