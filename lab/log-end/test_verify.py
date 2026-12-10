@@ -202,6 +202,31 @@ class Command(unittest.TestCase):
                 self.assertEqual(code, 1, (stamp, tail, out))
                 self.assertIn("result=INVALID", out, (stamp, tail))
 
+    def test_the_boot_starts_at_its_single_marker(self):
+        for stamp in (True, False):
+            raw = control_uart(stamp=stamp).encode()
+            at = raw.index(b"LOG_END_BOOT")
+            # The reset's NUL pair, after the previous image's output: accepted.
+            reset = raw[:at] + b"\x00\x00" + raw[at:]
+            for before in (b"", b"proc0 tick 21\nproc0 tick 22\n"):
+                code, out = self.control_cli(before + reset)
+                self.assertEqual(code, 0, (stamp, before, out))
+                self.assertIn("result=REPRODUCED", out)
+            # Printable text on the marker's line, before it: INVALID.
+            for lead in (b"x", b"\x00\x00x", b"x\x00\x00", b"\r\x00\x00"):
+                code, out = self.control_cli(raw[:at] + lead + raw[at:])
+                self.assertEqual((code, "result=INVALID" in out), (1, True), (stamp, lead, out))
+            # The marker twice (an earlier boot of the image in the capture, or a repeat): INVALID.
+            for twice in (raw + raw, b"LOG_END_BOOT variant=thread-stop epoch=2\n" + raw):
+                code, out = self.control_cli(twice)
+                self.assertEqual((code, "result=INVALID" in out), (1, True), (stamp, out))
+            # A NUL after the marker: INVALID.
+            nul = raw.replace(b"LOG_END_GO", b"LOG_END_GO\x00")
+            code, out = self.control_cli(nul)
+            self.assertEqual((code, "result=INVALID" in out), (1, True), (stamp, out))
+        code, out = self.control_cli(b"\x00\x00proc0 tick 1\n")
+        self.assertEqual((code, "found 0" in out), (1, True), out)
+
     def test_a_cr_anywhere_is_not_the_capture_framing(self):
         crlf = uart().replace("\n", "\r\n").encode()
         code, out = self.run_cli("fix", crlf, status(), status())

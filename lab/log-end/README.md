@@ -50,9 +50,17 @@ status reads, all taken in that boot; the verifier's epoch check is only a consi
 files to one boot.
 
 1. Capture UART0 from before power-on and keep the raw capture: the control's tail claim is
-   about its bytes. `verify.py` reads the file as bytes and accepts one framing only: LF line
-   ends and no CR byte, at most one runner prefix `[<time>] ` per line, and at most one LF after
-   the last line. A CR, a second LF or any other byte after the control's prefix is INVALID.
+   about its bytes. `verify.py` reads the file as bytes and judges from the boot marker on:
+   - `LOG_END_BOOT` must occur exactly once in the whole capture (counted on bytes; zero or
+     two is INVALID).
+   - On the marker's line, before it, only a runner prefix `[<time>] ` and then a run of NUL
+     bytes may stand. The RP1 UART sends NULs as it leaves reset (two in every raw capture of
+     a273 and a278), so the marker does not start its line. Printable text there is INVALID.
+     Earlier lines are what the previous image printed before the power cycle; they are not
+     judged.
+   - From the marker on: LF line ends, no CR or NUL byte, at most one runner prefix per line,
+     and at most one LF after the last line. A CR, a second LF or any other byte after the
+     control's prefix is INVALID.
 2. After Linux is up and at least 2 s after `LOG_END_GO` or the prefix, save `linux-status`
    twice, at least 1 s apart (STATUS1, STATUS2).
 3. Judge: `verify.py VARIANT fix UART0 STATUS1 STATUS2` for the fixed image,

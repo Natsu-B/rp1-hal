@@ -11,8 +11,13 @@ after the capture window (README.md, "Procedure"). The verifier cannot prove tha
 files come from one boot: the epoch check below is a consistency check only, and the procedure
 keeps the three files together in that boot's record.
 
-UART0 framing, the only one accepted: the capture's bytes as received, lines ended by LF alone
-(the RP1 log writes no CR; any CR byte is INVALID). Each line may begin with one runner prefix
+UART0 framing, the only one accepted: the capture's bytes as received, from before power-on.
+The boot's bytes start at the `LOG_END_BOOT` marker, which must occur exactly once in the whole
+capture (counted on bytes). Before it, on the marker's own line, only one runner prefix (below)
+and then a run of NUL bytes may stand: the RP1 UART sends NULs as it comes out of reset (two in
+every capture so far), and they cannot end the previous line. Earlier lines (output of the image
+that ran before the power cycle) are not judged. From the marker's line on: lines ended by LF
+alone (the RP1 log writes no CR; any CR or NUL byte is INVALID). Each line may begin with one runner prefix
 `[<time>] ` (`[`, no `]` or LF, `]`, one space), which is removed. The capture ends either
 right after the last byte received or with one LF that the capture adds to an unended last line;
 only that one LF is dropped. Nothing else is removed or converted: the file is read as bytes,
@@ -88,11 +93,25 @@ def require(condition, message):
         raise Invalid(message)
 
 
+BOOT_MARKER = b"LOG_END_BOOT"
+# What may stand on the marker's line before it: one runner prefix, then the reset's NUL run.
+BOOT_LEAD = re.compile(rb"(\[[^\]\n]*\] )?\x00*")
+
+
 def uart_lines(data):
-    """The lines of a UART0 capture (bytes, or text for the tests) in the framing above."""
+    """The judged lines of a UART0 capture (bytes, or text for the tests): from the boot marker's
+    line on, in the framing above."""
     if isinstance(data, str):
         data = data.encode()
-    require(b"\r" not in data, "a CR byte in UART0: not the documented capture framing")
+    count = data.count(BOOT_MARKER)
+    require(count == 1, f"expected one LOG_END_BOOT in UART0, found {count}")
+    marker = data.find(BOOT_MARKER)
+    line_start = data.rfind(b"\n", 0, marker) + 1
+    lead = BOOT_LEAD.fullmatch(data[line_start:marker])
+    require(lead, f"bytes before LOG_END_BOOT on its line: {data[line_start:marker]!r}")
+    data = (lead.group(1) or b"") + data[marker:]
+    require(b"\r" not in data, "a CR byte in UART0 after LOG_END_BOOT: not the documented capture framing")
+    require(b"\x00" not in data, "a NUL byte in UART0 after LOG_END_BOOT: not the documented capture framing")
     lines = data.decode(errors="replace").split("\n")
     # The one LF after the last line, before any prefix is removed.
     if lines[-1] == "":
