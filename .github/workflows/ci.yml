@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain
       - run: cargo fmt --all -- --check
+      # The CI package installer's retry decisions, against stub apt commands.
+      - run: .github/test-apt-install.sh
       # Users copy the examples, so they build without features and without lab code.
       - name: Examples are independent of lab
         run: |
