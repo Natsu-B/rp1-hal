@@ -114,6 +114,9 @@ jobs:
           - { package: servo-skeleton, budget: servo-skeleton }
           - { package: servo-skeleton, name: outputs, features: --features outputs, budget: servo-skeleton-outputs }
           - { package: servo-skeleton, name: safety, features: --features safety, budget: servo-skeleton-safety }
+          - { package: servo-observe, profile: servo-observe-wrap, budget: servo-observe }
+          - { package: servo-observe, name: trips, features: --features trips, budget: servo-observe-trips }
+          - { package: servo-observe, name: end-stop, features: --features end-stop, budget: servo-observe-end-stop }
           - { package: ring-lap, budget: ring-lap }
           - { package: ticket-rearm, budget: ticket-rearm }
           - { package: unobserved-hw, budget: unobserved-hw }
@@ -215,11 +218,11 @@ jobs:
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} --require-schema 3
       - name: Check the size budget
         if: matrix.budget
-        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.package }} --budget budgets.toml ${{ matrix.budget }}
+        run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.package }} --budget budgets.toml ${{ matrix.budget }}
       - name: Check the static platform stack bound
         if: matrix.budget || matrix.stack
         run: >-
-          python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/release/${{ matrix.package }}
+          python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.package }}
           ${{ matrix.package == 'scmi-relay' && '--scmi-wrappers __scmi_relay_measure_irq57 __scmi_relay_measure_irq1' || '' }}
       - name: Require IRQ-default firmware NOTE
         if: (matrix.package == 'dual-core' || startsWith(matrix.package, 'ping-')) && matrix.package != 'ping-poll' && matrix.package != 'ping-baseline-poll'
@@ -258,7 +261,7 @@ jobs:
         if: matrix.package == 's1a-premises'
         run: python3 lab/s1a-premises/check-roles.py target/thumbv7m-none-eabi/release/s1a-premises
       - name: Check the safety outputs' placement
-        if: matrix.package == 'safe-outputs' || matrix.package == 'safe-outputs-early' || (matrix.package == 'servo-skeleton' && matrix.name == 'safety')
+        if: matrix.package == 'safe-outputs' || matrix.package == 'safe-outputs-early' || (matrix.package == 'servo-skeleton' && matrix.name == 'safety') || (matrix.package == 'servo-observe' && matrix.features)
         run: python3 lab/safe-outputs/static_check.py target/thumbv7m-none-eabi/release/${{ matrix.package }} ${{ matrix.package == 'safe-outputs' && '--lab' || '' }}
       - name: Inspect the configurable-fault startup priority
         if: matrix.package == 'irq-priority'

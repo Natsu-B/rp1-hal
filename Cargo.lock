@@ -1466,6 +1466,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "servo-observe"
+version = "0.1.0"
+dependencies = [
+ "pio-motion",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-proto",
+ "rp1-rt",
+]
+
+[[package]]
 name = "servo-skeleton"
 version = "0.1.0"
 dependencies = [

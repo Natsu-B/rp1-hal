@@ -110,3 +110,42 @@ dsram = 3160
 link_page = 1280
 owns = ["UART0"]
 hot_exits = 0
+
+# lab/servo-observe: PWM duty updates captured by PIO (`wrap`).
+[servo-observe]
+package = "servo-observe"
+declaration_sha256 = "c9cff6cfca01650dd55fac2eef7a7f73a145e0065dbd84a59f8468423d895775"
+image = 38256
+isram = 3452
+dsram = 4680
+link_page = 256
+owns = ["UART0", "PWM0", "PIO", "DMA"]
+resident_calls = 4
+resident_reach = 7
+hot_exits = 0
+
+# lab/servo-observe `trips`: safety trips from a running PWM output.
+[servo-observe-trips]
+package = "servo-observe"
+declaration_sha256 = "611495d4f9c27c1f601f7309f415b78da1ae2b05fe9dfbb3e5cd70a92d6e20ab"
+image = 25928
+isram = 2924
+dsram = 4536
+link_page = 256
+owns = ["UART0", "PWM0"]
+resident_calls = 4
+resident_reach = 7
+hot_exits = 0
+
+# lab/servo-observe `end-stop`: `trips` ending with `status::stop` instead of a drop.
+[servo-observe-end-stop]
+package = "servo-observe"
+declaration_sha256 = "611495d4f9c27c1f601f7309f415b78da1ae2b05fe9dfbb3e5cd70a92d6e20ab"
+image = 27248
+isram = 2924
+dsram = 4536
+link_page = 256
+owns = ["UART0", "PWM0"]
+resident_calls = 4
+resident_reach = 7
+hot_exits = 0

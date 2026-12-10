@@ -1,0 +1,26 @@
+# Keep the [package.metadata.rp1] table in step with Cargo.toml; the cores and [safety] differ.
+[package]
+name = "servo-observe"
+version.workspace = true
+
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+stack = { proc1 = "4096" }
+
+# GPIO22 and GPIO23 stay proc0's inputs: both cores read the outputs' levels at the pads (RIO
+# SYNC_IN) through the bench's 1 kΩ loopbacks GPIO12 → GPIO22 (PWM) and GPIO13 → GPIO23 (EN).
+[package.metadata.rp1.proc0]
+gpio = [22, 23]
+
+[package.metadata.rp1.proc1]
+gpio = [13]
+pwm0 = { channel0 = 12 }
+
+[package.metadata.rp1.safety]
+monitor = "proc0"
+owner = "proc1"
+progress_ms = 20
+enable = { gpio = 13, kind = "gpio", safe = "low" }
+outputs = [{ gpio = 12, kind = "pwm", safe = "low" }]
