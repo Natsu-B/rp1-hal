@@ -56,7 +56,7 @@ impl Mnemonic<'_> {
 }
 
 /// `it`, `itt`, `ite`, ... `itttt`: the IT instruction with up to three more slots.
-fn is_it(op: &str) -> bool {
+pub fn is_it(op: &str) -> bool {
     op.strip_prefix("it")
         .is_some_and(|slots| slots.len() <= 3 && slots.bytes().all(|b| b == b't' || b == b'e'))
 }

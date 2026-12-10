@@ -1294,11 +1294,16 @@ fn register_list(args: &str) -> impl Iterator<Item = usize> + '_ {
         .flat_map(|l| l.split(','))
         .filter_map(reg)
 }
-/// The registers a call may change (AAPCS caller-saved, and LR).
+/// The exclusive loads and stores, as [`mnemonic::decode`] gives their base.
+const EXCLUSIVES: [&str; 8] = [
+    "ldrex", "ldrexb", "ldrexh", "ldrexd", "strex", "strexb", "strexh", "strexd",
+];
+/// The registers an AAPCS call may change (caller-saved, and LR): only [`scan_constants`]'s
+/// guess; the proof forgets every register at a call ([`Effect::Call`]).
 const CALL_CLOBBERED: [usize; 6] = [0, 1, 2, 3, 12, 14];
 /// Registers an instruction writes, as far as its operands tell. It is the exact write set of the
-/// exclusive loads and stores; for an unmodelled or conditional instruction
-/// ([`Effect::Unmodelled`]) it is a guess that only [`scan_constants`], which proves nothing,
+/// exclusive loads and stores; for an unmodelled instruction ([`Effect::Unmodelled`]) it is a
+/// guess that only [`scan_constants`], which proves nothing,
 /// relies on. `op` is the base mnemonic.
 fn written(op: &str, args: &str, parts: &[&str]) -> Vec<usize> {
     let no_dest = [
@@ -1675,9 +1680,14 @@ enum Effect {
     /// Wrote `register` with a value that is not known, but is at most `bound` (`and` with an
     /// immediate mask, `ubfx`, narrow loads).
     Bounded { register: usize, bound: Option<u32> },
-    /// Not modelled, or conditional (it may not have run): may have written these registers.
-    /// The state is unchanged; each analysis decides what this means for it.
+    /// Not modelled: may have written these registers. The state is unchanged; each analysis
+    /// decides what this means for it.
     Unmodelled(Vec<usize>),
+    /// A call (`bl`, `blx`), run or not. Nothing tells what the callee writes: an outlined helper
+    /// (opt-level "z"), a veneer, a register target or a wrapper that branches on may write any
+    /// register, callee-saved ones and sp included. The state is unchanged; the proof forgets
+    /// every value and bound, [`scan_constants`], which proves nothing, assumes AAPCS.
+    Call,
 }
 
 /// The register values after an instruction, for every instruction the analyses model. A
@@ -1699,7 +1709,7 @@ fn transfer(step: &Step<'_>, state: &mut State, read_word: &impl Fn(u32) -> Opti
                 state[register] = None;
                 Effect::Wrote(vec![register])
             }
-            unmodelled @ Effect::Unmodelled(_) => unmodelled,
+            unmodelled @ (Effect::Unmodelled(_) | Effect::Call) => unmodelled,
         };
     }
     transfer_executed(step, state, read_word)
@@ -1716,7 +1726,7 @@ fn transfer_executed(
     let wrote = |dest: Option<usize>| Effect::Wrote(dest.into_iter().collect());
     match op {
         // IT only sets which of the next instructions execute.
-        op if op.starts_with("it") => wrote(None),
+        op if mnemonic::is_it(op) => wrote(None),
         "mov" | "movs" | "movw" => {
             if let Some(r) = dest {
                 state[r] = match parts {
@@ -1797,17 +1807,7 @@ fn transfer_executed(
             };
             Effect::Bounded { register, bound }
         }
-        // The machine outliner's helpers (opt-level "z") keep no calling convention: they may
-        // write any register, callee-saved ones included.
-        "bl" | "blx" if ins.args.contains("<OUTLINED_FUNCTION_") => {
-            Effect::Unmodelled(written(op, &ins.args, parts))
-        }
-        "bl" | "blx" => {
-            for r in CALL_CLOBBERED {
-                state[r] = None;
-            }
-            Effect::Wrote(CALL_CLOBBERED.to_vec())
-        }
+        "bl" | "blx" => Effect::Call,
         // Control flow only; see `flow`.
         "b" | "bx" | "cbz" | "cbnz" | "tbb" | "tbh" => wrote(None),
         // The base of a store with writeback is not part of the transfer.
@@ -1825,7 +1825,7 @@ fn transfer_executed(
             wrote(dest)
         }
         // The loaded value, or the store's status (LDREXD loads two registers).
-        op if op.starts_with("ldrex") || op.starts_with("strex") => {
+        op if EXCLUSIVES.contains(&op) => {
             let registers = written(op, &ins.args, parts);
             for &r in &registers {
                 state[r] = None;
@@ -1915,7 +1915,7 @@ fn flow_analysis(
                     }
                 }
                 Effect::Bounded { register, bound } => bounds[register] = bound,
-                Effect::Unmodelled(_) => {
+                Effect::Unmodelled(_) | Effect::Call => {
                     state.fill(None);
                     bounds.fill(None);
                 }
@@ -2134,10 +2134,18 @@ fn scan_constants(
         while let Some(i) = queue.pop_front() {
             let step = Step::new(&instructions[i]);
             let mut state = states[i].unwrap();
-            if let Effect::Unmodelled(registers) = transfer(&step, &mut state, &read_word) {
-                for r in registers {
-                    state[r] = None;
+            match transfer(&step, &mut state, &read_word) {
+                Effect::Unmodelled(registers) => {
+                    for r in registers {
+                        state[r] = None;
+                    }
                 }
+                Effect::Call => {
+                    for r in CALL_CLOBBERED {
+                        state[r] = None;
+                    }
+                }
+                Effect::Wrote(_) | Effect::Bounded { .. } => {}
             }
             if step.writes_back() {
                 match step.writeback_base() {
@@ -2229,7 +2237,42 @@ fn check_exclusives_mapped(
     read_word: impl Fn(u32) -> Option<u32>,
 ) -> Result<usize> {
     let program = Program::new(text);
+    it_slots_are_predicated(&program)?;
     exclusives(&program, &known_values(&program, mapping, read_word))
+}
+
+/// Every instruction in an IT block must be printed with its condition: the analysis reads
+/// whether an instruction may be skipped from its suffix alone. GNU objdump prints it; a
+/// listing that does not (another disassembler, or an IT block it lost track of) is refused
+/// rather than read as unconditional.
+fn it_slots_are_predicated(program: &Program) -> Result<()> {
+    let instructions = &program.instructions;
+    for (i, ins) in instructions.iter().enumerate() {
+        let op = mnemonic::decode(&ins.op).base;
+        if !mnemonic::is_it(op) {
+            continue;
+        }
+        // `it` guards one instruction, each further `t` or `e` one more.
+        for slot in i + 1..i + op.len() {
+            match instructions.get(slot) {
+                Some(next) if mnemonic::decode(&next.op).is_conditional() => {}
+                next => {
+                    return Err(format!(
+                        "IT block at 0x{:08x} ({} {}): {} is not printed with a condition",
+                        ins.address,
+                        ins.op,
+                        ins.args,
+                        next.map_or("its end".to_string(), |n| format!(
+                            "0x{:08x} ({})",
+                            n.address, n.op
+                        )),
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [`check_exclusives`] from the parts.
@@ -2237,7 +2280,14 @@ fn exclusives(program: &Program, states_before: &[Option<State>]) -> Result<usiz
     let mut count = 0;
     for (i, ins) in program.instructions.iter().enumerate() {
         let op = mnemonic::decode(&ins.op).base;
-        if op.starts_with("ldrex") || op.starts_with("strex") {
+        if (op.starts_with("ldrex") || op.starts_with("strex")) && !EXCLUSIVES.contains(&op) {
+            return Err(format!(
+                "exclusive-looking instruction at 0x{:08x} ({}) is not a known spelling",
+                ins.address, ins.op
+            )
+            .into());
+        }
+        if EXCLUSIVES.contains(&op) {
             count += 1;
             let address = states_before[i].and_then(|s| bracket(&ins.args, &s, ins.address));
             if address.is_none_or(|a| {
@@ -2793,6 +2843,18 @@ mod tests {
         // Even when the new value would be private too: either value may hold.
         let other = text.replace("movne r0, #1", "addne r5, #4");
         assert!(check_exclusives(&other, |_| None).is_err());
+        // Private only when the instruction runs: skipped, r5 keeps a value nothing proves.
+        let taken_only = text
+            .replace("1000: movw r5, #0x20d8", "1000: movw r6, #0x20d8")
+            .replace(
+                "1004: movt r5, #0x1000",
+                "1004: movt r6, #0x1000\n1006: ldr r5, [r0]",
+            )
+            .replace("movne r0, #1", "movne r5, r6");
+        let error = check_exclusives(&taken_only, |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exclusive at 0x0000100e"), "{error}");
     }
 
     /// `clz` writes only its destination: a private address in another register survives it,
@@ -2812,22 +2874,89 @@ mod tests {
         assert!(error.contains("exclusive at 0x0000100c"), "{error}");
     }
 
-    /// A call to an outlined helper may write any register: a private address held in a
-    /// callee-saved register is not known after it, while an ordinary call keeps it.
+    /// Nothing tells what a callee writes (an outlined helper at opt-level "z" writes r5 and
+    /// r6): every call, run or not, forgets every register, whatever its target is called.
     #[test]
-    fn an_outlined_helper_may_write_callee_saved_registers() {
+    fn every_call_forgets_every_register() {
         let text = "00001000 <f>:
 1000: movw r5, #0x20d8
 1004: movt r5, #0x1000
 1008: bl 2000 <helper>
 100c: ldrex r0, [r5, #4]
-1010: bx lr";
+1010: bx lr
+00002000 <helper>:
+2000: bx lr";
+        // Loaded after the call, the address is proven.
+        let reloaded = "00001000 <f>:
+1000: bl 2000 <helper>
+1004: movw r5, #0x20d8
+1008: movt r5, #0x1000
+100c: ldrex r0, [r5, #4]
+1010: bx lr
+00002000 <helper>:
+2000: bx lr";
+        assert_eq!(check_exclusives(reloaded, |_| None).unwrap(), 1);
+        for call in [
+            // Even a callee that writes nothing.
+            "1008: bl 2000 <helper>",
+            "1008: bl 2000 <OUTLINED_FUNCTION_3>",
+            "1008: bl 2000 <__Thumbv7ABSLongThunk_OUTLINED_FUNCTION_3>",
+            "1008: bl 2000",
+            "1008: blx r3",
+            "1006: it ne\n1008: blne 2000 <helper>",
+            "1006: it ne\n1008: blxne r3",
+        ] {
+            let error = check_exclusives(&text.replace("1008: bl 2000 <helper>", call), |_| None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("exclusive at 0x0000100c"), "{call}: {error}");
+        }
+    }
+
+    /// An instruction in an IT block printed without its condition would be read as one that
+    /// always runs; such a listing is refused.
+    #[test]
+    fn an_it_slot_without_a_condition_is_refused() {
+        let text = "00001000 <f>:
+1000: movw r5, #0x20d8
+1004: movt r5, #0x1000
+1008: itt ne
+100a: movne r0, #1
+100c: movne r1, #1
+100e: ldrex r2, [r5, #4]
+1012: bx lr";
         assert_eq!(check_exclusives(text, |_| None).unwrap(), 1);
-        let outlined = text.replace("<helper>", "<OUTLINED_FUNCTION_3>");
-        let error = check_exclusives(&outlined, |_| None)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("exclusive at 0x0000100c"), "{error}");
+        for unpredicated in [
+            text.replace("100c: movne r1, #1", "100c: mov r1, #1"),
+            text.replace("100a: movne r0, #1", "100a: movw r5, #0x20d8"),
+            text.replace("itt ne", "ittt ne"),
+        ] {
+            let error = check_exclusives(&unpredicated, |_| None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("IT block at 0x00001008"), "{error}");
+        }
+    }
+
+    /// An exclusive-looking mnemonic that is not one of the eight exclusives is refused, not
+    /// read with a guessed width or write set.
+    #[test]
+    fn an_unknown_exclusive_spelling_is_refused() {
+        let text = "00001000 <f>:
+1000: movw r5, #0x20d8
+1004: movt r5, #0x1000
+1008: ldrex r0, [r5, #4]
+100c: bx lr";
+        assert_eq!(check_exclusives(text, |_| None).unwrap(), 1);
+        for spelling in ["ldrexw", "strexq"] {
+            let error =
+                check_exclusives(&text.replace("ldrex r0", &format!("{spelling} r0")), |_| {
+                    None
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not a known spelling"), "{error}");
+        }
     }
 
     /// The lines, table words and mapping symbols of a real image (PWM and PIO lab firmware at
@@ -2959,7 +3088,7 @@ mod tests {
             // The stored value and the address may be the register, its value stays.
             "strd r1, r6, [r1, #-8]",
             // Run or not, a store writes no register.
-            "strdcc r5, r6, [sp, #48]",
+            "it cc\n1006: strdcc r5, r6, [sp, #48]",
         ] {
             assert_eq!(exclusive(store).unwrap(), 2, "{store}");
         }
@@ -2968,11 +3097,18 @@ mod tests {
         for other in [
             "strd r5, r6, [r1, #8]!",
             "strd r5, r6, [r1], #8",
-            "strdcc r5, r6, [r1, #8]!",
+            // Write-back forgets every register, not only its base.
+            "strd r5, r6, [r4, #8]!",
+            "strd r5, r6, [r4], #8",
+            "it cc\n1006: strdcc r5, r6, [r1, #8]!",
+            "it cc\n1006: strdcc r5, r6, [r1], #8",
+            "it cc\n1006: strdcc r5, r6, [r4], #8",
             "ldrd r1, r6, [sp, #48]",
             "ldrd r5, r6, [sp, #48]",
-            "ldrcc r1, [sp, #48]",
-            "movcc r1, #0",
+            "it cc\n1006: ldrcc r1, [sp, #48]",
+            "it cc\n1006: movcc r1, #0",
+            // Not modelled: what it writes is not trusted, r1 included.
+            "it cc\n1006: umullcc r5, r6, r2, r3",
             "strdx r5, r6, [sp, #48]",
         ] {
             assert!(exclusive(other).is_err(), "{other}");
