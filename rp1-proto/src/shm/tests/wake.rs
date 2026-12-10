@@ -900,7 +900,8 @@ fn a_seq_readback_through_a_lost_window_is_not_a_publication() {
 
 /// PERSTn after the waiter's session check, before the readback of its first arm: the
 /// readback reads all ones. `arm` does not look at it (its callers recheck the session
-/// later); `arm_checked`, for an endpoint's first arm, reports the loss and stays unarmed.
+/// later); `arm_with_verified_readback`, for an endpoint's first arm, reports the loss and
+/// stays unarmed.
 #[test]
 fn a_first_arm_readback_through_a_lost_window_is_reported() {
     let mut data = mem::<CONTROL_SIZE>();
@@ -915,7 +916,7 @@ fn a_first_arm_readback_through_a_lost_window_is_reported() {
 
     let mut waiter = unsafe { Words::rx(data, ctrl).waiter(live().unwrap(), live) }.unwrap();
     let bus = lose_after_store(ctrl.addr() + RX_WAIT);
-    let result = super::bus::run(&bus, || waiter.arm_checked());
+    let result = super::bus::run(&bus, || waiter.arm_with_verified_readback());
     assert!(bus.borrow().lost);
     assert_eq!(result, Err(SessionError::Restarted));
     assert!(!waiter.is_armed());

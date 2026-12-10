@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** Breaking: `rp1_proto::shm::wake::Waiter::arm_checked` is renamed
+  `arm_with_verified_readback`, after the comparison it adds to `arm`. Behaviour is
+  unchanged.
+
 - **STATIC.** Fix: on Linux, a `WaitSet` (and so every IRQ `wait`/`recv`, the fallback IRQ
   RPC and IRQ channel receive) and the startup wait cancelled their tickets after a result
   that had already found the link down: a serving core's status block read as all ones

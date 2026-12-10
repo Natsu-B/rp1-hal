@@ -148,7 +148,8 @@ impl<S: Copy + Eq, F: Live<S>> Waiter<S, F> {
     /// Arm a fresh ticket and flush it: the store is read back through the same window, which
     /// orders the caller's following reads after it, and the value read is discarded. Reopen
     /// advances even if the previous owner left an odd arm behind. The caller then acquires
-    /// and rechecks its ready condition. [`Self::arm_checked`] also verifies the value.
+    /// and rechecks its ready condition. [`Self::arm_with_verified_readback`] also verifies
+    /// the value.
     pub fn arm(&mut self) -> Result<(), SessionError> {
         check(self.scope, self.live.live())?;
         let seq = load(self.words.seq);
@@ -158,13 +159,19 @@ impl<S: Copy + Eq, F: Live<S>> Waiter<S, F> {
         Ok(())
     }
 
-    /// [`Self::arm`] for an endpoint's first arm, which also verifies the flushing readback:
-    /// the value read must equal the value written. A window lost after the session check
-    /// reads all ones there, outside the ticket encoding, and that is reported as a lost
-    /// session. A waiter that was unarmed on entry then stays
-    /// unarmed; one that was armed keeps `is_armed()` with its local arm advanced. Later arms
-    /// leave that to the caller's next session check, which keeps them short.
-    pub fn arm_checked(&mut self) -> Result<(), SessionError> {
+    /// [`Self::arm`] whose flushing readback is also verified: the value read must equal the
+    /// value written. Both check the session before the store. Use it for an endpoint's first
+    /// arm; it is also defined for an already-armed waiter. Later arms leave a lost window to
+    /// the caller's next session check, which keeps them short.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Restarted`] when the session check fails, or when the readback differs
+    /// from the value written: a window lost after the session check reads all ones there,
+    /// outside the ticket encoding. After a readback mismatch, a waiter that was unarmed on
+    /// entry stays unarmed, and one that was armed keeps `is_armed()` with its local arm
+    /// advanced.
+    pub fn arm_with_verified_readback(&mut self) -> Result<(), SessionError> {
         check(self.scope, self.live.live())?;
         let seq = load(self.words.seq);
         self.arm = next_ticket(self.arm, seq, self.acked, LAST_TICKET);

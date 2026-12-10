@@ -738,7 +738,9 @@ impl<const PIN: u8, const CORE: u8> sealed::Wake for WakeDoorbell<PIN, CORE> {
         // The first thread slice scans queued work, including a publication
         // that preceded open. The force ISR only wakes the thread.
         if let Some(ticket) = &mut self.ticket {
-            ticket.arm_checked().map_err(|_| Error::LinkLost)?;
+            ticket
+                .arm_with_verified_readback()
+                .map_err(|_| Error::LinkLost)?;
         }
         Ok(())
     }

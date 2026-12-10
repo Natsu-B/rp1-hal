@@ -286,7 +286,7 @@ Linux は BAR1 の SET で対象コアの `PROCn_INTF` force を立てる。
 
 1. 待機側は次の奇数を arm し、同じアドレスの readback を済ませてから条件を再確認する。この readback は arm を
    flush する（後続の読み出しを arm の後に順序付ける）ためのもので、読んだ値は照合しない。端点の最初の arm
-   （RP1 の open、`Waiter::arm_checked`）だけは、読んだ値が書いた値と一致することも確かめる（verify）。
+   （RP1 の open、`Waiter::arm_with_verified_readback`）だけは、読んだ値が書いた値と一致することも確かめる（verify）。
 2. 通知側は data/tail/terminal の commit を同じ窓の readback で完了し、arm を読む。新しい
    奇数なら `seq = arm` を commit し、同じアドレスを readback してから pulse する。
 3. 待機側は現在の arm と一致する seq を観測したときだけ ACK できる。同じアドレスを
