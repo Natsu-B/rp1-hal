@@ -68,8 +68,8 @@ pub trait MonitorIo: Io {
     fn publish(&mut self, word: lease::Word, value: u32);
     /// The link is up (with a lease), every progress deadline holds and the pin audit passed.
     /// `states` are both cores' state words as this tick read them: a core whose state is
-    /// terminal has forced the outputs itself, which the pin audit must not take for another
-    /// writer.
+    /// terminal stored it before its FORCE, so that FORCE may be done or still in progress, and
+    /// the pin audit must not take the words it wrote for another writer's.
     fn healthy(&mut self, states: [u32; 2]) -> bool;
 }
 

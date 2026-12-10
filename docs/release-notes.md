@@ -4,13 +4,22 @@ STATIC
 
 - **STATIC.** Fix: an end of a core while Armed (`status::stop`, panic, fault) forces the
   pins itself, and the monitor's next tick recorded that as `Reason::PinAudit` on the first
-  forced pin (EN's CTRL), as if another writer had changed it. It is now recorded as
-  `Reason::Conditions`; the ended core and its state are in that core's status word. While a
-  core is not running, the pin audit also accepts a pin's SAFE words: a word that is neither
-  the RUN nor the SAFE word is still `PinAudit` on any pin, and a report that came first is
-  still `Latch`. Forcing and blocking are unchanged. Breaking for implementors of the
-  unstable `rp1_proto::safety::gate::MonitorIo`: `healthy` takes the two core state words the
-  tick read. Host tests; not yet run on hardware.
+  forced pin (EN's CTRL), as if another writer had changed it. While a sampled core state is
+  not Running, the pin audit now also accepts a pin's SAFE CTRL word (PAD is unchanged), so
+  such a tick records `Reason::Conditions`; the ended core and its state are in that core's
+  status word. The record order is unchanged: an unacknowledged latch (`Latch`, including
+  `DROPPED`), then clk_sys (`Clock`, no pin read), then progress (`Conditions`, no audit),
+  then the first pin mismatch (`PinAudit`), then a sampled core end (`Conditions`). So a CTRL
+  that is neither RUN nor SAFE, or a wrong PAD, is `PinAudit` only on a tick that reaches the
+  audit; a release aborted by the m4 recheck still records `Latch`. Which tick blocks and
+  which pins are forced are unchanged, but in that tick up to 2N − 1 more volatile pin reads
+  (N pins with EN; 9 for five) can precede the monitor's `PERMIT` clear, FORCE and Blocked,
+  where the audit used to stop at EN's forced CTRL; their time is not measured. The ending
+  core's own STATE, DSB, FORCE is unchanged. A one-tick race remains: if the ending core's
+  state was read Running just before it ends and forces a CTRL the audit reads later, that
+  tick records `PinAudit`, and the Blocked ticks after it do not rewrite the record. Breaking
+  for implementors of the unstable `rp1_proto::safety::gate::MonitorIo`: `healthy` takes the
+  two core state words the tick read. Host tests; HW pending.
 
 - **STATIC.** The exclusive-instruction check of `cargo rp1 check` reads a TBB/TBH table
   without a proven index bound from the image's mapping symbols (`$d` after the instruction up
