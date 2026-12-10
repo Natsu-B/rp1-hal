@@ -1402,11 +1402,13 @@ fn table_successors(
 /// after the instruction, up to the next mapping symbol. The index is taken to be within that
 /// table, as the compiler lays it out. Every entry must land on a decoded instruction after the
 /// table, in any function; the last byte of a TBB table may be its alignment padding and counts
-/// only when it lands on one. `None` when any of this is missing: the caller then keeps every
-/// target the entry width allows.
+/// only when it lands on one. `None` when any of this is missing, or when the index has a known
+/// value or bound (whose entries [`table_successors`] could not decode): the caller then keeps
+/// every target the entry width allows.
 fn table_by_mapping(
     ins: &Instruction,
     width: u32,
+    (state, bounds): (&State, &State),
     mapping: &hot_exits::Mapping,
     by_address: &BTreeMap<u32, usize>,
     read_word: &impl Fn(u32) -> Option<u32>,
@@ -1420,7 +1422,12 @@ fn table_by_mapping(
     if reg(args.next()?)? != 15 {
         return None;
     }
-    reg(args.next()?)?;
+    // Only an index with no evidence at all: a known value or bound that did not decode keeps
+    // the fallback, which reaches every entry the bound allows.
+    let index = reg(args.next()?)?;
+    if state[index].is_some() || bounds[index].is_some() {
+        return None;
+    }
     match (width, args.next(), args.next()) {
         (1, None, None) | (2, Some("lsl #1"), None) => {}
         _ => return None,
@@ -1861,9 +1868,14 @@ fn flow_analysis(
                 {
                     jumps.insert(i, targets.clone());
                     successors = targets;
-                } else if let Some(targets) =
-                    table_by_mapping(ins, width, mapping, &program.by_address, &read_word)
-                {
+                } else if let Some(targets) = table_by_mapping(
+                    ins,
+                    width,
+                    (&state, &bounds),
+                    mapping,
+                    &program.by_address,
+                    &read_word,
+                ) {
                     // Every entry of the table, with the registers it has, wherever it lands.
                     successors = targets;
                 } else {
@@ -2644,6 +2656,41 @@ mod tests {
 1024: bx lr";
         let read = |a| (a == 0x100c).then_some(0x0009_0000);
         let mapping: hot_exits::Mapping = [(0x100e, true), (0x1010, false)].into();
+        for result in [
+            check_exclusives(text, read),
+            check_exclusives_mapped(text, &mapping, read),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("exclusive at 0x00001020"), "{error}");
+        }
+    }
+
+    /// An index with a bound whose entries do not all decode keeps the fallback, even when the
+    /// mapping symbols delimit a shorter table that does: the bound reaches past the table, here
+    /// to an exclusive after a later function set its private address.
+    #[test]
+    fn a_bounded_table_that_does_not_decode_keeps_the_fallback() {
+        // Index 0..=2 (`cmp`/`bhi`). The mapping symbols delimit one entry (0x1012..0x1014),
+        // to 0x1016. Past them, entry 1 leads to the logger's exclusive with the shared address
+        // of this path, and entry 2 lands on no instruction, so the bounded decode fails.
+        let text = "00001000 <dispatch>:
+1000: movw r0, #0x2000
+1004: movt r0, #0x2000
+1008: ldr r2, [r1]
+100a: cmp r2, #2
+100c: bhi 1016
+100e: tbh [pc, r2, lsl #1]
+1012: .short 0x0002
+1014: nop
+1016: bx lr
+00001018 <logger>:
+1018: movw r0, #0x2000
+101c: movt r0, #0x1000
+1020: ldrex r1, [r0]
+1024: bx lr";
+        let words = [(0x1010, 0x0002_0000), (0x1014, 0x7fff_0007)];
+        let read = |a| words.iter().find(|&&(at, _)| at == a).map(|&(_, w)| w);
+        let mapping: hot_exits::Mapping = [(0x1012, true), (0x1014, false)].into();
         for result in [
             check_exclusives(text, read),
             check_exclusives_mapped(text, &mapping, read),
