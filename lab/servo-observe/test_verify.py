@@ -1,271 +1,398 @@
 #!/usr/bin/env python3
-"""Host tests of servo-observe/verify.py on synthetic UART0 captures (no hardware run exists):
-a clean boot of each image passes, and each check fails, stays undecided or reports a row that
-did not run as documented."""
-import importlib.util
+"""Host tests of the servo-observe verifier on synthetic captures (no image has run on
+hardware). Each rule of `verify.py` has a case here."""
 from pathlib import Path
+import runpy
 import unittest
 
-SPEC = importlib.util.spec_from_file_location("sobs_verify", Path(__file__).parent / "verify.py")
-v = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(v)
+V = runpy.run_path(str(Path(__file__).with_name("verify.py")))
+verify, worst = V["verify"], V["worst"]
 
-LOW, HIGH, TICKS = 625, 1875, 2500
-CYCLES = {LOW: 2500, HIGH: 7500}  # SM cycles at 200 MHz
-PERIOD = 10000
+# ---- wrap captures ---------------------------------------------------------------------------
 
 
 def word(high, period):
-    return ~(((period - 8) // 3) << 16 | ((high - 8) // 3)) & 0xFFFFFFFF
+    """The capture word whose decode is (high, period), rounded to the 3-cycle quantum."""
+    def count(cycles):
+        return ~((cycles - 8) // 3) & 0xFFFF
+    return count(period) << 16 | count(high)
 
 
-def hexes(pairs):
-    return ",".join(f"{word(h, p):08x}" for h, p in pairs)
+LOW_W, HIGH_W, PERIOD = word(2500, 10000), word(7500, 10000), 10000
 
 
-def update_line(i, old, new, pairs, flags=0, stalled=0, seen=10):
-    return (f"SOBS_P1_UPDATE i={i} from={old} to={new} phase_us={seen} seen_to_write_us={seen} "
-            f"write_us=1 flags={flags} stalled={stalled} words={hexes(pairs)}")
+def hexes(words):
+    return ",".join(f"{w:08x}" for w in words)
 
 
-def good_update(i, old, new):
-    # Written in period 2; the new duty from period 3 on (wrap latching).
-    pairs = [(CYCLES[old], PERIOD)] * 3 + [(CYCLES[new], PERIOD)] * 5
-    return update_line(i, old, new, pairs)
+def update(i, change=None):
+    """Update `i` of the plan: from HIGH at i = 0, alternating; old, old, old, new × 5."""
+    frm, to = (1875, 625) if i % 2 == 0 else (625, 1875)
+    old, new = (HIGH_W, LOW_W) if frm == 1875 else (LOW_W, HIGH_W)
+    f = dict(i=i, frm=frm, to=to, phase=(i // 2 * 37) % 50, issued=1, result="ok", seen=(i // 2 * 37) % 50,
+             write=3, flags=0, stalled=0, words=[old, old, old] + [new] * 5)
+    f.update(change or {})
+    return (f"SOBS_P1_UPDATE i={f['i']} from={f['frm']} to={f['to']} phase_us={f['phase']} issued={f['issued']} "
+            f"result={f['result']} seen_to_write_us={f['seen']} write_us={f['write']} flags={f['flags']} "
+            f"stalled={f['stalled']} n={len(f['words'])} words={hexes(f['words'])}\n")
 
 
-def window(w, kind, a, b, a_old=None, b_old=None, change_at=None, phase=300, a_period=1000):
-    """Edges of 15 periods from sample 100; with `change_at`, periods from it on carry the new
-    duty."""
-    a_old = a if a_old is None else a_old
-    b_old = b if b_old is None else b_old
-    lists = {k: [] for k in ("a_rise", "a_fall", "b_rise", "b_fall")}
-    for n in range(15):
-        new = change_at is not None and n >= change_at
-        for ch, old_d, new_d, offset, period in (("a", a_old, a, 100, a_period), ("b", b_old, b, 100 + phase, 1000)):
-            start = offset + n * period
-            duty = new_d if new else old_d
-            lists[f"{ch}_rise"].append(start)
-            lists[f"{ch}_fall"].append(start + duty * 1000 // TICKS)
-    edges = " ".join(f"{k}={','.join(map(str, v))}" for k, v in lists.items())
-    write = 320 if kind == "update" else 4294967295
-    return (f"SOBS_P2_WINDOW w={w} kind={kind} a={a} b={b} write_at_us={write} span_us=805 "
-            f"{edges} overflow=0 first=32")
+def edges(duty_before, duty_after, switch, offset):
+    rises = [r for r in range(offset, 16000, 1000) if r >= 33]
+    falls = []
+    for r in range(offset - 1000, 16000, 1000):
+        f = r + (duty_before if r < switch else duty_after)
+        if 33 <= f < 16000:
+            falls.append(f)
+    return rises, falls
 
 
-def wrap_capture(updates=None, windows=None, end="SOBS_WRAP_END p1=complete p2=complete gpio22=0 gpio23=0"):
-    lines = [
-        "SOBS_BOOT PLAT_INIT ok=1",
-        f"SOBS_WRAP_START clk_sys=200000000 period_ticks={TICKS} low={LOW} high={HIGH} "
-        "p1_sm_hz=200000000 p2_sm_hz=20000000",
-        f"SOBS_P1_STEADY duty=low ticks={LOW} flags=0 stalled=0 words={hexes([(2500, PERIOD)] * 63 + [(2503, 10001)])}",
-        f"SOBS_P1_STEADY duty=high ticks={HIGH} flags=0 stalled=0 words={hexes([(7500, PERIOD)] * 64)}",
-    ]
+def window(w, change=None):
+    update = w >= 8
+    # Duties in samples: 625 ticks -> 250, 1875 -> 750. The swap writes at 300 µs + ...
+    swaps = w - 8 + 1 if update else 0
+    a, b = (625, 1875) if swaps % 2 == 0 else (1875, 625)
+    old_a, old_b = (b, a) if update else (a, b)
+    f = dict(w=w, kind="update" if update else "steady", a=a, b=b, issued=int(update), result="ok",
+             write=(300, 302, 304) if update else (0, 0, 0), span=812, gap=1, stall_in=0, stall_done=0,
+             stall_after=1, overflow=0, samples=16000, offset_a=100, offset_b=350, switch=None)
+    f.update(change or {})
+    switch = f["switch"] if f["switch"] is not None else (6400 if update else 10**9)
+    duty = {625: 250, 1875: 750}
+    ar, af = edges(duty[old_a], duty[a], switch, f["offset_a"])
+    br, bf = edges(duty[old_b], duty[b], switch, f["offset_b"])
+    lists = {"a_rise": ar, "a_fall": af, "b_rise": br, "b_fall": bf}
+    lists.update(f.get("lists", {}))
+
+    def show(values):
+        return ",".join(map(str, values)) if values else "none"
+    return (f"SOBS_P2_WINDOW w={f['w']} kind={f['kind']} a={f['a']} b={f['b']} issued={f['issued']} "
+            f"result={f['result']} write_from_us={f['write'][0]} write0_us={f['write'][1]} write1_us={f['write'][2]} "
+            f"span_us={f['span']} poll_gap_us={f['gap']} stall_in_window={f['stall_in']} "
+            f"stall_at_done={f['stall_done']} stall_after={f['stall_after']} "
+            + " ".join(f"{k}={show(v)}" for k, v in lists.items())
+            + f" overflow={f['overflow']} first=32 samples={f['samples']}\n")
+
+
+END_WRAP = ("SOBS_WRAP_END p1=ok p2=ok ctrl12=0x00000005 ctrl13=0x00000005 pad12=0x000000d6 pad13=0x000000d6 "
+            "rio_oe=0x00000000 pad22=0x000000d6 pad23=0x000000d6 samples=900 gpio22_high=0 gpio23_high=0\n")
+START_WRAP = ("SOBS_WRAP_START clk_sys=200000000 period_ticks=2500 low=625 high=1875 updates=1000 bins=50 "
+              "steady_windows=8 update_windows=16 p2_sm_hz=20000000\n")
+
+
+def wrap(updates=None, windows=None, steady=None, end=END_WRAP, start=START_WRAP, p1_done="ok", p2_done="ok"):
+    if steady is None:
+        steady = [f"SOBS_P1_STEADY duty={d} ticks={t} result=ok flags=0 stalled=0 n=64 words={hexes([w] * 64)}\n"
+                  for d, t, w in (("low", 625, LOW_W), ("high", 1875, HIGH_W))]
     if updates is None:
-        updates, cur = [], HIGH
-        for i in range(1000):
-            nxt = LOW if cur == HIGH else HIGH
-            updates.append(good_update(i, cur, nxt))
-            cur = nxt
-    lines += updates
-    lines.append("SOBS_P1_DONE result=complete")
+        updates = [update(i) for i in range(1000)]
     if windows is None:
-        windows = [window(w, "steady", LOW, HIGH) for w in range(8)]
-        a, b = LOW, HIGH
-        for w in range(8, 24):
-            windows.append(window(w, "update", b, a, a_old=a, b_old=b, change_at=7))
-            a, b = b, a
-    lines += windows
-    if end:
-        lines.append(end)
-    return "\n".join(f"[2026-12-10T00:00:00+00:00] {line}" for line in lines) + "\n"
+        windows = [window(w) for w in range(24)]
+    return ("[12:00:00.000] SOBS_BOOT PLAT_INIT ok=1 clk_sys=200000000\n" + start + "".join(steady)
+            + "".join(updates) + f"SOBS_P1_DONE result={p1_done}\n" + "".join(windows)
+            + f"SOBS_P2_DONE result={p2_done}\n" + end)
 
 
-def results(rows):
-    return {name: result for name, result, _ in rows}
-
-
-def reason(rows, row):
-    return next(detail for name, _, detail in rows if name == row)
+def rows(image, text):
+    return {name: (result, detail) for name, result, detail in verify(image, text)}
 
 
 class Wrap(unittest.TestCase):
-    def rows(self, text):
-        return v.verify("wrap", text)
+    def row(self, text, name):
+        return rows("wrap", text)[name]
 
     def test_clean_boot_passes(self):
-        rows = self.rows(wrap_capture())
-        self.assertEqual(set(results(rows).values()), {"PASS"}, rows)
-        self.assertIn("latency_periods=1:1000", reason(rows, "p1_update"))
-        self.assertIn("phase_samples=300", reason(rows, "p2"))
+        out = rows("wrap", wrap())
+        for name in ("p1_steady", "p1_update", "p2", "end"):
+            self.assertEqual(out[name][0], "PASS", out[name])
+        self.assertIn("bins_down=50 bins_up=50", out["p1_update"][1])
+        self.assertIn("latency_periods=0:", out["p1_update"][1])
+        self.assertIn("mixed_periods=0", out["p2"][1])
 
-    def test_neither_and_split_are_separate_failures(self):
-        neither = [(2500, PERIOD)] * 3 + [(5000, PERIOD)] + [(7500, PERIOD)] * 4
-        rows = self.rows(wrap_capture(updates=[update_line(0, LOW, HIGH, neither)]))
-        self.assertEqual(results(rows)["p1_update"], "FAIL")
-        self.assertIn(f"neither at period 1: {v.decode(word(5000, PERIOD))}", reason(rows, "p1_update"))
-        split = [(2500, PERIOD)] * 3 + [(2500, 5000)] + [(7500, PERIOD)] * 4
-        rows = self.rows(wrap_capture(updates=[update_line(0, LOW, HIGH, split)]))
-        self.assertIn(f"split at period 1: {v.decode(word(2500, 5000))}", reason(rows, "p1_update"))
+    def invalid(self, text, needle):
+        out = rows("wrap", text)
+        self.assertEqual(list(out), ["capture"], out)
+        self.assertEqual(out["capture"][0], "INVALID")
+        self.assertIn(needle, out["capture"][1])
 
-    def test_revert_not_seen_and_early_fail(self):
-        revert = [(2500, PERIOD)] * 3 + [(7500, PERIOD), (2500, PERIOD)] + [(7500, PERIOD)] * 3
-        self.assertIn("revert", reason(self.rows(wrap_capture(updates=[update_line(0, LOW, HIGH, revert)])), "p1_update"))
-        never = [(2500, PERIOD)] * 8
-        self.assertIn("not_seen", reason(self.rows(wrap_capture(updates=[update_line(0, LOW, HIGH, never)])), "p1_update"))
-        early = [(2500, PERIOD), (7500, PERIOD)] + [(7500, PERIOD)] * 6
-        self.assertIn("new_before_write", reason(self.rows(wrap_capture(updates=[update_line(0, LOW, HIGH, early)])), "p1_update"))
+    def test_the_capture_is_read_strictly(self):
+        good = wrap()
+        self.invalid(good.rstrip("\n"), "cut off")
+        self.invalid(good + "RP1 panicked\n", "panic")
+        lines = good.splitlines(keepends=True)
+        self.invalid("".join(lines[:4] + lines[-1:] + lines[4:-1]), "expected")
+        self.invalid(good.replace("updates=1000", "updates=999"), "the plan says")
+        self.invalid(good.replace("SOBS_P1_UPDATE i=5 ", "SOBS_P1_UPDATE i=4 "), "update 4 where 5 belongs")
+        self.invalid(good.replace(" stalled=0 n=8", " stalled=0 stalled=1 n=8", 1), "field stalled twice")
+        self.invalid(good.replace(" write_us=3", "", 1), "match no record")
+        self.invalid(good.replace(" write_us=3", " write_us=3 bonus=1", 1), "match no record")
+        self.invalid(good.replace("issued=1", "issued=2", 1), "is not 0 or 1")
+        self.invalid(good.replace("n=64 words=", "n=1 words=", 1), "64 words, n=1")
+        self.invalid(good.replace("w=8 kind=update", "w=8 kind=steady", 1), "window 8 is steady")
+        self.invalid(wrap(p1_done="capture_timeout"), "SOBS_P1_DONE")
+        self.invalid(wrap(updates=[update(i) for i in range(999)]), "SOBS_P1_DONE")
+        self.invalid(good.replace("a_rise=", "a_rise=40,", 1), "do not alternate")
 
-    def test_stalled_capture_is_undecided_and_missing_updates_not_run(self):
-        good = [good_update(i, HIGH if i % 2 == 0 else LOW, LOW if i % 2 == 0 else HIGH) for i in range(999)]
-        stalled = update_line(999, LOW, HIGH, [(2500, PERIOD)] * 8, stalled=1)
-        self.assertEqual(results(self.rows(wrap_capture(updates=good + [stalled])))["p1_update"], "UNDECIDED")
-        rows = self.rows(wrap_capture(updates=good[:10]))
-        self.assertEqual(results(rows)["p1_update"], "NOT_RUN")
+    def test_p1_labels(self):
+        for change, label in ((dict(words=[HIGH_W, HIGH_W, HIGH_W, word(2500, 10300)] + [LOW_W] * 4), "split"),
+                              (dict(words=[HIGH_W, HIGH_W, HIGH_W, word(10000, 10000)] + [LOW_W] * 4), "split"),
+                              (dict(words=[HIGH_W, HIGH_W, HIGH_W, word(5000, 10000)] + [LOW_W] * 4), "neither"),
+                              (dict(words=[HIGH_W, LOW_W, HIGH_W] + [LOW_W] * 5), "new_before_write"),
+                              (dict(words=[HIGH_W, HIGH_W, HIGH_W, LOW_W, HIGH_W] + [LOW_W] * 3), "revert"),
+                              (dict(words=[HIGH_W] * 8), "not_seen")):
+            ups = [update(i) for i in range(1000)]
+            ups[10] = update(10, change)
+            result, detail = self.row(wrap(updates=ups), "p1_update")
+            self.assertEqual(result, "FAIL", detail)
+            self.assertIn(f"update 10 1875->625: {label}", detail)
 
-    def test_noisy_steady_capture_is_undecided(self):
-        text = wrap_capture().replace(
-            f"words={hexes([(7500, PERIOD)] * 64)}",
-            f"words={hexes([(7500, PERIOD)] * 63 + [(7530, PERIOD)])}")
-        rows = self.rows(text)
-        self.assertEqual(results(rows)["p1_steady"], "UNDECIDED")
-        self.assertEqual(results(rows)["p1_update"], "NOT_RUN")
+    def test_p1_issuance_and_capture(self):
+        ups = [update(i) for i in range(5)] + [update(5, dict(issued=0, result="capture_timeout", words=[HIGH_W]))]
+        result, detail = self.row(wrap(updates=ups, p1_done="capture_timeout"), "p1_update")
+        self.assertEqual(result, "NOT_RUN", detail)
+        ups[5] = update(5, dict(issued=1, result="capture_timeout", words=[HIGH_W] * 4))
+        result, detail = self.row(wrap(updates=ups, p1_done="capture_timeout"), "p1_update")
+        self.assertEqual(result, "NOT_RUN", detail)  # the 994 updates after it never ran
+        self.assertIn("undecided=1", detail)
+        ups = [update(i) for i in range(1000)]
+        ups[3] = update(3, dict(flags=1))
+        self.assertEqual(self.row(wrap(updates=ups), "p1_update")[0], "UNDECIDED")
+        # A write whose bracket reaches the next period: latency not reported.
+        ups[3] = update(3, dict(seen=47, phase=47))
+        self.assertIn("latency_unresolved=1", self.row(wrap(updates=ups), "p1_update")[1])
 
-    def test_wrong_period_fails(self):
-        text = wrap_capture().replace(f"period_ticks={TICKS}", "period_ticks=2400")
-        self.assertEqual(results(self.rows(text))["p1_steady"], "FAIL")
+    def test_p1_steady(self):
+        bad = [f"SOBS_P1_STEADY duty=low ticks=625 result=ok flags=0 stalled=0 n=64 words={hexes([word(2600, 10000)] * 64)}\n",
+               f"SOBS_P1_STEADY duty=high ticks=1875 result=ok flags=0 stalled=0 n=64 words={hexes([HIGH_W] * 64)}\n"]
+        result, detail = self.row(wrap(steady=bad), "p1_steady")
+        self.assertEqual(result, "FAIL", detail)
 
-    def test_p2_split_phase_and_values(self):
-        windows = [window(w, "steady", LOW, HIGH) for w in range(24)]
-        windows[3] = window(3, "steady", LOW, HIGH, a_period=990)
-        self.assertIn("split on a", reason(self.rows(wrap_capture(windows=windows)), "p2"))
-        windows = [window(w, "steady", LOW, HIGH) for w in range(24)]
-        windows[5] = window(5, "steady", LOW, HIGH, phase=320)
-        self.assertIn("phase 300", reason(self.rows(wrap_capture(windows=windows)), "p2"))
-        windows = [window(w, "steady", LOW, HIGH) for w in range(24)]
-        windows[8] = window(8, "update", HIGH, LOW, a_old=LOW, b_old=HIGH, change_at=None)
-        self.assertIn("not_seen", reason(self.rows(wrap_capture(windows=windows)), "p2"))
+    def test_p2_update_windows(self):
+        def with_window(n, change):
+            ws = [window(w) for w in range(24)]
+            ws[n] = window(n, change)
+            return wrap(windows=ws)
+        # The new duty shows before the write.
+        result, detail = self.row(with_window(10, dict(switch=3400)), "p2")
+        self.assertEqual(result, "FAIL", detail)
+        self.assertIn("new_before_write", detail)
+        # A write too early for two complete old periods before it.
+        result, detail = self.row(with_window(10, dict(switch=1400, write=(60, 62, 64))), "p2")
+        self.assertEqual(result, "UNDECIDED", detail)
+        # Stalls inside the window, and at its end.
+        self.assertEqual(self.row(with_window(10, dict(stall_in=1)), "p2")[0], "UNDECIDED")
+        self.assertEqual(self.row(with_window(3, dict(stall_done=1)), "p2")[0], "UNDECIDED")
+        # Not issued, and lost after the write.
+        ws = [window(w) for w in range(10)] + [window(10, dict(issued=0, result="p2_update", lists={
+            "a_rise": [], "a_fall": [], "b_rise": [], "b_fall": []}))]
+        self.assertEqual(self.row(wrap(windows=ws, p2_done="p2_update"), "p2")[0], "NOT_RUN")
+        # An early UNDECIDED window does not hide a later FAIL.
+        ws = [window(w) for w in range(24)]
+        ws[2] = window(2, dict(stall_in=1))
+        ws[12] = window(12, dict(switch=3400))
+        self.assertEqual(self.row(wrap(windows=ws), "p2")[0], "FAIL")
 
-    def test_p2_mixed_periods_are_reported_not_judged(self):
-        windows = [window(w, "steady", LOW, HIGH) for w in range(8)]
-        for w in range(8, 24):
-            # b changes one period after a.
-            line = window(w, "update", HIGH, LOW, a_old=LOW, b_old=HIGH, change_at=7)
-            line_b = window(w, "update", HIGH, LOW, a_old=LOW, b_old=HIGH, change_at=8)
-            f, g = v.fields(line), v.fields(line_b)
-            line = line.replace(f"b_fall={f['b_fall']}", f"b_fall={g['b_fall']}")
-            windows.append(line)
-        rows = self.rows(wrap_capture(windows=windows))
-        self.assertEqual(results(rows)["p2"], "PASS", rows)
-        self.assertIn("mixed_periods=16", reason(rows, "p2"))
+    def test_p2_phase_is_circular(self):
+        # GPIO23 rises 1 sample before GPIO22 in some windows and 1 after in others: phases
+        # 999 and 1, which are 2 apart modulo the period.
+        ws = [window(w, dict(offset_b=99 if w % 2 else 101)) for w in range(24)]
+        result, detail = self.row(wrap(windows=ws), "p2")
+        self.assertEqual(result, "PASS", detail)
+        ws = [window(w) for w in range(24)]
+        ws[5] = window(5, dict(offset_b=360))
+        self.assertEqual(self.row(wrap(windows=ws), "p2")[0], "FAIL")
 
-    def test_pads_left_high_fail_and_missing_end_not_run(self):
-        text = wrap_capture(end="SOBS_WRAP_END p1=complete p2=complete gpio22=1 gpio23=0")
-        self.assertEqual(results(self.rows(text))["end"], "FAIL")
-        self.assertEqual(results(self.rows(wrap_capture(end=None)))["end"], "NOT_RUN")
-
-    def test_panic_fails_the_image(self):
-        self.assertEqual(results(self.rows(wrap_capture() + "panicked at x\n"))["image"], "FAIL")
-
-
-RECORD = " blocked=1 trip_arm={arm} reason={reason} code_core={core} code={code} pin={pin} register={register}"
-ARMED = "armed=1 arm={arm} armed_samples=1000 armed_en_high=1000 armed_pwm_high=500"
-
-
-def trip(rep, **over):
-    f = dict(arm=rep + 1, done=1, in_high=1, en_low=1, en_low_us=3, en_high_after=0, pwm_high_after=0,
-             samples=900, max_gap_us=2, reason="Latch", core=1, code=0x5B, pin="none", register="none")
-    f.update(over)
-    return ("SOBS_TRIP rep={rep} " + ARMED + " done={done} in_high={in_high} en_low={en_low} en_low_us={en_low_us} "
-            "en_high_after={en_high_after} pwm_high_after={pwm_high_after} samples={samples} "
-            "max_gap_us={max_gap_us}" + RECORD).format(rep=rep, **f)
-
-
-def audit(rep, **over):
-    f = dict(arm=rep + 21, restored=0, en_low=1, en_low_us=4000, pwm_high_before=900, samples_before=950,
-             en_high_after=0, pwm_high_after=0, ctrl_after="0x00000000", reason="PinAudit", core="none",
-             code="none", pin=12, register="Ctrl")
-    f.update(over)
-    return ("SOBS_AUDIT rep={rep} " + ARMED + " original=0x00000000 written=0x0000f000 ctrl_after={ctrl_after} "
-            "restored={restored} en_low={en_low} en_low_us={en_low_us} pwm_high_before={pwm_high_before} "
-            "samples_before={samples_before} en_high_after={en_high_after} pwm_high_after={pwm_high_after} "
-            "samples=900 max_gap_us=3" + RECORD).format(rep=rep, **f)
-
-
-def end_drop(**over):
-    f = dict(arm=41, en_low_us=3, reason="Latch", core=1, code=0xFFFF, pin="none", register="none")
-    f.update(over)
-    return ("SOBS_END kind=drop " + ARMED + " done=1 en_low=1 en_low_us={en_low_us} en_high_after=0 "
-            "pwm_high_after=0 samples=900 max_gap_us=2" + RECORD).format(**f)
-
-
-def end_stop(**over):
-    f = dict(arm=41, en_low_us=12, state="Some(Stopped)", stop_reason=0x5B, reason="Conditions", core="none",
-             code="none", pin="none", register="none")
-    f.update(over)
-    return ("SOBS_END kind=stop " + ARMED + " done=1 en_low=1 en_low_us={en_low_us} en_high_after=0 "
-            "pwm_high_after=0 samples=900 max_gap_us=2 state={state} stop_reason={stop_reason}" + RECORD).format(**f)
+    def test_end(self):
+        self.assertEqual(self.row(wrap(end=END_WRAP.replace("pad12=0x000000d6", "pad12=0x00000056")), "end")[0], "FAIL")
+        self.assertEqual(self.row(wrap(end=END_WRAP.replace("ctrl13=0x00000005", "ctrl13=0x0000c005")), "end")[0], "FAIL")
+        self.assertEqual(self.row(wrap(end=END_WRAP.replace("pad22=0x000000d6", "pad22=0x00000096")), "end")[0], "UNDECIDED")
+        self.assertEqual(self.row(wrap(end=END_WRAP.replace("gpio23_high=0", "gpio23_high=3")), "end")[0], "FAIL")
 
 
-def trips_capture(trips=None, audits=None, end=None, final="SOBS_TRIPS_END samples=5000 gpio22_high=0 gpio23_high=0 ctrl12=0x0"):
-    lines = ["SOBS_BOOT PLAT_INIT ok=1",
-             "SOBS_TRIPS_START period_ticks=2500 duty=1250 code=91 reps=20 end=drop"]
-    lines += [trip(r) for r in range(20)] if trips is None else trips
-    lines += [audit(r) for r in range(20)] if audits is None else audits
-    lines.append(end_drop() if end is None else end)
-    if final:
-        lines.append(final)
-    return "\n".join(lines) + "\n"
+# ---- trips captures --------------------------------------------------------------------------
+
+ARMED = "armed=1 arm={arm} armed_samples=1000 armed_en_high=1000 armed_pwm_high=500 armed_rises=20 armed_gap_us=2 run_words=1"
+WATCH = ("watch_from_us=-40 samples=1500 unwitnessed=0 en_fell=1 en_last_high_us={high} en_low_us={low} "
+         "en_high_after=0 pwm_high_after=0 gap_after_us=2 covered_us=1000 pwm_low=1 pwm_low_us={pwm} monitor_tick=0")
+SAFE12, SAFE13 = 0x0000E000, 0x0000E005
+
+
+def record(arm, reason="Latch", core="1", code="91", pin="none", register="none", blocked=1):
+    return f"blocked={blocked} trip_arm={arm} reason={reason} code_core={core} code={code} pin={pin} register={register}"
+
+
+def cleanup(row, rep, confirmed=1):
+    return (f"SOBS_CLEANUP row={row} rep={rep} early=0 ctrl12=0x{SAFE12:08x} ctrl13=0x{SAFE13:08x} pad12=0x00000016 "
+            f"pad13=0x00000016 words_safe={confirmed} low_samples=200 high_samples=0 blocked=1 confirmed={confirmed}\n")
+
+
+def trip(rep, arm, **kw):
+    f = dict(issued=1, acked=1, rise_seen=1, rise=2, owner_tick=0, high=1, low=3, pwm=4)
+    f.update(kw)
+    text = (f"SOBS_TRIP rep={rep} " + ARMED.format(arm=arm)
+            + f" ready=1 issued={f['issued']} acked={f['acked']} owner_armed=1 rise_seen={f['rise_seen']} "
+            f"rise_to_call_us={f['rise']} owner_tick={f['owner_tick']} "
+            + WATCH.format(high=f["high"], low=f["low"], pwm=f["pwm"]) + " " + record(arm, **f.get("rec", {})))
+    for old, new in f.get("replace", ()):
+        text = text.replace(old, new)
+    return text + "\n" + cleanup("trip", rep)
+
+
+def audit(rep, arm, **kw):
+    f = dict(readback="0x0000f000", high=2400, low=2402, pwm=2403, low_after=0)
+    f.update(kw)
+    text = (f"SOBS_AUDIT rep={rep} " + ARMED.format(arm=arm)
+            + f" ready=1 issued=1 written=0x0000f000 readback={f['readback']} ctrl_after={f.get('ctrl_after', '0x0000e000')} "
+            f"pwm_low_after_write={f['low_after']} " + WATCH.format(high=f["high"], low=f["low"], pwm=f["pwm"])
+            + " " + record(arm, reason="PinAudit", core="none", code="none", pin="12", register="Ctrl"))
+    for old, new in f.get("replace", ()):
+        text = text.replace(old, new)
+    return text + "\n" + cleanup("audit", rep)
+
+
+def end(kind, arm):
+    stop = " stop_state=Some(Stopped) stop_reason=91" if kind == "stop" else ""
+    rec = record(arm, code="65535") if kind == "drop" else record(arm, reason="Terminal", core="none", code="none")
+    return (f"SOBS_END kind={kind} " + ARMED.format(arm=arm) + " ready=1 issued=1 acked=1 owner_armed=1 rise_seen=0 "
+            f"rise_to_call_us=0 owner_tick=0 " + WATCH.format(high=1, low=3, pwm=4) + stop + " " + rec + "\n"
+            + cleanup("end", 0))
+
+
+END_TRIPS = ("SOBS_TRIPS_END samples=9000 max_gap_us=3 gpio22_high=0 gpio23_high=0 run_known=1 run12=0x00000000 "
+             "run13=0x00000005 ctrl12=0x0000e000 ctrl13=0x0000e005 pad_run12=0x00000016 pad_run13=0x00000016 "
+             "pad12=0x00000016 pad13=0x00000016 state=Blocked\n")
+
+
+def trips(kind="drop", trips_=None, audits=None, tail=None, end_line=END_TRIPS):
+    trips_ = trips_ if trips_ is not None else [trip(r, r + 1) for r in range(20)]
+    audits = audits if audits is not None else [audit(r, r + 21) for r in range(20)]
+    tail = tail if tail is not None else end(kind, 41)
+    return ("SOBS_BOOT PLAT_INIT ok=1\n"
+            f"SOBS_TRIPS_START period_ticks=2500 duty=1250 code=91 cleanup_code=193 reps=20 end={kind}\n"
+            + "".join(trips_) + "".join(audits) + tail + end_line)
 
 
 class Trips(unittest.TestCase):
-    def rows(self, text):
-        return results(v.verify("trips", text))
+    def out(self, text, image="trips"):
+        return rows(image, text)
 
-    def test_clean_boot_passes(self):
-        rows = v.verify("trips", trips_capture())
-        self.assertEqual(set(results(rows).values()), {"PASS"}, rows)
-        self.assertEqual(self.rows(trips_capture(end=end_stop()))["end"], "PASS")
+    def result(self, text, row, image="trips"):
+        return self.out(text, image)[row]
 
-    def test_bounds(self):
-        self.assertEqual(self.rows(trips_capture(trips=[trip(r) for r in range(19)] + [trip(19, en_low_us=56)]))["trip"], "FAIL")
-        self.assertEqual(self.rows(trips_capture(trips=[trip(r, en_low_us=55) for r in range(20)]))["trip"], "PASS")
-        self.assertEqual(self.rows(trips_capture(audits=[audit(r, en_low_us=6056) for r in range(20)]))["audit"], "FAIL")
-        self.assertEqual(self.rows(trips_capture(end=end_stop(en_low_us=56)))["end"], "FAIL")
-        self.assertEqual(self.rows(trips_capture(end=end_drop(en_low_us=56)))["end"], "FAIL")
+    def test_clean_boots_pass(self):
+        for image, kind in (("trips", "drop"), ("trips-stop", "stop")):
+            out = self.out(trips(kind), image)
+            for name in ("trip", "audit", "end", "final"):
+                self.assertEqual(out[name][0], "PASS", (image, out[name]))
+        self.assertIn("attribution_owner=20", self.out(trips())["trip"][1])
 
-    def test_outputs_after_the_fall_and_records(self):
-        self.assertEqual(self.rows(trips_capture(trips=[trip(0, pwm_high_after=1)] + [trip(r) for r in range(1, 20)]))["trip"], "FAIL")
-        self.assertEqual(self.rows(trips_capture(trips=[trip(r, code=1) for r in range(20)]))["trip"], "FAIL")
-        self.assertEqual(self.rows(trips_capture(audits=[audit(r, reason="Latch") for r in range(20)]))["audit"], "FAIL")
-        self.assertEqual(self.rows(trips_capture(audits=[audit(r, ctrl_after="0x0000f000") for r in range(20)]))["audit"], "FAIL")
-        self.assertEqual(self.rows(trips_capture(end=end_drop(code=0x5B)))["end"], "FAIL")
-        self.assertEqual(self.rows(trips_capture(end=end_stop(state="None")))["end"], "FAIL")
+    def invalid(self, text, needle, image="trips"):
+        out = self.out(text, image)
+        self.assertEqual(out["capture"][0], "INVALID", out)
+        self.assertIn(needle, out["capture"][1])
 
-    def test_restored_audit_fails(self):
-        self.assertEqual(self.rows(trips_capture(audits=[audit(0, restored=1, en_low=0)] + [audit(r) for r in range(1, 20)]))["audit"], "FAIL")
+    def test_the_capture_is_read_strictly(self):
+        good = trips()
+        self.invalid(good, "end=drop, the image is stop", image="trips-stop")
+        self.invalid(trips(trips_=[trip(0, 1)] * 20), "rep=0 where 1 belongs")
+        self.invalid(good.replace("SOBS_CLEANUP row=trip rep=3", "SOBS_CLEANUP row=trip rep=4", 1), "SOBS_CLEANUP of trip 4")
+        self.invalid(good.replace("owner_tick=0 ", "owner_tick=0 owner_tick=1 ", 1), "twice")
+        self.invalid(good.replace(" covered_us=1000", "", 1), "match no record")
+        self.invalid(good.replace("en_fell=1", "en_fell=2", 1), "not 0 or 1")
+        self.invalid(good.rstrip("\n"), "cut off")
+        self.invalid(good.replace("SOBS_TRIPS_END", "SOBS_ABORT row=end rep=0 reason=owner\nSOBS_TRIPS_END"), "SOBS_ABORT reason")
+        self.invalid(trips(audits=[audit(r, r + 21) for r in range(19)]), "39 of 41 rows without SOBS_ABORT")
 
-    def test_stimulus_not_happened_is_not_run(self):
-        rows = self.rows(trips_capture(trips=["SOBS_TRIP rep=0 armed=0"] + [trip(r) for r in range(1, 20)]))
-        self.assertEqual(rows["trip"], "NOT_RUN")
-        self.assertEqual(self.rows(trips_capture(audits=[audit(r) for r in range(5)]))["audit"], "NOT_RUN")
-        self.assertEqual(self.rows(trips_capture(end="SOBS_END kind=drop armed=0"))["end"], "NOT_RUN")
-        self.assertEqual(self.rows("SOBS_BOOT\n"), {"trips": "NOT_RUN"})
+    def test_trip_rules(self):
+        cases = (
+            (dict(issued=0), "NOT_RUN", "not issued"),
+            (dict(rise=21), "UNDECIDED", "rising edge"),
+            (dict(rise_seen=0), "UNDECIDED", "rising edge"),
+            (dict(high=56, low=60), "FAIL", "past the bound"),
+            (dict(high=50, low=60), "UNDECIDED", "across the bound"),
+            (dict(low=0), "UNDECIDED", "not after the stimulus"),
+            (dict(replace=[("unwitnessed=0", "unwitnessed=3")]), "UNDECIDED", "before any high"),
+            (dict(replace=[("covered_us=1000", "covered_us=900")]), "UNDECIDED", "covered"),
+            (dict(replace=[("gap_after_us=2", "gap_after_us=40")]), "UNDECIDED", "covered"),
+            (dict(replace=[("pwm_high_after=0", "pwm_high_after=1")]), "FAIL", "after EN fell"),
+            (dict(replace=[("en_fell=1", "en_fell=0")]), "FAIL", "did not fall"),
+            (dict(rec=dict(code="90")), "FAIL", "want Latch 1 91"),
+            (dict(replace=[("armed_rises=20", "armed_rises=12")]), "FAIL", "rises"),
+            (dict(replace=[("run_words=1", "run_words=0")]), "FAIL", "RUN words"),
+        )
+        for change, result, needle in cases:
+            ts = [trip(r, r + 1) for r in range(20)]
+            ts[7] = trip(7, 8, **change)
+            got = self.result(trips(trips_=ts), "trip")
+            self.assertEqual(got[0], result, (change, got))
+            self.assertIn(needle, got[1])
+        ts = [trip(r, r + 1) for r in range(20)]
+        ts[2] = trip(2, 3, owner_tick=1)
+        self.assertIn("attribution_ambiguous=1 attribution_owner=19", self.result(trips(trips_=ts), "trip")[1])
+        # Every trial counts before the worst: an UNDECIDED one does not hide a later FAIL.
+        ts[3] = trip(3, 4, rise=30)
+        ts[9] = trip(9, 10, high=70, low=80)
+        self.assertEqual(self.result(trips(trips_=ts), "trip")[0], "FAIL")
 
-    def test_undecided(self):
-        self.assertEqual(self.rows(trips_capture(trips=[trip(r, in_high=0) for r in range(20)]))["trip"], "UNDECIDED")
-        self.assertEqual(self.rows(trips_capture(audits=[audit(r, pwm_high_before=0) for r in range(20)]))["audit"], "UNDECIDED")
+    def test_rows_not_armed_or_not_ready(self):
+        ts = [trip(r, r + 1) for r in range(20)]
+        ts[4] = "SOBS_TRIP rep=4 armed=0\n" + cleanup("trip", 4)
+        ts[5] = (f"SOBS_TRIP rep=5 {ARMED.format(arm=6)} ready=0 {record(6, reason='none', core='none', code='none', blocked=0)}\n"
+                 + cleanup("trip", 5))
+        got = self.result(trips(trips_=ts), "trip")
+        self.assertEqual(got[0], "NOT_RUN", got)
+        self.assertIn("not_run=2", got[1])
 
-    def test_unarmed_output_and_final_pads_fail(self):
-        bad = trip(0).replace("armed_en_high=1000", "armed_en_high=999")
-        self.assertEqual(self.rows(trips_capture(trips=[bad] + [trip(r) for r in range(1, 20)]))["trip"], "FAIL")
-        final = "SOBS_TRIPS_END samples=5000 gpio22_high=0 gpio23_high=3 ctrl12=0x0"
-        self.assertEqual(self.rows(trips_capture(final=final))["final"], "FAIL")
-        self.assertEqual(self.rows(trips_capture(final=None))["final"], "NOT_RUN")
+    def test_an_unanswered_or_unconfirmed_row_ends_the_campaign(self):
+        ts = [trip(r, r + 1) for r in range(6)] + [trip(6, 7, acked=0) + "SOBS_ABORT row=trip rep=6 reason=owner\n"]
+        out = self.out(trips(trips_=ts, audits=[], tail=""))
+        self.assertEqual(out["trip"][0], "NOT_RUN", out)
+        self.assertIn("undecided=1", out["trip"][1])
+        self.assertEqual(out["audit"][0], "NOT_RUN")
+        self.assertEqual(out["end"][0], "NOT_RUN")
+        ts = [trip(r, r + 1) for r in range(6)] + [trip(6, 7).replace("words_safe=1", "words_safe=0").replace(
+            "confirmed=1", "confirmed=0") + "SOBS_ABORT row=trip rep=6 reason=cleanup\n"]
+        out = self.out(trips(trips_=ts, audits=[], tail=""))
+        self.assertEqual(out["trip"][0], "FAIL", out)
+        self.assertIn("cleanup not confirmed", out["trip"][1])
+        # A missing SOBS_ABORT after an unconfirmed cleanup is malformed.
+        bad = trips().replace("confirmed=1\n", "confirmed=0\n", 1)
+        self.invalid(bad, "no SOBS_ABORT")
 
-    def test_worst_outcome_and_exit_status(self):
-        self.assertEqual(v.worst(["PASS", "UNDECIDED", "NOT_RUN"]), "NOT_RUN")
-        self.assertEqual(v.worst(["PASS", "NOT_RUN", "FAIL"]), "FAIL")
+    def test_audit_rules(self):
+        cases = (
+            (dict(readback="0x0000e000"), "UNDECIDED", "read back"),
+            (dict(low_after=1), "UNDECIDED", "GPIO22 low after the write"),
+            (dict(high=20, low=22, pwm=23), "UNDECIDED", "not longer than a PWM high time"),
+            (dict(ctrl_after="0x0000f000"), "FAIL", "after EN fell"),
+            (dict(high=6100, low=6200, pwm=6201), "FAIL", "past the bound"),
+            (dict(replace=[("en_fell=1", "en_fell=0")]), "FAIL", "did not fall by the cutoff"),
+            (dict(replace=[("reason=PinAudit", "reason=Latch")]), "FAIL", "want PinAudit"),
+        )
+        for change, result, needle in cases:
+            au = [audit(r, r + 21) for r in range(20)]
+            au[11] = audit(11, 32, **change)
+            got = self.result(trips(audits=au), "audit")
+            self.assertEqual(got[0], result, (change, got))
+            self.assertIn(needle, got[1])
+
+    def test_end_rows(self):
+        bad = trips().replace("code=65535", "code=91")
+        self.assertEqual(self.result(bad, "end")[0], "FAIL")
+        bad = trips("stop").replace("stop_reason=91", "stop_reason=0")
+        self.assertEqual(self.result(bad, "end", "trips-stop")[0], "FAIL")
+
+    def test_final_state(self):
+        self.assertEqual(self.result(trips(end_line=END_TRIPS.replace("ctrl12=0x0000e000", "ctrl12=0x00000000")), "final")[0], "FAIL")
+        self.assertEqual(self.result(trips(end_line=END_TRIPS.replace("pad13=0x00000016 state", "pad13=0x00000096 state")), "final")[0], "FAIL")
+        self.assertEqual(self.result(trips(end_line=END_TRIPS.replace("gpio22_high=0", "gpio22_high=2")), "final")[0], "FAIL")
+        self.assertEqual(self.result(trips(end_line=END_TRIPS.replace("max_gap_us=3", "max_gap_us=30")), "final")[0], "UNDECIDED")
+        self.assertEqual(self.result(trips(end_line=END_TRIPS.replace("state=Blocked", "state=Armed")), "final")[0], "FAIL")
+
+    def test_outcome_order(self):
+        self.assertEqual(worst(["PASS", "UNDECIDED", "NOT_RUN"]), "NOT_RUN")
+        self.assertEqual(worst(["NOT_RUN", "INVALID"]), "INVALID")
+        self.assertEqual(worst(["INVALID", "FAIL"]), "FAIL")
 
 
 if __name__ == "__main__":
