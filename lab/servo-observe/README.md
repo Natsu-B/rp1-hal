@@ -199,6 +199,14 @@ each, the images at eb65b1ce:
   code (proc1 Stopped with 0x5b, gate Blocked, EN's first low sample 4 µs after the call).
 - The audit rows still record PinAudit, GPIO12, CTRL: 20 of 20 in each image, EN's first low
   sample 123–134 µs after the write. Trip rows record Latch, the drop row Latch with DROPPED.
+
+**HW · 2026-12-10**, `wrap` built with the release profile, one cold boot, the image at 622cde2d:
+
+- PASS, with the same numbers as the "z" build above. P1 steady 2504 / 7502 / 10001; 1,000 of
+  1,000 updates PASS over all 50 offset bins in both directions, no failure label, the new
+  width in the next period for the 920 resolvable writes, 80 not resolvable. P2: 24 of 24
+  windows PASS, `mixed` 0, poll gaps 3–4 µs, no stall while a transfer ran. End: both pins GPIO
+  inputs, both loopbacks low.
 - A one-tick race remains (docs/safety.md): if the monitor read proc1's state as Running just
   before the owner's end and FORCE, that tick records `PinAudit` on a clean stop. The record
   cannot tell this from a foreign write, so the verifier judges it FAIL, not UNDECIDED; it
