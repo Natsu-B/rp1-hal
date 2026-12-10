@@ -1047,20 +1047,44 @@ fn a_report_before_a_core_end_keeps_its_latch_record() {
     }
 }
 
-/// A core that is not running but never ended (not started) is `Conditions` too.
+/// A core that is not running but never ended (not started) is `Conditions` too, and the audit
+/// boundary is the same as for an end: a SAFE CTRL passes, a CTRL outside RUN and SAFE or a
+/// wrong PAD is still that pin's `PinAudit`.
 #[test]
 fn a_core_that_is_not_running_but_not_ended_is_conditions() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    record(bench(0), || {
-        let safe = armed();
-        rp1_rt::status::__state_word(1).store(CoreState::NotStarted.word(), Relaxed);
-        at(20_000);
-        tick();
-        let trip = read_trip().unwrap();
-        assert_eq!(trip.reason, Some(Reason::Conditions));
-        assert_eq!(trip.pin, None);
-        core::mem::forget(safe);
-    });
+    for foreign in [
+        None,
+        Some((MOTOR.ctrl() as usize, MOTOR.safe_ctrl(), None)),
+        Some((
+            MOTOR.ctrl() as usize,
+            MOTOR.run_ctrl() | 1 << 12,
+            Some(PinRegister::Ctrl),
+        )),
+        Some((MOTOR.pad_addr() as usize, 0x80, Some(PinRegister::Pad))),
+    ] {
+        record(bench(0), || {
+            let safe = armed();
+            rp1_rt::status::__state_word(1).store(CoreState::NotStarted.word(), Relaxed);
+            if let Some((address, value, _)) = foreign {
+                crate::test_mmio::write(address, value);
+            }
+            at(20_000);
+            tick();
+            let trip = read_trip().unwrap();
+            match foreign.and_then(|(_, _, register)| register) {
+                None => {
+                    assert_eq!(trip.reason, Some(Reason::Conditions));
+                    assert_eq!(trip.pin, None);
+                }
+                Some(register) => {
+                    assert_eq!(trip.reason, Some(Reason::PinAudit));
+                    assert_eq!(trip.pin, Some(PinMismatch { gpio: 12, register }));
+                }
+            }
+            core::mem::forget(safe);
+        });
+    }
 }
 
 /// `status::stop` on the monitor core masks nothing: its own SysTick records `Conditions`.
@@ -1102,4 +1126,35 @@ fn a_parked_monitor_core_is_kept_forced_by_the_backstop_without_a_record() {
         core::mem::forget(safe);
     });
     assert!(trace.writes.contains(&(EN.ctrl() as usize, EN.safe_ctrl())));
+}
+
+/// The record's order is the code's: clk_sys first (no pin read), then progress (no audit),
+/// then the pin audit. A foreign CTRL together with an owner end is `PinAudit` only on a tick
+/// that reaches the audit.
+#[test]
+fn a_foreign_write_with_a_core_end_yields_to_clock_and_progress() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (clock_off, now, reason) in [
+        (true, 25_000, Reason::Clock),
+        (false, 40_001, Reason::Conditions),
+        (false, 25_000, Reason::PinAudit),
+    ] {
+        record(bench(0), || {
+            let safe = armed();
+            // The monitor sees the last service change at 20 ms; P = 20 ms.
+            at(20_000);
+            tick();
+            assert_eq!(published_state().state, State::Armed);
+            unsafe { __end(&TABLE, 1, CoreState::Stopped.word()) };
+            crate::test_mmio::write(MOTOR.ctrl() as usize, MOTOR.run_ctrl() | 1 << 12);
+            if clock_off {
+                switch_clk_sys(false);
+            }
+            at(now);
+            tick();
+            let trip = read_trip().unwrap();
+            assert_eq!(trip.reason, Some(reason), "clock_off={clock_off} at {now}");
+            core::mem::forget(safe);
+        });
+    }
 }
