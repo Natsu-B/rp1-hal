@@ -3,7 +3,8 @@
 `rp1_hal::pwm` owns PWM0 or PWM1 as a whole, with four trailing-edge channels,
 independent 32-bit counters and compares, and optional owned GPIO outputs. This implementation
 has static gates (2026-11-27) and the hardware results below. PWM1 has reload IRQ results
-and no external waveform. Exact update timing remains **HW 未検証**.
+and no external waveform. Exact update timing remains **HW 未検証**; the shape of the waveform
+around duty updates is HW (2026-12-10, below).
 
 ## PWM0 loopback results (HW, 2026-11-05)
 
@@ -110,6 +111,17 @@ request SET_UPDATE (GLOBAL_CTRL bit 31, self-clearing), following the Linux driv
 DUTY and RANGE have separate write strobes. The RP1 datasheet (Table 26) places their
 running-channel updates at counter overflow. The setter returns after issuing the writes.
 Waveform application occurs in hardware. Its precise timing is **HW 未検証**.
+**HW · 2026-12-10** (`lab/servo-observe` `wrap` at 3e3689cc, one cold boot, PWM0 at 20 kHz
+through the GPIO12→22 and GPIO13→23 loopbacks): a waveform-shape check across nominal write
+offsets, not a latency measurement. 1,000 duty updates on channel 0 (25 % ↔ 75 %, both
+directions, write offsets over all fifty 1 µs bins of the period), each captured by PIO at
+15 ns resolution for two periods before and six after the write: no period with a high time of
+neither width, no split period, no new width before the write, no revert. Where the write's
+TIMER bracket lay inside one period (920 of 1,000), the new width appeared in the next period;
+80 were not resolvable. Runts shorter than 15 ns are not excluded. Two-channel sampling at
+50 ns, 24 windows: the requested duties, a constant phase, and in 16 swaps of both duties each
+channel old then new around its own write; no paired period showed one channel's new duty with
+the other's old one (`mixed` 0, reported, not a promise of the HAL).
 The driver returns immediately because waiting for a period boundary could take
 about 86 s at the maximum RANGE.
 

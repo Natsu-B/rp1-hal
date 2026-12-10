@@ -1,10 +1,9 @@
 # servo-observe
 
-**STATIC · not run.** Three images that observe, through the bench's permanent loopbacks, what
-the servo skeleton's hardware records leave open: a PWM output at a nonzero duty while its duty
-changes (`wrap`), and the safety gate's trips from a running PWM output (`trips` and its stop
-variant). Nothing here has run on hardware; the verifier and its host tests run on synthetic
-captures only.
+Three images that observe, through the bench's permanent loopbacks, what the servo skeleton's
+hardware records leave open: a PWM output at a nonzero duty while its duty changes (`wrap`), and
+the safety gate's trips from a running PWM output (`trips` and its stop variant). Results so far
+are in "Hardware" below; the audit row has not yet been observed.
 
 | Image | Build | Verifier | Host test |
 |---|---|---|---|
@@ -136,6 +135,13 @@ is this lab's; SLACK = 50 µs covers one sampling turn and its TIMER read. The l
 measure W or M (`lab/safe-outputs` does, with probes this image does not carry). A row can show
 a gross failure to force within its bound; it cannot confirm W.
 
+The sampler runs on proc0, the monitor core, so the monitor's SysTick preempts it. No sample is
+taken while the tick's handler runs; when that tick is the one that FORCEs (the audit row), EN's
+fall lies between the last high sample before the handler and the first low one after it, and
+the bracket's width includes the handler's time. The verifier judges that bracket as above (a
+bracket across the bound is UNDECIDED), so the preemption can widen the uncertainty but not hide
+a late fall. Sampling from proc1 would not remove it: the backstop's SysTick runs there.
+
 Attribution: a trip, drop or stop row is `owner` when neither core's SysTick (the monitor's or
 the backstop's, which also FORCE) came between the stimulus and EN's first low sample, and
 `ambiguous` otherwise. It is reported, not judged.
@@ -150,3 +156,27 @@ owner that stops making progress, a stalled monitor, a READ_BACK trip, a clk_sys
 foreign writer that keeps writing (docs/safety.md §5 gives that row no bound); nor anything
 about a link loss or a command timeout, which the safety gate has no source for (the lease,
 S1b, is not implemented).
+
+## Hardware
+
+**HW · 2026-12-10**, one cold boot per image, the images at 3e3689cc:
+
+- `wrap`: PASS. P1: 1,000 of 1,000 updates PASS in both directions over all 50 offset bins, no
+  failure label; the new width in the next period for the 920 updates whose write was resolvable,
+  80 not resolvable. P2: 24 of 24 windows PASS, `mixed` 0, poll gaps 3–4 µs, no stall while a
+  transfer ran (`stall_after` 1 in every window, reported, not judged; expected, as the state machine
+  keeps sampling after DMA stopped reading). End: both pins GPIO inputs, both loopbacks low.
+- `trips` and `end-stop`: trip rows 20 of 20 PASS (EN's first low sample 3–7 µs after the call,
+  attribution `owner` 20 of 20) and the end rows PASS (drop 6 µs, stop 6 µs); final PASS. These
+  are the lab criteria above, not a confirmation of W.
+- The audit row was not observed: in all 40 rows the write read back as written and the monitor
+  blocked with PinAudit on GPIO12 CTRL, but proc0's capture ended on its first sample, taken
+  before the write. Its no-fall cutoff compared the later write time with an unsigned
+  difference, which wrapped. The cutoff is now signed, the capture records where it ended and
+  its largest gap before EN fell, and a capture that ended before the bound is UNDECIDED, not
+  FAIL. The 2026-12-10 verdict for this row was FAIL from that defect; the row needs a rerun.
+- In the `end-stop` image the monitor's record after the owner's `status::stop` is
+  `PinAudit`, GPIO13, CTRL, not the core's end: proc1's status word shows Stopped with 0x5b. The
+  owner's end FORCEs the pins while the gate is still Armed, and the monitor's next tick finds
+  the safe words where it expects the RUN words before it acts on the stopped core. The
+  verifier does not judge the record's reason for this row.
