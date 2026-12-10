@@ -343,6 +343,22 @@ class V7Fixtures(unittest.TestCase):
         for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED)):
             self.rejects(fixture, uart0 + message, "fault marker")
 
+    def test_key_value_fields_are_not_fault_markers(self):
+        # a244: servo-observe prints `stalled=0`; the case-insensitive STALL matched it.
+        fields = ("SOBS_P1_STEADY duty=low ticks=625 result=ok flags=0 stalled=0 n=64 words=f2fcfcbf\n"
+                  "SOBS_P2_WINDOW w=0 stall_in_window=0 stall_at_done=0 stall_after=1 fault=0 panic=0\n")
+        for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED)):
+            self.passes(fixture, uart0 + fields)
+        self.peripherals_pass(CUT + [(CUT[-1][0], fields.encode())])
+
+    def test_stall_markers_still_reject(self):
+        for marker in ("RELAY_STALL tx started=0x1 done=0x0", "DOWNIRQ_STALL ring=0 at=3 pending=1",
+                       "SAFE_OWNER_STALL rep=0 arm=1", "FAULT core=0 pc=0x20000141 lr=0x0",
+                       "proc1 stalled waiting for the ring", "proc0 fault", "proc0 panicked at x.rs:1"):
+            with self.subTest(marker=marker):
+                for fixture, uart0 in (("dual-core", EXAMPLE), ("startup-probes", PROBED)):
+                    self.rejects(fixture, uart0 + marker + "\n", "fault marker")
+
     def test_probe_before_platform_init_counts_as_duplicate(self):
         first, *_ = PROBES.splitlines(keepends=True)
         self.rejects("startup-probes", first + PROBED, "found 2")
