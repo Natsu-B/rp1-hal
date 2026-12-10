@@ -136,6 +136,8 @@ struct Watch {
     en_high_after: u32,
     pwm_high_after: u32,
     max_gap_after: u32,
+    /// The longest gap between samples until EN fell.
+    max_gap_before: u32,
     /// The last PWM-low sample while EN was still high.
     pwm_low_before_fall: Option<u32>,
     pwm_last_high: Option<u32>,
@@ -159,6 +161,7 @@ impl Watch {
             en_high_after: 0,
             pwm_high_after: 0,
             max_gap_after: 0,
+            max_gap_before: 0,
             pwm_low_before_fall: None,
             pwm_last_high: None,
             pwm_low_since: None,
@@ -179,6 +182,9 @@ impl Watch {
             }
             cvr = c;
             watch.samples += 1;
+            if watch.fall.is_none() {
+                watch.max_gap_before = watch.max_gap_before.max(at.wrapping_sub(last));
+            }
             match watch.fall {
                 None if en => {
                     watch.seen_high = true;
@@ -244,9 +250,11 @@ impl Watch {
             None => (0, rel(self.last_en_high, origin), 0, 0),
         };
         log!(
-            " watch_from_us={} samples={} unwitnessed={} en_fell={fell} en_last_high_us={last_high} en_low_us={low} en_high_after={} pwm_high_after={} gap_after_us={} covered_us={covered} pwm_low={} pwm_low_us={} monitor_tick={}",
+            " watch_from_us={} watch_to_us={} samples={} gap_before_us={} unwitnessed={} en_fell={fell} en_last_high_us={last_high} en_low_us={low} en_high_after={} pwm_high_after={} gap_after_us={} covered_us={covered} pwm_low={} pwm_low_us={} monitor_tick={}",
             rel(self.start, origin),
+            rel(self.end, origin),
             self.samples,
+            self.max_gap_before,
             self.unwitnessed,
             self.en_high_after,
             self.pwm_high_after,
@@ -627,10 +635,12 @@ impl Rows {
         let run = self.run.unwrap();
         let written = run.ctrl12 | FORCE_HIGH;
         let (at, readback) = (Cell::new(0), Cell::new(0));
+        // The first sample precedes the write, so its time is compared signed: an unsigned
+        // difference from the later write would read as past the cutoff.
         let watch = Watch::run(
             |w, t| {
                 w.observed(t)
-                    || (w.fall.is_none() && t.wrapping_sub(at.get()) >= AUDIT_CUTOFF_US)
+                    || (w.fall.is_none() && rel(t, at.get()) >= AUDIT_CUTOFF_US as i32)
                     || t.wrapping_sub(w.start) >= AUDIT_CUTOFF_US + OBSERVE_US
             },
             || {

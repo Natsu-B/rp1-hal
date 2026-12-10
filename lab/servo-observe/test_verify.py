@@ -212,7 +212,7 @@ class Wrap(unittest.TestCase):
 # ---- trips captures --------------------------------------------------------------------------
 
 ARMED = "armed=1 arm={arm} armed_samples=1000 armed_en_high=1000 armed_pwm_high=500 armed_rises=20 armed_gap_us=2 run_words=1"
-WATCH = ("watch_from_us=-40 samples=1500 unwitnessed=0 en_fell=1 en_last_high_us={high} en_low_us={low} "
+WATCH = ("watch_from_us=-40 watch_to_us={to} samples=1500 gap_before_us=2 unwitnessed=0 en_fell=1 en_last_high_us={high} en_low_us={low} "
          "en_high_after=0 pwm_high_after=0 gap_after_us=2 covered_us=1000 pwm_low=1 pwm_low_us={pwm} monitor_tick=0")
 SAFE12, SAFE13 = 0x0000E000, 0x0000E005
 
@@ -232,7 +232,7 @@ def trip(rep, arm, **kw):
     text = (f"SOBS_TRIP rep={rep} " + ARMED.format(arm=arm)
             + f" ready=1 issued={f['issued']} acked={f['acked']} owner_armed=1 rise_seen={f['rise_seen']} "
             f"rise_to_call_us={f['rise']} owner_tick={f['owner_tick']} "
-            + WATCH.format(high=f["high"], low=f["low"], pwm=f["pwm"]) + " " + record(arm, **f.get("rec", {})))
+            + WATCH.format(high=f["high"], low=f["low"], pwm=f["pwm"], to=f.get("to", f["low"] + 1000)) + " " + record(arm, **f.get("rec", {})))
     for old, new in f.get("replace", ()):
         text = text.replace(old, new)
     return text + "\n" + cleanup("trip", rep)
@@ -243,7 +243,7 @@ def audit(rep, arm, **kw):
     f.update(kw)
     text = (f"SOBS_AUDIT rep={rep} " + ARMED.format(arm=arm)
             + f" ready=1 issued=1 written=0x0000f000 readback={f['readback']} ctrl_after={f.get('ctrl_after', '0x0000e000')} "
-            f"pwm_low_after_write={f['low_after']} " + WATCH.format(high=f["high"], low=f["low"], pwm=f["pwm"])
+            f"pwm_low_after_write={f['low_after']} " + WATCH.format(high=f["high"], low=f["low"], pwm=f["pwm"], to=f.get("to", f["low"] + 1000))
             + " " + record(arm, reason="PinAudit", core="none", code="none", pin="12", register="Ctrl"))
     for old, new in f.get("replace", ()):
         text = text.replace(old, new)
@@ -254,7 +254,7 @@ def end(kind, arm):
     stop = " stop_state=Some(Stopped) stop_reason=91" if kind == "stop" else ""
     rec = record(arm, code="65535") if kind == "drop" else record(arm, reason="Terminal", core="none", code="none")
     return (f"SOBS_END kind={kind} " + ARMED.format(arm=arm) + " ready=1 issued=1 acked=1 owner_armed=1 rise_seen=0 "
-            f"rise_to_call_us=0 owner_tick=0 " + WATCH.format(high=1, low=3, pwm=4) + stop + " " + rec + "\n"
+            f"rise_to_call_us=0 owner_tick=0 " + WATCH.format(high=1, low=3, pwm=4, to=1003) + stop + " " + rec + "\n"
             + cleanup("end", 0))
 
 
@@ -316,6 +316,7 @@ class Trips(unittest.TestCase):
             (dict(replace=[("gap_after_us=2", "gap_after_us=40")]), "UNDECIDED", "covered"),
             (dict(replace=[("pwm_high_after=0", "pwm_high_after=1")]), "FAIL", "after EN fell"),
             (dict(replace=[("en_fell=1", "en_fell=0")]), "FAIL", "did not fall"),
+            (dict(to=30, replace=[("en_fell=1", "en_fell=0")]), "UNDECIDED", "EN not seen low"),
             (dict(rec=dict(code="90")), "FAIL", "want Latch 1 91"),
             (dict(replace=[("armed_rises=20", "armed_rises=12")]), "FAIL", "rises"),
             (dict(replace=[("run_words=1", "run_words=0")]), "FAIL", "RUN words"),
@@ -366,7 +367,11 @@ class Trips(unittest.TestCase):
             (dict(high=20, low=22, pwm=23), "UNDECIDED", "not longer than a PWM high time"),
             (dict(ctrl_after="0x0000f000"), "FAIL", "after EN fell"),
             (dict(high=6100, low=6200, pwm=6201), "FAIL", "past the bound"),
-            (dict(replace=[("en_fell=1", "en_fell=0")]), "FAIL", "did not fall by the cutoff"),
+            (dict(to=6200, replace=[("en_fell=1", "en_fell=0")]), "FAIL", "did not fall by 6200"),
+            # HW 2026-12-10: the capture ended on its first sample, before the write.
+            (dict(to=-2, replace=[("en_fell=1", "en_fell=0")]), "UNDECIDED", "EN not seen low"),
+            (dict(to=6200, replace=[("en_fell=1", "en_fell=0"), ("gap_before_us=2", "gap_before_us=90")]),
+             "UNDECIDED", "EN not seen low"),
             (dict(replace=[("reason=PinAudit", "reason=Latch")]), "FAIL", "want PinAudit"),
         )
         for change, result, needle in cases:

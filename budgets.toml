@@ -128,7 +128,7 @@ hot_exits = 0
 [servo-observe-trips]
 package = "servo-observe"
 declaration_sha256 = "611495d4f9c27c1f601f7309f415b78da1ae2b05fe9dfbb3e5cd70a92d6e20ab"
-image = 28536
+image = 28648
 isram = 2924
 dsram = 4536
 link_page = 256
@@ -141,7 +141,7 @@ hot_exits = 0
 [servo-observe-end-stop]
 package = "servo-observe"
 declaration_sha256 = "611495d4f9c27c1f601f7309f415b78da1ae2b05fe9dfbb3e5cd70a92d6e20ab"
-image = 29832
+image = 29936
 isram = 2924
 dsram = 4536
 link_page = 256

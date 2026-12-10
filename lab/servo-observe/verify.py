@@ -58,7 +58,9 @@ and first low sample from the stimulus time:
 - every row: armed (else NOT_RUN): EN high in every armed sample, GPIO22 high in 30-70 % of
   them with 19-21 rising edges in 1 ms, the RUN words plain; ready right before the stimulus and
   issued (else NOT_RUN); the owner's answer (else UNDECIDED; the campaign ends). EN fell after
-  a witnessed high sample (else UNDECIDED; no fall at all is FAIL): by the bound if its first
+  a witnessed high sample (else UNDECIDED). No fall is FAIL only if the capture reached the bound
+  with no gap above GAP_US before it, else UNDECIDED (a capture lost after issuance). By the
+  bound if its first
   low sample is, late (FAIL) if its last high sample is past the bound, UNDECIDED if the gap
   between them straddles it. From W after the fall, OBSERVE_US covered with no gap above
   GAP_US (else UNDECIDED) and no EN or GPIO22 high sample (else FAIL). Its cleanup confirmed
@@ -619,7 +621,7 @@ def verify_wrap(recs):
 
 ARMED = ("arm", "armed_samples", "armed_en_high", "armed_pwm_high", "armed_rises", "armed_gap_us", "run_words")
 RECORD = ("blocked", "trip_arm", "reason", "code_core", "code", "pin", "register")
-WATCH = ("watch_from_us", "samples", "unwitnessed", "en_fell", "en_last_high_us", "en_low_us",
+WATCH = ("watch_from_us", "watch_to_us", "samples", "gap_before_us", "unwitnessed", "en_fell", "en_last_high_us", "en_low_us",
          "en_high_after", "pwm_high_after", "gap_after_us", "covered_us", "pwm_low", "pwm_low_us",
          "monitor_tick")
 OWNER = ("ready", "issued", "acked", "owner_armed", "rise_seen", "rise_to_call_us", "owner_tick")
@@ -728,7 +730,12 @@ def armed(rec, where):
 def en_fall(rec, where, bound):
     """EN's latency: the first low sample's time, judged against `bound` by its bracket."""
     if not rec.flag("en_fell"):
-        fail(f"{where}: EN did not fall in the window")
+        # No fall is a failure only if the capture covered the bound without a gap; a capture
+        # that ended or paused before it cannot tell.
+        if rec.int("watch_to_us") < bound or rec.int("gap_before_us") > GAP_US:
+            undecided(f"{where}: EN not seen low, capture to {rec['watch_to_us']} µs with gap "
+                      f"{rec['gap_before_us']} µs, bound {bound}")
+        fail(f"{where}: EN did not fall by {rec['watch_to_us']} µs, bound {bound}")
     if rec.int("unwitnessed"):
         undecided(f"{where}: EN low before any high sample")
     low, high = rec.int("en_low_us"), rec.int("en_last_high_us")
@@ -787,7 +794,7 @@ def audit_row(rec, clean, safe):
     if rec.hex("readback") != rec.hex("written"):
         undecided(f"{where}: CTRL read back {rec['readback']}, written {rec['written']}")
     if not rec.flag("en_fell"):
-        fail(f"{where}: EN did not fall by the cutoff")
+        en_fall(rec, where, SLOW_BOUND)
     if rec.flag("pwm_low_after_write"):
         undecided(f"{where}: GPIO22 low after the write while EN was high")
     if rec.int("en_last_high_us") <= HIGH_US + 5:
