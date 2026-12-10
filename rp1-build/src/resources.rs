@@ -804,13 +804,21 @@ fn platform_module(d: &metadata::Declaration) -> String {
     )
 }
 
-/// `rp1::log`: the declared UART0 logger, empty without `[log]`.
+/// rp1-rt's hook for a core's end (`__rp1_log_end`), empty without `[log]`. rp1-rt calls it
+/// with the calling core, only where neither that context nor what it interrupted continues
+/// (`Logger::end_of_core`'s contract).
+const NO_LOG: &str = "#[doc(hidden)] #[unsafe(no_mangle)] unsafe fn __rp1_log_end(_core: u32) {}\n";
+
+/// `rp1::log`: the declared UART0 logger, and rp1-rt's hook that gives up an ended core's
+/// claim on it; only the empty hook without `[log]`.
 fn log_module(d: &metadata::Declaration) -> String {
     let Some(log) = &d.log else {
-        return String::new();
+        return NO_LOG.to_string();
     };
     format!(
         "pub mod log {{\n\
+         #[doc(hidden)] #[unsafe(no_mangle)] #[inline(never)] \
+         unsafe fn __rp1_log_end(core: u32) {{ unsafe {{ LOGGER.end_of_core(core) }} }}\n\
          #[unsafe(link_section=\".shared\")] static LOGGER: ::rp1_hal::logging::Logger = \
          unsafe {{ ::rp1_hal::logging::Logger::new() }};\n\
          pub fn init(core: &mut ::rp1_rt::Proc0) -> Result<(),::rp1_hal::Error> {{ \

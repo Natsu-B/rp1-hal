@@ -301,6 +301,7 @@ Ok(unsafe { setup.__finish((self.started.0, self.started.1, self.started.2, out)
 }
 }
 }
+#[doc(hidden)] #[unsafe(no_mangle)] unsafe fn __rp1_log_end(_core: u32) {}
 
 /// What a parked core does for SCMI besides IRQ57 (rp1-rt): nothing when proc0 serves.
 #[doc(hidden)]

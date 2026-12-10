@@ -1,10 +1,11 @@
 //! This firmware's status words on the link page ([`rp1_proto::status`]), for Linux.
 //!
 //! The startup code begins a new `EPOCH` and marks each core running before its `main`. A core
-//! then ends in one terminal state via [`stop`], [`record_panic`] or [`record_fault`]. The
+//! then ends in one terminal state via [`stop`], [`record_panic`] or a fault. The
 //! details (reason, line, file) are written before the state, and a terminal state is never
 //! overwritten, so Linux can trust the details of the first terminal state it reads.
-//! The default panic handler calls [`record_panic`] first, then parks the context. A panic before the
+//! The default panic handler gives up the log claim, calls [`record_panic`], then parks the
+//! context; a custom one calls [`record_panic`] and ends in [`park`]. A panic before the
 //! startup code marked the core running is not recorded.
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use rp1_proto::{
@@ -113,8 +114,14 @@ fn timer_us() -> u32 {
     0
 }
 
-/// Report a deliberate stop with `code`, then park this core in `wait_for_event`.
+/// Report a deliberate stop with `code`, then park this core in `wait_for_event`. The context
+/// it runs in and every context of this core it interrupted are abandoned, so it also gives up
+/// this core's claim on the declared log if the stop cut one of its messages.
 pub fn stop(code: u32) -> ! {
+    stop_with(code, wait_forever)
+}
+#[inline(always)]
+fn stop_with(code: u32, wait: fn() -> !) -> ! {
     finish(
         CORE.load(Relaxed),
         CoreState::Stopped,
@@ -123,15 +130,41 @@ pub fn stop(code: u32) -> ! {
         0,
         clear_file,
     );
+    wait()
+}
+
+/// Abandon the context this runs in, and every context of this core it interrupted: gives up
+/// this core's claim on the declared log if one of them was inside a message, then waits for
+/// events forever. For a custom panic handler, after [`record_panic`]. Unlike the default
+/// panic handler it masks nothing: handlers that preempt the wait still run and return to it.
+pub fn park() -> ! {
+    park_with(wait_forever)
+}
+#[inline(always)]
+fn park_with(wait: fn() -> !) -> ! {
+    give_up_log();
+    wait()
+}
+
+#[inline(always)]
+fn wait_forever() -> ! {
     loop {
         crate::wait_for_event();
     }
 }
+
+/// [`end_log`] for this core. Only on a path that never returns to the context it runs in.
+#[inline(always)]
+pub(crate) fn give_up_log() {
+    end_log(CORE.load(Relaxed));
+}
+
 /// Publish a deliberate stop before the vector owner delivers the terminal wake and parks.
-#[cfg(all(feature = "link-wake", feature = "test-hooks"))]
+/// It returns, so it leaves the log claim alone; the [`stop`] that must follow gives it up.
+#[cfg(any(test, all(feature = "link-wake", feature = "test-hooks")))]
 #[doc(hidden)]
 pub fn __record_stop_before_park(code: u32) {
-    finish(
+    record(
         CORE.load(Relaxed),
         CoreState::Stopped,
         code,
@@ -180,33 +213,38 @@ pub fn terminal_inline(core: u8) -> Option<Terminal> {
     })
 }
 
-/// Report a panic. For a panic handler; it does not park the core.
+/// Report a panic. For a panic handler; it does not park the core and returns.
+///
+/// It leaves the log claim alone: the caller may still be inside a message (a `Display` impl
+/// that calls it). A custom panic handler ends in [`park`] or [`stop`], which give the claim
+/// up; the default one gives it up before it parks.
 ///
 /// With the `panic-location` feature it also records the file and line. That costs several KiB
 /// of image (`docs/protocol.md` §9): reading `info` keeps every call site's
 /// `fmt::Arguments` and the `Debug` code of every unwrapped error, which LTO otherwise removes.
 pub fn record_panic(info: &core::panic::PanicInfo<'_>) {
     #[cfg(feature = "panic-location")]
-    let (file, line) = info.location().map_or(("", 0), |l| (l.file(), l.line()));
+    let location = Some(info.location().map_or(("", 0), |l| (l.file(), l.line())));
     #[cfg(not(feature = "panic-location"))]
-    {
+    let location = {
         let _ = info;
-        finish(CORE.load(Relaxed), CoreState::Panicked, 0, 0, 0, clear_file);
-    }
-    #[cfg(feature = "panic-location")]
-    record_panic_details(file, line);
+        None
+    };
+    record_panicked(location);
 }
 
-#[cfg(any(test, feature = "panic-location"))]
-fn record_panic_details(file: &str, line: u32) {
-    finish(
-        CORE.load(Relaxed),
-        CoreState::Panicked,
-        0,
-        line,
-        0,
-        |core| write_file(core, file),
-    );
+/// The record of [`record_panic`] for both feature forms: with a file and line, or without
+/// (the file field cleared). Like it, it leaves the log claim alone.
+#[inline(always)]
+fn record_panicked(location: Option<(&str, u32)>) {
+    let core = CORE.load(Relaxed);
+    match location {
+        #[cfg(any(test, feature = "panic-location"))]
+        Some((file, line)) => record(core, CoreState::Panicked, 0, line, 0, |core| {
+            write_file(core, file)
+        }),
+        _ => record(core, CoreState::Panicked, 0, 0, 0, clear_file),
+    }
 }
 
 #[cfg(any(test, feature = "panic-location"))]
@@ -217,8 +255,10 @@ fn write_file(core: u32, file: &str) {
     }
 }
 
-/// Report a fault: its exception number, stacked PC and CFSR. For a fault handler.
-pub fn record_fault(exception: u32, pc: u32, cfsr: u32) {
+/// Report a fault: its exception number, stacked PC and CFSR. For rp1-rt's fault handlers,
+/// which then park the faulting context or stop: like [`finish`], it gives up the log claim.
+#[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
+pub(crate) fn record_fault(exception: u32, pc: u32, cfsr: u32) {
     finish(
         CORE.load(Relaxed),
         CoreState::Fault,
@@ -239,8 +279,26 @@ fn clear_file(core: u32) {
     field(core, s::FILE + 12).store(0, Relaxed);
     field(core, s::FILE + 16).store(0, Relaxed);
 }
+/// The end of `core`: gives up its log claim ([`end_log`]), then [`record`]s the end. Only for
+/// paths that never resume the context they run in or any context it interrupted ([`stop`]
+/// and rp1-rt's fault handlers).
 #[inline(always)]
 fn finish(
+    core: u32,
+    state: CoreState,
+    reason: u32,
+    line: u32,
+    aux: u32,
+    write_file: impl FnOnce(u32),
+) {
+    // On every end, not only the first: a handler that still runs after a stop may log and end.
+    end_log(core);
+    record(core, state, reason, line, aux, write_file);
+}
+
+/// Records the first terminal state of `core` with its details; a later one changes nothing.
+#[inline(always)]
+fn record(
     core: u32,
     state: CoreState,
     reason: u32,
@@ -264,6 +322,30 @@ fn finish(
         #[cfg(any(test, feature = "link-wake"))]
         terminal_event(core);
     });
+}
+
+/// Gives up this core's claim on the declared log if the end cut one of its messages
+/// (`rp1_hal::logging::Logger::end_of_core`, through the generated `__rp1_log_end`, empty
+/// without a log). A new rp1-rt needs code generated by the matching rp1-build, which defines
+/// the hook; older generated code fails to link with an undefined `__rp1_log_end`.
+/// On a host the hook exists only in rp1-rt's unit tests, so another crate's host build that
+/// keeps [`stop`] does not need generated code.
+#[inline(always)]
+fn end_log(core: u32) {
+    #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
+    {
+        unsafe extern "Rust" {
+            /// # Safety
+            /// `core` is the calling core, and neither the caller nor any context of this core
+            /// it interrupted ever continues: a cut message is never continued.
+            fn __rp1_log_end(core: u32);
+        }
+        // SAFETY: `core` is this core's number, and every caller ([`finish`], [`park_with`],
+        // the default panic handler) never returns to the context it runs in.
+        unsafe { __rp1_log_end(core) }
+    }
+    #[cfg(not(any(test, all(target_arch = "arm", target_os = "none"))))]
+    let _ = core;
 }
 
 /// The terminal state, complete in SRAM when this returns.
@@ -335,6 +417,69 @@ mod tests {
 
     std::thread_local! {
         static TERMINAL_EVENT: core::cell::Cell<Option<Terminal>> = const { core::cell::Cell::new(None) };
+    }
+
+    std::thread_local! {
+        static LOG_ENDS: core::cell::RefCell<std::vec::Vec<u32>> = const { core::cell::RefCell::new(std::vec::Vec::new()) };
+    }
+    /// The hook that the generated code defines, here only noting the core it gets.
+    #[unsafe(no_mangle)]
+    fn __rp1_log_end(core: u32) {
+        LOG_ENDS.with(|ends| ends.borrow_mut().push(core));
+    }
+
+    /// The cores the hook was called with since the last call, on this thread.
+    pub(crate) fn log_ends() -> std::vec::Vec<u32> {
+        LOG_ENDS.with(|ends| ends.take())
+    }
+
+    /// Runs a diverging terminal entry whose wait panics instead of waiting.
+    fn parked(entry: impl FnOnce(fn() -> !)) {
+        fn wait() -> ! {
+            std::panic::panic_any("parked")
+        }
+        let parked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| entry(wait)));
+        assert_eq!(parked.unwrap_err().downcast_ref::<&str>(), Some(&"parked"));
+    }
+
+    /// The entries that abandon their context give up the core's log claim, also after the
+    /// first end (a handler that still runs after it may have been cut). The ones that return
+    /// to their caller only record: it may be inside a message that it goes on writing.
+    #[test]
+    fn only_entries_that_never_return_give_up_the_log() {
+        let _page = PAGE_LOCK.lock().unwrap();
+        start(0);
+        start(1);
+        log_ends();
+        parked(|wait| stop_with(5, wait));
+        assert_eq!(log_ends(), [1]);
+        assert_eq!(
+            terminal(1).map(|t| (t.state, t.reason)),
+            Some((CoreState::Stopped, 5))
+        );
+        parked(|wait| stop_with(6, wait));
+        parked(|wait| park_with(wait));
+        record_fault(6, 0, 0);
+        assert_eq!(log_ends(), [1, 1, 1]);
+        start(0);
+        record_fault(6, 0, 0);
+        assert_eq!(log_ends(), [0]);
+
+        // Returning recorders: the panic recorder in both feature forms and the lab's stop
+        // before its park.
+        start(1);
+        record_panicked(None);
+        assert_eq!(terminal(1).map(|t| t.state), Some(CoreState::Panicked));
+        start(1);
+        record_panicked(Some(("panic.rs", 3)));
+        assert_eq!(terminal(1).map(|t| t.state), Some(CoreState::Panicked));
+        start(1);
+        __record_stop_before_park(7);
+        assert_eq!(
+            terminal(1).map(|t| (t.state, t.reason)),
+            Some((CoreState::Stopped, 7))
+        );
+        assert_eq!(log_ends(), []);
     }
 
     pub(super) fn observe_terminal_event(core: u32) {

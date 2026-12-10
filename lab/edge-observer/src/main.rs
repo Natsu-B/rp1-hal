@@ -332,7 +332,5 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
         gpio_markers(MARKERS | SPI_MARKERS, false);
     }
     rp1_rt::status::record_panic(info);
-    loop {
-        rp1_rt::wait_for_event();
-    }
+    rp1_rt::status::park()
 }

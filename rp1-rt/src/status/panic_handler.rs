@@ -7,6 +7,8 @@ trait PanicCpu {
 // Avoid an extra frame on the interrupt stack when a handler panics.
 #[inline(always)]
 fn handle(regs: &mut impl PanicCpu, record: impl FnOnce()) -> ! {
+    // The handler never returns to the panicking context or what it interrupted.
+    crate::status::give_up_log();
     record();
     regs.mask_for_park();
     regs.enable_interrupts();
@@ -51,8 +53,8 @@ mod tests {
 
     use super::PanicCpu;
     use crate::status::{
-        CoreState, finish, record_panic_details, s, start,
-        tests::{PAGE_LOCK, file, read},
+        CoreState, record, record_panicked, s, start,
+        tests::{PAGE_LOCK, file, log_ends, read},
         write_file,
     };
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -95,8 +97,9 @@ mod tests {
             ([CoreState::Fault.word(), 6, 42, 7], "first.rs"),
         ] {
             start(0);
+            log_ends();
             if expected_words[0] == CoreState::Fault.word() {
-                finish(0, CoreState::Fault, 6, 42, 7, |core| {
+                record(0, CoreState::Fault, 6, 42, 7, |core| {
                     write_file(core, "first.rs")
                 });
             }
@@ -106,10 +109,12 @@ mod tests {
                 primask: true,
             };
             let parked = catch_unwind(AssertUnwindSafe(|| {
-                super::handle(&mut regs, || record_panic_details("panic.rs", 17))
+                super::handle(&mut regs, || record_panicked(Some(("panic.rs", 17))))
             }))
             .unwrap_err();
             assert_eq!(parked.downcast_ref::<&str>(), Some(&"parked"));
+            // The default handler gives up the log claim; `record_panic` alone does not.
+            assert_eq!(log_ends(), [0]);
             assert_eq!(words(), expected_words);
             assert_eq!(file(0), expected_file);
         }

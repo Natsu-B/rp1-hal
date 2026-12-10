@@ -23,9 +23,11 @@
 //! of the declaration does that part (`__rp1_scmi_park`).
 //!
 //! The default `default-panic-handler` feature installs the panic handler on bare-metal ARM.
-//! It calls [`status::record_panic`], sets BASEPRI to `0x40`, clears PRIMASK, and waits in
-//! a `wfi` loop. Any previously published terminal record is preserved. To supply a custom
-//! handler, set `default-features = false` for rp1-rt and keep `default-panic-handler` disabled
+//! It gives up this core's claim on the declared log, calls [`status::record_panic`], sets
+//! BASEPRI to `0x40`, clears PRIMASK, and waits in a `wfi` loop. Any previously published
+//! terminal record is preserved. To supply a custom handler (it records with
+//! [`status::record_panic`] and ends in [`status::park`] or [`status::stop`], which give up the
+//! log claim), set `default-features = false` for rp1-rt and keep `default-panic-handler` disabled
 //! throughout the firmware's dependency graph. Select other features such as
 //! `critical-section-single-core` explicitly as needed.
 //!

@@ -146,13 +146,20 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
   照合は「Armed なのに端子は FORCE 済み」（遅れて着いた FORCE）から出る唯一の経路なので必須。
 - **backstop**（もう一方の core の SysTick、周期 S）: 自分の未承認の報告がある間は毎回 FORCE。`MON_BEAT` が 4S 動かなければ 1 回だけ trip を報告して（code なし）、動くまで毎回 FORCE。
   開始時の `MON_BEAT` は 0 なので、監視が backstop より 4S 以上遅れて始まると起動時に 1 回報告する（無害、latch が 1 進むだけ）。
-- **core の終わり**（`status::stop`・panic・fault）: 詳細 → `STATE` → DSB → FORCE（`gate::end`）。feature `safety` の rp1-rt が `finish` の中で生成した hook を呼ぶ。
+- **core の終わり**（`status::stop`・panic・fault）: 詳細 → `STATE` → DSB → FORCE（`gate::end`）。feature `safety` の rp1-rt が終わりの記録（`record`。`stop`・fault は
+  `finish` から、panic は `record_panic` から）の中で生成した hook を呼ぶ。
+  その前に `stop`・fault（`finish`）と既定の panic handler は、最初の終わりかどうかの判定と FORCE より先に、ログの hook（`__rp1_log_end`、`[log]` が無ければ空）を毎回呼ぶ
+  （独自の panic handler では、`record_panic` の後の `status::park` か `stop` が呼ぶので、FORCE の後になる）。中身は有界で、
+  呼び出し、自 core の IN_LOG の load と分岐、切ったメッセージがあれば DMB と共有 SRAM の 1 語の store（UART に触れず、待たず、再試行しない）。
+  この前置きの間 `STATE` は Running のままで、もう一方の core の書き手がログに入りうる（STATIC）。新しい rp1-rt には、同じ版の rp1-build で生成し直した
+  binding が要る（古い生成コードでは `__rp1_log_end` が未定義で link に失敗する）。
 - **SCMI**（この版では proc0 の IRQ57 がサーバー。monitor でも owner でもよい）: SCMI の線は優先度 6 / 7、監視と backstop の SysTick は 2 なので、
   SCMI は gate を遅らせない。gate のどの経路も SCMI に依らない。
-- **SCMI を処理する core の終わり**（STATIC、コードから。HW 2026-12-04: `lab/safe-outputs` の end-monitor 像 2 つ、各 1 boot。終わった後の SCMI の読み 20 回がすべて応答）: `finish` が他の core と同じく FORCE する。
-  **SCMI は止まらない**: panic・fault の park は BASEPRI を優先度 2 まで上げ、IRQ57 が動いていなければ fault の優先度に上げて処理を続ける
+- **SCMI を処理する core の終わり**（STATIC、コードから。HW 2026-12-04: `lab/safe-outputs` の end-monitor 像 2 つ、各 1 boot。終わった後の SCMI の読み 20 回がすべて応答）: 終わりの記録が他の core と同じく FORCE する。
+  **SCMI は止まらない**: 既定の panic handler と fault の park は BASEPRI を優先度 2 まで上げ、IRQ57 が動いていなければ fault の優先度に上げて処理を続ける
   （rp1-rt の `mask_for_park`）。その core の SysTick は止まり、もう一方の core が FORCE を保つ（backstop なら `MON_BEAT` が止まって毎回 FORCE、
-  監視なら相手の `STATE` を見て Blocked）。`status::stop` は何も mask しないので、SCMI もその core の SysTick も動き続ける。
+  監視なら相手の `STATE` を見て Blocked）。`status::stop`・`status::park` は何も mask しないので、SCMI もその core の SysTick も（その文脈より優先度が高ければ）動き続ける。
+  独自の panic handler の終わり（`record_panic` の後の `park` か `stop`）も mask しない。
   止まるのは IRQ57 が終わりの時点で処理中だった時（その要求と以後が Linux の待ち 30 ms ごとにタイムアウト）だけ。これを許すのは、SCMI が書けるものが FORCE した端子に届かないから: FORCE は IO_BANK0 の
   override（OUTOVER・OEOVER）でどの時計にも依らない。clk_sys などの固定の時計と、像が宣言した block（PWM 出力の PWM）の時計は SCMI では
   変わらない（rate の変更は `DENIED`、enable は票だけ、`rp1_hal::scmi`）。SCMI が書くのは Linux の block の時計の生成器だけ。止めると Linux の
@@ -192,15 +199,18 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 `arm_local` は見た提示の番号を書くので、古い番号は別の提示を解放しない。backstop は別の core の SysTick と自分の状態で `MON_BEAT` と自分の `LATCH`・`ACKED` を読み、
 監視の thread の再開を要らない。どれも TIMER・共有 SRAM・APB が動くことに依る。
 
-上限の起点: 「trip」の行は報告の FORCE の始まりから（その前の PRIMASK 内の code・latch の store と DSB、割り込み待ちは含まない）。「core の終わり」の行は `finish` に入った時から
-（詳細の store と barrier、STATE の store と DSB、FORCE）。`finish` に入れず `STATE` が Running のままなら、効くのは progress か `MON_BEAT` の期限の行。
+上限の起点: 「trip」の行は報告の FORCE の始まりから（その前の PRIMASK 内の code・latch の store と DSB、割り込み待ちは含まない）。「core の終わり」の行は終わりの経路に入った時から:
+`stop`・fault は `finish` に入った時から（ログの hook、詳細の store と barrier、STATE の store と DSB、FORCE）。既定の panic handler は handler に入った時から（ログの hook、
+`record_panic` の詳細の store と barrier、STATE の store と DSB、FORCE、その後に mask）。独自の panic handler は `record_panic` に入った時から（詳細の store と barrier、STATE の store と DSB、
+FORCE。ログの hook は FORCE の後、終わりの `park` か `stop` で走る）。panic が handler に入るまでの時間と、独自の handler が `record_panic` の前に走らせるコードは含まない。
+記録の経路に入れず `STATE` が Running のままなら、効くのは progress か `MON_BEAT` の期限の行。
 
 | 状況 | 検出 | 上限 | 根拠 | 前提・限界 |
 |---|---|---|---|---|
 | owner の無限ループ・PRIMASK 固定・lockup、`Safe` の forget | progress | **P + 2S + 2M + W**（最後の印から。監視が印の変化を見るまで S + M、期限後の tick まで S + M） | model（B6、G4）+ host（`an_owner_without_progress_loses_the_arm`、`a_dropped_safe_trips_and_a_forgotten_one_loses_its_arm_at_the_deadline`、`a_beat_between_the_reads_keeps_an_armed_owner_armed`）、H、M・W は UNKNOWN | APB が生きていること。lockup で RP1 が reset するかは UNKNOWN |
 | thread の停止（`progress = [.., "thread"]`） | progress | 同上 | host（`a_declared_thread_beat_is_a_progress_source`） | 同上 |
-| owner の panic・fault・`stop` | `finish` の FORCE。記録は次の tick が上の順で決める（end だけなら `Conditions`、終わった core と状態はその status 語。まれに上の 1 tick の競合で `PinAudit`） | **詳細の store と barrier + STATE の store と DSB + W**（`finish` に入ってから。release と競合しても、その間の EN は W_r の窓の中） | model（B9）+ host（`a_core_end_stores_its_state_in_the_status_word_and_forces`）、H、値は UNKNOWN | fault 文脈は何も待たない。`finish` に入れなければ progress の行 |
-| 監視 core の panic・fault・`stop` | `finish` の FORCE。thread mode で割り込みを mask せずに呼んだ `stop` は監視の SysTick が動き続けるので、次の tick が上の順で記録する（end なら `Conditions`、監視の core（宣言で proc0 か proc1）の status 語）。同じ優先度の ISR の中の `stop`、mask したままの `stop`、panic・fault は SysTick が動かないので監視の新しい記録は無い（公開された状態は Armed のままのことがある）。どれも `finish` の FORCE は走り、backstop が `MON_BEAT` の停止から 4S 後に 1 回報告して以後毎回 FORCE | 同上 | 同上 | 入れなければ `MON_BEAT` の行 |
+| owner の panic・fault・`stop` | 終わりの記録の FORCE（`stop`・fault は `finish`、panic は `record_panic`）。記録は次の tick が上の順で決める（end だけなら `Conditions`、終わった core と状態はその status 語。まれに上の 1 tick の競合で `PinAudit`） | **ログの hook（`stop`・fault・既定の panic handler だけ。独自の panic handler では FORCE の後）+ 詳細の store と barrier + STATE の store と DSB + W**（上の起点から。release と競合しても、その間の EN は W_r の窓の中） | model（B9）+ host（`a_core_end_stores_its_state_in_the_status_word_and_forces`）、H、値は UNKNOWN | fault 文脈は何も待たない。panic の handler 入場と独自の handler のコードは上限に含まない。記録の経路に入れなければ progress の行 |
+| 監視 core の panic・fault・`stop` | 終わりの記録の FORCE。監視の SysTick より優先度の低い文脈で割り込みを mask せずに終わった時（thread mode の `stop`、thread mode の panic で独自の handler が `record_panic` の後に `park` か `stop` で終わった時）は監視の SysTick が動き続けるので、次の tick が上の順で記録する（end なら `Conditions`、監視の core（宣言で proc0 か proc1）の status 語）。SysTick と同じか高い優先度の ISR の中の終わり、mask したままの `stop`、既定の panic handler（記録の後に mask する）、fault は SysTick が動かないので監視の新しい記録は無い（公開された状態は Armed のままのことがある）。どれも記録の FORCE は走り、SysTick が止まった時は backstop が `MON_BEAT` の停止から 4S 後に 1 回報告して以後毎回 FORCE | 同上 | 同上 | 入れなければ `MON_BEAT` の行。独自の panic handler が mask するかどうかはそのコード次第 |
 | `Safe` の drop | trip（`DROPPED`） | **W**（drop から） | host（`a_dropped_safe_trips_and_…`） | — |
 | 監視 core の停止（trip なし） | `MON_BEAT` | **4S + 2S + 2M' + W** | model（B6、G4）+ host（backstop の試験）、H | owner 側の SysTick が動くこと |
 | 監視 core の停止、未承認の trip あり（release 直後を含む） | backstop | **S + M' + W** | model（B1）、H | 報告した core が生きていること |
@@ -232,7 +242,7 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 
 - 生成コードは宣言がある時だけ出る（`rp1::safety`、両 core の `safety` field、SysTick handler、hook）。宣言の無い像には `rp1_rt::__safety_undeclared!()` の 1 行だけ（何にも展開しない）。
   宣言の hash は `safety` が無ければ変わらない。
-- rp1-rt の `finish` の hook は feature `safety`（rp1-hal の `safety` が有効にする）の時だけ。feature は像ごとの cargo の build で決まる。
+- rp1-rt の終わりの記録（`record`）の hook は feature `safety`（rp1-hal の `safety` が有効にする）の時だけ。feature は像ごとの cargo の build で決まる。
 - `rp1_hal::safety` は feature `safety` の時だけある。
 - 確認: base（origin/main）と全 CI firmware 像の handler 同一性（`lab/handler-identity.py --allow-location-lines`）と大きさ（STATIC、実行メモに記録）。
 

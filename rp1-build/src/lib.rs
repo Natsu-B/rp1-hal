@@ -1171,4 +1171,23 @@ mod pwm_tests {
             assert!(s.contains(field), "{field}");
         }
     }
+
+    /// rp1-rt's terminal paths call `__rp1_log_end`: it gives up the logger's claim with a log,
+    /// and it is empty without one.
+    #[test]
+    fn every_image_defines_the_log_end_hook() {
+        for (declaration, hook) in [
+            ("[proc0]\n", "unsafe fn __rp1_log_end(_core: u32) {}"),
+            (
+                "log = { sink = \"uart0\", baudrate = 115200 }\n[proc0]\n",
+                "unsafe fn __rp1_log_end(core: u32) { unsafe { LOGGER.end_of_core(core) } }",
+            ),
+        ] {
+            let d: metadata::Declaration = toml::from_str(declaration).unwrap();
+            d.validate().unwrap();
+            let s = super::resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+            assert_eq!(s.matches("fn __rp1_log_end(").count(), 1, "{declaration}");
+            assert!(s.contains(hook), "{declaration}");
+        }
+    }
 }
