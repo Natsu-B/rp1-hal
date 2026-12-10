@@ -2,6 +2,16 @@
 
 STATIC
 
+- **STATIC.** Fix: an end of a core while Armed (`status::stop`, panic, fault) forces the
+  pins itself, and the monitor's next tick recorded that as `Reason::PinAudit` on the first
+  forced pin (EN's CTRL), as if another writer had changed it. It is now recorded as
+  `Reason::Conditions`; the ended core and its state are in that core's status word. While a
+  core is not running, the pin audit also accepts a pin's SAFE words: a word that is neither
+  the RUN nor the SAFE word is still `PinAudit` on any pin, and a report that came first is
+  still `Latch`. Forcing and blocking are unchanged. Breaking for implementors of the
+  unstable `rp1_proto::safety::gate::MonitorIo`: `healthy` takes the two core state words the
+  tick read. Host tests; not yet run on hardware.
+
 - **STATIC.** The exclusive-instruction check of `cargo rp1 check` reads a TBB/TBH table
   without a proven index bound from the image's mapping symbols (`$d` after the instruction up
   to the next mapping symbol) and follows each entry with the registers it has, also into

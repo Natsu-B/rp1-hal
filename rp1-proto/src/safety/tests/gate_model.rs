@@ -790,7 +790,7 @@ impl MonitorIo for Run<'_> {
     }
     /// Linux reads these; no reader in this model.
     fn publish(&mut self, _: lease::Word, _: u32) {}
-    fn healthy(&mut self) -> bool {
+    fn healthy(&mut self, _: [u32; 2]) -> bool {
         self.access("health", false, Some(Kind::Plain), |_, r| r.marks[0]) != 0
     }
 }

@@ -129,6 +129,11 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 - **健康**: clk_sys（上）、progress と**ピン照合**。progress は各源の印（`service()` ごと、`ThreadBeat::beat()` ごとに +1）を先に読み、次に時刻を読む。
   監視は印が変わったのを見た時刻を 64 bit で持ち、その時刻から P を過ぎたら健康でない（2 つの読みの間の印は次の tick で数える。時刻の繰り上がり・長い停止の後も同じ）。
   ピン照合は表の全ピンの CTRL と PAD を読み、tick の開始が Armed なら RUN の語、それ以外は SAFE の語と比べる。違えば Blocked、理由 `PinAudit`、記録に最初の不一致のピンとレジスタ。
+  ただし tick が読んだ core の `STATE` が Running でなければ（その tick で arm は必ず終わる）、終わった core の FORCE が途中かもしれないので、Armed の tick でも SAFE の語を不一致としない
+  （RUN の語も SAFE の語も通す）。この時の記録は `Conditions` で、どの core がどう終わったかはその core の status 語（`STATE` と詳細）にある。
+  RUN でも SAFE でもない語は別の主体の書き込みなので、core の終わりと同じ tick でも、どのピンでも `PinAudit` が勝つ。
+  RUN か SAFE の語そのものを書いた別の主体は、終わりの FORCE と区別できない（どちらの語も gate が書く語）。記録の優先は `Latch`（報告が先に着いていれば、drop の `DROPPED` を含む）→ `PinAudit` → `Clock` → `Conditions`。
+  記録だけの規則で、FORCE・Blocked の時機は変わらない（core の終わりは前と同じ tick で Blocked）。
   照合は「Armed なのに端子は FORCE 済み」（遅れて着いた FORCE）から出る唯一の経路なので必須。
 - **backstop**（もう一方の core の SysTick、周期 S）: 自分の未承認の報告がある間は毎回 FORCE。`MON_BEAT` が 4S 動かなければ 1 回だけ trip を報告して（code なし）、動くまで毎回 FORCE。
   開始時の `MON_BEAT` は 0 なので、監視が backstop より 4S 以上遅れて始まると起動時に 1 回報告する（無害、latch が 1 進むだけ）。
@@ -185,8 +190,8 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 |---|---|---|---|---|
 | owner の無限ループ・PRIMASK 固定・lockup、`Safe` の forget | progress | **P + 2S + 2M + W**（最後の印から。監視が印の変化を見るまで S + M、期限後の tick まで S + M） | model（B6、G4）+ host（`an_owner_without_progress_loses_the_arm`、`a_dropped_safe_trips_and_a_forgotten_one_loses_its_arm_at_the_deadline`、`a_beat_between_the_reads_keeps_an_armed_owner_armed`）、H、M・W は UNKNOWN | APB が生きていること。lockup で RP1 が reset するかは UNKNOWN |
 | thread の停止（`progress = [.., "thread"]`） | progress | 同上 | host（`a_declared_thread_beat_is_a_progress_source`） | 同上 |
-| owner の panic・fault・`stop` | `finish` の FORCE | **詳細の store と barrier + STATE の store と DSB + W**（`finish` に入ってから。release と競合しても、その間の EN は W_r の窓の中） | model（B9）+ host（`a_core_end_stores_its_state_in_the_status_word_and_forces`）、H、値は UNKNOWN | fault 文脈は何も待たない。`finish` に入れなければ progress の行 |
-| 監視 core の panic・fault・`stop` | `finish` の FORCE | 同上 | 同上 | 入れなければ `MON_BEAT` の行 |
+| owner の panic・fault・`stop` | `finish` の FORCE。記録は次の tick の `Conditions`（終わった owner の core の status 語が状態と詳細を示す） | **詳細の store と barrier + STATE の store と DSB + W**（`finish` に入ってから。release と競合しても、その間の EN は W_r の窓の中） | model（B9）+ host（`a_core_end_stores_its_state_in_the_status_word_and_forces`）、H、値は UNKNOWN | fault 文脈は何も待たない。`finish` に入れなければ progress の行 |
+| 監視 core の panic・fault・`stop` | `finish` の FORCE。`stop` は監視の SysTick が動き続けるので次の tick の `Conditions`（core 0 の status 語）。panic・fault は SysTick が止まるので記録なし（backstop が `MON_BEAT` の停止で 1 回報告し、以後毎回 FORCE） | 同上 | 同上 | 入れなければ `MON_BEAT` の行 |
 | `Safe` の drop | trip（`DROPPED`） | **W**（drop から） | host（`a_dropped_safe_trips_and_…`） | — |
 | 監視 core の停止（trip なし） | `MON_BEAT` | **4S + 2S + 2M' + W** | model（B6、G4）+ host（backstop の試験）、H | owner 側の SysTick が動くこと |
 | 監視 core の停止、未承認の trip あり（release 直後を含む） | backstop | **S + M' + W** | model（B1）、H | 報告した core が生きていること |

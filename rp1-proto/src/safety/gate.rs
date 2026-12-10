@@ -67,7 +67,10 @@ pub trait MonitorIo: Io {
     /// Store a word of the link page that Linux reads.
     fn publish(&mut self, word: lease::Word, value: u32);
     /// The link is up (with a lease), every progress deadline holds and the pin audit passed.
-    fn healthy(&mut self) -> bool;
+    /// `states` are both cores' state words as this tick read them: a core whose state is
+    /// terminal has forced the outputs itself, which the pin audit must not take for another
+    /// writer.
+    fn healthy(&mut self, states: [u32; 2]) -> bool;
 }
 
 /// The outputs the owner drives (design §5.2).
@@ -232,9 +235,12 @@ fn latches(io: &mut impl Io) -> [u32; 2] {
     [io.load(Word::Latch(0)), io.load(Word::Latch(1))]
 }
 #[inline(always)]
+fn states(io: &mut impl Io) -> [u32; 2] {
+    [io.load(Word::State(0)), io.load(Word::State(1))]
+}
+#[inline(always)]
 fn running(io: &mut impl Io) -> bool {
-    let states = [io.load(Word::State(0)), io.load(Word::State(1))];
-    states == [CoreState::Running.word(); 2]
+    states(io) == [CoreState::Running.word(); 2]
 }
 
 /// The watcher's FORCE: `PERMIT = 0` first, so the owner stops driving, then the outputs.
@@ -307,8 +313,9 @@ impl<X: MonitorIo> Watch for Watching<'_, '_, X> {
     }
     #[inline(always)]
     fn conditions(&mut self) -> bool {
-        let running = running(self.io);
-        self.io.healthy() && running
+        let states = states(self.io);
+        let running = states == [CoreState::Running.word(); 2];
+        self.io.healthy(states) && running
     }
     #[inline(always)]
     fn prepared(&mut self) -> u32 {

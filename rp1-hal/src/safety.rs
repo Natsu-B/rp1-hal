@@ -247,7 +247,7 @@ impl Token {
         let pins = &self.table.pins;
         io::io_bank0_out_of_reset().map_err(SetupError::ReadBack)?;
         gate::force(&mut Hw(()), pins);
-        io::audit(pins, false).map_err(SetupError::PinAudit)?;
+        io::audit(pins, false, false).map_err(SetupError::PinAudit)?;
         let enable = pins.enable;
         io::rio(io::rio_out(), enable.gpio, !enable.safe_high).map_err(SetupError::ReadBack)?;
         io::rio(io::rio_oe(), enable.gpio, true).map_err(SetupError::ReadBack)?;

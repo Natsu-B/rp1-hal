@@ -941,3 +941,165 @@ mod probed {
         assert!(events.iter().filter(|e| **e == Event::Accessed).count() > 5);
     }
 }
+
+/// The monitor's tick after `core` ended in `state` while Armed: the record and its details.
+fn armed_then_end(core: u32, state: CoreState) -> Trip {
+    let safe = armed();
+    unsafe { __end(&TABLE, core, state.word()) };
+    at(20_000);
+    tick();
+    assert_eq!(published_state().state, State::Blocked);
+    core::mem::forget(safe);
+    read_trip().unwrap()
+}
+
+/// Every end of the owner core (`status::stop`, panic, fault) forces the pins itself; the
+/// monitor's next tick records `Conditions` (the core's state), not a pin audit of the words
+/// that end wrote. Which core ended, and how, is its status word.
+#[test]
+fn an_owner_end_while_armed_is_recorded_as_conditions() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for state in [CoreState::Stopped, CoreState::Panicked, CoreState::Fault] {
+        record(bench(0), || {
+            let trip = armed_then_end(1, state);
+            assert_eq!(trip.reason, Some(Reason::Conditions), "{state:?}");
+            assert_eq!((trip.pin, trip.code), (None, None));
+            // The core that ended is its status word's.
+            assert_eq!(rp1_rt::status::__state_word(1).load(Relaxed), state.word());
+            assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
+            assert_eq!(crate::read(MOTOR.ctrl() as usize), MOTOR.safe_ctrl());
+        });
+    }
+}
+
+/// A core's end stores its state before it forces: a tick between the two sees some pins still
+/// on their RUN words, which is the end in progress, not another writer.
+#[test]
+fn a_core_end_seen_before_its_force_completed_is_conditions() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for forced_en in [false, true] {
+        record(bench(0), || {
+            let safe = armed();
+            rp1_rt::status::__state_word(1).store(CoreState::Stopped.word(), Relaxed);
+            if forced_en {
+                crate::test_mmio::write(EN.ctrl() as usize, EN.safe_ctrl());
+            }
+            at(20_000);
+            tick();
+            let trip = read_trip().unwrap();
+            assert_eq!(trip.reason, Some(Reason::Conditions));
+            assert_eq!(trip.pin, None);
+            // The monitor's block forced the rest.
+            assert_eq!(crate::read(MOTOR.ctrl() as usize), MOTOR.safe_ctrl());
+            core::mem::forget(safe);
+        });
+    }
+}
+
+/// A word that is neither the RUN nor the SAFE word is another writer's even when a core ended
+/// in the same period: the pin audit's record wins.
+#[test]
+fn a_foreign_write_together_with_a_core_end_is_still_a_pin_audit() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (address, value, register) in [
+        (
+            MOTOR.ctrl() as usize,
+            MOTOR.run_ctrl() | 3 << 12,
+            PinRegister::Ctrl,
+        ),
+        (MOTOR.pad_addr() as usize, 0x80, PinRegister::Pad),
+    ] {
+        record(bench(0), || {
+            let safe = armed();
+            unsafe { __end(&TABLE, 1, CoreState::Stopped.word()) };
+            crate::test_mmio::write(address, value);
+            at(20_000);
+            tick();
+            let trip = read_trip().unwrap();
+            assert_eq!(trip.reason, Some(Reason::PinAudit));
+            assert_eq!(trip.pin, Some(PinMismatch { gpio: 12, register }));
+            core::mem::forget(safe);
+        });
+    }
+}
+
+/// A report (a trip code, a dropped `Safe`) before the end keeps its `Latch` record.
+#[test]
+fn a_report_before_a_core_end_keeps_its_latch_record() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for dropped in [false, true] {
+        record(bench(0), || {
+            let safe = armed();
+            if dropped {
+                drop(safe);
+            } else {
+                safe.trip(9);
+                core::mem::forget(safe);
+            }
+            unsafe { __end(&TABLE, 1, CoreState::Stopped.word()) };
+            at(20_000);
+            tick();
+            let trip = read_trip().unwrap();
+            assert_eq!(trip.reason, Some(Reason::Latch));
+            let code = if dropped { TripCode::DROPPED } else { 9 };
+            assert_eq!(trip.code, Some(TripCode { core: 1, code }));
+        });
+    }
+}
+
+/// A core that is not running but never ended (not started) is `Conditions` too.
+#[test]
+fn a_core_that_is_not_running_but_not_ended_is_conditions() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    record(bench(0), || {
+        let safe = armed();
+        rp1_rt::status::__state_word(1).store(CoreState::NotStarted.word(), Relaxed);
+        at(20_000);
+        tick();
+        let trip = read_trip().unwrap();
+        assert_eq!(trip.reason, Some(Reason::Conditions));
+        assert_eq!(trip.pin, None);
+        core::mem::forget(safe);
+    });
+}
+
+/// `status::stop` on the monitor core masks nothing: its own SysTick records `Conditions`.
+#[test]
+fn a_stopped_monitor_core_records_its_own_end() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    record(bench(0), || {
+        let trip = armed_then_end(0, CoreState::Stopped);
+        assert_eq!(trip.reason, Some(Reason::Conditions));
+        assert_eq!(trip.pin, None);
+    });
+}
+
+/// A panicked or faulted monitor core's SysTick is masked: no tick records anything, the
+/// backstop on the other core reports one stall after 4S and forces every tick after it.
+#[test]
+fn a_parked_monitor_core_is_kept_forced_by_the_backstop_without_a_record() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let trace = record(bench(0), || {
+        let safe = armed();
+        unsafe { io::init_backstop(1) };
+        let backstop = || unsafe { __backstop_tick(&TABLE) };
+        backstop();
+        unsafe { __end(&TABLE, 0, CoreState::Panicked.word()) };
+        // A RUN word written after the end, as a release overwriting it would leave.
+        crate::test_mmio::write(EN.ctrl() as usize, EN.run_ctrl());
+        crate::test_mmio::write(0, 0);
+        at(15_000 + 20_000);
+        backstop();
+        assert_eq!(load(Word::Latch(1)), 1);
+        assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
+        crate::test_mmio::write(EN.ctrl() as usize, EN.run_ctrl());
+        at(15_000 + 25_000);
+        backstop();
+        assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
+        // The monitor recorded nothing after the arm: its record is still the release's.
+        assert_eq!(published_state().state, State::Armed);
+        assert_eq!(read_trip().and_then(|trip| trip.reason), None);
+        core::mem::forget(safe);
+    });
+    assert!(trace.writes.contains(&(EN.ctrl() as usize, EN.safe_ctrl())));
+}

@@ -330,7 +330,7 @@ impl gate::MonitorIo for Hw<Monitor<'_>> {
         store(word, value);
     }
     #[inline(always)]
-    fn healthy(&mut self) -> bool {
+    fn healthy(&mut self, states: [u32; 2]) -> bool {
         let monitor = &mut self.0;
         let table = monitor.table;
         // Both SysTicks count clk_sys with a reload for 200 MHz: before `platform::prepare`
@@ -352,7 +352,13 @@ impl gate::MonitorIo for Hw<Monitor<'_>> {
         monitor.unhealthy = if !progressing {
             Some(Unhealthy::Progress)
         } else {
-            audit(&table.pins, monitor.armed).err().map(Unhealthy::Pin)
+            // A core that is not running ends the arm this tick whatever the audit finds. If it
+            // ended, it forced the pins itself (`gate::end`), possibly only some of them so far:
+            // a pin then reads its RUN or its SAFE words, and only another word is a writer's.
+            let ending = states != [rp1_proto::status::CoreState::Running.word(); 2];
+            audit(&table.pins, monitor.armed, ending)
+                .err()
+                .map(Unhealthy::Pin)
         };
         monitor.unhealthy.is_none()
     }
@@ -407,10 +413,15 @@ fn reported_code() -> u32 {
 
 /// The pin audit (design §5.6): every pin's CTRL and PAD read back as the gate wrote them, the
 /// RUN words when the outputs are released, the SAFE words otherwise. It catches a write by
-/// anyone else, and a FORCE that landed after a release ("Armed with the pins forced"). It
-/// proves the registers, not the pins' levels.
+/// anyone else, and a FORCE that landed after a release ("Armed with the pins forced"). With
+/// `ending` (a core is not running), a released pin may also read its SAFE words: a core's end
+/// forces the pins. It proves the registers, not the pins' levels.
 #[inline(always)]
-pub(super) fn audit(pins: &gate::Pins, released: bool) -> Result<(), super::PinMismatch> {
+pub(super) fn audit(
+    pins: &gate::Pins,
+    released: bool,
+    ending: bool,
+) -> Result<(), super::PinMismatch> {
     let check = |pin: gate::SafePin| {
         let ctrl = if released {
             pin.run_ctrl()
@@ -421,7 +432,8 @@ pub(super) fn audit(pins: &gate::Pins, released: bool) -> Result<(), super::PinM
             gpio: pin.gpio,
             register,
         };
-        if crate::read(pin.ctrl() as usize) != ctrl {
+        let word = crate::read(pin.ctrl() as usize);
+        if word != ctrl && !(ending && word == pin.safe_ctrl()) {
             return Err(mismatch(super::PinRegister::Ctrl));
         }
         if crate::read(pin.pad_addr() as usize) != pin.safe_pad() {

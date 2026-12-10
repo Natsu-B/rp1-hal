@@ -80,8 +80,8 @@ impl<P: Probe> gate::MonitorIo for Probed<'_, P> {
         self.hw.publish(word, value);
     }
     #[inline(always)]
-    fn healthy(&mut self) -> bool {
-        self.hw.healthy()
+    fn healthy(&mut self, states: [u32; 2]) -> bool {
+        self.hw.healthy(states)
     }
 }
 
