@@ -15,12 +15,14 @@
 //!   waits on reply credit. Spend: `RingRx::__publish_credit_now` on the reply ring while it
 //!   is still full; publication: one reply taken, whose credit should ring.
 //!
-//! Per round: send `go`, wait for proc1's READY (it is about to wait), let it settle 1 ms,
-//! call the spend hook every 50 µs until it rings (it rings only for an armed ticket it has
-//! not published yet), sleep DELAY_MS, make the publication and record whether it rang, then
-//! read proc1's report and print one `UNOBSERVED_HW_ROUND` line. A wait that re-arms the spent
-//! ticket is woken by the publication (`elapsed` about DELAY_MS + 1 ms); one that does not
-//! sleeps to DEADLINE_MS. `lab/unobserved-hw/verify.py` judges the lines.
+//! Per round: send `go`, wait for proc1's READY (it is about to wait; READY does not show it
+//! sleeps yet), let it settle 1 ms, call the spend hook every 50 µs until it rings (it rings
+//! only for an armed ticket it has not published yet) or a quarter of DEADLINE_MS has passed
+//! since `go`, then sleep DELAY_MS, make the publication and record whether it rang, read
+//! proc1's report and print one `UNOBSERVED_HW_ROUND` line with the times since `go` of READY,
+//! the spend and the publication. Without a spend nothing is published. A wait that re-arms
+//! the spent ticket is woken by the publication (`elapsed` about DELAY_MS + 1 ms); one that
+//! does not sleeps to DEADLINE_MS. `lab/unobserved-hw/verify.py` judges the lines.
 use rp1_linux::{Firmware, Status};
 use std::{
     process::ExitCode,
@@ -33,7 +35,7 @@ const READY: u32 = 1;
 const REPORT: u32 = 2;
 const DATA: u32 = 0xda7a;
 const DEPTH: u32 = 4;
-const MAX_ATTEMPTS: u32 = 20_000;
+const SETTLE: Duration = Duration::from_millis(1);
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 const STEP_TIMEOUT: Duration = Duration::from_secs(2);
 const USAGE: &str = "usage: unobserved-hw SCENARIO(1|2|3) [ROUNDS [DELAY_MS [DEADLINE_MS]]]";
@@ -102,15 +104,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 requests.send(&[DATA, round, n, 0])?;
             }
         }
+        // Times below are from just before `go`: proc1 cannot start its round earlier, so each
+        // is an upper bound on the same moment measured from proc1's start.
+        let go_sent = Instant::now();
         go.send(&[scenario, round, deadline_ms, 0])?;
         let ready = report.recv(STEP_TIMEOUT)?;
+        let ready_us = go_sent.elapsed().as_micros();
         if ready[..2] != [READY, round] {
             return Err(format!("round {round}: expected READY, got {ready:?}").into());
         }
-        sleep(Duration::from_millis(1));
+        sleep(SETTLE);
+        // Spend only within the first quarter of the deadline, so the publication that follows
+        // lands well inside proc1's wait.
+        let cutoff = Duration::from_millis(u64::from(deadline_ms) / 4);
         let mut attempts = 0;
         let mut spent = false;
-        while attempts < MAX_ATTEMPTS && !spent {
+        while !spent && go_sent.elapsed() < cutoff {
             attempts += 1;
             spent = match scenario {
                 1 => dn.__wake_without_data()?,
@@ -121,32 +130,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 sleep(Duration::from_micros(50));
             }
         }
-        sleep(delay);
-        let rang = match scenario {
-            1 => dn.__send_reporting_wake(&[DATA, round, 0, 0])?,
-            2 => requests.__send_reporting_wake(&[DATA, round, 0, 0])?,
-            _ => match replies.__try_recv_reporting_credit()? {
-                (Some(_), rang) => rang,
-                (None, _) => return Err(format!("round {round}: no reply to take").into()),
-            },
+        let spend_us = if spent {
+            go_sent.elapsed().as_micros()
+        } else {
+            0
+        };
+        // Without a spend the round did not set up its scenario: publish nothing, so proc1's
+        // wait times out with nothing to take and the round leaves no work behind.
+        let (rang, publish_us) = if spent {
+            sleep(delay);
+            let rang = match scenario {
+                1 => dn.__send_reporting_wake(&[DATA, round, 0, 0])?,
+                2 => requests.__send_reporting_wake(&[DATA, round, 0, 0])?,
+                _ => match replies.__try_recv_reporting_credit()? {
+                    (Some(_), rang) => rang,
+                    (None, _) => return Err(format!("round {round}: no reply to take").into()),
+                },
+            };
+            (rang, go_sent.elapsed().as_micros())
+        } else {
+            (false, 0)
         };
         let deadline = Duration::from_millis(deadline_ms.into()) + STEP_TIMEOUT;
         let start = Instant::now();
-        let line = match report.recv(deadline) {
-            Ok([kind, r, code, elapsed_us]) if kind == REPORT && r == round => format!(
-                "report=ok scenario={} outcome={} served={} elapsed_us={elapsed_us}",
-                code & 0xff,
-                outcome(code >> 8 & 0xff),
-                code >> 16
-            ),
-            Ok(other) => format!("report=wrong:{other:?}").replace(' ', ""),
-            Err(error) => format!("report=error:{error}").replace(' ', "_"),
-        };
+        let [kind, r, code, elapsed_us] = report.recv(deadline)?;
+        if [kind, r] != [REPORT, round] {
+            return Err(
+                format!("round {round}: expected REPORT, got {:?}", [kind, r, code]).into(),
+            );
+        }
         println!(
-            "UNOBSERVED_HW_ROUND round={round} stale={stale} spent={} attempts={attempts} \
-             published_rang={} {line} report_wait_us={}",
+            "UNOBSERVED_HW_ROUND round={round} stale={stale} ready_us={ready_us} spent={} \
+             attempts={attempts} spend_us={spend_us} published={} published_rang={} \
+             publish_us={publish_us} scenario={} setup={} served={} outcome={} \
+             elapsed_us={elapsed_us} report_wait_us={}",
+            u32::from(spent),
             u32::from(spent),
             u32::from(rang),
+            code & 0xff,
+            outcome(code >> 24),
+            code >> 16 & 0xff,
+            outcome(code >> 8 & 0xff),
             start.elapsed().as_micros()
         );
     }

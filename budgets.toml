@@ -104,7 +104,7 @@ hot_exits = 0
 [unobserved-hw]
 package = "unobserved-hw"
 declaration_sha256 = "f32f5b85a0bdd919cda5fe9b38834d310bdddcc62499f721b0072ac372b54946"
-image = 26488
+image = 26816
 isram = 2576
 dsram = 3160
 link_page = 1280

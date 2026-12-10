@@ -6,7 +6,10 @@
 //! before each fix. Messages are `[u32; 4]`:
 //! - `go` (Linux -> RP1): `[scenario, round, deadline_ms, 0]`.
 //! - `report` (RP1 -> Linux): `[READY, round, 0, 0]` just before the wait, then
-//!   `[REPORT, round, scenario | outcome << 8 | served << 16, elapsed_us]`.
+//!   `[REPORT, round, scenario | outcome << 8 | served << 16 | setup << 24, elapsed_us]`:
+//!   the wait's outcome and its duration from just before READY, the replies `respond` published
+//!   in setup, and the setup's own outcome (scenario 1: its short empty wait, which must time
+//!   out; scenarios 2 and 3: `OK` once `respond` is idle).
 //!
 //! Scenarios:
 //! 1. `RingRx::wait` on the empty IRQ ring `dn`.
@@ -39,6 +42,8 @@ const OTHER: u32 = 3;
 const BAD_SCENARIO: u32 = 4;
 const SETUP: u32 = 5;
 const MAX_DEADLINE_MS: u32 = 10_000;
+/// The setup wait of scenario 1.
+const RETIRE: timer::Duration = timer::Duration::from_ticks(1_000);
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
@@ -94,23 +99,34 @@ fn serve(mut link: rp1::link::Proc1Link, context: &mut WaitContext<'_>) -> ! {
         let Some([scenario, round, deadline_ms, _]) = link.go.recv().unwrap() else {
             continue;
         };
-        // Scenario 3 needs the reply ring full and credit armed before the wait.
-        let served = match scenario {
-            2 | 3 => respond_until_idle(&mut link.ch),
-            _ => Some(0),
+        // Setup, before READY. Scenario 1: a short empty wait replaces and then cancels any
+        // ticket armed earlier (at open or by a previous round), so the hook can spend only
+        // the ticket the measured wait arms; it must time out. Scenarios 2 and 3: `respond`
+        // until idle arms the service's receive ticket, or, with the reply ring full, its
+        // reply credit.
+        let (setup, served) = match scenario {
+            1 => (
+                outcome(link.dn.wait(context, Deadline::after(RETIRE).unwrap())),
+                Some(0),
+            ),
+            2 | 3 => match respond_until_idle(&mut link.ch) {
+                Some(served) => (OK, Some(served)),
+                None => (SETUP, None),
+            },
+            _ => (BAD_SCENARIO, None),
         };
         let start = Timer::new().now();
         let end = Deadline::at(start + (deadline_ms.min(MAX_DEADLINE_MS) * 1_000).micros());
         link.report.send(&[READY, round, 0, 0]).unwrap();
-        let result = match (scenario, served) {
-            (_, None) => SETUP,
-            (1, _) => outcome(link.dn.wait(context, end)),
-            (2 | 3, _) => outcome(rp1_link::wait_any(
+        let result = match (scenario, setup, served) {
+            (_, _, None) => SETUP,
+            (1, TIMEOUT, _) => outcome(link.dn.wait(context, end)),
+            (2 | 3, OK, _) => outcome(rp1_link::wait_any(
                 context,
                 end,
                 &mut [&mut link.ch as &mut dyn Waitable],
             )),
-            _ => BAD_SCENARIO,
+            _ => SETUP,
         };
         let elapsed = (Timer::new().now() - start).to_micros() as u32;
         // Take what Linux published so the next round starts empty.
@@ -120,7 +136,7 @@ fn serve(mut link: rp1::link::Proc1Link, context: &mut WaitContext<'_>) -> ! {
                 let _ = respond_until_idle(&mut link.ch);
             }
         }
-        let code = scenario | result << 8 | served.unwrap_or(0) << 16;
+        let code = scenario | result << 8 | served.unwrap_or(0) << 16 | setup << 24;
         link.report.send(&[REPORT, round, code, elapsed]).unwrap();
     }
 }

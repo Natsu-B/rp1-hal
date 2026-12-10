@@ -22,9 +22,13 @@ or PERSTn down, and shows whether the RP1 wait re-arms there.
 
 - **Waiter** (`unobserved-hw`, this package, proc1): per round, on `[scenario, round,
   deadline_ms, 0]` from the polled `go` ring, it prepares the scenario, sends `READY` on the
-  polled `report` ring, enters the wait with the round's deadline, and reports the wait's result
-  and its duration from `READY`. It uses product API only.
-  - Scenario 1: `RingRx::wait` on the empty IRQ ring `dn`.
+  polled `report` ring, enters the wait with the round's deadline, and reports the wait's result,
+  its duration from just before `READY`, and the setup's own outcome and count. It uses product
+  API only.
+  - Scenario 1: a 1 ms `RingRx::wait` on the empty IRQ ring `dn` first, which must time out: it
+    replaces and cancels any ticket armed earlier (at open, or left by a previous round), so the
+    only ticket the hook can spend is the one the measured wait arms. Then `RingRx::wait` on
+    `dn`.
   - Scenario 2: `Channel::respond` on `ch` until idle (no request, so its receive ticket is
     armed), then `wait_any` on `ch`.
   - Scenario 3: the same, after Linux queued four requests: `respond` fills the depth-4 reply
@@ -32,7 +36,9 @@ or PERSTn down, and shows whether the RP1 wait re-arms there.
 - **Driver** (`ping-client`'s `unobserved-hw SCENARIO [ROUNDS [DELAY_MS [DEADLINE_MS]]]`,
   defaults 100, 20 and 1000): per round it sends `go`, waits for `READY` and 1 ms more, then
   calls the scenario's spend hook every 50 µs until it rings, which happens only for a ticket
-  RP1 has armed and nobody has published yet. The hooks are `rp1-linux` `test-hooks`:
+  RP1 has armed and nobody has published yet, or until a quarter of DEADLINE_MS has passed since
+  `go`. Without a spend it publishes nothing, so proc1's wait times out with nothing to take and
+  the next round starts clean. The hooks are `rp1-linux` `test-hooks`:
   - 1 and 2: `RingTx::__wake_without_data` on `dn` or `ch`'s request ring, the IRQ publication
     of a send with no message pushed.
   - 3: `RingRx::__publish_credit_now` on `ch`'s reply ring, a credit with no slot freed, while
@@ -41,17 +47,28 @@ or PERSTn down, and shows whether the RP1 wait re-arms there.
   After DELAY_MS it makes the real publication through a hook that is the product path plus
   whether it rang: a send on `dn` or a request on `ch` (`__send_reporting_wake`), or one reply
   taken from `ch` (`__try_recv_reporting_credit`). It prints one `UNOBSERVED_HW_ROUND` line with
-  `spent`, the attempts, `published_rang` and proc1's report.
+  `spent`, the attempts, `published_rang`, the monotonic times since `go` of `READY`, the spend
+  and the publication, and proc1's report.
 - **Controls** (`build-control.sh SCENARIO OUT`): this package's source, unchanged, built with
   the last main commit before the scenario's fix (8b50c957, 57f54acc and 383dbdfe) and that
-  commit's own `cargo rp1`, in a temporary worktree. The driver is the same for both images.
+  commit's own `cargo rp1`, in a temporary worktree. The script fails unless the image records
+  that commit as its source. The driver is the same for both images.
 
 Expected, from the code: with the image of this tree, the spend wakes proc1, which finds no work
 under a spent ticket, arms a fresh one and sleeps; the real publication rings
 (`published_rang=1`) and the wait returns about DELAY_MS + 1 ms after `READY`. With a control,
 the wait sleeps on after the spend, the publication finds the ticket spent and does not ring
-(`published_rang=0`), and the wait ends at its 1 s deadline: scenario 1 in its final scan,
-scenarios 2 and 3 in `wait_any`'s final scan (scenario 3 as `NotifyLost`).
+(`published_rang=0`), and the wait ends at its 1 s deadline with `NotifyLost` in all three
+scenarios: the final probe of `RingRx::wait` (8b50c957) or the final scan of `wait_any`
+(57f54acc, 383dbdfe) finds the work with no doorbell event since the spend's.
+
+Where proc1 is when the spend lands is not observed: `READY` and the 1 ms settle do not show that
+proc1 sleeps in WFE. In scenario 1 the spend can hit only the ticket the measured wait armed on
+its first probe, so proc1 is inside the wait, asleep or about to be (a doorbell before its WFE
+makes the WFE return at once, and the next probe sees the event). In scenarios 2 and 3 the ticket
+already exists at `READY`, so the spend can also land before the wait's first probe; the fixed
+wait then re-arms on that first probe, which is the same fix. The report cannot tell these
+rounds apart.
 
 ## Running it
 
@@ -59,18 +76,25 @@ One cold boot per image: the image of this tree runs `unobserved-hw 1`, `2` and 
 into `s1.txt`, `s2.txt` and `s3.txt`; each control image runs its own scenario into `sN.txt`.
 Then `verify.py LOG --bundle ID` for the image of this tree, and
 `verify.py LOG --bundle ID --control N` for a control. The verifier's docstring holds the fixed
-plan and the rules. Lines: `UNOBSERVED_HW_SCENARIO scenario=N result=PASS|FAIL|HOOK_NOT_SPENT`,
-`UNOBSERVED_HW_VERDICT result=PASS|FAIL|HOOK_NOT_SPENT`, and
+plan and the rules. Lines: `UNOBSERVED_HW_SCENARIO scenario=N
+result=PASS|FAIL|INVALID|HOOK_NOT_SPENT`, `UNOBSERVED_HW_VERDICT
+result=PASS|FAIL|INVALID|HOOK_NOT_SPENT`, and
 `UNOBSERVED_HW_CONTROL scenario=N result=REPRODUCED|NOT_REPRODUCED|HOOK_NOT_SPENT|INVALID`.
 `HOOK_NOT_SPENT` means the hook never found an armed ticket to spend in some round, so the round
-did not set up its scenario; it is neither a pass nor a reproduction.
+did not set up its scenario; it is neither a pass nor a reproduction. A round counts as woken only
+with `published_rang=1`, `ok` and an elapsed time between DELAY_MS and the publication plus
+50 ms, and as asleep only with `published_rang=0`, the control's `NotifyLost` and an elapsed time
+at the deadline; both need the spend within the first quarter of the deadline, the publication
+within its first half, and the setup as planned (scenario 3: four replies). Any other round, and
+any capture that is not exactly the planned records in order, is `INVALID` with the reason.
 
 ## What a PASS would and would not show
 
 - Would: on hardware, when Linux spends each of these RP1 tickets without visible work, the RP1
-  wait of this tree arms a fresh ticket, so Linux's next real publication rings and wakes it;
-  with a control the same spend leaves the wait asleep to its deadline, so the re-arm is what
-  wakes it.
+  wait of this tree arms a fresh ticket, so Linux's next real publication, made well inside the
+  wait, rings and wakes it. Together with a `REPRODUCED` control for the same scenario (its own
+  run), the same timed spend leaves the pre-fix wait asleep to its deadline, so the re-arm is
+  what wakes it. A PASS alone covers the image of this tree only.
 - Would not: a spend arising from product code. Each spend is forced by a `test-hooks` lab hook
   in rp1-linux; Linux's product publications do not publish without new work, and a credit
   arriving late at a ticket armed again (scenario 3's real race) needs a delay inside one Linux
