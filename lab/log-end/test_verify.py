@@ -176,6 +176,37 @@ class Header(unittest.TestCase):
 
 
 class Command(unittest.TestCase):
+    def run_cli(self, role, uart_bytes, s1, s2):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / name for name in ("uart0.log", "s1.txt", "s2.txt")]
+            paths[0].write_bytes(uart_bytes)
+            paths[1].write_text(s1)
+            paths[2].write_text(s2)
+            out = subprocess.run([sys.executable, str(HERE / "verify.py"), "thread-stop", role,
+                                  *map(str, paths)], capture_output=True, text=True, timeout=60)
+        return out.returncode, out.stdout
+
+    def control_cli(self, uart_bytes):
+        return self.run_cli("control", uart_bytes, status(proc0=RUNNING[0]), status(proc0=RUNNING[1]))
+
+    def test_the_control_tail_is_judged_on_its_bytes(self):
+        for stamp in (True, False):
+            raw = control_uart(stamp=stamp).encode()
+            for tail in (b"", b"\n"):
+                code, out = self.control_cli(raw + tail)
+                self.assertEqual(code, 0, (stamp, tail, out))
+                self.assertIn("result=REPRODUCED", out)
+            for tail in (b"\r", b"\r\n", b"\n\n", b"\n[junk]", b"[junk]", b"\n[junk] ", b" ", b"\x00",
+                         b"\n\r"):
+                code, out = self.control_cli(raw + tail)
+                self.assertEqual(code, 1, (stamp, tail, out))
+                self.assertIn("result=INVALID", out, (stamp, tail))
+
+    def test_a_cr_anywhere_is_not_the_capture_framing(self):
+        crlf = uart().replace("\n", "\r\n").encode()
+        code, out = self.run_cli("fix", crlf, status(), status())
+        self.assertEqual((code, "result=INVALID" in out), (1, True), out)
+
     def test_exit_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = [Path(tmp) / name for name in ("uart0.log", "s1.txt", "s2.txt")]

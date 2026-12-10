@@ -11,9 +11,13 @@ after the capture window (README.md, "Procedure"). The verifier cannot prove tha
 files come from one boot: the epoch check below is a consistency check only, and the procedure
 keeps the three files together in that boot's record.
 
-UART0 normalization: per line, one leading runner prefix `[...] ` is removed and one trailing CR
-(a CR LF line end); one final line end of the capture is dropped. Nothing else is removed, so
-other bytes after the control's prefix make its tail INVALID.
+UART0 framing, the only one accepted: the capture's bytes as received, lines ended by LF alone
+(the RP1 log writes no CR; any CR byte is INVALID). Each line may begin with one runner prefix
+`[<time>] ` (`[`, no `]` or LF, `]`, one space), which is removed. The capture ends either
+right after the last byte received or with one LF that the capture adds to an unended last line;
+only that one LF is dropped. Nothing else is removed or converted: the file is read as bytes,
+so other bytes after the control's prefix (a CR, a second LF, a `[junk]` line) make its tail
+INVALID.
 
 Witnesses, each required for any verdict but INVALID:
 - boot: `LOG_END_BOOT variant=VARIANT epoch=E` and `LOG_END_GO`, once each, in that order; E is
@@ -62,7 +66,7 @@ ENDS = {
     "handler-panic": ("Panicked", 0),
     "display-fault": ("Fault", 6),
 }
-TIME = re.compile(r"^\[[^\]]*\] ?")
+TIME = re.compile(r"^\[[^\]\n]*\] ")
 # The forms `linux-status` prints: `ShmState` by Debug, `PcieState` and `ScmiState` by Display.
 SHM = r"(?:NotEnabled|Ready|WindowLost|Error\(\d+\))"
 PCIE = (r"(?:NotStarted|Initializing|Up|Lost\(monitor2_hi=0x[0-9a-f]{4}\)"
@@ -84,12 +88,16 @@ def require(condition, message):
         raise Invalid(message)
 
 
-def uart_lines(text):
-    lines = [TIME.sub("", line, count=1).rstrip("\r") for line in text.split("\n")]
-    # The capture's own line end after the last line.
-    if lines and lines[-1] == "":
+def uart_lines(data):
+    """The lines of a UART0 capture (bytes, or text for the tests) in the framing above."""
+    if isinstance(data, str):
+        data = data.encode()
+    require(b"\r" not in data, "a CR byte in UART0: not the documented capture framing")
+    lines = data.decode(errors="replace").split("\n")
+    # The one LF after the last line, before any prefix is removed.
+    if lines[-1] == "":
         lines.pop()
-    return lines
+    return [TIME.sub("", line, count=1) for line in lines]
 
 
 def status(text, name):
@@ -190,8 +198,10 @@ def main(argv):
         print(__doc__.splitlines()[2], file=sys.stderr)
         return 2
     variant, role = argv[1], argv[2]
-    texts = [open(path, errors="replace").read() for path in argv[3:6]]
-    result, detail = judge(variant, role, *texts)
+    with open(argv[3], "rb") as f:
+        uart = f.read()
+    statuses = [open(path, errors="replace").read() for path in argv[4:6]]
+    result, detail = judge(variant, role, uart, *statuses)
     print(f"LOG_END_VERDICT variant={variant} role={role} result={result} detail={detail!r}")
     return 0 if result in ("PASS", "REPRODUCED") else 1
 
