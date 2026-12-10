@@ -40,6 +40,10 @@ pub const LINK_WAKE: u16 = 0x24;
 pub const SERVICES: u16 = 0x25;
 /// Non-critical record with two alarm numbers (proc0, proc1) when proc1 serves SCMI.
 pub const SCMI_WAIT_ALARMS: u16 = 0x26;
+/// Non-critical record, one byte: 1 when the declaration has safety outputs (`[safety]`), else
+/// 0. rp1-build always emits it, so that `cargo rp1 check` tells an image without safety
+/// outputs from one built before the record existed.
+pub const SAFETY: u16 = 0x27;
 
 /// The name of a record kind, for diagnostics.
 pub fn record_name(kind: u16) -> &'static str {
@@ -57,6 +61,7 @@ pub fn record_name(kind: u16) -> &'static str {
         LINK_WAKE => "LINK_WAKE",
         SERVICES => "SERVICES",
         SCMI_WAIT_ALARMS => "SCMI_WAIT_ALARMS",
+        SAFETY => "SAFETY",
         _ => "unknown",
     }
 }
@@ -254,6 +259,7 @@ impl<'a> Note<'a> {
                 LINK_WAKE => Some(8),
                 SERVICES => Some(9),
                 SCMI_WAIT_ALARMS => Some(10),
+                SAFETY => Some(11),
                 _ if r.flags & 1 != 0 => return Err(Error::UnknownCritical { kind: r.kind }),
                 _ => None,
             };
@@ -498,7 +504,7 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         r.kind,
         FIRMWARE | ENTRY | OWNERSHIP | CLOCK | BOOT | SHM_AREA | SHM_REGION
     ) && r.flags != 1
-        || matches!(r.kind, SERVICES | SCMI_WAIT_ALARMS) && r.flags != 0
+        || matches!(r.kind, SERVICES | SCMI_WAIT_ALARMS | SAFETY) && r.flags != 0
     {
         return Err(bad);
     }
@@ -529,9 +535,19 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         SHM_REGION => ShmRegion::parse(v).is_ok(),
         SERVICES => Services::parse(v).is_ok(),
         SCMI_WAIT_ALARMS => scmi_wait_alarms(v).is_ok(),
+        SAFETY => safety(v).is_ok(),
         _ => true,
     };
     if valid { Ok(()) } else { Err(bad) }
+}
+
+/// The value of a SAFETY record: whether the declaration has safety outputs.
+pub fn safety(value: &[u8]) -> Result<bool, Error> {
+    match value {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        _ => Err(Error::Record { kind: SAFETY }),
+    }
 }
 
 /// SHM_AREA: the whole Linux DDR reservation (one per note).

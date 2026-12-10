@@ -147,6 +147,12 @@ pub(crate) fn descriptor_with_layout(
             &crate::scmi_wait_alarms(d)?,
         );
     }
+    tlv(
+        &mut out,
+        rp1_proto::note::SAFETY,
+        false,
+        &[u8::from(d.safety.is_some())],
+    );
     if let Some(wake) = d.wake_config(shm) {
         tlv(&mut out, LINK_WAKE, true, &wake.encode());
     }

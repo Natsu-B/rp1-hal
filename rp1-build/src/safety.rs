@@ -649,6 +649,18 @@ mod tests {
         Ok(d)
     }
 
+    /// The NOTE says whether the declaration has safety outputs (SAFETY record, one byte).
+    #[test]
+    fn the_note_records_the_safety_outputs() {
+        let safety = |d: &Declaration| {
+            let desc = crate::wire::descriptor("t", "0.1.0", d, [0; 32], [0; 20]).unwrap();
+            let note = rp1_proto::note::Note::parse(&desc).unwrap();
+            rp1_proto::note::safety(note.get(rp1_proto::note::SAFETY).unwrap().value).unwrap()
+        };
+        assert!(safety(&declaration(OWNER, SAFETY).unwrap()));
+        assert!(!safety(&declaration(OWNER, "").unwrap()));
+    }
+
     #[test]
     fn the_table_follows_the_declared_pins_enable_first() {
         let d = declaration(OWNER, SAFETY).unwrap();

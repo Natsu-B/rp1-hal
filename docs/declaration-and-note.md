@@ -459,6 +459,7 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 | 0x0022 | 0 | LINK | 12 bytes: 版 u8 = 1、予約 u8 = 0、状態語のオフセット u16 = 0x40、コアごとに（proc0、proc1）ドアベルのピン u8（0..=27、宣言なしは 0xff）、host_irq の MSI-X vector u8（0 = 無し）、心拍の周期 ms u16（0 = 宣言なし） |
 | 0x0023 | 0 | RPC | 論理名（u8 長さ + UTF-8）。RPC ごとに 1 件。対応する `-dn` と `-up` は SHM_REGION |
 | 0x0025 | 0 | SERVICES | 8 bytes: 版 u8 = 1、プラットフォームのコア u8 = 0、SCMI の担当コア u8（0 proc0 / 1 proc1）、SCMI の優先度 u8（6 / 7）、中継線 u8（0 なし / 1 IO_BANK1 `PROC1_INTF`）、中継の bit u8、予約 0 ×2。`clock.authority = "rp1"` の像に 1 件。知らない読み手は読み飛ばす |
+| 0x0027 | 0 | SAFETY | 1 byte: 安全出力（`[package.metadata.rp1.safety]`）を宣言していれば 1、なければ 0。`rp1-build` はどの像にも 1 件書く。`cargo rp1 check` / `cargo rp1 build` はこれで安全出力の常駐の規則（[build.md](build.md)）を当てるかを決め、このレコードの無い像（これを書く前の `rp1-build` で作った像）は作り直しを求めて拒否する。2 件以上、長さが 1 でない、値が 2 以上のレコードは NOTE の検査で拒否する。知らない読み手（ローダーなど）は読み飛ばす。像に読み込まれる部分は変わらない（`.note.rp1` は読み込まれない節） |
 
 - 文字列は `u8 長さ + UTF-8`（最大 255）。
 - id（ピン番号、ブロック番号）の割り当ては `rp1-proto` の enum が正本。番号は一度決めたら変えない。
@@ -468,6 +469,7 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 - 宣言の SHA-256 は、正規化した宣言を TOML にシリアライズした結果から計算する。
 - OWNERSHIP はコアごとにピン番号の昇順、タイマーの宣言順、インスタンス名の昇順で記録する。
 - `gpio_irq` が空でないコアには OWNERSHIP の kind 6 の項目が加わる。旧版の note パーサーは kind 6 を拒否するため、ツールとファームを同じ版でビルドする。
+- `cargo-rp1` は SAFETY レコードの無い像を拒否するため、`cargo-rp1` と `rp1-build` は同じ rp1-hal の revision から使う（example の template は両方を 1 つの HAL pin に揃えている）。
 
 ### 2.3 読み手の動き
 
