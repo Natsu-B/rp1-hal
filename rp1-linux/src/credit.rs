@@ -34,14 +34,14 @@ impl Publisher {
         &mut self,
         ring: &shm::RingRx<T>,
         link: &Mapping,
-    ) -> Result<()> {
-        if ring
+    ) -> Result<bool> {
+        let rang = ring
             .publish_credit(&mut self.ticket)
-            .map_err(|e| link_wake::classify_wake_session_error(link, e))?
-        {
+            .map_err(|e| link_wake::classify_wake_session_error(link, e))?;
+        if rang {
             self.doorbell.ring_flushed();
         }
-        Ok(())
+        Ok(rang)
     }
 
     pub(crate) fn reopen<T: Message>(
@@ -53,7 +53,7 @@ impl Publisher {
             self.doorbell.ring_flushed();
             Ok(())
         } else {
-            self.publish(ring, link)
+            self.publish(ring, link).map(|_| ())
         }
     }
 }

@@ -700,15 +700,48 @@ impl<T: Message> RingRx<T> {
         if let Err(error) = self.session.check() {
             return (0, Some(error));
         }
-        let wake = if n != 0 { self.notify_space() } else { Ok(()) };
+        let wake = if n != 0 {
+            self.notify_space().map(|_| ())
+        } else {
+            Ok(())
+        };
         (n, error.map(Error::from).or(wake.err()))
     }
 
-    fn notify_space(&mut self) -> Result<()> {
-        if let Some(credit) = &mut self.credit {
-            credit.publish(&self.inner, &self.session.link)?;
+    /// Publish credit for the slots freed; returns whether that rang the writer's doorbell.
+    fn notify_space(&mut self) -> Result<bool> {
+        match &mut self.credit {
+            Some(credit) => credit.publish(&self.inner, &self.session.link),
+            None => Ok(false),
         }
-        Ok(())
+    }
+    /// Lab control only: [`RingRx::try_recv`] that also returns whether its credit rang the
+    /// writer's doorbell (`lab/unobserved-hw`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn __try_recv_reporting_credit(&mut self) -> Result<(Option<T>, bool)> {
+        self.session.check()?;
+        let value = self.inner.pop()?;
+        self.session.check()?;
+        let rang = if value.is_some() {
+            self.notify_space()?
+        } else {
+            false
+        };
+        Ok((value, rang))
+    }
+    /// Lab control only: publish credit now, with no slot freed, as a credit that Linux took
+    /// for an earlier pop reaches the writer's armed ticket only after the ring filled again.
+    /// It spends that ticket while the ring is still full (`lab/unobserved-hw`). Returns
+    /// whether it rang; `Err(Unsupported)` without credit.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn __publish_credit_now(&mut self) -> Result<bool> {
+        self.session.check()?;
+        if self.credit.is_none() {
+            return Err(Error::Unsupported);
+        }
+        self.notify_space()
     }
     /// Newest published slot and its index, without consuming it (reject rings only).
     pub fn newest(&self) -> Result<Option<(u32, Result<T>)>> {
@@ -880,27 +913,30 @@ impl<T: Message> RingTx<T> {
         Ok(())
     }
 
-    /// Complete the head through its own window before ringing a sleeping reader.
-    fn wake(&mut self) -> Result<()> {
+    /// Complete the head through its own window before ringing a sleeping reader. Returns
+    /// whether it rang.
+    fn wake(&mut self) -> Result<bool> {
         if let Some(publisher) = &mut self.publisher {
-            if publisher.publish(&self.session.link)? {
+            let rang = publisher.publish(&self.session.link)?;
+            if rang {
                 self.doorbell
                     .as_ref()
                     .expect("IRQ publisher owns a doorbell")
                     .ring_flushed();
             }
+            Ok(rang)
         } else {
             // A polling writer has no notification readback to drain its BAR2 stores.
             self.session.check_link_generation()?;
+            Ok(false)
         }
-        Ok(())
     }
     /// Publish one message and wake the reader if it sleeps. `Err(Shm(Full))`: no room
     /// (counted in [`RingTx::dropped`]).
     pub fn send(&mut self, value: &T) -> Result<()> {
         self.session.check()?;
         self.inner.push(value)?;
-        self.wake()
+        self.wake().map(|_| ())
     }
     /// Publish as many of `values` as fit (one `head` store,
     /// `rp1_proto::shm::RingTx::push_slice`) and wake the reader if it sleeps.
@@ -935,6 +971,28 @@ impl<T: Message> RingTx<T> {
                 .ring_flushed();
         }
         Ok(())
+    }
+    /// Lab control only: [`RingTx::send`] that also returns whether it rang the reader's
+    /// doorbell (`lab/unobserved-hw`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn __send_reporting_wake(&mut self, value: &T) -> Result<bool> {
+        self.session.check()?;
+        self.inner.push(value)?;
+        self.wake()
+    }
+    /// Lab control only: the IRQ publication of [`RingTx::send`] with no message pushed. It
+    /// spends an armed reader's ticket with nothing for the reader to see, as RP1's `flush` on
+    /// an empty ring did before the RP1 half of the re-arm fix (`lab/unobserved-hw`). Returns
+    /// whether it rang; `Err(Unsupported)` on a polled ring.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn __wake_without_data(&mut self) -> Result<bool> {
+        self.session.check()?;
+        if self.publisher.is_none() {
+            return Err(Error::Unsupported);
+        }
+        self.wake()
     }
     /// Lab control only: publish without waking the reader, as a writer that ends between its
     /// publish and its doorbell. Only the next writer's opening notify can wake the reader.
@@ -1663,6 +1721,59 @@ mod tests {
         ddr.write(shm::wake::RX_WAIT, 2);
         let _tx = writer(&r, &ddr, Some(&page));
         assert!(!rung(&page));
+    }
+
+    /// The lab's empty publication spends an armed reader's ticket, so the data's own send
+    /// finds no armed ticket and does not ring; both hooks report whether they rang.
+    #[test]
+    fn the_lab_wake_hooks_report_whether_they_rang() {
+        let r = rig(false);
+        let page = anon(0x4000);
+        let (mut rp1, ddr) = down(&r);
+        let mut tx = writer(&r, &ddr, Some(&page));
+        ddr.write(shm::wake::RX_WAIT, 1);
+        assert!(tx.__wake_without_data().unwrap());
+        assert!(rung(&page));
+        assert_eq!(rp1.pop().unwrap(), None);
+        assert!(!tx.__send_reporting_wake(&1).unwrap());
+        assert!(!rung(&page));
+        ddr.write(shm::wake::RX_WAIT, 3);
+        assert!(tx.__send_reporting_wake(&2).unwrap());
+        assert!(rung(&page));
+        // A polled ring has no publication to make.
+        let r = rig(false);
+        let (_, ddr) = down(&r);
+        let mut tx = writer(&r, &ddr, None);
+        assert!(matches!(tx.__wake_without_data(), Err(Error::Unsupported)));
+    }
+
+    /// The lab's early credit spends the writer's armed credit ticket while nothing was freed,
+    /// so the next pop's credit finds it spent and does not ring.
+    #[test]
+    fn the_lab_credit_hooks_report_whether_they_rang() {
+        let mut r = rig(false);
+        let page = anon(0x4000);
+        assert!(matches!(
+            r.rx.__publish_credit_now(),
+            Err(Error::Unsupported)
+        ));
+        let ddr = r.rx._map.clone();
+        let words = unsafe { shm::wake::Words::credit(ddr.ptr(), r.link.ptr().add(UP_SRAM)) };
+        let doorbell = Doorbell::new(page.clone(), 1, 27);
+        r.rx.credit = Some(credit::Publisher::new(&r.session, words, doorbell).unwrap());
+        r.tx.push(&1).unwrap();
+        r.tx.push(&2).unwrap();
+        ddr.write(shm::wake::CREDIT_WAIT, 1);
+        assert!(r.rx.__publish_credit_now().unwrap());
+        assert!(rung(&page));
+        assert_eq!(
+            r.rx.__try_recv_reporting_credit().unwrap(),
+            (Some(1), false)
+        );
+        assert!(!rung(&page));
+        ddr.write(shm::wake::CREDIT_WAIT, 3);
+        assert_eq!(r.rx.__try_recv_reporting_credit().unwrap(), (Some(2), true));
+        assert!(rung(&page));
     }
 
     /// The lab's dying writer: its message leaves the sleeping reader unrung, and the next
