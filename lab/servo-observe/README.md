@@ -169,12 +169,24 @@ S1b, is not implemented).
 - `trips` and `end-stop`: trip rows 20 of 20 PASS (EN's first low sample 3–7 µs after the call,
   attribution `owner` 20 of 20) and the end rows PASS (drop 6 µs, stop 6 µs); final PASS. These
   are the lab criteria above, not a confirmation of W.
-- The audit row was not observed: in all 40 rows the write read back as written and the monitor
-  blocked with PinAudit on GPIO12 CTRL, but proc0's capture ended on its first sample, taken
-  before the write. Its no-fall cutoff compared the later write time with an unsigned
-  difference, which wrapped. The cutoff is now signed, the capture records where it ended and
-  its largest gap before EN fell, and a capture that ended before the bound is UNDECIDED, not
-  FAIL. The 2026-12-10 verdict for this row was FAIL from that defect; the row needs a rerun.
+- The audit row at 3e3689cc was not observed: in all 40 rows the write read back as written and
+  the monitor blocked with PinAudit on GPIO12 CTRL, but proc0's capture ended on its first
+  sample, taken before the write. Its no-fall cutoff compared the later write time with an
+  unsigned difference, which wrapped; that verdict was FAIL from the lab defect. The cutoff is
+  now signed, the capture records where it ended and its largest gap before EN fell, and a
+  capture that ended before the bound is UNDECIDED, not FAIL.
+
+**HW · 2026-12-10**, `trips` and `end-stop` again, one cold boot each, the images at c91d37a2:
+
+- Both images PASS on every row. Trip rows 20 of 20 (EN's first low sample 2–7 µs after the
+  call, `owner` 20 of 20), end rows PASS (drop 3 µs, stop 6 µs), final PASS.
+- Audit row: 20 of 20 PASS in each image, none UNDECIDED. The forced-high CTRL write read back
+  as written, GPIO22 stayed high until EN fell, and EN's first low sample came 125–134 µs after
+  the write (last high sample 120–124 µs), against the lab bound of 6,055 µs; the PWM pin went
+  low in the same sample. Each capture covered 1 ms after the fall with no gap above 10 µs, and
+  the monitor recorded PinAudit, GPIO12, CTRL. The values cluster, so these rows sampled one
+  position of the write within the monitor's 1 ms tick, not the worst case.
+- The `end-stop` record below was the same in this run.
 - In the `end-stop` image the monitor's record after the owner's `status::stop` is
   `PinAudit`, GPIO13, CTRL, not the core's end: proc1's status word shows Stopped with 0x5b. The
   owner's end FORCEs the pins while the gate is still Armed, and the monitor's next tick finds
