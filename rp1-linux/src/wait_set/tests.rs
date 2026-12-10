@@ -1001,96 +1001,16 @@ fn a_normal_wait_only_arms_and_acknowledges() {
     assert_eq!(counting.ops, ["arm", "rearm_if_spent", "cancel"]);
 }
 
-/// Completes the writer's `head_hi` when the scan looks for a spent ticket: the writer finishes
-/// a wrapping push between the scan's first look and its look under the replacement ticket.
-struct FinishWrap<'a> {
-    rx: &'a mut RingRx<u32>,
-    data: Rc<Mapping>,
-}
-impl Waitable for FinishWrap<'_> {}
-impl crate::sealed::Waitable for FinishWrap<'_> {
-    fn check(&self) -> Result<()> {
-        crate::sealed::Waitable::check(self.rx)
-    }
-    fn irq_endpoint(&self, session: *const ()) -> bool {
-        self.rx.irq_endpoint(session)
-    }
-    fn core(&self) -> u8 {
-        crate::sealed::Waitable::core(self.rx)
-    }
-    fn available(&self) -> u32 {
-        crate::sealed::Waitable::available(self.rx)
-    }
-    fn arm(&mut self) -> Result<()> {
-        self.rx.arm()
-    }
-    fn acknowledge(&mut self) -> Result<()> {
-        self.rx.acknowledge()
-    }
-    fn acknowledge_and_cancel(&mut self) -> Result<()> {
-        self.rx.acknowledge_and_cancel()
-    }
-    fn cancel(&mut self) -> Result<()> {
-        crate::sealed::Waitable::cancel(self.rx)
-    }
-    fn rearm_if_spent(&mut self) -> Result<bool> {
-        self.data.write(shm::HEAD_HI, 1);
-        self.rx.rearm_if_spent()
-    }
-    fn stats(&mut self) -> &mut crate::WaitStats {
-        self.rx.stats()
-    }
-}
-
-/// At the deadline with no count queued yet, the final scan still looks for a spent ticket:
-/// the publication of the previous message spent it, and the scan read the wrapped `head`
-/// before `head_hi`. The look under the replacement ticket finds the message as late data.
-#[test]
-fn the_final_scan_rechecks_under_a_spent_ticket_without_a_count() {
-    let Rig {
-        session,
-        peer: _peer,
-        ..
-    } = Rig::new();
-    let offset = 0x300;
-    let data = anon(4096);
-    data.write(shm::HEAD, u32::MAX);
-    session.link.write(offset + shm::TAIL, u32::MAX);
-    let (mut rx, mut tx) =
-        Rig::endpoint_on(&session, offset, shm::Overflow::Overwrite, data.clone());
-    let ctrl = unsafe { session.link.ptr().add(offset) };
-    let mut publisher = crate::link_wake::ring_publisher(&session, unsafe {
-        shm::wake::Words::rx(data.ptr(), ctrl)
-    })
-    .unwrap();
-    let mut finish = FinishWrap {
-        rx: &mut rx,
-        data: data.clone(),
-    };
-    {
-        let mut endpoints: [&mut dyn Waitable; 1] = [&mut finish];
-        let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
-        let end = Instant::now() + Duration::from_millis(30);
-        assert_eq!(wait.prepare(end).unwrap(), WaitState::Armed);
-        // The spend's pulse has not produced a count by the deadline.
-        assert!(publisher.publish(|| ()).unwrap());
-        tx.push(&5).unwrap();
-        data.write(shm::HEAD_HI, 0);
-        std::thread::sleep(end.saturating_duration_since(Instant::now()));
-        let result = wait.dispatch(0);
-        assert!(matches!(result, Err(Error::NotifyLost)), "{result:?}");
-    }
-    assert_eq!(rx.try_recv().unwrap(), Some(5));
-}
-
-/// Runs `after_arm` once, right after the endpoint's ticket is armed: arming took the wait past
-/// its deadline, and RP1 acts before the scan that follows.
-struct ArmPastDeadline<'a> {
+/// Forwards to `rx` and runs each hook once: `after_arm` right after the endpoint's ticket is
+/// armed, `before_rearm` right before the scan looks for a spent ticket. The tests that set a
+/// hook say in their bodies what RP1 does at that point.
+struct Hooked<'a> {
     rx: &'a mut RingRx<u32>,
     after_arm: Option<Box<dyn FnOnce()>>,
+    before_rearm: Option<Box<dyn FnOnce()>>,
 }
-impl Waitable for ArmPastDeadline<'_> {}
-impl crate::sealed::Waitable for ArmPastDeadline<'_> {
+impl Waitable for Hooked<'_> {}
+impl crate::sealed::Waitable for Hooked<'_> {
     fn check(&self) -> Result<()> {
         crate::sealed::Waitable::check(self.rx)
     }
@@ -1120,11 +1040,59 @@ impl crate::sealed::Waitable for ArmPastDeadline<'_> {
         crate::sealed::Waitable::cancel(self.rx)
     }
     fn rearm_if_spent(&mut self) -> Result<bool> {
+        if let Some(before_rearm) = self.before_rearm.take() {
+            before_rearm();
+        }
         self.rx.rearm_if_spent()
     }
     fn stats(&mut self) -> &mut crate::WaitStats {
         self.rx.stats()
     }
+}
+
+/// At the deadline with no count queued yet, the final scan still looks for a spent ticket:
+/// the publication of the previous message spent it, and the scan read the wrapped `head`
+/// before `head_hi`. The look under the replacement ticket finds the message as late data.
+#[test]
+fn the_final_scan_rechecks_under_a_spent_ticket_without_a_count() {
+    let Rig {
+        session,
+        peer: _peer,
+        ..
+    } = Rig::new();
+    let offset = 0x300;
+    let data = anon(4096);
+    data.write(shm::HEAD, u32::MAX);
+    session.link.write(offset + shm::TAIL, u32::MAX);
+    let (mut rx, mut tx) =
+        Rig::endpoint_on(&session, offset, shm::Overflow::Overwrite, data.clone());
+    let ctrl = unsafe { session.link.ptr().add(offset) };
+    let mut publisher = crate::link_wake::ring_publisher(&session, unsafe {
+        shm::wake::Words::rx(data.ptr(), ctrl)
+    })
+    .unwrap();
+    let wrap = data.clone();
+    let mut hooked = Hooked {
+        rx: &mut rx,
+        after_arm: None,
+        // The writer finishes the wrapping push between the scan's first look and its look
+        // under the replacement ticket.
+        before_rearm: Some(Box::new(move || wrap.write(shm::HEAD_HI, 1))),
+    };
+    {
+        let mut endpoints: [&mut dyn Waitable; 1] = [&mut hooked];
+        let mut wait = WaitSet::new(session.clone(), &mut endpoints).unwrap();
+        let end = Instant::now() + Duration::from_millis(30);
+        assert_eq!(wait.prepare(end).unwrap(), WaitState::Armed);
+        // The spend's pulse has not produced a count by the deadline.
+        assert!(publisher.publish(|| ()).unwrap());
+        tx.push(&5).unwrap();
+        data.write(shm::HEAD_HI, 0);
+        std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        let result = wait.dispatch(0);
+        assert!(matches!(result, Err(Error::NotifyLost)), "{result:?}");
+    }
+    assert_eq!(rx.try_recv().unwrap(), Some(5));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1158,8 +1126,10 @@ fn a_deadline_crossed_while_arming_takes_the_final_scan() {
         // Far enough that no scheduling delay reaches it; the hook moves the clock past it.
         let end = now() + Duration::from_secs(3600);
         let mut writer = peer.try_clone().unwrap();
-        let mut wrapped = ArmPastDeadline {
+        // Arming takes the wait past its deadline, and RP1 acts before the scan that follows.
+        let mut wrapped = Hooked {
             rx: &mut rx,
+            before_rearm: None,
             after_arm: Some(Box::new(move || {
                 advance_clock(end.saturating_duration_since(now()));
                 if case == Quiet {
