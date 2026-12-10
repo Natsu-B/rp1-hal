@@ -2,7 +2,7 @@ use crate::{
     Error, Firmware, Mapping, PeerDown, Protocol, Result, Session,
     notify::{
         Doorbell,
-        listener::{Listener, poll_until},
+        listener::{Listener, poll_flag_error, poll_until},
     },
 };
 use rp1_proto::{
@@ -288,9 +288,8 @@ fn wait_startup<T>(
         let woke = listener.intake();
         let ready = result()?;
         let woke = woke?;
-        let revents = fds[0].revents;
-        if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(Error::setup(format!("rp1:irq poll flags {revents:#x}")));
+        if let Some(error) = poll_flag_error(fds[0].revents) {
+            return Err(error);
         }
         if let Some(ready) = ready {
             return if !woke && Instant::now() >= end {

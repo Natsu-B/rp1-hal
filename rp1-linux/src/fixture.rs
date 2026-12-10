@@ -5,7 +5,7 @@ use crate::{
     Access, Error, LINK_PAGE, Mapping, Result,
     notify::{
         Doorbell,
-        listener::{Listener, poll_until},
+        listener::{Listener, poll_flag_error, poll_until},
     },
     word_fits,
 };
@@ -116,8 +116,8 @@ impl IrqEvents {
         poll_until(&mut fds, end)?;
         let revents = fds[0].revents;
         // A failed poll is not a quiet vector, even when no count was read.
-        if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(Error::setup(format!("rp1:irq poll flags {revents:#x}")));
+        if let Some(error) = poll_flag_error(revents) {
+            return Err(error);
         }
         Ok(revents & libc::POLLIN != 0)
     }

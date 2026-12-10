@@ -1,6 +1,7 @@
 use crate::{
-    Error, Firmware, PeerDown, Result, RingRx, Session, Waitable, link_wake::WakeSession,
-    notify::listener::poll_until,
+    Error, Firmware, PeerDown, Result, RingRx, Session, Waitable,
+    link_wake::WakeSession,
+    notify::listener::{poll_flag_error, poll_until},
 };
 use rp1_proto::Message;
 use std::{
@@ -307,14 +308,18 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
     fn intake(&self, revents: libc::c_short) -> Result<bool> {
         self.wake().check_supervisor()?;
         let listener = &self.wake().listener;
-        let result = listener.intake();
-        if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 || result.is_err() {
-            // A kernel error flag alone does not identify the RP1 session state.
-            self.check()?;
-            result?;
-            return Err(Error::setup(format!("rp1:irq poll flags {revents:#x}")));
+        match (poll_flag_error(revents), listener.intake()) {
+            (None, Ok(woke)) => Ok(woke),
+            (flags, result) => {
+                // A kernel error flag alone does not identify the RP1 session state.
+                self.check()?;
+                let woke = result?;
+                match flags {
+                    Some(error) => Err(error),
+                    None => Ok(woke),
+                }
+            }
         }
-        Ok(result?)
     }
 
     fn check(&self) -> Result<()> {

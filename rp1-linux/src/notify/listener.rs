@@ -1,6 +1,6 @@
 //! The exclusive UIO listener. The device count carries no endpoint identity.
 use super::{File, dev_path, find_uio, uio};
-use crate::{Result, lock_exclusive};
+use crate::{Error, Result, lock_exclusive};
 use std::{
     fs::OpenOptions,
     io,
@@ -68,6 +68,13 @@ impl AsFd for Listener {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
+}
+
+/// The error for a poll whose `revents` carry `POLLERR`, `POLLHUP` or `POLLNVAL`, if any. The
+/// caller decides when to return it relative to its count intake and liveness checks.
+pub(crate) fn poll_flag_error(revents: libc::c_short) -> Option<Error> {
+    (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
+        .then(|| Error::setup(format!("rp1:irq poll flags {revents:#x}")))
 }
 
 /// Keep the same monotonic end across signals. A zero-length poll can still

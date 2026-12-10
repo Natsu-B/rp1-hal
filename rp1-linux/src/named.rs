@@ -2,7 +2,10 @@ use crate::{
     Error, Firmware, Mapping, Message, Note, PairFault, Result, RingRx, RingTx, ShmKind, ShmRegion,
     check_type, find_region,
     link_wake::WakeSession,
-    notify::{Doorbell, listener::poll_until},
+    notify::{
+        Doorbell,
+        listener::{poll_flag_error, poll_until},
+    },
     proto,
 };
 use rp1_proto::{
@@ -391,9 +394,8 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
             let woke = wake.listener.intake();
             self.check_requested_peer(wake)?;
             let woke = woke?;
-            let revents = pfd[0].revents;
-            if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                return Err(Error::setup(format!("rp1:irq poll flags {revents:#x}")));
+            if let Some(error) = poll_flag_error(pfd[0].revents) {
+                return Err(error);
             }
             let expired = Instant::now() >= end;
             self.rx.stats.woken += u64::from(dispatch && woke);
