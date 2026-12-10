@@ -522,6 +522,8 @@ fn named_endpoint_limits() {
         [
             ("direction", "linux-to-rp1"),
             ("overflow", "reject"),
+            // An overwrite reply ring, which `Server` refuses at run time.
+            ("overflow", "overwrite"),
             ("writer", "rp1"),
             ("type", "Word"),
             ("placement", "reader-local"),
