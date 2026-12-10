@@ -23,7 +23,7 @@
 //! the spend and the publication. Without a spend nothing is published. A wait that re-arms
 //! the spent ticket is woken by the publication (`elapsed` about DELAY_MS + 1 ms); one that
 //! does not sleeps to DEADLINE_MS. `lab/unobserved-hw/verify.py` judges the lines.
-use rp1_linux::{Firmware, Status};
+use rp1_linux::{CoreState, Firmware, Status};
 use std::{
     process::ExitCode,
     thread::sleep,
@@ -84,7 +84,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let [scenario, rounds, delay_ms, deadline_ms] = arguments()?;
     let fw = Firmware::open()?;
     status("before", &fw.status()?);
-    let generation = fw.wait_ready(READY_TIMEOUT)?;
+    // A failed open stops proc1 with a reason (lab/unobserved-hw/src/main.rs); a panic records
+    // its file and line. Both are in the error.
+    let generation = fw
+        .wait_ready(READY_TIMEOUT)
+        .map_err(|error| match fw.status() {
+            Ok(now) => format!("{error}; {}", terminal(&now)),
+            Err(status_error) => format!("{error}; status: {status_error}"),
+        })?;
     println!(
         "UNOBSERVED_HW_START scenario={scenario} generation={generation} rounds={rounds} \
          delay_ms={delay_ms} deadline_ms={deadline_ms}"
@@ -177,6 +184,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("UNOBSERVED_HW_END scenario={scenario} rounds={rounds}");
     status("after", &fw.status()?);
     Ok(())
+}
+
+/// The cores that are not running, with their reason, line and file.
+fn terminal(status: &Status) -> String {
+    let ended: Vec<_> = status
+        .cores
+        .iter()
+        .enumerate()
+        .filter(|(_, core)| core.state != CoreState::Running)
+        .map(|(n, core)| {
+            format!(
+                "proc{n} {:?} reason={:#x} line={} file={:?}",
+                core.state, core.reason, core.line, core.file
+            )
+        })
+        .collect();
+    if ended.is_empty() {
+        "both cores running".into()
+    } else {
+        ended.join(", ")
+    }
 }
 
 fn status(phase: &str, status: &Status) {

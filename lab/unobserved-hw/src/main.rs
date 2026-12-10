@@ -25,7 +25,7 @@ use rp1_hal::{
     log,
     timer::{self, Deadline, Timer, WaitContext},
 };
-use rp1_link::{Progress, WaitError, Waitable};
+use rp1_link::{Error, OpenUntilError, Progress, WaitError, Waitable};
 use rp1_rt::{Proc0, Proc1, entry};
 
 rp1_rt::bind!();
@@ -42,6 +42,14 @@ const OTHER: u32 = 3;
 const BAD_SCENARIO: u32 = 4;
 const SETUP: u32 = 5;
 const MAX_DEADLINE_MS: u32 = 10_000;
+/// proc1's stop reasons (`linux-status`, and the driver's error): the link open was rejected,
+/// proc0 ended before the link started, the open could not wait, a report could not be sent,
+/// `go` could not be read.
+const STOP_OPEN_REJECTED: u32 = 0x5e01;
+const STOP_PROC0_DOWN: u32 = 0x5e02;
+const STOP_OPEN_WAIT: u32 = 0x5e03;
+const STOP_REPORT: u32 = 0x5e04;
+const STOP_GO: u32 = 0x5e05;
 /// The setup wait of scenario 1.
 const RETIRE: timer::Duration = timer::Duration::from_ticks(1_000);
 
@@ -62,12 +70,30 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
 fn main1(core: Proc1, mut p: rp1::Proc1Resources) -> ! {
     let _clocks = Clocks::wait_from_proc0(&core, 10.millis()).unwrap();
     let mut context = p.wait_timer.thread_context().unwrap();
-    let end = Deadline::after(10.secs()).unwrap();
-    let link = match p.link.open_until(&mut p.irq.IO_BANK0, &mut context, end) {
+    // Linux may open the link any time after boot (on an NFS root, about 50 s after RP1
+    // started): `open` sleeps until proc0 publishes the startup result, with no time limit.
+    // An open that fails stops proc1 with a reason Linux reads in its status.
+    let link = match p.link.open(&mut p.irq.IO_BANK0) {
         Ok(link) => link,
-        Err(_) => panic!("link open failed"),
+        Err(OpenUntilError::Open(_)) => rp1_rt::status::stop(STOP_OPEN_REJECTED),
+        Err(OpenUntilError::Proc0Down { .. }) => rp1_rt::status::stop(STOP_PROC0_DOWN),
+        Err(OpenUntilError::Wait(_)) => rp1_rt::status::stop(STOP_OPEN_WAIT),
     };
     serve(link, &mut context)
+}
+
+/// Send `message` on `report`, waiting while the ring is full: a driver that stopped mid-round
+/// leaves its messages there until the next run drains them.
+fn report(link: &mut rp1::link::Proc1Link, context: &mut WaitContext<'_>, message: &Round) {
+    loop {
+        match link.report.send(message) {
+            Ok(()) => return,
+            Err(Error::Full) => {
+                let _ = context.delay(100.micros());
+            }
+            Err(_) => rp1_rt::status::stop(STOP_REPORT),
+        }
+    }
 }
 
 fn outcome<T>(result: Result<T, WaitError>) -> u32 {
@@ -96,8 +122,11 @@ fn respond_until_idle(ch: &mut rp1::link::Ch) -> Option<u32> {
 
 fn serve(mut link: rp1::link::Proc1Link, context: &mut WaitContext<'_>) -> ! {
     loop {
-        let Some([scenario, round, deadline_ms, _]) = link.go.recv().unwrap() else {
-            continue;
+        // Each driver run is one scenario; runs may come minutes apart, in any order.
+        let [scenario, round, deadline_ms, _] = match link.go.recv() {
+            Ok(Some(go)) => go,
+            Ok(None) => continue,
+            Err(_) => rp1_rt::status::stop(STOP_GO),
         };
         // Setup, before READY. Scenario 1: a short empty wait replaces and then cancels any
         // ticket armed earlier (at open or by a previous round), so the hook can spend only
@@ -117,7 +146,7 @@ fn serve(mut link: rp1::link::Proc1Link, context: &mut WaitContext<'_>) -> ! {
         };
         let start = Timer::new().now();
         let end = Deadline::at(start + (deadline_ms.min(MAX_DEADLINE_MS) * 1_000).micros());
-        link.report.send(&[READY, round, 0, 0]).unwrap();
+        report(&mut link, context, &[READY, round, 0, 0]);
         let result = match (scenario, setup, served) {
             (_, _, None) => SETUP,
             (1, TIMEOUT, _) => outcome(link.dn.wait(context, end)),
@@ -137,6 +166,6 @@ fn serve(mut link: rp1::link::Proc1Link, context: &mut WaitContext<'_>) -> ! {
             }
         }
         let code = scenario | result << 8 | served.unwrap_or(0) << 16 | setup << 24;
-        link.report.send(&[REPORT, round, code, elapsed]).unwrap();
+        report(&mut link, context, &[REPORT, round, code, elapsed]);
     }
 }

@@ -72,8 +72,19 @@ rounds apart.
 
 ## Running it
 
-One cold boot per image: the image of this tree runs `unobserved-hw 1`, `2` and `3` in that order
-into `s1.txt`, `s2.txt` and `s3.txt`; each control image runs its own scenario into `sN.txt`.
+One cold boot per image, on any boot path (initramfs or NFS root): the image of this tree runs
+`unobserved-hw 1`, `2` and `3` as three separate runs, in that order, into `s1.txt`, `s2.txt`
+and `s3.txt`; each control image runs its own scenario into `sN.txt`. Linux may open the link any
+time after RP1 starts (on the NFS root the first open came about 50 s after RP1 started, HW
+2026-12-10): proc1 waits for it with no time limit, and serves `go` until RP1 is reloaded, so the
+runs may come any time apart and in any order. A run drains what an earlier one left in `report`
+and `ch`'s reply ring (`stale`).
+
+A setup failure ends the image before any round: proc1 stops with a reason the driver prints in
+its `UNOBSERVED_HW_ERROR` line, with the reason, line and file of every core that is not
+running. Reasons: `0x5e01` link open rejected, `0x5e02` proc0 ended before the link started,
+`0x5e03` the open could not wait, `0x5e04` a report could not be sent, `0x5e05` `go` could not
+be read. A panic records its file and line (`panic-location`).
 Then `verify.py LOG --bundle ID` for the image of this tree, and
 `verify.py LOG --bundle ID --control N` for a control. The verifier's docstring holds the fixed
 plan and the rules. Lines: `UNOBSERVED_HW_SCENARIO scenario=N

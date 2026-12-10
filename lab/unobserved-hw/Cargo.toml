@@ -14,7 +14,8 @@ bench = false
 # also builds against the commits before each fix (`build-control.sh`).
 [dependencies]
 rp1-hal = { path = "../../rp1-hal" }
-rp1-rt = { path = "../../rp1-rt", features = ["link-wake"] }
+# `panic-location`: a panic records its file and line, which Linux reads in the status.
+rp1-rt = { path = "../../rp1-rt", features = ["link-wake", "panic-location"] }
 rp1-link = { path = "../../rp1-link" }
 rp1-proto = { path = "../../rp1-proto" }
 
