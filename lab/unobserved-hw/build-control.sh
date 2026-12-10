@@ -28,6 +28,11 @@ mkdir -p "$2"
 out=$(cd "$2" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
+# Absolute before any cd: cargo runs inside the temporary worktree, the copy below does not.
+if [ -n "${CONTROL_TARGET_DIR:-}" ]; then
+  mkdir -p "$CONTROL_TARGET_DIR"
+  CONTROL_TARGET_DIR=$(cd "$CONTROL_TARGET_DIR" && pwd)
+fi
 tree=$(mktemp -d)
 cleanup() { git -C "$repo" worktree remove --force "$tree" >/dev/null 2>&1 || rm -rf "$tree"; }
 trap cleanup EXIT
@@ -43,5 +48,13 @@ export CARGO_TARGET_DIR=${CONTROL_TARGET_DIR:-$tree/target}
 log="$out/unobserved-hw-control-$scenario.build"
 echo "control scenario=$scenario rev=$rev" > "$log"
 (cd "$tree" && cargo rp1 build -p unobserved-hw --target thumbv7m-none-eabi --release) >> "$log" 2>&1
-cp "$CARGO_TARGET_DIR/thumbv7m-none-eabi/release/unobserved-hw" "$out/unobserved-hw-control-$scenario.elf"
-echo "built $out/unobserved-hw-control-$scenario.elf from $rev"
+elf="$out/unobserved-hw-control-$scenario.elf"
+cp "$CARGO_TARGET_DIR/thumbv7m-none-eabi/release/unobserved-hw" "$elf"
+# The image records the commit it was built from (the NOTE's source record, 20 bytes): it must
+# be the control's.
+if ! python3 -c 'import sys; sys.exit(bytes.fromhex(sys.argv[2]) not in open(sys.argv[1], "rb").read())' "$elf" "$rev"; then
+  rm -f "$elf"
+  echo "the image does not record $rev: not the control" >&2
+  exit 1
+fi
+echo "built $elf from $rev (source commit checked)"
