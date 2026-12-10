@@ -1,18 +1,21 @@
 //! Wire-compatibility harness.
 //!
 //! `emit DIR LABEL` writes this tree's link artifacts for one fixed declaration, one file per
-//! wire entry point, plus `MANIFEST` naming LABEL and the SHA-256 of every file.
+//! wire entry point, plus `MANIFEST` naming LABEL and the SHA-256 of every file. The final
+//! DTB is this tree's generated overlay, compiled with dtc and applied to the synthetic board
+//! DTB of this tree's tests; it needs `dtc` (or `RP1_DTC`).
 //! `check DIR` verifies the manifest and feeds each file to this tree's parser for that entry
 //! point. The harness uses only APIs that exist in the pinned tree, so the same source builds
 //! against both trees.
 use rp1_build::{
     generate,
     metadata::{Declaration, TypeInfo},
+    overlay::compile,
     wire,
 };
 use rp1_dt::{check::final_conflicts, fdt::Fdt};
 use rp1_proto::{
-    note::{self, LinkWake, Note},
+    note::{self, LinkWake, Note, ShmRegion},
     shm::{Header, HeaderInit},
     status,
     wake::{BootEpoch, Session},
@@ -41,15 +44,42 @@ depth = 4
 const FILES: [&str; 6] = [
     "note-elf.hex",
     "note-descriptor.hex",
-    "dt-fragment.hex",
+    "final-dtb.hex",
     "status-page.hex",
     "shm-header.hex",
     "link-wake.hex",
 ];
 /// Boot epoch and header generation of the synthetic status page and header.
 const EPOCH: u32 = 2;
+/// Synthetic board DTB of this tree's final-DTB tests, with no substitutions.
+const BOARD: &str = include_str!("../../../rp1-build/tests/fixtures/board.dts");
+/// Length of the status page and of the published DDR header.
+const STATUS_PAGE_LEN: usize = rp1_proto::wake::mailbox::END;
+const HEADER_LEN: usize = 64;
 
 type Result<T> = std::result::Result<T, String>;
+
+/// The six inputs, one per wire entry point.
+struct Inputs {
+    note_elf: Vec<u8>,
+    descriptor: Vec<u8>,
+    final_dtb: Vec<u8>,
+    status_page: Vec<u8>,
+    shm_header: Vec<u8>,
+    link_wake: Vec<u8>,
+}
+impl Inputs {
+    fn files(&self) -> [&[u8]; 6] {
+        [
+            &self.note_elf,
+            &self.descriptor,
+            &self.final_dtb,
+            &self.status_page,
+            &self.shm_header,
+            &self.link_wake,
+        ]
+    }
+}
 
 fn hex(bytes: &[u8]) -> String {
     let mut s: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -70,47 +100,72 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// An empty flattened device tree: header, empty reservation map, root node only.
-fn empty_fdt() -> Vec<u8> {
-    let structure: [u32; 4] = [1, 0, 2, 9]; // BEGIN_NODE "" (padded), END_NODE, END
-    let off_rsv = 40u32;
-    let off_struct = off_rsv + 16;
-    let size_struct = 16u32;
-    let off_strings = off_struct + size_struct;
-    let total = off_strings;
-    let mut b = Vec::new();
-    for w in [
-        0xd00d_feedu32,
-        total,
-        off_struct,
-        off_strings,
-        off_rsv,
-        17,
-        16,
-        0,
-        0,
-        size_struct,
-    ] {
-        b.extend(w.to_be_bytes());
-    }
-    b.extend([0u8; 16]);
-    for w in structure {
-        b.extend(w.to_be_bytes());
-    }
-    b
+/// Compile DTS source with this tree's `rp1_build::overlay::compile` (dtc with `-@`).
+fn dtc(scratch: &Path, name: &str, source: &str) -> Result<Vec<u8>> {
+    let dts = scratch.join(format!("{name}.dts"));
+    let dtb = scratch.join(format!("{name}.dtb"));
+    fs::write(&dts, source).map_err(|e| e.to_string())?;
+    compile(&dts, &dtb).map_err(|e| format!("{name}: {e}"))?;
+    fs::read(&dtb).map_err(|e| e.to_string())
 }
 
-/// The value of `rp1,abi = <N>;` in the generated overlay source.
-fn dts_abi(dts: &str) -> Result<u32> {
-    let rest = dts
-        .split("rp1,abi = <")
-        .nth(1)
-        .ok_or("overlay has no rp1,abi")?;
-    let end = rest.find('>').ok_or("malformed rp1,abi")?;
-    rest[..end]
-        .trim()
-        .parse()
-        .map_err(|e| format!("rp1,abi: {e}"))
+/// The final DTB Linux would get: this tree's generated overlay, compiled and applied with
+/// the loader's overlay code to the synthetic board DTB.
+fn final_dtb(dts: &str, scratch: &Path) -> Result<Vec<u8>> {
+    fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
+    let board = BOARD
+        .replace("@EXTRA_RESERVED@", "")
+        .replace("@EXTRA_RP1@", "");
+    let base = dtc(scratch, "board", &board)?;
+    let overlay = dtc(scratch, "overlay", dts)?;
+    fs::remove_dir_all(scratch).map_err(|e| e.to_string())?;
+    let mut fdt = Fdt::parse(&base).map_err(|e| e.to_string())?;
+    rp1_dt::overlay::apply(&mut fdt, &overlay).map_err(|e| format!("overlay: {e}"))?;
+    Ok(fdt.to_bytes())
+}
+
+/// The header as proc0 publishes it for this NOTE: every `SHM_REGION` is passed, so the
+/// header's region count matches the NOTE.
+fn publish_header(parsed: &Note<'_>, note_sha256: &[u8; 32], caps: u32) -> Result<Vec<u8>> {
+    let mut regions = Vec::new();
+    for record in parsed.records() {
+        let record = record.map_err(|e| format!("{e:?}"))?;
+        if record.kind == note::SHM_REGION {
+            regions.push(ShmRegion::parse(record.value).map_err(|e| format!("{e:?}"))?);
+        }
+    }
+    let ddr_end = regions
+        .iter()
+        .map(|r| (r.ddr_offset + r.ddr_len) as usize)
+        .max()
+        .unwrap_or(0)
+        .max(HEADER_LEN);
+    let sram_end = regions
+        .iter()
+        .map(|r| usize::from(r.sram_offset) + usize::from(r.sram_len))
+        .max()
+        .unwrap_or(0);
+    let mut ddr = vec![0u64; ddr_end.div_ceil(8)];
+    let mut link = vec![0u64; sram_end.div_ceil(8).max(1)];
+    let epoch = BootEpoch::new(EPOCH).map_err(|e| format!("{e:?}"))?;
+    // SAFETY: both buffers are 8-byte aligned and cover every region of the NOTE's layout.
+    unsafe {
+        let init =
+            HeaderInit::begin(ddr.as_mut_ptr().cast(), epoch).map_err(|e| format!("{e:?}"))?;
+        init.publish(
+            link.as_mut_ptr().cast(),
+            &regions,
+            note_sha256,
+            0,
+            caps,
+            || Ok(()),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    }
+    Ok(ddr[..HEADER_LEN / 8]
+        .iter()
+        .flat_map(|w| w.to_ne_bytes())
+        .collect())
 }
 
 fn emit(dir: &Path, label: &str) -> Result<()> {
@@ -121,24 +176,7 @@ fn emit(dir: &Path, label: &str) -> Result<()> {
     let a = generate("wire-compat", "0.1.0", &d, hash, [0; 20]).map_err(|e| e.to_string())?;
     let parsed = Note::parse(&a.note).map_err(|e| format!("{e:?}"))?;
 
-    let mut fdt = Fdt::parse(&empty_fdt()).map_err(|e| e.to_string())?;
-    // A synthetic skeleton with only the labels and nodes the final-DTB check looks up before
-    // it compares the NOTE and ABI. It holds no board data, so the check reports board
-    // conflicts too; `check` reads only the NOTE and ABI findings.
-    let rp1 = fdt.child_or_add(0, "rp1");
-    let gpio = fdt.child_or_add(rp1, "gpio");
-    fdt.set_prop(gpio, "#gpio-cells", 2u32.to_be_bytes().to_vec());
-    let reserved: Vec<u8> = [26u32, 2].iter().flat_map(|c| c.to_be_bytes()).collect();
-    fdt.set_prop(gpio, "gpio-reserved-ranges", reserved);
-    fdt.child_or_add(0, "reserved-memory");
-    let symbols = fdt.child_or_add(0, "__symbols__");
-    fdt.set_prop(symbols, "rp1", b"/rp1\0".to_vec());
-    fdt.set_prop(symbols, "rp1_gpio", b"/rp1/gpio\0".to_vec());
-    let node = fdt.child_or_add(0, "rp1-firmware");
-    fdt.set_prop(node, "rp1,note", a.note.clone());
-    fdt.set_prop(node, "rp1,abi", dts_abi(&a.dts)?.to_be_bytes().to_vec());
-
-    let mut page = [0u8; rp1_proto::wake::mailbox::END];
+    let mut page = [0u8; STATUS_PAGE_LEN];
     let mut put =
         |offset: usize, word: u32| page[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
     put(status::EPOCH, EPOCH);
@@ -148,43 +186,25 @@ fn emit(dir: &Path, label: &str) -> Result<()> {
     let caps = LinkWake::parse(wake.value)
         .map_err(|e| format!("{e:?}"))?
         .required_caps;
-    let mut header = [0u64; 8];
-    let base = header.as_mut_ptr().cast::<u8>();
-    let epoch = BootEpoch::new(EPOCH).map_err(|e| format!("{e:?}"))?;
-    let mut link = [0u64; 8];
-    // SAFETY: both buffers are 8-byte aligned and 64 bytes; no regions are reset.
-    unsafe {
-        let init = HeaderInit::begin(base, epoch).map_err(|e| format!("{e:?}"))?;
-        init.publish(
-            link.as_mut_ptr().cast(),
-            &[],
-            &sha256(&a.note),
-            0,
-            caps,
-            || Ok(()),
-        )
-        .map_err(|e| format!("{e:?}"))?;
-    }
-    let header: Vec<u8> = header.iter().flat_map(|w| w.to_ne_bytes()).collect();
 
-    let contents: [Vec<u8>; 6] = [
-        wire::elf_note(&a.note),
-        a.note.clone(),
-        fdt.to_bytes(),
-        page.to_vec(),
-        header,
-        wake.value.to_vec(),
-    ];
+    let inputs = Inputs {
+        note_elf: wire::elf_note(&a.note),
+        descriptor: a.note.clone(),
+        final_dtb: final_dtb(&a.dts, &dir.join(".dtc"))?,
+        status_page: page.to_vec(),
+        shm_header: publish_header(&parsed, &sha256(&a.note), caps)?,
+        link_wake: wake.value.to_vec(),
+    };
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut manifest = format!("source={label}\n");
-    for (name, bytes) in FILES.iter().zip(&contents) {
+    for (name, bytes) in FILES.iter().zip(inputs.files()) {
         fs::write(dir.join(name), hex(bytes)).map_err(|e| e.to_string())?;
         manifest.push_str(&format!("{name} {}", hex(&sha256(bytes))));
     }
     fs::write(dir.join("MANIFEST"), manifest).map_err(|e| e.to_string())
 }
 
-fn read(dir: &Path) -> Result<(String, Vec<Vec<u8>>)> {
+fn read(dir: &Path) -> Result<(String, Inputs)> {
     let manifest =
         fs::read_to_string(dir.join("MANIFEST")).map_err(|e| format!("MANIFEST: {e}"))?;
     let mut lines = manifest.lines();
@@ -207,10 +227,95 @@ fn read(dir: &Path) -> Result<(String, Vec<Vec<u8>>)> {
         }
         files.push(bytes);
     }
-    Ok((source, files))
+    if lines.next().is_some() {
+        return Err("MANIFEST has extra lines".into());
+    }
+    let [
+        note_elf,
+        descriptor,
+        final_dtb,
+        status_page,
+        shm_header,
+        link_wake,
+    ] = <[Vec<u8>; 6]>::try_from(files).map_err(|_| "file count")?;
+    Ok((
+        source,
+        Inputs {
+            note_elf,
+            descriptor,
+            final_dtb,
+            status_page,
+            shm_header,
+            link_wake,
+        },
+    ))
 }
 
-/// Each entry point on its own file. Every case must accept wire-3 data from either tree.
+fn exact<'a>(name: &str, bytes: &'a [u8], len: usize) -> Result<&'a [u8]> {
+    (bytes.len() == len)
+        .then_some(bytes)
+        .ok_or(format!("{name} is {} bytes, expected {len}", bytes.len()))
+}
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+/// The final DTB must pass `final_conflicts` with no finding at all, and each of the two
+/// wire properties, changed on its own, must produce exactly one finding naming it.
+fn final_dtb_case(dtb: &[u8], descriptor: &[u8]) -> Result<()> {
+    let fdt = Fdt::parse(dtb).map_err(|e| e.to_string())?;
+    let findings = |fdt: &Fdt| final_conflicts(fdt, descriptor).map_err(|e| e.to_string());
+    let clean = findings(&fdt)?;
+    if !clean.is_empty() {
+        return Err(format!(
+            "findings on the producer's DTB: {}",
+            clean.join("; ")
+        ));
+    }
+    let node = fdt.find("/rp1-firmware").ok_or("no /rp1-firmware")?;
+    let abi = fdt.prop(node, "rp1,abi").ok_or("no rp1,abi")?.to_vec();
+    let mut flipped = fdt.prop(node, "rp1,note").ok_or("no rp1,note")?.to_vec();
+    *flipped.last_mut().ok_or("empty rp1,note")? ^= 1;
+    let abi_cells = fdt.cells(node, "rp1,abi").ok_or("malformed rp1,abi")?;
+    let [abi_value] = abi_cells[..] else {
+        return Err("rp1,abi is not one cell".into());
+    };
+    type Edit = Box<dyn Fn(&mut Fdt)>;
+    let cases: [(&str, &str, Edit); 4] = [
+        ("rp1,note with one byte changed", "rp1,note", {
+            Box::new(move |f: &mut Fdt| f.set_prop(node, "rp1,note", flipped.clone()))
+        }),
+        ("rp1,note removed", "rp1,note", {
+            Box::new(move |f: &mut Fdt| f.remove_prop(node, "rp1,note"))
+        }),
+        ("rp1,abi one higher", "rp1,abi", {
+            Box::new(move |f: &mut Fdt| {
+                f.set_prop(node, "rp1,abi", (abi_value + 1).to_be_bytes().to_vec())
+            })
+        }),
+        ("rp1,abi on the root node instead", "rp1,abi", {
+            Box::new(move |f: &mut Fdt| {
+                f.remove_prop(node, "rp1,abi");
+                f.set_prop(0, "rp1,abi", abi.clone());
+            })
+        }),
+    ];
+    for (what, property, edit) in cases {
+        let mut changed = fdt.clone();
+        edit(&mut changed);
+        match findings(&changed)?.as_slice() {
+            [one] if one.contains(property) => {}
+            other => {
+                return Err(format!(
+                    "{what}: expected one {property} finding, got {other:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Each entry point on its own input. Every case must accept wire-3 data from either tree.
 fn check(dir: &Path) -> Result<()> {
     let (source, f) = read(dir)?;
     println!(
@@ -226,65 +331,82 @@ fn check(dir: &Path) -> Result<()> {
         }
     };
     case("ELF note envelope (note::descriptor)", {
-        note::descriptor(&f[0])
+        note::descriptor(&f.note_elf)
             .map_err(|e| format!("{e:?}"))
             .and_then(|d| {
-                (d == f[1].as_slice())
+                (d == f.descriptor.as_slice())
                     .then_some(())
                     .ok_or("descriptor differs".into())
             })
     });
+    let parsed = Note::parse(&f.descriptor).map_err(|e| format!("{e:?}"));
     case(
         "descriptor (Note::parse)",
-        Note::parse(&f[1]).map(|_| ()).map_err(|e| format!("{e:?}")),
+        parsed.as_ref().map(|_| ()).map_err(Clone::clone),
     );
-    case("final DTB rp1,note and rp1,abi (final_conflicts)", {
-        Fdt::parse(&f[2])
-            .map_err(|e| e.to_string())
-            .and_then(|fdt| final_conflicts(&fdt, &f[1]).map_err(|e| e.to_string()))
-            .and_then(|bad| {
-                let bad: Vec<_> = bad
-                    .into_iter()
-                    .filter(|m| m.contains("rp1,note") || m.contains("rp1,abi"))
-                    .collect();
-                bad.is_empty().then_some(()).ok_or(bad.join("; "))
-            })
-    });
-    case("status ABI word", {
-        let word = |o: usize| u32::from_le_bytes(f[3][o..o + 4].try_into().unwrap());
-        match status::abi_version(word(status::ABI)) {
-            Some(v) if v == status::ABI_VERSION && word(status::EPOCH) & 1 == 0 => Ok(()),
-            v => Err(format!("ABI version {v:?}")),
-        }
-    });
-    case("published DDR header (Header::open)", {
-        let word = |o: usize| u32::from_le_bytes(f[4][o..o + 4].try_into().unwrap());
-        let mut aligned = [0u64; 8];
-        aligned
-            .iter_mut()
-            .zip(f[4].as_chunks::<8>().0)
-            .for_each(|(w, b)| *w = u64::from_ne_bytes(*b));
-        let caps = word(60);
-        Session::new(word(56), word(12))
-            .map_err(|e| format!("{e:?}"))
-            .and_then(|session| {
-                // SAFETY: an aligned 64-byte buffer that lives across the call.
-                unsafe { Header::open(aligned.as_ptr().cast(), &sha256(&f[1]), session, caps) }
-                    .map(|_| ())
-                    .map_err(|e| format!("{e:?}"))
-            })
-    });
+    case(
+        "final DTB: clean, and rp1,note / rp1,abi changes refused (final_conflicts)",
+        final_dtb_case(&f.final_dtb, &f.descriptor),
+    );
+    case(
+        "status page ABI word (status::abi_version, compared with ABI_VERSION, even EPOCH)",
+        exact("status page", &f.status_page, STATUS_PAGE_LEN).and_then(|page| {
+            match status::abi_version(word(page, status::ABI)) {
+                Some(v) if v == status::ABI_VERSION && word(page, status::EPOCH) & 1 == 0 => Ok(()),
+                v => Err(format!("ABI version {v:?}")),
+            }
+        }),
+    );
+    case(
+        "published DDR header (Header::open, region count = NOTE)",
+        exact("DDR header", &f.shm_header, HEADER_LEN).and_then(|bytes| {
+            let mut aligned = [0u64; HEADER_LEN / 8];
+            aligned
+                .iter_mut()
+                .zip(bytes.as_chunks::<8>().0)
+                .for_each(|(w, b)| *w = u64::from_ne_bytes(*b));
+            let parsed = parsed.as_ref().map_err(Clone::clone)?;
+            let regions = parsed
+                .records()
+                .filter(|r| r.as_ref().is_ok_and(|r| r.kind == note::SHM_REGION))
+                .count();
+            let session =
+                Session::new(word(bytes, 56), word(bytes, 12)).map_err(|e| format!("{e:?}"))?;
+            // SAFETY: an aligned 64-byte buffer that lives across the call.
+            let header = unsafe {
+                Header::open(
+                    aligned.as_ptr().cast(),
+                    &sha256(&f.descriptor),
+                    session,
+                    word(bytes, 60),
+                )
+            }
+            .map_err(|e| format!("{e:?}"))?;
+            (header.regions() as usize == regions)
+                .then_some(())
+                .ok_or(format!(
+                    "header lists {} regions, NOTE {regions}",
+                    header.regions()
+                ))
+        }),
+    );
     case(
         "LINK_WAKE record (LinkWake::parse)",
-        LinkWake::parse(&f[5])
-            .map(|_| ())
-            .map_err(|e| format!("{e:?}")),
+        link_wake(&f.link_wake),
     );
     if failed.is_empty() {
         Ok(())
     } else {
         Err(format!("{} case(s) failed", failed.len()))
     }
+}
+
+/// Adapter over this tree's `LINK_WAKE` parser; a later tree that replaces the API keeps
+/// this name so that the pinned harness source still builds against the pinned tree.
+fn link_wake(value: &[u8]) -> Result<()> {
+    LinkWake::parse(value)
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
 }
 
 fn main() -> ExitCode {

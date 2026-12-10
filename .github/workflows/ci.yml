@@ -286,6 +286,7 @@ jobs:
         with:
           fetch-depth: 0
       - run: rustup show active-toolchain
+      - run: .github/apt-install.sh device-tree-compiler
       - run: tools/wire-compat/run.sh check 2178cacc0f3dc413c8390a5d8f1948c03c5a605e
 
   linux-clients:
