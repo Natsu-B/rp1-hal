@@ -153,8 +153,16 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 
 監視と backstop の handler は `#[rp1_rt::resident(isram)]`、表と出力の行は名前つきの `#[rp1_rt::resident(shared)]` static（`TABLE`、`OUTPUTS`）、
 語は `#[resident(shared)]`、各 core の状態は `#[resident]`（DSRAM）。gate・Watcher の関数は `#[inline(always)]` で handler に入る。
-`lab/safe-outputs/static_check.py`（CI）が ELF で調べる: handler とそこから呼ばれる関数（直接の分岐を辿る）が常駐部にあること、間接分岐が無いこと、
-表と行の配列が常駐の `.shared` にあること。fault 経路の hook は rp1-rt の `finish`（常駐部の外）に inline される。
+`cargo rp1 check` と `cargo rp1 build`（最後の link の後）が、NOTE の SAFETY レコードが安全出力を宣言する像すべてで調べる（STATIC）:
+2 つの SysTick ベクタが入れる監視と backstop の handler が全体として常駐 ISRAM にあり、そこと単独の関数として残った core 終了の hook（`__rp1_safety_end`）から
+直接の分岐（番地で辿る。thunk は本体を確かめる）で届く関数の全体が常駐部にあること。無ければ失敗する。
+いま常駐部の外にある関数も ISRAM などから正しく実行されるが、常駐部の外にあることは再読み込みの設計（C-1）の前提を破る。
+この規則が辿らないもの: アプリの `Safe::service` の経路（owner のスレッドか IRQ）と、hook が inline された終了の処理（`finish`、panic、fault）。間接分岐と分岐表も辿らない。
+`lab/safe-outputs/static_check.py`（CI の lab と example の行だけ）は同じ辿り方に加えて、間接分岐が無いこと、分岐表の行き先、データの番地が常駐の語・表・行などにあること、
+表と行の配列が常駐の `.shared` にあることを調べる。
+opt-level は方針として release の `"s"` だけを扱い、`"z"` は扱わない。根拠（STATIC、lab/safe-outputs を `"z"` で作った像）: gate の補助関数（`audit` の closure、`CoreState::word`）が
+inline されず常駐部の外に出て `cargo rp1 check` が拒否し、`__rp1_safety_end` は `.rodata` の表を読む（lab のデータの規則に反する）。
+fault 経路の hook は rp1-rt の `finish`（常駐部の外）に inline される。
 
 ## 5. 保証表（lease なし）
 

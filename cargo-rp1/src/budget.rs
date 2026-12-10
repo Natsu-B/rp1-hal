@@ -377,6 +377,7 @@ mod tests {
                     .map(|i| ("handler".to_string(), format!("f{i}")))
                     .collect(),
                 reached: Default::default(),
+                safety_path: None,
             }),
             ..report([1, 1, 1, 1])
         };

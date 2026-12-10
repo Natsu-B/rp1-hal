@@ -153,6 +153,7 @@ fn check(elf: &Path) -> cargo_rp1::Result<usize> {
         &file,
         OsStr::new("arm-none-eabi-objdump").as_ref(),
         0x2000_b000,
+        false,
     )
     .map(|(exclusives, _, _)| exclusives)
 }

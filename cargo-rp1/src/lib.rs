@@ -16,6 +16,7 @@ pub mod hot_exits;
 pub mod isram;
 pub mod memory;
 mod mnemonic;
+pub mod safety_path;
 use memory::within;
 use mnemonic::Mnemonic;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -60,13 +61,16 @@ pub struct Resident {
     /// Functions that are not resident and that resident code reaches by direct branches,
     /// through any number of calls: what a reload would have to keep besides the resident part.
     pub reached: BTreeSet<String>,
+    /// In an image whose NOTE declares safety outputs, how many functions their resident path
+    /// has (the roots and what they reach by direct branches), all resident ([`safety_path`]).
+    pub safety_path: Option<usize>,
 }
 
 /// Functions inside `__rp1_resident_text..__rp1_resident_text_end` and
 /// `__rp1_resident_isram..__rp1_resident_isram_end` (rp1-rt `link.x`), and their calls, from the
 /// direct-branch call graph of the automatic ISRAM plan ([`isram::call_graph`]). `None` for an
 /// image linked without the text range.
-fn resident(file: &object::File<'_>, disassembly: &str) -> Result<Option<Resident>> {
+fn resident(file: &object::File<'_>, disassembly: &str, safety: bool) -> Result<Option<Resident>> {
     let symbol = |name: &str| {
         file.symbols()
             .find(|s| s.name() == Ok(name))
@@ -76,6 +80,7 @@ fn resident(file: &object::File<'_>, disassembly: &str) -> Result<Option<Residen
         symbol("__rp1_resident_text"),
         symbol("__rp1_resident_text_end"),
     ) else {
+        safety_path::check(safety, None)?;
         return Ok(None);
     };
     let text = start..end;
@@ -87,16 +92,40 @@ fn resident(file: &object::File<'_>, disassembly: &str) -> Result<Option<Residen
         _ => 0..0,
     };
     let mut functions = BTreeMap::new();
+    let mut sized = Vec::new();
     for s in file.symbols() {
         if s.kind() == SymbolKind::Text && s.size() != 0 {
             functions.insert(s.name()?.to_string(), s.address() & !1);
+            let start = u32::try_from(s.address() & !1)?;
+            sized.push(safety_path::Function {
+                start,
+                end: start + u32::try_from(s.size())?,
+                name: s.name()?.to_string(),
+            });
         }
     }
-    Ok(Some(resident_from(
-        &functions,
-        &isram::call_graph(disassembly),
-        &[text, isram],
-    )))
+    let vectors = file.section_by_name(".vectors").ok_or("missing vectors")?;
+    let data = vectors.data()?;
+    let systick = |core: usize| word(data, core * 512 + safety_path::SYSTICK_VECTOR * 4);
+    let narrow = |r: &Range<u64>| -> Result<Range<u32>> {
+        Ok(u32::try_from(r.start)?..u32::try_from(r.end)?)
+    };
+    let safety_path = safety_path::check(
+        safety,
+        Some(&safety_path::Image {
+            functions: sized,
+            disassembly,
+            systick_vectors: [systick(0)?, systick(1)?],
+            resident_isram: narrow(&isram)?,
+            resident_text: narrow(&text)?,
+        }),
+    )?;
+    let graph = isram::call_graph(disassembly);
+    let ranges = [text, isram];
+    Ok(Some(Resident {
+        safety_path,
+        ..resident_from(&functions, &graph, &ranges)
+    }))
 }
 
 /// [`resident`] from the parts (host-testable): function addresses, call graph, ranges.
@@ -433,6 +462,7 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
         *stack_bytes = stack;
     }
     let services = check_irq_tables(&file, &note)?;
+    let safety = declared_safety(&note)?;
     // `Note::parse` validated every region: layout, storage, placement, names and overlaps.
     let regions = shm_regions(&note)?;
     let mut rings = regions
@@ -447,7 +477,7 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
         return Err("invalid embedded overlay".into());
     }
     let (exclusive_instructions, resident, hot_exits) =
-        check_instructions(&file, objdump, image_end as u32)?;
+        check_instructions(&file, objdump, image_end as u32, safety)?;
     Ok(Report {
         image_bytes: image_end - memory::IMAGE.start,
         isram_bytes: isram,
@@ -465,6 +495,16 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
         services,
         hot_exits,
     })
+}
+
+/// Whether the NOTE declares safety outputs (its SAFETY record, which rp1-build writes into
+/// every image). A NOTE without the record comes from an older rp1-build.
+fn declared_safety(note: &Note<'_>) -> Result<bool> {
+    let record = note.get(note::SAFETY).ok_or(
+        "the NOTE has no SAFETY record: the image was built by an rp1-build older than this \
+         cargo-rp1; rebuild it with the rp1-build of the same rp1-hal revision",
+    )?;
+    note::safety(record.value).map_err(|e| format!("note parse: {e:?}").into())
 }
 
 /// `services scmi=proc1 declared_priority=6 relay=io_bank1.0`: the serving core, the priority
@@ -617,6 +657,7 @@ pub fn check_instructions(
     file: &object::File<'_>,
     objdump: &Path,
     image_end: u32,
+    safety: bool,
 ) -> Result<(usize, Option<Resident>, hot_exits::HotExits)> {
     let object::File::Elf32(elf) = file else {
         return Err("expected an ELF32 executable".into());
@@ -654,7 +695,7 @@ pub fn check_instructions(
         &mapping_symbols(file),
         read_literal,
     )?;
-    Ok((exclusives, resident(file, &text)?, hot))
+    Ok((exclusives, resident(file, &text, safety)?, hot))
 }
 
 /// Every function symbol with an extent.
@@ -3323,6 +3364,108 @@ mod tests {
             let result = check(desc, v57, v1, 0x1000_0201).unwrap_err().to_string();
             assert!(result.contains(error), "{result}");
         }
+    }
+
+    /// A descriptor with each record passed through `edit` (kind, flags, value → records), its
+    /// lengths and CRC made valid again.
+    fn rewrite_records(
+        desc: &[u8],
+        mut edit: impl FnMut(u16, u16, &[u8]) -> Vec<(u16, u16, Vec<u8>)>,
+    ) -> Vec<u8> {
+        let mut out = desc[..32].to_vec();
+        let mut at = 32;
+        while at < desc.len() {
+            let kind = u16::from_le_bytes([desc[at], desc[at + 1]]);
+            let flags = u16::from_le_bytes([desc[at + 2], desc[at + 3]]);
+            let len = u32::from_le_bytes(desc[at + 4..at + 8].try_into().unwrap()) as usize;
+            for (kind, flags, value) in edit(kind, flags, &desc[at + 8..at + 8 + len]) {
+                out.extend(kind.to_le_bytes());
+                out.extend(flags.to_le_bytes());
+                out.extend((value.len() as u32).to_le_bytes());
+                out.extend(&value);
+                out.resize(out.len().next_multiple_of(4), 0);
+            }
+            at += (8 + len + 3) & !3;
+        }
+        let total = out.len() as u32;
+        out[12..16].copy_from_slice(&total.to_le_bytes());
+        let crc = note::crc32(&out[32..]);
+        out[20..24].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// rp1-build writes one SAFETY record into every NOTE; a reader that does not know the kind
+    /// skips it, and cargo-rp1 refuses a missing, repeated or malformed one.
+    #[test]
+    fn the_safety_record() {
+        let note_of = |body: &str| {
+            let d: rp1_build::metadata::Declaration = toml::from_str(body).unwrap();
+            d.validate().unwrap();
+            rp1_build::wire::descriptor("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap()
+        };
+        let plain = note_of("");
+        assert!(!declared_safety(&Note::parse(&plain).unwrap()).unwrap());
+        let with = |value: Vec<u8>| {
+            rewrite_records(&plain, |kind, flags, v| {
+                let value = if kind == note::SAFETY {
+                    value.clone()
+                } else {
+                    v.to_vec()
+                };
+                vec![(kind, flags, value)]
+            })
+        };
+        assert!(declared_safety(&Note::parse(&with(vec![1])).unwrap()).unwrap());
+        // A reader that does not know the kind: a non-critical unknown record is skipped.
+        let unknown = rewrite_records(&plain, |kind, flags, v| {
+            vec![(
+                if kind == note::SAFETY { 0x7e } else { kind },
+                flags,
+                v.to_vec(),
+            )]
+        });
+        let parsed = Note::parse(&unknown).unwrap();
+        let error = declared_safety(&parsed).unwrap_err().to_string();
+        assert!(
+            error.contains("no SAFETY record") && error.contains("rebuild"),
+            "{error}"
+        );
+        // Without the record (an older rp1-build).
+        let missing = rewrite_records(&plain, |kind, flags, v| {
+            if kind == note::SAFETY {
+                vec![]
+            } else {
+                vec![(kind, flags, v.to_vec())]
+            }
+        });
+        assert!(declared_safety(&Note::parse(&missing).unwrap()).is_err());
+        // Repeated, wrong length, value above 1, critical.
+        let twice = rewrite_records(&plain, |kind, flags, v| {
+            let n = if kind == note::SAFETY { 2 } else { 1 };
+            vec![(kind, flags, v.to_vec()); n]
+        });
+        assert_eq!(
+            Note::parse(&twice).err(),
+            Some(note::Error::Duplicate { kind: note::SAFETY })
+        );
+        for bad in [vec![], vec![0, 0], vec![2]] {
+            assert_eq!(
+                Note::parse(&with(bad.clone())).err(),
+                Some(note::Error::Record { kind: note::SAFETY }),
+                "{bad:?}"
+            );
+        }
+        let critical = rewrite_records(&plain, |kind, flags, v| {
+            vec![(
+                kind,
+                if kind == note::SAFETY { 1 } else { flags },
+                v.to_vec(),
+            )]
+        });
+        assert_eq!(
+            Note::parse(&critical).err(),
+            Some(note::Error::Record { kind: note::SAFETY })
+        );
     }
 
     /// A descriptor whose SERVICES record is edited by hand, with the CRC made valid again.

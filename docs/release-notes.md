@@ -10,6 +10,27 @@ STATIC
   cannot be read this way keeps that fallback. Assumption: the index stays within the table
   as the compiler lays it out (docs/build.md). Host tests; no hardware run.
 
+- **STATIC.** Breaking: rp1-build writes a non-critical NOTE record SAFETY (0x27, one byte:
+  1 when the declaration has safety outputs, else 0) into every image; NOTE version stays 3
+  and readers that do not know the record skip it. `cargo rp1 check` and `cargo rp1 build`
+  reject an image without the record (built by an older rp1-build) and ask for a rebuild, so
+  use cargo-rp1 and rp1-build from the same rp1-hal revision. The loaded image does not change
+  (`.note.rp1` is not loaded).
+
+- **STATIC.** `cargo rp1 check` and `cargo rp1 build` (after the final link) fail an image
+  whose NOTE declares safety outputs when the resident path of its two SysTick handlers is
+  broken: each handler must be the one its SysTick vector installs, have a body and lie wholly
+  in the resident ISRAM, and every function they (and `__rp1_safety_end`, when it is a
+  function of its own) reach by direct branches, followed by address and through linker
+  thunks, must lie wholly in the resident part; a branch target that cannot be read or lies
+  in no sized function fails. Not walked: the application's `Safe::service` path and a
+  terminal operation (`finish`, panic, fault) with the hook folded in; indirect branches,
+  branch tables and data addresses stay with `lab/safe-outputs/static_check.py`, whose walk
+  this rule ports. Policy: safety images are built at the release opt-level ("s"); "z" is not
+  supported (observed: a "z" build outlines the gate's helpers out of the resident part and
+  is rejected). Host tests, including agreement with the lab check on saved release and "z"
+  images; no hardware run.
+
 - **STATIC.** Breaking: `rp1_proto::shm::wake::Waiter::arm_checked` is renamed
   `arm_with_verified_readback`, after the comparison it adds to `arm`. Behaviour is
   unchanged.

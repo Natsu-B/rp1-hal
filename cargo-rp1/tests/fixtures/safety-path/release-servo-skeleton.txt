@@ -1,0 +1,781 @@
+# sections
+.vectors 20000000 20000340
+.boot 20000400 20000464
+.isram 10000000 10001718
+.text.cold 20001b7c 2000230e
+.text 20002310 20006de8
+.rodata 20006de8 200073a4
+.data 10002000 10002048
+.bss 10002048 10002110
+.shared 200073f0 20007480
+.link 2000c000 2000ff00
+# vectors
+10000001 100007e7
+# symbols
+10000000 000007e6 T __rp1_p0_SysTick
+100007e6 000000d0 T __rp1_p1_SysTick
+10000000 T __rp1_resident_isram
+100008b6 T __rp1_resident_isram_end
+20001b7c T __rp1_resident_text
+200021fe T __rp1_resident_text_end
+# disassembly
+10000000 <__rp1_p0_SysTick>:
+10000000:	push	{r4, r5, r6, r7, lr}
+10000002:	add	r7, sp, #12
+10000004:	stmdb	sp!, {r8, r9, sl, fp}
+10000008:	sub	sp, #28
+1000000a:	movw	r1, #8320	@ 0x2080
+1000000e:	movw	r5, #49188	@ 0xc024
+10000012:	movt	r1, #4096	@ 0x1000
+10000016:	movt	r5, #16394	@ 0x400a
+1000001a:	ldr.w	ip, [r1, #48]	@ 0x30
+1000001e:	ldr	r2, [r5, #0]
+10000020:	ldr	r3, [r5, #4]
+10000022:	ldr	r0, [r5, #0]
+10000024:	cmp	r2, r0
+10000026:	bne.n	1000001e <__rp1_p0_SysTick+0x1e>
+10000028:	movw	sl, #29740	@ 0x742c
+1000002c:	movt	sl, #8192	@ 0x2000
+10000030:	ldr.w	r0, [sl, #24]
+10000034:	adds	r0, #1
+10000036:	str.w	r0, [sl, #24]
+1000003a:	ldr	r0, [r1, #48]	@ 0x30
+1000003c:	cmp	r0, #3
+1000003e:	beq.n	1000006e <__rp1_p0_SysTick+0x6e>
+10000040:	movs	r0, #0
+10000042:	str.w	r0, [sl, #16]
+10000046:	movs	r0, #100	@ 0x64
+10000048:	movt	r0, #16397	@ 0x400d
+1000004c:	movw	r1, #57349	@ 0xe005
+10000050:	str	r1, [r0, #8]
+10000052:	ldr	r1, [r0, #8]
+10000054:	movs	r6, #86	@ 0x56
+10000056:	movs	r1, #52	@ 0x34
+10000058:	movt	r1, #16399	@ 0x400f
+1000005c:	str	r6, [r1, #4]
+1000005e:	ldr	r6, [r1, #4]
+10000060:	mov.w	r6, #57344	@ 0xe000
+10000064:	str	r6, [r0, #0]
+10000066:	ldr	r0, [r0, #0]
+10000068:	movs	r0, #99	@ 0x63
+1000006a:	str	r0, [r1, #0]
+1000006c:	ldr	r0, [r1, #0]
+1000006e:	movw	r0, #49232	@ 0xc050
+10000072:	movw	r4, #32788	@ 0x8014
+10000076:	movt	r0, #8192	@ 0x2000
+1000007a:	movt	r4, #16385	@ 0x4001
+1000007e:	ldr.w	lr, [sl]
+10000082:	ldr.w	r1, [sl, #4]
+10000086:	ldr	r6, [r0, #0]
+10000088:	ldr.w	r9, [r0, #48]	@ 0x30
+1000008c:	ldr	r0, [r4, #0]
+1000008e:	and.w	r0, r0, #3
+10000092:	cmp	r0, #2
+10000094:	itt	eq
+10000096:	ldreq	r0, [r4, #4]
+10000098:	cmpeq	r0, #1
+1000009a:	beq.w	100001ae <__rp1_p0_SysTick+0x1ae>
+1000009e:	movs	r0, #0
+100000a0:	mov.w	fp, #2
+100000a4:	str	r0, [sp, #12]
+100000a6:	mov.w	r8, #0
+100000aa:	movw	r9, #8320	@ 0x2080
+100000ae:	cmp.w	r8, #0
+100000b2:	movt	r9, #4096	@ 0x1000
+100000b6:	ldrd	r0, r4, [r9, #24]
+100000ba:	eor.w	r4, r4, r1
+100000be:	ldrd	r5, r6, [r9, #16]
+100000c2:	eor.w	r0, r0, lr
+100000c6:	strd	lr, r1, [r9, #16]
+100000ca:	orr.w	r0, r0, r4
+100000ce:	ldr.w	r4, [r9, #48]	@ 0x30
+100000d2:	beq.n	10000118 <__rp1_p0_SysTick+0x118>
+100000d4:	cbnz	r0, 10000118 <__rp1_p0_SysTick+0x118>
+100000d6:	tbh	[pc, r4, lsl #1]
+100000da:	.short	0x02ea
+100000dc:	.word	0x01610006
+100000e0:	.word	0x02f302f3
+100000e4:	.short	0x00b1
+100000e6:	ldr.w	r0, [sl, #32]
+100000ea:	ldr.w	r1, [r9, #52]	@ 0x34
+100000ee:	cmp	r0, r1
+100000f0:	bne.w	100006c0 <__rp1_p0_SysTick+0x6c0>
+100000f4:	str.w	r0, [sl, #20]
+100000f8:	lsls	r0, r0, #4
+100000fa:	adds	r0, #1
+100000fc:	str.w	r0, [r9, #56]	@ 0x38
+10000100:	movs	r0, #2
+10000102:	strd	r3, r2, [r9, #32]
+10000106:	str.w	r0, [r9, #48]	@ 0x30
+1000010a:	ldr.w	r0, [r9, #52]	@ 0x34
+1000010e:	strd	r3, r2, [r9, #40]	@ 0x28
+10000112:	lsls	r0, r0, #4
+10000114:	adds	r0, #2
+10000116:	b.n	100006bc <__rp1_p0_SysTick+0x6bc>
+10000118:	clz	r0, r0
+1000011c:	mov.w	ip, r0, lsr #5
+10000120:	tbh	[pc, r4, lsl #1]
+10000124:	.word	0x000602c5
+10000128:	.word	0x00fb00ba
+1000012c:	.word	0x008c02ce
+10000130:	movs	r0, #0
+10000132:	str.w	r0, [sl, #16]
+10000136:	movs	r0, #100	@ 0x64
+10000138:	movt	r0, #16397	@ 0x400d
+1000013c:	movw	r1, #57349	@ 0xe005
+10000140:	str	r1, [r0, #8]
+10000142:	ldr	r1, [r0, #8]
+10000144:	movs	r6, #86	@ 0x56
+10000146:	movs	r1, #52	@ 0x34
+10000148:	cmp.w	ip, #0
+1000014c:	movt	r1, #16399	@ 0x400f
+10000150:	str	r6, [r1, #4]
+10000152:	ldr	r6, [r1, #4]
+10000154:	mov.w	r6, #57344	@ 0xe000
+10000158:	str	r6, [r0, #0]
+1000015a:	ldr	r0, [r0, #0]
+1000015c:	mov.w	r0, #99	@ 0x63
+10000160:	str	r0, [r1, #0]
+10000162:	ldr	r0, [r1, #0]
+10000164:	ldr.w	r0, [r9, #52]	@ 0x34
+10000168:	str.w	r0, [sl, #48]	@ 0x30
+1000016c:	dsb	sy
+10000170:	beq.w	1000044a <__rp1_p0_SysTick+0x44a>
+10000174:	cmp.w	fp, #255	@ 0xff
+10000178:	beq.w	10000616 <__rp1_p0_SysTick+0x616>
+1000017c:	subs.w	r0, fp, #2
+10000180:	it	cc
+10000182:	movcc	r0, #2
+10000184:	uxtb	r0, r0
+10000186:	cmp	r0, #0
+10000188:	beq.w	100006fc <__rp1_p0_SysTick+0x6fc>
+1000018c:	cmp	r0, #2
+1000018e:	bne.w	10000616 <__rp1_p0_SysTick+0x616>
+10000192:	movs.w	r0, fp, lsl #31
+10000196:	mov.w	r0, #2147483648	@ 0x80000000
+1000019a:	itt	ne
+1000019c:	movwne	r0, #256	@ 0x100
+100001a0:	movtne	r0, #32768	@ 0x8000
+100001a4:	ldr	r1, [sp, #12]
+100001a6:	adds	r4, r0, r1
+100001a8:	movs	r1, #6
+100001aa:	movs	r0, #0
+100001ac:	b.n	10000676 <__rp1_p0_SysTick+0x676>
+100001ae:	ldr	r0, [r4, #12]
+100001b0:	cmp	r0, #4
+100001b2:	bne.w	1000009e <__rp1_p0_SysTick+0x9e>
+100001b6:	movs	r0, #0
+100001b8:	str	r6, [sp, #4]
+100001ba:	movt	r0, #16386	@ 0x4002
+100001be:	mov.w	fp, #0
+100001c2:	ldr.w	r8, [r0]
+100001c6:	ldr.w	sl, [r0, #4]
+100001ca:	ldr	r4, [r0, #8]
+100001cc:	ldr	r6, [r0, #12]
+100001ce:	ldr	r0, [r0, #16]
+100001d0:	str	r0, [sp, #8]
+100001d2:	movw	r0, #256	@ 0x100
+100001d6:	movt	r0, #32768	@ 0x8000
+100001da:	str.w	fp, [sp, #12]
+100001de:	subs	r0, #255	@ 0xff
+100001e0:	mov.w	fp, #2
+100001e4:	cmp	r8, r0
+100001e6:	it	eq
+100001e8:	cmpeq.w	sl, #4
+100001ec:	bne.w	10000708 <__rp1_p0_SysTick+0x708>
+100001f0:	movw	sl, #29740	@ 0x742c
+100001f4:	cmp	r4, #20
+100001f6:	movt	sl, #8192	@ 0x2000
+100001fa:	it	eq
+100001fc:	cmpeq	r6, #0
+100001fe:	bne.w	100000a6 <__rp1_p0_SysTick+0xa6>
+10000202:	ldr	r0, [sp, #8]
+10000204:	mov.w	r8, #0
+10000208:	bic.w	r0, r0, #16
+1000020c:	cmp.w	r0, #331776	@ 0x51000
+10000210:	bne.w	100000aa <__rp1_p0_SysTick+0xaa>
+10000214:	ldr.w	r8, [sl, #36]	@ 0x24
+10000218:	ldr.w	r0, [sl, #40]	@ 0x28
+1000021c:	ldr	r4, [r5, #0]
+1000021e:	ldr	r6, [r5, #4]
+10000220:	ldr	r0, [r5, #0]
+10000222:	cmp	r4, r0
+10000224:	bne.n	1000021c <__rp1_p0_SysTick+0x21c>
+10000226:	movw	r5, #8320	@ 0x2080
+1000022a:	movt	r5, #4096	@ 0x1000
+1000022e:	ldr	r0, [r5, #72]	@ 0x48
+10000230:	cmp	r8, r0
+10000232:	bne.w	1000058a <__rp1_p0_SysTick+0x58a>
+10000236:	ldrd	r0, r5, [r5, #64]	@ 0x40
+1000023a:	b.n	10000596 <__rp1_p0_SysTick+0x596>
+1000023c:	eor.w	r0, lr, r5
+10000240:	eors	r6, r1
+10000242:	orrs	r0, r6
+10000244:	clz	r0, r0
+10000248:	lsrs	r6, r0, #5
+1000024a:	ldr.w	r0, [r9]
+1000024e:	lsls	r0, r0, #31
+10000250:	beq.n	10000276 <__rp1_p0_SysTick+0x276>
+10000252:	ldrd	r0, r5, [r9, #8]
+10000256:	movs	r4, #0
+10000258:	subs.w	ip, r3, r0
+1000025c:	movw	r0, #16959	@ 0x423f
+10000260:	movt	r0, #15
+10000264:	sbc.w	r5, r2, r5
+10000268:	subs.w	r0, r0, ip
+1000026c:	sbcs.w	r0, r4, r5
+10000270:	it	cc
+10000272:	movcc	r4, #1
+10000274:	ands	r6, r4
+10000276:	tst.w	r8, r6
+1000027a:	beq.w	100006c0 <__rp1_p0_SysTick+0x6c0>
+1000027e:	ldr.w	r5, [r9, #52]	@ 0x34
+10000282:	movw	r0, #65534	@ 0xfffe
+10000286:	movt	r0, #4095	@ 0xfff
+1000028a:	strd	lr, r1, [sp, #16]
+1000028e:	cmp	r5, r0
+10000290:	bls.w	10000486 <__rp1_p0_SysTick+0x486>
+10000294:	movs	r6, #4
+10000296:	b.n	100004b2 <__rp1_p0_SysTick+0x4b2>
+10000298:	movs	r0, #0
+1000029a:	str.w	r0, [sl, #20]
+1000029e:	str.w	r0, [sl, #16]
+100002a2:	movs	r0, #100	@ 0x64
+100002a4:	movt	r0, #16397	@ 0x400d
+100002a8:	movw	r1, #57349	@ 0xe005
+100002ac:	str	r1, [r0, #8]
+100002ae:	ldr	r1, [r0, #8]
+100002b0:	movs	r6, #86	@ 0x56
+100002b2:	movs	r1, #52	@ 0x34
+100002b4:	cmp.w	ip, #0
+100002b8:	movt	r1, #16399	@ 0x400f
+100002bc:	str	r6, [r1, #4]
+100002be:	ldr	r6, [r1, #4]
+100002c0:	mov.w	r6, #57344	@ 0xe000
+100002c4:	str	r6, [r0, #0]
+100002c6:	ldr	r0, [r0, #0]
+100002c8:	mov.w	r0, #99	@ 0x63
+100002cc:	str	r0, [r1, #0]
+100002ce:	ldr	r0, [r1, #0]
+100002d0:	ldr.w	r0, [r9, #52]	@ 0x34
+100002d4:	str.w	r0, [sl, #48]	@ 0x30
+100002d8:	dsb	sy
+100002dc:	beq.w	1000040e <__rp1_p0_SysTick+0x40e>
+100002e0:	cmp.w	fp, #255	@ 0xff
+100002e4:	beq.w	10000612 <__rp1_p0_SysTick+0x612>
+100002e8:	subs.w	r0, fp, #2
+100002ec:	it	cc
+100002ee:	movcc	r0, #2
+100002f0:	uxtb	r0, r0
+100002f2:	cmp	r0, #0
+100002f4:	beq.w	100006f6 <__rp1_p0_SysTick+0x6f6>
+100002f8:	cmp	r0, #2
+100002fa:	bne.w	10000612 <__rp1_p0_SysTick+0x612>
+100002fe:	movs.w	r0, fp, lsl #31
+10000302:	mov.w	r0, #2147483648	@ 0x80000000
+10000306:	itt	ne
+10000308:	movwne	r0, #256	@ 0x100
+1000030c:	movtne	r0, #32768	@ 0x8000
+10000310:	ldr	r1, [sp, #12]
+10000312:	adds	r4, r0, r1
+10000314:	movs	r1, #6
+10000316:	movs	r0, #0
+10000318:	b.n	10000656 <__rp1_p0_SysTick+0x656>
+1000031a:	movs	r0, #0
+1000031c:	str.w	r0, [sl, #20]
+10000320:	str.w	r0, [sl, #16]
+10000324:	movs	r0, #100	@ 0x64
+10000326:	movt	r0, #16397	@ 0x400d
+1000032a:	movw	r1, #57349	@ 0xe005
+1000032e:	str	r1, [r0, #8]
+10000330:	ldr	r1, [r0, #8]
+10000332:	movs	r6, #86	@ 0x56
+10000334:	movs	r1, #52	@ 0x34
+10000336:	cmp.w	ip, #0
+1000033a:	movt	r1, #16399	@ 0x400f
+1000033e:	str	r6, [r1, #4]
+10000340:	ldr	r6, [r1, #4]
+10000342:	mov.w	r6, #57344	@ 0xe000
+10000346:	str	r6, [r0, #0]
+10000348:	ldr	r0, [r0, #0]
+1000034a:	mov.w	r0, #99	@ 0x63
+1000034e:	str	r0, [r1, #0]
+10000350:	ldr	r0, [r1, #0]
+10000352:	ldr.w	r0, [r9, #52]	@ 0x34
+10000356:	str.w	r0, [sl, #48]	@ 0x30
+1000035a:	dsb	sy
+1000035e:	beq.w	100004bc <__rp1_p0_SysTick+0x4bc>
+10000362:	cmp.w	fp, #255	@ 0xff
+10000366:	beq.w	1000061a <__rp1_p0_SysTick+0x61a>
+1000036a:	subs.w	r0, fp, #2
+1000036e:	it	cc
+10000370:	movcc	r0, #2
+10000372:	uxtb	r0, r0
+10000374:	cmp	r0, #0
+10000376:	beq.w	10000702 <__rp1_p0_SysTick+0x702>
+1000037a:	cmp	r0, #2
+1000037c:	bne.w	1000061a <__rp1_p0_SysTick+0x61a>
+10000380:	movs.w	r0, fp, lsl #31
+10000384:	mov.w	r0, #2147483648	@ 0x80000000
+10000388:	itt	ne
+1000038a:	movwne	r0, #256	@ 0x100
+1000038e:	movtne	r0, #32768	@ 0x8000
+10000392:	ldr	r1, [sp, #12]
+10000394:	adds	r4, r0, r1
+10000396:	movs	r1, #6
+10000398:	movs	r0, #0
+1000039a:	b.n	10000696 <__rp1_p0_SysTick+0x696>
+1000039c:	ldrd	r0, r1, [r9, #32]
+100003a0:	movw	r5, #60000	@ 0xea60
+100003a4:	subs	r6, r3, r0
+100003a6:	sbc.w	r1, r2, r1
+100003aa:	movs	r0, #0
+100003ac:	subs	r6, r5, r6
+100003ae:	sbcs.w	r1, r0, r1
+100003b2:	bcs.w	100004f8 <__rp1_p0_SysTick+0x4f8>
+100003b6:	movs	r1, #100	@ 0x64
+100003b8:	movw	r6, #57349	@ 0xe005
+100003bc:	movt	r1, #16397	@ 0x400d
+100003c0:	str.w	r0, [sl, #20]
+100003c4:	str.w	r0, [sl, #16]
+100003c8:	str	r6, [r1, #8]
+100003ca:	ldr	r6, [r1, #8]
+100003cc:	movs	r5, #86	@ 0x56
+100003ce:	movs	r6, #52	@ 0x34
+100003d0:	movt	r6, #16399	@ 0x400f
+100003d4:	str	r5, [r6, #4]
+100003d6:	ldr	r5, [r6, #4]
+100003d8:	mov.w	r5, #57344	@ 0xe000
+100003dc:	str	r5, [r1, #0]
+100003de:	ldr	r1, [r1, #0]
+100003e0:	movs	r1, #99	@ 0x63
+100003e2:	str	r1, [r6, #0]
+100003e4:	ldr	r1, [r6, #0]
+100003e6:	ldr.w	r1, [r9, #52]	@ 0x34
+100003ea:	str.w	r1, [sl, #48]	@ 0x30
+100003ee:	dsb	sy
+100003f2:	str.w	r0, [sl, #64]	@ 0x40
+100003f6:	str.w	r0, [sl, #68]	@ 0x44
+100003fa:	movs	r0, #5
+100003fc:	str.w	r0, [sl, #52]	@ 0x34
+10000400:	str.w	r3, [sl, #56]	@ 0x38
+10000404:	str.w	r2, [sl, #60]	@ 0x3c
+10000408:	dsb	sy
+1000040c:	b.n	100006b0 <__rp1_p0_SysTick+0x6b0>
+1000040e:	sub.w	r0, sl, #4
+10000412:	mvn.w	r5, #1
+10000416:	cmp	r5, #0
+10000418:	beq.w	10000650 <__rp1_p0_SysTick+0x650>
+1000041c:	ldr	r6, [r0, #4]
+1000041e:	mov	r1, r5
+10000420:	ldr	r4, [r0, #12]
+10000422:	adds	r0, #4
+10000424:	adds	r5, #1
+10000426:	cmp	r6, r4
+10000428:	beq.n	10000416 <__rp1_p0_SysTick+0x416>
+1000042a:	ldr	r0, [r0, #72]	@ 0x48
+1000042c:	adds	r1, #2
+1000042e:	uxth	r6, r6
+10000430:	movs	r4, #0
+10000432:	uxth	r5, r0
+10000434:	cmp.w	r6, r0, lsr #16
+10000438:	orr.w	r1, r5, r1, lsl #16
+1000043c:	mov.w	r0, #0
+10000440:	it	eq
+10000442:	addeq.w	r0, r1, #2147483648	@ 0x80000000
+10000446:	movs	r1, #3
+10000448:	b.n	10000656 <__rp1_p0_SysTick+0x656>
+1000044a:	sub.w	r0, sl, #4
+1000044e:	mvn.w	r5, #1
+10000452:	cmp	r5, #0
+10000454:	beq.w	10000670 <__rp1_p0_SysTick+0x670>
+10000458:	ldr	r6, [r0, #4]
+1000045a:	mov	r1, r5
+1000045c:	ldr	r4, [r0, #12]
+1000045e:	adds	r0, #4
+10000460:	adds	r5, #1
+10000462:	cmp	r6, r4
+10000464:	beq.n	10000452 <__rp1_p0_SysTick+0x452>
+10000466:	ldr	r0, [r0, #72]	@ 0x48
+10000468:	adds	r1, #2
+1000046a:	uxth	r6, r6
+1000046c:	movs	r4, #0
+1000046e:	uxth	r5, r0
+10000470:	cmp.w	r6, r0, lsr #16
+10000474:	orr.w	r1, r5, r1, lsl #16
+10000478:	mov.w	r0, #0
+1000047c:	it	eq
+1000047e:	addeq.w	r0, r1, #2147483648	@ 0x80000000
+10000482:	movs	r1, #3
+10000484:	b.n	10000676 <__rp1_p0_SysTick+0x676>
+10000486:	add	r5, sp, #16
+10000488:	movs	r6, #0
+1000048a:	ldr	r0, [r5, r6]
+1000048c:	add.w	r4, sl, r6
+10000490:	adds	r6, #4
+10000492:	str	r0, [r4, #8]
+10000494:	cmp	r6, #8
+10000496:	bne.n	1000048a <__rp1_p0_SysTick+0x48a>
+10000498:	movs	r0, #0
+1000049a:	movs	r6, #1
+1000049c:	strd	r6, r0, [r9]
+100004a0:	ldr.w	r0, [r9, #52]	@ 0x34
+100004a4:	strd	r3, r2, [r9, #8]
+100004a8:	adds	r5, r0, #1
+100004aa:	strd	lr, r1, [r9, #24]
+100004ae:	str.w	r5, [r9, #52]	@ 0x34
+100004b2:	orr.w	r0, r6, r5, lsl #4
+100004b6:	str.w	r6, [r9, #48]	@ 0x30
+100004ba:	b.n	100006bc <__rp1_p0_SysTick+0x6bc>
+100004bc:	sub.w	r0, sl, #4
+100004c0:	mvn.w	r5, #1
+100004c4:	cmp	r5, #0
+100004c6:	beq.w	10000690 <__rp1_p0_SysTick+0x690>
+100004ca:	ldr	r6, [r0, #4]
+100004cc:	mov	r1, r5
+100004ce:	ldr	r4, [r0, #12]
+100004d0:	adds	r0, #4
+100004d2:	adds	r5, #1
+100004d4:	cmp	r6, r4
+100004d6:	beq.n	100004c4 <__rp1_p0_SysTick+0x4c4>
+100004d8:	ldr	r0, [r0, #72]	@ 0x48
+100004da:	adds	r1, #2
+100004dc:	uxth	r6, r6
+100004de:	movs	r4, #0
+100004e0:	uxth	r5, r0
+100004e2:	cmp.w	r6, r0, lsr #16
+100004e6:	orr.w	r1, r5, r1, lsl #16
+100004ea:	mov.w	r0, #0
+100004ee:	it	eq
+100004f0:	addeq.w	r0, r1, #2147483648	@ 0x80000000
+100004f4:	movs	r1, #3
+100004f6:	b.n	10000696 <__rp1_p0_SysTick+0x696>
+100004f8:	ldr.w	r5, [sl, #28]
+100004fc:	ldr.w	r0, [r9, #52]	@ 0x34
+10000500:	cmp	r5, r0
+10000502:	bne.w	100006c0 <__rp1_p0_SysTick+0x6c0>
+10000506:	ldrd	r4, r6, [r9, #24]
+1000050a:	mrs	r8, PRIMASK
+1000050e:	cpsid	i
+10000510:	ldr.w	r0, [sl]
+10000514:	ldr.w	r1, [sl, #4]
+10000518:	movw	ip, #52	@ 0x34
+1000051c:	eors	r0, r4
+1000051e:	movt	ip, #16399	@ 0x400f
+10000522:	eors	r1, r6
+10000524:	orrs	r0, r1
+10000526:	movw	r1, #100	@ 0x64
+1000052a:	movt	r1, #16397	@ 0x400d
+1000052e:	bne.w	100006c8 <__rp1_p0_SysTick+0x6c8>
+10000532:	movs	r0, #0
+10000534:	str	r0, [r1, #0]
+10000536:	ldr	r0, [r1, #0]
+10000538:	movs	r0, #5
+1000053a:	str	r0, [r1, #8]
+1000053c:	ldr	r0, [r1, #8]
+1000053e:	dsb	sy
+10000542:	ldr.w	r0, [sl]
+10000546:	eors	r0, r4
+10000548:	ldr.w	r4, [sl, #4]
+1000054c:	eors	r6, r4
+1000054e:	orrs	r0, r6
+10000550:	bne.w	10000716 <__rp1_p0_SysTick+0x716>
+10000554:	movw	r6, #49232	@ 0xc050
+10000558:	movt	r6, #8192	@ 0x2000
+1000055c:	ldr	r0, [r6, #0]
+1000055e:	ldr	r6, [r6, #48]	@ 0x30
+10000560:	eor.w	r0, r0, #2
+10000564:	eor.w	r6, r6, #2
+10000568:	orrs	r0, r6
+1000056a:	bne.w	10000716 <__rp1_p0_SysTick+0x716>
+1000056e:	movs.w	r0, r8, lsl #31
+10000572:	bne.n	10000576 <__rp1_p0_SysTick+0x576>
+10000574:	cpsie	i
+10000576:	movs	r0, #3
+10000578:	str.w	r5, [sl, #16]
+1000057c:	str.w	r0, [r9, #48]	@ 0x30
+10000580:	ldr.w	r0, [r9, #52]	@ 0x34
+10000584:	lsls	r0, r0, #4
+10000586:	adds	r0, #3
+10000588:	b.n	100006bc <__rp1_p0_SysTick+0x6bc>
+1000058a:	strd	r6, r4, [r5, #64]	@ 0x40
+1000058e:	mov	r0, r6
+10000590:	str.w	r8, [r5, #72]	@ 0x48
+10000594:	mov	r5, r4
+10000596:	subs	r0, r6, r0
+10000598:	sbcs	r4, r5
+1000059a:	movw	r5, #20000	@ 0x4e20
+1000059e:	subs	r0, r5, r0
+100005a0:	mov.w	r6, #0
+100005a4:	sbcs.w	r0, r6, r4
+100005a8:	bcc.n	10000608 <__rp1_p0_SysTick+0x608>
+100005aa:	movw	sl, #100	@ 0x64
+100005ae:	movw	r4, #57349	@ 0xe005
+100005b2:	movt	sl, #16397	@ 0x400d
+100005b6:	cmp.w	ip, #3
+100005ba:	it	eq
+100005bc:	moveq	r4, #5
+100005be:	ldr.w	r5, [sl, #8]
+100005c2:	cmp	r5, r4
+100005c4:	bne.n	1000061e <__rp1_p0_SysTick+0x61e>
+100005c6:	movw	r8, #52	@ 0x34
+100005ca:	movt	r8, #16399	@ 0x400f
+100005ce:	ldr.w	r0, [r8, #4]
+100005d2:	cmp	r0, #86	@ 0x56
+100005d4:	bne.n	1000061e <__rp1_p0_SysTick+0x61e>
+100005d6:	subs.w	r6, ip, #3
+100005da:	mov.w	r4, #8
+100005de:	it	ne
+100005e0:	movne.w	r6, #57344	@ 0xe000
+100005e4:	subs	r4, #4
+100005e6:	beq.w	100007de <__rp1_p0_SysTick+0x7de>
+100005ea:	ldr.w	r5, [sl]
+100005ee:	cmp	r5, r6
+100005f0:	itt	eq
+100005f2:	ldreq.w	r0, [r8]
+100005f6:	cmpeq	r0, #99	@ 0x63
+100005f8:	beq.n	100005e4 <__rp1_p0_SysTick+0x5e4>
+100005fa:	subs	r0, r5, r6
+100005fc:	clz	r0, r0
+10000600:	mov.w	fp, r0, lsr #5
+10000604:	movs	r0, #12
+10000606:	b.n	1000062a <__rp1_p0_SysTick+0x62a>
+10000608:	movs	r0, #0
+1000060a:	mov.w	fp, #3
+1000060e:	str	r0, [sp, #12]
+10000610:	b.n	10000634 <__rp1_p0_SysTick+0x634>
+10000612:	movs	r1, #4
+10000614:	b.n	10000652 <__rp1_p0_SysTick+0x652>
+10000616:	movs	r1, #4
+10000618:	b.n	10000672 <__rp1_p0_SysTick+0x672>
+1000061a:	movs	r1, #4
+1000061c:	b.n	10000692 <__rp1_p0_SysTick+0x692>
+1000061e:	subs	r0, r5, r4
+10000620:	clz	r0, r0
+10000624:	mov.w	fp, r0, lsr #5
+10000628:	movs	r0, #13
+1000062a:	movw	sl, #29740	@ 0x742c
+1000062e:	str	r0, [sp, #12]
+10000630:	movt	sl, #8192	@ 0x2000
+10000634:	ldr	r0, [sp, #4]
+10000636:	eor.w	r6, r9, #2
+1000063a:	eor.w	r0, r0, #2
+1000063e:	orrs	r0, r6
+10000640:	eor.w	r6, fp, #255	@ 0xff
+10000644:	orrs	r0, r6
+10000646:	clz	r0, r0
+1000064a:	mov.w	r8, r0, lsr #5
+1000064e:	b.n	100000aa <__rp1_p0_SysTick+0xaa>
+10000650:	movs	r1, #3
+10000652:	movs	r0, #0
+10000654:	movs	r4, #0
+10000656:	str.w	r4, [sl, #64]	@ 0x40
+1000065a:	str.w	r0, [sl, #68]	@ 0x44
+1000065e:	str.w	r1, [sl, #52]	@ 0x34
+10000662:	str.w	r3, [sl, #56]	@ 0x38
+10000666:	str.w	r2, [sl, #60]	@ 0x3c
+1000066a:	dsb	sy
+1000066e:	b.n	100006ae <__rp1_p0_SysTick+0x6ae>
+10000670:	movs	r1, #3
+10000672:	movs	r0, #0
+10000674:	movs	r4, #0
+10000676:	str.w	r4, [sl, #64]	@ 0x40
+1000067a:	str.w	r0, [sl, #68]	@ 0x44
+1000067e:	str.w	r1, [sl, #52]	@ 0x34
+10000682:	str.w	r3, [sl, #56]	@ 0x38
+10000686:	str.w	r2, [sl, #60]	@ 0x3c
+1000068a:	dsb	sy
+1000068e:	b.n	100006ae <__rp1_p0_SysTick+0x6ae>
+10000690:	movs	r1, #3
+10000692:	movs	r0, #0
+10000694:	movs	r4, #0
+10000696:	str.w	r4, [sl, #64]	@ 0x40
+1000069a:	str.w	r0, [sl, #68]	@ 0x44
+1000069e:	str.w	r1, [sl, #52]	@ 0x34
+100006a2:	str.w	r3, [sl, #56]	@ 0x38
+100006a6:	str.w	r2, [sl, #60]	@ 0x3c
+100006aa:	dsb	sy
+100006ae:	movs	r0, #5
+100006b0:	str.w	r0, [r9, #48]	@ 0x30
+100006b4:	ldr.w	r0, [r9, #52]	@ 0x34
+100006b8:	lsls	r0, r0, #4
+100006ba:	adds	r0, #5
+100006bc:	str.w	r0, [sl, #44]	@ 0x2c
+100006c0:	add	sp, #28
+100006c2:	ldmia.w	sp!, {r8, r9, sl, fp}
+100006c6:	pop	{r4, r5, r6, r7, pc}
+100006c8:	movw	r0, #57349	@ 0xe005
+100006cc:	str	r0, [r1, #8]
+100006ce:	ldr	r0, [r1, #8]
+100006d0:	movs	r0, #86	@ 0x56
+100006d2:	str.w	r0, [ip, #4]
+100006d6:	ldr.w	r0, [ip, #4]
+100006da:	mov.w	r0, #57344	@ 0xe000
+100006de:	str	r0, [r1, #0]
+100006e0:	ldr	r0, [r1, #0]
+100006e2:	movs	r0, #99	@ 0x63
+100006e4:	str.w	r0, [ip]
+100006e8:	movs.w	r0, r8, lsl #31
+100006ec:	ldr.w	r0, [ip]
+100006f0:	bne.n	10000742 <__rp1_p0_SysTick+0x742>
+100006f2:	cpsie	i
+100006f4:	b.n	10000742 <__rp1_p0_SysTick+0x742>
+100006f6:	movs	r1, #7
+100006f8:	mov	r4, r0
+100006fa:	b.n	10000656 <__rp1_p0_SysTick+0x656>
+100006fc:	movs	r1, #7
+100006fe:	mov	r4, r0
+10000700:	b.n	10000676 <__rp1_p0_SysTick+0x676>
+10000702:	movs	r1, #7
+10000704:	mov	r4, r0
+10000706:	b.n	10000696 <__rp1_p0_SysTick+0x696>
+10000708:	movw	sl, #29740	@ 0x742c
+1000070c:	mov.w	r8, #0
+10000710:	movt	sl, #8192	@ 0x2000
+10000714:	b.n	100000aa <__rp1_p0_SysTick+0xaa>
+10000716:	movw	r0, #57349	@ 0xe005
+1000071a:	str	r0, [r1, #8]
+1000071c:	ldr	r0, [r1, #8]
+1000071e:	movs	r0, #86	@ 0x56
+10000720:	str.w	r0, [ip, #4]
+10000724:	ldr.w	r0, [ip, #4]
+10000728:	mov.w	r0, #57344	@ 0xe000
+1000072c:	str	r0, [r1, #0]
+1000072e:	ldr	r0, [r1, #0]
+10000730:	movs	r0, #99	@ 0x63
+10000732:	str.w	r0, [ip]
+10000736:	movs.w	r0, r8, lsl #31
+1000073a:	ldr.w	r0, [ip]
+1000073e:	bne.n	10000742 <__rp1_p0_SysTick+0x742>
+10000740:	cpsie	i
+10000742:	ldr.w	r0, [r9, #48]	@ 0x30
+10000746:	and.w	r0, r0, #6
+1000074a:	cmp	r0, #2
+1000074c:	bne.n	10000754 <__rp1_p0_SysTick+0x754>
+1000074e:	movs	r0, #0
+10000750:	str.w	r0, [sl, #20]
+10000754:	movs	r0, #0
+10000756:	str.w	r0, [sl, #16]
+1000075a:	movw	r0, #57349	@ 0xe005
+1000075e:	str	r0, [r1, #8]
+10000760:	ldr	r0, [r1, #8]
+10000762:	mvn.w	r4, #1
+10000766:	movs	r0, #86	@ 0x56
+10000768:	str.w	r0, [ip, #4]
+1000076c:	ldr.w	r0, [ip, #4]
+10000770:	mov.w	r0, #57344	@ 0xe000
+10000774:	str	r0, [r1, #0]
+10000776:	ldr	r0, [r1, #0]
+10000778:	sub.w	r1, sl, #4
+1000077c:	movs	r0, #99	@ 0x63
+1000077e:	str.w	r0, [ip]
+10000782:	ldr.w	r0, [ip]
+10000786:	mov.w	ip, #0
+1000078a:	ldr.w	r0, [r9, #52]	@ 0x34
+1000078e:	str.w	r0, [sl, #48]	@ 0x30
+10000792:	dsb	sy
+10000796:	cbz	r4, 100007c0 <__rp1_p0_SysTick+0x7c0>
+10000798:	ldr	r5, [r1, #4]
+1000079a:	mov	r6, r4
+1000079c:	ldr	r0, [r1, #12]
+1000079e:	adds	r1, #4
+100007a0:	adds	r4, #1
+100007a2:	cmp	r5, r0
+100007a4:	beq.n	10000796 <__rp1_p0_SysTick+0x796>
+100007a6:	adds	r0, r6, #2
+100007a8:	ldr	r6, [r1, #72]	@ 0x48
+100007aa:	uxth	r5, r5
+100007ac:	uxth	r1, r6
+100007ae:	orr.w	r0, r1, r0, lsl #16
+100007b2:	movs	r1, #0
+100007b4:	cmp.w	r5, r6, lsr #16
+100007b8:	it	eq
+100007ba:	addeq.w	r1, r0, #2147483648	@ 0x80000000
+100007be:	b.n	100007c2 <__rp1_p0_SysTick+0x7c2>
+100007c0:	movs	r1, #0
+100007c2:	movs	r0, #3
+100007c4:	str.w	ip, [sl, #64]	@ 0x40
+100007c8:	str.w	r1, [sl, #68]	@ 0x44
+100007cc:	str.w	r0, [sl, #52]	@ 0x34
+100007d0:	str.w	r3, [sl, #56]	@ 0x38
+100007d4:	str.w	r2, [sl, #60]	@ 0x3c
+100007d8:	dsb	sy
+100007dc:	b.n	100006ae <__rp1_p0_SysTick+0x6ae>
+100007de:	mov.w	fp, #255	@ 0xff
+100007e2:	movs	r0, #0
+100007e4:	b.n	1000062a <__rp1_p0_SysTick+0x62a>
+100007e6 <__rp1_p1_SysTick>:
+100007e6:	push	{r4, r6, r7, lr}
+100007e8:	add	r7, sp, #8
+100007ea:	movw	r0, #49188	@ 0xc024
+100007ee:	movt	r0, #16394	@ 0x400a
+100007f2:	ldr	r1, [r0, #0]
+100007f4:	ldr	r2, [r0, #4]
+100007f6:	ldr	r3, [r0, #0]
+100007f8:	cmp	r1, r3
+100007fa:	bne.n	100007f2 <__rp1_p1_SysTick+0xc>
+100007fc:	movw	ip, #29740	@ 0x742c
+10000800:	movw	lr, #8424	@ 0x20e8
+10000804:	movt	ip, #8192	@ 0x2000
+10000808:	ldr.w	r3, [ip, #24]
+1000080c:	movt	lr, #4096	@ 0x1000
+10000810:	ldr.w	r0, [lr]
+10000814:	cmp	r3, r0
+10000816:	bne.n	10000862 <__rp1_p1_SysTick+0x7c>
+10000818:	movw	r3, #8432	@ 0x20f0
+1000081c:	movt	r3, #4096	@ 0x1000
+10000820:	ldrb	r0, [r3, #0]
+10000822:	cbnz	r0, 1000088c <__rp1_p1_SysTick+0xa6>
+10000824:	movw	r0, #8416	@ 0x20e0
+10000828:	movt	r0, #4096	@ 0x1000
+1000082c:	ldrd	r0, r4, [r0]
+10000830:	subs	r0, r2, r0
+10000832:	sbcs	r1, r4
+10000834:	movw	r2, #20000	@ 0x4e20
+10000838:	subs	r0, r0, r2
+1000083a:	sbcs.w	r0, r1, #0
+1000083e:	bcc.n	1000087e <__rp1_p1_SysTick+0x98>
+10000840:	movs	r0, #1
+10000842:	strb	r0, [r3, #0]
+10000844:	mrs	r0, PRIMASK
+10000848:	cpsid	i
+1000084a:	ldr.w	r1, [ip, #4]
+1000084e:	lsls	r0, r0, #31
+10000850:	add.w	r1, r1, #1
+10000854:	str.w	r1, [ip, #4]
+10000858:	bne.n	1000085c <__rp1_p1_SysTick+0x76>
+1000085a:	cpsie	i
+1000085c:	dsb	sy
+10000860:	b.n	1000088c <__rp1_p1_SysTick+0xa6>
+10000862:	movw	r4, #8416	@ 0x20e0
+10000866:	str.w	r3, [lr]
+1000086a:	movw	r3, #8432	@ 0x20f0
+1000086e:	movt	r4, #4096	@ 0x1000
+10000872:	movt	r3, #4096	@ 0x1000
+10000876:	movs	r0, #0
+10000878:	strb	r0, [r3, #0]
+1000087a:	strd	r2, r1, [r4]
+1000087e:	ldr.w	r0, [ip, #4]
+10000882:	ldr.w	r1, [ip, #12]
+10000886:	cmp	r0, r1
+10000888:	it	eq
+1000088a:	popeq	{r4, r6, r7, pc}
+1000088c:	movs	r0, #100	@ 0x64
+1000088e:	movw	r1, #57349	@ 0xe005
+10000892:	movt	r0, #16397	@ 0x400d
+10000896:	movs	r2, #86	@ 0x56
+10000898:	str	r1, [r0, #8]
+1000089a:	ldr	r1, [r0, #8]
+1000089c:	movs	r1, #52	@ 0x34
+1000089e:	movt	r1, #16399	@ 0x400f
+100008a2:	str	r2, [r1, #4]
+100008a4:	ldr	r2, [r1, #4]
+100008a6:	mov.w	r2, #57344	@ 0xe000
+100008aa:	str	r2, [r0, #0]
+100008ac:	ldr	r0, [r0, #0]
+100008ae:	movs	r0, #99	@ 0x63
+100008b0:	str	r0, [r1, #0]
+100008b2:	ldr	r0, [r1, #0]
+100008b4:	pop	{r4, r6, r7, pc}
+# expect
+reached 2

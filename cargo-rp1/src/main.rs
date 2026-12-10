@@ -55,6 +55,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             resident.calls_out.len(),
             resident.reached.len()
         );
+        if let Some(n) = resident.safety_path {
+            println!(
+                "STATIC: safety outputs' resident path {n} functions from the two SysTick handlers (and __rp1_safety_end when it is a function), all resident"
+            );
+        }
         if !resident.calls_out.is_empty() {
             println!(
                 "warning: {} direct calls from resident code to code that is not resident:",
