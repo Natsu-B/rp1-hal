@@ -35,17 +35,6 @@ opt-level = "z"
 [profile.release.package.shm-firmware]
 opt-level = "z"
 
-# servo-observe's `wrap` image. At opt-level "s" the PIO reset's four-state match becomes a
-# table branch whose index `cargo rp1 check` cannot bound; it then enters every later instruction
-# within the table's reach with nothing known and cannot place the logger's exclusive access.
-# The `trips` images stay on `release`: lab/safe-outputs/static_check.py needs the safety
-# gate's audit inlined into its resident part, which "z" does not keep.
-[profile.servo-observe-wrap]
-inherits = "release"
-
-[profile.servo-observe-wrap.package.servo-observe]
-opt-level = "z"
-
 [profile.dma-irq-lab]
 inherits = "release"
 opt-level = "z"

@@ -7,11 +7,9 @@ are in "Hardware" below; the audit row has not yet been observed.
 
 | Image | Build | Verifier | Host test |
 |---|---|---|---|
-| `wrap` | `cargo rp1 build -p servo-observe --target thumbv7m-none-eabi --profile servo-observe-wrap` (see the profile's note in the workspace `Cargo.toml`) | `servo-observe/verify.py wrap UART0` | `servo-observe/test_verify.py` |
+| `wrap` | `cargo rp1 build -p servo-observe --target thumbv7m-none-eabi --release` | `servo-observe/verify.py wrap UART0` | `servo-observe/test_verify.py` |
 | `trips` | the same package with `--release --features trips` | `servo-observe/verify.py trips UART0` | the same |
 | `trips`, stop variant | `--release --features end-stop` | `servo-observe/verify.py trips-stop UART0` | the same |
-
-`wrap` passes `cargo rp1 check` on its `z` profile only; the note in `Cargo.toml` says why.
 
 One cold boot per image; each prints its rows on UART0 and nothing needs Linux. `verify.py`
 reads the capture once, strictly (order, one record per place, exact fields, the header against
@@ -161,9 +159,9 @@ S1b, is not implemented).
 
 **HW · 2026-12-10**, one cold boot per image, the images at 3e3689cc:
 
-- `wrap`: PASS. P1: 1,000 of 1,000 updates PASS in both directions over all 50 offset bins, no
-  failure label; the new width in the next period for the 920 updates whose write was resolvable,
-  80 not resolvable. P2: 24 of 24 windows PASS, `mixed` 0, poll gaps 3–4 µs, no stall while a
+- `wrap` (built at opt-level "z" with the then `servo-observe-wrap` profile): PASS. P1: 1,000
+  of 1,000 updates PASS in both directions over all 50 offset bins, no failure label; the new
+  width in the next period for the 920 updates whose write was resolvable, 80 not resolvable. P2: 24 of 24 windows PASS, `mixed` 0, poll gaps 3–4 µs, no stall while a
   transfer ran (`stall_after` 1 in every window, reported, not judged; expected, as the state machine
   keeps sampling after DMA stopped reading). End: both pins GPIO inputs, both loopbacks low.
 - `trips` and `end-stop`: trip rows 20 of 20 PASS (EN's first low sample 3–7 µs after the call,

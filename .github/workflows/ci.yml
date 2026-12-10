@@ -114,7 +114,7 @@ jobs:
           - { package: servo-skeleton, budget: servo-skeleton }
           - { package: servo-skeleton, name: outputs, features: --features outputs, budget: servo-skeleton-outputs }
           - { package: servo-skeleton, name: safety, features: --features safety, budget: servo-skeleton-safety }
-          - { package: servo-observe, profile: servo-observe-wrap, budget: servo-observe }
+          - { package: servo-observe, budget: servo-observe }
           - { package: servo-observe, name: trips, features: --features trips, budget: servo-observe-trips }
           - { package: servo-observe, name: end-stop, features: --features end-stop, budget: servo-observe-end-stop }
           - { package: ring-lap, budget: ring-lap }
