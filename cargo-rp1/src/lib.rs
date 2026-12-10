@@ -643,7 +643,7 @@ pub fn check_instructions(
     // page): a raw pointer there lands on whatever the next build places there.
     check_raw_scratch(&text, read_literal, image_end..rp1_proto::IMAGE_END)?;
     let program = Program::new(&text);
-    let flows = flow_analysis(&program, read_literal);
+    let flows = flow_analysis(&program, &mapping_symbols(file), read_literal);
     let exclusives = exclusives(&program, &flows.states)?;
     let hot = hot_exits::analyse(
         &program,
@@ -1397,6 +1397,58 @@ fn table_successors(
         .collect()
 }
 
+/// The targets of an inline `tbb [pc, rN]` / `tbh [pc, rN, lsl #1]` table whose index has no
+/// proven bound, from its extent as the assembler records it: a data mapping symbol (`$d`) right
+/// after the instruction, up to the next mapping symbol. The index is taken to be within that
+/// table, as the compiler lays it out. Every entry must land on a decoded instruction after the
+/// table, in any function; the last byte of a TBB table may be its alignment padding and counts
+/// only when it lands on one. `None` when any of this is missing: the caller then keeps every
+/// target the entry width allows.
+fn table_by_mapping(
+    ins: &Instruction,
+    width: u32,
+    mapping: &hot_exits::Mapping,
+    by_address: &BTreeMap<u32, usize>,
+    read_word: &impl Fn(u32) -> Option<u32>,
+) -> Option<Vec<usize>> {
+    let mut args = ins
+        .args
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .split(',')
+        .map(str::trim);
+    if reg(args.next()?)? != 15 {
+        return None;
+    }
+    reg(args.next()?)?;
+    match (width, args.next(), args.next()) {
+        (1, None, None) | (2, Some("lsl #1"), None) => {}
+        _ => return None,
+    }
+    let start = ins.address.checked_add(4)?;
+    if mapping.get(&start) != Some(&true) {
+        return None;
+    }
+    let (&end, _) = mapping.range(start + 1..).next()?;
+    let length = end - start;
+    if length == 0 || !length.is_multiple_of(2) {
+        return None;
+    }
+    let mask = if width == 1 { 0xff } else { 0xffff };
+    let mut targets = Vec::new();
+    for entry in (start..end).step_by(width as usize) {
+        let word = read_word(entry & !3)?;
+        let target = start.checked_add(2 * ((word >> (8 * (entry % 4))) & mask))?;
+        let index = by_address.get(&target).filter(|_| target >= end).copied();
+        match index {
+            Some(index) => targets.push(index),
+            None if width == 1 && entry + 1 == end => {}
+            None => return None,
+        }
+    }
+    (!targets.is_empty()).then_some(targets)
+}
+
 /// The entries of a branch table that `mov pc, register` enters, if the edge into the
 /// instruction carries [`Fact::BranchTable`] for that register. Only MOV: `add pc, register`
 /// adds the PC itself and lands elsewhere.
@@ -1709,16 +1761,25 @@ fn transfer(step: &Step<'_>, state: &mut State, read_word: &impl Fn(u32) -> Opti
 /// values known on entry to it (before it runs) on every path that reaches it, or `None` for an
 /// instruction no path reaches.
 ///
-/// An unmodelled instruction and a base write-back forget every register. A jump whose targets
-/// cannot be decoded may reach any instruction of its function (a computed jump) or any
+/// An unmodelled instruction and a base write-back forget every register. A TBB/TBH whose index
+/// has a proven bound follows the entries the bound allows; one without a bound follows every
+/// entry of its table when the table's extent is recorded by mapping symbols (`mapping`, see
+/// [`table_by_mapping`]), with the registers it has, wherever the entries land. A jump whose
+/// targets cannot be decoded may reach any instruction of its function (a computed jump) or any
 /// instruction within its entry range (TBB/TBH), with nothing known. Next to the values it
 /// tracks unsigned upper bounds and what the edge from the previous instruction carries
 /// ([`Fact`]), which together resolve the switch tables the compiler emits.
 ///
-/// Computed jumps are assumed to stay inside their function or to enter another function at its
-/// entry, where nothing is known anyway: compilers emit them for switches and tail calls only.
-fn known_values(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> Vec<Option<State>> {
-    flow_analysis(program, read_word).states
+/// Assumptions (docs/build.md): an unbounded table's index stays within the table the mapping
+/// symbols delimit, as the compiler lays it out; and computed jumps stay inside their function
+/// or enter another function at its entry, where nothing is known anyway: compilers emit them
+/// for switches and tail calls only. Function extents are the headings of the listing.
+fn known_values(
+    program: &Program,
+    mapping: &hot_exits::Mapping,
+    read_word: impl Fn(u32) -> Option<u32>,
+) -> Vec<Option<State>> {
+    flow_analysis(program, mapping, read_word).states
 }
 
 /// What [`flow_analysis`] proves.
@@ -1731,7 +1792,11 @@ struct Flows {
 }
 
 /// [`known_values`] and the jump targets it resolves on the way.
-fn flow_analysis(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> Flows {
+fn flow_analysis(
+    program: &Program,
+    mapping: &hot_exits::Mapping,
+    read_word: impl Fn(u32) -> Option<u32>,
+) -> Flows {
     let instructions = &program.instructions;
     let mut states: Vec<Option<State>> = vec![None; instructions.len()];
     let mut jumps = BTreeMap::new();
@@ -1795,6 +1860,11 @@ fn flow_analysis(program: &Program, read_word: impl Fn(u32) -> Option<u32>) -> F
                     table_successors(ins, width, &state, &bounds, &program.by_address, &read_word)
                 {
                     jumps.insert(i, targets.clone());
+                    successors = targets;
+                } else if let Some(targets) =
+                    table_by_mapping(ins, width, mapping, &program.by_address, &read_word)
+                {
+                    // Every entry of the table, with the registers it has, wherever it lands.
                     successors = targets;
                 } else {
                     jumps.remove(&i);
@@ -2064,8 +2134,18 @@ fn scan_constants(
 /// Every exclusive instruction must target private DSRAM by a value [`known_values`] proves.
 /// Unknown exclusive targets fail closed.
 pub fn check_exclusives(text: &str, read_word: impl Fn(u32) -> Option<u32>) -> Result<usize> {
+    check_exclusives_mapped(text, &hot_exits::Mapping::new(), read_word)
+}
+
+/// [`check_exclusives`] with the image's mapping symbols (address → data), which delimit the
+/// tables of TBB/TBH without a proven index bound.
+fn check_exclusives_mapped(
+    text: &str,
+    mapping: &hot_exits::Mapping,
+    read_word: impl Fn(u32) -> Option<u32>,
+) -> Result<usize> {
     let program = Program::new(text);
-    exclusives(&program, &known_values(&program, read_word))
+    exclusives(&program, &known_values(&program, mapping, read_word))
 }
 
 /// [`check_exclusives`] from the parts.
@@ -2505,6 +2585,142 @@ mod tests {
             let error = check_exclusives(rejected, read).unwrap_err().to_string();
             assert!(error.contains("exclusive at 0x00002008"), "{error}");
         }
+    }
+
+    /// A table without an index bound whose extent the mapping symbols record follows its
+    /// entries with the registers it has, also into a later function; without the symbols every
+    /// target in its reach is entered with nothing known.
+    #[test]
+    fn a_table_delimited_by_mapping_symbols_follows_its_entries() {
+        // f: r1 private; a TBH table (0x100e..0x1010) with one entry to 0x1014.
+        let text = "00001000 <f>:
+1000: movw r1, #0x2000
+1004: movt r1, #0x1000
+1008: ldr r2, [r0]
+100a: tbh [pc, r2, lsl #1]
+100e: .short 0x0003
+1010: movt r1, #0x2000
+1014: ldrex r3, [r1]
+1018: bx lr";
+        let read = |a| (a == 0x100c).then_some(0x0003_0000);
+        let mapping: hot_exits::Mapping = [(0x100e, true), (0x1010, false)].into();
+        assert_eq!(check_exclusives_mapped(text, &mapping, read).unwrap(), 1);
+        // Without the mapping symbols the table cannot be read: nothing is known at 0x1014.
+        assert!(check_exclusives(text, read).is_err());
+        // A local join: private on the ordinary edge (`cbz`), shared on the table's edge.
+        let joined = "00001000 <f>:
+1000: movw r1, #0x2000
+1004: movt r1, #0x1000
+1008: cbz r0, 1014
+100a: movt r1, #0x2000
+100e: tbh [pc, r2, lsl #1]
+1012: .short 0x0001
+1014: ldrex r3, [r1]
+1018: bx lr";
+        let read_joined = |a| (a == 0x1010).then_some(0x0001_0000);
+        let joined_mapping: hot_exits::Mapping = [(0x1012, true), (0x1014, false)].into();
+        let error = check_exclusives_mapped(joined, &joined_mapping, read_joined)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exclusive at 0x00001014"), "{error}");
+    }
+
+    /// The reviewer's case: a table entry that lands in a later function after that function
+    /// set its address, while the table's own path holds another one, is rejected; read from
+    /// its mapping symbols or not.
+    #[test]
+    fn a_table_entry_past_a_later_functions_address_setup_is_rejected() {
+        let text = "00001000 <dispatch>:
+1000: movw r0, #0x2000
+1004: movt r0, #0x2000
+1008: ldr r2, [r1]
+100a: tbh [pc, r2, lsl #1]
+100e: .short 0x0009
+1010: bx lr
+00001018 <logger>:
+1018: movw r0, #0x2000
+101c: movt r0, #0x1000
+1020: ldrex r1, [r0]
+1024: bx lr";
+        let read = |a| (a == 0x100c).then_some(0x0009_0000);
+        let mapping: hot_exits::Mapping = [(0x100e, true), (0x1010, false)].into();
+        for result in [
+            check_exclusives(text, read),
+            check_exclusives_mapped(text, &mapping, read),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("exclusive at 0x00001020"), "{error}");
+        }
+    }
+
+    /// The lines, table words and mapping symbols of a real image (PWM and PIO lab firmware at
+    /// opt-level "s"): the PIO reset's `match` of four states as a `tbh` with no bound on its
+    /// index, its four targets, and the logger's exclusive on a DSRAM counter 13 KiB later. The
+    /// table is read from its mapping symbols, so the logger is analysed from its own entry.
+    #[test]
+    fn a_real_unbounded_table_read_from_its_mapping_symbols() {
+        let logger = "_RNvMs_NtCscL3YFkWz3lY_7rp1_hal7loggingNtB4_6Logger5write";
+        let text = format!(
+            "20003aa8 <_RNvNtCsem5SC5vhsqu_13servo_observe4wrap3run>:
+20003c96:\tmovw\tfp, #24576\t@ 0x6000
+20003c9a:\tmov.w\tr4, #134217728\t@ 0x8000000
+20003c9e:\tmovt\tfp, #16385\t@ 0x4001
+20003ca2:\ttbh\t[pc, r8, lsl #1]
+20003ca6:\t.short\t0x0004
+20003ca8:\t.word\t0x001b0009
+20003cac:\t.short\t0x0ca8
+20003cae:\tldr\tr5, [r2, #0]
+20003cb0:\tbx\tlr
+20003cb8:\tldr\tr0, [r6, #0]
+20003cba:\tbx\tlr
+20003cdc:\tldr\tr0, [r6, #0]
+20003cde:\tbx\tlr
+200055f6:\tbl\t20005fea <_RNvNtCshyNPUZkqTc0_4core6option13expect_failed>
+200055fa:\tbx\tlr
+200070a8 <{logger}>:
+200070a8:\tpush\t{{r4, r5, r6, r7, lr}}
+200070aa:\tadd\tr7, sp, #12
+200070ac:\tstr.w\tr8, [sp, #-4]!
+200070b0:\tsub\tsp, #8
+200070b2:\tmovw\tr4, #40048\t@ 0x9c70
+200070b6:\tmov\tr2, r0
+200070b8:\tmovt\tr4, #8192\t@ 0x2000
+200070bc:\tldr\tr0, [r4, #12]
+200070be:\tdmb\tsy
+200070c2:\tcbz\tr0, 20007100 <{logger}+0x58>
+200070c4:\tmovw\tr0, #61468\t@ 0xf01c
+200070c8:\tmovw\tr8, #8264\t@ 0x2048
+200070cc:\tmovt\tr0, #57359\t@ 0xe00f
+200070d0:\tmov\tr3, r1
+200070d2:\tldr\tr1, [r0, #0]
+200070d4:\tmrs\tr0, IPSR
+200070d8:\tmovt\tr8, #4096\t@ 0x1000
+200070dc:\tldrb.w\tr6, [r8]
+200070e0:\tdmb\tsy
+200070e4:\tcbz\tr6, 20007104 <{logger}+0x5c>
+200070e6:\tmovw\tr0, #8268\t@ 0x204c
+200070ea:\tmovt\tr0, #4096\t@ 0x1000
+200070ee:\tldrex\tr1, [r0]
+200070f2:\tadds\tr1, #1
+200070f4:\tstrex\tr2, r1, [r0]
+200070f8:\tcmp\tr2, #0
+200070fa:\tbne.n\t200070ee <{logger}+0x46>
+200070fc:\tmovs\tr0, #0
+200070fe:\tb.n\t20007164 <{logger}+0xbc>
+20007100:\tmovs\tr0, #1
+20007102:\tb.n\t20007164 <{logger}+0xbc>"
+        );
+        let words = [
+            (0x2000_3ca4, 0x0004_f018),
+            (0x2000_3ca8, 0x001b_0009),
+            (0x2000_3cac, 0x6815_0ca8),
+        ];
+        let read = |a| words.iter().find(|&&(at, _)| at == a).map(|&(_, w)| w);
+        let mapping: hot_exits::Mapping = [(0x2000_3ca6, true), (0x2000_3cae, false)].into();
+        assert_eq!(check_exclusives_mapped(&text, &mapping, read).unwrap(), 2);
+        // Without its mapping symbols the table reaches the logger with nothing known.
+        let error = check_exclusives(&text, read).unwrap_err().to_string();
+        assert!(error.contains("exclusive at 0x200070ee"), "{error}");
     }
 
     #[test]

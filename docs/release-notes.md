@@ -2,6 +2,14 @@
 
 STATIC
 
+- **STATIC.** The exclusive-instruction check of `cargo rp1 check` reads a TBB/TBH table
+  without a proven index bound from the image's mapping symbols (`$d` after the instruction up
+  to the next mapping symbol) and follows each entry with the registers it has, also into
+  another function. Before, such a table sent edges with nothing known to every instruction
+  the entry width allows and could reject an exclusive in a later function. A table that
+  cannot be read this way keeps that fallback. Assumption: the index stays within the table
+  as the compiler lays it out (docs/build.md). Host tests; no hardware run.
+
 - **STATIC.** Breaking: `rp1_proto::shm::wake::Waiter::arm_checked` is renamed
   `arm_with_verified_readback`, after the comparison it adds to `arm`. Behaviour is
   unchanged.

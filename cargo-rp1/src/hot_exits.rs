@@ -392,7 +392,8 @@ impl Decoded {
         let (&first, &last) = (indices.first()?, indices.last()?);
         // The function's own analysis: no state flows in from other functions.
         let part = program.part(first..last + 1);
-        let flows = flow_analysis(&part, read_word);
+        // No mapping symbols: this analysis reads unbounded tables itself (`table_by_extent`).
+        let flows = flow_analysis(&part, &Mapping::new(), read_word);
         let n = part.instructions.len();
         let mut insns = Vec::with_capacity(n);
         let mut quiet = Vec::with_capacity(n);
