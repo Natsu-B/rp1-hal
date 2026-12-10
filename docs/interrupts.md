@@ -67,6 +67,10 @@ Lost はソフトウェアの利用停止通知で、IRQ53 は outbound iATU を
 STATIC。SCMI を処理するコアは宣言で選ぶ（[宣言 §1.3.3](declaration-and-note.md#133-scmi-の担当コア)）。既定では proc0 が
 IRQ57 内で全処理する。`core = "proc1"` では proc1 が IO_BANK1 の線で全処理し、proc0 の IRQ57 は中継だけをする
 （命令数は要求あり 31、常駐 ISRAM 110 B、`lab/scmi-latency/count.py --relay`・`lab/scmi-relay/static_check.py`）。
+中継にするのは、IRQ57 が proc1 に届かないため（HW、2026-12-01、2 回の起動）: proc0 が開けたゲート `0xf8000008` を
+proc1 も 1 と読んだが、Linux が SCMI 要求を 360 件発行した後も、proc1 の NVIC で IRQ57 の pending bit（ISPR1 bit 25）は
+0 のままだった（各起動で発行の前と後に proc1 が読んだ値。proc1 はこの線を有効にしていない）。この確認に使った読み取り専用の
+像はツリーに無い。
 どちらのコアでも、同じ優先度と下位の線、スレッドはサーバー（中継）の 1 回分を待ち、優先度 0〜5 は割り込める。
 panic・fault で止まったコアは自分の SCMI の線（proc0 は 57、proc1 が処理するときの proc1 は IO_BANK1）を、有効で実行中でなければ優先度 1 に上げて応答を続ける。
 中継の各入場は最後に mailbox を読んでから例外復帰するまでの間に来た要求を自分では拾えない。拾えるのは、IRQ57 の
