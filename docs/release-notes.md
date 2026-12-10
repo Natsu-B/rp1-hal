@@ -2,6 +2,12 @@
 
 STATIC
 
+- **STATIC.** The exclusive-instruction check of `cargo rp1 check` models `it` (writes no
+  register), `clz` (writes its destination) and conditional instructions (forget only what their
+  unconditional form writes; before, any of these forgot every register). A call to a machine
+  outliner helper (`OUTLINED_FUNCTION_*`, opt-level "z") now forgets every register: those helpers
+  keep no calling convention. Host tests; no hardware run.
+
 - **STATIC.** Fix: an end of a core while Armed (`status::stop`, panic, fault) forces the
   pins itself, and the monitor's next tick recorded that as `Reason::PinAudit` on the first
   forced pin (EN's CTRL), as if another writer had changed it. While a sampled core state is

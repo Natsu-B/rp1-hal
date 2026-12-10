@@ -1683,15 +1683,40 @@ enum Effect {
 /// The register values after an instruction, for every instruction the analyses model. A
 /// write-back of the address base is not part of it ([`Step::writes_back`]).
 fn transfer(step: &Step<'_>, state: &mut State, read_word: &impl Fn(u32) -> Option<u32>) -> Effect {
+    // Whether a conditional instruction executes is not modelled: it writes what its
+    // unconditional form writes, with values that are not known (old or new). One that is not
+    // modelled stays so. A conditional branch writes no register.
+    if step.mnemonic.is_conditional() && step.op() != "b" {
+        let mut executed = *state;
+        return match transfer_executed(step, &mut executed, read_word) {
+            Effect::Wrote(registers) => {
+                for &r in &registers {
+                    state[r] = None;
+                }
+                Effect::Wrote(registers)
+            }
+            Effect::Bounded { register, .. } => {
+                state[register] = None;
+                Effect::Wrote(vec![register])
+            }
+            unmodelled @ Effect::Unmodelled(_) => unmodelled,
+        };
+    }
+    transfer_executed(step, state, read_word)
+}
+
+/// [`transfer`] for an instruction that executes.
+fn transfer_executed(
+    step: &Step<'_>,
+    state: &mut State,
+    read_word: &impl Fn(u32) -> Option<u32>,
+) -> Effect {
     let (ins, op, parts) = (step.ins, step.op(), step.parts.as_slice());
     let dest = step.dest();
     let wrote = |dest: Option<usize>| Effect::Wrote(dest.into_iter().collect());
-    // Whether a conditional instruction executes is not modelled: apart from a conditional
-    // branch, which writes no register, it counts as an unmodelled instruction.
-    if step.mnemonic.is_conditional() && op != "b" {
-        return Effect::Unmodelled(written(op, &ins.args, parts));
-    }
     match op {
+        // IT only sets which of the next instructions execute.
+        op if op.starts_with("it") => wrote(None),
         "mov" | "movs" | "movw" => {
             if let Some(r) = dest {
                 state[r] = match parts {
@@ -1772,6 +1797,11 @@ fn transfer(step: &Step<'_>, state: &mut State, read_word: &impl Fn(u32) -> Opti
             };
             Effect::Bounded { register, bound }
         }
+        // The machine outliner's helpers (opt-level "z") keep no calling convention: they may
+        // write any register, callee-saved ones included.
+        "bl" | "blx" if ins.args.contains("<OUTLINED_FUNCTION_") => {
+            Effect::Unmodelled(written(op, &ins.args, parts))
+        }
         "bl" | "blx" => {
             for r in CALL_CLOBBERED {
                 state[r] = None;
@@ -1786,8 +1816,9 @@ fn transfer(step: &Step<'_>, state: &mut State, read_word: &impl Fn(u32) -> Opti
             wrote(None)
         }
         // Write only their destination. The logger reads IPSR and flips its turn word between
-        // the literal load of its counter and the exclusive increment.
-        "mrs" | "eor" | "eors" => {
+        // the literal load of its counter and the exclusive increment; at opt-level "z" its
+        // inlined copy computes a `clz` there.
+        "mrs" | "eor" | "eors" | "clz" => {
             if let Some(r) = dest {
                 state[r] = None;
             }
@@ -2741,6 +2772,64 @@ mod tests {
         }
     }
 
+    /// A conditional instruction (in an IT block) may or may not run: it forgets what it writes
+    /// and nothing else. The shape of the logger inlined at opt-level "z".
+    #[test]
+    fn a_conditional_instruction_forgets_only_what_it_writes() {
+        let text = "00001000 <f>:
+1000: movw r5, #0x20d8
+1004: movt r5, #0x1000
+1008: subs r0, r1, r0
+100a: it ne
+100c: movne r0, #1
+100e: ldrex r2, [r5, #4]
+1012: bx lr";
+        assert_eq!(check_exclusives(text, |_| None).unwrap(), 1);
+        // The conditional write of the address register: old or new value, not known.
+        let error = check_exclusives(&text.replace("movne r0, #1", "movne r5, #1"), |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exclusive at 0x0000100e"), "{error}");
+        // Even when the new value would be private too: either value may hold.
+        let other = text.replace("movne r0, #1", "addne r5, #4");
+        assert!(check_exclusives(&other, |_| None).is_err());
+    }
+
+    /// `clz` writes only its destination: a private address in another register survives it,
+    /// one in the destination does not.
+    #[test]
+    fn clz_writes_only_its_destination() {
+        let text = "00001000 <f>:
+1000: movw r5, #0x20d8
+1004: movt r5, #0x1000
+1008: clz r1, r1
+100c: ldrex r0, [r5, #4]
+1010: bx lr";
+        assert_eq!(check_exclusives(text, |_| None).unwrap(), 1);
+        let error = check_exclusives(&text.replace("clz r1, r1", "clz r5, r1"), |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exclusive at 0x0000100c"), "{error}");
+    }
+
+    /// A call to an outlined helper may write any register: a private address held in a
+    /// callee-saved register is not known after it, while an ordinary call keeps it.
+    #[test]
+    fn an_outlined_helper_may_write_callee_saved_registers() {
+        let text = "00001000 <f>:
+1000: movw r5, #0x20d8
+1004: movt r5, #0x1000
+1008: bl 2000 <helper>
+100c: ldrex r0, [r5, #4]
+1010: bx lr";
+        assert_eq!(check_exclusives(text, |_| None).unwrap(), 1);
+        let outlined = text.replace("<helper>", "<OUTLINED_FUNCTION_3>");
+        let error = check_exclusives(&outlined, |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exclusive at 0x0000100c"), "{error}");
+    }
+
     /// The lines, table words and mapping symbols of a real image (PWM and PIO lab firmware at
     /// opt-level "s"): the PIO reset's `match` of four states as a `tbh` with no bound on its
     /// index, its four targets, and the logger's exclusive on a DSRAM counter 13 KiB later. The
@@ -2869,16 +2958,21 @@ mod tests {
             "strd r5, r6, [r4]",
             // The stored value and the address may be the register, its value stays.
             "strd r1, r6, [r1, #-8]",
+            // Run or not, a store writes no register.
+            "strdcc r5, r6, [sp, #48]",
         ] {
             assert_eq!(exclusive(store).unwrap(), 2, "{store}");
         }
-        // Writeback, a load, and a conditional or unknown form still forget it.
+        // Writeback, a load, a conditional write of the register and an unknown form still
+        // forget it.
         for other in [
             "strd r5, r6, [r1, #8]!",
             "strd r5, r6, [r1], #8",
+            "strdcc r5, r6, [r1, #8]!",
             "ldrd r1, r6, [sp, #48]",
             "ldrd r5, r6, [sp, #48]",
-            "strdcc r5, r6, [sp, #48]",
+            "ldrcc r1, [sp, #48]",
+            "movcc r1, #0",
             "strdx r5, r6, [sp, #48]",
         ] {
             assert!(exclusive(other).is_err(), "{other}");
