@@ -113,11 +113,13 @@ suppressed. These measure calls from entry through return. The fixture now
 measures `try_start` and `try_sample` in place of `OneShot` (`ADC_NB_*`).
 **HW · 2026-12-06** (two diagnostic boots): the fixture with `ADC_NB_*` ran to its end, and both
 boots FAILED `verify-adc-parity.py` on the IRQ spread rule (≤ 3 µs): the first IRQ read took
-15 µs and the other 99 took 18–19 µs. The fixture now runs the IRQ reads twice, a control pass
-as before and a judged pass whose reads each start after UART0 went idle (STATIC, not run):
-the hypothesis is that the earlier reads overlapped the transmission of the previous log line.
-The control pass comes first, so its first read is also the first after TS_EN: a judged pass
-that stays at 18–19 µs points to that first conversion instead (the other hypothesis).
+15 µs and the other 99 took 18–19 µs. Those boots do not show why. The fixture now reports the
+first read after TS_EN on its own (not judged), gives both treatments the same unlogged warm-up,
+then alternates 200 reads between `busy` (the read overlaps a log line's transmission) and
+`idle` (the read starts after UART0 drained), with the same log workload and UART BUSY
+recorded before each read (STATIC, not run). The ≤ 3 µs rule judges the valid idle reads;
+both distributions are reported. A difference between them would show that the treatments
+differ on this bench, not what causes it.
 
 Historical polling measurements, HW (2026-10-29, cold boot ×3, lab `shm-firmware` declaring `ADC` on proc0):
 

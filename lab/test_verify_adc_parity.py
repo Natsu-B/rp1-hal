@@ -10,10 +10,19 @@ IRQ = "irq=1 stray=0 alarm=0 dropped=0"
 NONE = "irq=0 stray=0 alarm=0 dropped=0"
 
 
-def transcript():
-    rows = ["ADC_PARITY_READY"]
-    rows += [f"ADC_IRQ_CONTROL i={i} raw=777 us={15 if i == 0 else 19} {IRQ}" for i in range(100)]
-    rows += [f"ADC_IRQ_SAMPLE i={i} raw=777 us=19 {IRQ}" for i in range(100)]
+def trial(i, us=None, drained=1, busy=None):
+    idle = i % 2 == 1
+    busy = (0 if idle else 1) if busy is None else busy
+    us = (19 if idle else 26) if us is None else us
+    return [f"ADC_IRQ_FILL i={i}",
+            f"ADC_IRQ_TRIAL i={i} treatment={'idle' if idle else 'busy'} drained={drained} uart_busy={busy} "
+            f"raw=777 us={us} {IRQ}"]
+
+
+def transcript(trials=None):
+    rows = ["ADC_PARITY_READY", f"ADC_IRQ_FIRST treatment=busy drained=1 uart_busy=1 raw=777 us=15 {IRQ}"]
+    for i in range(200):
+        rows += (trials or {}).get(i, trial(i))
     rows += [f"ADC_NB_SAMPLE i={i} raw=777 us=8" for i in range(100)]
     rows += [f"ADC_NB_END trials=100 {NONE}"]
     rows += ["ADC_STRAY us=2 irq=0 stray=1 alarm=0 dropped=0 lowered=1"]
@@ -33,10 +42,13 @@ class VerifyAdc(unittest.TestCase):
     def test_complete_trace(self):
         result = verify(transcript())
         self.assertIn("trials=100 irq=100 unexpected_adc_irq=0", result)
+        self.assertIn("idle_valid: n=100 us_range=19..19 spread_us=0 idle_invalid=0 "
+                      "busy: n=100 us_range=26..26 spread_us=0 busy_uart_busy=100 "
+                      "first: treatment=busy drained=1 uart_busy=1 raw=777 us=15", result)
         self.assertIn("PARITY_ADC_NB_END trials=100", result)
 
     def test_two_sided_timing_bounds(self):
-        for original, replacement in [("us=19", "us=2"), ("us=19", "us=33"),
+        for original, replacement in [("us=19 ", "us=2 "), ("us=19 ", "us=33 "),
                                       ("us=1012", "us=999"), ("us=1012", "us=1017"),
                                       ("ADC_STRAY us=2", "ADC_STRAY us=6"),
                                       ("raw=777 us=8", "raw=777 us=2"),
@@ -45,17 +57,27 @@ class VerifyAdc(unittest.TestCase):
             with self.subTest(replacement=replacement), self.assertRaises(ValueError):
                 verify(transcript().replace(original, replacement, 1))
 
-    def test_control_pass_is_reported_not_judged(self):
-        result = verify(transcript())
-        self.assertIn("PARITY_ADC_IRQ_CONTROL trials=100 us_range=15..19 spread_us=4 first_us=15", result)
-        with self.assertRaisesRegex(ValueError, "ADC_IRQ_CONTROL i=3"):
-            verify(transcript().replace("ADC_IRQ_CONTROL i=3 ", "ADC_IRQ_CONTROL i=4 ", 1))
+    def test_only_valid_idle_trials_are_judged(self):
+        # Busy trials, the first read and invalid idle trials are reported, not judged.
+        slow_busy = {2: trial(2, us=31)}
+        self.assertIn("busy: n=100 us_range=26..31 spread_us=5", verify(transcript(slow_busy)))
+        late = {1: trial(1, us=25, drained=0), 3: trial(3, us=25, busy=1)}
+        result = verify(transcript(late))
+        self.assertIn("idle_valid: n=98 us_range=19..19 spread_us=0 idle_invalid=2", result)
+        many = {i: trial(i, drained=0) for i in range(1, 200, 2) if i < 25}
+        with self.assertRaisesRegex(ValueError, "12 invalid idle trials"):
+            verify(transcript(many))
+        swapped = {4: [trial(4)[0], trial(5)[1].replace("i=5", "i=4")]}
+        with self.assertRaisesRegex(ValueError, "expected .*ADC_IRQ_TRIAL i=4 treatment=busy"):
+            verify(transcript(swapped))
+        with self.assertRaisesRegex(ValueError, "ADC_IRQ_FILL i=3"):
+            verify(transcript({3: trial(3)[1:]}))
 
     def test_spread_and_relative_limit(self):
+        with self.assertRaisesRegex(ValueError, "spread 4"):
+            verify(transcript({1: trial(1, us=15)}))
         with self.assertRaisesRegex(ValueError, "spread"):
-            verify(transcript().replace("ADC_IRQ_SAMPLE i=0 raw=777 us=19", "ADC_IRQ_SAMPLE i=0 raw=777 us=15", 1))
-        with self.assertRaisesRegex(ValueError, "spread"):
-            verify(transcript().replace("ADC_IRQ_SAMPLE i=5 raw=777 us=19", "ADC_IRQ_SAMPLE i=5 raw=777 us=23", 1))
+            verify(transcript({5: trial(5, us=23)}))
         with self.assertRaisesRegex(ValueError, "below polling min"):
             verify(transcript().replace("us=20", "us=6", 1))
         with self.assertRaisesRegex(ValueError, "exceeds polling max"):

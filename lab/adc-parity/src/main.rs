@@ -118,39 +118,83 @@ fn unsaturated(sample: u16) {
 
 /// UART0's flag register; BUSY (bit 3) stays set until the last bit of the transmit FIFO left.
 const UART0_FR: usize = 0x4003_0018;
+const TRIALS: u32 = 200;
+const WARM_UP: u32 = 10;
 
-/// Wait (10 ms at most) until UART0 has sent the log lines before it.
-fn uart_idle() {
-    let start = now();
+fn uart_busy() -> bool {
     // SAFETY: a read of UART0's flag register; the logger only writes the data register.
-    while unsafe { (UART0_FR as *const u32).read_volatile() } & (1 << 3) != 0 {
-        if now().wrapping_sub(start) > 10_000 {
-            break;
-        }
-    }
+    unsafe { (UART0_FR as *const u32).read_volatile() & (1 << 3) != 0 }
 }
 
-/// 100 IRQ reads. `idle`: each read starts after UART0 sent the previous log line
-/// (`ADC_IRQ_SAMPLE`, judged); without it the read overlaps that line's transmission
-/// (`ADC_IRQ_CONTROL`, the earlier form of the loop, reported).
-fn irq_samples(adc: &mut rp1::Adc, wait: &mut WaitTimer, idle: bool) -> Result<(), Error> {
-    let mut adc = adc.blocking(wait);
-    let label = if idle { "SAMPLE" } else { "CONTROL" };
-    for i in 0..100 {
-        if idle {
-            uart_idle();
+/// Wait (20 ms at most) until UART0 has sent the log lines before it; false on the timeout.
+fn drain() -> bool {
+    let start = now();
+    while uart_busy() {
+        if now().wrapping_sub(start) > 20_000 {
+            return false;
         }
-        let counts = Counts::read();
-        let start = now();
-        let raw = adc.read(TEMPERATURE)?;
-        let elapsed = now().wrapping_sub(start);
-        let Counts {
-            irq,
-            stray,
-            alarm,
-            dropped,
-        } = counts.since();
-        log!("ADC_IRQ_{label} i={i} raw={raw} us={elapsed} irq={irq} stray={stray} alarm={alarm} dropped={dropped}\n").unwrap();
+    }
+    true
+}
+
+/// One timed IRQ read: UART BUSY right before it, the raw value, the time and the counts.
+fn timed_read(adc: &mut rp1::Adc, wait: &mut WaitTimer) -> Result<(bool, u16, u32, Counts), Error> {
+    let mut adc = adc.blocking(wait);
+    let counts = Counts::read();
+    let busy = uart_busy();
+    let start = now();
+    let raw = adc.read(TEMPERATURE)?;
+    let elapsed = now().wrapping_sub(start);
+    Ok((busy, raw, elapsed, counts.since()))
+}
+
+/// The IRQ reads. First the first conversion after TS_EN (`ADC_IRQ_FIRST`, reported only), in
+/// the treatment this boot's TIMER parity picks, so that boots sample both. Then WARM_UP reads
+/// that are not logged, the same for both treatments. Then TRIALS reads that alternate the
+/// treatments with the same log workload (one `ADC_IRQ_FILL` line and one result line each):
+/// `busy` drains UART0, logs the fill line and reads while it is sent; `idle` logs the fill
+/// line, drains UART0 and reads. Each records UART BUSY right before the read and whether the
+/// drain finished (`drained`).
+fn irq_samples(adc: &mut rp1::Adc, wait: &mut WaitTimer) -> Result<(), Error> {
+    let idle_first = now() & 1 == 1;
+    let drained = if idle_first { drain() } else { true };
+    let (busy, raw, us, c) = timed_read(adc, wait)?;
+    log!(
+        "ADC_IRQ_FIRST treatment={} drained={} uart_busy={} raw={raw} us={us} irq={} stray={} alarm={} dropped={}\n",
+        if idle_first { "idle" } else { "busy" },
+        u8::from(drained),
+        u8::from(busy),
+        c.irq,
+        c.stray,
+        c.alarm,
+        c.dropped
+    )
+    .unwrap();
+    for _ in 0..WARM_UP {
+        timed_read(adc, wait)?;
+    }
+    for i in 0..TRIALS {
+        let idle = i % 2 == 1;
+        let drained = if idle {
+            log!("ADC_IRQ_FILL i={i}\n").unwrap();
+            drain()
+        } else {
+            let drained = drain();
+            log!("ADC_IRQ_FILL i={i}\n").unwrap();
+            drained
+        };
+        let (busy, raw, us, c) = timed_read(adc, wait)?;
+        log!(
+            "ADC_IRQ_TRIAL i={i} treatment={} drained={} uart_busy={} raw={raw} us={us} irq={} stray={} alarm={} dropped={}\n",
+            if idle { "idle" } else { "busy" },
+            u8::from(drained),
+            u8::from(busy),
+            c.irq,
+            c.stray,
+            c.alarm,
+            c.dropped
+        )
+        .unwrap();
     }
     Ok(())
 }
@@ -266,8 +310,7 @@ fn main(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let mut adc = p.adc.init(&sys.clocks).unwrap();
     let wait = &mut p.wait_timer;
     log!("ADC_PARITY_READY\n").unwrap();
-    irq_samples(&mut adc, wait, false).unwrap();
-    irq_samples(&mut adc, wait, true).unwrap();
+    irq_samples(&mut adc, wait).unwrap();
     nonblocking_samples(&mut adc);
     faults(&mut adc, wait).unwrap();
 
