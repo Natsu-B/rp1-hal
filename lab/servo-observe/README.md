@@ -193,6 +193,14 @@ S1b, is not implemented).
   found the safe words where it expected the RUN words. The monitor now accepts a pin's safe
   CTRL word while a core it sampled is not Running, so the verifier requires `Conditions` with
   no pin and no code for this row; that run's record would now FAIL.
+
+**HW · 2026-12-10**, `trips` and `end-stop` with the monitor's changed pin audit, one cold boot
+each, the images at eb65b1ce:
+
+- Both images PASS on every row. The stop row's record reads `Conditions` with no pin and no
+  code (proc1 Stopped with 0x5b, gate Blocked, EN's first low sample 4 µs after the call).
+- The audit rows still record PinAudit, GPIO12, CTRL: 20 of 20 in each image, EN's first low
+  sample 123–134 µs after the write. Trip rows record Latch, the drop row Latch with DROPPED.
 - A one-tick race remains (docs/safety.md): if the monitor read proc1's state as Running just
   before the owner's end and FORCE, that tick records `PinAudit` on a clean stop. The record
   cannot tell this from a foreign write, so the verifier judges it FAIL, not UNDECIDED; it

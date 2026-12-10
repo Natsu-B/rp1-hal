@@ -19,7 +19,10 @@ STATIC
   state was read Running just before it ends and forces a CTRL the audit reads later, that
   tick records `PinAudit`, and the Blocked ticks after it do not rewrite the record. Breaking
   for implementors of the unstable `rp1_proto::safety::gate::MonitorIo`: `healthy` takes the
-  two core state words the tick read. Host tests; HW pending.
+  two core state words the tick read. Host tests. **HW · 2026-12-10**: the `lab/safe-outputs`
+  gate (2 diagnostic and 6 counted boots) PASS, and in `lab/servo-observe` the record after an
+  owner's `stop` reads `Conditions` while a foreign CTRL write still reads `PinAudit` (20 of 20
+  in each of two images).
 
 - **STATIC.** The exclusive-instruction check of `cargo rp1 check` reads a TBB/TBH table
   without a proven index bound from the image's mapping symbols (`$d` after the instruction up

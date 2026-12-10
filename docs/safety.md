@@ -130,7 +130,7 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
   監視は印が変わったのを見た時刻を 64 bit で持ち、その時刻から P を過ぎたら健康でない（2 つの読みの間の印は次の tick で数える。時刻の繰り上がり・長い停止の後も同じ）。
   ピン照合は表の全ピンの CTRL と PAD を読み、tick の開始が Armed なら RUN の語、それ以外は SAFE の語と比べる。違えば Blocked、理由 `PinAudit`、記録に最初の不一致のピンとレジスタ。
   ただし tick が読んだ core の `STATE` が Running でなければ（その tick で arm は必ず終わる）、終わった core の FORCE が途中かもしれないので、Armed の tick でもピンの CTRL が SAFE の語なら不一致としない
-  （CTRL は RUN の語も SAFE の語も通す。PAD は前と同じく 1 つの語だけ）。そうして不一致が無ければ記録は `Conditions` で、どの core がどう終わったかはその core の status 語（`STATE` と詳細）にある。
+  （CTRL は RUN の語も SAFE の語も通す。PAD は前と同じく 1 つの語だけ）。そうして不一致が無ければ記録は `Conditions` で、どの core がどう終わったかはその core の status 語（`STATE` と詳細）にある。HW 2026-12-10: `lab/servo-observe` の end-stop 像 1 boot で、owner の `stop` の後の記録が `Conditions`（ピンなし）、同じ像と trips 像の別の主体の CTRL 書き込み 各 20 回は `PinAudit`（GPIO12）のまま。`lab/safe-outputs` のゲート（診断 2 boot・本番 6 boot）も PASS。
   RUN の語・SAFE の語のどちらでもない CTRL、違う PAD は別の主体の書き込みとして、照合まで進んだ tick ではどのピンでも `PinAudit`（その最初の不一致のピンとレジスタ。前なら先に SAFE の CTRL で止まっていた所を越えて見る）。
   RUN か SAFE の語そのものを書いた別の主体は、終わりの FORCE と区別できない（どちらの語も gate が書く語）。
   **記録の順**（コードの順。この順は前から同じ）: その tick の latch の標本が承認と違えば `Latch`（drop の `DROPPED` を含む）。そうでなければ健康の順に、clk_sys が違えば `Clock`（ピンは読まない）、
