@@ -41,10 +41,11 @@ impl<Tx: Message, Rx: Message, N: Notify, W: Wake> Channel<Tx, Rx, N, W> {
     /// are empty. Check all endpoints sharing the doorbell before sleeping. A session lost at
     /// a reply's wake ends the batch: nothing is pulsed, the reply's delivery is unknown (its
     /// stores may have gone to the lost window), no further request is taken, and the call
-    /// returns [`Error::LinkLost`]. The credit or RX arm of an idle return checks the session
-    /// before its store but does not read the store back: a loss in between returns
-    /// [`Progress::Idle`], and the next call or a following [`crate::wait_any`] scan reports
-    /// it (see [`crate::RingRx::drain`]).
+    /// returns [`Error::LinkLost`]. The arm of an idle return, reply credit when replies are
+    /// full or RX when requests are empty, checks the session before its store and is flushed
+    /// but not verified, so a loss in between returns [`Progress::Idle`] and the next call or a
+    /// following [`crate::wait_any`] scan reports it. Reply credit is the channel case of the
+    /// rule in [`crate::RingRx::drain`].
     pub fn respond(
         &mut self,
         max: u32,

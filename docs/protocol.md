@@ -284,7 +284,9 @@ Linux は BAR1 の SET で対象コアの `PROCn_INTF` force を立てる。
 | credit（reject） | `data+72`（書き手） | `ctrl+72`（読み手） | `data+76`（書き手） |
 | RPC reply head | `ctrl+76 RPC_WAIT_HEAD`（読み手） | RX と共用 | RX と共用 |
 
-1. 待機側は次の奇数を arm し、同じアドレスの readback を済ませてから条件を再確認する。
+1. 待機側は次の奇数を arm し、同じアドレスの readback を済ませてから条件を再確認する。この readback は arm を
+   flush する（後続の読み出しを arm の後に順序付ける）ためのもので、読んだ値は照合しない。端点の最初の arm
+   （RP1 の open、`Waiter::arm_checked`）だけは、読んだ値が書いた値と一致することも確かめる（verify）。
 2. 通知側は data/tail/terminal の commit を同じ窓の readback で完了し、arm を読む。新しい
    奇数なら `seq = arm` を commit し、同じアドレスを readback してから pulse する。
 3. 待機側は現在の arm と一致する seq を観測したときだけ ACK できる。同じアドレスを
@@ -556,8 +558,9 @@ RP1 側の端点がいつ確かめるか（STATIC）: 各呼び出しは入口�
   走る段で決まる。credit の公開（`tail` が進んだとき。readback も確かめる）、入口で arm されていた ticket の ACK と取消し、
   空になった ring での新しい arm は、どれも先にセッションを確かめるので、その前に失われた窓は `LinkLost` で返る。
   どの段も走らないのは、credit のない ring（IRQ の overwrite RX など）で入口の ticket が取消し済みのまま batch が `max` を
-  使い切ったとき: `Ok(Progress::More)` を返す。また、セッションを確かめた後の arm（RX の arm、`respond` / `serve` の
-  応答 credit の arm）は store を readback しないので、確認と readback の間に失われた窓では `Ok(Progress::Idle)` を返す。
+  使い切ったとき: `Ok(Progress::More)` を返す。また、セッションを確かめた後の arm（RX の arm。`serve` では要求 RX（§2.5）。
+  `respond` では応答 credit の arm も）は flush するが verify しない（§3.3 の手順 1）ので、確認と readback の間に
+  失われた窓では `Ok(Progress::Idle)` を返す。
   どちらの場合も、喪失は次の呼び出しか、続く待機（`wait_any` など）の走査が `LinkLost` で返す。
   callback に渡した message は、喪失の前に Linux が書いた手元 SRAM の値。
 - `drain`（`Poll` で credit なし、または ticket のない直接要求）と `push` / `push_slice` / `push_with`: 入口の後には

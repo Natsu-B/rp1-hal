@@ -145,8 +145,10 @@ impl<S: Copy + Eq, F: Live<S>> Waiter<S, F> {
         check(self.scope, self.live.live())
     }
 
-    /// Arm a fresh ticket and flush it. Reopen advances even if the previous owner
-    /// left an odd arm behind. The caller then acquires and rechecks its ready condition.
+    /// Arm a fresh ticket and flush it: the store is read back through the same window, which
+    /// orders the caller's following reads after it, and the value read is discarded. Reopen
+    /// advances even if the previous owner left an odd arm behind. The caller then acquires
+    /// and rechecks its ready condition. [`Self::arm_checked`] also verifies the value.
     pub fn arm(&mut self) -> Result<(), SessionError> {
         check(self.scope, self.live.live())?;
         let seq = load(self.words.seq);
@@ -156,11 +158,12 @@ impl<S: Copy + Eq, F: Live<S>> Waiter<S, F> {
         Ok(())
     }
 
-    /// [`Self::arm`] for an endpoint's first arm, which checks the arm store's readback: a
-    /// window lost after the session check reads all ones there, outside the ticket encoding,
-    /// and that is reported as a lost session. A waiter that was unarmed on entry then stays
+    /// [`Self::arm`] for an endpoint's first arm, which also verifies the flushing readback:
+    /// the value read must equal the value written. A window lost after the session check
+    /// reads all ones there, outside the ticket encoding, and that is reported as a lost
+    /// session. A waiter that was unarmed on entry then stays
     /// unarmed; one that was armed keeps `is_armed()` with its local arm advanced. Later arms
-    /// leave that to the caller's next session check, which keeps them as short as before.
+    /// leave that to the caller's next session check, which keeps them short.
     pub fn arm_checked(&mut self) -> Result<(), SessionError> {
         check(self.scope, self.live.live())?;
         let seq = load(self.words.seq);

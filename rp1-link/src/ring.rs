@@ -230,11 +230,13 @@ impl<T: Message, W: Wake> RingRx<T, W> {
     /// of a ticket armed on entry, and a new arm on an empty ring each check the session first,
     /// so a loss before that step returns [`Error::LinkLost`]. None runs on a ring without
     /// credit whose ticket was retired on entry and whose batch used up `max`: that returns
-    /// [`Progress::More`]. An arm made after its session check (here, or by `respond`/`serve`
-    /// for reply credit) is not read back, so a loss between the check and the arm's
-    /// readback still returns [`Progress::Idle`]. In both cases the next call, or the next
-    /// scan of a wait, reports the loss. A `Poll` ring without credit leaves the loss to the
-    /// next call.
+    /// [`Progress::More`]. An arm made after its session check (the receive arm here, which
+    /// for [`Server::serve`](crate::Server::serve) is the request RX arm, or the reply credit
+    /// arm of [`Channel::respond`](crate::Channel::respond)) is flushed but not verified: its
+    /// readback orders the store, and the value read is not compared with the value written.
+    /// A loss between the check and that readback therefore still returns [`Progress::Idle`].
+    /// In both cases the next call, or the next scan of a wait, reports the loss. A `Poll` ring
+    /// without credit leaves the loss to the next call.
     #[inline(always)]
     pub fn drain(&mut self, max: u32, mut f: impl FnMut(T)) -> Result<Progress, Error> {
         self.try_drain(max, |value| {
