@@ -8,8 +8,9 @@ At the end you have two UART logs (UART10 for the loader and Linux, UART0 for RP
 You need a CM5 Lite on an IO board, two 3.3 V serial adapters, an isolated Ethernet link (for
 TFTP/NFS) or a spare SD card, and a Debian/Ubuntu build host with sudo (§1).
 
-The commands pin template `64cf927` and HAL `20319b4`, the pair behind the latest hardware
-run in [Evidence](#evidence) (**HW · 2026-12-09**). Earlier runs used template `3cfd44e` with
+The commands pin template `ef11d81` and HAL `e25e3cc`, the pair behind the latest hardware
+run in [Evidence](#evidence) (**HW · 2026-12-10**). Earlier runs used template `64cf927` with
+HAL `20319b4`, template `3cfd44e` with
 HAL `b165294`, template `f4c4ed9` with HAL `2d1e74d`, template `beaef84` with HAL `ee7a50b` and, for the helpers, template `67d2b79`
 (crates at `ee7a50b`) with `cargo-rp1` and the lab helpers at `2d1e74d`. These runs booted
 over TFTP/NFS and with a standalone initramfs over TFTP. The manual SD route (§5) was not
@@ -59,7 +60,7 @@ If you need a checkout, run `git clone https://github.com/Natsu-B/rp1-hal` and e
 
 ```bash
 HAL=$(pwd -P)
-HAL_REV=20319b4e9b460beeee865c323eee647b36ea1a5c
+HAL_REV=e25e3ccc87540cf8b0ee7b5098f34b565ad10b87
 WORK=$(mktemp -d "$(dirname "$HAL")/rp1-start.XXXXXX")
 HAL_PINNED="$WORK/hal"
 git -C "$HAL" worktree add --detach "$HAL_PINNED" "$HAL_REV"
@@ -218,8 +219,8 @@ failed pulse on the next call.
 
 With Nix, you can run the build commands below in the template's `nix develop` shell, which
 CI also uses. It already provides the toolchain and `cargo-rp1` at the template's HAL pin, so
-the `cargo install` command is optional there. With template `64cf927`, the installed
-`cargo-rp1` prints the `udev rules for group` line below (**HW · 2026-12-09**, `cargo install`
+the `cargo install` command is optional there. With template `ef11d81`, the installed
+`cargo-rp1` prints the `udev rules for group` line below (**HW · 2026-12-10**, `cargo install`
 run inside `nix develop`). The shell's own `cargo-rp1` printed it with template `f4c4ed9`
 (**HW · 2026-12-08**). With a template pinned before that line existed, run the `cargo install`
 command too; otherwise `UIO_RULES` stays empty and `test -f` fails.
@@ -227,7 +228,7 @@ command too; otherwise `UIO_RULES` stays empty and `test -f` fails.
 ```bash
 TEMPLATE="$WORK/example"
 git clone https://github.com/Natsu-B/rp1-hal-example "$TEMPLATE"
-git -C "$TEMPLATE" checkout --detach 64cf9274dc685a8e29f8b66235e42250ae1605c1
+git -C "$TEMPLATE" checkout --detach ef11d81377145a5a6afce9dd1d4227b11986308f
 cd "$TEMPLATE"
 cargo install --locked --git https://github.com/Natsu-B/rp1-hal \
   --rev "$HAL_REV" --root "$WORK/tools" cargo-rp1
@@ -272,10 +273,10 @@ cargo rp1 check "$RP1_ELF" --dtb "$WORK/nfs-board.dtb" \
   --require-link-wake --budget budgets.toml firmware
 ```
 
-The check ends with the budget line. **HW · 2026-12-09** (template `64cf927`) it was:
+The check ends with the budget line. **HW · 2026-12-10** (template `ef11d81`) it was:
 
 ```text
-STATIC: size budget image 25560/25816 B (256 left) isram 3672/3928 B (256 left) dsram 2904/3160 B (256 left) link_page 384/640 B (256 left) hot_exits 0 (limit 0) hot_indirect 0 (limit 0) hot_candidates 0 (limit 0) handlers_outside_isram 0 (limit 0) resident_calls 5 (baseline 5) resident_reach 8 (baseline 8)
+STATIC: size budget image 25336/25584 B (248 left) isram 3748/4000 B (252 left) dsram 2904/3160 B (256 left) link_page 384/640 B (256 left) hot_exits 0 (limit 0) hot_indirect 0 (limit 0) hot_candidates 0 (limit 0) handlers_outside_isram 0 (limit 0) resident_calls 5 (baseline 5) resident_reach 8 (baseline 8)
 ```
 
 The template's budget row sets only `hot_exits = 0`; a row that sets one hot-exit limit holds
@@ -283,9 +284,10 @@ the other three kinds at 0.
 
 `cargo rp1 build` ends with a line `udev rules for group rp1: <path>`. It names the udev
 rules that the firmware build generated for the declaration's `uio_group` (default `rp1`).
-`UIO_RULES` keeps that path for step 4 and step 6. **HW · 2026-12-09** (`cargo-rp1` at
-`20319b4` from the `cargo install` command, template `64cf927`; also at `b165294` with
-template `3cfd44e`, and **HW · 2026-12-08** with
+`UIO_RULES` keeps that path for step 4 and step 6. **HW · 2026-12-10** (`cargo-rp1` at
+`e25e3cc` from the `cargo install` command, template `ef11d81`; also **HW · 2026-12-09** at
+`20319b4` with template `64cf927` and at `b165294` with template `3cfd44e`, and
+**HW · 2026-12-08** with
 `cargo-rp1` at `2d1e74d`). The line named
 `…/thumbv7m-none-eabi/release/build/firmware/<hash>/out/70-rp1.rules`. The rootfs helper
 installed that file unchanged, and it applied at boot.
@@ -323,7 +325,7 @@ and packages both with the kernel and initramfs. Its default cmdline is
 Stage the generated files alongside the matching stock DTB and `overlays/`. The §4 stock-file
 `rsync` command stages them.
 
-**HW · 2026-12-09** (helper at `20319b4` and `b165294`; also **HW · 2026-12-08** at `2d1e74d`).
+**HW · 2026-12-10** (helper at `e25e3cc`; also **HW · 2026-12-09** at `20319b4` and `b165294`, and **HW · 2026-12-08** at `2d1e74d`).
 The helper ran as a regular user on the lab root, which an earlier `prepare-rootfs.sh` run had prepared, and wrote the same archive twice.
 Booted over TFTP without an NFS root, UART10 showed `bundle ok`,
 `Run /init as init process`, `RP1_INITRAMFS_START`, both SCMI lines,
@@ -422,7 +424,7 @@ the backup records the rules, group and user, so a later run with other values n
 existing account of the root use the RP1 nodes, set `UIO_USER` to its name before the block
 below (leave it empty for none); for an account the root does not have, the helper prints the
 `usermod` command to run on the CM5. Leave `UIO_RULES` empty as well to keep root-only access.
-**HW · 2026-12-09** (helpers at `20319b4` and `b165294`; also **HW · 2026-12-08** at `2d1e74d`).
+**HW · 2026-12-10** (helpers at `e25e3cc`; also **HW · 2026-12-09** at `20319b4` and `b165294`, and **HW · 2026-12-08** at `2d1e74d`).
 With `UIO_RULES` and `UIO_USER=pi` on the exported lab root, taken offline, the helper added `rp1:x:984:pi` (`rp1:!::pi` in
 `etc/gshadow`, still 0640 root:shadow) and the rules. After an NFS boot the RP1 nodes were
 `root rp1` (`rp1:header` 0440, the others 0660) with no command on the CM5, and `pi` ran
@@ -688,7 +690,7 @@ the same directories. The helper checks the backup first, then verifies the rest
 TFTP tree and the saved root paths. It removes files it added, such as a new `linux-app`.
 It restores the content, modes, owners and times of the saved paths. Last, it restores the
 modification times of the directories that held them before preparation; directories it
-created are removed (**STATIC**, host tests). **HW · 2026-12-09** (helpers at `20319b4` and `b165294`): no
+created are removed (**STATIC**, host tests). **HW · 2026-12-10** (helpers at `e25e3cc`; also **HW · 2026-12-09** at `20319b4` and `b165294`): no
 parent directory of a managed path was left changed. The 2026-12-08 runs predate this and
 left those directory times changed.
 With `UIO_RULES` it also returns exactly `etc/group`, `etc/gshadow`,
@@ -803,6 +805,20 @@ The RP1 nodes were `root rp1` (`rp1:header` 0440, the others 0660). `pi` ran `li
 one more `rp1:irq` interrupt); `linux-status` afterwards showed `shm=Ready` and both cores
 `Running reason=0`. The stop path was neither forced nor seen. `--restore` left the account
 files identical, and no parent directory of a managed path changed.
+
+**HW · 2026-12-10** (template `ef11d81`, HAL `e25e3cc`, as written; Nix route with the
+`cargo install` command run inside `nix develop`). The check printed the budget line of step 3
+(image 25336/25584 B and isram 3748/4000 B, the budgets the template re-baselined at this HAL
+pin) with all four hot-exit counts at 0. The standalone initramfs helper wrote the same
+archive twice; booted over TFTP without an NFS root, `linux-app 10` returned 10 matching
+replies. The rootfs helper ran with `UIO_RULES` and `UIO_USER=pi` on the exported root, taken
+offline, and added `rp1:x:984:pi`. After an NFS boot, UART10 showed `bundle ok` and `jumping
+to Linux at EL2`, and UART0 showed `proc0: platform ready`, `proc1: hello` and `proc0: from
+proc1: 42`. The RP1 nodes were `root rp1` (`rp1:header` 0440, the others 0660). `pi` ran
+`linux-status` (the block in step 6 line for line, exit 0) and `linux-app 10` (10 matching
+replies, exit 0, one more `rp1:irq` interrupt); `linux-status` afterwards showed `shm=Ready`
+and both cores `Running reason=0`. The stop path was neither forced nor seen. `--restore` left
+the account files identical.
 
 Not exercised: step 5, `linux-status` during a client session or after a panic, and
 the helpers' refusals (host tests only, **STATIC**). Earlier runs of this guide used
