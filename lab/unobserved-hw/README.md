@@ -1,8 +1,10 @@
 # unobserved-hw: RP1 waits whose ticket Linux spends without visible work
 
-**STATIC · not run.** Nothing here has run on hardware; the expectations below come from the code.
+**HW · 2026-12-10, one cold boot per image, at `4fde6635`.** PASS for all three scenarios, and each
+control reproduced its bug (below). The first run, earlier the same day, was INVALID on every
+boot because proc1 then gave up opening the link after 10 s, before Linux opened it on the NFS root.
 
-Main fixed three RP1 waits that could sleep to their deadline with work waiting, and covers them
+Main fixed three RP1 waits that could sleep to their deadline with work waiting, and covered them
 only by host tests:
 
 1. `RingRx::wait` (rp1-link 3119e2fa): a publication whose data the waiter did not see spent its
@@ -17,6 +19,30 @@ only by host tests:
 
 This fixture produces each spend on hardware, from the Linux side, without taking the PCIe link
 or PERSTn down, and shows whether the RP1 wait re-arms there.
+
+## Result (HW · 2026-12-10)
+
+**What passed:** with the image of this tree, 100 rounds per scenario, every round had its ticket
+spent by the hook, woke on the real publication (`published_rang=1`, `ok`) and had no `INVALID`
+or `HOOK_NOT_SPENT` round:
+
+| Scenario | Woken | Elapsed, from just before `READY` |
+| --- | --- | --- |
+| 1: `RingRx::wait` | 100 of 100 | 21196 to 21205 µs |
+| 2: `wait_any`, receive ticket | 100 of 100 | 21138 to 21144 µs |
+| 3: `wait_any`, reply-credit ticket | 100 of 100 | 22162 to 22170 µs |
+
+Each control, built at the main commit before its fix (8b50c957, 57f54acc, 383dbdfe) and run in
+its own cold boot with the same driver, slept to its 1 s deadline in 100 of 100 rounds with
+`NotifyLost` (1000005 to 1000009 µs), and its real publication never rang (`published_rang=0`):
+`REPRODUCED` for all three. So on this hardware the re-arm is what wakes each fixed wait. Both
+cores stayed `Running` in every boot, and UART0 showed only the startup line.
+
+**What it does not show:** the limits below still hold. `READY` and the settle do not show that
+proc1 slept in WFE when the spend landed; in scenarios 2 and 3 a spend before the wait's first
+probe cannot be told from one during the wait; the PASS covers the image of this tree, and the
+comparison rests on each control's `REPRODUCED`. Nor does it show a spend from product code, the
+overwrite mid-wrap spend, or a lost session (see the last section).
 
 ## What runs
 

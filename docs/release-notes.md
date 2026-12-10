@@ -63,7 +63,8 @@ STATIC
   (protocol.md §2.3). Host test over every interleaving of two pushes across the wrap with
   every load of one `pop`, retries included, from logical tail 0; not produced on hardware.
 
-- **STATIC; HW · 2026-12-09 for the gates, the round trip and the Linux re-arm.** Fix: an IRQ
+- **STATIC; HW · 2026-12-09 for the gates, the round trip and the Linux re-arm; HW · 2026-12-10
+  for RP1's `RingRx::wait` re-arm.** Fix: an IRQ
   receive wait could sleep to its deadline with data waiting. A publication whose data the waiter did not see (RP1's `send_slice(&[])` or `flush()` on an
   empty ring, or an overwrite `head` read mid-wrap) spent the waiter's ticket, and the next
   publication sent no pulse. Linux's `WaitSet` (and so every IRQ `wait`/`recv`) and RP1's
@@ -83,8 +84,12 @@ STATIC
   from main (HW · 2026-12-09). The Linux-side re-arm was observed on hardware with an empty
   wake forced by a lab hook (`lab/ticket-rearm`, HW · 2026-12-09): the fixed reader returned in
   about 20 ms in 100 of 100 rounds, and the reader before the fix slept to its 1 s deadline in
-  100 of 100. A spent ticket produced by product code (including the overwrite `head` read
-  mid-wrap) and RP1's `wait()` re-arm were not produced on hardware and rest on the host tests.
+  100 of 100. RP1's `RingRx::wait` re-arm was observed on hardware with a receive ticket spent
+  by a Linux lab hook (`lab/unobserved-hw` scenario 1, HW · 2026-12-10): the fixed wait woke on
+  the real publication in 100 of 100 rounds, about 21 ms after it started, and the wait before
+  the fix slept to its 1 s deadline with `NotifyLost` in 100 of 100. A spent ticket produced by
+  product code (including the overwrite `head` read mid-wrap) and RP1's `RingTx::wait_writable`
+  re-arm were not produced on hardware and rest on the host tests.
 
 - **STATIC.** Fix: RP1's IRQ `send`, `send_slice` and `flush` returned success when the
   notification step found the session gone (PERSTn took the window after the entry check).
@@ -103,14 +108,18 @@ STATIC
   and a pulse that had failed earlier was still retried. It now returns `LinkLost` and pulses
   nothing (host test; not produced on hardware).
 
-- **STATIC.** Fix: RP1's `wait_any` kept a reply credit ticket that Linux had spent on a credit
-  for space RP1 had not seen (the reply ring filled again first). Linux's next credit then sent
-  no doorbell, so the wait slept to its final scan and returned `NotifyLost` with space free.
+- **STATIC; HW · 2026-12-10 for both re-arms.** Fix: RP1's `wait_any` kept a reply credit
+  ticket that Linux had spent on a credit for space RP1 had not seen (the reply ring filled
+  again first). Linux's next credit then sent no doorbell, so the wait slept to its final scan and returned `NotifyLost` with space free.
   Like the receive ticket, an armed credit ticket found spent is now re-armed and the service
   looked at again. Both checks also run on `wait_any`'s first probe, not only after a new
   doorbell event or at the deadline: a drain that took the data before the wait may have left
-  a ticket spent whose doorbell was counted already. Host test reproduces the credit case; not
-  produced on hardware.
+  a ticket spent whose doorbell was counted already. Host test reproduces the credit case.
+  Both re-arms were observed on hardware with the ticket spent by a Linux lab hook
+  (`lab/unobserved-hw` scenarios 2 and 3, HW · 2026-12-10): the fixed `wait_any` woke on the real
+  publication in 100 of 100 rounds each, about 21 and 22 ms after it started, and the wait
+  before each fix slept to its 1 s deadline with `NotifyLost` in 100 of 100. A spend from
+  product code (scenario 3's late credit within one Linux pop) was not produced on hardware.
 
 - **STATIC.** Behavior change in the generated `open` / `open_until`: an IRQ receive
   endpoint's first arm already failed the open when its session check found the window lost;

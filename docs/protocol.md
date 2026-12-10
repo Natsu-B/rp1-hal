@@ -295,6 +295,8 @@ Linux は BAR1 の SET で対象コアの `PROCn_INTF` force を立てる。
    条件が ready でないのに seq が現在の arm に等しい（データを見ずに ticket が使われた: 空のバッチや
    `flush`、wrap 途中の overwrite の head）なら、次の奇数を arm し直して条件をもう一度確認してから眠る。
    そうしないと、通知側は次の commit でも同じ seq を見て pulse しない（STATIC、ホスト試験）。
+   lab の hook で ticket を使わせた場合の再 arm は実機でも確かめた: Linux の待ち（HW · 2026-12-09、`lab/ticket-rearm`）、
+   RP1 の `RingRx::wait` と `wait_any` の受信・返信 credit（HW · 2026-12-10、`lab/unobserved-hw`）。
    通知側は seq を commit してから pulse するので、使われた seq は count・イベントより先に見えうるが後には
    ならない。そこでこの確認（使われた ticket の検査）は、条件が ready でない走査のうち、新しい起床
    （Linux は IRQ count、RP1 はドアベルのイベント。RP1 では arm 直後の最初の probe でもありうる）を
