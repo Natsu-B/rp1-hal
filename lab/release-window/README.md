@@ -1,9 +1,11 @@
 # release-window
 
-**Status: both images PASS on hardware (HW 2026-12-12, one cold boot each); see "Hardware
-runs" and the [evidence](../../docs/evidence/release-window.md).** This file fixed the recorder, the rows, the numeric criteria and the outcome rules
-before any data was taken; the changes made after the first runs are recorded in "Hardware
-runs" with their reasons. A criterion changes only through a reviewed change record, and a FAIL
+**Status (HW 2026-12-12, one cold boot per image and run):** both images PASS at the bytes
+of the third run; at the bytes of the current runtime `fast` PASS and `slow` UNDECIDED (one row
+hit the recorder's stop limit). See "Hardware runs" and the
+[evidence](../../docs/evidence/release-window.md). This file fixed the recorder, the rows, the
+numeric criteria and the outcome rules before any data was taken; the changes made after the
+first runs are recorded in "Hardware runs" with their reasons. A criterion changes only through a reviewed change record, and a FAIL
 stays a FAIL. Evidence labels: HW, STATIC (read from the code), DOC (datasheet or databook),
 HYP (assumed).
 
@@ -41,7 +43,7 @@ ages since IDLE, the counter phases covered, this image's period and load. Per i
 
 ## Hardware runs
 
-Three runs, each one cold boot per image, on the bench below, judged by `verify.py`.
+Four runs, each one cold boot per image, on the bench below, judged by `verify.py`.
 
 1. **First run.** Both images ran clean to `RWIN_END` (no FAIL, no INVALID), but every release
    and control row was UNDECIDED. The captures were right: EN rose and fell on GPIO23 exactly
@@ -63,8 +65,17 @@ Three runs, each one cold boot per image, on the bench below, judged by `verify.
    - `slow`: 40 release and 5 control rows PASS, ages 7,468–8,130 µs; coverage met with every
      φ_I bin holding 3–6 counted rows.
 
-The images built by a later commit differ in size (the runtime changes with the workspace);
-the claim below holds for the images as run, and a re-run at the merged commit repeats both.
+4. **At the bytes of the newer runtime** (the same lab code, rebuilt on a runtime that grew the
+   images by 144 B; the start pair's `start_cycles` echo removed to fit): `fast` PASS
+   (start bracket 786 cycles on every row). `slow` UNDECIDED: 39 release and 5 control rows
+   PASS and coverage met, but one release row's SM0 stream hit the stop limit (What stays
+   open) and was untrusted, which makes the image UNDECIDED by rule. Its start bracket was
+   798 cycles on every row (measured; the 12 cycles over `fast` are INFERRED to come from
+   where the bracket's code lies in shared SRAM, as `slow` now fills it exactly).
+
+The PASS of the third run holds for the images as run. At the newer runtime's bytes the `slow`
+image has not passed; a re-run is a new run and does not turn that run's UNDECIDED into a
+PASS.
 
 ## Bench and preflight
 
@@ -266,8 +277,9 @@ the last row record's sample:
   possible by stop.hi; a later one is an impossible chronology, INVALID;
 - **lower:** t_last ≥ T_need, else the stream's evidence ends at t_last (a coverage loss);
 - **no dropped word:** stop.hi − t_last < H_b. With pins forced low a heartbeat comes every
-  H_b, so a dropped heartbeat fails this; a stop just before a due heartbeat can be rejected
-  too.
+  H_b, so a dropped heartbeat fails this. A stop just before a due heartbeat fails it too: the
+  capture cannot tell a heartbeat that was due inside the stop bracket and not yet pushed from
+  one lost in the tail (the stop limit under "What stays open").
 
 A stream that fails the third rule, stalled, stopped at a record PC, or whose completion or
 reclaim was not confirmed is **untrusted**: it yields no FAIL and no PASS. A trusted stream that
@@ -680,6 +692,15 @@ Each row uses two offers ≥ 1 s apart: about 1.3 s, then prints about 22 kB (st
 
 ## What stays open
 
+- **The stop limit of the recorder.** The tail rule (A3, "no dropped word") cannot tell a
+  heartbeat that fell due inside the stop bracket, not yet pushed when the SM stopped, from
+  one heartbeat lost after the stream's last edge. The window is at most about 2,700 cycles
+  (the stop bracket after SM0's stop plus the start bracket) of H_b = 2,097,156: about 0.13 %
+  per stream (less for SM1), so on the order of one UNDECIDED row in every several `slow`
+  runs. Such a row is untrusted and makes the image UNDECIDED by rule; there is no evidence of
+  a lost word (a lost word before the last edge would misplace the check pulses by H_b, and
+  `push block` never drops). Removing the ambiguity needs a stop record (each SM's X pushed
+  after the stop, giving the exact stop sample); not built.
 - **A trip colliding with a release** (§5 "trip と release の同時"; m4 counted at the pads) is
   a later lab. It needs: a coherent proc0 watch whose consecutive observations use guarded
   stamps and read ICSR.PENDSTSET, so that exactly one monitor ISR between two observations is

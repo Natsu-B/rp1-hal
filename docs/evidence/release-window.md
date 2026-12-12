@@ -11,19 +11,38 @@ build or host tests), **DOC** (specification) and **HYP** (inferred, not measure
 
 | Claim | Class | Date |
 |---|---|---|
-| `slow` (period 3.7 ms): 40 releases at 7,468–8,130 µs after IDLE, with IDLE's counter phase covering every tenth of the period (3–6 counted rows per tenth), showed no stale-width or other high on GPIO12 longer than the 140 ns pad aperture, from the last pre-trip pulse to the first new command | HW | 2026-12-12 |
-| `fast` (period 50 µs): 60 releases at 5,093–5,120 µs after IDLE showed the same; the counter phases are reported, not resolved, so `fast` makes no phase-coverage claim | HW | 2026-12-12 |
+| Pre-rebase images: `slow` (period 3.7 ms): 40 releases at 7,468–8,130 µs after IDLE, with IDLE's counter phase covering every tenth of the period (3–6 counted rows per tenth), showed no stale-width or other high on GPIO12 longer than the 140 ns pad aperture, from the last pre-trip pulse to the first new command | HW | 2026-12-12 |
+| Pre-rebase images: `fast` (period 50 µs): 60 releases at 5,093–5,120 µs after IDLE showed the same; the counter phases are reported, not resolved, so `fast` makes no phase-coverage claim | HW | 2026-12-12 |
 | The detector on the same path, after a release on every control row (10 `fast`, 5 `slow`): every slot held its stale-width pulse and its 100-tick pulse at the right width and period, and no high followed the zero command; 10-tick pulses (200 ns) were recorded in 14–15 of 16 periods and 2-tick pulses in none (reported, not judged) | HW | 2026-12-12 |
 | EN, recorded on GPIO23: on every row exactly one rise between the prepared call and the cleanup, and its fall inside the cleanup bracket (R3) | HW | 2026-12-12 |
 | The two recorders leave their start gate in the same cycle | DOC premise; per row HW only that both were held and both left | 2026-12-12 |
+| At the newer runtime's bytes: `fast` PASS; `slow` UNDECIDED, one row untrusted by the stop limit below, all other rows PASS and coverage met | HW | 2026-12-12 |
 | Pulses shorter than the aperture, trip-release collisions, other periods, duties, blocks or loads | not measured | — |
 
 **HW · 2026-12-12, one cold boot per image, CM5 Lite, images built from the lab's pre-merge
 revision `c41fe21f`.** Both `RWIN_RESULT` lines were PASS: every preflight, release, control and
 final row passed, and no row was FAIL, UNDECIDED, INVALID or NOT_RUN. The start gate held on
 every row, with a 786-cycle start bracket. The two earlier runs of the lab and what changed
-after them are in the lab README ("Hardware runs"). The merged images differ in size from the
-ones run (the runtime changed in between); the bench repeats both images at the merged commit.
+after them are in the lab README ("Hardware runs").
+
+**HW · 2026-12-12, one cold boot per image, the same lab code rebuilt on a newer runtime** (the
+images grew by 144 B; the start pair's `start_cycles` echo was removed to fit). `fast` PASS
+with a 786-cycle start bracket on every row. `slow` UNDECIDED: 39 release and 5 control rows
+PASS and coverage met, but one release row hit the stop limit below and is untrusted, which
+makes the image UNDECIDED by rule; a re-run would be a new run, not a PASS for this one. Its
+start bracket measured 798 cycles on every row; the 12 cycles over `fast` are INFERRED to come
+from where the bracket's code lies in shared SRAM (`slow` fills it exactly).
+
+## Known recorder limit: the stop
+
+The tail rule (no heartbeat may be missing before the stop) cannot tell a heartbeat that fell
+due inside the stop bracket, not yet pushed when the state machine stopped, from one heartbeat
+lost after the stream's last edge. The window is at most about 2,700 cycles of the 2,097,156-
+cycle heartbeat interval: about 0.13 % per stream, so on the order of one UNDECIDED row in
+every several `slow` runs (HW: one row in about 800 streams so far). Nothing shows a lost word:
+the recorder's `push block` never drops, and a loss before the last edge would misplace the
+check pulses by a heartbeat interval. A stop record (each state machine's countdown pushed
+after the stop) would remove the ambiguity; it is not built.
 
 ## Product observations
 

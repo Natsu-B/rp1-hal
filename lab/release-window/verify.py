@@ -596,7 +596,10 @@ def capture(j, clock, t_need):
         elif not end[f"done{sm}"]:
             span, why = None, "fill completion not observed in time"
         elif clock.pio("stop_hi")[1] - t_last >= HB:
-            span, why = None, "last record a heartbeat early (a dropped word)"
+            # A sound detector of one lost word, but it cannot tell a heartbeat due inside the
+            # stop bracket (not yet pushed when the SM stopped) from one lost in the tail.
+            span, why = None, ("cannot exclude a dropped word: the next heartbeat was due "
+                               "inside the stop bracket")
         elif not sentinel:
             why = "overlength: no sentinel"
         elif t_last < t_need:
