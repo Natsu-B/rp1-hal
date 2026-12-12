@@ -1,7 +1,7 @@
 # release-window
 
 **Status: both images PASS on hardware (HW 2026-12-12, one cold boot each); see "Hardware
-runs".** This file fixed the recorder, the rows, the numeric criteria and the outcome rules
+runs" and the [evidence](../../docs/evidence/release-window.md).** This file fixed the recorder, the rows, the numeric criteria and the outcome rules
 before any data was taken; the changes made after the first runs are recorded in "Hardware
 runs" with their reasons. A criterion changes only through a reviewed change record, and a FAIL
 stays a FAIL. Evidence labels: HW, STATIC (read from the code), DOC (datasheet or databook),
