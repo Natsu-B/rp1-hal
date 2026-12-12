@@ -10,7 +10,7 @@ completes its store before its TIMER read). The properties checked:
 2. Cleanup: if proc0 serves the cleanup (its trip ends the stimulus) at or after the armed
    deadline, `fired` is published before the result, so the owner abandons the row.
 
-The pre-a282 code is modelled alongside and shown to lose an expiry in both cases.
+The earlier code is modelled alongside and shown to lose an expiry in both cases.
 """
 
 import itertools
@@ -21,12 +21,12 @@ OLD, NEW = 100, 1000
 
 def move(store_at, monitor_checks, fixed=True):
     """The owner replaces OLD by NEW, its store visible from `store_at`. Returns whether the
-    row is abandoned. Owner: fixed = store, DSB, TIMER read (store_at); pre-a282 = TIMER read
+    row is abandoned. Owner: fixed = store, DSB, TIMER read (store_at); earlier = TIMER read
     (store_at - 1), then store. proc0 compares the deadline it loads at each check instant."""
     owner_now = store_at if fixed else store_at - 1
     owner_abandons = owner_now >= OLD
     if not fixed and owner_abandons:
-        return True  # pre-a282: returned before the store
+        return True  # earlier: returned before the store
     fired = any(t >= (OLD if t < store_at else NEW) for t in monitor_checks)
     return owner_abandons or fired
 
