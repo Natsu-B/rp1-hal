@@ -23,9 +23,10 @@ impl<T: Message> Block<T> {
         if !aligned(base) || len < block_size(size_of::<T>()) {
             return Err(Error::Layout);
         }
+        // `seq` is the writer's copy, reloaded by every `begin_write`.
         Ok(Self {
             base,
-            seq: unsafe { ld(base, 0) } & !1,
+            seq: 0,
             _t: PhantomData,
         })
     }
