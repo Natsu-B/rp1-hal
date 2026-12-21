@@ -184,6 +184,7 @@ Only the target role exposes the event and FIFO methods. Use
 `bus.blocking(&mut timer).next_event_until(end)` with the managed IRQ and
 same-core wait timer. A deadline that has already elapsed returns `Timeout`
 before the event stream is stepped, so no pending read is answered with filler.
+Once the wait has started, an event that arrives before the deadline wins over `Timeout`.
 Timer refusals arrive as `TargetError::Wait(timer::Error)`; `TargetError::Bus`
 carries controller faults only. To
 switch roles, quiesce the bus, call `free_polling_until` (or free the

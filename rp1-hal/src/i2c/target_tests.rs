@@ -722,6 +722,84 @@ fn an_elapsed_deadline_steps_no_event_and_answers_no_read() {
 }
 
 #[test]
+fn an_event_that_beats_the_deadline_wins_over_timeout() {
+    let (mut target, mut io) = model(CONFIG);
+    let end = Deadline::after_ticks(Instant::from_ticks(0), 10).unwrap();
+    // The event lands just before the deadline; the wait returns once it has passed.
+    let result = run_events(&mut target, &mut io, end, |io, _| {
+        assert!(io.start(0x2d, false, true, false));
+        io.instant = 10;
+        Ok(())
+    });
+    assert_eq!(result, Ok(Event::Start));
+}
+
+#[test]
+fn a_wait_that_ends_at_the_deadline_without_an_event_times_out() {
+    let (mut target, mut io) = model(CONFIG);
+    let end = Deadline::after_ticks(Instant::from_ticks(0), 10).unwrap();
+    let mut waits = 0;
+    let result = run_events(&mut target, &mut io, end, |io, _| {
+        waits += 1;
+        io.instant = 10;
+        Ok(())
+    });
+    assert_eq!((result, waits), (Err(TargetError::Timeout), 1));
+}
+
+#[test]
+fn a_read_latched_before_a_wait_that_times_out_is_reported_without_filler() {
+    let (mut target, mut io) = model(CONFIG);
+    let end = Deadline::after_ticks(Instant::from_ticks(0), 10).unwrap();
+    // The wait finds its deadline already passed and refuses before probing.
+    let result = run_events(&mut target, &mut io, end, |io, _| {
+        assert!(io.start(0x2d, false, true, false));
+        io.instant = 10;
+        Err(Error::Timeout)
+    });
+    assert_eq!(result, Ok(Event::Start));
+    let end = Deadline::after_ticks(Instant::from_ticks(10), 10).unwrap();
+    assert_eq!(
+        run_events(&mut target, &mut io, end, |_, _| panic!("waited")),
+        Ok(Event::TransferRead)
+    );
+    assert!(io.tx.is_empty() && io.wire.is_empty());
+}
+
+#[test]
+fn a_wait_that_times_out_without_an_event_times_out_after_one_wait() {
+    let (mut target, mut io) = model(CONFIG);
+    let end = Deadline::after_ticks(Instant::from_ticks(0), 10).unwrap();
+    let mut waits = 0;
+    let result = run_events(&mut target, &mut io, end, |io, _| {
+        waits += 1;
+        io.instant = 10;
+        Err(Error::Timeout)
+    });
+    assert_eq!((result, waits), (Err(TargetError::Timeout), 1));
+}
+
+#[test]
+fn an_irq_refusal_from_the_wait_leaves_the_event_for_the_next_call() {
+    let (mut target, mut io) = model(CONFIG);
+    let end = Deadline::after_ticks(Instant::from_ticks(0), 10).unwrap();
+    let result = run_events(&mut target, &mut io, end, |io, _| {
+        assert!(io.start(0x2d, false, true, false));
+        Err(Error::Wait(timer::Error::IrqUnavailable))
+    });
+    assert_eq!(result, Err(TargetError::Wait(timer::Error::IrqUnavailable)));
+    assert_eq!(
+        run_events(&mut target, &mut io, end, |_, _| panic!("waited")),
+        Ok(Event::Start)
+    );
+    assert_eq!(
+        run_events(&mut target, &mut io, end, |_, _| panic!("waited")),
+        Ok(Event::TransferRead)
+    );
+    assert!(io.tx.is_empty() && io.wire.is_empty());
+}
+
+#[test]
 fn timer_refusals_are_wait_errors_not_bus_faults() {
     assert_eq!(
         TargetError::from(timer::Error::Masked),

@@ -495,20 +495,28 @@ impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Target, I> {
     }
 }
 
-/// The deadline is checked before every step: a step can answer a pending read with
-/// [`TARGET_FILLER`] and consume an event, so an elapsed deadline steps nothing.
+/// A deadline that has elapsed at entry steps nothing: the first step can answer a pending
+/// read with [`TARGET_FILLER`]. Later steps cannot, so the time is read before each of them
+/// and an event that beat the deadline wins over `Timeout`.
 fn run_events<R: Io>(
     role: &mut Target,
     io: &mut R,
     end: Deadline,
     mut wait: impl FnMut(&mut R, Deadline) -> Result<(), Error>,
 ) -> Result<Event, TargetError> {
+    end.check(io.instant())?;
+    let mut expired = Ok(());
     loop {
-        end.check(io.instant())?;
         if let Some(event) = role.step(io)? {
             return Ok(event);
         }
-        wait(io, end)?;
+        expired?;
+        match wait(io, end) {
+            // The wait refuses a deadline that passed before it could probe: step once more.
+            Err(Error::Timeout) => return role.step(io)?.ok_or(TargetError::Timeout),
+            result => result?,
+        }
+        expired = end.check(io.instant());
     }
 }
 
