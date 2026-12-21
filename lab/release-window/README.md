@@ -46,9 +46,9 @@ ages since IDLE, the counter phases covered, this image's period and load. Per i
 Four runs, each one cold boot per image, on the bench below, judged by `verify.py`.
 
 1. **First run.** Both images ran clean to `RWIN_END` (no FAIL, no INVALID), but every release
-   and control row was UNDECIDED. The captures were right: EN rose and fell on GPIO23 exactly
-   at A_ref's and A_rel's brackets, and the PWM loopback showed the reference pulses. The
-   start bracket was the cause: stamped around `SyncStart`, it measured 26.8 µs
+   and control row was UNDECIDED. The captures were right: EN rose and fell on GPIO23
+   consistent with the outer brackets of A_ref and A_rel, and the PWM loopback showed the
+   reference pulses. The start bracket was the cause: stamped around `SyncStart`, it measured 26.8 µs
    (5,336–5,366 cycles; the call checks the clocks and enables the outputs before its CTRL
    write), wider than the 2,445-cycle reference-trip bracket, so no inner bound could hold.
    Fix: the start gate (The recorder).
