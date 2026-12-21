@@ -798,7 +798,10 @@ impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Controller, I> {
             }
             Err(error) => Err(error),
         };
-        io.write(MASK, mask);
+        // A poisoned controller may hold latched sources; recovery comes before a handler.
+        if matches!(self.state, State::Ready) {
+            io.write(MASK, mask);
+        }
         result
     }
 
@@ -855,7 +858,8 @@ impl<const N: u8, P: CompletePins<N>> I2c<N, P> {
     /// Unmasks the [`intr`](crate::pac::dw_i2c::intr) bits in `mask` and opens the RP1 wrapper
     /// that routes the controller interrupt to the cores; the NVIC line comes from the generated
     /// `irq` resources. Polling transactions mask every interrupt while they run and restore
-    /// the mask afterwards.
+    /// the mask afterwards, unless the controller then needs [`Self::try_recover`]: enable
+    /// the interrupts again after recovery.
     pub fn enable_interrupt(&mut self, mask: u32) {
         if matches!(self.state, State::Ready) {
             enable_interrupt(&mut self.io(), mask);
@@ -1706,6 +1710,12 @@ mod tests {
         let ops = &mut [Operation::Write(&[1])];
         run(&mut m, &mut i2c, 0x2d, ops).unwrap();
         assert_eq!(m.interrupt_writes, [(MASK, 0), (MASK, STOP_DET | TX_ABRT)]);
+
+        // A poisoned controller keeps them masked until recovery.
+        m.interrupt_writes.clear();
+        m.stalled = true;
+        assert_eq!(run(&mut m, &mut i2c, 0x2d, ops), Err(Error::Timeout));
+        assert_eq!(m.interrupt_writes, [(MASK, 0)]);
     }
 
     #[test]
