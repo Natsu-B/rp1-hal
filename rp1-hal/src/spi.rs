@@ -1272,17 +1272,18 @@ impl<const N: u8, P: CompletePins<N>, I> Polling<'_, N, P, I> {
     /// Poll for physical wire idle under the supplied deadline. An elapsed deadline returns
     /// [`Error::Timeout`] before the first probe.
     pub fn flush_until(&mut self, end: Deadline) -> Result<(), Error> {
-        self.check_flush(end)?;
-        self.flush_admitted(end)
+        self.flush_with(Some(end))
     }
 
-    fn check_flush(&self, end: Deadline) -> Result<(), Error> {
+    /// `None` takes the configured timeout, after the state and context checks.
+    fn flush_with(&mut self, end: Option<Deadline>) -> Result<(), Error> {
         self.spi.check_state(u8::MAX)?;
         poll_context()?;
+        let end = end.map_or_else(|| default_deadline(self.config), Ok)?;
         admit_polled(end, Timer::new().now(), || {
             admit(&mut self.spi.io(), &self.spi.clocks)
-        })
-        .map(drop)
+        })?;
+        self.flush_admitted(end)
     }
 
     fn flush_admitted(&mut self, end: Deadline) -> Result<(), Error> {
@@ -1456,7 +1457,7 @@ macro_rules! spi_bus {
                 self.exchange_in_place(ok, words)
             }
             fn flush(&mut self) -> Result<(), Error> {
-                self.flush_until(default_deadline(self.config)?)
+                self.flush_with(None)
             }
         }
     };
@@ -1824,6 +1825,12 @@ mod tests {
         assert_eq!(bus.interrupt_status(), 0);
         assert_eq!(bus.polling().write(&[0u8]), Err(Error::Busy));
         assert_eq!(bus.polling().set_frequency(2.MHz()), Err(Error::Busy));
+        // The state is refused before a zero configured timeout.
+        let zero = WaitConfig::new().default_timeout(Duration::from_ticks(0));
+        assert_eq!(
+            SpiBus::<u8>::flush(&mut bus.polling().with_wait_config(zero)),
+            Err(Error::Busy)
+        );
 
         model.stalled = false;
         assert_eq!(bus.cancel_with(&mut model), Ok(()));

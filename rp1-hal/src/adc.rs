@@ -321,6 +321,8 @@ fn poll_read(
     end: Deadline,
     mut now_32: impl FnMut() -> u32,
 ) -> Result<u16, Error> {
+    // A conversion in flight or a recovery is refused before the deadline.
+    state.idle()?;
     end.check(start)?;
     let budget = (end.instant().ticks() - start.ticks()) as u32;
     let start_lo = start.ticks() as u32;

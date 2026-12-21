@@ -50,6 +50,13 @@ STATIC
   `__rp1_reset0` and proc1's must be `__rp1_reset1`, both in the loaded `.boot` section. Before,
   any decoded function passed, e.g. an ISRAM handler, which a cold boot would enter before
   startup copies ISRAM. Images built by `cargo rp1 build` are unchanged and pass. Host tests.
+- **STATIC.** Fix: admission refusals come before the deadline check, as the wait-mode rules
+  say, in four more places: UART polling `read_until` on a resetting UART (`Busy`), I²C
+  embedded-hal `transaction` on both adaptors and SPI embedded-hal `flush` with a configured
+  timeout that is refused (context, state and address refusals first), and ADC `read_until`
+  in both modes on a converting or recovering ADC (`Busy` / `Recovering`). Before, an elapsed
+  or refused deadline returned `Timeout` there. Host tests.
+
 - **STATIC.** Fix: an I²C polling transaction on a controller with raw interrupts enabled
   (`custom_i2cN_handler`) restores the interrupt mask only when the controller is ready again
   (success, or a NACK whose stop was confirmed). After a timeout, another fault, or a NACK whose

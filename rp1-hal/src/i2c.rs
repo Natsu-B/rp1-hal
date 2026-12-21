@@ -761,7 +761,7 @@ impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Controller, I> {
         config: WaitConfig,
     ) -> Result<(), Error> {
         poll_context()?;
-        self.poll_transaction_with(&mut self.io(), address, ops, default_deadline(config)?)
+        self.poll_transaction_with(&mut self.io(), address, ops, default_deadline(config))
     }
 
     fn poll_transaction_with(
@@ -769,9 +769,9 @@ impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Controller, I> {
         io: &mut impl Io,
         address: u8,
         ops: &mut [Operation<'_>],
-        end: Deadline,
+        end: Result<Deadline, Error>,
     ) -> Result<(), Error> {
-        admit(io, &self.clocks, self.state, address, end)?;
+        let end = admit(io, &self.clocks, self.state, address, end)?;
         let cursor = scan_ops(io, ops, end)?;
         if cursor.last.is_none() {
             return Ok(());
@@ -814,7 +814,7 @@ impl<const N: u8, P: CompletePins<N>, I> I2c<N, P, Controller, I> {
         ops: &'a mut [Operation<'buf>],
         end: Deadline,
     ) -> Result<Transfer<'a, 'buf, N, P, I>, Error> {
-        admit(&mut self.io(), &self.clocks, self.state, address.0, end)?;
+        admit(&mut self.io(), &self.clocks, self.state, address.0, Ok(end))?;
         let cursor = Cursor::new(ops.len());
         Ok(Transfer {
             bus: self,
@@ -973,7 +973,7 @@ impl<const N: u8, P: CompletePins<N>, I> Polling<'_, N, P, I> {
     ) -> Result<(), Error> {
         poll_context()?;
         self.bus
-            .poll_transaction_with(&mut self.bus.io(), address.0, ops, end)
+            .poll_transaction_with(&mut self.bus.io(), address.0, ops, Ok(end))
     }
 
     /// Sets the bus speed in unmasked thread mode after confirming disable.
@@ -1145,23 +1145,25 @@ fn set_speed(
 }
 
 /// One transaction, one clock check. The SCL counts are for clk_sys, not clk_uart.
+/// `end` may be the refusal of a configured timeout: it is reported after the state checks.
 fn admit(
     io: &mut impl Io,
     clocks: &Clocks,
     state: State,
     address: u8,
-    end: Deadline,
-) -> Result<(), Error> {
+    end: Result<Deadline, Error>,
+) -> Result<Deadline, Error> {
     if matches!(state, State::Stopping) {
         return Err(Error::Busy);
     }
     Address7::new(address)?;
     state.ready()?;
+    let end = end?;
     end.check(io.instant())?;
     if !io.sys_current(clocks) {
         return Err(Error::Precondition);
     }
-    Ok(())
+    Ok(end)
 }
 
 fn begin(io: &mut impl Io, address: u8) -> Result<(), Error> {
@@ -1406,7 +1408,7 @@ mod tests {
         ops: &mut [Operation<'_>],
     ) -> Result<(), Error> {
         let end = Deadline::after_ticks(io.model_instant(), TIMEOUT_US).unwrap();
-        bus.poll_transaction_with(io, address, ops, end)
+        bus.poll_transaction_with(io, address, ops, Ok(end))
     }
 
     fn transfer(io: &mut Model, ops: &mut [Operation<'_>], depth: usize) -> Result<(), Error> {
@@ -1424,10 +1426,32 @@ mod tests {
         m.writes = 0;
         let end = Deadline::after_ticks(m.model_instant(), 0).unwrap();
         assert_eq!(
-            bus.poll_transaction_with(&mut m, 0x2d, &mut [Operation::Write(&[1])], end),
+            bus.poll_transaction_with(&mut m, 0x2d, &mut [Operation::Write(&[1])], Ok(end)),
             Err(Error::Timeout)
         );
         assert!(bus.state.ready().is_ok() && m.writes == 0 && m.commands.is_empty());
+    }
+
+    #[test]
+    fn a_refused_configured_timeout_comes_after_the_state_checks() {
+        let mut m = Model::new(2);
+        let mut bus = model_bus(&mut m);
+        let zero = WaitConfig::new().default_timeout(Duration::from_ticks(0));
+        let mut ops = [Operation::Write(&[1])];
+        for (state, address, expected) in [
+            (State::Ready, 0x80, Error::Invalid),
+            (State::Poisoned, 0x2d, Error::Precondition),
+            (State::Stopping, 0x2d, Error::Busy),
+            (State::Ready, 0x2d, Error::Timeout),
+        ] {
+            bus.state = state;
+            m.writes = 0;
+            assert_eq!(
+                bus.poll_transaction_with(&mut m, address, &mut ops, default_deadline(zero)),
+                Err(expected)
+            );
+            assert_eq!(m.writes, 0);
+        }
     }
 
     /// PLL_SYS / CLK_UART unchanged but clk_sys elsewhere fails before any

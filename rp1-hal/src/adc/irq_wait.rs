@@ -202,6 +202,8 @@ impl<const CORE: u8> Blocking<'_, CORE> {
     // Keep one-shot orchestration out of the interrupt path.
     #[inline(never)]
     fn read_with(&mut self, channel: u8, limit: Limit) -> Result<u16, Error> {
+        // A conversion in flight or a recovery is refused before the deadline.
+        self.adc.state.idle()?;
         let mut io = WaitIo {
             regs: Mmio,
             request: Some((&mut self.adc.state, channel)),

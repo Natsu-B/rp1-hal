@@ -242,7 +242,7 @@ impl<P: CompletePins<N>, const CORE: u8, const N: u8> Blocking<'_, N, P, CORE> {
         ops: &mut [Operation<'_>],
         end: Deadline,
     ) -> Result<(), Error> {
-        self.run(address.0, ops, end)
+        self.run(address.0, ops, Ok(end))
     }
 
     fn check_context(&mut self) -> Result<(), Error> {
@@ -250,10 +250,15 @@ impl<P: CompletePins<N>, const CORE: u8, const N: u8> Blocking<'_, N, P, CORE> {
         Ok(check_irq::<N, CORE>()?)
     }
 
-    fn run(&mut self, address: u8, ops: &mut [Operation<'_>], end: Deadline) -> Result<(), Error> {
+    fn run(
+        &mut self,
+        address: u8,
+        ops: &mut [Operation<'_>],
+        end: Result<Deadline, Error>,
+    ) -> Result<(), Error> {
         self.check_context()?;
         let mut io = self.bus.io();
-        admit(&mut io, &self.bus.clocks, self.bus.state, address, end)?;
+        let end = admit(&mut io, &self.bus.clocks, self.bus.state, address, end)?;
         let cursor = scan_ops(&mut io, ops, end)?;
         if cursor.last.is_none() {
             return Ok(());
@@ -294,7 +299,7 @@ impl<P: CompletePins<N>, const CORE: u8, const N: u8> embedded_hal::i2c::I2c
     for Blocking<'_, N, P, CORE>
 {
     fn transaction(&mut self, address: u8, ops: &mut [Operation<'_>]) -> Result<(), Error> {
-        self.run(address, ops, default_deadline(self.config)?)
+        self.run(address, ops, default_deadline(self.config))
     }
 }
 

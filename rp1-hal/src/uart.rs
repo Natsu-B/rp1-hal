@@ -1107,6 +1107,9 @@ impl<const N: u8, const PIN: u8, I> Polling<'_, Rx<N, PIN, I>> {
         let Some(first) = bytes.first_mut() else {
             return Ok(0);
         };
+        if self.0.state.resetting {
+            return Err(Error::Busy);
+        }
         *first = poll(end, || self.0.receive().transpose())??;
         Ok(1)
     }
@@ -1662,6 +1665,11 @@ mod tests {
         assert_eq!(tx.try_write_byte(0x41), Err(Error::Busy));
         assert_eq!(tx.try_flush(), Err(Error::Busy));
         assert_eq!(rx.try_read_byte(), Err(Error::Busy));
+        // The reset is refused before the deadline: this one has elapsed.
+        let elapsed = Deadline::at(crate::timer::Instant::from_ticks(0));
+        assert_eq!(tx.polling().write_until(&[0x41], elapsed), Err(Error::Busy));
+        assert_eq!(tx.polling().flush_until(elapsed), Err(Error::Busy));
+        assert_eq!(rx.polling().read_until(&mut [0], elapsed), Err(Error::Busy));
         io.reset_assert_stuck = false;
         assert!(Uart::join(tx, rx).try_free_with(&mut io, false).is_ok());
     }

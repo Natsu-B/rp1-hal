@@ -193,8 +193,14 @@ impl<P: CompletePins<N>, const CORE: u8, const N: u8> Blocking<'_, N, P, CORE> {
 
     /// Wait for TX FIFO empty and then physical wire idle.
     pub fn flush_until(&mut self, end: Deadline) -> Result<(), Error> {
+        self.flush_with(Some(end))
+    }
+
+    /// `None` takes the configured timeout, after the state and context checks.
+    fn flush_with(&mut self, end: Option<Deadline>) -> Result<(), Error> {
         self.spi.check_state(u8::MAX)?;
         self.check_context()?;
+        let end = end.map_or_else(|| default_deadline(self.config), Ok)?;
         end.check(Timer::new().now())?;
         admit(&mut self.spi.io(), &self.spi.clocks)?;
         self.flush_admitted(end)

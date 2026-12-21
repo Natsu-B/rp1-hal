@@ -238,3 +238,20 @@ fn polling_read_refuses_an_elapsed_deadline_before_preparing() {
         "an admitted read drains the stale word"
     );
 }
+
+#[test]
+fn polling_read_refuses_a_busy_or_recovering_adc_before_the_deadline() {
+    let mut io = FakeAdc::default();
+    let start = timer::Instant::from_ticks(40);
+    let end = Deadline::after_ticks(start, 0).unwrap();
+    for (mut state, expected) in [
+        (State::Converting(4), Error::Busy),
+        (State::Recovering, Error::Recovering),
+    ] {
+        assert_eq!(
+            poll_read(&mut state, &mut io, 4, start, end, || 40),
+            Err(expected)
+        );
+    }
+    assert_eq!((io.starts, io.fifo_reads), (0, 0));
+}
