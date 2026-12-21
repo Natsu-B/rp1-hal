@@ -247,9 +247,11 @@ impl<const IRQ: u8, P: LinePriority> Line<IRQ, P> {
         nvic.enable(IRQ);
     }
 
-    /// Disable delivery on this core without clearing its pending state.
+    /// Disable delivery on this core without clearing its pending state. No new entry of the
+    /// handler starts after this returns; one already running, or preempted, still finishes.
     pub fn disable(&mut self) {
         Nvic(Hardware).disable(IRQ);
+        sync_disable();
     }
 
     /// Whether this core's NVIC line is enabled.
@@ -305,6 +307,7 @@ impl OwnedLine {
 
     pub fn disable(&mut self) {
         Hardware.write(ICER + self.bank_offset, self.bit.get());
+        sync_disable();
     }
 
     #[doc(hidden)]
@@ -500,6 +503,14 @@ pub fn __with_events_on_pending<T>(wait: impl FnOnce() -> T) -> T {
         }
     };
     wait()
+}
+
+/// An ICER write can still let a pending entry in for a few instructions; the ARMv7-M rule
+/// for not taking it after the write is DSB then ISB.
+#[inline(always)]
+fn sync_disable() {
+    #[cfg(all(target_arch = "arm", target_os = "none"))]
+    crate::cpu::sync();
 }
 
 const ISER: usize = 0xe000_e100;

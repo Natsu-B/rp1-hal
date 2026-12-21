@@ -50,6 +50,13 @@ STATIC
   `__rp1_reset0` and proc1's must be `__rp1_reset1`, both in the loaded `.boot` section. Before,
   any decoded function passed, e.g. an ISRAM handler, which a cold boot would enter before
   startup copies ISRAM. Images built by `cargo rp1 build` are unchanged and pass. Host tests.
+- **STATIC.** Fix: `interrupt::Line::disable` ends with DSB and ISB, so no new entry of the
+  line's handler starts after `disable` returns (the documented order "disable and unpend the
+  separately owned line first" before a driver release now holds on every ARMv7-M core).
+  `disable` does not unpend the line and does not stop a handler that is already running,
+  including one preempted by the handler that disables its line. Costs two instructions per
+  call; the DMA line mask on a stuck channel uses the same sequence.
+
 - **STATIC.** Fix: SPI polling `set_frequency`, `set_mode`, `set_frame_bits` and
   `set_loopback` wait for wire idle under the adaptor's `WaitConfig` timeout, as the blocking
   adaptor does; before, they always waited up to 100 ms. Host test.

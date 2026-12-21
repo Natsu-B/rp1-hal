@@ -66,7 +66,6 @@ impl SlotLine {
 
     pub(crate) fn disable(&mut self) {
         self.0.disable();
-        rp1_proto::barrier();
     }
 }
 
