@@ -23,8 +23,7 @@ fn enable(file: &File) -> std::io::Result<()> {
         }
     }
 }
-/// Physical address of `rp1:doorbell`: RP1 `IO_BANK0`, one 16 KiB page.
-const DOORBELL_PHYS: u64 = 0x1f_000d_0000;
+/// `rp1:doorbell` (`rp1_proto::DOORBELL_PHYS`) is one 16 KiB page.
 const DOORBELL_LEN: usize = 0x4000;
 /// `PROC0_INTF` through the page's SET alias (+0x2000); `PROC1_INTF` is 0xc further.
 const INTF_SET: usize = 0x2108;
@@ -48,7 +47,7 @@ impl Doorbell {
         }
         let page = Mapping::open(
             &format!("rp1:{}", uio::DOORBELL),
-            DOORBELL_PHYS,
+            rp1_proto::DOORBELL_PHYS,
             DOORBELL_LEN,
             Access::Shared,
         )?;

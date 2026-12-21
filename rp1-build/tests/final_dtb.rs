@@ -316,6 +316,51 @@ fn clean_lab_profile_passes() {
     );
 }
 
+/// A second enabled node with the name of one of the overlay's UIO mappings would make Linux
+/// refuse that name, so no open of the firmware could succeed.
+#[test]
+fn a_second_node_with_an_overlay_uio_name_is_rejected() {
+    // Linux trims the name it reads, so a trailing space still names the same UIO.
+    for (name, written) in [
+        ("link", "rp1:link"),
+        ("doorbell", "rp1:doorbell"),
+        ("header", "rp1:header"),
+        ("link", "rp1:link "),
+    ] {
+        let c = conflicts(
+            "",
+            "",
+            &[&format!(
+                r#"/ {{ fragment@0 {{ target-path = "/"; __overlay__ {{ other-uio@1f00500000 {{ compatible = "generic-uio"; linux,uio-name = "{written}"; reg = <0x1f 0x00500000 0x4000>; status = "okay"; }}; }}; }}; }};"#
+            )],
+        );
+        assert!(
+            c.iter()
+                .any(|c| c.contains(&format!("UIO rp1:{name} must be one"))),
+            "{written:?}: {c:?}"
+        );
+    }
+}
+
+/// A missing or disabled overlay UIO node leaves no mapping to open, and another driver maps
+/// nothing for rp1-linux.
+#[test]
+fn an_overlay_uio_node_must_stay_enabled_as_generic_uio() {
+    for change in [r#"status = "disabled";"#, r#"compatible = "other-uio";"#] {
+        let c = conflicts(
+            "",
+            "",
+            &[&format!(
+                r#"/ {{ fragment@0 {{ target-path = "/rp1-link@1f0040c000"; __overlay__ {{ {change} }}; }}; }};"#
+            )],
+        );
+        assert!(
+            c.iter().any(|c| c.contains("UIO rp1:link must be one")),
+            "{change}: {c:?}"
+        );
+    }
+}
+
 /// The loader's merge drops a DMA-disable list that an earlier overlay left in
 /// `/rp1-firmware`, so an empty `dma_disable` list (no property in the overlay) leaves none.
 #[test]

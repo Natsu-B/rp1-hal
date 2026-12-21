@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** The final DT must have exactly one enabled node named `rp1:link`, `rp1:doorbell`
+  and `rp1:header` each (the name read as rp1-linux reads it, trimmed), with the `generic-uio`
+  driver and its address and size; Linux could not open the firmware otherwise.
+
 - **STATIC.** rp1boot drops an `rp1,allow-dma-disable` list that an earlier overlay left in
   `/rp1-firmware` before it applies the firmware's overlay, so an empty `dma_disable` list no
   longer inherits it. The generated overlay is unchanged.

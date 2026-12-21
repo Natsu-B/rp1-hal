@@ -21,6 +21,8 @@ pub const DSRAM_START: u32 = 0x1000_2000;
 pub const LOCAL_LEN: u32 = 8192;
 /// Linux view of the link page (BAR2 + 0xc000) as assigned on rpi-cm5 (HW 2026-10-28).
 pub const LINK_PHYS: u64 = 0x1f_0040_c000;
+/// CPU physical address of the RP1 GPIO bank registers that Linux maps as `rp1:doorbell`.
+pub const DOORBELL_PHYS: u64 = 0x1f_000d_0000;
 /// Loader -> firmware handoff words live at the start of the link page (see [`link`]).
 pub const HANDOFF: u32 = LINK_START;
 

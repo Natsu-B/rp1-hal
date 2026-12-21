@@ -65,6 +65,9 @@ fn block_label(id: u16) -> Option<String> {
 
 const PIO_BLOCK: u16 = rp1_proto::BlockId::Pio as u16;
 
+/// The 16 KiB mapping of the overlay's `rp1:link` and `rp1:doorbell` nodes.
+const UIO_PAGE: u64 = 0x4000;
+
 /// Final-DTB ownership check (declaration-and-note.md §3.2 step 3, design §9): every conflict
 /// between the note's OWNERSHIP/SHM records and what Linux would see in `dtb`.
 /// An empty list means no conflict was found; a missing board-table label fails closed.
@@ -99,9 +102,7 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
     }
 
     if parsed.get(note::LINK_WAKE).is_some() {
-        let uio: Vec<usize> = (0..fdt.nodes.len())
-            .filter(|&n| fdt.enabled(n) && fdt.strings(n, "linux,uio-name") == ["rp1:irq"])
-            .collect();
+        let uio = uio_nodes(fdt, "irq");
         let uio_ok = |n: usize| {
             fdt.strings(n, "compatible") == ["generic-uio"]
                 && fdt
@@ -188,6 +189,31 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
             ));
         }
     }
+    // The overlay's own UIO nodes. Linux opens a name only when one node carries it, so another
+    // enabled node with the name, or none, stops every open; one with another range or driver
+    // maps the wrong memory or nothing.
+    for (name, want) in [
+        (rp1_proto::uio::LINK, (rp1_proto::LINK_PHYS, UIO_PAGE)),
+        (
+            rp1_proto::uio::DOORBELL,
+            (rp1_proto::DOORBELL_PHYS, UIO_PAGE),
+        ),
+        (
+            rp1_proto::uio::HEADER,
+            (start, rp1_proto::shm::HEADER_REGION_SIZE as u64),
+        ),
+    ] {
+        let found = uio_nodes(fdt, name);
+        if found.len() != 1
+            || fdt.strings(found[0], "compatible") != ["generic-uio"]
+            || fdt.reg(found[0]).ok() != Some(Vec::from([want]))
+        {
+            bad.push(format!(
+                "UIO rp1:{name} must be one enabled node with reg {:#x}+{:#x}",
+                want.0, want.1
+            ));
+        }
+    }
     // Every per-region UIO node must expose exactly its note region.
     for r in parsed
         .records()
@@ -200,11 +226,7 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
             start + u64::from(region.ddr_offset),
             u64::from(region.ddr_len),
         );
-        let found: Vec<_> = (0..fdt.nodes.len())
-            .filter(|n| {
-                fdt.enabled(*n) && fdt.strings(*n, "linux,uio-name") == [format!("rp1:{name}")]
-            })
-            .collect();
+        let found = uio_nodes(fdt, name);
         if found.len() != 1 || fdt.reg(found[0])? != [want] {
             bad.push(format!(
                 "UIO rp1:{name} must be one enabled node with reg {:#x}+{:#x}",
@@ -213,4 +235,19 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
         }
     }
     Ok(bad)
+}
+
+/// The enabled nodes whose UIO name reads as `rp1:<name>`: the first string of
+/// `linux,uio-name`, trimmed as rp1-linux compares the sysfs name.
+fn uio_nodes(fdt: &Fdt, name: &str) -> Vec<usize> {
+    let want = format!("rp1:{name}");
+    (0..fdt.nodes.len())
+        .filter(|&n| {
+            fdt.enabled(n)
+                && fdt
+                    .strings(n, "linux,uio-name")
+                    .first()
+                    .is_some_and(|s| s.trim() == want)
+        })
+        .collect()
 }
