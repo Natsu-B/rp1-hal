@@ -37,7 +37,10 @@ program.uninstall().unwrap();
 
 `split_wait` polls through reset with a 1 ms deadline per transition.
 `split` gives the parts back on `NotReady` for applications that schedule
-their own retries. Use `Buffers::OnlyTx` or `Buffers::OnlyRx` to join the FIFOs.
+their own retries. Each reset transition measures its 1 ms limit with the
+timer's low word from the call that started it, so retry within 2^32 µs
+(about 71 min) of that start: a retry 2^32 µs or more after it can pass an
+expired limit, however often `split` was called in between. Use `Buffers::OnlyTx` or `Buffers::OnlyRx` to join the FIFOs.
 
 **STATIC.** `read` and `write` are immediate. Select `polling()` for
 an explicit busy wait. With a PIO declaration and a same-core `wait_timer`,

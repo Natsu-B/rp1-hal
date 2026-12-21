@@ -196,6 +196,9 @@ impl<const N: u8> Alarm<N> {
     /// Arms an absolute instant. A low-word instant outside the next half-cycle
     /// returns [`Error::Timeout`]. Use [`Instant`] or [`Deadline`] across wraps.
     /// Acknowledge any previous firing before rearming or a missed instant may report `Ok`.
+    /// The check after the compare write uses the low word too: a caller stalled 2^31 µs
+    /// (about 36 min) or more between the timer read and that write can get `Ok` for a missed
+    /// [`Instant`] or [`Deadline`].
     pub fn try_arm(&mut self, instant: impl AlarmInstant) -> Result<(), Error> {
         try_arm(&mut Mmio, N, instant)
     }

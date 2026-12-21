@@ -125,7 +125,10 @@ mod sealed {
 pub trait PIOExt: sealed::Parts + Sized {
     type StateMachines;
 
-    /// Initialize PIO. Retry with the returned parts on `Error::NotReady`.
+    /// Initialize PIO. Retry with the returned parts on `Error::NotReady`. Each reset transition
+    /// measures its 1 ms limit with the timer's low word from the call that started it: retry
+    /// within 2^32 µs (about 71 min) of that start, or a retry can pass an expired limit,
+    /// however often `split` returned `NotReady` in between.
     fn split(self, clocks: &Clocks) -> Result<(PIO, Self::StateMachines), FreeError<Self, Error>>;
 
     /// Initialize PIO, polling the 1 MHz timer. Each reset transition has a 1 ms deadline.
