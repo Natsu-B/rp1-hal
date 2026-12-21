@@ -217,6 +217,17 @@ pub fn apply_plan(
     if resolve(after, note, policy)? != *plan {
         return Err("disable plan no longer matches DTB, ownership or policy".into());
     }
+    apply_disables(before, after, note, policy, disable)
+}
+
+/// [`apply_plan`] for a plan that [`resolve`] has just returned for `after`.
+fn apply_disables(
+    before: &Fdt,
+    after: &mut Fdt,
+    note: &[u8],
+    policy: Policy,
+    disable: &[Disable],
+) -> Result<()> {
     let candidate = with_disables(after, disable)?;
     let remaining = check(before, &candidate, note)?;
     if !remaining.is_empty() {
@@ -231,8 +242,8 @@ pub fn apply_plan(
 
 /// The loader's step after applying `.rp1.dtbo` (sharing design §4, 4b..4e), shared with the
 /// host predictions (`cargo rp1 check --dtb`, `RP1_BOARD_DTB`): read the policy from
-/// `/rp1-firmware`, [`resolve`], and apply a disable plan with [`apply_plan`] (which
-/// rechecks against `before`).
+/// `/rp1-firmware`, [`resolve`], and apply the disable plan as [`apply_plan`] does (rechecked
+/// against `before`) without resolving it a second time.
 ///
 /// `Ok(Plan::Disable(nodes))`: `after` now has `nodes` disabled and marked.
 /// `Ok(Plan::Refuse(reasons))`: RP1 must not start; `after` is unchanged.
@@ -240,8 +251,8 @@ pub fn apply_plan(
 pub fn enforce(before: &Fdt, after: &mut Fdt, note: &[u8]) -> Result<(Policy, Plan)> {
     let policy = Policy::from_fdt(after)?;
     let plan = resolve(after, note, policy)?;
-    if matches!(plan, Plan::Disable(_)) {
-        apply_plan(before, after, note, policy, &plan)?;
+    if let Plan::Disable(disable) = &plan {
+        apply_disables(before, after, note, policy, disable)?;
     }
     Ok((policy, plan))
 }
