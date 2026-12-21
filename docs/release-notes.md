@@ -2,6 +2,11 @@
 
 STATIC
 
+- **STATIC.** `Note::parse` validates RPC records: flags 0 and one non-empty length-prefixed
+  name filling the value. A malformed one was accepted and then made every
+  `rp1_linux` channel or client open fail with a record error; such a NOTE is now refused when it
+  is parsed (`cargo rp1 check`, the loader, Linux). `rp1-build` never wrote one. Host test.
+
 - **STATIC.** `cargo rp1 check` refuses an image with a startup doorbell whose IRQ0 vector does
   not enter the generated `__rp1_p0_IO_BANK0` on proc0 and, when proc1 owns the host vector,
   `__rp1_p1_IO_BANK0` on proc1. The default handler there masks the line and the startup

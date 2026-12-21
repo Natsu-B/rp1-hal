@@ -505,7 +505,7 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         r.kind,
         FIRMWARE | ENTRY | OWNERSHIP | CLOCK | BOOT | SHM_AREA | SHM_REGION
     ) && r.flags != 1
-        || matches!(r.kind, SERVICES | SCMI_WAIT_ALARMS | SAFETY_OUTPUTS) && r.flags != 0
+        || matches!(r.kind, RPC | SERVICES | SCMI_WAIT_ALARMS | SAFETY_OUTPUTS) && r.flags != 0
     {
         return Err(bad);
     }
@@ -534,6 +534,7 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         }
         SHM_AREA => ShmArea::parse(v).is_ok(),
         SHM_REGION => ShmRegion::parse(v).is_ok(),
+        RPC => rpc_name(v).is_ok(),
         SERVICES => Services::parse(v).is_ok(),
         SCMI_WAIT_ALARMS => scmi_wait_alarms(v).is_ok(),
         SAFETY_OUTPUTS => safety_outputs(v).is_ok(),
@@ -1090,6 +1091,28 @@ mod tests {
             [1, 0, 0, 6, 0, 0, 0, 1],
         ] {
             assert!(Services::parse(&bad).is_err(), "{bad:?}");
+        }
+    }
+    #[test]
+    fn an_rpc_record_must_hold_one_name() {
+        let rpc = |flags, value: &'static [u8]| Record {
+            kind: RPC,
+            flags,
+            value,
+        };
+        assert_eq!(validate_record(&rpc(0, b"\x03ctl")), Ok(()));
+        for (flags, value) in [
+            (0, &b"\x00"[..]),
+            (0, b""),
+            (0, b"\x05ctl"),
+            (0, b"\x03ctlx"),
+            (1, b"\x03ctl"),
+        ] {
+            assert_eq!(
+                validate_record(&rpc(flags, value)),
+                Err(Error::Record { kind: RPC }),
+                "{flags} {value:?}"
+            );
         }
     }
     #[test]
