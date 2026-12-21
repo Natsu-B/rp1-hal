@@ -249,3 +249,20 @@ fn invalid_slot_words_are_corrupt_and_leave_tail() {
         assert_eq!(rx.tail(), tail.wrapping_add(1));
     }
 }
+
+#[test]
+fn a_capped_reservation_rereads_the_tail_only_when_the_cached_one_is_short() {
+    let mut data = mem::<{ CONTROL_SIZE + 4 * 16 }>();
+    let mut ctrl = mem::<CONTROL_SIZE>();
+    let (d, c) = (data.0.as_mut_ptr(), ctrl.0.as_mut_ptr());
+    let mut tx =
+        unsafe { RingTx::<[u32; 2]>::attach(d, 192, c, 128, 4, Overflow::Reject) }.unwrap();
+    tx.push(&[1, 1]).unwrap();
+    // A tail that makes the ring look full: only a reread sees it.
+    unsafe { st(c, TAIL, 1u32.wrapping_sub(4)) };
+    assert_eq!(tx.writable_up_to(3), 3);
+    assert_eq!(tx.writable_up_to(4), 0);
+    let mut ow =
+        unsafe { RingTx::<[u32; 2]>::attach(d, 192, c, 128, 4, Overflow::Overwrite) }.unwrap();
+    assert_eq!((ow.writable_up_to(2), ow.writable_up_to(9)), (2, 4));
+}

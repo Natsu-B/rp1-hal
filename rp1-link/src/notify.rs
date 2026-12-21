@@ -130,7 +130,7 @@ pub(crate) mod sealed {
             ring: &mut shm::RingTx<T>,
             max: u32,
         ) -> Result<u32, Error> {
-            Ok(ring.writable().min(max))
+            Ok(ring.writable_up_to(max))
         }
 
         /// Pulse for an armed, flagged reply unless the reader has already consumed it. Nothing
@@ -590,12 +590,12 @@ impl sealed::Notify for HostIrq {
         ring: &mut shm::RingTx<T>,
         max: u32,
     ) -> Result<u32, Error> {
-        let free = ring.writable().min(max);
+        let free = ring.writable_up_to(max);
         let Some(ticket) = &mut self.credit else {
             return Ok(free);
         };
         if free == 0 || ticket.is_armed() {
-            reserve_credit(ticket, free, || ring.writable().min(max))
+            reserve_credit(ticket, free, || ring.writable_up_to(max))
         } else {
             Ok(free)
         }

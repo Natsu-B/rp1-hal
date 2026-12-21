@@ -2,6 +2,9 @@
 
 STATIC
 
+- **STATIC.** `RingTx::writable_up_to(max)`: free slots capped at `max`, rereading the reader's
+  tail only when the cached one shows fewer than `max` free. The link's capped reservations use it.
+
 - **STATIC.** A declaration is refused when a Cargo feature named in `wait_timer` and another
   feature of the package's `[features]` table map to the same build-script variable (for example
   `a-b` and `a_b`). Features that Cargo defines implicitly for optional dependencies are not

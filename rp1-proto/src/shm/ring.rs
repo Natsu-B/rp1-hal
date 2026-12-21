@@ -144,6 +144,17 @@ impl<T: Message> RingTx<T> {
             self.reject_free(self.mask + 1)
         }
     }
+    /// [`Self::writable`] capped at `max`. A reject ring rereads `tail` only when the cached
+    /// one shows fewer than `max` free slots, not whenever it shows fewer than all of them.
+    #[inline(always)]
+    pub fn writable_up_to(&mut self, max: u32) -> u32 {
+        let depth = self.mask + 1;
+        if self.overflow == Overflow::Overwrite {
+            depth.min(max)
+        } else {
+            self.reject_free(max.min(depth)).min(max)
+        }
+    }
     /// Free slots for a reject-mode push, rereading `tail` only when the cached one says
     /// fewer than `want` are free.
     #[inline(always)]
