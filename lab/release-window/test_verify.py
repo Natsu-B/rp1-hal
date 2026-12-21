@@ -907,6 +907,43 @@ class Structure(unittest.TestCase):
             self.assertEqual(run("fast", ps, terminal="RWIN_ABORT row=0 reason=preflight")[0],
                              "NOT_RUN", change)
 
+    def test_impossible_preflight_refusal_is_invalid(self):
+        # The refusal skips stream grammar and the clock, not what no producer can print.
+        abort = "RWIN_ABORT row=0 reason=preflight"
+
+        def refused(change):
+            ps = plans("fast")[:1]
+            ps[0].pre.update(low=0, ok=0)
+            change(ps[0])
+            return run("fast", ps, terminal=abort)[0]
+        self.assertEqual(refused(lambda p: None), "NOT_RUN")
+
+        def poison(p):
+            w = p.stream(0)
+            w[5] = POISON
+            p.words[0] = w
+        def backwards(p):
+            p.guard["start_hi"] = -200  # tb before ta
+        def out_of_order(p):
+            p.guard["start_lo"] = 50  # its tb after the next stamp's ta
+        cases = [poison, backwards, out_of_order,
+                 lambda p: p.end.update(fill0_us=1000),
+                 lambda p: p.end.update(done1=0, fill1_us=5),
+                 lambda p: p.end.update(pc0=23)]
+        for change in cases:
+            self.assertEqual(refused(change), "INVALID", change)
+
+        # A CVR outside the reload range is impossible only while SysTick kept its
+        # configuration; after a reported change it is an honest refusal.
+        for changes, want in ((0, "INVALID"), (1, "NOT_RUN")):
+            ps = plans("fast")[:1]
+            ps[0].pre.update(cfg_changes=changes, ok=0)
+            lines = log("fast", ps, terminal=abort).split("\n")
+            i = next(n for n, l in enumerate(lines) if l.startswith("RWIN_S row=0 i=1 "))
+            lines[i] = " ".join(f"cvr={2**20}" if f.startswith("cvr=") else f
+                                for f in lines[i].split())
+            self.assertEqual(verify("\n".join(lines), "fast", COMMIT)[1], want, changes)
+
     def test_preflight_refusal_without_a_failed_condition_is_invalid(self):
         ps = plans("fast")[:1]
         ps[0].pre.update(ok=0)

@@ -222,6 +222,21 @@ def pad_cover(span):
 # ---- time -------------------------------------------------------------------------------------
 
 
+def stamps_possible(stamps, reload=True):
+    """Invalid unless the TIMER reads run forwards, within and across stamps, and (with
+    `reload`) every CVR lies inside the reload range: chain()'s Invalid checks, for a row whose
+    times are not chained. chain() keeps its own order, where a guard or link left unproved
+    first is UNDECIDED."""
+    for name, ta, cvr, tb in stamps:
+        if reload and not 0 <= cvr < PERIOD:
+            raise Invalid(f"stamp {name}: CVR {cvr} outside the reload range")
+        if tb < ta:
+            raise Invalid(f"stamp {name}: TIMER runs backwards")
+    for (na, _, _, tb_a), (nb, ta_b, _, _) in zip(stamps, stamps[1:]):
+        if ta_b < tb_a:
+            raise Invalid(f"stamps {na} -> {nb}: TIMER out of order")
+
+
 def chain(stamps):
     """Chain times (cycles from the first stamp's CVR read) and the row's ratio interval for
     [(name, ta, cvr, tb)]."""
@@ -583,6 +598,17 @@ def preflight_failures(row):
     return out
 
 
+def end_capture_possible(row, sm):
+    """Invalid unless stream sm's END_CAPTURE fields can come from the producer."""
+    end = row["recs"]["RWIN_END_CAPTURE"]
+    if not end[f"done{sm}"] and end[f"fill{sm}_us"]:
+        raise Invalid(f"stream {sm}: a fill time without its completion")
+    if end[f"fill{sm}_us"] >= FILL_US:
+        raise Invalid(f"stream {sm}: fill time {end[f'fill{sm}_us']} us is not below the bound")
+    if not 0 <= end[f"pc{sm}"] - row["offset"] < len(PROGRAM):
+        raise Invalid(f"stream {sm}: PC {end[f'pc{sm}']} outside program L")
+
+
 def capture(j, clock, t_need):
     """Decode both streams. {sm: (edges, span)}; span None = not trusted."""
     row, out = j.row, {}
@@ -593,10 +619,7 @@ def capture(j, clock, t_need):
     clean = row["recs"].get("RWIN_CLEANUP")
     unconfirmed = clean is not None and not clean["confirmed"]
     for sm in (0, 1):
-        if not end[f"done{sm}"] and end[f"fill{sm}_us"]:
-            raise Invalid(f"stream {sm}: a fill time without its completion")
-        if end[f"fill{sm}_us"] >= FILL_US:
-            raise Invalid(f"stream {sm}: fill time {end[f'fill{sm}_us']} us is not below the bound")
+        end_capture_possible(row, sm)
         if unconfirmed and end[f"done{sm}"]:
             raise Invalid(f"stream {sm}: a fill after an unconfirmed cleanup")
         if unconfirmed or end[f"reclaim{sm}"] != "ok":
@@ -611,8 +634,6 @@ def capture(j, clock, t_need):
         words, sentinel = split_stream(row["caps"][sm])
         edges, t_last, push = decode(words)
         pc = end[f"pc{sm}"] - offset
-        if not 0 <= pc < len(PROGRAM):
-            raise Invalid(f"stream {sm}: PC {end[f'pc{sm}']} outside program L")
         if push > stop_hi:
             raise Invalid(f"stream {sm}: last PUSH after the stop")
         span, why = (FIRST_SAMPLE, t_last), ""
@@ -674,6 +695,13 @@ def judge_row(row, image):
             if not recs["RWIN_PREFLIGHT"]["ok"]:
                 if not failed:
                     raise Invalid("preflight ok=0 without a failed condition")
+                # What no producer can print, refusal or not: impossible stamps and capture
+                # fields, and poison in a stream whose transfer completed.
+                stamps_possible(row["stamps"], reload=not recs["RWIN_PREFLIGHT"]["cfg_changes"])
+                for sm in (0, 1):
+                    end_capture_possible(row, sm)
+                    if recs["RWIN_END_CAPTURE"][f"reclaim{sm}"] == "ok" and POISON in row["caps"][sm]:
+                        raise Invalid(f"stream {sm}: poison word in a completed transfer")
                 j.put("preflight", "UNDECIDED", "refused: " + ",".join(failed))
                 return j
             if failed:
