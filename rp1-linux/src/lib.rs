@@ -495,8 +495,9 @@ impl Firmware {
             }
         } else if let Some(publisher) = &tx.publisher {
             // Publishing a seq for an empty ring would consume the receiver's
-            // current ticket without any work to service.
-            if tx.inner.free() != r.depth {
+            // current ticket without any work to service. Both index words: an overwrite
+            // reader can be a full 2^32 behind with equal low words.
+            if !tx.inner.all_consumed() {
                 if publisher.recover()? {
                     tx.doorbell
                         .as_ref()
@@ -951,7 +952,7 @@ impl<T: Message> RingTx<T> {
     pub fn dropped(&self) -> u32 {
         self.inner.dropped()
     }
-    /// Free slots, from the reader's `tail` read now (one read of RP1 memory).
+    /// Free slots, from the reader's `tail` read now (a load of the local DDR control words).
     pub fn free(&self) -> u32 {
         self.inner.free()
     }
@@ -1317,13 +1318,23 @@ mod tests {
     /// Linux's end of [`down`]'s ring, with proc1's doorbell 27 on `page` (`None`: a poll
     /// ring).
     fn writer(r: &Rig, ddr: &Rc<Mapping>, page: Option<&Rc<Mapping>>) -> RingTx<u32> {
-        let fw = firmware(
-            note(
-                [None, Some(27)],
-                &[("aux", 2, false), ("down", 2, page.is_some())],
-            ),
-            Some(r.session.clone()),
+        writer_with(r, ddr, page, |_| {})
+    }
+    /// [`writer`] with the note's bytes edited first (the CRC is made valid again).
+    fn writer_with(
+        r: &Rig,
+        ddr: &Rc<Mapping>,
+        page: Option<&Rc<Mapping>>,
+        edit: impl FnOnce(&mut Vec<u8>),
+    ) -> RingTx<u32> {
+        let mut bytes = note(
+            [None, Some(27)],
+            &[("aux", 2, false), ("down", 2, page.is_some())],
         );
+        edit(&mut bytes);
+        let crc = proto::note::crc32(&bytes[32..]);
+        bytes[20..24].copy_from_slice(&crc.to_le_bytes());
+        let fw = firmware(bytes, Some(r.session.clone()));
         let region = fw.ring::<u32>("down", ShmKind::RingToRp1).unwrap();
         let attach = || {
             fw.attach_tx(region, ddr.clone(), r.session.clone(), false, false)
@@ -1721,6 +1732,28 @@ mod tests {
         ddr.write(shm::wake::RX_WAIT, 2);
         let _tx = writer(&r, &ddr, Some(&page));
         assert!(!rung(&page));
+    }
+
+    /// An overwrite reader a full 2^32 behind has the same low `tail` word as `head`: a new
+    /// writer still sees retained data and rings the sleeping reader.
+    #[test]
+    fn a_new_writer_rings_for_an_overwrite_reader_a_full_lap_behind() {
+        let r = rig(false);
+        let page = anon(0x4000);
+        let (_rp1, ddr) = down(&r);
+        ddr.write(shm::wake::RX_WAIT, 1);
+        // head (1, 0), tail (0, 0).
+        r.link.write(DOWN_SRAM + shm::HEAD_HI, 1);
+        let overwrite = |bytes: &mut Vec<u8>| {
+            let name = bytes
+                .windows(7)
+                .position(|w| w == b"\x04down\x03u")
+                .unwrap();
+            bytes[name - 44 + 6] = 2;
+        };
+        let tx = writer_with(&r, &ddr, Some(&page), overwrite);
+        assert_eq!(tx.free(), 4);
+        assert!(rung(&page));
     }
 
     /// The lab's empty publication spends an armed reader's ticket, so the data's own send

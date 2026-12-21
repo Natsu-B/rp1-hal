@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** `rp1_linux`: reopening an IRQ-driven Linux -> RP1 overwrite ring compares both
+  index words before it skips the recovery kick, so a reader exactly 2^32 messages behind (equal
+  low words) still gets woken for the retained data. Host test.
+
 - **STATIC.** `Note::parse` validates RPC records: flags 0 and one non-empty length-prefixed
   name filling the value. A malformed one was accepted and then made every
   `rp1_linux` channel or client open fail with a record error; such a NOTE is now refused when it
