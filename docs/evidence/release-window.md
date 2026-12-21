@@ -17,6 +17,7 @@ build or host tests), **DOC** (specification) and **HYP** (inferred, not measure
 | EN, recorded on GPIO23: on every release and control row exactly one rise between the prepared call and the cleanup, and its fall inside the cleanup bracket (R3) | HW | 2026-12-12 |
 | The two recorders leave their start gate in the same cycle | DOC premise; per row HW only that both were held and both left | 2026-12-12 |
 | At the newer runtime's bytes: `fast` PASS; `slow` UNDECIDED, one row untrusted by the stop limit below, all other rows PASS and coverage met | HW | 2026-12-12 |
+| With SM1's capture buffer at its own size (images 1,168 B smaller): `fast` PASS and `slow` PASS, every row PASS, `slow` coverage met with 39 counted releases | HW | 2026-12-21 |
 | Pulses shorter than the aperture, trip-release collisions, other periods, duties, blocks or loads | not measured | — |
 
 **HW · 2026-12-12, one cold boot per image, CM5 Lite, images built from the lab's pre-merge
@@ -32,6 +33,16 @@ PASS and coverage met, but one release row hit the stop limit below and is untru
 makes the image UNDECIDED by rule; a re-run would be a new run, not a PASS for this one. Its
 start bracket measured 798 cycles on every row; the 12 cycles over `fast` are INFERRED to come
 from where the bracket's code lies in shared SRAM (`slow` fills it exactly).
+
+**HW · 2026-12-21, one cold boot per image, images built from the lab's commit `46bb2850`**
+(SM1's capture buffer reserved at its own 1,024 B instead of a second 2,240-byte pool slot:
+`fast` 47,952 B and `slow` 47,984 B of shared SRAM; later commits change only the verifier and
+documents). Both `RWIN_RESULT` lines were PASS: every preflight, release, control and final row
+passed, with `gate=3` on every row. `slow` counted 39 of its 40 releases (ages 7,450–8,124 µs
+after IDLE, every tenth of the period holding 3–5) and met coverage; the fortieth passed at
+about 12.4 ms, outside the age band, and does not count. `fast` releases came 5,094–5,119 µs
+after IDLE. The start bracket measured 762 cycles (one row 728) on `fast` and 774 on `slow`.
+No stream hit the stop limit below in this run; the limit is unchanged.
 
 ## Known recorder limit: the stop
 

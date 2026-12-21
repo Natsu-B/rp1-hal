@@ -43,7 +43,7 @@ ages since IDLE, the counter phases covered, this image's period and load. Per i
 
 ## Hardware runs
 
-Four runs, each one cold boot per image, on the bench below, judged by `verify.py`.
+Five runs, each one cold boot per image, on the bench below, judged by `verify.py`.
 
 1. **First run.** Both images ran clean to `RWIN_END` (no FAIL, no INVALID), but every release
    and control row was UNDECIDED. The captures were right: EN rose and fell on GPIO23
@@ -72,10 +72,22 @@ Four runs, each one cold boot per image, on the bench below, judged by `verify.p
    open) and was untrusted, which makes the image UNDECIDED by rule. Its start bracket was
    798 cycles on every row (measured; the 12 cycles over `fast` are INFERRED to come from
    where the bracket's code lies in shared SRAM, as `slow` now fills it exactly).
+5. **With SM1's own buffer** (commit `46bb2850`: SM1's capture buffer reserved at its own
+   1,024 B instead of a second 2,240-byte pool slot, which leaves `fast` 47,952 B and `slow`
+   47,984 B of 49,152; later commits change only the verifier and documents, not the image
+   bytes): `RWIN_RESULT image=fast result=PASS` and `RWIN_RESULT image=slow result=PASS`, every
+   row of both images PASS with `gate=3`.
+   - `fast`: 60 release and 10 control rows PASS, ages 5,094–5,119 µs after IDLE; start
+     bracket 762 cycles on 71 rows and 728 on one; coverage reported only (`required=0`).
+   - `slow`: 40 release and 5 control rows PASS; 39 counted, ages 7,450–8,124 µs, coverage met
+     with every φ_I bin holding 3–5 counted rows. The fortieth release (age 12,401–12,417 µs)
+     passed but lies outside the age band, so it does not count. Start bracket 774 cycles on
+     every row (INFERRED again to follow the code's placement in shared SRAM).
+   No stream hit the stop limit in this run; the limit itself is unchanged (What stays open).
 
-The PASS of the third run holds for the images as run. At the newer runtime's bytes the `slow`
-image has not passed; a re-run is a new run and does not turn that run's UNDECIDED into a
-PASS.
+The PASS of the third run holds for the images as run, and the fifth run's PASS for the images
+at `46bb2850`. The fourth run's `slow` UNDECIDED stands; a later run is a new run and does not
+turn it into a PASS.
 
 ## Bench and preflight
 
