@@ -851,6 +851,9 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<Option<n
         (None, Some(_)) => return Err("SCMI_WAIT_ALARMS requires proc1 SCMI".into()),
         (None, None) => {}
     }
+    if let Some(record) = note.get(note::LINK_WAKE) {
+        check_startup_vectors(file, data, default, note::LinkWake::parse(record.value)?)?;
+    }
     for core in 0..2 {
         for irq in 0..64 {
             let handler = word(data, core * 512 + (16 + irq) * 4)?;
@@ -886,6 +889,35 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<Option<n
         }
     }
     Ok(services)
+}
+
+/// A startup doorbell is delivered by the generated IO_BANK0 handler of proc0 and, when proc1
+/// owns the host vector, of proc1. The default handler there would mask the line and lose the
+/// startup notification.
+fn check_startup_vectors(
+    file: &object::File<'_>,
+    vectors: &[u8],
+    default: u64,
+    wake: note::LinkWake,
+) -> Result<()> {
+    if wake.startup_doorbell.is_none() {
+        return Ok(());
+    }
+    for core in 0..=usize::from(wake.owner) {
+        let vector = u64::from(word(vectors, core * 512 + 16 * 4)? & !1);
+        let dispatcher = format!("__rp1_p{core}_IO_BANK0");
+        let installed = vector != default
+            && file.symbols().any(|s| {
+                s.name() == Ok(dispatcher.as_str())
+                    && s.kind() == SymbolKind::Text
+                    && s.size() != 0
+                    && s.address() & !1 == vector
+            });
+        if !installed {
+            return Err(format!("proc{core} startup doorbell IRQ0 must enter {dispatcher}").into());
+        }
+    }
+    Ok(())
 }
 
 /// The two deadline IRQs must enter the generated wait dispatchers on their owning cores.
@@ -4115,6 +4147,42 @@ mod tests {
         ];
         let accepted: Vec<_> = cases.iter().filter(|(_, r)| r.is_ok()).collect();
         assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    }
+
+    /// A startup doorbell's IRQ0 enters the generated IO_BANK0 handler on proc0 and, when
+    /// proc1 owns the host vector, on proc1; the default handler or the other core's
+    /// dispatcher is refused.
+    #[test]
+    fn a_startup_doorbell_enters_the_generated_bank0_handlers() {
+        let note_of = |body: &str| {
+            let d: rp1_build::metadata::Declaration = toml::from_str(body).unwrap();
+            d.validate().unwrap();
+            rp1_build::wire::descriptor("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap()
+        };
+        let proc1_owner = note_of(
+            "startup_doorbell = 26\n[proc0]\nwait_timer = 'ALARM0'\n[proc1]\nhost_irq = true",
+        );
+        let (default, p0, p1) = (0x2000_0401, 0x1000_0101, 0x1000_0201);
+        let check = |desc: &[u8], v0: u32, v1: u32| {
+            let note = Note::parse(desc).unwrap();
+            let symbols = [("__rp1_p0_IO_BANK0", p0), ("__rp1_p1_IO_BANK0", p1)];
+            let mut bytes = irq_elf_with(default, VECTOR_SECTION_BYTES, &symbols);
+            for (offset, vector) in [(16 * 4, v0), (512 + 16 * 4, v1)] {
+                let at = ELF_HEADER_BYTES + offset;
+                bytes[at..at + 4].copy_from_slice(&vector.to_le_bytes());
+            }
+            check_irq_tables(&object::File::parse(bytes.as_slice()).unwrap(), &note)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        check(&proc1_owner, p0, p1).unwrap();
+        for (v0, v1, core) in [(p0, default, 1), (default, p1, 0), (p0, p0, 1), (p1, p1, 0)] {
+            let error = check(&proc1_owner, v0, v1).unwrap_err();
+            assert!(
+                error.contains(&format!("proc{core} startup doorbell IRQ0 must enter")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -2,6 +2,11 @@
 
 STATIC
 
+- **STATIC.** `cargo rp1 check` refuses an image with a startup doorbell whose IRQ0 vector does
+  not enter the generated `__rp1_p0_IO_BANK0` on proc0 and, when proc1 owns the host vector,
+  `__rp1_p1_IO_BANK0` on proc1. The default handler there masks the line and the startup
+  notification is lost. Generated images pass unchanged. Host test.
+
 - **STATIC.** `cargo rp1 check` parses the embedded `.rp1.dtbo` as an FDT (header, total size,
   structure block) instead of comparing its magic only, as `docs/build.md` describes; an overlay
   that the loader would reject (e.g. `truncated DTB`) is refused at check time. Host test.
