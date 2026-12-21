@@ -301,15 +301,27 @@ fn legacy_fsels(fdt: &Fdt, g: usize) -> Result<Vec<(u32, u32)>> {
     }
     let pins = cells(fdt, g, "brcm,pins")?;
     let fsels = cells(fdt, g, "brcm,function")?;
-    match fsels.as_slice() {
-        [fsel] => Ok(pins.into_iter().map(|pin| (pin, *fsel)).collect()),
-        _ if fsels.len() == pins.len() => Ok(pins.into_iter().zip(fsels).collect()),
-        _ => Err(format!(
-            "{}: brcm,function must have 1 or {} entries",
-            fdt.path(g),
-            pins.len()
-        )),
+    let pairs: Vec<(u32, u32)> = match fsels.as_slice() {
+        [fsel] => pins.into_iter().map(|pin| (pin, *fsel)).collect(),
+        _ if fsels.len() == pins.len() => pins.into_iter().zip(fsels).collect(),
+        _ => {
+            return Err(format!(
+                "{}: brcm,function must have 1 or {} entries",
+                fdt.path(g),
+                pins.len()
+            ));
+        }
+    };
+    // The checks look a pin's function up once: a second, different one would go unchecked.
+    for (i, &(pin, fsel)) in pairs.iter().enumerate() {
+        if pairs[..i].iter().any(|&(p, f)| p == pin && f != fsel) {
+            return Err(format!(
+                "{}: brcm,function gives GPIO{pin} two functions",
+                fdt.path(g)
+            ));
+        }
     }
+    Ok(pairs)
 }
 
 fn gpio_cells(fdt: &Fdt, n: usize) -> Result<usize> {

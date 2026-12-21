@@ -794,6 +794,18 @@ fn unmapped_legacy_function_and_malformed_function_refuse_instead_of_passing() {
         let (fdt, note) = fixture(&format!("&rp1_gpio {{ grp: g {{ {group} }}; }}; {user}"));
         refusal(resolve(&fdt, &note, Policy::default()).unwrap(), why);
     }
+    // One pin listed twice with two functions: only one of them could be checked.
+    for functions in ["<1 2>", "<1 8>"] {
+        let (fdt, note) = fixture(&format!(
+            "&rp1_gpio {{ grp: g {{ brcm,pins = <18 18>; brcm,function = {functions}; }}; }}; {user}"
+        ));
+        let err = resolve(&fdt, &note, Policy::default()).unwrap_err();
+        assert!(err.contains("gives GPIO18 two functions"), "{err}");
+    }
+    let (fdt, note) = fixture(&format!(
+        "&rp1_gpio {{ grp: g {{ brcm,pins = <18 18>; brcm,function = <1 1>; }}; }}; {user}"
+    ));
+    resolve(&fdt, &note, Policy::default()).unwrap();
     let (fdt, note) = fixture(&format!(
         "&rp1_gpio {{ grp: g {{ brcm,pins = <7 12 13>; brcm,function = <4 4>; }}; }}; {user}"
     ));

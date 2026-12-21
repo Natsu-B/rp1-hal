@@ -2,6 +2,9 @@
 
 STATIC
 
+- **STATIC.** A legacy `brcm,pins` group that lists one pin twice with two different functions
+  is refused; before, only the first function was checked.
+
 - **STATIC.** rp1boot checks the firmware DTB (first its 8-byte header, then its full size) and
   the bundle before reading them: not at address 0, inside the 1 GiB RAM mapping and apart from
   the loader's image and heap. Before, only `end > start` was checked for the bundle, and the
