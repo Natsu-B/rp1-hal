@@ -748,7 +748,7 @@ fn resources_struct(
         s,
         "_core: ::core::marker::PhantomData<::rp1_rt::Proc{index}>,\n}}\nimpl {ty} {{\n\
          /// # Safety\n/// Runtime only, once on the owning core.\n\
-         pub(crate) unsafe fn new() -> Self {{ {early_wait_timer}{resource_init} {{ \
+         pub(crate) unsafe fn new(_core: &::rp1_rt::Proc{index}) -> Self {{ {early_wait_timer}{resource_init} {{ \
          _core: ::core::marker::PhantomData, "
     )?;
     fields.sort_by_key(|field| field.step);

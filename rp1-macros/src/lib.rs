@@ -76,12 +76,16 @@ pub fn entry(args: TokenStream, input: TokenStream) -> TokenStream {
     // The generated resources of a declaration in which proc1 serves SCMI require this entry.
     let entry =
         (core == "proc1").then(|| quote!(impl rp1::__Proc1Entry for rp1::Proc1Resources {}));
+    // The constructor takes this core's token, so a `rp1` path that names the other core's
+    // resources does not compile.
     quote! {
         #f
         #entry
         #[unsafe(no_mangle)]
         unsafe extern "C" fn #wrapper() -> ! {
-            #name(unsafe { ::rp1_rt::#token::new() }, unsafe { rp1::#resources::new() })
+            let __rp1_core = unsafe { ::rp1_rt::#token::new() };
+            let __rp1_resources = unsafe { rp1::#resources::new(&__rp1_core) };
+            #name(__rp1_core, __rp1_resources)
         }
     }
     .into()

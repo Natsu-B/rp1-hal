@@ -791,6 +791,58 @@ fn main() {}
     }
 }
 
+/// An entry builds its resources with its own core token: entries next to a nested `bind!()`
+/// compile, and a `rp1` module that names proc0's resources for proc1 does not.
+#[test]
+fn entries_build_resources_with_their_core_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = fixture();
+    let generated = resources(&d, &[], &d.shm_layout().unwrap())
+        .unwrap()
+        .replace(
+            r#"include_bytes!(concat!(env!("OUT_DIR"),"/rp1-app.dtbo"))"#,
+            r#"b"""#,
+        );
+    fs::write(dir.path().join("resources.inc"), generated).unwrap();
+    let board = r#"
+type Word = [u32; 4];
+mod types { pub type Word = super::Word; }
+mod board {
+    #![allow(dead_code)]
+    include!("resources.inc");
+"#;
+    let entries = r#"
+#[rp1_rt::entry(proc0)]
+fn main0(_: rp1_rt::Proc0, _: rp1::Proc0Resources) -> ! { loop {} }
+#[rp1_rt::entry(proc1)]
+fn main1(_: rp1_rt::Proc1, _: rp1::Proc1Resources) -> ! { loop {} }
+"#;
+    let t = trybuild::TestCases::new();
+    let nested = dir.path().join("entry_nested_pass.rs");
+    fs::write(&nested, format!("{board}{entries}}}\nfn main() {{}}\n")).unwrap();
+    t.pass(nested);
+    let name = "entry_wrong_core_resources";
+    let alias = dir.path().join(format!("{name}.rs"));
+    fs::write(
+        &alias,
+        format!(
+            "{board}}}\nmod rp1 {{\n    pub use crate::board::rp1::{{__Proc1Entry, Proc0Resources}};\n    \
+             pub use crate::board::rp1::Proc0Resources as Proc1Resources;\n}}\n{entries}fn main() {{}}\n"
+        ),
+    )
+    .unwrap();
+    let expected = fs::read_to_string(format!("tests/ui-link/{name}.stderr")).unwrap();
+    fs::write(
+        alias.with_extension("stderr"),
+        expected.replace("$CASE", alias.to_str().unwrap()).replace(
+            "$GENERATED",
+            dir.path().join("resources.inc").to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    t.compile_fail(alias);
+}
+
 #[test]
 fn managed_serial_vectors_reject_application_handlers() {
     let dir = tempfile::tempdir().unwrap();
@@ -864,7 +916,7 @@ fn scmi_serving_core_is_wired_by_the_generated_code() {
     for text in [
         "pub platform: ::rp1_hal::platform::Token<::rp1_rt::Proc1>,",
         "Scmi::<::rp1_rt::Proc1>::__start(::rp1_hal::scmi::Priority::Seven, &mut wait_timer) },\nwait_timer,",
-        "unsafe fn new() -> Self { let mut wait_timer = unsafe { ::rp1_hal::timer::WaitTimer::__bind::<2, 28, 1>(",
+        "unsafe fn new(_core: &::rp1_rt::Proc1) -> Self { let mut wait_timer = unsafe { ::rp1_hal::timer::WaitTimer::__bind::<2, 28, 1>(",
         "__keep_scmi_on_park(::rp1_rt::pac::Interrupt::IO_BANK1 as u8)",
         "} else {\n        // proc0 tells a waiting proc1 that this epoch's start will not finish.\n        unsafe { ::rp1_hal::scmi::__vector::proc0_parked() }",
         "InitError<::rp1_hal::platform::ScmiNotReady>",

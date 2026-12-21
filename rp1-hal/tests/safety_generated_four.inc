@@ -109,7 +109,7 @@ _core: ::core::marker::PhantomData<::rp1_rt::Proc0>,
 impl Proc0Resources {
 /// # Safety
 /// Runtime only, once on the owning core.
-pub(crate) unsafe fn new() -> Self { Self { _core: ::core::marker::PhantomData, pins: Proc0Pins {
+pub(crate) unsafe fn new(_core: &::rp1_rt::Proc0) -> Self { Self { _core: ::core::marker::PhantomData, pins: Proc0Pins {
 _private: ::core::marker::PhantomData,
 },
 irq: Proc0Irq {
@@ -218,7 +218,7 @@ _core: ::core::marker::PhantomData<::rp1_rt::Proc1>,
 impl Proc1Resources {
 /// # Safety
 /// Runtime only, once on the owning core.
-pub(crate) unsafe fn new() -> Self { Self { _core: ::core::marker::PhantomData, pins: Proc1Pins {
+pub(crate) unsafe fn new(_core: &::rp1_rt::Proc1) -> Self { Self { _core: ::core::marker::PhantomData, pins: Proc1Pins {
 _private: ::core::marker::PhantomData,
 },
 irq: Proc1Irq {
