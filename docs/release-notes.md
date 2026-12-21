@@ -2,6 +2,11 @@
 
 STATIC
 
+- **STATIC.** A declaration is refused when a Cargo feature named in `wait_timer` and another
+  feature of the package's `[features]` table map to the same build-script variable (for example
+  `a-b` and `a_b`). Features that Cargo defines implicitly for optional dependencies are not
+  checked.
+
 - **STATIC.** The final DT must have exactly one enabled node named `rp1:link`, `rp1:doorbell`
   and `rp1:header` each (the name read as rp1-linux reads it, trimmed), with the `generic-uio`
   driver and its address and size; Linux could not open the firmware otherwise.

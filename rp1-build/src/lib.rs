@@ -62,6 +62,11 @@ pub fn declaration_for_features(
     Ok((name, version, declaration))
 }
 
+/// `<NAME>` of the `CARGO_FEATURE_<NAME>` variable Cargo sets for `feature`.
+fn feature_env_key(feature: &str) -> String {
+    feature.to_uppercase().replace('-', "_")
+}
+
 fn load_declaration(
     path: &Path,
     feature_enabled: impl Fn(&str) -> bool,
@@ -88,6 +93,20 @@ fn load_declaration(
             return Err(
                 format!("E0: {owner}.wait_timer: unknown Cargo feature '{feature}'").into(),
             );
+        }
+        // The build script sees features only as environment keys: two features with one key
+        // would let it enable this timer for the other one.
+        if let Some(other) = m
+            .features
+            .keys()
+            .find(|f| **f != feature && feature_env_key(f) == feature_env_key(&feature))
+        {
+            return Err(format!(
+                "E0: {owner}.wait_timer: Cargo features '{feature}' and '{other}' have the same \
+                 build-script name CARGO_FEATURE_{}",
+                feature_env_key(&feature)
+            )
+            .into());
         }
         let alarm = alarm.as_str().to_string();
         if feature_enabled(&feature) {
@@ -162,8 +181,7 @@ fn configure_manifest(
     let path = manifest_dir.join(path);
     let (name, version, mut d) = load_declaration(&path, |feature| {
         // Cargo supplies one CARGO_FEATURE_<NAME> to this build script per active feature.
-        let key = format!("CARGO_FEATURE_{}", feature.to_uppercase().replace('-', "_"));
-        env::var_os(key).is_some()
+        env::var_os(format!("CARGO_FEATURE_{}", feature_env_key(feature))).is_some()
     })?;
     setup(&mut d);
     d.types = types.iter().map(|(n, t)| (n.to_string(), *t)).collect();

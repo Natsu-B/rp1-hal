@@ -866,6 +866,17 @@ fn keyword_values_are_strings_in_the_manifest() {
         assert!(e.contains(expected), "{rp1}: {e}");
     }
     read("[package.metadata.rp1.stack]\nproc1 = \"4KiB\"\n").unwrap();
+    // Cargo gives both features the build-script key CARGO_FEATURE_FAST_IRQ.
+    let timer =
+        "[package.metadata.rp1.proc1.wait_timer]\nalarm = \"ALARM1\"\nfeature = \"fast-irq\"\n";
+    read(&format!("{timer}[features]\nfast-irq = []\n")).unwrap();
+    for other in ["fast_irq", "FAST-IRQ"] {
+        let e = read(&format!("{timer}[features]\nfast-irq = []\n{other} = []\n")).unwrap_err();
+        assert!(
+            e.contains("have the same build-script name CARGO_FEATURE_FAST_IRQ"),
+            "{other}: {e}"
+        );
+    }
     let e = toml::from_str::<rp1_build::metadata::Declaration>("link_page = \"none\"")
         .unwrap_err()
         .to_string();
