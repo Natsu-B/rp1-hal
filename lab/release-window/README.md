@@ -399,17 +399,19 @@ wholly inside it, the wrap included.
 
 Both images: monitor = proc0, owner = proc1; progress_ms = 20 (P = 20 ms, S = 5 ms),
 prepare_ms 60; EN on GPIO13 (`gpio`, safe low), PWM0 channel 0 on GPIO12 (`pwm`, safe low);
-PIO and DMA owned by proc1. DMA: channels 0 and 1, polled, pool of two 2,240-byte slots
-(E0 · 4 = 2,240; SM1's 1,024-byte lease uses the second slot). The row's stamps (≤ 256, eight
-bytes each) are a proc1 DSRAM static; checkpoints stop 48 short of it, so named stamps always
-fit.
+PIO and DMA owned by proc1. DMA: channels 0 and 1, polled. Channel 0 writes the declared
+pool's one 2,240-byte slot (E0 · 4); channel 1 writes a second one-slot pool over the owner's
+own 1,024-byte (E1 · 4), 16-byte aligned shared-SRAM reservation, taken once at setup. The
+declared pool's slots share one size, so a second declared slot would reserve 2,240 B for
+SM1's 1,024. The row's stamps (≤ 256, eight bytes each) are a proc1 DSRAM static; checkpoints
+stop 48 short of it, so named stamps always fit.
 
 **Size budget (firmware stage, STATIC).** Both images link and pass `cargo rp1 check`
 (`--hot-exits 0`), the safety-output residency check and the stack bound, but their shared-SRAM
-images (`fast` 49,120 B, `slow` 49,152 B of 49,152) exceed the 40,960 B a `budgets.toml` row may
+images (`fast` 47,952 B, `slow` 47,984 B of 49,152) exceed the 40,960 B a `budgets.toml` row may
 grant (the 8 KiB room every image keeps); `cargo rp1 check --budget` refuses such a row. The
-code alone (without the 4,480-byte pool) is about 43.6 kB: safety outputs, PIO, two DMA
-channels and the log already exceed the room. These lab images have no `budgets.toml` entry:
+code alone (without the 3,264 B of DMA reservations) is about 43.7 KiB: safety outputs, PIO,
+two DMA channels and the log already exceed the room. These lab images have no `budgets.toml` entry:
 they ship as CI build and `cargo rp1 check` rows only.
 
 | Image | R (ticks of 20 ns) | Stale duty | Check duty | Settle | Rows |

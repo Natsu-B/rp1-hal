@@ -1,5 +1,5 @@
 //! proc1: the owner. Runs the rows of README.md "The row engine" and the recorder (program L on
-//! PIO SM0/SM1, DMA into pool slots 0 and 1), stamps CPU actions with (TIMER, SysTick CVR,
+//! PIO SM0/SM1, DMA into the pool slot and SM1_MEMORY), stamps CPU actions with (TIMER, SysTick CVR,
 //! TIMER), and prints every record after the row's capture ended. The record grammar is in
 //! `verify.py`'s docstring.
 use crate::monitor::{self, MAILBOX};
@@ -9,7 +9,7 @@ use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use rp1_hal::{
     Try,
     clocks::Clocks,
-    dma::{Lease, PioTransfer},
+    dma::{Lease, PioTransfer, Pool},
     gpio::PadConfig,
     pio::{Buffers, PIOBuilder, PIOExt, Pins, SyncStart, pio_asm},
     pwm::{Config, DutyTicks},
@@ -687,6 +687,13 @@ fn quiet(lease: &Lease<'_>, e: usize) -> bool {
     first && sentinel
 }
 
+/// SM1's capture buffer. The declared pool's slots share one size, so SM1's shorter stream gets
+/// a reservation of its own instead of a second E0-sized slot.
+#[repr(C, align(16))]
+struct Sm1Memory([u8; E1 * 4]);
+#[unsafe(link_section = ".shared")]
+static mut SM1_MEMORY: Sm1Memory = Sm1Memory([0; E1 * 4]);
+
 /// proc1's stamp store (DSRAM statics are per core).
 static mut STAMP_STORE: [[u32; 2]; STAMPS] = [[0; 2]; STAMPS];
 
@@ -772,8 +779,11 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks) -> ! {
         setup_failed("dma")
     };
     let (mut ch0, mut ch1) = (dma.ch0, dma.ch1);
-    let (Ok(mut lease0), Ok(mut lease1)) =
-        (p.dma_pool.lease(0, E0 * 4), p.dma_pool.lease(1, E1 * 4))
+    // SAFETY: run is entered once on proc1, and this is the only borrow of SM1_MEMORY.
+    let Ok(pool1) = Pool::<1>::new(unsafe { &mut (*core::ptr::addr_of_mut!(SM1_MEMORY)).0 }) else {
+        setup_failed("lease")
+    };
+    let (Ok(mut lease0), Ok(mut lease1)) = (p.dma_pool.lease(0, E0 * 4), pool1.lease(0, E1 * 4))
     else {
         setup_failed("lease")
     };
