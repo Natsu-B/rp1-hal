@@ -298,7 +298,7 @@ pub(crate) fn quiesce_with(io: &mut impl Io) -> Result<u32, ColdError> {
 /// Second half of the PoC endpoint sequence, after [`quiesce`]: PCIe states 1..5 (PERSTn wait,
 /// core alive, DBI, LTSSM enable, link). Returns (perstn_wait_us, link_wait_us, monitor2).
 pub(crate) fn bring_up() -> Result<(u32, u32, u32), ColdError> {
-    // States 1/2: wait (<=100 ms) for PERSTn deassertion from the host.
+    // States 1/2: wait (<= PERSTN_TIMEOUT_US) for PERSTn deassertion from the host.
     modify(PCIE_INTE, |v| v & !0x7f);
     modify(PCIE_RESET_SEQ_C8, |v| v | 1 << 1);
     modify(PCIE_PM_CONTROL, |v| v | 1 << 1);
