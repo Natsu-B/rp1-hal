@@ -770,18 +770,18 @@ fn stop(io: &mut impl Io) -> Result<(), Error> {
 }
 
 /// A new CTRLR0 / BAUDR: the strict clk_sys check first (`Precondition`, nothing written),
-/// then wait for idle and set the controller up again.
+/// then wait for idle until `end` and set the controller up again.
 fn reconfigure(
     io: &mut impl Io,
     clocks: &Clocks,
     cr0: u32,
     div: u32,
     rsd: u32,
+    end: Deadline,
 ) -> Result<(), Error> {
     if !io.sys_current_strict(clocks) {
         return Err(Error::Precondition);
     }
-    let end = Deadline::at(io.now() + Duration::from_ticks(TIMEOUT_US));
     poll_idle(io, end)?;
     setup(io, cr0, div, rsd);
     Ok(())
@@ -1251,7 +1251,15 @@ impl<const N: u8, P: CompletePins<N>, I> Polling<'_, N, P, I> {
             return Err(Error::Busy);
         }
         poll_context()?;
-        reconfigure(&mut self.spi.io(), &self.spi.clocks, cr0, div, self.spi.rsd)?;
+        let end = default_deadline(self.config)?;
+        reconfigure(
+            &mut self.spi.io(),
+            &self.spi.clocks,
+            cr0,
+            div,
+            self.spi.rsd,
+            end,
+        )?;
         self.spi.cr0 = cr0;
         self.spi.div = div;
         Ok(())
@@ -1837,6 +1845,22 @@ mod tests {
         assert_eq!(bus.polling().write(&[0u8]), Err(Error::Busy));
     }
 
+    /// Reconfiguration waits for idle until the deadline it is given (the polling adaptor
+    /// passes its configured one), and a busy wire past it writes no new setup.
+    #[test]
+    fn reconfiguration_waits_until_the_given_deadline() {
+        let mut m = Model::new(64);
+        m.stalled = true;
+        let start = m.now();
+        let end = Deadline::at(start + Duration::from_ticks(3 * STEP_US));
+        assert_eq!(
+            reconfigure(&mut m, &CLOCKS, 15, 20, 0, end),
+            Err(Error::Timeout)
+        );
+        assert!(m.now() < start + Duration::from_ticks(TIMEOUT_US));
+        assert!(m.writes.is_empty());
+    }
+
     #[test]
     fn bounded_transfer_cancel_recover_clears_old_fifo_and_fault() {
         let mut model = Model::new(4);
@@ -2301,14 +2325,15 @@ mod tests {
 
         let mut m = Model::new(64);
         m.strict_stale = true;
+        let end = Deadline::at(m.now() + Duration::from_ticks(TIMEOUT_US));
         assert_eq!(
-            reconfigure(&mut m, &CLOCKS, 15, 20, 0),
+            reconfigure(&mut m, &CLOCKS, 15, 20, 0, end),
             Err(Error::Precondition)
         );
         assert!(m.writes.is_empty());
         assert_eq!((m.strict, m.fast), (1, 0));
         m.strict_stale = false;
-        assert_eq!(reconfigure(&mut m, &CLOCKS, 15, 20, 3), Ok(()));
+        assert_eq!(reconfigure(&mut m, &CLOCKS, 15, 20, 3, end), Ok(()));
         assert!(m.writes.ends_with(&[
             (CTRLR0, 15),
             (BAUDR, 20),

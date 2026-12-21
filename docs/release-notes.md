@@ -50,6 +50,10 @@ STATIC
   `__rp1_reset0` and proc1's must be `__rp1_reset1`, both in the loaded `.boot` section. Before,
   any decoded function passed, e.g. an ISRAM handler, which a cold boot would enter before
   startup copies ISRAM. Images built by `cargo rp1 build` are unchanged and pass. Host tests.
+- **STATIC.** Fix: SPI polling `set_frequency`, `set_mode`, `set_frame_bits` and
+  `set_loopback` wait for wire idle under the adaptor's `WaitConfig` timeout, as the blocking
+  adaptor does; before, they always waited up to 100 ms. Host test.
+
 - **STATIC.** Fix: admission refusals come before the deadline check, as the wait-mode rules
   say, in four more places: UART polling `read_until` on a resetting UART (`Busy`), I²C
   embedded-hal `transaction` on both adaptors and SPI embedded-hal `flush` with a configured
