@@ -433,13 +433,12 @@ def group(recs, image, commit):
     if sum(1 for k, _ in recs if k == "RWIN_BOOT") != 1:
         raise Invalid("more than one boot")
     check_config(recs[1][1], image)
-    offset = recs[1][1]["offset"]
     rows = []
-    terminal = rows_into(recs[2:], offset, rows)
+    terminal = rows_into(recs[2:], recs[1][1], rows)
     return rows, terminal, False
 
 
-def rows_into(recs, offset, rows):
+def rows_into(recs, config, rows):
     cur, terminal = None, None
     for kind, f in recs:
         if terminal is not None:
@@ -457,7 +456,8 @@ def rows_into(recs, offset, rows):
             if cur is not None:
                 raise Invalid("row without RWIN_ROW_END")
             cur = dict(id=f["row"], kind=f["kind"], recs={}, stamps=[], caps={0: [], 1: []},
-                       refused=None, deadline=None, offset=offset, ended=False)
+                       refused=None, deadline=None, offset=config["offset"], config=config,
+                       ended=False)
             continue
         if cur is None or f.get("row") != cur["id"]:
             raise Invalid(f"{kind} outside its row")
@@ -555,6 +555,34 @@ def shape(row):
             raise Invalid(f"stream {sm}: {len(row['caps'][sm])} words")
 
 
+def quiet(words):
+    """The firmware's quiet stream (owner.rs `quiet`): low heartbeats, then only sentinels."""
+    i = next((n for n, w in enumerate(words) if w != TAG_LOW), len(words))
+    return i > 0 and i < len(words) and all(w == SENTINEL for w in words[i:])
+
+
+def preflight_failures(row):
+    """The preflight conditions the firmware checks that the records show failed: its own
+    flags, the admitted configuration, the recorder cycle and both streams' quiet sequence."""
+    pre, end = row["recs"]["RWIN_PREFLIGHT"], row["recs"]["RWIN_END_CAPTURE"]
+    out = [k for k in ("force", "input22", "input23", "low") if not pre[k]]
+    if pre["cfg_changes"]:
+        out.append("cfg_changes")
+    if row["config"]["csr"] != CSR_BITS:
+        # The host admits any CSR with these bits set; the firmware's preflight wants exactly 7.
+        out.append("csr")
+    if end["fdebug"] & 3:
+        out.append("stall")
+    for sm in (0, 1):
+        if not end[f"done{sm}"]:
+            out.append(f"fill{sm}")
+        if end[f"reclaim{sm}"] != "ok":
+            out.append(f"reclaim{sm}")
+        elif not quiet(row["caps"][sm]):
+            out.append(f"stream{sm}")
+    return out
+
+
 def capture(j, clock, t_need):
     """Decode both streams. {sm: (edges, span)}; span None = not trusted."""
     row, out = j.row, {}
@@ -639,6 +667,17 @@ def judge_row(row, image):
     try:
         shape(row)
         recs = row["recs"]
+        if j.kind == "preflight":
+            # Before any stream grammar: an honest refusal need not decode as an accepted
+            # stream, and ok=1 is checked against the firmware's own conditions only.
+            failed = preflight_failures(row)
+            if not recs["RWIN_PREFLIGHT"]["ok"]:
+                if not failed:
+                    raise Invalid("preflight ok=0 without a failed condition")
+                j.put("preflight", "UNDECIDED", "refused: " + ",".join(failed))
+                return j
+            if failed:
+                raise Invalid("preflight ok=1 contradicts its evidence: " + ",".join(failed))
         clock = Clock(row["stamps"], j.kind)
         for name in STAMPS[j.kind]:
             if clock.at[name + "_hi"] < clock.at[name + "_lo"]:
@@ -665,14 +704,11 @@ def judge_row(row, image):
     (e0, span0), (e1, span1) = streams[0], streams[1]
     h0, h1 = highs_of(e0, span0), highs_of(e1, span1)
     if j.kind == "preflight":
-        pre = recs["RWIN_PREFLIGHT"]
-        ok = (pre["force"] and pre["input22"] and pre["input23"] and pre["low"]
-              and pre["cfg_changes"] == 0 and span0 is not None and span1 is not None and not e0 and not e1)
-        j.put("preflight", "PASS" if ok and pre["ok"] else "UNDECIDED",
-              "" if ok else "preflight evidence")
-        if pre["ok"] and not ok:
-            j.integrity = "INVALID"
-            j.cause.append("preflight ok=1 contradicts its evidence")
+        # The firmware cannot see the stop PC or the host's timing bounds: a stream the host
+        # does not trust leaves an honest ok=1 unproved, not contradicted.
+        trusted = span0 is not None and span1 is not None
+        j.put("preflight", "PASS" if trusted else "UNDECIDED",
+              "" if trusted else "a stream not trusted")
         return j
     if j.kind == "final":
         return judge_final(j, clock, h0, h1, span0, span1)

@@ -112,9 +112,15 @@ makes the image NOT_RUN before the first arm.
   Any failure prints `RWIN_PREFLIGHT … ok=0` and `RWIN_ABORT row=0 reason=preflight`; the image
   asks for no arm and is NOT_RUN. An error exit in the preflight's recorder cycle prints the
   abandoned row (`RWIN_DEADLINE phase=<exit>`, a confirmed `RWIN_CLEANUP`) and
-  `RWIN_ABORT row=0 reason=<exit>`: NOT_RUN; with an unconfirmed cleanup, INVALID. Any other row
-  after `ok=0`, a missing preflight row or `ok=1` against failing evidence (a configuration
-  change included) is INVALID. A setup failure prints only `RWIN_BOOT` (full 40-digit commit)
+  `RWIN_ABORT row=0 reason=<exit>`: NOT_RUN; with an unconfirmed cleanup, INVALID. The verifier
+  checks `ok` against the conditions the firmware itself checks: its flags, the admitted
+  configuration, no stall, both fills and reclaims, and both streams quiet (low heartbeats,
+  then sentinels). An intact `ok=0` refusal is judged before any stream grammar: NOT_RUN if at
+  least one of those conditions is shown failed (an input stuck high gives high heartbeats),
+  INVALID if none is. `ok=1` with one of them failed (a configuration change included) is
+  INVALID; `ok=1` with a stream the host does not trust (a record PC at the stop, the gate,
+  a heartbeat due inside the stop bracket: conditions the firmware cannot see) is UNDECIDED.
+  Any other row after `ok=0` or a missing preflight row is INVALID. A setup failure prints only `RWIN_BOOT` (full 40-digit commit)
   and `RWIN_ABORT row=0 reason=<step>` (`pwm`, `safety`, `pio`, `install`, `sm0`, `sm1`, `dma`,
   `lease`): NOT_RUN.
 
@@ -666,7 +672,7 @@ are present exactly when its reclaim is `ok`.
 
 | Axis | Values |
 |---|---|
-| Issuance | issued / NOT_RUN. NOT_RUN only from an intact record that the precondition refused before any output-changing call: `RWIN_REFUSED reason=no_offer|exhausted` in a release/control row, the image's setup abort (`RWIN_BOOT` then `RWIN_ABORT row=0 reason=<setup step>`), preflight `ok=0` followed only by `RWIN_ABORT row=0 reason=preflight`, rows after an abort that names the last printed row. A missing row is UNDECIDED; a missing record inside a row, a missing preflight and any work after a refused preflight are INVALID; none is NOT_RUN |
+| Issuance | issued / NOT_RUN. NOT_RUN only from an intact record that the precondition refused before any output-changing call: `RWIN_REFUSED reason=no_offer|exhausted` in a release/control row, the image's setup abort (`RWIN_BOOT` then `RWIN_ABORT row=0 reason=<setup step>`), preflight `ok=0` with a condition shown failed, followed only by `RWIN_ABORT row=0 reason=preflight`, rows after an abort that names the last printed row. A missing row is UNDECIDED; a missing record inside a row, a missing preflight and any work after a refused preflight are INVALID; none is NOT_RUN |
 | Integrity | valid / INVALID. Row: grammar, poison, first record, impossible chronology, clock continuity. Image: header mismatch, not exactly one terminal line |
 | Predicates | PASS / FAIL / UNDECIDED per check |
 | Coverage | the bins (required for `slow` only), the detector rule, `final` |

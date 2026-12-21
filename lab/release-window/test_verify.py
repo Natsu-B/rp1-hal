@@ -869,6 +869,68 @@ class Structure(unittest.TestCase):
         ps[0].pre.update(low=0, ok=0)
         self.assertEqual(run("fast", ps, terminal="RWIN_ABORT row=0 reason=preflight")[0], "NOT_RUN")
 
+    def test_preflight_ok_with_an_untrusted_stream_is_undecided(self):
+        # The firmware's ok=1 holds (every pushed word a low heartbeat) but the host removes
+        # trust: a record PC at the stop, an unproved start gate, a heartbeat due at the stop.
+        for change in (dict(pc0=6), dict(pc1=20), dict(gate=1)):
+            ps = plans("fast")
+            ps[0].end.update(change)
+            result, out = run("fast", ps)
+            self.assertEqual(result, "UNDECIDED", change)
+            line = verdict(out, 0)
+            self.assertIn("integrity=valid", line)
+            self.assertIn("preflight=UNDECIDED", line)
+        ps = plans("slow")
+        p = ps[0]
+        p.words[0] = p.stream(0)
+        _, t_last, _ = V["decode"](V["split_stream"](p.words[0])[0])
+        p.stop = t_last + HB + 50  # the next heartbeat due inside the stop bracket
+        p.bracket("stop", p.stop - 150, 300)
+        result, out = run("slow", ps)
+        self.assertEqual(result, "UNDECIDED")
+        self.assertIn("integrity=valid", verdict(out, 0))
+
+    def test_preflight_input_stuck_high_is_not_run(self):
+        # GPIO22 high from start through fill: high heartbeats only, low=0, ok=0.
+        ps = plans("fast")[:1]
+        ps[0].pre.update(low=0, ok=0)
+        ps[0].words[0] = [0xFFFF_FFFF] * E_WORDS[0]
+        result, out = run("fast", ps, terminal="RWIN_ABORT row=0 reason=preflight")
+        self.assertEqual((result, out[-1]), ("NOT_RUN", "RWIN_RESULT image=fast result=NOT_RUN "
+                                             "cause=image_preflight"))
+        # Each of the firmware's other conditions shown failed is an honest refusal too.
+        for change in (dict(fdebug="00000002"), dict(done1=0, fill1_us=0),
+                       dict(reclaim0="cancelled")):
+            ps = plans("fast")[:1]
+            ps[0].pre.update(ok=0)
+            ps[0].end.update(change)
+            self.assertEqual(run("fast", ps, terminal="RWIN_ABORT row=0 reason=preflight")[0],
+                             "NOT_RUN", change)
+
+    def test_preflight_refusal_without_a_failed_condition_is_invalid(self):
+        ps = plans("fast")[:1]
+        ps[0].pre.update(ok=0)
+        self.assertEqual(run("fast", ps, terminal="RWIN_ABORT row=0 reason=preflight")[0], "INVALID")
+        # A refusal must still be well formed: a missing record or chunk stays INVALID.
+        ps = plans("fast")[:1]
+        ps[0].pre.update(low=0, ok=0)
+        ps[0].words[1] = ps[0].stream(1)[:-8]
+        self.assertEqual(run("fast", ps, terminal="RWIN_ABORT row=0 reason=preflight")[0], "INVALID")
+
+    def test_preflight_ok_against_the_firmware_conditions_is_invalid(self):
+        for change in (dict(fdebug="00000001"), dict(done0=0, fill0_us=0)):
+            ps = plans("fast")
+            ps[0].end.update(change)
+            self.assertEqual(run("fast", ps)[0], "INVALID", change)
+        ps = plans("fast")
+        ps[0].words[1] = [0xFFFF_FFFF] * E_WORDS[1]
+        self.assertEqual(run("fast", ps)[0], "INVALID")
+        ps = plans("fast")
+        w = ps[0].stream(0)
+        ps[0].words[0] = w[:3] + [N0 - 5] + w[4:]  # an edge word among the heartbeats
+        self.assertEqual(run("fast", ps)[0], "INVALID")
+        self.assertEqual(run("fast", cfg=config("fast", csr=0x10007))[0], "INVALID")
+
     def test_preflight_refused_but_rows_issued(self):
         ps = plans("fast")
         ps[0].pre.update(low=0, ok=0)
