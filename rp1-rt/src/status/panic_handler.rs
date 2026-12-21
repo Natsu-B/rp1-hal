@@ -1,4 +1,5 @@
 trait PanicCpu {
+    fn disable_interrupts(&mut self);
     fn mask_for_park(&mut self);
     fn enable_interrupts(&mut self);
     fn wait(&mut self) -> !;
@@ -7,7 +8,9 @@ trait PanicCpu {
 // Avoid an extra frame on the interrupt stack when a handler panics.
 #[inline(always)]
 fn handle(regs: &mut impl PanicCpu, record: impl FnOnce()) -> ! {
-    // The handler never returns to the panicking context or what it interrupted.
+    // The handler never returns to the panicking context or what it interrupted. No maskable
+    // handler of this core runs from here to the park mask; NMI and HardFault still can.
+    regs.disable_interrupts();
     crate::status::give_up_log();
     record();
     regs.mask_for_park();
@@ -24,6 +27,10 @@ mod hardware {
     struct CortexM;
 
     impl PanicCpu for CortexM {
+        fn disable_interrupts(&mut self) {
+            cpu::disable_interrupts();
+        }
+
         fn mask_for_park(&mut self) {
             crate::interrupt::mask_for_park();
             // SAFETY: the park, after `mask_for_park`; the parked context never resumes.
@@ -70,6 +77,10 @@ mod tests {
     }
 
     impl PanicCpu for Fake {
+        fn disable_interrupts(&mut self) {
+            self.primask = true;
+        }
+
         fn mask_for_park(&mut self) {
             assert_eq!(words(), self.expected_words);
             assert_eq!(self.basepri, 0x20);
@@ -106,7 +117,7 @@ mod tests {
             let mut regs = Fake {
                 expected_words,
                 basepri: 0x20,
-                primask: true,
+                primask: false,
             };
             let parked = catch_unwind(AssertUnwindSafe(|| {
                 super::handle(&mut regs, || record_panicked(Some(("panic.rs", 17))))

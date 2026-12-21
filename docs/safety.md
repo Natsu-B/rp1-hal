@@ -202,8 +202,8 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 監視の thread の再開を要らない。どれも TIMER・共有 SRAM・APB が動くことに依る。
 
 上限の起点: 「trip」の行は報告の FORCE の始まりから（その前の PRIMASK 内の code・latch の store と DSB、割り込み待ちは含まない）。「core の終わり」の行は終わりの経路に入った時から:
-`stop`・fault は `finish` に入った時から（ログの hook、詳細の store と barrier、STATE の store と DSB、FORCE）。既定の panic handler は handler に入った時から（ログの hook、
-`record_panic` の詳細の store と barrier、STATE の store と DSB、FORCE、その後に mask）。独自の panic handler は `record_panic` に入った時から（詳細の store と barrier、STATE の store と DSB、
+`stop`・fault は `finish` に入った時から（ログの hook、詳細の store と barrier、STATE の store と DSB、FORCE）。既定の panic handler は handler に入った時から（入口で PRIMASK、ログの hook、
+`record_panic` の詳細の store と barrier、STATE の store と DSB、FORCE、その後に park の mask（BASEPRI）を置いて PRIMASK を解く）。独自の panic handler は `record_panic` に入った時から（詳細の store と barrier、STATE の store と DSB、
 FORCE。ログの hook は FORCE の後、終わりの `park` か `stop` で走る）。panic が handler に入るまでの時間と、独自の handler が `record_panic` の前に走らせるコードは含まない。
 記録の経路に入れず `STATE` が Running のままなら、効くのは progress か `MON_BEAT` の期限の行。
 
@@ -212,7 +212,7 @@ FORCE。ログの hook は FORCE の後、終わりの `park` か `stop` で走�
 | owner の無限ループ・PRIMASK 固定・lockup、`Safe` の forget | progress | **P + 2S + 2M + W**（最後の印から。監視が印の変化を見るまで S + M、期限後の tick まで S + M） | model（B6、G4）+ host（`an_owner_without_progress_loses_the_arm`、`a_dropped_safe_trips_and_a_forgotten_one_loses_its_arm_at_the_deadline`、`a_beat_between_the_reads_keeps_an_armed_owner_armed`）、H、M・W は UNKNOWN | APB が生きていること。lockup で RP1 が reset するかは UNKNOWN |
 | thread の停止（`progress = [.., "thread"]`） | progress | 同上 | host（`a_declared_thread_beat_is_a_progress_source`） | 同上 |
 | owner の panic・fault・`stop` | 終わりの記録の FORCE（`stop`・fault は `finish`、panic は `record_panic`）。記録は次の tick が上の順で決める（end だけなら `Conditions`、終わった core と状態はその status 語。まれに上の 1 tick の競合で `PinAudit`） | **ログの hook（`stop`・fault・既定の panic handler だけ。独自の panic handler では FORCE の後）+ 詳細の store と barrier + STATE の store と DSB + W**（上の起点から。release と競合しても、その間の EN は W_r の窓の中） | model（B9）+ host（`a_core_end_stores_its_state_in_the_status_word_and_forces`）、H、値は UNKNOWN | fault 文脈は何も待たない。panic の handler 入場と独自の handler のコードは上限に含まない。記録の経路に入れなければ progress の行 |
-| 監視 core の panic・fault・`stop` | 終わりの記録の FORCE。監視の SysTick より優先度の低い文脈で割り込みを mask せずに終わった時（thread mode の `stop`、thread mode の panic で独自の handler が `record_panic` の後に `park` か `stop` で終わった時）は監視の SysTick が動き続けるので、次の tick が上の順で記録する（end なら `Conditions`、監視の core（宣言で proc0 か proc1）の status 語）。SysTick と同じか高い優先度の ISR の中の終わり、mask したままの `stop`、既定の panic handler（記録の後に mask する）、fault は SysTick が動かないので監視の新しい記録は無い（公開された状態は Armed のままのことがある）。どれも記録の FORCE は走り、SysTick が止まった時は backstop が `MON_BEAT` の停止から 4S 後に 1 回報告して以後毎回 FORCE | 同上 | 同上 | 入れなければ `MON_BEAT` の行。独自の panic handler が mask するかどうかはそのコード次第 |
+| 監視 core の panic・fault・`stop` | 終わりの記録の FORCE。監視の SysTick より優先度の低い文脈で割り込みを mask せずに終わった時（thread mode の `stop`、thread mode の panic で独自の handler が `record_panic` の後に `park` か `stop` で終わった時）は監視の SysTick が動き続けるので、次の tick が上の順で記録する（end なら `Conditions`、監視の core（宣言で proc0 か proc1）の status 語）。SysTick と同じか高い優先度の ISR の中の終わり、mask したままの `stop`、既定の panic handler（入口から PRIMASK で mask し、記録の後に park の BASEPRI に替える）、fault は SysTick が動かないので監視の新しい記録は無い（公開された状態は Armed のままのことがある）。どれも記録の FORCE は走り、SysTick が止まった時は backstop が `MON_BEAT` の停止から 4S 後に 1 回報告して以後毎回 FORCE | 同上 | 同上 | 入れなければ `MON_BEAT` の行。独自の panic handler が mask するかどうかはそのコード次第 |
 | `Safe` の drop | trip（`DROPPED`） | **W**（drop から） | host（`a_dropped_safe_trips_and_…`） | — |
 | 監視 core の停止（trip なし） | `MON_BEAT` | **4S + 2S + 2M' + W** | model（B6、G4）+ host（backstop の試験）、H | owner 側の SysTick が動くこと |
 | 監視 core の停止、未承認の trip あり（release 直後を含む） | backstop | **S + M' + W** | model（B1）、H | 報告した core が生きていること |

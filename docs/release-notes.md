@@ -50,6 +50,12 @@ STATIC
   `__rp1_reset0` and proc1's must be `__rp1_reset1`, both in the loaded `.boot` section. Before,
   any decoded function passed, e.g. an ISRAM handler, which a cold boot would enter before
   startup copies ISRAM. Images built by `cargo rp1 build` are unchanged and pass. Host tests.
+- **STATIC.** Fix: the default panic handler masks interrupts (PRIMASK) at entry, before it gives
+  up the log claim and records the panic; before, a device or SysTick handler of the panicked
+  core could run between the record and the park mask. The park itself is unchanged (BASEPRI at
+  priority 2, then interrupts on, so SCMI and faults are still served). Custom panic handlers
+  are unchanged. NMI and HardFault are not masked. Host test.
+
 - **STATIC.** Fix: `interrupt::Line::disable` ends with DSB and ISB, so no new entry of the
   line's handler starts after `disable` returns (the documented order "disable and unpend the
   separately owned line first" before a driver release now holds on every ARMv7-M core).

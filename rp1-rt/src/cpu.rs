@@ -61,6 +61,12 @@ pub(crate) fn sync() {
 
 #[cfg(feature = "default-panic-handler")]
 #[inline(always)]
+pub(crate) fn disable_interrupts() {
+    unsafe { asm!("cpsid i", options(nostack, preserves_flags)) };
+}
+
+#[cfg(feature = "default-panic-handler")]
+#[inline(always)]
 pub(crate) fn enable_interrupts() {
     unsafe { asm!("cpsie i", options(nostack, preserves_flags)) };
 }
