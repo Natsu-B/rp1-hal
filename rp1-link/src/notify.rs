@@ -422,7 +422,7 @@ fn deliver_startup_from(link: *mut u8, window_live: impl Fn() -> bool) {
     // Entry and IRQ can both observe the commit. Serialize link-ticket publication
     // with local pulses while leaving PERSTn delivery available.
     mmio::section(|| {
-        let word = |offset| unsafe { link.add(offset).cast::<u32>().read_volatile() };
+        let word = |offset| unsafe { link.wrapping_add(offset).cast::<u32>().read_volatile() };
         let status = || word(rp1_proto::link::SHM_STATUS);
         if matches!(status(), 0 | rp1_proto::link::SHM_WINDOW_LOST) || !window_live() {
             return;
@@ -530,7 +530,7 @@ impl HostIrq {
     }
 
     fn load_ctrl(ctrl: *const u8, offset: usize) -> u32 {
-        u32::from_le(unsafe { ctrl.add(offset).cast::<u32>().read_volatile() })
+        u32::from_le(unsafe { ctrl.wrapping_add(offset).cast::<u32>().read_volatile() })
     }
 
     pub(crate) fn retry(&mut self) -> bool {
