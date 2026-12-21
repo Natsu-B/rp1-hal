@@ -547,10 +547,13 @@ impl<const N: u8, P: CompletePins<N>, const CORE: u8> I2c<N, P, Target, Irq<N, C
 }
 
 impl<const N: u8, P: CompletePins<N>, const CORE: u8> Blocking<'_, N, P, CORE, Target> {
-    /// Wait in unmasked thread mode using the managed I²C IRQ and wait timer. An elapsed
-    /// deadline returns [`TargetError::Timeout`] before the first step.
+    /// Wait in unmasked thread mode using the managed I²C IRQ and wait timer. A disabled
+    /// managed line returns `Wait(IrqUnavailable)` and an elapsed deadline
+    /// [`TargetError::Timeout`], both before the first step.
     pub fn next_event_until(&mut self, end: Deadline) -> Result<Event, TargetError> {
         self.timer.thread_context()?;
+        // A step can consume an event, so a disabled line is refused before it.
+        irq_wait::check_target_irq::<N, CORE>()?;
         let timer = &mut *self.timer;
         self.bus.run_until(end, |io, end| {
             irq_wait::wait_target::<N, CORE>(timer, io, EVENTS, end)

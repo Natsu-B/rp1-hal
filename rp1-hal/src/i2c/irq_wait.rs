@@ -119,6 +119,11 @@ fn probe_target(io: &mut impl Io, mask: u32) -> Option<Result<(), Error>> {
     (io.read(RAW) & mask != 0).then_some(Ok(()))
 }
 
+/// The managed line's admission for target event waits, before the first step.
+pub(super) fn check_target_irq<const N: u8, const CORE: u8>() -> Result<(), Error> {
+    Ok(check_irq::<N, CORE>()?)
+}
+
 #[inline(never)]
 pub(super) fn wait_target<const N: u8, const CORE: u8>(
     timer: &mut WaitTimer,

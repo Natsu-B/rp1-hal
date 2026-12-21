@@ -50,6 +50,10 @@ STATIC
   `__rp1_reset0` and proc1's must be `__rp1_reset1`, both in the loaded `.boot` section. Before,
   any decoded function passed, e.g. an ISRAM handler, which a cold boot would enter before
   startup copies ISRAM. Images built by `cargo rp1 build` are unchanged and pass. Host tests.
+- **STATIC.** Fix: I²C target `blocking(..).next_event_until` refuses a disabled managed IRQ line
+  with `TargetError::Wait(IrqUnavailable)` before it steps the event stream, as the controller
+  adaptor does; before, it could consume a pending event (or answer a read with filler) first.
+
 - **STATIC.** Fix: I²C target `next_event_until` (polling and blocking) reports an event
   that arrived before the deadline instead of `Timeout`; before, an event that raced the deadline
   was left for the next call. A deadline that has elapsed at entry still steps nothing. Host test.
