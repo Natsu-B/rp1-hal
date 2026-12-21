@@ -201,20 +201,17 @@ STATIC（`rp1-build`、`cargo-rp1`）: 線は宣言で所有したコアにだ�
 |---|---|
 | `gpio_irq = [..]` | `IO_BANK0: Line<0>` と各ピンの `gpioN: PinIrq<N, CORE>` |
 | `doorbell = N` | `IO_BANK0` はドアベル専用なら `FixedDoorbell`、アプリハンドラと共用する生成線なら `SharedDoorbell`。ドアベル自体は `ProcNResources.doorbell: rp1::DoorbellK` |
-| `pwm0` / `pwm1` | `PWM0: Line<5>` / `PWM1: Line<41>` |
-| `i2c0`〜`i2c3` | `I2C0: Line<7>`、`I2C1: Line<8>`、`I2C2: Line<9>`、`I2C3: Line<10>` |
-| raw `spi0` / `spi1` / `spi3` | `SPIn: Line<{19+n}>` |
-| proc0 の raw SPI2 / SPI5 | `SPI2: Line<21>`、`SPI5: Line<24>` |
+| raw `pwm0` / `pwm1` | `PWM0: Line<5>` / `PWM1: Line<41>` |
+| raw `i2c0`〜`i2c3` | `I2C0: Line<7>`、`I2C1: Line<8>`、`I2C2: Line<9>`、`I2C3: Line<10>` |
+| raw `spi0` / `spi1` / `spi2` / `spi3` / `spi5` | `SPIn: Line<{19+n}>` |
 | `timer = ["ALARMn"]` | `TIMER_n: Line<{26+n}>` |
 | `wait_timer = "ALARMn"` | `ProcNResources.wait_timer: WaitTimer` と自動 TIMER_n ハンドラ |
-| UART0〜4 / SPI0・1・3 / I2C0〜3 と同じコアの `wait_timer` | インスタンスの Parts が線を所有し、ISRAM のハンドラを生成 |
-| proc0 の SPI2 / SPI5 と `wait_timer` | Parts が優先度 4 の線を所有し、ISRAM のハンドラを生成 |
+| UART0〜4 / SPI0〜3・5 / I2C0〜3 / PWM0・1 と同じコアの `wait_timer` | インスタンスの Parts が線を所有し、ISRAM のハンドラを生成 |
 | raw `uart0`〜`uart4` | `UART0: Line<25>`、`UART1`〜`UART4`: 42〜45 |
 | `adc` と同じコアの `wait_timer` | `rp1::AdcParts` が線を所有し、ISRAM の ADC_FIFO ハンドラを生成 |
 | raw `adc` | `ADC_FIFO: Line<52>` |
 
-- 生成と ELF 検査は `rp1_build::board::irq_routes_for()` を共用する。SPI2 / SPI5 の IRQ 公開は proc0 に限る（§4）。
-  proc1 はポーリングを使う。
+- 生成と ELF 検査は `rp1_build::board::irq_routes_for()` を共用する。
 - `cargo rp1 check` / `build` は、既定ハンドラ以外のベクタを note の OWNERSHIP と照合する。所有しない線や
   表に無い線にハンドラを置くとビルドエラー。
 - 渡さない線: `log` の UART0、`host_irq = true` のときの `TIMER_3`、システム用の PCIE_OUT（53）・
@@ -272,7 +269,7 @@ wait ISR を生成する。他の構成でもアラームは同じコアの raw 
 | raw UART | `enable_rx_interrupt` / `enable_tx_interrupt`、`interrupt_status` | UART1 の生成ハンドラは待機に属さない asserted 源をマスクする |
 | I2C / raw SPI | `enable_interrupt(mask)`、`interrupt_status`、`clear_interrupt` | 下の `+0x108` を開ける |
 | ADC | `adc.blocking(&mut p.wait_timer)` が FIFO の源を管理 | `custom_adc_handler = true` で raw の線とアプリのハンドラを使う |
-| PWM | ドライバに API は無い（初期化で INTE = 0） | 源を開けるのは PAC の生書き込み |
+| PWM | `channel.blocking(&mut p.wait_timer)` がチャネルの reload 源を管理（[PWM](pwm.md#reload-wait)） | `custom_pwmN_handler = true` で raw の線とアプリのハンドラを使う。raw の源を開ける API は無く（初期化で INTE = 0）、PAC の生書き込み |
 
 I2C と SPI の割り込みは、コントローラのマスクの先にある RP1 の出力イネーブル（ブロックの `+0x108`、
 `IRQ_EN` = bit 0）を通る。閉じていると、マスクを外した源が立っていても NVIC に届かない（HW）。
@@ -353,6 +350,4 @@ IRQ40 は全 DMA チャネルの共通線で、DMA はコア 1 つが専有す�
 ## 5. まだ無いもの
 
 - I2C / SPI / UART の async API と、ISR 内で進行する転送。
-- I2C ターゲットモード。
-- PWM の割り込み API。
 - 入れ子（システム割り込み + 利用者のハンドラ）のスタック量の実測。
