@@ -68,8 +68,8 @@ pub(crate) fn generate(
         let ty = type_path(r.type_name);
         writeln!(
             output,
-            "const _: () = assert!(::core::mem::size_of::<{ty}>() == REGIONS[{index}].elem_size as usize, {:?});\n\
-             const _: () = assert!(<{ty} as Message>::TYPE_ID == REGIONS[{index}].type_id, {:?});",
+            "const _: () = ::core::assert!(::core::mem::size_of::<{ty}>() == REGIONS[{index}].elem_size as usize, {:?});\n\
+             const _: () = ::core::assert!(<{ty} as Message>::TYPE_ID == REGIONS[{index}].type_id, {:?});",
             format!(
                 "SHM region {} has a Rust type size different from its registration",
                 r.name

@@ -39,12 +39,12 @@ pub fn message(input: TokenStream) -> TokenStream {
     };
     quote! {
         const _: () = {
-            assert!(::core::mem::size_of::<#name>() > 0, "Message must not be empty");
-            assert!(::core::mem::size_of::<#name>() == 0 #( + ::core::mem::size_of::<#types>() )*, "Message must have no padding");
+            ::core::assert!(::core::mem::size_of::<#name>() > 0, "Message must not be empty");
+            ::core::assert!(::core::mem::size_of::<#name>() == 0 #( + ::core::mem::size_of::<#types>() )*, "Message must have no padding");
         };
         unsafe impl ::rp1_proto::Message for #name {
             const TYPE_ID: u64 = {
-                let mut h = ::rp1_proto::hash(concat!(module_path!(), "::", stringify!(#name)).as_bytes());
+                let mut h = ::rp1_proto::hash(::core::concat!(::core::module_path!(), "::", ::core::stringify!(#name)).as_bytes());
                 h ^= ::core::mem::size_of::<Self>() as u64;
                 #( h = h.wrapping_mul(0x100_0000_01b3) ^ <#types as ::rp1_proto::Message>::TYPE_ID;
                    h = h.wrapping_mul(0x100_0000_01b3) ^ ::core::mem::offset_of!(Self, #fields) as u64; )*
