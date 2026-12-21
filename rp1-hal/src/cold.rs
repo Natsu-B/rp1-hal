@@ -333,7 +333,7 @@ pub(crate) fn bring_up() -> Result<(u32, u32, u32), ColdError> {
     modify(PCIE_CONTROL, |v| v & !(1 << 7));
     modify(PCIE_INTE, |v| v | 1);
     poll_us(20_000, || read(PCIE_MONITOR2) & (1 << 16) != 0)
-        .ok_or(ColdError::CoreAlive(read(PCIE_MONITOR2)))?;
+        .ok_or_else(|| ColdError::CoreAlive(read(PCIE_MONITOR2)))?;
 
     // State 5: DBI config, BARs and inbound ATU windows, then enable LTSSM; wait (<=24 ms) link.
     write(PCIE_SEL, 0);
@@ -372,7 +372,7 @@ pub(crate) fn bring_up() -> Result<(u32, u32, u32), ColdError> {
     modify(PCIE_CONTROL, |v| v & !1);
     modify(PCIE_INTE, |v| v | 0x48);
     let link = poll_us(24_000, || read(PCIE_MONITOR2) & (1 << 20) != 0)
-        .ok_or(ColdError::LinkTimeout(read(PCIE_MONITOR2)))?;
+        .ok_or_else(|| ColdError::LinkTimeout(read(PCIE_MONITOR2)))?;
     Ok((perstn, link, read(PCIE_MONITOR2)))
 }
 
