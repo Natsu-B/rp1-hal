@@ -501,9 +501,8 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
     let overlay = file
         .section_by_name(".rp1.dtbo")
         .ok_or("missing embedded overlay")?;
-    if overlay.data()?.get(..4) != Some(&[0xd0, 0x0d, 0xfe, 0xed]) {
-        return Err("invalid embedded overlay".into());
-    }
+    rp1_dt::fdt::Fdt::parse(overlay.data()?)
+        .map_err(|e| format!("invalid embedded overlay: {e}"))?;
     let (exclusive_instructions, resident, hot_exits) =
         check_instructions(&file, objdump, image_end as u32, safety)?;
     Ok(Report {

@@ -59,7 +59,11 @@ __rp1_reset0:
     .section .note.rp1,\"a\",%note
     .incbin \"@NOTE@\"
     .section .rp1.dtbo,\"a\",%progbits
-    .byte 0xd0, 0x0d, 0xfe, 0xed
+    .byte 0xd0, 0x0d, 0xfe, 0xed, 0, 0, 0, 72, 0, 0, 0, 56, 0, 0, 0, 72
+    .byte 0, 0, 0, 40, 0, 0, 0, 17, 0, 0, 0, 16, 0, 0, 0, 0
+    .byte 0, 0, 0, 0, 0, 0, 0, 16
+    .space 16
+    .byte 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 9
 ";
 const IRQS0: &str = "
     .section .vectors.proc0.irq,\"a\",%progbits
@@ -385,6 +389,25 @@ fn each_reset_vector_is_its_cores_boot_stub() {
     fs::write(&elf, &bytes).unwrap();
     let error = check_image(&elf).unwrap_err().to_string();
     assert!(error.contains("missing __rp1_reset1 in .boot"), "{error}");
+}
+
+#[test]
+fn the_embedded_overlay_must_parse_as_an_fdt() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = link(dir.path(), LEAF, [0; 4]);
+    let mut bytes = fs::read(&elf).unwrap();
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    let (start, len) = file
+        .section_by_name(".rp1.dtbo")
+        .unwrap()
+        .file_range()
+        .unwrap();
+    // The magic stays; the total size claims one byte more than the section holds.
+    let at = start as usize + 4;
+    bytes[at..at + 4].copy_from_slice(&(len as u32 + 1).to_be_bytes());
+    fs::write(&elf, &bytes).unwrap();
+    let error = check_image(&elf).unwrap_err().to_string();
+    assert!(error.contains("invalid embedded overlay"), "{error}");
 }
 
 #[test]

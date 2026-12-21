@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** `cargo rp1 check` parses the embedded `.rp1.dtbo` as an FDT (header, total size,
+  structure block) instead of comparing its magic only, as `docs/build.md` describes; an overlay
+  that the loader would reject (e.g. `truncated DTB`) is refused at check time. Host test.
+
 - **STATIC.** `cargo rp1 check` refuses an image whose reset vectors are not the boot stubs:
   proc0's vector 1 (which ELF entry and NOTE `ENTRY` must already equal) must be
   `__rp1_reset0` and proc1's must be `__rp1_reset1`, both in the loaded `.boot` section. Before,
