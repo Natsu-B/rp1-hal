@@ -108,19 +108,30 @@ extern "C" fn rp1boot_main(dtb: usize) -> ! {
     }
 }
 
+/// The loader's image and heap: written while the inputs are still read.
+fn loader_range() -> Range {
+    Range {
+        name: "rp1boot",
+        start: cpu::image_start(),
+        end: cpu::heap_end(),
+    }
+}
+
 /// Reads a firmware-owned range (DTB, bundle) as a byte slice.
-fn mem(start: u64, len: u64) -> &'static [u8] {
-    // SAFETY: the VPU firmware placed these ranges in RAM before entering the loader; they are
-    // only read, and nothing else runs on the system.
-    unsafe { core::slice::from_raw_parts(start as *const u8, len as usize) }
+fn mem(name: &'static str, start: u64, len: u64) -> Result<&'static [u8], String> {
+    let range = Range::from_size(name, start, len)?;
+    range.check_input(&loader_range())?;
+    // SAFETY: the VPU firmware placed this range in RAM before entering the loader; it is
+    // mapped, outside the loader's own memory, only read, and nothing else runs on the system.
+    Ok(unsafe { core::slice::from_raw_parts(start as *const u8, len as usize) })
 }
 
 enum Never {}
 
 fn run(dtb_addr: usize) -> Result<Never, String> {
     // 1. The firmware DTB.
-    let dtb_len = rp1_dt::fdt::total_size(mem(dtb_addr as u64, 8))? as u64;
-    let dtb_in = mem(dtb_addr as u64, dtb_len);
+    let dtb_len = rp1_dt::fdt::total_size(mem("firmware DTB", dtb_addr as u64, 8)?)? as u64;
+    let dtb_in = mem("firmware DTB", dtb_addr as u64, dtb_len)?;
     let mut fdt = Fdt::parse(dtb_in)?;
     log!("firmware DTB parsed");
     let chosen = fdt.find("/chosen").ok_or("DTB has no /chosen")?;
@@ -161,7 +172,7 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
 
     // 2. Bundle: id against the cmdline token, then every element hash.
     let t = cpu::ms();
-    let b = verify_bundle(mem(start, end - start), &bootargs, |d| {
+    let b = verify_bundle(mem("bundle", start, end - start)?, &bootargs, |d| {
         Sha256::digest(d).into()
     })?;
     log!(
@@ -257,11 +268,7 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
         .ok_or("kernel copy overflow")?;
     let out = final_dtb(&fdt)?;
     let mut ranges = Vec::from([
-        Range {
-            name: "rp1boot",
-            start: cpu::image_start(),
-            end: cpu::heap_end(),
-        },
+        loader_range(),
         Range {
             name: "kernel",
             start: KERNEL_BASE,

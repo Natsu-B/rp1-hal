@@ -366,6 +366,25 @@ impl Range {
         Ok(Self { name, start, end })
     }
 
+    /// A firmware-provided input (DTB, bundle), checked before the loader reads it: not at
+    /// address 0, inside the RAM mapping, and apart from the loader's own memory, which it
+    /// writes while it still reads the inputs.
+    pub fn check_input(&self, loader: &Range) -> Result<()> {
+        if self.start == 0 || self.end > RAM_MAP_END {
+            return Err(format!(
+                "{} {:#x}..{:#x} is outside mapped RAM",
+                self.name, self.start, self.end
+            ));
+        }
+        if overlap(&[*self, *loader]).is_some() {
+            return Err(format!(
+                "{} {:#x}..{:#x} overlaps {} {:#x}..{:#x}",
+                self.name, self.start, self.end, loader.name, loader.start, loader.end
+            ));
+        }
+        Ok(())
+    }
+
     /// A non-empty destination must fit both mapped RAM and a DT memory bank.
     pub fn check_ram(&self, memory: &[(u64, u64)]) -> Result<()> {
         if self.start < self.end
@@ -506,6 +525,27 @@ mod tests {
                 .check_ram(&[(0, u64::MAX)])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn inputs_are_read_only_inside_mapped_ram_and_apart_from_the_loader() {
+        let loader = Range::from_size("rp1boot", 0x8_0000, 0x10_0000).unwrap();
+        let input = |start, size| Range::from_size("bundle", start, size).unwrap();
+        assert!(input(0x200_0000, 0x1000).check_input(&loader).is_ok());
+        assert!(input(RAM_MAP_END - 8, 8).check_input(&loader).is_ok());
+        for (start, size) in [
+            (0, 0x1000),
+            (RAM_MAP_END, 0x100_0000),
+            (RAM_MAP_END - 8, 16),
+            (0x8_0000, 8),
+            (0x7_fff8, 16),
+            (0x17_fff8, 8),
+        ] {
+            assert!(
+                input(start, size).check_input(&loader).is_err(),
+                "{start:#x}+{size:#x}"
+            );
+        }
     }
 
     #[test]

@@ -2,6 +2,12 @@
 
 STATIC
 
+- **STATIC.** rp1boot checks the firmware DTB (first its 8-byte header, then its full size) and
+  the bundle before reading them: not at address 0, inside the 1 GiB RAM mapping and apart from
+  the loader's image and heap. Before, only `end > start` was checked for the bundle, and the
+  placement checks ran after the reads. Placements seen so far are far below these limits. Host
+  test of the range rule; the loader binary was built, not run.
+
 - **STATIC.** `rp1_linux`: reopening an IRQ-driven Linux -> RP1 overwrite ring compares both
   index words before it skips the recovery kick, so a reader exactly 2^32 messages behind (equal
   low words) still gets woken for the retained data. Host test.
