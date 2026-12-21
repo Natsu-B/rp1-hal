@@ -1012,12 +1012,16 @@ pub struct Block<T> {
     session: Rc<Session>,
 }
 impl<T: Message> Block<T> {
+    /// The value, checked as by [`shm::Block::read_with`]: within its bound of 2^31 write
+    /// section starts (including sections left open and reclaimed) during the read.
     pub fn read(&self) -> Result<T> {
         self.session.check()?;
         let r = self.inner.read()?;
         self.session.check()?;
         Ok(r)
     }
+    /// Run `f` in one read section, as [`shm::Block::read_with`], with its bound: the section
+    /// must end before 2^31 write sections start.
     pub fn read_with<R>(&self, f: impl FnOnce(&shm::BlockReader<'_, T>) -> R) -> Result<R> {
         self.session.check()?;
         let r = self.inner.read_with(f)?;

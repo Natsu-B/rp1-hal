@@ -52,16 +52,21 @@ impl<T: Message> Block<T> {
         BlockWriter { block: self }
     }
     /// Current SeqLock sequence (one aligned load). Cheap change detection for pollers: an
-    /// unchanged even value means no write section ran since it was last seen. Over the RP1
-    /// outbound window this is one PCIe round trip instead of a whole-value read.
+    /// unchanged even value means no write section ran since it was last seen, unless 2^31
+    /// write sections started in between and the 32-bit sequence came back to the same value.
+    /// Over the RP1 outbound window this is one PCIe round trip instead of a whole-value read.
     pub fn sequence(&self) -> u32 {
         unsafe { ld(self.base, 0) }
     }
-    /// Reader: copy the whole value; `Err(Retry)` if a write was in progress or overlapped.
+    /// Reader: copy the whole value; `Err(Retry)` if a write was in progress or overlapped,
+    /// within the bound of [`Self::read_with`].
     pub fn read(&self) -> Result<T, Error> {
         self.read_with(|r| unsafe { read_value::<T>(r.block.base.wrapping_add(8)) })
     }
-    /// Reader: run `f` inside one SeqLock read section.
+    /// Reader: run `f` inside one SeqLock read section. The section must end before 2^31 write
+    /// sections start (about 29 h at 20 kHz): each start advances the sequence by two, counting
+    /// a section left open and the next start or reclaim that closes it, so the sequence can
+    /// return to the value it started with, and a torn value would pass.
     pub fn read_with<R>(&self, f: impl FnOnce(&BlockReader<'_, T>) -> R) -> Result<R, Error> {
         let seq = unsafe { ld(self.base, 0) };
         if seq & 1 != 0 {
