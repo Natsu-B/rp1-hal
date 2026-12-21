@@ -390,6 +390,34 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
             return Err(format!("{name} does not point to its table in .vectors").into());
         }
     }
+    // The loader starts proc0 at ENTRY's PC, and nothing has copied ISRAM or chosen a core's
+    // vectors and main yet: each core's reset vector must be its stub in the loaded `.boot`.
+    for (core, name) in [(0, "__rp1_reset0"), (1, "__rp1_reset1")] {
+        let stub = file
+            .symbols()
+            .find(|s| !s.is_undefined() && s.name() == Ok(name))
+            .filter(|s| {
+                use object::{SectionFlags, elf};
+                let executable = u64::from(elf::SHF_ALLOC | elf::SHF_EXECINSTR);
+                s.section_index()
+                    .and_then(|index| file.section_by_index(index).ok())
+                    .is_some_and(|section| {
+                        section.name() == Ok(".boot")
+                            && matches!(section.flags(),
+                                SectionFlags::Elf { sh_flags } if sh_flags & executable == executable)
+                            // The first instruction is inside the section, not only the index.
+                            && within(
+                                s.address() & !1,
+                                2,
+                                section.address()..section.address() + section.size(),
+                            )
+                    })
+            })
+            .ok_or_else(|| format!("missing {name} in .boot"))?;
+        if word(vectors.data()?, core * 512 + 4)? != stub.address() as u32 | 1 {
+            return Err(format!("proc{core} reset vector is not {name}").into());
+        }
+    }
     let headers = elf.elf_program_headers();
     if headers.is_empty() {
         return Err("invalid program header table".into());

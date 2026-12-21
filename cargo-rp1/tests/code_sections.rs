@@ -340,6 +340,54 @@ fn proc1_reset_requires_a_handler() {
 }
 
 #[test]
+fn each_reset_vector_is_its_cores_boot_stub() {
+    let dir = tempfile::tempdir().unwrap();
+    let elf = link(dir.path(), LEAF, [0; 4]);
+    check_image(&elf).unwrap();
+    let original = fs::read(&elf).unwrap();
+    let file = object::File::parse(original.as_slice()).unwrap();
+    let (vectors, _) = file
+        .section_by_name(".vectors")
+        .unwrap()
+        .file_range()
+        .unwrap();
+    let leaf = file
+        .symbols()
+        .find(|s| s.name() == Ok("leaf"))
+        .unwrap()
+        .address() as u32
+        | 1;
+    // proc1's reset vector at another decoded function.
+    let mut bytes = original.clone();
+    put_word(&mut bytes, vectors as usize + 512 + 4, leaf);
+    fs::write(&elf, &bytes).unwrap();
+    let error = check_image(&elf).unwrap_err().to_string();
+    assert!(
+        error.contains("proc1 reset vector is not __rp1_reset1"),
+        "{error}"
+    );
+    // The stub symbol keeps its `.boot` section index but names a function outside it.
+    let mut bytes = original.clone();
+    put_word(
+        &mut bytes,
+        symbol_offset(&original, "__rp1_reset0") + 4,
+        leaf,
+    );
+    fs::write(&elf, &bytes).unwrap();
+    let error = check_image(&elf).unwrap_err().to_string();
+    assert!(error.contains("missing __rp1_reset0 in .boot"), "{error}");
+    // The same with a zero-sized symbol and the vector moved along: no extent check sees it.
+    let mut bytes = original.clone();
+    let reset1 = symbol_offset(&original, "__rp1_reset1");
+    put_word(&mut bytes, reset1 + 4, leaf);
+    put_word(&mut bytes, reset1 + 8, 0);
+    put_word(&mut bytes, vectors as usize + 512 + 4, leaf);
+    fs::write(&elf, &bytes).unwrap();
+    let error = check_image(&elf).unwrap_err().to_string();
+    assert!(error.contains("missing __rp1_reset1 in .boot"), "{error}");
+}
+
+#[test]
 fn a_vector_requires_a_decoded_instruction_at_the_function_entry() {
     let asm = format!(
         "{LEAF}

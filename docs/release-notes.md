@@ -2,6 +2,12 @@
 
 STATIC
 
+- **STATIC.** `cargo rp1 check` refuses an image whose reset vectors are not the boot stubs:
+  proc0's vector 1 (which ELF entry and NOTE `ENTRY` must already equal) must be
+  `__rp1_reset0` and proc1's must be `__rp1_reset1`, both in the loaded `.boot` section. Before,
+  any decoded function passed, e.g. an ISRAM handler, which a cold boot would enter before
+  startup copies ISRAM. Images built by `cargo rp1 build` are unchanged and pass. Host tests.
+
 - **STATIC.** Fix: a core that stops, panics or faults inside a UART0 log message no longer
   leaves the other core's main code waiting in its next log call for the rest of the firmware
   epoch. Only entries that never return to the context they run in give the claim up:
