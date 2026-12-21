@@ -316,6 +316,25 @@ fn clean_lab_profile_passes() {
     );
 }
 
+/// The loader's merge drops a DMA-disable list that an earlier overlay left in
+/// `/rp1-firmware`, so an empty `dma_disable` list (no property in the overlay) leaves none.
+#[test]
+fn an_empty_dma_disable_list_does_not_inherit_an_earlier_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let earlier = r#"/ { rp1-firmware { rp1,allow-dma-disable = "/capture"; }; };"#;
+    let source = format!("{BASE}\n{earlier}\n")
+        .replace("@EXTRA_RESERVED@", "")
+        .replace("@EXTRA_RP1@", "");
+    let base = fs::read(dtc(tmp.path(), "base", &source)).unwrap();
+    let a = generate("test", "0.1.0", &declaration(), [0; 32], [0; 20]).unwrap();
+    assert!(!a.dts.contains("rp1,allow-dma-disable"));
+    let app = fs::read(dtc(tmp.path(), "app", &a.dts)).unwrap();
+    let mut fdt = rp1_dt::fdt::Fdt::parse(&base).unwrap();
+    rp1_dt::overlay::apply_firmware(&mut fdt, &app).unwrap();
+    let firmware = fdt.find("/rp1-firmware").unwrap();
+    assert_eq!(fdt.prop(firmware, "rp1,allow-dma-disable"), None);
+}
+
 #[test]
 fn gpio_hog_on_reserved_line_is_rejected() {
     // GPIO 28..53 are Linux's (stock hog on 46, PWR LED on 44): no conflict.

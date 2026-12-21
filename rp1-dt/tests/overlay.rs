@@ -135,6 +135,38 @@ fn existing_phandles_keep_old_and_new_consumers() {
     }
 }
 
+/// `apply_firmware` drops the base's `/rp1-firmware` DMA-disable list; the overlay's own list,
+/// when it has one, is what remains. Other properties merge as in `apply`.
+#[test]
+fn firmware_overlay_owns_the_dma_disable_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = dtc(
+        tmp.path(),
+        "base",
+        r#"/dts-v1/; / { rp1-firmware { rp1,allow-dma-disable = "/old"; keep = <1>; }; };"#,
+    );
+    for (policy, want) in [
+        ("", None),
+        (r#" rp1,allow-dma-disable = "/new";"#, Some("/new")),
+    ] {
+        let ov = dtc(
+            tmp.path(),
+            "ov",
+            &format!(
+                r#"/dts-v1/; /plugin/; / {{
+            fragment@0 {{ target-path = "/"; __overlay__ {{ rp1-firmware {{ x = <2>;{policy} }}; }}; }};
+        }};"#
+            ),
+        );
+        let mut fdt = Fdt::parse(&base).unwrap();
+        rp1_dt::overlay::apply_firmware(&mut fdt, &ov).unwrap();
+        let node = fdt.find("/rp1-firmware").unwrap();
+        let list = fdt.strings(node, "rp1,allow-dma-disable");
+        assert_eq!(list.first().map(String::as_str), want, "{policy}");
+        assert!(fdt.prop(node, "keep").is_some() && fdt.prop(node, "x").is_some());
+    }
+}
+
 #[test]
 fn later_fragments_can_target_added_nodes() {
     let tmp = tempfile::tempdir().unwrap();

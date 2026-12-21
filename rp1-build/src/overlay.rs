@@ -334,7 +334,8 @@ pub fn predict_boot(base: &[u8], dtbo: &[u8], note: &[u8]) -> Result<BootPredict
         );
     }
     let mut after = before.clone();
-    rp1_dt::overlay::apply(&mut after, dtbo).map_err(|e| format!("applying the overlay: {e}"))?;
+    rp1_dt::overlay::apply_firmware(&mut after, dtbo)
+        .map_err(|e| format!("applying the overlay: {e}"))?;
     let (policy, plan) = rp1_dt::check::enforce(&before, &mut after, note)?;
     Ok(BootPrediction { policy, plan })
 }

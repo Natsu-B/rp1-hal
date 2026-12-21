@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** rp1boot drops an `rp1,allow-dma-disable` list that an earlier overlay left in
+  `/rp1-firmware` before it applies the firmware's overlay, so an empty `dma_disable` list no
+  longer inherits it. The generated overlay is unchanged.
+
 - **STATIC.** A legacy `brcm,pins` group that lists one pin twice with two different functions
   is refused; before, only the first function was checked.
 

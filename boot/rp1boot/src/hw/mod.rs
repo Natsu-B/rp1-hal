@@ -213,7 +213,7 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
     //    and mark conflicting nodes (default) or refuse (sharing design §4).
     let t = cpu::ms();
     let before = Fdt::parse(dtb_in)?;
-    rp1_dt::overlay::apply(&mut fdt, elf.section(".rp1.dtbo")?)
+    rp1_dt::overlay::apply_firmware(&mut fdt, elf.section(".rp1.dtbo")?)
         .map_err(|e| format!("applying .rp1.dtbo: {e}"))?;
     let ownership = rp1boot::enforce_linux_ownership(&before, &mut fdt, desc);
     drop(before);

@@ -190,6 +190,20 @@ pub fn apply(base: &mut Fdt, overlay: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Apply the firmware's own `.rp1.dtbo` as rp1boot does: as [`apply`], but the overlay owns the
+/// DMA-disable policy of `/rp1-firmware`, so a list already in `base` (left by an earlier
+/// overlay) is dropped first. An overlay without `rp1,allow-dma-disable` then leaves none, as
+/// its empty `dma_disable` list means.
+pub fn apply_firmware(base: &mut Fdt, overlay: &[u8]) -> Result<()> {
+    let mut next = base.clone();
+    if let Some(node) = next.find("/rp1-firmware") {
+        next.remove_prop(node, "rp1,allow-dma-disable");
+    }
+    apply_inner(&mut next, overlay)?;
+    *base = next;
+    Ok(())
+}
+
 fn apply_inner(base: &mut Fdt, overlay: &[u8]) -> Result<()> {
     let mut ov = Fdt::parse(overlay)?;
     renumber(&mut ov, base.max_phandle())?;
