@@ -8,7 +8,9 @@ shift
 for value in "$@"; do
     lab-word write command "$value" || exit 1
     i=0
-    while [ "$(lab-word read command)" != 0x00000000 ]; do
+    while :; do
+        word=$(lab-word read command) || exit 1
+        [ "$word" = 0x00000000 ] && break
         i=$((i + 1))
         if [ "$i" -gt 500 ]; then
             echo "DRIVE_STALL $value"

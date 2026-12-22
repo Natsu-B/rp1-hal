@@ -35,8 +35,11 @@ fn parse(args: &[&str]) -> Option<Command> {
     Some(match args {
         ["check"] => Command::Check,
         ["read", s] => Command::Read(slot(s)?),
+        // Only the probe client may request a probe through the nonce slot.
         // The firmware publishes its control buffer's descriptor in `control`.
-        ["write", s, v] if *s != "control" => Command::Write(slot(s)?, number(v)?),
+        ["write", s, v] if !matches!(*s, "control" | "nonce") => {
+            Command::Write(slot(s)?, number(v)?)
+        }
         _ => return None,
     })
 }
@@ -80,6 +83,7 @@ fn accepts_named_slots_and_word_values_only() {
         &["write", "reply", "4294967296"],
         &["read", "unknown"],
         &["write", "control", "0x200"],
+        &["write", "nonce", "2"],
         &["check", "1"],
     ] {
         assert_eq!(parse(args), None);
