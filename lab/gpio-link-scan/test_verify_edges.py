@@ -76,6 +76,17 @@ class Check(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify("\n".join(rows), 42)
 
+    def test_wake_at_deadline(self):
+        for mode in range(2):
+            with self.subTest(mode=mode):
+                rows = fixture()
+                idx = next(j for j, line in enumerate(rows) if line.startswith(f"GE 42 WAKE {mode} "))
+                fields = rows[idx].split()
+                fields[7] = str(int(fields[5]) + 1000)
+                rows[idx] = " ".join(fields)
+                with self.assertRaisesRegex(ValueError, "deadline"):
+                    verify("\n".join(rows), 42)
+
     def test_structure(self):
         rows = fixture()
         for bad in [rows[:3]+rows[4:], rows[:4]+rows[3:], rows[:-1]+[rows[1], rows[-1]],

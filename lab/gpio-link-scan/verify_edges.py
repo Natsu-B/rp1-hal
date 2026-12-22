@@ -118,6 +118,8 @@ def verify(text, nonce):
         fields, event = read("WAKE", mode, True)
         start, target, drive, returned, wfe, empty, levels, count = fields
         require(previous <= start < target <= drive <= returned, "scheduled toggle")
+        # The firmware's own wait deadline. A final probe there still returns the event.
+        require(returned < target + 1000, "woke only at the deadline")
         require(bool(wfe) == bool(mode), "wake WFE")
         require([empty, levels, count] == [1, PINS if mode else A, 18+mode], "wake recovery")
         check_event(event, bool(mode), 0, drive, returned)
