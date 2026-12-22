@@ -88,7 +88,7 @@ fn bench(now: u64) -> Trace {
 fn bench_before_prepare(now: u64) -> Trace {
     WORDS.clear_for_test();
     for core in 0..2 {
-        rp1_rt::status::__state_word(core).store(CoreState::Running.word(), Relaxed);
+        unsafe { rp1_rt::status::__state_word(core) }.store(CoreState::Running.word(), Relaxed);
     }
     let mut trace = Trace::default();
     trace.registers.insert(RESETS_DONE1, 1 << 19 | 1 << 4);
@@ -613,7 +613,7 @@ fn a_core_end_stores_its_state_in_the_status_word_and_forces() {
     let trace = record(bench(0), || {
         unsafe { __end(&TABLE, 1, CoreState::Panicked.word()) };
         assert_eq!(
-            rp1_rt::status::__state_word(1).load(Relaxed),
+            unsafe { rp1_rt::status::__state_word(1) }.load(Relaxed),
             CoreState::Panicked.word()
         );
         // The FORCE saw the state already stored: it was in place at the first pin write.
@@ -965,7 +965,10 @@ fn an_owner_end_while_armed_is_recorded_as_conditions() {
             assert_eq!(trip.reason, Some(Reason::Conditions), "{state:?}");
             assert_eq!((trip.pin, trip.code), (None, None));
             // The core that ended is its status word's.
-            assert_eq!(rp1_rt::status::__state_word(1).load(Relaxed), state.word());
+            assert_eq!(
+                unsafe { rp1_rt::status::__state_word(1) }.load(Relaxed),
+                state.word()
+            );
             assert_eq!(crate::read(EN.ctrl() as usize), EN.safe_ctrl());
             assert_eq!(crate::read(MOTOR.ctrl() as usize), MOTOR.safe_ctrl());
         });
@@ -980,7 +983,7 @@ fn a_core_end_seen_before_its_force_completed_is_conditions() {
     for forced_en in [false, true] {
         record(bench(0), || {
             let safe = armed();
-            rp1_rt::status::__state_word(1).store(CoreState::Stopped.word(), Relaxed);
+            unsafe { rp1_rt::status::__state_word(1) }.store(CoreState::Stopped.word(), Relaxed);
             if forced_en {
                 crate::test_mmio::write(EN.ctrl() as usize, EN.safe_ctrl());
             }
@@ -1065,7 +1068,7 @@ fn a_core_that_is_not_running_but_not_ended_is_conditions() {
     ] {
         record(bench(0), || {
             let safe = armed();
-            rp1_rt::status::__state_word(1).store(CoreState::NotStarted.word(), Relaxed);
+            unsafe { rp1_rt::status::__state_word(1) }.store(CoreState::NotStarted.word(), Relaxed);
             if let Some((address, value, _)) = foreign {
                 crate::test_mmio::write(address, value);
             }

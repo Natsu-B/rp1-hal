@@ -17,6 +17,7 @@ fn from_safe_code(p: rp1::Proc1Resources) {
     let _ = safety::Reporter::__new(&rp1::safety::TABLE, 0);
     let _ = safety::ThreadBeat::__new();
     let _ = p.safety;
+    let _ = rp1_rt::status::__state_word(0);
 }
 
 fn main() {}

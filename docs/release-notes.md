@@ -7,6 +7,8 @@ STATIC
   a zero or out-of-range configured timeout. These include a UART in reset, a busy or
   recovering ADC and an unavailable wait IRQ. Empty UART reads and writes still return
   zero. Host tests.
+- **STATIC.** Breaking change for callers of the hidden `rp1_rt::status::__state_word`:
+  it now requires `unsafe`. Only the safety gate may load and store this word.
 
 - **STATIC.** `RingTx::writable_up_to(max)`: free slots capped at `max`, rereading the reader's
   tail only when the cached one shows fewer than `max` free. The link's capped reservations use it.

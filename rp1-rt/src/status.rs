@@ -368,10 +368,14 @@ fn publish_state(core: u32, state: CoreState) {
 
 /// The status word `STATE` of `core`, for the safety outputs' gate: the gate loads and stores
 /// the same atomic word as this module, never the word through another pointer.
+///
+/// # Safety
+/// Only the safety gate may use this word, and only for loads and stores in its
+/// state protocol. Never perform a read-modify-write on shared SRAM.
 #[cfg(feature = "safety")]
 #[doc(hidden)]
 #[inline(always)]
-pub fn __state_word(core: u32) -> &'static AtomicU32 {
+pub unsafe fn __state_word(core: u32) -> &'static AtomicU32 {
     // Spelled out rather than through `field`: the gate's handlers are resident and call
     // nothing outside it (design §3.9 C-1).
     #[cfg(all(target_arch = "arm", target_os = "none"))]

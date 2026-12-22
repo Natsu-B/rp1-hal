@@ -69,3 +69,11 @@ error[E0133]: call to unsafe function `ThreadBeat::__new` is unsafe and requires
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
    |
    = note: consult the function's documentation for information on how to avoid undefined behavior
+
+error[E0133]: call to unsafe function `rp1_rt::status::__state_word` is unsafe and requires unsafe block
+  --> tests/ui_safety/generated_entries_are_unsafe.rs:20:13
+   |
+20 |     let _ = rp1_rt::status::__state_word(0);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ call to unsafe function
+   |
+   = note: consult the function's documentation for information on how to avoid undefined behavior

@@ -185,14 +185,14 @@ impl<R> gate::Io for Hw<R> {
     fn load(&mut self, word: gate::Word) -> u32 {
         match gate_word(word) {
             Ok(word) => load(word),
-            Err(core) => load_atomic(rp1_rt::status::__state_word(core as u32)),
+            Err(core) => load_atomic(unsafe { rp1_rt::status::__state_word(core as u32) }),
         }
     }
     #[inline(always)]
     fn store(&mut self, word: gate::Word, value: u32) {
         match gate_word(word) {
             Ok(word) => store(word, value),
-            Err(core) => store_atomic(rp1_rt::status::__state_word(core as u32), value),
+            Err(core) => store_atomic(unsafe { rp1_rt::status::__state_word(core as u32) }, value),
         }
     }
     #[inline(always)]
