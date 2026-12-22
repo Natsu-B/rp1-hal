@@ -32,6 +32,7 @@ It also covers AMP with Linux on the BCM2712, and a BCM2712 third-stage loader (
 - Loader: [docs/loader.md](docs/loader.md)
 - Shared memory: [docs/protocol.md](docs/protocol.md)
 - Build and declarations: [docs/build.md](docs/build.md), [docs/declaration-and-note.md](docs/declaration-and-note.md)
+- [API stability at 1.0](docs/stability.md)
 - STATIC · The shared-memory protocol is its own and does not interoperate with OpenAMP or rpmsg ([comparison](docs/design.md#61-rp1-proto-と-openamprpmsg-の比較)).
 - STATIC · `examples/dual-core` serves a named `ping` RPC on proc1. Call it from Linux with `linux-ping [rounds]`.
 - Drivers: [I2C](docs/i2c.md), [ADC](docs/adc.md), [SPI](docs/spi.md)
