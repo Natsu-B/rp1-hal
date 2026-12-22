@@ -9,6 +9,9 @@ name = "timer-parity"
 test = false
 bench = false
 
+[features]
+periodic = []
+
 [dependencies]
 lab-support = { path = "../support" }
 embedded-hal = "1"

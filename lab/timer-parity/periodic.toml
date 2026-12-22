@@ -1,0 +1,15 @@
+[package]
+name = "timer-parity"
+version.workspace = true
+
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+[package.metadata.rp1.proc0]
+wait_timer = "ALARM0"
+periodic = "wait_timer"
+
+[package.metadata.rp1.proc1]
+periodic = "ALARM1"
