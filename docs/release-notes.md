@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** rp1boot stops before RP1 starts if the initramfs or the loader's own memory
+  overlaps `/memreserve/` or an enabled `/reserved-memory` range. Before, only the kernel and
+  the final DTB were checked. Host test.
+
 - **STATIC.** [GPIO edge events](interrupts.md#gpio-の時刻付きエッジ) retain eight timestamped observations per pin and report evictions on read.
 
 - **STATIC.** On `rp1-linux` poll rings with spin enabled, a waiting `recv` can now report

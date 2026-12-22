@@ -1,7 +1,7 @@
 //! T6 (STATIC): the loader's ownership step on synthetic merged DTBs compiled by dtc.
 use rp1_dt::fdt::Fdt;
 use rp1_proto::note::{self, ownership_kind};
-use rp1boot::{DTB_OUT_MAX, Ownership, enforce_linux_ownership, final_dtb};
+use rp1boot::{DTB_OUT_MAX, Ownership, Range, check_reserved, enforce_linux_ownership, final_dtb};
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -135,6 +135,44 @@ fn aon_i2c_pull_follows_firmware_compatible() {
         fdt.set_prop(n, "compatible", format!("{compatible}\0").into_bytes());
         assert_eq!(rp1boot::aon_i2c_pull(&fdt).unwrap(), expected);
     }
+}
+
+#[test]
+fn reservations_stop_the_loader_and_initramfs_ranges() {
+    let (mut fdt, _) = merged("", &[]);
+    let reserved = fdt.child_or_add(0, "reserved-memory");
+    fdt.set_prop(reserved, "#address-cells", 2u32.to_be_bytes().to_vec());
+    fdt.set_prop(reserved, "#size-cells", 1u32.to_be_bytes().to_vec());
+    let mut reserve = |name: &str, start: u32, size: u32| {
+        let node = fdt.child_or_add(reserved, name);
+        let reg = [0, start, size].map(u32::to_be_bytes).concat();
+        fdt.set_prop(node, "reg", reg);
+        (fdt.clone(), node)
+    };
+    let loader = Range::from_size("rp1boot", 0x8_0000, 0x310_0000).unwrap();
+    let initramfs = Range::from_size("initramfs", 0x2e84_a000, 0x7b_5434).unwrap();
+
+    // Reservations that only touch a range are no overlap.
+    reserve("atf@0", 0, 0x8_0000);
+    let (fdt, _) = reserve("below@2e800000", 0x2e80_0000, 0x4_a000);
+    check_reserved(&fdt, [&loader, &initramfs]).unwrap();
+
+    let (mut fdt, ramoops) = reserve("ramoops@2e900000", 0x2e90_0000, 0x1_0000);
+    check_reserved(&fdt, [&loader]).unwrap();
+    let e = check_reserved(&fdt, [&loader, &initramfs]).unwrap_err();
+    assert!(
+        e.contains("initramfs") && e.contains("0x2e900000+0x10000"),
+        "{e}"
+    );
+    fdt.set_prop(ramoops, "status", b"disabled\0".to_vec());
+    check_reserved(&fdt, [&loader, &initramfs]).unwrap();
+
+    fdt.memreserve.push((0x300_0000, 0x1000));
+    let e = check_reserved(&fdt, [&loader, &initramfs]).unwrap_err();
+    assert!(
+        e.contains("rp1boot") && e.contains("0x3000000+0x1000"),
+        "{e}"
+    );
 }
 
 fn applied(o: Ownership) -> Vec<String> {

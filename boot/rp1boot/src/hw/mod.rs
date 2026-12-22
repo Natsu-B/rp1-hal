@@ -11,8 +11,8 @@ use alloc::vec::Vec;
 use rp1_dt::fdt::Fdt;
 use rp1_proto::{bundle, note};
 use rp1boot::{
-    DTB_OUT, Elf, KERNEL_BASE, Ownership, Range, final_dtb, hex, kernel_header, overlap,
-    verify_bundle,
+    DTB_OUT, Elf, KERNEL_BASE, Ownership, Range, check_reserved, final_dtb, hex, kernel_header,
+    overlap, verify_bundle,
 };
 
 use sha2::{Digest, Sha256};
@@ -238,27 +238,23 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
 
     // 5. Linux initrd = the bundle's initramfs, in place.
     let chosen = fdt.find("/chosen").ok_or("DTB lost /chosen")?;
-    match initramfs {
+    let initrd = match initramfs {
         Some(e) => {
             let s = start
                 .checked_add(u64::from(e.offset))
                 .ok_or("initrd start overflow")?;
-            fdt.set_prop(chosen, "linux,initrd-start", s.to_be_bytes().to_vec());
-            fdt.set_prop(
-                chosen,
-                "linux,initrd-end",
-                s.checked_add(u64::from(e.len))
-                    .ok_or("initrd end overflow")?
-                    .to_be_bytes()
-                    .to_vec(),
-            );
+            let r = Range::from_size("initramfs", s, u64::from(e.len))?;
+            fdt.set_prop(chosen, "linux,initrd-start", r.start.to_be_bytes().to_vec());
+            fdt.set_prop(chosen, "linux,initrd-end", r.end.to_be_bytes().to_vec());
             log!("initrd = bundle initramfs {s:#x}+{:#x}", e.len);
+            Some(r)
         }
         None => {
             fdt.remove_prop(chosen, "linux,initrd-start");
             fdt.remove_prop(chosen, "linux,initrd-end");
+            None
         }
-    }
+    };
     let (text_offset, image_size) = kernel_header(kernel)?;
     let load = KERNEL_BASE
         .checked_add(text_offset)
@@ -310,27 +306,12 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
             a.name, a.start, a.end, b.name, b.start, b.end
         ));
     }
-    // What Linux must not get: none of our writes may land in a reservation.
-    let mut reserved: Vec<(u64, u64)> = fdt.memreserve.clone();
-    if let Some(rm) = fdt.find("/reserved-memory") {
-        for &c in &fdt.nodes[rm].children {
-            if fdt.enabled(c) && fdt.prop(c, "reg").is_some() {
-                reserved.extend(fdt.reg(c)?);
-            }
-        }
-    }
-    for r in &ranges[1..] {
-        if matches!(r.name, "kernel" | "final DTB")
-            && let Some((a, s)) = reserved
-                .iter()
-                .find(|(a, s)| *a < r.end && a.saturating_add(*s) > r.start)
-        {
-            return Err(format!(
-                "{} {:#x}..{:#x} overlaps reserved memory {a:#x}+{s:#x}",
-                r.name, r.start, r.end
-            ));
-        }
-    }
+    // No reservation may cover memory the loader writes or the initramfs Linux keeps using.
+    let kept = ranges
+        .iter()
+        .filter(|r| matches!(r.name, "rp1boot" | "kernel" | "final DTB"))
+        .chain(&initrd);
+    check_reserved(&fdt, kept)?;
 
     // 6. RP1: reset into the bootrom, load the image, handoff word, start (PoC sequence).
     let image = elf.image(rp1_proto::SRAM_START, RP1_IMAGE_MAX)?;

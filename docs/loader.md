@@ -166,7 +166,7 @@ v0.1 は「overlay 適用後の検査で衝突が 1 件でもあれば停止（�
 | ハッシュ | 束全体（28.7 MB）の SHA-256 を 183 ms（EL2 で恒等写像の MMU・キャッシュを有効にした後） | HW。PoC はキャッシュ無しで Image の SHA-256 に約 13 s |
 | overlay | `rp1-dt::overlay::apply`（純 Rust）。fixture と実ボードの DTB で `fdtoverlay` と同じ木になる（ホスト試験）。当てた後に `rp1_dt::check::check`（`gpio-reserved-ranges` の縮小 + `final_conflicts`）。実機では適用と検査で 1 ms | STATIC + HW |
 | initrd | `/chosen/linux,initrd-*` を束の中の initramfs の範囲（8 byte）に書き換える。コピーしない | HW（Linux が initramfs から `~ #`） |
-| 配置 | ローダー 0x80000（ファームの表示は「offset 0x200000」だが実際は 0x80000 で動く、HW）、カーネル 0x06000000、最終 DTB 0x20200000。ローダー・束・元の DTB・shm・最終 DTB の予約と重なれば停止 | HW |
+| 配置 | ローダー 0x80000（ファームの表示は「offset 0x200000」だが実際は 0x80000 で動く、HW）、カーネル 0x06000000、最終 DTB 0x20200000。ローダー（heap を含む）・カーネル・束・元の DTB・shm・最終 DTB が互いに重なれば停止。`/memreserve/` と有効な `/reserved-memory` の `reg` に重なれば停止するのは、ローダー・カーネル・最終 DTB・束の中の initramfs（STATIC、ホスト試験）。shm の予約は所有検査が見る（declaration-and-note.md §3.2）。束の残りと元の DTB は Linux に渡した後は使わないので、予約とは照合しない | HW |
 | RP1 | PoC と同じ I2C 手順。scratch の stack は note ENTRY の初期 MSP（0x10004000、ファームの reset は自分で MSP を設定する）。I2C 27,800 B で 822 ms | HW |
 | PCIe（§2 手順 7） | **ローダーは RC を触らない**。VPU ファームは OS 起動前に PERSTn を下げたままにするので、RP1 の冷起動は Linux の brcm-pcie probe の PERSTn 解除（RP1 起動から約 2.5 s）を待ってエンドポイントを立てる（`rp1_hal::cold` の待ちを 1.5 s → 20 s）。手順 7（ローダーでの再初期化と準備完了待ち）は v0.1 では実装しない | HW（perstn_wait 2.4〜2.5 s、link 8.2 ms、SCMI・ドアベル・shm 成立） |
 | 失敗時（§3） | v0.1 は理由を UART10 に出して停止（例外も ESR/ELR/FAR を出して停止）。案 A（`set_reboot_order`）・LED は未実装（TODO） | HW（負例） |
