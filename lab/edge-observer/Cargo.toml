@@ -13,6 +13,7 @@ bench = false
 [dependencies]
 embedded-hal = "1"
 rp1-hal = { path = "../../rp1-hal" }
+rp1-proto = { path = "../../rp1-proto" }
 rp1-rt = { path = "../../rp1-rt", default-features = false, features = ["critical-section-single-core"] }
 
 [build-dependencies]

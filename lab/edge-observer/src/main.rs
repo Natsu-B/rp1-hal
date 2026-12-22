@@ -18,7 +18,9 @@ use rp1_rt::{Proc0, Proc1, entry, interrupt};
 
 rp1_rt::bind!();
 
-// The Linux request and proc1 response occupy the fixture mailbox in the link page.
+// Linux writes the request to the lab window. Proc1 writes words 1 onward of the result
+// block; Linux only reads them.
+const COMMAND: usize = rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x28);
 const MAIL: usize = 0x2000_c400;
 const READY: u32 = 0x4544_4745;
 const RIO: usize = 0x400e_0000;
@@ -197,7 +199,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
     put(1, READY);
     let mut last = 0;
     loop {
-        let command = read(MAIL);
+        let command = read(COMMAND);
         if command == 0 || command == last {
             continue;
         }

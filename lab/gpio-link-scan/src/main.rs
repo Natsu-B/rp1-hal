@@ -31,7 +31,9 @@ const PULSE_US: u32 = 7000;
 const PULSE_START_US: [u32; 6] = [0, 16000, 32000, 51000, 76000, 96000];
 
 // Unused part of the RP1 link page, below SCMI at link offset 0x17c0.
-// Linux owns word 0. Proc1 owns words 1 onward.
+// Proc1 writes words 1 onward and Linux only reads them. Linux writes the command to the lab
+// window.
+const COMMAND: usize = rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x28);
 const MAIL: usize = 0x2000_c400;
 const READY: usize = 1;
 const DONE: usize = 2;
@@ -214,7 +216,7 @@ fn main1(_core: Proc1, p: rp1::Proc1Resources) -> ! {
     let mut last = 0;
     let mut admitted = 0;
     loop {
-        let command = read(MAIL);
+        let command = read(COMMAND);
         if command == 0 || command == last {
             continue;
         }

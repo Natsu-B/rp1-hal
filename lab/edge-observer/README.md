@@ -1,8 +1,9 @@
 # ESP32 edge observer lab
 
 `edge-observer` produces bounded RP1 GPIO, PWM0, timer alarm and SPI0 stimuli.
-It uses an RP1 link-page mailbox at offset `0x400`. Word 0 is the Linux
-request, with a nonzero nonce and a mode in its low byte. Word 1 is the ready
+Linux writes the request, with a nonzero nonce and a mode in its low byte,
+with `lab-word write command VALUE`. The results are at offset `0x400` of the
+RP1 link page, which Linux only reads. Word 0 is unused. Word 1 is the ready
 cookie `0x45444745`. RP1 publishes the result flag, payload word count, first
 alarm deadline and payload in words 3 onward, then acknowledges the request in
 word 2. Use this image with the generated ownership device tree.

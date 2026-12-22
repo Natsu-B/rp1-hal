@@ -5,8 +5,9 @@ ESP32 or other input-only receiver observes the signal. The lab boot bundle
 reserves GPIO4–13 and GPIO16–27 for proc1. Confirm the bench wiring and Linux pin ownership
 before issuing a drive command.
 
-The mailbox begins at byte offset 0x400 of the RP1 link page. Use
-little-endian 32-bit words. The host writes only word 0. Command bits 31:16
+Linux writes the command with `lab-word write command VALUE`. The results
+begin at byte offset 0x400 of the RP1 link page as little-endian 32-bit
+words, which Linux only reads. Word 0 is unused. Command bits 31:16
 are a fresh, nonzero sequence, bits 12:8 select a bank 0 pin for drive
 commands, and bits 7:0 select the operation.
 

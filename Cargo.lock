@@ -245,6 +245,7 @@ dependencies = [
  "embedded-hal 1.0.0",
  "rp1-build",
  "rp1-hal",
+ "rp1-proto",
  "rp1-rt",
 ]
 
@@ -394,6 +395,7 @@ version = "0.1.0"
 dependencies = [
  "rp1-build",
  "rp1-hal",
+ "rp1-proto",
  "rp1-rt",
 ]
 
