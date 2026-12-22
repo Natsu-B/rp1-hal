@@ -66,12 +66,18 @@ fn firmware(dir: &Path, d: &Declaration) -> Vec<u8> {
     elf(&rp1_build::wire::elf_note(&a.note), &dtbo)
 }
 
+const AON: &str = r#"/ { pinctrl@7d510700 { compatible = "brcm,bcm2712d0-aon-pinctrl"; }; };"#;
+
 fn board(dir: &Path, extra_rp1: &str, extra_root: &str) -> Vec<u8> {
+    board_with_aon(dir, extra_rp1, extra_root, AON)
+}
+
+fn board_with_aon(dir: &Path, extra_rp1: &str, extra_root: &str, aon: &str) -> Vec<u8> {
     dtc(
         dir,
         "board",
         &format!(
-            "{}\n{extra_root}\n",
+            "{}\n{aon}\n{extra_root}\n",
             BOARD
                 .replace("@EXTRA_RESERVED@", "")
                 .replace("@EXTRA_RP1@", extra_rp1)
@@ -92,6 +98,26 @@ fn clean_board_and_gpiomem_policy_pass() {
     let lines = cargo_rp1::check_dtb(&fw, &board(tmp.path(), "", GPIOMEM), false).unwrap();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("gpiomem@c0400d0000") && lines[0].contains("gpiomem policy"));
+}
+
+#[test]
+fn missing_or_unknown_aon_pinctrl_fails_as_in_the_loader() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fw = firmware(tmp.path(), &declaration());
+    let unknown = AON.replace("bcm2712d0", "bcm2711");
+    for aon in ["", &unknown] {
+        let dtb = board_with_aon(tmp.path(), "", "", aon);
+        let e = cargo_rp1::check_dtb(&fw, &dtb, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("rp1boot would stop") && e.contains("AON pinctrl"),
+            "{e}"
+        );
+    }
+    let c0 = AON.replace("bcm2712d0", "bcm2712");
+    let dtb = board_with_aon(tmp.path(), "", "", &c0);
+    cargo_rp1::check_dtb(&fw, &dtb, false).unwrap();
 }
 
 #[test]

@@ -79,7 +79,7 @@
 
 | コマンド | すること |
 |---|---|
-| `cargo rp1 check <elf> --dtb <file> [--allow-boot-disable]` | 実際の DTB（ファームが渡す DTB に config.txt の overlay を当てたもの）に overlay を当て、ローダーと同じコード（`rp1_dt::check::enforce`）で起動時に無効化されるノードを予測して表示する。衝突による無効化は既定で失敗（`--allow-boot-disable` で警告）、ローダーが停止する場合（保護ノード・`on_conflict = "refuse"`）は常に失敗。gpiomem 方針だけの無効化は表示のみ。環境変数 `RP1_BOARD_DTB` を与えるとビルド（build.rs）も同じ予測で止まる（STATIC） |
+| `cargo rp1 check <elf> --dtb <file> [--allow-boot-disable]` | 実際の DTB（ファームが渡す DTB に config.txt の overlay を当てたもの）に overlay を当て、ローダーと同じコード（`rp1_dt::check::enforce`）で起動時に無効化されるノードを予測して表示する。衝突による無効化は既定で失敗（`--allow-boot-disable` で警告）、所有検査でローダーが停止する場合（保護ノード・`on_conflict = "refuse"`）と、対応する AON pinctrl の compatible が DTB に無い場合は常に失敗。カーネル・initramfs などの配置（RAM の範囲、予約との重なり）は起動時に決まるので予測しない。gpiomem 方針だけの無効化は表示のみ。環境変数 `RP1_BOARD_DTB` を与えるとビルド（build.rs）も同じ所有検査の予測で止まる（AON pinctrl は見ない）（STATIC） |
 | `cargo rp1 check <elf> --budget <budgets.toml> <name>` | 像を `budgets.toml` の `[<name>]` の行と比べ、大きさ・NOTE・hot exit の上限を超えれば失敗する。キー・上限の読み方・失敗時の表示は [予算の検査](#予算の検査)（STATIC） |
 | `cargo rp1 check <elf> --require-note-version 0x104 --require-source <commit>` | NOTE の版と source commit（40 桁）が違う像を拒否する（STATIC） |
 | `cargo rp1 check <elf>`（常時） | 常駐部（`#[rp1_rt::resident]`、link.x の `__rp1_resident_text`〜`__rp1_resident_text_end`）の関数数と、そこから常駐でない関数への直接呼び出し（呼び出し元と呼び出し先の組）の数を表示し、0 でなければ組を列挙して警告する。`--budget` の行に `resident_calls`（記録した基準値）があれば数をそれと並べて表示し、超えたら警告する。どちらも失敗にはしない。呼び出しグラフは自動 ISRAM 配置と同じ直接分岐の解析で、間接呼び出しは数えない（STATIC） |

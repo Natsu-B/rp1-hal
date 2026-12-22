@@ -2,6 +2,9 @@
 
 STATIC
 
+- **STATIC.** `cargo rp1 check --dtb` fails if the DTB has no supported BCM2712 AON pinctrl
+  compatible. rp1boot already stops on such a DTB. Host test.
+
 - **STATIC.** rp1boot stops before RP1 starts if the initramfs or the loader's own memory
   overlaps `/memreserve/` or an enabled `/reserved-memory` range. Before, only the kernel and
   the final DTB were checked. Host test.

@@ -323,6 +323,8 @@ pub fn check_dtb(elf: &[u8], base: &[u8], allow_boot_disable: bool) -> Result<Ve
             .data()?,
     )?;
     let prediction = rp1_build::overlay::predict_boot(base, dtbo, note)?;
+    rp1boot::aon_i2c_pull(&rp1_dt::fdt::Fdt::parse(base)?)
+        .map_err(|e| format!("rp1boot would stop: {e}"))?;
     let refused = matches!(prediction.plan, rp1_dt::check::Plan::Refuse(_));
     prediction.verdict(allow_boot_disable).map_err(|e| {
         if refused {
