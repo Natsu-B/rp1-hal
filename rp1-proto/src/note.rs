@@ -1056,7 +1056,7 @@ impl ShmRegion<'_> {
 }
 
 mod records;
-pub use records::{LAB, Lab, LinkCoreV2, LinkV2, PLATFORM, Platform, Route, SAFETY, Safety};
+pub use records::{LAB, Lab, LinkCoreV2, LinkV2, PLATFORM, Platform, Route, SAFETY, SafetyRecord};
 
 #[cfg(test)]
 mod tests {

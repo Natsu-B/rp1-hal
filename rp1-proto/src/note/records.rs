@@ -176,11 +176,11 @@ impl Platform {
 
 /// Only the safety-output walk is defined. The monitor and lease are disabled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Safety {
+pub struct SafetyRecord {
     pub outputs: bool,
 }
 
-impl Safety {
+impl SafetyRecord {
     pub const LEN: usize = 12;
 
     pub fn parse(record: Record<'_>) -> Result<Self, Error> {
@@ -423,13 +423,13 @@ mod tests {
     #[test]
     fn safety_pins_disabled_monitor_and_lease() {
         for outputs in [false, true] {
-            let safety = Safety { outputs };
+            let safety = SafetyRecord { outputs };
             let bytes = safety.encode();
             assert_eq!(bytes, [outputs as u8, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            assert_eq!(Safety::parse(record(SAFETY, &bytes)), Ok(safety));
+            assert_eq!(SafetyRecord::parse(record(SAFETY, &bytes)), Ok(safety));
             malformed(
                 SAFETY,
-                Safety::parse,
+                SafetyRecord::parse,
                 &bytes,
                 &[(0, 2), (1, 0), (2, 1), (3, 1), (4, 1), (8, 1)],
             );
@@ -445,9 +445,9 @@ mod tests {
                 Err(Error::Record { kind })
             );
         }
-        let value = Safety { outputs: true }.encode();
+        let value = SafetyRecord { outputs: true }.encode();
         assert_eq!(
-            Safety::parse(record(0x27, &value)),
+            SafetyRecord::parse(record(0x27, &value)),
             Err(Error::Record { kind: 0x27 })
         );
     }
