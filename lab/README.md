@@ -4,6 +4,7 @@
 
 Use matching firmware, loader and guest tools. Retire all wire-3 writers together.
 The loader logs and clears the 64-byte LAB window at link offset 0x3ec0 before starting RP1.
+For a PoC loader checkout patched before wire 4, save any local edits and run `git checkout -- rp1_chainboot_poc/src/rp1_bootstrap.rs` once there before applying the current patch.
 Load generic UIO and install `lab-word` from `ping-client` in the guest PATH.
 `lab-word check` prints the window base, NOTE version and boot epoch.
 Use `lab-word read nonce`, `lab-word write command VALUE` and `lab-word read reply`.

@@ -104,6 +104,10 @@ into `lab/ring-lap/control/target`.
 
 ## Run
 
+**STATIC.** The pinned control reader accepts only wire-3 firmware. The recorded
+same-boot comparison stands for wire 3. On wire 4 run only the fixed reader and
+skip the control steps below. There is no wire-4 same-boot control.
+
 One cold boot of the image's boot set (RealOS path, as for `servo-skeleton`). In the Linux shell:
 `ring-lap 60 > lap.txt`, then optionally `ring-lap-control 60 > control.txt` in the same boot (a
 second reader in one boot works, HW · 2026-12-09). The second argument sets MAX_PAUSE_US, for

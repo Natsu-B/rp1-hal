@@ -40,6 +40,9 @@ fixture shows them on hardware for one schedule per image.
   commit before the release. That commit lacks the witness function, so the script adds the same
   read-only function to it and nothing else. It checks the commit recorded in the image and that
   the image has no `__rp1_log_end`.
+  **STATIC.** This control image requires wire-3 `linux-status`. The wire-4 client
+  refuses it, so the paired procedure below applies only to wire 3. There is no
+  wire-4 control.
 
 ## Procedure
 

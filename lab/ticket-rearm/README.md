@@ -90,6 +90,10 @@ against that rp1-linux. Without `CARGO_TARGET_DIR`, it builds into `lab/ticket-r
 
 ## Run
 
+**STATIC.** The pinned control reader accepts only wire-3 firmware. The recorded
+same-boot comparison stands for wire 3. On wire 4 run only the fixed reader and
+skip the control steps below. There is no wire-4 same-boot control.
+
 1. Deploy the image's boot set on the RealOS path, as for `ring-lap`: the firmware ELF above as
    `RP1_ELF`, and both readers (`ticket-rearm`, `ticket-rearm-control`) in the client directory
    installed in the root. Record `rp1.bundle=` of the staged `cmdline.txt` as the bundle ID.

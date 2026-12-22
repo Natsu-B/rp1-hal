@@ -78,7 +78,9 @@ overwrite mid-wrap spend, or a lost session (see the last section).
 - **Controls** (`build-control.sh SCENARIO OUT`): this package's source, unchanged, built with
   the last main commit before the scenario's fix (8b50c957, 57f54acc and 383dbdfe) and that
   commit's own `cargo rp1`, in a temporary worktree. The script fails unless the image records
-  that commit as its source. The driver is the same for both images.
+  that commit as its source. The recorded comparison used the same wire-3 driver for both images.
+  **STATIC.** These control images require that wire-3 driver. The wire-4 driver
+  refuses them, so skip the controls on wire 4. The recorded results stand for wire 3.
 
 Expected, from the code: with the image of this tree, the spend wakes proc1, which finds no work
 under a spent ticket, arms a fresh one and sleeps; the real publication rings

@@ -5,7 +5,7 @@ STATIC / unverified on hardware. This lab image uses the same RP1 clock authorit
 Ethernet and USB setup are described in [Real Raspberry Pi OS environment](../realos/README.md).
 Deploy the lab image in its own realos boot set. It owns timer alarms 0 and 1
 and accepts one request per firmware boot through the link page's lab scratch
-range. The RL v3 status layout is shared with the regular firmware.
+range. The RL wire 4 layout 1 (260) status layout is shared with the regular firmware.
 
 ```sh
 cargo rp1 build --locked -p fault-inject --bin fault-inject --features firmware \
@@ -27,7 +27,7 @@ during the SCMI samples so every increase can be attributed to the test.
 Before the matrix, verify on one boot that N clock reads increment SCMI's
 request count by N. Cached reads cannot establish this evidence.
 
-| Kind | Expected RL v3 result |
+| Kind | Expected RL wire 4 layout 1 (260) result |
 |---|---|
 | `p0-thread-panic`, `p0-isr-panic` | proc0 `Panicked` |
 | `p0-thread-udf`, `p0-isr-udf` | proc0 `Fault`, reason 6, CFSR.UNDEFINSTR |

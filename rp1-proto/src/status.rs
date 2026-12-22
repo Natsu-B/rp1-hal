@@ -80,9 +80,8 @@ pub const FILE: usize = 0x18;
 pub const FILE_LEN: usize = 20;
 
 const _: () = assert!(BLOCKS[1] + BLOCK_LEN <= END && FILE + FILE_LEN <= BLOCK_LEN);
-// The fixed words end where the lab's words begin (0x24..0x2f; lab/check-shm.sh writes
-// link + 0x28 and 0x2c).
-const _: () = assert!(crate::link::SHM_REQUEST + 4 <= 0x24);
+// The rest of the first cache line is reserved up to the first status word.
+const _: () = assert!(crate::link::SHM_REQUEST + 4 <= EPOCH);
 
 /// A decoded `PLAT_PCIE` word.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
