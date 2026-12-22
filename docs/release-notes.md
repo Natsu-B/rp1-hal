@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** Managed IRQ waits preserve a completed probe result if alarm
+  retirement fails. The next arm retries retirement and reports `AlarmUnavailable`
+  if it still fails. Host test with a stuck alarm bit.
+
 - **STATIC.** [`timer::Periodic`](wait-modes.md#periodic-waits) waits on an absolute schedule and reports skipped periods.
 
 - **STATIC.** Breaking change for exhaustive matches. The following enums now

@@ -252,9 +252,17 @@ impl<'timer> WaitContext<'timer> {
             armed: false,
         };
         let result = wait(&mut alarm, end, probe);
-        alarm.finish()?;
-        result
+        wait_result(result, alarm.finish())
     }
+}
+
+#[inline(always)]
+fn wait_result<T>(result: Result<T, Error>, retired: Result<(), Error>) -> Result<T, Error> {
+    // A probe may already have consumed a word. The next arm retries failed retirement.
+    if let (Err(error), Err(_)) = (retired, &result) {
+        return Err(error);
+    }
+    result
 }
 
 fn delay_chunks(us: u64, mut delay: impl FnMut(u32) -> Result<(), Error>) -> Result<(), Error> {
@@ -742,6 +750,58 @@ mod tests {
             Ok(42)
         );
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn failed_retirement_preserves_a_completed_probe() {
+        let tick = Cell::new(0);
+        let mut alarm = FakeWake {
+            tick: &tick,
+            ready_at: 2,
+            end: 0,
+            arms: 0,
+            sleeps: 0,
+            spurious: false,
+        };
+        let end = Deadline::at(Instant::from_ticks(10));
+        let mut fifo = Some(42);
+        let popped = wait(&mut alarm, end, |_| {
+            if tick.get() >= 2 { fifo.take() } else { None }
+        });
+        assert_eq!((alarm.arms, fifo), (1, None));
+
+        let mut io = FakeSources {
+            armed: 1,
+            pending: 0,
+            enabled: 1,
+            stuck: 1,
+            stuck_pending: 0,
+        };
+        static EVENT: AlarmEvent = AlarmEvent(AtomicU32::new(0));
+        // SAFETY: This test owns the token and uses fake registers.
+        let mut timer = WaitTimer {
+            alarm: 0,
+            clean: true,
+            line: unsafe { Binding::<AlarmIrq<0>, 26, 0>::new() }.into_owned_line(),
+            event: &EVENT,
+            generation: 2,
+        };
+        let mut active = ActiveAlarm {
+            timer: &mut timer,
+            armed: false,
+        };
+        let retired = active
+            .retire_with(&mut io)
+            .then_some(())
+            .ok_or(Error::AlarmUnavailable);
+        assert_eq!(retired, Err(Error::AlarmUnavailable));
+        assert_eq!(wait_result(popped, retired), Ok(42));
+        assert!(!active.timer.clean);
+        assert_eq!(
+            clean_before_arm(active.timer.clean, || active.retire_with(&mut io)),
+            Err(Error::AlarmUnavailable)
+        );
+        assert_eq!(wait_result(Err::<(), _>(Error::Timeout), retired), retired);
     }
 
     #[test]
