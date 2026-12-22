@@ -110,6 +110,7 @@ pub enum ShiftDirection {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum BuildError {
     Clock,
     Divider,

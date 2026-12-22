@@ -145,6 +145,7 @@ pub struct Snapshot<T> {
 
 /// Why a read has no value. The caller decides whether an earlier snapshot may still be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ReadError {
     /// The writer kept publishing during the read, or the read took too long.
     Busy,

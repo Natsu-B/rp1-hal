@@ -8,6 +8,7 @@ use pio_core::{
 const INSTR_MEM: usize = BASE + 0x4c;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum InstallError {
     InvalidProgram,
     UnsupportedInstruction,

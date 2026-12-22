@@ -855,7 +855,7 @@ fn pio_resource(
     let mask = pio.sms.iter().fold(0u8, |mask, &sm| mask | (1 << sm));
     writeln!(
         source,
-        "/// The declared state machines.\npub struct PioStateMachines {{"
+        "/// The declared state machines.\n#[non_exhaustive] pub struct PioStateMachines {{ _private: (),"
     )?;
     let mut sms = String::new();
     for &sm in &pio.sms {
@@ -873,7 +873,9 @@ fn pio_resource(
     // Pins remain unconfigured in ProcNPins until the application selects their roles.
     Ok((
         "PioParts".into(),
-        format!("unsafe {{ {bindings}PioParts::__new(PioStateMachines {{ {sms} }}) }}"),
+        format!(
+            "unsafe {{ {bindings}PioParts::__new(PioStateMachines {{ _private: (), {sms} }}) }}"
+        ),
         Vec::new(),
     ))
 }

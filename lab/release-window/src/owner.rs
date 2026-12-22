@@ -280,6 +280,7 @@ impl Owner {
             Phase::Armed => "armed",
             Phase::Blocked(_) => "blocked",
             Phase::Exhausted => "exhausted",
+            _ => "unknown",
         }
     }
 

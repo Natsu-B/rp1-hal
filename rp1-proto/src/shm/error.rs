@@ -3,6 +3,7 @@ use core::fmt;
 
 /// Why a ring, block or newest-value call failed. Each variant has one cause and one remedy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// A reject ring has no free slot. Nothing was written, and the writer counts the message
     /// in `dropped`. Send it again once the reader has consumed some, or drop it.
@@ -61,6 +62,7 @@ impl core::error::Error for Error {}
 
 /// Why [`Header::open`](super::Header::open) refused the DDR region header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum HeaderError {
     /// The header mapping is not 8-byte aligned. A caller bug: map the header region whole.
     Misaligned,

@@ -75,9 +75,9 @@ fn main1(core: Proc1, mut p: rp1::Proc1Resources) -> ! {
     // An open that fails stops proc1 with a reason Linux reads in its status.
     let link = match p.link.open(&mut p.irq.IO_BANK0) {
         Ok(link) => link,
-        Err(OpenUntilError::Open(_)) => rp1_rt::status::stop(STOP_OPEN_REJECTED),
         Err(OpenUntilError::Proc0Down { .. }) => rp1_rt::status::stop(STOP_PROC0_DOWN),
         Err(OpenUntilError::Wait(_)) => rp1_rt::status::stop(STOP_OPEN_WAIT),
+        Err(_) => rp1_rt::status::stop(STOP_OPEN_REJECTED),
     };
     serve(link, &mut context)
 }

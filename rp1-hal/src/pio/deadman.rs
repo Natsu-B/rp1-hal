@@ -97,6 +97,7 @@ impl PIO {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum DeadManError {
     Build(BuildError),
     /// The token is 0, which would trip without a deadline.
@@ -113,6 +114,7 @@ pub type DeadManFailure<const SM: u8, I = ()> =
 
 /// Why [`DeadMan::rearm`] did not re-arm.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Rearm {
     /// The SM has not latched yet. Call again on the next service.
     NotLatched,
@@ -122,6 +124,7 @@ pub enum Rearm {
 
 /// Why [`DeadMan::feed`] did not push.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Feed {
     /// The SM has latched. Nothing was pushed.
     Tripped,

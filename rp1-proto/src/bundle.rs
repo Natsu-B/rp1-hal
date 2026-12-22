@@ -32,6 +32,7 @@ pub const TOKEN: &str = "rp1.bundle=";
 
 /// Why a bundle or its cmdline token was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// The bytes do not start with [`MAGIC`]: this is not a bundle. Check that config.txt
     /// loads `rp1-bundle.img` as the initramfs.

@@ -180,6 +180,7 @@ fn expect(bus: &mut dyn TargetBus, end: Deadline, expected: Event, sequence: &mu
             Event::Restart => 4,
             Event::Stop => 5,
             Event::GeneralCall => 6,
+            _ => panic!("target boundary"),
         };
 }
 

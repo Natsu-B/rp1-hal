@@ -237,7 +237,7 @@ fn write_core(
 ) -> Result<()> {
     writeln!(
         output,
-        "/// Attached endpoints owned by proc{core}.\npub struct Proc{core}Link {{"
+        "/// Attached endpoints owned by proc{core}.\n#[non_exhaustive] pub struct Proc{core}Link {{ _private: (),"
     )?;
     for &(endpoint, alias) in endpoints {
         if let ShmKind::Block { writer } = regions[endpoint.first].kind {
@@ -285,7 +285,7 @@ fn write_core(
         "/// The token can be retried while pending. A lost window requires an RP1 reload.\n\
          /// A doorbell ring is armed when this returns: raise the doorbell once the thread can service it ([`transport::RingRx`]).\n\
          pub fn try_open(self) -> Result<Proc{core}Link, OpenError<Self>> {{\n\
-         let attach = || Ok(Proc{core}Link {{"
+         let attach = || Ok(Proc{core}Link {{ _private: (),"
     )?;
     for &(endpoint, _) in endpoints {
         let index = endpoint.first;

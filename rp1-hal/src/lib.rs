@@ -252,6 +252,7 @@ fn free_error_debug_prints_only_the_error() {
 /// Errors of the blocks without their own error type (PIO, clocks, Linux block bring-up,
 /// cold start, logging).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The block did not respond within its bound. Retry, or recover the block.
     Timeout,

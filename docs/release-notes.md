@@ -2,6 +2,21 @@
 
 STATIC
 
+- **STATIC.** Breaking change for exhaustive matches. The following enums now
+  use `#[non_exhaustive]`. Downstream matches need a wildcard arm.
+  - `rp1-hal` — `cold::ColdError`, `i2c::Event`, `Error`, `pio::DeadManError`,
+    `pio::Rearm`, `pio::Feed`, `pio::InstallError`, `pio::BuildError`,
+    `platform::InitError`, `platform::ScmiNotReady`, `platform::EnableError`,
+    `platform::StartupEnableError`, `safety::SetupError`, `safety::PinRegister`,
+    `safety::Phase`, `safety::Refused`, `scmi::RelayState`, `systick::Error`.
+  - `rp1-rt` — `LaunchError`.
+  - `rp1-link` — `OpenError`, `OpenUntilError`, `notify::VectorError`, `WaitError`.
+  - `rp1-proto` — `bundle::Error`, `note::Error`, `safety::gate::Refused`,
+    `safety::lease::State`, `safety::lease::Reason`,
+    `safety::lease::ArmError`, `shm::Error`, `shm::HeaderError`, `shm::ReadError`,
+    `status::PcieState`, `status::ScmiState`, `status::CoreState`, `wake::SessionError`.
+  - `rp1-linux` — `Error`, `PairFault`, `Protocol`, `PeerDown`, `ShmState`, `Health`.
+
 - **STATIC.** Fix: UART embedded-io reads (polling and blocking), blocking writes and
   flushes, and ADC blocking `read` and `read_temperature` report admission errors before
   a zero or out-of-range configured timeout. These include a UART in reset, a busy or

@@ -364,6 +364,7 @@ pub fn monitor_tick(
 
 /// Why [`Owner::drive`] did not apply the command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Refused {
     /// No arm is released, or it changed while the command was computed.
     NotArmed,

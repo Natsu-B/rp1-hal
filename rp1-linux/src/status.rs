@@ -22,6 +22,7 @@ pub struct Status {
     pub cores: [CoreStatus; 2],
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ShmState {
     NotEnabled,
     Ready,
@@ -41,6 +42,7 @@ pub struct CoreStatus {
     pub file: String,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Health {
     Ok,
     /// A core that declares `heartbeat` did not beat.

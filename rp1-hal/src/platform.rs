@@ -167,6 +167,7 @@ pub struct InitReport {
 /// The step that failed. Steps after it did not run. `N` is the serving core's
 /// [`ServingCore::NotReady`]: the default, `Infallible`, is that of proc0 serving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InitError<N = core::convert::Infallible> {
     Clocks(ColdError),
     Authority(Error),
@@ -186,6 +187,7 @@ pub enum InitError<N = core::convert::Infallible> {
 /// On proc0 this stops `start` at step 6, with LTSSM and the relay disabled.
 /// proc1 reports its own failure through `Proc1Resources::scmi`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ScmiNotReady {
     /// On proc0: proc1 reported neither ready nor a refusal by [`SCMI_READY_US`] after the
     /// entry into `start`, or proc0 decided more than [`SCMI_DECIDE_US`] after the report. On

@@ -46,6 +46,7 @@ fn word(offset: usize) -> usize {
 
 /// Why the PCIe window transaction did not publish the reservation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum EnableError {
     /// The PERSTn detector is not `Up`: the host reset the endpoint, or a reset would not be
     /// seen. Nothing was written.
@@ -63,6 +64,7 @@ pub enum EnableError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum StartupEnableError {
     /// The window transaction could not proceed.
     Window(EnableError),

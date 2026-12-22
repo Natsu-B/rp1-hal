@@ -13,6 +13,7 @@ use rp1_proto::{
 
 /// Failure of a deadline-bounded RP1 ring wait.
 #[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum WaitError {
     /// The ring or its session failed.
     Link(Error),

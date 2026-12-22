@@ -123,6 +123,7 @@ impl TargetConfig {
 /// The hardware can coalesce bus conditions when service is delayed across
 /// several transfers. An address-only write may leave no addressed evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     Start,
     /// The hardware observed an addressed repeated START.

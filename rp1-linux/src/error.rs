@@ -7,6 +7,7 @@ use std::{fmt, io};
 
 /// Why an rp1-linux call failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// A system call failed, or a UIO node or the note in the boot DT is missing or does not
     /// match the firmware.
@@ -88,6 +89,7 @@ pub enum Error {
 
 /// How the two rings declared for a channel or RPC fail to pair.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PairFault {
     /// Only one of `<name>-dn` and `<name>-up` is declared, or an RPC record names a pair
     /// with neither.
@@ -104,6 +106,7 @@ pub enum PairFault {
 
 /// What RP1 published in answer to the startup request, when it is outside the protocol.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Protocol {
     /// `SHM_STATUS` holds a value that is neither Ready nor a startup error for this request.
     Status { status: u32, seq: u32 },
@@ -120,6 +123,7 @@ pub enum Protocol {
 
 /// Why a peer is no longer usable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PeerDown {
     /// A core published a terminal status in the current boot. During startup, only when no
     /// rejection of the request was committed ([`Error::Startup`]).
@@ -208,6 +212,7 @@ impl From<SessionError> for Error {
             SessionError::Unsupported => Self::Unsupported,
             // Only RP1 advances the generation; its startup reports exhaustion as this.
             SessionError::Exhausted => Self::Startup(StartupError::Initialization),
+            _ => Self::Unsupported,
         }
     }
 }

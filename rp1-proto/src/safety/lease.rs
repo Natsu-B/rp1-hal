@@ -41,6 +41,7 @@ pub enum Word {
 /// The watcher's state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum State {
     /// Before the first tick.
     Off = 0,
@@ -108,6 +109,7 @@ impl LeaseWord {
 /// Why the watcher left an arm.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum Reason {
     /// No new feed for longer than L.
     Expired = 1,
@@ -482,6 +484,7 @@ pub trait Clock {
 
 /// Why [`Lease::arm`] failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ArmError {
     /// No arm before the deadline. A request in flight was cancelled.
     Timeout,

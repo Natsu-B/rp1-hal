@@ -234,6 +234,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
             Err(OpenError::UnknownStatus(status)) => panic!("SHM status {status:#x}"),
             Err(OpenError::Attach(error)) => panic!("SHM attach: {error}"),
             Err(OpenError::Rejected(error)) => panic!("SHM startup rejected: {error:?}"),
+            Err(_) => panic!("SHM startup rejected"),
         }
         serve_proc1(
             #[cfg(feature = "adc")]

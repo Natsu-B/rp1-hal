@@ -86,6 +86,7 @@ const _: () = assert!(crate::link::SHM_REQUEST + 4 <= 0x24);
 
 /// A decoded `PLAT_PCIE` word.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PcieState {
     NotStarted,
     Initializing,
@@ -142,6 +143,7 @@ impl core::fmt::Display for PcieState {
 
 /// A decoded `PLAT_SCMI` word.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum ScmiState {
     NotStarted,
     Serving { requests: u16 },
@@ -174,6 +176,7 @@ impl core::fmt::Display for ScmiState {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum CoreState {
     #[default]
     NotStarted,

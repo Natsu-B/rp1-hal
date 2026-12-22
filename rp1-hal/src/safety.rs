@@ -134,6 +134,7 @@ impl Table {
 /// Why `p.safety` could not create the [`Safe`]. Every declared pin stays forced: the FORCE
 /// came first, and the monitor keeps forcing them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SetupError {
     /// A declared pin did not read back its SAFE words after the FORCE.
     PinAudit(PinMismatch),
@@ -150,6 +151,7 @@ pub enum SetupError {
 
 /// The register of a pin that the pin audit found changed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum PinRegister {
     Ctrl,
     Pad,
@@ -330,6 +332,7 @@ const SESSION: u32 = 0;
 
 /// What the owner sees at [`Safe::service`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Phase {
     /// The monitor has not ticked yet (at most one SysTick period after it starts: 4S before
     /// `platform::prepare`). Nothing is offered or released; the owner's `Safe` forced the pins
@@ -354,6 +357,7 @@ pub enum Phase {
 
 /// Why [`Safe::drive_local`] did not apply the command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Refused {
     /// No arm is released, or it changed while the command was computed.
     NotArmed,
@@ -414,7 +418,7 @@ impl<T: Outputs> Safe<T> {
         match driven {
             Ok(()) => failed.map_or(Ok(()), |store| Err(Refused::ReadBack(store))),
             Err(gate::Refused::Stale) => Err(Refused::Stale),
-            Err(gate::Refused::NotArmed) => Err(self.not_armed()),
+            Err(_) => Err(self.not_armed()),
         }
     }
 
@@ -449,6 +453,7 @@ impl<T: Outputs> Safe<T> {
             State::Armed => Phase::Armed,
             State::Exhausted => Phase::Exhausted,
             State::Blocked => Phase::Blocked(read_trip().and_then(|trip| trip.reason)),
+            _ => Phase::Blocked(None),
         }
     }
 

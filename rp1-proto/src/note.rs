@@ -73,6 +73,7 @@ pub fn record_name(kind: u16) -> &'static str {
 /// (or was damaged after it), so the remedy is to rebuild the firmware. Those four mean the
 /// firmware and the reader come from different trees: build both from the same tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// The ELF note envelope is malformed: name, sizes or padding.
     Envelope,

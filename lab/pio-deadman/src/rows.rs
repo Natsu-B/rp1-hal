@@ -88,6 +88,7 @@ fn rearm(bench: &mut Bench) -> Result {
     bench.dm.rearm().map_err(|error| match error {
         Rearm::NotLatched => "rearm not latched",
         Rearm::StillLatched => "rearm still latched",
+        _ => "rearm failed",
     })?;
     until_high(cycle(), 400).map(|_| ()).ok_or("no rise")
 }

@@ -37,6 +37,7 @@ const CSR_RUN: u32 = 0b111;
 const MAX_CYCLES: u64 = 1 << 24;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Error {
     /// The period is not a whole number of clk_sys cycles from 2 to 2^24
     /// (83.886 ms at 200 MHz).

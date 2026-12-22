@@ -53,6 +53,7 @@ const PERSTN_TIMEOUT_US: u64 = 20_000_000;
 
 /// Which bring-up step failed, with the raw value that failed the check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ColdError {
     /// Clock/reset tuple was neither cold defaults nor the admitted running tuple.
     ClockPrecondition(u32),

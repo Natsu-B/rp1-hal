@@ -31,6 +31,7 @@ pub use wait::{WaitError, Waitable, wait_any};
 
 /// Failure to attach the owning core's shared-memory endpoints.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum OpenError<Init> {
     /// Linux has yet to request publication or the reservation is still being initialized.
     NotReady(Init),
@@ -50,6 +51,7 @@ pub enum OpenError<Init> {
 
 /// Failure while waiting for startup and attaching the endpoints.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum OpenUntilError {
     Open(OpenError<core::convert::Infallible>),
     /// Proc0 entered a terminal state before publishing a startup result. A rejection proc0

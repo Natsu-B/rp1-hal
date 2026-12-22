@@ -52,6 +52,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         events0,
         tick0,
         control0,
+        ..
     } = p.link.open(&mut p.irq.IO_BANK0).unwrap();
 
     let mut peer = PEER.consumer(&mut core);

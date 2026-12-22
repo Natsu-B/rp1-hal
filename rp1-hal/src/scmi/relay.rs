@@ -58,6 +58,7 @@ pub(crate) static RELAY_STATE: Word = Word::new();
 
 /// What [`crate::scmi::ScmiRelay::state`] reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RelayState {
     Relaying,
     /// 16 IRQ57 entries in a row found no request: IRQ57 is masked until reload.

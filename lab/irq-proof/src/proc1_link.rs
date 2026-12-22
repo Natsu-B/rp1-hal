@@ -110,6 +110,7 @@ fn main1(mut core: Proc1, p: rp1::Proc1Resources) -> ! {
         mut bulk,
         down1,
         mut ping,
+        ..
     } = p.link.open(&mut irq).unwrap();
     let mut down1 = Reader::new(down1);
     let mut acked = 0;
