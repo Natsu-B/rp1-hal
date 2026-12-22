@@ -233,15 +233,21 @@ impl<P: CompletePins<N>, const CORE: u8, const N: u8> Blocking<'_, N, P, CORE> {
         } else {
             flush(irq_state1::<N>(), self.timer, &mut io, end, bits, hz)
         };
-        if result.is_err() {
-            self.cancel_failed_flush(&mut io);
-        }
-        result
+        result.or_else(|error| self.cancel_failed_flush(&mut io, error))
     }
 
     #[rp1_rt::cold]
-    fn cancel_failed_flush(&mut self, io: &mut Mmio) {
+    fn cancel_failed_flush(&mut self, io: &mut impl Io, error: Error) -> Result<(), Error> {
+        let error = match error {
+            Error::Timeout => match wire_idle(io) {
+                Ok(true) => return Ok(()),
+                Ok(false) => Error::Timeout,
+                Err(fault) => fault,
+            },
+            other => other,
+        };
         let _ = self.spi.cancel_with(io);
+        Err(error)
     }
 
     fn exchange_admitted(
@@ -476,6 +482,7 @@ mod tests {
         fn read(&mut self, offset: usize) -> u32 {
             match offset {
                 RISR => self.fault,
+                IRQ_WRAP | SSIENR => 0,
                 SR => {
                     self.probes += 1;
                     sr::TFE
@@ -489,8 +496,9 @@ mod tests {
             }
         }
 
-        fn write(&mut self, _: usize, _: u32) {
-            unreachable!()
+        fn write(&mut self, offset: usize, value: u32) {
+            assert!(matches!(offset, IMR | IRQ_WRAP | SSIENR));
+            assert_eq!(value, 0);
         }
 
         fn now(&mut self) -> Instant {
@@ -507,6 +515,58 @@ mod tests {
 
         fn release_reset(&mut self, _: u32) -> Result<(), Error> {
             unreachable!()
+        }
+    }
+
+    #[test]
+    fn admitted_flush_rechecks_the_wire_before_cancelling_on_timeout() {
+        use rp1_rt::interrupt::Binding;
+
+        let end = Deadline::at(Instant::from_ticks(100));
+        for (idle_at, fault, expected) in [
+            (99, 0, Ok(())),
+            (101, 0, Err(Error::Timeout)),
+            (99, int::RXOI, Err(Error::Overrun)),
+        ] {
+            let mut io = Tail {
+                tick: 98,
+                idle_at,
+                fault: 0,
+                probes: 0,
+            };
+            assert_eq!(wire_idle(&mut io), Ok(false));
+            io.tick = 100;
+            io.fault = fault;
+            let error = flush_tail(&mut io, end, 8, 1_000_000, 98, |_, _| {
+                panic!("slept after expiry")
+            })
+            .unwrap_err();
+
+            // SAFETY: The host model owns these tokens and uses no hardware.
+            let pins: PinTuple<11, 10, 9> = unsafe { (Pin::new(), Pin::new(), Pin::new()) };
+            let parts = Parts {
+                token: unsafe { Token::<0>::new() },
+                pins: Pins::from_required(pins),
+                irq: Irq::<0, 0>(PhantomData),
+            };
+            let mut spi = parts
+                .init_on(
+                    &mut Model::new(4),
+                    &Clocks::for_test(200_000_000, 50_000_000),
+                    Config::new(
+                        fugit::HertzU32::from_raw(1_000_000),
+                        embedded_hal::spi::MODE_0,
+                    ),
+                    |(sck, mosi, miso)| (sck.assume(), mosi.assume(), miso.assume()),
+                )
+                .unwrap();
+            let mut timer =
+                unsafe { WaitTimer::__bind(timer::Alarm::<0>::new(), Binding::<_, 26, 0>::new()) };
+            spi.outstanding = 1;
+            let result = spi.blocking(&mut timer).cancel_failed_flush(&mut io, error);
+            assert_eq!(result, expected);
+            assert_eq!(spi.state == State::Stopping, expected.is_err());
+            assert_eq!(spi.outstanding, u16::from(expected.is_ok()));
         }
     }
 

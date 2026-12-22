@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** An admitted SPI IRQ flush samples the wire once more on timeout.
+  An idle bus succeeds without cancellation. A fresh device error takes precedence
+  over the timeout. Host test.
+
 - **STATIC.** Managed IRQ waits preserve a completed probe result if alarm
   retirement fails. The next arm retries retirement and reports `AlarmUnavailable`
   if it still fails. Host test with a stuck alarm bit.
