@@ -8,10 +8,11 @@ Load generic UIO and install `lab-word` from `ping-client` in the guest PATH.
 `lab-word check` prints the window base, NOTE version and boot epoch.
 Use `lab-word read nonce`, `lab-word write command VALUE` and `lab-word read reply`.
 The slots ready, command, reply and nonce are at 0x3ec4, 0x3ec8, 0x3ecc and 0x3ed0.
-`lab-word write-buffer control OFF VALUE` uses a byte offset in the SCMI fixture's declared
-control buffer. Linux reads the sample image without writing it. The command scripts take a row
-without a link address. The IRQ clock load takes the slot name `command`, and the relay driver takes
-a gap followed by command words. Earlier hardware results need fresh runs for this layout.
+`lab-word read control` prints the start of the control buffer that an SCMI fixture declares; the
+collectors check that descriptor and write the buffer. Linux reads the sample image without
+writing it. The command scripts take a row without a link address. The IRQ clock load takes the
+slot name `command`, and the relay driver takes a gap followed by command words. Earlier hardware
+results need fresh runs for this layout.
 
 
 Experiment and acceptance fixtures for rp1-hal. Nothing here is product code: the library

@@ -24,6 +24,7 @@ tools = {
     "bin/linux-ping": out / "linux-ping",
     "bin/ping-client": out / "ping-client",
     "bin/linux-status": out / "linux-status",
+    "bin/lab-word": out / "lab-word",
 }
 replaced = {"TRAILER!!!", "bin/linux-doorbell", *tools}
 entries = [(n, m, bytes(d)) for n, m, d, _ in helper["parse_newc"](gzip.decompress(base_initramfs.read_bytes()))

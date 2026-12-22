@@ -95,33 +95,9 @@ impl LabWords {
 
     pub fn write(&self, offset: usize, value: u32) -> Result<()> {
         Self::slot(offset)?;
-        self.store(offset, value)
-    }
-
-    fn store(&self, offset: usize, value: u32) -> Result<()> {
         Identity::check(&self.link, self.scope, Some(self.id.epoch))?;
         self.link.write(offset, value);
         Ok(())
-    }
-
-    /// A fixture publishes its control buffer as a link-relative start and byte length.
-    pub fn write_buffer(&self, desc: usize, offset: usize, value: u32) -> Result<()> {
-        if desc != rp1_proto::lab::slot(0x34) {
-            return Err(Error::setup("unknown fixture control descriptor"));
-        }
-        let start = self.read(desc)? as usize;
-        let len = self.read(desc + 4)? as usize;
-        if start < rp1_proto::wire::REGION_START
-            || !start.is_multiple_of(4)
-            || !len.is_multiple_of(4)
-            || start
-                .checked_add(len)
-                .is_none_or(|end| end > rp1_proto::lab::START || (start < 0x18c0 && end > 0x17c0))
-            || !word_fits(offset, len)
-        {
-            return Err(Error::setup("invalid fixture control buffer"));
-        }
-        self.store(start + offset, value)
     }
 }
 
@@ -398,14 +374,10 @@ fn lab_words_require_lab_and_recheck_status_before_each_store() {
     TEST_LINK.replace(Some(page.clone()));
     LinkWords::open().unwrap();
     let words = LabWords::open().unwrap();
-    let desc = lab::slot(0x34);
-    words.write(desc, 0x200).unwrap();
-    words.write(desc + 4, 8).unwrap();
-    words.write_buffer(desc, 4, 7).unwrap();
-    assert_eq!(page.read(0x204), 7);
+    words.write(lab::slot(0x34), 7).unwrap();
+    assert_eq!(page.read(lab::slot(0x34)), 7);
     page.write(rp1_proto::status::EPOCH, 4);
     trace::start(None);
-    assert!(words.write_buffer(desc, 0, 0).is_err());
     assert!(words.write(lab::START, 0).is_err());
     assert!(trace::stop().iter().all(|(_, op, _)| *op == Op::Read));
 }
@@ -425,18 +397,5 @@ fn lab_words_reject_out_of_range_stores() {
     ] {
         assert!(words.read(slot).is_err());
         assert!(words.write(slot, 1).is_err());
-    }
-    let desc = lab::slot(0x34);
-    for (start, len, off) in [
-        (0x100, 4, 0),
-        (0x200, 4, 4),
-        (0x200, 8, 2),
-        (0x17bc, 8, 0),
-        (0x3ebc, 8, 0),
-        (0xffff_fffc, 8, 0),
-    ] {
-        page.write(desc, start);
-        page.write(desc + 4, len);
-        assert!(words.write_buffer(desc, off, 7).is_err());
     }
 }

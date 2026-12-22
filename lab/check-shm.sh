@@ -58,13 +58,12 @@ for path in $(find /sys/firmware/devicetree/base -name i2c@74000); do
 done
 # Request 1 = the full I2C proof (lab/shm-firmware/src/i2c_proof.rs); the reply word is the
 # request on success, 0xffffffff on failure, 0 while pending.
-lab-word write reply 0 || { fail lab-word; exit 1; }
-lab-word write command 1 || { fail lab-word; exit 1; }
+{ lab-word write reply 0 && lab-word write command 1; } || fail lab-word
 reply=0
 i=0
 while [ $i -lt 20 ]; do
     sleep 1
-    reply=$(lab-word read reply) || { fail lab-word; exit 1; }
+    reply=$(lab-word read reply) || { fail lab-word; reply=0; break; }
     [ $((reply)) -ne 0 ] && break
     i=$((i + 1))
 done
@@ -75,13 +74,12 @@ echo I2C_LINUX_DONE
 # print the reply. Each runs only after the ping and SHM steps have finished: the
 # proc1 ADC / SPI bursts block its ping and command handling for tens of ms.
 request() {
-    lab-word write reply 0 || { fail lab-word; exit 1; }
-    lab-word write command "$1" || { fail lab-word; exit 1; }
+    { lab-word write reply 0 && lab-word write command "$1"; } || fail lab-word
     reply=0
     i=0
     while [ $i -lt 20 ]; do
         sleep 1
-        reply=$(lab-word read reply) || { fail lab-word; exit 1; }
+        reply=$(lab-word read reply) || { fail lab-word; reply=0; break; }
         [ $((reply)) -ne 0 ] && break
         i=$((i + 1))
     done

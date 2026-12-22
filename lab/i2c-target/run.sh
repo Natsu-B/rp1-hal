@@ -54,7 +54,7 @@ boot() {
     jq -e '.rc == 0 and .output == "OK\n"' "$log/force-boot.json" >/dev/null
 }
 identity() {
-    local id=$1 note=${2:-3}
+    local id=$1 note=${2:-260}
     normalize "$u10" 'jumping to Linux at EL2' 180
     normalize "$u10" '^root@[^#\n]+#[ \t]*$' 180
     console 20 'cat /proc/cmdline && printf "BOOT_ID=" && cat /proc/sys/kernel/random/boot_id && findmnt -n -o SOURCE,FSTYPE -T / && uname -r' boot-id
