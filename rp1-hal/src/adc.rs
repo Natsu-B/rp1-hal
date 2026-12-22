@@ -72,6 +72,7 @@ pub struct Input<const N: u8> {
 /// Legacy and native channel type for the internal temperature sensor.
 pub type TemperatureSensor = Input<4>;
 
+#[cfg(any(test, feature = "test-hooks"))]
 impl<const N: u8> Input<N> {
     /// # Safety
     /// Board or lab setup only. N must name an external AIN route owned by the caller.

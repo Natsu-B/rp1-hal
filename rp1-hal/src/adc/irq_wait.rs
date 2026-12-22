@@ -142,10 +142,10 @@ impl<I: Registers> Source<WaitIo<'_, I>> for FifoSource {
 
 /// # Safety
 /// Called only by the generated ADC handler on CORE for instance N.
-/// Returns the serviced FIFO bit for the parity fixture.
+/// With `test-hooks`, returns the serviced FIFO bit for the parity fixture.
 #[doc(hidden)]
 #[inline(always)]
-pub unsafe fn __on_interrupt<const N: u8, const CORE: u8>() -> u32 {
+pub unsafe fn __on_interrupt<const N: u8, const CORE: u8>() -> driver_irq::Serviced {
     const { assert!(N == ADC && CORE < 2) };
     // The HAL never asserts ADC reset, and RESET_DONE cannot indicate readiness.
     let mut io = WaitIo {

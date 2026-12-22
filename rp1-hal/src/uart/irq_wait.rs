@@ -22,10 +22,10 @@ driver_irq::device_irq!(State, Registers, wait_device,
 
 /// # Safety
 /// Called only by the generated UART handler on CORE for instance N.
-/// Returns the serviced device bits for the parity fixture.
+/// With `test-hooks`, returns the serviced device bits for the parity fixture.
 #[doc(hidden)]
 #[inline(always)]
-pub unsafe fn __on_interrupt<const N: u8, const CORE: u8>() -> u32 {
+pub unsafe fn __on_interrupt<const N: u8, const CORE: u8>() -> driver_irq::Serviced {
     service_irq::<N, CORE, _>(&mut Mmio)
 }
 

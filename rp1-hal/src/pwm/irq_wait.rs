@@ -160,7 +160,7 @@ binding!(1, Pwm1, PWM1);
 /// Only the generated handler for the bound PWM block on CORE may call this.
 #[doc(hidden)]
 #[inline(always)]
-pub unsafe fn __on_interrupt<const N: u8, const CORE: u8>() -> u32 {
+pub unsafe fn __on_interrupt<const N: u8, const CORE: u8>() -> driver_irq::Serviced {
     const { assert!(CORE < 2) };
     if CORE == 0 {
         driver_irq::on_interrupt(proc0::<N>(), &mut Mmio)

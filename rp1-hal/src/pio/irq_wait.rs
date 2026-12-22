@@ -153,7 +153,7 @@ pub unsafe fn __bind_irq<const LINE: u8, const IRQ: u8, const CORE: u8>(
 /// corresponding NVIC line is bound.
 #[doc(hidden)]
 #[inline(always)]
-pub unsafe fn __on_interrupt<const LINE: u8, const CORE: u8>() -> u32 {
+pub unsafe fn __on_interrupt<const LINE: u8, const CORE: u8>() -> driver_irq::Serviced {
     const { assert!(CORE < 2) };
     if CORE == 0 {
         driver_irq::on_interrupt(proc0_line::<LINE>(), &mut Mmio)

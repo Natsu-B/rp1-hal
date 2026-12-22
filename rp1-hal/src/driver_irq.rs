@@ -227,12 +227,22 @@ macro_rules! wait_source {
 #[path = "pio/irq_wait/tests.rs"]
 mod pio_tests;
 
+// Generated handlers always dispatch. Only parity fixtures observe serviced bits.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) type Serviced = u32;
+#[cfg(not(any(test, feature = "test-hooks")))]
+pub(crate) type Serviced = ();
+
 #[inline(always)]
 pub(crate) fn on_interrupt<S: Source<I>, L: DeviceLine, const CORE: u8, I>(
     slot: &CoreState<S, L, CORE>,
     io: &mut I,
-) -> u32 {
-    service_source!(slot, io, rp1_rt::send_event)
+) -> Serviced {
+    let _bits = service_source!(slot, io, rp1_rt::send_event);
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        _bits
+    }
 }
 
 #[inline]
@@ -376,7 +386,9 @@ macro_rules! device_irq {
         }
 
         #[inline(always)]
-        fn service_irq<const N: u8, const CORE: u8, I: $io>(io: &mut I) -> u32 {
+        fn service_irq<const N: u8, const CORE: u8, I: $io>(
+            io: &mut I,
+        ) -> $crate::driver_irq::Serviced {
             const { assert!(CORE < 2) };
             if CORE == 0 {
                 $crate::driver_irq::on_interrupt(irq_state0::<N>(), io)

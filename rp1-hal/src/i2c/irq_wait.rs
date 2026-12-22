@@ -19,13 +19,13 @@ driver_irq::device_irq!(I2cSource, Io, wait_device,
 
 /// # Safety
 /// Called only by the generated I2C handler on CORE for instance N.
-/// Returns the serviced device bits for the parity fixture.
+/// With `test-hooks`, returns the serviced device bits for the parity fixture.
 #[doc(hidden)]
 #[inline(always)]
-pub unsafe fn __on_interrupt<const N: u8, const CORE: u8>() -> u32 {
+pub unsafe fn __on_interrupt<const N: u8, const CORE: u8>() -> driver_irq::Serviced {
     // A pending NVIC entry can outlive controller init recovery.
     if read(RESETS_DONE0) & reset_bit(N) == 0 {
-        return 0;
+        return driver_irq::Serviced::default();
     }
     service_irq::<N, CORE, _>(&mut Mmio::new(N))
 }

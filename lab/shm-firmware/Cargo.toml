@@ -12,7 +12,7 @@ bench = false
 [features]
 default = ["i2c", "adc", "spi"]
 i2c = ["dep:embedded-hal"]
-adc = ["proc1-wait"]
+adc = ["proc1-wait", "rp1-hal/test-hooks"]
 spi = ["dep:embedded-hal", "proc1-wait"]
 proc1-wait = []
 sram-profile = []

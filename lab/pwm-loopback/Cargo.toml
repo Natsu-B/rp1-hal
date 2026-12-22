@@ -12,7 +12,7 @@ bench = false
 
 [features]
 motor-api = []
-reload-test = []
+reload-test = ["rp1-hal/test-hooks"]
 reload-swapped = ["reload-test"]
 
 [dependencies]

@@ -16,4 +16,5 @@ rp1-proto = { path = "../rp1-proto" }
 rp1-rt = { path = "../rp1-rt", default-features = false }
 
 [dev-dependencies]
+rp1-rt = { path = "../rp1-rt", default-features = false, features = ["test-hooks"] }
 trybuild = "1"
