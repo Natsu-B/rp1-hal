@@ -7,6 +7,11 @@ STATIC
   a zero or out-of-range configured timeout. These include a UART in reset, a busy or
   recovering ADC and an unavailable wait IRQ. Empty UART reads and writes still return
   zero. Host tests.
+- **STATIC.** DMA copies on a non-idle channel return `Busy` before checking the
+  deadline. Controller release preserves a late abort and returns `Quarantined`
+  on readback. Channel recovery includes all status bits seen during that call
+  in the abort report. Host tests.
+
 - **STATIC.** SPI exchanges with an unread native frame return `Busy` before checking
   the deadline, even with a zero timeout. `try_recover` cancels a forgotten transfer
   and returns `Busy` if stop cannot be confirmed. Host tests.

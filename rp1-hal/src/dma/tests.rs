@@ -750,6 +750,19 @@ fn a_start_does_not_erase_a_fault_that_latched_after_retirement() {
 }
 
 #[test]
+fn recovery_reports_both_completion_and_an_abort_latched_during_clear() {
+    let mut io = running();
+    let mut channel = channel::<2>();
+    channel.state = State::Stopping;
+    io.stop(2, int::DMA_TFR_DONE);
+    io.status_before_clear = [int::CH_ABORTED].into();
+    assert_eq!(
+        channel.recover(&mut io),
+        Err(Error::Quarantined(int::DMA_TFR_DONE | int::CH_ABORTED))
+    );
+}
+
+#[test]
 fn abort_is_not_a_drain_even_with_chen_clear() {
     let mut io = running();
     io.stuck = true;
@@ -897,6 +910,18 @@ fn a_copy_refuses_an_elapsed_deadline_before_the_clock_check_and_the_start() {
             Err(error.into())
         );
         assert_eq!(&io.writes[before..], &[]);
+        assert_eq!(
+            copy_accepted::<Polled<1>, _>(
+                &mut io,
+                2,
+                &mut State::Stopping,
+                &mut src,
+                &mut dst,
+                end,
+                |_| panic!("checked the clock")
+            ),
+            Err(Error::Busy)
+        );
         assert_eq!(channel.state, State::Idle);
         assert!(!src.is_quarantined() && !dst.is_quarantined());
     }
@@ -1003,7 +1028,7 @@ fn controller_rejects_busy_reserved_channel_then_retires_common_and_all_channel_
     for n in 0..8 {
         let c = channel_base(n);
         assert_eq!(reg(&io, c + ch::INTSIGNAL_ENA), 0);
-        assert_eq!(reg(&io, c + ch::INTCLEAR), int::ALL);
+        assert_eq!(reg(&io, c + ch::INTCLEAR), !int::CH_ABORTED);
         assert_eq!(reg(&io, c + ch::INTSTATUS_ENA), 0);
     }
 }
@@ -1037,6 +1062,17 @@ fn controller_waits_for_every_issued_channel_even_if_one_transfer_was_forgotten(
     for slot in 0..4 {
         assert!(matches!(pool.lease(slot, 64), Err(Error::Busy)));
     }
+}
+
+#[test]
+fn controller_release_preserves_an_abort_latched_during_clear() {
+    let mut io = running();
+    io.status_before_clear = [int::CH_ABORTED].into();
+    assert_eq!(
+        release_controller(&mut io),
+        Err(Error::Quarantined(int::CH_ABORTED))
+    );
+    assert_eq!(io.read(channel_base(0) + ch::INTSTATUS), int::CH_ABORTED);
 }
 
 #[test]

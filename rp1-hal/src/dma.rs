@@ -406,8 +406,12 @@ fn release_controller(io: &mut impl Registers) -> Result<(), Error> {
     for n in 0..8 {
         let c = channel_base(n);
         io.write_relaxed(c + ch::INTSIGNAL_ENA, 0);
-        io.write_relaxed(c + ch::INTCLEAR, int::ALL);
-        if io.read(c + ch::INTSTATUS) != 0 {
+        io.write_relaxed(c + ch::INTCLEAR, !int::CH_ABORTED);
+        let status = io.read(c + ch::INTSTATUS);
+        if status & int::CH_ABORTED != 0 {
+            return Err(Error::Quarantined(status));
+        }
+        if status != 0 {
             return Err(Error::Recovering);
         }
     }
@@ -658,6 +662,9 @@ fn copy_accepted<M: Mode, R: Registers>(
     end: Deadline,
     clock: impl FnOnce(&mut R) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    if *state != State::Idle {
+        return Err(Error::Busy);
+    }
     end.check(read_instant(io))?;
     clock(io)?;
     end.check(read_instant(io))?;
@@ -1386,15 +1393,16 @@ fn recover_channel<M: Mode>(
     n: u8,
     state: &mut State,
 ) -> Result<(), Error> {
+    let mut seen = 0;
     if *state != State::Idle {
-        let _ = request_stop::<M>(io, n, state, Error::Cancelled, &mut 0);
+        let _ = request_stop::<M>(io, n, state, Error::Cancelled, &mut seen);
     } else if enabled(io, n) {
         return Err(Error::Busy);
     }
     let status = terminal_status::<M>(io, n);
     match *state {
         State::Idle => {}
-        State::Aborted => return Err(Error::Quarantined(status)),
+        State::Aborted => return Err(Error::Quarantined(status | seen)),
         State::Active | State::Stopping => return Err(Error::Recovering),
     }
     match status {
