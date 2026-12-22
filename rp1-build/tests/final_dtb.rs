@@ -381,6 +381,49 @@ fn an_empty_dma_disable_list_does_not_inherit_an_earlier_one() {
 }
 
 #[test]
+fn only_the_current_image_can_authorize_disabling_a_dma_consumer() {
+    use rp1_dt::check::{Plan, enforce};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let earlier = r#"
+        &rp1_dma { #dma-cells = <1>; };
+        / {
+            rp1-firmware { rp1,allow-dma-disable = "/capture"; };
+            capture { dmas = <&rp1_dma 7>; };
+        };"#;
+    let source = format!("{BASE}\n{earlier}\n")
+        .replace("@EXTRA_RESERVED@", "")
+        .replace("@EXTRA_RP1@", "");
+    let base = fs::read(dtc(tmp.path(), "base", &source)).unwrap();
+    let before = rp1_dt::fdt::Fdt::parse(&base).unwrap();
+    let mut d: Declaration = toml::from_str("[proc1]\ndma={channels=[0,2]}").unwrap();
+    for authorized in [false, true] {
+        if authorized {
+            d.linux.dma_disable.push("/capture".into());
+        }
+        let a = generate("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap();
+        let app = fs::read(dtc(tmp.path(), "app", &a.dts)).unwrap();
+        let mut after = before.clone();
+        rp1_dt::overlay::apply_firmware(&mut after, &app).unwrap();
+        let (_, plan) = enforce(&before, &mut after, &a.note).unwrap();
+        let consumer = after.find("/capture").unwrap();
+        if authorized {
+            assert!(
+                matches!(plan, Plan::Disable(nodes) if nodes.iter().any(|n| n.path == "/capture"))
+            );
+            assert!(!after.enabled(consumer));
+            assert!(after.prop(consumer, "rp1,loader-disabled").is_some());
+        } else {
+            assert!(matches!(
+                plan, Plan::Refuse(why) if why.iter().any(|s|
+                    s.contains("/capture") && s.contains("not listed for disable"))
+            ));
+            assert!(after.enabled(consumer));
+        }
+    }
+}
+
+#[test]
 fn gpio_hog_on_reserved_line_is_rejected() {
     // GPIO 28..53 are Linux's (stock hog on 46, PWR LED on 44): no conflict.
     assert!(conflicts("", "", &[]).is_empty());
