@@ -508,6 +508,35 @@ fn named_endpoints_share_one_layout() {
     )));
 }
 
+/// Lab images keep the LAB window; other images may use the page up to its end.
+#[test]
+fn sram_regions_end_below_the_lab_window_only_in_lab_images() {
+    let mut d = named(
+        "[[shm]]\nname='down'\nkind='ring'\ncore='proc1'\ndirection='linux-to-rp1'\nmessage='Big'\ndepth=2\n",
+    );
+    // From 0x18c0: 128 B of indices and two slots of 8 B plus the message.
+    for (ty, end, lab, product) in [
+        (TypeInfo::of::<[u8; 4792]>(), 0x3ec0, true, true),
+        (TypeInfo::of::<[u8; 4824]>(), 0x3f00, false, true),
+        (TypeInfo::of::<[u8; 4832]>(), 0x3f10, false, false),
+    ] {
+        d.types.insert("Big".into(), ty);
+        for (is_lab, fits) in [(true, lab), (false, product)] {
+            d.lab = is_lab;
+            match d.shm_layout() {
+                Ok(layout) => {
+                    assert!(fits, "{end:#x} lab={is_lab}");
+                    assert_eq!(layout.area.sram_end, end);
+                }
+                Err(e) => {
+                    assert!(!fits, "{end:#x} lab={is_lab}: {e}");
+                    assert!(e.to_string().contains("link page SRAM budget exceeded"));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn named_endpoint_limits() {
     for bad in [

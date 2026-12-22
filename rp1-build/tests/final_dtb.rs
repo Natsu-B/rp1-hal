@@ -1020,5 +1020,33 @@ fn doorbell_mapping_and_reservations_follow_link_routes() {
             assert_eq!(errors.len(), 1, "{errors:?}");
             assert!(errors[0].contains(&pin.to_string()), "{errors:?}");
         }
+        let second = r#"/ { other-uio@1f00500000 { compatible = "generic-uio"; linux,uio-name = "rp1:doorbell"; reg = <0x1f 0x00500000 0x4000>; }; };"#;
+        let (twice, bytes) = apply_declaration(&d, &format!("{BASE}\n{second}"));
+        let errors = rp1_dt_check(&twice, &bytes);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("UIO rp1:doorbell must be one"));
+        if !endpoint.is_empty() {
+            // A route on a pin that OWNERSHIP does not claim still needs its reservation.
+            use rp1_proto::note;
+            let parsed = note::Note::parse(&bytes).unwrap();
+            let record = parsed.get(note::LINK).unwrap();
+            let at = record.value.as_ptr() as usize - bytes.as_ptr() as usize;
+            let mut link = note::LinkV2::parse(record).unwrap();
+            link.cores[1].route = note::Route::IoBank0 { bit: 25 };
+            let mut moved = bytes.clone();
+            moved[at..at + note::LinkV2::LEN].copy_from_slice(&link.encode());
+            let crc = note::crc32(&moved[32..]).to_le_bytes();
+            moved[20..24].copy_from_slice(&crc);
+            let mut routed = tree.clone();
+            routed.set_prop(
+                tree.find("/rp1-firmware").unwrap(),
+                "rp1,note",
+                moved.clone(),
+            );
+            assert_eq!(
+                rp1_dt_check(&routed, &moved),
+                ["doorbell GPIO25 is not in gpio-reserved-ranges"]
+            );
+        }
     }
 }

@@ -415,7 +415,7 @@ fn record_errors_precede_duplicates_missing_and_conflicts() {
         let mut copy = bytes.clone();
         append_record(&mut copy, kind, 0, v);
         check(copy, Error::Duplicate { kind });
-        for (flags, value) in [(0, &v[1..]), (1, v)] {
+        for (flags, value) in [(0, &v[1..]), (1, v), (2, v)] {
             let mut copy = bytes.clone();
             append_record(&mut copy, kind, flags, value);
             check(copy, Error::Record { kind });
@@ -459,9 +459,11 @@ fn record_errors_precede_duplicates_missing_and_conflicts() {
         }
     }
     for kind in 0x25..=0x27 {
-        let mut data = bytes.clone();
-        append_record(&mut data, kind, 0, &[]);
-        check(data, Error::Record { kind });
+        for flags in [0, 2] {
+            let mut data = bytes.clone();
+            append_record(&mut data, kind, flags, &[]);
+            check(data, Error::Record { kind });
+        }
     }
     // A vector on the wrong core is a LINK record error, even with a valid vector number.
     let mut wrong_owner = bytes.clone();
@@ -483,16 +485,24 @@ fn record_errors_precede_duplicates_missing_and_conflicts() {
         0,
     ]);
     check(
-        pio,
+        pio.clone(),
         Error::Record {
             kind: note::OWNERSHIP,
         },
     );
+    // LINK_WAKE without LINK precedes both.
+    pio[at(LINK) - 8] = 0x39;
+    check(pio, Error::Missing { kind: LINK });
     // A repeated valid record precedes the missing mandatory record.
     let mut duplicate = bytes.clone();
     duplicate[at(SAFETY) - 8] = 0x39;
     append_record(&mut duplicate, LAB, 0, &note::Lab.encode());
     check(duplicate, Error::Duplicate { kind: LAB });
+    // An unknown critical record precedes a later repeated one.
+    let mut critical = bytes.clone();
+    append_record(&mut critical, 0x39, 1, &[]);
+    append_record(&mut critical, LAB, 0, &note::Lab.encode());
+    check(critical, Error::UnknownCritical { kind: 0x39 });
 
     let mut unknown = bytes.clone();
     unknown[at(LINK) + 23] = 2;
@@ -525,6 +535,17 @@ fn record_errors_precede_duplicates_missing_and_conflicts() {
     gap[at(SHM_REGION) + 10] = 2;
     check(
         gap,
+        Error::Conflict {
+            kind: SHM_REGION,
+            with: note::SHM_AREA,
+        },
+    );
+    // SHM_AREA names the exact end of the last region.
+    let mut longer = bytes.clone();
+    let i = at(note::SHM_AREA) + 12;
+    longer[i..i + 2].copy_from_slice(&0x2c0u16.to_le_bytes());
+    check(
+        longer,
         Error::Conflict {
             kind: SHM_REGION,
             with: note::SHM_AREA,

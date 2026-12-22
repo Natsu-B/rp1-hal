@@ -2,6 +2,7 @@
 import ast
 from pathlib import Path
 
+mmap_calls = 0
 for path in Path("lab").rglob("*.py"):
     tree = ast.parse(path.read_text(), filename=str(path))
     constants = {}
@@ -19,6 +20,7 @@ for path in Path("lab").rglob("*.py"):
             continue
         name = getattr(call.func, "attr", getattr(call.func, "id", None))
         if name == "mmap":
+            mmap_calls += 1
             size = call.args[1]
             if isinstance(size, ast.Name):
                 size = constants.get(size.id)
@@ -30,3 +32,5 @@ for path in Path("lab").rglob("*.py"):
                     "link", "link_pa", "link_phys", "address", "link_address"
                 }:
                     raise SystemExit(f"{path}:{call.lineno}: use a slot name")
+if mmap_calls == 0:
+    raise SystemExit("no lab mmap call seen: the check no longer covers anything")

@@ -41,8 +41,10 @@ jobs:
           if awk '/^name = /{n=$3} /^version = /{print n, $3}' Cargo.lock | grep '^"embedded-io" "0\.6\.'; then exit 1; fi
       - name: Reject obsolete lab offsets, short mappings and raw link arguments
         run: |
-          if git grep -niE '0x1f0040c0[23]|LINK_START([[:space:]]+as[[:space:]]+usize)?[[:space:]]*\+[[:space:]]*0x[23]|0x2000_c0[23]' -- lab/; then exit 1; fi
-          if git grep -niE 'LINK_PA([^[:alnum:]_]|$)|usage:.*(link[_-]?(address|phys)|<address>)' -- 'lab/*.sh' 'lab/*.rs'; then exit 1; fi
+          # git grep: 1 is no match, anything above is an error.
+          none() { local rc=0; git grep "$@" || rc=$?; test "$rc" = 1; }
+          none -niE '0x1f0040c0[23]|LINK_START([[:space:]]+as[[:space:]]+usize)?[[:space:]]*\+[[:space:]]*0x[23]|0x2000_c0[23]' -- lab/
+          none -niE 'LINK_PA([^[:alnum:]_]|$)|usage:.*(link[_-]?(address|phys)|<address>)' -- 'lab/*.sh' 'lab/*.rs'
           python3 .github/check-lab-words.py
       # Lab entry points that skip a protocol step: only lab manifests may enable test-hooks.
       # A crate defines its own feature, and its unit tests (dev-dependencies) may use it.
