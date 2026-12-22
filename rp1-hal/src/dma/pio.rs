@@ -116,24 +116,33 @@ impl Endpoint {
         let rx = matches!(self.direction, Direction::FromPio);
         let fifo_offset = usize::from(self.sm) * 4 + usize::from(rx) * 0x10;
         let fifo = BusAddr::from_proc(PIO::PTR.wrapping_add(fifo_offset).addr())?;
+        let (src, dst) = match self.direction {
+            Direction::ToPio => (memory, fifo),
+            Direction::FromPio => (fifo, memory),
+        };
+        Ok(self.block_fields(src, dst, count))
+    }
+
+    fn ack_block(self, memory: BusAddr) -> Block {
+        self.block_fields(memory, memory, 1)
+    }
+
+    fn block_fields(self, src: BusAddr, dst: BusAddr, count: u32) -> Block {
+        let rx = matches!(self.direction, Direction::FromPio);
         let request = DREQ_SM0_TX + u32::from(self.sm) * 2 + u32::from(rx);
-        let (src, dst, fixed, cfg_l, cfg_h) = match self.direction {
+        let (fixed, cfg_l, cfg_h) = match self.direction {
             Direction::ToPio => (
-                memory,
-                fifo,
                 ctl_l::DINC_NOINC,
                 request << cfg2::DST_PER_SHIFT,
                 (cfg2::TT_FC_MEM_TO_PER << cfg2::TT_FC_SHIFT) | cfg2::HS_SEL_SRC,
             ),
             Direction::FromPio => (
-                fifo,
-                memory,
                 ctl_l::SINC_NOINC,
                 request << cfg2::SRC_PER_SHIFT,
                 (cfg2::TT_FC_PER_TO_MEM << cfg2::TT_FC_SHIFT) | cfg2::HS_SEL_DST,
             ),
         };
-        Ok(Block {
+        Block {
             src,
             dst,
             count,
@@ -142,7 +151,7 @@ impl Endpoint {
             ctl_h: ctl_h::ARLEN_EN | ctl_h::AWLEN_EN,
             cfg_l,
             cfg_h,
-        })
+        }
     }
 
     fn open(self, io: &mut impl Registers, capacity: u8) {
@@ -1000,9 +1009,7 @@ impl<M: Mode> Retiring<'_, M> {
                 // it with a one-word SRAM self-copy while the lease is still held.
                 // Force one request before masking to cover an empty request latch.
                 let endpoint = self.endpoint;
-                let mut block = endpoint.block(self.memory, 4)?;
-                block.src = self.memory;
-                block.dst = self.memory;
+                let block = endpoint.ack_block(self.memory);
                 program_block::<M, _>(io, raw.n, raw.state, block, Phase::RequestAck, |io| {
                     endpoint.request_ack(io);
                     endpoint.mask(io)
