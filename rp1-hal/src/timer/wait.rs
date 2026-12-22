@@ -87,7 +87,8 @@ impl WaitTimer {
     /// preemption. Long delays are split
     /// into comparisons of at most `i32::MAX` µs with a single phase allowance.
     pub fn delay(&mut self, duration: Duration) -> Result<(), Error> {
-        self.thread_context()?.delay(duration)
+        self.thread_context()?
+            .delay_us_checked(u64::from(duration.ticks()))
     }
 
     /// Sleeps until the deadline. An already reached deadline completes immediately.
@@ -214,6 +215,10 @@ impl<'timer> WaitContext<'timer> {
 
     fn delay_us(&mut self, us: u64) -> Result<(), Error> {
         self.check_alarm()?;
+        self.delay_us_checked(us)
+    }
+
+    fn delay_us_checked(&mut self, us: u64) -> Result<(), Error> {
         delay_chunks(us, |chunk| {
             let end = Deadline::after_ticks(Timer::new().now(), chunk)?;
             self.delay_accepted(end)
@@ -283,7 +288,7 @@ impl DelayNs for WaitTimer {
 
     fn delay_ms(&mut self, ms: u32) {
         self.thread_context()
-            .and_then(|mut ctx| ctx.delay_us(u64::from(ms) * 1000))
+            .and_then(|mut ctx| ctx.delay_us_checked(u64::from(ms) * 1000))
             .expect("IRQ delay failed");
     }
 }
