@@ -74,6 +74,7 @@
 後でしか決まらない。config.txt・cmdline.txt のハッシュは note に入れない（BOOT レコードのハッシュは 0。declaration-and-note.md §2.2・§4）。
 
 出力先に同名のファイルがあれば置き換える。`--loader` なしで出力先に `rp1boot.img` があれば、何も書かずに失敗する（manifest.txt に載らない古いローダーが残るため）。
+`--config-extra` は、固定の行が決めるキー（`kernel`、`initramfs`、`auto_initramfs`、`arm_64bit`、`enable_uart`）と `kernel_address`、`cmdline` を拒否する。行頭の空白は無視して判定する（STATIC、ホスト試験）。
 
 本来のカーネルと initramfs は利用者が用意し、`--kernel` / `--initramfs` で渡す（束に入る）。
 

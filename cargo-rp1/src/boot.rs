@@ -71,10 +71,16 @@ pub fn assemble(input: &Input<'_>) -> Result<BootSet> {
         .into());
     }
     for line in input.config_extra {
-        let key = line.split(['=', ' ']).next().unwrap_or("").trim();
+        let key = line
+            .trim_start()
+            .split(|c: char| c == '=' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
         if line.contains('\n')
             || [
                 "kernel",
+                "kernel_address",
+                "enable_uart",
                 "initramfs",
                 "auto_initramfs",
                 "arm_64bit",
@@ -226,7 +232,16 @@ mod tests {
         };
         assert!(base("rp1.bundle=1", &[], &k));
         assert!(base("", &["kernel=x".into()], &k));
-        assert!(base("", &["initramfs foo".into()], &k));
+        for line in [
+            "initramfs foo",
+            " kernel=x",
+            "\tinitramfs\tfoo",
+            "kernel_address=0x200000",
+            "enable_uart=0",
+        ] {
+            assert!(base("", &[line.into()], &k), "{line:?}");
+        }
+        assert!(!base("", &["dtoverlay=uart1-pi5".into()], &k));
         assert!(base("", &[], &[0u8; 100]));
         assert!(!base("", &[], &k));
     }
