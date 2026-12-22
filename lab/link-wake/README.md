@@ -17,10 +17,10 @@ terminal command through the existing status block.
 
 | Offset | Purpose |
 | --- | --- |
-| `0x24` | proc0 command |
-| `0x28` | proc1 command |
-| `0x2c` | Vector state (0 starting, 1 low and ready, 2 a source check or pulse failed) |
-| `0x34` | proc1 completion: the command word's bits 8..32, then what proc1 did in bits 0..8 |
+| `0x3ec4` | proc0 command |
+| `0x3ec8` | proc1 command |
+| `0x3ecc` | Vector state (0 starting, 1 low and ready, 2 a source check or pulse failed) |
+| `0x3ed4` | proc1 completion: the command word's bits 8..32, then what proc1 did in bits 0..8 |
 
 A command word holds the command in bits 0..8; the host may put a sequence number above it.
 Proc1 writes its completion word after the pulse attempt (and, for a stop, before it parks):

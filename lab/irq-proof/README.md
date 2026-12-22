@@ -7,7 +7,7 @@ owns I2C1 without a link wait timer so the raw wrapper remains testable. The two
 profiles measure the stack margins of both cores.
 
 Every marker line on UART0 ends with `nonce=<8 hex digits>`, a value made at boot; the firmware
-also stores it in the link page (+0x28) for Linux to print. Items that need no Linux run right after boot. The default proof reports after proc1
+also stores it in the link page (+0x3ec8, `lab-word read command`) for Linux to print. Items that need no Linux run right after boot. The default proof reports after proc1
 has served 1,000 pings. The proc0-link proof reports `IRQ_PROC0_BEGIN`, the TIMER_0
 and GPIO26 results, then `IRQ_PROC0_XCORE`, `IRQ_PROC0_UNHANDLED`, `IRQ_PROC0_STACK` and
 `IRQ_PROC0_MASKED` for both cores, and `IRQ_PROC0_PASS`. They decide as `IRQ_XCORE`,

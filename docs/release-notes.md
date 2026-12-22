@@ -2,6 +2,20 @@
 
 STATIC
 
+- **Breaking. STATIC.** Wire 4 layout 1 replaces NOTE schema 3. Rebuild the firmware, the
+  loader, the Linux clients and the guest and lab tools together. The NOTE readers and
+  the Linux clients refuse the other wire.
+  - The NOTE, the DT's `rp1,abi`, the status words, `LINK_WAKE` and the DDR header carry one
+    version, `0x0104`. The declaration `schema` is 4 (or absent).
+  - `cargo rp1 check --require-schema` is now `--require-note-version` (`0x104`).
+  - NOTE records: `LINK` has a new form with per-core routes. `PLATFORM` replaces `SERVICES` and
+    `SCMI_WAIT_ALARMS`, and `SAFETY` replaces `SAFETY_OUTPUTS`. Both are mandatory. The retired
+    record kinds 0x25 to 0x27 are refused.
+  - Link page: shared regions start at 0x200, at most 32 of them, and startup clears the words
+    below. The overlay has an `rp1:doorbell` node only if a doorbell is declared.
+  - Lab images declare the LAB window (0x3ec0, 64 B). The loader clears it before RP1 starts,
+    and Linux reaches its words with `lab-word`.
+
 - **STATIC.** A UART IRQ flush reads BUSY once more at expiry and succeeds
   if the last stop bit has left the wire. Host test.
 

@@ -60,13 +60,13 @@ Images: `safe-outputs` (all rows), `safe-outputs` with one of the features `end-
   ends the monitor core (`end-monitor-panic`), and the final restore after the last image
   (`end-monitor-fault`). Each boot's UART0 is judged only after its force-boot ended.
 - Waiting for Linux: after the normal window (arms, drives, trips, no stop of proc0) the image
-  prints `SAFE_LINUX_WAIT` and waits up to 600 s for the link page's lab word at +0x24 to read
+  prints `SAFE_LINUX_WAIT` and waits up to 600 s for the link page's lab word at +0x3ec4 to read
   `LNXU` (0x55584e4c), then prints `SAFE_LINUX_READY`. The runner checks the rp1boot and
   Linux identities, the end of systemd's start (`is-system-running --wait` running or
   degraded, multi-user.target active), a dmesg without SCMI failures that shows `SCMI
-  max-rx-timeout: 30ms`, and the status ABI mark (low 16 bits of +0x44 = 0x4c52) through
-  /dev/mem, and only then writes the word. The image clears the word at start. Without the
-  word the image does not go on (its last line never comes: FAIL). Every row that stops
+  max-rx-timeout: 30ms`, and the status ABI word (+0x44 = 0x01044c52), and only
+  then writes the word with `lab-word write ready 0x55584e4c`, which repeats the ABI check. The
+  image clears the word at start. Without the word the image does not go on (its last line never comes: FAIL). Every row that stops
   proc0 and every stimulus that ends a core comes after the word.
 
 ## 1. Time bounds

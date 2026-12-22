@@ -94,10 +94,10 @@ Hardware procedure, not recorded as run: cold-boot the default tuple, run `lab/c
 and the normal verifier's pass. Also pair a profile client
 with a default firmware once and require a non-zero client exit for command 9. Cold-boot
 each focused image. Before any `shm-linux` command (SHM still disabled), send peripheral
-requests 1/0xadc/0x5b1 one at a time through link+0x28 (clear link+0x2c first). Then run
+requests 1/0xadc/0x5b1 one at a time through link+0x3ec8 (clear link+0x3ecc first). Then run
 `shm-linux probe-only`, `shm-linux ping`, `shm-linux workload` (with matching
 `sram-profile`), and `shm-linux ping` again, and send the same three requests once more.
-In both rounds, each request must clear link+0x28 and give the usual reply and UART0 proof
+In both rounds, each request must clear link+0x3ec8 and give the usual reply and UART0 proof
 markers for enabled proofs; omitted proofs must reply `0xffffffff`. Verify SCMI
 and Linux UART1 still probe, and the owned-node/pin reservations stay the same.
 
@@ -117,8 +117,8 @@ M3 `0x81000000+x` translates through ATU region 0 to PCIe `0x1022000000+x`.
 
 The link-page first 64 bytes hold handoff magic/PA/size (offsets 0/4/8/12), reserved words
 (16/20), published generation/status (24/28), and Linux enable request (32).
-The allocator starts at `0x100` after the lifecycle words and startup mailbox and skips the SCMI region
-`0x17c0..0x18c0`.
+The allocator starts at `0x200` after the lifecycle words and startup mailbox, skips the SCMI region
+`0x17c0..0x18c0` and ends at the LAB window `0x3ec0..0x3f00`.
 Linux loads `uio.ko`, then `uio_pdrv_genirq.ko of_id=generic-uio`, and runs `lab/check-shm.sh`.
 The checks run `shm-linux probe-only` (whole window before Ready, then publish), `shm-linux ping`,
 `shm-linux workload 1000000`, and `shm-linux ping` again, in that order. Standalone `shm-linux`
@@ -127,10 +127,10 @@ polls for replies. The lab uses its existing 16-byte `Sample` for ping in both d
 MSI-X vector 29 serves `rp1:irq` when declared. Hwirq58 stays with SCMI's mailbox.
 The clients use uncached UIO mappings and aligned word accesses.
 
-STATIC: proc0 uses `rp1::link::enable_on_request` for the NOTE 3 startup doorbell. The
+STATIC: proc0 uses `rp1::link::enable_on_request` for the startup doorbell. The
 optional whole-window probe precedes that transaction. It polls a separate lab request
-at link+0x30, maps the declared reservation through the test hook, patterns and reads back
-every word, and publishes the result at link+0x24. A normal startup request can arrive
+at link+0x3ed0, maps the declared reservation through the test hook, patterns and reads back
+every word, and publishes the result at link+0x3ec4. A normal startup request can arrive
 without the lab probe. No client can open endpoints until the header is ready.
 
 STATIC: the lab entry points that skip a protocol step (the ring checks without their

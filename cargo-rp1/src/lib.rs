@@ -43,7 +43,8 @@ pub struct Report {
     /// The resident part, if the image was linked with its address range.
     pub resident: Option<Resident>,
     /// The cores of the platform services, from the NOTE's PLATFORM record (the declaration's
-    /// `services`), checked against the vector tables. `None` for a note without the record.
+    /// `services`), checked against the vector tables. The record is mandatory, so this is
+    /// always `Some` for a parsed note.
     pub services: Option<note::Platform>,
     /// Calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or
     /// every entry of an ISRAM handler that returns, and the vector handlers outside ISRAM

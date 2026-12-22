@@ -550,7 +550,7 @@ NOTE に宣言した DDR マッピング（パディングを含む）と対応�
 
 ### 4.2 初期化と失効
 
-DDR 領域ヘッダーは §1.3 の 64 B 形式で、offset 8 の版は 2、offset 56 / 60 は boot epoch /
+DDR 領域ヘッダーは §1.3 の 64 B 形式で、offset 8 の版は 0x0104、offset 56 / 60 は boot epoch /
 accepted caps（いずれも LE `u32`）。ring ticket は `(boot_epoch, generation)`、
 mailbox ticket は boot epoch に属する。新しい boot epoch の世代は 2 から始まり、同じ epoch では未使用の偶数へ進む。
 世代の再利用が必要になればその boot の DDR 初期化を拒否する。

@@ -143,7 +143,7 @@ reads and writes of an empty slice return at once without a deadline check. Othe
 | PIO TX DMA prefill | — | `transfer.polling().prefill_until(end)` in either mode |
 | PWM channel reload | `channel.blocking(&mut p.wait_timer).wait_reload_until(end)` | `channel.polling().wait_reload_until(end)` |
 | PIO FIFO | `fifo.blocking(&mut p.wait_timer)` | `fifo.polling()` |
-| Linux ring, RPC, channel | Omit `notify` in a schema 3 declaration. Arm endpoints before WFE. | Set `notify = "poll"` on each intended ring direction and actively service it on RP1. The Linux client reads the mode from the NOTE. |
+| Linux ring, RPC, channel | Omit `notify` in a schema 4 declaration. Arm endpoints before WFE. | Set `notify = "poll"` on each intended ring direction and actively service it on RP1. The Linux client reads the mode from the NOTE. |
 
 [Release API changes](release-notes.md) lists changes to typed ownership,
 error recovery, native PWM duty and link startup.

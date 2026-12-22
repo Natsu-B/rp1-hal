@@ -455,7 +455,7 @@ fn cross(local: &Path, foreign: &Path) -> Result<()> {
     let abi = status::abi_version(word(&other.status_page, status::ABI));
     assert_eq!(abi, Some(version));
     assert_ne!(abi, Some(status::ABI_VERSION));
-    println!("  refused foreign live ABI {version:#x}");
+    println!("  foreign live ABI {version:#x} differs from this tree's");
     assert_eq!(
         LinkWake::parse(&other.link_wake).err(),
         Some(note::Error::WakeAbi { found: wake_abi })

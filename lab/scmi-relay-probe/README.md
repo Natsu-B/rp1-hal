@@ -22,7 +22,7 @@ P0..PB1 run inside the platform init, after the log and before the PCIe endpoint
 the IRQ sweep): Linux cannot reach RP1 and no MSI-X message can be sent. P0 and P1 run in the log
 step, the only step that holds `&mut Proc0` (the launch needs it); P2, PA and PB1 in the hook that
 follows it. Nothing of the init runs between the two. After the link, Linux writes one command per
-stage to the lab word at link page + 0x28.
+stage to the lab word at link page + 0x3ec8 (`lab-word write command VALUE`).
 
 | Stage | When | Command | What | Stops |
 |---|---|---|---|---|
