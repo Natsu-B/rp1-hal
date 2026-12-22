@@ -1,6 +1,6 @@
 use crate::{
-    Error, Firmware, Mapping, Message, Note, PairFault, Result, RingRx, RingTx, ShmKind, ShmRegion,
-    check_type, find_region,
+    Error, Firmware, Mapping, Message, NoteIndex, PairFault, Result, RingRx, RingTx, ShmKind,
+    ShmRegion, check_type,
     link_wake::WakeSession,
     notify::{
         Doorbell,
@@ -8,10 +8,11 @@ use crate::{
     },
     proto,
 };
-use rp1_proto::{
-    note::{RPC, rpc_name},
-    shm::wake::RPC_WAIT_HEAD,
-};
+#[cfg(test)]
+use crate::{Note, find_region};
+#[cfg(test)]
+use rp1_proto::note::{RPC, rpc_name};
+use rp1_proto::shm::wake::RPC_WAIT_HEAD;
 use std::{
     os::fd::{AsFd, AsRawFd},
     rc::Rc,
@@ -38,7 +39,7 @@ impl Firmware {
         mut map: impl FnMut(&ShmRegion<'_>) -> Result<Rc<Mapping>>,
     ) -> Result<(Channel<Tx, Rx>, u32, bool)> {
         let session = self.session()?;
-        let (down, up) = pair::<Tx, Rx>(Note::parse(&self.note)?, name, rpc)?;
+        let (down, up) = pair_from_index::<Tx, Rx>(&self.index, &self.note, name, rpc)?;
         if !rpc && up.notify_irq && !up.overwrite && !crate::credit::enabled(&session) {
             return Err(Error::Unsupported);
         }
@@ -55,6 +56,21 @@ impl Firmware {
     }
 }
 
+fn pair_from_index<'a, Tx: Message, Rx: Message>(
+    index: &NoteIndex,
+    note: &'a [u8],
+    name: &str,
+    rpc: bool,
+) -> Result<(ShmRegion<'a>, ShmRegion<'a>)> {
+    if name.contains('-') || rpc != index.is_rpc(name) {
+        return Err(Error::NoSuchEndpoint);
+    }
+    let down = index.region(note, &format!("{name}-dn"));
+    let up = index.region(note, &format!("{name}-up"));
+    validate_pair::<Tx, Rx>(name, rpc, down, up)
+}
+
+#[cfg(test)]
 fn pair<'a, Tx: Message, Rx: Message>(
     note: Note<'a>,
     name: &str,
@@ -76,6 +92,15 @@ fn pair<'a, Tx: Message, Rx: Message>(
     }
     let down = find_region(note, &format!("{name}-dn"));
     let up = find_region(note, &format!("{name}-up"));
+    validate_pair::<Tx, Rx>(name, rpc, down, up)
+}
+
+fn validate_pair<'a, Tx: Message, Rx: Message>(
+    name: &str,
+    rpc: bool,
+    down: Option<ShmRegion<'a>>,
+    up: Option<ShmRegion<'a>>,
+) -> Result<(ShmRegion<'a>, ShmRegion<'a>)> {
     let invalid = |reason| {
         Err(Error::InvalidPair {
             name: name.into(),

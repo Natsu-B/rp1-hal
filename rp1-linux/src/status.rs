@@ -74,10 +74,14 @@ impl Monitor {
         let record = Note::parse(note)?
             .get(LINK)
             .ok_or(Error::Note(rp1_proto::note::Error::Missing { kind: LINK }))?;
-        Ok(Self {
+        Ok(Self::from_heartbeats(
             link,
-            heartbeat_ms: Link::parse(record.value)?.cores.map(|c| c.heartbeat_ms),
-        })
+            Link::parse(record.value)?.cores.map(|c| c.heartbeat_ms),
+        ))
+    }
+
+    pub(crate) fn from_heartbeats(link: Rc<Mapping>, heartbeat_ms: [Option<u16>; 2]) -> Self {
+        Self { link, heartbeat_ms }
     }
 
     /// One read of the status words.

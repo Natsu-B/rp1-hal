@@ -42,7 +42,15 @@ impl Profile {
     pub(crate) fn ready(&self, fw: &Firmware, end: Instant) -> Result<Session> {
         let listener = Rc::new(Listener::open()?);
         let (scope, caps) = self.startup(&fw.link, &listener, end, |pin| Doorbell::open(0, pin))?;
-        let session = Session::open(&fw.note, &fw.area, &fw.link, scope, caps, listener)?;
+        let session = Session::open(
+            &fw.note,
+            fw.index.region_count(),
+            &fw.area,
+            &fw.link,
+            scope,
+            caps,
+            listener,
+        )?;
         session.check()?;
         session.check_link_generation()?;
         Ok(session)

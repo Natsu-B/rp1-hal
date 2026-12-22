@@ -193,6 +193,7 @@ impl Session {
     /// Map `rp1:header` and check it against the note and the link page.
     fn open(
         note: &[u8],
+        regions: u32,
         area: &ShmArea,
         link: &Rc<Mapping>,
         scope: proto::wake::Session,
@@ -208,11 +209,6 @@ impl Session {
         let digest: [u8; 32] = Sha256::digest(note).into();
         let header = unsafe { shm::Header::open(map.ptr(), &digest, scope, caps) }?;
         let wake = link_wake::WakeSession::new(listener, link, scope, caps)?;
-        let regions = Note::parse(note)?
-            .records()
-            .filter_map(std::result::Result::ok)
-            .filter(|r| r.kind == SHM_REGION)
-            .count() as u32;
         if scope.generation() != link.read(proto::link::SHM_GENERATION) {
             return Err(Error::PeerDown(PeerDown::Restarted));
         }
@@ -265,6 +261,74 @@ impl Session {
     }
 }
 
+/// Validated record index for an immutable firmware note.
+pub(crate) struct NoteIndex {
+    regions: Vec<(String, std::ops::Range<usize>)>,
+    rpcs: Vec<String>,
+    doorbells: Option<[Option<u8>; 2]>,
+    heartbeat_ms: Option<[Option<u16>; 2]>,
+}
+
+impl NoteIndex {
+    fn from_parsed(note: &[u8], parsed: Note<'_>) -> Result<Self> {
+        let base = note.as_ptr() as usize;
+        let mut regions = Vec::new();
+        let mut rpcs = Vec::new();
+        let mut doorbells = None;
+        let mut heartbeat_ms = None;
+        for record in parsed.records() {
+            let record = record?;
+            match record.kind {
+                SHM_REGION => {
+                    let r = ShmRegion::parse(record.value)?;
+                    let start = record.value.as_ptr() as usize - base;
+                    regions.push((r.name.to_owned(), start..start + record.value.len()));
+                }
+                proto::note::RPC => {
+                    rpcs.push(proto::note::rpc_name(record.value)?.to_owned());
+                }
+                LINK => {
+                    let link = Link::parse(record.value)?;
+                    doorbells = Some(link.cores.map(|c| c.doorbell));
+                    heartbeat_ms = Some(link.cores.map(|c| c.heartbeat_ms));
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            regions,
+            rpcs,
+            doorbells,
+            heartbeat_ms,
+        })
+    }
+
+    pub(crate) fn region_count(&self) -> u32 {
+        self.regions.len() as u32
+    }
+
+    pub(crate) fn region<'a>(&self, note: &'a [u8], name: &str) -> Option<ShmRegion<'a>> {
+        let (_, range) = self.regions.iter().find(|(n, _)| n == name)?;
+        Some(ShmRegion::parse(&note[range.clone()]).expect("validated region"))
+    }
+
+    pub(crate) fn is_rpc(&self, name: &str) -> bool {
+        self.rpcs.iter().any(|r| r == name)
+    }
+
+    fn doorbell_pin(&self, core: u8) -> Result<u8> {
+        let doorbells = self
+            .doorbells
+            .ok_or(Error::Note(proto::note::Error::Missing { kind: LINK }))?;
+        doorbells[core as usize]
+            // Note::parse refuses an endpoint that needs this doorbell without it.
+            .ok_or(Error::Note(proto::note::Error::Conflict {
+                kind: SHM_REGION,
+                with: LINK,
+            }))
+    }
+}
+
 /// The firmware the boot DT's note describes, reached through `rp1:link`.
 ///
 /// Each endpoint is owned by the holder of its UIO node's `flock`. A
@@ -273,6 +337,7 @@ impl Session {
 /// `Firmware` is dropped.
 pub struct Firmware {
     note: Vec<u8>,
+    index: NoteIndex,
     area: ShmArea,
     link: Rc<Mapping>,
     monitor: Monitor,
@@ -286,6 +351,7 @@ impl Firmware {
     pub fn open() -> Result<Self> {
         let note = fs::read(NOTE)?;
         let parsed = Note::parse(&note)?;
+        let index = NoteIndex::from_parsed(&note, parsed)?;
         let profile = parsed
             .get(proto::note::LINK_WAKE)
             .map(|record| link_wake::Profile::open(proto::note::LinkWake::parse(record.value)?))
@@ -303,9 +369,13 @@ impl Firmware {
         {
             return Err(Error::setup("loader handoff differs from note"));
         }
+        let heartbeat_ms = index
+            .heartbeat_ms
+            .ok_or(Error::Note(proto::note::Error::Missing { kind: LINK }))?;
         Ok(Self {
-            monitor: Monitor::new(link.clone(), &note)?,
+            monitor: Monitor::from_heartbeats(link.clone(), heartbeat_ms),
             note,
+            index,
             area,
             link,
             session: RefCell::new(None),
@@ -341,7 +411,10 @@ impl Firmware {
     }
     /// The note's region `name`, checked against the message type.
     fn region<T: Message>(&self, name: &str) -> Result<ShmRegion<'_>> {
-        let r = find_region(Note::parse(&self.note)?, name).ok_or(Error::NoSuchEndpoint)?;
+        let r = self
+            .index
+            .region(&self.note, name)
+            .ok_or(Error::NoSuchEndpoint)?;
         check_type::<T>(&r)?;
         Ok(r)
     }
@@ -514,17 +587,7 @@ impl Firmware {
     }
     /// The doorbell of `core` (0 = proc0) that the note's LINK record declares.
     fn doorbell(&self, core: u8) -> Result<Doorbell> {
-        let record = Note::parse(&self.note)?
-            .get(LINK)
-            .ok_or(Error::Note(proto::note::Error::Missing { kind: LINK }))?;
-        let pin = Link::parse(record.value)?.cores[core as usize]
-            .doorbell
-            // Note::parse refuses an endpoint that needs this doorbell without it.
-            .ok_or(Error::Note(proto::note::Error::Conflict {
-                kind: SHM_REGION,
-                with: LINK,
-            }))?;
-        Doorbell::open(core.into(), pin)
+        Doorbell::open(core.into(), self.index.doorbell_pin(core)?)
     }
     /// The block `name`.
     pub fn block<T: Message>(&self, name: &str) -> Result<Block<T>> {
@@ -551,6 +614,7 @@ impl Firmware {
         self.monitor.health(window)
     }
 }
+#[cfg(test)]
 fn find_region<'a>(note: Note<'a>, name: &str) -> Option<ShmRegion<'a>> {
     note.records()
         .filter_map(std::result::Result::ok)
@@ -1463,11 +1527,14 @@ mod tests {
         let link = session
             .as_ref()
             .map_or_else(|| anon(LINK_PAGE), |session| session.link.clone());
-        let area = ShmArea::parse(Note::parse(&note).unwrap().get(SHM_AREA).unwrap().value);
+        let parsed = Note::parse(&note).unwrap();
+        let index = NoteIndex::from_parsed(&note, parsed).unwrap();
+        let area = ShmArea::parse(parsed.get(SHM_AREA).unwrap().value);
         Firmware {
-            monitor: Monitor::new(link.clone(), &note).unwrap(),
+            monitor: Monitor::from_heartbeats(link.clone(), index.heartbeat_ms.unwrap()),
             area: area.unwrap(),
             note,
+            index,
             link,
             session: RefCell::new(session),
             profile: None,
