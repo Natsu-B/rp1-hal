@@ -66,6 +66,8 @@ owner の `p.safety` は宣言の順に出力 1 本につき 1 回の呼び出�
   tuple では読み戻せなかった出力の直後に trip と FORCE、その後で残りの出力にも指令を書く（端子は FORCE 済みで、IDLE は全出力に届く）。返すのは最初に読み戻せなかった store。
 - `trip(code)`: この core の trip 報告（PRIMASK 内で code の語と latch を同じ報告番号で → DSB → FORCE）。次の監視 tick で Blocked、記録（`last_trip()`）に code が残る。
   同じ core の割り込みの報告は code と latch の間に入らない（入れば latch と code の番号が食い違い、code が記録から落ちる）。PRIMASK の区間は load 1 回と store 2 回（約 10 命令）。
+  PRIMASK は監視の読みとは順序を付けない: 監視の tick が latch を読んでから code を読むまで（数命令）に同じ core が次の報告の code を書くと、
+  記録には code が残らない（`last_trip()` に code が無く、拒否は `Tripped(None)`。前の報告の code も落ちる）。FORCE と Blocked は変わらず、失うのは診断だけ（STATIC、コードの読み）。
   予約: `TripCode::DROPPED`（0xffff、`Safe` の drop）、`TripCode::READ_BACK`（0xfffe、出力の store が読み戻せなかった）。
 - **drop と forget**: `Safe` を drop すると trip（`DROPPED`）。`mem::forget` すると progress が止まり、監視が progress の期限で FORCE する（§5 の行）。
 - **割り込みから使う**: `static SAFE: SafeSlot<T, 1> = SafeSlot::new();` に `put` し、その core の割り込みで `SAFE.try_with(|safe| …)`。
@@ -215,7 +217,7 @@ FORCE。ログの hook は FORCE の後、終わりの `park` か `stop` で走�
 | 監視 core の停止（trip なし） | `MON_BEAT` | **4S + 2S + 2M' + W** | model（B6、G4）+ host（backstop の試験）、H | owner 側の SysTick が動くこと |
 | 監視 core の停止、未承認の trip あり（release 直後を含む） | backstop | **S + M' + W** | model（B1）、H | 報告した core が生きていること |
 | trip と release の同時（EN が FORCE の後に一瞬上がる） | m4 | 正常時 **W_r + W**（trip から。release の窓と、窓の中の m4 の FORCE）。監視 core が m2〜m4 で停止なら S + M' + W | model（B2・B5）、H | その間の duty は IDLE。EN だけを見る機器には µs のパルスが見えうる |
-| trip（`trip(code)`、`Reporter::trip(code)`） | 報告した文脈の FORCE | **W**（FORCE の始まりから）。arm は次の tick で Blocked、記録に code（同じ core の割り込みが報告に重なっても、記録の code は最後の報告のもの） | model（B1・B7）+ host（`a_trip_forces_and_the_next_tick_blocks_with_its_code`、`a_report_from_an_interrupt_inside_a_report_keeps_code_and_latch_together`）、H | — |
+| trip（`trip(code)`、`Reporter::trip(code)`） | 報告した文脈の FORCE | **W**（FORCE の始まりから）。arm は次の tick で Blocked、記録に code（同じ core の割り込みが報告に重なっても、記録の code は最後の報告のもの。監視の読みに次の報告が重なると code は残らない、上の `trip(code)` の項） | model（B1・B7）+ host（`a_trip_forces_and_the_next_tick_blocks_with_its_code`、`a_report_from_an_interrupt_inside_a_report_keeps_code_and_latch_together`）、H | — |
 | 出力の store が読み戻せない（DUTY・RIO OUT） | readback | **W**（readback から。tuple の残りの出力の store は FORCE の後）+ 次の tick で Blocked。`drive_local` は `Refused::ReadBack` | host（`an_output_store_that_does_not_read_back_trips`、`a_store_that_does_not_read_back_forces_before_the_later_outputs_and_is_returned`） | 模型の外。`service()` の IDLE で起きた時は trip だけ（arm は Blocked になり、`Phase` で見える） |
 | 古い指令が release で出る | p1 / p3 | 出ない（release の前に IDLE が settle 済み） | model（B4）、settle = 2 PWM 周期は **H** | settle の値は S1b で測る |
 | 別の arm の指令 | d2・d4 | 書かない | model（B3・B3b）+ host | — |
