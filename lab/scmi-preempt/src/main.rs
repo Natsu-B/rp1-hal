@@ -44,9 +44,18 @@ unsafe extern "C" {
     fn __rp1_p0_PCIE_OUT();
 }
 
-/// Host command word and the address of [`SHARED`], in the lab words of the link page.
-const COMMAND: *mut u32 = (rp1_proto::LINK_START + 0x28) as *mut u32;
-const DESCRIPTOR: *mut u32 = (rp1_proto::LINK_START + 0x2c) as *mut u32;
+// Linux writes state and ring tails here. Samples remain in the image.
+const CONTROL: usize = rp1_proto::wire::REGION_START;
+const CONTROL_WORDS: usize = 2;
+fn control(index: usize) -> &'static core::sync::atomic::AtomicU32 {
+    // SAFETY: aligned, dedicated words in this fixture's link page.
+    unsafe { &*((rp1_proto::LINK_START as usize + CONTROL + index * 4) as *const _) }
+}
+
+/// Host command word and the address of [`SHARED`], in the LAB window.
+const COMMAND: *mut u32 = (rp1_proto::LINK_START + rp1_proto::lab::slot(0x28) as u32) as *mut u32;
+const DESCRIPTOR: *mut u32 =
+    (rp1_proto::LINK_START + rp1_proto::lab::slot(0x2c) as u32) as *mut u32;
 /// The SCMI server's published state: `Serving` carries the request count in the high half.
 const PLAT_SCMI: *const u32 =
     (rp1_proto::LINK_START + rp1_proto::status::PLAT_SCMI as u32) as *const u32;
@@ -170,6 +179,7 @@ mod shared {
         pub const CAPACITY: usize = 3;
         pub const RECORD_WORDS: usize = 4;
         /// RUNNING once the sampler has taken its first stamp.
+        #[allow(dead_code)]
         pub const STATE: usize = 5;
         pub const MODE: usize = 6;
         pub const BATCH: usize = 7;
@@ -225,7 +235,7 @@ mod shared {
     #[repr(C)]
     pub struct Ring {
         head: AtomicU32,
-        tail: AtomicU32,
+        _reserved: AtomicU32,
         lost: AtomicU32,
         records: [[AtomicU32; RECORD_WORDS]; RECORDS],
     }
@@ -234,7 +244,7 @@ mod shared {
         const fn new() -> Self {
             Self {
                 head: AtomicU32::new(0),
-                tail: AtomicU32::new(0),
+                _reserved: AtomicU32::new(0),
                 lost: AtomicU32::new(0),
                 records: [const { [const { AtomicU32::new(0) }; RECORD_WORDS] }; RECORDS],
             }
@@ -244,7 +254,7 @@ mod shared {
         #[inline(always)]
         pub fn push(&self, record: [u32; RECORD_WORDS]) {
             let head = self.head.load(Relaxed);
-            if head.wrapping_sub(self.tail.load(Acquire)) >= RECORDS as u32 {
+            if head.wrapping_sub(super::control(1).load(Acquire)) >= RECORDS as u32 {
                 self.lost.store(self.lost.load(Relaxed) + 1, Relaxed);
                 return;
             }
@@ -326,7 +336,7 @@ fn sample() {
     let start = cycle();
     unmask();
     SHARED.set(word::REQUESTS_FIRST, first);
-    SHARED.set_release(word::STATE, shared::RUNNING);
+    control(0).store(shared::RUNNING, core::sync::atomic::Ordering::Release);
     // The acknowledgement interval ends at a second masked boundary. It is an edge.
     mask();
     let acknowledged = entries();
@@ -642,7 +652,7 @@ fn batch(
     )
     .unwrap();
     unsafe { COMMAND.write_volatile(0) };
-    SHARED.set_release(word::STATE, shared::STOPPED);
+    control(0).store(shared::STOPPED, core::sync::atomic::Ordering::Release);
 }
 
 #[entry(proc0)]
@@ -654,11 +664,18 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
             panic!("platform init failed")
         });
     systick_init();
+    for index in 0..CONTROL_WORDS {
+        control(index).store(0, core::sync::atomic::Ordering::Relaxed);
+    }
     SHARED.describe();
     let nonce = status_nonce::publish(&sys.report);
     SHARED.set(word::NONCE, nonce);
     unsafe {
         COMMAND.write_volatile(0);
+        let desc = (rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x34)) as *mut u32;
+        desc.write_volatile(CONTROL as u32);
+        desc.add(1).write_volatile((CONTROL_WORDS * 4) as u32);
+        rp1_proto::barrier();
         DESCRIPTOR.write_volatile(&raw const SHARED as u32);
     }
     rp1_proto::barrier();
@@ -699,7 +716,7 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
         sequence + 1
     )
     .unwrap();
-    SHARED.set_release(word::STATE, shared::DONE);
+    control(0).store(shared::DONE, core::sync::atomic::Ordering::Release);
     loop {
         rp1_rt::wait_for_event();
     }

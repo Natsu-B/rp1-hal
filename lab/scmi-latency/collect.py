@@ -12,41 +12,73 @@ from pathlib import Path
 import analyse
 
 LINK = 0xC000
-COMMAND, DESCRIPTOR = LINK + 0x28, LINK + 0x2C
+COMMAND, DESCRIPTOR = LINK + 0x3EC8, LINK + 0x3ECC
 SRAM_BASE, SRAM_SIZE = 0x2000_0000, 0x1_0000
 RUN, STOP, FINISH = 0x534C_0100, 0x534C_0200, 0x534C_0300
 RUNNING, STOPPED, DONE = 1, 2, 3
 RING_HEADER = 3
 
 
+CONTROL_DESC = (LINK + 0x3ED4) // 4
+CONTROL = (LINK + 0x200) // 4
+CONTROL_WORDS = 3
+
+
+def checked_epoch():
+    start, version, epoch = map(lambda x: int(x, 0), subprocess.check_output(["lab-word", "check"], text=True).split())
+    if (start, version) != (0x3EC0, 0x104) or not epoch or epoch & 1:
+        raise RuntimeError("unexpected lab identity")
+    return epoch
+
+
 class Fixture:
-    def __init__(self, words):
-        self.words = words  # 32-bit accesses to RP1's shared SRAM
+    def __init__(self, words, link, epoch):
+        self.words, self.link, self.epoch = words, link, epoch
+        self.check_control()
         address = words[DESCRIPTOR // 4]
-        if not SRAM_BASE <= address < SRAM_BASE + SRAM_SIZE:
+        if address % 4 or not SRAM_BASE <= address < SRAM_BASE + LINK:
             raise RuntimeError(f"no fixture descriptor: {address:#x}")
         self.base = (address - SRAM_BASE) // 4
         if self.header()[: len(analyse.LAYOUT)] != analyse.LAYOUT:
             raise RuntimeError("unexpected fixture layout")
 
     def header(self):
-        return [self.words[self.base + i] for i in range(analyse.HEADER_WORDS)]
+        data = [self.words[self.base + i] for i in range(analyse.HEADER_WORDS)]
+        data[analyse.STATE] = self.state()
+        return data
 
     def state(self):
-        return self.words[self.base + analyse.STATE]
+        return self.words[CONTROL]
+
+    def check_control(self):
+        start, length = self.words[CONTROL_DESC], self.words[CONTROL_DESC + 1]
+        if start != 0x200 or length != CONTROL_WORDS * 4:
+            raise RuntimeError("invalid fixture control descriptor")
+
+    def store(self, index, value):
+        if index != COMMAND // 4:
+            self.check_control()
+            if not CONTROL <= index < CONTROL + CONTROL_WORDS:
+                raise RuntimeError("outside fixture controls")
+        e = (LINK + 0x40) // 4
+        if (self.words[e], self.words[e + 1], self.words[e]) != (self.epoch, 0x01044C52, self.epoch):
+            raise RuntimeError("live firmware changed")
+        self.link[index - LINK // 4] = value
 
     def command(self, value):
-        self.words[COMMAND // 4] = value
+        self.store(COMMAND // 4, value)
 
     def drain(self, offset, width):
         """Returns (records as a flat list, lost) and frees the ring."""
-        head, tail, lost = (self.words[offset + i] for i in range(RING_HEADER))
+        head, lost = self.words[offset], self.words[offset + 2]
+        tail_index = CONTROL + (1 if width == analyse.REQUEST_WORDS else 2)
+        tail = self.words[tail_index]
         flat = []
         while tail != head:
             slot = offset + RING_HEADER + (tail % analyse.RECORDS) * width
             flat += [self.words[slot + i] for i in range(width)]
             tail = (tail + 1) & 0xFFFF_FFFF
-        self.words[offset + 1] = tail
+        self.store(tail_index, tail)
         return flat, lost
 
     def batch(self):
@@ -88,7 +120,7 @@ class Run:
         return batch
 
     def start(self, mode, peer):
-        self.fixture.words[self.fixture.base + analyse.STATE] = 0
+        self.fixture.store(CONTROL, 0)
         self.fixture.command(RUN | mode << 4 | peer)
 
     def boot(self):
@@ -126,7 +158,7 @@ class Run:
         print("SCMI_LAT_REPLIES", flush=True)
 
     def finish(self):
-        self.fixture.words[self.fixture.base + analyse.STATE] = 0
+        self.fixture.store(CONTROL, 0)
         self.fixture.command(FINISH)
         wait(self.fixture, DONE, pause)
         self.save("final")
@@ -145,11 +177,15 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True)
 
+    epoch = checked_epoch()
+    if args.sram != 0x1F00400000:
+        raise RuntimeError("unexpected RP1 SRAM base")
     memory = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
     try:
-        with mmap.mmap(memory, SRAM_SIZE, offset=args.sram) as window:
-            with memoryview(window) as view, view.cast("I") as words:
-                run = Run(Fixture(words), args.out)
+        with (mmap.mmap(memory, SRAM_SIZE, prot=mmap.PROT_READ, offset=args.sram) as window,
+              mmap.mmap(memory, 0x3F00, offset=args.sram + LINK) as page):
+            with memoryview(window) as view, view.cast("I") as words, memoryview(page).cast("I") as link:
+                run = Run(Fixture(words, link, epoch), args.out)
                 boot_peer = run.boot()
                 run.conditions(args.per_condition)
                 run.heavy(boot_peer, args.load_command, args.load_repeats)

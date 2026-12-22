@@ -43,11 +43,12 @@ fn clock_authority_is_rp1() {
 
 #[test]
 fn only_current_schema_is_accepted() {
-    for body in ["", "schema = 3"] {
-        assert_eq!(toml::from_str::<Declaration>(body).unwrap().schema, 3);
+    for body in ["", "schema = 4"] {
+        assert_eq!(toml::from_str::<Declaration>(body).unwrap().schema, 4);
     }
-    error("schema = 2", &["E0", "omit schema", "schema = 3"]);
-    error("schema = 1", &["E0", "schema = 3"]);
+    error("schema = 3", &["E0", "schema = 4"]);
+    error("schema = 2", &["E0", "omit schema", "schema = 4"]);
+    error("schema = 1", &["E0", "schema = 4"]);
     error("link_wake = 'irq'", &["unknown field", "link_wake"]);
 }
 

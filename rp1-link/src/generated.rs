@@ -1154,7 +1154,8 @@ mod startup_tests {
     fn startup_clears_only_the_exported_storage() {
         const PAGE_WORDS: usize = HEADER_REGION_SIZE / size_of::<u32>();
         let sram_len = shm::ring_body_size(4, 1).unwrap();
-        let sram_end = 64 + sram_len / size_of::<u32>();
+        let start = rp1_proto::wire::REGION_START / size_of::<u32>();
+        let sram_end = start + sram_len / size_of::<u32>();
         let mut ddr = std::vec![1u32; 5 * PAGE_WORDS];
         let mut sram = std::vec![1u32; sram_end + 1];
         let first = ShmRegion {
@@ -1164,7 +1165,7 @@ mod startup_tests {
             overwrite: false,
             ddr_offset: HEADER_REGION_SIZE as u32,
             ddr_len: HEADER_REGION_SIZE as u32,
-            sram_offset: 0x100,
+            sram_offset: rp1_proto::wire::REGION_START as u16,
             sram_len: sram_len.try_into().unwrap(),
             elem_size: 4,
             depth: 1,
@@ -1197,8 +1198,8 @@ mod startup_tests {
         for (page, word) in pages[1..].iter().zip([0, 1, 0, 1]) {
             assert!(page.iter().all(|&value| value == word));
         }
-        assert!(sram[..64].iter().all(|&word| word == 1));
-        assert!(sram[64..sram_end].iter().all(|&word| word == 0));
+        assert!(sram[..start].iter().all(|&word| word == 1));
+        assert!(sram[start..sram_end].iter().all(|&word| word == 0));
         assert_eq!(sram[sram_end], 1);
     }
 

@@ -25,8 +25,8 @@ const PERIOD_US: u32 = 10_000;
 const HOLD_US: u32 = 2_000;
 const WINDOW_US: u32 = 10_000_000;
 const START: u32 = u32::from_le_bytes(*b"SCMI");
-const TRIGGER: *mut u32 = (rp1_proto::LINK_START + 0x28) as *mut u32;
-const ACK: *mut u32 = (rp1_proto::LINK_START + 0x2c) as *mut u32;
+const TRIGGER: *mut u32 = (rp1_proto::LINK_START + rp1_proto::lab::slot(0x28) as u32) as *mut u32;
+const ACK: *mut u32 = (rp1_proto::LINK_START + rp1_proto::lab::slot(0x2c) as u32) as *mut u32;
 
 static mut ALARM: MaybeUninit<Alarm<0>> = MaybeUninit::uninit();
 static NEXT: AtomicU32 = AtomicU32::new(0);

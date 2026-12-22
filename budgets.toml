@@ -14,7 +14,7 @@
 
 [dual-core]
 package = "dual-core"
-declaration_sha256 = "2c54c3e976d41d05d045a03ceaa29e55dbd54d063312e2189a9b80b2eeaf9385"
+declaration_sha256 = "975dd9446aaf7a4fb058e8c4b82cd3bffcd87cd13f29a1371903fcdee51a47a6"
 image = 33072
 isram = 4808
 dsram = 3176
@@ -26,7 +26,7 @@ hot_exits = 0
 
 [peripherals]
 package = "peripherals"
-declaration_sha256 = "2e4055377666b196b11e475de18319e0770bb88a8a597932954de79f1e830b3b"
+declaration_sha256 = "ec5b642657a3c4c8f1ee83012d711b727c20df12bba0d97c49a49395b835c180"
 image = 34816
 isram = 6112
 dsram = 3280
@@ -39,7 +39,7 @@ hot_exits = 0
 # The planned servo product, with the parts that exist. Not an example yet.
 [servo-skeleton]
 package = "servo-skeleton"
-declaration_sha256 = "5f2446e8a9553602f0f02628a75fff68fb56fb025d9684151ffedc863672780b"
+declaration_sha256 = "c6845ce04aa5491ecdd5004cb3fe126aae064eb1a216ca722e2a3f57f63db9e3"
 image = 19136
 isram = 2432
 dsram = 3176
@@ -51,7 +51,7 @@ hot_exits = 0
 
 [servo-skeleton-outputs]
 package = "servo-skeleton"
-declaration_sha256 = "7a0bdac2c39aa5150db174791eb5e689cc19bbd6b7d785395c3e33cd6271b3c9"
+declaration_sha256 = "13383ae95a62c5ac1d9bbd63fed7fd5d7b5dc4404408c8f72ef842e7fe960170"
 image = 25400
 isram = 3012
 dsram = 3248
@@ -64,7 +64,7 @@ hot_exits = 0
 # servo-skeleton-outputs with its PWM output behind the safety gate (EN on GPIO13), lease-less.
 [servo-skeleton-safety]
 package = "servo-skeleton"
-declaration_sha256 = "7748d7b8b1daf646ff72ae89bdab641d14371946851028c374f5a25365d877d7"
+declaration_sha256 = "a7ca20596240089b2d7e601b7b08d11c9a1444cc1b815733c30b328fb196a885"
 image = 30000
 isram = 6048
 dsram = 3344
@@ -77,7 +77,7 @@ hot_exits = 0
 # The overwrite-ring lap fixture (lab/ring-lap).
 [ring-lap]
 package = "ring-lap"
-declaration_sha256 = "84fe805c85b0f85daf43edf5de923847408e1a1628125dfbf6ac455f3a4f8a4b"
+declaration_sha256 = "6aa97be27214ff4ad84243996c62285fe372b8e67df649ef5c92e8212da72299"
 image = 20160
 isram = 2100
 dsram = 3168
@@ -90,7 +90,7 @@ hot_exits = 0
 # The spent-ticket re-arm fixture (lab/ticket-rearm).
 [ticket-rearm]
 package = "ticket-rearm"
-declaration_sha256 = "975400d4ba626a78cae79db77fa9ebc78c5d1883c7de01d130d755fc49dfde26"
+declaration_sha256 = "5092e191b139974d096d0f896261910bb33d8db9c0c8b3f87720eaca9d7b15ad"
 image = 20584
 isram = 2188
 dsram = 3160
@@ -103,7 +103,7 @@ hot_exits = 0
 # The RP1 spent-ticket re-arm fixture (lab/unobserved-hw).
 [unobserved-hw]
 package = "unobserved-hw"
-declaration_sha256 = "f32f5b85a0bdd919cda5fe9b38834d310bdddcc62499f721b0072ac372b54946"
+declaration_sha256 = "4680875a2eded9d4179f1ae3a92de6d556962e93d0ecf69670a45d83c82ea207"
 image = 32216
 isram = 2576
 dsram = 3160
@@ -114,7 +114,7 @@ hot_exits = 0
 # lab/servo-observe: PWM duty updates captured by PIO (`wrap`).
 [servo-observe]
 package = "servo-observe"
-declaration_sha256 = "c9cff6cfca01650dd55fac2eef7a7f73a145e0065dbd84a59f8468423d895775"
+declaration_sha256 = "426cd8c9a126a25be6d75935b1e90bfb6c93556c8a2aaa2c06d20db33e103c95"
 image = 39520
 isram = 3552
 dsram = 4680
@@ -127,7 +127,7 @@ hot_exits = 0
 # lab/servo-observe `trips`: safety trips from a running PWM output.
 [servo-observe-trips]
 package = "servo-observe"
-declaration_sha256 = "611495d4f9c27c1f601f7309f415b78da1ae2b05fe9dfbb3e5cd70a92d6e20ab"
+declaration_sha256 = "ca0101ec4d556b678cf9a1f37a7471e7b84df19aeabcb16d4c859e05c1648f70"
 image = 28648
 isram = 2924
 dsram = 4536
@@ -140,7 +140,7 @@ hot_exits = 0
 # lab/servo-observe `end-stop`: `trips` ending with `status::stop` instead of a drop.
 [servo-observe-end-stop]
 package = "servo-observe"
-declaration_sha256 = "611495d4f9c27c1f601f7309f415b78da1ae2b05fe9dfbb3e5cd70a92d6e20ab"
+declaration_sha256 = "ca0101ec4d556b678cf9a1f37a7471e7b84df19aeabcb16d4c859e05c1648f70"
 image = 29936
 isram = 2924
 dsram = 4536

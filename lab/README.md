@@ -1,5 +1,19 @@
 # lab
 
+## Wire 4 layout 1 (STATIC)
+
+Use matching firmware, loader and guest tools. Retire all wire-3 writers together.
+The loader logs and clears the 64-byte LAB window at link offset 0x3ec0 before starting RP1.
+Load generic UIO and install `lab-word` from `ping-client` in the guest PATH.
+`lab-word check` prints the window base, NOTE version and boot epoch.
+Use `lab-word read nonce`, `lab-word write command VALUE` and `lab-word read reply`.
+The slots ready, command, reply and nonce are at 0x3ec4, 0x3ec8, 0x3ecc and 0x3ed0.
+`lab-word write-buffer control OFF VALUE` uses a byte offset in the SCMI fixture's declared
+control buffer. Linux reads the sample image without writing it. The command scripts take a row
+without a link address. The IRQ clock load takes the slot name `command`, and the relay driver takes
+a gap followed by command words. Earlier hardware results need fresh runs for this layout.
+
+
 Experiment and acceptance fixtures for rp1-hal. Nothing here is product code: the library
 crates do not depend on these packages. Each fixture is a firmware image (or a Linux client, host
 tool or script) together with the verifier that judges its UART or Linux output. Claims carry the

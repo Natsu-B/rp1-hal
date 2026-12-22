@@ -37,7 +37,7 @@ rp1_rt::bind!();          // include!(concat!(env!("OUT_DIR"), "/rp1.rs")) → m
 
 ```toml
 [package.metadata.rp1]
-schema = 3                               # 省略時も 3
+schema = 4                               # 省略時も 4
 startup_doorbell = 26                     # proc0 の起動 force 専用 GPIO
 board = "rpi-cm5"                         # ボード表（Linux に残すピン・ブロック、DT ラベル）。rp1-build に同梱
 clock = { authority = "rp1", clk_sys_hz = 200_000_000 }  # authority は "rp1" だけ（"linux" は拒否）
@@ -147,11 +147,11 @@ notify = "irq"
 
 `message` は Linux → RP1、`reply` は RP1 → Linux。両方の型を `configure_with_types` に登録する。
 名前は `[a-z][a-z0-9_]{0,20}`。`channel` は `depth = { dn = 16, up = 64 }` も選べる。
-schema 3 では `notify` は既定で両方向 `irq`。`notify = { dn = "irq", up = "poll" }` で個別に指定できる。
+schema 4 では `notify` は既定で両方向 `irq`。`notify = { dn = "irq", up = "poll" }` で個別に指定できる。
 `irq` の dn には `doorbell`、up には同じコアの `host_irq` が必要。ドアベルのピンは
 `doorbell` が所有する。`direction`・`overflow`・`writer`・`type`・`placement` は省く。
 
-1 項目につき 2 つの物理領域を数える（上限は合計 64）。UIO は `rp1:ping-dn`、`rp1:ping-up`。
+1 項目につき 2 つの物理領域を数える（上限は合計 32）。UIO は `rp1:ping-dn`、`rp1:ping-up`。
 生成される `rp1::link::Ping` は `Proc1Link::ping` の型。Linux は `fw.client("ping")` で開く。
 `channel` は `fw.channel(name)` で開く。
 
@@ -321,7 +321,7 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
 - proc1 が処理するとき、proc1 の線に入って channel が FREE（重複）だった回も空入場と同じく数え、16 回続くと
   サーバーは自分の線を止めて Quarantined を公開する。下がらない force で proc1 が SCMI の優先度に居続けない
   ため。proc0 が処理するときの IRQ57 は従来どおり重複で連続数を 0 に戻す。
-- NOTE の SERVICES レコード（§2.2）に担当コア・優先度・中継線を記録し、`cargo rp1 check` は
+- NOTE の PLATFORM レコード（§2.2）に担当コア・優先度・中継線を記録し、`cargo rp1 check` は
   `STATIC: services scmi=proc1 declared_priority=6 relay=io_bank1.0` を印字して、ベクタが宣言と合うかを検査する。
 
 ビルドエラーになる宣言（`rp1-build` の試験表 `scmi_serving_core_and_its_refusals`、コンパイルエラーは
@@ -341,7 +341,7 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
 | `core = "proc1"` で `start()`（`launched` なし） | コンパイルエラー（引数の数） |
 | proc1 の `#[interrupt(proc1)] fn IO_BANK1()` | コンパイルエラー（宣言していない線）。proc0 の `PROC_MISC` は従来どおり予約 |
 | `core = "proc0"` の像で proc1 の `p.scmi`、`sys.scmi.relays()` | コンパイルエラー（無いフィールド・メソッド） |
-| ベクタが SERVICES と合わない（IRQ57 が中継／サーバーの取り違え、proc1 の IO_BANK1 にサーバーが無い） | `cargo rp1 check` のエラー |
+| ベクタが PLATFORM と合わない（IRQ57 が中継／サーバーの取り違え、proc1 の IO_BANK1 にサーバーが無い） | `cargo rp1 check` のエラー |
 
 ### 1.4 ビルド時のエラー（build.rs が止める）
 
@@ -422,7 +422,7 @@ pub mod rp1 {
 
 ## 2. `.note.rp1` の形式
 
-ELF の note（`SHT_NOTE`、非ロード）。namesz = 4、name = `"RP1\0"`、type は `0x52503103`。
+ELF の note（`SHT_NOTE`、非ロード）。namesz = 4、name = `"RP1\0"`、type は `0x52503104`。
 type と descriptor version を照合する。
 すべてリトルエンディアン。desc は 4 バイト境界。
 
@@ -431,7 +431,7 @@ type と descriptor version を照合する。
 | オフセット | 型 | 内容 |
 |---|---|---|
 | 0 | `[u8; 8]` | `"RP1NOTE\0"` |
-| 8 | `u16` | descriptor version = 3 |
+| 8 | `u16` | descriptor version = 0x0104 |
 | 10 | `u16` | ヘッダー長 = 32 |
 | 12 | `u32` | desc 全体の長さ |
 | 16 | `u32` | flags（予約、0） |
@@ -456,10 +456,25 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 | 0x0013 | 1 | BOOT | 32 B + 32 B の予約（`rp1-build` は 0 を書く = 束縛なし）、カーネルのファイル名（文字列。`rp1-build` は固定で `linux_2712.img`）。ローダーは形式だけ検査する |
 | 0x0020 | 1 | SHM_AREA | 24 bytes: DDR 合計サイズ u32（1 MiB 単位、1..16 MiB）、領域境界 u32（65536）、SRAM ハンドオフアドレス u32、SRAM 使用末尾 u16、予約 0 u16、DDR CPU 物理アドレス u64（STATIC: rpi-cm5 は 0x22000000）。旧 14-byte 形式は拒否 |
 | 0x0021 | 1 | SHM_REGION | 1 件 1 レコード: kind u8、direction u8、core u8、notify u8、linux_map u8、writer u8、overflow u8（1 reject / 2 overwrite）、placement u8（1 reader-local。他の値は拒否）、DDR オフセット/長さ u32×2、SRAM オフセット/長さ u16×2、要素長 u32、depth u32、型 ID u64、予約 8 B（0。読み手は見ない）、名前（u8 長さ + UTF-8、byte 44 から）、型名（同） |
-| 0x0022 | 0 | LINK | 12 bytes: 版 u8 = 1、予約 u8 = 0、状態語のオフセット u16 = 0x40、コアごとに（proc0、proc1）ドアベルのピン u8（0..=27、宣言なしは 0xff）、host_irq の MSI-X vector u8（0 = 無し）、心拍の周期 ms u16（0 = 宣言なし） |
+| 0x0022 | 0 | LINK | 36 B。先頭は版 2、予約 0、状態語オフセット u16 = 0x40。続く各コアの 16 B は心拍周期 ms u16、host vector u8（なし 0、owner のみ 29）、経路種別 u8、IRQ u8、bit u8、予約 0 u16、BAR オフセット u32、SET オフセット u32 |
 | 0x0023 | 0 | RPC | 論理名（u8 長さ + UTF-8）。RPC ごとに 1 件。対応する `-dn` と `-up` は SHM_REGION |
-| 0x0025 | 0 | SERVICES | 8 bytes: 版 u8 = 1、プラットフォームのコア u8 = 0、SCMI の担当コア u8（0 proc0 / 1 proc1）、SCMI の優先度 u8（6 / 7）、中継線 u8（0 なし / 1 IO_BANK1 `PROC1_INTF`）、中継の bit u8、予約 0 ×2。`clock.authority = "rp1"` の像に 1 件。知らない読み手は読み飛ばす |
-| 0x0027 | 0 | SAFETY_OUTPUTS | 1 byte: 安全出力（`[package.metadata.rp1.safety]`）を宣言していれば 1、なければ 0。`rp1-build` はどの像にも 1 件書く。`cargo rp1 check` / `cargo rp1 build` はこれで安全出力の常駐の規則（[build.md](build.md)）を当てるかを決め、このレコードの無い像（これを書く前の `rp1-build` で作った像）は作り直しを求めて拒否する。2 件以上、長さが 1 でない、値が 2 以上のレコードは NOTE の検査で拒否する。知らない読み手（ローダーなど）は読み飛ばす。NOTE のバイトが変わるので、リンクのある像は読み込まれる定数も変わる（起動の照合に NOTE の SHA-256 を埋め込むため。NOTE のどの変更でも同じ）。リンクの無い像は `.note.rp1` の外は変わらない。設計にある lease と監視の値を持つ別のレコード（0x31、設計上の名前 SAFETY）とは別物 |
+| 0x0024 | 1 | LINK_WAKE | 16 B（§2.4）。LINK が必要 |
+| 0x0030 | 0 | PLATFORM | 必須 12 B。先頭 8 Bは各 u8 で、基盤コア 0、SCMI コア 0/1、優先度 6/7、中継種別（SCMI コアと同値、1 は IO_BANK1）、bit 0、予約 0、両コアの待機 alarm（proc1 が担当なら異なる 0..3、それ以外は両方 0xff）。末尾は予約 0 u32 |
+| 0x0031 | 0 | SAFETY | 必須 12 B。安全出力の常駐検査を行うか u8（0/1）、監視コア u8 = 0xff、予約 u16 = 0、lease_ms と period_us は各 u32 = 0 |
+| 0x003f | 0 | LAB | lab のみ。開始 u16 = 0x3ec0、長さ u16 = 0x40 |
+
+**STATIC（wire 4 layout 1）。** 宣言 schema は 4。NOTE、DT の `rp1,abi`、状態語、LINK_WAKE、DDR ヘッダーの版は
+`(layout << 8) | 4`。凍結版用の layout 0 や他の版は拒否する。`cargo rp1 check --require-note-version 0x104` で指定する。
+旧 0x25〜0x27 は拒否する。LINK、LINK_WAKE、PLATFORM、SAFETY、LAB は各 1 件まで。
+
+LINK の経路 0 は経路の各値が 0。経路 1 は IO_BANK0、IRQ 0、bit 0..27、BAR1 内 0xd0000、
+SET は proc0 が 0x2108、proc1 が 0x2114。未知の経路が必要な操作は `Unsupported`。
+起動ピンは proc0 専用で各経路のピンと異なる。経路 1 か起動ピンがあるときだけ
+`rp1:doorbell`（0x1f000d0000、16 KiB）を生成し、各ピンを予約する。最終 DTB でも照合する。
+
+SHM_REGION は展開後 32 件まで。DDR は 64 KiB からレコード順に隙間なく並べる。
+SRAM が空ならオフセット 0。空でなければ 0x200 以上で 64 B 境界、SCMI の [0x17c0, 0x18c0) を避け、
+末尾は 0x3f00 以下（LAB ありなら 0x3ec0 以下）。SHM_AREA の SRAM 末尾は空でない領域の最大末尾（なければ 0x200）。
 
 - 文字列は `u8 長さ + UTF-8`（最大 255）。
 - id（ピン番号、ブロック番号）の割り当ては `rp1-proto` の enum が正本。番号は一度決めたら変えない。
@@ -469,7 +484,7 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 - 宣言の SHA-256 は、正規化した宣言を TOML にシリアライズした結果から計算する。
 - OWNERSHIP はコアごとにピン番号の昇順、タイマーの宣言順、インスタンス名の昇順で記録する。
 - `gpio_irq` が空でないコアには OWNERSHIP の kind 6 の項目が加わる。旧版の note パーサーは kind 6 を拒否するため、ツールとファームを同じ版でビルドする。
-- `cargo-rp1` は SAFETY_OUTPUTS レコードの無い像を拒否するため、`cargo-rp1` と `rp1-build` は同じ rp1-hal の revision から使う（example の template は両方を 1 つの HAL pin に揃えている）。
+- `cargo-rp1` は SAFETY レコードの無い像を拒否するため、`cargo-rp1` と `rp1-build` は同じ rp1-hal の revision から使う（example の template は両方を 1 つの HAL pin に揃えている）。
 
 ### 2.3 読み手の動き
 
@@ -481,7 +496,7 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 
 ### 2.4 Link wake
 
-**STATIC.** `[package.metadata.rp1]` の schema は 3（省略可）。SHM が無い
+**STATIC.** `[package.metadata.rp1]` の schema は 4（省略可）。SHM が無い
 ファームは `LINK_WAKE` を持たない NOTE を生成し、`host_irq`、
 `startup_doorbell`、`rp1-rt` の `link-wake` feature は不要。
 SHM のリングは `notify = "irq"` が既定。
@@ -504,7 +519,7 @@ pending のときだけそのハンドラを呼ぶ。`custom_doorbell_handler = 
 
 | Byte offset | Type | `LINK_WAKE` value (16 B) |
 |---|---|---|
-| 0 | `u16` | wake ABI = 1 |
+| 0 | `u16` | wake ABI = 0x0104 |
 | 2 | `u16` | mailbox start = `0xc0` |
 | 4 | `u16` | mailbox length = 64 |
 | 6 | `u8` | vector owner（0 = proc0、1 = proc1） |
@@ -518,8 +533,8 @@ capability の bit 0 / 1 / 2 / 3 は `LATCHED_WAKE` / `STARTUP_WAKE` /
 startup pin は force 専用で、pad は操作しない。この profile は bit 0、1、3 を提供し、
 bit 0 と 1 を必須とする。credit を使うリングがある場合は bit 2 も提供し必須とする。`rp1-to-linux` の `notify = "irq"` を使う
 ring は vector owner が担当する。別コアの通知は owner への引渡しが要る。
-SRAM の宣言領域は `0x100` から。ticket の手順は
-[通信規約 §3.3](protocol.md#33-ring-と-ticket)、mailbox と DDR header v2 は [通信規約 §4](protocol.md#4-セッション) を参照。
+SRAM の宣言領域は `0x200` から。ticket の手順は
+[通信規約 §3.3](protocol.md#33-ring-と-ticket)、mailbox と DDR header は [通信規約 §4](protocol.md#4-セッション) を参照。
 
 ## 3. Linux 用 DT overlay（`rp1-app.dtbo`）
 

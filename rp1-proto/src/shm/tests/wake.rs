@@ -71,7 +71,8 @@ fn session_header_binds_note_epoch_generation_and_caps() {
         unsafe { Header::open(base.wrapping_add(4), &hash, session, LATCHED_WAKE) }.err(),
         Some(HeaderError::Misaligned)
     );
-    for (at, bad) in [(0, 0), (4, 0), (8, unsafe { ld(base, 8) } + 1)] {
+    assert_eq!(unsafe { ld(base, 8) }.to_le_bytes(), [4, 1, 64, 0]);
+    for (at, bad) in [(0, 0), (4, 0), (8, 0x0040_0204), (8, 0x0041_0104)] {
         let good = unsafe { ld(base, at) };
         unsafe { st(base, at, bad) };
         assert_eq!(
@@ -101,7 +102,7 @@ fn initialization_clears_retained_ring_tickets_and_scopes_generation_exhaustion(
         overwrite: false,
         ddr_offset: 0x10000,
         ddr_len: 0x10000,
-        sram_offset: 0x100,
+        sram_offset: 0x200,
         sram_len: CONTROL_SIZE as u16,
         elem_size: 4,
         depth: 1,
@@ -115,7 +116,7 @@ fn initialization_clears_retained_ring_tickets_and_scopes_generation_exhaustion(
             kind: ShmKind::RingToRp1,
             overwrite: true,
             ddr_offset: 0x20000,
-            sram_offset: 0x200,
+            sram_offset: 0x300,
             sram_len: 144,
             name: "down",
             ..ring
@@ -134,11 +135,11 @@ fn initialization_clears_retained_ring_tickets_and_scopes_generation_exhaustion(
         },
     ];
     let mut ddr = mem::<0x40000>();
-    let mut sram = mem::<0x300>();
+    let mut sram = mem::<0x400>();
     let base = ddr.0.as_mut_ptr();
     let link = sram.0.as_mut_ptr();
-    let up = unsafe { (base.add(0x10000), link.add(0x100)) };
-    let down = unsafe { (link.add(0x200), base.add(0x20000)) };
+    let up = unsafe { (base.add(0x10000), link.add(0x200)) };
+    let down = unsafe { (link.add(0x300), base.add(0x20000)) };
     let block = unsafe { base.add(0x30000) };
     let rx = unsafe { Words::rx(up.0, up.1) };
     let credit = unsafe { Words::credit(up.0, up.1) };
@@ -261,7 +262,7 @@ fn startup_publication_stops_after_a_ring_readback_observes_window_loss() {
         overwrite: false,
         ddr_offset: 0x10000,
         ddr_len: 0x10000,
-        sram_offset: 0x100,
+        sram_offset: 0x200,
         sram_len: CONTROL_SIZE as u16,
         elem_size: 4,
         depth: 1,
@@ -273,13 +274,13 @@ fn startup_publication_stops_after_a_ring_readback_observes_window_loss() {
         first,
         ShmRegion {
             ddr_offset: 0x20000,
-            sram_offset: 0x200,
+            sram_offset: 0x300,
             name: "second",
             ..first
         },
     ];
     let mut ddr = mem::<0x30000>();
-    let mut sram = mem::<0x300>();
+    let mut sram = mem::<0x400>();
     let base = ddr.0.as_mut_ptr();
     let link = sram.0.as_mut_ptr();
     for region in &regions {

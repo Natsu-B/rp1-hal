@@ -569,3 +569,25 @@ fn lost_generation_at_open() {
     };
     lost_without_stores(|| Session::open(&[], 0, &area, &page, scope, REQUIRED, Rc::new(listener)));
 }
+
+#[test]
+fn startup_without_endpoint_routes_kicks_proc0() {
+    use crate::{
+        notify::fake_doorbell,
+        tests::{firmware, note},
+    };
+    let mut fw = firmware(note([None; 2], &[("down", 1, false)]), None);
+    fw.link = page();
+    let bank = anon(crate::LINK_PAGE);
+    let _irq = crate::live::tests::listener_spy();
+    // Lose the link immediately after the kick, before opening the DDR header.
+    let page = fw.link.clone();
+    fake_doorbell::hook(move || page.write(status::EPOCH, u32::MAX));
+    let result = fake_doorbell::with_page(bank.clone(), || {
+        profile().ready(&fw, Instant::now() + Duration::from_millis(50))
+    });
+    fake_doorbell::clear_hook();
+    assert!(matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))));
+    assert_eq!(bank.read(0x2108), 1 << 26);
+    assert_eq!(bank.read(0x2114), 0);
+}

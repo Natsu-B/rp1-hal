@@ -3,8 +3,8 @@
 M3（proc0 / proc1）と Linux のユーザープロセスが共有メモリでやり取りする形式。実装は `rp1-proto`（no_std）1 つで、
 M3 側（`rp1-link`）と Linux 側（`rp1-linux`）の両方がそれを使う。ホストで単体試験できる形にする。
 
-wire は 1 つだけ: ELF note type `0x52503103`、NOTE descriptor version 3（`rp1_proto::note::VERSION`）、
-DDR 領域ヘッダーの版 2（§1.3）、DT の `rp1,abi = <3>`。ファーム、ローダー、DT、Linux のクライアントは同じツリーからビルドしたものを組み合わせる。
+STATIC（wire 4 layout 1）。ELF note type `0x52503104`、NOTE descriptor version 0x0104（`rp1_proto::note::VERSION`）、
+DDR 領域ヘッダーの版 0x0104（§1.3）、DT の `rp1,abi = <0x104>`。ファーム、ローダー、DT、Linux のクライアントは同じツリーからビルドしたものを組み合わせる。
 古い版の NOTE やヘッダーは読み手が拒否する（`note::Error::OtherType` / `OtherVersion`、`HeaderError::Incompatible`）。
 
 主張には根拠の強さを付ける: HW（実機で確認）、STATIC（コードと試験から）、DOC（データシートなど）、HYP（仮説）。
@@ -36,13 +36,18 @@ DDR 領域ヘッダーの版 2（§1.3）、DT の `rp1,abi = <3>`。ファー�
 | オフセット | 内容 | 書く側 |
 |---|---|---|
 | 0x00〜0x23 | 固定語: ハンドオフ（0x00〜0x0c）、予約（0x10 / 0x14）、`SHM_GENERATION` / `SHM_STATUS` / `SHM_REQUEST`（0x18 / 0x1c / 0x20） | ローダー / Linux / proc0 |
-| 0x24〜0x3f | lab と診断用（lab のファームとスクリプトが 0x24 / 0x28 / 0x2c / 0x30 を使う）。ライブラリは使わない | lab |
-| 0x40〜0xbf | ファームの状態語（§9） | rp1-rt |
+| 0x24〜0x3f | 予約 0 | ローダー |
+| 0x40〜0xaf | ファームの状態語（§9） | rp1-rt |
+| 0xb0〜0xbf | 予約 0 | proc0 |
 | 0xc0〜0xff | link wake mailbox（§4.1） | proc0 / Linux |
-| 0x100〜 | 宣言した領域の SRAM 部分 | 端点 |
+| 0x100〜0x1ff | 予約 0 | proc0 |
+| 0x200〜0x3eff | 宣言領域の SRAM 部分（下記の予約を除く） | 端点 |
 | 0x17c0〜0x18bf | SCMI shmem | Linux / SCMI の担当コア（既定 proc0） |
+| 0x3ec0〜0x3eff | LAB がある像のみ診断用。起動前にローダーがゼロ化 | lab |
 
-0x00〜0x3f は凍結する。新しい語は足さない。
+**STATIC（wire 4 layout 1）。** 版は `(layout << 8) | 4`。layout 0 は凍結版用。
+NOTE、DT、状態語、LINK_WAKE、DDR の版は 0x0104 と一致する必要がある。
+DDR +8 は長さ 64 と合わせて `04 01 40 00` の 4 B を照合する。
 
 ### 1.2 配置の選択（`placement`）
 
@@ -60,7 +65,7 @@ DDR 領域ヘッダーの版 2（§1.3）、DT の `rp1,abi = <3>`。ファー�
 | オフセット | 型 | 内容 | 書く側 |
 |---|---|---|---|
 | 0 | `[u8; 8]` | `"RP1SHM\0\0"` | RP1 |
-| 8 | `u16` | 規約の版 = 2 | RP1 |
+| 8 | `u16` | 規約の版 = 0x0104 | RP1 |
 | 10 | `u16` | ヘッダー長 = 64 | RP1 |
 | 12 | `u32` | 世代番号（§4.2）。奇数 = 初期化中、偶数 = 使用可 | RP1 |
 | 16 | `[u8; 32]` | note の SHA-256（Linux 側が自分の読んだ note と照合） | RP1 |
@@ -456,8 +461,8 @@ arm した reply ticket の取消し（`arm + 1`）は BAR2 への書き込み�
 `Firmware::open` で NOTE とハンドオフを照合し、`wait_ready` で起動を要求する。
 
 **STATIC.** ビルドは、宣言に `shm` か `startup_doorbell` があるとき（または lab の配送 fixture のとき）だけ
-link-wake の構成を作る。そのとき NOTE は critical TLV `LINK_WAKE`（`0x24`、16 B）を持ち、起動時に mailbox（`0xc0..0xff`）も
-ゼロ化される。どちらも無い NOTE は `LINK_WAKE` を持たない。byte layout は [宣言と NOTE §2.4](declaration-and-note.md#24-link-wake)。
+link-wake の構成を作る。そのとき NOTE は critical TLV `LINK_WAKE`（`0x24`、16 B）を持つ。
+mailbox（`0xc0..0xff`）は全構成で起動時にゼロ化される。byte layout は [宣言と NOTE §2.4](declaration-and-note.md#24-link-wake)。
 
 起動には 2 つの時間軸がある:
 
@@ -476,9 +481,9 @@ RP1 側の待ち方（[interrupts.md](interrupts.md) の起動の節も参照）
 ### 4.1 Link SRAM mailbox と起動
 
 各語は aligned LE `u32` で、初期化後は単一 writer（`rp1_proto::wake::mailbox`）。proc0 の `rp1-rt::status` 初期化は
-`0xc0..0xff` をゼロ化する。proc0 は提供 caps を書いてから `BOOT_EPOCH` を公開する。
+全構成で `0x48..0x200`（末尾を含まない）をゼロ化する。proc0 は提供 caps を書いてから `BOOT_EPOCH` を公開する。
 `BOOT_EPOCH` は status の `EPOCH` のコピーで、mailbox と提供 caps の公開を示す。
-proc0 は PCIe の初期化前に mailbox を公開する。Linux は UIO を enable し、boot epoch と
+proc0 は PCIe の初期化前に mailbox を公開する。Linux は 0 でない偶数の EPOCH、ABI、BOOT_EPOCH、窓、再度の EPOCH を照合してから UIO を enable し、boot epoch と
 提供 caps を照合してから ticket を arm/readback する。request と opcode を BAR2 で commit/readback
 し、proc0 の startup force を設定して同じバンクで readback する。proc0 は force を
 CLR/readback して SEV し、request・PCIe・期限を再確認する。Linux の起動待ちは
@@ -780,7 +785,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | オフセット | 語 | 内容 |
 |---|---|---|
 | 0x40 | `EPOCH` | proc0 が起動時に 奇数 → 両ブロックのゼロ化 → `ABI` → 偶数 の順に書く。`ABI` が一致していれば前の値（奇数なら 1 つ下の偶数）+ 2、でなければ 2。和が 0（`0xffff_fffe` からの桁あふれ）なら 2 にし、有効な `EPOCH` は 0 にならない（起動時ゼロの語がどの起動にも一致しない） |
-| 0x44 | `ABI` | `"RL"` + 版 `u16 = 3`（版 3 で `PLAT_PCIE` / `PLAT_SCMI` を追加） |
+| 0x44 | `ABI` | `"RL"` + 版 `u16 = 0x0104`（語全体は `0x0104_4c52`） |
 | 0x48 | `PLAT_PCIE` | STATIC: proc0 の `platform::prepare` が最初に 1（初期化中）を書き、`Prepared::start` が IRQ53 の有効化前に 2（Up）か 4（DetectorOff）を書く。以後は IRQ53 だけが書く（3 = Lost、4 = DetectorOff）。bits 0〜7: 0=未開始、1=初期化中、2=Up、3=Lost、4=DetectorOff。bits 8〜15: DetectorOff の理由（1=武装時に `PCIE_INTF` ≠ 0、2=空の入場 16 回）。bits 16〜31: Lost を検出したときの `PCIE_MONITOR2[31:16]` |
 | 0x4c | `PLAT_SCMI` | STATIC: SCMI の担当コア（宣言の `services.scmi.core`、既定 proc0）が書く。proc0 なら init が IRQ57 の有効化前に Serving を公開し、以後 IRQ57 が更新する。proc1 なら proc1 の `main` 前の開始処理が IO_BANK1 線の有効化前に公開し、以後その線のサーバーが更新する（proc0 は書かない）。bits 0〜7: 0=未開始、1=Serving、2=Quarantined。bits 8〜15: 予約（0）。bits 16〜31: Serving 中の要求数（飽和）、それ以外は 0 |
 | 0x50〜0x7f / 0x80〜0xaf | proc0 / proc1 のブロック | 下表 |

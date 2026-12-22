@@ -2,8 +2,8 @@
 //!
 //! Proc1 owns PIO: the dead-man SM on GPIO13 and a pulse sampler on GPIO23 (the bench joins
 //! them through 1 kΩ). Proc0 runs the platform and holds PRIMASK on request. Linux selects a
-//! row by writing `0x444d_00RR` to link+0x28; proc1 clears it, runs the row, logs one
-//! `DEADMAN_<ROW>` line on UART0 and writes `0x8000_0000 | pass << 16 | RR` to link+0x2c.
+//! row by writing `0x444d_00RR` to link+0x3ec8; proc1 clears it, runs the row, logs one
+//! `DEADMAN_<ROW>` line on UART0 and writes `0x8000_0000 | pass << 16 | RR` to link+0x3ecc.
 #![no_std]
 #![no_main]
 
@@ -21,8 +21,8 @@ use rp1_rt::{Proc0, Proc1, entry, shared};
 
 rp1_rt::bind!();
 
-const COMMAND: *mut u32 = (rp1_proto::LINK_START + 0x28) as *mut u32;
-const REPLY: *mut u32 = (rp1_proto::LINK_START + 0x2c) as *mut u32;
+const COMMAND: *mut u32 = (rp1_proto::LINK_START + rp1_proto::lab::slot(0x28) as u32) as *mut u32;
+const REPLY: *mut u32 = (rp1_proto::LINK_START + rp1_proto::lab::slot(0x2c) as u32) as *mut u32;
 const TAG: u32 = 0x444d_0000;
 const DONE: u32 = 1 << 31;
 

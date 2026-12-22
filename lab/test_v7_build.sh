@@ -27,7 +27,7 @@ case "$1 ${2:-}" in
     build*)
         mkdir -p "$target"/{aarch64-unknown-none-softfloat,aarch64-unknown-linux-musl}/release
         echo loader > "$target/aarch64-unknown-none-softfloat/release/rp1boot"
-        for client in linux-ping linux-status; do
+        for client in linux-ping linux-status lab-word; do
             echo "$client" > "$target/aarch64-unknown-linux-musl/release/$client"
         done
         ;;
@@ -65,7 +65,7 @@ for label in dual-core startup-probes peripherals i2c-target; do
     grep -q -- "check $scratch/out/$label.elf --require-source $head" "$scratch/cargo.log"
 done
 for label in dual-core startup-probes; do
-    grep -q -- "$label.elf .* --require-schema 3 --require-link-wake" "$scratch/cargo.log"
+    grep -q -- "$label.elf .* --require-note-version 0x104 --require-link-wake" "$scratch/cargo.log"
 done
 bash "$package" "$scratch/out" "$scratch/sets" >/dev/null
 test "$(cat "$scratch/sets/"*/BUNDLE-ID | sort -u | wc -l)" = 3

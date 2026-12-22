@@ -86,9 +86,9 @@ const LB2_REQUESTS: u32 = 120;
 const LB2_WATCH_US: u32 = 3_000_000;
 const EMPTY_RUN: u32 = 16;
 
-// ---- Host commands (lab word, link page + 0x28) ----
+// ---- Host commands (LAB word, link page + 0x3ec8) ----
 
-const COMMAND: *mut u32 = (rp1_proto::LINK_START + 0x28) as *mut u32;
+const COMMAND: *mut u32 = (rp1_proto::LINK_START + rp1_proto::lab::slot(0x28) as u32) as *mut u32;
 /// `RUN | n` runs after-link stage n of `STAGES`. LB2 runs its writes only for `RUN | 4 |
 /// APPROVE_B2`; `RUN | 4` alone reports `NOT_APPROVED`.
 const RUN: u32 = 0x5230_0000;

@@ -17,7 +17,7 @@ echo 4096 > "$trace/buffer_size_kb"
 echo 1 > "$trace/events/scmi/scmi_xfer_begin/enable"
 echo 1 > "$trace/events/scmi/scmi_xfer_end/enable"
 echo 1 > "$trace/tracing_on"
-busybox devmem 0x1f0040c028 32 "$trigger"
+lab-word write command "$trigger"
 i=0
 while test "$i" -lt 100; do
     cat "$clock" > "$out/clk_summary"

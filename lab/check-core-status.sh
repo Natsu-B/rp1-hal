@@ -4,12 +4,12 @@
 # LINUX_STATUS overrides the absolute path to the build-matched client.
 mode=${1:-}
 case "$mode" in
-    sweep) address=0x1f0040c028 ;;
-    pwm|scmi) address=0x1f0040c030 ;;
+    sweep) slot=command ;;
+    pwm|scmi) slot=nonce ;;
     *) echo 'usage: check-core-status.sh sweep|pwm|scmi NONCE' >&2; exit 2 ;;
 esac
 nonce_word() {
-    raw=$(busybox devmem "$address" 32) || return 1
+    raw=$(lab-word read "$slot") || return 1
     raw=${raw#0x}
     raw=${raw#0X}
     normalize "$raw"

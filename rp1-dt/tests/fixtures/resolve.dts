@@ -11,8 +11,6 @@
     rp1_scmi_shmem: scmi-shmem { compatible = "arm,scmi-shmem"; };
     rp1-link@1f0040c000 { compatible = "generic-uio"; linux,uio-name = "rp1:link";
         reg = <0x1f 0x0040c000 0x4000>; };
-    rp1-doorbell@1f000d0000 { compatible = "generic-uio"; linux,uio-name = "rp1:doorbell";
-        reg = <0x1f 0x000d0000 0x4000>; };
     rp1-header@22000000 { compatible = "generic-uio"; linux,uio-name = "rp1:header";
         reg = <0 0x22000000 0x10000>; };
     reserved-memory {

@@ -51,9 +51,9 @@ const CYCLES_PER_US: u32 = 200;
 const STALL_US: u32 = 200_000;
 /// The unacknowledged trip's stall: above its bound S + M' + W, below Linux's SCMI timeout.
 const UNACKED_STALL_US: u32 = 20_000;
-/// The lab word (link page 0x24..0x3f) the runner sets once Linux has booted; the rows that
+/// The lab word (link page 0x3ec0..0x3eff) the runner sets once Linux has booted; the rows that
 /// stop proc0, which serves SCMI, wait for it.
-const LINUX_READY: usize = 0x24;
+const LINUX_READY: usize = rp1_proto::lab::slot(0x24);
 const LINUX_READY_MAGIC: u32 = u32::from_le_bytes(*b"LNXU");
 const LINUX_WAIT_US: u32 = 600_000_000;
 /// Accesses in the release window with one output (`gate::release`, m2..m4).

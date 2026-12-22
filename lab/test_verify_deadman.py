@@ -277,8 +277,9 @@ class Verify(unittest.TestCase):
 
 
 class Command(unittest.TestCase):
-    def page(self, abi=0x0003_4C52):
-        words = [0] * 1024
+    def page(self, abi=0x0104_4C52):
+        words = [0] * (command.PAGE // 4)
+        words[16] = 2
         words[0x44 // 4] = abi
         return words
 
@@ -298,7 +299,7 @@ class Command(unittest.TestCase):
                 return list.__getitem__(self, index)
 
         page = Page(words)
-        self.assertEqual(command.run(page, 6, 1.0), 1)
+        self.assertEqual(command.run(page, 6, 1.0, 2), 1)
         self.assertEqual(list.__getitem__(page, command.COMMAND // 4), 0x444D_0006)
 
 

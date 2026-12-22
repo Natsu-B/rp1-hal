@@ -14,6 +14,7 @@ pub mod word {
     pub const REQUEST_WORDS: usize = 4;
     pub const ALARM_CAPACITY: usize = 5;
     pub const ALARM_WORDS: usize = 6;
+    #[allow(dead_code)]
     pub const STATE: usize = 7;
     pub const MODE: usize = 8;
     pub const PEER: usize = 9;
@@ -48,7 +49,7 @@ const RESERVE: u32 = 4;
 #[repr(C)]
 pub struct Ring<const W: usize> {
     head: AtomicU32,
-    tail: AtomicU32,
+    _reserved: AtomicU32,
     lost: AtomicU32,
     records: [[AtomicU32; W]; RECORDS],
 }
@@ -57,7 +58,7 @@ impl<const W: usize> Ring<W> {
     const fn new() -> Self {
         Self {
             head: AtomicU32::new(0),
-            tail: AtomicU32::new(0),
+            _reserved: AtomicU32::new(0),
             lost: AtomicU32::new(0),
             records: [const { [const { AtomicU32::new(0) }; W] }; RECORDS],
         }
@@ -67,7 +68,7 @@ impl<const W: usize> Ring<W> {
     #[inline(always)]
     pub fn push(&self, record: [u32; W]) -> bool {
         let head = self.head.load(Relaxed);
-        let used = head.wrapping_sub(self.tail.load(Acquire));
+        let used = head.wrapping_sub(super::control(if W == 9 { 1 } else { 2 }).load(Acquire));
         if used >= RECORDS as u32 {
             self.lost.store(self.lost.load(Relaxed) + 1, Relaxed);
             return false;

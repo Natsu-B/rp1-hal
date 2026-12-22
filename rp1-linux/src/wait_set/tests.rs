@@ -32,7 +32,7 @@ struct Rig {
     tx: [shm::RingTx<u32>; 2],
 }
 
-const OFFSETS: [usize; 2] = [0x100, 0x200];
+const OFFSETS: [usize; 2] = [0x200, 0x300];
 
 impl Rig {
     fn new() -> Self {

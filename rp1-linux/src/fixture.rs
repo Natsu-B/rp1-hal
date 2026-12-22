@@ -17,7 +17,7 @@ use std::{
     time::Instant,
 };
 
-fn open_link(access: Access, required: &[u16]) -> Result<(Rc<Mapping>, Identity)> {
+fn open_link(access: Access, scope: Scope, required: &[u16]) -> Result<(Rc<Mapping>, Identity)> {
     #[cfg(test)]
     let bytes = TEST_NOTE.with(|slot| slot.borrow().clone());
     #[cfg(not(test))]
@@ -33,32 +33,95 @@ fn open_link(access: Access, required: &[u16]) -> Result<(Rc<Mapping>, Identity)
         let _ = access;
         slot.borrow().clone().unwrap()
     });
-    let id = Identity::check(&link, Scope::Startup, None)?;
+    let id = Identity::check(&link, scope, None)?;
     Ok((link, id))
 }
 
-/// `rp1:link`, mapped read-write without a lock, word by word.
+/// Read-only access to status and protocol words.
 pub struct LinkWords {
     link: Rc<Mapping>,
-    id: Identity,
 }
 
 impl LinkWords {
     pub fn open() -> Result<Self> {
-        let (link, id) = open_link(Access::Shared, &[LINK, LINK_WAKE])?;
-        Ok(Self { link, id })
+        let (link, _) = open_link(Access::ReadOnly, Scope::Status, &[LINK])?;
+        Ok(Self { link })
     }
-
     pub fn read(&self, offset: usize) -> Result<u32> {
         check_word(offset)?;
         Ok(self.link.read(offset))
     }
+}
+
+/// Checked lab slots. Offsets are bytes relative to the link-page base.
+pub struct LabWords {
+    link: Rc<Mapping>,
+    id: Identity,
+    scope: Scope,
+}
+
+impl LabWords {
+    pub fn open() -> Result<Self> {
+        Self::with_scope(Scope::Status, &[LINK, note::LAB])
+    }
+
+    /// The whole-window probe initiates SHM before Ready.
+    pub fn open_startup() -> Result<Self> {
+        Self::with_scope(Scope::Startup, &[LINK, LINK_WAKE, note::LAB])
+    }
+
+    fn with_scope(scope: Scope, required: &[u16]) -> Result<Self> {
+        let (link, id) = open_link(Access::Shared, scope, required)?;
+        Ok(Self { link, id, scope })
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.id.epoch
+    }
+
+    fn slot(offset: usize) -> Result<()> {
+        if offset < rp1_proto::lab::START
+            || !word_fits(offset, rp1_proto::lab::START + rp1_proto::lab::LEN)
+        {
+            return Err(Error::setup("invalid lab slot"));
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, offset: usize) -> Result<u32> {
+        Self::slot(offset)?;
+        Ok(self.link.read(offset))
+    }
 
     pub fn write(&self, offset: usize, value: u32) -> Result<()> {
-        check_word(offset)?;
-        Identity::check(&self.link, Scope::Startup, Some(self.id.epoch))?;
+        Self::slot(offset)?;
+        self.store(offset, value)
+    }
+
+    fn store(&self, offset: usize, value: u32) -> Result<()> {
+        Identity::check(&self.link, self.scope, Some(self.id.epoch))?;
         self.link.write(offset, value);
         Ok(())
+    }
+
+    /// A fixture publishes its control buffer as a link-relative start and byte length.
+    pub fn write_buffer(&self, desc: usize, offset: usize, value: u32) -> Result<()> {
+        if desc != rp1_proto::lab::slot(0x34) {
+            return Err(Error::setup("unknown fixture control descriptor"));
+        }
+        let start = self.read(desc)? as usize;
+        let len = self.read(desc + 4)? as usize;
+        if start < rp1_proto::wire::REGION_START
+            || !start.is_multiple_of(4)
+            || !len.is_multiple_of(4)
+            || start
+                .checked_add(len)
+                .is_none_or(|end| end > rp1_proto::lab::START || (start < 0x18c0 && end > 0x17c0))
+            || !word_fits(offset, len)
+        {
+            return Err(Error::setup("invalid fixture control buffer"));
+        }
+        self.store(start + offset, value)
     }
 }
 
@@ -87,7 +150,7 @@ impl Force {
         if core > 1 || pin > 27 {
             return Err(Error::setup(format!("no force for core {core} pin {pin}")));
         }
-        let (link, id) = open_link(Access::ReadOnly, &[LINK_WAKE])?;
+        let (link, id) = open_link(Access::ReadOnly, Scope::Startup, &[LINK_WAKE])?;
         Ok(Self {
             doorbell: Doorbell::open(core.into(), pin)?,
             link,
@@ -120,7 +183,7 @@ pub struct Count {
 
 impl IrqEvents {
     pub fn open() -> Result<Self> {
-        open_link(Access::ReadOnly, &[LINK_WAKE])?;
+        open_link(Access::ReadOnly, Scope::Startup, &[LINK_WAKE])?;
         Ok(Self(Listener::open()?))
     }
 
@@ -189,7 +252,7 @@ fn open_refuses_before_any_store() {
     ));
     TEST_NOTE.replace(note([None; 2], &[]));
     for result in [
-        LinkWords::open().map(drop),
+        LabWords::open_startup().map(drop),
         Force::open(0, 26).map(drop),
         IrqEvents::open().map(drop),
     ] {
@@ -206,7 +269,7 @@ fn open_refuses_before_any_store() {
             continue; // A fresh open has no caller epoch.
         }
         for open in [
-            || LinkWords::open().map(drop),
+            || LabWords::open_startup().map(drop),
             || Force::open(0, 26).map(drop),
             || IrqEvents::open().map(drop),
         ] {
@@ -233,7 +296,7 @@ fn write_rechecks_epoch() {
         for ring in [false, true] {
             let page = page();
             TEST_LINK.replace(Some(page.clone()));
-            let words = LinkWords::open().unwrap();
+            let words = LabWords::open_startup().unwrap();
             let force = force();
             let irq = listener_spy();
             inject(&page, offset, word, late, None);
@@ -241,7 +304,7 @@ fn write_rechecks_epoch() {
                 if ring {
                     force.ring()
                 } else {
-                    words.write(0x24, 7)
+                    words.write(rp1_proto::lab::slot(0x24), 7)
                 },
                 &expected,
             );
@@ -251,7 +314,10 @@ fn write_rechecks_epoch() {
     let page = page();
     TEST_LINK.replace(Some(page.clone()));
     trace::start(None);
-    LinkWords::open().unwrap().write(0x24, 7).unwrap();
+    LabWords::open_startup()
+        .unwrap()
+        .write(rp1_proto::lab::slot(0x24), 7)
+        .unwrap();
     force().ring().unwrap();
     let writes: Vec<_> = trace::stop()
         .into_iter()
@@ -260,7 +326,7 @@ fn write_rechecks_epoch() {
     assert_eq!(
         writes,
         [
-            (page.ptr() as usize, Op::Write, 0x24),
+            (page.ptr() as usize, Op::Write, rp1_proto::lab::slot(0x24)),
             (doorbell.ptr() as usize, Op::Write, 0x2108)
         ]
     );
@@ -293,5 +359,84 @@ mod tests {
             panic!("{result:?}");
         };
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    }
+}
+
+#[test]
+fn lab_words_require_lab_and_recheck_status_before_each_store() {
+    use rp1_proto::{lab, wake::mailbox};
+    let mut bytes = note([None; 2], &[]);
+    let n = Note::parse(&bytes).unwrap();
+    let at = n.get(note::LAB).unwrap().value.as_ptr() as usize - bytes.as_ptr() as usize;
+    bytes[at - 8] = 0x39;
+    let crc = note::crc32(&bytes[32..]);
+    bytes[20..24].copy_from_slice(&crc.to_le_bytes());
+    TEST_NOTE.replace(bytes);
+    assert!(matches!(
+        LabWords::open(),
+        Err(Error::Note(note::Error::Missing { kind: note::LAB }))
+    ));
+    TEST_NOTE.replace(note([None; 2], &[]));
+    for (offset, word, late, expected) in refusals(Scope::Status) {
+        for repeat in [false, true] {
+            let page = page();
+            page.write(mailbox::BOOT_EPOCH, 0);
+            TEST_LINK.replace(Some(page.clone()));
+            let irq = listener_spy();
+            let words = repeat.then(|| LabWords::open().unwrap());
+            inject(&page, offset, word, late, None);
+            if let Some(words) = words {
+                refused(words.write(lab::START, 7), &expected);
+            } else {
+                refused(LabWords::open(), &expected);
+            }
+            no_effects(&irq);
+        }
+    }
+    let page = page();
+    page.write(mailbox::BOOT_EPOCH, 0);
+    TEST_LINK.replace(Some(page.clone()));
+    LinkWords::open().unwrap();
+    let words = LabWords::open().unwrap();
+    let desc = lab::slot(0x34);
+    words.write(desc, 0x200).unwrap();
+    words.write(desc + 4, 8).unwrap();
+    words.write_buffer(desc, 4, 7).unwrap();
+    assert_eq!(page.read(0x204), 7);
+    page.write(rp1_proto::status::EPOCH, 4);
+    trace::start(None);
+    assert!(words.write_buffer(desc, 0, 0).is_err());
+    assert!(words.write(lab::START, 0).is_err());
+    assert!(trace::stop().iter().all(|(_, op, _)| *op == Op::Read));
+}
+
+#[test]
+fn lab_words_reject_out_of_range_stores() {
+    use rp1_proto::lab;
+    TEST_NOTE.replace(note([None; 2], &[]));
+    let page = page();
+    TEST_LINK.replace(Some(page.clone()));
+    let words = LabWords::open().unwrap();
+    for slot in [
+        lab::START - 4,
+        lab::START + 1,
+        lab::START + lab::LEN,
+        usize::MAX,
+    ] {
+        assert!(words.read(slot).is_err());
+        assert!(words.write(slot, 1).is_err());
+    }
+    let desc = lab::slot(0x34);
+    for (start, len, off) in [
+        (0x100, 4, 0),
+        (0x200, 4, 4),
+        (0x200, 8, 2),
+        (0x17bc, 8, 0),
+        (0x3ebc, 8, 0),
+        (0xffff_fffc, 8, 0),
+    ] {
+        page.write(desc, start);
+        page.write(desc + 4, len);
+        assert!(words.write_buffer(desc, off, 7).is_err());
     }
 }

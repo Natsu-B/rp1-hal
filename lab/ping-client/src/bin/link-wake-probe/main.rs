@@ -23,7 +23,7 @@ mod interrupts;
 
 use rp1_linux::{
     CoreStatus, Monitor,
-    fixture::{Force, IrqEvents, LinkWords},
+    fixture::{Force, IrqEvents, LabWords},
 };
 use std::{
     process::ExitCode,
@@ -31,9 +31,9 @@ use std::{
 };
 
 /// Link SRAM words of the fixture (lab/link-wake/README.md).
-const COMMAND: [usize; 2] = [0x24, 0x28];
-const VECTOR_STATE: usize = 0x2c;
-const PROC1_COMPLETION: usize = 0x34;
+const COMMAND: [usize; 2] = [rp1_proto::lab::slot(0x24), rp1_proto::lab::slot(0x28)];
+const VECTOR_STATE: usize = rp1_proto::lab::slot(0x2c);
+const PROC1_COMPLETION: usize = rp1_proto::lab::slot(0x34);
 /// The fixture's doorbell pins: GPIO26 force on proc0, GPIO27 on proc1.
 const FORCE_PIN: u8 = 26;
 const DEFAULT_WAIT: Duration = Duration::from_millis(500);
@@ -111,7 +111,7 @@ fn cores(monitor: &Monitor) -> Result<String> {
     Ok(format!("{} {}", text("proc0", proc0), text("proc1", proc1)))
 }
 
-fn completion(link: &LinkWords) -> Result<String> {
+fn completion(link: &LabWords) -> Result<String> {
     let word = link.read(PROC1_COMPLETION)?;
     Ok(format!(
         "completion_seq={} outcome={}",
@@ -121,7 +121,7 @@ fn completion(link: &LinkWords) -> Result<String> {
 }
 
 fn run(plan: Plan) -> Result<()> {
-    let link = LinkWords::open()?;
+    let link = LabWords::open()?;
     let monitor = Monitor::open()?;
     let start = interrupts::read()?;
     let mut irq = IrqEvents::open()?;

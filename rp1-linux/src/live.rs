@@ -99,9 +99,15 @@ pub(crate) mod tests {
             (status::ABI, 0, false, Error::NoStatus),
             (
                 status::ABI,
-                status::abi_value(2),
+                status::abi_value(0x204),
                 false,
-                Error::Abi { firmware: 2 },
+                Error::Abi { firmware: 0x204 },
+            ),
+            (
+                status::ABI,
+                status::abi_value(3),
+                false,
+                Error::Abi { firmware: 3 },
             ),
             (status::EPOCH, 4, true, unstable()),
             (status::EPOCH, u32::MAX, true, lost()),

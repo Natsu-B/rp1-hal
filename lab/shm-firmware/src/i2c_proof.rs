@@ -1,4 +1,4 @@
-//! Lab-only request/reply at link+0x28/0x2c (the unused part of the first 64 bytes).
+//! Lab-only request/reply at link+0x3ec8/0x3ecc (LAB window).
 use crate::rp1;
 use embedded_hal::i2c::{I2c as _, Operation};
 use rp1_hal::{

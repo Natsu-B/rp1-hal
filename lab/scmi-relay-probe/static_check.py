@@ -31,7 +31,7 @@ import sys
 from collections import defaultdict
 
 CRATE = "scmi_relay_probe::"
-COMMAND = 0x2000_C028
+COMMAND = 0x2000_FEC8
 # Row -> (function, addresses). "vector17" / "vector73" are proc1's entries (from __vectors1).
 WRITE_SET = {
     "WA-set": ("w::wa_set", [0x400D_6114]),

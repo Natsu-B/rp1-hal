@@ -81,7 +81,10 @@ fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
     // from the link page (lab/check-sweep.sh), which ties its console to these UART0 lines.
     let (perstn, link) = (sys.report.perstn_wait_us, sys.report.link_wait_us);
     let boot = hash(&[NONCE.load(Relaxed), perstn, link, reg::now()]);
-    reg::wr(rp1_proto::LINK_START as usize + 0x28, boot);
+    reg::wr(
+        rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x28),
+        boot,
+    );
     rp1_proto::barrier();
     mark!("IRQ_SWEEP_BOOT boot={:08x}", boot);
 

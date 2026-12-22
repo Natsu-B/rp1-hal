@@ -11,7 +11,7 @@ from pathlib import Path
 
 LINK = 0x1F0040C000
 OFFSET = 0x1900
-LIMIT = 0x3F00 - OFFSET - 8
+LIMIT = 0x3EC0 - OFFSET - 8
 TIMER_RAWL = 0x1F000AC028
 
 reader = ctypes.CDLL(str(Path(__file__).with_name("read32.so")))
@@ -46,7 +46,7 @@ with (Path("/dev") / uio.name).open("rb", buffering=0) as mem:
             probe = [read32(i) for i in (OFFSET, OFFSET + 4, OFFSET + 8, OFFSET + 12)]
             print(f"SPI25_TRANSPORT_PROBE magic={magic:08x} abi={abi:08x} pcie={pcie:08x} scratch={probe}")
             sys.exit(0)
-        assert abi == 0x00034C52 and pcie & 0xFF == 2
+        assert abi == 0x01044C52 and pcie & 0xFF == 2
         marker = (operation + "\n").encode()
         deadline = time.monotonic() + 80
         data = b""

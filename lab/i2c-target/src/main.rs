@@ -27,7 +27,7 @@ mod ten_bit;
 const ADDRESS: Address7 = Address7::new_const::<0x2d>();
 const GENERAL_CALL: Address7 = Address7::new_const::<0>();
 const ABSENT: Address7 = Address7::new_const::<0x2e>();
-const TRIGGER: *mut u32 = 0x2000_c028 as *mut u32;
+const TRIGGER: *mut u32 = (rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x28)) as *mut u32;
 const LOAD: u32 = 0x4932_0002;
 const IDLE: u32 = 0x4932_0001;
 const LENGTHS: [usize; 7] = [1, 2, 7, 8, 9, 16, 64];

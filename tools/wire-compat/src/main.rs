@@ -315,7 +315,7 @@ fn final_dtb_case(dtb: &[u8], descriptor: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Each entry point on its own input. Every case must accept wire-3 data from either tree.
+/// Each entry point on its own input. Each tree accepts its own data.
 fn check(dir: &Path) -> Result<()> {
     let (source, f) = read(dir)?;
     println!(
@@ -409,12 +409,90 @@ fn link_wake(value: &[u8]) -> Result<()> {
         .map_err(|e| format!("{e:?}"))
 }
 
+/// Use the local descriptor and DTB as the base for each separate property edit.
+fn cross(local: &Path, foreign: &Path) -> Result<()> {
+    let (_, own) = read(local)?;
+    let (_, other) = read(foreign)?;
+    let (version, elf_type, wake_abi, header_word) = match note::VERSION {
+        3 => (0x104, 0x5250_3104, 0x104, 0x0040_0104),
+        0x104 => (3, 0x5250_3103, 1, 0x0040_0002),
+        v => return Err(format!("unexpected local version {v}")),
+    };
+    assert_eq!(
+        note::descriptor(&other.note_elf).err(),
+        Some(note::Error::OtherType { found: elf_type })
+    );
+    println!("  refused foreign ELF envelope {elf_type:#x}");
+    assert_eq!(
+        Note::parse(&other.descriptor).err(),
+        Some(note::Error::OtherVersion { found: version })
+    );
+    println!("  refused foreign descriptor {version:#x}");
+
+    let base = Fdt::parse(&own.final_dtb).map_err(|e| e.to_string())?;
+    let source = Fdt::parse(&other.final_dtb).map_err(|e| e.to_string())?;
+    let node = base.find("/rp1-firmware").ok_or("missing local firmware")?;
+    let from = source
+        .find("/rp1-firmware")
+        .ok_or("missing foreign firmware")?;
+    for name in ["rp1,abi", "rp1,note"] {
+        let mut changed = base.clone();
+        changed.set_prop(
+            node,
+            name,
+            source
+                .prop(from, name)
+                .ok_or("missing foreign property")?
+                .to_vec(),
+        );
+        let findings = final_conflicts(&changed, &own.descriptor).map_err(|e| e.to_string())?;
+        assert!(
+            matches!(&findings[..],[one] if one.contains(name)),
+            "{findings:?}"
+        );
+        println!("  refused foreign {name}");
+    }
+    let abi = status::abi_version(word(&other.status_page, status::ABI));
+    assert_eq!(abi, Some(version));
+    assert_ne!(abi, Some(status::ABI_VERSION));
+    println!("  refused foreign live ABI {version:#x}");
+    assert_eq!(
+        LinkWake::parse(&other.link_wake).err(),
+        Some(note::Error::WakeAbi { found: wake_abi })
+    );
+    println!("  refused foreign LINK_WAKE {wake_abi:#x}");
+
+    let bytes = exact("DDR header", &other.shm_header, HEADER_LEN)?;
+    assert_eq!(word(bytes, 8), header_word);
+    let mut aligned = [0u64; HEADER_LEN / 8];
+    for (dst, src) in aligned.iter_mut().zip(bytes.as_chunks::<8>().0) {
+        *dst = u64::from_ne_bytes(*src);
+    }
+    let session = Session::new(word(bytes, 56), word(bytes, 12)).map_err(|e| format!("{e:?}"))?;
+    // SAFETY: aligned storage covers the producer's complete header for the call.
+    let result = unsafe {
+        Header::open(
+            aligned.as_ptr().cast(),
+            &sha256(&other.descriptor),
+            session,
+            word(bytes, 60),
+        )
+    };
+    assert_eq!(
+        result.err(),
+        Some(rp1_proto::shm::HeaderError::Incompatible)
+    );
+    println!("  refused foreign packed header {header_word:#x}");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[1..] {
         ["emit", dir, label] => emit(Path::new(dir), label),
         ["check", dir] => check(Path::new(dir)),
-        _ => Err("usage: wire-compat emit DIR LABEL | check DIR".into()),
+        ["cross", local, foreign] => cross(Path::new(local), Path::new(foreign)),
+        _ => Err("usage: wire-compat emit DIR LABEL | check DIR | cross LOCAL FOREIGN".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

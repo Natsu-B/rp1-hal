@@ -402,6 +402,9 @@ pub const MAX_MASKED_US: u32 = 100;
 /// The nonce where Linux can read it (the lab request word of lab/shm-firmware, which this image
 /// does not serve): a checker ties the Linux console to this boot's UART0 lines with it.
 pub fn publish_nonce() {
-    wr(rp1_proto::LINK_START as usize + 0x28, nonce());
+    wr(
+        rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x28),
+        nonce(),
+    );
     rp1_proto::barrier();
 }

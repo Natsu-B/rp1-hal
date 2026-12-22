@@ -120,7 +120,18 @@ fn load_declaration(
                 .push(toml::Value::String(alarm));
         }
     }
-    let d: metadata::Declaration = m.package.metadata.rp1.try_into()?;
+    let mut d: metadata::Declaration = m.package.metadata.rp1.try_into()?;
+    let manifest = path.canonicalize()?;
+    d.lab = manifest
+        .ancestors()
+        .skip(1)
+        .find(|dir| {
+            fs::read_to_string(dir.join("Cargo.toml"))
+                .ok()
+                .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+                .is_some_and(|v| v.get("workspace").is_some())
+        })
+        .is_some_and(|root| manifest.starts_with(root.join("lab")));
     let version = if let Some(v) = m.package.version.as_str() {
         v.to_string()
     } else if m
@@ -314,14 +325,9 @@ fn generate_with_layout(
     shm: &metadata::ShmLayout<'_>,
 ) -> Result<Artifacts> {
     let note = wire::descriptor_with_layout(name, version, d, hash, source, shm)?;
-    let status_end = if d.has_link_wake() {
-        rp1_proto::wake::mailbox::END
-    } else {
-        rp1_proto::status::END
-    };
     let layout = format!(
         "__stack_size0 = {};\n__stack_size1 = {};\n__stack_margin0 = {};\n__stack_margin1 = {};\n{}\n\
-         __rp1_status_clear_end = ORIGIN(LINK) + {status_end:#x};\n{}{}",
+         {}{}",
         d.stack_size(0)?,
         d.stack_size(1)?,
         d.stack_margin(0),
@@ -447,7 +453,7 @@ const _: () = {
 /// its code. When proc1 serves, these assignments bind IRQ57 to the generated relay (resident
 /// ISRAM) and proc1's IO_BANK1 line to proc1's server; a linker-script assignment takes
 /// precedence over the object's definition, and the unreferenced server is not linked.
-/// `cargo rp1 check` checks the result against the NOTE's SERVICES record.
+/// `cargo rp1 check` checks the result against the NOTE's PLATFORM record.
 fn scmi_vectors(d: &metadata::Declaration) -> Result<String> {
     if d.scmi_core() != 1 {
         return Ok(String::new());

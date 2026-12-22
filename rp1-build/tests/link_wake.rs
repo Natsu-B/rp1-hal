@@ -41,13 +41,9 @@ fn note_layout_reserves_the_wake_mailbox() {
     assert_eq!(note::u32_at(&envelope, 8).unwrap(), note::ELF_TYPE);
     let parsed = Note::parse(note::descriptor(&envelope).unwrap()).unwrap();
     assert_eq!(parsed.version(), note::VERSION);
-    assert!(a.dts.contains("rp1,abi = <3>;"));
+    assert!(a.dts.contains("rp1,abi = <260>;"));
     let region = ShmRegion::parse(parsed.get(note::SHM_REGION).unwrap().value).unwrap();
-    assert_eq!(region.sram_offset, 0x100);
-    assert!(
-        a.layout
-            .contains("__rp1_status_clear_end = ORIGIN(LINK) + 0x100;")
-    );
+    assert_eq!(region.sram_offset, 0x200);
     assert!(region.notify_irq);
     assert_eq!(region.sram_len, 128);
     assert_eq!(region.ddr_offset, 65536);
@@ -55,7 +51,7 @@ fn note_layout_reserves_the_wake_mailbox() {
     assert_eq!(wake.flags, 1);
     assert_eq!(
         wake.value,
-        [1, 0, 0xc0, 0, 64, 0, 1, 26, 7, 0, 0, 0, 15, 0, 0, 0]
+        [4, 1, 0xc0, 0, 64, 0, 1, 26, 7, 0, 0, 0, 15, 0, 0, 0]
     );
     let config = note::LinkWake::parse(wake.value).unwrap();
     assert_eq!(
@@ -68,10 +64,10 @@ fn note_layout_reserves_the_wake_mailbox() {
 #[test]
 fn an_old_envelope_type_is_unsupported() {
     let mut envelope = wire::elf_note(&artifacts(STARTUP).note);
-    envelope[8..12].copy_from_slice(&0x5250_3102u32.to_le_bytes());
+    envelope[8..12].copy_from_slice(&0x5250_3103u32.to_le_bytes());
     assert_eq!(
         note::descriptor(&envelope).err(),
-        Some(Error::OtherType { found: 0x5250_3102 })
+        Some(Error::OtherType { found: 0x5250_3103 })
     );
 }
 
@@ -135,7 +131,7 @@ fn malformed_wake_record_and_stale_layout_are_rejected() {
     let offset = |kind| note.get(kind).unwrap().value.as_ptr() as usize - a.note.as_ptr() as usize;
     let wake = offset(note::LINK_WAKE);
     let region = offset(note::SHM_REGION);
-    let route = offset(note::LINK) + 9;
+    let route = offset(note::LINK) + 22;
     let record = Error::Record {
         kind: note::LINK_WAKE,
     };
@@ -146,17 +142,17 @@ fn malformed_wake_record_and_stale_layout_are_rejected() {
     for (at, byte, error) in [
         // Unknown critical TLV (and missing LINK_WAKE).
         (wake - 8, 0x29, Error::UnknownCritical { kind: 0x29 }),
-        (wake - 6, 0, record),                     // non-critical
-        (wake, 2, Error::WakeAbi { found: 2 }),    // unknown wake ABI
-        (wake + 2, 0x80, record),                  // mailbox overlaps status
-        (wake + 4, 32, record),                    // mailbox truncated
-        (wake + 6, 0, conflict(note::LINK)),       // wrong vector owner
-        (wake + 7, 27, conflict(note::LINK)),      // collides with the data force
-        (wake + 7, 25, conflict(note::OWNERSHIP)), // no claim for the new pin
-        (wake + 8, 0x17, record),                  // required capability absent
-        (wake + 8, 0x80, record),                  // unknown required capability
-        (wake + 12, 0, record),                    // promised capabilities absent
-        (route, 58, conflict(note::LINK)),         // wrong MSI-X vector
+        (wake - 6, 0, record),                             // non-critical
+        (wake, 2, Error::WakeAbi { found: 0x102 }),        // unknown wake ABI
+        (wake + 2, 0x80, record),                          // mailbox overlaps status
+        (wake + 4, 32, record),                            // mailbox truncated
+        (wake + 6, 0, Error::Record { kind: note::LINK }), // wrong vector owner
+        (wake + 7, 27, conflict(note::LINK)),              // collides with the data force
+        (wake + 7, 25, conflict(note::OWNERSHIP)),         // no claim for the new pin
+        (wake + 8, 0x17, record),                          // required capability absent
+        (wake + 8, 0x80, record),                          // unknown required capability
+        (wake + 12, 0, record),                            // promised capabilities absent
+        (route, 58, Error::Record { kind: note::LINK }),   // wrong MSI-X vector
     ] {
         let mut changed = a.note.clone();
         changed[at] = byte;
@@ -175,9 +171,8 @@ fn malformed_wake_record_and_stale_layout_are_rejected() {
     reseal(&mut overlaps_mailbox);
     assert_eq!(
         Note::parse(&overlaps_mailbox).err(),
-        Some(Error::Conflict {
+        Some(Error::Record {
             kind: note::SHM_REGION,
-            with: note::LINK_WAKE
         })
     );
 
@@ -235,14 +230,13 @@ fn malformed_wake_record_and_stale_layout_are_rejected() {
         ShmArea::parse(note.get(note::SHM_AREA).unwrap().value)
             .unwrap()
             .sram_end,
-        0x180
+        0x280
     );
     reseal(&mut changed);
     assert_eq!(
         Note::parse(&changed).err(),
-        Some(Error::Conflict {
+        Some(Error::Record {
             kind: note::SHM_AREA,
-            with: note::LINK_WAKE
         })
     );
 }
@@ -267,18 +261,19 @@ fn no_link_builds_and_reserves_status_without_wake() {
     // A status-only LINK may carry heartbeat and doorbell metadata, but no host vector.
     let link = note.get(note::LINK).unwrap().value;
     let link = link.as_ptr() as usize - a.note.as_ptr() as usize;
-    for core in [4, 8] {
+    for core in 0..2 {
         let mut status_only = a.note.clone();
-        status_only[link + core] = 27; // doorbell
-        status_only[link + core + 2..link + core + 4].copy_from_slice(&100u16.to_le_bytes());
+        let mut config = note::LinkV2::default();
+        config.cores[core].heartbeat_ms = Some(100);
+        config.cores[core].route = note::Route::IoBank0 { bit: 27 };
+        status_only[link..link + note::LinkV2::LEN].copy_from_slice(&config.encode());
         reseal(&mut status_only);
         let parsed = Note::parse(&status_only).unwrap();
-        let cores = note::Link::parse(parsed.get(note::LINK).unwrap().value)
-            .unwrap()
-            .cores;
-        assert_eq!(cores[core / 4 - 1].doorbell, Some(27));
-        assert_eq!(cores[core / 4 - 1].heartbeat_ms, Some(100));
-        status_only[link + core + 1] = rp1_proto::irq::VECTOR as u8;
+        assert_eq!(
+            note::LinkV2::parse(parsed.get(note::LINK).unwrap()).unwrap(),
+            config
+        );
+        status_only[link + 6 + core * 16] = rp1_proto::irq::VECTOR as u8;
         reseal(&mut status_only);
         assert_eq!(
             Note::parse(&status_only).err(),
@@ -290,8 +285,6 @@ fn no_link_builds_and_reserves_status_without_wake() {
 
     let mut truncated = a.note;
     truncated[end..end + 2].copy_from_slice(&((rp1_proto::status::END - 4) as u16).to_le_bytes());
-    // SHM_AREA alone is valid. The no-link descriptor requires space for status overall.
-    ShmArea::parse(&truncated[end - 12..end - 12 + note::SHM_AREA_LEN]).unwrap();
     reseal(&mut truncated);
     assert_eq!(
         Note::parse(&truncated).err(),
@@ -331,7 +324,7 @@ fn default_route_respects_the_existing_ownership_checks() {
         ),
     ] {
         let d: Declaration =
-            toml::from_str(&format!("schema=3\nstartup_doorbell=26\n{cores}")).unwrap();
+            toml::from_str(&format!("schema=4\nstartup_doorbell=26\n{cores}")).unwrap();
         assert_eq!(d.validate().is_ok(), valid, "{cores}");
     }
 }
@@ -354,7 +347,7 @@ fn startup_and_data_doorbells_reserve_their_pins() {
 fn only_the_validated_startup_profile_is_available_in_manifests() {
     let fixture = format!("delivery_fixture=true\n{DECLARATION}");
     assert!(toml::from_str::<Declaration>(&fixture).is_err());
-    let without_startup = format!("schema=3\n{DECLARATION}");
+    let without_startup = format!("schema=4\n{DECLARATION}");
     let declaration: Declaration = toml::from_str(&without_startup).unwrap();
     assert!(declaration.validate().is_err());
 }
@@ -383,4 +376,190 @@ fn reserved_rpc_pairs_need_no_credit_capability() {
     let note = Note::parse(&a.note).unwrap();
     let wake = note::LinkWake::parse(note.get(note::LINK_WAKE).unwrap().value).unwrap();
     assert_eq!(wake.offered_caps, IRQ_STARTUP_CAPS);
+}
+
+fn append_record(note: &mut Vec<u8>, kind: u16, flags: u16, value: &[u8]) {
+    note.extend(kind.to_le_bytes());
+    note.extend(flags.to_le_bytes());
+    note.extend((value.len() as u32).to_le_bytes());
+    note.extend(value);
+    note.resize(note.len().next_multiple_of(4), 0);
+    reseal(note);
+}
+
+#[test]
+fn only_layout_one_is_accepted() {
+    let mut bytes = artifacts(STARTUP).note;
+    for found in [3u16, 0x204, 4] {
+        bytes[8..10].copy_from_slice(&found.to_le_bytes());
+        assert_eq!(
+            Note::parse(&bytes).err(),
+            Some(Error::OtherVersion { found })
+        );
+    }
+}
+
+#[test]
+fn record_errors_precede_duplicates_missing_and_conflicts() {
+    use note::{LAB, LINK, PLATFORM, SAFETY, SHM_REGION};
+    let mut bytes = artifacts(STARTUP).note;
+    append_record(&mut bytes, LAB, 0, &note::Lab.encode());
+    let n = Note::parse(&bytes).unwrap();
+    let at = |kind| n.get(kind).unwrap().value.as_ptr() as usize - bytes.as_ptr() as usize;
+    let check = |mut data: Vec<u8>, error| {
+        reseal(&mut data);
+        assert_eq!(Note::parse(&data).err(), Some(error));
+    };
+    for kind in [LINK, PLATFORM, SAFETY, LAB] {
+        let v = n.get(kind).unwrap().value;
+        let mut copy = bytes.clone();
+        append_record(&mut copy, kind, 0, v);
+        check(copy, Error::Duplicate { kind });
+        for (flags, value) in [(0, &v[1..]), (1, v)] {
+            let mut copy = bytes.clone();
+            append_record(&mut copy, kind, flags, value);
+            check(copy, Error::Record { kind });
+        }
+    }
+    for (kind, edits) in [
+        (
+            PLATFORM,
+            &[
+                (0, 1),
+                (1, 2),
+                (2, 5),
+                (3, 1),
+                (4, 1),
+                (5, 1),
+                (6, 0),
+                (7, 0),
+                (8, 1),
+            ][..],
+        ),
+        (SAFETY, &[(0, 2), (1, 0), (2, 1), (4, 1), (8, 1)]),
+        (LAB, &[(0, 0), (2, 0)]),
+        (
+            LINK,
+            &[
+                (0, 1),
+                (2, 0),
+                (8, 1),
+                (22, 28),
+                (24, 1),
+                (25, 28),
+                (28, 1),
+                (32, 8),
+            ],
+        ),
+    ] {
+        for &(off, value) in edits {
+            let mut data = bytes.clone();
+            data[at(kind) + off] = value;
+            check(data, Error::Record { kind });
+        }
+    }
+    for kind in 0x25..=0x27 {
+        let mut data = bytes.clone();
+        append_record(&mut data, kind, 0, &[]);
+        check(data, Error::Record { kind });
+    }
+    // A vector on the wrong core is a LINK record error, even with a valid vector number.
+    let mut wrong_owner = bytes.clone();
+    wrong_owner.swap(at(LINK) + 6, at(LINK) + 22);
+    check(wrong_owner.clone(), Error::Record { kind: LINK });
+    for kind in [PLATFORM, SAFETY] {
+        let mut data = wrong_owner.clone();
+        data[at(kind) - 8] = 0x39;
+        check(data, Error::Missing { kind });
+    }
+    // A repeated valid record precedes the missing mandatory record.
+    let mut duplicate = bytes.clone();
+    duplicate[at(SAFETY) - 8] = 0x39;
+    append_record(&mut duplicate, LAB, 0, &note::Lab.encode());
+    check(duplicate, Error::Duplicate { kind: LAB });
+
+    let mut unknown = bytes.clone();
+    unknown[at(LINK) + 23] = 2;
+    reseal(&mut unknown);
+    let parsed = Note::parse(&unknown).unwrap();
+    assert_eq!(
+        note::LinkV2::parse(parsed.get(LINK).unwrap())
+            .unwrap()
+            .cores[1]
+            .route,
+        note::Route::Unknown(2)
+    );
+    for start in [0x100u16, 0x201, 0x17c0, 0x3ec0, 0x3e80] {
+        let mut data = bytes.clone();
+        let i = at(SHM_REGION) + 16;
+        data[i..i + 2].copy_from_slice(&start.to_le_bytes());
+        check(
+            data,
+            if start == 0x3e80 {
+                Error::Conflict {
+                    kind: SHM_REGION,
+                    with: LAB,
+                }
+            } else {
+                Error::Record { kind: SHM_REGION }
+            },
+        );
+    }
+    let mut gap = bytes.clone();
+    gap[at(SHM_REGION) + 10] = 2;
+    check(
+        gap,
+        Error::Conflict {
+            kind: SHM_REGION,
+            with: note::SHM_AREA,
+        },
+    );
+    let mut many = bytes.clone();
+    for _ in 0..32 {
+        append_record(&mut many, SHM_REGION, 1, n.get(SHM_REGION).unwrap().value);
+    }
+    check(many, Error::Duplicate { kind: SHM_REGION });
+}
+
+#[test]
+fn empty_sram_parts_have_no_offset_or_padding() {
+    let block = r#"
+[[shm]]
+name="blk"
+kind="block"
+core="proc1"
+type="u32"
+writer="both"
+"#;
+    for (prefix, end) in [
+        ("[proc1]\nhost_irq=true\ndoorbell=27".to_string(), 0x200),
+        (
+            DECLARATION
+                .replace("rp1-to-linux", "linux-to-rp1")
+                .replace("depth = 4", "depth = 2"),
+            0x2a0,
+        ),
+    ] {
+        let mut bytes = artifacts_with(STARTUP, &format!("{prefix}\n{block}")).note;
+        let n = Note::parse(&bytes).unwrap();
+        assert_eq!(n.shm_area().sram_end, end);
+        let value = n
+            .records()
+            .flatten()
+            .find(|r| {
+                r.kind == note::SHM_REGION && ShmRegion::parse(r.value).unwrap().name == "blk"
+            })
+            .unwrap()
+            .value;
+        assert_eq!(&value[16..20], &[0; 4]);
+        let at = value.as_ptr() as usize - bytes.as_ptr() as usize;
+        bytes[at + 17] = 2;
+        reseal(&mut bytes);
+        assert_eq!(
+            Note::parse(&bytes).err(),
+            Some(Error::Record {
+                kind: note::SHM_REGION
+            })
+        );
+    }
 }

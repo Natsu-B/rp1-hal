@@ -146,55 +146,36 @@ fn probe_window() -> Result<()> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let pointer = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            0x4000,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            file.as_raw_fd(),
-            0,
-        )
-    };
-    if pointer == libc::MAP_FAILED {
-        return Err(std::io::Error::last_os_error().into());
+    let words = rp1_linux::fixture::LabWords::open_startup()?;
+    let link = rp1_linux::fixture::LinkWords::open()?;
+    if link.read(proto::link::HANDOFF_MAGIC)? != proto::link::MAGIC {
+        return Err("probe needs loader handoff".into());
     }
-    let result = (|| {
-        let p = pointer.cast::<u32>();
-        if unsafe { p.read_volatile() } != rp1_proto::link::MAGIC {
-            return Err("probe needs loader handoff".into());
-        }
-        let read = |offset| unsafe { p.add(offset / 4).read_volatile() };
-        if read(proto::link::SHM_STATUS) != 0
-            || read(proto::link::SHM_REQUEST) != 0
-            || read(probe_words::REQUEST) != 0
-            || read(probe_words::RESULT) != 0
-        {
-            return Err("whole-window probe requires a fresh cold boot".into());
-        }
-        rp1_linux::fixture::LinkWords::open()?.write(probe_words::REQUEST, probe_words::PROBE)?;
-        rp1_proto::barrier();
-        let start = Instant::now();
-        loop {
-            match read(probe_words::RESULT) {
-                probe_words::PASS => {
-                    println!(
-                        "WINDOW_PASS bytes={} all_words errors=0",
-                        read(proto::link::HANDOFF_SIZE)
-                    );
-                    return Ok(());
-                }
-                probe_words::FAIL => return Err("whole-window pattern mismatch".into()),
-                _ => {}
+    if link.read(proto::link::SHM_STATUS)? != 0
+        || link.read(proto::link::SHM_REQUEST)? != 0
+        || words.read(probe_words::REQUEST)? != 0
+        || words.read(probe_words::RESULT)? != 0
+    {
+        return Err("whole-window probe requires a fresh cold boot".into());
+    }
+    words.write(probe_words::REQUEST, probe_words::PROBE)?;
+    rp1_proto::barrier();
+    let start = Instant::now();
+    loop {
+        match words.read(probe_words::RESULT)? {
+            probe_words::PASS => {
+                println!(
+                    "WINDOW_PASS bytes={} all_words errors=0",
+                    link.read(proto::link::HANDOFF_SIZE)?
+                );
+                return Ok(());
             }
-            expired(start)?;
-            std::thread::sleep(Duration::from_millis(1));
+            probe_words::FAIL => return Err("whole-window pattern mismatch".into()),
+            _ => {}
         }
-    })();
-    unsafe {
-        libc::munmap(pointer, 0x4000);
+        expired(start)?;
+        std::thread::sleep(Duration::from_millis(1));
     }
-    result
 }
 fn main() -> Result<()> {
     let command = std::env::args().nth(1);

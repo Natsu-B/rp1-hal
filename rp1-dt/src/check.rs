@@ -143,6 +143,26 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
         .ok_or_else(|| String::from("note has no OWNERSHIP"))?
         .value;
     let conflicts = resolve::node_conflicts(fdt, own)?;
+    let mut pins = BTreeSet::new();
+    if let Some(record) = parsed.get(note::LINK) {
+        let link = note::LinkV2::parse(record).map_err(|e| format!("LINK: {e}"))?;
+        for core in link.cores {
+            if let note::Route::IoBank0 { bit } = core.route {
+                pins.insert(u32::from(bit));
+            }
+        }
+    }
+    if let Some(record) = parsed.get(note::LINK_WAKE) {
+        let wake = note::LinkWake::parse(record.value).map_err(|e| format!("LINK_WAKE: {e}"))?;
+        pins.extend(wake.startup_doorbell.map(u32::from));
+    }
+    // node_conflicts already reports missing reservations for owned pins.
+    let reserved = reserved_gpios(fdt)?;
+    for pin in pins.difference(&reserved) {
+        if !conflicts.pins.contains(pin) {
+            bad.push(format!("doorbell GPIO{pin} is not in gpio-reserved-ranges"));
+        }
+    }
     bad.extend(conflicts.unresolved);
     bad.extend(conflicts.nodes.into_values().flatten());
 
@@ -204,6 +224,12 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
         ),
     ] {
         let found = uio_nodes(fdt, name);
+        if name == rp1_proto::uio::DOORBELL && pins.is_empty() {
+            if !found.is_empty() {
+                bad.push("unexpected UIO rp1:doorbell without a route or startup pin".into());
+            }
+            continue;
+        }
         if found.len() != 1
             || fdt.strings(found[0], "compatible") != ["generic-uio"]
             || fdt.reg(found[0]).ok() != Some(Vec::from([want]))

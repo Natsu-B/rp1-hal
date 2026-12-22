@@ -508,15 +508,30 @@ def raw(r):
     return words if r.elapsed is None else (*words, r.elapsed)
 
 
+def open_fixture(words):
+    class Link:
+        def __setitem__(self, index, value):
+            words[collect.LINK // 4 + index] = value
+
+    return collect.Fixture(words, Link(), 2)
+
+
+def controls(words):
+    words[collect.CONTROL_DESC:collect.CONTROL_DESC + 2] = [0x200, 4 * collect.CONTROL_WORDS]
+    e = (collect.LINK + 0x40) // 4
+    words[e:e + 2] = [2, 0x01044C52]
+
+
 class Firmware:
     """The words Linux sees, and the fixture's side of the commands."""
 
     def __init__(self):
         self.words = [0] * (collect.SRAM_SIZE // 4)
+        controls(self.words)
         self.base = 0x4F30 // 4
         self.words[collect.DESCRIPTOR // 4] = collect.SRAM_BASE + 0x4F30
         self.words[self.base : self.base + len(a.LAYOUT)] = a.LAYOUT
-        self.words[self.base + a.STATE] = collect.RUNNING
+        self.words[collect.CONTROL] = collect.RUNNING
         self.words[self.base + a.PEER] = 1
         self.ring = self.base + a.HEADER_WORDS
         self.alarms = self.ring + 3 + a.RECORDS * a.REQUEST_WORDS
@@ -530,7 +545,7 @@ class Firmware:
         if index != collect.COMMAND // 4:
             return
         self.commands.append(value)
-        state = self.base + a.STATE
+        state = collect.CONTROL
         if value == collect.STOP:
             self.words[state] = collect.STOPPED
         elif value == collect.FINISH:
@@ -544,6 +559,24 @@ class Firmware:
 
 
 class Collect(unittest.TestCase):
+    def test_only_live_control_words_are_writable(self):
+        words = Firmware().words
+        fixture = open_fixture(words)
+        snapshot = list(words)
+        for index in (fixture.base, collect.CONTROL - 1, collect.CONTROL + collect.CONTROL_WORDS):
+            with self.assertRaises(RuntimeError):
+                fixture.store(index, 7)
+        self.assertEqual(words, snapshot)
+        for offset, value in [(collect.CONTROL_DESC, 0x100),
+                              (collect.CONTROL_DESC + 1, 0x4000),
+                              ((collect.LINK + 0x40) // 4, 4),
+                              ((collect.LINK + 0x44) // 4, 0x00034C52)]:
+            words[offset] = value
+            with self.assertRaises(RuntimeError):
+                fixture.store(collect.CONTROL + 1, 7)
+            words[offset] = snapshot[offset]
+        self.assertEqual(words, snapshot)
+
     def test_drains_both_rings_across_the_wrap(self):
         firmware = Firmware()
         words, ring, alarms = firmware.words, firmware.ring, firmware.alarms
@@ -552,18 +585,19 @@ class Collect(unittest.TestCase):
             words[ring + 3 + index * a.REQUEST_WORDS] = seq
         words[alarms : alarms + 3] = [2, 1, 5]
         words[alarms + 3 + a.ALARM_WORDS] = 0x8000_0009
-        batch = a.parse(collect.Fixture(words).batch())
+        words[collect.CONTROL+1:collect.CONTROL+3] = [255, 1]
+        batch = a.parse(open_fixture(words).batch())
         self.assertEqual([r.seq for r in batch.requests], [7, 8, 9])
         self.assertEqual([(r.seq, r.nested) for r in batch.alarms], [(9, True)])
         self.assertEqual(batch.lost, 5)
-        self.assertEqual((words[ring + 1], words[alarms + 1]), (258, 2))
+        self.assertEqual((words[collect.CONTROL + 1], words[collect.CONTROL + 2]), (258, 2))
 
     def test_a_run_writes_every_batch_and_the_final_header(self):
         firmware = Firmware()
-        fixture = collect.Fixture(firmware)
+        fixture = open_fixture(firmware)
 
         def sweep():
-            firmware.words[firmware.base + a.STATE] = collect.STOPPED
+            firmware.words[collect.CONTROL] = collect.STOPPED
 
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(collect, "sweep", sweep):
             out = Path(directory)
@@ -588,7 +622,7 @@ class Collect(unittest.TestCase):
 
     def test_a_batch_that_never_stops_is_stopped_and_reported(self):
         firmware = Firmware()
-        fixture = collect.Fixture(firmware)
+        fixture = open_fixture(firmware)
         with self.assertRaisesRegex(TimeoutError, "did not finish"):
             collect.wait(fixture, collect.DONE, collect.pause, timeout=0.01)
         self.assertEqual(firmware.commands, [collect.STOP])
@@ -624,7 +658,7 @@ class Collect(unittest.TestCase):
 
     def test_a_missing_fixture_is_refused(self):
         with self.assertRaisesRegex(RuntimeError, "descriptor"):
-            collect.Fixture([0] * (collect.SRAM_SIZE // 4))
+            open_fixture([0] * (collect.SRAM_SIZE // 4))
 
 
 if __name__ == "__main__":

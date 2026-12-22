@@ -346,7 +346,7 @@ fn gpio_cells(fdt: &Fdt, n: usize) -> Result<usize> {
 pub(super) struct Conflicts {
     pub(super) nodes: BTreeMap<usize, Vec<String>>,
     pub(super) unresolved: Vec<String>,
-    pins: BTreeSet<u32>,
+    pub(super) pins: BTreeSet<u32>,
     /// OWNERSHIP block ids (`rp1_proto::BlockId`).
     blocks: BTreeSet<u16>,
     /// Linux nodes of the RP1-owned blocks, enabled or not.

@@ -1,7 +1,7 @@
 //! Proc0-only log in undeclared link-page space above the SCMI mailbox.
 use core::fmt::{self, Write};
 
-const CAPACITY: usize = 0x3f00 - 0x1908;
+const CAPACITY: usize = rp1_proto::lab::START - 0x1908;
 const HEAD: *mut u32 = (rp1_proto::LINK_START + 0x1900) as *mut u32;
 const LOST: *mut u32 = HEAD.wrapping_add(1);
 const DATA: *mut u8 = HEAD.wrapping_add(2).cast();

@@ -1,10 +1,10 @@
-//! Lab-only words in the link page's 0x24..0x3f scratch range.
-pub const READY: usize = 0x24;
-pub const NONCE: usize = 0x28;
-pub const REQUEST: usize = 0x2c;
-pub const ACK: usize = 0x30;
-pub const TICKS: [usize; 2] = [0x34, 0x38];
-pub const SITE: usize = 0x3c;
+//! Lab-only words in the link page's 0x3ec0..0x3eff scratch range.
+pub const READY: usize = rp1_proto::lab::slot(0x24);
+pub const NONCE: usize = rp1_proto::lab::slot(0x28);
+pub const REQUEST: usize = rp1_proto::lab::slot(0x2c);
+pub const ACK: usize = rp1_proto::lab::slot(0x30);
+pub const TICKS: [usize; 2] = [rp1_proto::lab::slot(0x34), rp1_proto::lab::slot(0x38)];
+pub const SITE: usize = rp1_proto::lab::slot(0x3c);
 pub const MAGIC: u32 = u32::from_le_bytes(*b"FLT1");
 pub const SITE_IPSR_MASK: u32 = 0x1ff;
 pub const SITE_CORE_BIT: u32 = 9;

@@ -5,9 +5,9 @@ fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 export PATH="$fixture:$PATH" STATUS_READS="$fixture/reads"
 export LINUX_STATUS="$fixture/staged linux-status"
-cat > "$fixture/busybox" <<'SH'
+cat > "$fixture/lab-word" <<'SH'
 #!/bin/sh
-[ "$1" = devmem ] && [ "$2" = "$WANT_ADDRESS" ] && [ "$3" = 32 ] || exit 2
+[ "$1" = read ] && [ "$2" = "$WANT_SLOT" ] || exit 2
 if [ "${MODE:-}" = changed ] && [ -e "$STATUS_READS" ]; then
     echo 0x76543210
 else
@@ -28,7 +28,7 @@ case "${MODE:-}" in
 esac
 [ "${MODE:-}" != failed ]
 SH
-chmod +x "$fixture/busybox" "$LINUX_STATUS"
+chmod +x "$fixture/lab-word" "$LINUX_STATUS"
 # A working PATH copy must never substitute for a missing staged client.
 cp "$LINUX_STATUS" "$fixture/linux-status"
 reject() {
@@ -39,9 +39,9 @@ reject() {
 }
 for check in sweep pwm scmi; do
     if [[ $check == sweep ]]; then
-        export WANT_ADDRESS=0x1f0040c028
+        export WANT_SLOT=command
     else
-        export WANT_ADDRESS=0x1f0040c030
+        export WANT_SLOT=nonce
     fi
     "$lab/check-core-status.sh" "$check" 12ab5678 > "$fixture/out"
     grep -qx "LAB_FINAL_END check=$check nonce=12ab5678 result=PASS" "$fixture/out"

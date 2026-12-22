@@ -57,8 +57,8 @@ def main():
                 try:
                     for request in [101, 102, 103]:
                         ctl("wiring-arm")
-                        for address, value in [(0x1f0040c02c, 0), (0x1f0040c028, request)]:
-                            uart10.write(f"busybox devmem 0x{address:x} 32 {value}\n".encode())
+                        for slot, value in [("reply", 0), ("command", request)]:
+                            uart10.write(f"lab-word write {slot} {value}\n".encode())
                             uart10.flush(); time.sleep(0.05)
                         deadline = time.monotonic() + 5
                         output = b""

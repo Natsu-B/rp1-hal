@@ -11,19 +11,17 @@ use std::{
     os::fd::AsRawFd,
     path::Path,
     process::{Command, Output},
-    ptr::NonNull,
     thread::sleep,
     time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const MAP_LEN: usize = 0x4000;
 const CLK_RATE: &str = "/sys/kernel/debug/clk/uart/clk_rate";
 const STATUS_WAIT: Duration = Duration::from_secs(5);
 
 struct LinkPage {
-    base: NonNull<u8>,
+    words: rp1_linux::fixture::LabWords,
     _file: File,
 }
 
@@ -45,62 +43,32 @@ impl LinkPage {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                MAP_LEN,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(Self {
-            base: NonNull::new(base.cast()).ok_or("null UIO mapping")?,
-            _file: file,
-        })
-    }
-
-    fn word(&self, offset: usize) -> *mut u32 {
-        assert!(offset.is_multiple_of(4) && offset + 4 <= MAP_LEN);
-        unsafe { self.base.as_ptr().add(offset).cast() }
-    }
-
-    fn read(&self, offset: usize) -> u32 {
-        unsafe { self.word(offset).read_volatile() }
+        let words = rp1_linux::fixture::LabWords::open()?;
+        Ok(Self { words, _file: file })
     }
 
     fn request(&self, kind: Kind) -> Result<()> {
-        unsafe { self.word(REQUEST).write_volatile(kind as u32) };
+        self.words.write(REQUEST, kind as u32)?;
         rp1_proto::barrier();
-        if self.read(REQUEST) != kind as u32 {
+        if self.words.read(REQUEST)? != kind as u32 {
             return Err("fault request posted-write readback failed".into());
         }
         Ok(())
     }
 
     fn check_boot(&self, nonce: u32) -> Result<()> {
-        if self.read(READY) != MAGIC || self.read(NONCE) != nonce {
+        if self.words.read(READY)? != MAGIC || self.words.read(NONCE)? != nonce {
             return Err("missing or changed fault lab nonce".into());
         }
         Ok(())
     }
 
     fn ticks(&self) -> Result<[u32; 2]> {
-        let ticks = TICKS.map(|offset| self.read(offset));
+        let ticks = [self.words.read(TICKS[0])?, self.words.read(TICKS[1])?];
         if ticks.contains(&u32::MAX) {
             return Err("unreadable timer counts".into());
         }
         Ok(ticks)
-    }
-}
-
-impl Drop for LinkPage {
-    fn drop(&mut self) {
-        unsafe { libc::munmap(self.base.as_ptr().cast(), MAP_LEN) };
     }
 }
 
@@ -274,9 +242,9 @@ fn main() -> Result<()> {
     let epoch = initial.epoch;
     let link = LinkPage::open()?;
     link.check_boot(nonce)?;
-    if link.read(REQUEST) != 0
-        || link.read(ACK) != 0
-        || link.read(SITE) != 0
+    if link.words.read(REQUEST)? != 0
+        || link.words.read(ACK)? != 0
+        || link.words.read(SITE)? != 0
         || initial.cores.iter().any(|c| c.state != CoreState::Running)
     {
         return Err("need a fresh boot with both cores Running".into());
@@ -319,7 +287,7 @@ fn main() -> Result<()> {
         sleep(Duration::from_millis(20));
     };
     link.check_boot(nonce)?;
-    let site = link.read(SITE);
+    let site = link.words.read(SITE)?;
     if site != 0 && site != u32::MAX {
         println!(
             "FAULT_SITE {tag} code={} core={} ipsr={}",
@@ -331,7 +299,7 @@ fn main() -> Result<()> {
     let c = &status.cores[core];
     println!(
         "FAULT_STATUS {tag} core={core} ack={} state={:?} reason={} aux=0x{:x} pc_or_line=0x{:x} peer={:?} pcie={} scmi={}",
-        link.read(ACK),
+        link.words.read(ACK)?,
         c.state,
         c.reason,
         c.aux,

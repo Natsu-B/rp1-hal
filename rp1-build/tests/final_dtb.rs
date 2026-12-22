@@ -269,7 +269,7 @@ fn policy_properties_survive_overlay_application_without_targeting_gpiomem() {
                 assert_eq!(fdt.strings(firmware, "rp1,on-conflict"), [on_conflict]);
                 assert_eq!(fdt.strings(firmware, "rp1,gpiomem"), [gpiomem]);
                 assert_eq!(fdt.prop(firmware, "rp1,note").unwrap(), note);
-                assert_eq!(fdt.cells(firmware, "rp1,abi").unwrap(), [3]);
+                assert_eq!(fdt.cells(firmware, "rp1,abi").unwrap(), [0x104]);
                 if let Some(node) = fdt.find("/rp1/gpiomem@d0000") {
                     assert!(fdt.enabled(node)); // T4/T6 apply the policy.
                 }
@@ -323,7 +323,6 @@ fn a_second_node_with_an_overlay_uio_name_is_rejected() {
     // Linux trims the name it reads, so a trailing space still names the same UIO.
     for (name, written) in [
         ("link", "rp1:link"),
-        ("doorbell", "rp1:doorbell"),
         ("header", "rp1:header"),
         ("link", "rp1:link "),
     ] {
@@ -826,7 +825,7 @@ fn dma_subset_claims_the_linux_provider_and_requires_consumer_opt_in() {
 #[test]
 fn link_overlay_requires_matching_abi_and_irq_route() {
     let d: Declaration =
-        toml::from_str("schema=3\nstartup_doorbell=26\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nhost_irq=true\ndoorbell=27")
+        toml::from_str("schema=4\nstartup_doorbell=26\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nhost_irq=true\ndoorbell=27")
             .unwrap();
     let (fdt, note) = apply_declaration(&d, BASE);
     assert_eq!(rp1_dt_check(&fdt, &note), Vec::<String>::new());
@@ -834,7 +833,7 @@ fn link_overlay_requires_matching_abi_and_irq_route() {
     let irq = fdt
         .child(fdt.label("rp1").unwrap(), "rp1-irq@c040108000")
         .unwrap();
-    assert_eq!(fdt.cells(fw, "rp1,abi").unwrap(), [3]);
+    assert_eq!(fdt.cells(fw, "rp1,abi").unwrap(), [0x104]);
     assert_eq!(fdt.prop(fw, "rp1,note"), Some(note.as_slice()));
 
     let mut wrong_abi = fdt.clone();
@@ -973,4 +972,53 @@ fn pio_stays_protected_without_a_pio_claim() {
             .iter()
             .any(|r| r.contains("protected: board Linux block rp1_pio"))
     );
+}
+
+#[test]
+fn doorbell_mapping_and_reservations_follow_link_routes() {
+    let path = "/rp1-doorbell@1f000d0000";
+    let (plain, bytes) = apply_declaration(&declaration(), BASE);
+    assert!(plain.find(path).is_none());
+    assert!(rp1_dt_check(&plain, &bytes).is_empty());
+    let spurious = conflicts(
+        "",
+        "",
+        &[
+            r#"/ { fragment@0 { target-path = "/"; __overlay__ { rp1-doorbell@1f000d0000 { compatible = "generic-uio"; linux,uio-name = "rp1:doorbell"; reg = <0x1f 0xd0000 0x4000>; }; }; }; };"#,
+        ],
+    );
+    assert_eq!(spurious.len(), 1, "{spurious:?}");
+    assert!(spurious[0].contains("rp1:doorbell"));
+    for endpoint in ["", "doorbell=27"] {
+        let d: Declaration = toml::from_str(&format!(
+            "startup_doorbell=26\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nhost_irq=true\n{endpoint}"
+        ))
+        .unwrap();
+        let (tree, bytes) = apply_declaration(&d, BASE);
+        let node = tree.find(path).unwrap();
+        let gpio = tree.label("rp1_gpio").unwrap();
+        assert!(rp1_dt_check(&tree, &bytes).is_empty());
+        for (property, value) in [("status", b"disabled\0".to_vec()), ("reg", vec![0; 12])] {
+            let mut bad = tree.clone();
+            bad.set_prop(node, property, value);
+            let errors = rp1_dt_check(&bad, &bytes);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains("rp1:doorbell"));
+        }
+        let pins = rp1_dt::check::reserved_gpios(&tree).unwrap();
+        for pin in 26..=if endpoint.is_empty() { 26 } else { 27 } {
+            assert!(pins.contains(&pin));
+            let mut bad = tree.clone();
+            let value = pins
+                .iter()
+                .filter(|&&p| p != pin)
+                .flat_map(|&p| [p, 1])
+                .flat_map(u32::to_be_bytes)
+                .collect();
+            bad.set_prop(gpio, "gpio-reserved-ranges", value);
+            let errors = rp1_dt_check(&bad, &bytes);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].contains(&pin.to_string()), "{errors:?}");
+        }
+    }
 }

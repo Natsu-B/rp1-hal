@@ -4,7 +4,7 @@ use rp1_linux::{
     Client, CoreState, Error, Firmware, PcieState, PeerDown, ScmiState, ShmState, WaitState,
     Waitable,
 };
-use rp1_proto::note::{LINK, Link, Note, SHM_REGION, ShmRegion};
+use rp1_proto::note::{LINK, LinkV2, Note, SHM_REGION, ShmRegion};
 use std::{
     io::Read,
     time::{Duration, Instant},
@@ -223,8 +223,7 @@ pub fn run(args: &[String]) -> Result<()> {
 fn check_note(irq: bool) -> Result<()> {
     let bytes = std::fs::read("/sys/firmware/devicetree/base/rp1-firmware/rp1,note")?;
     let note = Note::parse(&bytes).map_err(Error::from)?;
-    let link =
-        Link::parse(note.get(LINK).ok_or("missing LINK record")?.value).map_err(Error::from)?;
+    let link = LinkV2::parse(note.get(LINK).ok_or("missing LINK record")?).map_err(Error::from)?;
     let regions = || {
         note.records()
             .filter_map(std::result::Result::ok)
@@ -236,7 +235,7 @@ fn check_note(irq: bool) -> Result<()> {
         .all(|name| regions().any(|r| r.name == *name && r.core == 2 && r.notify_irq == irq))
         || (irq
             && (link.cores[1].host_irq_vector != Some(rp1_proto::irq::VECTOR as u8)
-                || link.cores[1].doorbell != Some(27)))
+                || link.cores[1].route != (rp1_proto::note::Route::IoBank0 { bit: 27 })))
     {
         return Err("ping notification or owner differs from the test mode".into());
     }

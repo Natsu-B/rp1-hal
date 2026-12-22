@@ -1,7 +1,7 @@
 //! Lab-only SPI0 proof, run by proc1 (which owns SPI0 and gets its Clocks from proc0): internal
 //! loopback (CTRLR0.SRL) at several rates and frame sizes through `SpiDevice` (GPIO8 chip
-//! select), logged on UART0, at boot and on request (link+0x28 = [`super::SPI_REQUEST`], reply at
-//! link+0x2c = the request on success, all-ones on failure).
+//! select), logged on UART0, at boot and on request (link+0x3ec8 = [`super::SPI_REQUEST`], reply at
+//! link+0x3ecc = the request on success, all-ones on failure).
 //!
 //! SCLK/MOSI/CS (GPIO11/10/8) drive ESP32 inputs; MISO (GPIO9) is an ESP32 input with the RP1
 //! pull-down, so with loopback off the received data must be all zeros.

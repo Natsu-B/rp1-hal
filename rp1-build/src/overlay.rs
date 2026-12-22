@@ -170,6 +170,21 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
             .collect::<Vec<_>>();
         format!(" rp1,allow-dma-disable = {};", paths.join(", "))
     };
+    let doorbell_node = if d
+        .proc0
+        .doorbell
+        .or(d.proc1.doorbell)
+        .or(d.startup_doorbell)
+        .is_some()
+    {
+        format!(
+            r#"rp1-doorbell@1f000d0000 {{ compatible = "generic-uio"; linux,uio-name = "rp1:{doorbell}";
+            reg = <0x1f 0x000d0000 0x4000>; status = "okay"; }};"#,
+            doorbell = rp1_proto::uio::DOORBELL
+        )
+    } else {
+        String::new()
+    };
     fragment(
         "target-path = \"/\"",
         &format!(
@@ -178,8 +193,7 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
             rp1,on-conflict = "{on_conflict}"; rp1,gpiomem = "{gpiomem}";{dma_policy} }};
         rp1_link: rp1-link@1f0040c000 {{ compatible = "generic-uio"; linux,uio-name = "rp1:{link}";
             reg = <0x1f 0x0040c000 0x4000>; status = "okay"; }};
-        rp1-doorbell@1f000d0000 {{ compatible = "generic-uio"; linux,uio-name = "rp1:{doorbell}";
-            reg = <0x1f 0x000d0000 0x4000>; status = "okay"; }};
+        {doorbell_node}
         rp1-header@{phys:x} {{ compatible = "generic-uio"; linux,uio-name = "rp1:{header}";
             reg = <0 0x{phys:x} 0x{header_size:x}>; status = "okay"; }};
     "#,
@@ -192,7 +206,6 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
                 crate::board::Gpiomem::Keep => "keep",
             },
             link = rp1_proto::uio::LINK,
-            doorbell = rp1_proto::uio::DOORBELL,
             header = rp1_proto::uio::HEADER,
             header_size = rp1_proto::shm::HEADER_REGION_SIZE,
         ),

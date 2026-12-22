@@ -3,7 +3,8 @@
 //! write in 64-byte chunks, shared-memory handoff, scratch registers, start.
 use super::{cpu, log};
 use alloc::{format, string::String};
-use rp1_proto::{link, note::ShmArea};
+use rp1_proto::note::{Lab, ShmArea};
+mod start;
 
 type Result<T> = core::result::Result<T, String>;
 
@@ -32,12 +33,6 @@ const POLL: usize = 100_000;
 
 const RP1_ADDR: u32 = 0x43;
 const CHUNK: usize = 0x40;
-const BOOT_MAGIC: u32 = 0xb007_c0de;
-const SCRATCH_MAGIC: u32 = 0x4015_400c;
-const SCRATCH_ENTRY: u32 = 0x4015_4010;
-const SCRATCH_STACK: u32 = 0x4015_4018;
-const BOOT_CTRL_A: u32 = 0x4001_0008;
-const BOOT_COMMAND: u32 = 0x4015_4000;
 const CHIP_ID: u32 = 0x4000_0000;
 const RESETS_CLR: u32 = 0x4001_7004;
 const EXPECTED_CHIP_ID: u32 = 0x2000_1927;
@@ -147,6 +142,7 @@ pub fn boot(
     entry: u32,
     stack: u32,
     area: &ShmArea,
+    lab: Option<Lab>,
     aon_pull: (usize, u32),
 ) -> Result<()> {
     setup_i2c(aon_pull);
@@ -185,29 +181,16 @@ pub fn boot(
         write_mem(rp1_proto::SRAM_START + (i * CHUNK) as u32, chunk)
             .map_err(|e| format!("RP1 image write at +{:#x}: {e}", i * CHUNK))?;
     }
-    // Handoff words (rp1_proto::link): clear the first 64 bytes, then PA/size, magic last.
     let base = area.handoff;
-    for off in (0..64).step_by(4) {
-        write32(base + off, 0)?;
-    }
-    write32(base + link::HANDOFF_PHYS_LOW as u32, area.phys as u32)?;
-    write32(
-        base + link::HANDOFF_PHYS_HIGH as u32,
-        (area.phys >> 32) as u32,
-    )?;
-    write32(base + link::HANDOFF_SIZE as u32, area.size)?;
-    write32(base + link::HANDOFF_MAGIC as u32, link::MAGIC)?;
+    start::handoff_and_start(area, lab, entry, stack, read32, write32, |words| {
+        log!("LAB before clear: {words:08x?}");
+    })?;
     log!(
         "handoff at {base:#x}: shm phys={:#x} size={:#x}",
         area.phys,
         area.size
     );
     let entry = entry | 1;
-    write32(SCRATCH_MAGIC, BOOT_MAGIC)?;
-    write32(SCRATCH_ENTRY, entry ^ BOOT_MAGIC)?;
-    write32(SCRATCH_STACK, stack)?;
-    write32(BOOT_CTRL_A, 0x100)?;
-    write32(BOOT_COMMAND, 0x8000_0000)?;
     log!("RP1 proc0 started: entry={entry:#x} sp={stack:#x}");
     Ok(())
 }

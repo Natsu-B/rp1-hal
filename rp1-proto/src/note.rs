@@ -36,15 +36,6 @@ pub const LINK: u16 = 0x22;
 pub const RPC: u16 = 0x23;
 /// Critical wake record containing the wake ABI, mailbox layout, routes and capabilities.
 pub const LINK_WAKE: u16 = 0x24;
-/// Non-critical record naming the cores of the platform services ([`Services`]).
-pub const SERVICES: u16 = 0x25;
-/// Non-critical record with two alarm numbers (proc0, proc1) when proc1 serves SCMI.
-pub const SCMI_WAIT_ALARMS: u16 = 0x26;
-/// Non-critical record, one byte: 1 when the declaration has safety outputs (`[safety]`), else
-/// 0. rp1-build always emits it, so that `cargo rp1 check` tells an image without safety
-/// outputs from one built before the record existed. Not the design's planned lease record
-/// (0x31, monitor and lease parameters).
-pub const SAFETY_OUTPUTS: u16 = 0x27;
 
 /// The name of a record kind, for diagnostics.
 pub fn record_name(kind: u16) -> &'static str {
@@ -60,9 +51,9 @@ pub fn record_name(kind: u16) -> &'static str {
         LINK => "LINK",
         RPC => "RPC",
         LINK_WAKE => "LINK_WAKE",
-        SERVICES => "SERVICES",
-        SCMI_WAIT_ALARMS => "SCMI_WAIT_ALARMS",
-        SAFETY_OUTPUTS => "SAFETY_OUTPUTS",
+        PLATFORM => "PLATFORM",
+        SAFETY => "SAFETY",
+        LAB => "LAB",
         _ => "unknown",
     }
 }
@@ -90,7 +81,7 @@ pub enum Error {
     Framing { offset: usize },
     /// A record of this kind has a value or flags this reader refuses.
     Record { kind: u16 },
-    /// A record of this kind appears more often than allowed (once; `SHM_REGION` 64 times).
+    /// A record of this kind appears more often than allowed (once; `SHM_REGION` 32 times).
     Duplicate { kind: u16 },
     /// A record of this kind is absent although the note needs it: it is mandatory, or another
     /// record depends on it (`LINK_WAKE` for `SHM_REGION` or a LINK host vector, `LINK` for
@@ -121,7 +112,9 @@ impl fmt::Display for Error {
             ),
             Self::OtherVersion { found } => write!(
                 f,
-                "the note descriptor has version {found}, this reader reads {VERSION}"
+                "the note descriptor has version {}, this reader reads {}",
+                crate::wire::Version(found),
+                crate::wire::Version(VERSION)
             ),
             Self::Header => f.write_str("the note header is malformed"),
             Self::Framing { offset } => write!(f, "the note record at byte {offset} is malformed"),
@@ -138,8 +131,9 @@ impl fmt::Display for Error {
             }
             Self::WakeAbi { found } => write!(
                 f,
-                "the LINK_WAKE record has wake ABI {found}, this reader reads {}",
-                crate::wake::ABI
+                "the LINK_WAKE record has wake ABI {}, this reader reads {}",
+                crate::wire::Version(found),
+                crate::wire::Version(crate::wake::ABI)
             ),
             Self::Conflict { kind, with } => write!(
                 f,
@@ -161,15 +155,6 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-pub fn scmi_wait_alarms(value: &[u8]) -> Result<[u8; 2], Error> {
-    match value {
-        [a @ 0..=3, b @ 0..=3] if a != b => Ok([*a, *b]),
-        _ => Err(Error::Record {
-            kind: SCMI_WAIT_ALARMS,
-        }),
-    }
-}
 
 /// Decode the length-prefixed name in an RPC record.
 pub fn rpc_name(mut value: &[u8]) -> Result<&str, Error> {
@@ -242,6 +227,7 @@ impl<'a> Note<'a> {
         }
         let note = Self { bytes };
         let mut seen = 0u32;
+        let mut regions = 0;
         for record in note.records() {
             let r = record?;
             validate_record(&r)?;
@@ -256,12 +242,18 @@ impl<'a> Note<'a> {
                 LOG => Some(4),
                 BOOT => Some(5),
                 SHM_AREA => Some(6),
-                SHM_REGION => None,
+                SHM_REGION => {
+                    regions += 1;
+                    if regions > 32 {
+                        return Err(Error::Duplicate { kind: SHM_REGION });
+                    }
+                    None
+                }
                 LINK => Some(7),
                 LINK_WAKE => Some(8),
-                SERVICES => Some(9),
-                SCMI_WAIT_ALARMS => Some(10),
-                SAFETY_OUTPUTS => Some(11),
+                PLATFORM => Some(9),
+                SAFETY => Some(10),
+                LAB => Some(11),
                 _ if r.flags & 1 != 0 => return Err(Error::UnknownCritical { kind: r.kind }),
                 _ => None,
             };
@@ -279,6 +271,8 @@ impl<'a> Note<'a> {
             (3, CLOCK),
             (5, BOOT),
             (6, SHM_AREA),
+            (9, PLATFORM),
+            (10, SAFETY),
         ];
         if let Some((_, kind)) = mandatory
             .into_iter()
@@ -286,11 +280,16 @@ impl<'a> Note<'a> {
         {
             return Err(Error::Missing { kind });
         }
-        note.validate_pio()?;
+        if note.get(LINK_WAKE).is_some() && note.get(LINK).is_none() {
+            return Err(Error::Missing { kind: LINK });
+        }
+        if regions != 0 && note.get(LINK_WAKE).is_none() {
+            return Err(Error::Missing { kind: LINK_WAKE });
+        }
         let wake_link = if let Some(record) = note.get(LINK_WAKE) {
             let wake = LinkWake::parse(record.value)?;
-            let link = Link::parse(note.get(LINK).ok_or(Error::Missing { kind: LINK })?.value)?;
-            wake.check_routes(link)?;
+            let link = LinkV2::parse(note.get(LINK).ok_or(Error::Missing { kind: LINK })?)?;
+            link.check_routes(wake)?;
             if let Some(pin) = wake.startup_doorbell {
                 let ownership = note
                     .get(OWNERSHIP)
@@ -311,13 +310,10 @@ impl<'a> Note<'a> {
             }
             Some((link, wake.offered_caps & crate::wake::CREDIT_WAKE != 0))
         } else {
-            if note.get(SHM_REGION).is_some() {
-                return Err(Error::Missing { kind: LINK_WAKE });
-            }
             // Without link wake nothing binds a host vector. A status-only LINK keeps its
             // heartbeat and doorbell metadata.
             if let Some(link) = note.get(LINK)
-                && Link::parse(link.value)?
+                && LinkV2::parse(link)?
                     .cores
                     .iter()
                     .any(|core| core.host_irq_vector.is_some())
@@ -326,35 +322,17 @@ impl<'a> Note<'a> {
             }
             None
         };
-        let area = note
-            .get(SHM_AREA)
-            .ok_or(Error::Missing { kind: SHM_AREA })?;
-        let area = ShmArea::parse(area.value)?;
-        let min = if wake_link.is_some() {
-            crate::wire::REGION_START_WAKE
-        } else {
-            crate::wire::REGION_START_STATUS_ONLY
-        };
-        if usize::from(area.sram_end) < min {
-            return Err(if wake_link.is_some() {
-                Error::Conflict {
-                    kind: SHM_AREA,
-                    with: LINK_WAKE,
-                }
-            } else {
-                Error::Record { kind: SHM_AREA }
-            });
-        }
-        let mut count = 0;
-        for record in note
+        note.validate_pio()?;
+        let area = note.shm_area();
+        let lab = note.lab().is_some();
+        let mut sram_end = crate::wire::REGION_START;
+        let mut ddr_end = crate::shm::HEADER_REGION_SIZE as u32;
+        for (second, record) in note
             .records()
             .filter_map(Result::ok)
             .filter(|r| r.kind == SHM_REGION)
+            .enumerate()
         {
-            count += 1;
-            if count > 64 {
-                return Err(Error::Duplicate { kind: SHM_REGION });
-            }
             let r = ShmRegion::parse(record.value)?;
             if let Some((link, credit)) = wake_link
                 && r.notify_irq
@@ -372,7 +350,7 @@ impl<'a> Note<'a> {
                     });
                 let credit = credit && crate::shm::wake::uses_credit(true, r.overwrite, rpc);
                 if ((credit || r.kind == ShmKind::RingToLinux) && route.host_irq_vector.is_none())
-                    || ((credit || r.kind == ShmKind::RingToRp1) && route.doorbell.is_none())
+                    || ((credit || r.kind == ShmKind::RingToRp1) && route.route == Route::None)
                 {
                     return Err(Error::Conflict {
                         kind: SHM_REGION,
@@ -380,24 +358,23 @@ impl<'a> Note<'a> {
                     });
                 }
             }
-            // Regions exist only with LINK_WAKE (checked above), so `min` is the mailbox end.
-            if r.sram_len != 0 && usize::from(r.sram_offset) < min {
-                return Err(Error::Conflict {
-                    kind: SHM_REGION,
-                    with: LINK_WAKE,
-                });
+            if r.sram_len != 0 {
+                sram_end = sram_end.max(usize::from(r.sram_offset) + usize::from(r.sram_len));
+                if lab && sram_end > crate::lab::START {
+                    return Err(Error::Conflict {
+                        kind: SHM_REGION,
+                        with: LAB,
+                    });
+                }
             }
-            if r.ddr_offset
-                .checked_add(r.ddr_len)
-                .is_none_or(|end| end > area.size)
-                || u32::from(r.sram_offset) + u32::from(r.sram_len) > u32::from(area.sram_end)
-            {
+            // The individual decoder has already checked that this addition fits.
+            if r.ddr_offset > ddr_end || r.ddr_offset + r.ddr_len > area.size {
                 return Err(Error::Conflict {
                     kind: SHM_REGION,
                     with: SHM_AREA,
                 });
             }
-            let second = count - 1;
+            ddr_end = r.ddr_offset + r.ddr_len;
             for (first, other) in note
                 .records()
                 .filter_map(Result::ok)
@@ -422,6 +399,12 @@ impl<'a> Note<'a> {
                     return Err(Error::Overlap { first, second });
                 }
             }
+        }
+        if sram_end != usize::from(area.sram_end) {
+            return Err(Error::Conflict {
+                kind: SHM_REGION,
+                with: SHM_AREA,
+            });
         }
         Ok(note)
     }
@@ -491,6 +474,10 @@ impl<'a> Note<'a> {
             .and_then(|record| ShmArea::parse(record.value).ok())
             .expect("Note::parse validated SHM_AREA")
     }
+    /// The validated, fixed lab window, if declared.
+    pub fn lab(&self) -> Option<Lab> {
+        self.get(LAB).map(|_| Lab)
+    }
 }
 
 fn take_string<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
@@ -506,7 +493,7 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         r.kind,
         FIRMWARE | ENTRY | OWNERSHIP | CLOCK | BOOT | SHM_AREA | SHM_REGION
     ) && r.flags != 1
-        || matches!(r.kind, RPC | SERVICES | SCMI_WAIT_ALARMS | SAFETY_OUTPUTS) && r.flags != 0
+        || r.kind == RPC && r.flags != 0
     {
         return Err(bad);
     }
@@ -536,23 +523,18 @@ fn validate_record(r: &Record<'_>) -> Result<(), Error> {
         SHM_AREA => ShmArea::parse(v).is_ok(),
         SHM_REGION => ShmRegion::parse(v).is_ok(),
         RPC => rpc_name(v).is_ok(),
-        SERVICES => Services::parse(v).is_ok(),
-        SCMI_WAIT_ALARMS => scmi_wait_alarms(v).is_ok(),
-        SAFETY_OUTPUTS => safety_outputs(v).is_ok(),
+        LINK => LinkV2::parse(*r).is_ok(),
+        LINK_WAKE => {
+            LinkWake::parse(v)?;
+            true
+        }
+        PLATFORM => Platform::parse(*r).is_ok(),
+        SAFETY => SafetyRecord::parse(*r).is_ok(),
+        LAB => Lab::parse(*r).is_ok(),
+        0x25..=0x27 => false,
         _ => true,
     };
     if valid { Ok(()) } else { Err(bad) }
-}
-
-/// The value of a SAFETY_OUTPUTS record: whether the declaration has safety outputs.
-pub fn safety_outputs(value: &[u8]) -> Result<bool, Error> {
-    match value {
-        [0] => Ok(false),
-        [1] => Ok(true),
-        _ => Err(Error::Record {
-            kind: SAFETY_OUTPUTS,
-        }),
-    }
 }
 
 /// SHM_AREA: the whole Linux DDR reservation (one per note).
@@ -588,7 +570,7 @@ impl ShmArea {
             && a.phys.is_multiple_of(0x20_0000)
             && a.phys == crate::SHM_PHYS
             && a.handoff == crate::HANDOFF
-            && a.sram_end as usize <= crate::LINK_LEN;
+            && (crate::wire::REGION_START..=crate::LINK_LEN).contains(&usize::from(a.sram_end));
         valid.then_some(a)
     }
     pub fn encode(&self) -> [u8; SHM_AREA_LEN] {
@@ -697,8 +679,9 @@ impl<'a> ShmRegion<'a> {
             || r.ddr_offset
                 .checked_add(r.ddr_len)
                 .is_none_or(|e| e > crate::SHM_MAX)
+            || (sram == 0 && start != 0)
             || (sram != 0
-                && (start < crate::wire::REGION_START_STATUS_ONLY
+                && (start < crate::wire::REGION_START
                     || !start.is_multiple_of(64)
                     || end > crate::LINK_LEN
                     || (start < 0x18c0 && end > 0x17c0)))
@@ -719,67 +702,9 @@ impl<'a> ShmRegion<'a> {
     }
 }
 
-/// LINK (non-critical, one per note): what each core declared for the link page. The status
-/// words are at `crate::status::EPOCH`. Per core: the doorbell pin (0xff = none), the host
-/// interrupt vector (0 = none), the heartbeat period in ms (0 = none).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Link {
-    /// proc0, proc1.
-    pub cores: [LinkCore; 2],
-}
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct LinkCore {
-    /// Bank-0 pin whose `PROCn_INTF` force bit Linux sets to interrupt this core.
-    pub doorbell: Option<u8>,
-    /// MSI-X vector this core raises towards Linux.
-    pub host_irq_vector: Option<u8>,
-    /// Declared `heartbeat.period_ms`.
-    pub heartbeat_ms: Option<u16>,
-}
-pub const LINK_LEN: usize = 12;
-impl Link {
-    pub fn parse(v: &[u8]) -> Result<Self, Error> {
-        Self::decode(v).ok_or(Error::Record { kind: LINK })
-    }
-    fn decode(v: &[u8]) -> Option<Self> {
-        if v.len() != LINK_LEN
-            || v[0] != 1
-            || v[1] != 0
-            || usize::from(u16_at(v, 2)?) != crate::status::EPOCH
-        {
-            return None;
-        }
-        let core = |b: &[u8]| {
-            Some(LinkCore {
-                doorbell: match b[0] {
-                    0xff => None,
-                    pin @ 0..=27 => Some(pin),
-                    _ => return None,
-                },
-                host_irq_vector: (b[1] != 0).then_some(b[1]),
-                heartbeat_ms: Some(u16::from_le_bytes([b[2], b[3]])).filter(|ms| *ms != 0),
-            })
-        };
-        Some(Self {
-            cores: [core(&v[4..8])?, core(&v[8..12])?],
-        })
-    }
-    pub fn encode(&self) -> [u8; LINK_LEN] {
-        let mut v = [0; LINK_LEN];
-        v[0] = 1;
-        v[2..4].copy_from_slice(&(crate::status::EPOCH as u16).to_le_bytes());
-        for (b, c) in v[4..].as_chunks_mut::<4>().0.iter_mut().zip(&self.cores) {
-            b[0] = c.doorbell.unwrap_or(0xff);
-            b[1] = c.host_irq_vector.unwrap_or(0);
-            b[2..].copy_from_slice(&c.heartbeat_ms.unwrap_or(0).to_le_bytes());
-        }
-        v
-    }
-}
-
 /// Critical wake record, 16 bytes, little-endian:
 ///
-/// - 0: wake ABI (u16 = 1)
+/// - 0: wake ABI (u16)
 /// - 2: link-page mailbox start (u16 = 0xc0)
 /// - 4: mailbox length (u16 = 64)
 /// - 6: MSI-X owner (u8, 0 = proc0, 1 = proc1)
@@ -851,85 +776,6 @@ impl LinkWake {
         v[12..16].copy_from_slice(&self.offered_caps.to_le_bytes());
         v
     }
-
-    fn check_routes(self, link: Link) -> Result<(), Error> {
-        for (core, route) in link.cores.iter().enumerate() {
-            if route.host_irq_vector
-                != (core == usize::from(self.owner)).then_some(crate::irq::VECTOR as u8)
-                || self
-                    .startup_doorbell
-                    .is_some_and(|pin| route.doorbell == Some(pin))
-            {
-                return Err(Error::Conflict {
-                    kind: LINK_WAKE,
-                    with: LINK,
-                });
-            }
-        }
-        Ok(())
-    }
-}
-
-/// SERVICES (non-critical, at most one per note, 8 bytes): which core runs each platform
-/// service, from the declaration's `services`. Readers that do not know it skip it; this reader
-/// accepts only what a declaration produces (flags 0, the one relay line).
-///
-/// - 0: version (u8 = 1)
-/// - 1: platform core (u8, 0 = proc0; the only value today)
-/// - 2: SCMI serving core (u8, 0 = proc0, 1 = proc1)
-/// - 3: SCMI priority (u8, 6 or 7)
-/// - 4: relay line kind (u8, 0 = none, 1 = IO_BANK1 `PROC1_INTF`)
-/// - 5: relay bit (u8, 0: bit 0 of `PROC1_INTF`, the line the relay forces, and 0 with no
-///   relay)
-/// - 6..8: reserved (0)
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Services {
-    pub scmi_core: u8,
-    pub scmi_priority: u8,
-    /// proc0's relay to the serving core: `Some((kind, bit))` when proc1 serves.
-    pub relay: Option<(RelayLine, u8)>,
-}
-
-/// Where proc0's relay forces the serving core's line.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RelayLine {
-    /// IO_BANK1 `PROC1_INTF`: relay A of the PR 2 design.
-    IoBank1,
-}
-
-impl Services {
-    pub const LEN: usize = 8;
-
-    pub fn parse(v: &[u8]) -> Result<Self, Error> {
-        const BAD: Error = Error::Record { kind: SERVICES };
-        if v.len() != Self::LEN || v[0] != 1 || v[1] != 0 || v[6..] != [0, 0] {
-            return Err(BAD);
-        }
-        let relay = match (v[4], v[5]) {
-            (0, 0) => None,
-            // The relay forces bit 0 only (rp1-hal `scmi::relay`).
-            (1, 0) => Some((RelayLine::IoBank1, 0)),
-            _ => return Err(BAD),
-        };
-        let services = Self {
-            scmi_core: v[2],
-            scmi_priority: v[3],
-            relay,
-        };
-        // proc1 serves exactly when there is a relay to it.
-        if v[2] > 1 || !matches!(v[3], 6 | 7) || (v[2] == 1) != relay.is_some() {
-            return Err(BAD);
-        }
-        Ok(services)
-    }
-
-    pub fn encode(self) -> [u8; Self::LEN] {
-        let (kind, bit) = match self.relay {
-            None => (0, 0),
-            Some((RelayLine::IoBank1, bit)) => (1, bit),
-        };
-        [1, 0, self.scmi_core, self.scmi_priority, kind, bit, 0, 0]
-    }
 }
 
 pub struct Records<'a> {
@@ -946,7 +792,7 @@ impl<'a> Iterator for Records<'a> {
         let record = (|| {
             let kind = u16_at(self.bytes, 0)?;
             let flags = u16_at(self.bytes, 2)?;
-            if flags & !1 != 0 {
+            if flags & !1 != 0 && !matches!(kind, LINK | PLATFORM | SAFETY | LAB | 0x25..=0x27) {
                 return None;
             }
             let len = u32_at(self.bytes, 4)? as usize;
@@ -1064,40 +910,6 @@ mod tests {
     extern crate std;
 
     #[test]
-    fn services_round_trip_and_reject_what_they_cannot_be() {
-        for s in [
-            Services {
-                scmi_core: 0,
-                scmi_priority: 6,
-                relay: None,
-            },
-            Services {
-                scmi_core: 1,
-                scmi_priority: 7,
-                relay: Some((RelayLine::IoBank1, 0)),
-            },
-        ] {
-            assert_eq!(Services::parse(&s.encode()), Ok(s));
-        }
-        assert!(Services::parse(&[1, 0, 0, 6, 0, 0, 0]).is_err());
-        assert!(Services::parse(&[1, 0, 0, 6, 0, 0, 0, 0, 0]).is_err());
-        for bad in [
-            [2, 0, 0, 6, 0, 0, 0, 0],
-            [1, 1, 0, 6, 0, 0, 0, 0],
-            [1, 0, 2, 6, 0, 0, 0, 0],
-            [1, 0, 0, 5, 0, 0, 0, 0],
-            [1, 0, 1, 6, 0, 0, 0, 0],
-            [1, 0, 0, 6, 1, 0, 0, 0],
-            [1, 0, 1, 6, 2, 0, 0, 0],
-            [1, 0, 1, 6, 1, 1, 0, 0],
-            [1, 0, 1, 6, 1, 31, 0, 0],
-            [1, 0, 1, 6, 1, 32, 0, 0],
-            [1, 0, 0, 6, 0, 0, 0, 1],
-        ] {
-            assert!(Services::parse(&bad).is_err(), "{bad:?}");
-        }
-    }
-    #[test]
     fn an_rpc_record_must_hold_one_name() {
         let rpc = |flags, value: &'static [u8]| Record {
             kind: RPC,
@@ -1140,7 +952,7 @@ mod tests {
         let mut v = std::vec![1, 1, 1, 0, 1, 0, 1, 1];
         v.extend(65536u32.to_le_bytes());
         v.extend(ddr_len.to_le_bytes());
-        v.extend(0xc0u16.to_le_bytes());
+        v.extend(0x200u16.to_le_bytes());
         v.extend(128u16.to_le_bytes());
         v.extend(4u32.to_le_bytes());
         v.extend(depth.to_le_bytes());
@@ -1159,7 +971,7 @@ mod tests {
         };
         let mut v = good.encode();
         assert_eq!(LinkWake::parse(&v), Ok(good));
-        v[0] = 2;
+        v[..2].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(LinkWake::parse(&v), Err(Error::WakeAbi { found: 2 }));
         for len in [2, 4, LinkWake::LEN - 1] {
             assert_eq!(
@@ -1168,34 +980,6 @@ mod tests {
                 "{len} bytes"
             );
         }
-    }
-
-    #[test]
-    fn link_round_trips() {
-        let link = Link {
-            cores: [
-                LinkCore {
-                    heartbeat_ms: Some(1000),
-                    ..LinkCore::default()
-                },
-                LinkCore {
-                    doorbell: Some(27),
-                    host_irq_vector: Some(29),
-                    heartbeat_ms: None,
-                },
-            ],
-        };
-        let v = link.encode();
-        assert_eq!(v, [1, 0, 0x40, 0, 0xff, 0, 0xe8, 3, 27, 29, 0, 0]);
-        assert_eq!(Link::parse(&v), Ok(link));
-        assert_eq!(Link::parse(&v).unwrap().cores[0].doorbell, None);
-        let mut bad = v;
-        bad[2] = 0x50;
-        assert_eq!(Link::parse(&bad), Err(Error::Record { kind: LINK }));
-        let mut bad = v;
-        bad[8] = 28;
-        assert_eq!(Link::parse(&bad), Err(Error::Record { kind: LINK }));
-        assert_eq!(Link::parse(&v[..11]), Err(Error::Record { kind: LINK }));
     }
 
     #[test]

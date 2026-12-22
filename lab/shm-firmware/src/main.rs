@@ -62,7 +62,7 @@ fn sample(i: u32) -> Sample {
 
 const ADC_REQUEST: u32 = 0xadc;
 const SPI_REQUEST: u32 = 0x5b1;
-const PROOF_REQUEST: usize = rp1_proto::LINK_START as usize + 0x28;
+const PROOF_REQUEST: usize = rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x28);
 #[inline(always)]
 fn proof_pending() -> u32 {
     unsafe { (PROOF_REQUEST as *const u32).read_volatile() }

@@ -10,7 +10,7 @@ use rp1_rt::{Proc0, Proc1, entry, shared};
 
 rp1_rt::bind!();
 
-const TRIGGER: *mut u32 = (rp1_proto::LINK_START + 0x28) as *mut u32;
+const TRIGGER: *mut u32 = (rp1_proto::LINK_START + rp1_proto::lab::slot(0x28) as u32) as *mut u32;
 const SAMPLES: u32 = 1_000;
 const TIMEOUTS: u32 = 100;
 

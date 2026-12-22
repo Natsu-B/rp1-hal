@@ -1,7 +1,7 @@
 //! Uncached UIO mappings. Only aligned volatile words ever touch Device memory.
 use rp1_proto::{
     self as proto, Message, barrier,
-    note::{LINK, Link, Note, SHM_REGION, ShmArea, ShmKind, ShmRegion, Writer},
+    note::{LINK, LinkV2, Note, SHM_REGION, ShmArea, ShmKind, ShmRegion, Writer},
     shm, uio,
 };
 use sha2::{Digest, Sha256};
@@ -274,7 +274,7 @@ impl Session {
 pub(crate) struct NoteIndex {
     regions: Vec<(String, std::ops::Range<usize>)>,
     rpcs: Vec<String>,
-    doorbells: Option<[Option<u8>; 2]>,
+    doorbells: Option<[proto::note::Route; 2]>,
     heartbeat_ms: Option<[Option<u16>; 2]>,
 }
 
@@ -297,8 +297,8 @@ impl NoteIndex {
                     rpcs.push(proto::note::rpc_name(record.value)?.to_owned());
                 }
                 LINK => {
-                    let link = Link::parse(record.value)?;
-                    doorbells = Some(link.cores.map(|c| c.doorbell));
+                    let link = LinkV2::parse(record)?;
+                    doorbells = Some(link.cores.map(|c| c.route));
                     heartbeat_ms = Some(link.cores.map(|c| c.heartbeat_ms));
                 }
                 _ => {}
@@ -329,12 +329,14 @@ impl NoteIndex {
         let doorbells = self
             .doorbells
             .ok_or(Error::Note(proto::note::Error::Missing { kind: LINK }))?;
-        doorbells[core as usize]
-            // Note::parse refuses an endpoint that needs this doorbell without it.
-            .ok_or(Error::Note(proto::note::Error::Conflict {
+        match doorbells[core as usize] {
+            proto::note::Route::IoBank0 { bit } => Ok(bit),
+            proto::note::Route::None => Err(Error::Note(proto::note::Error::Conflict {
                 kind: SHM_REGION,
                 with: LINK,
-            }))
+            })),
+            _ => Err(Error::Unsupported),
+        }
     }
 }
 
@@ -463,6 +465,10 @@ impl Firmware {
         session: Rc<Session>,
         rpc: bool,
     ) -> Result<RingRx<T>> {
+        let credit_doorbell = (shm::wake::uses_credit(r.notify_irq, r.overwrite, rpc)
+            && credit::enabled(&session))
+        .then(|| self.doorbell(r.core - 1))
+        .transpose()?;
         let inner = unsafe {
             shm::RingRx::attach(
                 map.ptr(),
@@ -484,18 +490,12 @@ impl Firmware {
                     })
                 })
                 .transpose()?,
-            credit: if shm::wake::uses_credit(r.notify_irq, r.overwrite, rpc)
-                && credit::enabled(&session)
-            {
-                let words = unsafe { shm::wake::Words::credit(map.ptr(), ctrl) };
-                Some(credit::Publisher::new(
-                    &session,
-                    words,
-                    self.doorbell(r.core - 1)?,
-                )?)
-            } else {
-                None
-            },
+            credit: credit_doorbell
+                .map(|doorbell| {
+                    let words = unsafe { shm::wake::Words::credit(map.ptr(), ctrl) };
+                    credit::Publisher::new(&session, words, doorbell)
+                })
+                .transpose()?,
             ctrl_offset: offset,
             core: r.core - 1,
             spin: Duration::ZERO,
@@ -526,6 +526,10 @@ impl Firmware {
         rpc: bool,
         direct_rpc: bool,
     ) -> Result<RingTx<T>> {
+        let doorbell = r
+            .notify_irq
+            .then(|| self.doorbell(r.core - 1))
+            .transpose()?;
         let inner = unsafe {
             shm::RingTx::attach(
                 session.link.ptr().add(r.sram_offset as usize),
@@ -536,10 +540,6 @@ impl Firmware {
                 overflow(r.overwrite),
             )
         }?;
-        let doorbell = r
-            .notify_irq
-            .then(|| self.doorbell(r.core - 1))
-            .transpose()?;
         let offset = r.sram_offset as usize;
         let data = unsafe { session.link.ptr().add(offset) };
         let mut tx = RingTx {
@@ -1299,8 +1299,8 @@ mod tests {
         }
     }
     /// Where the rig's rings keep their link-page side (after the status words).
-    const UP_SRAM: usize = 0x100;
-    const DOWN_SRAM: usize = 0x200;
+    const UP_SRAM: usize = 0x200;
+    const DOWN_SRAM: usize = 0x300;
     struct Rig {
         /// Linux's end of an RP1 -> Linux ring of four `u32`, served by proc1.
         rx: RingRx<u32>,
@@ -1449,7 +1449,7 @@ mod tests {
         rpcs: &[&str],
         depth: u32,
     ) -> Vec<u8> {
-        use proto::note::{self, Link, LinkCore};
+        use proto::note::{self, LinkCoreV2, LinkV2};
         let mut records = Vec::new();
         let mut record = |kind: u16, flags: u16, value: &[u8]| {
             records.extend(kind.to_le_bytes());
@@ -1467,16 +1467,37 @@ mod tests {
         record(note::OWNERSHIP, 1, &[0; 4]);
         record(note::CLOCK, 1, &[1, 0, 0, 0, 0]);
         record(note::BOOT, 1, &[0; 65]);
+        record(
+            note::PLATFORM,
+            0,
+            &note::Platform {
+                scmi_core: 0,
+                scmi_priority: 6,
+                wait_alarm: [None; 2],
+            }
+            .encode(),
+        );
+        record(
+            note::SAFETY,
+            0,
+            &note::SafetyRecord { outputs: false }.encode(),
+        );
+        record(note::LAB, 0, &note::Lab.encode());
+        let body = shm::ring_body_size(4, depth as usize).unwrap() as u16;
         let area = ShmArea {
             size: 0x10_0000,
             handoff: proto::HANDOFF,
-            sram_end: proto::LINK_LEN as u16,
+            sram_end: rings.last().map_or(0x200, |(name, _, _)| {
+                0x200
+                    + 0x100 * (rings.len() as u16 - 1)
+                    + if name.ends_with("-up") { 128 } else { body }
+            }),
             phys: proto::SHM_PHYS,
         };
         record(SHM_AREA, 1, &area.encode());
-        let mut cores = doorbells.unwrap_or_default().map(|doorbell| LinkCore {
-            doorbell,
-            ..LinkCore::default()
+        let mut cores = doorbells.unwrap_or_default().map(|doorbell| LinkCoreV2 {
+            route: doorbell.map_or(note::Route::None, |bit| note::Route::IoBank0 { bit }),
+            ..LinkCoreV2::default()
         });
         if !rings.is_empty() {
             let owner = rings
@@ -1493,16 +1514,16 @@ mod tests {
             record(note::LINK_WAKE, 1, &wake.encode());
         }
         if doorbells.is_some() {
-            record(note::LINK, 0, &Link { cores }.encode());
+            record(note::LINK, 0, &LinkV2 { cores }.encode());
         }
-        let body = shm::ring_body_size(4, depth as usize).unwrap() as u16;
+
         for (i, &(name, core, irq)) in rings.iter().enumerate() {
             let up = name.ends_with("-up");
             let direction = if up { 1 } else { 2 };
             let mut v = vec![1, direction, core, irq.into(), 1, 0, 1, 1];
             v.extend((65536 * (i as u32 + 1)).to_le_bytes());
             v.extend(65536u32.to_le_bytes());
-            v.extend((0x100 + 0x100 * i as u16).to_le_bytes());
+            v.extend((0x200 + 0x100 * i as u16).to_le_bytes());
             v.extend((if up { 128 } else { body }).to_le_bytes());
             v.extend(4u32.to_le_bytes());
             v.extend(depth.to_le_bytes());
@@ -1548,6 +1569,40 @@ mod tests {
             session: RefCell::new(session),
             profile: None,
         }
+    }
+
+    #[test]
+    fn unknown_routes_refuse_tx_and_credit_before_attach_stores() {
+        let mut bytes = note(
+            [Some(27), None],
+            &[("down", 1, true), ("return-up", 1, true)],
+        );
+        let parsed = Note::parse(&bytes).unwrap();
+        let offset =
+            |kind| parsed.get(kind).unwrap().value.as_ptr() as usize - bytes.as_ptr() as usize;
+        let (link, wake) = (offset(LINK), offset(proto::note::LINK_WAKE));
+        let caps = proto::wake::LATCHED_WAKE | proto::wake::CREDIT_WAKE;
+        bytes[link + 7] = 2;
+        bytes[wake + 12..wake + 16].copy_from_slice(&caps.to_le_bytes());
+        let crc = proto::note::crc32(&bytes[32..]);
+        bytes[20..24].copy_from_slice(&crc.to_le_bytes());
+        let (session, _peer) = session_with_caps(caps);
+        let fw = firmware(bytes, Some(session.clone()));
+        let tx = fw.region::<u32>("down").unwrap();
+        let rx = fw.region::<u32>("return-up").unwrap();
+        let map = anon(65536);
+        let irq = crate::live::tests::listener_spy();
+        shm::take_store_count();
+        trace::start(None);
+        assert!(matches!(
+            fw.attach_tx::<u32>(tx, map.clone(), session.clone(), false, false),
+            Err(Error::Unsupported)
+        ));
+        assert!(matches!(
+            fw.attach_rx::<u32>(rx, map, session, false),
+            Err(Error::Unsupported)
+        ));
+        crate::live::tests::no_effects(&irq);
     }
 
     #[test]

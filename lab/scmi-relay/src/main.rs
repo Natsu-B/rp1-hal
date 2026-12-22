@@ -29,8 +29,8 @@ use stats::{Batch, Stats};
 
 rp1_rt::bind!();
 
-/// Host command word, in the lab words of the link page (Linux: BAR + 0xc028).
-const COMMAND: *mut u32 = (rp1_proto::LINK_START + 0x28) as *mut u32;
+/// Host command word, in the lab words of the link page (Linux: BAR + 0xfec8).
+const COMMAND: *mut u32 = (rp1_proto::LINK_START + rp1_proto::lab::slot(0x28) as u32) as *mut u32;
 const RUN: u32 = 0x5242_0100;
 const STOP: u32 = 0x5242_0200;
 const HOLD: u32 = 0x5242_0300;

@@ -4,7 +4,7 @@ use rp1_build::{
     overlay, wire,
 };
 use rp1_proto::note::ownership_kind;
-use rp1_proto::note::{ENTRY, LINK, Link, Note, OWNERSHIP};
+use rp1_proto::note::{ENTRY, LINK, LinkV2, Note, OWNERSHIP};
 use std::{fs, path::Path, process::Command};
 
 fn declaration() -> Declaration {
@@ -567,7 +567,7 @@ depth=16
     let r = d.regions().unwrap();
     assert_eq!(r[0].sram_len, 384);
     // Fixed words, status and the startup mailbox precede declared regions.
-    assert_eq!(r[0].sram_offset, 0x100);
+    assert_eq!(r[0].sram_offset, 0x200);
     assert_eq!(r[0].ddr_offset, 65536);
     let a = generate("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap();
     assert!(Note::parse(&a.note).is_ok());
@@ -606,12 +606,12 @@ fn link_record_carries_host_irq_and_heartbeat() {
     let record = note.get(LINK).unwrap();
     // Not critical: loaders that predate it skip it.
     assert_eq!(record.flags, 0);
-    let link = Link::parse(record.value).unwrap();
+    let link = LinkV2::parse(record).unwrap();
     assert_eq!(link.cores[0].heartbeat_ms, Some(250));
     assert_eq!(link.cores[0].host_irq_vector, None);
     assert_eq!(link.cores[1].host_irq_vector, Some(29));
     assert_eq!(link.cores[1].heartbeat_ms, None);
-    assert_eq!([record.value[4], record.value[8]], [0xff, 0xff]);
+    assert_eq!([record.value[7], record.value[23]], [0, 0]);
 }
 #[test]
 fn doorbell_is_in_link_and_claims_its_pin_and_the_irq_bank() {
@@ -619,8 +619,14 @@ fn doorbell_is_in_link_and_claims_its_pin_and_the_irq_bank() {
         toml::from_str("[proc0]\ndoorbell=26\n[proc1]\ngpio=[22]\ngpio_irq=[22]").unwrap();
     let a = generate("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap();
     let note = Note::parse(&a.note).unwrap();
-    let link = Link::parse(note.get(LINK).unwrap().value).unwrap();
-    assert_eq!(link.cores.map(|c| c.doorbell), [Some(26), None]);
+    let link = LinkV2::parse(note.get(LINK).unwrap()).unwrap();
+    assert_eq!(
+        link.cores.map(|c| c.route),
+        [
+            rp1_proto::note::Route::IoBank0 { bit: 26 },
+            rp1_proto::note::Route::None
+        ]
+    );
     let claims = note.get(rp1_proto::note::OWNERSHIP).unwrap().value;
     let claims: Vec<_> = claims[4..].chunks(4).map(|c| (c[0], c[1], c[2])).collect();
     for claim in [
@@ -666,37 +672,37 @@ fn in_tree_declarations_have_stable_notes() {
         (
             "examples/dual-core/Cargo.toml",
             &[][..],
-            "66e8d643dcc5c703d24851543975114f67b13b71f755a629c51f1aae8fbc11f9",
+            "3307d068c9b3ed16e35ee943d633733aa63efdba827394bba0e51cb2bbb39775",
         ),
         (
             "lab/ping-firmware/ping-startup-probes/Cargo.toml",
             &[][..],
-            "754614bdaaaecd4b458feb88b2239e061dce9fe235606f199cc1892f8506b4ea",
+            "545ddd30fa57c9cec8868f9366626042e28ea5cb8126e1f9bafc4d5f9b2f4d90",
         ),
         (
             "lab/ping-firmware/ping-poll/Cargo.toml",
             &[],
-            "83f0af60ecf670889fdfbf2df0c0dd68636165034e92e39df2a2775b30841dcc",
+            "c0305b3e89870b2757b1142cb672261f3817a5b2e76cb08d57ccea94932c51b6",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &[],
-            "223a52b37d098269e45f20d71b36574a7c8cc2250288996c336c1c2c2c33002f",
+            "0106905cbc6af821288b47320f17deb4faf7ce75c0cfe47c1431a4ec13269373",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &["i2c"],
-            "223a52b37d098269e45f20d71b36574a7c8cc2250288996c336c1c2c2c33002f",
+            "0106905cbc6af821288b47320f17deb4faf7ce75c0cfe47c1431a4ec13269373",
         ),
         (
             "lab/shm-firmware/Cargo.toml",
             &["spi", "proc1-wait"],
-            "ccccc81b363d6e02550cd7bda4b82c32997610c991f521dd9f14925c2bfade0e",
+            "78ed77458441bc12ff2d412cc0e7187ddf96b47e938b73c60e564ae8a99b0374",
         ),
         (
             "lab/spi-parity/Cargo.toml",
             &[],
-            "e1d1db4ad6f6c9c2bdf7d0e30a204bcabbf462109c1289855a4049e53ff49218",
+            "6c22965fc9d10feb46ddb696c23ec67abae59261373a30cabca00ca5cf7ed7af",
         ),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -734,6 +740,11 @@ fn in_tree_declarations_have_stable_notes() {
         }
         let hash = d.declaration_hash().unwrap();
         let note = wire::descriptor(&name, &version, &d, hash, [0; 20]).unwrap();
+        assert_eq!(
+            Note::parse(&note).unwrap().lab().is_some(),
+            manifest.starts_with("lab/"),
+            "{manifest}"
+        );
         assert_eq!(
             format!("{:x}", Sha256::digest(wire::elf_note(&note))),
             expected,

@@ -549,7 +549,7 @@ fn named_endpoint_limits() {
     );
 
     let mut d = named(
-        &(0..32)
+        &(0..16)
             .map(|i| PING.replace("ping", &format!("ping{i}")))
             .collect::<String>(),
     );
@@ -570,7 +570,7 @@ fn named_endpoint_limits() {
         .shm
         .remove(0),
     );
-    assert!(d.validate().unwrap_err().to_string().contains("at most 64"));
+    assert!(d.validate().unwrap_err().to_string().contains("at most 32"));
 }
 
 #[test]

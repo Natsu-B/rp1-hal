@@ -4,7 +4,7 @@ use crate::live::{Identity, Scope};
 pub use rp1_proto::status::{CoreState, PcieState, ScmiState};
 use rp1_proto::{
     barrier, link,
-    note::{LINK, Link, Note},
+    note::{LINK, LinkV2, Note},
     status as s,
 };
 use std::{fs, rc::Rc, time::Duration};
@@ -79,7 +79,7 @@ impl Monitor {
             .ok_or(Error::Note(rp1_proto::note::Error::Missing { kind: LINK }))?;
         Ok(Self::from_heartbeats(
             link,
-            Link::parse(record.value)?.cores.map(|c| c.heartbeat_ms),
+            LinkV2::parse(record)?.cores.map(|c| c.heartbeat_ms),
         ))
     }
 
@@ -268,7 +268,7 @@ mod tests {
         assert!(matches!(error, Error::Abi { firmware: 2 }), "{error:?}");
         let error = error.to_string();
         assert!(
-            error.contains("RL v2") && error.contains("reads v3"),
+            error.contains("RL v2") && error.contains("reads v260"),
             "{error}"
         );
     }

@@ -5,6 +5,7 @@ import argparse
 import mmap
 import os
 import struct
+import subprocess
 import time
 from pathlib import Path
 
@@ -25,7 +26,7 @@ def wait_for_marker(window, offset, marker):
         time.sleep(0.00001)
 
 
-def load(window, offset, trigger, summary):
+def load(window, offset, trigger, summary, epoch):
     # These trial indices match the markers in the RP1 fixture. Open the first
     # summary before releasing RP1, so reading can start as soon as it signals.
     probes = [
@@ -40,6 +41,8 @@ def load(window, offset, trigger, summary):
     for label, marker, trial in probes:
         with summary.open("rb") as stream:
             if completed == 0:
+                if struct.unpack_from("<II", window, 0x40) != (epoch, 0x01044C52) or struct.unpack_from("<I", window, 0x40)[0] != epoch:
+                    raise RuntimeError("live firmware changed")
                 struct.pack_into("<I", window, offset, trigger)
             wait_for_marker(window, offset, marker)
             sweep(stream.fileno())
@@ -56,18 +59,18 @@ def load(window, offset, trigger, summary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("address", type=lambda value: int(value, 0))
+    parser.add_argument("slot", choices=["command"])
     parser.add_argument("trigger", type=lambda value: int(value, 0))
     args = parser.parse_args()
-    page_size = mmap.PAGESIZE
-    offset = args.address % page_size
-    if offset % 4:
-        parser.error("trigger address must be word-aligned")
+    start, version, epoch = [int(x, 0) for x in subprocess.check_output(["lab-word", "check"], text=True).split()]
+    if (start, version) != (0x3EC0, 0x104) or not epoch or epoch & 1:
+        parser.error("unexpected lab identity")
+    offset = start + 8
     summary = Path("/sys/kernel/debug/clk/clk_summary")
     memory = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
     try:
-        with mmap.mmap(memory, page_size, offset=args.address - offset) as window:
-            load(window, offset, args.trigger, summary)
+        with mmap.mmap(memory, 0x3F00, offset=0x1F0040C000) as window:
+            load(window, offset, args.trigger, summary, epoch)
     finally:
         os.close(memory)
 

@@ -1,5 +1,5 @@
 //! The resident path of the safety outputs (design §3.9 C-1): in an image whose NOTE declares
-//! safety outputs (SAFETY_OUTPUTS record), the monitor's and the backstop's SysTick handlers, the
+//! safety outputs (SAFETY record), the monitor's and the backstop's SysTick handlers, the
 //! terminal hook `__rp1_safety_end` when it is a function of its own, and every function they
 //! reach by direct branches lie in the resident part.
 //!
@@ -215,7 +215,7 @@ pub fn walk(image: &Image<'_>) -> Walk {
     walk
 }
 
-/// The check `cargo rp1 check` applies: `declared` is the NOTE's SAFETY_OUTPUTS record. Returns how many
+/// The check `cargo rp1 check` applies: `declared` is the NOTE's SAFETY record. Returns how many
 /// functions the walk reached (`None` without safety outputs).
 pub fn check(declared: bool, image: Option<&Image<'_>>) -> Result<Option<usize>> {
     let names = |image: &Image<'_>| image.functions.iter().any(|f| f.name == TERMINAL_HOOK);

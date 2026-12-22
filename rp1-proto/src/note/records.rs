@@ -1,4 +1,4 @@
-//! Wire-4 record values. The wire-3 NOTE reader does not dispatch to these codecs.
+//! Wire-4 record values.
 use super::{Error, LINK, LINK_WAKE, LinkWake, Record};
 use crate::{irq, lab, status};
 

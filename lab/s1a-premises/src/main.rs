@@ -7,11 +7,11 @@
 //!   rows on GPIO12's CTRL / PADS words and shared SRAM words, both directions, phase swept,
 //!   with controls (barrier omitted) and detector rows (program order swapped).
 //!
-//! Linux selects a row group by writing `0x5331_00RR` to link+0x28: 1 = P1 on proc0, 2 = P1 on
+//! Linux selects a row group by writing `0x5331_00RR` to link+0x3ec8: 1 = P1 on proc0, 2 = P1 on
 //! proc1, 3 = P2, 4 = the warm restart (proc1), 255 = end. proc0 clears it, runs the group (or
 //! hands it to proc1), logs its lines on UART0 and writes `0x8000_0000 | flagged << 17 |
 //! completed << 16 | RR` to
-//! link+0x2c. The verifier (`verify.py`) judges the lines, not the reply.
+//! link+0x3ecc. The verifier (`verify.py`) judges the lines, not the reply.
 #![no_std]
 #![no_main]
 
@@ -27,8 +27,8 @@ use rp1_rt::{Proc0, Proc1, entry, interrupt, shared};
 
 rp1_rt::bind!();
 
-const COMMAND: usize = rp1_proto::LINK_START as usize + 0x28;
-const REPLY: usize = rp1_proto::LINK_START as usize + 0x2c;
+const COMMAND: usize = rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x28);
+const REPLY: usize = rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x2c);
 const TAG: u32 = 0x5331_0000;
 const DONE: u32 = 1 << 31;
 

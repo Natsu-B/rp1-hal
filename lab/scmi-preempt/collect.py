@@ -20,12 +20,13 @@ import errno
 import json
 import mmap
 import os
+import subprocess
 import re
 import time
 from pathlib import Path
 
 LINK = 0xC000
-COMMAND, DESCRIPTOR = LINK + 0x28, LINK + 0x2C
+COMMAND, DESCRIPTOR = LINK + 0x3EC8, LINK + 0x3ECC
 SRAM_BASE, SRAM_SIZE = 0x2000_0000, 0x1_0000
 RUN, STOP, FINISH = 0x5350_0100, 0x5350_0200, 0x5350_0300
 RUNNING, STOPPED, DONE = 1, 2, 3
@@ -65,11 +66,24 @@ CLOCK_IDS = {name: i for i, name in enumerate(
     ["uart_apb", "uart", "sys", "slow_sys", "dma", "eth", "eth_tsu", "adc", "pwm0", "pwm1", "audio_out", "i2s"])}
 
 
+CONTROL_DESC = (LINK + 0x3ED4) // 4
+CONTROL = (LINK + 0x200) // 4
+CONTROL_WORDS = 2
+
+
+def checked_epoch():
+    start, version, epoch = map(lambda x: int(x, 0), subprocess.check_output(["lab-word", "check"], text=True).split())
+    if (start, version) != (0x3EC0, 0x104) or not epoch or epoch & 1:
+        raise RuntimeError("unexpected lab identity")
+    return epoch
+
+
 class Fixture:
-    def __init__(self, words):
-        self.words = words  # 32-bit accesses to RP1's shared SRAM
+    def __init__(self, words, link, epoch):
+        self.words, self.link, self.epoch = words, link, epoch
+        self.check_control()
         address = words[DESCRIPTOR // 4]
-        if not SRAM_BASE <= address < SRAM_BASE + SRAM_SIZE:
+        if address % 4 or not SRAM_BASE <= address < SRAM_BASE + LINK:
             raise RuntimeError(f"no fixture descriptor: {address:#x}")
         self.base = (address - SRAM_BASE) // 4
         if (self.word(W_MAGIC), self.word(W_VERSION)) != (MAGIC, VERSION):
@@ -83,24 +97,39 @@ class Fixture:
         self.nonce = self.word(W_NONCE)
 
     def word(self, index):
-        return self.words[self.base + index]
+        return self.words[CONTROL if index == W_STATE else self.base + index]
+
+    def check_control(self):
+        start, length = self.words[CONTROL_DESC], self.words[CONTROL_DESC + 1]
+        if start != 0x200 or length != CONTROL_WORDS * 4:
+            raise RuntimeError("invalid fixture control descriptor")
+
+    def store(self, index, value):
+        if index != COMMAND // 4:
+            self.check_control()
+            if not CONTROL <= index < CONTROL + CONTROL_WORDS:
+                raise RuntimeError("outside fixture controls")
+        e = (LINK + 0x40) // 4
+        if (self.words[e], self.words[e + 1], self.words[e]) != (self.epoch, 0x01044C52, self.epoch):
+            raise RuntimeError("live firmware changed")
+        self.link[index - LINK // 4] = value
 
     def command(self, value):
-        self.words[COMMAND // 4] = value
+        self.store(COMMAND // 4, value)
 
     def pending(self):
-        head, tail = self.words[self.ring], self.words[self.ring + 1]
+        head, tail = self.words[self.ring], self.words[CONTROL + 1]
         return (head - tail) & 0xFFFF_FFFF
 
     def drain(self):
         """Returns the records and frees the ring."""
-        head, tail = self.words[self.ring], self.words[self.ring + 1]
+        head, tail = self.words[self.ring], self.words[CONTROL + 1]
         records = []
         while tail != head:
             slot = self.ring + RING_HEADER + (tail % self.capacity) * self.record_words
             records.append([self.words[slot + i] for i in range(self.record_words)])
             tail = (tail + 1) & 0xFFFF_FFFF
-        self.words[self.ring + 1] = tail
+        self.store(CONTROL + 1, tail)
         return records
 
     def wait(self, state, timeout=10.0):
@@ -112,7 +141,7 @@ class Fixture:
 
     def start(self, mode):
         """Returns once the sampler has taken its first stamp (it then reports RUNNING)."""
-        self.words[self.base + W_STATE] = 0
+        self.store(CONTROL, 0)
         self.command(RUN | mode)
         self.wait(RUNNING)
 
@@ -125,7 +154,7 @@ class Fixture:
         return header, histogram, self.drain(), lost
 
     def finish(self):
-        self.words[self.base + W_STATE] = 0
+        self.store(CONTROL, 0)
         self.command(FINISH)
         self.wait(DONE)
 
@@ -658,13 +687,17 @@ def main():
     args = parse()
     if "config" in args.stimuli and not args.uart:
         args.uart = find_uart1()
+    epoch = checked_epoch()
+    if args.sram != 0x1F00400000:
+        raise RuntimeError("unexpected RP1 SRAM base")
     memory = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
     try:
-        with mmap.mmap(memory, SRAM_SIZE, offset=args.sram) as window:
-            with memoryview(window) as view, view.cast("I") as words:
+        with (mmap.mmap(memory, SRAM_SIZE, prot=mmap.PROT_READ, offset=args.sram) as window,
+              mmap.mmap(memory, 0x3F00, offset=args.sram + LINK) as page):
+            with memoryview(window) as view, view.cast("I") as words, memoryview(page).cast("I") as link:
                 trace = Trace()
                 try:
-                    Campaign(Fixture(words), trace, Stimuli(System(args.dtbo), args.uart), args).run()
+                    Campaign(Fixture(words, link, epoch), trace, Stimuli(System(args.dtbo), args.uart), args).run()
                 finally:
                     trace.close()
     finally:

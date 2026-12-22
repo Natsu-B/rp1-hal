@@ -335,7 +335,7 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
     // 6. RP1: reset into the bootrom, load the image, handoff word, start (PoC sequence).
     let image = elf.image(rp1_proto::SRAM_START, RP1_IMAGE_MAX)?;
     let t = cpu::ms();
-    rp1::boot(&image, entry_pc, entry_sp, &area, aon_pull)?;
+    rp1::boot(&image, entry_pc, entry_sp, &area, parsed.lab(), aon_pull)?;
     log!(
         "RP1 started: {} B over I2C in {} ms",
         image.len(),

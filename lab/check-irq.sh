@@ -55,15 +55,16 @@ finish() {
 echo IRQ_CHECK_BEGIN
 echo "IRQ_CHECK_PROFILE=$profile"
 uname -a
+insmod /bin/uio.ko
+insmod /bin/uio_pdrv_genirq.ko of_id=generic-uio
 # The nonce ties this console to the UART0 lines of the same boot.
-echo IRQ_NONCE=$(busybox devmem 0x1f0040c028 32)
+nonce=$(lab-word read command) || fail nonce
+echo IRQ_NONCE="$nonce"
 dt_disabled I2C1 i2c@74000
 if [ "$profile" = local-i2c ]; then
     finish
     exit $?
 fi
-insmod /bin/uio.ko
-insmod /bin/uio_pdrv_genirq.ko of_id=generic-uio
 L= D=
 for x in /sys/class/uio/uio*; do
     n=$(cat "$x/name")

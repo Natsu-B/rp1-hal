@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Run on Linux as root: select one s1a-premises row group and wait for its reply.
 
-usage: command.py LINK_PA ROW [--timeout SECONDS] [--scmi PATH [--trace-out FILE]]
+usage: command.py ROW [--timeout SECONDS] [--scmi PATH [--trace-out FILE]]
 
-LINK_PA must be RP1's link page as Linux maps it on this board, 0x1f0040c000 (BAR2 + 0xc000).
-Before writing, the script checks the firmware's status ABI word ("RL") in that page, so a
-wrong mapping is refused instead of written. It writes only the lab command word (+0x28) and
-the reply word (+0x2c). ROW is 1 (P1 on proc0), 2 (P1 on proc1), 3 (P2), 4 (warm restart) or
+lab-word checks the NOTE and live identity. Each store checks the epoch and ABI again.
+Only the LAB command and reply slots are writable here. ROW is 1 (P1 on proc0), 2 (P1 on proc1), 3 (P2), 4 (warm restart) or
 255 (end marker).
 
 With --scmi PATH (a clock's debugfs `clk_rate`, one SCMI request per read), the script reads
@@ -27,15 +25,16 @@ read and no error). Neither field is a verdict: verify.py judges the UART0 lines
 import argparse
 import mmap
 import os
+import subprocess
 import sys
 import time
 
-PAGE = 0x1000
+PAGE = 0x3F00
 LINK_PHYS = 0x1F_0040_C000
-# The lab's words in the link page are 0x24..0x3f; the status block starts at 0x40.
-LAB_WORDS = range(0x24, 0x40, 4)
-COMMAND, REPLY = 0x28, 0x2C
-ABI, ABI_TAG = 0x44, 0x4C52  # b"RL" little-endian, the low half of the ABI word.
+# The lab's words in the link page are 0x3ec0..0x3eff; the status block starts at 0x40.
+LAB_WORDS = range(0x3EC0, 0x3F00, 4)
+COMMAND, REPLY = 0x3EC8, 0x3ECC
+ABI, ABI_VALUE = 0x44, 0x0104_4C52
 TAG, DONE = 0x5331_0000, 1 << 31
 ROWS = (1, 2, 3, 4, 255)
 
@@ -48,7 +47,7 @@ def check(link, row, words):
         return "command or reply outside the lab words"
     if row not in ROWS:
         return f"row {row} is not one of {ROWS}"
-    if words[ABI // 4] & 0xFFFF != ABI_TAG:
+    if words[ABI // 4] != ABI_VALUE:
         return f"no status ABI tag at +{ABI:#x}: {words[ABI // 4]:#010x}"
     return None
 
@@ -120,9 +119,11 @@ class Trace:
         os.rmdir(self.dir)
 
 
-def run(words, row, timeout, scmi):
-    words[REPLY // 4] = 0
-    words[COMMAND // 4] = TAG | row
+def run(words, row, timeout, epoch, scmi):
+    for slot, value in ((REPLY, 0), (COMMAND, TAG | row)):
+        if (words[16], words[17], words[16]) != (epoch, ABI_VALUE, epoch):
+            raise RuntimeError("live firmware changed")
+        words[slot // 4] = value
     end = time.monotonic() + timeout
     while True:
         reply = words[REPLY // 4]
@@ -137,28 +138,28 @@ def run(words, row, timeout, scmi):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("link", type=lambda v: int(v, 0))
     parser.add_argument("row", type=lambda v: int(v, 0))
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--scmi")
     parser.add_argument("--trace-out")
     args = parser.parse_args()
-    if args.link != LINK_PHYS:
-        parser.error(f"link must be {LINK_PHYS:#x}")
+    base, version, epoch = [int(x, 0) for x in subprocess.check_output(["lab-word", "check"], text=True).split()]
+    if (base, version) != (0x3EC0, 0x104) or not epoch or epoch & 1:
+        parser.error("unexpected lab identity")
     scmi = Scmi(args.scmi, args.row) if args.scmi else None
     trace = Trace(args.row) if args.scmi and args.trace_out else None
     memory = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
     try:
-        with mmap.mmap(memory, PAGE, offset=args.link) as window:
+        with mmap.mmap(memory, PAGE, offset=LINK_PHYS) as window:
             with memoryview(window) as view, view.cast("I") as words:
-                refused = check(args.link, args.row, words)
+                refused = check(LINK_PHYS, args.row, words)
                 if refused:
                     print(f"S1P_REPLY row={args.row} completed=refused reason={refused!r}")
                     return 3
                 if trace:
                     trace.start()
                 try:
-                    reply = run(words, args.row, args.timeout, scmi)
+                    reply = run(words, args.row, args.timeout, epoch, scmi)
                 finally:
                     if trace:
                         trace.stop(args.trace_out)

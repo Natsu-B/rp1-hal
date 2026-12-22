@@ -21,18 +21,18 @@ image() {
     # shellcheck disable=SC2086 # the checks are words
     cargo rp1 check "$out/$label.elf" --require-source "$head" $checks
 }
-image dual-core dual-core '--require-schema 3 --require-link-wake --budget budgets.toml dual-core'
-image startup-probes ping-startup-probes '--require-schema 3 --require-link-wake'
-image peripherals peripherals '--require-schema 3 --budget budgets.toml peripherals'
+image dual-core dual-core '--require-note-version 0x104 --require-link-wake --budget budgets.toml dual-core'
+image startup-probes ping-startup-probes '--require-note-version 0x104 --require-link-wake'
+image peripherals peripherals '--require-note-version 0x104 --budget budgets.toml peripherals'
 for package; do
     image "$package" "$package" ''
 done
 
 cargo build --locked --release -p rp1boot --target aarch64-unknown-none-softfloat
 llvm-objcopy -O binary "$target/aarch64-unknown-none-softfloat/release/rp1boot" "$out/rp1boot.img"
-cargo build --locked --release --target aarch64-unknown-linux-musl -p linux-ping -p linux-status
+cargo build --locked --release --target aarch64-unknown-linux-musl -p linux-ping -p linux-status -p ping-client
 mkdir "$out/clients"
-install -m755 "$target/aarch64-unknown-linux-musl/release/"{linux-ping,linux-status} "$out/clients/"
+install -m755 "$target/aarch64-unknown-linux-musl/release/"{linux-ping,linux-status,lab-word} "$out/clients/"
 
 cd "$out"
 sha256sum -- *.elf rp1boot.img > IMAGES.sha256

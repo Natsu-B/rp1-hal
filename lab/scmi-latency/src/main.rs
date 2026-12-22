@@ -28,9 +28,18 @@ use vectors::{__rp1_p0_PCIE_OUT, __rp1_p0_PROC_MISC};
 
 rp1_rt::bind!();
 
-/// Host command word and the address of [`SHARED`], in the lab words of the link page.
-const COMMAND: *mut u32 = (rp1_proto::LINK_START + 0x28) as *mut u32;
-const DESCRIPTOR: *mut u32 = (rp1_proto::LINK_START + 0x2c) as *mut u32;
+// Linux writes state and ring tails here. Samples remain in the image.
+const CONTROL: usize = rp1_proto::wire::REGION_START;
+const CONTROL_WORDS: usize = 3;
+fn control(index: usize) -> &'static core::sync::atomic::AtomicU32 {
+    // SAFETY: aligned, dedicated words in this fixture's link page.
+    unsafe { &*((rp1_proto::LINK_START as usize + CONTROL + index * 4) as *const _) }
+}
+
+/// Host command word and the address of [`SHARED`], in the LAB window.
+const COMMAND: *mut u32 = (rp1_proto::LINK_START + rp1_proto::lab::slot(0x28) as u32) as *mut u32;
+const DESCRIPTOR: *mut u32 =
+    (rp1_proto::LINK_START + rp1_proto::lab::slot(0x2c) as u32) as *mut u32;
 const RUN: u32 = 0x534c_0100;
 const STOP: u32 = 0x534c_0200;
 const FINISH: u32 = 0x534c_0300;
@@ -253,7 +262,7 @@ fn batch(sequence: u32, mode: u32, peer: u32) {
     SHARED.edge(word::EDGE_BEGIN, begin);
     let begin = widen(begin.tick);
     ALARMS.store(mode != 0, Relaxed);
-    SHARED.set(word::STATE, shared::RUNNING);
+    control(0).store(shared::RUNNING, core::sync::atomic::Ordering::Relaxed);
     ACTIVE.store(true, Relaxed);
     run_batch();
     ACTIVE.store(false, Relaxed);
@@ -272,7 +281,7 @@ fn batch(sequence: u32, mode: u32, peer: u32) {
     SHARED.set(word::LENGTH_US, length);
     publish_counters();
     unsafe { COMMAND.write_volatile(0) };
-    SHARED.set_release(word::STATE, shared::STOPPED);
+    control(0).store(shared::STOPPED, core::sync::atomic::Ordering::Release);
 }
 
 /// The 64-bit timer value of `tick`, a low word read moments ago. The low words alone wrap
@@ -312,10 +321,17 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
             panic!("platform init failed")
         });
     cycles::init();
+    for index in 0..CONTROL_WORDS {
+        control(index).store(0, core::sync::atomic::Ordering::Relaxed);
+    }
     SHARED.describe();
     let nonce = status_nonce::publish(&sys.report);
     unsafe {
         COMMAND.write_volatile(0);
+        let desc = (rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x34)) as *mut u32;
+        desc.write_volatile(CONTROL as u32);
+        desc.add(1).write_volatile((CONTROL_WORDS * 4) as u32);
+        rp1_proto::barrier();
         DESCRIPTOR.write_volatile(&raw const SHARED as u32);
     }
     rp1_proto::barrier();
@@ -354,7 +370,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     report(0);
     peer::select(peer::REPORT);
     log!("SCMI_LAT_END nonce={nonce:08x} batches={}\n", sequence + 1).unwrap();
-    SHARED.set_release(word::STATE, shared::DONE);
+    control(0).store(shared::DONE, core::sync::atomic::Ordering::Release);
     loop {
         rp1_rt::wait_for_event();
     }

@@ -3,8 +3,9 @@
 Build `spi-parity` with `--features spi1` or `spi3` for DW SSI loopback.
 Proc1 brackets the SPI status transition with read-only MMIO samples.
 `spi-tail` interleaves SPI0, SPI1 and SPI3 in one boot, with IRQ53/57 overlap
-stamps. After Linux reaches multi-user, write `0x54495053` to the 32-bit
-word at `0x1f0040c028` from Linux for the second cohort. After
+stamps. The transcript occupies link offsets [0x1908, 0x3ec0), below the LAB window
+(STATIC). After Linux reaches multi-user, run `lab-word write command 0x54495053`
+for the second cohort. After
 `TAIL_AWAIT_REPEAT`, write `0x52495053` for the 5,000-trial SPI3 repeat.
 
 The [SPI2/SPI5 qualification fixture](../../docs/interrupts.md#4-根拠) uses an
@@ -26,8 +27,8 @@ phase-sweep payloads to check phase coverage. The UART10 transport uses
 `dump.py` with `read32.so` built from `read32.c` for the Linux target.
 
 Drain each marker with `python3 dump.py MARKER` and decode the UART packet
-with `python3 wire.py CAPTURE MARKER` before sending the next trigger. Write the trigger
-word to `0x1f0040c028` from Linux. For the two loaded triggers, run
+with `python3 wire.py CAPTURE MARKER` before sending the next trigger. Send each trigger with
+`lab-word write command VALUE` from Linux. For the two loaded triggers, run
 `clock-load.sh TRIGGER OUTPUT_DIR` to start SCMI tracing before triggering.
 
 | Build | Wait marker | Trigger |

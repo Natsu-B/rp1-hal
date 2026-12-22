@@ -649,16 +649,15 @@ mod tests {
         Ok(d)
     }
 
-    /// The NOTE says whether the declaration has safety outputs (SAFETY_OUTPUTS record, one byte).
+    /// The NOTE says whether the declaration has safety outputs.
     #[test]
     fn the_note_records_the_safety_outputs() {
         let safety = |d: &Declaration| {
             let desc = crate::wire::descriptor("t", "0.1.0", d, [0; 32], [0; 20]).unwrap();
             let note = rp1_proto::note::Note::parse(&desc).unwrap();
-            rp1_proto::note::safety_outputs(
-                note.get(rp1_proto::note::SAFETY_OUTPUTS).unwrap().value,
-            )
-            .unwrap()
+            rp1_proto::note::SafetyRecord::parse(note.get(rp1_proto::note::SAFETY).unwrap())
+                .unwrap()
+                .outputs
         };
         assert!(safety(&declaration(OWNER, SAFETY).unwrap()));
         assert!(!safety(&declaration(OWNER, "").unwrap()));

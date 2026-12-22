@@ -7,7 +7,7 @@ import unittest
 import yaml
 
 CI = Path(__file__).parents[1] / ".github/workflows/ci.yml"
-KEYS = {"package", "bin", "name", "features", "profile", "alarm", "gpio_priority", "schema", "budget", "stack",
+KEYS = {"package", "bin", "name", "features", "profile", "alarm", "gpio_priority", "note_version", "budget", "stack",
         "hot_exits"}
 
 
@@ -34,15 +34,15 @@ class Matrix(unittest.TestCase):
         named = {(row["package"], row.get("name")): row for row in rows(text)}
         self.assertEqual(named["dma-irq-parity", "proc0-recovery"]["features"], "--features proc0,recovery")
 
-    def test_ping_ci_expects_note_three(self):
+    def test_ping_ci_expects_layout_one(self):
         text = CI.read_text()
         workflow = yaml.safe_load(text)
         firmware = workflow["jobs"]["firmware"]
         ping = [row for row in rows(text) if row["package"].startswith("ping-")]
         self.assertTrue({"ping-wake", "ping-poll"} <= {row["package"] for row in ping})
-        self.assertTrue(all(row.get("schema", "3") == "3" for row in ping))
-        schema = next(step for step in firmware["steps"] if step.get("name") == "Check the link NOTE schema")
-        self.assertRegex(schema["run"], r"--require-schema .*3")
+        self.assertTrue(all(row.get("note_version", "0x104") == "0x104" for row in ping))
+        version = next(step for step in firmware["steps"] if step.get("name") == "Check the link NOTE version")
+        self.assertRegex(version["run"], r"--require-note-version 0x104")
 
     def test_the_check_prints_the_size_report(self):
         root = CI.parents[2]

@@ -39,6 +39,11 @@ jobs:
         run: |
           if git grep -nE 'embedded-io.*"0\.6|embedded-hal.*"0\.2' -- '*Cargo.toml'; then exit 1; fi
           if awk '/^name = /{n=$3} /^version = /{print n, $3}' Cargo.lock | grep '^"embedded-io" "0\.6\.'; then exit 1; fi
+      - name: Reject obsolete lab offsets, short mappings and raw link arguments
+        run: |
+          if git grep -niE '0x1f0040c0[23]|LINK_START([[:space:]]+as[[:space:]]+usize)?[[:space:]]*\+[[:space:]]*0x[23]|0x2000_c0[23]' -- lab/; then exit 1; fi
+          if git grep -niE 'LINK_PA([^[:alnum:]_]|$)|usage:.*(link[_-]?(address|phys)|<address>)' -- 'lab/*.sh' 'lab/*.rs'; then exit 1; fi
+          python3 .github/check-lab-words.py
       # Lab entry points that skip a protocol step: only lab manifests may enable test-hooks.
       # A crate defines its own feature, and its unit tests (dev-dependencies) may use it.
       - name: test-hooks only in lab
@@ -219,9 +224,9 @@ jobs:
         run: >-
           cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.bin || matrix.package }}
           --hot-exits ${{ matrix.hot_exits || '0' }}
-      - name: Check the link NOTE schema
+      - name: Check the link NOTE version
         if: matrix.package == 'dual-core' || startsWith(matrix.package, 'ping-') || matrix.package == 'irq-proof' || matrix.package == 'shm-firmware'
-        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} --require-schema 3
+        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} --require-note-version 0x104
       - name: Check the size budget
         if: matrix.budget
         run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.package }} --budget budgets.toml ${{ matrix.budget }}
@@ -279,7 +284,7 @@ jobs:
         if: matrix.package == 'link-wake-fixture' || matrix.package == 'peripherals' || matrix.package == 'dual-core' || matrix.package == 'ping-startup-probes'
         run: RP1BOOT_TEST_ELF="$PWD/target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }}" cargo test --locked -p rp1boot real_firmware_image
 
-  # Wire-3 compatibility against a pinned commit, in both directions: the pinned tree's
+  # Wire-4 refusal tests against a pinned commit, in both directions: the pinned tree's
   # parsers read this tree's artifacts and the reverse, plus the checked-in fixtures. Full
   # history so that the pinned commit is present for the detached worktree.
   wire-compat:

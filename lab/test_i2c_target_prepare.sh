@@ -35,7 +35,7 @@ for pkg in i2c-target i2c-parity peripherals dual-core startup-probes; do
     echo "elf $pkg" > "images/$pkg.elf"
 done
 echo loader > images/rp1boot.img
-echo client | tee images/clients/linux-ping > images/clients/linux-status
+echo client | tee images/clients/linux-ping images/clients/lab-word > images/clients/linux-status
 (cd repo && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm t &&
     git rev-parse HEAD > ../images/SOURCE)
 pin() {

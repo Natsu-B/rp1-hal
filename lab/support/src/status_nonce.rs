@@ -1,8 +1,9 @@
 //! Shared by the standalone PWM and SCMI lab images. The link scratch word is lab-only.
 use rp1_hal::{platform::InitReport, timer::Timer};
 
-// Link page + 0x30. The SCMI lab uses +0x28 and +0x2c for its trigger and ACK.
-pub const WORD: *mut u32 = 0x2000_c030 as *mut u32;
+// Link page + 0x3ed0. The SCMI lab uses +0x3ec8 and +0x3ecc for its trigger and ACK.
+pub const WORD: *mut u32 =
+    (rp1_proto::LINK_START as usize + rp1_proto::lab::slot(0x30)) as *mut u32;
 
 pub fn publish(report: &InitReport) -> u32 {
     let nonce = [

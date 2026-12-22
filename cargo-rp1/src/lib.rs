@@ -42,9 +42,9 @@ pub struct Report {
     pub blocks: BTreeSet<u16>,
     /// The resident part, if the image was linked with its address range.
     pub resident: Option<Resident>,
-    /// The cores of the platform services, from the NOTE's SERVICES record (the declaration's
+    /// The cores of the platform services, from the NOTE's PLATFORM record (the declaration's
     /// `services`), checked against the vector tables. `None` for a note without the record.
-    pub services: Option<note::Services>,
+    pub services: Option<note::Platform>,
     /// Calls that leave ISRAM on every completed iteration of a loop in an ISRAM function or
     /// every entry of an ISRAM handler that returns, and the vector handlers outside ISRAM
     /// ([`hot_exits`]).
@@ -173,7 +173,7 @@ impl Report {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Require {
     pub link_wake: bool,
-    pub schema: Option<u16>,
+    pub note_version: Option<u16>,
     /// Lowercase hex source commit.
     pub source: Option<String>,
     /// The most hot exits of each kind the image may have (`--hot-exits`, `--hot-indirect`,
@@ -186,11 +186,11 @@ impl Require {
         if self.link_wake && !report.link_irq {
             return Err("ELF NOTE must declare IRQ notification for every link ring".into());
         }
-        if let Some(schema) = self.schema
-            && schema != report.note_version
+        if let Some(note_version) = self.note_version
+            && note_version != report.note_version
         {
             let found = report.note_version;
-            return Err(format!("ELF NOTE uses schema {found}, expected {schema}").into());
+            return Err(format!("ELF NOTE uses version {found}, expected {note_version}").into());
         }
         let kinds = report.hot_exits.kinds();
         let over: Vec<String> = self
@@ -259,9 +259,15 @@ pub fn parse_check_args(args: &[std::ffi::OsString]) -> Result<CheckArgs> {
             }
             Some("--allow-boot-disable") if !allow_boot_disable => allow_boot_disable = true,
             Some("--require-link-wake") if !require.link_wake => require.link_wake = true,
-            Some("--require-schema") if require.schema.is_none() => {
-                let schema = it.next().and_then(|schema| schema.to_str());
-                require.schema = Some(schema.ok_or("--require-schema needs a number")?.parse()?);
+            Some("--require-note-version") if require.note_version.is_none() => {
+                let value = it
+                    .next()
+                    .and_then(|value| value.to_str())
+                    .ok_or("--require-note-version needs a number")?;
+                require.note_version = Some(match value.strip_prefix("0x") {
+                    Some(hex) => u16::from_str_radix(hex, 16)?,
+                    None => value.parse()?,
+                });
             }
             Some(option)
                 if hot_exits::Limits::option(option)
@@ -524,24 +530,20 @@ pub fn check(bytes: &[u8], objdump: &Path) -> Result<Report> {
     })
 }
 
-/// Whether the NOTE declares safety outputs (its SAFETY_OUTPUTS record, which rp1-build writes into
-/// every image). A NOTE without the record comes from an older rp1-build.
+/// Whether the mandatory SAFETY record enables the resident walk.
 fn declared_safety(note: &Note<'_>) -> Result<bool> {
-    let record = note.get(note::SAFETY_OUTPUTS).ok_or(
-        "the NOTE has no SAFETY_OUTPUTS record: the image was built by an rp1-build older than this \
-         cargo-rp1; rebuild it with the rp1-build of the same rp1-hal revision",
-    )?;
-    note::safety_outputs(record.value).map_err(|e| format!("note parse: {e:?}").into())
+    Ok(note::SafetyRecord::parse(note.get(note::SAFETY).ok_or("missing SAFETY")?)?.outputs)
 }
 
 /// `services scmi=proc1 declared_priority=6 relay=io_bank1.0`: the serving core, the priority
 /// its declaration names and proc0's relay line (`none` when proc0 serves), as `cargo rp1
 /// check` prints them. The vectors are checked against the core and the relay; the priority is
 /// what the NOTE declares, which the image's IPR writes are not checked against.
-pub fn services_line(s: note::Services) -> String {
-    let relay = match s.relay {
-        None => "none".to_string(),
-        Some((note::RelayLine::IoBank1, bit)) => format!("io_bank1.{bit}"),
+pub fn services_line(s: note::Platform) -> String {
+    let relay = if s.scmi_core == 1 {
+        "io_bank1.0"
+    } else {
+        "none"
     };
     format!(
         "services scmi=proc{} declared_priority={} relay={relay}",
@@ -816,8 +818,8 @@ fn mapping_symbols(file: &object::File<'_>) -> hot_exits::Mapping {
 const VECTOR_SECTION_BYTES: usize = 512 + 80 * 4;
 
 /// Validate all 64 external IRQ vectors on each core, including reserved slots, and the SCMI
-/// vectors against the declared serving core. Returns the NOTE's SERVICES record.
-fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<Option<note::Services>> {
+/// vectors against the declared serving core. Returns the NOTE's PLATFORM record.
+fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<Option<note::Platform>> {
     let vectors = file.section_by_name(".vectors").ok_or("missing vectors")?;
     let data = vectors.data()?;
     if vectors.address() != memory::IMAGE.start || data.len() != VECTOR_SECTION_BYTES {
@@ -830,26 +832,14 @@ fn check_irq_tables(file: &object::File<'_>, note: &Note<'_>) -> Result<Option<n
         .address()
         & !1;
     let services = note
-        .get(note::SERVICES)
-        .map(|record| note::Services::parse(record.value))
+        .get(note::PLATFORM)
+        .map(note::Platform::parse)
         .transpose()?;
     let proc1_scmi = check_platform_vectors(file, data, default, services)?;
     let ownership = note.get(note::OWNERSHIP).unwrap().value;
     let claims = ownership[4..].as_chunks::<4>().0;
-    let wait_alarms = note.get(note::SCMI_WAIT_ALARMS);
-    match (proc1_scmi, wait_alarms) {
-        (Some(_), Some(record)) => {
-            check_scmi_wait_alarms(
-                file,
-                data,
-                default,
-                claims,
-                note::scmi_wait_alarms(record.value)?,
-            )?;
-        }
-        (Some(_), None) => return Err("proc1 SCMI needs the SCMI_WAIT_ALARMS record".into()),
-        (None, Some(_)) => return Err("SCMI_WAIT_ALARMS requires proc1 SCMI".into()),
-        (None, None) => {}
+    if let Some([Some(a), Some(b)]) = services.map(|p| p.wait_alarm) {
+        check_scmi_wait_alarms(file, data, default, claims, [a, b])?;
     }
     if let Some(record) = note.get(note::LINK_WAKE) {
         check_startup_vectors(file, data, default, note::LinkWake::parse(record.value)?)?;
@@ -969,7 +959,7 @@ const PLATFORM_VECTORS: [(usize, &str); 2] =
     [(53, "__rp1_p0_PCIE_OUT"), (57, "__rp1_p0_PROC_MISC")];
 
 /// proc1's IO_BANK1 vector holds proc1's SCMI server (`__rp1_scmi_proc1_server`) exactly when
-/// the declaration names proc1 as the serving core (NOTE SERVICES), and then next to both proc0
+/// the declaration names proc1 as the serving core (NOTE PLATFORM), and then next to both proc0
 /// platform handlers, of which IRQ57 is the relay to it, in ISRAM (`#[resident(isram)]`). When
 /// proc0 serves, IRQ57 is the server, in shared SRAM. Returns proc1's server address.
 const PROC1_SCMI_VECTOR: (usize, &str) = (1, "__rp1_scmi_proc1_server");
@@ -978,7 +968,7 @@ fn check_platform_vectors(
     file: &object::File<'_>,
     vectors: &[u8],
     default: u64,
-    services: Option<note::Services>,
+    services: Option<note::Platform>,
 ) -> Result<Option<u64>> {
     let mut installed = [false; 2];
     for (slot, (irq, name)) in installed.iter_mut().zip(PLATFORM_VECTORS) {
@@ -2580,6 +2570,25 @@ mod tests {
     }
 
     #[test]
+    fn required_note_version_accepts_decimal_and_hex() {
+        for number in ["260", "0x104"] {
+            let args = parse_check_args(&[
+                "fw.elf".into(),
+                "--require-note-version".into(),
+                number.into(),
+            ])
+            .unwrap();
+            assert_eq!(args.require.note_version, Some(0x104));
+        }
+        for (flag, value) in [
+            ("--require-schema", "4"),
+            ("--require-note-version", "0x10000"),
+        ] {
+            assert!(parse_check_args(&["fw.elf".into(), flag.into(), value.into()]).is_err());
+        }
+    }
+
+    #[test]
     fn note_requirements_reject_another_image() {
         let report = Report {
             image_bytes: 0,
@@ -2589,7 +2598,7 @@ mod tests {
             link_page_bytes: 0,
             exclusive_instructions: 0,
             link_irq: true,
-            note_version: 3,
+            note_version: 0x104,
             package: "fixture".into(),
             declaration_sha256: [0; 32],
             source: [0xab; 20],
@@ -2598,14 +2607,14 @@ mod tests {
             services: None,
             hot_exits: Default::default(),
         };
-        let require = |schema, source: &str| Require {
-            schema: Some(schema),
+        let require = |note_version, source: &str| Require {
+            note_version: Some(note_version),
             source: Some(source.repeat(20)),
             ..Require::default()
         };
-        assert!(require(3, "ab").check(&report).is_ok());
+        assert!(require(0x104, "ab").check(&report).is_ok());
         assert!(require(2, "ab").check(&report).is_err());
-        assert!(require(3, "ac").check(&report).is_err());
+        assert!(require(0x104, "ac").check(&report).is_err());
         // `--hot-exits`: the most hot exits the image may have; the error lists them.
         let mut report = report;
         report.hot_exits.direct.push(hot_exits::HotExit {
@@ -2682,7 +2691,7 @@ mod tests {
         assert_eq!(bytes(&(down("a", 16) + &down("b", 4))), 384 + 128 + 4 * 16);
         // The second one does not fit below the SCMI shmem and goes behind it.
         let behind_scmi = bytes(&(down("a", 256) + &down("b", 256)));
-        assert_eq!(behind_scmi, 0x18c0 - 0x100 + 128 + 256 * 16);
+        assert_eq!(behind_scmi, 0x18c0 - 0x200 + 128 + 256 * 16);
     }
     #[test]
     fn padding_is_one_short_fill_pattern() {
@@ -3696,14 +3705,14 @@ mod tests {
         assert_eq!(
             error,
             "unsupported RP1 note: the ELF note has type 0x52503102, this reader reads \
-             0x52503103: rebuild the firmware with this tree"
+             0x52503104: rebuild the firmware with this tree"
         );
         let mut old_version = rp1_build::wire::elf_note(&desc);
         old_version[24..26].copy_from_slice(&2u16.to_le_bytes());
         let error = descriptor(&old_version).unwrap_err().to_string();
         assert_eq!(
             error,
-            "unsupported RP1 note: the note descriptor has version 2, this reader reads 3: \
+            "unsupported RP1 note: the note descriptor has version 2, this reader reads 260 (wire 4 layout 1): \
              rebuild the firmware with this tree"
         );
         // An unsupported type with an empty descriptor reports no version.
@@ -3740,7 +3749,7 @@ mod tests {
     #[test]
     fn dma_irq_admits_only_the_declaring_owner() {
         let decl: rp1_build::metadata::Declaration =
-            toml::from_str("schema=3\n[proc0]\ndma={}").unwrap();
+            toml::from_str("schema=4\n[proc0]\ndma={}").unwrap();
         let desc = rp1_build::wire::descriptor("test", "0.1.0", &decl, [0; 32], [0; 20]).unwrap();
         let note = Note::parse(&desc).unwrap();
         for core in 0..2 {
@@ -3824,8 +3833,8 @@ mod tests {
             let mut bytes = irq_elf_with(default, VECTOR_SECTION_BYTES, &symbols);
             let relay_alarms = Note::parse(desc)
                 .ok()
-                .and_then(|n| n.get(note::SCMI_WAIT_ALARMS))
-                .is_some();
+                .and_then(|n| n.get(note::PLATFORM))
+                .is_some_and(|r| r.value[1] == 1);
             for (offset, vector) in [
                 (
                     (16 + 27) * 4,
@@ -3860,6 +3869,24 @@ mod tests {
             .to_string();
         assert!(
             error.contains("proc1 SCMI wait timer ALARM2 IRQ28"),
+            "{error}"
+        );
+        let wrong_owner = rewrite_records(&proc1, |kind, flags, value| {
+            let mut v = value.to_vec();
+            if kind == note::PLATFORM {
+                v.swap(6, 7);
+            }
+            vec![(kind, flags, v)]
+        });
+        let error = check(&wrong_owner, isram, server1, 0x1000_0201)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not owned"), "{error}");
+        let error = check(&proc1, isram, server1, 0x1000_0101)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("must enter __rp1_scmi_wait_p1_alarm2"),
             "{error}"
         );
         for (desc, v57, v1, error) in [
@@ -3906,7 +3933,7 @@ mod tests {
         out
     }
 
-    /// rp1-build writes one SAFETY_OUTPUTS record into every NOTE; a reader that does not know the kind
+    /// rp1-build writes one SAFETY record into every NOTE; a reader that does not know the kind
     /// skips it, and cargo-rp1 refuses a missing, repeated or malformed one.
     #[test]
     fn the_safety_record() {
@@ -3919,7 +3946,7 @@ mod tests {
         assert!(!declared_safety(&Note::parse(&plain).unwrap()).unwrap());
         let with = |value: Vec<u8>| {
             rewrite_records(&plain, |kind, flags, v| {
-                let value = if kind == note::SAFETY_OUTPUTS {
+                let value = if kind == note::SAFETY {
                     value.clone()
                 } else {
                     v.to_vec()
@@ -3927,81 +3954,76 @@ mod tests {
                 vec![(kind, flags, value)]
             })
         };
-        assert!(declared_safety(&Note::parse(&with(vec![1])).unwrap()).unwrap());
+        assert!(
+            declared_safety(
+                &Note::parse(&with(
+                    note::SafetyRecord { outputs: true }.encode().to_vec()
+                ))
+                .unwrap()
+            )
+            .unwrap()
+        );
         // A reader that does not know the kind: a non-critical unknown record is skipped.
         let unknown = rewrite_records(&plain, |kind, flags, v| {
             vec![(
-                if kind == note::SAFETY_OUTPUTS {
-                    0x7e
-                } else {
-                    kind
-                },
+                if kind == note::SAFETY { 0x7e } else { kind },
                 flags,
                 v.to_vec(),
             )]
         });
-        let parsed = Note::parse(&unknown).unwrap();
-        let error = declared_safety(&parsed).unwrap_err().to_string();
-        assert!(
-            error.contains("no SAFETY_OUTPUTS record") && error.contains("rebuild"),
-            "{error}"
+        assert_eq!(
+            Note::parse(&unknown).err(),
+            Some(note::Error::Missing { kind: note::SAFETY })
         );
         // Without the record (an older rp1-build).
         let missing = rewrite_records(&plain, |kind, flags, v| {
-            if kind == note::SAFETY_OUTPUTS {
+            if kind == note::SAFETY {
                 vec![]
             } else {
                 vec![(kind, flags, v.to_vec())]
             }
         });
-        assert!(declared_safety(&Note::parse(&missing).unwrap()).is_err());
+        assert_eq!(
+            Note::parse(&missing).err(),
+            Some(note::Error::Missing { kind: note::SAFETY })
+        );
         // Repeated, wrong length, value above 1, critical.
         let twice = rewrite_records(&plain, |kind, flags, v| {
-            let n = if kind == note::SAFETY_OUTPUTS { 2 } else { 1 };
+            let n = if kind == note::SAFETY { 2 } else { 1 };
             vec![(kind, flags, v.to_vec()); n]
         });
         assert_eq!(
             Note::parse(&twice).err(),
-            Some(note::Error::Duplicate {
-                kind: note::SAFETY_OUTPUTS
-            })
+            Some(note::Error::Duplicate { kind: note::SAFETY })
         );
         for bad in [vec![], vec![0, 0], vec![2]] {
             assert_eq!(
                 Note::parse(&with(bad.clone())).err(),
-                Some(note::Error::Record {
-                    kind: note::SAFETY_OUTPUTS
-                }),
+                Some(note::Error::Record { kind: note::SAFETY }),
                 "{bad:?}"
             );
         }
         let critical = rewrite_records(&plain, |kind, flags, v| {
             vec![(
                 kind,
-                if kind == note::SAFETY_OUTPUTS {
-                    1
-                } else {
-                    flags
-                },
+                if kind == note::SAFETY { 1 } else { flags },
                 v.to_vec(),
             )]
         });
         assert_eq!(
             Note::parse(&critical).err(),
-            Some(note::Error::Record {
-                kind: note::SAFETY_OUTPUTS
-            })
+            Some(note::Error::Record { kind: note::SAFETY })
         );
     }
 
-    /// A descriptor whose SERVICES record is edited by hand, with the CRC made valid again.
+    /// A descriptor whose PLATFORM record is edited by hand, with the CRC made valid again.
     fn edit_services(desc: &[u8], edit: impl FnOnce(&mut u16, &mut [u8])) -> Vec<u8> {
         let mut out = desc.to_vec();
         let mut at = 32;
         loop {
             let kind = u16::from_le_bytes([out[at], out[at + 1]]);
             let len = u32::from_le_bytes(out[at + 4..at + 8].try_into().unwrap()) as usize;
-            if kind == note::SERVICES {
+            if kind == note::PLATFORM {
                 let mut flags = u16::from_le_bytes([out[at + 2], out[at + 3]]);
                 edit(&mut flags, &mut out[at + 8..at + 8 + len]);
                 out[at + 2..at + 4].copy_from_slice(&flags.to_le_bytes());
@@ -4042,7 +4064,7 @@ mod tests {
 
     /// Hand-edited NOTE and ELF combinations that no declaration produces: a wait alarm that
     /// another core also owns, a relay line or bit other than the implemented one, a critical
-    /// SERVICES record, an IRQ57 that is not the
+    /// PLATFORM record, an IRQ57 that is not the
     /// relay itself when proc1 serves, and proc0's two platform slots on other handlers.
     #[test]
     fn scmi_checks_refuse_hand_edited_combinations() {
@@ -4082,8 +4104,8 @@ mod tests {
             let mut bytes = irq_elf_with(default, VECTOR_SECTION_BYTES, &symbols);
             let relay_alarms = Note::parse(desc)
                 .ok()
-                .and_then(|n| n.get(note::SCMI_WAIT_ALARMS))
-                .is_some();
+                .and_then(|n| n.get(note::PLATFORM))
+                .is_some_and(|r| r.value[1] == 1);
             for (offset, vector) in [
                 (
                     (16 + 27) * 4,
@@ -4106,7 +4128,7 @@ mod tests {
         check(&proc1, pcie, relay, server1, relay).unwrap();
         check(&proc0, pcie, sram, default, sram).unwrap();
         check(&proc0, default, default, default, sram).unwrap();
-        let relay_bit = |bit| edit_services(&proc1, |_, v| v[5] = bit);
+        let relay_bit = |bit| edit_services(&proc1, |_, v| v[4] = bit);
         let critical = edit_services(&proc1, |flags, _| *flags = 1);
         let alarm = note::ownership_kind::TIMER_ALARM;
         let also = |claim| add_claim(&proc1, claim);

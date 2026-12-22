@@ -12,7 +12,9 @@ fn descriptor(entries: &[(u8, u16)]) -> Vec<u8> {
     let mut bytes = vec![0; 32];
     fn record(bytes: &mut Vec<u8>, kind: u16, v: &[u8]) {
         bytes.extend(kind.to_le_bytes());
-        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(
+            u16::from(!matches!(kind, note::LINK | note::PLATFORM | note::SAFETY)).to_le_bytes(),
+        );
         bytes.extend((v.len() as u32).to_le_bytes());
         bytes.extend(v);
         while !bytes.len().is_multiple_of(4) {
@@ -34,12 +36,28 @@ fn descriptor(entries: &[(u8, u16)]) -> Vec<u8> {
     let area = note::ShmArea {
         size: 0x10_0000,
         handoff: rp1_proto::HANDOFF,
-        sram_end: rp1_proto::wake::mailbox::END as u16,
+        sram_end: rp1_proto::wire::REGION_START as u16,
         phys: rp1_proto::SHM_PHYS,
     };
     record(&mut bytes, note::SHM_AREA, &area.encode());
+    record(
+        &mut bytes,
+        note::PLATFORM,
+        &note::Platform {
+            scmi_core: 0,
+            scmi_priority: 6,
+            wait_alarm: [None; 2],
+        }
+        .encode(),
+    );
+    record(
+        &mut bytes,
+        note::SAFETY,
+        &note::SafetyRecord { outputs: false }.encode(),
+    );
     bytes[..8].copy_from_slice(note::MAGIC);
-    bytes[8..12].copy_from_slice(&[note::VERSION as u8, 0, 32, 0]);
+    bytes[8..10].copy_from_slice(&note::VERSION.to_le_bytes());
+    bytes[10] = 32;
     let len = bytes.len() as u32;
     bytes[12..16].copy_from_slice(&len.to_le_bytes());
     bytes[24] = 1;
@@ -131,7 +149,7 @@ fn final_dtb_requires_the_matching_note_abi() {
         &mut fdt,
         "/rp1-firmware",
         "rp1,abi",
-        3u32.to_be_bytes().into(),
+        u32::from(note::VERSION).to_be_bytes().into(),
     );
     assert!(!check_abi(&fdt));
 }
@@ -1332,13 +1350,13 @@ fn owned_dma_consumers_are_disabled_and_rp1_dma_is_no_longer_protected() {
 /// A note with link wake (owner proc0, no startup doorbell).
 fn link_wake_note() -> Vec<u8> {
     let mut bytes = descriptor(&[]);
-    let link = note::Link {
+    let link = note::LinkV2 {
         cores: [
-            note::LinkCore {
+            note::LinkCoreV2 {
                 host_irq_vector: Some(rp1_proto::irq::VECTOR as u8),
                 ..Default::default()
             },
-            note::LinkCore::default(),
+            note::LinkCoreV2::default(),
         ],
     };
     let wake = note::LinkWake {
@@ -1352,7 +1370,9 @@ fn link_wake_note() -> Vec<u8> {
         (note::LINK_WAKE, &wake.encode()),
     ] {
         bytes.extend(kind.to_le_bytes());
-        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(
+            u16::from(!matches!(kind, note::LINK | note::PLATFORM | note::SAFETY)).to_le_bytes(),
+        );
         bytes.extend((value.len() as u32).to_le_bytes());
         bytes.extend(value);
         while !bytes.len().is_multiple_of(4) {
@@ -1385,7 +1405,7 @@ fn link_wake_refuses_other_users_of_vector_29() {
             &mut fdt,
             "/rp1-firmware",
             "rp1,abi",
-            3u32.to_be_bytes().into(),
+            u32::from(note::VERSION).to_be_bytes().into(),
         );
         check::final_conflicts(&fdt, &note)
     };

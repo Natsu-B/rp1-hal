@@ -271,8 +271,10 @@ impl fmt::Display for Error {
             }
             Self::Abi { firmware } => write!(
                 f,
-                "the firmware's status words are RL v{firmware}, this rp1-linux reads \
-                 v{ABI_VERSION}: build the firmware and rp1-linux from the same tree"
+                "the firmware's status words are RL v{}, this rp1-linux reads \
+                 v{}: build the firmware and rp1-linux from the same tree",
+                rp1_proto::wire::Version(*firmware),
+                rp1_proto::wire::Version(ABI_VERSION)
             ),
             Self::NoSession => write!(f, "no shared-memory session: call wait_ready first"),
             Self::NoStatus => write!(f, "the RP1 status words are not valid yet"),

@@ -1064,10 +1064,43 @@ class Overlay(unittest.TestCase):
         self.assertEqual(outcome["kernel"], {"of_leak": 1, "probe_fail": 2})
 
 
+def open_fixture(words):
+    class Link:
+        def __setitem__(self, index, value):
+            words[collect.LINK // 4 + index] = value
+
+    return collect.Fixture(words, Link(), 2)
+
+
+def controls(words):
+    words[collect.CONTROL_DESC:collect.CONTROL_DESC + 2] = [0x200, 4 * collect.CONTROL_WORDS]
+    e = (collect.LINK + 0x40) // 4
+    words[e:e + 2] = [2, 0x01044C52]
+
+
 class Layout(unittest.TestCase):
+    def test_only_live_control_words_are_writable(self):
+        words = self.window()[0]
+        fixture = open_fixture(words)
+        snapshot = list(words)
+        for index in (fixture.base, collect.CONTROL - 1, collect.CONTROL + collect.CONTROL_WORDS):
+            with self.assertRaises(RuntimeError):
+                fixture.store(index, 7)
+        self.assertEqual(words, snapshot)
+        for offset, value in [(collect.CONTROL_DESC, 0x100),
+                              (collect.CONTROL_DESC + 1, 0x4000),
+                              ((collect.LINK + 0x40) // 4, 4),
+                              ((collect.LINK + 0x44) // 4, 0x00034C52)]:
+            words[offset] = value
+            with self.assertRaises(RuntimeError):
+                fixture.store(collect.CONTROL + 1, 7)
+            words[offset] = snapshot[offset]
+        self.assertEqual(words, snapshot)
+
     def window(self):
         base = 0x100
         words = [0] * (0x1_0000 // 4)
+        controls(words)
         words[collect.DESCRIPTOR // 4] = collect.SRAM_BASE + 4 * base
         words[base:base + 5] = [collect.MAGIC, collect.VERSION, 40, 4, 14]
         words[base + collect.W_CLASSES], words[base + collect.W_BINS] = 4, 256
@@ -1076,20 +1109,20 @@ class Layout(unittest.TestCase):
 
     def test_drain_wraps(self):
         words, ring = self.window()
-        fixture = collect.Fixture(words)
+        fixture = open_fixture(words)
         self.assertEqual(fixture.nonce, NONCE)
-        words[ring], words[ring + 1] = 1, 0xFFFF_FFFE
+        words[ring], words[collect.CONTROL + 1] = 1, 0xFFFF_FFFE
         for n, slot in enumerate((2, 3, 0)):
             words[ring + 3 + slot * 14] = 100 + n
         self.assertEqual(fixture.pending(), 3)
         self.assertEqual([r[0] for r in fixture.drain()], [100, 101, 102])
-        self.assertEqual(words[ring + 1], 1)
+        self.assertEqual(words[collect.CONTROL + 1], 1)
 
     def test_layout_refused(self):
         words, _ = self.window()
         words[0x101] = 2
         with self.assertRaises(RuntimeError):
-            collect.Fixture(words)
+            open_fixture(words)
 
     def test_layout_matches_firmware(self):
         source = (LAB / "src/main.rs").read_text()

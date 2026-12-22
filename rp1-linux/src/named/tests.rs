@@ -85,8 +85,8 @@ impl Rig {
         );
         let down = anon(65536);
         let up = anon(65536);
-        fw.session().unwrap().link.write(0x100 + shm::HEAD, index);
-        fw.session().unwrap().link.write(0x200 + shm::TAIL, index);
+        fw.session().unwrap().link.write(0x200 + shm::HEAD, index);
+        fw.session().unwrap().link.write(0x300 + shm::TAIL, index);
         down.write(shm::TAIL, index);
         up.write(shm::HEAD, index);
         Self { fw, down, up }
@@ -232,8 +232,8 @@ mod direct {
         os::unix::net::UnixStream,
     };
 
-    const DOWN: usize = 0x100;
-    const UP: usize = 0x200;
+    const DOWN: usize = 0x200;
+    const UP: usize = 0x300;
     const DOORBELL: usize = 0x2114;
     const BUDGET: Duration = Duration::from_millis(30);
 

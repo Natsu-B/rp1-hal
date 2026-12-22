@@ -13,11 +13,11 @@ use rp1_rt::{Proc0, Proc1, entry, interrupt, status, wait_for_event};
 
 rp1_rt::bind!();
 
-const COMMAND: [usize; 2] = [0x24, 0x28];
-const VECTOR_STATUS: usize = 0x2c;
+const COMMAND: [usize; 2] = [rp1_proto::lab::slot(0x24), rp1_proto::lab::slot(0x28)];
+const VECTOR_STATUS: usize = rp1_proto::lab::slot(0x2c);
 /// proc1's completion word: the command word's sequence (bits 8..32) and what proc1 did
 /// (bits 0..8, `Outcome`), written after the pulse attempt and before a stop parks.
-const PROC1_COMPLETION: usize = 0x34;
+const PROC1_COMPLETION: usize = rp1_proto::lab::slot(0x34);
 /// The command number is the low byte of a command word; the host may put a sequence above it.
 const COMMAND_MASK: u32 = 0xff;
 

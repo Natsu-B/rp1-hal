@@ -118,41 +118,38 @@ pub(crate) fn descriptor_with_layout(
     v = vec![0; 64];
     string(&mut v, "linux_2712.img")?;
     tlv(&mut out, BOOT, true, &v);
-    let core = |c: &crate::metadata::Core| LinkCore {
-        doorbell: c.doorbell,
+    let core = |c: &crate::metadata::Core| LinkCoreV2 {
+        route: c.doorbell.map_or(Route::None, |bit| Route::IoBank0 { bit }),
         host_irq_vector: c.host_irq.then_some(rp1_proto::irq::VECTOR as u8),
         heartbeat_ms: c.heartbeat.map(|h| h.period_ms),
     };
-    let link = Link {
+    let link = LinkV2 {
         cores: [core(&d.proc0), core(&d.proc1)],
     };
     tlv(&mut out, LINK, false, &link.encode());
     let scmi_core = d.scmi_core() as u8;
-    let services = rp1_proto::note::Services {
+    let platform = Platform {
         scmi_core,
         scmi_priority: d.scmi_priority(),
-        relay: (scmi_core == 1).then_some((rp1_proto::note::RelayLine::IoBank1, 0)),
+        wait_alarm: if scmi_core == 1 {
+            crate::scmi_wait_alarms(d)?.map(Some)
+        } else {
+            [None; 2]
+        },
     };
+    tlv(&mut out, PLATFORM, false, &platform.encode());
     tlv(
         &mut out,
-        rp1_proto::note::SERVICES,
+        SAFETY,
         false,
-        &services.encode(),
+        &SafetyRecord {
+            outputs: d.safety.is_some(),
+        }
+        .encode(),
     );
-    if d.scmi_core() == 1 {
-        tlv(
-            &mut out,
-            SCMI_WAIT_ALARMS,
-            false,
-            &crate::scmi_wait_alarms(d)?,
-        );
+    if d.lab {
+        tlv(&mut out, LAB, false, &Lab.encode());
     }
-    tlv(
-        &mut out,
-        rp1_proto::note::SAFETY_OUTPUTS,
-        false,
-        &[u8::from(d.safety.is_some())],
-    );
     if let Some(wake) = d.wake_config(shm) {
         tlv(&mut out, LINK_WAKE, true, &wake.encode());
     }

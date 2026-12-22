@@ -11,7 +11,7 @@ const IPR: *const u8 = 0xe000_e400 as *const u8;
 // An SCMI burst can span a whole flush and contain many separate entries.
 const CAPACITY: usize = 64;
 pub(super) const TRIALS: usize = 1_000;
-const TRIGGER: *mut u32 = (rp1_proto::LINK_START + 0x28) as *mut u32;
+const TRIGGER: *mut u32 = (rp1_proto::LINK_START + rp1_proto::lab::slot(0x28) as u32) as *mut u32;
 const START: u32 = u32::from_le_bytes(*b"SPIT");
 
 struct Trace {

@@ -11,7 +11,7 @@ cpu2=$!
 trap 'kill "$cpu1" "$cpu2"; wait "$cpu1" || true; wait "$cpu2" || true' EXIT
 trap 'exit 1' HUP INT TERM
 cat "$summary" > /dev/null
-busybox devmem 0x1f0040c028 32 0x49320002
+"$(dirname "$0")/lab-word" write command 0x49320002
 n=1
 echo CLOCK_LOAD_BEGIN
 while test ! -e /run/i2c-target-load-stop; do

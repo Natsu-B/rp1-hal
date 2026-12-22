@@ -1,6 +1,6 @@
 //! Lab-only ADC proof, run by proc1 (which owns the ADC and gets its Clocks from proc0):
 //! a burst of conversions logged on UART0, at boot and on request
-//! (link+0x28 = [`super::ADC_REQUEST`], reply at link+0x2c = the request on success, all-ones on failure).
+//! (link+0x3ec8 = [`super::ADC_REQUEST`], reply at link+0x3ecc = the request on success, all-ones on failure).
 use crate::rp1;
 use rp1_hal::{
     adc::{Blocking, Error, Input, TEMPERATURE},

@@ -82,11 +82,13 @@ pub struct Declaration {
     /// The delivery fixture needs a host vector without starting shared memory.
     #[serde(skip)]
     pub(crate) delivery_fixture: bool,
+    #[serde(skip)]
+    pub(crate) lab: bool,
 }
 impl Default for Declaration {
     fn default() -> Self {
         Self {
-            schema: 3,
+            schema: 4,
             startup_doorbell: None,
             board: "rpi-cm5".into(),
             clock: Clock::default(),
@@ -101,6 +103,7 @@ impl Default for Declaration {
             safety: None,
             types: BTreeMap::new(),
             delivery_fixture: false,
+            lab: false,
         }
     }
 }
@@ -123,11 +126,11 @@ impl Declaration {
 
     fn from_input(input: InputDeclaration) -> Result<Self> {
         match input.schema {
-            None | Some(3) => {}
-            Some(_) => return Err("E0: omit schema or set schema = 3".into()),
+            None | Some(4) => {}
+            Some(_) => return Err("E0: omit schema or set schema = 4".into()),
         }
         Ok(Self {
-            schema: 3,
+            schema: 4,
             startup_doorbell: input.startup_doorbell,
             board: input.board,
             clock: input.clock,
@@ -142,6 +145,7 @@ impl Declaration {
             safety: input.safety,
             types: BTreeMap::new(),
             delivery_fixture: false,
+            lab: false,
         })
     }
 
@@ -693,7 +697,7 @@ pub(crate) struct Endpoint<'a> {
 }
 
 pub const SCMI_OFFSET: usize = 0x17c0; // Existing scmi_linux.dtb shmem at SRAM + 0xd7c0.
-pub const SRAM_ALLOC_START: usize = rp1_proto::wire::REGION_START_STATUS_ONLY;
+pub const SRAM_ALLOC_START: usize = rp1_proto::wire::REGION_START;
 pub const fn align(n: usize, a: usize) -> usize {
     (n + a - 1) & !(a - 1)
 }
@@ -849,7 +853,7 @@ impl Declaration {
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
-        if self.board != "rpi-cm5" || self.schema != 3 {
+        if self.board != "rpi-cm5" || self.schema != 4 {
             return Err("unsupported schema or board".into());
         }
         self.validate_services()?;
@@ -911,8 +915,8 @@ impl Declaration {
             }
             let regions = self.expand_regions(r)?;
             region_count += regions.len();
-            if region_count > 64 {
-                return Err("v0.1 supports at most 64 shm regions".into());
+            if region_count > 32 {
+                return Err("v0.1 supports at most 32 shm regions".into());
             }
             for region in regions {
                 self.validate_region(&region, r.pair() == Some(Pair::Rpc))?;
@@ -1019,10 +1023,11 @@ impl Declaration {
 
     pub(crate) fn shm_layout(&self) -> Result<ShmLayout<'_>> {
         let mut ddr = rp1_proto::shm::HEADER_REGION_SIZE;
-        let sram_start = if self.has_link_wake() {
-            rp1_proto::wire::REGION_START_WAKE
+        let sram_start = SRAM_ALLOC_START;
+        let ceiling = if self.lab {
+            rp1_proto::lab::START
         } else {
-            SRAM_ALLOC_START
+            rp1_proto::LINK_LEN
         };
         let mut sram = sram_start;
         let mut regions = Vec::new();
@@ -1063,10 +1068,7 @@ impl Declaration {
                 if sram < SCMI_OFFSET + 256 && end > SCMI_OFFSET {
                     sram = align(SCMI_OFFSET + 256, 64);
                 }
-                if sram
-                    .checked_add(sram_len)
-                    .is_none_or(|end| end > rp1_proto::LINK_LEN)
-                {
+                if sram.checked_add(sram_len).is_none_or(|end| end > ceiling) {
                     return Err(
                         "link page SRAM budget exceeded (SCMI and ABI reservation excluded)".into(),
                     );
@@ -1078,7 +1080,11 @@ impl Declaration {
                     ty,
                     ddr_offset: u32::try_from(ddr)?,
                     ddr_len: u32::try_from(ddr_len)?,
-                    sram_offset: u16::try_from(sram)?,
+                    sram_offset: if sram_len == 0 {
+                        0
+                    } else {
+                        u16::try_from(sram)?
+                    },
                     sram_len: u16::try_from(sram_len)?,
                 });
                 ddr = ddr.checked_add(ddr_len).ok_or("DDR overflow")?;
@@ -1092,7 +1098,8 @@ impl Declaration {
             size: align(ddr, 0x10_0000) as u32,
             handoff: rp1_proto::HANDOFF,
             sram_end: regions
-                .last()
+                .iter()
+                .rfind(|r| r.sram_len != 0)
                 .map_or(sram_start as u16, |r| r.sram_offset + r.sram_len),
             phys: rp1_proto::SHM_PHYS,
         };

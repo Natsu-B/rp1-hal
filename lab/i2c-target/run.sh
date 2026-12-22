@@ -106,7 +106,8 @@ run_target() {
     once 'I2C_DT_DISABLED=78000' "$log/live-dt.txt"
     once 'I2C_DT_DISABLED=7c000' "$log/live-dt.txt"
     normalize "$u0" '^TARGET_AWAIT phase=0$' 10
-    console 10 'busybox devmem 0x1f0040c028 32 0x49320001' trigger-idle
+    console 20 'if ! grep -qx rp1:link /sys/class/uio/uio*/name 2>/dev/null; then modprobe uio_pdrv_genirq of_id=generic-uio; fi && cat /sys/class/uio/uio*/name' uio
+    console 10 "'$guest/lab-word' write command 0x49320001" trigger-idle
     target_marker '^TARGET_DONE phase=0 requests=[0-9]+$' 250
     normalize "$u0" '^TARGET_AWAIT phase=1$' 10
     console 10 "{ nohup '$guest/clock-load.sh' </dev/null >/run/i2c-target-clock-load.log 2>&1 & }" trigger-load
@@ -205,7 +206,7 @@ finish() {
     fi
     if [[ -f "$campaign/nfs-staged" ]]; then
         if (cd "$nfs" && sha256sum --strict -c "$campaign/NFS.sha256") > "$campaign/nfs-cleanup.txt"; then
-            sudo -n rm -- "$nfs/clock-load.sh" "$nfs/linux-ping" "$nfs/linux-status"
+            sudo -n rm -- "$nfs/clock-load.sh" "$nfs/linux-ping" "$nfs/linux-status" "$nfs/lab-word"
             sudo -n rmdir -- "$nfs" || rc=1
         else
             rc=1

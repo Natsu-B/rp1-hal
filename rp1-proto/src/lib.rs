@@ -27,7 +27,7 @@ pub const DOORBELL_PHYS: u64 = 0x1f_000d_0000;
 pub const HANDOFF: u32 = LINK_START;
 
 /// Fixed words in the first cache line of the link page (shared SRAM 0x2000_c000). 0x24..0x3f
-/// are the lab's; [`status`] follows at 0x40.
+/// are reserved; [`status`] follows at 0x40.
 pub mod link {
     /// Loader writes `HANDOFF_MAGIC`, then the DDR physical address and size of the
     /// shared-memory reservation, over I2C before it starts RP1.

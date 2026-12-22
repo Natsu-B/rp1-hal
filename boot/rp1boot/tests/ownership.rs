@@ -17,7 +17,7 @@ fn descriptor() -> Vec<u8> {
     let mut bytes = vec![0; 32];
     fn record(bytes: &mut Vec<u8>, kind: u16, v: &[u8]) {
         bytes.extend(kind.to_le_bytes());
-        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(u16::from(!matches!(kind, note::PLATFORM | note::SAFETY)).to_le_bytes());
         bytes.extend((v.len() as u32).to_le_bytes());
         bytes.extend(v);
         while !bytes.len().is_multiple_of(4) {
@@ -47,12 +47,28 @@ fn descriptor() -> Vec<u8> {
     let area = note::ShmArea {
         size: 0x10_0000,
         handoff: rp1_proto::HANDOFF,
-        sram_end: rp1_proto::wake::mailbox::END as u16,
+        sram_end: rp1_proto::wire::REGION_START as u16,
         phys: rp1_proto::SHM_PHYS,
     };
     record(&mut bytes, note::SHM_AREA, &area.encode());
+    record(
+        &mut bytes,
+        note::PLATFORM,
+        &note::Platform {
+            scmi_core: 0,
+            scmi_priority: 6,
+            wait_alarm: [None; 2],
+        }
+        .encode(),
+    );
+    record(
+        &mut bytes,
+        note::SAFETY,
+        &note::SafetyRecord { outputs: false }.encode(),
+    );
     bytes[..8].copy_from_slice(note::MAGIC);
-    bytes[8..12].copy_from_slice(&[note::VERSION as u8, 0, 32, 0]);
+    bytes[8..10].copy_from_slice(&note::VERSION.to_le_bytes());
+    bytes[10] = 32;
     let len = bytes.len() as u32;
     bytes[12..16].copy_from_slice(&len.to_le_bytes());
     bytes[24] = 1;
@@ -362,5 +378,58 @@ fn refused(o: Ownership) -> (Vec<String>, String) {
     match o {
         Ownership::Refused { lines, reason } => (lines, reason),
         o => panic!("expected refusal, got {o:?}"),
+    }
+}
+
+#[path = "../src/hw/rp1/start.rs"]
+mod start;
+
+#[test]
+fn lab_clear_precedes_start_and_propagates_failure() {
+    let bytes = descriptor();
+    let area = note::Note::parse(&bytes).unwrap().shm_area();
+    let first = area.handoff + 0x3ec0;
+    for (lab, fail) in [
+        (None, false),
+        (Some(note::Lab), false),
+        (Some(note::Lab), true),
+    ] {
+        let mut writes = Vec::new();
+        let logged = std::cell::Cell::new(false);
+        let result = start::handoff_and_start(
+            &area,
+            lab,
+            0x20000400,
+            0x10004000,
+            Ok,
+            |addr, value| {
+                if (first..first + 64).contains(&addr) {
+                    assert!(logged.get());
+                    if fail && addr == first + 12 {
+                        return Err(addr);
+                    }
+                }
+                writes.push((addr, value));
+                Ok(())
+            },
+            |words| {
+                assert_eq!(*words, core::array::from_fn(|i| first + i as u32 * 4));
+                logged.set(true);
+            },
+        );
+        assert_eq!(writes[19], (area.handoff, rp1_proto::link::MAGIC));
+        assert_eq!(logged.get(), lab.is_some());
+        if fail {
+            assert_eq!(result, Err(first + 12));
+            assert_eq!(writes.len(), 23);
+        } else {
+            result.unwrap();
+            let n = if lab.is_some() { 16 } else { 0 };
+            assert_eq!(writes.len(), 25 + n);
+            for i in 0..n {
+                assert_eq!(writes[20 + i], (first + 4 * i as u32, 0));
+            }
+            assert_eq!(writes.last(), Some(&(0x40154000, 0x80000000)));
+        }
     }
 }

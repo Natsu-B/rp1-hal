@@ -247,7 +247,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     Ok(pass && pass1)
 }
 
-/// The SCMI serving core the NOTE's SERVICES record names; proc0 without the record.
+/// The SCMI serving core the NOTE's PLATFORM record names; proc0 without the record.
 fn scmi_core(file: &object::File<'_>) -> Result<u8, Box<dyn std::error::Error>> {
     use rp1_proto::note;
     let section = file
@@ -256,9 +256,7 @@ fn scmi_core(file: &object::File<'_>) -> Result<u8, Box<dyn std::error::Error>> 
     let invalid = |e: rp1_proto::note::Error| format!("invalid NOTE: {e}");
     let note =
         note::Note::parse(note::descriptor(section.data()?).map_err(invalid)?).map_err(invalid)?;
-    let services = note
-        .get(note::SERVICES)
-        .map(|r| note::Services::parse(r.value));
+    let services = note.get(note::PLATFORM).map(note::Platform::parse);
     Ok(services
         .transpose()
         .map_err(invalid)?

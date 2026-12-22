@@ -58,30 +58,30 @@ for path in $(find /sys/firmware/devicetree/base -name i2c@74000); do
 done
 # Request 1 = the full I2C proof (lab/shm-firmware/src/i2c_proof.rs); the reply word is the
 # request on success, 0xffffffff on failure, 0 while pending.
-busybox devmem 0x1f0040c02c 32 0
-busybox devmem 0x1f0040c028 32 1
+lab-word write reply 0 || { fail lab-word; exit 1; }
+lab-word write command 1 || { fail lab-word; exit 1; }
 reply=0
 i=0
 while [ $i -lt 20 ]; do
     sleep 1
-    reply=$(busybox devmem 0x1f0040c02c 32)
+    reply=$(lab-word read reply) || { fail lab-word; exit 1; }
     [ $((reply)) -ne 0 ] && break
     i=$((i + 1))
 done
 echo I2C_REPLY=$reply
 [ $((reply)) -eq 1 ] || fail i2c_reply
 echo I2C_LINUX_DONE
-# request REQ: write it to link+0x28 (reply cleared first), poll link+0x2c up to 20 s and
+# request REQ: write it to link+0x3ec8 (reply cleared first), poll link+0x3ecc up to 20 s and
 # print the reply. Each runs only after the ping and SHM steps have finished: the
 # proc1 ADC / SPI bursts block its ping and command handling for tens of ms.
 request() {
-    busybox devmem 0x1f0040c02c 32 0
-    busybox devmem 0x1f0040c028 32 "$1"
+    lab-word write reply 0 || { fail lab-word; exit 1; }
+    lab-word write command "$1" || { fail lab-word; exit 1; }
     reply=0
     i=0
     while [ $i -lt 20 ]; do
         sleep 1
-        reply=$(busybox devmem 0x1f0040c02c 32)
+        reply=$(lab-word read reply) || { fail lab-word; exit 1; }
         [ $((reply)) -ne 0 ] && break
         i=$((i + 1))
     done

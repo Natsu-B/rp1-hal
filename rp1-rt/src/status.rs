@@ -34,7 +34,7 @@ fn word(offset: usize) -> &'static AtomicU32 {
 }
 #[cfg(not(all(target_arch = "arm", target_os = "none")))]
 fn word(offset: usize) -> &'static AtomicU32 {
-    const WORDS: usize = rp1_proto::wake::mailbox::END / 4;
+    const WORDS: usize = rp1_proto::wire::CLEAR_END / 4 + 1;
     static PAGE: [AtomicU32; WORDS] = [const { AtomicU32::new(0) }; WORDS];
     &PAGE[offset / 4]
 }
@@ -59,21 +59,7 @@ pub fn __core() -> u32 {
 #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
 pub(crate) fn start(core: u32) {
     if core == 0 {
-        #[cfg(test)]
-        let end = rp1_proto::wake::mailbox::END;
-        #[cfg(all(not(test), not(feature = "link-wake")))]
-        let end = s::END;
-        #[cfg(all(not(test), feature = "link-wake"))]
-        let end = {
-            unsafe extern "C" {
-                static __rp1_status_clear_end: u8;
-            }
-            // Use the declared boundary even when Cargo unifies runtime features.
-            (&raw const __rp1_status_clear_end)
-                .addr()
-                .wrapping_sub(rp1_proto::LINK_START as usize)
-        };
-        init_epoch(end);
+        init_epoch();
     }
     CORE.store(core, Relaxed);
     field(core, s::STATE).store(CoreState::Running.word(), Relaxed);
@@ -81,12 +67,12 @@ pub(crate) fn start(core: u32) {
 }
 
 #[cfg(any(test, all(target_arch = "arm", target_os = "none")))]
-fn init_epoch(end: usize) {
+fn init_epoch() {
     let old = word(s::EPOCH).load(Relaxed);
     let epoch = s::next_epoch(old, word(s::ABI).load(Relaxed) == s::ABI_VALUE);
     word(s::EPOCH).store(epoch - 1, Relaxed);
     barrier();
-    for offset in (s::ABI + 4..end).step_by(4) {
+    for offset in (s::ABI + 4..rp1_proto::wire::CLEAR_END).step_by(4) {
         word(offset).store(0, Relaxed);
     }
     word(s::ABI).store(s::ABI_VALUE, Relaxed);
@@ -579,29 +565,33 @@ mod tests {
     }
 
     #[test]
-    fn status_only_initialization_preserves_following_link_words() {
+    fn status_only_initialization_clears_reserved_words() {
         let _page = PAGE_LOCK.lock().unwrap();
-        word(s::END).store(17, Relaxed);
-        field(1, s::LINE).store(99, Relaxed);
-        init_epoch(s::END);
-        assert_eq!(read(1, s::LINE), 0);
-        assert_eq!(word(s::END).load(Relaxed), 17);
+        for offset in (0x44..=0x200).step_by(4) {
+            word(offset).store(u32::MAX, Relaxed);
+        }
+        init_epoch();
+        assert_eq!(word(0x44).load(Relaxed), 0x0104_4c52);
+        for offset in (0x48..=0x1fc).step_by(4) {
+            assert_eq!(word(offset).load(Relaxed), 0, "offset {offset:#x}");
+        }
+        assert_eq!(word(0x200).load(Relaxed), u32::MAX);
     }
 
     #[test]
-    fn proc0_clears_the_mailbox_before_startup() {
-        use rp1_proto::wake::mailbox;
-
+    fn proc0_clears_the_mailbox_and_reserved_words_before_startup() {
         let _page = PAGE_LOCK.lock().unwrap();
-        for offset in (mailbox::START..mailbox::END).step_by(4) {
-            word(offset).store(u32::MAX, Relaxed);
+        for offset in (0x44..=0x200).step_by(4) {
+            word(offset).store(17, Relaxed);
         }
-        word(mailbox::SEQ).store(1, Relaxed);
-        word(mailbox::ACK).store(1, Relaxed);
         start(0);
-        for offset in (mailbox::START..mailbox::END).step_by(4) {
-            assert_eq!(word(offset).load(Relaxed), 0, "offset {offset:#x}");
+        assert_eq!(word(0x44).load(Relaxed), s::ABI_VALUE);
+        for offset in (0x48..=0x1fc).step_by(4) {
+            if offset != s::BLOCKS[0] + s::STATE {
+                assert_eq!(word(offset).load(Relaxed), 0, "offset {offset:#x}");
+            }
         }
+        assert_eq!(word(0x200).load(Relaxed), 17);
     }
 
     #[test]
