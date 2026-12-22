@@ -3,7 +3,7 @@ $3 == "F" && $6 ~ /^rp1_hal::spi::irq_wait::flush(::<0>)?$/ {
     flushes++
     misplaced += ($4 != ".isram")
 }
-$3 == "F" && $0 ~ /::cancel_failed_flush$/ {
+$3 == "F" && $0 ~ /::cancel_failed_flush(::<.*>)?$/ {
     print
     cancels++
     misplaced += ($4 != ".text.cold")
