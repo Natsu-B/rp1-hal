@@ -1,0 +1,22 @@
+[package]
+name = "gpio-link-scan"
+version.workspace = true
+
+[package.metadata.rp1]
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+[package.metadata.rp1.linux]
+keep = {}
+gpiomem = "disable"
+on_conflict = "disable"
+
+[package.metadata.rp1.proc1]
+gpio = [12, 13, 22, 23]
+gpio_irq = [22, 23]
+timer = ["ALARM1"]
+wait_timer = "ALARM2"
+# Software pend only, as in ping-gpio-link. Never initialize or drive the bus.
+custom_i2c1_handler = true
+i2c1 = { sda = 2, scl = 3 }

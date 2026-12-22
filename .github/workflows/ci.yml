@@ -140,6 +140,7 @@ jobs:
           - { package: safe-outputs-early }
           - { package: edge-observer }
           - { package: gpio-link-scan }
+          - { package: gpio-link-scan, name: edges, features: --features edges, stack: '1' }
           - { package: pwm-loopback }
           - { package: pwm-loopback, name: motor-api, features: --features motor-api }
           - { package: pwm-loopback, name: reload, features: --features reload-test }

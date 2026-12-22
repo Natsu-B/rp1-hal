@@ -10,6 +10,9 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+edges = ["rp1-rt/test-hooks-wfe"]
+
 [dependencies]
 rp1-hal = { path = "../../rp1-hal" }
 rp1-proto = { path = "../../rp1-proto" }

@@ -238,6 +238,13 @@ pub fn wait_for_event() {
     #[cfg(target_arch = "arm")]
     unsafe {
         core::arch::asm!("wfe", options(nostack, preserves_flags));
+        #[cfg(feature = "test-hooks-wfe")]
+        {
+            unsafe extern "Rust" {
+                fn __rp1_after_wfe();
+            }
+            __rp1_after_wfe();
+        }
     }
     #[cfg(not(target_arch = "arm"))]
     core::hint::spin_loop();

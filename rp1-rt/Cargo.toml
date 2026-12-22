@@ -17,6 +17,8 @@ link-wake = []
 # Lab entry points: `status::__record_stop_before_park` (with link-wake). Products and examples
 # never enable it (CI checks the manifests).
 test-hooks = []
+# The lab supplies the return counter. Other Slot and wait users pay nothing.
+test-hooks-wfe = ["test-hooks"]
 # Lab IRQ proof: the outermost Slot mask also calls a firmware-provided timing hook. Separate
 # because the calls grow every Slot user (the ping-wake image no longer fits ISRAM with them).
 test-hooks-slot-timing = ["test-hooks"]
