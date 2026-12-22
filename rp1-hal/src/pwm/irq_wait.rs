@@ -43,7 +43,7 @@ impl From<timer::Error> for WaitError {
 
 /// IRQ-backed reload waits on a running channel, from [`Channel::blocking`].
 pub struct Blocking<'a, const N: u8, const C: u8, const CORE: u8> {
-    channel: &'a mut Channel<N, C, Running, Irq<CORE>>,
+    _channel: &'a mut Channel<N, C, Running, Irq<CORE>>,
     timer: &'a mut WaitTimer,
 }
 
@@ -173,7 +173,7 @@ impl<const N: u8, const C: u8, const CORE: u8> Channel<N, C, Running, Irq<CORE>>
     /// Borrow the channel for reload waits using the block's IRQ, the wait alarm and WFE.
     pub fn blocking<'a>(&'a mut self, timer: &'a mut WaitTimer) -> Blocking<'a, N, C, CORE> {
         Blocking {
-            channel: self,
+            _channel: self,
             timer,
         }
     }
@@ -193,26 +193,32 @@ impl<const N: u8, const C: u8, const CORE: u8> Blocking<'_, N, C, CORE> {
     /// into a single latch. An elapsed deadline returns [`WaitError::Timeout`] before the
     /// reload flag is cleared. A timeout leaves the channel running.
     pub fn wait_reload_until(&mut self, end: Deadline) -> Result<(), WaitError> {
-        let (channel, timer) = (&mut *self.channel, &mut *self.timer);
-        let intr = base(N) + INTR;
-        let mask = RELOAD0 << C;
-        let mut first = true;
-        let probe = |io: &mut Mmio| {
-            if core::mem::take(&mut first) {
-                if let Err(error) = channel.check_clock() {
-                    return Some(Err(WaitError::Clock(error)));
-                }
-                io.write(intr, mask);
-                return None;
+        wait_reload::<N, CORE>(RELOAD0 << C, self.timer, end)
+    }
+}
+
+fn wait_reload<const N: u8, const CORE: u8>(
+    mask: u32,
+    timer: &mut WaitTimer,
+    end: Deadline,
+) -> Result<(), WaitError> {
+    let intr = base(N) + INTR;
+    let mut first = true;
+    let probe = |io: &mut Mmio| {
+        if core::mem::take(&mut first) {
+            if let Err(error) = super::clock_current(io, N) {
+                return Some(Err(WaitError::Clock(error)));
             }
-            (io.read(intr) & mask != 0).then_some(Ok(()))
-        };
-        let limit = Limit::Absolute(end);
-        if CORE == 0 {
-            driver_irq::wait_for(proc0::<N>(), &mut Mmio, timer, limit, mask, probe)
-        } else {
-            driver_irq::wait_for(proc1::<N>(), &mut Mmio, timer, limit, mask, probe)
+            io.write(intr, mask);
+            return None;
         }
+        (io.read(intr) & mask != 0).then_some(Ok(()))
+    };
+    let limit = Limit::Absolute(end);
+    if CORE == 0 {
+        driver_irq::wait_for(proc0::<N>(), &mut Mmio, timer, limit, mask, probe)
+    } else {
+        driver_irq::wait_for(proc1::<N>(), &mut Mmio, timer, limit, mask, probe)
     }
 }
 

@@ -144,6 +144,18 @@ impl<const N: u8, I> Rx<N, I> {
     }
 }
 
+pub(super) fn try_read_sm(sm: u8) -> Option<u32> {
+    (read(FSTAT) & (1 << (sm + 8)) == 0).then(|| read(BASE + 0x24 + usize::from(sm) * 4))
+}
+
+pub(super) fn try_write_sm(sm: u8, word: u32) -> bool {
+    if read(FSTAT) & (1 << (sm + 16)) != 0 {
+        return false;
+    }
+    write_relaxed(BASE + 0x14 + usize::from(sm) * 4, word);
+    true
+}
+
 impl<const N: u8, I> Polling<'_, Tx<N, I>> {
     /// Write one word by an absolute deadline.
     pub fn write_until(&mut self, word: u32, end: Deadline) -> Result<(), WaitError> {

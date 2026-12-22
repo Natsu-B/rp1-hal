@@ -80,27 +80,56 @@ impl From<driver_irq::Error> for WaitError {
 
 type State<const CORE: u8> = CoreState<FifoSource, SlotLine, CORE>;
 
-fn proc0(line: IrqLine) -> &'static State<0> {
-    static ZERO: State<0> = Slot::new(Managed::new(FifoSource::new(IRQ0_INTE)));
-    static ONE: State<0> = Slot::new(Managed::new(FifoSource::new(IRQ1_INTE)));
-    match line {
-        Irq0 => &ZERO,
-        Irq1 => &ONE,
-    }
-}
-
-fn proc1(line: IrqLine) -> &'static State<1> {
-    static ZERO: State<1> = Slot::new(Managed::new(FifoSource::new(IRQ0_INTE)));
-    static ONE: State<1> = Slot::new(Managed::new(FifoSource::new(IRQ1_INTE)));
-    match line {
-        Irq0 => &ZERO,
-        Irq1 => &ONE,
-    }
-}
-
-const fn route<const LINE: u8>() -> IrqLine {
+#[inline(always)]
+fn proc0_line<const LINE: u8>() -> &'static State<0> {
     const { assert!(LINE < 2) };
-    if LINE == 0 { Irq0 } else { Irq1 }
+    if LINE == 0 {
+        static ZERO: State<0> = Slot::new(Managed::new(FifoSource::new(IRQ0_INTE)));
+        &ZERO
+    } else {
+        static ONE: State<0> = Slot::new(Managed::new(FifoSource::new(IRQ1_INTE)));
+        &ONE
+    }
+}
+
+#[inline(always)]
+fn proc1_line<const LINE: u8>() -> &'static State<1> {
+    const { assert!(LINE < 2) };
+    if LINE == 0 {
+        static ZERO: State<1> = Slot::new(Managed::new(FifoSource::new(IRQ0_INTE)));
+        &ZERO
+    } else {
+        static ONE: State<1> = Slot::new(Managed::new(FifoSource::new(IRQ1_INTE)));
+        &ONE
+    }
+}
+
+#[inline(always)]
+fn proc0_for<const LINES: u8>(line: IrqLine) -> &'static State<0> {
+    if LINES == 1 {
+        proc0_line::<0>()
+    } else if LINES == 2 {
+        proc0_line::<1>()
+    } else {
+        match line {
+            Irq0 => proc0_line::<0>(),
+            Irq1 => proc0_line::<1>(),
+        }
+    }
+}
+
+#[inline(always)]
+fn proc1_for<const LINES: u8>(line: IrqLine) -> &'static State<1> {
+    if LINES == 1 {
+        proc1_line::<0>()
+    } else if LINES == 2 {
+        proc1_line::<1>()
+    } else {
+        match line {
+            Irq0 => proc1_line::<0>(),
+            Irq1 => proc1_line::<1>(),
+        }
+    }
 }
 
 /// # Safety
@@ -113,9 +142,9 @@ pub unsafe fn __bind_irq<const LINE: u8, const IRQ: u8, const CORE: u8>(
     const { assert!(IRQ == IRQ0 + LINE) };
     let line = SlotLine::new(binding);
     if CORE == 0 {
-        driver_irq::bind(proc0(route::<LINE>()), line);
+        driver_irq::bind(proc0_line::<LINE>(), line);
     } else {
-        driver_irq::bind(proc1(route::<LINE>()), line);
+        driver_irq::bind(proc1_line::<LINE>(), line);
     }
 }
 
@@ -127,9 +156,9 @@ pub unsafe fn __bind_irq<const LINE: u8, const IRQ: u8, const CORE: u8>(
 pub unsafe fn __on_interrupt<const LINE: u8, const CORE: u8>() -> u32 {
     const { assert!(CORE < 2) };
     if CORE == 0 {
-        driver_irq::on_interrupt(proc0(route::<LINE>()), &mut Mmio)
+        driver_irq::on_interrupt(proc0_line::<LINE>(), &mut Mmio)
     } else {
-        driver_irq::on_interrupt(proc1(route::<LINE>()), &mut Mmio)
+        driver_irq::on_interrupt(proc1_line::<LINE>(), &mut Mmio)
     }
 }
 
@@ -168,13 +197,12 @@ blocking!(Tx);
 impl<const N: u8, const CORE: u8, const LINES: u8> Blocking<'_, Rx<N, Irq<CORE, LINES>>> {
     /// Read one word by an absolute deadline.
     pub fn read_until(&mut self, end: Deadline) -> Result<u32, WaitError> {
-        wait::<CORE, _>(
+        wait_for_line::<CORE, LINES>(
             self.fifo.capacity(),
             self.line,
             self.timer,
             end,
-            1 << N,
-            || self.fifo.read(),
+            FifoOp::Read(N),
         )
     }
 }
@@ -182,34 +210,54 @@ impl<const N: u8, const CORE: u8, const LINES: u8> Blocking<'_, Rx<N, Irq<CORE, 
 impl<const N: u8, const CORE: u8, const LINES: u8> Blocking<'_, Tx<N, Irq<CORE, LINES>>> {
     /// Write one word by an absolute deadline.
     pub fn write_until(&mut self, word: u32, end: Deadline) -> Result<(), WaitError> {
-        wait::<CORE, _>(
+        wait_for_line::<CORE, LINES>(
             self.fifo.capacity(),
             self.line,
             self.timer,
             end,
-            1 << (4 + N),
-            || self.fifo.write(word).then_some(()),
+            FifoOp::Write(N, word),
         )
+        .map(drop)
     }
 }
 
-#[inline]
-fn wait<const CORE: u8, T>(
+enum FifoOp {
+    Read(u8),
+    Write(u8, u32),
+}
+
+#[inline(always)]
+fn wait_for_line<const CORE: u8, const LINES: u8>(
     capacity: u8,
     line: IrqLine,
     timer: &mut WaitTimer,
     end: Deadline,
-    source: u32,
-    mut probe: impl FnMut() -> Option<T>,
-) -> Result<T, WaitError> {
+    op: FifoOp,
+) -> Result<u32, WaitError> {
+    if CORE == 0 {
+        wait_fifo(proc0_for::<LINES>(line), capacity, timer, end, op)
+    } else {
+        wait_fifo(proc1_for::<LINES>(line), capacity, timer, end, op)
+    }
+}
+
+fn wait_fifo<const CORE: u8>(
+    state: &State<CORE>,
+    capacity: u8,
+    timer: &mut WaitTimer,
+    end: Deadline,
+    op: FifoOp,
+) -> Result<u32, WaitError> {
     if capacity == 0 {
         return Err(WaitError::Disabled);
     }
-    let probe = |_: &mut Mmio| probe().map(Ok);
-    let limit = Limit::Absolute(end);
-    if CORE == 0 {
-        driver_irq::wait_for(proc0(line), &mut Mmio, timer, limit, source, probe)
-    } else {
-        driver_irq::wait_for(proc1(line), &mut Mmio, timer, limit, source, probe)
-    }
+    let source = match op {
+        FifoOp::Read(sm) => 1 << sm,
+        FifoOp::Write(sm, _) => 1 << (4 + sm),
+    };
+    let probe = |_: &mut Mmio| match op {
+        FifoOp::Read(sm) => super::fifo::try_read_sm(sm).map(Ok),
+        FifoOp::Write(sm, word) => super::fifo::try_write_sm(sm, word).then_some(Ok(0)),
+    };
+    driver_irq::wait_for(state, &mut Mmio, timer, Limit::Absolute(end), source, probe)
 }
