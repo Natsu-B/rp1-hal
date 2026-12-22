@@ -196,6 +196,10 @@ impl<'a> Elf<'a> {
     }
 }
 
+/// AON GPIO0/1 pull fields (byte offset, first shift) of each BCM2712 stepping.
+pub const AON_PULL_C0: (usize, u32) = (0x18, 20);
+pub const AON_PULL_D0: (usize, u32) = (0x14, 18);
+
 /// Byte offset and first pull shift for AON GPIO0/1 in the firmware DTB.
 /// Prefer the D0 compatible even if the generic one is also listed.
 pub fn aon_i2c_pull(fdt: &rp1_dt::fdt::Fdt) -> Result<(usize, u32)> {
@@ -206,8 +210,8 @@ pub fn aon_i2c_pull(fdt: &rp1_dt::fdt::Fdt) -> Result<(usize, u32)> {
         };
         for compatible in list.split(|&b| b == 0) {
             match compatible {
-                b"brcm,bcm2712d0-aon-pinctrl" => return Ok((0x14, 18)),
-                b"brcm,bcm2712-aon-pinctrl" => pull = Some((0x18, 20)),
+                b"brcm,bcm2712d0-aon-pinctrl" => return Ok(AON_PULL_D0),
+                b"brcm,bcm2712-aon-pinctrl" => pull = Some(AON_PULL_C0),
                 _ => {}
             }
         }

@@ -2,6 +2,9 @@
 
 STATIC
 
+- **STATIC.** rp1boot logs the AON pull layout it selected from the firmware DTB. It does not
+  compare the layout with the chip stepping.
+
 - **STATIC.** `cargo rp1 check --dtb` fails if the DTB has no supported BCM2712 AON pinctrl
   compatible. rp1boot already stops on such a DTB. Host test.
 

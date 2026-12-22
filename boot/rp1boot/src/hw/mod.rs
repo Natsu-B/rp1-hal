@@ -135,6 +135,15 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
     let mut fdt = Fdt::parse(dtb_in)?;
     log!("firmware DTB parsed");
     let aon_pull = rp1boot::aon_i2c_pull(&fdt)?;
+    log!(
+        "I2C3 pulls: AON pinctrl +{:#x} ({} layout)",
+        aon_pull.0,
+        if aon_pull == rp1boot::AON_PULL_D0 {
+            "D0"
+        } else {
+            "C0/C1"
+        }
+    );
     let chosen = fdt.find("/chosen").ok_or("DTB has no /chosen")?;
     if let Some(b) = fdt.find("/chosen/bootloader") {
         log!(
