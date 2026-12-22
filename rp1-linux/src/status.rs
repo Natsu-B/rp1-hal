@@ -69,6 +69,7 @@ impl Monitor {
     /// boot DT's note.
     pub fn open() -> Result<Self> {
         let note = fs::read(NOTE)?;
+        Note::parse(&note)?;
         Self::new(Mapping::link(Access::ReadOnly)?, &note)
     }
     pub(crate) fn new(link: Rc<Mapping>, note: &[u8]) -> Result<Self> {

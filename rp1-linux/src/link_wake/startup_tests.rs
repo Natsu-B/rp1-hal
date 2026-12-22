@@ -434,25 +434,85 @@ fn each_startup_result_has_its_own_error() {
     assert!(matches!(result, Err(Error::Unsupported)), "{result:?}");
 }
 
-/// A startup wait that finds the owner's status block unreadable (all ones: the link is down)
-/// leaves the mailbox ticket alone: no ACK or cancel is written after the disconnect is known.
+/// Even a single unreadable reply word invalidates the ticket before ACK or cancel.
 #[test]
 fn a_link_lost_during_startup_leaves_the_mailbox_ticket_alone() {
+    use crate::tests::trace::{self, Op};
+
+    for (offset, terminal) in [
+        (status::BLOCKS[0] + status::STATE, false),
+        (link::SHM_STATUS, false),
+        (mailbox::RESULT_SEQ, false),
+        (mailbox::ACCEPTED_CAPS, false),
+        (link::SHM_GENERATION, false),
+        (link::SHM_STATUS, true),
+        (mailbox::RESULT_SEQ, true),
+    ] {
+        let page = page();
+        let (listener, _peer) = listener();
+        let at_force = page.clone();
+        crate::notify::fake_doorbell::hook(move || {
+            at_force.write(mailbox::SEQ, 1);
+            ready(&at_force);
+            if terminal {
+                at_force.write(
+                    status::BLOCKS[0] + status::STATE,
+                    status::CoreState::Panicked.word(),
+                );
+            }
+            if offset != link::SHM_STATUS {
+                at_force.write(offset, u32::MAX);
+            }
+        });
+        // Lose only the result status sample, after the peer check has seen Ready.
+        let peer = page.clone();
+        let last_check = if terminal {
+            status::BLOCKS[0] + status::REASON
+        } else {
+            status::BLOCKS[1] + status::STATE
+        };
+        trace::start(Some(Box::new(move |(_, op, at)| {
+            if offset == link::SHM_STATUS && op == Op::Read && peer.read(mailbox::SEQ) == 1 {
+                if at == last_check {
+                    peer.write(offset, u32::MAX);
+                } else if at == offset {
+                    peer.write(offset, link::SHM_READY);
+                }
+            }
+        })));
+        let result = startup(&profile(), &page, &listener);
+        trace::stop();
+        crate::notify::fake_doorbell::clear_hook();
+        assert!(
+            matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))),
+            "{offset:#x} terminal={terminal}: {result:?}"
+        );
+        assert_eq!(page.read(mailbox::WAIT), 1, "cancelled after LinkDown");
+        assert_eq!(page.read(mailbox::ACK), 0);
+    }
+}
+
+#[test]
+fn lost_request_readback_leaves_the_ticket_armed_without_a_kick() {
+    use crate::tests::trace::{self, Op};
+
     let page = page();
     let (listener, _peer) = listener();
-    let profile = profile();
-    let at_force = page.clone();
-    crate::notify::fake_doorbell::hook(move || {
-        at_force.write(status::BLOCKS[0] + status::STATE, u32::MAX);
-    });
-    let result = startup(&profile, &page, &listener);
+    let peer = page.clone();
+    proto::shm::take_store_count();
+    trace::start(Some(Box::new(move |(_, op, at)| {
+        if op == Op::Write && at == link::SHM_REQUEST {
+            peer.write(at, u32::MAX);
+        }
+    })));
+    crate::notify::fake_doorbell::hook(|| panic!("kick after lost request readback"));
+    let result = startup(&profile(), &page, &listener);
+    trace::stop();
     crate::notify::fake_doorbell::clear_hook();
-    assert!(
-        matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))),
-        "{result:?}"
-    );
-    assert_eq!(page.read(mailbox::WAIT), 1, "cancelled after LinkDown");
+    assert!(matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))));
+    assert_eq!(page.read(mailbox::WAIT), 1);
     assert_eq!(page.read(mailbox::ACK), 0);
+    assert_eq!(proto::shm::take_store_count(), 1, "only the arm");
 }
 
 fn lost_without_stores<T>(run: impl FnOnce() -> Result<T>) {

@@ -97,7 +97,7 @@ impl Profile {
         let mut ticket = unsafe { Words::link(page.ptr()).waiter(epoch, live) }
             .map_err(|e| classify_wake_session_error(page, e))?;
         ticket
-            .arm()
+            .arm_with_verified_readback()
             .map_err(|e| classify_wake_session_error(page, e))?;
         let ready = (|| {
             if let Some(ready) = result()? {
@@ -156,7 +156,7 @@ impl Profile {
             barrier();
             page.write(link::SHM_REQUEST, mailbox::REQUEST_OPCODE);
         }
-        let _ = page.read(link::SHM_REQUEST);
+        live::read(page, link::SHM_REQUEST)?;
         barrier();
         Identity::check(page, Scope::Startup, Some(request.epoch))?;
         match page.read(link::SHM_STATUS) {
@@ -174,14 +174,14 @@ impl Profile {
         request: Request,
     ) -> Result<Option<(wake::Session, u32)>> {
         self.startup_peer(page, epoch, request)?;
-        let status = page.read(link::SHM_STATUS);
+        let status = live::read(page, link::SHM_STATUS)?;
         if status == 0 {
             return Ok(None);
         }
         barrier();
-        let seq = page.read(mailbox::RESULT_SEQ);
-        let caps = page.read(mailbox::ACCEPTED_CAPS);
-        let generation = page.read(link::SHM_GENERATION);
+        let seq = live::read(page, mailbox::RESULT_SEQ)?;
+        let caps = live::read(page, mailbox::ACCEPTED_CAPS)?;
+        let generation = live::read(page, link::SHM_GENERATION)?;
         self.startup_peer(page, epoch, request)?;
         if status != link::SHM_READY {
             return Err(rejection(status, seq, request)
@@ -229,8 +229,8 @@ impl Profile {
             other => return other,
         };
         barrier();
-        let status = page.read(link::SHM_STATUS);
-        let seq = page.read(mailbox::RESULT_SEQ);
+        let status = live::read(page, link::SHM_STATUS)?;
+        let seq = live::read(page, mailbox::RESULT_SEQ)?;
         barrier();
         check_epoch(page, epoch)?;
         check_status_epoch(page, epoch)?;
@@ -429,12 +429,12 @@ fn ticket_epoch(
     BootEpoch::new(link.read(mailbox::BOOT_EPOCH))
 }
 
-/// Classify a failed session check or seq readback of a wake ticket: the startup and
+/// Classify a failed session check or readback of a wake ticket: the startup and
 /// terminal mailbox tickets, and the data and credit publishers. The ticket can only report
 /// that it could no longer validate its session (`ticket_epoch` returns `Restarted`, and so
-/// does a seq readback of all ones). A following `SHM_STATUS` read decides: all ones or
-/// `SHM_WINDOW_LOST` is `LinkDown`, anything else keeps `Restarted`. The result therefore
-/// does not depend on which word read first (protocol.md §4.2).
+/// does a verified arm or seq readback of all ones). A following `SHM_STATUS` read decides.
+/// All ones or `SHM_WINDOW_LOST` is `LinkDown`, anything else keeps `Restarted`. The result
+/// therefore does not depend on which word read first (protocol.md §4.2).
 pub(crate) fn classify_wake_session_error(link: &Mapping, error: SessionError) -> Error {
     if matches!(
         link.read(proto::link::SHM_STATUS),
