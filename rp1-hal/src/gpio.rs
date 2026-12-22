@@ -446,6 +446,9 @@ pub(crate) fn pio_release(n: u8) {
     write(CLR + ctrl(n), FUNCSEL_PIO & !FUNCSEL_RIO);
 }
 
+mod edges;
+pub use edges::{Edge, EdgeBlocking, EdgeCell, EdgeError, EdgeEvent, EdgePolling, Edges};
+
 #[cfg(test)]
 mod tests {
     extern crate std;

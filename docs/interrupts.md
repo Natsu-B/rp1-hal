@@ -260,6 +260,52 @@ wait ISR を生成する。他の構成でもアラームは同じコアの raw 
 `custom_uart1_handler = true` などで対応する raw IRQ を選ぶ。
 同期 I/O はマスクされていない thread mode 専用。ISR では `try_*` を使う。
 
+### GPIO の時刻付きエッジ
+
+**STATIC**。同一コアに `gpio = [23]` と `gpio_irq = [23]` を宣言する。
+次の例では WFE 待ち用に `wait_timer = "ALARM2"` も宣言する。
+
+```rust
+use rp1_hal::gpio::{Edge, EdgeCell};
+use rp1_rt::interrupt::Priority;
+
+static Z: EdgeCell<23, 1> = EdgeCell::new();
+
+#[rp1_rt::interrupt(proc1)]
+fn IO_BANK0() {
+    Z.on_interrupt();
+    // 同じ線の他のピンや独自ドアベルも処理する。
+}
+
+// proc1 のスレッド内。以前の raw 要因は線を開く前に停止する。
+let input = p.pins.gpio23.into_input();
+p.irq.IO_BANK0.set_priority(Priority::control::<2>());
+p.irq.IO_BANK0.enable();
+let mut z = Z.start(input, p.irq.gpio23, &p.irq.IO_BANK0, Edge::Both).unwrap();
+let result = z.blocking(&mut p.wait_timer).wait_until(end);
+let (input, irq) = z.free();
+```
+
+バンクを共有する場合、優先度設定とリンクの open は `start` より先に済ませる。
+各セルへ優先順に毎回 1 回ずつ転送する。転送漏れはリンク検査で検出できず、IRQ が
+再入場を続ける恐れがある。`on_interrupt` はこのコアの IRQ0 で 1 件記録した場合だけ
+true を返す。別ピンでは raw API も使える。`start` は割り込みをマスクしていない
+スレッドで呼び、失敗時は `into_parts()` で両トークンを回収する。記録はピンを許可する
+直前のラッチリセットから始まる。`free` と drop はそのピンだけを停止し、未読分を捨てる。
+
+各ピンで最新 8 件を古い順に読む。`EdgeEvent.at` は ISR で読んだ 1 MHz の 64 bit
+時刻（同値もある）、`high` は直後のパッド入力、`cause` は同じ STATUS で選択中の
+ラッチ（`Rising`、`Falling`、両方なら順序不明の `Both`）。短いパルスでは立ち上がりでも
+既に low のことがある。`missed_at_least` は開始時または前回の読出し成功後に追い出した
+件数で、u32::MAX で飽和し、読出し成功時だけ精算する。ハードウェアでの合流や
+リセット時の取りこぼしは数えられない。物理遷移の正確な時刻や位置は保証しない。
+
+`try_wait()` は ISR でも 1 件取得でき、空なら `Try::WouldBlock`、競合なら `EdgeError::Busy`。
+`polling().wait_until(end)` はスピンし、上例の blocking は専用アラームと WFE を使う。
+どちらもマスクなしのスレッドと GPIO ISR が必要。期限切れや i32::MAX µs を超える
+期限は消費前に拒否する。受理後は期限時の最終確認で記録があればそちらを優先するため、
+時刻が期限より後の場合もある。タイムアウト後も記録は続く。
+
 ## 3. 周辺側で開けるもの
 
 | 線 | 周辺側の操作 | 備考 |

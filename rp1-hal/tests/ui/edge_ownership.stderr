@@ -1,0 +1,132 @@
+error[E0308]: mismatched types
+ --> tests/ui/edge_ownership.rs:8:24
+  |
+8 |     let _ = CELL.start(p, irq, bank, Edge::Both);
+  |                  ----- ^ expected `23`, found `22`
+  |                  |
+  |                  arguments to this method are incorrect
+  |
+  = note: expected struct `Pin<23, Input>`
+             found struct `Pin<22, Input>`
+note: method defined here
+ --> src/gpio/edges.rs
+  |
+  |     pub fn start<'b, P: ConfigurablePriority>(
+  |            ^^^^^
+
+error[E0308]: mismatched types
+  --> tests/ui/edge_ownership.rs:12:27
+   |
+12 |     let _ = CELL.start(p, irq, bank, Edge::Both);
+   |                  -----    ^^^ expected `1`, found `0`
+   |                  |
+   |                  arguments to this method are incorrect
+   |
+   = note: expected struct `PinIrq<23, 1>`
+              found struct `PinIrq<23, 0>`
+note: method defined here
+  --> src/gpio/edges.rs
+   |
+   |     pub fn start<'b, P: ConfigurablePriority>(
+   |            ^^^^^
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/edge_ownership.rs:27:18
+   |
+27 |     require_send(&stream);
+   |     ------------ ^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = help: within `Binding<Bank0Irq, 0, 1>`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+   = note: required because it appears within the type `(Cell<()>, Configurable)`
+note: required because it appears within the type `PhantomData<(Cell<()>, Configurable)>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `Line<0>`
+  --> $WORKSPACE/rp1-rt/src/interrupt.rs
+   |
+   | pub struct Line<const IRQ: u8, P: LinePriority = Configurable> {
+   |            ^^^^
+note: required because it appears within the type `Binding<Bank0Irq, 0, 1>`
+  --> $WORKSPACE/rp1-rt/src/interrupt.rs
+   |
+   | pub struct Binding<S, const IRQ: u8, const CORE: u8, P: LinePriority = Configurable> {
+   |            ^^^^^^^
+   = note: required for `&Binding<Bank0Irq, 0, 1>` to implement `Send`
+note: required because it appears within the type `Edges<'_, 23, 1, Configurable>`
+  --> src/gpio/edges.rs
+   |
+   | pub struct Edges<'b, const N: u8, const C: u8, P: ConfigurablePriority> {
+   |            ^^^^^
+note: required by a bound in `require_send`
+  --> tests/ui/edge_ownership.rs:25:24
+   |
+25 |     fn require_send<T: Send>(_: &T) {}
+   |                        ^^^^ required by this bound in `require_send`
+
+error[E0277]: `Cell<()>` cannot be shared between threads safely
+  --> tests/ui/edge_ownership.rs:28:18
+   |
+28 |     require_sync(&stream);
+   |     ------------ ^^^^^^^ `Cell<()>` cannot be shared between threads safely
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = help: within `Edges<'_, 23, 1, Configurable>`, the trait `Sync` is not implemented for `Cell<()>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock`
+note: required because it appears within the type `PhantomData<Cell<()>>`
+  --> $RUST/core/src/marker.rs
+   |
+   | pub struct PhantomData<T: PointeeSized>;
+   |            ^^^^^^^^^^^
+note: required because it appears within the type `PinIrq<23, 1>`
+  --> src/gpio.rs
+   |
+   | pub struct PinIrq<const N: u8, const CORE: u8> {
+   |            ^^^^^^
+   = note: required because it appears within the type `(rp1_hal::gpio::Pin<23, rp1_hal::gpio::Input>, PinIrq<23, 1>)`
+note: required because it appears within the type `Edges<'_, 23, 1, Configurable>`
+  --> src/gpio/edges.rs
+   |
+   | pub struct Edges<'b, const N: u8, const C: u8, P: ConfigurablePriority> {
+   |            ^^^^^
+note: required by a bound in `require_sync`
+  --> tests/ui/edge_ownership.rs:26:24
+   |
+26 |     fn require_sync<T: Sync>(_: &T) {}
+   |                        ^^^^ required by this bound in `require_sync`
+
+error[E0382]: use of moved value: `p`
+  --> tests/ui/edge_ownership.rs:17:24
+   |
+15 | fn exclusive(p: Pin<23, Input>, irq: PinIrq<23, 1>, bank: &mut Bank) {
+   |              - move occurs because `p` has type `rp1_hal::gpio::Pin<23, rp1_hal::gpio::Input>`, which does not implement the `Copy` trait
+16 |     let stream = CELL.start(p, irq, bank, Edge::Both).unwrap();
+   |                             - value moved here
+17 |     let _ = CELL.start(p, irq, bank, Edge::Both);
+   |                        ^ value used here after move
+
+error[E0382]: use of moved value: `irq`
+  --> tests/ui/edge_ownership.rs:17:27
+   |
+15 | fn exclusive(p: Pin<23, Input>, irq: PinIrq<23, 1>, bank: &mut Bank) {
+   |                                 --- move occurs because `irq` has type `PinIrq<23, 1>`, which does not implement the `Copy` trait
+16 |     let stream = CELL.start(p, irq, bank, Edge::Both).unwrap();
+   |                                --- value moved here
+17 |     let _ = CELL.start(p, irq, bank, Edge::Both);
+   |                           ^^^ value used here after move
+
+error[E0502]: cannot borrow `*bank` as mutable because it is also borrowed as immutable
+  --> tests/ui/edge_ownership.rs:18:5
+   |
+16 |     let stream = CELL.start(p, irq, bank, Edge::Both).unwrap();
+   |                                     ---- immutable borrow occurs here
+17 |     let _ = CELL.start(p, irq, bank, Edge::Both);
+18 |     bank.disable();
+   |     ^^^^ mutable borrow occurs here
+19 |     stream.free();
+   |     ------ immutable borrow later used here

@@ -2,6 +2,8 @@
 
 STATIC
 
+- **STATIC.** [GPIO edge events](interrupts.md#gpio-の時刻付きエッジ) retain eight timestamped observations per pin and report evictions on read.
+
 - **STATIC.** On `rp1-linux` poll rings with spin enabled, a waiting `recv` can now report
   `PeerDown::Terminal` before a final message. The next `recv` delivers it, as with
   zero-spin and IRQ waits. Host tests.
