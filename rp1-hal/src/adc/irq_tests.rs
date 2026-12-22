@@ -6,6 +6,39 @@ use crate::{
 use core::cell::RefCell;
 
 #[test]
+fn configured_read_refuses_state_and_context_before_the_timeout() {
+    use crate::test_mmio::{Trace, record};
+
+    let mut wait =
+        unsafe { WaitTimer::__bind(timer::Alarm::<0>::new(), Binding::<_, 26, 0>::new()) };
+    let mut adc = Adc {
+        parts: Parts {
+            _irq: Irq::<ADC, 0>(PhantomData),
+            _not_sync: PhantomData,
+        },
+        clk_hz: 50_000_000,
+        state: State::Idle,
+    };
+    let trace = record(Trace::default(), || {
+        for ticks in [0, u32::MAX] {
+            let config = WaitConfig::new().default_timeout(Duration::from_ticks(ticks));
+            for (state, expected) in [
+                (State::Converting(4), Error::Busy),
+                (State::Recovering, Error::Recovering),
+                // The host cannot enter the wait timer's thread context.
+                (State::Idle, Error::Wait(timer::Error::WrongContext)),
+            ] {
+                adc.state = state;
+                let mut blocking = adc.blocking(&mut wait).with_wait_config(config);
+                assert_eq!(blocking.read(TEMPERATURE), Err(expected));
+                assert_eq!(blocking.read_temperature(), Err(expected));
+            }
+        }
+    });
+    assert!(trace.writes.is_empty());
+}
+
+#[test]
 fn timeout_retires_only_an_idle_clean_conversion_without_reset() {
     for problem in 0..6 {
         let mut io = FakeAdc::default();

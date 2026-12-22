@@ -1158,6 +1158,9 @@ impl<const N: u8, const PIN: u8, I> embedded_io::Read for Polling<'_, Rx<N, PIN,
         if b.is_empty() {
             return Ok(0);
         }
+        if self.0.state.resetting {
+            return Err(Error::Busy);
+        }
         let end = default_end(self.0.state.timeout)?;
         self.read_until(b, end)
     }
@@ -1670,6 +1673,15 @@ mod tests {
         assert_eq!(tx.polling().write_until(&[0x41], elapsed), Err(Error::Busy));
         assert_eq!(tx.polling().flush_until(elapsed), Err(Error::Busy));
         assert_eq!(rx.polling().read_until(&mut [0], elapsed), Err(Error::Busy));
+        for ticks in [0, u32::MAX] {
+            let mut polling = rx.polling();
+            polling.set_read_timeout(MicrosDurationU32::from_ticks(ticks));
+            assert_eq!(embedded_io::Read::read(&mut polling, &mut []), Ok(0));
+            assert_eq!(
+                embedded_io::Read::read(&mut polling, &mut [0]),
+                Err(Error::Busy)
+            );
+        }
         io.reset_assert_stuck = false;
         assert!(Uart::join(tx, rx).try_free_with(&mut io, false).is_ok());
     }

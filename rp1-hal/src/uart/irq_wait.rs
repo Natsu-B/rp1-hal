@@ -312,12 +312,29 @@ impl<const CORE: u8, const N: u8> BlockingTx<'_, N, CORE> {
         )
     }
 
-    fn tx_deadline(&self) -> Result<Deadline, Error> {
-        default_end(
-            self.timeout
-                .unwrap_or(MicrosDurationU32::micros(self.tx.bound_us)),
-        )
+    fn tx_deadline(&mut self) -> Result<Deadline, Error> {
+        let timeout = self
+            .timeout
+            .unwrap_or(MicrosDurationU32::micros(self.tx.bound_us));
+        configured_end::<N, CORE>(self.wait, self.tx.resetting, timeout)
     }
+}
+
+// A refused timeout must not hide a reset or unavailable delivery.
+fn configured_end<const N: u8, const CORE: u8>(
+    wait: &mut WaitTimer,
+    resetting: bool,
+    timeout: MicrosDurationU32,
+) -> Result<Deadline, Error> {
+    if resetting {
+        return Err(Error::Busy);
+    }
+    // Successful deadlines go through these checks in the waiter.
+    default_end(timeout).or_else(|error| {
+        wait.thread_context()?;
+        check_irq::<N, CORE>()?;
+        Err(error)
+    })
 }
 
 fn flush_tail(
@@ -416,7 +433,8 @@ impl<const CORE: u8, const N: u8> embedded_io::Read for BlockingRx<'_, N, CORE> 
         if bytes.is_empty() {
             return Ok(0);
         }
-        let end = default_end(self.timeout.unwrap_or(DEFAULT_READ_TIMEOUT))?;
+        let timeout = self.timeout.unwrap_or(DEFAULT_READ_TIMEOUT);
+        let end = configured_end::<N, CORE>(self.wait, self.rx.resetting, timeout)?;
         self.read_until(bytes, end)
     }
 }
@@ -426,11 +444,13 @@ impl<const CORE: u8, const N: u8> embedded_io::Write for BlockingTx<'_, N, CORE>
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.write_until(bytes, self.tx_deadline()?)
+        let end = self.tx_deadline()?;
+        self.write_until(bytes, end)
     }
 
     fn flush(&mut self) -> Result<(), Error> {
-        self.flush_until(self.tx_deadline()?)
+        let end = self.tx_deadline()?;
+        self.flush_until(end)
     }
 }
 
@@ -611,6 +631,40 @@ mod tests {
         assert_eq!(state.service(&mut io), int::RX);
         assert_eq!(io.mask, 0);
         assert_eq!(state.source, 0);
+    }
+
+    #[test]
+    fn embedded_io_refuses_reset_before_a_configured_timeout() {
+        use embedded_io::{Read, Write};
+        use rp1_rt::interrupt::Binding;
+
+        let mut wait =
+            unsafe { WaitTimer::__bind(timer::Alarm::<0>::new(), Binding::<_, 26, 0>::new()) };
+        let mut tx = TxState {
+            bound_us: 5_000,
+            divisor: 1736,
+            earliest_end: 0,
+            resetting: true,
+        };
+        let rx = RxState {
+            timeout: DEFAULT_READ_TIMEOUT,
+            resetting: true,
+        };
+        for ticks in [0, u32::MAX] {
+            let mut uart = Blocking::<1, 0> {
+                tx: &mut tx,
+                rx: &rx,
+                wait: &mut wait,
+                timeout: None,
+            }
+            .with_timeout(MicrosDurationU32::from_ticks(ticks));
+            assert_eq!(uart.read(&mut []), Ok(0));
+            assert_eq!(uart.write(&[]), Ok(0));
+            assert_eq!(
+                (uart.read(&mut [0]), uart.write(&[1]), uart.flush()),
+                (Err(Error::Busy), Err(Error::Busy), Err(Error::Busy))
+            );
+        }
     }
 
     #[test]

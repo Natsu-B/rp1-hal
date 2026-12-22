@@ -2,6 +2,12 @@
 
 STATIC
 
+- **STATIC.** Fix: UART embedded-io reads (polling and blocking), blocking writes and
+  flushes, and ADC blocking `read` and `read_temperature` report admission errors before
+  a zero or out-of-range configured timeout. These include a UART in reset, a busy or
+  recovering ADC and an unavailable wait IRQ. Empty UART reads and writes still return
+  zero. Host tests.
+
 - **STATIC.** `RingTx::writable_up_to(max)`: free slots capped at `max`, rereading the reader's
   tail only when the cached one shows fewer than `max` free. The link's capped reservations use it.
 

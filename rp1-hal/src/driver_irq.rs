@@ -20,9 +20,10 @@ pub(crate) enum Error {
 
 pub(crate) enum Limit {
     Absolute(Deadline),
-    /// An admitted relative deadline. The first probe may prepare the device
-    /// after expiry. The arm path checks the deadline before launching work.
-    Relative(Deadline),
+    /// Report a configured timeout refusal after state and delivery checks.
+    /// An accepted deadline may expire before preparation, but the arm path
+    /// checks it again before launching work.
+    Relative(Result<Deadline, timer::Error>),
 }
 
 pub(crate) trait Source<I> {
@@ -283,7 +284,7 @@ fn admit(limit: Limit, now: impl FnOnce() -> timer::Instant) -> Result<Deadline,
             end.check(now())?;
             Ok(end)
         }
-        Limit::Relative(end) => Ok(end),
+        Limit::Relative(end) => end,
     }
 }
 

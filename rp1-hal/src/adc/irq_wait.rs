@@ -187,8 +187,7 @@ impl<const CORE: u8> Blocking<'_, CORE> {
 
     /// Convert one sample with the configured timeout.
     pub fn read<C: Channel>(&mut self, _channel: C) -> Result<u16, Error> {
-        let end = Deadline::after_configured_timeout(self.config.timeout_or(TIMEOUT))?;
-        self.read_with(C::SELECT, Limit::Relative(end))
+        self.read_with(C::SELECT, None)
     }
 
     /// Convert one sample by an absolute deadline. An elapsed deadline returns
@@ -196,14 +195,20 @@ impl<const CORE: u8> Blocking<'_, CORE> {
     /// and attempts to discard the sample. Check [`Adc::is_recovering`] to see
     /// whether [`Adc::try_cancel`] still needs to run.
     pub fn read_until<C: Channel>(&mut self, _channel: C, end: Deadline) -> Result<u16, Error> {
-        self.read_with(C::SELECT, Limit::Absolute(end))
+        self.read_with(C::SELECT, Some(end))
     }
 
     // Keep one-shot orchestration out of the interrupt path.
     #[inline(never)]
-    fn read_with(&mut self, channel: u8, limit: Limit) -> Result<u16, Error> {
+    fn read_with(&mut self, channel: u8, end: Option<Deadline>) -> Result<u16, Error> {
         // A conversion in flight or a recovery is refused before the deadline.
         self.adc.state.idle()?;
+        let limit = match end {
+            Some(end) => Limit::Absolute(end),
+            None => Limit::Relative(Deadline::after_configured_timeout(
+                self.config.timeout_or(TIMEOUT),
+            )),
+        };
         let mut io = WaitIo {
             regs: Mmio,
             request: Some((&mut self.adc.state, channel)),
