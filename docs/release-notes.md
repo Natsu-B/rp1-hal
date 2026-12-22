@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** On `rp1-linux` poll rings with spin enabled, a waiting `recv` can now report
+  `PeerDown::Terminal` before a final message. The next `recv` delivers it, as with
+  zero-spin and IRQ waits. Host tests.
+
 - **Breaking. STATIC.** Wire 4 layout 1 replaces NOTE schema 3. Rebuild the firmware, the
   loader, the Linux clients and the guest and lab tools together. The NOTE readers and
   the Linux clients refuse the other wire.

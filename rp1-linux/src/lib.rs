@@ -848,7 +848,6 @@ impl<T: Message> RingRx<T> {
                 Err(error) => Err(error),
             };
         }
-        self.session.check()?;
         if self.spin_until(deadline)? {
             return Ok(true);
         }
@@ -884,6 +883,7 @@ impl<T: Message> RingRx<T> {
         while end.is_none_or(|e| Instant::now() < e) {
             self.session.check()?;
             if self.inner.available() != 0 {
+                self.session.check_peer(self.core)?;
                 return Ok(true);
             }
             std::hint::spin_loop();
@@ -1702,6 +1702,63 @@ mod tests {
         let e = r.rx.recv(LONG).unwrap_err();
         assert!(matches!(e, Error::PeerDown(PeerDown::Restarted)), "{e:?}");
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn spinning_poll_wait_reports_a_stopped_peer_with_data_ready() {
+        let mut r = rig(false);
+        r.rx.set_spin(LONG);
+        r.tx.push(&42).unwrap();
+        let block = proto::status::BLOCKS[1];
+        r.link.write(block + proto::status::REASON, 7);
+        r.link
+            .write(block + proto::status::STATE, CoreState::Stopped.word());
+
+        let error = r.rx.wait(LONG).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::PeerDown(PeerDown::Terminal {
+                core: 1,
+                state: CoreState::Stopped,
+                reason: 7
+            })
+        ));
+    }
+
+    #[test]
+    fn recv_after_terminal_delivers_the_last_message() {
+        for (irq, spin) in [
+            (false, Duration::ZERO),
+            (true, Duration::ZERO),
+            (false, LONG),
+        ] {
+            let mut r = rig(irq);
+            r.rx.set_spin(spin);
+            // Publish and stop during try_recv's second session check, after the empty pop.
+            let mut checks = 0;
+            trace::start(Some(Box::new(move |(_, op, offset)| {
+                if (op, offset) == (trace::Op::Read, proto::link::SHM_STATUS) {
+                    checks += 1;
+                    if checks == 2 {
+                        r.tx.push(&42).unwrap();
+                        r.link.write(
+                            proto::status::BLOCKS[1] + proto::status::STATE,
+                            CoreState::Stopped.word(),
+                        );
+                    }
+                }
+            })));
+            let result = r.rx.recv(LONG);
+            trace::stop();
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::PeerDown(PeerDown::Terminal { core: 1, .. }))
+                ),
+                "irq={irq} spin={spin:?} {result:?}"
+            );
+            assert_eq!(r.rx.recv(Duration::ZERO).unwrap(), 42);
+        }
     }
 
     #[test]
