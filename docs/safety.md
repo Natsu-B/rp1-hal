@@ -67,7 +67,7 @@ owner の `p.safety` は宣言の順に出力 1 本につき 1 回の呼び出�
 - `trip(code)`: この core の trip 報告（PRIMASK 内で code の語と latch を同じ報告番号で → DSB → FORCE）。次の監視 tick で Blocked、記録（`last_trip()`）に code が残る。
   同じ core の割り込みの報告は code と latch の間に入らない（入れば latch と code の番号が食い違い、code が記録から落ちる）。PRIMASK の区間は load 1 回と store 2 回（約 10 命令）。
   PRIMASK は監視の読みとは順序を付けない: 監視の tick が latch を読んでから code を読むまで（数命令）に同じ core が次の報告の code を書くと、
-  記録には code が残らない（`last_trip()` に code が無く、拒否は `Tripped(None)`。前の報告の code も落ちる）。FORCE と Blocked は変わらず、失うのは診断だけ（STATIC、コードの読み）。
+  記録には code が残らない（`last_trip()` の `code` が `None` になる。`reason` は `Latch` のままで、拒否も `Tripped(Some(Reason::Latch))`。前の報告の code も落ちる）。FORCE と Blocked は変わらず、失うのは診断だけ（STATIC、コードの読み）。
   予約: `TripCode::DROPPED`（0xffff、`Safe` の drop）、`TripCode::READ_BACK`（0xfffe、出力の store が読み戻せなかった）。
 - **drop と forget**: `Safe` を drop すると trip（`DROPPED`）。`mem::forget` すると progress が止まり、監視が progress の期限で FORCE する（§5 の行）。
 - **割り込みから使う**: `static SAFE: SafeSlot<T, 1> = SafeSlot::new();` に `put` し、その core の割り込みで `SAFE.try_with(|safe| …)`。
