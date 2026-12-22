@@ -989,6 +989,17 @@ fn doorbell_mapping_and_reservations_follow_link_routes() {
     );
     assert_eq!(spurious.len(), 1, "{spurious:?}");
     assert!(spurious[0].contains("rp1:doorbell"));
+
+    // An endpoint route alone needs the doorbell mapping even without a startup pin.
+    let route: Declaration = toml::from_str("[proc1]\ndoorbell=27").unwrap();
+    let (mut tree, bytes) = apply_declaration(&route, BASE);
+    let node = tree.find(path).unwrap();
+    assert!(rp1_dt_check(&tree, &bytes).is_empty());
+    tree.set_prop(node, "status", b"disabled\0".to_vec());
+    let errors = rp1_dt_check(&tree, &bytes);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("rp1:doorbell"));
+
     for endpoint in ["", "doorbell=27"] {
         let d: Declaration = toml::from_str(&format!(
             "startup_doorbell=26\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nhost_irq=true\n{endpoint}"

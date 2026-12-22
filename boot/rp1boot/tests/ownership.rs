@@ -387,8 +387,11 @@ mod start;
 #[test]
 fn lab_clear_precedes_start_and_propagates_failure() {
     let bytes = descriptor();
-    let area = note::Note::parse(&bytes).unwrap().shm_area();
-    let first = area.handoff + 0x3ec0;
+    let mut area = note::Note::parse(&bytes).unwrap().shm_area();
+    // Distinct nonzero halves catch a missing or swapped physical address word.
+    area.phys = 0x1_2200_0000;
+    let base = area.handoff;
+    let first = base + 0x3ec0;
     for (lab, fail) in [
         (None, false),
         (Some(note::Lab), false),
@@ -417,19 +420,30 @@ fn lab_clear_precedes_start_and_propagates_failure() {
                 logged.set(true);
             },
         );
-        assert_eq!(writes[19], (area.handoff, rp1_proto::link::MAGIC));
+        let mut expected: Vec<_> = (0..16).map(|i| (base + 4 * i, 0)).collect();
+        expected.extend([
+            (base + 4, 0x2200_0000),
+            (base + 8, 1),
+            (base + 12, 0x10_0000),
+            (base, u32::from_le_bytes(*b"RP1H")),
+        ]);
+        if lab.is_some() {
+            expected.extend((0..16).map(|i| (first + 4 * i, 0)));
+        }
+        expected.extend([
+            (0x4015_400c, 0xb007_c0de),
+            (0x4015_4010, 0x2000_0401 ^ 0xb007_c0de),
+            (0x4015_4018, 0x1000_4000),
+            (0x4001_0008, 0x100),
+            (0x4015_4000, 0x8000_0000),
+        ]);
         assert_eq!(logged.get(), lab.is_some());
         if fail {
             assert_eq!(result, Err(first + 12));
-            assert_eq!(writes.len(), 23);
+            assert_eq!(writes, expected[..23]);
         } else {
             result.unwrap();
-            let n = if lab.is_some() { 16 } else { 0 };
-            assert_eq!(writes.len(), 25 + n);
-            for i in 0..n {
-                assert_eq!(writes[20 + i], (first + 4 * i as u32, 0));
-            }
-            assert_eq!(writes.last(), Some(&(0x40154000, 0x80000000)));
+            assert_eq!(writes, expected);
         }
     }
 }
