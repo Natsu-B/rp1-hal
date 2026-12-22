@@ -432,9 +432,7 @@ fn main1(_core: Proc1, p: rp1::Proc1Resources) -> ! {
     write(CVR - 8, 0);
     let parked = park(&original);
     log!("GE {nonce} BEGIN {bias} {parked}\n").unwrap();
-    if complete {
-        trace.print(nonce);
-    }
+    trace.print(nonce);
     let status = if complete && parked == 0 {
         "PASS"
     } else {
