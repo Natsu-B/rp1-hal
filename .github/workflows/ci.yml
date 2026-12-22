@@ -178,6 +178,7 @@ jobs:
           - { package: irq-proof, name: proc0, features: --features proc0-link }
           - { package: irq-proof, name: local-i2c, features: --features local-i2c }
           - { package: link-wake-fixture, features: --features firmware }
+          - { package: wire-witness, stack: static }
           - { package: irq-sweep }
           - { package: scmi-starvation }
           - { package: scmi-latency }
