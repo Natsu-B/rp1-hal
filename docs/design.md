@@ -11,25 +11,25 @@
 3. **Linux 側はカーネル内部 API に依存しない。** DT の変更とユーザープロセスだけで連携する（§6）。
 4. **RTOS は載せない。** 割り込み駆動のドライバとコアごとの main ループ。非同期が欲しければ Embassy executor をコアごとに 1 つ（任意）。
 5. 所有権・メモリ・通信路の宣言は **ファーム crate の `Cargo.toml` の `[package.metadata.rp1]`** に書く（別ファイルは置かない）。
-   ビルドはこれを読み、型・linker script・`.note.rp1` を生成する。ローダーは `.note.rp1` だけを読む（§4）。
+   ビルドはこれを読み、型・linker script・`.note.rp1` を生成する。ローダーは `.note.rp1` と `.rp1.dtbo` を読む（§4）。
 6. BCM2712 側 third stage loader は、Raspberry Pi の通常の起動（SD / TFTP、config.txt、cmdline.txt、overlay、initramfs）に
    1 段挟まるだけの素直な形にする（§7）。
 
 ## 2. 構成
 
 ```
-crates/
-  rp1-pac      regdb → Rust / SVD。Interrupt / irq.x を含む
-  rp1-rt       1 イメージ・2 コアの起動。メモリ展開、#[entry] #[proc0] #[proc1] #[isram] #[shared]
-  rp1-hal      ドライバ、embedded-hal、Clocks、Resets、multicore、sync（Shared / Spsc / SeqLock / ExacMutex）
+./
+  rp1-pac      regdb → Rust。Interrupt / irq.x を含む
+  rp1-rt       1 イメージ・2 コアの起動。メモリ展開、#[entry] #[proc0] #[proc1] #[isram] #[shared]、sync（Spsc）
+  rp1-hal      ドライバ、embedded-hal、Clocks、SCMI clock server
   rp1-proto    no_std。.note.rp1、リング、ドアベル規約、wire 形式（M3 / ローダー / Linux 共通、ホストで試験）
-  rp1-link     M3 側の Linux 連携（チャネル、bulk、SCMI clock server）
-  rp1-boot     no_std aarch64。RP1 の I2C bootstrap、ELF と note の検査、overlay の適用（libfdt）と衝突検査
+  rp1-link     M3 側の Linux 連携（チャネル、リング、RPC、ブロック）
+  rp1-dt       DT overlay の適用と衝突検査（純 Rust）
   rp1-build    build.rs 用。metadata → 型・linker script・note・DT overlay の生成（ボード表を同梱）
-boot/rp1boot   BCM2712 ローダー本体（SD / TFTP）
-linux/rp1-linux ユーザー空間ライブラリと CLI（UIO）
-tools/         rp1-regdb、cargo-rp1（ビルド・ELF 検査・バンドル・run）
-boards/rpi-cm5 ヘッダピン名、既定の所有権
+boot/rp1boot   BCM2712 ローダー本体（SD / TFTP、RP1 の I2C bootstrap、ELF と note の検査）
+  rp1-linux    ユーザー空間ライブラリ（UIO）
+  rp1-regdb、cargo-rp1（ビルド・ELF 検査・バンドル。run は案）
+rp1-build/src/board.rs  rpi-cm5 のインスタンス、既定の所有権
 examples/      両コア + Linux 連携の最小例
 lab/           実験・診断（公開 API ではない）
 ```
@@ -81,9 +81,9 @@ PCIe を 2〜200 µs 空けても書き・読みの時間は変わらない（AS
 
 **ライブラリの既定（v0.1 以降、STATIC + HW）**: 次を `#[isram]` で ISRAM に置く。冷たい経路は `#[rp1_rt::cold]`（`.text.cold`、共有 SRAM）に分ける。
 - `rp1-proto`: `RingTx::push` / `push_slice`、`RingRx::pop` / `pop_into`（feature `isram`、既定で有効。ホストでは何もしない）
-- `rp1-hal`: SCMI（IRQ57）と PERSTn 検出器（IRQ53）は proc0 の割り込みで処理し、ハンドラは共有 SRAM に配置する。proc0 のループで poll するものは無い（STATIC）
-  - [`platform::Prepared::start`](../rp1-hal/src/platform.rs) の手順 6 で、SCMI サーバーとゼロ初期化した計数を proc0 の DSRAM にまとめて置く。
-    手順 9 で `PLAT_SCMI` を `Serving`（要求数 0）にしてから IRQ57 を有効にする（STATIC）。
+- `rp1-hal`: 既定では SCMI（IRQ57）と PERSTn 検出器（IRQ53）は proc0 の割り込みで処理し、ハンドラは共有 SRAM に配置する。proc0 のループで poll するものは無い（STATIC）
+  - [`platform::Prepared::start`](../rp1-hal/src/platform.rs) の手順 6 で、既定では SCMI サーバーとゼロ初期化した計数を proc0 の DSRAM にまとめて置く。
+    既定では手順 9 で `PLAT_SCMI` を `Serving`（要求数 0）にしてから IRQ57 を有効にする。proc1 が担当するときは proc1 が公開し、proc0 の IRQ57 は中継する（STATIC）。
 - 使う側のホットループ（例: lab の proc0 `idle0`、proc1 `wait_command`、バッチ送受信）は手で `#[isram]`。配列の `==` は `memcmp`（共有 SRAM）を呼ぶので避ける
 
 **v0.2（自動配置、実装済み・STATIC。shm-firmware の最終ビルドで HW）**: `cargo rp1 build <cargo build の引数>` が 2 段リンクする。
@@ -140,17 +140,17 @@ proc0 が RP1 側の PCIe エンドポイントを立ち上げ、ホストが RC
 
 `rp1-build`（build.rs）がこれを読んで次を生成する:
 
-- コアごとの `Resources` 型（宣言していない周辺は存在しない → 使うとコンパイルエラー）
-- `memory.x`（共有 SRAM の区画、ISRAM / DSRAM overlay、予約）
+- コアごとの `Proc0Resources` / `Proc1Resources` 型（宣言していない周辺は存在しない → 使うとコンパイルエラー）
+- `rp1-layout.x`（共有 SRAM の区画、ISRAM / DSRAM overlay、予約）
 - `.note.rp1` の中身
 
-`cargo rp1 check --dtb <firmware の DTB>` で、宣言と Linux DT の衝突（Linux が使っているピン・周辺・IRQ）をデプロイ前に検出する。
+`cargo rp1 check <elf> --dtb <firmware の DTB>` で、宣言と Linux DT の衝突（Linux が使っているピン・周辺・IRQ）をデプロイ前に検出する。
 
 ### 4.2 `.note.rp1`
 
 詳細な形式は [declaration-and-note.md](declaration-and-note.md) §2。
 
-旧 `Rp1BootInfoV1`（固定長、所有物は 64 bit のビット列）を TLV に広げる。ローダーと Linux 側ツールはこれだけを読む。
+旧 `Rp1BootInfoV1`（固定長、所有物は 64 bit のビット列）を TLV に広げる。ローダーと Linux 側ツールはこの形式で宣言を読む。
 中身: ABI 版、entry / スタック、メモリ配置、コアごとの所有物（ピン・ブロック・IRQ）、clock 権限、通信路（領域・ドアベル・UIO 範囲）、
 ファーム版、宣言のハッシュ。形式の正本は `rp1-proto`。
 
@@ -164,22 +164,22 @@ proc0 が RP1 側の PCIe エンドポイントを立ち上げ、ホストが RC
 | 対象 | 置き場所 | 共有されるか | 守る仕組み |
 |---|---|---|---|
 | 普通の `static`（自分のものも外部 crate のものも） | コアごとの DSRAM に別コピー | されない（thread_local と同じ意味） | 配置そのもの。両コアから触っても競合は起きない |
-| `#[shared] static` | 共有 SRAM | される | 型が `SharedSafe`（RMW atomic を持たない `Shared<T>`、`Spsc`、`SeqLock`、`ExacMutex`）でなければ rustc エラー |
-| `#[proc0] static` / `#[proc1] static` | DSRAM | されない | `Local<T, Proc0>` に包まれ、`Proc0` トークンが無いと読めない（rustc） |
+| `#[shared] static` | 共有 SRAM | される | 型が `SharedSafe`（例: `rp1_rt::sync::Spsc`）でなければ rustc エラー |
+| `#[proc0] static` / `#[proc1] static` | DSRAM | されない | それぞれ `Local<T, Proc0>` / `Local<T, Proc1>` に包まれ、対応するコアのトークンが無いと読めない（rustc） |
 | コア専用の処理 | — | — | 資源（`rp1::Proc0Resources` の中身）やトークンを引数に取る。相手コアは持っていないので呼べない（rustc） |
-| コア間で渡すもの | — | — | 値渡し（`Copy`）か `#[shared]` 領域へのハンドルだけを受け付ける API。DSRAM へのポインタは渡せない（rustc） |
-| 割り込み | 各コアのベクタ表 | — | `#[interrupt(proc1)]` でコアを明示し、線（`Line<N>`）は宣言でそのコアが所有したときだけ生成資源に入る。所有しない線のハンドラは `cargo rp1 check` がエラーにする。公開する線は実機で NVIC まで届くと確かめたものだけ（`docs/interrupts.md`） |
+| コア間で渡すもの | — | — | `Spsc` は `Message` を値渡しする。DSRAM へのポインタは渡せない（rustc） |
+| 割り込み | 各コアのベクタ表 | — | `#[interrupt(proc1)]` でコアを明示し、線（`Line<N>` を持つ `Binding`）は宣言でそのコアが所有したときだけ生成資源に入る。所有しない線のハンドラは `cargo rp1 check` がエラーにする。公開する線は実機で NVIC まで届くと確かめたものだけ（`docs/interrupts.md`） |
 
 ### 5.2 リンク後の ELF 検査（cargo-rp1、v0.1）
 
 - 共有 SRAM を対象にする LDREX/STREX があればエラー。
 - ISRAM・DSRAM・共有 SRAM の予算超過はエラー（linker の ASSERT と同じ内容を分かりやすく表示）。
-- 呼び出しグラフの到達解析は v0.1 では行わない。v0.2 の `cargo rp1 build` / `isram-plan` が ISRAM の自動配置のためだけに行う（§3.3）。
+- 呼び出しグラフの到達解析は v0.1 では行わない。v0.2 の `cargo rp1 build` / `isram-plan` が ISRAM の自動配置に使う（§3.3）。現在は常駐部と hot exit の検査にも使う。
 
 ### 5.3 この方針の副作用（受け入れる）
 
 - DSRAM は各コア 8 KiB からスタックを引いた残り。外部 crate の大きな static は DSRAM に入らずリンクエラーになる。その場合は
-  大きなバッファを `#[shared]` にするか、外部 crate のセクションを共有 SRAM に移す指定（宣言で `shared_sections = [...]`）を使う。
+  大きなバッファを `#[shared]` にする。外部 crate のセクションを共有 SRAM に移す指定（宣言で `shared_sections = [...]`）は案（未実装）。
 - 外部 crate の「一度だけ取れる」仕組みはコアごとに別のフラグになり、両コアで取れる。rp1-hal の資源は宣言から型で分けるので影響しない。
   抜け道の `pac::Peripherals::take()` は `unsafe fn` にする（両コアで取れること・宣言を迂回することを利用者が引き受ける）。`steal()` も `unsafe`。
   `cortex_m::Peripherals::take()`（NVIC、SysTick など）はコアごとに別の実体なので、コアごとに取れるのが正しい。
@@ -187,7 +187,8 @@ proc0 が RP1 側の PCIe エンドポイントを立ち上げ、ホストが RC
 
 ### 5.4 共有に使える型
 
-`Shared<T: Copy>`（volatile load/store のみ）、`Spsc<T, N, Writer, Reader>`（1 書き手 1 読み手、コアを型引数で固定）、`SeqLock<T>`、`ExacMutex<T>`（EXAC によるコア間排他、HW H8）。
+STATIC: `rp1_rt::sync::Spsc<T, N, Writer, Reader>`（1 書き手 1 読み手、コアを型引数で固定）。
+案（未実装）: `Shared<T: Copy>`（volatile load/store のみ）、`SeqLock<T>`、`ExacMutex<T>`（EXAC によるコア間排他、HW H8）。
 RMW atomic のメソッドは持たない。
 
 ## 6. Linux 連携（DT とユーザープロセスだけ）
@@ -290,10 +291,10 @@ VPU firmware（config.txt / cmdline.txt / overlay / initramfs を通常どおり
   → kernel=rp1boot.img
       1. 自分が起動した経路（/chosen/bootloader の boot-mode）で SD(FAT) か TFTP を選ぶ
       2. 同じ経路・同じ配置から rp1.elf と本来のカーネルを読む
-      3. .note.rp1 を検査し、ELF の .rp1.dtbo を DTB に最後に当てる（libfdt）。当てた後の DTB で、他のノードが RP1 のピンを
-         pinctrl で取っていないかを検査する（当たれば停止）
+      3. .note.rp1 を検査し、ELF の .rp1.dtbo を DTB に最後に当てる（rp1-dt）。当てた後の DTB で、他のノードが RP1 のピンを
+         pinctrl で取っていないかを検査する（衝突時は無効化または停止）
       4. I2C で RP1 を bootrom に戻して書き込み、起動する。共有メモリの物理アドレスをハンドオフ語に書く
-      5. overlay を当てた DTB で、本来のカーネルへ EL2 でジャンプ（initramfs と cmdline は firmware が用意したもの）
+      5. overlay を当てた DTB で、本来のカーネルへ EL2 でジャンプ（initramfs は束から、cmdline は firmware が用意したもの）
 ```
 
 - 上の手順 1〜2 は旧案。今の正は [loader.md](loader.md)（大きなファイルは VPU ファームが束として読み、ローダーは SD・TFTP を持たない。v0.1 実装は §6）。
@@ -397,8 +398,8 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
 | 2 コアのランタイム（1 イメージ、`#[entry(proc0/1)]`、proc1 起動、DSRAM の既定配置、`#[shared]`/`#[proc0]`/`#[proc1]`） | ISRAM の自動配置（2 段リンク）と到達解析 → 共通イメージ分は実装済み（§3.3、`cargo rp1 build`） |
 | 手で付ける `#[isram]`（共通 ISRAM イメージ） | コアごとの ISRAM overlay |
 | 宣言 → 型・linker script・note・overlay の生成（rp1-build）、名前付き `channel` / `rpc` | — |
-| 起動一式（config.txt、cmdline.txt、rp1boot.img、rp1.elf）の生成と照合 | async / Embassy |
-| ローダー（SD / TFTP、overlay 適用、config.txt 照合、RP1 起動） | Linux 側の cached マップ |
+| 起動一式（config.txt、cmdline.txt、rp1-bundle.img、rp1.elf、任意で指定した rp1boot.img）の生成と照合 | async / Embassy |
+| ローダー（SD / TFTP、overlay 適用、束と cmdline のトークンの照合、RP1 起動） | Linux 側の cached マップ |
 | Linux 共有メモリ `ring` と `block`（UIO、uncached） | 実行時の PCIe 状態機械、Linux 再起動への追従 |
 | SCMI クロックサーバー（clock.authority = rp1 が既定のため必須） | PIO / I2S のドライバ（I2C・ADC・SPI・PWM・DMA は v0.1 後に追加: `docs/i2c.md`、`docs/adc.md`、`docs/spi.md`、`docs/pwm.md`、`docs/dma.md`） |
 | `log!`（UART0） | `log!` の Linux 通信路への出力 |

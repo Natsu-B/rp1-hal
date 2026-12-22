@@ -28,7 +28,7 @@ below resolves that difference for PWM0 trailing-edge mode.
 
 ## Use and ownership
 
-Schema 2 example (STATIC):
+Schema 3 example (STATIC):
 
 ```toml
 [package.metadata.rp1.proc1]

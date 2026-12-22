@@ -26,21 +26,21 @@ VPU ファームは SD・TFTP（・USB・NVMe）からファイルを読む機�
 - ローダーは EL2、DTB は 0x20000000 で渡された。
 - SD 経路は未試験。
 
-ただし束にしても、ローダー内のソフトウェア展開と SHA-256 が大きな待ち時間として残り得る（§0）。gzip のカーネルを避ける・SHA を速くする（キャッシュ有効化など、HYP）は別途。
+旧 PoC ではソフトウェア展開と SHA-256 が大きな待ち時間だった（§0）。現在はホストで gzip を展開する（§6）。
 
 ```
 config.txt（生成）
   kernel=rp1boot.img
   initramfs rp1-bundle.img followkernel
   auto_initramfs=0
-  arm_64bit=1 ...（固定の行） + config_extra
+  arm_64bit=1 ...（固定の行） + --config-extra
 cmdline.txt（生成）
-  console=... uio_pdrv_genirq.of_id=generic-uio ... + cmdline_extra + rp1.bundle=<束の id の先頭 16 桁>（必ず最後）
+  --cmdline の引数 + rp1.bundle=<束の id の先頭 16 桁>（必ず最後）
 
-rp1-bundle.img（生成。cargo rp1 build が組み立てる）
+rp1-bundle.img（生成。cargo rp1 bundle が組み立てる）
   ヘッダー（magic、版、各要素の位置・長さ・SHA-256）
   rp1.elf          … ファーム（.note.rp1、.rp1.dtbo 入り）
-  Image(.gz)       … 本来の Linux カーネル（利用者が指定したファイルを取り込む）
+  Image           … 本来の Linux カーネル（gzip は束に入れる前に展開）
   initramfs        … 省略可（利用者が指定したファイルを取り込む）
 ```
 
@@ -67,13 +67,13 @@ VPU ファーム: config.txt / cmdline.txt を処理、rp1-bundle.img を initra
   1. ログ開始（UART10）。DTB を読む
   2. /chosen の initrd の範囲（1/2 セルどちらも）から束を見つけ、ヘッダーと各要素の SHA-256 を検査する。bootargs のトークン rp1.bundle= と照合する
   3. rp1.elf の .note.rp1 を検査する（CRC、知らない critical レコード、BOOT レコード）
-  4. 作業用の DTB を広い領域に作り（fdt_open_into）、.rp1.dtbo を当てる（libfdt の fdt_overlay_apply）。当てた後の衝突を検査する
+  4. 作業用の DTB に .rp1.dtbo を当てる（rp1_dt::overlay::apply_firmware）。当てた後の衝突を検査する
   5. /chosen の initrd を束の中の initramfs の範囲に書き換える（initramfs が無ければ initrd のプロパティを消す）
-     メモリの空き（/memory − reserved-memory − 束 − DTB − ローダー自身）を DTB から計算し、カーネルの置き場所を決める
+     カーネルの置き場所（固定の基準番地 + Image の text_offset）が RAM に収まり、予約やほかの領域と重ならないことを確かめる
   6. RP1: I2C で bootrom に戻す → チップ ID を確かめる → イメージを書き込む → 共有メモリの物理アドレスなどのハンドオフ語を
      共有 SRAM に書く（同じく I2C）→ 起動（EEPROM の bootmain と同じ起動手順）
-  7. 確認（既定で有効）: ローダーが PCIe を初期化し直し、ファームの準備完了の印を BAR2 で待つ（上限 5 秒）
-  8. カーネルを置く（.gz なら展開）。2 MiB 境界。キャッシュを掃き出し、EL2 のまま x0 = DTB でジャンプ
+  7. 確認（旧案、未実装。§6）: ローダーが PCIe を初期化し直し、ファームの準備完了の印を BAR2 で待つ（上限 5 秒）
+  8. 非圧縮のカーネルを置く。キャッシュを掃き出し、EL2 のまま x0 = DTB でジャンプ
 ```
 
 - 手順 6 の I2C 書き込みは約 3 秒かかる（HW）。v0.1 はそのまま受け入れる。短くする案（I2C で小さな stub だけ書き、残りは PCIe の BAR2 経由で書く）は v0.2 で検討。

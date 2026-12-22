@@ -57,8 +57,9 @@ SRAM. The measured default ELF uses 7,904 B of ISRAM.
 an intentional polling build or call. The owner and deadline apply in
 either mode. A non-blocking step that asks whether data or completion is ready is named
 `try_*` and returns `Result<Try<T>, E>`, where `Try::WouldBlock` means "not yet" and `Err`
-a failure. Errors keep a plain `Timeout` for the operation's own deadline and carry every
-other timer refusal as `Wait(timer::Error)`.
+a failure. HAL driver errors keep a plain `Timeout` for the operation's own deadline and carry every
+other timer refusal as `Wait(timer::Error)`. Link waits use `rp1_link::WaitError::Timer`
+for both, including `timer::Error::Timeout`.
 
 These calls keep their own result shapes:
 

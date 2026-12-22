@@ -10,7 +10,7 @@ firmware/Cargo.toml [package.metadata.rp1]
         ├─▶ OUT_DIR/rp1-layout.x  … 共有 SRAM 区画・ISRAM/DSRAM・予約の linker script
         ├─▶ OUT_DIR/rp1-app.dtbo  … Linux 用の DT overlay（§3）。ELF の .rp1.dtbo セクション（非ロード）に入る
         └─▶ cargo:rustc-cfg=...   … rp1_log など
-cargo rp1 build（リンク後）: ELF 検査（設計 E）、overlay をホストで試し当て。成果物は起動一式（§4）
+cargo rp1 build（リンク後）: ELF 検査（設計 E）。overlay の試し当ては cargo rp1 check <elf> --dtb <file>、起動一式は cargo rp1 bundle（§4）
 VPU ファーム: いつもどおり config.txt / overlay を処理し、DTB をローダーに渡す（rp1 用の設定は書かない）
 ローダー:   ELF の .note.rp1 を読む → ELF の .rp1.dtbo を DTB に最後に当てる → 残りの衝突を検査 → RP1 起動 → Linux へ
 Linux:      /proc/device-tree の note のコピーと UIO ノードを読む
@@ -93,7 +93,7 @@ kind = "block"
 type = "protocol::Trace"                  # block のみ
 writer = "rp1"                            # "rp1" | "linux" | "both"
 core = "proc0"
-linux_map = "uncached"                    # "uncached" | "cached"
+linux_map = "uncached"                    # "uncached" | "cached"（未実装）
 
 [package.metadata.rp1.linux]
 uio_group = "rp1"                         # UIO を開けるグループ（udev ルールを生成。読むだけのノードは 0440）
@@ -103,7 +103,7 @@ on_conflict = "disable"                   # "disable"（既定）| "refuse"。�
 ```
 
 - 所有は**ブロックのインスタンス単位**で 1 つ（`proc0` / `proc1` / Linux）。宣言に書かれていないインスタンスとピンは Linux のもの。
-- インスタンスのキー: `uart0`..`uart4`、`i2c0`..`i2c3`、`spi0`/`spi1`/`spi2`/`spi3`/`spi5`、`adc`、`pwm0`/`pwm1`、`dma`。信号名: UART `tx rx`、
+- インスタンスのキー: `uart0`..`uart4`、`i2c0`..`i2c3`、`spi0`/`spi1`/`spi2`/`spi3`/`spi5`、`adc`、`pwm0`/`pwm1`、`dma`、`pio`。信号名: UART `tx rx`、
   I2C `sda scl`、SPI `sck mosi miso`（すべて必須）。UART の `cts`/`rts` は RP1 側のフロー制御が未実装なので、`proc0`/`proc1` では
   E4（`UART flow control is not supported yet`）。そのピンを GPIO として使うなら `gpio` に書く。`linux.keep` では Linux のフロー制御
   ピンとして書ける（機能表で検査し、保護する）。
@@ -171,14 +171,14 @@ schema 3 では `notify` は既定で両方向 `irq`。`notify = { dn = "irq", u
 | Linux | `linux.keep`（省略時はボード既定。書くと既定を置き換える） | インスタンスとピン | 宣言できない（E3/E4） |
 
 PCIe、mailbox ch0（SCMI 用）、共有 SRAM の予約域は、ボード表が「RP1 システム」として固定で持ち、宣言はできない。
-rpi-cm5 のボード表は GPIO 28..53（ETH_RST_N、VBUS など）と Ethernet・USB・PCIe・PIO を Linux に残す（DMA は 2026-11-05 から宣言できる。宣言しなければ Linux のまま。`dmas` で `rp1_dma` を使う有効なノードは衝突として扱う。[dma.md](dma.md)）。この「Linux に要る
+rpi-cm5 のボード表は GPIO 28..53（ETH_RST_N、VBUS など）と Ethernet・USB・PCIe を Linux に残す（PIO は宣言でき、標準の Linux PIO ノードは無効にする。DMA は 2026-11-05 から宣言できる。宣言しなければ Linux のまま。`dmas` で `rp1_dma` を使う有効なノードは衝突として扱う。[dma.md](dma.md)）。この「Linux に要る
 ブロック」の表は、ビルドの宣言検査とローダーの保護ノード（§3.2）が共有する。
-宣言しなかったブロックは、`rp1_hal::linux_blocks` が標準ファームと同じようにリセットを解除し、クロックと
+宣言しなかったブロック（PIO を除く）は、`rp1_hal::linux_blocks` が標準ファームと同じようにリセットを解除し、クロックと
 割り込み出力イネーブル（ETH_CFG INTE、I2C / SPI の `+0x108` など: [interrupts.md](interrupts.md) §3）を設定してから Linux に渡す。
 
 ### 1.3.1 コアごとの割り込み所有
 
-STATIC（2026-11-27）: `ProcNResources.irq` は、宣言でそのコアに割り当てた `Binding<Source, IRQ, CORE>` だけを持つ。既存の NVIC 操作は `Line<IRQ>` への参照で使える。
+STATIC（2026-11-27）: `ProcNResources.irq` は、宣言でそのコアに割り当てた `Binding<Source, IRQ, CORE>` と `gpio_irq` の各ピンの `PinIrq` を持つ。既存の NVIC 操作は `Line<IRQ>` への参照で使える。
 
 | 宣言 | `ProcNIrq` のフィールド |
 |---|---|
@@ -186,20 +186,20 @@ STATIC（2026-11-27）: `ProcNResources.irq` は、宣言でそのコアに割�
 | `periodic = "ALARMn"` | `TIMER_n: Binding<AlarmIrq<n>, {26+n}, CORE>`（アラームはリソース `periodic`） |
 | `systick = true` | なし（例外 15 は NVIC の線ではない）。`#[interrupt(procN)] fn SysTick()` を許す |
 | `gpio_irq = [..]`（空でない） | `IO_BANK0: Binding<Bank0Irq, 0, CORE>` と、各ピンの `gpioN: rp1_hal::gpio::PinIrq<N, CORE>` |
-| UART / SPI / I2C と同じコアの `wait_timer` | インスタンスの Parts が線を所有し、ハンドラを生成 |
+| UART / SPI / I2C / PWM と同じコアの `wait_timer` | インスタンスの Parts（PWM は Token）が線を所有し、ハンドラを生成 |
 | raw `uart0`..`uart4` | IRQ25（UART0）、IRQ42〜45（UART1〜4） |
 | raw `i2c0`..`i2c3` | `I2Cn: Binding<BlockIrq<ID>, {7+n}, CORE>` |
 | raw `spi0` / `spi1` / `spi3` | `SPIn: Binding<BlockIrq<ID>, {19+n}, CORE>` |
-| proc0 の raw `spi2` / `spi5` | `SPI2: Binding<BlockIrq<18>, 21, 0>`、`SPI5: Binding<BlockIrq<21>, 24, 0>` |
-| `pwm0` / `pwm1` | `PWM0: Binding<BlockIrq<48>, 5, CORE>` / `PWM1: Binding<BlockIrq<49>, 41, CORE>` |
+| raw `spi2` / `spi5` | `SPI2: Binding<BlockIrq<18>, 21, CORE>`、`SPI5: Binding<BlockIrq<21>, 24, CORE>` |
+| raw `pwm0` / `pwm1` | `PWM0: Binding<BlockIrq<48>, 5, CORE>` / `PWM1: Binding<BlockIrq<49>, 41, CORE>` |
 | `adc` と同じコアの `wait_timer` | `rp1::AdcParts` が線を所有し、ADC_FIFO ハンドラを生成 |
 | raw `adc` | `ADC_FIFO: Binding<BlockIrq<ID>, 52, CORE>` |
 | `pio` と同じコアの `wait_timer` | SM token が PIO_0 / PIO_1 の FIFO 待機 capability を持ち、そのコアにハンドラを生成 |
 | raw `pio` | `PIO_0: Binding<BlockIrq<66>, 50, CORE>` / `PIO_1: Binding<BlockIrq<66>, 51, CORE>`（`pio` を宣言したコア） |
 
-STATIC: 生成と ELF 検査は `rp1-build::board::irq_routes_for()` を共用する。
+STATIC: 生成と ELF 検査は `rp1_build::board::irq_routes_for(core)` を共用する。
 `custom_pio_handler = true` は宣言したコアの両方の PIO 線をアプリに渡し、両方のハンドラを要求する。
-SPI2 / SPI5 は proc0 に IRQ を公開する。proc1 はポーリング。公開する線の実機根拠と I2C / SPI の出力イネーブルは
+SPI2 / SPI5 は両コアに IRQ を公開する。公開する線の実機根拠と I2C / SPI の出力イネーブルは
 [割り込み](interrupts.md)を参照。
 
 `gpio_irq` のピンは通常の `pins.gpioN` と別に割り込み権限を持つ。両コアがそれぞれ `gpio_irq` を宣言すると、
@@ -253,7 +253,7 @@ pending の GPIO があればアプリハンドラを呼ぶ。`custom_doorbell_h
 データ用ドアベルをアプリが処理する場合に指定する。その場合は最初に
 `doorbell.ack_and_signal()` を呼ぶ。force が pending の場合だけ link の wake を記録する。
 
-STATIC: UART0–4、SPI0/1/3、I2C0–3 と proc0 の SPI2/5 は同じコアの `wait_timer` で
+STATIC: UART0–4、SPI0/1/2/3/5、I2C0–3 は同じコアの `wait_timer` で
 インスタンスの IRQ ハンドラを生成し、初期化後に `blocking(&mut p.wait_timer)` を使う。
 `custom_uart1_handler = true` などで raw IRQ を選べる。そのコアに対応する
 `#[interrupt(procN)] fn UART1()` などが必要になる。
@@ -463,7 +463,7 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 
 - 文字列は `u8 長さ + UTF-8`（最大 255）。
 - id（ピン番号、ブロック番号）の割り当ては `rp1-proto` の enum が正本。番号は一度決めたら変えない。
-- 型 ID: `#[derive(Message)]` が「型名・サイズ・各フィールドのオフセットと型」から計算する 64 bit のハッシュ。
+- 型 ID: `#[derive(Message)]` が「モジュールパスを含む型名・サイズ・各フィールドのオフセットと型」から計算する 64 bit のハッシュ。
   Linux 側の `fw.channel::<Cmd, Reply>("ctl")` はこれを note と照合し、違えば開けない。
 - note に含めないもの: イメージのハッシュ（ローダーが自分で計算する）、Linux DT のノード名（ビルド時にボード表から overlay に焼き込む）。
 - 宣言の SHA-256 は、正規化した宣言を TOML にシリアライズした結果から計算する。
@@ -530,18 +530,18 @@ Linux 側の調整はすべてビルド時に overlay として作る。ロー�
 | 断片 | 内容 | 元になる宣言 |
 |---|---|---|
 | 周辺・ピン | RP1 が持つ周辺のノードを `status = "disabled"`。RP1 のピンを GPIO コントローラーの `gpio-reserved-ranges` に入れ、libgpiod から要求できなくする | OWNERSHIP |
-| クロック | clk-rp1 を無効化し、`/firmware/scmi`（`arm,scmi`、`mboxes = <&rp1_mbox 0>`、shmem は `&sram` 配下の `scmi@d7c0`）を足し、`rp1_uart0..5` の `clocks` を SCMI の uart(1)/uart_apb(0) に付け替える。同じ mailbox ch0 を使う標準の RP1 ファームのクライアント（`rp1_firmware`、`rp1_fw_shmem`）と、clk-rp1 か標準ファームでしか動かない有効ノード（`rp1_adc`/`rp1_eth`/`rp1_dma`/`rp1_pio`/`rp1_usb0`/`rp1_usb1`）を無効化。`pcie2` に `brcm,tperst-clk-ms = <20>`（Linux が PERST を refclk を出したまま 20 ms 保持してから RP1 の endpoint を離す。保持なしの cold boot 2 回で RP1 の BAR が割り当たらず、保持ありでは割り当たった。HW 2026-10-08、旧ファーム、回数は少なく原因は切り分けていない。rp1-hal で保持なしは未試験） | CLOCK（authority = rp1 のときだけ） |
-| 予約ピンの利用者（ボード表） | 予約に入る線を使う標準ノード（`led_pwr` GPIO44、`cam0_reg` GPIO34）と RP1 の gpio-hog（`micclk1_hog`/`micdat1_hog`、GPIO46/48）を無効化 | ボード表（rpi-cm5） |
+| クロック | clk-rp1 を無効化し、`/firmware/scmi`（`arm,scmi`、`mboxes = <&rp1_mbox 0>`、shmem は `&sram` 配下の `scmi@d7c0`）を足し、`rp1_uart0..5` の `clocks` を SCMI の uart(1)/uart_apb(0) に付け替える。同じ mailbox ch0 を使う標準の RP1 ファームのクライアント（`rp1_firmware`、`rp1_fw_shmem`）と、標準ファームを要する `rp1_pio` を無効化。`rp1_adc`/`rp1_eth`/`rp1_dma` などのクロックも SCMI に付け替える。`pcie2` に `brcm,tperst-clk-ms = <20>`（Linux が PERST を refclk を出したまま 20 ms 保持してから RP1 の endpoint を離す。保持なしの cold boot 2 回で RP1 の BAR が割り当たらず、保持ありでは割り当たった。HW 2026-10-08、旧ファーム、回数は少なく原因は切り分けていない。rp1-hal で保持なしは未試験） | CLOCK（authority = rp1 のときだけ） |
+| 予約ピンの利用者（ボード表） | GPIO 28..53 は Linux 用のため、RP1 の所有ピンとして予約しない | ボード表（rpi-cm5） |
 | ログ | UART0 のノードを `disabled` | LOG |
-| 共有メモリ | `reserved-memory`（no-map、連続）1 つと、shm ごとの `generic-uio` ノード（名前 `rp1:<name>`、領域、IRQ） | SHM_* |
-| Linux 向けの note のコピー | `/rp1-firmware { rp1,note = [note のバイト列]; rp1,owned-nodes = ".."; }` | note 全体、OWNERSHIP |
+| 共有メモリ | `reserved-memory`（no-map、連続）1 つと、shm ごとの `generic-uio` ノード（名前 `rp1:<name>`、領域）。IRQ は別の `rp1:irq` ノード（宣言時） | SHM_* |
+| Linux 向けの note のコピー | `/rp1-firmware { rp1,note = [note のバイト列]; }` | note 全体（OWNERSHIP を含む） |
 
 - 外部参照はボード表が持つラベル（Raspberry Pi の DTB が持つ `__symbols__`）で書く。overlay は `-@` 付きでコンパイルする。
 - 共有メモリの物理アドレスはビルド時に決める（ボード表の固定領域。現行の `rp1-ddr-scratch@21000000` と同じやり方）。
   これでローダーが確保・計算する必要がなくなる。
 - **基準は標準 DTB**（2026-10-29、HW）: ファームが読む `bcm2712-rpi-cm5l-cm5io.dtb`（+ `bcm2712d0.dtbo`、config.txt の
   `dtoverlay=uart1-pi5`）にそのまま当てる。`device_tree=` は使わない。
-- ホストで検証できる: `fdtoverlay` で標準 DTB に当て、`dtc` で読めること・参照が解決することを `cargo rp1 build` で確認する。
+- ホストで検証できる: `cargo rp1 check <elf> --dtb <file>` で指定した DTB に当て、参照の解決と衝突を確認する。
 
 ### 3.2 適用（ローダー）と検査
 
@@ -617,20 +617,23 @@ overlay は ELF の `.rp1.dtbo` セクション（非ロード）に入れ、ロ
 
 - overlay はノードの削除ができない（無効化と上書きだけ）。必要な調整はこの範囲に収める。
 - overlay が参照する RP1 のノード名・ラベルはカーネルの系列で変わりうる（上流カーネルの RP1 ドライバは RP1 のノードを実行時に
-  overlay として入れる方式）。ボード表は対応するカーネル系列ごとに持ち、合わなければ手順 2 で必ず停止する。
+  overlay として入れる方式）。ボード表をカーネル系列ごとに持つのは案。参照を解決できなければ手順 2 で停止する。
 
 ## 4. 起動一式（成果物）
 
-`cargo rp1 build` は起動に必要なファイルを 1 つのディレクトリにまとめて出す。SD でも TFTP でも、この一式をそのまま置く。
+`cargo rp1 bundle <elf> --kernel <Image[.gz]> --loader rp1boot.img --out <dir>` は起動に必要なファイルを 1 つのディレクトリにまとめて出す。SD でも TFTP でも、この一式をそのまま置く。
 
 ```
-target/rp1/boot/
-  config.txt       生成。kernel=rp1boot.img、arm_64bit=1 など固定の行 + 宣言の config_extra
-  cmdline.txt      生成。console、uio_pdrv_genirq.of_id=generic-uio など必須の引数 + 宣言の cmdline_extra
-  rp1boot.img      ローダー
+<dir>/
+  config.txt       生成。kernel=rp1boot.img、arm_64bit=1 など固定の行 + --config-extra の行
+  cmdline.txt      生成。--cmdline の引数 + rp1.bundle=...
+  rp1boot.img      --loader で指定したローダー（指定時のみ）
   rp1.elf          ファーム（.note.rp1、.rp1.dtbo 入り）
-  （本来のカーネルと initramfs は利用者が用意。ファイル名は宣言の boot.kernel / boot.initramfs）
+  rp1-bundle.img   rp1.elf と --kernel、任意の --initramfs をまとめた束
+  manifest.txt     束の id と各ファイルの SHA-256
 ```
+
+以下は宣言から生成する案（未実装。現在は `boot` を書くとエラー）。
 
 ```toml
 [package.metadata.rp1.boot]
@@ -657,10 +660,10 @@ ELF → 束 → 最終 cmdline の順に確定する。
 
 ## PWM implementation (STATIC; HW results in pwm.md)
 
-Schema 2 accepts `pwm0 = { channel0 = 12, channel1 = 13, channel2 = 18, channel3 = 19 }`
+Schema 3 accepts `pwm0 = { channel0 = 12, channel1 = 13, channel2 = 18, channel3 = 19 }`
 on either core. All output pins are optional; `pwm1 = {}` selects an internal-only PWM1 block.
 PWM1 has no bank-0 pin route, and GPIO28..53 remain Linux board lines. The resource is one
-`pwm::Token<N>`; declared output pins remain in `ProcNPins` for explicit channel attachment.
+`pwm::Token<N>` (managed IRQ: `pwm::Token<N, pwm::Irq<CORE>>`); declared output pins remain in `ProcNPins` for explicit channel attachment.
 The entire block, reset and clock are reserved, even for a single output. Another core or
 `linux.keep` cannot claim another channel of the same block. See [PWM](pwm.md) for the API,
 STATIC register evidence and the hardware results.

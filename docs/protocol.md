@@ -40,7 +40,7 @@ DDR 領域ヘッダーの版 2（§1.3）、DT の `rp1,abi = <3>`。ファー�
 | 0x40〜0xbf | ファームの状態語（§9） | rp1-rt |
 | 0xc0〜0xff | link wake mailbox（§4.1） | proc0 / Linux |
 | 0x100〜 | 宣言した領域の SRAM 部分 | 端点 |
-| 0x17c0〜0x18bf | SCMI shmem | Linux / proc0 |
+| 0x17c0〜0x18bf | SCMI shmem | Linux / SCMI の担当コア（既定 proc0） |
 
 0x00〜0x3f は凍結する。新しい語は足さない。
 
@@ -345,7 +345,7 @@ ticket を介さない通知と注意点:
   呼ばないこと、`pulse_new_terminals` を守る条件分岐が少なくとも 1 つあり、そのそれぞれでエポックが等しい側の辺から、
   ISRAM の外も cold 関数も呼ばずにループへ戻る（または `wfe` に達する）経路が少なくとも 1 本あることを確かめる。
   等しい側のすべての経路を調べるのではないので、別の経路にある ISRAM の外への呼び出しは見ない。
-  `cargo rp1 check --hot-exits 0` は、ISRAM の関数内のループの完了した毎回の反復で ISRAM の外へ出る呼び出しが
+  `cargo rp1 check <elf> --hot-exits 0` は、ISRAM の関数内のループの完了した毎回の反復で ISRAM の外へ出る呼び出しが
   無いことを確かめる（条件付きの呼び出しは数えない。規則は [build.md](build.md#hot-exit-の検査)）。owner を直接使うループ（`ready` / `pulse`）は
   `owner_mut` で取り出す。使い方は `examples/dual-core/src/main.rs` の `serve`。
 
@@ -671,7 +671,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 - payload の型は `#[derive(rp1_proto::Message)]`: generic でない `#[repr(C)]` の struct、パディング無し、どのビット列も有効
   （`bool` や参照を持たない）。Rust の enum は derive が拒否する。wire 上の列挙は整数のフィールドにし、値の検査は
   受け取った側のアプリケーションが行う。転送は長さと seq しか検査しない（§2.3）ので、整数フィールドの意味の検査は自動では行われない。
-- 型 ID（64 bit）は型名・サイズ・各フィールドのオフセットと型から derive が計算し、note に入る。Linux 側で端点を開く呼び出し
+- 型 ID（64 bit）はモジュールパスを含む型名・サイズ・各フィールドのオフセットと型から derive が計算し、note に入る。Linux 側で端点を開く呼び出し
   （`ring_rx::<T>` など）は型 ID が一致しなければ失敗する。
 - エンディアンは両側リトルエンディアン（固定）。
 

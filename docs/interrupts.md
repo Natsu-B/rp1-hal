@@ -7,7 +7,7 @@ RP1 の Cortex-M3 2 コアでの割り込みの扱い（実装済みの範囲と
 
 各コアは自分の NVIC（外部 64 本）とベクタ表を持つ。RP1 の割り込み源 n は、NVIC の IRQ n と
 PCIe MSI-X の vector n に同じ番号で出る（STATIC、regdb）。両コアの NVIC に同じ線が届くことは
-TIMER_1・IO_BANK0・SPI0 を proc1 で見た（HW）だけで、ほかの線の proc1 側は推測（HYP、§4）。
+TIMER_1・IO_BANK0・SPI0 などで確認した（HW、§4）。公開する線はボード表で両コアに許可している（STATIC）。
 どのコアで受けるかは、そのコアの NVIC で線を有効にするかどうかで決まる。
 
 STATIC（`rp1-rt`）:
@@ -194,10 +194,10 @@ Linux が SET すると、例外復帰までその bit は残る（STATIC）。A
 ## 2. 所有
 
 STATIC（`rp1-build`、`cargo-rp1`）: 線は宣言で所有したコアにだけ渡る。生成される `ProcNResources.irq` に
-`rp1_rt::interrupt::Line<N>` が入り、`Line` で NVIC の有効・無効・pending を操作する。周辺側の
+`rp1_rt::interrupt::Binding` が入り、参照先の `Line` で NVIC の有効・無効・pending を操作する。周辺側の
 割り込みマスクはドライバ（または PAC）で別に開ける。`Line` も周辺のトークンも相手コアには無い。
 
-| 宣言 | `ProcNIrq` のフィールド |
+| 宣言 | `ProcNIrq` のフィールド（`Line` は `Binding` の参照先） |
 |---|---|
 | `gpio_irq = [..]` | `IO_BANK0: Line<0>` と各ピンの `gpioN: PinIrq<N, CORE>` |
 | `doorbell = N` | `IO_BANK0` はドアベル専用なら `FixedDoorbell`、アプリハンドラと共用する生成線なら `SharedDoorbell`。ドアベル自体は `ProcNResources.doorbell: rp1::DoorbellK` |
@@ -206,12 +206,12 @@ STATIC（`rp1-build`、`cargo-rp1`）: 線は宣言で所有したコアにだ�
 | raw `spi0` / `spi1` / `spi2` / `spi3` / `spi5` | `SPIn: Line<{19+n}>` |
 | `timer = ["ALARMn"]` | `TIMER_n: Line<{26+n}>` |
 | `wait_timer = "ALARMn"` | `ProcNResources.wait_timer: WaitTimer` と自動 TIMER_n ハンドラ |
-| UART0〜4 / SPI0〜3・5 / I2C0〜3 / PWM0・1 と同じコアの `wait_timer` | インスタンスの Parts が線を所有し、ISRAM のハンドラを生成 |
+| UART0〜4 / SPI0〜3・5 / I2C0〜3 / PWM0・1 と同じコアの `wait_timer` | インスタンスの Parts（PWM は Token）が線を所有し、ISRAM のハンドラを生成 |
 | raw `uart0`〜`uart4` | `UART0: Line<25>`、`UART1`〜`UART4`: 42〜45 |
 | `adc` と同じコアの `wait_timer` | `rp1::AdcParts` が線を所有し、ISRAM の ADC_FIFO ハンドラを生成 |
 | raw `adc` | `ADC_FIFO: Line<52>` |
 
-- 生成と ELF 検査は `rp1_build::board::irq_routes_for()` を共用する。
+- 生成と ELF 検査は `rp1_build::board::irq_routes_for(core)` を共用する。
 - `cargo rp1 check` / `build` は、既定ハンドラ以外のベクタを note の OWNERSHIP と照合する。所有しない線や
   表に無い線にハンドラを置くとビルドエラー。
 - 渡さない線: `log` の UART0、`host_irq = true` のときの `TIMER_3`、システム用の PCIE_OUT（53）・
@@ -289,8 +289,8 @@ USB の線は公開していない。
 
 掃引の行（I2C0/2/3・SPI1/3・ADC_FIFO・PWM1・IO_BANK1/2）は「源を止める → pending を消す → 源を立てる →
 pending を確認 → 止めて消す」の対照つきで、その線の NVIC pending bit だけが立つことを見た。掃引は proc0 の
-NVIC だけを見ている。proc1 で受けたのは TIMER_1・IO_BANK0・SPI0 だけで、掃引した線を proc1 で受けられる
-ことと、掃引した線でハンドラに入ることは、同じ経路の線からの推測（HYP）。
+NVIC だけを見ている。この掃引だけでは、掃引した線を proc1 で受けられる
+ことも、その線でハンドラに入ることも確認できない。
 
 | 線 | 結果 | 根拠 |
 |---|---|---|

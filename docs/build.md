@@ -1,23 +1,23 @@
 # ビルドの流れ（設計 E、2026-10-23 草案）
 
-宣言から起動一式までを、利用者は `cargo rp1 build` 1 回で作る。中でやることと、各段階で止める検査を決める。
+宣言から起動一式までを、利用者は `cargo rp1 build` と `cargo rp1 bundle` で作る。中でやることと、各段階で止める検査を決める。
 
 ## 1. 道具
 
 | 道具 | 種類 | 役割 |
 |---|---|---|
 | `rp1-build` | ライブラリ（ファーム crate の build.rs から呼ぶ） | 宣言とボード表を読み、型・linker script・note・overlay を生成する |
-| `cargo-rp1` | cargo のサブコマンド（ホストで動く） | ファームのビルド、ELF 検査、overlay の試し当て、起動一式の組み立て、配置、実機の起動と表示 |
-| `rp1boot` | ローダー（aarch64、no_std） | 起動一式の一部。ビルド済みを配布し、ソースからも作れる（§5） |
+| `cargo-rp1` | cargo のサブコマンド（ホストで動く） | ファームのビルド、ELF 検査、overlay の試し当て、起動一式の組み立て。配置、実機の起動と表示は未実装 |
+| `rp1boot` | ローダー（aarch64、no_std） | 起動一式の一部。ソースから作る。ビルド済みの配布は案（§5） |
 
-## 2. `cargo rp1 build` の段階
+## 2. ビルドから起動一式までの段階
 
 ```
 ① 宣言の検査と生成（build.rs → rp1_build::configure）
 ② ファームのコンパイルとリンク（cargo build --target thumbv7m-none-eabi --release）
 ③ ELF 検査（cargo-rp1）
-④ overlay の試し当て（cargo-rp1）
-⑤ 起動一式の組み立て（cargo-rp1）
+④ overlay の試し当て（任意、cargo rp1 check <elf> --dtb <file>）
+⑤ 起動一式の組み立て（cargo rp1 bundle）
 ```
 
 ### ① 宣言の検査と生成（build.rs）
@@ -30,10 +30,10 @@
 | `rp1-layout.x` | 共有 SRAM（イメージ 48 KiB / link ページ 16 KiB / 予約）、ISRAM・DSRAM（共通イメージ、スタック）、`.note.rp1` と `.rp1.dtbo` を非ロードの節に置く指定、予算の `ASSERT` | `cargo:rustc-link-arg=-T…` |
 | `70-rp1.rules` | UIO ノードの udev ルール（宣言の `uio_group` に `rp1:*` を 0660、`rp1:header` を 0440） | `cargo rp1 build` が最後に `udev rules for group <group>: <パス>` の 1 行で場所を示す。`lab/realos/prepare-rootfs.sh` の `UIO_RULES` に渡せる |
 | `cargo:rustc-cfg` | `rp1_log` | `log!` 等の条件分岐 |
-| `cargo:rerun-if-changed` | Cargo.toml、ボード表 | 再生成の条件 |
+| `cargo:rerun-if-changed` | Cargo.toml、指定した DTB など | 再生成の条件 |
 
 - 宣言のエラー（declaration-and-note.md §1.4）はここで止める。
-- overlay は rp1-build が FDT を直接書き出す（`dtc` に依存しない）。外部参照は `__fixups__`、内部参照は `__local_fixups__` に入れる。
+- overlay は rp1-build が DTS を生成し、`dtc -@` でコンパイルする。
 - 生成物はすべて決定的（同じ宣言・同じボード表・同じ commit なら同じバイト列）。note の FIRMWARE レコードのソースハッシュは git の HEAD から取り、取れなければ 0。
   そのため commit が違うとコードが同じでも像は違う: note の commit（20 B）と CRC、`.rp1.dtbo` が持つ note の写し、link コードが出す像では `.rodata` の note の SHA-256（32 B）。
   2 つの commit の像を比べるときはこれらのバイトを除く。
@@ -41,7 +41,7 @@
 ### ② コンパイルとリンク
 
 - ターゲットは `thumbv7m-none-eabi`、**stable の Rust** で作れることを条件にする（`global_asm!`、`#[unsafe(naked)]` は stable）。
-- `rp1-rt` の `link.x` が `rp1-layout.x` を INCLUDE する。
+- `rp1-build` が `rp1-rt` の `link.x` を組み込んだ `rp1-layout.x` を linker に渡す。
 - 予算超過（共有 SRAM のイメージ 48 KiB、DSRAM のスタック + static、ISRAM の共通イメージ 8 KiB）は linker の `ASSERT` で止まる。
 
 ### ③ ELF 検査（確実に分かることだけ、design.md §5.2）
@@ -52,17 +52,17 @@
 | LDREX/STREX の対象 | 逆アセンブルし、関数をまたいでレジスタの値を追う（下の「既知の前提」）。どの経路でも private DSRAM を指すと示せない排他命令（アドレスが分からない、DSRAM の外）はエラー。知らない綴りの排他命令、条件の付いていない IT ブロックの命令（`bkpt` を除く）、像の中で関数の入口でない所への `bl` / `blx` もエラー | 型と配置が主な保証なので、これは補助 |
 | `#[shared]` の節の中身 | ELF では検査しない。`#[shared]` は型が `SharedSafe` であることをコンパイル時に要求する（`rp1-macros`）。`#[unsafe(link_section = ".shared")]` を手で付けた static はこの検査を通らず、印も無いので `cargo rp1 check` は区別できない | マクロ経由はコンパイルエラー。手書きの節指定は検査の外 |
 | note と overlay | `.note.rp1` の CRC・形式、`.rp1.dtbo` が FDT として読めること | 壊れていればエラー |
-| 禁止事項 | watchdog TRIGGER（0x4015_4000 bit31）などの禁止アドレスへのリテラル | 警告（AGENTS.md の禁止事項に対応） |
+| 禁止事項（案、未実装） | watchdog TRIGGER（0x4015_4000 bit31）などの禁止アドレスへのリテラル | 警告（AGENTS.md の禁止事項に対応） |
 
 ### ④ overlay の試し当て
 
-- ボード表に、対応するカーネル系列ごとの基準 DTB（Raspberry Pi の配布物、`__symbols__` 付き）の SHA-256 と入手先を持たせる。
-  手元にあれば libfdt（`fdtoverlay` と同じ実装）で当て、参照が全部解決すること・RP1 所有のノードが無効になることを確かめる。
-- 基準 DTB が手元に無ければ警告して先へ進む（CI では必須にする）。
+- 案（未実装）: ボード表に、対応するカーネル系列ごとの基準 DTB（Raspberry Pi の配布物、`__symbols__` 付き）の SHA-256 と入手先を持たせる。
+  現在は `cargo rp1 check <elf> --dtb <file>` または build.rs の `RP1_BOARD_DTB` で指定した DTB に `rp1-dt` で当て、起動時の結果を予測する（STATIC）。
+- DTB の指定が無ければ試し当ては行わない。
 
 ### ⑤ 起動一式の組み立て
 
-`cargo rp1 bundle <elf> --kernel <Image[.gz]> [--initramfs <file>]` が、リンク済みの ELF から次を書く（STATIC）。
+`cargo rp1 bundle <elf> --kernel <Image[.gz]> [--initramfs <file>] [--loader rp1boot.img] --out <dir>` が、リンク済みの ELF から次を書く（STATIC）。
 
 ```
 <出力先>/
@@ -79,17 +79,17 @@
 
 | コマンド | すること |
 |---|---|
-| `cargo rp1 check --dtb <file> [--allow-boot-disable]` | 実際の DTB（ファームが渡す DTB に config.txt の overlay を当てたもの）に overlay を当て、ローダーと同じコード（`rp1_dt::check::enforce`）で起動時に無効化されるノードを予測して表示する。衝突による無効化は既定で失敗（`--allow-boot-disable` で警告）、ローダーが停止する場合（保護ノード・`on_conflict = "refuse"`）は常に失敗。gpiomem 方針だけの無効化は表示のみ。環境変数 `RP1_BOARD_DTB` を与えるとビルド（build.rs）も同じ予測で止まる（STATIC） |
-| `cargo rp1 check --budget <budgets.toml> <name>` | 像を `budgets.toml` の `[<name>]` の行と比べ、大きさ・NOTE・hot exit の上限を超えれば失敗する。キー・上限の読み方・失敗時の表示は [予算の検査](#予算の検査)（STATIC） |
-| `cargo rp1 check --require-schema <n> --require-source <commit>` | NOTE の版と source commit（40 桁）が違う像を拒否する（STATIC） |
-| `cargo rp1 check`（常時） | 常駐部（`#[rp1_rt::resident]`、link.x の `__rp1_resident_text`〜`__rp1_resident_text_end`）の関数数と、そこから常駐でない関数への直接呼び出し（呼び出し元と呼び出し先の組）の数を表示し、0 でなければ組を列挙して警告する。`--budget` の行に `resident_calls`（記録した基準値）があれば数をそれと並べて表示し、超えたら警告する。どちらも失敗にはしない。呼び出しグラフは自動 ISRAM 配置と同じ直接分岐の解析で、間接呼び出しは数えない（STATIC） |
-| `cargo rp1 check`（常時）: 安全出力の常駐 | NOTE の SAFETY_OUTPUTS レコード（[declaration-and-note.md](declaration-and-note.md) §2.2）が安全出力を宣言する像だけ。`cargo rp1 build` も最後の link の後に同じ規則を当てる。根は 2 つの SysTick ベクタ（各コアの表の 15 番）が入れる handler で、`__rp1_p0_SysTick` / `__rp1_p1_SysTick` の大きさのある関数であること、全体が常駐 ISRAM にあること、命令があることを求める。core 終了の hook `__rp1_safety_end` は単独の関数として像にあるときだけ根に加わる（たいてい inline される）。根から直接の分岐（`b`、`bl`、即値の `blx`、`cbz` / `cbnz`、条件つきも）を逆アセンブルの番地で辿り、linker の長距離 thunk（`movw` / `movt` / `bx ip`）は本体を確かめて行き先へ進む。届く関数（thunk も）は全体が常駐部（常駐 ISRAM か常駐 text）に収まること、読めない行き先と大きさのある関数に属さない行き先は失敗。失敗は根からの経路を挙げる。辿らないもの: アプリの `Safe::service` の経路（owner のスレッドか IRQ）、`__rp1_safety_end` が畳み込まれた終了の処理（`finish`、panic、fault）、間接分岐と分岐表。`lab/safe-outputs/static_check.py` の辿り方を移したもので、lab の検査はさらに間接分岐、分岐表の行き先、データの番地、表と行の配置を調べる（lab と example の CI 行だけ）。SAFETY_OUTPUTS レコードの無い像は作り直しを求めて失敗する。方針: 安全出力のある像は release の opt-level（`"s"`）で作り、`"z"` は扱わない（根拠: `"z"` で作った lab/safe-outputs の像は gate の補助関数が常駐部の外に出て、この規則で拒否された）。上の常駐部の警告（`resident_calls`、`resident_reach`）は失敗にしない報告のまま（STATIC） |
-| `cargo rp1 check`（常時）: hot exits | ISRAM の関数内のループの完了した毎回の反復、または ISRAM のハンドラの戻る毎回の進入で必ず実行され、ISRAM の外へ出る呼び出し（hot exit）と、同じ位置の間接呼び出し、hot exit の候補、ISRAM の外にあるベクタハンドラを数えて表示する。規則・失敗にする場合・上限は [hot exit の検査](#hot-exit-の検査)（STATIC） |
-| `cargo rp1 check --hot-exits <n>` ほか | `--hot-exits` `--hot-indirect` `--hot-candidates` `--handlers-outside-isram` のどれかを渡すと、それぞれの数が上限を超える像を拒否する。渡さなかった種類の上限は 0（[hot exit の上限](#hot-exit-の上限)、STATIC） |
-| `cargo rp1 deploy --tftp <dir>` / `--sd <mount>` | 起動一式を置く。上書き前に退避し、SHA-256 を表示する |
-| `cargo rp1 run` | deploy → 再起動のフック（利用者が設定するコマンド。例: `cm5ctl.py force-boot`）→ UART の表示（`log!` の UART0 と Linux コンソール） |
-| `cargo rp1 size` | ③ の予算表だけを表示 |
-| `cargo rp1 note <elf>` | note を人が読める形で表示 |
+| `cargo rp1 check <elf> --dtb <file> [--allow-boot-disable]` | 実際の DTB（ファームが渡す DTB に config.txt の overlay を当てたもの）に overlay を当て、ローダーと同じコード（`rp1_dt::check::enforce`）で起動時に無効化されるノードを予測して表示する。衝突による無効化は既定で失敗（`--allow-boot-disable` で警告）、ローダーが停止する場合（保護ノード・`on_conflict = "refuse"`）は常に失敗。gpiomem 方針だけの無効化は表示のみ。環境変数 `RP1_BOARD_DTB` を与えるとビルド（build.rs）も同じ予測で止まる（STATIC） |
+| `cargo rp1 check <elf> --budget <budgets.toml> <name>` | 像を `budgets.toml` の `[<name>]` の行と比べ、大きさ・NOTE・hot exit の上限を超えれば失敗する。キー・上限の読み方・失敗時の表示は [予算の検査](#予算の検査)（STATIC） |
+| `cargo rp1 check <elf> --require-schema <n> --require-source <commit>` | NOTE の版と source commit（40 桁）が違う像を拒否する（STATIC） |
+| `cargo rp1 check <elf>`（常時） | 常駐部（`#[rp1_rt::resident]`、link.x の `__rp1_resident_text`〜`__rp1_resident_text_end`）の関数数と、そこから常駐でない関数への直接呼び出し（呼び出し元と呼び出し先の組）の数を表示し、0 でなければ組を列挙して警告する。`--budget` の行に `resident_calls`（記録した基準値）があれば数をそれと並べて表示し、超えたら警告する。どちらも失敗にはしない。呼び出しグラフは自動 ISRAM 配置と同じ直接分岐の解析で、間接呼び出しは数えない（STATIC） |
+| `cargo rp1 check <elf>`（常時）: 安全出力の常駐 | NOTE の SAFETY_OUTPUTS レコード（[declaration-and-note.md](declaration-and-note.md) §2.2）が安全出力を宣言する像だけ。`cargo rp1 build` も最後の link の後に同じ規則を当てる。根は 2 つの SysTick ベクタ（各コアの表の 15 番）が入れる handler で、`__rp1_p0_SysTick` / `__rp1_p1_SysTick` の大きさのある関数であること、全体が常駐 ISRAM にあること、命令があることを求める。core 終了の hook `__rp1_safety_end` は単独の関数として像にあるときだけ根に加わる（たいてい inline される）。根から直接の分岐（`b`、`bl`、即値の `blx`、`cbz` / `cbnz`、条件つきも）を逆アセンブルの番地で辿り、linker の長距離 thunk（`movw` / `movt` / `bx ip`）は本体を確かめて行き先へ進む。届く関数（thunk も）は全体が常駐部（常駐 ISRAM か常駐 text）に収まること、読めない行き先と大きさのある関数に属さない行き先は失敗。失敗は根からの経路を挙げる。辿らないもの: アプリの `Safe::service` の経路（owner のスレッドか IRQ）、`__rp1_safety_end` が畳み込まれた終了の処理（`finish`、panic、fault）、間接分岐と分岐表。`lab/safe-outputs/static_check.py` の辿り方を移したもので、lab の検査はさらに間接分岐、分岐表の行き先、データの番地、表と行の配置を調べる（lab と example の CI 行だけ）。SAFETY_OUTPUTS レコードの無い像は作り直しを求めて失敗する。方針: 安全出力のある像は release の opt-level（`"s"`）で作り、`"z"` は扱わない（根拠: `"z"` で作った lab/safe-outputs の像は gate の補助関数が常駐部の外に出て、この規則で拒否された）。上の常駐部の警告（`resident_calls`、`resident_reach`）は失敗にしない報告のまま（STATIC） |
+| `cargo rp1 check <elf>`（常時）: hot exits | ISRAM の関数内のループの完了した毎回の反復、または ISRAM のハンドラの戻る毎回の進入で必ず実行され、ISRAM の外へ出る呼び出し（hot exit）と、同じ位置の間接呼び出し、hot exit の候補、ISRAM の外にあるベクタハンドラを数えて表示する。規則・失敗にする場合・上限は [hot exit の検査](#hot-exit-の検査)（STATIC） |
+| `cargo rp1 check <elf> --hot-exits <n>` ほか | `--hot-exits` `--hot-indirect` `--hot-candidates` `--handlers-outside-isram` のどれかを渡すと、それぞれの数が上限を超える像を拒否する。渡さなかった種類の上限は 0（[hot exit の上限](#hot-exit-の上限)、STATIC） |
+| 案（未実装）: `cargo rp1 deploy --tftp <dir>` / `--sd <mount>` | 起動一式を置く。上書き前に退避し、SHA-256 を表示する |
+| 案（未実装）: `cargo rp1 run` | deploy → 再起動のフック（利用者が設定するコマンド。例: `cm5ctl.py force-boot`）→ UART の表示（`log!` の UART0 と Linux コンソール） |
+| 案（未実装）: `cargo rp1 size` | ③ の予算表だけを表示 |
+| 案（未実装）: `cargo rp1 note <elf>` | note を人が読める形で表示 |
 
 排他命令の検査では、`TBB` / `TBH` の添字の上限を命令列から求め、読み取り専用の表から分岐先を得る。
 呼び出し元で確定する引数や、スタックを経由する列挙型の値の範囲は追跡しない。上限が無い場合は、命令の直後のデータの
@@ -142,12 +142,12 @@ gpiomem を、予測どおり rp1boot が無効化した。
 起動後の `/sys/firmware/fdt` は rp1boot が overlay と無効化を済ませた後の木なので使えない（`/rp1-firmware` があれば
 `check --dtb` はエラーにする）。
 
-設定（再起動のフック、シリアルポート、TFTP の置き場所）はワークスペースの `.cargo/rp1.toml` に置く（利用者の環境ごとの値で、
+案（未実装）: 設定（再起動のフック、シリアルポート、TFTP の置き場所）はワークスペースの `.cargo/rp1.toml` に置く（利用者の環境ごとの値で、
 ファームの宣言とは分ける）。
 
 ### 予算の検査
 
-`cargo rp1 check --budget <budgets.toml> <name>` は、像を `budgets.toml` の `[<name>]` の行と比べる。行のキー（STATIC）:
+`cargo rp1 check <elf> --budget <budgets.toml> <name>` は、像を `budgets.toml` の `[<name>]` の行と比べる。行のキー（STATIC）:
 
 | キー | 内容 | 合わないとき |
 |---|---|---|
@@ -307,12 +307,12 @@ park ハンドラは `park handler, not counted: <関数> at 0x… (vector …)`
 ## 4. Linux 側のアプリ
 
 - `rp1-linux` は普通の std の crate。ターゲットは `aarch64-unknown-linux-gnu`（または musl）。
-- note は実行時に DT のコピー（`/proc/device-tree/rp1-firmware/rp1,note`）から読むので、ビルド時にファームの ELF は要らない。
-  型は `protocol` crate を共有するので、食い違いはコンパイル時と open 時（型 ID）に分かる。
+- note は実行時に DT のコピー（`/sys/firmware/devicetree/base/rp1-firmware/rp1,note`）から読むので、ビルド時にファームの ELF は要らない。
+  共有型（例: 利用者の `protocol` crate）の登録値との食い違いはファームのコンパイル時に、Linux 側との型 ID の食い違いは端点の open 時に分かる。
 
 ## 5. ローダー（rp1boot）の作り方
 
-- 起動一式にはビルド済みの `rp1boot.img` を入れる（`rp1boot-bin` crate に同梱し、版と SHA-256 を固定）。
+- 起動一式には `--loader` で指定した `rp1boot.img` を入れる（`rp1boot-bin` crate への同梱と版・SHA-256 の固定は案）。
 - ソースから作る場合は `cargo build -p rp1boot --target aarch64-unknown-none-softfloat --release` と
   `llvm-objcopy -O binary`。旧 PoC は nightly と `-Z build-std` を使っていたが、**rp1boot は stable と rustup 配布の
   `aarch64-unknown-none-softfloat` の core/alloc で作れる**（2026-10-29、STATIC + HW）。
@@ -323,9 +323,9 @@ park ハンドラは `park handler, not counted: <関数> at 0x… (vector …)`
 ## 6. CI（ホストだけで回すもの）
 
 - `rp1-proto` の単体試験（リング・SeqLock・overwrite の追い越し・型 ID）。
-- `rp1-build` の生成物のゴールデン試験（宣言の例 → rp1.rs / layout / note / overlay / config.txt のバイト列）と、宣言エラーの負例。
-- 例のファームを ③ まで通す。④ は基準 DTB を CI のキャッシュに置いて必須にする。
-- 実機の試験は CI に入れない（`cargo rp1 run` と手順書で行う）。
+- `rp1-build` の生成物の試験（note・overlay など）と、宣言エラーの負例。
+- 例のファームを ③ まで通す。④ は基準 DTB を CI のキャッシュに置いて必須にする案（未実装）。
+- 実機の試験は CI に入れない（手順書で行う。`cargo rp1 run` は未実装）。
 
 ## 7. 決めたいこと（設計 E の論点）
 
