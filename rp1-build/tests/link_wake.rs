@@ -472,6 +472,22 @@ fn record_errors_precede_duplicates_missing_and_conflicts() {
         data[at(kind) - 8] = 0x39;
         check(data, Error::Missing { kind });
     }
+    // A bad PIO owner precedes the startup pin that OWNERSHIP does not claim.
+    let mut pio = bytes.clone();
+    pio[at(note::LINK_WAKE) + 7] = 25;
+    let claim = at(note::OWNERSHIP) + 4;
+    pio[claim..claim + 4].copy_from_slice(&[
+        note::ownership_kind::BLOCK,
+        3,
+        rp1_proto::BlockId::Pio as u8,
+        0,
+    ]);
+    check(
+        pio,
+        Error::Record {
+            kind: note::OWNERSHIP,
+        },
+    );
     // A repeated valid record precedes the missing mandatory record.
     let mut duplicate = bytes.clone();
     duplicate[at(SAFETY) - 8] = 0x39;

@@ -286,6 +286,7 @@ impl<'a> Note<'a> {
         if regions != 0 && note.get(LINK_WAKE).is_none() {
             return Err(Error::Missing { kind: LINK_WAKE });
         }
+        note.validate_pio()?;
         let wake_link = if let Some(record) = note.get(LINK_WAKE) {
             let wake = LinkWake::parse(record.value)?;
             let link = LinkV2::parse(note.get(LINK).ok_or(Error::Missing { kind: LINK })?)?;
@@ -322,7 +323,6 @@ impl<'a> Note<'a> {
             }
             None
         };
-        note.validate_pio()?;
         let area = note.shm_area();
         let lab = note.lab().is_some();
         let mut sram_end = crate::wire::REGION_START;
