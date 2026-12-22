@@ -48,6 +48,9 @@ impl Firmware {
 
         let direct_rpc = rpc && down.notify_irq && up.notify_irq && session.wake.rpc_reply_wake;
         if direct_rpc {
+            // Attaching resolves the route again; an unusable one must be refused before this
+            // first store.
+            self.index.doorbell_pin(down.core - 1)?;
             crate::link_wake::retire_rpc_wait(&session, up.sram_offset as usize)?;
         }
         let rx = self.attach_rx(up, up_map, session.clone(), rpc)?;

@@ -754,6 +754,33 @@ mod direct {
         assert_eq!(direct.page.read(DOORBELL), 1 << 27);
     }
 
+    /// An unknown request route is refused before an exited client's arm is retired.
+    #[test]
+    fn an_unknown_request_route_refuses_the_client_before_any_store() {
+        use crate::tests::trace::{self, Op};
+        let mut direct = Direct::new();
+        let session = direct.rig.fw.session().unwrap();
+        let mut bytes = direct.rig.fw.note.clone();
+        let link = Note::parse(&bytes)
+            .unwrap()
+            .get(rp1_proto::note::LINK)
+            .unwrap();
+        let kind = link.value.as_ptr() as usize - bytes.as_ptr() as usize + 4 + 16 + 3;
+        bytes[kind] = 2;
+        let crc = rp1_proto::note::crc32(&bytes[32..]);
+        bytes[20..24].copy_from_slice(&crc.to_le_bytes());
+        direct.rig.fw = firmware(bytes, Some(session));
+        direct.link().write(UP + RX_WAIT, 7);
+        shm::take_store_count();
+        trace::start(None);
+        let result = direct.open_any();
+        let log = trace::stop();
+        assert!(matches!(result, Err(Error::Unsupported)));
+        assert!(log.iter().all(|&(_, op, _)| op == Op::Read), "{log:?}");
+        assert_eq!(shm::take_store_count(), 0);
+        assert_eq!(direct.link().read(UP + RX_WAIT), 7);
+    }
+
     /// The PCIe accesses of a direct RPC, traced around the request doorbell.
     mod scan {
         use super::*;
