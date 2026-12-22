@@ -2,6 +2,9 @@
 
 STATIC
 
+- **STATIC.** A UART IRQ flush reads BUSY once more at expiry and succeeds
+  if the last stop bit has left the wire. Host test.
+
 - **STATIC.** An admitted SPI IRQ flush samples the wire once more on timeout.
   An idle bus succeeds without cancellation. A fresh device error takes precedence
   over the timeout. Host test.

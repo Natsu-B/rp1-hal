@@ -350,14 +350,20 @@ fn flush_tail(
             return Ok(());
         }
         let now = now();
-        if now >= end.instant() {
-            return Err(Error::Timeout);
-        }
+        // At expiry the capped delay returns immediately for one last flags read.
+        let expired = now >= end.instant();
         // Every alarm is capped by the same absolute deadline.
         // Once the first deadline passes, only single-bit sleeps remain.
         let bit = now.ticks().saturating_add(u64::from(bit_us));
         let next = first.max(bit).min(end.instant().ticks());
         flags = wake(Instant::from_ticks(next))?;
+        if expired {
+            return if flags & FR_BUSY == 0 {
+                Ok(())
+            } else {
+                Err(Error::Timeout)
+            };
+        }
     }
 }
 
@@ -703,6 +709,26 @@ mod tests {
     }
 
     #[test]
+    fn flush_rechecks_busy_when_the_deadline_passes_after_the_flags_read() {
+        let end = Deadline::at(Instant::from_ticks(100));
+        let mut samples = 0;
+        let result = flush_tail(
+            FR_BUSY | FR_TXFE,
+            110,
+            8,
+            end,
+            || end.instant(),
+            |next| {
+                assert_eq!(next, end.instant());
+                samples += 1;
+                Ok(FR_TXFE)
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(samples, 1);
+    }
+
+    #[test]
     fn physical_flush_needs_wire_idle_and_can_finish_on_the_deadline() {
         for idle in [false, true] {
             let now = Cell::new(100);
@@ -716,12 +742,12 @@ mod tests {
                 || Instant::from_ticks(now.get()),
                 |next| {
                     wakes += 1;
-                    assert_eq!(next.ticks(), [120, 128, 135][wakes - 1]);
+                    assert_eq!(next.ticks(), [120, 128, 135, 135][wakes - 1]);
                     now.set(next.ticks());
                     Ok(FR_TXFE | if wakes == 3 && idle { 0 } else { FR_BUSY })
                 },
             );
-            assert_eq!(wakes, 3);
+            assert_eq!(wakes, if idle { 3 } else { 4 });
             assert_eq!(got, if idle { Ok(()) } else { Err(Error::Timeout) });
         }
     }
