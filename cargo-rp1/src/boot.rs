@@ -149,8 +149,16 @@ pub fn assemble(input: &Input<'_>) -> Result<BootSet> {
     })
 }
 
-/// Write the boot set (and an optional prebuilt loader) into `dir`, which must not hold one.
+/// Write the boot set (and an optional prebuilt loader) into `dir`, replacing its files.
+/// Without `loader`, a loader already in `dir` is refused: the manifest would not list it.
 pub fn write(dir: &Path, set: &BootSet, firmware: &[u8], loader: Option<&[u8]>) -> Result<String> {
+    if loader.is_none() && dir.join(LOADER).symlink_metadata().is_ok() {
+        return Err(format!(
+            "{} already holds {LOADER}: pass --loader or remove it",
+            dir.display()
+        )
+        .into());
+    }
     std::fs::create_dir_all(dir)?;
     let mut files: Vec<(&str, &[u8])> = vec![
         ("config.txt", set.config.as_bytes()),
@@ -221,6 +229,32 @@ mod tests {
         assert!(base("", &["initramfs foo".into()], &k));
         assert!(base("", &[], &[0u8; 100]));
         assert!(!base("", &[], &k));
+    }
+
+    #[test]
+    fn write_refuses_a_loader_the_manifest_would_not_list() {
+        let set = assemble(&Input {
+            firmware: &[1],
+            kernel: &image(),
+            initramfs: None,
+            cmdline: "",
+            config_extra: &[],
+        })
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("boot");
+        assert!(!write(&dir, &set, &[1], None).unwrap().contains(LOADER));
+        write(&dir, &set, &[1], None).unwrap();
+        assert!(
+            write(&dir, &set, &[1], Some(&[2]))
+                .unwrap()
+                .contains(LOADER)
+        );
+        let e = write(&dir, &set, &[3], None).unwrap_err().to_string();
+        assert!(e.contains(LOADER) && e.contains("--loader"), "{e}");
+        assert_eq!(std::fs::read(dir.join("rp1.elf")).unwrap(), [1]);
+        write(&dir, &set, &[1], Some(&[4])).unwrap();
+        assert_eq!(std::fs::read(dir.join(LOADER)).unwrap(), [4]);
     }
 
     #[test]

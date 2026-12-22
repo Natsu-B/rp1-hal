@@ -73,6 +73,8 @@
 順序は ELF → 束 → cmdline.txt。cmdline.txt は束の id から作るトークン `rp1.bundle=` を末尾に持つので、束（と中の ELF・note）より
 後でしか決まらない。config.txt・cmdline.txt のハッシュは note に入れない（BOOT レコードのハッシュは 0。declaration-and-note.md §2.2・§4）。
 
+出力先に同名のファイルがあれば置き換える。`--loader` なしで出力先に `rp1boot.img` があれば、何も書かずに失敗する（manifest.txt に載らない古いローダーが残るため）。
+
 本来のカーネルと initramfs は利用者が用意し、`--kernel` / `--initramfs` で渡す（束に入る）。
 
 ## 3. 他のサブコマンド

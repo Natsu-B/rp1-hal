@@ -2,6 +2,9 @@
 
 STATIC
 
+- **STATIC.** `cargo rp1 bundle` without `--loader` fails if the output directory already holds
+  `rp1boot.img`. The old loader was left there and missing from `manifest.txt`. Host test.
+
 - **STATIC.** rp1boot logs the AON pull layout it selected from the firmware DTB. It does not
   compare the layout with the chip stepping.
 
