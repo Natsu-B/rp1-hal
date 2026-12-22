@@ -7,6 +7,10 @@ STATIC
   a zero or out-of-range configured timeout. These include a UART in reset, a busy or
   recovering ADC and an unavailable wait IRQ. Empty UART reads and writes still return
   zero. Host tests.
+- **STATIC.** SPI exchanges with an unread native frame return `Busy` before checking
+  the deadline, even with a zero timeout. `try_recover` cancels a forgotten transfer
+  and returns `Busy` if stop cannot be confirmed. Host tests.
+
 - **STATIC.** Breaking change for callers of the hidden `rp1_rt::status::__state_word`:
   it now requires `unsafe`. Only the safety gate may load and store this word.
 

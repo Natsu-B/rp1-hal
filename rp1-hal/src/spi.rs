@@ -967,8 +967,8 @@ impl<const N: u8, P: CompletePins<N>, I> Spi<N, P, Controller, I> {
     }
 
     fn recover_with(&mut self, io: &mut impl Io) -> Result<(), Error> {
-        if self.state == State::Stopping {
-            stop(io)?;
+        if self.state != State::Idle {
+            self.cancel_with(io)?;
             if !io.sys_current_strict(&self.clocks) {
                 return Err(Error::Precondition);
             }
@@ -1359,7 +1359,7 @@ impl<W: Word, const N: u8, P: CompletePins<N>, I> Bus<W> for Polling<'_, N, P, I
         _: sealed::Key,
         end: Option<Deadline>,
     ) -> Result<sealed::Admitted<W>, Error> {
-        self.spi.check_state(W::BITS)?;
+        self.spi.check_exchange(W::BITS)?;
         poll_context()?;
         let end = end.map_or_else(|| default_deadline(self.config), Ok)?;
         let end = admit_polled(end, Timer::new().now(), || self.spi.check(W::BITS))?;
@@ -1859,6 +1859,53 @@ mod tests {
         );
         assert!(m.now() < start + Duration::from_ticks(TIMEOUT_US));
         assert!(m.writes.is_empty());
+    }
+
+    #[test]
+    fn exchange_refuses_an_outstanding_frame_before_a_zero_timeout() {
+        let mut model = Model::new(4);
+        let mut bus = init_model(
+            unsafe { Token::new() },
+            &mut model,
+            pins(),
+            Config::new(1.MHz(), embedded_hal::spi::MODE_0),
+            &mut false,
+        )
+        .unwrap();
+        bus.outstanding = 1;
+        let zero = WaitConfig::new().default_timeout(Duration::from_ticks(0));
+        assert_eq!(
+            bus.polling().with_wait_config(zero).write(&[0u8]),
+            Err(Error::Busy)
+        );
+    }
+
+    #[test]
+    fn recovery_cancels_a_forgotten_transfer() {
+        let mut model = Model::new(4);
+        let mut bus = init_model(
+            unsafe { Token::new() },
+            &mut model,
+            pins(),
+            Config::new(1.MHz(), embedded_hal::spi::MODE_0),
+            &mut false,
+        )
+        .unwrap();
+        let mut rx = [0u8; 1];
+        let first = bus.start_with(&mut model, &mut rx, &[9]).unwrap();
+        assert_eq!(first.progress().sent, 1);
+        core::mem::forget(first);
+        bus.recover_with(&mut model).unwrap();
+        let mut next = bus.start_with(&mut model, &mut rx, &[3]).unwrap();
+        assert_eq!(
+            next.complete_with(&mut model),
+            Ok(Try::Ready(TransferReport {
+                sent: 1,
+                received: 1
+            }))
+        );
+        drop(next);
+        assert_eq!(rx, [3]);
     }
 
     #[test]

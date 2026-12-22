@@ -409,7 +409,7 @@ impl<W: Word, P: CompletePins<N>, const CORE: u8, const N: u8> Bus<W> for Blocki
         _: sealed::Key,
         end: Option<Deadline>,
     ) -> Result<sealed::Admitted<W>, Error> {
-        self.spi.check_state(W::BITS)?;
+        self.spi.check_exchange(W::BITS)?;
         self.check_context()?;
         let end = end.map_or_else(|| default_deadline(self.config), Ok)?;
         end.check(Timer::new().now())?;
