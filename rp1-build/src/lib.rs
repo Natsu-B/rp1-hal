@@ -57,7 +57,7 @@ pub fn declaration_for_features(
     features: &[&str],
 ) -> Result<(String, String, metadata::Declaration)> {
     let (name, version, declaration) =
-        load_declaration(path, |feature| features.contains(&feature))?;
+        load_declaration(path, path, |feature| features.contains(&feature))?;
     declaration.validate()?;
     Ok((name, version, declaration))
 }
@@ -69,6 +69,7 @@ fn feature_env_key(feature: &str) -> String {
 
 fn load_declaration(
     path: &Path,
+    package_manifest: &Path,
     feature_enabled: impl Fn(&str) -> bool,
 ) -> Result<(String, String, metadata::Declaration)> {
     let mut m: Manifest = toml::from_str(&fs::read_to_string(path)?)?;
@@ -121,7 +122,8 @@ fn load_declaration(
         }
     }
     let mut d: metadata::Declaration = m.package.metadata.rp1.try_into()?;
-    let manifest = path.canonicalize()?;
+    // A generated declaration can live in OUT_DIR, or be shared across packages.
+    let manifest = package_manifest.canonicalize()?;
     d.lab = manifest
         .ancestors()
         .skip(1)
@@ -190,10 +192,11 @@ fn configure_manifest(
 ) -> Result<()> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let path = manifest_dir.join(path);
-    let (name, version, mut d) = load_declaration(&path, |feature| {
-        // Cargo supplies one CARGO_FEATURE_<NAME> to this build script per active feature.
-        env::var_os(format!("CARGO_FEATURE_{}", feature_env_key(feature))).is_some()
-    })?;
+    let (name, version, mut d) =
+        load_declaration(&path, &manifest_dir.join("Cargo.toml"), |feature| {
+            // Cargo supplies one CARGO_FEATURE_<NAME> to this build script per active feature.
+            env::var_os(format!("CARGO_FEATURE_{}", feature_env_key(feature))).is_some()
+        })?;
     setup(&mut d);
     d.types = types.iter().map(|(n, t)| (n.to_string(), *t)).collect();
     d.validate()?;
@@ -485,6 +488,38 @@ fn scmi_wait_alarms(d: &metadata::Declaration) -> Result<[u8; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lab_record_follows_the_package_even_with_an_external_declaration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
+        for dir in ["lab/probe", "product", "target/out"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for (package, declaration, lab) in [
+            ("lab/probe", "target/out/baseline.toml", true),
+            ("product", "lab/probe/alternate.toml", false),
+        ] {
+            let manifest = root.join(package).join("Cargo.toml");
+            fs::write(&manifest, "[package]").unwrap();
+            let path = root.join(declaration);
+            fs::write(
+                &path,
+                "[package]\nname='probe'\nversion='0.1.0'\n[package.metadata.rp1]",
+            )
+            .unwrap();
+            let (name, version, d) = load_declaration(&path, &manifest, |_| false).unwrap();
+            let bytes = wire::descriptor(&name, &version, &d, [0; 32], [0; 20]).unwrap();
+            assert_eq!(
+                rp1_proto::note::Note::parse(&bytes)
+                    .unwrap()
+                    .lab()
+                    .is_some(),
+                lab
+            );
+        }
+    }
 
     fn irq_fields(source: &str, core: usize) -> &str {
         source
