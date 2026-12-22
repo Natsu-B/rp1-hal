@@ -195,3 +195,15 @@ pub fn barrier() {
     #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
+
+/// Wire-4 lab window, in bytes from the start of the link page.
+pub mod lab {
+    pub const START: usize = 0x3ec0;
+    pub const LEN: usize = 0x40;
+
+    /// Translate a wire-3 lab byte offset into the wire-4 window.
+    pub const fn slot(x: usize) -> usize {
+        assert!(x >= 0x24 && x < 0x40);
+        START + (x - 0x20)
+    }
+}

@@ -63,11 +63,11 @@ error[E0599]: no method named `gpio13` found for struct `Safe<T>` in the current
 20 |     let _ = safe.gpio13(pwm.channel1, Config::from_ticks(5_000));
    |                  ^^^^^^ method not found in `Safe<(PwmOutput<0, 0>, GpioOutput<7, true>)>`
 
-error[E0599]: no method named `gpio7` found for struct `Safety` in the current scope
+error[E0599]: no method named `gpio7` found for struct `rp1::safety::Safety` in the current scope
   --> tests/ui_safety/declared_outputs_only.rs:24:22
    |
 24 |     let _ = p.safety.gpio7();
-   |                      ^^^^^ method not found in `Safety`
+   |                      ^^^^^ method not found in `rp1::safety::Safety`
    |
   ::: tests/ui_safety/../safety_generated.inc
    |
@@ -110,7 +110,7 @@ error[E0382]: use of moved value: `p.safety`
 35 |     let _ = p.safety.gpio12(pwm.channel0, Config::from_ticks(5_000));
    |             ^^^^^^^^ value used here after move
    |
-   = note: move occurs because `p.safety` has type `Safety`, which does not implement the `Copy` trait
+   = note: move occurs because `p.safety` has type `rp1::safety::Safety`, which does not implement the `Copy` trait
 
 error[E0382]: use of moved value: `pwm.channel0`
   --> tests/ui_safety/declared_outputs_only.rs:35:29
