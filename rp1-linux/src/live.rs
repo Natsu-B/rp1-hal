@@ -21,7 +21,7 @@ pub(crate) struct Identity {
     pub(crate) epoch: u32,
 }
 
-fn read(page: &Mapping, offset: usize) -> Result<u32> {
+pub(crate) fn read(page: &Mapping, offset: usize) -> Result<u32> {
     match page.read(offset) {
         u32::MAX => Err(Error::PeerDown(PeerDown::LinkDown)),
         word => Ok(word),
@@ -292,4 +292,10 @@ fn refusals_before_any_store() {
     fw.attach_tx::<u32>(region, anon(65536), fw.session().unwrap(), false, false)
         .unwrap();
     assert_eq!(take_store_count(), 4);
+}
+
+#[test]
+fn invalid_identity_prevents_session_cleanup() {
+    assert!(Error::Abi { firmware: 2 }.invalidates_session());
+    assert!(Error::NoStatus.invalidates_session());
 }

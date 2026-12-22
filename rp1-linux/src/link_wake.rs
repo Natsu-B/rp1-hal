@@ -1,6 +1,6 @@
 use crate::{
     Error, Firmware, Mapping, PeerDown, Protocol, Result, Session,
-    live::{Identity, Scope},
+    live::{self, Identity, Scope},
     notify::{
         Doorbell,
         listener::{Listener, poll_flag_error, poll_until},
@@ -81,7 +81,7 @@ impl Profile {
         self.startup_peer(page, epoch, request)?;
         self.epoch.set(Some(epoch));
         barrier();
-        let offered = page.read(mailbox::OFFERED_CAPS);
+        let offered = live::read(page, mailbox::OFFERED_CAPS)?;
         if offered != self.config.offered_caps || offered & REQUIRED != REQUIRED {
             return Err(Error::Unsupported);
         }
@@ -94,7 +94,8 @@ impl Profile {
         }
         let doorbell = doorbell(self.pin)?;
         let live = || ticket_epoch(page, epoch);
-        let mut ticket = unsafe { Words::link(page.ptr()).waiter(epoch, live) }?;
+        let mut ticket = unsafe { Words::link(page.ptr()).waiter(epoch, live) }
+            .map_err(|e| classify_wake_session_error(page, e))?;
         ticket
             .arm()
             .map_err(|e| classify_wake_session_error(page, e))?;
@@ -130,9 +131,15 @@ impl Profile {
         Identity::check(page, Scope::Startup, Some(request.epoch))?;
         let publish = match page.read(link::SHM_REQUEST) {
             0 => true,
-            mailbox::REQUEST_OPCODE if page.read(mailbox::REQUEST_EPOCH) != request.epoch => true,
+            mailbox::REQUEST_OPCODE
+                if live::read(page, mailbox::REQUEST_EPOCH)? != request.epoch =>
+            {
+                true
+            }
             // An exited launcher can leave the request committed before it rang.
-            mailbox::REQUEST_OPCODE if page.read(mailbox::REQUEST_SEQ) == request.seq => false,
+            mailbox::REQUEST_OPCODE if live::read(page, mailbox::REQUEST_SEQ)? == request.seq => {
+                false
+            }
             u32::MAX => return Err(Error::PeerDown(PeerDown::LinkDown)),
             _ => return Err(Error::Unsupported),
         };
@@ -201,7 +208,7 @@ impl Profile {
                 }),
                 error => Error::from(error),
             })?;
-        let required = page.read(mailbox::REQUIRED_CAPS);
+        let required = live::read(page, mailbox::REQUIRED_CAPS)?;
         if caps != required {
             return Err(Error::Protocol(Protocol::AcceptanceMismatch {
                 accepted: caps,
@@ -320,7 +327,8 @@ impl WakeSession {
         let epoch = BootEpoch::new(scope.epoch())?;
         let live_link = link.clone();
         let live: Box<dyn Fn() -> _> = Box::new(move || ticket_epoch(&live_link, epoch));
-        let mailbox = unsafe { Words::link(link.ptr()).waiter(epoch, live) }?;
+        let mailbox = unsafe { Words::link(link.ptr()).waiter(epoch, live) }
+            .map_err(|e| classify_wake_session_error(link, e))?;
         Ok(WakeSession {
             listener,
             busy: Cell::new(false),

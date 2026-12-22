@@ -52,9 +52,17 @@ enum Access {
 /// The generated udev rules make `rp1:header` 0440: a client that asks for write access cannot
 /// open it (root can).
 const HEADER_ACCESS: Access = Access::ReadOnly;
+#[cfg(test)]
+thread_local! { static TEST_HEADER: std::cell::RefCell<Option<Rc<Mapping>>> = const { std::cell::RefCell::new(None) }; }
 impl Mapping {
     /// Map the UIO node `name` after checking its address and size.
     fn open(name: &str, phys: u64, len: usize, access: Access) -> Result<Rc<Self>> {
+        #[cfg(test)]
+        if name == format!("rp1:{}", uio::HEADER)
+            && let Some(header) = TEST_HEADER.take()
+        {
+            return Ok(header);
+        }
         Self::map(&dev_path(&find_mapping(name, phys, len)?)?, len, access)
     }
     fn map(dev: &Path, len: usize, access: Access) -> Result<Rc<Self>> {
@@ -210,7 +218,7 @@ impl Session {
         let digest: [u8; 32] = Sha256::digest(note).into();
         let header = unsafe { shm::Header::open(map.ptr(), &digest, scope, caps) }?;
         let wake = link_wake::WakeSession::new(listener, link, scope, caps)?;
-        if scope.generation() != link.read(proto::link::SHM_GENERATION) {
+        if scope.generation() != live::read(link, proto::link::SHM_GENERATION)? {
             return Err(Error::PeerDown(PeerDown::Restarted));
         }
         let listed = header.regions();

@@ -454,3 +454,118 @@ fn a_link_lost_during_startup_leaves_the_mailbox_ticket_alone() {
     assert_eq!(page.read(mailbox::WAIT), 1, "cancelled after LinkDown");
     assert_eq!(page.read(mailbox::ACK), 0);
 }
+
+fn lost_without_stores<T>(run: impl FnOnce() -> Result<T>) {
+    use crate::tests::trace::{self, Op};
+    proto::shm::take_store_count();
+    trace::start(None);
+    let result = run();
+    let accesses = trace::stop();
+    assert!(matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))));
+    assert!(accesses.iter().all(|(_, op, _)| *op == Op::Read));
+    assert_eq!(proto::shm::take_store_count(), 0);
+}
+
+fn lost_request_word(offset: usize) {
+    let page = page();
+    page.write(link::SHM_REQUEST, mailbox::REQUEST_OPCODE);
+    page.write(mailbox::REQUEST_EPOCH, 2);
+    page.write(offset, u32::MAX);
+    let request = Request {
+        epoch: 2,
+        seq: mailbox::FIRST_REQUEST,
+        required_caps: REQUIRED,
+    };
+    let bell = Doorbell::new(anon(crate::LINK_PAGE), 0, 26);
+    lost_without_stores(|| Profile::publish_request(&page, request, wake::IRQ_STARTUP_CAPS, &bell));
+}
+
+#[test]
+fn lost_request_epoch() {
+    lost_request_word(mailbox::REQUEST_EPOCH);
+}
+
+#[test]
+fn lost_request_seq() {
+    lost_request_word(mailbox::REQUEST_SEQ);
+}
+
+#[test]
+fn lost_offered_caps() {
+    let page = page();
+    page.write(mailbox::OFFERED_CAPS, u32::MAX);
+    let (listener, _peer) = listener();
+    lost_without_stores(|| startup(&profile(), &page, &listener));
+}
+
+#[test]
+fn lost_required_caps() {
+    let page = page();
+    ready(&page);
+    page.write(mailbox::REQUIRED_CAPS, u32::MAX);
+    let (listener, _peer) = listener();
+    lost_without_stores(|| startup(&profile(), &page, &listener));
+}
+
+#[test]
+fn lost_at_startup_waiter() {
+    let page = page();
+    let (listener, _peer) = listener();
+    lost_without_stores(|| {
+        profile().startup(
+            &page,
+            BootEpoch::new(2)?,
+            &listener,
+            Instant::now() + Duration::from_secs(1),
+            |pin| {
+                crate::tests::trace::paused(|| page.write(link::SHM_STATUS, u32::MAX));
+                Ok(Doorbell::new(anon(crate::LINK_PAGE), 0, pin))
+            },
+        )
+    });
+}
+
+#[test]
+fn lost_at_session_waiter() {
+    let page = page();
+    page.write(link::SHM_STATUS, link::SHM_WINDOW_LOST);
+    let (listener, _peer) = listener();
+    lost_without_stores(|| {
+        WakeSession::new(
+            Rc::new(listener),
+            &page,
+            wake::Session::new(2, 2)?,
+            REQUIRED,
+        )
+    });
+}
+
+#[test]
+fn lost_generation_at_open() {
+    use sha2::{Digest, Sha256};
+    let page = page();
+    let (listener, _peer) = listener();
+    let map = anon(proto::shm::HEADER_REGION_SIZE);
+    let init =
+        unsafe { proto::shm::HeaderInit::begin(map.ptr(), BootEpoch::new(2).unwrap()) }.unwrap();
+    let scope = unsafe {
+        init.publish(
+            page.ptr(),
+            &[],
+            &Sha256::digest([]).into(),
+            0,
+            REQUIRED,
+            || Ok(()),
+        )
+    }
+    .unwrap();
+    crate::TEST_HEADER.replace(Some(map));
+    page.write(link::SHM_GENERATION, u32::MAX);
+    let area = proto::note::ShmArea {
+        size: 1 << 20,
+        handoff: proto::HANDOFF,
+        sram_end: 0,
+        phys: 0,
+    };
+    lost_without_stores(|| Session::open(&[], 0, &area, &page, scope, REQUIRED, Rc::new(listener)));
+}
