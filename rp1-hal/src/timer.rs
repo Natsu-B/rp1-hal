@@ -1,4 +1,4 @@
-//! The 1 MHz timer, independent one-shot alarms, and thread-mode delays.
+//! The 1 MHz timer, independent one-shot alarms, periodic waits and thread-mode delays.
 
 use crate::{linux_blocks::Mmio, read, scmi::Registers, write};
 use fugit::TimerInstantU32;
@@ -6,7 +6,7 @@ use rp1_rt::interrupt::ThreadGuard;
 
 mod wait;
 pub use rp1_rt::interrupt::ContextError;
-pub use wait::{Delay, WaitConfig, WaitContext, WaitTimer};
+pub use wait::{Delay, Periodic, PeriodicPolling, WaitConfig, WaitContext, WaitTimer};
 #[cfg(test)]
 pub(crate) use wait::{WaitAlarm, wait as test_wait};
 

@@ -216,7 +216,7 @@ STATIC（2026-12-02）。TIMER のアラームは 4 本で、`host_irq` があ�
 
 | 用途 | 置き場所 |
 |---|---|
-| 待ちの期限と周期 | そのコアの `wait_timer`（`periodic = "wait_timer"`。周期の API は後の PR） |
+| 待ちの期限と周期 | そのコアの `wait_timer`（`periodic = "wait_timer"`。[`timer::Periodic`](wait-modes.md#periodic-waits) に `p.wait_timer` を渡す） |
 | 割り込みで回す制御の周期 | `periodic = "ALARMn"`（任意、コアごとに 1 本） |
 | 監視・backstop・起動中の照合など、アラームを使わない周期 | そのコアの SysTick |
 | RP1 → Linux 割り込み | ALARM3（`host_irq`） |

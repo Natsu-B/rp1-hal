@@ -42,6 +42,32 @@ See [UART and GPIO routes](interrupts.md), [SPI](spi.md#hardware-proof),
 [I²C](i2c.md), [ADC](adc.md), [DMA](dma.md), [PIO](pio.md) and [PWM](pwm.md)
 for the test conditions and supported roles.
 
+## Periodic waits
+
+**STATIC.** With `periodic = "wait_timer"` and a same-core `wait_timer`, use
+`let mut ticks = Periodic::new(p.wait_timer, 1_000.micros()).unwrap();`
+(import `rp1_hal::{fugit::ExtU32, timer::Periodic}`). Borrow `ticks.wait_timer()`
+for other waits between ticks. For a dedicated `periodic = "ALARM1"` on proc1,
+bind the declared pair and forward every interrupt to the matching dispatcher.
+
+```rust
+#[rp1_rt::interrupt(proc1)]
+fn TIMER_1() {
+    // SAFETY: proc1 owns ALARM1 exclusively for this periodic wait.
+    unsafe { Periodic::on_interrupt::<1>() }
+}
+
+// In proc1's entry function, with the handler above installed:
+let mut ticks = unsafe { Periodic::from_alarm(p.periodic, p.irq.TIMER_1, 1_000.micros()) }.unwrap();
+```
+
+`ticks.wait()?` (equivalently `ticks.blocking().wait()?`) uses IRQ/WFE.
+`ticks.polling().wait()?` spins and `ticks.try_wait()?` takes one sample.
+Tick n is due at the construction sample plus n periods (2 to `i32::MAX` µs each).
+One ready result consumes all due ticks and reports whole periods since the pending
+deadline. For a 1,000 µs period due at 5,000, observing 5,999 returns 0 and schedules
+6,000. Observing 8,200 instead returns 3 and schedules 9,000. There is no catch-up burst.
+
 ## Managed startup probes
 
 **STATIC.** The `ping-startup-probes` image of `lab/ping-firmware` uses managed SPI0

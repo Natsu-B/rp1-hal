@@ -2,6 +2,8 @@
 
 STATIC
 
+- **STATIC.** [`timer::Periodic`](wait-modes.md#periodic-waits) waits on an absolute schedule and reports skipped periods.
+
 - **STATIC.** Breaking change for exhaustive matches. The following enums now
   use `#[non_exhaustive]`. Downstream matches need a wildcard arm.
   - `rp1-hal` — `cold::ColdError`, `i2c::Event`, `Error`, `pio::DeadManError`,

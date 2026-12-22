@@ -498,6 +498,9 @@ impl Drop for ActiveAlarm<'_> {
     }
 }
 
+mod periodic;
+pub use periodic::{Periodic, PeriodicPolling};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,6 +545,23 @@ mod tests {
             // WFE consumes an event already latched after the post-arm probe, or
             // sleeps until the next publish. Multiple events may share one wake.
             self.tick.set(self.ready_at.min(self.end));
+        }
+    }
+
+    #[test]
+    fn periodic_wait_checks_before_arm_before_sleep_and_after_spurious_wakes() {
+        for (start, arms, sleeps, late) in [(12, 0, 0, 2), (9, 1, 0, 0), (0, 1, 2, 0)] {
+            let tick = Cell::new(start);
+            let mut alarm = FakeWake {
+                tick: &tick,
+                ready_at: u64::MAX,
+                end: 0,
+                arms: 0,
+                sleeps: 0,
+                spurious: true,
+            };
+            assert_eq!(periodic::wait_due(&mut alarm, 10, || tick.get()), Ok(late));
+            assert_eq!((alarm.arms, alarm.sleeps), (arms, sleeps));
         }
     }
 
