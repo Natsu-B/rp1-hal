@@ -64,6 +64,7 @@ owner の `p.safety` は宣言の順に出力 1 本につき 1 回の呼び出�
   拒否は `Refused::NotArmed`・`Stale`・`Tripped(Option<Reason>)`（自分の arm が trip で終わった）。
   `Refused::ReadBack(ReadBack)` は書いた指令の store が読み戻せなかった時: この core が trip（`READ_BACK`）を報告して全ピンを FORCE 済み。
   tuple では読み戻せなかった出力の直後に trip と FORCE、その後で残りの出力にも指令を書く（端子は FORCE 済みで、IDLE は全出力に届く）。返すのは最初に読み戻せなかった store。
+  tuple の出力は順に更新するので、相補駆動には外部インターロックか、両方が OFF になったことを確認できる区間が要る（STATIC、[PWM](pwm.md) 参照）。
 - `trip(code)`: この core の trip 報告（PRIMASK 内で code の語と latch を同じ報告番号で → DSB → FORCE）。次の監視 tick で Blocked、記録（`last_trip()`）に code が残る。
   同じ core の割り込みの報告は code と latch の間に入らない（入れば latch と code の番号が食い違い、code が記録から落ちる）。PRIMASK の区間は load 1 回と store 2 回（約 10 命令）。
   PRIMASK は監視の読みとは順序を付けない: 監視の tick が latch を読んでから code を読むまで（数命令）に同じ core が次の報告の code を書くと、
@@ -71,7 +72,7 @@ owner の `p.safety` は宣言の順に出力 1 本につき 1 回の呼び出�
   予約: `TripCode::DROPPED`（0xffff、`Safe` の drop）、`TripCode::READ_BACK`（0xfffe、出力の store が読み戻せなかった）。
 - **drop と forget**: `Safe` を drop すると trip（`DROPPED`）。`mem::forget` すると progress が止まり、監視が progress の期限で FORCE する（§5 の行）。
 - **割り込みから使う**: `static SAFE: SafeSlot<T, 1> = SafeSlot::new();` に `put` し、その core の割り込みで `SAFE.try_with(|safe| …)`。
-  `Safe` は owner の core で作られ、`SafeSlot` はその core でしか出し入れできない（他の core では `Err` / `None`）。
+  `Safe` は owner の core で作られ、`SafeSlot` はその core でしか出し入れできない（他の core では `put` は `Err`、`try_with` は `None` を返すが、debug assertion が有効ならどちらも panic する。STATIC）。
   thread の生存も要るなら `progress = ["isr", "thread"]` と宣言し、thread が `p.safety.thread.beat()` を打つ（`ThreadBeat`、owner の core）。
 - `Safe<T>` は `T` を返さず、`&mut T` も貸さない。`Outputs` は封印（sealed）: 実装は `PwmOutput<N, C>`（指令 `DutyTicks`、IDLE = duty 0、
   周期を超える duty は周期に切り詰め）、`GpioOutput<P, SAFE_HIGH>`（指令 `PinState`、IDLE = safe のレベル）、`()`、それらの tuple（2〜4 個）だけ。宣言の出力は EN の他に 4 本まで（§2）。
@@ -158,11 +159,11 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 - **SCMI**（この版では proc0 の IRQ57 がサーバー。monitor でも owner でもよい）: SCMI の線は優先度 6 / 7、監視と backstop の SysTick は 2 なので、
   SCMI は gate を遅らせない。gate のどの経路も SCMI に依らない。
 - **SCMI を処理する core の終わり**（STATIC、コードから。HW 2026-12-04: `lab/safe-outputs` の end-monitor 像 2 つ、各 1 boot。終わった後の SCMI の読み 20 回がすべて応答）: 終わりの記録が他の core と同じく FORCE する。
-  **SCMI は止まらない**: 既定の panic handler と fault の park は BASEPRI を優先度 2 まで上げ、IRQ57 が動いていなければ fault の優先度に上げて処理を続ける
+  **SCMI が続く条件**: 既定の panic handler と fault の park は BASEPRI を優先度 2 まで上げ、IRQ57 が動いていなければ fault の優先度に上げて処理を続ける
   （rp1-rt の `mask_for_park`）。その core の SysTick は止まり、もう一方の core が FORCE を保つ（backstop なら `MON_BEAT` が止まって毎回 FORCE、
   監視なら相手の `STATE` を見て Blocked）。`status::stop`・`status::park` は何も mask しないので、SCMI もその core の SysTick も（その文脈より優先度が高ければ）動き続ける。
   独自の panic handler の終わり（`record_panic` の後の `park` か `stop`）も mask しない。
-  止まるのは IRQ57 が終わりの時点で処理中だった時（その要求と以後が Linux の待ち 30 ms ごとにタイムアウト）だけ。これを許すのは、SCMI が書けるものが FORCE した端子に届かないから: FORCE は IO_BANK0 の
+  IRQ57 の処理中に終わった時のほか、IRQ57 を mask したまま、または IRQ57 と同じか高い優先度の ISR 内で `status::stop`・`status::park` に入った時も SCMI は止まる（Linux の要求は 30 ms ごとにタイムアウト）。これを許すのは、SCMI が書けるものが FORCE した端子に届かないから: FORCE は IO_BANK0 の
   override（OUTOVER・OEOVER）でどの時計にも依らない。clk_sys などの固定の時計と、像が宣言した block（PWM 出力の PWM）の時計は SCMI では
   変わらない（rate の変更は `DENIED`、enable は票だけ、`rp1_hal::scmi`）。SCMI が書くのは Linux の block の時計の生成器だけ。止めると Linux の
   時計の操作が再起動まで 1 件ずつ止まり、安全側に得るものは無い。
@@ -171,6 +172,7 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
   compiler fence で MMIO（volatile）との順を保ち、DSB は模型のある場所だけ。RP1 の中だけの語で、wire には載らない（Linux から読めるのは F5 から）。
 - **出力の store**: DUTY・RIO OUT は書いた後に同じレジスタを読んで比べる。違えば trip（`READ_BACK`）。settle はその readback の後から数える:
   PWM は「DUTY は次の周期境界で効く」（datasheet、DOC）に 2 周期を見込む（実機は **H**）、GPIO は 0（RIO OUT から pad までクロックなし、**H**）。
+  時刻を 1 µs 単位で読むため、PWM の settle 判定は実際の 2 周期より最大 1 µs 早く成立しうる（STATIC）。
 
 ## 4. 常駐部（C-1）
 
@@ -206,6 +208,7 @@ M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。�
 `record_panic` の詳細の store と barrier、STATE の store と DSB、FORCE、その後に park の mask（BASEPRI）を置いて PRIMASK を解く）。独自の panic handler は `record_panic` に入った時から（詳細の store と barrier、STATE の store と DSB、
 FORCE。ログの hook は FORCE の後、終わりの `park` か `stop` で走る）。panic が handler に入るまでの時間と、独自の handler が `record_panic` の前に走らせるコードは含まない。
 記録の経路に入れず `STATE` が Running のままなら、効くのは progress か `MON_BEAT` の期限の行。
+終端の `STATE` の store から FORCE までにさらに HardFault か NMI が入って FORCE が実行されなければ、上限を与えるのはもう一方の core だけ（owner が終われば監視の次の tick、監視が終われば backstop の `MON_BEAT` の行。STATIC）。
 
 | 状況 | 検出 | 上限 | 根拠 | 前提・限界 |
 |---|---|---|---|---|

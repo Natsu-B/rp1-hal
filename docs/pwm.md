@@ -133,6 +133,8 @@ Synchronized multi-channel commits are deferred to the M2 `Group` API.
 Stop a running output with `disable` before `try_free`. The latter clears MODE
 (0 = generate 0) and returns the channel and pin. The pad stays muxed and is expected
 to read low (DOC/STATIC, HW 未検証). `enable` restores the trailing-edge CTRL value.
+Before re-enabling C2 or C3 on a different pin, make the old pin an input with a
+suitable pull, since the channel can drive both pins through the retained mux (STATIC).
 `Channels::free` and `Output::try_free` check the clock first and return the owner on
 `Precondition` without issuing any writes. `abort` is available on an output in
 either state, a running channel, or the whole block. It issues the stop without a
