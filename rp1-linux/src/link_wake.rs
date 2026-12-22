@@ -1,5 +1,6 @@
 use crate::{
     Error, Firmware, Mapping, PeerDown, Protocol, Result, Session,
+    live::{Identity, Scope},
     notify::{
         Doorbell,
         listener::{Listener, poll_flag_error, poll_until},
@@ -40,8 +41,11 @@ impl Profile {
     }
 
     pub(crate) fn ready(&self, fw: &Firmware, end: Instant) -> Result<Session> {
+        let epoch = self.startup_epoch(&fw.link)?;
         let listener = Rc::new(Listener::open()?);
-        let (scope, caps) = self.startup(&fw.link, &listener, end, |pin| Doorbell::open(0, pin))?;
+        let (scope, caps) = self.startup(&fw.link, epoch, &listener, end, |pin| {
+            Doorbell::open(0, pin)
+        })?;
         let session = Session::open(
             &fw.note,
             fw.index.region_count(),
@@ -56,22 +60,19 @@ impl Profile {
         Ok(session)
     }
 
+    fn startup_epoch(&self, page: &Mapping) -> Result<BootEpoch> {
+        let id = Identity::check(page, Scope::Startup, self.epoch.get().map(BootEpoch::word))?;
+        Ok(BootEpoch::new(id.epoch)?)
+    }
+
     fn startup(
         &self,
         page: &Mapping,
+        epoch: BootEpoch,
         listener: &Listener,
         end: Instant,
         doorbell: impl FnOnce(u8) -> Result<Doorbell>,
     ) -> Result<(wake::Session, u32)> {
-        let word = page.read(mailbox::BOOT_EPOCH);
-        if word == u32::MAX {
-            return Err(Error::PeerDown(PeerDown::LinkDown));
-        }
-        // A warm reload can clear the mailbox while BAR2 is still mapped.
-        let epoch = BootEpoch::new(word)?;
-        if self.epoch.get().is_some_and(|old| old != epoch) {
-            return Err(Error::PeerDown(PeerDown::Restarted));
-        }
         let request = Request {
             epoch: epoch.word(),
             seq: mailbox::FIRST_REQUEST,
@@ -126,9 +127,7 @@ impl Profile {
         offered: u32,
         doorbell: &Doorbell,
     ) -> Result<()> {
-        let epoch = BootEpoch::new(request.epoch)?;
-        check_epoch(page, epoch)?;
-        check_status_epoch(page, epoch)?;
+        Identity::check(page, Scope::Startup, Some(request.epoch))?;
         let publish = match page.read(link::SHM_REQUEST) {
             0 => true,
             mailbox::REQUEST_OPCODE if page.read(mailbox::REQUEST_EPOCH) != request.epoch => true,
@@ -152,8 +151,7 @@ impl Profile {
         }
         let _ = page.read(link::SHM_REQUEST);
         barrier();
-        check_epoch(page, epoch)?;
-        check_status_epoch(page, epoch)?;
+        Identity::check(page, Scope::Startup, Some(request.epoch))?;
         match page.read(link::SHM_STATUS) {
             0 => doorbell.ring_flushed(),
             link::SHM_WINDOW_LOST | u32::MAX => return Err(Error::PeerDown(PeerDown::LinkDown)),
@@ -533,4 +531,4 @@ impl RingPublisher {
 }
 
 #[cfg(test)]
-mod startup_tests;
+pub(crate) mod startup_tests;

@@ -172,10 +172,7 @@ fn probe_window() -> Result<()> {
         {
             return Err("whole-window probe requires a fresh cold boot".into());
         }
-        unsafe {
-            p.add(probe_words::REQUEST / 4)
-                .write_volatile(probe_words::PROBE);
-        }
+        rp1_linux::fixture::LinkWords::open()?.write(probe_words::REQUEST, probe_words::PROBE)?;
         rp1_proto::barrier();
         let start = Instant::now();
         loop {

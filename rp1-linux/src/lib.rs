@@ -20,6 +20,7 @@ mod error;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod fixture;
 mod link_wake;
+mod live;
 mod named;
 mod notify;
 mod status;

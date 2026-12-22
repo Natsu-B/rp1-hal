@@ -26,6 +26,9 @@ mod ring;
 pub(crate) mod tests;
 pub mod wake;
 
+#[cfg(feature = "store-spy")]
+#[doc(hidden)]
+pub use access::take_store_count;
 pub use access::{copy_from_mapping, copy_to_mapping};
 pub use block::{Block, BlockReader, BlockWriter};
 pub use error::{Error, HeaderError};

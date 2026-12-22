@@ -1,5 +1,6 @@
 //! The firmware's status words on the link page (`rp1_proto::status`), written by rp1-rt.
 use super::{Access, Error, Mapping, NOTE, PeerDown, Result};
+use crate::live::{Identity, Scope};
 pub use rp1_proto::status::{CoreState, PcieState, ScmiState};
 use rp1_proto::{
     barrier, link,
@@ -88,27 +89,15 @@ impl Monitor {
 
     /// One read of the status words.
     ///
-    /// `Err(NoStatus)` unless the ABI word matches and `EPOCH` is even and unchanged
+    /// `Err(NoStatus)` unless the ABI word matches and `EPOCH` is nonzero, even and unchanged
     /// across the read (no firmware restart in between; never started looks the same).
-    /// `Err(PeerDown(LinkDown))` when the ABI word reads all ones, `Err(Abi)` for a firmware with another
-    /// version of this layout. The details of a
-    /// core are final when its state is terminal. The two cores, their beats, the shm words and
-    /// the platform words are not one snapshot.
+    /// `Err(PeerDown(LinkDown))` when ABI or either epoch reads all ones, `Err(Abi)` for a
+    /// firmware with another version of this layout. The details of a core are final when
+    /// its state is terminal. The two cores, their beats, the shm words and the platform
+    /// words are not one snapshot.
     pub fn status(&self) -> Result<Status> {
         let read = |offset| self.link.read(offset);
-        let epoch = read(s::EPOCH);
-        let abi = read(s::ABI);
-        if abi == u32::MAX {
-            return Err(Error::PeerDown(PeerDown::LinkDown));
-        }
-        if let Some(firmware) = s::abi_version(abi)
-            && firmware != s::ABI_VERSION
-        {
-            return Err(Error::Abi { firmware });
-        }
-        if abi != s::ABI_VALUE || !epoch.is_multiple_of(2) {
-            return Err(Error::NoStatus);
-        }
+        let id = Identity::begin(&self.link, Scope::Status)?;
         let cores = [0, 1].map(|core| self.core(s::BLOCKS[core]));
         let shm = match read(link::SHM_STATUS) {
             0 => ShmState::NotEnabled,
@@ -119,12 +108,9 @@ impl Monitor {
         let shm_generation = read(link::SHM_GENERATION);
         let pcie = PcieState::from_word(read(s::PLAT_PCIE));
         let scmi = ScmiState::from_word(read(s::PLAT_SCMI));
-        barrier();
-        if read(s::EPOCH) != epoch {
-            return Err(Error::NoStatus);
-        }
+        id.finish(&self.link, Scope::Status)?;
         Ok(Status {
-            epoch,
+            epoch: id.epoch,
             shm,
             shm_generation,
             pcie,

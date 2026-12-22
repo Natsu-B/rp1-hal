@@ -18,7 +18,7 @@ fn listener() -> (Listener, UnixStream) {
     (listener, peer)
 }
 
-fn profile() -> Profile {
+pub(crate) fn profile() -> Profile {
     Profile::open(LinkWake {
         startup_doorbell: Some(26),
         owner: 1,
@@ -28,7 +28,7 @@ fn profile() -> Profile {
     .unwrap()
 }
 
-fn page() -> Rc<Mapping> {
+pub(crate) fn page() -> Rc<Mapping> {
     let page = anon(crate::LINK_PAGE);
     page.write(status::ABI, status::ABI_VALUE);
     page.write(status::EPOCH, 2);
@@ -48,6 +48,7 @@ fn ready(page: &Mapping) {
 fn startup(profile: &Profile, page: &Mapping, listener: &Listener) -> Result<(wake::Session, u32)> {
     profile.startup(
         page,
+        profile.startup_epoch(page)?,
         listener,
         Instant::now() + Duration::from_millis(50),
         |pin| {
@@ -69,7 +70,10 @@ fn startup_arms_before_force_recovers_inherited_request_and_reopens_ready() {
             page.write(mailbox::WAIT, 1);
         }
         let expect_arm = if inherited { 3 } else { 1 };
-        let (listener, _peer) = listener();
+        let irq = crate::live::tests::listener_spy();
+        let listener = Listener::open().unwrap();
+        assert_eq!(irq.metadata().unwrap().len(), 4);
+        proto::shm::take_store_count();
         let profile = profile();
         let at_force = page.clone();
         crate::notify::fake_doorbell::hook(move || {
@@ -88,6 +92,7 @@ fn startup_arms_before_force_recovers_inherited_request_and_reopens_ready() {
             startup(&profile, &page, &listener).unwrap().0.generation(),
             2
         );
+        assert_eq!(proto::shm::take_store_count(), 3, "arm, ACK, cancel");
         assert_eq!(page.read(mailbox::ACK), expect_arm);
         assert_eq!(page.read(mailbox::WAIT), expect_arm + 1);
         crate::notify::fake_doorbell::clear_hook();
@@ -171,6 +176,18 @@ fn unadvertised_window_reports_restart_before_arming() {
         ));
         assert_eq!(page.read(mailbox::WAIT), 0);
     }
+}
+
+#[test]
+fn startup_names_another_live_abi_before_arming() {
+    let page = page();
+    let (listener, _peer) = listener();
+    page.write(status::ABI, status::abi_value(2));
+    assert!(matches!(
+        startup(&profile(), &page, &listener),
+        Err(Error::Abi { firmware: 2 })
+    ));
+    assert_eq!(page.read(mailbox::WAIT), 0);
 }
 
 #[test]

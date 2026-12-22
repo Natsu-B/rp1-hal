@@ -20,3 +20,5 @@ unstable-safety = []
 # Lab entry points that skip a protocol step to show what the step is for. Products and
 # examples never enable it (CI checks the manifests).
 test-hooks = []
+# Count raw mapping stores in Linux host tests.
+store-spy = []

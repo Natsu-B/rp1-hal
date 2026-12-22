@@ -9,6 +9,19 @@ use core::{
     ptr,
 };
 
+#[cfg(feature = "store-spy")]
+extern crate std;
+#[cfg(feature = "store-spy")]
+std::thread_local! {
+    static STORES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Take the number of raw mapping stores on this test thread.
+#[cfg(feature = "store-spy")]
+pub fn take_store_count() -> usize {
+    STORES.replace(0)
+}
+
 #[inline(always)]
 pub(super) unsafe fn ld(base: *const u8, offset: usize) -> u32 {
     #[cfg(test)]
@@ -26,6 +39,8 @@ pub(super) unsafe fn st(base: *mut u8, offset: usize, value: u32) {
     if super::tests::bus::store(base.wrapping_add(offset), 4, value.into()) {
         return;
     }
+    #[cfg(feature = "store-spy")]
+    STORES.set(STORES.get() + 1);
     unsafe { ptr::write_volatile(base.wrapping_add(offset).cast(), value) }
 }
 #[cfg(target_pointer_width = "64")]
@@ -44,6 +59,8 @@ unsafe fn st64(base: *mut u8, offset: usize, value: u64) {
     if super::tests::bus::store(base.wrapping_add(offset), 8, value) {
         return;
     }
+    #[cfg(feature = "store-spy")]
+    STORES.set(STORES.get() + 1);
     unsafe { ptr::write_volatile(base.wrapping_add(offset).cast(), value) }
 }
 

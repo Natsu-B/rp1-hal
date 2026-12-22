@@ -145,7 +145,7 @@ fn run(plan: Plan) -> Result<()> {
         let slot = COMMAND[usize::from(core)];
         link.write(slot, word)?;
         let readback = link.read(slot)?;
-        Force::open(core, FORCE_PIN + core)?.ring();
+        Force::open(core, FORCE_PIN + core)?.ring()?;
         let count = irq.count_until(Instant::now() + plan.wait)?;
         let kernel = interrupts::read()?.wrapping_sub(kernel_before);
         total += stale.events + count.events;

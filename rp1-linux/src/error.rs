@@ -147,7 +147,7 @@ pub enum PeerDown {
     /// it lost the shared-memory window (`SHM_WINDOW_LOST`, seen by startup and a session); or,
     /// during startup, the published PCIe state `PLAT_PCIE` is
     /// [`PcieState::Lost`](rp1_proto::status::PcieState::Lost). `Monitor::status` itself
-    /// returns this only for an all-ones ABI word: it reports a published `SHM_WINDOW_LOST` as
+    /// returns this for an all-ones ABI or epoch word: it reports a published `SHM_WINDOW_LOST` as
     /// `Ok(Status { shm: ShmState::WindowLost, .. })`. Does not recover by retrying: reload
     /// RP1.
     LinkDown,
@@ -159,14 +159,16 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     /// The result has already identified that the session is gone: the link is down, RP1
-    /// restarted or a supervisor invalidated it. A wait that ends with such a result ends
-    /// without ticket writes (protocol.md §3.4): BAR2 may be inaccessible, or its words may
-    /// belong to the next boot. A terminal core is excluded on purpose: its session can still
-    /// be valid, so its cleanup still writes the tickets.
+    /// restarted, its live ABI is absent or incompatible, or a supervisor invalidated it.
+    /// Such a wait ends without ticket writes (protocol.md §3.4): BAR2 may be inaccessible,
+    /// or its words may belong to the next boot. A terminal core is excluded on purpose:
+    /// its session can still be valid, so its cleanup still writes the tickets.
     pub(crate) fn invalidates_session(&self) -> bool {
         matches!(
             self,
             Self::PeerDown(PeerDown::LinkDown | PeerDown::Restarted | PeerDown::Supervisor)
+                | Self::Abi { .. }
+                | Self::NoStatus
         )
     }
 

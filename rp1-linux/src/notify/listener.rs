@@ -13,8 +13,17 @@ use std::{
 
 pub(crate) struct Listener(File);
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_IRQ: std::cell::RefCell<Option<File>> = const { std::cell::RefCell::new(None) };
+}
+
 impl Listener {
     pub(crate) fn open() -> Result<Self> {
+        #[cfg(test)]
+        if let Some(file) = TEST_IRQ.take() {
+            return Self::claim(file);
+        }
         let dev = dev_path(&find_uio(&format!("rp1:{}", uio::IRQ))?)?;
         let file = OpenOptions::new()
             .read(true)
