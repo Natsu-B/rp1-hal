@@ -29,12 +29,14 @@ pub enum Edge {
 pub struct EdgeEvent {
     /// Full 1 MHz timer sample in the handler, before reading GPIO status.
     pub at: Instant,
-    /// Pad input at the status read. A short rising pulse can already be low.
+    /// Pad input read back after the latch reset. A transition lost to the reset is still
+    /// reflected here, and a later one latches again. A short rising pulse can already be low.
     pub high: bool,
-    /// Selected raw edge latches in that same status read.
+    /// Selected raw edge latches in the status read before the latch reset.
     pub cause: Edge,
     /// Observations evicted since start or the previous successful read, saturating at
-    /// u32::MAX. Hardware coalescence and disabled intervals are invisible to this count.
+    /// u32::MAX. Hardware coalescence, transitions lost to a latch reset and disabled
+    /// intervals are invisible to this count.
     pub missed_at_least: u32,
 }
 
@@ -226,10 +228,11 @@ impl<const N: u8, const C: u8> EdgeCell<N, C> {
                     return None;
                 }
                 io.write(SET + ctrl(N), IRQRESET);
-                // A new edge seen here belongs to the next invocation.
-                let _ = io.read(ints(C));
+                // Read the level after the reset: a transition the reset discarded raises no
+                // further interrupt. An edge latched by now belongs to the next invocation.
+                let level = io.read(ctrl(N) - 4) & HIGH;
                 let wake = s.len == 0;
-                s.push(at, status & (mask | HIGH));
+                s.push(at, (status & mask) | level);
                 self.ready.store(true, Ordering::Release);
                 Some(wake)
             })

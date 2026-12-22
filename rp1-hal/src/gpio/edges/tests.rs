@@ -73,7 +73,8 @@ fn registers<const C: u8>() {
         .try_with(|_| assert!(!cell.service(&mut io, C, 16)))
         .unwrap();
     assert!(io.writes.is_empty());
-    // Torn high, short pulse already low, both latches, readback already re-pending.
+    // Torn high, both latches, already low and re-pending at the readback. Then the reverse
+    // level change. The cause comes from the first status read and the level from the second.
     io.reads.extend([
         (ints(C), OTHER | PIN),
         (HI, 0),
@@ -82,8 +83,8 @@ fn registers<const C: u8>() {
         (HI, 1),
         (LO, 0),
         (HI, 1),
+        (ctrl(23) - 4, RISE | FALL | HIGH),
         (ctrl(23) - 4, RISE | FALL),
-        (ints(C), PIN),
     ]);
     assert!(cell.service(&mut io, C, 16));
     assert_eq!(io.writes, [reset]);
@@ -92,8 +93,8 @@ fn registers<const C: u8>() {
         (HI, 1),
         (LO, 0),
         (HI, 1),
-        (ctrl(23) - 4, RISE | HIGH),
-        (ints(C), OTHER),
+        (ctrl(23) - 4, RISE),
+        (ctrl(23) - 4, HIGH),
     ]);
     assert!(cell.service(&mut io, C, 16));
     assert_eq!(io.writes, [reset, reset]);
@@ -122,7 +123,7 @@ fn registers<const C: u8>() {
     cell.configure(&mut io, Some(Edge::Both)).unwrap();
     io.reads.extend(hit);
     io.reads
-        .extend([(ctrl(23) - 4, RISE | FALL | HIGH), (ints(C), 0)]);
+        .extend([(ctrl(23) - 4, RISE | FALL | HIGH), (ctrl(23) - 4, 0)]);
     assert!(cell.service(&mut io, C, 16));
     assert_eq!(cell.pop().unwrap().cause, Edge::Both);
     assert_eq!(cell.probe(), None);
@@ -155,7 +156,7 @@ fn latches_on_either_side_of_start_reset_and_teardown() {
         }
         fn read(&mut self, addr: usize) -> u32 {
             match addr {
-                a if a == ints(0) && self.enabled && self.status != 0 => PIN,
+                a if a == ints(0) && self.enabled && self.status & (RISE | FALL) != 0 => PIN,
                 a if a == ctrl(23) - 4 => self.status,
                 _ => 0,
             }
@@ -170,6 +171,17 @@ fn latches_on_either_side_of_start_reset_and_teardown() {
     cell.configure(&mut io, Some(Edge::Both)).unwrap();
     assert!(cell.service(&mut io, 0, 16));
     assert_eq!(cell.pop().unwrap().cause, Edge::Falling);
+    // The pin falls between the status read and the reset, which discards the latch, or just
+    // after the reset, which latches again. Both report the final low level.
+    for (after_reset, again) in [(0, false), (FALL, true)] {
+        io.status = RISE | HIGH;
+        io.after_reset = after_reset;
+        assert!(cell.service(&mut io, 0, 16));
+        let event = cell.pop().unwrap();
+        assert_eq!((event.cause, event.high), (Edge::Rising, false));
+        assert_eq!(cell.service(&mut io, 0, 16), again);
+        assert_eq!(cell.pop().is_ok_and(|e| e.cause == Edge::Falling), again);
+    }
     for _ in 0..10 {
         io.status = FALL;
         assert!(cell.service(&mut io, 0, 16));
