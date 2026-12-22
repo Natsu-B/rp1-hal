@@ -328,6 +328,15 @@ impl<M: Mode> Line<M> {
             return Ok(());
         }
         ThreadGuard::new().map_err(timer::Error::from)?;
+        Self::admit_line()
+    }
+
+    /// Check the DMA IRQ line once the caller has already admitted thread mode.
+    pub(super) fn admit_line() -> Result<(), Error> {
+        #[cfg(test)]
+        if tests::admitted() {
+            return Ok(());
+        }
         Self::with(|state| state.line.as_ref().is_some_and(DeviceLine::is_enabled))
             .ok_or(Error::Busy)?
             .then_some(())
@@ -335,6 +344,7 @@ impl<M: Mode> Line<M> {
     }
 
     /// Run `probe` after each new piece of ISR evidence, and once at the deadline.
+    /// Caller must have admitted thread mode and the DMA IRQ line first.
     #[inline(never)]
     pub(super) fn wait(
         n: u8,
@@ -357,7 +367,6 @@ impl<M: Mode> Line<M> {
             Err(timer::Error::Timeout) => true,
             Err(error) => return Err(error.into()),
         };
-        Self::admit()?;
         let mut waiter = Waiter::<M>::new(n);
         let mut probe = |final_probe| notice_probe(final_probe, || waiter.progress(), &mut *probe);
         if expired {

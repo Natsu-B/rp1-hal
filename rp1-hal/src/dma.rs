@@ -819,7 +819,7 @@ trait Observed<M: Mode> {
         M: mode::Interrupt,
     {
         let mut context = wait.thread_context()?;
-        Line::<M>::admit()?;
+        Line::<M>::admit_line()?;
         if let Some(result) = self.probe_before_irq_wait(&mut Mmio, end) {
             return result;
         }
