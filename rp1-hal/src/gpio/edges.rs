@@ -313,7 +313,7 @@ pub struct Edges<'b, const N: u8, const C: u8, P: ConfigurablePriority> {
 }
 
 impl<const N: u8, const C: u8, P: ConfigurablePriority> Edges<'_, N, C, P> {
-    /// One bounded dequeue, also usable from an ISR. No timer or GPIO access.
+    /// One bounded dequeue without waiting. No timer or GPIO access.
     #[rp1_rt::isram]
     pub fn try_wait(&mut self) -> Result<Try<EdgeEvent>, EdgeError> {
         let cell = self.active.0;
