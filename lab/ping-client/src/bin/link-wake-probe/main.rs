@@ -137,6 +137,7 @@ fn run(plan: Plan) -> Result<()> {
         cores(&monitor)?
     );
     let (mut total, mut stale_total) = (at_open.events, 0);
+    let forces = [Force::open(0, FORCE_PIN)?, Force::open(1, FORCE_PIN + 1)?];
     for (index, (core, command)) in plan.commands.into_iter().enumerate() {
         let sequence = index + 1;
         let stale = irq.count_until(Instant::now() + plan.quiet)?;
@@ -145,7 +146,7 @@ fn run(plan: Plan) -> Result<()> {
         let slot = COMMAND[usize::from(core)];
         link.write(slot, word)?;
         let readback = link.read(slot)?;
-        Force::open(core, FORCE_PIN + core)?.ring()?;
+        forces[usize::from(core)].ring()?;
         let count = irq.count_until(Instant::now() + plan.wait)?;
         let kernel = interrupts::read()?.wrapping_sub(kernel_before);
         total += stale.events + count.events;

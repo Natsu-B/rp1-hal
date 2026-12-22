@@ -756,10 +756,10 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Startup(StartupError)` | RP1 がこの boot の共有メモリ起動を拒否した（§4.1） |
 | `Busy` | listener か端点を別の所有者が持っている、RPC の枠がすべて未回収、`writer = "both"` の block の書き込み区間が開いている |
 | `NoSuchEndpoint` | その名前で開ける端点が無い: その名前の ring・block が NOTE に無い、名前が `-` を含む（`<name>-dn` / `<name>-up` は channel・RPC の片側で、その端点からだけ開く）、channel・RPC を他方として宣言された名前で開いた（RPC を channel として、channel や未宣言の名前を RPC として）、channel の 2 本のリングがどちらも無い。存在する ring・block の種類・向き・型が違うときは `WrongEndpoint`。ファームが宣言する端点を開く |
-| `PeerDown(PeerDown)` | RP1 がもう使えない（セッションの有無を問わない）: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（操作がセッションか ticket をもう確かめられず、診断の読み出しでは `LinkDown` と分からなかった。原因の 1 つは RP1 の再起動で、boot epoch か世代が変わる。publisher（送信と credit）の確認か seq の readback の失敗は、続く `SHM_STATUS` の読み出しで分ける（§4.2））、`LinkDown`（その操作の診断の読み出しで到達できないと分かった: BAR2 の読み出しが `0xffff_ffff`（PCIe link down。`Firmware::open`・`Monitor::status`・起動・セッション）、RP1 が窓の喪失 `SHM_WINDOW_LOST` を公開した（起動・セッション）、起動中に公開された `PLAT_PCIE` が `PcieState::Lost`。`Monitor::status` がこれを返すのは ABI 語が全 1 のときだけで、公開された `SHM_WINDOW_LOST` は `Ok(Status { shm: ShmState::WindowLost, .. })` として返す。再試行では戻らない。RP1 を再ロードする）、`Supervisor`（独立した supervisor が失効させた） |
+| `PeerDown(PeerDown)` | RP1 がもう使えない（セッションの有無を問わない）: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（操作がセッションか ticket をもう確かめられず、診断の読み出しでは `LinkDown` と分からなかった。原因の 1 つは RP1 の再起動で、boot epoch か世代が変わる。publisher（送信と credit）の確認か seq の readback の失敗は、続く `SHM_STATUS` の読み出しで分ける（§4.2））、`LinkDown`（その操作の診断の読み出しで到達できないと分かった: BAR2 の読み出しが `0xffff_ffff`（PCIe link down。`Firmware::open`・`Monitor::status`・起動・セッション）、RP1 が窓の喪失 `SHM_WINDOW_LOST` を公開した（起動・セッション）、起動中に公開された `PLAT_PCIE` が `PcieState::Lost`。`Monitor::status` がこれを返すのは ABI 語か EPOCH が全 1 のときだけで、公開された `SHM_WINDOW_LOST` は `Ok(Status { shm: ShmState::WindowLost, .. })` として返す。再試行では戻らない。RP1 を再ロードする）、`Supervisor`（独立した supervisor が失効させた） |
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |
 | `NoSession` | `wait_ready` がまだセッションを開いていない |
-| `NoStatus` | 状態語がまだ有効でない（未起動か、読み出し中に再起動した）。読み直す |
+| `NoStatus` | 状態語がまだ有効でない。`Monitor` は起動中・読み出し中の再起動でも返す。`wait_ready` でも ABI 語に `"RL"` が無いときに返す。起動を確認してから再試行する |
 | `WrongEndpoint` | その名前の ring・block はあるが、種類・向き・型が違う（block を ring として開いた、Linux 向きのリングを RP1 向きとして開いた、要素の型が違う、channel・RPC のリングの型が違うなど）。宣言どおりに開く。channel を RPC の client として、RPC を channel として開くと `NoSuchEndpoint` |
 | `InvalidPair { name, reason }` | NOTE の `<name>-dn` / `<name>-up` が対を成さない。`reason`（`PairFault`）: `MissingRing`、`Direction`、`Cores`、`RpcDepth`、`RpcOverwrite`。宣言を直す |
 | `ReadOnly` | `writer = "rp1"` の block への `write` / `begin_write` / `reclaim`。Linux は読むだけ |
@@ -804,7 +804,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
   7,648 B（STATIC）。lab の大きい構成は 48 KiB に入らなくなる。余裕のあるファームだけ
   rp1-rt の feature `panic-location` で有効にする（`examples/dual-core`）。
 - Linux（`rp1_linux::Monitor`、`Firmware::status` / `health`）:
-  - `status()`: `ABI` が一致し `EPOCH` が偶数で前後同じときだけ返す（それ以外は `NoStatus`。一度も起動していない場合も同じ）。
+  - `status()`: `ABI` が一致し `EPOCH` が 0 でない偶数で前後同じときだけ返す。最初の `EPOCH` が 0 か奇数なら ABI の版を調べず `NoStatus`（全 1 は `LinkDown`）。
     `"RL"` で版が違う `ABI`（版 2 のファームなど）は、両方の版を書いたエラー。`PLAT_PCIE` / `PLAT_SCMI` は rp1-proto の
     `PcieState::from_word` / `ScmiState::from_word`（rp1-hal と共用）で解釈し、`linux-status` は `pcie=Up scmi=Serving(requests=N)` の形で出す。
     `STATE` が終端のときに限り、barrier の後に読んだ詳細は確定した値。実行中の詳細は返さない。2 つのコア・`BEAT`・`SHM_*` が同じ時点の値である保証は無い。

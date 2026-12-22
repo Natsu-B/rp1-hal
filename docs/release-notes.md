@@ -13,6 +13,8 @@ STATIC
   retirement fails. The next arm retries retirement and reports `AlarmUnavailable`
   if it still fails. Host test with a stuck alarm bit.
 
+- **STATIC.** `wait_ready` now returns `NoStatus` when the ABI word lacks the `RL` tag. `Monitor` returns `NoStatus` for an odd epoch with a foreign ABI (all ones still means `LinkDown`).
+
 - **STATIC.** [`timer::Periodic`](wait-modes.md#periodic-waits) waits on an absolute schedule and reports skipped periods.
 
 - **STATIC.** Breaking change for exhaustive matches. The following enums now

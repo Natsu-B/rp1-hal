@@ -66,8 +66,8 @@ pub enum Error {
     /// No session yet: call [`Firmware::wait_ready`](crate::Firmware::wait_ready) before
     /// opening endpoints.
     NoSession,
-    /// The status words are not valid now: RP1 has not written them yet, or it restarted
-    /// during the read. Read again.
+    /// The status snapshot is unstable or uninitialized. Both status reads and
+    /// `wait_ready` also return this when the ABI word lacks the `RL` tag.
     NoStatus,
     /// A ring or block of this name exists, declared with another kind, direction or message
     /// type (a block opened as a ring, a ring to Linux opened as a ring to RP1, another element
