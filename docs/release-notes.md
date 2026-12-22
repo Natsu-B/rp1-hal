@@ -19,6 +19,10 @@ STATIC
 - **STATIC.** Breaking change for callers of the hidden `rp1_rt::status::__state_word`:
   it now requires `unsafe`. Only the safety gate may load and store this word.
 
+- **STATIC.** rp1boot uses the firmware DTB to select the I2C3 pull-up fields for BCM2712
+  AON GPIO0/1 (C0/C1 or D0). It no longer writes both registers. If neither compatible is
+  present, the loader stops before accessing AON pinctrl.
+
 - **STATIC.** `RingTx::writable_up_to(max)`: free slots capped at `max`, rereading the reader's
   tail only when the cached one shows fewer than `max` free. The link's capped reservations use it.
 

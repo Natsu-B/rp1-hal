@@ -196,6 +196,25 @@ impl<'a> Elf<'a> {
     }
 }
 
+/// Byte offset and first pull shift for AON GPIO0/1 in the firmware DTB.
+/// Prefer the D0 compatible even if the generic one is also listed.
+pub fn aon_i2c_pull(fdt: &rp1_dt::fdt::Fdt) -> Result<(usize, u32)> {
+    let mut pull = None;
+    for n in 0..fdt.nodes.len() {
+        let Some(list) = fdt.prop(n, "compatible") else {
+            continue;
+        };
+        for compatible in list.split(|&b| b == 0) {
+            match compatible {
+                b"brcm,bcm2712d0-aon-pinctrl" => return Ok((0x14, 18)),
+                b"brcm,bcm2712-aon-pinctrl" => pull = Some((0x18, 20)),
+                _ => {}
+            }
+        }
+    }
+    pull.ok_or_else(|| "firmware DTB has no supported BCM2712 AON pinctrl for I2C3".into())
+}
+
 /// BSC (BCM2712 I2C) status bits used by [`i2c_receive`].
 pub mod bsc {
     pub const S_CLKT: u32 = 1 << 9;

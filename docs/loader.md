@@ -72,6 +72,8 @@ VPU ファーム: config.txt / cmdline.txt を処理、rp1-bundle.img を initra
      カーネルの置き場所（固定の基準番地 + Image の text_offset）が RAM に収まり、予約やほかの領域と重ならないことを確かめる
   6. RP1: I2C で bootrom に戻す → チップ ID を確かめる → イメージを書き込む → 共有メモリの物理アドレスなどのハンドオフ語を
      共有 SRAM に書く（同じく I2C）→ 起動（EEPROM の bootmain と同じ起動手順）
+     （STATIC）I2C3 用の AON GPIO0/1 のプルアップは、ファームウェアから受け取った DTB の AON pinctrl の
+     compatible に従い、C0/C1 では +0x18、D0 では +0x14 にだけ設定する。どちらにも一致しなければ AON pinctrl に触れる前に停止する。
   7. 確認（旧案、未実装。§6）: ローダーが PCIe を初期化し直し、ファームの準備完了の印を BAR2 で待つ（上限 5 秒）
   8. 非圧縮のカーネルを置く。キャッシュを掃き出し、EL2 のまま x0 = DTB でジャンプ
 ```

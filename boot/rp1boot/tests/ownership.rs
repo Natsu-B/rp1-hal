@@ -103,6 +103,24 @@ fn merged(extra: &str, policy: &[(&str, &str)]) -> (Fdt, Vec<u8>) {
     (fdt, note)
 }
 
+#[test]
+fn aon_i2c_pull_follows_firmware_compatible() {
+    let (mut fdt, _) = merged("", &[]);
+    assert!(rp1boot::aon_i2c_pull(&fdt).is_err());
+    let n = fdt.child_or_add(0, "pinctrl");
+    for (compatible, expected) in [
+        ("brcm,bcm2712-aon-pinctrl", (0x18, 20)),
+        ("brcm,bcm2712d0-aon-pinctrl", (0x14, 18)),
+        (
+            "brcm,bcm2712-aon-pinctrl\0brcm,bcm2712d0-aon-pinctrl",
+            (0x14, 18),
+        ),
+    ] {
+        fdt.set_prop(n, "compatible", format!("{compatible}\0").into_bytes());
+        assert_eq!(rp1boot::aon_i2c_pull(&fdt).unwrap(), expected);
+    }
+}
+
 fn applied(o: Ownership) -> Vec<String> {
     match o {
         Ownership::Applied { markers } => markers,

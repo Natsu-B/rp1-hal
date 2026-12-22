@@ -119,20 +119,12 @@ fn read32(addr: u32) -> Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
-fn setup_i2c() {
-    // AON pins for I2C3 (function 4, pull-up), as the PoC.
+fn setup_i2c((offset, shift): (usize, u32)) {
+    // Both BCM2712 layouts mux AON GPIO0/1 to vc_i2c3 with function 4.
     let mux = rd(AON_PINCTRL + 0x0c);
     wr(AON_PINCTRL + 0x0c, (mux & !0xff) | 4 | (4 << 4));
-    let p14 = rd(AON_PINCTRL + 0x14);
-    wr(
-        AON_PINCTRL + 0x14,
-        (p14 & !(0xf << 18)) | (2 << 18) | (2 << 20),
-    );
-    let p18 = rd(AON_PINCTRL + 0x18);
-    wr(
-        AON_PINCTRL + 0x18,
-        (p18 & !(0xf << 20)) | (2 << 20) | (2 << 22),
-    );
+    let pull = AON_PINCTRL + offset;
+    wr(pull, (rd(pull) & !(0xf << shift)) | (0b1010 << shift));
     wr(I2C3 + C, C_CLEAR);
     wr(I2C3 + DIV, 2500);
     wr(I2C3 + CLKT, 0x40);
@@ -150,8 +142,14 @@ fn run_pin(high: bool) {
     );
 }
 
-pub fn boot(image: &[u8], entry: u32, stack: u32, area: &ShmArea) -> Result<()> {
-    setup_i2c();
+pub fn boot(
+    image: &[u8],
+    entry: u32,
+    stack: u32,
+    area: &ShmArea,
+    aon_pull: (usize, u32),
+) -> Result<()> {
+    setup_i2c(aon_pull);
     run_pin(false);
     cpu::delay_us(50_000);
     run_pin(true);

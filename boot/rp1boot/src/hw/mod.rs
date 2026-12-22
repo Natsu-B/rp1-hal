@@ -134,6 +134,7 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
     let dtb_in = mem("firmware DTB", dtb_addr as u64, dtb_len)?;
     let mut fdt = Fdt::parse(dtb_in)?;
     log!("firmware DTB parsed");
+    let aon_pull = rp1boot::aon_i2c_pull(&fdt)?;
     let chosen = fdt.find("/chosen").ok_or("DTB has no /chosen")?;
     if let Some(b) = fdt.find("/chosen/bootloader") {
         log!(
@@ -334,7 +335,7 @@ fn run(dtb_addr: usize) -> Result<Never, String> {
     // 6. RP1: reset into the bootrom, load the image, handoff word, start (PoC sequence).
     let image = elf.image(rp1_proto::SRAM_START, RP1_IMAGE_MAX)?;
     let t = cpu::ms();
-    rp1::boot(&image, entry_pc, entry_sp, &area)?;
+    rp1::boot(&image, entry_pc, entry_sp, &area, aon_pull)?;
     log!(
         "RP1 started: {} B over I2C in {} ms",
         image.len(),
