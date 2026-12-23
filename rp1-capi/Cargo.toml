@@ -6,6 +6,7 @@ license.workspace = true
 
 [lib]
 name = "rp1"
+# Without "lib", Cargo does not build the two C libraries for the integration tests.
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
@@ -16,3 +17,4 @@ libc = "0.2"
 [dev-dependencies]
 # Exact: another version may format include/rp1.h differently.
 cbindgen = { version = "=0.29.0", default-features = false }
+tempfile = "3"

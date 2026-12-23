@@ -1196,6 +1196,7 @@ dependencies = [
  "libc",
  "rp1-linux",
  "rp1-proto",
+ "tempfile",
 ]
 
 [[package]]
