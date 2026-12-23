@@ -91,8 +91,9 @@ pub unsafe extern "C" fn rp1_close(rp1: *mut Connection) -> c_int {
 /// Open the RPC `name` of a ready connection. One client per RPC can be open on the machine.
 ///
 /// The types must be the declared ones. This version supports only { RP1_TYPE_ID_U32, 4 }; another
-/// id is RP1_E_UNSUPPORTED, and another size is RP1_E_INVALID. The name and the types are copied. After RP1_E_BUSY, retry
-/// when the other client has closed. After RP1_E_NOT_READY, call rp1_wait_ready first.
+/// id is RP1_E_UNSUPPORTED, and another size is RP1_E_INVALID. The name and the types are copied.
+/// After RP1_E_BUSY, retry when the other client has closed. After RP1_E_NOT_READY, call
+/// rp1_wait_ready first.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp1_client_open(
     rp1: *mut Connection,
