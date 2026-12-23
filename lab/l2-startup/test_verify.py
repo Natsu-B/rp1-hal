@@ -253,6 +253,10 @@ class Rows(unittest.TestCase):
         ]:
             with self.subTest(new=new):
                 self.rejects(reason, "attach", self.change(ATTACH, old, new))
+        for old, side in (("wake_us=190", "tx"), ("wake_us=170", "credit")):
+            self.passes("attach", self.change(ATTACH, old, "wake_us=5000"))
+            late = self.change(ATTACH, old, "wake_us=5001")
+            self.rejects(f"{side} wake_us=5001", "attach", late, code=2)
         self.rejects("woke on its own", "attach", ready("wake") + "L2_MISSED RP1 woke on its own after 9 us\n",
                      code=2)
 

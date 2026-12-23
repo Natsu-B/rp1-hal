@@ -127,7 +127,12 @@ product commits the same word at this point and rings next. `attach` first watch
 3 s: RP1 must keep it, or the row is UNDECIDED, because another event woke RP1. Then it opens the
 channel with `rp1-linux` and waits up to 1 s for a new arm before it sends or receives anything, so
 only the open can have woken RP1. Last it does one echo (`tx`) or takes the replies in order
-(`credit`). A client from before the check at open gives `woken=0`, which is the control.
+(`credit`). The new arm must come within 5 ms, or the row is UNDECIDED: that is 50 of the client's
+100 us looks and 1/200 of the 1 s heartbeat, which can wake RP1 too.
+
+**The control is required**: the same row with a client built from a tree without the check at open
+(`00b2fd3c` with this `lab/ping-client`) must report `woken=0` on both sides. Without it a PASS does
+not show that the open woke RP1.
 
 `h1` posts `0x52518000 | required_caps` and waits up to 5 s for the count. It sets the owner word
 CLEAN only if the doorbell readback, the owner word, the request, the status, PCIe and the identity
@@ -173,9 +178,9 @@ JOIN owner_before=1 result=Ok(G) deadline_us=10000000 elapsed_us<=1000000 reques
 PING_STARTUP ... result=Ok(G)
 PING_READY mode=wake generation=G
 ATTACH_DEAD side=tx ticket=T seq=T ack=A used=0
-ATTACH side=tx ticket=T quiet_us>=3000000 woken=1 wake_us=W messages=ok
+ATTACH side=tx ticket=T quiet_us>=3000000 woken=1 wake_us<=5000 messages=ok
 ATTACH_DEAD side=credit ticket=C seq=C ack=B used=8
-ATTACH side=credit ticket=C quiet_us>=3000000 woken=1 wake_us=W messages=ok
+ATTACH side=credit ticket=C quiet_us>=3000000 woken=1 wake_us<=5000 messages=ok
 ```
 
 Cut both captures to the one boot and judge them:
@@ -192,7 +197,7 @@ python3 lab/l2-startup/verify.py attach CONSOLE
 Each prints one `L2_VERDICT row=... result=PASS|FAIL|UNDECIDED` line (exit 0, 1, 2). The lines of a
 row must come once each and in this order. UNDECIDED means that the case did not arise or was not
 caught: an `L2_MISSED` line, an H1 whose ticket, publication or interrupt baseline was not sampled
-or whose interrupt count was seen after 10 s, a killed row that returned more than 1 s late, or a posted row that reached Ready after more than 1 s.
+or whose interrupt count was seen after 10 s, a killed row that returned more than 1 s late, a posted row that reached Ready after more than 1 s, or an attach row whose `wake_us` is over 5000.
 Repeat the row on a new boot.
 
 ## What a PASS leaves open

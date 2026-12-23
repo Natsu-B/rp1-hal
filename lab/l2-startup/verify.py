@@ -42,6 +42,9 @@ POSTED_US = 1_000_000
 # The two directions of row attach, in the order of the run, and the wait that shows RP1 asleep.
 ATTACH_SIDES = ("tx", "credit")
 QUIET_US = 3_000_000
+# RP1 rearms within microseconds of a doorbell, and the client looks every 100 us. The bound is 50
+# of those looks and 1/200 of the 1 s heartbeat, which can also wake RP1.
+WAKE_US = 5_000
 
 
 class Undecided(ValueError):
@@ -206,6 +209,7 @@ def attach(console_path):
         expect(row, side, side=side, ticket=ticket)
         require(int(row["quiet_us"]) >= QUIET_US, f"{side} quiet_us={row['quiet_us']}")
         expect(row, side, woken="1", messages="ok")
+        require(int(row["wake_us"]) <= WAKE_US, f"{side} wake_us={row['wake_us']}", Undecided)
         wakes.append(f"{side}_wake_us={row['wake_us']}")
     return " ".join(wakes)
 
