@@ -50,13 +50,15 @@ fn roots() -> Vec<Function> {
 }
 
 const ROOTS: &str = "10000000 <__rp1_p0_SysTick>:
-10000000:\tbl\t20000100 <gate>
-10000004:\tbeq.n\t10000008 <__rp1_p0_SysTick+0x8>
-10000006:\tcbz\tr0, 20000200 <tail>
-10000008:\tbx\tlr
+10000000:\tpush\t{r4, lr}
+10000002:\tbl\t20000100 <gate>
+10000006:\tpop.w\t{r4, lr}
+1000000a:\tb.w\t20000200 <tail>
 10000100 <__rp1_p1_SysTick>:
 10000100:\tbx\tlr
 ";
+/// `gate` and `tail` of [`ROOTS`].
+const CALLEES: &str = "20000100:\tbx\tlr\n20000200:\tbx\tlr\n";
 
 fn error(image: &Image<'_>) -> String {
     check(true, Some(image)).unwrap_err().to_string()
@@ -67,10 +69,22 @@ fn calls_tail_and_conditional_branches_are_followed_by_address() {
     let mut f = roots();
     f.push(function(0x2000_0100, 0x2000_0110, "gate"));
     f.push(function(0x2000_0200, 0x2000_0210, "tail"));
-    let text = format!(
-        "{ROOTS}20000100 <gate>:\n20000100:\tbx\tlr\n20000200 <tail>:\n20000200:\tbx\tlr\n"
-    );
+    let text = format!("{ROOTS}{CALLEES}");
     assert_eq!(check(true, Some(&image(&f, &text))).unwrap(), Some(4));
+    // A conditional branch and a cbz that alone reach a function outside the resident part.
+    for branch in ["bne.w\t20004000 <far>", "cbz\tr0, 20004000 <far>"] {
+        f.push(function(0x2000_4000, 0x2000_4010, "far"));
+        let text = format!(
+            "{}20004000:\tbx\tlr\n",
+            text.replace(
+                "10000100:\tbx\tlr\n",
+                &format!("10000100:\t{branch}\n10000104:\tbx\tlr\n")
+            )
+        );
+        let e = error(&image(&f, &text));
+        assert!(e.contains("not resident: __rp1_p1_SysTick -> far"), "{e}");
+        f.pop();
+    }
     // The tail branch's target outside the resident part: named with its path.
     f[3] = function(0x2000_4000, 0x2000_4010, "tail");
     let text = text
@@ -100,14 +114,14 @@ fn an_unattributed_or_unreadable_target_fails() {
     f.push(function(0x2000_0100, 0x2000_0110, "gate"));
     let e = error(&image(&f, ROOTS));
     assert!(
-        e.contains("0x10000006: cbz to 0x20000200, which is in no sized function"),
+        e.contains("0x1000000a: b.w to 0x20000200, which is in no sized function"),
         "{e}"
     );
     f.push(function(0x2000_0200, 0x2000_0210, "tail"));
     let text = ROOTS.replace("bl\t20000100 <gate>", "bl\t.L_somewhere");
     let e = error(&image(&f, &text));
     assert!(
-        e.contains("0x10000000: branch without a readable target"),
+        e.contains("0x10000002: branch without a readable target"),
         "{e}"
     );
 }
@@ -117,7 +131,8 @@ fn the_roots_are_the_installed_systick_handlers() {
     let mut f = roots();
     f.push(function(0x2000_0100, 0x2000_0110, "gate"));
     f.push(function(0x2000_0200, 0x2000_0210, "tail"));
-    let ok = image(&f, ROOTS);
+    let text = format!("{ROOTS}{CALLEES}");
+    let ok = image(&f, &text);
     assert!(check(true, Some(&ok)).is_ok());
     // A missing handler: no vacuous pass.
     let e = error(&image(&f[1..], ROOTS));
@@ -128,7 +143,7 @@ fn the_roots_are_the_installed_systick_handlers() {
         "{e}"
     );
     // The vector installs another function at another address.
-    let mut other = image(&f, ROOTS);
+    let mut other = image(&f, &text);
     other.systick_vectors[1] = 0x1000_0201;
     let e = error(&other);
     assert!(
@@ -151,13 +166,17 @@ fn the_roots_are_the_installed_systick_handlers() {
     );
 }
 
-/// The errors of an image whose monitor is `body` (from 0x1000_0000) and whose backstop returns.
-fn monitor(body: &str) -> String {
+/// The errors of an image whose monitor (0x1000_0000..0x1000_0100) is `body`, offsets and
+/// instructions, and whose backstop returns.
+fn monitor(body: &[(u32, &str)]) -> String {
     let functions = [
         function(0x1000_0000, 0x1000_0100, "__rp1_p0_SysTick"),
         function(0x1000_0100, 0x1000_0110, "__rp1_p1_SysTick"),
     ];
-    let text = format!("{body}\n10000100:\tbx\tlr\n");
+    let mut text = String::from("10000100:\tbx\tlr\n");
+    for (offset, line) in body {
+        text += &format!("{:08x}:\t{line}\n", 0x1000_0000 + offset);
+    }
     match check(true, Some(&image(&functions, &text))) {
         Ok(reached) => {
             assert_eq!(reached, Some(2));
@@ -165,6 +184,17 @@ fn monitor(body: &str) -> String {
         }
         Err(e) => e.to_string(),
     }
+}
+
+fn accepted(body: &[(u32, &str)]) {
+    assert_eq!(monitor(body), "", "{body:?}");
+}
+
+/// The monitor `body` fails at offset `at` with `want`.
+fn refused(body: &[(u32, &str)], at: u32, want: &str) {
+    let e = monitor(body);
+    let want = format!("0x{:08x}: __rp1_p0_SysTick: {want}", 0x1000_0000 + at);
+    assert!(e.contains(&want), "{want}\n{body:?}\n{e}");
 }
 
 #[test]
@@ -175,6 +205,7 @@ fn an_indirect_branch_fails() {
         "bx\tip",
         "ldr.w\tpc, [r0]",
         "mov\tpc, r1",
+        "mov\tpc, lr",
         "blxne\tr3",
         "bxhi\tr2",
         "ldrne.w\tpc, [r0]",
@@ -182,27 +213,18 @@ fn an_indirect_branch_fails() {
         "ldmiane.w\tr0!, {r1, pc}",
         "ldmdb\tr4, {r4, pc}",
     ] {
-        let e = monitor(&format!("10000010:\t{insn}"));
-        let insn = insn.replace('\t', " ");
-        let want = format!("0x10000010: __rp1_p0_SysTick: indirect branch {insn}");
-        assert!(e.contains(&want), "{want}: {e}");
+        let want = format!("indirect branch {}", insn.replace('\t', " "));
+        refused(&[(0, insn), (4, "bx\tlr")], 0, &want);
     }
-    // Returns, direct branches and stores of pc's neighbours are not indirect branches.
-    for insn in [
-        "bx\tlr",
-        "bxeq\tlr",
-        "cbz\tr0, 10000020 <x>",
-        "b.n\t10000020 <x>",
-        "cmp\tr0, r1",
-        "ldr\tr0, [pc, #4]",
-    ] {
-        assert_eq!(monitor(&format!("10000010:\t{insn}")), "", "{insn}");
+    for insn in ["bxeq\tlr", "cbz\tr0, 10000004 <x>", "cmp\tr0, r1"] {
+        accepted(&[(0, insn), (4, "bx\tlr")]);
     }
     // Also in a function a handler calls.
     let mut f = roots();
     f.push(function(0x2000_0100, 0x2000_0110, "gate"));
     f.push(function(0x2000_0200, 0x2000_0210, "tail"));
-    let e = error(&image(&f, &format!("{ROOTS}20000104:\tblx\tr0\n")));
+    let text = format!("{ROOTS}{CALLEES}20000104:\tblx\tr0\n");
+    let e = error(&image(&f, &text));
     assert!(
         e.contains("0x20000104: gate: indirect branch blx r0"),
         "{e}"
@@ -210,93 +232,326 @@ fn an_indirect_branch_fails() {
 }
 
 #[test]
-fn a_return_through_the_stack_needs_its_push() {
-    for body in [
-        "10000010:\tpush\t{r4, r5, r7, lr}\n10000014:\tpopne\t{r4, r5, r7, pc}\n\
-         10000016:\tpop\t{r4, r5, r7, pc}",
-        "10000010:\tstmdb\tsp!, {r4, r5, r6, r7, r8, r9, sl, fp, lr}\n\
-         10000014:\tldmia.w\tsp!, {r4-r9, sl, fp, pc}",
-        "10000010:\tstr.w\tlr, [sp, #-4]!\n10000016:\tldreq.w\tpc, [sp], #4",
+fn a_function_returns_with_the_lr_it_was_entered_with() {
+    // The compiler's shapes: a split frame, a conditional return, single words, a tail call's
+    // epilogue, and a scratch word discarded into another register.
+    accepted(&[
+        (0x00, "push\t{r4, r5, r7, lr}"),
+        (0x02, "add\tr7, sp, #8"),
+        (0x04, "stmdb\tsp!, {r8, r9, sl, fp}"),
+        (0x08, "sub\tsp, #28"),
+        (0x0a, "strd\tr0, r1, [sp, #20]"),
+        (0x0e, "bl\t10000100 <x>"),
+        (0x12, "add\tsp, #28"),
+        (0x14, "ldmia.w\tsp!, {r8-r9, sl, fp}"),
+        (0x18, "pop\t{r4, r5, r7, pc}"),
+    ]);
+    accepted(&[
+        (0x00, "push\t{r4, lr}"),
+        (0x02, "cmp\tr0, #0"),
+        (0x04, "it\teq"),
+        (0x06, "popeq\t{r4, pc}"),
+        (0x08, "pop\t{r4, pc}"),
+    ]);
+    accepted(&[
+        (0x00, "str.w\tlr, [sp, #-4]!"),
+        (0x04, "bl\t10000100 <x>"),
+        (0x08, "ldr.w\tpc, [sp], #4"),
+    ]);
+    accepted(&[
+        (0x00, "push\t{r4, lr}"),
+        (0x02, "bl\t10000100 <x>"),
+        (0x06, "pop.w\t{r4, lr}"),
+        (0x0a, "bx\tlr"),
+    ]);
+    accepted(&[(0x00, "push\t{r3, lr}"), (0x02, "pop\t{r2, pc}")]);
+
+    let leaves = |insn: &str| format!("{insn} leaves without restoring the saved lr and sp");
+    // Another path's push of lr, or an earlier one, does not cover the word the pop reads.
+    refused(
+        &[
+            (0x00, "cbz\tr0, 10000006 <x>"),
+            (0x02, "push\t{lr}"),
+            (0x04, "pop\t{pc}"),
+            (0x06, "push\t{r1}"),
+            (0x08, "pop\t{pc}"),
+        ],
+        0x06,
+        "push {r1} lowers sp outside a prologue",
+    );
+    refused(
+        &[
+            (0x00, "push\t{lr}"),
+            (0x02, "push\t{r1}"),
+            (0x04, "pop\t{pc}"),
+        ],
+        0x04,
+        &leaves("pop {pc}"),
+    );
+    refused(
+        &[(0x00, "push\t{r0}"), (0x02, "pop\t{pc}")],
+        0x02,
+        &leaves("pop {pc}"),
+    );
+    refused(
+        &[(0x00, "push\t{r4, lr}"), (0x02, "pop\t{r4, r5, pc}")],
+        0x02,
+        &leaves("pop {r4, r5, pc}"),
+    );
+    refused(
+        &[(0x00, "ldr.w\tpc, [sp], #4")],
+        0x00,
+        &leaves("ldr.w pc, [sp], #4"),
+    );
+    // A branch into the epilogue, a conditional part of it, and work between it and the exit.
+    refused(
+        &[
+            (0x00, "push\t{r4, lr}"),
+            (0x02, "sub\tsp, #8"),
+            (0x04, "cbz\tr0, 10000008 <x>"),
+            (0x06, "add\tsp, #8"),
+            (0x08, "pop\t{r4, pc}"),
+        ],
+        0x08,
+        &leaves("pop {r4, pc}"),
+    );
+    refused(
+        &[
+            (0x00, "push\t{r4, lr}"),
+            (0x02, "sub\tsp, #8"),
+            (0x04, "addne\tsp, #8"),
+            (0x06, "pop\t{r4, pc}"),
+        ],
+        0x06,
+        &leaves("pop {r4, pc}"),
+    );
+    refused(
+        &[
+            (0x00, "push\t{r4, lr}"),
+            (0x02, "pop\t{r4, lr}"),
+            (0x04, "bl\t10000100 <x>"),
+            (0x08, "bx\tlr"),
+        ],
+        0x08,
+        &leaves("bx lr"),
+    );
+    // lr replaced, before a return, a tail call and a push.
+    refused(
+        &[(0x00, "mov\tlr, r3"), (0x02, "bx\tlr")],
+        0x02,
+        &leaves("bx lr"),
+    );
+    refused(
+        &[(0x00, "bl\t10000100 <x>"), (0x04, "b.w\t10000100 <x>")],
+        0x04,
+        &leaves("b.w 10000100"),
+    );
+    refused(
+        &[
+            (0x00, "mov\tlr, r3"),
+            (0x02, "push\t{lr}"),
+            (0x04, "pop\t{pc}"),
+        ],
+        0x02,
+        "push {lr} lowers sp outside a prologue",
+    );
+    // The saved word overwritten, and sp changed in a way the check does not read.
+    for store in [
+        "str\tr0, [sp, #12]",
+        "strd\tr0, r1, [sp, #8]",
+        "str.w\tr0, [sp, r1]",
     ] {
-        assert_eq!(monitor(body), "", "{body}");
+        refused(
+            &[
+                (0x00, "push\t{r4, lr}"),
+                (0x02, "sub\tsp, #8"),
+                (0x04, store),
+                (0x08, "add\tsp, #8"),
+                (0x0a, "pop\t{r4, pc}"),
+            ],
+            0x04,
+            &format!("{} may overwrite the saved lr", store.replace('\t', " ")),
+        );
     }
-    for (body, at) in [
-        ("10000010:\tpush\t{r0}\n10000014:\tpopne\t{pc}", 0x1000_0014),
-        (
-            "10000010:\tpush\t{r4, lr}\n10000012:\tpop\t{r4, r5, pc}",
-            0x1000_0012,
-        ),
-        ("10000010:\tldr.w\tpc, [sp], #4", 0x1000_0010),
+    for change in [
+        "mov\tsp, r7",
+        "sub.w\tsp, r7, #8",
+        "msr\tMSP, r0",
+        "ldr\tr0, [sp, #8]!",
     ] {
-        let e = monitor(body);
-        let want = format!("0x{at:08x}: __rp1_p0_SysTick: ");
-        assert!(
-            e.contains(&want) && e.contains("pops pc without a push of lr"),
-            "{e}"
+        refused(
+            &[(0x00, change), (0x04, "bx\tlr")],
+            0x00,
+            &format!("{} changes sp in an unknown way", change.replace('\t', " ")),
         );
     }
 }
 
 #[test]
+fn control_runs_into_instructions_only() {
+    // `.short 0x4718` is `bx r3`, as data.
+    refused(
+        &[
+            (0x00, "b.n\t10000004 <x>"),
+            (0x02, "nop"),
+            (0x04, ".short\t0x4718"),
+        ],
+        0x00,
+        "b.n to 0x10000004, which is no instruction of the function",
+    );
+    refused(
+        &[(0x00, "nop"), (0x02, ".short\t0x4718")],
+        0x00,
+        "nop runs into 0x10000002, which is no instruction of the function",
+    );
+    refused(
+        &[(0x00, "bx\tlr"), (0x02, "undefined")],
+        0x02,
+        "undefined cannot be read",
+    );
+    refused(&[(0x02, "bx\tlr")], 0x00, "has no instruction at its start");
+    // Off the end.
+    refused(
+        &[(0x00, "movs\tr0, #0")],
+        0x00,
+        "movs r0, #0 runs into 0x10000100",
+    );
+    // Alignment before data that no path reaches.
+    accepted(&[(0x00, "bx\tlr"), (0x02, "nop"), (0x04, ".word\t0x00000001")]);
+}
+
+#[test]
+fn a_listing_in_another_format_is_refused() {
+    for line in [
+        "4798      \tblx\tr3",
+        "blx\tr3 ; comment",
+        "ldmia.w\tr4!, {r0, unknown, r3}",
+        "movt\tr1, #8192 ; 0x2000",
+    ] {
+        let e = monitor(&[(0, line), (4, "bx\tlr")]);
+        assert!(
+            e.contains("0x10000000: __rp1_p0_SysTick: ") && e.contains("cannot be read"),
+            "{e}"
+        );
+    }
+    let e = monitor(&[(0, "blx\tr3"), (0, "nop"), (4, "bx\tlr")]);
+    assert!(
+        e.contains("0x10000000: two instructions in the listing"),
+        "{e}"
+    );
+}
+
+/// Functions that share bytes hide each other's instructions.
+#[test]
+fn symbols_of_different_extents_over_one_function_are_refused() {
+    let mut f = roots();
+    f.push(function(0x2000_0100, 0x2000_0110, "gate"));
+    f.push(function(0x2000_0200, 0x2000_0210, "tail"));
+    let text = format!("{ROOTS}{CALLEES}20000102:\tbx\tr3\n");
+    // The same extent under two names is one function.
+    f.push(function(0x2000_0200, 0x2000_0210, "tail_alias"));
+    assert!(check(true, Some(&image(&f, &format!("{ROOTS}{CALLEES}")))).is_ok());
+    f.push(function(0x2000_0100, 0x2000_0102, "short_alias"));
+    let e = error(&image(&f, &text));
+    assert!(
+        e.contains("0x20000100: short_alias shares bytes with gate (0x20000100..0x20000110)"),
+        "{e}"
+    );
+    // A branch past the start of a function.
+    let inside = ROOTS.replace("bl\t20000100", "bl\t20000102");
+    let e = error(&image(
+        &f[..4],
+        &format!("{inside}{CALLEES}20000102:\tbx\tlr\n"),
+    ));
+    assert!(
+        e.contains("0x10000002: bl to 0x20000102, inside gate (at 0x20000100)"),
+        "{e}"
+    );
+}
+
+#[test]
 fn a_branch_table_stays_in_its_function() {
-    // tbh with two entries, tbb with three entries and its alignment byte.
-    let tbh = "10000010:\ttbh\t[pc, r3, lsl #1]\n10000014:\t.word\t0x00040002\n\
-               10000018:\tnop\n1000001c:\tbx\tlr";
-    let tbb = "10000010:\ttbb\t[pc, r3]\n10000014:\t.short\t0x0402\n\
-               10000016:\t.short\t0x0002\n10000018:\tnop\n1000001c:\tbx\tlr";
-    assert_eq!(monitor(tbh), "");
-    assert_eq!(monitor(tbb), "");
-    for (body, want) in [
-        // Out of the function, and between two instructions of it.
+    let table = |branch: &'static str, data: &'static str| {
+        [
+            (0x00, branch),
+            (0x04, data),
+            (0x08, "nop"),
+            (0x0a, "nop"),
+            (0x0c, "bx\tlr"),
+        ]
+    };
+    let (tbh, tbb) = ("tbh\t[pc, r3, lsl #1]", "tbb\t[pc, r3]");
+    accepted(&table(tbh, ".word\t0x00040002"));
+    accepted(&table(tbb, ".word\t0x03020402"));
+    // Two halfwords that look like an address of the image are no address.
+    let outside = "which is no instruction of the function";
+    for (branch, data, want) in [
         (
-            tbh.replace("0x0004", "0x0100"),
-            "of tbh to 0x10000214, which is no instruction of the function",
+            tbh,
+            ".word\t0x01000002",
+            format!("of tbh to 0x10000204, {outside}"),
         ),
         (
-            tbh.replace("0x0004", "0x0003"),
-            "of tbh to 0x1000001a, which is no instruction of the function",
+            tbh,
+            ".word\t0x20000002",
+            format!("of tbh to 0x10004004, {outside}"),
         ),
         (
-            tbb.replace("0x0402", "0xff02"),
-            "of tbb to 0x10000212, which is no instruction of the function",
-        ),
-        // Only the last byte of a tbb table may be padding.
-        (
-            tbb.replace("0x0402", "0x0002"),
-            "of tbb to 0x10000014, which is no instruction of the function",
-        ),
-        // No table after the instruction, or one somewhere else.
-        (
-            "10000010:\ttbb\t[pc, r3]\n10000014:\tnop".to_string(),
-            "of tbb [pc, r3] cannot be read",
+            tbh,
+            ".word\t0x00050002",
+            format!("of tbh to 0x1000000e, {outside}"),
         ),
         (
-            tbb.replace("[pc, r3]", "[r2, r3]"),
-            "of tbb [r2, r3] cannot be read",
+            tbb,
+            ".word\t0x0202ff02",
+            format!("of tbb to 0x10000202, {outside}"),
+        ),
+        // The last byte may be an entry or alignment: nothing tells.
+        (
+            tbb,
+            ".word\t0x00020202",
+            format!("of tbb to 0x10000004, {outside}"),
+        ),
+        (tbb, "nop", "of tbb [pc, r3] cannot be read".into()),
+        (
+            "tbb\t[r2, r3]",
+            ".word\t0x02020202",
+            "of tbb [r2, r3] cannot be read".into(),
         ),
     ] {
-        let e = monitor(&body);
-        assert!(
-            e.contains(&format!(
-                "0x10000010: __rp1_p0_SysTick: branch table {want}"
-            )),
-            "{want}: {e}"
-        );
+        let body = table(branch, data);
+        refused(&body, 0, &format!("branch table {want}"));
+        assert!(!monitor(&body).contains("addresses"), "{body:?}");
     }
 }
 
 #[test]
 fn data_addresses_are_resident() {
-    let pair = |address: u32| {
-        format!(
-            "10000010:\tmovw\tr4, #{}\n10000014:\tldr\tr0, [r1]\n10000018:\tmovt\tr4, #{}",
-            address & 0xffff,
-            address >> 16
-        )
-    };
-    let word = |address: u32| format!("10000040:\t.word\t0x{address:08x}");
     // The gate's words, the table, its rows, a split monitor state, resident code, the link
     // page, registers and constants outside every section.
+    let built = |address: u32| {
+        [
+            format!("movw\tr4, #{}", address & 0xffff),
+            format!("movt\tr4, #{}", address >> 16),
+            format!(".word\t0x{address:08x}"),
+        ]
+    };
+    let pair = |[low, high, _]: &[String; 3]| {
+        monitor(&[
+            (0, low),
+            (4, "ldr\tr0, [r1, #0]"),
+            (6, high),
+            (0xa, "bx\tlr"),
+        ])
+    };
+    let literal = |[.., word]: &[String; 3]| {
+        monitor(&[
+            (0, "ldr\tr0, [pc, #4]"),
+            (2, "bx\tlr"),
+            (4, "nop"),
+            (8, word),
+        ])
+    };
     for address in [
         0x2000_6044,
         0x2000_6000,
@@ -308,8 +563,9 @@ fn data_addresses_are_resident() {
         0xe000_e018,
         0x0fff_fffe,
     ] {
-        assert_eq!(monitor(&pair(address)), "", "{address:#x}");
-        assert_eq!(monitor(&word(address)), "", "{address:#x}");
+        let built = built(address);
+        assert_eq!(pair(&built), "", "{address:#x}");
+        assert_eq!(literal(&built), "", "{address:#x}");
     }
     for (address, what) in [
         (0x2000_5000, "0x20005000 (app::CONST) in .rodata"),
@@ -318,47 +574,152 @@ fn data_addresses_are_resident() {
         (0x1000_2010, "0x10002010 (no sized symbol) in .bss"),
         (0x2000_4000, "0x20004000 (no sized symbol) in .text"),
     ] {
-        for (body, at) in [(pair(address), "0x10000018"), (word(address), "0x10000040")] {
-            let e = monitor(&body);
+        let built = built(address);
+        for (e, at) in [
+            (pair(&built), "0x10000006"),
+            (literal(&built), "0x10000008"),
+        ] {
             let want = format!("{at}: __rp1_p0_SysTick: addresses {what}, not a resident static");
             assert!(e.contains(&want), "{want}: {e}");
         }
     }
-    // Both low halves of an `ite` pair count, and an address without its low half is refused.
-    let e = monitor(
-        "10000010:\tmovwne\tr4, #20480\n10000014:\tmovweq\tr4, #24640\n\
-         10000018:\tmovt\tr4, #8192",
-    );
-    assert!(e.contains("(app::CONST)"), "{e}");
-    let e = monitor("10000018:\tmovt\tr4, #8192");
-    assert!(
-        e.contains("__rp1_p0_SysTick: movt of an image address without its movw"),
-        "{e}"
+    refused(
+        &[(0, "mov.w\tr0, #536891392"), (4, "bx\tlr")],
+        0,
+        "addresses 0x20005000 (app::CONST) in .rodata",
     );
 }
 
 #[test]
-fn only_the_named_statics_are_resident() {
-    for name in [
-        "rp1_hal::safety::io::BACKSTOP",
-        "rp1_hal::safety::io::BACKSTOP.3",
-        "app::rp1::safety::TABLE",
-        "safe_outputs::probe::DUE.0",
+fn an_image_address_has_its_movw_directly_on_the_way() {
+    let unknown = "an image address without a movw directly on the way to it";
+    let movt = "movt\tr1, #8192";
+    let after = |lines: &[(u32, &'static str)]| {
+        let mut body = lines.to_vec();
+        body.push((0x20, "bx\tlr"));
+        body
+    };
+    for lines in [
+        // The taken edge keeps the address of app::CONST.
+        vec![
+            (0x00, "movw\tr1, #20480"),
+            (0x04, "cbz\tr0, 1000000a <x>"),
+            (0x06, "movw\tr1, #24640"),
+            (0x0a, movt),
+        ],
+        vec![
+            (0x0a, "movw\tr1, #24640"),
+            (0x0e, "bl\t10000100 <x>"),
+            (0x12, movt),
+        ],
+        vec![
+            (0x0a, "movw\tr1, #24640"),
+            (0x0e, "adds\tr1, #4"),
+            (0x12, movt),
+        ],
+        vec![(0x0a, "movw\tr1, #24640"), (0x0e, movt), (0x12, movt)],
+        vec![(0x00, "mov\tr1, r2"), (0x04, movt)],
+        // Either half of an `ite` may stand.
+        vec![
+            (0x00, "ite\teq"),
+            (0x02, "movweq\tr1, #20480"),
+            (0x06, "movwne\tr1, #24640"),
+            (0x0a, movt),
+        ],
     ] {
-        assert!(resident_static(name), "{name}");
+        let at = lines.last().unwrap().0;
+        let mut body = after(&lines);
+        if body[0].0 != 0 {
+            body.insert(0, (0, "nop"));
+        }
+        refused(&body, at, &format!("movt r1, #8192: {unknown}"));
     }
-    for name in [
-        "app::io::WORDS",
-        "app::rp1::safety::TABLE2",
-        "rp1_hal::safety::io::OTHER",
-        "app::probe::STATS",
+    // The other half of an address of a register, and a pair in one IT block, whose low half
+    // does not mix with the one before it.
+    accepted(&after(&[(0, "mov\tr1, r2"), (4, "movt\tr1, #16384")]));
+    accepted(&after(&[
+        (0x00, "movw\tr1, #20480"),
+        (0x04, "cmp\tr2, #0"),
+        (0x06, "itt\tne"),
+        (0x08, "movwne\tr1, #24640"),
+        (0x0c, "movtne\tr1, #8192"),
+    ]));
+}
+
+#[test]
+fn a_literal_is_a_word_of_the_function() {
+    let reads = "reads pc other than to load a literal of the function";
+    for insn in [
+        // The word of another function, of a table, none, and other uses of pc.
+        "ldr\tr0, [pc, #320]",
+        "ldr.w\tr0, [pc, #-4]",
+        "ldr\tr0, [pc, #8]",
+        "ldrb.w\tr0, [pc, #4]",
+        "add\tr0, pc, #4",
+        "adr\tr0, 10000008",
+        "ldr.w\tr0, [pc, r1]",
     ] {
-        assert!(!resident_static(name), "{name}");
+        refused(
+            &[(0, insn), (4, "bx\tlr"), (8, ".word\t0x00000001")],
+            0,
+            &format!("{} {reads}", insn.replace('\t', " ")),
+        );
     }
+    refused(
+        &[
+            (0x00, "ldr\tr0, [pc, #4]"),
+            (0x02, "nop"),
+            (0x04, "tbh\t[pc, r0, lsl #1]"),
+            (0x08, ".word\t0x00020002"),
+            (0x0c, "bx\tlr"),
+        ],
+        0,
+        &format!("ldr r0, [pc, #4] {reads}"),
+    );
+    // A negative offset, back to a word before the load.
+    accepted(&[
+        (0x00, "b.n\t10000008 <x>"),
+        (0x02, "nop"),
+        (0x04, ".word\t0x20006040"),
+        (0x08, "ldr.w\tr0, [pc, #-8]"),
+        (0x0c, "bx\tlr"),
+    ]);
+}
+
+/// The resident statics [`Data`] finds.
+fn resident_names(image: &Image<'_>) -> Vec<String> {
+    let data = Data::new(image, &mut Vec::new());
+    data.resident.iter().map(|s| s.name.clone()).collect()
+}
+
+#[test]
+fn a_resident_static_has_its_name_and_section() {
     // As the symbol table spells a static that the optimizer split.
-    assert!(resident_static(&crate::hot_exits::demangle(
-        "_RNvNtNtCsIc9UKNfyQk_7rp1_hal6safety2io8BACKSTOP.0"
-    )));
+    let split = crate::hot_exits::demangle("_RNvNtNtCsIc9UKNfyQk_7rp1_hal6safety2io8BACKSTOP.0");
+    let mut i = image(&[], "");
+    let found = resident_names(&i);
+    assert_eq!(found.len(), 4, "{found:?}");
+    i.statics.push(function(0x1000_2010, 0x1000_2018, &split));
+    i.statics.push(function(
+        0x1000_2020,
+        0x1000_2024,
+        "safe_outputs::probe::DUE.0",
+    ));
+    assert_eq!(resident_names(&i).len(), 6);
+    // Another path, another section, partly outside its section, and a spelling like the table's.
+    for (start, name) in [
+        (0x2000_60a0, "app::io::WORDS"),
+        (0x2000_60a0, "app::rp1_hal::safety::io::WORDS"),
+        (0x2000_60a0, "app::rp1::safety::TABLE2"),
+        (0x2000_60a0, "rp1_hal::safety::io::MONITOR"),
+        (0x2000_60fe, "rp1_hal::safety::io::WORDS"),
+        (0x2000_5010, "rp1_hal::safety::io::WORDS"),
+        (0x2000_5010, "app::rp1::safety::TABLE.0"),
+    ] {
+        i.statics.push(function(start, start + 4, name));
+        assert_eq!(resident_names(&i).len(), 6, "{name}");
+        i.statics.pop();
+    }
 }
 
 #[test]
@@ -366,7 +727,8 @@ fn the_table_is_in_shared_sram_and_points_into_its_rows() {
     let mut f = roots();
     f.push(function(0x2000_0100, 0x2000_0110, "gate"));
     f.push(function(0x2000_0200, 0x2000_0210, "tail"));
-    assert!(check(true, Some(&image(&f, ROOTS))).is_ok());
+    let text = format!("{ROOTS}{CALLEES}");
+    assert!(check(true, Some(&image(&f, &text))).is_ok());
     let mut stray = GOOD_TABLE;
     stray[4..8].copy_from_slice(&0x2000_500d_u32.to_le_bytes());
     let mut i = image(&f, ROOTS);
@@ -394,7 +756,45 @@ fn the_table_is_in_shared_sram_and_points_into_its_rows() {
     i.statics[1] = function(0x2000_5010, 0x2000_501c, "app::rp1::safety::TABLE");
     let e = error(&i);
     assert!(
-        e.contains("app::rp1::safety::TABLE at 0x20005010 is in .rodata, not in .shared"),
+        e.contains("app::rp1::safety::TABLE at 0x20005010..0x2000501c is not in .shared"),
+        "{e}"
+    );
+    // No word points into the rows.
+    let mut none = GOOD_TABLE;
+    none[4..8].fill(0);
+    let mut i = image(&f, &text);
+    i.shared = &none;
+    let e = error(&i);
+    assert!(
+        e.contains("no word of app::rp1::safety::TABLE points into app::rp1::safety::OUTPUTS"),
+        "{e}"
+    );
+    // Rows that end outside .shared, overlap the table or belong to another module; two tables.
+    let mut i = image(&f, &text);
+    i.statics[2].end = 0x2000_6114;
+    let e = error(&i);
+    assert!(
+        e.contains("app::rp1::safety::OUTPUTS at 0x20006020..0x20006114 is not in .shared"),
+        "{e}"
+    );
+    for (start, name) in [
+        (0x2000_6008, "app::rp1::safety::OUTPUTS"),
+        (0x2000_6020, "other::rp1::safety::OUTPUTS"),
+    ] {
+        let mut i = image(&f, &text);
+        i.statics[2] = function(start, start + 0x18, name);
+        let e = error(&i);
+        assert!(e.contains("are not two statics of one module"), "{e}");
+    }
+    let mut i = image(&f, &text);
+    i.statics.push(function(
+        0x2000_60a0,
+        0x2000_60ac,
+        "other::rp1::safety::TABLE",
+    ));
+    let e = error(&i);
+    assert!(
+        e.contains("expected one static rp1::safety::TABLE, found 2"),
         "{e}"
     );
 }
@@ -415,7 +815,7 @@ fn a_thunk_is_checked_and_followed() {
 10000208:\tbx\tip
 ";
     let text = format!(
-        "{}{thunk}",
+        "{}{thunk}{CALLEES}",
         ROOTS.replace(
             "bl\t20000100 <gate>",
             "bl\t10000200 <__Thumbv7ABSLongThunk_gate>"
@@ -454,7 +854,7 @@ fn a_thunk_hidden_or_entered_inside_is_refused() {
 10000208:\tbx\tip
 ";
     let text = format!(
-        "{}{thunk}",
+        "{}{thunk}{CALLEES}",
         ROOTS.replace(
             "bl\t20000100 <gate>",
             "bl\t10000200 <__Thumbv7ABSLongThunk_gate>"
@@ -465,7 +865,7 @@ fn a_thunk_hidden_or_entered_inside_is_refused() {
     hidden.push(function(0x1000_0200, 0x1000_020c, "_RNvCs_alias"));
     let e = error(&image(&hidden, &text));
     assert!(
-        e.contains("0x10000000: bl to 0x10000200, where thunk __Thumbv7ABSLongThunk_gate overlaps _RNvCs_alias"),
+        e.contains("0x10000002: bl to 0x10000200, where thunk __Thumbv7ABSLongThunk_gate overlaps _RNvCs_alias"),
         "{e}"
     );
     // A branch into the middle of the thunk.
@@ -517,7 +917,8 @@ fn the_note_decides_whether_the_rule_applies() {
 
 /// Sections, the two SysTick vectors, `nm -S` lines (data symbols demangled), the words of the
 /// table, `objdump -d` lines and the expected walk of a real image: how many functions it
-/// reaches, those not resident, and the instructions that address data that is not resident. `lab/safe-outputs/test_static_check_agreement.py` runs the lab check on the
+/// reaches, those not resident, the instructions that address data that is not resident, and
+/// those that lower sp outside a prologue. `lab/safe-outputs/test_static_check_agreement.py` runs the lab check on the
 /// same files and expects the same.
 pub(crate) struct Fixture {
     pub image: String,
@@ -532,6 +933,7 @@ pub(crate) struct Fixture {
     pub reached: usize,
     pub outside: BTreeSet<String>,
     pub data: BTreeSet<u32>,
+    pub frame: BTreeSet<u32>,
 }
 
 fn fixture(name: &str) -> Fixture {
@@ -554,6 +956,7 @@ fn fixture(name: &str) -> Fixture {
         reached: 0,
         outside: BTreeSet::new(),
         data: BTreeSet::new(),
+        frame: BTreeSet::new(),
     };
     let mut table = Vec::new();
     let mut marks = BTreeMap::new();
@@ -589,6 +992,9 @@ fn fixture(name: &str) -> Fixture {
             "expect" if words[0] == "data" => {
                 f.data.insert(hex(words[1]));
             }
+            "expect" if words[0] == "frame" => {
+                f.frame.insert(hex(words[1]));
+            }
             "expect" => {
                 f.outside.insert(words[1].to_string());
             }
@@ -605,7 +1011,8 @@ fn fixture(name: &str) -> Fixture {
 }
 
 /// The release images pass; the "z" image fails with the two functions the lab check names and
-/// the data its terminal hook reads from `.rodata`.
+/// the data its terminal hook reads from `.rodata`. Two of its functions set up their frame
+/// after a branch, a shape the check does not read.
 #[test]
 fn real_images_agree_with_the_lab_check() {
     for name in [
@@ -625,22 +1032,24 @@ fn real_images_agree_with_the_lab_check() {
             resident_text: f.text.clone(),
         };
         let walk = walk(&image);
-        // The other rules hold in all three.
-        let data: BTreeSet<u32> = walk
-            .errors
-            .iter()
-            .map(|e| {
-                assert!(e.contains("not a resident static"), "{}: {e}", f.image);
-                u32::from_str_radix(&e[2..10], 16).unwrap()
-            })
-            .collect();
+        let (mut data, mut frame) = (BTreeSet::new(), BTreeSet::new());
+        for e in &walk.errors {
+            let at = u32::from_str_radix(&e[2..10], 16).unwrap();
+            if e.contains("not a resident static") {
+                data.insert(at);
+            } else {
+                assert!(e.contains("outside a prologue"), "{}: {e}", f.image);
+                frame.insert(at);
+            }
+        }
         assert_eq!(data, f.data, "{}: {:?}", f.image, walk.errors);
+        assert_eq!(frame, f.frame, "{}: {:?}", f.image, walk.errors);
         assert_eq!(walk.reached.len(), f.reached, "{}", f.image);
         let outside: BTreeSet<String> = walk.outside.iter().map(|(n, _)| n.clone()).collect();
         assert_eq!(outside, f.outside, "{}", f.image);
         assert_eq!(
             check(true, Some(&image)).is_ok(),
-            f.outside.is_empty() && f.data.is_empty(),
+            walk.errors.is_empty() && f.outside.is_empty(),
             "{}",
             f.image
         );

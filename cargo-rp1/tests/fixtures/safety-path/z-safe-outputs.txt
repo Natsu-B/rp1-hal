@@ -2792,3 +2792,5 @@ reached 10
 outside _RNCNvNtNtCsIc9UKNfyQk_7rp1_hal6safety2io5audit0CsluV7itTzBts_12safe_outputs
 outside _RNvMs2_NtCs2YSCA5KjSqJ_9rp1_proto6statusNtB5_9CoreState4word
 data 20002320
+frame 10000012
+frame 10001a1a

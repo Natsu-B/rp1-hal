@@ -61,6 +61,12 @@ pub fn is_it(op: &str) -> bool {
         .is_some_and(|slots| slots.len() <= 3 && slots.bytes().all(|b| b == b't' || b == b'e'))
 }
 
+/// Whether `op` is an instruction this table knows, with or without a condition and width.
+pub fn is_known(op: &str) -> bool {
+    let base = decode(op).base;
+    BASES.contains(&base) || is_it(base)
+}
+
 /// Decodes `op` as objdump prints it, with or without a `.w`/`.n` width suffix.
 pub fn decode(op: &str) -> Mnemonic<'_> {
     let op = op.split('.').next().unwrap_or(op);

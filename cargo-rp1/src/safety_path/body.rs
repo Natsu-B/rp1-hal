@@ -1,0 +1,567 @@
+//! The rules for the instructions of one reached function (rules 3 to 5 of [`super`]).
+//!
+//! Each rule recognises the shape the compiler gives the gate and refuses any other: there is
+//! no analysis of values or paths, so a refusal does not mean that the code is wrong.
+use super::{Data, Function};
+use crate::mnemonic;
+use std::collections::{BTreeMap, BTreeSet};
+
+const SP: u16 = 1 << 13;
+const LR: u16 = 1 << 14;
+const PC: u16 = 1 << 15;
+
+/// One line of the listing: an instruction, or a data directive (`base` starts with `.`).
+pub(super) struct Line<'a> {
+    pub at: u32,
+    pub op: &'a str,
+    /// The operands, without the symbol objdump prints after a target.
+    pub args: &'a str,
+    /// The mnemonic without condition and width.
+    base: &'a str,
+    condition: Option<&'a str>,
+    /// The registers it names, a list expanded.
+    names: u16,
+    stack: Stack,
+}
+
+/// What an instruction does to sp.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stack {
+    Keeps,
+    /// Moves it down by this many bytes, saving these registers there.
+    Lowers(u32, u16),
+    /// Moves it up by this many bytes, restoring these registers from there.
+    Raises(u32, u16),
+    Unknown,
+}
+
+/// The register an operand is, and nothing else.
+fn register(operand: &str) -> Option<u16> {
+    crate::reg(operand).map(|r| 1 << r)
+}
+
+/// The registers of `{...}` at the end of the operands; `None` if a part is no register.
+fn list(args: &str) -> Option<u16> {
+    let (_, list) = args.split_once('{')?;
+    let mut mask = 0;
+    for part in list.strip_suffix('}')?.split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let (first, last) = (crate::reg(first)?, crate::reg(last)?);
+        mask |= (first..=last).fold(0, |mask, r| mask | 1 << r);
+    }
+    Some(mask)
+}
+
+/// The number of `#n`.
+fn number(operand: &str) -> Option<u32> {
+    operand.trim().strip_prefix('#')?.parse().ok()
+}
+
+impl<'a> Line<'a> {
+    pub fn new(at: u32, op: &'a str, args: &'a str) -> Self {
+        let m = mnemonic::decode(op);
+        let base = if op.starts_with('.') { op } else { m.base };
+        let args = args.split('<').next().unwrap_or("").trim();
+        let names = args
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter_map(register)
+            .fold(list(args).unwrap_or(0), |mask, r| mask | r);
+        Self {
+            at,
+            op,
+            args,
+            base,
+            condition: m.condition,
+            names,
+            stack: stack(base, args),
+        }
+    }
+
+    pub fn is_instruction(&self) -> bool {
+        mnemonic::is_known(self.op)
+    }
+
+    /// `b`, `bl`, `cbz`, `cbnz` and `blx` to an address.
+    pub fn is_direct(&self) -> bool {
+        match self.base {
+            "cbz" | "cbnz" => true,
+            "b" | "bl" | "blx" => first(self.args).and_then(register).is_none(),
+            _ => false,
+        }
+    }
+
+    fn is_table(&self) -> bool {
+        matches!(self.base, "tbb" | "tbh")
+    }
+
+    /// Whether it loads pc from the stack.
+    fn pops_pc(&self) -> bool {
+        matches!(self.stack, Stack::Raises(_, restored) if restored & PC != 0)
+    }
+
+    /// A branch through a register or another write of pc (table branches and loads from the
+    /// stack aside).
+    fn is_indirect(&self) -> bool {
+        let first = first(self.args).and_then(register);
+        match self.base {
+            "bx" => first != Some(LR),
+            "blx" => first.is_some(),
+            _ if self.stack != Stack::Keeps => false,
+            "ldm" | "ldmia" | "ldmdb" | "ldmfd" | "ldmea" => self.names & PC != 0,
+            "cmp" | "cmn" | "tst" | "teq" => false,
+            base if base.starts_with("st") => false,
+            _ => first == Some(PC),
+        }
+    }
+
+    /// Whether control may leave the straight line here, calls included.
+    fn transfers(&self) -> bool {
+        self.is_table()
+            || matches!(self.base, "b" | "bl" | "blx" | "bx" | "cbz" | "cbnz")
+            || self.pops_pc()
+            || self.is_indirect()
+    }
+
+    /// Whether control never reaches the next line.
+    fn ends(&self) -> bool {
+        self.condition.is_none()
+            && (self.is_table() || matches!(self.base, "b" | "bx" | "udf") || self.pops_pc())
+    }
+
+    /// The register and value of a move of an immediate.
+    fn immediate(&self) -> Option<(u16, u32)> {
+        let (to, value) = self.args.split_once(',')?;
+        matches!(self.base, "mov" | "movs" | "movw" | "movt")
+            .then_some((register(to)?, number(value)?))
+    }
+
+    fn text(&self) -> String {
+        format!("{} {}", self.op, self.args).trim_end().to_string()
+    }
+}
+
+fn first(args: &str) -> Option<&str> {
+    args.split(',').next()
+}
+
+fn stack(base: &str, args: &str) -> Stack {
+    let parts: Vec<&str> = args.split(',').map(str::trim).collect();
+    let listed = match base {
+        "push" | "pop" => Some(args),
+        _ => args.strip_prefix("sp!,"),
+    };
+    if let Some(registers) = listed {
+        return match (base, list(registers)) {
+            ("push" | "stmdb" | "stmfd", Some(r)) => Stack::Lowers(4 * r.count_ones(), r),
+            ("pop" | "ldm" | "ldmia" | "ldmfd", Some(r)) => Stack::Raises(4 * r.count_ones(), r),
+            _ => Stack::Unknown,
+        };
+    }
+    match (base, &parts[..]) {
+        ("str", [r, "[sp", "#-4]!"]) => {
+            return register(r).map_or(Stack::Unknown, |r| Stack::Lowers(4, r));
+        }
+        ("ldr", [r, "[sp]", "#4"]) => {
+            return register(r).map_or(Stack::Unknown, |r| Stack::Raises(4, r));
+        }
+        ("sub" | "subw", ["sp", n] | ["sp", "sp", n]) => {
+            return number(n).map_or(Stack::Unknown, |n| Stack::Lowers(n, 0));
+        }
+        ("add" | "addw", ["sp", n] | ["sp", "sp", n]) => {
+            return number(n).map_or(Stack::Unknown, |n| Stack::Raises(n, 0));
+        }
+        _ => {}
+    }
+    let reads = matches!(base, "cmp" | "cmn" | "tst" | "teq") || base.starts_with("st");
+    let written_back = args
+        .split_once("[sp")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .is_some_and(|(_, rest)| rest.starts_with(['!', ',']));
+    if first(args).and_then(register) == Some(SP) && !reads
+        || written_back
+        || base == "msr" && args.to_ascii_uppercase().contains("SP")
+    {
+        return Stack::Unknown;
+    }
+    Stack::Keeps
+}
+
+/// A failure: the address and what is wrong there.
+type Error = (u32, String);
+
+/// Checks one function, not a thunk. `body` holds the lines of `function` in order.
+pub(super) fn check(data: &Data<'_>, function: &Function, body: &[Line<'_>]) -> Vec<Error> {
+    let mut errors = Vec::new();
+    let mut starts = BTreeSet::new();
+    for line in body {
+        if line.is_instruction() {
+            starts.insert(line.at);
+        } else if !matches!(line.op, ".word" | ".short" | ".byte") {
+            errors.push((line.at, format!("{} cannot be read", line.text())));
+        }
+        if line.args.contains([';', '^']) || line.args.contains('{') && list(line.args).is_none() {
+            errors.push((line.at, format!("{} cannot be read", line.text())));
+        }
+    }
+    let mut targets: BTreeSet<u32> = body
+        .iter()
+        .filter(|line| line.is_direct())
+        .filter_map(|line| super::target(line.args))
+        .collect();
+    let mut table_data = BTreeSet::new();
+    for (n, line) in body.iter().enumerate().filter(|(_, line)| line.is_table()) {
+        let Some(found) = table_targets(&body[n..]) else {
+            errors.push((
+                line.at,
+                format!(
+                    "branch table of {} cannot be read after the instruction",
+                    line.text()
+                ),
+            ));
+            continue;
+        };
+        for target in found {
+            targets.insert(target);
+            if !starts.contains(&target) {
+                errors.push((
+                    line.at,
+                    format!(
+                        "branch table of {} to 0x{target:08x}, which is no instruction of the function",
+                        line.op
+                    ),
+                ));
+            }
+        }
+        let entries = body[n + 1..].iter().take_while(|l| l.op.starts_with('.'));
+        table_data.extend(entries.map(|l| l.at));
+    }
+    errors.extend(flow_errors(function, body, &starts, &targets));
+    errors.extend(frame_errors(function, body, &targets));
+    errors.extend(data_errors(data, body, &targets, &table_data));
+    errors
+}
+
+/// Rule 3 without the returns: no indirect branch, and control runs into instructions only.
+fn flow_errors(
+    function: &Function,
+    body: &[Line<'_>],
+    starts: &BTreeSet<u32>,
+    targets: &BTreeSet<u32>,
+) -> Vec<Error> {
+    let mut errors = Vec::new();
+    if body.first().map(|line| line.at) != Some(function.start) {
+        errors.push((function.start, "has no instruction at its start".into()));
+    }
+    let mut falls = true;
+    for (n, line) in body.iter().enumerate() {
+        if line.is_indirect() {
+            errors.push((line.at, format!("indirect branch {}", line.text())));
+        }
+        if let Some(target) = super::target(line.args).filter(|_| line.is_direct())
+            && (function.start..function.end).contains(&target)
+            && !starts.contains(&target)
+        {
+            errors.push((
+                line.at,
+                format!(
+                    "{} to 0x{target:08x}, which is no instruction of the function",
+                    line.op
+                ),
+            ));
+        }
+        if !starts.contains(&line.at) {
+            continue;
+        }
+        // Alignment after an unconditional exit is not run.
+        falls = (falls || targets.contains(&line.at)) && !line.ends();
+        let next = body.get(n + 1).map_or(function.end, |line| line.at);
+        if falls && !starts.contains(&next) {
+            errors.push((
+                line.at,
+                format!(
+                    "{} runs into 0x{next:08x}, which is no instruction of the function",
+                    line.text()
+                ),
+            ));
+        }
+    }
+    errors
+}
+
+/// Rule 3, the returns: the function returns, and tail calls, with the lr it was entered with.
+/// It may leave lr and sp alone. Otherwise
+/// - every instruction that lowers sp is in the prologue: before any branch, call or branch
+///   target, the first one a save of lr;
+/// - before each exit the instructions that raise sp, in one straight line, undo the whole
+///   frame, and the last one loads pc (the exit) or lr (directly before it);
+/// - no store to `[sp, #n]` overlaps the saved lr. Stores through other registers are not
+///   followed.
+fn frame_errors(function: &Function, body: &[Line<'_>], targets: &BTreeSet<u32>) -> Vec<Error> {
+    let unknown: Vec<Error> = body
+        .iter()
+        .filter(|line| line.stack == Stack::Unknown)
+        .map(|line| {
+            (
+                line.at,
+                format!("{} changes sp in an unknown way", line.text()),
+            )
+        })
+        .collect();
+    if !unknown.is_empty() {
+        return unknown;
+    }
+    let mut errors = Vec::new();
+    let on_stack = |line: &Line<'_>| line.args.contains("[sp") || line.args.starts_with("sp,");
+    let lowers: Vec<(usize, u32, u16)> = body
+        .iter()
+        .enumerate()
+        .filter_map(|(n, line)| match line.stack {
+            Stack::Lowers(bytes, saved) => Some((n, bytes, saved)),
+            _ => None,
+        })
+        .collect();
+    let size: u32 = lowers.iter().map(|&(_, bytes, _)| bytes).sum();
+    let saves_lr = lowers.first().is_some_and(|&(.., saved)| saved & LR != 0);
+    if let (Some(&(first, ..)), Some(&(last, ..))) = (lowers.first(), lowers.last()) {
+        let prologue = body[..=last].iter().enumerate().all(|(n, line)| {
+            let lowers_sp = line.stack != Stack::Keeps;
+            !targets.contains(&line.at)
+                && !line.transfers()
+                && !(lowers_sp && line.condition.is_some())
+                && (n == first || line.names & LR == 0)
+                && (n == last || lowers_sp || !line.args.contains("[sp"))
+        });
+        let saved =
+            |&(n, _, saved): &(usize, u32, u16)| saved & PC == 0 && (n == first || saved & LR == 0);
+        if !prologue || !lowers.iter().all(saved) {
+            return vec![(
+                body[last].at,
+                format!(
+                    "{} lowers sp outside a prologue that saves lr first",
+                    body[last].text()
+                ),
+            )];
+        }
+        if saves_lr {
+            for line in &body[last + 1..] {
+                if line.base.starts_with("st")
+                    && on_stack(line)
+                    && !store_offset(line).is_some_and(|k| k.end <= size - 4 || k.start >= size)
+                {
+                    errors.push((
+                        line.at,
+                        format!("{} may overwrite the saved lr", line.text()),
+                    ));
+                }
+            }
+        }
+    }
+    let touches_lr = body
+        .iter()
+        .any(|line| matches!(line.base, "bl" | "blx") || line.names & LR != 0 && line.base != "bx");
+    let mut undone_by_exit = BTreeSet::new();
+    for (n, line) in body.iter().enumerate() {
+        let pops = line.pops_pc();
+        let leaves = line.is_direct()
+            && !matches!(line.base, "bl" | "blx")
+            && super::target(line.args)
+                .is_some_and(|t| !(function.start..function.end).contains(&t));
+        let returns = line.base == "bx" && line.names == LR;
+        if !(pops || leaves || returns) || lowers.is_empty() && !touches_lr && !pops {
+            continue;
+        }
+        let (mut undone, mut restored) = (0, 0);
+        let mut k = if pops { n + 1 } else { n };
+        let mut straight = pops || !targets.contains(&line.at);
+        while undone < size && straight && k > 0 {
+            k -= 1;
+            let before = &body[k];
+            if let Stack::Raises(bytes, registers) = before.stack {
+                if k != n && (before.condition.is_some() || line.condition.is_some()) {
+                    break;
+                }
+                undone += bytes;
+                if k == n || k + 1 == n {
+                    restored |= registers;
+                }
+                undone_by_exit.insert(k);
+            }
+            if k != n && (before.transfers() || before.stack == Stack::Keeps && on_stack(before)) {
+                break;
+            }
+            straight = !targets.contains(&before.at);
+        }
+        let lr = if pops { PC } else { LR };
+        let returns_lr = saves_lr && restored & lr != 0 || !pops && !touches_lr;
+        if undone != size || lowers.is_empty() || !returns_lr {
+            errors.push((
+                line.at,
+                format!(
+                    "{} leaves without restoring the saved lr and sp",
+                    line.text()
+                ),
+            ));
+        }
+    }
+    for (n, line) in body.iter().enumerate() {
+        if matches!(line.stack, Stack::Raises(..)) && !undone_by_exit.contains(&n) {
+            errors.push((
+                line.at,
+                format!("{} raises sp away from an exit", line.text()),
+            ));
+        }
+    }
+    errors
+}
+
+/// The bytes above sp that a store to `[sp]` or `[sp, #n]` writes.
+fn store_offset(line: &Line<'_>) -> Option<std::ops::Range<u32>> {
+    let (_, offset) = line.args.split_once("[sp")?;
+    let offset = match offset.strip_suffix(']')? {
+        "" => 0,
+        offset => number(offset.strip_prefix(',')?)?,
+    };
+    let bytes = match line.base {
+        "strb" => 1,
+        "strh" => 2,
+        "strd" | "strexd" => 8,
+        _ => 4,
+    };
+    Some(offset..offset + bytes)
+}
+
+/// Rule 5: the addresses the function builds, and its literal loads.
+fn data_errors(
+    data: &Data<'_>,
+    body: &[Line<'_>],
+    targets: &BTreeSet<u32>,
+    table_data: &BTreeSet<u32>,
+) -> Vec<Error> {
+    let literals: BTreeMap<u32, Option<u32>> = body
+        .iter()
+        .filter(|line| line.op == ".word" && !table_data.contains(&line.at))
+        .map(|line| {
+            let value = line.args.strip_prefix("0x");
+            (line.at, value.and_then(|v| u32::from_str_radix(v, 16).ok()))
+        })
+        .collect();
+    let mut errors = Vec::new();
+    for (n, line) in body.iter().enumerate() {
+        let unknown = (
+            line.at,
+            format!(
+                "{}: an image address without a movw directly on the way to it",
+                line.text()
+            ),
+        );
+        let built = if let Some(&value) = literals.get(&line.at) {
+            let Some(value) = value else {
+                errors.push((line.at, format!("{} cannot be read", line.text())));
+                continue;
+            };
+            value
+        } else if line.base == "movt" {
+            let Some((to, high)) = line.immediate() else {
+                errors.push(unknown);
+                continue;
+            };
+            if !data.has_high_half(high) {
+                continue;
+            }
+            let Some(low) = low_half(&body[..=n], to, targets) else {
+                errors.push(unknown);
+                continue;
+            };
+            high << 16 | low
+        } else if let Some((_, value)) = line.immediate() {
+            value
+        } else {
+            let uses_pc = line.names & PC != 0 || line.base == "adr";
+            if uses_pc && !line.is_table() && !line.pops_pc() && !line.is_indirect() {
+                let literal = literal_address(line);
+                if !literal.is_some_and(|at| literals.contains_key(&at)) {
+                    errors.push((
+                        line.at,
+                        format!(
+                            "{} reads pc other than to load a literal of the function",
+                            line.text()
+                        ),
+                    ));
+                }
+            }
+            continue;
+        };
+        if let Some(why) = data.foreign(built) {
+            errors.push((line.at, format!("addresses 0x{built:08x} {why}")));
+        }
+    }
+    errors
+}
+
+/// The low half under the `movt` of register `to` that ends `lines`: the nearest line before it
+/// that names the register is a move of an immediate with the same condition, with no call,
+/// branch or branch target in between (directly before, if conditional).
+fn low_half(lines: &[Line<'_>], to: u16, targets: &BTreeSet<u32>) -> Option<u32> {
+    let (movt, before) = lines.split_last()?;
+    let mut below = movt.at;
+    for line in before.iter().rev() {
+        if targets.contains(&below) {
+            return None;
+        }
+        if line.names & to != 0 {
+            let (_, value) = line.immediate()?;
+            return (line.base != "movt" && line.condition == movt.condition)
+                .then_some(value & 0xffff);
+        }
+        if line.transfers() || movt.condition.is_some() {
+            return None;
+        }
+        below = line.at;
+    }
+    None
+}
+
+/// The address `ldr rN, [pc, #n]` loads from.
+fn literal_address(line: &Line<'_>) -> Option<u32> {
+    let (_, offset) = line.args.split_once(", [pc")?;
+    let offset: i32 = match offset.strip_suffix(']')? {
+        "" => 0,
+        offset => offset.strip_prefix(", #")?.parse().ok()?,
+    };
+    (line.base == "ldr")
+        .then(|| ((line.at + 4) & !3).checked_add_signed(offset))
+        .flatten()
+}
+
+/// The targets of the table branch at the start of `body`, from the data directives after it.
+/// The alignment byte after an odd number of `tbb` entries counts as an entry: the listing
+/// does not tell them apart.
+fn table_targets(body: &[Line<'_>]) -> Option<Vec<u32>> {
+    let (branch, rest) = body.split_first()?;
+    if !branch.args.starts_with("[pc,") {
+        return None;
+    }
+    let table = branch.at + 4;
+    let mut data = Vec::new();
+    for line in rest.iter().take_while(|line| line.op.starts_with('.')) {
+        let size = match line.op {
+            ".word" => 4,
+            ".short" => 2,
+            ".byte" => 1,
+            _ => return None,
+        };
+        if line.at != table + data.len() as u32 {
+            return None;
+        }
+        for value in line.args.split(',') {
+            let value = u32::from_str_radix(value.trim().strip_prefix("0x")?, 16).ok()?;
+            data.extend_from_slice(&value.to_le_bytes()[..size]);
+        }
+    }
+    let width = if branch.base == "tbb" { 1 } else { 2 };
+    if data.is_empty() || data.len() % width != 0 {
+        return None;
+    }
+    let entry = |e: &[u8]| e.iter().rev().fold(0, |v, &b| v << 8 | u32::from(b));
+    Some(data.chunks(width).map(|e| table + 2 * entry(e)).collect())
+}

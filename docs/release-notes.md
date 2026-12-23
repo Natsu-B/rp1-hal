@@ -2,13 +2,15 @@
 
 STATIC
 
-- **STATIC.** `cargo rp1 check` and `cargo rp1 build` apply every rule of the safety outputs'
-  resident part ([safety.md](safety.md) section 4) to an image whose NOTE declares safety
-  outputs. New failures, in the functions the two SysTick handlers reach: an indirect branch,
-  a branch table entry outside its function, and a data address in the image that is neither
-  resident nor on the link page. The generated `TABLE` and `OUTPUTS` must be in `.shared`,
-  with the table pointing into the rows. A terminal operation with the hook folded in is still
-  not walked. Host tests with saved images; no hardware run.
+- **STATIC.** `cargo rp1 check` and `cargo rp1 build` apply the rules and limits listed in
+  [safety.md](safety.md) section 4 to an image whose NOTE declares safety outputs. New
+  failures, in the functions the two SysTick handlers reach: an indirect branch, an exit that
+  does not restore the lr saved on entry, a branch table entry outside its function, and a
+  data address in the image that is neither resident nor on the link page. The check accepts
+  the shapes the compiler gives the gate and refuses others, correct or not. The generated
+  `TABLE` and `OUTPUTS` must be in `.shared`, with the table pointing into the rows. A terminal
+  operation with the hook folded in is still not walked. Host tests with saved images; no
+  hardware run.
 
 - **STATIC.** `cargo rp1 bundle` without `--loader` fails if the output directory already holds
   `rp1boot.img`. The old loader was left there and missing from `manifest.txt`. Host test.

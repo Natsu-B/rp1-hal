@@ -179,21 +179,27 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 監視と backstop の handler は `#[rp1_rt::resident(isram)]`、表と出力の行は名前つきの `#[rp1_rt::resident(shared)]` static（`TABLE`、`OUTPUTS`）、
 語は `#[resident(shared)]`、各 core の状態は `#[resident]`（DSRAM）。gate・Watcher の関数は `#[inline(always)]` で handler に入る。
 `cargo rp1 check` と `cargo rp1 build`（最後の link の後）が、NOTE の SAFETY レコードが安全出力を宣言する像すべてで次の規則を調べ、破れば関数と番地を挙げて失敗する。
-どの規則も強制される（STATIC）。根は 2 つの handler と、単独の関数として残った core 終了の hook（`__rp1_safety_end`）。
+次の表に書いた範囲を強制する（STATIC）。根は 2 つの handler と、単独の関数として残った core 終了の hook（`__rp1_safety_end`）。
 
 | 規則 | 内容 |
 |---|---|
 | 1. 根 | 2 つの SysTick ベクタが入れるのは監視と backstop の handler で、全体が常駐 ISRAM にあり、命令がある |
-| 2. 関数 | 根から直接の分岐（番地で辿る。thunk は本体を確かめる）で届く関数の全体が常駐部にある。行き先が読めない分岐と、大きさのある関数に属さない行き先は失敗 |
-| 3. 間接分岐 | 届く関数に、`bx lr` と、同じ関数の lr の push に対応する pop 以外の、レジスタや計算で決まる分岐が無い |
-| 4. 分岐表 | `tbb` / `tbh` の表の行き先がすべて同じ関数の命令。添字が表の中にあることは compiler の配置を信じる |
-| 5. データ | 届く関数が作る番地（`movw` / `movt` の組、literal の語）のうち像の section の中を指すものは、常駐のコード、常駐の static（gate の語、監視と backstop の状態、`TABLE`、`OUTPUTS`、`lab/safe-outputs` の計数）、link page のどれか |
-| 6. 表 | `TABLE` と `OUTPUTS` が 1 つずつの名前つきの static として `.shared` にあり、表の語のうち像を指すものは行を指す |
+| 2. 関数 | 根から直接の分岐（番地で辿る。thunk は本体を確かめる）で届く関数の全体が常駐部にある。分岐は関数の先頭に入る。行き先が読めない分岐、大きさのある関数に属さない行き先、範囲の違う別の関数の symbol と重なる関数は失敗 |
+| 3. 制御の流れ | 届く関数に間接分岐（`bx lr` 以外の、レジスタや計算で決まる分岐）が無い。入った時の lr で戻り、末尾呼び出しする: lr と sp に触れないか、先頭で最初に lr を保存し、どの出口の直前でもその frame 全体を戻す。保存した lr に重なる `[sp, #n]` への store は無い。分岐の行き先は命令で、データや関数の外へ流れ落ちない |
+| 4. 分岐表 | `tbb` / `tbh` の表の行き先がすべて同じ関数の命令。`tbb` の表の後の詰めの 0 は行き先と見分けられないので、奇数個の `tbb` の表は拒否する |
+| 5. データ | 届く関数が作る番地のうち像の section の中を指すものは、常駐のコード、常駐の static（gate の語、監視と backstop の状態、`TABLE`、`OUTPUTS`、`lab/safe-outputs` の計数）、link page のどれか。番地とは、`mov` の即値、関数の中の literal の語、`movt` とそこへの途中に分岐も合流も無い `movw` の組。像を指す `movt` にその `movw` が無ければ拒否する。pc は関数の中の literal を読むためにだけ使う |
+| 6. 表 | `TABLE` と `OUTPUTS` は同じ module の 1 つずつの名前つきの static で、全体が `.shared` にある。表の語のうち像を指すものは行を指し、1 つ以上が行を指す |
+
+規則 3〜5 は compiler が gate に出す形だけを認め、それ以外は正しいコードでも拒否する（例: 分岐の後で frame を作る関数）。値の解析はしない。
+保証しないもの（前提）:
+
+- 分岐表の添字は表の中にある（compiler の配置を信じる）。
+- 番地の足し算など上に無い計算の結果、メモリから読んだポインタ、`[sp, #n]` 以外を通した stack への store は追わない。
+- 常駐の static は symbol の名前と section（`.shared` / `.bss`）で見分ける。`#[rp1_rt::resident]` が付いていたかは ELF に残らない。
 
 いま常駐部の外にある関数も ISRAM などから正しく実行されるが、常駐部の外にあることは再読み込みの設計（C-1）の前提を破る。
-規則が辿らないもの: アプリの `Safe::service` の経路（owner のスレッドか IRQ）と、hook が inline された終了の処理（`finish`、panic、fault）。
-規則 5 は番地を作る命令を見るもので、ポインタの計算の結果は追わない。
-`lab/safe-outputs/static_check.py`（CI の lab と example の行だけ）は同じ規則を別の実装で調べ、lab の計測の配置も調べる。
+規則が辿らないもの: アプリの `Safe::service` の経路（owner のスレッドか IRQ）と、hook が inline された終了の処理（`finish`、panic、fault）。いまの release の像では hook はすべて inline され、終了の処理の配置は調べていない。
+`lab/safe-outputs/static_check.py`（CI の lab と example の行だけ）は同じ規則の別の実装で、lab の計測の配置も調べる。2 つの一致は、保存した 3 つの像と両方の試験の例で確かめたもので、すべての入力での一致ではない。
 opt-level は方針として release の `"s"` だけを扱い、`"z"` は扱わない。根拠（STATIC、lab/safe-outputs を `"z"` で作った像）: gate の補助関数（`audit` の closure、`CoreState::word`）が
 inline されず常駐部の外に出て `cargo rp1 check` が拒否し、`__rp1_safety_end` は `.rodata` の表を読む（規則 5 に反する）。
 fault 経路の hook は rp1-rt の `finish`（常駐部の外）に inline される。
@@ -269,7 +275,7 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 | rp1-hal `tests/ui_safety`・`tests/pass_safety`（rp1-build が生成したコード `tests/safety_generated.inc`・`safety_generated_four.inc` に対して） | 別の channel・出力の抜け・足し・宣言したピンの `Pin`・利用者の `Outputs`・`&mut T` / `T` を返す API・safe なコードからの生成コード用の入口がコンパイルできること、`SafeSlot` を割り込みから使う例・出力 4 本の宣言がコンパイルできないこと |
 | rp1-build `safety::tests` | 表の生成（EN 先頭、FUNCSEL、pad）、E7 の拒否（出力 5 本を含む）、生成コード、宣言の無い時の 1 行、生成した試験用のコードが最新であること |
 | rp1-rt `with_safety_the_state_goes_through_the_hook_after_the_details` | hook の位置（詳細の後、STATE の store を hook が持つ） |
-| cargo-rp1 `safety_path::tests`、NOTE の読みの試験（`lib.rs`）、`lab/safe-outputs/test_static_check_agreement.py` | `cargo rp1 check` / `build` の常駐の規則（§4）: SysTick ベクタからの直接の分岐と thunk の辿り方、常駐部の外の行き先・間接分岐・関数の外への分岐表・常駐でないデータ・表の配置での失敗、SAFETY レコードの無い像の拒否、lab の検査との一致 |
+| cargo-rp1 `safety_path::tests`、NOTE の読みの試験（`lib.rs`）、`lab/safe-outputs/test_static_check_agreement.py` | `cargo rp1 check` / `build` の常駐の規則（§4）: SysTick ベクタからの直接の分岐と thunk の辿り方、常駐部の外の行き先・間接分岐・lr を戻さない出口・関数の外への分岐表・常駐でないデータ・表の配置での失敗、link した像での配線（`tests/code_sections.rs`）、SAFETY レコードの無い像の拒否、lab の検査との一致 |
 | `lab/safe-outputs/static_check.py`（CI の firmware 行） | handler・そこから呼ぶ関数・表・行の配置、常駐部の外への分岐、間接分岐、データの番地 |
 | 実機 `lab/safe-outputs`（測定 2 と刺激）、`lab/safe-outputs-early`（prepare の前の arm） | §5 の UNKNOWN の値と各行の上限。HW、2026-12-04。診断の boot: 全行の像は最初の 1 回が FAIL（計測器の誤り）、その後 4 回 PASS（うち 1 回は衝突と m4 の停止の上限が当時の数え方の誤りで UNPROVEN、下）。early の像は 1 回 FAIL（行の前提の誤り: 監視の最初の tick の前の `Off` を「Blocked(None) 以外」に数えた。`Off` では何も提示・release されない）、その後 2 回 PASS。counted: 1 回目は 5 つの像が PASS した後、途中の復元 boot で runner が失敗して FAIL（6 つ目の像は boot せず）。2 回目は PASS（cold boot 6 回、像ごとに 1 回、UNPROVEN なし）。限界: counted は像ごとに 1 boot、前提 H と PWM の settle は H のまま |
 

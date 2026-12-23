@@ -108,7 +108,8 @@ fn resident(file: &object::File<'_>, disassembly: &str, safety: bool) -> Result<
                 functions.insert(s.name()?.to_string(), s.address() & !1);
                 sized.push(extent(s.address() & !1, s.size(), s.name()?.to_string())?);
             }
-            SymbolKind::Data => {
+            // An absolute symbol is in no section.
+            SymbolKind::Data if safety && s.section_index().is_some() => {
                 statics.push(extent(
                     s.address(),
                     s.size(),
@@ -120,7 +121,11 @@ fn resident(file: &object::File<'_>, disassembly: &str, safety: bool) -> Result<
     }
     let sections = file
         .sections()
-        .filter(|s| s.address() != 0 && s.size() != 0)
+        .filter(|s| {
+            matches!(s.flags(), object::SectionFlags::Elf { sh_flags }
+                if sh_flags & u64::from(object::elf::SHF_ALLOC) != 0)
+                && s.size() != 0
+        })
         .map(|s| extent(s.address(), s.size(), s.name()?.to_string()))
         .collect::<Result<_>>()?;
     let shared = match file.section_by_name(".shared") {
