@@ -576,3 +576,80 @@ fn overwrite_pop_across_the_head_wrap_returns_no_later_lap() {
     assert!(runs > 100, "{runs}");
     assert!(longer > 0, "no run took a longer path");
 }
+
+// One real push interleaved with every load of pop, including the second head
+// sample. Start two messages before the specified head to seed both slots.
+fn lagged_pop(head: u64, tail: u32) {
+    let mut data = mem::<WRAP_LEN>();
+    let mut ctrl = mem::<CONTROL_SIZE>();
+    let (d, c) = (data.0.as_mut_ptr(), ctrl.0.as_mut_ptr());
+    unsafe {
+        st(d, HEAD, (head - 2) as u32);
+        st(d, HEAD_HI, ((head - 2) >> 32) as u32);
+        st(c, TAIL, tail);
+    }
+    let mut tx =
+        unsafe { RingTx::<u64>::attach(d, WRAP_LEN, c, CONTROL_SIZE, 2, Overflow::Overwrite) }
+            .unwrap();
+    tx.push(&(head - 2)).unwrap();
+    tx.push(&(head - 1)).unwrap();
+    let (data0, ctrl0) = (data.0, ctrl.0);
+    let recorder = Rc::new(RefCell::new(Recorder {
+        base: d as usize,
+        stores: vec::Vec::new(),
+        is_32_bit: false,
+    }));
+    bus::run(&recorder, || tx.push(&head)).unwrap();
+    let stores = recorder.borrow().stores.clone();
+    every_cut(stores.len(), 14, &mut vec::Vec::new(), &mut |cut| {
+        data.0 = data0;
+        ctrl.0 = ctrl0;
+        let mut rx =
+            unsafe { RingRx::<u64>::attach(d, WRAP_LEN, c, CONTROL_SIZE, 2, Overflow::Overwrite) }
+                .unwrap();
+        let bus = Rc::new(RefCell::new(Interleave {
+            base: d as usize,
+            stores: stores.clone(),
+            cut: cut.to_vec(),
+            loads: 0,
+            done: 0,
+            is_32_bit: false,
+        }));
+        let first = bus::run(&bus, || rx.pop());
+        assert!(bus.borrow().loads <= cut.len());
+        bus.borrow_mut().apply(stores.len());
+        let mut lost = match first {
+            Err(Error::Lost(n)) => u64::from(n),
+            Ok(None) if head as u32 == u32::MAX => 0, // torn head behind tail
+            other => panic!("unexpected first pop {other:?} at {cut:?}"),
+        };
+        // Reattach at the saved tail and count even losses split over several calls.
+        let mut rx =
+            unsafe { RingRx::<u64>::attach(d, WRAP_LEN, c, CONTROL_SIZE, 2, Overflow::Overwrite) }
+                .unwrap();
+        loop {
+            match rx.pop() {
+                Err(Error::Lost(n)) => lost += u64::from(n),
+                got => {
+                    assert_eq!(got, Ok(Some(head - 1)));
+                    break;
+                }
+            }
+        }
+        assert_eq!(lost, head - 1 - u64::from(tail));
+        assert_eq!(rx.pop(), Ok(Some(head)));
+        assert_eq!(rx.pop(), Ok(None));
+    });
+}
+
+#[test]
+fn overwrite_lag_stays_just_below_one_lap_through_a_wrap() {
+    lagged_pop((1 << 32) - 1, 1);
+}
+
+#[test]
+fn late_overwrite_reader_catches_up_without_a_wrap_during_pop() {
+    for laps in 1..=3 {
+        lagged_pop((laps << 32) + 5, 0);
+    }
+}

@@ -84,6 +84,7 @@ PCIe を 2〜200 µs 空けても書き・読みの時間は変わらない（AS
 - `rp1-hal`: 既定では SCMI（IRQ57）と PERSTn 検出器（IRQ53）は proc0 の割り込みで処理し、ハンドラは共有 SRAM に配置する。proc0 のループで poll するものは無い（STATIC）
   - [`platform::Prepared::start`](../rp1-hal/src/platform.rs) の手順 6 で、既定では SCMI サーバーとゼロ初期化した計数を proc0 の DSRAM にまとめて置く。
     既定では手順 9 で `PLAT_SCMI` を `Serving`（要求数 0）にしてから IRQ57 を有効にする。proc1 が担当するときは proc1 が公開し、proc0 の IRQ57 は中継する（STATIC）。
+  - 将来 Linux を再起動せずにアプリだけを入れ替える間も、常駐する SCMI サーバーは動かし続け、チャネルを再初期化しない（DOC）。
 - 使う側のホットループ（例: lab の proc0 `idle0`、proc1 `wait_command`、バッチ送受信）は手で `#[isram]`。配列の `==` は `memcmp`（共有 SRAM）を呼ぶので避ける
 
 **v0.2（自動配置、実装済み・STATIC。shm-firmware の最終ビルドで HW）**: `cargo rp1 build <cargo build の引数>` が 2 段リンクする。
