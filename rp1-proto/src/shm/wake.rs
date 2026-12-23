@@ -343,8 +343,8 @@ impl<S: Copy + Eq, F: Live<S>> Publisher<S, F> {
     }
 
     /// Use after acquiring exclusive same-session ownership and draining the old publisher.
-    /// If work is still ready and the committed ticket is still armed and unacknowledged,
-    /// issue one recovery kick. Check this once per takeover, before normal publication.
+    /// If the committed ticket is still armed and unacknowledged, issue one recovery kick, even
+    /// with no work ready. Check this once per takeover, before normal publication.
     pub fn needs_recovery_kick(&self) -> Result<bool, SessionError> {
         check(self.scope, self.live.live())?;
         let arm = load(self.words.arm);
