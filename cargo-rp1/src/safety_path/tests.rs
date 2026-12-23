@@ -674,6 +674,8 @@ fn an_access_at_an_offset_stays_in_the_resident_statics() {
     let table = ["movw\tr0, #24576", "movt\tr0, #8192"];
     let link = ["movw\tr0, #49152", "movt\tr0, #8192"];
     let kept = ["movw\tr4, #24640", "movt\tr4, #8192"];
+    // 0x0fff_f800, below the image.
+    let below = ["movw\tr0, #63488", "movt\tr0, #4095"];
     let code = ["mov.w\tr0, #268435456", "nop"];
     let literal = ["ldr\tr0, [pc, #60]", "nop"];
     let call = "bl\t10000100 <x>";
@@ -697,6 +699,9 @@ fn an_access_at_an_offset_stays_in_the_resident_statics() {
         // Code past the resident part, at a wide offset.
         (code, &["str.w\tr1, [r0, #1020]"], None),
         (code, &["str.w\tr1, [r0, #1024]"], Some(0x1000_0400)),
+        // From an address outside the image into it.
+        (below, &["ldr.w\tr1, [r0, #3068]"], None),
+        (below, &["ldr.w\tr1, [r0, #3072]"], Some(0x1000_0400)),
         // The address stays through reads, a conditional write, and in a register a call keeps.
         (
             words,

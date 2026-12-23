@@ -568,11 +568,10 @@ fn data_errors(
                 errors.push(unknown);
                 continue;
             };
-            if !data.has_high_half(high) {
-                continue;
-            }
             let Some(low) = low_half(&body[..=n], to, targets) else {
-                errors.push(unknown);
+                if data.has_high_half(high) {
+                    errors.push(unknown);
+                }
                 continue;
             };
             (Some(to), high << 16 | low)

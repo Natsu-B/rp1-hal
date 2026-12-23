@@ -320,6 +320,9 @@ class StaticCheck(unittest.TestCase):
             (words + ["stmia\tr0!, {r1, r2}", "ldr\tr1, [r0, #64]"], None),
             (handler + ["str.w\tr1, [r0, #352]"], 0x10000160),
             (["movw\tr0, #49152", "movt\tr0, #8192", "ldr.w\tr1, [r0, #4092]"], None),
+            # From 0x0ffff800, below the image, into it.
+            (["movw\tr0, #63488", "movt\tr0, #4095", "ldr.w\tr1, [r0, #2396]"], None),
+            (["movw\tr0, #63488", "movt\tr0, #4095", "ldr.w\tr1, [r0, #2448]"], 0x10000190),
             # The address stays through reads, a conditional write, and in a register a call keeps.
             (words + ["cmp\tr0, #0", "movne\tr0, #0", "ldr\tr1, [r0, #64]"], 0x20006080),
             (words + ["ldr\tr0, [r0, #0]", "ldr\tr1, [r0, #64]"], None),

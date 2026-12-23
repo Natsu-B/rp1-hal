@@ -144,8 +144,6 @@ def addresses(body, targets=(), in_image=lambda high: True):
         if base != "movt":
             yield at, register, value
             continue
-        if not in_image(value):
-            continue
         k = n - 1
         clean = at not in targets
         while k >= 0 and clean and register not in names(body[k][2]) and not transfers(*body[k][1:]):
@@ -154,7 +152,7 @@ def addresses(body, targets=(), in_image=lambda high: True):
         low = immediate(*body[k][1:]) if k >= 0 and clean else None
         if low and split(body[k][1])[0] != "movt" and split(body[k][1])[1] == condition:
             yield at, register, value << 16 | low[1] & 0xFFFF
-        else:
+        elif in_image(value):
             yield at, register, None
 
 
