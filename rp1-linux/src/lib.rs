@@ -54,6 +54,11 @@ enum Access {
 const HEADER_ACCESS: Access = Access::ReadOnly;
 #[cfg(test)]
 thread_local! { static TEST_HEADER: std::cell::RefCell<Option<Rc<Mapping>>> = const { std::cell::RefCell::new(None) }; }
+/// Stands in for the next endpoint mapping. It runs where the real open takes the lock.
+#[cfg(test)]
+type TestEndpoint = Box<dyn FnOnce() -> Rc<Mapping>>;
+#[cfg(test)]
+thread_local! { static TEST_ENDPOINT: RefCell<Option<TestEndpoint>> = const { RefCell::new(None) }; }
 impl Mapping {
     /// Map the UIO node `name` after checking its address and size.
     fn open(name: &str, phys: u64, len: usize, access: Access) -> Result<Rc<Self>> {
@@ -62,6 +67,10 @@ impl Mapping {
             && let Some(header) = TEST_HEADER.take()
         {
             return Ok(header);
+        }
+        #[cfg(test)]
+        if let Some(open) = TEST_ENDPOINT.take() {
+            return Ok(open());
         }
         Self::map(&dev_path(&find_mapping(name, phys, len)?)?, len, access)
     }
@@ -465,19 +474,23 @@ impl Firmware {
         Ok(r)
     }
     /// The DDR part of region `r`, as its exclusive owner.
-    fn map(r: &ShmRegion<'_>) -> Result<Rc<Mapping>> {
-        Mapping::open(
+    fn map(session: &Session, r: &ShmRegion<'_>) -> Result<Rc<Mapping>> {
+        let map = Mapping::open(
             &format!("rp1:{}", r.name),
             proto::SHM_PHYS + u64::from(r.ddr_offset),
             r.ddr_len as usize,
             Access::Exclusive,
-        )
+        )?;
+        // The session was checked before this process owned the region. Check it again before
+        // the first index read.
+        session.check_link_generation()?;
+        Ok(map)
     }
     /// The RP1 -> Linux ring `name`.
     pub fn ring_rx<T: Message>(&self, name: &str) -> Result<RingRx<T>> {
         let session = self.session()?;
         let r = self.ring::<T>(name, ShmKind::RingToLinux)?;
-        self.attach_rx(r, Self::map(&r)?, session, false)
+        self.attach_rx(r, Self::map(&session, &r)?, session, false)
     }
 
     fn attach_rx<T: Message>(
@@ -535,7 +548,7 @@ impl Firmware {
     pub fn ring_tx<T: Message>(&self, name: &str) -> Result<RingTx<T>> {
         let session = self.session()?;
         let r = self.ring::<T>(name, ShmKind::RingToRp1)?;
-        self.attach_tx(r, Self::map(&r)?, session, false, false)
+        self.attach_tx(r, Self::map(&session, &r)?, session, false, false)
     }
 
     fn attach_tx<T: Message>(
@@ -627,7 +640,7 @@ impl Firmware {
         let ShmKind::Block { writer } = r.kind else {
             return Err(Error::WrongEndpoint);
         };
-        let map = Self::map(&r)?;
+        let map = Self::map(&session, &r)?;
         let inner = unsafe { shm::Block::attach(map.ptr(), map.len) }?;
         Ok(Block {
             inner,
@@ -1606,6 +1619,38 @@ mod tests {
             link,
             session: RefCell::new(session),
             profile: None,
+        }
+    }
+
+    /// RP1 can start shared memory again between the session check of an open and its lock. The
+    /// open then reports it before it uses the ring.
+    #[test]
+    fn an_open_checks_the_link_generation_again_under_its_lock() {
+        use proto::link::SHM_GENERATION;
+        for changed in [false, true] {
+            let session = new_session();
+            let link = session.link.clone();
+            let fw = firmware(note([None; 2], &[("down", 1, false)]), Some(session));
+            let map = anon(65536);
+            shm::take_store_count();
+            TEST_ENDPOINT.replace(Some(Box::new(move || {
+                if changed {
+                    trace::paused(|| link.write(SHM_GENERATION, 4));
+                }
+                map
+            })));
+            trace::start(None);
+            let opened = fw.ring_tx::<u32>("down").map(drop);
+            let log = trace::stop();
+            assert!(log.iter().all(|&(_, op, _)| op == trace::Op::Read));
+            if changed {
+                assert!(matches!(opened, Err(Error::PeerDown(PeerDown::Restarted))));
+                assert_eq!(log.last().unwrap().2, SHM_GENERATION);
+                assert_eq!(shm::take_store_count(), 0);
+            } else {
+                opened.unwrap();
+                assert_eq!(shm::take_store_count(), 4, "only the slots of the ring");
+            }
         }
     }
 

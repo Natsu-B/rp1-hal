@@ -43,7 +43,7 @@ fn channel_owns_both_maps_and_releases_the_first_on_failure() {
     }
     let fw = firmware(named_note([None; 2], RINGS, &[], 1), Some(new_session()));
     let mut opened = Vec::new();
-    let mut map = |r: &ShmRegion<'_>| {
+    let mut map = |_: &Session, r: &ShmRegion<'_>| {
         opened.push(r.name.to_owned());
         Ok(anon_with_file(
             r.ddr_len as usize,
@@ -110,7 +110,7 @@ fn a_new_channel_rings_for_a_spent_ticket_of_either_ring() {
 
             let page = anon(LINK_PAGE);
             let (channel, _, _) = notify::fake_doorbell::with_page(page.clone(), || {
-                fw.open_pair::<u32, u32>("x", false, |r| {
+                fw.open_pair::<u32, u32>("x", false, |_, r| {
                     Ok(if r.name == "x-up" { &up } else { &down }.clone())
                 })
             })
@@ -146,7 +146,7 @@ impl Rig {
     fn client(&self) -> Client<u32, u32> {
         let (Channel { tx, rx }, depth, request_wake) = self
             .fw
-            .open_pair("ping", true, |r| {
+            .open_pair("ping", true, |_, r| {
                 Ok(if r.kind == ShmKind::RingToLinux {
                     self.up.clone()
                 } else {
@@ -372,7 +372,7 @@ mod direct {
         fn open_any(&self) -> Result<(Client<u32, u32>, bool)> {
             let (Channel { tx, rx }, depth, direct) =
                 fake_doorbell::with_page(self.page.clone(), || {
-                    self.rig.fw.open_pair("ping", true, |region| {
+                    self.rig.fw.open_pair("ping", true, |_, region| {
                         Ok(if region.kind == ShmKind::RingToLinux {
                             self.rig.up.clone()
                         } else {

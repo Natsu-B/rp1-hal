@@ -1,6 +1,6 @@
 use crate::{
-    Error, Firmware, Mapping, Message, NoteIndex, PairFault, Result, RingRx, RingTx, ShmKind,
-    ShmRegion, check_type,
+    Error, Firmware, Mapping, Message, NoteIndex, PairFault, Result, RingRx, RingTx, Session,
+    ShmKind, ShmRegion, check_type,
     link_wake::WakeSession,
     notify::{
         Doorbell,
@@ -36,15 +36,15 @@ impl Firmware {
         &self,
         name: &str,
         rpc: bool,
-        mut map: impl FnMut(&ShmRegion<'_>) -> Result<Rc<Mapping>>,
+        mut map: impl FnMut(&Session, &ShmRegion<'_>) -> Result<Rc<Mapping>>,
     ) -> Result<(Channel<Tx, Rx>, u32, bool)> {
         let session = self.session()?;
         let (down, up) = pair_from_index::<Tx, Rx>(&self.index, &self.note, name, rpc)?;
         if !rpc && up.notify_irq && !up.overwrite && !crate::credit::enabled(&session) {
             return Err(Error::Unsupported);
         }
-        let up_map = map(&up)?;
-        let down_map = map(&down)?;
+        let up_map = map(&session, &up)?;
+        let down_map = map(&session, &down)?;
 
         let direct_rpc = rpc && down.notify_irq && up.notify_irq && session.wake.rpc_reply_wake;
         if direct_rpc {

@@ -588,6 +588,13 @@ accepted caps（いずれも LE `u32`）。ring ticket は `(boot_epoch, generat
 mailbox ticket は boot epoch に属する。新しい boot epoch の世代は 2 から始まり、同じ epoch では未使用の偶数へ進む。
 再ロードで epoch が再び 2 になり DDR が残れば世代は 4、6 … と進み得る。世代の再利用が必要になればその boot の DDR 初期化を拒否する。
 
+**STATIC、ホスト試験。同じセッションでの client の交代**: 端点の open は、端点の lock を取った後、最初の index を読む前に
+link page の `SHM_GENERATION` をもう一度照合する。変わっていれば `PeerDown(Restarted)`。
+
+**残る限界**: client が異常終了すると、後継の client から見て、直前の batch がもう一度届くことがあり、
+終了の直前に枠を解放したメッセージは、処理されないまま失われることがある。実行中だった RPC は、RP1 が実行したかどうか分からない。
+順序や重複を区別する必要があれば、メッセージ自身に番号を持たせる。
+
 **前提（コードは確かめない）**: 領域を再利用する前に、前のセッションの writer がすべて止まり、出した posted 書き込みと DMA が
 排出されていること。proc0 の起動処理は窓を張り、領域をゼロ化して公開するだけで、古い Linux プロセスの mapping を取り上げたり、
 その書き込みが着き終わったことを確かめたりはしない（`HeaderInit::begin` の安全条件）。cold boot で RP1 が reset された場合も、

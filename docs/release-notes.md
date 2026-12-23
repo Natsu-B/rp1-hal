@@ -30,6 +30,10 @@ STATIC
 - **Breaking. STATIC.** `rp1_proto::shm::BlockWriter` is not `Send`: a write section ends on the
   thread that opened it.
 
+- **STATIC.** `rp1-linux` checks the link generation again after it has locked an endpoint and
+  before it reads the endpoint's indices. An open during which shared memory was started again
+  returns `PeerDown(Restarted)`. Host test.
+
 - **STATIC.** `cargo rp1 bundle` without `--loader` fails if the output directory already holds
   `rp1boot.img`. The old loader was left there and missing from `manifest.txt`. Host test.
 
