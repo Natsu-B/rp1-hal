@@ -63,14 +63,37 @@ const ETH_IP_BIT: u32 = 1 << 5;
 /// without knowing what they gate (HW: xhci interrupts arrive with +0x98 = 0; I2S untested).
 /// SDIO (+0x28 = 3 in the same table) is left out: its resets are not Linux's here, so the
 /// block stays in reset.
-/// Each row: (reset bank, reset bit of the first instance, instances, register, stride, bits).
-const IRQ_ENABLES: [(usize, u32, u32, usize, usize, u32); 6] = [
-    (0, 5, 1, 0x4010_4020, 0, 1),            // ETH_CFG INTE.ETHERNET
-    (0, 7, 7, 0x4007_0108, 0x4000, 1),       // I2C0..6 IRQ_EN
-    (0, 14, 3, 0x400a_0408, 0x4000, 0xffff), // I2S0..2
-    (1, 10, 8, 0x4005_0108, 0x4000, 1),      // SPI0..7 IRQ_EN
-    (1, 18, 1, 0x4004_c108, 0, 1),           // SPI8 IRQ_EN
-    (2, 0, 2, 0x4016_0098, 0x4000, 1),       // USBHOST0/1 cfg +0x98
+/// Multi-instance blocks in [`IRQ_ENABLES`] sit on 0x4000-byte strides (single-instance rows
+/// only evaluate `i = 0`).
+const IRQ_ENABLE_STRIDE: usize = 0x4000;
+
+struct IrqEnable {
+    reg: u32,
+    bits: u16,
+    bank: u8,
+    first: u8,
+    count: u8,
+}
+
+const fn irq_enable(bank: u8, first: u8, count: u8, reg: u32, bits: u16) -> IrqEnable {
+    assert!(bank < 3 && first as u32 + count as u32 <= 32);
+    IrqEnable {
+        reg,
+        bits,
+        bank,
+        first,
+        count,
+    }
+}
+
+/// Each row: (reset bank, reset bit of the first instance, instances, register, bits).
+const IRQ_ENABLES: [IrqEnable; 6] = [
+    irq_enable(0, 5, 1, 0x4010_4020, 1), // ETH_CFG INTE.ETHERNET
+    irq_enable(0, 7, 7, 0x4007_0108, 1), // I2C0..6 IRQ_EN
+    irq_enable(0, 14, 3, 0x400a_0408, 0xffff), // I2S0..2
+    irq_enable(1, 10, 8, 0x4005_0108, 1), // SPI0..7 IRQ_EN
+    irq_enable(1, 18, 1, 0x4004_c108, 1), // SPI8 IRQ_EN
+    irq_enable(2, 0, 2, 0x4016_0098, 1), // USBHOST0/1 cfg +0x98
 ];
 /// SCMI clocks that run before Linux probes, as under the stock firmware.
 const STARTED: [u32; 3] = [
@@ -107,9 +130,9 @@ impl LinuxBlocks {
         let mut held = 0;
         let mut i = 0;
         while i < CLOCK_BLOCKS.len() {
-            let (id, bank, mask) = CLOCK_BLOCKS[i];
-            if self.resets[bank] & mask != mask {
-                held |= 1 << id;
+            let block = &CLOCK_BLOCKS[i];
+            if self.resets[block.bank as usize] & block.mask != block.mask {
+                held |= 1 << block.id;
             }
             i += 1;
         }
@@ -117,17 +140,32 @@ impl LinuxBlocks {
     }
 }
 
+struct ClockBlock {
+    mask: u32,
+    id: u8,
+    bank: u8,
+}
+
+const fn clock_block(id: u32, bank: u8, mask: u32) -> ClockBlock {
+    assert!(id < 32 && bank < 3);
+    ClockBlock {
+        mask,
+        id: id as u8,
+        bank,
+    }
+}
+
 /// (SCMI clock ID, reset bank, reset bits) of each Linux-kind generator's block(s). The I2S
 /// clock is shared by I2S0..2: Linux keeps it only while it owns all three.
-const CLOCK_BLOCKS: [(u32, usize, u32); 8] = [
-    (crate::scmi::id::DMA, 0, 1 << 3),
-    (crate::scmi::id::ETH, 0, ETH_IP_BIT),
-    (crate::scmi::id::ETH_TSU, 0, ETH_IP_BIT),
-    (crate::scmi::id::ADC, 0, 1),
-    (crate::scmi::id::PWM0, 1, 1 << 4),
-    (crate::scmi::id::PWM1, 1, 1 << 5),
-    (crate::scmi::id::AUDIO_OUT, 0, 1 << 2),
-    (crate::scmi::id::I2S, 0, 0x7 << 14),
+const CLOCK_BLOCKS: [ClockBlock; 8] = [
+    clock_block(crate::scmi::id::DMA, 0, 1 << 3),
+    clock_block(crate::scmi::id::ETH, 0, ETH_IP_BIT),
+    clock_block(crate::scmi::id::ETH_TSU, 0, ETH_IP_BIT),
+    clock_block(crate::scmi::id::ADC, 0, 1),
+    clock_block(crate::scmi::id::PWM0, 1, 1 << 4),
+    clock_block(crate::scmi::id::PWM1, 1, 1 << 5),
+    clock_block(crate::scmi::id::AUDIO_OUT, 0, 1 << 2),
+    clock_block(crate::scmi::id::I2S, 0, 0x7 << 14),
 ];
 
 /// What `bring_up` did.
@@ -229,12 +267,13 @@ pub(crate) fn bring_up(r: &mut impl Hardware, blocks: LinuxBlocks) -> Result<Rep
         set(VBUSCTRL, VBUSCTRL_STOCK[0]);
         set(VBUSCTRL + 4, VBUSCTRL_STOCK[1]);
     }
-    for (bank, first, count, reg, stride, bits) in IRQ_ENABLES {
-        for i in 0..count {
-            if resets[bank] & (1 << (first + i)) == 0 {
+    for row in &IRQ_ENABLES {
+        let bits = u32::from(row.bits);
+        for i in 0..row.count {
+            if resets[usize::from(row.bank)] & (1 << (row.first + i)) == 0 {
                 continue;
             }
-            let a = reg + stride * i as usize;
+            let a = row.reg as usize + IRQ_ENABLE_STRIDE * usize::from(i);
             let v = r.read(a);
             if v & bits != bits {
                 r.write(a, v | bits);
