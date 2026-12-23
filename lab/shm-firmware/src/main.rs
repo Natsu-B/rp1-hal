@@ -45,11 +45,8 @@ fn bss_check(marker: u32) -> u32 {
     }
     seen
 }
-type Sample = [u32; 4];
-type Control = [u32; 16];
-type Bulk = [u32; 262144];
-type Wide64 = [u32; 16];
-type Wide256 = [u32; 64];
+mod messages;
+use messages::{Bulk, Control, Sample, Wide64, Wide256};
 fn now() -> u32 {
     unsafe { (0x400a_c028 as *const u32).read_volatile() }
 }

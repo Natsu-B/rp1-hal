@@ -25,7 +25,7 @@ use rp1_proto::board::{PIO_IRQ0, PIO_IRQ1};
 use rp1_rt::{Proc0, Proc1, entry, shared};
 
 rp1_rt::bind!();
-type PingWord = u32;
+include!("../../ping-word.rs");
 type Checked<T> = Result<T, &'static str>;
 const CORE: u8 = if cfg!(feature = "proc0") { 0 } else { 1 };
 type Sm<const N: u8> = UninitStateMachine<N, Irq<CORE, 3>>;

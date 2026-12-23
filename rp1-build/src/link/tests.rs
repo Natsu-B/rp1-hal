@@ -1094,3 +1094,68 @@ fn main() {}
         false,
     );
 }
+
+#[test]
+fn exported_rpc_matches_independent_registration() {
+    #[derive(Clone, Copy, rp1_proto::Message)]
+    #[repr(C)]
+    #[message(name = "acme.Target.v1")]
+    struct Target {
+        position: i32,
+        velocity: i32,
+    }
+    rp1_proto::messages!(Types = ["Word" => Target, "Pong" => u32]);
+    let mut d = named(PING);
+    d.types.clear();
+    assert!(d.shm_layout().is_err());
+    d.types.extend(
+        crate::message_types::<Types>()
+            .unwrap()
+            .into_iter()
+            .map(|(key, value)| (key.into(), value)),
+    );
+    let (body, note) = fragment(&d);
+    let overlay = crate::generate("fixture", "0.1.0", &d, [0x45; 32], [0x67; 20]).unwrap();
+    assert_eq!(note, overlay.note);
+    let fields: Vec<_> = rp1_proto::note::Note::parse(&note)
+        .unwrap()
+        .records()
+        .map(std::result::Result::unwrap)
+        .filter(|r| r.kind == rp1_proto::note::SHM_REGION)
+        .map(|r| &r.value[20..36])
+        .collect();
+    // Little-endian element size, depth and ID in request/reply order.
+    assert_eq!(
+        fields,
+        [
+            &[
+                8, 0, 0, 0, 1, 0, 0, 0, 0x35, 0x0d, 0x85, 0x0c, 0x61, 0x9b, 0xe6, 0xe2
+            ][..],
+            &[
+                4, 0, 0, 0, 1, 0, 0, 0, 0xd1, 0x26, 0x85, 0x3e, 0x19, 0xdf, 0x2b, 0x4d
+            ][..],
+        ]
+    );
+    let digest: [u8; 32] = Sha256::digest(&note).into();
+    assert!(body.contains(&format!("DIGEST: [u8; 32] = {digest:?}")));
+    assert!(body.contains("elem_size: 8, depth: 1, type_id: 0xe2e69b610c850d35"));
+    assert!(body.contains("elem_size: 4, depth: 1, type_id: 0x4d2bdf193e8526d1"));
+
+    d.types.insert(
+        "Word".into(),
+        TypeInfo {
+            size: 8,
+            id: 0xe2e69b610c850d35,
+        },
+    );
+    d.types.insert(
+        "Pong".into(),
+        TypeInfo {
+            size: 4,
+            id: 0x4d2bdf193e8526d1,
+        },
+    );
+    assert_eq!((body, note), fragment(&d));
+    let manual = crate::generate("fixture", "0.1.0", &d, [0x45; 32], [0x67; 20]).unwrap();
+    assert_eq!(manual.dts, overlay.dts);
+}

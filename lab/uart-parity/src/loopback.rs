@@ -4,7 +4,7 @@ const TRIALS: usize = 100;
 const TIMEOUT_US: u32 = 10_000;
 const TX_SAMPLE: usize = 34;
 const MAX_TAIL_ALARMS: u32 = 32;
-pub(crate) type Report = [u32; 17];
+include!("message.rs");
 
 static WAIT_ALARMS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 use core::sync::atomic::Ordering::Relaxed;

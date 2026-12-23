@@ -13,9 +13,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// How long [`Firmware::wait_ready`] may take: RP1 enables shared memory on request.
 const READY: Duration = Duration::from_secs(10);
 use std::time::{Duration, Instant};
-type Control = [u32; 16];
-type Bulk = [u32; 262144];
-fn sample(i: u32) -> [u32; 4] {
+include!("../../shm-types.rs");
+fn sample(i: u32) -> Sample {
     [i, !i, i ^ 0x5a96_c33c, 0x5250_3148]
 }
 fn expired(start: Instant) -> Result<()> {

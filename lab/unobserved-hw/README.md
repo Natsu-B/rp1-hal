@@ -75,7 +75,7 @@ overwrite mid-wrap spend, or a lost session (see the last section).
   taken from `ch` (`__try_recv_reporting_credit`). It prints one `UNOBSERVED_HW_ROUND` line with
   `spent`, the attempts, `published_rang`, the monotonic times since `go` of `READY`, the spend
   and the publication, and proc1's report.
-- **Controls** (`build-control.sh SCENARIO OUT`): this package's source, unchanged, built with
+- **Controls** (`build-control.sh SCENARIO OUT`): this package's firmware source, unchanged, built with
   the last main commit before the scenario's fix (8b50c957, 57f54acc and 383dbdfe) and that
   commit's own `cargo rp1`, in a temporary worktree. The script fails unless the image records
   that commit as its source. The recorded comparison used the same wire-3 driver for both images.

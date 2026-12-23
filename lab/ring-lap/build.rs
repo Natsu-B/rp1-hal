@@ -1,5 +1,9 @@
-use rp1_build::metadata::TypeInfo;
+#[allow(dead_code)]
+#[path = "../ping-client/src/bin/ring-lap/payload.rs"]
+mod payload;
+use payload::Lap;
+rp1_build::messages!(Types = [Lap]);
 
 fn main() {
-    rp1_build::configure_with_types(&[("Lap", TypeInfo::of::<[u32; 64]>())]).unwrap();
+    rp1_build::configure_messages::<Types>().unwrap();
 }

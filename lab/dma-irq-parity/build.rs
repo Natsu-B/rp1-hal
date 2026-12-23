@@ -1,3 +1,6 @@
+#[path = "../ping-word-messages.rs"]
+mod messages;
+
 use std::{env, fs, path::Path, path::PathBuf};
 
 fn main() {
@@ -6,8 +9,11 @@ fn main() {
     } else {
         (1, "Cargo.toml")
     };
-    let types = [("PingWord", rp1_build::metadata::TypeInfo::of::<u32>())];
-    rp1_build::configure_with_manifest(Path::new(manifest), &types).unwrap();
+    rp1_build::configure_with_manifest(
+        Path::new(manifest),
+        &rp1_build::message_types::<messages::Types>().unwrap(),
+    )
+    .unwrap();
 
     // Keep the generated IRQ40 binding and ISRAM placement. This fixture replaces the
     // dispatcher's call with rp1-hal's observed dispatcher (`test-hooks`), wrapped to time

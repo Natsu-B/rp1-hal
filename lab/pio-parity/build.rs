@@ -1,3 +1,6 @@
+#[path = "../ping-word-messages.rs"]
+mod messages;
+
 fn main() {
     let manifest = if cfg!(feature = "motion-pwm") {
         "motion-pwm.toml"
@@ -8,7 +11,7 @@ fn main() {
     };
     rp1_build::configure_with_manifest(
         std::path::Path::new(manifest),
-        &[("PingWord", rp1_build::metadata::TypeInfo::of::<u32>())],
+        &rp1_build::message_types::<messages::Types>().unwrap(),
     )
     .unwrap();
 }

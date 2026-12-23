@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the control image of one unobserved-hw scenario: this package's source, unchanged,
-# built against the last main commit before that scenario's fix, with that commit's own
+# Build the control image of one unobserved-hw scenario: this package's firmware source,
+# unchanged, built against the last main commit before that scenario's fix, with that commit's own
 # `cargo rp1`. See README.md.
 #
 # usage: build-control.sh SCENARIO OUT
@@ -39,7 +39,15 @@ trap cleanup EXIT
 
 git -C "$repo" worktree add --detach "$tree" "$rev" >/dev/null
 mkdir -p "$tree/lab/unobserved-hw"
-cp -r "$here/Cargo.toml" "$here/build.rs" "$here/src" "$tree/lab/unobserved-hw/"
+cp -r "$here/Cargo.toml" "$here/src" "$tree/lab/unobserved-hw/"
+# These commits have no `rp1_build::messages!`: register the same type by hand.
+cat > "$tree/lab/unobserved-hw/build.rs" <<'RS'
+include!("src/message.rs");
+
+fn main() {
+    rp1_build::configure_with_types(&[("Round", rp1_build::metadata::TypeInfo::of::<Round>())]).unwrap();
+}
+RS
 # Join the old workspace; its lock file gains only this path package.
 sed -i 's|"lab/ticket-rearm", |&"lab/unobserved-hw", |; t; s|"boot/rp1boot"\]|"lab/unobserved-hw", &|' "$tree/Cargo.toml"
 grep -q '"lab/unobserved-hw"' "$tree/Cargo.toml" || { echo "could not add the package to $rev's workspace" >&2; exit 1; }

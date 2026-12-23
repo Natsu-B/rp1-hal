@@ -1,4 +1,5 @@
 //! Linux side of the `ping-firmware` gates and the motor alarm baseline.
+include!("../../ping-firmware/aliases.rs");
 use rp1_linux::Client;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,7 @@ fn run() -> Result<()> {
     }
 }
 
-fn echo(client: &mut Client<u32, u32>, value: u32) -> Result<u128> {
+fn echo(client: &mut Client<Ping, Pong>, value: u32) -> Result<u128> {
     let start = Instant::now();
     let reply = client.call(&value, CALL_TIMEOUT)?;
     let elapsed = start.elapsed().as_micros();
@@ -39,7 +40,7 @@ fn echo(client: &mut Client<u32, u32>, value: u32) -> Result<u128> {
     Ok(elapsed)
 }
 
-fn rtt(client: &mut Client<u32, u32>, rounds: u32, mode: &str) -> Result<()> {
+fn rtt(client: &mut Client<Ping, Pong>, rounds: u32, mode: &str) -> Result<()> {
     let mut samples = (0..rounds)
         .map(|value| echo(client, value))
         .collect::<Result<Vec<_>>>()?;

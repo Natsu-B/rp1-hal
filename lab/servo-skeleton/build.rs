@@ -1,4 +1,6 @@
-use rp1_build::metadata::TypeInfo;
+include!("src/message.rs");
+rp1_build::messages!(Types = [Sample]);
+
 use std::path::Path;
 
 fn main() {
@@ -11,7 +13,7 @@ fn main() {
     };
     rp1_build::configure_with_manifest(
         Path::new(manifest),
-        &[("Sample", TypeInfo::of::<[u32; 4]>())],
+        &rp1_build::message_types::<Types>().unwrap(),
     )
     .unwrap();
 }

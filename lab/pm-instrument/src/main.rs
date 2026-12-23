@@ -22,7 +22,7 @@ use rp1_rt::{Proc0, Proc1, entry, interrupt, wait_for_event};
 
 rp1_rt::bind!();
 
-type Ping = u32;
+include!("message.rs");
 
 // Each shared flag has one writer and uses only loads and stores.
 #[unsafe(link_section = ".shared")]

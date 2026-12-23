@@ -1,3 +1,6 @@
+include!("src/message.rs");
+rp1_build::messages!(Types = [Report]);
+
 #[path = "../serial-parity-build.rs"]
 mod build;
 
@@ -9,6 +12,6 @@ fn main() {
         "uart",
         1,
         &[0, 2, 3, 4],
-        &[("Report", rp1_build::metadata::TypeInfo::of::<[u32; 17]>())],
+        &rp1_build::message_types::<Types>().unwrap(),
     );
 }

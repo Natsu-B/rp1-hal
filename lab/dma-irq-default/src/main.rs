@@ -18,7 +18,7 @@ use rp1_rt::{Proc0, Proc1, entry};
 
 rp1_rt::bind!();
 
-type PingWord = u32;
+include!("../../ping-word.rs");
 type Checked<T> = Result<T, &'static str>;
 const OWNER: u8 = if cfg!(feature = "proc0") { 0 } else { 1 };
 const CHANNEL: u8 = if cfg!(feature = "proc0") { 0 } else { 7 };

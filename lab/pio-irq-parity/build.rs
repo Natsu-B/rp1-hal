@@ -1,3 +1,6 @@
+#[path = "../ping-word-messages.rs"]
+mod messages;
+
 fn main() {
     let manifest = if cfg!(feature = "proc0") {
         "proc0.toml"
@@ -6,7 +9,7 @@ fn main() {
     };
     rp1_build::configure_with_manifest(
         manifest.as_ref(),
-        &[("PingWord", rp1_build::metadata::TypeInfo::of::<u32>())],
+        &rp1_build::message_types::<messages::Types>().unwrap(),
     )
     .unwrap();
 }

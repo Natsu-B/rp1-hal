@@ -1256,3 +1256,50 @@ fn an_invalid_pair_names_itself_and_the_fault() {
         PairFault::Cores
     );
 }
+
+#[test]
+fn rpc_checks_both_ids_and_sizes_before_mapping_or_storing() {
+    use rp1_proto::note::{SHM_REGION, crc32};
+    use sha2::{Digest, Sha256};
+
+    for direction in 0..2 {
+        for offset in [20, 28, 44] {
+            let mut bytes = named_note([None; 2], RINGS, &["ping"], 1);
+            let region = Note::parse(&bytes)
+                .unwrap()
+                .records()
+                .map(std::result::Result::unwrap)
+                .filter(|r| r.kind == SHM_REGION)
+                .nth(direction)
+                .unwrap()
+                .value;
+            let base = region.as_ptr() as usize - bytes.as_ptr() as usize;
+            match offset {
+                // Both 4 and 8 bytes fit the same slot.
+                20 => bytes[base + 20] = 8,
+                28 => bytes[base + 28] ^= 1,
+                _ => {
+                    let end = base + region.len();
+                    bytes[end - 3..end].copy_from_slice(b"New");
+                }
+            }
+            let crc = crc32(&bytes[32..]);
+            bytes[20..24].copy_from_slice(&crc.to_le_bytes());
+            let digest = Sha256::digest(&bytes).into();
+            let session =
+                crate::tests::session_with_digest(rp1_proto::wake::LATCHED_WAKE, &digest).0;
+            let fw = firmware(bytes, Some(session));
+            shm::take_store_count();
+            let result = fw.open_pair::<u32, u32>("ping", true, |_, r| {
+                assert_eq!(offset, 44, "mapped a mismatched endpoint");
+                Ok(anon(r.ddr_len as usize))
+            });
+            if offset == 44 {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(result, Err(Error::WrongEndpoint)));
+                assert_eq!(shm::take_store_count(), 0);
+            }
+        }
+    }
+}

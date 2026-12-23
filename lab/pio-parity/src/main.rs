@@ -7,5 +7,5 @@ mod motion;
 #[cfg(not(feature = "motion"))]
 mod ownership;
 
-type PingWord = u32;
+include!("../../ping-word.rs");
 rp1_rt::bind!();

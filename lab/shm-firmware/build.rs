@@ -1,11 +1,6 @@
-use rp1_build::metadata::TypeInfo;
+include!("src/messages.rs");
+rp1_build::messages!(Types = [Sample, Wide64, Wide256, Control, Bulk]);
+
 fn main() {
-    rp1_build::configure_with_types(&[
-        ("Sample", TypeInfo::of::<[u32; 4]>()),
-        ("Wide64", TypeInfo::of::<[u32; 16]>()),
-        ("Wide256", TypeInfo::of::<[u32; 64]>()),
-        ("Control", TypeInfo::of::<[u32; 16]>()),
-        ("Bulk", TypeInfo::of::<[u32; 262144]>()),
-    ])
-    .unwrap();
+    rp1_build::configure_messages::<Types>().unwrap();
 }

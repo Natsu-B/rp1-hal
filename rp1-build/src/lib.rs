@@ -1,5 +1,8 @@
 //! Build-time declaration validation and reproducible static artifacts.
 pub use rp1_dt::fdt;
+/// The message list macro and its types, for build scripts whose messages are scalars and arrays:
+/// they need no `rp1-proto` build dependency.
+pub use rp1_proto::messages;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -165,6 +168,29 @@ fn load_declaration(
 /// One-line build.rs entry point. Does not touch hardware or the boot directory.
 pub fn configure() -> Result<()> {
     configure_with_types(&[])
+}
+
+/// Register the schema shared by firmware, build script and clients.
+pub fn configure_messages<M: rp1_proto::messages::Messages>() -> Result<()> {
+    configure_with_types(&message_types::<M>()?)
+}
+
+/// Adapt the same list to an alternate manifest or the delivery fixture.
+pub fn message_types<M: rp1_proto::messages::Messages>()
+-> Result<Vec<(&'static str, metadata::TypeInfo)>> {
+    rp1_proto::messages::validate(M::TYPES)?;
+    Ok(M::TYPES
+        .iter()
+        .map(|&(key, ty)| {
+            (
+                key,
+                metadata::TypeInfo {
+                    size: ty.size,
+                    id: ty.id,
+                },
+            )
+        })
+        .collect())
 }
 
 pub fn configure_with_types(types: &[(&str, metadata::TypeInfo)]) -> Result<()> {

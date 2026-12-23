@@ -1,0 +1,1 @@
+type Ping = u32;

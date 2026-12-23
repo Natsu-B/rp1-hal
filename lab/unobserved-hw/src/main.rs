@@ -30,8 +30,8 @@ use rp1_rt::{Proc0, Proc1, entry};
 
 rp1_rt::bind!();
 
-/// One message of every ring.
-pub type Round = [u32; 4];
+// Shared with the Linux reader and the firmware build script.
+include!("message.rs");
 
 const READY: u32 = 1;
 const REPORT: u32 = 2;

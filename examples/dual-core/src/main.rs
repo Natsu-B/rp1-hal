@@ -14,9 +14,9 @@ use rp1_rt::{Proc0, Proc1, entry, isram, shared, sync::Spsc};
 
 rp1_rt::bind!();
 
-type Ping = u32;
-type Pong = u32;
-type Nonce = u32;
+#[path = "../aliases.rs"]
+mod messages;
+use messages::{Nonce, Ping, Pong};
 
 #[shared]
 static VALUES: Spsc<u32, 8> = Spsc::new();

@@ -8,7 +8,7 @@ use rp1_hal::{clocks::Clocks, pio::PIOExt, timer::Duration};
 use rp1_rt::{Proc0, Proc1, entry};
 
 rp1_rt::bind!();
-type PingWord = u32;
+include!("../../../ping-word.rs");
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {

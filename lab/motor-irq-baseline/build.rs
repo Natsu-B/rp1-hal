@@ -1,4 +1,6 @@
-use rp1_build::metadata::TypeInfo;
+use trace::Trace;
+rp1_build::messages!(Types = [Trace]);
+
 use std::{env, fs, path::PathBuf};
 
 #[path = "trace.rs"]
@@ -64,6 +66,6 @@ writer = "rp1"
         format!("baseline!({core}, proc{core}, proc{other}, {alarm}, {}, TIMER_{alarm}, TIMER_ALARM{alarm}, Proc{core}Resources, Proc{other}Resources);", 26 + alarm),
     )
     .unwrap();
-    rp1_build::configure_with_manifest(&declaration, &[("Trace", TypeInfo::of::<trace::Trace>())])
+    rp1_build::configure_with_manifest(&declaration, &rp1_build::message_types::<Types>().unwrap())
         .unwrap();
 }

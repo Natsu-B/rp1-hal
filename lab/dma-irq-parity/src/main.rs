@@ -81,7 +81,7 @@ fn write_log(args: core::fmt::Arguments<'_>) {
 
 rp1_rt::bind!();
 
-type PingWord = u32;
+include!("../../ping-word.rs");
 type Checked<T> = Result<T, &'static str>;
 type Dma<const N: u8> = rp1::DmaChannel<N>;
 const OWNER: u8 = if cfg!(feature = "proc0") { 0 } else { 1 };

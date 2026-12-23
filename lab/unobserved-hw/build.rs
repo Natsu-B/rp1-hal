@@ -1,5 +1,6 @@
-use rp1_build::metadata::TypeInfo;
+include!("src/message.rs");
+rp1_build::messages!(Types = [Round]);
 
 fn main() {
-    rp1_build::configure_with_types(&[("Round", TypeInfo::of::<[u32; 4]>())]).unwrap();
+    rp1_build::configure_messages::<Types>().unwrap();
 }

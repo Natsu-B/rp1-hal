@@ -26,12 +26,7 @@ mod rings;
 #[cfg(not(feature = "local-i2c"))]
 mod stack;
 
-#[cfg(not(feature = "local-i2c"))]
-type Sample = [u32; 4];
-#[cfg(not(feature = "local-i2c"))]
-type Control = [u32; 16];
-#[cfg(not(any(feature = "proc0-link", feature = "local-i2c")))]
-type Bulk = [u32; 262144];
+include!("../../shm-types.rs");
 
 /// Mix timings from this boot. The verifier also identifies the boot on the Linux console.
 fn make_nonce(seeds: [u32; 3]) -> u32 {

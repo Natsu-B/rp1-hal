@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Round = [u32; 4];
+include!("../../../../unobserved-hw/src/message.rs");
 const READY: u32 = 1;
 const REPORT: u32 = 2;
 const DATA: u32 = 0xda7a;

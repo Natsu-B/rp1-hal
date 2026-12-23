@@ -1370,6 +1370,10 @@ mod tests {
     }
 
     pub(crate) fn session_with_caps(caps: u32) -> (Rc<Session>, UnixStream) {
+        session_with_digest(caps, &[0; 32])
+    }
+
+    pub(crate) fn session_with_digest(caps: u32, digest: &[u8; 32]) -> (Rc<Session>, UnixStream) {
         use proto::wake::{BootEpoch, mailbox};
 
         let (socket, peer) = UnixStream::pair().unwrap();
@@ -1385,9 +1389,9 @@ mod tests {
         let map = anon(4096);
         let init =
             unsafe { shm::HeaderInit::begin(map.ptr(), BootEpoch::new(2).unwrap()) }.unwrap();
-        let scope = unsafe { init.publish(link.ptr(), &[], &[0; 32], 0, caps, || Ok(())) }.unwrap();
+        let scope = unsafe { init.publish(link.ptr(), &[], digest, 0, caps, || Ok(())) }.unwrap();
         link.write(proto::link::SHM_GENERATION, scope.generation());
-        let header = unsafe { shm::Header::open(map.ptr(), &[0; 32], scope, caps) }.unwrap();
+        let header = unsafe { shm::Header::open(map.ptr(), digest, scope, caps) }.unwrap();
         let session = Rc::new(Session {
             header,
             wake: link_wake::WakeSession::new(Some(Rc::new(listener)), &link, scope, caps).unwrap(),

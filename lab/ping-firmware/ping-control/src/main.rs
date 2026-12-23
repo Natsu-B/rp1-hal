@@ -17,9 +17,9 @@ use rp1_rt::{Proc0, Proc1, entry, interrupt};
 rp1_rt::bind!();
 ping_firmware::log_sink!();
 
-type Ping = u32;
-type Pong = u32;
-type Nonce = u32;
+#[path = "../../aliases.rs"]
+mod messages;
+use messages::{Nonce, Ping, Pong};
 
 static CONTROL: Control<0> = Control::new();
 

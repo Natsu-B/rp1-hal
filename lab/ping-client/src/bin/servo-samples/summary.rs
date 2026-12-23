@@ -1,8 +1,7 @@
 //! The summary line of a run of servo samples.
 use std::{collections::BTreeSet, fmt};
 
-/// Time (1 MHz timer ticks), position (an `i32`), duty (PWM ticks), overrun count.
-pub type Sample = [u32; 4];
+include!("../../../../servo-skeleton/src/message.rs");
 
 /// At most this many distinct values of a field are listed.
 const LISTED: usize = 16;

@@ -17,8 +17,8 @@ use rp1_rt::{Proc0, Proc1, entry, isram};
 
 rp1_rt::bind!();
 
-/// Time, position, duty and overrun count.
-type Sample = [u32; 4];
+// Shared with the Linux reader and the firmware build script.
+include!("message.rs");
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {

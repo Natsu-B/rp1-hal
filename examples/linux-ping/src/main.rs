@@ -1,3 +1,4 @@
+include!("../../dual-core/aliases.rs");
 use rp1_linux::{Client, Firmware};
 use std::{
     fs::File,
@@ -41,7 +42,7 @@ fn run() -> Result<()> {
 
 fn channel_echo(fw: Firmware) -> Result<()> {
     fw.wait_ready(Duration::from_secs(10))?;
-    let mut channel = fw.channel::<u32, u32>("channel")?;
+    let mut channel = fw.channel::<Nonce, Nonce>("channel")?;
 
     let mut bytes = [0; 4];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -58,7 +59,7 @@ fn channel_echo(fw: Firmware) -> Result<()> {
     Ok(())
 }
 
-fn echo(client: &mut Client<u32, u32>, value: u32) -> Result<u128> {
+fn echo(client: &mut Client<Ping, Pong>, value: u32) -> Result<u128> {
     let start = Instant::now();
     let reply = client.call(&value, CALL_TIMEOUT)?;
     let elapsed = start.elapsed().as_micros();
@@ -68,7 +69,7 @@ fn echo(client: &mut Client<u32, u32>, value: u32) -> Result<u128> {
     Ok(elapsed)
 }
 
-fn rtt(client: &mut Client<u32, u32>, rounds: u32) -> Result<()> {
+fn rtt(client: &mut Client<Ping, Pong>, rounds: u32) -> Result<()> {
     let mut samples = (0..rounds)
         .map(|value| echo(client, value))
         .collect::<Result<Vec<_>>>()?;

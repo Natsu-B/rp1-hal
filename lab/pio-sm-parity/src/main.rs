@@ -21,7 +21,7 @@ use rp1_hal::{
 use rp1_rt::{Proc0, Proc1, entry, shared, sync::Spsc};
 
 rp1_rt::bind!();
-type PingWord = u32;
+include!("../../ping-word.rs");
 type LabResult<T> = Result<T, &'static str>;
 
 const LIMIT_US: u32 = 30_000_000;

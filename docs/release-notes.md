@@ -2,6 +2,11 @@
 
 STATIC
 
+- **STATIC.** `rp1_build::configure_messages::<msgs::Types>()` registers a shared message list.
+  Alternate manifests accept the result of `message_types`. Existing manual entry points remain available.
+  `rp1_build::messages!` is `rp1_proto::messages!`: a build script that lists only scalars and arrays needs no
+  `rp1-proto` build dependency.
+
 - **STATIC.** `#[derive(rp1_proto::Message)]` accepts `#[message(name = "acme.Target.v1")]`.
   The name replaces the Rust path in the type ID. Existing derives keep their IDs.
   `rp1_proto::messages!` lists scalars, arrays and recursively named structs for export.

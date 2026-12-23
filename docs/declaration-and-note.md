@@ -118,7 +118,7 @@ on_conflict = "disable"                   # "disable"（既定）| "refuse"。�
   （例 `keep = { uart1 = { tx = 0, rx = 1 }, i2c1 = { sda = 2, scl = 3 } }`）。`keep` から `uart1` を外すと GPIO 0/1 を RP1 に渡せる
   （ビルド時に警告）。
 
-- SHM を宣言するファームは `rp1-link` に依存し、`build.rs` の `configure_with_types` で共有型を登録する（STATIC）。
+- SHM を宣言するファームは `rp1-link` に依存し、`build.rs` の `configure_messages::<msgs::Types>()` で共有型を登録する（STATIC）。
   裸の型名はクレートルート、`protocol::Sample` は外部クレート、`crate::types::Sample` はクレート内の型を指す。
   生成コードは対象型のサイズと `Message::TYPE_ID` を登録値と照合する。各コアの `p.link.try_open()` が返すフィールド名は宣言名
   （`type` などは `r#type`）。ブロックの書き込みには `writer` で指定した所有権が必要。
@@ -145,7 +145,32 @@ depth = 8
 notify = "irq"
 ```
 
-`message` は Linux → RP1、`reply` は RP1 → Linux。両方の型を `configure_with_types` に登録する。
+`message` は Linux → RP1、`reply` は RP1 → Linux。両方の型を同じリストに登録する。
+
+STATIC: ファーム、ビルドスクリプト、Linux クライアントで共有する `no_std` クレート `msgs` の例。
+
+```rust
+#![no_std]
+
+#[derive(Clone, Copy, rp1_proto::Message)]
+#[repr(C)]
+#[message(name = "acme.Target.v1")]
+pub struct Target {
+    pub position: i32,
+    pub velocity: i32,
+}
+
+pub type Ack = u32;
+rp1_proto::messages!(pub Types = [Target, "msgs::Ack" => Ack]);
+```
+
+`msgs` をファームの dependencies と build-dependencies の両方に同じ feature で指定し、
+`build.rs` の `main` で `rp1_build::configure_messages::<msgs::Types>().unwrap();` を呼ぶ。
+宣言の `message = "Target"` はファームのルートで `pub use msgs::Target;` とする。
+`reply = "msgs::Ack"` のような修飾名には上のようにキーを明記できる。
+キーは NOTE にそのまま残る。キーと [型 ID の計算に使う名前](protocol.md#6-型) は独立。
+名前のない struct は従来の `configure_with_types` で使える。別の宣言ファイルを使うときは
+`rp1_build::message_types::<msgs::Types>()?` の結果を `configure_with_manifest` に渡す。
 名前は `[a-z][a-z0-9_]{0,20}`。`channel` は `depth = { dn = 16, up = 64 }` も選べる。
 schema 4 では `notify` は既定で両方向 `irq`。`notify = { dn = "irq", up = "poll" }` で個別に指定できる。
 `irq` の dn には `doorbell`、up には同じコアの `host_irq` が必要。ドアベルのピンは

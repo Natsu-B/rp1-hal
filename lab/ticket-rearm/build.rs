@@ -1,5 +1,6 @@
-use rp1_build::metadata::TypeInfo;
+include!("src/message.rs");
+rp1_build::messages!(Types = [Rearm]);
 
 fn main() {
-    rp1_build::configure_with_types(&[("Rearm", TypeInfo::of::<[u32; 4]>())]).unwrap();
+    rp1_build::configure_messages::<Types>().unwrap();
 }

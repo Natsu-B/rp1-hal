@@ -14,7 +14,7 @@ use rp1_hal::{
 use rp1_rt::{Proc0, Proc1, entry};
 
 rp1_rt::bind!();
-type PingWord = u32;
+include!("../../../ping-word.rs");
 
 const TRIALS: u32 = 100;
 const ABORTS_PER_SM: u32 = 25;

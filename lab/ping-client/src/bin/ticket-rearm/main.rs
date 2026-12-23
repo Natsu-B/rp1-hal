@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Rearm = [u32; 4];
+include!("../../../../ticket-rearm/src/message.rs");
 const DATA: u32 = 1;
 const REPORT: u32 = 2;
 const EMPTY_PULSED: u32 = 1 << 31;
