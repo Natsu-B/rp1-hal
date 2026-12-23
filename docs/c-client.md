@@ -75,6 +75,7 @@ thread's last failure. What to do next depends on the function:
 |---|---|---|
 | `rp1_wait_ready` | `TIMEOUT`, `NOTIFY_LOST`, `NOT_READY` | Call it again with a new deadline. If `TIMEOUT` comes back well before the deadline, it is RP1's own startup timeout: reload RP1 |
 | `rp1_wait_ready` | `BUSY` | Another connection, or a client that outlived one, holds the RP1 interrupt. Retry when it is released |
+| `rp1_wait_ready` | `STARTUP` | Shared memory cannot be started or joined safely in this RP1 load. Reload RP1 |
 | `rp1_client_open` | `BUSY` | Another client has this RPC open. Retry when it has closed |
 | `rp1_client_call` | `BUSY` | The request was not sent. Retry later |
 | `rp1_client_call` | `INVALID`, `WRONG_THREAD` | The request was not sent. Fix the program |

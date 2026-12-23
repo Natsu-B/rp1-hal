@@ -478,6 +478,16 @@ RP1 側の待ち方（[interrupts.md](interrupts.md) の起動の節も参照）
 - `link::enable(pcie, irq, context, end)`: 要求待ちと初期化の両方を同じ絶対期限 `end` で縛る。期限までに要求が無ければ
   `RESULT_SEQ = 0` の `Timeout` を公開する。
 
+**DOC・起動単位の規則**
+
+- F-1　ローダーは proc0 の起動前に 0x000〜0x047（EPOCH と ABI を含む）をゼロ化し、ハンドオフを magic が最後になる順で書く。
+- F-2　`EPOCH` は両コアの状態、mailbox、所有者語、`SHM_GENERATION`、`SHM_STATUS`、`SHM_REQUEST` と宣言領域の初期化単位。
+  ローダーと proc0 の `init_epoch` が初期状態に戻し、宣言領域は Ready の前に一度初期化する。使用は Ready 後に限る。
+- F-3　将来ローダーなしで再初期化する間は奇数とし、Linux が動作中なら byte 0 を排他で保持する。ABI が変わっても前の値に続く偶数へ進め、
+  0 と 2 は再利用しない。桁あふれの前に全体を再ロードする。窓喪失の記録は消さない。
+- F-4　ローダー起動後の最初の偶数は 2。1.0 の Linux は整合した別の偶数なら書き込み権の取得も Ready への参加も `TakeoverUnproven` で拒む。
+  状態の読み出しは可能。既存の handle で epoch が変われば `PeerDown(Restarted)`。古い mapping や posted 書き込みの排出は別途必要（§4.2）。
+
 ### 4.1 Link SRAM mailbox と起動
 
 各語は aligned LE `u32` で、初期化後は単一 writer（`rp1_proto::wake::mailbox`）。proc0 の `rp1-rt::status` 初期化は
@@ -553,7 +563,7 @@ NOTE に宣言した DDR マッピング（パディングを含む）と対応�
 DDR 領域ヘッダーは §1.3 の 64 B 形式で、offset 8 の版は 0x0104、offset 56 / 60 は boot epoch /
 accepted caps（いずれも LE `u32`）。ring ticket は `(boot_epoch, generation)`、
 mailbox ticket は boot epoch に属する。新しい boot epoch の世代は 2 から始まり、同じ epoch では未使用の偶数へ進む。
-世代の再利用が必要になればその boot の DDR 初期化を拒否する。
+再ロードで epoch が再び 2 になり DDR が残れば世代は 4、6 … と進み得る。世代の再利用が必要になればその boot の DDR 初期化を拒否する。
 
 **前提（コードは確かめない）**: 領域を再利用する前に、前のセッションの writer がすべて止まり、出した posted 書き込みと DMA が
 排出されていること。proc0 の起動処理は窓を張り、領域をゼロ化して公開するだけで、古い Linux プロセスの mapping を取り上げたり、
@@ -764,6 +774,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `PeerDown(PeerDown)` | RP1 がもう使えない（セッションの有無を問わない）: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（操作がセッションか ticket をもう確かめられず、診断の読み出しでは `LinkDown` と分からなかった。原因の 1 つは RP1 の再起動で、boot epoch か世代が変わる。publisher（送信と credit）の確認か seq の readback の失敗は、続く `SHM_STATUS` の読み出しで分ける（§4.2））、`LinkDown`（その操作の診断の読み出しで到達できないと分かった: BAR2 の読み出しが `0xffff_ffff`（PCIe link down。`Firmware::open`・`Monitor::status`・起動・セッション）、RP1 が窓の喪失 `SHM_WINDOW_LOST` を公開した（起動・セッション）、起動中に公開された `PLAT_PCIE` が `PcieState::Lost`。`Monitor::status` がこれを返すのは ABI 語か EPOCH が全 1 のときだけで、公開された `SHM_WINDOW_LOST` は `Ok(Status { shm: ShmState::WindowLost, .. })` として返す。再試行では戻らない。RP1 を再ロードする）、`Supervisor`（独立した supervisor が失効させた） |
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |
 | `NoSession` | `wait_ready` がまだセッションを開いていない |
+| `TakeoverUnproven` | 安全な引き継ぎを確認できない（§4.1）。全体を再ロードする |
 | `NoStatus` | 状態語がまだ有効でない。`Monitor` は起動中・読み出し中の再起動でも返す。`wait_ready` でも ABI 語に `"RL"` が無いときに返す。起動を確認してから再試行する |
 | `WrongEndpoint` | その名前の ring・block はあるが、種類・向き・型が違う（block を ring として開いた、Linux 向きのリングを RP1 向きとして開いた、要素の型が違う、channel・RPC のリングの型が違うなど）。宣言どおりに開く。channel を RPC の client として、RPC を channel として開くと `NoSuchEndpoint` |
 | `InvalidPair { name, reason }` | NOTE の `<name>-dn` / `<name>-up` が対を成さない。`reason`（`PairFault`）: `MissingRing`、`Direction`、`Cores`、`RpcDepth`、`RpcOverwrite`。宣言を直す |
@@ -780,7 +791,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 
 ## 9. ファームの状態語（link ページ 0x40〜0xbf）
 
-すべて `u32` LE。書き手は 1 つ: `EPOCH` / `ABI` は proc0、コアのブロックはそのコア。RMW は無い。
+すべて `u32` LE。ローダーによるゼロ化後の書き手は 1 つ: `EPOCH` / `ABI` は proc0、コアのブロックはそのコア。RMW は無い。
 
 | オフセット | 語 | 内容 |
 |---|---|---|

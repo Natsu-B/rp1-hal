@@ -2,6 +2,7 @@
 use rp1_proto::{
     lab, link,
     note::{Lab, ShmArea},
+    status,
 };
 
 const BOOT_MAGIC: u32 = 0xb007_c0de;
@@ -11,6 +12,11 @@ const SCRATCH_STACK: u32 = 0x4015_4018;
 const BOOT_CTRL_A: u32 = 0x4001_0008;
 const BOOT_COMMAND: u32 = 0x4015_4000;
 
+pub(super) enum Log<'a> {
+    Epoch { before: [u32; 2], after: [u32; 2] },
+    Lab(&'a [u32; lab::LEN / 4]),
+}
+
 pub(super) fn handoff_and_start<E>(
     area: &ShmArea,
     lab: Option<Lab>,
@@ -18,13 +24,25 @@ pub(super) fn handoff_and_start<E>(
     stack: u32,
     mut read32: impl FnMut(u32) -> Result<u32, E>,
     mut write32: impl FnMut(u32, u32) -> Result<(), E>,
-    log: impl FnOnce(&[u32; lab::LEN / 4]),
+    mut log: impl FnMut(Log<'_>),
 ) -> Result<(), E> {
-    // Handoff words (rp1_proto::link): clear the first 64 bytes, then PA/size, magic last.
     let base = area.handoff;
-    for off in (0..64).step_by(4) {
+    let mut identity = || -> Result<_, E> {
+        Ok([
+            read32(base + status::EPOCH as u32)?,
+            read32(base + status::ABI as u32)?,
+        ])
+    };
+    let before = identity()?;
+    // A fresh load starts a new epoch count, even when SRAM survived a reboot.
+    for off in (0..(status::ABI + 4) as u32).step_by(4) {
         write32(base + off, 0)?;
     }
+    log(Log::Epoch {
+        before,
+        after: identity()?,
+    });
+    // Publish the handoff magic last.
     write32(base + link::HANDOFF_PHYS_LOW as u32, area.phys as u32)?;
     write32(
         base + link::HANDOFF_PHYS_HIGH as u32,
@@ -38,7 +56,7 @@ pub(super) fn handoff_and_start<E>(
         for (i, word) in words.iter_mut().enumerate() {
             *word = read32(first + 4 * i as u32)?;
         }
-        log(&words);
+        log(Log::Lab(&words));
         for i in 0..words.len() {
             write32(first + 4 * i as u32, 0)?;
         }

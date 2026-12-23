@@ -42,6 +42,8 @@ pub enum Error {
     /// another opcode; or the request asks for a capability the firmware does not offer. An
     /// acceptance that does not fit the request is [`Protocol::InvalidAcceptance`] instead.
     Unsupported,
+    /// A writable acquisition or Ready join cannot establish a safe handoff.
+    TakeoverUnproven,
     /// The boot NOTE declares no shared memory.
     NoSharedMemory,
     /// RP1 rejected shared-memory startup for the current boot. During startup a committed
@@ -168,6 +170,7 @@ impl Error {
             self,
             Self::PeerDown(PeerDown::LinkDown | PeerDown::Restarted | PeerDown::Supervisor)
                 | Self::Abi { .. }
+                | Self::TakeoverUnproven
                 | Self::NoStatus
         )
     }
@@ -248,6 +251,7 @@ impl fmt::Display for Error {
             Self::InvalidDeadline => write!(f, "invalid monotonic deadline"),
             Self::Startup(reason) => write!(f, "RP1 startup failed ({reason:?})"),
             Self::Unsupported => write!(f, "unsupported link capability or wait mode"),
+            Self::TakeoverUnproven => write!(f, "cannot establish a safe link takeover"),
             Self::NoSharedMemory => write!(f, "firmware declares no shared memory"),
             Self::Busy => write!(
                 f,

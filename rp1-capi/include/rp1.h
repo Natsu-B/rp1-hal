@@ -100,7 +100,8 @@
 #define RP1_E_UNSUPPORTED -10
 
 /**
- * RP1 refused to start shared memory. rp1_last_error() has the reason.
+ * RP1 refused to start shared memory, or this process cannot prove that starting or joining it is
+ * safe. rp1_last_error() has the reason. Reload RP1.
  */
 #define RP1_E_STARTUP -11
 

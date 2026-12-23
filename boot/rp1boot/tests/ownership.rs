@@ -437,13 +437,22 @@ fn lab_clear_precedes_start_and_propagates_failure() {
     ] {
         let mut writes = Vec::new();
         let logged = std::cell::Cell::new(false);
+        let cleared = std::cell::Cell::new(0);
+        let mut identity_logged = false;
         let result = start::handoff_and_start(
             &area,
             lab,
             0x20000400,
             0x10004000,
-            Ok,
+            |addr| {
+                if addr == base + 64 || addr == base + 68 {
+                    assert!(matches!(cleared.get(), 0 | 18));
+                    return Ok(if cleared.get() == 0 { addr } else { 0 });
+                }
+                Ok(addr)
+            },
             |addr, value| {
+                cleared.set(writes.len() + 1);
                 if (first..first + 64).contains(&addr) {
                     assert!(logged.get());
                     if fail && addr == first + 12 {
@@ -453,12 +462,20 @@ fn lab_clear_precedes_start_and_propagates_failure() {
                 writes.push((addr, value));
                 Ok(())
             },
-            |words| {
-                assert_eq!(*words, core::array::from_fn(|i| first + i as u32 * 4));
-                logged.set(true);
+            |event| match event {
+                start::Log::Epoch { before, after } => {
+                    assert_eq!(before, [base + 64, base + 68]);
+                    assert_eq!(after, [0, 0]);
+                    identity_logged = true;
+                }
+                start::Log::Lab(words) => {
+                    assert_eq!(*words, core::array::from_fn(|i| first + i as u32 * 4));
+                    logged.set(true);
+                }
             },
         );
-        let mut expected: Vec<_> = (0..16).map(|i| (base + 4 * i, 0)).collect();
+        assert!(identity_logged);
+        let mut expected: Vec<_> = (0..18).map(|i| (base + 4 * i, 0)).collect();
         expected.extend([
             (base + 4, 0x2200_0000),
             (base + 8, 1),
@@ -478,7 +495,7 @@ fn lab_clear_precedes_start_and_propagates_failure() {
         assert_eq!(logged.get(), lab.is_some());
         if fail {
             assert_eq!(result, Err(first + 12));
-            assert_eq!(writes, expected[..23]);
+            assert_eq!(writes, expected[..25]);
         } else {
             result.unwrap();
             assert_eq!(writes, expected);

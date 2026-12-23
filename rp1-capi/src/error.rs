@@ -31,7 +31,8 @@ pub const RP1_E_ENDPOINT: c_int = -8;
 pub const RP1_E_INCOMPATIBLE: c_int = -9;
 /// The firmware or this library does not support the request.
 pub const RP1_E_UNSUPPORTED: c_int = -10;
-/// RP1 refused to start shared memory. rp1_last_error() has the reason.
+/// RP1 refused to start shared memory, or this process cannot prove that starting or joining it is
+/// safe. rp1_last_error() has the reason. Reload RP1.
 pub const RP1_E_STARTUP: c_int = -11;
 /// An RP1 core stopped, panicked or faulted. Reload RP1.
 pub const RP1_E_PEER_STOPPED: c_int = -12;
@@ -89,7 +90,7 @@ fn code(error: &Error) -> c_int {
         | Error::Abi { .. }
         | Error::Protocol(_) => RP1_E_INCOMPATIBLE,
         Error::Unsupported | Error::NoSharedMemory => RP1_E_UNSUPPORTED,
-        Error::Startup(_) => RP1_E_STARTUP,
+        Error::Startup(_) | Error::TakeoverUnproven => RP1_E_STARTUP,
         Error::PeerDown(PeerDown::Terminal { .. }) => RP1_E_PEER_STOPPED,
         Error::PeerDown(PeerDown::Restarted) => RP1_E_RESTARTED,
         Error::PeerDown(PeerDown::LinkDown) | Error::Shm(shm::Error::LinkLost) => RP1_E_LINK_DOWN,
@@ -183,6 +184,7 @@ mod tests {
             (Error::Unsupported, RP1_E_UNSUPPORTED),
             (Error::NoSharedMemory, RP1_E_UNSUPPORTED),
             (Error::Startup(StartupError::Initialization), RP1_E_STARTUP),
+            (Error::TakeoverUnproven, RP1_E_STARTUP),
             (Error::PeerDown(terminal), RP1_E_PEER_STOPPED),
             (Error::PeerDown(PeerDown::Restarted), RP1_E_RESTARTED),
             (Error::PeerDown(PeerDown::LinkDown), RP1_E_LINK_DOWN),

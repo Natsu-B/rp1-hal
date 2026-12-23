@@ -369,6 +369,9 @@ impl Firmware {
             .transpose()?;
         let area = parsed.shm_area();
         let link = Mapping::link(Access::Shared)?;
+        if let Some(profile) = &profile {
+            profile.remember_epoch(&link);
+        }
         let magic = link.read(proto::link::HANDOFF_MAGIC);
         if magic == u32::MAX {
             return Err(Error::PeerDown(PeerDown::LinkDown));

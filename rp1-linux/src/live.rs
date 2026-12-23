@@ -64,7 +64,18 @@ impl Identity {
         if expected.is_some_and(|epoch| epoch != id.epoch) {
             return Err(Error::PeerDown(PeerDown::Restarted));
         }
+        // An old handle must still report a restart, even on a coherent later boot.
+        if matches!(scope, Scope::Startup) {
+            id.require_first()?;
+        }
         Ok(id)
+    }
+
+    pub(crate) fn require_first(&self) -> Result<()> {
+        if self.epoch != status::FIRST_EPOCH {
+            return Err(Error::TakeoverUnproven);
+        }
+        Ok(())
     }
 }
 
@@ -177,7 +188,8 @@ pub(crate) mod tests {
         match (&error, expected) {
             (Error::PeerDown(a), Error::PeerDown(b)) if a == b => {}
             (Error::Abi { firmware: a }, Error::Abi { firmware: b }) if a == b => {}
-            (Error::NoStatus, Error::NoStatus) => {}
+            (Error::NoStatus, Error::NoStatus)
+            | (Error::TakeoverUnproven, Error::TakeoverUnproven) => {}
             _ => panic!("expected {expected:?}, got {error:?}"),
         }
     }
@@ -304,4 +316,46 @@ fn refusals_before_any_store() {
 fn invalid_identity_prevents_session_cleanup() {
     assert!(Error::Abi { firmware: 2 }.invalidates_session());
     assert!(Error::NoStatus.invalidates_session());
+}
+
+#[test]
+fn later_incarnation_allows_status_but_neither_start_nor_join() {
+    use self::tests::*;
+    use crate::{
+        Monitor,
+        link_wake::startup_tests::{page, profile},
+        tests::{firmware, note},
+    };
+    for status in [0, link::SHM_READY] {
+        for (epoch, boot) in [(3, 2), (4, 2), (4, 4)] {
+            let mut fw = firmware(note([None; 2], &[("down", 1, false)]), None);
+            fw.link = page();
+            fw.link.write(link::SHM_STATUS, status);
+            let previous = profile();
+            previous.remember_epoch(&fw.link);
+            fw.link.write(status::EPOCH, epoch);
+            fw.link.write(mailbox::BOOT_EPOCH, boot);
+            let fresh = profile();
+            fresh.remember_epoch(&fw.link);
+            let irq = listener_spy();
+            crate::tests::trace::start(None);
+            rp1_proto::shm::take_store_count();
+            if epoch == 4 {
+                let monitor = Monitor::from_heartbeats(fw.link.clone(), [None; 2]);
+                assert_eq!(monitor.status().unwrap().epoch, 4);
+            }
+            let end = std::time::Instant::now();
+            refused(
+                previous.ready(&fw, end),
+                &Error::PeerDown(PeerDown::Restarted),
+            );
+            let expected = if epoch == boot {
+                Error::TakeoverUnproven
+            } else {
+                Error::PeerDown(PeerDown::Restarted)
+            };
+            refused(fresh.ready(&fw, end), &expected);
+            no_effects(&irq);
+        }
+    }
 }

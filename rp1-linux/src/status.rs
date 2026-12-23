@@ -11,7 +11,7 @@ use std::{fs, rc::Rc, time::Duration};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Status {
-    /// Even; +2 per firmware start.
+    /// Even, starting at 2 after each loader run.
     pub epoch: u32,
     pub shm: ShmState,
     pub shm_generation: u32,
@@ -65,7 +65,7 @@ pub struct Monitor {
     heartbeat_ms: [Option<u16>; 2],
 }
 impl Monitor {
-    /// Map `rp1:link` read-only and without a lock, and read the declared heartbeats from the
+    /// Map `rp1:link` read-only, and read the declared heartbeats from the
     /// boot DT's note.
     pub fn open() -> Result<Self> {
         let note = fs::read(NOTE)?;
@@ -73,8 +73,7 @@ impl Monitor {
         Self::new(Mapping::link(Access::ReadOnly)?, &note)
     }
     pub(crate) fn new(link: Rc<Mapping>, note: &[u8]) -> Result<Self> {
-        // Without the record the words at 0x40.. are not status words, or are stale ones (the
-        // loader does not clear them).
+        // Only LINK declares the status words at 0x40.. .
         let record = Note::parse(note)?
             .get(LINK)
             .ok_or(Error::Note(rp1_proto::note::Error::Missing { kind: LINK }))?;

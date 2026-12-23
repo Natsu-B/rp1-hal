@@ -3,6 +3,8 @@
 //! rp1-rt writes them, Linux reads them through BAR2. Each word has one writer: `EPOCH` and
 //! `ABI` are proc0's, a core's block is that core's own.
 
+/// First incarnation after the loader has cleared both EPOCH and ABI.
+pub const FIRST_EPOCH: u32 = 2;
 /// Odd while proc0 clears the blocks at startup, even once they are valid; +2 per boot
 /// ([`next_epoch`]), never 0 once valid.
 pub const EPOCH: usize = 0x40;
@@ -11,8 +13,12 @@ pub const EPOCH: usize = 0x40;
 /// is a start that did not finish: the count continues above it. 0 is never valid, so a word
 /// zeroed at image load matches no boot.
 pub const fn next_epoch(old: u32, abi: bool) -> u32 {
-    let next = if abi { (old & !1).wrapping_add(2) } else { 2 };
-    if next == 0 { 2 } else { next }
+    let next = if abi {
+        (old & !1).wrapping_add(2)
+    } else {
+        FIRST_EPOCH
+    };
+    if next == 0 { FIRST_EPOCH } else { next }
 }
 /// `ABI_VALUE` once proc0 has initialized the words of this layout.
 pub const ABI: usize = 0x44;
@@ -244,6 +250,8 @@ mod tests {
 
     #[test]
     fn the_epoch_counts_by_two_and_skips_zero() {
+        assert_eq!(FIRST_EPOCH, 2);
+        assert_eq!(next_epoch(0, false), FIRST_EPOCH);
         assert_eq!(next_epoch(7, false), 2);
         assert_eq!(next_epoch(2, true), 4);
         assert_eq!(

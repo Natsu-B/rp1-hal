@@ -72,6 +72,7 @@ impl LabWords {
 
     fn with_scope(scope: Scope, required: &[u16]) -> Result<Self> {
         let (link, id) = open_link(Access::Shared, scope, required)?;
+        id.require_first()?;
         Ok(Self { link, id, scope })
     }
 
@@ -241,9 +242,11 @@ fn open_refuses_before_any_store() {
 
     TEST_NOTE.replace(note([None; 2], &[("down", 1, false)]));
     for (offset, word, late, expected) in refusals(Scope::Startup) {
-        if offset == rp1_proto::status::EPOCH && word == 4 && !late {
-            continue; // A fresh open has no caller epoch.
-        }
+        let expected = if offset == rp1_proto::status::EPOCH && word == 4 && !late {
+            Error::TakeoverUnproven
+        } else {
+            expected
+        };
         for open in [
             || LabWords::open_startup().map(drop),
             || Force::open(0, 26).map(drop),
@@ -257,6 +260,13 @@ fn open_refuses_before_any_store() {
             no_effects(&irq);
         }
     }
+    let later = page();
+    TEST_LINK.replace(Some(later.clone()));
+    let irq = listener_spy();
+    inject(&later, rp1_proto::status::EPOCH, 4, false, None);
+    refused(LabWords::open(), &Error::TakeoverUnproven);
+    no_effects(&irq);
+
     TEST_LINK.replace(Some(page()));
     let irq = listener_spy();
     IrqEvents::open().unwrap();
@@ -369,6 +379,13 @@ fn lab_words_require_lab_and_recheck_status_before_each_store() {
             no_effects(&irq);
         }
     }
+    let later = page();
+    TEST_LINK.replace(Some(later.clone()));
+    let irq = listener_spy();
+    inject(&later, rp1_proto::status::EPOCH, 4, false, None);
+    refused(LabWords::open(), &Error::TakeoverUnproven);
+    LinkWords::open().unwrap();
+    no_effects(&irq);
     let page = page();
     page.write(mailbox::BOOT_EPOCH, 0);
     TEST_LINK.replace(Some(page.clone()));

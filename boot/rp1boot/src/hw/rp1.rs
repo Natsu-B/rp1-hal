@@ -182,9 +182,22 @@ pub fn boot(
             .map_err(|e| format!("RP1 image write at +{:#x}: {e}", i * CHUNK))?;
     }
     let base = area.handoff;
-    start::handoff_and_start(area, lab, entry, stack, read32, write32, |words| {
-        log!("LAB before clear: {words:08x?}");
-    })?;
+    start::handoff_and_start(
+        area,
+        lab,
+        entry,
+        stack,
+        read32,
+        write32,
+        |event| match event {
+            start::Log::Epoch { before, after } => {
+                log!("EPOCH/ABI before clear: {before:08x?} after: {after:08x?}");
+            }
+            start::Log::Lab(words) => {
+                log!("LAB before clear: {words:08x?}");
+            }
+        },
+    )?;
     log!(
         "handoff at {base:#x}: shm phys={:#x} size={:#x}",
         area.phys,

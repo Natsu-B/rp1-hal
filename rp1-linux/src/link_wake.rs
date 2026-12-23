@@ -40,6 +40,11 @@ impl Profile {
         })
     }
 
+    pub(crate) fn remember_epoch(&self, page: &Mapping) {
+        self.epoch
+            .set(BootEpoch::new(page.read(proto::status::EPOCH)).ok());
+    }
+
     pub(crate) fn ready(&self, fw: &Firmware, end: Instant) -> Result<Session> {
         let epoch = self.startup_epoch(&fw.link)?;
         let listener = Rc::new(Listener::open()?);

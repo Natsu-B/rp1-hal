@@ -14,7 +14,7 @@ index 7d8dd9e..d76ae4b 100644
 +            if size < 0x10_0000 || size > 0x100_0000 || size % 0x10_0000 != 0 {
 +                return Err(BootError::Rp1ImageInvalid);
 +            }
-+            for offset in (0..64).step_by(4) { self.write32(0x2000_c000 + offset, 0)?; }
++            for offset in (0..72).step_by(4) { self.write32(0x2000_c000 + offset, 0)?; }
 +            for offset in (0x3ec0..0x3f00).step_by(4) { self.write32(0x2000_c000 + offset, 0)?; }
 +            self.write32(0x2000_c004, 0x2200_0000)?;
 +            self.write32(0x2000_c008, 0)?;
