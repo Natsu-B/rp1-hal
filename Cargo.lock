@@ -1165,6 +1165,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rp1-capi"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rp1-linux",
+ "rp1-proto",
+]
+
+[[package]]
 name = "rp1-dt"
 version = "0.1.0"
 dependencies = [
