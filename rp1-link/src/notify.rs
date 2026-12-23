@@ -839,7 +839,6 @@ impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
                 drain_requests(ring, max, handle)
             };
         };
-        let lost = |_| Error::LinkLost;
         let mut budget = max.max(1);
         #[cfg(feature = "test-hooks")]
         let mut credited = {
@@ -847,23 +846,33 @@ impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
             ring.tail()
         };
         loop {
-            if ring.available() != 0 {
+            let mode = if ring.available() != 0 {
                 if let Err(error) = pop_within(ring, &mut budget, &mut handle) {
                     return Err(retire(ticket, error));
                 }
-                if ticket.is_armed() {
-                    // The request was observed under this ticket. Complete the reply
-                    // first so its pulse can overlap the downlink ACK and re-arm.
-                    ticket.acknowledge_and_cancel().map_err(lost)?;
-                }
                 if budget == 0 {
-                    return Ok(Progress::More);
+                    DrainMode::Exhausted
+                } else {
+                    DrainMode::Observed
                 }
-            }
-            if ticket.is_armed() && ticket.pending().map_err(lost)? {
-                // A pulse with no observed work can still consume this ticket.
-                // Re-arm and rescan so a subsequent publication can notify us.
-                ticket.cancel().map_err(lost)?;
+            } else {
+                DrainMode::Empty
+            };
+            match finish_drain_ticket(
+                ticket,
+                mode,
+                #[cfg(feature = "test-hooks")]
+                self.skip_arm_readback,
+            ) {
+                DrainTicket::Lost => return Err(Error::LinkLost),
+                DrainTicket::More => return Ok(Progress::More),
+                DrainTicket::Rescan => {
+                    if ring.available() != 0 {
+                        continue;
+                    }
+                    return Ok(Progress::Idle);
+                }
+                DrainTicket::Idle => {}
             }
             #[cfg(feature = "test-hooks")]
             if !ticket.is_armed() && self.skip_arm_readback {
@@ -877,7 +886,7 @@ impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
                 };
                 let (signal, more) = ring
                     .__credit_then_arm_without_readback(credit, ticket)
-                    .map_err(lost)?;
+                    .map_err(|_| Error::LinkLost)?;
                 credited = ring.tail();
                 self.credited_tail = Some(credited);
                 self.credit_pulse.pending |= signal;
@@ -885,17 +894,64 @@ impl<const PIN: u8, const CORE: u8> WakeDoorbell<PIN, CORE> {
                 if more {
                     continue;
                 }
-                return Ok(Progress::Idle);
-            }
-            if !ticket.is_armed() {
-                ticket.arm().map_err(lost)?;
-                if ring.available() != 0 {
-                    continue;
-                }
             }
             return Ok(Progress::Idle);
         }
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u32)]
+enum DrainMode {
+    Empty = 0,
+    Observed = 1,
+    Exhausted = 2,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u32)]
+enum DrainTicket {
+    Lost = 0,
+    Idle = 1,
+    More = 2,
+    Rescan = 3,
+}
+
+/// Shared ticket retire/re-arm tail for [`WakeDoorbell::drain_armed`].
+#[inline(never)]
+fn finish_drain_ticket(
+    ticket: &mut Waiter<Session, LiveSession>,
+    mode: DrainMode,
+    #[cfg(feature = "test-hooks")] skip_arm: bool,
+) -> DrainTicket {
+    if mode != DrainMode::Empty {
+        if ticket.is_armed() && ticket.acknowledge_and_cancel().is_err() {
+            return DrainTicket::Lost;
+        }
+        if mode == DrainMode::Exhausted {
+            return DrainTicket::More;
+        }
+    } else if ticket.is_armed() {
+        match ticket.pending() {
+            Ok(true) => {
+                // A pulse with no observed work can still consume this ticket.
+                // Re-arm and rescan so a subsequent publication can notify us.
+                if ticket.cancel().is_err() {
+                    return DrainTicket::Lost;
+                }
+            }
+            Ok(false) => return DrainTicket::Idle,
+            Err(_) => return DrainTicket::Lost,
+        }
+    }
+    #[cfg(feature = "test-hooks")]
+    if skip_arm {
+        return DrainTicket::Idle;
+    }
+    if ticket.arm().is_err() {
+        return DrainTicket::Lost;
+    }
+    DrainTicket::Rescan
 }
 
 /// Retire the ticket of a drain that failed with `error`, so no writer signals a reader that
