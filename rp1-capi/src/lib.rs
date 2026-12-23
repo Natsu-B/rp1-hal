@@ -64,7 +64,7 @@ pub unsafe extern "C" fn rp1_open(out: *mut *mut Connection) -> c_int {
 /// Call it before rp1_client_open. On a ready connection it only checks the session. After
 /// RP1_E_TIMEOUT, RP1_E_NOTIFY_LOST or RP1_E_NOT_READY, call it again with a new deadline. RP1 also
 /// has a startup timeout of its own, which stays until it is reloaded: if RP1_E_TIMEOUT comes back
-/// well before the deadline, reload RP1 instead.
+/// well before the deadline, reboot the CM5 instead.
 ///
 /// RP1_E_BUSY means that another connection, or a client left open after its connection closed,
 /// holds the RP1 interrupt, here or in another process. Retry when it is released.

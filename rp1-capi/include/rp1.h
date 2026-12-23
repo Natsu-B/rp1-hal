@@ -101,12 +101,12 @@
 
 /**
  * RP1 refused to start shared memory, or this process cannot prove that starting or joining it is
- * safe. rp1_last_error() has the reason. Reload RP1.
+ * safe. rp1_last_error() has the reason. Reboot the CM5.
  */
 #define RP1_E_STARTUP -11
 
 /**
- * An RP1 core stopped, panicked or faulted. Reload RP1.
+ * An RP1 core stopped, panicked or faulted. Reboot the CM5.
  */
 #define RP1_E_PEER_STOPPED -12
 
@@ -117,7 +117,7 @@
 #define RP1_E_RESTARTED -13
 
 /**
- * RP1 is unreachable. Reload RP1.
+ * RP1 is unreachable. Reboot the CM5.
  */
 #define RP1_E_LINK_DOWN -14
 
@@ -162,7 +162,7 @@ int rp1_open(rp1_t **out);
  * Call it before rp1_client_open. On a ready connection it only checks the session. After
  * RP1_E_TIMEOUT, RP1_E_NOTIFY_LOST or RP1_E_NOT_READY, call it again with a new deadline. RP1 also
  * has a startup timeout of its own, which stays until it is reloaded: if RP1_E_TIMEOUT comes back
- * well before the deadline, reload RP1 instead.
+ * well before the deadline, reboot the CM5 instead.
  *
  * RP1_E_BUSY means that another connection, or a client left open after its connection closed,
  * holds the RP1 interrupt, here or in another process. Retry when it is released.

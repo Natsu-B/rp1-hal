@@ -32,14 +32,14 @@ pub const RP1_E_INCOMPATIBLE: c_int = -9;
 /// The firmware or this library does not support the request.
 pub const RP1_E_UNSUPPORTED: c_int = -10;
 /// RP1 refused to start shared memory, or this process cannot prove that starting or joining it is
-/// safe. rp1_last_error() has the reason. Reload RP1.
+/// safe. rp1_last_error() has the reason. Reboot the CM5.
 pub const RP1_E_STARTUP: c_int = -11;
-/// An RP1 core stopped, panicked or faulted. Reload RP1.
+/// An RP1 core stopped, panicked or faulted. Reboot the CM5.
 pub const RP1_E_PEER_STOPPED: c_int = -12;
 /// The session is no longer valid, usually because RP1 restarted. Close every handle and open
 /// again.
 pub const RP1_E_RESTARTED: c_int = -13;
-/// RP1 is unreachable. Reload RP1.
+/// RP1 is unreachable. Reboot the CM5.
 pub const RP1_E_LINK_DOWN: c_int = -14;
 /// Any other failure. Treat it as fatal.
 pub const RP1_E_OTHER: c_int = -15;

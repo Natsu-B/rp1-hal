@@ -77,15 +77,15 @@ thread's last failure. What to do next depends on the function:
 
 | Function | Code | Next step |
 |---|---|---|
-| `rp1_wait_ready` | `TIMEOUT`, `NOTIFY_LOST`, `NOT_READY` | Call it again with a new deadline. If `TIMEOUT` comes back well before the deadline, it is RP1's own startup timeout: reload RP1 |
+| `rp1_wait_ready` | `TIMEOUT`, `NOTIFY_LOST`, `NOT_READY` | Call it again with a new deadline. If `TIMEOUT` comes back well before the deadline, it is RP1's own startup timeout: reboot the CM5 |
 | `rp1_wait_ready` | `BUSY` | Another connection, or a client that outlived one, holds the RP1 interrupt. Retry when it is released |
-| `rp1_wait_ready` | `STARTUP` | Shared memory cannot be started or joined safely in this RP1 load. Reload RP1 |
+| `rp1_wait_ready` | `STARTUP` | Shared memory cannot be started or joined safely in this boot. Reboot the CM5 |
 | `rp1_client_open` | `BUSY` | Another client has this RPC open. Retry when it has closed |
 | `rp1_client_call` | `BUSY` | The request was not sent. Retry later |
 | `rp1_client_call` | `INVALID`, `WRONG_THREAD` | The request was not sent. Fix the program |
 | `rp1_client_call` | any other, including `TIMEOUT` | The outcome is unknown: RP1 may have run the request, or may still run it. Repeat it only if running it twice is harmless |
 | any | `RESTARTED` | Close every handle and open again |
-| any | `PEER_STOPPED`, `LINK_DOWN` | Reload RP1 |
+| any | `PEER_STOPPED`, `LINK_DOWN` | Reboot the CM5 |
 
 The header describes the remaining codes. New versions may add codes, so treat an unknown
 negative value as a failure.
