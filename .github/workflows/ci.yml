@@ -133,6 +133,7 @@ jobs:
           - { package: l2-startup-poll, name: h5, features: --no-default-features --features h5, stack: '1' }
           - { package: l2-startup-wake, stack: '1' }
           - { package: unobserved-hw, budget: unobserved-hw }
+          - { package: fault-inject, bin: fault-inject, features: --features firmware }
           - { package: log-end }
           - { package: log-end, name: handler-panic, features: --features handler-panic }
           - { package: log-end, name: display-fault, features: --features display-fault }
