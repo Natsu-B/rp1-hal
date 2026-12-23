@@ -62,8 +62,12 @@ pub unsafe extern "C" fn rp1_open(out: *mut *mut Connection) -> c_int {
 /// Start the shared memory of RP1 if necessary, and wait until it is ready.
 ///
 /// Call it before rp1_client_open. On a ready connection it only checks the session. After
-/// RP1_E_TIMEOUT, RP1_E_NOTIFY_LOST, RP1_E_NOT_READY or RP1_E_BUSY, call it again with a new
-/// deadline. RP1_E_BUSY means that another connection is ready, here or in another process.
+/// RP1_E_TIMEOUT, RP1_E_NOTIFY_LOST or RP1_E_NOT_READY, call it again with a new deadline. RP1 also
+/// has a startup timeout of its own, which stays until it is reloaded: if RP1_E_TIMEOUT comes back
+/// well before the deadline, reload RP1 instead.
+///
+/// RP1_E_BUSY means that another connection, or a client left open after its connection closed,
+/// holds the RP1 interrupt, here or in another process. Retry when it is released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp1_wait_ready(rp1: *mut Connection, deadline_ns: u64) -> c_int {
     // SAFETY: null or open, by the header's contract.
@@ -86,8 +90,8 @@ pub unsafe extern "C" fn rp1_close(rp1: *mut Connection) -> c_int {
 
 /// Open the RPC `name` of a ready connection. One client per RPC can be open on the machine.
 ///
-/// The types must be the declared ones. This version supports only { RP1_TYPE_ID_U32, 4 };
-/// another type is RP1_E_UNSUPPORTED. The name and the types are copied. After RP1_E_BUSY, retry
+/// The types must be the declared ones. This version supports only { RP1_TYPE_ID_U32, 4 }; another
+/// id is RP1_E_UNSUPPORTED, and another size is RP1_E_INVALID. The name and the types are copied. After RP1_E_BUSY, retry
 /// when the other client has closed. After RP1_E_NOT_READY, call rp1_wait_ready first.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rp1_client_open(

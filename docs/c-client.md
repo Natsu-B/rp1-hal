@@ -59,7 +59,8 @@ The program prints `PING_RTT` with the round trip times, then
 - **Order.** `rp1_open`, `rp1_wait_ready`, `rp1_client_open`, `rp1_client_call`. Close each handle
   exactly once, in any order. Closing `NULL` is harmless.
 - **One thread.** A connection and its clients belong to the thread that opened the connection.
-  Other threads get `RP1_E_WRONG_THREAD`, also when they close.
+  Other threads get `RP1_E_WRONG_THREAD`, also when they close. Close the handles before that
+  thread returns from its start function, not in a thread-local destructor.
 - **Deadlines are absolute.** `rp1_deadline_after_us` makes one from a duration, and one deadline
   can bound several calls. They are approximate, and a signal does not end a wait.
 - **After `fork`**, the child calls `exec` or `_exit` and nothing of this library.
@@ -72,8 +73,8 @@ thread's last failure. What to do next depends on the function:
 
 | Function | Code | Next step |
 |---|---|---|
-| `rp1_wait_ready` | `TIMEOUT`, `NOTIFY_LOST`, `NOT_READY` | Call it again with a new deadline |
-| `rp1_wait_ready` | `BUSY` | Another connection is ready. Retry when it has closed |
+| `rp1_wait_ready` | `TIMEOUT`, `NOTIFY_LOST`, `NOT_READY` | Call it again with a new deadline. If `TIMEOUT` comes back well before the deadline, it is RP1's own startup timeout: reload RP1 |
+| `rp1_wait_ready` | `BUSY` | Another connection, or a client that outlived one, holds the RP1 interrupt. Retry when it is released |
 | `rp1_client_open` | `BUSY` | Another client has this RPC open. Retry when it has closed |
 | `rp1_client_call` | `BUSY` | The request was not sent. Retry later |
 | `rp1_client_call` | `INVALID`, `WRONG_THREAD` | The request was not sent. Fix the program |

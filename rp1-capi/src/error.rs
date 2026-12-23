@@ -11,10 +11,11 @@ use std::{
 pub const RP1_E_INVALID: c_int = -1;
 /// The handle belongs to another thread. Nothing was done, and the handle is unchanged.
 pub const RP1_E_WRONG_THREAD: c_int = -2;
-/// A system call failed, or the UIO devices or the boot note are missing. Check that the
-/// matching firmware is booted, and the permissions of its UIO devices.
+/// A system call failed, or the UIO devices or the boot note are missing or do not match the
+/// booted firmware. Check that the matching firmware is booted, and the permissions of its UIO
+/// devices.
 pub const RP1_E_IO: c_int = -3;
-/// The deadline passed.
+/// The deadline passed, or RP1 reported its own startup timeout.
 pub const RP1_E_TIMEOUT: c_int = -4;
 /// RP1 was ready at the deadline, but its interrupt had not arrived.
 pub const RP1_E_NOTIFY_LOST: c_int = -5;
@@ -23,7 +24,8 @@ pub const RP1_E_NOTIFY_LOST: c_int = -5;
 pub const RP1_E_BUSY: c_int = -6;
 /// There is no session yet, or RP1 has not published its status words or its shared memory yet.
 pub const RP1_E_NOT_READY: c_int = -7;
-/// The firmware declares no such RPC, or declares it with other message types.
+/// The firmware declares no such RPC, or declares it with other message types or with rings that
+/// do not pair.
 pub const RP1_E_ENDPOINT: c_int = -8;
 /// The firmware, its boot note and this library do not match. Use builds from one source tree.
 pub const RP1_E_INCOMPATIBLE: c_int = -9;
@@ -33,7 +35,8 @@ pub const RP1_E_UNSUPPORTED: c_int = -10;
 pub const RP1_E_STARTUP: c_int = -11;
 /// An RP1 core stopped, panicked or faulted. Reload RP1.
 pub const RP1_E_PEER_STOPPED: c_int = -12;
-/// RP1 restarted. Close every handle and open again.
+/// The session is no longer valid, usually because RP1 restarted. Close every handle and open
+/// again.
 pub const RP1_E_RESTARTED: c_int = -13;
 /// RP1 is unreachable. Reload RP1.
 pub const RP1_E_LINK_DOWN: c_int = -14;
@@ -113,8 +116,8 @@ pub(crate) fn status(result: Result<(), Failure>) -> c_int {
 ///
 /// Every failing function sets it, except that a thread cannot see another thread's failures. A
 /// call that succeeds leaves it unchanged. The string is UTF-8, belongs to the library and must
-/// not be freed. The pointer is valid until the next failing call on this thread or the end of
-/// the thread. The wording may change between versions: test the error code, not the text.
+/// not be freed. The pointer is valid until the next failing call on this thread, or until the
+/// thread starts to end. The wording may change between versions: test the error code, not the text.
 #[unsafe(no_mangle)]
 pub extern "C" fn rp1_last_error() -> *const c_char {
     LAST.try_with(|last| last.borrow().as_ptr())

@@ -26,13 +26,16 @@ header = """
  * returns RP1_E_WRONG_THREAD leaves the handle open. Any other close ends the handle, and no copy
  * of the pointer may be used afterwards.
  *
- * Threads. A connection and its clients belong to the thread that called rp1_open. Every other
- * thread gets RP1_E_WRONG_THREAD, also from the close functions. Close the handles before that
- * thread ends, because no other thread can.
+ * Threads. A connection and its clients belong to the thread that called rp1_open. In every other
+ * thread a call with otherwise valid arguments returns RP1_E_WRONG_THREAD, also a close. Close the
+ * handles before that thread returns from its start function or calls pthread_exit: no other
+ * thread can, and until the process ends open handles keep their locks. Do not call the library
+ * from the destructors of thread-local or pthread key data.
  *
  * Pointers. Each pointer argument must be valid and aligned for its type during the call, and no
- * other thread may write what a call reads or access what it writes. The library keeps no caller
- * pointer after a call.
+ * other thread may write what a call reads or access what it writes. Inputs must be initialized,
+ * also for a call that fails, because a call may read them before it checks the handle. Strings
+ * are UTF-8 and end with a NUL. The library keeps no caller pointer after a call.
  *
  * Deadlines are absolute CLOCK_MONOTONIC times in nanoseconds; see rp1_deadline_after_us(). They
  * are approximate, and they bound the waits of a call, not its scheduling or system calls.

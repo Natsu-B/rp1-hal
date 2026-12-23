@@ -11,13 +11,16 @@
  * returns RP1_E_WRONG_THREAD leaves the handle open. Any other close ends the handle, and no copy
  * of the pointer may be used afterwards.
  *
- * Threads. A connection and its clients belong to the thread that called rp1_open. Every other
- * thread gets RP1_E_WRONG_THREAD, also from the close functions. Close the handles before that
- * thread ends, because no other thread can.
+ * Threads. A connection and its clients belong to the thread that called rp1_open. In every other
+ * thread a call with otherwise valid arguments returns RP1_E_WRONG_THREAD, also a close. Close the
+ * handles before that thread returns from its start function or calls pthread_exit: no other
+ * thread can, and until the process ends open handles keep their locks. Do not call the library
+ * from the destructors of thread-local or pthread key data.
  *
  * Pointers. Each pointer argument must be valid and aligned for its type during the call, and no
- * other thread may write what a call reads or access what it writes. The library keeps no caller
- * pointer after a call.
+ * other thread may write what a call reads or access what it writes. Inputs must be initialized,
+ * also for a call that fails, because a call may read them before it checks the handle. Strings
+ * are UTF-8 and end with a NUL. The library keeps no caller pointer after a call.
  *
  * Deadlines are absolute CLOCK_MONOTONIC times in nanoseconds; see rp1_deadline_after_us(). They
  * are approximate, and they bound the waits of a call, not its scheduling or system calls.
@@ -53,13 +56,14 @@
 #define RP1_E_WRONG_THREAD -2
 
 /**
- * A system call failed, or the UIO devices or the boot note are missing. Check that the
- * matching firmware is booted, and the permissions of its UIO devices.
+ * A system call failed, or the UIO devices or the boot note are missing or do not match the
+ * booted firmware. Check that the matching firmware is booted, and the permissions of its UIO
+ * devices.
  */
 #define RP1_E_IO -3
 
 /**
- * The deadline passed.
+ * The deadline passed, or RP1 reported its own startup timeout.
  */
 #define RP1_E_TIMEOUT -4
 
@@ -80,7 +84,8 @@
 #define RP1_E_NOT_READY -7
 
 /**
- * The firmware declares no such RPC, or declares it with other message types.
+ * The firmware declares no such RPC, or declares it with other message types or with rings that
+ * do not pair.
  */
 #define RP1_E_ENDPOINT -8
 
@@ -105,7 +110,8 @@
 #define RP1_E_PEER_STOPPED -12
 
 /**
- * RP1 restarted. Close every handle and open again.
+ * The session is no longer valid, usually because RP1 restarted. Close every handle and open
+ * again.
  */
 #define RP1_E_RESTARTED -13
 
@@ -153,10 +159,15 @@ int rp1_open(rp1_t **out);
  * Start the shared memory of RP1 if necessary, and wait until it is ready.
  *
  * Call it before rp1_client_open. On a ready connection it only checks the session. After
- * RP1_E_TIMEOUT, RP1_E_NOTIFY_LOST, RP1_E_NOT_READY or RP1_E_BUSY, call it again with a new
- * deadline. RP1_E_BUSY means that another connection is ready, here or in another process.
+ * RP1_E_TIMEOUT, RP1_E_NOTIFY_LOST or RP1_E_NOT_READY, call it again with a new deadline. RP1 also
+ * has a startup timeout of its own, which stays until it is reloaded: if RP1_E_TIMEOUT comes back
+ * well before the deadline, reload RP1 instead.
+ *
+ * RP1_E_BUSY means that another connection, or a client left open after its connection closed,
+ * holds the RP1 interrupt, here or in another process. Retry when it is released.
  */
-int rp1_wait_ready(rp1_t *rp1, uint64_t deadline_ns);
+int rp1_wait_ready(rp1_t *rp1,
+                   uint64_t deadline_ns);
 
 /**
  * Close a connection. Its clients stay usable, in any order of closing.
@@ -168,8 +179,8 @@ int rp1_close(rp1_t *rp1);
 /**
  * Open the RPC `name` of a ready connection. One client per RPC can be open on the machine.
  *
- * The types must be the declared ones. This version supports only { RP1_TYPE_ID_U32, 4 };
- * another type is RP1_E_UNSUPPORTED. The name and the types are copied. After RP1_E_BUSY, retry
+ * The types must be the declared ones. This version supports only { RP1_TYPE_ID_U32, 4 }; another
+ * id is RP1_E_UNSUPPORTED, and another size is RP1_E_INVALID. The name and the types are copied. After RP1_E_BUSY, retry
  * when the other client has closed. After RP1_E_NOT_READY, call rp1_wait_ready first.
  */
 int rp1_client_open(rp1_t *rp1,
@@ -216,8 +227,8 @@ uint64_t rp1_deadline_after_us(uint64_t us);
  *
  * Every failing function sets it, except that a thread cannot see another thread's failures. A
  * call that succeeds leaves it unchanged. The string is UTF-8, belongs to the library and must
- * not be freed. The pointer is valid until the next failing call on this thread or the end of
- * the thread. The wording may change between versions: test the error code, not the text.
+ * not be freed. The pointer is valid until the next failing call on this thread, or until the
+ * thread starts to end. The wording may change between versions: test the error code, not the text.
  */
 const char *rp1_last_error(void);
 
