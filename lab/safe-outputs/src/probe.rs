@@ -34,7 +34,7 @@ fn read(address: usize) -> u32 {
 pub unsafe fn monitor_tick(table: &'static Table) {
     on_tick(0, probe::period_us(table));
     let mut release = Release::new(table);
-    unsafe { probe::monitor_tick(table, &mut release) };
+    unsafe { probe::monitor_tick::<0>(table, &mut release) };
     tick_end(0);
 }
 

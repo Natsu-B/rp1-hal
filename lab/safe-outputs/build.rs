@@ -10,7 +10,7 @@ fn main() {
     let mut source = fs::read_to_string(&generated).unwrap();
     for (from, to) in [
         (
-            "::rp1_hal::safety::__monitor_tick(&TABLE)",
+            "::rp1_hal::safety::__monitor_tick::<0>(&TABLE)",
             "crate::probe::monitor_tick(&TABLE)",
         ),
         (

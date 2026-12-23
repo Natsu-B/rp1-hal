@@ -57,7 +57,7 @@ error[E0308]: mismatched types
    = note: expected struct `Safe<PwmOutput<0, 0>>`
               found struct `Gpio7Stage<()>`
 
-error[E0599]: no method named `gpio13` found for struct `Safe<T>` in the current scope
+error[E0599]: no method named `gpio13` found for struct `Safe<T, A>` in the current scope
   --> tests/ui_safety/declared_outputs_only.rs:20:18
    |
 20 |     let _ = safe.gpio13(pwm.channel1, Config::from_ticks(5_000));

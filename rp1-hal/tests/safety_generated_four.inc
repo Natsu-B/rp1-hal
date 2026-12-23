@@ -245,7 +245,7 @@ pub(crate) static TABLE: ::rp1_hal::safety::Table = unsafe { ::rp1_hal::safety::
 5000, 20000, 60000, 1, false) };
 #[unsafe(export_name = "__rp1_p0_SysTick")]
 #[::rp1_rt::resident(isram)]
-unsafe extern "C" fn monitor() { unsafe { ::rp1_hal::safety::__monitor_tick(&TABLE) } }
+unsafe extern "C" fn monitor() { unsafe { ::rp1_hal::safety::__monitor_tick::<0>(&TABLE) } }
 #[unsafe(export_name = "__rp1_p1_SysTick")]
 #[::rp1_rt::resident(isram)]
 unsafe extern "C" fn backstop() { unsafe { ::rp1_hal::safety::__backstop_tick(&TABLE) } }

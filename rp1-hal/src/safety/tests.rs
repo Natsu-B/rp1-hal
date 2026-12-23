@@ -118,7 +118,7 @@ fn tick_of(table: &'static Table) {
     if probed::ON.get() {
         return probed::tick(table);
     }
-    unsafe { __monitor_tick(table) };
+    unsafe { __monitor_tick::<0>(table) };
 }
 fn tick() {
     tick_of(&TABLE);
@@ -132,6 +132,9 @@ fn pin_writes(writes: &[(usize, u32)]) -> Vec<(usize, u32)> {
 }
 /// What the generated `p.safety.gpio12(channel0, config)` does.
 fn create(table: &'static Table, ticks: u32) -> Result<Safe<Motor>, SetupError> {
+    create_as(table, ticks)
+}
+fn create_as<A: Arming>(table: &'static Table, ticks: u32) -> Result<Safe<Motor, A>, SetupError> {
     let channels = pwm::start_for_test();
     let setup = unsafe { Token::__new(table).__force() }?;
     let motor = unsafe { setup.__pwm(channels.channel0, Config::from_ticks(ticks)) }?;
@@ -879,7 +882,7 @@ mod probed {
         }
     }
     pub(super) fn tick(table: &'static Table) {
-        unsafe { probe::monitor_tick(table, &mut Recorder) };
+        unsafe { probe::monitor_tick::<0>(table, &mut Recorder) };
     }
 
     fn arm_and_drive(probed: bool) -> (Trace, Vec<Event>) {
@@ -1158,6 +1161,260 @@ fn a_foreign_write_with_a_core_end_yields_to_clock_and_progress() {
             let trip = read_trip().unwrap();
             assert_eq!(trip.reason, Some(reason), "clock_off={clock_off} at {now}");
             core::mem::forget(safe);
+        });
+    }
+}
+
+/// The monitor with a lease: Linux's side is a store to `LEASE` in the host's link page.
+mod leased {
+    use super::*;
+    use lease::Word as Link;
+
+    const LINK: [Link; 6] = [
+        Link::Lease,
+        Link::SafeState,
+        Link::TripArm,
+        Link::TripReason,
+        Link::TripAtLow,
+        Link::TripAtHigh,
+    ];
+    const LEASE_US: u32 = 25_000;
+
+    fn link(word: Link) -> u32 {
+        unsafe { rp1_rt::status::__link_word(word.offset()) }.load(Relaxed)
+    }
+    fn set(word: Link, value: u32) {
+        unsafe { rp1_rt::status::__link_word(word.offset()) }.store(value, Relaxed);
+    }
+    fn tick<const L: u32>(now: u64) {
+        at(now);
+        unsafe { __monitor_tick::<L>(&TABLE) };
+    }
+    /// `(state, arm)` as Linux reads it.
+    fn state() -> (State, u32) {
+        let state = SafeState::from_word(link(Link::SafeState)).unwrap();
+        (state.state, state.arm)
+    }
+    /// `TRIP_ARM`, `TRIP_REASON` and the time.
+    fn record_words() -> (u32, u32, u64) {
+        let at = u64::from(link(Link::TripAtHigh)) << 32 | u64::from(link(Link::TripAtLow));
+        (link(Link::TripArm), link(Link::TripReason), at)
+    }
+    fn driven_words() -> [u32; 2] {
+        [EN, MOTOR].map(|pin| crate::read(pin.ctrl() as usize))
+    }
+    const RUN: [u32; 2] = [EN.run_ctrl(), MOTOR.run_ctrl()];
+    const SAFE: [u32; 2] = [EN.safe_ctrl(), MOTOR.safe_ctrl()];
+
+    /// Offer `arm` at `now`, taken by Linux, prepared and released at `now + 10 ms`; the last
+    /// feed was seen by that tick.
+    fn arm<const L: u32>(safe: &mut Safe<Motor, Leased>, arm: u32, now: u64) {
+        tick::<L>(now);
+        assert_eq!(state(), (State::Idle, arm));
+        assert_eq!(safe.service(), Phase::Offered);
+        set(Link::Lease, arm << 4 | 1);
+        tick::<L>(now + 5_000);
+        assert_eq!(state(), (State::Preparing, arm));
+        assert_eq!(safe.service(), Phase::Preparing);
+        at(now + 5_200);
+        safe.service();
+        assert_eq!(driven_words(), SAFE);
+        set(Link::Lease, arm << 4 | 2);
+        tick::<L>(now + 10_000);
+        assert_eq!(state(), (State::Armed, arm));
+        assert_eq!(safe.service(), Phase::Armed);
+        assert_eq!(driven_words(), RUN);
+    }
+    /// The first arm, released at 15 ms.
+    fn armed<const L: u32>() -> Safe<Motor, Leased> {
+        for word in LINK {
+            set(word, 0);
+        }
+        unsafe { io::init_monitor() };
+        tick::<L>(0);
+        assert_eq!(state(), (State::Blocked, 0));
+        let mut safe = create_as(&TABLE, PWM_TICKS).unwrap();
+        arm::<L>(&mut safe, 1, 5_000);
+        safe
+    }
+    fn on_bench(f: impl FnOnce()) -> Trace {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        record(bench(0), f)
+    }
+
+    #[test]
+    fn linux_arms_and_only_commands_of_that_arm_are_driven() {
+        let trace = on_bench(|| {
+            let mut safe = armed::<LEASE_US>();
+            assert_eq!(safe.drive(1, || DutyTicks::new(1_000)), Ok(()));
+            for arm in [0, 2] {
+                let refused = safe.drive(arm, || unreachable!());
+                assert_eq!(refused, Err(Refused::Stale), "{arm}");
+            }
+            core::mem::forget(safe);
+        });
+        let duties = trace.writes.iter().filter(|w| w.0 == DUTY0);
+        assert_eq!(duties.map(|w| w.1).collect::<Vec<_>>(), [0, 0, 0, 1_000]);
+    }
+
+    /// The last feed is seen at 15 ms. The arm holds at exactly L and ends past it, whether or
+    /// not L is a multiple of S, so FORCE starts at most L + S + the tick's delay after it.
+    #[test]
+    fn an_unfed_lease_expires_after_l_and_not_before() {
+        fn expires<const L: u32>(ticks: &[u64]) {
+            on_bench(|| {
+                let mut safe = armed::<L>();
+                let (last, held) = ticks.split_last().unwrap();
+                for &now in held {
+                    tick::<L>(now);
+                    assert_eq!(state(), (State::Armed, 1), "L {L} at {now}");
+                    assert_eq!(safe.service(), Phase::Armed);
+                }
+                tick::<L>(*last);
+                assert_eq!(state(), (State::Blocked, 1), "L {L} at {last}");
+                assert_eq!(driven_words(), SAFE);
+                assert_eq!(record_words(), (1, Reason::Expired as u32, *last));
+                assert_eq!(safe.service(), Phase::Blocked(Some(Reason::Expired)));
+                assert_eq!(
+                    safe.drive(1, || unreachable!()),
+                    Err(Refused::Tripped(Some(Reason::Expired)))
+                );
+                core::mem::forget(safe);
+            });
+        }
+        let on_time = |from: u64, to: u64| (from..=to).step_by(5_000).collect::<Vec<_>>();
+        expires::<25_000>(&on_time(20_000, 45_000));
+        expires::<22_000>(&on_time(20_000, 40_000));
+        // A tick at exactly L, and one a microsecond later.
+        expires::<22_000>(&[20_000, 25_000, 30_000, 37_000, 37_001]);
+    }
+
+    #[test]
+    fn feeds_keep_the_arm_and_a_repeated_word_does_not() {
+        on_bench(|| {
+            let mut safe = armed::<LEASE_US>();
+            for n in 1..=20u64 {
+                set(Link::Lease, 1 << 4 | (n as u32 % 15 + 1));
+                tick::<LEASE_US>(15_000 + 5_000 * n);
+                assert_eq!(state(), (State::Armed, 1));
+                safe.service();
+            }
+            for n in 1..=6 {
+                tick::<LEASE_US>(115_000 + 5_000 * n);
+                safe.service();
+            }
+            assert_eq!(record_words(), (1, Reason::Expired as u32, 145_000));
+            core::mem::forget(safe);
+        });
+    }
+
+    #[test]
+    fn a_cancel_or_another_arm_ends_the_arm_at_the_next_tick() {
+        for word in [1 << 4, 0, 2 << 4 | 1, u32::MAX] {
+            on_bench(|| {
+                let mut safe = armed::<LEASE_US>();
+                set(Link::Lease, word);
+                tick::<LEASE_US>(20_000);
+                assert_eq!(state(), (State::Blocked, 1), "{word:#x}");
+                assert_eq!(record_words(), (1, Reason::Disarm as u32, 20_000));
+                assert_eq!(driven_words(), SAFE);
+                assert_eq!(safe.service(), Phase::Blocked(Some(Reason::Disarm)));
+                core::mem::forget(safe);
+            });
+        }
+    }
+
+    /// After a trip the monitor offers a new number, and the old word, fed or not, starts
+    /// nothing. The record stays through the next offer and arm.
+    #[test]
+    fn the_next_arm_needs_a_new_request_and_keeps_the_last_record() {
+        on_bench(|| {
+            let mut safe = armed::<LEASE_US>();
+            set(Link::Lease, 1 << 4);
+            tick::<LEASE_US>(20_000);
+            let tripped = (1, Reason::Disarm as u32, 20_000);
+            let mut now = 25_000;
+            while state().0 != State::Idle {
+                set(Link::Lease, 1 << 4 | (now / 5_000 % 15 + 1) as u32);
+                tick::<LEASE_US>(now);
+                safe.service();
+                now += 5_000;
+                assert!(now < 2_000_000);
+            }
+            // At least a second after the first offer, at 5 ms.
+            assert_eq!(now - 5_000, 1_005_000);
+            for _ in 0..10 {
+                set(Link::Lease, 1 << 4 | (now / 5_000 % 15 + 1) as u32);
+                tick::<LEASE_US>(now);
+                assert_eq!(safe.service(), Phase::Offered);
+                now += 5_000;
+            }
+            assert_eq!(state(), (State::Idle, 2));
+            assert_eq!(driven_words(), SAFE);
+            assert_eq!(record_words(), tripped);
+            arm::<LEASE_US>(&mut safe, 2, now);
+            assert_eq!(record_words(), tripped);
+            // Data of the first arm.
+            assert_eq!(safe.drive(1, || unreachable!()), Err(Refused::Stale));
+            core::mem::forget(safe);
+        });
+    }
+
+    #[test]
+    fn the_copy_for_linux_is_ordered_and_repairs_stray_stores() {
+        on_bench(|| {
+            let safe = armed::<LEASE_US>();
+            // Past the deadline, at a time that needs both halves of the clock.
+            tick::<LEASE_US>(1 << 32 | 20_000);
+            let words = LINK[1..].iter().map(|&word| link(word));
+            let words: Vec<u32> = words.collect();
+            assert_eq!(words, [1 << 4 | 5, 1, Reason::Expired as u32, 20_000, 1]);
+            for word in &LINK[1..] {
+                set(*word, u32::MAX);
+            }
+            io::MIRRORED.take();
+            tick::<LEASE_US>(1 << 32 | 25_000);
+            // The next offer is due by now; the record stays.
+            assert_eq!(state(), (State::Idle, 2));
+            assert_eq!(
+                LINK[2..].iter().map(|&w| link(w)).collect::<Vec<_>>(),
+                words[1..]
+            );
+            assert_eq!(
+                io::MIRRORED.take(),
+                [
+                    Some(Link::TripArm),
+                    None,
+                    Some(Link::TripReason),
+                    Some(Link::TripAtLow),
+                    Some(Link::TripAtHigh),
+                    None,
+                    Some(Link::SafeState),
+                ]
+            );
+            core::mem::forget(safe);
+        });
+    }
+
+    #[test]
+    fn without_a_lease_the_link_page_is_not_used() {
+        on_bench(|| {
+            for word in LINK {
+                set(word, 0x5a5a_5a5a);
+            }
+            let safe = super::armed();
+            assert!(LINK.iter().all(|&word| link(word) == 0x5a5a_5a5a));
+            core::mem::forget(safe);
+        });
+    }
+
+    #[test]
+    fn a_leased_safe_moves_into_a_slot_of_its_core() {
+        static SLOT: SafeSlot<Motor, 0, 4, Leased> = SafeSlot::new();
+        on_bench(|| {
+            let safe = armed::<LEASE_US>();
+            assert!(SLOT.put(safe).is_ok());
+            assert_eq!(SLOT.try_with(|safe| safe.service()), Some(Phase::Armed));
         });
     }
 }

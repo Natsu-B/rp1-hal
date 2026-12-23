@@ -374,6 +374,23 @@ pub unsafe fn __state_word(core: u32) -> &'static AtomicU32 {
     field(core, s::STATE)
 }
 
+/// The link-page word at `offset`, for the lease of the safety outputs' monitor.
+///
+/// # Safety
+/// Only the safety monitor, for the words of `rp1_proto::safety::lease::Word`, with loads and
+/// stores only.
+#[cfg(feature = "safety")]
+#[doc(hidden)]
+#[inline(always)]
+pub unsafe fn __link_word(offset: usize) -> &'static AtomicU32 {
+    #[cfg(all(target_arch = "arm", target_os = "none"))]
+    unsafe {
+        &*((rp1_proto::LINK_START as usize + offset) as *const AtomicU32)
+    }
+    #[cfg(not(all(target_arch = "arm", target_os = "none")))]
+    word(offset)
+}
+
 #[cfg(any(test, feature = "link-wake"))]
 #[inline(always)]
 fn terminal_event(core: u32) {

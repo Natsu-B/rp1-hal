@@ -3,6 +3,8 @@
 //!
 //! Every access of the gate goes through [`Hw`]: one `gate::Io` implementation, extended by the
 //! context it carries (the monitor's health input, the owner's outputs).
+#[cfg(test)]
+extern crate std;
 use super::{Outputs, Table};
 use core::{
     mem::MaybeUninit,
@@ -313,8 +315,8 @@ impl<'a> Monitor<'a> {
 impl gate::MonitorIo for Hw<Monitor<'_>> {
     #[inline(always)]
     fn lease(&mut self) -> u32 {
-        // No lease: `Timing::lease` is 0 and the watcher reads `LOCAL_ARM` instead.
-        0
+        // Without a lease (`Timing::lease` is 0) the watcher reads `LOCAL_ARM` instead.
+        load_atomic(link_word(lease::Word::Lease))
     }
     #[inline(always)]
     fn publish(&mut self, word: lease::Word, value: u32) {
@@ -391,6 +393,43 @@ impl Hw<Monitor<'_>> {
         store(Word::TripCode, code);
         store(Word::TripReason, reason);
     }
+}
+
+#[inline(always)]
+fn link_word(word: lease::Word) -> &'static AtomicU32 {
+    unsafe { rp1_rt::status::__link_word(word.offset()) }
+}
+
+/// Copy the monitor's state and record to the link page for Linux, at the end of every tick:
+/// a stray store there lasts one period at most. The order lets `lease::read_trip` reject a
+/// record that changes under it.
+#[inline(always)]
+pub(super) fn mirror() {
+    copy(Word::TripArm, lease::Word::TripArm);
+    mirror_barrier();
+    copy(Word::TripReason, lease::Word::TripReason);
+    copy(Word::TripAtLow, lease::Word::TripAtLow);
+    copy(Word::TripAtHigh, lease::Word::TripAtHigh);
+    mirror_barrier();
+    copy(Word::SafeState, lease::Word::SafeState);
+}
+#[inline(always)]
+fn copy(from: Word, to: lease::Word) {
+    store_atomic(link_word(to), load(from));
+    #[cfg(test)]
+    MIRRORED.with_borrow_mut(|steps| steps.push(Some(to)));
+}
+#[inline(always)]
+fn mirror_barrier() {
+    rp1_proto::barrier();
+    #[cfg(test)]
+    MIRRORED.with_borrow_mut(|steps| steps.push(None));
+}
+#[cfg(test)]
+std::thread_local! {
+    /// The stores of [`mirror`] in order; `None` is a barrier.
+    pub(super) static MIRRORED: core::cell::RefCell<std::vec::Vec<Option<lease::Word>>> =
+        const { core::cell::RefCell::new(std::vec::Vec::new()) };
 }
 
 /// The code of the first core whose report the offer does not know, if the code word belongs

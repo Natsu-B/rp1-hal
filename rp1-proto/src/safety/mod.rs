@@ -1,8 +1,8 @@
 //! Safety outputs: the rules shared by RP1 and Linux (docs/protocol.md §10–§11, docs/safety.md).
 //!
-//! Unstable. rp1-hal places the gate words and the watcher's `SAFE_STATE` / `TRIP_*` words in
-//! RP1-only shared SRAM and runs them; the Linux-fed `LEASE` word is not placed or wired yet.
-//! None of these words is part of the Linux wire.
+//! Unstable. rp1-hal keeps the gate words and the watcher's `SAFE_STATE` / `TRIP_*` words in
+//! RP1-only shared SRAM and runs them. With a lease the watcher also reads `LEASE` in the link
+//! page and copies its own words there for Linux ([`lease::Word::offset`]).
 
 /// A rule that a host test switches off to show that the model catches its absence.
 #[cfg(test)]

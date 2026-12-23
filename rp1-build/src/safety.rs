@@ -418,7 +418,7 @@ pub(crate) fn generate(safety: &Safety, d: &Declaration) -> Result<Generated> {
     writeln!(
         m,
         "#[unsafe(export_name = \"__rp1_p{monitor}_SysTick\")]\n#[::rp1_rt::resident(isram)]\n\
-         unsafe extern \"C\" fn monitor() {{ unsafe {{ ::rp1_hal::safety::__monitor_tick(&TABLE) }} }}\n\
+         unsafe extern \"C\" fn monitor() {{ unsafe {{ ::rp1_hal::safety::__monitor_tick::<0>(&TABLE) }} }}\n\
          #[unsafe(export_name = \"__rp1_p{backstop}_SysTick\")]\n#[::rp1_rt::resident(isram)]\n\
          unsafe extern \"C\" fn backstop() {{ unsafe {{ ::rp1_hal::safety::__backstop_tick(&TABLE) }} }}\n\
          /// Every terminal state of a core forces the outputs (`rp1_rt::status`).\n\
@@ -859,7 +859,7 @@ mod tests {
             "::rp1_rt::__safety_declared!();",
             "#[::rp1_rt::resident(shared)]\nstatic OUTPUTS: ::rp1_hal::safety::Rows<2> = ::rp1_hal::safety::Rows([::rp1_hal::safety::SafePin { gpio: 12, funcsel: 0, safe_high: false, pad: 0x63 }, ",
             "#[::rp1_rt::resident(shared)]\npub(crate) static TABLE: ::rp1_hal::safety::Table = unsafe { ::rp1_hal::safety::Table::__new(\n::rp1_hal::safety::Pins { enable: ::rp1_hal::safety::SafePin { gpio: 6, funcsel: 5, safe_high: false, pad: 0x56 }, outputs: &OUTPUTS.0 },\n5000, 20000, 60000, 1, false) };",
-            "#[unsafe(export_name = \"__rp1_p0_SysTick\")]\n#[::rp1_rt::resident(isram)]\nunsafe extern \"C\" fn monitor() { unsafe { ::rp1_hal::safety::__monitor_tick(&TABLE) } }",
+            "#[unsafe(export_name = \"__rp1_p0_SysTick\")]\n#[::rp1_rt::resident(isram)]\nunsafe extern \"C\" fn monitor() { unsafe { ::rp1_hal::safety::__monitor_tick::<0>(&TABLE) } }",
             "#[unsafe(export_name = \"__rp1_p1_SysTick\")]\n#[::rp1_rt::resident(isram)]\nunsafe extern \"C\" fn backstop() { unsafe { ::rp1_hal::safety::__backstop_tick(&TABLE) } }",
             "#[unsafe(no_mangle)]\n#[::rp1_rt::resident]\nfn __rp1_safety_end(",
             "pub fn gpio12<I0>(self, channel: ::rp1_hal::pwm::Channel<0, 0, ::rp1_hal::pwm::Disabled, I0>, config: ::rp1_hal::pwm::Config) -> ::core::result::Result<Gpio7Stage<I0>, ::rp1_hal::safety::SetupError>",

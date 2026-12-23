@@ -1,0 +1,17 @@
+error[E0599]: no method named `arm_local` found for mutable reference `&mut Safe<GpioOutput<7, true>, Leased>` in the current scope
+ --> tests/ui_safety/arming_modes_do_not_mix.rs:8:10
+  |
+8 |     safe.arm_local();
+  |          ^^^^^^^^^ method not found in `&mut Safe<GpioOutput<7, true>, Leased>`
+
+error[E0599]: no method named `drive_local` found for mutable reference `&mut Safe<GpioOutput<7, true>, Leased>` in the current scope
+ --> tests/ui_safety/arming_modes_do_not_mix.rs:9:18
+  |
+9 |     let _ = safe.drive_local(|| PinState::High);
+  |                  ^^^^^^^^^^^ method not found in `&mut Safe<GpioOutput<7, true>, Leased>`
+
+error[E0599]: no method named `drive` found for mutable reference `&mut Safe<GpioOutput<7, true>>` in the current scope
+  --> tests/ui_safety/arming_modes_do_not_mix.rs:13:18
+   |
+13 |     let _ = safe.drive(1, || PinState::High);
+   |                  ^^^^^ method not found in `&mut Safe<GpioOutput<7, true>>`

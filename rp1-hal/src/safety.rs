@@ -1,4 +1,5 @@
-//! Safety outputs without a lease (design §5; `docs/safety.md`).
+//! Safety outputs, armed by their owner core or by Linux under a lease (design §5;
+//! `docs/safety.md`).
 //!
 //! A product that declares `[package.metadata.rp1.safety]` names an enable pin (EN) and its
 //! outputs, each with a safe level and a pad. The generated `rp1::safety` owns these pins: no
@@ -16,6 +17,10 @@
 //! - every end of a core (stop, panic, fault) forces the pins (`rp1_rt::status`).
 //!
 //! Without the declaration nothing of this is in the image.
+//!
+//! With `lease_ms`, Linux asks for each arm and must feed it: the monitor reads the `LEASE` word
+//! and forces the pins once the last feed it saw is older than the lease. It never arms again
+//! by itself. The `Safe` is then a [`Safe`]`<_, `[`Leased`]`>`.
 //!
 //! One PWM output (declared `{ gpio = 12, kind = "pwm", safe = "low" }`) and its EN, driven
 //! every millisecond; asking for a new arm after a trip is this loop's policy:
@@ -110,10 +115,10 @@ impl Table {
             thread_progress,
         }
     }
-    fn timing(&self) -> lease::Timing {
+    fn timing(&self, lease_us: u32) -> lease::Timing {
         lease::Timing {
             period: u64::from(self.period_us),
-            lease: 0,
+            lease: u64::from(lease_us),
             prepare: u64::from(self.prepare_us),
             offer_gap: lease::Timing::OFFER_GAP,
         }
@@ -313,7 +318,7 @@ impl Setup {
     /// # Safety
     /// Generated code only, with every declared output.
     #[doc(hidden)]
-    pub unsafe fn __finish<T: Outputs>(self, outputs: T) -> Safe<T> {
+    pub unsafe fn __finish<T: Outputs, A: Arming>(self, outputs: T) -> Safe<T, A> {
         let mut safe = Safe {
             owner: gate::Owner::new(SESSION),
             outputs,
@@ -327,8 +332,30 @@ impl Setup {
     }
 }
 
-/// Without a lease there is no Linux session: every command is local.
+/// The gate's tag of a command names only the arm: an arm number is offered once per boot.
 const SESSION: u32 = 0;
+
+mod sealed {
+    pub trait Sealed {}
+}
+/// Who arms a [`Safe`]: [`Local`] or [`Leased`].
+pub trait Arming: sealed::Sealed {
+    #[doc(hidden)]
+    const LEASED: bool;
+}
+/// The owner asks for each arm itself ([`Safe::arm_local`]).
+pub enum Local {}
+/// Linux asks for each arm and keeps it by feeding its lease (`lease_ms`). Every command names
+/// the arm it was computed for ([`Safe::drive`]).
+pub enum Leased {}
+impl sealed::Sealed for Local {}
+impl sealed::Sealed for Leased {}
+impl Arming for Local {
+    const LEASED: bool = false;
+}
+impl Arming for Leased {
+    const LEASED: bool = true;
+}
 
 /// What the owner sees at [`Safe::service`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -338,13 +365,15 @@ pub enum Phase {
     /// `platform::prepare`). Nothing is offered or released; the owner's `Safe` forced the pins
     /// when it was created.
     Off,
-    /// An arm is offered: [`Safe::arm_local`] asks for it.
+    /// An arm is offered: [`Safe::arm_local`] asks for it. With a lease, the monitor waits for
+    /// Linux to ask.
     Offered,
-    /// This owner asked for the offered arm; the monitor takes it at its next tick.
+    /// This owner asked for the offered arm; the monitor takes it at its next tick. Not used
+    /// with a lease.
     Requested,
     /// The monitor asks this owner to prepare: IDLE, then the settle.
     Preparing,
-    /// Released: [`Safe::drive_local`] applies commands.
+    /// Released: [`Safe::drive_local`] ([`Safe::drive`] with a lease) applies commands.
     Armed,
     /// Forced safe; why, if the record is complete. A new offer follows once every condition
     /// holds, at least 1 s after the last one. Before `platform::prepare` moves clk_sys to
@@ -355,15 +384,15 @@ pub enum Phase {
     Exhausted,
 }
 
-/// Why [`Safe::drive_local`] did not apply the command.
+/// Why [`Safe::drive_local`] or [`Safe::drive`] did not apply the command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Refused {
     /// No arm is released, or it changed while the command was computed.
     NotArmed,
-    /// The arm released is not the one this owner asked for.
+    /// The arm released is not the one this owner asked for, or not the one the command names.
     Stale,
-    /// The arm this owner asked for ended in a trip.
+    /// The arm this owner asked for (with a lease: last served) ended in a trip.
     Tripped(Option<Reason>),
     /// A store of the command did not read back: this core reported a trip
     /// ([`TripCode::READ_BACK`]) and forced every declared pin. The other outputs took their
@@ -377,40 +406,37 @@ pub enum Refused {
 /// drives (thread or one interrupt: [`SafeSlot`]). Dropping it reports a trip
 /// ([`TripCode::DROPPED`]); forgetting it stops its beat, and the monitor forces the pins once
 /// the progress deadline passes.
-pub struct Safe<T: Outputs> {
+///
+/// `A` follows the declaration: [`Leased`] with `lease_ms`, else [`Local`]. A [`Leased`] `Safe`
+/// has neither `arm_local` nor `drive_local`, so no command escapes the check of its arm.
+pub struct Safe<T: Outputs, A: Arming = Local> {
     owner: gate::Owner,
     outputs: T,
     table: &'static Table,
-    /// The arm this owner asked for ([`Self::arm_local`]).
+    /// The arm this owner asked for ([`Safe::arm_local`]); with a lease, the last one it saw
+    /// being prepared or released.
     requested: u32,
     beats: u32,
-    _local: PhantomData<*mut ()>,
+    _local: PhantomData<(*mut (), A)>,
 }
-impl<T: Outputs> Safe<T> {
+impl<T: Outputs, A: Arming> Safe<T, A> {
     /// The progress beat and the preparation step: when the monitor asks for an arm, IDLE, then
     /// `PREPARED` once the outputs settled.
     pub fn service(&mut self) -> Phase {
         self.beat();
         let mut hw = Hw(Owned::new(&mut self.outputs, self.table));
         self.owner.service(&mut hw);
-        self.phase()
-    }
-
-    /// Ask for the arm the monitor offers, if it offers one this owner has not asked for.
-    pub fn arm_local(&mut self) {
         let state = self.state();
-        if state.state == State::Idle && state.arm != self.requested {
-            io::store(Word::LocalArm, state.arm);
+        if A::LEASED && matches!(state.state, State::Preparing | State::Armed) {
             self.requested = state.arm;
         }
+        self.phase(state)
     }
 
-    /// Apply the command `f` computes, only while the arm this owner asked for is released;
-    /// `PERMIT` is read again after `f` (design §5.3).
-    pub fn drive_local(&mut self, f: impl FnOnce() -> T::Command) -> Result<(), Refused> {
+    fn drive_arm(&mut self, arm: u32, f: impl FnOnce() -> T::Command) -> Result<(), Refused> {
         let tag = gate::Tag {
             generation: SESSION,
-            arm: self.requested,
+            arm,
         };
         let mut hw = Hw(Owned::new(&mut self.outputs, self.table));
         let driven = self.owner.drive(&mut hw, tag, f);
@@ -443,8 +469,7 @@ impl<T: Outputs> Safe<T> {
         io::store(Word::Progress, self.beats);
     }
 
-    fn phase(&self) -> Phase {
-        let state = self.state();
+    fn phase(&self, state: SafeState) -> Phase {
         match state.state {
             State::Off => Phase::Off,
             State::Idle if state.arm == self.requested => Phase::Requested,
@@ -466,7 +491,31 @@ impl<T: Outputs> Safe<T> {
         }
     }
 }
-impl<T: Outputs> Drop for Safe<T> {
+impl<T: Outputs> Safe<T, Local> {
+    /// Ask for the arm the monitor offers, if it offers one this owner has not asked for.
+    pub fn arm_local(&mut self) {
+        let state = self.state();
+        if state.state == State::Idle && state.arm != self.requested {
+            io::store(Word::LocalArm, state.arm);
+            self.requested = state.arm;
+        }
+    }
+
+    /// Apply the command `f` computes, only while the arm this owner asked for is released;
+    /// `PERMIT` is read again after `f` (design §5.3).
+    pub fn drive_local(&mut self, f: impl FnOnce() -> T::Command) -> Result<(), Refused> {
+        self.drive_arm(self.requested, f)
+    }
+}
+impl<T: Outputs> Safe<T, Leased> {
+    /// Apply the command `f` computes, only while `arm` is released. `arm` is the number Linux
+    /// sent with the data `f` uses (`rp1_linux::lease::Arm::number`): a command written under an
+    /// earlier arm is [`Refused::Stale`]. `PERMIT` is read again after `f`.
+    pub fn drive(&mut self, arm: u32, f: impl FnOnce() -> T::Command) -> Result<(), Refused> {
+        self.drive_arm(arm, f)
+    }
+}
+impl<T: Outputs, A: Arming> Drop for Safe<T, A> {
     fn drop(&mut self) {
         self.trip(TripCode::DROPPED);
     }
@@ -488,14 +537,17 @@ fn report(table: &Table, core: u8, code: u16) {
 /// A `Safe` is created on the owner core and never leaves it: [`Self::put`] and
 /// [`Self::try_with`] act only on core `CORE` (another core gets `Err` / `None`), so a slot of
 /// another core never holds one.
-pub struct SafeSlot<T: Outputs, const CORE: u8, const CEILING: u8 = 4> {
-    slot: rp1_rt::interrupt::Slot<Option<Safe<T>>, CORE, CEILING>,
+pub struct SafeSlot<T: Outputs, const CORE: u8, const CEILING: u8 = 4, A: Arming = Local> {
+    slot: rp1_rt::interrupt::Slot<Option<Safe<T, A>>, CORE, CEILING>,
 }
 // SAFETY: the inner Slot serializes the contexts of core CORE; a `Safe` only ever exists on
 // its owner core (created there from the !Send token, moved only through this slot, which
 // admits only core CORE).
-unsafe impl<T: Outputs, const CORE: u8, const CEILING: u8> Sync for SafeSlot<T, CORE, CEILING> {}
-impl<T: Outputs, const CORE: u8, const CEILING: u8> SafeSlot<T, CORE, CEILING> {
+unsafe impl<T: Outputs, const CORE: u8, const CEILING: u8, A: Arming> Sync
+    for SafeSlot<T, CORE, CEILING, A>
+{
+}
+impl<T: Outputs, const CORE: u8, const CEILING: u8, A: Arming> SafeSlot<T, CORE, CEILING, A> {
     pub const fn new() -> Self {
         Self {
             slot: rp1_rt::interrupt::Slot::new(None),
@@ -503,7 +555,7 @@ impl<T: Outputs, const CORE: u8, const CEILING: u8> SafeSlot<T, CORE, CEILING> {
     }
     /// Move `safe` in. `Err(safe)` on another core, while the slot is borrowed, or when it
     /// already holds one.
-    pub fn put(&self, safe: Safe<T>) -> Result<(), Safe<T>> {
+    pub fn put(&self, safe: Safe<T, A>) -> Result<(), Safe<T, A>> {
         let mut safe = Some(safe);
         let _ = self.slot.try_with(|slot| {
             if slot.is_none() {
@@ -513,11 +565,13 @@ impl<T: Outputs, const CORE: u8, const CEILING: u8> SafeSlot<T, CORE, CEILING> {
         safe.map_or(Ok(()), Err)
     }
     /// Run `f` on the `Safe`; `None` on another core, when nested, or when the slot is empty.
-    pub fn try_with<R>(&self, f: impl FnOnce(&mut Safe<T>) -> R) -> Option<R> {
+    pub fn try_with<R>(&self, f: impl FnOnce(&mut Safe<T, A>) -> R) -> Option<R> {
         self.slot.try_with(|slot| slot.as_mut().map(f)).flatten()
     }
 }
-impl<T: Outputs, const CORE: u8, const CEILING: u8> Default for SafeSlot<T, CORE, CEILING> {
+impl<T: Outputs, const CORE: u8, const CEILING: u8, A: Arming> Default
+    for SafeSlot<T, CORE, CEILING, A>
+{
     fn default() -> Self {
         Self::new()
     }
@@ -619,11 +673,12 @@ fn read_trip() -> Option<Trip> {
 /// The monitor core's SysTick, from its generated handler.
 ///
 /// # Safety
-/// Only the monitor core's SysTick, after [`__start_monitor`], with the image's table.
+/// Only the monitor core's SysTick, after [`__start_monitor`], with the image's table and its
+/// declared lease in µs (0: none).
 #[doc(hidden)]
 #[inline(always)]
-pub unsafe fn __monitor_tick(table: &'static Table) {
-    unsafe { monitor_tick(table, |hw| hw) }
+pub unsafe fn __monitor_tick<const LEASE_US: u32>(table: &'static Table) {
+    unsafe { monitor_tick::<LEASE_US, _>(table, |hw| hw) }
 }
 
 /// The monitor's tick with its gate access `io`, which `with_io` makes from the monitor's own.
@@ -631,7 +686,7 @@ pub unsafe fn __monitor_tick(table: &'static Table) {
 /// # Safety
 /// As [`__monitor_tick`].
 #[inline(always)]
-unsafe fn monitor_tick<H: gate::MonitorIo>(
+unsafe fn monitor_tick<const LEASE_US: u32, H: gate::MonitorIo>(
     table: &'static Table,
     with_io: impl FnOnce(Hw<Monitor<'static>>) -> H,
 ) {
@@ -641,11 +696,14 @@ unsafe fn monitor_tick<H: gate::MonitorIo>(
     let mut io = with_io(Hw(Monitor::new(table, armed, &mut state.progress)));
     gate::monitor_tick(
         &mut state.watcher,
-        &table.timing(),
+        &table.timing(LEASE_US),
         &mut io,
         &table.pins,
         now,
     );
+    if LEASE_US != 0 {
+        io::mirror();
+    }
 }
 
 /// The backstop core's SysTick, from its generated handler.

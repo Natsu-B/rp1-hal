@@ -20,6 +20,9 @@ pub trait Probe {
     fn masked(&mut self);
     /// Before PRIMASK is restored.
     fn unmasking(&mut self);
+    /// After the load of `LEASE` (only with a lease).
+    #[inline(always)]
+    fn lease(&mut self, _word: u32) {}
 }
 
 /// The monitor's gate access with `probe` told of each access.
@@ -73,7 +76,9 @@ impl<P: Probe> gate::Io for Probed<'_, P> {
 impl<P: Probe> gate::MonitorIo for Probed<'_, P> {
     #[inline(always)]
     fn lease(&mut self) -> u32 {
-        self.hw.lease()
+        let word = self.hw.lease();
+        self.probe.lease(word);
+        word
     }
     #[inline(always)]
     fn publish(&mut self, word: lease::Word, value: u32) {
@@ -91,8 +96,8 @@ impl<P: Probe> gate::MonitorIo for Probed<'_, P> {
 /// As [`__monitor_tick`](super::__monitor_tick): only the monitor core's SysTick, after
 /// [`__start_monitor`](super::__start_monitor), with the image's table.
 #[inline(always)]
-pub unsafe fn monitor_tick(table: &'static Table, probe: &mut impl Probe) {
-    unsafe { super::monitor_tick(table, |hw| Probed { hw, probe }) }
+pub unsafe fn monitor_tick<const LEASE_US: u32>(table: &'static Table, probe: &mut impl Probe) {
+    unsafe { super::monitor_tick::<LEASE_US, _>(table, |hw| Probed { hw, probe }) }
 }
 
 /// FORCE from the calling context, for measuring W.

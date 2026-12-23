@@ -4,7 +4,7 @@ error[E0616]: field `outputs` of struct `Safe` is private
 5 |     &mut safe.outputs
   |               ^^^^^^^ private field
 
-error[E0599]: no method named `into_inner` found for struct `Safe<T>` in the current scope
+error[E0599]: no method named `into_inner` found for struct `Safe<T, A>` in the current scope
  --> tests/ui_safety/safe_does_not_lend_outputs.rs:9:10
   |
 9 |     safe.into_inner()
