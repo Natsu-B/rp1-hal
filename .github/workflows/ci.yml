@@ -155,6 +155,8 @@ jobs:
           - { package: safe-outputs, name: end-monitor-panic, features: --features end-monitor-panic, hot_exits: '2' }
           - { package: safe-outputs, name: end-monitor-fault, features: --features end-monitor-fault, hot_exits: '2' }
           - { package: safe-outputs-early }
+          - { package: lease-lab, stack: '1' }
+          - { package: lease-lab, name: control, features: --features control, stack: '1' }
           - { package: edge-observer }
           - { package: gpio-link-scan }
           - { package: gpio-link-scan, name: edges, features: --features edges, stack: '1' }
@@ -293,7 +295,7 @@ jobs:
         if: matrix.package == 's1a-premises'
         run: python3 lab/s1a-premises/check-roles.py target/thumbv7m-none-eabi/release/s1a-premises
       - name: Check the safety outputs' placement
-        if: matrix.package == 'safe-outputs' || matrix.package == 'safe-outputs-early' || (matrix.package == 'servo-skeleton' && (matrix.name == 'safety' || matrix.name == 'lease')) || (matrix.package == 'servo-observe' && matrix.features) || matrix.package == 'release-window'
+        if: matrix.package == 'safe-outputs' || matrix.package == 'safe-outputs-early' || (matrix.package == 'servo-skeleton' && (matrix.name == 'safety' || matrix.name == 'lease')) || (matrix.package == 'servo-observe' && matrix.features) || matrix.package == 'release-window' || matrix.package == 'lease-lab'
         run: python3 lab/safe-outputs/static_check.py target/thumbv7m-none-eabi/release/${{ matrix.package }} ${{ matrix.package == 'safe-outputs' && '--lab' || '' }}
       - name: Inspect the configurable-fault startup priority
         if: matrix.package == 'irq-priority'

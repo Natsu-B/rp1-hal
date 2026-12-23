@@ -49,6 +49,7 @@ RESIDENT_DATA = {
     "safe_outputs::probe::STATS": ".shared",
     "safe_outputs::probe::DUE": ".bss",
     "safe_outputs::probe::ENTRY": ".bss",
+    "lease_lab::probe::TICKS": ".bss",
 }
 FIXED_FLOOR = "__rp1_fixed_scratch_floor"
 # ISRAM and DSRAM, the memory of each core.

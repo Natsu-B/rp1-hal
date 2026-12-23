@@ -60,15 +60,16 @@ pub const SYSTICK_VECTOR: usize = 15;
 const TABLE: &str = "::rp1::safety::TABLE";
 const OUTPUTS: &str = "::rp1::safety::OUTPUTS";
 /// The other statics the handlers may address, and their sections: the gate's words, each core's
-/// monitor and backstop state, and the statics of `lab/safe-outputs`, which its handlers write
-/// through rp1-hal's `test-hooks` (no product handler runs application code).
-const RESIDENT: [(&str, &str); 6] = [
+/// monitor and backstop state, and the statics of `lab/safe-outputs` and `lab/lease`, which their
+/// handlers write through rp1-hal's `test-hooks` (no product handler runs application code).
+const RESIDENT: [(&str, &str); 7] = [
     ("rp1_hal::safety::io::WORDS", ".shared"),
     ("rp1_hal::safety::io::MONITOR", ".bss"),
     ("rp1_hal::safety::io::BACKSTOP", ".bss"),
     ("safe_outputs::probe::STATS", ".shared"),
     ("safe_outputs::probe::DUE", ".bss"),
     ("safe_outputs::probe::ENTRY", ".bss"),
+    ("lease_lab::probe::TICKS", ".bss"),
 ];
 
 /// A function: `start..end` and its name. Also a static or a section.
