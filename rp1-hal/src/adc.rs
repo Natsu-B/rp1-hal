@@ -176,13 +176,13 @@ impl<I> Parts<I> {
 
         let mut io = Mmio;
         let timer = Timer::new();
-        let start = timer.now_32();
+        let start = timer.now_32().ticks();
         io.write(RESETS_CLR0, RESET_BIT);
         io.write(INTE, 0);
         io.write(INTF, 0);
         io.write(CS, CS_POWERED | CS_ERR_STICKY);
         while !ready(io.read(CS)) {
-            if (timer.now_32() - start).ticks() > TIMEOUT.ticks() {
+            if timer.now_32().ticks().wrapping_sub(start) > TIMEOUT.ticks() {
                 return Err(crate::InitError::recovering(Error::Timeout, self));
             }
         }
