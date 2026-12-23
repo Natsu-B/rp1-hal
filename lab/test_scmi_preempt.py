@@ -1008,8 +1008,9 @@ class Overlay(unittest.TestCase):
         s.rate_set()
         s.rate_set()
         self.assertEqual(world.rate, 6_250_000)  # 25 MHz, then one of the others
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
             outcome = s.restore()
+        self.assertIn("SCMI_PREEMPT_BIND_WAIT cycles=3 ", out.getvalue())
         self.assertTrue(outcome["ok"], outcome)
         self.assertEqual(world.rate, 50_000_000)
         self.assertFalse(world.live_node)
@@ -1033,6 +1034,38 @@ class Overlay(unittest.TestCase):
             collect.BIND_TIMEOUT = saved
         self.assertEqual(world.rate, 25_000_000)  # the rate matched; the cycle failed anyway
         self.assertFalse(world.live_node)
+
+    def test_driver_link_before_the_rate(self):
+        """The driver core links the driver before the probe sets the assigned rate and registers
+        the regulator: the cycle must wait for the regulator, not read the rate at the link."""
+        world = World()
+        world.running = False
+        s = self.stimuli(world)
+        with tempfile.TemporaryDirectory() as tmp:
+            system = collect.System()
+            system.DEVICES = Path(tmp)
+            node = system.DEVICES / collect.RATE_NODE
+            old, polls = world.rate, []
+
+            def apply(data):
+                node.mkdir()
+                (node / "driver").mkdir()  # linked; the rate is still the old one
+                return "applied"
+
+            def bound():
+                polls.append(system.bound())
+                if len(polls) == 1:
+                    self.assertEqual(world.rate, old)
+                    world.rate = 25_000_000
+                    (node / "regulator").mkdir()  # the class directory alone is no regulator
+                elif len(polls) == 2:
+                    (node / "regulator/regulator.7").mkdir()
+                return polls[-1]
+            s.system.overlay_apply, s.system.bound = apply, bound
+            s.rate_set()
+        self.assertEqual(polls, [False, False, True])
+        self.assertEqual(world.rate, 25_000_000)
+        self.assertEqual(len(s.bind_waits), 1)
 
     def test_node_left_in_live_tree(self):
         world = World()

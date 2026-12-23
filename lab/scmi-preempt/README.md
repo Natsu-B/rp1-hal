@@ -74,8 +74,13 @@ spends beyond its quiet length stays in the sample.
 
 - `config`: before the stage, no other process may have the tty open and the uart clock's prepare
   and enable counts must be 0.
-- `rate-set`: before each cycle the same counts of i2s must be 0; the overlay's driver must bind
-  within 2 s (a timeout fails the cycle even when the rate already matches); after removal the node
+- `rate-set`: before each cycle the same counts of i2s must be 0; the probe of the overlay's
+  node must register its regulator within 2 s (a timeout fails the cycle even when the rate already
+  matches), and the first rate read after that must be the wanted one. The node's `driver` link is
+  not enough: the driver core makes it before the probe sets the assigned rate (HW, 2026-12-23,
+  1 boot: the link was seen before the RATE_SET reply in 227 of 300 cycles, the regulator in none;
+  2 further boots: no old rate read in 961 cycles each, longest wait 2.4 ms).
+  `SCMI_PREEMPT_BIND_WAIT` prints the number of cycles and the longest wait. After removal the node
   must leave the live device tree. The rate before the first cycle is restored and read back at
   the end; that needs `rate-<hz>.dtbo` for it. `rate-50000000.dts` is that file for the rate seen
   on hardware (HW 2026-12: 50 MHz); any other initial rate is refused before measuring. Kernel log

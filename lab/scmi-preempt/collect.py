@@ -286,6 +286,7 @@ class System:
     CLK = Path("/sys/kernel/debug/clk")
     OVERLAYS = Path("/sys/kernel/config/device-tree/overlays")
     LIVE_DT = Path("/sys/firmware/devicetree/base")
+    DEVICES = Path("/sys/bus/platform/devices")
 
     def __init__(self, dtbo_dir=None):
         self.dtbo_dir = dtbo_dir
@@ -328,7 +329,9 @@ class System:
         (self.OVERLAYS / RATE_NODE).rmdir()
 
     def bound(self):
-        return Path(f"/sys/bus/platform/devices/{RATE_NODE}/driver").exists()
+        """The probe registered its regulator, which it does after the assigned rate is set. The
+        `driver` link is no proof: the driver core makes it before it calls the probe."""
+        return any((self.DEVICES / RATE_NODE / "regulator").glob("regulator.*"))
 
     def live(self):
         return (self.LIVE_DT / RATE_NODE).exists()
@@ -377,6 +380,7 @@ class Stimuli:
         self.cycles = 0
         self.initial_rate = self.current = None
         self.kernel_from = None
+        self.bind_waits = []
 
     def rate_get(self, clock):
         self.system.clk_rate(clock)
@@ -400,9 +404,12 @@ class Stimuli:
             raise RuntimeError(f"i2s has a consumer: prepare/enable {counts}")
         status = self.system.overlay_apply(self.system.dtbo(hz))
         try:
-            # regulator-fixed probes asynchronously and the assigned rate is set before the
-            # driver binds; the binding says the probe is over (no SCMI message), then read.
-            if not wait_until(self.system.bound, BIND_TIMEOUT):
+            # regulator-fixed probes asynchronously. Its regulator exists only after the assigned
+            # rate is set; wait for it (no SCMI message), then read.
+            start = time.monotonic()
+            bound = wait_until(self.system.bound, BIND_TIMEOUT)
+            self.bind_waits.append(time.monotonic() - start)
+            if not bound:
                 raise RuntimeError(f"{RATE_NODE} did not bind within {BIND_TIMEOUT} s (status={status})")
             now = self.system.clk_rate("i2s")
             if status != "applied" or now != hz:
@@ -438,6 +445,9 @@ class Stimuli:
                 outcome["restored"] = self.system.clk_rate("i2s")
             except Exception:
                 pass
+        waits = self.bind_waits
+        print(f"SCMI_PREEMPT_BIND_WAIT cycles={len(waits)} max_ms={max(waits, default=0) * 1000:.1f} "
+              f"timeout_ms={BIND_TIMEOUT * 1000:.0f}", flush=True)
         lines = [text for seq, text in self.system.kmsg() if seq > self.kernel_from]
         outcome["kernel"] = {key: sum(bool(p.search(line)) for line in lines) for key, p in KERNEL_PATTERNS.items()}
         outcome["kernel_lines"] = [line for line in lines if any(p.search(line) for p in KERNEL_PATTERNS.values())]
