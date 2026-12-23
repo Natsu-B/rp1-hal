@@ -15,6 +15,7 @@ BCM2712 上の Linux との AMP 連携と、RP1 ファームを載せる BCM2712
 - ビルドと宣言: [docs/build.md](docs/build.md)、[docs/declaration-and-note.md](docs/declaration-and-note.md)
 - STATIC · 共有メモリの形式は独自で、OpenAMP / rpmsg とは相互運用しません（[比較](docs/design.md#61-rp1-proto-と-openamprpmsg-の比較)）。
 - STATIC · `examples/dual-core` は proc1 で `ping` RPC を処理します。Linux から `linux-ping [rounds]` で呼び出します。
+- STATIC · [C 言語用のクライアント（英語）](docs/c-client.md): `uint32_t` の RPC を Linux の C プログラムから呼び出します。
 - ドライバ: [I2C](docs/i2c.md)、[ADC](docs/adc.md)、[SPI](docs/spi.md)
 
 根拠の区分: **HW** = 実機で観測、**STATIC** = ホスト試験・ビルド・ELF 検査、**未検証** = どちらでも確かめていない。
@@ -35,6 +36,7 @@ It also covers AMP with Linux on the BCM2712, and a BCM2712 third-stage loader (
 - [API stability at 1.0](docs/stability.md)
 - STATIC · The shared-memory protocol is its own and does not interoperate with OpenAMP or rpmsg ([comparison](docs/design.md#61-rp1-proto-と-openamprpmsg-の比較)).
 - STATIC · `examples/dual-core` serves a named `ping` RPC on proc1. Call it from Linux with `linux-ping [rounds]`.
+- STATIC · [C client](docs/c-client.md): call `uint32_t` RPCs from a C program on Linux.
 - Drivers: [I2C](docs/i2c.md), [ADC](docs/adc.md), [SPI](docs/spi.md)
 
 Evidence: **HW** = observed on hardware, **STATIC** = host tests, builds and ELF checks, **unverified** = neither.

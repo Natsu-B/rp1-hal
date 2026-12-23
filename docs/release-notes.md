@@ -38,6 +38,9 @@ STATIC
   - Lab images declare the LAB window (0x3ec0, 64 B). The loader clears it before RP1 starts,
     and Linux reaches its words with `lab-word`.
 
+- **STATIC.** New crate `rp1-capi`: a [C client](c-client.md) (`rp1.h`, `librp1`) that calls
+  named `uint32_t` RPCs from Linux. It is not covered by the stability promise yet. Host tests.
+
 - **STATIC.** A UART IRQ flush reads BUSY once more at expiry and succeeds
   if the last stop bit has left the wire. Host test.
 

@@ -16,9 +16,16 @@ a wildcard arm when matching them and treat unfamiliar failures as errors.
 
 - Any item whose name starts with `__`, any `#[doc(hidden)]` item, and the
   generated bridge between `rp1-macros`, `rp1-build`, `rp1-rt` and `rp1-hal`.
+- The Rust items of `rp1-capi`.
 - The library APIs of `rp1-build`, `rp1-dt`, `rp1-regdb` and `cargo-rp1`, and
   `rp1-pac` internals beyond register access.
 - Anything behind `test-hooks` and everything under `lab/`.
+
+## C ABI
+
+**DOC.** `rp1-capi` is not covered yet. The functions, types and `RP1_E_*` values of
+[rp1.h](c-client.md) may change until the first release that ships a versioned shared library.
+The text of `rp1_last_error` is never covered.
 
 ## Wire and toolchain
 
