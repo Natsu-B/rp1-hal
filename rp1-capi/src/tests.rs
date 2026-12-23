@@ -34,7 +34,9 @@ fn open_and_close_take_null() {
 
 #[test]
 fn client_open_checks_its_arguments() {
-    let mut opened = null_mut();
+    // Never dereferenced; a refused call leaves it in place.
+    let before = std::ptr::dangling_mut::<RpcClient>();
+    let mut opened = before;
     let out = &raw mut opened;
     let check = |name: *const c_char, request, reply, out, expected, text| {
         // The arguments are checked before the handle.
@@ -62,7 +64,7 @@ fn client_open_checks_its_arguments() {
     check(ping, other, word, out, RP1_E_UNSUPPORTED, &text);
     let text = unsupported("reply");
     check(ping, word, other, out, RP1_E_UNSUPPORTED, &text);
-    assert!(opened.is_null());
+    assert_eq!(opened, before);
 }
 
 #[test]
@@ -88,26 +90,31 @@ fn client_call_checks_its_buffers() {
 }
 
 #[test]
-fn another_thread_is_refused_before_the_object_is_touched() {
+fn another_thread_is_refused() {
     let mut rp1 = handle::hollow::<Connection>();
     let mut client = handle::hollow::<RpcClient>();
     let (rp1, client) = (rp1.as_mut_ptr() as usize, client.as_mut_ptr() as usize);
     let calls = move || {
         let (rp1, client) = (rp1 as *mut Connection, client as *mut RpcClient);
-        let (mut opened, mut word) = (null_mut(), 0u32);
-        let word: *mut c_void = (&raw mut word).cast();
+        let before = std::ptr::dangling_mut::<RpcClient>();
+        let (mut opened, request, mut reply) = (before, 7u32, 9u32);
+        let input: *const c_void = (&raw const request).cast();
+        let output: *mut c_void = (&raw mut reply).cast();
+        let ping = c"ping".as_ptr();
+        let wrong = |code| {
+            let text = "the handle belongs to the thread that opened the connection";
+            refused(code, RP1_E_WRONG_THREAD, text);
+            // The next call has to set the text again.
+            assert_eq!(unsafe { rp1_open(null_mut()) }, RP1_E_INVALID);
+        };
         unsafe {
-            for code in [
-                rp1_wait_ready(rp1, u64::MAX),
-                rp1_client_open(rp1, c"ping".as_ptr(), &WORD, &WORD, &mut opened),
-                rp1_close(rp1),
-                rp1_client_call(client, word, 4, word, 4, u64::MAX),
-                rp1_client_close(client),
-            ] {
-                let text = "the handle belongs to the thread that opened the connection";
-                refused(code, RP1_E_WRONG_THREAD, text);
-            }
+            wrong(rp1_wait_ready(rp1, u64::MAX));
+            wrong(rp1_client_open(rp1, ping, &WORD, &WORD, &mut opened));
+            wrong(rp1_close(rp1));
+            wrong(rp1_client_call(client, input, 4, output, 4, u64::MAX));
+            wrong(rp1_client_close(client));
         }
+        assert_eq!((opened, reply), (before, 9));
     };
     std::thread::spawn(calls).join().unwrap();
 }

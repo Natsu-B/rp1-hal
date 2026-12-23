@@ -18,6 +18,10 @@ fn libraries() -> PathBuf {
 /// Run `command` at the repository root with `librp1` from this build and the program in `out`.
 fn build(command: &str, out: &Path) {
     let libraries = libraries();
+    if command.contains("-lrp1") {
+        // The linker would silently take the archive instead.
+        assert!(libraries.join("librp1.so").exists());
+    }
     let mut args = command.split_whitespace().map(|arg| match arg {
         "ping" => out.to_str().unwrap().to_owned(),
         arg => arg.replace("target/release", libraries.to_str().unwrap()),
