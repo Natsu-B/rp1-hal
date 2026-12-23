@@ -44,17 +44,26 @@ impl Publisher {
         Ok(rang)
     }
 
+    /// Finish the notification of a former reader. It may have committed the seq without
+    /// ringing, and the writer can have refilled the ring and slept again under the spent
+    /// ticket, so test it with the ring full too. Publish a new credit only for free slots.
     pub(crate) fn reopen<T: Message>(
         &mut self,
         ring: &shm::RingRx<T>,
+        depth: u32,
         link: &Mapping,
     ) -> Result<()> {
         if self.ticket.needs_recovery_kick()? {
             self.doorbell.ring_flushed();
-            Ok(())
-        } else {
-            self.publish(ring, link).map(|_| ())
+        } else if ring.available() < depth {
+            self.publish(ring, link)?;
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ticket(&mut self) -> &mut link_wake::Publisher {
+        &mut self.ticket
     }
 }
 

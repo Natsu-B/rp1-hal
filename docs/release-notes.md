@@ -12,6 +12,12 @@ STATIC
   operation with the hook folded in is still not walked. Host tests with saved images; no
   hardware run.
 
+- **STATIC.** Opening an IRQ ring, channel or ticketed RPC in `rp1-linux` now rings RP1 whenever the
+  former client left a spent, unacknowledged ticket, also if the Linux → RP1 ring is empty or the
+  RP1 → Linux ring is full. Before, a client that died between its seq commit and its doorbell
+  could leave RP1 asleep, and the next client's messages or credit did not wake it. The check runs
+  at open only. See [protocol.md](protocol.md) §3.3. Host tests; no hardware run.
+
 - **STATIC.** `cargo rp1 bundle` without `--loader` fails if the output directory already holds
   `rp1boot.img`. The old loader was left there and missing from `manifest.txt`. Host test.
 

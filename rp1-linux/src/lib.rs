@@ -525,11 +525,9 @@ impl Firmware {
             _map: map,
             session,
         };
-        if rx.inner.available() < r.depth
-            && let Some(credit) = &mut rx.credit
-        {
+        if let Some(credit) = &mut rx.credit {
             // An exclusive reopen may inherit a tail whose notification did not finish.
-            credit.reopen(&rx.inner, &rx.session.link)?;
+            credit.reopen(&rx.inner, r.depth, &rx.session.link)?;
         }
         Ok(rx)
     }
@@ -599,18 +597,19 @@ impl Firmware {
                 tx.force_request(doorbell)?;
             }
         } else if let Some(publisher) = &tx.publisher {
-            // Publishing a seq for an empty ring would consume the receiver's
-            // current ticket without any work to service. Both index words: an overwrite
-            // reader can be a full 2^32 behind with equal low words.
-            if !tx.inner.all_consumed() {
-                if publisher.recover()? {
-                    tx.doorbell
-                        .as_ref()
-                        .expect("IRQ publisher owns a doorbell")
-                        .ring_flushed();
-                } else {
-                    tx.wake()?;
-                }
+            // The former writer may have committed the seq without ringing. The reader can
+            // have consumed that message and slept again under the spent ticket, so test it
+            // with the ring empty too.
+            if publisher.recover()? {
+                tx.doorbell
+                    .as_ref()
+                    .expect("IRQ publisher owns a doorbell")
+                    .ring_flushed();
+            } else if !tx.inner.all_consumed() {
+                // Publishing a seq for an empty ring would consume the receiver's
+                // current ticket without any work to service. Both index words: an overwrite
+                // reader can be a full 2^32 behind with equal low words.
+                tx.wake()?;
             }
         } else {
             tx.wake()?;
@@ -1947,6 +1946,136 @@ mod tests {
         ddr.write(shm::wake::RX_WAIT, 2);
         let _tx = writer(&r, &ddr, Some(&page));
         assert!(!rung(&page));
+    }
+
+    /// A writer that ended between its seq commit and its doorbell, after the reader had
+    /// already consumed the message and slept again under that ticket.
+    #[test]
+    fn a_new_writer_rings_for_a_spent_ticket_on_an_empty_ring() {
+        use shm::wake::{RX_ACK, RX_SEQ, RX_WAIT};
+        let r = rig(false);
+        let page = anon(0x4000);
+        let (mut rp1, ddr) = down(&r);
+        let mut tx = writer(&r, &ddr, Some(&page));
+        let words = unsafe { shm::wake::Words::rx(r.link.ptr().add(DOWN_SRAM), ddr.ptr()) };
+        let mut reader = link_wake::ring_waiter(&r.session, words).unwrap();
+
+        tx.__push_without_wake(&1).unwrap();
+        assert_eq!(rp1.pop().unwrap(), Some(1));
+        reader.arm().unwrap();
+        assert_eq!(rp1.available(), 0);
+        assert!(tx.publisher.as_mut().unwrap().publish(&r.link).unwrap());
+        drop(tx);
+        assert!(!rung(&page));
+        let arm = ddr.read(RX_WAIT);
+        let seq = || r.link.read(DOWN_SRAM + RX_SEQ);
+        assert_eq!(seq(), arm);
+
+        let open_rings = || {
+            let _tx = writer(&r, &ddr, Some(&page));
+            rung(&page)
+        };
+        // Every open rings until the reader answers, with the seq left as it was.
+        for _ in 0..2 {
+            assert!(open_rings());
+            assert_eq!(seq(), arm);
+        }
+        // The kick gets the reader a fresh ticket, which the next message spends.
+        assert!(reader.rearm_if_spent().unwrap());
+        assert_eq!(rp1.available(), 0);
+        let mut tx = writer(&r, &ddr, Some(&page));
+        assert!(!rung(&page));
+        assert_eq!(seq(), arm);
+        tx.send(&2).unwrap();
+        assert!(rung(&page));
+        drop(tx);
+
+        // An acknowledged or canceled ticket needs no kick.
+        assert!(reader.acknowledge().unwrap());
+        assert_eq!(ddr.read(RX_ACK), ddr.read(RX_WAIT));
+        assert_eq!(rp1.pop().unwrap(), Some(2));
+        assert!(!open_rings());
+        reader.cancel().unwrap();
+        assert!(!open_rings());
+    }
+
+    /// A reader that ended between its credit seq commit and its doorbell, after the writer
+    /// had already refilled the ring and slept under that ticket.
+    #[test]
+    fn a_new_reader_rings_for_a_spent_credit_ticket_on_a_full_ring() {
+        use shm::wake::{CREDIT_SEQ, CREDIT_WAIT};
+        let page = anon(0x4000);
+        let (session, _peer) =
+            session_with_caps(proto::wake::LATCHED_WAKE | proto::wake::CREDIT_WAKE);
+        let fw = firmware(
+            note([None, Some(27)], &[("back-up", 2, true)]),
+            Some(session.clone()),
+        );
+        let link = session.link.clone();
+        let region = || fw.region::<u32>("back-up").unwrap();
+        let (ctrl, depth) = (region().sram_offset as usize, region().depth);
+        let ddr = anon(65536);
+        let open = || {
+            notify::fake_doorbell::with_page(page.clone(), || {
+                fw.attach_rx::<u32>(region(), ddr.clone(), session.clone(), false)
+            })
+            .unwrap()
+        };
+        let mut rx = open();
+        let mut rp1 = unsafe {
+            shm::RingTx::<u32>::attach(
+                ddr.ptr(),
+                shm::ring_body_size(4, depth as usize).unwrap(),
+                link.ptr().add(ctrl),
+                128,
+                depth,
+                shm::Overflow::Reject,
+            )
+        }
+        .unwrap();
+        let words = unsafe { shm::wake::Words::credit(ddr.ptr(), link.ptr().add(ctrl)) };
+        let mut writer = link_wake::ring_waiter(&session, words).unwrap();
+
+        for i in 0..depth {
+            rp1.push(&i).unwrap();
+        }
+        assert_eq!(rx.inner.pop().unwrap(), Some(0));
+        rp1.push(&depth).unwrap();
+        writer.arm().unwrap();
+        assert_eq!(rp1.free(), 0);
+        let credit = rx.credit.as_mut().unwrap();
+        assert!(rx.inner.publish_credit(credit.ticket()).unwrap());
+        drop(rx);
+        assert!(!rung(&page));
+        let arm = ddr.read(CREDIT_WAIT);
+        let seq = || link.read(ctrl + CREDIT_SEQ);
+        assert_eq!(seq(), arm);
+
+        let open_rings = || {
+            let _rx = open();
+            rung(&page)
+        };
+        // Every open rings until the writer answers, with the seq left as it was.
+        for _ in 0..2 {
+            assert!(open_rings());
+            assert_eq!(seq(), arm);
+        }
+        // The kick gets the writer a fresh ticket. An open of the full ring leaves it for
+        // the next pop.
+        assert!(writer.rearm_if_spent().unwrap());
+        assert_eq!(rp1.free(), 0);
+        let mut rx = open();
+        assert!(!rung(&page));
+        assert_eq!(seq(), arm);
+        assert_eq!(rx.try_recv().unwrap(), Some(1));
+        assert!(rung(&page));
+        drop(rx);
+
+        // An acknowledged or canceled ticket needs no kick.
+        assert!(writer.acknowledge().unwrap());
+        assert!(!open_rings());
+        writer.cancel().unwrap();
+        assert!(!open_rings());
     }
 
     /// An overwrite reader a full 2^32 behind has the same low `tail` word as `head`: a new

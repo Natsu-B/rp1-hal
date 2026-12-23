@@ -337,8 +337,16 @@ Ready への参加ではドアベルを開かない。明示的な `Wait::Poll` 
    その待機側が `2^31 - 3` 回の新規 arm を行う前に完了する。通知側が停止している間は seq が
    固定され、ACK は保持値かその seq のみを採れるため、最大 2 候補を飛ばしてもこの範囲で
    arm は再利用されない。
-5. 同じ世代で通知側を引き継ぐときは、旧 writer を停止・排出する。条件がまだ ready で、
+5. 同じ世代で通知側を引き継ぐときは、旧 writer を停止・排出する。
    現在の奇数 arm に対し `seq == arm && ack != arm` なら、引継ぎ時に一度 recovery kick する。
+
+   **STATIC、ホスト試験。** Linux の端点は open のたびに、条件が ready かどうかによらずこの検査を行う
+   （TX ring はリングが空でも、credit を返す RX ring は満杯でも）。seq の commit とドアベルの間で終わった client の
+   仕事は、RP1 が既に消費・補充し、その ticket を arm して眠っていることがある。その状態では次の commit も
+   ticket が使用済みと見てドアベルを鳴らさない。kick は seq を変えない。使われていない ticket なら、
+   残った仕事（TX は未読、RX は空き）があるときだけ通常の公開を行う。前の client のドアベルが既に届いていても、
+   余分な kick は害がない: force は level で、RP1 は読み戻しで解除してからイベントを数え、使われた ticket を新しい
+   ticket に置き換えて条件を再確認する（手順 3）。余分な割り込みが 1 回増えうるだけで、メッセージは増減しない。
 
 link page の mailbox（§4.1）の `WAIT` / `SEQ` / `ACK` も同じ手順の ticket で、boot epoch に属する。
 vector owner は起動の結果をこれで Linux に知らせる。
@@ -350,7 +358,7 @@ ticket を介さない通知と注意点:
 - RPC の要求（`RPC_REPLY_WAKE` 合意時）: Linux は要求を書くたびに RP1 のドアベルを force する。RX ticket は使わない。
   締切を過ぎた `call`（zero-timeout を含む）は要求を書かず force もしない（§2.5）。待たずに要求を送るのは `post`。
 - RPC の再 open: 返信リングは 1 つの client が専有する。IRQ 待ちの直接 RPC の open は抜けた client が残した返信の arm を取り消す（`arm + 1`）。
-  未処理の要求が残っていればドアベルを force する。ticket 付きリングの再 open では、残った仕事があれば recovery kick を送る（手順 5）。
+  未処理の要求が残っていればドアベルを force する。ticket 付きリングの再 open では、使われて ACK のない ticket があれば recovery kick を送る（手順 5）。
 - 終端状態の中継: vector owner は起動後と、眠る前の各イベントで `TerminalRelay::relay`（または
   `VectorOwner::pulse_terminals`）を呼ぶ。新しい終端（panic・fault・stop）を見つけたら mailbox の ticket を公開し、
   Linux の arm がなくても vector をパルスする。パルスに失敗した終端は次の呼び出しで再び対象になる。`TerminalRelay` は
