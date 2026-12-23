@@ -106,7 +106,7 @@ const MAX_PROGRESS_MS: u32 = 335;
 /// S = P/4 must be at least 1 ms.
 const MIN_PROGRESS_MS: u32 = 4;
 /// M of design §10 that the preparation time assumes (rp1-hal `MONITOR_DELAY_BUDGET_US`).
-const MONITOR_DELAY_BUDGET_US: u32 = 1_000;
+const MONITOR_DELAY_BUDGET_US: u32 = rp1_proto::wire::MONITOR_DELAY_US;
 /// rp1-hal implements `safety::Outputs` for tuples of up to four (the design's tuple limit);
 /// every output also adds to each monitor tick's pin audit and to every FORCE.
 const MAX_OUTPUTS: usize = 4;

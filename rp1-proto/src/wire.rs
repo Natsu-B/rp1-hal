@@ -40,6 +40,10 @@ pub const CLEAR_END: usize = 0x200;
 pub const REGION_START: usize = CLEAR_END;
 pub const LINK_PAGE_BASE: usize = REGION_START;
 
+/// M: the longest time, in µs, from the monitor's SysTick becoming due to the later of its
+/// `LEASE` read and its first store of a FORCE. A budget both sides compute with.
+pub const MONITOR_DELAY_US: u32 = 1_000;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,6 +60,28 @@ mod tests {
         assert_eq!(layout(3), None);
         assert_eq!(layout(4), Some(0));
         assert_eq!(layout(0x204), Some(2));
+    }
+
+    /// The words between the mailbox and the end of the cleared range that the safety outputs use.
+    #[test]
+    fn lease_words() {
+        use crate::safety::lease::Word;
+        let words = [
+            Word::Lease,
+            Word::SafeState,
+            Word::TripArm,
+            Word::TripReason,
+            Word::TripAtLow,
+            Word::TripAtHigh,
+        ]
+        .map(Word::offset);
+        assert_eq!(words, [0x100, 0x110, 0x114, 0x118, 0x11c, 0x120]);
+        assert!(
+            words
+                .iter()
+                .all(|w| (mailbox::END..CLEAR_END).contains(w) && w % 4 == 0)
+        );
+        assert_eq!(MONITOR_DELAY_US, 1_000);
     }
 
     #[test]

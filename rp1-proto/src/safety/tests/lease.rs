@@ -123,9 +123,20 @@ fn words_round_trip() {
             state,
         };
         assert_eq!(SafeState::from_word(word.word()), Some(word));
+        assert_eq!(SafeState::decode(word.word()), Ok(word));
     }
     // A dead link reads all ones.
     assert_eq!(SafeState::from_word(u32::MAX), None);
+    assert_eq!(SafeState::decode(u32::MAX), Err(Unavailable::Down));
+    for state in 6..=15 {
+        for arm in [0, 1, ARM_MAX - 1] {
+            let word = arm << 4 | state;
+            assert_eq!(
+                SafeState::decode(word),
+                Err(Unavailable::UnknownState(word))
+            );
+        }
+    }
     let lease = LeaseWord {
         arm: ARM_MAX,
         feed: 15,
@@ -446,13 +457,17 @@ fn arm_feed_and_trip_against_a_running_watcher() {
     let lost = lease.feed(&mut Handle(&system), until);
     assert_eq!(
         lost,
-        Err(Lost(Some(SafeState {
-            arm: 2,
-            state: State::Blocked
-        })))
+        Err(Lost(Some(
+            SafeState {
+                arm: 2,
+                state: State::Blocked
+            }
+            .word()
+        )))
     );
-    let trip = read_trip(&mut Handle(&system)).unwrap();
+    let trip = read_trip(&mut Handle(&system)).unwrap().unwrap();
     assert_eq!((trip.arm, trip.reason), (2, Some(Reason::Expired)));
+    assert_eq!(trip.raw_reason, 1);
     assert!(trip.at > last + TIMING.lease && trip.at <= until);
 }
 
@@ -564,7 +579,7 @@ fn a_dead_link_is_not_taken_over() {
     let mut bench = Bench::new();
     bench.safe_state = u32::MAX;
     bench.lease = u32::MAX;
-    let _ = Lease::take(&mut bench, 10, 0);
+    assert_eq!(Lease::take(&mut bench, 10, 0), Err(Unavailable::Down));
     assert!(bench.lease_stores.is_empty(), "{:x?}", bench.lease_stores);
 }
 
@@ -578,4 +593,231 @@ fn a_trip_from_armed_clears_prep() {
     ticks(&mut watcher, &mut bench, &mut now, 1);
     assert_eq!(state(&bench).state, State::Blocked);
     assert_eq!(bench.prep, 0);
+}
+
+/// Offers `arm` to a client that took the lease before and asks for it once.
+fn asking(arm: u32) -> (Bench, Lease) {
+    let mut bench = Bench::new();
+    let mut lease = Lease::take(&mut bench, 10, 0).taken();
+    set(&mut bench, arm, State::Idle);
+    lease.begin_arm(&mut bench, 100, None);
+    assert_eq!(lease.poll_arm(&mut bench, 100), Poll::Pending);
+    assert_eq!(
+        LeaseWord::from_word(bench.lease),
+        LeaseWord { arm, feed: 1 }
+    );
+    bench.lease_stores.clear();
+    (bench, lease)
+}
+fn set(bench: &mut Bench, arm: u32, state: State) {
+    bench.safe_state = SafeState { arm, state }.word();
+}
+
+/// Between two looks of one arming call the watcher released arm 1, tripped and offered arm 2:
+/// the call ends without asking for arm 2, whatever it sees of the end of arm 1.
+#[test]
+fn an_arming_call_never_asks_for_a_second_arm() {
+    for (arm, state) in [
+        (1, State::Blocked),
+        (1, State::Exhausted),
+        (2, State::Idle),
+        (2, State::Blocked),
+        (3, State::Armed),
+    ] {
+        let (mut bench, mut lease) = asking(1);
+        set(&mut bench, arm, state);
+        // Before the store gap: not even a feed of the arm that ended.
+        assert_eq!(
+            lease.poll_arm(&mut bench, 105),
+            Poll::Ready(Err(ArmError::Refused)),
+            "{state:?}({arm})"
+        );
+        assert!(bench.lease_stores.is_empty(), "{:x?}", bench.lease_stores);
+        assert_eq!(
+            lease.poll_arm(&mut bench, 106),
+            Poll::Ready(Err(ArmError::NotArming))
+        );
+        // Deciding again is a new call. It may use the offer already there, never arm 1.
+        set(&mut bench, 2, State::Idle);
+        lease.begin_arm(&mut bench, 200, None);
+        assert_eq!(lease.poll_arm(&mut bench, 200), Poll::Pending);
+        assert_eq!(LeaseWord::from_word(bench.lease).arm, 2);
+    }
+}
+
+/// The blocking call against a running watcher whose owner reports a trip right after the
+/// release: one release per call.
+#[test]
+fn a_trip_during_arm_ends_the_call_after_one_release() {
+    /// Trips as soon as the watcher is Armed; counts the releases.
+    struct Tripping {
+        bench: Bench,
+        watcher: Watcher,
+        now: u64,
+        next: u64,
+        releases: u32,
+    }
+    struct Shared<'a>(&'a RefCell<Tripping>);
+    impl Link for Shared<'_> {
+        fn load(&mut self, word: Word) -> u32 {
+            self.0.borrow_mut().bench.load(word)
+        }
+        fn store(&mut self, word: Word, value: u32) {
+            self.0.borrow_mut().bench.store(word, value)
+        }
+    }
+    impl Clock for Shared<'_> {
+        fn now(&mut self) -> u64 {
+            self.0.borrow().now
+        }
+        fn sleep(&mut self, duration: u64) {
+            let system = &mut *self.0.borrow_mut();
+            system.now += duration;
+            while system.next <= system.now {
+                let before = system.watcher.state().state;
+                system.watcher.tick(&TIMING, &mut system.bench, system.next);
+                if before != State::Armed && system.watcher.state().state == State::Armed {
+                    system.releases += 1;
+                    system.bench.latch[1] += 1;
+                    // The next tick runs before Linux looks again.
+                    system.next += TIMING.period;
+                    system.watcher.tick(&TIMING, &mut system.bench, system.next);
+                }
+                system.next += TIMING.period;
+            }
+        }
+    }
+    let system = RefCell::new(Tripping {
+        bench: Bench::new(),
+        watcher: Watcher::new(),
+        now: 0,
+        next: 0,
+        releases: 0,
+    });
+    let (mut link, mut clock) = (Shared(&system), Shared(&system));
+    let mut lease = Lease::take(&mut link, TIMING.feed_store_gap(), 0).taken();
+    for releases in 1..=2 {
+        assert_eq!(
+            lease.arm(&mut link, &mut clock, 10_000_000),
+            Err(ArmError::Refused)
+        );
+        assert_eq!(system.borrow().releases, releases);
+    }
+}
+
+/// An unknown state gives no authority: `take` stores nothing, an arming call cancels its
+/// request, a feed reports the raw word.
+#[test]
+fn an_unknown_state_is_an_error_in_every_call() {
+    for nibble in 6..=15 {
+        let word = 1 << 4 | nibble;
+        let unknown = Unavailable::UnknownState(word);
+        let mut bench = Bench::new();
+        bench.safe_state = word;
+        assert_eq!(Lease::take(&mut bench, 10, 0), Err(unknown));
+        assert!(bench.lease_stores.is_empty());
+
+        let (mut bench, mut lease) = asking(1);
+        bench.safe_state = word;
+        assert_eq!(
+            lease.poll_arm(&mut bench, 105),
+            Poll::Ready(Err(ArmError::Unavailable(unknown)))
+        );
+        assert_eq!(bench.lease_stores, [LeaseWord::cancel(1).word()]);
+        assert_eq!(lease.armed(), None);
+
+        let (mut bench, mut lease) = asking(1);
+        set(&mut bench, 1, State::Armed);
+        assert_eq!(lease.poll_arm(&mut bench, 105), Poll::Ready(Ok(1)));
+        bench.safe_state = word;
+        assert_eq!(lease.feed(&mut bench, 106), Err(Lost(Some(word))));
+        assert_eq!(lease.feed(&mut bench, 200), Err(Lost(None)));
+    }
+}
+
+/// All ones during a call: nothing is stored over the dead link, and the request is forgotten.
+#[test]
+fn a_dead_link_ends_an_arming_call_without_a_store() {
+    let (mut bench, mut lease) = asking(1);
+    bench.safe_state = u32::MAX;
+    assert_eq!(
+        lease.poll_arm(&mut bench, 105),
+        Poll::Ready(Err(ArmError::Unavailable(Unavailable::Down)))
+    );
+    lease.disarm(&mut bench);
+    assert!(bench.lease_stores.is_empty(), "{:x?}", bench.lease_stores);
+    // The old request never becomes this lease's arm again.
+    set(&mut bench, 1, State::Armed);
+    lease.begin_arm(&mut bench, 200, None);
+    assert_eq!(lease.poll_arm(&mut bench, 200), Poll::Pending);
+    assert_eq!(lease.armed(), None);
+}
+
+/// The table of what the trip words can say. The state is decoded before `TRIP_ARM` is looked
+/// at, so a state this version does not know is never "no trip".
+#[test]
+fn a_trip_record_is_complete_absent_or_an_error() {
+    let mut bench = Bench::new();
+    let mut read = |state: u32, arm: u32| {
+        bench.safe_state = state;
+        bench.trip = [arm, 0xabcd_ef00 | 3, u32::MAX, 7];
+        read_trip(&mut bench)
+    };
+    let word = |arm, state| SafeState { arm, state }.word();
+    // An image without a lease, or before the first tick, and the first Blocked.
+    for state in [word(0, State::Off), word(0, State::Blocked)] {
+        assert_eq!(read(state, 0), Ok(None));
+    }
+    for state in [State::Idle, State::Preparing, State::Armed] {
+        assert_eq!(read(word(1, state), 0), Ok(None));
+        assert_eq!(read(word(1, state), 1), Err(TripError::Incomplete));
+    }
+    // Bits 8..=31 of the reason are ignored, and the low time may read all ones.
+    let trip = Trip {
+        arm: 1,
+        reason: Some(Reason::Latch),
+        raw_reason: 3,
+        at: 7 << 32 | 0xffff_ffff,
+    };
+    for state in [
+        word(1, State::Blocked),
+        word(1, State::Exhausted),
+        word(2, State::Idle),
+        word(9, State::Armed),
+    ] {
+        assert_eq!(read(state, 1), Ok(Some(trip)));
+    }
+    for (state, arm) in [
+        (word(1, State::Blocked), 0),
+        (word(2, State::Blocked), 1),
+        (word(0, State::Off), 1),
+    ] {
+        assert_eq!(read(state, arm), Err(TripError::Incomplete));
+    }
+    for arm in [0, 1] {
+        for nibble in 6..=15 {
+            let state = 1 << 4 | nibble;
+            assert_eq!(
+                read(state, arm),
+                Err(TripError::Unavailable(Unavailable::UnknownState(state)))
+            );
+        }
+        assert_eq!(
+            read(u32::MAX, arm),
+            Err(TripError::Unavailable(Unavailable::Down))
+        );
+    }
+}
+
+#[test]
+fn every_reason_byte_reads_back_known_or_raw() {
+    let mut bench = Bench::new();
+    set(&mut bench, 1, State::Blocked);
+    for raw in 0..=255u8 {
+        bench.trip = [1, u32::from(raw) | 0x5a00, 0, 0];
+        let trip = read_trip(&mut bench).unwrap().unwrap();
+        assert_eq!(trip.raw_reason, raw);
+        assert_eq!(trip.reason.is_some(), (1..=7).contains(&raw), "{raw}");
+        assert!(trip.reason.is_none_or(|reason| reason as u32 == raw.into()));
+    }
 }

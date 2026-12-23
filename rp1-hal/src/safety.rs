@@ -63,7 +63,7 @@ use io::{Hw, Monitor, Owned, Word};
 
 /// The longest delay from the monitor's SysTick becoming due to its first instruction that the
 /// preparation time assumes (M of design §10). An assumption (H); lab boots saw <= 2 us.
-pub const MONITOR_DELAY_BUDGET_US: u32 = 1_000;
+pub const MONITOR_DELAY_BUDGET_US: u32 = lease::MONITOR_DELAY_US;
 
 /// The outputs' rows of the table, a resident static of generated code.
 #[doc(hidden)]
@@ -585,7 +585,7 @@ fn published_state() -> SafeState {
     })
 }
 
-/// [`lease::read_trip`] over the gate's words, with the details stored before the reason.
+/// [`lease::read_own_trip`] over the gate's words, with the details stored before the reason.
 fn read_trip() -> Option<Trip> {
     struct Words;
     impl lease::Link for Words {
@@ -601,12 +601,12 @@ fn read_trip() -> Option<Trip> {
         }
         fn store(&mut self, _: lease::Word, _: u32) {}
     }
-    // Read before the record's own words: `read_trip` loads TRIP_ARM last, which rejects them
+    // Read before the record's own words: `read_own_trip` loads TRIP_ARM last, which rejects them
     // if a newer record began.
     let state = io::load(Word::SafeState);
     let pin = io::load(Word::TripPin);
     let code = io::load(Word::TripCode);
-    let trip = lease::read_trip(&mut Words)?;
+    let trip = lease::read_own_trip(&mut Words)?;
     (io::load(Word::SafeState) == state).then_some(Trip {
         arm: trip.arm,
         reason: trip.reason,

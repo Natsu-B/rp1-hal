@@ -39,6 +39,8 @@ pub(crate) enum Mutation {
     /// A10 without the drain premise: the successor does not cancel again an old arm that is
     /// still offered or held.
     NoRecancel,
+    /// A11: an arming call whose request was refused asks for the next offer.
+    RearmInOneCall,
     /// B1: the backstop does not force a report the grant does not cover.
     NoBackstop,
     /// B2/B5: the release does not load the latches and states again after the RUN words (m4).

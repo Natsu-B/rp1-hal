@@ -3,12 +3,13 @@
 //! Linux feeds one word, `LEASE = arm << 4 | feed`. The watcher, a periodic interrupt on RP1,
 //! offers each arm generation once, arms only on a word that names the offer, and trips when the
 //! feed stops. Each word has one writer: `LEASE` is Linux's (the holder of the lease lock), the
-//! others are the watcher's. rp1-hal places the watcher's words in RP1-only shared SRAM; `LEASE`
-//! is not placed or wired yet. The host model in `safety::tests` checks the rules of this file.
+//! others are the watcher's. [`Word::offset`] is each word's place in the link page. The host model
+//! in `safety::tests` checks the rules of this file.
 //!
 //! [`Watcher::tick`] runs once per period S on RP1, inlined (`#[inline(always)]`, with its helpers)
 //! into rp1-hal's resident monitor handler. [`Lease`] is the Linux side, in steps that
 //! each do a few word accesses and never wait; [`Lease::arm`] is the blocking form.
+pub use crate::wire::MONITOR_DELAY_US;
 use core::task::Poll;
 
 /// Bits of an arm generation. The watcher offers them in order and never offers one twice.
@@ -22,7 +23,7 @@ pub(crate) const fn next_feed(feed: u32) -> u32 {
     if feed >= FEED_MAX { 1 } else { feed + 1 }
 }
 
-/// The words of the lease. None of them has a place in the link page yet.
+/// The words of the lease, aligned little-endian `u32`s of the link page.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Word {
     /// Linux: [`LeaseWord`].
@@ -31,11 +32,26 @@ pub enum Word {
     SafeState,
     /// Watcher: the arm of the last trip. Stored first when a trip is recorded.
     TripArm,
-    /// Watcher: the [`Reason`] of the last trip.
+    /// Watcher: the [`Reason`] of the last trip in bits 0..=7. The other bits are written 0 and
+    /// ignored by readers.
     TripReason,
-    /// Watcher: the watcher's clock at the last trip, low and high half.
+    /// Watcher: the watcher's clock at the last trip, low and high half. The low half can read
+    /// all ones on a live link.
     TripAtLow,
     TripAtHigh,
+}
+impl Word {
+    /// The word's byte offset in the link page.
+    pub const fn offset(self) -> usize {
+        match self {
+            Self::Lease => 0x100,
+            Self::SafeState => 0x110,
+            Self::TripArm => 0x114,
+            Self::TripReason => 0x118,
+            Self::TripAtLow => 0x11c,
+            Self::TripAtHigh => 0x120,
+        }
+    }
 }
 
 /// The watcher's state.
@@ -83,6 +99,23 @@ impl SafeState {
             state,
         })
     }
+    /// [`Self::from_word`], telling a dead link from a state this version does not know.
+    pub const fn decode(word: u32) -> Result<Self, Unavailable> {
+        match Self::from_word(word) {
+            Some(state) => Ok(state),
+            None if word == u32::MAX => Err(Unavailable::Down),
+            None => Err(Unavailable::UnknownState(word)),
+        }
+    }
+}
+
+/// Why `SAFE_STATE` says nothing about the outputs. Neither value allows arming or feeding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unavailable {
+    /// It read all ones: the link to the watcher is down.
+    Down,
+    /// The raw word, of a state this version does not know (a newer firmware's).
+    UnknownState(u32),
 }
 
 /// `LEASE = arm << 4 | feed`. Feed 0 cancels `arm`.
@@ -129,6 +162,8 @@ pub enum Reason {
     Clock = 7,
 }
 impl Reason {
+    /// The reason of this number (bits 0..=7 of `TRIP_REASON`); `None` for one this version does
+    /// not know.
     pub const fn from_word(word: u32) -> Option<Self> {
         Some(match word {
             1 => Self::Expired,
@@ -503,15 +538,18 @@ pub enum ArmError {
     Exhausted,
     /// [`Lease::poll_arm`] without [`Lease::begin_arm`].
     NotArming,
+    /// The watcher left the arm this call asked for. The outputs may have been released for a
+    /// moment. A new arm takes a new [`Lease::begin_arm`].
+    Refused,
+    /// The watcher's state cannot be read. An unknown state cancelled the request; a dead link
+    /// got no store.
+    Unavailable(Unavailable),
 }
 
-/// `SAFE_STATE` read all ones: the link to the watcher is down.
+/// The arm is gone: the raw `SAFE_STATE` that said so ([`SafeState::decode`]), or `None` if this
+/// lease did not hold one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Down;
-
-/// The arm is gone: the watcher tripped, or this lease does not hold one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Lost(pub Option<SafeState>);
+pub struct Lost(pub Option<u32>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum Hold {
@@ -543,17 +581,15 @@ impl Lease {
     /// A predecessor that died after writing `arm = A` may not have been seen yet; cancelling
     /// `A` makes the watcher withdraw it, so that its `latest` values never match a new arm.
     /// `store_gap` comes from [`Timing::feed_store_gap`]. `now` is the clock sample for this call.
-    /// `Err(Down)` without a store if `SAFE_STATE` reads all ones.
-    pub fn take(link: &mut impl Link, store_gap: u64, now: u64) -> Result<Self, Down> {
+    /// `Err` without a store if `SAFE_STATE` reads all ones or an unknown state.
+    pub fn take(link: &mut impl Link, store_gap: u64, now: u64) -> Result<Self, Unavailable> {
         // Non-posted: the predecessor's stores land before this, if posted writes of different
         // processes arrive in the order they were issued (unverified on hardware). Only the
         // time to arm rests on it; the host model holds A1 and A8 without it.
         let left = LeaseWord::from_word(link.load(Word::Lease));
-        let state = link.load(Word::SafeState);
-        // All ones: no memory answered. Nothing is written over a dead link.
-        let Some(SafeState { arm: offered, .. }) = SafeState::from_word(state) else {
-            return Err(Down);
-        };
+        // All ones: no memory answered. Nothing is written over a dead link, nor under a state
+        // whose rules are unknown.
+        let offered = SafeState::decode(link.load(Word::SafeState))?.arm;
         let mut floor = offered;
         let mut stored_at = Some(now);
         if mutant!(TakeNoCancel) || (mutant!(TakeOnlyIfLive) && left.feed == 0) {
@@ -578,7 +614,8 @@ impl Lease {
         (self.hold == Hold::Armed).then_some(self.arm)
     }
 
-    /// Arm within `timeout`: wait for a new offer, ask for it, and feed until it is armed.
+    /// Arm within `timeout`: wait for a new offer, ask for it, and feed until it is armed. One
+    /// call asks for one arm at most: losing it ends the call with [`ArmError::Refused`].
     pub fn arm(
         &mut self,
         link: &mut impl Link,
@@ -615,35 +652,53 @@ impl Lease {
         if self.arm != 0 {
             self.store_feed(link, now, false);
         }
-        let seen = link.load(Word::SafeState);
-        let (offered, state) = (seen >> 4, SafeState::from_word(seen).map(|s| s.state));
+        let SafeState {
+            arm: offered,
+            state,
+        } = match SafeState::decode(link.load(Word::SafeState)) {
+            Ok(seen) => seen,
+            Err(unavailable) => {
+                if unavailable == Unavailable::Down {
+                    self.abandon();
+                } else {
+                    self.cancel(link);
+                }
+                return Poll::Ready(Err(ArmError::Unavailable(unavailable)));
+            }
+        };
         if self.arm != 0 {
             if offered == self.arm {
                 match state {
-                    Some(State::Armed) => {
+                    State::Armed => {
                         self.hold = Hold::Armed;
                         return Poll::Ready(Ok(self.arm));
                     }
-                    Some(State::Idle | State::Preparing) => return Poll::Pending,
+                    State::Idle | State::Preparing => return Poll::Pending,
                     _ => {}
                 }
             }
-            // Refused: the watcher left this arm.
-            self.floor = self.floor.max(self.arm);
-            self.arm = 0;
+            // Refused: the watcher left this arm, possibly after a release. Asking for the next
+            // one here would release the outputs again without a new decision.
+            if mutant!(RearmInOneCall) {
+                self.floor = self.floor.max(self.arm);
+                self.arm = 0;
+            } else {
+                self.abandon();
+                return Poll::Ready(Err(ArmError::Refused));
+            }
         }
         match state {
-            Some(State::Idle) if offered > self.floor => {
+            State::Idle if offered > self.floor => {
                 self.arm = offered;
                 self.store_feed(link, now, true);
             }
-            Some(State::Exhausted) => {
+            State::Exhausted => {
                 self.hold = Hold::None;
                 return Poll::Ready(Err(ArmError::Exhausted));
             }
             // An arm that is not ours to use is still offered or held: a store of a client that
             // died before us may have landed over our cancel. Cancel it again.
-            Some(State::Idle | State::Preparing | State::Armed)
+            State::Idle | State::Preparing | State::Armed
                 if offered != 0
                     && offered <= self.floor
                     && !mutant!(NoRecancel)
@@ -670,23 +725,26 @@ impl Lease {
         if seen == held.word() {
             return Ok(());
         }
-        self.floor = self.floor.max(self.arm);
-        self.arm = 0;
-        self.hold = Hold::None;
-        Err(Lost(SafeState::from_word(seen)))
+        self.abandon();
+        Err(Lost(Some(seen)))
     }
     /// Give the arm up (or the request in flight). The watcher trips with `Disarm`.
     pub fn disarm(&mut self, link: &mut impl Link) {
         self.cancel(link);
     }
+    /// Forget the arm held or asked for without a store: the link may no longer be the
+    /// watcher's. The arm ends when its lease expires, and is never used again.
+    pub fn abandon(&mut self) {
+        self.floor = self.floor.max(self.arm);
+        self.arm = 0;
+        self.hold = Hold::None;
+    }
     fn cancel(&mut self, link: &mut impl Link) {
         if self.arm != 0 {
             link.store(Word::Lease, LeaseWord::cancel(self.arm).word());
             link.load(Word::SafeState);
-            self.floor = self.floor.max(self.arm);
-            self.arm = 0;
         }
-        self.hold = Hold::None;
+        self.abandon();
     }
     /// Retry the cancellation, using the same clock gap as a regular feed.
     fn store_cancel(&mut self, link: &mut impl Link, arm: u32, now: u64) {
@@ -721,19 +779,84 @@ impl Lease {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Trip {
     pub arm: u32,
+    /// `None`: a reason this version does not know. It is a trip all the same.
     pub reason: Option<Reason>,
+    /// Bits 0..=7 of `TRIP_REASON`.
+    pub raw_reason: u8,
     /// The watcher's clock at the trip.
     pub at: u64,
 }
 
-/// The last trip record, if one is complete and not being replaced. Needs no lock.
+/// Why [`read_trip`] cannot tell whether there was a trip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TripError {
+    /// The state that says which record is current cannot be read.
+    Unavailable(Unavailable),
+    /// The record was being replaced, or the words contradict each other. Read again.
+    Incomplete,
+}
+
+/// The words of a trip record and the state read before them, as loaded.
 ///
 /// The watcher writes one record per arm, `TRIP_ARM` first, and arms only grow. Read last,
 /// `TRIP_ARM` names the newest record any earlier word could come from; the state read first
 /// says which arm the current record must have (that arm when Blocked or Exhausted, an older
 /// one otherwise). A word of a newer record therefore comes with a `TRIP_ARM` that fails the
 /// comparison, and one read of the state is enough.
-pub fn read_trip(link: &mut impl Link) -> Option<Trip> {
+struct Record {
+    state: u32,
+    arm: u32,
+    reason: u32,
+    at: u64,
+}
+impl Record {
+    #[inline(always)]
+    fn load(link: &mut impl Link) -> Self {
+        let state = link.load(Word::SafeState);
+        let reason = link.load(Word::TripReason);
+        let low = link.load(Word::TripAtLow);
+        let high = link.load(Word::TripAtHigh);
+        Self {
+            state,
+            arm: link.load(Word::TripArm),
+            reason,
+            at: u64::from(high) << 32 | u64::from(low),
+        }
+    }
+    #[inline(always)]
+    fn is_current(&self, state: SafeState) -> bool {
+        match state.state {
+            State::Blocked | State::Exhausted => self.arm == state.arm,
+            _ => self.arm < state.arm,
+        }
+    }
+    #[inline(always)]
+    fn trip(&self, reason: u32) -> Trip {
+        Trip {
+            arm: self.arm,
+            reason: Reason::from_word(reason),
+            raw_reason: reason as u8,
+            at: self.at,
+        }
+    }
+}
+
+/// The last trip record as Linux reads it; `None` only if nothing tripped since RP1 started.
+/// Needs no lock.
+pub fn read_trip(link: &mut impl Link) -> Result<Option<Trip>, TripError> {
+    let record = Record::load(link);
+    let state = SafeState::decode(record.state).map_err(TripError::Unavailable)?;
+    let before_first_tick = state.state == State::Off && record.arm == state.arm;
+    if !(record.is_current(state) || before_first_tick) {
+        return Err(TripError::Incomplete);
+    }
+    Ok((record.arm != 0).then(|| record.trip(record.reason & 0xff)))
+}
+
+/// The last trip record as the watcher's own firmware reads it, whose states and reasons are all
+/// known: `None` if nothing tripped or the record was being replaced.
+pub fn read_own_trip(link: &mut impl Link) -> Option<Trip> {
+    // `Record::load` and `is_current` written out: images without a lease keep their code this way.
     let before = link.load(Word::SafeState);
     let reason = link.load(Word::TripReason);
     let low = link.load(Word::TripAtLow);
@@ -747,6 +870,7 @@ pub fn read_trip(link: &mut impl Link) -> Option<Trip> {
     (current && arm != 0).then(|| Trip {
         arm,
         reason: Reason::from_word(reason),
+        raw_reason: reason as u8,
         at: u64::from(high) << 32 | u64::from(low),
     })
 }

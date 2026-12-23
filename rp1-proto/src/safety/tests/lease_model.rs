@@ -1,4 +1,4 @@
-//! The lease model of design §11.4 (M2a): rows A1–A10 over the real code of `safety::lease`.
+//! The lease model of design §11.4 (M2a): rows A1–A11 over the real code of `safety::lease`.
 //!
 //! Actors: the watcher's tick, the predecessor P, the successor Q, a reader of trip records and
 //! the environment (trips, conditions, the owner's `PREPARED`, store landing, time).
@@ -28,6 +28,9 @@
 //!   trip, the conditions hold, the owner prepares within `prepare − S − M`, and Q acts in every
 //!   unit. Q must be armed within `1 s + prepare + 4S` (1 s = `offer_gap`). Once Q is armed the
 //!   calm run stops: everything after it is a run the other checks already cover.
+//! - **A11.** One `begin_arm` asks for at most one arm. A client calls `begin_arm` again after
+//!   every end of an arming call, so losing a request costs a new call, not a second release
+//!   inside the old one. Every row checks it.
 //!
 //! Values in a counterexample are those of the normal form.
 extern crate std;
@@ -260,6 +263,8 @@ struct Fifo {
 struct Observers {
     /// The last arm each client stored with a feed (A1, A8).
     requested: [u32; 2],
+    /// The arm each client asked for since its last `begin_arm`, 0 = none (A11).
+    posted: [u32; 2],
     /// Since the last offer (A3).
     offer_age: Option<u8>,
     /// Since a feed for the watcher's arm landed (A4).
@@ -573,6 +578,11 @@ impl Link for Run<'_> {
             let lease = LeaseWord::from_word(value);
             if lease.feed != 0 {
                 s.obs.requested[client] = lease.arm;
+                let posted = std::mem::replace(&mut s.obs.posted[client], lease.arm);
+                if posted != 0 && posted != lease.arm {
+                    let fault = format!("A11: one call asked for {posted} and {}", lease.arm);
+                    s.obs.fault.get_or_insert(fault);
+                }
             }
             value
         });
@@ -809,6 +819,7 @@ impl LeaseModel {
                 client.started = BASE;
                 client.acted = true;
                 if rearm {
+                    n.shared.obs.posted[c] = 0;
                     let timeout = if c == 0 { self.config.p_timeout } else { None };
                     // Never from Armed here, so `begin_arm` cancels nothing.
                     lease
@@ -851,7 +862,7 @@ impl LeaseModel {
             n.reader = Some(replay);
         } else {
             n.reader = None;
-            if let Some(trip) = trip
+            if let Ok(Some(trip)) = trip
                 && replay.marks != [trip.arm; 3]
             {
                 let message = format!(
@@ -990,9 +1001,10 @@ impl LeaseModel {
         // Arms. The code compares an arm with the watcher's current arm W (or W + 1, an offer
         // being published), orders them, and adds 1 to the largest. Only the reader also
         // compares older arms with each other (`TRIP_ARM` with the state it read, the words of
-        // a record), because its read spans ticks. So the arms the reader can still compare
-        // keep their order, W and W + 1 included, and every other arm older than W becomes one
-        // value below them all.
+        // a record), because its read spans ticks. So does a client's call: it runs again from
+        // its loads at every step, and compares the offer it loaded with its floor and its arm
+        // after W has moved on. So the arms these two can still compare keep their order, W and
+        // W + 1 included, and every other arm older than W becomes one value below them all.
         let current = w.watcher.arm;
         // Nobody reads the trip record unless there is a reader, or the margin runs check
         // its reason.
@@ -1009,6 +1021,7 @@ impl LeaseModel {
         if current != 0 {
             let mut kept = std::vec![current, current + 1];
             visit_reader_arms(&mut w, &mut |arm| kept.push(*arm));
+            visit_call_arms(&mut w, &mut |arm| kept.push(*arm));
             kept.retain(|&arm| arm != 0);
             kept.sort_unstable();
             kept.dedup();
@@ -1096,6 +1109,7 @@ fn visit_arms(w: &mut World, f: &mut impl FnMut(&mut u32)) {
         }
     }
     s.obs.requested.iter_mut().for_each(&mut *f);
+    s.obs.posted.iter_mut().for_each(&mut *f);
     f(&mut w.watcher.arm);
     arm_word(&mut w.watcher.last, f);
     if let Some(replay) = w.tick.as_mut() {
@@ -1155,6 +1169,25 @@ fn visit_reader_arms(w: &mut World, f: &mut impl FnMut(&mut u32)) {
     f(&mut s.trip[0]);
     s.trip_tag.iter_mut().for_each(&mut *f);
     arm_word(&mut s.safe_state, f);
+}
+/// The arms a client's call in progress may compare with each other: its loads, its lease, and
+/// the arm it asked for.
+fn visit_call_arms(w: &mut World, f: &mut impl FnMut(&mut u32)) {
+    for (client, posted) in w.clients.iter_mut().zip(&mut w.shared.obs.posted) {
+        let Some((_, replay)) = client.call.as_mut() else {
+            continue;
+        };
+        visit_replay(replay, &mut |value, kind| {
+            if matches!(kind, Kind::StateWord | Kind::LeaseWord) {
+                arm_word(value, &mut |a| f(a));
+            }
+        });
+        if let Some(lease) = client.lease.as_mut() {
+            f(&mut lease.floor);
+            f(&mut lease.arm);
+        }
+        f(posted);
+    }
 }
 /// Every count of `LATCH[core]` in the state.
 fn visit_latches(w: &mut World, core: usize, f: &mut impl FnMut(&mut u32)) {
@@ -1220,6 +1253,7 @@ fn pack(w: &World) -> Vec<u8> {
     }
     let o = &s.obs;
     p.u(o.requested[0].into()).u(o.requested[1].into());
+    p.u(o.posted[0].into()).u(o.posted[1].into());
     p.u(o.offer_age.map_or(0, |a| u64::from(a) + 1))
         .u(o.feed_age.into());
     p.u(o.fresh.into())
@@ -1309,6 +1343,7 @@ fn unpack(bytes: &[u8]) -> World {
         }
     }
     let requested = [u.u32(), u.u32()];
+    let posted = [u.u32(), u.u32()];
     let offer_age = u.u8().checked_sub(1);
     let feed_age = u.u8();
     let (fresh, latch_quiet) = (u.bool(), [u.bool(), u.bool()]);
@@ -1384,6 +1419,7 @@ fn unpack(bytes: &[u8]) -> World {
             fifo,
             obs: Observers {
                 requested,
+                posted,
                 offer_age,
                 feed_age,
                 fresh,
@@ -1423,6 +1459,7 @@ impl Model for LeaseModel {
                 fifo: [Fifo::default(); 2],
                 obs: Observers {
                     requested: [0; 2],
+                    posted: [0; 2],
                     offer_age: None,
                     feed_age: 0,
                     fresh: false,
@@ -1864,4 +1901,10 @@ fn a9_needs_trip_arm_first() {
 #[test]
 fn a10_needs_the_arm_in_the_cancel() {
     caught(Mutation::TakeWritesZero, Config::CALM, "A10");
+}
+/// Losing a request ends the arming call: with the old rule, one call releases the outputs under
+/// one arm and, after its trip, asks for the next.
+#[test]
+fn a11_needs_the_call_to_end_with_its_first_refused_arm() {
+    caught(Mutation::RearmInOneCall, Config::TAKEOVER, "A11");
 }
