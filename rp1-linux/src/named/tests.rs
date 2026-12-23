@@ -1,7 +1,11 @@
 use super::*;
 use crate::{
-    CoreState, LINK_PAGE, open_exclusive, shm,
-    tests::{anon, anon_with_file, firmware, named_note, new_session, trace},
+    CoreState, LINK_PAGE,
+    link_wake::WakeSession,
+    notify, open_exclusive, shm,
+    tests::{
+        anon, anon_with_file, firmware, named_note, new_session, rung, session_with_caps, trace,
+    },
 };
 use rp1_proto::link;
 use std::fs;
@@ -69,6 +73,53 @@ fn channel_owns_both_maps_and_releases_the_first_on_failure() {
     drop((tx, rx));
     drop(open_exclusive(&dir.join("ping-up")).unwrap());
     drop(open_exclusive(&dir.join("ping-dn")).unwrap());
+}
+
+/// A former client that ended between a seq commit and its doorbell, seen through the open of
+/// the whole channel, on a session with and without a listener.
+#[test]
+fn a_new_channel_rings_for_a_spent_ticket_of_either_ring() {
+    use proto::shm::wake::{CREDIT_ACK, CREDIT_SEQ, CREDIT_WAIT, RX_ACK, RX_SEQ, RX_WAIT};
+    const DEPTH: u32 = 4;
+    let caps = proto::wake::LATCHED_WAKE | proto::wake::CREDIT_WAKE;
+    let rings = &[("x-dn", 2, true), ("x-up", 2, true)];
+    for irq in [true, false] {
+        for spent in ["neither", "x-dn", "x-up"] {
+            let (mut session, _peer) = session_with_caps(caps);
+            if !irq {
+                let session = Rc::get_mut(&mut session).unwrap();
+                let scope = session.header.session().unwrap();
+                session.wake = WakeSession::new(None, &session.link, scope, caps).unwrap();
+            }
+            let link = session.link.clone();
+            let fw = firmware(
+                named_note([None, Some(27)], rings, &[], DEPTH),
+                Some(session),
+            );
+            let (down, up) = (anon(65536), anon(65536));
+            let sram = |name| fw.region::<u32>(name).unwrap().sram_offset as usize;
+            // The Linux -> RP1 ring is empty and the RP1 -> Linux ring full.
+            up.write(shm::HEAD, DEPTH);
+            let (ddr, wait, ack, seq) = match spent {
+                "x-up" => (&up, CREDIT_WAIT, CREDIT_ACK, sram("x-up") + CREDIT_SEQ),
+                _ => (&down, RX_WAIT, RX_ACK, sram("x-dn") + RX_SEQ),
+            };
+            ddr.write(wait, 5);
+            ddr.write(ack, if spent == "neither" { 5 } else { 3 });
+            link.write(seq, 5);
+
+            let page = anon(LINK_PAGE);
+            let (channel, _, _) = notify::fake_doorbell::with_page(page.clone(), || {
+                fw.open_pair::<u32, u32>("x", false, |r| {
+                    Ok(if r.name == "x-up" { &up } else { &down }.clone())
+                })
+            })
+            .unwrap();
+            assert_eq!(rung(&page), spent != "neither", "irq={irq} {spent}");
+            assert_eq!(link.read(seq), 5);
+            assert_eq!(channel.rx.ticket.is_some(), irq);
+        }
+    }
 }
 
 struct Rig {

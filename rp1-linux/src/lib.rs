@@ -1910,7 +1910,7 @@ mod tests {
     /// uses (HW).
     const PROC1_BELL: usize = 0x2114;
     /// Whether the doorbell was rung since the last call.
-    fn rung(page: &Mapping) -> bool {
+    pub(crate) fn rung(page: &Mapping) -> bool {
         let value = page.read(PROC1_BELL);
         page.write(PROC1_BELL, 0);
         assert!(value == 0 || value == 1 << 27, "{value:#x}");
@@ -2137,16 +2137,35 @@ mod tests {
         ddr.write(shm::wake::RX_WAIT, 1);
         // head (1, 0), tail (0, 0).
         r.link.write(DOWN_SRAM + shm::HEAD_HI, 1);
-        let overwrite = |bytes: &mut Vec<u8>| {
-            let name = bytes
-                .windows(7)
-                .position(|w| w == b"\x04down\x03u")
-                .unwrap();
-            bytes[name - 44 + 6] = 2;
-        };
-        let tx = writer_with(&r, &ddr, Some(&page), overwrite);
+        let tx = writer_with(&r, &ddr, Some(&page), |bytes| overwrite(bytes));
         assert_eq!(tx.free(), 4);
         assert!(rung(&page));
+    }
+
+    /// The edit for [`writer_with`] that makes "down" an overwrite ring.
+    fn overwrite(bytes: &mut [u8]) {
+        let name = bytes
+            .windows(7)
+            .position(|w| w == b"\x04down\x03u")
+            .unwrap();
+        bytes[name - 44 + 6] = 2;
+    }
+
+    #[test]
+    fn a_new_writer_rings_for_a_spent_ticket_on_an_empty_overwrite_ring() {
+        use shm::wake::{RX_ACK, RX_SEQ, RX_WAIT};
+        let r = rig(false);
+        let page = anon(0x4000);
+        let (_rp1, ddr) = down(&r);
+        for (ack, rings) in [(3, true), (5, false)] {
+            ddr.write(RX_WAIT, 5);
+            ddr.write(RX_ACK, ack);
+            r.link.write(DOWN_SRAM + RX_SEQ, 5);
+            let tx = writer_with(&r, &ddr, Some(&page), |bytes| overwrite(bytes));
+            assert!(tx.inner.all_consumed());
+            assert_eq!(rung(&page), rings);
+            assert_eq!(r.link.read(DOWN_SRAM + RX_SEQ), 5);
+        }
     }
 
     /// The lab's empty publication spends an armed reader's ticket, so the data's own send
