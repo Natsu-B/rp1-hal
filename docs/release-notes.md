@@ -2,6 +2,25 @@
 
 STATIC
 
+- **STATIC.** `[package.metadata.rp1.safety]` takes `lease_ms`: Linux arms the safety outputs and RP1
+  forces them safe once the client's last feed is older than that, whatever ended the client. New are
+  `rp1_linux::lease` (`Firmware::lease`, `Firmware::trip`, `Monitor::trip`) and
+  `rp1_hal::safety::Safe<_, Leased>`, whose `drive` takes the arm a set-point was computed for. See
+  [safety.md](safety.md) §1.1. An image without `lease_ms` keeps its size and its handlers. Host tests;
+  no hardware run, so its time bounds are HYP.
+  - The NOTE of an image with a lease has a new form of the `SAFETY` record. Clients and tools built
+    before this change refuse that note. The version stays `0x0204`.
+
+- **Breaking. STATIC.** With the lease:
+  - `rp1_linux::Error` has `Lease`, and `Protocol` has `SafeState`. Both enums are
+    `#[non_exhaustive]`.
+  - `rp1_proto::note::SafetyRecord` has the field `lease`.
+  - `rp1_hal::safety::Safe` and `SafeSlot` have a last type parameter with a default. `Safe<T>` and
+    `SafeSlot<T, CORE>` mean what they did.
+  - `rp1_proto::safety::lease` (unstable): a request ends with `ArmError::Refused` when its arm ends
+    unseen. Before, one `arm` call asked for the next offer and could release the outputs twice.
+    `take` and `read_trip` return an error for a state they do not know, not `None`.
+
 - **STATIC.** `cargo rp1 c-header --types msgs` writes a [C11 header](c-client.md#generate-message-declarations)
   from the shared `msgs::Types` list. It includes layout checks, type IDs and `rp1_type_t`
   descriptors. The C ABI is unchanged. RPC still requires `uint32_t` requests and replies.

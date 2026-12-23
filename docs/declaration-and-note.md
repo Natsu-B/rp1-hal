@@ -397,7 +397,7 @@ wait_timer = "ALARM2"                     # core = "proc1" では必須: proc1 �
 | — | shm の名前が重複・形式違反、depth が 2 の冪でない、kind と項目が合わない | `shm 'ctl': 'direction' is only valid for kind = "ring"` |
 | — | Linux → RP1 のリングが共有 SRAM の予算を超える | `shm 'cmds': linux-to-rp1 ring needs 8.0 KiB of shared SRAM, 2.5 KiB left` |
 | — | 型が存在しない、`Message` を実装していない | rustc のエラー（生成コードがその型を参照するため） |
-| E7 | `[safety]` の規則（[safety.md](safety.md) §2）: EN が gpio でない、`kind = "pio"`（S2 まで）、owner の所有でないピン、PWM channel を運べる別のピン、重複、`gpio_irq` のピン、`systick = true`、`services.scmi` の `core = "proc1"`（この版）、`progress_ms` / `prepare_ms` の範囲、`progress` の源、EN の他に 5 本以上の出力 | `safety.outputs[1]: GPIO 7 (gpio) is not owned by the owner proc1` / `proc1.systick: the safety monitor and backstop use both cores' SysTick` |
+| E7 | `[safety]` の規則（[safety.md](safety.md) §2）: EN が gpio でない、`kind = "pio"`（S2 まで）、owner の所有でないピン、PWM channel を運べる別のピン、重複、`gpio_irq` のピン、`systick = true`、`services.scmi` の `core = "proc1"`（この版）、`progress_ms` / `prepare_ms` / `lease_ms` の範囲、`lease_ms` と監視の core の `shm`、`progress` の源、EN の他に 5 本以上の出力 | `safety.outputs[1]: GPIO 7 (gpio) is not owned by the owner proc1` / `proc1.systick: the safety monitor and backstop use both cores' SysTick` |
 
 E1〜E5 と E7 は `rp1-build` の単体試験で 1 件ずつ固定している（STATIC）。config.txt の `dtoverlay=` はビルドから見えないので、
 Linux 側の衝突は `cargo rp1 check --dtb`（E6 と同じ予測、[build.md](build.md)）か、起動時の rp1boot（§3.2）で扱う。
@@ -493,7 +493,7 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 | 0x0023 | 0 | RPC | 論理名（u8 長さ + UTF-8）。RPC ごとに 1 件。対応する `-dn` と `-up` は SHM_REGION |
 | 0x0024 | 1 | LINK_WAKE | 16 B（§2.4）。LINK が必要 |
 | 0x0030 | 0 | PLATFORM | 必須 12 B。先頭 8 Bは各 u8 で、基盤コア 0、SCMI コア 0/1、優先度 6/7、中継種別（SCMI コアと同値、1 は IO_BANK1）、bit 0、予約 0、両コアの待機 alarm（proc1 が担当なら異なる 0..3、それ以外は両方 0xff）。末尾は予約 0 u32 |
-| 0x0031 | 0 | SAFETY | 必須 12 B。安全出力の常駐検査を行うか u8（0/1）、監視コア u8 = 0xff、予約 u16 = 0、lease_ms と period_us は各 u32 = 0 |
+| 0x0031 | 0 | SAFETY | 必須 12 B。安全出力の常駐検査を行うか u8（0/1）、監視コア u8 = 0xff、予約 u16 = 0、lease_ms と period_us は各 u32 = 0。`lease_ms` を宣言した時（lease の形）: 常駐検査 1、監視コア 0/1、予約 0、lease_ms 1〜10,000、period_us は 250 の倍数で 1,750〜83,750 かつ 4 × period_us ≤ 1,000 × lease_ms。LINK_WAKE と SHM_REGION が必要。混ざった形と範囲外は拒否する。lease を知らない読み手（この形より前の layout 2）は note 全体を拒否する |
 | 0x003f | 0 | LAB | lab のみ。開始 u16 = 0x3ec0、長さ u16 = 0x40 |
 
 **STATIC（wire 4 layout 2）。** 宣言 schema は 4。NOTE、DT の `rp1,abi`、状態語、LINK_WAKE、DDR ヘッダーの版は

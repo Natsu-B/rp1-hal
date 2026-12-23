@@ -1,11 +1,11 @@
-# 安全出力（lease なし）
+# 安全出力
 
 **端子が safe になることと、機器が止まることは別。** この文書の時間は「最後に正しく動いた事象から、宣言した端子が safe の語になるまで」。
 EN が落ちてからモータが止まるまでの時間や惰行はドライバと機械の側の話で、ここでは扱わない。
 **ピン照合が通ることと、端子が物理的に safe であることも別。** 照合が確かめるのはレジスタの語で、端子のレベルではない（§5）。
 
 `[package.metadata.rp1.safety]` を宣言した製品だけが使う任意の機能（設計 §5）。宣言の無い像には何も入らない（0 B。全 CI 像で確認、STATIC）。
-lease（Linux が生きている間だけ出力を許す仕組み、S1b）と PIO dead-man・PIO の出力（S2）はまだ無い。今あるのは「RP1 の中だけで閉じる安全出力」。
+既定は RP1 の中だけで閉じる。`lease_ms` を足すと、Linux の client が feed し続ける間だけ出力を許す（§1.1）。PIO dead-man・PIO の出力（S2）はまだ無い。
 
 ## 1. 使い方
 
@@ -81,6 +81,59 @@ feature `safety` は宣言とセットで要る（宣言の無い像の fault �
 `rp1_rt::__safety_declared!()` / `__safety_undeclared!()` が直し方を書いたエラーで止める（未定義の名前やリンクエラーより前。宣言なしで feature だけの検査は RP1 の像のときだけ:
 host の workspace の build は package の間で feature が混ざるため）。
 
+### 1.1 `lease_ms`
+
+Linux が計算した目標で動かす製品のための宣言。**STATIC**（host 試験と像の検査）。実機の行（`lab/lease`）は未実行で、下の時間は **HYP**。
+
+```toml
+[package.metadata.rp1.safety]
+monitor = "proc0"
+owner = "proc1"
+progress_ms = 20
+lease_ms = 100                    # 既定は無い。書かなければ今までどおり
+
+[[package.metadata.rp1.shm]]      # 目標は普通のリングで送る。arm の番号を必ず入れる
+name = "target"
+kind = "ring"
+core = "proc1"
+direction = "linux-to-rp1"
+message = "Target"                # [arm, duty]
+depth = 4
+```
+
+RP1 の owner は arm を求めない。`p.safety` は `Safe<_, Leased>` を返し、`arm_local`・`drive_local` は無い。
+
+```rust
+let _ = safe.service();                                  // 今までと同じく progress_ms 以内に
+while let Some([arm, duty]) = link.target.recv()? {
+    let _ = safe.drive(arm, || DutyTicks::new(duty));    // 今の arm の目標だけを書く。他は Stale
+}
+```
+
+Linux は `rp1_linux::Lease` で arm を求め、**目標を計算するコードから** `feed()` を呼ぶ。ライブラリは feed 用の thread を作らない:
+別の thread の feed が示すのは scheduler が動いていることだけで、制御の計算が続いていることではない。
+
+```rust
+println!("{:?}", firmware.trip()?);                      // lease() より前に読む
+let mut lease = firmware.lease()?;
+let arm = lease.arm(Duration::from_secs(3))?;
+loop {
+    target.send(&[arm.number(), compute()])?;
+    lease.feed()?;                                       // Lost: もう一度 arm するかはここで決める
+    sleep(Duration::from_millis(10));
+}
+```
+
+- 失効は RP1 だけが決める。trip の後は、Linux が新しく `arm()` を呼ぶまで出力は出ない。1 回の `arm()` は 1 つの arm だけを要求する。
+- `firmware.trip()` は最後に出力を止めた arm・理由・時刻。**`firmware.lease()` より前に読む**: `lease()` は提示中の arm を取り消すので、記録が `Disarm` に置き換わる。
+  そのため最初の `arm()` は約 1 s + 2S + 準備時間までかかる。`Monitor::trip()` は session も lease も要らない。
+- `feed()` の間隔は `feed_budget()` より短くする（`lease_ms = 100`・`progress_ms = 20` で 93.375 ms）。thread が走れない時間も含む。
+- **監視の core のコードは、`Ready` の後に `rp1_link::flush_window` を呼ばない。** リンクが落ちた時に進行中のアクセスを持つ core は止まりうる（UNKNOWN）。
+  監視の core に `shm` の端点が無いことは build が調べる（§2）。`flush_window` は調べない。
+- **EN のピン**は `safe = "low"` とし、reset 時の pull が下向きで、ドライバの入力をその pull で保てるものを選ぶ。保てなければ外付けの抵抗を足す。
+  reboot・poweroff では RP1 の reset が失効より先に来うる。その間のレベルを決めるのは pull か抵抗だけ。
+- PWM は端子の override の後ろで回り続ける。モータが止まるまでの時間はこの文書の外。
+
 ## 2. 宣言の規則（E7）
 
 | 規則 | 理由 |
@@ -95,6 +148,8 @@ host の workspace の build は package の間で feature が混ざるため）
 | PWM 出力の channel を運べる別のピンを、どちらの core も持たない | その channel を別のピンに出してから `p.safety` に渡すと、gate が FORCE しないピンを駆動できる |
 | `gpio_irq` のピンは不可 | FORCE / RELEASE は CTRL を語全体で書くので、CTRL の IRQ mask を消す |
 | どちらの core も `systick = true` 不可 | 両 core の SysTick を監視と backstop が使う |
+| `lease_ms`（任意）は `progress_ms`〜10,000。その時 `progress_ms` は 7 以上 | 監視が次に読むまでの feed の番号の一周と、feed の余裕（docs/protocol.md §10） |
+| `lease_ms` があれば `monitor` ≠ `owner`、監視の core に `shm` の端点が無い、`shm` が 1 つ以上ある | リンク断で監視が止まらないため。Linux は session の中で feed する |
 | `clock.clk_sys_hz` は 200 MHz（v0.1 が受け付ける唯一の値） | 両 SysTick の reload は 200 MHz の S。監視は clk_sys がこの時計でない間 arm を出さない（§3） |
 | `services.scmi` の `core = "proc1"` と一緒に宣言できない（この版） | gate と同居を調べた SCMI サーバーは proc0 の IRQ57 だけ（host 試験、静的検査、ISRAM の収まり、実機の `lab/safe-outputs` の boot、§7）。proc1 のサーバーと IRQ57 の中継は gate と一緒に試験した像が無い |
 
@@ -169,7 +224,7 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
   時計の操作が再起動まで 1 件ずつ止まり、安全側に得るものは無い。
 - **語**: `LATCH[2]`・`ACKED[2]`・`PERMIT`・`PREP`・`MON_BEAT`・`PREPARED`・`LOCAL_ARM`・2 つの progress・`SAFE_STATE`・`TRIP_*`・trip の pin と code は共有 SRAM の 1 つの static
   （`.shared`、resident）で、すべて atomic の素の load / store（RMW なし）。core の `STATE` は rp1-rt の status と同じ atomic の語（`rp1_rt::status::__state_word`）。
-  compiler fence で MMIO（volatile）との順を保ち、DSB は模型のある場所だけ。RP1 の中だけの語で、wire には載らない（Linux から読めるのは F5 から）。
+  compiler fence で MMIO（volatile）との順を保ち、DSB は模型のある場所だけ。RP1 の中だけの語で、wire には載らない（Linux から読めるのは `lease_ms` を宣言した時の写しだけ、§1.1）。
 - **出力の store**: DUTY・RIO OUT は書いた後に同じレジスタを読んで比べる。違えば trip（`READ_BACK`）。settle はその readback の後から数える:
   PWM は「DUTY は次の周期境界で効く」（datasheet、DOC）に 2 周期を見込む（実機は **H**）、GPIO は 0（RIO OUT から pad までクロックなし、**H**）。
   時刻を 1 µs 単位で読むため、PWM の settle 判定は実際の 2 周期より最大 1 µs 早く成立しうる（STATIC）。
@@ -208,7 +263,7 @@ opt-level は方針として release の `"s"` だけを扱い、`"z"` は扱わ
 inline されず常駐部の外に出て `cargo rp1 check` が拒否し、`__rp1_safety_end` は `.rodata` の表を読む（規則 5 に反する）。
 fault 経路の hook は rp1-rt の `finish`（常駐部の外）に inline される。
 
-## 5. 保証表（lease なし）
+## 5. 保証表
 
 記号: P = progress_ms、S = P/4、M = 監視 SysTick の最大入場遅延、M' = backstop の同じ値、W = FORCE の表の時間（store と readback × 2 × ピン）、W_r = release の m2〜m4。
 M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。実機の値は boot ごとに測ってその boot の行の上限に使う。counted は像ごとに 1 boot だけなので、製品の上限としての数値は名乗らない）。
@@ -247,7 +302,11 @@ FORCE。ログの hook は FORCE の後、終わりの `park` か `stop` で走�
 | 1 回の誤書き込み（IO_BANK0 / PADS、表のピン） | ピン照合 | **S + M + W**。その間は誤った出力が出る | host（`the_pin_audit_*`）。H に依らない | 表のピンだけ。照合が通るのはレジスタの語で、端子のレベルではない（壊れた PAD が FORCE を受け付けなければ、Blocked は端子のレベルを決めない） |
 | 「Armed なのに端子は FORCE 済み」（遅れて着いた FORCE） | ピン照合 | 次の tick（S + M）で Blocked（`PinAudit`） | 模型の記録 trace + host、H に依らない | 安全側（端子は safe）の食い違い |
 | 別の主体が出力レジスタを書き続ける | ピン照合 | **上限なし**（毎 tick FORCE しても、また書かれる） | — | 非 Armed の tick は照合の前に FORCE するので、直前の誤書き込みを直して照合が通ることもある |
-| 表の外のピン、Linux の停止 | なし | 対象外 | — | lease（S1b）まで |
+| Linux の client の終了（SIGKILL・abort・Ctrl-C）・停止・飢餓、kernel panic。`lease_ms` あり | 監視（lease の失効） | **L + 2S + 2M + W**（最後の store が着いてから。M はここでは `LEASE` の読みと FORCE の最初の store の遅い方まで）。記録は `Expired` | model（A5、A7）+ host（`leased` の試験）。HYP: 実機の行は未実行 | Linux の遅れに上限は無く、生きた client も arm を失いうる。kernel panic の後の自動 reset が先に来れば次の行 |
+| `Lease` の drop・`disarm()`。`lease_ms` あり | 監視 | **S + M + W**（取消しが着いてから）。記録は `Disarm` | model + host。HYP | drop しても session が既に無ければ何も書かない（上の行） |
+| Linux の reboot・poweroff。`lease_ms` あり | 監視、または RP1 の reset | 上の 2 行。RP1 の reset が先なら pull か外付け抵抗 | HYP | 記録は失われうる |
+| Linux の停止。`lease_ms` なし | なし | 対象外 | — | — |
+| 表の外のピン | なし | 対象外 | — | — |
 | 優先度 0 / 1 か PRIMASK の暴走で両 core の SysTick が飢餓、APB / PCIe の bus stall、両 core 停止 | なし | **上限なし** | model（B8: 2 core 停止は反例が出る） | dead-man（S2）か外部 watchdog |
 | 電源投入 → 監視の最初の tick、RP1 reset 中 | なし | pad は reset 時 OD = 1（DS 表 21、DOC）。レベルは pull / 外付け抵抗次第 | DOC | 最初の tick 以後は FORCE |
 | `p.safety` の前 | 監視の FORCE | 監視の開始から **4S + M** 以内の最初の tick から FORCE（clk_sys が XOSC の間の周期は 4S）。driver はピンを持たないので、`p.safety` が FORCE するまでピンを駆動できない | STATIC | — |
@@ -282,6 +341,7 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 | rp1-rt `with_safety_the_state_goes_through_the_hook_after_the_details` | hook の位置（詳細の後、STATE の store を hook が持つ） |
 | cargo-rp1 `safety_path::tests`、NOTE の読みの試験（`lib.rs`）、`lab/safe-outputs/test_static_check_agreement.py` | `cargo rp1 check` / `build` の常駐の規則（§4）: SysTick ベクタからの直接の分岐と thunk の辿り方、常駐部の外の行き先・間接分岐・lr を戻さない出口・関数の外への分岐表・常駐でないデータ・表の配置での失敗、link した像での配線（`tests/code_sections.rs`）、SAFETY レコードの無い像の拒否、lab の検査との一致 |
 | `lab/safe-outputs/static_check.py`（CI の firmware 行） | handler・そこから呼ぶ関数・表・行の配置、常駐部の外への分岐、間接分岐、データの番地 |
+| 実機 `lab/lease` | §1.1 と §5 の lease の行。未実行（HYP） |
 | 実機 `lab/safe-outputs`（測定 2 と刺激）、`lab/safe-outputs-early`（prepare の前の arm） | §5 の UNKNOWN の値と各行の上限。HW、2026-12-04。診断の boot: 全行の像は最初の 1 回が FAIL（計測器の誤り）、その後 4 回 PASS（うち 1 回は衝突と m4 の停止の上限が当時の数え方の誤りで UNPROVEN、下）。early の像は 1 回 FAIL（行の前提の誤り: 監視の最初の tick の前の `Off` を「Blocked(None) 以外」に数えた。`Off` では何も提示・release されない）、その後 2 回 PASS。counted: 1 回目は 5 つの像が PASS した後、途中の復元 boot で runner が失敗して FAIL（6 つ目の像は boot せず）。2 回目は PASS（cold boot 6 回、像ごとに 1 回、UNPROVEN なし）。2026-12-24 の counted も PASS（同じく 6 回、UNPROVEN なし）。限界: counted は像ごとに 1 boot、前提 H と PWM の settle は H のまま |
 
 **trip と release の同時の上限をどう観測するか**: 競合する 2 者は RP1 の 2 つの core（trip する owner と、PRIMASK 内で release する監視）なので、その間 RP1 の中に

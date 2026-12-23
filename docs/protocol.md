@@ -43,7 +43,7 @@ fork 後の扱いと inode の同一性に関する規則がそろうまで凍�
 | 0x40〜0xaf | ファームの状態語（§9） | rp1-rt |
 | 0xb0〜0xbf | 予約 0 | proc0 |
 | 0xc0〜0xff | link wake mailbox（§4.1） | proc0 / Linux |
-| 0x100〜0x1ff | 0x144 と 0x14c は起動と listener の所有者語（§4.1）。ほかは予約 0 | proc0 / Linux |
+| 0x100〜0x1ff | 0x144 と 0x14c は起動と listener の所有者語（§4.1）。0x100 と 0x110〜0x123 は lease を宣言したファームだけが使う（§10）。ほかは予約 0 | proc0 / Linux |
 | 0x200〜0x3eff | 宣言領域の SRAM 部分（下記の予約を除く） | 端点 |
 | 0x17c0〜0x18bf | SCMI shmem | Linux / SCMI の担当コア（既定 proc0） |
 | 0x3ec0〜0x3eff | LAB がある像のみ診断用。起動前にローダーがゼロ化 | lab |
@@ -559,6 +559,8 @@ lock を取れない間は要求を書かず、ドアベルも鳴らさない（
 byte 1 を引き継いだ client は R-4 に従う: status を読み直し、結果があればそれを使い、0 なら自分の要求を書いて鳴らす。
 前の担当が要求を書く前に終わっても、書いてから鳴らす前に終わっても同じで、期限でも結果がなければ `Timeout` を返して再試行できる。
 この引き継ぎの規則は未凍結。前の保持者の posted 書き込みが後継の書き込みより先に着くことは、実機で確認していない（HYP）。
+
+byte 2 は lease の保持者が排他で取る（§10）。所有者語は無い: 死んだ前任の遅れて着く語は、新しい arm を始めも延ばしもしない（模型 A1・A8）。
 同一経路の readback による排出は §2.4 の前提に依存する（HYP）。
 
 | `SHM_STATUS`（`0x1c`） | 意味 | Linux の `wait_ready` が返すもの |
@@ -872,11 +874,28 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
     `max(window, 2 × 宣言した周期の最大)` あけて 2 回読み、変わらなければ `Stalled`。宣言どおりに打つコアを `Stalled` と言わない。
   - `Monitor::open()` は `rp1:link` を読み取り専用で開き、byte 0 を共有ロックする（STATIC）。読み取り専用 mmap は確認済み（HW、2026-11-18: 標準カーネルの実 OS と BusyBox 環境）。
 
-## 10. lease と arm（模型だけ。LEASE は未配線、wire 未凍結）
+## 10. lease と arm（配線済み、wire 未凍結）
 
-安全出力を Linux が生かし続けるための 1 語。`rp1_proto::safety::lease`（feature `unstable-safety`）とホスト模型がある。
-監視の側（`Watcher::tick`、`SAFE_STATE`・`TRIP_*`）は rp1-hal の `safety` が RP1 の中だけの共有 SRAM に置いて動かす（§11、[safety.md](safety.md)）。
-Linux が書く `LEASE` の置き場所、宣言、`rp1-link`・`rp1-linux` の配線はまだ無く、どの語も wire には載らない。
+安全出力を Linux が生かし続けるための 1 語。規則は `rp1_proto::safety::lease`（feature `unstable-safety`）にあり、ホスト模型で調べる。
+RP1 側は `[package.metadata.rp1.safety]` の `lease_ms`（[safety.md §1.1](safety.md#11-lease_ms)）、Linux 側は `rp1_linux::lease` が同じコードを動かす（**STATIC**）。
+実機の行（`lab/lease`）はまだ走らせていない。この節の時間は **HYP**。
+
+link ページの語（**STATIC**。`lease_ms` の無いファームでは全部 0 のまま）:
+
+| offset | 語 | 書き手 |
+|---|---|---|
+| 0x100 | `LEASE` | Linux（lease の保持者。OFD lock の byte 2） |
+| 0x110 | `SAFE_STATE` | 監視 |
+| 0x114 | `TRIP_ARM` | 監視 |
+| 0x118 | `TRIP_REASON`（bit 0..7。上位は無視する） | 監視 |
+| 0x11c / 0x120 | `TRIP_AT_LOW` / `TRIP_AT_HIGH`（RP1 の TIMER、µs） | 監視 |
+
+監視の判断は RP1 の中だけの共有 SRAM の写しで行い、毎 tick の最後に `TRIP_ARM` → DSB → 理由・時刻 → DSB → `SAFE_STATE` の順にページへ写す。
+Linux がこの 5 語を壊しても判断には使われず、次の tick で直る。`TRIP_*` は次の trip まで前の arm の記録を保つ。
+理由: 1 Expired、2 Disarm、3 Latch、4 Conditions、5 PrepareTimeout、6 PinAudit、7 Clock。8 は予約。知らない理由は番号のまま返す。
+
+`LINK` の版と layout（0x0204）は変わらない。lease を使うファームの NOTE は SAFETY レコードの lease の形
+（[declaration-and-note.md §2](declaration-and-note.md)）を持ち、それを知らない読み手は note 全体を拒否する。
 
 ```
 LEASE       Linux が書く   arm << 4 | feed     arm 28 bit は監視が提示した世代。feed 1..15 を順に、0 = その arm の取消し
@@ -887,15 +906,31 @@ TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM �
 - 監視（`Watcher::tick`、周期 S）: 提示は Blocked で条件が揃い、latch が 1 周期変わらず、前の提示から 1 s 以上の tick に 1 回だけ。Idle は提示と同じ arm の feed で Preparing（`PREP = A`）。
   Preparing は latch・条件、期限（最後に受け取った feed の tick から L）、`LEASE` の順に、Armed は期限、latch・条件、`LEASE` の順に見て、arm 違い・取消しで抜ける。
   Armed に入っても `last_feed` は数え直さない。Preparing からも Armed からも、抜ける時は `PREP = 0`、理由と時刻を記録して Blocked。
+  失効は RP1 だけが決める。Blocked から自動で Armed に戻る道は無く、次の arm には Linux の新しい要求が要る。
 - Linux（`Lease`）: lease lock を取ったら必ず `take`（`LEASE` を読み戻し、`SAFE_STATE` の arm A を読み、`A << 4 | 0` を書く）。以後 A より新しい提示だけを使う。
   `SAFE_STATE` が全 1（線断）なら何も書かずに失敗する。`arm` は提示を待って要求し、Armed まで feed する。Armed のまま次の `arm` を始めると、持っている arm を先に取り消す。
   通常の feed は、直前に store した呼び出しが読んだ時刻との差が g = floor(S/8) 未満なら store しない。新しい arm の要求は常に store する。feed の番号は arm をまたいで 1..15 を回る。
   arm を待つ間、自分の使えない arm（`take` で読んだ A 以下）がまだ Idle・Preparing・Armed に見えれば、`A << 4 | 0` を書き直す（取消しも g の間引きに従い、`take` の取消しも 1 回の store に数える）。
   死んだ前任の古い語が取消しの上に着いても、これで提示が引っ込む。
+- **1 回の `arm` は 1 つの arm だけを要求する。** 要求した arm が Armed と見える前に終われば（release と trip の両方を見逃した場合を含む）`Refused` で返り、次の提示を要求しない。
+  出力は一瞬 release されたかもしれない。もう一度 arm するかは呼び出し側が決める（模型の A11、変異 `RearmInOneCall`）。
+- 知らない `SAFE_STATE` は `Protocol::SafeState` のエラーで、「trip なし」にはしない。`arm` の途中なら要求を取り消してから返す。
+- `rp1_linux::Lease` は store の前に毎回 session を調べ、`take`・`arm`・`feed` ではさらに両コアの状態を調べる。だめなら何も書かずにエラーを返す。
 - `read_trip`: `SAFE_STATE` → 理由・時刻 → `TRIP_ARM` の順に読み、Blocked・Exhausted なら `TRIP_ARM == arm`、他なら `TRIP_ARM < arm` の時だけ採る。
   `SAFE_STATE` は 1 回で足りる。記録は arm ごとに 1 回で `TRIP_ARM` は増えるだけ、最初に書いて最後に読むので、新しい記録の語を 1 つでも読めば `TRIP_ARM` も新しく、比較で落ちる。
 - `Timing::feed_fits(F, M)` の条件は `g > 0`、`F + g + S + M <= L`、`S + M < 13g`（g = floor(S/8)）。F は feed の store が出る間隔の上限（呼び出すスレッドの preempt を含む）。S + M は連続する `LEASE` 読出し間隔の上限。
-  規則はこの関数で、build の検査はまだ無い（今これを呼ぶのは試験だけ）。
+  NOTE の読み手は lease の範囲（`4S <= L` ほか）を調べ、その範囲のどの値でも F は正（STATIC、全数試験）。`Lease::feed_budget()` が F を返す。
+- **時間**（S = 監視周期、L = `lease_ms`、W = FORCE 1 回、M = 1,000 µs = SysTick の期限から、`LEASE` の読みと FORCE の最初の store の遅い方まで。**HYP**）:
+
+  | 規則 | 式 | S = 5 ms、L = 100 ms |
+  |---|---|---|
+  | 最後の store が着いてから出力が safe になるまで | ≤ L + 2S + 2M + W | 112 ms + W |
+  | FORCE の開始。監視が最後の feed を見た時刻から | L より後、L + S + M 以内 | 100〜106 ms |
+  | 失効しない feed の間隔（1 回の `feed()` の開始から次の終わりまで） | F ≤ L − S − M − g | 93.375 ms |
+  | 着いた `disarm()` から | ≤ S + M + W | 6 ms + W |
+
+  F の式は、監視が時計を読んでから `LEASE` を読むまでが 250 µs 未満であることも仮定する。破れると早く失効しうるが、遅くはならない。
+  Linux の時計は store の間隔を決めるだけで、ずれても失効が早まるだけ。生きた client でも F より長く止まれば arm を失う（`Expired`）。Linux の遅れに上限は無い。
 
 **STATIC（ホスト模型、`safety::tests`）**: 自作の幅優先列挙器で、監視の tick・前任 P・後任 Q・trip の読み手・環境の全 interleaving を、実コードを 1 アクセスずつ止めて調べる
 （5×10^6 状態・120 s・1 GiB のどれかを超えたら不合格）。行ごとに 1 つ以上の規則を外した変異で反例が出ることも試験にしている。調べた領域は次のとおりで、これより広い主張はしない。
@@ -937,12 +972,12 @@ A10 の終点は、生存中の Q が要求した arm に対して監視の状�
   前提が無いと、死んだ前任の古い語が後任の取消しの後に着いて取消しを上書きし、監視は Idle(A) のまま提示を引っ込めない。後任は A 以下の arm が見える間取消しを書き直すので、
   古い語が着き終われば 1 s + prepare + 4S 以内に監視が Q の arm で Armed になる（模型）。古い語がいつまでに着くかの上限は前提の側に残る。再取消しを外した変異では上限なしに待ち続けた（模型の反例）。
 
-## 11. 安全出力の gate（lease なしで配線済み、wire 未凍結）
+## 11. 安全出力の gate（配線済み、wire 未凍結）
 
 `rp1_proto::safety::gate`（feature `unstable-safety`）: 安全出力を FORCE する手順、監視が RELEASE する手順、owner の準備と駆動、各コアの backstop。
 共有 SRAM の語と IO_BANK0 / PADS_BANK0 のレジスタへのアクセスは全部 trait `Io` を通る（1 呼び出し 1 アクセス）。
 rp1-hal の `safety`（`[package.metadata.rp1.safety]`、[safety.md](safety.md)）が同じ関数をハードウェアの `Io` で動かす。語は RP1 の中だけの共有 SRAM にあり、
-lease の語（§10）と同じく wire にはまだ載らない。core の終わりは `gate::end`（`fault` はその Fault 版）。
+wire に載るのは lease の語（§10）だけ。core の終わりは `gate::end`（`fault` はその Fault 版）。
 
 ```
 LATCH[c]   コア c が書く     trip の報告数。+1 は PRIMASK の中で（読みと書きを同じコアの割り込みが割らない）
@@ -960,7 +995,7 @@ LOCAL_ARM  owner             lease なし製品の arm 要求
   → m4 latch と両コアの状態語をもう一度読む（違えば FORCE して失敗）→ PRIMASK を戻す → m5 `PERMIT = A`。
 - trip の報告（`report_trip`）: `LATCH[me] += 1`（PRIMASK）→ DSB → FORCE。どの文脈から呼んでもよい（thread、割り込み）。
 - core の終わり（`end`、`fault` はその Fault 版。`status::finish` の詳細の後）: 状態語（Stopped / Panicked / Fault）→ DSB → FORCE。報告と同じく「印が先、FORCE が後」。FORCE を先にすると、その FORCE を上書きした release が m4 で
-  状態語を Running と読み、Armed・EN = RUN が監視の次の tick まで残る（模型の反例、B9）。この順で [safety.md §5](safety.md#5-保証表lease-なし) の「owner の panic・fault・stop」の行の上限は、release と競合しても
+  状態語を Running と読み、Armed・EN = RUN が監視の次の tick まで残る（模型の反例、B9）。この順で [safety.md §5](safety.md#5-保証表) の「owner の panic・fault・stop」の行の上限は、release と競合しても
   **例外入場 + 状態語の store と DSB + W**（release の RUN が後に着いた場合も m4 が状態語を見て FORCE するので、その間の EN は B2 の窓 W_r の中）。前の順では競合時 S + M + W だった。
 - owner（`Owner`、呼び出しは全部 1 つの文脈）: `service` は `PREP` に新しい arm が出たら IDLE を発行してから単調時計を読み、そこから `settle()` が過ぎた後の呼び出しで `PREPARED = A`。`PREP` が 0 か別の arm になれば準備を捨てる。
   `drive` は d1 `PERMIT` を読み（0 なら `NotArmed`）、d2 snapshot の session と arm を照合（違えば `Stale`）、d3 指令を計算、d4 `PERMIT` を読み直し、d5 書く。

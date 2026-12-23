@@ -44,6 +44,8 @@ After the freeze, changing any of these needs a new wire version:
   publication, acknowledgement and notification ([protocol.md](protocol.md)).
 - The rule for reserved words: write 0, and ignore the value read where the layout says so.
 - The Linux ownership rules: the lock bytes and the owner words.
+- The lease of the safety outputs: its words, states, trip reasons and the order of the trip record
+  ([protocol.md](protocol.md) §10).
 - The NOTE header, record kinds, record layouts and which records are mandatory
   ([declaration-and-note.md](declaration-and-note.md) §2), and the algorithm of a message's type id.
 - The names of the UIO nodes and the properties of the firmware's DT node that Linux or the
@@ -60,7 +62,7 @@ Constants for reserved values are not a promise that a feature exists.
 | `rp1-rt` | Attribute macros, `interrupt`, `status`, `sync`, `SharedSafe` |
 | `rp1-link` | `Channel`, `RingRx`, `RingTx`, `Server`, `wait_any` with its traits and errors, `notify`, the re-exports from `rp1-proto` |
 | `rp1-proto` | `Message`, `messages!`, `messages::Messages`, `messages::Export`, `bundle`, `note`, `shm`, `status`, `wake`, `wire` and the constant modules, without the unstable features |
-| `rp1-linux` | `Firmware`, the endpoints, `WaitSet`, `Monitor`, the status and error types |
+| `rp1-linux` | `Firmware`, the endpoints, `WaitSet`, `Monitor`, `lease`, the status and error types |
 | `rp1-macros` | The attributes and derives, through the crates that re-export them |
 
 The names in the generated `rp1` module (per-core resources, `link`, `platform`, `log`, `safety`)
@@ -95,7 +97,7 @@ if its variants are all the outcomes of an operation or all the values of a hard
 | `rp1-rt` | `ContextError`, `LaunchError` | The marker enums without variants in `interrupt` | — |
 | `rp1-link` | `OpenError`, `OpenUntilError`, `VectorError`, `WaitError` | — | — |
 | `rp1-proto` | `note::Error`, `note::Route`, `bundle::Error`, `shm::Error`, `shm::HeaderError`, `PcieState`, `ScmiState`, `CoreState`, `wake::SessionError` | `shm::Progress` | `BlockId`, `note::ShmKind`, `note::Writer`, `shm::Overflow`, `wake::StartupError` |
-| `rp1-linux` | `Error`, `PairFault`, `Protocol`, `PeerDown`, `ShmState`, `Health` | — | `Wait`, `WaitState` |
+| `rp1-linux` | `Error`, `PairFault`, `Protocol`, `PeerDown`, `ShmState`, `Health`, `lease::LeaseError`, `lease::Reason` | — | `Wait`, `WaitState` |
 
 ## C ABI
 
