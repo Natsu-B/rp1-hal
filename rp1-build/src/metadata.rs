@@ -1040,7 +1040,7 @@ impl Declaration {
             });
             for r in self.expand_regions(logical)? {
                 let name = r.message.as_ref().or(r.block_type.as_ref()).unwrap();
-                let ty=*self.types.get(name).ok_or_else(||format!("type {name} missing: use configure_with_types and register TypeInfo::of::<T>() in build.rs"))?;
+                let ty=*self.types.get(name).ok_or_else(||format!("type {name} missing: register it in the configure_messages list or use configure_with_types with TypeInfo::of::<T>() in build.rs"))?;
                 if ty.size == 0
                     || ty.size > rp1_proto::SHM_MAX as usize - 8
                     || (r.kind == EndpointKind::Ring && ty.size > 65535)
