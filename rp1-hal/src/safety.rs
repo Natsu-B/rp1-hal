@@ -546,7 +546,7 @@ impl ThreadBeat {
     }
 }
 
-/// A trip report from the core that is not the owner (thread or interrupt), generated for it.
+/// The trip report of the core that is not the owner, for its thread (not `Send`).
 #[derive(Clone, Copy)]
 pub struct Reporter {
     table: &'static Table,

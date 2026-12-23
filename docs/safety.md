@@ -201,7 +201,8 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 - 常駐の static は symbol の名前と section（`.shared` / `.bss`）で見分ける。`#[rp1_rt::resident]` が付いていたかは ELF に残らない。
 
 いま常駐部の外にある関数も ISRAM などから正しく実行されるが、常駐部の外にあることは再読み込みの設計（C-1）の前提を破る。
-規則が辿らないもの: アプリの `Safe::service` の経路（owner のスレッドか IRQ）と、hook が inline された終了の処理（`finish`、panic、fault）。いまの release の像では hook はすべて inline され、終了の処理の配置は調べていない。
+**既知の限界**: 規則が辿らないものが 2 つある。アプリの `Safe::service` の経路（owner のスレッドか IRQ）と、hook が inline された終了の処理（`finish`、panic、fault）。いまの release の像では hook はすべて inline され、終了の処理の配置は調べていない。
+`cargo rp1 check` が通っても、`__rp1_safety_end` が inline された終了の経路が常駐部にあることは示さない（STATIC）。
 `lab/safe-outputs/static_check.py`（CI の lab と example の行だけ）は同じ規則の別の実装で、lab の計測の配置も調べる。ただし規則 1 のベクタの語は読まず、handler を名前で見つける。2 つの一致は、保存した 3 つの像と両方の試験の例で確かめたもので、すべての入力での一致ではない。
 opt-level は方針として release の `"s"` だけを扱い、`"z"` は扱わない。根拠（STATIC、lab/safe-outputs を `"z"` で作った像）: gate の補助関数（`audit` の closure、`CoreState::word`）が
 inline されず常駐部の外に出て `cargo rp1 check` が拒否し、`__rp1_safety_end` は `.rodata` の表を読む（規則 5 に反する）。
@@ -211,6 +212,7 @@ fault 経路の hook は rp1-rt の `finish`（常駐部の外）に inline さ�
 
 記号: P = progress_ms、S = P/4、M = 監視 SysTick の最大入場遅延、M' = backstop の同じ値、W = FORCE の表の時間（store と readback × 2 × ピン）、W_r = release の m2〜m4。
 M・M'・W・W_r は **UNKNOWN**（`lab/safe-outputs` の測定 2 で測る。実機の値は boot ごとに測ってその boot の行の上限に使う。counted は像ごとに 1 boot だけなので、製品の上限としての数値は名乗らない）。
+観測値（HW、2026-12-24、counted の 6 boot の最大、fault を起こす窓を除く）: M 0 µs、M' 1 µs（どちらも 1 µs 刻み）、W 2.25 µs、W_r 3.67 µs。最大の観測であって上限ではない。
 
 根拠の印: **model** = host の模型（`rp1_proto::safety::tests`、全 interleaving、STATIC）、**host** = HAL の host 試験（`rp1_hal::safety::tests`、記録した MMIO、STATIC）、
 **H** = 前提 H の下でだけ成り立つ（下）、**HW** = 実機で測った（下の表の行はまだ HW に上げていない: counted は像ごとに 1 boot、§7）、**UNKNOWN** = 値が無い。
@@ -280,7 +282,7 @@ B3・B3b・B4 は共有 SRAM の語だけで、「SRAM の store は DSB で完�
 | rp1-rt `with_safety_the_state_goes_through_the_hook_after_the_details` | hook の位置（詳細の後、STATE の store を hook が持つ） |
 | cargo-rp1 `safety_path::tests`、NOTE の読みの試験（`lib.rs`）、`lab/safe-outputs/test_static_check_agreement.py` | `cargo rp1 check` / `build` の常駐の規則（§4）: SysTick ベクタからの直接の分岐と thunk の辿り方、常駐部の外の行き先・間接分岐・lr を戻さない出口・関数の外への分岐表・常駐でないデータ・表の配置での失敗、link した像での配線（`tests/code_sections.rs`）、SAFETY レコードの無い像の拒否、lab の検査との一致 |
 | `lab/safe-outputs/static_check.py`（CI の firmware 行） | handler・そこから呼ぶ関数・表・行の配置、常駐部の外への分岐、間接分岐、データの番地 |
-| 実機 `lab/safe-outputs`（測定 2 と刺激）、`lab/safe-outputs-early`（prepare の前の arm） | §5 の UNKNOWN の値と各行の上限。HW、2026-12-04。診断の boot: 全行の像は最初の 1 回が FAIL（計測器の誤り）、その後 4 回 PASS（うち 1 回は衝突と m4 の停止の上限が当時の数え方の誤りで UNPROVEN、下）。early の像は 1 回 FAIL（行の前提の誤り: 監視の最初の tick の前の `Off` を「Blocked(None) 以外」に数えた。`Off` では何も提示・release されない）、その後 2 回 PASS。counted: 1 回目は 5 つの像が PASS した後、途中の復元 boot で runner が失敗して FAIL（6 つ目の像は boot せず）。2 回目は PASS（cold boot 6 回、像ごとに 1 回、UNPROVEN なし）。限界: counted は像ごとに 1 boot、前提 H と PWM の settle は H のまま |
+| 実機 `lab/safe-outputs`（測定 2 と刺激）、`lab/safe-outputs-early`（prepare の前の arm） | §5 の UNKNOWN の値と各行の上限。HW、2026-12-04。診断の boot: 全行の像は最初の 1 回が FAIL（計測器の誤り）、その後 4 回 PASS（うち 1 回は衝突と m4 の停止の上限が当時の数え方の誤りで UNPROVEN、下）。early の像は 1 回 FAIL（行の前提の誤り: 監視の最初の tick の前の `Off` を「Blocked(None) 以外」に数えた。`Off` では何も提示・release されない）、その後 2 回 PASS。counted: 1 回目は 5 つの像が PASS した後、途中の復元 boot で runner が失敗して FAIL（6 つ目の像は boot せず）。2 回目は PASS（cold boot 6 回、像ごとに 1 回、UNPROVEN なし）。2026-12-24 の counted も PASS（同じく 6 回、UNPROVEN なし）。限界: counted は像ごとに 1 boot、前提 H と PWM の settle は H のまま |
 
 **trip と release の同時の上限をどう観測するか**: 競合する 2 者は RP1 の 2 つの core（trip する owner と、PRIMASK 内で release する監視）なので、その間 RP1 の中に
 EN を標本する core が無い。trip する core の標本は trip の直前の 1 つ（stamp の数 µs 前）と、自分の FORCE が終わった後のものだけで、標本の間隔は約 10 µs。
