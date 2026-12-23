@@ -205,8 +205,9 @@ loaded by modprobe when it is a module.
 ## 3. Build firmware and boot set inputs
 
 Keep `cargo-rp1`, the template firmware, the Linux client and `rp1boot` on the template's HAL pin.
-**STATIC.** The template generates a wire 4 layout 2 NOTE (version 0x204) with IRQ
-notification. Proc0 calls `rp1::link::enable_on_request` and sleeps without a deadline until the first Linux
+**STATIC.** At this pin the template generates NOTE schema 3, from before wire 4, with IRQ
+notification. The tools and clients of this tree read only wire 4 layout 2 (version 0x204) and
+refuse it. Proc0 calls `rp1::link::enable_on_request` and sleeps without a deadline until the first Linux
 shared-memory request on GPIO26. Its 10-second window setup and publication timeout starts
 when the request arrives.
 Proc1 calls `p.link.open(&mut p.irq.IO_BANK0)` and sleeps until proc0 publishes the startup
