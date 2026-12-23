@@ -4,14 +4,15 @@
 usage: static_check.py ELF [--lab]
 
 The rules are those of docs/safety.md §4 and `cargo rp1 check` (cargo-rp1/src/safety_path.rs),
-implemented apart from it. From each root (the monitor and the backstop `__rp1_p0_SysTick` /
+implemented apart from it, except that the vectors are not read. From each root (the monitor and the backstop `__rp1_p0_SysTick` /
 `__rp1_p1_SysTick`, and the terminal hook `__rp1_safety_end`), every function reached through
 direct branches, calls and long-branch thunks:
 
 - lies in the resident part, the two SysTick handlers in the resident ISRAM, and shares no bytes
   with a symbol of another extent. It is entered at its start;
 - runs only into instructions: a branch lands on one, and nothing falls into data or off the end;
-- has no indirect branch. It returns with the lr it was entered with: see `frame_errors`;
+- has no indirect branch, no `svc`, `bkpt` or `udf`, and no instruction the check does not know.
+  It returns with the lr it was entered with: see `frame_errors`;
 - has only table branches whose every entry lands on an instruction of the function. A last
   zero byte of a `tbb` table counts as an entry, so an odd table is refused;
 - addresses data only in the resident statics, the link page and above, or registers. An
@@ -49,10 +50,19 @@ RESIDENT_DATA = {
 }
 FIXED_FLOOR = "__rp1_fixed_scratch_floor"
 INSN = re.compile(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{4} ?){1,2}\s+(\S+)\s*(.*)$")
-CONDITION = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)"
-# A branch mnemonic: its unconditional form, an optional condition (`blne` in an IT block, `bne.w`)
-# and an optional width.
-BRANCH = re.compile(rf"^(blx|bl|bx|b|cbn?z)({CONDITION})?(\.[nw])?$")
+CONDITION = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)"
+# The instructions the check knows, without condition and width (cargo-rp1/src/mnemonic.rs has the
+# same). None of them followed by a condition spells another one.
+KNOWN = frozenset("""
+    b bl blx bx cbz cbnz tbb tbh adc adcs add adds addw adr and ands asr asrs bfc bfi bic bics clz
+    cmn cmp eor eors lsl lsls lsr lsrs mla mls mov movs movt movw mul muls mvn mvns neg negs orn
+    orns orr orrs rbit rev rev16 revsh ror rors rrx rrxs rsb rsbs sbc sbcs sbfx sdiv smlal smull
+    ssat sub subs subw sxtab sxtah sxtb sxth teq tst ubfx udiv umlal umull usat uxtab uxtah uxtb
+    uxth ldm ldmdb ldmea ldmfd ldmia ldr ldrb ldrbt ldrd ldrex ldrexb ldrexd ldrexh ldrh ldrht ldrsb
+    ldrsbt ldrsh ldrsht ldrt pld pli pop push stm stmdb stmea stmfd stmia str strb strbt strd strex
+    strexb strexd strexh strh strht strt bkpt clrex cpsid cpsie dbg dmb dsb isb mrs msr nop sev svc
+    udf wfe wfi yield
+""".split())
 TARGET = re.compile(r"(?:^|[\s,])([0-9a-f]{6,8})\b")
 REG = re.compile(r"^(r\d+|sb|sl|fp|ip|lr|sp)\b")
 # lld's Thumb range-extension thunk, named after its target.
@@ -61,13 +71,15 @@ THUNK = re.compile(r"^__Thumbv7ABSLongThunk_")
 
 def symbols(nm_text):
     """[(name, address, size)] of `nm -S -C` output (size 0 without one). A name can appear
-    more than once: the optimizer may split a static into one symbol per field."""
+    more than once: the optimizer may split a static into one symbol per field. An absolute symbol
+    is in no section: it gets size 0."""
     table = []
     for line in nm_text.splitlines():
         parts = line.split(maxsplit=3)
         try:
             if len(parts) == 4 and len(parts[1]) == 8:
-                table.append((parts[3], int(parts[0], 16), int(parts[1], 16)))
+                size = 0 if parts[2] in "Aa" else int(parts[1], 16)
+                table.append((parts[3], int(parts[0], 16), size))
             elif len(parts) >= 3:
                 address, _, name = line.split(maxsplit=2)
                 table.append((name, int(address, 16), 0))
@@ -146,27 +158,39 @@ def addresses(body, targets=(), in_image=lambda high: True):
 
 def thunk_target(body):
     """The address a long-branch thunk's three instructions jump to, or None if `body` is not
-    exactly `movw ip` / `movt ip` / `bx ip`."""
+    exactly `movw ip` / `movt ip` / `bx ip` to a Thumb address."""
     if [m.split(".")[0] for _, m, _ in body] != ["movw", "movt", "bx"] or body[2][2].strip() != "ip":
         return None
     low, high = (immediate(m, o) for _, m, o in body[:2])
-    if not low or not high or low[0] != 12 or high[0] != 12:
+    if not low or not high or low[0] != 12 or high[0] != 12 or not low[1] & 1:
         return None
     return (high[1] << 16 | low[1]) & ~1
 
 
 def unconditional(mnemonic):
     """The mnemonic without its condition and width (`blxne` -> `blx`, `ldrne.w` -> `ldr`)."""
-    m = BRANCH.match(mnemonic)
-    if m:
-        return m.group(1)
-    return re.sub(rf"{CONDITION}$", "", mnemonic.split(".")[0])
+    mnemonic = mnemonic if mnemonic.startswith(".") else mnemonic.split(".")[0]
+    base = re.sub(rf"{CONDITION}$", "", mnemonic)
+    return base if mnemonic not in KNOWN and base in KNOWN else mnemonic
+
+
+def known(mnemonic):
+    base = unconditional(mnemonic)
+    return base in KNOWN or bool(re.fullmatch(r"it[te]{0,3}", base))
+
+
+def readable(mnemonic, operands):
+    """Whether the check knows the mnemonic and the form of the operands."""
+    operands = operands.split("<")[0]
+    return (known(mnemonic) or mnemonic in (".word", ".short", ".byte")) and not (
+        re.search("[;^]", operands) or "{" in operands and register_list(operands) is None
+        or split(mnemonic)[0] in ("mov", "movs", "movw", "movt") and ", #" in operands and not immediate(mnemonic, operands))
 
 
 def direct(mnemonic, operands):
     """A branch or call to an address (with or without a condition); `cbz`/`cbnz` name a
     register first, `bx` and `blx rN` none."""
-    base = unconditional(mnemonic) if BRANCH.match(mnemonic) else None
+    base = unconditional(mnemonic)
     if base in ("cbz", "cbnz"):
         return True
     return base in ("b", "bl", "blx") and not REG.match(operands)
@@ -178,13 +202,15 @@ REGISTER_NAMES = {**{f"r{n}": n for n in range(13)}, "sb": 9, "sl": 10, "fp": 11
 
 
 def register_list(operands):
-    """The registers of a `{...}` list (ranges expanded), or None if there is none."""
+    """The registers of a `{...}` list (ranges expanded), or None if there is none to read."""
     m = re.search(r"\{(.*?)\}", operands)
     if not m:
         return None
     regs = set()
     for part in m.group(1).split(","):
-        ends = [REGISTER_NAMES[name.strip()] for name in part.split("-")]
+        ends = [REGISTER_NAMES.get(name.strip()) for name in part.split("-")]
+        if None in ends:
+            return None
         regs.update(range(ends[0], ends[-1] + 1))
     return frozenset(regs)
 
@@ -211,9 +237,14 @@ def stack_change(mnemonic, operands):
     if base in ("sub", "subw", "add", "addw") and m:
         return int(m.group(1)) * (1 if base.startswith("sub") else -1), set()
     writes = re.match(r"sp\b", operands) and base not in ("cmp", "cmn", "tst", "teq") and not base.startswith("st")
-    if writes or re.search(r"\[sp[^\]]*\]!|\[sp\],", operands) or base == "msr" and "SP" in operands.upper():
+    if writes or re.search(r"\[sp[^\]]*\]!|\[sp\],", operands) or base == "msr" and re.search("SP|CONTROL", operands.upper()):
         return False
     return None
+
+
+def on_stack(operands):
+    """Whether an instruction names memory at sp."""
+    return "[sp" in operands or operands.startswith("sp,")
 
 
 def frame_errors(body, start, end, targets):
@@ -224,8 +255,8 @@ def frame_errors(body, start, end, targets):
       target, the first one a save of lr;
     - before each exit the instructions that raise sp, in one straight line, undo the whole
       frame, and the last one loads pc (the exit) or lr (directly before it);
-    - no store to `[sp, #n]` overlaps the saved lr. Stores through other registers are not
-      followed.
+    - a store through sp stays in the frame, below the saved lr. This also holds without a frame.
+      Stores through other registers are not followed.
     """
     errors = []
     changes = [stack_change(m, o) for _, m, o in body]
@@ -245,23 +276,24 @@ def frame_errors(body, start, end, targets):
     lowers = [n for n, c in enumerate(changes) if c and c[0] > 0]
     raises = {n for n, c in enumerate(changes) if c and c[0] < 0}
     size = sum(changes[n][0] for n in lowers)
+    last, limit = -1, size
     if lowers:
         last = lowers[-1]
         saves = [n for n in lowers if changes[n][1] & {LR, PC}]
         straight = not any(at in targets for at, _, _ in body[:last + 1]) and not any(
             conditional[n] or transfers(*body[n][1:]) for n in range(last + 1))
-        early = any(LR in names(o) or "[sp" in o and n not in lowers
+        early = any(LR in names(o) or on_stack(o) and n not in lowers
                     for n, (_, _, o) in enumerate(body[:last]) if n != lowers[0])
         if not straight or early or saves not in ([], lowers[:1]):
             return [f"{body[last][0]:#x}: {body[last][1]} {body[last][2]} lowers sp outside a prologue that saves lr first"]
-        for n, (at, m, o) in enumerate(body):
-            if not saves or n <= last or not unconditional(m).startswith("st") or "[sp" not in o and not o.startswith("sp,"):
-                continue
-            k = re.search(r"\[sp(?:, #(\d+))?\]$", o)
-            width = {"strb": 1, "strh": 2, "strd": 8, "strexd": 8}.get(unconditional(m), 4)
-            offset = int(k.group(1) or 0) if k else None
-            if offset is None or offset < size and offset + width > size - 4:
-                errors.append(f"{at:#x}: {m} {o} may overwrite the saved lr")
+        limit = size - 4 if saves else size
+    for at, m, o in body[last + 1:]:
+        if not unconditional(m).startswith("st") or not on_stack(o):
+            continue
+        k = re.search(r"\[sp(?:, #(\d+))?\]$", o)
+        width = {"strb": 1, "strh": 2, "strd": 8, "strexd": 8}.get(unconditional(m), 4)
+        if not k or int(k.group(1) or 0) + width > limit:
+            errors.append(f"{at:#x}: {m} {o} may overwrite the saved lr or the caller's stack")
     touched = any(LR in names(o) and not (unconditional(m) == "bx" and o == "lr") or unconditional(m) in ("bl", "blx")
                   for _, m, o in body)
     for n in exits:
@@ -273,7 +305,7 @@ def frame_errors(body, start, end, targets):
         clean = pops or at not in targets
         while k >= 0 and clean and undone < size:
             alone = k == n or not conditional[n] and not (conditional[k] and k in raises)
-            if k != n and (transfers(*body[k][1:]) or "[sp" in body[k][2] and k not in raises) or not alone:
+            if k != n and (transfers(*body[k][1:]) or on_stack(body[k][2]) and k not in raises) or not alone:
                 break
             if k in raises:
                 undone -= changes[k][0]
@@ -441,12 +473,16 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
                 if not image.resident(target):
                     errors.append(f"{start:#x}: {name} leaves the resident part for {target:#x}")
                 callee = image.function_at(target)
-                if callee:
+                if callee and callee[0] == target:
                     todo.append(callee[:2])
+                elif callee:
+                    errors.append(f"{start:#x}: {name} jumps to {target:#x}, inside {callee[2]}")
                 else:
                     errors.append(f"{start:#x}: {name} jumps to {target:#x}, which is in no sized function")
             continue
-        starts = {at for at, m, _ in body if not m.startswith(".") and m != "undefined"}
+        starts = {at for at, m, _ in body if known(m)}
+        errors += [f"{at:#x}: {m} {o} cannot be read" for at, m, o in body if not readable(m, o)]
+        errors += [f"{a[0]:#x}: two instructions in the listing" for a, b in zip(body, body[1:]) if a[0] == b[0]]
         targets = {int(t.group(1), 16) for _, m, o in body if direct(m, o) and (t := TARGET.search(o))}
         table_data = set()
         if start not in starts:
@@ -484,6 +520,8 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
                     errors.append(f"{at:#x}: {mnemonic} {operands} reads pc other than to load a literal of the function")
             if indirect(mnemonic, operands):
                 errors.append(f"{at:#x}: indirect branch {mnemonic} {operands}")
+            if base in ("svc", "bkpt", "udf"):
+                errors.append(f"{at:#x}: {mnemonic} {operands} raises an exception")
             if direct(mnemonic, operands):
                 m = TARGET.search(operands)
                 if not m:
@@ -551,7 +589,7 @@ def main():
         if len(parts) >= 7 and parts[0].isdigit() and int(parts[2], 16) and int(parts[3], 16):
             start = int(parts[3], 16)
             sections.append((parts[1], start, start + int(parts[2], 16)))
-    dis = tool("arm-none-eabi-objdump", "-d", "-C", "--no-show-raw-insn", elf)
+    dis = tool("arm-none-eabi-objdump", "-d", "-C", "--disassemble-zeroes", "--no-show-raw-insn", "-M", "force-thumb", elf)
     data = {name: tool("arm-none-eabi-objdump", "-s", "-j", name, elf) for name in (".shared",)}
 
     def read(address, size):

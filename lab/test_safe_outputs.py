@@ -169,18 +169,32 @@ class StaticCheck(unittest.TestCase):
             self.assertEqual(self.check(dis(*body)), [], body)
 
     def test_a_function_returns_with_the_lr_it_was_entered_with(self):
-        for body in (
+        prologue, leaves = "lowers sp outside a prologue", "leaves without restoring"
+        overwrites, unknown = "may overwrite the saved lr or the caller's stack", "changes sp in an unknown way"
+        for want, *body in (
             # A push of lr on another path, or under another word.
-            ["cbz\tr0, 10000006 <x>", "push\t{lr}", "pop\t{pc}", "push\t{r1}", "pop\t{pc}"],
-            ["push\t{lr}", "push\t{r1}", "pop\t{pc}"],
-            # lr replaced, a branch into the epilogue, the saved word overwritten.
-            ["mov\tlr, r3", "bx\tlr"],
-            ["push\t{r4, lr}", "sub\tsp, #8", "cbz\tr0, 10000008 <x>", "add\tsp, #8", "pop\t{r4, pc}"],
-            ["push\t{r4, lr}", "sub\tsp, #8", "str\tr0, [sp, #12]", "add\tsp, #8", "pop\t{r4, pc}"],
-            ["mov\tsp, r7", "bx\tlr"],
+            (prologue, "cbz\tr0, 10000006 <x>", "push\t{lr}", "pop\t{pc}", "push\t{r1}", "pop\t{pc}"),
+            (leaves, "push\t{lr}", "push\t{r1}", "pop\t{pc}"),
+            # lr replaced, before a return and before its save; a branch into the epilogue.
+            (leaves, "mov\tlr, r3", "bx\tlr"),
+            (prologue, "mov\tlr, r3", "push\t{lr}", "pop\t{pc}"),
+            (prologue, "push\t{r4}", "push\t{lr}", "pop\t{r4, pc}"),
+            (leaves, "push\t{r4, lr}", "sub\tsp, #8", "cbz\tr0, 10000008 <x>", "add\tsp, #8", "pop\t{r4, pc}"),
+            # The saved word overwritten, also between two parts of the prologue, and the caller's.
+            (overwrites, "push\t{r4, lr}", "sub\tsp, #8", "str\tr0, [sp, #12]", "add\tsp, #8", "pop\t{r4, pc}"),
+            (prologue, "push\t{r4, lr}", "stmia.w\tsp, {r0, r1}", "sub\tsp, #8", "add\tsp, #8", "pop\t{r4, pc}"),
+            (overwrites, "push\t{r4, lr}", "str\tr0, [sp, #12]", "pop\t{r4, pc}"),
+            (overwrites, "str\tr0, [sp, #24]", "bx\tlr"),
+            # sp changed on another way than out, or in a way the check does not read.
+            ("raises sp away from an exit", "push\t{r4, lr}", "add\tsp, #8", "b.n\t10000004 <x>"),
+            (unknown, "mov\tsp, r7", "bx\tlr"),
+            (unknown, "msr\tCONTROL, r0", "bx\tlr"),
         ):
-            errors = self.check(dis(*((0x10000000 + 2 * n, insn) for n, insn in enumerate(body))))
-            self.assertTrue(any(re.search(r"lowers sp|restoring|overwrite|unknown way", e) for e in errors), (body, errors))
+            errors = self.check(dis(*((0x10000000 + 2 * n, insn) for n, insn in enumerate(body))), fill=False)
+            self.assertTrue(any(want in e for e in errors), (want, body, errors))
+        # `movs` between two parts of the prologue is not a conditional `mov`.
+        split = ["push\t{r4, lr}", "movs\tr4, #0", "sub\tsp, #8", "str\tr0, [sp, #4]", "add\tsp, #8", "pop\t{r4, pc}"]
+        self.assertEqual(self.check(dis(*((0x10000000 + 2 * n, insn) for n, insn in enumerate(split)))), [])
         # A scratch word may go to another register.
         self.assertEqual(self.check(dis((0x10000000, "push\t{r3, lr}"), (0x10000002, "pop\t{r2, pc}"))), [])
 
@@ -196,6 +210,8 @@ class StaticCheck(unittest.TestCase):
         # A pair in one IT block does not mix with the low half before it.
         body = [(0, "movw\tr1, #20480"), (4, "itt\tne"), (6, "movwne\tr1, #24640"), (10, "movtne\tr1, #8192")]
         self.assertEqual(self.check(dis(*((0x10000000 + at, insn) for at, insn in body))), [])
+        # `movs` sets a low half too.
+        self.assertEqual(self.check(dis((0x10000000, "movs\tr1, #64"), (0x10000002, "movt\tr1, #8192"))), [])
         # A literal is a word of the function that no branch table holds.
         for offset, ok in ((4, True), (320, False)):
             text = dis((0x10000000, f"ldr\tr0, [pc, #{offset}]"), (0x10000002, "b.n\t10000002 <x>"), (0x10000008, ".word\t0x20006040"))
@@ -205,9 +221,32 @@ class StaticCheck(unittest.TestCase):
     def test_control_runs_into_instructions_and_extents_are_unambiguous(self):
         errors = self.check(dis((0x10000000, "b.n\t10000004 <x>"), (0x10000004, ".short\t0x4718")), fill=False)
         self.assertTrue(any("b.n to 0x10000004, not an instruction" in e for e in errors), errors)
+        for body, want in (
+            ([(0x10000000, "nop"), (0x10000002, ".short\t0x4718")], "nop  runs into 0x10000002, not an instruction"),
+            ([(0x10000000, "nop")], "nop  runs into 0x10000100, not an instruction"),
+            ([(0x10000002, "bx\tlr")], "__rp1_p0_SysTick has no instruction at its start"),
+            ([(0x10000000, "bl\t20001004 <x>"), (0x20001004, "bx\tlr")], "bl to 0x20001004, inside resident_helper"),
+        ):
+            errors = self.check(dis(*body), fill=False)
+            self.assertTrue(any(want in e for e in errors), (body, errors))
         call = dis((0x10000010, "bl\t20001000 <resident_helper>"))
         errors = self.check(call, nm=NM + "20001000 00000002 t short_alias\n")
         self.assertTrue(any("shares bytes with" in e for e in errors), errors)
+
+    def test_an_unknown_or_exception_instruction_is_refused(self):
+        for insn, want in (
+            ("mcr\t15, 0, r0, cr7, cr5, 0", "cannot be read"),
+            ("ldmia.w\tr4!, {r0, unknown}", "cannot be read"),
+            ("mov.w\tr0, #0x20005000", "cannot be read"),
+            ("blx\tr3 ; comment", "cannot be read"),
+            ("svc\t0", "raises an exception"),
+            ("bkpt\t0x0000", "raises an exception"),
+            ("udf\t#254", "raises an exception"),
+        ):
+            errors = self.check(dis((0x10000000, insn), (0x10000004, "bx\tlr")))
+            self.assertTrue(any(e.startswith("0x10000000: ") and want in e for e in errors), (insn, errors))
+        errors = self.check(dis((0x10000000, "blx\tr3"), (0x10000000, "nop")))
+        self.assertIn("0x10000000: two instructions in the listing", errors)
 
     def test_a_branch_into_no_sized_function_fails(self):
         # A resident landing point without a symbol, whose next edge leaves the resident part.
@@ -234,6 +273,11 @@ class StaticCheck(unittest.TestCase):
         self.assertEqual(reached, 4)
         errors = self.check(body(0x1001, 0x2000) + "\n" + dis((0x20001004, "blx\tr0")), nm=nm)
         self.assertTrue(any("0x20001004: indirect branch" in e for e in errors), errors)
+        # Into the middle of a function, or to an even address.
+        errors = self.check(body(0x1005, 0x2000), nm=nm)
+        self.assertTrue(any("jumps to 0x20001004, inside resident_helper" in e for e in errors), errors)
+        errors = self.check(body(0x1000, 0x2000), nm=nm)
+        self.assertTrue(any("is not a movw/movt/bx ip thunk" in e for e in errors), errors)
         # Out of the resident part, or not the three instructions of a thunk.
         errors = self.check(body(0x2001, 0x2000), nm=nm)
         self.assertTrue(any("leaves the resident part for 0x20002000" in e for e in errors), errors)
@@ -246,7 +290,11 @@ class StaticCheck(unittest.TestCase):
                        (0x10000018, f"movt\tr4, #{high}"))
             errors = self.check(text)
             self.assertTrue(any(f"in {place}, not a resident static" in e for e in errors), (place, errors))
-        self.assertTrue(self.check(dis((0x10000040, ".word\t0x20005000"))))
+        # A literal word, after the end of the code.
+        word = lambda value: dis((0x10000040, "bx\tlr"), (0x10000044, f".word\t{value:#x}"))
+        self.assertFalse(any("addresses" in e for e in self.check(word(0x20006040), fill=False)))
+        errors = self.check(word(0x20005000), fill=False)
+        self.assertIn("0x10000044: addresses 0x20005000 in .rodata, not a resident static", errors)
 
     def test_resident_statics_the_link_page_and_registers_pass(self):
         lines = []
@@ -272,9 +320,13 @@ class StaticCheck(unittest.TestCase):
         ):
             errors = self.check("", nm=NM.replace(old, new))
             self.assertTrue(any(want in e for e in errors), errors)
+        # An absolute symbol is in no section.
+        errors = self.check("", nm=NM.replace("20006020 00000018 d", "20006020 00000018 A"))
+        self.assertTrue(any("expected one rp1::safety::OUTPUTS" in e for e in errors), errors)
         # A second static with a trusted name, outside its section.
         nm = NM.replace("20005000 00000004 r app::CONST", "20005000 00000004 r rp1_hal::safety::io::WORDS")
-        self.assertTrue(self.check(dis((0x10000040, ".word\t0x20005000")), nm=nm))
+        errors = self.check(dis((0x10000000, "mov.w\tr0, #536891392")), nm=nm)
+        self.assertIn("0x10000000: addresses 0x20005000 in .rodata, not a resident static", errors)
 
     def test_a_handler_outside_the_resident_isram_fails(self):
         errors = self.check("", nm=NM.replace("10000100 00000040 T __rp1_p1_SysTick", "20002000 00000040 T __rp1_p1_SysTick"))

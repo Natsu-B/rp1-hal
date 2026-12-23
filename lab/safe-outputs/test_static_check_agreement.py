@@ -35,6 +35,10 @@ def load(path):
 
 
 def main():
+    # Both checks know the same instructions.
+    table = open(os.path.join(HERE, "..", "..", "cargo-rp1", "src", "mnemonic.rs")).read()
+    table = table[table.index("const BASES"):]
+    assert set(re.findall(r'"(\w+)"', table[:table.index("];")])) == static_check.KNOWN
     names = sorted(n[:-4] for n in os.listdir(FIXTURES) if n.endswith(".txt"))
     assert names, "no fixtures"
     for name in names:
