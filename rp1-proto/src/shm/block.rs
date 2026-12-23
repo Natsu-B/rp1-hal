@@ -50,7 +50,10 @@ impl<T: Message> Block<T> {
         self.seq = unsafe { ld(self.base, 0) }.wrapping_add(1) | 1;
         unsafe { st(self.base, 0, self.seq) };
         barrier();
-        BlockWriter { block: self }
+        BlockWriter {
+            block: self,
+            _not_send: PhantomData,
+        }
     }
     /// Current SeqLock sequence (one aligned load). Cheap change detection for pollers: an
     /// unchanged even value means no write section ran since it was last seen, unless 2^31
@@ -89,8 +92,16 @@ impl<T: Message> Block<T> {
         BlockReader { block: self }
     }
 }
+/// An open write section. It ends on the thread that opened it.
+///
+/// ```compile_fail,E0277
+/// fn section_on_another_thread(section: rp1_proto::shm::BlockWriter<'static, u32>) {
+///     std::thread::spawn(move || section.commit());
+/// }
+/// ```
 pub struct BlockWriter<'a, T> {
     block: &'a mut Block<T>,
+    _not_send: PhantomData<*mut ()>,
 }
 impl<T: Message> BlockWriter<'_, T> {
     fn data(&mut self) -> *mut u8 {

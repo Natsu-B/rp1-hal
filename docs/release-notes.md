@@ -27,6 +27,9 @@ STATIC
   that replaced only a part of the value could publish words that a killed writer had left. `write`
   still repairs the block, and `unsafe reclaim` closes the section as it is. Host tests.
 
+- **Breaking. STATIC.** `rp1_proto::shm::BlockWriter` is not `Send`: a write section ends on the
+  thread that opened it.
+
 - **STATIC.** `cargo rp1 bundle` without `--loader` fails if the output directory already holds
   `rp1boot.img`. The old loader was left there and missing from `manifest.txt`. Host test.
 
