@@ -51,6 +51,7 @@ int main(void)
     _Static_assert(_Generic((Matrix *)0, uint16_t (*)[2][3]: 1, default: 0), "dimensions");
     _Static_assert(_Generic(&((Batch *)0)->targets, Target (*)[2]: 1, default: 0), "targets");
     _Static_assert(_Generic(&((Batch *)0)->matrix, Matrix *: 1, default: 0), "matrix");
+    _Static_assert(_Generic(((Target *)0)->velocity, int32_t: 1, default: 0), "velocity");
     uint64_t h = hash("acme.Target.v1") ^ sizeof(Target);
     h = FIELD(h, hash("i32"), Target, position);
     h = FIELD(h, hash("i32"), Target, velocity);
