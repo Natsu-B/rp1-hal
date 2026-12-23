@@ -392,9 +392,10 @@ fn on_stack(line: &Line<'_>) -> bool {
     line.args.contains("[sp") || line.args.starts_with("sp,")
 }
 
-/// The frame: every instruction that lowers sp comes before any branch, call or branch target,
-/// and only the first one saves lr. No other instruction up to the last one uses lr or the stack
-/// or raises sp: the saved lr would lie below sp, where an exception overwrites it.
+/// The frame: every instruction that lowers sp comes before any branch, call, branch target or
+/// conditional instruction, and only the first one saves lr. No other instruction up to the
+/// last one uses lr or the stack or raises sp: the saved lr would lie below sp, where an
+/// exception overwrites it.
 fn prologue(body: &[Line<'_>], targets: &BTreeSet<u32>) -> Result<Frame, Error> {
     let lowers: Vec<(usize, u32, u16)> = body
         .iter()
@@ -415,7 +416,7 @@ fn prologue(body: &[Line<'_>], targets: &BTreeSet<u32>) -> Result<Frame, Error> 
         let lowers = matches!(line.stack, Stack::Lowers(..));
         !targets.contains(&line.at)
             && !line.transfers()
-            && !(lowers && line.condition.is_some())
+            && line.condition.is_none()
             && (n == first || line.names & LR == 0)
             && (lowers || line.stack == Stack::Keeps && !on_stack(line))
     });

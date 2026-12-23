@@ -408,6 +408,19 @@ fn a_function_returns_with_the_lr_it_was_entered_with() {
         0x06,
         "sub sp, #8 lowers sp outside a prologue",
     );
+    // A conditional instruction between two parts of the prologue.
+    refused(
+        &[
+            (0x00, "push\t{lr}"),
+            (0x02, "it\tne"),
+            (0x04, "movne\tr1, #0"),
+            (0x06, "sub\tsp, #8"),
+            (0x08, "add\tsp, #8"),
+            (0x0a, "pop\t{pc}"),
+        ],
+        0x06,
+        "sub sp, #8 lowers sp outside a prologue",
+    );
     // sp raised between two parts of the prologue: the saved lr lies below it for a while.
     for body in [
         ["push\t{lr}", "add\tsp, #8", "sub\tsp, #8", "pop\t{pc}"],
