@@ -67,6 +67,7 @@ jobs:
       # The Linux lab tool enables rp1-linux's test-hooks; built alone so that the default
       # build sees rp1-linux as products do.
       - run: cargo clippy --locked -p shm-linux --all-targets -- -D warnings
+      - run: cargo clippy --locked -p takeover-q-client --all-targets --features fake -- -D warnings
       - run: cargo clippy --locked -p rp1-hal --all-targets --features eh-nb -- -D warnings
       # The lab entry points.
       - run: cargo clippy --locked -p rp1-hal --all-targets --features test-hooks -- -D warnings
@@ -91,6 +92,8 @@ jobs:
       # Includes the trybuild UI tests and rp1-build's no_local_paths check.
       - run: cargo test --locked --workspace
       - run: cargo test --locked -p rp1-hal --features eh-nb
+      # The host stand-in for the CM5; the workspace run leaves it out.
+      - run: cargo test --locked -p takeover-q-client --features fake
       # The safety outputs (also unified into the workspace run by lab/safe-outputs).
       - run: cargo test --locked -p rp1-hal --features safety
       - run: cargo test --locked -p rp1-rt --features safety
@@ -132,6 +135,7 @@ jobs:
           - { package: l2-startup-poll, name: h2, features: --no-default-features --features h2, stack: '1' }
           - { package: l2-startup-poll, name: h5, features: --no-default-features --features h5, stack: '1' }
           - { package: l2-startup-wake, stack: '1' }
+          - { package: takeover-q, stack: '1' }
           - { package: unobserved-hw, budget: unobserved-hw }
           - { package: fault-inject, bin: fault-inject, features: --features firmware }
           - { package: log-end }
@@ -234,7 +238,7 @@ jobs:
           cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.bin || matrix.package }}
           --hot-exits ${{ matrix.hot_exits || '0' }}
       - name: Check the link NOTE version
-        if: matrix.package == 'dual-core' || startsWith(matrix.package, 'ping-') || startsWith(matrix.package, 'l2-startup-') || matrix.package == 'irq-proof' || matrix.package == 'shm-firmware'
+        if: matrix.package == 'dual-core' || startsWith(matrix.package, 'ping-') || startsWith(matrix.package, 'l2-startup-') || matrix.package == 'takeover-q' || matrix.package == 'irq-proof' || matrix.package == 'shm-firmware'
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} --require-note-version 0x204
       - name: Check the size budget
         if: matrix.budget
@@ -335,6 +339,12 @@ jobs:
           export OBJDUMP="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
           python3 lab/ring-lap/reread_order.py target/aarch64-unknown-linux-musl/release/ring-lap 256 word-then-seq
           python3 lab/ring-lap/reread_order.py lab/ring-lap/control/target/aarch64-unknown-linux-musl/release/ring-lap-control 256 seq-then-word
+      # lab/takeover-q: nothing may lie between the owner's last store and its release.
+      - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p takeover-q-client
+      - name: Check the takeover client's last store
+        run: |
+          export OBJDUMP="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-objdump"
+          python3 lab/takeover-q/cut_order.py target/aarch64-unknown-linux-musl/release/takeover-q-client
       # lab/ticket-rearm: ping-client's `ticket-rearm` reader built against rp1-linux before the re-arm fix.
       - run: cargo build --locked --release --target aarch64-unknown-linux-musl --manifest-path lab/ticket-rearm/control/Cargo.toml
 
