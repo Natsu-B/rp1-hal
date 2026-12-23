@@ -935,3 +935,93 @@ fn a_bundle_uses_the_checked_snapshot() {
         assert_eq!(bundle.data(&bundle.get(FIRMWARE).unwrap()), original);
     }
 }
+
+/// The safety rules through the ELF: symbols, sections and the bytes of `.shared`.
+#[test]
+fn the_safety_outputs_of_a_linked_image_are_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler = |core: u32, literal: &str| {
+        format!(
+            "
+    .section .isram.rp1_resident.tick{core},\"ax\",%progbits
+    .balign 4
+    .global __rp1_p{core}_SysTick
+    .type __rp1_p{core}_SysTick,%function
+    .thumb_func
+__rp1_p{core}_SysTick:
+    ldr r0, 1f
+    bx lr
+    .balign 4
+1:  .word {literal}
+    .size __rp1_p{core}_SysTick, . - __rp1_p{core}_SysTick
+"
+        )
+    };
+    let table = "\"app::rp1::safety::TABLE\"";
+    let rows = "\"app::rp1::safety::OUTPUTS\"";
+    let asm = format!(
+        "{LEAF}{}{}
+    .section .shared.rp1_resident.table,\"aw\",%progbits
+    .balign 4
+    .type {table},%object
+{table}: .word 0x56050d00, {rows}, 1
+    .size {table}, . - {table}
+    .type {rows},%object
+{rows}: .word 0x630c
+    .size {rows}, . - {rows}
+    .section .rodata.other,\"a\",%progbits
+    .balign 4
+    .type \"app::CONST\",%object
+\"app::CONST\": .word 1
+    .size \"app::CONST\", . - \"app::CONST\"
+",
+        handler(0, table),
+        handler(1, rows)
+    );
+    let elf = link(dir.path(), &asm, [0; 4]);
+    let mut bytes = fs::read(&elf).unwrap();
+    let file = object::File::parse(&*bytes).unwrap();
+    let address = |name: &str| {
+        let symbol = file.symbols().find(|s| s.name() == Ok(name)).unwrap();
+        symbol.address() as u32
+    };
+    let offset = |section: &str, address: u32| {
+        let section = file.section_by_name(section).unwrap();
+        let (start, _) = section.file_range().unwrap();
+        (start + u64::from(address) - section.address()) as usize
+    };
+    let vectors = [0, 1].map(|core: u32| {
+        (
+            offset(".vectors", 0x2000_0000 + core * 512 + 15 * 4),
+            address(&format!("__rp1_p{core}_SysTick")) | 1,
+        )
+    });
+    let pointer = offset(".shared", address("app::rp1::safety::TABLE") + 4);
+    let literal = offset(".isram", (address("__rp1_p0_SysTick") & !1) + 4);
+    let other = address("app::CONST");
+    let reached = |bytes: &[u8]| {
+        let file = object::File::parse(bytes).unwrap();
+        cargo_rp1::check_instructions(
+            &file,
+            OsStr::new("arm-none-eabi-objdump").as_ref(),
+            0x2000_b000,
+            true,
+        )
+        .map(|(_, resident, _)| resident.unwrap().safety_path)
+    };
+    let error = reached(&bytes).unwrap_err().to_string();
+    assert!(error.contains("vector 15 of proc0 installs"), "{error}");
+    for (at, handler) in vectors {
+        put_word(&mut bytes, at, handler);
+    }
+    assert_eq!(reached(&bytes).unwrap(), Some(2));
+    for (at, want) in [
+        (pointer, "app::rp1::safety::TABLE +4 points to"),
+        (literal, "__rp1_p0_SysTick: addresses"),
+    ] {
+        let mut changed = bytes.clone();
+        put_word(&mut changed, at, other);
+        let error = reached(&changed).unwrap_err().to_string();
+        assert!(error.contains(want), "{error}");
+    }
+}
