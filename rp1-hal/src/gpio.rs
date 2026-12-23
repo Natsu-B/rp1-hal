@@ -282,11 +282,7 @@ impl<const N: u8> Pin<N> {
     /// then writes `pad_bits` (PADS_BANK0: OD 7, IE 6, DRIVE 5:4, PUE 3, PDE 2, SCHMITT 1,
     /// SLEWFAST 0).
     pub(crate) fn into_alternate(self, fsel: u8, idle: u32, pad_bits: u32) -> Pin<N, Alternate> {
-        write(0x4001_7004, 1 << 19);
-        write(pad(N), 0x80 | idle);
-        write(0x400e_3004, 1 << N);
-        write(ctrl(N), u32::from(fsel));
-        write(pad(N), pad_bits);
+        configure_alternate_mmio(N, fsel, idle, pad_bits);
         Pin { _mode: PhantomData }
     }
     /// Routes the pin as a GPIO output with the default pad settings.
@@ -310,6 +306,19 @@ impl<const N: u8> Pin<N> {
         configure_input(&mut Mmio, N, config);
         Pin { _mode: PhantomData }
     }
+}
+
+#[inline(never)]
+fn configure_alternate_mmio(n: u8, fsel: u8, idle: u32, pad_bits: u32) {
+    configure_alternate(&mut Mmio, n, fsel, idle, pad_bits);
+}
+
+fn configure_alternate(io: &mut impl Registers, n: u8, fsel: u8, idle: u32, pad_bits: u32) {
+    io.write(0x4001_7004, 1 << 19);
+    io.write(pad(n), 0x80 | idle);
+    io.write(0x400e_3004, 1 << n);
+    io.write(ctrl(n), u32::from(fsel));
+    io.write(pad(n), pad_bits);
 }
 
 fn configure_output(io: &mut impl Registers, n: u8, high: bool, config: PadConfig) {
@@ -466,6 +475,45 @@ mod tests {
         fn write(&mut self, address: usize, value: u32) {
             self.regs.insert(address, value);
             self.writes.push((address, value));
+        }
+        fn write_relaxed(&mut self, address: usize, _value: u32) {
+            panic!("unexpected relaxed write at {address:#x}");
+        }
+    }
+
+    #[test]
+    fn alternate_helper_matches_per_pin_register_sequence() {
+        let pads = [
+            (0x00, 0x80),
+            (0x46, 0x63),
+            (0x7a, 0x7a),
+            (0x46, 0x16),
+            (0x4a, 0x1a),
+            (0x7f, 0xff),
+        ];
+        for n in 0u8..28 {
+            let expected_pad = 0x400f_0004 + usize::from(n) * 4;
+            let expected_ctrl = 0x400d_0004 + usize::from(n) * 8;
+            for fsel in 0u8..=31 {
+                for (idle, pad_bits) in pads {
+                    let mut io = Fake {
+                        regs: BTreeMap::new(),
+                        writes: Vec::new(),
+                    };
+                    configure_alternate(&mut io, n, fsel, idle, pad_bits);
+                    assert_eq!(
+                        io.writes,
+                        [
+                            (0x4001_7004, 1 << 19),
+                            (expected_pad, 0x80 | idle),
+                            (0x400e_3004, 1u32 << n),
+                            (expected_ctrl, u32::from(fsel)),
+                            (expected_pad, pad_bits),
+                        ],
+                        "pin {n} fsel {fsel} idle {idle:#x} pad_bits {pad_bits:#x}"
+                    );
+                }
+            }
         }
     }
 
