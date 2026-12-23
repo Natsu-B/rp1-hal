@@ -13,6 +13,7 @@ and [docs/protocol.md](../../docs/protocol.md) §4.1 says what must follow.
 | H2 | `l2-startup-poll`, `h2` | a local `enable` timeout publishes nothing and a later call reaches Ready |
 | H5 | `l2-startup-poll`, `h5` | new and old handles are refused at epochs 3/2, 4/2 and 4/4 with status still Ready, ring no startup doorbell and leave the link words as they were |
 | killed | `ping-poll`, unmodified | after a starter that died before posting, the next start fails at its deadline, the owner word stays DIRTY and no request is sampled |
+| posted | `pm-instrument`, unmodified | after a starter that died between its request and its doorbell, the next start rings for that request and reaches Ready without posting |
 | attach | `ping-wake`, unmodified | after a client that died between its seq commit and its doorbell, the open of the next client wakes RP1: with the Linux → RP1 ring empty (`tx`) and with the RP1 → Linux ring full (`credit`) |
 
 ## The hooks
@@ -62,6 +63,7 @@ image h2 l2-startup-poll --no-default-features --features h2
 image h5 l2-startup-poll --no-default-features --features h5
 image ping-poll ping-poll
 image ping-wake ping-wake
+image pm-instrument pm-instrument
 cargo build --locked --release --target aarch64-unknown-linux-musl -p ping-client -p linux-status --bins
 ```
 
@@ -75,7 +77,7 @@ One cold boot per row. Capture UART0 and the console from before reset and disab
 client: any earlier start spoils the row. Log in as root, load generic UIO and run `dmesg -n 1`.
 Run H1 within 100 s of `PLAT_INIT` and H2 within 100 s of its first timeout. The client reads the
 age of the `enable` call from RP1's heartbeat and prints `L2_MISSED` without a store if too little
-is left. Reboot after H5 and after the killed row, and after an H1 that failed or was interrupted
+is left. Reboot after H5 and after the killed and posted rows, and after an H1 that failed or was interrupted
 past its claim: they leave the link unusable, H1 on purpose, because nobody can tell then what is
 still in flight.
 
@@ -92,6 +94,24 @@ still in flight.
 # killed, on ping-poll: the first command ends with SIGKILL
 "$B/l2-startup" kill-starter; "$B/l2-startup" join 10
 ```
+
+```sh
+# posted, on pm-instrument: the first command ends with SIGKILL
+"$B/l2-startup" kill-starter posted; "$B/l2-startup" join-posted 10
+```
+
+`kill-starter posted` marks the owner word DIRTY, stores the request that the product posts for this
+firmware with a readback, and kills itself instead of ringing. The image must have no heartbeat on
+proc0: the tick of `ping-poll` and `ping-wake` ends proc0's WFE every second, and proc0 then finds
+the request without a doorbell. `pm-instrument` waits in `enable_on_request`, which has no deadline
+either. `join-posted` first watches for 3 s that the status stays 0, or the row is UNDECIDED,
+because another event woke proc0. Then it is `join`. After Ready, `pm-instrument` waits for its own
+client, and the owner word stays DIRTY until the next reload.
+
+**The control is required**: the same row with a client built from a tree whose `rp1-linux` does not
+ring for a posted request (`00b2fd3c` with this `lab/ping-client`) must end in `TakeoverUnproven` at
+the deadline, and the verifier must print FAIL. Without it a PASS does not show that the ring
+started RP1.
 
 ```sh
 # attach, on ping-wake: each attach-dead ends with SIGKILL
@@ -146,6 +166,10 @@ RP1_STATUS epoch=4 shm=Ready shm_generation=G ...
 KILLED_STARTER owner=1 request=0x0 status=0
 JOIN owner_before=1 result=TakeoverUnproven deadline_us=10000000 elapsed_us>=10000000 requests=0x0 owners=0x1 samples=N max_gap_us=M owner_after=1 request=0x0 status=0
 
+KILLED_STARTER owner=1 request=R status=0      (R is 0x5251 and the caps, 0x5251000b here)
+POSTED_QUIET quiet_us>=3000000 request=R status=0
+JOIN owner_before=1 result=Ok(G) deadline_us=10000000 elapsed_us<=1000000 requests=R owners=0x1 samples=N max_gap_us=M owner_after=1 request=R status=1
+
 PING_STARTUP ... result=Ok(G)
 PING_READY mode=wake generation=G
 ATTACH_DEAD side=tx ticket=T seq=T ack=A used=0
@@ -161,13 +185,14 @@ python3 lab/l2-startup/verify.py h1 0 UART0 CONSOLE    # owner 1 for h1-wake
 python3 lab/l2-startup/verify.py h2 UART0 CONSOLE
 python3 lab/l2-startup/verify.py h5 CONSOLE
 python3 lab/l2-startup/verify.py killed CONSOLE
+python3 lab/l2-startup/verify.py posted CONSOLE
 python3 lab/l2-startup/verify.py attach CONSOLE
 ```
 
 Each prints one `L2_VERDICT row=... result=PASS|FAIL|UNDECIDED` line (exit 0, 1, 2). The lines of a
 row must come once each and in this order. UNDECIDED means that the case did not arise or was not
 caught: an `L2_MISSED` line, an H1 whose ticket, publication or interrupt baseline was not sampled
-or whose interrupt count was seen after 10 s, or a killed row that returned more than 1 s late.
+or whose interrupt count was seen after 10 s, a killed row that returned more than 1 s late, or a posted row that reached Ready after more than 1 s.
 Repeat the row on a new boot.
 
 ## What a PASS leaves open

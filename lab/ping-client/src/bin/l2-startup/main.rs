@@ -5,7 +5,9 @@
 //! l2-startup h2             start normally, once proc0's first `enable` has timed out
 //! l2-startup h5             a new and an old handle at each held epoch step
 //! l2-startup kill-starter   mark the starter's owner word DIRTY and die before posting
+//! l2-startup kill-starter posted   the same after posting, before the doorbell
 //! l2-startup join SECONDS   the normal IRQ start, timed
+//! l2-startup join-posted SECONDS   the same, once RP1 was seen asleep on the posted request
 //! l2-startup attach-dead tx|credit   commit a sleeping RP1's ticket and die before the doorbell
 //! l2-startup attach tx|credit        the normal client after that
 //! ```
@@ -34,7 +36,7 @@ impl std::fmt::Display for Missed {
 
 impl std::error::Error for Missed {}
 
-const USAGE: &str = "usage: l2-startup h1 poll|wake | h2 | h5 | kill-starter | join SECONDS | attach-dead tx|credit | attach tx|credit";
+const USAGE: &str = "usage: l2-startup h1 poll|wake | h2 | h5 | kill-starter [posted] | join SECONDS | join-posted SECONDS | attach-dead tx|credit | attach tx|credit";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -43,9 +45,11 @@ fn main() -> ExitCode {
         ["h1", mode @ ("poll" | "wake")] => starter::bad_request(mode),
         ["h2"] => starter::after_timeout(),
         ["h5"] => epochs::run(),
-        ["kill-starter"] => starter::kill(),
-        ["join", seconds] => match seconds.parse() {
-            Ok(seconds @ 1..=60) => starter::join(seconds),
+        ["kill-starter"] => starter::kill(false),
+        ["kill-starter", "posted"] => starter::kill(true),
+        [row @ ("join" | "join-posted"), seconds] => match seconds.parse() {
+            Ok(seconds @ 1..=60) if row == "join" => starter::join(seconds),
+            Ok(seconds @ 1..=60) => starter::join_posted(seconds),
             _ => Err(USAGE.into()),
         },
         ["attach-dead", side] => side.parse().map_err(Into::into).and_then(attach::die),

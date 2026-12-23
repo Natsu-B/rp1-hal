@@ -42,6 +42,11 @@ KILLED = ("KILLED_STARTER owner=1 request=0x0 status=0\nKilled\n"
           "JOIN owner_before=1 result=TakeoverUnproven deadline_us=10000000 elapsed_us=10000214 requests=0x0 "
           "owners=0x1 samples=4100000 max_gap_us=61 owner_after=1 request=0x0 status=0\n")
 
+POSTED = ("KILLED_STARTER owner=1 request=0x5251000b status=0\nKilled\n"
+          "POSTED_QUIET quiet_us=3000410 request=0x5251000b status=0\n"
+          "JOIN owner_before=1 result=Ok(2) deadline_us=10000000 elapsed_us=2210 requests=0x5251000b "
+          "owners=0x1 samples=900 max_gap_us=61 owner_after=1 request=0x5251000b status=1\n")
+
 ATTACH = (ready("wake") +
           "ATTACH_DEAD side=tx ticket=5 seq=5 ack=3 used=0\nKilled\n"
           "ATTACH side=tx ticket=5 quiet_us=3000040 woken=1 wake_us=190 messages=ok\n"
@@ -205,6 +210,29 @@ class Rows(unittest.TestCase):
                 self.rejects(reason, "killed", self.change(KILLED, old, new))
         late = self.change(KILLED, "elapsed_us=10000214", "elapsed_us=11000001")
         self.rejects("after the deadline", "killed", late, code=2)
+
+    def test_posted(self):
+        self.passes("posted", POSTED)
+        # What a client that does not ring for a posted request gives.
+        control = self.change(POSTED, "result=Ok(2)", "result=TakeoverUnproven")
+        control = self.change(control, "elapsed_us=2210", "elapsed_us=10000214")
+        self.rejects("start result TakeoverUnproven", "posted", self.change(control, "status=1", "status=0"))
+        for old, new, reason in [
+            ("owner=1 request=0x5251000b", "owner=1 request=0x0", "KILLED_STARTER request=0x0"),
+            ("owner=1 request", "owner=2 request", "KILLED_STARTER owner=2"),
+            ("quiet_us=3000410", "quiet_us=2999999", "quiet_us=2999999"),
+            ("410 request=0x5251000b", "410 request=0x5251000f", "POSTED_QUIET request=0x5251000f"),
+            ("requests=0x5251000b", "requests=0x5251000f", "requests=0x5251000f"),
+            ("owners=0x1", "owners=0x3", "owners=0x3"),
+            ("owner_after=1", "owner_after=2", "owner_after=2"),
+            ("Killed\n", ready(), "started in this boot"),
+        ]:
+            with self.subTest(new=new):
+                self.rejects(reason, "posted", self.change(POSTED, old, new))
+        late = self.change(POSTED, "elapsed_us=2210", "elapsed_us=1000001")
+        self.rejects("Ready after 1000001 us", "posted", late, code=2)
+        woke = POSTED.split("POSTED_QUIET")[0] + "L2_MISSED status 0x1 without a doorbell after 9 us\n"
+        self.rejects("without a doorbell", "posted", woke, code=2)
 
     def test_attach(self):
         self.passes("attach", ATTACH)

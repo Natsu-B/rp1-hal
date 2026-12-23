@@ -1,4 +1,4 @@
-//! Rows H1 and H2, and the killed starter.
+//! Rows H1 and H2, and the starters killed before and after posting.
 use super::{
     Missed, Result, outcome,
     page::{self, Doorbell, Page},
@@ -7,9 +7,10 @@ use ping_protocol::l2_startup::{CALLS, ENABLE_S, ENTERED, H1, H2, IMAGE, REPLY};
 use rp1_linux::{Firmware, fixture::LinkWords};
 use rp1_proto::{
     link,
+    note::LinkWake,
     status::{BEAT, BLOCKS, CoreState, PLAT_PCIE, PLAT_PCIE_UP, STATE},
     uio,
-    wake::{REQUEST_TAG, mailbox, owner},
+    wake::{LATCHED_WAKE, REQUEST_TAG, RPC_REPLY_WAKE, STARTUP_WAKE, mailbox, owner},
 };
 use std::{
     fs,
@@ -28,6 +29,8 @@ const UNOFFERED: u32 = 1 << 15;
 const IGNORE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `ping-client --test`'s timeout, which starts after it was spawned.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long proc0 must leave a posted request alone before the next client starts.
+const QUIET: Duration = Duration::from_secs(3);
 /// What a trial needs of proc0's `enable`: both timeouts above, a heartbeat and slack.
 const TRIAL_S: u32 = 20;
 
@@ -201,10 +204,20 @@ pub fn after_timeout() -> Result<()> {
     Ok(())
 }
 
-/// Die as a starter does between its owner word and its request.
-pub fn kill() -> Result<()> {
-    let (page, _) = Page::open()?;
+/// The request that the product client posts for this firmware.
+fn request(config: &LinkWake) -> u32 {
+    let optional = config.offered_caps & RPC_REPLY_WAKE;
+    REQUEST_TAG | config.required_caps | LATCHED_WAKE | STARTUP_WAKE | optional
+}
+
+/// Die as a starter does between its owner word and its request, or, if `posted`, between its
+/// request and the doorbell.
+pub fn kill(posted: bool) -> Result<()> {
+    let (page, config) = Page::open()?;
     page.claim_startup()?;
+    if posted {
+        page.write(link::SHM_REQUEST, request(&config))?;
+    }
     println!(
         "KILLED_STARTER owner={} request={:#x} status={}",
         page.read(owner::offset(owner::STARTUP)),
@@ -213,6 +226,29 @@ pub fn kill() -> Result<()> {
     );
     unsafe { libc::raise(libc::SIGKILL) };
     unreachable!()
+}
+
+/// Watch that proc0 sleeps on the request that a killed starter left, then [`join`].
+pub fn join_posted(seconds: u64) -> Result<()> {
+    let link = LinkWords::open()?;
+    let start = Instant::now();
+    let request = link.read(link::SHM_REQUEST)?;
+    while start.elapsed() < QUIET {
+        let status = link.read(link::SHM_STATUS)?;
+        if status != 0 {
+            let us = start.elapsed().as_micros();
+            return Err(Missed(format!(
+                "status {status:#x} without a doorbell after {us} us"
+            ))
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    println!(
+        "POSTED_QUIET quiet_us={} request={request:#x} status=0",
+        start.elapsed().as_micros()
+    );
+    join(seconds)
 }
 
 /// What the watcher of [`join`] saw between its first sample and the end of the call.
@@ -284,4 +320,18 @@ pub fn join(seconds: u64) -> Result<()> {
         link.read(link::SHM_STATUS)?
     );
     Ok(())
+}
+
+#[test]
+fn a_killed_starter_posts_what_the_product_posts() {
+    // The caps of a firmware without and with a credit ring, as H1 sees the product post them.
+    for (required_caps, offered_caps, word) in [(3, 0xb, 0x5251_000b), (7, 0xf, 0x5251_000f)] {
+        let config = LinkWake {
+            startup_doorbell: Some(26),
+            owner: 1,
+            required_caps,
+            offered_caps,
+        };
+        assert_eq!(request(&config), word);
+    }
 }

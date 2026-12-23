@@ -5,6 +5,7 @@ usage: verify.py h1 OWNER UART0 CONSOLE
        verify.py h2 UART0 CONSOLE
        verify.py h5 CONSOLE
        verify.py killed CONSOLE
+       verify.py posted CONSOLE
        verify.py attach CONSOLE
 
 UART0 is the firmware's log and CONSOLE the output of the Linux commands, each cut to the one
@@ -35,6 +36,9 @@ H5 = [
     ("4", "2", "Restarted", "Restarted"),
     ("4", "4", "TakeoverUnproven", "Restarted"),
 ]
+# A client rings for a posted request within its first poll steps. RP1 then only sets up its
+# window, so a later Ready can be another event's doing and decides nothing.
+POSTED_US = 1_000_000
 # The two directions of row attach, in the order of the run, and the wait that shows RP1 asleep.
 ATTACH_SIDES = ("tx", "credit")
 QUIET_US = 3_000_000
@@ -171,6 +175,23 @@ def killed(console_path):
     return f"elapsed_us={elapsed} claim=sampled samples={join['samples']} max_gap_us={join['max_gap_us']}"
 
 
+def posted(console_path):
+    body = console(console_path)
+    require(not markers(body, "PING_STARTUP", "PING_READY"), "the link was started in this boot")
+    dead, quiet, join = sequence(body, "KILLED_STARTER", "POSTED_QUIET", "JOIN")
+    request = dead["request"]
+    require(re.fullmatch(r"0x5251[0-9a-f]{4}", request), f"KILLED_STARTER request={request}")
+    expect(dead, "KILLED_STARTER", owner="1", status="0")
+    expect(quiet, "POSTED_QUIET", request=request, status="0")
+    require(int(quiet["quiet_us"]) >= QUIET_US, f"quiet_us={quiet['quiet_us']}")
+    result = generation(join["result"])
+    expect(join, "JOIN", owner_before="1", deadline_us=str(DEADLINE_US), requests=request,
+           owners="0x1", owner_after="1", request=request, status="1")
+    elapsed = int(join["elapsed_us"])
+    require(elapsed <= POSTED_US, f"Ready after {elapsed} us", Undecided)
+    return f"generation={result} elapsed_us={elapsed} request={request}"
+
+
 def attach(console_path):
     body = console(console_path)
     startup, ready, *steps = sequence(
@@ -189,7 +210,8 @@ def attach(console_path):
     return " ".join(wakes)
 
 
-ROWS = {"h1": (h1, 3), "h2": (h2, 2), "h5": (h5, 1), "killed": (killed, 1), "attach": (attach, 1)}
+ROWS = {"h1": (h1, 3), "h2": (h2, 2), "h5": (h5, 1), "killed": (killed, 1), "posted": (posted, 1),
+        "attach": (attach, 1)}
 
 
 def main(args):
