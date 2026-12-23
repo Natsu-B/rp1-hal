@@ -40,6 +40,11 @@ def payload(kind, clock, direction="-", rate=25_000_000):
     return "".join(w.to_bytes(4, "little").hex() for w in words)
 
 
+def a_word(value):
+    """One payload word as the trace prints it."""
+    return value.to_bytes(4, "little").hex()
+
+
 def histogram():
     h = [0] * (4 * 256)
     h[0 * 256 + STEADY // 4] = 1_000_000
@@ -455,11 +460,92 @@ class Report(unittest.TestCase):
         out = self.mutate(change, "trace_payload_mismatch=1", status=0)
         self.assertNotIn("id6250000", out)
 
-    def test_payload_race_direct(self):
+    def race(self, stimulus, index, payload, expect, status, mode="thread", also=None):
+        """Replaces one traced request payload; `also` changes the command and its record."""
         def change(batches):
-            find(batches, "thread", "rate-set")["linux"][1]["payload"] = "105e5f00"
-        out = self.mutate(change, "unattributed=1", status=3)
-        self.assertNotIn("id6250000", out)
+            b = find(batches, mode, stimulus)
+            b["linux"][index]["payload"] = payload
+            if also:
+                also(b["linux"][index], b["records"][index + 1])
+        return self.mutate(change, expect, status=status)
+
+    def test_reply_in_request_is_counted(self):
+        """HW, 2026-12-23: a direct-mode RATE_GET's traced request held the rate just set. The
+        sample is left out of the rows; nothing else changes."""
+        for mode in ("thread", "handler"):
+            for stimulus, index, rate, clock, n in (("rate-set", 1, 25_000_000, "i2s", 219),
+                                                    ("rate-set", 2, 25_000_000, "i2s", 219),
+                                                    ("rate-get", 7, 200_000_000, "sys", 109),
+                                                    ("config", 1, 50_000_000, "uart", 109)):
+                with self.subTest(mode=mode, stimulus=stimulus, index=index):
+                    out = self.race(stimulus, index, a_word(rate), "trace_artifacts=1 ", 0, mode)
+                    f = report_fields(out)
+                    self.assertEqual((f["result"], f["unattributed"], f["trace_payload_mismatch"]), ("OK", "0", "0"))
+                    self.assertRegex(out, f"ROW mode={mode} kind=RATE_GET clock={clock} .* n={n} ")
+
+    def test_reply_in_request_follows_the_last_rate_set(self):
+        def change(batches):
+            linux = find(batches, "thread", "rate-set")["linux"]
+            linux[3]["payload"] = payload("RATE_SET", a.CLOCK_IDS["i2s"], rate=6_250_000)
+            linux[5]["payload"] = a_word(6_250_000)
+        self.mutate(change, "trace_artifacts=1 ", status=0)
+
+    def test_reply_in_request_near_misses(self):
+        rate = a_word(25_000_000)
+        for name, stimulus, index, text in (
+                ("other value", "rate-set", 1, a_word(25_000_001)),
+                ("an earlier rate", "rate-set", 1, a_word(50_000_000)),
+                ("another clock's rate", "rate-get", 7, a_word(125_000_000)),
+                ("another clock's ID", "rate-get", 7, a_word(5)),
+                ("both reply words", "rate-set", 1, rate + a_word(0)),
+                ("no payload", "rate-set", 1, ""),
+                ("RATE_SET", "rate-set", 3, rate),
+                ("CONFIG_SET", "config", 0, a_word(50_000_000))):
+            with self.subTest(name):
+                out = self.race(stimulus, index, text, "unattributed=1 ", 3)
+                self.assertIn("trace_artifacts=0 ", out)
+
+    def test_reply_in_request_needs_a_clean_firmware_record(self):
+        rate = a_word(25_000_000)
+
+        def linux_status(t, r):
+            t["status"] = -1
+
+        def firmware_status(t, r):
+            r[a.STATUS] = 0xFFFF_FFFF
+
+        def both_status(t, r):
+            linux_status(t, r)
+            firmware_status(t, r)
+
+        def header(t, r):
+            r[a.HEADER] = header_word(MSG["RATE_SET"], t["seq"])
+
+        def token(t, r):
+            r[a.HEADER] = header_word(MSG["RATE_GET"], t["seq"] + 1)
+
+        def unstable(t, r):
+            r[a.INFO] &= ~a.STABLE
+
+        def short(t, r):  # held off for less than a quiet pass
+            r[a.GAP] = STEADY
+
+        for also, expect, status in ((linux_status, "response status", 1), (firmware_status, "response status", 1),
+                                     (both_status, "unattributed=1 ", 3), (header, "header RATE_SET", 1),
+                                     (token, "token", 1), (unstable, "unattributed=1 ", 3), (short, "held off", 1)):
+            with self.subTest(also.__name__):
+                out = self.race("rate-set", 1, rate, expect, status, also=also)
+                self.assertIn("trace_artifacts=0 ", out)
+
+    def test_reply_in_request_of_a_clock_without_known_rate(self):
+        def recognised(clock, rate):
+            t = dict(command("RATE_GET", a.CLOCK_IDS[clock], 1), payload=a_word(rate))
+            r = [0] * 14
+            r[a.HEADER] = header_word(MSG["RATE_GET"], 1)
+            return a.reply_in_request([t], 0, r, ("RATE_GET", clock, "-"))
+        self.assertTrue(recognised("eth", 125_000_000))
+        self.assertFalse(recognised("adc", 50_000_000))
+        self.assertFalse(recognised("i2s", 50_000_000))  # no RATE_SET before it in the batch
 
     def test_trace_problem_rejects_pairing(self):
         def change(batches):

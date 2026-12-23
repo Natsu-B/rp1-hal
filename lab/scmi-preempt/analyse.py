@@ -20,7 +20,8 @@ end events belong together, with a successful response, and with quiet-pass base
 classes it spans. Its identity (clock, direction) is the wrapper's capture of the request in
 `wrapped` mode (a trace payload that disagrees is counted as trace_payload_mismatch, for
 information) and the trace's request payload otherwise, where a payload that is not the
-stimulus's request leaves the sample unattributed; outside `wrapped` mode the firmware's own
+stimulus's request leaves the sample unattributed, except the one known trace artifact
+(`reply_in_request`), which is left out of the rows and counted as trace_artifacts; outside `wrapped` mode the firmware's own
 stable header must also match the command, or the sample is unattributed. Held off = raw
 interval - the sum of the quiet lengths of the passes it spans (its first pass's class, then
 steady passes and the pass after any poll inside). A class's quiet length is the lower edge of
@@ -38,7 +39,8 @@ counts as evidence only when no IRQ57 ran between the end stamp and its read; `w
 need it for the wrapper's span.
 
 Exit status: 0 OK: no sanity check failed, no batch was rejected (even one without entries),
-every IRQ57 entry of every measured window is a sample (boot included), every planned stage finished and its targets have the planned number of
+every IRQ57 entry of every measured window is a sample (boot included) or a counted trace
+artifact, every planned stage finished and its targets have the planned number of
 samples, the i2s rate was restored, the fixture finished and the UART log matches. 1: a sanity
 check failed. 3 INCOMPLETE: anything else; the rows are still printed, with the counts of every
 exclusion category on the REPORT line.
@@ -94,6 +96,8 @@ PATTERNS = {
     "config": [("CONFIG_SET", "uart", "on"), ("RATE_GET", "uart", "-"), ("CONFIG_SET", "uart", "off")],
     "rate-set": [("RATE_SET", "i2s", "-"), ("RATE_GET", "i2s", "-"), ("RATE_GET", "i2s", "-")],
 }
+# The rates RATE_GET answers for the clocks no stimulus sets (rp1_hal::scmi's board table).
+CONSTANT_RATES = {"uart": 50_000_000, "sys": 200_000_000, "eth": 125_000_000}
 U32 = 0xFFFF_FFFF
 # Procedures copy this script alone, so it keeps its own UART helpers (as lab/labverify's).
 ANSI = re.compile(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[ -/]*[0-~]")
@@ -144,6 +148,26 @@ def describe(t):
     if name == "CONFIG_SET":
         direction = ("on" if words[1] & 1 else "off") if len(words) > 1 else "?"
     return name, clock, direction
+
+
+def reply_in_request(linux, index, r, expected):
+    """The known trace artifact: the traced request of a successful RATE_GET is one word that holds
+    the low word of its reply, the rate, instead of the clock ID. The rate must be the one that
+    `expected`'s clock has: for i2s that of the batch's last RATE_SET before it, otherwise the
+    clock's constant rate. A clock whose rate is not known has no recognised artifact. The
+    firmware's stable header and status in record `r` must be those of the same command."""
+    t = linux[index]
+    name, clock, _ = expected
+    if name != "RATE_GET" or kind(t["pt"], t["msg"]) != name or t["status"] != 0:
+        return False
+    if decode(r[HEADER]) != (t["pt"], t["msg"], t["seq"] & 0x3FF) or r[STATUS] != 0:
+        return False
+    rate = CONSTANT_RATES.get(clock)
+    if clock == "i2s":
+        last = next((p for p in reversed(linux[:index]) if kind(p["pt"], p["msg"]) == "RATE_SET"), None)
+        if last and last["status"] == 0 and describe(last) == ("RATE_SET", "i2s", "-"):
+            rate = payload_words(last["payload"])[2]
+    return rate is not None and t["payload"] == rate.to_bytes(4, "little").hex()
 
 
 def percentile(values, q):
@@ -252,6 +276,8 @@ class Tally:
         self.boot_errors = 0
         # Informational: the trace's request payload disagreed with the wrapper's capture.
         self.payload_mismatch = 0
+        # Direct-mode commands left out of the rows for the known trace artifact (reply_in_request).
+        self.trace_artifacts = 0
         # Batches rejected as a whole, counted apart from their entries: an empty one counts too.
         self.rejected_batches = 0
 
@@ -472,6 +498,7 @@ def check_batch(batch, nonce, baselines, tally, samples, trace_id=None):
                  f"group {i}: header {kind(pt, msg)} token {token}, trace {kind(t['pt'], t['msg'])} seq {t['seq']}")
             need((r[STATUS] == 0) == (t["status"] == 0), f"group {i}: response status {r[STATUS]:#x}, Linux {t['status']}")
         traced = describe(t)
+        artifact = False
         if mode == "wrapped":
             if not own:
                 tally.exclude("unattributed")
@@ -490,7 +517,8 @@ def check_batch(batch, nonce, baselines, tally, samples, trace_id=None):
                 tally.exclude("unattributed")
                 continue
             identity = traced
-            if identity != expected:
+            artifact = reply_in_request(linux, position - 1, r, expected)
+            if identity != expected and not artifact:
                 # Only the trace names the clock here, and its payload is not this stimulus's
                 # request: the sample cannot be attributed.
                 tally.exclude("unattributed")
@@ -503,6 +531,10 @@ def check_batch(batch, nonce, baselines, tally, samples, trace_id=None):
             tally.exclude("no_baseline")
             continue
         if not checked_sample(tally, name, i, r, base, h[STAMP_MIN] if mode == "wrapped" else None):
+            continue
+        if artifact:
+            # Every check passed, but the trace does not name its clock: not published.
+            tally.trace_artifacts += 1
             continue
         message, clock, direction = identity
         samples.append({
@@ -702,7 +734,7 @@ def report(batches, meta, uart=None):
     print(f"SCMI_PREEMPT_REPORT result={result} batches={len(batches)} rows={len(rows)} samples={len(samples)} "
           + " ".join(f"{k}={v}" for k, v in tally.categories.items())
           + f" rejected_batches={tally.rejected_batches}"
-          + f" boot_error_status={tally.boot_errors} trace_payload_mismatch={tally.payload_mismatch} problems={len(tally.problems)} missing={len(tally.missing)} scope=diagnostic")
+          + f" boot_error_status={tally.boot_errors} trace_payload_mismatch={tally.payload_mismatch} trace_artifacts={tally.trace_artifacts} problems={len(tally.problems)} missing={len(tally.missing)} scope=diagnostic")
     return status
 
 

@@ -209,7 +209,8 @@ Neither category excludes a sample.
   - The cause is inferred, not shown (HYP): the trace event reads the shared message buffer
     after the response has overwritten it.
   - In the other modes, a payload like this would leave the sample unattributed. None
-    occurred.
+    occurred in these two boots. One did in a later boot (HW, 2026-12-23); the analyser now
+    leaves such a command out of the rows and counts it as `trace_artifacts`.
 
 ## Side effect of the RATE_SET stimulus
 

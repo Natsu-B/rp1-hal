@@ -156,7 +156,21 @@ information — HW 2026-12: once in over 13,000 commands a RATE_GET's traced pay
 response) and the trace's request payload otherwise, where a payload that is not the stimulus's
 request leaves the sample `unattributed`.
 
-OK needs all of: no sanity failure; no rejected batch, even one without entries; every IRQ57 entry of every window a sample (boot included;
+One such payload is a known artifact of Linux's trace and does not fail the report: the traced
+request of a RATE_GET is one word that holds the low word of its reply, the rate, instead of the
+clock ID (HW, 2026-12-23, 2 boots of 19,410 commands each: once on one boot, in `thread` mode, none on
+the other; the firmware's record of that message was normal, status 0). Cause (HYP): Linux
+keeps a message's request and reply in one buffer and traces the request after sending it, so a
+fast reply can replace it first. In the `thread` and `handler` modes `analyse.py` accepts exactly
+this shape: a RATE_GET in its place in the stimulus, status 0 on both sides, the firmware's stable
+header matching, and the value equal to the clock's rate (i2s: the last RATE_SET before it in the
+batch; `uart`, `sys` and `eth`: their constant rates; no other clock). The command passes every
+other check, is left out of the rows since nothing names its clock, and is counted as
+`trace_artifacts` on the REPORT line. The count has no limit: the few occurrences seen give no rate
+to derive one from, and a target that loses too many samples still ends INCOMPLETE. In `wrapped`
+mode it stays a sample and counts as `trace_payload_mismatch`.
+
+OK needs all of: no sanity failure; no rejected batch, even one without entries; every IRQ57 entry of every window a sample or a counted `trace_artifacts` (boot included;
 at boot an error response is still a sample, shown with its status: HW 2026-12, two
 MESSAGE_ATTRIBUTES per boot answer status 0xffffffff, counted as `boot_error_status`); every planned stage done with its targets at the requested count; the i2s rate
 restored; the fixture finished; the UART log's READY, END and every BATCH line matching.
@@ -164,7 +178,7 @@ Otherwise INCOMPLETE, with the rows still printed. Exclusion categories: `merged
 entries in one interval), `ambiguous` (records joined by an uncertified boundary; the firmware
 writes none since it spans such stamps, so it is expected to be 0), `edge`,
 `unattributed` (no firmware evidence where it is needed, or a direct-mode payload that is not the
-stimulus's request), `error`, `no_baseline`,
+stimulus's request nor the known trace artifact), `error`, `no_baseline`,
 `trace_unpaired` (trace events that do not pair, or a command on another channel of the RP1
 instance; the whole batch), `rejected_batch` (IRQ53,
 duplicate or spurious entries, or entries outside the window), `outside_window`, `irq53`. A quiet
