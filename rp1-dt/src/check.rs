@@ -166,7 +166,8 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
     bad.extend(conflicts.unresolved);
     bad.extend(conflicts.nodes.into_values().flatten());
 
-    // Shared-memory reservation: exactly the note's area, overlapping nothing else.
+    // Shared-memory reservation: exactly the note's area, overlapping nothing else. A
+    // reservation of size 0 reserves nothing.
     let area = parsed.shm_area();
     let (start, end) = (area.phys, area.phys + u64::from(area.size));
     let reserved = fdt
@@ -189,7 +190,7 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
                         area.size
                     ));
                 }
-            } else if a < end && a.saturating_add(s) > start {
+            } else if s != 0 && a < end && a.saturating_add(s) > start {
                 bad.push(format!(
                     "{} {a:#x}+{s:#x} overlaps the RP1 shared memory {start:#x}..{end:#x}",
                     fdt.path(c)
@@ -203,7 +204,7 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
         ));
     }
     for (a, s) in &fdt.memreserve {
-        if *a < end && a.saturating_add(*s) > start {
+        if *s != 0 && *a < end && a.saturating_add(*s) > start {
             bad.push(format!(
                 "/memreserve/ {a:#x}+{s:#x} overlaps the RP1 shared memory"
             ));

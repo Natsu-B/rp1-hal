@@ -155,6 +155,33 @@ fn final_dtb_requires_the_matching_note_abi() {
 }
 
 #[test]
+fn only_a_reservation_with_a_size_overlaps_the_shared_memory() {
+    for (size, overlaps) in [(0, false), (0x1000, true)] {
+        let (mut fdt, note) = fixture(&format!(
+            "/ {{ reserved-memory {{ other@22001000 {{ reg = <0 0x22001000 {size:#x}>; }}; }}; }};"
+        ));
+        let memreserve = [0x2200_2000, 0x2200_0000 - size / 2];
+        fdt.memreserve.extend(memreserve.map(|at| (at, size)));
+        let conflicts = check::final_conflicts(&fdt, &note).unwrap();
+        let found = |what: &str| {
+            let overlap =
+                |c: &&String| c.starts_with(what) && c.contains("overlaps the RP1 shared");
+            conflicts.iter().filter(overlap).count()
+        };
+        assert_eq!(
+            found("/reserved-memory/other@"),
+            overlaps.into(),
+            "{conflicts:?}"
+        );
+        assert_eq!(
+            found("/memreserve/"),
+            2 * usize::from(overlaps),
+            "{conflicts:?}"
+        );
+    }
+}
+
+#[test]
 fn uart3_overlay_conflicts_with_spi0_gpio8_gpio9_and_is_marked() {
     let (mut fdt, note) = fixture(&format!(
         "{} / {{ __symbols__ {{ aaa_fragment = \"{RP1}/serial@3c000\"; }}; }};",
