@@ -6,7 +6,11 @@ STATIC
   [safety.md](safety.md) section 4 to an image whose NOTE declares safety outputs. New
   failures, in the functions the two SysTick handlers reach: an indirect branch, an exit that
   does not restore the lr saved on entry, a branch table entry outside its function, and a
-  data address in the image that is neither resident nor on the link page. The check accepts
+  data address in the image that is neither resident nor on the link page. The bytes that a load
+  or store reaches at a constant offset from an address are held to the same, and so are
+  addresses in core-local memory or the image's part of shared SRAM that no section has. A
+  function that raises sp, or runs a conditional instruction, between two parts of its prologue
+  is refused. The check accepts
   the shapes the compiler gives the gate and refuses others, correct or not. The generated
   `TABLE` and `OUTPUTS` must be in `.shared`, with the table pointing into the rows. A terminal
   operation with the hook folded in is still not walked. Host tests with saved images; no
@@ -32,7 +36,8 @@ STATIC
 
 - **STATIC.** rp1boot stops before RP1 starts if the initramfs or the loader's own memory
   overlaps `/memreserve/` or an enabled `/reserved-memory` range. Before, only the kernel and
-  the final DTB were checked. Host test.
+  the final DTB were checked. A reservation of size 0 covers nothing and is ignored, also in the
+  final DTB check (`cargo rp1 check --dtb`, `RP1_BOARD_DTB`). Host test.
 
 - **STATIC.** `adc::Parts::init` returns `Timeout` if the core stalls for more than about 35 minutes
   while it waits for READY. Before, it panicked. Not tested.
