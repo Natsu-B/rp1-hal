@@ -128,6 +128,61 @@ impl<'a> Line<'a> {
             && (self.is_table() || matches!(self.base, "b" | "bx" | "udf") || self.pops_pc())
     }
 
+    /// The offset and size of what a load or store reaches from the register `base`; `None` if
+    /// it uses another base or an index register.
+    fn access(&self, base: u16) -> Option<(i32, u32)> {
+        if !self.base.starts_with("ld") && !self.base.starts_with("st") {
+            return None;
+        }
+        if self.base.starts_with("ldm") || self.base.starts_with("stm") {
+            let (from, _) = self.args.split_once(',')?;
+            let bytes = 4 * list(self.args)?.count_ones();
+            let below = matches!(self.base, "ldmdb" | "ldmea" | "stmdb" | "stmfd");
+            let offset = if below { -(bytes as i32) } else { 0 };
+            return (register(from.trim_end_matches('!'))? == base).then_some((offset, bytes));
+        }
+        let (_, address) = self.args.split_once('[')?;
+        let (address, _) = address.split_once(']')?;
+        let (from, offset) = match address.split_once(',') {
+            Some((from, offset)) => (from, offset.trim().strip_prefix('#')?.parse().ok()?),
+            None => (address, 0),
+        };
+        let bytes = match self.base {
+            "ldrb" | "ldrbt" | "ldrsb" | "ldrsbt" | "ldrexb" | "strb" | "strbt" | "strexb" => 1,
+            "ldrh" | "ldrht" | "ldrsh" | "ldrsht" | "ldrexh" | "strh" | "strht" | "strexh" => 2,
+            "ldrd" | "ldrexd" | "strd" | "strexd" => 8,
+            _ => 4,
+        };
+        (register(from)? == base).then_some((offset, bytes))
+    }
+
+    /// The registers it writes. A call writes those the callee need not keep.
+    fn writes(&self) -> u16 {
+        const CALL: u16 = 0b1111 | 1 << 12 | LR;
+        let mut operands = self.args.split(',').map(|r| register(r).unwrap_or(0));
+        let mut next = || operands.next().unwrap_or(0);
+        let written = match self.base {
+            "bl" | "blx" => return CALL,
+            "cmp" | "cmn" | "tst" | "teq" | "cbz" | "cbnz" | "bx" | "push" => return 0,
+            "pop" => return list(self.args).unwrap_or(0),
+            "ldrd" | "ldrexd" | "smlal" | "smull" | "umlal" | "umull" => next() | next(),
+            base if base.starts_with("ldm") => list(self.args).unwrap_or(0),
+            base if base.starts_with("st") && !base.starts_with("strex") => 0,
+            _ => next(),
+        };
+        let written_back = match self.args.split_once('[') {
+            Some((_, address)) => address
+                .split_once(']')
+                .filter(|(_, rest)| rest.starts_with(['!', ',']))
+                .and_then(|(address, _)| first(address).and_then(register)),
+            None => self
+                .args
+                .split_once("!,")
+                .and_then(|(from, _)| register(from)),
+        };
+        written | written_back.unwrap_or(0)
+    }
+
     /// The register and value of a move of an immediate.
     fn immediate(&self) -> Option<(u16, u32)> {
         let (to, value) = self.args.split_once(',')?;
@@ -475,7 +530,8 @@ fn store_offset(line: &Line<'_>) -> Option<std::ops::Range<u32>> {
     Some(offset..offset + bytes)
 }
 
-/// Rule 5: the addresses the function builds, and its literal loads.
+/// Rule 5: the addresses the function builds, what it accesses at an offset from them, and its
+/// literal loads.
 fn data_errors(
     data: &Data<'_>,
     body: &[Line<'_>],
@@ -490,6 +546,7 @@ fn data_errors(
             (line.at, value.and_then(|v| u32::from_str_radix(v, 16).ok()))
         })
         .collect();
+    let index: BTreeMap<u32, usize> = body.iter().enumerate().map(|(n, l)| (l.at, n)).collect();
     let mut errors = Vec::new();
     for (n, line) in body.iter().enumerate() {
         let unknown = (
@@ -499,12 +556,12 @@ fn data_errors(
                 line.text()
             ),
         );
-        let built = if let Some(&value) = literals.get(&line.at) {
+        let (register, built) = if let Some(&value) = literals.get(&line.at) {
             let Some(value) = value else {
                 errors.push((line.at, format!("{} cannot be read", line.text())));
                 continue;
             };
-            value
+            (None, value)
         } else if line.base == "movt" {
             let Some((to, high)) = line.immediate() else {
                 errors.push(unknown);
@@ -517,14 +574,21 @@ fn data_errors(
                 errors.push(unknown);
                 continue;
             };
-            high << 16 | low
-        } else if let Some((_, value)) = line.immediate() {
-            value
+            (Some(to), high << 16 | low)
+        } else if let Some((to, value)) = line.immediate() {
+            (Some(to), value)
         } else {
             let uses_pc = line.names & PC != 0 || line.base == "adr";
             if uses_pc && !line.is_table() && !line.pops_pc() && !line.is_indirect() {
-                let literal = literal_address(line);
-                if !literal.is_some_and(|at| literals.contains_key(&at)) {
+                let literal = literal_address(line).and_then(|at| literals.get(&at));
+                if let Some(&value) = literal {
+                    // The address itself is checked at the word.
+                    if let (Some(to), Some(value)) = (first(line.args).and_then(register), value)
+                        && data.foreign(value).is_none()
+                    {
+                        errors.extend(access_errors(data, body, &index, n, to, value));
+                    }
+                } else {
                     errors.push((
                         line.at,
                         format!(
@@ -538,9 +602,62 @@ fn data_errors(
         };
         if let Some(why) = data.foreign(built) {
             errors.push((line.at, format!("addresses 0x{built:08x} {why}")));
+        } else if let Some(register) = register {
+            errors.extend(access_errors(data, body, &index, n, register, built));
         }
     }
     errors
+}
+
+/// Rule 5 for the loads and stores through `register`, on every way from line `n`, which leaves
+/// `address` in it, up to the next write of the register: each byte they reach.
+fn access_errors(
+    data: &Data<'_>,
+    body: &[Line<'_>],
+    index: &BTreeMap<u32, usize>,
+    n: usize,
+    register: u16,
+    address: u32,
+) -> Vec<Error> {
+    let mut errors = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut todo = following(body, index, n);
+    while let Some(n) = todo.pop() {
+        let line = &body[n];
+        if !line.is_instruction() || !seen.insert(n) {
+            continue;
+        }
+        if let Some((offset, bytes)) = line.access(register) {
+            let start = address.wrapping_add_signed(offset);
+            let foreign = (0..bytes).find_map(|byte| {
+                let at = start.wrapping_add(byte);
+                data.foreign(at).map(|why| (at, why))
+            });
+            if let Some((at, why)) = foreign {
+                errors.push((line.at, format!("addresses 0x{at:08x} {why}")));
+            }
+        }
+        if line.condition.is_some() || line.writes() & register == 0 {
+            todo.extend(following(body, index, n));
+        }
+    }
+    errors
+}
+
+/// The lines control may run into after line `n`, calls taken to return.
+fn following(body: &[Line<'_>], index: &BTreeMap<u32, usize>, n: usize) -> Vec<usize> {
+    let line = &body[n];
+    let ways = if line.is_table() {
+        table_targets(&body[n..]).unwrap_or_default()
+    } else if line.is_direct() && !matches!(line.base, "bl" | "blx") {
+        super::target(line.args).into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    ways.iter()
+        .filter_map(|at| index.get(at).copied())
+        .chain((!line.ends() && n + 1 < body.len()).then_some(n + 1))
+        .collect()
 }
 
 /// The low half under the `movt` of register `to` that ends `lines`: the nearest line before it

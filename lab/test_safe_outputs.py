@@ -296,6 +296,47 @@ class StaticCheck(unittest.TestCase):
         errors = self.check(word(0x20005000), fill=False)
         self.assertIn("0x10000044: addresses 0x20005000 in .rodata, not a resident static", errors)
 
+    def test_an_access_at_an_offset_stays_in_the_resident_statics(self):
+        # WORDS is 0x20006040..0x20006080, OUTPUTS ends at 0x20006038, app::OTHER follows WORDS.
+        words = ["movw\tr0, #24640", "movt\tr0, #8192"]
+        literal = {0x40: ".word\t0x20006040"}
+        handler = ["mov.w\tr0, #268435456"]
+        for body, bad, *more in (
+            (words + ["ldr\tr1, [r0, #60]"], None),
+            (words + ["ldr\tr1, [r0, #64]"], 0x20006080),
+            (words + ["ldr\tr1, [r0, #61]"], 0x20006080),
+            (words + ["strb.w\tr1, [r0, #63]"], None),
+            (words + ["strh.w\tr1, [r0, #63]"], 0x20006080),
+            (words + ["ldrd\tr2, r3, [r0, #56]"], None),
+            (words + ["strd\tr2, r3, [r0, #60]"], 0x20006080),
+            (words + ["ldr.w\tr1, [r0, #-4]"], 0x2000603C),
+            (words + ["ldr.w\tr1, [r0, #-32]"], None),
+            (["movw\tr0, #24576", "movt\tr0, #8192", "ldmdb\tr0, {r1, r2}"], None),
+            (["movw\tr0, #24608", "movt\tr0, #8192", "ldmdb\tr0, {r1, r2}"], 0x2000601C),
+            (words + ["stmia\tr0!, {r1, r2}", "ldr\tr1, [r0, #64]"], None),
+            (handler + ["str.w\tr1, [r0, #352]"], 0x10000160),
+            (["movw\tr0, #49152", "movt\tr0, #8192", "ldr.w\tr1, [r0, #4092]"], None),
+            # The address stays through reads, a conditional write, and in a register a call keeps.
+            (words + ["cmp\tr0, #0", "movne\tr0, #0", "ldr\tr1, [r0, #64]"], 0x20006080),
+            (words + ["ldr\tr0, [r0, #0]", "ldr\tr1, [r0, #64]"], None),
+            (words + ["bl\t10000140 <count_access>", "ldr\tr1, [r0, #64]"], None),
+            (["movw\tr4, #24640", "movt\tr4, #8192", "bl\t10000140 <count_access>", "ldr\tr1, [r4, #64]"],
+             0x20006080),
+            # Along a taken branch, over a write on the other way.
+            (words + ["cbz\tr1, 10000014 <x>", "movs\tr0, #0", "nop", "ldr\tr1, [r0, #64]"], 0x20006080),
+            # From a literal, and not through an index register.
+            (["ldr\tr0, [pc, #60]", "ldr\tr1, [r0, #64]"], 0x20006080, literal),
+            (words + ["ldr\tr1, [r2, r0]"], None),
+        ):
+            lines = {4 * n: insn for n, insn in enumerate(body)} | (more[0] if more else {})
+            lines.setdefault(4 * len(body), "bx\tlr")
+            errors = self.check(dis(*((0x10000000 + at, insn) for at, insn in sorted(lines.items()))), fill=False)
+            errors = [e for e in errors if "addresses" in e]
+            if bad is None:
+                self.assertEqual(errors, [], body)
+            else:
+                self.assertTrue(len(errors) == 1 and f"addresses {bad:#x} in " in errors[0], (body, errors))
+
     def test_resident_statics_the_link_page_and_registers_pass(self):
         lines = []
         for n, address in enumerate((0x20006040, 0x20006000, 0x10002008, 0x2000c050, 0x400d0064, 0xe000e018)):

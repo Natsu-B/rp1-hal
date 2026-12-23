@@ -16,7 +16,8 @@ direct branches, calls and long-branch thunks:
 - has only table branches whose every entry lands on an instruction of the function. A last
   zero byte of a `tbb` table counts as an entry, so an odd table is refused;
 - addresses data only in the resident statics, the link page and above, or registers. An
-  address is a `movw`/`movt` pair, a `mov` immediate or a literal word: see `addresses`.
+  address is a `movw`/`movt` pair, a `mov` immediate or a literal word: see `addresses`. The
+  bytes that a load or store reaches at an offset from it count too: see `accesses`.
 
 `rp1::safety::TABLE` and `rp1::safety::OUTPUTS` are one named static each, of one path, wholly in
 `.shared`. The table's words that address the image point into the rows, and one does.
@@ -123,24 +124,25 @@ def transfers(mnemonic, operands):
 
 
 def addresses(body, targets=(), in_image=lambda high: True):
-    """(at, address or None) of every address the code builds: `mov` immediates, literal words,
+    """(at, register, address or None) of every address the code builds (register None for a literal
+    word): `mov` immediates, literal words,
     and each `movt` with the low half the nearest line before it that names the register sets.
     That line must be a move of an immediate with the same condition, with no call, branch or
     branch target in between (directly before, if conditional). None if it is not, for a high
     half where the image has a section."""
     for n, (at, mnemonic, operands) in enumerate(body):
         if mnemonic == ".word":
-            yield at, int(operands.split()[0], 16)
+            yield at, None, int(operands.split()[0], 16)
             continue
         move = immediate(mnemonic, operands)
         if not move:
             if split(mnemonic)[0] == "movt":
-                yield at, None
+                yield at, None, None
             continue
         register, value = move
         base, condition = split(mnemonic)
         if base != "movt":
-            yield at, value
+            yield at, register, value
             continue
         if not in_image(value):
             continue
@@ -151,9 +153,81 @@ def addresses(body, targets=(), in_image=lambda high: True):
             k -= 1
         low = immediate(*body[k][1:]) if k >= 0 and clean else None
         if low and split(body[k][1])[0] != "movt" and split(body[k][1])[1] == condition:
-            yield at, value << 16 | low[1] & 0xFFFF
+            yield at, register, value << 16 | low[1] & 0xFFFF
         else:
-            yield at, None
+            yield at, register, None
+
+
+def access(mnemonic, operands, register):
+    """(offset, bytes) that a load or store reaches from `register`, None if it uses another base or
+    an index register."""
+    base = unconditional(mnemonic)
+    if not base.startswith(("ld", "st")):
+        return None
+    if base.startswith(("ldm", "stm")):
+        if REGISTER_NAMES.get(re.match(r"\w*", operands).group()) != register:
+            return None
+        size = 4 * len(register_list(operands) or ())
+        return (-size if base in ("ldmdb", "ldmea", "stmdb", "stmfd") else 0), size
+    m = re.search(r"\[(\w+)(?:, #(-?\d+))?\]", operands)
+    if not m or REGISTER_NAMES.get(m.group(1)) != register:
+        return None
+    width = re.fullmatch(r"(?:ldrs?|str|ldrex|strex)([bhd]?)t?", base)
+    return int(m.group(2) or 0), {"b": 1, "h": 2, "d": 8}.get(width.group(1) if width else "", 4)
+
+
+def writes(mnemonic, operands):
+    """The registers an instruction writes. A call writes those the callee need not keep."""
+    base = unconditional(mnemonic)
+    if base in ("bl", "blx"):
+        return {0, 1, 2, 3, 12, 14}
+    if base in ("cmp", "cmn", "tst", "teq", "cbz", "cbnz", "bx", "push"):
+        return set()
+    listed = base == "pop" or base.startswith(("ldm", "stm"))
+    regs = [REGISTER_NAMES.get(name.strip()) for name in operands.split("{")[0].split(",")]
+    if listed:
+        written = set() if base.startswith("stm") else set(register_list(operands) or ())
+    elif base.startswith("st") and not base.startswith("strex"):
+        written = set()
+    else:
+        two = base in ("ldrd", "ldrexd", "smlal", "smull", "umlal", "umull")
+        written = set(regs[:2 if two else 1])
+    m = re.search(r"\[(\w+)[^\]]*\](?:!|,)", operands) or listed and re.match(r"(\w+)!", operands)
+    if m:
+        written.add(REGISTER_NAMES[m.group(1)])
+    return written
+
+
+def accesses(body, at, register, address):
+    """(at, address, bytes) of the loads and stores through `register`, on every way from the
+    instruction at `at`, which leaves `address` in it, up to the next write of the register."""
+    index = {line[0]: n for n, line in enumerate(body)}
+
+    def following(n):
+        at, mnemonic, operands = body[n]
+        base, condition = split(mnemonic)
+        ways = []
+        if base in ("tbb", "tbh"):
+            ways = table_targets(body, n) or []
+        elif direct(mnemonic, operands) and base not in ("bl", "blx") and (t := TARGET.search(operands)):
+            ways = [int(t.group(1), 16)]
+        ends = base in ("b", "bx", "udf", "tbb", "tbh") or stack_change(mnemonic, operands) and PC in names(operands)
+        if (condition or not ends) and n + 1 < len(body):
+            ways.append(body[n + 1][0])
+        return [index[to] for to in ways if to in index]
+
+    todo, seen = following(index[at]), set()
+    while todo:
+        n = todo.pop()
+        if n in seen or not known(body[n][1]):
+            continue
+        seen.add(n)
+        at, mnemonic, operands = body[n]
+        reached = access(mnemonic, operands, register)
+        if reached:
+            yield at, address + reached[0] & 0xFFFF_FFFF, reached[1]
+        if split(mnemonic)[1] or register not in writes(mnemonic, operands):
+            todo += following(n)
 
 
 def thunk_target(body):
@@ -503,6 +577,7 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
                     table_data.add(address)
         errors += frame_errors(body, start, end, targets)
         words = {at for at, m, _ in body if m == ".word"} - table_data
+        literals = {}
         falls = True
         for n, (at, mnemonic, operands) in enumerate(body):
             base, condition = split(mnemonic)
@@ -515,8 +590,11 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
             if falls and following not in starts:
                 errors.append(f"{at:#x}: {mnemonic} {operands} runs into {following:#x}, not an instruction of the function")
             if (PC in names(operands) or base == "adr") and base not in ("tbb", "tbh") and not stack_change(mnemonic, operands):
-                m = re.fullmatch(r"\w+, \[pc(?:, #(-?\d+))?\]", operands)
-                if not (m and base == "ldr" and (at + 4 & ~3) + int(m.group(1) or 0) in words):
+                m = re.fullmatch(r"(\w+), \[pc(?:, #(-?\d+))?\]", operands)
+                word = (at + 4 & ~3) + int(m.group(2) or 0) if m and base == "ldr" else None
+                if word in words:
+                    literals[at] = REGISTER_NAMES.get(m.group(1)), word
+                else:
                     errors.append(f"{at:#x}: {mnemonic} {operands} reads pc other than to load a literal of the function")
             if indirect(mnemonic, operands):
                 errors.append(f"{at:#x}: indirect branch {mnemonic} {operands}")
@@ -542,13 +620,24 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
                 else:
                     errors.append(f"{at:#x}: {mnemonic} to {target:#x}, which is in no sized function")
         code = [i for i in body if i[0] not in table_data]
-        for at, address in addresses(code, targets, image.in_image):
+        built = list(addresses(code, targets, image.in_image))
+        values = {at: address for at, _, address in built}
+        built += [(at, register, values[word]) for at, (register, word) in literals.items()]
+        for at, register, address in built:
             if address is None:
                 errors.append(f"{at:#x}: movt of an image address without a movw directly on the way to it")
             elif not image.allowed_data(address):
-                errors.append(
-                    f"{at:#x}: addresses {address:#x} in {image.section_of(address)}, not a resident static"
-                )
+                if at not in literals:
+                    errors.append(
+                        f"{at:#x}: addresses {address:#x} in {image.section_of(address)}, not a resident static"
+                    )
+            elif register is not None:
+                for use, first, size in accesses(body, at, register, address):
+                    bad = next((a for a in range(first, first + size) if not image.allowed_data(a)), None)
+                    if bad is not None:
+                        errors.append(
+                            f"{use:#x}: addresses {bad:#x} in {image.section_of(bad)}, not a resident static"
+                        )
     errors += check_table(image, read)
     if lab:
         placed = (("force_in_isram", ".isram"), ("force_in_shared_sram", ".text"), ("time_force", ".isram"),

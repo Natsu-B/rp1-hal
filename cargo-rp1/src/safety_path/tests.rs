@@ -647,6 +647,86 @@ fn data_addresses_are_resident() {
     );
 }
 
+/// The cases of `lab/test_safe_outputs.py`, for the layout of [`image`].
+#[test]
+fn an_access_at_an_offset_stays_in_the_resident_statics() {
+    // WORDS is 0x2000_6040..0x2000_6080, OUTPUTS ends at 0x2000_6038, app::OTHER follows WORDS.
+    let words = ["movw\tr0, #24640", "movt\tr0, #8192"];
+    let rows = ["movw\tr0, #24608", "movt\tr0, #8192"];
+    let table = ["movw\tr0, #24576", "movt\tr0, #8192"];
+    let link = ["movw\tr0, #49152", "movt\tr0, #8192"];
+    let kept = ["movw\tr4, #24640", "movt\tr4, #8192"];
+    let code = ["mov.w\tr0, #268435456", "nop"];
+    let literal = ["ldr\tr0, [pc, #60]", "nop"];
+    let call = "bl\t10000100 <x>";
+    let cases: &[([&str; 2], &[&str], Option<u32>)] = &[
+        (words, &["ldr\tr1, [r0, #60]"], None),
+        (words, &["ldr\tr1, [r0, #64]"], Some(0x2000_6080)),
+        (words, &["ldr\tr1, [r0, #61]"], Some(0x2000_6080)),
+        (words, &["strb.w\tr1, [r0, #63]"], None),
+        (words, &["strh.w\tr1, [r0, #63]"], Some(0x2000_6080)),
+        (words, &["ldrd\tr2, r3, [r0, #56]"], None),
+        (words, &["strd\tr2, r3, [r0, #60]"], Some(0x2000_6080)),
+        (words, &["ldr.w\tr1, [r0, #-4]"], Some(0x2000_603c)),
+        (words, &["ldr.w\tr1, [r0, #-32]"], None),
+        (words, &["ldr.w\tr1, [r0, #64]!"], Some(0x2000_6080)),
+        (words, &["ldr.w\tr1, [r0], #64"], None),
+        (table, &["ldmdb\tr0, {r1, r2}"], None),
+        (rows, &["ldmdb\tr0, {r1, r2}"], Some(0x2000_6018)),
+        (words, &["stmia\tr0!, {r1, r2}", "ldr\tr1, [r0, #64]"], None),
+        (link, &["ldr.w\tr1, [r0, #4092]"], None),
+        (link, &["ldr.w\tr1, [r0, #-4]"], None),
+        // Code past the resident part, at a wide offset.
+        (code, &["str.w\tr1, [r0, #1020]"], None),
+        (code, &["str.w\tr1, [r0, #1024]"], Some(0x1000_0400)),
+        // The address stays through reads, a conditional write, and in a register a call keeps.
+        (
+            words,
+            &["cmp\tr0, #0", "movne\tr0, #0", "ldr\tr1, [r0, #64]"],
+            Some(0x2000_6080),
+        ),
+        (words, &["ldr\tr0, [r0, #0]", "ldr\tr1, [r0, #64]"], None),
+        (words, &[call, "ldr\tr1, [r0, #64]"], None),
+        (kept, &[call, "ldr\tr1, [r4, #64]"], Some(0x2000_6080)),
+        // Along a taken branch, over a write on the other way.
+        (
+            words,
+            &[
+                "cbz\tr1, 10000014 <x>",
+                "movs\tr0, #0",
+                "nop",
+                "ldr\tr1, [r0, #64]",
+            ],
+            Some(0x2000_6080),
+        ),
+        // From a literal, and not through an index register.
+        (literal, &["ldr\tr1, [r0, #64]"], Some(0x2000_6080)),
+        (literal, &["ldr\tr1, [r0, #60]"], None),
+        (words, &["ldr\tr1, [r2, r0]"], None),
+    ];
+    for &(build, uses, bad) in cases {
+        let mut body: Vec<(u32, &str)> = build
+            .iter()
+            .chain(uses)
+            .copied()
+            .enumerate()
+            .map(|(n, insn)| (4 * n as u32, insn))
+            .collect();
+        let end = 4 * body.len() as u32;
+        // Calls here do not save lr: only the addresses count.
+        body.extend([(end, "bx\tlr"), (0x40, ".word\t0x20006040")]);
+        let e = monitor(&body);
+        let found: Vec<&str> = e.lines().filter(|l| l.contains("addresses")).collect();
+        match bad {
+            None => assert!(found.is_empty(), "{body:?}\n{e}"),
+            Some(bad) => assert!(
+                found.len() == 1 && found[0].contains(&format!("addresses 0x{bad:08x} ")),
+                "{body:?}\n{e}"
+            ),
+        }
+    }
+}
+
 #[test]
 fn an_image_address_has_its_movw_directly_on_the_way() {
     let unknown = "an image address without a movw directly on the way to it";

@@ -24,8 +24,10 @@
 //! 5. Data: an address the code builds that lies in a section of the image is in the resident
 //!    code, in a resident static ([`Data`]) or on the link page. An address is a `mov`
 //!    immediate, a literal word of the function, or a `movt` with its `movw` directly on the way
-//!    to it. Other arithmetic, and pointers read from memory, are not followed. pc is read only
-//!    to load a literal of the function.
+//!    to it. What a load or store reaches at a constant offset from such an address, before
+//!    the register is written again, is held to the same. Other arithmetic, index registers,
+//!    copies and pointers read from memory are not followed. pc is read only to load a literal
+//!    of the function.
 //! 6. Table: `rp1::safety::TABLE` and `rp1::safety::OUTPUTS` are one named static each, of one
 //!    module, wholly in `.shared`. The table's words that address the image point into the rows,
 //!    and at least one does.
