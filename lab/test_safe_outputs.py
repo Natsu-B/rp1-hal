@@ -215,7 +215,7 @@ class StaticCheck(unittest.TestCase):
         body = [(0, "movw\tr1, #20480"), (4, "itt\tne"), (6, "movwne\tr1, #24640"), (10, "movtne\tr1, #8192")]
         self.assertEqual(self.check(dis(*((0x10000000 + at, insn) for at, insn in body))), [])
         # `movs` sets a low half too.
-        self.assertEqual(self.check(dis((0x10000000, "movs\tr1, #64"), (0x10000002, "movt\tr1, #8192"))), [])
+        self.assertEqual(self.check(dis((0x10000000, "movs\tr1, #64"), (0x10000002, "movt\tr1, #4096"))), [])
         # A literal is a word of the function that no branch table holds.
         for offset, ok in ((4, True), (320, False)):
             text = dis((0x10000000, f"ldr\tr0, [pc, #{offset}]"), (0x10000002, "b.n\t10000002 <x>"), (0x10000008, ".word\t0x20006040"))
@@ -300,6 +300,13 @@ class StaticCheck(unittest.TestCase):
         errors = self.check(word(0x20005000), fill=False)
         self.assertIn("0x10000044: addresses 0x20005000 in .rodata, not a resident static", errors)
 
+    def test_memory_in_no_section_fails(self):
+        for address, ok in ((0x10003000, False), (0x2000a000, False), (0x2000bffc, False),
+                            (0x0ffffffe, True), (0x10004000, True), (0x20010000, True)):
+            text = dis((0x10000010, f"movw\tr4, #{address & 0xffff}"), (0x10000014, f"movt\tr4, #{address >> 16}"))
+            want = [] if ok else [f"0x10000014: addresses {address:#x} in no section, not a resident static"]
+            self.assertEqual(self.check(text), want)
+
     def test_an_access_at_an_offset_stays_in_the_resident_statics(self):
         # WORDS is 0x20006040..0x20006080, OUTPUTS ends at 0x20006038, app::OTHER follows WORDS.
         words = ["movw\tr0, #24640", "movt\tr0, #8192"]
@@ -315,11 +322,14 @@ class StaticCheck(unittest.TestCase):
             (words + ["strd\tr2, r3, [r0, #60]"], 0x20006080),
             (words + ["ldr.w\tr1, [r0, #-4]"], 0x2000603C),
             (words + ["ldr.w\tr1, [r0, #-32]"], None),
-            (["movw\tr0, #24576", "movt\tr0, #8192", "ldmdb\tr0, {r1, r2}"], None),
+            (["movw\tr0, #24648", "movt\tr0, #8192", "ldmdb\tr0, {r1, r2}"], None),
             (["movw\tr0, #24608", "movt\tr0, #8192", "ldmdb\tr0, {r1, r2}"], 0x2000601C),
             (words + ["stmia\tr0!, {r1, r2}", "ldr\tr1, [r0, #64]"], None),
             (handler + ["str.w\tr1, [r0, #352]"], 0x10000160),
             (["movw\tr0, #49152", "movt\tr0, #8192", "ldr.w\tr1, [r0, #4092]"], None),
+            # In no section: the end of .isram, and below the link page.
+            (handler + ["str.w\tr1, [r0, #512]"], 0x10000200),
+            (["movw\tr0, #49152", "movt\tr0, #8192", "ldr.w\tr1, [r0, #-4]"], 0x2000BFFC),
             # From 0x0ffff800, below the image, into it.
             (["movw\tr0, #63488", "movt\tr0, #4095", "ldr.w\tr1, [r0, #2396]"], None),
             (["movw\tr0, #63488", "movt\tr0, #4095", "ldr.w\tr1, [r0, #2448]"], 0x10000190),

@@ -21,8 +21,9 @@
 //!    instruction, lands on an instruction of the same function. The index is taken to be
 //!    within the table, as the compiler laid it out. The alignment byte of an odd `tbb` table
 //!    counts as an entry, so such a table is refused.
-//! 5. Data: an address the code builds that lies in a section of the image is in the resident
-//!    code, in a resident static ([`Data`]) or on the link page. An address is a `mov`
+//! 5. Data: an address the code builds that lies in a section of the image, in core-local memory
+//!    or in the image's part of shared SRAM is in the resident code, in a resident static
+//!    ([`Data`]) or on the link page. An address is a `mov`
 //!    immediate, a literal word of the function, or a `movt` with its `movw` directly on the way
 //!    to it. What a load or store reaches at a constant offset from such an address, before
 //!    the register is written again, is held to the same. Other arithmetic, index registers,
@@ -349,7 +350,8 @@ impl<'a> Data<'a> {
         })
     }
 
-    /// What an address is in, if that is a part of the image the handlers may not address.
+    /// What an address is in, if that is a part of the image, or memory of the image that no
+    /// section has, which the handlers may not address.
     fn foreign(&self, address: u32) -> Option<String> {
         let image = self.image;
         let resident = [&image.resident_isram, &image.resident_text]
@@ -359,14 +361,24 @@ impl<'a> Data<'a> {
         if resident || u64::from(address) >= crate::memory::IMAGE.end {
             return None;
         }
-        let section = containing(&image.sections, address)?;
+        let section = match containing(&image.sections, address) {
+            Some(section) => &section.name,
+            None if [
+                crate::memory::ISRAM,
+                crate::memory::DSRAM,
+                crate::memory::IMAGE,
+            ]
+            .iter()
+            .any(|memory| memory.contains(&address.into())) =>
+            {
+                "no section"
+            }
+            None => return None,
+        };
         let name = containing(&image.statics, address)
             .or_else(|| containing(&image.functions, address))
             .map_or("no sized symbol", |s| &s.name);
-        Some(format!(
-            "({name}) in {}, not a resident static",
-            section.name
-        ))
+        Some(format!("({name}) in {section}, not a resident static"))
     }
 }
 

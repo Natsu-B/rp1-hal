@@ -15,7 +15,8 @@ direct branches, calls and long-branch thunks:
   It returns with the lr it was entered with: see `frame_errors`;
 - has only table branches whose every entry lands on an instruction of the function. A last
   zero byte of a `tbb` table counts as an entry, so an odd table is refused;
-- addresses data only in the resident statics, the link page and above, or registers. An
+- addresses data only in the resident statics, the link page and above, or registers, not in
+  core-local memory or the image's part of shared SRAM that is in no section either. An
   address is a `movw`/`movt` pair, a `mov` immediate or a literal word: see `addresses`. The
   bytes that a load or store reaches at an offset from it count too: see `accesses`.
 
@@ -50,6 +51,8 @@ RESIDENT_DATA = {
     "safe_outputs::probe::ENTRY": ".bss",
 }
 FIXED_FLOOR = "__rp1_fixed_scratch_floor"
+# ISRAM and DSRAM, the memory of each core.
+LOCAL_MEMORY = (0x1000_0000, 0x1000_4000)
 INSN = re.compile(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{4} ?){1,2}\s+(\S+)\s*(.*)$")
 CONDITION = r"(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)"
 # The instructions the check knows, without condition and width (cargo-rp1/src/mnemonic.rs has the
@@ -488,8 +491,8 @@ class Image:
         floor = self.syms.get(FIXED_FLOOR, (0x2000_C000, 0))[0]
         if address >= floor and address < 0x3000_0000:
             return True
-        if not any(start <= address < end for _, start, end in self.sections):
-            return True
+        if self.section_of(address) is None:
+            return not (LOCAL_MEMORY[0] <= address < LOCAL_MEMORY[1] or 0x2000_0000 <= address < floor)
         if self.resident(address):
             return True
         for name, start, size in self.entries:
@@ -628,14 +631,14 @@ def check(nm_text, objdump_text, sections, read=None, lab=False):
             elif not image.allowed_data(address):
                 if at not in literals:
                     errors.append(
-                        f"{at:#x}: addresses {address:#x} in {image.section_of(address)}, not a resident static"
+                        f"{at:#x}: addresses {address:#x} in {image.section_of(address) or 'no section'}, not a resident static"
                     )
             elif register is not None:
                 for use, first, size in accesses(body, at, register, address):
                     bad = next((a for a in range(first, first + size) if not image.allowed_data(a)), None)
                     if bad is not None:
                         errors.append(
-                            f"{use:#x}: addresses {bad:#x} in {image.section_of(bad)}, not a resident static"
+                            f"{use:#x}: addresses {bad:#x} in {image.section_of(bad) or 'no section'}, not a resident static"
                         )
     errors += check_table(image, read)
     if lab:

@@ -18,7 +18,7 @@ FIXTURES = os.path.join(HERE, "..", "..", "cargo-rp1", "tests", "fixtures", "saf
 NOT_RESIDENT = re.compile(r"^(\S+) at 0x[0-9a-f]+ is reached from a root but is not resident$")
 LEAVES = re.compile(r"^0x[0-9a-f]+: \S+ leaves the resident part for 0x[0-9a-f]+$")
 FRAME = re.compile(r"^0x([0-9a-f]+): .* lowers sp outside a prologue that saves lr first$")
-DATA = re.compile(r"^0x([0-9a-f]+): addresses 0x[0-9a-f]+ in \S+, not a resident static$")
+DATA = re.compile(r"^0x([0-9a-f]+): addresses 0x[0-9a-f]+ in (?:\S+|no section), not a resident static$")
 
 
 def load(path):

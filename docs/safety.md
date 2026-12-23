@@ -187,7 +187,7 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 | 2. 関数 | 根から直接の分岐（番地で辿る。thunk は本体を確かめる）で届く関数の全体が常駐部にある。分岐は関数の先頭に入る。行き先が読めない分岐、大きさのある関数に属さない行き先、範囲の違う別の関数の symbol と重なる関数は失敗 |
 | 3. 制御の流れ | 届く関数に間接分岐（`bx lr` 以外の、レジスタや計算で決まる分岐）が無い。入った時の lr で戻り、末尾呼び出しする: lr と sp に触れないか、先頭で最初に lr を保存し、どの出口の直前でもその frame 全体を戻す。sp を通した store は自分の frame の中で、保存した lr より下にある（frame の外は呼び出し元の stack なので、stack で渡された引数へ書く関数も拒否する）。分岐の行き先は命令で、データや関数の外へ流れ落ちない。例外に入る `svc`・`bkpt`・`udf` と、MSP・PSP・CONTROL への `msr` は無い。検査の知らない命令と、読めない・同じ番地が重なる逆アセンブルの行は拒否する |
 | 4. 分岐表 | `tbb` / `tbh` の表の行き先がすべて同じ関数の命令。`tbb` の表の後の詰めの 0 は行き先と見分けられないので、奇数個の `tbb` の表は拒否する |
-| 5. データ | 届く関数が作る番地のうち像の section の中を指すものは、常駐のコード、常駐の static（gate の語、監視と backstop の状態、`TABLE`、`OUTPUTS`、`lab/safe-outputs` の計数）、link page のどれか。番地とは、`mov` の即値、関数の中の literal の語、`movt` とそこへの途中に分岐も合流も無い `movw` の組。その番地を持つレジスタが次に書かれるまでの間に、load / store が定数のずれ（`[rN, #n]`、`ldm` / `stm`）で触る byte も同じ範囲に限る。像を指す `movt` にその `movw` が無ければ拒否する。pc は関数の中の literal を読むためにだけ使う |
+| 5. データ | 届く関数が作る番地のうち、像の section・core の memory（ISRAM・DSRAM）・共有 SRAM の像の部分を指すもの（どの section にも属さない所を含む）は、常駐のコード、常駐の static（gate の語、監視と backstop の状態、`TABLE`、`OUTPUTS`、`lab/safe-outputs` の計数）、link page のどれか。番地とは、`mov` の即値、関数の中の literal の語、`movt` とそこへの途中に分岐も合流も無い `movw` の組。その番地を持つレジスタが次に書かれるまでの間に、load / store が定数のずれ（`[rN, #n]`、`ldm` / `stm`）で触る byte も同じ範囲に限る。像を指す `movt` にその `movw` が無ければ拒否する。pc は関数の中の literal を読むためにだけ使う |
 | 6. 表 | `TABLE` と `OUTPUTS` は同じ module の 1 つずつの名前つきの static で、全体が `.shared` にある。表の語のうち像を指すものは行を指し、1 つ以上が行を指す |
 
 規則 3〜5 は compiler が gate に出す形だけを認め、それ以外は正しいコードでも拒否する（例: 分岐の後で frame を作る関数）。値の解析はしない。

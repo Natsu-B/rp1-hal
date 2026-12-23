@@ -637,6 +637,8 @@ fn data_addresses_are_resident() {
         0x400d_0064,
         0xe000_e018,
         0x0fff_fffe,
+        0x1000_4000,
+        0x2001_0000,
     ] {
         let built = built(address);
         assert_eq!(pair(&built), "", "{address:#x}");
@@ -648,6 +650,9 @@ fn data_addresses_are_resident() {
         (0x2000_6090, "0x20006090 (no sized symbol) in .shared"),
         (0x1000_2010, "0x10002010 (no sized symbol) in .bss"),
         (0x2000_4000, "0x20004000 (no sized symbol) in .text"),
+        // The stack of a core, and shared SRAM of the image, in no section.
+        (0x1000_3000, "0x10003000 (no sized symbol) in no section"),
+        (0x2000_a000, "0x2000a000 (no sized symbol) in no section"),
     ] {
         let built = built(address);
         for (e, at) in [
@@ -671,7 +676,7 @@ fn an_access_at_an_offset_stays_in_the_resident_statics() {
     // WORDS is 0x2000_6040..0x2000_6080, OUTPUTS ends at 0x2000_6038, app::OTHER follows WORDS.
     let words = ["movw\tr0, #24640", "movt\tr0, #8192"];
     let rows = ["movw\tr0, #24608", "movt\tr0, #8192"];
-    let table = ["movw\tr0, #24576", "movt\tr0, #8192"];
+    let second = ["movw\tr0, #24648", "movt\tr0, #8192"];
     let link = ["movw\tr0, #49152", "movt\tr0, #8192"];
     let kept = ["movw\tr4, #24640", "movt\tr4, #8192"];
     // 0x0fff_f800, below the image.
@@ -691,14 +696,16 @@ fn an_access_at_an_offset_stays_in_the_resident_statics() {
         (words, &["ldr.w\tr1, [r0, #-32]"], None),
         (words, &["ldr.w\tr1, [r0, #64]!"], Some(0x2000_6080)),
         (words, &["ldr.w\tr1, [r0], #64"], None),
-        (table, &["ldmdb\tr0, {r1, r2}"], None),
+        (second, &["ldmdb\tr0, {r1, r2}"], None),
         (rows, &["ldmdb\tr0, {r1, r2}"], Some(0x2000_6018)),
         (words, &["stmia\tr0!, {r1, r2}", "ldr\tr1, [r0, #64]"], None),
         (link, &["ldr.w\tr1, [r0, #4092]"], None),
-        (link, &["ldr.w\tr1, [r0, #-4]"], None),
+        (link, &["ldr.w\tr1, [r0, #-4]"], Some(0x2000_bffc)),
         // Code past the resident part, at a wide offset.
         (code, &["str.w\tr1, [r0, #1020]"], None),
         (code, &["str.w\tr1, [r0, #1024]"], Some(0x1000_0400)),
+        // Past the end of the section.
+        (code, &["str.w\tr1, [r0, #2048]"], Some(0x1000_0800)),
         // From an address outside the image into it.
         (below, &["ldr.w\tr1, [r0, #3068]"], None),
         (below, &["ldr.w\tr1, [r0, #3072]"], Some(0x1000_0400)),
