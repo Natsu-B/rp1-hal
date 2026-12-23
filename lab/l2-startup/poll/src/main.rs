@@ -22,6 +22,9 @@ rp1_rt::bind!();
 ))]
 compile_error!("select one row: h1, h2 or h5");
 
+#[path = "../../words.rs"]
+mod words;
+
 #[cfg(feature = "h1")]
 #[path = "../../ignored.rs"]
 mod ignored;

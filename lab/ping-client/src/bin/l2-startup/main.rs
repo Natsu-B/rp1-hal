@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! l2-startup h1 poll|wake   post an inadmissible request, then start normally and watch it
+//! l2-startup h2             start normally, once proc0's first `enable` has timed out
 //! l2-startup h5             a new and an old handle at each held epoch step
 //! l2-startup kill-starter   mark the starter's owner word DIRTY and die before posting
 //! l2-startup join SECONDS   the normal IRQ start, timed
@@ -18,13 +19,26 @@ use std::process::ExitCode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "usage: l2-startup h1 poll|wake | h5 | kill-starter | join SECONDS";
+/// The run cannot show its case, whatever the product does.
+#[derive(Debug)]
+struct Missed(String);
+
+impl std::fmt::Display for Missed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Missed {}
+
+const USAGE: &str = "usage: l2-startup h1 poll|wake | h2 | h5 | kill-starter | join SECONDS";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["h1", mode @ ("poll" | "wake")] => starter::bad_request(mode),
+        ["h2"] => starter::after_timeout(),
         ["h5"] => epochs::run(),
         ["kill-starter"] => starter::kill(),
         ["join", seconds] => match seconds.parse() {
@@ -36,7 +50,12 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            println!("L2_ERROR {error}");
+            let marker = if error.is::<Missed>() {
+                "L2_MISSED"
+            } else {
+                "L2_ERROR"
+            };
+            println!("{marker} {error}");
             ExitCode::FAILURE
         }
     }

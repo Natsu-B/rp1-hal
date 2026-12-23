@@ -11,8 +11,8 @@ and [docs/protocol.md](../../docs/protocol.md) §4.1 says what must follow.
 | H1, owner 0 | `l2-startup-poll` (default, `h1`) | proc0 ignores an inadmissible request and the same `enable` call then admits a normal IRQ client |
 | H1, owner 1 | `l2-startup-wake` | the same with the vector on proc1 |
 | H2 | `l2-startup-poll`, `h2` | a local `enable` timeout publishes nothing and a later call reaches Ready |
-| H5 | `l2-startup-poll`, `h5` | new and old handles are refused at epochs 3/2, 4/2 and 4/4 with status still Ready |
-| killed | `ping-poll`, unmodified | after a starter that died before posting, the next start fails at its deadline and posts nothing |
+| H5 | `l2-startup-poll`, `h5` | new and old handles are refused at epochs 3/2, 4/2 and 4/4 with status still Ready, ring no startup doorbell and leave the link words as they were |
+| killed | `ping-poll`, unmodified | after a starter that died before posting, the next start fails at its deadline, the owner word stays DIRTY and no request is sampled |
 
 ## The hooks
 
@@ -26,16 +26,21 @@ and [docs/protocol.md](../../docs/protocol.md) §4.1 says what must follow.
 - **Repeated `enable`** (`poll/src/h2.rs`). The same PCIe object, IRQ and wait context, with a
   fresh deadline: 1 s for call 1, 120 s for each later one.
 - **Epoch steps** (`poll/src/h5.rs`). Proc0 makes one store per command, reads both words back and
-  acknowledges. It ignores the byte 0 lock on purpose and changes nothing else.
+  acknowledges. It ignores the byte 0 lock on purpose. After the normal start proc0 turns its
+  doorbell interrupt off, so a doorbell that a refused client rings stays latched in `PROC0_INTF`
+  for Linux to read.
 - **`l2-startup`** (in `ping-client`). Its raw link mapping takes byte 0 shared and, as a starter,
   byte 1 exclusive on one open file. It claims only a fresh link: epoch and boot epoch 2, status 0,
-  request 0, owner word 0 or CLEAN.
+  request 0, owner word 0 or CLEAN. It refuses a firmware whose note has no LAB record, and the
+  rows H1, H2 and H5 also check the image word before their first store.
 
 | LAB word (`lab-word` name) | Writer | Use |
 |---|---|---|
-| `ready` | proc0 | H1: calls of `enable` entered |
+| `ready` | proc0 | H1, H2: calls of `enable` entered |
 | `command` | Linux | H5: the step wanted |
-| `reply` | proc0 | H1: requests ignored. H5: the last step read back |
+| `reply` | proc0 | H1: requests ignored. H2: timeouts logged. H5: the last step read back |
+| `nonce` | proc0 | H1, H2: RP1's clock at the entry of the current call |
+| `control` | proc0 | the image: `L2H1`, `L2H2` or `L2H5` in ASCII |
 
 ## Build
 
@@ -66,15 +71,18 @@ runs the `ping-client` next to it.
 
 One cold boot per row. Capture UART0 and the console from before reset and disable every automatic
 client: any earlier start spoils the row. Log in as root, load generic UIO and run `dmesg -n 1`.
-H1 and H2 have to reach the client step within 120 s of `PLAT_INIT`. Reboot after H5 and after the
-killed row; both leave the link unusable.
+Run H1 within 100 s of `PLAT_INIT` and H2 within 100 s of its first timeout. The client reads the
+age of the `enable` call from RP1's heartbeat and prints `L2_MISSED` without a store if too little
+is left. Reboot after H5 and after the killed row, and after an H1 that failed or was interrupted
+past its claim: they leave the link unusable, H1 on purpose, because nobody can tell then what is
+still in flight.
 
 ```sh
 # H1, owner 0 (h1-poll), then on another boot owner 1 (h1-wake) with `wake`
 "$B/l2-startup" h1 poll
 
-# H2: only after UART0 shows `H2 call=1 result=Wait(Timeout) status=0`
-"$B/ping-client" --test poll ready
+# H2: checks that proc0 has logged one timeout and is in call 2, then runs ping-client
+"$B/l2-startup" h2
 
 # H5
 "$B/ping-client" --test poll ready && "$B/l2-startup" h5; "$B/linux-status"
@@ -83,30 +91,42 @@ killed row; both leave the link unusable.
 "$B/l2-startup" kill-starter; "$B/l2-startup" join 10
 ```
 
-`h1` posts `0x52518000 | required_caps`, waits up to 5 s for the count, sets the owner word CLEAN
-and then runs `ping-client --test MODE ready`, sampling the link words and the kernel's `rp1:irq`
-event count beside it. It does not open the interrupt node.
+`h1` posts `0x52518000 | required_caps` and waits up to 5 s for the count. It sets the owner word
+CLEAN only if the doorbell readback, the owner word, the request, the status, PCIe and the identity
+are all as expected. Then it runs `ping-client --test MODE ready` and samples the link words and
+the kernel's `rp1:irq` event count beside it, without opening the interrupt node. The client arms
+ticket T after it has opened the listener, and RP1 commits SEQ = T before it pulses. So only a rise
+over the last count read with T armed and SEQ not yet T counts, and a rise between the spawn and
+that count shows as `early`. The sampling goes on after the client has exited, up to 10 s from the
+arm.
 
 ## Pass lines
 
 ```text
-H1_IGNORED owner=0 request=0x5251.... ignored_delta>=1 status_at_ignore=0 terminal=0
+H1_IGNORED owner=0 request=0x52518003 ignored_delta>=1 status_at_ignore=0 terminal=0
+PING_STARTUP ... result=Ok(G)
 PING_READY mode=poll generation=G
-H1 owner=0 ignored_delta>=1 status_at_ignore=0 terminal=0 enable_calls=1 first_scan=0 ready=1 ticket=T seq=T ack=T irq_delta>=1 irq_us<deadline_us
+H1 owner=0 ignored_delta>=1 status_at_ignore=0 terminal=0 enable_calls=1 posted=0x5251000b ready=1 ticket=T seq=T ack=any early=0 irq_delta>=1 irq_us<10000000
 UART0: H1 call=1 result=Ok(G) status=1
+(owner 1: mode=wake, request=0x52518007, posted=0x5251000f)
 
 UART0: H2 call=1 result=Wait(Timeout) status=0
-UART0: H2 call=2 result=Ok(G) status=1
+H2_GATE timeouts=1 request=0x0 status=0
+PING_STARTUP ... result=Ok(G)
 PING_READY mode=poll generation=G
+UART0: H2 call=2 result=Ok(G) status=1
 
+PING_STARTUP ... result=Ok(G)
+PING_READY mode=poll generation=G
+H5_START generation=G changed=0
 H5 epoch=3 boot=2 status=1 fresh=Restarted old=Restarted
 H5 epoch=4 boot=2 status=1 fresh=Restarted old=Restarted
 H5 epoch=4 boot=4 status=1 fresh=TakeoverUnproven old=Restarted
-H5_HELD ... status=1 changed=0          (after each of the three)
-RP1_STATUS epoch=4 shm=Ready ...
+H5_HELD epoch boot status=1 changed_step=0 changed_fresh=0 changed_old=0 doorbell=0   (after each H5 line)
+RP1_STATUS epoch=4 shm=Ready shm_generation=G ...
 
 KILLED_STARTER owner=1 request=0x0 status=0
-JOIN owner=1 result=TakeoverUnproven deadline_us=10000000 elapsed_us>=10000000 requests=0x0 request=0x0 status=0
+JOIN owner_before=1 result=TakeoverUnproven deadline_us=10000000 elapsed_us>=10000000 requests=0x0 owners=0x1 samples=N max_gap_us=M owner_after=1 request=0x0 status=0
 ```
 
 Cut both captures to the one boot and judge them:
@@ -118,18 +138,24 @@ python3 lab/l2-startup/verify.py h5 CONSOLE
 python3 lab/l2-startup/verify.py killed CONSOLE
 ```
 
-Each prints one `L2_VERDICT row=... result=PASS|FAIL|UNDECIDED` line (exit 0, 1, 2). UNDECIDED
-means that the case did not arise: the client of H2 came before the first timeout or after the
-second, or H1's sampling missed the client's own post or ticket. Repeat the row.
+Each prints one `L2_VERDICT row=... result=PASS|FAIL|UNDECIDED` line (exit 0, 1, 2). The lines of a
+row must come once each and in this order. UNDECIDED means that the case did not arise or was not
+caught: an `L2_MISSED` line, an H1 whose ticket, publication or interrupt baseline was not sampled
+or whose interrupt count was seen after 10 s, or a killed row that returned more than 1 s late.
+Repeat the row on a new boot.
 
-## Limits
+## What a PASS leaves open
 
-- `first_scan=0` is inferred: the client replaces the bad request only if its scans before that
-  found status 0.
-- `irq_us` and `deadline_us` count from the client's spawn. The client's own deadline starts later,
-  so `irq_us < deadline_us` is on the safe side.
-- `changed=0` compares the request, the owner words, the wake words, the generation, the caps and
-  the core states with their values before the first step. A doorbell without a request would not
-  show.
-- `requests` in `JOIN` is the OR of samples about 0.2 ms apart.
-- H2 does not cover a request that is first seen at the deadline; a host test does.
+- **H1.** The count shows a refusal, not that the kick caused the probe: a heartbeat can do that
+  too. The client replaces the bad request only if its scans before that found status 0. An
+  interrupt between the last sample of the count and the SEQ store, a few sampling steps, would
+  still be credited to the ticket.
+- **H2.** A request that is first seen at the deadline is not covered; a host test does that.
+- **H5** (`claim=final-words,latched-doorbell`). `changed_*` compares the listed words with their
+  values before the first handle was opened: ABI, request, generation, owner words 1 and 3, caps,
+  wake words and core states. A store that is undone within one call, or that repeats the value
+  already there, does not show. The DDR header is not compared. rp1-linux's host tests trace
+  the stores of the refused paths. The doorbell of pin 26 stays latched, so a ring at any time shows.
+- **killed** (`claim=sampled`). The request and the owner word are sampled without a pause from
+  before the call until after it, with the longest gap in `max_gap_us`. A store that is undone
+  within a gap, or a doorbell, does not show. A host test traces the stores of this path.

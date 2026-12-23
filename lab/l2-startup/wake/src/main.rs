@@ -5,6 +5,7 @@
 use ping_firmware::{
     VALUES, heartbeat, heartbeat::Heartbeat, increment, probe_spi0, proc0_ready, proc1_ready, wake,
 };
+use ping_protocol::l2_startup::ENABLE_S;
 use rp1_hal::{
     fugit::{ExtU32, RateExtU32},
     log,
@@ -17,10 +18,12 @@ use rp1_rt::{Proc0, Proc1, entry, interrupt};
 rp1_rt::bind!();
 #[path = "../../ignored.rs"]
 mod ignored;
+#[path = "../../words.rs"]
+mod words;
 ping_firmware::log_sink!();
 
 /// One absolute deadline for the bad request and the normal client after it.
-const ENABLE_TIMEOUT: Duration = Duration::from_ticks(120_000_000);
+const ENABLE_TIMEOUT: Duration = Duration::from_ticks(ENABLE_S * 1_000_000);
 /// Proc1 must still be waiting when proc0's call ends.
 const OPEN_TIMEOUT: Duration = Duration::from_ticks(150_000_000);
 
