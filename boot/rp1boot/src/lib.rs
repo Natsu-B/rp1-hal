@@ -436,6 +436,7 @@ pub fn overlap(ranges: &[Range]) -> Option<(Range, Range)> {
 }
 
 /// Refuse a range that overlaps `/memreserve/` or an enabled static `/reserved-memory` node.
+/// An entry of size 0 reserves nothing.
 pub fn check_reserved<'a>(
     fdt: &rp1_dt::fdt::Fdt,
     ranges: impl IntoIterator<Item = &'a Range>,
@@ -451,7 +452,7 @@ pub fn check_reserved<'a>(
     for r in ranges {
         if let Some((a, s)) = reserved
             .iter()
-            .find(|(a, s)| *a < r.end && a.saturating_add(*s) > r.start)
+            .find(|(a, s)| *s != 0 && *a < r.end && a.saturating_add(*s) > r.start)
         {
             return Err(format!(
                 "{} {:#x}..{:#x} overlaps reserved memory {a:#x}+{s:#x}",

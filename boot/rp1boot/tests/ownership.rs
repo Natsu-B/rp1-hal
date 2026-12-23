@@ -154,7 +154,10 @@ fn reservations_stop_the_loader_and_initramfs_ranges() {
 
     // Reservations that only touch a range are no overlap.
     reserve("atf@0", 0, 0x8_0000);
-    let (fdt, _) = reserve("below@2e800000", 0x2e80_0000, 0x4_a000);
+    reserve("below@2e800000", 0x2e80_0000, 0x4_a000);
+    // Nor are empty ones inside a range.
+    let (mut fdt, _) = reserve("empty@2e880000", 0x2e88_0000, 0);
+    fdt.memreserve.push((0x20_0000, 0));
     check_reserved(&fdt, [&loader, &initramfs]).unwrap();
 
     let (mut fdt, ramoops) = reserve("ramoops@2e900000", 0x2e90_0000, 0x1_0000);
