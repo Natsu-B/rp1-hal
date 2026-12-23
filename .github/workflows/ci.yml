@@ -310,6 +310,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p linux-ping -p linux-status
       - run: cargo build --locked --release --target aarch64-unknown-linux-musl -p ping-client -p shm-linux
+      # The C client, with the cross-build commands of docs/c-client.md.
+      - run: .github/apt-install.sh gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - run: rustup target add aarch64-unknown-linux-gnu
+      - name: Build the C client and its example
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --locked --release -p rp1-capi --target aarch64-unknown-linux-gnu
+          test -f target/aarch64-unknown-linux-gnu/release/librp1.so
+          aarch64-linux-gnu-gcc -static -std=c11 -Wall -Wextra -Werror -Irp1-capi/include \
+            rp1-capi/examples/ping.c target/aarch64-unknown-linux-gnu/release/librp1.a -o ping
       # lab/ring-lap: ping-client's `ring-lap` reader and its control, the same file built against
       # rp1-proto before the overwrite re-read fix. Each must re-read in its own order.
       - run: cargo build --locked --release --target aarch64-unknown-linux-musl --manifest-path lab/ring-lap/control/Cargo.toml
