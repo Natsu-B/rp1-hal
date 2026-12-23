@@ -34,7 +34,7 @@ and [managed binding rules](../rp1-build/src/driver_irq.rs).
 | DMA channels 0–7 | Shared IRQ40 on the declaring core, with deadline and WFE. Set `irq = false` for polling-only ownership. | STATIC. HW · both cores, SRAM copy and PIO TX/RX paths. |
 | PIO0 FIFO | IRQ50/51 (PIO_0/PIO_1) on the owning core. PIO TX/RX DMA completion uses IRQ40. | STATIC. HW · pending, FIFO delivery and deadline re-arm on both cores. |
 | ALARM0 / ALARM1 / ALARM2 / ALARM3 | IRQ26 / 27 / 28 / 29 on the owning core. IRQ/WFE with `WaitTimer`. ALARM3 is reserved with `host_irq`. | STATIC. HW · alarm and delay fixtures. |
-| GPIO bank 0 | IRQ0 on either core. Managed edge events per pin with `EdgeCell` ([GPIO edges](interrupts.md)), or the raw per-pin source. Immediate GPIO reads and writes. | STATIC. HW · raw external edges and separate doorbell force. Managed edge events HW 未検証. |
+| GPIO bank 0 | IRQ0 on either core. Managed edge events per pin with `EdgeCell` ([GPIO edges](interrupts.md)), or the raw per-pin source. Immediate GPIO reads and writes. | STATIC. HW · raw external edges and separate doorbell force. HW · managed edge events on the GPIO12→22 and GPIO13→23 loopbacks, proc1 (`lab/gpio-link-scan` `edges`). |
 | PWM0 / PWM1 | IRQ5 / IRQ41 on the owning core for channel reload. Configuration and duty writes return without a wait. The latency from a duty write to the waveform is HW 未検証; at 20 kHz a write resolvable inside one period showed its new width in the next period (HW · 2026-12-10, `lab/servo-observe`, [PWM](pwm.md)). | STATIC. HW · internal reloads at 1 kHz, one channel at a time, and PWM0 wire loopback. |
 | Linux SHM ring, channel and RPC | Every ring direction defaults to IRQ. RP1 waits with WFE and Linux sleeps on UIO. A shared block is accessed by explicit reads and writes. | STATIC. HW · request-driven startup, IRQ RPC and channel echo. |
 
@@ -44,7 +44,12 @@ for the test conditions and supported roles.
 
 ## Periodic waits
 
-**STATIC.** With `periodic = "wait_timer"` and a same-core `wait_timer`, use
+**HW, 2026-12-23** (`lab/timer-parity` `periodic`): IRQ and polling waits at 1 kHz kept their
+absolute phase over several cold boots. IRQ waits ran on both cores and polling waits on proc0. Delays
+of 0.4, 1.01 and 3.3 periods reported 0, 0 and 2 skipped periods. Other periods, other load,
+`try_wait` and borrowing `wait_timer()` are **STATIC** (host tests).
+
+With `periodic = "wait_timer"` and a same-core `wait_timer`, use
 `let mut ticks = Periodic::new(p.wait_timer, 1_000.micros()).unwrap();`
 (import `rp1_hal::{fugit::ExtU32, timer::Periodic}`). Borrow `ticks.wait_timer()`
 for other waits between ticks. For a dedicated `periodic = "ALARM1"` on proc1,

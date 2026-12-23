@@ -20,7 +20,7 @@ STATIC
   former client left a spent, unacknowledged ticket, also if the Linux → RP1 ring is empty or the
   RP1 → Linux ring is full. Before, a client that died between its seq commit and its doorbell
   could leave RP1 asleep, and the next client's messages or credit did not wake it. The check runs
-  at open only. See [protocol.md](protocol.md) §3.3. Host tests; no hardware run.
+  at open only. See [protocol.md](protocol.md) §3.3. Host tests; HW, 2026-12-24.
 
 - **STATIC.** `cargo rp1 bundle` without `--loader` fails if the output directory already holds
   `rp1boot.img`. The old loader was left there and missing from `manifest.txt`. Host test.
@@ -42,12 +42,13 @@ STATIC
 - **STATIC.** `adc::Parts::init` returns `Timeout` if the core stalls for more than about 35 minutes
   while it waits for READY. Before, it panicked. Not tested.
 
-- **STATIC.** [GPIO edge events](interrupts.md#gpio-の時刻付きエッジ) retain eight timestamped observations per pin and report evictions on read.
+- **STATIC.** [GPIO edge events](interrupts.md#gpio-の時刻付きエッジ) retain eight timestamped observations per pin and report evictions on read. HW, 2026-12-23 and 2026-12-24.
 
 - **STATIC.** On `rp1-linux` poll rings with spin enabled, a waiting `recv` can now report
   `PeerDown::Terminal` before a final message. The next `recv` delivers it, as with
   zero-spin and IRQ waits. With an empty ring, a core that stops during the spin is reported
-  within about 1 ms instead of at the end of the spin. Host tests.
+  within about 1 ms instead of at the end of the spin. Host tests; the core stop also HW,
+  2026-12-24.
 
 - **Breaking. STATIC.** Wire 4 layout 2 replaces NOTE schema 3. Rebuild the firmware, the
   loader, the Linux clients and the guest and lab tools together. The NOTE readers and
@@ -84,7 +85,8 @@ STATIC
     and Linux reaches its words with `lab-word`.
 
 - **STATIC.** New crate `rp1-capi`: a [C client](c-client.md) (`rp1.h`, `librp1`) that calls
-  named `uint32_t` RPCs from Linux. It is not covered by the stability promise yet. Host tests.
+  named `uint32_t` RPCs from Linux. It is not covered by the stability promise yet. Host tests; the
+  RPC example also HW, 2026-12-23 and 2026-12-24.
 
 - **STATIC.** A UART IRQ flush reads BUSY once more at expiry and succeeds
   if the last stop bit has left the wire. Host test.
@@ -99,7 +101,7 @@ STATIC
 
 - **STATIC.** `wait_ready` now returns `NoStatus` when the ABI word lacks the `RL` tag. `Monitor` returns `NoStatus` for an odd epoch with a foreign ABI (all ones still means `LinkDown`).
 
-- **STATIC.** [`timer::Periodic`](wait-modes.md#periodic-waits) waits on an absolute schedule and reports skipped periods.
+- **STATIC.** [`timer::Periodic`](wait-modes.md#periodic-waits) waits on an absolute schedule and reports skipped periods. HW, 2026-12-23.
 
 - **STATIC.** Breaking change for exhaustive matches. The following enums now
   use `#[non_exhaustive]`. Downstream matches need a wildcard arm.

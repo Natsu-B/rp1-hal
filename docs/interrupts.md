@@ -262,7 +262,10 @@ wait ISR を生成する。他の構成でもアラームは同じコアの raw 
 
 ### GPIO の時刻付きエッジ
 
-**STATIC**。同一コアに `gpio = [23]` と `gpio_irq = [23]` を宣言する。
+**HW**（2026-12-23・24、`lab/gpio-link-scan` の `edges`、GPIO12→22 と GPIO13→23 の配線、proc1）: エッジの順序・要因・レベル、
+追い出しの報告、polling と WFE の待ち。時刻の誤差と、proc0 での受信は測っていない（STATIC）。
+
+同一コアに `gpio = [23]` と `gpio_irq = [23]` を宣言する。
 次の例では WFE 待ち用に `wait_timer = "ALARM2"` も宣言する。
 
 ```rust
@@ -357,7 +360,7 @@ NVIC だけを見ている。この掃引だけでは、掃引した線を proc1
 | IO_BANK1 / IO_BANK2（1 / 2） | proc0 の INTF force で 3/3 | HW（同上）。ピンが Linux のものなので公開しない |
 | UART0（25） | ログ無効の PL011 内部ループバックで proc0 の RX / RT / TX を各 100 回受信。結果は SHM で取得 | HW（2026-11、1 起動） |
 | UART2〜4（43〜45） | PL011 内部ループバックで proc0 の RX / RT / TX を各 100 回受信。タイムアウト後に再受信 | HW（2026-11、各 1 起動） |
-| PWM0（5）、UART1（42） | 試作ファームで番号を確認。UART1 は FT230X 対向試験でハンドラへの配送も確認 | HW（試作ファームおよび `lab/uart-parity`） |
+| PWM0（5）、UART1（42） | 試作ファームで番号を確認。UART1 は FT230X 対向試験、PWM0 はリロード待ちでハンドラへの配送も確認 | HW（試作ファーム、`lab/uart-parity`、[PWM](pwm.md) のリロード待ち） |
 | TIMER_3（29） | rp1-hal では `TIMER.INTF` bit 3 で Linux の MSI-X vector 29 が起きるのを確認（`host_irq`、design.md §6.2）。NVIC 29 に届いたのは試作ファームでだけ | MSI-X は HW（2026-11）、NVIC は HW（試作ファーム）。rp1-hal では NVIC を再確認していない |
 | Linux に残したブロック（上の表を立てた rp1-hal ファーム） | Linux 側で割り込みが届くのを見たのは I2C2 / I2C6 / SPI1 / ETH / USB。I2C0/3/4/5、SPI2..8、I2S は値が標準ファームと同じことまで | HW（2026-11、cold boot と再起動で各 1 回） |
 | PIO_0 / PIO_1（50 / 51） | 個別 force で両コアの pending を観測し、proc1 の ISR に配送。各線・各 SM の RX not-empty / TX not-full とタイムアウト後の再転送を確認 | HW（2026-11-28、cold boot 2 回、idle と Linux・SCMI・ネットワーク負荷、`lab/pio-irq-parity`。この ISR 配送の観測は proc1 だけ）。公開は `pio` を宣言したコア（raw、`wait_timer` で生成、`custom_pio_handler` のどれも両コアに経路がある） |
@@ -368,8 +371,9 @@ SPI2 / SPI5 は最初と最後の SPI レジスタアクセスを挟む区間で
 SPI に割り当て可能な 10 パッドは Linux 起動前から GPIO CTRL と PADS が一致した（HW）。
 IRQ57 のバーストが thread mode の flush に重なると、ISR の実行時間が復帰時間に加わりうる。
 
-PWM0 と TIMER_3 は試作ファームでの観測を根拠に `IRQ_VERIFIED` に入れて公開している。線の配線は RP1 の
-ものなのでファームが変わっても同じはず（HYP）だが、rp1-hal で再確認するまで regdb ではこの 2 本を `static` にしてある。
+PWM0 の配送は rp1-hal のリロード待ちでも確認した（HW、2026-11-30、[PWM](pwm.md)）。TIMER_3 の NVIC への配送は試作ファームの観測だけを
+根拠に `IRQ_VERIFIED` に入れて公開している。配線は RP1 のものなのでファームが変わっても同じはず（HYP）。
+regdb ではこの 2 本とも `static` のままにしてある。
 
 掃引は lab のイメージだけが行い、ライブラリの起動経路には入っていない（STATIC）。
 

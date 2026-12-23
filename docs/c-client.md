@@ -5,7 +5,11 @@ calls a named RPC whose request and reply are `uint32_t`. Channels, rings, block
 messages are not available from C yet, and the interface [is not stable yet](stability.md).
 
 **STATIC.** Host tests compile a C program that uses every symbol, build the example below and
-check the error paths. No call from C has run against RP1 yet.
+check the error paths.
+
+**HW, 2026-12-23 and 2026-12-24.** The example below made 1,000 RPCs to the
+[dual-core](../examples/dual-core) image in each run, with no failure. The median round trip was
+about 12 µs and the 99th percentile 13 µs or less. The error paths have not run on hardware.
 
 ## Build
 
