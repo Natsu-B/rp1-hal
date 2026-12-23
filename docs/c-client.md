@@ -47,7 +47,8 @@ aarch64-linux-gnu-gcc -static -std=c11 -Wall -Wextra -Werror -Irp1-capi/include 
 **STATIC.** In a workspace with the [shared message package](declaration-and-note.md)
 `msgs`, use the same public `Types` list as the firmware build script. Run the command with
 the firmware's schema features, including `--no-default-features` and `--features <names>`
-when needed. The command builds the library for the host and runs a helper linked to it.
+when needed. `c-header` requires Cargo 1.91 or later for `--target host-tuple`.
+The command builds the library for the host and runs a helper linked to it.
 
 ```sh
 cargo rp1 c-header --types msgs > messages.h
