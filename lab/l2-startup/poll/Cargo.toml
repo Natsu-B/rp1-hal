@@ -1,0 +1,67 @@
+[package]
+name = "l2-startup-poll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "l2-startup-poll"
+test = false
+bench = false
+
+[features]
+# One row per image: `h1`, or `--no-default-features` with `h2` or `h5`.
+default = ["h1"]
+# `test-hooks-wfe`: the ignore counter of `../ignored.rs` runs after each WFE.
+h1 = ["rp1-rt/test-hooks-wfe"]
+h2 = []
+h5 = []
+
+[dependencies]
+embedded-hal = "1"
+ping-firmware = { path = "../../ping-firmware" }
+ping-protocol = { path = "../../ping" }
+rp1-hal = { path = "../../../rp1-hal" }
+rp1-link = { path = "../../../rp1-link" }
+rp1-proto = { path = "../../../rp1-proto" }
+rp1-rt = { path = "../../../rp1-rt", features = ["panic-location", "link-wake"] }
+
+[build-dependencies]
+rp1-build = { path = "../../../rp1-build" }
+
+[package.metadata.rp1]
+startup_doorbell = 26
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+[package.metadata.rp1.proc0]
+host_irq = true
+gpio = [8, 22] # 8 = SPI0 chip select driven as GPIO
+timer = ["ALARM0"]
+wait_timer = "ALARM1"
+heartbeat = { period_ms = 1000 } # TIMER_0 beats once per tick
+spi0 = { sck = 11, mosi = 10, miso = 9 }
+
+[package.metadata.rp1.proc1]
+wait_timer = "ALARM2"
+adc = {}
+i2c1 = { sda = 2, scl = 3 }
+
+[[package.metadata.rp1.shm]]
+name = "ping"
+kind = "rpc"
+core = "proc1"
+message = "Ping"
+reply = "Pong"
+depth = 8
+notify = "poll"
+
+[[package.metadata.rp1.shm]]
+name = "channel"
+kind = "channel"
+core = "proc0"
+message = "Nonce"
+reply = "Nonce"
+depth = 8
+notify = "poll"

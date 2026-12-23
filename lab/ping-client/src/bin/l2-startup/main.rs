@@ -1,0 +1,62 @@
+//! Linux side of `lab/l2-startup` (see its README):
+//!
+//! ```text
+//! l2-startup h1 poll|wake   post an inadmissible request, then start normally and watch it
+//! l2-startup h5             a new and an old handle at each held epoch step
+//! l2-startup kill-starter   mark the starter's owner word DIRTY and die before posting
+//! l2-startup join SECONDS   the normal IRQ start, timed
+//! ```
+//!
+//! `lab/l2-startup/verify.py` judges the lines printed here. The writes that a product client
+//! never makes go through [`page::Page`], a raw mapping of the link page.
+mod epochs;
+mod page;
+mod starter;
+
+use rp1_linux::{Error, PeerDown};
+use std::process::ExitCode;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const USAGE: &str = "usage: l2-startup h1 poll|wake | h5 | kill-starter | join SECONDS";
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let result = match args[..] {
+        ["h1", mode @ ("poll" | "wake")] => starter::bad_request(mode),
+        ["h5"] => epochs::run(),
+        ["kill-starter"] => starter::kill(),
+        ["join", seconds] => match seconds.parse() {
+            Ok(seconds @ 1..=60) => starter::join(seconds),
+            _ => Err(USAGE.into()),
+        },
+        _ => Err(USAGE.into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            println!("L2_ERROR {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A `wait_ready` result as one word.
+fn outcome(result: &rp1_linux::Result<u32>) -> String {
+    match result {
+        Ok(generation) => format!("Ok({generation})"),
+        Err(Error::PeerDown(PeerDown::Restarted)) => "Restarted".into(),
+        Err(error) => format!("{error:?}").replace(char::is_whitespace, ""),
+    }
+}
+
+#[test]
+fn outcomes_are_one_word() {
+    assert_eq!(outcome(&Ok(2)), "Ok(2)");
+    let restarted = Err(Error::PeerDown(PeerDown::Restarted));
+    assert_eq!(outcome(&restarted), "Restarted");
+    assert_eq!(outcome(&Err(Error::TakeoverUnproven)), "TakeoverUnproven");
+    let other = outcome(&Err(Error::PeerDown(PeerDown::LinkDown)));
+    assert_eq!(other, "PeerDown(LinkDown)");
+}

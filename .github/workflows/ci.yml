@@ -128,6 +128,10 @@ jobs:
           - { package: release-window, name: slow, features: --features slow, stack: '1' }
           - { package: ring-lap, budget: ring-lap }
           - { package: ticket-rearm, budget: ticket-rearm }
+          - { package: l2-startup-poll, stack: '1' }
+          - { package: l2-startup-poll, name: h2, features: --no-default-features --features h2, stack: '1' }
+          - { package: l2-startup-poll, name: h5, features: --no-default-features --features h5, stack: '1' }
+          - { package: l2-startup-wake, stack: '1' }
           - { package: unobserved-hw, budget: unobserved-hw }
           - { package: log-end }
           - { package: log-end, name: handler-panic, features: --features handler-panic }
@@ -229,7 +233,7 @@ jobs:
           cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.bin || matrix.package }}
           --hot-exits ${{ matrix.hot_exits || '0' }}
       - name: Check the link NOTE version
-        if: matrix.package == 'dual-core' || startsWith(matrix.package, 'ping-') || matrix.package == 'irq-proof' || matrix.package == 'shm-firmware'
+        if: matrix.package == 'dual-core' || startsWith(matrix.package, 'ping-') || startsWith(matrix.package, 'l2-startup-') || matrix.package == 'irq-proof' || matrix.package == 'shm-firmware'
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} --require-note-version 0x204
       - name: Check the size budget
         if: matrix.budget
@@ -240,7 +244,7 @@ jobs:
           python3 lab/check-stack-bound.py target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.package }}
           ${{ matrix.package == 'scmi-relay' && '--scmi-wrappers __scmi_relay_measure_irq57 __scmi_relay_measure_irq1' || '' }}
       - name: Require IRQ-default firmware NOTE
-        if: (matrix.package == 'dual-core' || startsWith(matrix.package, 'ping-')) && matrix.package != 'ping-poll' && matrix.package != 'ping-baseline-poll'
+        if: (matrix.package == 'dual-core' || matrix.package == 'l2-startup-wake' || startsWith(matrix.package, 'ping-')) && matrix.package != 'ping-poll' && matrix.package != 'ping-baseline-poll'
         run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} --require-link-wake
       - name: Check startup fill placement
         if: matrix.package == 'dual-core' || matrix.package == 'ping-startup-probes' || matrix.package == 'ping-wake'

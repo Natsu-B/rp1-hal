@@ -519,6 +519,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "l2-startup-poll"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "ping-protocol",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-proto",
+ "rp1-rt",
+]
+
+[[package]]
+name = "l2-startup-wake"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "ping-firmware",
+ "ping-protocol",
+ "rp1-build",
+ "rp1-hal",
+ "rp1-link",
+ "rp1-proto",
+ "rp1-rt",
+]
+
+[[package]]
 name = "lab-support"
 version = "0.1.0"
 dependencies = [
