@@ -1,9 +1,11 @@
 //! Compile-time descriptions shared by the build script and C header generator.
+//! Generator internals (descriptors, layouts, fields and validation) are outside the stability promise.
 //! Only explicitly named structs can participate, including inside an array.
 
 use crate::Message;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct Descriptor {
     pub size: usize,
     pub id: u64,
@@ -11,6 +13,7 @@ pub struct Descriptor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
 pub enum Layout {
     Scalar(&'static str),
     Array(&'static Descriptor, usize),
@@ -21,6 +24,7 @@ pub enum Layout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct Field {
     pub name: &'static str,
     pub offset: usize,
@@ -29,6 +33,7 @@ pub struct Field {
 
 /// Stable, recursively exportable subset of [Message].
 pub trait Export: Message {
+    #[doc(hidden)]
     const LAYOUT: Layout;
 }
 
@@ -61,6 +66,7 @@ pub trait Messages {
 
 /// Check every reachable definition, even those without a declaration key.
 /// Aliases may repeat a definition. A second meaning for an ID is ambiguous.
+#[doc(hidden)]
 pub fn validate(types: &[(&str, Descriptor)]) -> Result<(), &'static str> {
     fn walk(
         d: &Descriptor,
