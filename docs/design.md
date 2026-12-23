@@ -28,6 +28,9 @@
   rp1-build    build.rs 用。metadata → 型・linker script・note・DT overlay の生成（ボード表を同梱）
 boot/rp1boot   BCM2712 ローダー本体（SD / TFTP、RP1 の I2C bootstrap、ELF と note の検査）
   rp1-linux    ユーザー空間ライブラリ（UIO）
+  rp1-capi     rp1-linux の C の窓口（rp1.h、librp1）
+  rp1-macros   属性マクロ（rp1-rt と rp1-proto が公開する）
+  rp1-pinmux   ピンと機能の表（rp1-build、rp1-dt、rp1-regdb から使う）
   rp1-regdb、cargo-rp1（ビルド・ELF 検査・バンドル。run は案）
 rp1-build/src/board.rs  rpi-cm5 のインスタンス、既定の所有権
 examples/      両コア + Linux 連携の最小例
@@ -35,7 +38,8 @@ lab/           実験・診断（公開 API ではない）
 ```
 
 依存の向き: `rp1-pac ← rp1-hal ← rp1-link`、`rp1-proto` は M3・ローダー・Linux の全部から使う。
-`rp1-hal` は Linux も AMP も知らない（Linux 無しでも使える）。
+`rp1-hal` は通信路の端点も Linux のプロセスも知らない。Linux と分け合う資源（PCIe endpoint、Linux 用ブロックの準備、SCMI の clock）は
+`rp1-hal` が扱うが、宣言した時だけ動く。Linux と通信しないファームでも使える。
 
 ## 3. メモリの使い分け
 
@@ -154,6 +158,17 @@ proc0 が RP1 側の PCIe エンドポイントを立ち上げ、ホストが RC
 旧 `Rp1BootInfoV1`（固定長、所有物は 64 bit のビット列）を TLV に広げる。ローダーと Linux 側ツールはこの形式で宣言を読む。
 中身: ABI 版、entry / スタック、メモリ配置、コアごとの所有物（ピン・ブロック・IRQ）、clock 権限、通信路（領域・ドアベル・UIO 範囲）、
 ファーム版、宣言のハッシュ。形式の正本は `rp1-proto`。
+
+### 4.3 ファームだけを入れ替える時の境界（DOC、未実装）
+
+Linux を動かしたままファームを入れ替える機能は無い。作る時に守る規則を先に決めておく。`cargo rp1 check` もローダーもこれを検査しない。
+
+- **起動時に固定されるもの**: Linux は起動時の DT でだけ構成を決める。`rp1:doorbell` / `rp1:irq` などの UIO ノード、
+  所有権のために無効にした Linux デバイス、ピンの予約、共有メモリの予約の大きさ、PLATFORM の役割は、次に起動するまで変わらない。
+- 後から入れるファームの所有権は、起動時の宣言の部分集合でなければならない。CLOCK、共有メモリの合計の大きさ、ドアベルの経路、PLATFORM は
+  起動時の宣言が確保したものの範囲に収まらなければならない。
+- **writer の停止と排出**: 共有メモリを再利用する前に、前のセッションの writer（Linux のプロセス、両コア、DMA）がすべて止まり、
+  出した posted 書き込みと DMA が届き終わっていなければならない。コードはこれを確かめない（[protocol.md](protocol.md) §4.2 の前提）。
 
 ## 5. コアの区別とグローバル変数（誤用を「書けなくする」）
 
@@ -278,7 +293,7 @@ RMW atomic のメソッドは持たない。
     不具合ではなく、受け手の見直しで吸収される。
   - 注意: ノードをルートに置くと fw_devlink が rp1 ノードを供給元として待ち続け deferred になる（HW）。rp1 の子に置く。
     UIO の reg は PCIE_APBS の 16 KiB（16K ページのカーネルの最小単位）だが、マップは使わない。
-- **リングの割り込み通知（`notify = "irq"`、STATIC）**: リングは既定で `notify = "irq"`。RP1 → Linux のリングは
+- **リングの割り込み通知（`notify = "irq"`、往復は HW、競合の議論は STATIC）**: リングは既定で `notify = "irq"`。RP1 → Linux のリングは
   vector owner のコアが担当する。送信側は公開を同じ窓の readback で完了してから RX ticket を確認し、arm された ticket
   にだけ 1 回通知する。Linux の端点は排他の `rp1:irq` listener で眠り、元の期限で再確認する。手順と競合の議論は
   protocol.md §3。スループットと CPU 使用率はこの手順で測り直していない。

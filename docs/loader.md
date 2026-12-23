@@ -76,6 +76,7 @@ VPU ファーム: config.txt / cmdline.txt を処理、rp1-bundle.img を initra
      compatible に従い、C0/C1 では +0x18、D0 では +0x14 にだけ設定する。どちらにも一致しなければ AON pinctrl に触れる前に停止する。
      選んだ配置は UART10 に `I2C3 pulls: AON pinctrl +0x14 (D0 layout)` のように出す。チップの stepping とは照合しないので、
      D0 の基板で `bcm2712d0.dtbo` が当たっていなければ C0/C1 と表示して続行する。
+     実機で動かしたのは D0 の基板だけ。C0/C1 の経路は D0 の基板では試せないので STATIC のまま。
   7. 確認（旧案、未実装。§6）: ローダーが PCIe を初期化し直し、ファームの準備完了の印を BAR2 で待つ（上限 5 秒）
   8. 非圧縮のカーネルを置く。キャッシュを掃き出し、EL2 のまま x0 = DTB でジャンプ
 ```
