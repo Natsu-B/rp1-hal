@@ -22,6 +22,24 @@
 10001994 T __rp1_resident_isram_end
 200020a8 T __rp1_resident_text
 20002a02 T __rp1_resident_text_end
+10002000 00000008 b safe_outputs::probe::DUE
+10002008 00000008 b safe_outputs::probe::ENTRY
+10002038 00000060 b rp1_hal::safety::io::MONITOR
+10002098 00000008 b rp1_hal::safety::io::BACKSTOP
+100020a0 00000004 b rp1_hal::safety::io::BACKSTOP
+100020a8 00000001 b rp1_hal::safety::io::BACKSTOP
+20009118 00000094 d safe_outputs::probe::STATS
+20009234 0000001c d safe_outputs::rp1::safety::TABLE
+20009250 00000004 d safe_outputs::rp1::safety::OUTPUTS
+20009254 00000050 d rp1_hal::safety::io::WORDS
+# table
+56050d00
+20009250
+00000001
+00001388
+00004e20
+0000ea60
+00000100
 # disassembly
 10000000 <_RNvNtCs2Ki2kZb1Zp4_12safe_outputs5probe12count_access>:
 10000000:	push	{r4, r6, r7, lr}

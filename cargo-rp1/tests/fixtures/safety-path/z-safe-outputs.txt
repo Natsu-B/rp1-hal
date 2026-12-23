@@ -25,6 +25,24 @@
 20002014 T __rp1_resident_text
 200029b0 T __rp1_resident_text_end
 200022c0 00000070 T __rp1_safety_end
+10002000 00000008 b safe_outputs::probe::DUE
+10002008 00000008 b safe_outputs::probe::ENTRY
+10002010 00000060 b rp1_hal::safety::io::MONITOR
+10002078 00000001 b rp1_hal::safety::io::BACKSTOP
+1000207c 00000004 b rp1_hal::safety::io::BACKSTOP
+10002080 00000008 b rp1_hal::safety::io::BACKSTOP
+20008850 00000094 d safe_outputs::probe::STATS
+2000896c 0000001c d safe_outputs::rp1::safety::TABLE
+20008988 00000004 d safe_outputs::rp1::safety::OUTPUTS
+2000898c 00000050 d rp1_hal::safety::io::WORDS
+# table
+56050d00
+20008988
+00000001
+00001388
+00004e20
+0000ea60
+00000100
 # disassembly
 10000000 <_RNvNtCsluV7itTzBts_12safe_outputs5probe12count_access>:
 10000000:	ldr	r1, [r0, #12]
@@ -2773,3 +2791,4 @@
 reached 10
 outside _RNCNvNtNtCsIc9UKNfyQk_7rp1_hal6safety2io5audit0CsluV7itTzBts_12safe_outputs
 outside _RNvMs2_NtCs2YSCA5KjSqJ_9rp1_proto6statusNtB5_9CoreState4word
+data 20002320

@@ -2,6 +2,14 @@
 
 STATIC
 
+- **STATIC.** `cargo rp1 check` and `cargo rp1 build` apply every rule of the safety outputs'
+  resident part ([safety.md](safety.md) section 4) to an image whose NOTE declares safety
+  outputs. New failures, in the functions the two SysTick handlers reach: an indirect branch,
+  a branch table entry outside its function, and a data address in the image that is neither
+  resident nor on the link page. The generated `TABLE` and `OUTPUTS` must be in `.shared`,
+  with the table pointing into the rows. A terminal operation with the hook folded in is still
+  not walked. Host tests with saved images; no hardware run.
+
 - **STATIC.** `cargo rp1 bundle` without `--loader` fails if the output directory already holds
   `rp1boot.img`. The old loader was left there and missing from `manifest.txt`. Host test.
 
@@ -266,12 +274,10 @@ STATIC
   function of its own) reach by direct branches, followed by address and through linker
   thunks, must lie wholly in the resident part; a branch target that cannot be read or lies
   in no sized function fails. Not walked: the application's `Safe::service` path and a
-  terminal operation (`finish`, panic, fault) with the hook folded in; indirect branches,
-  branch tables and data addresses stay with `lab/safe-outputs/static_check.py`, whose walk
-  this rule ports. Policy: safety images are built at the release opt-level ("s"); "z" is not
-  supported (observed: a "z" build outlines the gate's helpers out of the resident part and
-  is rejected). Host tests, including agreement with the lab check on saved release and "z"
-  images; no hardware run.
+  terminal operation (`finish`, panic, fault) with the hook folded in. Policy: safety images are
+  built at the release opt-level ("s"); "z" is not supported (observed: a "z" build outlines
+  the gate's helpers out of the resident part and is rejected). Host tests, including
+  agreement with the lab check on saved release and "z" images; no hardware run.
 
 - **STATIC.** Breaking: `rp1_proto::shm::wake::Waiter::arm_checked` is renamed
   `arm_with_verified_readback`, after the comparison it adds to `arm`. Behaviour is

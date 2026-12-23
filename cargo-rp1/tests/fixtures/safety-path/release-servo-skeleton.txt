@@ -18,6 +18,21 @@
 100008b6 T __rp1_resident_isram_end
 20001b7c T __rp1_resident_text
 200021fe T __rp1_resident_text_end
+10002080 00000060 b rp1_hal::safety::io::MONITOR
+100020e0 00000008 b rp1_hal::safety::io::BACKSTOP
+100020e8 00000004 b rp1_hal::safety::io::BACKSTOP
+100020f0 00000001 b rp1_hal::safety::io::BACKSTOP
+2000740c 0000001c d servo_skeleton::rp1::safety::TABLE
+20007428 00000004 d servo_skeleton::rp1::safety::OUTPUTS
+2000742c 00000050 d rp1_hal::safety::io::WORDS
+# table
+56050d00
+20007428
+00000001
+00001388
+00004e20
+0000ea60
+00000100
 # disassembly
 10000000 <__rp1_p0_SysTick>:
 10000000:	push	{r4, r5, r6, r7, lr}

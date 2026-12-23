@@ -63,7 +63,8 @@ pub struct Resident {
     /// through any number of calls: what a reload would have to keep besides the resident part.
     pub reached: BTreeSet<String>,
     /// In an image whose NOTE declares safety outputs, how many functions their resident path
-    /// has (the roots and what they reach by direct branches), all resident ([`safety_path`]).
+    /// has (the roots and what they reach by direct branches), all keeping the resident part's
+    /// rules ([`safety_path`]).
     pub safety_path: Option<usize>,
 }
 
@@ -93,18 +94,39 @@ fn resident(file: &object::File<'_>, disassembly: &str, safety: bool) -> Result<
         _ => 0..0,
     };
     let mut functions = BTreeMap::new();
-    let mut sized = Vec::new();
-    for s in file.symbols() {
-        if s.kind() == SymbolKind::Text && s.size() != 0 {
-            functions.insert(s.name()?.to_string(), s.address() & !1);
-            let start = u32::try_from(s.address() & !1)?;
-            sized.push(safety_path::Function {
-                start,
-                end: start + u32::try_from(s.size())?,
-                name: s.name()?.to_string(),
-            });
+    let extent = |start: u64, size: u64, name: String| -> Result<safety_path::Function> {
+        let start = u32::try_from(start)?;
+        let end = start
+            .checked_add(u32::try_from(size)?)
+            .ok_or("symbol or section end overflow")?;
+        Ok(safety_path::Function { start, end, name })
+    };
+    let (mut sized, mut statics) = (Vec::new(), Vec::new());
+    for s in file.symbols().filter(|s| s.size() != 0) {
+        match s.kind() {
+            SymbolKind::Text => {
+                functions.insert(s.name()?.to_string(), s.address() & !1);
+                sized.push(extent(s.address() & !1, s.size(), s.name()?.to_string())?);
+            }
+            SymbolKind::Data => {
+                statics.push(extent(
+                    s.address(),
+                    s.size(),
+                    hot_exits::demangle(s.name()?),
+                )?);
+            }
+            _ => {}
         }
     }
+    let sections = file
+        .sections()
+        .filter(|s| s.address() != 0 && s.size() != 0)
+        .map(|s| extent(s.address(), s.size(), s.name()?.to_string()))
+        .collect::<Result<_>>()?;
+    let shared = match file.section_by_name(".shared") {
+        Some(section) => section.data()?,
+        None => &[],
+    };
     let vectors = file.section_by_name(".vectors").ok_or("missing vectors")?;
     let data = vectors.data()?;
     let systick = |core: usize| word(data, core * 512 + safety_path::SYSTICK_VECTOR * 4);
@@ -115,6 +137,9 @@ fn resident(file: &object::File<'_>, disassembly: &str, safety: bool) -> Result<
         safety,
         Some(&safety_path::Image {
             functions: sized,
+            statics,
+            sections,
+            shared,
             disassembly,
             systick_vectors: [systick(0)?, systick(1)?],
             resident_isram: narrow(&isram)?,
