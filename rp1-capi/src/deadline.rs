@@ -21,8 +21,10 @@ fn monotonic_ns() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: `now` is writable. With a valid pointer and this clock the call cannot fail.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    // SAFETY: `now` is writable.
+    let failed = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    // `Instant::now` panics too. A made-up time could turn a past deadline into a long wait.
+    assert_eq!(failed, 0, "cannot read CLOCK_MONOTONIC");
     now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
