@@ -166,6 +166,10 @@ rp1_proto::messages!(pub Types = [Target, "msgs::Ack" => Ack]);
 
 `msgs` をファームの dependencies と build-dependencies の両方に同じ feature で指定し、
 `build.rs` の `main` で `rp1_build::configure_messages::<msgs::Types>().unwrap();` を呼ぶ。
+STATIC: ファームの `[build-dependencies]` に `msgs` や `rp1-proto` などのクレートを追加すると、
+クレートの識別子が変わり、イメージ内の関数の順序が変わることがある。
+スカラーとその配列だけなら、依存を追加せずに `rp1_build::messages!` を使う。
+
 宣言の `message = "Target"` はファームのルートで `pub use msgs::Target;` とする。
 `reply = "msgs::Ack"` のような修飾名には上のようにキーを明記できる。
 同じ feature で `cargo rp1 c-header --types msgs > messages.h` を実行すると、
@@ -174,7 +178,8 @@ C の型名はキーの末尾（`Target`、`Ack`）。C の RPC で使えるの�
 キーは NOTE にそのまま残る。キーと [型 ID の計算に使う名前](protocol.md#6-型) は独立。
 名前のない struct は従来の `configure_with_types` で使える。別の宣言ファイルを使うときは
 `rp1_build::message_types::<msgs::Types>()?` の結果を `configure_with_manifest` に渡す。
-名前は `[a-z][a-z0-9_]{0,20}`。`channel` は `depth = { dn = 16, up = 64 }` も選べる。
+
+エンドポイントの名前は `[a-z][a-z0-9_]{0,20}`。`channel` は `depth = { dn = 16, up = 64 }` も選べる。
 schema 4 では `notify` は既定で両方向 `irq`。`notify = { dn = "irq", up = "poll" }` で個別に指定できる。
 `irq` の dn には `doorbell`、up には同じコアの `host_irq` が必要。ドアベルのピンは
 `doorbell` が所有する。`direction`・`overflow`・`writer`・`type`・`placement` は省く。

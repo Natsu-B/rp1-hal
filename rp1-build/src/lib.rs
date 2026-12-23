@@ -1,7 +1,9 @@
 //! Build-time declaration validation and reproducible static artifacts.
 pub use rp1_dt::fdt;
 /// The message list macro and its types, for build scripts whose messages are scalars and arrays:
-/// they need no `rp1-proto` build dependency.
+/// use `rp1_build::messages!` directly. Adding `rp1-proto` or another new crate to a firmware
+/// package's `[build-dependencies]` can change the crate disambiguator and reorder functions
+/// in the image.
 pub use rp1_proto::messages;
 use serde::Deserialize;
 use std::{
