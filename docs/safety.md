@@ -196,6 +196,7 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 - 分岐表の添字は表の中にある（compiler の配置を信じる）。
 - 番地の足し算・別のレジスタへの写し・添字のレジスタなど上に無い計算の結果、メモリから読んだポインタ、sp 以外のレジスタを通した stack への store は追わない。
 - symbol の範囲と、命令とデータの境目の印（`$t` / `$d`）は正しいとみなす。lr と sp 以外の callee-saved レジスタを戻すことは調べない。
+- 割り込みの禁止と待機の命令は調べない。`cpsid`・PRIMASK などへの `msr` の後で割り込みを許可し直すことも、`wfi`・`wfe` が無いことも確かめない（gate 自身が短い区間で `cpsid` / `cpsie` を使う）。禁止したまま戻る handler は、その core の以後の tick を止める。
 - 常駐の static は symbol の名前と section（`.shared` / `.bss`）で見分ける。`#[rp1_rt::resident]` が付いていたかは ELF に残らない。
 
 いま常駐部の外にある関数も ISRAM などから正しく実行されるが、常駐部の外にあることは再読み込みの設計（C-1）の前提を破る。
