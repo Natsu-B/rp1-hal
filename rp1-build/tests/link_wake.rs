@@ -124,6 +124,50 @@ fn reseal(bytes: &mut [u8]) {
     bytes[20..24].copy_from_slice(&crc);
 }
 
+/// Writes a lease into the SAFETY record and removes the first record of each kind in `without`.
+fn with_lease(bytes: &[u8], without: &[u16]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    let value = |bytes: &[u8], kind| {
+        let value = Note::parse(bytes).unwrap().get(kind).unwrap().value;
+        let start = value.as_ptr() as usize - bytes.as_ptr() as usize;
+        start..start + value.len()
+    };
+    let lease = note::SafetyRecord {
+        outputs: true,
+        lease: Some(note::LeaseRecord {
+            monitor: 0,
+            lease_ms: 100,
+            period_us: 5_000,
+        }),
+    };
+    let mut cuts: Vec<_> = without.iter().map(|&kind| value(&bytes, kind)).collect();
+    let safety = value(&bytes, note::SAFETY);
+    bytes[safety].copy_from_slice(&lease.encode());
+    cuts.sort_by_key(|cut| std::cmp::Reverse(cut.start));
+    for cut in cuts {
+        bytes.drain(cut.start - 8..cut.end.next_multiple_of(4));
+    }
+    reseal(&mut bytes);
+    bytes
+}
+
+#[test]
+fn a_lease_needs_a_session() {
+    let bytes = artifacts(STARTUP).note;
+    assert!(Note::parse(&with_lease(&bytes, &[])).is_ok());
+    for (without, kind) in [
+        (&[note::SHM_REGION][..], note::SHM_REGION),
+        (&[note::LINK_WAKE], note::LINK_WAKE),
+        (&[note::LINK_WAKE, note::SHM_REGION], note::LINK_WAKE),
+    ] {
+        assert_eq!(
+            Note::parse(&with_lease(&bytes, without)).err(),
+            Some(Error::Missing { kind }),
+            "without {without:x?}"
+        );
+    }
+}
+
 #[test]
 fn malformed_wake_record_and_stale_layout_are_rejected() {
     let a = artifacts(STARTUP);

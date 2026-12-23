@@ -1,6 +1,6 @@
 //! Wire-4 record values.
 use super::{Error, LINK, LINK_WAKE, LinkWake, Record};
-use crate::{irq, lab, status};
+use crate::{irq, lab, status, wire::MONITOR_DELAY_US};
 
 pub const PLATFORM: u16 = 0x30;
 pub const SAFETY: u16 = 0x31;
@@ -174,29 +174,114 @@ impl Platform {
     }
 }
 
-/// Only the safety-output walk is defined. The monitor and lease are disabled.
+/// The declared safety outputs, and the lease Linux must feed to keep them driven.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SafetyRecord {
     pub outputs: bool,
+    /// `None`: RP1 arms its outputs itself and never reads the `LEASE` word.
+    pub lease: Option<LeaseRecord>,
+}
+
+/// A monitor that expires an arm Linux does not feed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeaseRecord {
+    /// The core that runs the monitor: 0 = proc0, 1 = proc1.
+    pub monitor: u8,
+    /// The longest age of the last feed seen by RP1.
+    pub lease_ms: u32,
+    /// The monitor's period.
+    pub period_us: u32,
+}
+
+impl LeaseRecord {
+    pub const MAX_LEASE_MS: u32 = 10_000;
+    /// From here up the budget below is positive and the 4-bit feed counter cannot wrap
+    /// between two reads.
+    pub const MIN_PERIOD_US: u32 = 1_750;
+    /// The longest period of the 24-bit SysTick at 200 MHz.
+    pub const MAX_PERIOD_US: u32 = 83_750;
+
+    fn valid(&self) -> bool {
+        self.monitor <= 1
+            && self.lease_ms <= Self::MAX_LEASE_MS
+            && self.period_us.is_multiple_of(250)
+            && (Self::MIN_PERIOD_US..=Self::MAX_PERIOD_US).contains(&self.period_us)
+            && 4 * self.period_us <= 1_000 * self.lease_ms
+    }
+
+    /// The shortest time between two feeds that Linux stores.
+    pub const fn store_gap_us(&self) -> u64 {
+        self.period_us as u64 / 8
+    }
+
+    /// The longest time from the start of one feed call to the end of the next at which the
+    /// lease cannot expire. It includes preemption of the feeding thread.
+    pub const fn feed_budget_us(&self) -> u64 {
+        1_000 * self.lease_ms as u64
+            - self.period_us as u64
+            - MONITOR_DELAY_US as u64
+            - self.store_gap_us()
+    }
 }
 
 impl SafetyRecord {
     pub const LEN: usize = 12;
 
     pub fn parse(record: Record<'_>) -> Result<Self, Error> {
-        if record.kind == SAFETY
-            && record.flags == 0
-            && let [outputs @ 0..=1, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] = record.value
-        {
-            return Ok(Self {
-                outputs: *outputs == 1,
-            });
+        Self::decode(record).ok_or(Error::Record { kind: record.kind })
+    }
+
+    fn decode(record: Record<'_>) -> Option<Self> {
+        if record.kind != SAFETY || record.flags != 0 {
+            return None;
         }
-        Err(Error::Record { kind: record.kind })
+        let &[
+            outputs @ 0..=1,
+            monitor,
+            0,
+            0,
+            l0,
+            l1,
+            l2,
+            l3,
+            p0,
+            p1,
+            p2,
+            p3,
+        ] = record.value
+        else {
+            return None;
+        };
+        let lease = LeaseRecord {
+            monitor,
+            lease_ms: u32::from_le_bytes([l0, l1, l2, l3]),
+            period_us: u32::from_le_bytes([p0, p1, p2, p3]),
+        };
+        let lease = match lease {
+            LeaseRecord {
+                monitor: 0xff,
+                lease_ms: 0,
+                period_us: 0,
+            } => None,
+            lease if outputs == 1 && lease.valid() => Some(lease),
+            _ => return None,
+        };
+        Some(Self {
+            outputs: outputs == 1,
+            lease,
+        })
     }
 
     pub fn encode(self) -> [u8; Self::LEN] {
-        [self.outputs.into(), 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let mut value = [0; Self::LEN];
+        value[0] = self.outputs.into();
+        value[1] = 0xff;
+        if let Some(lease) = self.lease {
+            value[1] = lease.monitor;
+            value[4..8].copy_from_slice(&lease.lease_ms.to_le_bytes());
+            value[8..].copy_from_slice(&lease.period_us.to_le_bytes());
+        }
+        value
     }
 }
 
@@ -420,10 +505,19 @@ mod tests {
         );
     }
 
+    const LEASE: LeaseRecord = LeaseRecord {
+        monitor: 0,
+        lease_ms: 100,
+        period_us: 5_000,
+    };
+
     #[test]
-    fn safety_pins_disabled_monitor_and_lease() {
+    fn safety_without_a_lease_keeps_its_bytes() {
         for outputs in [false, true] {
-            let safety = SafetyRecord { outputs };
+            let safety = SafetyRecord {
+                outputs,
+                lease: None,
+            };
             let bytes = safety.encode();
             assert_eq!(bytes, [outputs as u8, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             assert_eq!(SafetyRecord::parse(record(SAFETY, &bytes)), Ok(safety));
@@ -437,6 +531,100 @@ mod tests {
     }
 
     #[test]
+    fn safety_pins_the_lease_form() {
+        for monitor in 0..=1 {
+            let safety = SafetyRecord {
+                outputs: true,
+                lease: Some(LeaseRecord { monitor, ..LEASE }),
+            };
+            let bytes = safety.encode();
+            assert_eq!(bytes, [1, monitor, 0, 0, 100, 0, 0, 0, 0x88, 0x13, 0, 0]);
+            assert_eq!(SafetyRecord::parse(record(SAFETY, &bytes)), Ok(safety));
+            // A lease without outputs, without a monitor, and with either time missing.
+            malformed(
+                SAFETY,
+                SafetyRecord::parse,
+                &bytes,
+                &[(0, 0), (0, 2), (1, 2), (1, 0xff), (2, 1), (3, 1), (4, 0)],
+            );
+            let mut no_period = bytes;
+            no_period[8..].fill(0);
+            assert!(SafetyRecord::parse(record(SAFETY, &no_period)).is_err());
+        }
+    }
+
+    /// The decoder of the readers built before the lease form, copied.
+    #[test]
+    fn readers_without_the_lease_form_refuse_it() {
+        let old = |value: &[u8]| matches!(value, [0..=1, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut safety = SafetyRecord {
+            outputs: true,
+            lease: None,
+        };
+        assert!(old(&safety.encode()));
+        safety.lease = Some(LEASE);
+        assert!(!old(&safety.encode()));
+    }
+
+    #[test]
+    fn lease_times_are_bounded() {
+        let accepts = |lease_ms, period_us| {
+            let value = SafetyRecord {
+                outputs: true,
+                lease: Some(LeaseRecord {
+                    lease_ms,
+                    period_us,
+                    ..LEASE
+                }),
+            }
+            .encode();
+            SafetyRecord::parse(record(SAFETY, &value)).is_ok()
+        };
+        for (lease_ms, period_us, ok) in [
+            (7, 1_750, true),
+            (6, 1_750, false),
+            (100, 1_500, false),
+            (100, 1_751, false),
+            (100, 25_000, true),
+            (100, 25_250, false),
+            (335, 83_750, true),
+            (334, 83_750, false),
+            (10_000, 83_750, true),
+            (10_000, 84_000, false),
+            (10_001, 83_750, false),
+            (u32::MAX, 1_750, false),
+            (10_000, u32::MAX - 45, false),
+        ] {
+            assert_eq!(accepts(lease_ms, period_us), ok, "{lease_ms} {period_us}");
+        }
+    }
+
+    /// The budget a reader computes is the largest that `feed_fits` allows.
+    #[test]
+    fn every_legal_lease_has_a_feed_budget() {
+        for progress_ms in 7..=335 {
+            for lease_ms in [progress_ms, progress_ms + 1, 10_000] {
+                let lease = LeaseRecord {
+                    monitor: 0,
+                    lease_ms,
+                    period_us: 250 * progress_ms,
+                };
+                assert!(lease.valid());
+                let timing = crate::safety::lease::Timing {
+                    lease: 1_000 * u64::from(lease_ms),
+                    period: lease.period_us.into(),
+                    prepare: 0,
+                    offer_gap: 0,
+                };
+                let (budget, delay) = (lease.feed_budget_us(), MONITOR_DELAY_US.into());
+                assert_eq!(lease.store_gap_us(), timing.feed_store_gap());
+                assert!(budget > 0 && timing.feed_fits(budget, delay));
+                assert!(!timing.feed_fits(budget + 1, delay));
+            }
+        }
+    }
+
+    #[test]
     fn retired_ids_are_not_aliases_of_the_new_records() {
         for kind in [0x25, 0x26] {
             let value = [0, 0, 6, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0];
@@ -445,7 +633,11 @@ mod tests {
                 Err(Error::Record { kind })
             );
         }
-        let value = SafetyRecord { outputs: true }.encode();
+        let value = SafetyRecord {
+            outputs: true,
+            lease: None,
+        }
+        .encode();
         assert_eq!(
             SafetyRecord::parse(record(0x27, &value)),
             Err(Error::Record { kind: 0x27 })

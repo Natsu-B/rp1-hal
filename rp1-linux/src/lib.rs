@@ -1535,7 +1535,11 @@ mod tests {
         record(
             note::SAFETY,
             0,
-            &note::SafetyRecord { outputs: false }.encode(),
+            &note::SafetyRecord {
+                outputs: false,
+                lease: None,
+            }
+            .encode(),
         );
         record(note::LAB, 0, &note::Lab.encode());
         let body = shm::ring_body_size(4, depth as usize).unwrap() as u16;

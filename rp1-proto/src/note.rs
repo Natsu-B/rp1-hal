@@ -84,8 +84,8 @@ pub enum Error {
     /// A record of this kind appears more often than allowed (once; `SHM_REGION` 32 times).
     Duplicate { kind: u16 },
     /// A record of this kind is absent although the note needs it: it is mandatory, or another
-    /// record depends on it (`LINK_WAKE` for `SHM_REGION` or a LINK host vector, `LINK` for
-    /// `LINK_WAKE`).
+    /// record depends on it (`LINK_WAKE` for `SHM_REGION`, a LINK host vector or a lease in
+    /// `SAFETY`, `LINK` for `LINK_WAKE`, `SHM_REGION` for a lease).
     Missing { kind: u16 },
     /// A record of this kind is marked critical, and this build does not know it. Build the
     /// firmware and the reader from the same tree.
@@ -283,8 +283,13 @@ impl<'a> Note<'a> {
         if note.get(LINK_WAKE).is_some() && note.get(LINK).is_none() {
             return Err(Error::Missing { kind: LINK });
         }
-        if regions != 0 && note.get(LINK_WAKE).is_none() {
+        let safety = SafetyRecord::parse(note.get(SAFETY).ok_or(Error::Missing { kind: SAFETY })?)?;
+        // Linux takes and feeds a lease within a session.
+        if (regions != 0 || safety.lease.is_some()) && note.get(LINK_WAKE).is_none() {
             return Err(Error::Missing { kind: LINK_WAKE });
+        }
+        if regions == 0 && safety.lease.is_some() {
+            return Err(Error::Missing { kind: SHM_REGION });
         }
         note.validate_pio()?;
         let wake_link = if let Some(record) = note.get(LINK_WAKE) {
@@ -902,7 +907,9 @@ impl ShmRegion<'_> {
 }
 
 mod records;
-pub use records::{LAB, Lab, LinkCoreV2, LinkV2, PLATFORM, Platform, Route, SAFETY, SafetyRecord};
+pub use records::{
+    LAB, Lab, LeaseRecord, LinkCoreV2, LinkV2, PLATFORM, Platform, Route, SAFETY, SafetyRecord,
+};
 
 #[cfg(test)]
 mod tests {

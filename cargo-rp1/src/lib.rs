@@ -3990,7 +3990,12 @@ mod tests {
         assert!(
             declared_safety(
                 &Note::parse(&with(
-                    note::SafetyRecord { outputs: true }.encode().to_vec()
+                    note::SafetyRecord {
+                        outputs: true,
+                        lease: None
+                    }
+                    .encode()
+                    .to_vec()
                 ))
                 .unwrap()
             )

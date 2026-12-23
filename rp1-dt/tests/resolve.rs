@@ -53,7 +53,11 @@ fn descriptor(entries: &[(u8, u16)]) -> Vec<u8> {
     record(
         &mut bytes,
         note::SAFETY,
-        &note::SafetyRecord { outputs: false }.encode(),
+        &note::SafetyRecord {
+            outputs: false,
+            lease: None,
+        }
+        .encode(),
     );
     bytes[..8].copy_from_slice(note::MAGIC);
     bytes[8..10].copy_from_slice(&note::VERSION.to_le_bytes());

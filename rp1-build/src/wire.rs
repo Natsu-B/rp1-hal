@@ -144,6 +144,7 @@ pub(crate) fn descriptor_with_layout(
         false,
         &SafetyRecord {
             outputs: d.safety.is_some(),
+            lease: None,
         }
         .encode(),
     );
