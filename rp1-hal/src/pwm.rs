@@ -247,7 +247,7 @@ impl Config {
             Period::Nanoseconds(period)
                 if (NS_PER_TICK..=MAX_PERIOD_NS).contains(&period.ticks()) =>
             {
-                round_nearest(period.ticks(), NS_PER_TICK)
+                u64::from(ns_to_ticks(period.ticks()))
             }
             Period::Ticks(ticks) if ticks != 0 => u64::from(ticks),
             _ => return Err(Error::Invalid),
@@ -260,6 +260,17 @@ impl Config {
 // All callers bound the numerator and denominator before rounding.
 const fn round_nearest(numerator: u64, denominator: u64) -> u64 {
     (numerator + denominator / 2) / denominator
+}
+
+/// Rounds a validated nanosecond period (`NS_PER_TICK..=MAX_PERIOD_NS`) to nearest 50 MHz ticks
+/// (ties up) using 32-bit division so 64-bit division is not linked on Cortex-M.
+const fn ns_to_ticks(ns: u64) -> u32 {
+    const { assert!(NS_PER_TICK == 20) };
+    // (ns + 10) / 20 == ((ns + 10) >> 2) / 5; x fits in 35 bits (<= 0x4_ffff_fffd).
+    let x = (ns + 10) >> 2;
+    let hi = (x >> 16) as u32;
+    let lo = ((hi % 5) << 16) | (x as u32 & 0xffff);
+    ((hi / 5) << 16) + lo / 5
 }
 
 /// Effective values calculated using the trailing-edge RANGE+1 convention.
@@ -1171,5 +1182,77 @@ mod tests {
         assert_eq!(<Pin<15> as PinRoute<0, 3>>::FUNC, 0);
         assert_eq!(<Pin<18> as PinRoute<0, 2>>::FUNC, 3);
         assert_eq!(<Pin<19> as PinRoute<0, 3>>::FUNC, 3);
+    }
+
+    #[test]
+    fn resolve_nanoseconds_matches_u64_reference_across_full_range() {
+        fn reference(ns: u64) -> Result<Actual, Error> {
+            if !(NS_PER_TICK..=MAX_PERIOD_NS).contains(&ns) {
+                return Err(Error::Invalid);
+            }
+            let ticks =
+                u32::try_from(round_nearest(ns, NS_PER_TICK)).map_err(|_| Error::Invalid)?;
+            Ok(Actual { ticks })
+        }
+
+        let check = |ns: u64| {
+            let config = Config::from_period(NanosDurationU64::from_ticks(ns));
+            assert_eq!(config.resolve(), reference(ns), "mismatch for ns={ns}");
+        };
+
+        // Boundaries: below min, around min, around MAX_PERIOD_NS, and near u64::MAX.
+        for ns in 0..=10_000u64 {
+            check(ns);
+        }
+        for ns in (MAX_PERIOD_NS - 10_000)..=(MAX_PERIOD_NS + 10_000) {
+            check(ns);
+        }
+        for ns in (u64::MAX - 1_000)..=u64::MAX {
+            check(ns);
+        }
+
+        // Exhaustive over every possible 19-bit high chunk (0..=0x4_ffff) at critical low-chunk edges.
+        for hi in 0..=0x4_ffffu64 {
+            for lo in [
+                0u64, 1, 2, 3, 4, 5, 0x7fff, 0x8000, 0xfffb, 0xfffc, 0xfffd, 0xfffe, 0xffff,
+            ] {
+                let x = (hi << 16) | lo;
+                let base_ns = (x << 2).saturating_sub(10);
+                for delta in 0..4u64 {
+                    check(base_ns + delta);
+                }
+            }
+        }
+
+        // Exhaustive over all 65,536 low chunks for every hi % 5 residue, including the top 5 high chunks.
+        for hi in [
+            0u64, 1, 2, 3, 4, 0x4_fffb, 0x4_fffc, 0x4_fffd, 0x4_fffe, 0x4_ffff,
+        ] {
+            for lo in 0..=0xffffu64 {
+                let x = (hi << 16) | lo;
+                let ns = (x << 2).saturating_sub(10);
+                check(ns);
+                check(ns + 3);
+            }
+        }
+
+        // Deterministic SplitMix64 random sample across the valid range and full u64.
+        let mut state = 0x1319_8a2e_0370_7344u64;
+        let mut next = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let valid_span = MAX_PERIOD_NS - NS_PER_TICK + 1;
+        for i in 0..500_000u32 {
+            let w = next();
+            let ns = match i & 3 {
+                0 => w,
+                _ => NS_PER_TICK + (w % valid_span),
+            };
+            check(ns);
+        }
     }
 }

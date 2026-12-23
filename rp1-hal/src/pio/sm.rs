@@ -180,19 +180,39 @@ impl Divider {
         let fixed = match self {
             Self::Fixed(0, 0) => return Ok(0), // 65536 has a special encoding.
             Self::Fixed(0, _) => return Err(BuildError::Divider),
-            Self::Fixed(integer, frac) => u64::from(integer) * 256 + u64::from(frac),
+            Self::Fixed(integer, frac) => (u32::from(integer) << 8) | u32::from(frac),
             Self::Frequency(hz) => {
-                let rate = u64::from(hz.raw());
-                if rate == 0 || rate > u64::from(sys) {
+                let rate = hz.raw();
+                if rate == 0 || rate > sys {
                     return Err(BuildError::Divider);
                 }
-                (u64::from(sys) * 256 + rate / 2) / rate
+                // Compute floor((sys * 256 + rate / 2) / rate) in 32-bit arithmetic so
+                // 64-bit division is not linked on Cortex-M.
+                let mut q = sys / rate;
+                if q > 65536 {
+                    return Err(BuildError::Divider);
+                }
+                let mut r = sys % rate;
+                for _ in 0..8 {
+                    q <<= 1;
+                    let rem = rate - r;
+                    if r >= rem {
+                        r -= rem;
+                        q += 1;
+                    } else {
+                        r <<= 1;
+                    }
+                }
+                if r >= rate - (rate >> 1) {
+                    q += 1;
+                }
+                q
             }
         };
         if fixed > 65536 * 256 {
             return Err(BuildError::Divider);
         }
-        Ok((fixed as u32) << 8)
+        Ok(fixed << 8)
     }
 }
 
