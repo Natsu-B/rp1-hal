@@ -1,5 +1,6 @@
 //! PWM output on GPIO12 and a quadrature encoder on GPIO22/23. With `safety` the PWM output is
-//! released by the safety gate only, with EN on GPIO13.
+//! released by the safety gate only, with EN on GPIO13. With `lease` Linux arms it and sends the
+//! duty.
 
 use crate::{control, rp1};
 use pio_motion::{Encoder, quadrature};
@@ -52,16 +53,35 @@ pub fn run(p: rp1::Proc1Resources, clocks: &Clocks) -> ! {
     let _sampler = sampler.start().unwrap();
 
     let mut encoder = Encoder::new(0);
-    control(p.link, p.wait_timer, || {
+    #[cfg(feature = "lease")]
+    let mut driven = 0;
+    control(p.link, p.wait_timer, |link| {
+        #[cfg(not(feature = "lease"))]
+        let _ = link;
         while let Some(ab) = rx.read() {
             // A lost position stays lost and turns the output off.
             let _ = encoder.sample(ab, rx.stalled());
         }
         let position = encoder.position();
+        #[cfg(not(feature = "lease"))]
         let duty = position.map_or(0, |at| at.unsigned_abs().min(cycle));
         #[cfg(not(feature = "safety"))]
         output.try_set_duty_ticks(DutyTicks::new(duty)).unwrap();
-        #[cfg(feature = "safety")]
+        #[cfg(feature = "lease")]
+        let duty = {
+            if output.service() != rp1_hal::safety::Phase::Armed {
+                driven = 0;
+            }
+            while let Some([arm, duty]) = link.as_mut().and_then(|link| link.target.recv().unwrap())
+            {
+                // A target of an earlier arm, or one that arrives after a trip, changes nothing.
+                if output.drive(arm, || DutyTicks::new(duty)).is_ok() {
+                    driven = duty.min(cycle);
+                }
+            }
+            driven
+        };
+        #[cfg(all(feature = "safety", not(feature = "lease")))]
         match output.service() {
             rp1_hal::safety::Phase::Offered => output.arm_local(),
             rp1_hal::safety::Phase::Armed => {

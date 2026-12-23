@@ -15,6 +15,8 @@ bench = false
 outputs = ["dep:pio-motion"]
 # The PWM output behind the safety gate (EN on GPIO13), declared in safety.toml.
 safety = ["outputs", "rp1-hal/safety"]
+# The same gate armed and fed by Linux, with its set-points in a ring; declared in lease.toml.
+lease = ["safety"]
 
 [dependencies]
 pio-motion = { path = "../../examples/pio-motion", optional = true }

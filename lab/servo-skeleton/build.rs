@@ -1,10 +1,13 @@
 include!("src/message.rs");
-rp1_build::messages!(Types = [Sample]);
+include!("src/target.rs");
+rp1_build::messages!(Types = [Sample, Target]);
 
 use std::path::Path;
 
 fn main() {
-    let manifest = if cfg!(feature = "safety") {
+    let manifest = if cfg!(feature = "lease") {
+        "lease.toml"
+    } else if cfg!(feature = "safety") {
         "safety.toml"
     } else if cfg!(feature = "outputs") {
         "outputs.toml"

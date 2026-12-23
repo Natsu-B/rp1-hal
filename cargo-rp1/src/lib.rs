@@ -3971,7 +3971,9 @@ mod tests {
     #[test]
     fn the_safety_record() {
         let note_of = |body: &str| {
-            let d: rp1_build::metadata::Declaration = toml::from_str(body).unwrap();
+            let mut d: rp1_build::metadata::Declaration = toml::from_str(body).unwrap();
+            let u32_type = rp1_build::metadata::TypeInfo::of::<u32>();
+            d.types.insert("u32".into(), u32_type);
             d.validate().unwrap();
             rp1_build::wire::descriptor("test", "0.1.0", &d, [0; 32], [0; 20]).unwrap()
         };
@@ -4001,6 +4003,31 @@ mod tests {
             )
             .unwrap()
         );
+        // A lease needs a session, which this note has no records for.
+        let lease = note::SafetyRecord {
+            outputs: true,
+            lease: Some(note::LeaseRecord {
+                monitor: 0,
+                lease_ms: 100,
+                period_us: 5_000,
+            }),
+        };
+        assert_eq!(
+            Note::parse(&with(lease.encode().to_vec())).err(),
+            Some(note::Error::Missing {
+                kind: note::LINK_WAKE
+            })
+        );
+        let leased = note_of(
+            "startup_doorbell=26\n[proc0]\nwait_timer='ALARM0'\n\
+             [proc1]\nhost_irq=true\ndoorbell=27\ngpio=[6]\n\
+             [[shm]]\nname='up'\nkind='ring'\ncore='proc1'\ndirection='rp1-to-linux'\nmessage='u32'\ndepth=4\n\
+             [safety]\nmonitor='proc0'\nowner='proc1'\nprogress_ms=20\nlease_ms=100\n\
+             enable={gpio=6,kind='gpio',safe='low'}\n",
+        );
+        let leased = Note::parse(&leased).unwrap();
+        assert!(declared_safety(&leased).unwrap());
+        assert_eq!(leased.get(note::SAFETY).unwrap().value, lease.encode());
         // A reader that does not know the kind: a non-critical unknown record is skipped.
         let unknown = rewrite_records(&plain, |kind, flags, v| {
             vec![(

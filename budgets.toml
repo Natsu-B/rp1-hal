@@ -74,6 +74,19 @@ resident_calls = 5
 resident_reach = 8
 hot_exits = 0
 
+# servo-skeleton-safety fed by Linux: a lease and a set-point ring (lab/servo-skeleton/lease.toml).
+[servo-skeleton-lease]
+package = "servo-skeleton"
+declaration_sha256 = "ece662c18db681ea56c7f780745ba15f523e98940a46af9cf9fa65c288aa6548"
+image = 29216
+isram = 6160
+dsram = 3344
+link_page = 576
+owns = ["UART0", "PWM0", "PIO"]
+resident_calls = 5
+resident_reach = 8
+hot_exits = 0
+
 # The overwrite-ring lap fixture (lab/ring-lap).
 [ring-lap]
 package = "ring-lap"

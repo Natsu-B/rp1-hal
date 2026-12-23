@@ -9,7 +9,11 @@
 //! progress = ["loop"]     # the context of `Safe::service` ("loop" or "isr"), and "thread"
 //! enable = { gpio = 6, kind = "gpio", safe = "low" }
 //! outputs = [{ gpio = 12, kind = "pwm", safe = "low", drive = "8mA" }]
+//! lease_ms = 100          # optional: Linux arms, and must feed the arm at least this often
 //! ```
+//!
+//! With `lease_ms` the monitor core owns no `shm` endpoint: if the link goes down during one of
+//! its accesses that core may hang, and it must not be the one that expires the lease.
 //!
 //! Each pin's pad (`drive`, `slew`, `pull`) is part of the declaration: FORCE stores it, and
 //! nothing else writes the pad. Defaults: a `gpio` pin 4 mA, slow, pull-down (the HAL's
@@ -24,6 +28,7 @@ use crate::{
     metadata::{CoreId, Declaration, keyword},
 };
 use rp1_pinmux::{PwmSignal, Signal};
+use rp1_proto::note::{LeaseRecord, SafetyRecord};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
@@ -40,6 +45,9 @@ pub struct Safety {
     /// The longest time an arm may stay prepared but not released. Default 3 × progress_ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepare_ms: Option<u32>,
+    /// L, the longest age of Linux's last feed. Without it the owner arms by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_ms: Option<u32>,
     pub enable: SafetyPin,
     #[serde(default)]
     pub outputs: Vec<SafetyPin>,
@@ -105,6 +113,9 @@ keyword! {
 const MAX_PROGRESS_MS: u32 = 335;
 /// S = P/4 must be at least 1 ms.
 const MIN_PROGRESS_MS: u32 = 4;
+/// The shortest P with a lease ([`LeaseRecord::MIN_PERIOD_US`]).
+const MIN_LEASED_PROGRESS_MS: u32 = LeaseRecord::MIN_PERIOD_US / 250;
+const MAX_LEASE_MS: u32 = LeaseRecord::MAX_LEASE_MS;
 /// M of design §10 that the preparation time assumes (rp1-hal `MONITOR_DELAY_BUDGET_US`).
 const MONITOR_DELAY_BUDGET_US: u32 = rp1_proto::wire::MONITOR_DELAY_US;
 /// rp1-hal implements `safety::Outputs` for tuples of up to four (the design's tuple limit);
@@ -140,6 +151,17 @@ impl Safety {
     pub(crate) fn prepare_ms(&self) -> u32 {
         self.prepare_ms.unwrap_or(3 * self.progress_ms)
     }
+    /// The NOTE's record of this declaration.
+    pub(crate) fn record(&self) -> SafetyRecord {
+        SafetyRecord {
+            outputs: true,
+            lease: self.lease_ms.map(|lease_ms| LeaseRecord {
+                monitor: self.monitor_core() as u8,
+                lease_ms,
+                period_us: self.period_us(),
+            }),
+        }
+    }
     /// Whether "thread" is a progress source.
     fn thread_progress(&self) -> Result<bool> {
         let sources = self.progress.clone().unwrap_or_else(|| vec!["loop".into()]);
@@ -172,6 +194,7 @@ impl Safety {
         }
         self.thread_progress()?;
         self.check_prepare()?;
+        self.check_lease(d)?;
         if self.outputs.len() > MAX_OUTPUTS {
             return Err(format!(
                 "E7: safety.outputs: {} outputs; at most {MAX_OUTPUTS} besides EN (one `Safe` takes one output or a tuple of up to {MAX_OUTPUTS})",
@@ -229,6 +252,39 @@ impl Safety {
                 fixed.div_ceil(1000)
             )
             .into());
+        }
+        Ok(())
+    }
+
+    fn check_lease(&self, d: &Declaration) -> Result<()> {
+        let Some(lease_ms) = self.lease_ms else {
+            return Ok(());
+        };
+        let refuse = |why: String| Err(format!("E7: safety.lease_ms: {why}").into());
+        if self.progress_ms < MIN_LEASED_PROGRESS_MS {
+            return refuse(format!(
+                "progress_ms must be at least {MIN_LEASED_PROGRESS_MS} with a lease"
+            ));
+        }
+        if !(self.progress_ms..=MAX_LEASE_MS).contains(&lease_ms) {
+            return refuse(format!(
+                "{lease_ms} must be progress_ms ({}) ..= {MAX_LEASE_MS}",
+                self.progress_ms
+            ));
+        }
+        if self.monitor == self.owner {
+            return refuse("the monitor must not be the owner core".into());
+        }
+        if let Some(shm) = d.shm.iter().find(|shm| shm.core == self.monitor) {
+            return refuse(format!(
+                "shm `{}` is on the monitor core {}, which may hang if the link goes down during an access; give it to {}",
+                shm.name, self.monitor, self.owner
+            ));
+        }
+        if d.shm.is_empty() {
+            return refuse(
+                "Linux feeds the lease within a session; declare at least one shm".into(),
+            );
         }
         Ok(())
     }
@@ -388,6 +444,10 @@ pub(crate) fn generate(safety: &Safety, d: &Declaration) -> Result<Generated> {
     let owner = safety.owner_core();
     let thread = safety.thread_progress()?;
     let backstop = 1 - monitor;
+    let lease_us = safety.lease_ms.map_or(0, |ms| ms * 1000);
+    let arming = safety
+        .lease_ms
+        .map_or("", |_| ", ::rp1_hal::safety::Leased");
     let row = |p: &TablePin| {
         format!(
             "::rp1_hal::safety::SafePin {{ gpio: {}, funcsel: {}, safe_high: {}, pad: {:#04x} }}",
@@ -418,14 +478,14 @@ pub(crate) fn generate(safety: &Safety, d: &Declaration) -> Result<Generated> {
     writeln!(
         m,
         "#[unsafe(export_name = \"__rp1_p{monitor}_SysTick\")]\n#[::rp1_rt::resident(isram)]\n\
-         unsafe extern \"C\" fn monitor() {{ unsafe {{ ::rp1_hal::safety::__monitor_tick::<0>(&TABLE) }} }}\n\
+         unsafe extern \"C\" fn monitor() {{ unsafe {{ ::rp1_hal::safety::__monitor_tick::<{lease_us}>(&TABLE) }} }}\n\
          #[unsafe(export_name = \"__rp1_p{backstop}_SysTick\")]\n#[::rp1_rt::resident(isram)]\n\
          unsafe extern \"C\" fn backstop() {{ unsafe {{ ::rp1_hal::safety::__backstop_tick(&TABLE) }} }}\n\
          /// Every terminal state of a core forces the outputs (`rp1_rt::status`).\n\
          #[unsafe(no_mangle)]\n#[::rp1_rt::resident]\n\
          fn __rp1_safety_end(core: u32, state: u32) {{ unsafe {{ ::rp1_hal::safety::__end(&TABLE, core, state) }} }}"
     )?;
-    owner_api(&mut m, &rows, thread)?;
+    owner_api(&mut m, &rows, thread, arming)?;
     m.push_str("}\n");
     let start = |core: usize| {
         if core == monitor {
@@ -461,7 +521,8 @@ pub(crate) fn generate(safety: &Safety, d: &Declaration) -> Result<Generated> {
 /// `Safety`, the owner's `p.safety`: one method per declared output in declaration order,
 /// each on the stage the previous one returns, the last returning the `Safe`. The first
 /// forces every declared pin. With no output, `enable()` returns the `Safe` of EN alone.
-fn owner_api(m: &mut String, rows: &[TablePin], thread: bool) -> Result<()> {
+/// `arming` is the `Safe`'s second parameter, if it is not the default.
+fn owner_api(m: &mut String, rows: &[TablePin], thread: bool, arming: &str) -> Result<()> {
     let outputs = &rows[1..];
     let ty = |row: &TablePin, generic: &str| match row.pwm {
         Some((block, channel)) => {
@@ -512,7 +573,7 @@ fn owner_api(m: &mut String, rows: &[TablePin], thread: bool) -> Result<()> {
         writeln!(
             m,
             "impl Safety {{\n/// FORCE and check EN, then its `Safe`.\n\
-             pub fn enable(self) -> ::core::result::Result<::rp1_hal::safety::Safe<()>, ::rp1_hal::safety::SetupError> {{\n\
+             pub fn enable(self) -> ::core::result::Result<::rp1_hal::safety::Safe<(){arming}>, ::rp1_hal::safety::SetupError> {{\n\
              let setup = unsafe {{ self.token.__force() }}?;\nOk(unsafe {{ setup.__finish(()) }})\n}}\n}}"
         )?;
         return Ok(());
@@ -530,7 +591,7 @@ fn owner_api(m: &mut String, rows: &[TablePin], thread: bool) -> Result<()> {
         let last = k + 1 == outputs.len();
         let next_generics = generics(k + 1);
         let output = if last {
-            format!("::rp1_hal::safety::Safe<{}>", tuple(k + 1))
+            format!("::rp1_hal::safety::Safe<{}{arming}>", tuple(k + 1))
         } else {
             format!("Gpio{}Stage{}", outputs[k + 1].gpio, angle(&next_generics))
         };
@@ -894,6 +955,117 @@ mod tests {
         let source = crate::resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
         assert!(source.contains("pub thread: ::rp1_hal::safety::ThreadBeat,"));
         assert!(source.contains("5000, 20000, 60000, 1, true) };"));
+    }
+
+    const RING: &str = "[[shm]]\nname = 'target'\nkind = 'ring'\ncore = 'proc1'\n\
+        direction = 'linux-to-rp1'\nmessage = 'u32'\ndepth = 4\nnotify = 'poll'\n";
+    const LEASED: &str = "progress_ms = 20\nlease_ms = 100";
+
+    /// A declaration with a link, whose output owner is `owner`.
+    fn leased(owner: &str, rings: &str, safety: &str) -> std::result::Result<Declaration, String> {
+        let pins = OWNER.strip_prefix("[proc1]\n").unwrap();
+        let (proc0, proc1) = if owner == "proc0" {
+            (pins, "")
+        } else {
+            ("", pins)
+        };
+        let body = format!(
+            "startup_doorbell = 26\n[proc0]\nwait_timer = 'ALARM0'\nhost_irq = true\n{proc0}\
+             [proc1]\n{proc1}{rings}{safety}"
+        );
+        let mut d: Declaration = toml::from_str(&body).map_err(|e| e.to_string())?;
+        d.types
+            .insert("u32".into(), crate::metadata::TypeInfo::of::<u32>());
+        d.validate().map_err(|e| e.to_string())?;
+        Ok(d)
+    }
+
+    #[test]
+    fn a_lease_is_generated_and_recorded() {
+        for (monitor, owner, core) in [("proc0", "proc1", 0), ("proc1", "proc0", 1)] {
+            let safety = SAFETY
+                .replace("'proc0'", "monitor")
+                .replace("'proc1'", "owner")
+                .replace("= monitor", &format!("= '{monitor}'"))
+                .replace("= owner", &format!("= '{owner}'"))
+                .replace("progress_ms = 20", LEASED);
+            let d = leased(owner, &RING.replace("proc1", owner), &safety).unwrap();
+            let source = crate::resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+            for expected in [
+                format!("__rp1_p{core}_SysTick"),
+                "__monitor_tick::<100000>(&TABLE)".into(),
+                "::rp1_hal::safety::GpioOutput<7, true>), ::rp1_hal::safety::Leased>, ".into(),
+            ] {
+                assert!(source.contains(&expected), "{expected}\n{source}");
+            }
+            let desc = crate::wire::descriptor("t", "0.1.0", &d, [0; 32], [0; 20]).unwrap();
+            let note = rp1_proto::note::Note::parse(&desc).unwrap();
+            assert_eq!(
+                note.get(rp1_proto::note::SAFETY).unwrap().value,
+                [1, core, 0, 0, 100, 0, 0, 0, 0x88, 0x13, 0, 0]
+            );
+        }
+        let alone = SAFETY
+            .replace("outputs = [", "outputs = []\n#")
+            .replace("progress_ms = 20", LEASED);
+        let d = leased("proc1", RING, &alone).unwrap();
+        let source = crate::resources(&d, &[], &d.shm_layout().unwrap()).unwrap();
+        assert!(source.contains("::rp1_hal::safety::Safe<(), ::rp1_hal::safety::Leased>"));
+    }
+
+    #[test]
+    fn leases_that_break_a_rule_are_refused() {
+        let with = |times: &str| SAFETY.replace("progress_ms = 20", times);
+        for times in [
+            "progress_ms = 7\nlease_ms = 7",
+            "progress_ms = 20\nlease_ms = 20",
+            "progress_ms = 335\nlease_ms = 10000",
+        ] {
+            leased("proc1", RING, &with(times)).unwrap();
+        }
+        let one_core = with(LEASED).replace("monitor = 'proc0'", "monitor = 'proc1'");
+        let on_monitor = format!(
+            "{RING}{}",
+            RING.replace("proc1", "proc0").replace("target", "other")
+        );
+        for (rings, safety, error) in [
+            (
+                RING,
+                with("progress_ms = 20\nlease_ms = 19"),
+                "19 must be progress_ms (20) ..= 10000",
+            ),
+            (
+                RING,
+                with("progress_ms = 20\nlease_ms = 10001"),
+                "10001 must be",
+            ),
+            (RING, with("progress_ms = 20\nlease_ms = 0"), "0 must be"),
+            (
+                RING,
+                with("progress_ms = 6\nlease_ms = 100"),
+                "progress_ms must be at least 7",
+            ),
+            (RING, one_core, "the monitor must not be the owner core"),
+            (
+                &on_monitor,
+                with(LEASED),
+                "shm `other` is on the monitor core proc0",
+            ),
+            (
+                "",
+                with(LEASED),
+                "Linux feeds the lease within a session; declare at least one shm",
+            ),
+        ] {
+            let got = leased("proc1", rings, &safety).unwrap_err();
+            assert!(
+                got.contains(&format!("E7: safety.lease_ms: {error}")),
+                "{error}: {got}"
+            );
+        }
+        // Without a lease the same declarations stay legal.
+        leased("proc1", "", &with("progress_ms = 6")).unwrap();
+        leased("proc1", &on_monitor, SAFETY).unwrap();
     }
 
     /// `rp1_hal::safety::Outputs` takes one output or a tuple of up to four.

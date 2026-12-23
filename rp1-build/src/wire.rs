@@ -142,11 +142,15 @@ pub(crate) fn descriptor_with_layout(
         &mut out,
         SAFETY,
         false,
-        &SafetyRecord {
-            outputs: d.safety.is_some(),
-            lease: None,
-        }
-        .encode(),
+        &(d.safety.as_ref())
+            .map_or(
+                SafetyRecord {
+                    outputs: false,
+                    lease: None,
+                },
+                |safety| safety.record(),
+            )
+            .encode(),
     );
     if d.lab {
         tlv(&mut out, LAB, false, &Lab.encode());

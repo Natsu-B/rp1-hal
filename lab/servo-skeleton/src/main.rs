@@ -1,5 +1,6 @@
 //! Size skeleton of a servo controller: platform start, a telemetry ring, a 1 kHz schedule and
-//! one log line. The `outputs` feature adds the PWM and encoder drivers. CI measures its size;
+//! one log line. The `outputs` feature adds the PWM and encoder drivers, `safety` its gate and
+//! `lease` a duty from Linux under a lease. CI measures its size;
 //! `ping-client`'s `servo-samples` reads the ring and `verify.py` judges a boot.
 #![no_std]
 #![no_main]
@@ -20,6 +21,9 @@ rp1_rt::bind!();
 // Shared with the Linux reader and the firmware build script.
 include!("message.rs");
 
+#[cfg(feature = "lease")]
+include!("target.rs");
+
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
     let mut sys = rp1::platform::prepare(&mut core, p.platform)
@@ -36,7 +40,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
 #[cfg(not(feature = "outputs"))]
 #[entry(proc1)]
 fn main1(_core: Proc1, p: rp1::Proc1Resources) -> ! {
-    control(p.link, p.wait_timer, || (0, 0))
+    control(p.link, p.wait_timer, |_| (0, 0))
 }
 
 #[cfg(feature = "outputs")]
@@ -51,7 +55,7 @@ fn main1(core: Proc1, p: rp1::Proc1Resources) -> ! {
 fn control(
     init: rp1::link::Proc1LinkInit,
     mut timer: WaitTimer,
-    mut step: impl FnMut() -> (u32, u32),
+    mut step: impl FnMut(&mut Option<rp1::link::Proc1Link>) -> (u32, u32),
 ) -> ! {
     let (mut init, mut link) = (Some(init), None);
     let mut overruns = 0;
@@ -62,7 +66,7 @@ fn control(
             overruns += 1;
         }
         timer.delay_until(tick).unwrap();
-        let (position, duty) = step();
+        let (position, duty) = step(&mut link);
         match init.take().map(|token| token.try_open()) {
             Some(Ok(open)) => link = Some(open),
             Some(Err(OpenError::NotReady(token))) => init = Some(token),
