@@ -893,6 +893,10 @@ impl<T: Message> RingRx<T> {
         }
     }
     /// Poll for up to the spin, never past `deadline`; whether messages arrived.
+    ///
+    /// An empty ring costs one DDR read per turn. The session and the core, which cost
+    /// link-page reads, are checked when messages arrive, and at the start and every [`POLL`]
+    /// while none do.
     fn spin_until(&self, deadline: Option<Instant>) -> Result<bool> {
         if self.spin.is_zero() {
             return Ok(false);
@@ -902,17 +906,26 @@ impl<T: Message> RingRx<T> {
             (Some(s), Some(d)) => Some(s.min(d)),
             (s, d) => s.or(d),
         };
-        while end.is_none_or(|e| Instant::now() < e) {
-            self.session.check()?;
-            if self.inner.available() != 0 {
+        let mut checked: Option<Instant> = None;
+        loop {
+            let now = Instant::now();
+            if end.is_some_and(|e| now >= e) {
+                return Ok(false);
+            }
+            let ready = self.inner.available() != 0;
+            if ready || checked.is_none_or(|at| now.duration_since(at) >= POLL) {
+                self.session.check()?;
                 self.session.check_peer(self.core)?;
+                checked = Some(now);
+            }
+            if ready {
                 return Ok(true);
             }
             std::hint::spin_loop();
         }
-        Ok(false)
     }
     /// For declared poll endpoints, spin for up to `spin` before sleeping (default zero).
+    /// A stopped core or a lost session ends the spin within about [`POLL`].
     pub fn set_spin(&mut self, spin: Duration) {
         self.spin = spin;
     }
@@ -1745,6 +1758,42 @@ mod tests {
                 reason: 7
             })
         ));
+    }
+
+    #[test]
+    fn spinning_poll_wait_reports_a_peer_that_stops_with_an_empty_ring() {
+        let mut r = rig(false);
+        r.rx.set_spin(Duration::from_secs(3));
+        // Two session checks in try_recv, one at the start of the spin; stop in the next one.
+        let mut checks = 0;
+        trace::start(Some(Box::new(move |(_, op, offset)| {
+            if (op, offset) == (trace::Op::Read, proto::link::SHM_STATUS) {
+                checks += 1;
+                if checks == 4 {
+                    r.link.write(
+                        proto::status::BLOCKS[1] + proto::status::STATE,
+                        CoreState::Stopped.word(),
+                    );
+                }
+            }
+        })));
+        let t = Instant::now();
+        let result = r.rx.recv(LONG);
+        let elapsed = t.elapsed();
+        trace::stop();
+        assert!(
+            matches!(
+                result,
+                Err(Error::PeerDown(PeerDown::Terminal {
+                    core: 1,
+                    state: CoreState::Stopped,
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert_eq!(r.rx.wait_stats().sleeps, 0);
     }
 
     #[test]
