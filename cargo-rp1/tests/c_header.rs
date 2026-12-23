@@ -54,13 +54,15 @@ struct Timing {
     _reserved: u16,
     delta_t: u32,
 }
-#[cfg(feature = "original")]
+#[cfg(all(feature = "original", feature = "shifted"))]
+rp1_proto::messages!(pub Types = [Timing, "OtherPair" => [Target; 2]]);
+#[cfg(all(feature = "original", not(feature = "shifted")))]
 rp1_proto::messages!(pub Types = [
     u8, i8, u16, i16, u32, i32, u64, i64, f32, f64, "Ping" => u32, "Pong" => u32,
     "msgs::Batch" => Batch, "Pair" => [Target; 2], "Matrix" => [[u16; 3]; 2],
     Target, Revised, Pinned, Short, Timing,
 ]);
-#[cfg(feature = "shifted")]
+#[cfg(all(feature = "shifted", not(feature = "original")))]
 rp1_proto::messages!(pub Types = [Shifted, Unsigned]);
 #[cfg(not(any(feature = "original", feature = "shifted")))]
 rp1_proto::messages!(pub Types = [Long]);
@@ -83,6 +85,7 @@ rp1_proto::messages!(pub Types = ["Command" => moved::Command]);
 "#,
     );
     for (variant, args) in [
+        ("SHARED", &["identity", "--features", "shifted"][..]),
         ("ORIGINAL", &["identity"][..]),
         (
             "SHIFTED",
@@ -103,6 +106,10 @@ rp1_proto::messages!(pub Types = ["Command" => moved::Command]);
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        if variant == "SHARED" {
+            fs::write(root.join("shared.h"), output.stdout).unwrap();
+            continue;
+        }
         fs::write(root.join("messages.h"), output.stdout).unwrap();
         let exe = root.join(variant);
         assert!(

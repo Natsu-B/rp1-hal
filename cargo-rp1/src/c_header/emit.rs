@@ -101,7 +101,10 @@ impl Header {
                         }
                         writeln!(body, "    {};", self.declaration(field.ty, field.name)?).unwrap();
                     }
-                    writeln!(self.text, "typedef struct {{\n{body}}} {tag};").unwrap();
+                    // Keep the assertions outside the guard: field names are not part of the ID.
+                    let guard = format!("RP1_STRUCT_{:016X}", ty.id);
+                    writeln!(self.text, "#ifndef {guard}\n#define {guard}").unwrap();
+                    writeln!(self.text, "typedef struct {{\n{body}}} {tag};\n#endif").unwrap();
                     self.size(&tag, ty.size);
                     for field in fields {
                         writeln!(
@@ -162,9 +165,11 @@ fn header(types: &[(&str, Descriptor)]) -> Result<String, String> {
         } else {
             writeln!(out.text, "#define {id} UINT64_C(0x{:016x})", ty.id).unwrap();
         }
+        let guard = format!("RP1_DESCRIPTOR_{name}_{:016X}", ty.id);
+        writeln!(out.text, "#ifndef {guard}\n#define {guard}").unwrap();
         writeln!(
             out.text,
-            "static const rp1_type_t {object} = {{ {id}, sizeof({name}) }};\n"
+            "static const rp1_type_t {object} = {{ {id}, sizeof({name}) }};\n#endif\n"
         )
         .unwrap();
     }

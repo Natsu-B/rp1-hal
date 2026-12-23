@@ -1,5 +1,9 @@
 /* Independent wire arithmetic. No ID from the header feeds the calculation. */
 #include "messages.h"
+#ifdef ORIGINAL
+#include "shared.h"
+_Static_assert(_Generic((OtherPair *)0, Pair *: 1, default: 0), "shared Target");
+#endif
 
 _Static_assert(sizeof(rp1_type_t) == 16 && offsetof(rp1_type_t, id) == 0 &&
                offsetof(rp1_type_t, size) == 8, "descriptor ABI");
