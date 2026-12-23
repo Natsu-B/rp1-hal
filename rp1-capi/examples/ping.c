@@ -22,7 +22,10 @@ static int failed(const char *function, int code)
 static uint64_t now_ns(void)
 {
     struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+        perror("clock_gettime");
+        exit(EXIT_FAILURE);
+    }
     return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
 }
 
@@ -79,12 +82,13 @@ static int run(rp1_client_t *client, uint32_t rounds)
 int main(int argc, char **argv)
 {
     const rp1_type_t word = {RP1_TYPE_ID_U32, sizeof(uint32_t)};
-    long rounds = argc > 1 ? strtol(argv[1], NULL, 10) : 1000;
+    char *end = "";
+    long rounds = argc > 1 ? strtol(argv[1], &end, 10) : 1000;
     rp1_t *rp1 = NULL;
     rp1_client_t *client = NULL;
     int code, result = -1;
 
-    if (argc > 2 || rounds < 1 || rounds > 1000000) {
+    if (argc > 2 || *end || rounds < 1 || rounds > 1000000) {
         fprintf(stderr, "usage: ping [rounds, 1 to 1000000]\n");
         return EXIT_FAILURE;
     }
