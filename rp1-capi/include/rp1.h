@@ -75,7 +75,7 @@
 #define RP1_E_BUSY -6
 
 /**
- * There is no session yet, or the RP1 status words are not valid yet.
+ * There is no session yet, or RP1 has not published its status words or its shared memory yet.
  */
 #define RP1_E_NOT_READY -7
 

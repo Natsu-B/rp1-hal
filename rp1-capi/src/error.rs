@@ -1,6 +1,6 @@
 //! Error codes and the calling thread's last failure.
 use rp1_linux::{Error, PeerDown};
-use rp1_proto::shm;
+use rp1_proto::shm::{self, HeaderError};
 use std::{
     cell::RefCell,
     ffi::{CString, c_char, c_int},
@@ -21,7 +21,7 @@ pub const RP1_E_NOTIFY_LOST: c_int = -5;
 /// Another process or handle owns the RP1 interrupt or the endpoint, or every request slot of
 /// the RPC is outstanding.
 pub const RP1_E_BUSY: c_int = -6;
-/// There is no session yet, or the RP1 status words are not valid yet.
+/// There is no session yet, or RP1 has not published its status words or its shared memory yet.
 pub const RP1_E_NOT_READY: c_int = -7;
 /// The firmware declares no such RPC, or declares it with other message types.
 pub const RP1_E_ENDPOINT: c_int = -8;
@@ -76,7 +76,9 @@ fn code(error: &Error) -> c_int {
         Error::Timeout => RP1_E_TIMEOUT,
         Error::NotifyLost => RP1_E_NOTIFY_LOST,
         Error::Busy => RP1_E_BUSY,
-        Error::NoSession | Error::NoStatus => RP1_E_NOT_READY,
+        Error::NoSession | Error::NoStatus | Error::Header(HeaderError::NotPublished) => {
+            RP1_E_NOT_READY
+        }
         Error::NoSuchEndpoint | Error::WrongEndpoint | Error::InvalidPair { .. } => RP1_E_ENDPOINT,
         Error::Note(_)
         | Error::Header(_)
@@ -157,6 +159,7 @@ mod tests {
             (Error::Busy, RP1_E_BUSY),
             (Error::NoSession, RP1_E_NOT_READY),
             (Error::NoStatus, RP1_E_NOT_READY),
+            (Error::Header(HeaderError::NotPublished), RP1_E_NOT_READY),
             (Error::NoSuchEndpoint, RP1_E_ENDPOINT),
             (Error::WrongEndpoint, RP1_E_ENDPOINT),
             (pair, RP1_E_ENDPOINT),
@@ -165,7 +168,7 @@ mod tests {
                 RP1_E_INCOMPATIBLE,
             ),
             (
-                Error::Header(shm::HeaderError::OtherFirmware),
+                Error::Header(HeaderError::OtherFirmware),
                 RP1_E_INCOMPATIBLE,
             ),
             (
@@ -176,7 +179,7 @@ mod tests {
             (Error::Protocol(protocol), RP1_E_INCOMPATIBLE),
             (Error::Unsupported, RP1_E_UNSUPPORTED),
             (Error::NoSharedMemory, RP1_E_UNSUPPORTED),
-            (Error::Startup(StartupError::Timeout), RP1_E_STARTUP),
+            (Error::Startup(StartupError::Initialization), RP1_E_STARTUP),
             (Error::PeerDown(terminal), RP1_E_PEER_STOPPED),
             (Error::PeerDown(PeerDown::Restarted), RP1_E_RESTARTED),
             (Error::PeerDown(PeerDown::LinkDown), RP1_E_LINK_DOWN),
