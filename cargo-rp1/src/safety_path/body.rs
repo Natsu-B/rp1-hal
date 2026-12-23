@@ -393,7 +393,8 @@ fn on_stack(line: &Line<'_>) -> bool {
 }
 
 /// The frame: every instruction that lowers sp comes before any branch, call or branch target,
-/// and only the first one saves lr. No other instruction up to the last one uses lr or the stack.
+/// and only the first one saves lr. No other instruction up to the last one uses lr or the stack
+/// or raises sp: the saved lr would lie below sp, where an exception overwrites it.
 fn prologue(body: &[Line<'_>], targets: &BTreeSet<u32>) -> Result<Frame, Error> {
     let lowers: Vec<(usize, u32, u16)> = body
         .iter()
@@ -411,12 +412,12 @@ fn prologue(body: &[Line<'_>], targets: &BTreeSet<u32>) -> Result<Frame, Error> 
         });
     };
     let shape = body[..=last].iter().enumerate().all(|(n, line)| {
-        let moves_sp = line.stack != Stack::Keeps;
+        let lowers = matches!(line.stack, Stack::Lowers(..));
         !targets.contains(&line.at)
             && !line.transfers()
-            && !(moves_sp && line.condition.is_some())
+            && !(lowers && line.condition.is_some())
             && (n == first || line.names & LR == 0)
-            && (moves_sp || !on_stack(line))
+            && (lowers || line.stack == Stack::Keeps && !on_stack(line))
     });
     if !shape || lowers.iter().any(|&(.., saved)| saved & PC != 0) {
         let why = format!(

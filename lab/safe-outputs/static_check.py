@@ -326,7 +326,7 @@ def frame_errors(body, start, end, targets):
     sp alone. Otherwise:
 
     - every instruction that lowers sp is in the prologue: before any branch, call or branch
-      target, the first one a save of lr;
+      target, the first one a save of lr, and none that raises sp between them;
     - before each exit the instructions that raise sp, in one straight line, undo the whole
       frame, and the last one loads pc (the exit) or lr (directly before it);
     - a store through sp stays in the frame, below the saved lr. This also holds without a frame.
@@ -358,7 +358,8 @@ def frame_errors(body, start, end, targets):
             conditional[n] or transfers(*body[n][1:]) for n in range(last + 1))
         early = any(LR in names(o) or on_stack(o) and n not in lowers
                     for n, (_, _, o) in enumerate(body[:last]) if n != lowers[0])
-        if not straight or early or saves not in ([], lowers[:1]):
+        raised = any(n < last for n in raises)
+        if not straight or early or raised or saves not in ([], lowers[:1]):
             return [f"{body[last][0]:#x}: {body[last][1]} {body[last][2]} lowers sp outside a prologue that saves lr first"]
         limit = size - 4 if saves else size
     for at, m, o in body[last + 1:]:

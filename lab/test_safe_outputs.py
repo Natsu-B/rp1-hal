@@ -185,6 +185,10 @@ class StaticCheck(unittest.TestCase):
             (prologue, "push\t{r4, lr}", "stmia.w\tsp, {r0, r1}", "sub\tsp, #8", "add\tsp, #8", "pop\t{r4, pc}"),
             (overwrites, "push\t{r4, lr}", "str\tr0, [sp, #12]", "pop\t{r4, pc}"),
             (overwrites, "str\tr0, [sp, #24]", "bx\tlr"),
+            # sp raised between two parts of the prologue: the saved lr lies below it for a while.
+            (prologue, "push\t{lr}", "add\tsp, #8", "sub\tsp, #8", "pop\t{pc}"),
+            (prologue, "push\t{lr}", "pop\t{r1}", "push\t{r2}", "pop\t{pc}"),
+            (prologue, "push\t{lr}", "ldr.w\tr1, [sp], #4", "push\t{r2}", "pop\t{pc}"),
             # sp changed on another way than out, or in a way the check does not read.
             ("raises sp away from an exit", "push\t{r4, lr}", "add\tsp, #8", "b.n\t10000004 <x>"),
             (unknown, "mov\tsp, r7", "bx\tlr"),

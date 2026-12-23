@@ -408,6 +408,24 @@ fn a_function_returns_with_the_lr_it_was_entered_with() {
         0x06,
         "sub sp, #8 lowers sp outside a prologue",
     );
+    // sp raised between two parts of the prologue: the saved lr lies below it for a while.
+    for body in [
+        ["push\t{lr}", "add\tsp, #8", "sub\tsp, #8", "pop\t{pc}"],
+        ["push\t{lr}", "pop\t{r1}", "push\t{r2}", "pop\t{pc}"],
+        [
+            "push\t{lr}",
+            "ldr.w\tr1, [sp], #4",
+            "push\t{r2}",
+            "pop\t{pc}",
+        ],
+    ] {
+        let lines: Vec<_> = (0..).step_by(4).zip(body).collect();
+        let want = format!(
+            "{} lowers sp outside a prologue",
+            body[2].replace('\t', " ")
+        );
+        refused(&lines, 8, &want);
+    }
     // sp raised on a way that does not leave.
     refused(
         &[
