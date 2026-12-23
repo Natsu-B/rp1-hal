@@ -61,8 +61,10 @@ pub enum Health {
 /// this rp1-hal), also before shared memory is enabled and next to the process that holds
 /// [`super::Firmware`].
 pub struct Monitor {
-    link: Rc<Mapping>,
+    pub(crate) link: Rc<Mapping>,
     heartbeat_ms: [Option<u16>; 2],
+    /// The note declares a lease.
+    pub(crate) lease: bool,
 }
 impl Monitor {
     /// Map `rp1:link` read-only, and read the declared heartbeats from the
@@ -74,17 +76,27 @@ impl Monitor {
     }
     pub(crate) fn new(link: Rc<Mapping>, note: &[u8]) -> Result<Self> {
         // Only LINK declares the status words at 0x40.. .
-        let record = Note::parse(note)?
+        let note = Note::parse(note)?;
+        let record = note
             .get(LINK)
             .ok_or(Error::Note(rp1_proto::note::Error::Missing { kind: LINK }))?;
-        Ok(Self::from_heartbeats(
+        Ok(Self::from_parts(
             link,
             LinkV2::parse(record)?.cores.map(|c| c.heartbeat_ms),
+            crate::lease_record(note)?.is_some(),
         ))
     }
 
-    pub(crate) fn from_heartbeats(link: Rc<Mapping>, heartbeat_ms: [Option<u16>; 2]) -> Self {
-        Self { link, heartbeat_ms }
+    pub(crate) fn from_parts(
+        link: Rc<Mapping>,
+        heartbeat_ms: [Option<u16>; 2],
+        lease: bool,
+    ) -> Self {
+        Self {
+            link,
+            heartbeat_ms,
+            lease,
+        }
     }
 
     /// One read of the status words.
@@ -226,7 +238,7 @@ mod tests {
         for block in s::BLOCKS {
             link.write(block + s::STATE, CoreState::Running.word());
         }
-        Monitor { link, heartbeat_ms }
+        Monitor::from_parts(link, heartbeat_ms, false)
     }
 
     #[test]

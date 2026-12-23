@@ -14,8 +14,8 @@ isram = []
 # The newest-value region (`shm::LatestTx`, `shm::LatestRx`). Unstable: the wire layout is not
 # frozen and nothing declares such a region yet.
 unstable-latest = []
-# The safety-output rules (`safety::gate`, `safety::lease`). Unstable: rp1-hal places the gate and
-# watcher words in RP1-only memory; the Linux-fed `LEASE` word is not placed or wired yet.
+# The safety-output rules (`safety::gate`, `safety::lease`), used by rp1-hal's `safety` and by
+# rp1-linux. Unstable: products reach them through those crates.
 unstable-safety = []
 # Lab entry points that skip a protocol step to show what the step is for. Products and
 # examples never enable it (CI checks the manifests).

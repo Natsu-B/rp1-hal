@@ -219,7 +219,7 @@ fn refusals_before_any_store() {
     use std::time::{Duration, Instant};
     for (offset, word, late, expected) in refusals(Scope::Status) {
         let page = page();
-        let monitor = Monitor::from_heartbeats(page.clone(), [None; 2]);
+        let monitor = Monitor::from_parts(page.clone(), [None; 2], false);
         let irq = listener_spy();
         inject(&page, offset, word, late, None);
         refused(monitor.status(), &expected);
@@ -337,7 +337,7 @@ fn later_incarnation_allows_status_but_neither_start_nor_join() {
             crate::tests::trace::start(None);
             rp1_proto::shm::take_store_count();
             if epoch == 4 {
-                let monitor = Monitor::from_heartbeats(fw.link.clone(), [None; 2]);
+                let monitor = Monitor::from_parts(fw.link.clone(), [None; 2], false);
                 assert_eq!(monitor.status().unwrap().epoch, 4);
             }
             let end = std::time::Instant::now();

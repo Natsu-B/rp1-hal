@@ -1,4 +1,5 @@
 //! The one error type of rp1-linux.
+use crate::lease::LeaseError;
 use rp1_proto::note;
 use rp1_proto::shm::{self, HeaderError};
 use rp1_proto::status::{ABI_VERSION, CoreState};
@@ -35,7 +36,8 @@ pub enum Error {
     NotifyLost,
     /// The requested duration cannot be represented as a monotonic deadline.
     InvalidDeadline,
-    /// The requested wait mode, startup pin or required capabilities are unavailable.
+    /// The requested wait mode, startup pin or required capabilities are unavailable, or the
+    /// firmware declares no lease.
     /// A Ready join also requires all the client's mandatory capabilities.
     Unsupported,
     /// A writable acquisition or Ready join cannot establish a safe handoff: the boot epoch is
@@ -47,8 +49,9 @@ pub enum Error {
     /// rejection wins over a core's later terminal state (`PeerDown(Terminal)`); a changed
     /// boot epoch or a lost window still wins over the rejection.
     Startup(StartupError),
-    /// Another owner holds the listener or endpoint, all RPC slots have outstanding requests, or a
-    /// block has a write section open or left open ([`crate::Block::begin_write`]).
+    /// Another owner holds the listener, endpoint or lease, all RPC slots have outstanding
+    /// requests, a block has a write section open or left open ([`crate::Block::begin_write`]),
+    /// or RP1 kept replacing its trip record ([`crate::Monitor::trip`]).
     Busy,
     /// There is no endpoint to open under this name: the note declares no ring or block of
     /// this name; the name has a `-` (the rings `<name>-dn`/`<name>-up` are the halves of a
@@ -81,9 +84,11 @@ pub enum Error {
     /// Both sides write this block (`writer = "both"`): write it through
     /// [`Block::begin_write`](crate::Block::begin_write), which excludes the other writer.
     SharedBlock,
-    /// RP1 answered startup outside the protocol; the variant carries what it published.
+    /// RP1 published something outside the protocol; the variant carries it.
     /// Build the firmware and rp1-linux from the same tree.
     Protocol(Protocol),
+    /// A call of the safety outputs' lease failed; the variant says how.
+    Lease(LeaseError),
 }
 
 /// How the two rings declared for a channel or RPC fail to pair.
@@ -103,7 +108,7 @@ pub enum PairFault {
     RpcOverwrite,
 }
 
-/// What RP1 published in answer to the startup request, when it is outside the protocol.
+/// What RP1 published outside the protocol.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Protocol {
@@ -111,6 +116,9 @@ pub enum Protocol {
     Status { status: u32 },
     /// Ready includes capabilities the firmware did not offer.
     InvalidAcceptance { accepted: u32, offered: u32 },
+    /// `SAFE_STATE` holds a state this version does not know: neither the state of the safety
+    /// outputs nor their last trip can be told, and no lease call arms or feeds.
+    SafeState { word: u32 },
 }
 
 /// Why a peer is no longer usable.
@@ -239,7 +247,7 @@ impl fmt::Display for Error {
             Self::NotifyLost => write!(f, "work was published without a wake before the deadline"),
             Self::InvalidDeadline => write!(f, "invalid monotonic deadline"),
             Self::Startup(reason) => write!(f, "RP1 startup failed ({reason:?})"),
-            Self::Unsupported => write!(f, "unsupported link capability or wait mode"),
+            Self::Unsupported => write!(f, "unsupported link capability, wait mode or lease"),
             Self::TakeoverUnproven => write!(
                 f,
                 "link ownership transfer is unproven: the boot epoch is not the first one after a \
@@ -248,7 +256,7 @@ impl fmt::Display for Error {
             Self::NoSharedMemory => write!(f, "firmware declares no shared memory"),
             Self::Busy => write!(
                 f,
-                "the endpoint is held, all RPC slots are outstanding, or a block has a write section open"
+                "the endpoint or lease is held, all RPC slots are outstanding, a block has a write section open, or RP1 is replacing its trip record"
             ),
             Self::NoSuchEndpoint => write!(f, "the firmware's note declares no such endpoint"),
             Self::PeerDown(PeerDown::Terminal {
@@ -293,6 +301,10 @@ impl fmt::Display for Error {
                 f,
                 "RP1 accepted capabilities {accepted:#x} outside its offer {offered:#x}"
             ),
+            Self::Protocol(Protocol::SafeState { word }) => {
+                write!(f, "unknown state of the RP1 safety outputs ({word:#x})")
+            }
+            Self::Lease(error) => write!(f, "safety lease: {error}"),
         }
     }
 }

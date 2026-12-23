@@ -128,7 +128,7 @@ pub extern "C" fn rp1_last_error() -> *const c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rp1_linux::{CoreState, PairFault, Protocol};
+    use rp1_linux::{CoreState, PairFault, Protocol, lease::LeaseError};
     use rp1_proto::{note, wake::StartupError};
     use std::{ffi::CStr, io};
 
@@ -178,6 +178,11 @@ mod tests {
             ),
             (Error::Abi { firmware: 1 }, RP1_E_INCOMPATIBLE),
             (Error::Protocol(protocol), RP1_E_INCOMPATIBLE),
+            (
+                Error::Protocol(Protocol::SafeState { word: 0x16 }),
+                RP1_E_INCOMPATIBLE,
+            ),
+            (Error::Lease(LeaseError::Lost), RP1_E_OTHER),
             (Error::Unsupported, RP1_E_UNSUPPORTED),
             (Error::NoSharedMemory, RP1_E_UNSUPPORTED),
             (Error::Startup(StartupError::Initialization), RP1_E_STARTUP),

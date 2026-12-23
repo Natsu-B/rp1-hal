@@ -10,7 +10,7 @@ license.workspace = true
 test-hooks = ["rp1-proto/test-hooks"]
 
 [dependencies]
-rp1-proto = { path = "../rp1-proto" }
+rp1-proto = { path = "../rp1-proto", features = ["unstable-safety"] }
 libc = "0.2"
 sha2 = "0.10"
 

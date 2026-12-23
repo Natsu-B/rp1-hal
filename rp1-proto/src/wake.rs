@@ -47,6 +47,8 @@ pub mod mailbox {
 /// Link-page owner words indexed by the locked byte of rp1:link.
 pub mod owner {
     pub const STARTUP: usize = 1;
+    /// The lease of the safety outputs. The lock alone is enough: its word stays 0.
+    pub const LEASE: usize = 2;
     pub const LISTENER: usize = 3;
     pub const DIRTY: u32 = 1;
     pub const CLEAN: u32 = 2;

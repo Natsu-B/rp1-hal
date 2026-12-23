@@ -19,6 +19,7 @@ mod error;
 /// Link words, a core's doorbell force and the `rp1:irq` count for lab fixtures.
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod fixture;
+pub mod lease;
 mod link_wake;
 mod live;
 mod named;
@@ -287,6 +288,13 @@ pub(crate) struct NoteIndex {
     rpcs: Vec<String>,
     doorbells: Option<[proto::note::Route; 2]>,
     heartbeat_ms: Option<[Option<u16>; 2]>,
+    lease: Option<proto::note::LeaseRecord>,
+}
+
+fn lease_record(note: Note<'_>) -> Result<Option<proto::note::LeaseRecord>> {
+    let kind = proto::note::SAFETY;
+    let record = note.get(kind).ok_or(proto::note::Error::Missing { kind })?;
+    Ok(proto::note::SafetyRecord::parse(record)?.lease)
 }
 
 impl NoteIndex {
@@ -320,6 +328,7 @@ impl NoteIndex {
             rpcs,
             doorbells,
             heartbeat_ms,
+            lease: lease_record(parsed)?,
         })
     }
 
@@ -406,7 +415,7 @@ impl Firmware {
             .heartbeat_ms
             .ok_or(Error::Note(proto::note::Error::Missing { kind: LINK }))?;
         Ok(Self {
-            monitor: Monitor::from_heartbeats(link.clone(), heartbeat_ms),
+            monitor: Monitor::from_parts(link.clone(), heartbeat_ms, index.lease.is_some()),
             note,
             index,
             area,
@@ -1374,6 +1383,15 @@ mod tests {
     }
 
     pub(crate) fn session_with_digest(caps: u32, digest: &[u8; 32]) -> (Rc<Session>, UnixStream) {
+        session_with(anon(LINK_PAGE), caps, digest)
+    }
+
+    /// A session on the link page `link`.
+    pub(crate) fn session_on(link: Rc<Mapping>, caps: u32) -> (Rc<Session>, UnixStream) {
+        session_with(link, caps, &[0; 32])
+    }
+
+    fn session_with(link: Rc<Mapping>, caps: u32, digest: &[u8; 32]) -> (Rc<Session>, UnixStream) {
         use proto::wake::{BootEpoch, mailbox};
 
         let (socket, peer) = UnixStream::pair().unwrap();
@@ -1381,7 +1399,6 @@ mod tests {
         peer.set_nonblocking(true).unwrap();
         let listener =
             notify::listener::Listener::enable(File::from(OwnedFd::from(socket))).unwrap();
-        let link = anon(LINK_PAGE);
         link.write(mailbox::BOOT_EPOCH, 2);
         link.write(proto::status::EPOCH, 2);
         link.write(proto::status::ABI, proto::status::ABI_VALUE);
@@ -1620,7 +1637,11 @@ mod tests {
         let index = NoteIndex::from_parsed(&note, parsed).unwrap();
         let area = ShmArea::parse(parsed.get(SHM_AREA).unwrap().value);
         Firmware {
-            monitor: Monitor::from_heartbeats(link.clone(), index.heartbeat_ms.unwrap()),
+            monitor: Monitor::from_parts(
+                link.clone(),
+                index.heartbeat_ms.unwrap(),
+                index.lease.is_some(),
+            ),
             area: area.unwrap(),
             note,
             index,
