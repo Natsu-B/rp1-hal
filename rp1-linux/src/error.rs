@@ -38,8 +38,9 @@ pub enum Error {
     /// The requested wait mode, startup pin or required capabilities are unavailable.
     /// A Ready join also requires all the client's mandatory capabilities.
     Unsupported,
-    /// A writable acquisition or Ready join cannot establish a safe handoff. A starter killed
-    /// after marking its owner word DIRTY but before posting the request leaves no result to
+    /// A writable acquisition or Ready join cannot establish a safe handoff, or a dead starter's
+    /// request has no result by the deadline (a retry may still find one). Only a starter killed
+    /// after marking its owner word DIRTY and before posting the request leaves no result to
     /// wait for: every later start then fails with this until a reboot.
     TakeoverUnproven,
     /// The boot NOTE declares no shared memory.

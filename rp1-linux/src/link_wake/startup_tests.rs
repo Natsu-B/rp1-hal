@@ -569,6 +569,7 @@ fn dirty_startup_refuses_at_deadline_but_a_poll_join_needs_no_owner() {
         ));
         assert!(Instant::now() >= end);
         crate::live::tests::no_effects(&irq);
+        assert_eq!(fw.link.read(link::SHM_REQUEST), 0);
     }
     ready(&fw.link);
     fw.link.write(LISTENER_WORD, DIRTY);
@@ -621,6 +622,53 @@ fn held_or_abandoned_startup_can_finish_while_another_client_waits() {
         assert_eq!(result.unwrap(), 2);
         assert!(log.iter().all(|(_, op, _)| *op == Op::Read));
         assert_eq!(fw.link.read(STARTUP_WORD), DIRTY);
+    }
+}
+
+#[test]
+fn a_request_posted_by_a_dead_starter_is_rung_once() {
+    use crate::notify::fake_doorbell;
+    use crate::tests::trace::{self, Op};
+    let request = wake::REQUEST_TAG | REQUIRED;
+    for wait in [Wait::Irq, Wait::Poll] {
+        for answers in [true, false] {
+            let fw = startup_firmware();
+            let owner =
+                Owner::acquire(&fw.link, owner::STARTUP, BootEpoch::new(2).unwrap()).unwrap();
+            fw.link.write(link::SHM_REQUEST, request);
+            owner.abandon();
+            drop(owner);
+            let _irq = crate::live::tests::listener_spy();
+            let rings = Rc::new(Cell::new(0));
+            let (peer, count) = (fw.link.clone(), rings.clone());
+            fake_doorbell::hook(move || {
+                count.set(count.get() + 1);
+                assert_eq!(peer.read(link::SHM_REQUEST), request);
+                if answers {
+                    ready(&peer);
+                }
+            });
+            let budget = Duration::from_millis(if answers { 1000 } else { 20 });
+            let end = Instant::now() + budget;
+            trace::start(None);
+            let result = fake_doorbell::with_page(anon(crate::LINK_PAGE), || {
+                fw.wait_ready_until_with(end, wait)
+            });
+            let log = trace::stop();
+            fake_doorbell::clear_hook();
+            if answers {
+                assert_eq!(result.unwrap(), 2);
+            } else {
+                assert!(matches!(result, Err(Error::TakeoverUnproven)));
+                assert!(Instant::now() >= end);
+            }
+            assert_eq!(rings.get(), 1, "{wait:?} {answers}");
+            let stored = |&(_, op, at): &(_, Op, usize)| {
+                op != Op::Read && matches!(at, link::SHM_REQUEST | STARTUP_WORD)
+            };
+            assert!(!log.iter().any(stored), "{log:?}");
+            assert_eq!(fw.link.read(link::SHM_REQUEST), request);
+        }
     }
 }
 

@@ -554,9 +554,10 @@ caps（`rp1_proto::wake`）: bit 0 `LATCHED_WAKE`、bit 1 `STARTUP_WAKE`、bit 2
 byte k（1、3）の保持者だけが `OWNER[k]`（0x140 + 4k）を書く。取得後に所有者語を読み、EPOCH、ABI、BOOT_EPOCH、
 窓、再度の EPOCH と手元の epoch を照合する。0（未使用）か 2（CLEAN）なら 1（DIRTY）を書いて readback してから使用する。
 不正値は拒否する。正常終了では書き込みを排出して同じ照合を行い、最後に CLEAN を書いて readback する。
-byte 1 が DIRTY なら要求を上書きせず、期限まで結果を確認する。前の要求が完了すればその結果を使い、
-期限でも結果がなければ `TakeoverUnproven` を返す。後から Ready になれば再試行で参加できる。
-ただし前の担当が DIRTY を書いた後、要求を書く前に強制終了した場合は結果が出ず、以後の起動は再起動まで `TakeoverUnproven` になる。
+byte 1 が DIRTY なら要求を上書きせず、期限まで結果を確認する。status が 0 で前の担当の要求（タグ `0x5251`）が残っていれば、
+boot を照合し直して proc0 のドアベルを 1 回だけ鳴らす（前の担当が要求を書いた後、鳴らす前に強制終了した場合のため）。
+前の要求が完了すればその結果を使い、期限でも結果がなければ `TakeoverUnproven` を返す。後から Ready になれば再試行で参加できる。
+残るのは、前の担当が DIRTY を書いた後、要求を書く前に強制終了した場合だけ: 結果が出ず、以後の起動は再起動まで `TakeoverUnproven` になる。
 byte 3 は排他のまま、DIRTY でも取得後に DIRTY を書いて照合し、wire 3 と同様に再接続を許す。
 異常終了した listener を引き継ぐ規則は未決定・未凍結であり、安全な排出を実機で確認していない（HYP）。
 同一経路の readback による排出は §2.4 の前提に依存する（HYP）。
