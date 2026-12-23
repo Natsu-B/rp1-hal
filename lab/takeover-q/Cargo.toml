@@ -1,0 +1,51 @@
+[package]
+name = "takeover-q"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "takeover-q"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+rp1-hal = { path = "../../rp1-hal" }
+rp1-rt = { path = "../../rp1-rt", features = ["link-wake"] }
+rp1-link = { path = "../../rp1-link" }
+rp1-proto = { path = "../../rp1-proto" }
+
+[build-dependencies]
+rp1-build = { path = "../../rp1-build" }
+
+[package.metadata.rp1]
+startup_doorbell = 26
+board = "rpi-cm5"
+clock = { authority = "rp1", clk_sys_hz = 200000000 }
+log = { sink = "uart0", baudrate = 115200 }
+
+[package.metadata.rp1.proc0]
+wait_timer = "ALARM0"
+
+[package.metadata.rp1.proc1]
+host_irq = true
+
+# Neither region is opened as an endpoint. The Linux client stores to the first 15 lanes of
+# `scratch`'s link SRAM and to `q`; proc1 only reads `q`.
+[[package.metadata.rp1.shm]]
+name = "scratch"
+kind = "ring"
+core = "proc1"
+direction = "linux-to-rp1"
+message = "Scratch"
+depth = 8
+overflow = "overwrite"
+notify = "poll"
+
+[[package.metadata.rp1.shm]]
+name = "q"
+kind = "block"
+core = "proc1"
+type = "Value"
+writer = "linux"
