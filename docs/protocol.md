@@ -647,10 +647,13 @@ offset 8.. T             8 バイト境界
 - Linux 側は uncached（Device 属性）で mmap するので、`rp1-linux` は整列した volatile u32/u64 アクセスだけを使い、生の `&[u8]` を渡さない。
 - Linux から書けない block（`writer = "rp1"`）への `write` / `begin_write` / `reclaim` は `ReadOnly`。
 
+奇数の seq は、書き込み区間が開いているか、開いたまま残ったことを示す。Linux の `Block::begin_write` は理由を問わず `Busy` を返す。
+値に、死んだ writer の書いた語が混ざっているかもしれず、一部だけを書く新しい区間がそれを正しい値として公開してしまうため。
+`writer = "linux"` の block は、値全体を書く `Block::write` で直る。
+
 `writer = "both"` の奇数の seq: seq は誰が区間を開いたかを記録しない。奇数は、相手が書いている最中、Linux の writer が
 commit 前に死んだ、RP1 が DMA の停止を証明できずに block を区間のまま残した（fence）、のどれでもありうる。
 
-- Linux の `Block::begin_write` は seq が奇数なら、理由を問わず `Busy` を返す。
 - `unsafe Block::reclaim` は残った区間を閉じる（seq を偶数に進める）だけで、値は直さない。値は途中まで書かれたままかもしれない。
   呼ぶ前に呼び手が自分で確かめること: 区間を開いた者（CPU でも DMA でも）の書き込みがもう着かないこと、
   RP1 がこの呼び出しの間に区間を開かないこと。Linux の writer が死んだ場合は、その端点の唯一の所有者が終了していて、
@@ -792,7 +795,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Unsupported` | ファームか端点がその待機・capability を持たない。起動では pin なし、提供 caps の不一致、必須 caps の不足（Ready 参加時も含む） |
 | `NoSharedMemory` | NOTE が共有メモリを宣言していない |
 | `Startup(StartupError)` | RP1 がこの boot の共有メモリ起動を拒否した（§4.1） |
-| `Busy` | listener か端点を別の所有者が持っている、RPC の枠がすべて未回収、`writer = "both"` の block の書き込み区間が開いている |
+| `Busy` | listener か端点を別の所有者が持っている、RPC の枠がすべて未回収、block の書き込み区間が開いているか、開いたまま残っている（§5） |
 | `NoSuchEndpoint` | その名前で開ける端点が無い: その名前の ring・block が NOTE に無い、名前が `-` を含む（`<name>-dn` / `<name>-up` は channel・RPC の片側で、その端点からだけ開く）、channel・RPC を他方として宣言された名前で開いた（RPC を channel として、channel や未宣言の名前を RPC として）、channel の 2 本のリングがどちらも無い。存在する ring・block の種類・向き・型が違うときは `WrongEndpoint`。ファームが宣言する端点を開く |
 | `PeerDown(PeerDown)` | RP1 がもう使えない（セッションの有無を問わない）: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（操作がセッションか ticket をもう確かめられず、診断の読み出しでは `LinkDown` と分からなかった。原因の 1 つは RP1 の再起動で、boot epoch か世代が変わる。publisher（送信と credit）の確認か seq の readback の失敗は、続く `SHM_STATUS` の読み出しで分ける（§4.2））、`LinkDown`（その操作の診断の読み出しで到達できないと分かった: BAR2 の読み出しが `0xffff_ffff`（PCIe link down。`Firmware::open`・`Monitor::status`・起動・セッション）、RP1 が窓の喪失 `SHM_WINDOW_LOST` を公開した（起動・セッション）、起動中に公開された `PLAT_PCIE` が `PcieState::Lost`。`Monitor::status` がこれを返すのは ABI 語か EPOCH が全 1 のときだけで、公開された `SHM_WINDOW_LOST` は `Ok(Status { shm: ShmState::WindowLost, .. })` として返す。再試行では戻らない。RP1 を再ロードする）、`Supervisor`（独立した supervisor が失効させた） |
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |

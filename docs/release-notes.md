@@ -22,6 +22,11 @@ STATIC
   could leave RP1 asleep, and the next client's messages or credit did not wake it. The check runs
   at open only. See [protocol.md](protocol.md) §3.3. Host tests; HW, 2026-12-24.
 
+- **Breaking. STATIC.** `rp1-linux` `Block::begin_write` on a `writer = "linux"` block returns
+  `Err(Busy)` while the sequence is odd, as it already did for `writer = "both"`. Before, a client
+  that replaced only a part of the value could publish words that a killed writer had left. `write`
+  still repairs the block, and `unsafe reclaim` closes the section as it is. Host tests.
+
 - **STATIC.** `cargo rp1 bundle` without `--loader` fails if the output directory already holds
   `rp1boot.img`. The old loader was left there and missing from `manifest.txt`. Host test.
 

@@ -1148,8 +1148,11 @@ impl<T: Message> Block<T> {
         }
         Ok(())
     }
-    /// For writer=both, `Err(Busy)` while the sequence is odd: a write section is open or was
-    /// left open. The block layout does not record who opened it: RP1 holding the section,
+    /// `Err(Busy)` while the sequence is odd: a write section is open or was left open. The value
+    /// may then hold words of an interrupted write, and a new section that replaces only a part
+    /// would publish them. A sole Linux writer repairs its block with [`Self::write`].
+    ///
+    /// For writer=both, the block layout does not record who opened it: RP1 holding the section,
     /// RP1 fencing the block after a failed DMA whose writes may still land, or a Linux writer
     /// killed before it committed all look the same. RP1's link start reinitializes the
     /// declared DDR mappings, so an RP1 reset clears all three; see [`Self::reclaim`] for a
@@ -1162,7 +1165,7 @@ impl<T: Message> Block<T> {
         if self.writer == Writer::Rp1 {
             return Err(Error::ReadOnly);
         }
-        if self.writer == Writer::Both && self.inner.sequence() & 1 != 0 {
+        if self.inner.sequence() & 1 != 0 {
             return Err(Error::Busy);
         }
         Ok(unsafe { self.inner.begin_write() })
@@ -2262,9 +2265,32 @@ mod tests {
         let mut even = block_map(Writer::Both, 6);
         unsafe { even.reclaim() }.unwrap();
         assert_eq!(even.inner.sequence(), 6);
-        // A sole Linux writer reopens its own interrupted section.
-        let mut own = block_map(Writer::Linux, 7);
-        unsafe { own.begin_write() }.unwrap().commit();
+    }
+
+    /// A Linux writer killed inside a section leaves words of its value behind. Its successor
+    /// must not publish them under a section that replaces only a part.
+    #[test]
+    fn a_partial_write_cannot_publish_the_words_of_a_dead_writer() {
+        let dead = || {
+            let mut b = block_map(Writer::Linux, 6);
+            let mut section = unsafe { b.begin_write() }.unwrap();
+            section.write_words(0, &[0xdead]).unwrap();
+            std::mem::forget(section);
+            assert_eq!(b.inner.sequence(), 7);
+            b
+        };
+        let mut b = dead();
+        assert!(matches!(unsafe { b.begin_write() }, Err(Error::Busy)));
+        assert_eq!(b.inner.sequence(), 7);
+        // The whole value repairs the block.
+        b.write(&1).unwrap();
+        assert_eq!((b.inner.sequence() & 1, b.read().unwrap()), (0, 1));
+        unsafe { b.begin_write() }.unwrap().commit();
+        // Reclaim closes the section and leaves the value as it is.
+        let mut b = dead();
+        unsafe { b.reclaim() }.unwrap();
+        assert_eq!((b.inner.sequence(), b.read().unwrap()), (10, 0xdead));
+        unsafe { b.begin_write() }.unwrap().commit();
     }
 
     #[test]

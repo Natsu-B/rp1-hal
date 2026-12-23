@@ -48,7 +48,7 @@ pub enum Error {
     /// boot epoch or a lost window still wins over the rejection.
     Startup(StartupError),
     /// Another owner holds the listener or endpoint, all RPC slots have outstanding requests, or a
-    /// writer=both block has a write section open ([`crate::Block::begin_write`]).
+    /// block has a write section open or left open ([`crate::Block::begin_write`]).
     Busy,
     /// There is no endpoint to open under this name: the note declares no ring or block of
     /// this name; the name has a `-` (the rings `<name>-dn`/`<name>-up` are the halves of a
@@ -248,7 +248,7 @@ impl fmt::Display for Error {
             Self::NoSharedMemory => write!(f, "firmware declares no shared memory"),
             Self::Busy => write!(
                 f,
-                "the endpoint is held, all RPC slots are outstanding, or a shared block has a write section open"
+                "the endpoint is held, all RPC slots are outstanding, or a block has a write section open"
             ),
             Self::NoSuchEndpoint => write!(f, "the firmware's note declares no such endpoint"),
             Self::PeerDown(PeerDown::Terminal {
