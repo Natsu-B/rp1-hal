@@ -10,7 +10,7 @@ test = false
 bench = false
 
 [features]
-live-abi-2 = []
+live-abi-1 = []
 live-abi-3 = []
 
 [dependencies]

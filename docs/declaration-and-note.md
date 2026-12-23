@@ -431,7 +431,7 @@ type と descriptor version を照合する。
 | オフセット | 型 | 内容 |
 |---|---|---|
 | 0 | `[u8; 8]` | `"RP1NOTE\0"` |
-| 8 | `u16` | descriptor version = 0x0104 |
+| 8 | `u16` | descriptor version = 0x0204 |
 | 10 | `u16` | ヘッダー長 = 32 |
 | 12 | `u32` | desc 全体の長さ |
 | 16 | `u32` | flags（予約、0） |
@@ -463,8 +463,8 @@ flags bit0 = critical: 読み手が知らない type なら拒否する。0 な�
 | 0x0031 | 0 | SAFETY | 必須 12 B。安全出力の常駐検査を行うか u8（0/1）、監視コア u8 = 0xff、予約 u16 = 0、lease_ms と period_us は各 u32 = 0 |
 | 0x003f | 0 | LAB | lab のみ。開始 u16 = 0x3ec0、長さ u16 = 0x40 |
 
-**STATIC（wire 4 layout 1）。** 宣言 schema は 4。NOTE、DT の `rp1,abi`、状態語、LINK_WAKE、DDR ヘッダーの版は
-`(layout << 8) | 4`。凍結版用の layout 0 や他の版は拒否する。`cargo rp1 check --require-note-version 0x104` で指定する。
+**STATIC（wire 4 layout 2）。** 宣言 schema は 4。NOTE、DT の `rp1,abi`、状態語、LINK_WAKE、DDR ヘッダーの版は
+`(layout << 8) | 4`。凍結版用の layout 0 や他の版は拒否する。`cargo rp1 check --require-note-version 0x204` で指定する。
 旧 0x25〜0x27 は拒否する。LINK、LINK_WAKE、PLATFORM、SAFETY、LAB は各 1 件まで。
 
 LINK の経路 0 は経路の各値が 0。経路 1 は IO_BANK0、IRQ 0、bit 0..27、BAR1 内 0xd0000、
@@ -519,7 +519,7 @@ pending のときだけそのハンドラを呼ぶ。`custom_doorbell_handler = 
 
 | Byte offset | Type | `LINK_WAKE` value (16 B) |
 |---|---|---|
-| 0 | `u16` | wake ABI = 0x0104 |
+| 0 | `u16` | wake ABI = 0x0204 |
 | 2 | `u16` | mailbox start = `0xc0` |
 | 4 | `u16` | mailbox length = 64 |
 | 6 | `u8` | vector owner（0 = proc0、1 = proc1） |

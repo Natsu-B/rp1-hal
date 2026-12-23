@@ -107,13 +107,10 @@ impl Pcie {
     #[doc(hidden)]
     pub unsafe fn __commit_startup(
         &mut self,
-        seq: u32,
         result: Result<(u32, u32), StartupError>,
         end: Deadline,
     ) -> Result<u32, StartupEnableError> {
-        let result = commit_startup(&mut Mmio, seq, result, || {
-            Timer::new().now() >= end.instant()
-        });
+        let result = commit_startup(&mut Mmio, result, || Timer::new().now() >= end.instant());
         rp1_rt::send_event();
         result
     }
@@ -139,21 +136,26 @@ trait Io {
     fn masked<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T;
     /// The PERSTn detector's own state on proc0.
     fn detector(&mut self) -> PcieState;
+    /// Whether `self.detector() == PcieState::Up`.
+    fn detector_up(&mut self) -> bool {
+        self.detector() == PcieState::Up
+    }
 }
 
 /// Check on either core before touching the window or attempting a startup MSI-X pulse.
 #[doc(hidden)]
+#[inline(never)]
 pub fn __startup_window_live() -> bool {
-    rp1_proto::status::PcieState::Up == perstn::pcie_state() && endpoint_up(&mut Mmio)
+    perstn::pcie_is_up() && endpoint_up(&mut Mmio)
 }
 
+#[inline(never)]
 fn endpoint_up(io: &mut impl Io) -> bool {
     io.read(PCIE_MONITOR2) & ENDPOINT_UP == ENDPOINT_UP && io.read(PCIE_INTR) & PERSTN_EDGE == 0
 }
 
 fn commit_startup(
     io: &mut impl Io,
-    seq: u32,
     result: Result<(u32, u32), StartupError>,
     expired: impl FnOnce() -> bool,
 ) -> Result<u32, StartupEnableError> {
@@ -165,7 +167,7 @@ fn commit_startup(
                 Ok(ready)
             }
         });
-        if io.detector() != PcieState::Up || !endpoint_up(io) {
+        if !io.detector_up() || !endpoint_up(io) {
             return Err(EnableError::WindowLost);
         }
         if io.read(SHM_STATUS) != 0 {
@@ -177,7 +179,6 @@ fn commit_startup(
         };
         io.write(SHM_GENERATION, generation);
         io.write(word(mailbox::ACCEPTED_CAPS), caps);
-        io.write(word(mailbox::RESULT_SEQ), seq);
         io.barrier();
         if !endpoint_up(io) {
             return Err(EnableError::WindowLost);
@@ -190,7 +191,7 @@ fn commit_startup(
             .map_err(StartupEnableError::Rejected))
     })?;
     // IRQ53 can run on unmask. An edge during the commit supersedes either outcome.
-    if io.detector() != PcieState::Up || !endpoint_up(io) {
+    if !io.detector_up() || !endpoint_up(io) {
         return Err(EnableError::WindowLost.into());
     }
     result
@@ -280,6 +281,9 @@ impl Io for Mmio {
     }
     fn detector(&mut self) -> PcieState {
         perstn::state()
+    }
+    fn detector_up(&mut self) -> bool {
+        perstn::state_is_up()
     }
 }
 

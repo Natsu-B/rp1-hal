@@ -44,9 +44,9 @@ struct Mapping {
 enum Access {
     /// Read-write, holding the node's exclusive `flock`: an endpoint has one owner.
     Exclusive,
-    /// Read-write without a lock (`rp1:link`).
+    /// Read-write. On `rp1:link`, hold byte 0 shared.
     Shared,
-    /// Read-only without a lock. The kernel then refuses a writable mapping, also later.
+    /// Read-only. On `rp1:link`, hold byte 0 shared. The kernel then refuses a writable mapping, also later.
     ReadOnly,
 }
 /// The generated udev rules make `rp1:header` 0440: a client that asks for write access cannot
@@ -92,12 +92,14 @@ impl Mapping {
     }
     /// `rp1:link`, the link page.
     fn link(access: Access) -> Result<Rc<Self>> {
-        Self::open(
+        let link = Self::open(
             &format!("rp1:{}", uio::LINK),
             proto::LINK_PHYS,
             LINK_PAGE,
             access,
-        )
+        )?;
+        link_wake::owner::lock(&link._file, 0)?;
+        Ok(link)
     }
     fn ptr(&self) -> *mut u8 {
         self.base.as_ptr()
@@ -207,7 +209,7 @@ impl Session {
         link: &Rc<Mapping>,
         scope: proto::wake::Session,
         caps: u32,
-        listener: Rc<notify::listener::Listener>,
+        listener: Option<Rc<notify::listener::Listener>>,
     ) -> Result<Self> {
         let map = Mapping::open(
             &format!("rp1:{}", uio::HEADER),
@@ -340,12 +342,20 @@ impl NoteIndex {
     }
 }
 
+/// How Linux waits for startup and for endpoints in this session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wait {
+    /// Sleep on the exclusive interrupt listener for IRQ endpoints.
+    Irq,
+    /// Explicitly poll without claiming the listener or arming tickets.
+    Poll,
+}
+
 /// The firmware the boot DT's note describes, reached through `rp1:link`.
 ///
-/// Each endpoint is owned by the holder of its UIO node's `flock`. A
-/// session acquires the exclusive IRQ listener at `wait_ready`. One process
-/// owns the IRQ listener. Endpoints keep their session alive after the
-/// `Firmware` is dropped.
+/// Each endpoint is owned by the holder of its UIO node's `flock`. By default
+/// `wait_ready` acquires the exclusive IRQ listener. Endpoints keep their
+/// session alive after the `Firmware` is dropped.
 pub struct Firmware {
     note: Vec<u8>,
     index: NoteIndex,
@@ -406,12 +416,21 @@ impl Firmware {
     /// [`Firmware::wait_ready`] with an absolute deadline, so one `end` can bound startup and
     /// the waits after it.
     pub fn wait_ready_until(&self, end: Instant) -> Result<u32> {
+        self.wait_ready_until_with(end, Wait::Irq)
+    }
+
+    /// Start or join using an explicit wait mode. The first success fixes the session mode.
+    /// A later call with another mode returns [`Error::Unsupported`].
+    pub fn wait_ready_until_with(&self, end: Instant, wait: Wait) -> Result<u32> {
         if let Some(session) = self.session.borrow().as_ref() {
             session.check()?;
+            if session.wake.listener.is_some() != (wait == Wait::Irq) {
+                return Err(Error::Unsupported);
+            }
             return session.generation();
         }
         let profile = self.profile.as_ref().ok_or(Error::NoSharedMemory)?;
-        let session = profile.ready(self, end)?;
+        let session = profile.ready(self, end, wait)?;
         let generation = session.generation()?;
         *self.session.borrow_mut() = Some(Rc::new(session));
         Ok(generation)
@@ -486,7 +505,7 @@ impl Firmware {
         let ctrl = unsafe { session.link.ptr().add(offset) };
         let mut rx = RingRx {
             inner,
-            ticket: (r.notify_irq)
+            ticket: (r.notify_irq && session.wake.listener.is_some())
                 .then(|| {
                     link_wake::ring_waiter(&session, unsafe {
                         shm::wake::Words::rx(map.ptr(), ctrl)
@@ -546,7 +565,8 @@ impl Firmware {
         let offset = r.sram_offset as usize;
         let data = unsafe { session.link.ptr().add(offset) };
         let mut tx = RingTx {
-            credit: (shm::wake::uses_credit(r.notify_irq, r.overwrite, rpc)
+            credit: (session.wake.listener.is_some()
+                && shm::wake::uses_credit(r.notify_irq, r.overwrite, rpc)
                 && credit::enabled(&session))
             .then(|| {
                 link_wake::ring_waiter(&session, unsafe {
@@ -554,7 +574,7 @@ impl Firmware {
                 })
             })
             .transpose()?,
-            poll: !r.notify_irq,
+            poll: !r.notify_irq || session.wake.listener.is_none(),
             core: r.core - 1,
             stats: WaitStats::default(),
             publisher: doorbell
@@ -1342,7 +1362,7 @@ mod tests {
         let header = unsafe { shm::Header::open(map.ptr(), &[0; 32], scope, caps) }.unwrap();
         let session = Rc::new(Session {
             header,
-            wake: link_wake::WakeSession::new(Rc::new(listener), &link, scope, caps).unwrap(),
+            wake: link_wake::WakeSession::new(Some(Rc::new(listener)), &link, scope, caps).unwrap(),
             _map: map,
             link,
         });

@@ -34,15 +34,15 @@ class Matrix(unittest.TestCase):
         named = {(row["package"], row.get("name")): row for row in rows(text)}
         self.assertEqual(named["dma-irq-parity", "proc0-recovery"]["features"], "--features proc0,recovery")
 
-    def test_ping_ci_expects_layout_one(self):
+    def test_ping_ci_expects_layout_two(self):
         text = CI.read_text()
         workflow = yaml.safe_load(text)
         firmware = workflow["jobs"]["firmware"]
         ping = [row for row in rows(text) if row["package"].startswith("ping-")]
         self.assertTrue({"ping-wake", "ping-poll"} <= {row["package"] for row in ping})
-        self.assertTrue(all(row.get("note_version", "0x104") == "0x104" for row in ping))
+        self.assertTrue(all(row.get("note_version", "0x204") == "0x204" for row in ping))
         version = next(step for step in firmware["steps"] if step.get("name") == "Check the link NOTE version")
-        self.assertRegex(version["run"], r"--require-note-version 0x104")
+        self.assertRegex(version["run"], r"--require-note-version 0x204")
 
     def test_the_check_prints_the_size_report(self):
         root = CI.parents[2]

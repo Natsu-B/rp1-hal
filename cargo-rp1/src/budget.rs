@@ -249,7 +249,7 @@ mod tests {
             link_page_bytes: used[3],
             exclusive_instructions: 0,
             link_irq: false,
-            note_version: 0x104,
+            note_version: 0x204,
             package: "fixture".into(),
             declaration_sha256: [0; 32],
             source: [0; 20],

@@ -96,7 +96,7 @@ impl HeaderInit {
         mut check_window: impl FnMut() -> Result<(), StartupError>,
     ) -> Result<Session, StartupError> {
         if accepted_caps & !wake::KNOWN_CAPS != 0 {
-            return Err(StartupError::Unsupported);
+            return Err(StartupError::Initialization);
         }
         let base = self.base;
         for region in regions {

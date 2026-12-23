@@ -38,8 +38,7 @@ pub enum OpenError<Init> {
     /// PERSTn took the window away, seen by the status check or by an endpoint while it
     /// attached. Reload RP1 to recover.
     LinkLost,
-    /// The startup owner committed this rejection, including its request deadline. The token
-    /// is spent.
+    /// The startup owner failed after it began programming the window. The token is spent.
     Rejected(rp1_proto::wake::StartupError),
     /// `SHM_STATUS` holds a value this build does not know: proc0 runs another build of the
     /// link. The token is spent.

@@ -1,5 +1,5 @@
 use crate::{
-    Error, Firmware, Mapping, PeerDown, Protocol, Result, Session,
+    Error, Firmware, Mapping, PeerDown, Protocol, Result, Session, Wait,
     live::{self, Identity, Scope},
     notify::{
         Doorbell,
@@ -10,14 +10,18 @@ use rp1_proto::{
     self as proto, barrier, link,
     note::LinkWake,
     shm::wake::Words,
-    wake::{self, BootEpoch, Request, SessionError, StartupError, mailbox},
+    wake::{self, BootEpoch, SessionError, StartupError, mailbox},
 };
 use std::{
     cell::{Cell, RefCell},
+    ops::ControlFlow,
     os::fd::{AsFd, AsRawFd},
     rc::Rc,
     time::Instant,
 };
+
+pub(crate) mod owner;
+use owner::Owner;
 
 type Live<S> = Box<dyn Fn() -> std::result::Result<S, SessionError>>;
 pub(crate) type Ticket<S> = proto::shm::wake::Waiter<S, Live<S>>;
@@ -45,17 +49,41 @@ impl Profile {
             .set(BootEpoch::new(page.read(proto::status::EPOCH)).ok());
     }
 
-    pub(crate) fn ready(&self, fw: &Firmware, end: Instant) -> Result<Session> {
-        let epoch = self.startup_epoch(&fw.link)?;
-        let listener = Rc::new(Listener::open()?);
-        let (scope, caps) = self.startup(&fw.link, epoch, &listener, end, |pin| {
-            Doorbell::open(0, pin)
-        })?;
+    pub(crate) fn ready(&self, fw: &Firmware, end: Instant, wait: Wait) -> Result<Session> {
+        let page = &fw.link;
+        let epoch = self.startup_epoch(page)?;
+        self.epoch.set(Some(epoch));
+        self.check_offer(page, epoch)?;
+        let startup = self.join_or_claim(page, epoch, end)?;
+        let listener = match wait {
+            Wait::Irq => Some(Rc::new(Listener::open_owned(Owner::acquire(
+                page,
+                owner::LISTENER,
+                epoch,
+            )?)?)),
+            Wait::Poll => None,
+        };
+        let (scope, caps) = match &startup {
+            ControlFlow::Break(ready) => *ready,
+            ControlFlow::Continue(owner) => self
+                .startup(page, epoch, listener.as_deref(), end, |pin| {
+                    Doorbell::open(0, pin)
+                })
+                .inspect_err(|error| {
+                    if error.invalidates_session() {
+                        owner.abandon();
+                        if let Some(listener) = &listener {
+                            listener.abandon();
+                        }
+                    }
+                })?,
+        };
+        drop(startup);
         let session = Session::open(
             &fw.note,
             fw.index.region_count(),
             &fw.area,
-            &fw.link,
+            page,
             scope,
             caps,
             listener,
@@ -65,32 +93,63 @@ impl Profile {
         Ok(session)
     }
 
+    fn join_or_claim(
+        &self,
+        page: &Rc<Mapping>,
+        epoch: BootEpoch,
+        end: Instant,
+    ) -> Result<ControlFlow<(wake::Session, u32), Owner>> {
+        let mut dirty = false;
+        loop {
+            if let Some(ready) = self.startup_result(page, epoch)? {
+                return Ok(ControlFlow::Break(ready));
+            }
+            if Instant::now() >= end {
+                return Err(if dirty {
+                    Error::TakeoverUnproven
+                } else {
+                    Error::Timeout
+                });
+            }
+            // A dead starter's request may still complete. Never replace it.
+            if !dirty {
+                match Owner::acquire(page, owner::STARTUP, epoch) {
+                    Ok(owner) => return Ok(ControlFlow::Continue(owner)),
+                    Err(Error::Busy) => {}
+                    Err(Error::TakeoverUnproven) => dirty = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            std::thread::sleep(crate::remaining(Some(end), crate::POLL));
+        }
+    }
+
     fn startup_epoch(&self, page: &Mapping) -> Result<BootEpoch> {
         let id = Identity::check(page, Scope::Startup, self.epoch.get().map(BootEpoch::word))?;
         Ok(BootEpoch::new(id.epoch)?)
+    }
+
+    fn check_offer(&self, page: &Mapping, epoch: BootEpoch) -> Result<()> {
+        self.startup_peer(page, epoch)?;
+        barrier();
+        let offered = live::read(page, mailbox::OFFERED_CAPS)?;
+        if offered != self.config.offered_caps
+            || (self.config.required_caps | REQUIRED) & !offered != 0
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok(())
     }
 
     fn startup(
         &self,
         page: &Mapping,
         epoch: BootEpoch,
-        listener: &Listener,
+        listener: Option<&Listener>,
         end: Instant,
         doorbell: impl FnOnce(u8) -> Result<Doorbell>,
     ) -> Result<(wake::Session, u32)> {
-        let request = Request {
-            epoch: epoch.word(),
-            seq: mailbox::FIRST_REQUEST,
-            required_caps: self.config.required_caps | REQUIRED,
-        };
-        self.startup_peer(page, epoch, request)?;
-        self.epoch.set(Some(epoch));
-        barrier();
-        let offered = live::read(page, mailbox::OFFERED_CAPS)?;
-        if offered != self.config.offered_caps || offered & REQUIRED != REQUIRED {
-            return Err(Error::Unsupported);
-        }
-        let result = || self.startup_result(page, epoch, request);
+        let result = || self.startup_result(page, epoch);
         if let Some(ready) = result()? {
             return Ok(ready);
         }
@@ -98,6 +157,40 @@ impl Profile {
             return Err(Error::Timeout);
         }
         let doorbell = doorbell(self.pin)?;
+        match listener {
+            Some(listener) => self.start_irq(page, epoch, listener, end, &doorbell),
+            None => self.start_poll(page, epoch, end, &doorbell),
+        }
+    }
+
+    fn start_poll(
+        &self,
+        page: &Mapping,
+        epoch: BootEpoch,
+        end: Instant,
+        doorbell: &Doorbell,
+    ) -> Result<(wake::Session, u32)> {
+        self.publish_request(page, epoch, doorbell)?;
+        loop {
+            if let Some(ready) = self.startup_result(page, epoch)? {
+                return Ok(ready);
+            }
+            if Instant::now() >= end {
+                return Err(Error::Timeout);
+            }
+            std::thread::sleep(crate::remaining(Some(end), crate::POLL));
+        }
+    }
+
+    fn start_irq(
+        &self,
+        page: &Mapping,
+        epoch: BootEpoch,
+        listener: &Listener,
+        end: Instant,
+        doorbell: &Doorbell,
+    ) -> Result<(wake::Session, u32)> {
+        let result = || self.startup_result(page, epoch);
         let live = || ticket_epoch(page, epoch);
         let mut ticket = unsafe { Words::link(page.ptr()).waiter(epoch, live) }
             .map_err(|e| classify_wake_session_error(page, e))?;
@@ -111,7 +204,7 @@ impl Profile {
             if Instant::now() >= end {
                 return Err(Error::Timeout);
             }
-            Self::publish_request(page, request, offered, &doorbell)?;
+            self.publish_request(page, epoch, doorbell)?;
             wait_startup(listener, end, result)
         })();
         // A result that invalidates the session leaves the ticket alone (protocol.md §3.4).
@@ -127,46 +220,22 @@ impl Profile {
         })
     }
 
-    fn publish_request(
-        page: &Mapping,
-        request: Request,
-        offered: u32,
-        doorbell: &Doorbell,
-    ) -> Result<()> {
-        Identity::check(page, Scope::Startup, Some(request.epoch))?;
-        let publish = match page.read(link::SHM_REQUEST) {
-            0 => true,
-            mailbox::REQUEST_OPCODE
-                if live::read(page, mailbox::REQUEST_EPOCH)? != request.epoch =>
-            {
-                true
-            }
-            // An exited launcher can leave the request committed before it rang.
-            mailbox::REQUEST_OPCODE if live::read(page, mailbox::REQUEST_SEQ)? == request.seq => {
-                false
-            }
-            u32::MAX => return Err(Error::PeerDown(PeerDown::LinkDown)),
-            _ => return Err(Error::Unsupported),
-        };
-        if publish {
-            page.write(mailbox::REQUEST_SEQ, request.seq);
-            page.write(
-                mailbox::REQUIRED_CAPS,
-                request.required_caps | (offered & wake::RPC_REPLY_WAKE),
-            );
-            // The listener lock serializes Linux writers. With a retained opcode,
-            // the new epoch makes the replacement visible to proc0.
-            barrier();
-            page.write(mailbox::REQUEST_EPOCH, request.epoch);
-            barrier();
-            page.write(link::SHM_REQUEST, mailbox::REQUEST_OPCODE);
-        }
+    fn publish_request(&self, page: &Mapping, epoch: BootEpoch, doorbell: &Doorbell) -> Result<()> {
+        Identity::check(page, Scope::Startup, Some(epoch.word()))?;
+        let caps = self.config.required_caps
+            | REQUIRED
+            | (self.config.offered_caps & wake::RPC_REPLY_WAKE);
+        page.write(link::SHM_REQUEST, wake::REQUEST_TAG | caps);
         live::read(page, link::SHM_REQUEST)?;
         barrier();
-        Identity::check(page, Scope::Startup, Some(request.epoch))?;
-        match page.read(link::SHM_STATUS) {
-            0 => doorbell.ring_flushed(),
-            link::SHM_WINDOW_LOST | u32::MAX => return Err(Error::PeerDown(PeerDown::LinkDown)),
+        Identity::check(page, Scope::Startup, Some(epoch.word()))?;
+        match live::read(page, link::SHM_STATUS)? {
+            0 => {
+                if doorbell.ring_flushed() == u32::MAX {
+                    return Err(Error::PeerDown(PeerDown::LinkDown));
+                }
+            }
+            link::SHM_WINDOW_LOST => return Err(Error::PeerDown(PeerDown::LinkDown)),
             _ => {}
         }
         Ok(())
@@ -176,70 +245,47 @@ impl Profile {
         &self,
         page: &Mapping,
         epoch: BootEpoch,
-        request: Request,
     ) -> Result<Option<(wake::Session, u32)>> {
-        self.startup_peer(page, epoch, request)?;
+        self.startup_peer(page, epoch)?;
         let status = live::read(page, link::SHM_STATUS)?;
         if status == 0 {
             return Ok(None);
         }
         barrier();
-        let seq = live::read(page, mailbox::RESULT_SEQ)?;
+        if status != link::SHM_READY {
+            check_epoch(page, epoch)?;
+            check_status_epoch(page, epoch)?;
+            return Err(rejection(status).unwrap_or(Error::Protocol(Protocol::Status { status })));
+        }
         let caps = live::read(page, mailbox::ACCEPTED_CAPS)?;
         let generation = live::read(page, link::SHM_GENERATION)?;
-        self.startup_peer(page, epoch, request)?;
-        if status != link::SHM_READY {
-            return Err(rejection(status, seq, request)
-                .unwrap_or(Error::Protocol(Protocol::Status { status, seq })));
-        }
+        self.check_startup_peer(page, epoch)?;
         let offered = self.config.offered_caps;
-        request
-            .check_result(epoch.word(), seq, caps, offered)
-            .map_err(|error| match error {
-                SessionError::NotReady => Error::Protocol(Protocol::Sequence {
-                    seq,
-                    expected: request.seq,
-                }),
-                // The request itself asks for more than the firmware offers.
-                SessionError::Unsupported
-                    if request.required_caps & !(offered & wake::KNOWN_CAPS) != 0 =>
-                {
-                    Error::Unsupported
-                }
-                // The mask `publish_request` writes for this profile, not read back.
-                SessionError::Unsupported => Error::Protocol(Protocol::InvalidAcceptance {
-                    accepted: caps,
-                    expected: request.required_caps | (offered & wake::RPC_REPLY_WAKE),
-                }),
-                error => Error::from(error),
-            })?;
-        let required = live::read(page, mailbox::REQUIRED_CAPS)?;
-        if caps != required {
-            return Err(Error::Protocol(Protocol::AcceptanceMismatch {
+        if caps & !(offered & wake::KNOWN_CAPS) != 0 {
+            return Err(Error::Protocol(Protocol::InvalidAcceptance {
                 accepted: caps,
-                required,
+                offered,
             }));
         }
-        let scope = wake::Session::new(epoch.word(), generation)?;
-        self.check_startup_peer(page, epoch)?;
-        Ok(Some((scope, caps)))
+        let needed = self.config.required_caps | REQUIRED;
+        if caps & needed != needed {
+            return Err(Error::Unsupported);
+        }
+        Ok(Some((wake::Session::new(epoch.word(), generation)?, caps)))
     }
 
-    /// [`Self::check_startup_peer`], except that a rejection of `request` that proc0
-    /// committed before a core stopped wins over the terminal state. The epoch and window
-    /// checks still come first.
-    fn startup_peer(&self, page: &Mapping, epoch: BootEpoch, request: Request) -> Result<()> {
+    // A committed failure wins over a later terminal core, after epoch and loss checks.
+    fn startup_peer(&self, page: &Mapping, epoch: BootEpoch) -> Result<()> {
         let error = match self.check_startup_peer(page, epoch) {
             Err(error @ Error::PeerDown(PeerDown::Terminal { .. })) => error,
             other => return other,
         };
         barrier();
         let status = live::read(page, link::SHM_STATUS)?;
-        let seq = live::read(page, mailbox::RESULT_SEQ)?;
         barrier();
         check_epoch(page, epoch)?;
         check_status_epoch(page, epoch)?;
-        Err(rejection(status, seq, request).unwrap_or(error))
+        Err(rejection(status).unwrap_or(error))
     }
 
     fn check_startup_peer(&self, page: &Mapping, epoch: BootEpoch) -> Result<()> {
@@ -277,14 +323,13 @@ impl Profile {
 
 const REQUIRED: u32 = wake::LATCHED_WAKE | wake::STARTUP_WAKE;
 
-/// The error for a startup rejection `status` committed with `seq`, if it answers `request`.
-fn rejection(status: u32, seq: u32, request: Request) -> Option<Error> {
-    let ours = seq == request.seq;
-    match StartupError::from_status(status)? {
-        StartupError::Timeout if ours || seq == 0 => Some(Error::Timeout),
-        StartupError::Unsupported if ours || seq == 0 => Some(Error::Unsupported),
-        error if ours => Some(Error::Startup(error)),
-        _ => None,
+fn rejection(status: u32) -> Option<Error> {
+    match status {
+        link::SHM_WINDOW_LOST => Some(Error::PeerDown(PeerDown::LinkDown)),
+        _ => match StartupError::from_status(status)? {
+            StartupError::Timeout => Some(Error::Timeout),
+            error => Some(Error::Startup(error)),
+        },
     }
 }
 
@@ -324,21 +369,26 @@ fn wait_startup<T>(
 
 impl WakeSession {
     pub(crate) fn new(
-        listener: Rc<Listener>,
+        listener: Option<Rc<Listener>>,
         link: &Rc<Mapping>,
         scope: wake::Session,
         caps: u32,
     ) -> Result<WakeSession> {
         let epoch = BootEpoch::new(scope.epoch())?;
-        let live_link = link.clone();
-        let live: Box<dyn Fn() -> _> = Box::new(move || ticket_epoch(&live_link, epoch));
-        let mailbox = unsafe { Words::link(link.ptr()).waiter(epoch, live) }
-            .map_err(|e| classify_wake_session_error(link, e))?;
+        let mailbox = if listener.is_some() {
+            let live_link = link.clone();
+            let live: Live<BootEpoch> = Box::new(move || ticket_epoch(&live_link, epoch));
+            let ticket = unsafe { Words::link(link.ptr()).waiter(epoch, live) }
+                .map_err(|e| classify_wake_session_error(link, e))?;
+            Some(RefCell::new(ticket))
+        } else {
+            None
+        };
         Ok(WakeSession {
             listener,
             busy: Cell::new(false),
             supervisor_down: Cell::new(false),
-            mailbox: RefCell::new(mailbox),
+            mailbox,
             epoch,
             rpc_reply_wake: caps & wake::RPC_REPLY_WAKE != 0,
             credit_wake: caps & wake::CREDIT_WAKE != 0,
@@ -347,16 +397,22 @@ impl WakeSession {
 }
 
 pub(crate) struct WakeSession {
-    pub(crate) listener: Rc<Listener>,
+    pub(crate) listener: Option<Rc<Listener>>,
     pub(crate) busy: Cell<bool>,
     pub(crate) supervisor_down: Cell<bool>,
-    mailbox: RefCell<Ticket<BootEpoch>>,
+    mailbox: Option<RefCell<Ticket<BootEpoch>>>,
     epoch: BootEpoch,
     pub(crate) rpc_reply_wake: bool,
     pub(crate) credit_wake: bool,
 }
 
 impl WakeSession {
+    pub(crate) fn irq(&self) -> &Listener {
+        self.listener
+            .as_deref()
+            .expect("IRQ endpoint has a listener")
+    }
+
     pub(crate) fn claim_listener(&self) -> Result<impl Drop + '_> {
         if self.busy.replace(true) {
             return Err(Error::Busy);
@@ -374,7 +430,12 @@ impl WakeSession {
         link: &Mapping,
         op: impl FnOnce(&mut Ticket<BootEpoch>) -> std::result::Result<T, SessionError>,
     ) -> Result<T> {
-        op(&mut self.mailbox.borrow_mut()).map_err(|e| classify_wake_session_error(link, e))
+        op(&mut self
+            .mailbox
+            .as_ref()
+            .ok_or(Error::Unsupported)?
+            .borrow_mut())
+        .map_err(|e| classify_wake_session_error(link, e))
     }
 
     pub(crate) fn check_supervisor(&self) -> Result<()> {

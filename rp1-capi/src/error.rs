@@ -151,10 +151,7 @@ mod tests {
             name: "ping".into(),
             reason: PairFault::Cores,
         };
-        let protocol = Protocol::Sequence {
-            seq: 1,
-            expected: 2,
-        };
+        let protocol = Protocol::Status { status: 2 };
         for (error, expected) in [
             (Error::InvalidDeadline, RP1_E_INVALID),
             (Error::Io(io::ErrorKind::NotFound.into()), RP1_E_IO),

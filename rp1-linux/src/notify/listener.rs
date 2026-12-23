@@ -11,7 +11,9 @@ use std::{
     time::Instant,
 };
 
-pub(crate) struct Listener(File);
+use crate::link_wake::owner::Owner;
+
+pub(crate) struct Listener(File, Option<Owner>);
 
 #[cfg(test)]
 thread_local! {
@@ -19,6 +21,18 @@ thread_local! {
 }
 
 impl Listener {
+    pub(crate) fn abandon(&self) {
+        if let Some(owner) = &self.1 {
+            owner.abandon();
+        }
+    }
+
+    pub(crate) fn open_owned(owner: Owner) -> Result<Self> {
+        let mut listener = Self::open()?;
+        listener.1 = Some(owner);
+        Ok(listener)
+    }
+
     pub(crate) fn open() -> Result<Self> {
         #[cfg(test)]
         if let Some(file) = TEST_IRQ.take() {
@@ -42,7 +56,7 @@ impl Listener {
         // Open baselines the count. The kernel may already have masked the vector,
         // even if this listener has never read an interrupt.
         super::enable(&file)?;
-        Ok(Self(file))
+        Ok(Self(file, None))
     }
 
     /// Read at most one count, then immediately unmask. EAGAIN may mean the UIO

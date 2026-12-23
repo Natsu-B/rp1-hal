@@ -111,16 +111,15 @@ pub enum PcieState {
 }
 impl PcieState {
     pub const fn from_word(word: u32) -> Self {
-        let (state, reason, high) = (word & 0xff, (word >> 8) & 0xff, word >> 16);
-        match (state, reason, high) {
-            (PLAT_PCIE_NOT_STARTED, 0, 0) => Self::NotStarted,
-            (PLAT_PCIE_INITIALIZING, 0, 0) => Self::Initializing,
-            (PLAT_PCIE_UP, 0, 0) => Self::Up,
-            (PLAT_PCIE_LOST, 0, _) => Self::Lost {
-                monitor2_hi: high as u16,
+        match word {
+            PLAT_PCIE_NOT_STARTED => Self::NotStarted,
+            PLAT_PCIE_INITIALIZING => Self::Initializing,
+            PLAT_PCIE_UP => Self::Up,
+            _ if word & 0xffff == PLAT_PCIE_LOST => Self::Lost {
+                monitor2_hi: (word >> 16) as u16,
             },
-            (PLAT_PCIE_DETECTOR_OFF, _, 0) => Self::DetectorOff {
-                reason: reason as u8,
+            _ if word & 0xffff_00ff == PLAT_PCIE_DETECTOR_OFF => Self::DetectorOff {
+                reason: (word >> 8) as u8,
             },
             _ => Self::Unknown(word),
         }
@@ -272,8 +271,8 @@ mod tests {
         }
         assert_eq!(CoreState::from_word(1), CoreState::Unknown(1));
         assert!(CoreState::Panicked.is_terminal() && !CoreState::Running.is_terminal());
-        assert_eq!(ABI_VALUE, 0x0104_4c52);
-        assert_eq!(abi_version(ABI_VALUE), Some(0x104));
+        assert_eq!(ABI_VALUE, 0x0204_4c52);
+        assert_eq!(abi_version(ABI_VALUE), Some(0x204));
         assert_eq!(abi_version(abi_value(2)), Some(2));
         assert_eq!(abi_version(0), None);
         assert_eq!(abi_version(u32::MAX), None);

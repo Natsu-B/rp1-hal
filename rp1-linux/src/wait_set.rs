@@ -142,7 +142,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
 
     /// The borrowed link fd for level-triggered polling. Only dispatch consumes it.
     pub fn as_fd(&self) -> BorrowedFd<'_> {
-        self.wake().listener.as_fd()
+        self.wake().irq().as_fd()
     }
 
     /// Set up a wait for an external poll loop: arm every endpoint and return `Ready` if one
@@ -307,7 +307,7 @@ impl<'a, 'endpoints> WaitSet<'a, 'endpoints> {
 
     fn intake(&self, revents: libc::c_short) -> Result<bool> {
         self.wake().check_supervisor()?;
-        let listener = &self.wake().listener;
+        let listener = self.wake().irq();
         match (poll_flag_error(revents), listener.intake()) {
             (None, Ok(woke)) => Ok(woke),
             (flags, result) => {

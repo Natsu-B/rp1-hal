@@ -7,16 +7,16 @@ from pathlib import Path
 from labverify import require
 
 MODES = {
-    "normal": ("01044c52", "Error: Note(OtherVersion { found: 260 })"),
-    "live-abi-2": ("02044c52", "Error: Abi { firmware: 516 }"),
+    "normal": ("02044c52", "Error: Note(OtherVersion { found: 516 })"),
+    "live-abi-1": ("01044c52", "Error: Abi { firmware: 260 }"),
     "live-abi-3": ("00034c52", "Error: Abi { firmware: 3 }"),
 }
 R24 = [
-    "fixture: Abi { firmware: 516 }",
-    "force: Abi { firmware: 516 }",
-    "irq: Abi { firmware: 516 }",
-    "lab-word: the firmware's status words are RL v516 (wire 4 layout 2), "
-    "this rp1-linux reads v260 (wire 4 layout 1): build the firmware and rp1-linux from the same tree",
+    "fixture: Abi { firmware: 260 }",
+    "force: Abi { firmware: 260 }",
+    "irq: Abi { firmware: 260 }",
+    "lab-word: the firmware's status words are RL v260 (wire 4 layout 1), "
+    "this rp1-linux reads v516 (wire 4 layout 2): build the firmware and rp1-linux from the same tree",
 ]
 ZERO = "[" + ", ".join(["00000000"] * 16) + "]"
 QUIET = ("WITNESS changed=0 first=0x0 old=0x0 new=0x0 "
@@ -40,7 +40,7 @@ def verify(output, mode):
     abi, error = MODES[mode]
     require(first == f"WITNESS_START mode={mode} abi={abi} lab={ZERO}", "start")
     require(next(lines, "") == "ARMED", "armed")
-    expected = [error] + (R24 if mode == "live-abi-2" else [])
+    expected = [error] + (R24 if mode == "live-abi-1" else [])
     samples = 0
     for line in lines:
         if line == QUIET:

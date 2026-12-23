@@ -3,9 +3,12 @@
 M3（proc0 / proc1）と Linux のユーザープロセスが共有メモリでやり取りする形式。実装は `rp1-proto`（no_std）1 つで、
 M3 側（`rp1-link`）と Linux 側（`rp1-linux`）の両方がそれを使う。ホストで単体試験できる形にする。
 
-STATIC（wire 4 layout 1）。ELF note type `0x52503104`、NOTE descriptor version 0x0104（`rp1_proto::note::VERSION`）、
-DDR 領域ヘッダーの版 0x0104（§1.3）、DT の `rp1,abi = <0x104>`。ファーム、ローダー、DT、Linux のクライアントは同じツリーからビルドしたものを組み合わせる。
+STATIC（wire 4 layout 2）。ELF note type `0x52503104`、NOTE descriptor version 0x0204（`rp1_proto::note::VERSION`）、
+DDR 領域ヘッダーの版 0x0204（§1.3）、DT の `rp1,abi = <0x204>`。ファーム、ローダー、DT、Linux のクライアントは同じツリーからビルドしたものを組み合わせる。
 古い版の NOTE やヘッダーは読み手が拒否する（`note::Error::OtherType` / `OtherVersion`、`HeaderError::Incompatible`）。
+
+**DOC。layout 2 は未凍結。** 単一の `rp1:shm` ノード、端点ごとの所有者語、リングの OFD lock、
+fork 後の扱いと inode の同一性に関する規則がそろうまで凍結しない。
 
 主張には根拠の強さを付ける: HW（実機で確認）、STATIC（コードと試験から）、DOC（データシートなど）、HYP（仮説）。
 
@@ -40,14 +43,14 @@ DDR 領域ヘッダーの版 0x0104（§1.3）、DT の `rp1,abi = <0x104>`。�
 | 0x40〜0xaf | ファームの状態語（§9） | rp1-rt |
 | 0xb0〜0xbf | 予約 0 | proc0 |
 | 0xc0〜0xff | link wake mailbox（§4.1） | proc0 / Linux |
-| 0x100〜0x1ff | 予約 0 | proc0 |
+| 0x100〜0x1ff | 0x144 と 0x14c は起動と listener の所有者語（§4.1）。ほかは予約 0 | proc0 / Linux |
 | 0x200〜0x3eff | 宣言領域の SRAM 部分（下記の予約を除く） | 端点 |
 | 0x17c0〜0x18bf | SCMI shmem | Linux / SCMI の担当コア（既定 proc0） |
 | 0x3ec0〜0x3eff | LAB がある像のみ診断用。起動前にローダーがゼロ化 | lab |
 
-**STATIC（wire 4 layout 1）。** 版は `(layout << 8) | 4`。layout 0 は凍結版用。
-NOTE、DT、状態語、LINK_WAKE、DDR の版は 0x0104 と一致する必要がある。
-DDR +8 は長さ 64 と合わせて `04 01 40 00` の 4 B を照合する。
+**STATIC（wire 4 layout 2）。** 版は `(layout << 8) | 4`。layout 0 は凍結版用。
+NOTE、DT、状態語、LINK_WAKE、DDR の版は 0x0204 と一致する必要がある。
+DDR +8 は長さ 64 と合わせて `04 02 40 00` の 4 B を照合する。
 
 ### 1.2 配置の選択（`placement`）
 
@@ -65,7 +68,7 @@ DDR +8 は長さ 64 と合わせて `04 01 40 00` の 4 B を照合する。
 | オフセット | 型 | 内容 | 書く側 |
 |---|---|---|---|
 | 0 | `[u8; 8]` | `"RP1SHM\0\0"` | RP1 |
-| 8 | `u16` | 規約の版 = 0x0104 | RP1 |
+| 8 | `u16` | 規約の版 = 0x0204 | RP1 |
 | 10 | `u16` | ヘッダー長 = 64 | RP1 |
 | 12 | `u32` | 世代番号（§4.2）。奇数 = 初期化中、偶数 = 使用可 | RP1 |
 | 16 | `[u8; 32]` | note の SHA-256（Linux 側が自分の読んだ note と照合） | RP1 |
@@ -336,7 +339,7 @@ ticket を介さない通知と注意点:
   `Server::retry_notification` / `Channel::retry_credit`（vector owner から）で再送できる（失敗数は `pulse_failures` などで読める）。
 - RPC の要求（`RPC_REPLY_WAKE` 合意時）: Linux は要求を書くたびに RP1 のドアベルを force する。RX ticket は使わない。
   締切を過ぎた `call`（zero-timeout を含む）は要求を書かず force もしない（§2.5）。待たずに要求を送るのは `post`。
-- RPC の再 open: 返信リングは 1 つの client が専有する。open は抜けた client が残した返信の arm を取り消し（`arm + 1`）、
+- RPC の再 open: 返信リングは 1 つの client が専有する。IRQ 待ちの直接 RPC の open は抜けた client が残した返信の arm を取り消す（`arm + 1`）。
   未処理の要求が残っていればドアベルを force する。ticket 付きリングの再 open では、残った仕事があれば recovery kick を送る（手順 5）。
 - 終端状態の中継: vector owner は起動後と、眠る前の各イベントで `TerminalRelay::relay`（または
   `VectorOwner::pulse_terminals`）を呼ぶ。新しい終端（panic・fault・stop）を見つけたら mailbox の ticket を公開し、
@@ -356,7 +359,7 @@ ticket を介さない通知と注意点:
 
 ### 3.4 Linux のデータ待ち
 
-**STATIC.** Linux session は `rp1:irq` を排他 `flock` と
+**STATIC.** IRQ を待つ Linux session は `rp1:irq` を排他 `flock` と
 `O_NONBLOCK` で開き、初回に 4 byte の `write(1)` を行う。listener は排他なので、IRQ 端点の受信は 1 つのプロセスにまとめる。
 WaitSet は対象の端点（RX のデータ、または credit の空き）の ticket と link ticket を arm/readback し、世代・終端・全端点の
 条件を再確認してから元の絶対期限まで `ppoll` する。IRQ の待ちは周期的な再確認をしない（明示 `poll` のリングだけが一定間隔で確かめる）。
@@ -370,7 +373,8 @@ WaitSet は対象の端点（RX のデータ、または credit の空き）の 
 **セッション喪失後の待ちの終え方**（STATIC、ホスト試験）: 待ちの結果がセッションを失効させるもの（切断・再起動・supervisor
 による失効。`PeerDown(LinkDown)`・`Restarted`・`Supervisor`。コアの status block が全 1 に読めた場合を含む）なら、待ちは
 ticket に書かずに終わる（取消しも ACK もしない）。BAR2 が無いか、その語は次の boot のものなので。listener などホストの
-状態だけを返し、残った arm は次の open が取り消す（§3.3 の再 open）。まだ有効なセッションでのコアの終端
+状態だけを返す。残った arm を次の open が取り消すのは、IRQ 待ちで開く直接 RPC だけ（§3.3 の再 open）。ほかは次の arm が
+置き換え、`Wait::Poll` のセッションは残したままにする。まだ有効なセッションでのコアの終端
 （`PeerDown(Terminal)`）はこれに当たらず、通常どおり取り消す。この規則は WaitSet、起動待ちの mailbox ticket、
 直接 RPC の reply ticket（§3.6）に共通。
 
@@ -475,8 +479,8 @@ RP1 側の待ち方（[interrupts.md](interrupts.md) の起動の節も参照）
 
 - `link::enable_on_request(pcie, irq, timeout)`: 要求が来るまでタイマーなしで（WFE で）待ち、要求を受け取ってから
   `timeout` で初期化の期限を新しく計る。
-- `link::enable(pcie, irq, context, end)`: 要求待ちと初期化の両方を同じ絶対期限 `end` で縛る。期限までに要求が無ければ
-  `RESULT_SEQ = 0` の `Timeout` を公開する。
+- `link::enable(pcie, irq, context, end)`: 要求待ちと初期化の両方を同じ絶対期限 `end` で縛る。窓の設定前の期限切れは
+  呼び出し側だけに `Wait(Timeout)` を返す。
 
 **DOC・起動単位の規則**
 
@@ -493,21 +497,16 @@ RP1 側の待ち方（[interrupts.md](interrupts.md) の起動の節も参照）
 各語は aligned LE `u32` で、初期化後は単一 writer（`rp1_proto::wake::mailbox`）。proc0 の `rp1-rt::status` 初期化は
 全構成で `0x48..0x200`（末尾を含まない）をゼロ化する。proc0 は提供 caps を書いてから `BOOT_EPOCH` を公開する。
 `BOOT_EPOCH` は status の `EPOCH` のコピーで、mailbox と提供 caps の公開を示す。
-proc0 は PCIe の初期化前に mailbox を公開する。Linux は 0 でない偶数の EPOCH、ABI、BOOT_EPOCH、窓、再度の EPOCH を照合してから UIO を enable し、boot epoch と
-提供 caps を照合してから ticket を arm/readback する。request と opcode を BAR2 で commit/readback
-し、proc0 の startup force を設定して同じバンクで readback する。proc0 は force を
-CLR/readback して SEV し、request・PCIe・期限を再確認する。Linux の起動待ちは
-IRQ と絶対期限を使う（RP1 側の待ち方は上）。
+proc0 は PCIe の初期化前に mailbox を公開する。
 
 | Offset | 語 | 書く側 | 公開の印 |
 |---|---|---|---|
+| `0x20` | `SHM_REQUEST` | Linux | 同じ語を readback |
 | `0xc0` | `BOOT_EPOCH` | proc0 | `BOOT_EPOCH` |
 | `0xc4` | `OFFERED_CAPS` | proc0 | `BOOT_EPOCH` |
-| `0xc8` | `REQUEST_EPOCH` | Linux | `SHM_REQUEST`（`0x20`、opcode 3）。旧 epoch の要求を置換する場合はこの語 |
-| `0xcc` | `REQUEST_SEQ` | Linux | `SHM_REQUEST` または置換時の `REQUEST_EPOCH` |
-| `0xd0` | `REQUIRED_CAPS` | Linux | `SHM_REQUEST` または置換時の `REQUEST_EPOCH` |
+| `0xc8..0xd3` | 予約 0 | proc0 (初期化) | — |
 | `0xd4` | `ACCEPTED_CAPS` | proc0 | `SHM_STATUS`（`0x1c`） |
-| `0xd8` | `RESULT_SEQ` | proc0 | `SHM_STATUS` |
+| `0xd8` | 予約 0 | proc0 (初期化) | — |
 | `0xdc` | `WAIT` (arm) | Linux | 同じ語を readback |
 | `0xe0` | `SEQ` | vector owner | 同じ語を readback、次いで pulse |
 | `0xe4` | `ACK` | Linux | 同じ語を readback |
@@ -516,38 +515,44 @@ IRQ と絶対期限を使う（RP1 側の待ち方は上）。
 caps（`rp1_proto::wake`）: bit 0 `LATCHED_WAKE`、bit 1 `STARTUP_WAKE`、bit 2 `CREDIT_WAKE`（§3.5）、bit 3 `RPC_REPLY_WAKE`（§3.6）。
 
 - 提供（`OFFERED_CAPS`、NOTE と同じ値）: bit 0・3、`startup_doorbell` があれば bit 1、credit を使うリングがあれば bit 2。
-- 要求（`REQUIRED_CAPS`）: Linux は NOTE の必須 caps と bit 0・1 に、提供されていれば bit 3 を足して書く。`REQUEST_SEQ` は 1。
-- 合意（`ACCEPTED_CAPS`）: proc0 は提供していない bit を含む要求を `Unsupported` で拒む。Linux は合意値が自分の書いた
-  `REQUIRED_CAPS` と等しいことを確かめる（違えば `Protocol(AcceptanceMismatch { accepted, required })`。`required` は mailbox から読んだ語）。
-  合意が要求を満たさないか提供を超えるなら `Protocol(InvalidAcceptance { accepted, expected })`。`expected` は profile から求めた
-  要求で、読み戻した値ではない（再 open で残った要求を使う場合、`REQUIRED_CAPS` の語と違うことがある）。Linux の要求が提供に無い bit を
-  含むなら `Unsupported`。
+- R-0　`SHM_REQUEST = 0x5251_0000 | caps`。下位 16 bit は必須と希望の和集合。Linux は NOTE の必須 caps と bit 0・1 に、
+  提供されていれば bit 3 を加える。0 は要求なし。別のタグは要求とみなさない。
+- R-1　proc0 はこの語を一度だけ読み、タグ違い、提供外の bit、必須 bit の欠落は無応答のまま無視する。
+  `enable` は同じ期限まで、`enable_on_request` は WFE で待ち続ける。force は CLR/readback して SEV する。
+- R-2　窓の設定の最初の書き込みまでは `Timeout`、`NotReady` で何も公開しない。窓喪失と detector 異常を優先する。
+  要求を残し、次の `enable` は新しい期限で眠る前に確認する。再度の force は要らない。
+- R-3　書き込み開始後の失敗はその boot の最終結果。設定の readback 不一致を含む。Ready と同じ手順で公開、通知する。
+- R-4　Linux は `rp1:link` の OFD lock の byte 0 を共有し、起動要求には byte 1 を排他で取る。競合中は結果と絶対期限を再確認する。
+  最終結果があれば新しい要求は書かない。Ready への参加は必須 caps が `ACCEPTED_CAPS` の部分集合であるときだけ許す。
+  差し替え直前の要求が受理されても同じ規則を使う。status が 0 なら前の語にかかわらず自分の要求を 1 回で書き、
+  readback、boot と窓と status の再確認の後、まだ 0 なら proc0 のドアベルを鳴らして同じバンクで readback する。
 
-再 open: `SHM_STATUS` に同じ boot の結果が既に公開されていれば、Linux は新しい要求を書かずにそれを使う。
-同じ boot・同じ `REQUEST_SEQ` の要求が force の前に終了した launcher から残っていれば、書き直さずにドアベルだけを鳴らし直す。
+**STATIC。** 既定の `Wait::Irq` は byte 3 を排他で取り listener を有効化し、要求を書く前に `WAIT` を arm/readback して
+結果と期限を再確認する。通知か期限まで眠る。競合は `Busy`。明示した `wait_ready_until_with(end, Wait::Poll)` だけが
+起動をポーリングし、byte 3、`WAIT`、`ACK` を使わない。端点もポーリングし、`WaitSet` は `Unsupported`。
+相手が眠る経路のドアベルと credit 通知は残す。最初の成功で待ち方が決まり、同じハンドルで別の待ち方を指定すると `Unsupported`。
+`LINK_WAKE` の startup pin 0xff は有効な符号だが、1.0 のクライアントは書き込み前に `Unsupported` を返す。
 
-proc0 は現 boot と epoch が異なる要求を無視し、同じ期限で待つ。Linux の writer は UIO
-の排他ロックを保持したまま、旧 epoch の opcode 3 が残っていれば `REQUEST_SEQ` と
-`REQUIRED_CAPS` を書き、barrier 後の `REQUEST_EPOCH` で置換を commit する。proc0 は
-現 epoch を acquire してから置換後のフィールドを読む。同じ boot の不正要求を拒否した結果は
-その boot に保持する。
-
-`RESULT_SEQ` は応答した `REQUEST_SEQ` と同じ値を使う。Linux は `SHM_STATUS` の acquire 後、
-同じ boot epoch/request の結果を使う。要求を受け取る前に期限が切れた場合の `RESULT_SEQ` は 0。
+byte k（1、3）の保持者だけが `OWNER[k]`（0x140 + 4k）を書く。取得後に所有者語を読み、EPOCH、ABI、BOOT_EPOCH、
+窓、再度の EPOCH と手元の epoch を照合する。0（未使用）か 2（CLEAN）なら 1（DIRTY）を書いて readback してから使用する。
+不正値は拒否する。正常終了では書き込みを排出して同じ照合を行い、最後に CLEAN を書いて readback する。
+byte 1 が DIRTY なら要求を上書きせず、期限まで結果を確認する。前の要求が完了すればその結果を使い、
+期限でも結果がなければ `TakeoverUnproven` を返す。後から Ready になれば再試行で参加できる。
+ただし前の担当が DIRTY を書いた後、要求を書く前に強制終了した場合は結果が出ず、以後の起動は再起動まで `TakeoverUnproven` になる。
+byte 3 は排他のまま、DIRTY でも取得後に DIRTY を書いて照合し、wire 3 と同様に再接続を許す。
+異常終了した listener を引き継ぐ規則は未決定・未凍結であり、安全な排出を実機で確認していない（HYP）。
+同一経路の readback による排出は §2.4 の前提に依存する（HYP）。
 
 | `SHM_STATUS`（`0x1c`） | 意味 | Linux の `wait_ready` が返すもの |
 |---|---|---|
-| `0` | まだ結果が無い | 待ち続ける。期限で `Timeout` |
-| `1` | Ready | `Session`。ただし期限後の最後の走査で count なしに見つけた場合は `NotifyLost` |
+| `0` | まだ結果が無い | 待ち続ける。期限で `Timeout`（byte 1 の DIRTY を確認した場合は `TakeoverUnproven`） |
+| `1` | Ready | 世代。IRQ 待ちで期限の走査で初めて count なしに見つけた場合は `NotifyLost` |
 | `0x10` | 窓を失った（PERSTn、IRQ53） | `PeerDown(LinkDown)` |
-| `0x11` Unsupported | 要求の caps を受けられない | `RESULT_SEQ` が 0 か要求と同じなら `Unsupported` |
-| `0x13` InvalidRequest | 要求が不正 | `RESULT_SEQ` が要求と同じなら `Startup(InvalidRequest)` |
-| `0x14` Timeout | 期限までに要求が来なかった・初期化が終わらなかった | `RESULT_SEQ` が 0 か要求と同じなら `Timeout` |
-| `0x15` Initialization | 窓の初期化に失敗 | `RESULT_SEQ` が要求と同じなら `Startup(Initialization)` |
-| その他、または拒否の `RESULT_SEQ` が合わない | — | `Protocol(Status { status, seq })` |
-| `1` で `RESULT_SEQ` が要求と違う | — | `Protocol(Sequence { seq, expected })` |
+| `0x14` | 設定開始後の期限切れ | `Timeout` |
+| `0x15` | 設定開始後の初期化失敗 | `Startup(Initialization)` |
+| その他 | 未定義 | `Protocol(Status { status })` |
 
-`0x12` は使わない。結果が出る前でも、`PLAT_PCIE` が DetectorOff か未定義なら `Startup(Initialization)`、
+結果が出る前でも、`PLAT_PCIE` が DetectorOff か未定義なら `Startup(Initialization)`、
 Lost か BAR2 が全 1 なら `PeerDown(LinkDown)` を返す。
 
 proc0 は DDR を readback し、世代と結果、最後に status を SRAM に commit/readback
@@ -560,7 +565,7 @@ NOTE に宣言した DDR マッピング（パディングを含む）と対応�
 
 ### 4.2 初期化と失効
 
-DDR 領域ヘッダーは §1.3 の 64 B 形式で、offset 8 の版は 0x0104、offset 56 / 60 は boot epoch /
+DDR 領域ヘッダーは §1.3 の 64 B 形式で、offset 8 の版は 0x0204、offset 56 / 60 は boot epoch /
 accepted caps（いずれも LE `u32`）。ring ticket は `(boot_epoch, generation)`、
 mailbox ticket は boot epoch に属する。新しい boot epoch の世代は 2 から始まり、同じ epoch では未使用の偶数へ進む。
 再ロードで epoch が再び 2 になり DDR が残れば世代は 4、6 … と進み得る。世代の再利用が必要になればその boot の DDR 初期化を拒否する。
@@ -766,7 +771,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Timeout` | 期限までに進捗が見えなかった。`send_until` では値は送られていない。締切を過ぎた `call` は要求を送らない |
 | `NotifyLost` | readiness 待ち（`wait`、`wait_any`、`WaitSet::wait`、IRQ の `wait_writable` / `send_until`。それぞれ `_until` 形も）で、arm 後の期限の走査でデータか空きが見えたが count が届いていない。データ・空きは残る。データを返す受信（`recv`・`recv_into`）と RPC は返さない。`wait_ready` でも起こる（§4.1） |
 | `InvalidDeadline` | timeout を単調時計の期限として表せない |
-| `Unsupported` | ファームか端点がその待機・capability を持たない。起動では次のどれか: RP1 が caps の要求を拒否した（`0x11`）、NOTE の LINK_WAKE に startup doorbell が無いか Linux の使えない caps を要求する、mailbox の `OFFERED_CAPS` が NOTE と違うか必須の bit を欠く、mailbox に残った要求の opcode が違う、要求が提供に無い caps を含む。合意が要求に合わない場合は `Protocol(InvalidAcceptance)` |
+| `Unsupported` | ファームか端点がその待機・capability を持たない。起動では pin なし、提供 caps の不一致、必須 caps の不足（Ready 参加時も含む） |
 | `NoSharedMemory` | NOTE が共有メモリを宣言していない |
 | `Startup(StartupError)` | RP1 がこの boot の共有メモリ起動を拒否した（§4.1） |
 | `Busy` | listener か端点を別の所有者が持っている、RPC の枠がすべて未回収、`writer = "both"` の block の書き込み区間が開いている |
@@ -774,13 +779,13 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `PeerDown(PeerDown)` | RP1 がもう使えない（セッションの有無を問わない）: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（操作がセッションか ticket をもう確かめられず、診断の読み出しでは `LinkDown` と分からなかった。原因の 1 つは RP1 の再起動で、boot epoch か世代が変わる。publisher（送信と credit）の確認か seq の readback の失敗は、続く `SHM_STATUS` の読み出しで分ける（§4.2））、`LinkDown`（その操作の診断の読み出しで到達できないと分かった: BAR2 の読み出しが `0xffff_ffff`（PCIe link down。`Firmware::open`・`Monitor::status`・起動・セッション）、RP1 が窓の喪失 `SHM_WINDOW_LOST` を公開した（起動・セッション）、起動中に公開された `PLAT_PCIE` が `PcieState::Lost`。`Monitor::status` がこれを返すのは ABI 語か EPOCH が全 1 のときだけで、公開された `SHM_WINDOW_LOST` は `Ok(Status { shm: ShmState::WindowLost, .. })` として返す。再試行では戻らない。RP1 を再ロードする）、`Supervisor`（独立した supervisor が失効させた） |
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |
 | `NoSession` | `wait_ready` がまだセッションを開いていない |
-| `TakeoverUnproven` | 安全な引き継ぎを確認できない（§4.1）。全体を再ロードする |
+| `TakeoverUnproven` | 安全な引き継ぎを確認できない（§4.1）。起動要求の完了後は再試行できる。前の担当が要求を書く前に強制終了した場合と後続の epoch では再起動（全体の再ロード）が必要 |
 | `NoStatus` | 状態語がまだ有効でない。`Monitor` は起動中・読み出し中の再起動でも返す。`wait_ready` でも ABI 語に `"RL"` が無いときに返す。起動を確認してから再試行する |
 | `WrongEndpoint` | その名前の ring・block はあるが、種類・向き・型が違う（block を ring として開いた、Linux 向きのリングを RP1 向きとして開いた、要素の型が違う、channel・RPC のリングの型が違うなど）。宣言どおりに開く。channel を RPC の client として、RPC を channel として開くと `NoSuchEndpoint` |
 | `InvalidPair { name, reason }` | NOTE の `<name>-dn` / `<name>-up` が対を成さない。`reason`（`PairFault`）: `MissingRing`、`Direction`、`Cores`、`RpcDepth`、`RpcOverwrite`。宣言を直す |
 | `ReadOnly` | `writer = "rp1"` の block への `write` / `begin_write` / `reclaim`。Linux は読むだけ |
 | `SharedBlock` | `writer = "both"` の block への `write`。`begin_write` を使う |
-| `Protocol(Protocol)` | RP1 の起動応答が手順の外（§4.1）: `Status { status, seq }`（未知の `SHM_STATUS`、別の要求への拒否）、`Sequence { seq, expected }`（Ready だが別の要求への結果）、`InvalidAcceptance { accepted, expected }`（合意が profile の要求を満たさないか提供を超える）、`AcceptanceMismatch { accepted, required }`（合意が mailbox の `REQUIRED_CAPS` の語と違う）。ファームと rp1-linux を同じツリーからビルドする |
+| `Protocol(Protocol)` | 起動応答が手順外（§4.1）。`Status { status }` は未知の結果、`InvalidAcceptance { accepted, offered }` は提供外の合意 |
 
 ## 8. 決定
 
@@ -796,7 +801,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | オフセット | 語 | 内容 |
 |---|---|---|
 | 0x40 | `EPOCH` | proc0 が起動時に 奇数 → 両ブロックのゼロ化 → `ABI` → 偶数 の順に書く。`ABI` が一致していれば前の値（奇数なら 1 つ下の偶数）+ 2、でなければ 2。和が 0（`0xffff_fffe` からの桁あふれ）なら 2 にし、有効な `EPOCH` は 0 にならない（起動時ゼロの語がどの起動にも一致しない） |
-| 0x44 | `ABI` | `"RL"` + 版 `u16 = 0x0104`（語全体は `0x0104_4c52`） |
+| 0x44 | `ABI` | `"RL"` + 版 `u16 = 0x0204`（語全体は `0x0204_4c52`） |
 | 0x48 | `PLAT_PCIE` | STATIC: proc0 の `platform::prepare` が最初に 1（初期化中）を書き、`Prepared::start` が IRQ53 の有効化前に 2（Up）か 4（DetectorOff）を書く。以後は IRQ53 だけが書く（3 = Lost、4 = DetectorOff）。bits 0〜7: 0=未開始、1=初期化中、2=Up、3=Lost、4=DetectorOff。bits 8〜15: DetectorOff の理由（1=武装時に `PCIE_INTF` ≠ 0、2=空の入場 16 回）。bits 16〜31: Lost を検出したときの `PCIE_MONITOR2[31:16]` |
 | 0x4c | `PLAT_SCMI` | STATIC: SCMI の担当コア（宣言の `services.scmi.core`、既定 proc0）が書く。proc0 なら init が IRQ57 の有効化前に Serving を公開し、以後 IRQ57 が更新する。proc1 なら proc1 の `main` 前の開始処理が IO_BANK1 線の有効化前に公開し、以後その線のサーバーが更新する（proc0 は書かない）。bits 0〜7: 0=未開始、1=Serving、2=Quarantined。bits 8〜15: 予約（0）。bits 16〜31: Serving 中の要求数（飽和）、それ以外は 0 |
 | 0x50〜0x7f / 0x80〜0xaf | proc0 / proc1 のブロック | 下表 |
@@ -827,7 +832,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
     BAR2 が `0xffff_ffff` を返したらリンク断のエラー。
   - `health(window)`: 終端・未知の状態のコアは `Down`。宣言 `heartbeat` のあるコアの `BEAT` を
     `max(window, 2 × 宣言した周期の最大)` あけて 2 回読み、変わらなければ `Stalled`。宣言どおりに打つコアを `Stalled` と言わない。
-  - `Monitor::open()` は `rp1:link` を読み取り専用・ロックなしで開く（HW、2026-11-18: 標準カーネルの実 OS と BusyBox 環境で UIO の読み取り専用 mmap を確認）。
+  - `Monitor::open()` は `rp1:link` を読み取り専用で開き、byte 0 を共有ロックする（STATIC）。読み取り専用 mmap は確認済み（HW、2026-11-18: 標準カーネルの実 OS と BusyBox 環境）。
 
 ## 10. lease と arm（模型だけ。LEASE は未配線、wire 未凍結）
 

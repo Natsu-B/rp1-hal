@@ -73,7 +73,7 @@ CONTROL_WORDS = 2
 
 def checked_epoch():
     start, version, epoch = map(lambda x: int(x, 0), subprocess.check_output(["lab-word", "check"], text=True).split())
-    if (start, version) != (0x3EC0, 0x104) or not epoch or epoch & 1:
+    if (start, version) != (0x3EC0, 0x204) or not epoch or epoch & 1:
         raise RuntimeError("unexpected lab identity")
     return epoch
 
@@ -110,7 +110,7 @@ class Fixture:
             if not CONTROL <= index < CONTROL + CONTROL_WORDS:
                 raise RuntimeError("outside fixture controls")
         e = (LINK + 0x40) // 4
-        if (self.words[e], self.words[e + 1], self.words[e]) != (self.epoch, 0x01044C52, self.epoch):
+        if (self.words[e], self.words[e + 1], self.words[e]) != (self.epoch, 0x02044C52, self.epoch):
             raise RuntimeError("live firmware changed")
         self.link[index - LINK // 4] = value
 

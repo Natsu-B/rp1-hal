@@ -1,6 +1,6 @@
 # Wire-4 refusal witness (STATIC)
 
-The NOTE stays at wire 4 layout 1 (260) in all three images. The two feature builds
+The NOTE stays at wire 4 layout 2 (516) in all three images. The two feature builds
 change only the live ABI advertised to the clients. proc0 samples the fixed words,
 LAB and both doorbell force registers without serving requests.
 
@@ -20,12 +20,12 @@ cp "$target/$arch/release/"{shm-linux,lab-word,witness-r24} "$out/clients/"
 git archive 2178cacc0f3dc413c8390a5d8f1948c03c5a605e | tar -x -C "$out/wire3"
 (cd "$out/wire3" && CARGO_TARGET_DIR="$out/pin" cargo build --locked --release --target "$arch" -p shm-linux)
 cp "$out/pin/$arch/release/shm-linux" "$out/clients/shm-linux-v3"
-for mode in normal live-abi-2 live-abi-3; do
+for mode in normal live-abi-1 live-abi-3; do
     features=()
     if [ "$mode" != normal ]; then features=(--features "$mode"); fi
     cargo rp1 build --locked -p wire-witness --release --target thumbv7m-none-eabi "${features[@]}"
     cp "$target/thumbv7m-none-eabi/release/wire-witness" "$out/$mode.elf"
-    cargo rp1 check "$out/$mode.elf" --require-note-version 0x104 --hot-exits 0
+    cargo rp1 check "$out/$mode.elf" --require-note-version 0x204 --hot-exits 0
 done
 ```
 
@@ -34,7 +34,7 @@ Make a [RealOS boot set](../realos/README.md) for each ELF with the matching
 
 ## One capture per cold boot
 
-Run the control on `normal` first, then `normal`, `live-abi-2`, `live-abi-3` in order
+Run the control on `normal` first, then `normal`, `live-abi-1`, `live-abi-3` in order
 twice. Capture both UARTs continuously from before reset. Keep the raw byte streams
 as `LOG/continuous/uart0.raw` and `uart10.raw` and record each received chunk in
 `LOG/continuous/timestamps.jsonl` with integer fields `port` (0 for UART0, 1 for
@@ -69,7 +69,7 @@ case "$1" in
              step write ./lab-word write command 0xa55a5aa5
              step read ./lab-word read command ;;
     normal) step r11 ./shm-linux-v3 ready ;;
-    live-abi-2) step r9 ./shm-linux ready
+    live-abi-1) step r9 ./shm-linux ready
                 step r24 ./witness-r24
                 step labword ./lab-word write command 1 ;;
     live-abi-3) step r10 ./shm-linux ready ;;
@@ -87,7 +87,7 @@ if [ "$mode" != control ]; then
 fi
 ```
 
-- Control requires three zero `W_RC` values, `0x3ec0 0x104` and a positive epoch,
+- Control requires three zero `W_RC` values, `0x3ec0 0x204` and epoch 2,
   readback `0xA55A5AA5`, an initial quiet report and a final report of
   `WITNESS changed=1 first=0x3ec8 old=0x0 new=0xa55a5aa5 force0=0 force1=0 doorbells=0 requests=0`.
 - For refusals require `VERIFY_WIRE_WITNESS_PASS` and nonzero `W_RC` for each

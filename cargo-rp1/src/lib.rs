@@ -2604,14 +2604,14 @@ mod tests {
 
     #[test]
     fn required_note_version_accepts_decimal_and_hex() {
-        for number in ["260", "0x104"] {
+        for number in ["516", "0x204"] {
             let args = parse_check_args(&[
                 "fw.elf".into(),
                 "--require-note-version".into(),
                 number.into(),
             ])
             .unwrap();
-            assert_eq!(args.require.note_version, Some(0x104));
+            assert_eq!(args.require.note_version, Some(0x204));
         }
         for (flag, value) in [
             ("--require-schema", "4"),
@@ -2631,7 +2631,7 @@ mod tests {
             link_page_bytes: 0,
             exclusive_instructions: 0,
             link_irq: true,
-            note_version: 0x104,
+            note_version: 0x204,
             package: "fixture".into(),
             declaration_sha256: [0; 32],
             source: [0xab; 20],
@@ -2645,9 +2645,9 @@ mod tests {
             source: Some(source.repeat(20)),
             ..Require::default()
         };
-        assert!(require(0x104, "ab").check(&report).is_ok());
+        assert!(require(0x204, "ab").check(&report).is_ok());
         assert!(require(2, "ab").check(&report).is_err());
-        assert!(require(0x104, "ac").check(&report).is_err());
+        assert!(require(0x204, "ac").check(&report).is_err());
         // `--hot-exits`: the most hot exits the image may have; the error lists them.
         let mut report = report;
         report.hot_exits.direct.push(hot_exits::HotExit {
@@ -3745,7 +3745,7 @@ mod tests {
         let error = descriptor(&old_version).unwrap_err().to_string();
         assert_eq!(
             error,
-            "unsupported RP1 note: the note descriptor has version 2, this reader reads 260 (wire 4 layout 1): \
+            "unsupported RP1 note: the note descriptor has version 2, this reader reads 516 (wire 4 layout 2): \
              rebuild the firmware with this tree"
         );
         // An unsupported type with an empty descriptor reports no version.

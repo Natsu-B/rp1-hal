@@ -352,6 +352,77 @@ mod direct {
         }
     }
 
+    fn poll_session() -> Direct {
+        let caps = IRQ_RPC_CAPS | proto::wake::CREDIT_WAKE;
+        let mut direct = Direct::with_caps(caps);
+        let session = Rc::get_mut(direct.rig.fw.session.get_mut().as_mut().unwrap()).unwrap();
+        session.wake =
+            WakeSession::new(None, &session.link, session.header.session().unwrap(), caps).unwrap();
+        direct
+    }
+
+    #[test]
+    fn poll_rpc_forces_request_without_requesting_a_reply_interrupt() {
+        let direct = poll_session();
+        direct.link().write(UP + RX_WAIT, 7);
+        let mut client = direct.open().unwrap();
+        let (mut requests, mut replies) = direct.rig.server();
+        fake_doorbell::hook(move || {
+            assert_eq!(requests.pop_request(), Ok(Some((17, false))));
+            replies.push(&18).unwrap();
+        });
+        let result = client.call(&17, BUDGET);
+        fake_doorbell::clear_hook();
+        assert_eq!(result.unwrap(), 18);
+        assert_eq!(direct.link().read(UP + RX_WAIT), 7);
+        assert_eq!(direct.page.read(DOORBELL), 1 << 27);
+    }
+
+    #[test]
+    fn poll_session_checks_irq_rings_for_data_and_space_without_a_wait_set() {
+        let direct = poll_session();
+        let fw = &direct.rig.fw;
+        let session = fw.session().unwrap();
+        let (down, up) = pair::<u32, u32>(Note::parse(&fw.note).unwrap(), "ping", true).unwrap();
+        let (mut tx, mut rx) = fake_doorbell::with_page(direct.page.clone(), || {
+            let tx = fw
+                .attach_tx::<u32>(down, direct.rig.down.clone(), session.clone(), false, false)
+                .unwrap();
+            let rx = fw
+                .attach_rx::<u32>(up, direct.rig.up.clone(), session, false)
+                .unwrap();
+            (tx, rx)
+        });
+        let (mut requests, mut replies) = direct.rig.server();
+        assert!(matches!(
+            fw.wait_set(&mut [&mut rx]),
+            Err(Error::Unsupported)
+        ));
+        assert!(matches!(
+            fw.wait_set(&mut [&mut tx]),
+            Err(Error::Unsupported)
+        ));
+        assert!(matches!(
+            rx.recv(Duration::from_millis(2)),
+            Err(Error::Timeout)
+        ));
+        replies.push(&19).unwrap();
+        assert_eq!(rx.recv(BUDGET).unwrap(), 19);
+        for i in 0..4 {
+            tx.send(&i).unwrap();
+        }
+        assert!(matches!(
+            tx.send_until(&4, Instant::now() + Duration::from_millis(2)),
+            Err(Error::Timeout)
+        ));
+        assert_eq!(requests.pop().unwrap(), Some(0));
+        tx.send_until(&4, Instant::now() + BUDGET).unwrap();
+        for i in 1..=4 {
+            assert_eq!(requests.pop().unwrap(), Some(i));
+        }
+        assert_eq!(direct.link().read(UP + RX_WAIT), 0);
+    }
+
     #[test]
     fn ready_first_burst_and_masked_replay() {
         for extra_pulse in [false, true] {

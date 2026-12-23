@@ -1,6 +1,6 @@
 //! Wire identifiers and link-page boundaries shared by generators and readers.
 
-pub const LAYOUT: u8 = 1;
+pub const LAYOUT: u8 = 2;
 
 /// Layout zero is reserved for the frozen wire.
 pub const fn version(layout: u8) -> u16 {
@@ -46,20 +46,20 @@ mod tests {
     use crate::{lab, link, note, status, wake, wake::mailbox};
 
     #[test]
-    fn layout_one_identifiers() {
+    fn layout_two_identifiers() {
         assert_eq!(note::ELF_TYPE, 0x5250_3104);
-        assert_eq!(note::VERSION, 0x104);
-        assert_eq!(status::ABI_VERSION, 0x104);
-        assert_eq!(status::ABI_VALUE, 0x0104_4c52);
-        assert_eq!(wake::ABI, 0x104);
-        assert_eq!(SHM_HEADER_VERSION, 0x104);
+        assert_eq!(note::VERSION, 0x204);
+        assert_eq!(status::ABI_VERSION, 0x204);
+        assert_eq!(status::ABI_VALUE, 0x0204_4c52);
+        assert_eq!(wake::ABI, 0x204);
+        assert_eq!(SHM_HEADER_VERSION, 0x204);
         assert_eq!(layout(3), None);
         assert_eq!(layout(4), Some(0));
-        assert_eq!(layout(0x104), Some(1));
+        assert_eq!(layout(0x204), Some(2));
     }
 
     #[test]
-    fn layout_one_boundaries() {
+    fn layout_two_boundaries() {
         assert_eq!(
             [
                 link::HANDOFF_MAGIC,
@@ -84,8 +84,8 @@ mod tests {
             [0x40, 0x44, 0x48, 0x4c, 0xc0]
         );
         assert_eq!(
-            [mailbox::START, mailbox::RESULT_SEQ, mailbox::END],
-            [0xc0, 0xd8, 0x100]
+            [mailbox::START, mailbox::ACCEPTED_CAPS, mailbox::END],
+            [0xc0, 0xd4, 0x100]
         );
         assert_eq!([CLEAR_END, REGION_START, LINK_PAGE_BASE], [0x200; 3]);
         assert_eq!(

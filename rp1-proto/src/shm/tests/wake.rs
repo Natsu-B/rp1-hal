@@ -11,7 +11,10 @@ use crate::{
         access::{ld, st},
         wake::*,
     },
-    wake::{BootEpoch, LATCHED_WAKE, Request, Session, SessionError, StartupError, mailbox},
+    wake::{
+        BootEpoch, LATCHED_WAKE, REQUEST_TAG, Session, SessionError, StartupError, mailbox,
+        startup_caps,
+    },
 };
 
 #[test]
@@ -71,8 +74,8 @@ fn session_header_binds_note_epoch_generation_and_caps() {
         unsafe { Header::open(base.wrapping_add(4), &hash, session, LATCHED_WAKE) }.err(),
         Some(HeaderError::Misaligned)
     );
-    assert_eq!(unsafe { ld(base, 8) }.to_le_bytes(), [4, 1, 64, 0]);
-    for (at, bad) in [(0, 0), (4, 0), (8, 0x0040_0204), (8, 0x0041_0104)] {
+    assert_eq!(unsafe { ld(base, 8) }.to_le_bytes(), [4, 2, 64, 0]);
+    for (at, bad) in [(0, 0), (4, 0), (8, 0x0040_0104), (8, 0x0041_0204)] {
         let good = unsafe { ld(base, at) };
         unsafe { st(base, at, bad) };
         assert_eq!(
@@ -307,43 +310,14 @@ fn startup_publication_stops_after_a_ring_readback_observes_window_loss() {
 }
 
 #[test]
-fn mailbox_rejects_stale_boots_and_results_and_capability_mismatches() {
-    let request = Request {
-        epoch: 6,
-        seq: 11,
-        required_caps: LATCHED_WAKE,
-    };
-    let accept = |opcode, epoch, offered| request.accept(opcode, epoch, offered);
-    for opcode in [0, 1, 2, 4] {
-        assert_eq!(
-            accept(opcode, 6, LATCHED_WAKE),
-            Err(SessionError::Unsupported)
-        );
+fn admission_checks_the_whole_tag_and_the_capability_mask() {
+    assert_eq!(REQUEST_TAG, 0x5251_0000);
+    for half in 0..=u16::MAX as u32 {
+        let tagged = startup_caps(half << 16 | 3, 11, 3);
+        assert_eq!(tagged, (half == 0x5251).then_some(3));
+        let accepted = startup_caps(REQUEST_TAG | half, 11, 3);
+        assert_eq!(accepted, matches!(half, 3 | 11).then_some(half));
     }
-    assert_eq!(
-        accept(mailbox::REQUEST_OPCODE, 6, 0),
-        Err(SessionError::Unsupported)
-    );
-    assert_eq!(
-        accept(mailbox::REQUEST_OPCODE, 8, LATCHED_WAKE),
-        Err(SessionError::Restarted)
-    );
-    assert_eq!(
-        accept(mailbox::REQUEST_OPCODE, 6, LATCHED_WAKE),
-        Ok(LATCHED_WAKE)
-    );
-    assert_eq!(
-        request.check_result(6, 10, LATCHED_WAKE, LATCHED_WAKE),
-        Err(SessionError::NotReady)
-    );
-    assert_eq!(
-        request.check_result(6, 11, 0, LATCHED_WAKE),
-        Err(SessionError::Unsupported)
-    );
-    assert_eq!(
-        request.check_result(6, 11, LATCHED_WAKE, LATCHED_WAKE),
-        Ok(())
-    );
 }
 
 #[test]

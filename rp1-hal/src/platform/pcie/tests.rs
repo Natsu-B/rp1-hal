@@ -80,15 +80,11 @@ fn enable(f: &mut Fake, pinned: &mut bool) -> Result<u32, EnableError> {
     for i in 0..FILL_WORDS {
         perstn::Io::write(f, FILL + 4 * i, 0);
     }
-    commit_startup(
-        f,
-        1,
-        Ok((GENERATION, rp1_proto::wake::LATCHED_WAKE)),
-        || false,
-    )
-    .map_err(|error| match error {
-        StartupEnableError::Window(error) => error,
-        error => panic!("unexpected commit error: {error:?}"),
+    commit_startup(f, Ok((GENERATION, rp1_proto::wake::LATCHED_WAKE)), || false).map_err(|error| {
+        match error {
+            StartupEnableError::Window(error) => error,
+            error => panic!("unexpected commit error: {error:?}"),
+        }
     })
 }
 
@@ -182,7 +178,6 @@ fn enable_maps_fills_and_publishes_in_two_masked_sections() {
         Op::Read(SHM_STATUS, 0),
         Op::Write(SHM_GENERATION, GENERATION),
         Op::Write(word(mailbox::ACCEPTED_CAPS), rp1_proto::wake::LATCHED_WAKE),
-        Op::Write(word(mailbox::RESULT_SEQ), 1),
         Op::Barrier,
         Op::Read(PCIE_MONITOR2, MONITOR2_UP),
         Op::Read(PCIE_INTR, BRING_UP_LATCHES),
@@ -289,6 +284,9 @@ fn enable_is_refused_before_the_window_is_written() {
         assert_eq!(enable(&mut f, &mut pinned), Err(error), "{name}");
         assert_eq!(window_writes(&f), 0, "{name}");
         assert_eq!(pinned, was_pinned, "{name}");
+        if error == EnableError::NotReady {
+            assert_eq!(f.get(SHM_STATUS), 0, "{name}");
+        }
         assert_ne!(f.get(SHM_STATUS), SHM_READY, "{name}");
         f.check_invariants();
         check_publication(&f);
@@ -427,8 +425,7 @@ fn second_enable_is_refused() {
     check_publication(&f);
 }
 
-/// §7.1: a region 0 readback mismatch leaves the selector at 0, publishes nothing and pins
-/// the window.
+/// A region 0 readback mismatch pins the window before the final failure commit.
 #[test]
 fn readback_mismatch_pins_the_window() {
     let mut f = armed(Delivery::Pulse);
@@ -440,6 +437,12 @@ fn readback_mismatch_pins_the_window() {
     assert!(!thread_ops(&f).contains(&Op::Write(FILL, 0)));
     assert_eq!(enable(&mut f, &mut pinned), Err(EnableError::Pinned));
     assert_eq!(f.get(SHM_STATUS), 0);
+    let failure = StartupError::Initialization;
+    assert_eq!(
+        commit_startup(&mut f, Err(failure), || false),
+        Err(StartupEnableError::Rejected(failure))
+    );
+    assert_eq!(f.get(SHM_STATUS), failure as u32);
     check_publication(&f);
 }
 
@@ -491,15 +494,13 @@ fn region0_translates_the_last_word_of_the_reservation() {
 #[test]
 fn commit_checks_deadline_and_flushes_result() {
     let mut f = armed(Delivery::Pulse);
-    let seq = mailbox::FIRST_REQUEST;
     let caps = rp1_proto::wake::IRQ_STARTUP_CAPS;
     assert_eq!(
-        commit_startup(&mut f, seq, Ok((GENERATION, caps)), || true),
+        commit_startup(&mut f, Ok((GENERATION, caps)), || true),
         Err(StartupEnableError::Rejected(StartupError::Timeout))
     );
     assert_eq!(f.get(SHM_GENERATION), 0);
     assert_eq!(f.get(word(mailbox::ACCEPTED_CAPS)), 0);
-    assert_eq!(f.get(word(mailbox::RESULT_SEQ)), seq);
     assert_eq!(f.get(SHM_STATUS), StartupError::Timeout as u32);
     assert!(thread_ops(&f).windows(3).any(|ops| ops
         == [
@@ -508,7 +509,7 @@ fn commit_checks_deadline_and_flushes_result() {
             Op::Barrier,
         ]));
     assert_eq!(
-        commit_startup(&mut f, seq, Ok((GENERATION, caps)), || false),
+        commit_startup(&mut f, Ok((GENERATION, caps)), || false),
         Err(StartupEnableError::Window(EnableError::Pinned))
     );
     assert_eq!(f.writes(SHM_STATUS).len(), 1);
@@ -516,19 +517,18 @@ fn commit_checks_deadline_and_flushes_result() {
 
 #[test]
 fn reset_wins_over_ready_and_explicit_error_at_each_commit_access() {
-    let seq = mailbox::FIRST_REQUEST;
     for (outcome, status) in [
         (
             Ok((GENERATION, rp1_proto::wake::IRQ_STARTUP_CAPS)),
             SHM_READY,
         ),
         (
-            Err(StartupError::Unsupported),
-            StartupError::Unsupported as u32,
+            Err(StartupError::Initialization),
+            StartupError::Initialization as u32,
         ),
     ] {
         let mut clean = armed(Delivery::Pulse);
-        let _ = commit_startup(&mut clean, seq, outcome, || false);
+        let _ = commit_startup(&mut clean, outcome, || false);
         let clean_ops = thread_ops(&clean);
         let commit = clean_ops
             .iter()
@@ -536,7 +536,7 @@ fn reset_wins_over_ready_and_explicit_error_at_each_commit_access() {
             .unwrap();
         let details = clean_ops
             .iter()
-            .position(|op| *op == Op::Write(word(mailbox::RESULT_SEQ), seq))
+            .position(|op| matches!(op, Op::Write(at, _) if *at == word(mailbox::ACCEPTED_CAPS)))
             .unwrap();
         let reads_latch = (details + 1..commit)
             .find(|&at| matches!(clean_ops[at], Op::Read(PCIE_INTR, _)))
@@ -550,7 +550,7 @@ fn reset_wins_over_ready_and_explicit_error_at_each_commit_access() {
                 .injections
                 .push((At::Thread(at), Event::Edge(Edge::Down)));
             assert_eq!(
-                commit_startup(&mut reset, seq, outcome, || false),
+                commit_startup(&mut reset, outcome, || false),
                 Err(StartupEnableError::Window(EnableError::WindowLost)),
                 "reset at {at} for status {status}"
             );

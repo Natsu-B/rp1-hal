@@ -306,7 +306,7 @@ const fn overflow(region: ShmRegion<'_>) -> Overflow {
     }
 }
 
-use rp1_proto::wake::{BootEpoch, Request, Session, SessionError, StartupError, mailbox};
+use rp1_proto::wake::{BootEpoch, Session, SessionError, StartupError, mailbox, startup_caps};
 use rp1_rt::interrupt::{Bank0Irq, Binding, LinePriority, ThreadGuard};
 
 fn write_link(offset: usize, value: u32) {
@@ -346,16 +346,12 @@ pub unsafe fn enable<P: LinePriority>(
     // Do not discard a force that arrived while proc0 was in platform initialization.
     irq.enable();
     context.check_irq(irq).map_err(StartupEnableError::Wait)?;
-    let admission = match context.wait_until(end, || {
-        startup_request(read_link, boot, offered, layout.required_caps)
-    }) {
-        Ok(admission) => admission?,
-        Err(rp1_hal::timer::Error::Timeout) => {
-            return commit_startup(pcie, 0, Err(StartupError::Timeout), end, notify);
-        }
-        Err(error) => return Err(StartupEnableError::Wait(error)),
-    };
-    finish_startup(pcie, layout, boot, admission, end, notify)
+    let caps = context
+        .wait_until(end, || {
+            startup_request(read_link, offered, layout.required_caps)
+        })
+        .map_err(StartupEnableError::Wait)??;
+    finish_startup(pcie, layout, boot, caps, end, notify)
 }
 
 /// Wait by IRQ for Linux to request startup, then bound the window transaction.
@@ -375,12 +371,12 @@ pub unsafe fn enable_on_request<P: LinePriority>(
     guard
         .check_irq(irq)
         .map_err(|error| StartupEnableError::Wait(error.into()))?;
-    let (admission, end) = startup_on_request(
-        || startup_request(read_link, boot, offered, layout.required_caps),
+    let (caps, end) = startup_on_request(
+        || startup_request(read_link, offered, layout.required_caps),
         rp1_rt::wait_for_event,
         || startup_deadline(timeout),
     )?;
-    finish_startup(pcie, layout, boot, admission, end, notify)
+    finish_startup(pcie, layout, boot, caps, end, notify)
 }
 
 /// The transaction deadline once a request is posted. A zero `timeout` is refused here, before
@@ -407,23 +403,14 @@ fn wait_for_startup<T>(mut probe: impl FnMut() -> Option<T>, mut sleep: impl FnM
     }
 }
 
-/// The startup request read from the mailbox, as proc0 answers it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Admission {
-    /// Initialize with the caps both sides support.
-    Admitted { request: Request, caps: u32 },
-    /// Commit `error` as the result of the request with sequence `seq`.
-    Rejected { seq: u32, error: StartupError },
-}
-
-/// `None` while no request of this boot is posted; `Err` when the window cannot be used.
-type StartupRequest = Option<Result<Admission, StartupEnableError>>;
+/// Accepted capabilities, no admissible request yet, or a window error.
+type StartupRequest = Option<Result<u32, StartupEnableError>>;
 
 fn startup_on_request(
     probe: impl FnMut() -> StartupRequest,
     sleep: impl FnMut(),
     deadline: impl FnOnce() -> Result<Deadline, rp1_hal::timer::Error>,
-) -> Result<(Admission, Deadline), StartupEnableError> {
+) -> Result<(u32, Deadline), StartupEnableError> {
     let admission = wait_for_startup(probe, sleep)?;
     Ok((admission, deadline().map_err(StartupEnableError::Wait)?))
 }
@@ -432,39 +419,50 @@ fn finish_startup(
     pcie: &mut Pcie,
     layout: StartupLayout<'_>,
     boot: BootEpoch,
-    admission: Admission,
+    caps: u32,
     end: Deadline,
     notify: impl FnOnce(),
 ) -> Result<u32, StartupEnableError> {
-    let (seq, result) = match admission {
-        Admission::Admitted { request, caps } => (request.seq, unsafe {
-            initialize(pcie, layout, boot, caps, end)
-        }),
-        Admission::Rejected { seq, error } => (seq, Err(error)),
-    };
-    commit_startup(pcie, seq, result, end, notify)
-}
-
-fn commit_startup(
-    pcie: &mut Pcie,
-    seq: u32,
-    result: Result<(u32, u32), StartupError>,
-    end: Deadline,
-    notify: impl FnOnce(),
-) -> Result<u32, StartupEnableError> {
-    let result = unsafe { pcie.__commit_startup(seq, result, end) };
+    let area = layout.area;
+    let result = program_window(
+        pcie,
+        rp1_hal::platform::__startup_window_live(),
+        || Timer::new().now() >= end.instant(),
+        |pcie| unsafe { pcie.__map_startup_window(area.phys, area.size) },
+        || unsafe { initialize(layout, boot, caps, end) },
+        |pcie, result| unsafe { pcie.__commit_startup(result, end) },
+    );
     if matches!(result, Ok(_) | Err(StartupEnableError::Rejected(_))) {
         notify();
     }
     result
 }
 
-fn startup_request(
-    read: impl Fn(usize) -> u32,
-    boot: BootEpoch,
-    offered: u32,
-    required: u32,
-) -> StartupRequest {
+// Before programming, errors stay local. Once programming starts even a
+// failed readback must reach the same commit path as Ready.
+fn program_window<P>(
+    pcie: &mut P,
+    live: bool,
+    expired: impl FnOnce() -> bool,
+    map: impl FnOnce(&mut P) -> Result<(), EnableError>,
+    fill: impl FnOnce() -> Result<(u32, u32), StartupError>,
+    commit: impl FnOnce(&mut P, Result<(u32, u32), StartupError>) -> Result<u32, StartupEnableError>,
+) -> Result<u32, StartupEnableError> {
+    if !live {
+        return Err(EnableError::WindowLost.into());
+    }
+    if expired() {
+        return Err(StartupEnableError::Wait(rp1_hal::timer::Error::Timeout));
+    }
+    let result = match map(pcie) {
+        Ok(()) => fill(),
+        Err(EnableError::Mismatch) => Err(StartupError::Initialization),
+        Err(error) => return Err(error.into()),
+    };
+    commit(pcie, result)
+}
+
+fn startup_request(read: impl Fn(usize) -> u32, offered: u32, required: u32) -> StartupRequest {
     match PcieState::from_word(read(rp1_proto::status::PLAT_PCIE)) {
         PcieState::Up => {}
         state => return Some(Err(EnableError::Detector(state).into())),
@@ -474,31 +472,7 @@ fn startup_request(
         link::SHM_WINDOW_LOST => return Some(Err(EnableError::WindowLost.into())),
         _ => return Some(Err(EnableError::Pinned.into())),
     }
-    let opcode = read(link::SHM_REQUEST);
-    if opcode == 0 {
-        return None;
-    }
-    barrier();
-    let epoch = read(mailbox::REQUEST_EPOCH);
-    if epoch != boot.word() {
-        return None;
-    }
-    // A replacement of a retained request commits its fields with REQUEST_EPOCH.
-    barrier();
-    let request = Request {
-        epoch,
-        seq: read(mailbox::REQUEST_SEQ),
-        required_caps: read(mailbox::REQUIRED_CAPS),
-    };
-    let rejected = |error| Admission::Rejected {
-        seq: request.seq,
-        error,
-    };
-    Some(Ok(match request.accept(opcode, boot.word(), offered) {
-        Ok(caps) if caps & required == required => Admission::Admitted { request, caps },
-        Ok(_) | Err(SessionError::Unsupported) => rejected(StartupError::Unsupported),
-        Err(_) => rejected(StartupError::InvalidRequest),
-    }))
+    startup_caps(read(link::SHM_REQUEST), offered, required).map(Ok)
 }
 
 // Share the timer read across the fill and publication gates.
@@ -515,12 +489,8 @@ fn check_initialization(live: bool, expired: impl FnOnce() -> bool) -> Result<()
 }
 
 unsafe fn initialize(
-    pcie: &mut Pcie,
     StartupLayout {
-        area,
-        regions,
-        digest,
-        ..
+        regions, digest, ..
     }: StartupLayout<'_>,
     boot: BootEpoch,
     caps: u32,
@@ -529,16 +499,17 @@ unsafe fn initialize(
     let expired = || Timer::new().now() >= end.instant();
     let gate = || check_initialization(rp1_hal::platform::__startup_window_live(), expired);
     gate()?;
-    unsafe { pcie.__map_startup_window(area.phys, area.size) }
-        .map_err(|_| StartupError::Initialization)?;
-    gate()?;
     let base = SHM_WINDOW as usize;
     let header = unsafe { HeaderInit::begin(base as *mut u8, boot) }
         .map_err(|_| StartupError::Initialization)?;
     // IRQ53 stays unmasked during the fill. Its state bounds reset detection to
     // one chunk without reading PCIe registers between bursts of posted writes.
-    let check_chunk =
-        || check_initialization(rp1_hal::platform::pcie_state() == PcieState::Up, expired);
+    let check_chunk = || {
+        check_initialization(
+            read_link(rp1_proto::status::PLAT_PCIE) == rp1_proto::status::PLAT_PCIE_UP,
+            expired,
+        )
+    };
     clear_startup_storage(base, LINK_START as usize, regions, check_chunk)?;
     gate()?;
     // Complete the fill before publishing the DDR header's even generation.
@@ -754,14 +725,13 @@ mod startup_tests {
     use super::*;
     use rp1_proto::{
         status,
-        wake::{CREDIT_WAKE, IRQ_STARTUP_CAPS, LATCHED_WAKE, STARTUP_WAKE},
+        wake::{CREDIT_WAKE, IRQ_STARTUP_CAPS, LATCHED_WAKE, REQUEST_TAG, STARTUP_WAKE},
     };
 
     const REQUIRED: u32 = LATCHED_WAKE | STARTUP_WAKE;
 
     #[test]
     fn a_zero_budget_refuses_a_posted_request_before_any_commit() {
-        let boot = BootEpoch::new(2).unwrap();
         let offered = IRQ_STARTUP_CAPS;
         let result = startup_on_request(
             || {
@@ -769,13 +739,9 @@ mod startup_tests {
                     |offset| match offset {
                         status::PLAT_PCIE => status::PLAT_PCIE_UP,
                         link::SHM_STATUS => 0,
-                        link::SHM_REQUEST => 3,
-                        mailbox::REQUEST_EPOCH => boot.word(),
-                        mailbox::REQUEST_SEQ => 1,
-                        mailbox::REQUIRED_CAPS => offered,
+                        link::SHM_REQUEST => REQUEST_TAG | offered,
                         _ => unreachable!(),
                     },
-                    boot,
                     offered,
                     REQUIRED,
                 )
@@ -796,7 +762,6 @@ mod startup_tests {
         use core::cell::Cell;
         use rp1_hal::timer::Instant;
 
-        let boot = BootEpoch::new(2).unwrap();
         let offered = IRQ_STARTUP_CAPS;
         let now = Cell::new(0);
         let timeout = 10_000_000;
@@ -809,17 +774,13 @@ mod startup_tests {
                         link::SHM_STATUS => 0,
                         link::SHM_REQUEST => {
                             if now.get() >= request_at {
-                                3
+                                REQUEST_TAG | offered
                             } else {
                                 0
                             }
                         }
-                        mailbox::REQUEST_EPOCH => boot.word(),
-                        mailbox::REQUEST_SEQ => 1,
-                        mailbox::REQUIRED_CAPS => offered,
                         _ => unreachable!(),
                     },
-                    boot,
                     offered,
                     REQUIRED,
                 )
@@ -831,10 +792,7 @@ mod startup_tests {
             || Ok(Deadline::at(Instant::from_ticks(now.get() + timeout))),
         )
         .unwrap();
-        let Admission::Admitted { request, .. } = request else {
-            panic!("expected an admitted request");
-        };
-        assert_eq!(request.seq, 1);
+        assert_eq!(request, offered);
         assert_eq!(end.instant().ticks(), request_at + timeout);
     }
 
@@ -996,124 +954,189 @@ mod startup_tests {
         assert_eq!(attempts, 2);
     }
 
+    fn probe(word: u32, status_word: u32) -> StartupRequest {
+        let sampled = core::cell::Cell::new(false);
+        startup_request(
+            |offset| match offset {
+                status::PLAT_PCIE => status::PLAT_PCIE_UP,
+                link::SHM_STATUS => status_word,
+                link::SHM_REQUEST => {
+                    assert!(!sampled.replace(true), "second request load");
+                    word
+                }
+                _ => panic!("read a reserved word"),
+            },
+            IRQ_STARTUP_CAPS,
+            REQUIRED,
+        )
+    }
+
     #[test]
-    fn startup_admits_a_preexisting_request_once_and_rejects_bad_requests() {
-        let boot = BootEpoch::new(2).unwrap();
-        let offered = IRQ_STARTUP_CAPS;
-        let req = |opcode, epoch, seq, caps, status_word| {
-            startup_request(
-                |offset| match offset {
-                    status::PLAT_PCIE => status::PLAT_PCIE_UP,
-                    link::SHM_STATUS => status_word,
-                    link::SHM_REQUEST => opcode,
-                    mailbox::REQUEST_EPOCH => epoch,
-                    mailbox::REQUEST_SEQ => seq,
-                    mailbox::REQUIRED_CAPS => caps,
-                    _ => unreachable!(),
-                },
-                boot,
-                offered,
-                REQUIRED,
-            )
-        };
-        assert_eq!(req(0, 0, 0, 0, 0), None);
-        let decide = |opcode, epoch, seq, caps| req(opcode, epoch, seq, caps, 0).unwrap();
-        assert_eq!(
-            decide(3, 2, 1, offered),
-            Ok(Admission::Admitted {
-                request: Request {
-                    epoch: 2,
-                    seq: 1,
-                    required_caps: offered
-                },
-                caps: offered
-            })
-        );
-        // A rejection names the sequence of the request it refused.
-        for (opcode, epoch, seq, caps, error) in [
-            (1, 2, 1, offered, StartupError::Unsupported),
-            (2, 2, 5, offered, StartupError::Unsupported),
-            (3, 2, 0, offered, StartupError::InvalidRequest),
-            (3, 2, 7, offered | 4, StartupError::Unsupported),
-            (3, 2, 1, offered & !2, StartupError::Unsupported),
+    fn replacing_a_request_cannot_change_the_sample_being_admitted() {
+        use core::cell::Cell;
+        for a in [
+            REQUEST_TAG | 7,
+            0x5257_000b,
+            3,
+            7,
+            REQUEST_TAG | 2,
+            REQUEST_TAG | 3,
+            REQUEST_TAG | 11,
         ] {
-            assert_eq!(
-                decide(opcode, epoch, seq, caps),
-                Ok(Admission::Rejected { seq, error })
+            for b in [3, 11, 7] {
+                let slot = Cell::new(a);
+                let sampled = startup_request(
+                    |offset| match offset {
+                        status::PLAT_PCIE => status::PLAT_PCIE_UP,
+                        link::SHM_STATUS => 0,
+                        link::SHM_REQUEST => slot.replace(REQUEST_TAG | b),
+                        _ => panic!("read a reserved word"),
+                    },
+                    IRQ_STARTUP_CAPS,
+                    REQUIRED,
+                );
+                let expected = match a {
+                    0x5251_0003 => Some(Ok(3)),
+                    0x5251_000b => Some(Ok(11)),
+                    _ => None,
+                };
+                assert_eq!(sampled, expected);
+                assert_eq!(probe(slot.get(), 0), (b != 7).then_some(Ok(b)));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_requests_wait_for_a_good_word_in_the_same_call() {
+        use core::cell::Cell;
+        for bad in [
+            0,
+            3,
+            u32::MAX,
+            0x5257_000b,
+            REQUEST_TAG | 7,
+            REQUEST_TAG | 2,
+        ] {
+            let slot = Cell::new(bad);
+            let accepted = wait_for_startup(
+                || probe(slot.get(), 0),
+                || assert_eq!(slot.replace(REQUEST_TAG | 3), bad),
             );
+            assert_eq!(accepted, Ok(3));
         }
         assert_eq!(
-            req(3, 2, 1, offered, link::SHM_READY),
+            startup_caps(REQUEST_TAG | 3, 15, REQUIRED | CREDIT_WAKE),
+            None
+        );
+        assert_eq!(
+            startup_caps(REQUEST_TAG | 7, 15, REQUIRED | CREDIT_WAKE),
+            Some(7)
+        );
+        assert_eq!(
+            probe(0, link::SHM_READY),
             Some(Err(EnableError::Pinned.into()))
         );
         assert_eq!(
-            req(3, 2, 1, offered, link::SHM_WINDOW_LOST),
-            Some(Err(EnableError::WindowLost.into())),
+            probe(0, link::SHM_WINDOW_LOST),
+            Some(Err(EnableError::WindowLost.into()))
         );
     }
 
     #[test]
-    fn startup_rejects_a_request_omitting_required_credit_wake() {
-        let boot = BootEpoch::new(2).unwrap();
-        let read_request = |caps| {
-            startup_request(
-                |offset| match offset {
-                    status::PLAT_PCIE => status::PLAT_PCIE_UP,
-                    link::SHM_STATUS => 0,
-                    link::SHM_REQUEST => mailbox::REQUEST_OPCODE,
-                    mailbox::REQUEST_EPOCH => boot.word(),
-                    mailbox::REQUEST_SEQ => mailbox::FIRST_REQUEST,
-                    mailbox::REQUIRED_CAPS => caps,
-                    _ => unreachable!(),
-                },
-                boot,
-                IRQ_STARTUP_CAPS | CREDIT_WAKE,
-                REQUIRED | CREDIT_WAKE,
-            )
+    fn expiry_and_not_ready_leave_the_posted_request_for_the_next_probe() {
+        use crate::mmio::fake;
+        let base = LINK_START as usize;
+        fake::set(base + status::PLAT_PCIE, status::PLAT_PCIE_UP);
+        fake::set(base + link::SHM_STATUS, 0);
+        fake::set(base + link::SHM_REQUEST, REQUEST_TAG | IRQ_STARTUP_CAPS);
+        let probe = || startup_request(read_link, IRQ_STARTUP_CAPS, REQUIRED);
+        let caps = wait_for_startup(probe, || panic!("slept before probing")).unwrap();
+        let commit = |_: &mut (), result: Result<(u32, u32), StartupError>| {
+            let (generation, accepted) = result.unwrap();
+            fake::set(base + link::SHM_STATUS, link::SHM_READY);
+            fake::set(base + mailbox::ACCEPTED_CAPS, accepted);
+            Ok(generation)
         };
         assert_eq!(
-            read_request(IRQ_STARTUP_CAPS),
-            Some(Ok(Admission::Rejected {
-                seq: mailbox::FIRST_REQUEST,
-                error: StartupError::Unsupported
-            }))
+            program_window(
+                &mut (),
+                true,
+                || true,
+                |_| panic!("mapped at expiry"),
+                || panic!("filled at expiry"),
+                commit
+            ),
+            Err(StartupEnableError::Wait(rp1_hal::timer::Error::Timeout))
         );
-        assert!(matches!(
-            read_request(REQUIRED | CREDIT_WAKE),
-            Some(Ok(Admission::Admitted { .. }))
-        ));
+        assert_eq!(read_link(link::SHM_STATUS), 0);
+        assert_eq!(read_link(link::SHM_REQUEST), REQUEST_TAG | caps);
+        assert_eq!(
+            wait_for_startup(probe, || panic!("needed another kick")),
+            Ok(caps)
+        );
+        assert_eq!(
+            program_window(
+                &mut (),
+                true,
+                || false,
+                |_| Err(EnableError::NotReady),
+                || panic!("filled before ready"),
+                commit
+            ),
+            Err(EnableError::NotReady.into())
+        );
+        assert_eq!(read_link(link::SHM_STATUS), 0);
+        let retained = wait_for_startup(probe, || panic!("needed another kick")).unwrap();
+        assert_eq!(
+            program_window(
+                &mut (),
+                true,
+                || false,
+                |_| Ok(()),
+                || Ok((2, retained)),
+                commit
+            ),
+            Ok(2)
+        );
+        assert_eq!(read_link(link::SHM_STATUS), link::SHM_READY);
+        assert_eq!(read_link(mailbox::ACCEPTED_CAPS), IRQ_STARTUP_CAPS);
+        assert!(fake::take().is_empty(), "unexpected MMIO write");
     }
 
     #[test]
-    fn stale_request_stays_pending_until_replaced_for_this_boot() {
-        let boot = BootEpoch::new(4).unwrap();
-        let read_request = |epoch| {
-            startup_request(
-                |offset| match offset {
-                    status::PLAT_PCIE => status::PLAT_PCIE_UP,
-                    link::SHM_STATUS => 0,
-                    link::SHM_REQUEST => mailbox::REQUEST_OPCODE,
-                    mailbox::REQUEST_EPOCH => epoch,
-                    mailbox::REQUEST_SEQ if epoch == 4 => mailbox::FIRST_REQUEST,
-                    mailbox::REQUIRED_CAPS if epoch == 4 => IRQ_STARTUP_CAPS,
-                    _ => panic!("read fields before acquiring the current epoch"),
+    fn only_errors_after_programming_are_published() {
+        for (map, failure) in [
+            (Err(EnableError::Mismatch), StartupError::Initialization),
+            (Ok(()), StartupError::Timeout),
+        ] {
+            let mut committed = None;
+            let result = program_window(
+                &mut committed,
+                true,
+                || false,
+                |_| map,
+                || {
+                    assert!(map.is_ok());
+                    Err(StartupError::Timeout)
                 },
-                boot,
-                IRQ_STARTUP_CAPS,
-                REQUIRED,
-            )
-        };
-        assert_eq!(read_request(2), None);
+                |published, outcome| {
+                    *published = Some(outcome);
+                    Err(StartupEnableError::Rejected(outcome.unwrap_err()))
+                },
+            );
+            assert_eq!(committed, Some(Err(failure)));
+            assert_eq!(result, Err(StartupEnableError::Rejected(failure)));
+        }
         assert_eq!(
-            read_request(4),
-            Some(Ok(Admission::Admitted {
-                request: Request {
-                    epoch: 4,
-                    seq: mailbox::FIRST_REQUEST,
-                    required_caps: IRQ_STARTUP_CAPS,
-                },
-                caps: IRQ_STARTUP_CAPS,
-            }))
+            program_window(
+                &mut (),
+                false,
+                || true,
+                |_| unreachable!(),
+                || unreachable!(),
+                |_, _| unreachable!()
+            ),
+            Err(EnableError::WindowLost.into())
         );
     }
 
@@ -1208,8 +1231,6 @@ mod startup_tests {
     #[test]
     fn proc1_distinguishes_rejection_from_an_invalid_layout() {
         for (status, expected) in [
-            (0x11, StartupError::Unsupported),
-            (0x13, StartupError::InvalidRequest),
             (0x14, StartupError::Timeout),
             (0x15, StartupError::Initialization),
         ] {

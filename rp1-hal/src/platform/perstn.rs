@@ -40,11 +40,23 @@ pub use status::PcieState;
 
 /// Read proc0's published PCIe state.
 pub fn pcie_state() -> PcieState {
+    PcieState::from_word(pcie_state_word())
+}
+
+fn pcie_state_word() -> u32 {
     #[cfg(all(target_arch = "arm", target_os = "none"))]
-    let word = unsafe { (STATUS_WORD as *const u32).read_volatile() };
+    {
+        unsafe { (STATUS_WORD as *const u32).read_volatile() }
+    }
     #[cfg(not(all(target_arch = "arm", target_os = "none")))]
-    let word = 0;
-    PcieState::from_word(word)
+    {
+        0
+    }
+}
+
+/// Whether `PLAT_PCIE` is `PcieState::Up` (exact match: `from_word(w) == Up` iff `w == PLAT_PCIE_UP`).
+pub(crate) fn pcie_is_up() -> bool {
+    pcie_state_word() == status::PLAT_PCIE_UP
 }
 
 /// What IRQ53 read when it saw the host reset.
@@ -218,6 +230,11 @@ static mut WORDS: [u32; WORD_COUNT] = [0; WORD_COUNT];
 /// The detector's own state word, decoded. proc0 only; IRQ53 may change it unless masked.
 pub(crate) fn state() -> PcieState {
     PcieState::from_word(Mmio.load(Word::State))
+}
+
+/// Whether the detector's own state word is `PcieState::Up`.
+pub(crate) fn state_is_up() -> bool {
+    Mmio.load(Word::State) == status::PLAT_PCIE_UP
 }
 
 pub(crate) fn lost_detail() -> Option<LostDetail> {

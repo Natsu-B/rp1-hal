@@ -66,12 +66,13 @@ impl Doorbell {
     }
     /// Complete the SET through the same bank. The ISR may have cleared it by
     /// the time this returns, so the readback value need not contain the bit.
-    pub(crate) fn ring_flushed(&self) {
+    pub(crate) fn ring_flushed(&self) -> u32 {
         self.ring();
-        let _ = self.page.read(self.offset - 0x2000);
+        let readback = self.page.read(self.offset - 0x2000);
         rp1_proto::barrier();
         #[cfg(test)]
         fake_doorbell::on_force();
+        readback
     }
 }
 

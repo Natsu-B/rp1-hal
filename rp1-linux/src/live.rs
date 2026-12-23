@@ -110,9 +110,9 @@ pub(crate) mod tests {
             (status::ABI, 0, false, Error::NoStatus),
             (
                 status::ABI,
-                status::abi_value(0x204),
+                status::abi_value(0x104),
                 false,
-                Error::Abi { firmware: 0x204 },
+                Error::Abi { firmware: 0x104 },
             ),
             (
                 status::ABI,
@@ -241,7 +241,7 @@ fn refusals_before_any_store() {
                 let first = listener_spy();
                 trace::start(None);
                 assert!(matches!(
-                    profile.ready(&fw, Instant::now()),
+                    profile.ready(&fw, Instant::now(), crate::Wait::Irq),
                     Err(Error::Timeout)
                 ));
                 let reads: Vec<_> = trace::stop()
@@ -259,12 +259,16 @@ fn refusals_before_any_store() {
                         status::EPOCH
                     ]
                 );
-                assert_eq!(first.metadata().unwrap().len(), 4);
+                assert_eq!(first.metadata().unwrap().len(), 0);
             }
             let irq = listener_spy();
             inject(&fw.link, offset, word, late, after);
             let result = fake_doorbell::with_page(anon(LINK_PAGE), || {
-                profile.ready(&fw, Instant::now() + Duration::from_secs(1))
+                profile.ready(
+                    &fw,
+                    Instant::now() + Duration::from_secs(1),
+                    crate::Wait::Irq,
+                )
             });
             refused(result, &expected);
             if after.is_none() {
@@ -274,20 +278,12 @@ fn refusals_before_any_store() {
                     .into_iter()
                     .filter_map(|(_, op, at)| (op == Op::Write).then_some(at))
                     .collect();
-                let request = [
-                    mailbox::REQUEST_SEQ,
-                    mailbox::REQUIRED_CAPS,
-                    mailbox::REQUEST_EPOCH,
-                    link::SHM_REQUEST,
-                ];
-                assert_eq!(
-                    writes,
-                    if after == Some(link::SHM_REQUEST) {
-                        &request[..]
-                    } else {
-                        &[]
-                    }
-                );
+                use rp1_proto::wake::owner::{LISTENER, STARTUP, offset};
+                let mut expected = vec![offset(STARTUP), offset(LISTENER)];
+                if after == Some(link::SHM_REQUEST) {
+                    expected.push(link::SHM_REQUEST);
+                }
+                assert_eq!(writes, expected);
                 assert_eq!(irq.metadata().unwrap().len(), 4);
                 assert_eq!(take_store_count(), 1, "only the arm");
                 assert_eq!(fw.link.read(mailbox::WAIT), 1);
@@ -346,7 +342,7 @@ fn later_incarnation_allows_status_but_neither_start_nor_join() {
             }
             let end = std::time::Instant::now();
             refused(
-                previous.ready(&fw, end),
+                previous.ready(&fw, end, crate::Wait::Irq),
                 &Error::PeerDown(PeerDown::Restarted),
             );
             let expected = if epoch == boot {
@@ -354,7 +350,7 @@ fn later_incarnation_allows_status_but_neither_start_nor_join() {
             } else {
                 Error::PeerDown(PeerDown::Restarted)
             };
-            refused(fresh.ready(&fw, end), &expected);
+            refused(fresh.ready(&fw, end, crate::Wait::Irq), &expected);
             no_effects(&irq);
         }
     }

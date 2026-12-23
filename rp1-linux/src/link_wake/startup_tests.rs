@@ -1,6 +1,11 @@
 use super::*;
 use crate::tests::anon;
-use rp1_proto::status;
+use rp1_proto::{
+    status,
+    wake::owner::{CLEAN, DIRTY, offset},
+};
+const STARTUP_WORD: usize = offset(owner::STARTUP);
+const LISTENER_WORD: usize = offset(owner::LISTENER);
 use std::{
     fs::File,
     io::{Read, Write},
@@ -29,7 +34,7 @@ pub(crate) fn profile() -> Profile {
 }
 
 pub(crate) fn page() -> Rc<Mapping> {
-    let page = anon(crate::LINK_PAGE);
+    let page = crate::tests::anon_with_file(crate::LINK_PAGE, tempfile::tempfile().unwrap());
     page.write(status::ABI, status::ABI_VALUE);
     page.write(status::EPOCH, 2);
     page.write(status::PLAT_PCIE, status::PLAT_PCIE_UP);
@@ -39,17 +44,19 @@ pub(crate) fn page() -> Rc<Mapping> {
 }
 
 fn ready(page: &Mapping) {
-    page.write(mailbox::RESULT_SEQ, mailbox::FIRST_REQUEST);
     page.write(mailbox::ACCEPTED_CAPS, wake::IRQ_STARTUP_CAPS);
     page.write(link::SHM_GENERATION, 2);
     page.write(link::SHM_STATUS, link::SHM_READY);
 }
 
 fn startup(profile: &Profile, page: &Mapping, listener: &Listener) -> Result<(wake::Session, u32)> {
+    let epoch = profile.startup_epoch(page)?;
+    profile.epoch.set(Some(epoch));
+    profile.check_offer(page, epoch)?;
     profile.startup(
         page,
-        profile.startup_epoch(page)?,
-        listener,
+        epoch,
+        Some(listener),
         Instant::now() + Duration::from_millis(50),
         |pin| {
             assert_eq!(pin, 26);
@@ -63,10 +70,7 @@ fn startup_arms_before_force_recovers_inherited_request_and_reopens_ready() {
     for inherited in [false, true] {
         let page = page();
         if inherited {
-            page.write(mailbox::REQUEST_EPOCH, 2);
-            page.write(mailbox::REQUEST_SEQ, mailbox::FIRST_REQUEST);
-            page.write(mailbox::REQUIRED_CAPS, wake::IRQ_STARTUP_CAPS);
-            page.write(link::SHM_REQUEST, mailbox::REQUEST_OPCODE);
+            page.write(link::SHM_REQUEST, wake::REQUEST_TAG | 7);
             page.write(mailbox::WAIT, 1);
         }
         let expect_arm = if inherited { 3 } else { 1 };
@@ -78,13 +82,10 @@ fn startup_arms_before_force_recovers_inherited_request_and_reopens_ready() {
         let at_force = page.clone();
         crate::notify::fake_doorbell::hook(move || {
             assert_eq!(at_force.read(mailbox::WAIT), expect_arm);
-            assert_eq!(at_force.read(mailbox::REQUEST_EPOCH), 2);
-            assert_eq!(at_force.read(mailbox::REQUEST_SEQ), mailbox::FIRST_REQUEST);
             assert_eq!(
-                at_force.read(mailbox::REQUIRED_CAPS),
-                wake::IRQ_STARTUP_CAPS
+                at_force.read(link::SHM_REQUEST),
+                wake::REQUEST_TAG | wake::IRQ_STARTUP_CAPS
             );
-            assert_eq!(at_force.read(link::SHM_REQUEST), mailbox::REQUEST_OPCODE);
             at_force.write(mailbox::SEQ, expect_arm);
             ready(&at_force);
         });
@@ -131,37 +132,10 @@ fn stale_boot_cannot_ack_cancel_or_force_on_reopen() {
         startup(&profile, &page, &listener),
         Err(Error::PeerDown(PeerDown::Restarted))
     ));
-    assert_eq!(page.read(mailbox::REQUEST_EPOCH), 2);
-}
-
-#[test]
-fn startup_replaces_a_request_left_by_a_previous_boot() {
-    let page = page();
-    page.write(mailbox::REQUEST_EPOCH, 4);
-    page.write(mailbox::REQUEST_SEQ, 42);
-    page.write(mailbox::REQUIRED_CAPS, wake::CREDIT_WAKE);
-    page.write(link::SHM_REQUEST, mailbox::REQUEST_OPCODE);
-    let (listener, _peer) = listener();
-    let at_force = page.clone();
-    crate::notify::fake_doorbell::hook(move || {
-        assert_eq!(at_force.read(mailbox::REQUEST_EPOCH), 2);
-        assert_eq!(at_force.read(mailbox::REQUEST_SEQ), mailbox::FIRST_REQUEST);
-        assert_eq!(
-            at_force.read(mailbox::REQUIRED_CAPS),
-            wake::IRQ_STARTUP_CAPS
-        );
-        assert_eq!(at_force.read(link::SHM_REQUEST), mailbox::REQUEST_OPCODE);
-        at_force.write(mailbox::SEQ, 1);
-        ready(&at_force);
-    });
     assert_eq!(
-        startup(&profile(), &page, &listener)
-            .unwrap()
-            .0
-            .generation(),
-        2
+        page.read(link::SHM_REQUEST),
+        wake::REQUEST_TAG | wake::IRQ_STARTUP_CAPS
     );
-    assert_eq!(page.read(mailbox::ACK), 1);
 }
 
 #[test]
@@ -203,7 +177,6 @@ fn startup_rejects_capability_mismatch_and_prioritizes_window_loss() {
     ));
     assert_eq!(page.read(mailbox::WAIT), 0);
     page.write(mailbox::OFFERED_CAPS, wake::IRQ_STARTUP_CAPS);
-    page.write(mailbox::RESULT_SEQ, mailbox::FIRST_REQUEST);
     page.write(link::SHM_STATUS, StartupError::Initialization as u32);
     assert!(matches!(
         startup(&profile, &page, &listener),
@@ -286,7 +259,6 @@ fn a_committed_rejection_wins_over_a_later_terminal_state() {
     let profile = profile();
     let at_force = page.clone();
     crate::notify::fake_doorbell::hook(move || {
-        at_force.write(mailbox::RESULT_SEQ, mailbox::FIRST_REQUEST);
         at_force.write(link::SHM_STATUS, StartupError::Initialization as u32);
         panic(&at_force);
     });
@@ -311,127 +283,38 @@ fn a_committed_rejection_wins_over_a_later_terminal_state() {
 /// published when it is outside the protocol.
 #[test]
 fn each_startup_result_has_its_own_error() {
-    const FIRST: u32 = mailbox::FIRST_REQUEST;
-    let run = |profile: Profile, status: u32, seq: u32, accepted: u32, requested: u32| {
+    let run = |profile: Profile, status, accepted| {
         let page = page();
         let (listener, _peer) = listener();
         ready(&page);
         page.write(link::SHM_STATUS, status);
-        page.write(mailbox::RESULT_SEQ, seq);
         page.write(mailbox::ACCEPTED_CAPS, accepted);
-        page.write(mailbox::REQUIRED_CAPS, requested);
         startup(&profile, &page, &listener)
     };
-    let caps = wake::IRQ_STARTUP_CAPS;
-    let ok = run(profile(), link::SHM_READY, FIRST, caps, caps);
-    assert_eq!(ok.unwrap().1, caps);
-    for (status, seq, accepted, requested, expected) in [
-        (
-            0x77,
-            FIRST,
-            caps,
-            caps,
-            Protocol::Status {
-                status: 0x77,
-                seq: FIRST,
-            },
-        ),
-        (
-            StartupError::Initialization as u32,
-            FIRST + 1,
-            caps,
-            caps,
-            Protocol::Status {
-                status: StartupError::Initialization as u32,
-                seq: FIRST + 1,
-            },
-        ),
-        (
-            link::SHM_READY,
-            FIRST + 1,
-            caps,
-            caps,
-            Protocol::Sequence {
-                seq: FIRST + 1,
-                expected: FIRST,
-            },
-        ),
-        (
-            link::SHM_READY,
-            FIRST,
-            wake::LATCHED_WAKE,
-            caps,
-            Protocol::InvalidAcceptance {
-                accepted: wake::LATCHED_WAKE,
-                expected: caps,
-            },
-        ),
-        (
-            link::SHM_READY,
-            FIRST,
-            caps | wake::CREDIT_WAKE,
-            caps,
-            Protocol::InvalidAcceptance {
-                accepted: caps | wake::CREDIT_WAKE,
-                expected: caps,
-            },
-        ),
-        // A retained request whose stored mask (REQUIRED) differs from the one this profile
-        // derives (`caps`): an invalid acceptance names the derived mask, a valid one that
-        // differs from the stored word names the stored word.
-        (
-            link::SHM_READY,
-            FIRST,
-            wake::LATCHED_WAKE,
-            REQUIRED,
-            Protocol::InvalidAcceptance {
-                accepted: wake::LATCHED_WAKE,
-                expected: caps,
-            },
-        ),
-        (
-            link::SHM_READY,
-            FIRST,
-            caps,
-            REQUIRED,
-            Protocol::AcceptanceMismatch {
-                accepted: caps,
-                required: REQUIRED,
-            },
-        ),
-    ] {
-        let result = run(profile(), status, seq, accepted, requested);
+    for caps in [REQUIRED, wake::IRQ_STARTUP_CAPS] {
+        assert_eq!(run(profile(), link::SHM_READY, caps).unwrap().1, caps);
+    }
+    for status in [0x11, 0x13, 0x77] {
         assert!(
-            matches!(result, Err(Error::Protocol(p)) if p == expected),
-            "{expected:?}: {result:?}"
+            matches!(run(profile(), status, 0), Err(Error::Protocol(Protocol::Status { status: found })) if found == status)
         );
     }
-    for (status, check) in [
-        (
-            StartupError::Unsupported,
-            (|r| matches!(r, Err(Error::Unsupported))) as fn(&Result<_>) -> bool,
-        ),
-        (StartupError::Timeout, |r| matches!(r, Err(Error::Timeout))),
-        (StartupError::InvalidRequest, |r| {
-            matches!(r, Err(Error::Startup(StartupError::InvalidRequest)))
-        }),
-        (StartupError::Initialization, |r| {
-            matches!(r, Err(Error::Startup(StartupError::Initialization)))
-        }),
-    ] {
-        let result = run(profile(), status as u32, FIRST, 0, 0);
-        assert!(check(&result), "{status:?}: {result:?}");
-    }
-    // A request for a capability the firmware does not offer is this side's, not RP1's.
-    let greedy = Profile::open(LinkWake {
-        startup_doorbell: Some(26),
-        owner: 1,
-        required_caps: REQUIRED | wake::CREDIT_WAKE,
-        offered_caps: wake::IRQ_STARTUP_CAPS,
-    })
-    .unwrap();
-    let result = run(greedy, link::SHM_READY, FIRST, caps, caps);
-    assert!(matches!(result, Err(Error::Unsupported)), "{result:?}");
+    assert!(matches!(run(profile(), 0x14, 0), Err(Error::Timeout)));
+    assert!(matches!(
+        run(profile(), 0x15, 0),
+        Err(Error::Startup(StartupError::Initialization))
+    ));
+    assert!(matches!(run(profile(), 1, 1), Err(Error::Unsupported)));
+    assert!(matches!(
+        run(profile(), 1, 7),
+        Err(Error::Protocol(Protocol::InvalidAcceptance {
+            accepted: 7,
+            offered: 11
+        }))
+    ));
+    let mut greedy = profile();
+    greedy.config.required_caps |= wake::CREDIT_WAKE;
+    assert!(matches!(run(greedy, 1, 11), Err(Error::Unsupported)));
 }
 
 /// Even a single unreadable reply word invalidates the ticket before ACK or cancel.
@@ -442,11 +325,9 @@ fn a_link_lost_during_startup_leaves_the_mailbox_ticket_alone() {
     for (offset, terminal) in [
         (status::BLOCKS[0] + status::STATE, false),
         (link::SHM_STATUS, false),
-        (mailbox::RESULT_SEQ, false),
         (mailbox::ACCEPTED_CAPS, false),
         (link::SHM_GENERATION, false),
         (link::SHM_STATUS, true),
-        (mailbox::RESULT_SEQ, true),
     ] {
         let page = page();
         let (listener, _peer) = listener();
@@ -526,43 +407,10 @@ fn lost_without_stores<T>(run: impl FnOnce() -> Result<T>) {
     assert_eq!(proto::shm::take_store_count(), 0);
 }
 
-fn lost_request_word(offset: usize) {
-    let page = page();
-    page.write(link::SHM_REQUEST, mailbox::REQUEST_OPCODE);
-    page.write(mailbox::REQUEST_EPOCH, 2);
-    page.write(offset, u32::MAX);
-    let request = Request {
-        epoch: 2,
-        seq: mailbox::FIRST_REQUEST,
-        required_caps: REQUIRED,
-    };
-    let bell = Doorbell::new(anon(crate::LINK_PAGE), 0, 26);
-    lost_without_stores(|| Profile::publish_request(&page, request, wake::IRQ_STARTUP_CAPS, &bell));
-}
-
-#[test]
-fn lost_request_epoch() {
-    lost_request_word(mailbox::REQUEST_EPOCH);
-}
-
-#[test]
-fn lost_request_seq() {
-    lost_request_word(mailbox::REQUEST_SEQ);
-}
-
 #[test]
 fn lost_offered_caps() {
     let page = page();
     page.write(mailbox::OFFERED_CAPS, u32::MAX);
-    let (listener, _peer) = listener();
-    lost_without_stores(|| startup(&profile(), &page, &listener));
-}
-
-#[test]
-fn lost_required_caps() {
-    let page = page();
-    ready(&page);
-    page.write(mailbox::REQUIRED_CAPS, u32::MAX);
     let (listener, _peer) = listener();
     lost_without_stores(|| startup(&profile(), &page, &listener));
 }
@@ -575,7 +423,7 @@ fn lost_at_startup_waiter() {
         profile().startup(
             &page,
             BootEpoch::new(2)?,
-            &listener,
+            Some(&listener),
             Instant::now() + Duration::from_secs(1),
             |pin| {
                 crate::tests::trace::paused(|| page.write(link::SHM_STATUS, u32::MAX));
@@ -592,7 +440,7 @@ fn lost_at_session_waiter() {
     let (listener, _peer) = listener();
     lost_without_stores(|| {
         WakeSession::new(
-            Rc::new(listener),
+            Some(Rc::new(listener)),
             &page,
             wake::Session::new(2, 2)?,
             REQUIRED,
@@ -627,7 +475,17 @@ fn lost_generation_at_open() {
         sram_end: 0,
         phys: 0,
     };
-    lost_without_stores(|| Session::open(&[], 0, &area, &page, scope, REQUIRED, Rc::new(listener)));
+    lost_without_stores(|| {
+        Session::open(
+            &[],
+            0,
+            &area,
+            &page,
+            scope,
+            REQUIRED,
+            Some(Rc::new(listener)),
+        )
+    });
 }
 
 #[test]
@@ -644,10 +502,461 @@ fn startup_without_endpoint_routes_kicks_proc0() {
     let page = fw.link.clone();
     fake_doorbell::hook(move || page.write(status::EPOCH, u32::MAX));
     let result = fake_doorbell::with_page(bank.clone(), || {
-        profile().ready(&fw, Instant::now() + Duration::from_millis(50))
+        profile().ready(&fw, Instant::now() + Duration::from_millis(50), Wait::Irq)
     });
     fake_doorbell::clear_hook();
     assert!(matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))));
     assert_eq!(bank.read(0x2108), 1 << 26);
     assert_eq!(bank.read(0x2114), 0);
+}
+
+#[test]
+fn pinless_note_is_valid_but_cannot_start() {
+    let mut config = profile().config;
+    config.startup_doorbell = None;
+    config.required_caps = wake::LATCHED_WAKE;
+    config.offered_caps = wake::IRQ_RPC_CAPS;
+    let bytes = config.encode();
+    assert_eq!(bytes[7], 0xff);
+    let irq = crate::live::tests::listener_spy();
+    crate::tests::trace::start(None);
+    proto::shm::take_store_count();
+    assert!(matches!(
+        Profile::open(LinkWake::parse(&bytes).unwrap()),
+        Err(Error::Unsupported)
+    ));
+    crate::live::tests::no_effects(&irq);
+}
+
+fn startup_firmware() -> Firmware {
+    use crate::tests::{firmware, note};
+    let mut fw = firmware(note([None; 2], &[("down", 1, false)]), None);
+    fw.link = page();
+    fw.profile = Some(profile());
+    let map = anon(2 * proto::shm::HEADER_REGION_SIZE);
+    use sha2::{Digest, Sha256};
+    let init =
+        unsafe { proto::shm::HeaderInit::begin(map.ptr(), BootEpoch::new(2).unwrap()) }.unwrap();
+    let region = fw.region::<u32>("down").unwrap();
+    unsafe {
+        init.publish(
+            fw.link.ptr(),
+            &[region],
+            &Sha256::digest(&fw.note).into(),
+            0,
+            wake::IRQ_STARTUP_CAPS,
+            || Ok(()),
+        )
+    }
+    .unwrap();
+    crate::TEST_HEADER.replace(Some(map));
+    fw
+}
+
+#[test]
+fn dirty_startup_refuses_at_deadline_but_a_poll_join_needs_no_owner() {
+    use crate::tests::trace;
+    let fw = startup_firmware();
+    fw.link.write(STARTUP_WORD, DIRTY);
+    let irq = crate::live::tests::listener_spy();
+    for wait in [Wait::Irq, Wait::Poll] {
+        trace::start(None);
+        proto::shm::take_store_count();
+        let end = Instant::now() + Duration::from_millis(20);
+        assert!(matches!(
+            fw.wait_ready_until_with(end, wait),
+            Err(Error::TakeoverUnproven)
+        ));
+        assert!(Instant::now() >= end);
+        crate::live::tests::no_effects(&irq);
+    }
+    ready(&fw.link);
+    fw.link.write(LISTENER_WORD, DIRTY);
+    let end = Instant::now() + Duration::from_secs(1);
+    trace::start(None);
+    proto::shm::take_store_count();
+    let session = profile().ready(&fw, end, Wait::Poll).unwrap();
+    assert!(session.wake.listener.is_none());
+    let log = crate::live::tests::no_effects(&irq);
+    assert!(log.iter().all(|&(_, _, at)| !matches!(
+        at,
+        mailbox::WAIT | mailbox::ACK | STARTUP_WORD | LISTENER_WORD
+    )));
+}
+
+#[test]
+fn held_or_abandoned_startup_can_finish_while_another_client_waits() {
+    use crate::tests::trace::{self, Op};
+    for abandoned in [false, true] {
+        let fw = startup_firmware();
+        let owner = Owner::acquire(&fw.link, owner::STARTUP, BootEpoch::new(2).unwrap()).unwrap();
+        fw.link
+            .write(link::SHM_REQUEST, wake::REQUEST_TAG | REQUIRED);
+        let _held = if abandoned {
+            owner.abandon();
+            drop(owner);
+            None
+        } else {
+            let end = Instant::now() + Duration::from_millis(10);
+            assert!(matches!(
+                fw.wait_ready_until_with(end, Wait::Poll),
+                Err(Error::Timeout)
+            ));
+            assert!(Instant::now() >= end);
+            Some(owner)
+        };
+        let peer = fw.link.clone();
+        let mut scans = 0;
+        trace::start(Some(Box::new(move |(_, op, at)| {
+            // Offer check, initial result scan, then a scan after the lock attempt.
+            if op == Op::Read && at == status::BLOCKS[1] + status::STATE {
+                scans += 1;
+                if scans == 3 {
+                    ready(&peer);
+                }
+            }
+        })));
+        let result = fw.wait_ready_until_with(Instant::now() + Duration::from_secs(1), Wait::Poll);
+        let log = trace::stop();
+        assert_eq!(result.unwrap(), 2);
+        assert!(log.iter().all(|(_, op, _)| *op == Op::Read));
+        assert_eq!(fw.link.read(STARTUP_WORD), DIRTY);
+    }
+}
+
+#[test]
+fn dirty_listener_allows_irq_start_and_ready_join() {
+    use crate::notify::fake_doorbell;
+    for join in [false, true] {
+        let fw = startup_firmware();
+        fw.link.write(LISTENER_WORD, DIRTY);
+        fw.link.write(mailbox::WAIT, 1);
+        let irq = crate::live::tests::listener_spy();
+        if join {
+            ready(&fw.link);
+        }
+        let peer = fw.link.clone();
+        fake_doorbell::hook(move || {
+            assert!(!join);
+            assert_eq!(peer.read(mailbox::WAIT), 3);
+            ready(&peer);
+        });
+        let result = fake_doorbell::with_page(anon(crate::LINK_PAGE), || {
+            fw.wait_ready(Duration::from_secs(1))
+        });
+        fake_doorbell::clear_hook();
+        assert_eq!(result.unwrap(), 2);
+        assert_eq!(irq.metadata().unwrap().len(), 4);
+        assert_eq!(fw.link.read(LISTENER_WORD), DIRTY);
+        assert!(matches!(
+            fw.wait_ready_until_with(Instant::now(), Wait::Poll),
+            Err(Error::Unsupported)
+        ));
+        assert_eq!(fw.wait_ready(Duration::ZERO).unwrap(), 2);
+        let page = fw.link.clone();
+        drop(fw);
+        assert_eq!(page.read(LISTENER_WORD), CLEAN);
+    }
+}
+
+#[test]
+fn poll_start_reaches_ready_or_retries_after_timeout_on_the_same_handle() {
+    use crate::notify::fake_doorbell;
+    for delayed in [false, true] {
+        let fw = startup_firmware();
+        let peer = fw.link.clone();
+        fake_doorbell::hook(move || {
+            assert_eq!(
+                peer.read(link::SHM_REQUEST),
+                wake::REQUEST_TAG | wake::IRQ_STARTUP_CAPS
+            );
+            if !delayed {
+                ready(&peer);
+            }
+        });
+        let result = fake_doorbell::with_page(anon(crate::LINK_PAGE), || {
+            fw.wait_ready_until_with(Instant::now() + Duration::from_millis(50), Wait::Poll)
+        });
+        fake_doorbell::clear_hook();
+        if delayed {
+            assert!(matches!(result, Err(Error::Timeout)));
+            assert_eq!(
+                fw.link.read(link::SHM_REQUEST),
+                wake::REQUEST_TAG | wake::IRQ_STARTUP_CAPS
+            );
+            ready(&fw.link);
+        } else {
+            assert_eq!(result.unwrap(), 2);
+        }
+        assert_eq!(fw.link.read(STARTUP_WORD), CLEAN);
+        assert_eq!(fw.link.read(LISTENER_WORD), 0);
+        assert_eq!(
+            fw.wait_ready_until_with(Instant::now(), Wait::Poll)
+                .unwrap(),
+            2
+        );
+        assert!(matches!(
+            fw.wait_ready(Duration::ZERO),
+            Err(Error::Unsupported)
+        ));
+    }
+}
+
+#[test]
+fn irq_timeout_releases_both_owners_for_retry() {
+    use crate::notify::fake_doorbell;
+    let fw = startup_firmware();
+    let (socket, _peer) = UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    crate::notify::listener::TEST_IRQ.replace(Some(File::from(OwnedFd::from(socket))));
+    let result = fake_doorbell::with_page(anon(crate::LINK_PAGE), || {
+        fw.wait_ready(Duration::from_millis(50))
+    });
+    assert!(matches!(result, Err(Error::Timeout)));
+    assert_eq!(
+        fw.link.read(link::SHM_REQUEST),
+        wake::REQUEST_TAG | wake::IRQ_STARTUP_CAPS
+    );
+    assert_eq!(
+        (fw.link.read(STARTUP_WORD), fw.link.read(LISTENER_WORD)),
+        (CLEAN, CLEAN)
+    );
+    ready(&fw.link);
+    let _irq = crate::live::tests::listener_spy();
+    assert_eq!(fw.wait_ready(Duration::from_secs(1)).unwrap(), 2);
+}
+
+#[test]
+fn byte_zero_is_shared_and_excludes_reinitialization() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let a = File::open(file.path()).unwrap();
+    let b = file.reopen().unwrap();
+    owner::lock(&a, 0).unwrap();
+    owner::lock(&b, 0).unwrap();
+    let mut range: libc::flock = unsafe { std::mem::zeroed() };
+    range.l_type = libc::F_WRLCK as _;
+    range.l_len = 1;
+    let exclusive = || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &range) };
+    assert_eq!(exclusive(), -1);
+    drop((a, b));
+    assert_eq!(exclusive(), 0);
+    assert!(matches!(
+        owner::lock(&file.reopen().unwrap(), 0),
+        Err(Error::Busy)
+    ));
+}
+
+#[test]
+fn corrupt_owner_is_preserved_and_epoch_change_withholds_clean() {
+    let page = page();
+    for byte in [owner::STARTUP, owner::LISTENER] {
+        page.write(offset(byte), 3);
+        let take = || Owner::acquire(&page, byte, BootEpoch::new(2).unwrap());
+        assert!(matches!(take(), Err(Error::Io(_))));
+        assert_eq!(page.read(offset(byte)), 3);
+        page.write(offset(byte), CLEAN);
+        let held = take().unwrap();
+        page.write(status::EPOCH, 3);
+        drop(held);
+        assert_eq!(page.read(offset(byte)), DIRTY);
+        page.write(status::EPOCH, 2);
+    }
+}
+
+#[test]
+fn startup_and_listener_are_independent_ofd_locks_and_cleanly_handed_off() {
+    let page = page();
+    let epoch = BootEpoch::new(2).unwrap();
+    let take = |byte| Owner::acquire(&page, byte, epoch);
+    let startup = take(owner::STARTUP).unwrap();
+    assert!(matches!(take(owner::STARTUP), Err(Error::Busy)));
+    let irq = take(owner::LISTENER).unwrap();
+    assert_eq!((page.read(STARTUP_WORD), page.read(LISTENER_WORD)), (1, 1));
+    drop(startup);
+    assert_eq!((page.read(STARTUP_WORD), page.read(LISTENER_WORD)), (2, 1));
+    drop(take(owner::STARTUP).unwrap());
+    assert!(matches!(take(owner::LISTENER), Err(Error::Busy)));
+    drop(irq);
+    assert_eq!(page.read(LISTENER_WORD), 2);
+}
+
+#[test]
+fn poll_posts_and_kicks_without_the_listener_or_its_tickets() {
+    use crate::notify::fake_doorbell;
+    use crate::tests::{firmware, note, trace};
+    let mut fw = firmware(note([None; 2], &[("down", 1, false)]), None);
+    fw.link = page();
+    fw.link.write(LISTENER_WORD, 1);
+    let irq = crate::live::tests::listener_spy();
+    let peer = fw.link.clone();
+    fake_doorbell::hook(move || {
+        assert_eq!(peer.read(STARTUP_WORD), 1);
+        assert_eq!(peer.read(link::SHM_REQUEST), 0x5251_000b);
+        peer.write(link::SHM_STATUS, 0x15);
+    });
+    trace::start(None);
+    proto::shm::take_store_count();
+    let result = fake_doorbell::with_page(anon(crate::LINK_PAGE), || {
+        profile().ready(&fw, Instant::now() + Duration::from_secs(1), Wait::Poll)
+    });
+    let log = trace::stop();
+    fake_doorbell::clear_hook();
+    assert!(matches!(
+        result,
+        Err(Error::Startup(StartupError::Initialization))
+    ));
+    assert_eq!(proto::shm::take_store_count(), 0);
+    assert_eq!(irq.metadata().unwrap().len(), 0);
+    assert!(
+        log.iter()
+            .all(|&(_, _, at)| !matches!(at, mailbox::WAIT | mailbox::ACK | LISTENER_WORD))
+    );
+    assert_eq!(fw.link.read(STARTUP_WORD), 2);
+}
+
+// Only the sampled word and the inherited arm survive earlier starters.
+#[test]
+fn last_starter_handles_inherited_samples_and_ticket_histories() {
+    let tag = wake::REQUEST_TAG;
+    for poll in [false, true] {
+        for fail in [false, true] {
+            last_starter(0, 0, poll, fail);
+            for sample in [tag | 7, tag | 3, tag | 11] {
+                for arm in 1..=4 {
+                    last_starter(sample, arm, poll, fail);
+                }
+            }
+        }
+    }
+}
+
+fn last_starter(sample: u32, arm: u32, poll: bool, fail: bool) {
+    let tag = wake::REQUEST_TAG;
+    let page = page();
+    let (listener, _peer) = listener();
+    let epoch = BootEpoch::new(2).unwrap();
+    page.write(mailbox::WAIT, arm);
+    page.write(link::SHM_REQUEST, sample);
+    // A valid earlier sample can finish after C has replaced the word.
+    let admitted = wake::startup_caps(page.read(link::SHM_REQUEST), 11, 3);
+    let expected = if sample == tag | 3 { 3 } else { 11 };
+    let peer = page.clone();
+    crate::notify::fake_doorbell::hook(move || {
+        assert_eq!(peer.read(link::SHM_REQUEST), tag | 11);
+        let caps = admitted
+            .or_else(|| wake::startup_caps(peer.read(link::SHM_REQUEST), 11, 3))
+            .unwrap();
+        assert_eq!(caps, expected);
+        if fail {
+            peer.write(link::SHM_STATUS, 0x15);
+        } else {
+            peer.write(mailbox::ACCEPTED_CAPS, caps);
+            peer.write(link::SHM_GENERATION, 6);
+            peer.write(link::SHM_STATUS, link::SHM_READY);
+        }
+        if !poll {
+            let mut relay =
+                unsafe { Words::link(peer.ptr()).publisher(epoch, || Ok(epoch)) }.unwrap();
+            assert!(
+                relay
+                    .publish(|| {
+                        assert_ne!(peer.read(link::SHM_STATUS), 0);
+                    })
+                    .unwrap()
+            );
+        }
+    });
+    let result = profile().startup(
+        &page,
+        epoch,
+        (!poll).then_some(&listener),
+        Instant::now() + Duration::from_secs(1),
+        |pin| Ok(Doorbell::new(anon(crate::LINK_PAGE), 0, pin)),
+    );
+    crate::notify::fake_doorbell::clear_hook();
+    if fail {
+        assert!(matches!(
+            result,
+            Err(Error::Startup(StartupError::Initialization))
+        ));
+    } else {
+        assert_eq!(
+            result.unwrap(),
+            (wake::Session::new(2, 6).unwrap(), expected)
+        );
+    }
+    if poll {
+        assert_eq!(
+            (page.read(mailbox::WAIT), page.read(mailbox::ACK)),
+            (arm, 0)
+        );
+    } else {
+        assert!(page.read(mailbox::SEQ) > arm);
+        assert_eq!(page.read(mailbox::ACK), page.read(mailbox::SEQ));
+    }
+}
+
+#[test]
+fn failed_force_readback_leaves_both_owners_dirty() {
+    use crate::{
+        notify::fake_doorbell,
+        tests::{firmware, note},
+    };
+    let mut fw = firmware(note([None; 2], &[("down", 1, false)]), None);
+    fw.link = page();
+    let _irq = crate::live::tests::listener_spy();
+    let bank = anon(crate::LINK_PAGE);
+    bank.write(0x108, u32::MAX);
+    let result = fake_doorbell::with_page(bank, || {
+        profile().ready(&fw, Instant::now() + Duration::from_secs(1), Wait::Irq)
+    });
+    assert!(matches!(result, Err(Error::PeerDown(PeerDown::LinkDown))));
+    assert_eq!(
+        (fw.link.read(STARTUP_WORD), fw.link.read(LISTENER_WORD)),
+        (1, 1)
+    );
+    assert_eq!(
+        (fw.link.read(mailbox::WAIT), fw.link.read(mailbox::ACK)),
+        (1, 0)
+    );
+}
+
+#[test]
+fn delayed_relay_wakes_the_armed_starter_after_the_last_scan() {
+    use crate::tests::trace::{self, Op};
+    let page = page();
+    let (listener, mut vector) = listener();
+    let kicked = Rc::new(Cell::new(false));
+    let flag = kicked.clone();
+    crate::notify::fake_doorbell::hook(move || flag.set(true));
+    let peer = page.clone();
+    let mut previous = None;
+    trace::start(Some(Box::new(move |(_, op, at)| {
+        // Publish just after the status load that will return zero to wait_startup.
+        if kicked.get()
+            && op == Op::Read
+            && at == link::SHM_STATUS
+            && previous == Some(status::BLOCKS[1] + status::STATE)
+        {
+            kicked.set(false);
+            ready(&peer);
+            let epoch = BootEpoch::new(2).unwrap();
+            let mut relay =
+                unsafe { Words::link(peer.ptr()).publisher(epoch, || Ok(epoch)) }.unwrap();
+            assert!(
+                relay
+                    .publish(|| {
+                        assert_eq!(peer.read(link::SHM_STATUS), 1);
+                    })
+                    .unwrap()
+            );
+            vector.write_all(&1u32.to_ne_bytes()).unwrap();
+        }
+        previous = Some(at);
+    })));
+    let result = startup(&profile(), &page, &listener);
+    trace::stop();
+    crate::notify::fake_doorbell::clear_hook();
+    assert_eq!(result.unwrap().1, 11);
+    assert_eq!((page.read(mailbox::SEQ), page.read(mailbox::ACK)), (1, 1));
 }

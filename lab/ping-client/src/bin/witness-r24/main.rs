@@ -6,8 +6,8 @@ use rp1_linux::{
 
 fn refusal(name: &str, result: Result<(), Error>) {
     match result {
-        Err(e @ Error::Abi { firmware: 516 }) => println!("{name}: {e:?}"),
-        other => panic!("{name}: expected Abi 516, got {other:?}"),
+        Err(e @ Error::Abi { firmware: 260 }) => println!("{name}: {e:?}"),
+        other => panic!("{name}: expected Abi 260, got {other:?}"),
     }
 }
 fn main() {

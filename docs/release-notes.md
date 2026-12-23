@@ -34,17 +34,31 @@ STATIC
   `PeerDown::Terminal` before a final message. The next `recv` delivers it, as with
   zero-spin and IRQ waits. Host tests.
 
-- **Breaking. STATIC.** Wire 4 layout 1 replaces NOTE schema 3. Rebuild the firmware, the
+- **Breaking. STATIC.** Wire 4 layout 2 replaces NOTE schema 3. Rebuild the firmware, the
   loader, the Linux clients and the guest and lab tools together. The NOTE readers and
   the Linux clients refuse the other wire.
   - The NOTE, the DT's `rp1,abi`, the status words, `LINK_WAKE` and the DDR header carry one
-    version, `0x0104`. The declaration `schema` is 4 (or absent).
-  - `cargo rp1 check --require-schema` is now `--require-note-version` (`0x104`).
+    version, `0x0204`. The declaration `schema` is 4 (or absent).
+  - `cargo rp1 check --require-schema` is now `--require-note-version` (`0x204`).
   - NOTE records: `LINK` has a new form with per-core routes. `PLATFORM` replaces `SERVICES` and
     `SCMI_WAIT_ALARMS`, and `SAFETY` replaces `SAFETY_OUTPUTS`. Both are mandatory. The retired
     record kinds 0x25 to 0x27 are refused.
   - Link page: shared regions start at 0x200, at most 32 of them, and startup clears the words
     below. The overlay has an `rp1:doorbell` node only if a doorbell is declared.
+  - The loader must clear link offsets 0x000 through 0x047, including EPOCH and ABI,
+    before writing the handoff. Clients require epoch 2 for writable access and Ready
+    joins. A later stable epoch gives `TakeoverUnproven`. Status remains readable.
+  - Startup uses one tagged request word. Invalid or unsupported requests are ignored.
+    `StartupError::InvalidRequest`, `StartupError::Unsupported` and `SessionError::Unsupported`
+    are removed. Before window programming, timeout and NotReady leave the request
+    posted and status zero. Retry with a fresh deadline.
+  - `wait_ready` uses `Wait::Irq`. Use `wait_ready_until_with(end, Wait::Poll)` to poll
+    startup and endpoints without a listener. Changing mode after success or using a
+    poll session with `WaitSet` returns `Unsupported`.
+  - After a starter dies with byte 1 DIRTY, clients wait for its result without posting.
+    No result by the deadline gives `TakeoverUnproven`. A later Ready can still be joined.
+    Byte 3 remains exclusive. A DIRTY listener currently allows IRQ reconnects as on
+    wire 3. This crash policy and layout 2 are still provisional.
   - Lab images declare the LAB window (0x3ec0, 64 B). The loader clears it before RP1 starts,
     and Linux reaches its words with `lab-word`.
 
@@ -700,10 +714,10 @@ STATIC
   | `Proto(Mismatch)` for a malformed RPC record | `Error::Note(note::Error::Record { kind: RPC })` |
   | `Proto(Invalid)` from `Block::write`, `begin_write`, `reclaim` on a `writer = "rp1"` block | `Error::ReadOnly` |
   | `Proto(Invalid)` from `Block::write` on a `writer = "both"` block | `Error::SharedBlock` |
-  | `Proto(Mismatch)` for a startup status outside the protocol or a rejection of another request | `Error::Protocol(Protocol::Status { status, seq })` |
-  | `Proto(Mismatch)` for a Ready result of another request | `Error::Protocol(Protocol::Sequence { seq, expected })` |
-  | `Unsupported` for accepted caps that miss a required or exceed an offered bit | `Error::Protocol(Protocol::InvalidAcceptance { accepted, expected })` (`expected` from the profile) |
-  | `Proto(Mismatch)` for accepted caps other than the mailbox `REQUIRED_CAPS` | `Error::Protocol(Protocol::AcceptanceMismatch { accepted, required })` (`required` as read) |
+  | `Proto(Mismatch)` for a startup status outside the protocol | `Error::Protocol(Protocol::Status { status })` |
+  | Startup sequence or request-specific acceptance mismatch | Removed with the sequence words. Ready is checked by capability subset |
+  | Accepted capabilities missing a required bit | `Error::Unsupported` |
+  | Accepted capabilities outside the known offer | `Error::Protocol(Protocol::InvalidAcceptance { accepted, offered })` |
   | `Proto(e)` from `Header::open` | `Error::Header(e)` (see the `HeaderError` rows); another generation or boot: `PeerDown(Restarted)` |
   | `Proto(Mismatch)` for a region count other than the note's | `Error::RegionCount { header, note }` |
   | `Proto(Mismatch)` for an IRQ or credit ring whose core has no LINK doorbell | `Error::Note(note::Error::Conflict { kind: SHM_REGION, with: LINK })`, refused when the note is parsed |

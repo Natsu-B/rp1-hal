@@ -51,7 +51,9 @@ impl Firmware {
             // Attaching resolves the route again; an unusable one must be refused before this
             // first store.
             self.index.doorbell_pin(down.core - 1)?;
-            crate::link_wake::retire_rpc_wait(&session, up.sram_offset as usize)?;
+            if session.wake.listener.is_some() {
+                crate::link_wake::retire_rpc_wait(&session, up.sram_offset as usize)?;
+            }
         }
         let rx = self.attach_rx(up, up_map, session.clone(), rpc)?;
         let tx = self.attach_tx(down, down_map, session, rpc, direct_rpc)?;
@@ -269,7 +271,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
         // reported as `Busy`. An expired call is a timeout, whoever holds the listener. A
         // claimed listener leaves the check to `publish`, so the live path reads the clock no
         // extra time.
-        let irq = self.request_wake.is_some() || self.rx.ticket.is_some();
+        let irq = self.rx.ticket.is_some();
         let listener = if irq {
             Some(match wake.claim_listener() {
                 Err(Error::Busy) if Instant::now() >= end => return Err(Error::Timeout),
@@ -279,7 +281,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
             None
         };
         let index = self.publish(request, Some(end))?;
-        if self.request_wake.is_some() {
+        if irq && self.request_wake.is_some() {
             return self.wait_requested_reply(wake, index, end);
         }
         // The RX-ticket wait claims the listener itself. The session is confined to this
@@ -313,7 +315,9 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
         }
         check_deadline()?;
         if let Some(doorbell) = &self.request_wake {
-            self.tx.inner.push_request(request, end.is_some())?;
+            self.tx
+                .inner
+                .push_request(request, end.is_some() && self.rx.ticket.is_some())?;
             self.tx.force_request(doorbell)?;
         } else {
             self.tx.inner.push(request)?;
@@ -384,7 +388,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
     ) -> Result<Rep> {
         // Unmask before asking for a pulse. The second force covers an arm
         // that landed after RP1 had already published the reply.
-        let notified = wake.listener.intake()?;
+        let notified = wake.irq().intake()?;
         self.check_requested_window(wake)?;
         // With no new IRQ count, use the peer states from the first scan
         // for a retained reply in the same window. Check again before arming.
@@ -408,7 +412,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
             self.tx.force_request(doorbell)?;
         }
         let mut pfd = [libc::pollfd {
-            fd: wake.listener.as_fd().as_raw_fd(),
+            fd: wake.irq().as_fd().as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         }];
@@ -419,7 +423,7 @@ impl<Req: Message, Rep: Message> Client<Req, Rep> {
                 self.rx.stats.sleeps += 1;
                 poll_until(&mut pfd, Some(end))?;
             }
-            let woke = wake.listener.intake();
+            let woke = wake.irq().intake();
             self.check_requested_peer(wake)?;
             let woke = woke?;
             if let Some(error) = poll_flag_error(pfd[0].revents) {

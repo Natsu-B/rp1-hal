@@ -8,11 +8,11 @@ use rp1_rt::{Proc0, Proc1, entry};
 
 rp1_rt::bind!();
 
-#[cfg(all(feature = "live-abi-2", feature = "live-abi-3"))]
+#[cfg(all(feature = "live-abi-1", feature = "live-abi-3"))]
 compile_error!("select only one live ABI");
 
-const MODE: (&str, u16) = if cfg!(feature = "live-abi-2") {
-    ("live-abi-2", wire::version(2))
+const MODE: (&str, u16) = if cfg!(feature = "live-abi-1") {
+    ("live-abi-1", wire::version(1))
 } else if cfg!(feature = "live-abi-3") {
     ("live-abi-3", 3)
 } else {
@@ -52,7 +52,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         .unwrap();
     let (mode, version) = MODE;
     if version != status::ABI_VERSION {
-        // proc0 is the sole ABI writer. The NOTE always describes layout 1.
+        // proc0 is the sole ABI writer. The NOTE always describes layout 2.
         unsafe {
             ((LINK_START as usize + status::ABI) as *mut u32)
                 .write_volatile(status::abi_value(version));

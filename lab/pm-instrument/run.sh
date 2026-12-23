@@ -192,7 +192,7 @@ test "$(wc -l < served.sha256)" -ge 5
 (cd "$TFTP_DIR" && sha256sum --strict -c "$campaign/served.sha256") > served-check.txt
 start_capture diag
 boot
-identity "$(cat "$sets/BUNDLE-ID")" 260
+identity "$(cat "$sets/BUNDLE-ID")" 516
 console client-hash 15 "sha256sum '$guest_dir/pm-rtt'"
 expected=$(sha256sum < "$sets/pm-rtt" | cut -c1-64)
 grep -Fqx "$expected  $guest_dir/pm-rtt" "$phase/client-hash.txt"

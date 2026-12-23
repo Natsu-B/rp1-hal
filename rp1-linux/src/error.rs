@@ -35,14 +35,12 @@ pub enum Error {
     NotifyLost,
     /// The requested duration cannot be represented as a monotonic deadline.
     InvalidDeadline,
-    /// The firmware or endpoint does not support this wait or capability. During startup:
-    /// RP1 rejected the capability request (`0x11`); the note's LINK_WAKE has no startup
-    /// doorbell or asks for capabilities Linux cannot use; the mailbox `OFFERED_CAPS` differs
-    /// from the note's or lacks the required ones; a retained request in the mailbox has
-    /// another opcode; or the request asks for a capability the firmware does not offer. An
-    /// acceptance that does not fit the request is [`Protocol::InvalidAcceptance`] instead.
+    /// The requested wait mode, startup pin or required capabilities are unavailable.
+    /// A Ready join also requires all the client's mandatory capabilities.
     Unsupported,
-    /// A writable acquisition or Ready join cannot establish a safe handoff.
+    /// A writable acquisition or Ready join cannot establish a safe handoff. A starter killed
+    /// after marking its owner word DIRTY but before posting the request leaves no result to
+    /// wait for: every later start then fails with this until a reboot.
     TakeoverUnproven,
     /// The boot NOTE declares no shared memory.
     NoSharedMemory,
@@ -110,17 +108,10 @@ pub enum PairFault {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Protocol {
-    /// `SHM_STATUS` holds a value that is neither Ready nor a startup error for this request.
-    Status { status: u32, seq: u32 },
-    /// RP1 reported Ready with a result for request `seq`, not for `expected`.
-    Sequence { seq: u32, expected: u32 },
-    /// RP1 reported Ready but accepted `accepted`, which misses a capability of `expected` or
-    /// has one RP1 does not offer. `expected` is derived from this profile (the mask Linux
-    /// writes to `REQUIRED_CAPS`), not read back: a retained request may hold another one.
-    InvalidAcceptance { accepted: u32, expected: u32 },
-    /// RP1 reported Ready and `accepted` fits this profile, but differs from `required`, the
-    /// `REQUIRED_CAPS` word read from the mailbox.
-    AcceptanceMismatch { accepted: u32, required: u32 },
+    /// Unknown final startup status.
+    Status { status: u32 },
+    /// Ready includes capabilities the firmware did not offer.
+    InvalidAcceptance { accepted: u32, offered: u32 },
 }
 
 /// Why a peer is no longer usable.
@@ -214,7 +205,6 @@ impl From<SessionError> for Error {
     fn from(error: SessionError) -> Self {
         match error {
             SessionError::Restarted | SessionError::NotReady => Self::PeerDown(PeerDown::Restarted),
-            SessionError::Unsupported => Self::Unsupported,
             // Only RP1 advances the generation; its startup reports exhaustion as this.
             SessionError::Exhausted => Self::Startup(StartupError::Initialization),
             _ => Self::Unsupported,
@@ -251,7 +241,11 @@ impl fmt::Display for Error {
             Self::InvalidDeadline => write!(f, "invalid monotonic deadline"),
             Self::Startup(reason) => write!(f, "RP1 startup failed ({reason:?})"),
             Self::Unsupported => write!(f, "unsupported link capability or wait mode"),
-            Self::TakeoverUnproven => write!(f, "cannot establish a safe link takeover"),
+            Self::TakeoverUnproven => write!(
+                f,
+                "link ownership transfer is unproven (check the boot epoch and startup status; \
+                 reboot if a starter died before posting its request)"
+            ),
             Self::NoSharedMemory => write!(f, "firmware declares no shared memory"),
             Self::Busy => write!(
                 f,
@@ -293,23 +287,12 @@ impl fmt::Display for Error {
             }
             Self::ReadOnly => write!(f, "RP1 writes this block, Linux may only read it"),
             Self::SharedBlock => write!(f, "both sides write this block: use begin_write"),
-            Self::Protocol(Protocol::Status { status, seq }) => write!(
+            Self::Protocol(Protocol::Status { status }) => {
+                write!(f, "unknown RP1 startup status {status:#x}")
+            }
+            Self::Protocol(Protocol::InvalidAcceptance { accepted, offered }) => write!(
                 f,
-                "RP1 answered startup with status {status:#x} for request {seq}"
-            ),
-            Self::Protocol(Protocol::Sequence { seq, expected }) => write!(
-                f,
-                "RP1 answered startup request {expected} with a result for request {seq}"
-            ),
-            Self::Protocol(Protocol::InvalidAcceptance { accepted, expected }) => write!(
-                f,
-                "RP1 accepted capabilities {accepted:#x}, which do not fit this profile's \
-                 request {expected:#x}"
-            ),
-            Self::Protocol(Protocol::AcceptanceMismatch { accepted, required }) => write!(
-                f,
-                "RP1 accepted capabilities {accepted:#x}, the mailbox REQUIRED_CAPS holds \
-                 {required:#x}"
+                "RP1 accepted capabilities {accepted:#x} outside its offer {offered:#x}"
             ),
         }
     }

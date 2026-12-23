@@ -414,8 +414,8 @@ fn cross(local: &Path, foreign: &Path) -> Result<()> {
     let (_, own) = read(local)?;
     let (_, other) = read(foreign)?;
     let (version, elf_type, wake_abi, header_word) = match note::VERSION {
-        3 => (0x104, 0x5250_3104, 0x104, 0x0040_0104),
-        0x104 => (3, 0x5250_3103, 1, 0x0040_0002),
+        3 => (0x204, 0x5250_3104, 0x204, 0x0040_0204),
+        0x204 => (3, 0x5250_3103, 1, 0x0040_0002),
         v => return Err(format!("unexpected local version {v}")),
     };
     assert_eq!(

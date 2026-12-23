@@ -13,22 +13,15 @@ pub const IRQ_STARTUP_CAPS: u32 = IRQ_RPC_CAPS | STARTUP_WAKE;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum StartupError {
-    Unsupported = 0x11,
-    InvalidRequest = 0x13,
     Timeout = 0x14,
     Initialization = 0x15,
 }
 
 impl StartupError {
     pub fn from_status(status: u32) -> Option<Self> {
-        [
-            Self::Unsupported,
-            Self::InvalidRequest,
-            Self::Timeout,
-            Self::Initialization,
-        ]
-        .into_iter()
-        .find(|&error| error as u32 == status)
+        [Self::Timeout, Self::Initialization]
+            .into_iter()
+            .find(|&error| error as u32 == status)
     }
 }
 
@@ -42,19 +35,25 @@ pub mod mailbox {
     // word last, so a reader can distinguish mailbox admission from status startup.
     pub const BOOT_EPOCH: usize = START;
     pub const OFFERED_CAPS: usize = START + 4;
-    // Linux commits an empty slot with link::SHM_REQUEST and a stale slot with REQUEST_EPOCH.
-    pub const REQUEST_EPOCH: usize = START + 8;
-    pub const REQUEST_SEQ: usize = START + 12;
-    pub const REQUIRED_CAPS: usize = START + 16;
-    // proc0 commits these fields by publishing link::SHM_STATUS.
+    // +8..+20 and +24..+28 are reserved zero.
+    // proc0 commits the accepted mask by publishing link::SHM_STATUS.
     pub const ACCEPTED_CAPS: usize = START + 20;
-    pub const RESULT_SEQ: usize = START + 24;
     // Linux owns WAIT and ACK. The host IRQ owner owns SEQ.
     pub const WAIT: usize = START + 28;
     pub const SEQ: usize = START + 32;
     pub const ACK: usize = START + 36;
-    pub const REQUEST_OPCODE: u32 = 3;
-    pub const FIRST_REQUEST: u32 = 1;
+}
+
+/// Link-page owner words indexed by the locked byte of rp1:link.
+pub mod owner {
+    pub const STARTUP: usize = 1;
+    pub const LISTENER: usize = 3;
+    pub const DIRTY: u32 = 1;
+    pub const CLEAN: u32 = 2;
+
+    pub const fn offset(byte: usize) -> usize {
+        0x140 + 4 * byte
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,7 +62,6 @@ pub enum SessionError {
     NotReady,
     Restarted,
     Exhausted,
-    Unsupported,
 }
 
 /// Startup and terminal notification tickets belong to a boot even before SHM is Ready.
@@ -112,44 +110,12 @@ impl Session {
     }
 }
 
-/// Fields acquired after the request commit word. Duplicate handling belongs to the
-/// startup owner, which caches the committed result for this request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Request {
-    pub epoch: u32,
-    pub seq: u32,
-    pub required_caps: u32,
-}
+/// One aligned store to link::SHM_REQUEST publishes the entire request.
+pub const REQUEST_TAG: u32 = 0x5251_0000;
 
-impl Request {
-    pub fn accept(self, opcode: u32, epoch: u32, offered: u32) -> Result<u32, SessionError> {
-        if opcode != mailbox::REQUEST_OPCODE || self.required_caps & !(offered & KNOWN_CAPS) != 0 {
-            return Err(SessionError::Unsupported);
-        }
-        if self.epoch != epoch {
-            return Err(SessionError::Restarted);
-        }
-        if self.seq == 0 || epoch == 0 || epoch & 1 != 0 {
-            return Err(SessionError::NotReady);
-        }
-        Ok(self.required_caps)
-    }
-
-    /// Match the result fields acquired after SHM_STATUS; its status is interpreted by the caller.
-    pub fn check_result(
-        self,
-        epoch: u32,
-        result_seq: u32,
-        accepted_caps: u32,
-        offered: u32,
-    ) -> Result<(), SessionError> {
-        let required = self.accept(mailbox::REQUEST_OPCODE, epoch, offered)?;
-        if self.seq != result_seq {
-            return Err(SessionError::NotReady);
-        }
-        if accepted_caps & required != required || accepted_caps & !(offered & KNOWN_CAPS) != 0 {
-            return Err(SessionError::Unsupported);
-        }
-        Ok(())
-    }
+/// Decide from one sample. An inadmissible request leaves the mailbox open.
+pub fn startup_caps(word: u32, offered: u32, required: u32) -> Option<u32> {
+    let caps = word & 0xffff;
+    (word == REQUEST_TAG | caps && caps & !offered == 0 && caps & required == required)
+        .then_some(caps)
 }

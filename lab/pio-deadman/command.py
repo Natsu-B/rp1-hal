@@ -21,7 +21,7 @@ LINK_PHYS = 0x1F_0040_C000
 # The lab's words in the link page are 0x3ec0..0x3eff; the status block starts at 0x40.
 LAB_WORDS = range(0x3EC0, 0x3F00, 4)
 COMMAND, REPLY = 0x3EC8, 0x3ECC
-ABI, ABI_VALUE = 0x44, 0x0104_4C52
+ABI, ABI_VALUE = 0x44, 0x0204_4C52
 TAG, DONE = 0x444D_0000, 1 << 31
 
 
@@ -65,7 +65,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args()
     base, version, epoch = [int(x, 0) for x in subprocess.check_output(["lab-word", "check"], text=True).split()]
-    if (base, version) != (0x3EC0, 0x104) or not epoch or epoch & 1:
+    if (base, version) != (0x3EC0, 0x204) or not epoch or epoch & 1:
         parser.error("unexpected lab identity")
     memory = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
     try:
