@@ -13,7 +13,10 @@
 //! 3. Control flow: no indirect branch (`blx rN`, `bx rN` other than `bx lr`, any other write of
 //!    pc). A function returns and tail calls with the lr it was entered with: it leaves lr and
 //!    sp alone, or saves lr first in one prologue and undoes that whole frame directly before
-//!    each exit. A branch lands on an instruction, and nothing runs into data or off the end.
+//!    each exit. A store through sp stays in the frame, below the saved lr. A branch lands on an
+//!    instruction, and nothing runs into data or off the end. `svc`, `bkpt`, `udf` and a write
+//!    of MSP, PSP or CONTROL are refused, and so is an instruction or a line of the listing the
+//!    check does not know.
 //! 4. Branch tables: every entry of a `tbb`/`tbh` table, read from the data after the
 //!    instruction, lands on an instruction of the same function. The index is taken to be
 //!    within the table, as the compiler laid it out. The alignment byte of an odd `tbb` table
@@ -32,7 +35,7 @@
 //! were marked `#[rp1_rt::resident]`.
 //!
 //! `lab/safe-outputs/static_check.py` implements the same rules apart from this module, for the
-//! images of this repository.
+//! images of this repository. It does not read the vectors of rule 1.
 //!
 //! Not walked: the application's `Safe::service` path (an owner thread or IRQ), and a terminal
 //! operation (`finish`, panic, fault) into which LTO folded `__rp1_safety_end`.
@@ -496,7 +499,7 @@ fn target(args: &str) -> Option<u32> {
 }
 
 /// The address a long-branch thunk's three instructions jump to: exactly `movw ip, #lo`,
-/// `movt ip, #hi`, `bx ip`.
+/// `movt ip, #hi`, `bx ip`, to a Thumb address.
 fn thunk_target(body: &[Line<'_>]) -> Option<u32> {
     let [movw, movt, bx] = body else {
         return None;
@@ -506,7 +509,9 @@ fn thunk_target(body: &[Line<'_>]) -> Option<u32> {
         (line.op.split('.').next() == Some(op)).then_some(u32::from(value))
     };
     let target = immediate(movt, "movt")? << 16 | immediate(movw, "movw")?;
-    (bx.op.split('.').next() == Some("bx") && bx.args == "ip").then_some(target & !1)
+    // `bx` to an even address faults.
+    (bx.op.split('.').next() == Some("bx") && bx.args == "ip" && target & 1 == 1)
+        .then_some(target & !1)
 }
 
 #[cfg(test)]

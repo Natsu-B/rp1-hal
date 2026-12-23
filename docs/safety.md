@@ -185,7 +185,7 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 |---|---|
 | 1. 根 | 2 つの SysTick ベクタが入れるのは監視と backstop の handler で、全体が常駐 ISRAM にあり、命令がある |
 | 2. 関数 | 根から直接の分岐（番地で辿る。thunk は本体を確かめる）で届く関数の全体が常駐部にある。分岐は関数の先頭に入る。行き先が読めない分岐、大きさのある関数に属さない行き先、範囲の違う別の関数の symbol と重なる関数は失敗 |
-| 3. 制御の流れ | 届く関数に間接分岐（`bx lr` 以外の、レジスタや計算で決まる分岐）が無い。入った時の lr で戻り、末尾呼び出しする: lr と sp に触れないか、先頭で最初に lr を保存し、どの出口の直前でもその frame 全体を戻す。保存した lr に重なる `[sp, #n]` への store は無い。分岐の行き先は命令で、データや関数の外へ流れ落ちない |
+| 3. 制御の流れ | 届く関数に間接分岐（`bx lr` 以外の、レジスタや計算で決まる分岐）が無い。入った時の lr で戻り、末尾呼び出しする: lr と sp に触れないか、先頭で最初に lr を保存し、どの出口の直前でもその frame 全体を戻す。sp を通した store は自分の frame の中で、保存した lr より下にある（frame の外は呼び出し元の stack なので、stack で渡された引数へ書く関数も拒否する）。分岐の行き先は命令で、データや関数の外へ流れ落ちない。例外に入る `svc`・`bkpt`・`udf` と、MSP・PSP・CONTROL への `msr` は無い。検査の知らない命令と、読めない・同じ番地が重なる逆アセンブルの行は拒否する |
 | 4. 分岐表 | `tbb` / `tbh` の表の行き先がすべて同じ関数の命令。`tbb` の表の後の詰めの 0 は行き先と見分けられないので、奇数個の `tbb` の表は拒否する |
 | 5. データ | 届く関数が作る番地のうち像の section の中を指すものは、常駐のコード、常駐の static（gate の語、監視と backstop の状態、`TABLE`、`OUTPUTS`、`lab/safe-outputs` の計数）、link page のどれか。番地とは、`mov` の即値、関数の中の literal の語、`movt` とそこへの途中に分岐も合流も無い `movw` の組。像を指す `movt` にその `movw` が無ければ拒否する。pc は関数の中の literal を読むためにだけ使う |
 | 6. 表 | `TABLE` と `OUTPUTS` は同じ module の 1 つずつの名前つきの static で、全体が `.shared` にある。表の語のうち像を指すものは行を指し、1 つ以上が行を指す |
@@ -194,12 +194,13 @@ RELEASE = ピンごとに CTRL = FUNCSEL だけ → その CTRL の readback。E
 保証しないもの（前提）:
 
 - 分岐表の添字は表の中にある（compiler の配置を信じる）。
-- 番地の足し算など上に無い計算の結果、メモリから読んだポインタ、`[sp, #n]` 以外を通した stack への store は追わない。
+- 番地の足し算など上に無い計算の結果、メモリから読んだポインタ、sp 以外のレジスタを通した stack への store は追わない。
+- symbol の範囲と、命令とデータの境目の印（`$t` / `$d`）は正しいとみなす。lr と sp 以外の callee-saved レジスタを戻すことは調べない。
 - 常駐の static は symbol の名前と section（`.shared` / `.bss`）で見分ける。`#[rp1_rt::resident]` が付いていたかは ELF に残らない。
 
 いま常駐部の外にある関数も ISRAM などから正しく実行されるが、常駐部の外にあることは再読み込みの設計（C-1）の前提を破る。
 規則が辿らないもの: アプリの `Safe::service` の経路（owner のスレッドか IRQ）と、hook が inline された終了の処理（`finish`、panic、fault）。いまの release の像では hook はすべて inline され、終了の処理の配置は調べていない。
-`lab/safe-outputs/static_check.py`（CI の lab と example の行だけ）は同じ規則の別の実装で、lab の計測の配置も調べる。2 つの一致は、保存した 3 つの像と両方の試験の例で確かめたもので、すべての入力での一致ではない。
+`lab/safe-outputs/static_check.py`（CI の lab と example の行だけ）は同じ規則の別の実装で、lab の計測の配置も調べる。ただし規則 1 のベクタの語は読まず、handler を名前で見つける。2 つの一致は、保存した 3 つの像と両方の試験の例で確かめたもので、すべての入力での一致ではない。
 opt-level は方針として release の `"s"` だけを扱い、`"z"` は扱わない。根拠（STATIC、lab/safe-outputs を `"z"` で作った像）: gate の補助関数（`audit` の closure、`CoreState::word`）が
 inline されず常駐部の外に出て `cargo rp1 check` が拒否し、`__rp1_safety_end` は `.rodata` の表を読む（規則 5 に反する）。
 fault 経路の hook は rp1-rt の `finish`（常駐部の外）に inline される。

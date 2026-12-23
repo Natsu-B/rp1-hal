@@ -179,7 +179,10 @@ fn stack(base: &str, args: &str) -> Stack {
         .is_some_and(|(_, rest)| rest.starts_with(['!', ',']));
     if first(args).and_then(register) == Some(SP) && !reads
         || written_back
-        || base == "msr" && args.to_ascii_uppercase().contains("SP")
+        || base == "msr"
+            && ["SP", "CONTROL"]
+                .iter()
+                .any(|r| args.to_ascii_uppercase().contains(r))
     {
         return Stack::Unknown;
     }
@@ -199,7 +202,12 @@ pub(super) fn check(data: &Data<'_>, function: &Function, body: &[Line<'_>]) -> 
         } else if !matches!(line.op, ".word" | ".short" | ".byte") {
             errors.push((line.at, format!("{} cannot be read", line.text())));
         }
-        if line.args.contains([';', '^']) || line.args.contains('{') && list(line.args).is_none() {
+        let unread = line.args.contains([';', '^'])
+            || line.args.contains('{') && list(line.args).is_none()
+            || matches!(line.base, "mov" | "movs" | "movw" | "movt")
+                && line.args.contains(", #")
+                && line.immediate().is_none();
+        if unread {
             errors.push((line.at, format!("{} cannot be read", line.text())));
         }
     }
@@ -257,6 +265,9 @@ fn flow_errors(
         if line.is_indirect() {
             errors.push((line.at, format!("indirect branch {}", line.text())));
         }
+        if matches!(line.base, "svc" | "bkpt" | "udf") {
+            errors.push((line.at, format!("{} raises an exception", line.text())));
+        }
         if let Some(target) = super::target(line.args).filter(|_| line.is_direct())
             && (function.start..function.end).contains(&target)
             && !starts.contains(&target)
@@ -289,29 +300,46 @@ fn flow_errors(
 }
 
 /// Rule 3, the returns: the function returns, and tail calls, with the lr it was entered with.
-/// It may leave lr and sp alone. Otherwise
-/// - every instruction that lowers sp is in the prologue: before any branch, call or branch
-///   target, the first one a save of lr;
-/// - before each exit the instructions that raise sp, in one straight line, undo the whole
-///   frame, and the last one loads pc (the exit) or lr (directly before it);
-/// - no store to `[sp, #n]` overlaps the saved lr. Stores through other registers are not
-///   followed.
+/// It may leave lr and sp alone. Otherwise every change of sp is in the [`prologue`] or undoes
+/// it before an exit ([`exits`]). In every function the [`stores`] through sp stay in the frame.
 fn frame_errors(function: &Function, body: &[Line<'_>], targets: &BTreeSet<u32>) -> Vec<Error> {
     let unknown: Vec<Error> = body
         .iter()
         .filter(|line| line.stack == Stack::Unknown)
         .map(|line| {
-            (
-                line.at,
-                format!("{} changes sp in an unknown way", line.text()),
-            )
+            let why = format!("{} changes sp in an unknown way", line.text());
+            (line.at, why)
         })
         .collect();
     if !unknown.is_empty() {
         return unknown;
     }
-    let mut errors = Vec::new();
-    let on_stack = |line: &Line<'_>| line.args.contains("[sp") || line.args.starts_with("sp,");
+    let frame = match prologue(body, targets) {
+        Ok(frame) => frame,
+        Err(error) => return vec![error],
+    };
+    let mut errors = stores(body, &frame);
+    errors.extend(exits(function, body, targets, &frame));
+    errors
+}
+
+/// What the prologue leaves on the stack.
+struct Frame {
+    size: u32,
+    /// Whether the top word of the frame is the saved lr.
+    saves_lr: bool,
+    /// The number of lines up to the end of the prologue.
+    lines: usize,
+}
+
+/// Whether an instruction names memory at sp.
+fn on_stack(line: &Line<'_>) -> bool {
+    line.args.contains("[sp") || line.args.starts_with("sp,")
+}
+
+/// The frame: every instruction that lowers sp comes before any branch, call or branch target,
+/// and only the first one saves lr. No other instruction up to the last one uses lr or the stack.
+fn prologue(body: &[Line<'_>], targets: &BTreeSet<u32>) -> Result<Frame, Error> {
     let lowers: Vec<(usize, u32, u16)> = body
         .iter()
         .enumerate()
@@ -320,42 +348,63 @@ fn frame_errors(function: &Function, body: &[Line<'_>], targets: &BTreeSet<u32>)
             _ => None,
         })
         .collect();
-    let size: u32 = lowers.iter().map(|&(_, bytes, _)| bytes).sum();
-    let saves_lr = lowers.first().is_some_and(|&(.., saved)| saved & LR != 0);
-    if let (Some(&(first, ..)), Some(&(last, ..))) = (lowers.first(), lowers.last()) {
-        let prologue = body[..=last].iter().enumerate().all(|(n, line)| {
-            let lowers_sp = line.stack != Stack::Keeps;
-            !targets.contains(&line.at)
-                && !line.transfers()
-                && !(lowers_sp && line.condition.is_some())
-                && (n == first || line.names & LR == 0)
-                && (n == last || lowers_sp || !line.args.contains("[sp"))
+    let (Some(&(first, _, saved)), Some(&(last, ..))) = (lowers.first(), lowers.last()) else {
+        return Ok(Frame {
+            size: 0,
+            saves_lr: false,
+            lines: 0,
         });
-        let saved =
-            |&(n, _, saved): &(usize, u32, u16)| saved & PC == 0 && (n == first || saved & LR == 0);
-        if !prologue || !lowers.iter().all(saved) {
-            return vec![(
-                body[last].at,
-                format!(
-                    "{} lowers sp outside a prologue that saves lr first",
-                    body[last].text()
-                ),
-            )];
-        }
-        if saves_lr {
-            for line in &body[last + 1..] {
-                if line.base.starts_with("st")
-                    && on_stack(line)
-                    && !store_offset(line).is_some_and(|k| k.end <= size - 4 || k.start >= size)
-                {
-                    errors.push((
-                        line.at,
-                        format!("{} may overwrite the saved lr", line.text()),
-                    ));
-                }
-            }
-        }
+    };
+    let shape = body[..=last].iter().enumerate().all(|(n, line)| {
+        let moves_sp = line.stack != Stack::Keeps;
+        !targets.contains(&line.at)
+            && !line.transfers()
+            && !(moves_sp && line.condition.is_some())
+            && (n == first || line.names & LR == 0)
+            && (moves_sp || !on_stack(line))
+    });
+    if !shape || lowers.iter().any(|&(.., saved)| saved & PC != 0) {
+        let why = format!(
+            "{} lowers sp outside a prologue that saves lr first",
+            body[last].text()
+        );
+        return Err((body[last].at, why));
     }
+    Ok(Frame {
+        size: lowers.iter().map(|&(_, bytes, _)| bytes).sum(),
+        saves_lr: saved & LR != 0,
+        lines: last + 1,
+    })
+}
+
+/// A store through sp stays in the function's frame, below the saved lr: above the frame are
+/// the caller's, and in a handler the exception's return address. Stores through other
+/// registers are not followed.
+fn stores(body: &[Line<'_>], frame: &Frame) -> Vec<Error> {
+    let end = frame.size - if frame.saves_lr { 4 } else { 0 };
+    body[frame.lines..]
+        .iter()
+        .filter(|line| line.base.starts_with("st") && on_stack(line))
+        .filter(|line| store_offset(line).is_none_or(|bytes| bytes.end > end))
+        .map(|line| {
+            let why = format!(
+                "{} may overwrite the saved lr or the caller's stack",
+                line.text()
+            );
+            (line.at, why)
+        })
+        .collect()
+}
+
+/// Before each exit the instructions that raise sp, in one straight line, undo the whole frame,
+/// and the last one loads pc (the exit) or lr (directly before it). Nothing else raises sp.
+fn exits(
+    function: &Function,
+    body: &[Line<'_>],
+    targets: &BTreeSet<u32>,
+    frame: &Frame,
+) -> Vec<Error> {
+    let mut errors = Vec::new();
     let touches_lr = body
         .iter()
         .any(|line| matches!(line.base, "bl" | "blx") || line.names & LR != 0 && line.base != "bx");
@@ -367,13 +416,13 @@ fn frame_errors(function: &Function, body: &[Line<'_>], targets: &BTreeSet<u32>)
             && super::target(line.args)
                 .is_some_and(|t| !(function.start..function.end).contains(&t));
         let returns = line.base == "bx" && line.names == LR;
-        if !(pops || leaves || returns) || lowers.is_empty() && !touches_lr && !pops {
+        if !(pops || leaves || returns) {
             continue;
         }
         let (mut undone, mut restored) = (0, 0);
         let mut k = if pops { n + 1 } else { n };
         let mut straight = pops || !targets.contains(&line.at);
-        while undone < size && straight && k > 0 {
+        while undone < frame.size && straight && k > 0 {
             k -= 1;
             let before = &body[k];
             if let Stack::Raises(bytes, registers) = before.stack {
@@ -392,23 +441,19 @@ fn frame_errors(function: &Function, body: &[Line<'_>], targets: &BTreeSet<u32>)
             straight = !targets.contains(&before.at);
         }
         let lr = if pops { PC } else { LR };
-        let returns_lr = saves_lr && restored & lr != 0 || !pops && !touches_lr;
-        if undone != size || lowers.is_empty() || !returns_lr {
-            errors.push((
-                line.at,
-                format!(
-                    "{} leaves without restoring the saved lr and sp",
-                    line.text()
-                ),
-            ));
+        let returns_lr = frame.saves_lr && restored & lr != 0 || !pops && !touches_lr;
+        if undone != frame.size || !returns_lr {
+            let why = format!(
+                "{} leaves without restoring the saved lr and sp",
+                line.text()
+            );
+            errors.push((line.at, why));
         }
     }
     for (n, line) in body.iter().enumerate() {
         if matches!(line.stack, Stack::Raises(..)) && !undone_by_exit.contains(&n) {
-            errors.push((
-                line.at,
-                format!("{} raises sp away from an exit", line.text()),
-            ));
+            let why = format!("{} raises sp away from an exit", line.text());
+            errors.push((line.at, why));
         }
     }
     errors

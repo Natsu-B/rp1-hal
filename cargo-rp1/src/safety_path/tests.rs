@@ -355,11 +355,19 @@ fn a_function_returns_with_the_lr_it_was_entered_with() {
         0x02,
         "push {lr} lowers sp outside a prologue",
     );
-    // The saved word overwritten, and sp changed in a way the check does not read.
+    // The saved word or the caller's stack overwritten.
+    let overwrites = |insn: &str| {
+        format!(
+            "{} may overwrite the saved lr or the caller's stack",
+            insn.replace('\t', " ")
+        )
+    };
     for store in [
         "str\tr0, [sp, #12]",
         "strd\tr0, r1, [sp, #8]",
         "str.w\tr0, [sp, r1]",
+        "str\tr0, [sp, #16]",
+        "stmia.w\tsp, {r0, r1}",
     ] {
         refused(
             &[
@@ -370,13 +378,52 @@ fn a_function_returns_with_the_lr_it_was_entered_with() {
                 (0x0a, "pop\t{r4, pc}"),
             ],
             0x04,
-            &format!("{} may overwrite the saved lr", store.replace('\t', " ")),
+            &overwrites(store),
         );
     }
+    // Without a frame, in one without lr, and between two parts of the prologue.
+    let store = "str\tr0, [sp, #24]";
+    refused(&[(0x00, store), (0x02, "bx\tlr")], 0x00, &overwrites(store));
+    for (store, ok) in [("str\tr0, [sp, #4]", true), ("str\tr0, [sp, #8]", false)] {
+        let body = [
+            (0x00, "sub\tsp, #8"),
+            (0x02, store),
+            (0x04, "add\tsp, #8"),
+            (0x06, "bx\tlr"),
+        ];
+        if ok {
+            accepted(&body);
+        } else {
+            refused(&body, 0x02, &overwrites(store));
+        }
+    }
+    refused(
+        &[
+            (0x00, "push\t{r4, lr}"),
+            (0x02, "stmia.w\tsp, {r0, r1}"),
+            (0x06, "sub\tsp, #8"),
+            (0x08, "add\tsp, #8"),
+            (0x0a, "pop\t{r4, pc}"),
+        ],
+        0x06,
+        "sub sp, #8 lowers sp outside a prologue",
+    );
+    // sp raised on a way that does not leave.
+    refused(
+        &[
+            (0x00, "push\t{r4, lr}"),
+            (0x02, "add\tsp, #8"),
+            (0x04, "b.n\t10000004 <x>"),
+        ],
+        0x02,
+        "add sp, #8 raises sp away from an exit",
+    );
+    // sp changed in a way the check does not read.
     for change in [
         "mov\tsp, r7",
         "sub.w\tsp, r7, #8",
         "msr\tMSP, r0",
+        "msr\tCONTROL, r0",
         "ldr\tr0, [sp, #8]!",
     ] {
         refused(
@@ -384,6 +431,14 @@ fn a_function_returns_with_the_lr_it_was_entered_with() {
             0x00,
             &format!("{} changes sp in an unknown way", change.replace('\t', " ")),
         );
+    }
+}
+
+#[test]
+fn an_exception_instruction_is_refused() {
+    for insn in ["svc\t0", "bkpt\t0x0000", "udf\t#254"] {
+        let want = format!("{} raises an exception", insn.replace('\t', " "));
+        refused(&[(0, insn), (2, "bx\tlr")], 0, &want);
     }
 }
 
@@ -427,6 +482,8 @@ fn a_listing_in_another_format_is_refused() {
         "blx\tr3 ; comment",
         "ldmia.w\tr4!, {r0, unknown, r3}",
         "movt\tr1, #8192 ; 0x2000",
+        "mov.w\tr0, #0x20005000",
+        "mcr\t15, 0, r0, cr7, cr5, 0",
     ] {
         let e = monitor(&[(0, line), (4, "bx\tlr")]);
         assert!(
@@ -830,10 +887,14 @@ fn a_thunk_is_checked_and_followed() {
         e.contains("__rp1_p0_SysTick -> __Thumbv7ABSLongThunk_gate -> far"),
         "{e}"
     );
-    // Anything else under a thunk's name.
-    let odd = text.replace("bx\tip", "bx\tr0");
-    let e = error(&image(&f, &odd));
-    assert!(e.contains("is not a movw/movt/bx ip thunk"), "{e}");
+    // Anything else under a thunk's name, and a jump to an even address.
+    for odd in [
+        text.replace("bx\tip", "bx\tr0"),
+        text.replace("#257\t@ 0x101", "#256\t@ 0x100"),
+    ] {
+        let e = error(&image(&f, &odd));
+        assert!(e.contains("is not a movw/movt/bx ip thunk"), "{e}");
+    }
 }
 
 /// A thunk is entered at its start only, and a sized symbol over the same bytes is refused: it
