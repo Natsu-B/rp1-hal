@@ -47,6 +47,21 @@ const SHARED: &str = "cc -std=c11 -Wall -Wextra -Werror -Irp1-capi/include \
                       rp1-capi/examples/ping.c -Ltarget/release -lrp1 -o ping";
 
 #[test]
+fn every_symbol_has_its_published_type_and_value() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, command) in [("static", STATIC), ("shared", SHARED)] {
+        let program = dir.path().join(name);
+        build(&command.replace("examples/ping.c", "tests/abi.c"), &program);
+        let output = run(&program);
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn the_documented_commands_build_the_example() {
     let page = std::fs::read_to_string(root().join("docs/c-client.md")).unwrap();
     let page = page.replace("\\\n", " ");
