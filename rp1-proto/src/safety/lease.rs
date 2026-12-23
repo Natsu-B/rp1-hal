@@ -284,8 +284,11 @@ impl Watcher {
         } else {
             None
         };
-        match self.state {
-            State::Off => self.publish_state(io, State::Blocked),
+        let block_reason = match self.state {
+            State::Off => {
+                self.publish_state(io, State::Blocked);
+                None
+            }
             State::Blocked => {
                 // An offer knows every trip so far, and none came during the last period.
                 let steady = latches == seen || mutant!(OfferUnsteady);
@@ -296,13 +299,15 @@ impl Watcher {
                 if conditions && steady && spaced {
                     self.offer(io, latches, now);
                 }
+                None
             }
-            State::Idle => {
+            State::Idle => 'arm: {
                 if let Some(reason) = broken {
                     if mutant!(IdleReoffer) && reason == Reason::Latch {
-                        return self.offer(io, latches, now);
+                        self.offer(io, latches, now);
+                        break 'arm None;
                     }
-                    return self.block(io, reason, now);
+                    break 'arm Some(reason);
                 }
                 let request = if timing.lease == 0 {
                     LeaseWord {
@@ -313,7 +318,7 @@ impl Watcher {
                     LeaseWord::from_word(io.lease())
                 };
                 if request == LeaseWord::cancel(self.arm) {
-                    return self.block(io, Reason::Disarm, now);
+                    break 'arm Some(Reason::Disarm);
                 }
                 // Only a word written after the offer names it.
                 if request.feed != 0 && (request.arm == self.arm || mutant!(AnyArmRequests)) {
@@ -323,20 +328,21 @@ impl Watcher {
                     self.last_feed = now;
                     self.publish_state(io, State::Preparing);
                 }
+                None
             }
-            State::Preparing => {
+            State::Preparing => 'arm: {
                 if let Some(reason) = broken {
-                    return self.block(io, reason, now);
+                    break 'arm Some(reason);
                 }
                 if let Err(reason) = self.check_lease(timing, io, now) {
-                    return self.block(io, reason, now);
+                    break 'arm Some(reason);
                 }
                 if now.wrapping_sub(self.started_at) > timing.prepare {
-                    return self.block(io, Reason::PrepareTimeout, now);
+                    break 'arm Some(Reason::PrepareTimeout);
                 }
                 if io.prepared() == self.arm {
                     if !io.release(self.arm, self.acked) {
-                        return self.block(io, Reason::Latch, now);
+                        break 'arm Some(Reason::Latch);
                     }
                     // `last_feed` stays: a Linux that died while the owner prepared gets no
                     // more than L from its last feed.
@@ -345,27 +351,32 @@ impl Watcher {
                     }
                     self.publish_state(io, State::Armed);
                 }
+                None
             }
-            State::Armed => {
+            State::Armed => 'arm: {
                 // The deadline, the latches and conditions, then `LEASE`.
                 if mutant!(FeedBeforeDeadline)
                     && let Err(reason) = self.leased_feed(timing, io, now)
                 {
-                    return self.block(io, reason, now);
+                    break 'arm Some(reason);
                 }
                 if let Err(reason) = self.check_deadline(timing, now) {
-                    return self.block(io, reason, now);
+                    break 'arm Some(reason);
                 }
                 if let Some(reason) = broken {
-                    return self.block(io, reason, now);
+                    break 'arm Some(reason);
                 }
                 if !mutant!(FeedBeforeDeadline)
                     && let Err(reason) = self.leased_feed(timing, io, now)
                 {
-                    self.block(io, reason, now);
+                    break 'arm Some(reason);
                 }
+                None
             }
-            State::Exhausted => {}
+            State::Exhausted => None,
+        };
+        if let Some(reason) = block_reason {
+            self.block(io, reason, now);
         }
     }
 
