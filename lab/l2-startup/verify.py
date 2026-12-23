@@ -25,9 +25,6 @@ from labverify import clean, fields, require, strip_printk  # noqa: E402
 
 # The timeout of every client here.
 DEADLINE_US = 10_000_000
-# `l2-startup join` normally returns within this after its deadline. A later return can be the
-# scheduler's doing, so it decides nothing.
-LATE_US = 1_000_000
 # Per vector owner: the client's mode, the bad request (tag, bit 15, required caps) and the
 # request that the normal client posts.
 H1 = {"0": ("poll", "0x52518003", "0x5251000b"), "1": ("wake", "0x52518007", "0x5251000f")}
@@ -36,9 +33,9 @@ H5 = [
     ("4", "2", "Restarted", "Restarted"),
     ("4", "4", "TakeoverUnproven", "Restarted"),
 ]
-# A client rings for a posted request within its first poll steps. RP1 then only sets up its
-# window, so a later Ready can be another event's doing and decides nothing.
-POSTED_US = 1_000_000
+# The next client posts and rings within its first poll steps. RP1 then only sets up its window,
+# so a later Ready can be another event's doing and decides nothing.
+TAKEOVER_US = 1_000_000
 # The two directions of row attach, in the order of the run, and the wait that shows RP1 asleep.
 ATTACH_SIDES = ("tx", "credit")
 QUIET_US = 3_000_000
@@ -164,18 +161,22 @@ def h5(console_path):
     return f"steps={len(H5)} generation={held_generation} claim=final-words,latched-doorbell"
 
 
+def taken_over(join, request):
+    """The next client took the start over: DIRTY, then its own request, Ready and CLEAN."""
+    result = generation(join["result"])
+    expect(join, "JOIN", owner_before="1", deadline_us=str(DEADLINE_US), requests=request,
+           owners="0x3", owner_after="2", request=request, status="1")
+    elapsed = int(join["elapsed_us"])
+    require(elapsed <= TAKEOVER_US, f"Ready after {elapsed} us", Undecided)
+    return f"generation={result} elapsed_us={elapsed} request={request}"
+
+
 def killed(console_path):
     body = console(console_path)
     require(not markers(body, "PING_STARTUP", "PING_READY"), "the link was started in this boot")
     dead, join = sequence(body, "KILLED_STARTER", "JOIN")
     expect(dead, "KILLED_STARTER", owner="1", request="0x0", status="0")
-    expect(join, "JOIN", owner_before="1", result="TakeoverUnproven", deadline_us=str(DEADLINE_US),
-           requests="0x0", owners="0x1", owner_after="1", request="0x0", status="0")
-    elapsed = int(join["elapsed_us"])
-    require(elapsed >= DEADLINE_US, f"returned {DEADLINE_US - elapsed} us before the deadline")
-    require(elapsed <= DEADLINE_US + LATE_US, f"returned {elapsed - DEADLINE_US} us after the deadline",
-            Undecided)
-    return f"elapsed_us={elapsed} claim=sampled samples={join['samples']} max_gap_us={join['max_gap_us']}"
+    return taken_over(join, H1["0"][2])
 
 
 def posted(console_path):
@@ -187,12 +188,7 @@ def posted(console_path):
     expect(dead, "KILLED_STARTER", owner="1", status="0")
     expect(quiet, "POSTED_QUIET", request=request, status="0")
     require(int(quiet["quiet_us"]) >= QUIET_US, f"quiet_us={quiet['quiet_us']}")
-    result = generation(join["result"])
-    expect(join, "JOIN", owner_before="1", deadline_us=str(DEADLINE_US), requests=request,
-           owners="0x1", owner_after="1", request=request, status="1")
-    elapsed = int(join["elapsed_us"])
-    require(elapsed <= POSTED_US, f"Ready after {elapsed} us", Undecided)
-    return f"generation={result} elapsed_us={elapsed} request={request}"
+    return taken_over(join, request)
 
 
 def attach(console_path):

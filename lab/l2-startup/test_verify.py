@@ -39,13 +39,17 @@ H5_CONSOLE = (ready() + "H5_START generation=2 changed=0\n"
               "H5_HELD epoch=4 boot=4 " + HELD + H5_STATUS)
 
 KILLED = ("KILLED_STARTER owner=1 request=0x0 status=0\nKilled\n"
-          "JOIN owner_before=1 result=TakeoverUnproven deadline_us=10000000 elapsed_us=10000214 requests=0x0 "
-          "owners=0x1 samples=4100000 max_gap_us=61 owner_after=1 request=0x0 status=0\n")
+          "JOIN owner_before=1 result=Ok(2) deadline_us=10000000 elapsed_us=2310 requests=0x5251000b "
+          "owners=0x3 samples=900 max_gap_us=61 owner_after=2 request=0x5251000b status=1\n")
+# The same row with a client that never posts after a dead starter.
+KILLED_CONTROL = ("KILLED_STARTER owner=1 request=0x0 status=0\nKilled\n"
+                  "JOIN owner_before=1 result=TakeoverUnproven deadline_us=10000000 elapsed_us=10000214 "
+                  "requests=0x0 owners=0x1 samples=4100000 max_gap_us=61 owner_after=1 request=0x0 status=0\n")
 
 POSTED = ("KILLED_STARTER owner=1 request=0x5251000b status=0\nKilled\n"
           "POSTED_QUIET quiet_us=3000410 request=0x5251000b status=0\n"
           "JOIN owner_before=1 result=Ok(2) deadline_us=10000000 elapsed_us=2210 requests=0x5251000b "
-          "owners=0x1 samples=900 max_gap_us=61 owner_after=1 request=0x5251000b status=1\n")
+          "owners=0x3 samples=900 max_gap_us=61 owner_after=2 request=0x5251000b status=1\n")
 
 ATTACH = (ready("wake") +
           "ATTACH_DEAD side=tx ticket=5 seq=5 ack=3 used=0\nKilled\n"
@@ -193,29 +197,33 @@ class Rows(unittest.TestCase):
 
     def test_killed(self):
         self.passes("killed", KILLED)
+        self.rejects("start result TakeoverUnproven", "killed", KILLED_CONTROL)
         for old, new, reason in [
-            ("elapsed_us=10000214", "elapsed_us=9999999", "1 us before the deadline"),
-            ("deadline_us=10000000 elapsed_us=10000214", "deadline_us=1000000 elapsed_us=1000214",
-             "deadline_us=1000000"),
-            ("TakeoverUnproven", "Timeout", "result=Timeout"),
-            ("requests=0x0", "requests=0x5251000b", "requests=0x5251000b"),
-            ("requests=0x0", "requests=0x5251000b requests=0x0", "JOIN repeats a field"),
-            ("owners=0x1", "owners=0x3", "owners=0x3"),
-            ("owner_after=1", "owner_after=2", "owner_after=2"),
+            ("Ok(2)", "Timeout", "start result Timeout"),
+            ("Ok(2)", "Ok(3)", "start result Ok(3)"),
+            ("deadline_us=10000000", "deadline_us=1000000", "deadline_us=1000000"),
+            ("requests=0x5251000b", "requests=0x0", "requests=0x0"),
+            ("requests=0x5251000b", "requests=0x0 requests=0x5251000b", "JOIN repeats a field"),
+            ("owners=0x3", "owners=0x1", "owners=0x1"),
+            ("owner_after=2", "owner_after=1", "owner_after=1"),
             ("owner_before=1", "owner_before=2", "owner_before=2"),
+            ("owner=1 request=0x0", "owner=1 request=0x5251000b", "KILLED_STARTER request=0x5251000b"),
+            ("status=1", "status=0", "JOIN status=0"),
             ("KILLED_STARTER owner=1 request=0x0 status=0\n", "", "expected the lines"),
             ("Killed\n", ready(), "started in this boot"),
         ]:
             with self.subTest(new=new):
                 self.rejects(reason, "killed", self.change(KILLED, old, new))
-        late = self.change(KILLED, "elapsed_us=10000214", "elapsed_us=11000001")
-        self.rejects("after the deadline", "killed", late, code=2)
+        late = self.change(KILLED, "elapsed_us=2310", "elapsed_us=1000001")
+        self.rejects("Ready after 1000001 us", "killed", late, code=2)
 
     def test_posted(self):
         self.passes("posted", POSTED)
         # What a client that does not ring for a posted request gives.
         control = self.change(POSTED, "result=Ok(2)", "result=TakeoverUnproven")
         control = self.change(control, "elapsed_us=2210", "elapsed_us=10000214")
+        control = self.change(control, "owners=0x3", "owners=0x1")
+        control = self.change(control, "owner_after=2", "owner_after=1")
         self.rejects("start result TakeoverUnproven", "posted", self.change(control, "status=1", "status=0"))
         for old, new, reason in [
             ("owner=1 request=0x5251000b", "owner=1 request=0x0", "KILLED_STARTER request=0x0"),
@@ -223,8 +231,9 @@ class Rows(unittest.TestCase):
             ("quiet_us=3000410", "quiet_us=2999999", "quiet_us=2999999"),
             ("410 request=0x5251000b", "410 request=0x5251000f", "POSTED_QUIET request=0x5251000f"),
             ("requests=0x5251000b", "requests=0x5251000f", "requests=0x5251000f"),
-            ("owners=0x1", "owners=0x3", "owners=0x3"),
-            ("owner_after=1", "owner_after=2", "owner_after=2"),
+            # A client that rings for the old request without taking the start over.
+            ("owners=0x3", "owners=0x1", "owners=0x1"),
+            ("owner_after=2", "owner_after=1", "owner_after=1"),
             ("Killed\n", ready(), "started in this boot"),
         ]:
             with self.subTest(new=new):
@@ -265,7 +274,6 @@ class Rows(unittest.TestCase):
 
     def test_the_pass_line_names_weaker_evidence(self):
         self.assertIn("claim=final-words,latched-doorbell", self.verdict("h5", H5_CONSOLE)[1])
-        self.assertIn("claim=sampled samples=4100000 max_gap_us=61", self.verdict("killed", KILLED)[1])
 
 
 if __name__ == "__main__":
