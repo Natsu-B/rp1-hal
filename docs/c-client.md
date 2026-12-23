@@ -42,6 +42,34 @@ aarch64-linux-gnu-gcc -static -std=c11 -Wall -Wextra -Werror -Irp1-capi/include 
   rp1-capi/examples/ping.c target/aarch64-unknown-linux-gnu/release/librp1.a -o ping
 ```
 
+## Generate message declarations
+
+**STATIC.** In a workspace with the [shared message package](declaration-and-note.md)
+`msgs`, use the same public `Types` list as the firmware build script. Run the command with
+the firmware's schema features, including `--no-default-features` and `--features <names>`
+when needed. The command builds the library for the host and runs a helper linked to it.
+
+```sh
+cargo rp1 c-header --types msgs > messages.h
+```
+
+Include `messages.h` with `rp1.h` on the include path. Compile as C11 on a little-endian
+target with 8-bit bytes, fixed-width integers and IEEE binary32 and binary64. The header
+checks scalar widths, array and struct sizes and each member offset, including nested structs.
+Tuple members are named `field_0`, `field_1` and so on.
+
+For the example's `Target`, the header defines the C type `Target`, the constant
+`RP1_TYPE_ID_TARGET` (`0xe2e69b610c850d35`) and the descriptor `target_type` of type
+`const rp1_type_t`. A qualified key such as `msgs::Ack` gives `Ack`, `RP1_TYPE_ID_ACK`
+and `ack_type`. Use distinct ASCII C identifiers for keys after removing qualifiers.
+Avoid keywords, reserved names, standard header macros and the `rp1_` and `RP1_` prefixes
+in keys and field names. Keys that differ only in case collide after conversion.
+The [wire name and layout](protocol.md#6-型) determine the ID independently of the key.
+
+The generated file describes the schema. The installed library still accepts only
+`uint32_t` in both directions. For the example's `Ack` alias, `&ack_type` supplies a
+word descriptor. A struct descriptor such as `&target_type` is unsupported.
+
 ## Run
 
 [ping.c](../rp1-capi/examples/ping.c) calls the `ping` RPC of the

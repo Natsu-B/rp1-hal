@@ -2,6 +2,10 @@
 
 STATIC
 
+- **STATIC.** `cargo rp1 c-header --types msgs` writes a [C11 header](c-client.md#generate-message-declarations)
+  from the shared `msgs::Types` list. It includes layout checks, type IDs and `rp1_type_t`
+  descriptors. The C ABI is unchanged. RPC still requires `uint32_t` requests and replies.
+
 - **STATIC.** `rp1_build::configure_messages::<msgs::Types>()` registers a shared message list.
   Alternate manifests accept the result of `message_types`. Existing manual entry points remain available.
   `rp1_build::messages!` is `rp1_proto::messages!`: a build script that lists only scalars and arrays needs no

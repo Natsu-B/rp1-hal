@@ -168,6 +168,9 @@ rp1_proto::messages!(pub Types = [Target, "msgs::Ack" => Ack]);
 `build.rs` の `main` で `rp1_build::configure_messages::<msgs::Types>().unwrap();` を呼ぶ。
 宣言の `message = "Target"` はファームのルートで `pub use msgs::Target;` とする。
 `reply = "msgs::Ack"` のような修飾名には上のようにキーを明記できる。
+同じ feature で `cargo rp1 c-header --types msgs > messages.h` を実行すると、
+このリストから [C11 の宣言と型 ID](c-client.md#generate-message-declarations) を生成できる。
+C の型名はキーの末尾（`Target`、`Ack`）。C の RPC で使えるのは引き続き両方向とも `u32` の場合だけ。
 キーは NOTE にそのまま残る。キーと [型 ID の計算に使う名前](protocol.md#6-型) は独立。
 名前のない struct は従来の `configure_with_types` で使える。別の宣言ファイルを使うときは
 `rp1_build::message_types::<msgs::Types>()?` の結果を `configure_with_manifest` に渡す。

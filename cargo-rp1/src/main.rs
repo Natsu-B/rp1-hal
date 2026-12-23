@@ -1,3 +1,5 @@
+mod c_header;
+
 use cargo_rp1::memory::{DSRAM_BYTES, IMAGE_BYTES, ISRAM_BYTES};
 use std::path::{Path, PathBuf};
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -8,8 +10,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     const USAGE: &str = "usage: cargo rp1 check <firmware.elf> [--dtb <base.dtb> [--allow-boot-disable]] [--require-link-wake] [--require-note-version <n>] [--require-source <commit>] [--hot-exits <n>] [--hot-indirect <n>] [--hot-candidates <n>] [--handlers-outside-isram <n>] [--budget <budgets.toml> <name>]\n       \
         cargo rp1 bundle <firmware.elf> --kernel <Image[.gz]> [--initramfs <file>] \
         [--loader <rp1boot.img>] [--cmdline <args>] [--config-extra <line>]... --out <dir>\n       \
+        cargo rp1 c-header --types <package> [--features <features>] [--no-default-features]\n       \
         cargo rp1 isram-plan <firmware.elf> [--out <plan.x>]\n       \
         cargo rp1 build <cargo build arguments> (two-stage link with automatic ISRAM placement)";
+    if args.first().is_some_and(|s| s == "c-header") {
+        return c_header::run(&args[1..]).map_err(|e| format!("{e}\n{USAGE}").into());
+    }
     if args.first().is_some_and(|s| s == "isram-plan") {
         return isram_plan(&args[1..]).map_err(|e| format!("{e}\n{USAGE}").into());
     }

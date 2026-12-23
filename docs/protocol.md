@@ -729,6 +729,8 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
   `#[message(name = "acme.Target.v1")]` の名前は空でない UTF-8 そのもの（大文字小文字を区別、正規化も終端 NUL の追加もしない）。
   省略時は従来の `module_path!()::型名`。移動前の完全なパスを入れ子も含めて明記すれば従来の ID を保てる。
   フィールド名は計算に入らない。同じ型同士の入れ替えや単位の変更など意味が変わるときは名前の版を上げ、両端を更新する。
+- STATIC: [C11 ヘッダ](c-client.md#generate-message-declarations) の型 ID は Rust と同じ定数。
+  C 側の試験は別に実装した H と mix、`sizeof`、`offsetof` で再計算し、固定値と照合する。
 - エンディアンは両側リトルエンディアン（固定）。
 
 ## 7. エラー
