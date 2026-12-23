@@ -207,3 +207,5 @@ pub mod lab {
         START + (x - 0x20)
     }
 }
+
+pub mod messages;

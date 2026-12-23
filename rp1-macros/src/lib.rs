@@ -8,7 +8,7 @@ fn error(message: &str) -> TokenStream {
         .into()
 }
 
-#[proc_macro_derive(Message)]
+#[proc_macro_derive(Message, attributes(message))]
 pub fn message(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     if !input.generics.params.is_empty() {
@@ -37,14 +37,61 @@ pub fn message(input: TokenStream) -> TokenStream {
             .collect(),
         Fields::Unit => return error("Message must not be empty"),
     };
+    let mut wire_name = None;
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("message")) {
+        let result = attr.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("name") || wire_name.is_some() {
+                return Err(meta.error("expected a single message name"));
+            }
+            let value: syn::LitStr = meta.value()?.parse()?;
+            if value.value().is_empty() {
+                return Err(meta.error("message name must not be empty"));
+            }
+            wire_name = Some(value);
+            Ok(())
+        });
+        if let Err(e) = result {
+            return e.into_compile_error().into();
+        }
+        if wire_name.is_none() {
+            return error("expected a message name");
+        }
+    }
+    let seed = match &wire_name {
+        Some(literal) => quote!(#literal),
+        None => quote!(::core::concat!(
+            ::core::module_path!(),
+            "::",
+            ::core::stringify!(#name)
+        )),
+    };
+    let export = wire_name.map(|literal| {
+        let labels = fields.iter().map(|field| match field {
+            syn::Member::Named(id) => id.unraw().to_string(),
+            syn::Member::Unnamed(index) => format!("field_{}", index.index),
+        });
+        quote! {
+            impl ::rp1_proto::messages::Export for #name {
+                const LAYOUT: ::rp1_proto::messages::Layout = ::rp1_proto::messages::Layout::Struct {
+                    name: #literal,
+                    fields: &[#(::rp1_proto::messages::Field {
+                        name: #labels,
+                        offset: ::core::mem::offset_of!(Self, #fields),
+                        ty: &::rp1_proto::messages::Descriptor::of::<#types>(),
+                    }),*],
+                };
+            }
+        }
+    });
     quote! {
+        #export
         const _: () = {
             ::core::assert!(::core::mem::size_of::<#name>() > 0, "Message must not be empty");
             ::core::assert!(::core::mem::size_of::<#name>() == 0 #( + ::core::mem::size_of::<#types>() )*, "Message must have no padding");
         };
         unsafe impl ::rp1_proto::Message for #name {
             const TYPE_ID: u64 = {
-                let mut h = ::rp1_proto::hash(::core::concat!(::core::module_path!(), "::", ::core::stringify!(#name)).as_bytes());
+                let mut h = ::rp1_proto::hash(#seed.as_bytes());
                 h ^= ::core::mem::size_of::<Self>() as u64;
                 #( h = h.wrapping_mul(0x100_0000_01b3) ^ <#types as ::rp1_proto::Message>::TYPE_ID;
                    h = h.wrapping_mul(0x100_0000_01b3) ^ ::core::mem::offset_of!(Self, #fields) as u64; )*

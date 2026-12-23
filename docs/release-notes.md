@@ -2,6 +2,11 @@
 
 STATIC
 
+- **STATIC.** `#[derive(rp1_proto::Message)]` accepts `#[message(name = "acme.Target.v1")]`.
+  The name replaces the Rust path in the type ID. Existing derives keep their IDs.
+  `rp1_proto::messages!` lists scalars, arrays and recursively named structs for export.
+  See [protocol.md §6](protocol.md#6-型) for the algorithm and migration rules.
+
 - **STATIC.** `cargo rp1 check` and `cargo rp1 build` apply the rules and limits listed in
   [safety.md](safety.md) section 4 to an image whose NOTE declares safety outputs. New
   failures, in the functions the two SysTick handlers reach: an indirect branch, an exit that
