@@ -23,17 +23,32 @@ _Static_assert(sizeof(double) == 8 && DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 
 
 "#;
 
-fn identifier(name: &str) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum Scope {
+    File,
+    Member,
+}
+
+fn identifier(name: &str, scope: Scope) -> Result<(), String> {
     const RESERVED: &str = "auto break case char const continue default do double else enum extern
         float for goto if inline int long register restrict return short signed sizeof static
         struct switch typedef union unsigned void volatile while NULL offsetof main";
     // The standard headers also define object-like macros (including INT*_MAX).
     const PREFIXES: &str = "rp1_ RP1_ FLT_ DBL_ LDBL_ CHAR_ SIZE_ PTRDIFF_ WCHAR_ WINT_
         SIG_ATOMIC_ SCHAR_ UCHAR_ SHRT_ USHRT_ LONG_ ULONG_ LLONG_ ULLONG_ MB_LEN_";
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+    let reserved = match scope {
+        Scope::File => name.starts_with('_') || name.ends_with("_t"),
+        Scope::Member => {
+            if matches!(name, "linux" | "unix" | "asm" | "typeof") {
+                return Err(format!("C field {name:?} is a GNU macro or keyword"));
+            }
+            matches!(name.as_bytes(), [b'_', b'_' | b'A'..=b'Z', ..])
+        }
+    };
+    if reserved
+        || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         || RESERVED.split_whitespace().any(|s| s == name)
-        || name.ends_with("_t")
         || PREFIXES.split_whitespace().any(|p| name.starts_with(p))
         || (name.trim_start_matches('U').starts_with("INT")
             && ["_MAX", "_MIN", "_C"].iter().any(|s| name.ends_with(s)))
@@ -80,7 +95,7 @@ impl Header {
                     let mut members = BTreeSet::new();
                     let mut body = String::new();
                     for field in fields {
-                        identifier(field.name)?;
+                        identifier(field.name, Scope::Member)?;
                         if !members.insert(field.name) {
                             return Err(format!("duplicate C field {}", field.name));
                         }
@@ -123,7 +138,7 @@ fn header(types: &[(&str, Descriptor)]) -> Result<String, String> {
     };
     for (key, ty) in types {
         let name = key.rsplit("::").next().unwrap();
-        identifier(name)?;
+        identifier(name, Scope::File)?;
         let id = format!("RP1_TYPE_ID_{}", name.to_ascii_uppercase());
         let object = format!("{}_type", name.to_ascii_lowercase());
         for symbol in [name, &id, &object] {
@@ -159,6 +174,21 @@ fn header(types: &[(&str, Descriptor)]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn c_member_names() {
+        for name in ["_pad", "_reserved", "_0", "delta_t"] {
+            assert!(identifier(name, Scope::Member).is_ok(), "{name}");
+            assert!(identifier(name, Scope::File).is_err(), "{name}");
+        }
+        for name in ["__pad", "_X", "_Bool", "switch", "FLT_MAX", "1x"] {
+            assert!(identifier(name, Scope::Member).is_err(), "{name}");
+        }
+        for name in ["linux", "unix", "asm", "typeof"] {
+            let error = identifier(name, Scope::Member).unwrap_err();
+            assert!(error.contains(name) && error.contains("GNU"));
+        }
+    }
 
     #[test]
     fn c_names_must_be_unambiguous() {

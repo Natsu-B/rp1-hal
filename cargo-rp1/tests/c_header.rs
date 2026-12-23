@@ -46,11 +46,19 @@ fn literal_ids_and_c_layouts() {
         concat!(
             include_str!("../../rp1-proto/tests/identity.rs"),
             r#"
+#[derive(Clone, Copy, rp1_proto::Message)]
+#[repr(C)]
+#[message(name = "acme.Timing.v1")]
+struct Timing {
+    _pad: u16,
+    _reserved: u16,
+    delta_t: u32,
+}
 #[cfg(feature = "original")]
 rp1_proto::messages!(pub Types = [
     u8, i8, u16, i16, u32, i32, u64, i64, f32, f64, "Ping" => u32, "Pong" => u32,
     "msgs::Batch" => Batch, "Pair" => [Target; 2], "Matrix" => [[u16; 3]; 2],
-    Target, Revised, Pinned, Short,
+    Target, Revised, Pinned, Short, Timing,
 ]);
 #[cfg(feature = "shifted")]
 rp1_proto::messages!(pub Types = [Shifted, Unsigned]);
