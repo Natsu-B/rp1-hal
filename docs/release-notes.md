@@ -34,6 +34,9 @@ STATIC
   overlaps `/memreserve/` or an enabled `/reserved-memory` range. Before, only the kernel and
   the final DTB were checked. Host test.
 
+- **STATIC.** `adc::Parts::init` returns `Timeout` if the core stalls for more than about 35 minutes
+  while it waits for READY. Before, it panicked. Not tested.
+
 - **STATIC.** [GPIO edge events](interrupts.md#gpio-の時刻付きエッジ) retain eight timestamped observations per pin and report evictions on read.
 
 - **STATIC.** On `rp1-linux` poll rings with spin enabled, a waiting `recv` can now report
@@ -59,6 +62,10 @@ STATIC
     `StartupError::InvalidRequest`, `StartupError::Unsupported` and `SessionError::Unsupported`
     are removed. Before window programming, timeout and NotReady leave the request
     posted and status zero. Retry with a fresh deadline.
+  - A firmware `enable` that expires before window programming no longer publishes its timeout. A
+    client that arrives later waits until its own deadline, and `linux-status` then shows
+    `shm=NotEnabled`. Layout 1 returned `Err(Timeout)` at once and showed `shm=Error(20)`.
+    (**HW, 2026-12-23, 1 boot per layout.**)
   - `wait_ready` uses `Wait::Irq`. Use `wait_ready_until_with(end, Wait::Poll)` to poll
     startup and endpoints without a listener. Changing mode after success or using a
     poll session with `WaitSet` returns `Unsupported`.
