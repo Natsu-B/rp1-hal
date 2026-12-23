@@ -6,10 +6,13 @@
 //! l2-startup h5             a new and an old handle at each held epoch step
 //! l2-startup kill-starter   mark the starter's owner word DIRTY and die before posting
 //! l2-startup join SECONDS   the normal IRQ start, timed
+//! l2-startup attach-dead tx|credit   commit a sleeping RP1's ticket and die before the doorbell
+//! l2-startup attach tx|credit        the normal client after that
 //! ```
 //!
 //! `lab/l2-startup/verify.py` judges the lines printed here. The writes that a product client
 //! never makes go through [`page::Page`], a raw mapping of the link page.
+mod attach;
 mod epochs;
 mod page;
 mod starter;
@@ -31,7 +34,7 @@ impl std::fmt::Display for Missed {
 
 impl std::error::Error for Missed {}
 
-const USAGE: &str = "usage: l2-startup h1 poll|wake | h2 | h5 | kill-starter | join SECONDS";
+const USAGE: &str = "usage: l2-startup h1 poll|wake | h2 | h5 | kill-starter | join SECONDS | attach-dead tx|credit | attach tx|credit";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -45,6 +48,8 @@ fn main() -> ExitCode {
             Ok(seconds @ 1..=60) => starter::join(seconds),
             _ => Err(USAGE.into()),
         },
+        ["attach-dead", side] => side.parse().map_err(Into::into).and_then(attach::die),
+        ["attach", side] => side.parse().map_err(Into::into).and_then(attach::open),
         _ => Err(USAGE.into()),
     };
     match result {

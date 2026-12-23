@@ -2,8 +2,8 @@
 //! request, and a LAB word while the epoch is odd. Also proc0's doorbell force and its readback.
 use super::Result;
 use rp1_proto::{
-    DOORBELL_PHYS, LINK_PHYS, barrier, lab, link,
-    note::{LAB, LINK_WAKE, Lab, LinkWake, Note},
+    DOORBELL_PHYS, LINK_PHYS, SHM_PHYS, barrier, lab, link,
+    note::{LAB, LINK_WAKE, Lab, LinkWake, Note, ShmRegion},
     status, uio,
     wake::{mailbox, owner},
 };
@@ -40,8 +40,13 @@ pub fn uio(name: &str) -> Result<PathBuf> {
 
 /// Open the node `rp1:<name>` after checking that it is the one page at `phys`.
 fn node(name: &str, phys: u64) -> Result<File> {
+    sized_node(name, phys, LEN as u64)
+}
+
+/// Open the node `rp1:<name>` after checking that it is the `size` bytes at `phys`.
+fn sized_node(name: &str, phys: u64, size: u64) -> Result<File> {
     let sys = uio(name)?;
-    for (field, want) in [("addr", phys), ("size", LEN as u64), ("offset", 0)] {
+    for (field, want) in [("addr", phys), ("size", size), ("offset", 0)] {
         let text = fs::read_to_string(sys.join("maps/map0").join(field))?;
         if u64::from_str_radix(text.trim().trim_start_matches("0x"), 16) != Ok(want) {
             return Err(format!("rp1:{name} {field} is {}", text.trim()).into());
@@ -97,7 +102,7 @@ impl Doorbell {
 }
 
 pub struct Page {
-    base: *mut u8,
+    pub(super) base: *mut u8,
     file: File,
 }
 
@@ -109,12 +114,31 @@ impl Page {
         Ok((Self::link(node(uio::LINK, LINK_PHYS)?)?, config))
     }
 
+    /// The bytes of the firmware's note.
+    pub fn note() -> Result<Vec<u8>> {
+        Ok(fs::read(NOTE)?)
+    }
+
+    /// The first page of a ring's DDR part, which holds its control words. An `owner` takes the
+    /// exclusive `flock` of the node, as an endpoint of the product does.
+    pub fn region(region: &ShmRegion<'_>, owner: bool) -> Result<Self> {
+        if (region.ddr_len as usize) < LEN {
+            return Err(format!("{} is shorter than a page", region.name).into());
+        }
+        let phys = SHM_PHYS + u64::from(region.ddr_offset);
+        let file = sized_node(region.name, phys, region.ddr_len.into())?;
+        if owner && unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(format!("rp1:{}: {}", region.name, io::Error::last_os_error()).into());
+        }
+        Self::map(file)
+    }
+
     fn link(file: File) -> Result<Self> {
         lock(&file, 0, libc::F_RDLCK)?;
         Self::map(file)
     }
 
-    fn map(file: File) -> Result<Self> {
+    pub(super) fn map(file: File) -> Result<Self> {
         let base = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),

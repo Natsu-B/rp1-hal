@@ -5,6 +5,7 @@ usage: verify.py h1 OWNER UART0 CONSOLE
        verify.py h2 UART0 CONSOLE
        verify.py h5 CONSOLE
        verify.py killed CONSOLE
+       verify.py attach CONSOLE
 
 UART0 is the firmware's log and CONSOLE the output of the Linux commands, each cut to the one
 boot. OWNER is the core with the vector: 0 (`l2-startup-poll`) or 1 (`l2-startup-wake`).
@@ -34,6 +35,9 @@ H5 = [
     ("4", "2", "Restarted", "Restarted"),
     ("4", "4", "TakeoverUnproven", "Restarted"),
 ]
+# The two directions of row attach, in the order of the run, and the wait that shows RP1 asleep.
+ATTACH_SIDES = ("tx", "credit")
+QUIET_US = 3_000_000
 
 
 class Undecided(ValueError):
@@ -167,7 +171,25 @@ def killed(console_path):
     return f"elapsed_us={elapsed} claim=sampled samples={join['samples']} max_gap_us={join['max_gap_us']}"
 
 
-ROWS = {"h1": (h1, 3), "h2": (h2, 2), "h5": (h5, 1), "killed": (killed, 1)}
+def attach(console_path):
+    body = console(console_path)
+    startup, ready, *steps = sequence(
+        body, "PING_STARTUP", "PING_READY", *["ATTACH_DEAD", "ATTACH"] * len(ATTACH_SIDES))
+    started(startup, ready, "wake")
+    wakes = []
+    for dead, row, side in zip(steps[::2], steps[1::2], ATTACH_SIDES):
+        ticket = dead["ticket"]
+        expect(dead, f"{side} dead", side=side, seq=ticket)
+        require(int(ticket) % 2 == 1 and dead["ack"] != ticket, f"{side} ticket={ticket} ack={dead['ack']}")
+        require((dead["used"] == "0") == (side == "tx"), f"{side} used={dead['used']}")
+        expect(row, side, side=side, ticket=ticket)
+        require(int(row["quiet_us"]) >= QUIET_US, f"{side} quiet_us={row['quiet_us']}")
+        expect(row, side, woken="1", messages="ok")
+        wakes.append(f"{side}_wake_us={row['wake_us']}")
+    return " ".join(wakes)
+
+
+ROWS = {"h1": (h1, 3), "h2": (h2, 2), "h5": (h5, 1), "killed": (killed, 1), "attach": (attach, 1)}
 
 
 def main(args):

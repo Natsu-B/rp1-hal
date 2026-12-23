@@ -13,6 +13,7 @@ and [docs/protocol.md](../../docs/protocol.md) §4.1 says what must follow.
 | H2 | `l2-startup-poll`, `h2` | a local `enable` timeout publishes nothing and a later call reaches Ready |
 | H5 | `l2-startup-poll`, `h5` | new and old handles are refused at epochs 3/2, 4/2 and 4/4 with status still Ready, ring no startup doorbell and leave the link words as they were |
 | killed | `ping-poll`, unmodified | after a starter that died before posting, the next start fails at its deadline, the owner word stays DIRTY and no request is sampled |
+| attach | `ping-wake`, unmodified | after a client that died between its seq commit and its doorbell, the open of the next client wakes RP1: with the Linux → RP1 ring empty (`tx`) and with the RP1 → Linux ring full (`credit`) |
 
 ## The hooks
 
@@ -60,6 +61,7 @@ image h1-wake l2-startup-wake
 image h2 l2-startup-poll --no-default-features --features h2
 image h5 l2-startup-poll --no-default-features --features h5
 image ping-poll ping-poll
+image ping-wake ping-wake
 cargo build --locked --release --target aarch64-unknown-linux-musl -p ping-client -p linux-status --bins
 ```
 
@@ -90,6 +92,22 @@ still in flight.
 # killed, on ping-poll: the first command ends with SIGKILL
 "$B/l2-startup" kill-starter; "$B/l2-startup" join 10
 ```
+
+```sh
+# attach, on ping-wake: each attach-dead ends with SIGKILL
+"$B/ping-client" --test wake ready
+"$B/l2-startup" attach-dead tx; "$B/l2-startup" attach tx
+"$B/l2-startup" attach-dead credit; "$B/l2-startup" attach credit
+```
+
+`attach-dead` lets the product client bring RP1 to sleep on `channel`: one echo leaves the request
+ring empty, and `depth + 1` requests with no reply taken leave the reply ring full. It then takes
+the ring's lock, stores SEQ = arm through a raw mapping with a readback, and kills itself. The
+product commits the same word at this point and rings next. `attach` first watches the ticket for
+3 s: RP1 must keep it, or the row is UNDECIDED, because another event woke RP1. Then it opens the
+channel with `rp1-linux` and waits up to 1 s for a new arm before it sends or receives anything, so
+only the open can have woken RP1. Last it does one echo (`tx`) or takes the replies in order
+(`credit`). A client from before the check at open gives `woken=0`, which is the control.
 
 `h1` posts `0x52518000 | required_caps` and waits up to 5 s for the count. It sets the owner word
 CLEAN only if the doorbell readback, the owner word, the request, the status, PCIe and the identity
@@ -127,6 +145,13 @@ RP1_STATUS epoch=4 shm=Ready shm_generation=G ...
 
 KILLED_STARTER owner=1 request=0x0 status=0
 JOIN owner_before=1 result=TakeoverUnproven deadline_us=10000000 elapsed_us>=10000000 requests=0x0 owners=0x1 samples=N max_gap_us=M owner_after=1 request=0x0 status=0
+
+PING_STARTUP ... result=Ok(G)
+PING_READY mode=wake generation=G
+ATTACH_DEAD side=tx ticket=T seq=T ack=A used=0
+ATTACH side=tx ticket=T quiet_us>=3000000 woken=1 wake_us=W messages=ok
+ATTACH_DEAD side=credit ticket=C seq=C ack=B used=8
+ATTACH side=credit ticket=C quiet_us>=3000000 woken=1 wake_us=W messages=ok
 ```
 
 Cut both captures to the one boot and judge them:
@@ -136,6 +161,7 @@ python3 lab/l2-startup/verify.py h1 0 UART0 CONSOLE    # owner 1 for h1-wake
 python3 lab/l2-startup/verify.py h2 UART0 CONSOLE
 python3 lab/l2-startup/verify.py h5 CONSOLE
 python3 lab/l2-startup/verify.py killed CONSOLE
+python3 lab/l2-startup/verify.py attach CONSOLE
 ```
 
 Each prints one `L2_VERDICT row=... result=PASS|FAIL|UNDECIDED` line (exit 0, 1, 2). The lines of a

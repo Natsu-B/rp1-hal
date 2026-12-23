@@ -42,6 +42,12 @@ KILLED = ("KILLED_STARTER owner=1 request=0x0 status=0\nKilled\n"
           "JOIN owner_before=1 result=TakeoverUnproven deadline_us=10000000 elapsed_us=10000214 requests=0x0 "
           "owners=0x1 samples=4100000 max_gap_us=61 owner_after=1 request=0x0 status=0\n")
 
+ATTACH = (ready("wake") +
+          "ATTACH_DEAD side=tx ticket=5 seq=5 ack=3 used=0\nKilled\n"
+          "ATTACH side=tx ticket=5 quiet_us=3000040 woken=1 wake_us=190 messages=ok\n"
+          "ATTACH_DEAD side=credit ticket=1 seq=1 ack=0 used=8\nKilled\n"
+          "ATTACH side=credit ticket=1 quiet_us=3000051 woken=1 wake_us=170 messages=ok\n")
+
 
 class Rows(unittest.TestCase):
     def verdict(self, row, *texts, owner=None):
@@ -199,6 +205,28 @@ class Rows(unittest.TestCase):
                 self.rejects(reason, "killed", self.change(KILLED, old, new))
         late = self.change(KILLED, "elapsed_us=10000214", "elapsed_us=11000001")
         self.rejects("after the deadline", "killed", late, code=2)
+
+    def test_attach(self):
+        self.passes("attach", ATTACH)
+        self.assertIn("tx_wake_us=190 credit_wake_us=170", self.verdict("attach", ATTACH)[1])
+        for old, new, reason in [
+            # What a client that does not test the ticket at open gives.
+            ("woken=1 wake_us=190 messages=ok", "woken=0 wake_us=1000100 messages=Timeout", "tx woken=0"),
+            ("woken=1 wake_us=170 messages=ok", "woken=0 wake_us=1000100 messages=Timeout", "credit woken=0"),
+            ("wake_us=170 messages=ok", "wake_us=170 messages=wrong", "credit messages=wrong"),
+            ("ticket=5 seq=5", "ticket=5 seq=3", "tx dead seq=3"),
+            ("seq=5 ack=3", "seq=5 ack=5", "ack=5"),
+            ("ticket=5 quiet", "ticket=7 quiet", "ticket=7"),
+            ("ack=3 used=0", "ack=3 used=1", "tx used=1"),
+            ("used=8", "used=0", "credit used=0"),
+            ("quiet_us=3000040", "quiet_us=2999999", "quiet_us=2999999"),
+            ("mode=wake", "mode=poll", "mode=poll"),
+            ("ATTACH_DEAD side=credit", "ATTACH_DEAD side=tx", "side=tx"),
+        ]:
+            with self.subTest(new=new):
+                self.rejects(reason, "attach", self.change(ATTACH, old, new))
+        self.rejects("woke on its own", "attach", ready("wake") + "L2_MISSED RP1 woke on its own after 9 us\n",
+                     code=2)
 
     def test_kernel_messages_between_the_lines_do_not_matter(self):
         self.passes("killed", KILLED.replace("Killed\n", "Killed\r\n[   63.123456] nfs: server ok\r\n"))
