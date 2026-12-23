@@ -99,33 +99,17 @@ impl Profile {
         epoch: BootEpoch,
         end: Instant,
     ) -> Result<ControlFlow<(wake::Session, u32), Owner>> {
-        let mut dirty = false;
-        let mut rung = false;
         loop {
             if let Some(ready) = self.startup_result(page, epoch)? {
                 return Ok(ControlFlow::Break(ready));
             }
             if Instant::now() >= end {
-                return Err(if dirty {
-                    Error::TakeoverUnproven
-                } else {
-                    Error::Timeout
-                });
+                return Err(Error::Timeout);
             }
-            // A dead starter's request may still complete. Never replace it, but ring for it
-            // once: the starter may have ended between the store and its own ring.
-            if dirty {
-                if !rung && live::read(page, link::SHM_REQUEST)? & TAG_MASK == wake::REQUEST_TAG {
-                    self.kick(page, epoch, &Doorbell::open(0, self.pin)?)?;
-                    rung = true;
-                }
-            } else {
-                match Owner::acquire(page, owner::STARTUP, epoch) {
-                    Ok(owner) => return Ok(ControlFlow::Continue(owner)),
-                    Err(Error::Busy) => {}
-                    Err(Error::TakeoverUnproven) => dirty = true,
-                    Err(error) => return Err(error),
-                }
+            match Owner::acquire(page, owner::STARTUP, epoch) {
+                Ok(owner) => return Ok(ControlFlow::Continue(owner)),
+                Err(Error::Busy) => {}
+                Err(error) => return Err(error),
             }
             std::thread::sleep(crate::remaining(Some(end), crate::POLL));
         }
@@ -148,6 +132,9 @@ impl Profile {
         Ok(())
     }
 
+    /// Post the request and ring, unless this boot already has a result. The caller holds the
+    /// startup lock, so an earlier starter is gone, wherever it ended: before its request, or
+    /// between the request and its doorbell. Both need the same request again.
     fn startup(
         &self,
         page: &Mapping,
@@ -235,11 +222,6 @@ impl Profile {
         page.write(link::SHM_REQUEST, wake::REQUEST_TAG | caps);
         live::read(page, link::SHM_REQUEST)?;
         barrier();
-        self.kick(page, epoch, doorbell)
-    }
-
-    /// Rings for the posted request, unless this boot has its result.
-    fn kick(&self, page: &Mapping, epoch: BootEpoch, doorbell: &Doorbell) -> Result<()> {
         Identity::check(page, Scope::Startup, Some(epoch.word()))?;
         match live::read(page, link::SHM_STATUS)? {
             0 => {
@@ -334,8 +316,6 @@ impl Profile {
 }
 
 const REQUIRED: u32 = wake::LATCHED_WAKE | wake::STARTUP_WAKE;
-/// The half of a startup request that holds [`wake::REQUEST_TAG`].
-const TAG_MASK: u32 = 0xffff_0000;
 
 fn rejection(status: u32) -> Option<Error> {
     match status {

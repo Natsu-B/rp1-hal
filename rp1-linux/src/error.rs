@@ -38,10 +38,8 @@ pub enum Error {
     /// The requested wait mode, startup pin or required capabilities are unavailable.
     /// A Ready join also requires all the client's mandatory capabilities.
     Unsupported,
-    /// A writable acquisition or Ready join cannot establish a safe handoff, or a dead starter's
-    /// request has no result by the deadline (a retry may still find one). Only a starter killed
-    /// after marking its owner word DIRTY and before posting the request leaves no result to
-    /// wait for: every later start then fails with this until a reboot.
+    /// A writable acquisition or Ready join cannot establish a safe handoff: the boot epoch is
+    /// not the first one after a reboot, or an owner word does not read back. Reboot.
     TakeoverUnproven,
     /// The boot NOTE declares no shared memory.
     NoSharedMemory,
@@ -244,8 +242,8 @@ impl fmt::Display for Error {
             Self::Unsupported => write!(f, "unsupported link capability or wait mode"),
             Self::TakeoverUnproven => write!(
                 f,
-                "link ownership transfer is unproven (check the boot epoch and startup status; \
-                 reboot if a starter died before posting its request)"
+                "link ownership transfer is unproven: the boot epoch is not the first one after a \
+                 reboot, or an owner word does not read back (reboot)"
             ),
             Self::NoSharedMemory => write!(f, "firmware declares no shared memory"),
             Self::Busy => write!(

@@ -49,10 +49,9 @@ impl Owner {
         let previous = live::read(page, offset)?;
         Identity::check(page, Scope::Startup, Some(epoch.word()))?;
         match previous {
-            0 | CLEAN => {}
-            // Listener recovery remains compatible with wire 3 until its policy is frozen.
-            DIRTY if byte == LISTENER => {}
-            DIRTY => return Err(Error::TakeoverUnproven),
+            // DIRTY: the earlier holder ended without its cleanup. The lock shows that it is
+            // gone, so its work is taken over.
+            0 | CLEAN | DIRTY => {}
             _ => return Err(Error::setup("invalid link owner word")),
         }
         page.write(offset, DIRTY);

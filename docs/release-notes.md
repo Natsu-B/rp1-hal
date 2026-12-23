@@ -75,12 +75,11 @@ STATIC
   - `wait_ready` uses `Wait::Irq`. Use `wait_ready_until_with(end, Wait::Poll)` to poll
     startup and endpoints without a listener. Changing mode after success or using a
     poll session with `WaitSet` returns `Unsupported`.
-  - After a starter dies with byte 1 DIRTY, clients wait for its result without posting. If it
-    left a request, each client rings proc0 for it once: a starter killed between the store and
-    its ring no longer blocks startup. One killed before the store still needs a reboot.
-    No result by the deadline gives `TakeoverUnproven`. A later Ready can still be joined.
-    Byte 3 remains exclusive. A DIRTY listener currently allows IRQ reconnects as on
-    wire 3. This crash policy and layout 2 are still provisional.
+  - A starter killed at any point no longer blocks startup. The next client that takes the
+    startup lock reads the status again and, if there is no result, posts the request and rings.
+    Without a result by the deadline it returns `Timeout` and can try again. A DIRTY listener
+    also allows IRQ reconnects, as on wire 3. This crash policy and layout 2 are still
+    provisional. Host tests; no hardware run.
   - Lab images declare the LAB window (0x3ec0, 64 B). The loader clears it before RP1 starts,
     and Linux reaches its words with `lab-word`.
 

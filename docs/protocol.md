@@ -554,17 +554,16 @@ caps（`rp1_proto::wake`）: bit 0 `LATCHED_WAKE`、bit 1 `STARTUP_WAKE`、bit 2
 byte k（1、3）の保持者だけが `OWNER[k]`（0x140 + 4k）を書く。取得後に所有者語を読み、EPOCH、ABI、BOOT_EPOCH、
 窓、再度の EPOCH と手元の epoch を照合する。0（未使用）か 2（CLEAN）なら 1（DIRTY）を書いて readback してから使用する。
 不正値は拒否する。正常終了では書き込みを排出して同じ照合を行い、最後に CLEAN を書いて readback する。
-byte 1 が DIRTY なら要求を上書きせず、期限まで結果を確認する。status が 0 で前の担当の要求（タグ `0x5251`）が残っていれば、
-boot を照合し直して proc0 のドアベルを 1 回だけ鳴らす（前の担当が要求を書いた後、鳴らす前に強制終了した場合のため）。
-前の要求が完了すればその結果を使い、期限でも結果がなければ `TakeoverUnproven` を返す。後から Ready になれば再試行で参加できる。
-残るのは、前の担当が DIRTY を書いた後、要求を書く前に強制終了した場合だけ: 結果が出ず、以後の起動は再起動まで `TakeoverUnproven` になる。
-byte 3 は排他のまま、DIRTY でも取得後に DIRTY を書いて照合し、wire 3 と同様に再接続を許す。
-異常終了した listener を引き継ぐ規則は未決定・未凍結であり、安全な排出を実機で確認していない（HYP）。
+DIRTY は前の保持者が後始末なしで終わった印で、lock を取れたことがその終了を示す。byte 1 も byte 3 も、CLEAN と同じ手順で引き継ぐ。
+lock を取れない間は要求を書かず、ドアベルも鳴らさない（前の担当は生きている）。
+byte 1 を引き継いだ client は R-4 に従う: status を読み直し、結果があればそれを使い、0 なら自分の要求を書いて鳴らす。
+前の担当が要求を書く前に終わっても、書いてから鳴らす前に終わっても同じで、期限でも結果がなければ `Timeout` を返して再試行できる。
+この引き継ぎの規則は未凍結。前の保持者の posted 書き込みが後継の書き込みより先に着くことは、実機で確認していない（HYP）。
 同一経路の readback による排出は §2.4 の前提に依存する（HYP）。
 
 | `SHM_STATUS`（`0x1c`） | 意味 | Linux の `wait_ready` が返すもの |
 |---|---|---|
-| `0` | まだ結果が無い | 待ち続ける。期限で `Timeout`（byte 1 の DIRTY を確認した場合は `TakeoverUnproven`） |
+| `0` | まだ結果が無い | 待ち続ける。期限で `Timeout` |
 | `1` | Ready | 世代。IRQ 待ちで期限の走査で初めて count なしに見つけた場合は `NotifyLost` |
 | `0x10` | 窓を失った（PERSTn、IRQ53） | `PeerDown(LinkDown)` |
 | `0x14` | 設定開始後の期限切れ | `Timeout` |
@@ -798,7 +797,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `PeerDown(PeerDown)` | RP1 がもう使えない（セッションの有無を問わない）: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（操作がセッションか ticket をもう確かめられず、診断の読み出しでは `LinkDown` と分からなかった。原因の 1 つは RP1 の再起動で、boot epoch か世代が変わる。publisher（送信と credit）の確認か seq の readback の失敗は、続く `SHM_STATUS` の読み出しで分ける（§4.2））、`LinkDown`（その操作の診断の読み出しで到達できないと分かった: BAR2 の読み出しが `0xffff_ffff`（PCIe link down。`Firmware::open`・`Monitor::status`・起動・セッション）、RP1 が窓の喪失 `SHM_WINDOW_LOST` を公開した（起動・セッション）、起動中に公開された `PLAT_PCIE` が `PcieState::Lost`。`Monitor::status` がこれを返すのは ABI 語か EPOCH が全 1 のときだけで、公開された `SHM_WINDOW_LOST` は `Ok(Status { shm: ShmState::WindowLost, .. })` として返す。再試行では戻らない。RP1 を再ロードする）、`Supervisor`（独立した supervisor が失効させた） |
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |
 | `NoSession` | `wait_ready` がまだセッションを開いていない |
-| `TakeoverUnproven` | 安全な引き継ぎを確認できない（§4.1）。起動要求の完了後は再試行できる。前の担当が要求を書く前に強制終了した場合と後続の epoch では再起動（全体の再ロード）が必要 |
+| `TakeoverUnproven` | 安全な引き継ぎを確認できない: epoch が起動後の最初の値でない（F-4）か、所有者語が readback で一致しない（§4.1）。CM5 の再起動が必要 |
 | `NoStatus` | 状態語がまだ有効でない。`Monitor` は起動中・読み出し中の再起動でも返す。`wait_ready` でも ABI 語に `"RL"` が無いときに返す。起動を確認してから再試行する |
 | `WrongEndpoint` | その名前の ring・block はあるが、種類・向き・型が違う（block を ring として開いた、Linux 向きのリングを RP1 向きとして開いた、要素の型が違う、channel・RPC のリングの型が違うなど）。宣言どおりに開く。channel を RPC の client として、RPC を channel として開くと `NoSuchEndpoint` |
 | `InvalidPair { name, reason }` | NOTE の `<name>-dn` / `<name>-up` が対を成さない。`reason`（`PairFault`）: `MissingRing`、`Direction`、`Cores`、`RpcDepth`、`RpcOverwrite`。宣言を直す |

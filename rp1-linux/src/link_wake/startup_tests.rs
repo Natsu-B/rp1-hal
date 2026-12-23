@@ -554,24 +554,12 @@ fn startup_firmware() -> Firmware {
 }
 
 #[test]
-fn dirty_startup_refuses_at_deadline_but_a_poll_join_needs_no_owner() {
+fn a_poll_join_needs_no_owner() {
     use crate::tests::trace;
     let fw = startup_firmware();
-    fw.link.write(STARTUP_WORD, DIRTY);
     let irq = crate::live::tests::listener_spy();
-    for wait in [Wait::Irq, Wait::Poll] {
-        trace::start(None);
-        proto::shm::take_store_count();
-        let end = Instant::now() + Duration::from_millis(20);
-        assert!(matches!(
-            fw.wait_ready_until_with(end, wait),
-            Err(Error::TakeoverUnproven)
-        ));
-        assert!(Instant::now() >= end);
-        crate::live::tests::no_effects(&irq);
-        assert_eq!(fw.link.read(link::SHM_REQUEST), 0);
-    }
     ready(&fw.link);
+    fw.link.write(STARTUP_WORD, DIRTY);
     fw.link.write(LISTENER_WORD, DIRTY);
     let end = Instant::now() + Duration::from_secs(1);
     trace::start(None);
@@ -585,27 +573,25 @@ fn dirty_startup_refuses_at_deadline_but_a_poll_join_needs_no_owner() {
     )));
 }
 
+/// While the starter lives, its lock keeps every other client from posting or ringing.
 #[test]
-fn held_or_abandoned_startup_can_finish_while_another_client_waits() {
+fn a_held_startup_can_finish_while_another_client_waits() {
     use crate::tests::trace::{self, Op};
-    for abandoned in [false, true] {
+    for posted in [false, true] {
         let fw = startup_firmware();
         let owner = Owner::acquire(&fw.link, owner::STARTUP, BootEpoch::new(2).unwrap()).unwrap();
-        fw.link
-            .write(link::SHM_REQUEST, wake::REQUEST_TAG | REQUIRED);
-        let _held = if abandoned {
-            owner.abandon();
-            drop(owner);
-            None
-        } else {
-            let end = Instant::now() + Duration::from_millis(10);
-            assert!(matches!(
-                fw.wait_ready_until_with(end, Wait::Poll),
-                Err(Error::Timeout)
-            ));
-            assert!(Instant::now() >= end);
-            Some(owner)
-        };
+        if posted {
+            fw.link
+                .write(link::SHM_REQUEST, wake::REQUEST_TAG | REQUIRED);
+        }
+        let end = Instant::now() + Duration::from_millis(10);
+        trace::start(None);
+        assert!(matches!(
+            fw.wait_ready_until_with(end, Wait::Poll),
+            Err(Error::Timeout)
+        ));
+        assert!(Instant::now() >= end);
+        assert!(trace::stop().iter().all(|(_, op, _)| *op == Op::Read));
         let peer = fw.link.clone();
         let mut scans = 0;
         trace::start(Some(Box::new(move |(_, op, at)| {
@@ -622,53 +608,97 @@ fn held_or_abandoned_startup_can_finish_while_another_client_waits() {
         assert_eq!(result.unwrap(), 2);
         assert!(log.iter().all(|(_, op, _)| *op == Op::Read));
         assert_eq!(fw.link.read(STARTUP_WORD), DIRTY);
+        drop(owner);
     }
 }
 
+/// A starter killed after its owner word, before or after its request, leaves the start to the
+/// next client: it posts and rings once. Without an answer it times out and can try again.
 #[test]
-fn a_request_posted_by_a_dead_starter_is_rung_once() {
+fn the_next_client_takes_over_from_a_dead_starter() {
+    use crate::notify::fake_doorbell;
+    use crate::tests::trace::{self, Op};
+    let request = wake::REQUEST_TAG | wake::IRQ_STARTUP_CAPS;
+    for wait in [Wait::Irq, Wait::Poll] {
+        for posted in [false, true] {
+            let fw = startup_firmware();
+            fw.link.write(STARTUP_WORD, DIRTY);
+            if posted {
+                fw.link.write(link::SHM_REQUEST, request);
+            }
+            for answers in [false, true] {
+                let (socket, _peer) = UnixStream::pair().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                crate::notify::listener::TEST_IRQ.replace(Some(File::from(OwnedFd::from(socket))));
+                let rings = Rc::new(Cell::new(0));
+                let (peer, count) = (fw.link.clone(), rings.clone());
+                fake_doorbell::hook(move || {
+                    count.set(count.get() + 1);
+                    assert_eq!(peer.read(STARTUP_WORD), DIRTY);
+                    assert_eq!(peer.read(link::SHM_REQUEST), request);
+                    if answers {
+                        ready(&peer);
+                    }
+                });
+                let budget = Duration::from_millis(if answers { 1000 } else { 20 });
+                trace::start(None);
+                let result = fake_doorbell::with_page(anon(crate::LINK_PAGE), || {
+                    fw.wait_ready_until_with(Instant::now() + budget, wait)
+                });
+                let log = trace::stop();
+                fake_doorbell::clear_hook();
+                match result {
+                    Ok(generation) => assert!(answers && generation == 2),
+                    Err(error) => assert!(!answers && matches!(error, Error::Timeout)),
+                }
+                assert_eq!(rings.get(), 1, "{wait:?} {posted} {answers}");
+                let posts = log
+                    .iter()
+                    .filter(|&&(_, op, at)| op == Op::Write && at == link::SHM_REQUEST);
+                assert_eq!(posts.count(), 1);
+                assert_eq!(fw.link.read(STARTUP_WORD), CLEAN);
+            }
+        }
+    }
+}
+
+/// RP1 can finish a dead starter's request while the next client takes the lock. The status is
+/// read again under the lock, so the request stays as RP1 consumed it.
+#[test]
+fn a_takeover_leaves_a_consumed_request_alone() {
     use crate::notify::fake_doorbell;
     use crate::tests::trace::{self, Op};
     let request = wake::REQUEST_TAG | REQUIRED;
-    for wait in [Wait::Irq, Wait::Poll] {
-        for answers in [true, false] {
-            let fw = startup_firmware();
-            let owner =
-                Owner::acquire(&fw.link, owner::STARTUP, BootEpoch::new(2).unwrap()).unwrap();
-            fw.link.write(link::SHM_REQUEST, request);
-            owner.abandon();
-            drop(owner);
-            let _irq = crate::live::tests::listener_spy();
-            let rings = Rc::new(Cell::new(0));
-            let (peer, count) = (fw.link.clone(), rings.clone());
-            fake_doorbell::hook(move || {
-                count.set(count.get() + 1);
-                assert_eq!(peer.read(link::SHM_REQUEST), request);
-                if answers {
+    for epoch in [2, 4] {
+        let fw = startup_firmware();
+        fw.link.write(STARTUP_WORD, DIRTY);
+        fw.link.write(link::SHM_REQUEST, request);
+        fake_doorbell::hook(|| panic!("rang for a consumed request"));
+        let peer = fw.link.clone();
+        trace::start(Some(Box::new(move |(_, op, at)| {
+            if op == Op::Write && at == STARTUP_WORD && peer.read(STARTUP_WORD) == DIRTY {
+                if epoch == 2 {
                     ready(&peer);
+                } else {
+                    peer.write(status::EPOCH, epoch);
                 }
-            });
-            let budget = Duration::from_millis(if answers { 1000 } else { 20 });
-            let end = Instant::now() + budget;
-            trace::start(None);
-            let result = fake_doorbell::with_page(anon(crate::LINK_PAGE), || {
-                fw.wait_ready_until_with(end, wait)
-            });
-            let log = trace::stop();
-            fake_doorbell::clear_hook();
-            if answers {
-                assert_eq!(result.unwrap(), 2);
-            } else {
-                assert!(matches!(result, Err(Error::TakeoverUnproven)));
-                assert!(Instant::now() >= end);
             }
-            assert_eq!(rings.get(), 1, "{wait:?} {answers}");
-            let stored = |&(_, op, at): &(_, Op, usize)| {
-                op != Op::Read && matches!(at, link::SHM_REQUEST | STARTUP_WORD)
-            };
-            assert!(!log.iter().any(stored), "{log:?}");
-            assert_eq!(fw.link.read(link::SHM_REQUEST), request);
+        })));
+        let result = fake_doorbell::with_page(anon(crate::LINK_PAGE), || {
+            fw.wait_ready_until_with(Instant::now() + Duration::from_secs(1), Wait::Poll)
+        });
+        let log = trace::stop();
+        fake_doorbell::clear_hook();
+        if epoch == 2 {
+            assert_eq!(result.unwrap(), 2);
+        } else {
+            assert!(matches!(result, Err(Error::PeerDown(PeerDown::Restarted))));
         }
+        assert!(
+            !log.iter()
+                .any(|&(_, op, at)| op == Op::Write && at == link::SHM_REQUEST)
+        );
+        assert_eq!(fw.link.read(link::SHM_REQUEST), request);
     }
 }
 
