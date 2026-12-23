@@ -1,6 +1,6 @@
 # l2-startup: startup faults of wire 4 layout 2
 
-**STATIC. No hardware run recorded; every expected result below is HYP until then.**
+**HW, 2026-12-24.** The rows below passed on wire 4 layout 2, `h1` with both vector owners.
 
 A normal client never posts a bad request, dies between its owner word and its request, or meets
 an epoch that moves under it. These lab images and the `l2-startup` client produce each case once,

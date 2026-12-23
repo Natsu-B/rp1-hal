@@ -1,6 +1,11 @@
 # Fault injection (`fault-inject`)
 
-STATIC / unverified on hardware. This lab image uses the same RP1 clock authority and
+**HW, 2026-12-23**, on wire 4 layout 1: the thread panic and ISR panic on proc0 and the panic on
+proc1 passed in both campaigns, each after two cold boots and one reboot. The undefined-instruction,
+stacking-error and power-off cells have not run, so the campaign verdict is `INCOMPLETE`. The
+layout 2 image is **STATIC**.
+
+This lab image uses the same RP1 clock authority and
 `platform::prepare` / `Prepared::start` as the realos firmware. The standard kernel, SCMI modules,
 Ethernet and USB setup are described in [Real Raspberry Pi OS environment](../realos/README.md).
 Deploy the lab image in its own realos boot set. It owns timer alarms 0 and 1

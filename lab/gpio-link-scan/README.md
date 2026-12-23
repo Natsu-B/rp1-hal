@@ -30,7 +30,7 @@ lab parks the pins with output and pulls disabled.
 
 ## GPIO edge events (`--features edges`)
 
-**STATIC; no hardware run recorded.** This variant checks `EdgeCell` and its
+**HW, 2026-12-23 and 2026-12-24.** This variant checks `EdgeCell` and its
 polling and WFE waits on proc1, with a raw GPIO interrupt as the comparison.
 
 ```sh
