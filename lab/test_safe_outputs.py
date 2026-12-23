@@ -137,6 +137,10 @@ class StaticCheck(unittest.TestCase):
         between = table[:1] + [(0x10000014, ".word\t0x00030002")] + table[2:]
         errors = self.check(dis(*between))
         self.assertTrue(any("to 0x1000001a, not an instruction" in e for e in errors), errors)
+        # The alignment byte after an odd number of tbb entries is no entry.
+        odd = [(0x10000010, "tbb\t[pc, r3]"), (0x10000014, ".word\t0x00040302"), (0x10000018, "nop"),
+               (0x1000001a, "nop"), (0x1000001c, "bx\tlr")]
+        self.assertEqual(self.check(dis(*odd)), [])
 
     def test_a_return_through_the_stack_passes(self):
         for body in (

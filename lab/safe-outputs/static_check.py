@@ -205,6 +205,9 @@ def table_targets(body, n):
             return None
         data += b"".join(int(v, 16).to_bytes(size, "little") for v in re.findall(r"0x[0-9a-f]+", operands))
     width = 1 if unconditional(mnemonic) == "tbb" else 2
+    # An odd number of tbb entries is followed by one alignment byte.
+    if width == 1 and len(data) > 1 and data[-1] == 0:
+        data = data[:-1]
     if not data or len(data) % width:
         return None
     return [at + 4 + 2 * int.from_bytes(data[i:i + width], "little") for i in range(0, len(data), width)]
