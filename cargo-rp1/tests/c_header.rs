@@ -111,6 +111,13 @@ rp1_proto::messages!(pub Types = ["Command" => moved::Command]);
             continue;
         }
         fs::write(root.join("messages.h"), output.stdout).unwrap();
+        if let Some(dir) = std::env::var_os("RP1_TEST_C_HEADERS") {
+            let dest = Path::new(&dir).join(variant);
+            fs::create_dir_all(&dest).unwrap();
+            for file in ["messages.h", "shared.h"] {
+                fs::copy(root.join(file), dest.join(file)).unwrap();
+            }
+        }
         let exe = root.join(variant);
         assert!(
             Command::new("cc")

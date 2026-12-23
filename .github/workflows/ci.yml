@@ -91,6 +91,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Includes the trybuild UI tests and rp1-build's no_local_paths check.
       - run: cargo test --locked --workspace
+      - name: Compile message identity vectors for RP1
+        run: |
+          cargo build --locked -p rp1-proto --target thumbv7m-none-eabi
+          rustc --edition=2024 --crate-type=lib --target thumbv7m-none-eabi --emit=metadata -Cpanic=abort \
+            -L dependency=target/debug/deps -L dependency=target/thumbv7m-none-eabi/debug/deps \
+            --extern rp1_proto=target/thumbv7m-none-eabi/debug/librp1_proto.rlib \
+            rp1-proto/tests/identity.rs --out-dir target
       - run: cargo test --locked -p rp1-hal --features eh-nb
       # The host stand-in for the CM5; the workspace run leaves it out.
       - run: cargo test --locked -p takeover-q-client --features fake
@@ -330,6 +337,20 @@ jobs:
           test -f target/aarch64-unknown-linux-gnu/release/librp1.so
           aarch64-linux-gnu-gcc -static -std=c11 -Wall -Wextra -Werror -Irp1-capi/include \
             rp1-capi/examples/ping.c target/aarch64-unknown-linux-gnu/release/librp1.a -o ping
+      - name: Run the native C identity fixture and cross-link it for AArch64 GNU and musl
+        run: |
+          export RP1_TEST_C_HEADERS="$RUNNER_TEMP/identity"
+          cargo test --locked -p cargo-rp1 --test c_header
+          musl="$(rustc --print target-libdir --target aarch64-unknown-linux-musl)/self-contained"
+          for variant in ORIGINAL SHIFTED LONGER RENAMED; do
+            dir="$RP1_TEST_C_HEADERS/$variant"
+            args=(-std=c11 -Wall -Wextra -Werror -Irp1-capi/include -I"$dir" -D"$variant" cargo-rp1/tests/fixtures/identity.c)
+            aarch64-linux-gnu-gcc -static "${args[@]}" -o "$dir/gnu"
+            # Use Clang's C headers and the Rust musl target's startup objects and libc.
+            clang --target=aarch64-linux-musl -ffreestanding -nostdinc -isystem "$(clang -print-resource-dir)/include" \
+              "${args[@]}" -c -o "$dir/fixture.o"
+            aarch64-linux-gnu-ld -static "$musl/crt1.o" "$musl/crti.o" "$dir/fixture.o" "$musl/libc.a" "$musl/crtn.o" -o "$dir/musl"
+          done
       # lab/ring-lap: ping-client's `ring-lap` reader and its control, the same file built against
       # rp1-proto before the overwrite re-read fix. Each must re-read in its own order.
       - run: cargo build --locked --release --target aarch64-unknown-linux-musl --manifest-path lab/ring-lap/control/Cargo.toml
