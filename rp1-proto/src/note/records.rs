@@ -215,12 +215,11 @@ impl LeaseRecord {
     }
 
     /// The longest time from the start of one feed call to the end of the next at which the
-    /// lease cannot expire. It includes preemption of the feeding thread.
+    /// lease cannot expire. It includes preemption of the feeding thread. 0 only for values no
+    /// note can hold.
     pub const fn feed_budget_us(&self) -> u64 {
-        1_000 * self.lease_ms as u64
-            - self.period_us as u64
-            - MONITOR_DELAY_US as u64
-            - self.store_gap_us()
+        let margin = self.period_us as u64 + MONITOR_DELAY_US as u64 + self.store_gap_us();
+        (1_000 * self.lease_ms as u64).saturating_sub(margin)
     }
 }
 
@@ -621,6 +620,20 @@ mod tests {
                 assert!(budget > 0 && timing.feed_fits(budget, delay));
                 assert!(!timing.feed_fits(budget + 1, delay));
             }
+        }
+    }
+
+    /// The fields are public: values no note can hold must not panic or wrap.
+    #[test]
+    fn an_impossible_lease_has_no_feed_budget() {
+        for (lease_ms, period_us) in [(0, 0), (7, u32::MAX)] {
+            let lease = LeaseRecord {
+                monitor: 0,
+                lease_ms,
+                period_us,
+            };
+            assert!(!lease.valid());
+            assert_eq!(lease.feed_budget_us(), 0);
         }
     }
 

@@ -66,8 +66,8 @@ mod tests;
 
 use io::{Hw, Monitor, Owned, Word};
 
-/// The longest delay from the monitor's SysTick becoming due to its first instruction that the
-/// preparation time assumes (M of design §10). An assumption (H); lab boots saw <= 2 us.
+/// M: the longest delay from the monitor's SysTick becoming due to the later of its read of
+/// `LEASE` and its first FORCE store. The preparation time and the lease's bounds assume it.
 pub const MONITOR_DELAY_BUDGET_US: u32 = lease::MONITOR_DELAY_US;
 
 /// The outputs' rows of the table, a resident static of generated code.

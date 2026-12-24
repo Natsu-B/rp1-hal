@@ -27,7 +27,7 @@
 //! # }
 //! ```
 use crate::{
-    Error, Firmware, Mapping, Monitor, PeerDown, Protocol, Result, Session, check_core, deadline,
+    Error, Firmware, Mapping, Monitor, PeerDown, Protocol, Result, Session, deadline,
     link_wake::owner,
     live::{Identity, Scope},
 };
@@ -252,8 +252,8 @@ impl Drop for Lease {
 
 fn check(session: &Session) -> Result<()> {
     session.check()?;
-    check_core(&session.link, 0)?;
-    check_core(&session.link, 1)
+    session.check_peer(0)?;
+    session.check_peer(1)
 }
 
 fn unavailable(error: Unavailable) -> Error {
