@@ -271,8 +271,8 @@ mod tests {
         }
         assert_eq!(CoreState::from_word(1), CoreState::Unknown(1));
         assert!(CoreState::Panicked.is_terminal() && !CoreState::Running.is_terminal());
-        assert_eq!(ABI_VALUE, 0x0204_4c52);
-        assert_eq!(abi_version(ABI_VALUE), Some(0x204));
+        assert_eq!(ABI_VALUE, 0x0304_4c52);
+        assert_eq!(abi_version(ABI_VALUE), Some(0x304));
         assert_eq!(abi_version(abi_value(2)), Some(2));
         assert_eq!(abi_version(0), None);
         assert_eq!(abi_version(u32::MAX), None);

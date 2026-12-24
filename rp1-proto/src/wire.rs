@@ -1,6 +1,6 @@
 //! Wire identifiers and link-page boundaries shared by generators and readers.
 
-pub const LAYOUT: u8 = 2;
+pub const LAYOUT: u8 = 3;
 
 /// Layout zero is reserved for the frozen wire.
 pub const fn version(layout: u8) -> u16 {
@@ -46,20 +46,20 @@ mod tests {
     use crate::{lab, link, note, status, wake, wake::mailbox};
 
     #[test]
-    fn layout_two_identifiers() {
+    fn layout_three_identifiers() {
         assert_eq!(note::ELF_TYPE, 0x5250_3104);
-        assert_eq!(note::VERSION, 0x204);
-        assert_eq!(status::ABI_VERSION, 0x204);
-        assert_eq!(status::ABI_VALUE, 0x0204_4c52);
-        assert_eq!(wake::ABI, 0x204);
-        assert_eq!(SHM_HEADER_VERSION, 0x204);
+        assert_eq!(note::VERSION, 0x304);
+        assert_eq!(status::ABI_VERSION, 0x304);
+        assert_eq!(status::ABI_VALUE, 0x0304_4c52);
+        assert_eq!(wake::ABI, 0x304);
+        assert_eq!(SHM_HEADER_VERSION, 0x304);
         assert_eq!(layout(3), None);
         assert_eq!(layout(4), Some(0));
-        assert_eq!(layout(0x204), Some(2));
+        assert_eq!(layout(0x304), Some(3));
     }
 
     #[test]
-    fn layout_two_boundaries() {
+    fn layout_three_boundaries() {
         assert_eq!(
             [
                 link::HANDOFF_MAGIC,

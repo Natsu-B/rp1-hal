@@ -110,9 +110,9 @@ pub(crate) mod tests {
             (status::ABI, 0, false, Error::NoStatus),
             (
                 status::ABI,
-                status::abi_value(0x104),
+                status::abi_value(0x204),
                 false,
-                Error::Abi { firmware: 0x104 },
+                Error::Abi { firmware: 0x204 },
             ),
             (
                 status::ABI,

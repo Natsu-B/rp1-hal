@@ -246,7 +246,7 @@ jobs:
           --hot-exits ${{ matrix.hot_exits || '0' }}
       - name: Check the link NOTE version
         if: matrix.package == 'dual-core' || startsWith(matrix.package, 'ping-') || startsWith(matrix.package, 'l2-startup-') || matrix.package == 'takeover-q' || matrix.package == 'irq-proof' || matrix.package == 'shm-firmware'
-        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} --require-note-version 0x204
+        run: cargo rp1 check target/thumbv7m-none-eabi/release/${{ matrix.bin || matrix.package }} --require-note-version 0x304
       - name: Check the size budget
         if: matrix.budget
         run: cargo rp1 check target/thumbv7m-none-eabi/${{ matrix.profile || 'release' }}/${{ matrix.package }} --budget budgets.toml ${{ matrix.budget }}

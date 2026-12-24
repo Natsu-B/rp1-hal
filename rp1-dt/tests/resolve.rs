@@ -142,7 +142,7 @@ fn final_dtb_requires_the_matching_note_abi() {
         &mut fdt,
         "/rp1-firmware",
         "rp1,abi",
-        2u32.to_be_bytes().into(),
+        0x204u32.to_be_bytes().into(),
     );
     assert!(check_abi(&fdt));
     set(

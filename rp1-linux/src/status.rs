@@ -268,7 +268,7 @@ mod tests {
         assert!(matches!(error, Error::Abi { firmware: 2 }), "{error:?}");
         let error = error.to_string();
         assert!(
-            error.contains("RL v2") && error.contains("reads v516"),
+            error.contains("RL v2") && error.contains("reads v772"),
             "{error}"
         );
     }

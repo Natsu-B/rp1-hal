@@ -2604,14 +2604,14 @@ mod tests {
 
     #[test]
     fn required_note_version_accepts_decimal_and_hex() {
-        for number in ["516", "0x204"] {
+        for number in ["772", "0x304"] {
             let args = parse_check_args(&[
                 "fw.elf".into(),
                 "--require-note-version".into(),
                 number.into(),
             ])
             .unwrap();
-            assert_eq!(args.require.note_version, Some(0x204));
+            assert_eq!(args.require.note_version, Some(0x304));
         }
         for (flag, value) in [
             ("--require-schema", "4"),
@@ -2631,7 +2631,7 @@ mod tests {
             link_page_bytes: 0,
             exclusive_instructions: 0,
             link_irq: true,
-            note_version: 0x204,
+            note_version: 0x304,
             package: "fixture".into(),
             declaration_sha256: [0; 32],
             source: [0xab; 20],
@@ -2645,9 +2645,9 @@ mod tests {
             source: Some(source.repeat(20)),
             ..Require::default()
         };
-        assert!(require(0x204, "ab").check(&report).is_ok());
+        assert!(require(0x304, "ab").check(&report).is_ok());
         assert!(require(2, "ab").check(&report).is_err());
-        assert!(require(0x204, "ac").check(&report).is_err());
+        assert!(require(0x304, "ac").check(&report).is_err());
         // `--hot-exits`: the most hot exits the image may have; the error lists them.
         let mut report = report;
         report.hot_exits.direct.push(hot_exits::HotExit {
@@ -3741,11 +3741,12 @@ mod tests {
              0x52503104: rebuild the firmware with this tree"
         );
         let mut old_version = rp1_build::wire::elf_note(&desc);
-        old_version[24..26].copy_from_slice(&2u16.to_le_bytes());
+        old_version[24..26].copy_from_slice(&0x204u16.to_le_bytes());
         let error = descriptor(&old_version).unwrap_err().to_string();
         assert_eq!(
             error,
-            "unsupported RP1 note: the note descriptor has version 2, this reader reads 516 (wire 4 layout 2): \
+            "unsupported RP1 note: the note descriptor has version 516 (wire 4 layout 2), \
+             this reader reads 772 (wire 4 layout 3): \
              rebuild the firmware with this tree"
         );
         // An unsupported type with an empty descriptor reports no version.

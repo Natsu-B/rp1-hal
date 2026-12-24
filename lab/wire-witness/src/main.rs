@@ -52,7 +52,7 @@ fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
         .unwrap();
     let (mode, version) = MODE;
     if version != status::ABI_VERSION {
-        // proc0 is the sole ABI writer. The NOTE always describes layout 2.
+        // proc0 is the sole ABI writer. The NOTE always describes layout 3.
         unsafe {
             ((LINK_START as usize + status::ABI) as *mut u32)
                 .write_volatile(status::abi_value(version));

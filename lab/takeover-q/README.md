@@ -103,7 +103,7 @@ target=${CARGO_TARGET_DIR:-"$PWD/target"}
 image=$target/thumbv7m-none-eabi/release/takeover-q
 client=$target/aarch64-unknown-linux-musl/release/takeover-q-client
 cargo rp1 build --locked -p takeover-q --target thumbv7m-none-eabi --release
-cargo rp1 check "$image" --require-note-version 0x204 --hot-exits 0
+cargo rp1 check "$image" --require-note-version 0x304 --hot-exits 0
 python3 lab/check-stack-bound.py "$image"
 cargo build --locked --release --target aarch64-unknown-linux-musl -p takeover-q-client
 python3 lab/takeover-q/cut_order.py "$client"      # nothing splits the last stores and the release

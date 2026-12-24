@@ -505,3 +505,39 @@ fn lab_clear_precedes_start_and_propagates_failure() {
         }
     }
 }
+
+/// The loader refuses the NOTE of an image of the former layout.
+#[test]
+fn an_elf_with_a_layout_two_note_is_refused() {
+    let elf = |note: &[u8]| {
+        const NAMES: &[u8] = b"\0.note.rp1\0";
+        let mut b = vec![0u8; 52 + 2 * 40];
+        b[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        for (at, half) in [(16, 2u16), (18, 40), (46, 40), (48, 2), (50, 0)] {
+            b[at..at + 2].copy_from_slice(&half.to_le_bytes());
+        }
+        b[32..36].copy_from_slice(&52u32.to_le_bytes());
+        // Section 0 holds the names, section 1 is `.note.rp1`.
+        for (section, name, data) in [(52, 0u32, NAMES), (92, 1, note)] {
+            let (offset, size) = (b.len() as u32, data.len() as u32);
+            for (at, word) in [(0, name), (16, offset), (20, size)] {
+                b[section + at..section + at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            b.extend(data);
+        }
+        b
+    };
+    let descriptor = descriptor();
+    let mut note = Vec::new();
+    for word in [4, descriptor.len() as u32, note::ELF_TYPE] {
+        note.extend(word.to_le_bytes());
+    }
+    note.extend(b"RP1\0");
+    note.extend(&descriptor);
+    let current = elf(&note);
+    rp1boot::Elf::parse(&current).unwrap().rp1_note().unwrap();
+    note[24..26].copy_from_slice(&0x204u16.to_le_bytes());
+    let image = elf(&note);
+    let error = rp1boot::Elf::parse(&image).unwrap().rp1_note().err();
+    assert!(error.unwrap().contains("516 (wire 4 layout 2)"));
+}

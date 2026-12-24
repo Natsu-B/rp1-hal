@@ -34,7 +34,7 @@ LINK_PHYS = 0x1F_0040_C000
 # The lab's words in the link page are 0x3ec0..0x3eff; the status block starts at 0x40.
 LAB_WORDS = range(0x3EC0, 0x3F00, 4)
 COMMAND, REPLY = 0x3EC8, 0x3ECC
-ABI, ABI_VALUE = 0x44, 0x0204_4C52
+ABI, ABI_VALUE = 0x44, 0x0304_4C52
 TAG, DONE = 0x5331_0000, 1 << 31
 ROWS = (1, 2, 3, 4, 255)
 
@@ -144,7 +144,7 @@ def main():
     parser.add_argument("--trace-out")
     args = parser.parse_args()
     base, version, epoch = [int(x, 0) for x in subprocess.check_output(["lab-word", "check"], text=True).split()]
-    if (base, version) != (0x3EC0, 0x204) or not epoch or epoch & 1:
+    if (base, version) != (0x3EC0, 0x304) or not epoch or epoch & 1:
         parser.error("unexpected lab identity")
     scmi = Scmi(args.scmi, args.row) if args.scmi else None
     trace = Trace(args.row) if args.scmi and args.trace_out else None

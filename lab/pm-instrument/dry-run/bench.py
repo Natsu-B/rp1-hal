@@ -22,7 +22,7 @@ def launch(phase):
     else:
         package = next((root / "task").glob("packages-*"))
         identity = (package / "BUNDLE-ID").read_text().strip()
-        note = 516
+        note = 772
     manifest = (Path(os.environ["TFTP_DIR"]) / "manifest.txt").read_text().splitlines()
     assert manifest[0].split()[1].startswith(identity)
     (phase / "identity").write_text(identity)

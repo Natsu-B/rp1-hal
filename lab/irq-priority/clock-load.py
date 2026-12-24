@@ -41,7 +41,7 @@ def load(window, offset, trigger, summary, epoch):
     for label, marker, trial in probes:
         with summary.open("rb") as stream:
             if completed == 0:
-                if struct.unpack_from("<II", window, 0x40) != (epoch, 0x02044C52) or struct.unpack_from("<I", window, 0x40)[0] != epoch:
+                if struct.unpack_from("<II", window, 0x40) != (epoch, 0x03044C52) or struct.unpack_from("<I", window, 0x40)[0] != epoch:
                     raise RuntimeError("live firmware changed")
                 struct.pack_into("<I", window, offset, trigger)
             wait_for_marker(window, offset, marker)
@@ -63,7 +63,7 @@ def main():
     parser.add_argument("trigger", type=lambda value: int(value, 0))
     args = parser.parse_args()
     start, version, epoch = [int(x, 0) for x in subprocess.check_output(["lab-word", "check"], text=True).split()]
-    if (start, version) != (0x3EC0, 0x204) or not epoch or epoch & 1:
+    if (start, version) != (0x3EC0, 0x304) or not epoch or epoch & 1:
         parser.error("unexpected lab identity")
     offset = start + 8
     summary = Path("/sys/kernel/debug/clk/clk_summary")

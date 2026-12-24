@@ -41,7 +41,7 @@ fn note_layout_reserves_the_wake_mailbox() {
     assert_eq!(note::u32_at(&envelope, 8).unwrap(), note::ELF_TYPE);
     let parsed = Note::parse(note::descriptor(&envelope).unwrap()).unwrap();
     assert_eq!(parsed.version(), note::VERSION);
-    assert!(a.dts.contains("rp1,abi = <516>;"));
+    assert!(a.dts.contains("rp1,abi = <772>;"));
     let region = ShmRegion::parse(parsed.get(note::SHM_REGION).unwrap().value).unwrap();
     assert_eq!(region.sram_offset, 0x200);
     assert!(region.notify_irq);
@@ -51,7 +51,7 @@ fn note_layout_reserves_the_wake_mailbox() {
     assert_eq!(wake.flags, 1);
     assert_eq!(
         wake.value,
-        [4, 2, 0xc0, 0, 64, 0, 1, 26, 7, 0, 0, 0, 15, 0, 0, 0]
+        [4, 3, 0xc0, 0, 64, 0, 1, 26, 7, 0, 0, 0, 15, 0, 0, 0]
     );
     let config = note::LinkWake::parse(wake.value).unwrap();
     assert_eq!(
@@ -75,10 +75,10 @@ fn an_old_envelope_type_is_unsupported() {
 fn an_old_descriptor_version_is_unsupported() {
     let a = artifacts(STARTUP);
     let mut envelope = wire::elf_note(&a.note);
-    envelope[24..26].copy_from_slice(&2u16.to_le_bytes());
+    envelope[24..26].copy_from_slice(&0x204u16.to_le_bytes());
     assert_eq!(
         note::descriptor(&envelope).err(),
-        Some(Error::OtherVersion { found: 2 })
+        Some(Error::OtherVersion { found: 0x204 })
     );
     let mut descriptor = a.note;
     descriptor[8..10].copy_from_slice(&2u16.to_le_bytes());
@@ -143,7 +143,7 @@ fn malformed_wake_record_and_stale_layout_are_rejected() {
         // Unknown critical TLV (and missing LINK_WAKE).
         (wake - 8, 0x29, Error::UnknownCritical { kind: 0x29 }),
         (wake - 6, 0, record),                             // non-critical
-        (wake + 1, 1, Error::WakeAbi { found: 0x104 }),    // unknown wake ABI
+        (wake + 1, 2, Error::WakeAbi { found: 0x204 }),    // unknown wake ABI
         (wake + 2, 0x80, record),                          // mailbox overlaps status
         (wake + 4, 32, record),                            // mailbox truncated
         (wake + 6, 0, Error::Record { kind: note::LINK }), // wrong vector owner
@@ -388,9 +388,9 @@ fn append_record(note: &mut Vec<u8>, kind: u16, flags: u16, value: &[u8]) {
 }
 
 #[test]
-fn only_layout_two_is_accepted() {
+fn only_layout_three_is_accepted() {
     let mut bytes = artifacts(STARTUP).note;
-    for found in [3u16, 0x104, 4] {
+    for found in [3u16, 0x204, 4] {
         bytes[8..10].copy_from_slice(&found.to_le_bytes());
         assert_eq!(
             Note::parse(&bytes).err(),

@@ -7,7 +7,7 @@ from pathlib import Path
 from labverify import require
 
 MODES = {
-    "normal": ("02044c52", "Error: Note(OtherVersion { found: 516 })"),
+    "normal": ("03044c52", "Error: Note(OtherVersion { found: 772 })"),
     "live-abi-1": ("01044c52", "Error: Abi { firmware: 260 }"),
     "live-abi-3": ("00034c52", "Error: Abi { firmware: 3 }"),
 }
@@ -16,7 +16,7 @@ R24 = [
     "force: Abi { firmware: 260 }",
     "irq: Abi { firmware: 260 }",
     "lab-word: the firmware's status words are RL v260 (wire 4 layout 1), "
-    "this rp1-linux reads v516 (wire 4 layout 2): build the firmware and rp1-linux from the same tree",
+    "this rp1-linux reads v772 (wire 4 layout 3): build the firmware and rp1-linux from the same tree",
 ]
 ZERO = "[" + ", ".join(["00000000"] * 16) + "]"
 QUIET = ("WITNESS changed=0 first=0x0 old=0x0 new=0x0 "

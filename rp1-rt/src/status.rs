@@ -571,7 +571,7 @@ mod tests {
             word(offset).store(u32::MAX, Relaxed);
         }
         init_epoch();
-        assert_eq!(word(0x44).load(Relaxed), 0x0204_4c52);
+        assert_eq!(word(0x44).load(Relaxed), 0x0304_4c52);
         for offset in (0x48..=0x1fc).step_by(4) {
             assert_eq!(word(offset).load(Relaxed), 0, "offset {offset:#x}");
         }

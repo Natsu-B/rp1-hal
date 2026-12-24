@@ -74,8 +74,8 @@ fn session_header_binds_note_epoch_generation_and_caps() {
         unsafe { Header::open(base.wrapping_add(4), &hash, session, LATCHED_WAKE) }.err(),
         Some(HeaderError::Misaligned)
     );
-    assert_eq!(unsafe { ld(base, 8) }.to_le_bytes(), [4, 2, 64, 0]);
-    for (at, bad) in [(0, 0), (4, 0), (8, 0x0040_0104), (8, 0x0041_0204)] {
+    assert_eq!(unsafe { ld(base, 8) }.to_le_bytes(), [4, 3, 64, 0]);
+    for (at, bad) in [(0, 0), (4, 0), (8, 0x0040_0204), (8, 0x0041_0304)] {
         let good = unsafe { ld(base, at) };
         unsafe { st(base, at, bad) };
         assert_eq!(

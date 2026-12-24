@@ -21,9 +21,9 @@ image() {
     # shellcheck disable=SC2086 # the checks are words
     cargo rp1 check "$out/$label.elf" --require-source "$head" $checks
 }
-image dual-core dual-core '--require-note-version 0x204 --require-link-wake --budget budgets.toml dual-core'
-image startup-probes ping-startup-probes '--require-note-version 0x204 --require-link-wake'
-image peripherals peripherals '--require-note-version 0x204 --budget budgets.toml peripherals'
+image dual-core dual-core '--require-note-version 0x304 --require-link-wake --budget budgets.toml dual-core'
+image startup-probes ping-startup-probes '--require-note-version 0x304 --require-link-wake'
+image peripherals peripherals '--require-note-version 0x304 --budget budgets.toml peripherals'
 for package; do
     image "$package" "$package" ''
 done

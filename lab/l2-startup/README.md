@@ -1,4 +1,4 @@
-# l2-startup: startup faults of wire 4 layout 2
+# l2-startup: startup faults of wire 4 layout 3
 
 **HW, 2026-12-24.** The rows H1 (both vector owners), H2, H5 and attach passed on wire 4 layout 2.
 **STATIC.** The rows killed and posted passed too, but with an `rp1-linux` that did not take a start
@@ -57,7 +57,7 @@ image() {
     name=$1; package=$2; shift 2
     cargo rp1 build --locked -p "$package" --target thumbv7m-none-eabi --release "$@" &&
     cp "$target/thumbv7m-none-eabi/release/$package" "$out/$name.elf" &&
-    cargo rp1 check "$out/$name.elf" --require-note-version 0x204 --hot-exits 0
+    cargo rp1 check "$out/$name.elf" --require-note-version 0x304 --hot-exits 0
 }
 image h1-poll l2-startup-poll
 image h1-wake l2-startup-wake

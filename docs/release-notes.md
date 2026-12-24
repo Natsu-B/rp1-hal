@@ -76,12 +76,12 @@ STATIC
   within about 1 ms instead of at the end of the spin. Host tests; the core stop also HW,
   2026-12-24.
 
-- **Breaking. STATIC.** Wire 4 layout 2 replaces NOTE schema 3. Rebuild the firmware, the
+- **Breaking. STATIC.** Wire 4 layout 3 replaces NOTE schema 3. Rebuild the firmware, the
   loader, the Linux clients and the guest and lab tools together. The NOTE readers and
   the Linux clients refuse the other wire.
   - The NOTE, the DT's `rp1,abi`, the status words, `LINK_WAKE` and the DDR header carry one
-    version, `0x0204`. The declaration `schema` is 4 (or absent).
-  - `cargo rp1 check --require-schema` is now `--require-note-version` (`0x204`).
+    version, `0x0304`. The declaration `schema` is 4 (or absent).
+  - `cargo rp1 check --require-schema` is now `--require-note-version` (`0x304`).
   - NOTE records: `LINK` has a new form with per-core routes. `PLATFORM` replaces `SERVICES` and
     `SCMI_WAIT_ALARMS`, and `SAFETY` replaces `SAFETY_OUTPUTS`. Both are mandatory. The retired
     record kinds 0x25 to 0x27 are refused.
@@ -104,7 +104,7 @@ STATIC
   - A starter killed at any point no longer blocks startup. The next client that takes the
     startup lock reads the status again and, if there is no result, posts the request and rings.
     Without a result by the deadline it returns `Timeout` and can try again. A DIRTY listener
-    also allows IRQ reconnects, as on wire 3. This crash policy and layout 2 are still
+    also allows IRQ reconnects, as on wire 3. This crash policy and layout 3 are still
     provisional. Host tests; no hardware run.
   - Lab images declare the LAB window (0x3ec0, 64 B). The loader clears it before RP1 starts,
     and Linux reaches its words with `lab-word`.

@@ -277,7 +277,7 @@ class Verify(unittest.TestCase):
 
 
 class Command(unittest.TestCase):
-    def page(self, abi=0x0204_4C52):
+    def page(self, abi=0x0304_4C52):
         words = [0] * (command.PAGE // 4)
         words[16] = 2
         words[0x44 // 4] = abi

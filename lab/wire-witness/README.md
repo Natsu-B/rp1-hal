@@ -1,6 +1,6 @@
 # Wire-4 refusal witness (STATIC)
 
-The NOTE stays at wire 4 layout 2 (516) in all three images. The two feature builds
+The NOTE stays at wire 4 layout 3 (772) in all three images. The two feature builds
 change only the live ABI advertised to the clients. proc0 samples the fixed words,
 LAB and both doorbell force registers without serving requests.
 
@@ -25,7 +25,7 @@ for mode in normal live-abi-1 live-abi-3; do
     if [ "$mode" != normal ]; then features=(--features "$mode"); fi
     cargo rp1 build --locked -p wire-witness --release --target thumbv7m-none-eabi "${features[@]}"
     cp "$target/thumbv7m-none-eabi/release/wire-witness" "$out/$mode.elf"
-    cargo rp1 check "$out/$mode.elf" --require-note-version 0x204 --hot-exits 0
+    cargo rp1 check "$out/$mode.elf" --require-note-version 0x304 --hot-exits 0
 done
 ```
 
@@ -87,7 +87,7 @@ if [ "$mode" != control ]; then
 fi
 ```
 
-- Control requires three zero `W_RC` values, `0x3ec0 0x204` and epoch 2,
+- Control requires three zero `W_RC` values, `0x3ec0 0x304` and epoch 2,
   readback `0xA55A5AA5`, an initial quiet report and a final report of
   `WITNESS changed=1 first=0x3ec8 old=0x0 new=0xa55a5aa5 force0=0 force1=0 doorbells=0 requests=0`.
 - For refusals require `VERIFY_WIRE_WITNESS_PASS` and nonzero `W_RC` for each

@@ -3,11 +3,11 @@
 M3（proc0 / proc1）と Linux のユーザープロセスが共有メモリでやり取りする形式。実装は `rp1-proto`（no_std）1 つで、
 M3 側（`rp1-link`）と Linux 側（`rp1-linux`）の両方がそれを使う。ホストで単体試験できる形にする。
 
-STATIC（wire 4 layout 2）。ELF note type `0x52503104`、NOTE descriptor version 0x0204（`rp1_proto::note::VERSION`）、
-DDR 領域ヘッダーの版 0x0204（§1.3）、DT の `rp1,abi = <0x204>`。ファーム、ローダー、DT、Linux のクライアントは同じツリーからビルドしたものを組み合わせる。
+STATIC（wire 4 layout 3）。ELF note type `0x52503104`、NOTE descriptor version 0x0304（`rp1_proto::note::VERSION`）、
+DDR 領域ヘッダーの版 0x0304（§1.3）、DT の `rp1,abi = <0x304>`。ファーム、ローダー、DT、Linux のクライアントは同じツリーからビルドしたものを組み合わせる。
 古い版の NOTE やヘッダーは読み手が拒否する（`note::Error::OtherType` / `OtherVersion`、`HeaderError::Incompatible`）。
 
-**DOC。layout 2 は未凍結。** 単一の `rp1:shm` ノード、端点ごとの所有者語、リングの OFD lock、
+**DOC。layout 3 は未凍結。** 単一の `rp1:shm` ノード、端点ごとの所有者語、リングの OFD lock、
 fork 後の扱いと inode の同一性に関する規則がそろうまで凍結しない。
 
 主張には根拠の強さを付ける: HW（実機で確認）、STATIC（コードと試験から）、DOC（データシートなど）、HYP（仮説）。
@@ -48,9 +48,9 @@ fork 後の扱いと inode の同一性に関する規則がそろうまで凍�
 | 0x17c0〜0x18bf | SCMI shmem | Linux / SCMI の担当コア（既定 proc0） |
 | 0x3ec0〜0x3eff | LAB がある像のみ診断用。起動前にローダーがゼロ化 | lab |
 
-**STATIC（wire 4 layout 2）。** 版は `(layout << 8) | 4`。layout 0 は凍結版用。
-NOTE、DT、状態語、LINK_WAKE、DDR の版は 0x0204 と一致する必要がある。
-DDR +8 は長さ 64 と合わせて `04 02 40 00` の 4 B を照合する。
+**STATIC（wire 4 layout 3）。** 版は `(layout << 8) | 4`。layout 0 は凍結版用。
+NOTE、DT、状態語、LINK_WAKE、DDR の版は 0x0304 と一致する必要がある。
+DDR +8 は長さ 64 と合わせて `04 03 40 00` の 4 B を照合する。
 
 ### 1.2 配置の選択（`placement`）
 
@@ -68,7 +68,7 @@ DDR +8 は長さ 64 と合わせて `04 02 40 00` の 4 B を照合する。
 | オフセット | 型 | 内容 | 書く側 |
 |---|---|---|---|
 | 0 | `[u8; 8]` | `"RP1SHM\0\0"` | RP1 |
-| 8 | `u16` | 規約の版 = 0x0204 | RP1 |
+| 8 | `u16` | 規約の版 = 0x0304 | RP1 |
 | 10 | `u16` | ヘッダー長 = 64 | RP1 |
 | 12 | `u32` | 世代番号（§4.2）。奇数 = 初期化中、偶数 = 使用可 | RP1 |
 | 16 | `[u8; 32]` | note の SHA-256（Linux 側が自分の読んだ note と照合） | RP1 |
@@ -583,7 +583,7 @@ NOTE に宣言した DDR マッピング（パディングを含む）と対応�
 
 ### 4.2 初期化と失効
 
-DDR 領域ヘッダーは §1.3 の 64 B 形式で、offset 8 の版は 0x0204、offset 56 / 60 は boot epoch /
+DDR 領域ヘッダーは §1.3 の 64 B 形式で、offset 8 の版は 0x0304、offset 56 / 60 は boot epoch /
 accepted caps（いずれも LE `u32`）。ring ticket は `(boot_epoch, generation)`、
 mailbox ticket は boot epoch に属する。新しい boot epoch の世代は 2 から始まり、同じ epoch では未使用の偶数へ進む。
 再ロードで epoch が再び 2 になり DDR が残れば世代は 4、6 … と進み得る。世代の再利用が必要になればその boot の DDR 初期化を拒否する。
@@ -839,7 +839,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | オフセット | 語 | 内容 |
 |---|---|---|
 | 0x40 | `EPOCH` | proc0 が起動時に 奇数 → 両ブロックのゼロ化 → `ABI` → 偶数 の順に書く。`ABI` が一致していれば前の値（奇数なら 1 つ下の偶数）+ 2、でなければ 2。和が 0（`0xffff_fffe` からの桁あふれ）なら 2 にし、有効な `EPOCH` は 0 にならない（起動時ゼロの語がどの起動にも一致しない） |
-| 0x44 | `ABI` | `"RL"` + 版 `u16 = 0x0204`（語全体は `0x0204_4c52`） |
+| 0x44 | `ABI` | `"RL"` + 版 `u16 = 0x0304`（語全体は `0x0304_4c52`） |
 | 0x48 | `PLAT_PCIE` | STATIC: proc0 の `platform::prepare` が最初に 1（初期化中）を書き、`Prepared::start` が IRQ53 の有効化前に 2（Up）か 4（DetectorOff）を書く。以後は IRQ53 だけが書く（3 = Lost、4 = DetectorOff）。bits 0〜7: 0=未開始、1=初期化中、2=Up、3=Lost、4=DetectorOff。bits 8〜15: DetectorOff の理由（1=武装時に `PCIE_INTF` ≠ 0、2=空の入場 16 回）。bits 16〜31: Lost を検出したときの `PCIE_MONITOR2[31:16]` |
 | 0x4c | `PLAT_SCMI` | STATIC: SCMI の担当コア（宣言の `services.scmi.core`、既定 proc0）が書く。proc0 なら init が IRQ57 の有効化前に Serving を公開し、以後 IRQ57 が更新する。proc1 なら proc1 の `main` 前の開始処理が IO_BANK1 線の有効化前に公開し、以後その線のサーバーが更新する（proc0 は書かない）。bits 0〜7: 0=未開始、1=Serving、2=Quarantined。bits 8〜15: 予約（0）。bits 16〜31: Serving 中の要求数（飽和）、それ以外は 0 |
 | 0x50〜0x7f / 0x80〜0xaf | proc0 / proc1 のブロック | 下表 |

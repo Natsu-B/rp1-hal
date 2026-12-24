@@ -64,7 +64,7 @@ Images: `safe-outputs` (all rows), `safe-outputs` with one of the features `end-
   `LNXU` (0x55584e4c), then prints `SAFE_LINUX_READY`. The runner checks the rp1boot and
   Linux identities, the end of systemd's start (`is-system-running --wait` running or
   degraded, multi-user.target active), a dmesg without SCMI failures that shows `SCMI
-  max-rx-timeout: 30ms`, and the status ABI word (+0x44 = 0x02044c52), and only
+  max-rx-timeout: 30ms`, and the status ABI word (+0x44 = 0x03044c52), and only
   then writes the word with `lab-word write ready 0x55584e4c`, which repeats the ABI check. The
   image clears the word at start. Without the word the image does not go on (its last line never comes: FAIL). Every row that stops
   proc0 and every stimulus that ends a core comes after the word.

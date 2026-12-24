@@ -18,7 +18,7 @@ ATTEMPTS = (
     "force: Abi { firmware: 260 }\n"
     "irq: Abi { firmware: 260 }\n"
     "lab-word: the firmware's status words are RL v260 (wire 4 layout 1), "
-    "this rp1-linux reads v516 (wire 4 layout 2): build the firmware and rp1-linux from the same tree\n"
+    "this rp1-linux reads v772 (wire 4 layout 3): build the firmware and rp1-linux from the same tree\n"
 )
 GOOD = START + SAMPLE + CLIENT + ATTEMPTS + SAMPLE
 
@@ -27,7 +27,7 @@ class Witness(unittest.TestCase):
     def test_modes(self):
         self.assertIn("R23=not-shown", verify(GOOD, "live-abi-1"))
         for mode, abi, error in [
-            ("normal", "02044c52", "Note(OtherVersion { found: 516 })"),
+            ("normal", "03044c52", "Note(OtherVersion { found: 772 })"),
             ("live-abi-3", "00034c52", "Abi { firmware: 3 }"),
         ]:
             boot = f"WITNESS_START mode={mode} abi={abi} lab={LAB}\nARMED\n"
@@ -47,7 +47,7 @@ class Witness(unittest.TestCase):
     def test_sequence(self):
         for bad in [
             GOOD + GOOD, GOOD.replace("ARMED\n", ""), GOOD.replace("ARMED", "ARMED\nARMED"),
-            GOOD.replace("01044c52", "02044c52"), GOOD.replace("live-abi-1", "normal"),
+            GOOD.replace("01044c52", "03044c52"), GOOD.replace("live-abi-1", "normal"),
             GOOD.replace("00000000", "00000001", 1), GOOD.replace(", 00000000", "", 1),
             GOOD.replace(CLIENT, ""), GOOD.replace(CLIENT, CLIENT * 2),
             GOOD.replace("260", "3", 1), GOOD.replace(SAMPLE, "", 1),

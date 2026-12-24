@@ -519,7 +519,7 @@ def open_fixture(words):
 def controls(words):
     words[collect.CONTROL_DESC:collect.CONTROL_DESC + 2] = [0x200, 4 * collect.CONTROL_WORDS]
     e = (collect.LINK + 0x40) // 4
-    words[e:e + 2] = [2, 0x02044C52]
+    words[e:e + 2] = [2, 0x03044C52]
 
 
 class Firmware:

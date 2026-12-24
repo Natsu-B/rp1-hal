@@ -269,7 +269,7 @@ fn policy_properties_survive_overlay_application_without_targeting_gpiomem() {
                 assert_eq!(fdt.strings(firmware, "rp1,on-conflict"), [on_conflict]);
                 assert_eq!(fdt.strings(firmware, "rp1,gpiomem"), [gpiomem]);
                 assert_eq!(fdt.prop(firmware, "rp1,note").unwrap(), note);
-                assert_eq!(fdt.cells(firmware, "rp1,abi").unwrap(), [0x204]);
+                assert_eq!(fdt.cells(firmware, "rp1,abi").unwrap(), [0x304]);
                 if let Some(node) = fdt.find("/rp1/gpiomem@d0000") {
                     assert!(fdt.enabled(node)); // T4/T6 apply the policy.
                 }
@@ -833,7 +833,7 @@ fn link_overlay_requires_matching_abi_and_irq_route() {
     let irq = fdt
         .child(fdt.label("rp1").unwrap(), "rp1-irq@c040108000")
         .unwrap();
-    assert_eq!(fdt.cells(fw, "rp1,abi").unwrap(), [0x204]);
+    assert_eq!(fdt.cells(fw, "rp1,abi").unwrap(), [0x304]);
     assert_eq!(fdt.prop(fw, "rp1,note"), Some(note.as_slice()));
 
     let mut wrong_abi = fdt.clone();
