@@ -627,15 +627,15 @@ fn an_arming_call_never_asks_for_a_second_arm() {
     ] {
         let (mut bench, mut lease) = asking(1);
         set(&mut bench, arm, state);
-        // Before the store gap: not even a feed of the arm that ended.
+        // A feed is due (`asking`), but not for an arm that ended.
         assert_eq!(
-            lease.poll_arm(&mut bench, 105),
+            lease.poll_arm(&mut bench, 110),
             Poll::Ready(Err(ArmError::Refused)),
             "{state:?}({arm})"
         );
         assert!(bench.lease_stores.is_empty(), "{:x?}", bench.lease_stores);
         assert_eq!(
-            lease.poll_arm(&mut bench, 106),
+            lease.poll_arm(&mut bench, 111),
             Poll::Ready(Err(ArmError::NotArming))
         );
         // Deciding again is a new call. It may use the offer already there, never arm 1.
@@ -718,14 +718,17 @@ fn an_unknown_state_is_an_error_in_every_call() {
         assert_eq!(Lease::take(&mut bench, 10, 0), Err(unknown));
         assert!(bench.lease_stores.is_empty());
 
-        let (mut bench, mut lease) = asking(1);
-        bench.safe_state = word;
-        assert_eq!(
-            lease.poll_arm(&mut bench, 105),
-            Poll::Ready(Err(ArmError::Unavailable(unknown)))
-        );
-        assert_eq!(bench.lease_stores, [LeaseWord::cancel(1).word()]);
-        assert_eq!(lease.armed(), None);
+        // The cancel is the only store, also when a feed is due.
+        for now in [105, 110] {
+            let (mut bench, mut lease) = asking(1);
+            bench.safe_state = word;
+            assert_eq!(
+                lease.poll_arm(&mut bench, now),
+                Poll::Ready(Err(ArmError::Unavailable(unknown)))
+            );
+            assert_eq!(bench.lease_stores, [LeaseWord::cancel(1).word()]);
+            assert_eq!(lease.armed(), None);
+        }
 
         let (mut bench, mut lease) = asking(1);
         set(&mut bench, 1, State::Armed);
@@ -739,19 +742,22 @@ fn an_unknown_state_is_an_error_in_every_call() {
 /// All ones during a call: nothing is stored over the dead link, and the request is forgotten.
 #[test]
 fn a_dead_link_ends_an_arming_call_without_a_store() {
-    let (mut bench, mut lease) = asking(1);
-    bench.safe_state = u32::MAX;
-    assert_eq!(
-        lease.poll_arm(&mut bench, 105),
-        Poll::Ready(Err(ArmError::Unavailable(Unavailable::Down)))
-    );
-    lease.disarm(&mut bench);
-    assert!(bench.lease_stores.is_empty(), "{:x?}", bench.lease_stores);
-    // The old request never becomes this lease's arm again.
-    set(&mut bench, 1, State::Armed);
-    lease.begin_arm(&mut bench, 200, None);
-    assert_eq!(lease.poll_arm(&mut bench, 200), Poll::Pending);
-    assert_eq!(lease.armed(), None);
+    // Before a feed is due (`asking` gives a store gap of 10) and when it is.
+    for now in [105, 110] {
+        let (mut bench, mut lease) = asking(1);
+        bench.safe_state = u32::MAX;
+        assert_eq!(
+            lease.poll_arm(&mut bench, now),
+            Poll::Ready(Err(ArmError::Unavailable(Unavailable::Down)))
+        );
+        lease.disarm(&mut bench);
+        assert!(bench.lease_stores.is_empty(), "{:x?}", bench.lease_stores);
+        // The old request never becomes this lease's arm again.
+        set(&mut bench, 1, State::Armed);
+        lease.begin_arm(&mut bench, 200, None);
+        assert_eq!(lease.poll_arm(&mut bench, 200), Poll::Pending);
+        assert_eq!(lease.armed(), None);
+    }
 }
 
 /// The table of what the trip words can say. The state is decoded before `TRIP_ARM` is looked

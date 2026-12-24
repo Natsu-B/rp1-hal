@@ -1840,9 +1840,15 @@ fn a8_needs_the_cancel_even_after_a_cancel() {
 fn a9_needs_trip_arm_first() {
     caught(Mutation::TripArmLast, Config::TRIPS, "A9");
 }
+/// Without trips: any run found here is a run of [`Config::CALM`], whose space exceeds the limit
+/// before the violation.
 #[test]
 fn a10_needs_the_arm_in_the_cancel() {
-    caught(Mutation::TakeWritesZero, Config::CALM, "A10");
+    let calm = Config {
+        trips: false,
+        ..Config::CALM
+    };
+    caught(Mutation::TakeWritesZero, calm, "A10");
 }
 /// Losing a request ends the arming call: with the old rule, one call releases the outputs under
 /// one arm and, after its trip, asks for the next.

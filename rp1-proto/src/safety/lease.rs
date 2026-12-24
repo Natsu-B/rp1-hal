@@ -615,7 +615,7 @@ impl Lease {
             deadline: timeout.map(|t| now.saturating_add(t)),
         };
     }
-    /// One look at the watcher: ask for a new offer, feed the request, or see it armed.
+    /// One look at the watcher: ask for a new offer, or feed the request and see it armed.
     pub fn poll_arm(&mut self, link: &mut impl Link, now: u64) -> Poll<Result<u32, ArmError>> {
         let Hold::Arming { deadline } = self.hold else {
             return Poll::Ready(Err(ArmError::NotArming));
@@ -624,9 +624,7 @@ impl Lease {
             self.cancel(link);
             return Poll::Ready(Err(ArmError::Timeout));
         }
-        if self.arm != 0 {
-            self.store_feed(link, now, false);
-        }
+        // The state first: no feed over a dead link, under an unknown state or for an ended arm.
         let SafeState {
             arm: offered,
             state,
@@ -642,15 +640,17 @@ impl Lease {
             }
         };
         if self.arm != 0 {
-            if offered == self.arm {
-                match state {
-                    State::Armed => {
-                        self.hold = Hold::Armed;
-                        return Poll::Ready(Ok(self.arm));
-                    }
-                    State::Idle | State::Preparing => return Poll::Pending,
-                    _ => {}
+            if offered == self.arm && matches!(state, State::Idle | State::Preparing | State::Armed)
+            {
+                if self.store_feed(link, now, false) {
+                    // Non-posted: the feed lands within this call, as the feed budget assumes.
+                    link.load(Word::SafeState);
                 }
+                if state != State::Armed {
+                    return Poll::Pending;
+                }
+                self.hold = Hold::Armed;
+                return Poll::Ready(Ok(self.arm));
             }
             // Refused: the watcher left this arm, possibly after a release. Asking for the next
             // one here would release the outputs again without a new decision.
@@ -733,12 +733,13 @@ impl Lease {
         self.stored_at = Some(now);
     }
     /// Store the next feed. A request (`first`) always stores; any feed on a new arm asks for it.
-    fn store_feed(&mut self, link: &mut impl Link, now: u64, first: bool) {
+    /// Whether it stored.
+    fn store_feed(&mut self, link: &mut impl Link, now: u64, first: bool) -> bool {
         let soon = self
             .stored_at
             .is_some_and(|at| now.wrapping_sub(at) < self.store_gap);
         if soon && !first {
-            return;
+            return false;
         }
         self.feed = next_feed(self.feed);
         let word = LeaseWord {
@@ -747,6 +748,7 @@ impl Lease {
         };
         link.store(Word::Lease, word.word());
         self.stored_at = Some(now);
+        true
     }
 }
 
