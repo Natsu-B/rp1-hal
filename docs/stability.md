@@ -43,11 +43,13 @@ After the freeze, changing any of these needs a new wire version:
 - Shared memory: the DDR header, ring slots and control words, block layout and the order of
   publication, acknowledgement and notification ([protocol.md](protocol.md)).
 - The rule for reserved words: write 0, and ignore the value read where the layout says so.
-- The Linux ownership rules: the lock bytes and the owner words.
+- The Linux ownership rules: the lock bytes of `rp1:link` (0, 1, 3 and 16 + i for region i) and the
+  owner words. The words of the region bytes are reserved for the holder of the byte and are never
+  written in 1.0, so 0 says nothing about an earlier owner.
 - The NOTE header, record kinds, record layouts and which records are mandatory
   ([declaration-and-note.md](declaration-and-note.md) §2), and the algorithm of a message's type id.
-- The names of the UIO nodes and the properties of the firmware's DT node that Linux or the
-  loader reads.
+- The names and ranges of the UIO nodes, the region names they reserve, and the properties of the
+  firmware's DT node that Linux or the loader reads.
 - The bundle header and the `rp1.bundle=` token, and the words the loader hands to the firmware.
 
 Constants for reserved values are not a promise that a feature exists.

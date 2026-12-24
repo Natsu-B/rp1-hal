@@ -69,7 +69,7 @@ doorbell = 27                             # Linux → このコアのドアベ�
 heartbeat = { period_ms = 100 }           # 任意: このコアが rp1_rt::status::beat() を N ms ごとに呼ぶ。Linux の health 判定に使う（protocol.md §9）
 
 [[package.metadata.rp1.shm]]
-name = "down"                             # [a-z][a-z0-9_]{0,23}。UIO 名は rp1:<name>
+name = "down"                             # [a-z][a-z0-9_]{0,23}。link / header / shm / doorbell / irq / timer は予約
 kind = "ring"                             # "ring" | "block" | "channel" | "rpc"
 direction = "linux-to-rp1"
 core = "proc1"                            # M3 側でハンドルを受け取るコア
@@ -184,7 +184,7 @@ schema 4 では `notify` は既定で両方向 `irq`。`notify = { dn = "irq", u
 `irq` の dn には `doorbell`、up には同じコアの `host_irq` が必要。ドアベルのピンは
 `doorbell` が所有する。`direction`・`overflow`・`writer`・`type`・`placement` は省く。
 
-1 項目につき 2 つの物理領域を数える（上限は合計 32）。UIO は `rp1:ping-dn`、`rp1:ping-up`。
+1 項目につき 2 つの物理領域を数える（上限は合計 32）。NOTE の領域名は `ping-dn`、`ping-up`。
 生成される `rp1::link::Ping` は `Proc1Link::ping` の型。Linux は `fw.client("ping")` で開く。
 `channel` は `fw.channel(name)` で開く。
 
@@ -525,7 +525,7 @@ SRAM が空ならオフセット 0。空でなければ 0x200 以上で 64 B 境
 |---|---|---|
 | ローダー | ENTRY、SHM_AREA（ハンドオフ）、OWNERSHIP（当てた後の DTB の検査、§3.2）。overlay 本体は `.rp1.dtbo` | 知らない critical レコード・CRC 不一致・DTB の印（§3.2）と不一致 → RP1 を起動せず停止（ログに理由） |
 | Linux 側 `rp1-linux` | overlay が載せたコピー（`/rp1-firmware` ノードの `rp1,note` プロパティ）の SHM_*、LINK、RPC、FIRMWARE | 型 ID 不一致・名前が無い → `Err` |
-| `cargo rp1 check --dtb` | OWNERSHIP、LOG、SHM_AREA/SHM_REGION、note 全体 | ローダーと同じコード（`rp1_dt::check::enforce`）で起動時の結果を予測して表示する（STATIC）。ローダーが停止する場合（保護ノード、`on_conflict = "refuse"`、DT の不備）は失敗。衝突によるノードの無効化は既定で失敗、`--allow-boot-disable` で警告。gpiomem 方針だけの無効化は表示だけ。予測が起動時と一致するのは、渡した DTB がファームの渡す DTB と同じときだけ（[build.md](build.md) §3）。衝突として数えるもの（§3.2 手順 3）: 有効なノードの `pinctrl-N` が `rp1_gpio` 配下のグループで RP1 所有ピンを設定、所有ブロックのノード（`rp1_uartN` 等）が有効・ラベルが無い、authority=rp1 なのに `rp1_clocks` が有効、`rp1-shm` 予約が SHM_AREA と違う・他の予約や `/memreserve/` と重なる、`rp1:<name>` の UIO が領域と違う、`/rp1-firmware rp1,note` が ELF の note と違う、有効な gpio-hog・`gpio(s)`/`*-gpio(s)` の利用者が `gpio-reserved-ranges` の線を使う、`/openamp-address-space`（旧 PoC の基準 DT の OpenAMP remoteproc）が有効 |
+| `cargo rp1 check --dtb` | OWNERSHIP、LOG、SHM_AREA/SHM_REGION、note 全体 | ローダーと同じコード（`rp1_dt::check::enforce`）で起動時の結果を予測して表示する（STATIC）。ローダーが停止する場合（保護ノード、`on_conflict = "refuse"`、DT の不備）は失敗。衝突によるノードの無効化は既定で失敗、`--allow-boot-disable` で警告。gpiomem 方針だけの無効化は表示だけ。予測が起動時と一致するのは、渡した DTB がファームの渡す DTB と同じときだけ（[build.md](build.md) §3）。衝突として数えるもの（§3.2 手順 3）: 有効なノードの `pinctrl-N` が `rp1_gpio` 配下のグループで RP1 所有ピンを設定、所有ブロックのノード（`rp1_uartN` 等）が有効・ラベルが無い、authority=rp1 なのに `rp1_clocks` が有効、`rp1-shm` 予約が SHM_AREA と違う・他の予約や `/memreserve/` と重なる、UIO ノード `rp1:link`・`rp1:header`・`rp1:shm`・`rp1:doorbell` が 1 つでない・範囲か compatible が違う、`/rp1-firmware rp1,note` が ELF の note と違う、有効な gpio-hog・`gpio(s)`/`*-gpio(s)` の利用者が `gpio-reserved-ranges` の線を使う、`/openamp-address-space`（旧 PoC の基準 DT の OpenAMP remoteproc）が有効 |
 
 ### 2.4 Link wake
 
@@ -581,7 +581,7 @@ Linux 側の調整はすべてビルド時に overlay として作る。ロー�
 | クロック | clk-rp1 を無効化し、`/firmware/scmi`（`arm,scmi`、`mboxes = <&rp1_mbox 0>`、shmem は `&sram` 配下の `scmi@d7c0`）を足し、`rp1_uart0..5` の `clocks` を SCMI の uart(1)/uart_apb(0) に付け替える。同じ mailbox ch0 を使う標準の RP1 ファームのクライアント（`rp1_firmware`、`rp1_fw_shmem`）と、標準ファームを要する `rp1_pio` を無効化。`rp1_adc`/`rp1_eth`/`rp1_dma` などのクロックも SCMI に付け替える。`pcie2` に `brcm,tperst-clk-ms = <20>`（Linux が PERST を refclk を出したまま 20 ms 保持してから RP1 の endpoint を離す。保持なしの cold boot 2 回で RP1 の BAR が割り当たらず、保持ありでは割り当たった。HW 2026-10-08、旧ファーム、回数は少なく原因は切り分けていない。rp1-hal で保持なしは未試験） | CLOCK（authority = rp1 のときだけ） |
 | 予約ピンの利用者（ボード表） | GPIO 28..53 は Linux 用のため、RP1 の所有ピンとして予約しない | ボード表（rpi-cm5） |
 | ログ | UART0 のノードを `disabled` | LOG |
-| 共有メモリ | `reserved-memory`（no-map、連続）1 つと、shm ごとの `generic-uio` ノード（名前 `rp1:<name>`、領域）。IRQ は別の `rp1:irq` ノード（宣言時） | SHM_* |
+| 共有メモリ | `reserved-memory`（no-map、連続）1 つと、`generic-uio` ノード `rp1:header`、全領域をまとめた `rp1:shm`（領域があるときだけ）。IRQ は別の `rp1:irq` ノード（宣言時） | SHM_* |
 | Linux 向けの note のコピー | `/rp1-firmware { rp1,note = [note のバイト列]; }` | note 全体（OWNERSHIP を含む） |
 
 - 外部参照はボード表が持つラベル（Raspberry Pi の DTB が持つ `__symbols__`）で書く。overlay は `-@` 付きでコンパイルする。

@@ -76,7 +76,8 @@ word descriptor. A struct descriptor such as `&target_type` is unsupported.
 [ping.c](../rp1-capi/examples/ping.c) calls the `ping` RPC of the
 [dual-core firmware](../examples/dual-core). It needs what `linux-ping` needs: that firmware and
 the boot note from the same build, and access to the `rp1:*` UIO devices as root or through the
-[generated udev rules](getting-started.md#6-first-run-and-troubleshooting).
+[generated udev rules](getting-started.md#6-first-run-and-troubleshooting). A container must
+bind-mount the host's `/dev/uioN` nodes.
 
 ```sh
 ./ping 1000
@@ -96,7 +97,13 @@ The program prints `PING_RTT` with the round trip times, then
   thread returns from its start function, not in a thread-local destructor.
 - **Deadlines are absolute.** `rp1_deadline_after_us` makes one from a duration, and one deadline
   can bound several calls. They are approximate, and a signal does not end a wait.
-- **After `fork`**, the child calls `exec` or `_exit` and nothing of this library.
+- **After `fork`**, the child calls `exec` or `_exit` and nothing of this library. Daemonize
+  before `rp1_open`. Until it calls one of them, the child also holds the locks of its parent.
+- **Never close the library's file descriptors**, for example with `close_range`. That releases the
+  locks while the handles can still write, so a second client could open the same endpoint.
+- **`BUSY` can be transient** because of such a child. Retry until a deadline of your own.
+- **A client that dies** may have had its last RPC run or not, and RP1 keeps the last command it
+  received. The other [limits](protocol.md#42-初期化と失効) of a client's end also apply.
 - **An internal error aborts the process.**
 
 ## Errors

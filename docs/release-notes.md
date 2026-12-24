@@ -87,6 +87,13 @@ STATIC
     record kinds 0x25 to 0x27 are refused.
   - Link page: shared regions start at 0x200, at most 32 of them, and startup clears the words
     below. The overlay has an `rp1:doorbell` node only if a doorbell is declared.
+  - One UIO node `rp1:shm` replaces the node per region. It covers all regions and exists if at
+    least one is declared. **There is no permission per region any more**: whoever may write the
+    node can write every region, so its group is one trusted group. `shm` is a reserved region name.
+    The loader and `cargo rp1 check --dtb` require exactly one enabled node with the exact range.
+  - An endpoint is owned through a lock on byte 16 + i of `rp1:link`, where i is its place among the
+    region records, instead of a `flock` of its node. Containers must bind-mount the host's
+    `/dev/uioN`. The [limits](protocol.md#42-初期化と失効) of a client change in one place.
   - The loader must clear link offsets 0x000 through 0x047, including EPOCH and ABI,
     before writing the handoff. Clients require epoch 2 for writable access and Ready
     joins. A later stable epoch gives `TakeoverUnproven`. Status remains readable.

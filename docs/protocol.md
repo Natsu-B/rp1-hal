@@ -7,8 +7,7 @@ STATIC（wire 4 layout 3）。ELF note type `0x52503104`、NOTE descriptor versi
 DDR 領域ヘッダーの版 0x0304（§1.3）、DT の `rp1,abi = <0x304>`。ファーム、ローダー、DT、Linux のクライアントは同じツリーからビルドしたものを組み合わせる。
 古い版の NOTE やヘッダーは読み手が拒否する（`note::Error::OtherType` / `OtherVersion`、`HeaderError::Incompatible`）。
 
-**DOC。layout 3 は未凍結。** 単一の `rp1:shm` ノード、端点ごとの所有者語、リングの OFD lock、
-fork 後の扱いと inode の同一性に関する規則がそろうまで凍結しない。
+**DOC。layout 3 は未凍結。** 凍結までは予告なく変わりうる。凍結版は layout 0 になる。
 
 主張には根拠の強さを付ける: HW（実機で確認）、STATIC（コードと試験から）、DOC（データシートなど）、HYP（仮説）。
 
@@ -32,7 +31,12 @@ fork 後の扱いと inode の同一性に関する規則がそろうまで凍�
 - 配置は宣言で選べる（`placement`、§1.2）。v0.1 が実装するのは `reader-local`（既定）だけ。
 - link ページは BAR2 の 16 KiB 1 枚を UIO（名前 `rp1:link`）で見せる。リングごとに別ページにはできない（共有 SRAM は 4 ページしかない）ので、
   link ページは全リングで共用する。ファームのイメージは残り 48 KiB（`0x2000_0000..0x2000_c000`）に収める。
-- DDR 領域は `shm` ごとに UIO（名前 `rp1:<name>`）を分ける（権限を分けられる）。
+- DDR 領域はヘッダー（`rp1:header`、先頭の 64 KiB）と、残りの全領域をまとめた 1 つの UIO（`rp1:shm`）で見せる。
+  `rp1:shm` は `0x2201_0000` から NOTE の最後の領域の終わりまで。領域の宣言が無ければノードも無い。
+  `shm` は予約名で、領域には使えない（NOTE の読み手も拒否する）。Linux はアドレスの一致と、自分の NOTE の範囲以上の大きさを確かめ、
+  1 回だけ mmap して領域ごとに切り出す。
+- **領域ごとの権限はない。** `rp1:shm` を書き込みで開ける利用者は全領域を読み書きできる。書き込みで開くグループの利用者全員を
+  互いに信頼できるものとして扱う（§4.2 の限界 6）。
 
 ### 1.1.1 link ページの先頭（`rp1_proto::link`、`rp1_proto::status`）
 
@@ -43,7 +47,7 @@ fork 後の扱いと inode の同一性に関する規則がそろうまで凍�
 | 0x40〜0xaf | ファームの状態語（§9） | rp1-rt |
 | 0xb0〜0xbf | 予約 0 | proc0 |
 | 0xc0〜0xff | link wake mailbox（§4.1） | proc0 / Linux |
-| 0x100〜0x1ff | 0x144 と 0x14c は起動と listener の所有者語（§4.1）。ほかは予約 0 | proc0 / Linux |
+| 0x100〜0x1ff | 0x144 と 0x14c は起動と listener の所有者語、0x180〜0x1ff は端点用の予約語で誰も書かない（§4.1）。ほかは予約 0 | proc0 / Linux |
 | 0x200〜0x3eff | 宣言領域の SRAM 部分（下記の予約を除く） | 端点 |
 | 0x17c0〜0x18bf | SCMI shmem | Linux / SCMI の担当コア（既定 proc0） |
 | 0x3ec0〜0x3eff | LAB がある像のみ診断用。起動前にローダーがゼロ化 | lab |
@@ -551,6 +555,16 @@ caps（`rp1_proto::wake`）: bit 0 `LATCHED_WAKE`、bit 1 `STARTUP_WAKE`、bit 2
 相手が眠る経路のドアベルと credit 通知は残す。最初の成功で待ち方が決まり、同じハンドルで別の待ち方を指定すると `Unsupported`。
 `LINK_WAKE` の startup pin 0xff は有効な符号だが、1.0 のクライアントは書き込み前に `Unsupported` を返す。
 
+`rp1:link` の OFD lock の byte（`rp1_proto::wake::owner`）。閉じるかプロセスが終わるとカーネルが解放する:
+
+| byte | 取り方 | 意味 |
+|---|---|---|
+| 0 | 共有 | link ページを使っている client |
+| 1 | 排他 | 起動の担当 |
+| 2 | — | 予約 |
+| 3 | 排他 | `rp1:irq` の listener |
+| 16 + i | 排他 | NOTE の i 番目（0 から）の `SHM_REGION` を開いている端点。1 領域に 1 つ（§4.2） |
+
 byte k（1、3）の保持者だけが `OWNER[k]`（0x140 + 4k）を書く。取得後に所有者語を読み、EPOCH、ABI、BOOT_EPOCH、
 窓、再度の EPOCH と手元の epoch を照合する。0（未使用）か 2（CLEAN）なら 1（DIRTY）を書いて readback してから使用する。
 不正値は拒否する。正常終了では書き込みを排出して同じ照合を行い、最後に CLEAN を書いて readback する。
@@ -558,7 +572,10 @@ DIRTY は前の保持者が後始末なしで終わった印で、lock を取れ
 lock を取れない間は要求を書かず、ドアベルも鳴らさない（前の担当は生きている）。
 byte 1 を引き継いだ client は R-4 に従う: status を読み直し、結果があればそれを使い、0 なら自分の要求を書いて鳴らす。
 前の担当が要求を書く前に終わっても、書いてから鳴らす前に終わっても同じで、期限でも結果がなければ `Timeout` を返して再試行できる。
-この引き継ぎの規則は未凍結。前の保持者の posted 書き込みが後継の書き込みより先に着くことは、実機で確認していない（HYP）。
+この引き継ぎの規則は未凍結。前提とする順序は §4.2 の限界 2。
+
+端点の語 `OWNER[16 + i]`（0x180 + 4i、0x180〜0x1ff）の書き手は byte 16 + i の保持者だけとする。1.0 の Linux は書かず、読まない。
+値 0 は前の所有者について何も示さない（異常終了したかどうかも分からない）。
 同一経路の readback による排出は §2.4 の前提に依存する（HYP）。
 
 | `SHM_STATUS`（`0x1c`） | 意味 | Linux の `wait_ready` が返すもの |
@@ -588,12 +605,30 @@ accepted caps（いずれも LE `u32`）。ring ticket は `(boot_epoch, generat
 mailbox ticket は boot epoch に属する。新しい boot epoch の世代は 2 から始まり、同じ epoch では未使用の偶数へ進む。
 再ロードで epoch が再び 2 になり DDR が残れば世代は 4、6 … と進み得る。世代の再利用が必要になればその boot の DDR 初期化を拒否する。
 
-**STATIC、ホスト試験。同じセッションでの client の交代**: 端点の open は、端点の lock を取った後、最初の index を読む前に
-link page の `SHM_GENERATION` をもう一度照合する。変わっていれば `PeerDown(Restarted)`。
+**STATIC、ホスト試験。同じセッションでの client の交代**: 端点の open は `rp1:link` の byte 16 + i を排他で取る。
+channel と RPC は 2 本のリングの 2 byte。取れなければ `Busy`（同じプロセスの別の handle が持っていても）。
+lock の後、最初の index を読む前に link page の `SHM_GENERATION` をもう一度照合する。変わっていれば `PeerDown(Restarted)`。
+lock は端点の handle を閉じるか、保持するプロセスが終わると外れ、後継は残った index から続ける。
+この排他は規則に従う client の間のもので、`rp1:shm` を直接書くプログラムは止めない。
 
-**残る限界**: client が異常終了すると、後継の client から見て、直前の batch がもう一度届くことがあり、
-終了の直前に枠を解放したメッセージは、処理されないまま失われることがある。実行中だった RPC は、RP1 が実行したかどうか分からない。
-順序や重複を区別する必要があれば、メッセージ自身に番号を持たせる。
+**限界**（この版で残るもの）:
+
+1. client が異常終了すると、後継の client から見て、直前の batch がもう一度届くことがあり、
+   終了の直前に枠を解放したメッセージは、処理されないまま失われることがある。実行中だった RPC は、RP1 が実行したかどうか分からない。
+   順序や重複を区別する必要があれば、メッセージ自身に番号を持たせる。
+2. 引き継ぎは、前の保持者の posted 書き込みが、lock を取った後継の書き込みより先に着き、後継の読み出しにも見えることに依存する。
+   カーネルの文書が定める lock と MMIO の順序、PCIe の「読み出しは先の posted 書き込みを追い越さない」から導ける（DOC）。
+   ただしカーネルの文書は `writel` などについて書いており、ユーザープロセスの store に当てはめるのは arm64 の実装の読みによる。
+   このボードの host bridge がコア間でもそれを守ることは、実機で資格確認していない（HYP）。
+3. client が終わっても、RP1 は最後に受け取った指令を保つ。client の停止で出力を安全側へ戻す仕組み（lease）は、まだこの層に無い。
+   ファームが自分で期限を持つこと。
+4. `fork` した子は `exec` か `_exit` だけを呼び、この crate の handle を使わない。daemon にするなら `Firmware::open` より前に行う。
+   `exec` か `_exit` までの間、子は親の lock も持ち続ける。その間に親が閉じても、別の client の open は `Busy` になりうる。
+   `Busy` は一時的なことがあるので、期限まで再試行する。
+   ライブラリの fd をアプリケーションが閉じてはならない（`close_range` など）。lock だけが外れ、handle は書けるままなので、別の client も同じ端点を開ける。
+5. コンテナにはホストの `/dev/uioN` を bind mount で渡す。lock は inode に付くので、`mknod` などで作った別のノードを開くと排他が効かない。
+6. 全領域で 1 つの信頼できるグループ。領域ごとの権限は無い（§1.1）。
+7. overwrite リングの 2^32 件の限界（§2.3）。writer が 1 つの block の区間を開いたまま writer が終わると、`write` か `reclaim` が要る（§5）。
 
 **前提（コードは確かめない）**: 領域を再利用する前に、前のセッションの writer がすべて止まり、出した posted 書き込みと DMA が
 排出されていること。proc0 の起動処理は窓を張り、領域をゼロ化して公開するだけで、古い Linux プロセスの mapping を取り上げたり、
@@ -812,7 +847,7 @@ size = 16 + 2 * stride      size_of::<T>() は 1..=1024
 | `Unsupported` | ファームか端点がその待機・capability を持たない。起動では pin なし、提供 caps の不一致、必須 caps の不足（Ready 参加時も含む） |
 | `NoSharedMemory` | NOTE が共有メモリを宣言していない |
 | `Startup(StartupError)` | RP1 がこの boot の共有メモリ起動を拒否した（§4.1） |
-| `Busy` | listener か端点を別の所有者が持っている、RPC の枠がすべて未回収、block の書き込み区間が開いているか、開いたまま残っている（§5） |
+| `Busy` | listener か端点を別の所有者が持っている（所有者の `fork` した子が `exec` する前なら一時的。§4.2）、RPC の枠がすべて未回収、block の書き込み区間が開いているか、開いたまま残っている（§5） |
 | `NoSuchEndpoint` | その名前で開ける端点が無い: その名前の ring・block が NOTE に無い、名前が `-` を含む（`<name>-dn` / `<name>-up` は channel・RPC の片側で、その端点からだけ開く）、channel・RPC を他方として宣言された名前で開いた（RPC を channel として、channel や未宣言の名前を RPC として）、channel の 2 本のリングがどちらも無い。存在する ring・block の種類・向き・型が違うときは `WrongEndpoint`。ファームが宣言する端点を開く |
 | `PeerDown(PeerDown)` | RP1 がもう使えない（セッションの有無を問わない）: `Terminal { core, state, reason }`（コアが停止・panic・fault を公開）、`Restarted`（操作がセッションか ticket をもう確かめられず、診断の読み出しでは `LinkDown` と分からなかった。原因の 1 つは RP1 の再起動で、boot epoch か世代が変わる。publisher（送信と credit）の確認か seq の readback の失敗は、続く `SHM_STATUS` の読み出しで分ける（§4.2））、`LinkDown`（その操作の診断の読み出しで到達できないと分かった: BAR2 の読み出しが `0xffff_ffff`（PCIe link down。`Firmware::open`・`Monitor::status`・起動・セッション）、RP1 が窓の喪失 `SHM_WINDOW_LOST` を公開した（起動・セッション）、起動中に公開された `PLAT_PCIE` が `PcieState::Lost`。`Monitor::status` がこれを返すのは ABI 語か EPOCH が全 1 のときだけで、公開された `SHM_WINDOW_LOST` は `Ok(Status { shm: ShmState::WindowLost, .. })` として返す。再試行では戻らない。CM5 を再起動する）、`Supervisor`（独立した supervisor が失効させた） |
 | `Abi { firmware }` | ファームの状態語の版が違う（§9） |

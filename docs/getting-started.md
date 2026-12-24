@@ -359,7 +359,7 @@ grep -E '[[:space:]]rp1:irq$' /proc/interrupts
 ```
 
 Expect only `proc`, `sysfs` and `devtmpfs` besides the root, no `RP1_INITRAMFS_INSMOD_FAIL`,
-both SCMI lines, the six `rp1:*` names of step 6, 10 matching replies with
+both SCMI lines, the five `rp1:*` names of step 6, 10 matching replies with
 `linux-app exit=0`, and one more `rp1:irq` interrupt. The `RP1_INITRAMFS_*` markers are
 console output, not kernel messages: check them in the UART10 log.
 
@@ -593,10 +593,10 @@ grep -E '[[:space:]]rp1:irq$' /proc/interrupts
 The TFTP/NFS run showed the kernel release above, an NFS root,
 `Using scmi_mailbox_transport` and `SCMI Protocol v2.0 'Natsu-B:rp1-hal'` in the boot log.
 Check the mount options for `vers=3` on the NFS path and check for ext4 on the SD path.
-The six UIO names used by the client are `rp1:link`, `rp1:header`,
-`rp1:ping-dn` (requests), `rp1:ping-up` (replies), `rp1:doorbell` (Linux to RP1) and
+The five UIO names used by the client are `rp1:link`, `rp1:header`,
+`rp1:shm` (all shared regions), `rp1:doorbell` (Linux to RP1) and
 `rp1:irq` (RP1 to Linux). The account running the client needs read access to `rp1:header` and
-read/write access to the other five matching `/dev/uioN` nodes. Find them by name after each
+read/write access to the other four matching `/dev/uioN` nodes. Find them by name after each
 boot.
 
 To run the client as a regular user, use the udev rules the firmware build generates
@@ -621,6 +621,10 @@ udevadm control --reload
 udevadm trigger --action=add --subsystem-match=uio
 udevadm settle
 ```
+
+Everyone in the group can write every shared region: there is no permission per region, so
+admit only users who trust each other. A container needs the host's `/dev/uioN` nodes as bind
+mounts, because a node made inside it does not share the locks that keep two clients apart.
 
 The new group applies from the user's next login. **HW · 2026-12-08** (these manual commands,
 with `groupadd rp1`). Without the rules the nodes were `crw------- root root` and a regular

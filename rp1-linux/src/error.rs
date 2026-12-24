@@ -48,7 +48,9 @@ pub enum Error {
     /// boot epoch or a lost window still wins over the rejection.
     Startup(StartupError),
     /// Another owner holds the listener or endpoint, all RPC slots have outstanding requests, or a
-    /// block has a write section open or left open ([`crate::Block::begin_write`]).
+    /// block has a write section open or left open ([`crate::Block::begin_write`]). A listener or
+    /// endpoint can be busy for a moment only, while a forked child of its former owner has not yet
+    /// called `exec`: retry until a deadline.
     Busy,
     /// There is no endpoint to open under this name: the note declares no ring or block of
     /// this name; the name has a `-` (the rings `<name>-dn`/`<name>-up` are the halves of a

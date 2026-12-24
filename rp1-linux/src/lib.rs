@@ -406,6 +406,9 @@ pub enum Wait {
 /// Each endpoint is owned by the holder of its lock byte on `rp1:link`. By default
 /// `wait_ready` acquires the exclusive IRQ listener. Endpoints keep their
 /// session alive after the `Firmware` is dropped.
+///
+/// After a `fork` the child may only call `exec` or `_exit`: it shares the locks and the mappings,
+/// so a handle used or dropped there is a second owner. Daemonize before [`Firmware::open`].
 pub struct Firmware {
     note: Vec<u8>,
     index: NoteIndex,

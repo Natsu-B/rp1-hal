@@ -31,6 +31,9 @@
  * After fork() the child must call exec or _exit soon and must not call any function of this
  * library, close included. Until then it can keep the connection's locks.
  *
+ * Do not close the library's file descriptors, for example with close_range(). That releases its
+ * locks while the handles can still write, so a second client could open the same endpoint.
+ *
  * An internal error (a panic) aborts the process. It never unwinds into C.
  */
 

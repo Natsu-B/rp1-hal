@@ -344,7 +344,7 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
 
 - ビルド時に生成し、ローダーが当てる overlay（declaration-and-note.md §3）が `reserved-memory`（`no-map`、連続、1 MiB 単位）を 1 つ足す。物理アドレスはボード表の固定領域。
   既存の `rp1-ddr-scratch@21000000`（64 KiB、`no-map`）と同じやり方を一般化したもの（HW 実績あり）。
-- overlay が `shm` の領域ごとに `generic-uio` ノードを足す（名前 `rp1:<name>`、mapping だけ）。RP1 → Linux の割り込みは
+- overlay が全領域をまとめた `generic-uio` ノードを 1 つ足す（名前 `rp1:shm`、mapping だけ。範囲は protocol.md §1.1）。RP1 → Linux の割り込みは
   別のノード `rp1:irq`（`host_irq = true` のときだけ、MSI-X vector 29）で受ける。`/sys/class/uio/uioN/name` で探す。
   標準カーネル（6.12.75-rpt-rpi-2712）は `CONFIG_UIO=m`、`CONFIG_UIO_PDRV_GENIRQ=m`（設定ファイルで確認。実機での動作は下の HW の行）。
   アクセス権は udev ルールでグループ（例 `rp1`）に与え、root を不要にする。rp1-build が `70-rp1.rules`（次の 2 行）を書き出す:
@@ -359,12 +359,12 @@ Linux 側 uncached の block 読み 約 335 MB/s、書き 約 247 MB/s。M3 側�
   - STATIC（ホスト試験、同じモードの通常ファイルで代用）: 書き込みで開くと root 以外は EACCES。読み取り専用の mmap は
     `mprotect` でも書けるようにならない（root でも EACCES）。書き込みで開く古いクライアントは新しいルールでは `rp1:header` を開けない。
   - 守らないもの: root は 0440 のノードも書き込みで開ける（`/dev/mem` なども同じ）。グループの利用者は `rp1:link`・`rp1:doorbell`・
-    宣言した領域に今までどおり書ける。ルールは後から足したファイルで上書きでき、既にあるノードには再 trigger するまで効かない。
+    `rp1:shm`（全領域）に書ける。領域ごとに権限を分けることはできない。ルールは後から足したファイルで上書きでき、既にあるノードには再 trigger するまで効かない。
     再 trigger で変わるのはノードのモードだけで、動いているクライアントが既に書き込みで開いた FD と共有マッピングはそのまま
     書ける（権限は open と mmap の時にだけ検査される。DOC: Linux の通常の動作、HW 未確認）。稼働中に差し替えるときは、
     古いクライアントを止めてからルールを適用（`--reload` と trigger）し、その後で新しいクライアントを起動する。
   - HW（2026-12-01、カーネル 6.12.75+rpt-rpi-2712、systemd-udevd 257 の NFS ルート、起動 1 回、計数対象外。dual-core 例と、
-    この 2 行をグループ `rp1` で生成したルール）:
+    この 2 行をグループ `rp1` で生成したルール。領域ごとにノードがあった layout 3 より前の像）:
     - 起動後のモード: `rp1:header` は 0440 root:rp1、ほかの `rp1:*` 7 ノード（`link`・`doorbell`・`ping-dn`・`ping-up`・
       `channel-dn`・`channel-up`・`irq`）は 0660 root:rp1。
     - グループ内の root 以外の利用者: `rp1:header` は読み取り専用で開けて mmap でき、書き込みで開くと EACCES（`O_WRONLY`・`O_RDWR` とも）。
