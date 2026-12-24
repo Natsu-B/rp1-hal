@@ -1419,6 +1419,31 @@ mod leased {
         });
     }
 
+    /// The owner sees Blocked for arm 1 and is held up while arm 2 is offered and cancelled:
+    /// arm 2's reason is not reported as arm 1's.
+    #[test]
+    fn a_reason_of_a_later_arm_is_not_given_for_the_owners() {
+        on_bench(|| {
+            let safe = armed::<LEASE_US>();
+            tick::<LEASE_US>(45_000);
+            let seen = safe.state();
+            assert_eq!((seen.state, seen.arm), (State::Blocked, 1));
+            let expired = Some(Reason::Expired);
+            assert_eq!(safe.phase(seen), Phase::Blocked(expired));
+            assert_eq!(safe.not_armed(seen), Refused::Tripped(expired));
+            // No progress is due yet at the next offer.
+            store(Word::Progress, 77);
+            tick::<LEASE_US>(1_005_000);
+            assert_eq!(state(), (State::Idle, 2));
+            set(Link::Lease, 2 << 4);
+            tick::<LEASE_US>(1_010_000);
+            assert_eq!(record_words(), (2, Reason::Disarm as u32, 1_010_000));
+            assert_eq!(safe.phase(seen), Phase::Blocked(None));
+            assert_eq!(safe.not_armed(seen), Refused::Tripped(None));
+            core::mem::forget(safe);
+        });
+    }
+
     #[test]
     fn the_copy_for_linux_is_ordered_and_repairs_stray_stores() {
         on_bench(|| {

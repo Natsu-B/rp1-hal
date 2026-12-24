@@ -392,7 +392,8 @@ pub enum Refused {
     NotArmed,
     /// The arm released is not the one this owner asked for, or not the one the command names.
     Stale,
-    /// The arm this owner asked for (with a lease: last served) ended in a trip.
+    /// The arm this owner asked for (with a lease: last served) ended in a trip. With a
+    /// lease the reason is `None` if the record is already a later arm's.
     Tripped(Option<Reason>),
     /// A store of the command did not read back: this core reported a trip
     /// ([`TripCode::READ_BACK`]) and forced every declared pin. The other outputs took their
@@ -444,7 +445,7 @@ impl<T: Outputs, A: Arming> Safe<T, A> {
         match driven {
             Ok(()) => failed.map_or(Ok(()), |store| Err(Refused::ReadBack(store))),
             Err(gate::Refused::Stale) => Err(Refused::Stale),
-            Err(_) => Err(self.not_armed()),
+            Err(_) => Err(self.not_armed(self.state())),
         }
     }
 
@@ -477,15 +478,21 @@ impl<T: Outputs, A: Arming> Safe<T, A> {
             State::Preparing => Phase::Preparing,
             State::Armed => Phase::Armed,
             State::Exhausted => Phase::Exhausted,
-            State::Blocked => Phase::Blocked(read_trip().and_then(|trip| trip.reason)),
+            State::Blocked => Phase::Blocked(Self::trip_reason(state.arm)),
             _ => Phase::Blocked(None),
         }
     }
 
-    fn not_armed(&self) -> Refused {
-        let state = self.state();
+    /// Why `arm` ended. With a lease, `None` if the record is already a later arm's.
+    fn trip_reason(arm: u32) -> Option<Reason> {
+        read_trip()
+            .filter(|trip| !A::LEASED || trip.arm == arm)?
+            .reason
+    }
+
+    fn not_armed(&self, state: SafeState) -> Refused {
         if self.requested != 0 && state.state == State::Blocked && state.arm == self.requested {
-            Refused::Tripped(read_trip().and_then(|trip| trip.reason))
+            Refused::Tripped(Self::trip_reason(state.arm))
         } else {
             Refused::NotArmed
         }
