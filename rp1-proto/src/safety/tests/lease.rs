@@ -792,6 +792,8 @@ fn a_trip_record_is_complete_absent_or_an_error() {
         (word(1, State::Blocked), 0),
         (word(2, State::Blocked), 1),
         (word(0, State::Off), 1),
+        // No arm is Off: a corrupt state, not a trip.
+        (word(1, State::Off), 1),
     ] {
         assert_eq!(read(state, arm), Err(TripError::Incomplete));
     }

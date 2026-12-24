@@ -162,8 +162,8 @@ pub enum Reason {
     Clock = 7,
 }
 impl Reason {
-    /// The reason of this number (bits 0..=7 of `TRIP_REASON`); `None` for one this version does
-    /// not know.
+    /// The reason of this number; `None` for one this version does not know. A reader of
+    /// `TRIP_REASON` passes bits 0..=7 only.
     pub const fn from_word(word: u32) -> Option<Self> {
         Some(match word {
             1 => Self::Expired,
@@ -805,6 +805,7 @@ impl Record {
             _ => self.arm < state.arm,
         }
     }
+    /// `reason`: bits 0..=7 of the word loaded.
     #[inline(always)]
     fn trip(&self, reason: u32) -> Trip {
         Trip {
@@ -821,7 +822,7 @@ impl Record {
 pub fn read_trip(link: &mut impl Link) -> Result<Option<Trip>, TripError> {
     let record = Record::load(link);
     let state = SafeState::decode(record.state).map_err(TripError::Unavailable)?;
-    let before_first_tick = state.state == State::Off && record.arm == state.arm;
+    let before_first_tick = record.state == 0 && record.arm == 0;
     if !(record.is_current(state) || before_first_tick) {
         return Err(TripError::Incomplete);
     }
@@ -829,7 +830,8 @@ pub fn read_trip(link: &mut impl Link) -> Result<Option<Trip>, TripError> {
 }
 
 /// The last trip record as the watcher's own firmware reads it, whose states and reasons are all
-/// known: `None` if nothing tripped or the record was being replaced.
+/// known: `None` if nothing tripped or the record was being replaced. The watcher writes bits
+/// 8..=31 of its own `TRIP_REASON` as 0, so nothing is masked here.
 pub fn read_own_trip(link: &mut impl Link) -> Option<Trip> {
     // `Record::load` and `is_current` written out: images without a lease keep their code this way.
     let before = link.load(Word::SafeState);
