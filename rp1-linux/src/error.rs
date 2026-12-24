@@ -140,8 +140,8 @@ pub enum PeerDown {
     /// during startup, the published PCIe state `PLAT_PCIE` is
     /// [`PcieState::Lost`](rp1_proto::status::PcieState::Lost). `Monitor::status` itself
     /// returns this for an all-ones ABI or epoch word: it reports a published `SHM_WINDOW_LOST` as
-    /// `Ok(Status { shm: ShmState::WindowLost, .. })`. Does not recover by retrying: reload
-    /// RP1.
+    /// `Ok(Status { shm: ShmState::WindowLost, .. })`. Does not recover by retrying: reboot
+    /// the CM5.
     LinkDown,
     /// An independent supervisor invalidated the current session.
     Supervisor,

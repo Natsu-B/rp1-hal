@@ -613,20 +613,26 @@ fn a_held_startup_can_finish_while_another_client_waits() {
 }
 
 /// A starter killed after its owner word, before or after its request, leaves the start to the
-/// next client: it posts and rings once. Without an answer it times out and can try again.
+/// next client: it posts and rings once. An answer makes that first attempt Ready; without one it
+/// times out and can try again.
 #[test]
 fn the_next_client_takes_over_from_a_dead_starter() {
     use crate::notify::fake_doorbell;
     use crate::tests::trace::{self, Op};
     let request = wake::REQUEST_TAG | wake::IRQ_STARTUP_CAPS;
     for wait in [Wait::Irq, Wait::Poll] {
-        for posted in [false, true] {
+        for (posted, attempts) in [
+            (false, &[false, true][..]),
+            (true, &[false, true]),
+            (false, &[true]),
+            (true, &[true]),
+        ] {
             let fw = startup_firmware();
             fw.link.write(STARTUP_WORD, DIRTY);
             if posted {
                 fw.link.write(link::SHM_REQUEST, request);
             }
-            for answers in [false, true] {
+            for &answers in attempts {
                 let (socket, _peer) = UnixStream::pair().unwrap();
                 socket.set_nonblocking(true).unwrap();
                 crate::notify::listener::TEST_IRQ.replace(Some(File::from(OwnedFd::from(socket))));

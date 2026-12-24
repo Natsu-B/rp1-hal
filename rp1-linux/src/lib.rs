@@ -1626,15 +1626,41 @@ mod tests {
         }
     }
 
+    /// [`note`] with a block that Linux writes instead of a ring.
+    fn block_note() -> Vec<u8> {
+        let mut bytes = note([None; 2], &[("down", 1, false)]);
+        let parsed = Note::parse(&bytes).unwrap();
+        let offset =
+            |kind| parsed.get(kind).unwrap().value.as_ptr() as usize - bytes.as_ptr() as usize;
+        let (region, area) = (offset(SHM_REGION), offset(SHM_AREA));
+        let empty = ShmArea {
+            sram_end: 0x200,
+            ..parsed.shm_area()
+        };
+        bytes[region..region + 8].copy_from_slice(&[3, 0, 1, 0, 1, 2, 1, 1]);
+        // No link-page part and no depth.
+        bytes[region + 16..region + 20].fill(0);
+        bytes[region + 24..region + 28].fill(0);
+        bytes[area..area + 24].copy_from_slice(&empty.encode());
+        let crc = proto::note::crc32(&bytes[32..]);
+        bytes[20..24].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
     /// RP1 can start shared memory again between the session check of an open and its lock. The
-    /// open then reports it before it uses the ring.
+    /// open then reports it before it uses the endpoint.
     #[test]
     fn an_open_checks_the_link_generation_again_under_its_lock() {
         use proto::link::SHM_GENERATION;
-        for changed in [false, true] {
+        for (block, changed) in [(false, false), (false, true), (true, false), (true, true)] {
             let session = new_session();
             let link = session.link.clone();
-            let fw = firmware(note([None; 2], &[("down", 1, false)]), Some(session));
+            let note = if block {
+                block_note()
+            } else {
+                note([None; 2], &[("down", 1, false)])
+            };
+            let fw = firmware(note, Some(session));
             let map = anon(65536);
             shm::take_store_count();
             TEST_ENDPOINT.replace(Some(Box::new(move || {
@@ -1644,7 +1670,11 @@ mod tests {
                 map
             })));
             trace::start(None);
-            let opened = fw.ring_tx::<u32>("down").map(drop);
+            let opened = if block {
+                fw.block::<u32>("down").map(drop)
+            } else {
+                fw.ring_tx::<u32>("down").map(drop)
+            };
             let log = trace::stop();
             assert!(log.iter().all(|&(_, op, _)| op == trace::Op::Read));
             if changed {
@@ -1653,7 +1683,8 @@ mod tests {
                 assert_eq!(shm::take_store_count(), 0);
             } else {
                 opened.unwrap();
-                assert_eq!(shm::take_store_count(), 4, "only the slots of the ring");
+                // A block open stores nothing, a ring only its slots.
+                assert_eq!(shm::take_store_count(), if block { 0 } else { 4 });
             }
         }
     }
