@@ -82,6 +82,7 @@
 
 | コマンド | すること |
 |---|---|
+| `cargo rp1 c-header --types <package> [--features <names>] [--no-default-features]` | 指定したパッケージの `Types` リストから [C11 ヘッダ](c-client.md#generate-message-declarations) を標準出力に書く（STATIC） |
 | `cargo rp1 check <elf> --dtb <file> [--allow-boot-disable]` | 実際の DTB（ファームが渡す DTB に config.txt の overlay を当てたもの）に overlay を当て、ローダーと同じコード（`rp1_dt::check::enforce`）で起動時に無効化されるノードを予測して表示する。衝突による無効化は既定で失敗（`--allow-boot-disable` で警告）、所有検査でローダーが停止する場合（保護ノード・`on_conflict = "refuse"`）と、対応する AON pinctrl の compatible が DTB に無い場合は常に失敗。カーネル・initramfs などの配置（RAM の範囲、予約との重なり）は起動時に決まるので予測しない。gpiomem 方針だけの無効化は表示のみ。環境変数 `RP1_BOARD_DTB` を与えるとビルド（build.rs）も同じ所有検査の予測で止まる（AON pinctrl は見ない）（STATIC） |
 | `cargo rp1 check <elf> --budget <budgets.toml> <name>` | 像を `budgets.toml` の `[<name>]` の行と比べ、大きさ・NOTE・hot exit の上限を超えれば失敗する。キー・上限の読み方・失敗時の表示は [予算の検査](#予算の検査)（STATIC） |
 | `cargo rp1 check <elf> --require-note-version 0x204 --require-source <commit>` | NOTE の版と source commit（40 桁）が違う像を拒否する（STATIC） |

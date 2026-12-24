@@ -1,8 +1,8 @@
 # C client on Linux
 
 `rp1-capi` builds `librp1`, a C interface to the [Linux client](../rp1-linux). This first step
-calls a named RPC whose request and reply are `uint32_t`. Channels, rings, blocks and struct
-messages are not available from C yet, and the interface [is not stable yet](stability.md).
+calls a named RPC whose request and reply are `uint32_t`. The library cannot send or receive
+struct messages or access channels, rings or blocks. The interface [is not stable yet](stability.md).
 
 **STATIC.** Host tests compile a C program that uses every symbol, build the example below and
 check the error paths.

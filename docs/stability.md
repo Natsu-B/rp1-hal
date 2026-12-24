@@ -59,7 +59,7 @@ Constants for reserved values are not a promise that a feature exists.
 | `rp1-hal` | Documented items of `adc`, `clocks`, `dma`, `gpio`, `i2c`, `logging`, `pio`, `platform`, `pwm`, `safety`, `spi`, `systick`, `timer` and `uart`; the `scmi` items above; register access through `pac` |
 | `rp1-rt` | Attribute macros, `interrupt`, `status`, `sync`, `SharedSafe` |
 | `rp1-link` | `Channel`, `RingRx`, `RingTx`, `Server`, `wait_any` with its traits and errors, `notify`, the re-exports from `rp1-proto` |
-| `rp1-proto` | `Message`, `bundle`, `note`, `shm`, `status`, `wake`, `wire` and the constant modules, without the unstable features |
+| `rp1-proto` | `Message`, `messages!`, `messages::Messages`, `messages::Export`, `bundle`, `note`, `shm`, `status`, `wake`, `wire` and the constant modules, without the unstable features |
 | `rp1-linux` | `Firmware`, the endpoints, `WaitSet`, `Monitor`, the status and error types |
 | `rp1-macros` | The attributes and derives, through the crates that re-export them |
 
@@ -74,6 +74,7 @@ and the declaration keys that produce them are covered. How the generated code c
 | `cargo rp1 check` | `--dtb`, `--allow-boot-disable`, `--require-link-wake`, `--require-note-version`, `--require-source`, `--hot-exits`, `--hot-indirect`, `--hot-candidates`, `--handlers-outside-isram`, `--budget` |
 | `cargo rp1 bundle` | `--kernel`, `--initramfs`, `--loader`, `--cmdline`, `--config-extra`, `--out` |
 | `cargo rp1 isram-plan` | `--out` |
+| `cargo rp1 c-header` | `--types`, `--features`, `--no-default-features` |
 
 Budget keys: `package`, `declaration_sha256`, `owns`, `image`, `isram`, `dsram`, `link_page`,
 `resident_calls`, `resident_reach`, `hot_exits`, `hot_indirect`, `hot_candidates` and
@@ -101,6 +102,10 @@ if its variants are all the outcomes of an operation or all the values of a hard
 **DOC.** `rp1-capi` is not covered yet. The functions, types and `RP1_E_*` values of
 [rp1.h](c-client.md) may change until the first release that ships a versioned shared library.
 The text of `rp1_last_error` is never covered.
+
+The [generated C11 header](c-client.md#generate-message-declarations) describes message
+layouts, type IDs and descriptors. Its formatting and internal typedef names are outside
+the promise. The C library supports only `uint32_t` requests and replies.
 
 ## Wire and toolchain
 

@@ -118,7 +118,7 @@ on_conflict = "disable"                   # "disable"（既定）| "refuse"。�
   （例 `keep = { uart1 = { tx = 0, rx = 1 }, i2c1 = { sda = 2, scl = 3 } }`）。`keep` から `uart1` を外すと GPIO 0/1 を RP1 に渡せる
   （ビルド時に警告）。
 
-- SHM を宣言するファームは `rp1-link` に依存し、`build.rs` の `configure_messages::<msgs::Types>()` で共有型を登録する（STATIC）。
+- SHM を宣言するファームは `rp1-link` に依存し、`build.rs` で共有型を登録する。共有リストを使う場合は `configure_messages::<msgs::Types>()` を呼ぶ（STATIC）。
   裸の型名はクレートルート、`protocol::Sample` は外部クレート、`crate::types::Sample` はクレート内の型を指す。
   生成コードは対象型のサイズと `Message::TYPE_ID` を登録値と照合する。各コアの `p.link.try_open()` が返すフィールド名は宣言名
   （`type` などは `r#type`）。ブロックの書き込みには `writer` で指定した所有権が必要。
