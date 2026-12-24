@@ -47,10 +47,12 @@ and agree with the client on arm, reason and time. Then:
   EN is seen low within SLACK, not before it, and Linux reads the record of no or an older arm. The
   client gets `PeerDown` naming the core that stopped.
 - `end`: EN high for a second or more before the end, else INVALID. Class a: UART0 has the trip, and
-  the bounds above apply. Class b, only for `reboot` and `poweroff`: the client disarmed. Class c: RP1 ended without a report; the time
-  is UNDECIDED. In every class EN shows one pulse, so it never rose again until the next
-  firmware's release. The ESP32's record goes on past the next firmware's start where there is one
-  (all but `panic-0`), and for `panic-0`, `poweroff` and `poweroff-f` at least 60 s past EN's fall.
+  the bounds above apply. Class b, only for `reboot` and `poweroff`: the client disarmed. Class c: RP1
+  ended without a report, so EN's fall says nothing about the lease (UNDECIDED). In every class EN
+  shows one pulse, so it never rose again until the next firmware's release. The ESP32's record
+  goes on past the next firmware's start where there is one (all but `panic-0`), and for `panic-0`,
+  `poweroff` and `poweroff-f` at least 60 s past EN's fall. In `panic-0` nothing resets the board in
+  that time, else INVALID: it shows the lease's end last while RP1 runs on beside a dead Linux.
 
 Prints one `LEASE_VERDICT` line per row: PASS (exit 0), FAIL (1), INVALID (2) or UNDECIDED (3); the
 exit status is the first of FAIL, INVALID, UNDECIDED that a row has.
@@ -309,14 +311,19 @@ def peer_down(end, core):
     hold(re.match(rf"PeerDown\(Terminal{{core:{core},", str(end)), f"the client ended {end}, not by core {core}'s end")
 
 
+def booted(line):
+    """RP1's firmware started. At power-on, noise of the line comes right before the text."""
+    return "PLAT_INIT ok=" in line
+
+
 # ---- the rows ----------------------------------------------------------------------------------
 
 
 def uart0(log, bundle, image, again=False):
     labverify.check_bundle(log, bundle, again)
     lines = v7.booted_uart0(log)
-    starts = [i for i, line in enumerate(lines) if line.startswith("PLAT_INIT ")]
-    need(starts and lines[starts[0]].startswith("PLAT_INIT ok=1 "), "uart0: no PLAT_INIT ok=1")
+    starts = [i for i, line in enumerate(lines) if booted(line)]
+    need(starts and "PLAT_INIT ok=1 " in lines[starts[0]], "uart0: no PLAT_INIT ok=1")
     first = lines[starts[0]:starts[1]] if len(starts) > 1 else lines[starts[0]:]
     need([x for x in first if x.startswith("LEASE_READY")] == [f"LEASE_READY image={image}"],
          f"uart0: not one LEASE_READY image={image}")
@@ -458,19 +465,24 @@ def stop(args):
     return [verdict(row, judge)]
 
 
-def end_capture(log, how, armed_ns, width_ns, starts):
+def end_capture(log, how, armed_ns, width_ns, starts, resets):
     """The ESP32's record of EN goes on for long enough after its fall: `obs_stop` came QUIET_S after
-    it, and after the next firmware's start. EN rose before the client's line of `armed_ns` came."""
+    it, and after the next firmware's start. EN rose before the client's line of `armed_ns` came.
+    `resets`: when the bootloader started."""
     events = [e for e in labverify.jsonl(log / "continuous/events.jsonl") if "command" in e]
     arms = [e["mono"] for e in events if e["kind"] == "esp_command_end" and e["command"].startswith("obs_arm ")]
     stops = [e["mono"] for e in events if e["kind"] == "esp_command_start" and e["command"].startswith("obs_stop ")]
     need(len(arms) == len(stops) == 1, f"events.jsonl: {len(arms)} obs_arm, {len(stops)} obs_stop, want one each")
     need(arms[0] * 1e9 < armed_ns, "the ESP32's record began after the client's arm")
-    if how != "panic-0":
+    fell = (armed_ns + width_ns) / 1e9
+    if how == "panic-0":
+        early = [at / 1e9 - fell for at in resets if fell < at / 1e9 < stops[0]]
+        need(not early, f"the board was reset {min(early, default=0):.1f} s after EN fell: was its watchdog off?")
+    else:
         need(len(starts) > 1, "no next firmware started")
         need(stops[0] * 1e9 > starts[1], "the ESP32's record ended before the next firmware's start")
     if how.startswith(("panic-0", "poweroff")):
-        after = stops[0] - (armed_ns + width_ns) / 1e9
+        after = stops[0] - fell
         need(after >= QUIET_S, f"the ESP32's record ends {after:.1f} s after EN fell, want {QUIET_S}")
 
 
@@ -482,7 +494,8 @@ def end(args):
         ended = labverify.force_boot_end_ns(args.log)
         console = [(at, line) for at, line in labverify.timed_lines(args.log, "uart10", 1) if at > ended]
         starts = [at for at, line in labverify.timed_lines(args.log, "uart0", 0)
-                  if at > ended and line.startswith("PLAT_INIT ")]
+                  if at > ended and booted(line)]
+        resets = [at for at, line in console if "RPi: BOOTSYS" in line]
         holds = [(at, int(m[1])) for at, line in console for m in [re.search(r"LEASE_HOLD armed=(\d+)", line)] if m]
         armed = [arm for _, arm in holds]
         need(len(armed) == 1, f"the console shows {len(armed)} arms")
@@ -495,10 +508,10 @@ def end(args):
         hold(len(pulses) == 1, f"EN rose again: {len(pulses)} pulses")
         # The record may have ended by its own time limit.
         need(safe_outputs.OBS_STATUS.findall(text)[0][1] == "0", "the ESP32's record expired")
-        end_capture(args.log, args.how, holds[0][0], pulses[0][1], starts)
+        end_capture(args.log, args.how, holds[0][0], pulses[0][1], starts, resets)
         blocks = [trip for _, trip in trips(lines)] if any("LEASE_DONE" in x for x in lines) else []
         if not blocks:
-            raise Verdict("UNDECIDED", "class=c: RP1 ended without a report")
+            raise Verdict("UNDECIDED", "class=c: RP1 ended without a report, the lease was not seen to end")
         need([trip.arm for trip in blocks] == armed, f"RP1 reported arms {[t.arm for t in blocks]}")
         trip = blocks[0]
         judged = judge_trip(trip, (EXPIRED, DISARM) if args.how in DISARMS else EXPIRED)

@@ -1,7 +1,8 @@
 # lease: the outputs end when Linux stops feeding
 
-**HYP until run.** The images build and the verifier's rules are tested on made-up captures
-(STATIC). No row has run on hardware.
+**HYP until run on the head in question.** The images build and the verifier's rules are tested on
+made-up captures (STATIC). A trial run of an earlier head (HW, 2026-12-24) showed no output that stayed
+on, and faults of this verifier and of these steps, corrected since. It is no evidence for a later head.
 
 Under a lease (`lease_ms`, [protocol.md §10](../../docs/protocol.md)), RP1 forces the safety outputs
 safe once the last feed it saw is older than the lease. This lab ends the feeding client in every
@@ -42,6 +43,24 @@ Differences from a real end: `stop-monitor` stops proc0's thread with interrupts
 monitor never ticks again, as after a stop inside its SysTick. proc0 also serves SCMI, so that boot
 is over.
 
+`stop-owner`: RP1 does not record when the owner stopped. The time reference is the monitor's ticks: the
+owner ended after the last tick that found it running and before the tick that reports the trip, so
+EN must fall between the former and the end of the latter's FORCE. The row does not bound the time
+from the stop itself more closely than that, at most S + M and the FORCE.
+
+What the kernel ends show:
+
+- `panic-5`, `reboot` and `poweroff` reach the reset seconds after the last feed, so RP1 can report the
+  lease's end first (class a).
+- `panic-0` shows the longest quiet: Linux is dead, RP1 runs on for 60 s, and EN stays low. The SoC's
+  watchdog would cut this short: systemd arms it, and it reset the board about 12 s after the panic in
+  5 of 5 trials (HW, 2026-12-24). The step below turns it off. The other choice, to accept the reset and ask
+  that EN stays low across it, would show no more than `panic-5` does.
+- `reboot-f` and `poweroff-f` are **no evidence for the lease**. RP1 was reset before it could report the
+  lease's end in 8 of 8 trials (HW, 2026-12-24), so expect class c, UNDECIDED. They show that EN fell once and
+  stayed low across the reset until the next firmware's release. They cannot show whether the lease
+  or the reset of the pins ended the outputs, nor how long after the last feed.
+
 ## Build
 
 In the repository root (`CARGO_BUILD_JOBS=2`):
@@ -58,7 +77,8 @@ cargo build --locked --release --target aarch64-unknown-linux-musl -p ping-clien
 
 Each boot: stage the image with the loader, start the runner's UART0 and UART10 capture into
 `$LOG/continuous`, force-boot, load `uio_pdrv_genirq`, and copy `lease` to the guest. ESP32 lines go
-through the control port. N is any number, new for each record.
+through the control port. N is any number, new for each record. While a record runs the ESP32 answers
+`gpio_read` with `ERR observer_busy`; `obs_status` works.
 
 **1. Control, one boot of the control image.**
 
@@ -92,6 +112,17 @@ start no other client in it. The hog rows need a guest that may use SCHED_FIFO o
 obs_arm N pulse34 2048
 lease hold --ignore-term > /dev/console &    # wait for LEASE_HOLD armed=…, then 2 s or more
 ```
+
+Before `panic-0` only, turn the watchdog off (HYP: this step has not run). If the last line is not
+`inactive`, do not start the trial:
+
+```sh
+busctl set-property org.freedesktop.systemd1 /org/freedesktop/systemd1 \
+  org.freedesktop.systemd1.Manager RuntimeWatchdogUSec t 0
+cat /sys/class/watchdog/watchdog0/state      # inactive
+```
+
+`verify.py` calls the trial INVALID if the bootloader started again within the record.
 
 | `--how` | Command | Trials | Record until |
 |---|---|---|---|

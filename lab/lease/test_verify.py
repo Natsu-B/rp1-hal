@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests of the lease verifier on made-up boots: the image has not run on hardware yet. The
+"""Host tests of the lease verifier on made-up boots, with details of real captures where named. The
 capture comes from `test_verify_first_runs.py`. Each kind of check has a change that it refuses."""
 import json
 from pathlib import Path
@@ -17,6 +17,8 @@ VERIFY = HERE / "verify.py"
 v = labverify.load(VERIFY, "lease_verify")
 BUNDLE = "0123456789abcdef"
 READY = "PLAT_INIT ok=1 plat\nLEASE_READY image=lease\n"
+# UART0 at RP1's two starts of a `poweroff` boot (HW 2026-12-24): after a force-boot and at power-on.
+FORCED_START, POWER_ON = "\0\0", 'm]\ufffdU\x15]_\ufffdP\ufffdu6\ufffdw\x7f\x7fO\x7f\ufffd|\ufffd"\ufffd\x07o\ufffd}\ufffdu'
 FED, ENTRY, READ, FORCED, STORED = 7, 200, 900, 1_400, 1_800
 
 
@@ -135,12 +137,14 @@ def records(reads=1_200_000, incomplete=20_000, mixed=0, control=500, distinct=3
             f"LEASE_RECORDS order=arm-last reads=9 distinct=9 incomplete=9 mixed={control}\n")
 
 
-def judge(command, uart0, files, *args, uart10="", events=()):
+def judge(command, uart0, files, *args, uart10="", events=(), later=()):
     with tempfile.TemporaryDirectory() as directory:
         log = Path(directory)
         first.capture(log, "", uart0, bundle=BUNDLE)
         if uart10:
             append_uart10(log, uart10)
+        for at, text in later:
+            append_uart10(log, text, at)
         with (log / "continuous/events.jsonl").open("a") as out:
             out.writelines(json.dumps(event) + "\n" for event in events)
         for name, text in files.items():
@@ -150,13 +154,14 @@ def judge(command, uart0, files, *args, uart10="", events=()):
     return result.returncode, result.stdout + result.stderr
 
 
-def append_uart10(log, text):
+def append_uart10(log, text, at=None):
+    """`text` came with the last line of the capture, or `at` seconds."""
     raw = log / "continuous/uart10.raw"
     offset = len(raw.read_bytes())
     with raw.open("ab") as out:
         out.write(text.encode())
     stamps = log / "continuous/timestamps.jsonl"
-    last = max(c["monotonic_ns"] for c in labverify.jsonl(stamps))
+    last = int(at * 1e9) if at else max(c["monotonic_ns"] for c in labverify.jsonl(stamps))
     with stamps.open("a") as out:
         out.write(json.dumps({"port": 1, "offset": offset, "bytes": len(text), "monotonic_ns": last}) + "\n")
 
@@ -387,17 +392,18 @@ class Stops(Case):
 
 class Ends(Case):
     def end(self, how="panic-5", reason=v.EXPIRED, report=True, width=2_000_000, more=(), armed="2", next_boot=True,
-            tail=(), stop=200, start=1, status="", bundle=None):
-        """`start`, `stop`: when the ESP32's record began and ended. The client's line comes at 42 s
-        (`capture`), so EN fell by 44 s."""
+            tail=(), stop=200, start=1, status="", booted=BUNDLE, reset=None, noise=("", "")):
+        """`start`, `stop`: when the ESP32's record began and ended; `reset`: when the bootloader
+        started. The client's line comes at 42 s (`capture`), so EN fell by 44 s. `noise` comes right
+        before each start of RP1, `booted` is the bundle of the next boot."""
         r = Report(1, 2, 10_000_000, reason, width)
-        text = READY + (r.text() if report else "") + (READY if next_boot else "")
+        text = noise[0] + READY + (r.text() if report else "") + (noise[1] + READY if next_boot else "")
         events = [dict(mono=at, kind=f"esp_command_{edge}", command=command) for command, at in
                   (("obs_arm 1 pulse34 2048", start), ("obs_stop 1", stop)) for edge in ("start", "end")]
         code, out = judge("end", text, {"esp32.txt": esp([pulse(r), *more], tail, status)}, "--how", how,
-                          uart10=(f"LEASE_HOLD armed={armed}\n" if armed else "nothing\n")
-                          + (f"[rp1boot     258] bundle ok: rp1.bundle={bundle} (3 elements)\n" if bundle else ""),
-                          events=events)
+                          uart10=f"LEASE_HOLD armed={armed}\n" if armed else "nothing\n", events=events,
+                          later=[(reset, "  0.81 RPi: BOOTSYS release VERSION:9cd61c53\n")] * (reset is not None)
+                          + [(210, f"[rp1boot     263] bundle ok: rp1.bundle={booted} (3 elements)\n")] * next_boot)
         return out, code
 
     def check(self, result, text, **kw):
@@ -408,9 +414,6 @@ class Ends(Case):
 
     def test_classes(self):
         self.check("PASS", "class=a")
-        # The loader of the next boot names the bundle again; another bundle is another image.
-        self.check("PASS", "class=a", bundle=BUNDLE)
-        self.check("INVALID", "booted bundle", bundle="f" * 16)
         self.check("UNDECIDED", "class=c", report=False)
         self.check("PASS", "class=a", how="panic-0", next_boot=False)
         for how in v.HOW:
@@ -418,6 +421,26 @@ class Ends(Case):
                 self.check("PASS", "class=b", how=how, reason=v.DISARM)
             else:
                 self.check("FAIL", "reason 2", how=how, reason=v.DISARM)
+
+    def test_the_next_boot_is_not_judged(self):
+        """The loader names a bundle at each boot; the row's own is the first."""
+        self.check("PASS", "class=a", booted="f" * 16)
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory)
+            first.capture(log, "", READY, bundle="f" * 16)
+            append_uart10(log, f"[rp1boot     263] bundle ok: rp1.bundle={BUNDLE} (3 elements)\n")
+            with self.assertRaisesRegex(ValueError, "booted bundle"):
+                labverify.check_bundle(log, BUNDLE, again=True)
+
+    def test_a_start_behind_noise_counts(self):
+        for how in ("poweroff", "poweroff-f"):
+            self.assertIn("boots=2", self.check("PASS", "class=a", how=how, noise=(FORCED_START, POWER_ON)))
+
+    def test_panic_0_needs_a_board_that_is_not_reset(self):
+        self.check("PASS", "class=a", how="panic-0", next_boot=False, reset=110, stop=105)
+        # As on the bench with the watchdog on (HW 2026-12-24).
+        self.check("INVALID", "reset 12.2 s after EN fell", how="panic-0", reset=56.2)
+        self.check("PASS", "class=a", how="panic-5", reset=50)
 
     def test_the_record_covers_the_time_after_the_fall(self):
         for how in ("panic-0", "poweroff", "poweroff-f"):
