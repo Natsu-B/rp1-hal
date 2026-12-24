@@ -905,9 +905,7 @@ impl Declaration {
             {
                 return Err("invalid or duplicate shm name".into());
             }
-            // Names of the overlay's own UIO nodes, present or reserved. A region of the same
-            // name would add a second `rp1:<name>` node, and Linux-side init fails on duplicates,
-            // or it would get a read-only node's mode.
+            // Names of the overlay's own UIO nodes, present or reserved.
             if rp1_proto::uio::BUILTIN.contains(&r.name.as_str()) {
                 return Err(
                     format!("shm name {} is reserved for a built-in UIO node", r.name).into(),

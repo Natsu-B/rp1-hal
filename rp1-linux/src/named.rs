@@ -22,13 +22,14 @@ use std::{
 impl Firmware {
     /// Open both rings of the named channel.
     pub fn channel<Tx: Message, Rx: Message>(&self, name: &str) -> Result<Channel<Tx, Rx>> {
-        self.open_pair(name, false, Self::map)
+        self.open_pair(name, false, |session, r| self.map(session, r))
             .map(|(channel, _, _)| channel)
     }
 
     /// Open the named RPC for one caller at a time.
     pub fn client<Req: Message, Rep: Message>(&self, name: &str) -> Result<Client<Req, Rep>> {
-        let (Channel { tx, rx }, depth, request_wake) = self.open_pair(name, true, Self::map)?;
+        let (Channel { tx, rx }, depth, request_wake) =
+            self.open_pair(name, true, |session, r| self.map(session, r))?;
         Client::new(tx, rx, depth, request_wake)
     }
 

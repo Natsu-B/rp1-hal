@@ -37,13 +37,14 @@ const NOTE: &str = "/sys/firmware/devicetree/base/rp1-firmware/rp1,note";
 struct Mapping {
     base: NonNull<u8>,
     len: usize,
+    /// The mapped node. For a part of another mapping, the open file that holds the part's lock.
     _file: File,
+    /// The mapping this is a part of; it owns the pages.
+    whole: Option<Rc<Mapping>>,
 }
 /// How a UIO node is opened.
 #[derive(Clone, Copy)]
 enum Access {
-    /// Read-write, holding the node's exclusive `flock`: an endpoint has one owner.
-    Exclusive,
     /// Read-write. On `rp1:link`, hold byte 0 shared.
     Shared,
     /// Read-only. On `rp1:link`, hold byte 0 shared. The kernel then refuses a writable mapping, also later.
@@ -54,11 +55,12 @@ enum Access {
 const HEADER_ACCESS: Access = Access::ReadOnly;
 #[cfg(test)]
 thread_local! { static TEST_HEADER: std::cell::RefCell<Option<Rc<Mapping>>> = const { std::cell::RefCell::new(None) }; }
-/// Stands in for the next endpoint mapping. It runs where the real open takes the lock.
+// Stands in for the next mapping of `rp1:shm`.
 #[cfg(test)]
-type TestEndpoint = Box<dyn FnOnce() -> Rc<Mapping>>;
+thread_local! { static TEST_SHM: RefCell<Option<Rc<Mapping>>> = const { RefCell::new(None) }; }
+// Runs when the next open of an endpoint has taken its lock.
 #[cfg(test)]
-thread_local! { static TEST_ENDPOINT: RefCell<Option<TestEndpoint>> = const { RefCell::new(None) }; }
+thread_local! { static TEST_LOCKED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) }; }
 impl Mapping {
     /// Map the UIO node `name` after checking its address and size.
     fn open(name: &str, phys: u64, len: usize, access: Access) -> Result<Rc<Self>> {
@@ -69,14 +71,15 @@ impl Mapping {
             return Ok(header);
         }
         #[cfg(test)]
-        if let Some(open) = TEST_ENDPOINT.take() {
-            return Ok(open());
+        if name == format!("rp1:{}", uio::SHM)
+            && let Some(shm) = TEST_SHM.take()
+        {
+            return Ok(shm);
         }
         Self::map(&dev_path(&find_mapping(name, phys, len)?)?, len, access)
     }
     fn map(dev: &Path, len: usize, access: Access) -> Result<Rc<Self>> {
         let (file, prot) = match access {
-            Access::Exclusive => (open_exclusive(dev)?, libc::PROT_READ | libc::PROT_WRITE),
             Access::Shared => (open_read_write(dev)?, libc::PROT_READ | libc::PROT_WRITE),
             Access::ReadOnly => (File::open(dev)?, libc::PROT_READ),
         };
@@ -97,6 +100,20 @@ impl Mapping {
             base: NonNull::new(pointer.cast()).ok_or_else(|| Error::setup("mmap returned null"))?,
             len,
             _file: file,
+            whole: None,
+        }))
+    }
+    /// The `len` bytes at `offset` of `whole`, with the lock that `lock` holds. No access through
+    /// the part reaches outside it.
+    fn part(whole: &Rc<Self>, offset: usize, len: usize, lock: File) -> Result<Rc<Self>> {
+        if offset.checked_add(len).is_none_or(|end| end > whole.len) {
+            return Err(Error::setup("region outside the shared-memory mapping"));
+        }
+        Ok(Rc::new(Self {
+            base: unsafe { whole.base.add(offset) },
+            len,
+            _file: lock,
+            whole: Some(whole.clone()),
         }))
     }
     /// `rp1:link`, the link page.
@@ -154,17 +171,25 @@ fn find_uio(name: &str) -> Result<PathBuf> {
 /// The UIO named `name`, checked against the note's / board table's address and size.
 fn find_mapping(name: &str, phys: u64, len: usize) -> Result<PathBuf> {
     let path = find_uio(name)?;
+    check_mapping(&path, name, phys, len)?;
+    Ok(path)
+}
+/// `rp1:shm` may be longer than the `len` bytes this client uses. Every other node has exactly
+/// `len`.
+fn check_mapping(path: &Path, name: &str, phys: u64, len: usize) -> Result<()> {
     let hex = |field: &str| -> Result<u64> {
         let text = fs::read_to_string(path.join("maps/map0").join(field))?;
         u64::from_str_radix(text.trim().trim_start_matches("0x"), 16)
             .map_err(|_| Error::setup(format!("UIO {name} {field} is not hex: {text:?}")))
     };
-    if hex("addr")? != phys || hex("size")? != len as u64 || hex("offset")? != 0 {
+    let (size, len) = (hex("size")?, len as u64);
+    let fits = size == len || (size > len && name.strip_prefix("rp1:") == Some(uio::SHM));
+    if hex("addr")? != phys || !fits || hex("offset")? != 0 {
         return Err(Error::setup(format!(
             "UIO {name} mapping differs from note/board table"
         )));
     }
-    Ok(path)
+    Ok(())
 }
 /// `/dev/uioN` for a `/sys/class/uio/uioN` entry.
 fn dev_path(sys: &Path) -> Result<PathBuf> {
@@ -176,13 +201,8 @@ fn dev_path(sys: &Path) -> Result<PathBuf> {
 fn open_read_write(dev: &Path) -> Result<File> {
     Ok(OpenOptions::new().read(true).write(true).open(dev)?)
 }
-/// [`open_read_write`] with an exclusive non-blocking `flock`. `Err(Busy)` while another open
-/// file holds it, also one of this process.
-fn open_exclusive(dev: &Path) -> Result<File> {
-    let file = open_read_write(dev)?;
-    lock_exclusive(&file)?;
-    Ok(file)
-}
+/// An exclusive non-blocking `flock`. `Err(Busy)` while another open file holds it, also one of
+/// this process.
 fn lock_exclusive(file: &File) -> Result<()> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = std::io::Error::last_os_error();
@@ -196,8 +216,8 @@ fn lock_exclusive(file: &File) -> Result<()> {
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.ptr().cast(), self.len);
+        if self.whole.is_none() {
+            unsafe { libc::munmap(self.ptr().cast(), self.len) };
         }
     }
 }
@@ -207,13 +227,15 @@ struct Session {
     header: shm::Header,
     wake: link_wake::WakeSession,
     _map: Rc<Mapping>,
+    /// `rp1:shm`, the DDR parts of all regions. `None` for a note without regions.
+    shm: Option<Rc<Mapping>>,
     link: Rc<Mapping>,
 }
 impl Session {
-    /// Map `rp1:header` and check it against the note and the link page.
+    /// Map `rp1:header` and `rp1:shm` and check the header against the note and the link page.
     fn open(
         note: &[u8],
-        regions: u32,
+        index: &NoteIndex,
         area: &ShmArea,
         link: &Rc<Mapping>,
         scope: proto::wake::Session,
@@ -233,16 +255,25 @@ impl Session {
             return Err(Error::PeerDown(PeerDown::Restarted));
         }
         let listed = header.regions();
+        let regions = index.region_count();
         if listed != regions {
             return Err(Error::RegionCount {
                 header: listed,
                 note: regions,
             });
         }
+        let shm = index
+            .shm
+            .map(|(phys, len)| {
+                let name = format!("rp1:{}", uio::SHM);
+                Mapping::open(&name, phys, len as usize, Access::Shared)
+            })
+            .transpose()?;
         Ok(Self {
             header,
             wake,
             _map: map,
+            shm,
             link: link.clone(),
         })
     }
@@ -283,7 +314,10 @@ impl Session {
 
 /// Validated record index for an immutable firmware note.
 pub(crate) struct NoteIndex {
+    /// In the order of the records, which numbers the endpoints.
     regions: Vec<(String, std::ops::Range<usize>)>,
+    /// Address and length of `rp1:shm`.
+    shm: Option<(u64, u32)>,
     rpcs: Vec<String>,
     doorbells: Option<[proto::note::Route; 2]>,
     heartbeat_ms: Option<[Option<u16>; 2]>,
@@ -317,6 +351,7 @@ impl NoteIndex {
         }
         Ok(Self {
             regions,
+            shm: parsed.shm_window(),
             rpcs,
             doorbells,
             heartbeat_ms,
@@ -325,6 +360,12 @@ impl NoteIndex {
 
     pub(crate) fn region_count(&self) -> u32 {
         self.regions.len() as u32
+    }
+
+    /// The byte of `rp1:link` that the owner of region `name` locks.
+    pub(crate) fn lock_byte(&self, name: &str) -> Result<usize> {
+        let endpoint = self.regions.iter().position(|(n, _)| n == name);
+        Ok(link_wake::owner::ENDPOINTS + endpoint.ok_or(Error::NoSuchEndpoint)?)
     }
 
     pub(crate) fn region<'a>(&self, note: &'a [u8], name: &str) -> Option<ShmRegion<'a>> {
@@ -362,7 +403,7 @@ pub enum Wait {
 
 /// The firmware the boot DT's note describes, reached through `rp1:link`.
 ///
-/// Each endpoint is owned by the holder of its UIO node's `flock`. By default
+/// Each endpoint is owned by the holder of its lock byte on `rp1:link`. By default
 /// `wait_ready` acquires the exclusive IRQ listener. Endpoints keep their
 /// session alive after the `Firmware` is dropped.
 pub struct Firmware {
@@ -474,23 +515,24 @@ impl Firmware {
         Ok(r)
     }
     /// The DDR part of region `r`, as its exclusive owner.
-    fn map(session: &Session, r: &ShmRegion<'_>) -> Result<Rc<Mapping>> {
-        let map = Mapping::open(
-            &format!("rp1:{}", r.name),
-            proto::SHM_PHYS + u64::from(r.ddr_offset),
-            r.ddr_len as usize,
-            Access::Exclusive,
-        )?;
+    fn map(&self, session: &Session, r: &ShmRegion<'_>) -> Result<Rc<Mapping>> {
+        let lock = link_wake::owner::hold(&session.link, self.index.lock_byte(r.name)?)?;
+        #[cfg(test)]
+        if let Some(locked) = TEST_LOCKED.take() {
+            locked();
+        }
         // The session was checked before this process owned the region. Check it again before
         // the first index read.
         session.check_link_generation()?;
-        Ok(map)
+        let shm = session.shm.as_ref().ok_or(Error::NoSharedMemory)?;
+        let offset = r.ddr_offset as usize - shm::HEADER_REGION_SIZE;
+        Mapping::part(shm, offset, r.ddr_len as usize, lock)
     }
     /// The RP1 -> Linux ring `name`.
     pub fn ring_rx<T: Message>(&self, name: &str) -> Result<RingRx<T>> {
         let session = self.session()?;
         let r = self.ring::<T>(name, ShmKind::RingToLinux)?;
-        self.attach_rx(r, Self::map(&session, &r)?, session, false)
+        self.attach_rx(r, self.map(&session, &r)?, session, false)
     }
 
     fn attach_rx<T: Message>(
@@ -548,7 +590,7 @@ impl Firmware {
     pub fn ring_tx<T: Message>(&self, name: &str) -> Result<RingTx<T>> {
         let session = self.session()?;
         let r = self.ring::<T>(name, ShmKind::RingToRp1)?;
-        self.attach_tx(r, Self::map(&session, &r)?, session, false, false)
+        self.attach_tx(r, self.map(&session, &r)?, session, false, false)
     }
 
     fn attach_tx<T: Message>(
@@ -640,7 +682,7 @@ impl Firmware {
         let ShmKind::Block { writer } = r.kind else {
             return Err(Error::WrongEndpoint);
         };
-        let map = Self::map(&session, &r)?;
+        let map = self.map(&session, &r)?;
         let inner = unsafe { shm::Block::attach(map.ptr(), map.len) }?;
         Ok(Block {
             inner,
@@ -1297,6 +1339,7 @@ mod tests {
             base: NonNull::new(p.cast()).unwrap(),
             len,
             _file: file,
+            whole: None,
         })
     }
     #[test]
@@ -1322,11 +1365,7 @@ mod tests {
         fs::write(&path, [7; LINK_PAGE]).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o440)).unwrap();
         let open = |access| Mapping::map(&path, LINK_PAGE, access).map(|map| (map.read(0), map));
-        let (header, shared, exclusive) = (
-            open(HEADER_ACCESS),
-            open(Access::Shared),
-            open(Access::Exclusive),
-        );
+        let (header, shared) = (open(HEADER_ACCESS), open(Access::Shared));
         fs::remove_file(&path).unwrap();
 
         let (word, header) = header.unwrap();
@@ -1341,12 +1380,10 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(libc::EACCES));
         // A client that asks for write access gets nothing at all. Root may open any file.
         if unsafe { libc::geteuid() } != 0 {
-            for refused in [shared, exclusive] {
-                let Err(Error::Io(error)) = refused else {
-                    panic!("opened for writing");
-                };
-                assert_eq!(error.raw_os_error(), Some(libc::EACCES));
-            }
+            let Err(Error::Io(error)) = shared else {
+                panic!("opened for writing");
+            };
+            assert_eq!(error.raw_os_error(), Some(libc::EACCES));
         }
     }
     /// Where the rig's rings keep their link-page side (after the status words).
@@ -1381,7 +1418,8 @@ mod tests {
         peer.set_nonblocking(true).unwrap();
         let listener =
             notify::listener::Listener::enable(File::from(OwnedFd::from(socket))).unwrap();
-        let link = anon(LINK_PAGE);
+        // Endpoints lock bytes of this file.
+        let link = anon_with_file(LINK_PAGE, tempfile::tempfile().unwrap());
         link.write(mailbox::BOOT_EPOCH, 2);
         link.write(proto::status::EPOCH, 2);
         link.write(proto::status::ABI, proto::status::ABI_VALUE);
@@ -1396,6 +1434,7 @@ mod tests {
             header,
             wake: link_wake::WakeSession::new(Some(Rc::new(listener)), &link, scope, caps).unwrap(),
             _map: map,
+            shm: Some(anon(0x1_0000 * 32)),
             link,
         });
         (session, peer)
@@ -1479,7 +1518,8 @@ mod tests {
     }
 
     /// A valid note with an SHM area, a LINK record (doorbells as given) and these regions,
-    /// each a Linux -> RP1 ring of four `u32` on `core` (1 = proc0, 2 = proc1).
+    /// each a Linux -> RP1 ring of four `u32` on `core` (1 = proc0, 2 = proc1). A name ending in
+    /// `-up` makes a ring the other way, one starting with `block` a block that Linux writes.
     pub(crate) fn note(doorbells: [Option<u8>; 2], rings: &[(&str, u8, bool)]) -> Vec<u8> {
         named_note(doorbells, rings, &[], 4)
     }
@@ -1539,13 +1579,14 @@ mod tests {
         );
         record(note::LAB, 0, &note::Lab.encode());
         let body = shm::ring_body_size(4, depth as usize).unwrap() as u16;
+        let block = |name: &str| name.starts_with("block");
+        let last = rings.iter().rposition(|(name, ..)| !block(name));
         let area = ShmArea {
-            size: 0x10_0000,
+            size: (0x1_0000 * (rings.len() as u32 + 1)).next_multiple_of(0x10_0000),
             handoff: proto::HANDOFF,
-            sram_end: rings.last().map_or(0x200, |(name, _, _)| {
-                0x200
-                    + 0x100 * (rings.len() as u16 - 1)
-                    + if name.ends_with("-up") { 128 } else { body }
+            sram_end: last.map_or(0x200, |i| {
+                let up = rings[i].0.ends_with("-up");
+                0x200 + 0x100 * i as u16 + if up { 128 } else { body }
             }),
             phys: proto::SHM_PHYS,
         };
@@ -1585,6 +1626,12 @@ mod tests {
             v.extend(<u32 as Message>::TYPE_ID.to_le_bytes());
             v.extend([0; 8]);
             v.extend([&[name.len() as u8], name.as_bytes(), &[3], b"u32"].concat());
+            if block(name) {
+                v[..8].copy_from_slice(&[3, 0, core, 0, 1, 2, 1, 1]);
+                // No link-page part and no depth.
+                v[16..20].fill(0);
+                v[24..28].fill(0);
+            }
             record(SHM_REGION, 1, &v);
         }
         for name in rpcs {
@@ -1626,27 +1673,6 @@ mod tests {
         }
     }
 
-    /// [`note`] with a block that Linux writes instead of a ring.
-    fn block_note() -> Vec<u8> {
-        let mut bytes = note([None; 2], &[("down", 1, false)]);
-        let parsed = Note::parse(&bytes).unwrap();
-        let offset =
-            |kind| parsed.get(kind).unwrap().value.as_ptr() as usize - bytes.as_ptr() as usize;
-        let (region, area) = (offset(SHM_REGION), offset(SHM_AREA));
-        let empty = ShmArea {
-            sram_end: 0x200,
-            ..parsed.shm_area()
-        };
-        bytes[region..region + 8].copy_from_slice(&[3, 0, 1, 0, 1, 2, 1, 1]);
-        // No link-page part and no depth.
-        bytes[region + 16..region + 20].fill(0);
-        bytes[region + 24..region + 28].fill(0);
-        bytes[area..area + 24].copy_from_slice(&empty.encode());
-        let crc = proto::note::crc32(&bytes[32..]);
-        bytes[20..24].copy_from_slice(&crc.to_le_bytes());
-        bytes
-    }
-
     /// RP1 can start shared memory again between the session check of an open and its lock. The
     /// open then reports it before it uses the endpoint.
     #[test]
@@ -1655,25 +1681,19 @@ mod tests {
         for (block, changed) in [(false, false), (false, true), (true, false), (true, true)] {
             let session = new_session();
             let link = session.link.clone();
-            let note = if block {
-                block_note()
-            } else {
-                note([None; 2], &[("down", 1, false)])
-            };
-            let fw = firmware(note, Some(session));
-            let map = anon(65536);
+            let name = if block { "block" } else { "down" };
+            let fw = firmware(note([None; 2], &[(name, 1, false)]), Some(session));
             shm::take_store_count();
-            TEST_ENDPOINT.replace(Some(Box::new(move || {
-                if changed {
+            if changed {
+                TEST_LOCKED.replace(Some(Box::new(move || {
                     trace::paused(|| link.write(SHM_GENERATION, 4));
-                }
-                map
-            })));
+                })));
+            }
             trace::start(None);
             let opened = if block {
-                fw.block::<u32>("down").map(drop)
+                fw.block::<u32>(name).map(drop)
             } else {
-                fw.ring_tx::<u32>("down").map(drop)
+                fw.ring_tx::<u32>(name).map(drop)
             };
             let log = trace::stop();
             assert!(log.iter().all(|&(_, op, _)| op == trace::Op::Read));
@@ -1740,25 +1760,194 @@ mod tests {
             Err(Error::NoSuchEndpoint)
         ));
         assert!(matches!(fw.ring_tx::<u32>("y"), Err(Error::NoSuchEndpoint)));
-        // `x` passes the note and fails only for want of its UIO node on this host.
-        assert!(matches!(fw.ring_tx::<u32>("x"), Err(Error::Io(_))));
+        fw.ring_tx::<u32>("x").unwrap();
         assert!(matches!(fw.ring_rx::<u32>("x"), Err(Error::WrongEndpoint)));
     }
 
+    /// Two clients cannot write one ring: endpoint `i` is byte `16 + i` of the link node, and
+    /// every open takes it through a file of its own.
     #[test]
     fn an_endpoint_has_one_owner() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
-        fs::write(&a, []).unwrap();
-        fs::write(&b, []).unwrap();
-        let held = open_exclusive(&a).unwrap();
-        // A second open is refused, also in the owner's own process.
-        assert!(matches!(open_exclusive(&a), Err(Error::Busy)));
-        // Another endpoint opens.
-        let other = open_exclusive(&b).unwrap();
-        drop(held);
-        let again = open_exclusive(&a).unwrap();
-        drop((other, again));
+        let session = new_session();
+        let note = note(
+            [None; 2],
+            &[("a", 2, false), ("b", 2, false), ("block", 2, false)],
+        );
+        let [first, second] = [(); 2].map(|()| firmware(note.clone(), Some(session.clone())));
+        let free = |byte| link_wake::owner::hold(&session.link, byte).is_ok();
+        shm::take_store_count();
+        let a = first.ring_tx::<u32>("a").unwrap();
+        assert_eq!(shm::take_store_count(), 4);
+        for fw in [&first, &second] {
+            assert!(matches!(fw.ring_tx::<u32>("a"), Err(Error::Busy)));
+        }
+        assert_eq!(shm::take_store_count(), 0);
+        assert_eq!([15, 16, 17, 18].map(free), [true, false, true, true]);
+        // Other endpoints open, and an open takes no byte below its own.
+        let b = second.ring_tx::<u32>("b").unwrap();
+        let block = second.block::<u32>("block").unwrap();
+        assert!(matches!(first.block::<u32>("block"), Err(Error::Busy)));
+        assert_eq!(
+            [1, 2, 3, 15, 16, 17, 18, 19].map(free),
+            [true, true, true, true, false, false, false, true]
+        );
+        drop(a);
+        let a = second.ring_tx::<u32>("a").unwrap();
+        drop((a, b, block));
+        assert_eq!([16, 17, 18].map(free), [true; 3]);
+        // The words of the bytes stay reserved.
+        for byte in 16..48 {
+            assert_eq!(session.link.read(proto::wake::owner::offset(byte)), 0);
+        }
+    }
+
+    /// The kernel releases the lock of a client that was killed.
+    #[test]
+    fn a_killed_owner_releases_its_endpoint() {
+        use std::os::fd::RawFd;
+        let session = new_session();
+        let fw = firmware(note([None; 2], &[("a", 2, false)]), Some(session.clone()));
+        let path = format!("/proc/self/fd/{}", session.link._file.as_raw_fd());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut pipe: [RawFd; 2] = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            // Only calls that a child of a threaded process may make.
+            let mut range: libc::flock = unsafe { std::mem::zeroed() };
+            range.l_type = libc::F_WRLCK as _;
+            range.l_whence = libc::SEEK_SET as _;
+            range.l_start = 16;
+            range.l_len = 1;
+            unsafe {
+                let ok = libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &range) == 0;
+                libc::write(pipe[1], [u8::from(ok)].as_ptr().cast(), 1);
+                loop {
+                    libc::pause();
+                }
+            }
+        }
+        assert!(child > 0);
+        // The child's copy is then the only one of this open file.
+        drop(file);
+        let mut locked = [0u8];
+        assert_eq!(
+            unsafe { libc::read(pipe[0], locked.as_mut_ptr().cast(), 1) },
+            1
+        );
+        let held = fw.ring_tx::<u32>("a").map(drop);
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+        assert_eq!(locked, [1]);
+        assert!(matches!(held, Err(Error::Busy)));
+        // Another test may be between `fork` and `exec` with a copy of the file.
+        let end = Instant::now() + Duration::from_secs(5);
+        let opened = loop {
+            match fw.ring_tx::<u32>("a") {
+                Err(Error::Busy) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => break result,
+            }
+        };
+        opened.unwrap();
+    }
+
+    /// Each endpoint sees exactly its region of `rp1:shm`, also the last of 32, and its lock byte
+    /// is its place in the note.
+    #[test]
+    fn regions_are_parts_of_one_mapping() {
+        for count in [0usize, 1, 2, 32] {
+            let names: Vec<_> = (0..count).map(|i| format!("block{i}")).collect();
+            let rings: Vec<_> = names.iter().map(|n| (n.as_str(), 1, false)).collect();
+            let bytes = note([None; 2], &rings);
+            let window = Note::parse(&bytes).unwrap().shm_window();
+            let length = 0x1_0000 * count;
+            let expected = (count != 0).then_some((proto::SHM_PHYS + 0x1_0000, length as u32));
+            assert_eq!(window, expected);
+            let session = new_session();
+            let fw = firmware(bytes, Some(session.clone()));
+            let whole = session.shm.as_ref().unwrap();
+            let maps: Vec<_> = names
+                .iter()
+                .map(|name| fw.map(&session, &fw.region::<u32>(name).unwrap()).unwrap())
+                .collect();
+            for (i, map) in maps.iter().enumerate() {
+                assert_eq!(map.ptr() as usize, whole.ptr() as usize + 0x1_0000 * i);
+                assert_eq!(map.len, 0x1_0000);
+                // The rest of the region is padding of its block.
+                map.write(map.len - 4, i as u32 + 1);
+                assert_eq!(whole.read(0x1_0000 * (i + 1) - 4), i as u32 + 1);
+                let byte = 16 + i;
+                assert!(matches!(
+                    link_wake::owner::hold(&session.link, byte),
+                    Err(Error::Busy)
+                ));
+            }
+            assert!(link_wake::owner::hold(&session.link, 16 + count).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_region_reaches_neither_its_neighbour_nor_past_the_mapping() {
+        let whole = anon(0x3_0000);
+        let part = |offset, len| Mapping::part(&whole, offset, len, tempfile::tempfile().unwrap());
+        let middle = part(0x1_0000, 0x1_0000).unwrap();
+        for offset in [0x1_0000, 0x1_0000 - 2] {
+            let read = std::panic::AssertUnwindSafe(|| middle.read(offset));
+            assert!(std::panic::catch_unwind(read).is_err(), "{offset:#x}");
+        }
+        assert!(part(0x2_0000, 0x1_0000).is_ok());
+        for (offset, len) in [(0x2_0000, 0x1_0004), (0x3_0000, 4), (usize::MAX - 3, 8)] {
+            assert!(part(offset, len).is_err());
+        }
+        // The part keeps the pages mapped, and closing it does not unmap them.
+        let base = whole.ptr();
+        drop(whole);
+        middle.write(0, 7);
+        let other = middle.whole.clone().unwrap();
+        drop(middle);
+        assert_eq!((other.ptr(), other.read(0x1_0000)), (base, 7));
+    }
+
+    /// A node of `rp1:shm` may be longer than this client's regions. The address is exact, and
+    /// every other node has its exact length.
+    #[test]
+    fn only_the_shared_memory_node_may_be_longer() {
+        let sys = tempfile::tempdir().unwrap();
+        let map = sys.path().join("maps/map0");
+        fs::create_dir_all(&map).unwrap();
+        let check = |name: &str, addr: u64, size: usize| {
+            for (field, value) in [("addr", addr), ("size", size as u64), ("offset", 0)] {
+                fs::write(map.join(field), format!("{value:#x}\n")).unwrap();
+            }
+            check_mapping(sys.path(), name, 0x2201_0000, 0x2_0000).is_ok()
+        };
+        for (addr, size, shm, other) in [
+            (0x2201_0000, 0x2_0000, true, true),
+            (0x2201_0000, 0x3_0000, true, false),
+            (0x2201_0000, 0x1_0000, false, false),
+            (0x2200_0000, 0x3_0000, false, false),
+            (0x2202_0000, 0x2_0000, false, false),
+        ] {
+            assert_eq!(check("rp1:shm", addr, size), shm, "{addr:#x}+{size:#x}");
+            assert_eq!(
+                check("rp1:header", addr, size),
+                other,
+                "{addr:#x}+{size:#x}"
+            );
+        }
     }
 
     #[test]

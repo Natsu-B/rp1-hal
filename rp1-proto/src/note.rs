@@ -474,6 +474,20 @@ impl<'a> Note<'a> {
             .and_then(|record| ShmArea::parse(record.value).ok())
             .expect("Note::parse validated SHM_AREA")
     }
+    /// Physical address and length of `rp1:shm`: the DDR parts of all regions, from the end of the
+    /// header to the end of the last region. `None` without a region.
+    pub fn shm_window(&self) -> Option<(u64, u32)> {
+        let header = crate::shm::HEADER_REGION_SIZE as u32;
+        // `Note::parse` checked that the regions follow the header without a gap.
+        let end = self
+            .records()
+            .filter_map(Result::ok)
+            .filter(|r| r.kind == SHM_REGION)
+            .filter_map(|r| ShmRegion::parse(r.value).ok())
+            .map(|r| r.ddr_offset + r.ddr_len)
+            .max()?;
+        Some((self.shm_area().phys + u64::from(header), end - header))
+    }
     /// The validated, fixed lab window, if declared.
     pub fn lab(&self) -> Option<Lab> {
         self.get(LAB).map(|_| Lab)
@@ -655,6 +669,7 @@ impl<'a> ShmRegion<'a> {
         };
         let valid = b.is_empty()
             && !name.is_empty()
+            && name != crate::uio::SHM
             && matches!(v[2], 1 | 2)
             && v[3] <= 1
             && v[4] == 1
@@ -998,6 +1013,23 @@ mod tests {
             ShmRegion::parse(&ok).unwrap().storage(),
             Some((128 + 16 * 16, 128))
         );
+    }
+
+    /// `rp1:shm` is the node of all regions.
+    #[test]
+    fn a_region_may_not_be_named_shm() {
+        let named = |name: &[u8]| {
+            let mut v = region(16, 65536);
+            v.truncate(44);
+            v.push(name.len() as u8);
+            v.extend(name);
+            v.extend([3, b'u', b'3', b'2']);
+            ShmRegion::parse(&v).map(|_| ())
+        };
+        assert_eq!(named(b"shm"), Err(Error::Record { kind: SHM_REGION }));
+        for name in [&b"shm2"[..], b"sh", b"up"] {
+            assert_eq!(named(name), Ok(()));
+        }
     }
 
     #[test]

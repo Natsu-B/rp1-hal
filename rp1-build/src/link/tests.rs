@@ -487,15 +487,17 @@ fn named_endpoints_share_one_layout() {
     fs::write(&dts, crate::overlay::dts(&d, &desc).unwrap()).unwrap();
     crate::overlay::compile(&dts, &dtbo).unwrap();
     let overlay = fs::read(dtbo).unwrap();
+    let has = |name: &str| {
+        let name = format!("rp1:{name}\0");
+        overlay
+            .windows(name.len())
+            .any(|bytes| bytes == name.as_bytes())
+    };
+    assert!(has("shm"));
     for (r, index) in regions.iter().zip(0..) {
         assert_eq!(r.notify_irq, index % 2 == 0);
         assert!(!r.overwrite);
-        let name = format!("rp1:{}\0", r.name);
-        assert!(
-            overlay
-                .windows(name.len())
-                .any(|bytes| bytes == name.as_bytes())
-        );
+        assert!(!has(r.name), "{} has a node of its own", r.name);
     }
 
     let t = trybuild::TestCases::new();

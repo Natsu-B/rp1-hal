@@ -360,6 +360,95 @@ fn an_overlay_uio_node_must_stay_enabled_as_generic_uio() {
     }
 }
 
+fn regions(count: usize) -> Declaration {
+    let mut text = String::from(
+        "startup_doorbell=26\n[proc0]\nwait_timer='ALARM1'\n[proc1]\nhost_irq=true\ndoorbell=27\n",
+    );
+    for i in 0..count {
+        text += &format!(
+            "[[shm]]\nname='r{i}'\nkind='ring'\ncore='proc1'\nmessage='u32'\ndirection='linux-to-rp1'\ndepth=1\n"
+        );
+    }
+    let mut d: Declaration = toml::from_str(&text).unwrap();
+    d.types
+        .insert("u32".into(), rp1_build::metadata::TypeInfo::of::<u32>());
+    d
+}
+
+const SHM_NODE: &str = "/rp1-shm@22010000";
+
+/// One node covers all regions: it starts after the header and ends with the last region.
+#[test]
+fn one_uio_node_covers_every_region() {
+    for count in [0, 1, 2, 32] {
+        let (tree, bytes) = apply_declaration(&regions(count), BASE);
+        assert_eq!(rp1_dt_check(&tree, &bytes), Vec::<String>::new(), "{count}");
+        let note = rp1_proto::note::Note::parse(&bytes).unwrap();
+        let ends: Vec<u64> = note
+            .records()
+            .map(Result::unwrap)
+            .filter(|r| r.kind == rp1_proto::note::SHM_REGION)
+            .map(|r| rp1_proto::note::ShmRegion::parse(r.value).unwrap())
+            .map(|r| u64::from(r.ddr_offset + r.ddr_len))
+            .collect();
+        assert_eq!(ends.len(), count);
+        let Some(end) = ends.last() else {
+            assert!(tree.find(SHM_NODE).is_none());
+            continue;
+        };
+        let node = tree.find(SHM_NODE).unwrap();
+        assert_eq!(tree.strings(node, "compatible"), ["generic-uio"]);
+        assert_eq!(tree.strings(node, "linux,uio-name"), ["rp1:shm"]);
+        assert_eq!(tree.reg(node).unwrap(), [(0x2201_0000, end - 0x1_0000)]);
+    }
+}
+
+#[test]
+fn the_shared_memory_node_must_be_one_enabled_exact_node() {
+    let (tree, bytes) = apply_declaration(&regions(2), BASE);
+    let node = tree.find(SHM_NODE).unwrap();
+    let reg = |start: u32, len: u32| [0, start, len].map(u32::to_be_bytes).concat();
+    let (_, len) = tree.reg(node).unwrap()[0];
+    let len = u32::try_from(len).unwrap();
+    for (property, value) in [
+        ("status", b"disabled\0".to_vec()),
+        ("compatible", b"other-uio\0".to_vec()),
+        ("linux,uio-name", b"rp1:r0\0".to_vec()),
+        ("reg", reg(0x2200_0000, len)),
+        ("reg", reg(0x2201_0000, len - 0x1_0000)),
+        ("reg", reg(0x2201_0000, len + 0x1_0000)),
+    ] {
+        let mut bad = tree.clone();
+        bad.set_prop(node, property, value.clone());
+        let errors = rp1_dt_check(&bad, &bytes);
+        assert_eq!(errors.len(), 1, "{property} {value:x?}: {errors:?}");
+        assert!(errors[0].contains("UIO rp1:shm must be one"), "{errors:?}");
+    }
+    let second = r#"/ { other-uio@22010000 { compatible = "generic-uio"; linux,uio-name = "rp1:shm"; reg = <0 0x22010000 0x20000>; }; };"#;
+    let (twice, bytes) = apply_declaration(&regions(2), &format!("{BASE}\n{second}"));
+    let errors = rp1_dt_check(&twice, &bytes);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("UIO rp1:shm must be one"), "{errors:?}");
+    // The same `reg` below a bus, whose `ranges` could move it.
+    let mut nested = tree.clone();
+    let bus = nested.child_or_add(0, "bus");
+    for (cells, count) in [("#address-cells", 2u32), ("#size-cells", 1)] {
+        nested.set_prop(bus, cells, count.to_be_bytes().into());
+    }
+    nested.nodes[0].children.retain(|&n| n != node);
+    nested.nodes[bus].children.push(node);
+    nested.nodes[node].parent = Some(bus);
+    assert_eq!(nested.reg(node).unwrap(), tree.reg(node).unwrap());
+    let errors = rp1_dt_check(&nested, &bytes);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("UIO rp1:shm must be one"), "{errors:?}");
+    let (stray, bytes) = apply_declaration(&regions(0), &format!("{BASE}\n{second}"));
+    assert_eq!(
+        rp1_dt_check(&stray, &bytes),
+        ["unexpected UIO rp1:shm without a region"]
+    );
+}
+
 /// The loader's merge drops a DMA-disable list that an earlier overlay left in
 /// `/rp1-firmware`, so an empty `dma_disable` list (no property in the overlay) leaves none.
 #[test]

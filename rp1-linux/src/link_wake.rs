@@ -79,15 +79,7 @@ impl Profile {
                 })?,
         };
         drop(startup);
-        let session = Session::open(
-            &fw.note,
-            fw.index.region_count(),
-            &fw.area,
-            page,
-            scope,
-            caps,
-            listener,
-        )?;
+        let session = Session::open(&fw.note, &fw.index, &fw.area, page, scope, caps, listener)?;
         session.check()?;
         session.check_link_generation()?;
         Ok(session)

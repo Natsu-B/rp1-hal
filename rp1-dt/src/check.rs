@@ -72,7 +72,7 @@ const UIO_PAGE: u64 = 0x4000;
 /// between the note's OWNERSHIP/SHM records and what Linux would see in `dtb`.
 /// An empty list means no conflict was found; a missing board-table label fails closed.
 pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
-    use rp1_proto::note::{self, Note, ShmRegion};
+    use rp1_proto::note::{self, Note};
     let parsed = Note::parse(note).map_err(|e| format!("note: {e:?}"))?;
     let mut bad = Vec::new();
 
@@ -213,50 +213,34 @@ pub fn final_conflicts(fdt: &Fdt, note: &[u8]) -> Result<Vec<String>> {
     // The overlay's own UIO nodes. Linux opens a name only when one node carries it, so another
     // enabled node with the name, or none, stops every open; one with another range or driver
     // maps the wrong memory or nothing.
-    for (name, want) in [
-        (rp1_proto::uio::LINK, (rp1_proto::LINK_PHYS, UIO_PAGE)),
+    let doorbell = (!pins.is_empty()).then_some((rp1_proto::DOORBELL_PHYS, UIO_PAGE));
+    let shm = parsed.shm_window().map(|(start, len)| (start, len.into()));
+    let header = (start, rp1_proto::shm::HEADER_REGION_SIZE as u64);
+    for (name, want, without) in [
         (
-            rp1_proto::uio::DOORBELL,
-            (rp1_proto::DOORBELL_PHYS, UIO_PAGE),
+            rp1_proto::uio::LINK,
+            Some((rp1_proto::LINK_PHYS, UIO_PAGE)),
+            "",
         ),
-        (
-            rp1_proto::uio::HEADER,
-            (start, rp1_proto::shm::HEADER_REGION_SIZE as u64),
-        ),
+        (rp1_proto::uio::DOORBELL, doorbell, "a route or startup pin"),
+        (rp1_proto::uio::HEADER, Some(header), ""),
+        (rp1_proto::uio::SHM, shm, "a region"),
     ] {
         let found = uio_nodes(fdt, name);
-        if name == rp1_proto::uio::DOORBELL && pins.is_empty() {
+        let Some(want) = want else {
             if !found.is_empty() {
-                bad.push("unexpected UIO rp1:doorbell without a route or startup pin".into());
+                bad.push(format!("unexpected UIO rp1:{name} without {without}"));
             }
             continue;
-        }
+        };
         if found.len() != 1
+            // Below the root, `reg` is the address that Linux maps, without a `ranges` step.
+            || fdt.nodes[found[0]].parent != Some(0)
             || fdt.strings(found[0], "compatible") != ["generic-uio"]
             || fdt.reg(found[0]).ok() != Some(Vec::from([want]))
         {
             bad.push(format!(
-                "UIO rp1:{name} must be one enabled node with reg {:#x}+{:#x}",
-                want.0, want.1
-            ));
-        }
-    }
-    // Every per-region UIO node must expose exactly its note region.
-    for r in parsed
-        .records()
-        .filter_map(core::result::Result::ok)
-        .filter(|r| r.kind == note::SHM_REGION)
-    {
-        let region = ShmRegion::parse(r.value).map_err(|e| format!("SHM_REGION: {e:?}"))?;
-        let name = region.name;
-        let want = (
-            start + u64::from(region.ddr_offset),
-            u64::from(region.ddr_len),
-        );
-        let found = uio_nodes(fdt, name);
-        if found.len() != 1 || fdt.reg(found[0])? != [want] {
-            bad.push(format!(
-                "UIO rp1:{name} must be one enabled node with reg {:#x}+{:#x}",
+                "UIO rp1:{name} must be one enabled node below / with reg {:#x}+{:#x}",
                 want.0, want.1
             ));
         }

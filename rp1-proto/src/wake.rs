@@ -48,6 +48,10 @@ pub mod mailbox {
 pub mod owner {
     pub const STARTUP: usize = 1;
     pub const LISTENER: usize = 3;
+    /// Byte of endpoint 0; endpoint `i` is the `i`-th `SHM_REGION` record of the NOTE. The word of
+    /// such a byte is reserved for its holder. Nobody writes it, and 0 says nothing about earlier
+    /// owners.
+    pub const ENDPOINTS: usize = 16;
     pub const DIRTY: u32 = 1;
     pub const CLEAN: u32 = 2;
 

@@ -440,8 +440,7 @@ notify="irq"
 }
 #[test]
 fn shm_names_of_builtin_uio_nodes_are_rejected() {
-    // A region named like a built-in UIO node would add a second `rp1:<name>`
-    // node, and Linux-side init would fail on the duplicate.
+    // The names belong to the overlay's own nodes.
     let region = |name: &str| -> Declaration {
         let mut d: Declaration = toml::from_str(&format!(
             r#"
@@ -522,14 +521,7 @@ fn udev_modes() {
     // A region named `timer` in a DT built before the name was reserved stays writable.
     assert_eq!(udev_node(&rules, "rp1:timer"), node("gpio", "0660"));
     // Everything else as before, also regions whose names only resemble the read-only ones.
-    for name in [
-        "link",
-        "doorbell",
-        "irq",
-        "commands",
-        "header_log",
-        "timer2",
-    ] {
+    for name in ["link", "doorbell", "irq", "shm", "header_log", "timer2"] {
         let name = format!("rp1:{name}");
         assert_eq!(udev_node(&rules, &name), node("gpio", "0660"), "{name}");
     }

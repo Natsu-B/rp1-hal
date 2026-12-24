@@ -475,10 +475,13 @@ fn lost_generation_at_open() {
         sram_end: 0,
         phys: 0,
     };
+    let bytes = crate::tests::note([None; 2], &[]);
+    let index = crate::NoteIndex::from_parsed(&bytes, proto::note::Note::parse(&bytes).unwrap());
+    let index = index.unwrap();
     lost_without_stores(|| {
         Session::open(
             &[],
-            0,
+            &index,
             &area,
             &page,
             scope,
@@ -550,6 +553,7 @@ fn startup_firmware() -> Firmware {
     }
     .unwrap();
     crate::TEST_HEADER.replace(Some(map));
+    crate::TEST_SHM.replace(Some(anon(0x1_0000)));
     fw
 }
 

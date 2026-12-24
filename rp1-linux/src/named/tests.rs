@@ -2,13 +2,10 @@ use super::*;
 use crate::{
     CoreState, LINK_PAGE,
     link_wake::WakeSession,
-    notify, open_exclusive, shm,
-    tests::{
-        anon, anon_with_file, firmware, named_note, new_session, rung, session_with_caps, trace,
-    },
+    notify, shm,
+    tests::{anon, firmware, named_note, new_session, rung, session_with_caps, trace},
 };
 use rp1_proto::link;
-use std::fs;
 
 const RINGS: &[(&str, u8, bool)] = &[("ping-dn", 2, false), ("ping-up", 2, false)];
 
@@ -35,44 +32,31 @@ fn pair_names_and_kinds_are_checked_before_uio() {
 }
 
 #[test]
-fn channel_owns_both_maps_and_releases_the_first_on_failure() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    for name in ["ping-up", "ping-dn"] {
-        fs::write(dir.join(name), []).unwrap();
+fn channel_owns_both_rings_and_releases_the_first_on_failure() {
+    use crate::link_wake::owner::hold;
+    let session = new_session();
+    let fw = firmware(named_note([None; 2], RINGS, &[], 1), Some(session.clone()));
+    // The bytes of `ping-dn` and `ping-up`, in the order of the note.
+    for byte in [16, 17] {
+        let held = hold(&session.link, byte).unwrap();
+        assert!(matches!(fw.channel::<u32, u32>("ping"), Err(Error::Busy)));
+        drop(held);
+        for byte in [16, 17] {
+            hold(&session.link, byte).unwrap();
+        }
     }
-    let fw = firmware(named_note([None; 2], RINGS, &[], 1), Some(new_session()));
-    let mut opened = Vec::new();
-    let mut map = |_: &Session, r: &ShmRegion<'_>| {
-        opened.push(r.name.to_owned());
-        Ok(anon_with_file(
-            r.ddr_len as usize,
-            open_exclusive(&dir.join(r.name))?,
-        ))
-    };
-    let held = open_exclusive(&dir.join("ping-dn")).unwrap();
-    assert!(matches!(
-        fw.open_pair::<u32, u32>("ping", false, &mut map),
-        Err(Error::Busy)
-    ));
-    drop(open_exclusive(&dir.join("ping-up")).unwrap());
-    drop(held);
-    let (channel, _, _) = fw.open_pair::<u32, u32>("ping", false, &mut map).unwrap();
-    assert!(matches!(
-        fw.open_pair::<u32, u32>("ping", false, &mut map),
-        Err(Error::Busy)
-    ));
-    assert_eq!(
-        opened,
-        ["ping-up", "ping-dn", "ping-up", "ping-dn", "ping-up"]
-    );
+    let channel = fw.channel::<u32, u32>("ping").unwrap();
+    assert!(matches!(fw.channel::<u32, u32>("ping"), Err(Error::Busy)));
     drop(fw);
     let (mut tx, mut rx) = channel.split();
     tx.send(&1).unwrap();
     assert_eq!(rx.try_recv().unwrap(), None);
-    drop((tx, rx));
-    drop(open_exclusive(&dir.join("ping-up")).unwrap());
-    drop(open_exclusive(&dir.join("ping-dn")).unwrap());
+    // Each half releases its own ring.
+    drop(tx);
+    hold(&session.link, 16).unwrap();
+    assert!(matches!(hold(&session.link, 17), Err(Error::Busy)));
+    drop(rx);
+    hold(&session.link, 17).unwrap();
 }
 
 /// A former client that ended between a seq commit and its doorbell, seen through the open of

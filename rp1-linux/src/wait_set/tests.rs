@@ -754,6 +754,7 @@ fn credit_epoch_switch_rejects_old_stores_even_with_a_matching_new_ticket() {
         wake: link_wake::WakeSession::new(old.wake.listener.clone(), link, scope, LATCHED_WAKE)
             .unwrap(),
         _map: header.clone(),
+        shm: None,
         link: link.clone(),
     });
     let mut tx = make_tx(new.clone());

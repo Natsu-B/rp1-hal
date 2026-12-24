@@ -72,16 +72,20 @@ pub mod board {
 }
 
 /// UIO names (`linux,uio-name = "rp1:<name>"`) of the nodes the generated overlay creates
-/// itself. A declared shm region becomes `rp1:<region name>`, so regions may not use these.
+/// itself. No region, channel or rpc may use one of these names.
 pub mod uio {
     pub const LINK: &str = "link";
     pub const DOORBELL: &str = "doorbell";
     pub const HEADER: &str = "header";
+    /// The DDR parts of all regions, without the header ([`Note::shm_window`]).
+    ///
+    /// [`Note::shm_window`]: crate::note::Note::shm_window
+    pub const SHM: &str = "shm";
     /// proc1 -> Linux interrupt (RP1 MSI-X vector `irq::VECTOR`), no mapping use.
     pub const IRQ: &str = "irq";
     /// The RP1 timer. No overlay creates the node yet; the name is reserved for it.
     pub const TIMER: &str = "timer";
-    pub const BUILTIN: [&str; 5] = [LINK, DOORBELL, HEADER, IRQ, TIMER];
+    pub const BUILTIN: [&str; 6] = [LINK, DOORBELL, HEADER, SHM, IRQ, TIMER];
     /// Nodes Linux only reads. The generated udev rules make them 0440. `TIMER` joins once
     /// its node exists: until then a DT may still carry a region of that name.
     pub const READ_ONLY: [&str; 1] = [HEADER];

@@ -106,7 +106,8 @@ pub fn dts(d: &Declaration, note: &[u8]) -> Result<String> {
 }
 
 pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>) -> Result<String> {
-    let abi = rp1_proto::note::Note::parse(note)?.version();
+    let parsed = rp1_proto::note::Note::parse(note)?;
+    let abi = parsed.version();
     let ddr_end = shm.area.size;
     let phys = shm.area.phys;
     let bytes = note
@@ -231,13 +232,12 @@ pub(crate) fn dts_with_layout(d: &Declaration, note: &[u8], shm: &ShmLayout<'_>)
         "target-path = \"/reserved-memory\"",
         &format!("rp1-shm@{phys:x} {{ no-map; reg = <0 0x{phys:x} 0x{ddr_end:x}>; }};"),
     );
-    for r in &shm.regions {
-        let addr = phys + u64::from(r.ddr_offset);
+    if let Some((addr, len)) = parsed.shm_window() {
         fragment(
             "target-path = \"/\"",
             &format!(
-                "rp1-{}@{addr:x} {{ compatible = \"generic-uio\"; linux,uio-name = \"rp1:{}\"; reg = <0 0x{addr:x} 0x{:x}>; status = \"okay\"; }};",
-                r.spec.name, r.spec.name, r.ddr_len
+                "rp1-shm@{addr:x} {{ compatible = \"generic-uio\"; linux,uio-name = \"rp1:{}\"; reg = <0 0x{addr:x} 0x{len:x}>; status = \"okay\"; }};",
+                rp1_proto::uio::SHM
             ),
         );
     }
