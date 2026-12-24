@@ -205,8 +205,9 @@ impl Timing {
     /// and clock error. Express both bounds in consistent clock units.
     ///
     /// After a feed is seen, a call that came too soon may add up to `g` before the next
-    /// store, then the next sample may take up to `S + delay`. The deadline is checked
-    /// before the feed.
+    /// store. A new feed counts even at a tick past the deadline, so the arm expires only if a
+    /// whole tick past it still reads the old word: `feed + g + delay <= L` would do. `S` is
+    /// spare.
     ///
     /// A store may be delayed inside its call until the next call starts. Thus 15 stores
     /// may fit into 13 gaps. The 15th repeats the value sampled at the previous read.
@@ -222,11 +223,7 @@ impl Timing {
             period + delay >= 13 * gap
         };
         let wraps = wraps && !mutant!(FormulaNoWrapBound);
-        let margin_gap = if mutant!(FormulaNoStoreGap) { 0 } else { gap };
-        let margin_delay = if mutant!(FormulaNoDelay) { 0 } else { delay };
-        gap != 0
-            && !wraps
-            && u128::from(feed) + margin_gap + period + margin_delay <= u128::from(self.lease)
+        gap != 0 && !wraps && u128::from(feed) + gap + period + delay <= u128::from(self.lease)
     }
 }
 
@@ -389,24 +386,15 @@ impl Watcher {
                 None
             }
             State::Armed => 'arm: {
-                // The deadline, the latches and conditions, then `LEASE`.
-                if mutant!(FeedBeforeDeadline)
-                    && let Err(reason) = self.leased_feed(timing, io, now)
-                {
-                    break 'arm Some(reason);
+                if timing.lease == 0 {
+                    break 'arm broken;
                 }
+                // The deadline, the latches and conditions, then a cancel.
+                let fed = self.take_feed(timing, io, now);
                 if let Err(reason) = self.check_deadline(timing, now) {
                     break 'arm Some(reason);
                 }
-                if let Some(reason) = broken {
-                    break 'arm Some(reason);
-                }
-                if !mutant!(FeedBeforeDeadline)
-                    && let Err(reason) = self.leased_feed(timing, io, now)
-                {
-                    break 'arm Some(reason);
-                }
-                None
+                broken.or(fed.err())
             }
             State::Exhausted => None,
         };
@@ -415,8 +403,7 @@ impl Watcher {
         }
     }
 
-    /// The deadline, then the feed. A feed that arrives after the tick that saw the deadline
-    /// pass is never taken.
+    /// The feed, then the deadline, if there is a lease.
     #[inline(always)]
     fn check_lease(
         &mut self,
@@ -427,37 +414,25 @@ impl Watcher {
         if timing.lease == 0 {
             return Ok(());
         }
-        if mutant!(FeedBeforeDeadline) {
-            self.take_feed(io, now)?;
-        }
+        let fed = self.take_feed(timing, io, now);
         self.check_deadline(timing, now)?;
-        if !mutant!(FeedBeforeDeadline) {
-            self.take_feed(io, now)?;
-        }
-        Ok(())
-    }
-    /// The feed, if there is a lease.
-    #[inline(always)]
-    fn leased_feed(
-        &mut self,
-        timing: &Timing,
-        io: &mut impl Watch,
-        now: u64,
-    ) -> Result<(), Reason> {
-        if timing.lease == 0 {
-            return Ok(());
-        }
-        self.take_feed(io, now)
+        fed
     }
     #[inline(always)]
     fn check_deadline(&self, timing: &Timing, now: u64) -> Result<(), Reason> {
-        if timing.lease != 0 && now.wrapping_sub(self.last_feed) > timing.lease {
+        if now.wrapping_sub(self.last_feed) > timing.lease {
             return Err(Reason::Expired);
         }
         Ok(())
     }
+    /// It comes before [`Self::check_deadline`]: `now` was read before `LEASE`, so a tick may see a
+    /// feed that landed in time with a `now` past the deadline. A cancel or another arm's word
+    /// does not refresh the lease.
     #[inline(always)]
-    fn take_feed(&mut self, io: &mut impl Watch, now: u64) -> Result<(), Reason> {
+    fn take_feed(&mut self, timing: &Timing, io: &mut impl Watch, now: u64) -> Result<(), Reason> {
+        if mutant!(DeadlineBeforeFeed) {
+            self.check_deadline(timing, now)?;
+        }
         let word = io.lease();
         let lease = LeaseWord::from_word(word);
         if lease.arm != self.arm || (lease.feed == 0 && !mutant!(CancelFeeds)) {

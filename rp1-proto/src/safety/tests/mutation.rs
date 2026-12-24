@@ -13,14 +13,10 @@ pub(crate) enum Mutation {
     NoOfferGap,
     /// A2/A3: an offer does not wait for one period without a trip report.
     OfferUnsteady,
-    /// A4: the feed is taken before the deadline is checked.
-    FeedBeforeDeadline,
+    /// The feed budget: a feed that a tick past the deadline sees does not count.
+    DeadlineBeforeFeed,
     /// A4: entering Armed restarts the lease from now.
     RecountOnArmed,
-    /// A5: the feed margin leaves out S/8.
-    FormulaNoStoreGap,
-    /// A5: the feed margin leaves out the tick delay M.
-    FormulaNoDelay,
     /// A5: the feed margin does not bound the number of stores between reads.
     FormulaNoWrapBound,
     /// A5: the wrap bound uses fractional S/8, but the stores use floor(S/8).

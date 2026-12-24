@@ -35,7 +35,7 @@ and agree with the client on arm, reason and time. Then:
 - No release that no client asked for: the releases of the boot are numbered without a gap, one
   per trial, and in `stop-arming` the client got `refused` although RP1 offered the next arm.
 - `kill`: at least 5 last landings in each fifth of S. `hog-short`: the arm held over a gap of 0.4 L
-  or more; `hog-long`: it expired in a gap longer than L. Trials with another gap do not count;
+  or more; `hog-long`: it expired in a gap longer than L + 2S + 2M. Trials with another gap do not count;
   at least 20 of each must.
 - `records`: 10^6 reads, 10^4 of them of a record in replacement, none mixed; the wrong order must
   show 100 mixed records, else the row cannot decide (INVALID).
@@ -337,7 +337,9 @@ def life_row(log, row, reports):
         if row == "hog-short" and 0.4 * L <= trial["gap"] <= L - S - M:
             hold(trial["held"] == 1, f"arm {arm}: lost in a gap of {trial['gap']} us")
             counted += 1
-        if row == "hog-long" and trial["gap"] > L + S + M:
+        # The feed before the gap may count from S + M after its landing, and a tick expires the arm at most
+        # S + M after the deadline.
+        if row == "hog-long" and trial["gap"] > L + 2 * (S + M):
             hold(trial["held"] == 0 and trial["end"] == "lost", f"arm {arm}: held over a gap of {trial['gap']} us")
             counted += 1
     match_pulses(esp32(log / f"esp32-{row}.txt"), found)

@@ -904,7 +904,8 @@ TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM �
 ```
 
 - 監視（`Watcher::tick`、周期 S）: 提示は Blocked で条件が揃い、latch が 1 周期変わらず、前の提示から 1 s 以上の tick に 1 回だけ。Idle は提示と同じ arm の feed で Preparing（`PREP = A`）。
-  Preparing は latch・条件、期限（最後に受け取った feed の tick から L）、`LEASE` の順に、Armed は期限、latch・条件、`LEASE` の順に見て、arm 違い・取消しで抜ける。
+  lease があれば、Preparing は latch・条件、`LEASE` の新しい feed、期限（最後に受け取った feed の tick から L）、arm 違い・取消しの順に、
+  Armed は新しい feed、期限、latch・条件、arm 違い・取消しの順に見て、feed 以外のどれかで抜ける。
   Armed に入っても `last_feed` は数え直さない。Preparing からも Armed からも、抜ける時は `PREP = 0`、理由と時刻を記録して Blocked。
   失効は RP1 だけが決める。Blocked から自動で Armed に戻る道は無く、次の arm には Linux の新しい要求が要る。
 - Linux（`Lease`）: lease lock を取ったら必ず `take`（`LEASE` を読み戻し、`SAFE_STATE` の arm A を読み、`A << 4 | 0` を書く）。以後 A より新しい提示だけを使う。
@@ -918,7 +919,7 @@ TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM �
 - `rp1_linux::Lease` は store の前に毎回 session を調べ、`take`・`arm`・`feed` ではさらに両コアの状態を調べる。だめなら何も書かずにエラーを返す。
 - `read_trip`: `SAFE_STATE` → 理由・時刻 → `TRIP_ARM` の順に読み、Blocked・Exhausted なら `TRIP_ARM == arm`、他なら `TRIP_ARM < arm` の時だけ採る。
   `SAFE_STATE` は 1 回で足りる。記録は arm ごとに 1 回で `TRIP_ARM` は増えるだけ、最初に書いて最後に読むので、新しい記録の語を 1 つでも読めば `TRIP_ARM` も新しく、比較で落ちる。
-- `Timing::feed_fits(F, M)` の条件は `g > 0`、`F + g + S + M <= L`、`S + M < 13g`（g = floor(S/8)）。F は feed の store が出る間隔の上限（呼び出すスレッドの preempt を含む）。S + M は連続する `LEASE` 読出し間隔の上限。
+- `Timing::feed_fits(F, M)` の条件は `g > 0`、`F + g + S + M <= L`、`S + M < 13g`（g = floor(S/8)）。F は、1 回の `feed()` の開始から次の `feed()` の終わりまでの上限（呼び出すスレッドの preempt を含む。間引かれた呼び出しは store しないので、store の間隔は最大で F + g）。S + M は連続する `LEASE` 読出し間隔の上限。
   NOTE の読み手は lease の範囲（`4S <= L` ほか）を調べ、その範囲のどの値でも F は正（STATIC、全数試験）。`Lease::feed_budget()` が F を返す。
 - **時間**（S = 監視周期、L = `lease_ms`、W = FORCE 1 回、M = 1,000 µs = SysTick の期限から、`LEASE` の読みと FORCE の最初の store の遅い方まで。**HYP**）:
 
@@ -929,7 +930,8 @@ TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM �
   | 失効しない feed の間隔（1 回の `feed()` の開始から次の終わりまで） | F ≤ L − S − M − g | 93.375 ms |
   | 着いた `disarm()` から | ≤ S + M + W | 6 ms + W |
 
-  F の式は、監視が時計を読んでから `LEASE` を読むまでが 250 µs 未満であることも仮定する。破れると早く失効しうるが、遅くはならない。
+  監視は `LEASE` を先に読む。語が変わっていれば、その tick の最初に読んだ時刻を最後の feed の時刻にしてから期限を調べる。時計を読んでから `LEASE` を読むまでは最大 M ずれるので、
+  期限を先に調べると、F を守った client の arm が失効しうる（0 < L mod S < M の組）。F は、NOTE が宣言できる全 3,234,070 組で成り立つ（STATIC、全数試験。1 周期分の余裕を含む）。
   Linux の時計は store の間隔を決めるだけで、ずれても失効が早まるだけ。生きた client でも F より長く止まれば arm を失う（`Expired`）。Linux の遅れに上限は無い。
 
 **STATIC（ホスト模型、`safety::tests`）**: 自作の幅優先列挙器で、監視の tick・前任 P・後任 Q・trip の読み手・環境の全 interleaving を、実コードを 1 アクセスずつ止めて調べる
@@ -951,7 +953,7 @@ TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM �
 | A10、drain なし、calm の宣言から数える | trip 報告なし、P は諦めない、M = 0 | **反例**（前任の古い語は calm の後いつ着いてもよいので、上限は数えられない） |
 | A10、drain なし、前任の最後の store が着いてから数える | trip 報告・条件の破れなし、M = S/2、P は諦めない・取り消さない（死は任意の step） | 成立（後任の再取消しで。再取消しを外すと反例） |
 | A9 | S/2、Linux client なし（Blocked と Idle からの記録。`read_trip` は Blocked・Exhausted とそれ以外しか区別しない） | 成立 |
-| A5、A6、A7（feed の余裕） | 時刻単位 S/16、間引き S/8、P だけ、F 以内に必ず呼ぶ、owner は直ちに準備、tick の遅れは 0・M − 1・M、L ∈ {4S, 4S + M − 1}、M ∈ {0, S/8, S/2}、呼び出しは時間 0 | 成立 |
+| A5、A6、A7（feed の余裕） | 時刻単位 S/16、間引き S/8、P だけ、F 以内に必ず呼ぶ、owner は直ちに準備、tick の遅れは 0・M − 1・M、L ∈ {4S, 4S + M − 1}、M ∈ {0, S/8, S/2}、呼び出しは時間 0 | 成立。F = L − 1 でも早い trip は無く、F = L で出る（M > 0） |
 | A5、A7（feed の一周） | 同上で L = 4S、F = S/2、M ∈ {9/16 S, 10/16 S, S}、呼び出しの中で時間が進む | M = 9/16 S で成立、10/16 S 以上で早い trip（遅い trip は無い） |
 | A5（整数の間引き） | S = 15、L = 60、M = 0、F = 1、および S = 23、L = 92、M = 2、F = 2 | 前者は一周して早い trip（式で拒否）、後者は成立 |
 
@@ -963,7 +965,8 @@ A10 の終点は、生存中の Q が要求した arm に対して監視の状�
   これを読むのは監視自身の比較だけ。m4 の直前の報告は前の半分にある。
 - A10・drain なし・前任の最後の store から数える行で「P は諦めない・取り消さない」とした縮約は結論を弱めない: P の古い語は floor 以下の arm しか名指せず、監視は新しい arm の Idle ではそれを無視し、
   Preparing・Armed では feed でも取消しでも同じ `Disarm`、古い arm の Idle では取消しの方が後任を助けるだけ。
-- 式は締まっている。M > 0 の全点で、F を式の上限より S/8 大きくすると lease が切れる（L = 4S を含む）。M = 0 では tick が k·S の格子に乗るので、上限に届くのは L − M + 1 が S の倍数の時だけ。
+- 式には S + M + S/8 の余裕がある。監視は期限を過ぎた tick でも新しい feed を先に数えるので、時計と `LEASE` を同時に読むこの模型では、M > 0 の全点で F = L − 1 でも切れず、F = L で切れる。
+  時計を読んでから `LEASE` を読むまでの遅れ（M 以下）は、上の全 3,234,070 組の試験が見る。
 - feed の番号は 15 で一周する。時計を読んでから store を出すまでに次の呼び出しの直前まで遅れうるため、15 回の store の最短幅は 13g。
   連続する `LEASE` 読出しの間隔が 13g に達すると、番号が一周して「feed なし」に見え、早く trip しうる。S が 8 の倍数の場合だけ `S + M < 13g` は `8 × M < 5 × S` と等価になる。
 - 前提（HYP、実機未確認）として、実時間の `LEASE` 読出し間隔を S + M 以下に収めるには、IRQ 入場の遅延に加えて、入場から読出しまでの可変遅延を含める。

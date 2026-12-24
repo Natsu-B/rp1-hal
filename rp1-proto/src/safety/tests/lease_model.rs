@@ -727,14 +727,9 @@ impl LeaseModel {
             n.shared.obs.offer_age = Some(0);
         }
         let leased = |w: &Watcher| matches!(w.state, State::Preparing | State::Armed);
-        if self.config.feeds && leased(before) && leased(&after) && after.last != before.last {
-            let age = BASE - before.last_feed;
-            if age > timing.lease {
-                Self::fault(n, format!("A4: feed taken {age} after the last one"));
-            }
-            if replay.marks[1] == 0 {
-                Self::fault(n, String::from("A7: feed taken without a new feed"));
-            }
+        let taken = leased(before) && leased(&after) && after.last != before.last;
+        if self.config.feeds && taken && replay.marks[1] == 0 {
+            Self::fault(n, String::from("A7: feed taken without a new feed"));
         }
         if self.config.a5
             && after.state == State::Blocked
@@ -1694,9 +1689,7 @@ fn margin_feed(lease: u64, delay: u64) -> u64 {
         .unwrap()
 }
 /// The lattice: M ∈ {0, S/8, S/2}, all below 5/8 S (from there the feed cycle can wrap, see
-/// below), and for each M the design's L = 4S and L = 4S + M − 1. The formula is tight wherever
-/// a tick can be late (M > 0), L = 4S included: S/8 more trips. With M = 0 the ticks sit on the
-/// k·S grid, and the bound is reached only where L − M + 1 is a multiple of S.
+/// below), and for each M the design's L = 4S and L = 4S + M − 1.
 fn lattice() -> Vec<(u64, u64, u64)> {
     let mut points = Vec::new();
     for delay in [0, 2, 8] {
@@ -1718,40 +1711,20 @@ fn a5_the_feed_margin_never_trips_the_lease() {
         );
     }
 }
+/// How far the formula is from a trip, wherever a tick can be late: here a tick reads the clock
+/// and `LEASE` at once, so a feed interval below L never expires, and L does. The formula keeps
+/// S + M + S/8 of that. `the_feed_budget_holds_for_every_product` has the reads up to M later.
 #[test]
-fn a6_s_8_beyond_the_margin_trips_the_lease_where_the_grid_allows() {
-    for (lease, delay, feed) in lattice() {
-        let outcome = check(margin(16, lease, delay, feed + 2), None);
-        std::println!(
-            "A6 L={lease} M={delay} F={}: {}",
-            feed + 2,
-            outcome.describe()
-        );
-        let tripped =
-            matches!(&outcome, Outcome::Violation { property, .. } if property.starts_with("A5:"));
-        assert!(
-            tripped || matches!(outcome, Outcome::Pass(_)),
-            "{}",
-            outcome.describe()
-        );
-        // Not too loose: one unit of S/8 more trips wherever the ticks can be late (M > 0).
-        // With M = 0 the ticks sit on the k·S grid, and only an L − M + 1 that is a multiple
-        // of S lets the bound be reached.
-        assert_eq!(
-            tripped,
-            delay > 0 || (lease - delay + 1) % 16 == 0,
-            "A6 L={lease} M={delay}"
-        );
-    }
-}
-/// The formula is safe by less than S/8: one unit of S/16 beyond it never trips, because a
-/// call less than S/8 after a store stores nothing, which on this grid is at most S/16.
-#[test]
-fn a6_the_margin_is_exact_to_the_grid() {
-    for (lease, delay, feed) in lattice() {
+fn a6_only_a_feed_interval_of_l_trips_the_lease() {
+    for (lease, delay, feed) in lattice().into_iter().filter(|point| point.1 > 0) {
+        assert!(feed < lease - 1);
         passes(
-            &format!("A6 L={lease} M={delay} F={}", feed + 1),
-            margin(16, lease, delay, feed + 1),
+            &format!("A6 L={lease} M={delay} F={}", lease - 1),
+            margin(16, lease, delay, lease - 1),
+        );
+        expires(
+            &format!("A6 L={lease} M={delay} F={lease}"),
+            margin(16, lease, delay, lease),
         );
     }
 }
@@ -1831,33 +1804,6 @@ fn a5_needs_the_wrap_bound() {
         expires("FormulaNoWrapBound stalls L=64 M=10 F=8", stalls(10));
     });
 }
-fn formula_caught(mutation: Mutation) {
-    let caught = mutation::with(Some(mutation), || {
-        lattice().into_iter().any(|(lease, delay, feed)| {
-            let outcome = explore(
-                &LeaseModel {
-                    config: margin(16, lease, delay, feed),
-                },
-                &Limits::DESIGN,
-            );
-            std::println!(
-                "{mutation:?} L={lease} M={delay} F={feed}: {}",
-                outcome.describe()
-            );
-            matches!(&outcome, Outcome::Violation { property, .. } if property.starts_with("A5:"))
-        })
-    });
-    assert!(caught, "{mutation:?} is not caught");
-}
-#[test]
-fn a5_needs_s_8_in_the_margin() {
-    formula_caught(Mutation::FormulaNoStoreGap);
-}
-#[test]
-fn a5_needs_the_delay_in_the_margin() {
-    formula_caught(Mutation::FormulaNoDelay);
-}
-
 #[test]
 fn a1_needs_the_offer_check() {
     caught(Mutation::AnyArmRequests, Config::TAKEOVER, "A1");
@@ -1873,10 +1819,6 @@ fn a3_needs_the_offer_gap() {
 #[test]
 fn a3b_needs_a_steady_period_before_an_offer() {
     caught(Mutation::OfferUnsteady, Config::OFFERS, "A3b");
-}
-#[test]
-fn a4_needs_the_deadline_before_the_feed() {
-    caught(Mutation::FeedBeforeDeadline, Config::FEEDS, "A4");
 }
 #[test]
 fn a4_needs_the_lease_kept_through_preparing() {

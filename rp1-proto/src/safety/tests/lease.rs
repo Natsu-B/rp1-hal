@@ -1,6 +1,7 @@
 //! `lease`: words, the rules the model does not reach (the last generation, no lease, the feed
 //! counter), and the blocking API against a running watcher.
 extern crate std;
+use super::mutation::{self, Mutation};
 use crate::safety::lease::*;
 use core::cell::RefCell;
 use core::task::Poll;
@@ -819,5 +820,161 @@ fn every_reason_byte_reads_back_known_or_raw() {
         assert_eq!(trip.raw_reason, raw);
         assert_eq!(trip.reason.is_some(), (1..=7).contains(&raw), "{raw}");
         assert!(trip.reason.is_none_or(|reason| reason as u32 == raw.into()));
+    }
+}
+
+/// S, L, g and F (µs) of a product: `progress_ms` / 4, `lease_ms`, and the budget Linux reports.
+fn product(progress_ms: u32, lease_ms: u32) -> (Timing, u64) {
+    let record = crate::note::LeaseRecord {
+        monitor: 0,
+        lease_ms,
+        period_us: 250 * progress_ms,
+    };
+    let timing = Timing {
+        period: record.period_us.into(),
+        lease: 1_000 * u64::from(lease_ms),
+        prepare: u64::MAX,
+        offer_gap: Timing::OFFER_GAP,
+    };
+    (timing, record.feed_budget_us())
+}
+/// M: from a tick's due time to its read of `LEASE` and its first FORCE store.
+const M: u64 = MONITOR_DELAY_US as u64;
+/// A watcher that took feed 1 of arm 1 at a tick stamped `at`.
+fn fed_at(at: u64, state: State) -> (Watcher, Bench) {
+    let mut bench = Bench::new();
+    let mut watcher = Watcher::new();
+    (watcher.arm, watcher.state) = (1, state);
+    (watcher.last, watcher.last_feed) = (LeaseWord { arm: 1, feed: 1 }.word(), at);
+    bench.lease = watcher.last;
+    (watcher, bench)
+}
+
+/// S = 1.75 ms, L = 9 ms, F = 6,032 µs. A tick reads the clock before `LEASE`, so the one that
+/// sees the second feed carries a time past L although the client kept its budget.
+#[test]
+fn a_feed_within_the_budget_counts_at_a_tick_stamped_past_the_deadline() {
+    let (timing, budget) = product(7, 9);
+    assert_eq!(
+        (timing.period, timing.feed_store_gap(), budget),
+        (1_750, 218, 6_032)
+    );
+    let second = LeaseWord { arm: 1, feed: 2 }.word();
+    for state in [State::Preparing, State::Armed] {
+        // The tick due at 0: stamped 700, read 810. The first feed landed at 791.
+        let (mut watcher, mut bench) = fed_at(700, state);
+        // A call that starts g - 1 after it stores nothing; the next ends F later.
+        let landing = 791 + timing.feed_store_gap() - 1 + budget;
+        assert_eq!(landing, 7_040);
+        for due in [1_750, 3_500, 5_250, 7_000, 8_750] {
+            let (stamp, read) = if due == 8_750 {
+                (9_730, 9_740)
+            } else {
+                (due + 10, due + 10)
+            };
+            if read >= landing {
+                bench.lease = second;
+            }
+            watcher.tick(&timing, &mut bench, stamp);
+            assert_eq!(watcher.state().arm, 1);
+            assert_ne!(watcher.state().state, State::Blocked, "{state:?} at {due}");
+        }
+        assert!(9_730 - 700 > timing.lease);
+        assert_eq!(watcher.last_feed, 9_730);
+    }
+}
+
+/// Of all pairs a NOTE can declare, how many there are and how many lose an arm that was fed
+/// within [`crate::note::LeaseRecord::feed_budget_us`].
+///
+/// After a feed was read at `r0 <= s0 + M`, the next lands at most g + F later. The arm must live
+/// until a tick reads it. Only the ticks around the landing can end it, those before them are
+/// younger; each feed read starts the same step again.
+fn products_that_lose_a_fed_arm() -> (u32, u32) {
+    let (mut pairs, mut lost) = (0, 0);
+    for progress_ms in 7..=335 {
+        for lease_ms in progress_ms..=10_000 {
+            pairs += 1;
+            let (timing, budget) = product(progress_ms, lease_ms);
+            let landing = M + timing.feed_store_gap() + budget;
+            // The last tick that is due before the landing, and the next.
+            let before = (landing - 1) / timing.period * timing.period;
+            let after = before + timing.period + M;
+            // The tick due at 0 reads as late as it can, stamped at once or as late.
+            let held = [0, M].into_iter().all(|s0| {
+                let (mut watcher, mut bench) = fed_at(s0, State::Armed);
+                watcher.tick(&timing, &mut bench, (before + M).min(landing - 1));
+                bench.lease = LeaseWord { arm: 1, feed: 2 }.word();
+                watcher.tick(&timing, &mut bench, after);
+                (watcher.state, watcher.last_feed) == (State::Armed, after)
+            });
+            lost += u32::from(!held);
+        }
+    }
+    (pairs, lost)
+}
+#[test]
+fn the_feed_budget_holds_for_every_product() {
+    assert_eq!(products_that_lose_a_fed_arm(), (3_234_070, 0));
+}
+/// With the deadline checked before the feed, the pairs with 0 < L mod S < M break the budget.
+#[test]
+fn the_feed_budget_needs_the_feed_before_the_deadline() {
+    let old = Some(Mutation::DeadlineBeforeFeed);
+    let found = mutation::with(old, products_that_lose_a_fed_arm);
+    assert_eq!(found, (3_234_070, 78_289));
+}
+
+/// From the landing of the last feed to FORCE at most L + 2S + 2M, and from the tick that took
+/// it more than L, with every tick's stamp and `LEASE` read anywhere in [due, due + M] and FORCE
+/// as late as due + M: at both ends of the accepted range and at the pair above.
+#[test]
+fn the_time_to_safe_holds_with_every_tick_jittered() {
+    const LATE: [u64; 4] = [0, 1, M - 1, M];
+    for (progress_ms, lease_ms) in [(7, 7), (7, 9), (335, 10_000)] {
+        let (timing, _) = product(progress_ms, lease_ms);
+        let s = timing.period;
+        let mut longest = 0;
+        // The read of the tick due at 0 misses the feed, that of the next tick takes it.
+        for (missed, stamp, read) in LATE
+            .into_iter()
+            .flat_map(|a| LATE.into_iter().map(move |b| (a, b)))
+            .flat_map(|(a, b)| LATE.into_iter().map(move |c| (a, b, c)))
+            .filter(|(_, stamp, read)| stamp <= read)
+        {
+            for landing in [missed + 1, s / 2 + M, s + read] {
+                // The ticks before number `turn` are `early` late, the others `late`.
+                let near = timing.lease / s;
+                for turn in near..near + 4 {
+                    for (early, late) in LATE.into_iter().flat_map(|a| LATE.map(|b| (a, b))) {
+                        let (mut watcher, mut bench) = fed_at(0, State::Armed);
+                        watcher.tick(&timing, &mut bench, 0);
+                        bench.lease = LeaseWord { arm: 1, feed: 2 }.word();
+                        let credit = s + stamp;
+                        watcher.tick(&timing, &mut bench, credit);
+                        assert_eq!(watcher.last_feed, credit);
+                        let mut tick = 2;
+                        while watcher.state == State::Armed {
+                            let at = tick * s + if tick < turn { early } else { late };
+                            watcher.tick(&timing, &mut bench, at);
+                            if watcher.state != State::Armed {
+                                assert!(at - credit > timing.lease);
+                                let force = tick * s + M;
+                                longest = longest.max(force - landing);
+                            }
+                            tick += 1;
+                        }
+                        assert_eq!(bench.trip[1], Reason::Expired as u32);
+                    }
+                }
+            }
+        }
+        let bound = timing.lease + 2 * s + 2 * M;
+        assert!(
+            longest <= bound,
+            "{progress_ms} {lease_ms}: {longest} > {bound}"
+        );
+        // Not a bound nothing comes near.
+        assert!(longest > bound - s, "{progress_ms} {lease_ms}: {longest}");
     }
 }
