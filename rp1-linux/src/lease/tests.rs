@@ -624,3 +624,22 @@ fn only_a_firmware_with_a_lease_and_a_session_gives_one() {
     let no_session = firmware(leased_note(), None);
     assert!(matches!(no_session.lease(), Err(Error::NoSession)));
 }
+
+/// A reader needs the note and the link page only: no firmware handle, session or lease.
+#[test]
+fn a_monitor_reads_the_trip_without_a_session() {
+    let rig = Rig::new();
+    let monitor = Monitor::new(rig.page.clone(), &leased_note()).unwrap();
+    assert_eq!(monitor.trip().unwrap(), None);
+    let (lease, _) = rig.armed();
+    drop(lease);
+    Clock::sleep(5_000);
+    let (trip, none) = stores(|| monitor.trip());
+    let trip = trip.unwrap().unwrap();
+    assert_eq!((trip.arm, trip.reason), (2, Some(Reason::Disarm)));
+    assert_eq!(none, []);
+    // Without a lease in the note there is no record to read.
+    let plain = note([Some(27), None], &[("target", 1, false)]);
+    let monitor = Monitor::new(rig.page.clone(), &plain).unwrap();
+    assert!(matches!(monitor.trip(), Err(Error::Unsupported)));
+}

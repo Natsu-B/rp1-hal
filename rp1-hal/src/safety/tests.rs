@@ -1348,6 +1348,41 @@ mod leased {
         expires::<22_000>(&[20_000, 25_000, 30_000, 37_000, 37_001]);
     }
 
+    /// Feeds end while the owner prepares: the release does not start a new L.
+    #[test]
+    fn a_feed_from_before_the_release_counts_while_armed() {
+        on_bench(|| {
+            for word in LINK {
+                set(word, 0);
+            }
+            unsafe { io::init_monitor() };
+            tick::<LEASE_US>(0);
+            let mut safe: Safe<Motor, Leased> = create_as(&TABLE, PWM_TICKS).unwrap();
+            tick::<LEASE_US>(5_000);
+            set(Link::Lease, 1 << 4 | 1);
+            tick::<LEASE_US>(10_000);
+            assert_eq!(state(), (State::Preparing, 1));
+            // The last word Linux wrote is seen at 10 ms; the owner is slow until 20 ms.
+            tick::<LEASE_US>(15_000);
+            at(15_200);
+            safe.service();
+            at(15_400);
+            safe.service();
+            tick::<LEASE_US>(20_000);
+            assert_eq!(state(), (State::Armed, 1));
+            assert_eq!(driven_words(), RUN);
+            for now in [25_000, 30_000, 35_000] {
+                tick::<LEASE_US>(now);
+                assert_eq!(state(), (State::Armed, 1), "at {now}");
+                safe.service();
+            }
+            tick::<LEASE_US>(40_000);
+            assert_eq!(record_words(), (1, Reason::Expired as u32, 40_000));
+            assert_eq!(driven_words(), SAFE);
+            core::mem::forget(safe);
+        });
+    }
+
     #[test]
     fn feeds_keep_the_arm_and_a_repeated_word_does_not() {
         on_bench(|| {
