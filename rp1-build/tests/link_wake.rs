@@ -124,8 +124,8 @@ fn reseal(bytes: &mut [u8]) {
     bytes[20..24].copy_from_slice(&crc);
 }
 
-/// Writes a lease into the SAFETY record and removes the first record of each kind in `without`.
-fn with_lease(bytes: &[u8], without: &[u16]) -> Vec<u8> {
+/// Writes a lease watched by core `monitor` into the SAFETY record and removes the first record of each kind in `without`.
+fn with_lease(bytes: &[u8], monitor: u8, without: &[u16]) -> Vec<u8> {
     let mut bytes = bytes.to_vec();
     let value = |bytes: &[u8], kind| {
         let value = Note::parse(bytes).unwrap().get(kind).unwrap().value;
@@ -135,7 +135,7 @@ fn with_lease(bytes: &[u8], without: &[u16]) -> Vec<u8> {
     let lease = note::SafetyRecord {
         outputs: true,
         lease: Some(note::LeaseRecord {
-            monitor: 0,
+            monitor,
             lease_ms: 100,
             period_us: 5_000,
         }),
@@ -154,18 +154,35 @@ fn with_lease(bytes: &[u8], without: &[u16]) -> Vec<u8> {
 #[test]
 fn a_lease_needs_a_session() {
     let bytes = artifacts(STARTUP).note;
-    assert!(Note::parse(&with_lease(&bytes, &[])).is_ok());
+    assert!(Note::parse(&with_lease(&bytes, 0, &[])).is_ok());
     for (without, kind) in [
         (&[note::SHM_REGION][..], note::SHM_REGION),
         (&[note::LINK_WAKE], note::LINK_WAKE),
         (&[note::LINK_WAKE, note::SHM_REGION], note::LINK_WAKE),
     ] {
         assert_eq!(
-            Note::parse(&with_lease(&bytes, without)).err(),
+            Note::parse(&with_lease(&bytes, 0, without)).err(),
             Some(Error::Missing { kind }),
             "without {without:x?}"
         );
     }
+}
+
+/// An access of the monitor core to a region may hang when the link goes down, so a note with
+/// such a region is refused by every reader, not only by rp1-build's rule E7.
+#[test]
+fn the_monitor_of_a_lease_has_no_region() {
+    let bytes = artifacts(STARTUP).note;
+    let note = Note::parse(&bytes).unwrap();
+    let region = ShmRegion::parse(note.get(note::SHM_REGION).unwrap().value).unwrap();
+    assert_eq!(region.core, 2, "STARTUP's region is proc1's");
+    assert_eq!(
+        Note::parse(&with_lease(&bytes, 1, &[])).err(),
+        Some(Error::Conflict {
+            kind: note::SHM_REGION,
+            with: note::SAFETY
+        })
+    );
 }
 
 #[test]

@@ -121,9 +121,9 @@ impl Watch for Rp1 {
     }
 }
 
-/// `note` with a lease in its SAFETY record.
+/// `note` with a lease in its SAFETY record. The region is on the owner's core: a monitor has none.
 fn leased_note() -> Vec<u8> {
-    let mut bytes = note([Some(27), None], &[("target", 1, false)]);
+    let mut bytes = note([Some(27), None], &[("target", 2, false)]);
     let value = Note::parse(&bytes).unwrap().get(SAFETY).unwrap().value;
     let start = value.as_ptr() as usize - bytes.as_ptr() as usize;
     let safety = SafetyRecord {

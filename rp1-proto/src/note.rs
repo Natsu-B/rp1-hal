@@ -339,6 +339,16 @@ impl<'a> Note<'a> {
             .enumerate()
         {
             let r = ShmRegion::parse(record.value)?;
+            // An access of the monitor core may hang when the link goes down.
+            if safety
+                .lease
+                .is_some_and(|lease| lease.monitor + 1 == r.core)
+            {
+                return Err(Error::Conflict {
+                    kind: SHM_REGION,
+                    with: SAFETY,
+                });
+            }
             if let Some((link, credit)) = wake_link
                 && r.notify_irq
             {
