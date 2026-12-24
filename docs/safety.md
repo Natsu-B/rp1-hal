@@ -69,6 +69,7 @@ owner の `p.safety` は宣言の順に出力 1 本につき 1 回の呼び出�
   同じ core の割り込みの報告は code と latch の間に入らない（入れば latch と code の番号が食い違い、code が記録から落ちる）。PRIMASK の区間は load 1 回と store 2 回（約 10 命令）。
   PRIMASK は監視の読みとは順序を付けない: 監視の tick が latch を読んでから code を読むまで（数命令）に同じ core が次の報告の code を書くと、
   記録には code が残らない（`last_trip()` の `code` が `None` になる。`reason` は `Latch` のままで、拒否も `Tripped(Some(Reason::Latch))`。前の報告の code も落ちる）。FORCE と Blocked は変わらず、失うのは診断だけ（STATIC、コードの読み）。
+  code の語が持つ報告番号は下位 16 bit だけなので、code の無い報告が 65,536 回続いた後の報告では、古い code が今の code に見えうる（診断だけ）。
   予約: `TripCode::DROPPED`（0xffff、`Safe` の drop）、`TripCode::READ_BACK`（0xfffe、出力の store が読み戻せなかった）。
 - **drop と forget**: `Safe` を drop すると trip（`DROPPED`）。`mem::forget` すると progress が止まり、監視が progress の期限で FORCE する（§5 の行）。
 - **割り込みから使う**: `static SAFE: SafeSlot<T, 1> = SafeSlot::new();` に `put` し、その core の割り込みで `SAFE.try_with(|safe| …)`。
@@ -302,7 +303,7 @@ FORCE。ログの hook は FORCE の後、終わりの `park` か `stop` で走�
 | 1 回の誤書き込み（IO_BANK0 / PADS、表のピン） | ピン照合 | **S + M + W**。その間は誤った出力が出る | host（`the_pin_audit_*`）。H に依らない | 表のピンだけ。照合が通るのはレジスタの語で、端子のレベルではない（壊れた PAD が FORCE を受け付けなければ、Blocked は端子のレベルを決めない） |
 | 「Armed なのに端子は FORCE 済み」（遅れて着いた FORCE） | ピン照合 | 次の tick（S + M）で Blocked（`PinAudit`） | 模型の記録 trace + host、H に依らない | 安全側（端子は safe）の食い違い |
 | 別の主体が出力レジスタを書き続ける | ピン照合 | **上限なし**（毎 tick FORCE しても、また書かれる） | — | 非 Armed の tick は照合の前に FORCE するので、直前の誤書き込みを直して照合が通ることもある |
-| Linux の client の終了（SIGKILL・abort・Ctrl-C）・停止・飢餓、kernel panic。`lease_ms` あり | 監視（lease の失効） | **L + 2S + 2M + W**（最後の store が着いてから。M はここでは `LEASE` の読みと FORCE の最初の store の遅い方まで）。記録は `Expired` | model（A5、A7）+ host（`leased` の試験）。HYP: 実機の行は未実行 | Linux の遅れに上限は無く、生きた client も arm を失いうる。kernel panic の後の自動 reset が先に来れば次の行 |
+| Linux の client の終了（SIGKILL・abort・Ctrl-C）・停止・飢餓、kernel panic。`lease_ms` あり | 監視（lease の失効） | **L + 2S + 2M + W**（最後の store が着いてから。M はここでは `LEASE` の読みと FORCE の最初の store の遅い方まで）。記録は、arm を持っていれば `Expired`、終わる前に `Lease` が drop されれば `Disarm`（次の行）、準備中なら owner の準備の期限が先に来て `PrepareTimeout` のこともある。時間の上限はどれも同じ。arm を要求する前（Idle）に終われば記録は残らない | model（A4、A5、A7）+ host（`leased` の試験、`the_time_to_safe_holds_with_every_tick_jittered`）。HYP: 実機の行は未実行 | Linux の遅れに上限は無く、生きた client も arm を失いうる。kernel panic の後の自動 reset が先に来れば次の行 |
 | `Lease` の drop・`disarm()`。`lease_ms` あり | 監視 | **S + M + W**（取消しが着いてから）。記録は `Disarm` | model + host。HYP | drop しても session が既に無ければ何も書かない（上の行） |
 | PCIe の reset で窓を失った（PERSTn の割り込みが `SHM_WINDOW_LOST` を書いた）。`lease_ms` あり | 監視（リンク） | **S + M + W**（語が書かれてから）。記録は `Conditions` | host（`an_arm_ends_at_the_tick_after_the_window_was_lost`、`a_request_from_before_the_window_was_lost_releases_nothing`）。HYP | 以後 RP1 を再ロードするまで arm を提示しない。`lease_ms` なしでは見ない |
 | Linux の reboot・poweroff。`lease_ms` あり | 監視、または RP1 の reset | 上の 2 行。RP1 の reset が先なら pull か外付け抵抗 | HYP | 記録は失われうる |

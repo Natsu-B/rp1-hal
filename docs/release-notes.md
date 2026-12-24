@@ -20,6 +20,7 @@ STATIC
   - `rp1_proto::safety::lease` (unstable): a request ends with `ArmError::Refused` when its arm ends
     unseen. Before, one `arm` call asked for the next offer and could release the outputs twice.
     `take` and `read_trip` return an error for a state they do not know, not `None`.
+  - `rp1_proto::note::Note::parse` refuses a note with a region on the lease monitor's core.
 
 - **STATIC.** `cargo rp1 c-header --types msgs` writes a [C11 header](c-client.md#generate-message-declarations)
   from the shared `msgs::Types` list. It includes layout checks, type IDs and `rp1_type_t`
