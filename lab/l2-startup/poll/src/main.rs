@@ -40,9 +40,9 @@ mod row;
 
 ping_firmware::log_sink!();
 
-type Ping = u32;
-type Pong = u32;
-type Nonce = u32;
+#[path = "../../../ping-firmware/aliases.rs"]
+mod messages;
+use messages::{Nonce, Ping, Pong};
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {

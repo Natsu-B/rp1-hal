@@ -27,9 +27,9 @@ const ENABLE_TIMEOUT: Duration = Duration::from_ticks(ENABLE_S * 1_000_000);
 /// Proc1 must still be waiting when proc0's call ends.
 const OPEN_TIMEOUT: Duration = Duration::from_ticks(150_000_000);
 
-type Ping = u32;
-type Pong = u32;
-type Nonce = u32;
+#[path = "../../../ping-firmware/aliases.rs"]
+mod messages;
+use messages::{Nonce, Ping, Pong};
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, p: rp1::Proc0Resources) -> ! {
