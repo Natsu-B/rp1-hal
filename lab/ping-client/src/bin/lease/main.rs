@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+include!("../../../../lease/src/message.rs");
 #[path = "../../../../lease/words.rs"]
 mod words;
 
@@ -102,7 +103,7 @@ fn hold(options: &[&str]) -> Result<(), Any> {
     }
     let firmware = Firmware::open()?;
     firmware.wait_ready(Duration::from_secs(10))?;
-    let mut target = firmware.ring_tx::<[u32; 2]>("target")?;
+    let mut target = firmware.ring_tx::<Target>("target")?;
     let mut random = Random::new();
     if control {
         println!("LEASE_HOLD armed=0");

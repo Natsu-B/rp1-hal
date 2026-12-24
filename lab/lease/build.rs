@@ -1,4 +1,6 @@
-use rp1_build::metadata::TypeInfo;
+include!("src/message.rs");
+rp1_build::messages!(Types = [Target]);
+
 use std::{env, fs, path::Path, path::PathBuf};
 
 fn main() {
@@ -11,7 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed={manifest}");
     rp1_build::configure_with_manifest(
         Path::new(manifest),
-        &[("Target", TypeInfo::of::<[u32; 2]>())],
+        &rp1_build::message_types::<Types>().unwrap(),
     )
     .unwrap();
     if control {

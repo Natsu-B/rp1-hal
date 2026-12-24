@@ -19,8 +19,8 @@ use rp1_rt::{Proc0, Proc1, entry};
 
 rp1_rt::bind!();
 
-/// The arm the client holds and its duty, in PWM ticks.
-type Target = [u32; 2];
+// Shared with the Linux client and the build script.
+include!("message.rs");
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {
