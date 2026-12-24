@@ -17,6 +17,8 @@ pub fn loses_last_store(trial: u32) -> bool {
     std::env::var(FAULT).is_ok_and(|fault| fault == trial.to_string())
 }
 
+/// The block in `rp1:shm`, behind the lanes' region.
+const BLOCK: usize = 0x1_0000;
 const BLOCK_LEN: usize = 0x1_0000;
 const LANES_OFFSET: u32 = 0x200;
 
@@ -28,7 +30,7 @@ impl Fake {
         let fake = Self(dir);
         let link = fake.page("link", LINK_LEN)?;
         let header = fake.page("header", shm::HEADER_REGION_SIZE)?;
-        let block = fake.page("q", BLOCK_LEN)?;
+        let shm = fake.page("shm", BLOCK + BLOCK_LEN)?;
         for (offset, value) in [
             (status::EPOCH, status::FIRST_EPOCH),
             (mailbox::BOOT_EPOCH, status::FIRST_EPOCH),
@@ -42,9 +44,11 @@ impl Fake {
         header.set(12, 2);
         header.set(56, status::FIRST_EPOCH);
         shared.job.lanes.store(LANES_OFFSET, Relaxed);
+        let offset = shm::HEADER_REGION_SIZE + BLOCK;
+        shared.job.block_offset.store(offset as u32, Relaxed);
         shared.job.block_len.store(BLOCK_LEN as u32, Relaxed);
         std::thread::spawn(move || {
-            let mut observer = Observer::new(Files { link, block });
+            let mut observer = Observer::new(Files { link, shm });
             loop {
                 if let Err(why) = observer.step() {
                     eprintln!("fake RP1 parked: {why:?}");
@@ -103,7 +107,7 @@ impl Words {
 
 struct Files {
     link: Words,
-    block: Words,
+    shm: Words,
 }
 impl Bus for Files {
     fn pcie_up(&self) -> bool {
@@ -119,7 +123,8 @@ impl Bus for Files {
         self.link.set(lab::START + 4 * word, value);
     }
     fn block(&self, item: usize) -> u32 {
-        self.block.get(if item == 0 { 0 } else { 4 + 4 * item })
+        self.shm
+            .get(BLOCK + if item == 0 { 0 } else { 4 + 4 * item })
     }
     fn barrier(&self) {
         rp1_proto::barrier();

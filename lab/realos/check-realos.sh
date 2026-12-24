@@ -70,7 +70,7 @@ done | tee "$out/rp1-unbound.txt"
 
 section uio
 modprobe uio_pdrv_genirq || fail modprobe
-L= H= DN= UP=
+L= H= S=
 for x in /sys/class/uio/uio*; do
     [ -r "$x/name" ] || continue
     n=$(cat "$x/name") || continue
@@ -79,17 +79,15 @@ for x in /sys/class/uio/uio*; do
     [ -e "$node" ] || continue
     case "$n" in
         rp1:link) L=$node ;;
-        rp1:ping-dn) DN=$node ;;
-        rp1:ping-up) UP=$node ;;
+        rp1:shm) S=$node ;;
         rp1:header) H=$node ;;
     esac
 done
 [ -n "$L" ] || fail uio_rp1:link
 [ -n "$H" ] || fail uio_rp1:header
-[ -n "$DN" ] || fail uio_rp1:ping-dn
-[ -n "$UP" ] || fail uio_rp1:ping-up
+[ -n "$S" ] || fail uio_rp1:shm
 section ping
-if [ -n "$L" ] && [ -n "$H" ] && [ -n "$DN" ] && [ -n "$UP" ]; then
+if [ -n "$L" ] && [ -n "$H" ] && [ -n "$S" ]; then
     timeout 30 "$ping" "$rounds" > "$out/ping.txt" 2>&1
     rc=$?
     cat "$out/ping.txt"

@@ -2,7 +2,8 @@
 //! force and the `rp1:irq` interrupt count. Fixtures that command firmware through link SRAM
 //! (the link-wake delivery fixture) use it; products have no use for it and cannot reach it.
 use crate::{
-    Access, Error, LINK_PAGE, Mapping, Result,
+    Access, Error, LINK_PAGE, Mapping, NoteIndex, Result,
+    link_wake::owner::hold,
     live::{Identity, Scope},
     notify::{
         Doorbell,
@@ -50,6 +51,50 @@ impl LinkWords {
     pub fn read(&self, offset: usize) -> Result<u32> {
         check_word(offset)?;
         Ok(self.link.read(offset))
+    }
+}
+
+/// The DDR part of one region, as its endpoint maps it.
+pub struct RegionPart {
+    part: Rc<Mapping>,
+    /// The owner's link page, whose byte 0 it holds shared as every client does.
+    link: Option<Rc<Mapping>>,
+}
+
+impl RegionPart {
+    /// An `owner` holds the region's lock byte, so no endpoint can open the region meanwhile.
+    /// Without it an endpoint may be using the region, and the mapping is read-only.
+    pub fn open(name: &str, owner: bool) -> Result<Self> {
+        let bytes = std::fs::read(crate::NOTE)?;
+        let index = NoteIndex::from_parsed(&bytes, Note::parse(&bytes)?)?;
+        let region = index.region(&bytes, name).ok_or(Error::NoSuchEndpoint)?;
+        let (phys, len) = index.shm.ok_or(Error::NoSharedMemory)?;
+        let access = if owner {
+            Access::Shared
+        } else {
+            Access::ReadOnly
+        };
+        let shm = Mapping::open("rp1:shm", phys, len as usize, access)?;
+        let link = owner.then(|| Mapping::link(Access::Shared)).transpose()?;
+        let file = match &link {
+            Some(link) => hold(link, index.lock_byte(name)?)?,
+            None => shm._file.try_clone()?,
+        };
+        let offset = region.ddr_offset as usize - rp1_proto::shm::HEADER_REGION_SIZE;
+        let part = Mapping::part(&shm, offset, region.ddr_len as usize, file)?;
+        Ok(Self { part, link })
+    }
+    /// For the owner only: the other mapping is read-only.
+    pub fn as_ptr(&self) -> *mut u8 {
+        assert!(self.link.is_some(), "not the owner");
+        self.part.ptr()
+    }
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.part.len
+    }
+    pub fn read(&self, offset: usize) -> u32 {
+        self.part.read(offset)
     }
 }
 

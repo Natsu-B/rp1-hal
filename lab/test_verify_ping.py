@@ -23,7 +23,7 @@ RP1_CORE core=1 state=Running reason=0
 def console(mode):
     irq = mode == "irq"
     boot = A_ID if irq else B_ID
-    uios = ["link", "header", "ping-dn", "ping-up", "irq", "doorbell"]
+    uios = ["link", "header", "shm", "irq", "doorbell"]
     return (
         "RPi: BOOTSYS release\n"
         f"PING_CHECK_BEGIN mode={mode} boot_id={boot} bundle={BUNDLE} client_sha256={CLIENT}\n"

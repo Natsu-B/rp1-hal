@@ -1,4 +1,5 @@
 use super::{CALL_TIMEOUT, Error, Firmware, Result, commands, fence};
+use rp1_linux::fixture::RegionPart;
 use rp1_proto::{
     note::{Note, SHM_REGION, ShmRegion},
     shm::{self, Overflow, wake::Words},
@@ -10,39 +11,25 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Window {
+struct Link {
     pointer: *mut u8,
-    length: usize,
     _file: std::fs::File,
 }
 
-impl Window {
-    fn open(name: &str, length: usize, writable: bool) -> Result<Self> {
-        Self::map(name, length, writable, writable)
-    }
-
-    fn link() -> Result<Self> {
-        Self::map("rp1:link", rp1_proto::LINK_LEN, true, false)
-    }
-
-    fn map(name: &str, length: usize, writable: bool, lock: bool) -> Result<Self> {
+impl Link {
+    fn open() -> Result<Self> {
         for entry in std::fs::read_dir("/sys/class/uio")? {
             let path = entry?.path();
-            if std::fs::read_to_string(path.join("name"))?.trim() != name {
+            if std::fs::read_to_string(path.join("name"))?.trim() != "rp1:link" {
                 continue;
             }
             let dev = std::path::Path::new("/dev").join(path.file_name().unwrap());
-            let file = OpenOptions::new().read(true).write(writable).open(dev)?;
-            if lock && unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            let protection = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
+            let file = OpenOptions::new().read(true).write(true).open(dev)?;
             let map = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
-                    length,
-                    protection,
+                    rp1_proto::LINK_LEN,
+                    libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED,
                     file.as_raw_fd(),
                     0,
@@ -53,22 +40,21 @@ impl Window {
             }
             return Ok(Self {
                 pointer: map.cast(),
-                length,
                 _file: file,
             });
         }
-        Err(format!("missing UIO window {name}").into())
+        Err("missing UIO rp1:link".into())
     }
 
     fn read(&self, offset: usize) -> u32 {
-        assert!(offset + 4 <= self.length && offset.is_multiple_of(4));
+        assert!(offset + 4 <= rp1_proto::LINK_LEN && offset.is_multiple_of(4));
         u32::from_le(unsafe { self.pointer.add(offset).cast::<u32>().read_volatile() })
     }
 }
 
-impl Drop for Window {
+impl Drop for Link {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.pointer.cast(), self.length) };
+        unsafe { libc::munmap(self.pointer.cast(), rp1_proto::LINK_LEN) };
     }
 }
 
@@ -85,11 +71,11 @@ fn region<'a>(note: &Note<'a>, name: &str) -> Result<ShmRegion<'a>> {
     Err(format!("missing region {name}").into())
 }
 
-fn attach_rx(link: &Window, data: &Window, r: ShmRegion<'_>) -> Result<shm::RingRx<u32>> {
+fn attach_rx(link: &Link, data: &RegionPart, r: ShmRegion<'_>) -> Result<shm::RingRx<u32>> {
     Ok(unsafe {
         shm::RingRx::attach(
-            data.pointer,
-            data.length,
+            data.as_ptr(),
+            data.len(),
             link.pointer.add(r.sram_offset as usize),
             r.sram_len as usize,
             r.depth,
@@ -100,17 +86,17 @@ fn attach_rx(link: &Window, data: &Window, r: ShmRegion<'_>) -> Result<shm::Ring
 }
 
 fn enqueue_rpc_without_force(
-    link: &Window,
+    link: &Link,
     request_region: ShmRegion<'_>,
     values: impl IntoIterator<Item = u32>,
 ) -> Result<()> {
-    let request = Window::open("rp1:ping-dn", request_region.ddr_len as usize, true)?;
+    let request = RegionPart::open(request_region.name, true)?;
     let mut tx = unsafe {
         shm::RingTx::attach(
             link.pointer.add(request_region.sram_offset as usize),
             request_region.sram_len as usize,
-            request.pointer,
-            request.length,
+            request.as_ptr(),
+            request.len(),
             request_region.depth,
             Overflow::Reject,
         )
@@ -145,7 +131,7 @@ pub fn run(fw: Firmware) -> Result<()> {
     let bytes = std::fs::read("/sys/firmware/devicetree/base/rp1-firmware/rp1,note")?;
     let note = Note::parse(&bytes).map_err(Error::from)?;
     // Only this client accesses the pending test rings during raw fault injection.
-    let link = Window::link()?;
+    let link = Link::open()?;
     let (mut control, mut done) = fw.channel::<u32, u32>("dropped")?.split();
     let command =
         |tx: &mut rp1_linux::RingTx<u32>, rx: &mut rp1_linux::RingRx<u32>, code| -> Result<()> {
@@ -164,8 +150,7 @@ pub fn run(fw: Firmware) -> Result<()> {
         Ok(())
     };
 
-    let down = region(&note, "channel-dn")?;
-    let down_area = Window::open("rp1:channel-dn", down.ddr_len as usize, false)?;
+    let down_area = RegionPart::open("channel-dn", false)?;
     let mut channel = fw.channel::<u32, u32>("channel")?;
     let old_arm = down_area.read(shm::wake::RX_WAIT);
     command(&mut control, &mut done, commands::WAIT_RX)?;
@@ -175,7 +160,7 @@ pub fn run(fw: Firmware) -> Result<()> {
     drop(channel);
 
     let up = region(&note, "channel-up")?;
-    let up_area = Window::open("rp1:channel-up", up.ddr_len as usize, false)?;
+    let up_area = RegionPart::open(up.name, false)?;
     for dropped in [false, true] {
         let (tx, mut rx) = fw.channel::<u32, u32>("channel")?.split();
         let mut tx = Some(tx);
@@ -198,7 +183,7 @@ pub fn run(fw: Firmware) -> Result<()> {
             drop(rx);
             // Publish retained credit but omit the GPIO force deliberately.
             let ctrl = unsafe { link.pointer.add(up.sram_offset as usize) };
-            let raw_up = Window::open("rp1:channel-up", up.ddr_len as usize, true)?;
+            let raw_up = RegionPart::open(up.name, true)?;
             let mut ring = attach_rx(&link, &raw_up, up)?;
             let live = || {
                 Session::new(
@@ -207,7 +192,7 @@ pub fn run(fw: Firmware) -> Result<()> {
                 )
             };
             let mut pub_credit = unsafe {
-                Words::credit(raw_up.pointer, ctrl).publisher(live().map_err(Error::from)?, live)
+                Words::credit(raw_up.as_ptr(), ctrl).publisher(live().map_err(Error::from)?, live)
             }
             .map_err(Error::from)?;
             assert_eq!(ring.pop().map_err(Error::from)?, Some(0));
@@ -240,7 +225,7 @@ pub fn run(fw: Firmware) -> Result<()> {
         command(&mut control, &mut done, commands::WAIT_RPC)?;
         std::thread::sleep(Duration::from_millis(1));
         {
-            let replies = Window::open("rp1:ping-up", up.ddr_len as usize, true)?;
+            let replies = RegionPart::open(up.name, true)?;
             let mut ring = attach_rx(&link, &replies, up)?;
             assert_eq!(ring.available(), 8);
             assert_eq!(ring.pop().map_err(Error::from)?, Some(20));

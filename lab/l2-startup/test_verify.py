@@ -275,6 +275,10 @@ class Rows(unittest.TestCase):
     def test_the_pass_line_names_weaker_evidence(self):
         self.assertIn("claim=final-words,latched-doorbell", self.verdict("h5", H5_CONSOLE)[1])
 
+    def test_the_control_patch_applies(self):
+        # From the root: elsewhere `git apply` leaves out the paths outside its directory.
+        subprocess.run(["git", "apply", "--check", "lab/l2-startup/control.patch"], cwd=VERIFY.parents[2], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

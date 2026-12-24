@@ -83,7 +83,7 @@ it waits for `eth0`.
   `etc/initramfs-tools-rp1nfs/hooks/zz-rp1nfs-prune` hook first.
 - STATIC: `check-realos.sh` prints an inventory (dmesg, lsmod, interrupts, bound platform devices,
   deferred probes, i2c/spi/uio nodes, lsusb). PASS requires a mounted NFS root, active
-  `multi-user.target`, the `rp1:link`, `rp1:header`, `rp1:ping-dn` and `rp1:ping-up` UIO nodes, and
+  `multi-user.target`, the `rp1:link`, `rp1:header` and `rp1:shm` UIO nodes, and
   `PING_RC=0` (1000 verified round trips by default). Install the matching `linux-ping` via
   `CLIENT_BIN` and replace the boot set and client together. Keep the original checker and client
   with an archived pre-RPC boot set.

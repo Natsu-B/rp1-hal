@@ -109,9 +109,8 @@ either. `join-posted` first watches for 3 s that the status stays 0, or the row 
 because another event woke proc0. Then it is `join`. After Ready, `pm-instrument` waits for its own
 client.
 
-**The control is required** for both rows, each on its own boot: the same row with a client built
-from a tree whose `rp1-linux` neither posts nor rings after a dead starter (`00b2fd3c` with this
-`lab/ping-client`) must end in `TakeoverUnproven` at the deadline with the owner word still DIRTY,
+**The control is required** for both rows, each on its own boot: the same row with the
+[control client](#the-control-client) must end in `TakeoverUnproven` at the deadline with the owner word still DIRTY,
 and the verifier must print FAIL. Without it a PASS does not show that the next client started RP1.
 
 ```sh
@@ -131,8 +130,7 @@ only the open can have woken RP1. Last it does one echo (`tx`) or takes the repl
 (`credit`). The new arm must come within 5 ms, or the row is UNDECIDED: that is 50 of the client's
 100 us looks and 1/200 of the 1 s heartbeat, which can wake RP1 too.
 
-**The control is required**: the same row with a client built from a tree without the check at open
-(`00b2fd3c` with this `lab/ping-client`) must report `woken=0` on both sides. Without it a PASS does
+**The control is required**: the same row with the [control client](#the-control-client) must report `woken=0` on both sides. Without it a PASS does
 not show that the open woke RP1.
 
 `h1` posts `0x52518000 | required_caps` and waits up to 5 s for the count. It sets the owner word
@@ -143,6 +141,19 @@ ticket T after it has opened the listener, and RP1 commits SEQ = T before it pul
 over the last count read with T armed and SEQ not yet T counts, and a rise between the spawn and
 that count shows as `early`. The sampling goes on after the client has exited, up to 10 s from the
 arm.
+
+### The control client
+
+`control.patch` takes two repairs out of `rp1-linux`: the takeover from a dead starter, and the
+check at open for a doorbell that was never rung. An older `rp1-linux` cannot serve as the control,
+since it reads another wire layout. In a second worktree at the commit under test:
+
+```sh
+git apply lab/l2-startup/control.patch
+cargo build --locked --release --target aarch64-unknown-linux-musl -p ping-client --bins
+```
+
+Install its `l2-startup` and `ping-client` in a guest directory of their own.
 
 ## Pass lines
 

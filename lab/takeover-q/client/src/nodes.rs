@@ -20,7 +20,7 @@ const LANE_STEP: usize = 72;
 pub const LANES_LEN: usize = LANE_STEP * (LANES - 1) + 8;
 /// The byte of `rp1:link` that stands for an endpoint's lock.
 const LOCK: i64 = 15;
-/// Set to a directory with the files `link`, `header` and `q` for a run without the CM5.
+/// Set to a directory with the files `link`, `header` and `shm` for a run without the CM5.
 #[cfg(any(test, feature = "fake"))]
 pub const FAKE: &str = "TAKEOVER_Q_FAKE";
 
@@ -109,7 +109,9 @@ fn node(name: &str, phys: u64, len: usize, write: bool) -> std::result::Result<F
 pub struct Nodes {
     link: Page,
     header: Page,
-    block: Page,
+    shm: Page,
+    /// Where the block starts in `shm`.
+    block: usize,
     /// A fresh open of the link's node, not a copy of the mapping's descriptor.
     lock: File,
     lanes: usize,
@@ -130,7 +132,10 @@ impl Nodes {
         let link = mapped(uio::LINK, LINK_PHYS, LINK_LEN, true)?;
         set_lock(&link.file, 0, libc::F_RDLCK as _).map_err(|e| format!("rp1:link byte 0: {e}"))?;
         let header = mapped(uio::HEADER, SHM_PHYS, shm::HEADER_REGION_SIZE, false)?;
-        let block = mapped("q", SHM_PHYS + offset as u64, len, true)?;
+        // The block is the last region, so the node ends with it.
+        let start = shm::HEADER_REGION_SIZE;
+        let block = offset - start;
+        let shm = mapped(uio::SHM, SHM_PHYS + start as u64, block + len, true)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -139,10 +144,11 @@ impl Nodes {
         // Touch each page once, so that no store of the script takes a fault.
         link.read(status::EPOCH);
         header.read(EPOCH);
-        block.read(4);
+        shm.read(block + 4);
         Ok(Self {
             link,
             header,
+            shm,
             block,
             lock,
             lanes,
@@ -214,22 +220,25 @@ impl Nodes {
         Ok(halves)
     }
 
+    fn block_word(&self, offset: usize) -> u32 {
+        self.shm.read(self.block + offset)
+    }
     /// The block's sequence and payload; its flags are left alone.
     pub fn block(&self) -> [u32; 9] {
-        std::array::from_fn(|i| self.block.read(if i == 0 { 0 } else { 4 + 4 * i }))
+        std::array::from_fn(|i| self.block_word(if i == 0 { 0 } else { 4 + 4 * i }))
     }
     pub fn block_flags(&self) -> u32 {
-        self.block.read(4)
+        self.block_word(4)
     }
     /// One whole write section.
     pub fn publish(&self, block: &[u32]) {
-        self.block.write(0, block[0] - 1);
+        self.shm.write(self.block, block[0] - 1);
         barrier();
         for (i, value) in block[1..9].iter().enumerate() {
-            self.block.write(8 + 4 * i, *value);
+            self.shm.write(self.block + 8 + 4 * i, *value);
         }
         barrier();
-        self.block.write(0, block[0]);
+        self.shm.write(self.block, block[0]);
         barrier();
     }
 

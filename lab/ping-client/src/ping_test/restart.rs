@@ -167,64 +167,33 @@ fn boot_ns() -> std::io::Result<u128> {
 }
 
 fn credit_words(up: bool) -> Result<[u32; 3]> {
+    use rp1_linux::fixture::{LinkWords, RegionPart};
     use rp1_proto::note::{Note, SHM_REGION, ShmRegion};
     use rp1_proto::shm::wake::{CREDIT_ACK, CREDIT_SEQ, CREDIT_WAIT};
     let name = if up { "channel-up" } else { "channel-dn" };
     let bytes = std::fs::read("/sys/firmware/devicetree/base/rp1-firmware/rp1,note")?;
     let note = Note::parse(&bytes).map_err(Error::from)?;
-    let ring = note
+    let sram = note
         .records()
         .filter_map(std::result::Result::ok)
         .filter(|record| record.kind == SHM_REGION)
         .filter_map(|record| ShmRegion::parse(record.value).ok())
         .find(|ring| ring.name == name)
-        .ok_or("missing channel ring")?;
-    let sram = ring.sram_offset as usize;
-    let ddr = format!("rp1:{name}");
-    let ddr_len = ring.ddr_len as usize;
-    let (arm, ack, seq) = if up {
-        let [arm, ack] = read_uio(&ddr, ddr_len, [CREDIT_WAIT, CREDIT_ACK])?;
-        let [seq] = read_uio("rp1:link", rp1_proto::LINK_LEN, [sram + CREDIT_SEQ])?;
-        (arm, ack, seq)
+        .ok_or("missing channel ring")?
+        .sram_offset as usize;
+    let ddr = RegionPart::open(name, false)?;
+    let link = LinkWords::open()?;
+    Ok(if up {
+        [
+            ddr.read(CREDIT_WAIT),
+            link.read(sram + CREDIT_SEQ)?,
+            ddr.read(CREDIT_ACK),
+        ]
     } else {
-        let [arm, ack] = read_uio(
-            "rp1:link",
-            rp1_proto::LINK_LEN,
-            [sram + CREDIT_WAIT, sram + CREDIT_ACK],
-        )?;
-        let [seq] = read_uio(&ddr, ddr_len, [CREDIT_SEQ])?;
-        (arm, ack, seq)
-    };
-    Ok([arm, seq, ack])
-}
-
-fn read_uio<const N: usize>(name: &str, len: usize, offsets: [usize; N]) -> Result<[u32; N]> {
-    let entry = std::fs::read_dir("/sys/class/uio")?
-        .filter_map(std::result::Result::ok)
-        .find(|entry| {
-            std::fs::read_to_string(entry.path().join("name")).is_ok_and(|text| text.trim() == name)
-        })
-        .ok_or("missing UIO fixture mapping")?;
-    let file = File::open(std::path::Path::new("/dev").join(entry.file_name()))?;
-    assert!(offsets.iter().all(|o| o.is_multiple_of(4) && *o + 4 <= len));
-    let map = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            libc::PROT_READ,
-            libc::MAP_SHARED,
-            file.as_raw_fd(),
-            0,
-        )
-    };
-    if map == libc::MAP_FAILED {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let values = offsets.map(|offset| {
-        u32::from_le(unsafe { map.cast::<u8>().add(offset).cast::<u32>().read_volatile() })
-    });
-    if unsafe { libc::munmap(map, len) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(values)
+        [
+            link.read(sram + CREDIT_WAIT)?,
+            ddr.read(CREDIT_SEQ),
+            link.read(sram + CREDIT_ACK)?,
+        ]
+    })
 }

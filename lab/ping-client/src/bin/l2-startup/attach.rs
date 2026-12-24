@@ -77,8 +77,8 @@ impl Ring {
             return Err(format!("{name} is not an IRQ reject ring").into());
         }
         Ok(Self {
+            ddr: Page::region(&link, &note, &name, owner)?,
             link,
-            ddr: Page::region(&region, owner)?,
             side,
             sram: region.sram_offset.into(),
             depth: region.depth,

@@ -1,0 +1,54 @@
+diff --git a/rp1-linux/src/lib.rs b/rp1-linux/src/lib.rs
+--- a/rp1-linux/src/lib.rs
++++ b/rp1-linux/src/lib.rs
+@@ -580,7 +580,9 @@
+             _map: map,
+             session,
+         };
+-        if let Some(credit) = &mut rx.credit {
++        if rx.inner.available() < r.depth
++            && let Some(credit) = &mut rx.credit
++        {
+             // An exclusive reopen may inherit a tail whose notification did not finish.
+             credit.reopen(&rx.inner, r.depth, &rx.session.link)?;
+         }
+@@ -655,7 +657,7 @@
+             // The former writer may have committed the seq without ringing. The reader can
+             // have consumed that message and slept again under the spent ticket, so test it
+             // with the ring empty too.
+-            if publisher.recover()? {
++            if false && publisher.recover()? {
+                 tx.doorbell
+                     .as_ref()
+                     .expect("IRQ publisher owns a doorbell")
+diff --git a/rp1-linux/src/link_wake.rs b/rp1-linux/src/link_wake.rs
+--- a/rp1-linux/src/link_wake.rs
++++ b/rp1-linux/src/link_wake.rs
+@@ -96,11 +96,11 @@
+                 return Ok(ControlFlow::Break(ready));
+             }
+             if Instant::now() >= end {
+-                return Err(Error::Timeout);
++                return Err(Error::TakeoverUnproven);
+             }
+             match Owner::acquire(page, owner::STARTUP, epoch) {
+                 Ok(owner) => return Ok(ControlFlow::Continue(owner)),
+-                Err(Error::Busy) => {}
++                Err(Error::Busy | Error::TakeoverUnproven) => {}
+                 Err(error) => return Err(error),
+             }
+             std::thread::sleep(crate::remaining(Some(end), crate::POLL));
+diff --git a/rp1-linux/src/link_wake/owner.rs b/rp1-linux/src/link_wake/owner.rs
+--- a/rp1-linux/src/link_wake/owner.rs
++++ b/rp1-linux/src/link_wake/owner.rs
+@@ -58,7 +58,9 @@
+         match previous {
+             // DIRTY: the earlier holder ended without its cleanup. The lock shows that it is
+             // gone, so its work is taken over.
+-            0 | CLEAN | DIRTY => {}
++            0 | CLEAN => {}
++            DIRTY if byte == LISTENER => {}
++            DIRTY => return Err(Error::TakeoverUnproven),
+             _ => return Err(Error::setup("invalid link owner word")),
+         }
+         page.write(offset, DIRTY);
