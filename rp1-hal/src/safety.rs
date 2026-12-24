@@ -693,7 +693,12 @@ unsafe fn monitor_tick<const LEASE_US: u32, H: gate::MonitorIo>(
     let state = unsafe { io::monitor() };
     let armed = state.watcher.state().state == State::Armed;
     let now = io::now_us();
-    let mut io = with_io(Hw(Monitor::new(table, armed, &mut state.progress)));
+    let mut io = with_io(Hw(Monitor::new(
+        table,
+        armed,
+        LEASE_US != 0,
+        &mut state.progress,
+    )));
     gate::monitor_tick(
         &mut state.watcher,
         &table.timing(LEASE_US),

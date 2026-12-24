@@ -1190,6 +1190,10 @@ mod leased {
         at(now);
         unsafe { __monitor_tick::<L>(&TABLE) };
     }
+    /// `SHM_STATUS`, as `enable` or the PERSTn interrupt stores it.
+    fn set_window(status: u32) {
+        unsafe { rp1_rt::status::__link_word(rp1_proto::link::SHM_STATUS) }.store(status, Relaxed);
+    }
     /// `(state, arm)` as Linux reads it.
     fn state() -> (State, u32) {
         let state = SafeState::from_word(link(Link::SafeState)).unwrap();
@@ -1239,7 +1243,62 @@ mod leased {
     }
     fn on_bench(f: impl FnOnce()) -> Trace {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        record(bench(0), f)
+        set_window(rp1_proto::link::SHM_READY);
+        let trace = record(bench(0), f);
+        set_window(0);
+        trace
+    }
+
+    /// A client asks for the arm, and a PCIe reset takes the window before the monitor looks, or
+    /// while the owner prepares: the ticks that would have released it end it instead, and no
+    /// arm is offered again.
+    #[test]
+    fn a_request_from_before_the_window_was_lost_releases_nothing() {
+        use rp1_proto::link::SHM_WINDOW_LOST;
+        for lost_at in [10_000, 15_000] {
+            let trace = on_bench(|| {
+                for word in LINK {
+                    set(word, 0);
+                }
+                unsafe { io::init_monitor() };
+                let mut safe: Safe<Motor, Leased> = create_as(&TABLE, PWM_TICKS).unwrap();
+                tick::<LEASE_US>(0);
+                tick::<LEASE_US>(5_000);
+                assert_eq!(state(), (State::Idle, 1));
+                set(Link::Lease, 1 << 4 | 1);
+                for n in 2..=400 {
+                    if n * 5_000 == lost_at {
+                        set_window(SHM_WINDOW_LOST);
+                    }
+                    tick::<LEASE_US>(n * 5_000);
+                    safe.service();
+                    at(n * 5_000 + 200);
+                    safe.service();
+                    if n * 5_000 >= lost_at {
+                        assert_eq!(state(), (State::Blocked, 1), "tick {n}");
+                    }
+                }
+                assert_eq!(record_words(), (1, Reason::Conditions as u32, lost_at));
+                core::mem::forget(safe);
+            });
+            let run = (EN.ctrl() as usize, EN.run_ctrl());
+            assert!(!trace.writes.contains(&run), "lost at {lost_at}");
+        }
+    }
+
+    #[test]
+    fn an_arm_ends_at_the_tick_after_the_window_was_lost() {
+        on_bench(|| {
+            let mut safe = armed::<LEASE_US>();
+            // Still fed by a store that was on its way.
+            set(Link::Lease, 1 << 4 | 3);
+            set_window(rp1_proto::link::SHM_WINDOW_LOST);
+            tick::<LEASE_US>(20_000);
+            assert_eq!(record_words(), (1, Reason::Conditions as u32, 20_000));
+            assert_eq!(driven_words(), SAFE);
+            assert_eq!(safe.service(), Phase::Blocked(Some(Reason::Conditions)));
+            core::mem::forget(safe);
+        });
     }
 
     #[test]
@@ -1402,6 +1461,8 @@ mod leased {
             for word in LINK {
                 set(word, 0x5a5a_5a5a);
             }
+            // Nor does a lost window end the arm of an owner that asks for itself.
+            set_window(rp1_proto::link::SHM_WINDOW_LOST);
             let safe = super::armed();
             assert!(LINK.iter().all(|&word| link(word) == 0x5a5a_5a5a));
             core::mem::forget(safe);

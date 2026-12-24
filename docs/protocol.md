@@ -913,6 +913,8 @@ TRIP_ARM, TRIP_REASON, TRIP_AT_LOW, TRIP_AT_HIGH   監視が書く。TRIP_ARM �
   通常の feed は、直前に store した呼び出しが読んだ時刻との差が g = floor(S/8) 未満なら store しない。新しい arm の要求は常に store する。feed の番号は arm をまたいで 1..15 を回る。
   arm を待つ間、自分の使えない arm（`take` で読んだ A 以下）がまだ Idle・Preparing・Armed に見えれば、`A << 4 | 0` を書き直す（取消しも g の間引きに従い、`take` の取消しも 1 回の store に数える）。
   死んだ前任の古い語が取消しの上に着いても、これで提示が引っ込む。
+- 窓を失うと（`SHM_STATUS` が `SHM_WINDOW_LOST`）、監視は次の tick で arm を終わらせ（`Conditions`）、それより前に着いた要求も release せず、以後は提示しない。
+- 要求が着いた直後に client が死ぬと、その arm は一度 release されうる。それでも最後の store から下の表の上限で safe になる。監視からは生きた client と区別できない。
 - **1 回の `arm` は 1 つの arm だけを要求する。** 要求した arm が Armed と見える前に終われば（release と trip の両方を見逃した場合を含む）`Refused` で返り、次の提示を要求しない。
   出力は一瞬 release されたかもしれない。もう一度 arm するかは呼び出し側が決める（模型の A11、変異 `RearmInOneCall`）。
 - 知らない `SAFE_STATE` は `Protocol::SafeState` のエラーで、「trip なし」にはしない。`arm` の途中なら要求を取り消してから返す。

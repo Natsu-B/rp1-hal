@@ -235,8 +235,8 @@ pub trait Watch {
     fn local_arm(&mut self) -> u32;
     /// `LATCH[core]`, the number of trips the core reported.
     fn latch(&mut self, core: usize) -> u32;
-    /// The link is up (with a lease), both cores run, every progress deadline holds and the
-    /// pins read back as they should.
+    /// The link was not lost (with a lease), both cores run, every progress deadline holds and
+    /// the pins read back as they should.
     fn conditions(&mut self) -> bool;
     /// `PREPARED`, the arm the owner finished preparing for.
     fn prepared(&mut self) -> u32;

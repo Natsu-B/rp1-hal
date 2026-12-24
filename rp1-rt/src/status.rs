@@ -377,8 +377,8 @@ pub unsafe fn __state_word(core: u32) -> &'static AtomicU32 {
 /// The link-page word at `offset`, for the lease of the safety outputs' monitor.
 ///
 /// # Safety
-/// Only the safety monitor, for the words of `rp1_proto::safety::lease::Word`, with loads and
-/// stores only.
+/// Only the safety monitor, for the words of `rp1_proto::safety::lease::Word` with loads and
+/// stores only, and to load `rp1_proto::link::SHM_STATUS`.
 #[cfg(feature = "safety")]
 #[doc(hidden)]
 #[inline(always)]

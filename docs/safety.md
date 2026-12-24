@@ -304,6 +304,7 @@ FORCE。ログの hook は FORCE の後、終わりの `park` か `stop` で走�
 | 別の主体が出力レジスタを書き続ける | ピン照合 | **上限なし**（毎 tick FORCE しても、また書かれる） | — | 非 Armed の tick は照合の前に FORCE するので、直前の誤書き込みを直して照合が通ることもある |
 | Linux の client の終了（SIGKILL・abort・Ctrl-C）・停止・飢餓、kernel panic。`lease_ms` あり | 監視（lease の失効） | **L + 2S + 2M + W**（最後の store が着いてから。M はここでは `LEASE` の読みと FORCE の最初の store の遅い方まで）。記録は `Expired` | model（A5、A7）+ host（`leased` の試験）。HYP: 実機の行は未実行 | Linux の遅れに上限は無く、生きた client も arm を失いうる。kernel panic の後の自動 reset が先に来れば次の行 |
 | `Lease` の drop・`disarm()`。`lease_ms` あり | 監視 | **S + M + W**（取消しが着いてから）。記録は `Disarm` | model + host。HYP | drop しても session が既に無ければ何も書かない（上の行） |
+| PCIe の reset で窓を失った（PERSTn の割り込みが `SHM_WINDOW_LOST` を書いた）。`lease_ms` あり | 監視（リンク） | **S + M + W**（語が書かれてから）。記録は `Conditions` | host（`an_arm_ends_at_the_tick_after_the_window_was_lost`、`a_request_from_before_the_window_was_lost_releases_nothing`）。HYP | 以後 RP1 を再ロードするまで arm を提示しない。`lease_ms` なしでは見ない |
 | Linux の reboot・poweroff。`lease_ms` あり | 監視、または RP1 の reset | 上の 2 行。RP1 の reset が先なら pull か外付け抵抗 | HYP | 記録は失われうる |
 | Linux の停止。`lease_ms` なし | なし | 対象外 | — | — |
 | 表の外のピン | なし | 対象外 | — | — |

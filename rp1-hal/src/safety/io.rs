@@ -291,6 +291,9 @@ pub(super) enum Unhealthy {
     Clock,
     Progress,
     Pin(super::PinMismatch),
+    /// With a lease: a PCIe reset took the window away, so no client is left to feed or to
+    /// cancel. A request it posted before must not release the outputs.
+    Link,
 }
 
 /// The monitor's context: its health input and its record.
@@ -298,15 +301,23 @@ pub(super) struct Monitor<'a> {
     table: &'static Table,
     /// The monitor was Armed when the tick began: the pins must read as released.
     armed: bool,
+    /// Linux arms and feeds, so the link counts.
+    leased: bool,
     progress: &'a mut [Seen; 2],
     unhealthy: Option<Unhealthy>,
 }
 impl<'a> Monitor<'a> {
     #[inline(always)]
-    pub(super) fn new(table: &'static Table, armed: bool, progress: &'a mut [Seen; 2]) -> Self {
+    pub(super) fn new(
+        table: &'static Table,
+        armed: bool,
+        leased: bool,
+        progress: &'a mut [Seen; 2],
+    ) -> Self {
         Self {
             table,
             armed,
+            leased,
             progress,
             unhealthy: None,
         }
@@ -340,6 +351,10 @@ impl gate::MonitorIo for Hw<Monitor<'_>> {
         // released until the registers show the final clock.
         if !crate::clocks::sys_on_pll_once(&mut crate::read) {
             monitor.unhealthy = Some(Unhealthy::Clock);
+            return false;
+        }
+        if monitor.leased && window_lost() {
+            monitor.unhealthy = Some(Unhealthy::Link);
             return false;
         }
         // The beats first, then the time (a beat between the two is seen next tick).
@@ -393,6 +408,13 @@ impl Hw<Monitor<'_>> {
         store(Word::TripCode, code);
         store(Word::TripReason, reason);
     }
+}
+
+/// The PERSTn interrupt recorded that the window is gone. It stays so until RP1 is reloaded.
+#[inline(always)]
+fn window_lost() -> bool {
+    use rp1_proto::link::{SHM_STATUS, SHM_WINDOW_LOST};
+    load_atomic(unsafe { rp1_rt::status::__link_word(SHM_STATUS) }) == SHM_WINDOW_LOST
 }
 
 #[inline(always)]

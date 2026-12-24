@@ -66,7 +66,8 @@ pub trait MonitorIo: Io {
     fn lease(&mut self) -> u32;
     /// Store a word of the link page that Linux reads.
     fn publish(&mut self, word: lease::Word, value: u32);
-    /// The link is up (with a lease), every progress deadline holds and the pin audit passed.
+    /// The link was not lost (with a lease), every progress deadline holds and the pin audit
+    /// passed.
     /// `states` are both cores' state words as this tick read them: a core whose state is
     /// terminal stored it before its FORCE, so that FORCE may be done or still in progress, and
     /// the pin audit must not take the words it wrote for another writer's.
