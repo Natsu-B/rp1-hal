@@ -104,6 +104,11 @@ impl proto::Link for Page<'_> {
     }
 }
 
+/// `duration` in µs; one that does not fit is as good as endless.
+fn micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// The monotonic clock in µs since the lease was taken.
 struct Clock(Instant);
 impl Clock {
@@ -112,10 +117,10 @@ impl Clock {
         if let Some(now) = tests::clock::now() {
             return now;
         }
-        self.0.elapsed().as_micros() as u64
+        micros(self.0.elapsed())
     }
     fn at(&self, end: Instant) -> u64 {
-        end.saturating_duration_since(self.0).as_micros() as u64
+        micros(end.saturating_duration_since(self.0))
     }
     fn sleep(us: u64) {
         #[cfg(test)]
@@ -157,11 +162,16 @@ impl Lease {
         })
     }
 
-    /// [`Lease::arm_until`] `timeout` from now.
+    /// [`Lease::arm_until`] `timeout` from now. `Err(InvalidDeadline)` if that is no instant; an
+    /// arm held is cancelled then too.
     pub fn arm(&mut self, timeout: Duration) -> Result<Arm> {
-        deadline(timeout)?;
-        let timeout = u64::try_from(timeout.as_micros()).unwrap_or(u64::MAX);
-        self.arm_by(self.clock.now().saturating_add(timeout))
+        let end = self.clock.now().saturating_add(micros(timeout));
+        if let Err(error) = deadline(timeout) {
+            // Whether or not the cancel could be stored, the arm is no longer held.
+            let _ = self.disarm();
+            return Err(error);
+        }
+        self.arm_by(end)
     }
 
     /// Ask RP1 for one arm and wait until its outputs are released or `end` has passed. An arm

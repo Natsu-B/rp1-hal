@@ -351,17 +351,39 @@ fn a_timeout_cancels_the_request() {
         })
     });
     let mut lease = rig.lease();
+    let begun = clock::now().unwrap();
     let (result, all) = stores(|| lease.arm(SECOND / 5));
     assert!(matches!(result, Err(Error::Timeout)));
     assert!(all.iter().all(|at| *at == LEASE));
     assert_eq!(rig.page.read(LEASE), 7 << 4);
-    assert!(clock::now().unwrap() >= 200_000);
+    // One deadline, taken at the start; the last sleep is cut to it.
+    assert_eq!(clock::now().unwrap(), begun + 200_000);
     let end = Instant::now();
     assert!(matches!(lease.arm_until(end), Err(Error::Timeout)));
-    assert!(matches!(
-        lease.arm(Duration::MAX),
-        Err(Error::InvalidDeadline)
-    ));
+}
+
+/// After an error no arm is held, also when the timeout itself is refused.
+#[test]
+fn an_impossible_timeout_cancels_the_arm_held() {
+    let rig = Rig::new();
+    let (mut lease, arm) = rig.armed();
+    let (result, stores) = stores(|| lease.arm(Duration::MAX));
+    assert!(matches!(result, Err(Error::InvalidDeadline)));
+    assert_eq!(stores, [LEASE]);
+    assert_eq!(rig.page.read(LEASE), arm.number() << 4);
+    assert_eq!(lease_error(lease.feed()), LeaseError::NotArmed);
+    Clock::sleep(5_000);
+    let trip = rig.firmware.trip().unwrap().unwrap();
+    assert_eq!((trip.arm, trip.reason), (2, Some(Reason::Disarm)));
+}
+
+/// 2^60 s are a multiple of 2^64 µs: the deadline must not wrap to a time that has passed.
+#[test]
+fn a_far_deadline_is_not_shortened() {
+    let rig = Rig::new();
+    let mut lease = rig.lease();
+    let end = Instant::now() + Duration::from_secs(1 << 60);
+    assert_eq!(lease.arm_until(end).unwrap().number(), 2);
 }
 
 #[test]
