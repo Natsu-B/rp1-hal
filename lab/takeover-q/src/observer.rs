@@ -40,8 +40,8 @@ pub mod fence {
     pub const UNSTABLE: u32 = 3;
 }
 
-/// Payload words of `q`.
-pub const WORDS: usize = 8;
+include!("message.rs");
+
 /// Words of a raw answer: the sequence, then the payload.
 pub const RAW: usize = WORDS + 1;
 /// How long `FENCE` looks for a stable value.

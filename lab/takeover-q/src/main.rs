@@ -5,16 +5,13 @@
 
 mod observer;
 
-use observer::{Bus, Observer, Parked, WORDS};
+use observer::{Bus, Observer, Parked, Scratch, Value};
 use rp1_hal::{fugit::ExtU32, log, timer::Timer};
 use rp1_link::generated::{ShmKind, Writer, ddr};
 use rp1_proto::{LINK_START, lab, link, status};
 use rp1_rt::{Proc0, Proc1, entry, isram};
 
 rp1_rt::bind!();
-
-type Scratch = [u32; 62];
-type Value = [u32; WORDS];
 
 #[entry(proc0)]
 fn main0(mut core: Proc0, mut p: rp1::Proc0Resources) -> ! {

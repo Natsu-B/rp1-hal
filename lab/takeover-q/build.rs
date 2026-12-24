@@ -1,9 +1,6 @@
-use rp1_build::metadata::TypeInfo;
+include!("src/message.rs");
+rp1_build::messages!(Types = [Scratch, Value]);
 
 fn main() {
-    rp1_build::configure_with_types(&[
-        ("Scratch", TypeInfo::of::<[u32; 62]>()),
-        ("Value", TypeInfo::of::<[u32; 8]>()),
-    ])
-    .unwrap();
+    rp1_build::configure_messages::<Types>().unwrap();
 }
