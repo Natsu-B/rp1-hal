@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host tests of the lease verifier on made-up boots: the image has not run on hardware yet. The
 capture comes from `test_verify_first_runs.py`. Each kind of check has a change that it refuses."""
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -69,12 +70,15 @@ class Report:
         return "\n".join(lines[:1] + lines[1 + self.drop:]) + "\n"
 
 
-def esp(pulses, tail=()):
-    """`obs_status` and `obs_read` of `pulses`, [(rise µs, width µs)], and lone edges `tail`."""
+def esp(pulses, tail=(), status=""):
+    """`obs_status` and `obs_read` of `pulses`, [(rise µs, width µs)], and lone edges `tail`;
+    `status` (`dropped=1`) replaces that field."""
     edges = [(at, high) for rise, width in pulses for at, high in ((rise, 1), (rise + width, 0))] + list(tail)
     n = len(edges)
-    return (f"obs nonce=1 active=0 expired=0 count={n} dropped=0 saturated=0 pcnt={n},{n},0\n"
-            + "".join(f"edge {at * 80 % (1 << 32)} 34 {high} {at % (1 << 32)}\n" for at, high in edges))
+    head = f"obs nonce=1 active=0 expired=0 count={n} dropped=0 saturated=0 pcnt={n},{n},0\n"
+    if status:
+        head = head.replace(status.split("=")[0] + "=0", status)
+    return (head + "".join(f"edge {at * 80 % (1 << 32)} 34 {high} {at % (1 << 32)}\n" for at, high in edges))
 
 
 def pulse(report):
@@ -91,8 +95,10 @@ class Life:
             self.rows[row] = []
             for i in range(v.COUNTS[row]):
                 n += 1
-                width = 25_000 if row == "stop-arming" else 200_000
+                width = 90_000 if row == "stop-arming" else 200_000
                 r = Report(n, 2 * n, start, v.TRIP_CODES[row], width, phase=250 + i % 5 * 1_000)
+                if row == "stop-arming":
+                    r.episode["edges"] = 0  # the client was stopped before its first set-point
                 start += 2_000_000
                 extra = {}
                 if row.startswith("hog-"):
@@ -124,17 +130,19 @@ class Life:
         return READY + "".join(r.text() for r in self.reports())
 
 
-def records(reads=1_200_000, incomplete=20_000, mixed=0, control=500):
-    return (f"LEASE_RECORDS order=rp1 reads={reads} distinct=9 incomplete={incomplete} mixed={mixed}\n"
+def records(reads=1_200_000, incomplete=20_000, mixed=0, control=500, distinct=30_000):
+    return (f"LEASE_RECORDS order=rp1 reads={reads} distinct={distinct} incomplete={incomplete} mixed={mixed}\n"
             f"LEASE_RECORDS order=arm-last reads=9 distinct=9 incomplete=9 mixed={control}\n")
 
 
-def judge(command, uart0, files, *args, uart10=""):
+def judge(command, uart0, files, *args, uart10="", events=()):
     with tempfile.TemporaryDirectory() as directory:
         log = Path(directory)
         first.capture(log, "", uart0, bundle=BUNDLE)
         if uart10:
             append_uart10(log, uart10)
+        with (log / "continuous/events.jsonl").open("a") as out:
+            out.writelines(json.dumps(event) + "\n" for event in events)
         for name, text in files.items():
             (log / name).write_text(text)
         result = subprocess.run([sys.executable, str(VERIFY), command, str(log), "--bundle", BUNDLE, *args],
@@ -143,7 +151,6 @@ def judge(command, uart0, files, *args, uart10=""):
 
 
 def append_uart10(log, text):
-    import json
     raw = log / "continuous/uart10.raw"
     offset = len(raw.read_bytes())
     with raw.open("ab") as out:
@@ -253,6 +260,17 @@ class LifeRows(Case):
             r.episode["fall"] = [r.end + 200, r.end + 210]
         self.trial("kill", "FAIL", "us after FORCE", slow)
 
+        def stalled(r, _):
+            # The last look that saw EN high is early, the first that saw it low is late.
+            r.episode["fall"] = [r.end + 2, r.end + 200]
+        self.trial("kill", "FAIL", "seen low", stalled)
+        self.trial("kill", "INVALID", "did not look", episode(gap=51))
+
+    def test_a_client_stopped_while_arming_drives_no_pwm(self):
+        code, out = self.one("stop-arming")
+        self.assertEqual(code, 0, out)
+        self.trial("stop-arming", "FAIL", "PWM high after", lambda r, _: r.episode.update(after_high=1))
+
     def test_no_release_without_a_trial(self):
         def twice(boot):
             last = boot.rows["stop-arming"][-1][0]
@@ -301,6 +319,7 @@ class LifeRows(Case):
         for text, result, reason in ((records(mixed=1), "FAIL", "1 mixed"),
                                      (records(control=99), "INVALID", "wrong order"),
                                      (records(reads=10), "UNDECIDED", "reads=10"),
+                                     (records(distinct=9_999), "UNDECIDED", "distinct=9999"),
                                      (records(incomplete=10), "UNDECIDED", "incomplete=10")):
             self.refuse("records", result, reason, lambda boot, text=text: setattr(boot, "records", text))
 
@@ -317,15 +336,22 @@ class LifeRows(Case):
 
 
 class Stops(Case):
-    def owner(self, reason=v.CONDITIONS, trip=None, end="PeerDown(Core)", pulses=1):
+    @staticmethod
+    def core(core):
+        return f"PeerDown(Terminal{{core:{core},state:Stopped,reason:7}})"
+
+    def owner(self, reason=v.CONDITIONS, trip=None, end=None, pulses=1, longer=0):
+        end = end or self.core(1)
         r = Report(1, 2, 10_000_000, reason)
+        rise, width = pulse(r)
         r.episode.update(fall=[0, 0], after=0, edges=0)
         text = (f"LEASE_PLAN row=stop-owner count=1\nLEASE_TRIAL row=stop-owner n=1 arm=2 end={end} left=1 "
                 f"trip={trip or 2} reason={reason} at={r.end + 1}\nLEASE_END row=stop-owner count=1\n")
-        files = {"stop-owner.txt": text, "esp32-stop-owner.txt": esp([pulse(Report(1, 2, 0))] * pulses)}
+        files = {"stop-owner.txt": text, "esp32-stop-owner.txt": esp([(rise + i * 10**6, width + longer) for i in range(pulses)])}
         return judge("stop", READY + r.text(), files, "--core", "owner")[1]
 
-    def monitor(self, fall=20, after_high=0, trip="trip=0 reason=0 at=0", end="PeerDown(Core)"):
+    def monitor(self, fall=20, after_high=0, trip="trip=0 reason=0 at=0", end=None):
+        end = end or self.core(0)
         text = (f"LEASE_PLAN row=stop-monitor count=1\nLEASE_TRIAL row=stop-monitor n=1 arm=2 end={end} left=0 "
                 f"{trip}\nLEASE_END row=stop-monitor count=1\n")
         orphan = (f"LEASE_ORPHAN n=1 arm=2 stopped=5000 rise=100 fall={5000 + fall},{5010 + fall} after=90000 "
@@ -340,11 +366,20 @@ class Stops(Case):
         self.verdict(self.owner(trip=1), "stop-owner", "FAIL", "Linux read trip")
         self.verdict(self.owner(end="lost"), "stop-owner", "FAIL", "client ended")
         self.verdict(self.owner(pulses=2), "stop-owner", "FAIL", "2 pulses")
+        self.verdict(self.owner(end=self.core(0)), "stop-owner", "FAIL", "core 1's end")
+        self.verdict(self.owner(end="PeerDown(LinkDown)"), "stop-owner", "FAIL", "core 1's end")
+        # The owner may have stopped right after the last tick that found it running.
+        self.verdict(self.owner(longer=-v.S), "stop-owner", "PASS")
+        self.verdict(self.owner(longer=-v.S - 100), "stop-owner", "FAIL", "at the ESP32")
+        self.verdict(self.owner(longer=200), "stop-owner", "FAIL", "at the ESP32")
 
     def test_monitor(self):
-        self.verdict(self.monitor(), "stop-monitor", "PASS", "fell_us=20")
-        self.verdict(self.monitor(trip="trip=error:Busy"), "stop-monitor", "PASS")
-        self.verdict(self.monitor(fall=60), "stop-monitor", "FAIL", "60 us after")
+        self.verdict(self.monitor(), "stop-monitor", "PASS", "fell_us=30")
+        self.verdict(self.monitor(trip="trip=1 reason=1 at=9"), "stop-monitor", "PASS")
+        self.verdict(self.monitor(trip="trip=error:Busy"), "stop-monitor", "INVALID", "no trip record")
+        self.verdict(self.monitor(fall=45), "stop-monitor", "FAIL", "55 us after")
+        self.verdict(self.monitor(fall=-100), "stop-monitor", "FAIL", "-90 us after")
+        self.verdict(self.monitor(end=self.core(1)), "stop-monitor", "FAIL", "core 0's end")
         self.verdict(self.monitor(after_high=1), "stop-monitor", "FAIL", "PWM high")
         self.verdict(self.monitor(trip="trip=2 reason=4 at=9"), "stop-monitor", "FAIL", "reports a trip")
         self.verdict(self.monitor(end="lost"), "stop-monitor", "FAIL", "client ended")
@@ -352,11 +387,17 @@ class Stops(Case):
 
 class Ends(Case):
     def end(self, how="panic-5", reason=v.EXPIRED, report=True, width=2_000_000, more=(), armed="2", next_boot=True,
-            tail=()):
+            tail=(), stop=200, start=1, status="", bundle=None):
+        """`start`, `stop`: when the ESP32's record began and ended. The client's line comes at 42 s
+        (`capture`), so EN fell by 44 s."""
         r = Report(1, 2, 10_000_000, reason, width)
         text = READY + (r.text() if report else "") + (READY if next_boot else "")
-        code, out = judge("end", text, {"esp32.txt": esp([pulse(r), *more], tail)}, "--how", how,
-                          uart10=f"LEASE_HOLD armed={armed}\n" if armed else "nothing\n")
+        events = [dict(mono=at, kind=f"esp_command_{edge}", command=command) for command, at in
+                  (("obs_arm 1 pulse34 2048", start), ("obs_stop 1", stop)) for edge in ("start", "end")]
+        code, out = judge("end", text, {"esp32.txt": esp([pulse(r), *more], tail, status)}, "--how", how,
+                          uart10=(f"LEASE_HOLD armed={armed}\n" if armed else "nothing\n")
+                          + (f"[rp1boot     258] bundle ok: rp1.bundle={bundle} (3 elements)\n" if bundle else ""),
+                          events=events)
         return out, code
 
     def check(self, result, text, **kw):
@@ -367,9 +408,29 @@ class Ends(Case):
 
     def test_classes(self):
         self.check("PASS", "class=a")
-        self.check("PASS", "class=b", reason=v.DISARM)
+        # The loader of the next boot names the bundle again; another bundle is another image.
+        self.check("PASS", "class=a", bundle=BUNDLE)
+        self.check("INVALID", "booted bundle", bundle="f" * 16)
         self.check("UNDECIDED", "class=c", report=False)
         self.check("PASS", "class=a", how="panic-0", next_boot=False)
+        for how in v.HOW:
+            if how in ("reboot", "poweroff"):
+                self.check("PASS", "class=b", how=how, reason=v.DISARM)
+            else:
+                self.check("FAIL", "reason 2", how=how, reason=v.DISARM)
+
+    def test_the_record_covers_the_time_after_the_fall(self):
+        for how in ("panic-0", "poweroff", "poweroff-f"):
+            self.check("PASS", "class=a", how=how, stop=105)
+            self.check("INVALID", "after EN fell", how=how, stop=103)
+        self.check("PASS", "class=a", how="reboot", stop=60)
+        self.check("INVALID", "before the next", how="reboot", stop=40)
+        self.check("INVALID", "began after", start=60)
+        self.check("INVALID", "expired", status="expired=1")
+        self.check("INVALID", "dropped=1", status="dropped=1")
+        # No start of the next firmware: a poweroff whose operator never powered on.
+        for how in ("panic-5", "reboot", "reboot-f", "poweroff", "poweroff-f"):
+            self.check("INVALID", "no next firmware", how=how, next_boot=False)
 
     def test_en_never_rises_again(self):
         self.check("FAIL", "EN rose again", more=[(90_000_000, 4)])
@@ -379,7 +440,6 @@ class Ends(Case):
     def test_an_unarmed_trial_decides_nothing(self):
         self.check("INVALID", "not high for a second", width=300_000)
         self.check("INVALID", "0 arms", armed="")
-        self.check("INVALID", "no next firmware", next_boot=False)
         self.check("INVALID", "reported arms", armed="3")
 
     def test_counts_by_way(self):
@@ -396,16 +456,17 @@ class Ends(Case):
 
 
 class Control(Case):
-    def out(self, enabled=1, edges=100, releases=1, tail=((5, 1),)):
+    def out(self, enabled=1, edges=100, releases=1, tail=((5, 1),), status=""):
         looks = f"LEASE_CONTROL quiet_us=6000100 enabled={enabled} edges={edges} releases={releases}\n" * 5
         text = "LEASE_PLAN row=control count=5\n" + "".join(
             f"LEASE_TRIAL row=control n={n} end=killed\n" for n in range(1, 6)) + "LEASE_END row=control count=5\n"
-        files = {"control.txt": text, "esp32-control.txt": esp([], tail)}
+        files = {"control.txt": text, "esp32-control.txt": esp([], tail, status)}
         return judge("control", READY.replace("=lease", "=control") + looks, files)[1]
 
     def test_control(self):
         self.verdict(self.out(), "control", "PASS")
-        for change in (dict(enabled=0), dict(edges=3), dict(releases=2), dict(tail=((5, 1), (90, 0)))):
+        for change in (dict(enabled=0), dict(edges=3), dict(releases=2), dict(tail=((5, 1), (90, 0))),
+                       dict(status="dropped=2"), dict(status="saturated=1"), dict(status="expired=1")):
             self.verdict(self.out(**change), "control", "INVALID")
 
 

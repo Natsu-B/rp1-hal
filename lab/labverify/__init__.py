@@ -113,10 +113,12 @@ def timed_lines(log, name, port):
     return out
 
 
-def check_bundle(log, expected):
-    """The UART10 capture after the force-boot names exactly one checked bundle, `expected`."""
+def check_bundle(log, expected, again=False):
+    """The UART10 capture after the force-boot names exactly one checked bundle, `expected`. With
+    `again` it may name it more than once: the trial starts the board again."""
     require(re.fullmatch(r"[0-9a-f]{16}", expected or ""), f"expected bundle ID {expected!r} is not 16 hex digits")
     end = force_boot_end_ns(log)
     found = [m[1] for at, line in timed_lines(log, "uart10", 1) if at > end
              for m in [BUNDLE.search(line)] if m]
-    require(found == [expected], f"uart10: booted bundle {found or 'none'}, expected {expected}")
+    named = set(found) == {expected} and (again or len(found) == 1)
+    require(named, f"uart10: booted bundle {found or 'none'}, expected {expected}")

@@ -29,25 +29,28 @@ and agree with the client on arm, reason and time. Then:
   between two looks of proc1: past the bound even if it landed at the second look is FAIL, only
   if at the first is UNDECIDED.
 - Disarm: FORCE's start <= S + M after the cancel's landing.
-- EN and PWM at the pads: EN fell by the end of FORCE + SLACK, PWM ran while EN was high and was
-  never high after (at least 1,000 samples).
+- EN and PWM at the pads: proc1 sampled them at least every SLACK and saw EN low by the end of
+  FORCE + SLACK. PWM ran while EN was high (not in `stop-arming`, whose client is stopped before its
+  first set-point) and was never high after (at least 1,000 samples).
 - ESP32: one pulse of EN per release, in order, as wide as proc1 saw it within 20 µs + 200 ppm.
 - No release that no client asked for: the releases of the boot are numbered without a gap, one
   per trial, and in `stop-arming` the client got `refused` although RP1 offered the next arm.
 - `kill`: at least 5 last landings in each fifth of S. `hog-short`: the arm held over a gap of 0.4 L
   or more; `hog-long`: it expired in a gap longer than L + 2S + 2M. Trials with another gap do not count;
   at least 20 of each must.
-- `records`: 10^6 reads, 10^4 of them of a record in replacement, none mixed; the wrong order must
+- `records`: 10^6 reads, 10^4 of them of a record in replacement, 10^4 distinct trips, none mixed; the wrong order must
   show 100 mixed records, else the row cannot decide (INVALID).
 - `control`: without a lease, EN and PWM still run 5 s after the client's death. If they do not, the
   rows that end a client show nothing (INVALID).
-- `stop`: the owner's end gives a trip record (Conditions or PinAudit) and one pulse. After the
-  monitor's end EN falls within SLACK and Linux reports no trip of that arm. The client gets
-  `PeerDown` in both.
+- `stop`: the owner's end gives a trip record (Conditions or PinAudit) and one pulse, which ended
+  between the last tick that found the owner running and the end of FORCE. After the monitor's end
+  EN is seen low within SLACK, not before it, and Linux reads the record of no or an older arm. The
+  client gets `PeerDown` naming the core that stopped.
 - `end`: EN high for a second or more before the end, else INVALID. Class a: UART0 has the trip, and
-  the bounds above apply. Class b: the client disarmed. Class c: RP1 ended without a report; the time
+  the bounds above apply. Class b, only for `reboot` and `poweroff`: the client disarmed. Class c: RP1 ended without a report; the time
   is UNDECIDED. In every class EN shows one pulse, so it never rose again until the next
-  firmware's release.
+  firmware's release. The ESP32's record goes on past the next firmware's start where there is one
+  (all but `panic-0`), and for `panic-0`, `poweroff` and `poweroff-f` at least 60 s past EN's fall.
 
 Prints one `LEASE_VERDICT` line per row: PASS (exit 0), FAIL (1), INVALID (2) or UNDECIDED (3); the
 exit status is the first of FAIL, INVALID, UNDECIDED that a row has.
@@ -82,6 +85,8 @@ COUNTS = {"kill": 100, "pause": 20, "disarm": 20, "interrupt": 10, "stop-arming"
 COUNTED = 20  # hog trials whose gap counts
 LIFE = (*COUNTS, "records")
 HOW = ("panic-0", "panic-5", "reboot", "reboot-f", "poweroff", "poweroff-f")
+DISARMS = ("reboot", "poweroff")  # ends that stop the client by a signal first
+QUIET_S = 60  # EN's record after its fall, for the ends that start no firmware by themselves
 EXITS = {"PASS": 0, "FAIL": 1, "INVALID": 2, "UNDECIDED": 3}
 ORDER = ("FAIL", "INVALID", "UNDECIDED", "PASS")
 
@@ -159,7 +164,7 @@ class Judged:
     bound its bracket could not decide."""
 
 
-def judge_trip(trip, reason, pads=True):
+def judge_trip(trip, reason, pads=True, driven=True):
     out = Judged()
     arm, ticks = trip.arm, trip.ticks
     where = f"arm {arm}"
@@ -190,7 +195,8 @@ def judge_trip(trip, reason, pads=True):
     elif trip.reason == DISARM:
         landing(trip, out, arm << 4, force, S + M)
     if pads:
-        judge_pads(trip, force + out.w)
+        judge_pads(trip, force + out.w, driven)
+    out.forced = force + out.w
     return out
 
 
@@ -214,14 +220,15 @@ def landing(trip, out, word, force, bound):
     out.phase = (since(at, middle) + entry / CYCLES) % S / S
 
 
-def judge_pads(trip, forced):
+def judge_pads(trip, forced, driven):
     where, e = f"arm {trip.arm}", trip.episode
     need(e["arm"] == trip.arm, f"{where}: proc1 saw a release of arm {e['arm']}")
     width = since(e["rise"][1], e["fall"][0])
     need(width > 0, f"{where}: EN's edges {e['rise']}, {e['fall']}")
-    hold(since(int(forced), e["fall"][0]) <= SLACK, f"{where}: EN high {since(int(forced), e['fall'][0])} us after FORCE")
+    need(e["gap"] <= SLACK, f"{where}: proc1 did not look at the pads for {e['gap']} us")
+    hold(since(int(forced), e["fall"][1]) <= SLACK, f"{where}: EN seen low {since(int(forced), e['fall'][1])} us after FORCE")
     # The first set-point may come up to a feed period after the release.
-    if width > 5 * PWM_PERIOD:
+    if driven and width > 5 * PWM_PERIOD:
         hold(e["edges"] >= width // PWM_PERIOD - 3, f"{where}: {e['edges']} PWM edges in {width} us")
     need(e["after"] >= AFTER, f"{where}: {e['after']} samples after EN fell")
     hold(e["after_high"] == 0, f"{where}: PWM high after EN fell")
@@ -283,22 +290,30 @@ def esp32(path):
     return pulses
 
 
+def match_width(arm, width, rise, fall):
+    """The ESP32's pulse of `width` ns rose and fell in these two brackets of RP1 (µs)."""
+    low, high = since(rise[1], fall[0]) * 1000, since(rise[0], fall[1]) * 1000
+    slack = ESP_TOL_NS + width * ESP_PPM / 1e6
+    hold(low - slack <= width <= high + slack,
+         f"arm {arm}: EN high {width / 1000:.0f} us at the ESP32, {low // 1000}..{high // 1000} at RP1")
+
+
 def match_pulses(pulses, judged):
     need(len(judged) > 0, "no trip")
     hold(len(pulses) == len(judged), f"the ESP32 saw {len(pulses)} pulses of EN for {len(judged)} releases")
     for (_, width), trip in zip(pulses, judged):
-        e = trip.episode
-        low, high = since(e["rise"][1], e["fall"][0]) * 1000, since(e["rise"][0], e["fall"][1]) * 1000
-        slack = ESP_TOL_NS + width * ESP_PPM / 1e6
-        hold(low - slack <= width <= high + slack,
-             f"arm {trip.arm}: EN high {width / 1000:.0f} us at the ESP32, {low // 1000}..{high // 1000} at RP1")
+        match_width(trip.arm, width, trip.episode["rise"], trip.episode["fall"])
+
+
+def peer_down(end, core):
+    hold(re.match(rf"PeerDown\(Terminal{{core:{core},", str(end)), f"the client ended {end}, not by core {core}'s end")
 
 
 # ---- the rows ----------------------------------------------------------------------------------
 
 
-def uart0(log, bundle, image):
-    labverify.check_bundle(log, bundle)
+def uart0(log, bundle, image, again=False):
+    labverify.check_bundle(log, bundle, again)
     lines = v7.booted_uart0(log)
     starts = [i for i, line in enumerate(lines) if line.startswith("PLAT_INIT ")]
     need(starts and lines[starts[0]].startswith("PLAT_INIT ok=1 "), "uart0: no PLAT_INIT ok=1")
@@ -328,7 +343,7 @@ def life_row(log, row, reports):
         need(trial["end"] == ENDS[row] or row.startswith("hog-"), f"arm {arm}: the client ended {trial['end']}")
         hold((trial["trip"], trial["reason"], trial["at"]) == (arm, trip.reason, trip.at),
              f"arm {arm}: Linux read trip {trial['trip']} {trial['reason']} {trial['at']}")
-        judged.append(judge_trip(trip, TRIP_CODES[row]))
+        judged.append(judge_trip(trip, TRIP_CODES[row], driven=row != "stop-arming"))
         found.append(trip)
         if row == "stop-arming":
             need(trial["next"] == 1, f"arm {arm}: RP1 did not offer the next arm while the client was stopped")
@@ -366,8 +381,8 @@ def records_row(log):
     good, bad = [{k: number(v) for k, v in r.items() if k != "order"} for r in rows]
     hold(good["mixed"] == 0, f"{good['mixed']} mixed records")
     need(bad["mixed"] >= 100, f"the wrong order showed {bad['mixed']} mixed records")
-    if good["reads"] < 10**6 or good["incomplete"] < 10**4:
-        raise Verdict("UNDECIDED", f"reads={good['reads']} incomplete={good['incomplete']}")
+    if good["reads"] < 10**6 or min(good["incomplete"], good["distinct"]) < 10**4:
+        raise Verdict("UNDECIDED", " ".join(f"{k}={good[k]}" for k in ("reads", "distinct", "incomplete")))
     return " ".join(f"{k}={v}" for k, v in good.items()) + f" control_mixed={bad['mixed']}"
 
 
@@ -416,36 +431,60 @@ def stop(args):
         lines, _ = uart0(args.log, args.bundle, "lease")
         [trial] = client(args.log / f"{row}.txt", row, 1)
         arm, blocks = trial["arm"], [trip for _, trip in trips(lines)]
-        hold(str(trial["end"]).startswith("PeerDown("), f"the client ended {trial['end']}")
+        peer_down(trial["end"], 1 if args.core == "owner" else 0)
         pulses = esp32(args.log / f"esp32-{row}.txt")
         hold(len(pulses) == 1, f"the ESP32 saw {len(pulses)} pulses of EN")
         if args.core == "owner":
             need([trip.arm for trip in blocks] == [arm], f"RP1 reported {len(blocks)} trips")
-            # proc1, which watched the pads, is the core that stopped.
+            # proc1, which watched the pads, is the core that stopped: it saw EN rise only. Its end
+            # forces, after the last tick that found it running, and the trip's tick forces again.
             judged = judge_trip(blocks[0], (CONDITIONS, PIN_AUDIT), pads=False)
+            e = blocks[0].episode
+            need(e["arm"] == arm, f"proc1 saw a release of arm {e['arm']}")
+            match_width(arm, pulses[0][1], e["rise"], (blocks[0].ticks[-2][0], int(judged.forced) + SLACK))
             hold((trial["trip"], trial.get("reason")) == (arm, blocks[0].reason), f"Linux read trip {trial['trip']}")
             return f"{summary([judged])} reason={blocks[0].reason} client={trial['end']}"
         need(not blocks, "RP1 reported a trip after its monitor stopped")
         [orphan] = [line for line in lines if line.startswith("LEASE_ORPHAN ")]
         f = fields(orphan, "LEASE_ORPHAN", ("n", "arm", "stopped", "rise", "fall", "after", "after_high"))
         need((number(f["n"]), number(f["arm"])) == (1, arm), orphan)
-        fell = since(number(f["stopped"]), number(f["fall"].split(",")[0]))
-        hold(fell <= SLACK, f"EN high {fell} us after the monitor's end")
+        fell = since(number(f["stopped"]), number(f["fall"].split(",")[1]))
+        hold(0 <= fell <= SLACK, f"EN seen low {fell} us after the monitor's end")
         need(number(f["after"]) >= AFTER, orphan)
         hold(number(f["after_high"]) == 0, "PWM high after EN fell")
+        need(isinstance(trial["trip"], int), f"Linux read no trip record: {trial['trip']}")
         hold(trial["trip"] != arm, f"Linux reports a trip of arm {arm}")
         return f"fell_us={fell} trip={trial['trip']} client={trial['end']}"
     return [verdict(row, judge)]
+
+
+def end_capture(log, how, armed_ns, width_ns, starts):
+    """The ESP32's record of EN goes on for long enough after its fall: `obs_stop` came QUIET_S after
+    it, and after the next firmware's start. EN rose before the client's line of `armed_ns` came."""
+    events = [e for e in labverify.jsonl(log / "continuous/events.jsonl") if "command" in e]
+    arms = [e["mono"] for e in events if e["kind"] == "esp_command_end" and e["command"].startswith("obs_arm ")]
+    stops = [e["mono"] for e in events if e["kind"] == "esp_command_start" and e["command"].startswith("obs_stop ")]
+    need(len(arms) == len(stops) == 1, f"events.jsonl: {len(arms)} obs_arm, {len(stops)} obs_stop, want one each")
+    need(arms[0] * 1e9 < armed_ns, "the ESP32's record began after the client's arm")
+    if how != "panic-0":
+        need(len(starts) > 1, "no next firmware started")
+        need(stops[0] * 1e9 > starts[1], "the ESP32's record ended before the next firmware's start")
+    if how.startswith(("panic-0", "poweroff")):
+        after = stops[0] - (armed_ns + width_ns) / 1e9
+        need(after >= QUIET_S, f"the ESP32's record ends {after:.1f} s after EN fell, want {QUIET_S}")
 
 
 def end(args):
     row = f"end-{args.how}"
 
     def judge():
-        lines, boots = uart0(args.log, args.bundle, "lease")
+        lines, boots = uart0(args.log, args.bundle, "lease", again=True)
         ended = labverify.force_boot_end_ns(args.log)
-        console = [line for at, line in labverify.timed_lines(args.log, "uart10", 1) if at > ended]
-        armed = [int(m[1]) for line in console for m in [re.search(r"LEASE_HOLD armed=(\d+)", line)] if m]
+        console = [(at, line) for at, line in labverify.timed_lines(args.log, "uart10", 1) if at > ended]
+        starts = [at for at, line in labverify.timed_lines(args.log, "uart0", 0)
+                  if at > ended and line.startswith("PLAT_INIT ")]
+        holds = [(at, int(m[1])) for at, line in console for m in [re.search(r"LEASE_HOLD armed=(\d+)", line)] if m]
+        armed = [arm for _, arm in holds]
         need(len(armed) == 1, f"the console shows {len(armed)} arms")
         text = (args.log / "esp32.txt").read_text(errors="replace")
         pulses, why = safe_outputs.esp_pulses(text)
@@ -454,14 +493,15 @@ def end(args):
         need(why is None, f"esp32.txt: {why}")
         need(pulses and pulses[0][1] >= 1e9, "EN was not high for a second before the end")
         hold(len(pulses) == 1, f"EN rose again: {len(pulses)} pulses")
-        if args.how.startswith(("panic-5", "reboot")):
-            need(boots > 1, "no next firmware started")
+        # The record may have ended by its own time limit.
+        need(safe_outputs.OBS_STATUS.findall(text)[0][1] == "0", "the ESP32's record expired")
+        end_capture(args.log, args.how, holds[0][0], pulses[0][1], starts)
         blocks = [trip for _, trip in trips(lines)] if any("LEASE_DONE" in x for x in lines) else []
         if not blocks:
             raise Verdict("UNDECIDED", "class=c: RP1 ended without a report")
         need([trip.arm for trip in blocks] == armed, f"RP1 reported arms {[t.arm for t in blocks]}")
         trip = blocks[0]
-        judged = judge_trip(trip, (EXPIRED, DISARM))
+        judged = judge_trip(trip, (EXPIRED, DISARM) if args.how in DISARMS else EXPIRED)
         match_pulses(pulses, blocks)
         if getattr(judged, "open", False):
             raise Verdict("UNDECIDED", "class=a: the last landing is within one look of the bound")
@@ -480,7 +520,11 @@ def control(args):
             r = {k: number(v) for k, v in r.items()}
             need(r["quiet_us"] >= 5_000_000 and r["enabled"] == 1 and r["edges"] >= 95 and r["releases"] == 1,
                  f"the outputs ended without a lease: {r}")
-        edges = safe_outputs.EDGE.findall((args.log / "esp32-control.txt").read_text(errors="replace"))
+        text = (args.log / "esp32-control.txt").read_text(errors="replace")
+        status = safe_outputs.OBS_STATUS.findall(text)
+        need(len(status) == 1 and status[0][:5] == ("0", "0", "1", "0", "0"),
+             f"obs_status active, expired, count, dropped, saturated: {[s[:5] for s in status]}")
+        edges = safe_outputs.EDGE.findall(text)
         need([high for _, high, _ in edges] == ["1"], f"the ESP32 saw {len(edges)} edges of EN")
         return f"clients={len(rows)}"
     return [verdict("control", judge)]

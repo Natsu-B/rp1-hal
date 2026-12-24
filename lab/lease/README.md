@@ -95,14 +95,15 @@ lease hold --ignore-term > /dev/console &    # wait for LEASE_HOLD armed=…, th
 
 | `--how` | Command | Trials | Record until |
 |---|---|---|---|
-| `panic-0` | `echo 0 > /proc/sys/kernel/panic; echo c > /proc/sysrq-trigger` | 5 | 60 s after it |
+| `panic-0` | `echo 0 > /proc/sys/kernel/panic; echo c > /proc/sysrq-trigger` | 5 | 65 s after it |
 | `panic-5` | the same with 5 | 5 | the next `LEASE_READY`, or `PLAT_INIT` if no client starts the link |
 | `reboot` | `reboot` | 5 | as `panic-5` |
 | `reboot-f` | `reboot -f` | 5 | as `panic-5` |
-| `poweroff` | `poweroff`, power on after 60 s | 3 | the next `PLAT_INIT` |
-| `poweroff-f` | `poweroff -f`, power on after 60 s | 3 | the next `PLAT_INIT` |
+| `poweroff` | `poweroff`, power on after 60 s or more | 3 | the next `PLAT_INIT` |
+| `poweroff-f` | `poweroff -f`, power on after 60 s or more | 3 | the next `PLAT_INIT` |
 
-Then `obs_stop`, `obs_status`, `obs_read` → `esp32.txt` and
+Send `obs_arm` and `obs_stop` once per boot through the runner: `verify.py` takes the length of the
+record from its events. Then `obs_stop`, `obs_status`, `obs_read` → `esp32.txt` and
 `verify.py end "$LOG" --bundle "$ID" --how HOW | tee -a ends.txt`; at the end
 `verify.py classes ends.txt`. The bound is claimed for a way to end only with three trials whose
 trip RP1 printed (class a). Power on with the ESP32's power control, not with force-boot: the capture
